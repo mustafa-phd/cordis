@@ -45,18 +45,21 @@ impl WasmConfigSchema {
     Ok(())
   }
   pub fn validate_config_value(&self, plugin: &str, config: Option<&ConfigValue>) -> Result<(), WasmHostError> {
-    let check_req = |present: &dyn Fn(&str) -> bool| -> Result<(), WasmHostError> {
-      for (f, s) in &self.fields {
-        if s.required && !s.has_non_null_default() && !present(f) {
-          return Err(inv(format!("wasm plugin `{plugin}`: missing required config field `{f}` (expected {})", s.field_type.as_str())));
-        }
-      }
-      Ok(())
-    };
     match config {
-      None | Some(ConfigValue::Null) => check_req(&|_| false),
+      None | Some(ConfigValue::Null) => {
+        for (f, s) in &self.fields {
+          if s.required && !s.has_non_null_default() {
+            return Err(inv(format!("wasm plugin `{plugin}`: missing required config field `{f}` (expected {})", s.field_type.as_str())));
+          }
+        }
+        Ok(())
+      }
       Some(ConfigValue::Object(es)) => {
-        check_req(&|f| !matches!(es.get(f), None | Some(ConfigValue::Null)))?;
+        for (f, s) in &self.fields {
+          if s.required && !s.has_non_null_default() && matches!(es.get(f), None | Some(ConfigValue::Null)) {
+            return Err(inv(format!("wasm plugin `{plugin}`: missing required config field `{f}` (expected {})", s.field_type.as_str())));
+          }
+        }
         for (k, v) in es.as_slice() {
           if let Some(s) = self.fields.get(k) {
             if matches!(v, ConfigValue::Null) {
@@ -218,14 +221,14 @@ impl WasmWasiPolicy {
       if k.trim().is_empty() {
         return Err(inv("wasi.env key cannot be empty"));
       }
-      if k.contains(['=', '\0']) {
+      if k.as_bytes().iter().any(|&b| b == b'=' || b == 0) {
         return Err(inv(format!("wasi.env key {k:?} cannot contain '=' or NUL")));
       }
-      if v.contains('\0') {
+      if v.as_bytes().contains(&0) {
         return Err(inv(format!("wasi.env value for key {k:?} cannot contain NUL")));
       }
     }
-    if self.args.iter().any(|a| a.contains('\0')) {
+    if self.args.iter().any(|a| a.as_bytes().contains(&0)) {
       return Err(inv("wasi.args entry cannot contain NUL"));
     }
     if !self.preopened_dirs.is_empty() {

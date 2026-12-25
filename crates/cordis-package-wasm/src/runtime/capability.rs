@@ -68,16 +68,64 @@ impl SchemeFilter {
   }
 }
 
+const DEFAULT_PORT_HTTP: u8 = 0b01;
+const DEFAULT_PORT_HTTPS: u8 = 0b10;
+
 #[derive(Debug, Default, Clone)]
 pub(super) struct SchemePortRules {
   any_port_mask: u8,
-  ports: Vec<(u16, u8)>,
+  default_port_mask: u8,
+  inline_mask: u8,
+  inline_port: u16,
+  #[allow(clippy::box_collection)]
+  extra_ports: Option<Box<Vec<(u16, u8)>>>,
 }
 
 impl SchemePortRules {
   #[inline]
   fn is_empty(&self) -> bool {
-    self.any_port_mask == 0 && self.ports.is_empty()
+    self.any_port_mask == 0 && self.default_port_mask == 0 && self.inline_mask == 0 && self.extra_ports.as_ref().is_none_or(|v| v.is_empty())
+  }
+
+  #[inline]
+  fn insert_port_bits(&mut self, port: u16, mut bits: u8) -> bool {
+    let mut changed = false;
+    if port == 80 && (bits & SCHEME_HTTP) != 0 {
+      if (self.default_port_mask & DEFAULT_PORT_HTTP) == 0 {
+        self.default_port_mask |= DEFAULT_PORT_HTTP;
+        changed = true;
+      }
+      bits &= !SCHEME_HTTP;
+    }
+    if port == 443 && (bits & SCHEME_HTTPS) != 0 {
+      if (self.default_port_mask & DEFAULT_PORT_HTTPS) == 0 {
+        self.default_port_mask |= DEFAULT_PORT_HTTPS;
+        changed = true;
+      }
+      bits &= !SCHEME_HTTPS;
+    }
+    if bits == 0 {
+      return changed;
+    }
+    if self.inline_mask == 0 {
+      self.inline_port = port;
+      self.inline_mask = bits;
+      return true;
+    }
+    if self.inline_port == port {
+      let prev = self.inline_mask;
+      self.inline_mask |= bits;
+      return changed || self.inline_mask != prev;
+    }
+    let extra = self.extra_ports.get_or_insert_with(|| Box::new(Vec::new()));
+    if let Some((_, m)) = extra.iter_mut().find(|(rp, _)| *rp == port) {
+      let prev = *m;
+      *m |= bits;
+      changed || *m != prev
+    } else {
+      extra.push((port, bits));
+      true
+    }
   }
 
   #[inline]
@@ -89,27 +137,31 @@ impl SchemePortRules {
         self.any_port_mask |= bits;
         self.any_port_mask != prev
       }
-      Some(p) => {
-        if let Some((_, m)) = self.ports.iter_mut().find(|(rp, _)| *rp == p) {
-          let prev = *m;
-          *m |= bits;
-          *m != prev
-        } else {
-          self.ports.push((p, bits));
-          true
-        }
-      }
+      Some(p) => self.insert_port_bits(p, bits),
     }
   }
 
   #[inline]
   fn port_mask(&self, port: u16) -> u8 {
-    for &(rp, m) in &self.ports {
-      if rp == port {
-        return m;
+    let mut m = 0u8;
+    if port == 80 && (self.default_port_mask & DEFAULT_PORT_HTTP) != 0 {
+      m |= SCHEME_HTTP;
+    }
+    if port == 443 && (self.default_port_mask & DEFAULT_PORT_HTTPS) != 0 {
+      m |= SCHEME_HTTPS;
+    }
+    if self.inline_mask != 0 && self.inline_port == port {
+      m |= self.inline_mask;
+    }
+    if let Some(extra) = &self.extra_ports {
+      for &(rp, em) in extra.as_slice() {
+        if rp == port {
+          m |= em;
+          break;
+        }
       }
     }
-    0
+    m
   }
 
   #[inline]
@@ -117,14 +169,40 @@ impl SchemePortRules {
     if (self.any_port_mask & scheme_bit) != 0 {
       return true;
     }
-    if let Some(p) = port {
-      for &(rp, m) in &self.ports {
+    let Some(p) = port else {
+      return false;
+    };
+    if (p == 443 && (self.default_port_mask & scheme_bit & DEFAULT_PORT_HTTPS) != 0) || (p == 80 && (self.default_port_mask & scheme_bit & DEFAULT_PORT_HTTP) != 0) {
+      return true;
+    }
+    if self.inline_mask != 0 && self.inline_port == p && (self.inline_mask & scheme_bit) != 0 {
+      return true;
+    }
+    if let Some(extra) = &self.extra_ports {
+      for &(rp, m) in extra.as_slice() {
         if rp == p && (m & scheme_bit) != 0 {
           return true;
         }
       }
     }
     false
+  }
+
+  fn for_each_port(&self, mut f: impl FnMut(u16, u8)) {
+    if (self.default_port_mask & DEFAULT_PORT_HTTP) != 0 {
+      f(80, SCHEME_HTTP);
+    }
+    if (self.default_port_mask & DEFAULT_PORT_HTTPS) != 0 {
+      f(443, SCHEME_HTTPS);
+    }
+    if self.inline_mask != 0 {
+      f(self.inline_port, self.inline_mask);
+    }
+    if let Some(extra) = &self.extra_ports {
+      for &(p, m) in extra.as_slice() {
+        f(p, m);
+      }
+    }
   }
 
   fn merge_from(&mut self, other: &Self) -> usize {
@@ -134,64 +212,77 @@ impl SchemePortRules {
       self.any_port_mask |= new_any;
       added += 1;
     }
-    for &(p, bits) in &other.ports {
-      if let Some((_, m)) = self.ports.iter_mut().find(|(rp, _)| *rp == p) {
-        let prev = *m;
-        *m |= bits;
-        if *m != prev {
-          added += 1;
-        }
-      } else {
-        self.ports.push((p, bits));
+    other.for_each_port(|p, bits| {
+      if self.insert_port_bits(p, bits) {
         added += 1;
       }
-    }
+    });
     added
   }
 
   fn intersect(a: &Self, b: &Self) -> Self {
     let any_port_mask = a.any_port_mask & b.any_port_mask;
-    let mut ports = Vec::new();
-    for &(p, am) in &a.ports {
+    let mut out = Self { any_port_mask, ..Self::default() };
+    a.for_each_port(|p, am| {
       let eff = (a.any_port_mask | am) & (b.any_port_mask | b.port_mask(p));
       let extra = eff & !any_port_mask;
       if extra != 0 {
-        ports.push((p, extra));
+        let _ = out.insert_port_bits(p, extra);
       }
-    }
-    for &(p, bm) in &b.ports {
-      if ports.iter().any(|&(rp, _)| rp == p) {
-        continue;
-      }
+    });
+    b.for_each_port(|p, bm| {
       let eff = (a.any_port_mask | a.port_mask(p)) & (b.any_port_mask | bm);
       let extra = eff & !any_port_mask;
       if extra != 0 {
-        ports.push((p, extra));
+        let _ = out.insert_port_bits(p, extra);
       }
-    }
-    Self { any_port_mask, ports }
+    });
+    out
   }
 }
 
 const SMALL_HOST_TABLE_CAP: usize = 16;
 
+#[derive(Debug, Default, Clone)]
+pub(super) struct SmallHostArena {
+  buf: String,
+  entries: Vec<(u32, u32, SchemePortRules)>,
+}
+
+impl SmallHostArena {
+  #[inline]
+  fn with_capacity(cap: usize) -> Self {
+    Self { buf: String::with_capacity(cap.saturating_mul(24)), entries: Vec::with_capacity(cap) }
+  }
+
+  #[inline]
+  fn slice(&self, start: u32, end: u32) -> &str {
+    &self.buf[start as usize..end as usize]
+  }
+}
+
 #[derive(Debug, Clone)]
 pub(super) enum HostRuleTable {
-  Small(Vec<(String, SchemePortRules)>),
+  Small(SmallHostArena),
   Large(HashMap<String, SchemePortRules>),
 }
 
 impl Default for HostRuleTable {
   fn default() -> Self {
-    Self::Small(Vec::new())
+    Self::Small(SmallHostArena::default())
   }
 }
 
 impl HostRuleTable {
   #[inline]
+  fn with_small_capacity(cap: usize) -> Self {
+    if cap == 0 { Self::default() } else { Self::Small(SmallHostArena::with_capacity(cap.min(SMALL_HOST_TABLE_CAP))) }
+  }
+
+  #[inline]
   fn is_empty(&self) -> bool {
     match self {
-      Self::Small(v) => v.is_empty(),
+      Self::Small(a) => a.entries.is_empty(),
       Self::Large(m) => m.is_empty(),
     }
   }
@@ -199,7 +290,7 @@ impl HostRuleTable {
   #[inline]
   fn len(&self) -> usize {
     match self {
-      Self::Small(v) => v.len(),
+      Self::Small(a) => a.entries.len(),
       Self::Large(m) => m.len(),
     }
   }
@@ -207,45 +298,83 @@ impl HostRuleTable {
   #[inline]
   fn get(&self, key: &str) -> Option<&SchemePortRules> {
     match self {
-      Self::Small(v) => v.iter().find(|(k, _)| k.len() == key.len() && k == key).map(|(_, r)| r),
+      Self::Small(a) => {
+        let key_len = key.len();
+        let buf = a.buf.as_bytes();
+        let key_bytes = key.as_bytes();
+        for &(s, e, ref r) in &a.entries {
+          let (s, e) = (s as usize, e as usize);
+          if e - s == key_len && &buf[s..e] == key_bytes {
+            return Some(r);
+          }
+        }
+        None
+      }
       Self::Large(m) => m.get(key),
     }
   }
 
-  fn get_or_insert_mut(&mut self, key: String) -> &mut SchemePortRules {
+  fn get_or_insert_str_mut(&mut self, key: &str, lowercase: bool) -> &mut SchemePortRules {
+    let key_len = key.len();
     let should_spill = match self {
-      Self::Small(v) => v.len() >= SMALL_HOST_TABLE_CAP && !v.iter().any(|(k, _)| k.len() == key.len() && *k == key),
+      Self::Small(a) => {
+        if a.entries.len() < SMALL_HOST_TABLE_CAP && a.buf.len().saturating_add(key_len) <= u32::MAX as usize {
+          false
+        } else {
+          !a.entries.iter().any(|&(s, e, _)| {
+            let existing = a.slice(s, e);
+            existing.len() == key_len && if lowercase { existing.eq_ignore_ascii_case(key) } else { existing == key }
+          })
+        }
+      }
       Self::Large(_) => false,
     };
     if should_spill {
-      let entries = match self {
-        Self::Small(v) => std::mem::take(v),
-        Self::Large(_) => Vec::new(),
+      let arena = match self {
+        Self::Small(a) => std::mem::take(a),
+        Self::Large(_) => SmallHostArena::default(),
       };
-      let mut map = HashMap::with_capacity(entries.len() + 1);
-      for (k, r) in entries {
-        map.insert(k, r);
+      let mut map = HashMap::with_capacity(arena.entries.len() + 1);
+      for (s, e, r) in arena.entries {
+        map.insert(arena.buf[s as usize..e as usize].to_owned(), r);
       }
       *self = Self::Large(map);
     }
     match self {
-      Self::Small(v) => {
-        if let Some(pos) = v.iter().position(|(k, _)| k.len() == key.len() && *k == key) {
-          return &mut v[pos].1;
+      Self::Small(a) => {
+        for idx in 0..a.entries.len() {
+          let (s, e, _) = a.entries[idx];
+          let existing = &a.buf[s as usize..e as usize];
+          if existing.len() == key_len && (if lowercase { existing.eq_ignore_ascii_case(key) } else { existing == key }) {
+            return &mut a.entries[idx].2;
+          }
         }
-        let idx = v.len();
-        v.push((key, SchemePortRules::default()));
-        &mut v[idx].1
+        let start = a.buf.len() as u32;
+        if lowercase {
+          a.buf.reserve(key_len);
+          for b in key.bytes() {
+            a.buf.push(b.to_ascii_lowercase() as char);
+          }
+        } else {
+          a.buf.push_str(key);
+        }
+        let end = a.buf.len() as u32;
+        let idx = a.entries.len();
+        a.entries.push((start, end, SchemePortRules::default()));
+        &mut a.entries[idx].2
       }
-      Self::Large(m) => m.entry(key).or_default(),
+      Self::Large(m) => {
+        let owned = if lowercase { key.to_ascii_lowercase() } else { key.to_owned() };
+        m.entry(owned).or_default()
+      }
     }
   }
 
   fn for_each(&self, mut f: impl FnMut(&str, &SchemePortRules)) {
     match self {
-      Self::Small(v) => {
-        for (k, r) in v {
-          f(k, r);
+      Self::Small(a) => {
+        for &(s, e, ref r) in &a.entries {
+          f(a.slice(s, e), r);
         }
       }
       Self::Large(m) => {
@@ -258,14 +387,14 @@ impl HostRuleTable {
 
   fn merge_into(self, dst: &mut Self, count: &mut usize) {
     match self {
-      Self::Small(v) => {
-        for (host, rules) in v {
-          *count += dst.get_or_insert_mut(host).merge_from(&rules);
+      Self::Small(a) => {
+        for (s, e, rules) in a.entries {
+          *count += dst.get_or_insert_str_mut(&a.buf[s as usize..e as usize], false).merge_from(&rules);
         }
       }
       Self::Large(m) => {
         for (host, rules) in m {
-          *count += dst.get_or_insert_mut(host).merge_from(&rules);
+          *count += dst.get_or_insert_str_mut(&host, false).merge_from(&rules);
         }
       }
     }
@@ -287,67 +416,105 @@ pub(super) fn bad_host_pattern(raw: &str, detail: &str) -> WasmHostError {
   WasmHostError::InvalidManifest(format!("invalid allowed_outbound_hosts pattern {raw:?}: {detail}"))
 }
 
-fn try_fast_parse_pattern(trimmed: &str) -> Option<(SchemeFilter, &str, bool, Option<u16>)> {
-  let (scheme, rest, default_port) = if let Some(r) = trimmed.strip_prefix("https://") {
-    (SchemeFilter::Https, r, Some(443u16))
-  } else if let Some(r) = trimmed.strip_prefix("http://") {
-    (SchemeFilter::Http, r, Some(80u16))
-  } else if trimmed.contains("://") {
-    return None;
+enum FastPatternOutcome<'a> {
+  Parsed { scheme: SchemeFilter, domain: &'a str, has_upper: bool, is_wildcard: bool, port: Option<u16> },
+  Whitespace,
+  Userinfo,
+  Fallback,
+}
+
+#[inline]
+fn try_fast_parse_pattern(trimmed: &str) -> FastPatternOutcome<'_> {
+  let bytes = trimmed.as_bytes();
+  let (scheme, rest, default_port) = if bytes.starts_with(b"https://") {
+    (SchemeFilter::Https, &trimmed[8..], Some(443u16))
+  } else if bytes.starts_with(b"http://") {
+    (SchemeFilter::Http, &trimmed[7..], Some(80u16))
   } else {
     (SchemeFilter::Any, trimmed, None)
   };
   let rest = rest.strip_suffix('/').unwrap_or(rest);
-  if rest.is_empty() {
-    return None;
+  let rbytes = rest.as_bytes();
+  if rbytes.is_empty() {
+    return FastPatternOutcome::Fallback;
   }
-  let (host_raw, port) = if let Some(colon) = rest.find(':') {
-    let port_str = &rest[colon + 1..];
-    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-      return None;
-    }
-    let p = port_str.parse::<u16>().ok()?;
-    (&rest[..colon], Some(p))
-  } else {
-    (rest, default_port)
-  };
-  let (is_wildcard, domain) = match host_raw.strip_prefix("*.") {
-    Some(s) => (true, s),
-    None => (false, host_raw),
-  };
-  let domain = domain.trim_end_matches('.');
-  if domain.is_empty() {
-    return None;
-  }
+  let (is_wildcard, start_idx) = if rbytes.starts_with(b"*.") { (true, 2usize) } else { (false, 0usize) };
+  let mut has_upper = false;
   let mut last_label_has_alpha = false;
   let mut label_len = 0usize;
-  let bytes = domain.as_bytes();
-  let mut i = 0;
-  while i < bytes.len() {
-    let b = bytes[i];
-    if b == b'.' {
-      if label_len == 0 {
-        return None;
-      }
-      label_len = 0;
-      last_label_has_alpha = false;
-    } else if b.is_ascii_alphabetic() {
-      if label_len == 0 && bytes.len() - i >= 4 && bytes[i..i + 4].eq_ignore_ascii_case(b"xn--") {
-        return None;
+  let mut domain_end = rbytes.len();
+  let mut port = default_port;
+  let mut i = start_idx;
+  while i < rbytes.len() {
+    let b = rbytes[i];
+    if b.is_ascii_lowercase() {
+      if label_len == 0 && rbytes.len() - i >= 4 && rbytes[i..i + 4].eq_ignore_ascii_case(b"xn--") {
+        return FastPatternOutcome::Fallback;
       }
       label_len += 1;
       last_label_has_alpha = true;
+    } else if b == b'.' {
+      if label_len == 0 {
+        return FastPatternOutcome::Fallback;
+      }
+      if i + 1 == rbytes.len() {
+        domain_end = i;
+        break;
+      }
+      label_len = 0;
+      last_label_has_alpha = false;
     } else if b.is_ascii_digit() || b == b'-' {
       label_len += 1;
+    } else if b.is_ascii_uppercase() {
+      has_upper = true;
+      if label_len == 0 && rbytes.len() - i >= 4 && rbytes[i..i + 4].eq_ignore_ascii_case(b"xn--") {
+        return FastPatternOutcome::Fallback;
+      }
+      label_len += 1;
+      last_label_has_alpha = true;
+    } else if b == b':' {
+      if rbytes.get(i + 1..i + 3) == Some(b"//") {
+        return FastPatternOutcome::Fallback;
+      }
+      domain_end = i;
+      let port_bytes = &rbytes[i + 1..];
+      if port_bytes.is_empty() {
+        return FastPatternOutcome::Fallback;
+      }
+      let mut p_val = 0u32;
+      for &pb in port_bytes {
+        if !pb.is_ascii_digit() {
+          if pb.is_ascii_whitespace() {
+            return FastPatternOutcome::Whitespace;
+          }
+          if pb == b'@' {
+            return FastPatternOutcome::Userinfo;
+          }
+          return FastPatternOutcome::Fallback;
+        }
+        p_val = p_val * 10 + u32::from(pb - b'0');
+        if p_val > u32::from(u16::MAX) {
+          return FastPatternOutcome::Fallback;
+        }
+      }
+      port = Some(p_val as u16);
+      break;
+    } else if b.is_ascii_whitespace() {
+      return FastPatternOutcome::Whitespace;
+    } else if b == b'@' {
+      return FastPatternOutcome::Userinfo;
     } else {
-      return None;
+      return FastPatternOutcome::Fallback;
     }
     i += 1;
   }
-  if label_len == 0 || !last_label_has_alpha {
-    return None;
+  while domain_end > start_idx && rbytes[domain_end - 1] == b'.' {
+    domain_end -= 1;
   }
-  Some((scheme, domain, is_wildcard, port))
+  if domain_end <= start_idx || label_len == 0 || !last_label_has_alpha {
+    return FastPatternOutcome::Fallback;
+  }
+  FastPatternOutcome::Parsed { scheme, domain: &rest[start_idx..domain_end], has_upper, is_wildcard, port }
 }
 
 impl OutboundHostMatcher {
@@ -356,8 +523,10 @@ impl OutboundHostMatcher {
   }
 
   pub fn compile<'a, I: IntoIterator<Item = &'a str>>(patterns: I) -> Result<Self, WasmHostError> {
-    let mut matcher = Self::default();
-    for raw in patterns {
+    let iter = patterns.into_iter();
+    let hint = iter.size_hint().0;
+    let mut matcher = Self { exact: HostRuleTable::with_small_capacity(hint), wildcards: HostRuleTable::with_small_capacity(hint / 2 + 1), rule_count: 0 };
+    for raw in iter {
       matcher.insert_pattern(raw)?;
     }
     Ok(matcher)
@@ -365,17 +534,24 @@ impl OutboundHostMatcher {
 
   pub(super) fn insert_pattern(&mut self, raw: &str) -> Result<(), WasmHostError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+    if trimmed.is_empty() {
+      return Err(bad_host_pattern(raw, "must be non-empty without whitespace"));
+    }
+    match try_fast_parse_pattern(trimmed) {
+      FastPatternOutcome::Parsed { scheme, domain, has_upper, is_wildcard, port } => {
+        let table = if is_wildcard { &mut self.wildcards } else { &mut self.exact };
+        self.rule_count += usize::from(table.get_or_insert_str_mut(domain, has_upper).insert(scheme, port));
+        return Ok(());
+      }
+      FastPatternOutcome::Whitespace => return Err(bad_host_pattern(raw, "must be non-empty without whitespace")),
+      FastPatternOutcome::Userinfo => return Err(bad_host_pattern(raw, "userinfo is not allowed")),
+      FastPatternOutcome::Fallback => {}
+    }
+    if trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
       return Err(bad_host_pattern(raw, "must be non-empty without whitespace"));
     }
     if trimmed.contains('@') {
       return Err(bad_host_pattern(raw, "userinfo is not allowed"));
-    }
-    if let Some((scheme, domain, is_wildcard, port)) = try_fast_parse_pattern(trimmed) {
-      let key = if domain.bytes().any(|b| b.is_ascii_uppercase()) { domain.to_ascii_lowercase() } else { domain.to_owned() };
-      let table = if is_wildcard { &mut self.wildcards } else { &mut self.exact };
-      self.rule_count += usize::from(table.get_or_insert_mut(key).insert(scheme, port));
-      return Ok(());
     }
     let has_scheme = trimmed.contains("://");
     let (parsed, port) = if has_scheme {
@@ -410,12 +586,12 @@ impl OutboundHostMatcher {
       if suffix.split('.').any(str::is_empty) {
         return Err(WasmHostError::InvalidManifest(format!("invalid allowed_outbound_hosts wildcard pattern {raw:?}: empty DNS label")));
       }
-      self.rule_count += usize::from(self.wildcards.get_or_insert_mut(suffix.to_owned()).insert(scheme, port));
+      self.rule_count += usize::from(self.wildcards.get_or_insert_str_mut(suffix, false).insert(scheme, port));
     } else {
       if host_lower.contains('*') {
         return Err(bad_host_pattern(raw, "wildcard only allowed as leading '*.'"));
       }
-      self.rule_count += usize::from(self.exact.get_or_insert_mut(host_lower).insert(scheme, port));
+      self.rule_count += usize::from(self.exact.get_or_insert_str_mut(&host_lower, false).insert(scheme, port));
     }
     Ok(())
   }
@@ -427,7 +603,7 @@ impl OutboundHostMatcher {
   pub(super) fn insert_intersected(dst_map: &mut HostRuleTable, count: &mut usize, key: &str, a: &SchemePortRules, b: &SchemePortRules) {
     let matched = SchemePortRules::intersect(a, b);
     if !matched.is_empty() {
-      *count += dst_map.get_or_insert_mut(key.to_owned()).merge_from(&matched);
+      *count += dst_map.get_or_insert_str_mut(key, false).merge_from(&matched);
     }
   }
 
@@ -474,65 +650,155 @@ impl OutboundHostMatcher {
   }
 
   #[inline]
-  pub(super) fn matches_local(&self, scheme: &str, host: &str, port: Option<u16>) -> bool {
-    let scheme_bit = match scheme {
-      "http" => SCHEME_HTTP,
-      "https" => SCHEME_HTTPS,
-      _ => return false,
-    };
+  fn matches_with_bit(&self, scheme_bit: u8, host: &str, port: Option<u16>) -> bool {
     if self.exact.get(host).is_some_and(|r| r.matches(scheme_bit, port)) {
       return true;
     }
     match &self.wildcards {
-      HostRuleTable::Small(v) => {
-        v.iter().any(|(suffix, r)| host.len() > suffix.len() && host.as_bytes()[host.len() - suffix.len() - 1] == b'.' && host.ends_with(suffix.as_str()) && r.matches(scheme_bit, port))
+      HostRuleTable::Small(a) => {
+        let host_bytes = host.as_bytes();
+        let host_len = host_bytes.len();
+        let buf = a.buf.as_bytes();
+        for &(s, e, ref r) in &a.entries {
+          let (s, e) = (s as usize, e as usize);
+          let slen = e - s;
+          if host_len > slen && host_bytes[host_len - slen - 1] == b'.' && host_bytes[host_len - slen..] == buf[s..e] && r.matches(scheme_bit, port) {
+            return true;
+          }
+        }
+        false
       }
       HostRuleTable::Large(m) => !m.is_empty() && dot_suffixes(host).any(|suffix| m.get(suffix).is_some_and(|r| r.matches(scheme_bit, port))),
     }
   }
 
   #[inline]
-  pub(super) fn is_allowed_parts(&self, scheme: &str, host: &str, port: Option<u16>) -> bool {
-    self.rule_count > 0 && self.matches_local(scheme, host, port)
+  pub fn is_allowed(&self, url: &Url) -> bool {
+    if self.rule_count == 0 {
+      return false;
+    }
+    let scheme_bit = match url.scheme() {
+      "https" => SCHEME_HTTPS,
+      "http" => SCHEME_HTTP,
+      _ => return false,
+    };
+    let port = url.port_or_known_default();
+    match url.host() {
+      Some(url::Host::Domain(domain)) => {
+        let trimmed = domain.trim_end_matches('.');
+        !trimmed.is_empty() && self.matches_with_bit(scheme_bit, trimmed, port)
+      }
+      Some(_) => {
+        let Some(trimmed) = url.host_str().map(|h| h.trim_end_matches('.')).filter(|h| !h.is_empty()) else {
+          return false;
+        };
+        let host_cow: Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(trimmed.to_ascii_lowercase()) } else { Cow::Borrowed(trimmed) };
+        self.matches_with_bit(scheme_bit, host_cow.as_ref(), port)
+      }
+      None => false,
+    }
+  }
+}
+
+const SMALL_CAP_SET_MAX: usize = 12;
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct CapStringSet {
+  set: Arc<HashSet<String>>,
+  small: Option<Arc<[Box<str>]>>,
+}
+
+impl CapStringSet {
+  fn build_small(set: &HashSet<String>) -> Option<Arc<[Box<str>]>> {
+    if set.is_empty() || set.len() > SMALL_CAP_SET_MAX {
+      return None;
+    }
+    let items: Vec<Box<str>> = set.iter().map(|s| s.as_str().into()).collect();
+    Some(Arc::from(items))
+  }
+
+  pub(super) fn from_hash_set(set: HashSet<String>) -> Self {
+    let small = Self::build_small(&set);
+    Self { set: Arc::new(set), small }
+  }
+
+  pub(super) fn from_arc(set: Arc<HashSet<String>>) -> Self {
+    let small = Self::build_small(&set);
+    Self { set, small }
   }
 
   #[inline]
-  pub fn is_allowed(&self, url: &Url) -> bool {
-    if self.is_empty() {
+  pub(super) fn as_hash_set(&self) -> &HashSet<String> {
+    &self.set
+  }
+
+  #[inline]
+  pub(super) fn is_empty(&self) -> bool {
+    self.set.is_empty()
+  }
+
+  #[inline]
+  pub(super) fn contains(&self, target: &str) -> bool {
+    if self.set.is_empty() {
       return false;
     }
-    let scheme = url.scheme();
-    if scheme != "http" && scheme != "https" {
-      return false;
+    if let Some(small) = &self.small {
+      let tlen = target.len();
+      return small.iter().any(|s| s.len() == tlen && s.as_ref() == target);
     }
-    let Some(trimmed) = url.host_str().map(|h| h.trim_end_matches('.')).filter(|h| !h.is_empty()) else {
-      return false;
-    };
-    let host_cow: Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(trimmed.to_ascii_lowercase()) } else { Cow::Borrowed(trimmed) };
-    self.is_allowed_parts(scheme, host_cow.as_ref(), url.port_or_known_default())
+    self.set.contains(target)
+  }
+
+  fn extend<I: IntoIterator<Item = String>>(&mut self, items: I) {
+    let set = Arc::make_mut(&mut self.set);
+    set.extend(items);
+    self.small = Self::build_small(set);
+  }
+
+  fn union(a: &Self, b: &Self) -> Self {
+    if a.is_empty() {
+      return b.clone();
+    }
+    if b.is_empty() || Arc::ptr_eq(&a.set, &b.set) {
+      return a.clone();
+    }
+    let mut out = (*a.set).clone();
+    out.extend(b.set.iter().cloned());
+    Self::from_hash_set(out)
+  }
+
+  fn intersect(a: &Self, b: &Self) -> Self {
+    if a.is_empty() || b.is_empty() {
+      return Self::default();
+    }
+    if Arc::ptr_eq(&a.set, &b.set) {
+      return a.clone();
+    }
+    let (small, large) = if a.set.len() <= b.set.len() { (&a.set, &b.set) } else { (&b.set, &a.set) };
+    Self::from_hash_set(small.iter().filter(|k| large.contains(*k)).cloned().collect())
   }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct WasmCapabilitySet {
-  pub(super) allowed_inject: Arc<HashSet<String>>,
-  pub(super) allowed_events: Arc<HashSet<String>>,
+  pub(super) allowed_inject: CapStringSet,
+  pub(super) allowed_events: CapStringSet,
   pub(super) allowed_outbound_hosts: Arc<OutboundHostMatcher>,
-  pub(super) allowed_env: Arc<HashSet<String>>,
-  pub(super) allowed_kv_stores: Arc<HashSet<String>>,
-  pub(super) allowed_variables: Arc<HashSet<String>>,
-  pub(super) allowed_provides: Arc<HashSet<String>>,
+  pub(super) allowed_env: CapStringSet,
+  pub(super) allowed_kv_stores: CapStringSet,
+  pub(super) allowed_variables: CapStringSet,
+  pub(super) allowed_provides: CapStringSet,
 }
 
 macro_rules! cap_set_accessors {
   ($($with_fn:ident, $get_fn:ident => $field:ident);+ $(;)?) => {
     $(
       pub fn $with_fn<I: IntoIterator<Item = S>, S: Into<String>>(mut self, i: I) -> Self {
-        Arc::make_mut(&mut self.$field).extend(i.into_iter().map(Into::into));
+        self.$field.extend(i.into_iter().map(Into::into));
         self
       }
       pub fn $get_fn(&self) -> &HashSet<String> {
-        &self.$field
+        self.$field.as_hash_set()
       }
     )+
   };
@@ -545,13 +811,13 @@ impl WasmCapabilitySet {
 
   pub fn from_manifest(m: &WasmPluginManifest) -> Result<Self, WasmHostError> {
     Ok(Self {
-      allowed_inject: Arc::new(m.inject.clone()),
-      allowed_events: Arc::new(m.allowed_events.clone()),
+      allowed_inject: CapStringSet::from_hash_set(m.inject.clone()),
+      allowed_events: CapStringSet::from_hash_set(m.allowed_events.clone()),
       allowed_outbound_hosts: Arc::new(OutboundHostMatcher::compile(m.allowed_outbound_hosts.iter().map(String::as_str))?),
-      allowed_env: Arc::new(m.allowed_env.clone()),
-      allowed_kv_stores: Arc::new(m.allowed_kv_stores.clone()),
-      allowed_variables: Arc::new(m.allowed_variables.clone()),
-      allowed_provides: Arc::new(m.allowed_provides.clone()),
+      allowed_env: CapStringSet::from_hash_set(m.allowed_env.clone()),
+      allowed_kv_stores: CapStringSet::from_hash_set(m.allowed_kv_stores.clone()),
+      allowed_variables: CapStringSet::from_hash_set(m.allowed_variables.clone()),
+      allowed_provides: CapStringSet::from_hash_set(m.allowed_provides.clone()),
     })
   }
 
@@ -589,17 +855,6 @@ impl WasmCapabilitySet {
   }
 
   pub fn merge(&self, other: &Self) -> Self {
-    fn union(a: &Arc<HashSet<String>>, b: &Arc<HashSet<String>>) -> Arc<HashSet<String>> {
-      if a.is_empty() {
-        return Arc::clone(b);
-      }
-      if b.is_empty() || Arc::ptr_eq(a, b) {
-        return Arc::clone(a);
-      }
-      let mut out = (**a).clone();
-      out.extend(b.iter().cloned());
-      Arc::new(out)
-    }
     let allowed_outbound_hosts = if self.allowed_outbound_hosts.is_empty() {
       Arc::clone(&other.allowed_outbound_hosts)
     } else if other.allowed_outbound_hosts.is_empty() || Arc::ptr_eq(&self.allowed_outbound_hosts, &other.allowed_outbound_hosts) {
@@ -610,35 +865,25 @@ impl WasmCapabilitySet {
       Arc::new(merged)
     };
     Self {
-      allowed_inject: union(&self.allowed_inject, &other.allowed_inject),
-      allowed_events: union(&self.allowed_events, &other.allowed_events),
+      allowed_inject: CapStringSet::union(&self.allowed_inject, &other.allowed_inject),
+      allowed_events: CapStringSet::union(&self.allowed_events, &other.allowed_events),
       allowed_outbound_hosts,
-      allowed_env: union(&self.allowed_env, &other.allowed_env),
-      allowed_kv_stores: union(&self.allowed_kv_stores, &other.allowed_kv_stores),
-      allowed_variables: union(&self.allowed_variables, &other.allowed_variables),
-      allowed_provides: union(&self.allowed_provides, &other.allowed_provides),
+      allowed_env: CapStringSet::union(&self.allowed_env, &other.allowed_env),
+      allowed_kv_stores: CapStringSet::union(&self.allowed_kv_stores, &other.allowed_kv_stores),
+      allowed_variables: CapStringSet::union(&self.allowed_variables, &other.allowed_variables),
+      allowed_provides: CapStringSet::union(&self.allowed_provides, &other.allowed_provides),
     }
   }
 
   pub fn clamp_to(&self, ceiling: &Self) -> Self {
-    fn intersect(a: &Arc<HashSet<String>>, b: &Arc<HashSet<String>>) -> Arc<HashSet<String>> {
-      if a.is_empty() || b.is_empty() {
-        return Arc::new(HashSet::new());
-      }
-      if Arc::ptr_eq(a, b) {
-        return Arc::clone(a);
-      }
-      let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-      Arc::new(small.iter().filter(|k| large.contains(*k)).cloned().collect())
-    }
     Self {
-      allowed_inject: intersect(&self.allowed_inject, &ceiling.allowed_inject),
-      allowed_events: intersect(&self.allowed_events, &ceiling.allowed_events),
+      allowed_inject: CapStringSet::intersect(&self.allowed_inject, &ceiling.allowed_inject),
+      allowed_events: CapStringSet::intersect(&self.allowed_events, &ceiling.allowed_events),
       allowed_outbound_hosts: Arc::new(self.allowed_outbound_hosts.clamp_to(&ceiling.allowed_outbound_hosts)),
-      allowed_env: intersect(&self.allowed_env, &ceiling.allowed_env),
-      allowed_kv_stores: intersect(&self.allowed_kv_stores, &ceiling.allowed_kv_stores),
-      allowed_variables: intersect(&self.allowed_variables, &ceiling.allowed_variables),
-      allowed_provides: intersect(&self.allowed_provides, &ceiling.allowed_provides),
+      allowed_env: CapStringSet::intersect(&self.allowed_env, &ceiling.allowed_env),
+      allowed_kv_stores: CapStringSet::intersect(&self.allowed_kv_stores, &ceiling.allowed_kv_stores),
+      allowed_variables: CapStringSet::intersect(&self.allowed_variables, &ceiling.allowed_variables),
+      allowed_provides: CapStringSet::intersect(&self.allowed_provides, &ceiling.allowed_provides),
     }
   }
 

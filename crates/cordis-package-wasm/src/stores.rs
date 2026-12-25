@@ -2,7 +2,9 @@ use crate::WasmRpcCallerContext;
 use crate::wire::services::kv::{KvCasResult, KvListKeysPageResponse, KvSetEntry, KvVersionedValue};
 use cordis_core::lock::{read, write};
 use std::cmp::Reverse;
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeSet, BinaryHeap, HashMap};
+use std::hash::{BuildHasher, Hasher};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -37,9 +39,70 @@ struct KvEntry {
   version: u64,
 }
 
+#[derive(Clone, Copy)]
+struct FastKeyedBuildHasher {
+  k0: u64,
+  k1: u64,
+}
+
+impl Default for FastKeyedBuildHasher {
+  fn default() -> Self {
+    let rs = RandomState::new();
+    let k0 = rs.hash_one(0x9e37_79b9_7f4a_7c15u64) | 1;
+    let k1 = rs.hash_one(0xbf58_476d_1ce4_e5b9u64) | 1;
+    Self { k0, k1 }
+  }
+}
+
+struct FastKeyedHasher {
+  state: u64,
+  k1: u64,
+}
+
+impl FastKeyedHasher {
+  #[inline]
+  fn mix(&mut self, v: u64) {
+    let x = (self.state ^ v).wrapping_mul(self.k1);
+    self.state = x ^ (x >> 32);
+  }
+}
+
+impl Hasher for FastKeyedHasher {
+  #[inline]
+  fn finish(&self) -> u64 {
+    let x = self.state.wrapping_mul(0x94d0_49bb_1331_11ebu64);
+    x ^ (x >> 31)
+  }
+
+  #[inline]
+  fn write(&mut self, bytes: &[u8]) {
+    self.mix(bytes.len() as u64);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+      self.mix(u64::from_le_bytes(*chunk));
+    }
+    if !rem.is_empty() {
+      let mut tail = 0u64;
+      for (i, &b) in rem.iter().enumerate() {
+        tail |= u64::from(b) << (i * 8);
+      }
+      self.mix(tail);
+    }
+  }
+}
+
+impl BuildHasher for FastKeyedBuildHasher {
+  type Hasher = FastKeyedHasher;
+
+  #[inline]
+  fn build_hasher(&self) -> Self::Hasher {
+    FastKeyedHasher { state: self.k0, k1: self.k1 }
+  }
+}
+
 #[derive(Default)]
 struct StoreBucket {
-  entries: HashMap<Arc<str>, KvEntry>,
+  entries: HashMap<Arc<str>, KvEntry, FastKeyedBuildHasher>,
   sorted_keys: BTreeSet<Arc<str>>,
   sorted_keys_built: bool,
   bytes: usize,
@@ -57,7 +120,9 @@ impl StoreBucket {
   #[inline]
   fn get_live_lazy(&self, key: &str, now: &mut Option<Instant>, get_now: impl FnOnce() -> Instant) -> Option<&KvEntry> {
     let entry = self.entries.get(key)?;
-    if let Some(t) = entry.expires_at {
+    if self.live_ttl_entries != 0
+      && let Some(t) = entry.expires_at
+    {
       let cur = *now.get_or_insert_with(get_now);
       if t <= cur {
         return None;
@@ -606,8 +671,32 @@ impl KvStore {
     } else {
       None
     };
-    let bucket = self.inner.get_or_create_bucket(&store);
     let mut slot = Some(value);
+    {
+      let dir = read(&self.inner.stores);
+      if let Some(bucket) = dir.get(&store) {
+        let mut g = write(bucket);
+        if !g.expiry_heap.is_empty() {
+          let cur = *now.get_or_insert_with(|| self.inner.now());
+          let (rk, rb) = g.purge_expired(cur);
+          self.inner.apply_purged(rk, rb);
+        }
+        let v = slot.take().unwrap_or_default();
+        match self.inner.put_into_bucket(&store, &mut g, &key, v, expires_at) {
+          Ok(old) => {
+            drop(g);
+            drop(dir);
+            drop(old);
+            return Ok(());
+          }
+          Err(Err(fatal)) => return Err(fatal),
+          Err(Ok((_ge, returned))) => {
+            slot = Some(returned);
+          }
+        }
+      }
+    }
+    let bucket = self.inner.get_or_create_bucket(&store);
     let old = self.inner.retry_in_bucket_lazy(&bucket, &mut now, |g| {
       let v = slot.take().unwrap_or_default();
       self.inner.put_into_bucket(&store, g, &key, v, expires_at).map_err(|e| match e {
@@ -862,10 +951,11 @@ impl KvStore {
     if keys.is_empty() {
       return Ok(Vec::new());
     }
-    let Some(bucket) = self.inner.get_bucket(store) else {
+    let dir = read(&self.inner.stores);
+    let Some(bucket) = dir.get(store) else {
       return Ok(vec![None; keys.len()]);
     };
-    let g = read(&bucket);
+    let g = read(bucket);
     let now = (g.live_ttl_entries > 0).then(|| self.inner.now());
     let mut total_encoded = postcard_varint_len(keys.len());
     let mut values = Vec::with_capacity(keys.len());
@@ -1293,9 +1383,15 @@ pub(crate) fn check_kv_val_len(len: usize, max: usize) -> Result<(), String> {
 
 type VarProvider = Arc<dyn Fn(&WasmRpcCallerContext, &str) -> Option<String> + Send + Sync + 'static>;
 
+#[derive(Default)]
+struct VariablesInner {
+  values: HashMap<String, String>,
+  sorted_keys: Vec<String>,
+}
+
 #[derive(Clone, Default)]
 pub struct VariablesStore {
-  values: Arc<RwLock<HashMap<String, String>>>,
+  inner: Arc<RwLock<VariablesInner>>,
   provider: Option<VarProvider>,
 }
 
@@ -1313,46 +1409,57 @@ impl VariablesStore {
   }
 
   pub fn set(&self, key: impl Into<String>, value: impl Into<String>) {
-    write(&self.values).insert(key.into(), value.into());
+    let key = key.into();
+    let value = value.into();
+    let mut g = write(&self.inner);
+    if g.values.insert(key.clone(), value).is_none()
+      && let Err(pos) = g.sorted_keys.binary_search(&key)
+    {
+      g.sorted_keys.insert(pos, key);
+    }
   }
 
   pub fn get(&self, caller: &WasmRpcCallerContext, key: &str) -> Option<String> {
-    if let Some(v) = read(&self.values).get(key).cloned() {
+    if let Some(v) = read(&self.inner).values.get(key).cloned() {
       return Some(v);
     }
     self.provider.as_ref().and_then(|p| p(caller, key))
   }
 
   pub fn list_keys(&self, caller: &WasmRpcCallerContext) -> Vec<String> {
-    let values = read(&self.values);
-    let mut keys: Vec<String> = match caller.allowed_variables() {
-      Some(allowed) if allowed.len() <= values.len() => {
-        let mut out = Vec::with_capacity(allowed.len());
-        for k in allowed {
-          if values.contains_key(k) {
-            out.push(k.clone());
-          } else if let Some(provider) = &self.provider
-            && provider(caller, k).is_some()
-          {
-            out.push(k.clone());
-          }
-        }
-        out
-      }
+    let g = read(&self.inner);
+    match caller.allowed_variables() {
+      None => g.sorted_keys.clone(),
       Some(allowed) => {
-        let mut out: Vec<String> = values.keys().filter(|k| allowed.contains(*k)).cloned().collect();
-        if let Some(provider) = &self.provider {
+        if self.provider.is_none() && g.sorted_keys.len() <= allowed.len().saturating_mul(2) {
+          return g.sorted_keys.iter().filter(|k| allowed.contains(*k)).cloned().collect();
+        }
+        let mut keys: Vec<String> = if allowed.len() <= g.values.len() {
+          let mut out = Vec::with_capacity(allowed.len());
           for k in allowed {
-            if !values.contains_key(k) && provider(caller, k).is_some() {
+            if g.values.contains_key(k) {
+              out.push(k.clone());
+            } else if let Some(provider) = &self.provider
+              && provider(caller, k).is_some()
+            {
               out.push(k.clone());
             }
           }
-        }
-        out
+          out
+        } else {
+          let mut out: Vec<String> = g.values.keys().filter(|k| allowed.contains(*k)).cloned().collect();
+          if let Some(provider) = &self.provider {
+            for k in allowed {
+              if !g.values.contains_key(k) && provider(caller, k).is_some() {
+                out.push(k.clone());
+              }
+            }
+          }
+          out
+        };
+        keys.sort_unstable();
+        keys
       }
-      None => values.keys().filter(|k| caller.is_variable_allowed(k)).cloned().collect(),
-    };
-    keys.sort_unstable();
-    keys
+    }
   }
 }

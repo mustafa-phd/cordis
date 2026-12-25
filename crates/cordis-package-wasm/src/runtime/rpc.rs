@@ -1,4 +1,4 @@
-use super::capability::{CapabilitySource, OutboundHostMatcher, WasmCapabilitySet, format_capability_denial_with_source};
+use super::capability::{CapStringSet, CapabilitySource, OutboundHostMatcher, WasmCapabilitySet, format_capability_denial_with_source};
 use super::handle::{WasmPluginHandleSlot, WasmPluginObserver};
 use super::wire::{SharedWasmEvent, Wire};
 use crate::abi::is_reserved_service_name;
@@ -7,7 +7,7 @@ use cordis_core::lock::lock;
 use cordis_core::{Context, Disposable};
 use futures_util::future::BoxFuture;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::mpsc;
 use url::Url;
@@ -40,14 +40,40 @@ pub(super) struct PluginResourceRegistry {
   pub(super) max_provided_services: usize,
   pub(super) next_slot_id: AtomicU64,
   pub(super) service_epoch: Arc<AtomicU64>,
+  pub(super) service_listener_init: AtomicBool,
   pub(super) provide_lock: Mutex<()>,
   pub(super) inner: Mutex<RegistryInner>,
 }
 
 impl PluginResourceRegistry {
   pub(super) fn new(ctx: &Context, max_subscriptions: usize, max_provided_services: usize) -> Arc<Self> {
-    let service_epoch = Arc::new(AtomicU64::new(0));
-    let ep = Arc::clone(&service_epoch);
+    Arc::new(Self {
+      fiber_id: ctx.fiber().id(),
+      max_subscriptions,
+      max_provided_services,
+      next_slot_id: AtomicU64::new(1),
+      service_epoch: Arc::new(AtomicU64::new(0)),
+      service_listener_init: AtomicBool::new(false),
+      provide_lock: Mutex::new(()),
+      inner: Mutex::new(RegistryInner::default()),
+    })
+  }
+
+  #[inline]
+  pub(super) fn ensure_service_listener(&self, ctx: &Context) {
+    if self.service_listener_init.load(Ordering::Acquire) {
+      return;
+    }
+    self.register_service_listener_slow(ctx);
+  }
+
+  #[cold]
+  fn register_service_listener_slow(&self, ctx: &Context) {
+    let mut g = lock(&self.inner);
+    if g.closed || self.service_listener_init.load(Ordering::Relaxed) {
+      return;
+    }
+    let ep = Arc::clone(&self.service_epoch);
     let listener = ctx
       .on_service(move |_| {
         let _ = ep.try_update(Ordering::Release, Ordering::Acquire, |c| {
@@ -63,17 +89,11 @@ impl PluginResourceRegistry {
       })
       .ok();
     if listener.is_none() {
-      service_epoch.store(UNCACHED_SERVICE_EPOCH, Ordering::Release);
+      self.service_epoch.store(UNCACHED_SERVICE_EPOCH, Ordering::Release);
+    } else {
+      g.service_listener = listener;
     }
-    Arc::new(Self {
-      fiber_id: ctx.fiber().id(),
-      max_subscriptions,
-      max_provided_services,
-      next_slot_id: AtomicU64::new(1),
-      service_epoch,
-      provide_lock: Mutex::new(()),
-      inner: Mutex::new(RegistryInner { service_listener: listener, ..Default::default() }),
-    })
+    self.service_listener_init.store(true, Ordering::Release);
   }
 
   pub(super) fn fiber_id(&self) -> u64 {
@@ -208,11 +228,10 @@ pub struct WasmRpcCallerContext {
   pub(super) plugin_handle: Option<WasmPluginHandleSlot>,
   pub(super) capability_source: CapabilitySource,
   pub(super) fs_root: Option<Arc<str>>,
-  pub(super) capabilities: Option<WasmCapabilitySet>,
+  pub(super) capabilities: Option<Arc<WasmCapabilitySet>>,
   pub(super) limits: Arc<WasmResourceLimits>,
   pub(super) trusted: bool,
-  pub(super) active_event_hops: Arc<AtomicU8>,
-  pub(super) is_reapply: Arc<AtomicBool>,
+  pub(super) call_flags: Arc<AtomicU16>,
 }
 
 impl WasmRpcCallerContext {
@@ -227,13 +246,18 @@ impl WasmRpcCallerContext {
       capabilities: None,
       limits: Arc::new(WasmResourceLimits::default()),
       trusted: true,
-      active_event_hops: Arc::new(AtomicU8::new(0)),
-      is_reapply: Arc::new(AtomicBool::new(false)),
+      call_flags: Arc::new(AtomicU16::new(0)),
     }
   }
 
   pub fn for_plugin(owner_id: u64, allowed_events: Arc<HashSet<String>>, limits: &WasmResourceLimits) -> Self {
-    Self { owner_id: Some(owner_id), capabilities: Some(WasmCapabilitySet { allowed_events, ..WasmCapabilitySet::deny_all() }), limits: Arc::new(limits.clone()), trusted: false, ..Self::host() }
+    Self {
+      owner_id: Some(owner_id),
+      capabilities: Some(Arc::new(WasmCapabilitySet { allowed_events: CapStringSet::from_arc(allowed_events), ..WasmCapabilitySet::deny_all() })),
+      limits: Arc::new(limits.clone()),
+      trusted: false,
+      ..Self::host()
+    }
   }
 
   opt_builders! {
@@ -244,11 +268,21 @@ impl WasmRpcCallerContext {
     with_plugin_handle(v: WasmPluginHandleSlot) => plugin_handle = Some(v);
     with_trusted(t: bool) => trusted = t;
   }
+  #[inline]
   pub(super) fn set_active_event_hops(&self, h: u8) {
-    self.active_event_hops.store(h, Ordering::Release);
+    let cur = self.call_flags.load(Ordering::Relaxed);
+    let next = (cur & !0x00ff) | u16::from(h);
+    if next != cur {
+      self.call_flags.store(next, Ordering::Release);
+    }
   }
+  #[inline]
   pub(super) fn set_reapply(&self, reapply: bool) {
-    self.is_reapply.store(reapply, Ordering::Release);
+    let cur = self.call_flags.load(Ordering::Relaxed);
+    let next = if reapply { cur | 0x0100 } else { cur & !0x0100 };
+    if next != cur {
+      self.call_flags.store(next, Ordering::Release);
+    }
   }
 
   pub fn owner_id(&self) -> Option<u64> {
@@ -275,37 +309,40 @@ impl WasmRpcCallerContext {
   pub fn plugin_handle(&self) -> Option<&WasmPluginHandleSlot> {
     self.plugin_handle.as_ref()
   }
+  #[inline]
   pub fn active_event_hops(&self) -> u8 {
-    self.active_event_hops.load(Ordering::Acquire)
+    (self.call_flags.load(Ordering::Acquire) & 0x00ff) as u8
   }
+  #[inline]
   pub fn is_reapply(&self) -> bool {
-    self.is_reapply.load(Ordering::Acquire)
+    (self.call_flags.load(Ordering::Acquire) & 0x0100) != 0
   }
   pub fn allowed_variables(&self) -> Option<&HashSet<String>> {
-    self.capabilities.as_ref().map(|c| c.allowed_variables())
+    self.capabilities.as_deref().map(WasmCapabilitySet::allowed_variables)
   }
 
   pub(super) fn deny(&self, k: &str, t: &str, f: &str) -> String {
     format_capability_denial_with_source(self.plugin_name(), k, t, f, self.capability_source)
   }
 
-  pub(super) fn check_set(&self, kind: &str, target: &str, field: &str, get: impl FnOnce(&WasmCapabilitySet) -> &HashSet<String>) -> Result<(), String> {
-    if self.capabilities.as_ref().is_some_and(|c| !get(c).contains(target)) {
+  #[inline]
+  pub(super) fn check_set(&self, kind: &str, target: &str, field: &str, get: impl FnOnce(&WasmCapabilitySet) -> &CapStringSet) -> Result<(), String> {
+    if self.capabilities.as_deref().is_some_and(|c| !get(c).contains(target)) {
       return Err(self.deny(kind, target, field));
     }
     Ok(())
   }
 
   pub fn check_event_capability(&self, ev: &str) -> Result<(), String> {
-    self.check_set("event", ev, "allowed_events", WasmCapabilitySet::allowed_events)
+    self.check_set("event", ev, "allowed_events", |c| &c.allowed_events)
   }
 
   pub fn check_inject_capability(&self, service: &str) -> Result<(), String> {
-    self.check_set("injected service", service, "inject", WasmCapabilitySet::allowed_inject)
+    self.check_set("injected service", service, "inject", |c| &c.allowed_inject)
   }
 
   pub fn check_outbound_host(&self, url: &Url) -> Result<(), String> {
-    if self.capabilities.as_ref().is_some_and(|c| !c.allowed_outbound_hosts().is_allowed(url)) {
+    if self.capabilities.as_deref().is_some_and(|c| !c.allowed_outbound_hosts().is_allowed(url)) {
       let target = match (url.host_str(), url.port_or_known_default()) {
         (Some(h), Some(p)) => format!("{}://{h}:{p}", url.scheme()),
         (Some(h), None) => format!("{}://{h}", url.scheme()),
@@ -316,26 +353,28 @@ impl WasmRpcCallerContext {
     Ok(())
   }
 
+  #[inline]
   pub fn is_env_key_allowed(&self, k: &str) -> bool {
-    self.capabilities.as_ref().is_none_or(|c| c.allowed_env().contains(k))
+    self.capabilities.as_deref().is_none_or(|c| c.allowed_env.contains(k))
   }
   pub fn check_env_key(&self, k: &str) -> Result<(), String> {
-    self.check_set("env key", k, "allowed_env", WasmCapabilitySet::allowed_env)
+    self.check_set("env key", k, "allowed_env", |c| &c.allowed_env)
   }
 
   pub fn check_kv_store(&self, s: &str) -> Result<(), String> {
-    self.check_set("kv store", s, "allowed_kv_stores", WasmCapabilitySet::allowed_kv_stores)
+    self.check_set("kv store", s, "allowed_kv_stores", |c| &c.allowed_kv_stores)
   }
 
+  #[inline]
   pub fn is_variable_allowed(&self, k: &str) -> bool {
-    self.capabilities.as_ref().is_none_or(|c| c.allowed_variables().contains(k))
+    self.capabilities.as_deref().is_none_or(|c| c.allowed_variables.contains(k))
   }
   pub fn check_variable(&self, k: &str) -> Result<(), String> {
-    self.check_set("variable", k, "allowed_variables", WasmCapabilitySet::allowed_variables)
+    self.check_set("variable", k, "allowed_variables", |c| &c.allowed_variables)
   }
 
   pub(super) fn check_provide_capability(&self, service: &str) -> Result<(), String> {
-    self.check_set("provided service", service, "allowed_provides", WasmCapabilitySet::allowed_provides)?;
+    self.check_set("provided service", service, "allowed_provides", |c| &c.allowed_provides)?;
     if is_reserved_service_name(service) {
       return Err(format!("cannot provide reserved host service \"{service}\""));
     }
@@ -348,11 +387,11 @@ impl WasmRpcCallerContext {
 }
 
 macro_rules! caller_cap_setters {
-  ($($fn:ident($ty:ty) => $field:ident);+ $(;)?) => {
+  ($($fn:ident => $field:ident);+ $(;)?) => {
     impl WasmRpcCallerContext {
       $(
-        pub fn $fn(mut self, v: $ty) -> Self {
-          self.capabilities.get_or_insert_with(WasmCapabilitySet::deny_all).$field = v;
+        pub fn $fn(mut self, v: Arc<HashSet<String>>) -> Self {
+          Arc::make_mut(self.capabilities.get_or_insert_with(|| Arc::new(WasmCapabilitySet::deny_all()))).$field = CapStringSet::from_arc(v);
           self
         }
       )+
@@ -360,11 +399,17 @@ macro_rules! caller_cap_setters {
   };
 }
 caller_cap_setters! {
-  with_allowed_inject(Arc<HashSet<String>>) => allowed_inject;
-  with_allowed_outbound_hosts(Arc<OutboundHostMatcher>) => allowed_outbound_hosts;
-  with_allowed_env(Arc<HashSet<String>>) => allowed_env;
-  with_allowed_kv_stores(Arc<HashSet<String>>) => allowed_kv_stores;
-  with_allowed_variables(Arc<HashSet<String>>) => allowed_variables;
+  with_allowed_inject => allowed_inject;
+  with_allowed_env => allowed_env;
+  with_allowed_kv_stores => allowed_kv_stores;
+  with_allowed_variables => allowed_variables;
+}
+
+impl WasmRpcCallerContext {
+  pub fn with_allowed_outbound_hosts(mut self, v: Arc<OutboundHostMatcher>) -> Self {
+    Arc::make_mut(self.capabilities.get_or_insert_with(|| Arc::new(WasmCapabilitySet::deny_all()))).allowed_outbound_hosts = v;
+    self
+  }
 }
 
 macro_rules! caller_limit_getters {
