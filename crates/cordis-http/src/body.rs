@@ -155,6 +155,8 @@ pub struct ResponseBody {
   state: Arc<ResponseBodyState>,
   max_body_bytes: Option<usize>,
   declared_len: Option<u64>,
+  #[cfg(not(target_arch = "wasm32"))]
+  is_streaming: bool,
 }
 impl fmt::Debug for ResponseBody {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -168,7 +170,19 @@ impl Default for ResponseBody {
 }
 impl ResponseBody {
   fwd_methods! {
-    fn wrap(inner: BodyInner) -> Self { Self { state: Arc::new(ResponseBodyState { slot: Mutex::new(Some(inner)), cancelled: AtomicBool::new(false) }), max_body_bytes: None, declared_len: None } }
+    fn wrap(inner: BodyInner) -> Self {
+      #[cfg(not(target_arch = "wasm32"))]
+      let is_streaming = matches!(inner, BodyInner::Stream(_) | BodyInner::ReadyStream(_));
+      Self {
+        state: Arc::new(ResponseBodyState { slot: Mutex::new(Some(inner)), cancelled: AtomicBool::new(false) }),
+        max_body_bytes: None,
+        declared_len: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        is_streaming,
+      }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn is_streaming(&self) -> bool { self.is_streaming }
     pub fn empty() -> Self { Self::wrap(BodyInner::Empty) }
     pub fn from_stream<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(s: S) -> Self { Self::wrap(BodyInner::Stream(Box::pin(s))) }
     pub fn with_max_body_bytes(mut self, max: Option<usize>) -> Self { self.max_body_bytes = max; self }
@@ -391,13 +405,13 @@ pub(crate) fn maybe_decompress_response(resp: HttpResponse, max_body: Option<usi
   }
   #[cfg(not(target_arch = "wasm32"))]
   {
-    if matches!(resp.status, 100..=199 | 204 | 304)
-      || resp.meta.as_ref().is_some_and(|m| m.method.eq_ignore_ascii_case("HEAD"))
-      || (resp.headers.get("content-length").is_some_and(|v| v.trim() == "0") && !resp.headers.contains("transfer-encoding"))
-    {
+    if resp.headers.is_empty() || matches!(resp.status, 100..=199 | 204 | 304) || resp.meta.as_ref().is_some_and(|m| m.method.eq_ignore_ascii_case("HEAD")) {
       return Ok(resp);
     }
     let Some(ce) = resp.headers.get_ntex_joined(&ntex::http::header::CONTENT_ENCODING) else { return Ok(resp) };
+    if resp.headers.get_ntex_first(&ntex::http::header::CONTENT_LENGTH).is_some_and(|v| v.trim() == "0") && !resp.headers.contains_ntex(&ntex::http::header::TRANSFER_ENCODING) {
+      return Ok(resp);
+    }
     let mut encs = [CompressionEncoding::Gzip; 4];
     let mut enc_len = 0usize;
     for tok in ce.split(',').map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("identity")) {

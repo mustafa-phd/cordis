@@ -124,7 +124,11 @@ impl SsrfDnsCache {
       }
       Ok(ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect())
     };
-    if let Ok(ip) = norm.parse::<IpAddr>() {
+    let bytes = norm.as_bytes();
+    if !bytes.is_empty()
+      && (bytes[0].is_ascii_digit() || memchr::memchr(b':', bytes).is_some())
+      && let Ok(ip) = norm.parse::<IpAddr>()
+    {
       return check(&[ip]);
     }
     if is_blocked_hostname_norm(&norm, lb, true) {

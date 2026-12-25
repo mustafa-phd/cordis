@@ -2694,3 +2694,48 @@ async fn hot_path_perf_regression_headers_noproxy_and_base_url() {
   assert_eq!(body.content_length(), Some(13));
   assert!(body.is_replayable());
 }
+
+#[test]
+fn round2_perf_fast_paths_preserve_edge_cases() {
+  use cordis_http::{HostPatternSet, IpRange, decode_percent_lenient, decode_percent_strict, sanitize_parsed_url};
+  // 1. sanitize_url fast path vs WHATWG normalization fallback (default ports, dot-segments, uppercase host, missing slash)
+  assert_eq!(sanitize_url("https://u:p@example.com:8443/a/b?c=1"), "https://example.com:8443/a/b?c=1");
+  assert_eq!(sanitize_url("https://u:p@example.com:443/a/b"), "https://example.com/a/b");
+  assert_eq!(sanitize_url("http://u:p@example.com:80/a/../b"), "http://example.com/b");
+  assert_eq!(sanitize_url("https://u:p@EXAMPLE.COM"), "https://example.com/");
+  assert_eq!(sanitize_parsed_url(&Url::parse("https://u:p@example.com:8443/x").unwrap()), "https://example.com:8443/x");
+  // 2. Single-pass percent decoding (strict + lenient)
+  assert_eq!(decode_percent_strict("hello%20world%2F%E2%9C%93").unwrap(), "hello world/\u{2713}");
+  assert!(decode_percent_strict("bad%2G").is_err());
+  assert!(decode_percent_strict("trunc%2").is_err());
+  assert_eq!(decode_percent_lenient("a%20b%ZZc%2").as_ref(), "a b%ZZc%2");
+  // 3. HostPatternSet merged adjacent CIDRs + >8 CIDR binary search + >8 IP/domain promotion
+  let cidrs: Vec<IpRange> = (10u8..22u8).map(|o| IpRange::parse(&format!("{o}.0.0.0/8")).unwrap()).collect();
+  let set = HostPatternSet::from_ip_ranges(cidrs);
+  assert!(set.matches_ip_addr(IpAddr::V4(Ipv4Addr::new(15, 1, 2, 3))));
+  assert!(!set.matches_ip_addr(IpAddr::V4(Ipv4Addr::new(9, 1, 2, 3))));
+  assert!(!set.matches_ip_addr(IpAddr::V4(Ipv4Addr::new(22, 0, 0, 1))));
+  let many_domains = (0..12).map(|i| format!("svc{i}.internal.test")).collect::<Vec<_>>().join(",");
+  let proxy = ProxyConfig::all("http://proxy.test:8080").with_no_proxy(many_domains);
+  assert!(proxy.resolve_for(&Url::parse("https://sub.svc11.internal.test/x").unwrap()).unwrap().is_none());
+  assert!(proxy.resolve_for(&Url::parse("https://other.external.test/x").unwrap()).unwrap().is_some());
+  // 4. HeaderPatch Empty -> One -> Many CoW + mutation cache invalidation + serde round-trip
+  let p1 = HeaderPatch::new().set("X-A", "1");
+  let mut p2 = p1.clone();
+  p2.push_set("X-B", "2");
+  let mut h1 = HttpHeaders::new();
+  p1.apply_to(&mut h1);
+  assert_eq!(h1.get("x-a"), Some("1"));
+  assert_eq!(h1.get("x-b"), None);
+  let mut h2 = HttpHeaders::new();
+  p2.apply_to(&mut h2);
+  assert_eq!(h2.get("x-a"), Some("1"));
+  assert_eq!(h2.get("x-b"), Some("2"));
+  let mut p3 = p2.clone();
+  p3.push_set("X-B", "3");
+  let mut h3 = HttpHeaders::new();
+  p3.apply_to(&mut h3);
+  assert_eq!(h3.get("x-b"), Some("3"));
+  let json = serde_json::to_string(&p3).unwrap();
+  assert_eq!(serde_json::from_str::<HeaderPatch>(&json).unwrap(), p3);
+}

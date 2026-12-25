@@ -50,7 +50,21 @@ const AUTHORITY_TARGET_CAP: usize = 4096;
 crate::fwd_methods! {
   fn net_err(m: &str, u: &str, r: impl Into<String>) -> HttpError { HttpError::network(m, u, r, None) }
   fn join_handles(hs: Vec<JoinHandle<()>>) { for h in hs { let _ = h.join(); } }
-  fn hash_ascii_lower(s: &str, h: &mut impl Hasher) { s.len().hash(h); for b in s.bytes() { b.to_ascii_lowercase().hash(h); } }
+  fn hash_ascii_lower(s: &str, h: &mut impl Hasher) {
+    let bytes = s.as_bytes();
+    bytes.len().hash(h);
+    if !bytes.iter().any(u8::is_ascii_uppercase) {
+      h.write(bytes);
+      return;
+    }
+    let mut buf = [0u8; 64];
+    for chunk in bytes.chunks(64) {
+      for (dst, &b) in buf.iter_mut().zip(chunk) {
+        *dst = b.to_ascii_lowercase();
+      }
+      h.write(&buf[..chunk.len()]);
+    }
+  }
   fn client_shared_cfg(tag: &'static str, no_ka: bool, lifetime_secs: Option<u16>) -> SharedCfg { let mut cfg = ClientConfig::new().set_response_timeout(Millis::ZERO); cfg = if no_ka { cfg.set_h1_keepalive(Seconds::ZERO) } else if let Some(lt) = lifetime_secs { cfg.set_h1_keepalive(Seconds((H1_KEEP_ALIVE_SECS as u16).min(lt))).set_h1_lifetime(Seconds(lt)).set_h2_lifetime(Seconds(lt)) } else { cfg.set_h1_keepalive(Seconds(H1_KEEP_ALIVE_SECS as u16)) }; SharedCfg::new(tag).add(cfg).add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build() }
   fn is_stale_disconnect(e: &ClientError) -> bool { match e { ClientError::Connect(ntex::client::error::ConnectError::Disconnected(None)) => true, ClientError::Connect(ntex::client::error::ConnectError::Disconnected(Some(io_e))) | ClientError::Send(io_e) => matches!(io_e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionAborted), _ => false } }
 }
@@ -776,6 +790,9 @@ fn run_worker(mut rx: mpsc::UnboundedReceiver<WorkerCmd>, max_pool: usize, dns: 
 }
 
 fn validate_request_headers(headers: &HttpHeaders) -> Result<(), HttpError> {
+  if headers.is_empty() {
+    return Ok(());
+  }
   let map = headers.as_ntex();
   if map.get_all(&HOST).any(|v| v.is_empty() || v.as_bytes().iter().any(|&b| b <= 0x20 || b"/?#@".contains(&b))) {
     return Err(HttpError::config_error("invalid HTTP header 'host'"));
@@ -1041,9 +1058,9 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
     }
     let (status, status_text) = (resp.status().as_u16(), resp.status().canonical_reason().unwrap_or("").to_owned());
     let resp_headers = HttpHeaders::from_ntex_owned(std::mem::take(resp.headers_mut()));
-    let is_upgrade = status == 101 || resp_headers.get_all_iter("connection").any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade")));
-    let decl_len = resp_headers.get("content-length").and_then(|v| v.trim().parse::<u64>().ok());
-    let is_empty = method == Method::HEAD || matches!(status, 204 | 304) || (decl_len == Some(0) && !resp_headers.contains("transfer-encoding"));
+    let is_upgrade = status == 101 || resp_headers.as_ntex().get_all(&CONNECTION).any(|v| v.to_str().is_ok_and(|s| s.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))));
+    let decl_len = resp_headers.get_ntex_first(&CONTENT_LENGTH).and_then(|v| v.trim().parse::<u64>().ok());
+    let is_empty = method == Method::HEAD || matches!(status, 204 | 304) || (decl_len == Some(0) && !resp_headers.contains_ntex(&TRANSFER_ENCODING));
     Ok((resp, status, status_text, resp_headers, decl_len, is_empty, is_upgrade))
   };
   let Some(head_res) = select_until(head_fut, reply.closed()).await else {

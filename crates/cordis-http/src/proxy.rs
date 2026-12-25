@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -151,20 +151,94 @@ impl PortMatcher {
   }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum CidrBucket<T: Copy + Eq + std::hash::Hash> {
-  Small(Vec<T>),
-  Large(HashSet<T>),
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum IpTable {
+  #[default]
+  Empty,
+  Small(Vec<(IpAddr, PortMatcher)>),
+  Large(HashMap<IpAddr, PortMatcher>),
 }
-impl<T: Copy + Eq + std::hash::Hash> CidrBucket<T> {
-  fn from_set(set: HashSet<T>) -> Self {
-    if set.len() <= 8 { Self::Small(set.into_iter().collect()) } else { Self::Large(set) }
+impl IpTable {
+  #[inline]
+  fn is_empty(&self) -> bool {
+    matches!(self, Self::Empty)
   }
   #[inline]
-  fn contains(&self, v: T) -> bool {
+  fn get(&self, ip: &IpAddr) -> Option<&PortMatcher> {
     match self {
-      Self::Small(list) => list.contains(&v),
-      Self::Large(set) => set.contains(&v),
+      Self::Empty => None,
+      Self::Small(list) => list.iter().find_map(|(k, v)| (k == ip).then_some(v)),
+      Self::Large(map) => map.get(ip),
+    }
+  }
+  fn insert_port(&mut self, ip: IpAddr, port: Option<u16>) {
+    let new_pm = || match port {
+      None => PortMatcher::Any,
+      Some(p) => PortMatcher::Single(p),
+    };
+    match self {
+      Self::Empty => *self = Self::Small(vec![(ip, new_pm())]),
+      Self::Small(list) => {
+        if let Some((_, pm)) = list.iter_mut().find(|(k, _)| *k == ip) {
+          pm.add(port);
+        } else if list.len() < 8 {
+          let idx = list.partition_point(|(k, _)| *k < ip);
+          list.insert(idx, (ip, new_pm()));
+        } else {
+          let mut map: HashMap<IpAddr, PortMatcher> = list.drain(..).collect();
+          map.insert(ip, new_pm());
+          *self = Self::Large(map);
+        }
+      }
+      Self::Large(map) => HostPatternSet::insert_port(map, ip, port),
+    }
+  }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum DomainTable {
+  #[default]
+  Empty,
+  Small(Vec<(String, PortMatcher)>),
+  Large(HashMap<String, PortMatcher>),
+}
+impl DomainTable {
+  #[inline]
+  fn is_empty(&self) -> bool {
+    matches!(self, Self::Empty)
+  }
+  #[inline]
+  fn get(&self, key: &str) -> Option<&PortMatcher> {
+    match self {
+      Self::Empty => None,
+      Self::Small(list) => {
+        let kb = key.as_bytes();
+        let klen = kb.len();
+        list.iter().find_map(|(k, v)| (k.len() == klen && k.as_bytes() == kb).then_some(v))
+      }
+      Self::Large(map) => map.get(key),
+    }
+  }
+  fn insert_port(&mut self, key: String, port: Option<u16>) {
+    let new_pm = || match port {
+      None => PortMatcher::Any,
+      Some(p) => PortMatcher::Single(p),
+    };
+    match self {
+      Self::Empty => *self = Self::Small(vec![(key, new_pm())]),
+      Self::Small(list) => {
+        if let Some((_, pm)) = list.iter_mut().find(|(k, _)| *k == key) {
+          pm.add(port);
+        } else if list.len() < 8 {
+          let idx = list.partition_point(|(k, _)| *k < key);
+          list.insert(idx, (key, new_pm()));
+        } else {
+          let mut map: HashMap<String, PortMatcher> = list.drain(..).collect();
+          map.insert(key, new_pm());
+          *self = Self::Large(map);
+        }
+      }
+      Self::Large(map) => HostPatternSet::insert_port(map, key, port),
     }
   }
 }
@@ -172,13 +246,16 @@ impl<T: Copy + Eq + std::hash::Hash> CidrBucket<T> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostPatternSet {
   wildcard: bool,
-  ips: HashMap<IpAddr, PortMatcher>,
-  exact: HashMap<String, PortMatcher>,
-  suffixes: HashMap<String, PortMatcher>,
+  ips: IpTable,
+  exact: DomainTable,
+  suffixes: DomainTable,
+  min_suffix_len: usize,
+  max_suffix_len: usize,
+  suffix_len_mask: u64,
   any_v4: bool,
   any_v6: bool,
-  v4_cidrs: Vec<(u32, CidrBucket<u32>)>,
-  v6_cidrs: Vec<(u128, CidrBucket<u128>)>,
+  v4_cidrs: Vec<(u32, u32)>,
+  v6_cidrs: Vec<(u128, u128)>,
 }
 enum ParsedHost<'a> {
   Ip(IpAddr, Option<u16>),
@@ -195,6 +272,18 @@ impl HostPatternSet {
         });
       }
     }
+  }
+  fn insert_suffix(&mut self, domain: String, port: Option<u16>) {
+    let len = domain.len();
+    if self.suffixes.is_empty() {
+      self.min_suffix_len = len;
+      self.max_suffix_len = len;
+    } else {
+      self.min_suffix_len = self.min_suffix_len.min(len);
+      self.max_suffix_len = self.max_suffix_len.max(len);
+    }
+    self.suffix_len_mask |= 1u64 << (len & 63);
+    self.suffixes.insert_port(domain, port);
   }
   fn parse_host_token(raw: &str) -> Option<ParsedHost<'_>> {
     let s = raw.trim();
@@ -220,24 +309,43 @@ impl HostPatternSet {
     (!norm.is_empty()).then_some(ParsedHost::Domain(norm, port))
   }
   fn compile_cidrs(&mut self, ranges: impl IntoIterator<Item = IpRange>) {
-    let (mut m4, mut m6): (BTreeMap<u8, HashSet<u32>>, BTreeMap<u8, HashSet<u128>>) = Default::default();
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
     for range in ranges {
       match range.0 {
         IpNet::V4(n) if n.prefix_len() == 0 => self.any_v4 = true,
-        IpNet::V4(n) => {
-          m4.entry(n.prefix_len()).or_default().insert(u32::from(n.network()));
-        }
+        IpNet::V4(n) => v4.push((u32::from(n.network()), u32::from(n.broadcast()))),
         IpNet::V6(n) if n.prefix_len() == 0 => self.any_v6 = true,
-        IpNet::V6(n) => {
-          m6.entry(n.prefix_len()).or_default().insert(u128::from(n.network()));
-        }
+        IpNet::V6(n) => v6.push((u128::from(n.network()), u128::from(n.broadcast()))),
       }
     }
-    if !self.any_v4 {
-      self.v4_cidrs = m4.into_iter().rev().map(|(p, s)| (u32::from(Ipv4Net::new_assert(Ipv4Addr::UNSPECIFIED, p).netmask()), CidrBucket::from_set(s))).collect();
+    if !self.any_v4 && !v4.is_empty() {
+      v4.sort_unstable();
+      let mut merged: Vec<(u32, u32)> = Vec::with_capacity(v4.len());
+      for (lo, hi) in v4 {
+        if let Some(last) = merged.last_mut()
+          && lo <= last.1.saturating_add(1)
+        {
+          last.1 = last.1.max(hi);
+        } else {
+          merged.push((lo, hi));
+        }
+      }
+      self.v4_cidrs = merged;
     }
-    if !self.any_v6 {
-      self.v6_cidrs = m6.into_iter().rev().map(|(p, s)| (u128::from(Ipv6Net::new_assert(Ipv6Addr::UNSPECIFIED, p).netmask()), CidrBucket::from_set(s))).collect();
+    if !self.any_v6 && !v6.is_empty() {
+      v6.sort_unstable();
+      let mut merged: Vec<(u128, u128)> = Vec::with_capacity(v6.len());
+      for (lo, hi) in v6 {
+        if let Some(last) = merged.last_mut()
+          && lo <= last.1.saturating_add(1)
+        {
+          last.1 = last.1.max(hi);
+        } else {
+          merged.push((lo, hi));
+        }
+      }
+      self.v6_cidrs = merged;
     }
   }
   crate::fwd_methods! {
@@ -254,7 +362,12 @@ impl HostPatternSet {
             return false;
           }
           let bits = u32::from(a);
-          self.v4_cidrs.iter().any(|(m, s)| s.contains(bits & *m))
+          if self.v4_cidrs.len() <= 8 {
+            self.v4_cidrs.iter().any(|&(lo, hi)| bits >= lo && bits <= hi)
+          } else {
+            let idx = self.v4_cidrs.partition_point(|&(lo, _)| lo <= bits);
+            idx > 0 && bits <= self.v4_cidrs[idx - 1].1
+          }
         }
         IpAddr::V6(a) => {
           if self.any_v6 {
@@ -264,7 +377,12 @@ impl HostPatternSet {
             return false;
           }
           let bits = u128::from(a);
-          self.v6_cidrs.iter().any(|(m, s)| s.contains(bits & *m))
+          if self.v6_cidrs.len() <= 8 {
+            self.v6_cidrs.iter().any(|&(lo, hi)| bits >= lo && bits <= hi)
+          } else {
+            let idx = self.v6_cidrs.partition_point(|&(lo, _)| lo <= bits);
+            idx > 0 && bits <= self.v6_cidrs[idx - 1].1
+          }
         }
       }
     }
@@ -282,13 +400,17 @@ impl HostPatternSet {
     if !self.exact.is_empty() && self.exact.get(norm).is_some_and(|pm| pm.matches(port)) {
       return true;
     }
-    if self.suffixes.is_empty() {
+    if self.suffixes.is_empty() || norm.len() <= self.min_suffix_len {
       return false;
     }
     let mut rest = norm;
     while let Some(dot) = memchr::memchr(b'.', rest.as_bytes()) {
       let suffix = &rest[dot + 1..];
-      if self.suffixes.get(suffix).is_some_and(|pm| pm.matches(port)) {
+      let slen = suffix.len();
+      if slen < self.min_suffix_len {
+        break;
+      }
+      if slen <= self.max_suffix_len && (self.suffix_len_mask & (1u64 << (slen & 63))) != 0 && self.suffixes.get(suffix).is_some_and(|pm| pm.matches(port)) {
         return true;
       }
       rest = suffix;
@@ -312,7 +434,7 @@ impl HostPatternSet {
         if no_proxy && port == Some(0) {
           return Err(format!("invalid port in no_proxy entry '{entry}'"));
         }
-        Self::insert_port(&mut self.ips, ip, if no_proxy { port } else { None });
+        self.ips.insert_port(ip, if no_proxy { port } else { None });
       }
       ParsedHost::Domain(host, port) => {
         if no_proxy {
@@ -323,14 +445,14 @@ impl HostPatternSet {
           if domain.is_empty() || domain.contains('*') {
             return Err(format!("invalid host in no_proxy entry '{entry}'"));
           }
-          Self::insert_port(&mut self.exact, domain.to_owned(), port);
-          Self::insert_port(&mut self.suffixes, domain.to_owned(), port);
+          self.exact.insert_port(domain.to_owned(), port);
+          self.insert_suffix(domain.to_owned(), port);
         } else if let Some(suf) = host.strip_prefix("*.") {
           if !suf.is_empty() && !suf.contains('*') {
-            Self::insert_port(&mut self.suffixes, suf.to_owned(), None);
+            self.insert_suffix(suf.to_owned(), None);
           }
         } else if !host.contains('*') {
-          Self::insert_port(&mut self.exact, host.into_owned(), None);
+          self.exact.insert_port(host.into_owned(), None);
         }
       }
     }
@@ -360,23 +482,17 @@ impl HostPatternSet {
   }
 }
 
-pub(crate) fn parse_no_proxy_matcher(rules: &str) -> Result<Option<Arc<HostPatternSet>>, String> {
-  thread_local! {
-    static TLS_CACHE: RefCell<Option<(String, Arc<HostPatternSet>)>> = const { RefCell::new(None) };
-  }
-  static CACHE: LazyLock<Mutex<cordis_core::LruCache<String, Arc<HostPatternSet>>>> = LazyLock::new(|| Mutex::new(cordis_core::LruCache::with_capacity(64)));
-  let trimmed = rules.trim();
-  if trimmed.is_empty() {
-    return Ok(None);
-  }
-  if let Some(hit) = TLS_CACHE.with(|c| c.borrow().as_ref().filter(|(k, _)| k.as_str() == trimmed).map(|(_, v)| Arc::clone(v))) {
-    return Ok(Some(hit));
-  }
-  if let Ok(mut guard) = CACHE.lock()
+thread_local! {
+  static NO_PROXY_TLS_CACHE: RefCell<Option<(String, Arc<HostPatternSet>)>> = const { RefCell::new(None) };
+}
+static NO_PROXY_GLOBAL_CACHE: LazyLock<Mutex<cordis_core::LruCache<String, Arc<HostPatternSet>>>> = LazyLock::new(|| Mutex::new(cordis_core::LruCache::with_capacity(64)));
+
+fn compile_and_cache_no_proxy(trimmed: &str) -> Result<Option<Arc<HostPatternSet>>, String> {
+  if let Ok(mut guard) = NO_PROXY_GLOBAL_CACHE.lock()
     && let Some(hit) = guard.get(trimmed)
   {
     let arc = Arc::clone(hit);
-    TLS_CACHE.with(|c| *c.borrow_mut() = Some((trimmed.to_owned(), Arc::clone(&arc))));
+    NO_PROXY_TLS_CACHE.with(|c| *c.borrow_mut() = Some((trimmed.to_owned(), Arc::clone(&arc))));
     return Ok(Some(arc));
   }
   let (mut set, mut cidrs) = (HostPatternSet::default(), Vec::new());
@@ -388,11 +504,34 @@ pub(crate) fn parse_no_proxy_matcher(rules: &str) -> Result<Option<Arc<HostPatte
     return Ok(None);
   }
   let arc = Arc::new(set);
-  if let Ok(mut guard) = CACHE.lock() {
+  if let Ok(mut guard) = NO_PROXY_GLOBAL_CACHE.lock() {
     guard.insert(trimmed.to_owned(), Arc::clone(&arc));
   }
-  TLS_CACHE.with(|c| *c.borrow_mut() = Some((trimmed.to_owned(), Arc::clone(&arc))));
+  NO_PROXY_TLS_CACHE.with(|c| *c.borrow_mut() = Some((trimmed.to_owned(), Arc::clone(&arc))));
   Ok(Some(arc))
+}
+
+pub(crate) fn parse_no_proxy_matcher(rules: &str) -> Result<Option<Arc<HostPatternSet>>, String> {
+  let trimmed = rules.trim();
+  if trimmed.is_empty() {
+    return Ok(None);
+  }
+  if let Some(hit) = NO_PROXY_TLS_CACHE.with(|c| c.borrow().as_ref().filter(|(k, _)| k.as_str() == trimmed).map(|(_, v)| Arc::clone(v))) {
+    return Ok(Some(hit));
+  }
+  compile_and_cache_no_proxy(trimmed)
+}
+
+#[inline]
+fn matches_no_proxy_cached(rules: &str, url: &Url) -> Result<bool, String> {
+  let trimmed = rules.trim();
+  if trimmed.is_empty() {
+    return Ok(false);
+  }
+  if let Some(matched) = NO_PROXY_TLS_CACHE.with(|c| c.borrow().as_ref().filter(|(k, _)| k.as_str() == trimmed).map(|(_, v)| v.matches_url(url))) {
+    return Ok(matched);
+  }
+  Ok(compile_and_cache_no_proxy(trimmed)?.is_some_and(|m| m.matches_url(url)))
 }
 
 fn cached_resolved_proxy(raw: &str) -> Result<ResolvedProxy, HttpError> {
@@ -469,8 +608,7 @@ impl ProxyConfig {
   }
   pub fn resolve_for(&self, url: &Url) -> Result<Option<ResolvedProxy>, HttpError> {
     if let Some(np) = self.no_proxy.as_deref()
-      && let Some(matcher) = parse_no_proxy_matcher(np).map_err(HttpError::config_error)?
-      && matcher.matches_url(url)
+      && matches_no_proxy_cached(np, url).map_err(HttpError::config_error)?
     {
       return Ok(None);
     }

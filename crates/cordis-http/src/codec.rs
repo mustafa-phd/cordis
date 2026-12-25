@@ -43,6 +43,9 @@ struct LimWriter {
   exceeded: Option<&'static str>,
 }
 impl LimWriter {
+  fn with_capacity(cap: usize) -> Self {
+    Self { buf: Vec::with_capacity(cap), rem: None, reason: "", exceeded: None }
+  }
   crate::fwd_methods! {
     fn set(&mut self, b: Budget) { (self.rem, self.reason, self.exceeded) = (b.0, b.1, None); }
     fn map_err(&self, e: io::Error) -> HttpError { self.exceeded.map_or_else(|| HttpError::decode_error(format!("decompress: {e}")), HttpError::decode_error) }
@@ -166,6 +169,129 @@ impl StreamDecoder {
   }
 }
 
+#[inline]
+fn looks_like_zlib(data: &[u8]) -> bool {
+  data.len() >= 2 && (data[0] & 0x0F) == 8 && (data[0] >> 4) <= 7 && u16::from_be_bytes([data[0], data[1]]).is_multiple_of(31)
+}
+
+fn decompress_hint(enc: CompressionEncoding, data: &[u8], b: Budget) -> usize {
+  let raw_hint = if enc == CompressionEncoding::Gzip && data.len() >= 18 {
+    let isize_hint = u32::from_le_bytes([data[data.len() - 4], data[data.len() - 3], data[data.len() - 2], data[data.len() - 1]]) as usize;
+    if isize_hint > 0 { isize_hint } else { data.len().saturating_mul(4) }
+  } else {
+    data.len().saturating_mul(4)
+  };
+  raw_hint.min(b.0.unwrap_or(usize::MAX)).min(256 * 1024)
+}
+
+fn inflate_with_tls(input: &[u8], zlib_header: bool, b: Budget, out: &mut Vec<u8>) -> Result<usize, HttpError> {
+  thread_local! {
+    static TLS_DECOMPRESS: std::cell::RefCell<Option<flate2::Decompress>> = const { std::cell::RefCell::new(None) };
+  }
+  let cap_limit = b.0.map(|rem| out.len().saturating_add(rem));
+  TLS_DECOMPRESS.with(|cell| {
+    let mut slot = cell.borrow_mut();
+    let dec = match slot.as_mut() {
+      Some(d) => {
+        d.reset(zlib_header);
+        d
+      }
+      None => slot.insert(flate2::Decompress::new(zlib_header)),
+    };
+    let mut in_pos = 0usize;
+    loop {
+      if out.len() == out.capacity() {
+        let next_cap = if let Some(limit) = cap_limit {
+          if out.len() >= limit {
+            // Probe with 1 extra byte to detect whether the stream still has output bytes (bomb) or is at stream end.
+            let mut probe = [0u8; 1];
+            let before_in = dec.total_in();
+            let before_out = dec.total_out();
+            let status = dec.decompress(&input[in_pos..], &mut probe, flate2::FlushDecompress::Finish).map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
+            in_pos += (dec.total_in() - before_in) as usize;
+            if dec.total_out() > before_out {
+              return Err(HttpError::decode_error(b.1));
+            }
+            if status == flate2::Status::StreamEnd {
+              return Ok(in_pos);
+            }
+            return Err(HttpError::decode_error("decompress: truncated stream"));
+          }
+          (out.capacity().max(256).saturating_mul(2)).min(limit)
+        } else {
+          out.capacity().max(256).saturating_mul(2)
+        };
+        out.reserve(next_cap - out.len());
+      }
+      let before_in = dec.total_in();
+      let status = dec.decompress_vec(&input[in_pos..], out, flate2::FlushDecompress::None).map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
+      let consumed = (dec.total_in() - before_in) as usize;
+      in_pos += consumed;
+      if let Some(limit) = cap_limit
+        && out.len() > limit
+      {
+        return Err(HttpError::decode_error(b.1));
+      }
+      match status {
+        flate2::Status::StreamEnd => return Ok(in_pos),
+        flate2::Status::Ok | flate2::Status::BufError => {
+          if in_pos >= input.len() && out.len() < out.capacity() {
+            let before_in2 = dec.total_in();
+            let st2 = dec.decompress_vec(&[], out, flate2::FlushDecompress::Finish).map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
+            in_pos += (dec.total_in() - before_in2) as usize;
+            if let Some(limit) = cap_limit
+              && out.len() > limit
+            {
+              return Err(HttpError::decode_error(b.1));
+            }
+            if st2 == flate2::Status::StreamEnd {
+              return Ok(in_pos);
+            }
+            if out.len() < out.capacity() {
+              return Err(HttpError::decode_error("decompress: truncated stream"));
+            }
+          }
+        }
+      }
+    }
+  })
+}
+
+fn parse_gzip_header(data: &[u8]) -> Result<usize, HttpError> {
+  if data.len() < 18 || data[0] != 0x1f || data[1] != 0x8b || data[2] != 8 {
+    return Err(HttpError::decode_error("decompress: invalid gzip header"));
+  }
+  let flg = data[3];
+  if (flg & 0xE0) != 0 {
+    return Err(HttpError::decode_error("decompress: reserved gzip header flags"));
+  }
+  let mut pos = 10usize;
+  if (flg & 0x04) != 0 {
+    if pos + 2 > data.len() {
+      return Err(HttpError::decode_error("decompress: truncated gzip extra field"));
+    }
+    let xlen = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+    pos += 2 + xlen;
+  }
+  if (flg & 0x08) != 0 {
+    let nul =
+      memchr::memchr(0, data.get(pos..).ok_or_else(|| HttpError::decode_error("decompress: truncated gzip fname"))?).ok_or_else(|| HttpError::decode_error("decompress: truncated gzip fname"))?;
+    pos += nul + 1;
+  }
+  if (flg & 0x10) != 0 {
+    let nul = memchr::memchr(0, data.get(pos..).ok_or_else(|| HttpError::decode_error("decompress: truncated gzip fcomment"))?)
+      .ok_or_else(|| HttpError::decode_error("decompress: truncated gzip fcomment"))?;
+    pos += nul + 1;
+  }
+  if (flg & 0x02) != 0 {
+    pos += 2;
+  }
+  if pos + 8 > data.len() {
+    return Err(HttpError::decode_error("decompress: truncated gzip header"));
+  }
+  Ok(pos)
+}
+
 pub fn decompress_bytes(enc: CompressionEncoding, data: &[u8], max_body: Option<usize>, max_ratio: Option<usize>) -> Result<Vec<u8>, HttpError> {
   if data.is_empty() {
     return Ok(Vec::new());
@@ -174,7 +300,61 @@ pub fn decompress_bytes(enc: CompressionEncoding, data: &[u8], max_body: Option<
     return Err(HttpError::decode_error("compressed body exceeded max_body_bytes"));
   }
   let b = Budget::compute(max_body, max_ratio, data.len(), 0)?;
-  let out = StreamDecoder::new(enc).push_and_finish(data, b)?;
+  let cap = decompress_hint(enc, data, b);
+  let out = match enc {
+    CompressionEncoding::Gzip => {
+      let mut out = Vec::with_capacity(cap);
+      let mut rem = data;
+      let mut cur_b = b;
+      while !rem.is_empty() {
+        let hdr_len = parse_gzip_header(rem)?;
+        let body = &rem[hdr_len..];
+        let start_out = out.len();
+        let consumed = inflate_with_tls(body, false, cur_b, &mut out)?;
+        let trailer = body.get(consumed..consumed + 8).ok_or_else(|| HttpError::decode_error("decompress: truncated gzip trailer"))?;
+        let expected_crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+        let expected_isize = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
+        let member_out = &out[start_out..];
+        let mut crc = flate2::Crc::new();
+        crc.update(member_out);
+        if crc.sum() != expected_crc || (member_out.len() as u32) != expected_isize {
+          return Err(HttpError::decode_error("decompress: corrupt gzip checksum"));
+        }
+        cur_b = cur_b.consume(member_out.len())?;
+        rem = &body[consumed + 8..];
+      }
+      out
+    }
+    CompressionEncoding::Deflate => {
+      let mut out = Vec::with_capacity(cap);
+      if looks_like_zlib(data) {
+        match inflate_with_tls(data, true, b, &mut out) {
+          Ok(_) => {
+            Budget::compute(max_body, max_ratio, data.len(), out.len())?;
+            return Ok(out);
+          }
+          Err(e) if !b.1.is_empty() && e.message() == b.1 => return Err(e),
+          Err(zlib_err) => {
+            out.clear();
+            match inflate_with_tls(data, false, b, &mut out) {
+              Ok(_) => out,
+              Err(_) => return Err(zlib_err),
+            }
+          }
+        }
+      } else {
+        inflate_with_tls(data, false, b, &mut out)?;
+        out
+      }
+    }
+    CompressionEncoding::Br => {
+      let mut w = LimWriter::with_capacity(cap);
+      w.set(b);
+      let mut d = brotli::DecompressorWriter::new(w, 4096);
+      d.write_all(data).map_err(|e| d.get_ref().map_err(e))?;
+      d.into_inner().map(|w| w.buf).map_err(|w| HttpError::decode_error(w.exceeded.unwrap_or("decompress: brotli truncated")))?
+    }
+  };
   Budget::compute(max_body, max_ratio, data.len(), out.len())?;
   Ok(out)
 }
