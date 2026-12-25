@@ -17,14 +17,12 @@ use bytes::Bytes;
 use cordis_core::Context;
 #[cfg(feature = "tls")]
 use cordis_http::HttpTlsConfig;
-#[cfg(feature = "json")]
 use cordis_integrity::codec::{decode_postcard_bounded, encode_postcard};
 #[cfg(feature = "tls")]
 use cordis_server::ServerTlsConfig;
 use cordis_server::accept::negotiate_media_type;
 #[cfg(feature = "acl")]
 use cordis_server::acl::{self, AclConfig, AllowedHosts};
-#[cfg(feature = "json")]
 use cordis_server::cookie::{CookieOptions, SameSite, format_set_cookie};
 #[cfg(feature = "cors")]
 use cordis_server::cors::{self, CorsConfig, OriginPolicy};
@@ -52,19 +50,16 @@ use futures_util::stream;
 use ntex::http::Method;
 #[cfg(feature = "tls")]
 use rcgen::ExtendedKeyUsagePurpose;
-#[cfg(feature = "json")]
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "json")]
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 
-#[cfg(feature = "json")]
-use crate::common::send_post_ct;
 use crate::common::{
-  FailingSerialize, TestRequest, TraceLog, all_sync, assert_hdrs, connect_loopback, dispose, get_sync, hdrs, head_sync, in_mem, inject_get, inject_get_raw, inject_raw, inject_req, no_comp_cfg,
-  observe_errors, ok_route, on_cascade, on_route_check, open_raw, open_raw_get, post_sync, read_keep_alive_response, send, send_get, send_get_hdr, send_post, send_raw, start_default, start_no_comp,
-  start_server, start_with, text_route, trace_on_send, trace_pre_noop, trace_wrap_hdr, typed_get, wasm_typed,
+  FailingSerialize, TestRequest, TraceLog, all_sync, assert_hdrs, assert_internal_err, connect_loopback, dispose, get_sync, hdrs, head_sync, in_mem, inject_get, inject_get_raw, inject_raw,
+  inject_req, no_comp_cfg, observe_errors, ok_route, on_cascade, on_route_check, open_raw, open_raw_get, post_sync, read_keep_alive_response, send, send_get, send_get_hdr, send_post, send_post_ct,
+  send_raw, start_default, start_no_comp, start_server, start_with, text_route, timed, trace_on_send, trace_pre_noop, trace_wrap_hdr, typed_get, wasm_typed,
 };
 #[cfg(feature = "tls")]
 use crate::common::{generate_ca, generate_leaf, run_tls_client};
@@ -166,7 +161,7 @@ async fn wasm_routes_and_graceful_closing_503() {
       let (s, r) = (Arc::clone(&s_h), Arc::clone(&r_h));
       async move {
         s.notify_one();
-        r.notified().await;
+        timed(r.notified(), "test must release /hold").await;
         res.text("released");
         Ok(())
       }
@@ -175,7 +170,7 @@ async fn wasm_routes_and_graceful_closing_503() {
 
   let srv_hold = server.clone();
   let hold_task = tokio::spawn(async move { send_get(&srv_hold, "/hold").await });
-  started.notified().await;
+  timed(started.notified(), "/hold handler did not start").await;
 
   let mut close_fut = std::pin::pin!(server.close());
   let first_poll = futures_util::future::poll_fn(|cx| std::task::Poll::Ready(std::future::Future::poll(close_fut.as_mut(), cx))).await;
@@ -311,7 +306,7 @@ async fn per_route_timeout_ms_overrides_server_default_and_middleware() {
         let (e, r) = (Arc::clone(&entered), Arc::clone(&release));
         async move {
           e.notify_one();
-          r.notified().await;
+          timed(r.notified(), "test must release timeout override route").await;
           res.text(body);
           Ok(())
         }
@@ -326,7 +321,7 @@ async fn per_route_timeout_ms_overrides_server_default_and_middleware() {
   for (path, entered, release, expected) in [("/relaxed", &r_in, &r_rel, "relaxed-ok"), ("/unlimited", &u_in, &u_rel, "unlimited-ok")] {
     let srv = server.clone();
     let task = tokio::spawn(async move { send_get(&srv, path).await });
-    entered.notified().await;
+    timed(entered.notified(), "timeout override route did not start").await;
     assert_eq!(send_get(&server, "/default-slow").await.status, 408);
     release.notify_one();
     let r = task.await.unwrap();
@@ -337,7 +332,7 @@ async fn per_route_timeout_ms_overrides_server_default_and_middleware() {
   let http = cordis_http::Http::register(&ctx, Default::default()).unwrap();
   let (http_u, url_u) = (http.clone(), format!("{}/unlimited", server.public_url()));
   let live_task = tokio::spawn(async move { http_u.get(url_u).send().await.unwrap() });
-  u_in.notified().await;
+  timed(u_in.notified(), "live /unlimited route did not start").await;
   assert_eq!(send_get(&server, "/default-slow").await.status, 408);
   u_rel.notify_one();
   let live_ok = live_task.await.unwrap();
@@ -1173,7 +1168,6 @@ struct OrgItemParams {
   org: String,
   id: u64,
 }
-#[cfg(feature = "json")]
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct PostcardEcho {
   id: u64,
@@ -1303,7 +1297,6 @@ async fn extractors_json_form_query_and_params() {
   dispose(&ctx).await;
 }
 
-#[cfg(feature = "json")]
 #[tokio::test]
 async fn cookies_no_content_redirects_and_postcard_body_limits() {
   #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1314,12 +1307,12 @@ async fn cookies_no_content_redirects_and_postcard_body_limits() {
 
   let set_hdr = format_set_cookie("sid", "sid-123", &CookieOptions::new()).unwrap();
   assert!(set_hdr.contains("HttpOnly") && set_hdr.contains("SameSite=Lax"));
-  assert!(format_set_cookie("sid", "val", &CookieOptions { same_site: Some(SameSite::None), secure: false, ..CookieOptions::default() }).is_err());
+  assert_internal_err(format_set_cookie("sid", "val", &CookieOptions { same_site: Some(SameSite::None), secure: false, ..CookieOptions::default() }), "invalid cookie");
 
   let (ctx, server) = start_no_comp().await;
 
   get_sync(&server, &ctx, "/cookie-read", |req, res| {
-    res.json(&json!({ "session": req.cookie("session").unwrap_or("missing"), "theme": req.cookie("theme").unwrap_or("none") }))?;
+    res.text(format!("session={};theme={}", req.cookie("session").unwrap_or("missing"), req.cookie("theme").unwrap_or("none")));
     Ok(())
   });
   get_sync(&server, &ctx, "/cookie-set", |_, res| {
@@ -1368,7 +1361,7 @@ async fn cookies_no_content_redirects_and_postcard_body_limits() {
     server
       .on_with_options(&ctx, "POST", path, RouteOptions::new().with_body_limit(lim), |req, res| async move {
         let p: Vec<u8> = req.postcard().await?;
-        res.json(&json!({ "len": p.len() }))?;
+        res.text(p.len().to_string());
         Ok(())
       })
       .unwrap();
@@ -1376,8 +1369,8 @@ async fn cookies_no_content_redirects_and_postcard_body_limits() {
 
   // Cookies + clear_cookie + no_content
   let rc = send_get_hdr(&server, "/cookie-read", "cookie", "session=abc123; theme=solarized").await;
-  assert_eq!((rc.status(), rc.json::<Value>()), (200, json!({ "session": "abc123", "theme": "solarized" })));
-  assert_eq!(send_get(&server, "/cookie-read").await.json::<Value>()["session"], "missing");
+  assert_eq!((rc.status(), rc.text().as_str()), (200, "session=abc123;theme=solarized"));
+  assert_eq!(send_get(&server, "/cookie-read").await.text(), "session=missing;theme=none");
 
   let rset = send_get(&server, "/cookie-set").await;
   let sc = rset.headers().get_all("set-cookie");
@@ -1403,28 +1396,37 @@ async fn cookies_no_content_redirects_and_postcard_body_limits() {
   }
   let res = Response::new();
   for bad_loc in ["/ok\r\nSet-Cookie: evil=1", "/ok\nX-Injected: 1", "/ok\r", "/ok\0", ""] {
-    assert!(res.redirect(bad_loc).is_err());
+    assert_internal_err(res.redirect(bad_loc), "redirect location");
   }
-  assert!(res.redirect_with_status(200, "/ok").is_err() && res.redirect_with_status(404, "/ok").is_err());
-  assert!(res.set_cookie("bad;name", "val", &CookieOptions::new()).is_err() && res.clear_cookie("bad;name", &CookieOptions::new()).is_err());
+  assert_internal_err(res.redirect_with_status(200, "/ok"), "redirect status");
+  assert_internal_err(res.redirect_with_status(404, "/ok"), "redirect status");
+  assert_internal_err(res.set_cookie("bad;name", "val", &CookieOptions::new()), "cookie");
+  assert_internal_err(res.clear_cookie("bad;name", &CookieOptions::new()), "cookie");
   let bad_ss = CookieOptions::new().with_same_site(SameSite::None).with_secure(false);
-  assert!(res.set_cookie("ok", "val", &bad_ss).is_err() && res.clear_cookie("ok", &bad_ss).is_err());
+  assert_internal_err(res.set_cookie("ok", "val", &bad_ss), "invalid cookie");
+  assert_internal_err(res.clear_cookie("ok", &bad_ss), "invalid cookie");
   let exp_hdr = format_set_cookie("sid", "v", &CookieOptions::new().with_expires(1_700_000_000)).unwrap();
   assert!(exp_hdr.contains("; Expires=Tue, 14 Nov 2023 22:13:20 GMT") && !exp_hdr.contains("; Partitioned"));
   for bad_exp in [253_402_300_800u64, u64::MAX] {
     let o = CookieOptions::new().with_expires(bad_exp);
-    assert!(format_set_cookie("sid", "v", &o).is_err() && res.set_cookie("sid", "v", &o).is_err());
+    assert_internal_err(format_set_cookie("sid", "v", &o), "invalid cookie");
+    assert_internal_err(res.set_cookie("sid", "v", &o), "invalid cookie");
   }
   let bad_part = CookieOptions::new().with_partitioned(true);
-  assert!(format_set_cookie("chips", "v", &bad_part).is_err() && res.set_cookie("chips", "v", &bad_part).is_err() && res.clear_cookie("chips", &bad_part).is_err());
+  assert_internal_err(format_set_cookie("chips", "v", &bad_part), "invalid cookie");
+  assert_internal_err(res.set_cookie("chips", "v", &bad_part), "invalid cookie");
+  assert_internal_err(res.clear_cookie("chips", &bad_part), "invalid cookie");
   let chips_opts = CookieOptions::new().with_path("/embed").with_secure(true).with_same_site(SameSite::None).with_partitioned(true);
   let chips_hdr = format_set_cookie("chips", "abc", &chips_opts).unwrap();
   assert_eq!(chips_hdr, "chips=abc; Path=/embed; HttpOnly; Secure; SameSite=None; Partitioned");
   let clear_res = Response::new();
   clear_res.clear_cookie("chips", &chips_opts).unwrap();
   assert_eq!(clear_res.header("set-cookie").as_deref(), Some("chips=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/embed; HttpOnly; Secure; SameSite=None; Partitioned"));
-  let legacy: CookieOptions = serde_json::from_str(r#"{"path":"/","domain":null,"max_age":null,"http_only":true,"secure":false,"same_site":"Lax"}"#).unwrap();
-  assert_eq!((legacy.expires, legacy.partitioned), (None, false));
+  #[cfg(feature = "json")]
+  {
+    let legacy: CookieOptions = serde_json::from_str(r#"{"path":"/","domain":null,"max_age":null,"http_only":true,"secure":false,"same_site":"Lax"}"#).unwrap();
+    assert_eq!((legacy.expires, legacy.partitioned), (None, false));
+  }
 
   // Postcard roundtrip, depth/trailing rejection, and body limits (64B, 8MiB, Unlimited)
   let encoded = encode_postcard(&PostcardEcho { id: 7, label: "cordis".into(), tags: vec!["rust".into()] }).unwrap();
@@ -1440,7 +1442,7 @@ async fn cookies_no_content_redirects_and_postcard_body_limits() {
   let encoded_large = encode_postcard(&large_payload).unwrap();
   for path in ["/postcard-8m", "/postcard-unlimited"] {
     let r = send_post_ct(&server, path, POSTCARD_CONTENT_TYPE, encoded_large.clone()).await;
-    assert_eq!((r.status(), r.json::<Value>()["len"].as_u64()), (200, Some(large_payload.len() as u64)));
+    assert_eq!((r.status(), r.text().parse::<usize>().ok()), (200, Some(large_payload.len())));
   }
   assert_eq!(server.inject(Request::new("POST", "/postcard-small", hdrs(&[("content-type", POSTCARD_CONTENT_TYPE)]), Some(encoded_large), BodyLimit::default())).await.status, 413);
 
@@ -1456,9 +1458,53 @@ async fn cookies_no_content_redirects_and_postcard_body_limits() {
     ("/postcard-small", encode_postcard(&vec![0x5a_u8; 128]).unwrap(), 413, "PAYLOAD_TOO_LARGE"),
   ] {
     let r = send_post_ct(&server, path, POSTCARD_CONTENT_TYPE, body).await;
-    assert_eq!((r.status(), r.json::<Value>()["code"].as_str()), (status, Some(code)));
+    let body_text = r.text();
+    assert_eq!(r.status(), status, "path={path} body={body_text}");
+    assert!(body_text.contains(&format!("\"code\":\"{code}\"")), "expected code {code:?} in {body_text}");
   }
   dispose(&ctx).await;
+}
+
+#[cfg(not(feature = "json"))]
+#[tokio::test]
+async fn non_json_write_error_json_formats_problem_details_legacy_and_escapes_control_chars() {
+  let tricky_msg = "bad \"quote\" \\slash\\\x08\x0c\n\r\t\x00\x1fend";
+  let escaped_msg = r#"bad \"quote\" \\slash\\\b\f\n\r\t\u0000\u001fend"#;
+
+  for (format, expected_ct, expose) in [(ErrorFormat::ProblemDetails, "application/problem+json", false), (ErrorFormat::Legacy, "application/json", true)] {
+    let (ctx, srv) = in_mem(ServerConfig { error_format: format, expose_internal_errors: expose, ..no_comp_cfg() });
+    get_sync(&srv, &ctx, "/with-code", move |_, _| Err(HttpError::new(422, Some(tricky_msg)).with_code("E\"\\1").into()));
+    get_sync(&srv, &ctx, "/no-code", |_, _| Err(HttpError::new(404, Some("plain not found")).into()));
+    get_sync(&srv, &ctx, "/internal", |_, _| Err(ServerError::internal("secret\nboom")));
+
+    let r1 = srv.inject(Request::get("/with-code")).await;
+    assert_eq!((r1.status, r1.headers.get("content-type")), (422, Some(expected_ct)));
+    let body1 = r1.into_text().await.unwrap();
+    let expected1 = match format {
+      ErrorFormat::ProblemDetails => format!(r#"{{"type":"about:blank","title":"Unprocessable Entity","status":422,"detail":"{escaped_msg}","code":"E\"\\1"}}"#),
+      ErrorFormat::Legacy => format!(r#"{{"status":422,"message":"{escaped_msg}","code":"E\"\\1"}}"#),
+    };
+    assert_eq!(body1, expected1);
+
+    let r2 = srv.inject(Request::get("/no-code")).await;
+    assert_eq!((r2.status, r2.headers.get("content-type")), (404, Some(expected_ct)));
+    let body2 = r2.into_text().await.unwrap();
+    let expected2 = match format {
+      ErrorFormat::ProblemDetails => r#"{"type":"about:blank","title":"Not Found","status":404,"detail":"plain not found"}"#,
+      ErrorFormat::Legacy => r#"{"status":404,"message":"plain not found"}"#,
+    };
+    assert_eq!(body2, expected2);
+
+    let r3 = srv.inject(Request::get("/internal")).await;
+    assert_eq!((r3.status, r3.headers.get("content-type")), (500, Some(expected_ct)));
+    let body3 = r3.into_text().await.unwrap();
+    let expected3 = match format {
+      ErrorFormat::ProblemDetails => r#"{"type":"about:blank","title":"Internal Server Error","status":500,"detail":"Internal Server Error","code":"INTERNAL_ERROR"}"#,
+      ErrorFormat::Legacy => r#"{"status":500,"message":"secret\nboom","code":"INTERNAL_ERROR"}"#,
+    };
+    assert_eq!(body3, expected3);
+    dispose(&ctx).await;
+  }
 }
 
 #[cfg(feature = "json")]
@@ -1855,7 +1901,7 @@ async fn response_status_text_mutations_apply_data_wasm_and_feature_clears() {
 #[tokio::test]
 async fn cors_preflight_origin_policies_reflect_and_error_reset() {
   let (ctx, server) = start_default().await;
-  assert!(cors::register(&ctx, CorsConfig { origin: OriginPolicy::Any, credentials: true, ..CorsConfig::default() }).is_err());
+  assert_internal_err(cors::register(&ctx, CorsConfig { origin: OriginPolicy::Any, credentials: true, ..CorsConfig::default() }), "CORS credentials");
 
   cors::register(
     &ctx,
@@ -2714,13 +2760,15 @@ async fn tls_config_validation_and_live_mtls_matrix() {
   let cfg = ServerTlsConfig::from_pem(cert.cert.pem().into_bytes(), cert.signing_key.serialize_pem().into_bytes());
   assert!(build_ntex_tls_server_config(&cfg).is_ok());
   let other = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-  assert!(build_ntex_tls_server_config(&ServerTlsConfig::from_pem(cert.cert.pem().into_bytes(), other.signing_key.serialize_pem().into_bytes())).is_err());
-  assert!(
-    build_ntex_tls_server_config(&ServerTlsConfig { cert_chain_der: vec![cert.cert.der().to_vec()], private_key_der: Some(other.signing_key.serialize_der()), ..ServerTlsConfig::default() }).is_err()
+  assert_internal_err(build_ntex_tls_server_config(&ServerTlsConfig::from_pem(cert.cert.pem().into_bytes(), other.signing_key.serialize_pem().into_bytes())), "");
+  assert_internal_err(
+    build_ntex_tls_server_config(&ServerTlsConfig { cert_chain_der: vec![cert.cert.der().to_vec()], private_key_der: Some(other.signing_key.serialize_der()), ..ServerTlsConfig::default() }),
+    "",
   );
   let mut bad_mtls = cfg.clone();
   bad_mtls.require_client_cert = true;
-  assert!(build_ntex_tls_server_config(&bad_mtls).is_err() && build_ntex_tls_server_config(&ServerTlsConfig::default()).is_err());
+  assert_internal_err(build_ntex_tls_server_config(&bad_mtls), "client CA");
+  assert_internal_err(build_ntex_tls_server_config(&ServerTlsConfig::default()), "PEM or DER");
 
   let (ca, trusted_issuer) = generate_ca("Cordis Trusted Test CA");
   let (_, rogue_issuer) = generate_ca("Cordis Untrusted Rogue CA");
@@ -3403,7 +3451,7 @@ async fn ssr_csp_nonce_rejects_malformed_and_injection_values() {
   let disabled = send_get(&server, "/csp-disabled").await;
   assert_eq!((disabled.status, disabled.header("content-security-policy"), disabled.header("x-injected")), (200, None, None));
   let valid = send_get(&server, "/csp-valid").await;
-  assert_eq!((valid.status, valid.header("content-security-policy").as_deref()), (200, Some("script-src 'nonce-validNonce_123-abc'")));
+  assert_eq!((valid.status, valid.header("content-security-policy").as_deref()), (200, Some("script-src 'nonce-validNonce_123-abc' 'strict-dynamic'")));
   dispose(&ctx).await;
 }
 
@@ -3734,7 +3782,7 @@ async fn global_hooks_enforce_shared_request_deadline_and_preserve_route_overrid
         let (e, n) = (Arc::clone(&entered), Arc::clone(&rel));
         async move {
           e.notify_one();
-          n.notified().await;
+          timed(n.notified(), "test must release override route").await;
           res.text(body);
           Ok(())
         }
@@ -3753,8 +3801,8 @@ async fn global_hooks_enforce_shared_request_deadline_and_preserve_route_overrid
   let (s_long, s_dis) = (srv4.clone(), srv4.clone());
   let h_long = tokio::spawn(async move { s_long.inject(Request::get("/override-long")).await });
   let h_dis = tokio::spawn(async move { s_dis.inject(Request::get("/override-disabled")).await });
-  entered_long.notified().await;
-  entered_dis.notified().await;
+  timed(entered_long.notified(), "/override-long did not start").await;
+  timed(entered_dis.notified(), "/override-disabled did not start").await;
   assert_eq!(srv4.inject(Request::get("/default-stall")).await.status, 408);
   assert!(!h_long.is_finished() && !h_dis.is_finished(), "override routes must not time out at global 40ms deadline");
   release_long.notify_one();
@@ -4020,7 +4068,7 @@ async fn nested_route_timeout_overrides_and_bounded_error_hooks() {
       let (e, n) = (Arc::clone(&ea), Arc::clone(&ra));
       async move {
         e.notify_one();
-        n.notified().await;
+        timed(n.notified(), "test must release /nested-a").await;
         res.text("a-ok");
         Ok(())
       }
@@ -4038,7 +4086,7 @@ async fn nested_route_timeout_overrides_and_bounded_error_hooks() {
         Box::pin(async move {
           let out = next().await?;
           e.notify_one();
-          n.notified().await;
+          timed(n.notified(), "test must release /nested-b outer").await;
           res.set_header("x-outer-after", "1");
           Ok(out)
         })
@@ -4052,7 +4100,7 @@ async fn nested_route_timeout_overrides_and_bounded_error_hooks() {
       let (e, n) = (Arc::clone(&ebi), Arc::clone(&rbi));
       async move {
         e.notify_one();
-        n.notified().await;
+        timed(n.notified(), "test must release /nested-b inner").await;
         res.text("b-ok");
         Ok(())
       }
@@ -4067,7 +4115,7 @@ async fn nested_route_timeout_overrides_and_bounded_error_hooks() {
       let (e, n) = (Arc::clone(&ec), Arc::clone(&rc));
       async move {
         e.notify_one();
-        n.notified().await;
+        timed(n.notified(), "test must release /nested-c").await;
         res.text("c-ok");
         Ok(())
       }
@@ -4079,14 +4127,14 @@ async fn nested_route_timeout_overrides_and_bounded_error_hooks() {
   let ha = tokio::spawn(async move { sa.inject(Request::get("/nested-a")).await });
   let hb = tokio::spawn(async move { sb.inject(Request::get("/nested-b")).await });
   let hc = tokio::spawn(async move { sc.inject(Request::get("/nested-c")).await });
-  in_a.notified().await;
-  in_b_inner.notified().await;
-  in_c.notified().await;
+  timed(in_a.notified(), "/nested-a did not start").await;
+  timed(in_b_inner.notified(), "/nested-b inner did not start").await;
+  timed(in_c.notified(), "/nested-c did not start").await;
   assert_eq!(srv.inject(Request::get("/stall")).await.status, 408);
   rel_a.notify_one();
   rel_b_inner.notify_one();
   rel_c.notify_one();
-  in_b_outer.notified().await;
+  timed(in_b_outer.notified(), "/nested-b outer did not resume").await;
   // Wait another global timeout period before releasing outer /nested-b post-next work:
   // if inner /nested-b had prematurely unpaused, /nested-b would falsely 408 here!
   assert_eq!(srv.inject(Request::get("/stall")).await.status, 408);
@@ -4247,7 +4295,7 @@ async fn typed_postcard_and_redirect_into_response_wrappers_and_validation() {
   }
 
   assert_eq!(send_get(&srv, "/postcard-err").await.status(), 500);
-  assert!(Postcard(FailingSerialize("postcard serialize boom")).to_response_data().is_err());
+  assert_internal_err(Postcard(FailingSerialize("postcard serialize boom")).to_response_data(), "postcard error:");
 
   for (path, status, loc) in [("/redir-to", 303, "/dest"), ("/redir-temp", 307, "/temp"), ("/redir-perm", 308, "/perm"), ("/redir-found", 302, "/found")] {
     let r = send_get(&srv, path).await;
@@ -4260,16 +4308,16 @@ async fn typed_postcard_and_redirect_into_response_wrappers_and_validation() {
   assert_eq!(send_get(&srv, "/redir-bad-status").await.status(), 500);
   assert_eq!(send_get(&srv, "/redir-bad-loc").await.status(), 500);
 
-  for bad in [
-    Redirect::with_status(200, "/ok"),
-    Redirect::with_status(299, "/low"),
-    Redirect::with_status(400, "/high"),
-    Redirect::to(""),
-    Redirect::to("/bad\nloc"),
-    Redirect::to("/bad\0loc"),
-    Redirect::to("/bad\x7floc"),
+  for (bad, needle) in [
+    (Redirect::with_status(200, "/ok"), "redirect status"),
+    (Redirect::with_status(299, "/low"), "redirect status"),
+    (Redirect::with_status(400, "/high"), "redirect status"),
+    (Redirect::to(""), "redirect location"),
+    (Redirect::to("/bad\nloc"), "redirect location"),
+    (Redirect::to("/bad\0loc"), "redirect location"),
+    (Redirect::to("/bad\x7floc"), "redirect location"),
   ] {
-    assert!(bad.to_response_data().is_err());
+    assert_internal_err(bad.to_response_data(), needle);
   }
 
   dispose(&ctx).await;
@@ -4369,7 +4417,10 @@ async fn status_tuple_into_response_overrides_inner_status_and_propagates_errors
         (StatusCode::ACCEPTED, Postcard(FailingSerialize("forced serialization failure"))).into_response(&res)
       }
     };
-    assert!(err.is_err());
+    #[cfg(feature = "json")]
+    assert_internal_err(err, "forced serialization failure");
+    #[cfg(not(feature = "json"))]
+    assert_internal_err(err, "postcard error:");
     assert_eq!((res.status_code(), res.is_finalized()), (418, false));
   }
 }
@@ -4432,7 +4483,7 @@ async fn outer_headers_tuple_overrides_inner_response_headers_and_short_circuits
     } else {
       (outer_err.clone(), Redirect::with_status(200, "/invalid")).into_response(&res)
     };
-    assert!(err.is_err());
+    assert_internal_err(err, if is_json { "forced serialization failure" } else { "redirect status" });
     assert_eq!(res.header("x-existing").as_deref(), Some("untouched"));
     assert!(!res.has_header("x-leaked") && !res.is_finalized());
   }
@@ -5150,7 +5201,7 @@ fn rate_limit_store_randomizes_shard_hashing_across_instances() {
   assert!(p1 != p2 || p1 != p3, "independent RateLimitStore instances must not share deterministic shard collisions: p1={p1:?}, p2={p2:?}, p3={p3:?}");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn request_deadline_is_shared_across_hooks_routes_and_fallbacks_without_multiplication() {
   let (ctx, server) = in_mem(ServerConfig { request_timeout_ms: 120, ..no_comp_cfg() });
   let hook_entered = Arc::new(Notify::new());
@@ -5163,7 +5214,7 @@ async fn request_deadline_is_shared_across_hooks_routes_and_fallbacks_without_mu
     let (he, hr) = (Arc::clone(&he), Arc::clone(&hr));
     async move {
       he.notify_one();
-      hr.notified().await;
+      timed(hr.notified(), "test must release request hook").await;
       next().await
     }
   });
@@ -5187,7 +5238,7 @@ async fn request_deadline_is_shared_across_hooks_routes_and_fallbacks_without_mu
       let (re2, rr2) = (Arc::clone(&re2), Arc::clone(&rr2));
       async move {
         re2.notify_one();
-        rr2.notified().await;
+        timed(rr2.notified(), "test must release fallback-budget route").await;
         Ok(())
       }
     })
@@ -5206,31 +5257,32 @@ async fn request_deadline_is_shared_across_hooks_routes_and_fallbacks_without_mu
     .unwrap();
 
   // Case 1: hook (65ms) + route (pending) must share the 120ms budget (not 65ms + 120ms = 185ms).
-  let t0 = std::time::Instant::now();
+  let t0 = tokio::time::Instant::now();
   let srv1 = server.clone();
   let h1 = tokio::spawn(async move { inject_get(&srv1, "/shared-budget").await.0 });
-  hook_entered.notified().await;
-  let _ = tokio::time::timeout(Duration::from_millis(65), futures_util::future::pending::<()>()).await;
+  timed(hook_entered.notified(), "hook did not start for /shared-budget").await;
+  tokio::time::advance(Duration::from_millis(65)).await;
+  assert!(!h1.is_finished(), "request must not time out at 65ms of 120ms budget");
   hook_release.notify_one();
-  route_entered.notified().await;
-  assert_eq!(h1.await.unwrap(), 408);
-  let elapsed1 = t0.elapsed();
-  assert!(elapsed1 < Duration::from_millis(170), "route must share request deadline with hook, got {elapsed1:?}");
+  timed(route_entered.notified(), "route did not start for /shared-budget").await;
+  tokio::time::advance(Duration::from_millis(55)).await;
+  assert_eq!(timed(h1, "shared-budget request did not time out at 120ms").await.unwrap(), 408);
+  assert_eq!(t0.elapsed(), Duration::from_millis(120), "route must share request deadline with hook");
 
   // Case 2: hook (50ms) + non-finalizing route (40ms) + fallback (pending) must share 120ms (not 50+40+120 = 210ms).
-  let t1 = std::time::Instant::now();
+  let t1 = tokio::time::Instant::now();
   let srv2 = server.clone();
   let h2 = tokio::spawn(async move { inject_get(&srv2, "/fallback-budget").await.0 });
-  hook_entered.notified().await;
-  let _ = tokio::time::timeout(Duration::from_millis(50), futures_util::future::pending::<()>()).await;
+  timed(hook_entered.notified(), "hook did not start for /fallback-budget").await;
+  tokio::time::advance(Duration::from_millis(50)).await;
   hook_release.notify_one();
-  route_entered.notified().await;
-  let _ = tokio::time::timeout(Duration::from_millis(40), futures_util::future::pending::<()>()).await;
+  timed(route_entered.notified(), "route did not start for /fallback-budget").await;
+  tokio::time::advance(Duration::from_millis(40)).await;
   route_release.notify_one();
-  fallback_entered.notified().await;
-  assert_eq!(h2.await.unwrap(), 408);
-  let elapsed2 = t1.elapsed();
-  assert!(elapsed2 < Duration::from_millis(185), "fallback must share request deadline with hook and route, got {elapsed2:?}");
+  timed(fallback_entered.notified(), "fallback did not start for /fallback-budget").await;
+  tokio::time::advance(Duration::from_millis(30)).await;
+  assert_eq!(timed(h2, "fallback-budget request did not time out at 120ms").await.unwrap(), 408);
+  assert_eq!(t1.elapsed(), Duration::from_millis(120), "fallback must share request deadline with hook and route");
   dispose(&ctx).await;
 
   // Case 3: within shared budget succeeds.
@@ -5290,6 +5342,6 @@ fn accept_and_header_parsers_reject_partial_wildcards_and_unicode_whitespace() {
   {
     assert_eq!(cordis_server::static_files::parse_single_byte_range(" \tbytes=0-1\t ", 10), Ok(Some((0, 1))));
     assert_eq!(cordis_server::static_files::parse_single_byte_range("\u{00a0}bytes=0-1", 10), Ok(None));
-    assert!(cordis_server::static_files::parse_single_byte_range("bytes=\u{00a0}0-1", 10).is_err());
+    assert_eq!(cordis_server::static_files::parse_single_byte_range("bytes=\u{00a0}0-1", 10), Err("range"));
   }
 }

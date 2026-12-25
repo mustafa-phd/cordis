@@ -52,7 +52,7 @@ use cordis_ssr::{
 };
 #[cfg(feature = "compression")]
 use futures_util::Stream;
-#[cfg(any(feature = "compression", feature = "ssr", feature = "static-files"))]
+#[cfg(any(feature = "compression", feature = "ssr", feature = "static-files", feature = "tls"))]
 use futures_util::StreamExt;
 #[cfg(any(feature = "tls", all(unix, feature = "static-files")))]
 use futures_util::future::join_all;
@@ -80,10 +80,8 @@ use crate::common::typed_get;
 #[cfg(feature = "compression")]
 use crate::common::{ALL_ENCS, assert_compressed_get, assert_stream_roundtrip, decompress_all, inject_compressed_bytes, inject_compressed_stream, make_repeated_chunks, yielding_stream};
 #[cfg(feature = "static-files")]
-use crate::common::{
-  HookedLocalFs, StaticApp, TempDirGuard, connect_loopback, mount_static, mount_static_no_comp, read_keep_alive_response, root_text_fallback, send_get_hdr, start_server, write_files,
-};
-use crate::common::{TestRequest, collect_stream, dispose, get_sync, hdrs, inject_raw, read_stream_until_eof_paced, send, send_ae, send_get, start_no_comp, start_with};
+use crate::common::{HookedLocalFs, StaticApp, TempDir, connect_loopback, mount_static, mount_static_no_comp, read_keep_alive_response, root_text_fallback, send_get_hdr, start_server, write_files};
+use crate::common::{TestRequest, assert_internal_err, collect_stream, dispose, get_sync, hdrs, inject_raw, read_stream_until_eof_paced, send, send_ae, send_get, start_no_comp, start_with, timed};
 #[cfg(feature = "ssr")]
 use crate::common::{TestResponse, in_mem};
 #[cfg(feature = "tls")]
@@ -119,7 +117,7 @@ async fn compression_sse_etag_security_headers_and_error_formats() {
 
   let sse = send_ae(&server, "/events", "gzip").await;
   assert_eq!((sse.status, sse.header("content-encoding"), sse.text()), (200, None, "event: ping\nid: 1\ndata: line1\ndata: line2\n\n".to_owned()));
-  assert!(SseEvent::new().event("bad\nname").is_err());
+  assert_internal_err(SseEvent::new().event("bad\nname"), "SSE");
 
   let pan = send_get(&server, "/panic").await;
   assert_eq!((pan.status, pan.header("content-type").as_deref()), (500, Some("application/problem+json")));
@@ -151,9 +149,12 @@ async fn sse_retry_comment_keepalive_and_cr_injection() {
     assert!(!f.contains(&b'\r') && &f[..] == expected, "input={input:?} frame={f:?}");
   }
   for bad in ["bad\rval", "bad\nval", "bad\r\nval"] {
-    assert!(SseEvent::new().event(bad).is_err() && SseEvent::new().id(bad).is_err() && SseEvent::new().comment(bad).is_err() && SseKeepAlive::new().text(bad).is_err());
+    assert_internal_err(SseEvent::new().event(bad), "SSE");
+    assert_internal_err(SseEvent::new().id(bad), "SSE");
+    assert_internal_err(SseEvent::new().comment(bad), "SSE");
+    assert_internal_err(SseKeepAlive::new().text(bad), "SSE");
   }
-  assert!(SseEvent::new().id("bad\0id").is_err());
+  assert_internal_err(SseEvent::new().id("bad\0id"), "SSE");
 
   let untrusted = "hello\r\revent: injected\rid: spoofed\rretry: 100\rdata: marker";
   assert!(!SseEvent::new().event("message").unwrap().id("1").unwrap().data(untrusted).into_bytes().contains(&b'\r'));
@@ -179,7 +180,7 @@ async fn sse_retry_comment_keepalive_and_cr_injection() {
     let (tx, mut rx) = mpsc::channel::<Result<SseEvent, ServerError>>(4);
     tokio::spawn(async move {
       let _ = tx.send(Ok(SseEvent::new().data("first"))).await;
-      gate.notified().await;
+      timed(gate.notified(), "SSE keepalive test must release second event").await;
       let _ = tx.send(Ok(SseEvent::new().data("second"))).await;
     });
     res.sse_with_keepalive(stream::poll_fn(move |cx| rx.poll_recv(cx)), SseKeepAlive::new().interval(Duration::from_millis(25)).text("hb")?);
@@ -190,7 +191,7 @@ async fn sse_retry_comment_keepalive_and_cr_injection() {
     let (tx, mut rx) = mpsc::channel::<Result<SseEvent, ServerError>>(4);
     tokio::spawn(async move {
       for i in 0..3 {
-        gate.notified().await;
+        timed(gate.notified(), "SSE reset test must release next event").await;
         let _ = tx.send(Ok(SseEvent::new().data(format!("e{i}")))).await;
       }
     });
@@ -255,7 +256,7 @@ async fn sse_wrapper_and_json_data_over_typed_handlers() {
   assert_eq!(&b_frame[..], b"event: tick\ndata: {\"seq\":1,\"msg\":\"hello\"}\n\n");
   let o_frame = SseEvent::new().json_data(Tick { seq: 2, msg: "owned".into() }).unwrap().into_bytes();
   assert_eq!(&o_frame[..], b"data: {\"seq\":2,\"msg\":\"owned\"}\n\n");
-  assert!(SseEvent::new().json_data(FailingSerialize("sse json boom")).is_err());
+  assert_internal_err(SseEvent::new().json_data(FailingSerialize("sse json boom")), "sse json boom");
 
   let (ctx, server) = start_no_comp().await;
   server
@@ -274,7 +275,7 @@ async fn sse_wrapper_and_json_data_over_typed_handlers() {
       let (tx, mut rx) = mpsc::channel::<Result<SseEvent, ServerError>>(4);
       tokio::spawn(async move {
         let _ = tx.send(SseEvent::new().json_data(Tick { seq: 10, msg: "first".into() })).await;
-        gate.notified().await;
+        timed(gate.notified(), "typed SSE keepalive test must release second event").await;
         let _ = tx.send(SseEvent::new().json_data(Tick { seq: 11, msg: "second".into() })).await;
       });
       let ka = SseKeepAlive::new().interval(Duration::from_millis(25)).text("hb")?;
@@ -407,7 +408,7 @@ async fn buffered_and_streaming_compression_single_worker_roundtrip_and_responsi
           }
         }
         mid.notify_one();
-        rel.notified().await;
+        timed(rel.notified(), "compression stream test must release second half").await;
         for c in &chunks[split..] {
           if tx.send(Ok(c.clone())).await.is_err() {
             return;
@@ -552,7 +553,7 @@ fn single_thread_reactor_offloads_4kib_batches_and_32kib_eof_flush() {
       ticks
     });
 
-    let stream_tasks: Vec<_> = [CompressionEncoding::Br, CompressionEncoding::Gzip, CompressionEncoding::Br, CompressionEncoding::Gzip]
+    let stream_tasks: Vec<_> = [CompressionEncoding::Br, CompressionEncoding::Gzip, CompressionEncoding::Zstd, CompressionEncoding::Br, CompressionEncoding::Gzip, CompressionEncoding::Zstd]
       .into_iter()
       .map(|enc| {
         let (chunks, expected) = (chunk_data.clone(), expected.clone());
@@ -630,7 +631,7 @@ fn single_thread_reactor_offloads_4kib_batches_and_32kib_eof_flush() {
         let _ = entered_tx.send(());
         let _ = release_rx.recv();
       });
-      entered_rx.await.unwrap();
+      timed(entered_rx, "blocking pool occupier did not start").await.unwrap();
 
       drop(tx);
       let eof_poll = futures_util::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut s).poll_next(cx))).await;
@@ -649,8 +650,17 @@ fn single_thread_reactor_offloads_4kib_batches_and_32kib_eof_flush() {
 fn concurrent_compressed_streams_do_not_stall_small_blocking_pool() {
   let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(2).enable_all().build().unwrap();
   rt.block_on(async {
-    let encodings = [CompressionEncoding::Gzip, CompressionEncoding::Deflate, CompressionEncoding::Br, CompressionEncoding::Gzip, CompressionEncoding::Deflate, CompressionEncoding::Br];
-    let (mut senders, mut tasks, mut ready_rxs) = (Vec::with_capacity(6), Vec::with_capacity(6), Vec::with_capacity(6));
+    let encodings = [
+      CompressionEncoding::Gzip,
+      CompressionEncoding::Deflate,
+      CompressionEncoding::Br,
+      CompressionEncoding::Zstd,
+      CompressionEncoding::Gzip,
+      CompressionEncoding::Deflate,
+      CompressionEncoding::Br,
+      CompressionEncoding::Zstd,
+    ];
+    let (mut senders, mut tasks, mut ready_rxs) = (Vec::with_capacity(encodings.len()), Vec::with_capacity(encodings.len()), Vec::with_capacity(encodings.len()));
     for (idx, enc) in encodings.into_iter().enumerate() {
       let (tx, mut rx) = mpsc::channel::<Result<Bytes, ServerError>>(4);
       let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
@@ -1129,7 +1139,7 @@ async fn stream_compression_respects_threshold_for_sized_streams_and_static_file
 fn assert_csp_nonce(resp: &TestResponse) -> String {
   assert_eq!(resp.status(), 200);
   let csp = resp.header("content-security-policy").expect("CSP header present");
-  let nonce = csp.strip_prefix("script-src 'nonce-").and_then(|s| s.strip_suffix('\'')).expect("CSP nonce directive");
+  let nonce = csp.strip_prefix("script-src 'nonce-").and_then(|s| s.strip_suffix("' 'strict-dynamic'")).expect("CSP nonce directive");
   assert_eq!(nonce.len(), 22, "expected 128-bit base64url nonce: {nonce}");
   let html = resp.text();
   let expected_tag = format!("<script nonce=\"{nonce}\">");
@@ -1192,7 +1202,7 @@ async fn set_html_stream_with_options_defaults_csp_rotation_and_custom_csp() {
   assert!(nn_html.contains("no-nonce-chunk") && nn_html.contains("<script>") && !nn_html.contains("nonce="));
 
   let explicit = send_get(&server, "/stream-explicit").await;
-  assert_eq!((explicit.status(), explicit.header("content-security-policy").as_deref()), (200, Some("script-src 'nonce-caller-explicit-nonce'")));
+  assert_eq!((explicit.status(), explicit.header("content-security-policy").as_deref()), (200, Some("script-src 'nonce-caller-explicit-nonce' 'strict-dynamic'")));
   assert!(explicit.text().contains("<script nonce=\"caller-explicit-nonce\">"));
 
   let n1 = assert_csp_nonce(&send_get(&server, "/suspense-csp").await);
@@ -1326,7 +1336,7 @@ async fn prepared_stream_blocking_metadata_link_headers_streaming_suspense_and_s
               ])
             }))
             .child(suspense(h("p").text("loading-reviews"), async move {
-              gate.notified().await;
+              timed(gate.notified(), "SSR suspense test must release reviews").await;
               late.store(late_meta.set_status(418) || late_meta.insert_header("x-late", "bad"), Ordering::SeqCst);
               h("section").text("streamed-reviews")
             })),
@@ -1445,7 +1455,7 @@ async fn prepared_stream_blocking_metadata_link_headers_streaming_suspense_and_s
     assert!(head_str.contains(expected_link), "missing Link preload header {expected_link} in:\n{head_str}");
   }
   let csp_line = head_str.lines().find(|l| l.to_ascii_lowercase().starts_with("content-security-policy:")).expect("CSP header present");
-  let nonce = csp_line.split_once(':').unwrap().1.trim().strip_prefix("script-src 'nonce-").and_then(|s| s.strip_suffix('\'')).expect("CSP nonce directive");
+  let nonce = csp_line.split_once(':').unwrap().1.trim().strip_prefix("script-src 'nonce-").and_then(|s| s.strip_suffix("' 'strict-dynamic'")).expect("CSP nonce directive");
   assert_eq!(nonce.len(), 22);
   assert!(body_str.contains(&format!("<script nonce=\"{nonce}\">")));
   assert!(body_str.contains("critical-product-data") && body_str.contains("streamed-reviews"));
@@ -1479,7 +1489,7 @@ async fn prepared_stream_blocking_metadata_link_headers_streaming_suspense_and_s
   let typed = send_get(&server, "/into-response-prepared").await;
   assert_eq!(
     (typed.status(), typed.header("x-typed-ssr").as_deref(), typed.header("link").as_deref(), typed.header("content-security-policy").as_deref()),
-    (201, Some("yes"), Some("</static/app.js>; rel=modulepreload"), Some("script-src 'nonce-typed-prepared-nonce'"))
+    (201, Some("yes"), Some("</static/app.js>; rel=modulepreload"), Some("script-src 'nonce-typed-prepared-nonce' 'strict-dynamic'"))
   );
   let typed_html = typed.text();
   assert!(typed_html.contains("typed-blocking-ok") && typed_html.contains("typed-suspense-ok") && typed_html.contains("<script nonce=\"typed-prepared-nonce\">"));
@@ -1566,7 +1576,7 @@ async fn nonce_policy_disabled_boundary_behavior() {
     ("/disabled-valid-prepared", "prepared-valid", "disabled-explicit-nonce_3", true),
   ] {
     let r = send_get(&server, path).await;
-    let expected_csp = format!("script-src 'nonce-{nonce}'");
+    let expected_csp = format!("script-src 'nonce-{nonce}' 'strict-dynamic'");
     assert_eq!((r.status(), r.header("content-security-policy").as_deref()), (200, Some(expected_csp.as_str())), "NoncePolicy::Disabled + valid nonce failed for {path}");
     let html = r.text();
     assert!(html.contains(needle), "{path}: {html}");
@@ -1706,7 +1716,7 @@ async fn set_prepared_stream_boundary_behavior() {
   );
 
   let multi = send_get(&server, "/ps-multi").await;
-  assert_eq!((multi.status(), multi.header("x-ps-multi").as_deref(), multi.header("content-security-policy").as_deref()), (201, Some("yes"), Some("script-src 'nonce-multi-nonce'")));
+  assert_eq!((multi.status(), multi.header("x-ps-multi").as_deref(), multi.header("content-security-policy").as_deref()), (201, Some("yes"), Some("script-src 'nonce-multi-nonce' 'strict-dynamic'")));
   let multi_html = multi.text();
   assert!(multi_html.contains("shell-ready") && multi_html.contains("chunk-one") && multi_html.contains("chunk-two") && multi_html.contains("<script nonce=\"multi-nonce\">"));
 
@@ -1826,7 +1836,7 @@ async fn static_files_etag_range_precompressed_qval_spa_security_and_last_modifi
 #[cfg(feature = "static-files")]
 #[tokio::test]
 async fn static_files_confinement_hardening_and_directory_redirect() {
-  let tmp = TempDirGuard::new("cordis-static-hardening");
+  let tmp = TempDir::new("static-hardening");
   let (base, root) = (tmp.path(), tmp.path().join("root"));
   write_files(
     base,
@@ -1938,7 +1948,7 @@ async fn static_files_head_finalizes_without_opening_stream_or_triggering_fallba
 #[cfg(all(unix, feature = "static-files"))]
 #[tokio::test]
 async fn static_files_symlink_dotfile_bypass_blocked_across_policies() {
-  let tmp = TempDirGuard::new("cordis-static-symlink-dotfiles");
+  let tmp = TempDir::new("static-symlink-dotfiles");
   let root = tmp.path().join("root");
   write_files(&root, &[(".env", b"ENV_SECRET"), (".secret/token", b"TOKEN_SECRET"), (".secret/index.html", b"SECRET_INDEX"), ("hello.txt", b"PLAIN_HELLO"), (".hidden.gz", b"HIDDEN_GZ_SECRET")]);
   std::fs::create_dir_all(root.join("sub")).unwrap();
@@ -1996,7 +2006,7 @@ async fn static_files_symlink_dotfile_bypass_blocked_across_policies() {
 #[cfg(feature = "static-files")]
 #[tokio::test]
 async fn static_files_cached_root_policy_precompressed_redirects_spa_and_symlinks() {
-  let tmp = TempDirGuard::new("cordis-static-cache");
+  let tmp = TempDir::new("static-cache");
   let (base, root) = (tmp.path(), tmp.path().join("root"));
   write_files(
     base,
@@ -2066,7 +2076,7 @@ async fn static_files_cached_root_policy_precompressed_redirects_spa_and_symlink
 #[cfg(feature = "static-files")]
 #[tokio::test]
 async fn static_files_staged_resolution_bounds_candidates_and_prunes_spa_fallback() {
-  let tmp = TempDirGuard::new("cordis-static-batch-count");
+  let tmp = TempDir::new("static-batch-count");
   let (base, root) = (tmp.path(), tmp.path().join("root"));
   write_files(
     base,
@@ -2134,7 +2144,7 @@ async fn static_files_staged_resolution_bounds_candidates_and_prunes_spa_fallbac
 #[cfg(feature = "static-files")]
 #[tokio::test]
 async fn static_files_localfs_path_traversal_null_bytes_backslashes_and_double_encoding() {
-  let tmp = TempDirGuard::new("cordis-static-traversal");
+  let tmp = TempDir::new("static-traversal");
   let root = tmp.path().join("root");
   write_files(tmp.path(), &[("outside.txt", b"OUTSIDE_SECRET"), ("root/hello.txt", b"HELLO_INSIDE"), ("root/sub/index.html", b"<h1>sub</h1>")]);
   let (ctx, server, _m) = mount_confined(&root).await;
@@ -2159,7 +2169,7 @@ async fn static_files_localfs_path_traversal_null_bytes_backslashes_and_double_e
 #[cfg(all(unix, feature = "static-files"))]
 #[tokio::test]
 async fn static_files_localfs_toctou_symlink_swap_never_leaks_outside_file() {
-  let tmp = TempDirGuard::new("cordis-static-toctou");
+  let tmp = TempDir::new("static-toctou");
   let (root, outside) = (tmp.path().join("root"), tmp.path().join("outside.txt"));
   write_files(tmp.path(), &[("outside.txt", b"OUTSIDE_SECRET_TOCTOU"), ("root/swap.txt", b"INSIDE_SAFE_PAYLOAD"), ("root/.safe-src", b"INSIDE_SAFE_PAYLOAD")]);
   let (ctx, server, _m) = mount_confined(&root).await;
@@ -2217,7 +2227,7 @@ async fn static_files_localfs_toctou_symlink_swap_never_leaks_outside_file() {
 #[cfg(feature = "static-files")]
 #[tokio::test]
 async fn static_files_exclude_blocks_unnormalized_paths_fallbacks_index_precompressed_and_symlinks() {
-  let tmp = TempDirGuard::new("cordis-static-exclude");
+  let tmp = TempDir::new("static-exclude");
   let root = tmp.path().join("root");
   write_files(
     &root,
@@ -2293,7 +2303,7 @@ async fn static_files_rejects_malformed_percent_encoding_and_lenient_decoder_pre
     assert_eq!(decode_percent_lenient(input), expected);
   }
 
-  let tmp = TempDirGuard::new("cordis-percent-test");
+  let tmp = TempDir::new("percent-test");
   write_files(tmp.path(), &[("hello world.txt", b"valid-percent")]);
   let (ctx, server, _m) = mount_static(tmp.path(), Arc::new(LocalFs::new()), ServerConfig::default(), |c| c.fallthrough = false).await;
 
@@ -2315,7 +2325,7 @@ async fn static_files_rejects_malformed_percent_encoding_and_lenient_decoder_pre
 #[cfg(feature = "static-files")]
 #[tokio::test]
 async fn static_files_spa_fallback_probes_index_for_directory_without_trailing_slash() {
-  let tmp = TempDirGuard::new("cordis-static-spa-dir");
+  let tmp = TempDir::new("static-spa-dir");
   write_files(tmp.path(), &[("index.html", b"<h1>root-spa</h1>"), ("app/index.html", b"<h1>app-spa</h1>")]);
   std::fs::create_dir_all(tmp.path().join("empty")).unwrap();
 
@@ -2342,7 +2352,7 @@ async fn static_files_spa_fallback_probes_index_for_directory_without_trailing_s
 #[cfg(feature = "static-files")]
 #[tokio::test]
 async fn static_files_precompressed_304_emits_vary_and_encoding_scoped_etags() {
-  let tmp = TempDirGuard::new("cordis-static-precomp-304");
+  let tmp = TempDir::new("static-precomp-304");
   let dir = tmp.path();
   write_files(dir, &[("app.js", b"raw-bytes!"), ("app.js.br", b"br--bytes!"), ("app.js.gz", b"gz--bytes!"), ("plain.txt", b"plain-only")]);
   let fixed_mtime = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -2597,7 +2607,7 @@ impl FsProvider for ScriptedFs {
 #[cfg(feature = "static-files")]
 #[tokio::test]
 async fn static_files_concurrent_mutations_framing_and_version_reconciliation() {
-  let dir = TempDirGuard::new("cordis-static-mutations");
+  let dir = TempDir::new("static-mutations");
   let target = dir.path().join("data.txt");
   write_files(dir.path(), &[("data.txt", b"hello"), ("stable.txt", b"keep-alive-ok")]);
   let provider = Arc::new(ScriptedFs::new(target.clone()));

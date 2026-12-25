@@ -1,11 +1,10 @@
 #![allow(dead_code)]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 #[cfg(feature = "static-files")]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 #[cfg(feature = "compression")]
 use bytes::Bytes;
@@ -234,21 +233,18 @@ pub async fn assert_stream_roundtrip(enc: CompressionEncoding, input: BoxByteStr
   assert_eq!(decompress_all(enc, &out), expected, "{enc:?}");
 }
 
-pub struct TempDirGuard(PathBuf);
-impl TempDirGuard {
-  pub fn new(prefix: &str) -> Self {
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let path = std::env::temp_dir().join(format!("{prefix}-{}-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(), COUNTER.fetch_add(1, Ordering::Relaxed)));
-    std::fs::create_dir_all(&path).expect("create temp dir");
-    Self(path)
-  }
-  pub fn path(&self) -> &Path {
-    &self.0
-  }
+#[cfg(feature = "static-files")]
+pub use crate::common_temp_dir::TempDir;
+
+pub async fn timed<F: std::future::Future>(fut: F, msg: &str) -> F::Output {
+  tokio::time::timeout(Duration::from_secs(5), fut).await.expect(msg)
 }
-impl Drop for TempDirGuard {
-  fn drop(&mut self) {
-    let _ = std::fs::remove_dir_all(&self.0);
+
+pub fn assert_internal_err<T>(res: Result<T, ServerError>, needle: &str) {
+  match res {
+    Err(ServerError::Internal(msg)) => assert!(msg.contains(needle), "expected ServerError::Internal containing {needle:?}, got: {msg:?}"),
+    Err(other) => panic!("expected Err(ServerError::Internal(_)) containing {needle:?}, got: Err({other:?})"),
+    Ok(_) => panic!("expected Err(ServerError::Internal(_)) containing {needle:?}, got Ok"),
   }
 }
 
@@ -386,7 +382,7 @@ pub fn write_files(root: &Path, files: &[(&str, &[u8])]) {
 
 #[cfg(feature = "static-files")]
 pub struct StaticApp {
-  pub dir: TempDirGuard,
+  pub dir: TempDir,
   pub ctx: Context,
   pub server: Server,
   _mount: cordis_fs::MountGuard,
@@ -419,7 +415,7 @@ impl StaticApp {
     Self::with_opts(prefix, files, Arc::new(LocalFs::new()), no_comp_cfg(), cfg_fn).await
   }
   pub async fn with_opts(prefix: &str, files: &[(&str, &[u8])], provider: Arc<dyn FsProvider>, srv_cfg: ServerConfig, cfg_fn: impl FnOnce(&mut StaticConfig)) -> Self {
-    let dir = TempDirGuard::new(prefix);
+    let dir = TempDir::new(prefix);
     write_files(dir.path(), files);
     let (ctx, server, _mount) = mount_static(dir.path(), provider, srv_cfg, cfg_fn).await;
     Self { dir, ctx, server, _mount }

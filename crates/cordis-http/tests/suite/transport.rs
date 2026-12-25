@@ -159,7 +159,7 @@ http_test!(inline_buffered_fast_path_handles_empty_small_boundary_timeout_abort_
   let ctrl = AbortController::new();
   let ctrl_bg = ctrl.clone();
   let aborter = tokio::spawn(async move {
-    abort_ready.notified().await;
+    timed(abort_ready.notified(), "server must signal abort_ready").await;
     ctrl_bg.abort_with_reason("inline-body-abort");
   });
   let err_abort = match http.request("/stall-bounded-abort", req().signal(ctrl.signal())).await {
@@ -276,7 +276,7 @@ http_test!(slow_drip_body_exceeding_overall_body_timeout_fails_promptly, {
         }
         let _ = sock.flush().await;
         if i == 0 {
-          chunk_read.notified().await;
+          timed(chunk_read.notified(), "client must read first drip chunk").await;
         }
       }
       std::future::pending::<()>().await;
@@ -618,13 +618,13 @@ http_test!(body_timeout_triggers_on_stalled_body_resets_on_chunks_and_can_be_dis
         "/active-chunks-ok" => {
           let _ = (sock.write_all(chunked_head).await, sock.write_all(b"1\r\na\r\n").await, sock.flush().await);
           a_sent.notify_one();
-          a_rel.notified().await;
+          timed(a_rel.notified(), "test must release /active-chunks-ok").await;
           let _ = (sock.write_all(b"1\r\nb\r\n1\r\nc\r\n1\r\nd\r\n0\r\n\r\n").await, sock.flush().await);
         }
         "/slow-once" => {
           let _ = (sock.write_all(chunked_head).await, sock.flush().await);
           s_sent.notify_one();
-          s_rel.notified().await;
+          timed(s_rel.notified(), "test must release /slow-once").await;
           let _ = (sock.write_all(b"2\r\nok\r\n0\r\n\r\n").await, sock.flush().await);
         }
         _ => {
@@ -653,7 +653,7 @@ http_test!(body_timeout_triggers_on_stalled_body_resets_on_chunks_and_can_be_dis
   }
   // Gated multi-chunk delivery within body_timeout succeeds.
   let resp_ok = http.request(&server.url_for("/active-chunks-ok"), req().body_timeout(1_000)).await.unwrap();
-  active_ok_first_sent.notified().await;
+  timed(active_ok_first_sent.notified(), "server must send first chunk for /active-chunks-ok").await;
   let text_task = tokio::spawn(async move { resp_ok.text().await });
   active_ok_release.notify_one();
   assert_eq!(text_task.await.unwrap().unwrap(), "abcd");
@@ -661,7 +661,7 @@ http_test!(body_timeout_triggers_on_stalled_body_resets_on_chunks_and_can_be_dis
   for (timeout_opt, expect_timeout) in [(Some(40), true), (Some(0), false), (None, false)] {
     let cfg = timeout_opt.map_or_else(RequestConfig::new, |ms| req().body_timeout(ms));
     let resp = http.request(&server.url_for("/slow-once"), cfg).await.unwrap();
-    slow_once_headers_sent.notified().await;
+    timed(slow_once_headers_sent.notified(), "server must send headers for /slow-once").await;
     if expect_timeout {
       let task = tokio::spawn(async move { resp.text().await });
       let err = timed(task, "control body_timeout must fire promptly").await.unwrap().unwrap_err();
@@ -692,7 +692,7 @@ http_test!(headers_timeout_and_connect_timeout_enforce_independently, {
       let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
       if path == "/slow-headers" {
         slow_headers_received.notify_one();
-        slow_headers_release.notified().await;
+        timed(slow_headers_release.notified(), "test must release /slow-headers").await;
       } else if path == "/stall-headers" {
         std::future::pending::<()>().await;
       }
@@ -1501,7 +1501,7 @@ impl HttpTransport for AsyncYieldTransport {
     let allow_finish = Arc::clone(&self.allow_finish);
     Box::pin(async move {
       close_started.notify_one();
-      allow_finish.notified().await;
+      timed(allow_finish.notified(), "test must release close_async").await;
     })
   }
 }
@@ -1526,13 +1526,13 @@ http_test!(current_thread http_fiber_disposal_uses_async_disposer_without_stalli
   let (ping_tx, ping_rx) = tokio::sync::oneshot::channel::<()>();
   let (pong_tx, pong_rx) = tokio::sync::oneshot::channel::<()>();
   let peer = tokio::spawn(async move {
-    ping_rx.await.unwrap();
+    timed(ping_rx, "peer must receive ping").await.unwrap();
     let _ = pong_tx.send(());
   });
   let helper = tokio::spawn(async move {
-    close_started.notified().await;
+    timed(close_started.notified(), "close_async must start").await;
     let _ = ping_tx.send(());
-    pong_rx.await.unwrap();
+    timed(pong_rx, "helper must receive pong").await.unwrap();
     task_progressed_inner.store(true, Ordering::SeqCst);
     allow_finish.notify_one();
   });
@@ -1577,7 +1577,7 @@ http_test!(current_thread dropping_unclosed_ntex_transport_on_current_thread_run
   let task_completed_inner = Arc::clone(&task_completed);
   let concurrent = tokio::spawn(async move {
     started_inner.notify_one();
-    proceed_inner.notified().await;
+    timed(proceed_inner.notified(), "test must release concurrent task").await;
     task_completed_inner.store(true, Ordering::SeqCst);
   });
   // Dropping an unclosed transport on a `current_thread` Tokio worker thread must
@@ -1885,7 +1885,7 @@ http_test!(compressed_sse_delivers_events_incrementally_before_stream_closes, {
       let _ = socket.write_all(b"\r\n").await;
       let _ = socket.flush().await;
       // Wait until the client has already received event 1 before sending event 2.
-      release_second_srv.notified().await;
+      timed(release_second_srv.notified(), "client must release second SSE event").await;
       let chunk2 = gzip_bytes(b"data: second-event\n\n");
       let frame2 = format!("{:x}\r\n", chunk2.len());
       let _ = socket.write_all(frame2.as_bytes()).await;
@@ -2772,10 +2772,11 @@ http_test!(context_intercept_and_per_request_override_enforce_pq_and_ca_for_http
     .await
     .expect("per-request strict PQ HTTP must succeed against PQ server");
   assert_eq!(req_pq_resp.status, 200);
-  assert!(
-    root.request(&format!("https://localhost:{}/per-req-classical", classical_srv.port()), req_with_config(HttpConfig::default().with_tls(strict_pq_tls)).timeout(3_000)).await.is_err(),
-    "per-request strict PQ HTTP must reject classical-only server"
-  );
+  let per_req_err = root
+    .request(&format!("https://localhost:{}/per-req-classical", classical_srv.port()), req_with_config(HttpConfig::default().with_tls(strict_pq_tls)).timeout(3_000))
+    .await
+    .expect_err("per-request strict PQ HTTP must reject classical-only server");
+  assert_err_code(&per_req_err, HttpErrorCode::NetworkError);
   ctx.fiber().dispose().await.unwrap();
 });
 
@@ -2836,7 +2837,11 @@ async fn tls_config_cache_hits_on_repeated_overrides_and_bypasses_root_digest() 
   let port = srv.port();
   let (ctx, transport, root) = register_with_workers(2);
   let builds_0 = transport.tls_cache_builds();
-  let _ = root.request(&format!("https://localhost:{port}/root-match"), req_with_config(HttpConfig::default().with_tls(HttpTlsConfig::default())).timeout(2_000)).await;
+  let root_err = root
+    .request(&format!("https://localhost:{port}/root-match"), req_with_config(HttpConfig::default().with_tls(HttpTlsConfig::default())).timeout(2_000))
+    .await
+    .expect_err("default TLS roots must reject self-signed mTLS test server");
+  assert_err_code(&root_err, HttpErrorCode::NetworkError);
   assert_eq!(transport.tls_cache_builds(), builds_0);
   let unique_a = mtls_config_a().with_session_cache_capacity(911);
   let builds_before_a = transport.tls_cache_builds();
@@ -3119,7 +3124,7 @@ http_test!(h2_error_handling_cancellation_and_timeout, {
   let sig = ctrl.signal();
   let started = Arc::clone(&srv.state.slow_started);
   let abort_task = tokio::spawn(async move {
-    started.notified().await;
+    timed(started.notified(), "H2 slow handler must start before abort").await;
     ctrl.abort_with_reason("cancel-h2-stream");
   });
   let cancel_err = http.get(format!("https://127.0.0.1:{}/slow", srv.port)).signal(sig).send().await.expect_err("aborted H2 request must return Aborted");
@@ -3235,13 +3240,14 @@ http_test!(
 );
 
 http_test!(#[cfg(feature = "compression")] current_thread coalesced_streaming_decompression_handles_many_small_chunks_across_codecs_and_limits, {
-  use crate::common::compression::{brotli_bytes, gzip_bytes, raw_deflate_bytes, zlib_bytes};
+  use crate::common::compression::{brotli_bytes, gzip_bytes, raw_deflate_bytes, zlib_bytes, zstd_bytes};
   let payload = prng_bytes(0xd1b5_4a32_d192_ed03, 256 * 1024, 0x7f);
   let gz = gzip_bytes(&payload);
   let fixtures: Arc<[(&'static str, &'static str, Vec<u8>)]> = Arc::from([
     ("/br", "br", brotli_bytes(&payload)),
     ("/zl", "deflate", zlib_bytes(&payload)),
     ("/raw", "deflate", raw_deflate_bytes(&payload)),
+    ("/zstd", "zstd", zstd_bytes(&payload)),
     ("/stacked", "gzip, br", brotli_bytes(&gz)),
     ("/bomb", "gzip", gzip_bytes(&vec![b'0'; 2 * 1024 * 1024])),
     ("/gzip", "gzip", gz),
@@ -3254,7 +3260,7 @@ http_test!(#[cfg(feature = "compression")] current_thread coalesced_streaming_de
       let Some((req_line, _, _)) = read_http_request(&mut sock, &mut leftover).await else {
         return;
       };
-      let (_, enc, data) = fixtures.iter().find(|(p, _, _)| req_line.contains(p)).unwrap_or(&fixtures[5]);
+      let (_, enc, data) = fixtures.iter().find(|(p, _, _)| req_line.contains(p)).unwrap_or_else(|| fixtures.last().unwrap());
       let head = format!("HTTP/1.1 200 OK\r\nContent-Encoding: {enc}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
       let _ = sock.write_all(head.as_bytes()).await;
       for chunk in data.chunks(512) {
@@ -3269,7 +3275,7 @@ http_test!(#[cfg(feature = "compression")] current_thread coalesced_streaming_de
   })
   .await;
   let (ctx, http) = http_default();
-  for path in ["/gzip", "/br", "/zl", "/raw", "/stacked"] {
+  for path in ["/gzip", "/br", "/zl", "/raw", "/zstd", "/stacked"] {
     let decoded = http.get(server.url_for(path)).send().await.unwrap().bytes().await.unwrap();
     assert_eq!(decoded.as_ref(), payload.as_slice(), "decompressed payload mismatch for {path}");
   }
@@ -3482,7 +3488,7 @@ http_test!(dynamic_connect_timeout_enforces_exact_cold_timeout_preserves_warm_sl
           let _ = write_http_ok(&mut sock, b"warm", true).await;
         } else if req_line.contains("/slow") {
           slow_rx.notify_one();
-          slow_rel.notified().await;
+          timed(slow_rel.notified(), "test must release /slow").await;
           let _ = write_http_ok(&mut sock, b"slow-ok", true).await;
         } else if req_line.contains("/stall") {
           std::future::pending::<()>().await;
@@ -3992,7 +3998,7 @@ http_test!(concurrent_connect_timeout_and_no_timeout_requests_do_not_steal_deadl
         ready.notify_one();
         let rx = rel_rx.lock().unwrap().take();
         if let Some(rx) = rx {
-          let _ = rx.await;
+          timed(rx, "test must release TLS handshake").await.unwrap();
         }
         let _ = tokio::task::spawn_blocking(move || {
           let Ok(std_tcp) = tcp.into_std() else { return };
@@ -4295,10 +4301,10 @@ http_test!(retry_budget_exhaustion_replenishment_and_host_isolation, {
   let cfg_back: HttpConfig = from_postcard_bytes(&cfg_bytes).unwrap();
   assert_eq!(cfg_back.retry, Some(valid_retry.clone()));
 
-  assert!(validate_http_config(&HttpConfig::new().retry(RetryConfig::new().budget(RetryBudgetConfig::new().ttl_ms(0)))).is_err());
-  assert!(validate_http_config(&HttpConfig::new().retry(RetryConfig::new().budget(RetryBudgetConfig::new().retry_ratio(-0.1)))).is_err());
-  assert!(validate_http_config(&HttpConfig::new().retry(RetryConfig::new().budget(RetryBudgetConfig::new().retry_ratio(1.5)))).is_err());
-  assert!(validate_http_config(&HttpConfig::new().retry(RetryConfig::new().budget(RetryBudgetConfig::new().retry_ratio(f64::NAN)))).is_err());
+  assert_eq!(validate_http_config(&HttpConfig::new().retry(RetryConfig::new().budget(RetryBudgetConfig::new().ttl_ms(0)))).unwrap_err().path, "retry.budget.ttl_ms");
+  assert_eq!(validate_http_config(&HttpConfig::new().retry(RetryConfig::new().budget(RetryBudgetConfig::new().retry_ratio(-0.1)))).unwrap_err().path, "retry.budget.retry_ratio");
+  assert_eq!(validate_http_config(&HttpConfig::new().retry(RetryConfig::new().budget(RetryBudgetConfig::new().retry_ratio(1.5)))).unwrap_err().path, "retry.budget.retry_ratio");
+  assert_eq!(validate_http_config(&HttpConfig::new().retry(RetryConfig::new().budget(RetryBudgetConfig::new().retry_ratio(f64::NAN)))).unwrap_err().path, "retry.budget.retry_ratio");
 
   let hits_a = Arc::new(AtomicUsize::new(0));
   let hits_a_s = Arc::clone(&hits_a);
