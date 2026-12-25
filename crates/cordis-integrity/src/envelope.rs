@@ -1,10 +1,10 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_with_limits};
+use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, WireReader, decode_postcard_prefix_with_limits};
 use crate::error::{IntegrityError, check_version, map_decode_err, ser_err, version_err};
 use crate::hash::Blake3Hash;
-use crate::pqc::{MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, current_unix_secs, sign_digest};
+use crate::pqc::{ML_DSA_65_SIGNATURE_LEN, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, current_unix_secs, sign_digest};
 use crate::trust_store::{KeyRoles, TrustStore};
 
 /// Generic versioned ML-DSA-65 signed envelope with pre-allocation version validation.
@@ -85,11 +85,16 @@ impl<B: DeserializeOwned> SignedEnvelope<B> {
     if bytes.len() > max_bytes {
       return Err(IntegrityError::LimitExceeded { kind: "postcard bytes", limit: max_bytes, actual: bytes.len() });
     }
-    if let Ok((actual, _)) = postcard::take_from_bytes::<u16>(bytes)
-      && actual != expected_version
-    {
-      return Err(version_err(actual, expected_version, label));
+    let mut r = WireReader::new(bytes, label);
+    let version = r.read_u16()?;
+    if version != expected_version {
+      return Err(version_err(version, expected_version, label));
     }
-    decode_postcard_with_limits::<Self>(bytes, max_bytes, DEFAULT_MAX_POSTCARD_DEPTH).map_err(|e| map_decode_err(e, "postcard bytes", label))
+    let key_id = r.read_hash()?;
+    let (body, rem) = decode_postcard_prefix_with_limits::<B>(r.remaining(), DEFAULT_MAX_POSTCARD_DEPTH.saturating_sub(1)).map_err(|e| map_decode_err(e, "postcard bytes", label))?;
+    let mut tail = WireReader::new(rem, label);
+    let sig_bytes = tail.read_fixed_prefixed(ML_DSA_65_SIGNATURE_LEN)?;
+    tail.finish()?;
+    Ok(Self { version, key_id, body, signature: MlDsa65Signature::try_from_slice(sig_bytes)? })
   }
 }

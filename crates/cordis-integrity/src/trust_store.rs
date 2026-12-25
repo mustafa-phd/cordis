@@ -616,7 +616,9 @@ impl TrustStore {
     let active = self.sorted_entries();
     let revoked = self.sorted_revoked();
     let mut hasher = StackBlake3Hasher::<8192>::new();
+    hasher.update(&(domain.len() as u64).to_le_bytes());
     hasher.update(domain);
+    hasher.update(&self.version.to_le_bytes());
     hasher.update(&(active.len() as u64).to_le_bytes());
     let mut entry_buf = [0u8; 56];
     for e in &active {
@@ -660,7 +662,7 @@ fn de_trust_roles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::
   de_bounded_seq(d, TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store key roles")
 }
 
-fn decode_keys_and_revoked_wire(r: &mut WireReader<'_>) -> Result<(Vec<MlDsa65PublicKey>, Blake3Set), IntegrityError> {
+fn decode_keys_and_revoked_wire(r: &mut WireReader<'_, '_>) -> Result<(Vec<MlDsa65PublicKey>, Blake3Set), IntegrityError> {
   let k_len = r.read_usize()?;
   if k_len > TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS {
     return Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, actual: k_len });
@@ -685,7 +687,7 @@ fn decode_keys_and_revoked_wire(r: &mut WireReader<'_>) -> Result<(Vec<MlDsa65Pu
   Ok((keys, revoked))
 }
 
-fn decode_opt_u64(r: &mut WireReader<'_>) -> Result<Option<u64>, IntegrityError> {
+fn decode_opt_u64(r: &mut WireReader<'_, '_>) -> Result<Option<u64>, IntegrityError> {
   match r.read_u8()? {
     0 => Ok(None),
     1 => Ok(Some(r.read_varint_u64()?)),
@@ -693,7 +695,7 @@ fn decode_opt_u64(r: &mut WireReader<'_>) -> Result<Option<u64>, IntegrityError>
   }
 }
 
-fn decode_windows_wire(r: &mut WireReader<'_>) -> Result<Vec<ValidityWindow>, IntegrityError> {
+fn decode_windows_wire(r: &mut WireReader<'_, '_>) -> Result<Vec<ValidityWindow>, IntegrityError> {
   let len = r.read_usize()?;
   if len > TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS {
     return Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, actual: len });
@@ -707,7 +709,7 @@ fn decode_windows_wire(r: &mut WireReader<'_>) -> Result<Vec<ValidityWindow>, In
   Ok(out)
 }
 
-fn decode_roles_wire(r: &mut WireReader<'_>) -> Result<Vec<u8>, IntegrityError> {
+fn decode_roles_wire(r: &mut WireReader<'_, '_>) -> Result<Vec<u8>, IntegrityError> {
   let len = r.read_usize()?;
   if len > TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS {
     return Err(IntegrityError::LimitExceeded { kind: "trust store key roles", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, actual: len });

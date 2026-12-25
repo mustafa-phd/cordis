@@ -127,6 +127,15 @@ pub fn decode_postcard<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, postcard:
 pub fn decode_postcard_bounded<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, PostcardDecodeError> {
   decode_postcard_with_limits(bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH)
 }
+#[cfg(feature = "pqc")]
+pub(crate) fn decode_postcard_prefix_with_limits<T: DeserializeOwned>(bytes: &[u8], max_depth: usize) -> Result<(T, &[u8]), PostcardDecodeError> {
+  let mut inner = postcard::Deserializer::from_bytes(bytes);
+  let st = DepthState(Cell::new(max_depth), Cell::new(false));
+  let val = T::deserialize(DepthWrap(&mut inner, &st)).map_err(|e| if st.1.get() { PostcardDecodeError::DepthExceeded { max: max_depth } } else { e.into() })?;
+  let rem = inner.finalize()?;
+  Ok((val, rem))
+}
+
 pub fn decode_postcard_with_limits<T: DeserializeOwned>(bytes: &[u8], max_bytes: usize, max_depth: usize) -> Result<T, PostcardDecodeError> {
   if bytes.len() > max_bytes {
     return Err(PostcardDecodeError::PayloadTooLarge { actual: bytes.len(), max: max_bytes });
@@ -326,15 +335,15 @@ pub(crate) fn read_varint_u64(bytes: &[u8]) -> Result<(u64, &[u8]), VarintErr> {
 }
 
 #[cfg(any(feature = "ledger", feature = "pqc"))]
-pub(crate) struct WireReader<'a> {
+pub(crate) struct WireReader<'a, 'b> {
   rem: &'a [u8],
-  label: &'static str,
+  label: &'b str,
 }
 
 #[cfg(any(feature = "ledger", feature = "pqc"))]
-impl<'a> WireReader<'a> {
+impl<'a, 'b> WireReader<'a, 'b> {
   #[inline]
-  pub(crate) const fn new(bytes: &'a [u8], label: &'static str) -> Self {
+  pub(crate) const fn new(bytes: &'a [u8], label: &'b str) -> Self {
     Self { rem: bytes, label }
   }
 

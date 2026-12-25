@@ -12,6 +12,7 @@ pub use crate::checkpoint::*;
 use crate::codec::{PostcardDecodeError, WireReader, encode_postcard_bounded, encoded_postcard_len};
 use crate::error::{IntegrityError, de_bounded_seq, ser_err};
 use crate::hash::{Blake3Hash, Blake3Hasher, blake3_hash, blake3_hash_postcard};
+use crate::merkle::{MerkleConsistencyProof, MerkleFrontier, MerkleInclusionProof, largest_power_of_two_less_than, merkle_leaf_hash, merkle_node_hash};
 
 pub const DEFAULT_LEDGER_MAX_ENTRIES: usize = 65_536;
 pub const DEFAULT_LEDGER_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -141,6 +142,8 @@ pub struct IntegrityLedger {
   limits: LedgerLimits,
   evicted_count: u64,
   anchor_prev_hash: Blake3Hash,
+  frontier: MerkleFrontier,
+  evicted_frontier: MerkleFrontier,
   verified: AtomicBool,
 }
 
@@ -156,6 +159,8 @@ impl Clone for IntegrityLedger {
       limits: self.limits,
       evicted_count: self.evicted_count,
       anchor_prev_hash: self.anchor_prev_hash,
+      frontier: self.frontier.clone(),
+      evicted_frontier: self.evicted_frontier.clone(),
       verified: AtomicBool::new(self.verified.load(Ordering::Acquire)),
     }
   }
@@ -196,10 +201,22 @@ impl IntegrityLedger {
     Self::with_limits(LedgerLimits { max_entries: max_entries.clamp(1, DEFAULT_LEDGER_MAX_ENTRIES), ..LedgerLimits::default() })
   }
   pub fn with_limits(limits: LedgerLimits) -> Self {
-    Self { entries: VecDeque::new(), limits: limits.normalized(), evicted_count: 0, anchor_prev_hash: Blake3Hash::ZERO, verified: AtomicBool::new(true) }
+    Self {
+      entries: VecDeque::new(),
+      limits: limits.normalized(),
+      evicted_count: 0,
+      anchor_prev_hash: Blake3Hash::ZERO,
+      frontier: MerkleFrontier::new(),
+      evicted_frontier: MerkleFrontier::new(),
+      verified: AtomicBool::new(true),
+    }
   }
   fn from_wire(evicted_count: u64, anchor_prev_hash: Blake3Hash, entries: VecDeque<LedgerEntry>, limits: LedgerLimits) -> Self {
-    Self { entries, limits: limits.normalized(), evicted_count, anchor_prev_hash, verified: AtomicBool::new(false) }
+    let mut frontier = MerkleFrontier::new();
+    for e in &entries {
+      frontier.push(&e.entry_hash);
+    }
+    Self { entries, limits: limits.normalized(), evicted_count, anchor_prev_hash, frontier, evicted_frontier: MerkleFrontier::new(), verified: AtomicBool::new(false) }
   }
   pub fn limits(&self) -> LedgerLimits {
     self.limits
@@ -218,6 +235,10 @@ impl IntegrityLedger {
   }
   pub fn head(&self) -> Blake3Hash {
     self.entries.back().map_or(self.anchor_prev_hash, |e| e.entry_hash)
+  }
+  /// Returns the RFC-9162 BLAKE3 Merkle tree root over the ledger frontier.
+  pub fn merkle_root(&self) -> Blake3Hash {
+    self.frontier.root()
   }
   /// Returns the ledger head hash at `entry_count`, or `None` if `entry_count` was evicted
   /// (`< evicted_count()`) or exceeds `total_count()`.
@@ -299,6 +320,7 @@ impl IntegrityLedger {
     check_anchor(evicted_count, anchor_prev_hash, count)?;
     let max_possible = r.remaining().len() / MIN_ENTRY_WIRE_BYTES;
     let mut entries = VecDeque::new();
+    let mut frontier = MerkleFrontier::new();
     let mut prev = anchor_prev_hash;
     for index in 0..count {
       let seq = r.read_varint_u64()?;
@@ -314,13 +336,14 @@ impl IntegrityLedger {
       let expected_seq = evicted_count.checked_add(index as u64).ok_or(IntegrityError::SequenceMismatch { index, expected: u64::MAX, actual: evicted_count.saturating_add(index as u64) })?;
       check_entry((index, expected_seq, prev), seq, prev_hash, payload_hash, kind_str, entry_hash)?;
       prev = entry_hash;
+      frontier.push(&entry_hash);
       if index == 0 && count > 1 {
         entries.reserve(count.min(max_possible));
       }
       entries.push_back(LedgerEntry { seq, prev_hash, payload_hash, kind: kind_str.to_owned(), entry_hash });
     }
     r.finish()?;
-    Ok(Self { entries, limits, evicted_count, anchor_prev_hash, verified: AtomicBool::new(true) })
+    Ok(Self { entries, limits, evicted_count, anchor_prev_hash, frontier, evicted_frontier: MerkleFrontier::new(), verified: AtomicBool::new(true) })
   }
 
   pub fn try_append(&mut self, kind: impl Into<String>, payload_hash: Blake3Hash) -> Result<&LedgerEntry, IntegrityError> {
@@ -344,12 +367,16 @@ impl IntegrityLedger {
     if self.entries.len() >= self.limits.max_entries {
       let next_evicted = self.evicted_count.checked_add(1).ok_or(IntegrityError::SequenceMismatch { index: self.entries.len(), expected: u64::MAX, actual: self.total_count() })?;
       if let Some(evicted) = self.entries.pop_front() {
+        if self.evicted_frontier.len() == self.evicted_count {
+          self.evicted_frontier.push(&evicted.entry_hash);
+        }
         self.evicted_count = next_evicted;
         self.anchor_prev_hash = evicted.entry_hash;
       }
     }
     let idx = self.entries.len();
     self.entries.push_back(LedgerEntry { seq, prev_hash, payload_hash, kind, entry_hash });
+    self.frontier.push(&entry_hash);
     Ok(&self.entries[idx])
   }
 
@@ -392,5 +419,106 @@ impl IntegrityLedger {
       return Err(IntegrityError::DigestMismatch { label: "ledger checkpoint continuity".into(), expected: *head_hash, actual });
     }
     Ok(())
+  }
+
+  fn subtree_hash(&self, lo: u64, hi: u64) -> Option<Blake3Hash> {
+    if lo >= hi || hi > self.total_count() {
+      return None;
+    }
+    if hi <= self.evicted_count {
+      return self.evicted_frontier.subtree_hash(lo, hi);
+    }
+    if lo >= self.evicted_count {
+      let mut stack = [Blake3Hash::ZERO; 64];
+      let mut depth = 0usize;
+      for (offset, seq) in (lo..hi).enumerate() {
+        let mut cur = merkle_leaf_hash(&self.get(seq)?.entry_hash);
+        let mut s = offset as u64;
+        while (s & 1) == 1 {
+          depth -= 1;
+          cur = merkle_node_hash(&stack[depth], &cur);
+          s >>= 1;
+        }
+        stack[depth] = cur;
+        depth += 1;
+      }
+      let mut acc = stack[depth - 1];
+      while depth > 1 {
+        depth -= 1;
+        acc = merkle_node_hash(&stack[depth - 1], &acc);
+      }
+      return Some(acc);
+    }
+    let mid = lo + largest_power_of_two_less_than(hi - lo);
+    Some(merkle_node_hash(&self.subtree_hash(lo, mid)?, &self.subtree_hash(mid, hi)?))
+  }
+
+  fn build_inclusion_path(&self, target: u64, lo: u64, hi: u64, out: &mut Vec<Blake3Hash>) -> Option<()> {
+    let len = hi - lo;
+    if len <= 1 {
+      return Some(());
+    }
+    let mid = lo + largest_power_of_two_less_than(len);
+    if target < mid {
+      self.build_inclusion_path(target, lo, mid, out)?;
+      out.push(self.subtree_hash(mid, hi)?);
+    } else {
+      self.build_inclusion_path(target, mid, hi, out)?;
+      out.push(self.subtree_hash(lo, mid)?);
+    }
+    Some(())
+  }
+
+  fn build_consistency_subproof(&self, m: u64, lo: u64, hi: u64, complete: bool, out: &mut Vec<Blake3Hash>) -> Option<()> {
+    let n = hi - lo;
+    if m == n {
+      if !complete {
+        out.push(self.subtree_hash(lo, hi)?);
+      }
+      return Some(());
+    }
+    let k = largest_power_of_two_less_than(n);
+    let mid = lo + k;
+    if m <= k {
+      self.build_consistency_subproof(m, lo, mid, complete, out)?;
+      out.push(self.subtree_hash(mid, hi)?);
+    } else {
+      self.build_consistency_subproof(m - k, mid, hi, false, out)?;
+      out.push(self.subtree_hash(lo, mid)?);
+    }
+    Some(())
+  }
+
+  /// Generates an O(log N) RFC-9162 Merkle inclusion proof for retained entry `seq`.
+  pub fn merkle_inclusion_proof(&self, seq: u64) -> Result<MerkleInclusionProof, IntegrityError> {
+    self.ensure_verified()?;
+    let tree_size = self.total_count();
+    if self.evicted_frontier.len() != self.evicted_count || seq < self.evicted_count {
+      return Err(IntegrityError::SequenceMismatch { index: 0, expected: seq, actual: self.evicted_count });
+    }
+    if seq >= tree_size {
+      return Err(IntegrityError::SequenceMismatch { index: self.entries.len(), expected: tree_size, actual: seq });
+    }
+    let mut hashes = Vec::new();
+    self.build_inclusion_path(seq, 0, tree_size, &mut hashes).ok_or(IntegrityError::SequenceMismatch { index: 0, expected: seq, actual: self.evicted_count })?;
+    Ok(MerkleInclusionProof { leaf_index: seq, tree_size, hashes })
+  }
+
+  /// Generates an O(log N) RFC-9162 Merkle consistency proof from `old_size` to `self.total_count()`.
+  pub fn merkle_consistency_proof(&self, old_size: u64) -> Result<MerkleConsistencyProof, IntegrityError> {
+    self.ensure_verified()?;
+    let new_size = self.total_count();
+    if old_size > new_size {
+      return Err(IntegrityError::SequenceMismatch { index: self.entries.len(), expected: old_size, actual: new_size });
+    }
+    if old_size == 0 || old_size == new_size {
+      return Ok(MerkleConsistencyProof { old_size, new_size, hashes: Vec::new() });
+    }
+    if self.evicted_frontier.len() != self.evicted_count {
+      return Err(IntegrityError::SequenceMismatch { index: 0, expected: old_size, actual: self.evicted_count });
+    }
+    let mut hashes = Vec::new();
+    self.build_consistency_subproof(old_size, 0, new_size, true, &mut hashes).ok_or(IntegrityError::SequenceMismatch { index: 0, expected: old_size, actual: self.evicted_count })?;
+    Ok(MerkleConsistencyProof { old_size, new_size, hashes })
   }
 }

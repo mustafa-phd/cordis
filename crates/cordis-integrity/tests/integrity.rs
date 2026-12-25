@@ -30,6 +30,10 @@ use cordis_integrity::{
   ML_KEM_768_SEED_LEN, ML_KEM_768_SESSION_KEY_LEN, MlDsa65Keypair, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, MlKem768Ciphertext, MlKem768Keypair, MlKem768PublicKey, MlKem768SecretKey,
   MlKem768SessionKey, SignedEnvelope, TRUST_STORE_UPDATE_VERSION, TrustStore, TrustStoreUpdate, Zeroizing,
 };
+#[cfg(all(feature = "ledger", feature = "pqc"))]
+use cordis_integrity::{MerkleConsistencyProof, verify_consistency};
+#[cfg(feature = "ledger")]
+use cordis_integrity::{MerkleFrontier, merkle_empty_root, merkle_leaf_hash, merkle_node_hash, verify_inclusion};
 
 #[test]
 fn postcard_and_hex_codecs_enforce_bounds_and_strict_decoding() {
@@ -1903,6 +1907,7 @@ fn checkpoint_rejects_overlong_non_canonical_varints_and_matches_serde_wire() {
     out.extend_from_slice(b"abc");
     out.extend_from_slice(entry_count);
     out.extend_from_slice(cp.head_hash.as_bytes());
+    out.extend_from_slice(cp.merkle_root.as_bytes());
     out.extend_from_slice(sig_len);
     out.extend_from_slice(cp.signature.as_slice());
     out
@@ -2103,20 +2108,23 @@ fn ml_kem_768_context_binding_and_labeled_subkey_derivation() {
   sess_a.export_secret(b"a", b"bc", &mut exp_ambig_2);
   assert_ne!(exp_ambig_1, exp_ambig_2);
 
-  // 5. Variable-length and zero-length export_secret + 32-byte consistency with derive_subkey.
+  // 5. Variable-length and zero-length export_secret: domain-separated from derive_subkey and length-bound.
   sess_a.export_secret(b"aead-key", b"dir=c2s", &mut []);
   let mut out16 = [0u8; 16];
   let mut out32 = [0u8; 32];
+  let mut out32_repeat = [0u8; 32];
   let mut out64 = [0u8; 64];
   let mut out128 = [0u8; 128];
   sess_a.export_secret(b"aead-key", b"dir=c2s", &mut out16);
   sess_a.export_secret(b"aead-key", b"dir=c2s", &mut out32);
+  sess_a.export_secret(b"aead-key", b"dir=c2s", &mut out32_repeat);
   sess_a.export_secret(b"aead-key", b"dir=c2s", &mut out64);
   sess_a.export_secret(b"aead-key", b"dir=c2s", &mut out128);
-  assert_eq!(&out32, sub_enc.as_bytes());
-  assert_eq!(&out16, &out32[..16]);
-  assert_eq!(&out32, &out64[..32]);
-  assert_eq!(&out64, &out128[..64]);
+  assert_eq!(out32, out32_repeat);
+  assert_ne!(&out32, sub_enc.as_bytes(), "32-byte export_secret must not collide with derive_subkey");
+  assert_ne!(&out16, &out32[..16], "16-byte export must not be a prefix of 32-byte export");
+  assert_ne!(&out32, &out64[..32], "32-byte export must not be a prefix of 64-byte export");
+  assert_ne!(&out64, &out128[..64], "64-byte export must not be a prefix of 128-byte export");
   assert_ne!(&out64[..32], &out64[32..]);
 
   // 6. Zeroized MlKem768SecretKey fails closed on both try_to_bytes and decapsulate_with_context.
@@ -2346,6 +2354,7 @@ fn trust_store_and_checkpoint_canonical_varint_overflow_and_10_byte_boundaries()
     out.extend_from_slice(b"abc");
     out.extend_from_slice(entry_count);
     out.extend_from_slice(cp.head_hash.as_bytes());
+    out.extend_from_slice(cp.merkle_root.as_bytes());
     out.extend_from_slice(sig_len);
     out.extend_from_slice(cp.signature.as_slice());
     out
@@ -2398,4 +2407,259 @@ fn trust_store_and_checkpoint_canonical_varint_overflow_and_10_byte_boundaries()
       assert!(matches!(TrustStore::from_postcard(&bad_store), Err(IntegrityError::Serialization(_))), "bad varint {bad_varint:02x?} in TrustStore must fail with Serialization");
     }
   }
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_digest_and_signed_update_authenticate_embedded_store_version() {
+  let root_kp = MlDsa65Keypair::from_seed(&[121; 32]);
+  let mut base = TrustStore::new();
+  base.insert_with_roles(root_kp.public_key().clone(), KeyRoles::ROOT).unwrap();
+
+  let mut target = TrustStore::new();
+  target.insert_with_roles(root_kp.public_key().clone(), KeyRoles::ROOT).unwrap();
+  assert_eq!(target.version(), 0);
+
+  // Two TrustStores differing only in `version` must have distinct digests.
+  let forged_store_wire = encode_postcard(&(vec![root_kp.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(None::<u64>, None::<u64>)], u64::MAX, vec![KeyRoles::ROOT.bits()])).unwrap();
+  let forged_store = TrustStore::from_postcard(&forged_store_wire).unwrap();
+  assert_eq!(forged_store.version(), u64::MAX);
+  assert_ne!(target.digest(b"dom"), forged_store.digest(b"dom"));
+
+  // Forging `body.store.version = u64::MAX` inside a serialized SignedTrustStoreUpdate must fail verification.
+  let update = TrustStoreUpdate::sign_deterministic(root_kp.secret_key(), 1, 500, target).unwrap();
+  assert!(base.verify_signed_update_at(&update, 250).is_ok());
+
+  let mut forged_wire = Vec::new();
+  forged_wire.extend_from_slice(&encode_postcard(&update.version).unwrap());
+  forged_wire.extend_from_slice(update.key_id.as_bytes());
+  forged_wire.extend_from_slice(&encode_postcard(&update.body.version).unwrap());
+  forged_wire.extend_from_slice(&encode_postcard(&update.body.expires_at).unwrap());
+  forged_wire.extend_from_slice(&forged_store_wire);
+  forged_wire.extend_from_slice(&encode_postcard(&update.signature).unwrap());
+
+  let decoded_forged = TrustStoreUpdate::from_postcard(&forged_wire).unwrap();
+  assert_eq!(decoded_forged.body.store.version(), u64::MAX);
+  assert_eq!(base.verify_signed_update_at(&decoded_forged, 250), Err(IntegrityError::VerificationFailed));
+  assert_eq!(base.apply_signed_update_at(&decoded_forged, 250), Err(IntegrityError::VerificationFailed));
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn signed_envelope_rejects_non_canonical_overlong_varints_and_trailing_bytes() {
+  let kp = MlDsa65Keypair::from_seed(&[122; 32]);
+  let digest_fn = |v: u16, k: &Blake3Hash, body: &String| {
+    let mut h = cordis_integrity::Blake3Hasher::new();
+    h.update(&v.to_le_bytes()).update(k.as_bytes()).update(body.as_bytes());
+    h.finalize()
+  };
+  let env = SignedEnvelope::sign_deterministic(kp.secret_key(), 1, "hello".to_owned(), digest_fn, b"env").unwrap();
+  let wire = env.to_postcard().unwrap();
+  assert_eq!(SignedEnvelope::<String>::from_postcard_with_max_bytes(&wire, DEFAULT_MAX_POSTCARD_BYTES, 1, "env").unwrap(), env);
+
+  let sig_len_canonical = encode_postcard(&(ML_DSA_65_SIGNATURE_LEN as u64)).unwrap();
+  let sig_len_overlong = [0xEDu8, 0x99, 0x00]; // overlong 3309
+  let body_wire = encode_postcard(&env.body).unwrap();
+
+  let build_env = |ver: &[u8], sig_len: &[u8], trailing: &[u8]| {
+    let mut out = Vec::new();
+    out.extend_from_slice(ver);
+    out.extend_from_slice(env.key_id.as_bytes());
+    out.extend_from_slice(&body_wire);
+    out.extend_from_slice(sig_len);
+    out.extend_from_slice(env.signature.as_slice());
+    out.extend_from_slice(trailing);
+    out
+  };
+  assert_eq!(build_env(&[0x01], &sig_len_canonical, &[]), wire);
+
+  // Overlong varints in envelope version and signature length must be rejected.
+  for bad in [
+    build_env(&[0x81, 0x00], &sig_len_canonical, &[]),
+    build_env(&[0x01], &sig_len_overlong, &[]),
+    build_env(&[0x80, 0x80, 0x04], &sig_len_canonical, &[]), // u16 overflow (65536)
+  ] {
+    assert!(
+      matches!(SignedEnvelope::<String>::from_postcard_with_max_bytes(&bad, DEFAULT_MAX_POSTCARD_BYTES, 1, "env"), Err(IntegrityError::Serialization(_))),
+      "non-canonical or overflowing varint in SignedEnvelope must be rejected"
+    );
+  }
+
+  // Trailing bytes must be rejected.
+  let with_trailing = build_env(&[0x01], &sig_len_canonical, &[0x00]);
+  assert!(matches!(
+    SignedEnvelope::<String>::from_postcard_with_max_bytes(&with_trailing, DEFAULT_MAX_POSTCARD_BYTES, 1, "env"),
+    Err(IntegrityError::Serialization(ref msg)) if msg.contains("trailing byte")
+  ));
+}
+
+#[cfg(feature = "ledger")]
+#[test]
+fn merkle_inclusion_proofs_cover_single_pow2_non_pow2_eviction_and_tampering() {
+  // Empty ledger has RFC 9162 empty root BLAKE3("").
+  let empty = IntegrityLedger::new();
+  assert_eq!(empty.merkle_root(), merkle_empty_root());
+  assert!(matches!(empty.merkle_inclusion_proof(0), Err(IntegrityError::SequenceMismatch { .. })));
+
+  // Reference recursive RFC 9162 MTH for independent cross-check.
+  fn ref_mth(entries: &[Blake3Hash]) -> Blake3Hash {
+    match entries.len() {
+      0 => merkle_empty_root(),
+      1 => merkle_leaf_hash(&entries[0]),
+      n => {
+        let k = 1usize << (usize::BITS - 1 - (n - 1).leading_zeros());
+        merkle_node_hash(&ref_mth(&entries[..k]), &ref_mth(&entries[k..]))
+      }
+    }
+  }
+
+  // Test single-leaf (1), power-of-two (2, 4, 8), and non-power-of-two (3, 5, 7, 13) tree sizes.
+  let mut ledger = IntegrityLedger::new();
+  let mut all_hashes = Vec::new();
+  for i in 0..13u64 {
+    let eh = ledger.append(format!("ev-{i}"), blake3_hash(&i.to_le_bytes())).unwrap().entry_hash;
+    all_hashes.push(eh);
+    let expected_root = ref_mth(&all_hashes);
+    assert_eq!(ledger.merkle_root(), expected_root, "frontier root must match RFC 9162 MTH at size {}", i + 1);
+
+    for idx in 0..=i {
+      let proof = ledger.merkle_inclusion_proof(idx).unwrap();
+      assert_eq!(proof.leaf_index, idx);
+      assert_eq!(proof.tree_size, i + 1);
+      assert!(proof.hashes.len() <= 64);
+      assert!(proof.verify_inclusion(&all_hashes[idx as usize], &expected_root).is_ok());
+      assert!(verify_inclusion(&proof, &all_hashes[idx as usize], &expected_root).is_ok());
+    }
+  }
+
+  // Tampering checks on a non-power-of-two tree (size 13, leaf index 5).
+  let root = ledger.merkle_root();
+  let proof = ledger.merkle_inclusion_proof(5).unwrap();
+  let leaf = all_hashes[5];
+
+  // Tampered leaf entry hash rejected.
+  assert!(matches!(proof.verify_inclusion(&blake3_hash(b"forged-leaf"), &root), Err(IntegrityError::DigestMismatch { .. })));
+  // Tampered sibling hash rejected.
+  let mut bad_sib = proof.clone();
+  bad_sib.hashes[0] = blake3_hash(b"forged-sibling");
+  assert!(matches!(bad_sib.verify_inclusion(&leaf, &root), Err(IntegrityError::DigestMismatch { .. })));
+  // Tampered leaf_index rejected.
+  let mut bad_idx = proof.clone();
+  bad_idx.leaf_index = 6;
+  assert!(bad_idx.verify_inclusion(&leaf, &root).is_err());
+  // Out-of-range leaf_index rejected.
+  let mut oob_idx = proof.clone();
+  oob_idx.leaf_index = 13;
+  assert!(matches!(oob_idx.verify_inclusion(&leaf, &root), Err(IntegrityError::SequenceMismatch { .. })));
+  // Extra trailing proof hash and truncated proof hashes rejected.
+  let mut extra_hash = proof.clone();
+  extra_hash.hashes.push(Blake3Hash::ZERO);
+  assert_eq!(extra_hash.verify_inclusion(&leaf, &root), Err(IntegrityError::VerificationFailed));
+  let mut short_hash = proof.clone();
+  short_hash.hashes.pop();
+  assert_eq!(short_hash.verify_inclusion(&leaf, &root), Err(IntegrityError::VerificationFailed));
+  // Wrong root rejected.
+  assert!(matches!(proof.verify_inclusion(&leaf, &blake3_hash(b"wrong-root")), Err(IntegrityError::DigestMismatch { .. })));
+
+  // Inclusion proofs remain valid for all retained entries after bounded-capacity eviction.
+  let mut bounded = IntegrityLedger::with_max_entries(4);
+  let mut bounded_hashes = Vec::new();
+  for i in 0..11u64 {
+    let eh = bounded.append(format!("b-{i}"), blake3_hash(&i.to_le_bytes())).unwrap().entry_hash;
+    bounded_hashes.push(eh);
+  }
+  assert_eq!(bounded.evicted_count(), 7);
+  assert_eq!(bounded.merkle_root(), ref_mth(&bounded_hashes));
+  // Evicted leaf cannot produce an inclusion proof; all retained leaves [7..11) succeed.
+  assert!(matches!(bounded.merkle_inclusion_proof(6), Err(IntegrityError::SequenceMismatch { .. })));
+  for seq in 7..11u64 {
+    let p = bounded.merkle_inclusion_proof(seq).unwrap();
+    assert!(p.verify_inclusion(&bounded_hashes[seq as usize], &bounded.merkle_root()).is_ok());
+  }
+
+  // Standalone MerkleFrontier matches ref_mth.
+  let mut frontier = MerkleFrontier::new();
+  assert!(frontier.is_empty());
+  for h in &bounded_hashes {
+    frontier.push(h);
+  }
+  assert_eq!(frontier.len(), bounded_hashes.len() as u64);
+  assert_eq!(frontier.root(), bounded.merkle_root());
+}
+
+#[cfg(all(feature = "ledger", feature = "pqc"))]
+#[test]
+fn merkle_consistency_proofs_cover_eviction_checkpoints_and_tampering() {
+  let kp = MlDsa65Keypair::from_seed(&[123; 32]);
+  let pol = VerifyPolicy::with_public_key(kp.public_key());
+
+  // 1. Full matrix of consistency proofs across sizes 0..=16 (empty, equal, pow2, non-pow2).
+  let mut full = IntegrityLedger::new();
+  let mut roots = vec![full.merkle_root()];
+  let mut checkpoints = vec![full.sign_checkpoint_deterministic(kp.secret_key()).unwrap()];
+  for i in 0..16u64 {
+    full.append(format!("c-{i}"), blake3_hash(&i.to_le_bytes())).unwrap();
+    let root = full.merkle_root();
+    let cp = full.sign_checkpoint_deterministic(kp.secret_key()).unwrap();
+    assert_eq!(cp.merkle_root, root);
+    assert!(full.verify_checkpoint(&cp, &pol).is_ok());
+    roots.push(root);
+    checkpoints.push(cp);
+  }
+
+  for old_size in 0..=16u64 {
+    let proof = full.merkle_consistency_proof(old_size).unwrap();
+    assert_eq!(proof.old_size, old_size);
+    assert_eq!(proof.new_size, 16);
+    assert!(proof.verify_consistency(&roots[old_size as usize], &roots[16]).is_ok());
+    assert!(verify_consistency(&proof, &roots[old_size as usize], &roots[16]).is_ok());
+    assert!(checkpoints[16].verify_consistency_from(&checkpoints[old_size as usize], &proof).is_ok());
+    // Postcard round-trip of consistency proof.
+    let wire = encode_postcard(&proof).unwrap();
+    let rt: MerkleConsistencyProof = decode_postcard(&wire).unwrap();
+    assert_eq!(rt, proof);
+    assert!(rt.verify_consistency(&roots[old_size as usize], &roots[16]).is_ok());
+  }
+
+  // 2. Bounded-capacity eviction: prove continuity across checkpoints without transferring full ledger.
+  let mut bounded = IntegrityLedger::with_max_entries(4);
+  let mut bounded_cps = Vec::new();
+  for i in 0..10u64 {
+    bounded.append(format!("e-{i}"), blake3_hash(&i.to_le_bytes())).unwrap();
+    bounded_cps.push(bounded.sign_checkpoint_deterministic(kp.secret_key()).unwrap());
+  }
+  assert_eq!(bounded.evicted_count(), 6);
+  // Consistency proofs from evicted_count (6), retained sizes (7, 8, 9), and peak-aligned evicted size (4) all verify.
+  for old_size in [4u64, 6, 7, 8, 9, 10] {
+    let proof = bounded.merkle_consistency_proof(old_size).unwrap();
+    let old_cp = &bounded_cps[(old_size - 1) as usize];
+    let new_cp = &bounded_cps[9];
+    assert!(new_cp.verify_consistency_from(old_cp, &proof).is_ok());
+  }
+  // Inclusion proof verified directly against LedgerCheckpoint.
+  let inc = bounded.merkle_inclusion_proof(8).unwrap();
+  assert!(bounded_cps[9].verify_inclusion(&inc, &bounded.get(8).unwrap().entry_hash).is_ok());
+
+  // 3. Tampering checks on consistency proofs: tampered old_root, new_root, proof hash, size rollback, and tampered checkpoint merkle_root.
+  let proof_5_16 = full.merkle_consistency_proof(5).unwrap();
+  assert!(matches!(proof_5_16.verify_consistency(&blake3_hash(b"bad-old"), &roots[16]), Err(IntegrityError::DigestMismatch { .. })));
+  assert!(matches!(proof_5_16.verify_consistency(&roots[5], &blake3_hash(b"bad-new")), Err(IntegrityError::DigestMismatch { .. })));
+
+  let mut bad_hash = proof_5_16.clone();
+  bad_hash.hashes[0] = blake3_hash(b"bad-node");
+  assert!(bad_hash.verify_consistency(&roots[5], &roots[16]).is_err());
+
+  let mut bad_rollback = proof_5_16.clone();
+  bad_rollback.old_size = 17;
+  assert!(matches!(bad_rollback.verify_consistency(&roots[5], &roots[16]), Err(IntegrityError::SequenceMismatch { .. })));
+
+  let mut bad_size = proof_5_16.clone();
+  bad_size.new_size = 15;
+  assert!(bad_size.verify_consistency(&roots[5], &roots[15]).is_err());
+
+  // Forging merkle_root on a signed LedgerCheckpoint breaks ML-DSA-65 verification.
+  let mut forged_cp = checkpoints[16].clone();
+  forged_cp.merkle_root = blake3_hash(b"forged-merkle-root");
+  assert_eq!(forged_cp.verify(&pol), Err(IntegrityError::VerificationFailed));
+  assert!(matches!(full.verify_checkpoint(&forged_cp, &pol), Err(IntegrityError::DigestMismatch { .. })));
 }
