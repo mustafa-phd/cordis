@@ -522,7 +522,7 @@ impl NativeRuntime {
     let sidecar_manifests: Vec<_> = verified_sidecars.iter().map(|v| (v.decl_key.clone(), v.manifest.clone())).collect();
     let effective_profile = crate::wasm_host::resolve_worker_wasm_profile(config.wasm_profile, &preloaded.effective_tree, &icfg.wasm_manifests, &sidecar_manifests);
     let capabilities = resolve_worker_wasm_capabilities(&config.wasm_inject, &config.env_allow, &preloaded.effective_tree, &icfg.wasm_manifests, &sidecar_manifests).map_err(StartupError::boot)?;
-    let verified_boot: HashMap<_, _> = verified_sidecars.into_iter().map(|v| (v.path, (v.manifest, Some(v.bytes)))).collect();
+    let verified_boot: HashMap<_, _> = verified_sidecars.into_iter().map(|v| (v.path, (v.manifest, Some((v.bytes, v.envelope))))).collect();
     let has_http_decl = preloaded.effective_tree.iter().any(|item| {
       let mut found = false;
       let _ = crate::wasm_host::walk_config_objects(item, &["plugins"], &mut |decl, _es, disabled| -> Result<(), ()> {
@@ -533,7 +533,7 @@ impl NativeRuntime {
       });
       found
     });
-    let bridges = register_wasm_rpc_bridges(&ctx, logger, &config.env_allow, Some(Arc::clone(&env_map)), config.allow_loopback_http, !has_http_decl).map_err(StartupError::boot)?;
+    let bridges = register_wasm_rpc_bridges(&ctx, logger, &config.env_allow, &config.variables, Some(Arc::clone(&env_map)), config.allow_loopback_http, !has_http_decl).map_err(StartupError::boot)?;
     let sink_logger = logger.clone();
     let log_sink: cordis_package_wasm::WasmLogSink = Arc::new(move |plugin, level, msg| {
       use cordis_package_wasm::WasmLogLevel::*;
@@ -990,13 +990,17 @@ fn sync_disposer<R>(f: impl FnOnce() -> R + Send + 'static) -> Result<EffectOutp
 }
 
 fn register_wasm_rpc_bridges(
-  ctx: &Context, logger: &Logger, env_allow: &[String], initial_env: Option<Arc<BTreeMap<String, String>>>, allow_loopback_http: bool, provide_default_http: bool,
+  ctx: &Context, logger: &Logger, env_allow: &[String], variables_entries: &[(String, String)], initial_env: Option<Arc<BTreeMap<String, String>>>, allow_loopback_http: bool,
+  provide_default_http: bool,
 ) -> Result<RegisteredWasmBridges, CoreError> {
   let allow: HashSet<String> = env_allow.iter().map(|k| k.trim()).filter(|k| !k.is_empty()).map(ToOwned::to_owned).collect();
   let var_allow = allow.clone();
   let live_env: LiveEnvMap = Arc::new(RwLock::new(initial_env.unwrap_or_else(|| Arc::new(std::env::vars().collect()))));
   let (kv, ev, route_registry) = (wasm_bridges::KvStore::new(), Arc::clone(&live_env), wasm_bridges::ServerRouteRegistry::new());
   let variables = wasm_bridges::VariablesStore::new().with_provider(move |_, k| var_allow.contains(k).then(|| read(&ev).get(k).cloned()).flatten());
+  for (k, v) in variables_entries {
+    variables.set(k.clone(), v.clone());
+  }
   let lt = logger.clone();
   pn(
     ctx,

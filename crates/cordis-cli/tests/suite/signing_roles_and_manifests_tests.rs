@@ -388,3 +388,136 @@ fn ephemeral_dev_keys_are_scoped_to_wasm_plugin_role_only() {
   let err = build_runtime_trust_store(&[cp_path.to_string_lossy().into()], std::slice::from_ref(kp.public_key()), None, None).unwrap_err();
   assert!(err.contains("disjoint roles"), "expected disjoint role rejection, got: {err}");
 }
+
+#[cfg(all(feature = "builder", feature = "hmr"))]
+#[tokio::test]
+async fn check_unselected_signed_rejects_corrupted_and_symlinked_sidecars() {
+  use cordis_cli::{BuildRunOptions, DevExec, DevOptions, run_dev};
+
+  let dir = TestProject::new("unselected-corrupt-symlink-sidecar");
+  let sk = dir.path().join("dev.sk");
+  let pk = dir.path().join("dev.pk");
+  let kg = run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), role: KeygenRole::WasmPlugin, out_trust_store: None, force: true }).unwrap();
+  let ts = kg.trust_store_path.unwrap();
+
+  let stub = dir.path().join("stub.wasm");
+  std::fs::write(&stub, VALID_COMPONENT_WASM).unwrap();
+  std::fs::create_dir_all(dir.path().join("src_a")).unwrap();
+  std::fs::create_dir_all(dir.path().join("src_b")).unwrap();
+  let out_a = dir.path().join("plug_a.wasm");
+  let out_b = dir.path().join("plug_b.wasm");
+  std::fs::copy(&stub, &out_a).unwrap();
+  std::fs::copy(&stub, &out_b).unwrap();
+  run_sign_wasm(&SignWasmOptions { wasm_path: out_b.to_string_lossy().into(), secret_key_path: sk.to_string_lossy().into(), out_path: None, plugin_name: Some("plug-b".into()), manifest_path: None })
+    .unwrap();
+
+  let yml = dir.path().join("cordis.yml");
+  std::fs::write(
+    &yml,
+    format!(
+      "plugins:\n  - id: plug-a\n    name: ./plug_a.wasm\n    source: ./src_a\n    build: [sh, -c, \"cp '{}' '{}'\"]\n  - id: plug-b\n    name: ./plug_b.wasm\n    source: ./src_b\n    build: [sh, -c, \"cp '{}' '{}'\"]\n",
+      stub.display(),
+      out_a.display(),
+      stub.display(),
+      out_b.display(),
+    ),
+  )
+  .unwrap();
+
+  // 1. Corrupted sidecar manifest for unselected plug-b must fail check_unselected_signed.
+  let sidecar_b = dir.path().join("plug_b.wasm.postcard");
+  std::fs::write(&sidecar_b, b"not-valid-postcard-manifest").unwrap();
+  let dev_cfg = WorkerConfig { path: yml.to_string_lossy().into(), trust_keys: vec![ts.to_string_lossy().into()], allow_unsigned_wasm: false, ..Default::default() };
+  let err_corrupt = run_dev(
+    DevOptions {
+      config: dev_cfg.clone(),
+      build: BuildRunOptions { sign_key: Some(sk.to_string_lossy().into()), ..Default::default() },
+      plugins: vec!["plug-a".into()],
+      skip_build: false,
+      debounce_ms: 50,
+      hmr_port: 0,
+      hmr_port_explicit: false,
+      no_hmr: true,
+      env: no_env_opts(),
+    },
+    DevExec::default(),
+    std::future::pending(),
+  )
+  .await
+  .unwrap_err()
+  .to_string();
+  assert!(err_corrupt.contains("plug-b"), "expected corrupted sidecar on plug-b to fail, got: {err_corrupt}");
+
+  // 2. Symlinked sidecar manifest for unselected plug-b must also fail check_unselected_signed.
+  #[cfg(unix)]
+  {
+    let outside = dir.path().join("outside.postcard");
+    std::fs::write(&outside, encode_postcard(&WasmPluginManifest::new("plug-b")).unwrap()).unwrap();
+    std::fs::remove_file(&sidecar_b).unwrap();
+    std::os::unix::fs::symlink(&outside, &sidecar_b).unwrap();
+    let err_sym = run_dev(
+      DevOptions {
+        config: dev_cfg,
+        build: BuildRunOptions { sign_key: Some(sk.to_string_lossy().into()), ..Default::default() },
+        plugins: vec!["plug-a".into()],
+        skip_build: false,
+        debounce_ms: 50,
+        hmr_port: 0,
+        hmr_port_explicit: false,
+        no_hmr: true,
+        env: no_env_opts(),
+      },
+      DevExec::default(),
+      std::future::pending(),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err_sym.contains("plug-b"), "expected symlinked sidecar on plug-b to fail, got: {err_sym}");
+  }
+}
+
+#[cfg(feature = "builder")]
+#[tokio::test]
+async fn build_run_collects_and_deduplicates_per_plugin_sign_key_trust_keys() {
+  use cordis_cli::{BuildOptions, BuildRunOptions, collect_build_trust_keys_for_options, load_cli_env_for_config};
+
+  let dir = TestProject::new("build-run-per-plugin-sign-keys");
+  let cli_sk = dir.path().join("cli.sk");
+  let cli_pk = dir.path().join("cli.pk");
+  let plug_sk = dir.path().join("plug.sk");
+  let plug_pk = dir.path().join("plug.pk");
+  let kg_cli =
+    run_keygen(&KeygenOptions { out_secret: cli_sk.to_string_lossy().into(), out_public: cli_pk.to_string_lossy().into(), role: KeygenRole::WasmPlugin, out_trust_store: None, force: true }).unwrap();
+  let kg_plug =
+    run_keygen(&KeygenOptions { out_secret: plug_sk.to_string_lossy().into(), out_public: plug_pk.to_string_lossy().into(), role: KeygenRole::WasmPlugin, out_trust_store: None, force: true })
+      .unwrap();
+
+  std::fs::create_dir_all(dir.path().join("src_a")).unwrap();
+  std::fs::create_dir_all(dir.path().join("src_b")).unwrap();
+  let yml = dir.path().join("cordis.yml");
+  std::fs::write(
+    &yml,
+    "plugins:\n  - id: plug-a\n    name: ./plug_a.wasm\n    source: ./src_a\n    sign_key: ./plug.sk\n    build: [sh, -c, \"true\"]\n  - id: plug-b\n    name: ./plug_b.wasm\n    source: ./src_b\n    sign_key: ./cli.sk\n    build: [sh, -c, \"true\"]\n",
+  )
+  .unwrap();
+
+  let env_res = load_cli_env_for_config(&yml.to_string_lossy(), &no_env_opts(), Some(&BTreeMap::new())).unwrap();
+  let opts = BuildOptions {
+    path: yml.to_string_lossy().into(),
+    build: BuildRunOptions { sign_key: Some(cli_sk.to_string_lossy().into()), ..Default::default() },
+    env: no_env_opts(),
+    config_overrides: vec![],
+    plugins: vec![],
+    trust_keys: vec![],
+    allow_unsigned_wasm: false,
+    json: false,
+    watch: false,
+    run: true,
+  };
+  let keys = collect_build_trust_keys_for_options(&opts, &env_res).await.expect("collect_build_trust_keys_for_options");
+  let key_ids: Vec<_> = keys.iter().map(|k| k.key_id()).collect();
+  assert_eq!(key_ids.len(), 2, "duplicate cli.sk key must be deduplicated");
+  assert!(key_ids.contains(&kg_cli.key_id));
+  assert!(key_ids.contains(&kg_plug.key_id));
+}

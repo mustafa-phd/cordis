@@ -4854,3 +4854,147 @@ async fn native_runtime_wires_wasi_cloud_with_shared_kv_env_allowlist_and_loggin
   let log_text = std::fs::read_to_string(&log_path).expect("read runtime log file");
   assert!(log_text.contains("[wasi-cloud-cli] boot-ok"), "expected WASI logging output in runtime log, got:\n{log_text}");
 }
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn live_config_reload_mounts_and_unmounts_declarative_wasi_http_routes() {
+  async fn http_get(port: u16, path: &str) -> String {
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    String::from_utf8_lossy(&raw).into_owned()
+  }
+
+  let dir = TestProject::new("live-reload-wasi-http-routes");
+  let wasm_path = dir.path().join("handler.wasm");
+  std::fs::write(&wasm_path, build_wasi_http_responder_wasm(200, "wasi-live-ok")).unwrap();
+  let cfg_path = dir.path().join("cordis.yml");
+
+  // 1. Boot with NO routes on the plugin -> /live-route returns 404.
+  std::fs::write(&cfg_path, "- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    host: \"127.0.0.1\"\n    port: 0\n- id: wasi-api\n  name: ./handler.wasm\n").unwrap();
+  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), env: crate::common::no_env_opts(), allow_unsigned_wasm: true, ..WorkerConfig::default() };
+  let log_svc = build_logger(&cfg).unwrap();
+  let rt = NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() }).await.expect("boot runtime without routes");
+  let port = rt.ctx().get_named::<cordis_server::Server>("std:server").expect("server active").port();
+  let before = http_get(port, "/live-route").await;
+  assert!(before.starts_with("HTTP/1.1 404"), "expected 404 before route added, got: {before:?}");
+
+  // 2. Live-reload cordis.yml to ADD routes -> /live-route mounts without restart.
+  std::fs::write(&cfg_path, "- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    host: \"127.0.0.1\"\n    port: 0\n- id: wasi-api\n  name: ./handler.wasm\n  routes:\n    - \"GET /live-route\"\n")
+    .unwrap();
+  rt.include().refresh().await.expect("refresh after adding route");
+  rt.include().settle().await.expect("settle after adding route");
+  let mounted = http_get(port, "/live-route").await;
+  assert!(mounted.starts_with("HTTP/1.1 200") && mounted.ends_with("wasi-live-ok"), "expected 200 after adding route, got: {mounted:?}");
+
+  // 3. Live-reload cordis.yml to REMOVE routes -> /live-route unmounts cleanly (no initial_routes fallback).
+  std::fs::write(&cfg_path, "- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    host: \"127.0.0.1\"\n    port: 0\n- id: wasi-api\n  name: ./handler.wasm\n").unwrap();
+  rt.include().refresh().await.expect("refresh after removing route");
+  rt.include().settle().await.expect("settle after removing route");
+  let unmounted = http_get(port, "/live-route").await;
+  assert!(unmounted.starts_with("HTTP/1.1 404"), "expected 404 after removing route, got: {unmounted:?}");
+
+  rt.shutdown().await;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn cli_variable_flags_populate_wasi_cloud_variables_store() {
+  use cordis_package_wasm::wire::services::variables::{VariableGetRequest, VariableGetResponse};
+
+  let dir = TestProject::new("cli-variables-runtime");
+  let cfg_path = dir.path().join("cordis.yml");
+  std::fs::write(&cfg_path, "[]\n").unwrap();
+  let cfg = WorkerConfig {
+    path: cfg_path.to_string_lossy().into(),
+    env: crate::common::no_env_opts(),
+    variables: vec![("API_KEY".into(), "from-cli-flag".into()), ("APP_MODE".into(), "staging".into())],
+    kv_store: Some(dir.path().join("kv.snapshot").to_string_lossy().into_owned()),
+    ..WorkerConfig::default()
+  };
+  let log_svc = build_logger(&cfg).expect("build logger");
+  let rt = NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() })
+    .await
+    .expect("boot NativeRuntime with CLI variables");
+
+  let var_rpc = rt.ctx().get_named::<WasmRpcService>(cordis_package_wasm::wire::services::SERVICE_VARIABLES).expect("SERVICE_VARIABLES registered");
+  let limits = WasmResourceLimits::default();
+  let caller = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &limits).with_allowed_variables(Arc::new(["API_KEY".to_owned(), "APP_MODE".to_owned()].into_iter().collect()));
+
+  let raw_key = var_rpc.call_with_context(&caller, "get", encode_postcard(&VariableGetRequest { key: "API_KEY".into() }).unwrap()).await.expect("variables rpc get API_KEY");
+  let resp_key: VariableGetResponse = decode_postcard(&raw_key).expect("decode VariableGetResponse");
+  assert_eq!(resp_key.value.as_deref(), Some("from-cli-flag"));
+
+  let raw_mode = var_rpc.call_with_context(&caller, "get", encode_postcard(&VariableGetRequest { key: "APP_MODE".into() }).unwrap()).await.expect("variables rpc get APP_MODE");
+  let resp_mode: VariableGetResponse = decode_postcard(&raw_mode).expect("decode VariableGetResponse");
+  assert_eq!(resp_mode.value.as_deref(), Some("staging"));
+
+  rt.shutdown().await;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn signed_wasm_sig_boot_preserves_capabilities_and_profile_with_blank_manifest_name() {
+  use cordis_package_wasm::WasmResourceProfile;
+
+  let dir = TestProject::new("signed-sig-boot-blank-name");
+  let sk = dir.path().join("plug.sk");
+  let pk = dir.path().join("plug.pk");
+  let kg = cordis_cli::run_keygen(&cordis_cli::KeygenOptions {
+    out_secret: sk.to_string_lossy().into(),
+    out_public: pk.to_string_lossy().into(),
+    role: cordis_cli::KeygenRole::WasmPlugin,
+    out_trust_store: None,
+    force: true,
+  })
+  .unwrap();
+  let ts = kg.trust_store_path.expect("wasm-plugin trust store");
+  let wasm_bytes = crate::common::build_static_plugin_wasm(b"ok", b"ev");
+
+  // 1. Plugin with confined .wasm.sig (no embedded sidecar.signature) + explicit capability & WasmResourceProfile.
+  let policy_wasm = dir.path().join("policy_plug.wasm");
+  std::fs::write(&policy_wasm, &wasm_bytes).unwrap();
+  let mut policy_sidecar = WasmPluginManifest::new("policy-plug");
+  policy_sidecar.profile = Some(WasmResourceProfile::Minimal);
+  policy_sidecar.allowed_events = HashSet::from(["custom:evt".to_owned()]);
+  let policy_sidecar_path = dir.path().join("policy_plug.wasm.postcard");
+  std::fs::write(&policy_sidecar_path, encode_postcard(&policy_sidecar).unwrap()).unwrap();
+  cordis_cli::run_sign_wasm(&cordis_cli::SignWasmOptions {
+    wasm_path: policy_wasm.to_string_lossy().into(),
+    secret_key_path: sk.to_string_lossy().into(),
+    out_path: None,
+    plugin_name: Some("policy-plug".into()),
+    manifest_path: Some(policy_sidecar_path.to_string_lossy().into()),
+  })
+  .unwrap();
+
+  // 2. Plugin with BLANK manifest.name in sidecar, resolved via decl.spec_id() = "explicit-decl-id".
+  let blank_wasm = dir.path().join("blank_plug.wasm");
+  std::fs::write(&blank_wasm, &wasm_bytes).unwrap();
+  let blank_sidecar = WasmPluginManifest::new("");
+  std::fs::write(dir.path().join("blank_plug.wasm.postcard"), encode_postcard(&blank_sidecar).unwrap()).unwrap();
+  let sk_loaded = cordis_cli::load_secret_key(&sk).unwrap();
+  let blank_env = cordis_package_wasm::sign_wasm_artifact(&sk_loaded, &wasm_bytes, Some("explicit-decl-id".into()), None).unwrap();
+  std::fs::write(cordis_package_wasm::wasm_signature_sidecar_path(&blank_wasm), cordis_package_wasm::encode_wasm_envelope(&blank_env).unwrap()).unwrap();
+
+  let cfg_path = dir.path().join("cordis.yml");
+  std::fs::write(&cfg_path, "- id: policy-plug\n  name: ./policy_plug.wasm\n- id: explicit-decl-id\n  name: ./blank_plug.wasm\n").unwrap();
+  let cfg =
+    WorkerConfig { path: cfg_path.to_string_lossy().into(), env: crate::common::no_env_opts(), trust_keys: vec![ts.to_string_lossy().into()], allow_unsigned_wasm: false, ..WorkerConfig::default() };
+  let log_svc = build_logger(&cfg).expect("build logger");
+  let rt = NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() })
+    .await
+    .expect("boot signed plugins with .wasm.sig and blank manifest.name");
+
+  let plugins = rt.include().wasm_plugins().all();
+  assert_eq!(plugins.len(), 2);
+  let policy = plugins.iter().find(|p| p.manifest.name == "policy-plug").expect("policy-plug active");
+  assert_eq!(policy.signer_key_id, Some(kg.key_id));
+  assert_eq!(policy.manifest.profile, Some(WasmResourceProfile::Minimal));
+  assert!(policy.manifest.allowed_events.contains("custom:evt"));
+  let blank = plugins.iter().find(|p| p.manifest.name == "explicit-decl-id").expect("explicit-decl-id active");
+  assert_eq!(blank.signer_key_id, Some(kg.key_id));
+
+  rt.shutdown().await;
+}

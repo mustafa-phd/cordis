@@ -246,6 +246,14 @@ impl WasmHmr {
   pub fn get_component(&self, path: impl AsRef<Path>) -> Option<CoreComponent> {
     self.with_entry(path.as_ref(), |e| e.component.clone())
   }
+  #[cfg(feature = "builder")]
+  pub(crate) fn registered_paths(&self) -> Vec<PathBuf> {
+    lock(&self.inner.plugins).keys().cloned().collect()
+  }
+  #[cfg(feature = "builder")]
+  pub(crate) fn is_dir_watched(&self, canon_dir: &Path) -> bool {
+    lock(&self.inner.watches).iter().any(|(_, root, _)| root.as_deref().is_some_and(|r| canon_dir.starts_with(r)))
+  }
   #[cfg_attr(not(feature = "builder"), allow(dead_code))]
   pub(crate) fn source_component_id(&self, path: impl AsRef<Path>) -> Option<u64> {
     self.with_entry(path.as_ref(), |e| e.source_component_id)

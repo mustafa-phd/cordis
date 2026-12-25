@@ -1840,7 +1840,7 @@ fn cli_templates_and_examples_match_canonical_wit_1_0_0_with_no_0_2_0_symbols() 
     }
     for file in tpl.files() {
       for forbidden in FORBIDDEN_0_2_0_SYMBOLS {
-        if tpl == BuiltinTemplate::WasiHttp && file.path == "wit/proxy.wit" && *forbidden == "0.2.0" {
+        if matches!(tpl, BuiltinTemplate::WasiHttp | BuiltinTemplate::WasiCloud) && file.path.starts_with("wit/") && *forbidden == "0.2.0" {
           continue;
         }
         assert!(!file.contents.contains(forbidden), "CLI template {} file {} contains forbidden legacy symbol {forbidden:?}", tpl.name(), file.path);

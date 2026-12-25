@@ -2,7 +2,7 @@ use crate::config::{InterpolationIssue, SourceLocation, builtin_service_feature}
 use crate::macros::{FxHashMap, FxHashSet};
 #[cfg(feature = "template")]
 use crate::wasm_host::parse_template_intercept;
-use crate::wasm_host::{WasmPluginTable, WasmSpawnerState, parse_fs_intercept};
+use crate::wasm_host::{VerifiedBootEntry, WasmPluginTable, WasmSpawnerState, parse_fs_intercept};
 use crate::yaml::{PatchOptions, YamlError, apply_patches, overlay_layers_to_patches, parse_overlay_yaml, resolve_overlay_paths};
 use crate::{DEFAULT_ENV_SEPARATOR, GROUP_NAME, MAX_CONFIG_FILE_BYTES, ensure};
 use cordis_core::lock::lock;
@@ -133,6 +133,7 @@ priv_structs! {
   struct IncludeState {
     fs: Fs, url: Url, overlay_urls: [Option<Url>; 3], dirty_read: AtomicBool,
     watch_notify: Arc<tokio::sync::Notify>,
+    reload_tx: tokio::sync::watch::Sender<u64>,
     flush_lock: tokio::sync::Mutex<()>,
     inner: Mutex<IncludeInner>,
   }
@@ -432,7 +433,7 @@ impl Include {
   }
   pub(crate) async fn start_with_wasm_loader_and_preloaded(
     ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: cordis_package_wasm::WasmPluginLoader, preloaded: PreloadedInclude,
-    verified_boot: HashMap<std::path::PathBuf, (cordis_package_wasm::WasmPluginManifest, Option<Vec<u8>>)>,
+    verified_boot: HashMap<std::path::PathBuf, VerifiedBootEntry>,
   ) -> Result<Self, IncludeError> {
     Self::start_internal(ctx, fs, config, components, Some(wasm_loader), Some(preloaded), verified_boot).await
   }
@@ -484,7 +485,7 @@ impl Include {
   }
   async fn start_internal(
     ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: Option<cordis_package_wasm::WasmPluginLoader>, preloaded: Option<PreloadedInclude>,
-    verified_boot: HashMap<std::path::PathBuf, (cordis_package_wasm::WasmPluginManifest, Option<Vec<u8>>)>,
+    verified_boot: HashMap<std::path::PathBuf, VerifiedBootEntry>,
   ) -> Result<Self, IncludeError> {
     let (url, overlay_urls) = Self::resolve_config_urls(&fs, config.path.as_str(), config.mode.as_deref())?;
     let global_realms: GlobalRealmMap = Arc::new(Mutex::new(HashMap::new()));
@@ -501,6 +502,7 @@ impl Include {
     let env = config.env.unwrap_or_else(|| Arc::new(std::env::vars().collect()));
     let env_separator = if config.env_separator.is_empty() { DEFAULT_ENV_SEPARATOR.to_owned() } else { config.env_separator };
     let group = Group::new(ctx, spawner);
+    let (reload_tx, _) = tokio::sync::watch::channel(0u64);
     let include = Self {
       state: Arc::new(IncludeState {
         fs,
@@ -508,6 +510,7 @@ impl Include {
         overlay_urls,
         dirty_read: AtomicBool::new(false),
         watch_notify: Arc::new(tokio::sync::Notify::new()),
+        reload_tx,
         flush_lock: tokio::sync::Mutex::new(()),
         inner: Mutex::new(IncludeInner {
           group,
@@ -564,6 +567,9 @@ impl Include {
         Some(d) => inner.finish_commit(staged, st.url.as_str(), d)?,
         None => inner.commit_staged(staged)?,
       }
+      let rev = inner.revision;
+      drop(inner);
+      let _ = st.reload_tx.send(rev);
       return Ok(());
     }
     Err(IncludeError::InvalidConfig(format!("reconcile exceeded {MAX_RECONCILE_RETRIES} concurrent revision retries")))
@@ -640,6 +646,9 @@ impl Include {
     let mut inner = lock(&st.inner);
     if !inner.disposed {
       inner.finish_commit(staged, st.url.as_str(), pre.digest)?;
+      let rev = inner.revision;
+      drop(inner);
+      let _ = st.reload_tx.send(rev);
     }
     Ok(())
   }
@@ -664,6 +673,9 @@ impl Include {
     wasm_plugins -> WasmPluginTable : |s| lock(&s.state.inner).wasm.plugins.clone();
     verify_ledger -> Result<(), IntegrityError> : |s| lock(&s.state.inner).ledger.verify();
     ledger_snapshot -> IntegrityLedger : |s| lock(&s.state.inner).ledger.clone();
+  }
+  pub fn subscribe_reload(&self) -> tokio::sync::watch::Receiver<u64> {
+    self.state.reload_tx.subscribe()
   }
   pub async fn refresh(&self) -> Result<(), IncludeError> {
     self.state.dirty_read.store(true, Ordering::SeqCst);
@@ -989,8 +1001,6 @@ fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &SpecRuntimeEn
   validate_decl_target(&decl, &env.components, false).map_err(|e| crate::wasm_host::cerr(format!("{}: {}", e.code, e.message)))?;
   let env = env.clone();
   let spec_name = crate::wasm_host::decl_name(&decl);
-  #[cfg(feature = "server")]
-  let needs_wasi_http_bridge = is_wasm_path(spec_name) && !crate::wasm_host::parse_decl_wasi_http_routes(&decl)?.is_empty();
   let controller = CoreComponent::with_config_async::<ConfigValue, _>(move |ctx, initial_cfg| {
     let env = env.clone();
     Box::pin(async move {
@@ -1051,8 +1061,6 @@ fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &SpecRuntimeEn
     })
   })
   .with_name(format!("spec:{spec_name}"));
-  #[cfg(feature = "server")]
-  let controller = if needs_wasi_http_bridge { controller.with_inject(Inject::from_names([crate::runtime::WASM_HTTP_BRIDGE_SERVICE])) } else { controller };
   parent_ctx.use_component_with(controller, Arc::new(decl), FiberOptions::default())
 }
 

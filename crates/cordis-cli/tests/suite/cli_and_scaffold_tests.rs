@@ -838,10 +838,11 @@ fn interactive_eof_template_picker_and_non_empty_dot() {
   let r_rust = run_cli(&["rust-demo"], Some("1\n"));
   assert!(
     r_rust.code == 0
-      && r_rust.stdout.contains("[1-3 or name]")
+      && r_rust.stdout.contains("[1-4 or name]")
       && r_rust.stdout.contains("rust-app")
       && r_rust.stdout.contains("wasm-plugin")
       && r_rust.stdout.contains("wasi-http")
+      && r_rust.stdout.contains("wasi-cloud")
       && r_rust.cwd.join("rust-demo/src/main.rs").exists()
   );
 
@@ -996,11 +997,13 @@ fn scaffolds_builtin_templates_api_and_rejects_legacy_templates() {
 
 #[test]
 fn template_lookup_sanitization_path_safety_postcard_and_typo_suggestions() {
-  assert_eq!(BUILTIN_TEMPLATES.len(), 3);
+  assert_eq!(BUILTIN_TEMPLATES.len(), 4);
   assert_eq!(BuiltinTemplate::from_name("rust-app"), Some(BuiltinTemplate::RustApp));
   assert_eq!(BuiltinTemplate::from_name("wasm-plugin"), Some(BuiltinTemplate::WasmPlugin));
   assert_eq!(BuiltinTemplate::from_name("wasi-http"), Some(BuiltinTemplate::WasiHttp));
   assert_eq!(BuiltinTemplate::from_name("wasi-http-plugin"), Some(BuiltinTemplate::WasiHttp));
+  assert_eq!(BuiltinTemplate::from_name("wasi-cloud"), Some(BuiltinTemplate::WasiCloud));
+  assert_eq!(BuiltinTemplate::from_name("wasi-cloud-plugin"), Some(BuiltinTemplate::WasiCloud));
   for bad in ["wasm-plugin-c", "wasm-plugin-cpp", "wasm-plugin-go", "wasm-plugin-python", "wasm-plugin-js", "wasm-plugin-ts", "@cordisjs/boilerplate", "ts-app", ""] {
     assert_eq!(BuiltinTemplate::from_name(bad), None);
   }
@@ -1531,4 +1534,118 @@ fn wit_export_wasi_cloud_writes_world_and_all_deps_matching_canonical_tree() {
   }
 
   assert!(run_wit_for_world("9.9.9", "wasi-cloud", None).is_err(), "invalid wasi-cloud version must fail");
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+#[test]
+fn wit_export_wasi_http_writes_full_tree_for_dir_and_dot_wit_paths_and_wasi_cloud_scaffold_works() {
+  let dir = TestProject::new("wit-wasi-http-and-cloud-scaffold");
+  let canonical_http = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../cordis-package-wasm/wit/wasi-http");
+  let http_files = ["proxy.wit", "deps/clocks/clocks.wit", "deps/io/io.wit"];
+
+  // 1. Directory `--out ./wit` writes all 3 wasi-http files.
+  let out_dir = dir.path().join("http-dir");
+  let s_dir = run_wit_for_world("0.2.0", "wasi-http", Some(&out_dir.to_string_lossy())).expect("export wasi-http to dir");
+  assert!(s_dir.contains("wasi:http@0.2.0") && s_dir.contains("3 files"), "unexpected summary: {s_dir}");
+  for rel in http_files {
+    assert_eq!(std::fs::read_to_string(out_dir.join(rel)).unwrap(), std::fs::read_to_string(canonical_http.join(rel)).unwrap());
+  }
+
+  // 2. Legacy `--out ./wit/proxy.wit` resolves parent dir and writes all 3 files.
+  let out_legacy = dir.path().join("http-legacy/proxy.wit");
+  let s_leg = run_wit_for_world("0.2.0", "wasi-http", Some(&out_legacy.to_string_lossy())).expect("export wasi-http to .wit");
+  assert!(s_leg.contains("wasi:http@0.2.0") && s_leg.contains("3 files"), "unexpected summary: {s_leg}");
+  for rel in http_files {
+    assert_eq!(std::fs::read_to_string(dir.path().join("http-legacy").join(rel)).unwrap(), std::fs::read_to_string(canonical_http.join(rel)).unwrap());
+  }
+
+  // 3. Stdout export (`--out` omitted) still returns proxy.wit.
+  assert_eq!(run_wit_for_world("0.2.0", "wasi-http", None).unwrap(), CANONICAL_WASI_HTTP_PROXY_WIT);
+
+  // 4. `wasi-http` scaffold writes all 3 WIT files under wit/.
+  let mut rdr = Cursor::new(Vec::<u8>::new());
+  assert_eq!(
+    run_scaffold_with_args_reader(
+      ScaffoldOptions::default(),
+      CreateArgs { project: Some("http-demo".into()), template: Some("wasi-http".into()), yes: true, ..Default::default() },
+      dir.path(),
+      &mut rdr
+    ),
+    0
+  );
+  for rel in http_files {
+    assert_eq!(std::fs::read_to_string(dir.path().join("http-demo/wit").join(rel)).unwrap(), std::fs::read_to_string(canonical_http.join(rel)).unwrap());
+  }
+
+  // 5. `cordis new --template wasi-cloud` and alias `wasi-cloud-plugin` parse and scaffold all 6 WIT files + world: wasi-cloud.
+  assert!(matches!(parse_args(&sv(&["new", "cloud-demo", "--template", "wasi-cloud", "-y"]), WorkerConfig::default()).unwrap(), CliAction::New(a) if a.template.as_deref() == Some("wasi-cloud")));
+  assert!(
+    matches!(parse_args(&sv(&["init", "cloud-demo", "--template", "wasi-cloud-plugin", "-y"]), WorkerConfig::default()).unwrap(), CliAction::Init(a) if a.template.as_deref() == Some("wasi-cloud-plugin"))
+  );
+  let mut rdr2 = Cursor::new(Vec::<u8>::new());
+  assert_eq!(
+    run_scaffold_with_args_reader(
+      ScaffoldOptions::default(),
+      CreateArgs { project: Some("cloud-demo".into()), template: Some("wasi-cloud".into()), yes: true, ..Default::default() },
+      dir.path(),
+      &mut rdr2
+    ),
+    0
+  );
+  let cloud_proj = dir.path().join("cloud-demo");
+  for rel in ["rust-toolchain.toml", "Cargo.toml", "cordis.yml", "src/lib.rs", "tests/cloud_tests.rs", ".gitignore", "README.md"] {
+    assert!(cloud_proj.join(rel).is_file(), "missing wasi-cloud file {rel}");
+  }
+  let canonical_cloud = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../cordis-package-wasm/wit/wasi-cloud");
+  for (rel, _) in cordis_cli::CANONICAL_WASI_CLOUD_WIT_FILES {
+    assert_eq!(std::fs::read_to_string(cloud_proj.join("wit").join(rel)).unwrap(), std::fs::read_to_string(canonical_cloud.join(rel)).unwrap());
+  }
+  let cloud_yml = std::fs::read_to_string(cloud_proj.join("cordis.yml")).unwrap();
+  let cloud_doc = parse_yaml(&cloud_yml);
+  assert!(cloud_doc.errors.is_empty(), "wasi-cloud cordis.yml YAML errors: {:?}", cloud_doc.errors);
+  let cloud_builds = extract_plugin_builds(&cloud_doc.value).expect("extract wasi-cloud plugin builds");
+  assert_eq!(cloud_builds.len(), 1);
+  assert_eq!(cloud_builds[0].world.as_deref(), Some("wasi-cloud"));
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+#[test]
+fn cli_parses_variable_and_kv_store_flags_on_run_and_dev() {
+  let dir = TestProject::new("cli-var-kv-flags");
+  let secret_file = dir.path().join("secret.txt");
+  std::fs::write(&secret_file, "s3cr3t\n").unwrap();
+  let json_file = dir.path().join("vars.json");
+  std::fs::write(&json_file, r#"{"JSON_A":"hello","JSON_NUM":42,"JSON_BOOL":true}"#).unwrap();
+  let kv_path = dir.path().join("state.kv");
+
+  let secret_arg = format!("TOKEN=@{}", secret_file.display());
+  let json_arg = format!("@{}", json_file.display());
+  let kv_arg = kv_path.to_string_lossy().into_owned();
+
+  let run_action =
+    parse_args(&sv(&["run", "--variable", "PLAIN=val", "--variable", &secret_arg, "--variable", &json_arg, "--kv-store", &kv_arg]), WorkerConfig::default()).expect("parse run --variable/--kv-store");
+  let CliAction::Run(run_cfg) = run_action else { panic!("expected CliAction::Run") };
+  assert_eq!(run_cfg.config.kv_store.as_deref(), Some(kv_arg.as_str()));
+  assert!(run_cfg.config.variables.contains(&("PLAIN".into(), "val".into())));
+  assert!(run_cfg.config.variables.contains(&("TOKEN".into(), "s3cr3t".into())));
+  assert!(run_cfg.config.variables.contains(&("JSON_A".into(), "hello".into())));
+  assert!(run_cfg.config.variables.contains(&("JSON_NUM".into(), "42".into())));
+  assert!(run_cfg.config.variables.contains(&("JSON_BOOL".into(), "true".into())));
+
+  #[cfg(feature = "builder")]
+  {
+    let toml_file = dir.path().join("vars.toml");
+    std::fs::write(&toml_file, "TOML_STR = \"world\"\nTOML_INT = 7\n").unwrap();
+    let toml_arg = format!("@{}", toml_file.display());
+    let dev_action = parse_args(&sv(&["dev", "--variable", &toml_arg, "--kv-store", &kv_arg]), WorkerConfig::default()).expect("parse dev --variable @file.toml");
+    let CliAction::Dev(dev_opts) = dev_action else { panic!("expected CliAction::Dev") };
+    assert_eq!(dev_opts.config.kv_store.as_deref(), Some(kv_arg.as_str()));
+    assert!(dev_opts.config.variables.contains(&("TOML_STR".into(), "world".into())));
+    assert!(dev_opts.config.variables.contains(&("TOML_INT".into(), "7".into())));
+  }
+
+  // Invalid variable specs are rejected cleanly.
+  assert!(parse_args(&sv(&["run", "--variable", "MISSING_EQ"]), WorkerConfig::default()).is_err());
+  assert!(parse_args(&sv(&["run", "--variable", "=empty_key"]), WorkerConfig::default()).is_err());
+  assert!(parse_args(&sv(&["run", "--variable", "@"]), WorkerConfig::default()).is_err());
 }

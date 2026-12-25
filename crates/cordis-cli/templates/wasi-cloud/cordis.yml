@@ -1,0 +1,19 @@
+# Cordis configuration for {{project_name}} (cordis:wasi-cloud)
+# Develop with live reload using `cordis dev` (ephemeral ML-DSA-65 dev signing).
+# Export or refresh the WIT contract with:
+#   cordis wit export --world wasi-cloud --out ./wit
+# For signed production builds:
+#   cordis keygen
+#   cordis build --release --world wasi-cloud --sign-key ./cordis.ml-dsa-65.sk
+#   cordis run --trust-key ./cordis.ml-dsa-65.pk --variable greeting=hello
+# Validate with `cordis check`, diagnose with `cordis doctor`, and run tests with `cargo test`.
+- id: {{project_name}}
+  name: ./target/wasm32-wasip2/release/{{crate_name}}.wasm
+  source: .
+  toolchain: rust
+  world: wasi-cloud
+  profile: standard
+  allowed_kv_stores:
+    - default
+  allowed_variables:
+    - greeting

@@ -10,7 +10,7 @@ use crate::signing::{
 use crate::wasm_host::load_confined_sidecar_manifest;
 use crate::{DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_WASM_BUILD_TARGET, DEFAULT_WIT_WORLD, MAX_CMD_OUTPUT_BYTES, MAX_CONFIG_FILE_BYTES, MAX_WASM_FILE_BYTES, ensure, read_bounded_bytes};
 use cordis_fs::{ConfineError, GlobMatcher, WatchFilter, canonicalize_under_canon_root, non_empty_parent, parent_dir_or_dot, resolve_relative_path, resolve_relative_path as resolve_rel};
-use cordis_integrity::MlDsa65SecretKey;
+use cordis_integrity::{Blake3Hash, MlDsa65PublicKey, MlDsa65SecretKey};
 use cordis_package_wasm::{WasmSignedEnvelope, encode_wasm_envelope, sign_wasm_artifact, validate_wasm_component_header, wasm_signature_sidecar_path};
 use cordis_spec::value::ConfigValue;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -966,6 +966,41 @@ pub(crate) async fn prepare_builds_async(
   tokio::task::spawn_blocking(move || prepare_builds(&path, &build_opts, &env_owned, prefix_owned.as_deref(), &overrides_owned)).await.map_err(|e| bctx("prepare builds task failed", e))?
 }
 
+pub fn collect_build_trust_keys(cli_key: Option<&MlDsa65SecretKey>, specs: &[ResolvedPluginBuild]) -> BuildResult<Vec<MlDsa65PublicKey>> {
+  let mut keys = Vec::new();
+  let mut seen_ids: HashSet<Blake3Hash> = HashSet::new();
+  let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+  let mut push_unique = |pk: MlDsa65PublicKey| {
+    if seen_ids.insert(pk.key_id()) {
+      keys.push(pk);
+    }
+  };
+  if let Some(sk) = cli_key {
+    push_unique(sk.public_key());
+  }
+  for spec in specs {
+    if let Some(ref p) = spec.sign_key_path
+      && seen_paths.insert(p.clone())
+    {
+      validate_secret_key_permissions(p).map_err(bmsg)?;
+      push_unique(load_secret_key(p).map_err(bmsg)?.public_key());
+    }
+  }
+  Ok(keys)
+}
+
+pub async fn collect_build_trust_keys_for_options(opts: &BuildOptions, env: &CliEnvResult) -> BuildResult<Vec<MlDsa65PublicKey>> {
+  if opts.allow_unsigned_wasm {
+    return Ok(Vec::new());
+  }
+  let (mut specs, key) = prepare_builds_async(&opts.path, &opts.build, env, opts.env.env_prefix.as_deref(), &opts.config_overrides).await?;
+  if !opts.plugins.is_empty() {
+    let selected = select_plugin_ids(&specs, &opts.plugins, &opts.path)?;
+    specs.retain(|s| selected.contains(s.id.as_str()));
+  }
+  tokio::task::spawn_blocking(move || collect_build_trust_keys(key.as_deref(), &specs)).await.map_err(|e| bctx("collect build signing public keys task failed", e))?
+}
+
 pub(crate) fn check_unselected_signed(specs: &[ResolvedPluginBuild], selected: &HashSet<&str>, cfg: &WorkerConfig) -> BuildResult<()> {
   let unselected: Vec<_> = specs.iter().filter(|s| !selected.contains(s.id.as_str()) && s.output_path.is_file()).collect();
   if unselected.is_empty() {
@@ -979,7 +1014,7 @@ pub(crate) fn check_unselected_signed(specs: &[ResolvedPluginBuild], selected: &
     .filter(|u| {
       !store.as_ref().is_some_and(|st| {
         let Some(wb) = read_bounded_bytes(&u.output_path, MAX_WASM_FILE_BYTES).ok() else { return false };
-        let sidecar = load_confined_sidecar_manifest(&u.output_path, Some(cfg_dir)).ok().flatten();
+        let Ok(sidecar) = load_confined_sidecar_manifest(&u.output_path, Some(cfg_dir)) else { return false };
         let expected_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&u.output_path, None, sidecar.as_ref().map(|(_, m)| m), u.explicit_id.as_deref());
         crate::signing::verify_wasm_bytes_signature(st, &u.output_path, &wb, None, sidecar.as_ref().map(|(_, m)| m), expected_name.as_deref()).is_ok()
       })

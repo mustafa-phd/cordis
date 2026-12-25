@@ -2977,3 +2977,54 @@ async fn template_hmr_recompiles_before_full_reload_and_evicts_on_delete() {
   hmr.dispose();
   rt.shutdown().await;
 }
+
+#[cfg(all(feature = "hmr", feature = "builder"))]
+#[tokio::test]
+async fn sync_hmr_unregisters_removed_plugins_and_include_reload_watch_fires_after_settle() {
+  let dir = TestProject::new("hmr-sync-unregister-and-watch");
+  let dir_a = dir.path().join("dir_a");
+  let dir_b = dir.path().join("dir_b");
+  let dir_c = dir.path().join("dir_c");
+  std::fs::create_dir_all(&dir_a).unwrap();
+  std::fs::create_dir_all(&dir_b).unwrap();
+  std::fs::create_dir_all(&dir_c).unwrap();
+  let wasm_a = dir_a.join("a.wasm");
+  let wasm_b = dir_b.join("b.wasm");
+  let wasm_c = dir_c.join("c.wasm");
+  let bytes = build_static_plugin_wasm(b"ok", b"ev");
+  std::fs::write(&wasm_a, &bytes).unwrap();
+  std::fs::write(&wasm_b, &bytes).unwrap();
+  std::fs::write(&wasm_c, &bytes).unwrap();
+
+  dir.write_file("cordis.yml", "- id: plug-a\n  name: ./dir_a/a.wasm\n- id: plug-b\n  name: ./dir_b/b.wasm\n");
+  let cfg = WorkerConfig {
+    path: dir.cfg_path().to_string_lossy().into_owned(),
+    base_url: Some(dir.path().to_string_lossy().into_owned()),
+    watch: false,
+    allow_unsigned_wasm: true,
+    env: crate::common::no_env_opts(),
+    ..Default::default()
+  };
+  let rt = crate::common::try_boot_runtime_with_env(&cfg, None).await.expect("boot runtime");
+  let hmr = WasmHmr::with_defaults(rt.ctx().clone(), rt.wasm_loader().clone());
+  let mut reload_rx = rt.include().subscribe_reload();
+
+  sync_hmr_wasm_plugins(&hmr, &rt.include().wasm_plugins());
+  assert!(hmr.component_generation(&wasm_a).is_some(), "a.wasm should be registered");
+  assert!(hmr.component_generation(&wasm_b).is_some(), "b.wasm should be registered");
+  assert!(hmr.component_generation(&wasm_c).is_none(), "c.wasm should not be registered yet");
+
+  // Edit cordis.yml: remove plug-a, keep plug-b, add plug-c in a new directory dir_c.
+  dir.write_file("cordis.yml", "- id: plug-b\n  name: ./dir_b/b.wasm\n- id: plug-c\n  name: ./dir_c/c.wasm\n");
+  rt.include().refresh().await.expect("refresh cordis.yml");
+  reload_rx.changed().await.expect("subscribe_reload must publish revision after commit");
+  rt.include().settle().await.expect("settle reloaded fibers");
+
+  sync_hmr_wasm_plugins(&hmr, &rt.include().wasm_plugins());
+  assert!(hmr.component_generation(&wasm_a).is_none(), "removed a.wasm must be unregistered from WasmHmr");
+  assert!(hmr.component_generation(&wasm_b).is_some(), "kept b.wasm must remain registered");
+  assert!(hmr.component_generation(&wasm_c).is_some(), "added c.wasm must be registered");
+
+  hmr.dispose();
+  rt.shutdown().await;
+}

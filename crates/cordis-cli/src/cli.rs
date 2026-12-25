@@ -127,6 +127,8 @@ const LO: OptSpec = opt!(v "ledger-out", None, "path", "Write integrity ledger o
 const PT: OptSpec = opt!(v "port", None, "port", "Override server bind port");
 const HS: OptSpec = opt!(v "host", None, "host", "Override server bind host");
 const LS: OptSpec = opt!(v "listen", None, "addr", "Override server bind host:port");
+const VAR: OptSpec = opt!(m "variable", None, "spec", "Set WASI Cloud variable (KEY=VALUE, KEY=@FILE, @FILE.json, @FILE.toml)");
+const KV: OptSpec = opt!(v "kv-store", None, "path", "WASI Cloud KV store snapshot path");
 pub(crate) const ROOT_O: &[OptSpec] = &[
   opt!(b "version", Some('v'), ['V'], "Show version"),
   opt!(v "cwd", Some('C'), "dir", "Change working directory"),
@@ -135,7 +137,7 @@ pub(crate) const ROOT_O: &[OptSpec] = &[
   H,
 ];
 const SCAF_O: &[OptSpec] = &[
-  opt!(v "template", Some('t'), "tpl", "Project template", ["rust-app", "wasm-plugin", "wasi-http"], ["wasi-http-plugin"]),
+  opt!(v "template", Some('t'), "tpl", "Project template", ["rust-app", "wasm-plugin", "wasi-http", "wasi-cloud"], ["wasi-http-plugin", "wasi-cloud-plugin"]),
   opt!(b "yes", Some('y'), "Accept defaults"),
   opt!(b "force", Some('f'), "Overwrite non-empty dir"),
   opt!(b "ignore-existing", None, "Keep existing files in non-empty dir"),
@@ -151,12 +153,12 @@ pub const CMD_SPECS: &[CmdSpec] = cmd_table! {
   "run" ["start"] "cordis run [config] [options]" => "Start a Cordis application" : &[
     opt!(b "daemon", None, "Enable daemon supervision"), opt!(b "watch", Some('w'), "Watch for hot reload"), opt!(b "in-process", None, "Run in-process"),
     opt!(v "log-file", None, "path", "Log file path"), opt!(v "log-rotate", None, "spec", "Log rotation policy"), opt!(v "log-max-files", None, "n", "Max rotated log files"),
-    PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, TK, TS, UW, LH, H
+    PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, VAR, KV, TK, TS, UW, LH, H
   ];
   "dev" [] "cordis dev [config] [options]" => "Build, watch, and run in dev mode" : &[
     opt!(v "debounce", None, "ms", "Watch debounce window"), opt!(v "hmr-port", None, "port", "Dev HMR port"),
     opt!(b "no-hmr", None, "Disable HMR server"), opt!(b "skip-build", None, "Skip initial plugin builds"),
-    PT, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, TK, TS, UW, LH, H
+    PT, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, VAR, KV, TK, TS, UW, LH, H
   ];
   "build" [] "cordis build [config] [options]" => "Build configured WASM plugins" : &[
     opt!(b "watch", Some('w'), "Watch plugin sources and rebuild on changes"), opt!(b "run", Some('r'), "Run the application after building"),
@@ -1061,6 +1063,85 @@ fn apply_bind_overrides(cmd: &str, p: &Parsed, overrides: &mut Vec<(String, Stri
 }
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+fn parse_variable_file(cmd: &str, path_raw: &str, out: &mut Vec<(String, String)>) -> Result<(), CliError> {
+  let trimmed = path_raw.trim();
+  ensure(!trimmed.is_empty(), || syn(cmd, "invalid `--variable` file spec: path cannot be empty"))?;
+  let path = std::path::Path::new(trimmed);
+  let text = crate::read_bounded_string(path, crate::MAX_CONFIG_FILE_BYTES).map_err(|e| CliError::Runtime(format!("read `--variable` file `{trimmed}`: {e}")))?;
+  let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+  if ext.eq_ignore_ascii_case("json") {
+    let val: serde_json::Value = serde_json::from_str(&text).map_err(|e| syn(cmd, format!("invalid JSON in `--variable` file `{trimmed}`: {e}")))?;
+    let Some(obj) = val.as_object() else {
+      return Err(syn(cmd, format!("`--variable` JSON file `{trimmed}` must contain a top-level object")));
+    };
+    for (k, v) in obj {
+      let key = k.trim();
+      ensure(!key.is_empty(), || syn(cmd, format!("`--variable` file `{trimmed}` contains an empty key")))?;
+      let s = match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        _ => return Err(syn(cmd, format!("`--variable` file `{trimmed}` key `{key}` must be a string, number, or boolean"))),
+      };
+      out.push((key.to_owned(), s));
+    }
+    Ok(())
+  } else if ext.eq_ignore_ascii_case("toml") {
+    #[cfg(feature = "builder")]
+    {
+      let val: toml::Value = toml::from_str(&text).map_err(|e| syn(cmd, format!("invalid TOML in `--variable` file `{trimmed}`: {e}")))?;
+      let Some(tbl) = val.as_table() else {
+        return Err(syn(cmd, format!("`--variable` TOML file `{trimmed}` must contain a top-level table")));
+      };
+      for (k, v) in tbl {
+        let key = k.trim();
+        ensure(!key.is_empty(), || syn(cmd, format!("`--variable` file `{trimmed}` contains an empty key")))?;
+        let s = match v {
+          toml::Value::String(s) => s.clone(),
+          toml::Value::Integer(i) => i.to_string(),
+          toml::Value::Float(f) => f.to_string(),
+          toml::Value::Boolean(b) => b.to_string(),
+          toml::Value::Datetime(d) => d.to_string(),
+          _ => return Err(syn(cmd, format!("`--variable` file `{trimmed}` key `{key}` must be a scalar value"))),
+        };
+        out.push((key.to_owned(), s));
+      }
+      Ok(())
+    }
+    #[cfg(not(feature = "builder"))]
+    {
+      Err(syn(cmd, format!("`--variable` TOML file `{trimmed}` requires the `builder` feature")))
+    }
+  } else {
+    Err(syn(cmd, format!("unsupported `--variable` file `{trimmed}`: expected `.json` or `.toml`")))
+  }
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+fn parse_variable_specs(cmd: &str, raw_specs: &[String], out: &mut Vec<(String, String)>) -> Result<(), CliError> {
+  for raw in raw_specs {
+    if let Some(file_path) = raw.strip_prefix('@') {
+      parse_variable_file(cmd, file_path, out)?;
+    } else {
+      let (k, v) = raw.split_once('=').ok_or_else(|| syn(cmd, format!("invalid `--variable` `{raw}`: expected `KEY=VALUE`, `KEY=@FILE`, `@FILE.json`, or `@FILE.toml`")))?;
+      let key = k.trim();
+      ensure(!key.is_empty(), || syn(cmd, format!("invalid `--variable` `{raw}`: key cannot be empty")))?;
+      let val = if let Some(file_path) = v.strip_prefix('@') {
+        let trimmed = file_path.trim();
+        ensure(!trimmed.is_empty(), || syn(cmd, format!("invalid `--variable` `{raw}`: file path after `@` cannot be empty")))?;
+        crate::read_bounded_string(std::path::Path::new(trimmed), crate::MAX_CONFIG_FILE_BYTES)
+          .map(|s| s.trim_end_matches(['\r', '\n']).to_owned())
+          .map_err(|e| CliError::Runtime(format!("read `--variable` value file `{trimmed}`: {e}")))?
+      } else {
+        v.to_owned()
+      };
+      out.push((key.to_owned(), val));
+    }
+  }
+  Ok(())
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 fn apply_worker(cmd: &str, p: &Parsed, mut c: WorkerConfig) -> Result<WorkerConfig, CliError> {
   if let Some(path) = p.pos.first().filter(|s| !s.is_empty()) {
     c.path = path.clone();
@@ -1108,6 +1189,12 @@ fn apply_worker(cmd: &str, p: &Parsed, mut c: WorkerConfig) -> Result<WorkerConf
   c.wasm_manifests.extend(p.list("wasm-manifest"));
   c.wasm_inject.extend(p.list("wasm-inject"));
   c.env_allow.extend(p.list("env-allow"));
+  parse_variable_specs(cmd, p.vals_slice("variable"), &mut c.variables)?;
+  if let Some(ks) = p.opt("kv-store") {
+    let trimmed = ks.trim();
+    ensure(!trimmed.is_empty(), || syn(cmd, "`--kv-store` requires a non-empty path"))?;
+    c.kv_store = Some(trimmed.to_owned());
+  }
   c.trust_keys.extend(p.list("trust-key"));
   c.trust_keys.extend(p.list("trust-store"));
   c.config_overrides = merge_overrides(c.config_overrides, p, cmd)?;
