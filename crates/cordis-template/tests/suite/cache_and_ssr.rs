@@ -100,8 +100,8 @@ fn cache_hmr_invalidation_unbound_caps_orphan_pruning_and_reattach() {
   assert_eq!(outcome.status, CacheStatus::Compiled);
   assert_eq!(affected.len(), 3);
   assert!(cache.get_by_path("leaf.cordis").is_some());
-  assert!(cache.get_by_path("mid.cordis").is_none());
-  assert!(cache.get_by_path("page.cordis").is_none());
+  assert!(cache.get_by_path("mid.cordis").is_some(), "reverse dependent mid.cordis must remain compiled after reload_source");
+  assert!(cache.get_by_path("page.cordis").is_some(), "reverse dependent page.cordis must remain compiled after reload_source");
   assert!(cache.get_by_path("other.cordis").is_some());
 
   // Dependency endpoint validation & cyclic/transitive stub pruning
@@ -1324,10 +1324,10 @@ async fn bounded_waiting_maps_and_watcher_retargeting_and_gated_dir_events() {
   assert!(ev_old.is_empty(), "evicted waiting dep m0 should not invalidate parent");
   assert!(cache.get_by_path("/app/parent.cordis").is_some());
 
-  // Newest waiting dep (m11) is still tracked -> file event wakes and invalidates parent
+  // Newest waiting dep (m11) is still tracked -> file event wakes and invalidates parent without evicting its compiled artifact
   let ev_new = cache.remove_path("/app/m11.cordis");
   assert!(!ev_new.is_empty(), "retained waiting dep m11 must invalidate parent");
-  assert!(cache.get_by_path("/app/parent.cordis").is_none());
+  assert!(cache.get_by_path("/app/parent.cordis").is_some(), "waiting parent compiled artifact must remain bound");
 
   // 2. File creation and directory creation wake pruned waiting parents via watcher
   let wcache = Arc::new(RwLock::new(TemplateCache::new()));
@@ -1351,8 +1351,10 @@ async fn bounded_waiting_maps_and_watcher_retargeting_and_gated_dir_events() {
 
   // CreateDir on /root/sub wakes waiting parent /root/page.cordis
   harness.emit("mem:///root/sub", WatchEventKind::CreateDir);
-  assert!(wcache.read().unwrap().get_by_path("/root/page.cordis").is_none(), "CreateDir must wake pruned waiting parent");
-  assert_eq!(harness.take_events().len(), 1);
+  assert!(wcache.read().unwrap().get_by_path("/root/page.cordis").is_some(), "waiting parent remains compiled after CreateDir invalidation");
+  let dir_events = harness.take_events();
+  assert_eq!(dir_events.len(), 1);
+  assert!(!dir_events[0].invalidated.is_empty(), "CreateDir must report invalidated waiting parent");
 
   // Re-insert and test file Create event waking pruned waiting parent
   {
@@ -1363,7 +1365,10 @@ async fn bounded_waiting_maps_and_watcher_retargeting_and_gated_dir_events() {
     }
   }
   harness.emit("mem:///root/missing2.cordis", WatchEventKind::Create);
-  assert!(wcache.read().unwrap().get_by_path("/root/page2.cordis").is_none(), "Create must wake pruned waiting parent");
+  assert!(wcache.read().unwrap().get_by_path("/root/page2.cordis").is_some(), "waiting parent remains compiled after Create invalidation");
+  let file_events = harness.take_events();
+  assert_eq!(file_events.len(), 1);
+  assert!(!file_events[0].invalidated.is_empty(), "Create must report invalidated waiting parent");
 
   // 3. Symlink root retargeting & deleted symlink root handling (unix)
   #[cfg(unix)]
@@ -1611,4 +1616,121 @@ async fn streaming_route_prepare_stream_failure_redacts_ssr_error() {
     }
     ctx.fiber().dispose().await.unwrap();
   }
+}
+
+#[test]
+fn recursive_estimated_size_and_spoofed_postcard_recomputation() {
+  let big = "x".repeat(20 * 1024);
+  // Nested StaticHtml > 16 KiB inside conditional, slot fallback, and component slot
+  for src in [format!("{{#if show}}<div>{big}</div>{{/if}}"), format!("<slot>{big}</slot>"), format!("<Card><p>{big}</p></Card>")] {
+    let tpl = compile(&src);
+    assert!(tpl.estimated_size > 16 * 1024, "nested StaticHtml must be counted in estimated_size, got {}", tpl.estimated_size);
+
+    // Spoofing estimated_size = 1 in postcard must be recomputed on decode
+    let mut spoofed = tpl.clone();
+    spoofed.estimated_size = 1;
+    let decoded = cordis_template::CompiledTemplate::from_postcard(&spoofed.to_postcard().unwrap()).unwrap();
+    assert_eq!(decoded.estimated_size, tpl.estimated_size, "validate_decoded must recompute true estimated_size");
+  }
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn mounted_inline_cap_falls_back_to_render_mounted_and_hmr_reload_serves_200() {
+  let (ctx, server, svc) = start_server_with_templates(None).await;
+  // 1. Small inline_safe template with oversized runtime prop (> 32 KiB inline cap, < 64 KiB VmLimits)
+  svc.register_template("small.cordis", "<p>{payload}</p>").unwrap();
+  let big_prop = "A".repeat(40 * 1024);
+  let big_prop_cl = big_prop.clone();
+  mount_template_route(&ctx, "/big-prop", "small.cordis", move |_| props([("payload", TemplateValue::String(big_prop_cl.clone()))])).unwrap();
+  // Warm resolved cache so inline_safe path is attempted on second request
+  let (st1, _, body1) = inject_bytes(&server, "/big-prop").await;
+  assert_eq!(st1, 200);
+  assert_eq!(body1, format!("<p>{big_prop}</p>"));
+  let (st2, _, body2) = inject_bytes(&server, "/big-prop").await;
+  assert_eq!(st2, 200);
+  assert_eq!(body2, format!("<p>{big_prop}</p>"));
+
+  // 2. Heavy frontmatter (> 256 bindings) renders cleanly via render_mounted
+  let mut heavy_fm = String::from("---\nconst b0 = 1;\n");
+  for i in 1..270 {
+    heavy_fm.push_str(&format!("const b{i} = b{} + 1;\n", i - 1));
+  }
+  heavy_fm.push_str("---\n<span>{b269}</span>");
+  svc.register_template("heavy_fm.cordis", &heavy_fm).unwrap();
+  mount_template_route(&ctx, "/heavy-fm", "heavy_fm.cordis", |_| HashMap::new()).unwrap();
+  let (st_fm, _, body_fm) = inject_bytes(&server, "/heavy-fm").await;
+  assert_eq!((st_fm, body_fm.as_str()), (200, "<span>270</span>"));
+
+  // 3. Component edit via reload_source keeps dependent page compiled & HTTP 200 with updated HTML
+  svc.register_template("components/header.cordis", "<header>v1</header>").unwrap();
+  svc.register_template("pages/home.cordis", "---\nimport Header from '../components/header.cordis';\n---\n<main><Header /></main>").unwrap();
+  mount_template_route(&ctx, "/home", "pages/home.cordis", |_| HashMap::new()).unwrap();
+  let (st_v1, _, body_v1) = inject_bytes(&server, "/home").await;
+  assert_eq!((st_v1, body_v1.as_str()), (200, "<main><header>v1</header></main>"));
+
+  {
+    let cache = svc.cache();
+    let mut guard = cache.write().unwrap();
+    let (_, affected) = guard.reload_source("components/header.cordis", "<header>v2</header>").unwrap();
+    assert_eq!(affected.len(), 2);
+    assert!(guard.get_by_path("pages/home.cordis").is_some(), "dependent page must stay compiled after component reload");
+  }
+  let (st_v2, _, body_v2) = inject_bytes(&server, "/home").await;
+  assert_eq!((st_v2, body_v2.as_str()), (200, "<main><header>v2</header></main>"));
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hmr_delete_preserves_dependents_and_watcher_root_confinement() {
+  use cordis_fs::{WatchEvent, WatchEventKind, WatchOptions, Watcher};
+  use cordis_template::TemplateWatcher;
+
+  // 1. Deleting a component evicts only the component while keeping dependent pages compiled and invalidating ResolvedCache
+  let svc = TemplateService::new();
+  svc.register_template("comp/badge.cordis", "<b>v1</b>").unwrap();
+  svc.register_template("pages/index.cordis", "---\nimport Badge from '../comp/badge.cordis';\n---\n<div><Badge /></div>").unwrap();
+  assert_eq!(svc.render("pages/index.cordis", &HashMap::new()).unwrap().html, "<div><b>v1</b></div>");
+  {
+    let cache = svc.cache();
+    let mut guard = cache.write().unwrap();
+    let affected = guard.remove_path("comp/badge.cordis");
+    assert_eq!(affected.len(), 2);
+    assert!(guard.get_by_path("comp/badge.cordis").is_none());
+    assert!(guard.get_by_path("pages/index.cordis").is_some(), "dependent page must remain compiled when imported component is deleted");
+  }
+  // Re-adding comp/badge.cordis immediately resolves cleanly for pages/index.cordis
+  svc.register_template("comp/badge.cordis", "<b>v2</b>").unwrap();
+  assert_eq!(svc.render("pages/index.cordis", &HashMap::new()).unwrap().html, "<div><b>v2</b></div>");
+
+  // 2. Root-confined TemplateWatcher: strips root_dir, ignores out-of-root events, does not pre-evict on Modify/Create, evicts on Remove
+  let cache = Arc::new(RwLock::new(TemplateCache::new()));
+  {
+    let mut c = cache.write().unwrap();
+    c.compile_and_insert("comp/header.cordis", "<header>h</header>").unwrap();
+    c.compile_and_insert("pages/home.cordis", "---\nimport Header from '../comp/header.cordis';\n---\n<Header />").unwrap();
+  }
+  let fs_watcher = Arc::new(Watcher::new(url::Url::parse("mem:///workspace").unwrap(), WatchOptions::default()));
+  let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+  let ev_cl = Arc::clone(&events);
+  let _tw =
+    TemplateWatcher::attach_with_root(Arc::clone(&fs_watcher), Some(std::path::PathBuf::from("/workspace/site-a")), Arc::clone(&cache), Some(Arc::new(move |inv| ev_cl.lock().unwrap().push(inv))));
+
+  // Event outside root_dir (/workspace/site-b/...) is completely ignored
+  fs_watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///workspace/site-b/comp/header.cordis").unwrap(), kind: WatchEventKind::Remove });
+  assert!(events.lock().unwrap().is_empty(), "events outside root_dir must be ignored");
+  assert!(cache.read().unwrap().get_by_path("comp/header.cordis").is_some());
+
+  // Modify / Create inside root_dir does NOT pre-evict live artifacts
+  fs_watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///workspace/site-a/comp/header.cordis").unwrap(), kind: WatchEventKind::Modify });
+  fs_watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///workspace/site-a/comp/header.cordis").unwrap(), kind: WatchEventKind::Create });
+  assert_eq!(events.lock().unwrap().len(), 2);
+  assert!(cache.read().unwrap().get_by_path("comp/header.cordis").is_some(), "Modify/Create in root-confined HMR mode must not pre-evict live artifact");
+
+  // Remove inside root_dir strips root_dir -> evicts comp/header.cordis while keeping pages/home.cordis compiled
+  fs_watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///workspace/site-a/comp/header.cordis").unwrap(), kind: WatchEventKind::Remove });
+  assert!(cache.read().unwrap().get_by_path("comp/header.cordis").is_none());
+  assert!(cache.read().unwrap().get_by_path("pages/home.cordis").is_some());
 }

@@ -23,14 +23,23 @@ pub struct TemplateWatcher {
 }
 impl TemplateWatcher {
   pub fn watch(fs: &Fs, root: impl Into<PathInput>, cache: Arc<RwLock<TemplateCache>>, debounce_ms: Option<u64>, on_inv: Option<InvalidationListener>) -> FsResult<Self> {
-    Ok(Self::attach_inner(fs.watch_with(root, WatchOptions { filter: None, debounce_ms: debounce_ms.or(Some(DEFAULT_TEMPLATE_DEBOUNCE_MS)) })?, cache, on_inv, true))
+    Self::watch_with_root(fs, root, None, cache, debounce_ms, on_inv)
+  }
+  pub fn watch_with_root(
+    fs: &Fs, watch_root: impl Into<PathInput>, root_dir: Option<PathBuf>, cache: Arc<RwLock<TemplateCache>>, debounce_ms: Option<u64>, on_inv: Option<InvalidationListener>,
+  ) -> FsResult<Self> {
+    Ok(Self::attach_inner(fs.watch_with(watch_root, WatchOptions { filter: None, debounce_ms: debounce_ms.or(Some(DEFAULT_TEMPLATE_DEBOUNCE_MS)) })?, root_dir, cache, on_inv, true))
   }
   pub fn attach(watcher: Arc<Watcher>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>) -> Self {
-    Self::attach_inner(watcher, cache, on_inv, false)
+    Self::attach_inner(watcher, None, cache, on_inv, false)
   }
-  fn attach_inner(watcher: Arc<Watcher>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>, owns_watcher: bool) -> Self {
+  pub fn attach_with_root(watcher: Arc<Watcher>, root_dir: Option<PathBuf>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>) -> Self {
+    Self::attach_inner(watcher, root_dir, cache, on_inv, false)
+  }
+  fn attach_inner(watcher: Arc<Watcher>, root_dir: Option<PathBuf>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>, owns_watcher: bool) -> Self {
     let is_file = watcher.url().scheme() == "file";
-    let raw_root = url_to_normalized_path(watcher.url().to_file_path(), watcher.url().path());
+    let root_confined = root_dir.is_some();
+    let raw_root = root_dir.map(|d| normalize_path(&d)).unwrap_or_else(|| url_to_normalized_path(watcher.url().to_file_path(), watcher.url().path()));
     let canon_root: Arc<Mutex<Option<Option<PathBuf>>>> = Arc::new(Mutex::new(if is_file { None } else { Some(None) }));
     if is_file {
       #[cfg(feature = "server")]
@@ -66,11 +75,18 @@ impl TemplateWatcher {
       let prev_ref = prev_canon.as_deref().filter(|p| Some(*p) != canon_ref);
       let is_root = path == raw_root || canon_ref == Some(path.as_path()) || prev_ref == Some(path.as_path());
       let rel_path = canon_ref.and_then(|c| path.strip_prefix(c).ok()).or_else(|| path.strip_prefix(&raw_root).ok()).map(normalize_path).filter(|p| !p.as_os_str().is_empty());
+      if root_confined && !is_root && rel_path.is_none() {
+        return;
+      }
       let alt_path = canon_ref.zip(rel_path.as_deref()).map(|(c, rp)| normalize_path(&if path.starts_with(c) { raw_root.join(rp) } else { c.join(rp) }));
       let path_keys = [Some(path.as_path()), alt_path.as_deref(), rel_path.as_deref()];
       let inv = match ev.kind {
         WatchEventKind::Any | WatchEventKind::RemoveDir | WatchEventKind::CreateDir if is_root => Some(lock::write(&cache).evict_dir_prefixes(&[Some(raw_root.as_path()), canon_ref, prev_ref], true)),
-        WatchEventKind::RemoveDir | WatchEventKind::CreateDir => {
+        WatchEventKind::RemoveDir => {
+          let has_prefix = lock::read(&cache).has_dir_prefixes(&path_keys);
+          has_prefix.then(|| lock::write(&cache).evict_dir_prefixes(&path_keys, false))
+        }
+        WatchEventKind::CreateDir if !root_confined => {
           let has_prefix = lock::read(&cache).has_dir_prefixes(&path_keys);
           has_prefix.then(|| lock::write(&cache).evict_dir_prefixes(&path_keys, false))
         }
@@ -80,7 +96,14 @@ impl TemplateWatcher {
           evicted.extend(c.evict_dir_prefixes(&path_keys, false));
           Some(evicted)
         }
-        WatchEventKind::Remove | WatchEventKind::Create | WatchEventKind::Modify if is_template_path(&path) => Some(lock::write(&cache).evict_paths(&path_keys)),
+        WatchEventKind::Remove if is_template_path(&path) => Some(lock::write(&cache).evict_paths(&path_keys)),
+        WatchEventKind::Create | WatchEventKind::Modify if is_template_path(&path) => {
+          if root_confined {
+            Some(Vec::new())
+          } else {
+            Some(lock::write(&cache).evict_paths(&path_keys))
+          }
+        }
         WatchEventKind::Any => {
           let has_prefix = lock::read(&cache).has_dir_prefixes(&path_keys);
           has_prefix.then(|| lock::write(&cache).evict_dir_prefixes(&path_keys, false)).filter(|e| !e.is_empty())

@@ -601,9 +601,13 @@ impl TemplateCache {
     }
     out
   }
-  fn evict_ids(&mut self, evicted: &[TemplateId]) {
+  fn evict_targets(&mut self, targets: Vec<TemplateId>, extra_affected: Vec<TemplateId>) -> Vec<TemplateId> {
+    let affected = self.reverse_dependents_many(targets.iter().copied().chain(extra_affected));
+    if affected.is_empty() {
+      return affected;
+    }
     let mut old_hashes = Vec::new();
-    for &id in evicted {
+    for &id in &targets {
       let prev = self.detach_bound(id, None, true);
       if let Some(h) = prev {
         self.release_ref(id, h);
@@ -611,35 +615,31 @@ impl TemplateCache {
       }
       let _ = self.ledger.append("template.invalidate", prev.unwrap_or(Blake3Hash::ZERO));
     }
-    self.invalidate_resolved_patched(evicted, &old_hashes);
-    for &id in evicted {
+    self.invalidate_resolved_patched(&affected, &old_hashes);
+    for &id in &targets {
       self.set_dependencies_inner(id, HashSet::new());
     }
-    self.finish_unbound_many(evicted.iter().copied());
-  }
-  fn evict_roots(&mut self, roots: impl IntoIterator<Item = TemplateId>) -> Vec<TemplateId> {
-    let ev = self.reverse_dependents_many(roots);
-    if !ev.is_empty() {
-      self.evict_ids(&ev);
-    }
-    ev
+    self.finish_unbound_many(targets);
+    affected
   }
   pub fn invalidate(&mut self, root: TemplateId) -> Vec<TemplateId> {
-    self.evict_roots([root])
+    self.evict_targets(vec![root], Vec::new())
   }
   pub fn remove_path(&mut self, path: impl AsRef<Path>) -> Vec<TemplateId> {
     self.evict_paths(&[Some(path.as_ref())])
   }
   pub(crate) fn evict_paths(&mut self, paths: &[Option<&Path>]) -> Vec<TemplateId> {
-    let mut ids = Vec::new();
+    let (mut targets, mut waiting) = (Vec::new(), Vec::new());
     for p in paths.iter().flatten() {
       let norm = normalize_path_cow(p);
-      if let Some(&id) = self.path_to_id.get(norm.as_ref()) {
-        ids.push(id);
+      if let Some(&id) = self.path_to_id.get(norm.as_ref())
+        && !targets.contains(&id)
+      {
+        targets.push(id);
       }
-      ids.extend(self.take_waiting_where(|wp| wp == norm.as_ref()));
+      waiting.extend(self.take_waiting_where(|wp| wp == norm.as_ref()));
     }
-    self.evict_roots(ids)
+    self.evict_targets(targets, waiting)
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn has_dir_prefixes(&self, prefixes: &[Option<&Path>]) -> bool {
@@ -647,9 +647,9 @@ impl TemplateCache {
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn evict_dir_prefixes(&mut self, prefixes: &[Option<&Path>], include_relative: bool) -> Vec<TemplateId> {
-    let mut ids: Vec<_> = self.entries.iter().filter(|(_, e)| path_matches_prefixes(&e.path, prefixes, include_relative)).map(|(&id, _)| id).collect();
-    ids.extend(self.take_waiting_where(|p| path_matches_prefixes(p, prefixes, include_relative)));
-    self.evict_roots(ids)
+    let targets: Vec<_> = self.entries.iter().filter(|(_, e)| path_matches_prefixes(&e.path, prefixes, include_relative)).map(|(&id, _)| id).collect();
+    let waiting = self.take_waiting_where(|p| path_matches_prefixes(p, prefixes, include_relative));
+    self.evict_targets(targets, waiting)
   }
   fn lookup_unchanged(&self, norm: &Path, hash: Blake3Hash) -> Option<CacheUpdateOutcome> {
     let id = *self.path_to_id.get(norm)?;
@@ -684,7 +684,6 @@ impl TemplateCache {
       return Ok((outcome, Vec::new()));
     }
     let affected = self.reverse_dependents_many([outcome.id]);
-    self.evict_ids(&affected[1..]);
     let _ = self.ledger.append("template.reload", outcome.hash);
     Ok((outcome, affected))
   }
