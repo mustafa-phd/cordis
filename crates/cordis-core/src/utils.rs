@@ -377,6 +377,12 @@ pub(super) type AnyArc = Arc<dyn Any + Send + Sync>;
 pub(super) type Deadline = Option<(Duration, tokio::time::Instant)>;
 type AbortListener = Box<dyn FnOnce(&str) + Send>;
 
+static UNIT_ARC: OnceLock<AnyArc> = OnceLock::new();
+#[inline]
+pub(super) fn unit_arc() -> AnyArc {
+  Arc::clone(UNIT_ARC.get_or_init(|| Arc::new(())))
+}
+
 pub(super) struct DropGuard<F: FnOnce()>(pub(super) Option<F>);
 impl<F: FnOnce()> Drop for DropGuard<F> {
   fn drop(&mut self) {
@@ -663,6 +669,7 @@ impl<V> Default for RealmMap<V> {
 impl<V> RealmMap<V> {
   getters! { |s|
     pub(super) fn is_empty(&self) -> bool => s.0.is_empty();
+    pub(super) fn len(&self) -> usize => s.0.len();
     pub(super) fn get(&self, name: &str, realm: RealmId) -> Option<&V> => s.0.get(name)?.get(realm);
     pub(super) fn contains(&self, name: &str, realm: RealmId) -> bool => s.get(name, realm).is_some();
     pub(super) fn contains_name(&self, name: &str) -> bool => s.0.contains_key(name);
