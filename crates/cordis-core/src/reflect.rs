@@ -313,6 +313,7 @@ impl FastAdmSlot {
     if (s & 1) != 0 || self.seq.compare_exchange(s, s.wrapping_add(1), Ordering::Acquire, Ordering::Relaxed).is_err() {
       return;
     }
+    std::sync::atomic::fence(Ordering::Release);
     self.struct_ep.store(struct_ep, Ordering::Relaxed);
     self.svc_ep.store(svc_ep, Ordering::Relaxed);
     self.realm.store(realm.raw(), Ordering::Relaxed);
@@ -373,6 +374,17 @@ fn resolve_admission_slow(ctx: &Context, fiber: &Fiber, name: &str, packed: Opti
     })
   };
   if let Some(hit) = cached {
+    if let Some(packed) = packed {
+      let fast_hit = match &hit {
+        AdmResolution::Denied => Some(FastAdmHit::Denied),
+        AdmResolution::None(opt) => Some(FastAdmHit::None(*opt)),
+        AdmResolution::SelfFiber(opt) => Some(FastAdmHit::SelfFiber(*opt)),
+        AdmResolution::Ancestor(_, _) => None,
+      };
+      if let Some(fast_hit) = fast_hit {
+        fiber.inner.fast_adm.store(struct_ep, svc_ep, packed, realm, iso_ver, fast_hit);
+      }
+    }
     return hit;
   }
   match compute_and_cache_admission(ctx, fiber, name, packed, realm, iso_ver, struct_ep, svc_ep) {
