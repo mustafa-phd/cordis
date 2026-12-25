@@ -1197,3 +1197,97 @@ async fn memory_fs_randomized_hasher_and_untrusted_path_collision_resistance() {
     assert_eq!(fs.stat(url.as_str()).await.unwrap().entry_type, EntryType::File);
   }
 }
+
+#[test]
+fn resolve_path_preserves_empty_authority_root_urls() {
+  for (base, rel, expected) in [
+    ("mem:///", "sub", "mem:///sub"),
+    ("memory:///", "a/b/c.txt", "memory:///a/b/c.txt"),
+    ("mem://", "sub", "mem:///sub"),
+    ("file:///", "sub", "file:///sub"),
+    ("mem:/", "sub", "mem:/sub"),
+    ("mem:///a//", "sub", "mem:///a//sub"),
+    ("mem://host", "sub", "mem://host/sub"),
+    ("mem://host/", "sub", "mem://host/sub"),
+  ] {
+    let b = Url::parse(base).unwrap();
+    assert_eq!(resolve_path(rel, Some(&b)).unwrap().as_str(), expected, "base={base} rel={rel}");
+  }
+  let long_rel = format!("{}/leaf.txt", "a".repeat(520));
+  let b = Url::parse("mem:///").unwrap();
+  assert_eq!(resolve_path(long_rel.as_str(), Some(&b)).unwrap().as_str(), format!("mem:///{long_rel}"));
+  let fs = Fs::with_base_url("mem:///").unwrap();
+  assert_eq!(fs.resolve("sub").unwrap().as_str(), "mem:///sub");
+}
+
+#[test]
+fn globstar_literal_suffix_matches_root_and_nested_paths() {
+  let patterns = ["**/Cargo.toml", "**/cordis.yml", "**/a/b"];
+  let gm = GlobMatcher::new(patterns);
+  let wf = CompiledWatchFilter::compile(&WatchFilter::Patterns(patterns.into_iter().map(str::to_owned).collect())).unwrap();
+  for hit in ["Cargo.toml", "crates/foo/Cargo.toml", "cordis.yml", "x/y/cordis.yml", "a/b", "z/a/b"] {
+    assert!(gm.is_match(hit), "GlobMatcher missed {hit}");
+    assert!(wf.matches(hit, false), "CompiledWatchFilter missed {hit}");
+  }
+  for miss in ["myCargo.toml", "Cargo.toml.bak", "other.yml", "xa/b", "a/bc"] {
+    assert!(!gm.is_match(miss), "GlobMatcher falsely matched {miss}");
+    assert!(!wf.matches(miss, false), "CompiledWatchFilter falsely matched {miss}");
+  }
+}
+
+#[tokio::test]
+async fn prep_confined_checks_policy_before_mount_lookup() {
+  let fs = Fs::new();
+  let _g = fs.mount("memory:///mounted/", Arc::new(MemoryFs::new())).unwrap();
+  let scoped = fs.with_intercept(FsIntercept::allow("memory:///mounted/allowed/", FsPermissionSet::ALL)).unwrap();
+  for denied_url in ["memory:///mounted/secret/file.txt", "memory:///unmounted/file.txt", "other:///secret/file.txt"] {
+    assert_eq!(scoped.stat(denied_url).await.unwrap_err().code, FsErrorCode::InterceptDenied, "stat {denied_url}");
+    assert_eq!(scoped.read_bytes(denied_url).await.unwrap_err().code, FsErrorCode::InterceptDenied, "read_bytes {denied_url}");
+    assert_eq!(scoped.mkdir(denied_url).await.unwrap_err().code, FsErrorCode::InterceptDenied, "mkdir {denied_url}");
+    assert_eq!(scoped.remove(denied_url).await.unwrap_err().code, FsErrorCode::InterceptDenied, "remove {denied_url}");
+    assert_eq!(scoped.readdir(denied_url).await.unwrap_err().code, FsErrorCode::InterceptDenied, "readdir {denied_url}");
+    assert_eq!(scoped.resolve_and_stat(denied_url).await.unwrap_err().code, FsErrorCode::InterceptDenied, "resolve_and_stat {denied_url}");
+    assert_eq!(scoped.mkdtemp(denied_url).await.unwrap_err().code, FsErrorCode::InterceptDenied, "mkdtemp {denied_url}");
+  }
+  let unmounted_allowed = fs.with_intercept(FsIntercept::allow("other:///allowed/", FsPermissionSet::ALL)).unwrap();
+  assert_eq!(unmounted_allowed.stat("other:///allowed/file.txt").await.unwrap_err().code, FsErrorCode::NoProvider);
+}
+
+#[tokio::test]
+async fn memory_fs_percent_encodes_literal_percent_in_urls() {
+  let fs = Fs::with_base_url("memory:///").unwrap();
+  let _g = fs.mount("memory:", Arc::new(MemoryFs::new())).unwrap();
+  let watcher = fs.watch("memory:///").unwrap();
+  let (mut rx, _unsub) = watch_rx(&watcher);
+
+  fs.mkdir_all(["dir%25"]).await.unwrap();
+  let cases = [
+    (vec!["100%done.txt"], "memory:///100%25done.txt", "p1"),
+    (vec!["foo%20bar.txt"], "memory:///foo%2520bar.txt", "p2"),
+    (vec!["a%2Fb.txt"], "memory:///a%252Fb.txt", "p3"),
+    (vec!["q?h#s b.txt"], "memory:///q%3Fh%23s%20b.txt", "p4"),
+    (vec!["dir%25", "café%20.txt"], "memory:///dir%2525/caf%C3%A9%2520.txt", "p5"),
+  ];
+  for (segs, expected_url, body) in &cases {
+    let url = fs.resolve(segs.as_slice()).unwrap();
+    assert_eq!(url.as_str(), *expected_url);
+    fs.write_file(&url, *body).await.unwrap();
+    let real = fs.realpath(&url).await.unwrap();
+    assert_eq!(real.as_str(), *expected_url);
+    assert_location(&real).unwrap();
+    assert_eq!(fs.read_text(&real).await.unwrap(), *body);
+  }
+  let mut seen = Vec::new();
+  while let Ok(ev) = rx.try_recv() {
+    assert_location(&ev.url).unwrap();
+    seen.push(ev.url.to_string());
+  }
+  for (_, expected_url, _) in &cases {
+    assert!(seen.iter().any(|u| u == expected_url), "missing watch event for {expected_url}; seen={seen:?}");
+  }
+  let scoped = fs.with_intercept(FsIntercept::allow("memory:///dir%2525/", FsPermissionSet::ALL)).unwrap();
+  let w2 = scoped.watch("memory:///dir%2525/").unwrap();
+  assert_eq!(w2.url().as_str(), "memory:///dir%2525/");
+  w2.dispose();
+  watcher.dispose();
+}

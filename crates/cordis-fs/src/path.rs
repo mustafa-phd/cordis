@@ -216,6 +216,16 @@ pub(crate) fn append_encoded_segments(base: &Url, segs: &[String], trailing: boo
 fn needs_name_encode(b: u8) -> bool {
   b <= 0x20 || matches!(b, b'%' | b'?' | b'#' | b'\\') || b >= 0x80
 }
+#[cfg(feature = "memory")]
+pub(crate) fn push_encoded_path(out: &mut String, s: &str) {
+  if s.as_bytes().iter().all(|&c| !needs_name_encode(c)) {
+    out.push_str(s);
+  } else {
+    for chunk in utf8_percent_encode(s, NAME_ENCODE_SET) {
+      out.push_str(chunk);
+    }
+  }
+}
 pub(crate) fn join_child_url(dir: &Url, name: &str) -> FsResult<Url> {
   ensure(!name.is_empty() && name != "." && name != ".." && !name.contains('/'), || inv_path(dir, format!("invalid segment: {name:?}")))?;
   let b = name.as_bytes();
@@ -355,7 +365,7 @@ pub fn resolve_path(path: impl Into<PathInput>, base: Option<&Url>) -> FsResult<
       if let PathInput::Path(s) = &input
         && is_simple_rel_path(s, base)
       {
-        let bs = base.as_str().trim_end_matches('/');
+        let bs = if base.path().ends_with('/') { base.as_str().strip_suffix('/').unwrap_or(base.as_str()) } else { base.as_str() };
         let total = bs.len() + 1 + s.len();
         if total <= 512 {
           let mut buf = [0u8; 512];
@@ -368,7 +378,7 @@ pub fn resolve_path(path: impl Into<PathInput>, base: Option<&Url>) -> FsResult<
             return Ok(parsed);
           }
         }
-        let bp = base.path().trim_end_matches('/');
+        let bp = base.path().strip_suffix('/').unwrap_or(base.path());
         let mut p = String::with_capacity(bp.len() + 1 + s.len());
         p.push_str(bp);
         p.push('/');

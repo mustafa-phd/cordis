@@ -48,7 +48,8 @@ impl CompiledGlob {
     };
     let lit_suffix = if pre.is_none() && !fg.as_bytes().contains(&b'}') {
       let start = fg.as_bytes().iter().rposition(|&b| matches!(b, b'*' | b'?' | b'[' | b']' | b'{' | b'\\')).map_or(0, |p| p + 1);
-      fg[start..].to_owned()
+      let suf = &fg[start..];
+      if fg[..start].ends_with("**") { suf.strip_prefix('/').unwrap_or(suf) } else { suf }.to_owned()
     } else {
       String::new()
     };

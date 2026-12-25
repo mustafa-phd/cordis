@@ -6,7 +6,7 @@ use crate::{
   entry::clamp_range,
   error::{ensure, fserr},
   now_millis,
-  path::{FastHashMap, FastHashSet, MAX_LINKS, ensure_trailing_slash},
+  path::{FastHashMap, FastHashSet, MAX_LINKS, ensure_trailing_slash, push_encoded_path},
   percent_decode_segment, resolve_path,
 };
 use cordis_core::lock::{read, write};
@@ -498,7 +498,7 @@ fn key_to_url_from_base(base: &Url, key: &str, trail: bool) -> Url {
   }
   let mut p = String::with_capacity(1 + key.len() + usize::from(trail));
   p.push('/');
-  p.push_str(key);
+  push_encoded_path(&mut p, key);
   if trail && !p.ends_with('/') {
     p.push('/');
   }
