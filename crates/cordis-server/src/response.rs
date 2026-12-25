@@ -13,13 +13,39 @@ use std::{
 };
 
 #[cfg(not(target_arch = "wasm32"))]
-const CT_TEXT_PLAIN: ntex::http::header::HeaderValue = ntex::http::header::HeaderValue::from_static("text/plain; charset=utf-8");
-#[cfg(not(target_arch = "wasm32"))]
-const CT_TEXT_HTML: ntex::http::header::HeaderValue = ntex::http::header::HeaderValue::from_static("text/html; charset=utf-8");
-#[cfg(not(target_arch = "wasm32"))]
-const CT_JSON: ntex::http::header::HeaderValue = ntex::http::header::HeaderValue::from_static("application/json");
-#[cfg(not(target_arch = "wasm32"))]
-const CT_POSTCARD: ntex::http::header::HeaderValue = ntex::http::header::HeaderValue::from_static(crate::protocol::POSTCARD_CONTENT_TYPE);
+type StaticCt = ntex::http::header::HeaderValue;
+#[cfg(target_arch = "wasm32")]
+type StaticCt = &'static str;
+
+macro_rules! static_ct {
+  ($s:expr) => {{
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      ntex::http::header::HeaderValue::from_static($s)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      $s
+    }
+  }};
+}
+
+const CT_TEXT_PLAIN: StaticCt = static_ct!("text/plain; charset=utf-8");
+const CT_TEXT_HTML: StaticCt = static_ct!("text/html; charset=utf-8");
+const CT_JSON: StaticCt = static_ct!("application/json");
+const CT_POSTCARD: StaticCt = static_ct!(crate::protocol::POSTCARD_CONTENT_TYPE);
+
+#[inline]
+fn set_static_ct(h: &mut Headers, ct: StaticCt, overwrite: bool) {
+  #[cfg(not(target_arch = "wasm32"))]
+  if overwrite || !h.contains_ntex(&ntex::http::header::CONTENT_TYPE) {
+    h.set_ntex_header(ntex::http::header::CONTENT_TYPE, ct);
+  }
+  #[cfg(target_arch = "wasm32")]
+  if overwrite || !h.has("content-type") {
+    h.set_str("content-type", ct);
+  }
+}
 
 pub enum FinalizedBody {
   Empty,
@@ -63,18 +89,12 @@ impl HttpResponseData {
     pub fn new(status: u16, body: impl Into<Bytes>) -> Self => Self { status, status_text: None, headers: Headers::new(), body: FinalizedBody::from_bytes(body.into()), force_close: false };
     pub fn text(status: u16, text: impl Into<String>) -> Self => {
       let mut r = Self::new(status, text.into().into_bytes());
-      #[cfg(not(target_arch = "wasm32"))]
-      r.headers.set_ntex_header(ntex::http::header::CONTENT_TYPE, ntex::http::header::HeaderValue::from_static("text/plain; charset=utf-8"));
-      #[cfg(target_arch = "wasm32")]
-      r.headers.set_str("content-type", "text/plain; charset=utf-8");
+      set_static_ct(&mut r.headers, CT_TEXT_PLAIN, true);
       r
     };
     pub fn json[T: Serialize + ?Sized](status: u16, value: &T) -> Res<Self> => {
       let mut r = Self::new(status, serde_json::to_vec(value).map_err(|e| ServerError::internal(e.to_string()))?);
-      #[cfg(not(target_arch = "wasm32"))]
-      r.headers.set_ntex_header(ntex::http::header::CONTENT_TYPE, ntex::http::header::HeaderValue::from_static("application/json"));
-      #[cfg(target_arch = "wasm32")]
-      r.headers.set_str("content-type", "application/json");
+      set_static_ct(&mut r.headers, CT_JSON, true);
       Ok(r)
     };
     pub fn with_header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self => { self.headers.set_sanitized(k.as_ref(), &v.into()); self };
@@ -173,21 +193,9 @@ impl Response {
     };
     pub fn is_finalized(&self) -> bool => lock(&self.inner).finalized;
     fn finish(&self, body: FinalizedBody) -> &Self => self.with_data(|d, fin| (d.body, *fin) = (body, true));
-    #[cfg(not(target_arch = "wasm32"))]
-    fn finish_with_static_ct(&self, ct: ntex::http::header::HeaderValue, overwrite_ct: bool, b: Vec<u8>) -> &Self => {
+    fn finish_with_ct(&self, ct: StaticCt, overwrite_ct: bool, b: Vec<u8>) -> &Self => {
       let mut g = lock(&self.inner);
-      if overwrite_ct || !g.data.headers.contains_ntex(&ntex::http::header::CONTENT_TYPE) {
-        g.data.headers.set_ntex_header(ntex::http::header::CONTENT_TYPE, ct);
-      }
-      g.set_vec(b);
-      self
-    };
-    #[cfg(target_arch = "wasm32")]
-    fn finish_with_ct(&self, ct: &str, overwrite_ct: bool, b: Vec<u8>) -> &Self => {
-      let mut g = lock(&self.inner);
-      if overwrite_ct || !g.data.headers.has("content-type") {
-        g.data.headers.set_str("content-type", ct);
-      }
+      set_static_ct(&mut g.data.headers, ct, overwrite_ct);
       g.set_vec(b);
       self
     };
@@ -199,39 +207,23 @@ impl Response {
     pub fn native_bytes(&self, d: impl Into<NativeBytes>) -> &Self => { let d = d.into(); lock(&self.inner).set_native((!d.is_empty()).then_some(NativeBody::Bytes(d))); self };
     #[cfg(not(target_arch = "wasm32"))]
     pub fn native_stream(&self, s: BoxNativeByteStream) -> &Self => { lock(&self.inner).set_native(Some(NativeBody::Stream(s))); self };
-    pub fn text(&self, text: impl Into<String>) -> &Self => {
-      #[cfg(not(target_arch = "wasm32"))]
-      { self.finish_with_static_ct(CT_TEXT_PLAIN, false, text.into().into_bytes()) }
-      #[cfg(target_arch = "wasm32")]
-      { self.finish_with_ct("text/plain; charset=utf-8", false, text.into().into_bytes()) }
-    };
-    pub fn html(&self, html: impl Into<String>) -> &Self => {
-      #[cfg(not(target_arch = "wasm32"))]
-      { self.finish_with_static_ct(CT_TEXT_HTML, false, html.into().into_bytes()) }
-      #[cfg(target_arch = "wasm32")]
-      { self.finish_with_ct("text/html; charset=utf-8", false, html.into().into_bytes()) }
-    };
+    pub fn text(&self, text: impl Into<String>) -> &Self => self.finish_with_ct(CT_TEXT_PLAIN, false, text.into().into_bytes());
+    pub fn html(&self, html: impl Into<String>) -> &Self => self.finish_with_ct(CT_TEXT_HTML, false, html.into().into_bytes());
     pub fn json[T: Serialize](&self, v: &T) -> Res<&Self> => {
       #[cfg(not(target_arch = "wasm32"))]
       {
         let mut w = NativeBytesWriter(ntex::util::BytesMut::with_capacity(128));
         serde_json::to_writer(&mut w, v).map_err(|e| ServerError::internal(e.to_string()))?;
         let mut g = lock(&self.inner);
-        g.data.headers.set_ntex_header(ntex::http::header::CONTENT_TYPE, CT_JSON);
+        set_static_ct(&mut g.data.headers, CT_JSON, true);
         let b = w.0.freeze();
         g.set_native((!b.is_empty()).then_some(NativeBody::Bytes(b)));
         Ok(self)
       }
       #[cfg(target_arch = "wasm32")]
-      Ok(self.finish_with_ct("application/json", true, serde_json::to_vec(v).map_err(|e| ServerError::internal(e.to_string()))?))
+      Ok(self.finish_with_ct(CT_JSON, true, serde_json::to_vec(v).map_err(|e| ServerError::internal(e.to_string()))?))
     };
-    pub fn postcard[T: Serialize](&self, value: &T) -> Res<&Self> => {
-      let bytes = cordis_integrity::codec::encode_postcard(value).map_err(|e| ServerError::internal(format!("postcard error: {e}")))?;
-      #[cfg(not(target_arch = "wasm32"))]
-      { Ok(self.finish_with_static_ct(CT_POSTCARD, true, bytes)) }
-      #[cfg(target_arch = "wasm32")]
-      { Ok(self.finish_with_ct(crate::protocol::POSTCARD_CONTENT_TYPE, true, bytes)) }
-    };
+    pub fn postcard[T: Serialize](&self, value: &T) -> Res<&Self> => Ok(self.finish_with_ct(CT_POSTCARD, true, cordis_integrity::codec::encode_postcard(value).map_err(|e| ServerError::internal(format!("postcard error: {e}")))?));
     /// Appends a formatted `Set-Cookie` header using `http::cookie::format_set_cookie`.
     pub fn set_cookie(&self, name: &str, value: &str, options: &http::cookie::CookieOptions) -> Res<&Self> => Ok(self.append_header("set-cookie", http::cookie::format_set_cookie(name, value, options)?));
     /// Appends a `Set-Cookie` header expiring `name` (`Max-Age=0`) while preserving scope attributes from `options`.
@@ -422,7 +414,7 @@ impl_into_resp! {
   impl[] String => |self, r| { r.text(self); Ok(()) };
   impl[] &'static str => |self, r| {
     let mut g = lock(&r.inner);
-    if !g.data.headers.has("content-type") { g.data.headers.set_str("content-type", "text/plain; charset=utf-8"); }
+    set_static_ct(&mut g.data.headers, CT_TEXT_PLAIN, false);
     #[cfg(not(target_arch = "wasm32"))]
     g.set_native((!self.is_empty()).then(|| NativeBody::Bytes(NativeBytes::from_static(self.as_bytes()))));
     #[cfg(target_arch = "wasm32")]

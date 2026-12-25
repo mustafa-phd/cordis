@@ -152,7 +152,7 @@ impl ServerState {
     }
     changed
   }
-  fn load_dispatch_versioned(&self) -> (u64, Arc<DispatchSnapshot>) {
+  fn load_dispatch(&self) -> Arc<DispatchSnapshot> {
     if self.dispatch_dirty.load(Ordering::Acquire) {
       let mut m = lock(&self.dispatch_write);
       if m.routes_dirty || m.fallbacks_dirty {
@@ -163,7 +163,7 @@ impl ServerState {
         let ver = self.dispatch_ver.fetch_add(1, Ordering::Release) + 1;
         self.dispatch_dirty.store(false, Ordering::Release);
         DISPATCH_CACHE.with(|c| *c.borrow_mut() = (self.state_id, ver, Arc::downgrade(&snap)));
-        return (ver, snap);
+        return snap;
       }
       self.dispatch_dirty.store(false, Ordering::Release);
     }
@@ -172,14 +172,11 @@ impl ServerState {
       let b = c.borrow();
       (b.0 == self.state_id && b.1 == ver).then(|| b.2.upgrade()).flatten()
     }) {
-      return (ver, snap);
+      return snap;
     }
     let snap = Arc::clone(&read(&self.dispatch_pub));
     DISPATCH_CACHE.with(|c| *c.borrow_mut() = (self.state_id, ver, Arc::downgrade(&snap)));
-    (ver, snap)
-  }
-  fn load_dispatch(&self) -> Arc<DispatchSnapshot> {
-    self.load_dispatch_versioned().1
+    snap
   }
   fn update_dispatch<R>(&self, f: impl FnOnce(&mut DispatchMutable, &mut DispatchSnapshot) -> R) -> R {
     let (out, old_pub) = {

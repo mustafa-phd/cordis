@@ -1,3 +1,4 @@
+use super::trim_http_ows;
 use mime as _;
 use std::borrow::Cow;
 
@@ -10,11 +11,8 @@ fn parse_type_subtype(s: &str, allow_wc: bool) -> Option<(&str, &str)> {
   if !cordis_http::is_valid_http_token(ty) || !cordis_http::is_valid_http_token(sub) {
     return None;
   }
-  if allow_wc {
-    if ty == "*" && sub != "*" {
-      return None;
-    }
-  } else if ty == "*" || sub == "*" {
+  let (ty_has_wc, sub_has_wc) = (ty.as_bytes().contains(&b'*'), sub.as_bytes().contains(&b'*'));
+  if (ty_has_wc || sub_has_wc) && (!allow_wc || (ty_has_wc && (ty != "*" || sub != "*")) || (sub_has_wc && sub != "*")) {
     return None;
   }
   Some((ty, sub))
@@ -77,15 +75,15 @@ fn lower_ascii_cow(s: &str) -> Cow<'_, str> {
 
 fn parse_media_type(item: &str, allow_wc: bool) -> Option<MediaRange<'_>> {
   if !item.as_bytes().contains(&b';') {
-    let (ty, sub) = parse_type_subtype(item.trim(), allow_wc)?;
+    let (ty, sub) = parse_type_subtype(trim_http_ows(item), allow_wc)?;
     return Some(MediaRange { ty, sub, params: Vec::new(), q: 1.0 });
   }
   let mut parts = split_unquoted(item, b';');
-  let (ty, sub) = parse_type_subtype(parts.next()?.trim(), allow_wc)?;
+  let (ty, sub) = parse_type_subtype(trim_http_ows(parts.next()?), allow_wc)?;
   let (mut params, mut q) = (Vec::<(Cow<'_, str>, Cow<'_, str>)>::new(), 1.0f32);
-  for part in parts.map(str::trim).filter(|p| !p.is_empty()) {
+  for part in parts.map(trim_http_ows).filter(|p| !p.is_empty()) {
     let (pk, pv) = part.split_once('=')?;
-    let (pk, pv) = (pk.trim(), pv.trim());
+    let (pk, pv) = (trim_http_ows(pk), trim_http_ows(pv));
     if pk.is_empty() || pv.is_empty() || !cordis_http::is_valid_http_token(pk) {
       return None;
     }
@@ -126,7 +124,7 @@ pub fn negotiate_media_type<'a>(header: Option<&str>, offered: &'a [&'a str]) ->
   let first = *offered.first()?;
   let Some(raw) = header else { return Some(first) };
   let (mut saw_non_empty, mut stack_ranges, mut stack_len, mut heap_ranges) = (false, [const { None::<MediaRange<'_>> }; 8], 0usize, Vec::<MediaRange<'_>>::new());
-  for t in split_unquoted(raw, b',').map(str::trim).filter(|t| !t.is_empty()) {
+  for t in split_unquoted(raw, b',').map(trim_http_ows).filter(|t| !t.is_empty()) {
     saw_non_empty = true;
     let total = stack_len + heap_ranges.len();
     if total < MAX_ACCEPT_RANGES
@@ -206,7 +204,7 @@ fn score_encodings(header: &str, targets: &[&str], scores: &mut [Option<f32>]) -
   let mut wc = 0.0f32;
   for item in header.split(',') {
     let (k, r) = item.split_once(';').unwrap_or((item, ""));
-    let k = k.trim();
+    let k = trim_http_ows(k);
     if k.is_empty() {
       continue;
     }
@@ -214,8 +212,8 @@ fn score_encodings(header: &str, targets: &[&str], scores: &mut [Option<f32>]) -
       1.0
     } else {
       match r.split(';').find_map(|p| {
-        let (pk, pv) = p.trim().split_once('=')?;
-        pk.trim().eq_ignore_ascii_case("q").then(|| parse_qvalue(pv.trim()))
+        let (pk, pv) = trim_http_ows(p).split_once('=')?;
+        trim_http_ows(pk).eq_ignore_ascii_case("q").then(|| parse_qvalue(trim_http_ows(pv)))
       }) {
         Some(Some(v)) => v,
         Some(None) => continue,

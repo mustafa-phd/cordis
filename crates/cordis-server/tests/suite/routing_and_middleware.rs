@@ -5000,3 +5000,173 @@ async fn wildcard_star_method_matches_all_http_methods() {
 
   dispose(&ctx).await;
 }
+
+#[cfg(feature = "rate-limit")]
+#[test]
+fn rate_limit_store_randomizes_shard_hashing_across_instances() {
+  let cfg = RateLimitConfig { max: 10, window_ms: 60_000, max_keys: 16, ..RateLimitConfig::default() };
+  let now = Instant::now();
+  let same_shard = |store: &RateLimitStore<Arc<str>>, anchor: &str, candidate: &str| -> bool {
+    let r1 = store.check_at(anchor, now);
+    let _ = store.check_at(candidate, now);
+    let r2 = store.check_at(anchor, now);
+    r2.remaining >= r1.remaining
+  };
+  let shard_peers = || -> BTreeSet<usize> {
+    let store = RateLimitStore::<Arc<str>>::new(&cfg);
+    (0..128)
+      .filter(|i| {
+        let cand = format!("k-{i}");
+        same_shard(&store, "anchor", &cand)
+      })
+      .collect()
+  };
+  let p1 = shard_peers();
+  let p2 = shard_peers();
+  let p3 = shard_peers();
+  assert!(p1 != p2 || p1 != p3, "independent RateLimitStore instances must not share deterministic shard collisions: p1={p1:?}, p2={p2:?}, p3={p3:?}");
+}
+
+#[tokio::test]
+async fn request_deadline_is_shared_across_hooks_routes_and_fallbacks_without_multiplication() {
+  let (ctx, server) = in_mem(ServerConfig { request_timeout_ms: 120, ..no_comp_cfg() });
+  let hook_entered = Arc::new(Notify::new());
+  let hook_release = Arc::new(Notify::new());
+  let route_entered = Arc::new(Notify::new());
+  let fallback_entered = Arc::new(Notify::new());
+
+  let (he, hr) = (Arc::clone(&hook_entered), Arc::clone(&hook_release));
+  let _hook = on_cascade::<ServerRequestEvent, _, _>(&ctx, move |_, next| {
+    let (he, hr) = (Arc::clone(&he), Arc::clone(&hr));
+    async move {
+      he.notify_one();
+      hr.notified().await;
+      next().await
+    }
+  });
+
+  let re = Arc::clone(&route_entered);
+  server
+    .get_async(&ctx, "/shared-budget", move |_, _| {
+      let re = Arc::clone(&re);
+      async move {
+        re.notify_one();
+        futures_util::future::pending::<()>().await;
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let route_release = Arc::new(Notify::new());
+  let (re2, rr2) = (Arc::clone(&route_entered), Arc::clone(&route_release));
+  server
+    .get_async(&ctx, "/fallback-budget", move |_, _| {
+      let (re2, rr2) = (Arc::clone(&re2), Arc::clone(&rr2));
+      async move {
+        re2.notify_one();
+        rr2.notified().await;
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let fe = Arc::clone(&fallback_entered);
+  server
+    .fallback_async(&ctx, move |_, _| {
+      let fe = Arc::clone(&fe);
+      async move {
+        fe.notify_one();
+        futures_util::future::pending::<()>().await;
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  // Case 1: hook (65ms) + route (pending) must share the 120ms budget (not 65ms + 120ms = 185ms).
+  let t0 = std::time::Instant::now();
+  let srv1 = server.clone();
+  let h1 = tokio::spawn(async move { inject_get(&srv1, "/shared-budget").await.0 });
+  hook_entered.notified().await;
+  let _ = tokio::time::timeout(Duration::from_millis(65), futures_util::future::pending::<()>()).await;
+  hook_release.notify_one();
+  route_entered.notified().await;
+  assert_eq!(h1.await.unwrap(), 408);
+  let elapsed1 = t0.elapsed();
+  assert!(elapsed1 < Duration::from_millis(170), "route must share request deadline with hook, got {elapsed1:?}");
+
+  // Case 2: hook (50ms) + non-finalizing route (40ms) + fallback (pending) must share 120ms (not 50+40+120 = 210ms).
+  let t1 = std::time::Instant::now();
+  let srv2 = server.clone();
+  let h2 = tokio::spawn(async move { inject_get(&srv2, "/fallback-budget").await.0 });
+  hook_entered.notified().await;
+  let _ = tokio::time::timeout(Duration::from_millis(50), futures_util::future::pending::<()>()).await;
+  hook_release.notify_one();
+  route_entered.notified().await;
+  let _ = tokio::time::timeout(Duration::from_millis(40), futures_util::future::pending::<()>()).await;
+  route_release.notify_one();
+  fallback_entered.notified().await;
+  assert_eq!(h2.await.unwrap(), 408);
+  let elapsed2 = t1.elapsed();
+  assert!(elapsed2 < Duration::from_millis(185), "fallback must share request deadline with hook and route, got {elapsed2:?}");
+  dispose(&ctx).await;
+
+  // Case 3: within shared budget succeeds.
+  let (ctx_ok, server_ok) = in_mem(ServerConfig { request_timeout_ms: 120, ..no_comp_cfg() });
+  let _hook_ok = on_cascade::<ServerRequestEvent, _, _>(&ctx_ok, |_, next| async move { next().await });
+  text_route(&server_ok, &ctx_ok, "GET", "/within-budget", "within-budget");
+  let (status_ok, _, body_ok) = inject_get(&server_ok, "/within-budget").await;
+  assert_eq!((status_ok, body_ok.as_slice()), (200, b"within-budget".as_slice()));
+  dispose(&ctx_ok).await;
+}
+
+#[test]
+fn accept_and_header_parsers_reject_partial_wildcards_and_unicode_whitespace() {
+  for bad in ["text*/html", "text/html*", "text*/html*", "*/html", "*text/html", "text/*html"] {
+    assert_eq!(negotiate_media_type(Some(bad), &["text/html", "text/plain", bad]), None, "partial wildcard {bad:?} must be rejected");
+  }
+  assert_eq!(negotiate_media_type(Some("*/*"), &["text*/html", "text/html*"]), None);
+  assert_eq!(negotiate_media_type(Some(" \ttext/*\t ; \tq=0.9 "), &["application/json", "text/html"]), Some("text/html"));
+  assert_eq!(negotiate_media_type(Some("*/*"), &["application/json"]), Some("application/json"));
+
+  for unicode_ws in ["\u{00a0}", "\u{2003}", "\u{3000}"] {
+    assert_eq!(negotiate_media_type(Some(unicode_ws), &["text/html"]), None, "bare Unicode whitespace {unicode_ws:?} must not be treated as empty Accept");
+    let leading = format!("{unicode_ws}text/html");
+    let trailing = format!("text/html{unicode_ws}");
+    let param_ws = format!("text/html;{unicode_ws}q=0.5");
+    let q_ws = format!("text/html; q={unicode_ws}0.5");
+    for bad in [&leading, &trailing, &param_ws, &q_ws] {
+      assert_eq!(negotiate_media_type(Some(bad), &["text/html"]), None, "Unicode whitespace in Accept {bad:?} must be rejected");
+    }
+  }
+
+  let mut h_ows = Headers::new();
+  h_ows.set("if-none-match", " \t\"abc\"\t ");
+  assert!(is_fresh(&h_ows, Some("\"abc\""), None));
+  let mut h_nbsp = Headers::new();
+  h_nbsp.set("if-none-match", "\u{00a0}\"abc\"");
+  assert!(!is_fresh(&h_nbsp, Some("\"abc\""), None));
+
+  let mut h_ir_nbsp = Headers::new();
+  h_ir_nbsp.set("if-range", "\u{00a0}\"abc\"");
+  assert!(!cordis_server::http::if_range_matches(&h_ir_nbsp, Some("\"abc\""), None));
+
+  let mut cookies = std::collections::HashMap::new();
+  cordis_server::cookie::parse_cookie_header_into(" \ta\t=\t1\t ; \u{00a0}b=\u{00a0}2", &mut cookies);
+  assert_eq!(cookies.get("a").map(String::as_str), Some("1"));
+  assert_eq!(cookies.get("b"), None);
+  assert_eq!(cookies.get("\u{00a0}b").map(String::as_str), Some("\u{00a0}2"));
+
+  #[cfg(feature = "forwarded")]
+  {
+    assert_eq!(parse_ip(" \t127.0.0.1\t "), Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    assert_eq!(parse_ip("\u{00a0}127.0.0.1"), None);
+    assert_eq!(parse_ip("127.0.0.1\u{00a0}"), None);
+  }
+
+  #[cfg(feature = "static-files")]
+  {
+    assert_eq!(cordis_server::static_files::parse_single_byte_range(" \tbytes=0-1\t ", 10), Ok(Some((0, 1))));
+    assert_eq!(cordis_server::static_files::parse_single_byte_range("\u{00a0}bytes=0-1", 10), Ok(None));
+    assert!(cordis_server::static_files::parse_single_byte_range("bytes=\u{00a0}0-1", 10).is_err());
+  }
+}

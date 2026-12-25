@@ -57,12 +57,12 @@ impl StaticConfig {
   }
 }
 pub fn parse_single_byte_range(hdr: &str, total: u64) -> Result<Option<(u64, u64)>, &'static str> {
-  let Some(spec) = hdr.trim().strip_prefix("bytes=") else { return Ok(None) };
+  let Some(spec) = crate::http::trim_http_ows(hdr).strip_prefix("bytes=") else { return Ok(None) };
   if spec.contains(',') {
     return Ok(None);
   }
   let (s, e) = spec.split_once('-').filter(|_| total > 0).ok_or("range")?;
-  let (s, e) = (s.trim(), e.trim());
+  let (s, e) = (crate::http::trim_http_ows(s), crate::http::trim_http_ows(e));
   let (a, b) = if s.is_empty() {
     (total.saturating_sub(e.parse::<u64>().ok().filter(|&n| n > 0).ok_or("range")?), total - 1)
   } else {

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub fn parse_ip(raw: &str) -> Option<IpAddr> {
-  let s = raw.trim().trim_matches('"');
+  let s = crate::http::trim_http_ows(raw).trim_matches('"');
   let bytes = s.as_bytes();
   if bytes.is_empty() {
     return None;

@@ -1,8 +1,8 @@
 use super::forwarded::TrustProxyConfig;
-use crate::fxhash::{FxBuildHasher, FxHashMap};
 use cordis_core::lock::lock;
 use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
+use std::collections::{HashMap, hash_map::RandomState};
 use std::hash::{BuildHasher, Hash};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -11,6 +11,11 @@ use std::time::{Duration, Instant};
 const SHARDS: usize = 16;
 const MAX_EXPIRED_POPS_PER_CHECK: usize = 4;
 const NONE: u32 = u32::MAX;
+const LINK_STATE: usize = 0;
+const LINK_EXP: usize = 1;
+const LIST_ACTIVE: usize = 0;
+const LIST_THROTTLED: usize = 1;
+const LIST_EXP: usize = 2;
 
 #[derive(Clone, Copy)]
 struct List {
@@ -26,10 +31,7 @@ struct Entry<K> {
   count: u64,
   exp: Instant,
   throttled: bool,
-  state_prev: u32,
-  state_next: u32,
-  exp_prev: u32,
-  exp_next: u32,
+  links: [(u32, u32); 2],
 }
 
 enum Slot<K> {
@@ -42,73 +44,34 @@ pub trait RateLimitLookup<K> {
   fn as_lookup(&self) -> &Self::Key;
   fn into_owned_key(self) -> K;
 }
-impl RateLimitLookup<Arc<str>> for &str {
-  type Key = str;
-  fn as_lookup(&self) -> &str {
-    self
-  }
-  fn into_owned_key(self) -> Arc<str> {
-    Arc::from(self)
-  }
+macro_rules! impl_rate_limit_lookup {
+  ($($for_ty:ty => $owned:ty, $key:ty: |$s:ident| $as_ref:expr, $into_owned:expr);* $(;)?) => {
+    $(impl RateLimitLookup<$owned> for $for_ty {
+      type Key = $key;
+      fn as_lookup(&$s) -> &Self::Key { $as_ref }
+      fn into_owned_key($s) -> $owned { $into_owned }
+    })*
+  };
 }
-impl RateLimitLookup<Arc<str>> for &String {
-  type Key = str;
-  fn as_lookup(&self) -> &str {
-    self.as_str()
-  }
-  fn into_owned_key(self) -> Arc<str> {
-    Arc::from(self.as_str())
-  }
-}
-impl RateLimitLookup<Option<IpAddr>> for Option<IpAddr> {
-  type Key = Option<IpAddr>;
-  fn as_lookup(&self) -> &Option<IpAddr> {
-    self
-  }
-  fn into_owned_key(self) -> Option<IpAddr> {
-    self
-  }
-}
-impl RateLimitLookup<Option<IpAddr>> for &Option<IpAddr> {
-  type Key = Option<IpAddr>;
-  fn as_lookup(&self) -> &Option<IpAddr> {
-    self
-  }
-  fn into_owned_key(self) -> Option<IpAddr> {
-    *self
-  }
-}
-impl RateLimitLookup<IpAddr> for IpAddr {
-  type Key = IpAddr;
-  fn as_lookup(&self) -> &IpAddr {
-    self
-  }
-  fn into_owned_key(self) -> IpAddr {
-    self
-  }
-}
-impl RateLimitLookup<IpAddr> for &IpAddr {
-  type Key = IpAddr;
-  fn as_lookup(&self) -> &IpAddr {
-    self
-  }
-  fn into_owned_key(self) -> IpAddr {
-    *self
-  }
+impl_rate_limit_lookup! {
+  &str => Arc<str>, str: |self| self, Arc::from(self);
+  &String => Arc<str>, str: |self| self.as_str(), Arc::from(self.as_str());
+  Option<IpAddr> => Option<IpAddr>, Option<IpAddr>: |self| self, self;
+  &Option<IpAddr> => Option<IpAddr>, Option<IpAddr>: |self| self, *self;
+  IpAddr => IpAddr, IpAddr: |self| self, self;
+  &IpAddr => IpAddr, IpAddr: |self| self, *self;
 }
 
 struct Shard<K> {
   cap: usize,
-  entries: FxHashMap<K, u32>,
+  entries: HashMap<K, u32>,
   slots: Vec<Slot<K>>,
   free_head: u32,
-  active: List,
-  throttled: List,
-  by_exp: List,
+  lists: [List; 3],
 }
 impl<K: Eq + Hash + Clone> Shard<K> {
   fn new(cap: usize) -> Self {
-    Self { cap: cap.min((u32::MAX - 1) as usize), entries: FxHashMap::default(), slots: Vec::new(), free_head: NONE, active: List::EMPTY, throttled: List::EMPTY, by_exp: List::EMPTY }
+    Self { cap: cap.min((u32::MAX - 1) as usize), entries: HashMap::new(), slots: Vec::new(), free_head: NONE, lists: [List::EMPTY; 3] }
   }
   fn entry_mut(&mut self, idx: u32) -> &mut Entry<K> {
     match &mut self.slots[idx as usize] {
@@ -116,82 +79,42 @@ impl<K: Eq + Hash + Clone> Shard<K> {
       Slot::Free { .. } => unreachable!("rate limit slab index points to free slot"),
     }
   }
-  fn push_state(&mut self, idx: u32, throttled: bool) {
-    let tail = if throttled { self.throttled.tail } else { self.active.tail };
-    {
-      let e = self.entry_mut(idx);
-      e.throttled = throttled;
-      e.state_prev = tail;
-      e.state_next = NONE;
-    }
+  fn push_list(&mut self, list_idx: usize, link: usize, idx: u32) {
+    let tail = self.lists[list_idx].tail;
+    self.entry_mut(idx).links[link] = (tail, NONE);
     if tail != NONE {
-      self.entry_mut(tail).state_next = idx;
-    } else if throttled {
-      self.throttled.head = idx;
+      self.entry_mut(tail).links[link].1 = idx;
     } else {
-      self.active.head = idx;
+      self.lists[list_idx].head = idx;
     }
-    if throttled {
-      self.throttled.tail = idx;
+    self.lists[list_idx].tail = idx;
+  }
+  fn unlink_list(&mut self, list_idx: usize, link: usize, idx: u32) {
+    let (prev, next) = std::mem::replace(&mut self.entry_mut(idx).links[link], (NONE, NONE));
+    if prev != NONE {
+      self.entry_mut(prev).links[link].1 = next;
     } else {
-      self.active.tail = idx;
+      self.lists[list_idx].head = next;
     }
+    if next != NONE {
+      self.entry_mut(next).links[link].0 = prev;
+    } else {
+      self.lists[list_idx].tail = prev;
+    }
+  }
+  fn push_state(&mut self, idx: u32, throttled: bool) {
+    self.entry_mut(idx).throttled = throttled;
+    self.push_list(usize::from(throttled), LINK_STATE, idx);
   }
   fn unlink_state(&mut self, idx: u32) {
-    let (throttled, prev, next) = {
-      let e = self.entry_mut(idx);
-      let out = (e.throttled, e.state_prev, e.state_next);
-      e.state_prev = NONE;
-      e.state_next = NONE;
-      out
-    };
-    if prev != NONE {
-      self.entry_mut(prev).state_next = next;
-    } else if throttled {
-      self.throttled.head = next;
-    } else {
-      self.active.head = next;
-    }
-    if next != NONE {
-      self.entry_mut(next).state_prev = prev;
-    } else if throttled {
-      self.throttled.tail = prev;
-    } else {
-      self.active.tail = prev;
-    }
+    let list_idx = usize::from(self.entry_mut(idx).throttled);
+    self.unlink_list(list_idx, LINK_STATE, idx);
   }
   fn push_exp(&mut self, idx: u32) {
-    let tail = self.by_exp.tail;
-    {
-      let e = self.entry_mut(idx);
-      e.exp_prev = tail;
-      e.exp_next = NONE;
-    }
-    if tail != NONE {
-      self.entry_mut(tail).exp_next = idx;
-    } else {
-      self.by_exp.head = idx;
-    }
-    self.by_exp.tail = idx;
+    self.push_list(LIST_EXP, LINK_EXP, idx);
   }
   fn unlink_exp(&mut self, idx: u32) {
-    let (prev, next) = {
-      let e = self.entry_mut(idx);
-      let out = (e.exp_prev, e.exp_next);
-      e.exp_prev = NONE;
-      e.exp_next = NONE;
-      out
-    };
-    if prev != NONE {
-      self.entry_mut(prev).exp_next = next;
-    } else {
-      self.by_exp.head = next;
-    }
-    if next != NONE {
-      self.entry_mut(next).exp_prev = prev;
-    } else {
-      self.by_exp.tail = prev;
-    }
+    self.unlink_list(LIST_EXP, LINK_EXP, idx);
   }
   fn remove_slot(&mut self, idx: u32) {
     self.unlink_state(idx);
@@ -205,7 +128,7 @@ impl<K: Eq + Hash + Clone> Shard<K> {
   fn pop_expired(&mut self, now: Instant, limit: usize) -> usize {
     let mut popped = 0;
     while popped < limit {
-      let idx = self.by_exp.head;
+      let idx = self.lists[LIST_EXP].head;
       if idx == NONE {
         break;
       }
@@ -237,7 +160,7 @@ impl<K: Eq + Hash + Clone> Shard<K> {
     let (exp, allowed) = (now + win, max > 0);
     let cnt = u64::from(allowed);
     let throttled = cnt >= max;
-    let entry = Entry { key: key.clone(), count: cnt, exp, throttled, state_prev: NONE, state_next: NONE, exp_prev: NONE, exp_next: NONE };
+    let entry = Entry { key: key.clone(), count: cnt, exp, throttled, links: [(NONE, NONE); 2] };
     let idx = if self.free_head != NONE {
       let idx = self.free_head;
       if let Slot::Free { next } = self.slots[idx as usize] {
@@ -284,10 +207,10 @@ impl<K: Eq + Hash + Clone> Shard<K> {
       return res;
     }
     if self.entries.len() >= self.cap && self.pop_expired(now, 1) == 0 {
-      if self.active.head != NONE {
-        self.remove_slot(self.active.head);
-      } else if self.throttled.head != NONE {
-        self.remove_slot(self.throttled.head);
+      if self.lists[LIST_ACTIVE].head != NONE {
+        self.remove_slot(self.lists[LIST_ACTIVE].head);
+      } else if self.lists[LIST_THROTTLED].head != NONE {
+        self.remove_slot(self.lists[LIST_THROTTLED].head);
       }
     }
     self.insert_new(lookup.into_owned_key(), now, max, win)
@@ -318,14 +241,14 @@ pub struct RateLimitResult {
 pub struct RateLimitStore<K = Arc<str>> {
   max: u64,
   window: Duration,
-  hasher: FxBuildHasher,
+  hasher: RandomState,
   shards: [Mutex<Shard<K>>; SHARDS],
 }
 impl<K: Eq + Hash + Clone> RateLimitStore<K> {
   pub fn new(cfg: &RateLimitConfig) -> Self {
     let t = cfg.max_keys.max(1);
     let shards = std::array::from_fn(|i| Mutex::new(Shard::new((t / SHARDS + usize::from(i < t % SHARDS)).max(1))));
-    Self { max: cfg.max, window: Duration::from_millis(cfg.window_ms.max(1)), hasher: FxBuildHasher, shards }
+    Self { max: cfg.max, window: Duration::from_millis(cfg.window_ms.max(1)), hasher: RandomState::new(), shards }
   }
   pub fn check_at<L>(&self, key: L, now: Instant) -> RateLimitResult
   where

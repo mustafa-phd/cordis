@@ -35,9 +35,9 @@ impl CookieOptions {
 }
 pub fn parse_cookie_header_into(header: &str, out: &mut HashMap<String, String>) {
   for (k, v) in header.split(';').filter_map(|p| p.split_once('=')) {
-    let n = k.trim();
+    let n = super::trim_http_ows(k);
     if !n.is_empty() && !out.contains_key(n) {
-      out.insert(n.to_owned(), v.trim().trim_matches('"').to_owned());
+      out.insert(n.to_owned(), super::trim_http_ows(v).trim_matches('"').to_owned());
     }
   }
 }
@@ -51,30 +51,6 @@ const COOKIE_VAL_LUT: [bool; 256] = {
   t
 };
 
-#[inline]
-fn push_i64(out: &mut String, n: i64) {
-  let mut buf = [0u8; 20];
-  let mut idx = buf.len();
-  let neg = n < 0;
-  let mut v = n.unsigned_abs();
-  if v == 0 {
-    idx -= 1;
-    buf[idx] = b'0';
-  } else {
-    while v > 0 {
-      idx -= 1;
-      buf[idx] = b'0' + (v % 10) as u8;
-      v /= 10;
-    }
-  }
-  if neg {
-    out.push('-');
-  }
-  if let Ok(s) = std::str::from_utf8(&buf[idx..]) {
-    out.push_str(s);
-  }
-}
-
 pub fn format_set_cookie(name: &str, value: &str, opt: &CookieOptions) -> Res<String> {
   let inner = value.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(value);
   let ok_v = inner.bytes().all(|b| COOKIE_VAL_LUT[b as usize]);
@@ -87,7 +63,10 @@ pub fn format_set_cookie(name: &str, value: &str, opt: &CookieOptions) -> Res<St
   out.push_str(value);
   if let Some(ma) = opt.max_age {
     out.push_str("; Max-Age=");
-    push_i64(&mut out, ma);
+    let mut buf = [0u8; 24];
+    if let Ok(s) = std::str::from_utf8(crate::fmt_stack(ma, &mut buf)) {
+      out.push_str(s);
+    }
   }
   if let Some(ref v) = opt.domain {
     if v.is_empty() || !v.bytes().all(|b| (0x20..=0x7E).contains(&b) && b != b';') {

@@ -70,20 +70,36 @@ impl NativeChunkAcc {
 #[derive(Default)]
 struct Extensions(RwLock<Option<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>>);
 
-fn canonical_method(m: &str) -> Cow<'static, str> {
-  match m {
-    "GET" => Cow::Borrowed("GET"),
-    "POST" => Cow::Borrowed("POST"),
-    "PUT" => Cow::Borrowed("PUT"),
-    "DELETE" => Cow::Borrowed("DELETE"),
-    "HEAD" => Cow::Borrowed("HEAD"),
-    "OPTIONS" => Cow::Borrowed("OPTIONS"),
-    "PATCH" => Cow::Borrowed("PATCH"),
-    "CONNECT" => Cow::Borrowed("CONNECT"),
-    "TRACE" => Cow::Borrowed("TRACE"),
-    _ => Cow::Owned(m.to_ascii_uppercase()),
-  }
+macro_rules! define_method_normalizers {
+  ($(($up:literal, $lo:literal)),* $(,)?) => {
+    #[inline]
+    fn canonical_method(m: &str) -> Cow<'static, str> {
+      match m {
+        $($up => Cow::Borrowed($up),)*
+        _ => Cow::Owned(m.to_ascii_uppercase()),
+      }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn lowercase_method(m: &str) -> Cow<'static, str> {
+      match m {
+        $($up | $lo => Cow::Borrowed($lo),)*
+        _ => Cow::Owned(m.to_ascii_lowercase()),
+      }
+    }
+  };
 }
+define_method_normalizers!(
+  ("GET", "get"),
+  ("POST", "post"),
+  ("PUT", "put"),
+  ("DELETE", "delete"),
+  ("HEAD", "head"),
+  ("OPTIONS", "options"),
+  ("PATCH", "patch"),
+  ("CONNECT", "connect"),
+  ("TRACE", "trace"),
+);
 fn empty_params_ref() -> &'static RouteParams {
   static EMPTY: LazyLock<RouteParams> = LazyLock::new(RouteParams::default);
   &EMPTY
@@ -360,7 +376,7 @@ impl Request {
     fn inner_to_bytes(b: InnerBytes) -> Bytes => Bytes::from_owner(b);
     #[cfg(target_arch = "wasm32")]
     fn inner_to_bytes(b: InnerBytes) -> Bytes => b;
-    fn check_form_content_type(&self) -> Res<()> => if self.inner.headers.get_first("content-type").and_then(|ct| ct.split(';').next()).map(str::trim).is_some_and(|m| !m.is_empty() && !m.eq_ignore_ascii_case("application/x-www-form-urlencoded")) { Err(ServerError::unsupported_media_type("Unsupported Media Type")) } else { Ok(()) };
+    fn check_form_content_type(&self) -> Res<()> => if self.inner.headers.get_first("content-type").and_then(|ct| ct.split(';').next()).map(http::trim_http_ows).is_some_and(|m| !m.is_empty() && !m.eq_ignore_ascii_case("application/x-www-form-urlencoded")) { Err(ServerError::unsupported_media_type("Unsupported Media Type")) } else { Ok(()) };
   }
   pub async fn stream(&self) -> Res<BoxByteStream> {
     let lim = self.effective_body_limit();

@@ -43,21 +43,10 @@ impl SseEvent {
     pub fn id(self, id: impl AsRef<str>) -> Res<Self> => self.field(b"id: ", id.as_ref(), true);
     pub fn retry(mut self, duration: Duration) -> Self => {
       let mut tmp = [0u8; 40];
-      let mut idx = tmp.len();
-      let mut v = duration.as_millis();
-      if v == 0 {
-        idx -= 1;
-        tmp[idx] = b'0';
-      } else {
-        while v > 0 {
-          idx -= 1;
-          tmp[idx] = b'0' + (v % 10) as u8;
-          v /= 10;
-        }
-      }
-      self.buf.reserve(7 + (tmp.len() - idx) + 1);
+      let digits = crate::fmt_stack(duration.as_millis(), &mut tmp);
+      self.buf.reserve(7 + digits.len() + 1);
       self.buf.extend_from_slice(b"retry: ");
-      self.buf.extend_from_slice(&tmp[idx..]);
+      self.buf.extend_from_slice(digits);
       self.buf.extend_from_slice(b"\n");
       self
     };
