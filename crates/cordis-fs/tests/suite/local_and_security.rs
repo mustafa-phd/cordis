@@ -1869,3 +1869,77 @@ async fn local_fs_stats_timestamps_set_times_and_copy_preservation() {
     assert_eq!(st_back_file.mtime_ms, target_mtime);
   }
 }
+
+#[test]
+fn safe_open_primitives_reject_traversal_symlinks_and_fifos() {
+  use cordis_fs::local::safe_open::{PathTarget, create_dir_all_nofollow_temp, open_path_nofollow, open_regular_file_in_dir};
+  use std::ffi::OsStr;
+  use std::io::{self, Read as _, Write as _};
+
+  let td = TestDir::new("safe-open");
+  let root = td.path();
+
+  // 1. Empty paths rejected.
+  assert_eq!(create_dir_all_nofollow_temp(Path::new(""), true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+  assert_eq!(open_path_nofollow(Path::new("")).err().unwrap().kind(), io::ErrorKind::InvalidInput);
+
+  // 2. Happy path: nested directory creation, regular file append/read, and open_path_nofollow targets.
+  let nested = root.join("sub").join("deep");
+  let cap_dir = create_dir_all_nofollow_temp(&nested, true).unwrap();
+  {
+    let mut f = open_regular_file_in_dir(&cap_dir, OsStr::new("data.bin"), true).unwrap();
+    f.write_all(b"hello-safe-open").unwrap();
+  }
+  {
+    let mut f = open_regular_file_in_dir(&cap_dir, OsStr::new("data.bin"), false).unwrap();
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).unwrap();
+    assert_eq!(buf, b"hello-safe-open");
+  }
+  let data_path = nested.join("data.bin");
+  assert!(matches!(open_path_nofollow(&data_path), Ok(PathTarget::File(_))));
+  assert!(matches!(open_path_nofollow(&nested), Ok(PathTarget::Dir(_))));
+  assert!(matches!(open_path_nofollow(Path::new(&format!("{}/", nested.display()))), Ok(PathTarget::Dir(_))));
+  assert!(open_path_nofollow(Path::new(&format!("{}/", data_path.display()))).is_err());
+
+  // Opening a subdirectory via open_regular_file_in_dir fails closed.
+  let _ = create_dir_all_nofollow_temp(&nested.join("child"), true).unwrap();
+  assert_eq!(open_regular_file_in_dir(&cap_dir, OsStr::new("child"), false).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+
+  // 3. Parent traversal ('..') rejected across all three primitives.
+  assert_eq!(create_dir_all_nofollow_temp(&nested.join("..").join("escape"), true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+  assert_eq!(open_path_nofollow(&nested.join("..").join("deep").join("data.bin")).err().unwrap().kind(), io::ErrorKind::InvalidInput);
+  assert_eq!(open_path_nofollow(&nested.join("..")).err().unwrap().kind(), io::ErrorKind::InvalidInput);
+  assert!(open_regular_file_in_dir(&cap_dir, OsStr::new(".."), false).is_err());
+  assert!(open_regular_file_in_dir(&cap_dir, OsStr::new("../data.bin"), false).is_err());
+
+  // 4. Symlinks (leaf and intermediate) and FIFOs rejected without following or blocking on Unix.
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::symlink;
+
+    let leaf_sym_file = nested.join("leaf-file.lnk");
+    symlink(&data_path, &leaf_sym_file).unwrap();
+    assert_eq!(open_regular_file_in_dir(&cap_dir, OsStr::new("leaf-file.lnk"), false).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(open_regular_file_in_dir(&cap_dir, OsStr::new("leaf-file.lnk"), true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(open_path_nofollow(&leaf_sym_file).err().unwrap().kind(), io::ErrorKind::InvalidInput);
+
+    let leaf_sym_dir = root.join("sym-dir");
+    symlink(&nested, &leaf_sym_dir).unwrap();
+    assert_eq!(create_dir_all_nofollow_temp(&leaf_sym_dir, true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(open_path_nofollow(&leaf_sym_dir).err().unwrap().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(open_path_nofollow(Path::new(&format!("{}/", leaf_sym_dir.display()))).err().unwrap().kind(), io::ErrorKind::InvalidInput);
+
+    // Intermediate symlink component rejected.
+    assert_eq!(create_dir_all_nofollow_temp(&leaf_sym_dir.join("next"), true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(open_path_nofollow(&leaf_sym_dir.join("data.bin")).err().unwrap().kind(), io::ErrorKind::InvalidInput);
+
+    // FIFO rejected without blocking.
+    let fifo = nested.join("pipe.fifo");
+    create_fifo(&fifo);
+    assert_eq!(open_regular_file_in_dir(&cap_dir, OsStr::new("pipe.fifo"), false).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(open_regular_file_in_dir(&cap_dir, OsStr::new("pipe.fifo"), true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(open_path_nofollow(&fifo).err().unwrap().kind(), io::ErrorKind::InvalidData);
+    assert!(create_dir_all_nofollow_temp(&fifo, true).is_err());
+  }
+}

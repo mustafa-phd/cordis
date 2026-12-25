@@ -618,6 +618,7 @@ impl<'a> RequestBuilder<'a> {
     pub fn params<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, pairs: I) -> Self { self.req = self.req.params(pairs); self }
     pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(mut self, p: I) -> Self { self.req = self.req.form_pairs(p); self }
     fn set_body_res(mut self, res: Result<RequestBody, HttpError>) -> Self { match res { Ok(b) => self.req.body = b, Err(e) => { self.build_err.get_or_insert(e); } } self }
+    #[cfg(feature = "json")]
     pub fn json<T: Serialize + ?Sized>(self, v: &T) -> Self { self.set_body_res(RequestBody::json(v)) }
     pub fn postcard<T: Serialize + ?Sized>(self, v: &T) -> Self { self.set_body_res(RequestBody::postcard(v)) }
     pub fn form<T: Serialize + ?Sized>(self, v: &T) -> Self { self.set_body_res(RequestBody::form(v)) }

@@ -10,6 +10,7 @@ use crate::{Headers, NativeBytes};
 use bytes::Bytes;
 #[cfg(feature = "compression")]
 use cordis_core::lock::into_inner;
+#[cfg(feature = "json")]
 use cordis_http::NativeBytesWriter;
 use futures_util::{FutureExt, future::BoxFuture};
 use std::collections::BTreeSet;
@@ -516,6 +517,7 @@ fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
   })
 }
 
+#[cfg(feature = "json")]
 #[derive(serde::Serialize)]
 struct ProblemDetailsPayload<'a> {
   #[serde(rename = "type")]
@@ -527,12 +529,83 @@ struct ProblemDetailsPayload<'a> {
   code: Option<&'a str>,
 }
 
+#[cfg(feature = "json")]
 #[derive(serde::Serialize)]
 struct LegacyErrorPayload<'a> {
   status: u16,
   message: &'a str,
   #[serde(skip_serializing_if = "Option::is_none")]
   code: Option<&'a str>,
+}
+
+#[cfg(not(feature = "json"))]
+fn push_json_str(out: &mut ntex::util::BytesMut, s: &str) {
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  out.extend_from_slice(b"\"");
+  let bytes = s.as_bytes();
+  let mut start = 0usize;
+  for (i, &b) in bytes.iter().enumerate() {
+    let esc: Option<&[u8]> = match b {
+      b'"' => Some(b"\\\""),
+      b'\\' => Some(b"\\\\"),
+      0x08 => Some(b"\\b"),
+      0x0C => Some(b"\\f"),
+      b'\n' => Some(b"\\n"),
+      b'\r' => Some(b"\\r"),
+      b'\t' => Some(b"\\t"),
+      0x00..=0x1F => None,
+      _ => continue,
+    };
+    if start < i {
+      out.extend_from_slice(&bytes[start..i]);
+    }
+    if let Some(e) = esc {
+      out.extend_from_slice(e);
+    } else {
+      out.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 0x0f) as usize]]);
+    }
+    start = i + 1;
+  }
+  if start < bytes.len() {
+    out.extend_from_slice(&bytes[start..]);
+  }
+  out.extend_from_slice(b"\"");
+}
+
+#[cfg(not(feature = "json"))]
+fn write_error_json(format: ErrorFormat, status: u16, msg: &str, code: Option<&str>) -> (NativeBytes, &'static str) {
+  let mut out = ntex::util::BytesMut::with_capacity(128 + msg.len());
+  let mut status_buf = [0u8; 20];
+  let status_bytes = cordis_integrity::ascii::fmt_u64(u64::from(status), &mut status_buf);
+  let ct = match format {
+    ErrorFormat::ProblemDetails => {
+      out.extend_from_slice(b"{\"type\":\"about:blank\",\"title\":");
+      push_json_str(&mut out, default_status_message(status));
+      out.extend_from_slice(b",\"status\":");
+      out.extend_from_slice(status_bytes);
+      out.extend_from_slice(b",\"detail\":");
+      push_json_str(&mut out, msg);
+      if let Some(c) = code {
+        out.extend_from_slice(b",\"code\":");
+        push_json_str(&mut out, c);
+      }
+      out.extend_from_slice(b"}");
+      "application/problem+json"
+    }
+    ErrorFormat::Legacy => {
+      out.extend_from_slice(b"{\"status\":");
+      out.extend_from_slice(status_bytes);
+      out.extend_from_slice(b",\"message\":");
+      push_json_str(&mut out, msg);
+      if let Some(c) = code {
+        out.extend_from_slice(b",\"code\":");
+        push_json_str(&mut out, c);
+      }
+      out.extend_from_slice(b"}");
+      "application/json"
+    }
+  };
+  (out.freeze(), ct)
 }
 
 async fn handle_error(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &Request, res: &Response, mut err: ServerError, deadline: Option<tokio::time::Instant>) {
@@ -566,18 +639,23 @@ async fn handle_error(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &R
       (500, if state.config.expose_internal_errors { err.to_string() } else { default_status_message(500).into() }, Some("INTERNAL_ERROR".into()), vec![])
     }
   };
-  let mut w = NativeBytesWriter::default();
-  let ct = match state.config.error_format {
-    ErrorFormat::ProblemDetails => {
-      let _ = serde_json::to_writer(&mut w, &ProblemDetailsPayload { kind: "about:blank", title: default_status_message(status), status, detail: &msg, code: code.as_deref() });
-      "application/problem+json"
-    }
-    ErrorFormat::Legacy => {
-      let _ = serde_json::to_writer(&mut w, &LegacyErrorPayload { status, message: &msg, code: code.as_deref() });
-      "application/json"
-    }
+  #[cfg(feature = "json")]
+  let (body, ct) = {
+    let mut w = NativeBytesWriter::default();
+    let ct = match state.config.error_format {
+      ErrorFormat::ProblemDetails => {
+        let _ = serde_json::to_writer(&mut w, &ProblemDetailsPayload { kind: "about:blank", title: default_status_message(status), status, detail: &msg, code: code.as_deref() });
+        "application/problem+json"
+      }
+      ErrorFormat::Legacy => {
+        let _ = serde_json::to_writer(&mut w, &LegacyErrorPayload { status, message: &msg, code: code.as_deref() });
+        "application/json"
+      }
+    };
+    (w.0.freeze(), ct)
   };
-  let body = w.0.freeze();
+  #[cfg(not(feature = "json"))]
+  let (body, ct) = write_error_json(state.config.error_format, status, &msg, code.as_deref());
   res.finish_native_with(
     |d| {
       d.set_status(status);

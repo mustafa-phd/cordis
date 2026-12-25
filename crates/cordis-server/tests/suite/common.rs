@@ -311,6 +311,7 @@ impl TestResponse {
   pub fn header(&self, name: &str) -> Option<String> {
     self.headers.get_joined(name).map(std::borrow::Cow::into_owned)
   }
+  #[cfg(feature = "json")]
   pub fn json<T: serde::de::DeserializeOwned>(&self) -> T {
     serde_json::from_slice(&self.body).expect("valid JSON response body")
   }

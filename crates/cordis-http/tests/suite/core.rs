@@ -650,11 +650,15 @@ fn shared_arc_delta_overlay_set_append_remove_eq_and_serde() {
   };
   assert_eq!(collect_map(&overlay), collect_map(&flat));
   // JSON & postcard round-trips materialize live entries without tombstones.
-  let json = serde_json::to_string(&overlay).unwrap();
-  assert!(!json.contains("x-remove"), "tombstoned key leaked into JSON: {json}");
-  let from_json: HttpHeaders = serde_json::from_str(&json).unwrap();
+  #[cfg(feature = "json")]
+  {
+    let json = serde_json::to_string(&overlay).unwrap();
+    assert!(!json.contains("x-remove"), "tombstoned key leaked into JSON: {json}");
+    let from_json: HttpHeaders = serde_json::from_str(&json).unwrap();
+    assert_eq!((&from_json, &from_json), (&overlay, &flat));
+  }
   let from_pc: HttpHeaders = from_postcard_bytes(&to_postcard_bytes(&overlay).unwrap()).unwrap();
-  assert_eq!((&from_json, &from_json, &from_pc), (&overlay, &flat, &overlay));
+  assert_eq!(&from_pc, &overlay);
   for k in ["x-base", "x-multi", "x-keep", "x-added"] {
     assert!(overlay.remove(k).is_some());
   }
@@ -928,10 +932,13 @@ fn http_token_and_header_validators_reject_injection_and_malformed_inputs() {
     h = h.with("X-Bad", bad);
     HeaderPatch::new().set("X-Bad", bad).append("X-Bad", bad).apply_to(&mut h);
     assert!(!h.contains("x-bad"), "invalid header value must be dropped: {bad:?}");
-    let json = serde_json::json!({ "entries": { "x-bad": [bad], "x-ok": ["valid"] } });
-    let de: HttpHeaders = serde_json::from_value(json).unwrap();
-    assert!(!de.contains("x-bad"), "Deserialize must drop invalid header value: {bad:?}");
-    assert_eq!(de.get("x-ok"), Some("valid"));
+    #[cfg(feature = "json")]
+    {
+      let json = serde_json::json!({ "entries": { "x-bad": [bad], "x-ok": ["valid"] } });
+      let de: HttpHeaders = serde_json::from_value(json).unwrap();
+      assert!(!de.contains("x-bad"), "Deserialize must drop invalid header value: {bad:?}");
+      assert_eq!(de.get("x-ok"), Some("valid"));
+    }
   }
   assert_eq!(h.get("x-good"), Some("ok\tvalue"));
   assert_eq!(h.get("x-empty"), Some(""));
@@ -1089,7 +1096,7 @@ http_test!(file_and_non_http_schemes_are_rejected_as_unsupported, {
   assert!(direct_err.message().contains("unsupported URL scheme"), "expected unsupported scheme error, got: {}", direct_err.message());
 });
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
 http_test!(basic_get_post_put_patch_delete_head_and_auto_json, {
   let server = spawn_http_sync(|req| {
     let payload = serde_json::json!({
@@ -1577,7 +1584,7 @@ struct QueryFilter {
   tag: String,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct EchoResponse {
   method: String,
@@ -1602,7 +1609,7 @@ impl Serialize for FailingSerialize {
   }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
 http_test!(fluent_chaining_verbs_headers_auth_query_and_json_roundtrip, {
   let server = spawn_http_sync(|req| {
     if req.method == "HEAD" {
@@ -1743,13 +1750,17 @@ http_test!(deferred_builder_errors_surface_without_sending_network_request, {
   // 3. query error
   expect_err_code(http.get("/never").query(&"bare-string").send().await, HttpErrorCode::ConfigError);
   // 4. json error
+  #[cfg(feature = "json")]
   expect_err_code(http.post("/never").json(&FailingSerialize).send().await, HttpErrorCode::ConfigError);
   // 5. postcard error
   expect_err_code(http.post("/never").postcard(&FailingSerialize).send().await, HttpErrorCode::ConfigError);
   // 6. form error
   expect_err_code(http.post("/never").form(&"bare-string").send().await, HttpErrorCode::ConfigError);
   // 7. First error wins when multiple fallible builder steps fail
+  #[cfg(feature = "json")]
   let first_err = expect_err_code(http.post("/never").bearer_auth("bad\r\ntoken").json(&FailingSerialize).postcard(&FailingSerialize).send().await, HttpErrorCode::ConfigError);
+  #[cfg(not(feature = "json"))]
+  let first_err = expect_err_code(http.post("/never").bearer_auth("bad\r\ntoken").postcard(&FailingSerialize).send().await, HttpErrorCode::ConfigError);
   assert!(first_err.to_string().to_ascii_lowercase().contains("bearer"), "expected first error (bearer_auth) to win, got: {first_err}");
   // Zero network requests should have reached the server
   assert_eq!(hits.load(Ordering::SeqCst), 0);
@@ -1821,7 +1832,7 @@ http_test!(builder_options_cookies_redirects_limits_retry_abort_and_ssrf, {
   expect_err_code(http.get("/final").signal(ctrl.signal()).timeout(Duration::from_secs(2).as_millis() as u64).send().await, HttpErrorCode::Aborted);
 });
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
 http_test!(try_clone_replayable_executes_independently_and_rejects_streams, {
   let hits = Arc::new(AtomicUsize::new(0));
   let hits_srv = Arc::clone(&hits);
@@ -1919,9 +1930,12 @@ http_test!(live_http_error_predicates_match_server_failures, {
   assert!(redir_err.is_redirect());
   assert!(!redir_err.is_retryable());
   // DecodeError
-  let decode_err = http.get("/bad-json").send().await.unwrap().json::<ItemPayload>().await.unwrap_err();
-  assert!(decode_err.is_decode());
-  assert!(!decode_err.is_retryable());
+  #[cfg(feature = "json")]
+  {
+    let decode_err = http.get("/bad-json").send().await.unwrap().json::<ItemPayload>().await.unwrap_err();
+    assert!(decode_err.is_decode());
+    assert!(!decode_err.is_retryable());
+  }
   // ConfigError
   let config_err = http.get("/status").bearer_auth("bad\r\ntoken").send().await.unwrap_err();
   assert!(config_err.is_config());
@@ -2225,7 +2239,7 @@ fn request_body_form_encodes_structs_maps_and_pairs() {
   assert_eq!(extract_form(pairs_helper), "x=hello+world&y=1%2B2");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
 http_test!(form_preserves_explicit_content_type_header, {
   let server = spawn_http_sync(|req| {
     let ct = req.header("content-type").unwrap_or_default();
@@ -2282,12 +2296,15 @@ http_test!(consumer_body_limit_rejects_oversized_content_length_and_chunked_with
   // 1. Content-Length oversized rejected via bytes(), text(), json(), json_bytes()
   expect_err_code(http.request("/cl", RequestConfig::default()).await.unwrap().bytes().await, HttpErrorCode::DecodeError);
   expect_err_code(http.request("/cl", RequestConfig::default()).await.unwrap().text().await, HttpErrorCode::DecodeError);
-  expect_err_code(http.request("/cl", RequestConfig::default()).await.unwrap().json::<serde_json::Value>().await, HttpErrorCode::DecodeError);
-  expect_err_code(http.request("/cl", RequestConfig::default()).await.unwrap().json_bytes().await, HttpErrorCode::DecodeError);
+  #[cfg(feature = "json")]
+  {
+    expect_err_code(http.request("/cl", RequestConfig::default()).await.unwrap().json::<serde_json::Value>().await, HttpErrorCode::DecodeError);
+    expect_err_code(http.request("/cl", RequestConfig::default()).await.unwrap().json_bytes().await, HttpErrorCode::DecodeError);
+  }
   // 2. Chunked response without Content-Length rejected mid-stream
   expect_err_code(http.request("/chunked", RequestConfig::default()).await.unwrap().text().await, HttpErrorCode::DecodeError);
-  // Exactly 5 requests total (zero retries triggered)
-  assert_eq!(attempts.load(Ordering::SeqCst), 5);
+  // Zero retries triggered
+  assert_eq!(attempts.load(Ordering::SeqCst), if cfg!(feature = "json") { 5 } else { 3 });
   // 3. Per-request override Some(0) disables the limit and succeeds
   let full = http.request("/cl", req().max_body_bytes(0)).await.unwrap().bytes().await.unwrap();
   assert_eq!(full.len(), 256);
@@ -2350,11 +2367,14 @@ async fn borrowed_config_view_and_delta_headers_cover_defaults_overrides_and_aut
     assert_eq!(h.get("x-default-0"), Some("val-0"));
     assert_eq!(h.get(&format!("x-default-{}", n - 1)), Some(format!("val-{}", n - 1).as_str()));
     // 2. Typed JSON POST injects content-type into delta without clobbering base headers.
-    http.post("/b").json(&serde_json::json!({"ok": true})).send().await.unwrap();
-    let h = transport.take_headers();
-    assert_eq!(h.len(), n + 2);
-    assert_eq!(h.get("content-type"), Some("application/json"));
-    assert!(h.contains("accept-encoding"));
+    #[cfg(feature = "json")]
+    {
+      http.post("/b").json(&serde_json::json!({"ok": true})).send().await.unwrap();
+      let h = transport.take_headers();
+      assert_eq!(h.len(), n + 2);
+      assert_eq!(h.get("content-type"), Some("application/json"));
+      assert!(h.contains("accept-encoding"));
+    }
     // 3. Per-request timeout override reuses pre-baked headers and updates timeout.
     http.get("/c").timeout(1234).send().await.unwrap();
     let h = transport.take_headers();
@@ -2797,6 +2817,9 @@ fn round2_perf_fast_paths_preserve_edge_cases() {
   let mut h3 = HttpHeaders::new();
   p3.apply_to(&mut h3);
   assert_eq!(h3.get("x-b"), Some("3"));
-  let json = serde_json::to_string(&p3).unwrap();
-  assert_eq!(serde_json::from_str::<HeaderPatch>(&json).unwrap(), p3);
+  #[cfg(feature = "json")]
+  {
+    let json = serde_json::to_string(&p3).unwrap();
+    assert_eq!(serde_json::from_str::<HeaderPatch>(&json).unwrap(), p3);
+  }
 }

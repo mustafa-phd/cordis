@@ -1,6 +1,6 @@
 [package]
 name = "cordis-integrity"
-description = "BLAKE3 hashing, post-quantum ML-DSA-65 signing, revocation-aware TrustStore, bounded postcard codec, and tamper-evident audit ledger for Cordis"
+description = "BLAKE3 hashing, post-quantum ML-DSA-65 signing & ML-KEM-768 key encapsulation, revocation-aware TrustStore, bounded postcard codec, and tamper-evident audit ledger for Cordis"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,26 +11,28 @@ repository.workspace = true
 default = ["std", "hash"]
 std = []
 hash = ["dep:blake3"]
-safe-open = ["std", "dep:cap-std", "dep:libc"]
-pqc = ["std", "hash", "safe-open", "dep:fips204", "dep:zeroize"]
+pqc = ["std", "hash", "dep:fips203", "dep:fips204", "dep:zeroize"]
 ledger = ["std", "hash"]
 
 [dependencies]
 blake3 = { workspace = true, optional = true }
+fips203 = { workspace = true, optional = true }
 fips204 = { workspace = true, optional = true }
 postcard = { workspace = true }
 serde = { workspace = true }
 zeroize = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-cap-std = { workspace = true, optional = true }
+fips203 = { workspace = true, features = ["default-rng"], optional = true }
 fips204 = { workspace = true, features = ["default-rng"], optional = true }
-
-[target.'cfg(all(not(target_arch = "wasm32"), unix))'.dependencies]
-libc = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+
+[[bench]]
+name = "mldsa65_verify"
+harness = false
+required-features = ["pqc"]
 
 [lints]
 workspace = true

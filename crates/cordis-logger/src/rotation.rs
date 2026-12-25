@@ -59,10 +59,11 @@ mod file {
   use std::path::{Path, PathBuf};
   use std::sync::Arc;
 
-  use cordis_integrity::safe_open::{CapDir, create_dir_all_nofollow, has_trailing_separator, open_regular_file_in_dir};
+  use cordis_fs::local::safe_open::{CapDir, create_dir_all_nofollow_temp as create_dir_all_nofollow, has_trailing_separator, open_regular_file_in_dir};
+  use cordis_integrity::ascii::DEC_DIGITS_LUT;
 
   use super::RotationPolicy;
-  use crate::format::{DEC_DIGITS_LUT, FormatOptions};
+  use crate::format::FormatOptions;
   use crate::message::Message;
   use crate::sink::{ErrorSlot, ExporterConfig, LazyWorker, impl_sink_exporter};
 

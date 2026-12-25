@@ -1,9 +1,11 @@
-//! Post-quantum signing (FIPS 204 ML-DSA-65) and revocation-aware [`TrustStore`].
+//! Post-quantum signing (FIPS 204 ML-DSA-65), key encapsulation (FIPS 203 ML-KEM-768),
+//! and revocation-aware [`TrustStore`].
 
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::Arc;
 
+use fips203::ml_kem_768;
+use fips203::traits::{Decaps as KemDecaps, Encaps as KemEncaps, KeyGen as KemKeyGen, SerDes as KemSerDes};
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
 use serde::de::{self, SeqAccess, Visitor};
@@ -13,7 +15,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub use crate::envelope::SignedEnvelope;
 use crate::error::{IntegrityError, MAX_ML_DSA_65_CONTEXT_LEN, to_arr};
-use crate::hash::{Blake3Hash, Blake3Hasher, blake3_hash};
+use crate::hash::{Blake3Hash, blake3_hash, constant_time_eq_32};
 pub use crate::trust_store::{KeyRoles, SignedTrustStoreUpdate, TRUST_STORE_UPDATE_VERSION, TrustStore, TrustStoreUpdate};
 
 pub const ML_DSA_65_PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
@@ -21,6 +23,15 @@ pub const ML_DSA_65_SECRET_KEY_LEN: usize = ml_dsa_65::SK_LEN;
 pub const ML_DSA_65_SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
 pub const ML_DSA_65_SEED_LEN: usize = 32;
 pub const ML_DSA_65_MAX_CONTEXT_LEN: usize = MAX_ML_DSA_65_CONTEXT_LEN;
+
+pub const ML_KEM_768_PUBLIC_KEY_LEN: usize = ml_kem_768::EK_LEN;
+pub const ML_KEM_768_SECRET_KEY_LEN: usize = ml_kem_768::DK_LEN;
+pub const ML_KEM_768_CIPHERTEXT_LEN: usize = ml_kem_768::CT_LEN;
+pub const ML_KEM_768_SHARED_SECRET_LEN: usize = fips203::SSK_LEN;
+pub const ML_KEM_768_SEED_LEN: usize = 32;
+pub const ML_KEM_768_SESSION_KEY_LEN: usize = 32;
+const ML_KEM_768_SESSION_KEY_CONTEXT: &str = "cordis-integrity 2026-12 ML-KEM-768 session key";
+const ML_KEM_768_DK_PKE_LEN: usize = 384 * 3;
 
 pub(crate) fn current_unix_secs(at_method: &'static str) -> Result<u64, IntegrityError> {
   #[cfg(not(target_arch = "wasm32"))]
@@ -90,137 +101,14 @@ macro_rules! impl_pqc_serde {
   };
 }
 
-const VERIFY_CACHE_SETS: usize = 128;
-const VERIFY_CACHE_WAYS: usize = 4;
-const VERIFY_CACHE_DOMAIN: &[u8] = b"cordis:integrity:mldsa65-verify-cache:v1\0";
-
-struct VerifyCacheSlot {
-  seq: AtomicU64,
-  words: [AtomicU64; 4],
-}
-
-impl VerifyCacheSlot {
-  fn new() -> Self {
-    Self { seq: AtomicU64::new(0), words: std::array::from_fn(|_| AtomicU64::new(0)) }
-  }
-  #[inline]
-  fn matches(&self, target: &[u64; 4]) -> bool {
-    let s1 = self.seq.load(Ordering::Acquire);
-    if s1 == 0 || (s1 & 1) != 0 {
-      return false;
-    }
-    let w0 = self.words[0].load(Ordering::Relaxed);
-    let w1 = self.words[1].load(Ordering::Relaxed);
-    let w2 = self.words[2].load(Ordering::Relaxed);
-    let w3 = self.words[3].load(Ordering::Relaxed);
-    core::sync::atomic::fence(Ordering::Acquire);
-    let s2 = self.seq.load(Ordering::Relaxed);
-    s1 == s2 && ((w0 ^ target[0]) | (w1 ^ target[1]) | (w2 ^ target[2]) | (w3 ^ target[3])) == 0
-  }
-  fn write(&self, target: &[u64; 4]) {
-    let s = self.seq.load(Ordering::Relaxed);
-    self.seq.store(s.wrapping_add(1), Ordering::Relaxed);
-    core::sync::atomic::fence(Ordering::Release);
-    for (slot, &w) in self.words.iter().zip(target.iter()) {
-      slot.store(w, Ordering::Relaxed);
-    }
-    self.seq.store(s.wrapping_add(2), Ordering::Release);
-  }
-}
-
-struct VerifyCacheSet {
-  slots: [VerifyCacheSlot; VERIFY_CACHE_WAYS],
-  write_lock: Mutex<usize>,
-}
-
-impl VerifyCacheSet {
-  fn new() -> Self {
-    Self { slots: std::array::from_fn(|_| VerifyCacheSlot::new()), write_lock: Mutex::new(0) }
-  }
-  #[inline]
-  fn contains(&self, target: &[u64; 4]) -> bool {
-    self.slots.iter().any(|slot| slot.matches(target))
-  }
-  fn insert(&self, target: &[u64; 4]) {
-    if let Ok(mut cursor) = self.write_lock.lock() {
-      if self.contains(target) {
-        return;
-      }
-      let idx = *cursor;
-      self.slots[idx].write(target);
-      *cursor = (idx + 1) & (VERIFY_CACHE_WAYS - 1);
-    }
-  }
-}
-
-static VERIFY_CACHE: LazyLock<[VerifyCacheSet; VERIFY_CACHE_SETS]> = LazyLock::new(|| std::array::from_fn(|_| VerifyCacheSet::new()));
-
-#[inline]
-fn verify_input_key(key_id: &Blake3Hash, msg: &[u8], ctx: &[u8]) -> Blake3Hash {
-  const D_LEN: usize = VERIFY_CACHE_DOMAIN.len();
-  const TINY_MAX: usize = 192;
-  const FAST_MAX: usize = 384;
-
-  #[inline]
-  fn hash_with_buf<const N: usize>(key_id: &Blake3Hash, msg: &[u8], ctx: &[u8], total: usize) -> Blake3Hash {
-    let mut buf = [0u8; N];
-    buf[..D_LEN].copy_from_slice(VERIFY_CACHE_DOMAIN);
-    let mut off = D_LEN;
-    buf[off..off + 32].copy_from_slice(key_id.as_bytes());
-    off += 32;
-    buf[off..off + 8].copy_from_slice(&(ctx.len() as u64).to_le_bytes());
-    off += 8;
-    buf[off..off + ctx.len()].copy_from_slice(ctx);
-    off += ctx.len();
-    buf[off..off + 8].copy_from_slice(&(msg.len() as u64).to_le_bytes());
-    off += 8;
-    buf[off..off + msg.len()].copy_from_slice(msg);
-    blake3_hash(&buf[..total])
-  }
-
-  let total = D_LEN + 32 + 8 + ctx.len() + 8 + msg.len();
-  if total <= TINY_MAX {
-    return hash_with_buf::<TINY_MAX>(key_id, msg, ctx, total);
-  }
-  if total <= FAST_MAX {
-    return hash_with_buf::<FAST_MAX>(key_id, msg, ctx, total);
-  }
-  let mut h = Blake3Hasher::new();
-  h.update(VERIFY_CACHE_DOMAIN).update(key_id.as_bytes()).update_len_prefixed(ctx).update_len_prefixed(msg);
-  h.finalize()
-}
-
-#[inline]
-fn verify_cache_key(input_key: &Blake3Hash, sig: &[u8; ML_DSA_65_SIGNATURE_LEN]) -> Blake3Hash {
-  let mut h = Blake3Hasher::new();
-  h.update(sig).update(input_key.as_bytes());
-  h.finalize()
-}
-
-#[inline]
-fn hash_to_u64x4(key: &Blake3Hash) -> [u64; 4] {
-  let b = key.as_bytes();
-  [
-    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
-    u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
-    u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
-    u64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]),
-  ]
-}
-
-struct MlDsa65SignatureInner {
-  bytes: [u8; ML_DSA_65_SIGNATURE_LEN],
-  verified_input: OnceLock<Blake3Hash>,
-}
-
 #[derive(Clone)]
 pub struct MlDsa65Signature {
-  inner: Arc<MlDsa65SignatureInner>,
+  bytes: Arc<[u8; ML_DSA_65_SIGNATURE_LEN]>,
 }
 
 impl PartialEq for MlDsa65Signature {
   fn eq(&self, other: &Self) -> bool {
-    Arc::ptr_eq(&self.inner, &other.inner) || self.inner.bytes == other.inner.bytes
+    Arc::ptr_eq(&self.bytes, &other.bytes) || self.bytes == other.bytes
   }
 }
 
@@ -228,16 +116,16 @@ impl Eq for MlDsa65Signature {}
 
 impl MlDsa65Signature {
   pub fn from_bytes(b: [u8; ML_DSA_65_SIGNATURE_LEN]) -> Self {
-    Self { inner: Arc::new(MlDsa65SignatureInner { bytes: b, verified_input: OnceLock::new() }) }
+    Self { bytes: Arc::new(b) }
   }
   pub fn try_from_slice(s: &[u8]) -> Result<Self, IntegrityError> {
     to_arr(s, "ML-DSA-65 signature").map(Self::from_bytes)
   }
   pub fn as_bytes(&self) -> &[u8; ML_DSA_65_SIGNATURE_LEN] {
-    &self.inner.bytes
+    &self.bytes
   }
   pub fn as_slice(&self) -> &[u8] {
-    self.inner.bytes.as_slice()
+    self.bytes.as_slice()
   }
 }
 impl fmt::Debug for MlDsa65Signature {
@@ -285,25 +173,7 @@ impl MlDsa65PublicKey {
     if ctx.len() > ML_DSA_65_MAX_CONTEXT_LEN {
       return false;
     }
-    let input_key = verify_input_key(&self.inner.key_id, msg, ctx);
-    if let Some(verified) = sig.inner.verified_input.get()
-      && *verified == input_key
-    {
-      return true;
-    }
-    let cache_key = verify_cache_key(&input_key, sig.as_bytes());
-    let words = hash_to_u64x4(&cache_key);
-    let set = &VERIFY_CACHE[(words[0] as usize) & (VERIFY_CACHE_SETS - 1)];
-    if set.contains(&words) {
-      let _ = sig.inner.verified_input.set(input_key);
-      return true;
-    }
-    let valid = self.inner.key.verify(msg, sig.as_bytes(), ctx);
-    if valid {
-      let _ = sig.inner.verified_input.set(input_key);
-      set.insert(&words);
-    }
-    valid
+    self.inner.key.verify(msg, sig.as_bytes(), ctx)
   }
   pub fn verify_strict(&self, msg: &[u8], sig: &MlDsa65Signature, ctx: &[u8]) -> Result<(), IntegrityError> {
     check_pqc_ctx(ctx)?;
@@ -430,4 +300,221 @@ pub fn sign_digest(sk: &MlDsa65SecretKey, digest: &Blake3Hash, ctx: &[u8], deter
   }
   let _ = deterministic;
   sk.sign_deterministic(digest.as_bytes(), ctx)
+}
+
+/// Domain-separated 32-byte BLAKE3 session key derived from an ML-KEM-768 shared secret.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct MlKem768SessionKey([u8; ML_KEM_768_SESSION_KEY_LEN]);
+
+impl MlKem768SessionKey {
+  fn derive_from_shared(shared: fips203::SharedSecretKey) -> Self {
+    let raw = Zeroizing::new(shared.into_bytes());
+    Self(blake3::derive_key(ML_KEM_768_SESSION_KEY_CONTEXT, &raw[..]))
+  }
+  pub fn as_bytes(&self) -> &[u8; ML_KEM_768_SESSION_KEY_LEN] {
+    &self.0
+  }
+  /// Computes a keyed BLAKE3 authentication tag for `message` under this session key.
+  pub fn tag(&self, message: &[u8]) -> Blake3Hash {
+    Blake3Hash::from_bytes(*blake3::keyed_hash(&self.0, message).as_bytes())
+  }
+  /// Verifies a keyed BLAKE3 authentication tag in constant time.
+  #[must_use]
+  pub fn verify_tag(&self, message: &[u8], tag: &Blake3Hash) -> bool {
+    constant_time_eq_32(self.tag(message).as_bytes(), tag.as_bytes())
+  }
+}
+impl PartialEq for MlKem768SessionKey {
+  fn eq(&self, other: &Self) -> bool {
+    constant_time_eq_32(&self.0, &other.0)
+  }
+}
+impl Eq for MlKem768SessionKey {}
+impl fmt::Debug for MlKem768SessionKey {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("MlKem768SessionKey").field("bytes", &"[REDACTED]").finish()
+  }
+}
+
+#[derive(Clone)]
+pub struct MlKem768Ciphertext {
+  bytes: Arc<[u8; ML_KEM_768_CIPHERTEXT_LEN]>,
+}
+
+impl MlKem768Ciphertext {
+  pub fn from_bytes(bytes: [u8; ML_KEM_768_CIPHERTEXT_LEN]) -> Self {
+    Self { bytes: Arc::new(bytes) }
+  }
+  pub fn try_from_slice(s: &[u8]) -> Result<Self, IntegrityError> {
+    to_arr(s, "ML-KEM-768 ciphertext").map(Self::from_bytes)
+  }
+  pub fn as_bytes(&self) -> &[u8; ML_KEM_768_CIPHERTEXT_LEN] {
+    &self.bytes
+  }
+  pub fn as_slice(&self) -> &[u8] {
+    self.bytes.as_slice()
+  }
+}
+impl PartialEq for MlKem768Ciphertext {
+  fn eq(&self, other: &Self) -> bool {
+    Arc::ptr_eq(&self.bytes, &other.bytes) || self.bytes == other.bytes
+  }
+}
+impl Eq for MlKem768Ciphertext {}
+impl fmt::Debug for MlKem768Ciphertext {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("MlKem768Ciphertext").field("len", &ML_KEM_768_CIPHERTEXT_LEN).field("digest", &blake3_hash(self.as_slice())).finish()
+  }
+}
+impl_pqc_serde!(MlKem768Ciphertext, ML_KEM_768_CIPHERTEXT_LEN, "ML-KEM-768 ciphertext", as_slice);
+
+struct MlKem768PublicKeyInner {
+  key: ml_kem_768::EncapsKey,
+  bytes: [u8; ML_KEM_768_PUBLIC_KEY_LEN],
+  key_id: Blake3Hash,
+}
+
+#[derive(Clone)]
+pub struct MlKem768PublicKey {
+  inner: Arc<MlKem768PublicKeyInner>,
+}
+
+impl MlKem768PublicKey {
+  fn from_parts(key: ml_kem_768::EncapsKey, bytes: [u8; ML_KEM_768_PUBLIC_KEY_LEN]) -> Self {
+    Self { inner: Arc::new(MlKem768PublicKeyInner { key_id: blake3_hash(&bytes), key, bytes }) }
+  }
+  fn from_parsed(key: ml_kem_768::EncapsKey) -> Self {
+    let bytes = key.clone().into_bytes();
+    Self::from_parts(key, bytes)
+  }
+  pub fn try_from_slice(s: &[u8]) -> Result<Self, IntegrityError> {
+    let bytes = to_arr::<ML_KEM_768_PUBLIC_KEY_LEN>(s, "ML-KEM-768 public key")?;
+    Ok(Self::from_parts(ml_kem_768::EncapsKey::try_from_bytes(bytes).map_err(|e| IntegrityError::InvalidKey(e.to_string()))?, bytes))
+  }
+  pub fn as_bytes(&self) -> &[u8; ML_KEM_768_PUBLIC_KEY_LEN] {
+    &self.inner.bytes
+  }
+  pub fn to_bytes(&self) -> [u8; ML_KEM_768_PUBLIC_KEY_LEN] {
+    self.inner.bytes
+  }
+  pub fn key_id(&self) -> Blake3Hash {
+    self.inner.key_id
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn encapsulate(&self) -> Result<(MlKem768Ciphertext, MlKem768SessionKey), IntegrityError> {
+    let (ssk, ct) = self.inner.key.try_encaps().map_err(|e| IntegrityError::SigningFailed(e.to_string()))?;
+    Ok((MlKem768Ciphertext::from_bytes(ct.into_bytes()), MlKem768SessionKey::derive_from_shared(ssk)))
+  }
+  pub fn encapsulate_from_seed(&self, seed: &[u8; ML_KEM_768_SEED_LEN]) -> (MlKem768Ciphertext, MlKem768SessionKey) {
+    let (ssk, ct) = self.inner.key.encaps_from_seed(seed);
+    (MlKem768Ciphertext::from_bytes(ct.into_bytes()), MlKem768SessionKey::derive_from_shared(ssk))
+  }
+}
+impl PartialEq for MlKem768PublicKey {
+  fn eq(&self, other: &Self) -> bool {
+    Arc::ptr_eq(&self.inner, &other.inner) || (self.inner.key_id == other.inner.key_id && self.inner.bytes == other.inner.bytes)
+  }
+}
+impl Eq for MlKem768PublicKey {}
+impl fmt::Debug for MlKem768PublicKey {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("MlKem768PublicKey").field("key_id", &self.key_id()).finish()
+  }
+}
+impl_pqc_serde!(MlKem768PublicKey, ML_KEM_768_PUBLIC_KEY_LEN, "ML-KEM-768 public key", as_bytes);
+
+#[derive(Clone)]
+pub struct MlKem768SecretKey {
+  inner: Option<Box<ml_kem_768::DecapsKey>>,
+  public: MlKem768PublicKey,
+}
+
+impl Zeroize for MlKem768SecretKey {
+  fn zeroize(&mut self) {
+    if let Some(mut dk) = self.inner.take() {
+      (*dk).zeroize();
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+  }
+}
+impl ZeroizeOnDrop for MlKem768SecretKey {}
+impl Drop for MlKem768SecretKey {
+  fn drop(&mut self) {
+    self.zeroize();
+  }
+}
+impl fmt::Debug for MlKem768SecretKey {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("MlKem768SecretKey").field("bytes", &"[REDACTED]").finish()
+  }
+}
+impl MlKem768SecretKey {
+  fn inner(&self) -> Result<&ml_kem_768::DecapsKey, IntegrityError> {
+    self.inner.as_deref().ok_or_else(|| IntegrityError::InvalidKey("ML-KEM-768 secret key has been zeroized".into()))
+  }
+  pub fn try_from_slice(s: &[u8]) -> Result<Self, IntegrityError> {
+    if s.len() != ML_KEM_768_SECRET_KEY_LEN {
+      return Err(IntegrityError::InvalidLength { kind: "ML-KEM-768 secret key", expected: ML_KEM_768_SECRET_KEY_LEN, actual: s.len() });
+    }
+    let mut raw = Zeroizing::new([0u8; ML_KEM_768_SECRET_KEY_LEN]);
+    raw.copy_from_slice(s);
+    let res = ml_kem_768::DecapsKey::try_from_bytes(*raw);
+    let ek_slice = &s[ML_KEM_768_DK_PKE_LEN..ML_KEM_768_DK_PKE_LEN + ML_KEM_768_PUBLIC_KEY_LEN];
+    raw.zeroize();
+    let inner = res.map_err(|e| IntegrityError::InvalidKey(e.to_string()))?;
+    let public = MlKem768PublicKey::try_from_slice(ek_slice)?;
+    Ok(Self { inner: Some(Box::new(inner)), public })
+  }
+  pub fn try_to_bytes(&self) -> Result<Zeroizing<[u8; ML_KEM_768_SECRET_KEY_LEN]>, IntegrityError> {
+    let mut raw = self.inner()?.clone().into_bytes();
+    let mut out = Zeroizing::new([0u8; ML_KEM_768_SECRET_KEY_LEN]);
+    out.copy_from_slice(&raw);
+    raw.zeroize();
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    Ok(out)
+  }
+  pub fn key_id(&self) -> Blake3Hash {
+    self.public.key_id()
+  }
+  pub fn public_key_ref(&self) -> &MlKem768PublicKey {
+    &self.public
+  }
+  pub fn public_key(&self) -> MlKem768PublicKey {
+    self.public.clone()
+  }
+  pub fn decapsulate(&self, ct: &MlKem768Ciphertext) -> Result<MlKem768SessionKey, IntegrityError> {
+    let parsed = ml_kem_768::CipherText::try_from_bytes(*ct.as_bytes()).map_err(|e| IntegrityError::InvalidKey(e.to_string()))?;
+    let ssk = self.inner()?.try_decaps(&parsed).map_err(|e| IntegrityError::InvalidKey(e.to_string()))?;
+    Ok(MlKem768SessionKey::derive_from_shared(ssk))
+  }
+}
+
+#[derive(Clone, Debug)]
+pub struct MlKem768Keypair {
+  public: MlKem768PublicKey,
+  secret: MlKem768SecretKey,
+}
+
+impl MlKem768Keypair {
+  fn from_raw(ek: ml_kem_768::EncapsKey, dk: ml_kem_768::DecapsKey) -> Self {
+    let public = MlKem768PublicKey::from_parsed(ek);
+    Self { secret: MlKem768SecretKey { inner: Some(Box::new(dk)), public: public.clone() }, public }
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn generate() -> Result<Self, IntegrityError> {
+    ml_kem_768::KG::try_keygen().map(|(ek, dk)| Self::from_raw(ek, dk)).map_err(|e| IntegrityError::SigningFailed(e.to_string()))
+  }
+  pub fn from_seed(d: &[u8; ML_KEM_768_SEED_LEN], z: &[u8; ML_KEM_768_SEED_LEN]) -> Self {
+    let (ek, dk) = ml_kem_768::KG::keygen_from_seed(*d, *z);
+    Self::from_raw(ek, dk)
+  }
+  pub fn public_key(&self) -> &MlKem768PublicKey {
+    &self.public
+  }
+  pub fn secret_key(&self) -> &MlKem768SecretKey {
+    &self.secret
+  }
+  pub fn decapsulate(&self, ct: &MlKem768Ciphertext) -> Result<MlKem768SessionKey, IntegrityError> {
+    self.secret.decapsulate(ct)
+  }
 }

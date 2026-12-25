@@ -2,7 +2,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_with_limits};
-use crate::error::{DecodeGuard, IntegrityError, check_version, map_decode_err, ser_err, version_err};
+use crate::error::{IntegrityError, check_version, map_decode_err, ser_err, version_err};
 use crate::hash::Blake3Hash;
 use crate::pqc::{MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, current_unix_secs, sign_digest};
 use crate::trust_store::{KeyRoles, TrustStore};
@@ -91,7 +91,6 @@ impl<B: DeserializeOwned> SignedEnvelope<B> {
     {
       return Err(version_err(actual, expected_version, label));
     }
-    let guard = DecodeGuard::enter();
-    decode_postcard_with_limits::<Self>(bytes, max_bytes, DEFAULT_MAX_POSTCARD_DEPTH).map_err(|e| guard.take_err().unwrap_or_else(|| map_decode_err(e, "postcard bytes", label)))
+    decode_postcard_with_limits::<Self>(bytes, max_bytes, DEFAULT_MAX_POSTCARD_DEPTH).map_err(|e| map_decode_err(e, "postcard bytes", label))
   }
 }

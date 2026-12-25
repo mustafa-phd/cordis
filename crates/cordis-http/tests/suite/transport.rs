@@ -46,7 +46,7 @@ use rustls::pki_types::CertificateDer;
 use rustls::server::WebPkiClientVerifier;
 #[cfg(feature = "tls")]
 use rustls::{NamedGroup, ProtocolVersion, RootCertStore, ServerConfig};
-#[cfg(feature = "compression")]
+#[cfg(all(feature = "compression", feature = "json"))]
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, oneshot};
@@ -139,8 +139,11 @@ http_test!(inline_buffered_fast_path_handles_empty_small_boundary_timeout_abort_
     let resp = http.request(path, req().method(method)).await.unwrap();
     assert_eq!((resp.status, resp.bytes().await.unwrap().is_empty()), (expected_status, true));
   }
-  let rjson: serde_json::Value = http.request("/small-json", req()).await.unwrap().json().await.unwrap();
-  assert_eq!((&rjson["ok"], &rjson["n"]), (&serde_json::json!(true), &serde_json::json!(42)));
+  #[cfg(feature = "json")]
+  {
+    let rjson: serde_json::Value = http.request("/small-json", req()).await.unwrap().json().await.unwrap();
+    assert_eq!((&rjson["ok"], &rjson["n"]), (&serde_json::json!(true), &serde_json::json!(42)));
+  }
   for (path, expected_len) in [("/exact-64k", 64 * 1024), ("/large-96k", 96 * 1024)] {
     assert_eq!(http.request(path, req()).await.unwrap().bytes().await.unwrap().len(), expected_len);
   }
@@ -564,12 +567,15 @@ http_test!(deterministic_config_decode_and_redirect_errors_perform_zero_retries,
     }
   }
   // 4: decode-level deterministic error (invalid JSON) performs zero retries
-  fetch_attempts.store(0, Ordering::SeqCst);
-  server_hits.store(0, Ordering::SeqCst);
-  let resp = http.get(server.url_for("/bad-json")).retry(retry_cfg.clone()).send().await.unwrap();
-  let err = resp.json::<serde_json::Value>().await.unwrap_err();
-  assert_eq!((err.code(), fetch_attempts.load(Ordering::SeqCst), server_hits.load(Ordering::SeqCst)), (Some(HttpErrorCode::DecodeError), 1, 1));
-  assert!(!err.to_string().is_empty());
+  #[cfg(feature = "json")]
+  {
+    fetch_attempts.store(0, Ordering::SeqCst);
+    server_hits.store(0, Ordering::SeqCst);
+    let resp = http.get(server.url_for("/bad-json")).retry(retry_cfg.clone()).send().await.unwrap();
+    let err = resp.json::<serde_json::Value>().await.unwrap_err();
+    assert_eq!((err.code(), fetch_attempts.load(Ordering::SeqCst), server_hits.load(Ordering::SeqCst)), (Some(HttpErrorCode::DecodeError), 1, 1));
+    assert!(!err.to_string().is_empty());
+  }
 });
 
 http_test!(credential_redaction_in_response_urls, {
@@ -1606,7 +1612,7 @@ fn sync_close_and_sync_drop_work_outside_tokio_runtime() {
   drop(unclosed);
 }
 
-#[cfg(feature = "compression")]
+#[cfg(all(feature = "compression", feature = "json"))]
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 struct Payload {
   codec: String,
@@ -1686,12 +1692,18 @@ http_test!(direct_transport_decompresses_gzip_deflate_br_and_stacked, {
   for (path, codec) in [("/gzip", "gzip"), ("/deflate-raw", "deflate-raw")] {
     let resp = http.request(&server.url_for(path), req()).await.unwrap();
     assert!(!resp.headers.contains("content-encoding") && (path != "/gzip" || !resp.headers.contains("content-length")));
+    #[cfg(feature = "json")]
     assert_eq!(resp.json::<Payload>().await.unwrap(), Payload { codec: codec.to_owned(), ok: true });
+    #[cfg(not(feature = "json"))]
+    assert_eq!(resp.text().await.unwrap(), format!(r#"{{"codec":"{codec}","ok":true}}"#));
   }
   let resp = http.request(&server.url_for("/x-gzip"), req()).await.unwrap();
   assert!(!resp.headers.contains("content-encoding") && resp.text().await.unwrap() == "hello x-gzip");
   let resp = http.request(&server.url_for("/deflate-zlib"), req()).await.unwrap();
+  #[cfg(feature = "json")]
   assert!(!resp.headers.contains("content-encoding") && resp.json_bytes().await.unwrap().as_ref() == br#"{"codec":"deflate-zlib","ok":true}"#);
+  #[cfg(not(feature = "json"))]
+  assert!(!resp.headers.contains("content-encoding") && resp.bytes().await.unwrap().as_ref() == br#"{"codec":"deflate-zlib","ok":true}"#);
   let resp = http.request(&server.url_for("/br"), req()).await.unwrap();
   assert!(!resp.headers.contains("content-encoding"));
   let mut collected = Vec::new();
@@ -1703,11 +1715,17 @@ http_test!(direct_transport_decompresses_gzip_deflate_br_and_stacked, {
   let resp = http.request(&server.url_for("/stacked"), req()).await.unwrap();
   assert!(!resp.headers.contains("content-encoding") && resp.bytes().await.unwrap().as_ref() == br#"{"codec":"gzip+br","ok":true}"#);
   let resp = http.request(&server.url_for("/zstd"), req()).await.unwrap();
+  #[cfg(feature = "json")]
   assert!(!resp.headers.contains("content-encoding") && resp.json::<Payload>().await.unwrap() == Payload { codec: "zstd".to_owned(), ok: true });
+  #[cfg(not(feature = "json"))]
+  assert!(!resp.headers.contains("content-encoding") && resp.bytes().await.unwrap().as_ref() == br#"{"codec":"zstd","ok":true}"#);
   let resp = http.request(&server.url_for("/zstd-multiframe"), req()).await.unwrap();
   assert!(!resp.headers.contains("content-encoding") && resp.text().await.unwrap() == "frame-one:frame-two");
   let resp = http.request(&server.url_for("/stacked-zstd"), req()).await.unwrap();
+  #[cfg(feature = "json")]
   assert!(!resp.headers.contains("content-encoding") && resp.json::<Payload>().await.unwrap() == Payload { codec: "gzip+zstd".to_owned(), ok: true });
+  #[cfg(not(feature = "json"))]
+  assert!(!resp.headers.contains("content-encoding") && resp.bytes().await.unwrap().as_ref() == br#"{"codec":"gzip+zstd","ok":true}"#);
   expect_err_code(http.request(&server.url_for("/too-deep"), req()).await, HttpErrorCode::DecodeError);
   // Repeated Content-Encoding header lines (RFC 9110 section 5.3).
   let resp = http.request(&server.url_for("/multi-stacked"), req()).await.unwrap();
@@ -4039,10 +4057,13 @@ http_test!(native_request_body_variants_retries_and_native_stream_uploads, {
   assert!(matches!(b_ct, RequestBody::NativeBytes { .. }));
   assert_eq!(b_ct.default_content_type(), Some("application/octet-stream"));
 
-  let b_json = RequestBody::json(&serde_json::json!({ "ok": true })).unwrap();
-  assert!(matches!(b_json, RequestBody::NativeBytes { .. }));
-  assert_eq!(b_json.default_content_type(), Some("application/json"));
-  assert!(b_json.is_replayable());
+  #[cfg(feature = "json")]
+  {
+    let b_json = RequestBody::json(&serde_json::json!({ "ok": true })).unwrap();
+    assert!(matches!(b_json, RequestBody::NativeBytes { .. }));
+    assert_eq!(b_json.default_content_type(), Some("application/json"));
+    assert!(b_json.is_replayable());
+  }
 
   let b_pc = RequestBody::postcard(&("cordis", 42u32)).unwrap();
   assert!(matches!(b_pc, RequestBody::NativeBytes { .. }));

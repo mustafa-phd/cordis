@@ -602,13 +602,13 @@ fn trust_store_dir_loading_and_wire_sdk_types() {
   for ignored in ["secret.key", "plugin.wasm.postcard", "plugin.manifest.postcard", "cordis.ledger.postcard", "misc.postcard"] {
     std::fs::write(dir.join(ignored), b"ignored").unwrap();
   }
-  let loaded = TrustStore::load_from_path(dir).unwrap();
+  let loaded = cordis_package_wasm::load_trust_store_from_path(dir).unwrap();
   assert_eq!(loaded.len(), 3);
   assert!(loaded.contains(&kp1.public_key().key_id()) && loaded.contains(&kp2.public_key().key_id()) && loaded.contains(&kp3.public_key().key_id()));
   let custom = dir.join("custom.key");
   std::fs::write(&custom, kp2.public_key().to_bytes()).unwrap();
-  assert_eq!(TrustStore::load_from_path(&custom).unwrap().len(), 1);
-  assert_eq!(TrustStore::load_from_path(&dir.join("release.trust.postcard")).unwrap().len(), 1);
+  assert_eq!(cordis_package_wasm::load_trust_store_from_path(&custom).unwrap().len(), 1);
+  assert_eq!(cordis_package_wasm::load_trust_store_from_path(&dir.join("release.trust.postcard")).unwrap().len(), 1);
 
   // Empty config, deny-by-default WASI defaults, HTTP u32 wire framing, LogLevel discriminants & LogEntry builders
   let cfg = WasmPluginConfig::empty();

@@ -3,10 +3,12 @@ use crate::{BoxByteStream, Headers, Res, ServerError, http};
 use crate::{BoxNativeByteStream, NativeBytes};
 use bytes::Bytes;
 use cordis_core::lock::lock;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
 use cordis_http::NativeBytesWriter;
 use futures_util::StreamExt;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::Serialize;
+#[cfg(feature = "json")]
+use serde::de::DeserializeOwned;
 use std::{
   borrow::Cow,
   sync::{Arc, Mutex},
@@ -32,6 +34,7 @@ macro_rules! static_ct {
 
 const CT_TEXT_PLAIN: StaticCt = static_ct!("text/plain; charset=utf-8");
 const CT_TEXT_HTML: StaticCt = static_ct!("text/html; charset=utf-8");
+#[cfg(feature = "json")]
 const CT_JSON: StaticCt = static_ct!("application/json");
 const CT_POSTCARD: StaticCt = static_ct!(crate::protocol::POSTCARD_CONTENT_TYPE);
 
@@ -73,6 +76,7 @@ impl FinalizedBody {
   }
   impl_async_delegators! {
     pub fn into_text(self) -> Res<String> => String::from_utf8(self.into_bytes().await?.to_vec()).map_err(|e| ServerError::internal(format!("invalid UTF-8 response body: {e}")));
+    #[cfg(feature = "json")]
     pub fn into_json[T: DeserializeOwned](self) -> Res<T> => serde_json::from_slice(&self.into_bytes().await?).map_err(|e| ServerError::internal(format!("invalid JSON response body: {e}")));
   }
 }
@@ -92,6 +96,7 @@ impl HttpResponseData {
       set_static_ct(&mut r.headers, CT_TEXT_PLAIN, true);
       r
     };
+    #[cfg(feature = "json")]
     pub fn json[T: Serialize + ?Sized](status: u16, value: &T) -> Res<Self> => {
       let mut r = Self::new(status, serde_json::to_vec(value).map_err(|e| ServerError::internal(e.to_string()))?);
       set_static_ct(&mut r.headers, CT_JSON, true);
@@ -106,6 +111,7 @@ impl HttpResponseData {
   impl_async_delegators! {
     pub fn bytes(self) -> Res<Bytes> => self.body.into_bytes().await;
     pub fn into_text(self) -> Res<String> => self.body.into_text().await;
+    #[cfg(feature = "json")]
     pub fn into_json[T: DeserializeOwned](self) -> Res<T> => self.body.into_json().await;
   }
 }
@@ -209,6 +215,7 @@ impl Response {
     pub fn native_stream(&self, s: BoxNativeByteStream) -> &Self => { lock(&self.inner).set_native(Some(NativeBody::Stream(s))); self };
     pub fn text(&self, text: impl Into<String>) -> &Self => self.finish_with_ct(CT_TEXT_PLAIN, false, text.into().into_bytes());
     pub fn html(&self, html: impl Into<String>) -> &Self => self.finish_with_ct(CT_TEXT_HTML, false, html.into().into_bytes());
+    #[cfg(feature = "json")]
     pub fn json[T: Serialize](&self, v: &T) -> Res<&Self> => {
       #[cfg(not(target_arch = "wasm32"))]
       {
@@ -366,6 +373,7 @@ pub trait IntoResponse: Sized {
 }
 
 /// JSON response wrapper (`Content-Type: application/json`).
+#[cfg(feature = "json")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Json<T>(pub T);
 
@@ -435,7 +443,7 @@ impl_into_resp! {
     Ok(())
   };
   impl[] HttpResponseData => |self, r| { r.apply_data(self); Ok(()) };
-  impl[T: Serialize] Json<T> => |self, r| { r.json(&self.0)?; Ok(()) };
+  #[cfg(feature = "json")] impl[T: Serialize] Json<T> => |self, r| { r.json(&self.0)?; Ok(()) };
   impl[T: Serialize] Postcard<T> => |self, r| { r.postcard(&self.0)?; Ok(()) };
   impl[T: Into<String>] Html<T> => |self, r| { r.html(self.0); Ok(()) };
   impl[T: Into<String>] Text<T> => |self, r| { r.text(self.0); Ok(()) };

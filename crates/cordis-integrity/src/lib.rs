@@ -25,6 +25,7 @@ macro_rules! impl_display_error {
   };
 }
 
+pub mod ascii;
 #[cfg(all(feature = "ledger", feature = "pqc"))]
 mod checkpoint;
 pub mod codec;
@@ -40,8 +41,6 @@ pub mod http;
 pub mod ledger;
 #[cfg(feature = "pqc")]
 pub mod pqc;
-#[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
-pub mod safe_open;
 #[cfg(feature = "pqc")]
 mod trust_store;
 pub mod wire;
