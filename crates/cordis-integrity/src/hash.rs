@@ -34,7 +34,7 @@ impl Blake3Hash {
     to_arr(s, "BLAKE3 hash").map(Self)
   }
   pub fn to_hex(&self) -> String {
-    String::from(blake3::Hash::from(self.0).to_hex().as_str())
+    crate::codec::encode_hex_lower(&self.0)
   }
   pub fn from_hex(h: &str) -> Result<Self, IntegrityError> {
     crate::codec::decode_hex_array::<BLAKE3_HASH_LEN>(h).map(Self).map_err(|e| IntegrityError::InvalidHex(e.to_string()))
@@ -99,7 +99,7 @@ impl Blake3Hasher {
   }
   #[inline]
   pub fn update_postcard<T: serde::Serialize + ?Sized>(&mut self, value: &T) -> Result<(), postcard::Error> {
-    postcard::serialize_with_flavor(value, Blake3HashFlavor(self))
+    postcard::serialize_with_flavor(value, BufferedBlake3Flavor::new(self))
   }
   #[inline]
   pub fn finalize(&self) -> Blake3Hash {
@@ -132,6 +132,62 @@ impl postcard::ser_flavors::Flavor for Blake3HashFlavor<'_> {
   }
   #[inline]
   fn finalize(self) -> postcard::Result<Self::Output> {
+    Ok(())
+  }
+}
+
+struct BufferedBlake3Flavor<'a> {
+  hasher: &'a mut Blake3Hasher,
+  buf: [u8; 64],
+  len: usize,
+}
+
+impl<'a> BufferedBlake3Flavor<'a> {
+  #[inline]
+  fn new(hasher: &'a mut Blake3Hasher) -> Self {
+    Self { hasher, buf: [0u8; 64], len: 0 }
+  }
+  #[inline]
+  fn flush(&mut self) {
+    if self.len > 0 {
+      self.hasher.inner.update(&self.buf[..self.len]);
+      self.len = 0;
+    }
+  }
+}
+
+impl postcard::ser_flavors::Flavor for BufferedBlake3Flavor<'_> {
+  type Output = ();
+  #[inline]
+  fn try_push(&mut self, data: u8) -> postcard::Result<()> {
+    if self.len == self.buf.len() {
+      self.hasher.inner.update(&self.buf);
+      self.len = 0;
+    }
+    self.buf[self.len] = data;
+    self.len += 1;
+    Ok(())
+  }
+  #[inline]
+  fn try_extend(&mut self, data: &[u8]) -> postcard::Result<()> {
+    let rem = self.buf.len() - self.len;
+    if data.len() <= rem {
+      self.buf[self.len..self.len + data.len()].copy_from_slice(data);
+      self.len += data.len();
+    } else {
+      self.flush();
+      if data.len() < self.buf.len() {
+        self.buf[..data.len()].copy_from_slice(data);
+        self.len = data.len();
+      } else {
+        self.hasher.inner.update(data);
+      }
+    }
+    Ok(())
+  }
+  #[inline]
+  fn finalize(mut self) -> postcard::Result<Self::Output> {
+    self.flush();
     Ok(())
   }
 }

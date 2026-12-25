@@ -1,11 +1,49 @@
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::fmt;
+use std::hash::{BuildHasher, Hasher};
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 
 use serde::de;
+use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
 
-use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, decode_postcard, encode_postcard};
+use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, decode_postcard};
+
+#[derive(Default)]
+struct Blake3IdentityHasher(u64);
+
+impl Hasher for Blake3IdentityHasher {
+  #[inline]
+  fn write(&mut self, bytes: &[u8]) {
+    if bytes.len() >= 8 {
+      self.0 = u64::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]);
+    } else {
+      let mut h = self.0;
+      for &b in bytes {
+        h = h.rotate_left(8) ^ u64::from(b);
+      }
+      self.0 = h;
+    }
+  }
+  #[inline]
+  fn finish(&self) -> u64 {
+    self.0
+  }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Blake3IdentityBuildHasher;
+
+impl BuildHasher for Blake3IdentityBuildHasher {
+  type Hasher = Blake3IdentityHasher;
+  #[inline]
+  fn build_hasher(&self) -> Self::Hasher {
+    Blake3IdentityHasher(0)
+  }
+}
+
+type Blake3Map<V> = HashMap<Blake3Hash, V, Blake3IdentityBuildHasher>;
+type Blake3Set = HashSet<Blake3Hash, Blake3IdentityBuildHasher>;
 use crate::envelope::SignedEnvelope;
 use crate::error::{DecodeGuard, IntegrityError, check_version, de_bounded_seq, ser_err};
 use crate::hash::{Blake3Hash, Blake3Hasher};
@@ -128,7 +166,7 @@ fn validate_roles(id: &Blake3Hash, roles: KeyRoles) -> Result<(), IntegrityError
   Ok(())
 }
 
-fn upsert_entry(keys: &mut HashMap<Blake3Hash, TrustStoreEntry>, id: Blake3Hash, entry: TrustStoreEntry, max_keys: Option<usize>) -> Result<(), IntegrityError> {
+fn upsert_entry(keys: &mut Blake3Map<TrustStoreEntry>, id: Blake3Hash, entry: TrustStoreEntry, max_keys: Option<usize>) -> Result<(), IntegrityError> {
   validate_roles(&id, entry.roles)?;
   let cur_len = keys.len();
   match keys.entry(id) {
@@ -154,7 +192,7 @@ fn upsert_entry(keys: &mut HashMap<Blake3Hash, TrustStoreEntry>, id: Blake3Hash,
   Ok(())
 }
 
-fn check_revoked_cap(existing: &HashSet<Blake3Hash>, incoming: &HashSet<Blake3Hash>) -> Result<(), IntegrityError> {
+fn check_revoked_cap(existing: &Blake3Set, incoming: &Blake3Set) -> Result<(), IntegrityError> {
   let new_revoked = incoming.iter().filter(|id| !existing.contains(*id)).count();
   let total = existing.len().saturating_add(new_revoked);
   if total > TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED {
@@ -180,8 +218,8 @@ struct TrustStoreEntry {
 /// and canonical sorted serde.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrustStore {
-  keys: HashMap<Blake3Hash, TrustStoreEntry>,
-  revoked: HashSet<Blake3Hash>,
+  keys: Blake3Map<TrustStoreEntry>,
+  revoked: Blake3Set,
   version: u64,
 }
 
@@ -335,7 +373,7 @@ impl TrustStore {
     check_revoked_cap(&self.revoked, &update.body.store.revoked)?;
     let mut merged_revoked = self.revoked.clone();
     merged_revoked.extend(update.body.store.revoked.iter().copied());
-    let next_keys: HashMap<_, _> = update.body.store.keys.iter().filter(|(id, _)| !merged_revoked.contains(*id)).map(|(id, e)| (*id, e.clone())).collect();
+    let next_keys: Blake3Map<TrustStoreEntry> = update.body.store.keys.iter().filter(|(id, _)| !merged_revoked.contains(*id)).map(|(id, e)| (*id, e.clone())).collect();
     if next_keys.len() > Self::DEFAULT_MAX_TRUST_STORE_KEYS {
       return Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: Self::DEFAULT_MAX_TRUST_STORE_KEYS, actual: next_keys.len() });
     }
@@ -438,8 +476,8 @@ impl TrustStore {
       }
       None => None,
     };
-    let revoked: HashSet<_> = wire_revoked.into_iter().collect();
-    let mut keys: HashMap<Blake3Hash, TrustStoreEntry> = HashMap::with_capacity(wire_keys.len());
+    let revoked: Blake3Set = wire_revoked.into_iter().collect();
+    let mut keys: Blake3Map<TrustStoreEntry> = HashMap::with_capacity_and_hasher(wire_keys.len(), Blake3IdentityBuildHasher);
     for (idx, key) in wire_keys.into_iter().enumerate() {
       let (not_before, expires_at) = windows.as_ref().map_or((None, None), |w| w[idx]);
       let key_roles = match roles.as_ref() {
@@ -468,7 +506,9 @@ impl TrustStore {
     if self.revoked.len() > Self::DEFAULT_MAX_TRUST_STORE_REVOKED {
       return Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: Self::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: self.revoked.len() });
     }
-    let bytes = encode_postcard(self).map_err(ser_err)?;
+    let est = self.keys.len().saturating_mul(ML_DSA_65_PUBLIC_KEY_LEN + 24).saturating_add(self.revoked.len().saturating_mul(32)).saturating_add(64);
+    let bytes = Vec::with_capacity(est.min(DEFAULT_MAX_POSTCARD_BYTES));
+    let bytes = postcard::to_extend(self, bytes).map_err(ser_err)?;
     if bytes.len() > DEFAULT_MAX_POSTCARD_BYTES {
       return Err(IntegrityError::LimitExceeded { kind: "trust store bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, actual: bytes.len() });
     }
@@ -531,22 +571,29 @@ impl TrustStore {
   }
 
   pub fn digest(&self, domain: &[u8]) -> Blake3Hash {
-    let mut active: Vec<_> = self.keys.iter().map(|(&id, e)| (id, e.not_before, e.expires_at, e.roles.bits())).collect();
+    let mut active: Vec<(Blake3Hash, Option<u64>, Option<u64>, u8)> = self.keys.iter().map(|(&id, e)| (id, e.not_before, e.expires_at, e.roles.bits())).collect();
     active.sort_unstable_by_key(|(id, _, _, _)| *id);
-    let mut revoked: Vec<_> = self.revoked.iter().copied().collect();
+    let mut revoked: Vec<Blake3Hash> = self.revoked.iter().copied().collect();
     revoked.sort_unstable();
     let mut h = Blake3Hasher::new();
     h.update(domain).update(&(active.len() as u64).to_le_bytes());
+    let mut entry_buf = [0u8; 56];
     for (id, nb, exp, roles) in &active {
-      h.update(id.as_bytes());
+      entry_buf[..32].copy_from_slice(id.as_bytes());
+      let mut off = 32;
       for bound in [nb, exp] {
         if let Some(ts) = bound {
-          h.update(&[1]).update(&ts.to_le_bytes());
+          entry_buf[off] = 1;
+          entry_buf[off + 1..off + 9].copy_from_slice(&ts.to_le_bytes());
+          off += 9;
         } else {
-          h.update(&[0]);
+          entry_buf[off] = 0;
+          off += 1;
         }
       }
-      h.update(&[*roles]);
+      entry_buf[off] = *roles;
+      off += 1;
+      h.update(&entry_buf[..off]);
     }
     h.update(&(revoked.len() as u64).to_le_bytes());
     for id in &revoked {
@@ -650,16 +697,46 @@ struct TrustStoreWire(
   #[serde(deserialize_with = "de_trust_roles")] Vec<u8>,
 );
 
+struct KeySeq<'a>(&'a [&'a TrustStoreEntry]);
+impl Serialize for KeySeq<'_> {
+  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    let mut seq = s.serialize_seq(Some(self.0.len()))?;
+    for e in self.0 {
+      seq.serialize_element(&e.key)?;
+    }
+    seq.end()
+  }
+}
+
+struct WindowSeq<'a>(&'a [&'a TrustStoreEntry]);
+impl Serialize for WindowSeq<'_> {
+  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    let mut seq = s.serialize_seq(Some(self.0.len()))?;
+    for e in self.0 {
+      seq.serialize_element(&(e.not_before, e.expires_at))?;
+    }
+    seq.end()
+  }
+}
+
+struct RoleSeq<'a>(&'a [&'a TrustStoreEntry]);
+impl Serialize for RoleSeq<'_> {
+  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    let mut seq = s.serialize_seq(Some(self.0.len()))?;
+    for e in self.0 {
+      seq.serialize_element(&e.roles.bits())?;
+    }
+    seq.end()
+  }
+}
+
 impl Serialize for TrustStore {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
     let mut entries: Vec<&TrustStoreEntry> = self.keys.values().collect();
     entries.sort_unstable_by_key(|e| e.key.key_id());
-    let keys: Vec<&MlDsa65PublicKey> = entries.iter().map(|e| &e.key).collect();
-    let windows: Vec<ValidityWindow> = entries.iter().map(|e| (e.not_before, e.expires_at)).collect();
-    let roles: Vec<u8> = entries.iter().map(|e| e.roles.bits()).collect();
     let mut revoked: Vec<Blake3Hash> = self.revoked.iter().copied().collect();
     revoked.sort_unstable();
-    (&keys, &revoked, &windows, self.version, &roles).serialize(s)
+    (KeySeq(&entries), &revoked, WindowSeq(&entries), self.version, RoleSeq(&entries)).serialize(s)
   }
 }
 impl<'de> Deserialize<'de> for TrustStore {

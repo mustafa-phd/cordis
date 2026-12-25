@@ -35,9 +35,23 @@ use url::{Host, Url};
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(50);
 pub const DEFAULT_MAX_WAIT: Duration = Duration::from_millis(250);
 pub fn is_css_path(path: &str) -> bool {
-  let clean = path.split(['#', '?']).next().unwrap_or(path).trim();
-  let name = clean.rsplit(['/', '\\']).next().unwrap_or(clean).as_bytes();
-  !clean.ends_with(['/', '\\']) && name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(b".css")
+  let b = path.as_bytes();
+  let mut end = b.len();
+  for (i, &c) in b.iter().enumerate() {
+    if c == b'#' || c == b'?' {
+      end = i;
+      break;
+    }
+  }
+  let clean = path[..end].trim().as_bytes();
+  let len = clean.len();
+  if len <= 4 || matches!(clean[len - 1], b'/' | b'\\') {
+    return false;
+  }
+  if !clean[len - 4..].eq_ignore_ascii_case(b".css") {
+    return false;
+  }
+  !matches!(clean[len - 5], b'/' | b'\\')
 }
 pub_structs! {
   #[derive(Debug, Clone)] pub struct HmrConfig { debounce: Duration, max_wait: Duration, max_pending: usize, channel_capacity: usize }
@@ -229,27 +243,27 @@ impl WasmHmr {
     c != p && lock(&self.inner.plugins).remove(&c).is_some()
   }
   pub fn get_component(&self, path: impl AsRef<Path>) -> Option<CoreComponent> {
-    self.find(path.as_ref()).map(|(_, e)| e.component)
+    self.with_entry(path.as_ref(), |e| e.component.clone())
   }
   #[cfg_attr(not(feature = "builder"), allow(dead_code))]
   pub(crate) fn source_component_id(&self, path: impl AsRef<Path>) -> Option<u64> {
-    self.find(path.as_ref()).map(|(_, e)| e.source_component_id)
+    self.with_entry(path.as_ref(), |e| e.source_component_id)
   }
   pub fn component_generation(&self, path: impl AsRef<Path>) -> Option<u64> {
-    self.find(path.as_ref()).map(|(_, e)| e.generation)
+    self.with_entry(path.as_ref(), |e| e.generation)
   }
   pub fn latest_observer(&self, path: impl AsRef<Path>) -> Option<WasmPluginObserver> {
-    self.find(path.as_ref()).and_then(|(_, e)| e.observer)
+    self.with_entry(path.as_ref(), |e| e.observer.clone()).flatten()
   }
   pub fn manifest(&self, path: impl AsRef<Path>) -> Option<Arc<WasmPluginManifest>> {
-    self.find(path.as_ref()).map(|(_, e)| e.manifest)
+    self.with_entry(path.as_ref(), |e| Arc::clone(&e.manifest))
   }
-  fn find(&self, p: &Path) -> Option<(PathBuf, Entry)> {
-    if let Some((k, v)) = lock(&self.inner.plugins).get_key_value(p) {
-      return Some((k.clone(), v.clone()));
+  fn with_entry<R>(&self, p: &Path, f: impl FnOnce(&Entry) -> R) -> Option<R> {
+    if let Some(v) = lock(&self.inner.plugins).get(p) {
+      return Some(f(v));
     }
     let c = Self::canon(p);
-    lock(&self.inner.plugins).get_key_value(&c).map(|(k, v)| (k.clone(), v.clone()))
+    lock(&self.inner.plugins).get(&c).map(f)
   }
   async fn find_async(&self, p: &Path) -> Option<(PathBuf, Entry)> {
     if let Some((k, v)) = lock(&self.inner.plugins).get_key_value(p) {

@@ -68,12 +68,38 @@ fn build_brace_map(b: &[u8], start: usize, esc_bs: bool) -> HashMap<usize, usize
   }
   map
 }
+#[inline]
+fn find_matching_brace(b: &[u8], open: usize, esc_bs: bool) -> Option<usize> {
+  let (mut depth, mut j) = (1usize, open + 2);
+  while j < b.len() {
+    match b[j] {
+      b'\\' if esc_bs && j + 1 < b.len() => j += 2,
+      b'$' if b.get(j + 1) == Some(&b'{') => {
+        depth += 1;
+        j += 2;
+      }
+      b'}' => {
+        depth -= 1;
+        if depth == 0 {
+          return Some(j);
+        }
+        j += 1;
+      }
+      _ => j += 1,
+    }
+  }
+  None
+}
+
 pub fn expand_template(input: &str, out: &mut String, depth: usize, hooks: &mut impl ExpandHooks) -> bool {
   if depth >= hooks.max_depth() {
     hooks.on_depth_exceeded();
     return false;
   }
   let (b, cap) = (input.as_bytes(), hooks.max_bytes());
+  if !b.contains(&b'$') {
+    return push_str_capped(out, input, cap);
+  }
   let (esc_bs, esc_dd, unbraced, has_close) = (hooks.escape_backslash_dollar(), hooks.escape_double_dollar_brace(), hooks.expand_unbraced(), b.contains(&b'}'));
   let (mut bmap, mut i, mut lit) = (None::<HashMap<usize, usize>>, 0, 0);
   let flush = |out: &mut String, a: usize, z: usize| a < z && push_str_capped(out, &input[a..z], cap);
@@ -91,9 +117,25 @@ pub fn expand_template(input: &str, out: &mut String, depth: usize, hooks: &mut 
       }
       (i, lit) = (i + 3, i + 3);
     } else if has_close && b.get(i + 1) == Some(&b'{') {
-      let Some(&close) = bmap.get_or_insert_with(|| build_brace_map(b, i, esc_bs)).get(&i) else {
-        i += 1;
-        continue;
+      let close = if let Some(ref map) = bmap {
+        match map.get(&i) {
+          Some(&c) => c,
+          None => {
+            i += 1;
+            continue;
+          }
+        }
+      } else if let Some(c) = find_matching_brace(b, i, esc_bs) {
+        c
+      } else {
+        let map = bmap.insert(build_brace_map(b, i, esc_bs));
+        match map.get(&i) {
+          Some(&c) => c,
+          None => {
+            i += 1;
+            continue;
+          }
+        }
       };
       if flush(out, lit, i) {
         return true;
@@ -332,7 +374,8 @@ impl_disp! {
 pub fn parse_dotenv_with_diagnostics(src: &str, file: Option<&str>) -> ParsedDotenv {
   let norm = if src.contains('\r') { Cow::Owned(src.replace("\r\n", "\n").replace('\r', "\n")) } else { Cow::Borrowed(src) };
   let (mut rest, mut line) = (norm.as_ref(), 1usize);
-  let (mut entries, mut by_key, mut diagnostics) = (Vec::<ParsedEnvEntry>::new(), HashMap::<&str, usize>::new(), Vec::new());
+  let est = (norm.len() / 32).clamp(8, 1024);
+  let (mut entries, mut by_key, mut diagnostics) = (Vec::<ParsedEnvEntry>::with_capacity(est), HashMap::<&str, usize>::with_capacity(est), Vec::new());
   let mut diag = |line, kind, message| diagnostics.push(EnvParseDiagnostic { file: file.map(str::to_string), line, kind, message });
   let drop_eol = |s: &mut &str| *s = s.find('\n').map_or("", |n| &s[n..]);
   while !rest.is_empty() {
@@ -367,29 +410,50 @@ pub fn parse_dotenv_with_diagnostics(src: &str, file: Option<&str>) -> ParsedDot
     let value = if rest.is_empty() || rest.starts_with('\n') {
       String::new()
     } else if matches!(rest.as_bytes()[0], b'"' | b'\'' | b'`') {
-      let (quote, mut val, mut closed) = (rest.as_bytes()[0] as char, String::new(), false);
-      let mut chars = rest[1..].char_indices();
+      let quote_byte = rest.as_bytes()[0];
+      let quote = quote_byte as char;
+      let inner = &rest[1..];
+      let ib = inner.as_bytes();
+      let mut val = String::new();
+      let mut closed = false;
       let mut end = rest.len();
-      while let Some((idx, ch)) = chars.next() {
-        if quote == '"'
-          && ch == '\\'
-          && let Some((_, next)) = chars.next()
-        {
-          line += usize::from(next == '\n');
-          match next {
+      let mut pos = 0usize;
+      let mut lit_start = 0usize;
+      while pos < ib.len() {
+        let b = ib[pos];
+        if quote_byte == b'"' && b == b'\\' && pos + 1 < ib.len() {
+          if lit_start < pos {
+            val.push_str(&inner[lit_start..pos]);
+          }
+          let next_ch = inner[pos + 1..].chars().next().unwrap();
+          line += usize::from(next_ch == '\n');
+          match next_ch {
             'n' => val.push('\n'),
             'r' => val.push('\r'),
             't' => val.push('\t'),
-            '"' | '\\' => val.push(next),
-            o => (val.push('\\'), val.push(o)).0,
+            '"' | '\\' => val.push(next_ch),
+            o => {
+              val.push('\\');
+              val.push(o);
+            }
           }
-        } else if ch == quote {
-          (end, closed) = (1 + idx + ch.len_utf8(), true);
+          pos += 1 + next_ch.len_utf8();
+          lit_start = pos;
+        } else if b == quote_byte {
+          if lit_start < pos {
+            val.push_str(&inner[lit_start..pos]);
+          }
+          (end, closed) = (1 + pos + 1, true);
           break;
         } else {
-          line += usize::from(ch == '\n');
-          val.push(ch);
+          if b == b'\n' {
+            line += 1;
+          }
+          pos += 1;
         }
+      }
+      if !closed && lit_start < ib.len() {
+        val.push_str(&inner[lit_start..]);
       }
       rest = &rest[end..];
       if !closed {
@@ -442,6 +506,11 @@ impl<'a> EnvExpander<'a> {
     }
   }
   fn eval(&mut self, key: &'a str, raw: &'a str, depth: usize, cap: usize) -> (String, bool) {
+    if !raw.as_bytes().contains(&b'$') {
+      let mut out = String::with_capacity(raw.len().min(cap));
+      push_str_capped(&mut out, raw, Some(cap));
+      return (out, false);
+    }
     self.active.insert(key);
     let (saved_cap, saved_tainted) = (std::mem::replace(&mut self.cap, cap), std::mem::replace(&mut self.tainted, false));
     let mut out = String::with_capacity(raw.len().min(cap));
@@ -451,12 +520,12 @@ impl<'a> EnvExpander<'a> {
     self.active.remove(key);
     (out, child_tainted)
   }
-  fn lookup(&mut self, name: &str, depth: usize) -> Option<Cow<'a, str>> {
+  fn lookup_ref(&mut self, name: &str, depth: usize) -> Option<Cow<'_, str>> {
     if let Some(val) = self.process_env.get(name) {
       return Some(Cow::Borrowed(val.as_str()));
     }
-    if let Some(val) = self.memo.get(name) {
-      return Some(Cow::Owned(val.clone()));
+    if self.memo.contains_key(name) {
+      return Some(Cow::Borrowed(self.memo[name].as_str()));
     }
     if self.active.contains(name) {
       self.tainted = true;
@@ -472,10 +541,11 @@ impl<'a> EnvExpander<'a> {
     let (out, child_tainted) = self.eval(key_ref, raw, depth + 1, cap);
     if child_tainted {
       self.total_bytes = self.total_bytes.saturating_add(out.len()).min(MAX_TOTAL_EXPANDED_BYTES);
+      Some(Cow::Owned(out))
     } else {
-      self.memoize(key_ref, out.clone());
+      self.memoize(key_ref, out);
+      Some(Cow::Borrowed(self.memo.get(key_ref).map_or("", String::as_str)))
     }
-    Some(Cow::Owned(out))
   }
 }
 impl ExpandHooks for EnvExpander<'_> {
@@ -504,10 +574,11 @@ impl ExpandHooks for EnvExpander<'_> {
       _ => None,
     });
     Some(if let Some((pos, op)) = op {
-      let fb = match self.lookup(&expr[..pos], depth) {
+      let max_b = self.max_bytes();
+      let fb = match self.lookup_ref(&expr[..pos], depth) {
         Some(v) => match op {
-          ":-" if !v.is_empty() => return Some(push_str_capped(out, &v, self.max_bytes())),
-          "-" => return Some(push_str_capped(out, &v, self.max_bytes())),
+          ":-" if !v.is_empty() => return Some(push_str_capped(out, &v, max_b)),
+          "-" => return Some(push_str_capped(out, &v, max_b)),
           ":+" => !v.is_empty(),
           ":-" | "+" => true,
           _ => false,
@@ -516,11 +587,13 @@ impl ExpandHooks for EnvExpander<'_> {
       };
       fb && expand_template(&expr[pos + op.len()..], out, depth + 1, self)
     } else {
-      self.lookup(expr, depth).is_some_and(|v| push_str_capped(out, &v, self.max_bytes()))
+      let max_b = self.max_bytes();
+      self.lookup_ref(expr, depth).is_some_and(|v| push_str_capped(out, &v, max_b))
     })
   }
   fn resolve_unbraced(&mut self, name: &str, out: &mut String, depth: usize) -> bool {
-    self.lookup(name, depth).is_some_and(|v| push_str_capped(out, &v, self.max_bytes()))
+    let max_b = self.max_bytes();
+    self.lookup_ref(name, depth).is_some_and(|v| push_str_capped(out, &v, max_b))
   }
 }
 pub fn expand_env(parsed: &[(String, String)], process_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
