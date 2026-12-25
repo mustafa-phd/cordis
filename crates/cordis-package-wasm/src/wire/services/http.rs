@@ -51,7 +51,7 @@ pub fn is_valid_http_header_value(s: &str) -> bool {
   is_valid_http_field_value(s)
 }
 
-#[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "wasi-http", feature = "bridge-http")))]
 #[inline]
 pub(crate) fn is_forbidden_http_header(name: &str) -> bool {
   match name.len() {
