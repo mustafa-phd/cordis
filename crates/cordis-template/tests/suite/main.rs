@@ -5,8 +5,6 @@ use std::fmt::Debug;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-use cordis_template::template_component;
 use cordis_template::{
   CompiledTemplate, ComponentLibrary, RenderContext, TemplateCache, TemplateCompiler, TemplateError, TemplateInterceptMeta, TemplateRequest, TemplateResponse, TemplateService, TemplateValue,
   render_stream, render_to_string, render_to_string_async,
@@ -197,7 +195,7 @@ pub async fn wait_until_notified(notify: &tokio::sync::Notify, timeout: std::tim
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub async fn start_server_with_templates(cfg: Option<cordis_template::TemplateConfig>) -> (cordis_core::Context, cordis_server::Server, cordis_core::Scoped<TemplateService>) {
   use cordis_server::{Server, ServerConfig};
-  use cordis_template::template_component_with_config;
+  use cordis_template::{template_component, template_component_with_config};
 
   let ctx = cordis_core::Context::new();
   let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();

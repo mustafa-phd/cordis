@@ -130,97 +130,110 @@ pub enum IrOp {
   ComponentCall { name: String, props: Vec<(String, PropArg)>, slots: BTreeMap<String, Vec<IrOp>> },
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct InlineSummary {
   pub(crate) has_host_call: bool,
   pub(crate) has_loop: bool,
+  pub(crate) has_component_call: bool,
   pub(crate) op_count: usize,
-  pub(crate) component_calls: Vec<String>,
 }
 
-fn walk_ops_summary(
-  frontmatter: Option<&Frontmatter>, exprs: &[ExprNode], ops: &[IrOp], max_depth: Option<usize>, validate_fm_slots: Option<u32>, mut check_expr: impl FnMut(ExprId) -> Result<(), TemplateError>,
-) -> Result<(InlineSummary, usize), TemplateError> {
-  let mut has_loop = false;
-  let mut op_count = frontmatter.map_or(0, |fm| fm.bindings.len()).saturating_add(exprs.len());
-  let mut est_bytes = 0usize;
-  for node in exprs {
-    if let ExprNode::Literal(TemplateValue::String(s)) = node {
-      est_bytes = est_bytes.saturating_add(s.len());
-    }
+#[allow(clippy::too_many_arguments)]
+fn walk_ops_rec(
+  ops: &[IrOp], depth: usize, max_depth: Option<usize>, validate_fm_slots: Option<u32>, check_expr: &mut impl FnMut(ExprId) -> Result<(), TemplateError>, has_loop: &mut bool,
+  has_component_call: &mut bool, op_count: &mut usize, est_bytes: &mut usize,
+) -> Result<(), TemplateError> {
+  if let Some(limit) = max_depth
+    && depth > limit
+  {
+    return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit }, SourceSpan::default()));
   }
-  let mut component_calls = Vec::new();
-  let mut stack: Vec<(&[IrOp], usize)> = vec![(ops, 0)];
-  while let Some((slice, depth)) = stack.pop() {
-    if let Some(limit) = max_depth
-      && depth > limit
-    {
-      return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit }, SourceSpan::default()));
-    }
-    for op in slice {
-      op_count = op_count.saturating_add(1);
-      match op {
-        IrOp::StaticHtml(s) => est_bytes = est_bytes.saturating_add(s.len()),
-        IrOp::TextExpr { expr, .. } | IrOp::RawExpr { expr, .. } => {
-          est_bytes = est_bytes.saturating_add(32);
-          check_expr(*expr)?;
+  for op in ops {
+    *op_count = op_count.saturating_add(1);
+    match op {
+      IrOp::StaticHtml(s) => *est_bytes = est_bytes.saturating_add(s.len()),
+      IrOp::TextExpr { expr, .. } | IrOp::RawExpr { expr, .. } => {
+        *est_bytes = est_bytes.saturating_add(32);
+        check_expr(*expr)?;
+      }
+      IrOp::SanitizedAttr { parts, .. } => {
+        *est_bytes = est_bytes.saturating_add(32);
+        walk_ops_rec(parts, depth + 1, max_depth, validate_fm_slots, check_expr, has_loop, has_component_call, op_count, est_bytes)?;
+      }
+      IrOp::GuardedAttr { prefix, parts, .. } => {
+        *est_bytes = est_bytes.saturating_add(prefix.len()).saturating_add(2);
+        walk_ops_rec(parts, depth + 1, max_depth, validate_fm_slots, check_expr, has_loop, has_component_call, op_count, est_bytes)?;
+      }
+      IrOp::Conditional { branches, else_ops } => {
+        for (cond, _, bops) in branches {
+          check_expr(*cond)?;
+          walk_ops_rec(bops, depth + 1, max_depth, validate_fm_slots, check_expr, has_loop, has_component_call, op_count, est_bytes)?;
         }
-        IrOp::SanitizedAttr { parts, .. } => {
-          est_bytes = est_bytes.saturating_add(32);
-          stack.push((parts, depth + 1));
-        }
-        IrOp::GuardedAttr { prefix, parts, .. } => {
-          est_bytes = est_bytes.saturating_add(prefix.len()).saturating_add(2);
-          stack.push((parts, depth + 1));
-        }
-        IrOp::Conditional { branches, else_ops } => {
-          for (cond, _, bops) in branches {
-            check_expr(*cond)?;
-            stack.push((bops, depth + 1));
+        walk_ops_rec(else_ops, depth + 1, max_depth, validate_fm_slots, check_expr, has_loop, has_component_call, op_count, est_bytes)?;
+      }
+      IrOp::Loop { iterable, item_slot, index_slot, body, else_ops, .. } => {
+        *has_loop = true;
+        if let Some(fm_slots) = validate_fm_slots {
+          let max_slot = (fm_slots as u64).saturating_add((depth as u64).saturating_add(1).saturating_mul(2)).min(u32::MAX as u64 - 1) as u32;
+          if *item_slot >= max_slot {
+            return Err(TemplateError::Codec(format!("loop item_slot {item_slot} out of bounds (max {max_slot})")));
           }
-          stack.push((else_ops, depth + 1));
+          if let Some(idx_slot) = *index_slot
+            && idx_slot >= max_slot
+          {
+            return Err(TemplateError::Codec(format!("loop index_slot {idx_slot} out of bounds (max {max_slot})")));
+          }
         }
-        IrOp::Loop { iterable, item_slot, index_slot, body, else_ops, .. } => {
-          has_loop = true;
-          if let Some(fm_slots) = validate_fm_slots {
-            let max_slot = (fm_slots as u64).saturating_add((depth as u64).saturating_add(1).saturating_mul(2)).min(u32::MAX as u64 - 1) as u32;
-            if *item_slot >= max_slot {
-              return Err(TemplateError::Codec(format!("loop item_slot {item_slot} out of bounds (max {max_slot})")));
-            }
-            if let Some(idx_slot) = *index_slot
-              && idx_slot >= max_slot
-            {
-              return Err(TemplateError::Codec(format!("loop index_slot {idx_slot} out of bounds (max {max_slot})")));
-            }
+        check_expr(*iterable)?;
+        walk_ops_rec(body, depth + 1, max_depth, validate_fm_slots, check_expr, has_loop, has_component_call, op_count, est_bytes)?;
+        walk_ops_rec(else_ops, depth + 1, max_depth, validate_fm_slots, check_expr, has_loop, has_component_call, op_count, est_bytes)?;
+      }
+      IrOp::SlotOutlet { fallback, .. } => {
+        walk_ops_rec(fallback, depth + 1, max_depth, validate_fm_slots, check_expr, has_loop, has_component_call, op_count, est_bytes)?;
+      }
+      IrOp::ComponentCall { props, slots, .. } => {
+        *has_component_call = true;
+        *op_count = op_count.saturating_add(props.len());
+        for (_, arg) in props {
+          match arg {
+            PropArg::Static(TemplateValue::String(s)) => *est_bytes = est_bytes.saturating_add(s.len()),
+            PropArg::Static(_) => {}
+            PropArg::Expr { expr, .. } => check_expr(*expr)?,
           }
-          check_expr(*iterable)?;
-          stack.push((body, depth + 1));
-          stack.push((else_ops, depth + 1));
         }
-        IrOp::SlotOutlet { fallback, .. } => stack.push((fallback, depth + 1)),
-        IrOp::ComponentCall { name, props, slots } => {
-          component_calls.push(name.clone());
-          op_count = op_count.saturating_add(props.len());
-          for (_, arg) in props {
-            match arg {
-              PropArg::Static(TemplateValue::String(s)) => est_bytes = est_bytes.saturating_add(s.len()),
-              PropArg::Static(_) => {}
-              PropArg::Expr { expr, .. } => check_expr(*expr)?,
-            }
-          }
-          for sops in slots.values() {
-            stack.push((sops, depth + 1));
-          }
+        for sops in slots.values() {
+          walk_ops_rec(sops, depth + 1, max_depth, validate_fm_slots, check_expr, has_loop, has_component_call, op_count, est_bytes)?;
         }
       }
     }
   }
-  Ok((InlineSummary { has_host_call: false, has_loop, op_count, component_calls }, est_bytes.max(64)))
+  Ok(())
+}
+
+fn walk_ops_summary(
+  frontmatter: Option<&Frontmatter>, exprs_len: usize, expr_lit_bytes: usize, ops: &[IrOp], max_depth: Option<usize>, validate_fm_slots: Option<u32>,
+  mut check_expr: impl FnMut(ExprId) -> Result<(), TemplateError>,
+) -> Result<(InlineSummary, usize), TemplateError> {
+  let mut has_loop = false;
+  let mut has_component_call = false;
+  let mut op_count = frontmatter.map_or(0, |fm| fm.bindings.len()).saturating_add(exprs_len);
+  let mut est_bytes = expr_lit_bytes;
+  walk_ops_rec(ops, 0, max_depth, validate_fm_slots, &mut check_expr, &mut has_loop, &mut has_component_call, &mut op_count, &mut est_bytes)?;
+  Ok((InlineSummary { has_host_call: false, has_loop, has_component_call, op_count }, est_bytes.max(64)))
 }
 
 pub(crate) fn compute_template_summary(frontmatter: Option<&Frontmatter>, exprs: &[ExprNode], ops: &[IrOp]) -> (InlineSummary, usize) {
-  let (mut summary, estimated_size) = walk_ops_summary(frontmatter, exprs, ops, None, None, |_| Ok(())).unwrap_or_else(|_| (InlineSummary::default(), 64));
-  summary.has_host_call = exprs.iter().any(|n| matches!(n, ExprNode::Call { .. }));
+  let mut has_host_call = false;
+  let mut expr_lit_bytes = 0usize;
+  for node in exprs {
+    match node {
+      ExprNode::Call { .. } => has_host_call = true,
+      ExprNode::Literal(TemplateValue::String(s)) => expr_lit_bytes = expr_lit_bytes.saturating_add(s.len()),
+      _ => {}
+    }
+  }
+  let (mut summary, estimated_size) = walk_ops_summary(frontmatter, exprs.len(), expr_lit_bytes, ops, None, None, |_| Ok(())).unwrap_or_else(|_| (InlineSummary::default(), 64));
+  summary.has_host_call = has_host_call;
   (summary, estimated_size)
 }
 
@@ -246,6 +259,35 @@ impl From<EscapeContext> for WriteCtx {
   }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ExprInstr {
+  PushInt(i64),
+  PushFloat(f64),
+  PushBool(bool),
+  PushNull,
+  PushStr { off: u32, len: u32 },
+  LoadLocal(u32),
+  LoadLocalField { slot: u32, field_off: u32, field_len: u32 },
+  LoadPropField { field_off: u32, field_len: u32, check_props_key: bool },
+  Field { field_off: u32, field_len: u32 },
+  Not,
+  Neg,
+  Bin(BinOp),
+  JumpIfFalse { target: u32 },
+  ShortCircuit { is_or: bool, target: u32 },
+  Jump { target: u32 },
+  ChargeFuel(u16),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExprProg {
+  pub(crate) start: u32,
+  pub(crate) end: u32,
+  pub(crate) static_fuel: u16,
+  pub(crate) max_depth: u16,
+  pub(crate) has_branches: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExecOp {
   StaticHtml { off: u32, len: u32 },
@@ -254,7 +296,7 @@ pub(crate) enum ExecOp {
   WritePropField { field_off: u32, field_len: u32, ctx: WriteCtx, span: u32, check_props_key: bool },
   WriteLocalAddInt { slot: u32, imm: i32, expr: ExprId, ctx: WriteCtx, span: u32 },
   WriteLocalFieldTernary(u32),
-  WriteExpr { expr: ExprId, ctx: WriteCtx, span: u32 },
+  WriteExpr { expr: ExprId, prog_idx: u32, ctx: WriteCtx, span: u32 },
   Cond(u32),
   Loop(u32),
   SanitizedAttr(u32),
@@ -271,6 +313,11 @@ pub(crate) struct TernaryFieldExec {
   pub(crate) field_len: u32,
   pub(crate) then_expr: ExprId,
   pub(crate) else_expr: ExprId,
+  pub(crate) then_off: u32,
+  pub(crate) then_len: u32,
+  pub(crate) else_off: u32,
+  pub(crate) else_len: u32,
+  pub(crate) has_pre_rendered: bool,
   pub(crate) ctx: WriteCtx,
   pub(crate) span: u32,
 }
@@ -294,7 +341,11 @@ pub(crate) struct LoopExec {
   pub(crate) body_end: u32,
   pub(crate) else_start: u32,
   pub(crate) else_end: u32,
-  pub(crate) min_body_bytes: u32,
+  pub(crate) est_body_bytes: u32,
+  pub(crate) body_static_fuel: u32,
+  pub(crate) body_static_bytes: u32,
+  pub(crate) body_max_depth: u16,
+  pub(crate) body_straight_line: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,8 +376,8 @@ pub(crate) enum GuardedTarget {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct GuardedExprExec {
-  pub(crate) prefix_off: u32,
-  pub(crate) prefix_len: u32,
+  pub(crate) prefix_quote_off: u32,
+  pub(crate) prefix_quote_len: u32,
   pub(crate) quote: char,
   pub(crate) target: GuardedTarget,
   pub(crate) span: u32,
@@ -342,10 +393,19 @@ pub(crate) struct SlotExec {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub(crate) enum FastPropArg {
+  Static(TemplateValue),
+  Local { slot: u32, span: u32 },
+  LocalField { slot: u32, field_off: u32, field_len: u32, span: u32 },
+  PropField { field_off: u32, field_len: u32, check_props_key: bool, span: u32 },
+  Expr { expr: ExprId, span: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ComponentExec {
   pub(crate) name_off: u32,
   pub(crate) name_len: u32,
-  pub(crate) props: Vec<(String, PropArg)>,
+  pub(crate) props: Vec<(u32, u32, FastPropArg)>,
   pub(crate) slots: Vec<(u32, u32, u32, u32)>,
 }
 
@@ -354,6 +414,8 @@ pub(crate) struct ExecProgram {
   pub(crate) pool: String,
   pub(crate) spans: Vec<SourceSpan>,
   pub(crate) ops: Vec<ExecOp>,
+  pub(crate) expr_instrs: Vec<ExprInstr>,
+  pub(crate) expr_progs: Vec<ExprProg>,
   pub(crate) root_start: u32,
   pub(crate) root_end: u32,
   pub(crate) max_slots: u32,
@@ -388,12 +450,201 @@ impl ExecProgram {
     self.pool.push_str(s);
     (off, s.len() as u32)
   }
+  fn push_pool_with_char(&mut self, s: &str, ch: char) -> (u32, u32) {
+    let off = self.pool.len() as u32;
+    self.pool.push_str(s);
+    self.pool.push(ch);
+    (off, (self.pool.len() as u32) - off)
+  }
   fn push_span(&mut self, sp: SourceSpan) -> u32 {
     if sp == SourceSpan::default() {
       return 0;
     }
     let idx = self.spans.len() as u32;
     self.spans.push(sp);
+    idx
+  }
+  fn pre_render_literal(&mut self, val: &TemplateValue, ctx: WriteCtx) -> Option<(u32, u32)> {
+    let mut tmp = String::new();
+    let quote = ctx == WriteCtx::AttrUnquoted;
+    if quote {
+      tmp.push('"');
+    }
+    match (val, ctx) {
+      (TemplateValue::Null, WriteCtx::AttrUnquoted) => {}
+      (TemplateValue::Null, _) => return Some((0, 0)),
+      (TemplateValue::Bool(b), _) => tmp.push_str(if *b { "true" } else { "false" }),
+      (TemplateValue::Int(n), _) => {
+        let mut buf = [0u8; 21];
+        let s = std::str::from_utf8(cordis_integrity::ascii::fmt_i64(*n, &mut buf)).ok()?;
+        tmp.push_str(s);
+      }
+      (TemplateValue::String(s), WriteCtx::Raw) => tmp.push_str(s),
+      (TemplateValue::String(s), WriteCtx::Text) => cordis_ssr::write_escaped_text(s, &mut tmp),
+      (TemplateValue::String(s), WriteCtx::AttrQuoted | WriteCtx::AttrUnquoted) => cordis_ssr::write_escaped_attr(s, &mut tmp),
+      (TemplateValue::String(_), WriteCtx::UrlAttr | WriteCtx::SrcsetAttr) => return None,
+      _ => return None,
+    }
+    if quote {
+      tmp.push('"');
+    }
+    Some(self.push_pool(&tmp))
+  }
+  fn try_compile_expr(&mut self, exprs: &[ExprNode], root: ExprId) -> u32 {
+    struct ExprBuilder<'a> {
+      exprs: &'a [ExprNode],
+      prog: &'a mut ExecProgram,
+      instrs: Vec<ExprInstr>,
+      max_depth: u16,
+      cur_stack: u16,
+      max_stack: u16,
+      has_branches: bool,
+    }
+    impl ExprBuilder<'_> {
+      fn push_stack(&mut self, n: u16) -> bool {
+        self.cur_stack = self.cur_stack.saturating_add(n);
+        if self.cur_stack > self.max_stack {
+          self.max_stack = self.cur_stack;
+        }
+        self.max_stack <= 32
+      }
+      fn emit(&mut self, id: ExprId, depth: u16) -> Option<u16> {
+        let d = depth.saturating_add(1);
+        if d > self.max_depth {
+          self.max_depth = d;
+        }
+        let node = self.exprs.get(id.0 as usize)?;
+        match node {
+          ExprNode::Literal(v) => {
+            if !self.push_stack(1) {
+              return None;
+            }
+            let instr = match v {
+              TemplateValue::Null => ExprInstr::PushNull,
+              TemplateValue::Bool(b) => ExprInstr::PushBool(*b),
+              TemplateValue::Int(n) => ExprInstr::PushInt(*n),
+              TemplateValue::Float(f) => ExprInstr::PushFloat(*f),
+              TemplateValue::String(s) => {
+                let (off, len) = self.prog.push_pool(s);
+                ExprInstr::PushStr { off, len }
+              }
+              _ => return None,
+            };
+            self.instrs.push(instr);
+            Some(1)
+          }
+          ExprNode::Local(slot) => {
+            if !self.push_stack(1) {
+              return None;
+            }
+            self.instrs.push(ExprInstr::LoadLocal(*slot));
+            Some(1)
+          }
+          ExprNode::Var(name) => {
+            if !self.push_stack(1) {
+              return None;
+            }
+            let (field_off, field_len) = self.prog.push_pool(name);
+            self.instrs.push(ExprInstr::LoadPropField { field_off, field_len, check_props_key: false });
+            Some(1)
+          }
+          ExprNode::PropField(field) => {
+            if !self.push_stack(1) {
+              return None;
+            }
+            let (field_off, field_len) = self.prog.push_pool(field);
+            self.instrs.push(ExprInstr::LoadPropField { field_off, field_len, check_props_key: true });
+            Some(1)
+          }
+          ExprNode::Field(base, field) => {
+            if let Some(ExprNode::Local(slot)) = self.exprs.get(base.0 as usize) {
+              let fd = d.saturating_add(1);
+              if fd > self.max_depth {
+                self.max_depth = fd;
+              }
+              if !self.push_stack(1) {
+                return None;
+              }
+              let (field_off, field_len) = self.prog.push_pool(field);
+              self.instrs.push(ExprInstr::LoadLocalField { slot: *slot, field_off, field_len });
+              Some(2)
+            } else {
+              let bf = self.emit(*base, d)?;
+              let (field_off, field_len) = self.prog.push_pool(field);
+              self.instrs.push(ExprInstr::Field { field_off, field_len });
+              bf.checked_add(1)
+            }
+          }
+          ExprNode::Not(inner) => {
+            let f = self.emit(*inner, d)?;
+            self.instrs.push(ExprInstr::Not);
+            f.checked_add(1)
+          }
+          ExprNode::Neg(inner) => {
+            let f = self.emit(*inner, d)?;
+            self.instrs.push(ExprInstr::Neg);
+            f.checked_add(1)
+          }
+          ExprNode::Binary { op: op @ (BinOp::Or | BinOp::And), left, right } => {
+            self.has_branches = true;
+            let lf = self.emit(*left, d)?;
+            let sc_pos = self.instrs.len();
+            self.instrs.push(ExprInstr::ShortCircuit { is_or: *op == BinOp::Or, target: 0 });
+            let charge_pos = self.instrs.len();
+            self.instrs.push(ExprInstr::ChargeFuel(0));
+            self.cur_stack = self.cur_stack.saturating_sub(1);
+            let rf = self.emit(*right, d)?;
+            self.instrs[charge_pos] = ExprInstr::ChargeFuel(rf);
+            self.instrs[sc_pos] = ExprInstr::ShortCircuit { is_or: *op == BinOp::Or, target: self.instrs.len() as u32 };
+            lf.checked_add(1)
+          }
+          ExprNode::Binary { op, left, right } => {
+            let lf = self.emit(*left, d)?;
+            let rf = self.emit(*right, d)?;
+            self.cur_stack = self.cur_stack.saturating_sub(1);
+            self.instrs.push(ExprInstr::Bin(*op));
+            lf.checked_add(rf)?.checked_add(1)
+          }
+          ExprNode::Ternary { cond, then_expr, else_expr } => {
+            self.has_branches = true;
+            let cf = self.emit(*cond, d)?;
+            self.cur_stack = self.cur_stack.saturating_sub(1);
+            let jif_pos = self.instrs.len();
+            self.instrs.push(ExprInstr::JumpIfFalse { target: 0 });
+            let then_charge = self.instrs.len();
+            self.instrs.push(ExprInstr::ChargeFuel(0));
+            let saved_stack = self.cur_stack;
+            let tf = self.emit(*then_expr, d)?;
+            self.instrs[then_charge] = ExprInstr::ChargeFuel(tf);
+            let jmp_pos = self.instrs.len();
+            self.instrs.push(ExprInstr::Jump { target: 0 });
+            let else_target = self.instrs.len() as u32;
+            self.cur_stack = saved_stack;
+            let else_charge = self.instrs.len();
+            self.instrs.push(ExprInstr::ChargeFuel(0));
+            let ef = self.emit(*else_expr, d)?;
+            self.instrs[else_charge] = ExprInstr::ChargeFuel(ef);
+            let end_target = self.instrs.len() as u32;
+            self.instrs[jif_pos] = ExprInstr::JumpIfFalse { target: else_target };
+            self.instrs[jmp_pos] = ExprInstr::Jump { target: end_target };
+            cf.checked_add(1)
+          }
+          ExprNode::PropsMap | ExprNode::PropIndex(_) | ExprNode::Index(_, _) | ExprNode::Call { .. } | ExprNode::List(_) => None,
+        }
+      }
+    }
+    let saved_pool_len = self.pool.len();
+    let mut b = ExprBuilder { exprs, prog: self, instrs: Vec::with_capacity(16), max_depth: 0, cur_stack: 0, max_stack: 0, has_branches: false };
+    let Some(static_fuel) = b.emit(root, 0) else {
+      self.pool.truncate(saved_pool_len);
+      return u32::MAX;
+    };
+    let (instrs, max_depth, has_branches) = (b.instrs, b.max_depth, b.has_branches);
+    let start = self.expr_instrs.len() as u32;
+    self.expr_instrs.extend(instrs);
+    let end = self.expr_instrs.len() as u32;
+    let idx = self.expr_progs.len() as u32;
+    self.expr_progs.push(ExprProg { start, end, static_fuel, max_depth, has_branches });
     idx
   }
   fn lower_write(&mut self, exprs: &[ExprNode], expr: ExprId, ctx: WriteCtx, span: u32) -> ExecOp {
@@ -412,7 +663,8 @@ impl ExecProgram {
           let (field_off, field_len) = self.push_pool(field);
           ExecOp::WriteLocalField { slot: *slot, field_off, field_len, ctx, span }
         } else {
-          ExecOp::WriteExpr { expr, ctx, span }
+          let prog_idx = self.try_compile_expr(exprs, expr);
+          ExecOp::WriteExpr { expr, prog_idx, ctx, span }
         }
       }
       Some(ExprNode::Binary { op: BinOp::Add, left, right }) => {
@@ -421,46 +673,84 @@ impl ExecProgram {
         {
           ExecOp::WriteLocalAddInt { slot: *slot, imm, expr, ctx, span }
         } else {
-          ExecOp::WriteExpr { expr, ctx, span }
+          let prog_idx = self.try_compile_expr(exprs, expr);
+          ExecOp::WriteExpr { expr, prog_idx, ctx, span }
         }
       }
       Some(ExprNode::Ternary { cond, then_expr, else_expr }) => {
         if let Some(ExprNode::Field(base, field)) = exprs.get(cond.0 as usize)
           && let Some(ExprNode::Local(slot)) = exprs.get(base.0 as usize)
-          && matches!(exprs.get(then_expr.0 as usize), Some(ExprNode::Literal(_)))
-          && matches!(exprs.get(else_expr.0 as usize), Some(ExprNode::Literal(_)))
+          && let Some(ExprNode::Literal(tv)) = exprs.get(then_expr.0 as usize)
+          && let Some(ExprNode::Literal(ev)) = exprs.get(else_expr.0 as usize)
         {
           let (field_off, field_len) = self.push_pool(field);
+          let pre = self.pre_render_literal(tv, ctx).and_then(|(to, tl)| self.pre_render_literal(ev, ctx).map(|(eo, el)| (to, tl, eo, el)));
+          let (then_off, then_len, else_off, else_len, has_pre_rendered) = match pre {
+            Some((to, tl, eo, el)) => (to, tl, eo, el, true),
+            None => (0, 0, 0, 0, false),
+          };
           let idx = self.ternaries.len() as u32;
-          self.ternaries.push(TernaryFieldExec { slot: *slot, field_off, field_len, then_expr: *then_expr, else_expr: *else_expr, ctx, span });
+          self.ternaries.push(TernaryFieldExec {
+            slot: *slot,
+            field_off,
+            field_len,
+            then_expr: *then_expr,
+            else_expr: *else_expr,
+            then_off,
+            then_len,
+            else_off,
+            else_len,
+            has_pre_rendered,
+            ctx,
+            span,
+          });
           ExecOp::WriteLocalFieldTernary(idx)
         } else {
-          ExecOp::WriteExpr { expr, ctx, span }
+          let prog_idx = self.try_compile_expr(exprs, expr);
+          ExecOp::WriteExpr { expr, prog_idx, ctx, span }
         }
       }
-      _ => ExecOp::WriteExpr { expr, ctx, span },
+      _ => {
+        let prog_idx = self.try_compile_expr(exprs, expr);
+        ExecOp::WriteExpr { expr, prog_idx, ctx, span }
+      }
     }
   }
-  fn emit_block(&mut self, exprs: &[ExprNode], ir_ops: &[IrOp]) -> (u32, u32, u32) {
+  fn emit_block(&mut self, exprs: &[ExprNode], ir_ops: &[IrOp]) -> (u32, u32, (u32, u32, u32, u16, bool)) {
     let start = self.ops.len();
     self.ops.resize(start + ir_ops.len(), ExecOp::StaticHtml { off: 0, len: 0 });
-    let mut min_bytes = 0u32;
+    let mut est_bytes = 0u32;
+    let mut static_bytes = 0u32;
+    let mut static_fuel = 0u32;
+    let mut max_depth = 0u16;
+    let mut straight_line = true;
     for (i, op) in ir_ops.iter().enumerate() {
       let eop = match op {
         IrOp::StaticHtml(h) => {
-          min_bytes = min_bytes.saturating_add(h.len() as u32);
+          let l = h.len() as u32;
+          est_bytes = est_bytes.saturating_add(l);
+          static_bytes = static_bytes.saturating_add(l);
+          static_fuel = static_fuel.saturating_add(1);
           let (off, len) = self.push_pool(h);
           ExecOp::StaticHtml { off, len }
         }
         IrOp::TextExpr { expr, span, context } => {
+          est_bytes = est_bytes.saturating_add(8);
           let sp = self.push_span(*span);
-          self.lower_write(exprs, *expr, (*context).into(), sp)
+          let e = self.lower_write(exprs, *expr, (*context).into(), sp);
+          self.account_straight_line_op(&e, &mut static_fuel, &mut max_depth, &mut straight_line);
+          e
         }
         IrOp::RawExpr { expr, span } => {
+          est_bytes = est_bytes.saturating_add(8);
           let sp = self.push_span(*span);
-          self.lower_write(exprs, *expr, WriteCtx::Raw, sp)
+          let e = self.lower_write(exprs, *expr, WriteCtx::Raw, sp);
+          self.account_straight_line_op(&e, &mut static_fuel, &mut max_depth, &mut straight_line);
+          e
         }
         IrOp::SanitizedAttr { kind, parts, span } => {
+          straight_line = false;
+          est_bytes = est_bytes.saturating_add(32);
           let sp = self.push_span(*span);
           let (parts_start, parts_end, _) = self.emit_block(exprs, parts);
           let idx = self.sanitized.len() as u32;
@@ -468,33 +758,50 @@ impl ExecProgram {
           ExecOp::SanitizedAttr(idx)
         }
         IrOp::GuardedAttr { prefix, quote, parts, span } => {
-          let (prefix_off, prefix_len) = self.push_pool(prefix);
+          est_bytes = est_bytes.saturating_add(prefix.len() as u32 + 12);
           if let [IrOp::TextExpr { expr, span: expr_span, .. }] = parts.as_slice() {
+            let (prefix_quote_off, prefix_quote_len) = self.push_pool_with_char(prefix, *quote);
             let sp = self.push_span(*expr_span);
             let target = match exprs.get(expr.0 as usize) {
-              Some(ExprNode::Local(slot)) => GuardedTarget::Local(*slot),
+              Some(ExprNode::Local(slot)) => {
+                static_fuel = static_fuel.saturating_add(2);
+                max_depth = max_depth.max(1);
+                GuardedTarget::Local(*slot)
+              }
               Some(ExprNode::Var(name)) => {
+                static_fuel = static_fuel.saturating_add(2);
+                max_depth = max_depth.max(1);
                 let (field_off, field_len) = self.push_pool(name);
                 GuardedTarget::PropField { field_off, field_len, check_props_key: false }
               }
               Some(ExprNode::PropField(field)) => {
+                static_fuel = static_fuel.saturating_add(3);
+                max_depth = max_depth.max(2);
                 let (field_off, field_len) = self.push_pool(field);
                 GuardedTarget::PropField { field_off, field_len, check_props_key: true }
               }
               Some(ExprNode::Field(base, field)) => {
                 if let Some(ExprNode::Local(slot)) = exprs.get(base.0 as usize) {
+                  static_fuel = static_fuel.saturating_add(3);
+                  max_depth = max_depth.max(2);
                   let (field_off, field_len) = self.push_pool(field);
                   GuardedTarget::LocalField { slot: *slot, field_off, field_len }
                 } else {
+                  straight_line = false;
                   GuardedTarget::Expr(*expr)
                 }
               }
-              _ => GuardedTarget::Expr(*expr),
+              _ => {
+                straight_line = false;
+                GuardedTarget::Expr(*expr)
+              }
             };
             let idx = self.guarded_exprs.len() as u32;
-            self.guarded_exprs.push(GuardedExprExec { prefix_off, prefix_len, quote: *quote, target, span: sp });
+            self.guarded_exprs.push(GuardedExprExec { prefix_quote_off, prefix_quote_len, quote: *quote, target, span: sp });
             ExecOp::GuardedAttrExpr(idx)
           } else {
+            straight_line = false;
+            let (prefix_off, prefix_len) = self.push_pool(prefix);
             let sp = self.push_span(*span);
             let (parts_start, parts_end, _) = self.emit_block(exprs, parts);
             let idx = self.guarded.len() as u32;
@@ -503,6 +810,7 @@ impl ExecProgram {
           }
         }
         IrOp::Conditional { branches, else_ops } => {
+          straight_line = false;
           let default_span = branches.first().map_or(0, |(_, sp, _)| self.push_span(*sp));
           let mut b_exec = Vec::with_capacity(branches.len());
           for &(cond, sp, ref bops) in branches {
@@ -516,6 +824,7 @@ impl ExecProgram {
           ExecOp::Cond(idx)
         }
         IrOp::Loop { iterable, item_slot, index_slot, span, body, else_ops } => {
+          straight_line = false;
           if let Some(needed) = item_slot.checked_add(1) {
             self.max_slots = self.max_slots.max(needed);
           }
@@ -523,7 +832,7 @@ impl ExecProgram {
             self.max_slots = self.max_slots.max(needed);
           }
           let sp = self.push_span(*span);
-          let (body_start, body_end, body_min) = self.emit_block(exprs, body);
+          let (body_start, body_end, (est_body_bytes, body_static_fuel, body_static_bytes, body_max_depth, body_straight_line)) = self.emit_block(exprs, body);
           let (else_start, else_end, _) = self.emit_block(exprs, else_ops);
           let idx = self.loops.len() as u32;
           self.loops.push(LoopExec {
@@ -536,11 +845,16 @@ impl ExecProgram {
             body_end,
             else_start,
             else_end,
-            min_body_bytes: body_min,
+            est_body_bytes,
+            body_static_fuel,
+            body_static_bytes,
+            body_max_depth,
+            body_straight_line,
           });
           ExecOp::Loop(idx)
         }
         IrOp::SlotOutlet { name, fallback } => {
+          straight_line = false;
           let (has_name, name_off, name_len) = match name {
             Some(n) => {
               let (o, l) = self.push_pool(n);
@@ -554,7 +868,39 @@ impl ExecProgram {
           ExecOp::SlotOutlet(idx)
         }
         IrOp::ComponentCall { name, props, slots } => {
+          straight_line = false;
           let (name_off, name_len) = self.push_pool(name);
+          let mut fast_props = Vec::with_capacity(props.len());
+          for (k, arg) in props {
+            let (ko, kl) = self.push_pool(k);
+            let farg = match arg {
+              PropArg::Static(v) => FastPropArg::Static(v.clone()),
+              PropArg::Expr { expr, span } => {
+                let sp = self.push_span(*span);
+                match exprs.get(expr.0 as usize) {
+                  Some(ExprNode::Local(slot)) => FastPropArg::Local { slot: *slot, span: sp },
+                  Some(ExprNode::Var(vn)) => {
+                    let (fo, fl) = self.push_pool(vn);
+                    FastPropArg::PropField { field_off: fo, field_len: fl, check_props_key: false, span: sp }
+                  }
+                  Some(ExprNode::PropField(pf)) => {
+                    let (fo, fl) = self.push_pool(pf);
+                    FastPropArg::PropField { field_off: fo, field_len: fl, check_props_key: true, span: sp }
+                  }
+                  Some(ExprNode::Field(base, field)) => {
+                    if let Some(ExprNode::Local(slot)) = exprs.get(base.0 as usize) {
+                      let (fo, fl) = self.push_pool(field);
+                      FastPropArg::LocalField { slot: *slot, field_off: fo, field_len: fl, span: sp }
+                    } else {
+                      FastPropArg::Expr { expr: *expr, span: sp }
+                    }
+                  }
+                  _ => FastPropArg::Expr { expr: *expr, span: sp },
+                }
+              }
+            };
+            fast_props.push((ko, kl, farg));
+          }
           let mut slot_ranges = Vec::with_capacity(slots.len());
           for (sname, sops) in slots {
             let (so, sl) = self.push_pool(sname);
@@ -562,13 +908,43 @@ impl ExecProgram {
             slot_ranges.push((so, sl, ss, se));
           }
           let idx = self.components.len() as u32;
-          self.components.push(ComponentExec { name_off, name_len, props: props.clone(), slots: slot_ranges });
+          self.components.push(ComponentExec { name_off, name_len, props: fast_props, slots: slot_ranges });
           ExecOp::ComponentCall(idx)
         }
       };
       self.ops[start + i] = eop;
     }
-    (start as u32, (start + ir_ops.len()) as u32, min_bytes)
+    (start as u32, (start + ir_ops.len()) as u32, (est_bytes, static_fuel, static_bytes, max_depth, straight_line))
+  }
+  fn account_straight_line_op(&self, op: &ExecOp, static_fuel: &mut u32, max_depth: &mut u16, straight_line: &mut bool) {
+    match *op {
+      ExecOp::WriteLocal { .. } => {
+        *static_fuel = static_fuel.saturating_add(2);
+        *max_depth = (*max_depth).max(1);
+      }
+      ExecOp::WriteLocalField { .. } => {
+        *static_fuel = static_fuel.saturating_add(3);
+        *max_depth = (*max_depth).max(2);
+      }
+      ExecOp::WritePropField { check_props_key, .. } => {
+        *static_fuel = static_fuel.saturating_add(if check_props_key { 3 } else { 2 });
+        *max_depth = (*max_depth).max(if check_props_key { 2 } else { 1 });
+      }
+      ExecOp::WriteLocalAddInt { .. } => {
+        *static_fuel = static_fuel.saturating_add(4);
+        *max_depth = (*max_depth).max(2);
+      }
+      ExecOp::WriteLocalFieldTernary(_) => {
+        *static_fuel = static_fuel.saturating_add(5);
+        *max_depth = (*max_depth).max(2);
+      }
+      ExecOp::WriteExpr { prog_idx, .. } if prog_idx != u32::MAX => {
+        let ep = self.expr_progs[prog_idx as usize];
+        *static_fuel = static_fuel.saturating_add(1).saturating_add(u32::from(ep.static_fuel));
+        *max_depth = (*max_depth).max(ep.max_depth);
+      }
+      _ => *straight_line = false,
+    }
   }
 }
 
@@ -641,10 +1017,17 @@ impl CompiledTemplate {
     // Validate expr arena DAG acyclicity, child bounds, and max_depth.
     // Fast path: compiler always emits exprs in topological order (child.0 < idx).
     let mut has_host_call = false;
-    let mut depths = vec![0u32; len];
+    let mut expr_lit_bytes = 0usize;
+    let mut stack_depths = [0u16; 64];
+    let use_stack = len <= stack_depths.len() && max_depth < u16::MAX as usize;
+    let mut heap_depths: Vec<u32> = if use_stack { Vec::new() } else { vec![0u32; len] };
     let mut topo_ok = true;
     for (idx, node) in self.exprs.iter().enumerate() {
-      has_host_call |= matches!(node, ExprNode::Call { .. });
+      match node {
+        ExprNode::Call { .. } => has_host_call = true,
+        ExprNode::Literal(TemplateValue::String(s)) => expr_lit_bytes = expr_lit_bytes.saturating_add(s.len()),
+        _ => {}
+      }
       if topo_ok {
         let mut max_child = 0u32;
         let mut child_err = None;
@@ -654,7 +1037,8 @@ impl CompiledTemplate {
           }
           let cidx = cid.0 as usize;
           if cidx < idx {
-            max_child = max_child.max(depths[cidx]);
+            let cd = if use_stack { u32::from(stack_depths[cidx]) } else { heap_depths[cidx] };
+            max_child = max_child.max(cd);
           } else if cidx >= len {
             child_err = Some(TemplateError::Codec(format!("expression index {} out of bounds (len {len})", cid.0)));
           } else {
@@ -669,14 +1053,18 @@ impl CompiledTemplate {
           if d as usize > max_depth {
             return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: max_depth }, SourceSpan::default()));
           }
-          depths[idx] = d;
+          if use_stack {
+            stack_depths[idx] = d as u16;
+          } else {
+            heap_depths[idx] = d;
+          }
         }
       }
     }
     if !topo_ok {
       // Fallback: iterative 3-color DFS for out-of-order or cyclic DAGs.
       let mut state = vec![0u8; len];
-      depths.fill(0);
+      let mut depths = vec![0u32; len];
       let mut stack: Vec<(usize, bool)> = Vec::new();
       for root in 0..len {
         if state[root] != 0 {
@@ -723,7 +1111,7 @@ impl CompiledTemplate {
         }
       }
     }
-    let (mut summary, estimated_size) = walk_ops_summary(self.frontmatter.as_ref(), &self.exprs, &self.ops, Some(max_depth), Some(self.fm_slots), |id| check_id(id).map(|_| ()))?;
+    let (mut summary, estimated_size) = walk_ops_summary(self.frontmatter.as_ref(), len, expr_lit_bytes, &self.ops, Some(max_depth), Some(self.fm_slots), |id| check_id(id).map(|_| ()))?;
     summary.has_host_call = has_host_call;
     self.estimated_size = estimated_size;
     self.inline_summary = summary;

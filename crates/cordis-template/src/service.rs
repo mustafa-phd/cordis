@@ -322,10 +322,34 @@ impl TemplateService {
     self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))
   }
   fn eval_entry_with_limits(&self, entry: &ResolvedEntry, props: &HashMap<String, TemplateValue>, limits: VmLimits, cancel: Option<&Arc<AtomicBool>>) -> Result<String, TemplateError> {
-    let hosts = self.hosts.load();
-    let ctx =
-      EvalCtx { components: &entry.graph.components, hosts: &hosts, limits, max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH, async_slots: None, scoped_components: Some(&entry.graph.scoped), cancel };
-    eval_to_string(&entry.tpl, props, ctx)
+    static EMPTY_HOSTS: std::sync::LazyLock<HostRegistry> = std::sync::LazyLock::new(HostRegistry::new);
+    let root_children = (!entry.root_children.is_empty()).then_some(entry.root_children.as_slice());
+    if entry.has_host_call {
+      let hosts = self.hosts.load();
+      let ctx = EvalCtx {
+        components: &entry.graph.components,
+        hosts: &hosts,
+        limits,
+        max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH,
+        async_slots: None,
+        scoped_components: Some(&entry.graph.scoped),
+        root_children,
+        cancel,
+      };
+      eval_to_string(&entry.tpl, props, ctx)
+    } else {
+      let ctx = EvalCtx {
+        components: &entry.graph.components,
+        hosts: &EMPTY_HOSTS,
+        limits,
+        max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH,
+        async_slots: None,
+        scoped_components: Some(&entry.graph.scoped),
+        root_children,
+        cancel,
+      };
+      eval_to_string(&entry.tpl, props, ctx)
+    }
   }
   fn eval_entry(&self, entry: &ResolvedEntry, props: &HashMap<String, TemplateValue>, cancel: Option<&Arc<AtomicBool>>) -> Result<String, TemplateError> {
     self.eval_entry_with_limits(entry, props, self.limits, cancel)
@@ -353,7 +377,11 @@ impl TemplateService {
     if cancel.is_some_and(|f| f.load(AtomicOrdering::Relaxed)) {
       return Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()));
     }
-    let entry = self.resolve_for_render(path, namespace)?;
+    let norm = normalize_path_cow(path);
+    if let Some(res) = self.resolved.with_cached(&norm, namespace, |entry| Ok(TemplateResponse { digest: entry.tpl.hash, html: self.eval_entry(entry, props, cancel)? })) {
+      return res;
+    }
+    let entry = self.resolve_for_render(&norm, namespace)?;
     Ok(TemplateResponse { digest: entry.tpl.hash, html: self.eval_entry(&entry, props, cancel)? })
   }
   #[cfg(not(target_arch = "wasm32"))]
