@@ -2174,7 +2174,7 @@ async fn mismatched_emits_and_bails_preserve_once_listeners_across_all_dispatche
     )
     .unwrap();
   let (tma_bad_out, tma_rep_mm) = root.emit_mut_async_traced::<MutAsyncMismatch>(9).await;
-  assert_eq!(tma_bad_out, Some(9));
+  assert_eq!(tma_bad_out, None);
   assert!(tma_rep_mm.has_errors());
   assert_eq!(root.listener_count_of::<MutAsyncEv>(), 1);
   let (tma_ok_out, tma_rep_ok) = root.emit_mut_async_traced::<MutAsyncEv>(Vec::new()).await;
@@ -5232,4 +5232,657 @@ fn id_path_deep_over_4_nested_scopes_preserves_ancestry_and_sibling_isolation() 
 
   s4.emit::<Ping>(&3).unwrap();
   assert_eq!(*hits.lock().unwrap(), vec!["root", "s4"]);
+}
+
+#[test]
+fn work_item_1_iterative_visit_multi_deep_segments_and_seen_leaves_overflow() {
+  let root = Context::new();
+  // Register > 8 matching patterns with non-leaf `**` so both `visit_multi` and `SeenLeaves` FastSet overflow are exercised.
+  let patterns = ["**.end", "a.**.end", "*.**.end", "a.*.**.end", "*.*.**.end", "a.a.**.end", "a.*.*.**.end", "*.a.**.end", "*.*.*.**.end", "a.a.a.**.end", "a.a.*.**.end", "a.*.a.**.end"];
+  let mut disps = Vec::new();
+  for pat in patterns {
+    disps.push(root.on_pattern_default(pat, |_| Ok(())).unwrap());
+  }
+
+  // Run on a 512 KiB stack thread with a 25,000-segment event name; recursive visit_multi would overflow immediately.
+  let deep_match = format!("{}end", "a.".repeat(24_999));
+  let deep_miss = format!("{}miss", "a.".repeat(24_999));
+  let root_t = root.clone();
+  let handle = std::thread::Builder::new()
+    .stack_size(512 * 1024)
+    .spawn(move || {
+      assert_eq!(root_t.listener_count(&deep_match), patterns.len());
+      assert_eq!(root_t.listeners(&deep_match).len(), patterns.len());
+      assert_eq!(root_t.listener_count(&deep_miss), 0);
+    })
+    .unwrap();
+  handle.join().unwrap();
+  drop(disps);
+}
+
+#[test]
+fn work_item_2_concurrent_wildcard_churn_never_skips_active_wildcard() {
+  cordis_core::event_key!(PermWildOnly => "perm/wild/only", u64);
+  cordis_core::event_key!(PermWithExact => "perm/with/exact", u64);
+
+  let root = Context::new();
+  let wild_only_hits = Arc::new(AtomicUsize::new(0));
+  let wild_exact_hits = Arc::new(AtomicUsize::new(0));
+  let exact_hits = Arc::new(AtomicUsize::new(0));
+
+  let w1 = Arc::clone(&wild_only_hits);
+  let _d_perm1 = root
+    .on_pattern_default("perm/wild/*", move |_| {
+      w1.fetch_add(1, Ordering::Relaxed);
+      Ok(())
+    })
+    .unwrap();
+  let w2 = Arc::clone(&wild_exact_hits);
+  let _d_perm2 = root
+    .on_pattern_default("perm/with/*", move |_| {
+      w2.fetch_add(1, Ordering::Relaxed);
+      Ok(())
+    })
+    .unwrap();
+  let ex = Arc::clone(&exact_hits);
+  let _d_exact = root
+    .on_default::<PermWithExact, _>(move |_| {
+      ex.fetch_add(1, Ordering::Relaxed);
+      Ok(())
+    })
+    .unwrap();
+
+  let stop = Arc::new(AtomicBool::new(false));
+  let start = Arc::new(Barrier::new(8));
+  let mut churners = Vec::new();
+  for t in 0..4usize {
+    let r = root.clone();
+    let s = Arc::clone(&stop);
+    let b = Arc::clone(&start);
+    churners.push(std::thread::spawn(move || {
+      b.wait();
+      let mut i = 0usize;
+      while !s.load(Ordering::Relaxed) {
+        let pat = format!("churn-{t}-{}/*", i & 31);
+        let d = r.on_pattern_default(pat, |_| Ok(())).unwrap();
+        d.dispose_sync().unwrap();
+        i = i.wrapping_add(1);
+      }
+    }));
+  }
+
+  const EMITS_PER_THREAD: usize = 2_000;
+  let mut emitters = Vec::new();
+  for _ in 0..4usize {
+    let r = root.clone();
+    let b = Arc::clone(&start);
+    emitters.push(std::thread::spawn(move || {
+      b.wait();
+      for i in 0..EMITS_PER_THREAD {
+        r.emit::<PermWildOnly>(&(i as u64)).unwrap();
+        r.emit::<PermWithExact>(&(i as u64)).unwrap();
+      }
+    }));
+  }
+
+  for h in emitters {
+    h.join().unwrap();
+  }
+  stop.store(true, Ordering::Relaxed);
+  for h in churners {
+    h.join().unwrap();
+  }
+
+  assert_eq!(wild_only_hits.load(Ordering::SeqCst), 4 * EMITS_PER_THREAD);
+  assert_eq!(wild_exact_hits.load(Ordering::SeqCst), 4 * EMITS_PER_THREAD);
+  assert_eq!(exact_hits.load(Ordering::SeqCst), 4 * EMITS_PER_THREAD);
+}
+
+#[test]
+fn work_item_3_capped_listener_concurrent_claim_and_disposal_exact_budget() {
+  const THREADS: usize = 8;
+  const BUDGET: usize = 10;
+
+  // Part A: concurrent claims on a capped (max_calls > 1) listener never drop valid invocations.
+  for _ in 0..40 {
+    let root = Context::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&calls);
+    let _d = root
+      .on::<Ping, _>(
+        move |_| {
+          c.fetch_add(1, Ordering::Relaxed);
+          Ok(())
+        },
+        EventOptions::max_calls(BUDGET),
+      )
+      .unwrap();
+
+    let bar = Arc::new(Barrier::new(THREADS));
+    let mut handles = Vec::with_capacity(THREADS);
+    for _ in 0..THREADS {
+      let r = root.clone();
+      let b = Arc::clone(&bar);
+      handles.push(std::thread::spawn(move || {
+        b.wait();
+        for i in 0..10 {
+          r.emit::<Ping>(&i).unwrap();
+        }
+      }));
+    }
+    for h in handles {
+      h.join().unwrap();
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), BUDGET);
+    assert_eq!(root.listener_count_of::<Ping>(), 0);
+    assert!(!root.has_any_hooks());
+  }
+
+  // Part B: concurrent capped claims racing with dispose_sync never exceed budget or underflow live_hooks.
+  for _ in 0..40 {
+    let root = Context::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&calls);
+    let disp = root
+      .on::<Ping, _>(
+        move |_| {
+          c.fetch_add(1, Ordering::Relaxed);
+          Ok(())
+        },
+        EventOptions::max_calls(4),
+      )
+      .unwrap();
+
+    let bar = Arc::new(Barrier::new(5));
+    let mut handles = Vec::with_capacity(5);
+    for _ in 0..4 {
+      let r = root.clone();
+      let b = Arc::clone(&bar);
+      handles.push(std::thread::spawn(move || {
+        b.wait();
+        for i in 0..4 {
+          r.emit::<Ping>(&i).unwrap();
+        }
+      }));
+    }
+    let b_disp = Arc::clone(&bar);
+    handles.push(std::thread::spawn(move || {
+      b_disp.wait();
+      let _ = disp.dispose_sync();
+    }));
+    for h in handles {
+      h.join().unwrap();
+    }
+    assert!(calls.load(Ordering::SeqCst) <= 4);
+    assert_eq!(root.listener_count_of::<Ping>(), 0);
+    assert!(!root.has_any_hooks());
+  }
+}
+
+#[tokio::test]
+async fn work_item_4_cascade_async_sync_next_reentry_and_midflight_cancellation_cleanup() {
+  // Part A: synchronous next() re-entry inside capped cascade middleware must not deadlock.
+  let root = Context::new();
+  let _d1 = root
+    .on_cascade_async::<CascadeEv, _>(
+      |p, next| {
+        // Call next() synchronously BEFORE returning the BoxFuture.
+        let fut = next();
+        Box::pin(async move {
+          let inner = fut.await?;
+          Ok(format!("outer({p}:{inner})"))
+        })
+      },
+      EventOptions::max_calls(1).with_priority(1),
+    )
+    .unwrap();
+  let _d2 = root
+    .on_cascade_async::<CascadeEv, _>(
+      |_, next| {
+        let fut = next();
+        Box::pin(async move {
+          let inner = fut.await?;
+          Ok(format!("mid({inner})"))
+        })
+      },
+      EventOptions::max_calls(1).with_priority(2),
+    )
+    .unwrap();
+
+  let out = root.cascade_async::<CascadeEv, _>(Arc::new("req".into()), || Box::pin(async { Ok("core".into()) })).await.unwrap();
+  assert_eq!(out, "outer(req:mid(core))");
+  assert_eq!(root.listener_count_of::<CascadeEv>(), 0);
+  assert!(!root.has_any_hooks());
+
+  // Part B: dropping/cancelling cascade_async mid-flight cleans up exhausted capped hooks, abort subs, and fiber effects.
+  let root2 = Context::new();
+  let ac = AbortController::new();
+  let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+  let (_release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+  let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+  let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+  let _d_cap = root2
+    .on_cascade_async::<CascadeEv, _>(
+      move |_, next| {
+        let etx = entered_tx.lock().unwrap().take();
+        let rrx = release_rx.lock().unwrap().take();
+        Box::pin(async move {
+          if let Some(tx) = etx {
+            let _ = tx.send(());
+          }
+          if let Some(rx) = rrx {
+            let _ = rx.await;
+          }
+          next().await
+        })
+      },
+      EventOptions::max_calls(1).with_signal(ac.signal()),
+    )
+    .unwrap();
+
+  assert_eq!(root2.listener_count_of::<CascadeEv>(), 1);
+  {
+    let mut fut = Box::pin(root2.cascade_async::<CascadeEv, _>(Arc::new("cancel".into()), || Box::pin(async { Ok("core".into()) })));
+    tokio::select! {
+      _ = &mut fut => panic!("cascade should still be suspended"),
+      _ = entered_rx => {}
+    }
+    // Dropping `fut` here cancels cascade_async mid-flight.
+    drop(fut);
+  }
+  assert_eq!(root2.listener_count_of::<CascadeEv>(), 0);
+  assert!(!root2.has_any_hooks());
+}
+
+#[test]
+fn work_item_5_fast_slice_disposal_abort_tls_teardown_and_zero_worker_retention() {
+  struct DropFlag(Arc<AtomicUsize>);
+  impl Drop for DropFlag {
+    fn drop(&mut self) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  // Part A: single-listener FastSlice::One respects disposal and AbortSignal immediately.
+  let root = Context::new();
+  let hits = Arc::new(AtomicUsize::new(0));
+  let h1 = Arc::clone(&hits);
+  let ac = AbortController::new();
+  let _d = root
+    .on::<Ping, _>(
+      move |_| {
+        h1.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      },
+      EventOptions::signal(ac.signal()),
+    )
+    .unwrap();
+  for i in 0..32 {
+    root.emit::<Ping>(&i).unwrap();
+  }
+  assert_eq!(hits.load(Ordering::SeqCst), 32);
+  ac.abort();
+  root.emit::<Ping>(&99).unwrap();
+  assert_eq!(hits.load(Ordering::SeqCst), 32);
+
+  // Part B: emitting during thread-local teardown never panics.
+  let td_hits = Arc::new(AtomicUsize::new(0));
+  let td_root = Context::new();
+  let td_c = Arc::clone(&td_hits);
+  let _d_td = td_root
+    .on_default::<Ping, _>(move |_| {
+      td_c.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  struct EmitOnTlsDrop(Option<Context>);
+  impl Drop for EmitOnTlsDrop {
+    fn drop(&mut self) {
+      if let Some(ctx) = self.0.take() {
+        ctx.emit::<Ping>(&7).unwrap();
+      }
+    }
+  }
+  thread_local! {
+    static TEARDOWN_EMITTER: std::cell::RefCell<EmitOnTlsDrop> = const { std::cell::RefCell::new(EmitOnTlsDrop(None)) };
+  }
+  let td_r = td_root.clone();
+  std::thread::spawn(move || {
+    for i in 0..32 {
+      td_r.emit::<Ping>(&i).unwrap();
+    }
+    TEARDOWN_EMITTER.with(|cell| {
+      cell.borrow_mut().0 = Some(td_r);
+    });
+  })
+  .join()
+  .unwrap();
+  assert_eq!(td_hits.load(Ordering::SeqCst), 33);
+
+  // Part C: parked worker thread does not retain strong Arc<HookSnap> after dispose or bus drop.
+  let drops = Arc::new(AtomicUsize::new(0));
+  let bus_root = Context::new();
+  let flag = DropFlag(Arc::clone(&drops));
+  let disp = bus_root
+    .on_default::<Ping, _>(move |_| {
+      let _ = &flag;
+      Ok(())
+    })
+    .unwrap();
+  let warmed = Arc::new(Barrier::new(2));
+  let release = Arc::new(Barrier::new(2));
+  let w_root = bus_root.clone();
+  let w_warmed = Arc::clone(&warmed);
+  let w_rel = Arc::clone(&release);
+  let worker = std::thread::spawn(move || {
+    for i in 0..64 {
+      w_root.emit::<Ping>(&i).unwrap();
+    }
+    drop(w_root);
+    w_warmed.wait();
+    // Worker stays parked and never emits again while main thread checks DropFlag.
+    w_rel.wait();
+  });
+  warmed.wait();
+  disp.dispose_sync().unwrap();
+  assert_eq!(drops.load(Ordering::SeqCst), 1, "listener must drop immediately even while worker thread is still parked");
+  release.wait();
+  worker.join().unwrap();
+}
+
+#[tokio::test]
+async fn work_item_6_promoted_first_listener_removal_and_cascade_panic_isolation() {
+  // Part A: promoted first listener (Single -> OnePrio and Single -> Multi) removes cleanly in O(1).
+  let root = Context::new();
+  let count = Arc::new(AtomicUsize::new(0));
+  let first = root
+    .on_default::<Ping, _>({
+      let c = Arc::clone(&count);
+      move |_| {
+        c.fetch_add(1000, Ordering::Relaxed);
+        Ok(())
+      }
+    })
+    .unwrap();
+  let mut rest = Vec::new();
+  for i in 0..100 {
+    let c = Arc::clone(&count);
+    let prio = if i < 50 { 0 } else { 1 };
+    rest.push(
+      root
+        .on::<Ping, _>(
+          move |_| {
+            c.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+          },
+          EventOptions::priority(prio),
+        )
+        .unwrap(),
+    );
+  }
+  first.dispose_sync().unwrap();
+  assert_eq!(root.listener_count_of::<Ping>(), 100);
+  root.emit::<Ping>(&1).unwrap();
+  assert_eq!(count.load(Ordering::SeqCst), 100);
+  drop(rest);
+
+  // Part B: cascade_async catches both sync panics and async panics without double Box::pin.
+  let sync_panic_root = Context::new();
+  let _ds = sync_panic_root
+    .on_cascade_async_default::<CascadeEv, _>(|_, _| -> cordis_core::BoxFuture<'static, Result<String, CoreError>> {
+      panic!("sync-cascade-boom");
+    })
+    .unwrap();
+  let err_sync = sync_panic_root.cascade_async::<CascadeEv, _>(Arc::new("x".into()), || Box::pin(async { Ok("ok".into()) })).await.unwrap_err();
+  assert!(matches!(err_sync, CoreError::Panic(m) if m.contains("sync-cascade-boom")));
+
+  let async_panic_root = Context::new();
+  let _da = async_panic_root
+    .on_cascade_async_default::<CascadeEv, _>(|_, _| {
+      Box::pin(async move {
+        panic!("async-cascade-boom");
+      })
+    })
+    .unwrap();
+  let err_async = async_panic_root.cascade_async::<CascadeEv, _>(Arc::new("x".into()), || Box::pin(async { Ok("ok".into()) })).await.unwrap_err();
+  assert!(matches!(err_async, CoreError::Panic(m) if m.contains("async-cascade-boom")));
+}
+
+#[tokio::test]
+async fn work_item_7_async_parallel_lazy_claim_and_traced_mut_async_mismatch_prior_error() {
+  // Part A: emit_async_parallel slow path claims lazily so disposed listeners do not run.
+  let root = Context::new();
+  let ran_second = Arc::new(AtomicBool::new(false));
+  let second_disp: Arc<Mutex<Option<Disposable>>> = Arc::new(Mutex::new(None));
+  let sd_cb = Arc::clone(&second_disp);
+  let _d1 = root
+    .once_async::<AsyncEv, _, _>(
+      move |_| {
+        let sd = Arc::clone(&sd_cb);
+        async move {
+          if let Some(d) = sd.lock().unwrap().take() {
+            d.dispose_sync().unwrap();
+          }
+          Ok(())
+        }
+      },
+      EventOptions::priority(1),
+    )
+    .unwrap();
+  let r2 = Arc::clone(&ran_second);
+  let d2 = root
+    .once_async::<AsyncEv, _, _>(
+      move |_| {
+        let r2 = Arc::clone(&r2);
+        async move {
+          r2.store(true, Ordering::SeqCst);
+          Ok(())
+        }
+      },
+      EventOptions::priority(2),
+    )
+    .unwrap();
+  *second_disp.lock().unwrap() = Some(d2);
+
+  root.emit_async_parallel::<AsyncEv>(Arc::new(1), 1).await.unwrap();
+  assert!(!ran_second.load(Ordering::SeqCst), "disposed listener must not run in parallel slow path");
+
+  // Part B: cancelling emit_async_parallel mid-flight does not consume unstarted capped hooks.
+  let root_c = Context::new();
+  let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+  let (_hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+  let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+  let hold_rx = Arc::new(Mutex::new(Some(hold_rx)));
+  let _dc1 = root_c
+    .once_async::<AsyncEv, _, _>(
+      move |_| {
+        let etx = entered_tx.lock().unwrap().take();
+        let hrx = hold_rx.lock().unwrap().take();
+        async move {
+          if let Some(tx) = etx {
+            let _ = tx.send(());
+          }
+          if let Some(rx) = hrx {
+            let _ = rx.await;
+          }
+          Ok(())
+        }
+      },
+      EventOptions::priority(1),
+    )
+    .unwrap();
+  let second_count = Arc::new(AtomicUsize::new(0));
+  let sc = Arc::clone(&second_count);
+  let _dc2 = root_c
+    .once_async::<AsyncEv, _, _>(
+      move |_| {
+        let sc = Arc::clone(&sc);
+        async move {
+          sc.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        }
+      },
+      EventOptions::priority(2),
+    )
+    .unwrap();
+  {
+    let mut fut = Box::pin(root_c.emit_async_parallel::<AsyncEv>(Arc::new(1), 1));
+    tokio::select! {
+      _ = &mut fut => panic!("parallel emit should still be awaiting first listener"),
+      _ = entered_rx => {}
+    }
+    drop(fut);
+  }
+  assert_eq!(second_count.load(Ordering::SeqCst), 0);
+  assert_eq!(root_c.listener_count_of::<AsyncEv>(), 1, "unstarted once listener must remain alive");
+  root_c.emit_async::<AsyncEv>(Arc::new(2)).await.unwrap();
+  assert_eq!(second_count.load(Ordering::SeqCst), 1);
+
+  // Part C: incompatible listener in emit_mut_async_traced clears `cur` so subsequent listeners skip with PriorError.
+  cordis_core::event_key!(MutAsyncEdge => "test/mut-async-edge", MutAsyncMode, Vec<String>);
+  cordis_core::event_key!(SyncWrongOnMutAsync => "test/mut-async-edge", SyncMode, Vec<String>);
+
+  let root_m = Context::new();
+  let _bad = root_m.on::<SyncWrongOnMutAsync, _>(|_| Ok(()), EventOptions::priority(1).with_label("bad-sync")).unwrap();
+  let ran_after = Arc::new(AtomicBool::new(false));
+  let ra = Arc::clone(&ran_after);
+  let _good = root_m
+    .on_mut_async::<MutAsyncEdge, _, _>(
+      move |mut p, c| {
+        let ra = Arc::clone(&ra);
+        async move {
+          ra.store(true, Ordering::SeqCst);
+          p.push("should-not-run".into());
+          Ok((p, c))
+        }
+      },
+      EventOptions::priority(2).with_label("good-after"),
+    )
+    .unwrap();
+
+  let (out, report) = root_m.emit_mut_async_traced::<MutAsyncEdge>(Vec::new()).await;
+  assert_eq!(out, None);
+  assert!(!ran_after.load(Ordering::SeqCst));
+  assert_eq!(report.called.len(), 1);
+  assert!(report.called[0].error.is_some());
+  assert_eq!(report.skipped.len(), 1);
+  assert_eq!(report.skipped[0].label.as_deref(), Some("good-after"));
+  assert_eq!(report.skipped[0].reason, SkipReason::PriorError);
+}
+
+#[tokio::test]
+async fn work_item_8_ambient_event_bus_tracing_session_and_manual_toggle() {
+  use cordis_core::prelude::{EventTraceReport, EventTraceSession};
+
+  cordis_core::event_key!(TraceSyncEv => "trace/sync", i32);
+  cordis_core::event_key!(TraceUnusedEv => "trace/unused", i32);
+  cordis_core::event_key!(TraceOrphanEv => "trace/orphan", i32);
+  cordis_core::event_key!(TraceMutEv => "trace/mut", MutSyncMode, i32);
+  cordis_core::event_key!(TraceAsyncEv => "trace/async", AsyncMode, i32);
+  cordis_core::event_key!(TraceMutAsyncEv => "trace/mut-async", MutAsyncMode, i32);
+  cordis_core::event_key!(TraceBailEv => "trace/bail", SyncMode, i32, Option<i32>);
+  cordis_core::event_key!(TraceAsyncBailEv => "trace/async-bail", AsyncMode, i32, Option<i32>);
+  cordis_core::event_key!(TraceCascadeEv => "trace/cascade", AsyncCascadeMode, i32, i32);
+
+  let root = Context::new();
+  let child = root.with_child_scope();
+  assert!(!root.is_event_tracing_enabled());
+
+  let _d_sync = root.on::<TraceSyncEv, _>(|_| Ok(()), EventOptions::default().with_label("sync-ok")).unwrap();
+  let _d_oos = child.on::<TraceSyncEv, _>(|_| Ok(()), EventOptions::default().with_label("child-oos")).unwrap();
+  let _d_unused = root.on::<TraceUnusedEv, _>(|_| Ok(()), EventOptions::default().with_label("never-called")).unwrap();
+  let _d_mut1 = root
+    .on_mut::<TraceMutEv, _>(
+      |v, c| {
+        *v += 1;
+        c.stop_propagation();
+        Ok(())
+      },
+      EventOptions::priority(1).with_label("mut-stopper"),
+    )
+    .unwrap();
+  let _d_mut2 = root
+    .on_mut::<TraceMutEv, _>(
+      |v, _| {
+        *v += 10;
+        Ok(())
+      },
+      EventOptions::priority(2).with_label("mut-skipped"),
+    )
+    .unwrap();
+  let _d_async = root.on_async::<TraceAsyncEv, _, _>(|_| async { Ok(()) }, EventOptions::default().with_label("async-ok")).unwrap();
+  let _d_ma = root.on_mut_async::<TraceMutAsyncEv, _, _>(|v, c| async move { Ok((v + 1, c)) }, EventOptions::default().with_label("mut-async-ok")).unwrap();
+  let _d_bail = root.on::<TraceBailEv, _>(|v| Ok(Some(*v * 2)), EventOptions::default().with_label("bail-hit")).unwrap();
+  let _d_abail = root.on_async::<TraceAsyncBailEv, _, _>(|v| async move { Ok(Some(*v * 3)) }, EventOptions::default().with_label("abail-hit")).unwrap();
+  let _d_casc = root.on_cascade_async::<TraceCascadeEv, _>(|v, next| Box::pin(async move { Ok(next().await? + *v) }), EventOptions::default().with_label("casc-ok")).unwrap();
+
+  // Emits before tracing is enabled are not recorded.
+  root.emit::<TraceSyncEv>(&1).unwrap();
+  assert!(root.event_trace_report().is_empty());
+
+  // Scoped RAII EventTraceSession.
+  let session: EventTraceSession = root.trace_events();
+  assert!(root.is_event_tracing_enabled());
+
+  root.emit::<TraceSyncEv>(&2).unwrap();
+  root.emit::<TraceOrphanEv>(&3).unwrap();
+  root.emit::<TraceOrphanEv>(&4).unwrap(); // duplicate orphan should dedup in orphaned_events
+  let mut mv = 0;
+  assert!(root.emit_mut::<TraceMutEv>(&mut mv).unwrap());
+  assert_eq!(mv, 1);
+  root.emit_async::<TraceAsyncEv>(Arc::new(5)).await.unwrap();
+  root.emit_async_parallel::<TraceAsyncEv>(Arc::new(6), 2).await.unwrap();
+  let (mav, _) = root.emit_mut_async::<TraceMutAsyncEv>(7).await.unwrap();
+  assert_eq!(mav, 8);
+  assert_eq!(root.bail::<TraceBailEv, _>(&9).unwrap(), Some(18));
+  assert_eq!(root.bail_async::<TraceAsyncBailEv, _>(Arc::new(9)).await.unwrap(), Some(27));
+  assert_eq!(root.cascade_async::<TraceCascadeEv, _>(Arc::new(4), || Box::pin(async { Ok(10) })).await.unwrap(), 14);
+
+  let report: EventTraceReport = session.finish();
+  assert!(!root.is_event_tracing_enabled(), "dropping EventTraceSession must disable tracing");
+  assert_eq!(report.dispatch_count(), 10);
+  assert!(!report.has_errors());
+  assert!(report.has_orphaned_events());
+  assert_eq!(report.orphaned_events, vec![TraceOrphanEv::NAME.to_owned()]);
+
+  let called_labels: Vec<&str> = report.called.iter().filter_map(|t| t.label.as_deref()).collect();
+  assert!(called_labels.contains(&"sync-ok"));
+  assert!(called_labels.contains(&"mut-stopper"));
+  assert!(called_labels.contains(&"async-ok"));
+  assert!(called_labels.contains(&"mut-async-ok"));
+  assert!(called_labels.contains(&"bail-hit"));
+  assert!(called_labels.contains(&"abail-hit"));
+  assert!(called_labels.contains(&"casc-ok"));
+
+  assert!(report.skipped.iter().any(|s| s.label.as_deref() == Some("child-oos") && s.reason == SkipReason::OutOfScope));
+  assert!(report.skipped.iter().any(|s| s.label.as_deref() == Some("mut-skipped") && s.reason == SkipReason::PropagationStopped));
+
+  let not_called_labels: Vec<&str> = report.not_called.iter().filter_map(|l| l.label.as_deref()).collect();
+  assert!(not_called_labels.contains(&"never-called"));
+  assert!(not_called_labels.contains(&"child-oos"));
+  assert!(not_called_labels.contains(&"mut-skipped"));
+  assert!(!not_called_labels.contains(&"sync-ok"));
+
+  // Serde roundtrip on EventTraceReport.
+  let encoded = postcard::to_allocvec(&report).unwrap();
+  let decoded: EventTraceReport = postcard::from_bytes(&encoded).unwrap();
+  assert_eq!(decoded, report);
+
+  // Manual toggle + clear_event_trace + nested sessions.
+  root.set_event_tracing(true);
+  assert!(root.is_event_tracing_enabled());
+  root.emit::<TraceOrphanEv>(&1).unwrap();
+  assert_eq!(root.event_trace_report().dispatch_count(), 1);
+  {
+    let nested = root.trace_events();
+    root.emit::<TraceSyncEv>(&2).unwrap();
+    assert_eq!(nested.report().dispatch_count(), 1);
+  }
+  // Manual toggle keeps tracing active even after nested session drops.
+  assert!(root.is_event_tracing_enabled());
+  root.set_event_tracing(false);
+  assert!(!root.is_event_tracing_enabled());
+  assert_eq!(root.event_trace_report().dispatch_count(), 2);
+  root.clear_event_trace();
+  assert!(root.event_trace_report().is_empty());
 }
