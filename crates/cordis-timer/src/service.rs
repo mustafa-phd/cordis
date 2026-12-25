@@ -3,7 +3,6 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
-use std::hash::{BuildHasher, Hasher};
 use std::panic::AssertUnwindSafe;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -19,50 +18,13 @@ use tokio::time::Instant;
 
 use crate::CronSchedule;
 
-const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
+type FiberKey = (u64, u64);
 
-#[derive(Default)]
-struct FxHasher(u64);
-
-impl Hasher for FxHasher {
-  #[inline]
-  fn write(&mut self, bytes: &[u8]) {
-    let mut h = self.0;
-    let (chunks, remainder) = bytes.as_chunks::<8>();
-    for &c in chunks {
-      h = (h.rotate_left(5) ^ u64::from_ne_bytes(c)).wrapping_mul(FX_SEED);
-    }
-    for &b in remainder {
-      h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(FX_SEED);
-    }
-    self.0 = h;
-  }
-  #[inline]
-  fn write_u64(&mut self, i: u64) {
-    self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(FX_SEED);
-  }
-  #[inline]
-  fn write_usize(&mut self, i: usize) {
-    self.write_u64(i as u64);
-  }
-  #[inline]
-  fn finish(&self) -> u64 {
-    self.0
-  }
+#[inline]
+fn fiber_key(ctx: &Context) -> FiberKey {
+  let fiber = ctx.fiber();
+  (fiber.id(), if fiber.is_root() { 0 } else { ctx.generation() })
 }
-
-#[derive(Default, Clone, Copy)]
-struct FxBuildHasher;
-
-impl BuildHasher for FxBuildHasher {
-  type Hasher = FxHasher;
-  #[inline]
-  fn build_hasher(&self) -> Self::Hasher {
-    FxHasher(0)
-  }
-}
-
-type FxMap<K, V> = HashMap<K, V, FxBuildHasher>;
 
 const MAX_SLEEP_CHUNK: Duration = Duration::from_secs(30 * 86_400);
 const MIN_INTERVAL: Duration = Duration::from_millis(1);
@@ -127,7 +89,7 @@ impl VirtualClock {
 
 struct JobState {
   id: u64,
-  fiber_id: u64,
+  fiber_key: FiberKey,
   meta: TimerMeta,
   flags: AtomicU8,
   next_run_ms: AtomicI64,
@@ -151,10 +113,10 @@ impl fmt::Debug for JobState {
   }
 }
 impl JobState {
-  fn new(id: u64, fiber_id: u64, meta: TimerMeta, signal: AbortSignal, scheduler: &Arc<Scheduler>) -> Self {
+  fn new(id: u64, fiber_key: FiberKey, meta: TimerMeta, signal: AbortSignal, scheduler: &Arc<Scheduler>) -> Self {
     Self {
       id,
-      fiber_id,
+      fiber_key,
       meta,
       flags: AtomicU8::new(0),
       next_run_ms: AtomicI64::new(NONE_TS),
@@ -356,9 +318,9 @@ struct JobRecord {
 
 #[derive(Default)]
 struct SchedulerInner {
-  jobs: FxMap<u64, JobRecord>,
-  by_fiber: FxMap<u64, Vec<u64>>,
-  fiber_subs: FxMap<u64, AbortSubscription>,
+  jobs: HashMap<u64, JobRecord>,
+  by_fiber: HashMap<FiberKey, Vec<u64>>,
+  fiber_subs: HashMap<FiberKey, AbortSubscription>,
   heap: BinaryHeap<Reverse<HeapEntry>>,
   immediate_triggers: VecDeque<u64>,
   active_driver: Option<u64>,
@@ -368,7 +330,7 @@ struct SchedulerInner {
 impl SchedulerInner {
   fn insert_job(&mut self, id: u64, mut record: JobRecord, sched: &Arc<Scheduler>) {
     record.state.mark_counted(sched);
-    let list = self.by_fiber.entry(record.state.fiber_id).or_default();
+    let list = self.by_fiber.entry(record.state.fiber_key).or_default();
     record.fiber_slot = list.len();
     list.push(id);
     self.jobs.insert(id, record);
@@ -376,9 +338,9 @@ impl SchedulerInner {
   fn evict_job(&mut self, id: u64) -> Option<AbortSubscription> {
     let record = self.jobs.remove(&id)?;
     record.state.uncount();
-    let fiber_id = record.state.fiber_id;
+    let fiber_key = record.state.fiber_key;
     let slot = record.fiber_slot;
-    if let Some(list) = self.by_fiber.get_mut(&fiber_id) {
+    if let Some(list) = self.by_fiber.get_mut(&fiber_key) {
       if slot < list.len() && list[slot] == id {
         list.swap_remove(slot);
         if let Some(&moved_id) = list.get(slot)
@@ -388,8 +350,8 @@ impl SchedulerInner {
         }
       }
       if list.is_empty() {
-        self.by_fiber.remove(&fiber_id);
-        return self.fiber_subs.remove(&fiber_id);
+        self.by_fiber.remove(&fiber_key);
+        return self.fiber_subs.remove(&fiber_key);
       }
     }
     None
@@ -523,7 +485,7 @@ struct Dispatch {
 
 enum DispatchAction {
   After(BoxFuture<'static, ()>),
-  Repeat { label: &'static str, callback: RepeatCallback, is_cron: bool, cron_target_ms: Option<i64> },
+  Repeat { label: &'static str, callback: RepeatCallback, cron_target_ms: Option<i64> },
 }
 
 struct CallbackExitGuard {
@@ -563,11 +525,11 @@ fn schedule_job(ctx: &Context, meta: TimerMeta, mut payload: JobPayload, initial
   }
   let Ok(handle) = RuntimeHandle::try_current() else { return TimerHandle(None) };
   let id = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
-  let fiber_id = fiber.id();
+  let fiber_key = fiber_key(ctx);
 
   loop {
     let sched = get_or_create_scheduler_for(&handle);
-    let state = Arc::new(JobState::new(id, fiber_id, meta.clone(), signal.clone(), &sched));
+    let state = Arc::new(JobState::new(id, fiber_key, meta.clone(), signal.clone(), &sched));
 
     let _enter = sched.runtime.enter();
     let (now, cron_cursor_ms) = (Instant::now(), use_cron_clock.then(|| sched.clock.now_ms()));
@@ -593,7 +555,7 @@ fn schedule_job(ctx: &Context, meta: TimerMeta, mut payload: JobPayload, initial
         };
         inner.insert_job(id, record, &sched);
         let (driver_gen, should_notify, sub) = inner.schedule_or_evict(&sched.clock, id, now, initial_delay, cron_cursor_ms);
-        let needs_fiber_sub = sub.is_none() && inner.by_fiber.contains_key(&fiber_id) && !inner.fiber_subs.contains_key(&fiber_id);
+        let needs_fiber_sub = sub.is_none() && inner.by_fiber.contains_key(&fiber_key) && !inner.fiber_subs.contains_key(&fiber_key);
         let needs_prune = driver_gen.is_none() && inner.active_driver.is_none() && inner.jobs.is_empty();
         (None, false, driver_gen, should_notify, sub, needs_prune, needs_fiber_sub)
       }
@@ -611,23 +573,15 @@ fn schedule_job(ctx: &Context, meta: TimerMeta, mut payload: JobPayload, initial
         let abort_sched = Arc::downgrade(&sched);
         let abort_sub = signal.on_abort_scoped(move || {
           if let Some(sched) = abort_sched.upgrade() {
-            sched.cancel_fiber(fiber_id);
+            sched.cancel_fiber(fiber_key);
           }
         });
-        if signal.is_aborted() || !is_context_live(ctx) {
-          drop(abort_sub);
-          sched.cancel_fiber(fiber_id);
-          if let Some(driver_gen) = driver_gen {
-            sched.spawn_driver(driver_gen);
-          } else {
-            sched.prune_if_idle();
-          }
-          return TimerHandle(None);
-        }
-        let unused_sub = {
+        let unused_sub = if signal.is_aborted() || !is_context_live(ctx) {
+          Some(abort_sub)
+        } else {
           let mut inner = lock(&sched.inner);
-          if !inner.removed && !signal.is_aborted() && inner.by_fiber.contains_key(&fiber_id) && !inner.fiber_subs.contains_key(&fiber_id) {
-            inner.fiber_subs.insert(fiber_id, abort_sub);
+          if !inner.removed && !signal.is_aborted() && inner.by_fiber.contains_key(&fiber_key) && !inner.fiber_subs.contains_key(&fiber_key) {
+            inner.fiber_subs.insert(fiber_key, abort_sub);
             None
           } else {
             Some(abort_sub)
@@ -635,7 +589,7 @@ fn schedule_job(ctx: &Context, meta: TimerMeta, mut payload: JobPayload, initial
         };
         drop(unused_sub);
         if signal.is_aborted() || !is_context_live(ctx) {
-          sched.cancel_fiber(fiber_id);
+          sched.cancel_fiber(fiber_key);
           if let Some(driver_gen) = driver_gen {
             sched.spawn_driver(driver_gen);
           } else {
@@ -690,11 +644,11 @@ impl Scheduler {
     }
   }
 
-  fn cancel_fiber(self: &Arc<Self>, fiber_id: u64) {
+  fn cancel_fiber(self: &Arc<Self>, fiber_key: FiberKey) {
     let (evicted, drop_sub, should_notify) = {
       let mut inner = lock(&self.inner);
-      let sub = inner.fiber_subs.remove(&fiber_id);
-      let Some(ids) = inner.by_fiber.remove(&fiber_id) else {
+      let sub = inner.fiber_subs.remove(&fiber_key);
+      let Some(ids) = inner.by_fiber.remove(&fiber_key) else {
         drop(inner);
         drop(sub);
         return;
@@ -926,11 +880,11 @@ fn prepare_dispatch(
     }
     JobPayload::Every(cb) => {
       let Some(callback) = cb.take() else { return (None, None) };
-      DispatchAction::Repeat { label: "timer every", callback, is_cron: false, cron_target_ms: None }
+      DispatchAction::Repeat { label: "timer every", callback, cron_target_ms: None }
     }
     JobPayload::Cron { callback, next_target_ms } => {
       let Some(callback) = callback.take() else { return (None, None) };
-      DispatchAction::Repeat { label: "timer cron", callback, is_cron: true, cron_target_ms: (!is_manual_trigger).then_some(*next_target_ms).flatten() }
+      DispatchAction::Repeat { label: "timer cron", callback, cron_target_ms: (!is_manual_trigger).then_some(*next_target_ms).flatten() }
     }
   };
 
@@ -964,11 +918,11 @@ fn spawn_dispatch(sched: &Arc<Scheduler>, dispatch: Dispatch) {
         let completed = race_cancel(&exit_guard.state, &task_ctx, run_guarded(&task_ctx, "timer after", move || fut)).await.unwrap_or(false);
         exit_guard.completed_normally = completed && !exit_guard.state.is_cancelled();
       }
-      DispatchAction::Repeat { label, mut callback, is_cron, cron_target_ms } => {
+      DispatchAction::Repeat { label, mut callback, cron_target_ms } => {
         let finished = race_cancel(&exit_guard.state, &task_ctx, run_guarded(&task_ctx, label, &mut callback)).await.is_some();
         exit_guard.completed_normally = finished && !exit_guard.state.is_cancelled();
         if exit_guard.completed_normally {
-          sched_clone.complete_repeat_job(&mut exit_guard, job_id, callback, due_deadline, is_cron.then_some(cron_target_ms).flatten());
+          sched_clone.complete_repeat_job(&mut exit_guard, job_id, callback, due_deadline, cron_target_ms);
         } else {
           exit_guard.running_cleared = true;
           sched_clone.cancel_running_job(&exit_guard.state, job_id);
@@ -1131,7 +1085,7 @@ impl TimerService {
   pub fn jobs_in(&self, ctx: &Context) -> Vec<TimerHandle> {
     let Some(sched) = current_scheduler() else { return Vec::new() };
     let inner = lock(&sched.inner);
-    let mut out: Vec<TimerHandle> = inner.by_fiber.get(&ctx.fiber().id()).map_or_else(Vec::new, |ids| ids.iter().filter_map(|id| inner.jobs.get(id).and_then(active_handle)).collect());
+    let mut out: Vec<TimerHandle> = inner.by_fiber.get(&fiber_key(ctx)).map_or_else(Vec::new, |ids| ids.iter().filter_map(|id| inner.jobs.get(id).and_then(active_handle)).collect());
     out.sort_unstable_by_key(TimerHandle::id);
     out
   }
