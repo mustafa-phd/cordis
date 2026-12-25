@@ -26,7 +26,7 @@ use std::{
   ops::Deref,
   panic::AssertUnwindSafe,
   sync::{
-    Arc, Mutex, OnceLock, Weak,
+    Arc, LazyLock, Mutex, OnceLock, Weak,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
   },
   time::Duration,
@@ -1031,10 +1031,10 @@ struct WildCache {
   all_unscoped: bool,
   has_capped: bool,
 }
-static EMPTY_WILD_CACHE: OnceLock<Arc<WildCache>> = OnceLock::new();
+static EMPTY_WILD_CACHE: LazyLock<Arc<WildCache>> = LazyLock::new(|| Arc::new(WildCache { epoch: 0, merged: None, all_unscoped: true, has_capped: false }));
 #[inline]
 fn empty_wild_cache() -> Arc<WildCache> {
-  Arc::clone(EMPTY_WILD_CACHE.get_or_init(|| Arc::new(WildCache { epoch: 0, merged: None, all_unscoped: true, has_capped: false })))
+  Arc::clone(&EMPTY_WILD_CACHE)
 }
 
 struct HookSnap {
