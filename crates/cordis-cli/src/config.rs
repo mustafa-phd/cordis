@@ -776,14 +776,6 @@ pub(crate) fn collect_diff_leaf_refs<'a>(v: &'a ConfigValue, prefix: &str, pos: 
   }
 }
 
-pub(crate) fn lookup_winning_file<'a>(file_origins: &'a OriginMap, pos_path: &[PathSegment]) -> &'a str {
-  file_origins.get(pos_path).map_or("base", String::as_str)
-}
-
-pub(crate) fn env_origins_for_path<'a>(env_origins: &'a OriginMap, pos_path: &[PathSegment]) -> Option<&'a str> {
-  env_origins.get(pos_path).map(String::as_str)
-}
-
 fn format_path_segments(segs: &[PathSegment]) -> String {
   let mut out = String::new();
   for seg in segs {
@@ -881,43 +873,192 @@ pub(crate) fn apply_env_and_overrides_to_value(
   Ok((resolved, env_origins))
 }
 
-fn config_value_to_json(val: &ConfigValue, normalize_keys: bool, skip_null_fields: bool, depth: usize) -> Result<serde_json::Value, serde_json::Error> {
-  if depth > crate::MAX_EVAL_DEPTH {
-    return Err(serde::ser::Error::custom(format!("config nesting depth exceeds maximum ({})", crate::MAX_EVAL_DEPTH)));
+#[derive(Debug)]
+struct ConfigDeError(String);
+impl std::fmt::Display for ConfigDeError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(&self.0)
   }
-  Ok(match val {
-    ConfigValue::Null => serde_json::Value::Null,
-    ConfigValue::Bool(b) => serde_json::Value::Bool(*b),
-    ConfigValue::Int(i) => serde_json::Value::Number((*i).into()),
-    ConfigValue::Float(f) => serde_json::Number::from_f64(*f).map_or(serde_json::Value::Null, serde_json::Value::Number),
-    ConfigValue::String(s) => serde_json::Value::String(s.clone()),
-    ConfigValue::Array(xs) => {
-      let mut arr = Vec::with_capacity(xs.len());
-      for x in xs {
-        arr.push(config_value_to_json(x, normalize_keys, skip_null_fields, depth + 1)?);
-      }
-      serde_json::Value::Array(arr)
+}
+impl std::error::Error for ConfigDeError {}
+impl serde::de::Error for ConfigDeError {
+  fn custom<T: std::fmt::Display>(msg: T) -> Self {
+    Self(msg.to_string())
+  }
+}
+
+struct ConfigValueDeserializer<'de> {
+  val: &'de ConfigValue,
+  normalize_keys: bool,
+  skip_null_fields: bool,
+  depth: usize,
+}
+
+impl<'de> ConfigValueDeserializer<'de> {
+  fn child(&self, val: &'de ConfigValue) -> Result<Self, ConfigDeError> {
+    let depth = self.depth + 1;
+    if depth > crate::MAX_EVAL_DEPTH {
+      return Err(ConfigDeError(format!("config nesting depth exceeds maximum ({})", crate::MAX_EVAL_DEPTH)));
     }
-    ConfigValue::Object(obj) => {
-      let mut map = serde_json::Map::with_capacity(obj.len());
-      for (k, v) in obj.iter() {
-        let key = if normalize_keys { normalize_key(k).into_owned() } else { k.clone() };
-        if skip_null_fields && matches!(v, ConfigValue::Null) {
-          map.remove(&key);
-        } else {
-          map.insert(key, config_value_to_json(v, normalize_keys, skip_null_fields, depth + 1)?);
+    Ok(Self { val, normalize_keys: self.normalize_keys, skip_null_fields: self.skip_null_fields, depth })
+  }
+}
+
+struct CvSeqAccess<'de> {
+  iter: std::slice::Iter<'de, ConfigValue>,
+  normalize_keys: bool,
+  skip_null_fields: bool,
+  depth: usize,
+}
+impl<'de> serde::de::SeqAccess<'de> for CvSeqAccess<'de> {
+  type Error = ConfigDeError;
+  fn next_element_seed<T: serde::de::DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error> {
+    self.iter.next().map(|val| seed.deserialize(ConfigValueDeserializer { val, normalize_keys: self.normalize_keys, skip_null_fields: self.skip_null_fields, depth: self.depth })).transpose()
+  }
+  fn size_hint(&self) -> Option<usize> {
+    Some(self.iter.len())
+  }
+}
+
+struct CvMapAccess<'de> {
+  entries: std::vec::IntoIter<(std::borrow::Cow<'de, str>, &'de ConfigValue)>,
+  next_val: Option<&'de ConfigValue>,
+  normalize_keys: bool,
+  skip_null_fields: bool,
+  depth: usize,
+}
+impl<'de> serde::de::MapAccess<'de> for CvMapAccess<'de> {
+  type Error = ConfigDeError;
+  fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
+    let Some((k, v)) = self.entries.next() else {
+      return Ok(None);
+    };
+    self.next_val = Some(v);
+    let key_de: serde::de::value::CowStrDeserializer<'de, ConfigDeError> = serde::de::IntoDeserializer::into_deserializer(k);
+    seed.deserialize(key_de).map(Some)
+  }
+  fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
+    let val = self.next_val.take().ok_or_else(|| ConfigDeError("missing map value".into()))?;
+    seed.deserialize(ConfigValueDeserializer { val, normalize_keys: self.normalize_keys, skip_null_fields: self.skip_null_fields, depth: self.depth })
+  }
+  fn size_hint(&self) -> Option<usize> {
+    Some(self.entries.len())
+  }
+}
+
+struct CvEnumAccess<'de> {
+  key: &'de str,
+  val: ConfigValueDeserializer<'de>,
+}
+impl<'de> serde::de::EnumAccess<'de> for CvEnumAccess<'de> {
+  type Error = ConfigDeError;
+  type Variant = ConfigValueDeserializer<'de>;
+  fn variant_seed<V: serde::de::DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self::Variant), Self::Error> {
+    let key_de: serde::de::value::StrDeserializer<'de, ConfigDeError> = serde::de::IntoDeserializer::into_deserializer(self.key);
+    Ok((seed.deserialize(key_de)?, self.val))
+  }
+}
+impl<'de> serde::de::VariantAccess<'de> for ConfigValueDeserializer<'de> {
+  type Error = ConfigDeError;
+  fn unit_variant(self) -> Result<(), Self::Error> {
+    match self.val {
+      ConfigValue::Null => Ok(()),
+      other => Err(ConfigDeError(format!("expected unit variant, got {}", other.kind()))),
+    }
+  }
+  fn newtype_variant_seed<T: serde::de::DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, Self::Error> {
+    seed.deserialize(self)
+  }
+  fn tuple_variant<V: serde::de::Visitor<'de>>(self, _len: usize, visitor: V) -> Result<V::Value, Self::Error> {
+    serde::Deserializer::deserialize_seq(self, visitor)
+  }
+  fn struct_variant<V: serde::de::Visitor<'de>>(self, _fields: &'static [&'static str], visitor: V) -> Result<V::Value, Self::Error> {
+    serde::Deserializer::deserialize_map(self, visitor)
+  }
+}
+
+impl<'de> serde::Deserializer<'de> for ConfigValueDeserializer<'de> {
+  type Error = ConfigDeError;
+  fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    match self.val {
+      ConfigValue::Null => visitor.visit_unit(),
+      ConfigValue::Bool(b) => visitor.visit_bool(*b),
+      ConfigValue::Int(i) => visitor.visit_i64(*i),
+      ConfigValue::Float(f) => {
+        if !f.is_finite() {
+          return Err(ConfigDeError(format!("non-finite float `{f}` is not allowed in config")));
         }
+        visitor.visit_f64(*f)
       }
-      serde_json::Value::Object(map)
+      ConfigValue::String(s) => visitor.visit_borrowed_str(s),
+      ConfigValue::Array(xs) => {
+        let depth = self.depth + 1;
+        if depth > crate::MAX_EVAL_DEPTH {
+          return Err(ConfigDeError(format!("config nesting depth exceeds maximum ({})", crate::MAX_EVAL_DEPTH)));
+        }
+        visitor.visit_seq(CvSeqAccess { iter: xs.iter(), normalize_keys: self.normalize_keys, skip_null_fields: self.skip_null_fields, depth })
+      }
+      ConfigValue::Object(obj) => {
+        let depth = self.depth + 1;
+        if depth > crate::MAX_EVAL_DEPTH {
+          return Err(ConfigDeError(format!("config nesting depth exceeds maximum ({})", crate::MAX_EVAL_DEPTH)));
+        }
+        let mut entries: Vec<(std::borrow::Cow<'de, str>, &'de ConfigValue)> = Vec::with_capacity(obj.len());
+        let mut idx_by_key: HashMap<std::borrow::Cow<'de, str>, usize> = HashMap::with_capacity(obj.len());
+        for (k, v) in obj.iter() {
+          let key = if self.normalize_keys { normalize_key(k) } else { std::borrow::Cow::Borrowed(k.as_str()) };
+          if self.skip_null_fields && matches!(v, ConfigValue::Null) {
+            if let Some(pos) = idx_by_key.remove(&key) {
+              entries[pos].1 = v;
+            }
+          } else if let Some(&pos) = idx_by_key.get(&key) {
+            entries[pos].1 = v;
+          } else {
+            idx_by_key.insert(key.clone(), entries.len());
+            entries.push((key, v));
+          }
+        }
+        if self.skip_null_fields {
+          entries.retain(|(_, v)| !matches!(v, ConfigValue::Null));
+        }
+        visitor.visit_map(CvMapAccess { entries: entries.into_iter(), next_val: None, normalize_keys: self.normalize_keys, skip_null_fields: self.skip_null_fields, depth })
+      }
     }
-  })
+  }
+  fn deserialize_option<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    if matches!(self.val, ConfigValue::Null) { visitor.visit_none() } else { visitor.visit_some(self) }
+  }
+  fn deserialize_newtype_struct<V: serde::de::Visitor<'de>>(self, _name: &'static str, visitor: V) -> Result<V::Value, Self::Error> {
+    visitor.visit_newtype_struct(self)
+  }
+  fn deserialize_enum<V: serde::de::Visitor<'de>>(self, _name: &'static str, _variants: &'static [&'static str], visitor: V) -> Result<V::Value, Self::Error> {
+    match self.val {
+      ConfigValue::String(s) => {
+        let de: serde::de::value::StrDeserializer<'de, ConfigDeError> = serde::de::IntoDeserializer::into_deserializer(s.as_str());
+        visitor.visit_enum(de)
+      }
+      ConfigValue::Object(obj) if obj.len() == 1 => {
+        let (k, v) = obj.iter().next().ok_or_else(|| ConfigDeError("empty enum object".into()))?;
+        let child = self.child(v)?;
+        visitor.visit_enum(CvEnumAccess { key: k.as_str(), val: child })
+      }
+      other => Err(ConfigDeError(format!("expected string or single-entry object for enum, got {}", other.kind()))),
+    }
+  }
+  fn deserialize_ignored_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    visitor.visit_unit()
+  }
+  serde::forward_to_deserialize_any! {
+    bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf
+    unit unit_struct seq tuple tuple_struct map struct identifier
+  }
 }
 
-pub(crate) fn deserialize_config_value<T: serde::de::DeserializeOwned>(v: &ConfigValue, normalize_keys: bool, skip_null_fields: bool) -> Result<T, serde_json::Error> {
-  serde_json::from_value(config_value_to_json(v, normalize_keys, skip_null_fields, 0)?)
+pub(crate) fn deserialize_config_value<T: serde::de::DeserializeOwned>(v: &ConfigValue, normalize_keys: bool, skip_null_fields: bool) -> Result<T, String> {
+  T::deserialize(ConfigValueDeserializer { val: v, normalize_keys, skip_null_fields, depth: 0 }).map_err(|e| e.0)
 }
 
-pub(crate) fn extract_config<T: serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, serde_json::Error> {
+pub(crate) fn extract_config<T: serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, String> {
   deserialize_config_value(v, true, false)
 }
 

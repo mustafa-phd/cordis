@@ -2899,5 +2899,17 @@ mod diagnostics {
         .expect_err("exceeding trust store key capacity across files must fail closed");
       assert!(cap_err.contains("merge trust store") || cap_err.contains("limit"), "unexpected capacity error: {cap_err}");
     }
+
+    #[cfg(feature = "http")]
+    #[test]
+    fn config_de_rejects_non_finite_floats_instead_of_coercing_to_null() {
+      use cordis_cli::{ConfigValue, validate_builtin_service_config};
+
+      for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let cfg = ConfigValue::object(vec![("timeout".into(), ConfigValue::Float(bad))]);
+        let err = validate_builtin_service_config("@cordisjs/http", &cfg).expect_err("non-finite float must be rejected rather than coerced to null");
+        assert!(err.contains("non-finite float"), "unexpected error for {bad}: {err}");
+      }
+    }
   }
 }

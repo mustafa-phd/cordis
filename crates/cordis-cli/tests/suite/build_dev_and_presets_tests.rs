@@ -1825,4 +1825,26 @@ print("OK")
     assert!(out_wasm.is_file());
     assert!(dir.path().join("plug.wasm.sig").is_file());
   }
+
+  #[tokio::test]
+  async fn validate_rust_plugin_source_does_not_panic_in_current_thread_tokio_runtime() {
+    let dir = TempDir::new("validate-rust-async-ct");
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"async-plug\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n").unwrap();
+    std::fs::write(src.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+
+    cordis_cli::validate_rust_plugin_source(dir.path(), "async-plug").expect("validate_rust_plugin_source must succeed without panicking inside current_thread Tokio runtime");
+  }
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn validate_rust_plugin_source_does_not_panic_in_multi_thread_tokio_runtime() {
+    let dir = TempDir::new("validate-rust-async-mt");
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"async-plug-mt\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n").unwrap();
+    std::fs::write(src.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+
+    cordis_cli::validate_rust_plugin_source(dir.path(), "async-plug-mt").expect("validate_rust_plugin_source must succeed without panicking inside multi_thread Tokio runtime");
+  }
 }

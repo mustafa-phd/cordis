@@ -5,7 +5,7 @@ use crate::ensure;
 use crate::env::{CliEnvResult, EnvLoadOptions, load_cli_env_for_config};
 #[cfg(feature = "hmr")]
 use crate::hmr::{HmrConfig, HmrHttpControl, HmrServerHandle, ReloadError, ReloadErrorPhase, ReloadEvent, WasmHmr};
-use crate::runtime::{BootOptions, EnvWatchGuard, NativeRuntime, WatchDebouncer, build_logger_async, next_debounced_batch, run_debounced_channel_loop};
+use crate::runtime::{BootOptions, EnvWatchGuard, NativeRuntime, WatchDebouncer, build_logger_async, flush_logger_async, next_debounced_batch, run_debounced_channel_loop};
 use crate::signing::BuildRunOptions;
 #[cfg(feature = "hmr")]
 use crate::wasm_host::WasmPluginTable;
@@ -236,9 +236,13 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
     }
   }
   let svc = build_logger_async(&opts.config).await.map_err(crate::builder::bmsg)?;
-  let rt = NativeRuntime::boot(&opts.config, &svc.logger("cordis"), BootOptions { preloaded_env: Some(env), extra_trust_keys: &extra_trust_keys, ..Default::default() })
-    .await
-    .map_err(crate::builder::bmsg)?;
+  let rt = match NativeRuntime::boot(&opts.config, &svc.logger("cordis"), BootOptions { preloaded_env: Some(env), extra_trust_keys: &extra_trust_keys, ..Default::default() }).await {
+    Ok(rt) => rt,
+    Err(e) => {
+      flush_logger_async(svc).await;
+      return Err(crate::builder::bmsg(e));
+    }
+  };
   #[cfg(feature = "hmr")]
   let (hmr, hmr_server) = if !opts.no_hmr {
     let hmr = WasmHmr::new(rt.ctx().clone(), rt.wasm_loader().clone(), HmrConfig { debounce: win, max_wait, ..Default::default() });
@@ -270,6 +274,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
     let Ok(srv) = srv_res else {
       hmr.dispose();
       rt.shutdown().await;
+      flush_logger_async(svc).await;
       return Err(srv_res.err().unwrap());
     };
     if !output.quiet {
@@ -432,7 +437,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
     }
   }
   rt.shutdown().await;
-  let _ = tokio::task::spawn_blocking(move || svc.flush()).await;
+  flush_logger_async(svc).await;
   Ok(0)
 }
 
@@ -565,7 +570,7 @@ async fn push_dir_watcher(ws: &mut EnvWatchGuard, fs: &Fs, dir: &Path, fs_deboun
         ov_i.store(true, Ordering::Release);
       }
     });
-    ws.0.push((w, unsub));
+    ws.push(w, unsub);
   }
 }
 
@@ -576,7 +581,7 @@ async fn spawn_plugin_watchers(
   let canonicals = tokio::task::spawn_blocking(move || dirs.into_iter().map(|d| std::fs::canonicalize(&d).ok()).collect::<Vec<_>>())
     .await
     .map_err(|e| crate::builder::bctx("canonicalize plugin watch dirs task failed", e))?;
-  let mut ws = EnvWatchGuard(Vec::new());
+  let mut ws = EnvWatchGuard::new();
   for (sp, canon) in specs.iter().zip(canonicals) {
     if let Some(canon) = canon {
       let filter = crate::builder::try_source_watch_filter(sp.toolchain, sp.watch_extensions.clone(), sp.ignore_dirs.iter().cloned().collect(), &sp.watch_ignore)?;
@@ -595,7 +600,7 @@ fn is_matching_config_file(rel: &str, file_name: &str, stem: &str) -> bool {
 }
 
 async fn spawn_config_watcher(fs: &Fs, config_path: &str, fs_debounce_ms: u64, tx: &mpsc::Sender<DevWatchEvent>, overflow: &Arc<AtomicBool>) -> EnvWatchGuard {
-  let mut ws = EnvWatchGuard(Vec::new());
+  let mut ws = EnvWatchGuard::new();
   let cfg = Path::new(config_path);
   let file_name = cfg.file_name().and_then(|s| s.to_str()).unwrap_or("cordis.yml").to_owned();
   let stem = cfg.file_stem().and_then(|s| s.to_str()).unwrap_or("cordis").to_owned();
