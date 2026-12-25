@@ -1,6 +1,8 @@
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
+use cordis_integrity::Blake3Hash;
 use cordis_ssr::{
   AttrScanError, CloseTagScan, HtmlAttr, TagOpenError, TemplateValue, decode_entities, find_byte, find_byte2, find_byte3, find_closing_brace, find_raw_tag_close, html_tag_name_len,
   is_blocked_fragment_id, is_raw_text_tag, is_void_tag, scan_close_tag, scan_close_tag_exact, scan_close_tag_exact_status, scan_close_tag_status, scan_html_attr_with, scan_markup_decl,
@@ -8,9 +10,9 @@ use cordis_ssr::{
 };
 
 use crate::error::{SourceSpan, TemplateError};
-use crate::expr::{compile_expression, compile_frontmatter_with_base, trim_with_lead};
+use crate::expr::{ExprSink, compile_expr_with_sink, compile_frontmatter_into, trim_with_lead};
 use crate::ir::{
-  CompiledTemplate, DEFAULT_MAX_SOURCE_BYTES, DEFAULT_SLOT, EscapeContext, Expr, ExprId, ExprNode, Frontmatter, IrOp, PropArg, PropSchema, SanitizedAttrKind, VmLimits, compute_inline_summary,
+  BinOp, CompiledTemplate, DEFAULT_MAX_SOURCE_BYTES, DEFAULT_SLOT, EscapeContext, ExecSlot, ExprId, ExprNode, IrOp, PropArg, PropSchema, SanitizedAttrKind, VmLimits, compute_inline_summary,
   compute_template_hash,
 };
 use crate::render::{AttrPolicy, classify_html_attr, write_sanitized_attr_value};
@@ -57,7 +59,11 @@ impl TemplateCompiler {
   }
   pub fn compile_with_props(&self, source: &str, prop_schema: PropSchema) -> Result<CompiledTemplate, TemplateError> {
     self.check_source_size(source)?;
-    let (hash, (fm_src, _, body_offset)) = (compute_template_hash(source, &prop_schema), split_frontmatter_with_offset(source)?);
+    let hash = compute_template_hash(source, &prop_schema);
+    self.compile_with_props_and_hash(source, prop_schema, hash)
+  }
+  pub(crate) fn compile_with_props_and_hash(&self, source: &str, prop_schema: PropSchema, hash: Blake3Hash) -> Result<CompiledTemplate, TemplateError> {
+    let (fm_src, _, body_offset) = split_frontmatter_with_offset(source)?;
     let mut line_starts = vec![0usize];
     let src_bytes = source.as_bytes();
     let mut pos = 0usize;
@@ -65,33 +71,39 @@ impl TemplateCompiler {
       pos += rel + 1;
       line_starts.push(pos);
     }
-    let raw_fm = fm_src.filter(|(fm, _)| !fm.trim().is_empty()).map(|(fm, fm_off)| compile_frontmatter_with_base(fm, span_at(&line_starts, source.len(), fm_off), &self.limits)).transpose()?;
     let mut lower = LowerState::default();
-    let frontmatter = raw_fm.map(|rfm| {
-      let mut bindings = Vec::with_capacity(rfm.bindings.len());
-      for (name, expr, sp) in rfm.bindings {
-        let expr_id = lower.lower_expr(expr);
-        let slot = match lower.scopes.iter().find_map(|(k, s)| (*k == name).then_some(*s)) {
+    let frontmatter = fm_src
+      .filter(|(fm, _)| !fm.trim().is_empty())
+      .map(|(fm, fm_off)| {
+        compile_frontmatter_into(fm, span_at(&line_starts, source.len(), fm_off), &self.limits, &mut lower, |l, name| match l.scopes.iter().find_map(|(k, s)| (k == name).then_some(*s)) {
           Some(existing) => existing,
           None => {
-            let s = lower.next_slot;
-            lower.next_slot += 1;
-            lower.scopes.push((name, s));
+            let s = l.next_slot;
+            l.next_slot += 1;
+            l.scopes.push((name.to_owned(), s));
             s
           }
-        };
-        bindings.push((slot, expr_id, sp));
-      }
-      Frontmatter { imports: rfm.imports, bindings }
-    });
+        })
+      })
+      .transpose()?;
     let fm_slots = lower.next_slot;
     let imports = frontmatter.as_ref().map_or_else(Vec::new, |fm| fm.imports.clone());
-    let mut sc =
-      Scanner { src: source, line_starts: &line_starts, i: body_offset, end: source.len(), depth: 0, max_depth: self.limits.max_depth, limits: &self.limits, eof_no_gt: false, lower: &mut lower };
+    let mut sc = Scanner {
+      src: source,
+      line_starts: &line_starts,
+      last_line: Cell::new(0),
+      i: body_offset,
+      end: source.len(),
+      depth: 0,
+      max_depth: self.limits.max_depth,
+      limits: &self.limits,
+      eof_no_gt: false,
+      lower: &mut lower,
+    };
     let ops = sc.scan_body(None, &[], EscapeContext::Text, None)?;
     let estimated_size = ops.iter().map(|o| if let IrOp::StaticHtml(s) = o { s.len() } else { 32 }).sum::<usize>().max(64);
     let inline_summary = compute_inline_summary(&lower.exprs, &ops);
-    Ok(CompiledTemplate { hash, frontmatter, prop_schema, imports, exprs: lower.exprs, fm_slots, ops, estimated_size, inline_summary })
+    Ok(CompiledTemplate { hash, frontmatter, prop_schema, imports, exprs: lower.exprs, fm_slots, ops, estimated_size, inline_summary, exec: ExecSlot::default() })
   }
 }
 
@@ -133,72 +145,65 @@ impl LowerState {
   fn lookup_slot(&self, name: &str) -> Option<u32> {
     self.scopes.iter().rev().find_map(|(k, s)| (k == name).then_some(*s))
   }
+  #[inline]
   fn push_node(&mut self, node: ExprNode) -> ExprId {
     let id = ExprId(self.exprs.len() as u32);
     self.exprs.push(node);
     id
   }
-  fn lower_expr(&mut self, expr: Expr) -> ExprId {
-    let node = match expr {
-      Expr::Literal(v) => ExprNode::Literal(v),
-      Expr::Var(name) => match self.lookup_slot(&name) {
-        Some(slot) => ExprNode::Local(slot),
-        None if name == "props" => ExprNode::PropsMap,
-        None => ExprNode::Var(name),
-      },
-      Expr::Field(base, field) => {
-        if matches!(base.as_ref(), Expr::Var(v) if v == "props") && self.lookup_slot("props").is_none() {
-          ExprNode::PropField(field)
-        } else {
-          let b = self.lower_expr(*base);
-          ExprNode::Field(b, field)
-        }
-      }
-      Expr::Index(base, idx) => {
-        if matches!(base.as_ref(), Expr::Var(v) if v == "props") && self.lookup_slot("props").is_none() {
-          let i = self.lower_expr(*idx);
-          ExprNode::PropIndex(i)
-        } else {
-          let b = self.lower_expr(*base);
-          let i = self.lower_expr(*idx);
-          ExprNode::Index(b, i)
-        }
-      }
-      Expr::Not(inner) => {
-        let a = self.lower_expr(*inner);
-        ExprNode::Not(a)
-      }
-      Expr::Neg(inner) => {
-        let a = self.lower_expr(*inner);
-        ExprNode::Neg(a)
-      }
-      Expr::Binary { op, left, right } => {
-        let l = self.lower_expr(*left);
-        let r = self.lower_expr(*right);
-        ExprNode::Binary { op, left: l, right: r }
-      }
-      Expr::Ternary { cond, then_expr, else_expr } => {
-        let c = self.lower_expr(*cond);
-        let t = self.lower_expr(*then_expr);
-        let e = self.lower_expr(*else_expr);
-        ExprNode::Ternary { cond: c, then_expr: t, else_expr: e }
-      }
-      Expr::Call { name, args } => {
-        let lowered = args.into_iter().map(|a| self.lower_expr(a)).collect();
-        ExprNode::Call { name, args: lowered }
-      }
-      Expr::List(items) => {
-        let lowered = items.into_iter().map(|a| self.lower_expr(a)).collect();
-        ExprNode::List(lowered)
-      }
+}
+impl ExprSink for LowerState {
+  type Out = ExprId;
+  fn literal(&mut self, v: TemplateValue) -> ExprId {
+    self.push_node(ExprNode::Literal(v))
+  }
+  fn var(&mut self, name: &str) -> ExprId {
+    let node = match self.lookup_slot(name) {
+      Some(slot) => ExprNode::Local(slot),
+      None if name == "props" => ExprNode::PropsMap,
+      None => ExprNode::Var(name.to_owned()),
     };
     self.push_node(node)
+  }
+  fn field(&mut self, base: ExprId, field: &str) -> ExprId {
+    if matches!(self.exprs.get(base.0 as usize), Some(ExprNode::PropsMap)) {
+      if base.0 as usize + 1 == self.exprs.len() {
+        self.exprs.pop();
+      }
+      return self.push_node(ExprNode::PropField(field.to_owned()));
+    }
+    self.push_node(ExprNode::Field(base, field.to_owned()))
+  }
+  fn index(&mut self, base: ExprId, idx: ExprId) -> ExprId {
+    if matches!(self.exprs.get(base.0 as usize), Some(ExprNode::PropsMap)) {
+      return self.push_node(ExprNode::PropIndex(idx));
+    }
+    self.push_node(ExprNode::Index(base, idx))
+  }
+  fn not(&mut self, inner: ExprId) -> ExprId {
+    self.push_node(ExprNode::Not(inner))
+  }
+  fn neg(&mut self, inner: ExprId) -> ExprId {
+    self.push_node(ExprNode::Neg(inner))
+  }
+  fn binary(&mut self, op: BinOp, left: ExprId, right: ExprId) -> ExprId {
+    self.push_node(ExprNode::Binary { op, left, right })
+  }
+  fn ternary(&mut self, cond: ExprId, then_expr: ExprId, else_expr: ExprId) -> ExprId {
+    self.push_node(ExprNode::Ternary { cond, then_expr, else_expr })
+  }
+  fn call(&mut self, name: &str, args: Vec<ExprId>) -> ExprId {
+    self.push_node(ExprNode::Call { name: name.to_owned(), args })
+  }
+  fn list(&mut self, items: Vec<ExprId>) -> ExprId {
+    self.push_node(ExprNode::List(items))
   }
 }
 
 struct Scanner<'a, 'b> {
   src: &'a str,
   line_starts: &'a [usize],
+  last_line: Cell<usize>,
   i: usize,
   end: usize,
   depth: usize,
@@ -209,14 +214,33 @@ struct Scanner<'a, 'b> {
 }
 impl<'a, 'b> Scanner<'a, 'b> {
   fn compile_lower(&mut self, src: &str, sp: SourceSpan) -> Result<ExprId, TemplateError> {
-    let raw = compile_expression(src, sp, self.limits)?;
-    Ok(self.lower.lower_expr(raw))
+    compile_expr_with_sink(src, sp, self.limits, self.lower)
   }
   fn rest(&self) -> &'a str {
     &self.src[self.i..self.end]
   }
+  #[inline]
   fn sp(&self, off: usize) -> SourceSpan {
-    span_at(self.line_starts, self.src.len(), off)
+    let end = off.min(self.src.len());
+    let cur = self.last_line.get();
+    let ls = self.line_starts;
+    let line_idx = if end >= ls[cur] {
+      if cur + 1 >= ls.len() || end < ls[cur + 1] {
+        cur
+      } else if cur + 2 >= ls.len() || end < ls[cur + 2] {
+        self.last_line.set(cur + 1);
+        cur + 1
+      } else {
+        let idx = ls[cur + 1..].partition_point(|&start| start <= end) + cur;
+        self.last_line.set(idx);
+        idx
+      }
+    } else {
+      let idx = ls[..cur].partition_point(|&start| start <= end).saturating_sub(1);
+      self.last_line.set(idx);
+      idx
+    };
+    SourceSpan::new(line_idx + 1, end - ls[line_idx] + 1, end)
   }
   fn push_lit(ops: &mut Vec<IrOp>, text: String) {
     if text.is_empty() {
@@ -230,7 +254,12 @@ impl<'a, 'b> Scanner<'a, 'b> {
   }
   fn flush_lit(ops: &mut Vec<IrOp>, lit: &mut String) {
     if !lit.is_empty() {
-      Self::push_lit(ops, std::mem::take(lit));
+      if let Some(IrOp::StaticHtml(prev)) = ops.last_mut() {
+        prev.push_str(lit);
+        lit.clear();
+      } else {
+        ops.push(IrOp::StaticHtml(std::mem::take(lit)));
+      }
     }
   }
   fn push_ops(ops: &mut Vec<IrOp>, parts: Vec<IrOp>) {
@@ -309,37 +338,73 @@ impl<'a, 'b> Scanner<'a, 'b> {
             same_tag_depth -= 1;
             lit.push_str(&rest[..clen]);
             self.i += clen;
-          } else if text_ctx == EscapeContext::Text && (rest.starts_with("<!") || rest.starts_with("<?")) {
-            self.scan_markup_or_comment(&mut lit)?;
-          } else if text_ctx == EscapeContext::Text
-            && let Some(off) = dynamic_tag_brace_offset(rest)
-          {
-            return Err(TemplateError::parse("dynamic interpolation is not allowed in HTML tag names", self.sp(self.i + off)));
-          } else if text_ctx == EscapeContext::Text && self.try_scan_raw_text_element(&mut ops, &mut lit, named_slots.as_deref_mut())? {
-          } else if text_ctx == EscapeContext::Text
-            && let Some((op, routed)) = self.try_scan_tag(named_slots.is_some())?
-          {
-            Self::flush_lit(&mut ops, &mut lit);
-            if let (Some(slots), Some(sname)) = (named_slots.as_deref_mut(), routed.filter(|s| s != DEFAULT_SLOT)) {
-              slots.entry(sname).or_default().push(op);
-            } else {
-              ops.push(op);
-            }
-          } else if text_ctx == EscapeContext::Text && is_html_start_tag(rest) {
-            if let Some(slots) = named_slots.as_deref_mut() {
-              let (open, mut elem_ops, mut elem_lit, mut detected_slot) = (self.i, Vec::new(), String::new(), None);
-              let (tag_name, self_closing) = self.scan_html_start_tag(&mut elem_ops, &mut elem_lit, Some(&mut detected_slot))?;
-              if let Some(sname) = detected_slot {
-                let slotted_ops = self.finish_slotted_html_element(open, tag_name, self_closing, elem_ops, elem_lit)?;
-                Self::route_slotted(&mut ops, &mut lit, Some(slots), Some(sname), slotted_ops, String::new());
-              } else {
-                Self::flush_push(&mut ops, &mut lit, elem_ops);
-                lit.push_str(&elem_lit);
+          } else if text_ctx == EscapeContext::Text {
+            match rest.as_bytes().get(1).copied() {
+              Some(b'!' | b'?') => self.scan_markup_or_comment(&mut lit)?,
+              Some(b'{') if rest.as_bytes().get(2) != Some(&b'{') => {
+                return Err(TemplateError::parse("dynamic interpolation is not allowed in HTML tag names", self.sp(self.i + 1)));
               }
-            } else {
-              let (tag_name, self_closing) = self.scan_html_start_tag(&mut ops, &mut lit, None)?;
-              if !self_closing && !is_void_tag(tag_name) && close_tag.is_some_and(|ct| ct.eq_ignore_ascii_case(tag_name)) {
-                same_tag_depth += 1;
+              Some(b'/') => {
+                if let Some(off) = dynamic_tag_brace_offset(rest) {
+                  return Err(TemplateError::parse("dynamic interpolation is not allowed in HTML tag names", self.sp(self.i + off)));
+                }
+                lit.push('<');
+                self.i += 1;
+              }
+              Some(b) if b.is_ascii_alphabetic() => {
+                let after_lt = &rest[1..];
+                let ab = after_lt.as_bytes();
+                let mut fast_len = 1usize;
+                while fast_len < ab.len() && (ab[fast_len].is_ascii_alphanumeric() || ab[fast_len] == b'-') {
+                  fast_len += 1;
+                }
+                let nlen = if tag_delim(ab.get(fast_len)) {
+                  fast_len
+                } else {
+                  if let Some(off) = dynamic_tag_brace_offset(rest) {
+                    return Err(TemplateError::parse("dynamic interpolation is not allowed in HTML tag names", self.sp(self.i + off)));
+                  }
+                  html_tag_name_len(after_lt)
+                };
+                if (b.is_ascii_uppercase() || (b == b's' && nlen == 4 && after_lt.starts_with("slot")))
+                  && let Some((op, routed)) = self.try_scan_tag(named_slots.is_some())?
+                {
+                  Self::flush_lit(&mut ops, &mut lit);
+                  if let (Some(slots), Some(sname)) = (named_slots.as_deref_mut(), routed.filter(|s| s != DEFAULT_SLOT)) {
+                    slots.entry(sname).or_default().push(op);
+                  } else {
+                    ops.push(op);
+                  }
+                  continue;
+                }
+                if nlen > 0 && tag_delim(ab.get(nlen)) {
+                  let tag = &after_lt[..nlen];
+                  if matches!(b.to_ascii_lowercase(), b's' | b't' | b'x' | b'i' | b'n' | b'p') && is_raw_text_tag(tag) {
+                    self.scan_raw_text_element_known(tag, nlen, &mut ops, &mut lit, named_slots.as_deref_mut())?;
+                  } else if let Some(slots) = named_slots.as_deref_mut() {
+                    let (open, mut elem_ops, mut elem_lit, mut detected_slot) = (self.i, Vec::new(), String::new(), None);
+                    let (tag_name, self_closing) = self.scan_html_start_tag_known(nlen, &mut elem_ops, &mut elem_lit, Some(&mut detected_slot))?;
+                    if let Some(sname) = detected_slot {
+                      let slotted_ops = self.finish_slotted_html_element(open, tag_name, self_closing, elem_ops, elem_lit)?;
+                      Self::route_slotted(&mut ops, &mut lit, Some(slots), Some(sname), slotted_ops, String::new());
+                    } else {
+                      Self::flush_push(&mut ops, &mut lit, elem_ops);
+                      lit.push_str(&elem_lit);
+                    }
+                  } else {
+                    let (tag_name, self_closing) = self.scan_html_start_tag_known(nlen, &mut ops, &mut lit, None)?;
+                    if !self_closing && !is_void_tag(tag_name) && close_tag.is_some_and(|ct| ct.eq_ignore_ascii_case(tag_name)) {
+                      same_tag_depth += 1;
+                    }
+                  }
+                } else {
+                  lit.push('<');
+                  self.i += 1;
+                }
+              }
+              _ => {
+                lit.push('<');
+                self.i += 1;
               }
             }
           } else {
@@ -434,16 +499,10 @@ impl<'a, 'b> Scanner<'a, 'b> {
     }
     Ok(())
   }
-  fn try_scan_raw_text_element(&mut self, ops: &mut Vec<IrOp>, lit: &mut String, named_slots: Option<&mut BTreeMap<String, Vec<IrOp>>>) -> Result<bool, TemplateError> {
-    let Some(after_lt) = self.rest().strip_prefix('<') else { return Ok(false) };
-    let nlen = html_tag_name_len(after_lt);
-    let tag = &after_lt[..nlen];
-    if nlen == 0 || !is_raw_text_tag(tag) || !tag_delim(after_lt.as_bytes().get(nlen)) {
-      return Ok(false);
-    }
+  fn scan_raw_text_element_known(&mut self, tag: &str, nlen: usize, ops: &mut Vec<IrOp>, lit: &mut String, named_slots: Option<&mut BTreeMap<String, Vec<IrOp>>>) -> Result<(), TemplateError> {
     let open = self.i;
     let (mut elem_ops, mut elem_lit, mut detected_slot) = (Vec::new(), String::new(), None);
-    let (_, self_closing) = self.scan_html_start_tag(&mut elem_ops, &mut elem_lit, named_slots.is_some().then_some(&mut detected_slot))?;
+    let (_, self_closing) = self.scan_html_start_tag_known(nlen, &mut elem_ops, &mut elem_lit, named_slots.is_some().then_some(&mut detected_slot))?;
     if self_closing {
       return Err(TemplateError::parse(format!("HTML5 forbids self-closing `<{tag}>`; use an explicit `</{tag}>` closing tag"), self.sp(open)));
     }
@@ -456,19 +515,25 @@ impl<'a, 'b> Scanner<'a, 'b> {
     elem_lit.push_str(&self.src[after_open..full_end]);
     self.i = full_end;
     Self::route_slotted(ops, lit, named_slots, detected_slot, elem_ops, elem_lit);
-    Ok(true)
+    Ok(())
   }
   fn scan_sub_range(&mut self, start: usize, end: usize, text_ctx: EscapeContext) -> Result<Vec<IrOp>, TemplateError> {
-    Scanner { src: self.src, line_starts: self.line_starts, i: start, end, depth: self.depth, max_depth: self.max_depth, limits: self.limits, eof_no_gt: false, lower: self.lower }.scan_body(
-      None,
-      &[],
-      text_ctx,
-      None,
-    )
+    Scanner {
+      src: self.src,
+      line_starts: self.line_starts,
+      last_line: Cell::new(self.last_line.get()),
+      i: start,
+      end,
+      depth: self.depth,
+      max_depth: self.max_depth,
+      limits: self.limits,
+      eof_no_gt: false,
+      lower: self.lower,
+    }
+    .scan_body(None, &[], text_ctx, None)
   }
-  fn scan_html_start_tag(&mut self, ops: &mut Vec<IrOp>, lit: &mut String, slot_out: Option<&mut Option<String>>) -> Result<(&'a str, bool), TemplateError> {
+  fn scan_html_start_tag_known(&mut self, nlen: usize, ops: &mut Vec<IrOp>, lit: &mut String, slot_out: Option<&mut Option<String>>) -> Result<(&'a str, bool), TemplateError> {
     let open = self.i;
-    let nlen = html_tag_name_len(&self.src[open + 1..self.end]);
     let tag_name = &self.src[open + 1..open + 1 + nlen];
     lit.push_str(&self.src[open..open + 1 + nlen]);
     self.i = open + 1 + nlen;
@@ -873,13 +938,6 @@ fn dynamic_tag_brace_offset(rest: &str) -> Option<usize> {
     i += 1;
   }
   None
-}
-
-fn is_html_start_tag(rest: &str) -> bool {
-  rest.strip_prefix('<').filter(|s| s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)).is_some_and(|s| {
-    let n = html_tag_name_len(s);
-    n > 0 && tag_delim(s.as_bytes().get(n))
-  })
 }
 
 fn map_attr_scan_err(e: AttrScanError, base_off: usize, sp: impl Fn(usize) -> SourceSpan, component: bool) -> TemplateError {

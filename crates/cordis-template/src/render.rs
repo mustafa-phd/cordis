@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::pin::Pin;
@@ -18,8 +18,11 @@ use cordis_ssr::{
 use futures_util::{future::BoxFuture, stream::Stream};
 
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
-use crate::eval::{EvalEnv, InlineMap, LoopFrame, Props, STR_CMP_CHUNK, VmBudget, charge_extra, eval_expr, push_i64_str, run_frontmatter};
-use crate::ir::{AsyncSlotProducer, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, DEFAULT_SLOT, EscapeContext, HostRegistry, IrOp, PropArg, SanitizedAttrKind, VmLimits};
+use crate::eval::{EvalEnv, EvalVal, InlineMap, Props, STR_CMP_CHUNK, SlotTable, SlotVal, VmBudget, charge_extra, eval_expr, eval_expr_val, eval_field, push_i64_str, run_frontmatter};
+use crate::ir::{
+  AsyncSlotProducer, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, DEFAULT_SLOT, EscapeContext, ExecOp, ExecProgram, ExprNode, HostRegistry, PropArg, SanitizedAttrKind, VmLimits,
+  WriteCtx,
+};
 
 type ScopeMap = HashMap<Arc<str>, (Arc<Path>, Arc<CompiledTemplate>)>;
 pub(crate) type ScopedByPath = HashMap<Arc<Path>, ScopeMap>;
@@ -176,17 +179,63 @@ pub(crate) enum AttrPolicy {
   Normal,
 }
 
+#[inline]
 pub(crate) fn classify_html_attr(name: &str) -> AttrPolicy {
-  if is_reserved_cordis_attr(name) || is_event_handler_attr(name) || is_srcdoc_attr(name) {
-    AttrPolicy::Strip
-  } else if is_dom_id_attr(name) {
-    AttrPolicy::DomId
-  } else if is_url_attr(name) {
-    AttrPolicy::Sanitize(SanitizedAttrKind::Url)
-  } else if is_srcset_attr(name) {
-    AttrPolicy::Sanitize(SanitizedAttrKind::Srcset)
-  } else {
-    AttrPolicy::Normal
+  let Some(&first) = name.as_bytes().first() else {
+    return AttrPolicy::Normal;
+  };
+  match first.to_ascii_lowercase() {
+    b'd' => {
+      if is_reserved_cordis_attr(name) {
+        AttrPolicy::Strip
+      } else if is_url_attr(name) {
+        AttrPolicy::Sanitize(SanitizedAttrKind::Url)
+      } else {
+        AttrPolicy::Normal
+      }
+    }
+    b'o' => {
+      if is_event_handler_attr(name) {
+        AttrPolicy::Strip
+      } else {
+        AttrPolicy::Normal
+      }
+    }
+    b's' => {
+      if is_srcdoc_attr(name) {
+        AttrPolicy::Strip
+      } else if is_url_attr(name) {
+        AttrPolicy::Sanitize(SanitizedAttrKind::Url)
+      } else if is_srcset_attr(name) {
+        AttrPolicy::Sanitize(SanitizedAttrKind::Srcset)
+      } else {
+        AttrPolicy::Normal
+      }
+    }
+    b'i' => {
+      if is_dom_id_attr(name) {
+        AttrPolicy::DomId
+      } else if is_srcset_attr(name) {
+        AttrPolicy::Sanitize(SanitizedAttrKind::Srcset)
+      } else {
+        AttrPolicy::Normal
+      }
+    }
+    b'n' => {
+      if is_dom_id_attr(name) {
+        AttrPolicy::DomId
+      } else {
+        AttrPolicy::Normal
+      }
+    }
+    b'a' | b'b' | b'c' | b'f' | b'h' | b'p' | b'x' => {
+      if is_url_attr(name) {
+        AttrPolicy::Sanitize(SanitizedAttrKind::Url)
+      } else {
+        AttrPolicy::Normal
+      }
+    }
+    _ => AttrPolicy::Normal,
   }
 }
 
@@ -235,19 +284,45 @@ fn write_sanitized_charged(s: &str, kind: SanitizedAttrKind, precharged: usize, 
 #[inline]
 fn write_str_mode(s: &str, budget: &mut VmBudget, sp: SourceSpan, out: &mut SegBuf, mode: WriteMode, precharged: usize) -> Result<(), TemplateError> {
   match mode {
+    WriteMode::Escaped(EscapeContext::Text) => {
+      if s.is_empty() {
+        return Ok(());
+      }
+      if s.len() > precharged && s.len() - precharged > budget.remaining_alloc() {
+        return budget.charge_alloc(s.len() - precharged, sp);
+      }
+      let before = out.buf.len();
+      write_escaped_text(s, &mut out.buf);
+      if let Err(e) = charge_extra(budget, out.buf.len() - before, precharged, sp) {
+        out.buf.truncate(before);
+        return Err(e);
+      }
+      Ok(())
+    }
+    WriteMode::Escaped(EscapeContext::AttrQuoted) => {
+      if s.is_empty() {
+        return Ok(());
+      }
+      if s.len() > precharged && s.len() - precharged > budget.remaining_alloc() {
+        return budget.charge_alloc(s.len() - precharged, sp);
+      }
+      let before = out.buf.len();
+      write_escaped_attr(s, &mut out.buf);
+      if let Err(e) = charge_extra(budget, out.buf.len() - before, precharged, sp) {
+        out.buf.truncate(before);
+        return Err(e);
+      }
+      Ok(())
+    }
+    WriteMode::Escaped(EscapeContext::AttrUnquoted) => write_charged(s.len().saturating_add(2), precharged, true, budget, sp, out, |buf| {
+      if !s.is_empty() {
+        write_escaped_attr(s, buf);
+      }
+    }),
     WriteMode::Raw if !s.is_empty() => {
       charge_extra(budget, s.len(), precharged, sp)?;
       out.buf.push_str(s);
       Ok(())
-    }
-    WriteMode::Escaped(ctx @ (EscapeContext::Text | EscapeContext::AttrQuoted | EscapeContext::AttrUnquoted)) => {
-      let quote = ctx == EscapeContext::AttrUnquoted;
-      let esc = if ctx == EscapeContext::Text { write_escaped_text } else { write_escaped_attr };
-      write_charged(s.len().saturating_add(if quote { 2 } else { 0 }), precharged, quote, budget, sp, out, |buf| {
-        if !s.is_empty() {
-          esc(s, buf);
-        }
-      })
     }
     WriteMode::Escaped(ctx @ (EscapeContext::UrlAttr | EscapeContext::SrcsetAttr)) => {
       write_sanitized_charged(s, if ctx == EscapeContext::SrcsetAttr { SanitizedAttrKind::Srcset } else { SanitizedAttrKind::Url }, precharged, budget, sp, out)
@@ -257,19 +332,34 @@ fn write_str_mode(s: &str, budget: &mut VmBudget, sp: SourceSpan, out: &mut SegB
 }
 
 #[inline]
+fn write_null(budget: &mut VmBudget, sp: SourceSpan, out: &mut SegBuf, mode: WriteMode) -> Result<(), TemplateError> {
+  if mode == WriteMode::Escaped(EscapeContext::AttrUnquoted) {
+    budget.charge_alloc(2, sp)?;
+    out.buf.push_str("\"\"");
+  }
+  Ok(())
+}
+
+#[inline]
+fn write_i64(n: i64, budget: &mut VmBudget, sp: SourceSpan, out: &mut SegBuf, mode: WriteMode) -> Result<(), TemplateError> {
+  if mode != WriteMode::Escaped(EscapeContext::AttrUnquoted) && budget.remaining_alloc() >= 20 {
+    let before = out.buf.len();
+    push_i64_str(&mut out.buf, n);
+    return budget.charge_alloc(out.buf.len() - before, sp);
+  }
+  let quote = mode == WriteMode::Escaped(EscapeContext::AttrUnquoted);
+  write_charged(if quote { 3 } else { 1 }, 0, quote, budget, sp, out, |buf| {
+    push_i64_str(buf, n);
+  })
+}
+
+#[inline]
 fn write_val(v: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan, out: &mut SegBuf, mode: WriteMode) -> Result<(), TemplateError> {
   let quote = mode == WriteMode::Escaped(EscapeContext::AttrUnquoted);
   match v {
-    TemplateValue::Null if quote => {
-      budget.charge_alloc(2, sp)?;
-      out.buf.push_str("\"\"");
-      Ok(())
-    }
-    TemplateValue::Null => Ok(()),
+    TemplateValue::Null => write_null(budget, sp, out, mode),
     TemplateValue::Bool(b) => write_str_mode(if *b { "true" } else { "false" }, budget, sp, out, mode, 0),
-    TemplateValue::Int(n) => write_charged(if quote { 3 } else { 1 }, 0, quote, budget, sp, out, |buf| {
-      push_i64_str(buf, *n);
-    }),
+    TemplateValue::Int(n) => write_i64(*n, budget, sp, out, mode),
     TemplateValue::Float(_) => write_charged(if quote { 3 } else { 1 }, 0, quote, budget, sp, out, |buf| {
       let _ = write!(buf, "{v}");
     }),
@@ -439,15 +529,15 @@ struct FrameScope<'a> {
 
 #[derive(Clone, Copy)]
 struct EvalFrame<'a> {
+  prog: &'a ExecProgram,
   scope: FrameScope<'a>,
   env: &'a EvalEnv<'a, 'a>,
-  frames: Option<&'a LoopFrame<'a>>,
   slots: Option<&'a SlotScope<'a>>,
 }
 
 enum SlotEntries<'a> {
-  Single(&'a str, &'a [IrOp], RefCell<SlotState>),
-  Many(Box<InlineMap<'a, (&'a [IrOp], RefCell<SlotState>), 4>>),
+  Single(&'a str, u32, u32, RefCell<SlotState>),
+  Many(Box<InlineMap<'a, (u32, u32, RefCell<SlotState>), 4>>),
 }
 
 struct SlotScope<'a> {
@@ -455,24 +545,22 @@ struct SlotScope<'a> {
   parent: EvalFrame<'a>,
 }
 impl<'a> SlotScope<'a> {
-  fn new(slots: &'a BTreeMap<String, Vec<IrOp>>, parent: EvalFrame<'a>) -> Self {
-    let entries = if slots.len() == 1
-      && let Some((k, ops)) = slots.iter().next()
-    {
-      SlotEntries::Single(k.as_str(), ops.as_slice(), RefCell::new(SlotState::Unrendered))
+  fn new(prog: &'a ExecProgram, slots: &'a [(u32, u32, u32, u32)], parent: EvalFrame<'a>) -> Self {
+    let entries = if let &[(no, nl, start, end)] = slots {
+      SlotEntries::Single(prog.pool_str(no, nl), start, end, RefCell::new(SlotState::Unrendered))
     } else {
       let mut states = InlineMap::new();
-      for (k, ops) in slots {
-        states.insert(k.as_str(), (ops.as_slice(), RefCell::new(SlotState::Unrendered)));
+      for &(no, nl, start, end) in slots {
+        states.insert(prog.pool_str(no, nl), (start, end, RefCell::new(SlotState::Unrendered)));
       }
       SlotEntries::Many(Box::new(states))
     };
     Self { entries, parent }
   }
-  fn get(&self, key: &str) -> Option<(&'a [IrOp], &RefCell<SlotState>)> {
+  fn get(&self, key: &str) -> Option<(u32, u32, &RefCell<SlotState>)> {
     match &self.entries {
-      SlotEntries::Single(k, ops, cell) => (*k == key).then_some((*ops, cell)),
-      SlotEntries::Many(states) => states.get(key).map(|(ops, cell)| (*ops, cell)),
+      SlotEntries::Single(k, start, end, cell) => (*k == key).then_some((*start, *end, cell)),
+      SlotEntries::Many(states) => states.get(key).map(|(start, end, cell)| (*start, *end, cell)),
     }
   }
 }
@@ -521,22 +609,36 @@ impl Eval<'_> {
     self.op_depth -= 1;
     r
   }
-  fn eval_buffered(&mut self, ops: &[IrOp], frame: EvalFrame<'_>, out: &OutputBuf<'_>, sp: SourceSpan, raw_attr: bool, bump_depth: bool) -> Result<SegBuf, TemplateError> {
+  #[inline]
+  fn write_mode(&self, ctx: WriteCtx) -> WriteMode {
+    if self.raw_attr_mode {
+      return WriteMode::Raw;
+    }
+    match ctx {
+      WriteCtx::Raw => WriteMode::Raw,
+      WriteCtx::Text => WriteMode::Escaped(EscapeContext::Text),
+      WriteCtx::AttrQuoted => WriteMode::Escaped(EscapeContext::AttrQuoted),
+      WriteCtx::AttrUnquoted => WriteMode::Escaped(EscapeContext::AttrUnquoted),
+      WriteCtx::UrlAttr => WriteMode::Escaped(EscapeContext::UrlAttr),
+      WriteCtx::SrcsetAttr => WriteMode::Escaped(EscapeContext::SrcsetAttr),
+    }
+  }
+  fn eval_buffered(&mut self, range: (u32, u32), frame: EvalFrame<'_>, out: &OutputBuf<'_>, sp: SourceSpan, raw_attr: bool, bump_depth: bool) -> Result<SegBuf, TemplateError> {
     let mut tmp = std::mem::replace(&mut self.scratch, SegBuf::new());
     tmp.clear();
     let mut tmp_out = OutputBuf { out: &mut tmp, main_ref: out.main_ref.or(Some(out.out)) };
     let (prev_async, prev_raw) = (std::mem::replace(&mut self.allow_async, false), std::mem::replace(&mut self.raw_attr_mode, raw_attr));
     self.depth += usize::from(bump_depth);
-    let r = self.with_op_depth(sp, |e| e.ops(ops, frame, &mut tmp_out));
+    let r = self.with_op_depth(sp, |e| e.exec_range(range.0, range.1, frame, &mut tmp_out));
     self.depth -= usize::from(bump_depth);
     (self.allow_async, self.raw_attr_mode) = (prev_async, prev_raw);
     r?;
     Ok(tmp)
   }
   fn with_buffered_str<T>(
-    &mut self, ops: &[IrOp], frame: EvalFrame<'_>, out: &mut OutputBuf<'_>, sp: SourceSpan, f: impl FnOnce(&mut Self, &str, &mut SegBuf) -> Result<T, TemplateError>,
+    &mut self, start: u32, end: u32, frame: EvalFrame<'_>, out: &mut OutputBuf<'_>, sp: SourceSpan, f: impl FnOnce(&mut Self, &str, &mut SegBuf) -> Result<T, TemplateError>,
   ) -> Result<T, TemplateError> {
-    let tmp = self.eval_buffered(ops, frame, out, sp, true, false)?;
+    let tmp = self.eval_buffered((start, end), frame, out, sp, true, false)?;
     if tmp.segs.is_empty() {
       let res = f(self, &tmp.buf, out.out);
       if self.scratch.buf.capacity() < tmp.buf.capacity() {
@@ -560,86 +662,216 @@ impl Eval<'_> {
     if self.depth > self.ctx.max_component_depth {
       return Err(TemplateError::Render(format!("maximum component nesting depth ({}) exceeded", self.ctx.max_component_depth)));
     }
-    let scope = FrameScope { path: cur_path, map: self.ctx.scoped_components.zip(cur_path).and_then(|(sc, p)| sc.by_path.get(p)) };
+    let scope = FrameScope {
+      path: cur_path,
+      map: (!tpl.imports.is_empty()).then(|| self.ctx.scoped_components.filter(|sc| !sc.by_path.is_empty()).zip(cur_path).and_then(|(sc, p)| sc.by_path.get(p))).flatten(),
+    };
     let locals =
       tpl.frontmatter.as_ref().filter(|fm| !fm.bindings.is_empty()).map(|fm| run_frontmatter(fm, &tpl.exprs, tpl.fm_slots, props, Some(&tpl.prop_schema), self.ctx.hosts, self.budget)).transpose()?;
-    let fm_slots = locals.as_ref().map_or(&[][..], |l| l.as_slice());
-    let env = EvalEnv { exprs: &tpl.exprs, props, prop_schema: Some(&tpl.prop_schema), fm_slots };
-    self.ops(&tpl.ops, EvalFrame { scope, env: &env, frames: None, slots }, out)
+    let prog = tpl.exec_program();
+    let mut slot_table = SlotTable::new(prog.max_slots as usize);
+    if let Some(ref fm) = locals {
+      for (dst, src) in slot_table.as_mut_slice().iter_mut().zip(fm.as_slice().iter()) {
+        if let Some(v) = src {
+          *dst = SlotVal::Ref(v.as_ref());
+        }
+      }
+    }
+    let env = EvalEnv { exprs: &tpl.exprs, props, prop_schema: Some(&tpl.prop_schema), slots: slot_table.as_slice() };
+    self.exec_range(prog.root_start, prog.root_end, EvalFrame { prog, scope, env: &env, slots }, out)
   }
-  fn ops(&mut self, ops: &[IrOp], frame: EvalFrame<'_>, out: &mut OutputBuf<'_>) -> Result<(), TemplateError> {
-    let EvalFrame { scope, env, frames, slots } = frame;
-    for op in ops {
-      self.budget.charge_fuel(1, SourceSpan::default())?;
+  fn run_loop_slice<'b>(&mut self, lp: crate::ir::LoopExec, sp: SourceSpan, slice: &'b [TemplateValue], frame: EvalFrame<'b>, out: &mut OutputBuf<'_>) -> Result<(), TemplateError> {
+    if lp.min_body_bytes > 0 {
+      let est = slice.len().saturating_mul(lp.min_body_bytes as usize).min(self.budget.remaining_alloc());
+      out.out.buf.reserve(est);
+    }
+    let mut table = SlotTable::from_slice(frame.env.slots);
+    let item_idx = lp.item_slot as usize;
+    let index_idx = lp.index_slot as usize;
+    self.with_op_depth(sp, |e| {
+      for (i, elem) in slice.iter().enumerate() {
+        e.budget.charge_loop_iteration(sp)?;
+        let s = table.as_mut_slice();
+        if lp.has_index
+          && let Some(c) = s.get_mut(index_idx)
+        {
+          *c = SlotVal::Int(i as i64);
+        }
+        if let Some(c) = s.get_mut(item_idx) {
+          *c = SlotVal::Ref(elem);
+        }
+        let iter_env = EvalEnv { exprs: frame.env.exprs, props: frame.env.props, prop_schema: frame.env.prop_schema, slots: table.as_slice() };
+        e.exec_range(lp.body_start, lp.body_end, EvalFrame { env: &iter_env, ..frame }, out)?;
+      }
+      Ok(())
+    })
+  }
+  fn exec_range(&mut self, start: u32, end: u32, frame: EvalFrame<'_>, out: &mut OutputBuf<'_>) -> Result<(), TemplateError> {
+    let EvalFrame { prog, scope, env, slots } = frame;
+    let ops = &prog.ops[start as usize..end as usize];
+    for &op in ops {
       match op {
-        IrOp::StaticHtml(h) if !h.is_empty() => {
-          self.budget.charge_alloc(h.len(), SourceSpan::default())?;
-          out.out.buf.push_str(h);
+        ExecOp::StaticHtml { off, len } => {
+          self.budget.charge_fuel(1, SourceSpan::default())?;
+          if len > 0 {
+            self.budget.charge_alloc(len as usize, SourceSpan::default())?;
+            out.out.buf.push_str(prog.pool_str(off, len));
+          }
         }
-        IrOp::StaticHtml(_) => {}
-        IrOp::TextExpr { expr, span, .. } | IrOp::RawExpr { expr, span } => {
-          let val = eval_expr(*expr, env, frames, self.ctx.hosts, self.budget, *span)?;
-          let mode = match op {
-            IrOp::TextExpr { context, .. } if !self.raw_attr_mode => WriteMode::Escaped(*context),
-            _ => WriteMode::Raw,
+        ExecOp::WriteLocal { slot, ctx, span } => {
+          let sp = prog.span(span);
+          self.budget.check_depth(1, sp)?;
+          self.budget.charge_fuel(2, sp)?;
+          let mode = self.write_mode(ctx);
+          match env.get_slot(slot) {
+            SlotVal::Ref(v) => write_val(v, self.budget, sp, out.out, mode)?,
+            SlotVal::Int(n) => write_i64(n, self.budget, sp, out.out, mode)?,
+            SlotVal::Empty => write_null(self.budget, sp, out.out, mode)?,
+          }
+        }
+        ExecOp::WriteLocalField { slot, field_off, field_len, ctx, span } => {
+          let sp = prog.span(span);
+          self.budget.check_depth(2, sp)?;
+          self.budget.charge_fuel(3, sp)?;
+          let field = prog.pool_str(field_off, field_len);
+          let mode = self.write_mode(ctx);
+          match env.get_slot(slot) {
+            SlotVal::Ref(TemplateValue::Map(m)) => match m.get(field) {
+              Some(v) => write_val(v, self.budget, sp, out.out, mode)?,
+              None => write_null(self.budget, sp, out.out, mode)?,
+            },
+            SlotVal::Empty | SlotVal::Ref(TemplateValue::Null) => write_null(self.budget, sp, out.out, mode)?,
+            SlotVal::Ref(v) => {
+              let res = eval_field(EvalVal::Local(v), field, sp)?;
+              write_val(res.as_ref(), self.budget, sp, out.out, mode)?;
+            }
+            SlotVal::Int(n) => {
+              let res = eval_field(EvalVal::Owned(TemplateValue::Int(n)), field, sp)?;
+              write_val(res.as_ref(), self.budget, sp, out.out, mode)?;
+            }
+          }
+        }
+        ExecOp::WritePropField { field_off, field_len, ctx, span, check_props_key } => {
+          let sp = prog.span(span);
+          self.budget.check_depth(1, sp)?;
+          self.budget.charge_fuel(2, sp)?;
+          let field = prog.pool_str(field_off, field_len);
+          let mode = self.write_mode(ctx);
+          if check_props_key && let Some(pv) = env.get_prop("props") {
+            self.budget.check_depth(1, sp)?;
+            self.budget.charge_fuel(1, sp)?;
+            let res = eval_field(EvalVal::Borrowed(pv), field, sp)?;
+            write_val(res.as_ref(), self.budget, sp, out.out, mode)?;
+          } else {
+            match env.get_prop(field) {
+              Some(v) => write_val(v, self.budget, sp, out.out, mode)?,
+              None => write_null(self.budget, sp, out.out, mode)?,
+            }
+          }
+        }
+        ExecOp::WriteLocalAddInt { slot, imm, expr, ctx, span } => {
+          let sp = prog.span(span);
+          let mode = self.write_mode(ctx);
+          let fast_int = match env.get_slot(slot) {
+            SlotVal::Int(n) => Some(n),
+            SlotVal::Ref(TemplateValue::Int(n)) => Some(*n),
+            _ => None,
           };
-          write_val(val.as_ref(), self.budget, *span, out.out, mode)?;
+          if let Some(sum) = fast_int.and_then(|n| n.checked_add(i64::from(imm))) {
+            self.budget.check_depth(2, sp)?;
+            self.budget.charge_fuel(4, sp)?;
+            write_i64(sum, self.budget, sp, out.out, mode)?;
+          } else {
+            self.budget.charge_fuel(1, SourceSpan::default())?;
+            let val = eval_expr_val(expr, env, self.ctx.hosts, self.budget, sp)?;
+            write_val(val.as_ref(), self.budget, sp, out.out, mode)?;
+          }
         }
-        IrOp::SanitizedAttr { kind, parts, span } => {
-          let ctx = if *kind == SanitizedAttrKind::Url { EscapeContext::UrlAttr } else { EscapeContext::SrcsetAttr };
-          self.with_buffered_str(parts, frame, out, *span, |e, combined, dst| write_str_mode(combined, e.budget, *span, dst, WriteMode::Escaped(ctx), combined.len()))?;
+        ExecOp::WriteLocalFieldTernary(idx) => {
+          let t = prog.ternaries[idx as usize];
+          let sp = prog.span(t.span);
+          self.budget.check_depth(2, sp)?;
+          self.budget.charge_fuel(5, sp)?;
+          let field = prog.pool_str(t.field_off, t.field_len);
+          let truthy = match env.get_slot(t.slot) {
+            SlotVal::Ref(TemplateValue::Map(m)) => m.get(field).is_some_and(TemplateValue::is_truthy),
+            SlotVal::Empty | SlotVal::Ref(TemplateValue::Null) => false,
+            SlotVal::Ref(v) => eval_field(EvalVal::Local(v), field, sp)?.as_ref().is_truthy(),
+            SlotVal::Int(n) => eval_field(EvalVal::Owned(TemplateValue::Int(n)), field, sp)?.as_ref().is_truthy(),
+          };
+          let chosen = if truthy { t.then_expr } else { t.else_expr };
+          if let Some(ExprNode::Literal(v)) = env.exprs.get(chosen.0 as usize) {
+            write_val(v, self.budget, sp, out.out, self.write_mode(t.ctx))?;
+          }
         }
-        IrOp::GuardedAttr { prefix, quote, parts, span } => {
-          self.with_buffered_str(parts, frame, out, *span, |e, combined, dst| {
-            e.budget.charge_fuel(combined.len().div_ceil(STR_CMP_CHUNK) as u64, *span)?;
+        ExecOp::WriteExpr { expr, ctx, span } => {
+          self.budget.charge_fuel(1, SourceSpan::default())?;
+          let sp = prog.span(span);
+          let val = eval_expr_val(expr, env, self.ctx.hosts, self.budget, sp)?;
+          write_val(val.as_ref(), self.budget, sp, out.out, self.write_mode(ctx))?;
+        }
+        ExecOp::SanitizedAttr(idx) => {
+          self.budget.charge_fuel(1, SourceSpan::default())?;
+          let sa = prog.sanitized[idx as usize];
+          let sp = prog.span(sa.span);
+          let ctx = if sa.kind == SanitizedAttrKind::Url { EscapeContext::UrlAttr } else { EscapeContext::SrcsetAttr };
+          self.with_buffered_str(sa.parts_start, sa.parts_end, frame, out, sp, |e, combined, dst| write_str_mode(combined, e.budget, sp, dst, WriteMode::Escaped(ctx), combined.len()))?;
+        }
+        ExecOp::GuardedAttr(idx) => {
+          self.budget.charge_fuel(1, SourceSpan::default())?;
+          let ga = prog.guarded[idx as usize];
+          let sp = prog.span(ga.span);
+          let prefix = prog.pool_str(ga.prefix_off, ga.prefix_len);
+          self.with_buffered_str(ga.parts_start, ga.parts_end, frame, out, sp, |e, combined, dst| {
+            e.budget.charge_fuel(combined.len().div_ceil(STR_CMP_CHUNK) as u64, sp)?;
             if !is_blocked_fragment_id(combined) {
               let min_len = prefix.len().saturating_add(combined.len()).saturating_add(2);
-              write_charged(min_len, combined.len(), false, e.budget, *span, dst, |buf| {
+              write_charged(min_len, combined.len(), false, e.budget, sp, dst, |buf| {
                 buf.push_str(prefix);
-                buf.push(*quote);
+                buf.push(ga.quote);
                 write_escaped_attr(combined, buf);
-                buf.push(*quote);
+                buf.push(ga.quote);
               })?;
             }
             Ok(())
           })?;
         }
-        IrOp::Conditional { branches, else_ops } => {
-          let mut target = (branches.first().map_or_else(SourceSpan::default, |(_, s, _)| *s), else_ops.as_slice());
-          for &(cond, sp, ref bops) in branches {
-            if eval_expr(cond, env, frames, self.ctx.hosts, self.budget, sp)?.is_truthy() {
-              target = (sp, bops.as_slice());
+        ExecOp::Cond(idx) => {
+          self.budget.charge_fuel(1, SourceSpan::default())?;
+          let cond = &prog.conds[idx as usize];
+          let mut target = (prog.span(cond.default_span), cond.else_start, cond.else_end);
+          for &(cexpr, sp_idx, bs, be) in &cond.branches {
+            let sp = prog.span(sp_idx);
+            if eval_expr_val(cexpr, env, self.ctx.hosts, self.budget, sp)?.as_ref().is_truthy() {
+              target = (sp, bs, be);
               break;
             }
           }
-          self.with_op_depth(target.0, |e| e.ops(target.1, frame, out))?;
+          self.with_op_depth(target.0, |e| e.exec_range(target.1, target.2, frame, out))?;
         }
-        IrOp::Loop { iterable, item_slot, index_slot, span, body, else_ops } => {
-          let val = eval_expr(*iterable, env, frames, self.ctx.hosts, self.budget, *span)?;
+        ExecOp::Loop(idx) => {
+          self.budget.charge_fuel(1, SourceSpan::default())?;
+          let lp = prog.loops[idx as usize];
+          let sp = prog.span(lp.span);
+          let val = eval_expr_val(lp.iterable, env, self.ctx.hosts, self.budget, sp)?;
           let slice: &[TemplateValue] = match val.as_ref() {
             TemplateValue::List(xs) => xs,
             TemplateValue::Null => &[],
-            o => return Err(TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot iterate over {}", o.type_name())), *span)),
+            o => return Err(TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot iterate over {}", o.type_name())), sp)),
           };
           if slice.is_empty() {
-            self.with_op_depth(*span, |e| e.ops(else_ops, frame, out))?;
+            self.with_op_depth(sp, |e| e.exec_range(lp.else_start, lp.else_end, frame, out))?;
           } else {
-            self.with_op_depth(*span, |e| {
-              let mut lf = LoopFrame { item_slot: *item_slot, item: &slice[0], index_slot: *index_slot, index: TemplateValue::Int(0), parent: frames };
-              for (i, elem) in slice.iter().enumerate() {
-                e.budget.charge_loop_iteration(*span)?;
-                (lf.item, lf.index) = (elem, TemplateValue::Int(i as i64));
-                e.ops(body, EvalFrame { frames: Some(&lf), ..frame }, out)?;
-              }
-              Ok(())
-            })?;
+            self.run_loop_slice(lp, sp, slice, frame, out)?;
           }
         }
-        IrOp::SlotOutlet { name, fallback } => {
-          let key = name.as_deref().unwrap_or(DEFAULT_SLOT);
+        ExecOp::SlotOutlet(idx) => {
+          self.budget.charge_fuel(1, SourceSpan::default())?;
+          let sl = prog.slots[idx as usize];
+          let key = if sl.has_name { prog.pool_str(sl.name_off, sl.name_len) } else { DEFAULT_SLOT };
           let mut handled = false;
           if let Some(slot_scope) = slots
-            && let Some((sops, state_cell)) = slot_scope.get(key)
+            && let Some((s_start, s_end, state_cell)) = slot_scope.get(key)
           {
             let slot_parent = slot_scope.parent;
             let state = state_cell.borrow();
@@ -647,7 +879,7 @@ impl Eval<'_> {
               SlotState::Unrendered => {
                 drop(state);
                 let start = out.out.pos();
-                self.with_op_depth(SourceSpan::default(), |e| e.ops(sops, slot_parent, out))?;
+                self.with_op_depth(SourceSpan::default(), |e| e.exec_range(s_start, s_end, slot_parent, out))?;
                 let end = out.out.pos();
                 let next = if start == end {
                   SlotState::Empty
@@ -686,43 +918,48 @@ impl Eval<'_> {
           }
           if !handled {
             if let Some(prod) = self.ctx.async_slots.and_then(|m| m.get(key)) {
-              let fb = if !fallback.is_empty() && self.allow_async && self.depth < self.ctx.max_component_depth {
-                let tmp = self.eval_buffered(fallback, frame, out, SourceSpan::default(), false, true)?;
+              let fb = if sl.fb_start < sl.fb_end && self.allow_async && self.depth < self.ctx.max_component_depth {
+                let tmp = self.eval_buffered((sl.fb_start, sl.fb_end), frame, out, SourceSpan::default(), false, true)?;
                 let combined = tmp.into_string();
                 (!combined.is_empty()).then(|| Arc::from(combined))
               } else {
                 None
               };
               push_pending(out.out, self.budget, self.allow_async, fb, Arc::clone(prod))?;
-            } else if !fallback.is_empty() {
+            } else if sl.fb_start < sl.fb_end {
               self.depth += 1;
-              let r = self.with_op_depth(SourceSpan::default(), |e| e.ops(fallback, frame, out));
+              let r = self.with_op_depth(SourceSpan::default(), |e| e.exec_range(sl.fb_start, sl.fb_end, frame, out));
               self.depth -= 1;
               r?;
             }
           }
         }
-        IrOp::ComponentCall { name, props, slots: cs } => {
-          let scoped_hit = scope.map.and_then(|m| m.get(name.as_str())).map(|(dp, dt)| (Some(dp.as_ref()), dt.as_ref()));
+        ExecOp::ComponentCall(idx) => {
+          self.budget.charge_fuel(1, SourceSpan::default())?;
+          let cc = &prog.components[idx as usize];
+          let name = prog.pool_str(cc.name_off, cc.name_len);
+          let scoped_hit = scope.map.and_then(|m| m.get(name)).map(|(dp, dt)| (Some(dp.as_ref()), dt.as_ref()));
           let allow_flat = !(self.ctx.scoped_components.is_some() && scope.path.is_some() && self.root_path != scope.path);
           let (child_path, child) = scoped_hit
             .or_else(|| allow_flat.then(|| self.ctx.components.get(name).map(|dt| (self.ctx.scoped_components.and_then(|s| s.resolve_fallback_path(name, &dt.hash)), dt.as_ref()))).flatten())
             .ok_or_else(|| TemplateError::Render(format!("component `<{name}>` is not registered")))?;
-          let slot_scope = (!cs.is_empty()).then(|| SlotScope::new(cs, frame));
-          if props.is_empty() {
+          let slot_scope = (!cc.slots.is_empty()).then(|| SlotScope::new(prog, &cc.slots, frame));
+          if cc.props.is_empty() {
             self.eval_child(child, child_path, Props::Empty, slot_scope.as_ref(), out)?;
-          } else if let [(k, v)] = props.as_slice() {
-            let val = match v {
-              PropArg::Static(s) => Cow::Borrowed(s),
-              PropArg::Expr { expr, span } => eval_expr(*expr, env, frames, self.ctx.hosts, self.budget, *span)?,
-            };
-            self.eval_child(child, child_path, Props::Single(k.as_str(), val.as_ref()), slot_scope.as_ref(), out)?;
+          } else if let [(k, v)] = cc.props.as_slice() {
+            match v {
+              PropArg::Static(s) => self.eval_child(child, child_path, Props::Single(k.as_str(), s), slot_scope.as_ref(), out)?,
+              PropArg::Expr { expr, span } => {
+                let val = eval_expr_val(*expr, env, self.ctx.hosts, self.budget, *span)?;
+                self.eval_child(child, child_path, Props::Single(k.as_str(), val.as_ref()), slot_scope.as_ref(), out)?;
+              }
+            }
           } else {
             let mut cp = InlineMap::new();
-            for (k, v) in props {
+            for (k, v) in &cc.props {
               let val = match v {
                 PropArg::Static(s) => Cow::Borrowed(s),
-                PropArg::Expr { expr, span } => eval_expr(*expr, env, frames, self.ctx.hosts, self.budget, *span)?,
+                PropArg::Expr { expr, span } => eval_expr(*expr, env, self.ctx.hosts, self.budget, *span)?,
               };
               cp.insert(k.as_str(), val);
             }
@@ -886,7 +1123,11 @@ pub async fn render_to_string_async(tpl: &CompiledTemplate, props: &HashMap<Stri
 pub(crate) fn render_to_ssr_html_inner(
   tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext, include_loading: bool, slot_errors: Option<&SlotErrorStore>,
 ) -> Result<Html, TemplateError> {
-  let segs = eval_root(tpl, props, EvalCtx::from_render_context(ctx), true)?.into_segs();
+  let seg_buf = eval_root(tpl, props, EvalCtx::from_render_context(ctx), true)?;
+  if seg_buf.segs.is_empty() {
+    return Ok(if seg_buf.buf.is_empty() { Html::Empty } else { raw(seg_buf.buf) });
+  }
+  let segs = seg_buf.into_segs();
   let mut nodes: Vec<Html> = Vec::with_capacity(segs.len());
   let mut pending_raw: Option<String> = None;
   let flush_raw = |pending_raw: &mut Option<String>, nodes: &mut Vec<Html>| {

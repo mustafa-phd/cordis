@@ -243,14 +243,8 @@ impl TemplateService {
       return Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()));
     }
     #[cfg(not(target_arch = "wasm32"))]
-    {
-      let permit = self.try_acquire_render_permit()?;
-      self.render_buffered_with_permit(path, namespace, props, permit, cancel)
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-      self.render_buffered_inner(path, namespace, props, cancel)
-    }
+    let _permit = self.render_permits.try_acquire().map_err(|_| TemplateError::Overloaded)?;
+    self.render_buffered_inner(path, namespace, props, cancel)
   }
   pub fn render_context(&self) -> Result<RenderContext, TemplateError> {
     let resolved = TemplateCache::resolve_all_components_cached(&self.cache, &self.resolved);

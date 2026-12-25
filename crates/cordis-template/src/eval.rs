@@ -67,6 +67,7 @@ const FUEL_CANCEL_STRIDE: u64 = 64;
 pub struct VmBudget {
   limits: VmLimits,
   fuel_remaining: u64,
+  cancel_floor: u64,
   loop_iterations: usize,
   allocations: usize,
   depth: usize,
@@ -74,49 +75,77 @@ pub struct VmBudget {
 }
 impl VmBudget {
   pub const fn new(limits: VmLimits) -> Self {
-    Self { limits, fuel_remaining: limits.max_fuel, loop_iterations: 0, allocations: 0, depth: 0, cancel: None }
+    Self { limits, fuel_remaining: limits.max_fuel, cancel_floor: 0, loop_iterations: 0, allocations: 0, depth: 0, cancel: None }
   }
   pub fn with_cancel_flag(mut self, cancel: impl Into<Option<Arc<AtomicBool>>>) -> Self {
-    self.cancel = cancel.into();
+    self.set_cancel_flag(cancel);
     self
   }
   pub fn set_cancel_flag(&mut self, cancel: impl Into<Option<Arc<AtomicBool>>>) {
     self.cancel = cancel.into();
+    self.cancel_floor = if self.cancel.is_some() { if self.fuel_remaining == self.limits.max_fuel { u64::MAX } else { self.fuel_remaining & !(FUEL_CANCEL_STRIDE - 1) } } else { 0 };
   }
   #[inline]
   pub(crate) fn check_cancelled(&self, sp: SourceSpan) -> Result<(), TemplateError> {
-    (!self.cancel.as_deref().is_some_and(|f| f.load(AtomicOrdering::Relaxed))).then_some(()).ok_or_else(|| TemplateError::vm(VmErrorKind::Cancelled, sp))
+    if self.cancel.as_deref().is_some_and(|f| f.load(AtomicOrdering::Relaxed)) {
+      return Err(TemplateError::vm(VmErrorKind::Cancelled, sp));
+    }
+    Ok(())
   }
   #[inline]
   pub(crate) const fn remaining_alloc(&self) -> usize {
     self.limits.max_allocations.saturating_sub(self.allocations)
   }
   #[inline]
+  pub(crate) fn check_depth(&self, extra: usize, sp: SourceSpan) -> Result<(), TemplateError> {
+    if self.depth.saturating_add(extra) <= self.limits.max_depth { Ok(()) } else { Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: self.limits.max_depth }, sp)) }
+  }
+  #[inline]
   fn enter_depth(&mut self, sp: SourceSpan) -> Result<(), TemplateError> {
-    (self.depth < self.limits.max_depth).then(|| self.depth += 1).ok_or_else(|| TemplateError::vm(VmErrorKind::DepthExceeded { limit: self.limits.max_depth }, sp))
+    if self.depth < self.limits.max_depth {
+      self.depth += 1;
+      Ok(())
+    } else {
+      Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: self.limits.max_depth }, sp))
+    }
+  }
+  #[cold]
+  #[inline(never)]
+  fn charge_fuel_exhausted(&self, sp: SourceSpan) -> Result<(), TemplateError> {
+    self.check_cancelled(sp)?;
+    Err(TemplateError::vm(VmErrorKind::FuelExhausted { limit: self.limits.max_fuel }, sp))
+  }
+  #[cold]
+  #[inline(never)]
+  fn charge_fuel_stride(&mut self, next: u64, sp: SourceSpan) -> Result<(), TemplateError> {
+    self.check_cancelled(sp)?;
+    self.cancel_floor = next & !(FUEL_CANCEL_STRIDE - 1);
+    Ok(())
   }
   #[inline]
   pub fn charge_fuel(&mut self, units: u64, sp: SourceSpan) -> Result<(), TemplateError> {
-    let before = self.fuel_remaining;
-    let next = before.checked_sub(units);
-    if before == self.limits.max_fuel || next.is_none_or(|n| (before ^ n) >= FUEL_CANCEL_STRIDE) {
-      self.check_cancelled(sp)?;
+    let Some(next) = self.fuel_remaining.checked_sub(units) else {
+      return self.charge_fuel_exhausted(sp);
+    };
+    self.fuel_remaining = next;
+    if next < self.cancel_floor || (units == 0 && self.cancel_floor == u64::MAX) {
+      return self.charge_fuel_stride(next, sp);
     }
-    self.fuel_remaining = next.ok_or_else(|| TemplateError::vm(VmErrorKind::FuelExhausted { limit: self.limits.max_fuel }, sp))?;
     Ok(())
   }
   #[inline]
   pub fn charge_loop_iteration(&mut self, sp: SourceSpan) -> Result<(), TemplateError> {
-    if self.loop_iterations & 15 == 0 {
+    if self.cancel.is_some() && self.loop_iterations & 15 == 0 {
       self.check_cancelled(sp)?;
     }
     self.loop_iterations = self.loop_iterations.saturating_add(1);
-    (self.loop_iterations <= self.limits.max_loop_iterations).then_some(()).ok_or_else(|| TemplateError::vm(VmErrorKind::LoopLimitExceeded { limit: self.limits.max_loop_iterations }, sp))
+    if self.loop_iterations <= self.limits.max_loop_iterations { Ok(()) } else { Err(TemplateError::vm(VmErrorKind::LoopLimitExceeded { limit: self.limits.max_loop_iterations }, sp)) }
   }
   #[inline]
   pub(crate) fn charge_alloc(&mut self, units: usize, sp: SourceSpan) -> Result<(), TemplateError> {
-    self.allocations = self.allocations.saturating_add(units);
-    (self.allocations <= self.limits.max_allocations).then_some(()).ok_or_else(|| TemplateError::vm(VmErrorKind::AllocationLimitExceeded { limit: self.limits.max_allocations }, sp))
+    let next = self.allocations.saturating_add(units);
+    self.allocations = next;
+    if next <= self.limits.max_allocations { Ok(()) } else { Err(TemplateError::vm(VmErrorKind::AllocationLimitExceeded { limit: self.limits.max_allocations }, sp)) }
   }
 }
 
@@ -224,6 +253,70 @@ impl<'a> LocalSlots<'a> {
   }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SlotVal<'a> {
+  Empty,
+  Ref(&'a TemplateValue),
+  Int(i64),
+}
+
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum SlotTable<'a> {
+  Empty,
+  Inline4 { slots: [SlotVal<'a>; 4], len: usize },
+  Inline16 { slots: [SlotVal<'a>; 16], len: usize },
+  Heap(Vec<SlotVal<'a>>),
+}
+impl<'a> SlotTable<'a> {
+  #[inline]
+  pub(crate) fn new(len: usize) -> Self {
+    if len == 0 {
+      Self::Empty
+    } else if len <= 4 {
+      Self::Inline4 { slots: [SlotVal::Empty; 4], len }
+    } else if len <= 16 {
+      Self::Inline16 { slots: [SlotVal::Empty; 16], len }
+    } else {
+      Self::Heap(vec![SlotVal::Empty; len])
+    }
+  }
+  #[inline]
+  pub(crate) fn from_slice(src: &[SlotVal<'a>]) -> Self {
+    let len = src.len();
+    if len == 0 {
+      Self::Empty
+    } else if len <= 4 {
+      let mut slots = [SlotVal::Empty; 4];
+      slots[..len].copy_from_slice(src);
+      Self::Inline4 { slots, len }
+    } else if len <= 16 {
+      let mut slots = [SlotVal::Empty; 16];
+      slots[..len].copy_from_slice(src);
+      Self::Inline16 { slots, len }
+    } else {
+      Self::Heap(src.to_vec())
+    }
+  }
+  #[inline]
+  pub(crate) fn as_slice(&self) -> &[SlotVal<'a>] {
+    match self {
+      Self::Empty => &[],
+      Self::Inline4 { slots, len } => &slots[..*len],
+      Self::Inline16 { slots, len } => &slots[..*len],
+      Self::Heap(v) => v.as_slice(),
+    }
+  }
+  #[inline]
+  pub(crate) fn as_mut_slice(&mut self) -> &mut [SlotVal<'a>] {
+    match self {
+      Self::Empty => &mut [],
+      Self::Inline4 { slots, len } => &mut slots[..*len],
+      Self::Inline16 { slots, len } => &mut slots[..*len],
+      Self::Heap(v) => v.as_mut_slice(),
+    }
+  }
+}
+
 fn cmp_i64_f64(i: i64, f: f64) -> Option<Ordering> {
   const I64_MIN_F64: f64 = i64::MIN as f64;
   if f.is_nan() {
@@ -250,6 +343,7 @@ pub(crate) enum Props<'a> {
   Map(&'a HashMap<&'a str, Cow<'a, TemplateValue>>),
 }
 impl<'a> Props<'a> {
+  #[inline]
   fn get(&self, name: &str) -> Option<&'a TemplateValue> {
     match self {
       Self::Root(m) => m.get(name),
@@ -273,20 +367,22 @@ impl<'a> Props<'a> {
   }
 }
 
-enum EvalVal<'a, 'e> {
+pub(crate) enum EvalVal<'a, 'e> {
   Borrowed(&'a TemplateValue),
   Local(&'e TemplateValue),
   Owned(TemplateValue),
 }
 impl<'a, 'e> EvalVal<'a, 'e> {
-  const fn as_ref(&self) -> &TemplateValue {
+  #[inline]
+  pub(crate) const fn as_ref(&self) -> &TemplateValue {
     match self {
       Self::Borrowed(v) => v,
       Self::Local(v) => v,
       Self::Owned(v) => v,
     }
   }
-  fn into_cow(self) -> Cow<'e, TemplateValue>
+  #[inline]
+  pub(crate) fn into_cow(self) -> Cow<'e, TemplateValue>
   where
     'a: 'e,
   {
@@ -325,48 +421,29 @@ impl<'a, 'e> EvalVal<'a, 'e> {
   }
 }
 
-pub(crate) struct EvalEnv<'a, 'b> {
+pub(crate) struct EvalEnv<'a, 'e> {
   pub(crate) exprs: &'a [ExprNode],
   pub(crate) props: Props<'a>,
   pub(crate) prop_schema: Option<&'a PropSchema>,
-  pub(crate) fm_slots: &'b [Option<Cow<'a, TemplateValue>>],
+  pub(crate) slots: &'e [SlotVal<'e>],
 }
-impl<'a, 'b> EvalEnv<'a, 'b> {
+impl<'a, 'e> EvalEnv<'a, 'e> {
   #[inline]
-  fn get_prop(&self, name: &str) -> Option<&'a TemplateValue> {
+  pub(crate) fn get_prop(&self, name: &str) -> Option<&'a TemplateValue> {
     self.props.get(name).or_else(|| self.prop_schema.and_then(|s| s.get(name)?.as_ref()))
   }
   #[inline]
-  fn lookup_local<'e>(&'e self, mut frames: Option<&'e LoopFrame<'e>>, slot: u32) -> Option<EvalVal<'a, 'e>>
-  where
-    'b: 'e,
-  {
-    let idx = slot as usize;
-    if idx < self.fm_slots.len() {
-      return self.fm_slots[idx].as_ref().map(|v| match v {
-        Cow::Borrowed(b) => EvalVal::Borrowed(b),
-        Cow::Owned(o) => EvalVal::Local(o),
-      });
-    }
-    while let Some(f) = frames {
-      if f.item_slot == slot {
-        return Some(EvalVal::Local(f.item));
-      }
-      if f.index_slot == Some(slot) {
-        return Some(EvalVal::Local(&f.index));
-      }
-      frames = f.parent;
-    }
-    None
+  pub(crate) fn get_slot(&self, slot: u32) -> SlotVal<'e> {
+    self.slots.get(slot as usize).copied().unwrap_or(SlotVal::Empty)
   }
-}
-
-pub(crate) struct LoopFrame<'a> {
-  pub(crate) item_slot: u32,
-  pub(crate) item: &'a TemplateValue,
-  pub(crate) index_slot: Option<u32>,
-  pub(crate) index: TemplateValue,
-  pub(crate) parent: Option<&'a LoopFrame<'a>>,
+  #[inline]
+  fn lookup_local(&self, slot: u32) -> EvalVal<'a, 'e> {
+    match self.get_slot(slot) {
+      SlotVal::Empty => EvalVal::Owned(TemplateValue::Null),
+      SlotVal::Ref(v) => EvalVal::Local(v),
+      SlotVal::Int(n) => EvalVal::Owned(TemplateValue::Int(n)),
+    }
+  }
 }
 
 pub(crate) fn run_frontmatter<'a>(
@@ -374,7 +451,14 @@ pub(crate) fn run_frontmatter<'a>(
 ) -> Result<LocalSlots<'a>, TemplateError> {
   let mut slots = LocalSlots::with_len(fm_slots as usize);
   for &(slot, expr, sp) in &fm.bindings {
-    let val = eval_expr_val(expr, &EvalEnv { exprs, props, prop_schema, fm_slots: slots.as_slice() }, None, hosts, budget, sp)?.into_long_cow(budget, sp)?;
+    let mut table = SlotTable::new(fm_slots as usize);
+    for (dst, src) in table.as_mut_slice().iter_mut().zip(slots.as_slice().iter()) {
+      if let Some(v) = src {
+        *dst = SlotVal::Ref(v.as_ref());
+      }
+    }
+    let env = EvalEnv { exprs, props, prop_schema, slots: table.as_slice() };
+    let val = eval_expr_val(expr, &env, hosts, budget, sp)?.into_long_cow(budget, sp)?;
     slots.set(slot as usize, val);
   }
   Ok(slots)
@@ -387,27 +471,46 @@ fn expr_oob_err(id: u32) -> TemplateError {
 }
 
 #[inline]
-fn eval_expr_val<'a, 'e>(
-  expr: ExprId, env: &'e EvalEnv<'a, 'e>, frames: Option<&'e LoopFrame<'e>>, hosts: &HostRegistry, budget: &mut VmBudget, sp: SourceSpan,
-) -> Result<EvalVal<'a, 'e>, TemplateError>
+pub(crate) fn eval_expr_val<'a, 'e>(expr: ExprId, env: &'e EvalEnv<'a, 'e>, hosts: &HostRegistry, budget: &mut VmBudget, sp: SourceSpan) -> Result<EvalVal<'a, 'e>, TemplateError>
 where
   'a: 'e,
 {
-  budget.enter_depth(sp)?;
-  let res = eval_expr_inner(expr, env, frames, hosts, budget, sp);
-  budget.depth = budget.depth.saturating_sub(1);
-  res
+  match env.exprs.get(expr.0 as usize) {
+    Some(ExprNode::Literal(v)) => {
+      budget.check_depth(1, sp)?;
+      budget.charge_fuel(1, sp)?;
+      Ok(EvalVal::Borrowed(v))
+    }
+    Some(ExprNode::Local(slot)) => {
+      budget.check_depth(1, sp)?;
+      budget.charge_fuel(1, sp)?;
+      Ok(env.lookup_local(*slot))
+    }
+    Some(ExprNode::Field(base, field)) if matches!(env.exprs.get(base.0 as usize), Some(ExprNode::Local(_))) => {
+      if let Some(ExprNode::Local(slot)) = env.exprs.get(base.0 as usize) {
+        budget.check_depth(2, sp)?;
+        budget.charge_fuel(2, sp)?;
+        eval_field(env.lookup_local(*slot), field, sp)
+      } else {
+        unreachable!()
+      }
+    }
+    _ => {
+      budget.enter_depth(sp)?;
+      let res = eval_expr_inner(expr, env, hosts, budget, sp);
+      budget.depth = budget.depth.saturating_sub(1);
+      res
+    }
+  }
 }
 
 #[inline]
-pub(crate) fn eval_expr<'a>(
-  expr: ExprId, env: &'a EvalEnv<'a, 'a>, frames: Option<&'a LoopFrame<'a>>, hosts: &HostRegistry, budget: &mut VmBudget, sp: SourceSpan,
-) -> Result<Cow<'a, TemplateValue>, TemplateError> {
-  eval_expr_val(expr, env, frames, hosts, budget, sp).map(EvalVal::into_cow)
+pub(crate) fn eval_expr<'a>(expr: ExprId, env: &'a EvalEnv<'a, 'a>, hosts: &HostRegistry, budget: &mut VmBudget, sp: SourceSpan) -> Result<Cow<'a, TemplateValue>, TemplateError> {
+  eval_expr_val(expr, env, hosts, budget, sp).map(EvalVal::into_cow)
 }
 
 #[inline]
-fn eval_field<'a, 'e>(v: EvalVal<'a, 'e>, field: &str, sp: SourceSpan) -> Result<EvalVal<'a, 'e>, TemplateError> {
+pub(crate) fn eval_field<'a, 'e>(v: EvalVal<'a, 'e>, field: &str, sp: SourceSpan) -> Result<EvalVal<'a, 'e>, TemplateError> {
   match v.as_ref() {
     TemplateValue::Map(_) => Ok(v.map_get(field)),
     TemplateValue::Null => Ok(EvalVal::Owned(TemplateValue::Null)),
@@ -427,9 +530,7 @@ fn eval_index<'a, 'e>(v: EvalVal<'a, 'e>, idx: &TemplateValue, sp: SourceSpan) -
   }
 }
 
-fn eval_expr_inner<'a, 'e>(
-  expr_id: ExprId, env: &'e EvalEnv<'a, 'e>, frames: Option<&'e LoopFrame<'e>>, hosts: &HostRegistry, budget: &mut VmBudget, sp: SourceSpan,
-) -> Result<EvalVal<'a, 'e>, TemplateError>
+fn eval_expr_inner<'a, 'e>(expr_id: ExprId, env: &'e EvalEnv<'a, 'e>, hosts: &HostRegistry, budget: &mut VmBudget, sp: SourceSpan) -> Result<EvalVal<'a, 'e>, TemplateError>
 where
   'a: 'e,
 {
@@ -439,7 +540,7 @@ where
   };
   match node {
     ExprNode::Literal(v) => Ok(EvalVal::Borrowed(v)),
-    ExprNode::Local(slot) => Ok(env.lookup_local(frames, *slot).unwrap_or(EvalVal::Owned(TemplateValue::Null))),
+    ExprNode::Local(slot) => Ok(env.lookup_local(*slot)),
     ExprNode::Var(name) => Ok(env.get_prop(name).map_or(EvalVal::Owned(TemplateValue::Null), EvalVal::Borrowed)),
     ExprNode::PropsMap => {
       if let Some(v) = env.get_prop("props") {
@@ -460,53 +561,52 @@ where
     }
     ExprNode::PropField(field) => {
       if let Some(v) = env.get_prop("props") {
-        budget.enter_depth(sp)?;
-        let fuel_res = budget.charge_fuel(1, sp);
-        budget.depth = budget.depth.saturating_sub(1);
-        fuel_res?;
+        budget.check_depth(1, sp)?;
+        budget.charge_fuel(1, sp)?;
         eval_field(EvalVal::Borrowed(v), field, sp)
       } else {
         Ok(env.get_prop(field).map_or(EvalVal::Owned(TemplateValue::Null), EvalVal::Borrowed))
       }
     }
     ExprNode::Field(base, field) => {
-      let v = eval_expr_val(*base, env, frames, hosts, budget, sp)?;
+      if let Some(ExprNode::Local(slot)) = env.exprs.get(base.0 as usize) {
+        budget.check_depth(1, sp)?;
+        budget.charge_fuel(1, sp)?;
+        return eval_field(env.lookup_local(*slot), field, sp);
+      }
+      let v = eval_expr_val(*base, env, hosts, budget, sp)?;
       eval_field(v, field, sp)
     }
     ExprNode::PropIndex(idx_expr) => {
       if let Some(v) = env.get_prop("props") {
-        budget.enter_depth(sp)?;
-        let fuel_res = budget.charge_fuel(1, sp);
-        budget.depth = budget.depth.saturating_sub(1);
-        fuel_res?;
-        let idx = eval_expr_val(*idx_expr, env, frames, hosts, budget, sp)?;
+        budget.check_depth(1, sp)?;
+        budget.charge_fuel(1, sp)?;
+        let idx = eval_expr_val(*idx_expr, env, hosts, budget, sp)?;
         eval_index(EvalVal::Borrowed(v), idx.as_ref(), sp)
       } else {
-        match eval_expr_val(*idx_expr, env, frames, hosts, budget, sp)?.as_ref() {
+        match eval_expr_val(*idx_expr, env, hosts, budget, sp)?.as_ref() {
           TemplateValue::String(k) => Ok(env.get_prop(k).map_or(EvalVal::Owned(TemplateValue::Null), EvalVal::Borrowed)),
           o => Err(TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot index map with {}", o.type_name())), sp)),
         }
       }
     }
     ExprNode::Index(base, idx_expr) => {
-      let (v, idx) = (eval_expr_val(*base, env, frames, hosts, budget, sp)?, eval_expr_val(*idx_expr, env, frames, hosts, budget, sp)?);
+      let (v, idx) = (eval_expr_val(*base, env, hosts, budget, sp)?, eval_expr_val(*idx_expr, env, hosts, budget, sp)?);
       eval_index(v, idx.as_ref(), sp)
     }
-    ExprNode::Not(inner) => Ok(EvalVal::Owned(TemplateValue::Bool(!eval_expr_val(*inner, env, frames, hosts, budget, sp)?.as_ref().is_truthy()))),
-    ExprNode::Neg(inner) => match eval_expr_val(*inner, env, frames, hosts, budget, sp)?.as_ref() {
+    ExprNode::Not(inner) => Ok(EvalVal::Owned(TemplateValue::Bool(!eval_expr_val(*inner, env, hosts, budget, sp)?.as_ref().is_truthy()))),
+    ExprNode::Neg(inner) => match eval_expr_val(*inner, env, hosts, budget, sp)?.as_ref() {
       TemplateValue::Int(n) => n.checked_neg().map(|v| EvalVal::Owned(TemplateValue::Int(v))).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer negation overflow".into()), sp)),
       TemplateValue::Float(f) => Ok(EvalVal::Owned(TemplateValue::Float(-*f))),
       o => Err(TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot negate {}", o.type_name())), sp)),
     },
-    ExprNode::Ternary { cond, then_expr, else_expr } => {
-      eval_expr_val(if eval_expr_val(*cond, env, frames, hosts, budget, sp)?.as_ref().is_truthy() { *then_expr } else { *else_expr }, env, frames, hosts, budget, sp)
-    }
+    ExprNode::Ternary { cond, then_expr, else_expr } => eval_expr_val(if eval_expr_val(*cond, env, hosts, budget, sp)?.as_ref().is_truthy() { *then_expr } else { *else_expr }, env, hosts, budget, sp),
     ExprNode::Binary { op: op @ (BinOp::Or | BinOp::And), left, right } => {
-      let l = eval_expr_val(*left, env, frames, hosts, budget, sp)?;
-      if l.as_ref().is_truthy() == (*op == BinOp::Or) { Ok(l) } else { eval_expr_val(*right, env, frames, hosts, budget, sp) }
+      let l = eval_expr_val(*left, env, hosts, budget, sp)?;
+      if l.as_ref().is_truthy() == (*op == BinOp::Or) { Ok(l) } else { eval_expr_val(*right, env, hosts, budget, sp) }
     }
     ExprNode::Binary { op, left, right } => {
-      let (l, r) = (eval_expr_val(*left, env, frames, hosts, budget, sp)?, eval_expr_val(*right, env, frames, hosts, budget, sp)?);
+      let (l, r) = (eval_expr_val(*left, env, hosts, budget, sp)?, eval_expr_val(*right, env, hosts, budget, sp)?);
       let (la, ra) = (l.as_ref(), r.as_ref());
       let res = match op {
         BinOp::Eq | BinOp::Ne => TemplateValue::Bool(eval_value_eq(la, ra, budget, sp)? ^ (*op == BinOp::Ne)),
@@ -561,11 +661,11 @@ where
         HostEntry::Slice(func) => match args.as_slice() {
           [] => func(&[]),
           [only] => {
-            let v = eval_expr_val(*only, env, frames, hosts, budget, sp)?;
+            let v = eval_expr_val(*only, env, hosts, budget, sp)?;
             func(std::slice::from_ref(v.as_ref()))
           }
           _ => {
-            let evaluated: Vec<_> = args.iter().map(|&a| eval_expr_owned(a, env, frames, hosts, budget, sp)).collect::<Result<_, _>>()?;
+            let evaluated: Vec<_> = args.iter().map(|&a| eval_expr_owned(a, env, hosts, budget, sp)).collect::<Result<_, _>>()?;
             func(&evaluated)
           }
         },
@@ -574,7 +674,7 @@ where
           n if n <= 8 => {
             let mut vals: [Option<EvalVal<'_, '_>>; 8] = [const { None }; 8];
             for (slot, &a) in vals.iter_mut().zip(args.iter()) {
-              *slot = Some(eval_expr_val(a, env, frames, hosts, budget, sp)?);
+              *slot = Some(eval_expr_val(a, env, hosts, budget, sp)?);
             }
             let mut refs: [&TemplateValue; 8] = [&TemplateValue::Null; 8];
             for (r, v) in refs.iter_mut().zip(vals.iter().take(n)) {
@@ -585,7 +685,7 @@ where
             func(&refs[..n])
           }
           _ => {
-            let vals: Vec<_> = args.iter().map(|&a| eval_expr_val(a, env, frames, hosts, budget, sp)).collect::<Result<_, _>>()?;
+            let vals: Vec<_> = args.iter().map(|&a| eval_expr_val(a, env, hosts, budget, sp)).collect::<Result<_, _>>()?;
             let refs: Vec<&TemplateValue> = vals.iter().map(EvalVal::as_ref).collect();
             func(&refs)
           }
@@ -597,7 +697,7 @@ where
       Ok(EvalVal::Owned(out))
     }
     ExprNode::List(items) => {
-      let out: Vec<_> = items.iter().map(|&i| eval_expr_owned(i, env, frames, hosts, budget, sp)).collect::<Result<_, _>>()?;
+      let out: Vec<_> = items.iter().map(|&i| eval_expr_owned(i, env, hosts, budget, sp)).collect::<Result<_, _>>()?;
       budget.charge_alloc(out.len().max(1), sp)?;
       Ok(EvalVal::Owned(TemplateValue::List(out)))
     }
@@ -678,31 +778,34 @@ fn eval_value_eq_nested(left: &TemplateValue, right: &TemplateValue, budget: &mu
   Ok(true)
 }
 
+#[inline]
 fn eval_numeric_binop(op: BinOp, l: &TemplateValue, r: &TemplateValue, sp: SourceSpan) -> Result<TemplateValue, TemplateError> {
-  let (zero_err, ovf, verb) = match op {
-    BinOp::Add => (None, "addition", "add"),
-    BinOp::Sub => (None, "subtraction", "subtract"),
-    BinOp::Mul => (None, "multiplication", "multiply"),
-    BinOp::Div => (Some("division by zero"), "division", "divide"),
-    BinOp::Mod => (Some("modulo by zero"), "modulo", "compute modulo of"),
+  if let (TemplateValue::Int(a), TemplateValue::Int(b)) = (l, r) {
+    return match op {
+      BinOp::Add => a.checked_add(*b).map(TemplateValue::Int).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer addition overflow".into()), sp)),
+      BinOp::Sub => a.checked_sub(*b).map(TemplateValue::Int).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer subtraction overflow".into()), sp)),
+      BinOp::Mul => a.checked_mul(*b).map(TemplateValue::Int).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer multiplication overflow".into()), sp)),
+      BinOp::Div if *b == 0 => Err(TemplateError::vm(VmErrorKind::ArithmeticError("division by zero".into()), sp)),
+      BinOp::Div => a.checked_div(*b).map(TemplateValue::Int).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer division overflow".into()), sp)),
+      BinOp::Mod if *b == 0 => Err(TemplateError::vm(VmErrorKind::ArithmeticError("modulo by zero".into()), sp)),
+      BinOp::Mod => a.checked_rem(*b).map(TemplateValue::Int).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer modulo overflow".into()), sp)),
+      _ => unreachable!(),
+    };
+  }
+  eval_numeric_binop_float(op, l, r, sp)
+}
+
+#[cold]
+#[inline(never)]
+fn eval_numeric_binop_float(op: BinOp, l: &TemplateValue, r: &TemplateValue, sp: SourceSpan) -> Result<TemplateValue, TemplateError> {
+  let (zero_err, verb) = match op {
+    BinOp::Add => (None, "add"),
+    BinOp::Sub => (None, "subtract"),
+    BinOp::Mul => (None, "multiply"),
+    BinOp::Div => (Some("division by zero"), "divide"),
+    BinOp::Mod => (Some("modulo by zero"), "compute modulo of"),
     _ => unreachable!(),
   };
-  let arith_err = |msg: String| TemplateError::vm(VmErrorKind::ArithmeticError(msg), sp);
-  if let (TemplateValue::Int(a), TemplateValue::Int(b)) = (l, r) {
-    if let Some(msg) = zero_err.filter(|_| *b == 0) {
-      return Err(arith_err(msg.into()));
-    }
-    return match op {
-      BinOp::Add => a.checked_add(*b),
-      BinOp::Sub => a.checked_sub(*b),
-      BinOp::Mul => a.checked_mul(*b),
-      BinOp::Div => a.checked_div(*b),
-      BinOp::Mod => a.checked_rem(*b),
-      _ => unreachable!(),
-    }
-    .map(TemplateValue::Int)
-    .ok_or_else(|| arith_err(format!("integer {ovf} overflow")));
-  }
   let as_f64 = |v: &TemplateValue| match v {
     TemplateValue::Int(n) => Some(*n as f64),
     TemplateValue::Float(f) => Some(*f),
@@ -710,7 +813,7 @@ fn eval_numeric_binop(op: BinOp, l: &TemplateValue, r: &TemplateValue, sp: Sourc
   };
   let (x, y) = as_f64(l).zip(as_f64(r)).ok_or_else(|| TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot {verb} {} and {}", l.type_name(), r.type_name())), sp))?;
   if let Some(msg) = zero_err.filter(|_| y == 0.0) {
-    return Err(arith_err(msg.into()));
+    return Err(TemplateError::vm(VmErrorKind::ArithmeticError(msg.into()), sp));
   }
   Ok(TemplateValue::Float(match op {
     BinOp::Add => x + y,
@@ -722,8 +825,8 @@ fn eval_numeric_binop(op: BinOp, l: &TemplateValue, r: &TemplateValue, sp: Sourc
   }))
 }
 
-fn eval_expr_owned(expr: ExprId, env: &EvalEnv<'_, '_>, frames: Option<&LoopFrame<'_>>, hosts: &HostRegistry, budget: &mut VmBudget, sp: SourceSpan) -> Result<TemplateValue, TemplateError> {
-  match eval_expr_val(expr, env, frames, hosts, budget, sp)? {
+fn eval_expr_owned(expr: ExprId, env: &EvalEnv<'_, '_>, hosts: &HostRegistry, budget: &mut VmBudget, sp: SourceSpan) -> Result<TemplateValue, TemplateError> {
+  match eval_expr_val(expr, env, hosts, budget, sp)? {
     EvalVal::Owned(v) => Ok(v),
     v => {
       let r = v.as_ref();

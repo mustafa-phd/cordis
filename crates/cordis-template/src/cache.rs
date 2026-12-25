@@ -4,7 +4,7 @@ use std::path::{Component as PathComp, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use cordis_core::chain::{Chain, Key as ChainKey};
 use cordis_core::lock;
 use cordis_integrity::{Blake3Hash, IntegrityLedger};
@@ -208,13 +208,14 @@ impl ResolvedShard {
       map_remove_nested(&mut self.scoped, &old_path, &old_ns);
     }
   }
-  fn remove_path(&mut self, path: &Path) {
-    self.unscoped.remove(path);
+  fn remove_path(&mut self, path: &Path) -> bool {
+    let removed_unscoped = self.unscoped.remove(path).is_some();
     if let Some(removed) = self.scoped.remove(path) {
       for (_, (_, key)) in removed {
         self.scoped_order.remove(key);
       }
     }
+    removed_unscoped
   }
 }
 
@@ -304,6 +305,29 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> FlightTable<K, V> {
   }
 }
 
+enum UnscopedSnap {
+  Empty,
+  Small(Box<[(Arc<Path>, Arc<ResolvedEntry>)]>),
+  Large(HashMap<Arc<Path>, Arc<ResolvedEntry>>),
+}
+impl UnscopedSnap {
+  fn from_map(empty: &Arc<Self>, map: &HashMap<Arc<Path>, Arc<ResolvedEntry>>) -> Arc<Self> {
+    match map.len() {
+      0 => Arc::clone(empty),
+      1..=16 => Arc::new(Self::Small(map.iter().map(|(k, v)| (Arc::clone(k), Arc::clone(v))).collect())),
+      _ => Arc::new(Self::Large(map.clone())),
+    }
+  }
+  #[inline]
+  fn get(&self, path: &Path) -> Option<&Arc<ResolvedEntry>> {
+    match self {
+      Self::Empty => None,
+      Self::Small(items) => items.iter().find_map(|(k, v)| (k.as_ref() == path).then_some(v)),
+      Self::Large(map) => map.get(path),
+    }
+  }
+}
+
 pub(crate) struct ResolvedCache {
   all_version: AtomicU64,
   shard_versions: Box<[AtomicU64]>,
@@ -312,11 +336,15 @@ pub(crate) struct ResolvedCache {
   all: ArcSwapOption<ResolvedGraph>,
   all_writer: Mutex<()>,
   all_flight: FlightTable<(), Arc<ResolvedGraph>>,
+  empty_snap: Arc<UnscopedSnap>,
+  shard_unscoped: Box<[ArcSwap<UnscopedSnap>]>,
   shards: Box<[RwLock<ResolvedShard>]>,
   shard_flights: Box<[EntryFlightTable]>,
 }
 impl Default for ResolvedCache {
   fn default() -> Self {
+    let empty_snap = Arc::new(UnscopedSnap::Empty);
+    let shard_unscoped = (0..RESOLVED_SHARDS).map(|_| ArcSwap::new(Arc::clone(&empty_snap))).collect::<Vec<_>>().into_boxed_slice();
     let shards = (0..RESOLVED_SHARDS).map(|_| RwLock::new(ResolvedShard::default())).collect::<Vec<_>>().into_boxed_slice();
     let shard_versions = (0..RESOLVED_SHARDS).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice();
     let shard_flights = (0..RESOLVED_SHARDS).map(|_| FlightTable::default()).collect::<Vec<_>>().into_boxed_slice();
@@ -328,6 +356,8 @@ impl Default for ResolvedCache {
       all: ArcSwapOption::empty(),
       all_writer: Mutex::new(()),
       all_flight: FlightTable::default(),
+      empty_snap,
+      shard_unscoped,
       shards,
       shard_flights,
     }
@@ -369,13 +399,16 @@ impl ResolvedCache {
     self.all.store(next);
   }
   pub(crate) fn get(&self, norm_path: &Path, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
-    let entry = {
-      let shard = lock::read(&self.shards[shard_index(norm_path)]);
-      let hit = match namespace {
-        None => shard.unscoped.get(norm_path),
-        Some(ns) => shard.scoped.get(norm_path).and_then(|m| m.get(ns)).map(|(e, _)| e),
-      };
-      Arc::clone(hit?)
+    let idx = shard_index(norm_path);
+    let entry = match namespace {
+      None => {
+        let snap = self.shard_unscoped[idx].load();
+        Arc::clone(snap.get(norm_path)?)
+      }
+      Some(ns) => {
+        let shard = lock::read(&self.shards[idx]);
+        Arc::clone(shard.scoped.get(norm_path).and_then(|m| m.get(ns)).map(|(e, _)| e)?)
+      }
     };
     entry.graph.touch(&self.eviction_epoch);
     Some(entry)
@@ -388,6 +421,7 @@ impl ResolvedCache {
     match namespace {
       None => {
         shard.unscoped.insert(norm_path, entry);
+        self.shard_unscoped[idx].store(UnscopedSnap::from_map(&self.empty_snap, &shard.unscoped));
       }
       Some(ns) => {
         let cap = self.max_scoped.load(AtomicOrdering::Acquire).max(1);
@@ -407,23 +441,36 @@ impl ResolvedCache {
     }
   }
   fn invalidate_shards<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) -> bool {
-    let mut buckets: [Vec<&Path>; RESOLVED_SHARDS] = [const { Vec::new() }; RESOLVED_SHARDS];
-    let mut any = false;
-    for path in paths {
-      buckets[shard_index(path)].push(path);
-      any = true;
-    }
-    if !any {
+    let mut iter = paths.into_iter();
+    let Some(first) = iter.next() else {
       return false;
-    }
-    for (idx, bucket) in buckets.iter().enumerate() {
-      if bucket.is_empty() {
-        continue;
-      }
+    };
+    let Some(second) = iter.next() else {
+      let idx = shard_index(first);
       let mut shard = lock::write(&self.shards[idx]);
       self.shard_versions[idx].fetch_add(1, AtomicOrdering::AcqRel);
-      for &path in bucket {
-        shard.remove_path(path);
+      if shard.remove_path(first) {
+        self.shard_unscoped[idx].store(UnscopedSnap::from_map(&self.empty_snap, &shard.unscoped));
+      }
+      return true;
+    };
+    let mut items: Vec<(usize, &Path)> = Vec::with_capacity(8);
+    items.push((shard_index(first), first));
+    items.push((shard_index(second), second));
+    items.extend(iter.map(|p| (shard_index(p), p)));
+    items.sort_unstable_by_key(|&(idx, _)| idx);
+    let mut i = 0;
+    while i < items.len() {
+      let idx = items[i].0;
+      let mut shard = lock::write(&self.shards[idx]);
+      self.shard_versions[idx].fetch_add(1, AtomicOrdering::AcqRel);
+      let mut unscoped_changed = false;
+      while i < items.len() && items[i].0 == idx {
+        unscoped_changed |= shard.remove_path(items[i].1);
+        i += 1;
+      }
+      if unscoped_changed {
+        self.shard_unscoped[idx].store(UnscopedSnap::from_map(&self.empty_snap, &shard.unscoped));
       }
     }
     true
@@ -707,7 +754,7 @@ impl TemplateCache {
     let tpl = match lookup(ctx, &norm, hash) {
       Err(unchanged) => return Ok(unchanged),
       Ok(Some(existing)) => existing,
-      Ok(None) => Arc::new(compiler.compile(source)?),
+      Ok(None) => Arc::new(compiler.compile_with_props_and_hash(source, PropSchema::new(), hash)?),
     };
     Ok(commit(ctx, &norm, hash, tpl))
   }
@@ -937,27 +984,37 @@ impl TemplateCache {
       self.release_ref(id, p);
     }
     self.artifacts.entry(hash).or_insert_with(|| Artifact { tpl: Arc::clone(tpl), ids: HashSet::new() }).ids.insert(id);
-    self.clear_waiting_deps(id);
-    let mut deps = HashSet::new();
-    let mut dep_paths = Vec::new();
-    for imp in &tpl.imports {
-      if let Some(p) = resolve_rel(path, &imp.path) {
-        let dep_id = self.intern_path_bounded(p.clone());
-        if dep_id != id {
-          deps.insert(dep_id);
-          dep_paths.push((dep_id, p));
+    if !self.waiting_deps_by_parent.is_empty() {
+      self.clear_waiting_deps(id);
+    }
+    if tpl.imports.is_empty() {
+      if self.entries.get(&id).is_some_and(|e| !e.deps.is_empty()) {
+        self.set_dependencies_inner(id, HashSet::new());
+      }
+    } else {
+      let mut deps = HashSet::with_capacity(tpl.imports.len());
+      let mut dep_paths = Vec::with_capacity(tpl.imports.len());
+      for imp in &tpl.imports {
+        if let Some(p) = resolve_rel(path, &imp.path) {
+          let dep_id = self.intern_path_bounded(p.clone());
+          if dep_id != id {
+            deps.insert(dep_id);
+            dep_paths.push((dep_id, p));
+          }
         }
       }
-    }
-    for (dep_id, dep_pb) in dep_paths {
-      if !self.entries.contains_key(&dep_id) {
-        self.add_waiting_dep(id, Arc::from(dep_pb));
+      for (dep_id, dep_pb) in dep_paths {
+        if !self.entries.contains_key(&dep_id) {
+          self.add_waiting_dep(id, Arc::from(dep_pb));
+        }
       }
+      self.set_dependencies_inner(id, deps);
     }
-    self.set_dependencies_inner(id, deps);
-    for parent_id in self.take_waiting_parents(path) {
-      if parent_id != id && self.entries.get(&parent_id).is_some_and(|e| e.hash.is_some()) {
-        self.link_dep(parent_id, id);
+    if !self.waiting_parents_by_dep.is_empty() {
+      for parent_id in self.take_waiting_parents(path) {
+        if parent_id != id && self.entries.get(&parent_id).is_some_and(|e| e.hash.is_some()) {
+          self.link_dep(parent_id, id);
+        }
       }
     }
     let old_hashes: Vec<Blake3Hash> = detached_prev_hash.into_iter().chain(prev).collect();
@@ -965,18 +1022,29 @@ impl TemplateCache {
     self.invalidate_resolved_patched(&affected, &old_hashes);
   }
   fn reverse_dependents_many(&self, roots: impl IntoIterator<Item = TemplateId>) -> Vec<TemplateId> {
-    let (mut seen, mut q, mut out) = (HashSet::new(), VecDeque::new(), Vec::new());
-    for root in roots {
-      if seen.insert(root) {
-        q.push_back(root);
-      }
-    }
-    while let Some(cur) = q.pop_front() {
-      out.push(cur);
-      for &p in self.entries.get(&cur).into_iter().flat_map(|e| &e.rdeps) {
-        if seen.insert(p) {
-          q.push_back(p);
+    let mut out = Vec::new();
+    let mut seen: Option<HashSet<TemplateId>> = None;
+    let push_unique = |out: &mut Vec<TemplateId>, seen: &mut Option<HashSet<TemplateId>>, id: TemplateId| {
+      if let Some(set) = seen.as_mut() {
+        if set.insert(id) {
+          out.push(id);
         }
+      } else if !out.contains(&id) {
+        out.push(id);
+        if out.len() > 8 {
+          *seen = Some(out.iter().copied().collect());
+        }
+      }
+    };
+    for root in roots {
+      push_unique(&mut out, &mut seen, root);
+    }
+    let mut head = 0;
+    while head < out.len() {
+      let cur = out[head];
+      head += 1;
+      for &p in self.entries.get(&cur).into_iter().flat_map(|e| &e.rdeps) {
+        push_unique(&mut out, &mut seen, p);
       }
     }
     out
@@ -1116,33 +1184,30 @@ impl TemplateCache {
   }
   fn resolve_graph_locked(&self, resolved: &ResolvedCache, root: Option<ResolvedNode>, namespace: Option<&Path>, ver: u64) -> Result<ResolvedGraph, TemplateError> {
     let (mut by_path, mut hash_to_path, mut flat, mut flat_paths) = (ScopedByPath::new(), HashMap::new(), ComponentLibrary::new(), HashMap::new());
-    let (mut touch_flags, mut seen, mut visited, mut queue) = (Vec::new(), HashSet::new(), HashSet::new(), VecDeque::new());
-    let mut enqueue = |q: &mut VecDeque<_>, path: Arc<Path>, tpl: Arc<CompiledTemplate>| {
-      record_hash_path(&mut hash_to_path, tpl.hash, &path);
-      if visited.insert(Arc::clone(&path)) {
-        q.push_back((path, tpl));
-      }
-    };
+    let (mut touch_flags, mut seen, mut queue) = (Vec::new(), HashSet::new(), VecDeque::new());
     let root_path = if let Some((rid, rpath, rref, rtpl)) = root {
-      seen.insert(rid);
+      record_hash_path(&mut hash_to_path, rtpl.hash, &rpath);
       touch_flags.push(rref);
-      enqueue(&mut queue, Arc::clone(&rpath), rtpl);
+      if !rtpl.imports.is_empty() {
+        seen.insert(rid);
+        queue.push_back((Arc::clone(&rpath), rtpl));
+      }
       Some(rpath)
     } else {
       for (_, &id) in self.evict_list.iter() {
         if let Some(e) = self.entries.get(&id)
           && let Some(tpl) = e.hash.and_then(|h| self.artifacts.get(&h)).map(|a| Arc::clone(&a.tpl))
         {
-          enqueue(&mut queue, Arc::clone(&e.path), tpl);
+          record_hash_path(&mut hash_to_path, tpl.hash, &e.path);
+          if seen.insert(id) && !tpl.imports.is_empty() {
+            queue.push_back((Arc::clone(&e.path), tpl));
+          }
         }
       }
       None
     };
     while let Some((cur_path, cur_tpl)) = queue.pop_front() {
-      if cur_tpl.imports.is_empty() {
-        continue;
-      }
-      let mut local = HashMap::new();
+      let mut local = HashMap::with_capacity(cur_tpl.imports.len());
       for imp in &cur_tpl.imports {
         let Some(dep_pb) = resolve_import_path(&cur_path, &imp.path, namespace)? else { continue };
         let Some((dep_id, dep_path, dep_ref, dep_tpl)) = self.lookup_node(&dep_pb, true) else { continue };
@@ -1152,10 +1217,15 @@ impl TemplateCache {
           flat_paths.insert(Arc::clone(&imp_name), (dep_tpl.hash, Arc::clone(&dep_path)));
         }
         local.insert(imp_name, (Arc::clone(&dep_path), Arc::clone(&dep_tpl)));
-        if root_path.is_some() && seen.insert(dep_id) {
-          touch_flags.push(dep_ref);
+        record_hash_path(&mut hash_to_path, dep_tpl.hash, &dep_path);
+        if seen.insert(dep_id) {
+          if root_path.is_some() {
+            touch_flags.push(dep_ref);
+          }
+          if !dep_tpl.imports.is_empty() {
+            queue.push_back((dep_path, dep_tpl));
+          }
         }
-        enqueue(&mut queue, dep_path, dep_tpl);
       }
       if !local.is_empty() {
         by_path.insert(cur_path, local);
@@ -1234,10 +1304,28 @@ fn record_hash_path(map: &mut HashMap<Blake3Hash, Option<Arc<Path>>>, hash: Blak
     .or_insert_with(|| Some(Arc::clone(path)));
 }
 
+#[inline]
 pub(crate) fn normalize_path_cow(path: &Path) -> Cow<'_, Path> {
   let b = path.as_os_str().as_encoded_bytes();
-  let needs_norm = b == b"." || b.starts_with(b"./") || (b.len() > 1 && b.ends_with(b"/")) || b.windows(2).any(|w| w == b"//" || w == b"/.") || (cfg!(windows) && b.contains(&b'\\'));
-  if needs_norm { Cow::Owned(normalize_path(path)) } else { Cow::Borrowed(path) }
+  let len = b.len();
+  if len == 0 {
+    return Cow::Borrowed(path);
+  }
+  if (len == 1 && b[0] == b'.') || (len > 1 && b[len - 1] == b'/') || (b[0] == b'.' && len >= 2 && b[1] == b'/') {
+    return Cow::Owned(normalize_path(path));
+  }
+  let mut i = 0usize;
+  while i < len {
+    let ch = b[i];
+    if ch == b'/' && i + 1 < len && (b[i + 1] == b'/' || b[i + 1] == b'.') {
+      return Cow::Owned(normalize_path(path));
+    }
+    if cfg!(windows) && ch == b'\\' {
+      return Cow::Owned(normalize_path(path));
+    }
+    i += 1;
+  }
+  Cow::Borrowed(path)
 }
 
 pub(crate) fn normalize_path(path: &Path) -> PathBuf {
