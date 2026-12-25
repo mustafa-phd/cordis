@@ -240,7 +240,7 @@ macro_rules! impl_pqc_secret_key {
 }
 
 macro_rules! impl_pqc_keypair {
-  ($ty:ident, $pub_ty:ident, $sec_ty:ident, $raw_pub:ty, $raw_sec:ty, $kg:ty) => {
+  ($ty:ident, $pub_ty:ident, $sec_ty:ident, $raw_pub:ty, $raw_sec:ty, $kg:ty, $err_variant:ident) => {
     #[derive(Clone, Debug)]
     pub struct $ty {
       public: $pub_ty,
@@ -254,7 +254,7 @@ macro_rules! impl_pqc_keypair {
       }
       #[cfg(not(target_arch = "wasm32"))]
       pub fn generate() -> Result<Self, IntegrityError> {
-        <$kg>::try_keygen().map(|(pk, sk)| Self::from_raw(pk, sk)).map_err(|e| IntegrityError::SigningFailed(e.to_string()))
+        <$kg>::try_keygen().map(|(pk, sk)| Self::from_raw(pk, sk)).map_err(|e| IntegrityError::$err_variant(e.to_string()))
       }
       pub fn public_key(&self) -> &$pub_ty {
         &self.public
@@ -303,7 +303,7 @@ impl MlDsa65SecretKey {
   }
 }
 
-impl_pqc_keypair!(MlDsa65Keypair, MlDsa65PublicKey, MlDsa65SecretKey, ml_dsa_65::PublicKey, ml_dsa_65::PrivateKey, ml_dsa_65::KG);
+impl_pqc_keypair!(MlDsa65Keypair, MlDsa65PublicKey, MlDsa65SecretKey, ml_dsa_65::PublicKey, ml_dsa_65::PrivateKey, ml_dsa_65::KG, SigningFailed);
 
 impl MlDsa65Keypair {
   pub fn from_seed(seed: &[u8; ML_DSA_65_SEED_LEN]) -> Self {
@@ -387,7 +387,7 @@ impl MlKem768PublicKey {
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn encapsulate_with_context(&self, context: &[u8]) -> Result<(MlKem768Ciphertext, MlKem768SessionKey), IntegrityError> {
-    let (ssk, ct) = self.inner.key.try_encaps().map_err(|e| IntegrityError::SigningFailed(e.to_string()))?;
+    let (ssk, ct) = self.inner.key.try_encaps().map_err(|e| IntegrityError::KemFailed(e.to_string()))?;
     Ok((MlKem768Ciphertext::from_bytes(ct.into_bytes()), MlKem768SessionKey::derive_from_shared(ssk, context)))
   }
   pub fn encapsulate_from_seed(&self, seed: &[u8; ML_KEM_768_SEED_LEN]) -> (MlKem768Ciphertext, MlKem768SessionKey) {
@@ -413,13 +413,13 @@ impl MlKem768SecretKey {
     self.decapsulate_with_context(ct, &[])
   }
   pub fn decapsulate_with_context(&self, ct: &MlKem768Ciphertext, context: &[u8]) -> Result<MlKem768SessionKey, IntegrityError> {
-    let parsed = ml_kem_768::CipherText::try_from_bytes(*ct.as_bytes()).map_err(|e| IntegrityError::InvalidKey(e.to_string()))?;
-    let ssk = self.inner()?.try_decaps(&parsed).map_err(|e| IntegrityError::InvalidKey(e.to_string()))?;
+    let parsed = ml_kem_768::CipherText::try_from_bytes(*ct.as_bytes()).map_err(|e| IntegrityError::KemFailed(e.to_string()))?;
+    let ssk = self.inner()?.try_decaps(&parsed).map_err(|e| IntegrityError::KemFailed(e.to_string()))?;
     Ok(MlKem768SessionKey::derive_from_shared(ssk, context))
   }
 }
 
-impl_pqc_keypair!(MlKem768Keypair, MlKem768PublicKey, MlKem768SecretKey, ml_kem_768::EncapsKey, ml_kem_768::DecapsKey, ml_kem_768::KG);
+impl_pqc_keypair!(MlKem768Keypair, MlKem768PublicKey, MlKem768SecretKey, ml_kem_768::EncapsKey, ml_kem_768::DecapsKey, ml_kem_768::KG, KemFailed);
 
 impl MlKem768Keypair {
   pub fn from_seed(d: &[u8; ML_KEM_768_SEED_LEN], z: &[u8; ML_KEM_768_SEED_LEN]) -> Self {

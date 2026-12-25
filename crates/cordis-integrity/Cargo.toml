@@ -32,6 +32,7 @@ serde_json = { workspace = true }
 [[bench]]
 name = "mldsa65_verify"
 harness = false
+test = false
 required-features = ["pqc"]
 
 [lints]

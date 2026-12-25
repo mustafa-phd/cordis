@@ -1859,7 +1859,24 @@ fn ascii_integer_formatting_matches_std_display() {
     assert_eq!(fmt_i64(n, &mut buf_i64), n.to_string().as_bytes());
   }
   let mut buf_u128 = [0u8; 40];
-  for n in [0u128, 1, 99, 100, u64::MAX as u128, (u64::MAX as u128) + 1, u128::MAX - 1, u128::MAX] {
+  for n in [
+    0u128,
+    1,
+    9,
+    10,
+    99,
+    100,
+    999_999_999_999_999_999,
+    1_000_000_000_000_000_000,
+    1_000_000_000_000_000_001,
+    u64::MAX as u128,
+    (u64::MAX as u128) + 1,
+    1_000_000_000_000_000_000_000,
+    10u128.pow(36),
+    10u128.pow(36) + 1,
+    u128::MAX - 1,
+    u128::MAX,
+  ] {
     assert_eq!(fmt_u128(n, &mut buf_u128), n.to_string().as_bytes());
   }
 }
@@ -2106,4 +2123,53 @@ fn ml_kem_768_context_binding_and_labeled_subkey_derivation() {
   zeroize::Zeroize::zeroize(&mut sk_clone);
   assert!(matches!(sk_clone.try_to_bytes(), Err(IntegrityError::InvalidKey(_))));
   assert!(matches!(sk_clone.decapsulate_with_context(&ct_a, ctx_a), Err(IntegrityError::InvalidKey(_))));
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn ml_kem_768_error_paths_report_accurate_messages() {
+  // 1. Invalid lengths report the exact ML-KEM-768 kind without mentioning ML-DSA-65.
+  let pk_len_err = MlKem768PublicKey::try_from_slice(&[0u8; 16]).unwrap_err();
+  assert_eq!(pk_len_err, IntegrityError::InvalidLength { kind: "ML-KEM-768 public key", expected: ML_KEM_768_PUBLIC_KEY_LEN, actual: 16 });
+  assert!(pk_len_err.to_string().contains("ML-KEM-768 public key"));
+  assert!(!pk_len_err.to_string().contains("ML-DSA-65"));
+
+  let sk_len_err = MlKem768SecretKey::try_from_slice(&[0u8; 16]).unwrap_err();
+  assert_eq!(sk_len_err, IntegrityError::InvalidLength { kind: "ML-KEM-768 secret key", expected: ML_KEM_768_SECRET_KEY_LEN, actual: 16 });
+  assert!(sk_len_err.to_string().contains("ML-KEM-768 secret key"));
+  assert!(!sk_len_err.to_string().contains("ML-DSA-65"));
+
+  let ct_len_err = MlKem768Ciphertext::try_from_slice(&[0u8; 16]).unwrap_err();
+  assert_eq!(ct_len_err, IntegrityError::InvalidLength { kind: "ML-KEM-768 ciphertext", expected: ML_KEM_768_CIPHERTEXT_LEN, actual: 16 });
+  assert!(ct_len_err.to_string().contains("ML-KEM-768 ciphertext"));
+  assert!(!ct_len_err.to_string().contains("ML-DSA-65"));
+
+  // 2. Malformed fixed-size ML-KEM-768 public and secret keys fail FIPS 203 validation cleanly.
+  let bad_pk_err = MlKem768PublicKey::try_from_slice(&[0xFFu8; ML_KEM_768_PUBLIC_KEY_LEN]).unwrap_err();
+  assert!(matches!(bad_pk_err, IntegrityError::InvalidKey(_)));
+  assert!(!bad_pk_err.to_string().contains("ML-DSA-65"));
+
+  let bad_sk_err = MlKem768SecretKey::try_from_slice(&[0xFFu8; ML_KEM_768_SECRET_KEY_LEN]).unwrap_err();
+  assert!(matches!(bad_sk_err, IntegrityError::InvalidKey(_)));
+  assert!(!bad_sk_err.to_string().contains("ML-DSA-65"));
+
+  // 3. Zeroized secret key reports ML-KEM-768 zeroization on decapsulate and export.
+  let kp = MlKem768Keypair::from_seed(&[0x11; ML_KEM_768_SEED_LEN], &[0x22; ML_KEM_768_SEED_LEN]);
+  let (ct, _) = kp.public_key().encapsulate_from_seed(&[0x33; ML_KEM_768_SEED_LEN]);
+  let mut sk = kp.secret_key().clone();
+  zeroize::Zeroize::zeroize(&mut sk);
+  let decap_err = sk.decapsulate(&ct).unwrap_err();
+  assert!(matches!(decap_err, IntegrityError::InvalidKey(_)));
+  assert!(decap_err.to_string().contains("ML-KEM-768 secret key has been zeroized"));
+  assert!(!decap_err.to_string().contains("ML-DSA-65"));
+
+  // 4. IntegrityError::KemFailed formats as an ML-KEM-768 failure, distinct from ML-DSA-65 SigningFailed.
+  let kem_err = IntegrityError::KemFailed("rng entropy unavailable".into());
+  let kem_msg = kem_err.to_string();
+  assert_eq!(kem_msg, "ML-KEM-768 operation failed: rng entropy unavailable");
+  assert!(!kem_msg.contains("ML-DSA-65"));
+  assert!(!kem_msg.contains("signing"));
+
+  let sig_err = IntegrityError::SigningFailed("rng entropy unavailable".into());
+  assert_eq!(sig_err.to_string(), "ML-DSA-65 signing failed: rng entropy unavailable");
 }
