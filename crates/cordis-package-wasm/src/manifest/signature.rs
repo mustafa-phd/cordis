@@ -239,14 +239,29 @@ pub fn verify_wasm_envelope_with_digest_at(
   {
     return Err(WasmHostError::PluginNameMismatch { expected: exp.to_owned(), actual: env.body.plugin_name.clone() });
   }
-  if let Some(manifest) = expected_manifest {
-    let actual_md = manifest_canonical_digest(manifest);
-    if env.body.manifest_digest != Some(actual_md) {
+  match (env.body.manifest_digest, expected_manifest) {
+    (Some(expected_md), Some(manifest)) => {
+      let actual_md = manifest_canonical_digest(manifest);
+      if expected_md != actual_md {
+        return Err(WasmHostError::IntegrityMismatch {
+          plugin_name: expected_name.unwrap_or(&manifest.name).to_owned(),
+          reason: "signature envelope manifest_digest does not match canonical manifest".into(),
+        });
+      }
+    }
+    (None, Some(manifest)) => {
       return Err(WasmHostError::IntegrityMismatch {
         plugin_name: expected_name.unwrap_or(&manifest.name).to_owned(),
         reason: "signature envelope manifest_digest does not match canonical manifest".into(),
       });
     }
+    (Some(_), None) => {
+      return Err(WasmHostError::IntegrityMismatch {
+        plugin_name: expected_name.or(env.body.plugin_name.as_deref()).unwrap_or("<unknown>").to_owned(),
+        reason: "signature envelope binds a manifest_digest but no manifest was provided".into(),
+      });
+    }
+    (None, None) => {}
   }
   Ok(VerifiedWasmArtifact { digest: actual, signer_key_id: Some(env.key_id) })
 }

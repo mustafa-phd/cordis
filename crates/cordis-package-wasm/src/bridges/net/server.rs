@@ -156,15 +156,41 @@ pub async fn handle_wasi_http_server_request(handle: &WasmPluginHandle, req: &co
 async fn handle_wasi_http_server_request_inner(
   handle: &WasmPluginHandle, req: &cordis_server::Request, res: &cordis_server::Response, max_body_bytes: usize, trust_forwarded_proto: bool,
 ) -> Result<(), ServerError> {
-  let body = req.bytes().await?;
-  if max_body_bytes > 0 && body.len() > max_body_bytes {
-    return Err(HttpError::new(413, Some("Payload Too Large")).with_code("PAYLOAD_TOO_LARGE").into());
-  }
+  use futures_util::StreamExt;
+  let req_stream = req.stream().await?;
+  let inbound_server_overflow = Arc::new(AtomicBool::new(false));
+  let overflow_flag = Arc::clone(&inbound_server_overflow);
+  let body: cordis_http::BoxByteStream = Box::pin(req_stream.map(move |item| {
+    item.map_err(|err| {
+      if matches!(&err, ServerError::Http(h) if h.status == 413) {
+        overflow_flag.store(true, Ordering::Release);
+      }
+      cordis_http::HttpError::config_error(err.to_string())
+    })
+  }));
   let scheme = resolve_wasi_incoming_scheme(req, trust_forwarded_proto);
   let authority = req.header_first("host").map(str::to_owned);
   let headers: Vec<(String, Vec<u8>)> = req.headers().iter().map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec())).collect();
-  let incoming = crate::WasiHttpIncomingRequestData { method: req.method().to_owned(), scheme, authority, path_with_query: Some(req.url().to_owned()), headers, body: body.to_vec() };
-  let resp = handle.handle_wasi_http_request(incoming).await.map_err(|_| HttpError::new(502, Some("Bad Gateway")).with_code("WASI_HTTP_BAD_GATEWAY"))?;
+  let incoming = crate::WasiHttpStreamingIncomingRequest {
+    method: req.method().to_owned(),
+    scheme,
+    authority,
+    path_with_query: Some(req.url().to_owned()),
+    headers,
+    body,
+    max_body_bytes,
+    between_bytes_timeout: Some(Duration::from_millis(DEFAULT_INBOUND_STREAM_TIMEOUT_MS)),
+  };
+  let resp = match handle.handle_wasi_http_request_streaming(incoming).await {
+    Ok(resp) => resp,
+    Err(crate::WasmHostError::PayloadTooLarge { .. }) => {
+      return Err(HttpError::new(413, Some("Payload Too Large")).with_code("PAYLOAD_TOO_LARGE").into());
+    }
+    Err(_) if inbound_server_overflow.load(Ordering::Acquire) => {
+      return Err(HttpError::new(413, Some("Payload Too Large")).with_code("PAYLOAD_TOO_LARGE").into());
+    }
+    Err(_) => return Err(HttpError::new(502, Some("Bad Gateway")).with_code("WASI_HTTP_BAD_GATEWAY").into()),
+  };
   res.status(resp.status);
   for (k, v) in resp.headers {
     if crate::wire::services::http::is_forbidden_http_header(&k) || !crate::wire::services::http::is_valid_http_token(&k) || !crate::wire::services::http::is_valid_http_field_value_bytes(&v) {
@@ -174,7 +200,7 @@ async fn handle_wasi_http_server_request_inner(
       res.append_header(k, v_str.to_owned());
     }
   }
-  res.bytes(resp.body);
+  res.stream(Box::pin(resp.body.map(|item| item.map_err(|e| ServerError::internal(e.to_string())))));
   Ok(())
 }
 

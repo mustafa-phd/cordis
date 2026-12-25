@@ -2547,3 +2547,128 @@ async fn lifo_idle_pool_evicts_expired_cold_instances_while_reusing_hot_instance
   fiber.dispose().await.unwrap();
   assert_eq!(disposes.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_checkin_disposal_releases_permit_and_interrupts_on_fiber_dispose() {
+  // 1. Plugin with max_invocations_per_instance = 1, max_concurrent_instances = 1,
+  //    max_call_duration = None, dispose_fuel = None, epoch_tick_interval = 5ms.
+  //    First invocation's checkin dispose blocks on a host-call gate; verify that
+  //    `_permit` is already released so a second invocation runs concurrently while
+  //    checkin disposal is still blocked, and `fiber.dispose()` interrupts checkin
+  //    disposal promptly via `dispose_rx` + `aborted`.
+  let ctx = Context::new();
+  let disp_entered = Arc::new(Notify::new());
+  let (disp_release_tx, disp_release_rx) = tokio::sync::watch::channel(false);
+  let de = Arc::clone(&disp_entered);
+  ctx
+    .provide_named(
+      "chk_disp_gate",
+      Arc::new(WasmRpcService::new("chk_disp_gate", move |_, _| {
+        let de = Arc::clone(&de);
+        let mut rx = disp_release_rx.clone();
+        Box::pin(async move {
+          de.notify_one();
+          let _ = tokio::time::timeout(Duration::from_secs(10), rx.wait_for(|&v| v)).await;
+          Ok(vec![])
+        })
+      })),
+    )
+    .unwrap();
+
+  let gated_disp_wasm = compile_plugin(
+    "chk-disp-gated",
+    PluginSpec {
+      pages: 2,
+      host_call: true,
+      defs: r#"(data (i32.const 64) "chk_disp_gate") (data (i32.const 128) "wait") (data (i32.const 160) "ok")"#,
+      on_call: "(i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 160)) (i32.store (i32.const 264) (i32.const 2)) (i32.const 256)",
+      dispose: "(call $host_call (i32.const 64) (i32.const 13) (i32.const 128) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 320))",
+      ..Default::default()
+    },
+  );
+
+  let limits = WasmResourceLimits {
+    max_concurrent_instances: Some(1),
+    max_invocations_per_instance: Some(1),
+    max_call_duration: None,
+    dispose_fuel: None,
+    epoch_tick_interval: Some(Duration::from_millis(5)),
+    epoch_deadline: None,
+    ..Default::default()
+  };
+  let loader = permissive_loader(limits);
+  let (fiber, handle, _) = mount_active(&ctx, &loader, "chk-disp-gated", gated_disp_wasm, Inject::from_names(["chk_disp_gate"]), None).await;
+
+  let h1 = handle.clone();
+  let t1 = tokio::spawn(async move { h1.call_service_bytes("s", "one", b"").await });
+  tokio::time::timeout(Duration::from_secs(3), disp_entered.notified()).await.expect("first call must enter checkin dispose");
+
+  // Permit must already be dropped before inline checkin dispose runs, so a second caller
+  // can acquire the single permit and enter its own call/dispose without stalling on t1.
+  let h2 = handle.clone();
+  let t2 = tokio::spawn(async move { h2.call_service_bytes("s", "two", b"").await });
+  tokio::time::timeout(Duration::from_secs(3), disp_entered.notified()).await.expect("second call must run while first is in checkin dispose");
+
+  // Unblock both gated disposes and confirm both calls return cleanly.
+  let _ = disp_release_tx.send(true);
+  assert_eq!(tokio::time::timeout(Duration::from_secs(3), t1).await.unwrap().unwrap().unwrap(), b"ok");
+  assert_eq!(tokio::time::timeout(Duration::from_secs(3), t2).await.unwrap().unwrap().unwrap(), b"ok");
+  fiber.dispose().await.unwrap();
+
+  // 2. Infinite-loop guest `dispose()` with max_call_duration = None and dispose_fuel = None:
+  //    `fiber.dispose()` must interrupt checkin disposal promptly instead of hanging.
+  let spin_entered = Arc::new(Notify::new());
+  let se = Arc::clone(&spin_entered);
+  ctx
+    .provide_named(
+      "chk_spin_ready",
+      Arc::new(WasmRpcService::new_sync("chk_spin_ready", move |_, _| {
+        se.notify_one();
+        Ok(vec![])
+      })),
+    )
+    .unwrap();
+  let inf_disp_wasm = compile_plugin(
+    "chk-disp-inf",
+    PluginSpec {
+      pages: 2,
+      host_call: true,
+      defs: r#"(data (i32.const 64) "chk_spin_ready") (data (i32.const 128) "go") (data (i32.const 160) "ok")"#,
+      on_call: "(i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 160)) (i32.store (i32.const 264) (i32.const 2)) (i32.const 256)",
+      dispose: "(call $host_call (i32.const 64) (i32.const 14) (i32.const 128) (i32.const 2) (i32.const 0) (i32.const 0) (i32.const 320)) (loop $spin (br $spin))",
+      ..Default::default()
+    },
+  );
+  let inf_loader = permissive_loader(WasmResourceLimits {
+    max_concurrent_instances: Some(1),
+    max_invocations_per_instance: Some(1),
+    max_call_duration: None,
+    dispose_fuel: None,
+    epoch_tick_interval: Some(Duration::from_millis(5)),
+    epoch_deadline: None,
+    ..Default::default()
+  });
+  let (fiber_inf, handle_inf, _) = mount_active(&ctx, &inf_loader, "chk-disp-inf", inf_disp_wasm.clone(), Inject::from_names(["chk_spin_ready"]), None).await;
+  let h_inf = handle_inf.clone();
+  let call_task = tokio::spawn(async move { h_inf.call_service_bytes("s", "spin", b"").await });
+  // Wait deterministically until the call has entered its infinite checkin dispose, then dispose the fiber.
+  tokio::time::timeout(Duration::from_secs(3), spin_entered.notified()).await.expect("call must enter infinite checkin dispose");
+  tokio::time::timeout(Duration::from_secs(3), fiber_inf.dispose()).await.expect("fiber.dispose() must not hang on infinite checkin dispose").unwrap();
+  // The call itself succeeded before checkin dispose was interrupted.
+  assert_eq!(tokio::time::timeout(Duration::from_secs(3), call_task).await.expect("call must return after checkin dispose abort").unwrap().unwrap(), b"ok");
+
+  // 3. With max_call_duration = Some(80ms), infinite checkin dispose is bounded by the caller's deadline.
+  let bounded_loader = permissive_loader(WasmResourceLimits {
+    max_concurrent_instances: Some(1),
+    max_invocations_per_instance: Some(1),
+    max_call_duration: Some(Duration::from_millis(80)),
+    dispose_fuel: None,
+    epoch_tick_interval: Some(Duration::from_millis(5)),
+    epoch_deadline: None,
+    ..Default::default()
+  });
+  let (fiber_b, handle_b, _) = mount_active(&ctx, &bounded_loader, "chk-disp-bounded", inf_disp_wasm, Inject::from_names(["chk_spin_ready"]), None).await;
+  let res = tokio::time::timeout(Duration::from_secs(3), handle_b.call_service_bytes("s", "bounded", b"")).await.expect("bounded checkin dispose must finish within deadline").unwrap();
+  assert_eq!(res, b"ok");
+  fiber_b.dispose().await.unwrap();
+}

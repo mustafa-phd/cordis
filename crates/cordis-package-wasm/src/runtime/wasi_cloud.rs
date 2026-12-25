@@ -29,60 +29,32 @@ pub struct WasiKvCas {
   current_value: Option<Arc<[u8]>>,
 }
 
-#[derive(Clone, Copy)]
-enum TrackedCloudResource {
-  Bucket,
-  Cas,
-}
-
 #[derive(Default)]
 pub(super) struct WasiCloudResourceTracker {
-  resources: Vec<(u32, TrackedCloudResource)>,
+  live_handles: usize,
 }
 
 impl WasiCloudResourceTracker {
-  fn upsert(&mut self, rep: u32, kind: TrackedCloudResource) {
-    if let Some((_, existing)) = self.resources.iter_mut().rev().find(|(r, _)| *r == rep) {
-      *existing = kind;
-    } else {
-      self.resources.push((rep, kind));
-    }
+  #[inline]
+  pub(super) fn live_handles(&self) -> usize {
+    self.live_handles
   }
 
   fn push_bucket(&mut self, table: &mut ResourceTable, val: WasiKvBucket) -> Result<Resource<WasiKvBucket>, wasmtime_wasi::ResourceTableError> {
     let res = table.push(val)?;
-    self.upsert(res.rep(), TrackedCloudResource::Bucket);
+    self.live_handles = self.live_handles.saturating_add(1);
     Ok(res)
   }
 
   fn push_cas(&mut self, table: &mut ResourceTable, val: WasiKvCas) -> Result<Resource<WasiKvCas>, wasmtime_wasi::ResourceTableError> {
     let res = table.push(val)?;
-    self.upsert(res.rep(), TrackedCloudResource::Cas);
+    self.live_handles = self.live_handles.saturating_add(1);
     Ok(res)
   }
 
-  fn untrack(&mut self, rep: u32) {
-    if let Some(pos) = self.resources.iter().rposition(|(r, _)| *r == rep) {
-      self.resources.swap_remove(pos);
-    }
-  }
-
-  /// Deletes only transient per-call `wasi:keyvalue` resources from `table`,
-  /// preserving persistent WASI stdio and preopen handles.
-  pub(super) fn reset(&mut self, table: &mut ResourceTable) {
-    if self.resources.is_empty() {
-      return;
-    }
-    for (rep, kind) in self.resources.drain(..) {
-      match kind {
-        TrackedCloudResource::Bucket => {
-          let _ = table.delete(Resource::<WasiKvBucket>::new_own(rep));
-        }
-        TrackedCloudResource::Cas => {
-          let _ = table.delete(Resource::<WasiKvCas>::new_own(rep));
-        }
-      }
-    }
+  #[inline]
+  fn dec(&mut self) {
+    self.live_handles = self.live_handles.saturating_sub(1);
   }
 }
 
@@ -295,8 +267,8 @@ fn kv_cas_current(state: &WasmStoreState, self_: &Resource<WasiKvCas>) -> wasmti
 }
 
 fn kv_cas_swap(state: &mut WasmStoreState, cas_res: Resource<WasiKvCas>, value: Vec<u8>) -> wasmtime::Result<CasOutcome> {
-  state.wasi_cloud_resources.untrack(cas_res.rep());
   let cas = state.wasi_table.delete(cas_res)?;
+  state.wasi_cloud_resources.dec();
   if let Err(err) = check_payload_len(state, "kv value", value.len()) {
     return Ok(CasOutcome::StoreError(KvErr::Other(err)));
   }
@@ -439,8 +411,8 @@ macro_rules! impl_keyvalue_core {
       }
 
       fn drop(&mut self, rep: Resource<WasiKvBucket>) -> wasmtime::Result<()> {
-        self.wasi_cloud_resources.untrack(rep.rep());
         let _ = self.wasi_table.delete(rep)?;
+        self.wasi_cloud_resources.dec();
         Ok(())
       }
     }
@@ -469,8 +441,8 @@ macro_rules! impl_keyvalue_core {
       }
 
       fn drop(&mut self, rep: Resource<WasiKvCas>) -> wasmtime::Result<()> {
-        self.wasi_cloud_resources.untrack(rep.rep());
         let _ = self.wasi_table.delete(rep)?;
+        self.wasi_cloud_resources.dec();
         Ok(())
       }
     }
@@ -594,8 +566,9 @@ macro_rules! link_keyvalue_pkg {
       inst.func_wrap("swap", |mut store, (cas, val): (Resource<WasiKvCas>, Vec<u8>)| {
         if let Err(err) = charge_host_call(&mut store, concat!("wasi:keyvalue/atomics@", $ver, ".swap"))? {
           let data = store.data_mut();
-          data.wasi_cloud_resources.untrack(cas.rep());
-          let _ = data.wasi_table.delete(cas);
+          if data.wasi_table.delete(cas).is_ok() {
+            data.wasi_cloud_resources.dec();
+          }
           return Ok((Err(CasError::StoreError(Error::Other(err))),));
         }
         Ok((<WasmStoreState as Host>::swap(store.data_mut(), cas, val)?,))

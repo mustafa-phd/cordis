@@ -86,7 +86,6 @@ interface types {
         invalid-syntax,
         forbidden,
         immutable,
-        other(string),
     }
 
     type field-key = string;

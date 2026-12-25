@@ -1183,3 +1183,47 @@ async fn loader_enforces_wasm_plugin_key_role_end_to_end() {
     ));
   }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn manifest_bound_signature_fails_closed_when_manifest_missing() {
+  let wasm = build_plugin(88);
+  let digest = blake3_hash(&wasm);
+  let kp = MlDsa65Keypair::from_seed(&[0x71u8; ML_DSA_65_SEED_LEN]);
+  let mut store = TrustStore::new();
+  store.insert_with_roles(kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+
+  let manifest = WasmPluginManifest::new("bound-plugin").with_allowed_events(["evt.safe"]);
+  let bound_env = sign_wasm_artifact(kp.secret_key(), &wasm, Some(manifest.name.clone()), Some(&manifest)).unwrap();
+  assert!(bound_env.body.manifest_digest.is_some());
+
+  // 1. Direct verification fails closed when expected_manifest is None.
+  assert!(matches!(
+    verify_wasm_envelope(&store, &wasm, &bound_env, Some(&manifest.name), None),
+    Err(WasmHostError::IntegrityMismatch { ref reason, .. }) if reason.contains("manifest_digest") && reason.contains("no manifest was provided")
+  ));
+  assert!(matches!(
+    verify_wasm_envelope_with_digest_at(&store, digest, &bound_env, Some(&manifest.name), None, 1_000),
+    Err(WasmHostError::IntegrityMismatch { ref reason, .. }) if reason.contains("manifest_digest")
+  ));
+  // Providing the matching manifest succeeds.
+  assert!(verify_wasm_envelope(&store, &wasm, &bound_env, Some(&manifest.name), Some(&manifest)).is_ok());
+
+  // 2. Loader compile() fails closed when envelope binds a manifest but CompileOptions.manifest is None.
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_store(store);
+  let err = compile_bytes(&loader, "bound-plugin", wasm.clone(), CompileOptions { envelope: Some(bound_env.clone()), manifest: None, ..Default::default() }).await.err().unwrap();
+  assert!(matches!(err, WasmHostError::IntegrityMismatch { ref reason, .. } if reason.contains("manifest_digest")), "unexpected err: {err:?}");
+
+  // 3. File-based load with a manifest-bound .wasm.sig sidecar and missing manifest sidecar fails closed.
+  let temp = TempDir::new("bound-sig-no-manifest");
+  let wasm_path = temp.path().join("bound-plugin.wasm");
+  let sig_path = temp.path().join("bound-plugin.wasm.sig");
+  std::fs::write(&wasm_path, &wasm).unwrap();
+  std::fs::write(&sig_path, encode_wasm_envelope(&bound_env).unwrap()).unwrap();
+  let file_err = loader.compile(WasmSource::File(wasm_path.clone()), CompileOptions::default()).await.err().unwrap();
+  assert!(matches!(file_err, WasmHostError::IntegrityMismatch { ref reason, .. } if reason.contains("manifest_digest")), "unexpected file err: {file_err:?}");
+
+  // Passing the matching manifest in CompileOptions allows compilation to succeed.
+  let compiled = loader.compile(WasmSource::File(wasm_path), CompileOptions { manifest: Some(manifest), ..Default::default() }).await.unwrap().unwrap();
+  assert_eq!(compiled.name(), "bound-plugin");
+}
