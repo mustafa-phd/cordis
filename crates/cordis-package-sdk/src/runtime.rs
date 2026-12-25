@@ -4,9 +4,8 @@ use crate::codec::{DEFAULT_MAX_WIRE_PAYLOAD_BYTES, GuestError, decode, encode_in
 use crate::{HostLogLevel, String, ToString, Vec, decode_str, encode_str, format, host, vec};
 use alloc::boxed::Box;
 use alloc::rc::Rc;
-use core::borrow::Borrow;
 use core::cell::RefCell;
-use core::hash::{BuildHasher, Hash, Hasher};
+use core::hash::{BuildHasherDefault, Hasher};
 use serde::{Serialize, de::DeserializeOwned};
 
 type EventHandler = Box<dyn FnMut(&[u8]) -> Result<(), String> + Send>;
@@ -14,43 +13,38 @@ type RpcHandler = Box<dyn FnMut(&str, &[u8]) -> Result<Vec<u8>, String> + Send>;
 type CallbackHandler = Box<dyn FnMut(&[u8]) -> Result<Vec<u8>, String> + Send>;
 type DisposeCallback = Box<dyn FnOnce() + Send>;
 
-const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
-
 #[derive(Default)]
 struct FxHasher(u64);
 
 impl FxHasher {
   #[inline]
-  fn write_u64_mix(&mut self, word: u64) {
-    self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(FX_SEED);
+  fn mix(&mut self, word: u64) {
+    self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
   }
 }
 
 impl Hasher for FxHasher {
   #[inline]
   fn write(&mut self, mut bytes: &[u8]) {
-    while bytes.len() >= 8 {
-      let (chunk, rest) = bytes.split_at(8);
-      self.write_u64_mix(u64::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7]]));
+    while let Some((c, rest)) = bytes.split_first_chunk::<8>() {
+      self.mix(u64::from_ne_bytes(*c));
       bytes = rest;
     }
-    if bytes.len() >= 4 {
-      let (chunk, rest) = bytes.split_at(4);
-      self.write_u64_mix(u64::from(u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])));
+    if let Some((c, rest)) = bytes.split_first_chunk::<4>() {
+      self.mix(u64::from(u32::from_ne_bytes(*c)));
       bytes = rest;
     }
-    if bytes.len() >= 2 {
-      let (chunk, rest) = bytes.split_at(2);
-      self.write_u64_mix(u64::from(u16::from_ne_bytes([chunk[0], chunk[1]])));
+    if let Some((c, rest)) = bytes.split_first_chunk::<2>() {
+      self.mix(u64::from(u16::from_ne_bytes(*c)));
       bytes = rest;
     }
     if let Some(&b) = bytes.first() {
-      self.write_u64_mix(u64::from(b));
+      self.mix(u64::from(b));
     }
   }
   #[inline]
-  fn write_usize(&mut self, i: usize) {
-    self.write_u64_mix(i as u64);
+  fn write_u8(&mut self, i: u8) {
+    self.mix(u64::from(i));
   }
   #[inline]
   fn finish(&self) -> u64 {
@@ -58,127 +52,25 @@ impl Hasher for FxHasher {
   }
 }
 
-#[derive(Clone, Copy, Default)]
-struct FxBuildHasher;
-
-impl BuildHasher for FxBuildHasher {
-  type Hasher = FxHasher;
-  #[inline]
-  fn build_hasher(&self) -> Self::Hasher {
-    FxHasher(0)
-  }
-}
-
-type Map<K, V> = std::collections::HashMap<K, V, FxBuildHasher>;
-
-trait PairKey {
-  fn as_pair(&self) -> (&str, &str);
-}
-
-struct CallbackKey(String, String);
-
-impl PairKey for CallbackKey {
-  #[inline]
-  fn as_pair(&self) -> (&str, &str) {
-    (&self.0, &self.1)
-  }
-}
-
-impl PairKey for (&str, &str) {
-  #[inline]
-  fn as_pair(&self) -> (&str, &str) {
-    (self.0, self.1)
-  }
-}
-
-impl<'a> Borrow<dyn PairKey + 'a> for CallbackKey {
-  #[inline]
-  fn borrow(&self) -> &(dyn PairKey + 'a) {
-    self
-  }
-}
-
-impl PartialEq for CallbackKey {
-  #[inline]
-  fn eq(&self, other: &Self) -> bool {
-    self.0 == other.0 && self.1 == other.1
-  }
-}
-impl Eq for CallbackKey {}
-
-impl Hash for CallbackKey {
-  #[inline]
-  fn hash<H: Hasher>(&self, state: &mut H) {
-    self.0.as_str().hash(state);
-    self.1.as_str().hash(state);
-  }
-}
-
-impl PartialEq for dyn PairKey + '_ {
-  #[inline]
-  fn eq(&self, other: &Self) -> bool {
-    self.as_pair() == other.as_pair()
-  }
-}
-impl Eq for dyn PairKey + '_ {}
-
-impl Hash for dyn PairKey + '_ {
-  #[inline]
-  fn hash<H: Hasher>(&self, state: &mut H) {
-    let (a, b) = self.as_pair();
-    a.hash(state);
-    b.hash(state);
-  }
-}
+type Map<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 #[derive(Default)]
 struct RuntimeState {
   event_handlers: Map<String, Vec<Rc<RefCell<EventHandler>>>>,
-  callback_handlers: Map<CallbackKey, Rc<RefCell<CallbackHandler>>>,
+  callback_handlers: Map<String, Map<String, Rc<RefCell<CallbackHandler>>>>,
   service_handlers: Map<String, Rc<RefCell<RpcHandler>>>,
   disposers: Vec<DisposeCallback>,
-  encode_bufs: Vec<Vec<u8>>,
 }
 
-mod state_cell {
-  use super::RuntimeState;
-  use alloc::vec::Vec;
-  use core::cell::{Cell, RefCell};
-  std::thread_local! {
-    static RUNTIME: RefCell<RuntimeState> = RefCell::new(RuntimeState::default());
-    static SCRATCH_PRIMARY: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
-    static SCRATCH_SECONDARY: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
-  }
-  #[inline]
-  pub(super) fn with_state<R>(f: impl FnOnce(&mut RuntimeState) -> R) -> R {
-    RUNTIME.with(|cell| f(&mut cell.borrow_mut()))
-  }
-  #[inline]
-  pub(super) fn take_scratch() -> Vec<u8> {
-    let buf = SCRATCH_PRIMARY.with(Cell::take);
-    if buf.capacity() > 0 {
-      return buf;
-    }
-    SCRATCH_SECONDARY.with(Cell::take)
-  }
-  #[inline]
-  pub(super) fn return_scratch(buf: Vec<u8>) -> Vec<u8> {
-    let prev = SCRATCH_PRIMARY.with(|cell| cell.replace(buf));
-    if prev.capacity() == 0 {
-      return prev;
-    }
-    SCRATCH_SECONDARY.with(|cell| cell.replace(prev))
-  }
-  #[inline]
-  pub(super) fn clear_scratch() {
-    let _ = SCRATCH_PRIMARY.with(Cell::take);
-    let _ = SCRATCH_SECONDARY.with(Cell::take);
-  }
+std::thread_local! {
+  static RUNTIME: RefCell<RuntimeState> = RefCell::new(RuntimeState::default());
+  static SCRATCH_FAST: core::cell::Cell<Vec<u8>> = const { core::cell::Cell::new(Vec::new()) };
+  static SCRATCH_SPILL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
 }
 
 #[inline]
 fn with_state<R>(f: impl FnOnce(&mut RuntimeState) -> R) -> R {
-  state_cell::with_state(f)
+  RUNTIME.with(|cell| f(&mut cell.borrow_mut()))
 }
 
 fn map_upsert<V>(map: &mut Map<String, V>, key: &str, val: V) {
@@ -193,29 +85,30 @@ fn map_upsert<V>(map: &mut Map<String, V>, key: &str, val: V) {
 #[inline]
 pub(crate) fn with_scratch_buf<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
   const MAX_SCRATCH_CAP: usize = 64 * 1024;
-  const MAX_SCRATCH_POOL: usize = 4;
+  const MAX_SCRATCH_SPILL: usize = 5;
   const INITIAL_SCRATCH_CAP: usize = 256;
   struct ScratchGuard(Vec<u8>);
   impl Drop for ScratchGuard {
     #[inline]
     fn drop(&mut self) {
       let mut buf = core::mem::take(&mut self.0);
-      buf.clear();
       if buf.capacity() <= MAX_SCRATCH_CAP {
-        let prev = state_cell::return_scratch(buf);
+        buf.clear();
+        let prev = SCRATCH_FAST.with(|c| c.replace(buf));
         if prev.capacity() > 0 {
-          with_state(|s| {
-            if s.encode_bufs.len() < MAX_SCRATCH_POOL {
-              s.encode_bufs.push(prev);
+          SCRATCH_SPILL.with(|p| {
+            let mut pool = p.borrow_mut();
+            if pool.len() < MAX_SCRATCH_SPILL {
+              pool.push(prev);
             }
           });
         }
       }
     }
   }
-  let mut buf = state_cell::take_scratch();
+  let mut buf = SCRATCH_FAST.with(core::cell::Cell::take);
   if buf.capacity() == 0 {
-    buf = with_state(|s| s.encode_bufs.pop()).unwrap_or_else(|| Vec::with_capacity(INITIAL_SCRATCH_CAP));
+    buf = SCRATCH_SPILL.with(|p| p.borrow_mut().pop()).unwrap_or_else(|| Vec::with_capacity(INITIAL_SCRATCH_CAP));
   }
   let mut guard = ScratchGuard(buf);
   f(&mut guard.0)
@@ -288,20 +181,22 @@ pub fn register_callback<Req: DeserializeOwned + 'static, Res: Serialize + 'stat
 pub fn register_callback_raw<F: FnMut(&[u8]) -> Result<Vec<u8>, String> + Send + 'static>(service: &str, method: &str, handler: F) {
   with_state(|state| {
     let cb = Rc::new(RefCell::new(Box::new(handler) as CallbackHandler));
-    let lookup: &(dyn PairKey + '_) = &(service, method);
-    if let Some(slot) = state.callback_handlers.get_mut(lookup) {
-      *slot = cb;
-    } else {
-      state.callback_handlers.insert(CallbackKey(service.to_string(), method.to_string()), cb);
-    }
+    let methods = if let Some(m) = state.callback_handlers.get_mut(service) { m } else { state.callback_handlers.entry(service.to_string()).or_default() };
+    map_upsert(methods, method, cb);
   });
 }
 
 /// Removes a local `(service, method)` callback.
 pub fn unregister_callback(service: &str, method: &str) -> bool {
   with_state(|state| {
-    let lookup: &(dyn PairKey + '_) = &(service, method);
-    state.callback_handlers.remove(lookup).is_some()
+    let Some(methods) = state.callback_handlers.get_mut(service) else {
+      return false;
+    };
+    let removed = methods.remove(method).is_some();
+    if methods.is_empty() {
+      state.callback_handlers.remove(service);
+    }
+    removed
   })
 }
 
@@ -360,11 +255,10 @@ enum DispatchTarget {
 /// Dispatches an incoming `guest.on-call` request to a local callback or service handler.
 pub fn dispatch_call(service: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
   let target = with_state(|s| {
-    if !s.callback_handlers.is_empty() {
-      let lookup: &(dyn PairKey + '_) = &(service, method);
-      if let Some(cb) = s.callback_handlers.get(lookup) {
-        return Some(DispatchTarget::Callback(Rc::clone(cb)));
-      }
+    if !s.callback_handlers.is_empty()
+      && let Some(cb) = s.callback_handlers.get(service).and_then(|m| m.get(method))
+    {
+      return Some(DispatchTarget::Callback(Rc::clone(cb)));
     }
     if !s.service_handlers.is_empty()
       && let Some(handler) = s.service_handlers.get(service)
@@ -382,7 +276,8 @@ pub fn dispatch_call(service: &str, method: &str, payload: &[u8]) -> Result<Vec<
 
 /// Runs all registered disposers in LIFO order and clears runtime state.
 pub fn run_disposers() {
-  state_cell::clear_scratch();
+  let _ = SCRATCH_FAST.with(core::cell::Cell::take);
+  SCRATCH_SPILL.with(|p| p.borrow_mut().clear());
   let RuntimeState { disposers, .. } = with_state(core::mem::take);
   disposers.into_iter().rev().for_each(|cb| cb());
 }
