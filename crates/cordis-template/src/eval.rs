@@ -61,6 +61,8 @@ fn push_template_val(out: &mut String, v: &TemplateValue) {
   }
 }
 
+const FUEL_CANCEL_STRIDE: u64 = 64;
+
 #[derive(Debug, Clone)]
 pub struct VmBudget {
   limits: VmLimits,
@@ -95,10 +97,12 @@ impl VmBudget {
   }
   #[inline]
   pub fn charge_fuel(&mut self, units: u64, sp: SourceSpan) -> Result<(), TemplateError> {
-    if self.fuel_remaining == self.limits.max_fuel {
+    let before = self.fuel_remaining;
+    let next = before.checked_sub(units);
+    if before == self.limits.max_fuel || next.is_none_or(|n| (before ^ n) >= FUEL_CANCEL_STRIDE) {
       self.check_cancelled(sp)?;
     }
-    self.fuel_remaining = self.fuel_remaining.checked_sub(units).ok_or_else(|| TemplateError::vm(VmErrorKind::FuelExhausted { limit: self.limits.max_fuel }, sp))?;
+    self.fuel_remaining = next.ok_or_else(|| TemplateError::vm(VmErrorKind::FuelExhausted { limit: self.limits.max_fuel }, sp))?;
     Ok(())
   }
   #[inline]

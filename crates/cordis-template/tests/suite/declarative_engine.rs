@@ -796,3 +796,89 @@ fn sanitized_and_guarded_attrs_charge_allocations_once_and_lexical_slots_preserv
   let oob_bytes = oob.to_postcard().unwrap();
   assert!(matches!(CompiledTemplate::from_postcard(&oob_bytes), Err(TemplateError::Codec(_))));
 }
+
+#[test]
+fn vm_budget_fuel_stride_cancellation_and_mid_render_abort() {
+  let sp = SourceSpan::default();
+
+  // 1. Mid-budget charge_fuel(1, ...) detects cancellation on the next 64-fuel stride crossing, well before max_fuel exhaustion
+  let unit_flag = Arc::new(AtomicBool::new(false));
+  let mut unit_budget = VmBudget::new(VmLimits { max_fuel: 1_000, ..VmLimits::default() }).with_cancel_flag(Arc::clone(&unit_flag));
+  unit_budget.charge_fuel(1, sp).unwrap(); // 1000 -> 999
+  unit_flag.store(true, Ordering::Release);
+  let mut ok_after_cancel = 0u64;
+  let mut err = None;
+  for _ in 0..1_000 {
+    match unit_budget.charge_fuel(1, sp) {
+      Ok(()) => ok_after_cancel += 1,
+      Err(e) => {
+        err = Some(e);
+        break;
+      }
+    }
+  }
+  assert!(matches!(err, Some(TemplateError::Vm { kind: VmErrorKind::Cancelled, .. })));
+  assert_eq!(ok_after_cancel, 39, "expected cancellation on crossing 960 -> 959 (within 64 fuel units)");
+
+  // 2. Multi-unit bulk charge_fuel(units, ...) catches stride crossings even when neither endpoint is a multiple of 64
+  let bulk_flag = Arc::new(AtomicBool::new(false));
+  let mut bulk_budget = VmBudget::new(VmLimits { max_fuel: 1_000, ..VmLimits::default() }).with_cancel_flag(Arc::clone(&bulk_flag));
+  bulk_budget.charge_fuel(35, sp).unwrap(); // 1000 -> 965
+  bulk_flag.store(true, Ordering::Release);
+  assert!(matches!(bulk_budget.charge_fuel(10, sp), Err(TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }))); // 965 -> 955 crosses 960
+
+  for units in [64u64, 100u64] {
+    let f = Arc::new(AtomicBool::new(false));
+    let mut b = VmBudget::new(VmLimits { max_fuel: 1_000, ..VmLimits::default() }).with_cancel_flag(Arc::clone(&f));
+    b.charge_fuel(1, sp).unwrap();
+    f.store(true, Ordering::Release);
+    assert!(matches!(b.charge_fuel(units, sp), Err(TemplateError::Vm { kind: VmErrorKind::Cancelled, .. })));
+  }
+
+  // 3. Exhaustion checks cancellation before reporting FuelExhausted; non-cancelled exhaustion reports FuelExhausted
+  let exh_flag = Arc::new(AtomicBool::new(false));
+  let mut exh_budget = VmBudget::new(VmLimits { max_fuel: 10, ..VmLimits::default() }).with_cancel_flag(Arc::clone(&exh_flag));
+  exh_budget.charge_fuel(1, sp).unwrap();
+  exh_flag.store(true, Ordering::Release);
+  assert!(matches!(exh_budget.charge_fuel(20, sp), Err(TemplateError::Vm { kind: VmErrorKind::Cancelled, .. })));
+
+  let mut no_cancel_budget = VmBudget::new(VmLimits { max_fuel: 200, ..VmLimits::default() });
+  for _ in 0..200 {
+    no_cancel_budget.charge_fuel(1, sp).unwrap();
+  }
+  assert!(matches!(no_cancel_budget.charge_fuel(1, sp), Err(TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit: 200 }, .. })));
+
+  // 4. Mid-render cancellation during a straight-line template block and a large expression tree (zero sleeps, zero loops)
+  let render_flag = Arc::new(AtomicBool::new(false));
+  let tail_calls = Arc::new(AtomicUsize::new(0));
+  let mut hosts = HostRegistry::new();
+  let flag_cl = Arc::clone(&render_flag);
+  hosts.insert(
+    "trip".into(),
+    HostEntry::Ref(Arc::new(move |_| {
+      flag_cl.store(true, Ordering::Release);
+      Ok(TemplateValue::Null)
+    })),
+  );
+  let tail_cl = Arc::clone(&tail_calls);
+  hosts.insert(
+    "tail".into(),
+    HostEntry::Ref(Arc::new(move |_| {
+      tail_cl.fetch_add(1, Ordering::Relaxed);
+      Ok(TemplateValue::Int(1))
+    })),
+  );
+  let mut ctx = RenderContext::new().with_cancel_flag(Arc::clone(&render_flag));
+  ctx.hosts = Arc::new(hosts);
+  let p = props([("v", TemplateValue::Int(1))]);
+
+  let straight_tpl = compile(&format!("{{trip()}}{}{{tail()}}", "{v}".repeat(200)));
+  assert!(matches!(render_to_string(&straight_tpl, &p, &ctx), Err(TemplateError::Vm { kind: VmErrorKind::Cancelled, .. })));
+  assert_eq!(tail_calls.load(Ordering::Relaxed), 0);
+
+  render_flag.store(false, Ordering::Release);
+  let expr_items = std::iter::once("trip()").chain(std::iter::repeat_n("v", 200)).chain(std::iter::once("tail()")).collect::<Vec<_>>().join(", ");
+  let expr_tpl = compile(&format!("{{[{expr_items}].length}}"));
+  assert!(matches!(render_to_string(&expr_tpl, &p, &ctx), Err(TemplateError::Vm { kind: VmErrorKind::Cancelled, .. })));
+  assert_eq!(tail_calls.load(Ordering::Relaxed), 0);
+}
