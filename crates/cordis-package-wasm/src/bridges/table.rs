@@ -216,16 +216,7 @@ pub(super) fn remove_owned_entry<S, T>(
   }
 }
 
-pub(super) const MAX_DURATION_MS: u64 = 100 * 365 * 24 * 60 * 60 * 1_000;
-
-pub(super) fn postcard_varint_len(mut n: usize) -> usize {
-  let mut len = 1;
-  while n >= 0x80 {
-    n >>= 7;
-    len += 1;
-  }
-  len
-}
+pub(super) use crate::stores::{MAX_DURATION_MS, postcard_varint_len};
 
 pub(super) struct BridgeQuotaReservation<S, T, A: Fn(&mut S) -> &mut OwnedBridgeTable<T>> {
   registry: Arc<std::sync::Mutex<S>>,

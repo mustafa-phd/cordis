@@ -1,12 +1,13 @@
 use super::encode_rpc_bounded;
+use crate::WasmRpcService;
 use crate::wire::services::env::{EnvGetRequest, EnvGetResponse};
 use crate::wire::services::logger::LogEntry as LogRpcRequest;
 use crate::wire::services::variables::{VariableGetRequest, VariableGetResponse, VariableListKeysResponse};
 use crate::wire::services::{SERVICE_ENV, SERVICE_LOGGER, SERVICE_VARIABLES};
-use crate::{WasmRpcCallerContext, WasmRpcService};
-use cordis_core::lock::{read, write};
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::collections::HashSet;
+use std::sync::Arc;
+
+pub use crate::stores::VariablesStore;
 
 pub fn logger_rpc_service_with_sink<F>(sink: F) -> WasmRpcService
 where
@@ -55,51 +56,6 @@ where
       },
     }
   })
-}
-
-type VarProvider = Arc<dyn Fn(&WasmRpcCallerContext, &str) -> Option<String> + Send + Sync + 'static>;
-
-#[derive(Clone, Default)]
-pub struct VariablesStore {
-  values: Arc<RwLock<HashMap<String, String>>>,
-  provider: Option<VarProvider>,
-}
-
-impl VariablesStore {
-  pub fn new() -> Self {
-    Self::default()
-  }
-
-  pub fn with_provider<F>(mut self, provider: F) -> Self
-  where
-    F: Fn(&WasmRpcCallerContext, &str) -> Option<String> + Send + Sync + 'static,
-  {
-    self.provider = Some(Arc::new(provider));
-    self
-  }
-
-  pub fn set(&self, key: impl Into<String>, value: impl Into<String>) {
-    write(&self.values).insert(key.into(), value.into());
-  }
-
-  pub fn get(&self, caller: &WasmRpcCallerContext, key: &str) -> Option<String> {
-    if let Some(v) = read(&self.values).get(key).cloned() {
-      return Some(v);
-    }
-    self.provider.as_ref().and_then(|p| p(caller, key))
-  }
-
-  pub fn list_keys(&self, caller: &WasmRpcCallerContext) -> Vec<String> {
-    let mut keys: std::collections::BTreeSet<String> = read(&self.values).keys().filter(|k| caller.is_variable_allowed(k)).cloned().collect();
-    if let Some(allowed) = caller.allowed_variables() {
-      for k in allowed {
-        if !keys.contains(k) && self.provider.as_ref().is_some_and(|p| p(caller, k).is_some()) {
-          keys.insert(k.clone());
-        }
-      }
-    }
-    keys.into_iter().collect()
-  }
 }
 
 pub fn variables_rpc_service(store: VariablesStore) -> WasmRpcService {
