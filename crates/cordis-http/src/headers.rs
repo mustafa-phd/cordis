@@ -125,6 +125,37 @@ impl HttpHeaders {
     #[cfg(target_arch = "wasm32")]
     other.map.iter().for_each(|(k, vs)| map.entry(k.clone()).or_default().extend(vs.iter().cloned()));
   }
+  pub fn override_from(&mut self, other: &Self) {
+    if other.is_empty() {
+      return;
+    }
+    if self.is_empty() {
+      self.map = Arc::clone(&other.map);
+      return;
+    }
+    let map = Arc::make_mut(&mut self.map);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      for k in other.map.keys() {
+        if k != ntex::http::header::SET_COOKIE {
+          map.remove(k);
+        }
+      }
+      for (k, v) in other.map.iter() {
+        map.append(k.clone(), v.clone());
+      }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      for (k, vs) in other.map.iter() {
+        if k == "set-cookie" {
+          map.entry(k.clone()).or_default().extend(vs.iter().cloned());
+        } else {
+          map.insert(k.clone(), vs.clone());
+        }
+      }
+    }
+  }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

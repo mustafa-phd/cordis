@@ -559,19 +559,6 @@ pub fn expand_env(parsed: &[(String, String)], process_env: &BTreeMap<String, St
   exp.memo.into_iter().filter(|(k, _)| !process_env.contains_key(*k)).for_each(|(k, v)| _ = env.insert(k.to_string(), v));
   env
 }
-pub fn extract_process_env(loaded: &LoadedEnv) -> BTreeMap<String, String> {
-  loaded.env.as_map().iter().filter(|(k, _)| matches!(loaded.sources.get(*k), Some(EnvValueSource::ProcessEnv))).map(|(k, v)| (k.clone(), v.clone())).collect()
-}
-#[cfg(all(not(target_arch = "wasm32"), feature = "builder"))]
-pub(crate) fn resolve_base_process_env(process_env: Option<&BTreeMap<String, String>>, cli_env: Option<&CliEnvResult>) -> BTreeMap<String, String> {
-  if let Some(penv) = process_env {
-    penv.clone()
-  } else if let Some(env) = cli_env {
-    extract_process_env(&env.loaded)
-  } else {
-    std::env::vars().collect()
-  }
-}
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub fn resolve_effective_mode(opts: &EnvLoadOptions, penv: &BTreeMap<String, String>) -> String {
   effective_mode_str(opts.mode.as_deref(), penv).to_string()
@@ -615,6 +602,19 @@ impl FileReader for ExplicitCliEnvReader {
     ensure(!(path.as_bytes().contains(&0)), || EnvError::Config(format!("{path}: path contains NUL byte")))?;
     let full = cordis_fs::resolve_relative_path(&self.0, path);
     read_bounded_regular_file(&full, &full, DEFAULT_MAX_ENV_FILE_BYTES)
+  }
+}
+pub fn extract_process_env(loaded: &LoadedEnv) -> BTreeMap<String, String> {
+  loaded.env.as_map().iter().filter(|(k, _)| loaded.sources.get(*k) == Some(&EnvValueSource::ProcessEnv)).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub fn resolve_base_process_env(process_env: Option<&BTreeMap<String, String>>, cli_env: Option<&CliEnvResult>) -> BTreeMap<String, String> {
+  if let Some(penv) = process_env {
+    penv.clone()
+  } else if let Some(env) = cli_env {
+    extract_process_env(&env.loaded)
+  } else {
+    std::env::vars().collect()
   }
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]

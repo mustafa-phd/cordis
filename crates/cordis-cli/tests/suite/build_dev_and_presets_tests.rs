@@ -712,27 +712,26 @@ mod build_dev_doctor_presets {
 
   #[cfg(unix)]
   crate::common::mt_test!(build_watch_reloads_edited_dotenv_keys_and_preserves_process_env_precedence, async {
-    use cordis_cli::{BuildExec, CliOutputOptions};
     use std::time::Duration;
 
     let dir = TempDir::new("build-watch-dotenv-reload");
-    let stub = dir.path().join("stub.wasm");
+    let (cfg_path, env_path, src_dir, stub, build_log) =
+      (dir.path().join("cordis.yml"), dir.path().join(".env"), dir.path().join("plug-src"), dir.path().join("stub.wasm"), dir.path().join("build.log"));
+    let src_file = src_dir.join("main.rs");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(&src_file, "// v1\n").unwrap();
     std::fs::write(&stub, VALID_COMPONENT_WASM).unwrap();
-    let src_file = dir.path().join("plug-a/src/lib.rs");
-    std::fs::create_dir_all(src_file.parent().unwrap()).unwrap();
-    std::fs::write(&src_file, "pub fn v1() {}\n").unwrap();
+    std::fs::write(&env_path, "OUT_WASM=v1.wasm\nBUILD_FLAG=from-dotenv-v1\nOS_OVERRIDE=from-dotenv-v1\n").unwrap();
 
-    let (cfg_path, env_path, env_out) = (dir.path().join("cordis.yml"), dir.path().join(".env"), dir.path().join("env.out"));
-    let (out_v1, out_v2) = (dir.path().join("dist/v1.wasm"), dir.path().join("dist/v2.wasm"));
-    let cfg_yaml = format!(
-      "plugins: []\nbuilds:\n  - id: plug-a\n    source: ./plug-a\n    output: ./dist/${{OUT_NAME}}\n    build: [sh, -c, \"mkdir -p '{}' && printf '%s|%s\\n' \\\"$BUILD_TAG\\\" \\\"$LOCKED_KEY\\\" > '{}' && cp '{}' '{}/${{OUT_NAME}}'\"]\n",
+    let cfg_body = format!(
+      "builds:\n  - id: watch-env-plug\n    source: \"{}\"\n    output: \"./dist/${{OUT_WASM}}\"\n    build:\n      - sh\n      - -c\n      - |\n        mkdir -p '{}'\n        cp '{}' \"{}/$OUT_WASM\"\n        printf 'OUT=%s|FLAG=%s|OS=%s\\n' \"$OUT_WASM\" \"$BUILD_FLAG\" \"$OS_OVERRIDE\" >> '{}'\n",
+      src_dir.display(),
       dir.path().join("dist").display(),
-      env_out.display(),
       stub.display(),
       dir.path().join("dist").display(),
+      build_log.display(),
     );
-    std::fs::write(&env_path, "OUT_NAME=v1.wasm\nBUILD_TAG=tag-v1\nLOCKED_KEY=from-dotenv-v1\n").unwrap();
-    std::fs::write(&cfg_path, &cfg_yaml).unwrap();
+    std::fs::write(&cfg_path, &cfg_body).unwrap();
 
     let (sh_tx, sh_rx) = tokio::sync::oneshot::channel::<()>();
     let opts = BuildOptions {
@@ -747,96 +746,103 @@ mod build_dev_doctor_presets {
       watch: true,
       run: false,
     };
-    let base_penv = BTreeMap::from([("LOCKED_KEY".to_owned(), "from-process".to_owned())]);
-    let build_task = tokio::spawn(async move {
-      run_build(&opts, BuildExec { process_env: Some(&base_penv), output: CliOutputOptions::default(), ..Default::default() }, async move {
+    let penv = BTreeMap::from([("OS_OVERRIDE".into(), "from-os".into())]);
+    let task = tokio::spawn(async move {
+      run_build(&opts, cordis_cli::BuildExec { process_env: Some(&penv), ..Default::default() }, async move {
         let _ = sh_rx.await;
       })
       .await
     });
 
-    let wait_until = |cond: Box<dyn Fn() -> bool + Send>| async move {
-      tokio::time::timeout(Duration::from_secs(5), async {
-        let mut tick = tokio::time::interval(Duration::from_millis(25));
-        loop {
-          tick.tick().await;
-          if cond() {
-            return true;
+    let wait_log = |needle: &'static str| {
+      let log = build_log.clone();
+      async move {
+        tokio::time::timeout(Duration::from_secs(6), async {
+          let mut tick = tokio::time::interval(Duration::from_millis(25));
+          loop {
+            tick.tick().await;
+            if std::fs::read_to_string(&log).is_ok_and(|c| c.contains(needle)) {
+              return true;
+            }
           }
-        }
-      })
-      .await
-      .unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false)
+      }
     };
 
-    let (out_v1_c, env_out_c) = (out_v1.clone(), env_out.clone());
-    assert!(
-      wait_until(Box::new(move || out_v1_c.is_file() && std::fs::read_to_string(&env_out_c).ok().as_deref() == Some("tag-v1|from-process\n"))).await,
-      "expected initial build with v1.wasm and process_env precedence"
-    );
+    assert!(wait_log("OUT=v1.wasm|FLAG=from-dotenv-v1|OS=from-os").await, "initial build must load .env while preserving process_env");
+    assert!(dir.path().join("dist/v1.wasm").is_file());
 
-    // Edit existing .env keys (both spec-interpolated OUT_NAME and build-script BUILD_TAG) + trigger config reload.
-    std::fs::write(&env_path, "OUT_NAME=v2.wasm\nBUILD_TAG=tag-v2\nLOCKED_KEY=from-dotenv-v2\n").unwrap();
-    std::fs::write(&cfg_path, format!("{cfg_yaml}# reload-1\n")).unwrap();
-    let (out_v2_c, env_out_c) = (out_v2.clone(), env_out.clone());
-    assert!(
-      wait_until(Box::new(move || out_v2_c.is_file() && std::fs::read_to_string(&env_out_c).ok().as_deref() == Some("tag-v2|from-process\n"))).await,
-      "expected watch reload to pick up edited .env keys while preserving process_env precedence; got {:?}",
-      std::fs::read_to_string(&env_out).ok()
-    );
-
-    // Edit only BUILD_TAG (no ResolvedPluginBuild field changes), trigger config reload, then touch plugin source.
-    std::fs::write(&env_path, "OUT_NAME=v2.wasm\nBUILD_TAG=tag-v3\nLOCKED_KEY=from-dotenv-v3\n").unwrap();
-    std::fs::write(&cfg_path, format!("{cfg_yaml}# reload-2\n")).unwrap();
-    let mut touch_n = 0u32;
-    let updated_v3 = tokio::time::timeout(Duration::from_secs(5), async {
-      let mut tick = tokio::time::interval(Duration::from_millis(40));
+    // 1. Edit existing .env keys (changing interpolated output spec + build env) while OS_OVERRIDE remains shadowed.
+    std::fs::write(&env_path, "OUT_WASM=v2.wasm\nBUILD_FLAG=from-dotenv-v2\nOS_OVERRIDE=from-dotenv-v2\n").unwrap();
+    let mut seq = 0u32;
+    let reloaded_v2 = tokio::time::timeout(Duration::from_secs(6), async {
+      let mut tick = tokio::time::interval(Duration::from_millis(120));
       loop {
         tick.tick().await;
-        if std::fs::read_to_string(&env_out).ok().as_deref() == Some("tag-v3|from-process\n") {
+        if dir.path().join("dist/v2.wasm").is_file() && std::fs::read_to_string(&build_log).is_ok_and(|c| c.contains("OUT=v2.wasm|FLAG=from-dotenv-v2|OS=from-os")) {
           return true;
         }
-        touch_n += 1;
-        let _ = std::fs::write(&src_file, format!("pub fn v3_{touch_n}() {{}}\n"));
+        seq += 1;
+        std::fs::write(&cfg_path, format!("{cfg_body}# reload-{seq}\n")).unwrap();
       }
     })
     .await
     .unwrap_or(false);
+    assert!(reloaded_v2, "expected watch reload to apply edited .env keys; log:\n{}", std::fs::read_to_string(&build_log).unwrap_or_default());
+
+    // 2. Edit a build-only .env key without changing ResolvedPluginBuild fields, then trigger a source rebuild.
+    std::fs::write(&env_path, "OUT_WASM=v2.wasm\nBUILD_FLAG=from-dotenv-v3\nOS_OVERRIDE=from-dotenv-v3\n").unwrap();
+    let reloaded_v3 = tokio::time::timeout(Duration::from_secs(6), async {
+      let mut tick = tokio::time::interval(Duration::from_millis(120));
+      loop {
+        tick.tick().await;
+        if std::fs::read_to_string(&build_log).is_ok_and(|c| c.contains("OUT=v2.wasm|FLAG=from-dotenv-v3|OS=from-os")) {
+          return true;
+        }
+        seq += 1;
+        std::fs::write(&cfg_path, format!("{cfg_body}# reload-{seq}\n")).unwrap();
+        std::fs::write(&src_file, format!("// v{seq}\n")).unwrap();
+      }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(reloaded_v3, "expected no-spec-change reload to refresh build env; log:\n{}", std::fs::read_to_string(&build_log).unwrap_or_default());
 
     let _ = sh_tx.send(());
-    assert_eq!(build_task.await.unwrap().expect("build --watch clean exit"), 0);
-    assert!(updated_v3, "expected refreshed env map even when plugin specs did not change; got {:?}", std::fs::read_to_string(&env_out).ok());
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), task).await.expect("build watch shutdown").unwrap().expect("build watch ok"), 0);
   });
 
   #[cfg(unix)]
   crate::common::mt_test!(dev_watch_reloads_edited_dotenv_keys_and_preserves_process_env_precedence, async {
-    use cordis_cli::{CliOutputOptions, DevExec, DevOptions, load_cli_env_for_config, run_dev};
+    use cordis_cli::{CliOutputOptions, DevOptions, extract_process_env, load_cli_env_for_config, run_dev};
     use std::time::Duration;
 
     let dir = TempDir::new("dev-watch-dotenv-reload");
-    let stub = dir.path().join("stub.wasm");
+    let (cfg_path, env_path, src_dir, stub, build_log) =
+      (dir.path().join("cordis.yml"), dir.path().join(".env"), dir.path().join("plug-src"), dir.path().join("stub.wasm"), dir.path().join("build.log"));
+    let src_file = src_dir.join("main.rs");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(&src_file, "// v1\n").unwrap();
     std::fs::write(&stub, crate::common::build_static_plugin_wasm(b"ok", b"ev")).unwrap();
-    let src_file = dir.path().join("plug-a/src/lib.rs");
-    std::fs::create_dir_all(src_file.parent().unwrap()).unwrap();
-    std::fs::write(&src_file, "pub fn v1() {}\n").unwrap();
+    std::fs::write(&env_path, "OUT_WASM=dev_v1.wasm\nBUILD_FLAG=dev-dotenv-v1\nOS_OVERRIDE=dev-dotenv-v1\n").unwrap();
 
-    let (cfg_path, env_path, env_out) = (dir.path().join("cordis.yml"), dir.path().join(".env"), dir.path().join("env.out"));
-    let (out_v1, out_v2) = (dir.path().join("dist/v1.wasm"), dir.path().join("dist/v2.wasm"));
-    let cfg_yaml = format!(
-      "- id: plug-a\n  name: ./dist/${{OUT_NAME}}\n  source: ./plug-a\n  build: [sh, -c, \"mkdir -p '{}' && printf '%s|%s\\n' \\\"$BUILD_TAG\\\" \\\"$LOCKED_KEY\\\" > '{}' && cp '{}' '{}/${{OUT_NAME}}'\"]\n",
+    let cfg_body = format!(
+      "- id: dev-env-plug\n  name: \"./dist/${{OUT_WASM}}\"\n  source: \"{}\"\n  build:\n    - sh\n    - -c\n    - |\n      mkdir -p '{}'\n      cp '{}' \"{}/$OUT_WASM\"\n      printf 'OUT=%s|FLAG=%s|OS=%s\\n' \"$OUT_WASM\" \"$BUILD_FLAG\" \"$OS_OVERRIDE\" >> '{}'\n",
+      src_dir.display(),
       dir.path().join("dist").display(),
-      env_out.display(),
       stub.display(),
       dir.path().join("dist").display(),
+      build_log.display(),
     );
-    std::fs::write(&env_path, "OUT_NAME=v1.wasm\nBUILD_TAG=dev-v1\nLOCKED_KEY=from-dotenv-v1\n").unwrap();
-    std::fs::write(&cfg_path, &cfg_yaml).unwrap();
+    std::fs::write(&cfg_path, &cfg_body).unwrap();
 
-    // Pass preloaded cli_env WITHOUT process_env so run_dev must extract base process_env from LoadedEnv.sources.
-    let base_penv = BTreeMap::from([("LOCKED_KEY".to_owned(), "from-process".to_owned())]);
-    let env_res = load_cli_env_for_config(&cfg_path.to_string_lossy(), &EnvLoadOptions::default(), Some(&base_penv)).unwrap();
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
-    let (sh_tx, sh_rx) = tokio::sync::oneshot::channel::<()>();
+    let penv = BTreeMap::from([("OS_OVERRIDE".into(), "from-os".into())]);
+    let env_res = load_cli_env_for_config(&cfg_path.to_string_lossy(), &EnvLoadOptions::default(), Some(&penv)).unwrap();
+    assert_eq!(extract_process_env(&env_res.loaded), penv);
+
+    let ((ready_tx, ready_rx), (sh_tx, sh_rx)) = (tokio::sync::oneshot::channel::<()>(), tokio::sync::oneshot::channel::<()>());
     let opts = DevOptions {
       config: WorkerConfig {
         path: cfg_path.to_string_lossy().into_owned(),
@@ -856,53 +862,54 @@ mod build_dev_doctor_presets {
       env: EnvLoadOptions::default(),
     };
     let dev_task = tokio::spawn(async move {
-      run_dev(opts, DevExec { cli_env: Some(&env_res), output: CliOutputOptions::default(), ready: Some(ready_tx), ..Default::default() }, async move {
+      run_dev(opts, cordis_cli::DevExec { cli_env: Some(&env_res), output: CliOutputOptions::default(), ready: Some(ready_tx), ..Default::default() }, async move {
         let _ = sh_rx.await;
       })
       .await
     });
 
-    tokio::time::timeout(Duration::from_secs(5), ready_rx).await.expect("dev ready timeout").expect("dev ready channel");
-    assert!(out_v1.is_file(), "expected initial dev build {}", out_v1.display());
-    assert_eq!(std::fs::read_to_string(&env_out).unwrap(), "dev-v1|from-process\n");
+    tokio::time::timeout(Duration::from_secs(5), ready_rx).await.expect("dev ready timeout").expect("dev ready");
+    assert!(dir.path().join("dist/dev_v1.wasm").is_file());
+    assert!(std::fs::read_to_string(&build_log).unwrap().contains("OUT=dev_v1.wasm|FLAG=dev-dotenv-v1|OS=from-os"));
 
-    // Edit existing .env keys and rewrite cordis.yml to trigger watch reload.
-    std::fs::write(&env_path, "OUT_NAME=v2.wasm\nBUILD_TAG=dev-v2\nLOCKED_KEY=from-dotenv-v2\n").unwrap();
-    std::fs::write(&cfg_path, format!("{cfg_yaml}# reload-1\n")).unwrap();
-    let updated_v2 = tokio::time::timeout(Duration::from_secs(5), async {
-      let mut tick = tokio::time::interval(Duration::from_millis(25));
+    // 1. Edit existing .env keys and trigger a config reload; base_process_env extracted from preloaded cli_env must allow .env edits while preserving OS_OVERRIDE.
+    std::fs::write(&env_path, "OUT_WASM=dev_v2.wasm\nBUILD_FLAG=dev-dotenv-v2\nOS_OVERRIDE=dev-dotenv-v2\n").unwrap();
+    let mut seq = 0u32;
+    let reloaded = tokio::time::timeout(Duration::from_secs(6), async {
+      let mut tick = tokio::time::interval(Duration::from_millis(120));
       loop {
         tick.tick().await;
-        if out_v2.is_file() && std::fs::read_to_string(&env_out).ok().as_deref() == Some("dev-v2|from-process\n") {
+        if dir.path().join("dist/dev_v2.wasm").is_file() && std::fs::read_to_string(&build_log).is_ok_and(|c| c.contains("OUT=dev_v2.wasm|FLAG=dev-dotenv-v2|OS=from-os")) {
           return true;
         }
+        seq += 1;
+        std::fs::write(&cfg_path, format!("{cfg_body}# reload-dev-{seq}\n")).unwrap();
       }
     })
     .await
     .unwrap_or(false);
-    assert!(updated_v2, "expected dev watch reload to apply edited .env keys while preserving process_env precedence; got {:?}", std::fs::read_to_string(&env_out).ok());
+    assert!(reloaded, "expected dev watch reload to apply edited .env keys; log:\n{}", std::fs::read_to_string(&build_log).unwrap_or_default());
 
-    // Edit only BUILD_TAG (no ResolvedPluginBuild change) and rebuild via source edit.
-    std::fs::write(&env_path, "OUT_NAME=v2.wasm\nBUILD_TAG=dev-v3\nLOCKED_KEY=from-dotenv-v3\n").unwrap();
-    std::fs::write(&cfg_path, format!("{cfg_yaml}# reload-2\n")).unwrap();
-    let mut touch_n = 0u32;
-    let updated_v3 = tokio::time::timeout(Duration::from_secs(5), async {
-      let mut tick = tokio::time::interval(Duration::from_millis(40));
+    // 2. Edit a build-only .env key (no ResolvedPluginBuild change) and trigger a source rebuild.
+    std::fs::write(&env_path, "OUT_WASM=dev_v2.wasm\nBUILD_FLAG=dev-dotenv-v3\nOS_OVERRIDE=dev-dotenv-v3\n").unwrap();
+    let reloaded_v3 = tokio::time::timeout(Duration::from_secs(6), async {
+      let mut tick = tokio::time::interval(Duration::from_millis(120));
       loop {
         tick.tick().await;
-        if std::fs::read_to_string(&env_out).ok().as_deref() == Some("dev-v3|from-process\n") {
+        if std::fs::read_to_string(&build_log).is_ok_and(|c| c.contains("OUT=dev_v2.wasm|FLAG=dev-dotenv-v3|OS=from-os")) {
           return true;
         }
-        touch_n += 1;
-        let _ = std::fs::write(&src_file, format!("pub fn v3_{touch_n}() {{}}\n"));
+        seq += 1;
+        std::fs::write(&cfg_path, format!("{cfg_body}# reload-dev-{seq}\n")).unwrap();
+        std::fs::write(&src_file, format!("// v{seq}\n")).unwrap();
       }
     })
     .await
     .unwrap_or(false);
 
     let _ = sh_tx.send(());
-    assert_eq!(dev_task.await.unwrap().expect("dev clean exit"), 0);
-    assert!(updated_v3, "expected dev rebuild to pick up edited .env key without spec changes; got {:?}", std::fs::read_to_string(&env_out).ok());
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), dev_task).await.expect("dev shutdown").unwrap().expect("dev run ok"), 0);
+    assert!(reloaded_v3, "expected dev rebuild to pick up edited .env key without spec changes; log:\n{}", std::fs::read_to_string(&build_log).unwrap_or_default());
   });
 }
 

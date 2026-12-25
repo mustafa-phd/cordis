@@ -10,7 +10,7 @@ use crate::error::{IntegrityError, check_version, record_decode_err, ser_err};
 use crate::hash::{Blake3Hash, Blake3Hasher};
 use crate::ledger::IntegrityLedger;
 use crate::pqc::{MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, current_unix_secs};
-use crate::trust_store::TrustStore;
+use crate::trust_store::{KeyRoles, TrustStore};
 
 pub const LEDGER_CHECKPOINT_VERSION: u16 = 1;
 pub const DEFAULT_LEDGER_ORIGIN: &str = "cordis:integrity:ledger";
@@ -148,7 +148,7 @@ impl LedgerCheckpoint {
   }
   pub fn verify_signature_with_trust_store_at(&self, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> {
     check_version(self.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
-    self.verify_with_resolved(store.resolve_key_at(&self.key_id, now_unix_secs)?)
+    self.verify_with_resolved(store.resolve_key_for_role_at(&self.key_id, KeyRoles::CHECKPOINT, now_unix_secs)?)
   }
   fwd_cp_methods! {
     pub fn verify_signature_for_origin(&self, expected_origin: &str, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> => { self.check_origin(expected_origin)?; self.verify_signature(pk) };
@@ -225,17 +225,23 @@ impl IntegrityLedger {
   fwd_trust_variants!(
     verify_checkpoint, verify_checkpoint_for_origin, verify_checkpoint_with_trust_store, verify_checkpoint_with_trust_store_at,
     verify_checkpoint_for_origin_with_trust_store, verify_checkpoint_for_origin_with_trust_store_at,
-    (cp: &LedgerCheckpoint), (cp), |s: &Self, cp: &LedgerCheckpoint, o, st: &TrustStore, now| s.verify_checkpoint_for_origin(cp, o, st.resolve_key_at(&cp.key_id, now)?)
+    (cp: &LedgerCheckpoint), (cp), |s: &Self, cp: &LedgerCheckpoint, o, st: &TrustStore, now| s.verify_checkpoint_for_origin(cp, o, st.resolve_key_for_role_at(&cp.key_id, KeyRoles::CHECKPOINT, now)?)
   );
   fwd_trust_variants!(
     verify_extends_checkpoint, verify_extends_checkpoint_for_origin, verify_extends_checkpoint_with_trust_store, verify_extends_checkpoint_with_trust_store_at,
     verify_extends_checkpoint_for_origin_with_trust_store, verify_extends_checkpoint_for_origin_with_trust_store_at,
-    (cp: &LedgerCheckpoint), (cp), |s: &Self, cp: &LedgerCheckpoint, o, st: &TrustStore, now| s.verify_extends_checkpoint_for_origin(cp, o, st.resolve_key_at(&cp.key_id, now)?)
+    (cp: &LedgerCheckpoint), (cp), |s: &Self, cp: &LedgerCheckpoint, o, st: &TrustStore, now| s.verify_extends_checkpoint_for_origin(cp, o, st.resolve_key_for_role_at(&cp.key_id, KeyRoles::CHECKPOINT, now)?)
   );
   fwd_trust_variants!(
     verify_checkpoint_continuity, verify_checkpoint_continuity_for_origin, verify_checkpoint_continuity_with_trust_store, verify_checkpoint_continuity_with_trust_store_at,
     verify_checkpoint_continuity_for_origin_with_trust_store, verify_checkpoint_continuity_for_origin_with_trust_store_at,
     (a: &LedgerCheckpoint, b: &LedgerCheckpoint), (a, b),
-    |s: &Self, a: &LedgerCheckpoint, b: &LedgerCheckpoint, o, st: &TrustStore, now| s.verify_continuity_with_keys(a, st.resolve_key_at(&a.key_id, now)?, b, st.resolve_key_at(&b.key_id, now)?, o)
+    |s: &Self, a: &LedgerCheckpoint, b: &LedgerCheckpoint, o, st: &TrustStore, now| s.verify_continuity_with_keys(
+      a,
+      st.resolve_key_for_role_at(&a.key_id, KeyRoles::CHECKPOINT, now)?,
+      b,
+      st.resolve_key_for_role_at(&b.key_id, KeyRoles::CHECKPOINT, now)?,
+      o,
+    )
   );
 }

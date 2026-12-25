@@ -437,6 +437,49 @@ mod unit {
     use cordis_http::config::{from_postcard_bytes, to_postcard_bytes};
 
     #[test]
+    fn override_from_replaces_keys_preserves_multi_value_and_set_cookie_and_handles_empty() {
+      // Empty fast paths
+      let mut empty = HttpHeaders::new();
+      let mut src = HttpHeaders::new();
+      src.set("content-type", "application/problem+json");
+      src.append("vary", "Accept-Encoding");
+      src.append("vary", "Origin");
+      src.append("set-cookie", "a=1; Path=/");
+      empty.override_from(&HttpHeaders::new());
+      assert!(empty.is_empty());
+      empty.override_from(&src);
+      assert_eq!(empty.get("content-type"), Some("application/problem+json"));
+      assert_eq!(empty.get_all("vary"), vec!["Accept-Encoding", "Origin"]);
+      assert_eq!(empty.get_all("set-cookie"), vec!["a=1; Path=/"]);
+
+      // Non-empty base overridden by non-empty other
+      let mut base = HttpHeaders::new();
+      base.set("content-type", "application/json");
+      base.set("x-keep", "stay");
+      base.append("vary", "User-Agent");
+      base.append("vary", "Accept-Language");
+      base.append("set-cookie", "inner=1; Path=/");
+
+      let mut outer = HttpHeaders::new();
+      outer.set("Content-Type", "application/vnd.custom+json");
+      outer.set("x-added", "new");
+      outer.append("Vary", "Accept-Encoding");
+      outer.append("Vary", "Origin");
+      outer.append("Set-Cookie", "outer1=2; Path=/");
+      outer.append("Set-Cookie", "outer2=3; Path=/");
+
+      base.override_from(&HttpHeaders::new());
+      assert_eq!(base.get("content-type"), Some("application/json"));
+
+      base.override_from(&outer);
+      assert_eq!(base.get_all("content-type"), vec!["application/vnd.custom+json"]);
+      assert_eq!(base.get("x-keep"), Some("stay"));
+      assert_eq!(base.get("x-added"), Some("new"));
+      assert_eq!(base.get_all("vary"), vec!["Accept-Encoding", "Origin"]);
+      assert_eq!(base.get_all("set-cookie"), vec!["inner=1; Path=/", "outer1=2; Path=/", "outer2=3; Path=/"]);
+    }
+
+    #[test]
     fn shared_arc_delta_overlay_set_append_remove_eq_and_serde() {
       let mut base = HttpHeaders::new();
       for (k, v) in [("X-Base", "v1"), ("X-Remove", "gone"), ("X-Keep", "stay")] {

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use cordis_spec::schema::{Field, MAX_SCHEMA_DEPTH, SchemaType};
+use cordis_spec::schema::{Field, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, SchemaType};
 use cordis_spec::value::ConfigValue;
 
 const DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
@@ -879,4 +879,26 @@ fn json_schema_import_security_cycles_depth_and_error_paths() {
   };
   assert_eq!(SchemaType::from_json_schema(&build_ref_chain(MAX_SCHEMA_DEPTH - 1)).unwrap(), SchemaType::Boolean);
   assert_import_err(&build_ref_chain(MAX_SCHEMA_DEPTH), "$", "depth exceeded");
+
+  // Node budget: 30-level binary acyclic $ref DAG fails fast without exponential expansion.
+  let mut dag_defs = Vec::with_capacity(31);
+  dag_defs.push(("n0".into(), obj([("type", s("boolean"))])));
+  for i in 1..=30 {
+    let target = format!("#/$defs/n{}", i - 1);
+    dag_defs.push((format!("n{i}"), obj([("type", s("object")), ("properties", obj([("a", obj([("$ref", s(&target))])), ("b", obj([("$ref", s(&target))]))]))])));
+  }
+  let dag_doc = obj([("$defs", ConfigValue::object(dag_defs)), ("$ref", s("#/$defs/n30"))]);
+  let dag_err = SchemaType::from_json_schema(&dag_doc).unwrap_err();
+  assert!(dag_err.path.starts_with("$.properties."), "unexpected path: {dag_err}");
+  assert!(dag_err.message.contains("node limit exceeded"), "unexpected error: {dag_err}");
+
+  // Node budget: flat schema at exactly MAX_SCHEMA_NODES passes; MAX_SCHEMA_NODES + 1 fails.
+  let build_flat_object = |prop_count: usize| {
+    let props = (0..prop_count).map(|i| (format!("p{i}"), obj([("type", s("boolean"))]))).collect::<Vec<_>>();
+    obj([("type", s("object")), ("properties", ConfigValue::object(props))])
+  };
+  assert!(SchemaType::from_json_schema(&build_flat_object(MAX_SCHEMA_NODES - 1)).is_ok());
+  let flat_err = SchemaType::from_json_schema(&build_flat_object(MAX_SCHEMA_NODES)).unwrap_err();
+  assert!(flat_err.path.starts_with("$.properties."), "unexpected path: {flat_err}");
+  assert!(flat_err.message.contains("node limit exceeded"), "unexpected error: {flat_err}");
 }

@@ -1,7 +1,7 @@
 use crate::cli::{BuildOptions, CliOutputOptions, validate_wasm_build_target};
 use crate::commands::{CheckStatus, DoctorCheck};
 use crate::config::{WorkerConfig, extract_plugin_builds, resolve_config_sync};
-use crate::env::{CliEnvResult, EnvLoadOptions, is_dangerous_env_key, load_cli_env_for_config};
+use crate::env::{CliEnvResult, EnvLoadOptions, is_dangerous_env_key, load_cli_env_for_config, resolve_base_process_env};
 use crate::runtime::{WatchDebouncer, next_debounced_batch};
 use crate::signing::{
   BuildRunOptions, PluginBuildConfig, PluginPolicyError, PluginToolchain, load_secret_key, load_trust_store_from_paths_with_fallback, resolve_wasm_signing_plugin_name,
@@ -267,7 +267,7 @@ pub struct BuildExec<'a> {
   pub output: CliOutputOptions,
 }
 pub async fn run_build(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl std::future::Future<Output = ()>) -> BuildResult<i32> {
-  let base_process_env = crate::env::resolve_base_process_env(exec.process_env, exec.cli_env);
+  let base_process_env = resolve_base_process_env(exec.process_env, exec.cli_env);
   let mut current_env = match exec.cli_env {
     Some(e) => e.clone(),
     None => load_env_async(&opts.path, &opts.env, Some(&base_process_env)).await?,
