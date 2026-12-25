@@ -114,11 +114,11 @@ impl ErrorSlot {
   }
   #[inline]
   #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn epoch_relaxed(&self) -> u32 {
+  fn epoch_relaxed(&self) -> u32 {
     self.epoch.load(Ordering::Relaxed)
   }
   #[cold]
-  pub(crate) fn set_err(&self, err: String) {
+  fn set_err(&self, err: String) {
     let mut g = lock(&self.err);
     *g = Some(err);
     let cur = self.epoch.load(Ordering::Relaxed);
@@ -127,7 +127,7 @@ impl ErrorSlot {
   }
   #[inline]
   #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn clear_if_epoch(&self, expected_epoch: u32) {
+  fn clear_if_epoch(&self, expected_epoch: u32) {
     if (self.epoch.load(Ordering::Relaxed) & 1) == 0 {
       return;
     }
@@ -144,7 +144,7 @@ impl ErrorSlot {
     }
   }
   #[cfg(target_arch = "wasm32")]
-  pub(crate) fn set(&self, err: Option<String>) {
+  fn set(&self, err: Option<String>) {
     match err {
       Some(e) => self.set_err(e),
       None if (self.epoch.load(Ordering::Relaxed) & 1) != 0 => {
@@ -249,7 +249,7 @@ mod backend {
   enum RecordPayload {
     Message { msg: Arc<Message>, opts: FormatOptions },
     Encoded { start: usize, end: usize, ts: u64, is_stderr: bool },
-    BatchScratch { ts: u64, is_stderr: bool },
+    BatchScratch { ts: u64, is_stderr: bool, err: Option<String> },
   }
   enum WorkerCmd<P = ()> {
     Write { payload: RecordPayload, err_gen: u32, extra: P },
@@ -387,7 +387,10 @@ mod backend {
                       let is_stderr = matches!(msg.kind, LoggerType::Error | LoggerType::Warn);
                       let ts = msg.ts;
                       scratch.buf.clear();
-                      if encode_record_append(opts, &msg, &mut scratch).is_ok() {
+                      let mut batch_err = None;
+                      if let Err(e) = encode_record_append(opts, &msg, &mut scratch) {
+                        batch_err = Some(e);
+                      } else {
                         while scratch.buf.len() < WORKER_BATCH_FLUSH_BYTES {
                           let can_merge = matches!(
                             drain.as_slice().first(),
@@ -398,18 +401,20 @@ mod backend {
                             break;
                           }
                           if let Some(WorkerCmd::Write { payload: RecordPayload::Message { msg: nm, opts: nopts }, err_gen: ng, .. }) = drain.next() {
-                            if encode_record_append(nopts, &nm, &mut scratch).is_ok() {
-                              err_gen = ng;
-                              merged = merged.wrapping_add(1);
-                            } else {
-                              break;
+                            match encode_record_append(nopts, &nm, &mut scratch) {
+                              Ok(()) => {
+                                err_gen = ng;
+                                merged = merged.wrapping_add(1);
+                              }
+                              Err(e) => {
+                                batch_err = Some(e);
+                                break;
+                              }
                             }
                           }
                         }
-                        RecordPayload::BatchScratch { ts, is_stderr }
-                      } else {
-                        RecordPayload::Message { msg, opts }
                       }
+                      RecordPayload::BatchScratch { ts, is_stderr, err: batch_err }
                     }
                     other => other,
                   };
@@ -573,57 +578,60 @@ mod backend {
     label: &'a str,
   }
 
+  #[inline]
+  fn send_encoded<P: Send + 'static>(w: &WorkerHandle<P>, bytes: &[u8], ts: u64, is_stderr: bool, extra: P, ctx: &SendCtx<'_>) -> Result<(), String> {
+    let err_gen = ctx.last_error.epoch_relaxed();
+    w.send_with(
+      |buf| {
+        let start = buf.len();
+        buf.extend_from_slice(bytes);
+        WorkerCmd::Write { payload: RecordPayload::Encoded { start, end: buf.len(), ts, is_stderr }, err_gen, extra }
+      },
+      ctx.mode,
+      ctx.dropped,
+      ctx.last_error,
+      ctx.label,
+    )
+  }
+
   fn enqueue_record<'a, P: Send + 'static>(init: impl FnOnce() -> &'a Result<WorkerHandle<P>, String>, msg: &Arc<Message>, opts: FormatOptions, extra: P, ctx: SendCtx<'_>) -> Result<(), String> {
     let ts = msg.ts;
     let is_stderr = matches!(msg.kind, LoggerType::Error | LoggerType::Warn);
     if opts.format == OutputFormat::Json {
       return with_encoded_record(opts, msg, |bytes| match init() {
-        Ok(w) => {
-          let err_gen = ctx.last_error.epoch_relaxed();
-          w.send_with(
-            |buf| {
-              let start = buf.len();
-              buf.extend_from_slice(bytes);
-              WorkerCmd::Write { payload: RecordPayload::Encoded { start, end: buf.len(), ts, is_stderr }, err_gen, extra }
-            },
-            ctx.mode,
-            ctx.dropped,
-            ctx.last_error,
-            ctx.label,
-          )
-        }
-        Err(err) => {
-          ctx.last_error.set_err(err.clone());
-          Err(err.clone())
-        }
+        Ok(w) => send_encoded(w, bytes, ts, is_stderr, extra, &ctx),
+        Err(err) => Err(err.clone()),
       })
       .inspect_err(|err| ctx.last_error.set_err(err.clone()));
     }
     match init() {
+      Ok(w) if ctx.pre_encode && (ctx.mode == BackpressureMode::Block || w.q.queued.load(Ordering::Relaxed) < w.q.cap) => {
+        with_encoded_record(opts, msg, |bytes| send_encoded(w, bytes, ts, is_stderr, extra, &ctx)).inspect_err(|err| ctx.last_error.set_err(err.clone()))
+      }
       Ok(w) => {
-        if ctx.pre_encode && (ctx.mode == BackpressureMode::Block || w.q.queued.load(Ordering::Relaxed) < w.q.cap) {
-          return with_encoded_record(opts, msg, |bytes| {
-            let err_gen = ctx.last_error.epoch_relaxed();
-            w.send_with(
-              |buf| {
-                let start = buf.len();
-                buf.extend_from_slice(bytes);
-                WorkerCmd::Write { payload: RecordPayload::Encoded { start, end: buf.len(), ts, is_stderr }, err_gen, extra }
-              },
-              ctx.mode,
-              ctx.dropped,
-              ctx.last_error,
-              ctx.label,
-            )
-          })
-          .inspect_err(|err| ctx.last_error.set_err(err.clone()));
-        }
         let err_gen = ctx.last_error.epoch_relaxed();
         w.send_with(|_| WorkerCmd::Write { payload: RecordPayload::Message { msg: Arc::clone(msg), opts }, err_gen, extra }, ctx.mode, ctx.dropped, ctx.last_error, ctx.label)
       }
       Err(err) => {
         ctx.last_error.set_err(err.clone());
         Err(err.clone())
+      }
+    }
+  }
+
+  #[inline]
+  fn dispatch_payload(payload: RecordPayload, encoded_bytes: &[u8], scratch: &mut EncodeScratch, mut write: impl FnMut(u64, bool, &[u8]) -> Result<(), String>) -> Result<(), String> {
+    match payload {
+      RecordPayload::Encoded { start, end, ts, is_stderr } => write(ts, is_stderr, &encoded_bytes[start..end]),
+      RecordPayload::BatchScratch { ts, is_stderr, err } => {
+        if !scratch.buf.is_empty() {
+          write(ts, is_stderr, &scratch.buf)?;
+        }
+        err.map_or(Ok(()), Err)
+      }
+      RecordPayload::Message { msg, opts } => {
+        encode_record_into(opts, &msg, scratch)?;
+        write(msg.ts, matches!(msg.kind, LoggerType::Error | LoggerType::Warn), &scratch.buf)
       }
     }
   }
@@ -638,17 +646,13 @@ mod backend {
     fn stdio() -> Self {
       Self { out: BufWriter::with_capacity(64 * 1024, io::stdout()), err: BufWriter::with_capacity(64 * 1024, io::stderr()), out_slots: Vec::new(), err_slots: Vec::new() }
     }
-    fn write_buf(&mut self, buf: &[u8], stderr: bool, err_gen: u32, slot: Arc<ErrorSlot>) {
+    fn write_raw(&mut self, buf: &[u8], stderr: bool, slot: &Arc<ErrorSlot>) -> Result<(), String> {
       let (res, pending) = if stderr { (self.err.write_all(buf), &mut self.err_slots) } else { (self.out.write_all(buf), &mut self.out_slots) };
-      match res {
-        Ok(()) => {
-          slot.clear_if_epoch(err_gen);
-          if !pending.iter().any(|s| Arc::ptr_eq(s, &slot)) {
-            pending.push(slot);
-          }
-        }
-        Err(e) => slot.set_err(e.to_string()),
+      res.map_err(|e| e.to_string())?;
+      if !pending.iter().any(|s| Arc::ptr_eq(s, slot)) {
+        pending.push(Arc::clone(slot));
       }
+      Ok(())
     }
     fn flush_stream<W: Write>(writer: &mut BufWriter<W>, slots: &mut Vec<Arc<ErrorSlot>>) {
       if !slots.is_empty() {
@@ -674,13 +678,9 @@ mod backend {
         DEFAULT_QUEUE_CAPACITY,
         false,
         ConsoleSink::stdio(),
-        |sink, payload, encoded_bytes, err_gen, slot, scratch| match payload {
-          RecordPayload::Encoded { start, end, is_stderr, .. } => sink.write_buf(&encoded_bytes[start..end], is_stderr, err_gen, slot),
-          RecordPayload::BatchScratch { is_stderr, .. } => sink.write_buf(&scratch.buf, is_stderr, err_gen, slot),
-          RecordPayload::Message { msg, opts } => match encode_record_into(opts, &msg, scratch) {
-            Ok(()) => sink.write_buf(&scratch.buf, matches!(msg.kind, LoggerType::Error | LoggerType::Warn), err_gen, slot),
-            Err(e) => slot.set_err(e),
-          },
+        |sink, payload, encoded_bytes, err_gen, slot, scratch| match dispatch_payload(payload, encoded_bytes, scratch, |_ts, is_stderr, buf| sink.write_raw(buf, is_stderr, &slot)) {
+          Ok(()) => slot.clear_if_epoch(err_gen),
+          Err(e) => slot.set_err(e),
         },
         |sink, _| sink.flush_dirty(),
       )
@@ -729,18 +729,11 @@ mod backend {
               self.queue_capacity,
               self.coalesce_encoded,
               (state, false),
-              move |(state, dirty), payload, encoded_bytes, err_gen, (), scratch| {
-                let res = match payload {
-                  RecordPayload::Encoded { start, end, ts, is_stderr } => on_write(state, dirty, ts, is_stderr, &encoded_bytes[start..end]),
-                  RecordPayload::BatchScratch { ts, is_stderr } => on_write(state, dirty, ts, is_stderr, &scratch.buf),
-                  RecordPayload::Message { msg, opts } => {
-                    encode_record_into(opts, &msg, scratch).and_then(|()| on_write(state, dirty, msg.ts, matches!(msg.kind, LoggerType::Error | LoggerType::Warn), &scratch.buf))
-                  }
-                };
-                match res {
-                  Ok(()) => w_slot.clear_if_epoch(err_gen),
-                  Err(e) => w_slot.set_err(e),
-                }
+              move |(state, dirty), payload, encoded_bytes, err_gen, (), scratch| match dispatch_payload(payload, encoded_bytes, scratch, |ts, is_stderr, buf| {
+                on_write(state, dirty, ts, is_stderr, buf)
+              }) {
+                Ok(()) => w_slot.clear_if_epoch(err_gen),
+                Err(e) => w_slot.set_err(e),
               },
               move |(state, dirty), explicit| {
                 if explicit || *dirty {

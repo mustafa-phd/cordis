@@ -136,19 +136,19 @@ impl PrefixMap {
     }
   }
 
-  pub(crate) fn is_empty(&self) -> bool {
+  fn is_empty(&self) -> bool {
     self.entries.is_empty()
   }
 
-  pub(crate) fn len(&self) -> usize {
+  fn len(&self) -> usize {
     self.entries.len()
   }
 
-  pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, u8)> {
+  fn iter(&self) -> impl Iterator<Item = (&str, u8)> {
     self.entries.iter().map(|(k, v, _, _)| (k.as_ref(), *v))
   }
 
-  pub(crate) fn insert(&mut self, key: String, level: u8) {
+  fn insert(&mut self, key: String, level: u8) {
     match self.entries.binary_search_by(|(k, _, _, _)| k.as_ref().cmp(key.as_str())) {
       Ok(idx) => self.entries[idx].1 = level,
       Err(idx) => {
@@ -158,7 +158,7 @@ impl PrefixMap {
     }
   }
 
-  pub(crate) fn remove(&mut self, key: &str) -> Option<u8> {
+  fn remove(&mut self, key: &str) -> Option<u8> {
     let idx = self.entries.binary_search_by(|(k, _, _, _)| k.as_ref().cmp(key)).ok()?;
     let (_, old, _, _) = self.entries.remove(idx);
     self.rebuild_meta();
@@ -212,7 +212,7 @@ impl PrefixMap {
       }
       return best;
     }
-    let mut cur = if nb.len() <= self.max_len {
+    let cur = if nb.len() <= self.max_len {
       name
     } else {
       let mut cut = self.max_len;
@@ -230,14 +230,19 @@ impl PrefixMap {
       }
       &name[..cut]
     };
-    loop {
-      if let Some(level) = self.get_hashed(cur) {
-        return Some(level);
-      }
-      cur = cur.rsplit_once(':')?.0.trim_end_matches(':');
-      if cur.is_empty() {
-        return None;
-      }
+    walk_colon_prefixes(cur, |k| self.get_hashed(k))
+  }
+}
+
+#[inline]
+fn walk_colon_prefixes(mut cur: &str, mut lookup: impl FnMut(&str) -> Option<u8>) -> Option<u8> {
+  loop {
+    if let Some(level) = lookup(cur) {
+      return Some(level);
+    }
+    cur = cur.rsplit_once(':')?.0.trim_end_matches(':');
+    if cur.is_empty() {
+      return None;
     }
   }
 }
@@ -264,19 +269,7 @@ pub(crate) fn lookup_prefix_with_default(map: &HashMap<String, u8>, name: &str) 
     }
     return best.or(default_lvl);
   }
-  lookup_prefix(map, name).or_else(|| map.get("default").copied())
-}
-
-pub(crate) fn lookup_prefix(map: &HashMap<String, u8>, mut name: &str) -> Option<u8> {
-  loop {
-    if let Some(&level) = map.get(name) {
-      return Some(level);
-    }
-    name = name.rsplit_once(':')?.0.trim_end_matches(':');
-    if name.is_empty() {
-      return None;
-    }
-  }
+  walk_colon_prefixes(name, |k| map.get(k).copied()).or_else(|| map.get("default").copied())
 }
 
 pub(crate) fn env_filter(get: impl Fn(&str) -> Option<String>) -> Option<LogLevelFilter> {
