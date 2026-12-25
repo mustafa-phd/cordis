@@ -342,12 +342,12 @@ macro_rules! ev_subs {
     ev_sub_method!($k once_mut once_mut_default [E: EventKey<Mode = MutSyncMode>, F: Fn(&mut E::Payload, &mut EventControl) -> Result<(), CoreError> + Send + Sync + 'static] (l: F) => reg_sync_mut::<E, F>(l, true));
     ev_sub_method!($k on_mut_async on_mut_async_default [E: EventKey<Mode = MutAsyncMode>, F: Fn(E::Payload, EventControl) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(E::Payload, EventControl), CoreError>> + Send + 'static] (l: F) => reg_async_mut::<E, F, Fut>(l, false));
     ev_sub_method!($k once_mut_async once_mut_async_default [E: EventKey<Mode = MutAsyncMode>, F: Fn(E::Payload, EventControl) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(E::Payload, EventControl), CoreError>> + Send + 'static] (l: F) => reg_async_mut::<E, F, Fut>(l, true));
-    ev_sub_method!($k on_any on_any_default [F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static] (l: F) => reg_wildcard("*", WildcardKey::CatchAll, l, false));
-    ev_sub_method!($k once_any once_any_default [F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static] (l: F) => reg_wildcard("*", WildcardKey::CatchAll, l, true));
+    ev_sub_method!($k on_any on_any_default [F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static] (l: F) => reg_wildcard("**", WildcardKey::CatchAll, l, false));
+    ev_sub_method!($k once_any once_any_default [F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static] (l: F) => reg_wildcard("**", WildcardKey::CatchAll, l, true));
     ev_sub_method!($k on_pattern on_pattern_default [F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static] (pattern: impl AsRef<str>, l: F) => reg_pattern(pattern.as_ref(), l, false));
     ev_sub_method!($k once_pattern once_pattern_default [F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static] (pattern: impl AsRef<str>, l: F) => reg_pattern(pattern.as_ref(), l, true));
-    ev_sub_method!($k on_any_async on_any_async_default [F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static] (l: F) => reg_wildcard_async("*", WildcardKey::CatchAll, l, false));
-    ev_sub_method!($k once_any_async once_any_async_default [F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static] (l: F) => reg_wildcard_async("*", WildcardKey::CatchAll, l, true));
+    ev_sub_method!($k on_any_async on_any_async_default [F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static] (l: F) => reg_wildcard_async("**", WildcardKey::CatchAll, l, false));
+    ev_sub_method!($k once_any_async once_any_async_default [F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static] (l: F) => reg_wildcard_async("**", WildcardKey::CatchAll, l, true));
     ev_sub_method!($k on_pattern_async on_pattern_async_default [F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static] (pattern: impl AsRef<str>, l: F) => reg_pattern_async(pattern.as_ref(), l, false));
     ev_sub_method!($k once_pattern_async once_pattern_async_default [F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static] (pattern: impl AsRef<str>, l: F) => reg_pattern_async(pattern.as_ref(), l, true));
   };
@@ -382,31 +382,98 @@ impl Drop for EventSubscriptions<'_> {
 impl_debug! { EventSubscriptions<'_>: |s, f| f.debug_struct("EventSubscriptions").field("count", &s.handles.len()).finish(); }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
+enum WildcardSeg {
+  Literal(Arc<str>),
+  Single,
+  Multi,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum WildcardKey {
   CatchAll,
-  Prefix(Arc<str>),
+  SingleAny,
+  Delimited { delim: u8, segments: Arc<[WildcardSeg]>, pattern: Arc<str> },
 }
 impl WildcardKey {
   fn pattern(&self) -> String {
     match self {
-      Self::CatchAll => "*".to_owned(),
-      Self::Prefix(p) => format!("{p}*"),
+      Self::CatchAll => "**".to_owned(),
+      Self::SingleAny => "*".to_owned(),
+      Self::Delimited { pattern, .. } => pattern.as_ref().to_owned(),
     }
   }
 }
 
 fn parse_wildcard_pattern(pattern: &str) -> Result<WildcardKey, CoreError> {
-  if pattern == "*" || pattern == "**" {
+  if pattern == "**" {
     return Ok(WildcardKey::CatchAll);
   }
-  if let Some(prefix) = pattern.strip_suffix("**").or_else(|| pattern.strip_suffix('*'))
-    && !prefix.is_empty()
-    && matches!(prefix.as_bytes().last(), Some(b'.' | b'/' | b':'))
-    && !prefix.contains('*')
-  {
-    return Ok(WildcardKey::Prefix(Arc::from(prefix)));
+  if pattern == "*" {
+    return Ok(WildcardKey::SingleAny);
   }
-  Err(CoreError::custom(format!("invalid wildcard pattern \"{pattern}\"")))
+  let invalid = || CoreError::custom(format!("invalid wildcard pattern \"{pattern}\""));
+  if pattern.is_empty() {
+    return Err(invalid());
+  }
+  let mut delim: Option<u8> = None;
+  for &b in pattern.as_bytes() {
+    if matches!(b, b'.' | b'/' | b':') {
+      match delim {
+        None => delim = Some(b),
+        Some(prev) if prev != b => return Err(invalid()),
+        Some(_) => {}
+      }
+    }
+  }
+  let Some(d) = delim else {
+    return Err(invalid());
+  };
+  let ch = d as char;
+  let mut segments = Vec::new();
+  let mut has_wild = false;
+  let mut collapsed = false;
+  for raw in pattern.split(ch) {
+    if raw.is_empty() {
+      return Err(invalid());
+    }
+    if raw == "*" {
+      has_wild = true;
+      segments.push(WildcardSeg::Single);
+    } else if raw == "**" {
+      has_wild = true;
+      if matches!(segments.last(), Some(WildcardSeg::Multi)) {
+        collapsed = true;
+      } else {
+        segments.push(WildcardSeg::Multi);
+      }
+    } else if raw.contains('*') {
+      return Err(invalid());
+    } else {
+      segments.push(WildcardSeg::Literal(Arc::from(raw)));
+    }
+  }
+  if !has_wild {
+    return Err(invalid());
+  }
+  let canonical: Arc<str> = if !collapsed {
+    Arc::from(pattern)
+  } else if segments.len() == 1 && matches!(segments[0], WildcardSeg::Multi) {
+    Arc::from(format!("**{ch}**"))
+  } else {
+    let mut s = String::with_capacity(pattern.len());
+    for (i, seg) in segments.iter().enumerate() {
+      if i > 0 {
+        s.push(ch);
+      }
+      match seg {
+        WildcardSeg::Literal(lit) => s.push_str(lit),
+        WildcardSeg::Single => s.push('*'),
+        WildcardSeg::Multi => s.push_str("**"),
+      }
+    }
+    Arc::from(s)
+  };
+  Ok(WildcardKey::Delimited { delim: d, segments: Arc::from(segments), pattern: canonical })
 }
 
 enum HookSlot {
@@ -1157,7 +1224,260 @@ enum WildMatch<'a> {
   Owned(Vec<Arc<HookEntry>>),
 }
 
-type WildPrefixShard = HashedMap<Arc<[Arc<HookEntry>]>>;
+const TRIE_NONE: u32 = u32::MAX;
+const DELIMS: [u8; 3] = *b"./:";
+
+#[inline]
+const fn delim_idx(delim: u8) -> usize {
+  match delim {
+    b'.' => 0,
+    b'/' => 1,
+    _ => 2,
+  }
+}
+
+#[inline]
+fn split_segment(rest: &str, delim: u8) -> (&str, Option<&str>) {
+  match rest.as_bytes().iter().position(|&b| b == delim) {
+    Some(pos) => (&rest[..pos], Some(&rest[pos + 1..])),
+    None => (rest, None),
+  }
+}
+
+struct SeenLeaves {
+  inline: [u32; 8],
+  len: usize,
+  overflow: Vec<u32>,
+}
+impl SeenLeaves {
+  #[inline]
+  fn new() -> Self {
+    Self { inline: [0; 8], len: 0, overflow: Vec::new() }
+  }
+  #[inline]
+  fn insert(&mut self, node_idx: u32) -> bool {
+    if self.inline[..self.len].contains(&node_idx) {
+      return false;
+    }
+    if self.len < self.inline.len() {
+      self.inline[self.len] = node_idx;
+      self.len += 1;
+      return true;
+    }
+    if self.overflow.contains(&node_idx) {
+      return false;
+    }
+    self.overflow.push(node_idx);
+    true
+  }
+}
+
+#[derive(Clone)]
+struct TrieNode {
+  literals: HashedMap<u32>,
+  single: u32,
+  multi: u32,
+  entries: Option<Arc<[Arc<HookEntry>]>>,
+}
+impl Default for TrieNode {
+  fn default() -> Self {
+    Self { literals: HashedMap::Empty, single: TRIE_NONE, multi: TRIE_NONE, entries: None }
+  }
+}
+impl TrieNode {
+  #[inline]
+  fn is_empty(&self) -> bool {
+    self.entries.is_none() && self.single == TRIE_NONE && self.multi == TRIE_NONE && matches!(self.literals, HashedMap::Empty)
+  }
+}
+
+#[derive(Clone)]
+struct SegmentTrie {
+  nodes: Vec<TrieNode>,
+  free: Vec<u32>,
+  roots: [u32; 3],
+  count: usize,
+}
+impl Default for SegmentTrie {
+  fn default() -> Self {
+    Self { nodes: Vec::new(), free: Vec::new(), roots: [TRIE_NONE; 3], count: 0 }
+  }
+}
+impl SegmentTrie {
+  fn alloc_node(&mut self) -> u32 {
+    if let Some(idx) = self.free.pop() {
+      self.nodes[idx as usize] = TrieNode::default();
+      idx
+    } else {
+      let idx = u32::try_from(self.nodes.len()).unwrap_or(TRIE_NONE);
+      self.nodes.push(TrieNode::default());
+      idx
+    }
+  }
+  fn insert(&mut self, delim: u8, segments: &[WildcardSeg], entries: Arc<[Arc<HookEntry>]>, is_new: bool) {
+    let di = delim_idx(delim);
+    let mut cur = self.roots[di];
+    if cur == TRIE_NONE {
+      cur = self.alloc_node();
+      self.roots[di] = cur;
+    }
+    for seg in segments {
+      cur = match seg {
+        WildcardSeg::Literal(lit) => {
+          let h = hash_str_const(lit);
+          if let Some(&child) = self.nodes[cur as usize].literals.get_hashed(h, lit) {
+            child
+          } else {
+            let child = self.alloc_node();
+            self.nodes[cur as usize].literals.insert_hashed(h, Arc::clone(lit), child);
+            child
+          }
+        }
+        WildcardSeg::Single => {
+          let child = self.nodes[cur as usize].single;
+          if child != TRIE_NONE {
+            child
+          } else {
+            let child = self.alloc_node();
+            self.nodes[cur as usize].single = child;
+            child
+          }
+        }
+        WildcardSeg::Multi => {
+          let child = self.nodes[cur as usize].multi;
+          if child != TRIE_NONE {
+            child
+          } else {
+            let child = self.alloc_node();
+            self.nodes[cur as usize].multi = child;
+            child
+          }
+        }
+      };
+    }
+    self.nodes[cur as usize].entries = Some(entries);
+    if is_new {
+      self.count += 1;
+    }
+  }
+  fn remove(&mut self, delim: u8, segments: &[WildcardSeg]) {
+    let di = delim_idx(delim);
+    let root = self.roots[di];
+    if root == TRIE_NONE {
+      return;
+    }
+    let mut stack = [0u32; 16];
+    let mut overflow = Vec::new();
+    let use_stack = segments.len() < stack.len();
+    let mut cur = root;
+    if use_stack {
+      stack[0] = cur;
+    } else {
+      overflow.reserve(segments.len() + 1);
+      overflow.push(cur);
+    }
+    for (i, seg) in segments.iter().enumerate() {
+      let next = match seg {
+        WildcardSeg::Literal(lit) => self.nodes[cur as usize].literals.get_hashed(hash_str_const(lit), lit).copied(),
+        WildcardSeg::Single => (self.nodes[cur as usize].single != TRIE_NONE).then_some(self.nodes[cur as usize].single),
+        WildcardSeg::Multi => (self.nodes[cur as usize].multi != TRIE_NONE).then_some(self.nodes[cur as usize].multi),
+      };
+      let Some(child) = next else { return };
+      cur = child;
+      if use_stack {
+        stack[i + 1] = cur;
+      } else {
+        overflow.push(cur);
+      }
+    }
+    let path: &[u32] = if use_stack { &stack[..=segments.len()] } else { &overflow };
+    self.nodes[cur as usize].entries = None;
+    for depth in (0..segments.len()).rev() {
+      let child = path[depth + 1];
+      if !self.nodes[child as usize].is_empty() {
+        break;
+      }
+      let parent = path[depth];
+      match &segments[depth] {
+        WildcardSeg::Literal(lit) => self.nodes[parent as usize].literals.remove_hashed(hash_str_const(lit), lit),
+        WildcardSeg::Single => self.nodes[parent as usize].single = TRIE_NONE,
+        WildcardSeg::Multi => self.nodes[parent as usize].multi = TRIE_NONE,
+      }
+      self.free.push(child);
+    }
+    if self.nodes[root as usize].is_empty() {
+      self.roots[di] = TRIE_NONE;
+      self.free.push(root);
+    }
+    self.count = self.count.saturating_sub(1);
+    if self.count == 0 {
+      self.nodes.clear();
+      self.free.clear();
+      self.roots = [TRIE_NONE; 3];
+    }
+  }
+  fn visit_node<'a>(nodes: &'a [TrieNode], node_idx: u32, rest: Option<&str>, delim: u8, seen: &mut SeenLeaves, f: &mut impl FnMut(&'a [Arc<HookEntry>]) -> bool) -> bool {
+    let node = &nodes[node_idx as usize];
+    let Some(rem) = rest else {
+      if let Some(es) = node.entries.as_deref()
+        && !es.is_empty()
+        && seen.insert(node_idx)
+        && f(es)
+      {
+        return true;
+      }
+      if node.multi != TRIE_NONE {
+        return Self::visit_node(nodes, node.multi, None, delim, seen, f);
+      }
+      return false;
+    };
+    let (seg, next_rest) = split_segment(rem, delim);
+    if !seg.is_empty()
+      && let Some(&child) = node.literals.get_hashed(hash_str_const(seg), seg)
+      && Self::visit_node(nodes, child, next_rest, delim, seen, f)
+    {
+      return true;
+    }
+    if !seg.is_empty() && node.single != TRIE_NONE && Self::visit_node(nodes, node.single, next_rest, delim, seen, f) {
+      return true;
+    }
+    if node.multi != TRIE_NONE {
+      let mn = &nodes[node.multi as usize];
+      if matches!(mn.literals, HashedMap::Empty) && mn.single == TRIE_NONE && mn.multi == TRIE_NONE {
+        if let Some(es) = mn.entries.as_deref()
+          && !es.is_empty()
+          && seen.insert(node.multi)
+          && f(es)
+        {
+          return true;
+        }
+      } else {
+        let mut cur = Some(rem);
+        loop {
+          if Self::visit_node(nodes, node.multi, cur, delim, seen, f) {
+            return true;
+          }
+          match cur {
+            Some(s) => cur = split_segment(s, delim).1,
+            None => break,
+          }
+        }
+      }
+    }
+    false
+  }
+  #[inline]
+  fn visit<'a>(&'a self, di: usize, delim: u8, name: &str, f: &mut impl FnMut(&'a [Arc<HookEntry>]) -> bool) -> bool {
+    let root = self.roots[di];
+    if root == TRIE_NONE {
+      return false;
+    }
+    let mut seen = SeenLeaves::new();
+    Self::visit_node(&self.nodes, root, Some(name), delim, &mut seen, f)
+  }
+}
+
+type WildPatternShard = HashedMap<Arc<[Arc<HookEntry>]>>;
 
 #[inline]
 const fn wild_prefix_shard(h: u64) -> usize {
@@ -1167,65 +1487,97 @@ const fn wild_prefix_shard(h: u64) -> usize {
 #[derive(Clone)]
 struct WildcardIndex {
   catch_all: Arc<[Arc<HookEntry>]>,
-  prefix_shards: [Arc<WildPrefixShard>; WILD_PREFIX_SHARDS],
-  prefix_count: usize,
-  min_prefix_len: usize,
-  max_prefix_len: usize,
+  single_any: Arc<[Arc<HookEntry>]>,
+  literal_tries: [Arc<SegmentTrie>; WILD_PREFIX_SHARDS],
+  wild_trie: Arc<SegmentTrie>,
+  by_pattern: [Arc<WildPatternShard>; WILD_PREFIX_SHARDS],
+  pattern_count: usize,
 }
 impl Default for WildcardIndex {
   fn default() -> Self {
-    let empty = Arc::new(HashedMap::Empty);
-    Self { catch_all: Arc::from([]), prefix_shards: std::array::from_fn(|_| Arc::clone(&empty)), prefix_count: 0, min_prefix_len: usize::MAX, max_prefix_len: 0 }
+    let empty_pat = Arc::new(HashedMap::Empty);
+    let empty_trie = Arc::new(SegmentTrie::default());
+    Self {
+      catch_all: Arc::from([]),
+      single_any: Arc::from([]),
+      literal_tries: std::array::from_fn(|_| Arc::clone(&empty_trie)),
+      wild_trie: empty_trie,
+      by_pattern: std::array::from_fn(|_| Arc::clone(&empty_pat)),
+      pattern_count: 0,
+    }
   }
 }
 impl WildcardIndex {
   #[inline]
-  fn get_prefix(&self, prefix: &str) -> Option<&Arc<[Arc<HookEntry>]>> {
-    let h = hash_str_const(prefix);
-    self.prefix_shards[wild_prefix_shard(h)].get_hashed(h, prefix)
+  fn get_pattern(&self, pattern: &str) -> Option<&Arc<[Arc<HookEntry>]>> {
+    let h = hash_str_const(pattern);
+    self.by_pattern[wild_prefix_shard(h)].get_hashed(h, pattern)
   }
   #[inline]
   fn bucket(&self, wk: &WildcardKey) -> &[Arc<HookEntry>] {
     match wk {
       WildcardKey::CatchAll => &self.catch_all,
-      WildcardKey::Prefix(p) => self.get_prefix(p).map_or(&[], |s| s),
+      WildcardKey::SingleAny => &self.single_any,
+      WildcardKey::Delimited { pattern, .. } => self.get_pattern(pattern).map_or(&[], |s| s),
     }
   }
-  fn visit_matching(&self, name: &str, mut f: impl FnMut(&[Arc<HookEntry>]) -> bool) {
+  fn trie_for_mut(&mut self, segments: &[WildcardSeg]) -> &mut SegmentTrie {
+    match segments.first() {
+      Some(WildcardSeg::Literal(lit)) => Arc::make_mut(&mut self.literal_tries[wild_prefix_shard(hash_str_const(lit))]),
+      _ => Arc::make_mut(&mut self.wild_trie),
+    }
+  }
+  fn visit_matching<'a>(&'a self, name: &str, mut f: impl FnMut(&'a [Arc<HookEntry>]) -> bool) {
     if !self.catch_all.is_empty() && f(&self.catch_all) {
       return;
     }
-    if self.prefix_count > 0 && name.len() >= self.min_prefix_len {
-      let limit = name.len().min(self.max_prefix_len);
-      for (i, &b) in name.as_bytes()[..limit].iter().enumerate() {
-        if matches!(b, b'.' | b'/' | b':')
-          && let Some(es) = self.get_prefix(&name[..=i])
-          && f(es)
-        {
+    if self.single_any.is_empty() && self.pattern_count == 0 {
+      return;
+    }
+    let mut delim_mask = 0u8;
+    for &b in name.as_bytes() {
+      match b {
+        b'.' => delim_mask |= 1,
+        b'/' => delim_mask |= 2,
+        b':' => delim_mask |= 4,
+        _ => {}
+      }
+    }
+    if delim_mask == 0 && !name.is_empty() && !self.single_any.is_empty() && f(&self.single_any) {
+      return;
+    }
+    if self.pattern_count == 0 || name.is_empty() {
+      return;
+    }
+    for (di, &delim) in DELIMS.iter().enumerate() {
+      if delim_mask != 0 && (delim_mask & (1 << di)) == 0 {
+        continue;
+      }
+      let (seg0, _) = split_segment(name, delim);
+      if !seg0.is_empty() {
+        let sidx = wild_prefix_shard(hash_str_const(seg0));
+        if self.literal_tries[sidx].visit(di, delim, name, &mut f) {
           return;
         }
+      }
+      if self.wild_trie.visit(di, delim, name, &mut f) {
+        return;
       }
     }
   }
   fn matching_entries<'a>(&'a self, name: &str) -> WildMatch<'a> {
-    let mut first: Option<&'a [Arc<HookEntry>]> = (!self.catch_all.is_empty()).then_some(&self.catch_all);
+    let mut first: Option<&'a [Arc<HookEntry>]> = None;
     let mut owned: Option<Vec<Arc<HookEntry>>> = None;
-    if self.prefix_count > 0 && name.len() >= self.min_prefix_len {
-      let limit = name.len().min(self.max_prefix_len);
-      for (i, &b) in name.as_bytes()[..limit].iter().enumerate() {
-        if matches!(b, b'.' | b'/' | b':')
-          && let Some(es) = self.get_prefix(&name[..=i])
-        {
-          if let Some(prev) = owned.as_ref() {
-            owned = Some(merge_by_priority(prev, es));
-          } else if let Some(prev) = first {
-            owned = Some(merge_by_priority(prev, es));
-          } else {
-            first = Some(es);
-          }
-        }
+    self.visit_matching(name, |es| {
+      if let Some(prev) = owned.as_ref() {
+        owned = Some(merge_by_priority(prev, es));
+      } else if let Some(prev) = first {
+        owned = Some(merge_by_priority(prev, es));
+      } else {
+        first = Some(es);
       }
-    }
+      false
+    });
     if let Some(v) = owned {
       WildMatch::Owned(v)
     } else if let Some(s) = first {
@@ -1273,8 +1625,8 @@ impl WildcardIndex {
       WildMatch::Owned(v) => v,
     }
   }
-  fn for_each_prefix(&self, mut f: impl FnMut(&Arc<str>, &Arc<[Arc<HookEntry>]>)) {
-    for shard in &self.prefix_shards {
+  fn for_each_pattern(&self, mut f: impl FnMut(&Arc<str>, &Arc<[Arc<HookEntry>]>)) {
+    for shard in &self.by_pattern {
       shard.for_each(&mut f);
     }
   }
@@ -1313,51 +1665,39 @@ impl WildcardRegistry {
   fn apply_dirty(st: &mut DirtyBuckets<WildcardKey, FastBuildHasher>, cur: &WildcardIndex) -> WildcardIndex {
     let dirty = std::mem::take(&mut st.dirty_keys);
     let mut next = cur.clone();
-    let mut need_bounds = false;
     for wk in dirty {
       match &wk {
         WildcardKey::CatchAll => {
           next.catch_all = st.buckets.get(&wk).filter(|b| !b.is_empty()).map_or_else(|| Arc::from([]), |b| b.flatten().into());
         }
-        WildcardKey::Prefix(p) => {
-          let h = hash_str_const(p);
+        WildcardKey::SingleAny => {
+          next.single_any = st.buckets.get(&wk).filter(|b| !b.is_empty()).map_or_else(|| Arc::from([]), |b| b.flatten().into());
+        }
+        WildcardKey::Delimited { delim, segments, pattern } => {
+          let h = hash_str_const(pattern);
           let sidx = wild_prefix_shard(h);
-          let existed = next.prefix_shards[sidx].get_hashed(h, p).is_some();
-          let mut shard_map = (*next.prefix_shards[sidx]).clone();
+          let existed = next.by_pattern[sidx].get_hashed(h, pattern).is_some();
+          let mut shard_map = (*next.by_pattern[sidx]).clone();
           match st.buckets.get(&wk) {
             Some(by_prio) if !by_prio.is_empty() => {
-              shard_map.insert_hashed(h, Arc::clone(p), by_prio.flatten().into());
+              let entries: Arc<[Arc<HookEntry>]> = by_prio.flatten().into();
+              shard_map.insert_hashed(h, Arc::clone(pattern), Arc::clone(&entries));
+              next.trie_for_mut(segments).insert(*delim, segments, entries, !existed);
               if !existed {
-                next.prefix_count += 1;
-                next.min_prefix_len = next.min_prefix_len.min(p.len());
-                next.max_prefix_len = next.max_prefix_len.max(p.len());
+                next.pattern_count += 1;
               }
             }
             _ => {
               if existed {
-                shard_map.remove_hashed(h, p);
-                next.prefix_count = next.prefix_count.saturating_sub(1);
-                if p.len() == next.min_prefix_len || p.len() == next.max_prefix_len {
-                  need_bounds = true;
-                }
+                shard_map.remove_hashed(h, pattern);
+                next.trie_for_mut(segments).remove(*delim, segments);
+                next.pattern_count = next.pattern_count.saturating_sub(1);
               }
             }
           }
-          next.prefix_shards[sidx] = Arc::new(shard_map);
+          next.by_pattern[sidx] = Arc::new(shard_map);
         }
       }
-    }
-    if next.prefix_count == 0 {
-      (next.min_prefix_len, next.max_prefix_len) = (usize::MAX, 0);
-    } else if need_bounds {
-      let (mut mn, mut mx) = (usize::MAX, 0usize);
-      for wk in st.buckets.keys() {
-        if let WildcardKey::Prefix(p) = wk {
-          mn = mn.min(p.len());
-          mx = mx.max(p.len());
-        }
-      }
-      (next.min_prefix_len, next.max_prefix_len) = (mn, mx);
     }
     next
   }
@@ -1377,7 +1717,7 @@ impl WildcardRegistry {
     self.bump_epochs(is_sync);
   }
   fn remove(&self, wk: &WildcardKey, priority: i32, ekey: Option<Key>, entry: &HookEntry) -> bool {
-    self.store.remove(wk, priority, ekey, entry, true, |idx| idx.catch_all.is_empty() && idx.prefix_count == 0, Self::apply_dirty) && {
+    self.store.remove(wk, priority, ekey, entry, true, |idx| idx.catch_all.is_empty() && idx.single_any.is_empty() && idx.pattern_count == 0, Self::apply_dirty) && {
       self.bump_epochs(entry.is_sync_wildcard());
       true
     }
@@ -1664,11 +2004,14 @@ impl EventBus {
     if self.wildcards.count() > 0 {
       let idx = self.wildcards.load_index();
       if idx.catch_all.iter().any(|h| h.is_alive()) {
+        names.push("**".to_owned());
+      }
+      if idx.single_any.iter().any(|h| h.is_alive()) {
         names.push("*".to_owned());
       }
-      idx.for_each_prefix(|prefix, entries| {
+      idx.for_each_pattern(|pattern, entries| {
         if entries.iter().any(|h| h.is_alive()) {
-          names.push(format!("{prefix}*"));
+          names.push(pattern.as_ref().to_owned());
         }
       });
     }
@@ -2600,7 +2943,9 @@ impl Context {
     self.register::<E>(HookHandler::Async { emit: erased_async_dispatch::<E>, typed: Arc::new(typed), pack: pack_fast_async::<E::Payload>, bail }, o, once)
   }
   fn reg_pattern<F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static>(&self, pat: &str, l: F, once: bool, o: EventOptions) -> Result<Disposable, CoreError> {
-    self.reg_wildcard(pat, parse_wildcard_pattern(pat)?, l, once, o)
+    let wk = parse_wildcard_pattern(pat)?;
+    let label = wk.pattern();
+    self.reg_wildcard(&label, wk, l, once, o)
   }
   fn reg_wildcard<F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static>(
     &self, pattern: &str, wk: WildcardKey, l: F, once: bool, o: EventOptions,
@@ -2611,7 +2956,9 @@ impl Context {
   fn reg_pattern_async<F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static>(
     &self, pat: &str, l: F, once: bool, o: EventOptions,
   ) -> Result<Disposable, CoreError> {
-    self.reg_wildcard_async(pat, parse_wildcard_pattern(pat)?, l, once, o)
+    let wk = parse_wildcard_pattern(pat)?;
+    let label = wk.pattern();
+    self.reg_wildcard_async(&label, wk, l, once, o)
   }
   fn reg_wildcard_async<F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static>(
     &self, pattern: &str, wk: WildcardKey, l: F, once: bool, o: EventOptions,
