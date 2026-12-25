@@ -1,8 +1,13 @@
 use super::{
-  CopyOptions, DirEntry, FileTimes, FsError, FsPolicy, FsResult, ReadOptions, RealpathResult, ResolveAndStatResult, StatOptions, Stats, WatchDisposer, Watcher, WriteOptions, WriteResult,
+  CopyOptions, DirEntry, EntryType, FileTimes, FsError, FsPolicy, FsResult, GlobMatcher, ReadOptions, RealpathResult, ResolveAndStatResult, StatOptions, Stats, WalkEntry, WalkOptions, WatchDisposer,
+  Watcher, WriteOptions, WriteResult,
   path::{append_encoded_segments, is_trailing_dir, split_parent_leaf},
 };
-use futures_util::{Stream, StreamExt, future::join_all, stream};
+use futures_util::{
+  Stream, StreamExt,
+  future::join_all,
+  stream::{self, BoxStream},
+};
 use serde::{Deserialize, Serialize};
 use std::{
   future::Future,
@@ -63,6 +68,16 @@ pub async fn collect_stream(mut s: ByteStream) -> FsResult<Vec<u8>> {
 pub struct ReadResult {
   pub stream: ByteStream,
   pub version: Option<String>,
+}
+pub enum OpenedBody {
+  None,
+  Inline(Vec<u8>),
+  Stream(ByteStream),
+}
+pub struct ResolveAndOpenResult {
+  pub url: Url,
+  pub stats: Stats,
+  pub body: OpenedBody,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -168,6 +183,17 @@ pub trait FsProvider: Send + Sync {
     let fut = self.read(url, ReadOptions::default(), ctx);
     Box::pin(async move { collect_stream(fut.await?.stream).await })
   }
+  fn readdir_all(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<Vec<DirEntry>>> {
+    let fut = self.readdir(url, ctx);
+    Box::pin(async move {
+      let mut st = fut.await?;
+      let mut out = Vec::with_capacity(st.size_hint().0);
+      while let Some(item) = st.next().await {
+        out.push(item?);
+      }
+      Ok(out)
+    })
+  }
   fn resolve_and_stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
     let ctx = ctx.clone();
     Box::pin(async move {
@@ -183,6 +209,33 @@ pub trait FsProvider: Send + Sync {
   fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {
     let (urls, ctx) = (urls.to_vec(), ctx.clone());
     Box::pin(async move { join_all(urls.into_iter().map(|u| self.resolve_and_stat(u, opts.follow, &ctx))).await })
+  }
+  fn resolve_and_open_batch(&self, urls: &[Url], opts: StatOptions, inline_limit: usize, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndOpenResult>>> {
+    let (urls, ctx) = (urls.to_vec(), ctx.clone());
+    Box::pin(async move {
+      let stats_res = self.resolve_and_stat_batch(&urls, opts, &ctx).await;
+      if inline_limit == 0 || !self.supported_ops().read {
+        return stats_res.into_iter().map(|r| r.map(|rs| ResolveAndOpenResult { url: rs.url, stats: rs.stats, body: OpenedBody::None })).collect();
+      }
+      join_all(stats_res.into_iter().map(|r| {
+        let ctx = ctx.clone();
+        async move {
+          let rs = r?;
+          if rs.stats.entry_type != EntryType::File {
+            return Ok(ResolveAndOpenResult { url: rs.url, stats: rs.stats, body: OpenedBody::None });
+          }
+          let rd = self.read(rs.url.clone(), ReadOptions::default(), &ctx).await?;
+          let body = if rs.stats.size <= inline_limit as u64 { OpenedBody::Inline(collect_stream(rd.stream).await?) } else { OpenedBody::Stream(rd.stream) };
+          Ok(ResolveAndOpenResult { url: rs.url, stats: rs.stats, body })
+        }
+      }))
+      .await
+    })
+  }
+  fn walk(
+    &self, _root: Url, _opts: WalkOptions, _exclude: Option<GlobMatcher>, _matcher: Option<GlobMatcher>, _policy: Option<Arc<FsPolicy>>, _ctx: &OpContext,
+  ) -> Option<BoxStream<'static, FsResult<WalkEntry>>> {
+    None
   }
   fn watch(&self, w: Arc<Watcher>) -> FsResult<WatchDisposer> {
     Err(FsError::not_supported(Some(w.url().clone()), "provider does not support watch()"))

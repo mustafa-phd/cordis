@@ -35,7 +35,7 @@ use url::Url;
 
 use super::proxy_wire::{HttpProxyConnector, ProxyBase, ProxyConnectConnector, TlsArg, conn_err};
 use super::{FetchFuture, FetchInit, HttpTransport};
-use crate::body::{HttpResponse, RequestBody, bytes_to_native, native_to_bytes};
+use crate::body::{HttpResponse, HttpVersion, RequestBody, bytes_to_native, native_to_bytes};
 use crate::error::HttpError;
 use crate::headers::HttpHeaders;
 use crate::security::{DEFAULT_DNS_CACHE_TTL_MS, DnsCacheConfig, HttpTlsConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_blocked_ip};
@@ -48,6 +48,16 @@ const INLINE_BODY_LIMIT: usize = 64 * 1024;
 const AUTHORITY_TARGET_CAP: usize = 4096;
 
 crate::fwd_methods! {
+  fn map_http_version(v: ntex::http::Version) -> Option<HttpVersion> {
+    match v {
+      ntex::http::Version::HTTP_09 => Some(HttpVersion::Http09),
+      ntex::http::Version::HTTP_10 => Some(HttpVersion::Http10),
+      ntex::http::Version::HTTP_11 => Some(HttpVersion::Http11),
+      ntex::http::Version::HTTP_2 => Some(HttpVersion::Http2),
+      ntex::http::Version::HTTP_3 => Some(HttpVersion::Http3),
+      _ => None,
+    }
+  }
   fn net_err(m: &str, u: &str, r: impl Into<String>) -> HttpError { HttpError::network(m, u, r, None) }
   fn join_handles(hs: Vec<JoinHandle<()>>) { for h in hs { let _ = h.join(); } }
   fn hash_ascii_lower(s: &str, h: &mut impl Hasher) {
@@ -772,12 +782,26 @@ fn run_worker(mut rx: mpsc::UnboundedReceiver<WorkerCmd>, max_pool: usize, dns: 
   });
 }
 
+const INVALID_HOST_BYTE: [bool; 256] = {
+  let mut t = [false; 256];
+  let mut i = 0usize;
+  while i <= 0x20 {
+    t[i] = true;
+    i += 1;
+  }
+  t[b'/' as usize] = true;
+  t[b'?' as usize] = true;
+  t[b'#' as usize] = true;
+  t[b'@' as usize] = true;
+  t
+};
+
 fn validate_request_headers(headers: &HttpHeaders) -> Result<(), HttpError> {
   if headers.is_empty() {
     return Ok(());
   }
   let map = headers.as_ntex();
-  if map.get_all(&HOST).any(|v| v.is_empty() || v.as_bytes().iter().any(|&b| b <= 0x20 || b"/?#@".contains(&b))) {
+  if map.get_all(&HOST).any(|v| v.is_empty() || v.as_bytes().iter().any(|&b| INVALID_HOST_BYTE[b as usize])) {
     return Err(HttpError::config_error("invalid HTTP header 'host'"));
   }
   let (mut te_count, mut cl_count) = (0usize, 0usize);
@@ -1014,9 +1038,11 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       }
     };
     let mut last_res = None;
+    let mut winning_addr = None;
     for idx in 0..addr_count {
       let attempt_to = remaining_to()?;
       let addr = resolved_pinned.as_ref().map(|v| v[idx]);
+      winning_addr = addr;
       let isolation = if no_ka {
         PoolTargetIsolation::Shared
       } else {
@@ -1044,17 +1070,24 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
     if resp.headers().get_all(&TRANSFER_ENCODING).any(|v| !v.to_str().is_ok_and(|s| s.trim().eq_ignore_ascii_case("chunked"))) {
       return Err(net_err(&init.method, &url_str, "unsupported Transfer-Encoding header"));
     }
+    let http_version = map_http_version(resp.version());
+    let remote_addr =
+      winning_addr.or(resolved_proxy_addr).or_else(|| init.proxy.as_ref().and_then(|p| p.host.parse::<std::net::IpAddr>().ok().map(|ip| SocketAddr::new(ip, p.port)))).or_else(|| match url.host() {
+        Some(url::Host::Ipv4(ip)) => Some(SocketAddr::new(std::net::IpAddr::V4(ip), target_port)),
+        Some(url::Host::Ipv6(ip)) => Some(SocketAddr::new(std::net::IpAddr::V6(ip), target_port)),
+        _ => None,
+      });
     let (status, status_text) = (resp.status().as_u16(), resp.status().canonical_reason().unwrap_or("").to_owned());
     let resp_headers = HttpHeaders::from_ntex_owned(std::mem::take(resp.headers_mut()));
     let is_upgrade = status == 101 || resp_headers.as_ntex().get_all(&CONNECTION).any(|v| v.to_str().is_ok_and(|s| s.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))));
     let decl_len = resp_headers.get_ntex_first(&CONTENT_LENGTH).and_then(|v| v.trim().parse::<u64>().ok());
     let is_empty = method == Method::HEAD || matches!(status, 204 | 304) || (decl_len == Some(0) && !resp_headers.contains_ntex(&TRANSFER_ENCODING));
-    Ok((resp, status, status_text, resp_headers, decl_len, is_empty, is_upgrade))
+    Ok((resp, status, status_text, resp_headers, decl_len, is_empty, is_upgrade, http_version, remote_addr))
   };
   let Some(head_res) = select_until(head_fut, reply.closed()).await else {
     return;
   };
-  let (mut resp, status, status_text, resp_headers, decl_len, is_empty, is_upgrade) = match head_res {
+  let (mut resp, status, status_text, resp_headers, decl_len, is_empty, is_upgrade, http_version, remote_addr) = match head_res {
     Ok(v) => v,
     Err(e) => {
       let _ = reply.send(Err(e));
@@ -1063,6 +1096,12 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
   };
   let finish_resp = |out: HttpResponse, u: String| {
     let mut out = out.with_url(u).with_headers(resp_headers);
+    if let Some(v) = http_version {
+      out = out.with_version(v);
+    }
+    if let Some(addr) = remote_addr {
+      out = out.with_remote_addr(addr);
+    }
     out.body.set_declared_content_length(decl_len);
     out
   };

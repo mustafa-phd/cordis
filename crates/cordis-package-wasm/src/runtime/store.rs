@@ -6,7 +6,7 @@ use super::rpc::{PluginResourceRegistry, UNCACHED_SERVICE_EPOCH, WasmRpcCallerCo
 use super::wasi_cloud;
 #[cfg(feature = "wasi-http")]
 use super::wasi_http;
-use super::wire::{SharedWasmEvent, Wire};
+use super::wire::Wire;
 use crate::abi::{WasmLogLevel, WasmLogSink};
 use crate::error::WasmHostError;
 use crate::limits::WasmResourceLimits;
@@ -16,12 +16,11 @@ use cordis_core::{Context, Inject};
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 use tokio::io::AsyncWrite;
-use tokio::sync::mpsc;
 use wasmtime::component::{Linker, WasmList, WasmStr};
 use wasmtime::{ResourceLimiter, StoreContextMut, StoreLimits, Trap};
 use wasmtime_wasi::FsPerms;
@@ -228,7 +227,6 @@ pub struct WasmStoreState {
   pub(super) wire: Option<Arc<Wire>>,
   pub(super) inject: Inject,
   pub(super) caller_context: Arc<WasmRpcCallerContext>,
-  pub(super) event_tx: mpsc::Sender<SharedWasmEvent>,
   pub(super) event_delivery: Arc<super::engine::LazyEventDelivery>,
   pub(super) observer: Option<WasmPluginObserver>,
   pub(super) slot_id: u64,
@@ -238,6 +236,10 @@ pub struct WasmStoreState {
   pub(super) service_cache_epoch: (u64, u64),
   pub(super) host_calls_used: u32,
   pub(super) invocation_fuel_budget: Option<u64>,
+  pub(super) tick_epoch: Arc<AtomicU64>,
+  pub(super) deadline_tick: u64,
+  pub(super) aborted: Option<Arc<AtomicBool>>,
+  pub(super) ignore_abort: bool,
 }
 
 impl wasmtime_wasi::WasiView for WasmStoreState {
@@ -260,8 +262,8 @@ impl WasmStoreState {
   #[allow(clippy::too_many_arguments)]
   pub(super) fn new_with_capabilities(
     plugin_name: Arc<str>, ctx: Context, root_ctx: Context, wire: Option<Arc<Wire>>, inject: Inject, limits: Arc<WasmResourceLimits>, wp: &WasmWasiPolicy, fs_root: Option<Arc<str>>,
-    cap: &WasmCapabilitySet, capability_source: CapabilitySource, event_tx: mpsc::Sender<SharedWasmEvent>, event_delivery: Arc<super::engine::LazyEventDelivery>, observer: Option<WasmPluginObserver>,
-    handle_slot: Option<WasmPluginHandleSlot>, resources: Arc<PluginResourceRegistry>, log_sink: Option<WasmLogSink>, trusted: bool,
+    cap: Arc<WasmCapabilitySet>, capability_source: CapabilitySource, event_delivery: Arc<super::engine::LazyEventDelivery>, observer: Option<WasmPluginObserver>,
+    handle_slot: Option<WasmPluginHandleSlot>, resources: Arc<PluginResourceRegistry>, log_sink: Option<WasmLogSink>, trusted: bool, tick_epoch: Arc<AtomicU64>, aborted: Option<Arc<AtomicBool>>,
     #[cfg(feature = "wasi-http")] wasi_http: wasi_http::WasiHttpHostState, #[cfg(feature = "wasi-cloud")] kv_store: Option<crate::stores::KvStore>,
     #[cfg(feature = "wasi-cloud")] variables_store: Option<crate::stores::VariablesStore>,
   ) -> Result<Self, WasmHostError> {
@@ -327,11 +329,10 @@ impl WasmStoreState {
       plugin_handle: handle_slot,
       capability_source,
       fs_root,
-      capabilities: Some(cap.clone()),
+      capabilities: Some(cap),
       limits,
       trusted,
-      active_event_hops: Arc::new(AtomicU8::new(0)),
-      is_reapply: Arc::new(AtomicBool::new(false)),
+      call_flags: Arc::new(AtomicU16::new(0)),
     });
     let service_cache_epoch = (resources.service_epoch(), wire.as_ref().map_or(0, |w| w.service_epoch()));
     Ok(Self {
@@ -362,7 +363,6 @@ impl WasmStoreState {
       wire,
       inject,
       caller_context,
-      event_tx,
       event_delivery,
       observer,
       slot_id,
@@ -372,6 +372,10 @@ impl WasmStoreState {
       resources,
       host_calls_used: 0,
       invocation_fuel_budget,
+      tick_epoch,
+      deadline_tick: u64::MAX,
+      aborted,
+      ignore_abort: false,
     })
   }
 
@@ -393,8 +397,11 @@ impl WasmStoreState {
   }
 
   #[cfg(feature = "wasi-http")]
+  #[inline]
   pub(super) fn reset_wasi_http_state(&mut self) {
-    self.wasi_http_tasks.reset(&mut self.wasi_table);
+    if self.wasi_http_tasks.is_active() {
+      self.wasi_http_tasks.reset(&mut self.wasi_table);
+    }
   }
 
   #[cfg(feature = "wasi-cloud")]
@@ -480,7 +487,7 @@ impl WasmStoreState {
       return Err(self.caller_context.deny("service", service, "inject"));
     }
     if self.caller_context.capability_source() == CapabilitySource::Manifest {
-      self.caller_context.check_set("service", service, "inject", WasmCapabilitySet::allowed_inject)?;
+      self.caller_context.check_set("service", service, "inject", |c| &c.allowed_inject)?;
     }
     Ok(())
   }
@@ -514,6 +521,7 @@ impl WasmStoreState {
   }
 
   pub(super) fn resolve_rpc_service(&mut self, service: &str) -> Result<Arc<WasmRpcService>, String> {
+    self.resources.ensure_service_listener(&self.ctx);
     let cacheable = self.sync_service_cache_epoch();
     if cacheable {
       if let Some((k, svc)) = &self.last_service
@@ -559,8 +567,8 @@ impl WasmStoreState {
   }
 
   pub(super) fn host_subscribe_validated(&mut self, topic: String) -> Result<(), String> {
-    self.event_delivery.ensure_started();
-    self.resources.subscribe(self.slot_id, &self.root_ctx, topic, self.event_tx.clone(), self.observer.clone())
+    let event_tx = self.event_delivery.ensure_started()?;
+    self.resources.subscribe(self.slot_id, &self.root_ctx, topic, event_tx, self.observer.clone())
   }
 
   pub(super) fn validate_host_emit(&self, topic: &str, payload_len: usize) -> Result<u8, String> {

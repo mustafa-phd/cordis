@@ -5,7 +5,7 @@ use crate::extract::Handler;
 use crate::protocol::*;
 use crate::request::{AppStateMap, Request, RoutePath};
 use crate::response::{HttpResponseData, Response};
-use crate::router::{PrefixIndex, RouteTable, prefix_from_path};
+use crate::router::{CompiledRouteTable, PrefixIndex, RouteTable, prefix_from_path};
 #[cfg(feature = "tls")]
 use crate::tls::build_ntex_tls_server_config;
 use crate::wasm::*;
@@ -92,7 +92,7 @@ impl GlobalHooks {
 
 #[derive(Clone, Default)]
 struct DispatchSnapshot {
-  routes: Arc<RouteTable<Arc<RouteEntry>>>,
+  routes: Arc<CompiledRouteTable<Arc<RouteEntry>>>,
   global_hooks: Arc<GlobalHookSnapshot>,
   app_state: Arc<AppStateMap>,
   fallbacks: Arc<FallbackTable>,
@@ -118,6 +118,8 @@ struct ServerState {
   state_id: u64,
   ctx: Context,
   config: ServerConfig,
+  #[cfg(feature = "compression")]
+  request_decompression: Arc<RequestDecompressionConfig>,
   request_id_header: Option<::ntex::http::header::HeaderName>,
   security_headers: Vec<(::ntex::http::header::HeaderName, ::ntex::http::header::HeaderValue)>,
   bound_port: u16,
@@ -143,7 +145,7 @@ impl ServerState {
   fn flush_dirty_locked(m: &mut DispatchMutable, next: &mut DispatchSnapshot) -> bool {
     let mut changed = false;
     if m.routes_dirty {
-      next.routes = Arc::new(m.routes.clone());
+      next.routes = Arc::new(m.routes.compile_snapshot());
       m.routes_dirty = false;
       changed = true;
     }
@@ -362,10 +364,14 @@ impl Server {
         }
       }
     }
+    #[cfg(feature = "compression")]
+    let request_decompression = Arc::new(config.request_decompression.clone());
     let state = Arc::new(ServerState {
       state_id: NEXT_SERVER_STATE_ID.fetch_add(1, Ordering::Relaxed),
       ctx: ctx.clone(),
       config,
+      #[cfg(feature = "compression")]
+      request_decompression,
       request_id_header,
       security_headers,
       bound_port,

@@ -44,7 +44,9 @@ macro_rules! str_enum {
     $(#[$a])* pub enum $n { $($(#[$va])* $v),* }
     impl $n {
       pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() { $($s $(| $al)* => Ok(Self::$v),)* o => Err(format!("{} \"{o}\"", $em)) }
+        let t = raw.trim();
+        $(if t.eq_ignore_ascii_case($s) $(|| t.eq_ignore_ascii_case($al))* { return Ok(Self::$v); })*
+        Err(format!("{} \"{}\"", $em, t.to_ascii_lowercase()))
       }
       pub const fn as_str(self) -> &'static str { match self { $(Self::$v => $s),* } }
     }

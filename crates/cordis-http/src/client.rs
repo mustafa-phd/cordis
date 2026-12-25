@@ -1,23 +1,111 @@
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use cordis_core::{AbortSignal, AsyncCascadeMode, Context, CoreError, EffectOutput, EventKey};
 use serde::Serialize;
 use url::Url;
 
 use crate::body::{HttpRequestMeta, HttpResponse, RequestBody, maybe_decompress_response};
 use crate::error::{ConfigValidationError, HttpError, HttpErrorCode};
-use crate::headers::{HeaderPatch, HeaderPatchOp, HttpHeaders, is_valid_http_field_value, is_valid_http_token};
-use crate::proxy::{CompiledProxy, ProxyConfig};
+use crate::headers::{HeaderPatch, HttpHeaders, is_valid_http_field_value};
+use crate::proxy::{CompiledProxy, ProxyConfig, encode_basic_auth};
 use crate::retry::{ResolvedRetryPolicy, RetryBudget, RetryBudgetConfig, RetryConfig, compute_backoff_delay, parse_retry_after, resolve_retry_policy};
 use crate::security::{HttpTlsConfig, SSRF_BLOCKED_PREFIX};
 use crate::settings::{AUTO_ACCEPT_ENCODING, DEFAULT_MAX_REDIRECTS, HttpConfig, RedirectHook, RedirectHop, RedirectMode, RequestConfig, validate_http_config_non_tls, validate_tls};
 use crate::transport::{FetchInit, HttpTransport, default_transport};
 use crate::url::{check_redirect_scheme, normalize_method, resolve_url_with_base, sanitize_parsed_url, sanitize_parsed_url_owned, sanitize_url};
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn set_auto_accept_encoding(headers: &mut HttpHeaders) {
+  headers.set_ntex_header(ntex::http::header::ACCEPT_ENCODING, ntex::http::header::HeaderValue::from_static(AUTO_ACCEPT_ENCODING));
+}
+#[cfg(target_arch = "wasm32")]
+#[inline]
+fn set_auto_accept_encoding(headers: &mut HttpHeaders) {
+  headers.set_str("accept-encoding", AUTO_ACCEPT_ENCODING);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn has_ae_or_range(headers: &HttpHeaders) -> bool {
+  headers.contains_ntex(&ntex::http::header::ACCEPT_ENCODING) || headers.contains_ntex(&ntex::http::header::RANGE)
+}
+#[cfg(target_arch = "wasm32")]
+#[inline]
+fn has_ae_or_range(headers: &HttpHeaders) -> bool {
+  headers.contains("accept-encoding") || headers.contains("range")
+}
+
+#[derive(Debug, Clone)]
+struct BudgetKey {
+  host: String,
+  port: Option<u16>,
+}
+#[derive(Debug, Clone, Copy)]
+struct BudgetKeyRef<'a> {
+  host: &'a str,
+  port: Option<u16>,
+}
+trait BudgetLookup {
+  fn as_budget_ref(&self) -> BudgetKeyRef<'_>;
+}
+impl BudgetLookup for BudgetKey {
+  fn as_budget_ref(&self) -> BudgetKeyRef<'_> {
+    BudgetKeyRef { host: self.host.as_str(), port: self.port }
+  }
+}
+impl BudgetLookup for BudgetKeyRef<'_> {
+  fn as_budget_ref(&self) -> BudgetKeyRef<'_> {
+    *self
+  }
+}
+impl<'a> Borrow<dyn BudgetLookup + 'a> for BudgetKey {
+  fn borrow(&self) -> &(dyn BudgetLookup + 'a) {
+    self
+  }
+}
+impl PartialEq for dyn BudgetLookup + '_ {
+  fn eq(&self, other: &Self) -> bool {
+    let (a, b) = (self.as_budget_ref(), other.as_budget_ref());
+    a.port == b.port && a.host.eq_ignore_ascii_case(b.host)
+  }
+}
+impl Eq for dyn BudgetLookup + '_ {}
+impl Hash for dyn BudgetLookup + '_ {
+  fn hash<H: Hasher>(&self, state: &mut H) {
+    let r = self.as_budget_ref();
+    r.port.hash(state);
+    let bytes = r.host.as_bytes();
+    bytes.len().hash(state);
+    if !bytes.iter().any(u8::is_ascii_uppercase) {
+      state.write(bytes);
+    } else {
+      let mut buf = [0u8; 64];
+      for chunk in bytes.chunks(64) {
+        for (dst, &b) in buf.iter_mut().zip(chunk) {
+          *dst = b.to_ascii_lowercase();
+        }
+        state.write(&buf[..chunk.len()]);
+      }
+    }
+  }
+}
+impl PartialEq for BudgetKey {
+  fn eq(&self, other: &Self) -> bool {
+    (self as &dyn BudgetLookup) == (other as &dyn BudgetLookup)
+  }
+}
+impl Eq for BudgetKey {}
+impl Hash for BudgetKey {
+  fn hash<H: Hasher>(&self, state: &mut H) {
+    (self as &dyn BudgetLookup).hash(state);
+  }
+}
 
 pub struct HttpFetchPayload {
   pub url: Url,
@@ -58,9 +146,9 @@ impl CompiledConfig {
     let mut headers_raw = HttpHeaders::new();
     config.headers.apply_to(&mut headers_raw);
     let mut headers_auto_dec = headers_raw.clone();
-    let auto_dec = config.effective_auto_decompress() && !headers_auto_dec.contains("accept-encoding") && !headers_auto_dec.contains("range");
+    let auto_dec = config.effective_auto_decompress() && !has_ae_or_range(&headers_auto_dec);
     if auto_dec {
-      headers_auto_dec.set_str("accept-encoding", AUTO_ACCEPT_ENCODING);
+      set_auto_accept_encoding(&mut headers_auto_dec);
     }
     let retry_policy = config.retry.as_ref().filter(|r| r.max_retries.unwrap_or(0) > 0).map(|r| Arc::new(resolve_retry_policy(r)));
     let tls = config.tls.clone().map(Arc::new);
@@ -75,29 +163,23 @@ const RETRY_BUDGET_CACHE_CAP: usize = 256;
 
 struct HttpShared {
   transport: Arc<dyn HttpTransport>,
-  retry_budgets: Mutex<cordis_core::LruCache<String, RetryBudget>>,
+  retry_budgets: Mutex<cordis_core::LruCache<BudgetKey, RetryBudget>>,
 }
 impl HttpShared {
   fn new(transport: Arc<dyn HttpTransport>) -> Self {
     Self { transport, retry_budgets: Mutex::new(cordis_core::LruCache::with_capacity(RETRY_BUDGET_CACHE_CAP)) }
   }
-  fn budget_key(url: &Url) -> String {
-    let host = url.host_str().unwrap_or("");
-    match url.port_or_known_default() {
-      Some(p) => format!("{}:{p}", host.to_ascii_lowercase()),
-      None => host.to_ascii_lowercase(),
-    }
-  }
-  fn with_budget<R>(&self, key: &str, cfg: RetryBudgetConfig, f: impl FnOnce(&mut RetryBudget) -> R) -> Option<R> {
+  fn with_budget<R>(&self, host: &str, port: Option<u16>, cfg: RetryBudgetConfig, f: impl FnOnce(&mut RetryBudget) -> R) -> Option<R> {
+    let key_ref = BudgetKeyRef { host, port };
     let mut guard = self.retry_budgets.lock().ok()?;
-    if let Some(b) = guard.get_mut(key)
+    if let Some(b) = guard.get_mut(&key_ref as &dyn BudgetLookup)
       && b.config() == cfg
     {
       return Some(f(b));
     }
     let mut b = RetryBudget::new(cfg);
     let out = f(&mut b);
-    guard.insert(key.to_owned(), b);
+    guard.insert(BudgetKey { host: host.to_ascii_lowercase(), port }, b);
     Some(out)
   }
 }
@@ -181,34 +263,21 @@ impl Http {
     if ov.base_url.is_some() || ov.proxy.is_some() || ov.tls.is_some() || ov.retry.is_some() {
       return Ok(None);
     }
-    let mut touches_ae_or_range = false;
-    for (name, op) in ov.headers.entries() {
-      if !is_valid_http_token(name) {
-        return Err(HttpError::config_error(format!("headers.{name}: invalid HTTP header name")));
-      }
-      if let HeaderPatchOp::Set(v) | HeaderPatchOp::Append(v) = op
-        && !is_valid_http_field_value(v)
-      {
-        return Err(HttpError::config_error(format!("headers.{name}: invalid HTTP header value")));
-      }
-      if name.eq_ignore_ascii_case("accept-encoding") || name.eq_ignore_ascii_case("range") {
-        touches_ae_or_range = true;
-      }
-    }
+    let touches_ae_or_range = ov.headers.validate_for_overlay().map_err(|(name, msg)| HttpError::config_error(format!("headers.{name}: {msg}")))?;
     let eff_auto_dec = ov.auto_decompress.unwrap_or_else(|| base.config.effective_auto_decompress());
     if ov.headers.is_empty() && eff_auto_dec == base.config.effective_auto_decompress() {
       return Ok(Some((base.headers_auto_dec.clone(), base.auto_dec)));
     }
     if !touches_ae_or_range && eff_auto_dec == base.config.effective_auto_decompress() {
       let mut hdrs = base.headers_auto_dec.clone();
-      ov.headers.apply_to(&mut hdrs);
+      ov.headers.apply_one_shot_to(&mut hdrs);
       return Ok(Some((hdrs, base.auto_dec)));
     }
     let mut hdrs = base.headers_raw.clone();
-    ov.headers.apply_to(&mut hdrs);
-    let auto_dec = eff_auto_dec && !hdrs.contains("accept-encoding") && !hdrs.contains("range");
+    ov.headers.apply_one_shot_to(&mut hdrs);
+    let auto_dec = eff_auto_dec && !has_ae_or_range(&hdrs);
     if auto_dec {
-      hdrs.set_str("accept-encoding", AUTO_ACCEPT_ENCODING);
+      set_auto_accept_encoding(&mut hdrs);
     }
     Ok(Some((hdrs, auto_dec)))
   }
@@ -269,10 +338,17 @@ impl Http {
     let ov_ref = ov_cfg.as_ref();
     let target = resolve_url_with_base(url, base_compiled.parsed_base_url.as_ref(), &req_cfg.params)?;
     check_abort(req_cfg.signal.as_ref())?;
-    if let Some(ct) = body.default_content_type()
-      && !base_headers.contains("content-type")
-    {
-      base_headers.set_str("content-type", ct);
+    if let Some(ct) = body.default_content_type() {
+      #[cfg(not(target_arch = "wasm32"))]
+      if !base_headers.contains_ntex(&ntex::http::header::CONTENT_TYPE)
+        && let Ok(hv) = ntex::http::header::HeaderValue::from_bytes(ct.as_bytes())
+      {
+        base_headers.set_ntex_header(ntex::http::header::CONTENT_TYPE, hv);
+      }
+      #[cfg(target_arch = "wasm32")]
+      if !base_headers.contains("content-type") {
+        base_headers.set_str("content-type", ct);
+      }
     }
     let stream_cl = match &body {
       RequestBody::Stream { content_length, .. } => *content_length,
@@ -280,11 +356,18 @@ impl Http {
       RequestBody::NativeStream { content_length, .. } => *content_length,
       _ => None,
     };
-    if let Some(len) = stream_cl
-      && !base_headers.contains("content-length")
-      && !base_headers.contains("transfer-encoding")
-    {
-      base_headers.set("content-length", len.to_string());
+    if let Some(len) = stream_cl {
+      #[cfg(not(target_arch = "wasm32"))]
+      if !base_headers.contains_ntex(&ntex::http::header::CONTENT_LENGTH)
+        && !base_headers.contains_ntex(&ntex::http::header::TRANSFER_ENCODING)
+        && let Ok(hv) = ntex::http::header::HeaderValue::from_shared(len.to_string())
+      {
+        base_headers.set_ntex_header(ntex::http::header::CONTENT_LENGTH, hv);
+      }
+      #[cfg(target_arch = "wasm32")]
+      if !base_headers.contains("content-length") && !base_headers.contains("transfer-encoding") {
+        base_headers.set("content-length", len.to_string());
+      }
     }
     let eff_timeout = ov_ref.and_then(|o| o.timeout).or(eff_base.timeout);
     let eff_connect_timeout = ov_ref.and_then(|o| o.connect_timeout).or(eff_base.connect_timeout).or(eff_timeout);
@@ -304,9 +387,10 @@ impl Http {
     let deadline = eff_timeout.filter(|&ms| ms > 0).map(|ms| (tokio::time::Instant::now() + Duration::from_millis(ms), ms));
     #[cfg(not(target_arch = "wasm32"))]
     let req_method = deadline.is_some().then(|| method.clone());
-    let budget_spec = base_compiled.retry_policy.as_ref().and_then(|p| p.budget).map(|cfg| (HttpShared::budget_key(&target), cfg));
-    if let Some((key, cfg)) = &budget_spec {
-      self.shared.with_budget(key, *cfg, RetryBudget::deposit);
+    let budget_cfg = base_compiled.retry_policy.as_ref().and_then(|p| p.budget);
+    let (budget_host, budget_port) = (target.host_str().unwrap_or(""), target.port_or_known_default());
+    if let Some(cfg) = budget_cfg {
+      self.shared.with_budget(budget_host, budget_port, cfg, RetryBudget::deposit);
     }
     let mut base_init = Some(FetchInit {
       method,
@@ -347,14 +431,18 @@ impl Http {
         if !p.should_retry(&res) {
           return res;
         }
-        if let Some((key, cfg)) = &budget_spec
-          && !self.shared.with_budget(key, *cfg, RetryBudget::withdraw).unwrap_or(true)
+        if let Some(cfg) = budget_cfg
+          && !self.shared.with_budget(budget_host, budget_port, cfg, RetryBudget::withdraw).unwrap_or(true)
         {
           return res;
         }
         let wait = match &res {
           Ok(resp) => {
-            let ra = resp.headers.get("retry-after").and_then(parse_retry_after).map(|d| d.min(p.max_delay));
+            #[cfg(not(target_arch = "wasm32"))]
+            let ra_hdr = resp.headers.get_ntex_first(&ntex::http::header::RETRY_AFTER);
+            #[cfg(target_arch = "wasm32")]
+            let ra_hdr = resp.headers.get("retry-after");
+            let ra = ra_hdr.and_then(parse_retry_after).map(|d| d.min(p.max_delay));
             resp.cancel();
             ra.unwrap_or_else(|| compute_backoff_delay(p, attempt))
           }
@@ -393,11 +481,9 @@ impl Http {
   }
   async fn run_fetch_hops<'a>(&self, mut cur_url: Cow<'a, Url>, mut init: HopState<'a>, hop_ctx: &HopCtx) -> Result<HttpResponse, HttpError> {
     let p = hop_ctx.policy;
-    let (hop_sig, custom_proxy) = if let Some(i) = init.owned.as_mut() {
-      (i.signal.take(), i.proxy.take())
-    } else {
-      let base = init.as_ref();
-      (base.signal.clone(), base.proxy.clone())
+    let (hop_sig, mut custom_proxy) = match &mut init {
+      HopState::Owned(i) => (i.signal.take(), i.proxy.take()),
+      HopState::Borrowed { base, .. } => (base.signal.clone(), base.proxy.clone()),
     };
     let redirect_mode = init.as_ref().redirect;
     let max_redirects = init.as_ref().max_redirects.unwrap_or(p.max_redirects);
@@ -408,69 +494,85 @@ impl Http {
       check_abort(hop_sig.as_ref())?;
       let can_follow = redirect_mode == RedirectMode::Follow && hops < max_redirects;
       validate_url_scheme(cur_url.as_ref(), init.as_ref().block_private_ips)?;
-      let (body_backup, mut hop_init) = if let Some(i) = init.owned.as_mut() {
-        let backup = if can_follow { i.body.try_clone_replayable() } else { None };
-        let hop_init = if can_follow {
-          FetchInit { body: std::mem::take(&mut i.body), ..i.clone() }
-        } else {
-          let saved_method = i.method.clone();
-          let taken = std::mem::take(i);
-          i.method = saved_method;
-          taken
-        };
-        (backup, hop_init)
-      } else {
-        let body = init.borrowed_body.take().unwrap_or_default();
-        let base = init.as_ref();
-        let backup = if can_follow { body.try_clone_replayable() } else { None };
-        (backup, FetchInit { body, ..base.clone() })
+      let (body_backup, mut hop_init) = match &mut init {
+        HopState::Owned(i) => {
+          let backup = if can_follow { i.body.try_clone_replayable() } else { None };
+          let req_body = std::mem::take(&mut i.body);
+          let hop_init = if can_follow {
+            FetchInit { body: req_body, ..(**i).clone() }
+          } else {
+            let saved_method = i.method.clone();
+            let mut taken = std::mem::take(&mut **i);
+            taken.body = req_body;
+            i.method = saved_method;
+            taken
+          };
+          (backup, hop_init)
+        }
+        HopState::Borrowed { base, body } => {
+          let req_body = body.take().unwrap_or_default();
+          let backup = if can_follow { req_body.try_clone_replayable() } else { None };
+          (backup, FetchInit { body: req_body, ..(*base).clone() })
+        }
       };
       hop_init.signal = hop_sig.clone();
       hop_init.proxy = custom_proxy.clone().or_else(|| hop_ctx.proxy.as_deref().and_then(|pr| pr.resolve_for(cur_url.as_ref())));
       let resp = self.shared.transport.fetch(cur_url.as_ref().clone(), hop_init).await?;
       if is_redirect_response(&resp) {
-        let owned_init = init.to_owned_mut();
-        match resolve_redirect_hop(cur_url.as_ref(), owned_init, (redirect_mode, max_redirects, hops), body_backup, resp, hop_ctx, &mut previous).await? {
-          RedirectStep::Follow(next_url) => {
+        let mut owned_init = init.into_owned();
+        let step = resolve_redirect_hop(cur_url.as_ref(), &mut owned_init, (redirect_mode, max_redirects, hops), body_backup, resp, hop_ctx, &mut previous).await?;
+        match step {
+          RedirectStep::Follow(next_url, origin_changed) => {
+            if origin_changed {
+              custom_proxy = None;
+            }
+            init = HopState::from_owned(owned_init);
             (cur_url, hops) = (Cow::Owned(next_url), hops + 1);
             continue;
           }
-          RedirectStep::Return(resp) => return finalize_response(resp, init.take_method(), sanitize_url_cow(cur_url), max_body, p),
+          RedirectStep::Return(resp) => return finalize_response(resp, owned_init.method, sanitize_url_cow(cur_url), max_body, p),
         }
       }
       return finalize_response(resp, init.take_method(), sanitize_url_cow(cur_url), max_body, p);
     }
   }
-  http_verbs!(get => "GET", delete => "DELETE", post => "POST", put => "PUT", patch => "PATCH", head => "HEAD");
+  http_verbs!(get => "GET", delete => "DELETE", post => "POST", put => "PUT", patch => "PATCH", head => "HEAD", options => "OPTIONS");
 }
 
-struct HopState<'a> {
-  borrowed: Option<&'a FetchInit>,
-  borrowed_body: Option<RequestBody>,
-  owned: Option<FetchInit>,
+enum HopState<'a> {
+  Borrowed { base: &'a FetchInit, body: Option<RequestBody> },
+  Owned(Box<FetchInit>),
 }
 impl<'a> HopState<'a> {
   fn from_borrowed(base: &'a FetchInit, body: RequestBody) -> Self {
-    Self { borrowed: Some(base), borrowed_body: Some(body), owned: None }
+    Self::Borrowed { base, body: Some(body) }
   }
   fn from_owned(init: FetchInit) -> Self {
-    Self { borrowed: None, borrowed_body: None, owned: Some(init) }
+    Self::Owned(Box::new(init))
   }
   #[inline]
   fn as_ref(&self) -> &FetchInit {
-    self.owned.as_ref().or(self.borrowed).expect("hop state initialized")
-  }
-  fn to_owned_mut(&mut self) -> &mut FetchInit {
-    if self.owned.is_none() {
-      let mut owned = self.borrowed.take().expect("hop state initialized").clone();
-      owned.signal = None;
-      owned.proxy = None;
-      self.owned = Some(owned);
+    match self {
+      Self::Borrowed { base, .. } => base,
+      Self::Owned(i) => i,
     }
-    self.owned.as_mut().expect("hop state owned")
+  }
+  fn into_owned(self) -> FetchInit {
+    match self {
+      Self::Owned(i) => *i,
+      Self::Borrowed { base, .. } => {
+        let mut owned = base.clone();
+        owned.signal = None;
+        owned.proxy = None;
+        owned
+      }
+    }
   }
   fn take_method(self) -> String {
-    if let Some(owned) = self.owned { owned.method } else { self.borrowed.expect("hop state initialized").method.clone() }
+    match self {
+      Self::Owned(i) => i.method,
+      Self::Borrowed { base, .. } => base.method.clone(),
+    }
   }
 }
 
@@ -482,7 +584,7 @@ fn sanitize_url_cow(url: Cow<'_, Url>) -> String {
 }
 
 enum RedirectStep {
-  Follow(Url),
+  Follow(Url, bool),
   Return(HttpResponse),
 }
 
@@ -495,7 +597,17 @@ fn validate_url_scheme(url: &Url, block_private_ips: bool) -> Result<(), HttpErr
 
 #[inline]
 fn is_redirect_response(resp: &HttpResponse) -> bool {
-  matches!(resp.status, 301 | 302 | 303 | 307 | 308) && resp.headers.contains("location")
+  if !matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+    return false;
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    resp.headers.contains_ntex(&ntex::http::header::LOCATION)
+  }
+  #[cfg(target_arch = "wasm32")]
+  {
+    resp.headers.contains("location")
+  }
 }
 
 fn finalize_response(resp: HttpResponse, method: String, url: String, max_body: Option<usize>, policy: HopPolicy) -> Result<HttpResponse, HttpError> {
@@ -526,12 +638,17 @@ async fn resolve_redirect_hop(
     resp.cancel();
     rerr(format!("invalid Location '{}': {e}", sanitize_url(raw_loc)))
   })?;
+  if let Err(e) = check_redirect_scheme(&init.method, cur_url, &next_url) {
+    resp.cancel();
+    return Err(e);
+  }
   let same_host = match (cur_url.host_str(), next_url.host_str()) {
     (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
     (None, None) => true,
     _ => false,
   };
-  if !same_host || cur_url.port_or_known_default() != next_url.port_or_known_default() || !cur_url.scheme().eq_ignore_ascii_case(next_url.scheme()) {
+  let origin_changed = !same_host || cur_url.port_or_known_default() != next_url.port_or_known_default() || !cur_url.scheme().eq_ignore_ascii_case(next_url.scheme());
+  if origin_changed {
     init.pinned_addrs = None;
     for h in ["authorization", "proxy-authorization", "cookie", "host"] {
       init.headers.remove_discard(h);
@@ -549,10 +666,6 @@ async fn resolve_redirect_hop(
       }
     }
   }
-  if let Err(e) = check_redirect_scheme(&init.method, cur_url.as_str(), &next_url) {
-    resp.cancel();
-    return Err(e);
-  }
   let downgrade = (resp.status == 303 && init.method != "HEAD") || (matches!(resp.status, 301 | 302) && init.method == "POST");
   let strip_body = downgrade || resp.status == 303;
   resp.cancel();
@@ -567,7 +680,7 @@ async fn resolve_redirect_hop(
   } else {
     init.body = body_backup.ok_or_else(|| rerr("cannot replay streaming body across redirect".into()))?;
   }
-  Ok(RedirectStep::Follow(next_url))
+  Ok(RedirectStep::Follow(next_url, origin_changed))
 }
 
 fn check_abort(sig: Option<&AbortSignal>) -> Result<(), HttpError> {
@@ -639,7 +752,7 @@ impl<'a> RequestBuilder<'a> {
     pub fn postcard<T: Serialize + ?Sized>(self, v: &T) -> Self { self.set_body_res(RequestBody::postcard(v)) }
     pub fn form<T: Serialize + ?Sized>(self, v: &T) -> Self { self.set_body_res(RequestBody::form(v)) }
     pub fn bearer_auth(mut self, tok: impl AsRef<str>) -> Self { if !is_valid_http_field_value(tok.as_ref()) { self.build_err.get_or_insert_with(|| HttpError::config_error("invalid bearer token")); return self; } self.header("authorization", format!("Bearer {}", tok.as_ref())) }
-    pub fn basic_auth<U: AsRef<str>, P: AsRef<str>>(mut self, u: U, p: Option<P>) -> Self { if u.as_ref().contains(':') { self.build_err.get_or_insert_with(|| HttpError::config_error("basic auth username must not contain ':'")); return self; } self.header("authorization", format!("Basic {}", BASE64_STANDARD.encode(format!("{}:{}", u.as_ref(), p.as_ref().map_or("", AsRef::as_ref)).as_bytes()))) }
+    pub fn basic_auth<U: AsRef<str>, P: AsRef<str>>(mut self, u: U, p: Option<P>) -> Self { if u.as_ref().contains(':') { self.build_err.get_or_insert_with(|| HttpError::config_error("basic auth username must not contain ':'")); return self; } self.header("authorization", encode_basic_auth(u.as_ref(), p.as_ref().map_or("", AsRef::as_ref))) }
     pub fn query<T: Serialize + ?Sized>(mut self, v: &T) -> Self { match self.req.query(v) { Ok(r) => self.req = r, Err(e) => { self.req = RequestConfig::default(); self.build_err.get_or_insert(e); } } self }
   }
   pub async fn send(mut self) -> Result<HttpResponse, HttpError> {

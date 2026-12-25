@@ -268,7 +268,7 @@ impl Wire {
 
   pub(super) fn publish_shared(&self, root: &Context, topic: &str, into_shared: impl FnOnce() -> Arc<[u8]>, hops: u8) -> Result<u32, String> {
     if self.topic_count.load(Ordering::Acquire) == 0 {
-      if root.listener_count_of::<WasmEvent>() == 0 {
+      if !root.has_any_hooks() || root.listener_count_of::<WasmEvent>() == 0 {
         return Ok(0);
       }
       let shared = into_shared();

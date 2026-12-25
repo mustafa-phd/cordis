@@ -1609,10 +1609,25 @@ impl Fiber {
     }
   }
   async fn cleanup_effects_and_deps(&self, notify: bool) -> Result<(), CoreError> {
-    let (signal, tasks_cancel, mut disposables, provisions) = {
+    let (signal, tasks_cancel, mut disposables, provisions, fast_deps) = {
       let mut d = write(&self.inner.data);
-      (d.signal.take(), d.tasks_cancel.take(), std::mem::take(&mut d.disposables), std::mem::take(&mut d.provisions))
+      let signal = d.signal.take();
+      let tasks_cancel = d.tasks_cancel.take();
+      let disposables = std::mem::take(&mut d.disposables);
+      let provisions = std::mem::take(&mut d.provisions);
+      let fast_deps = if signal.is_none() && tasks_cancel.is_none() && disposables.is_empty() && provisions.is_empty() && self.inner.active_tasks.load(Ordering::Acquire) == 0 {
+        d.live = false;
+        d.optional_ids.clear();
+        Some(std::mem::take(&mut d.dependencies))
+      } else {
+        None
+      };
+      (signal, tasks_cancel, disposables, provisions, fast_deps)
     };
+    if let Some(deps) = fast_deps {
+      deps.into_values().for_each(|dep| dep.remove_dependent(self.id()));
+      return Ok(());
+    }
     if !provisions.is_empty() {
       provisions.values().for_each(|b| self.inner.root.bump_adm_service_hashed(b.name_hash));
       if !self.is_root() {
@@ -1849,23 +1864,22 @@ impl Fiber {
     }
   }
   async fn run_apply(&self, mut resolved: Vec<Arc<ServiceBinding>>, opt_resolved: Vec<(String, Option<Arc<ServiceBinding>>)>) {
-    if read(&self.inner.data).disposed {
+    if (self.inner.state_bits.load(Ordering::Acquire) & 0x10) != 0 {
       return;
     }
-    let opt_ids: Vec<_> = opt_resolved.iter().map(|(n, o)| (n.clone(), o.as_ref().map(|i| i.id))).collect();
+    let opt_ids: Vec<_> = if opt_resolved.is_empty() { Vec::new() } else { opt_resolved.iter().map(|(n, o)| (n.clone(), o.as_ref().map(|i| i.id))).collect() };
     resolved.extend(opt_resolved.into_iter().filter_map(|(_, o)| o));
-    let mut registered = Vec::with_capacity(resolved.len());
-    for dep in &resolved {
-      if dep.try_add_dependent(self, &self.inner.root.services) {
-        registered.push(Arc::clone(dep));
-      } else {
-        registered.into_iter().for_each(|d| d.remove_dependent(self.id()));
+    for (i, dep) in resolved.iter().enumerate() {
+      if !dep.try_add_dependent(self, &self.inner.root.services) {
+        resolved[..i].iter().for_each(|d| d.remove_dependent(self.id()));
         return self.set_pending_reeval(true);
       }
     }
     let committed = {
       let mut d = write(&self.inner.data);
-      (!d.disposed).then(|| {
+      if d.disposed {
+        Err(resolved)
+      } else {
         (d.generation, d.live) = (d.generation + 1, true);
         let gen_id = d.generation;
         self.inner.generation.store(gen_id, Ordering::Release);
@@ -1877,12 +1891,15 @@ impl Fiber {
           let (n, r) = (Arc::clone(&dep.name), dep.realm);
           d.dependencies.insert(n, r, dep);
         }
-        (run_ctx, d.config.clone().unwrap_or_else(unit_arc), d.runtime.clone())
-      })
+        Ok((run_ctx, d.config.clone().unwrap_or_else(unit_arc), d.runtime.clone()))
+      }
     };
-    let Some((run_ctx, config, runtime)) = committed else {
-      registered.into_iter().for_each(|d| d.remove_dependent(self.id()));
-      return;
+    let (run_ctx, config, runtime) = match committed {
+      Ok(v) => v,
+      Err(resolved) => {
+        resolved.into_iter().for_each(|d| d.remove_dependent(self.id()));
+        return;
+      }
     };
     self.execute_committed_apply(run_ctx, config, runtime).await;
   }

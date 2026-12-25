@@ -320,6 +320,7 @@ pub(super) fn build_engine_components(limits: &WasmResourceLimits) -> Result<Bui
     .wasm_component_model(true)
     .consume_fuel(true)
     .epoch_interruption(true)
+    .wasm_backtrace_details(wasmtime::WasmBacktraceDetails::Disable)
     .max_wasm_stack(limits.max_wasm_stack_bytes)
     .async_stack_size(limits.max_wasm_stack_bytes.saturating_add(1024 * 1024).max(2 * 1024 * 1024));
   let compilation_cache = configure_compilation_cache(&mut cfg, limits)?;
@@ -339,7 +340,10 @@ pub(super) fn build_engine_components(limits: &WasmResourceLimits) -> Result<Bui
       .max_tables_per_module(mt)
       .max_core_instances_per_component(mi)
       .max_memory_size(limits.max_memory_bytes)
-      .table_elements(limits.max_table_elements as usize);
+      .table_elements(limits.max_table_elements as usize)
+      .linear_memory_keep_resident(limits.max_memory_bytes.min(256 * 1024))
+      .table_keep_resident(64 * 1024)
+      .async_stack_keep_resident(64 * 1024);
     cfg.memory_reservation(limits.max_memory_bytes.max(64 * 1024) as u64);
     cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(p));
   }
@@ -371,8 +375,6 @@ pub(super) struct LivePluginInstance {
   pub(super) bindings: LiveBindings,
   pub(super) limits: Arc<WasmResourceLimits>,
   pub(super) tick_epoch: Arc<AtomicU64>,
-  pub(super) deadline_tick: Arc<AtomicU64>,
-  pub(super) last_deadline_tick: u64,
   pub(super) invocations: u64,
   pub(super) last_used_at: Option<tokio::time::Instant>,
   pub(super) disposed: bool,
@@ -400,22 +402,15 @@ impl LivePluginInstance {
   pub(super) fn is_idle_expired(&self, now: tokio::time::Instant) -> bool {
     self.limits.idle_ttl.is_some_and(|ttl| self.last_used_at.is_some_and(|t| now.saturating_duration_since(t) >= ttl))
   }
-  #[inline]
-  pub(super) fn arm_epoch_deadline(&mut self) {
-    let next = self.limits.epoch_deadline.map_or(u64::MAX, |t| self.tick_epoch.load(Ordering::Acquire).saturating_add(t));
-    if next != self.last_deadline_tick {
-      self.deadline_tick.store(next, Ordering::Release);
-      self.last_deadline_tick = next;
-    }
-    self.store.set_epoch_deadline(1);
-  }
 
   #[inline]
   pub(super) fn arm_invocation(&mut self, fuel_budget: Option<u64>, hops: u8) -> wasmtime::Result<u64> {
     let fuel = fuel_budget.unwrap_or(u64::MAX);
     self.store.set_fuel(fuel)?;
-    self.arm_epoch_deadline();
+    let next = self.limits.epoch_deadline.map_or(u64::MAX, |t| self.tick_epoch.load(Ordering::Acquire).saturating_add(t));
+    self.store.set_epoch_deadline(1);
     let data = self.store.data_mut();
+    data.deadline_tick = next;
     if hops != 0 {
       data.set_active_event_hops(hops);
     }
@@ -430,7 +425,7 @@ impl LivePluginInstance {
     self.disposed = true;
     self.store.data_mut().reset_transient_wasi_state();
     if clear_abort_callback {
-      set_store_epoch_callback(&mut self.store, &self.tick_epoch, &self.deadline_tick, None);
+      self.store.data_mut().ignore_abort = true;
     }
     #[cfg(feature = "wasi-http")]
     if !matches!(self.bindings, LiveBindings::CordisPlugin(_)) {
@@ -462,36 +457,7 @@ impl LivePluginInstance {
   }
 }
 
-pub(super) fn arm_store_epoch_deadline(store: &mut Store<WasmStoreState>, tick_epoch: &AtomicU64, deadline_tick: &AtomicU64, budget: Option<u64>) -> u64 {
-  let next = budget.map_or(u64::MAX, |t| tick_epoch.load(Ordering::Acquire).saturating_add(t));
-  deadline_tick.store(next, Ordering::Release);
-  store.set_epoch_deadline(1);
-  next
-}
-
-pub(super) struct ConfiguredStore {
-  pub(super) store: Store<WasmStoreState>,
-  pub(super) deadline_tick: Arc<AtomicU64>,
-  pub(super) last_deadline_tick: u64,
-}
-
-pub(super) fn set_store_epoch_callback(store: &mut Store<WasmStoreState>, tick_epoch: &Arc<AtomicU64>, deadline_tick: &Arc<AtomicU64>, aborted: Option<&Arc<AtomicBool>>) {
-  let (tick_cb, dead_cb, abort_cb) = (Arc::clone(tick_epoch), Arc::clone(deadline_tick), aborted.cloned());
-  store.epoch_deadline_callback(move |_| {
-    if abort_cb.as_ref().is_some_and(|a| a.load(Ordering::Acquire)) {
-      return Ok(UpdateDeadline::Interrupt);
-    }
-    let d = dead_cb.load(Ordering::Acquire);
-    if d != u64::MAX && tick_cb.load(Ordering::Acquire) >= d {
-      return Ok(UpdateDeadline::Interrupt);
-    }
-    Ok(UpdateDeadline::Yield(1))
-  });
-}
-
-pub(super) fn configure_store(
-  engine: &Engine, state: WasmStoreState, plugin: &str, limits: &WasmResourceLimits, tick_epoch: &Arc<AtomicU64>, aborted: Option<&Arc<AtomicBool>>,
-) -> Result<ConfiguredStore, WasmHostError> {
+pub(super) fn configure_store(engine: &Engine, state: WasmStoreState, plugin: &str, limits: &WasmResourceLimits) -> Result<Store<WasmStoreState>, WasmHostError> {
   let mut store = Store::new(engine, state);
   store.limiter(|s| &mut s.limits);
   let hostcall_fuel_cap = limits.max_payload_bytes.saturating_add(2 * MAX_HOST_IDENT_BYTES).saturating_add(MAX_GUEST_ERROR_BYTES);
@@ -505,15 +471,27 @@ pub(super) fn configure_store(
     None => None,
   };
   store.fuel_async_yield_interval(yield_iv).map_err(map_inst)?;
-  let deadline_tick = Arc::new(AtomicU64::new(u64::MAX));
-  set_store_epoch_callback(&mut store, tick_epoch, &deadline_tick, aborted);
-  let last_deadline_tick = arm_store_epoch_deadline(&mut store, tick_epoch, &deadline_tick, limits.epoch_deadline);
-  Ok(ConfiguredStore { store, deadline_tick, last_deadline_tick })
+  store.epoch_deadline_callback(|s| {
+    let data = s.data();
+    if !data.ignore_abort && data.aborted.as_ref().is_some_and(|a| a.load(Ordering::Acquire)) {
+      return Ok(UpdateDeadline::Interrupt);
+    }
+    let d = data.deadline_tick;
+    if d != u64::MAX && data.tick_epoch.load(Ordering::Acquire) >= d {
+      return Ok(UpdateDeadline::Interrupt);
+    }
+    Ok(UpdateDeadline::Yield(1))
+  });
+  let next = limits.epoch_deadline.map_or(u64::MAX, |t| store.data().tick_epoch.load(Ordering::Acquire).saturating_add(t));
+  store.data_mut().deadline_tick = next;
+  store.set_epoch_deadline(1);
+  Ok(store)
 }
 
 enum LazyEventDeliveryState {
   Pending {
-    event_rx: mpsc::Receiver<SharedWasmEvent>,
+    capacity: usize,
+    channel: Option<(mpsc::Sender<SharedWasmEvent>, mpsc::Receiver<SharedWasmEvent>)>,
     ctx: Context,
     observer: Option<WasmPluginObserver>,
     handle_slot: WasmPluginHandleSlot,
@@ -521,7 +499,7 @@ enum LazyEventDeliveryState {
     ready: bool,
     requested: bool,
   },
-  Started(tokio::task::JoinHandle<()>),
+  Started(tokio::task::JoinHandle<()>, mpsc::Sender<SharedWasmEvent>),
   Closed,
 }
 
@@ -531,19 +509,18 @@ pub(super) struct LazyEventDelivery {
 }
 
 impl LazyEventDelivery {
-  pub(super) fn new(
-    event_rx: mpsc::Receiver<SharedWasmEvent>, ctx: Context, observer: Option<WasmPluginObserver>, handle_slot: WasmPluginHandleSlot, delivery_stack: Option<ActivePluginStack>,
-  ) -> Arc<Self> {
+  pub(super) fn new(capacity: usize, ctx: Context, observer: Option<WasmPluginObserver>, handle_slot: WasmPluginHandleSlot, delivery_stack: Option<ActivePluginStack>) -> Arc<Self> {
     Arc::new(Self {
       active_or_closed: AtomicBool::new(false),
-      state: Mutex::new(LazyEventDeliveryState::Pending { event_rx, ctx, observer, handle_slot, delivery_stack, ready: false, requested: false }),
+      state: Mutex::new(LazyEventDeliveryState::Pending { capacity: capacity.max(1), channel: None, ctx, observer, handle_slot, delivery_stack, ready: false, requested: false }),
     })
   }
 
   fn spawn_locked(&self, g: &mut LazyEventDeliveryState) {
-    let LazyEventDeliveryState::Pending { mut event_rx, ctx, observer, handle_slot, delivery_stack, .. } = std::mem::replace(g, LazyEventDeliveryState::Closed) else {
+    let LazyEventDeliveryState::Pending { capacity, channel, ctx, observer, handle_slot, delivery_stack, .. } = std::mem::replace(g, LazyEventDeliveryState::Closed) else {
       return;
     };
+    let (event_tx, mut event_rx) = channel.unwrap_or_else(|| mpsc::channel(capacity));
     let task = tokio::spawn(with_inherited_plugin_stack(delivery_stack, async move {
       let mut handle_cache: Option<WasmPluginHandle> = None;
       loop {
@@ -578,7 +555,7 @@ impl LazyEventDelivery {
         }
       }
     }));
-    *g = LazyEventDeliveryState::Started(task);
+    *g = LazyEventDeliveryState::Started(task, event_tx);
     self.active_or_closed.store(true, Ordering::Release);
   }
 
@@ -599,20 +576,19 @@ impl LazyEventDelivery {
     }
   }
 
-  pub(super) fn ensure_started(&self) {
-    if self.active_or_closed.load(Ordering::Acquire) {
-      return;
-    }
+  pub(super) fn ensure_started(&self) -> Result<mpsc::Sender<SharedWasmEvent>, String> {
     let mut g = lock(&self.state);
-    let should_spawn = match &mut *g {
-      LazyEventDeliveryState::Pending { ready, requested, .. } => {
+    match &mut *g {
+      LazyEventDeliveryState::Pending { capacity, channel, ready, requested, .. } => {
         *requested = true;
-        *ready
+        let tx = channel.get_or_insert_with(|| mpsc::channel(*capacity)).0.clone();
+        if *ready {
+          self.spawn_locked(&mut g);
+        }
+        Ok(tx)
       }
-      _ => false,
-    };
-    if should_spawn {
-      self.spawn_locked(&mut g);
+      LazyEventDeliveryState::Started(_, tx) => Ok(tx.clone()),
+      LazyEventDeliveryState::Closed => Err("plugin resource registry is closed".into()),
     }
   }
 
@@ -621,7 +597,7 @@ impl LazyEventDelivery {
     let task = {
       let mut g = lock(&self.state);
       match std::mem::replace(&mut *g, LazyEventDeliveryState::Closed) {
-        LazyEventDeliveryState::Started(handle) => Some(handle),
+        LazyEventDeliveryState::Started(handle, _) => Some(handle),
         LazyEventDeliveryState::Pending { .. } | LazyEventDeliveryState::Closed => None,
       }
     };
@@ -647,7 +623,7 @@ pub(super) struct ComponentSpec {
   pub(super) variables_store: Option<crate::stores::VariablesStore>,
   pub(super) fs_root: Option<Arc<str>>,
   pub(super) log_sink: Option<WasmLogSink>,
-  pub(super) capabilities: WasmCapabilitySet,
+  pub(super) capabilities: Arc<WasmCapabilitySet>,
   pub(super) capability_source: CapabilitySource,
   pub(super) manifest_schema: Option<Arc<WasmConfigSchema>>,
   pub(super) observer: Option<WasmPluginObserver>,
@@ -662,7 +638,6 @@ pub(super) struct InstanceFactory {
   pub(super) ctx: Context,
   pub(super) root_ctx: Context,
   pub(super) wire: Option<Arc<super::wire::Wire>>,
-  pub(super) event_tx: mpsc::Sender<SharedWasmEvent>,
   pub(super) event_delivery: Arc<LazyEventDelivery>,
   pub(super) handle_slot: WasmPluginHandleSlot,
   pub(super) resources: Arc<PluginResourceRegistry>,
@@ -684,16 +659,46 @@ pub(super) fn validate_manifest_config_bytes(schema: &WasmConfigSchema, plugin_n
 }
 
 impl InstanceFactory {
-  fn build_store_state(&self) -> impl FnOnce() -> Result<WasmStoreState, WasmHostError> + Send + 'static {
-    let (s, ctx, root_ctx, wire, event_tx, event_delivery, handle_slot, resources) = (
+  fn build_store_state_inline(&self) -> Result<WasmStoreState, WasmHostError> {
+    let s = &self.spec;
+    WasmStoreState::new_with_capabilities(
+      Arc::clone(&s.plugin_name),
+      self.ctx.clone(),
+      self.root_ctx.clone(),
+      self.wire.clone(),
+      s.inject.clone(),
+      Arc::clone(&s.limits),
+      &s.wasi_policy,
+      s.fs_root.clone(),
+      Arc::clone(&s.capabilities),
+      s.capability_source,
+      Arc::clone(&self.event_delivery),
+      s.observer.clone(),
+      Some(self.handle_slot.clone()),
+      Arc::clone(&self.resources),
+      s.log_sink.clone(),
+      s.signer.is_some(),
+      Arc::clone(&s.tick_epoch),
+      Some(Arc::clone(&self.aborted)),
+      #[cfg(feature = "wasi-http")]
+      s.wasi_http.clone(),
+      #[cfg(feature = "wasi-cloud")]
+      s.kv_store.clone(),
+      #[cfg(feature = "wasi-cloud")]
+      s.variables_store.clone(),
+    )
+  }
+
+  fn build_store_state_blocking(&self) -> impl FnOnce() -> Result<WasmStoreState, WasmHostError> + Send + 'static {
+    let (s, ctx, root_ctx, wire, event_delivery, handle_slot, resources, aborted) = (
       Arc::clone(&self.spec),
       self.ctx.clone(),
       self.root_ctx.clone(),
       self.wire.clone(),
-      self.event_tx.clone(),
       Arc::clone(&self.event_delivery),
       self.handle_slot.clone(),
       Arc::clone(&self.resources),
+      Arc::clone(&self.aborted),
     );
     move || {
       WasmStoreState::new_with_capabilities(
@@ -705,15 +710,16 @@ impl InstanceFactory {
         Arc::clone(&s.limits),
         &s.wasi_policy,
         s.fs_root.clone(),
-        &s.capabilities,
+        Arc::clone(&s.capabilities),
         s.capability_source,
-        event_tx,
         event_delivery,
         s.observer.clone(),
         Some(handle_slot),
         resources,
         s.log_sink.clone(),
         s.signer.is_some(),
+        Arc::clone(&s.tick_epoch),
+        Some(aborted),
         #[cfg(feature = "wasi-http")]
         s.wasi_http.clone(),
         #[cfg(feature = "wasi-cloud")]
@@ -726,13 +732,14 @@ impl InstanceFactory {
 
   pub(super) async fn instantiate_and_apply(&self, is_reapply: bool) -> Result<LivePluginInstance, WasmHostError> {
     let spec = &self.spec;
-    let build_state = self.build_store_state();
     let state = if !spec.wasi_policy.preopened_dirs.is_empty() {
-      tokio::task::spawn_blocking(build_state).await.map_err(|e| WasmHostError::from(e).with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Instantiate)))??
+      tokio::task::spawn_blocking(self.build_store_state_blocking())
+        .await
+        .map_err(|e| WasmHostError::from(e).with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Instantiate)))??
     } else {
-      build_state()?
+      self.build_store_state_inline()?
     };
-    let ConfiguredStore { mut store, deadline_tick, last_deadline_tick } = configure_store(&spec.engine, state, &spec.plugin_name, &spec.limits, &spec.tick_epoch, Some(&self.aborted))?;
+    let mut store = configure_store(&spec.engine, state, &spec.plugin_name, &spec.limits)?;
     let init_started = spec.limits.max_call_duration.map(|_| Instant::now());
     let bindings = match run_with_timeout(spec.limits.max_call_duration, spec.plugin_pre.instantiate_async(&mut store)).await {
       Ok(Ok(bindings)) => bindings,
@@ -809,8 +816,6 @@ impl InstanceFactory {
       bindings,
       limits: Arc::clone(&spec.limits),
       tick_epoch: Arc::clone(&spec.tick_epoch),
-      deadline_tick,
-      last_deadline_tick,
       invocations: 0,
       last_used_at: spec.limits.idle_ttl.map(|_| tokio::time::Instant::now()),
       disposed: false,

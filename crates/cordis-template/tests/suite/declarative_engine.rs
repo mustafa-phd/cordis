@@ -1028,3 +1028,59 @@ const lv = v;
   let err = render_to_string(&id_tpl, &props([("v", "very-long-safe-dom-id-value".into())]), &tight).unwrap_err();
   assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 16 }, .. }));
 }
+
+#[test]
+fn guarded_attr_single_expr_and_multipart_parity_for_null_missing_empty_and_values() {
+  let ctx = RenderContext::new();
+
+  let pairs = [
+    // Unquoted single-expr vs multi-part
+    (compile(r#"<input id={v} name={v} />"#), compile(r#"<input id="{""}{v}" name="{""}{v}" />"#)),
+    // Quoted single-expr vs multi-part
+    (compile(r#"<input id="{v}" name="{v}" />"#), compile(r#"<input id="{""}{v}" name="{""}{v}" />"#)),
+    // Single-quoted vs multi-part single-quoted
+    (compile(r#"<input id='{v}' name='{v}' />"#), compile(r#"<input id='{""}{v}' name='{""}{v}' />"#)),
+    // props.v single-expr vs multi-part
+    (compile(r#"<input id={props.v} name={props.v} />"#), compile(r#"<input id="{""}{props.v}" name="{""}{props.v}" />"#)),
+    // Local binding single-expr vs multi-part
+    (compile("---\nconst lv = v;\n---\n<input id={lv} name={lv} />"), compile("---\nconst lv = v;\n---\n<input id=\"{''}{lv}\" name=\"{''}{lv}\" />")),
+    // Loop map field single-expr vs multi-part
+    (compile(r#"{#each items as it}<input id={it.v} name={it.v} />{/each}"#), compile(r#"{#each items as it}<input id="{""}{it.v}" name="{""}{it.v}" />{/each}"#)),
+  ];
+
+  // Missing prop / missing map key
+  let empty_props = HashMap::new();
+  let missing_field_props = props([("items", TemplateValue::List(vec![TemplateValue::Map(BTreeMap::new())]))]);
+  for (i, (single, multi)) in pairs.iter().enumerate() {
+    let p = if i == 5 { &missing_field_props } else { &empty_props };
+    let s_out = render_to_string(single, p, &ctx).unwrap();
+    let m_out = render_to_string(multi, p, &ctx).unwrap();
+    assert_eq!(s_out, m_out, "missing value parity failed for pair {i}");
+    assert_eq!(s_out, "<input />", "missing id/name must be omitted consistently for pair {i}");
+  }
+
+  // Null, empty, whitespace, blocked, and non-empty values
+  let value_cases = [
+    (TemplateValue::Null, "<input />"),
+    (TemplateValue::String(String::new()), "<input />"),
+    (TemplateValue::String("   ".into()), "<input />"),
+    (TemplateValue::String("location".into()), "<input />"),
+    (TemplateValue::String("cordis-s-0".into()), "<input />"),
+    (TemplateValue::String("field-1".into()), ""),
+  ];
+  for (val, expected_omitted) in &value_cases {
+    let p_direct = props([("v", val.clone())]);
+    let p_loop = props([("items", TemplateValue::List(vec![TemplateValue::Map(map([("v", val.clone())]))]))]);
+    for (i, (single, multi)) in pairs.iter().enumerate() {
+      let p = if i == 5 { &p_loop } else { &p_direct };
+      let s_out = render_to_string(single, p, &ctx).unwrap();
+      let m_out = render_to_string(multi, p, &ctx).unwrap();
+      assert_eq!(s_out, m_out, "parity failed for pair {i} with {val:?}");
+      if !expected_omitted.is_empty() {
+        assert_eq!(s_out, *expected_omitted, "unexpected output for pair {i} with {val:?}");
+      } else {
+        assert!(s_out.contains("field-1"), "expected non-empty id/name for pair {i}: {s_out}");
+      }
+    }
+  }
+}

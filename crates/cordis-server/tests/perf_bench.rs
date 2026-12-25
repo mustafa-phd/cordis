@@ -1,0 +1,303 @@
+#![cfg(all(not(target_arch = "wasm32"), feature = "acl", feature = "compression", feature = "cors", feature = "forwarded", feature = "rate-limit",))]
+
+use std::hint::black_box;
+use std::net::{IpAddr, Ipv4Addr};
+use std::time::{Duration, Instant};
+
+use cordis_core::Context;
+use cordis_server::acl::{AclConfig, AllowedHosts};
+use cordis_server::compression::select_compression;
+use cordis_server::cookie::{CookieOptions, SameSite, format_set_cookie};
+use cordis_server::cors::{CorsConfig, OriginPolicy};
+use cordis_server::forwarded::{TrustProxyConfig, parse_ip};
+use cordis_server::http::accept::negotiate_media_type;
+use cordis_server::rate_limit::{RateLimitConfig, RateLimitStore};
+use cordis_server::sse::SseEvent;
+use cordis_server::{CompressionConfig, Headers, Path, Request, RouteOptions, Server, ServerConfig};
+use serde::Deserialize;
+
+fn bench(name: &str, iters: u32, mut f: impl FnMut()) {
+  for _ in 0..(iters / 10).max(1) {
+    f();
+  }
+  const SAMPLES: usize = 7;
+  let mut times = [Duration::ZERO; SAMPLES];
+  for slot in &mut times {
+    let start = Instant::now();
+    for _ in 0..iters {
+      f();
+    }
+    *slot = start.elapsed();
+  }
+  times.sort_unstable();
+  let median = times[SAMPLES / 2];
+  let ns_per_op = median.as_secs_f64() * 1e9 / f64::from(iters);
+  println!("{name:<36} {ns_per_op:>10.1} ns/op  (median of {SAMPLES} x {iters})");
+}
+
+#[derive(Deserialize)]
+#[allow(dead_code)]
+struct IssueParams {
+  org: String,
+  repo: String,
+  id: u64,
+}
+
+fn build_bench_server() -> (Context, Server) {
+  let ctx = Context::new();
+  let srv = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+  for i in 0..25 {
+    let path = format!("/api/v1/static/resource-{i:02}");
+    srv
+      .get_async(&ctx, path, |_req, res| async move {
+        res.text("ok");
+        Ok(())
+      })
+      .unwrap();
+  }
+  srv
+    .get_async(&ctx, "/api/v1/health", |_req, res| async move {
+      res.text("healthy");
+      Ok(())
+    })
+    .unwrap();
+  for i in 0..24 {
+    let path = format!("/api/v1/items/{i:02}/:item_id/details/:section");
+    srv
+      .get_async(&ctx, path, |_req, res| async move {
+        res.text("detail");
+        Ok(())
+      })
+      .unwrap();
+  }
+  srv
+    .get_async(&ctx, "/api/v1/orgs/:org/repos/:repo/issues/:id", |req, res| async move {
+      let id = req.param("id").unwrap_or("");
+      res.text(id);
+      Ok(())
+    })
+    .unwrap();
+  srv.handle(&ctx, "GET", "/api/v1/typed/orgs/:org/repos/:repo/issues/:id", |Path(p): Path<IssueParams>| async move { p.org }).unwrap();
+  (ctx, srv)
+}
+
+#[test]
+#[ignore]
+fn run_perf_benchmarks() {
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+  // 1-4: HTTP dispatch & routing benchmarks
+  let (_ctx, srv) = build_bench_server();
+  let req_static = Request::get("/api/v1/health");
+  bench("inject_static_route_mixed_50", 20_000, || {
+    let resp = rt.block_on(srv.inject(black_box(req_static.clone())));
+    black_box(resp.status);
+  });
+
+  let req_dyn = Request::get("/api/v1/orgs/acme/repos/cordis/issues/42");
+  bench("inject_dynamic_deep_params", 20_000, || {
+    let resp = rt.block_on(srv.inject(black_box(req_dyn.clone())));
+    black_box(resp.status);
+  });
+
+  let req_typed = Request::get("/api/v1/typed/orgs/acme/repos/cordis/issues/42");
+  bench("inject_typed_path_extractor", 15_000, || {
+    let resp = rt.block_on(srv.inject(black_box(req_typed.clone())));
+    black_box(resp.status);
+  });
+
+  let req_405 = Request::delete("/api/v1/health");
+  bench("inject_method_not_allowed", 15_000, || {
+    let resp = rt.block_on(srv.inject(black_box(req_405.clone())));
+    black_box(resp.status);
+  });
+
+  // 5: Global middleware chain (4 layers)
+  let mw_ctx = Context::new();
+  let mw_srv = Server::new_in_memory(&mw_ctx, ServerConfig::default()).unwrap();
+  for _ in 0..4 {
+    mw_srv.wrap(&mw_ctx, |_req, _res, next| async move { next().await }).unwrap();
+  }
+  mw_srv
+    .get_async(&mw_ctx, "/api/v1/health", |_req, res| async move {
+      res.text("ok");
+      Ok(())
+    })
+    .unwrap();
+  bench("inject_middleware_chain_4", 15_000, || {
+    let resp = rt.block_on(mw_srv.inject(black_box(req_static.clone())));
+    black_box(resp.status);
+  });
+
+  // 6: CORS Reflect middleware
+  let cors_ctx = Context::new();
+  let cors_srv = Server::new_in_memory(&cors_ctx, ServerConfig::default()).unwrap();
+  let _cors = cordis_server::cors::register(&cors_ctx, CorsConfig { origin: OriginPolicy::Reflect, credentials: true, ..CorsConfig::default() }).unwrap();
+  cors_srv
+    .get_async(&cors_ctx, "/api/v1/health", |_req, res| async move {
+      res.text("ok");
+      Ok(())
+    })
+    .unwrap();
+  let req_cors = Request::get("/api/v1/health").with_header("origin", "https://app.example.com:8443");
+  bench("inject_with_cors_reflect", 15_000, || {
+    let resp = rt.block_on(cors_srv.inject(black_box(req_cors.clone())));
+    black_box(resp.status);
+  });
+
+  // 7: Rate-limit middleware (allowed + headers)
+  let rl_ctx = Context::new();
+  let rl_srv = Server::new_in_memory(&rl_ctx, ServerConfig::default()).unwrap();
+  let _rl = cordis_server::rate_limit::register(&rl_ctx, RateLimitConfig { max: 1_000_000, window_ms: 60_000, add_headers: true, ..RateLimitConfig::default() }).unwrap();
+  rl_srv
+    .get_async(&rl_ctx, "/api/v1/health", |_req, res| async move {
+      res.text("ok");
+      Ok(())
+    })
+    .unwrap();
+  let req_rl = Request::get("/api/v1/health").with_remote_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)));
+  bench("inject_with_rate_limit", 15_000, || {
+    let resp = rt.block_on(rl_srv.inject(black_box(req_rl.clone())));
+    black_box(resp.status);
+  });
+
+  // 8-11: Request target, query, cookie, params_as
+  let req_long = Request::get("/api/v1/organizations/acme-corp/repositories/cordis-server/issues?state=open&page=3&limit=50&sort=updated&dir=desc&author=alice")
+    .with_header("cookie", "theme=dark; lang=en-US; tz=UTC; session_id=tok_0123456789abcdef; csrf=xyz987");
+  bench("request_has_valid_target_long", 200_000, || {
+    black_box(black_box(&req_long).has_valid_target());
+  });
+  bench("request_query_param_single", 200_000, || {
+    let r = Request::get("/api/v1/items?state=open&page=3&limit=50&sort=updated&dir=desc&author=alice");
+    black_box(r.query_param(black_box("limit")));
+  });
+  bench("request_cookie_single", 100_000, || {
+    let r = Request::get("/api/v1/items").with_header("cookie", "theme=dark; lang=en-US; tz=UTC; session_id=tok_0123456789abcdef; csrf=xyz987");
+    black_box(r.cookie(black_box("session_id")));
+  });
+
+  // params_as directly via a handler-captured request
+  let p_ctx = Context::new();
+  let p_srv = Server::new_in_memory(&p_ctx, ServerConfig::default()).unwrap();
+  let captured = std::sync::Arc::new(std::sync::Mutex::new(None::<Request>));
+  let cap_clone = std::sync::Arc::clone(&captured);
+  p_srv
+    .get(
+      &p_ctx,
+      "/orgs/:org/repos/:repo/issues/:id",
+      std::sync::Arc::new(move |req, res, _| {
+        *cap_clone.lock().unwrap() = Some(req);
+        res.text("ok");
+        Box::pin(async { Ok(None) })
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+  rt.block_on(p_srv.inject(Request::get("/orgs/acme/repos/cordis/issues/42")));
+  let req_with_params = captured.lock().unwrap().take().unwrap();
+  bench("request_params_as_struct", 50_000, || {
+    let p: IssueParams = black_box(&req_with_params).params_as().unwrap();
+    black_box(p.id);
+  });
+
+  // 12-14: Forwarded / proxy header parsing
+  bench("forwarded_parse_ip_v4_port", 500_000, || {
+    black_box(parse_ip(black_box(" 203.0.113.42:54321 ")));
+  });
+  bench("forwarded_parse_ip_v6_bracket", 200_000, || {
+    black_box(parse_ip(black_box(" [2001:db8:85a3::8a2e:370:7334]:443 ")));
+  });
+  let proxy_matcher = TrustProxyConfig::Ranges(vec!["loopback".into(), "uniquelocal".into(), "198.51.100.0/24".into()]).compile();
+  let peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+  let xff = "203.0.113.9, 198.51.100.12, 172.16.0.5, 10.0.0.2";
+  bench("forwarded_resolve_xff_4_hops", 200_000, || {
+    black_box(proxy_matcher.resolve_client_ip(black_box(peer), black_box(Some(xff))));
+  });
+
+  // 15-17: RateLimitStore & ACL
+  let store = RateLimitStore::<IpAddr>::new(&RateLimitConfig { max: 1_000_000, window_ms: 60_000, max_keys: 1024, ..RateLimitConfig::default() });
+  let ip_hit = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42));
+  let now = Instant::now();
+  store.check_at(ip_hit, now);
+  bench("rate_limit_store_hit", 300_000, || {
+    black_box(store.check_at(black_box(ip_hit), black_box(now)));
+  });
+
+  let store_evict = RateLimitStore::<IpAddr>::new(&RateLimitConfig { max: 10, window_ms: 60_000, max_keys: 256, ..RateLimitConfig::default() });
+  let mut seq = 0u32;
+  bench("rate_limit_store_miss_evict", 100_000, || {
+    seq = seq.wrapping_add(1);
+    let ip = IpAddr::V4(Ipv4Addr::from(seq));
+    black_box(store_evict.check_at(black_box(ip), black_box(now)));
+  });
+
+  let acl = AclConfig { allowed_hosts: Some(AllowedHosts::Any), deny_hosts: vec!["admin.internal.local".into(), "metadata.google.internal".into(), "evil.example.org".into()] }.compile();
+  bench("acl_allows_host_any_deny", 500_000, || {
+    black_box(acl.allows_host(black_box("api.example.com")));
+  });
+
+  // 18-22: Accept negotiation, compression selection, SSE, Cookie formatting
+  let offered = ["application/json", "text/html", "text/plain", "application/xml"];
+  let accept_hdr = "text/html, application/xhtml+xml, application/xml;q=0.9, image/avif, image/webp, */*;q=0.8";
+  bench("accept_negotiate_media_browser", 100_000, || {
+    black_box(negotiate_media_type(black_box(Some(accept_hdr)), black_box(&offered)));
+  });
+  bench("accept_negotiate_media_wildcard", 500_000, || {
+    black_box(negotiate_media_type(black_box(Some("*/*")), black_box(&offered)));
+  });
+
+  let comp_cfg = CompressionConfig::default();
+  let mut comp_hdrs = Headers::new();
+  comp_hdrs.set_str("content-type", "application/json; charset=utf-8");
+  bench("compression_select_gzip_br_zstd", 300_000, || {
+    black_box(select_compression(black_box(&comp_cfg), 200, black_box(Some("gzip, deflate, br, zstd")), black_box(&comp_hdrs), Some(4096)));
+  });
+
+  let sse_payload = "line one of event payload\nline two of event payload\nline three of event payload with some extra text";
+  bench("sse_event_multiline_frame", 200_000, || {
+    let ev = SseEvent::new().event("update").unwrap().id("42").unwrap().data(black_box(sse_payload));
+    black_box(ev.into_bytes());
+  });
+
+  let cookie_opts = CookieOptions::new().with_path("/api").with_domain("example.com").with_max_age(3600).with_http_only(true).with_secure(true).with_same_site(SameSite::Lax);
+  bench("cookie_format_set_cookie", 200_000, || {
+    black_box(format_set_cookie(black_box("session_id"), black_box("tok_0123456789abcdef"), black_box(&cookie_opts)).unwrap());
+  });
+}
+
+#[cfg(feature = "static-files")]
+#[test]
+#[ignore]
+fn bench_static_files_get() {
+  use cordis_fs::{Fs, LocalFs};
+  use cordis_server::static_files::{self, StaticConfig};
+  use std::sync::Arc;
+
+  let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+  let dir = std::env::temp_dir().join(format!("cordis-static-bench-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  std::fs::write(dir.join("1k.bin"), vec![b'a'; 1024]).unwrap();
+  std::fs::write(dir.join("4k.bin"), vec![b'b'; 4 * 1024]).unwrap();
+  std::fs::write(dir.join("32k.bin"), vec![b'c'; 32 * 1024]).unwrap();
+
+  let ctx = Context::new();
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  ctx.provide(Arc::new(fs)).unwrap();
+  let srv = Server::new_in_memory(&ctx, ServerConfig { compression: CompressionConfig { enabled: false, ..CompressionConfig::default() }, ..ServerConfig::default() }).unwrap();
+  static_files::register(&ctx, StaticConfig { root: dir.to_string_lossy().into_owned(), fallthrough: false, ..StaticConfig::default() }).unwrap();
+
+  for (name, path, expected_len) in [("static_get_1k", "/1k.bin", 1024usize), ("static_get_4k", "/4k.bin", 4 * 1024), ("static_get_32k", "/32k.bin", 32 * 1024)] {
+    let req = Request::get(path);
+    let check = rt.block_on(srv.inject(req.clone()));
+    assert_eq!(check.status, 200);
+    assert!(matches!(check.body, cordis_server::FinalizedBody::Bytes(ref b) if b.len() == expected_len));
+    bench(name, 2_000, || {
+      let resp = rt.block_on(srv.inject(black_box(req.clone())));
+      black_box(resp.status);
+    });
+  }
+
+  let _ = std::fs::remove_dir_all(&dir);
+}

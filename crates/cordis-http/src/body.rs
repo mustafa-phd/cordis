@@ -1,4 +1,5 @@
 use std::fmt;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,6 +34,15 @@ impl std::io::Write for NativeBytesWriter {
   fn flush(&mut self) -> std::io::Result<()> {
     Ok(())
   }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HttpVersion {
+  Http09,
+  Http10,
+  Http11,
+  Http2,
+  Http3,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -279,6 +289,21 @@ impl ResponseBody {
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn is_streaming(&self) -> bool { self.is_streaming }
+    #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+    pub(crate) fn take_buffered(&self) -> Option<Bytes> {
+      if self.state.cancelled.load(Ordering::Acquire) {
+        return None;
+      }
+      let mut slot = self.state.slot.lock().ok()?;
+      match slot.take() {
+        Some(BodyInner::Buffered(b)) => Some(b),
+        Some(BodyInner::Empty) => Some(Bytes::new()),
+        other => {
+          *slot = other;
+          None
+        }
+      }
+    }
     pub fn empty() -> Self { Self::wrap(BodyInner::Empty) }
     pub fn from_stream<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(s: S) -> Self { Self::wrap(BodyInner::Stream(Box::pin(s))) }
     pub fn with_max_body_bytes(mut self, max: Option<usize>) -> Self { self.max_body_bytes = max; self }
@@ -437,13 +462,15 @@ pub struct HttpResponse {
   pub url: String,
   pub body: ResponseBody,
   meta: Option<HttpRequestMeta>,
+  version: Option<HttpVersion>,
+  remote_addr: Option<SocketAddr>,
 }
 macro_rules! status_preds {
   ($($f:ident => $lo:literal .. $hi:literal),*) => { $(pub fn $f(&self) -> bool { ($lo..$hi).contains(&self.status) })* };
 }
 impl HttpResponse {
   fwd_methods! {
-    fn with_body(status: u16, status_text: impl Into<String>, body: ResponseBody) -> Self { Self { status, status_text: status_text.into(), headers: HttpHeaders::new(), url: String::new(), body, meta: None } }
+    fn with_body(status: u16, status_text: impl Into<String>, body: ResponseBody) -> Self { Self { status, status_text: status_text.into(), headers: HttpHeaders::new(), url: String::new(), body, meta: None, version: None, remote_addr: None } }
     pub fn new(s: u16, t: impl Into<String>, b: impl Into<Bytes>) -> Self { Self::with_body(s, t, ResponseBody::from_bytes(b)) }
     pub fn empty(s: u16, t: impl Into<String>) -> Self { Self::with_body(s, t, ResponseBody::empty()) }
     pub fn streaming<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(s: u16, t: impl Into<String>, st: S) -> Self { Self::with_body(s, t, ResponseBody::from_stream(st)) }
@@ -452,6 +479,10 @@ impl HttpResponse {
     pub fn with_url(mut self, u: impl Into<String>) -> Self { self.url = u.into(); self }
     pub fn with_meta(mut self, m: HttpRequestMeta) -> Self { self.meta = Some(m); self }
     pub fn with_headers(mut self, h: HttpHeaders) -> Self { self.headers = h; self }
+    pub fn with_version(mut self, v: HttpVersion) -> Self { self.version = Some(v); self }
+    pub fn with_remote_addr(mut self, addr: SocketAddr) -> Self { self.remote_addr = Some(addr); self }
+    pub fn version(&self) -> Option<HttpVersion> { self.version }
+    pub fn remote_addr(&self) -> Option<SocketAddr> { self.remote_addr }
     pub fn content_length(&self) -> Option<u64> { self.body.content_length() }
     pub fn stream(&self) -> BoxByteStream { self.body.into_stream() }
     pub fn cancel(&self) { self.body.cancel() }

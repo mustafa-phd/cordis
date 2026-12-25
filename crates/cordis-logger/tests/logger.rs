@@ -2047,3 +2047,219 @@ fn coalesced_batch_encode_errors_preserve_prior_records_and_error_slot() {
   assert_eq!(pexp.last_error().as_deref(), Some(inter_err.as_str()), "flushing coalesced Postcard batch must not clear recorded encode error");
   assert_eq!(decode_postcard_frames(&std::fs::read(&pc_path).unwrap()), expected, "all valid coalesced Postcard frames must be preserved");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn msg_pool_recycles_arc_message_for_async_file_and_console_exporters() {
+  const CHILD_ENV: &str = "CORDIS_TEST_MSG_POOL_CONSOLE_CHILD";
+
+  struct PtrObserverExporter {
+    config: ExporterConfig,
+    ptrs: Mutex<Vec<usize>>,
+    strong_counts: Mutex<Vec<usize>>,
+  }
+  impl PtrObserverExporter {
+    fn new() -> Self {
+      Self { config: ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8()), ptrs: Mutex::new(Vec::new()), strong_counts: Mutex::new(Vec::new()) }
+    }
+    fn assert_recycled(&self, expected: usize, label: &str) {
+      let ptrs = self.ptrs.lock().unwrap();
+      let counts = self.strong_counts.lock().unwrap();
+      assert_eq!(ptrs.len(), expected, "{label}: unexpected record count");
+      assert!(counts.iter().all(|&c| c == 1), "{label}: expected Arc::strong_count == 1 on caller thread (pre-encoding), got {counts:?}");
+      assert!(ptrs.windows(2).all(|w| w[0] == w[1]), "{label}: expected MSG_POOL to recycle the same Arc<Message> pointer across calls, got {ptrs:?}");
+    }
+  }
+  impl Exporter for PtrObserverExporter {
+    fn config(&self) -> ExporterConfig {
+      self.config.clone()
+    }
+    fn export(&self, _msg: &Message) -> Result<(), String> {
+      Ok(())
+    }
+    fn export_shared(&self, msg: &Arc<Message>) -> Result<(), String> {
+      self.ptrs.lock().unwrap().push(Arc::as_ptr(msg) as usize);
+      self.strong_counts.lock().unwrap().push(Arc::strong_count(msg));
+      Ok(())
+    }
+  }
+
+  let verify_with_exporter = |exp: Arc<dyn Exporter>, label: &str| {
+    let svc = service_clean();
+    let observer = Arc::new(PtrObserverExporter::new());
+    svc.register_exporter(exp);
+    svc.register_exporter(observer.clone());
+    let log = svc.logger("pool:test");
+    for i in 0..16u64 {
+      log.info(vec![LogValue::from("steady-state"), LogValue::Uint(i)]);
+    }
+    svc.flush();
+    observer.assert_recycled(16, label);
+  };
+
+  if std::env::var_os(CHILD_ENV).is_some() {
+    for (fmt_name, fmt) in [("pretty", OutputFormat::Pretty), ("postcard", OutputFormat::Postcard)] {
+      let shared_cfg = ExporterConfig::new().with_format(fmt).with_backpressure(BackpressureMode::Block).with_default_level(LoggerLevel::Trace.as_u8());
+      verify_with_exporter(Arc::new(ConsoleExporter::with_config(shared_cfg)), &format!("shared-console-{fmt_name}"));
+
+      let dedicated_cfg = ExporterConfig::new().with_format(fmt).with_queue_capacity(64).with_backpressure(BackpressureMode::Block).with_default_level(LoggerLevel::Trace.as_u8());
+      verify_with_exporter(Arc::new(ConsoleExporter::with_config(dedicated_cfg)), &format!("dedicated-console-{fmt_name}"));
+    }
+    std::process::exit(0);
+  }
+
+  let dir = TempDir::new("msg-pool-recycle");
+  for (fmt_name, fmt) in [("pretty", OutputFormat::Pretty), ("postcard", OutputFormat::Postcard)] {
+    let path = dir.path().join(format!("pool-{fmt_name}.log"));
+    let cfg = ExporterConfig::new().with_format(fmt).with_backpressure(BackpressureMode::Block).with_default_level(LoggerLevel::Trace.as_u8());
+    let fexp = Arc::new(FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(cfg).with_rotation(RotationPolicy::None)).unwrap());
+    verify_with_exporter(fexp, &format!("file-none-{fmt_name}"));
+  }
+
+  let exe = std::env::current_exe().unwrap();
+  let output = Command::new(exe).args(["--exact", "msg_pool_recycles_arc_message_for_async_file_and_console_exporters", "--nocapture", "--test-threads=1"]).env(CHILD_ENV, "1").output().unwrap();
+  assert!(output.status.success(), "console MSG_POOL subprocess failed: status={:?}, stderr={}", output.status, String::from_utf8_lossy(&output.stderr));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn shared_console_worker_coalesces_without_crossing_stdout_stderr_or_error_slots() {
+  const CHILD_ENV: &str = "CORDIS_TEST_SHARED_CONSOLE_COALESCE_CHILD";
+
+  if std::env::var_os(CHILD_ENV).is_some() {
+    println!();
+    // 1. Alternating contiguous stdout and stderr runs on ConsoleWorker::Shared.
+    let cfg = ExporterConfig::new().with_timestamps(false).with_backpressure(BackpressureMode::Block).with_default_level(LoggerLevel::Trace.as_u8());
+    let exp = ConsoleExporter::with_config(cfg);
+    let runs: &[(LoggerType, usize)] = &[(LoggerType::Info, 4), (LoggerType::Warn, 3), (LoggerType::Debug, 5), (LoggerType::Error, 2), (LoggerType::Info, 1), (LoggerType::Error, 1)];
+    let mut seq = 0u64;
+    for &(kind, count) in runs {
+      for _ in 0..count {
+        seq += 1;
+        exp.export(&make_msg(seq, seq, "coal", kind, &format!("rec-{seq:02}"))).unwrap();
+      }
+    }
+    exp.flush();
+    assert_eq!(exp.dropped_count(), 0);
+    assert_eq!(exp.last_error(), None);
+
+    // 2. Two distinct shared ConsoleExporters preserve independent ErrorSlot tracking.
+    let exp_a = ConsoleExporter::with_config(ExporterConfig::new().with_format(OutputFormat::Json).with_backpressure(BackpressureMode::Block));
+    let exp_b = ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false).with_backpressure(BackpressureMode::Block));
+    exp_b.export(&make_msg(100, 100, "iso", LoggerType::Info, "b-before")).unwrap();
+    let mut bad_a = make_msg(101, 101, "iso", LoggerType::Info, "a-bad");
+    bad_a.args.push(LogValue::Float(f64::NAN));
+    let err_a = exp_a.export(&bad_a).unwrap_err();
+    exp_b.export(&make_msg(102, 102, "iso", LoggerType::Info, "b-after")).unwrap();
+    exp_a.flush();
+    exp_b.flush();
+    assert_eq!(exp_a.last_error().as_deref(), Some(err_a.as_str()), "writes on sibling shared exporter must not clear exp_a error");
+    assert_eq!(exp_b.last_error(), None, "error on sibling shared exporter must not leak into exp_b");
+    std::process::exit(0);
+  }
+
+  let exe = std::env::current_exe().unwrap();
+  let output =
+    Command::new(exe).args(["--exact", "shared_console_worker_coalesces_without_crossing_stdout_stderr_or_error_slots", "--nocapture", "--test-threads=1"]).env(CHILD_ENV, "1").output().unwrap();
+  assert!(output.status.success(), "subprocess failed: status={:?}, stderr={}", output.status, String::from_utf8_lossy(&output.stderr));
+
+  let stdout_lines: Vec<&str> = std::str::from_utf8(&output.stdout).unwrap().lines().filter(|l| l.contains(" coal ") || l.contains(" iso ")).collect();
+  let stderr_lines: Vec<&str> = std::str::from_utf8(&output.stderr).unwrap().lines().filter(|l| l.contains(" coal ") || l.contains(" iso ")).collect();
+  assert_eq!(
+    stdout_lines,
+    vec![
+      "[I] coal rec-01", "[I] coal rec-02", "[I] coal rec-03", "[I] coal rec-04", "[D] coal rec-08", "[D] coal rec-09", "[D] coal rec-10", "[D] coal rec-11", "[D] coal rec-12", "[I] coal rec-15",
+      "[I] iso b-before", "[I] iso b-after",
+    ],
+    "stdout must contain only stdout records in exact order"
+  );
+  assert_eq!(
+    stderr_lines,
+    vec!["[W] coal rec-05", "[W] coal rec-06", "[W] coal rec-07", "[E] coal rec-13", "[E] coal rec-14", "[E] coal rec-16"],
+    "stderr must contain only stderr records in exact order"
+  );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn rotation_policy_none_output_parity_and_postcard_frame_parity() {
+  let dir = TempDir::new("parity-none-postcard");
+  let base_ts = DAY_MS + 10_000;
+  let parent = Arc::new(BTreeMap::from([("env".into(), LogValue::from("prod")), ("shared".into(), LogValue::Int(-7))]));
+  let messages = vec![
+    Message {
+      sn: 1,
+      ts: base_ts,
+      name: Arc::from("svc:api"),
+      kind: LoggerType::Info,
+      level: LoggerLevel::Info.as_u8(),
+      args: vec![LogValue::from("hello world"), LogValue::Int(-42), LogValue::Uint(99), LogValue::Float(3.5), LogValue::Bool(true), LogValue::Null],
+      bindings: Bindings::from_parent(Arc::clone(&parent)),
+    },
+    Message {
+      sn: 2,
+      ts: base_ts + 5,
+      name: Arc::from("auth role=admin"),
+      kind: LoggerType::Warn,
+      level: LoggerLevel::Warn.as_u8(),
+      args: vec![LogValue::from("line1\r\n[E] esc\x1b[31m café 日本語"), LogValue::from("")],
+      bindings: Bindings::from(BTreeMap::from([("k=1".into(), LogValue::from("v\"2")), ("plain".into(), LogValue::Bool(false))])),
+    },
+    Message { sn: 3, ts: base_ts + 10, name: Arc::from("empty"), kind: LoggerType::Debug, level: LoggerLevel::Debug.as_u8(), args: Vec::new(), bindings: Bindings::default() },
+    Message {
+      sn: 4,
+      ts: base_ts + 15,
+      name: Arc::from("bulk"),
+      kind: LoggerType::Error,
+      level: LoggerLevel::Error.as_u8(),
+      args: vec![LogValue::from("Z".repeat(8192))],
+      bindings: Bindings::default(),
+    },
+  ];
+
+  let configs = vec![
+    ("pretty-plain", ExporterConfig::new().with_format(OutputFormat::Pretty).with_timestamps(false).with_ansi(false).with_backpressure(BackpressureMode::Block)),
+    ("pretty-ansi", ExporterConfig::new().with_format(OutputFormat::Pretty).with_timestamps(true).with_ansi(true).with_backpressure(BackpressureMode::Block)),
+    ("postcard", ExporterConfig::new().with_format(OutputFormat::Postcard).with_backpressure(BackpressureMode::Block)),
+    #[cfg(feature = "json")]
+    ("json", ExporterConfig::new().with_format(OutputFormat::Json).with_backpressure(BackpressureMode::Block)),
+  ];
+
+  for (label, cfg) in configs {
+    let none_path = dir.path().join(format!("{label}-none.out"));
+    let daily_path = dir.path().join(format!("{label}-daily.out"));
+    let none_exp = FileExporter::new(FileExporterConfig::new(&none_path).with_exporter_config(cfg.clone()).with_rotation(RotationPolicy::None)).unwrap();
+    let daily_exp = FileExporter::new(FileExporterConfig::new(&daily_path).with_exporter_config(cfg.clone()).with_rotation(RotationPolicy::Daily)).unwrap();
+
+    let opts = FormatOptions::from_config(&cfg);
+    let mut expected = Vec::new();
+    let mut scratch = EncodeScratch::new(128);
+    for msg in &messages {
+      none_exp.export(msg).unwrap();
+      daily_exp.export(msg).unwrap();
+      let direct = encode_record(opts, msg).unwrap();
+      encode_record_into(opts, msg, &mut scratch).unwrap();
+      assert_eq!(scratch.as_bytes(), direct.as_slice(), "{label}: encode_record_into must match encode_record");
+      expected.extend_from_slice(&direct);
+    }
+    none_exp.flush();
+    daily_exp.flush();
+
+    let none_bytes = std::fs::read(&none_path).unwrap();
+    let daily_bytes = std::fs::read(&daily_path).unwrap();
+    assert_eq!(none_bytes, daily_bytes, "{label}: RotationPolicy::None must match RotationPolicy::Daily byte-for-byte");
+    assert_eq!(none_bytes, expected, "{label}: file output must match direct encode_record byte-for-byte");
+
+    if cfg.format == OutputFormat::Postcard {
+      assert_eq!(decode_postcard_frames(&none_bytes), messages, "Postcard frames must round-trip all messages identically");
+      let mut rest = none_bytes.as_slice();
+      for msg in &messages {
+        let frame_len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+        let payload = &rest[4..4 + frame_len];
+        assert_eq!(payload, msg.to_postcard().unwrap().as_slice(), "direct VecFlavor payload must match Message::to_postcard() byte-for-byte");
+        rest = &rest[4 + frame_len..];
+      }
+      assert!(rest.is_empty());
+    }
+  }
+}

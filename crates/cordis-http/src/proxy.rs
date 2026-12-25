@@ -1,5 +1,5 @@
 use std::borrow::{Borrow, Cow};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
@@ -13,7 +13,27 @@ use url::Url;
 
 use crate::error::HttpError;
 use crate::security::{normalize_hostname, normalize_hostname_cow, normalize_ip};
-use crate::url::{decode_percent_strict, sanitize_parsed_url, sanitize_url};
+use crate::url::{decode_percent_strict_cow, sanitize_parsed_url, sanitize_url};
+
+pub(crate) fn encode_basic_auth(user: &str, pass: &str) -> String {
+  let raw_len = user.len() + 1 + pass.len();
+  let mut out = String::with_capacity(6 + raw_len.div_ceil(3) * 4);
+  out.push_str("Basic ");
+  if raw_len <= 256 {
+    let mut stack = [0u8; 256];
+    stack[..user.len()].copy_from_slice(user.as_bytes());
+    stack[user.len()] = b':';
+    stack[user.len() + 1..raw_len].copy_from_slice(pass.as_bytes());
+    BASE64_STANDARD.encode_string(&stack[..raw_len], &mut out);
+  } else {
+    let mut buf = Vec::with_capacity(raw_len);
+    buf.extend_from_slice(user.as_bytes());
+    buf.push(b':');
+    buf.extend_from_slice(pass.as_bytes());
+    BASE64_STANDARD.encode_string(&buf, &mut out);
+  }
+  out
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedProxy {
@@ -47,9 +67,12 @@ impl ResolvedProxy {
     };
     let raw_host = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(|| HttpError::config_error("proxy URL missing host"))?;
     let authorization = if !parsed.username().is_empty() || parsed.password().is_some() {
-      let user = decode_percent_strict(parsed.username()).map_err(|e| HttpError::config_error(format!("invalid proxy username encoding: {e}")))?;
-      let pass = parsed.password().map(decode_percent_strict).transpose().map_err(|e| HttpError::config_error(format!("invalid proxy password encoding: {e}")))?.unwrap_or_default();
-      Some(format!("Basic {}", BASE64_STANDARD.encode(format!("{user}:{pass}").as_bytes())))
+      let user = decode_percent_strict_cow(parsed.username()).map_err(|e| HttpError::config_error(format!("invalid proxy username encoding: {e}")))?;
+      let pass = match parsed.password() {
+        Some(p) => decode_percent_strict_cow(p).map_err(|e| HttpError::config_error(format!("invalid proxy password encoding: {e}")))?,
+        None => Cow::Borrowed(""),
+      };
+      Some(encode_basic_auth(&user, &pass))
     } else {
       None
     };
@@ -240,10 +263,15 @@ pub struct HostPatternSet {
   wildcard: bool,
   ips: PortTable<IpAddr>,
   exact: PortTable<String>,
+  min_exact_len: usize,
+  max_exact_len: usize,
+  exact_len_mask: u64,
+  exact_last_mask: u128,
   suffixes: PortTable<String>,
   min_suffix_len: usize,
   max_suffix_len: usize,
   suffix_len_mask: u64,
+  suffix_last_mask: u128,
   any_v4: bool,
   any_v6: bool,
   v4_cidrs: Vec<(u32, u32)>,
@@ -254,6 +282,21 @@ enum ParsedHost<'a> {
   Domain(Cow<'a, str>, Option<u16>),
 }
 impl HostPatternSet {
+  fn insert_exact(&mut self, domain: String, port: Option<u16>) {
+    let len = domain.len();
+    if self.exact.is_empty() {
+      self.min_exact_len = len;
+      self.max_exact_len = len;
+    } else {
+      self.min_exact_len = self.min_exact_len.min(len);
+      self.max_exact_len = self.max_exact_len.max(len);
+    }
+    self.exact_len_mask |= 1u64 << (len & 63);
+    if let Some(&last) = domain.as_bytes().last() {
+      self.exact_last_mask |= 1u128 << (last & 127);
+    }
+    self.exact.insert_port(domain, port);
+  }
   fn insert_suffix(&mut self, domain: String, port: Option<u16>) {
     let len = domain.len();
     if self.suffixes.is_empty() {
@@ -264,12 +307,27 @@ impl HostPatternSet {
       self.max_suffix_len = self.max_suffix_len.max(len);
     }
     self.suffix_len_mask |= 1u64 << (len & 63);
+    if let Some(&last) = domain.as_bytes().last() {
+      self.suffix_last_mask |= 1u128 << (last & 127);
+    }
     self.suffixes.insert_port(domain, port);
   }
   fn parse_host_token(raw: &str) -> Option<ParsedHost<'_>> {
     let s = raw.trim();
     let bytes = s.as_bytes();
-    if bytes.is_empty() || bytes.iter().any(|&b| b == b',' || b.is_ascii_whitespace() || b.is_ascii_control()) || (!s.is_ascii() && s.chars().any(|c| c.is_whitespace() || c.is_control())) {
+    if bytes.is_empty() {
+      return None;
+    }
+    let mut non_ascii = false;
+    for &b in bytes {
+      if b == b',' || b <= 0x20 || b == 0x7F {
+        return None;
+      }
+      if b >= 0x80 {
+        non_ascii = true;
+      }
+    }
+    if non_ascii && s.chars().any(|c| c.is_whitespace() || c.is_control()) {
       return None;
     }
     if bytes[0] == b'[' {
@@ -328,10 +386,22 @@ impl HostPatternSet {
   }
   #[inline]
   fn matches_domain(&self, norm: &str, port: Option<u16>) -> bool {
-    if !self.exact.is_empty() && self.exact.get(norm).is_some_and(|pm| pm.matches(port)) {
+    let bytes = norm.as_bytes();
+    let len = bytes.len();
+    if len == 0 {
+      return false;
+    }
+    let last_bit = 1u128 << (bytes[len - 1] & 127);
+    if !self.exact.is_empty()
+      && len >= self.min_exact_len
+      && len <= self.max_exact_len
+      && (self.exact_len_mask & (1u64 << (len & 63))) != 0
+      && (self.exact_last_mask & last_bit) != 0
+      && self.exact.get(norm).is_some_and(|pm| pm.matches(port))
+    {
       return true;
     }
-    if self.suffixes.is_empty() || norm.len() <= self.min_suffix_len {
+    if self.suffixes.is_empty() || len <= self.min_suffix_len || (self.suffix_last_mask & last_bit) == 0 {
       return false;
     }
     let mut rest = norm;
@@ -376,14 +446,14 @@ impl HostPatternSet {
           if domain.is_empty() || domain.contains('*') {
             return Err(format!("invalid host in no_proxy entry '{entry}'"));
           }
-          self.exact.insert_port(domain.to_owned(), port);
+          self.insert_exact(domain.to_owned(), port);
           self.insert_suffix(domain.to_owned(), port);
         } else if let Some(suf) = host.strip_prefix("*.") {
           if !suf.is_empty() && !suf.contains('*') {
             self.insert_suffix(suf.to_owned(), None);
           }
         } else if !host.contains('*') {
-          self.exact.insert_port(host.into_owned(), None);
+          self.insert_exact(host.into_owned(), None);
         }
       }
     }
@@ -408,22 +478,37 @@ impl HostPatternSet {
     match host {
       url::Host::Ipv4(v4) => self.matches_ip(IpAddr::V4(v4), port),
       url::Host::Ipv6(v6) => self.matches_ip(IpAddr::V6(v6), port),
-      url::Host::Domain(raw) => self.matches_domain(normalize_hostname_cow(raw).as_ref(), port),
+      url::Host::Domain(raw) => {
+        let trimmed = raw.strip_suffix('.').map_or(raw, |s| s.trim_end_matches('.'));
+        self.matches_domain(trimmed, port)
+      }
     }
   }
 }
 
 thread_local! {
-  static NO_PROXY_TLS_CACHE: RefCell<Option<(String, Arc<HostPatternSet>)>> = const { RefCell::new(None) };
+  static NO_PROXY_TLS_CACHE: RefCell<[(String, Option<Arc<HostPatternSet>>); 4]> = RefCell::new(std::array::from_fn(|_| (String::new(), None)));
+  static NO_PROXY_TLS_IDX: Cell<usize> = const { Cell::new(0) };
 }
 static NO_PROXY_GLOBAL_CACHE: LazyLock<Mutex<cordis_core::LruCache<String, Arc<HostPatternSet>>>> = LazyLock::new(|| Mutex::new(cordis_core::LruCache::with_capacity(64)));
+
+fn store_no_proxy_tls(trimmed: &str, arc: Arc<HostPatternSet>) {
+  NO_PROXY_TLS_CACHE.with(|c| {
+    let idx = NO_PROXY_TLS_IDX.with(|i| {
+      let cur = i.get();
+      i.set((cur + 1) & 3);
+      cur
+    });
+    c.borrow_mut()[idx] = (trimmed.to_owned(), Some(arc));
+  });
+}
 
 fn compile_and_cache_no_proxy(trimmed: &str) -> Result<Option<Arc<HostPatternSet>>, String> {
   if let Ok(mut guard) = NO_PROXY_GLOBAL_CACHE.lock()
     && let Some(hit) = guard.get(trimmed)
   {
     let arc = Arc::clone(hit);
-    NO_PROXY_TLS_CACHE.with(|c| *c.borrow_mut() = Some((trimmed.to_owned(), Arc::clone(&arc))));
+    store_no_proxy_tls(trimmed, Arc::clone(&arc));
     return Ok(Some(arc));
   }
   let (mut set, mut cidrs) = (HostPatternSet::default(), Vec::new());
@@ -438,7 +523,7 @@ fn compile_and_cache_no_proxy(trimmed: &str) -> Result<Option<Arc<HostPatternSet
   if let Ok(mut guard) = NO_PROXY_GLOBAL_CACHE.lock() {
     guard.insert(trimmed.to_owned(), Arc::clone(&arc));
   }
-  NO_PROXY_TLS_CACHE.with(|c| *c.borrow_mut() = Some((trimmed.to_owned(), Arc::clone(&arc))));
+  store_no_proxy_tls(trimmed, Arc::clone(&arc));
   Ok(Some(arc))
 }
 
@@ -447,7 +532,7 @@ pub(crate) fn parse_no_proxy_matcher(rules: &str) -> Result<Option<Arc<HostPatte
   if trimmed.is_empty() {
     return Ok(None);
   }
-  if let Some(hit) = NO_PROXY_TLS_CACHE.with(|c| c.borrow().as_ref().filter(|(k, _)| k.as_str() == trimmed).map(|(_, v)| Arc::clone(v))) {
+  if let Some(hit) = NO_PROXY_TLS_CACHE.with(|c| c.borrow().iter().find_map(|(k, v)| (k.as_str() == trimmed).then(|| v.as_ref().map(Arc::clone)).flatten())) {
     return Ok(Some(hit));
   }
   compile_and_cache_no_proxy(trimmed)
@@ -459,7 +544,7 @@ fn matches_no_proxy_cached(rules: &str, url: &Url) -> Result<bool, String> {
   if trimmed.is_empty() {
     return Ok(false);
   }
-  if let Some(matched) = NO_PROXY_TLS_CACHE.with(|c| c.borrow().as_ref().filter(|(k, _)| k.as_str() == trimmed).map(|(_, v)| v.matches_url(url))) {
+  if let Some(matched) = NO_PROXY_TLS_CACHE.with(|c| c.borrow().iter().find_map(|(k, v)| (k.as_str() == trimmed).then(|| v.as_deref().map(|m| m.matches_url(url))).flatten())) {
     return Ok(matched);
   }
   Ok(compile_and_cache_no_proxy(trimmed)?.is_some_and(|m| m.matches_url(url)))

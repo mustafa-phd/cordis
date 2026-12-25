@@ -19,15 +19,15 @@ use crate::safe_open::{CapDir, is_symlink_io_error, open_dir_nofollow};
 use crate::signature::{
   TrustStore, VerifiedWasmArtifact, WasmSignedEnvelope, WasmTrustPolicy, decode_wasm_envelope, manifest_canonical_digest, verify_wasm_envelope_with_digest, wasm_signature_sidecar_path,
 };
-use cordis_core::lock::lock;
+use cordis_core::lock::{lock, read, write};
 use cordis_core::{Component, CoreError, EffectOutput, Inject, LruCache};
 use cordis_integrity::{Blake3Hash, IntegrityError, IntegrityLedger, MlDsa65PublicKey, blake3_hash};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use wasmtime::component::{Component as WasmComponent, Linker};
 use wasmtime::{Cache, Engine};
 
@@ -167,6 +167,7 @@ pub struct WasmPluginLoader {
   trust_store: Arc<TrustStore>,
   ledger: Arc<Mutex<IntegrityLedger>>,
   component_cache: Arc<Mutex<LruCache<Blake3Hash, CachedCompiledPlugin>>>,
+  last_compiled: Arc<RwLock<Option<(Blake3Hash, CachedCompiledPlugin)>>>,
   in_flight: InFlightCompileMap,
   tick_epoch: Arc<AtomicU64>,
   epoch_tick_interval: Option<Duration>,
@@ -217,6 +218,7 @@ impl WasmPluginLoader {
       trust_store: Arc::new(TrustStore::new()),
       ledger: Arc::new(Mutex::new(IntegrityLedger::new())),
       component_cache: Arc::new(Mutex::new(LruCache::with_capacity(cap))),
+      last_compiled: Arc::new(RwLock::new(None)),
       in_flight: Arc::new(Mutex::new(HashMap::new())),
       tick_epoch: built.tick_epoch,
       epoch_tick_interval: built.epoch_tick_interval,
@@ -419,10 +421,29 @@ impl WasmPluginLoader {
     self.lock_cache().len()
   }
   pub fn evict_cached_component(&self, bytes: &[u8]) -> bool {
-    self.lock_cache().remove(&blake3_hash(bytes)).is_some()
+    let digest = blake3_hash(bytes);
+    {
+      let mut last = write(&self.last_compiled);
+      if last.as_ref().is_some_and(|(d, _)| *d == digest) {
+        *last = None;
+      }
+    }
+    self.lock_cache().remove(&digest).is_some()
   }
   pub fn clear_component_cache(&self) {
+    *write(&self.last_compiled) = None;
     self.lock_cache().clear();
+  }
+  #[inline]
+  fn lookup_cached_component(&self, digest: &Blake3Hash) -> Option<CachedCompiledPlugin> {
+    if let Some((d, c)) = read(&self.last_compiled).as_ref()
+      && d == digest
+    {
+      return Some(c.clone());
+    }
+    let found = self.lock_cache().get(digest).cloned()?;
+    *write(&self.last_compiled) = Some((*digest, found.clone()));
+    Some(found)
   }
   fn lock_cache(&self) -> std::sync::MutexGuard<'_, LruCache<Blake3Hash, CachedCompiledPlugin>> {
     lock(&self.component_cache)
@@ -615,7 +636,7 @@ impl WasmPluginLoader {
     let PreparedWasmModule { bytes, meta } = prepared;
     let digest = meta.digest;
     self.check_wasm_bytes_len(&meta.name, &bytes)?;
-    if let Some(c) = self.lock_cache().get(&digest).cloned() {
+    if let Some(c) = self.lookup_cached_component(&digest) {
       drop(bytes);
       return Ok(meta.into_compiled(c));
     }
@@ -671,6 +692,7 @@ impl WasmPluginLoader {
             } else {
               let entry = CachedCompiledPlugin { plugin_pre: Arc::new(pre) };
               cache.insert(digest, entry.clone());
+              *write(&self.last_compiled) = Some((digest, entry.clone()));
               entry
             }
           };
@@ -691,6 +713,28 @@ impl WasmPluginLoader {
   /// Compiles a WASM plugin from bytes or a `.wasm` file with optional signature envelope, manifest, and skip-if-digest caching.
   pub async fn compile(&self, source: WasmSource, options: CompileOptions) -> Result<Option<CompiledWasmPlugin>, WasmHostError> {
     const INLINE_PREPARE_MAX_BYTES: usize = 256 * 1024;
+    if self.trust_policy != WasmTrustPolicy::Strict
+      && options.envelope.is_none()
+      && options.manifest.is_none()
+      && let WasmSource::Bytes { ref name, ref bytes } = source
+      && bytes.len() <= INLINE_PREPARE_MAX_BYTES
+    {
+      self.check_wasm_bytes_len(name, bytes)?;
+      let digest = blake3_hash(bytes);
+      if options.skip_if_digest.is_some_and(|d| d != Blake3Hash::ZERO && d == digest) {
+        return Ok(None);
+      }
+      if let Some(c) = self.lookup_cached_component(&digest) {
+        let WasmSource::Bytes { name, .. } = source else {
+          return Ok(None);
+        };
+        return Ok(Some(CompiledWasmPlugin { name, digest, signer_key_id: None, verified_manifest_digest: None, plugin_pre: c.plugin_pre }));
+      }
+      let WasmSource::Bytes { name, bytes } = source else {
+        return Ok(None);
+      };
+      return self.compile_verified_bytes_async_inner(PreparedWasmModule { bytes, meta: PreparedWasmMeta { name, digest, signer: None, verified_manifest_digest: None } }).await.map(Some);
+    }
     let run_inline = matches!(&source, WasmSource::Bytes { bytes, .. } if bytes.len() <= INLINE_PREPARE_MAX_BYTES)
       && self.trust_policy != WasmTrustPolicy::Strict
       && options.envelope.is_none()
@@ -798,7 +842,7 @@ impl WasmPluginLoader {
       variables_store: self.variables_store.clone(),
       fs_root: fs_root.map(Arc::from),
       log_sink: self.log_sink.clone(),
-      capabilities,
+      capabilities: Arc::new(capabilities),
       capability_source,
       manifest_schema,
       observer,
@@ -814,7 +858,6 @@ impl WasmPluginLoader {
         if let Some(schema) = spec.manifest_schema.as_deref() {
           validate_manifest_config_bytes(schema, &spec.plugin_name, &config_bytes)?;
         }
-        let (event_tx, event_rx) = mpsc::channel(spec.limits.event_queue_capacity.max(1));
         let aborted = Arc::new(AtomicBool::new(false));
         let (ea, aa) = (spec.engine.clone(), Arc::clone(&aborted));
         ctx.fiber().signal().on_abort(move || {
@@ -824,15 +867,13 @@ impl WasmPluginLoader {
         let handle_slot = WasmPluginHandleSlot::new();
         let resources = PluginResourceRegistry::new(&ctx, spec.limits.max_subscriptions, spec.limits.max_provided_services);
         let delivery_stack = current_active_plugin_stack();
-        let event_delivery = LazyEventDelivery::new(event_rx, ctx.clone(), spec.observer.clone(), handle_slot.clone(), delivery_stack);
+        let event_delivery = LazyEventDelivery::new(spec.limits.event_queue_capacity.max(1), ctx.clone(), spec.observer.clone(), handle_slot.clone(), delivery_stack);
         let root_ctx = ctx.root();
-        let wire = super::wire::Wire::for_context(&root_ctx).ok();
         let factory = InstanceFactory {
           spec: Arc::clone(&spec),
           ctx: ctx.clone(),
           root_ctx,
-          wire,
-          event_tx,
+          wire: None,
           event_delivery: Arc::clone(&event_delivery),
           handle_slot: handle_slot.clone(),
           resources: Arc::clone(&resources),
@@ -878,14 +919,16 @@ impl WasmPluginLoader {
             host.disposing.store(true, Ordering::Release);
             let _ = host.dispose_tx.send(true);
             host.factory.aborted.store(true, Ordering::Release);
-            spec.engine.increment_epoch();
             slot.clear();
             host.resources.close();
             event_delivery.shutdown().await;
             let drain_permits = u32::try_from(host.max_concurrent).unwrap_or(u32::MAX);
             let _all_permits = match host.permits.try_acquire_many(drain_permits) {
               Ok(permits) => Some(Ok(permits)),
-              Err(_) => run_with_timeout(spec.limits.max_call_duration, host.permits.acquire_many(drain_permits)).await.ok(),
+              Err(_) => {
+                spec.engine.increment_epoch();
+                run_with_timeout(spec.limits.max_call_duration, host.permits.acquire_many(drain_permits)).await.ok()
+              }
             };
             let live_instances = std::mem::take(&mut *lock(&host.idle));
             let mut dispose_err = None;

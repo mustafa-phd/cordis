@@ -271,12 +271,31 @@ impl NamedShard {
   }
 }
 
+#[derive(Clone)]
+struct TypedEntry {
+  provider_is_root: bool,
+  value: AnyArc,
+  check: Option<ValueCheckFn>,
+  binding_id: u64,
+  provider: Fiber,
+}
+impl TypedEntry {
+  #[inline]
+  fn from_slot(e: &SlotEntry) -> Self {
+    Self { provider_is_root: e.provider_is_root, value: Arc::clone(&e.value), check: e.check, binding_id: e.binding.id, provider: e.provider.clone() }
+  }
+  #[inline(always)]
+  fn visible_to(&self, ctx: &Context) -> bool {
+    self.provider_is_root || self.provider.is_ready() || self.provider.is_ancestor_of(ctx.fiber())
+  }
+}
+
 #[derive(Clone, Default)]
 enum TypedShard {
   #[default]
   Empty,
-  Single(TypeId, RealmId, Arc<SlotEntry>),
-  Map(FastMap<(TypeId, RealmId), Arc<SlotEntry>>),
+  Single(TypeId, RealmId, TypedEntry),
+  Map(FastMap<(TypeId, RealmId), TypedEntry>),
 }
 impl TypedShard {
   #[inline(always)]
@@ -284,7 +303,7 @@ impl TypedShard {
     matches!(self, Self::Empty)
   }
   #[inline(always)]
-  fn get(&self, tid: TypeId, realm: RealmId) -> Option<&Arc<SlotEntry>> {
+  fn get(&self, tid: TypeId, realm: RealmId) -> Option<&TypedEntry> {
     match self {
       Self::Single(t, r, e) if *t == tid && *r == realm => Some(e),
       Self::Map(m) => Self::get_map(m, tid, realm),
@@ -292,10 +311,10 @@ impl TypedShard {
     }
   }
   #[inline(never)]
-  fn get_map(m: &FastMap<(TypeId, RealmId), Arc<SlotEntry>>, tid: TypeId, realm: RealmId) -> Option<&Arc<SlotEntry>> {
+  fn get_map(m: &FastMap<(TypeId, RealmId), TypedEntry>, tid: TypeId, realm: RealmId) -> Option<&TypedEntry> {
     m.get(&(tid, realm))
   }
-  fn insert(&mut self, tid: TypeId, realm: RealmId, entry: Arc<SlotEntry>) {
+  fn insert(&mut self, tid: TypeId, realm: RealmId, entry: TypedEntry) {
     match self {
       Self::Empty => *self = Self::Single(tid, realm, entry),
       Self::Single(t, r, e) if *t == tid && *r == realm => *e = entry,
@@ -582,13 +601,13 @@ impl ServiceRegistryInner {
   fn remove_type_slot(&self, shard_idx: usize, tid: TypeId, realm: RealmId, binding_id: u64) -> Option<Arc<TypedShard>> {
     let slot = &self.by_type[shard_idx];
     let cur = slot.load();
-    cur.get(tid, realm).is_some_and(|e| e.binding.id == binding_id).then(|| {
+    cur.get(tid, realm).is_some_and(|e| e.binding_id == binding_id).then(|| {
       let mut next = (**cur).clone();
       next.remove(tid, realm);
       slot.swap(if next.is_empty() { Arc::clone(&EMPTY_TYPED_SHARD) } else { Arc::new(next) })
     })
   }
-  fn insert_type_slot(&self, shard_idx: usize, tid: TypeId, realm: RealmId, entry: Arc<SlotEntry>) -> Arc<TypedShard> {
+  fn insert_type_slot(&self, shard_idx: usize, tid: TypeId, realm: RealmId, entry: TypedEntry) -> Arc<TypedShard> {
     let t_slot = &self.by_type[shard_idx];
     let mut next_typed = (**t_slot.load()).clone();
     next_typed.insert(tid, realm, entry);
@@ -598,7 +617,7 @@ impl ServiceRegistryInner {
     let n_slot = &self.by_name[shard_idx];
     let mut next_name = (**n_slot.load()).clone();
     let old_typed = if let Some(tid) = typed_key {
-      let old = self.insert_type_slot(shard_idx, tid, realm, Arc::clone(&entry));
+      let old = self.insert_type_slot(shard_idx, tid, realm, TypedEntry::from_slot(&entry));
       next_name.insert(name_hash, Arc::clone(name), realm, entry);
       Some(old)
     } else {
@@ -637,6 +656,9 @@ impl ServiceRegistryInner {
     self.watcher_count.store(watchers.len(), Ordering::Release);
   }
   pub(super) fn notify_service_change(&self, ctx: &Context, name: &str, realm: RealmId) {
+    self.notify_service_change_with_deps(ctx, name, realm, None, Vec::new());
+  }
+  fn notify_service_change_with_deps(&self, ctx: &Context, name: &str, realm: RealmId, mut extra_first: Option<Fiber>, extra_rest: Vec<Fiber>) {
     if self.watcher_count.load(Ordering::Acquire) != 0 {
       let (mut first, mut rest, mut has_dead): (Option<Fiber>, Vec<Fiber>, bool) = (None, Vec::new(), false);
       if let Some(bucket) = read(&self.watchers).get(name, realm) {
@@ -644,6 +666,9 @@ impl ServiceRegistryInner {
           match w.upgrade() {
             Some(inner) => {
               let f = Fiber { inner };
+              if extra_first.as_ref().is_some_and(|e| e.id() == f.id()) {
+                extra_first = None;
+              }
               if first.is_none() {
                 first = Some(f);
               } else {
@@ -667,6 +692,10 @@ impl ServiceRegistryInner {
     if ctx.has_any_hooks() && ctx.has_hooks_of::<ServiceEvent>() {
       let _ = ctx.emit::<ServiceEvent>(&ServiceChangePayload { name: name.to_owned(), realm });
     }
+    if let Some(dep) = extra_first {
+      dep.trigger_reevaluate();
+    }
+    extra_rest.into_iter().for_each(|dep| dep.trigger_reevaluate());
   }
   pub(super) fn unregister_binding(&self, binding: &Arc<ServiceBinding>, notify: bool) -> (bool, bool) {
     let removed = self.remove_from_table(binding);
@@ -683,12 +712,13 @@ impl ServiceRegistryInner {
       };
       let had_deps = first_dep.is_some() || !rest_deps.is_empty();
       if notify {
-        self.notify_service_change(&binding.ctx, &binding.name, binding.realm);
+        self.notify_service_change_with_deps(&binding.ctx, &binding.name, binding.realm, first_dep, rest_deps);
+      } else {
+        if let Some(dep) = first_dep {
+          dep.trigger_reevaluate();
+        }
+        rest_deps.into_iter().for_each(|dep| dep.trigger_reevaluate());
       }
-      if let Some(dep) = first_dep {
-        dep.trigger_reevaluate();
-      }
-      rest_deps.into_iter().for_each(|dep| dep.trigger_reevaluate());
       (true, had_deps)
     } else {
       (false, false)

@@ -106,7 +106,8 @@ type IsolatedHttpClientFast = Arc<std::sync::OnceLock<(cordis_core::Context, Arc
 pub(super) struct WasiHttpHostState {
   http_client_fast: IsolatedHttpClientFast,
   http_client_init: Arc<Mutex<()>>,
-  outbound_semaphore: Arc<Semaphore>,
+  outbound_semaphore: Arc<std::sync::OnceLock<Arc<Semaphore>>>,
+  max_open_streams: usize,
   pub(super) allow_loopback: bool,
   pub(super) block_private_ips: bool,
   pub(super) max_redirects: usize,
@@ -117,7 +118,8 @@ impl WasiHttpHostState {
     Self {
       http_client_fast: Arc::new(std::sync::OnceLock::new()),
       http_client_init: Arc::new(Mutex::new(())),
-      outbound_semaphore: Arc::new(Semaphore::new(crate::limits::DEFAULT_MAX_OPEN_HTTP_STREAMS)),
+      outbound_semaphore: Arc::new(std::sync::OnceLock::new()),
+      max_open_streams: crate::limits::DEFAULT_MAX_OPEN_HTTP_STREAMS,
       allow_loopback: false,
       block_private_ips: true,
       max_redirects: 5,
@@ -128,11 +130,17 @@ impl WasiHttpHostState {
     Self {
       http_client_fast: Arc::clone(&self.http_client_fast),
       http_client_init: Arc::clone(&self.http_client_init),
-      outbound_semaphore: Arc::new(Semaphore::new(max_open_streams.max(1))),
+      outbound_semaphore: Arc::new(std::sync::OnceLock::new()),
+      max_open_streams: max_open_streams.max(1),
       allow_loopback: self.allow_loopback,
       block_private_ips: self.block_private_ips,
       max_redirects: self.max_redirects,
     }
+  }
+
+  fn outbound_semaphore(&self) -> &Arc<Semaphore> {
+    let max = self.max_open_streams.max(1);
+    self.outbound_semaphore.get_or_init(|| Arc::new(Semaphore::new(max)))
   }
 
   /// Resolves an isolated outbound HTTP client that NEVER inherits host
@@ -207,11 +215,22 @@ pub(super) struct WasiHttpTaskTracker {
   permits: Vec<Arc<Mutex<Option<OwnedSemaphorePermit>>>>,
   child_pollables: Vec<(u32, TrackedHttpResource)>,
   resources: Vec<(u32, TrackedHttpResource)>,
+  buffered_response: Option<Result<CapturedOutgoingResponse, ErrorCode>>,
   peak_tracked: usize,
   streaming_response: bool,
 }
 
 impl WasiHttpTaskTracker {
+  #[inline]
+  pub(super) fn is_active(&self) -> bool {
+    self.streaming_response || self.buffered_response.is_some() || !self.tasks.is_empty() || !self.permits.is_empty() || !self.child_pollables.is_empty() || !self.resources.is_empty()
+  }
+
+  #[inline]
+  pub(super) fn take_buffered_response(&mut self) -> Option<Result<CapturedOutgoingResponse, ErrorCode>> {
+    self.buffered_response.take()
+  }
+
   #[inline]
   fn set_streaming_response(&mut self, enabled: bool) {
     self.streaming_response = enabled;
@@ -309,6 +328,7 @@ impl WasiHttpTaskTracker {
   /// `wasi:http` resources from `table`, preserving persistent WASI stdio and preopen handles.
   pub(super) fn reset(&mut self, table: &mut ResourceTable) {
     self.streaming_response = false;
+    self.buffered_response = None;
     if self.tasks.is_empty() && self.permits.is_empty() && self.child_pollables.is_empty() && self.resources.is_empty() {
       return;
     }
@@ -392,21 +412,23 @@ fn is_valid_header_value_within_limit(value: &[u8]) -> bool {
 }
 
 impl FieldsInner {
-  fn from_entries_unchecked_immutable(entries: Vec<(String, Vec<u8>)>) -> Self {
-    let mut out = Self { entries: Vec::with_capacity(entries.len().min(MAX_WASI_HTTP_HEADERS)), total_bytes: 0 };
-    for (mut k, v) in entries {
-      if out.entries.len() >= MAX_WASI_HTTP_HEADERS {
+  fn from_entries_unchecked_immutable(mut entries: Vec<(String, Vec<u8>)>) -> Self {
+    let mut total_bytes = 0usize;
+    let mut keep = 0usize;
+    for (k, v) in &mut entries {
+      if keep >= MAX_WASI_HTTP_HEADERS {
         break;
       }
       let add = k.len().saturating_add(v.len());
-      if out.total_bytes.saturating_add(add) > MAX_WASI_HTTP_TOTAL_HEADER_BYTES {
+      if total_bytes.saturating_add(add) > MAX_WASI_HTTP_TOTAL_HEADER_BYTES {
         break;
       }
       k.make_ascii_lowercase();
-      out.total_bytes = out.total_bytes.saturating_add(add);
-      out.entries.push((k, v));
+      total_bytes = total_bytes.saturating_add(add);
+      keep += 1;
     }
-    out
+    entries.truncate(keep);
+    Self { entries, total_bytes }
   }
 
   fn append(&mut self, mut name: String, value: Vec<u8>) -> wasmtime::Result<Result<(), HeaderError>> {
@@ -552,7 +574,7 @@ impl WasiHttpFields {
   }
 
   fn from_immutable_entries(entries: Vec<(String, Vec<u8>)>) -> Self {
-    Self { storage: FieldsStorage::Shared(Arc::new(FieldsInner::from_entries_unchecked_immutable(entries))), mutable: false, sanitized: false }
+    Self { storage: FieldsStorage::Owned(FieldsInner::from_entries_unchecked_immutable(entries)), mutable: false, sanitized: false }
   }
 
   fn inner(&self) -> &FieldsInner {
@@ -1060,15 +1082,20 @@ pub struct WasiHttpOutgoingResponse {
   body_taken: bool,
 }
 
+enum ResponseOutparamTarget {
+  Buffered,
+  Streaming(oneshot::Sender<Result<CapturedOutgoingResponse, ErrorCode>>),
+}
+
 pub struct WasiHttpResponseOutparam {
-  tx: Option<oneshot::Sender<Result<CapturedOutgoingResponse, ErrorCode>>>,
+  target: Option<ResponseOutparamTarget>,
 }
 
 impl Drop for WasiHttpResponseOutparam {
   fn drop(&mut self) {
-    // Drop `tx` without fabricating `HttpResponseIncomplete` so the receiver sees a closed channel
+    // Drop `target` without fabricating `HttpResponseIncomplete` so the receiver sees a closed channel
     // and can inspect the background task channel for the real failure (trap, timeout, OOM, disposal).
-    let _ = self.tx.take();
+    let _ = self.target.take();
   }
 }
 
@@ -1230,10 +1257,12 @@ fn check_target_url_policy(url: &Url, caller: &super::rpc::WasmRpcCallerContext,
   Ok(())
 }
 
+pub(super) type BufferedIncomingRequestHandles = (Resource<WasiHttpIncomingRequest>, Resource<WasiHttpResponseOutparam>);
 pub(super) type IncomingRequestHandles = (Resource<WasiHttpIncomingRequest>, Resource<WasiHttpResponseOutparam>, oneshot::Receiver<Result<CapturedOutgoingResponse, ErrorCode>>);
 
-pub(super) fn push_incoming_request_and_outparam(state: &mut WasmStoreState, req: WasiHttpIncomingRequestData) -> Result<IncomingRequestHandles, wasmtime::Error> {
+pub(super) fn push_incoming_request_and_outparam(state: &mut WasmStoreState, req: WasiHttpIncomingRequestData) -> Result<BufferedIncomingRequestHandles, wasmtime::Error> {
   state.wasi_http_tasks.set_streaming_response(false);
+  state.wasi_http_tasks.buffered_response = None;
   let incoming = WasiHttpIncomingRequest {
     method: method_from_str(&req.method),
     path_with_query: req.path_with_query,
@@ -1242,17 +1271,17 @@ pub(super) fn push_incoming_request_and_outparam(state: &mut WasmStoreState, req
     headers: WasiHttpFields::from_immutable_entries(req.headers),
     body: Some(WasiHttpIncomingBody { source: Some(IncomingBodySource::Buffered(Bytes::from(req.body))), trailers: None }),
   };
-  let (tx, rx) = oneshot::channel();
-  let outparam = WasiHttpResponseOutparam { tx: Some(tx) };
+  let outparam = WasiHttpResponseOutparam { target: Some(ResponseOutparamTarget::Buffered) };
   let req_res = state.push_http(incoming)?;
   let out_res = state.push_http(outparam)?;
-  Ok((req_res, out_res, rx))
+  Ok((req_res, out_res))
 }
 
 pub(super) fn push_streaming_incoming_request_and_outparam(
   state: &mut WasmStoreState, req: WasiHttpStreamingIncomingRequest, effective_max_body_bytes: usize, inbound_overflowed: Arc<AtomicBool>,
 ) -> Result<IncomingRequestHandles, wasmtime::Error> {
   state.wasi_http_tasks.set_streaming_response(true);
+  state.wasi_http_tasks.buffered_response = None;
   let between_bytes_timeout = req.between_bytes_timeout.unwrap_or(DEFAULT_WASI_HTTP_INBOUND_BETWEEN_BYTES_TIMEOUT);
   let incoming = WasiHttpIncomingRequest {
     method: method_from_str(&req.method),
@@ -1273,7 +1302,7 @@ pub(super) fn push_streaming_incoming_request_and_outparam(
     }),
   };
   let (tx, rx) = oneshot::channel();
-  let outparam = WasiHttpResponseOutparam { tx: Some(tx) };
+  let outparam = WasiHttpResponseOutparam { target: Some(ResponseOutparamTarget::Streaming(tx)) };
   let req_res = state.push_http(incoming)?;
   let out_res = state.push_http(outparam)?;
   Ok((req_res, out_res, rx))
@@ -1678,10 +1707,10 @@ impl wasi::http::types::HostRequestOptions for WasmStoreState {
 impl wasi::http::types::HostResponseOutparam for WasmStoreState {
   fn set(&mut self, param: Resource<WasiHttpResponseOutparam>, response: Result<Resource<WasiHttpOutgoingResponse>, ErrorCode>) -> wasmtime::Result<()> {
     let mut outparam = self.delete_http(param)?;
-    let Some(tx) = outparam.tx.take() else {
+    let Some(target) = outparam.target.take() else {
       return Ok(());
     };
-    match response {
+    let result = match response {
       Ok(resp_res) => {
         let resp = self.delete_http(resp_res)?;
         let captured = match resp.body {
@@ -1697,10 +1726,14 @@ impl wasi::http::types::HostResponseOutparam for WasmStoreState {
             CapturedOutgoingResponse::Streaming { status: resp.status_code, headers: resp.headers.into_sanitized_entries(), channel, rx }
           }
         };
-        let _ = tx.send(Ok(captured));
+        Ok(captured)
       }
-      Err(code) => {
-        let _ = tx.send(Err(code));
+      Err(code) => Err(code),
+    };
+    match target {
+      ResponseOutparamTarget::Buffered => self.wasi_http_tasks.buffered_response = Some(result),
+      ResponseOutparamTarget::Streaming(tx) => {
+        let _ = tx.send(result);
       }
     }
     Ok(())
@@ -1943,7 +1976,7 @@ impl wasi::http::outgoing_handler::Host for WasmStoreState {
       Err(code) => return Ok(Err(code)),
     };
 
-    let Ok(permit) = Arc::clone(&self.wasi_http.outbound_semaphore).try_acquire_owned() else {
+    let Ok(permit) = Arc::clone(self.wasi_http.outbound_semaphore()).try_acquire_owned() else {
       return Ok(Err(ErrorCode::ConnectionLimitReached));
     };
 

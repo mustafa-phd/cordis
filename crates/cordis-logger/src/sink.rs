@@ -249,7 +249,7 @@ mod backend {
   enum RecordPayload {
     Message { msg: Arc<Message>, opts: FormatOptions },
     Encoded { start: usize, end: usize, ts: u64, is_stderr: bool },
-    BatchScratch { ts: u64, is_stderr: bool, err: Option<String> },
+    BatchScratch { ts: u64, is_stderr: bool, err: Option<Box<str>> },
   }
   enum WorkerCmd<P = ()> {
     Write { payload: RecordPayload, err_gen: u32, extra: P },
@@ -290,6 +290,21 @@ mod backend {
       }
     }
   }
+  trait CoalesceTarget {
+    fn same_target(&self, other: &Self) -> bool;
+  }
+  impl CoalesceTarget for () {
+    #[inline]
+    fn same_target(&self, _other: &Self) -> bool {
+      true
+    }
+  }
+  impl CoalesceTarget for Arc<ErrorSlot> {
+    #[inline]
+    fn same_target(&self, other: &Self) -> bool {
+      Arc::ptr_eq(self, other)
+    }
+  }
   struct WorkerHandle<P = ()> {
     q: Arc<SharedQueue<P>>,
     join: Mutex<Option<thread::JoinHandle<()>>>,
@@ -298,7 +313,10 @@ mod backend {
     fn spawn_sink<S: Send + 'static>(
       name: &str, cap: usize, coalesce_encoded: bool, mut state: S, mut on_write: impl FnMut(&mut S, RecordPayload, &[u8], u32, P, &mut EncodeScratch) + Send + 'static,
       mut on_flush: impl FnMut(&mut S, bool) + Send + 'static,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, String>
+    where
+      P: CoalesceTarget,
+    {
       let cap = cap.max(1);
       let q = Arc::new(SharedQueue {
         cap,
@@ -371,8 +389,8 @@ mod backend {
                   let mut merged = 1u32;
                   let payload = match payload {
                     RecordPayload::Encoded { start, mut end, ts, is_stderr } if coalesce_encoded => {
-                      while let Some(WorkerCmd::Write { payload: RecordPayload::Encoded { start: ns, end: ne, is_stderr: nerr, .. }, err_gen: ng, .. }) = drain.as_slice().first() {
-                        if *ns == end && *nerr == is_stderr {
+                      while let Some(WorkerCmd::Write { payload: RecordPayload::Encoded { start: ns, end: ne, is_stderr: nerr, .. }, err_gen: ng, extra: next_extra }) = drain.as_slice().first() {
+                        if *ns == end && *nerr == is_stderr && extra.same_target(next_extra) {
                           end = *ne;
                           err_gen = *ng;
                           merged = merged.wrapping_add(1);
@@ -389,13 +407,13 @@ mod backend {
                       scratch.buf.clear();
                       let mut batch_err = None;
                       if let Err(e) = encode_record_append(opts, &msg, &mut scratch) {
-                        batch_err = Some(e);
+                        batch_err = Some(e.into_boxed_str());
                       } else {
                         while scratch.buf.len() < WORKER_BATCH_FLUSH_BYTES {
                           let can_merge = matches!(
                             drain.as_slice().first(),
-                            Some(WorkerCmd::Write { payload: RecordPayload::Message { msg: nm, .. }, .. })
-                              if matches!(nm.kind, LoggerType::Error | LoggerType::Warn) == is_stderr
+                            Some(WorkerCmd::Write { payload: RecordPayload::Message { msg: nm, .. }, extra: next_extra, .. })
+                              if matches!(nm.kind, LoggerType::Error | LoggerType::Warn) == is_stderr && extra.same_target(next_extra)
                           );
                           if !can_merge {
                             break;
@@ -407,7 +425,7 @@ mod backend {
                                 merged = merged.wrapping_add(1);
                               }
                               Err(e) => {
-                                batch_err = Some(e);
+                                batch_err = Some(e.into_boxed_str());
                                 break;
                               }
                             }
@@ -605,12 +623,16 @@ mod backend {
       .inspect_err(|err| ctx.last_error.set_err(err.clone()));
     }
     match init() {
-      Ok(w) if ctx.pre_encode && (ctx.mode == BackpressureMode::Block || w.q.queued.load(Ordering::Relaxed) < w.q.cap) => {
-        with_encoded_record(opts, msg, |bytes| send_encoded(w, bytes, ts, is_stderr, extra, &ctx)).inspect_err(|err| ctx.last_error.set_err(err.clone()))
-      }
       Ok(w) => {
-        let err_gen = ctx.last_error.epoch_relaxed();
-        w.send_with(|_| WorkerCmd::Write { payload: RecordPayload::Message { msg: Arc::clone(msg), opts }, err_gen, extra }, ctx.mode, ctx.dropped, ctx.last_error, ctx.label)
+        let q = w.q.queued.load(Ordering::Relaxed);
+        let has_room = ctx.mode == BackpressureMode::Block || q < w.q.cap;
+        let should_pre_encode = has_room && (ctx.pre_encode || (w.q.cap >= 64 && q >= w.q.cap / 2));
+        if should_pre_encode {
+          with_encoded_record(opts, msg, |bytes| send_encoded(w, bytes, ts, is_stderr, extra, &ctx)).inspect_err(|err| ctx.last_error.set_err(err.clone()))
+        } else {
+          let err_gen = ctx.last_error.epoch_relaxed();
+          w.send_with(|_| WorkerCmd::Write { payload: RecordPayload::Message { msg: Arc::clone(msg), opts }, err_gen, extra }, ctx.mode, ctx.dropped, ctx.last_error, ctx.label)
+        }
       }
       Err(err) => {
         ctx.last_error.set_err(err.clone());
@@ -627,7 +649,7 @@ mod backend {
         if !scratch.buf.is_empty() {
           write(ts, is_stderr, &scratch.buf)?;
         }
-        err.map_or(Ok(()), Err)
+        err.map_or(Ok(()), |e| Err(e.into_string()))
       }
       RecordPayload::Message { msg, opts } => {
         encode_record_into(opts, &msg, scratch)?;
@@ -676,7 +698,7 @@ mod backend {
       WorkerHandle::spawn_sink(
         "cordis-console-0",
         DEFAULT_QUEUE_CAPACITY,
-        false,
+        true,
         ConsoleSink::stdio(),
         |sink, payload, encoded_bytes, err_gen, slot, scratch| match dispatch_payload(payload, encoded_bytes, scratch, |_ts, is_stderr, buf| sink.write_raw(buf, is_stderr, &slot)) {
           Ok(()) => slot.clear_if_epoch(err_gen),
@@ -749,7 +771,7 @@ mod backend {
         msg,
         opts,
         (),
-        SendCtx { mode: self.backpressure, pre_encode: !self.coalesce_encoded, dropped: &self.dropped, last_error, label: self.label },
+        SendCtx { mode: self.backpressure, pre_encode: true, dropped: &self.dropped, last_error, label: self.label },
       )
     }
     pub(crate) fn dropped_count(&self) -> u64 {
@@ -795,7 +817,7 @@ mod backend {
           msg,
           opts,
           Arc::clone(last_error),
-          SendCtx { mode, pre_encode: false, dropped, last_error, label: "console exporter" },
+          SendCtx { mode, pre_encode: true, dropped, last_error, label: "console exporter" },
         ),
         ConsoleWorker::Dedicated(worker) => worker.write_record(
           msg,

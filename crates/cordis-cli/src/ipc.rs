@@ -118,7 +118,20 @@ pub fn decode_frame(bytes: &[u8], max: usize) -> Result<(IpcMessage, usize), Ipc
   Ok((decode_postcard(&bytes[FRAME_HEADER_LEN..total]).map_err(|e| IpcError::Decode(e.to_string()))?, total))
 }
 pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, msg: &IpcMessage, max: usize) -> Result<(), IpcError> {
-  w.write_all(&encode_frame(msg, max)?).await?;
+  let payload = encode_postcard(msg).map_err(|e| IpcError::Encode(e.to_string()))?;
+  let len = payload.len();
+  check_len(len, max)?;
+  let n = u32::try_from(len).map_err(|_| IpcError::FrameTooLarge { len, max })?;
+  let hdr = n.to_be_bytes();
+  if len <= 508 {
+    let mut stack = [0u8; 512];
+    stack[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
+    stack[FRAME_HEADER_LEN..FRAME_HEADER_LEN + len].copy_from_slice(&payload);
+    w.write_all(&stack[..FRAME_HEADER_LEN + len]).await?;
+  } else {
+    w.write_all(&hdr).await?;
+    w.write_all(&payload).await?;
+  }
   w.flush().await?;
   Ok(())
 }

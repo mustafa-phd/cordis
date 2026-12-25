@@ -34,4 +34,4 @@ pub use service::{
   template_component, template_component_with_config,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use watcher::{InvalidationListener, TemplateWatchInvalidation, TemplateWatcher, is_template_path};
+pub use watcher::{InvalidationListener, TemplateWatchEviction, TemplateWatchInvalidation, TemplateWatchOptions, TemplateWatcher, is_template_path};

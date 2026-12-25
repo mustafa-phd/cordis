@@ -1,66 +1,12 @@
 use crate::{
   sanitize::is_boundary_byte,
-  scan::{CdataState, CommentState, ScriptEsc, TagScanStop, scan_tag_unquoted_kernel, step_tag_attr_state},
+  scan::{CdataState, CommentState, FOREIGN_BREAKOUT_TAGS, MATH_INTEGRATION_POINTS, NsFrame, NsStack, SVG_INTEGRATION_POINTS, ScriptEsc, TagScanStop, scan_tag_unquoted_kernel, step_tag_attr_state},
 };
 use memchr::{memchr, memchr2};
 use std::{borrow::Cow, prelude::v1::*};
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum NsFrame {
-  #[default]
-  Svg,
-  Math,
-  MathMglyph,
-  MathMalignmark,
-  SvgForeignObject,
-  SvgDesc,
-  SvgTitle,
-  MathAnnotationXml,
-  MathMi,
-  MathMo,
-  MathMn,
-  MathMs,
-  MathMtext,
-}
-
-impl NsFrame {
-  const fn is_foreign(self) -> bool {
-    matches!(self, Self::Svg | Self::Math | Self::MathMglyph | Self::MathMalignmark)
-  }
-  const fn is_math_text_ip(self) -> bool {
-    matches!(self, Self::MathMi | Self::MathMo | Self::MathMn | Self::MathMs | Self::MathMtext)
-  }
-  const fn is_math_ns(self) -> bool {
-    matches!(self, Self::Math | Self::MathMglyph | Self::MathMalignmark | Self::MathAnnotationXml | Self::MathMi | Self::MathMo | Self::MathMn | Self::MathMs | Self::MathMtext)
-  }
-  const fn tag_bytes(self) -> &'static [u8] {
-    match self {
-      Self::Svg => b"svg",
-      Self::Math => b"math",
-      Self::MathMglyph => b"mglyph",
-      Self::MathMalignmark => b"malignmark",
-      Self::SvgForeignObject => b"foreignobject",
-      Self::SvgDesc => b"desc",
-      Self::SvgTitle => b"title",
-      Self::MathAnnotationXml => b"annotation-xml",
-      Self::MathMi => b"mi",
-      Self::MathMo => b"mo",
-      Self::MathMn => b"mn",
-      Self::MathMs => b"ms",
-      Self::MathMtext => b"mtext",
-    }
-  }
-}
-
-const FOREIGN_BREAKOUT_TAGS: &[&[u8]] = &[
-  b"b", b"big", b"blockquote", b"body", b"br", b"center", b"code", b"dd", b"div", b"dl", b"dt", b"em", b"embed", b"h1", b"h2", b"h3", b"h4", b"h5", b"h6", b"head", b"hr", b"i", b"img", b"li",
-  b"listing", b"menu", b"meta", b"nobr", b"ol", b"p", b"pre", b"ruby", b"s", b"small", b"span", b"strike", b"strong", b"sub", b"sup", b"table", b"tt", b"u", b"ul", b"var",
-];
-const SVG_INTEGRATION_POINTS: &[NsFrame] = &[NsFrame::SvgForeignObject, NsFrame::SvgDesc, NsFrame::SvgTitle];
-const MATH_INTEGRATION_POINTS: &[NsFrame] = &[NsFrame::MathMi, NsFrame::MathMo, NsFrame::MathMn, NsFrame::MathMs, NsFrame::MathMtext];
 const SCAN_BUF_CAP: usize = 16;
 const SCAN_LOOKAHEAD: usize = SCAN_BUF_CAP + 1;
-const NS_STACK_CAP: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TagPending {
@@ -258,9 +204,7 @@ const fn is_special_open_prefix(b1: u8, b2: u8) -> bool {
 
 pub(crate) struct TemplateScanState {
   depth: usize,
-  ns_stack: [NsFrame; NS_STACK_CAP],
-  ns_len: u8,
-  ns_overflow: usize,
+  ns: NsStack,
   raw_tag: Option<&'static str>,
   script_esc: ScriptEsc,
   mode: ScanMode,
@@ -271,77 +215,22 @@ pub(crate) struct TemplateScanState {
 
 impl Default for TemplateScanState {
   fn default() -> Self {
-    Self {
-      depth: 0,
-      ns_stack: [NsFrame::Svg; NS_STACK_CAP],
-      ns_len: 0,
-      ns_overflow: 0,
-      raw_tag: None,
-      script_esc: ScriptEsc::NONE,
-      mode: ScanMode::Data,
-      attr_track: TagAttrTrack::default(),
-      buf: [0; SCAN_BUF_CAP],
-      buf_len: 0,
-    }
+    Self { depth: 0, ns: NsStack::default(), raw_tag: None, script_esc: ScriptEsc::NONE, mode: ScanMode::Data, attr_track: TagAttrTrack::default(), buf: [0; SCAN_BUF_CAP], buf_len: 0 }
   }
 }
 
 impl TemplateScanState {
-  fn top_ns(&self) -> Option<NsFrame> {
-    self.ns_len.checked_sub(1).map(|i| self.ns_stack[i as usize])
-  }
   pub(crate) fn in_foreign(&self) -> bool {
-    self.ns_overflow > 0 || self.top_ns().is_some_and(NsFrame::is_foreign)
+    self.ns.in_foreign()
   }
   pub(crate) fn is_html_data(&self) -> bool {
     self.mode == ScanMode::Data && self.raw_tag.is_none() && !self.in_foreign()
   }
   pub(crate) fn is_root_html_data(&self) -> bool {
-    self.mode == ScanMode::Data && self.raw_tag.is_none() && self.ns_len == 0 && self.ns_overflow == 0
+    self.mode == ScanMode::Data && self.raw_tag.is_none() && self.ns.is_root()
   }
   pub(crate) fn can_emit_plain_text(&self) -> bool {
     self.mode == ScanMode::Data && !self.script_esc.is_active()
-  }
-  fn push_ns(&mut self, frame: NsFrame) {
-    let len = self.ns_len as usize;
-    if self.ns_overflow == 0 && len < NS_STACK_CAP {
-      self.ns_stack[len] = frame;
-      self.ns_len += 1;
-    } else if frame.is_foreign() {
-      self.ns_overflow = self.ns_overflow.saturating_add(1);
-    }
-  }
-  fn pop_ns(&mut self, frame: NsFrame) {
-    if self.ns_overflow > 0 {
-      if frame.is_foreign() {
-        self.ns_overflow -= 1;
-      }
-      return;
-    }
-    if self.top_ns() == Some(frame) {
-      self.ns_len -= 1;
-      return;
-    }
-    if frame.is_math_ns() && self.in_foreign() {
-      let mut idx = self.ns_len as usize;
-      while idx > 0 {
-        idx -= 1;
-        let cur = self.ns_stack[idx];
-        if cur == frame {
-          self.ns_len = idx as u8;
-          return;
-        }
-        if !cur.is_math_ns() {
-          break;
-        }
-      }
-    }
-  }
-  fn pop_foreign(&mut self) {
-    self.ns_overflow = 0;
-    while self.top_ns().is_some_and(NsFrame::is_foreign) {
-      self.ns_len -= 1;
-    }
   }
   fn step_script_esc(&mut self, bytes: &[u8]) {
     if self.mode == ScanMode::Data && self.raw_tag == Some("script") && self.script_esc.is_active() {
@@ -423,7 +312,7 @@ impl TemplateScanState {
       return m.unwrap_or(if partial { Classify::Partial } else { Classify::None });
     }
     let foreign = self.in_foreign();
-    let top = self.top_ns();
+    let top = self.ns.top();
     if let Some(m) = check(b"<!--", b"", true, TokKind::Comment)
       .or_else(|| foreign.then(|| check(b"<![CDATA[", b"", true, TokKind::Cdata)).flatten())
       .or_else(|| (!foreign).then(|| check(b"<", b"template", false, TokKind::Tag(TagPending::OpenTemplate))).flatten())
@@ -441,7 +330,7 @@ impl TemplateScanState {
       {
         return m;
       }
-      if self.ns_overflow == 0 {
+      if !self.ns.has_overflow() {
         if let Some(t @ (NsFrame::MathMglyph | NsFrame::MathMalignmark)) = top
           && let Some(m) = check(b"</", t.tag_bytes(), false, TokKind::Tag(TagPending::CloseNs(t)))
             .or_else(|| MATH_INTEGRATION_POINTS.iter().find_map(|&f| check(b"</", f.tag_bytes(), false, TokKind::Tag(TagPending::CloseNs(f)))))
@@ -538,11 +427,11 @@ impl TemplateScanState {
     self.mode = ScanMode::Data;
     match pending {
       TagPending::OpenTemplate => self.depth += 1,
-      TagPending::OpenNs(frame) if !self_closing => self.push_ns(frame),
-      TagPending::CloseNs(frame) => self.pop_ns(frame),
-      TagPending::BreakoutForeign => self.pop_foreign(),
-      TagPending::ForeignFont if self.attr_track.finish(pending) => self.pop_foreign(),
-      TagPending::MathAnnotationXml if self.attr_track.finish(pending) && !self_closing => self.push_ns(NsFrame::MathAnnotationXml),
+      TagPending::OpenNs(frame) if !self_closing => self.ns.push(frame),
+      TagPending::CloseNs(frame) => self.ns.pop(frame),
+      TagPending::BreakoutForeign => self.ns.pop_foreign(),
+      TagPending::ForeignFont if self.attr_track.finish(pending) => self.ns.pop_foreign(),
+      TagPending::MathAnnotationXml if self.attr_track.finish(pending) && !self_closing => self.ns.push(NsFrame::MathAnnotationXml),
       TagPending::OpenRaw(rt) => (self.raw_tag, self.script_esc) = (Some(rt), ScriptEsc::NONE),
       TagPending::CloseRaw => (self.raw_tag, self.script_esc) = (None, ScriptEsc::NONE),
       TagPending::None | TagPending::OpenNs(_) | TagPending::ForeignFont | TagPending::MathAnnotationXml => {}
@@ -644,7 +533,7 @@ impl TemplateScanState {
             return;
           };
           let pos = i + rel;
-          if self.raw_tag.is_none() && self.ns_len == 0 && self.ns_overflow == 0 && pos + 2 < b.len() {
+          if self.raw_tag.is_none() && self.ns.is_root() && pos + 2 < b.len() {
             let b1 = b[pos + 1];
             let b2 = b[pos + 2];
             if b1 == b'/' && (b2 | 0x20) != b't' {

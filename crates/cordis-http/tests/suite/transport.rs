@@ -1210,7 +1210,7 @@ http_test!(on_redirect_stop_returns_3xx_response_intact, {
   assert_eq!(hop3_hits.load(Ordering::SeqCst), 0);
 });
 
-http_test!(on_redirect_custom_scheme_stop_succeeds_and_follow_rejects, {
+http_test!(on_redirect_custom_scheme_rejects_before_hook_and_manual_returns_302, {
   let target = "myapp://callback?code=123";
   let server = spawn_http_sync(move |req| match req.path.as_str() {
     "/start" => (302, vec![("Location".into(), "/authorize".into())], Vec::new()),
@@ -1221,7 +1221,7 @@ http_test!(on_redirect_custom_scheme_stop_succeeds_and_follow_rejects, {
   let (_ctx, http) = http_with_base(server.url());
   let seen_hops = Arc::new(AtomicUsize::new(0));
   let seen_stop = Arc::clone(&seen_hops);
-  let resp = http
+  let stop_err = http
     .get("/start")
     .redirect(RedirectMode::Follow)
     .on_redirect(Arc::new(move |hop| {
@@ -1233,11 +1233,10 @@ http_test!(on_redirect_custom_scheme_stop_succeeds_and_follow_rejects, {
     }))
     .send()
     .await
-    .unwrap();
-  assert_eq!(resp.status, 302);
-  assert_eq!(resp.headers.get("location"), Some(target));
-  assert_eq!(resp.text().await.unwrap(), "oauth-callback");
-  assert_eq!(seen_hops.load(Ordering::SeqCst), 2);
+    .unwrap_err();
+  assert_err_code(&stop_err, HttpErrorCode::RedirectError);
+  assert!(stop_err.message().contains("disallowed redirect scheme"));
+  assert_eq!(seen_hops.load(Ordering::SeqCst), 1, "hook must only run for /start -> /authorize, not for disallowed scheme");
 
   let follow_err = http.get("/start").redirect(RedirectMode::Follow).on_redirect(Arc::new(|_| Box::pin(async { Ok(RedirectAction::follow()) }))).send().await.unwrap_err();
   assert_err_code(&follow_err, HttpErrorCode::RedirectError);
@@ -1246,6 +1245,11 @@ http_test!(on_redirect_custom_scheme_stop_succeeds_and_follow_rejects, {
   let no_hook_err = http.get("/start").redirect(RedirectMode::Follow).send().await.unwrap_err();
   assert_err_code(&no_hook_err, HttpErrorCode::RedirectError);
   assert!(no_hook_err.message().contains("disallowed redirect scheme"));
+
+  let manual = http.get("/authorize").redirect(RedirectMode::Manual).send().await.unwrap();
+  assert_eq!(manual.status, 302);
+  assert_eq!(manual.headers.get("location"), Some(target));
+  assert_eq!(manual.text().await.unwrap(), "oauth-callback");
 });
 
 http_test!(streaming_body_redirect_follow_stop_and_downgrade_boundaries, {
@@ -4393,6 +4397,61 @@ http_test!(retry_custom_classifier_overrides_and_falls_back, {
   // 3. RetryDecision::Default delegates to standard 503 retry policy.
   let r3 = http.get("/default-503").send().await.unwrap();
   assert_eq!((r3.status, r3.text().await.unwrap().as_str(), hits_503_def.load(Ordering::SeqCst)), (200, "default-ok", 2));
+
+  ctx.fiber().dispose().await.unwrap();
+});
+
+http_test!(response_exposes_http_version_remote_addr_and_options_verb, {
+  use std::net::SocketAddr;
+
+  use cordis_http::HttpVersion;
+
+  let server = spawn_http_sync(|req| {
+    if req.method == "OPTIONS" {
+      return (204, vec![("Allow".into(), "GET, POST, OPTIONS".into())], Vec::new());
+    }
+    #[cfg(feature = "compression")]
+    if req.path == "/gz" {
+      let body = cordis_http::codec::compress_bytes(cordis_http::CompressionEncoding::Gzip, b"hello-gzip").unwrap();
+      return (200, vec![("Content-Encoding".into(), "gzip".into())], body);
+    }
+    #[cfg(feature = "compression")]
+    if req.path == "/zstd" {
+      let body = cordis_http::codec::compress_bytes(cordis_http::CompressionEncoding::Zstd, b"hello-zstd").unwrap();
+      return (200, vec![("Content-Encoding".into(), "zstd".into())], body);
+    }
+    status_resp(200, b"plain-ok".to_vec())
+  })
+  .await;
+  let expected_addr = SocketAddr::from(([127, 0, 0, 1], server.port()));
+  let (ctx, http) = http_with_base(server.url());
+
+  // 1. Http::options verb + version + remote_addr.
+  let opt = http.options("/cors").send().await.unwrap();
+  assert_eq!(opt.status, 204);
+  assert_eq!(opt.headers.get("allow"), Some("GET, POST, OPTIONS"));
+  assert_eq!(opt.version(), Some(HttpVersion::Http11));
+  assert_eq!(opt.remote_addr(), Some(expected_addr));
+
+  // 2. Plain GET response exposes version + remote_addr.
+  let plain = http.get("/plain").send().await.unwrap();
+  assert_eq!(plain.version(), Some(HttpVersion::Http11));
+  assert_eq!(plain.remote_addr(), Some(expected_addr));
+  assert_eq!(plain.text().await.unwrap(), "plain-ok");
+
+  // 3. Compressed responses preserve version + remote_addr through maybe_decompress_response.
+  #[cfg(feature = "compression")]
+  {
+    let gz = http.get("/gz").send().await.unwrap();
+    assert_eq!(gz.version(), Some(HttpVersion::Http11));
+    assert_eq!(gz.remote_addr(), Some(expected_addr));
+    assert_eq!(gz.text().await.unwrap(), "hello-gzip");
+
+    let zs = http.get("/zstd").send().await.unwrap();
+    assert_eq!(zs.version(), Some(HttpVersion::Http11));
+    assert_eq!(zs.remote_addr(), Some(expected_addr));
+    assert_eq!(zs.text().await.unwrap(), "hello-zstd");
+  }
 
   ctx.fiber().dispose().await.unwrap();
 });

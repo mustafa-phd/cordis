@@ -214,18 +214,33 @@ pub fn validate_wasm_build_target(raw: &str) -> Result<&str, String> {
   )?;
   Ok(raw)
 }
+const fn cmd_index(name: &str) -> Option<usize> {
+  match name.as_bytes() {
+    b"" => Some(0),
+    b"help" | b"h" => Some(1),
+    b"init" => Some(2),
+    b"new" | b"create" => Some(3),
+    b"run" | b"start" => Some(4),
+    b"dev" => Some(5),
+    b"build" => Some(6),
+    b"info" => Some(7),
+    b"check" | b"validate" => Some(8),
+    b"config" => Some(9),
+    b"doctor" => Some(10),
+    b"keygen" => Some(11),
+    b"sign-wasm" => Some(12),
+    b"sign-ledger" => Some(13),
+    b"verify-ledger" => Some(14),
+    b"verify-wasm" => Some(15),
+    b"wit" => Some(16),
+    b"schema" => Some(17),
+    b"manifest" => Some(18),
+    b"completions" | b"completion" => Some(19),
+    _ => None,
+  }
+}
 pub fn find_command(name: &str) -> Option<&'static CmdSpec> {
-  static CMD_INDEX: LazyLock<FxHashMap<&'static str, &'static CmdSpec>> = LazyLock::new(|| {
-    let mut map = FxHashMap::with_capacity_and_hasher(CMD_SPECS.len() * 2, Default::default());
-    for spec in CMD_SPECS {
-      map.entry(spec.name).or_insert(spec);
-      for &alias in spec.aliases.iter().filter(|a| !a.is_empty()) {
-        map.entry(alias).or_insert(spec);
-      }
-    }
-    map
-  });
-  CMD_INDEX.get(name).copied()
+  cmd_index(name).map(|i| &CMD_SPECS[i])
 }
 /// Walks `start_dir.ancestors()` checking `cordis.yml` before `cordis.yaml` (regular files only), falling back to `"./cordis.yml"`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -233,26 +248,43 @@ pub fn discover_config_path(start_dir: &std::path::Path) -> String {
   start_dir.ancestors().find_map(|d| ["cordis.yml", "cordis.yaml"].into_iter().map(|n| d.join(n)).find(|p| p.is_file())).map_or_else(|| "./cordis.yml".to_owned(), |p| p.to_string_lossy().into_owned())
 }
 struct CmdOptIndex {
-  by_long: FxHashMap<&'static str, &'static OptSpec>,
-  by_short: FxHashMap<char, &'static OptSpec>,
+  by_long: FxHashMap<&'static str, u8>,
+  by_short: [u8; 128],
 }
-fn opt_index_for(spec: &'static CmdSpec) -> &'static CmdOptIndex {
-  static OPT_INDICES: LazyLock<FxHashMap<&'static str, CmdOptIndex>> = LazyLock::new(|| {
-    let mut indices = FxHashMap::with_capacity_and_hasher(CMD_SPECS.len(), Default::default());
-    for s in CMD_SPECS {
-      let mut by_long = FxHashMap::with_capacity_and_hasher(s.options.len(), Default::default());
-      let mut by_short = FxHashMap::with_capacity_and_hasher(s.options.len(), Default::default());
-      for o in s.options {
-        by_long.entry(o.long).or_insert(o);
-        for ch in o.all_shorts() {
-          by_short.entry(ch).or_insert(o);
-        }
-      }
-      indices.insert(s.name, CmdOptIndex { by_long, by_short });
+impl CmdOptIndex {
+  #[inline]
+  fn get_short(&self, ch: char) -> Option<usize> {
+    let b = u32::from(ch);
+    if b < 128 {
+      let idx = self.by_short[b as usize];
+      (idx != u8::MAX).then_some(usize::from(idx))
+    } else {
+      None
     }
-    indices
+  }
+}
+fn opt_index_for_idx(cmd_idx: usize) -> &'static CmdOptIndex {
+  static OPT_INDICES: LazyLock<Vec<CmdOptIndex>> = LazyLock::new(|| {
+    CMD_SPECS
+      .iter()
+      .map(|s| {
+        let mut by_long = FxHashMap::with_capacity_and_hasher(s.options.len(), Default::default());
+        let mut by_short = [u8::MAX; 128];
+        for (i, o) in s.options.iter().enumerate() {
+          let idx = i as u8;
+          by_long.entry(o.long).or_insert(idx);
+          for ch in o.all_shorts() {
+            let b = u32::from(ch);
+            if b < 128 && by_short[b as usize] == u8::MAX {
+              by_short[b as usize] = idx;
+            }
+          }
+        }
+        CmdOptIndex { by_long, by_short }
+      })
+      .collect()
   });
-  &OPT_INDICES[spec.name]
+  &OPT_INDICES[cmd_idx]
 }
 fn format_did_you_mean(input: &str, cands: &[&str], prefix: &str) -> String {
   let lower = input.to_ascii_lowercase();
@@ -263,10 +295,12 @@ fn format_invalid_opt_value(lbl: &str, raw: &str, valid: &[&str]) -> String {
   format!("invalid value `{raw}` for `{lbl}` (expected one of: {}).{hint}", valid.join(", "))
 }
 fn parse_bool_val(cmd: &str, lbl: &str, raw: &str) -> Result<bool, CliError> {
-  match raw.to_ascii_lowercase().as_str() {
-    "true" | "1" | "yes" => Ok(true),
-    "false" | "0" | "no" => Ok(false),
-    _ => Err(syn(cmd, format!("invalid boolean `{raw}` for `{lbl}` (expected one of: true, false)"))),
+  if raw.eq_ignore_ascii_case("true") || raw == "1" || raw.eq_ignore_ascii_case("yes") {
+    Ok(true)
+  } else if raw.eq_ignore_ascii_case("false") || raw == "0" || raw.eq_ignore_ascii_case("no") {
+    Ok(false)
+  } else {
+    Err(syn(cmd, format!("invalid boolean `{raw}` for `{lbl}` (expected one of: true, false)")))
   }
 }
 fn apply_cwd(cwd: &mut Option<PathBuf>, raw: &str) -> Result<(), CliError> {
@@ -282,14 +316,14 @@ fn split_long_opt(tok: &str) -> Option<(&str, Option<&str>)> {
   let rest = tok.strip_prefix("--")?;
   Some(rest.split_once('=').map_or((rest, None), |(n, v)| (n, Some(v))))
 }
-fn take_opt_val<'a>(args: &'a [String], i: &mut usize, inline: Option<&'a str>, cmd: &str, err: impl FnOnce() -> String) -> Result<&'a str, CliError> {
+fn take_opt_val<'a, S: AsRef<str>>(args: &'a [S], i: &mut usize, inline: Option<&'a str>, cmd: &str, err: impl FnOnce() -> String) -> Result<&'a str, CliError> {
   if let Some(v) = inline {
     *i += 1;
     Ok(v)
   } else {
     let v = args.get(*i + 1).ok_or_else(|| syn(cmd, err()))?;
     *i += 2;
-    Ok(v.as_str())
+    Ok(v.as_ref())
   }
 }
 /// Pure single-pass O(N) extractor for global `-C <dir>` / `--cwd <dir>`, `-q` / `--quiet`,
@@ -297,7 +331,7 @@ fn take_opt_val<'a>(args: &'a [String], i: &mut usize, inline: Option<&'a str>, 
 pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<String>), CliError> {
   const COLOR_VALUES: &[&str] = &["auto", "always", "never"];
   let (mut globals, mut out, mut i) = (GlobalOptions::default(), Vec::with_capacity(args.len()), 0);
-  let (mut active_cmd, mut seen_cmd) = (None, false);
+  let (mut active_cmd_idx, mut seen_cmd) = (None::<usize>, false);
   while i < args.len() {
     let tok = &args[i];
     if tok == "--" {
@@ -306,7 +340,7 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
     }
     if !tok.starts_with('-') || tok == "-" {
       if !seen_cmd {
-        (seen_cmd, active_cmd) = (true, find_command(tok));
+        (seen_cmd, active_cmd_idx) = (true, cmd_index(tok));
       }
       out.push(tok.clone());
       i += 1;
@@ -329,7 +363,7 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
         _ => {
           out.push(tok.clone());
           if inl.is_none()
-            && active_cmd.and_then(|s| opt_index_for(s).by_long.get(name)).is_some_and(|o| !matches!(o.kind, OptKind::Bool))
+            && active_cmd_idx.and_then(|ci| opt_index_for_idx(ci).by_long.get(name).map(|&oi| &CMD_SPECS[ci].options[usize::from(oi)])).is_some_and(|o| !matches!(o.kind, OptKind::Bool))
             && let Some(next) = args.get(i + 1)
           {
             out.push(next.clone());
@@ -341,8 +375,24 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
       }
       continue;
     }
-    let idx = opt_index_for(active_cmd.unwrap_or(&CMD_SPECS[0]));
+    let ci = active_cmd_idx.unwrap_or(0);
+    let (spec, idx) = (&CMD_SPECS[ci], opt_index_for_idx(ci));
     let body = &tok[1..];
+    if !body.as_bytes().iter().any(|&b| b == b'C' || b == b'q') {
+      out.push(tok.clone());
+      let mut consumed_next = false;
+      for (byte_pos, ch) in body.char_indices() {
+        if idx.get_short(ch).is_some_and(|oi| !matches!(spec.options[oi].kind, OptKind::Bool)) {
+          consumed_next = byte_pos + ch.len_utf8() == body.len() && args.get(i + 1).is_some();
+          break;
+        }
+      }
+      if consumed_next && let Some(next) = args.get(i + 1) {
+        out.push(next.clone());
+      }
+      i += usize::from(consumed_next) + 1;
+      continue;
+    }
     let (mut kept, mut consumed_cwd_next, mut consumed_subcmd_next) = (String::new(), false, false);
     for (byte_pos, ch) in body.char_indices() {
       let rem = &body[byte_pos + ch.len_utf8()..];
@@ -360,53 +410,95 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
         globals.quiet = true;
         continue;
       }
+      if kept.is_empty() {
+        kept.push('-');
+      }
       kept.push(ch);
-      if idx.by_short.get(&ch).is_some_and(|o| !matches!(o.kind, OptKind::Bool)) {
+      if idx.get_short(ch).is_some_and(|oi| !matches!(spec.options[oi].kind, OptKind::Bool)) {
         kept.push_str(rem);
         consumed_subcmd_next = rem.is_empty() && args.get(i + 1).is_some();
         break;
       }
     }
     if !kept.is_empty() {
-      out.push(format!("-{kept}"));
-      if consumed_subcmd_next {
-        out.extend(args.get(i + 1).cloned());
+      out.push(kept);
+      if consumed_subcmd_next && let Some(next) = args.get(i + 1) {
+        out.push(next.clone());
       }
     }
     i += usize::from(consumed_cwd_next || consumed_subcmd_next) + 1;
   }
   Ok((globals, out))
 }
-fn levenshtein_slice<T: Eq>(a: &[T], b: &[T]) -> usize {
+fn levenshtein_bounded<T: Eq>(a: &[T], b: &[T], max_d: usize) -> usize {
   if a.is_empty() || b.is_empty() {
     return a.len().max(b.len());
   }
-  let (mut prev, mut curr) = ((0..=b.len()).collect::<Vec<_>>(), vec![0; b.len() + 1]);
+  if a.len().abs_diff(b.len()) > max_d {
+    return max_d + 1;
+  }
+  let m = b.len();
+  if m < 64 {
+    let (mut prev, mut curr) = ([0usize; 64], [0usize; 64]);
+    for (j, slot) in prev.iter_mut().enumerate().take(m + 1) {
+      *slot = j;
+    }
+    for (i, ca) in a.iter().enumerate() {
+      curr[0] = i + 1;
+      let mut row_min = curr[0];
+      for (j, cb) in b.iter().enumerate() {
+        let v = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + usize::from(ca != cb));
+        curr[j + 1] = v;
+        if v < row_min {
+          row_min = v;
+        }
+      }
+      if row_min > max_d {
+        return max_d + 1;
+      }
+      std::mem::swap(&mut prev, &mut curr);
+    }
+    return prev[m];
+  }
+  let (mut prev, mut curr) = ((0..=m).collect::<Vec<_>>(), vec![0; m + 1]);
   for (i, ca) in a.iter().enumerate() {
     curr[0] = i + 1;
+    let mut row_min = curr[0];
     for (j, cb) in b.iter().enumerate() {
-      curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + usize::from(ca != cb));
+      let v = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + usize::from(ca != cb));
+      curr[j + 1] = v;
+      if v < row_min {
+        row_min = v;
+      }
+    }
+    if row_min > max_d {
+      return max_d + 1;
     }
     std::mem::swap(&mut prev, &mut curr);
   }
-  prev[b.len()]
+  prev[m]
 }
-fn edit_distance(a: &str, b: &str) -> usize {
+fn edit_distance_bounded(a: &str, b: &str, max_d: usize) -> usize {
   if a.is_ascii() && b.is_ascii() {
-    return levenshtein_slice(a.as_bytes(), b.as_bytes());
+    return levenshtein_bounded(a.as_bytes(), b.as_bytes(), max_d);
   }
   let (ac, bc): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
-  levenshtein_slice(&ac, &bc)
+  levenshtein_bounded(&ac, &bc, max_d)
 }
 pub fn find_closest_match<'a>(input: &str, cands: &[&'a str]) -> Option<&'a str> {
   let (max_d, ascii, mut best) = ((input.len() / 2).clamp(1, 3), input.is_ascii(), None::<(usize, &'a str)>);
+  let mut cap = max_d;
   for &c in cands {
-    if ascii && c.is_ascii() && input.len().abs_diff(c.len()) > max_d {
+    if ascii && c.is_ascii() && input.len().abs_diff(c.len()) > cap {
       continue;
     }
-    let d = edit_distance(input, c);
-    if d <= max_d && best.is_none_or(|(bd, _)| d < bd) {
+    let d = edit_distance_bounded(input, c, cap);
+    if d <= cap && best.is_none_or(|(bd, _)| d < bd) {
       best = Some((d, c));
+      if d == 0 {
+        break;
+      }
+      cap = d - 1;
     }
   }
   best.map(|(_, c)| c)
@@ -434,16 +526,19 @@ fn fmt_opt_into(buf: &mut String, o: &OptSpec) {
   buf.push('\n');
 }
 pub fn show_command_list() -> String {
-  let mut out = String::with_capacity(1536);
-  let _ = write!(out, "Cordis CLI v{CORDIS_VERSION}\n\nUsage:\n  {}\n\nGlobal options:\n", CMD_SPECS[0].usage);
-  for o in ROOT_O {
-    fmt_opt_into(&mut out, o);
-  }
-  out.push_str("\nCommands:\n");
-  for s in &CMD_SPECS[1..] {
-    let _ = writeln!(out, "  {:<14} {}", s.name, s.desc);
-  }
-  out
+  static CACHE: LazyLock<String> = LazyLock::new(|| {
+    let mut out = String::with_capacity(1536);
+    let _ = write!(out, "Cordis CLI v{CORDIS_VERSION}\n\nUsage:\n  {}\n\nGlobal options:\n", CMD_SPECS[0].usage);
+    for o in ROOT_O {
+      fmt_opt_into(&mut out, o);
+    }
+    out.push_str("\nCommands:\n");
+    for s in &CMD_SPECS[1..] {
+      let _ = writeln!(out, "  {:<14} {}", s.name, s.desc);
+    }
+    out
+  });
+  CACHE.clone()
 }
 pub(crate) const SUBCMD_GLOBAL_O: &[OptSpec] = &[ROOT_O[1], ROOT_O[2], ROOT_O[3]];
 fn resolve_subcommand_help(spec: &CmdSpec, sub: &str) -> Option<(&'static str, String)> {
@@ -456,29 +551,42 @@ fn resolve_subcommand_help(spec: &CmdSpec, sub: &str) -> Option<(&'static str, S
     _ => spec.subcommands.contains(&sub).then(|| (spec.desc, format!("cordis {} {sub} [options]", spec.name))),
   }
 }
+fn render_cmd_help(s: &CmdSpec) -> String {
+  let mut out = String::with_capacity(256 + s.options.len() * 64);
+  let _ = write!(out, "{}\n\nUsage:\n  {}\n", s.desc, s.usage);
+  if !s.aliases.is_empty() {
+    let _ = writeln!(out, "\nAliases: {}", s.aliases.join(", "));
+  }
+  if !s.subcommands.is_empty() {
+    out.push_str("\nSubcommands:\n");
+    for &sc in s.subcommands {
+      let _ = writeln!(out, "  {sc}");
+    }
+  }
+  if !s.options.is_empty() {
+    out.push_str("\nOptions:\n");
+    s.options.iter().for_each(|o| fmt_opt_into(&mut out, o));
+  }
+  out.push_str("\nGlobal options:\n");
+  SUBCMD_GLOBAL_O.iter().for_each(|o| fmt_opt_into(&mut out, o));
+  out
+}
 pub fn show_command_help(name: &str) -> Option<String> {
+  static HELP_CACHE: LazyLock<Vec<String>> = LazyLock::new(|| CMD_SPECS.iter().map(render_cmd_help).collect());
   let mut parts = name.split_whitespace();
   let Some(cmd) = parts.next() else { return Some(show_command_list()) };
-  let (s, sub) = (find_command(cmd)?, parts.next());
+  let ci = cmd_index(cmd)?;
+  let sub = parts.next();
   if parts.next().is_some() {
     return None;
   }
+  let Some(sub) = sub else {
+    return Some(HELP_CACHE[ci].clone());
+  };
+  let s = &CMD_SPECS[ci];
+  let (d, u) = resolve_subcommand_help(s, sub)?;
   let mut out = String::with_capacity(256 + s.options.len() * 64);
-  if let Some(sub) = sub {
-    let (d, u) = resolve_subcommand_help(s, sub)?;
-    let _ = write!(out, "{d}\n\nUsage:\n  {u}\n");
-  } else {
-    let _ = write!(out, "{}\n\nUsage:\n  {}\n", s.desc, s.usage);
-    if !s.aliases.is_empty() {
-      let _ = writeln!(out, "\nAliases: {}", s.aliases.join(", "));
-    }
-    if !s.subcommands.is_empty() {
-      out.push_str("\nSubcommands:\n");
-      for &sc in s.subcommands {
-        let _ = writeln!(out, "  {sc}");
-      }
-    }
-  }
+  let _ = write!(out, "{d}\n\nUsage:\n  {u}\n");
   if !s.options.is_empty() {
     out.push_str("\nOptions:\n");
     s.options.iter().for_each(|o| fmt_opt_into(&mut out, o));
@@ -492,40 +600,66 @@ pub fn format_error_with_color(cmd: &str, msg: &str, use_color: bool) -> String 
   if use_color { format!("\x1b[1;31mcordis{p} error:\x1b[0m {msg}\nRun `cordis{p} --help` for usage.") } else { format!("cordis{p} error: {msg}\nRun `cordis{p} --help` for usage.") }
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-priv_structs! {
-  #[derive(Debug, Default)] struct Parsed { pos: Vec<String>, flags: FxHashMap<&'static str, bool>, vals: FxHashMap<&'static str, Vec<String>> }
+const MAX_CMD_OPTS: usize = 40;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+struct Parsed<'a> {
+  idx: &'static CmdOptIndex,
+  pos: Vec<&'a str>,
+  flags: u64,
+  last: [Option<&'a str>; MAX_CMD_OPTS],
+  multi: Vec<(u8, &'a str)>,
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-impl Parsed {
-  fn set_flag(&mut self, k: &'static str, v: bool) {
-    self.flags.insert(k, v);
+impl<'a> Parsed<'a> {
+  fn new(idx: &'static CmdOptIndex) -> Self {
+    Self { idx, pos: Vec::new(), flags: 0, last: [None; MAX_CMD_OPTS], multi: Vec::new() }
   }
-  fn push_val(&mut self, k: &'static str, v: String) {
-    self.vals.entry(k).or_default().push(v);
+  #[inline]
+  fn set_flag_idx(&mut self, oi: usize, v: bool) {
+    if oi < 64 {
+      if v {
+        self.flags |= 1u64 << oi;
+      } else {
+        self.flags &= !(1u64 << oi);
+      }
+    }
   }
-  fn vals_slice(&self, k: &str) -> &[String] {
-    self.vals.get(k).map_or(&[], Vec::as_slice)
+  #[inline]
+  fn push_val_idx(&mut self, oi: usize, is_multi: bool, v: &'a str) {
+    if oi < MAX_CMD_OPTS {
+      self.last[oi] = Some(v);
+    }
+    if is_multi {
+      self.multi.push((oi as u8, v));
+    }
   }
+  #[inline]
   fn fl(&self, k: &str) -> bool {
-    self.flags.get(k).copied().unwrap_or(false)
+    self.idx.by_long.get(k).is_some_and(|&oi| (self.flags & (1u64 << oi)) != 0)
   }
-  fn opt(&self, k: &str) -> Option<&str> {
-    self.vals_slice(k).last().map(String::as_str)
+  #[inline]
+  fn opt(&self, k: &str) -> Option<&'a str> {
+    self.idx.by_long.get(k).and_then(|&oi| self.last.get(usize::from(oi)).copied().flatten())
   }
+  #[inline]
   fn sopt(&self, k: &str) -> Option<String> {
-    self.opt(k).map(ToString::to_string)
+    self.opt(k).map(str::to_owned)
+  }
+  fn vals_iter<'b>(&'b self, k: &str) -> impl Iterator<Item = &'a str> + 'b {
+    let target = self.idx.by_long.get(k).copied();
+    self.multi.iter().filter_map(move |&(oi, v)| (target == Some(oi)).then_some(v))
   }
   fn list(&self, k: &str) -> Vec<String> {
-    self.vals_slice(k).to_vec()
+    self.vals_iter(k).map(str::to_owned).collect()
   }
   fn pos0(&self, def: &str) -> String {
-    self.pos.first().cloned().unwrap_or_else(|| def.into())
+    self.pos.first().copied().unwrap_or(def).to_owned()
   }
   fn req(&self, c: &str, i: usize, m: &str) -> Result<String, CliError> {
-    self.pos.get(i).cloned().ok_or_else(|| syn(c, m))
+    self.pos.get(i).copied().map(str::to_owned).ok_or_else(|| syn(c, m))
   }
   fn max_pos(&self, c: &str, max: usize) -> Result<(), CliError> {
-    if let Some(extra) = self.pos.get(max) {
+    if let Some(&extra) = self.pos.get(max) {
       return Err(syn(c, format!("unexpected argument `{extra}`")));
     }
     Ok(())
@@ -538,8 +672,7 @@ impl Parsed {
   }
   fn config_overrides(&self, c: &str) -> Result<Vec<(String, String)>, CliError> {
     self
-      .vals_slice("config")
-      .iter()
+      .vals_iter("config")
       .map(|raw| {
         let (k, v) = raw.split_once('=').ok_or_else(|| syn(c, format!("invalid `--config` override `{raw}`: expected `KEY=VALUE`")))?;
         let key = k.trim();
@@ -559,15 +692,15 @@ impl Parsed {
     })
   }
   fn wasm(&self, c: &str, mut base: Vec<String>) -> Result<Vec<String>, CliError> {
-    for w in self.vals_slice("wasm") {
+    for w in self.vals_iter("wasm") {
       validate_wasm_plugin_path(w).map_err(|e| syn(c, e.to_string()))?;
-      base.push(w.clone());
+      base.push(w.to_owned());
     }
     Ok(base)
   }
   fn trust_keys(&self, mut base: Vec<String>) -> Vec<String> {
-    base.extend(self.list("trust-key"));
-    base.extend(self.list("trust-store"));
+    base.extend(self.vals_iter("trust-key").map(str::to_owned));
+    base.extend(self.vals_iter("trust-store").map(str::to_owned));
     base
   }
 }
@@ -693,24 +826,29 @@ pub enum CliAction {
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub fn parse_args(args: &[String], base: WorkerConfig) -> Result<CliAction, CliError> {
+  parse_args_impl(args, base)
+}
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliAction, CliError> {
   if args.is_empty() {
     return Ok(CliAction::Output(show_command_list()));
   }
-  if args[0].starts_with('-') {
-    let p = parse_for_spec(&CMD_SPECS[0], args)?;
+  let first = args[0].as_ref();
+  if first.starts_with('-') {
+    let p = parse_for_spec(0, args)?;
     if p.fl("help") {
       return Ok(CliAction::Output(show_command_list()));
     }
     if p.fl("version") {
       return Ok(CliAction::Output(format!("cordis {CORDIS_VERSION}")));
     }
-    return if p.pos.is_empty() { Ok(CliAction::None) } else { parse_args(&p.pos, base) };
+    return if p.pos.is_empty() { Ok(CliAction::None) } else { parse_args_impl(&p.pos, base) };
   }
-  let tok = args[0].as_str();
-  let Some(spec) = find_command(tok) else {
-    return Err(unknown_cmd_err("", tok));
+  let Some(ci) = cmd_index(first) else {
+    return Err(unknown_cmd_err("", first));
   };
-  let p = parse_for_spec(spec, &args[1..])?;
+  let spec = &CMD_SPECS[ci];
+  let p = parse_for_spec(ci, &args[1..])?;
   if p.fl("help") {
     let sub_help = p.pos.first().and_then(|sub| show_command_help(&format!("{} {sub}", spec.name)));
     return Ok(CliAction::Output(sub_help.or_else(|| show_command_help(spec.name)).unwrap_or_else(show_command_list)));
@@ -744,7 +882,7 @@ pub fn parse_args(args: &[String], base: WorkerConfig) -> Result<CliAction, CliE
       let (forced, ignore_existing) = (p.fl("force"), p.fl("ignore-existing"));
       ensure(!(forced && ignore_existing), || syn(c, "cannot use `--force` and `--ignore-existing` together"))?;
       let o = CreateArgs {
-        project: p.pos.first().cloned().or_else(|| (c == "init").then(|| ".".into())),
+        project: p.pos.first().copied().map(str::to_owned).or_else(|| (c == "init").then(|| ".".into())),
         template: p.sopt("template"),
         yes: p.fl("yes"),
         forced,
@@ -862,7 +1000,7 @@ pub fn parse_args(args: &[String], base: WorkerConfig) -> Result<CliAction, CliE
       manifest_path: p.sopt("manifest"),
     })),
     "wit" => {
-      if let Some(sub) = p.pos.first()
+      if let Some(&sub) = p.pos.first()
         && sub != "export"
       {
         return Err(syn(c, format_invalid_choice("unknown wit subcommand", sub, spec.subcommands, "")));
@@ -926,13 +1064,29 @@ fn unknown_short_opt_msg(spec: &CmdSpec, ch: char) -> String {
 }
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-fn parse_for_spec(spec: &'static CmdSpec, args: &[String]) -> Result<Parsed, CliError> {
-  let idx = opt_index_for(spec);
-  let (mut p, mut i, mut end) = (Parsed::default(), 0, false);
+#[derive(Clone, Copy)]
+enum OptLabel<'a> {
+  Long(&'a str),
+  Short(char),
+}
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+impl OptLabel<'_> {
+  fn render(self) -> String {
+    match self {
+      Self::Long(n) => format!("--{n}"),
+      Self::Short(c) => format!("-{c}"),
+    }
+  }
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+fn parse_for_spec<'a, S: AsRef<str>>(cmd_idx: usize, args: &'a [S]) -> Result<Parsed<'a>, CliError> {
+  let (spec, idx) = (&CMD_SPECS[cmd_idx], opt_index_for_idx(cmd_idx));
+  let (mut p, mut i, mut end) = (Parsed::new(idx), 0, false);
   while i < args.len() {
-    let tok = &args[i];
+    let tok = args[i].as_ref();
     if end || !tok.starts_with('-') || tok == "-" {
-      p.pos.push(tok.clone());
+      p.pos.push(tok);
       i += 1;
       continue;
     }
@@ -940,25 +1094,27 @@ fn parse_for_spec(spec: &'static CmdSpec, args: &[String]) -> Result<Parsed, Cli
       (end, i) = (true, i + 1);
       continue;
     }
-    let (opt, inline, lbl) = if let Some((name, inl)) = split_long_opt(tok) {
-      let Some(&o) = idx.by_long.get(name) else {
+    let (oi, opt, inline, lbl) = if let Some((name, inl)) = split_long_opt(tok) {
+      let Some(&oi) = idx.by_long.get(name) else {
         let ns: Vec<&str> = spec.options.iter().map(|o| o.long).collect();
         let h = find_closest_match(name, &ns).map_or_else(String::new, |m| format!(" (did you mean `--{m}`?)"));
         let valid: Vec<String> = ns.iter().map(|n| format!("--{n}")).collect();
         return Err(syn(spec.name, format!("unknown option `--{name}`{h} (valid options: {})", valid.join(", "))));
       };
-      (o, inl, format!("--{name}"))
+      let oi = usize::from(oi);
+      (oi, &spec.options[oi], inl, OptLabel::Long(name))
     } else {
       let body = &tok[1..];
       let mut found_val = None;
       for (byte_pos, ch) in body.char_indices() {
-        let &o = idx.by_short.get(&ch).ok_or_else(|| syn(spec.name, unknown_short_opt_msg(spec, ch)))?;
+        let oi = idx.get_short(ch).ok_or_else(|| syn(spec.name, unknown_short_opt_msg(spec, ch)))?;
+        let o = &spec.options[oi];
         if matches!(o.kind, OptKind::Bool) {
-          p.set_flag(o.long, true);
+          p.set_flag_idx(oi, true);
         } else {
           let rem = &body[byte_pos + ch.len_utf8()..];
           let inl = rem.strip_prefix('=').or_else(|| (!rem.is_empty()).then_some(rem));
-          found_val = Some((o, inl, format!("-{ch}")));
+          found_val = Some((oi, o, inl, OptLabel::Short(ch)));
           break;
         }
       }
@@ -971,23 +1127,23 @@ fn parse_for_spec(spec: &'static CmdSpec, args: &[String]) -> Result<Parsed, Cli
     if matches!(opt.kind, OptKind::Bool) {
       let v = match inline {
         None => true,
-        Some(raw) => parse_bool_val(spec.name, &lbl, raw)?,
+        Some(raw) => parse_bool_val(spec.name, &lbl.render(), raw)?,
       };
-      p.set_flag(opt.long, v);
+      p.set_flag_idx(oi, v);
       i += 1;
     } else {
-      let v = take_opt_val(args, &mut i, inline, spec.name, || format!("option `{lbl}` requires a value"))?;
+      let v = take_opt_val(args, &mut i, inline, spec.name, || format!("option `{}` requires a value", lbl.render()))?;
       if !opt.values.is_empty() && !opt.values.iter().chain(opt.value_aliases.iter()).any(|&allowed| allowed.eq_ignore_ascii_case(v)) {
-        return Err(syn(spec.name, format_invalid_opt_value(&lbl, v, opt.values)));
+        return Err(syn(spec.name, format_invalid_opt_value(&lbl.render(), v, opt.values)));
       }
-      p.push_val(opt.long, v.to_owned());
+      p.push_val_idx(oi, matches!(opt.kind, OptKind::Multi(_)), v);
     }
   }
   Ok(p)
 }
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-fn merge_overrides(mut base: Vec<(String, String)>, p: &Parsed, cmd: &str) -> Result<Vec<(String, String)>, CliError> {
+fn merge_overrides(mut base: Vec<(String, String)>, p: &Parsed<'_>, cmd: &str) -> Result<Vec<(String, String)>, CliError> {
   base.extend(p.config_overrides(cmd)?);
   Ok(base)
 }
@@ -1009,7 +1165,7 @@ fn parse_listen_addr(cmd: &str, raw: &str) -> Result<(String, u16), CliError> {
 }
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-fn apply_bind_overrides(cmd: &str, p: &Parsed, overrides: &mut Vec<(String, String)>) -> Result<(), CliError> {
+fn apply_bind_overrides(cmd: &str, p: &Parsed<'_>, overrides: &mut Vec<(String, String)>) -> Result<(), CliError> {
   if let Some(raw) = p.opt("listen") {
     let (host, port) = parse_listen_addr(cmd, raw)?;
     overrides.push(("server.host".to_owned(), host));
@@ -1091,7 +1247,7 @@ fn parse_variable_file(cmd: &str, path_raw: &str, out: &mut Vec<(String, String)
 }
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-fn parse_variable_specs(cmd: &str, raw_specs: &[String], out: &mut Vec<(String, String)>) -> Result<(), CliError> {
+fn parse_variable_specs<'a>(cmd: &str, raw_specs: impl Iterator<Item = &'a str>, out: &mut Vec<(String, String)>) -> Result<(), CliError> {
   for raw in raw_specs {
     if let Some(file_path) = raw.strip_prefix('@') {
       parse_variable_file(cmd, file_path, out)?;
@@ -1115,24 +1271,39 @@ fn parse_variable_specs(cmd: &str, raw_specs: &[String], out: &mut Vec<(String, 
 }
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-fn apply_worker(cmd: &str, p: &Parsed, mut c: WorkerConfig) -> Result<WorkerConfig, CliError> {
-  if let Some(path) = p.pos.first().filter(|s| !s.is_empty()) {
-    c.path = path.clone();
+fn apply_worker(cmd: &str, p: &Parsed<'_>, mut c: WorkerConfig) -> Result<WorkerConfig, CliError> {
+  if let Some(&path) = p.pos.first().filter(|s| !s.is_empty()) {
+    c.path = path.to_owned();
   }
   c.daemon.enabled |= p.fl("daemon");
   c.watch |= p.fl("watch");
   c.allow_unsigned_wasm |= p.fl("allow-unsigned-wasm");
   c.allow_loopback_http |= p.fl("allow-loopback-http");
   if let Some(lvl) = p.opt("log-level") {
-    let l = lvl.to_ascii_lowercase();
-    ensure(matches!(l.as_str(), "trace" | "debug" | "info" | "warn" | "error" | "silent"), || syn(cmd, format_invalid_choice("invalid log level", lvl, LL.values, "")))?;
-    c.log_level = Some(l);
+    let canon = if lvl.eq_ignore_ascii_case("trace") {
+      "trace"
+    } else if lvl.eq_ignore_ascii_case("debug") {
+      "debug"
+    } else if lvl.eq_ignore_ascii_case("info") {
+      "info"
+    } else if lvl.eq_ignore_ascii_case("warn") {
+      "warn"
+    } else if lvl.eq_ignore_ascii_case("error") {
+      "error"
+    } else if lvl.eq_ignore_ascii_case("silent") {
+      "silent"
+    } else {
+      return Err(syn(cmd, format_invalid_choice("invalid log level", lvl, LL.values, "")));
+    };
+    c.log_level = Some(canon.to_owned());
   }
   if let Some(fmt) = p.opt("log-format") {
-    c.log_format = Some(match fmt.to_ascii_lowercase().as_str() {
-      "pretty" | "text" => OutputFormat::Pretty,
-      "json" => OutputFormat::Json,
-      _ => return Err(syn(cmd, format_invalid_choice("invalid log format", fmt, LF.values, ""))),
+    c.log_format = Some(if fmt.eq_ignore_ascii_case("pretty") || fmt.eq_ignore_ascii_case("text") {
+      OutputFormat::Pretty
+    } else if fmt.eq_ignore_ascii_case("json") {
+      OutputFormat::Json
+    } else {
+      return Err(syn(cmd, format_invalid_choice("invalid log format", fmt, LF.values, "")));
     });
   }
   c.log_file = p.sopt("log-file").or(c.log_file);
@@ -1151,18 +1322,21 @@ fn apply_worker(cmd: &str, p: &Parsed, mut c: WorkerConfig) -> Result<WorkerConf
     c.ledger_out = Some(trimmed.to_owned());
   }
   if let Some(pr) = p.opt("wasm-profile") {
-    c.wasm_profile = Some(match pr.to_ascii_lowercase().as_str() {
-      "minimal" | "strict" => WasmResourceProfile::Minimal,
-      "standard" | "balanced" => WasmResourceProfile::Standard,
-      "polyglot" | "permissive" => WasmResourceProfile::Polyglot,
-      _ => return Err(syn(cmd, format_invalid_choice("invalid wasm profile", pr, WP.values, ""))),
+    c.wasm_profile = Some(if pr.eq_ignore_ascii_case("minimal") || pr.eq_ignore_ascii_case("strict") {
+      WasmResourceProfile::Minimal
+    } else if pr.eq_ignore_ascii_case("standard") || pr.eq_ignore_ascii_case("balanced") {
+      WasmResourceProfile::Standard
+    } else if pr.eq_ignore_ascii_case("polyglot") || pr.eq_ignore_ascii_case("permissive") {
+      WasmResourceProfile::Polyglot
+    } else {
+      return Err(syn(cmd, format_invalid_choice("invalid wasm profile", pr, WP.values, "")));
     });
   }
   c.wasm_plugins = p.wasm(cmd, c.wasm_plugins)?;
-  c.wasm_manifests.extend(p.list("wasm-manifest"));
-  c.wasm_inject.extend(p.list("wasm-inject"));
-  c.env_allow.extend(p.list("env-allow"));
-  parse_variable_specs(cmd, p.vals_slice("variable"), &mut c.variables)?;
+  c.wasm_manifests.extend(p.vals_iter("wasm-manifest").map(str::to_owned));
+  c.wasm_inject.extend(p.vals_iter("wasm-inject").map(str::to_owned));
+  c.env_allow.extend(p.vals_iter("env-allow").map(str::to_owned));
+  parse_variable_specs(cmd, p.vals_iter("variable"), &mut c.variables)?;
   if let Some(ks) = p.opt("kv-store") {
     let trimmed = ks.trim();
     ensure(!trimmed.is_empty(), || syn(cmd, "`--kv-store` requires a non-empty path"))?;

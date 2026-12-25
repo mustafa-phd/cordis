@@ -1,5 +1,6 @@
 use crate::cli::{CMD_SPECS, CmdSpec, OptKind, OptSpec, ROOT_O, SUBCMD_GLOBAL_O, Shell};
 use std::fmt::Write as _;
+use std::sync::LazyLock;
 
 fn cmd_names(sp: &CmdSpec) -> impl Iterator<Item = &'static str> + '_ {
   std::iter::once(sp.name).chain(sp.aliases.iter().copied())
@@ -122,6 +123,19 @@ const BASH_HEAD: &str = "# cordis bash completion\n_cordis_completions() {\n  lo
 const PS_TAIL: &str = "  }\n  $completePath = { param($kind) Get-ChildItem -Path \"$wordToComplete*\" -ErrorAction SilentlyContinue | Where-Object { $kind -ne 'dir' -or $_.PSIsContainer } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ProviderItem', $_.FullName) } }\n  $tokens = @($commandAst.CommandElements | ForEach-Object { $_.ToString() })\n  $limit = if ($wordToComplete -ne '') { $tokens.Count - 1 } else { $tokens.Count }\n  $prevIdx = if ($wordToComplete -ne '') { $tokens.Count - 2 } else { $tokens.Count - 1 }\n  if ($prevIdx -ge 1) {\n    $prevTok = $tokens[$prevIdx]\n    if ($prevTok -eq '--color') {\n      @('auto', 'always', 'never') | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }\n      return\n    }\n    if ($prevTok -eq '-C' -or $prevTok -eq '--cwd') { & $completePath 'dir'; return }\n  }\n  $cmd = $null\n  $i = 1\n  while ($i -lt $limit) {\n    $tok = $tokens[$i]\n    if ($tok -eq '-C' -or $tok -eq '--cwd' -or $tok -eq '--color') { $i += 2; continue }\n    if ($tok -like '-C=*' -or $tok -like '--cwd=*' -or $tok -like '--color=*' -or $tok.StartsWith('-')) { $i += 1; continue }\n    $cmd = $tok; break\n  }\n  if ($null -eq $cmd) {\n    ($commands + $rootFlags) | Where-Object { $_.Name -like \"$wordToComplete*\" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ParameterValue', $_.Desc) }\n    return\n  }\n  $opts = $cmdOpts[$cmd]\n  if ($null -eq $opts) { return }\n  if ($prevIdx -ge 1) {\n    $prev = $tokens[$prevIdx]\n    $matched = $opts | Where-Object { $_.Name -eq $prev } | Select-Object -First 1\n    if ($null -ne $matched -and $matched.Values.Count -gt 0) {\n      $matched.Values | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }\n      return\n    }\n    if ($null -ne $matched -and $matched.ContainsKey('PathKind')) { & $completePath $matched.PathKind; return }\n  }\n  $cands = @()\n  if ($cmdSubs.ContainsKey($cmd)) { $cands += $cmdSubs[$cmd] }\n  $cands += $opts\n  $cands | Where-Object { $_.Name -like \"$wordToComplete*\" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ParameterValue', $_.Desc) }\n}\n";
 
 pub fn generate_completions(shell: Shell) -> String {
+  static BASH: LazyLock<String> = LazyLock::new(|| build_completions(Shell::Bash));
+  static ZSH: LazyLock<String> = LazyLock::new(|| build_completions(Shell::Zsh));
+  static FISH: LazyLock<String> = LazyLock::new(|| build_completions(Shell::Fish));
+  static PS: LazyLock<String> = LazyLock::new(|| build_completions(Shell::PowerShell));
+  match shell {
+    Shell::Bash => BASH.clone(),
+    Shell::Zsh => ZSH.clone(),
+    Shell::Fish => FISH.clone(),
+    Shell::PowerShell => PS.clone(),
+  }
+}
+
+fn build_completions(shell: Shell) -> String {
   let help_targets: Vec<&'static str> = CMD_SPECS[1..].iter().map(|s| s.name).collect();
   let subs_for = |sp: &CmdSpec| -> &[&'static str] { if sp.name == "help" { &help_targets } else { sp.subcommands } };
   let cmds = &CMD_SPECS[1..];

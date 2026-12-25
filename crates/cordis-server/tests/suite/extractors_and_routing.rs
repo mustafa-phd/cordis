@@ -377,11 +377,11 @@ async fn optional_and_inline_path_params_disposal_and_405_allow() {
 
   // 405 Allow headers across optional and inline routes
   let mna_opt0 = send_post(&srv, "/users", b"").await;
-  assert_eq!((mna_opt0.status, mna_opt0.header("allow").as_deref()), (405, Some("GET, HEAD")));
+  assert_eq!((mna_opt0.status, mna_opt0.header("allow").as_deref()), (405, Some("GET, HEAD, OPTIONS")));
   let mna_opt1 = send_post(&srv, "/users/42", b"").await;
-  assert_eq!((mna_opt1.status, mna_opt1.header("allow").as_deref()), (405, Some("GET, HEAD")));
+  assert_eq!((mna_opt1.status, mna_opt1.header("allow").as_deref()), (405, Some("GET, HEAD, OPTIONS")));
   let mna_inline = send(&srv, TestRequest::delete("/files/report.pdf")).await;
-  assert_eq!((mna_inline.status, mna_inline.header("allow").as_deref()), (405, Some("GET, HEAD, PUT")));
+  assert_eq!((mna_inline.status, mna_inline.header("allow").as_deref()), (405, Some("GET, HEAD, OPTIONS, PUT")));
   let put_inline = send(&srv, TestRequest::put("/files/report.pdf")).await;
   assert_eq!((put_inline.status, put_inline.text().as_str()), (200, "put:report.pdf"));
 
@@ -397,9 +397,9 @@ async fn optional_and_inline_path_params_disposal_and_405_allow() {
   assert_eq!(send_get(&srv, "/archive/2025/04").await.status, 404);
 
   r_files.dispose();
-  // GET /files/:name.:ext removed, PUT still registered -> GET returns 405 Allow: PUT
+  // GET /files/:name.:ext removed, PUT still registered -> GET returns 405 Allow: OPTIONS, PUT
   let after_disp = send_get(&srv, "/files/report.pdf").await;
-  assert_eq!((after_disp.status, after_disp.header("allow").as_deref()), (405, Some("PUT")));
+  assert_eq!((after_disp.status, after_disp.header("allow").as_deref()), (405, Some("OPTIONS, PUT")));
 
   dispose(&ctx).await;
 }

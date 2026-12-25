@@ -30,8 +30,8 @@ pub(crate) fn trim_with_lead(s: &str) -> (&str, usize) {
   (s[lead..].trim_end(), lead)
 }
 
-pub(crate) fn compile_frontmatter_into(
-  src: &str, base: SourceSpan, limits: &VmLimits, arena: &mut Vec<ExprNode>, scopes: &mut Vec<(String, u32)>, next_slot: &mut u32,
+pub(crate) fn compile_frontmatter_into<'a>(
+  src: &'a str, base: SourceSpan, limits: &VmLimits, arena: &mut Vec<ExprNode>, scopes: &mut Vec<(&'a str, u32)>, next_slot: &mut u32,
 ) -> Result<Frontmatter, TemplateError> {
   let (mut imports, mut bindings, mut off, mut line_num) = (Vec::new(), Vec::new(), base.offset, base.line);
   for line in src.split_inclusive('\n') {
@@ -54,13 +54,13 @@ pub(crate) fn compile_frontmatter_into(
       let name = p.take_ident().filter(|_| p.eat("=")).ok_or_else(|| TemplateError::parse("expected `const name = expr`", sp))?;
       p.ws();
       let (expr_src, esp) = (&p.s[p.i..], p.span());
-      let expr_id = compile_expr_into(expr_src, esp, limits, arena, &|n| scopes.iter().rev().find_map(|(k, s)| (k == n).then_some(*s)))?;
-      let slot = match scopes.iter().find_map(|(k, s)| (k == name).then_some(*s)) {
+      let expr_id = compile_expr_into(expr_src, esp, limits, arena, &|n| scopes.iter().rev().find_map(|&(k, s)| (k == n).then_some(s)))?;
+      let slot = match scopes.iter().find_map(|&(k, s)| (k == name).then_some(s)) {
         Some(existing) => existing,
         None => {
           let s = *next_slot;
           *next_slot += 1;
-          scopes.push((name.to_owned(), s));
+          scopes.push((name, s));
           s
         }
       };

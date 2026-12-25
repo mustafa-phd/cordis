@@ -114,8 +114,28 @@ fn norm_rel(raw: &str) -> Option<Vec<&str>> {
 }
 fn matches_upward(compiled: &CompiledGlob, path: &str, min_len: usize) -> bool {
   let trimmed = path.trim_start_matches('/');
-  if matches!(compiled, CompiledGlob::PrefixTree(_) | CompiledGlob::AnyDepthDir(_)) {
-    return compiled.is_match(trimmed);
+  match compiled {
+    CompiledGlob::PrefixTree(_) | CompiledGlob::AnyDepthDir(_) => return compiled.is_match(trimmed),
+    CompiledGlob::AnyDepthSuffix(suf) => {
+      let (tb, sb) = (trimmed.as_bytes(), suf.as_bytes());
+      let slen = sb.len();
+      if slen == 0 || tb.len() < slen {
+        return false;
+      }
+      if tb.ends_with(sb) {
+        return true;
+      }
+      let last = sb[slen - 1];
+      let mut i = slen;
+      while i < tb.len() {
+        if tb[i] == b'/' && tb[i - 1] == last && tb[i - slen..i] == *sb {
+          return true;
+        }
+        i += 1;
+      }
+      return false;
+    }
+    _ => {}
   }
   let mut end = path.len();
   while end >= min_len {

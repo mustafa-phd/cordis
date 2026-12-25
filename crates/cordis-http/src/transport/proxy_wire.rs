@@ -25,7 +25,7 @@ crate::fwd_methods! {
   pub(super) fn conn_err(kind: io::ErrorKind, msg: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> NtexError<ConnectError> { io_err(io::Error::new(kind, msg)) }
   fn fmt_host(host: &str) -> String { if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_owned() } }
   fn proxy_target(req: &Connect<ntex::url::Url>, bp: bool, msg: &str) -> Result<(String, u16), NtexError<ConnectError>> { if let Some(a) = req.addrs().next() { Ok((a.ip().to_string(), a.port())) } else if bp { Err(conn_err(io::ErrorKind::PermissionDenied, format!("{SSRF_BLOCKED_PREFIX} {msg}"))) } else { Ok((req.host().to_owned(), req.port())) } }
-  fn has_bare_lf(buf: &[u8]) -> bool { buf.iter().enumerate().any(|(i, &b)| b == b'\n' && (i == 0 || buf[i - 1] != b'\r')) }
+  fn has_bare_lf(buf: &[u8]) -> bool { memchr::memchr_iter(b'\n', buf).any(|i| i == 0 || buf[i - 1] != b'\r') }
 }
 
 #[derive(Debug)]
@@ -194,7 +194,7 @@ impl Decoder for ConnectCodec {
   fn decode(&self, src: &mut NtexBytesMut) -> Result<Option<Self::Item>, Self::Error> {
     let inv = |m: &'static str| io::Error::new(io::ErrorKind::InvalidData, m);
     let scan = &src[..src.len().min(MAX_HEAD_BYTES)];
-    let head_end = scan.windows(4).position(|w| w == b"\r\n\r\n");
+    let head_end = memchr::memchr_iter(b'\n', scan).find_map(|i| (i >= 3 && &scan[i - 3..=i] == b"\r\n\r\n").then_some(i - 3));
     let lf_slice = head_end.map_or(scan, |end| &scan[..end]);
     if has_bare_lf(lf_slice) {
       return Err(inv("bare LF in proxy CONNECT response"));
@@ -297,8 +297,18 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for ProxyConnectConnector {
     let (h, p) = proxy_target(&req, self.base.bp, "missing pinned address for proxied CONNECT")?;
     let authority = format!("{}:{p}", fmt_host(&h));
     let io = self.base.wrap_io(ctx.call(&self.base.tcp, self.base.connect_req()).await?).await?;
-    let auth_hdr = self.auth.as_deref().map_or(String::new(), |a| format!("Proxy-Authorization: {a}\r\n"));
-    let wire = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{auth_hdr}\r\n");
+    let mut wire = String::with_capacity(32 + authority.len() * 2 + self.auth.as_ref().map_or(0, |a| 23 + a.len()));
+    wire.push_str("CONNECT ");
+    wire.push_str(&authority);
+    wire.push_str(" HTTP/1.1\r\nHost: ");
+    wire.push_str(&authority);
+    wire.push_str("\r\n");
+    if let Some(a) = self.auth.as_deref() {
+      wire.push_str("Proxy-Authorization: ");
+      wire.push_str(a);
+      wire.push_str("\r\n");
+    }
+    wire.push_str("\r\n");
     io.encode_slice(wire.as_bytes()).map_err(io_err)?;
     io.flush(true).await.map_err(io_err)?;
     let (status, reason) = io

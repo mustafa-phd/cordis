@@ -422,7 +422,9 @@ impl SchemaType {
     }
   }
   pub fn to_json_schema(&self, title: Option<&str>, description: Option<&str>) -> ConfigValue {
-    let mut e = vec![("$schema".into(), ConfigValue::String("https://json-schema.org/draft/2020-12/schema".into()))];
+    let cap = 1 + usize::from(title.is_some()) + usize::from(description.is_some()) + self.json_schema_entry_cap();
+    let mut e = Vec::with_capacity(cap);
+    e.push(("$schema".into(), ConfigValue::String("https://json-schema.org/draft/2020-12/schema".into())));
     push_opt(&mut e, "title", title.map(|s| ConfigValue::String(s.into())));
     push_opt(&mut e, "description", description.map(|s| ConfigValue::String(s.into())));
     self.write_json_schema(0, &mut e);
@@ -443,20 +445,141 @@ impl SchemaType {
         1 + usize::from(min.is_some()) + usize::from(max.is_some()) + usize::from(exclusive_min.is_some()) + usize::from(exclusive_max.is_some())
       }
       Self::String { min_len, max_len, one_of, format } => 1 + usize::from(min_len.is_some()) + usize::from(max_len.is_some()) + usize::from(one_of.is_some()) + usize::from(format.is_some()),
-      Self::Object { fields, strict } => 2 + usize::from(fields.values().any(|f| f.required)) + usize::from(*strict),
+      Self::Object { strict, .. } => 3 + usize::from(*strict),
     }
+  }
+  fn build_json_schema_node(&self, depth: usize, desc: Option<&String>, default: Option<&ConfigValue>) -> ConfigValue {
+    use ConfigValue as V;
+    if depth >= MAX_SCHEMA_DEPTH {
+      return V::Object(ConfigObject::new());
+    }
+    if desc.is_none() {
+      match (self, default) {
+        (Self::Boolean, None) => return V::Object(ConfigObject::from_small_array([("type".into(), V::String("boolean".into()))])),
+        (Self::Integer { min: Some(lo), max: Some(hi), exclusive_min: None, exclusive_max: None }, None) => {
+          return V::Object(ConfigObject::from_small_array([("type".into(), V::String("integer".into())), ("minimum".into(), V::Int(*lo)), ("maximum".into(), V::Int(*hi))]));
+        }
+        (Self::Integer { min: Some(lo), max: Some(hi), exclusive_min: None, exclusive_max: None }, Some(def)) => {
+          return V::Object(ConfigObject::from_small_array([
+            ("type".into(), V::String("integer".into())),
+            ("minimum".into(), V::Int(*lo)),
+            ("maximum".into(), V::Int(*hi)),
+            ("default".into(), def.clone()),
+          ]));
+        }
+        (Self::String { min_len: None, max_len: None, one_of: None, format: None }, None) => {
+          return V::Object(ConfigObject::from_small_array([("type".into(), V::String("string".into()))]));
+        }
+        (Self::String { min_len: None, max_len: None, one_of: Some(vals), format: None }, None) => {
+          return V::Object(ConfigObject::from_small_array([("type".into(), V::String("string".into())), ("enum".into(), V::Array(vals.iter().cloned().map(V::String).collect()))]));
+        }
+        (Self::String { min_len: None, max_len: None, one_of: Some(vals), format: None }, Some(def)) => {
+          return V::Object(ConfigObject::from_small_array([
+            ("type".into(), V::String("string".into())),
+            ("enum".into(), V::Array(vals.iter().cloned().map(V::String).collect())),
+            ("default".into(), def.clone()),
+          ]));
+        }
+        (Self::String { min_len: Some(lo), max_len: Some(hi), one_of: None, format: None }, None) => {
+          return V::Object(ConfigObject::from_small_array([
+            ("type".into(), V::String("string".into())),
+            ("minLength".into(), V::Int(i64::try_from(*lo).unwrap_or(i64::MAX))),
+            ("maxLength".into(), V::Int(i64::try_from(*hi).unwrap_or(i64::MAX))),
+          ]));
+        }
+        (Self::Number { min: Some(lo), max: Some(hi), integer: false, exclusive_min: None, exclusive_max: None }, None) if lo.is_finite() && hi.is_finite() => {
+          return V::Object(ConfigObject::from_small_array([("type".into(), V::String("number".into())), ("minimum".into(), V::Float(*lo)), ("maximum".into(), V::Float(*hi))]));
+        }
+        (Self::Union { variants }, None) => {
+          return V::Object(ConfigObject::from_small_array([("anyOf".into(), V::Array(variants.iter().map(|s| s.build_json_schema_node(depth + 1, None, None)).collect()))]));
+        }
+        (Self::Map { values }, None) => {
+          return V::Object(ConfigObject::from_small_array([("type".into(), V::String("object".into())), ("additionalProperties".into(), values.build_json_schema_node(depth + 1, None, None))]));
+        }
+        (Self::Object { fields, strict }, None) => {
+          let (props, req) = Self::build_object_props(fields, depth + 1);
+          return V::Object(match (!req.is_empty(), *strict) {
+            (true, true) => ConfigObject::from_small_array([
+              ("type".into(), V::String("object".into())),
+              ("properties".into(), props),
+              ("required".into(), V::Array(req)),
+              ("additionalProperties".into(), V::Bool(false)),
+            ]),
+            (true, false) => ConfigObject::from_small_array([("type".into(), V::String("object".into())), ("properties".into(), props), ("required".into(), V::Array(req))]),
+            (false, true) => ConfigObject::from_small_array([("type".into(), V::String("object".into())), ("properties".into(), props), ("additionalProperties".into(), V::Bool(false))]),
+            (false, false) => ConfigObject::from_small_array([("type".into(), V::String("object".into())), ("properties".into(), props)]),
+          });
+        }
+        _ => {}
+      }
+    }
+    let cap = self.json_schema_entry_cap() + usize::from(desc.is_some()) + usize::from(default.is_some());
+    let mut out = Vec::with_capacity(cap);
+    self.write_json_schema(depth, &mut out);
+    if let Some(d) = desc {
+      out.push(("description".into(), V::String(d.clone())));
+    }
+    if let Some(def) = default {
+      out.push(("default".into(), def.clone()));
+    }
+    V::Object(ConfigObject::from_unique_entries(out))
+  }
+  fn build_object_props(fields: &BTreeMap<String, Field>, child_depth: usize) -> (ConfigValue, Vec<ConfigValue>) {
+    use ConfigValue as V;
+    let mut req = Vec::with_capacity(fields.len());
+    let mut iter = fields.iter().map(|(name, field)| {
+      if field.required {
+        req.push(V::String(name.clone()));
+      }
+      (name.clone(), field.schema.build_json_schema_node(child_depth, field.description.as_ref(), field.default.as_ref()))
+    });
+    let props_obj = match fields.len() {
+      0 => ConfigObject::new(),
+      1 => {
+        if let Some(a) = iter.next() {
+          ConfigObject::from_small_array([a])
+        } else {
+          ConfigObject::new()
+        }
+      }
+      2 => {
+        if let (Some(a), Some(b)) = (iter.next(), iter.next()) {
+          ConfigObject::from_small_array([a, b])
+        } else {
+          ConfigObject::new()
+        }
+      }
+      3 => {
+        if let (Some(a), Some(b), Some(c)) = (iter.next(), iter.next(), iter.next()) {
+          ConfigObject::from_small_array([a, b, c])
+        } else {
+          ConfigObject::new()
+        }
+      }
+      4 => {
+        if let (Some(a), Some(b), Some(c), Some(d)) = (iter.next(), iter.next(), iter.next(), iter.next()) {
+          ConfigObject::from_small_array([a, b, c, d])
+        } else {
+          ConfigObject::new()
+        }
+      }
+      5 => {
+        if let (Some(a), Some(b), Some(c), Some(d), Some(e)) = (iter.next(), iter.next(), iter.next(), iter.next(), iter.next()) {
+          ConfigObject::from_small_array([a, b, c, d, e])
+        } else {
+          ConfigObject::new()
+        }
+      }
+      _ => ConfigObject::from_unique_entries(iter.collect()),
+    };
+    (V::Object(props_obj), req)
   }
   fn write_json_schema(&self, depth: usize, out: &mut Vec<(String, ConfigValue)>) {
     use ConfigValue as V;
     if depth >= MAX_SCHEMA_DEPTH {
       return;
     }
-    let (int_len, obj) = (|n: usize| V::Int(i64::try_from(n).unwrap_or(i64::MAX)), |e| V::Object(ConfigObject::from_unique_entries(e)));
-    let node = |s: &Self| {
-      let mut e = Vec::with_capacity(s.json_schema_entry_cap());
-      s.write_json_schema(depth + 1, &mut e);
-      obj(e)
-    };
+    let int_len = |n: usize| V::Int(i64::try_from(n).unwrap_or(i64::MAX));
     let type_name = match self {
       Self::Union { .. } | Self::OneOf { .. } | Self::AllOf { .. } | Self::Optional { .. } => None,
       Self::Number { integer: true, .. } | Self::Integer { .. } => Some("integer"),
@@ -485,52 +608,42 @@ impl SchemaType {
         push_opt(out, "enum", one_of.as_ref().map(|vals| V::Array(vals.iter().cloned().map(V::String).collect())));
       }
       Self::Array { items, max_items, min_items, unique_items } => {
-        out.push(("items".into(), node(items)));
+        out.push(("items".into(), items.build_json_schema_node(depth + 1, None, None)));
         push_opt(out, "minItems", min_items.map(int_len));
         push_opt(out, "maxItems", max_items.map(int_len));
         push_opt(out, "uniqueItems", (*unique_items).then_some(V::Bool(true)));
       }
       Self::Tuple { prefix_items, rest, min_items, max_items, unique_items } => {
-        out.push(("prefixItems".into(), V::Array(prefix_items.iter().map(node).collect())));
+        out.push(("prefixItems".into(), V::Array(prefix_items.iter().map(|s| s.build_json_schema_node(depth + 1, None, None)).collect())));
         match rest {
           TupleRest::Closed => out.push(("items".into(), V::Bool(false))),
           TupleRest::Open => {}
-          TupleRest::Schema(s) => out.push(("items".into(), node(s))),
+          TupleRest::Schema(s) => out.push(("items".into(), s.build_json_schema_node(depth + 1, None, None))),
         }
         push_opt(out, "minItems", min_items.map(int_len));
         push_opt(out, "maxItems", max_items.map(int_len));
         push_opt(out, "uniqueItems", (*unique_items).then_some(V::Bool(true)));
       }
       Self::Object { fields, strict } => {
-        let req_count = fields.values().filter(|f| f.required).count();
-        let (mut props, mut req) = (Vec::with_capacity(fields.len()), Vec::with_capacity(req_count));
-        for (name, field) in fields {
-          let cap = field.schema.json_schema_entry_cap() + usize::from(field.description.is_some()) + usize::from(field.default.is_some());
-          let mut prop = Vec::with_capacity(cap);
-          field.schema.write_json_schema(depth + 1, &mut prop);
-          push_opt(&mut prop, "description", field.description.clone().map(V::String));
-          push_opt(&mut prop, "default", field.default.clone());
-          props.push((name.clone(), obj(prop)));
-          if field.required {
-            req.push(V::String(name.clone()));
-          }
-        }
-        out.push(("properties".into(), obj(props)));
+        let (props, req) = Self::build_object_props(fields, depth + 1);
+        out.push(("properties".into(), props));
         push_opt(out, "required", (!req.is_empty()).then_some(V::Array(req)));
         push_opt(out, "additionalProperties", (*strict).then_some(V::Bool(false)));
       }
-      Self::Union { variants } => out.push(("anyOf".into(), V::Array(variants.iter().map(node).collect()))),
-      Self::OneOf { variants } => out.push(("oneOf".into(), V::Array(variants.iter().map(node).collect()))),
-      Self::AllOf { variants } => out.push(("allOf".into(), V::Array(variants.iter().map(node).collect()))),
-      Self::Optional { inner } => out.push(("anyOf".into(), V::Array(vec![node(inner), obj(vec![("type".into(), V::String("null".into()))])]))),
-      Self::Map { values } => out.push(("additionalProperties".into(), node(values))),
+      Self::Union { variants } => out.push(("anyOf".into(), V::Array(variants.iter().map(|s| s.build_json_schema_node(depth + 1, None, None)).collect()))),
+      Self::OneOf { variants } => out.push(("oneOf".into(), V::Array(variants.iter().map(|s| s.build_json_schema_node(depth + 1, None, None)).collect()))),
+      Self::AllOf { variants } => out.push(("allOf".into(), V::Array(variants.iter().map(|s| s.build_json_schema_node(depth + 1, None, None)).collect()))),
+      Self::Optional { inner } => {
+        out.push(("anyOf".into(), V::Array(vec![inner.build_json_schema_node(depth + 1, None, None), V::Object(ConfigObject::from_small_array([("type".into(), V::String("null".into()))]))])));
+      }
+      Self::Map { values } => out.push(("additionalProperties".into(), values.build_json_schema_node(depth + 1, None, None))),
     }
   }
   pub fn from_json_schema(value: &ConfigValue) -> Result<Self, SchemaError> {
     let Some(root) = value.as_object_ref() else {
       return Err(SchemaError { path: "$".into(), message: format!("expected schema object, got {}", value.kind()) });
     };
-    let mut ctx = ImportCtx { root, active_refs: Vec::new(), segs: Vec::new(), nodes: 0, max_depth: 0, ref_cache: RefCache::default() };
+    let mut ctx = ImportCtx { root, active_refs: Vec::new(), segs: Vec::with_capacity(16), nodes: 0, ref_cache: RefCache::default() };
     ctx.parse_object_node(root, 0).map(|(s, _, _)| s)
   }
 }
@@ -644,26 +757,20 @@ enum ImportSeg<'a> {
   Field(&'a str),
   Index(usize),
 }
-struct CachedRef<'a> {
-  schema: SchemaType,
-  nodes: usize,
-  rel_depth: usize,
-  target: &'a ConfigValue,
-}
 #[derive(Default)]
 struct RefCache<'a> {
-  entries: Vec<(&'a str, CachedRef<'a>)>,
+  entries: Vec<(&'a str, &'a ConfigValue)>,
   table: Option<SlotTable>,
 }
 impl<'a> RefCache<'a> {
   #[inline]
-  fn get(&self, key: &str) -> Option<&CachedRef<'a>> {
+  fn get(&self, key: &str) -> Option<&'a ConfigValue> {
     match &self.table {
-      None => self.entries.iter().find_map(|(k, v)| (*k == key).then_some(v)),
-      Some(t) => t.get_hashed(hash_str(key), |i| self.entries[i].0 == key).map(|i| &self.entries[i].1),
+      None => self.entries.iter().find_map(|&(k, v)| (k == key).then_some(v)),
+      Some(t) => t.get_hashed(hash_str(key), |i| self.entries[i].0 == key).map(|i| self.entries[i].1),
     }
   }
-  fn insert(&mut self, key: &'a str, val: CachedRef<'a>) {
+  fn insert(&mut self, key: &'a str, val: &'a ConfigValue) {
     let idx = self.entries.len();
     self.entries.push((key, val));
     if let Some(t) = &mut self.table {
@@ -679,10 +786,9 @@ impl<'a> RefCache<'a> {
 }
 struct ImportCtx<'a> {
   root: &'a ConfigObject,
-  active_refs: Vec<&'a str>,
+  active_refs: Vec<&'a ConfigValue>,
   segs: Vec<ImportSeg<'a>>,
   nodes: usize,
-  max_depth: usize,
   ref_cache: RefCache<'a>,
 }
 impl<'a> ImportCtx<'a> {
@@ -746,10 +852,15 @@ impl<'a> ImportCtx<'a> {
       return Err(self.err(format!("schema node limit exceeded (limit: {MAX_SCHEMA_NODES})")));
     }
     self.nodes += 1;
-    self.max_depth = self.max_depth.max(depth);
+    let slice = obj.as_slice();
+    if let [(k, v)] = slice
+      && k == "$ref"
+    {
+      return Ok((self.resolve_ref(v, depth)?, None, None));
+    }
     let mut vals: [Option<&'a ConfigValue>; KW_SLOTS] = [None; KW_SLOTS];
     let mut seen: u32 = 0;
-    for (k, v) in obj.as_slice() {
+    for (k, v) in slice {
       match classify_keyword(k) {
         KwKind::Valid(id) => {
           seen |= 1u32 << id;
@@ -795,23 +906,14 @@ impl<'a> ImportCtx<'a> {
     if ptr == "#" {
       return Err(self.err_at(ImportSeg::Field("$ref"), "circular $ref \"#\""));
     }
-    if self.active_refs.contains(&ptr) {
-      return Err(self.err_at(ImportSeg::Field("$ref"), format!("circular $ref \"{ptr}\"")));
-    }
-    if let Some(cached) = self.ref_cache.get(ptr) {
-      if depth + 1 + cached.rel_depth >= MAX_SCHEMA_DEPTH {
-        let target = cached.target;
-        self.active_refs.push(ptr);
-        let res = self.parse_value(target, depth + 1);
-        self.active_refs.pop();
-        return res;
+    if let Some(target) = self.ref_cache.get(ptr) {
+      if self.active_refs.iter().any(|&a| std::ptr::eq(a, target)) {
+        return Err(self.err_at(ImportSeg::Field("$ref"), format!("circular $ref \"{ptr}\"")));
       }
-      if self.nodes.saturating_add(cached.nodes) > MAX_SCHEMA_NODES {
-        return Err(self.err(format!("schema node limit exceeded (limit: {MAX_SCHEMA_NODES})")));
-      }
-      self.nodes += cached.nodes;
-      self.max_depth = self.max_depth.max(depth + 1 + cached.rel_depth);
-      return Ok(cached.schema.clone());
+      self.active_refs.push(target);
+      let res = self.parse_value(target, depth + 1);
+      self.active_refs.pop();
+      return res;
     }
     if !ptr.starts_with("#/") {
       let msg = if ptr.starts_with('#') { format!("unsupported local $ref \"{ptr}\": expected JSON Pointer starting with \"#/\"") } else { format!("remote $ref URI \"{ptr}\" is not supported") };
@@ -839,18 +941,13 @@ impl<'a> ImportCtx<'a> {
     if !saw_segment {
       return Err(self.err_at(ImportSeg::Field("$ref"), format!("unresolvable $ref \"{ptr}\": missing definition name")));
     }
-    let (nodes_before, prev_max_depth) = (self.nodes, self.max_depth);
-    self.max_depth = depth + 1;
-    self.active_refs.push(ptr);
+    self.ref_cache.insert(ptr, cur);
+    if self.active_refs.iter().any(|&a| std::ptr::eq(a, cur)) {
+      return Err(self.err_at(ImportSeg::Field("$ref"), format!("circular $ref \"{ptr}\"")));
+    }
+    self.active_refs.push(cur);
     let res = self.parse_value(cur, depth + 1);
     self.active_refs.pop();
-    let subtree_max_depth = self.max_depth;
-    self.max_depth = prev_max_depth.max(subtree_max_depth);
-    if let Ok(schema) = &res {
-      let nodes = self.nodes - nodes_before;
-      let rel_depth = subtree_max_depth.saturating_sub(depth + 1);
-      self.ref_cache.insert(ptr, CachedRef { schema: schema.clone(), nodes, rel_depth, target: cur });
-    }
     res
   }
   fn classify_null_branch(&mut self, branch: &'a ConfigValue) -> Result<bool, SchemaError> {
@@ -1136,34 +1233,52 @@ impl<'a> ImportCtx<'a> {
       Some(ConfigValue::Object(_)) => return Err(self.err_at(ImportSeg::Field("additionalProperties"), "cannot combine \"properties\" with schema-valued \"additionalProperties\"")),
       Some(other) => return Err(self.err_at(ImportSeg::Field("additionalProperties"), format!("\"additionalProperties\" must be a boolean or schema object, got {}", other.kind()))),
     };
-    let mut req_keys: Vec<(&'a str, usize)> = Vec::new();
+    let mut req_small: &'a [ConfigValue] = &[];
+    let mut req_heap: Vec<(&'a str, usize)> = Vec::new();
     let mut req_table: Option<SlotTable> = None;
     if let Some(req_val) = vals[ID_REQUIRED] {
       let Some(arr) = req_val.as_array() else {
         return Err(self.err_at(ImportSeg::Field("required"), format!("\"required\" must be an array, got {}", req_val.kind())));
       };
-      req_keys.reserve(arr.len());
-      for (i, item) in arr.iter().enumerate() {
-        let Some(k) = item.as_str() else {
-          return Err(self.err_at2(ImportSeg::Field("required"), ImportSeg::Index(i), format!("expected string in \"required\", got {}", item.kind())));
-        };
-        req_keys.push((k, i));
-      }
-      if req_keys.len() > 8 {
-        req_table = Some(SlotTable::build(req_keys.len(), |i| hash_str(req_keys[i].0)));
+      if arr.len() <= 8 {
+        for (i, item) in arr.iter().enumerate() {
+          if item.as_str().is_none() {
+            return Err(self.err_at2(ImportSeg::Field("required"), ImportSeg::Index(i), format!("expected string in \"required\", got {}", item.kind())));
+          }
+        }
+        req_small = arr;
+      } else {
+        let mut table = SlotTable::with_capacity(arr.len());
+        req_heap.reserve(arr.len());
+        for (i, item) in arr.iter().enumerate() {
+          let Some(k) = item.as_str() else {
+            return Err(self.err_at2(ImportSeg::Field("required"), ImportSeg::Index(i), format!("expected string in \"required\", got {}", item.kind())));
+          };
+          let h = hash_str(k);
+          if let Err(slot_pos) = table.lookup_or_empty(h, |j| req_heap[j].0 == k) {
+            table.set_slot(slot_pos, h, req_heap.len());
+            req_heap.push((k, i));
+          }
+        }
+        req_table = Some(table);
       }
     }
     let is_required = |name: &str| match &req_table {
-      None => req_keys.iter().any(|&(k, _)| k == name),
-      Some(t) => t.get_hashed(hash_str(name), |i| req_keys[i].0 == name).is_some(),
+      None => req_small.iter().any(|item| item.as_str() == Some(name)),
+      Some(t) => t.get_hashed(hash_str(name), |i| req_heap[i].0 == name).is_some(),
     };
     let mut fields = BTreeMap::new();
+    let mut matched_req = 0usize;
     if let Some(props_val) = props_opt {
       let Some(props_obj) = props_val.as_object_ref() else {
         return Err(self.err_at(ImportSeg::Field("properties"), format!("\"properties\" must be an object, got {}", props_val.kind())));
       };
       self.with_seg(ImportSeg::Field("properties"), |c| {
-        for (name, prop_val) in props_obj {
+        for (name, prop_val) in props_obj.as_slice() {
+          let required = is_required(name.as_str());
+          if required {
+            matched_req += 1;
+          }
           let field = c.with_seg(ImportSeg::Field(name), |c| {
             let Some(prop_obj) = prop_val.as_object_ref() else {
               return Err(c.err(format!("expected schema object, got {}", prop_val.kind())));
@@ -1175,16 +1290,28 @@ impl<'a> ImportCtx<'a> {
               Some(other) => return Err(c.err_at(ImportSeg::Field("description"), format!("\"description\" must be a string, got {}", other.kind()))),
             };
             let default = def_opt.cloned();
-            Ok(Field { schema, required: is_required(name.as_str()), default, description })
+            Ok(Field { schema, required, default, description })
           })?;
           fields.insert(name.clone(), field);
         }
         Ok(())
       })?;
     }
-    for (k, i) in req_keys {
-      if !fields.contains_key(k) {
-        return Err(self.err_at2(ImportSeg::Field("required"), ImportSeg::Index(i), format!("required field \"{k}\" is not defined in \"properties\"")));
+    if req_table.is_some() {
+      if matched_req != req_heap.len() {
+        for &(k, i) in &req_heap {
+          if !fields.contains_key(k) {
+            return Err(self.err_at2(ImportSeg::Field("required"), ImportSeg::Index(i), format!("required field \"{k}\" is not defined in \"properties\"")));
+          }
+        }
+      }
+    } else if matched_req != req_small.len() {
+      for (i, item) in req_small.iter().enumerate() {
+        if let Some(k) = item.as_str()
+          && !fields.contains_key(k)
+        {
+          return Err(self.err_at2(ImportSeg::Field("required"), ImportSeg::Index(i), format!("required field \"{k}\" is not defined in \"properties\"")));
+        }
       }
     }
     Ok(SchemaType::Object { fields, strict })

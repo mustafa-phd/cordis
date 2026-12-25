@@ -1,8 +1,8 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, WireReader, decode_postcard_prefix_with_limits};
-use crate::error::{IntegrityError, check_version, map_decode_err, ser_err, version_err};
+use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, WireReader, decode_postcard_prefix_with_limits, encode_postcard_bounded};
+use crate::error::{IntegrityError, check_version, map_decode_err, version_err};
 use crate::hash::Blake3Hash;
 use crate::pqc::{ML_DSA_65_SIGNATURE_LEN, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, current_unix_secs, sign_digest};
 use crate::trust_store::{KeyRoles, TrustStore};
@@ -72,8 +72,10 @@ impl<B> SignedEnvelope<B> {
 
 impl<B: Serialize> SignedEnvelope<B> {
   pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
-    let buf = Vec::with_capacity(crate::pqc::ML_DSA_65_SIGNATURE_LEN + 128);
-    postcard::to_extend(self, buf).map_err(ser_err)
+    self.to_postcard_with_max_bytes(DEFAULT_MAX_POSTCARD_BYTES)
+  }
+  pub fn to_postcard_with_max_bytes(&self, max_bytes: usize) -> Result<Vec<u8>, IntegrityError> {
+    encode_postcard_bounded(self, max_bytes).map_err(|e| map_decode_err(e, "postcard bytes", "signed envelope"))
   }
 }
 

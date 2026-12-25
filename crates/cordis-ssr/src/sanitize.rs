@@ -35,13 +35,121 @@ pub(crate) fn is_tag_match(s: &str, pre: &str, tag: &[u8], allow_eof: bool) -> b
   s.strip_prefix(pre).is_some_and(|a| has_ascii_prefix(a, tag) && is_tag_boundary(a, tag.len(), allow_eof))
 }
 
+#[inline]
 pub(crate) fn allowlisted_fragment_tag(tag: &str) -> Option<&'static str> {
-  const ALLOWED: &[&str] = &[
-    "a", "abbr", "address", "article", "aside", "b", "bdi", "bdo", "blockquote", "br", "caption", "cite", "code", "col", "colgroup", "data", "dd", "del", "details", "dfn", "div", "dl", "dt", "em",
-    "figcaption", "figure", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "hr", "i", "img", "ins", "kbd", "li", "main", "mark", "nav", "ol", "p", "picture", "pre", "q", "rp",
-    "rt", "ruby", "s", "samp", "search", "section", "small", "span", "strong", "sub", "summary", "sup", "table", "tbody", "td", "tfoot", "th", "thead", "time", "tr", "u", "ul", "var", "wbr",
-  ];
-  lookup_sorted(tag, ALLOWED)
+  let b = tag.as_bytes();
+  let &b0 = b.first()?;
+  let l0 = b0 | 0x20;
+  match b.len() {
+    1 => match l0 {
+      b'a' => Some("a"),
+      b'b' => Some("b"),
+      b'i' => Some("i"),
+      b'p' => Some("p"),
+      b'q' => Some("q"),
+      b's' => Some("s"),
+      b'u' => Some("u"),
+      _ => None,
+    },
+    2 => match l0 {
+      b'b' if (b[1] | 0x20) == b'r' => Some("br"),
+      b'd' => match b[1] | 0x20 {
+        b'd' => Some("dd"),
+        b'l' => Some("dl"),
+        b't' => Some("dt"),
+        _ => None,
+      },
+      b'e' if (b[1] | 0x20) == b'm' => Some("em"),
+      b'h' => match b[1] {
+        b'1' => Some("h1"),
+        b'2' => Some("h2"),
+        b'3' => Some("h3"),
+        b'4' => Some("h4"),
+        b'5' => Some("h5"),
+        b'6' => Some("h6"),
+        b'r' | b'R' => Some("hr"),
+        _ => None,
+      },
+      b'l' if (b[1] | 0x20) == b'i' => Some("li"),
+      b'o' if (b[1] | 0x20) == b'l' => Some("ol"),
+      b'r' => match b[1] | 0x20 {
+        b'p' => Some("rp"),
+        b't' => Some("rt"),
+        _ => None,
+      },
+      b't' => match b[1] | 0x20 {
+        b'd' => Some("td"),
+        b'h' => Some("th"),
+        b'r' => Some("tr"),
+        _ => None,
+      },
+      b'u' if (b[1] | 0x20) == b'l' => Some("ul"),
+      _ => None,
+    },
+    3 => match l0 {
+      b'b' if b.eq_ignore_ascii_case(b"bdi") => Some("bdi"),
+      b'b' if b.eq_ignore_ascii_case(b"bdo") => Some("bdo"),
+      b'c' if b.eq_ignore_ascii_case(b"col") => Some("col"),
+      b'd' if b.eq_ignore_ascii_case(b"del") => Some("del"),
+      b'd' if b.eq_ignore_ascii_case(b"dfn") => Some("dfn"),
+      b'd' if b.eq_ignore_ascii_case(b"div") => Some("div"),
+      b'i' if b.eq_ignore_ascii_case(b"img") => Some("img"),
+      b'i' if b.eq_ignore_ascii_case(b"ins") => Some("ins"),
+      b'k' if b.eq_ignore_ascii_case(b"kbd") => Some("kbd"),
+      b'n' if b.eq_ignore_ascii_case(b"nav") => Some("nav"),
+      b'p' if b.eq_ignore_ascii_case(b"pre") => Some("pre"),
+      b's' if b.eq_ignore_ascii_case(b"sub") => Some("sub"),
+      b's' if b.eq_ignore_ascii_case(b"sup") => Some("sup"),
+      b'v' if b.eq_ignore_ascii_case(b"var") => Some("var"),
+      b'w' if b.eq_ignore_ascii_case(b"wbr") => Some("wbr"),
+      _ => None,
+    },
+    4 => match l0 {
+      b'a' if b.eq_ignore_ascii_case(b"abbr") => Some("abbr"),
+      b'c' if b.eq_ignore_ascii_case(b"cite") => Some("cite"),
+      b'c' if b.eq_ignore_ascii_case(b"code") => Some("code"),
+      b'd' if b.eq_ignore_ascii_case(b"data") => Some("data"),
+      b'm' if b.eq_ignore_ascii_case(b"main") => Some("main"),
+      b'm' if b.eq_ignore_ascii_case(b"mark") => Some("mark"),
+      b'r' if b.eq_ignore_ascii_case(b"ruby") => Some("ruby"),
+      b's' if b.eq_ignore_ascii_case(b"samp") => Some("samp"),
+      b's' if b.eq_ignore_ascii_case(b"span") => Some("span"),
+      b't' if b.eq_ignore_ascii_case(b"time") => Some("time"),
+      _ => None,
+    },
+    5 => match l0 {
+      b'a' if b.eq_ignore_ascii_case(b"aside") => Some("aside"),
+      b's' if b.eq_ignore_ascii_case(b"small") => Some("small"),
+      b't' if b.eq_ignore_ascii_case(b"table") => Some("table"),
+      b't' if b.eq_ignore_ascii_case(b"tbody") => Some("tbody"),
+      b't' if b.eq_ignore_ascii_case(b"tfoot") => Some("tfoot"),
+      b't' if b.eq_ignore_ascii_case(b"thead") => Some("thead"),
+      _ => None,
+    },
+    6 => match l0 {
+      b'f' if b.eq_ignore_ascii_case(b"figure") => Some("figure"),
+      b'f' if b.eq_ignore_ascii_case(b"footer") => Some("footer"),
+      b'h' if b.eq_ignore_ascii_case(b"header") => Some("header"),
+      b'h' if b.eq_ignore_ascii_case(b"hgroup") => Some("hgroup"),
+      b's' if b.eq_ignore_ascii_case(b"search") => Some("search"),
+      b's' if b.eq_ignore_ascii_case(b"strong") => Some("strong"),
+      _ => None,
+    },
+    7 => match l0 {
+      b'a' if b.eq_ignore_ascii_case(b"address") => Some("address"),
+      b'a' if b.eq_ignore_ascii_case(b"article") => Some("article"),
+      b'c' if b.eq_ignore_ascii_case(b"caption") => Some("caption"),
+      b'd' if b.eq_ignore_ascii_case(b"details") => Some("details"),
+      b'p' if b.eq_ignore_ascii_case(b"picture") => Some("picture"),
+      b's' if b.eq_ignore_ascii_case(b"section") => Some("section"),
+      b's' if b.eq_ignore_ascii_case(b"summary") => Some("summary"),
+      _ => None,
+    },
+    8 if l0 == b'c' && b.eq_ignore_ascii_case(b"colgroup") => Some("colgroup"),
+    10 if l0 == b'f' && b.eq_ignore_ascii_case(b"figcaption") => Some("figcaption"),
+    10 if l0 == b'b' && b.eq_ignore_ascii_case(b"blockquote") => Some("blockquote"),
+    _ => None,
+  }
 }
 
 pub(crate) fn allowlisted_link_rel(rel: &str) -> Option<&'static str> {
@@ -736,8 +844,48 @@ pub fn visit_sanitized_url_attr<E>(url: &str, mut emit: impl FnMut(&str) -> Resu
   Ok(())
 }
 
+#[inline(always)]
+fn scan_srcset_url_end(b: &[u8], mut i: usize) -> usize {
+  let (chunks, rem) = b[i..].as_chunks::<8>();
+  for chunk in chunks {
+    let w = u64::from_le_bytes(*chunk);
+    // Any byte <= 0x20 sets high bit in (w.wrapping_sub(0x21..)) & !w & 0x80..
+    let le20 = w.wrapping_sub(0x2121_2121_2121_2121) & !w & 0x8080_8080_8080_8080;
+    if le20 != 0 {
+      let mut m = le20;
+      while m != 0 {
+        let pos = i + ((m.trailing_zeros() >> 3) as usize);
+        if b[pos].is_ascii_whitespace() {
+          return pos;
+        }
+        m &= m - 1;
+      }
+    }
+    i += 8;
+  }
+  for (j, &c) in rem.iter().enumerate() {
+    if c.is_ascii_whitespace() {
+      return i + j;
+    }
+  }
+  b.len()
+}
+
 #[inline]
 fn srcset_descriptor_end_bytes(b: &[u8], mut i: usize) -> usize {
+  let fast_end = (i + 16).min(b.len());
+  while i < fast_end {
+    let c = b[i];
+    if c == b',' {
+      return i + 1;
+    }
+    if c == b'(' {
+      let Some(close) = memchr(b')', &b[i + 1..]) else { return b.len() };
+      i += close + 2;
+      break;
+    }
+    i += 1;
+  }
   while let Some(rel) = memchr2(b',', b'(', &b[i..]) {
     i += rel;
     if b[i] == b',' {
@@ -761,9 +909,7 @@ pub fn visit_sanitized_srcset_attr<E>(src: &str, mut emit: impl FnMut(&str) -> R
       break;
     }
     let url_start = i;
-    while i < b.len() && !b[i].is_ascii_whitespace() {
-      i += 1;
-    }
+    i = scan_srcset_url_end(b, i);
     let mut trimmed_end = i;
     while trimmed_end > url_start && b[trimmed_end - 1] == b',' {
       trimmed_end -= 1;
