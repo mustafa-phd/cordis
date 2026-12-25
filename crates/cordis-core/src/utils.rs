@@ -13,7 +13,7 @@ use std::{
   hash::{BuildHasher, Hash, Hasher},
   panic::AssertUnwindSafe,
   sync::{
-    Arc, Mutex, OnceLock, Weak,
+    Arc, LazyLock, Mutex, Weak,
     atomic::{AtomicBool, AtomicU64, Ordering},
   },
   time::Duration,
@@ -377,10 +377,10 @@ pub(super) type AnyArc = Arc<dyn Any + Send + Sync>;
 pub(super) type Deadline = Option<(Duration, tokio::time::Instant)>;
 type AbortListener = Box<dyn FnOnce(&str) + Send>;
 
-static UNIT_ARC: OnceLock<AnyArc> = OnceLock::new();
+static UNIT_ARC: LazyLock<AnyArc> = LazyLock::new(|| Arc::new(()));
 #[inline]
 pub(super) fn unit_arc() -> AnyArc {
-  Arc::clone(UNIT_ARC.get_or_init(|| Arc::new(())))
+  Arc::clone(&UNIT_ARC)
 }
 
 pub(super) struct DropGuard<F: FnOnce()>(pub(super) Option<F>);
@@ -447,14 +447,20 @@ pub(super) fn into_any_arc<C: Any + Send + Sync + 'static>(config: C) -> AnyArc 
   }
 }
 
-static HASH_SEED: OnceLock<u64> = OnceLock::new();
+static HASH_SEED: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15_u64));
 #[inline]
 pub(super) fn hash_seed() -> u64 {
-  *HASH_SEED.get_or_init(|| RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15_u64))
+  *HASH_SEED
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct FastBuildHasher(pub(super) u64);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FastBuildHasher(pub(super) u64);
+impl FastBuildHasher {
+  #[inline]
+  pub fn new() -> Self {
+    Self(RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15_u64))
+  }
+}
 impl Default for FastBuildHasher {
   #[inline]
   fn default() -> Self {
@@ -467,7 +473,14 @@ const fn hash_mix(h: u64, v: u64) -> u64 {
   (h.rotate_left(5) ^ v).wrapping_mul(FAST_HASH_K)
 }
 
-pub(super) struct FastHasher(u64);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FastHasher(u64);
+impl Default for FastHasher {
+  #[inline]
+  fn default() -> Self {
+    Self(hash_seed())
+  }
+}
 impl Hasher for FastHasher {
   #[inline]
   fn finish(&self) -> u64 {
@@ -486,6 +499,14 @@ impl Hasher for FastHasher {
   }
   #[inline]
   fn write_u8(&mut self, i: u8) {
+    self.0 = hash_mix(self.0, u64::from(i));
+  }
+  #[inline]
+  fn write_u16(&mut self, i: u16) {
+    self.0 = hash_mix(self.0, u64::from(i));
+  }
+  #[inline]
+  fn write_u32(&mut self, i: u32) {
     self.0 = hash_mix(self.0, u64::from(i));
   }
   #[inline]
@@ -509,8 +530,8 @@ impl BuildHasher for FastBuildHasher {
     FastHasher(self.0)
   }
 }
-pub(super) type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
-pub(super) type FastSet<K> = HashSet<K, FastBuildHasher>;
+pub type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+pub type FastSet<K> = HashSet<K, FastBuildHasher>;
 
 #[repr(align(64))]
 #[derive(Default)]

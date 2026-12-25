@@ -137,7 +137,7 @@ async fn wasm_routes_and_graceful_closing_503() {
       Arc::new(|raw| {
         Box::pin(async move {
           let req = cordis_server::HttpRequestEnvelope::from_postcard(&raw)?;
-          HttpResponseEnvelope { status: 200, status_text: "OK".into(), headers: vec![], body: req.body }.to_postcard()
+          Ok(HttpResponseEnvelope { status: 200, status_text: "OK".into(), headers: vec![], body: req.body }.to_postcard()?)
         })
       }),
       RouteOptions::new(),

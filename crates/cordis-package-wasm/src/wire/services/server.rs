@@ -1,18 +1,14 @@
 use super::super::{decode_validated, encode_validated, map_decode_err, map_encode_err};
 use crate::wire::codec::GuestError;
 use alloc::collections::BTreeMap;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
-use core::str::Utf8Error;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-
-pub const POSTCARD_CONTENT_TYPE: &str = "application/x-postcard";
+pub use cordis_integrity::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
+use serde::{Deserialize, Serialize};
 
 wire_dto! {
   RegisterRouteRequest { method: String, path: String, event_name: String };
-  HttpRequestEnvelope { method: String, url: String, path: String, query: Vec<(String, String)>, headers: Vec<(String, String)>, params: BTreeMap<String, String>, body: Vec<u8> };
   HttpStreamingRequestEnvelope { method: String, url: String, path: String, query: Vec<(String, String)>, headers: Vec<(String, String)>, params: BTreeMap<String, String>, body_stream_id: u64 };
-  HttpResponseEnvelope { status: u16, status_text: String, headers: Vec<(String, String)>, body: Vec<u8> };
   HttpStreamRouteResponse { status: u16, status_text: String, headers: Vec<(String, String)>, stream_id: u64, initial_chunk: Vec<u8>, eof: bool };
 }
 wire_dto! {
@@ -77,58 +73,9 @@ macro_rules! impl_http_request_common {
   };
 }
 
-impl_http_request_common!(HttpRequestEnvelope, HttpStreamingRequestEnvelope);
-
-impl HttpRequestEnvelope {
-  pub fn text(&self) -> Result<&str, Utf8Error> {
-    core::str::from_utf8(&self.body)
-  }
-  pub fn postcard<T: DeserializeOwned>(&self) -> Result<T, GuestError> {
-    crate::wire::codec::decode(&self.body)
-  }
-}
-
-impl HttpResponseEnvelope {
-  pub fn new(status: u16, body: Vec<u8>) -> Self {
-    Self { status, status_text: String::new(), headers: alloc::vec![("content-type".to_string(), POSTCARD_CONTENT_TYPE.to_string())], body }
-  }
-  pub fn ok(body: impl Into<Vec<u8>>) -> Self {
-    Self::new(200, body.into())
-  }
-  pub fn created(body: impl Into<Vec<u8>>) -> Self {
-    Self::new(201, body.into())
-  }
-  pub fn no_content() -> Self {
-    Self { status: 204, status_text: String::new(), headers: Vec::new(), body: Vec::new() }
-  }
-  pub fn bad_request(message: impl Into<String>) -> Self {
-    Self::text(message).status(400)
-  }
-  pub fn not_found(message: impl Into<String>) -> Self {
-    Self::text(message).status(404)
-  }
-  pub fn internal_error(message: impl Into<String>) -> Self {
-    Self::text(message).status(500)
-  }
-  pub fn ok_postcard<T: Serialize + ?Sized>(value: &T) -> Result<Self, postcard::Error> {
-    Self::postcard(200, value)
-  }
-  pub fn postcard<T: Serialize + ?Sized>(status: u16, value: &T) -> Result<Self, postcard::Error> {
-    Ok(Self::new(status, crate::wire::codec::encode(value).map_err(map_encode_err)?))
-  }
-  pub fn text(body: impl Into<String>) -> Self {
-    Self { status: 200, status_text: String::new(), headers: alloc::vec![("content-type".to_string(), "text/plain;charset=UTF-8".to_string())], body: body.into().into_bytes() }
-  }
-  pub fn html(body: impl Into<String>) -> Self {
-    Self { status: 200, status_text: String::new(), headers: alloc::vec![("content-type".to_string(), "text/html;charset=UTF-8".to_string())], body: body.into().into_bytes() }
-  }
-  pub fn redirect(status: u16, location: impl Into<String>) -> Self {
-    Self { status, status_text: String::new(), headers: alloc::vec![("location".to_string(), location.into())], body: Vec::new() }
-  }
-}
-
-impl_validated_envelope_codec!(HttpRequestEnvelope, HttpStreamingRequestEnvelope, HttpResponseEnvelope);
-impl_http_response_common!(HttpResponseEnvelope, HttpStreamRouteResponse);
+impl_http_request_common!(HttpStreamingRequestEnvelope);
+impl_validated_envelope_codec!(HttpStreamingRequestEnvelope);
+impl_http_response_common!(HttpStreamRouteResponse);
 
 impl HttpStreamRouteResponse {
   pub fn new(status: u16, stream_id: u64) -> Self {

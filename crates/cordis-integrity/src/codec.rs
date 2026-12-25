@@ -57,9 +57,64 @@ pub fn hex_nibble(b: u8) -> Option<u8> {
   let v = HEX_LUT[b as usize];
   (v != 0xFF).then_some(v)
 }
+struct BoundedMutVec<'a> {
+  buf: &'a mut Vec<u8>,
+  limit: usize,
+  overflow_size: &'a mut Option<usize>,
+}
+
+impl postcard::ser_flavors::Flavor for BoundedMutVec<'_> {
+  type Output = ();
+
+  #[inline]
+  fn try_push(&mut self, data: u8) -> Result<(), postcard::Error> {
+    let next_len = self.buf.len().saturating_add(1);
+    if next_len > self.limit {
+      *self.overflow_size = Some(next_len);
+      return Err(postcard::Error::SerializeBufferFull);
+    }
+    self.buf.push(data);
+    Ok(())
+  }
+
+  #[inline]
+  fn try_extend(&mut self, data: &[u8]) -> Result<(), postcard::Error> {
+    let next_len = self.buf.len().saturating_add(data.len());
+    if next_len > self.limit {
+      *self.overflow_size = Some(next_len);
+      return Err(postcard::Error::SerializeBufferFull);
+    }
+    self.buf.extend_from_slice(data);
+    Ok(())
+  }
+
+  #[inline]
+  fn finalize(self) -> Result<Self::Output, postcard::Error> {
+    Ok(())
+  }
+}
+
 #[inline]
 pub fn encode_postcard<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, postcard::Error> {
   postcard::to_allocvec(value)
+}
+
+#[inline]
+pub fn encode_postcard_bounded<T: Serialize + ?Sized>(value: &T, max_bytes: usize) -> Result<Vec<u8>, PostcardDecodeError> {
+  let mut buf = Vec::with_capacity(256usize.min(max_bytes));
+  let mut overflow_size = None;
+  let flavor = BoundedMutVec { buf: &mut buf, limit: max_bytes, overflow_size: &mut overflow_size };
+  match postcard::serialize_with_flavor(value, flavor) {
+    Ok(()) => Ok(buf),
+    Err(postcard::Error::SerializeBufferFull) => {
+      if let Some(actual) = overflow_size {
+        Err(PostcardDecodeError::PayloadTooLarge { actual, max: max_bytes })
+      } else {
+        Err(PostcardDecodeError::Postcard(postcard::Error::SerializeBufferFull))
+      }
+    }
+    Err(err) => Err(PostcardDecodeError::Postcard(err)),
+  }
 }
 #[inline]
 pub fn decode_postcard<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, postcard::Error> {

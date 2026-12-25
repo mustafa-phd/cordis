@@ -1,34 +1,10 @@
+pub use cordis_integrity::{DirEntry, EntryType, Stats};
 use serde::{Deserialize, Serialize};
 use url::Url;
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum EntryType {
-  File,
-  Directory,
-  Symlink,
-  Other,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Stats {
-  pub entry_type: EntryType,
-  pub size: u64,
-  pub mtime_ms: i64,
-  pub atime_ms: Option<i64>,
-  pub birthtime_ms: Option<i64>,
-  pub mode: Option<u32>,
-  pub ino: Option<u64>,
-  pub dev: Option<u64>,
-  pub version: Option<String>,
-}
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileTimes {
   pub accessed_ms: Option<i64>,
   pub modified_ms: Option<i64>,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DirEntry {
-  pub name: String,
-  pub entry_type: EntryType,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatOptions {

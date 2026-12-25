@@ -1,19 +1,9 @@
 use alloc::string::String;
 use alloc::vec::Vec;
+pub use cordis_integrity::{DirEntry, EntryType, Stats};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum EntryType {
-  File,
-  Directory,
-  Symlink,
-  Other,
-}
-
 wire_dto! {
-  Stats { entry_type: EntryType, size: u64, mtime_ms: i64, mode: Option<u32>, ino: Option<u64>, dev: Option<u64>, version: Option<String> };
-  DirEntry { name: String, entry_type: EntryType };
   MkdirRequest { path: String, recursive: bool };
   RemoveRequest { path: String, recursive: bool, force: bool };
   RenameRequest { from: String, to: String };

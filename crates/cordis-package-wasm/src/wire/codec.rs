@@ -49,6 +49,17 @@ impl From<postcard::Error> for GuestError {
   }
 }
 
+impl From<PostcardDecodeError> for GuestError {
+  fn from(err: PostcardDecodeError) -> Self {
+    match err {
+      PostcardDecodeError::PayloadTooLarge { actual, max } => Self::PayloadTooLarge { size: actual, limit: max },
+      PostcardDecodeError::DepthExceeded { max } => Self::DepthExceeded { max },
+      PostcardDecodeError::TrailingBytes { count } => Self::TrailingBytes { remaining: count },
+      PostcardDecodeError::Postcard(err) => Self::Postcard(err),
+    }
+  }
+}
+
 impl From<GuestError> for String {
   fn from(err: GuestError) -> Self {
     format!("{err}")
@@ -151,12 +162,7 @@ pub fn decode_bounded_borrowed<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8], m
 
 #[inline]
 pub fn decode_bounded_with_depth<T: DeserializeOwned>(bytes: &[u8], max_bytes: usize, max_depth: usize) -> Result<T, GuestError> {
-  decode_postcard_with_limits(bytes, max_bytes, max_depth).map_err(|err| match err {
-    PostcardDecodeError::PayloadTooLarge { actual, max } => GuestError::PayloadTooLarge { size: actual, limit: max },
-    PostcardDecodeError::DepthExceeded { max } => GuestError::DepthExceeded { max },
-    PostcardDecodeError::TrailingBytes { count } => GuestError::TrailingBytes { remaining: count },
-    PostcardDecodeError::Postcard(err) => GuestError::Postcard(err),
-  })
+  decode_postcard_with_limits(bytes, max_bytes, max_depth).map_err(GuestError::from)
 }
 
 #[inline]

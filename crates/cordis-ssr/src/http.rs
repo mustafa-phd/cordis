@@ -1,39 +1,5 @@
 use alloc::string::String;
-
-const HTTP_TOKEN_LUT: [bool; 256] = {
-  let mut t = [false; 256];
-  let mut i = 0usize;
-  while i < 256 {
-    let b = i as u8;
-    t[i] = b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~');
-    i += 1;
-  }
-  t
-};
-
-const HTTP_FIELD_VAL_LUT: [bool; 256] = {
-  let mut t = [false; 256];
-  let mut i = 0usize;
-  while i < 256 {
-    let b = i as u8;
-    t[i] = b == b'\t' || (b >= 0x20 && b != 0x7F);
-    i += 1;
-  }
-  t
-};
-
-/// Returns `true` if `s` is a valid non-empty RFC 9110 HTTP token (`1*tchar`).
-#[inline]
-pub fn is_valid_http_token(s: &str) -> bool {
-  !s.is_empty() && s.as_bytes().iter().all(|&b| HTTP_TOKEN_LUT[b as usize])
-}
-
-/// Returns `true` if `value` is a valid RFC 9110 HTTP field value (`*( HTAB / SP / VCHAR / obs-text )`),
-/// allowing HTAB (`0x09`), `0x20..=0x7E`, and `>= 0x80` while rejecting C0 controls (`0x00..=0x08`, `0x0A..=0x1F`) and DEL (`0x7F`).
-#[inline]
-pub fn is_valid_http_field_value(value: &str) -> bool {
-  value.as_bytes().iter().all(|&b| HTTP_FIELD_VAL_LUT[b as usize])
-}
+pub use cordis_integrity::{is_valid_http_field_value, is_valid_http_token};
 
 fn cmp_ascii_lower(cand: &str, input: &str) -> core::cmp::Ordering {
   for (&a, &b) in cand.as_bytes().iter().zip(input.as_bytes()) {

@@ -18,10 +18,10 @@ static NEXT_REALM_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) static NEXT_ISOLATE_VER: AtomicU64 = AtomicU64::new(1);
 pub(super) type IsolateMap = SingleOrMap<Cow<'static, str>, (RealmId, u64)>;
 
-static EMPTY_INJECT: std::sync::OnceLock<Arc<Inject>> = std::sync::OnceLock::new();
+static EMPTY_INJECT: std::sync::LazyLock<Arc<Inject>> = std::sync::LazyLock::new(|| Arc::new(Inject::default()));
 #[inline]
 pub(super) fn empty_inject() -> Arc<Inject> {
-  Arc::clone(EMPTY_INJECT.get_or_init(|| Arc::new(Inject::default())))
+  Arc::clone(&EMPTY_INJECT)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

@@ -576,7 +576,7 @@ impl Server {
 fn wasm_plugin_to_http(h: WasmPluginHandler) -> WasmHttpHandler {
   Arc::new(move |env| {
     let h = Arc::clone(&h);
-    Box::pin(async move { HttpResponseEnvelope::from_postcard(&h(env.to_postcard()?).await?) })
+    Box::pin(async move { Ok(HttpResponseEnvelope::from_postcard(&h(env.to_postcard()?).await?)?) })
   })
 }
 fn typed_wasm_middleware(h: WasmHttpHandler) -> HttpMiddleware {
