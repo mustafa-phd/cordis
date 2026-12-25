@@ -1171,3 +1171,29 @@ async fn memory_and_cross_mount_copy_preserve_timestamps_and_dereference() {
   );
   assert!(!fs.exists("memory:///allowed/out/escape").await.unwrap());
 }
+
+#[tokio::test]
+async fn memory_fs_randomized_hasher_and_untrusted_path_collision_resistance() {
+  use cordis_fs::FastBuildHasher;
+  use std::hash::BuildHasher;
+
+  let h1 = FastBuildHasher::new();
+  let h2 = FastBuildHasher::new();
+  let sample_keys = ["memory:///untrusted/alpha", "memory:///untrusted/beta", "a/b/c/d/e/f", "collision-probe-0"];
+  let distinct = sample_keys.iter().filter(|k| h1.hash_one(*k) != h2.hash_one(*k)).count();
+  assert!(distinct >= sample_keys.len() - 1, "distinct FastBuildHasher instances must use randomized seeds (only {distinct}/{} differed)", sample_keys.len());
+
+  let fs = Fs::new();
+  let _g = fs.mount("memory:", Arc::new(MemoryFs::new())).unwrap();
+  fs.mkdir_all("memory:///untrusted/").await.unwrap();
+  for i in 0..2_000usize {
+    let url = format!("memory:///untrusted/key_{i:04}.txt");
+    let body = format!("val-{i}");
+    fs.write_file(url.as_str(), body.as_str()).await.unwrap();
+  }
+  for i in (0..2_000usize).step_by(7) {
+    let url = format!("memory:///untrusted/key_{i:04}.txt");
+    assert_eq!(fs.read_text(url.as_str()).await.unwrap(), format!("val-{i}"));
+    assert_eq!(fs.stat(url.as_str()).await.unwrap().entry_type, EntryType::File);
+  }
+}

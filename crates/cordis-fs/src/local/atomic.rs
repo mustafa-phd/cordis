@@ -7,7 +7,7 @@ use super::{
 use crate::{
   FsError, FsErrorCode, FsResult, Stats, WriteOptions,
   entry::{match_version, validate_atomic_target},
-  error::{ensure, fserr},
+  error::ensure,
   path::{next_temp_name, retry_on_busy, retry_temp_alloc},
 };
 #[cfg(unix)]
@@ -129,19 +129,16 @@ pub(super) fn open_atomic_temp(path: &Path, root: Option<&Path>, cache: Option<&
   validate_atomic_target(existing.as_ref(), url, url, opts.exclusive)?;
   let target_mode = opts.mode.or_else(|| existing.as_ref().and_then(|s| s.mode));
   let cap_o = SafeOpenOptions { mode: target_mode, ..SafeOpenOptions::write_create_new() }.to_cap_options(false);
-  let (temp_name, f) = retry_temp_alloc(
-    || fserr(FsErrorCode::AlreadyExists, url, "failed to allocate temporary file"),
-    || {
-      let name = next_temp_name(&leaf.to_string_lossy());
-      match parent_handle.open_with(&name, &cap_o) {
-        Ok(f) => Ok((name, f.into_std())),
-        Err(e) => {
-          let retry = e.kind() == ErrorKind::AlreadyExists;
-          Err((err_for(is_conf, e, url, Op::Mut), retry))
-        }
+  let (temp_name, f) = retry_temp_alloc(|| {
+    let name = next_temp_name(&leaf.to_string_lossy());
+    match parent_handle.open_with(&name, &cap_o) {
+      Ok(f) => Ok((name, f.into_std())),
+      Err(e) => {
+        let retry = e.kind() == ErrorKind::AlreadyExists;
+        Err((err_for(is_conf, e, url, Op::Mut), retry))
       }
-    },
-  )?;
+    }
+  })?;
   let guard = Arc::new(TempFileGuard { parent: parent_handle, temp_name, committed: AtomicBool::new(false) });
   let gf = GuardedFile { file: f, _guard: Arc::clone(&guard) };
   #[cfg(unix)]
