@@ -12,6 +12,15 @@ use std::{
   sync::{Arc, Mutex},
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+const CT_TEXT_PLAIN: ntex::http::header::HeaderValue = ntex::http::header::HeaderValue::from_static("text/plain; charset=utf-8");
+#[cfg(not(target_arch = "wasm32"))]
+const CT_TEXT_HTML: ntex::http::header::HeaderValue = ntex::http::header::HeaderValue::from_static("text/html; charset=utf-8");
+#[cfg(not(target_arch = "wasm32"))]
+const CT_JSON: ntex::http::header::HeaderValue = ntex::http::header::HeaderValue::from_static("application/json");
+#[cfg(not(target_arch = "wasm32"))]
+const CT_POSTCARD: ntex::http::header::HeaderValue = ntex::http::header::HeaderValue::from_static(crate::protocol::POSTCARD_CONTENT_TYPE);
+
 pub enum FinalizedBody {
   Empty,
   Head { content_length: Option<u64> },
@@ -150,6 +159,16 @@ impl Response {
     };
     pub fn is_finalized(&self) -> bool => lock(&self.inner).finalized;
     fn finish(&self, body: FinalizedBody) -> &Self => self.with_data(|d, fin| (d.body, *fin) = (body, true));
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_with_static_ct(&self, ct: ntex::http::header::HeaderValue, overwrite_ct: bool, b: Vec<u8>) -> &Self => {
+      let mut g = lock(&self.inner);
+      if overwrite_ct || !g.data.headers.contains_ntex(&ntex::http::header::CONTENT_TYPE) {
+        g.data.headers.set_ntex_header(ntex::http::header::CONTENT_TYPE, ct);
+      }
+      g.set_vec(b);
+      self
+    };
+    #[cfg(target_arch = "wasm32")]
     fn finish_with_ct(&self, ct: &str, overwrite_ct: bool, b: Vec<u8>) -> &Self => {
       let mut g = lock(&self.inner);
       if overwrite_ct || !g.data.headers.has("content-type") { g.data.headers.set_str("content-type", ct); }
@@ -164,15 +183,25 @@ impl Response {
     pub fn native_bytes(&self, d: impl Into<NativeBytes>) -> &Self => { let d = d.into(); lock(&self.inner).set_native((!d.is_empty()).then_some(NativeBody::Bytes(d))); self };
     #[cfg(not(target_arch = "wasm32"))]
     pub fn native_stream(&self, s: BoxNativeByteStream) -> &Self => { lock(&self.inner).set_native(Some(NativeBody::Stream(s))); self };
-    pub fn text(&self, text: impl Into<String>) -> &Self => self.finish_with_ct("text/plain; charset=utf-8", false, text.into().into_bytes());
-    pub fn html(&self, html: impl Into<String>) -> &Self => self.finish_with_ct("text/html; charset=utf-8", false, html.into().into_bytes());
+    pub fn text(&self, text: impl Into<String>) -> &Self => {
+      #[cfg(not(target_arch = "wasm32"))]
+      { self.finish_with_static_ct(CT_TEXT_PLAIN, false, text.into().into_bytes()) }
+      #[cfg(target_arch = "wasm32")]
+      { self.finish_with_ct("text/plain; charset=utf-8", false, text.into().into_bytes()) }
+    };
+    pub fn html(&self, html: impl Into<String>) -> &Self => {
+      #[cfg(not(target_arch = "wasm32"))]
+      { self.finish_with_static_ct(CT_TEXT_HTML, false, html.into().into_bytes()) }
+      #[cfg(target_arch = "wasm32")]
+      { self.finish_with_ct("text/html; charset=utf-8", false, html.into().into_bytes()) }
+    };
     pub fn json[T: Serialize](&self, v: &T) -> Res<&Self> => {
       #[cfg(not(target_arch = "wasm32"))]
       {
-        let mut w = NativeBytesWriter::default();
+        let mut w = NativeBytesWriter(ntex::util::BytesMut::with_capacity(128));
         serde_json::to_writer(&mut w, v).map_err(|e| ServerError::internal(e.to_string()))?;
         let mut g = lock(&self.inner);
-        g.data.headers.set_str("content-type", "application/json");
+        g.data.headers.set_ntex_header(ntex::http::header::CONTENT_TYPE, CT_JSON);
         let b = w.0.freeze();
         g.set_native((!b.is_empty()).then_some(NativeBody::Bytes(b)));
         Ok(self)
@@ -180,7 +209,13 @@ impl Response {
       #[cfg(target_arch = "wasm32")]
       Ok(self.finish_with_ct("application/json", true, serde_json::to_vec(v).map_err(|e| ServerError::internal(e.to_string()))?))
     };
-    pub fn postcard[T: Serialize](&self, value: &T) -> Res<&Self> => Ok(self.finish_with_ct(crate::protocol::POSTCARD_CONTENT_TYPE, true, cordis_integrity::codec::encode_postcard(value).map_err(|e| ServerError::internal(format!("postcard error: {e}")))?));
+    pub fn postcard[T: Serialize](&self, value: &T) -> Res<&Self> => {
+      let bytes = cordis_integrity::codec::encode_postcard(value).map_err(|e| ServerError::internal(format!("postcard error: {e}")))?;
+      #[cfg(not(target_arch = "wasm32"))]
+      { Ok(self.finish_with_static_ct(CT_POSTCARD, true, bytes)) }
+      #[cfg(target_arch = "wasm32")]
+      { Ok(self.finish_with_ct(crate::protocol::POSTCARD_CONTENT_TYPE, true, bytes)) }
+    };
     /// Appends a formatted `Set-Cookie` header using `http::cookie::format_set_cookie`.
     pub fn set_cookie(&self, name: &str, value: &str, options: &http::cookie::CookieOptions) -> Res<&Self> => Ok(self.append_header("set-cookie", http::cookie::format_set_cookie(name, value, options)?));
     /// Appends a `Set-Cookie` header expiring `name` (`Max-Age=0`) while preserving scope attributes from `options`.

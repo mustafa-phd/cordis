@@ -76,11 +76,33 @@ pub fn resolve_retry_policy(cfg: &RetryConfig) -> ResolvedRetryPolicy {
 
 crate::fwd_methods! {
   pub fn parse_retry_after(value: &str) -> Option<Duration> { value.trim().parse::<u64>().ok().map(Duration::from_secs) }
+  #[inline]
   pub fn compute_backoff_delay_with_random(p: &ResolvedRetryPolicy, attempt: u32, rand: f64) -> Duration { let raw = (p.delay.as_millis() as f64 * p.backoff_factor.powi(attempt.min(30) as i32)).min(p.max_delay.as_millis() as f64); Duration::from_millis((if p.jitter { raw * (0.5 + 0.5 * rand.clamp(0.0, 1.0)) } else { raw }).max(0.0) as u64) }
-  pub fn compute_backoff_delay(p: &ResolvedRetryPolicy, attempt: u32) -> Duration { let bits = u64::from_le_bytes(next_entropy_hash().as_bytes()[..8].try_into().unwrap_or([0; 8])); compute_backoff_delay_with_random(p, attempt, (bits >> 11) as f64 / ((1u64 << 53) as f64)) }
+  #[inline]
+  pub fn compute_backoff_delay(p: &ResolvedRetryPolicy, attempt: u32) -> Duration {
+    if !p.jitter {
+      return compute_backoff_delay_with_random(p, attempt, 0.0);
+    }
+    let bits = next_jitter_u64();
+    compute_backoff_delay_with_random(p, attempt, (bits >> 11) as f64 / ((1u64 << 53) as f64))
+  }
 }
 
-fn next_entropy_hash() -> cordis_integrity::Blake3Hash {
+#[inline]
+fn next_jitter_u64() -> u64 {
+  thread_local! {
+    static RNG: std::cell::Cell<u64> = std::cell::Cell::new(seed_entropy_u64());
+  }
+  RNG.with(|cell| {
+    let mut z = cell.get().wrapping_add(0x9e3779b97f4a7c15);
+    cell.set(z);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
+  })
+}
+
+fn seed_entropy_u64() -> u64 {
   static SEQ: AtomicU64 = AtomicU64::new(1);
   let mut h = cordis_integrity::Blake3Hasher::new();
   h.update(b"cordis-http:entropy:v1").update(&SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
@@ -90,7 +112,7 @@ fn next_entropy_hash() -> cordis_integrity::Blake3Hash {
   }
   #[cfg(not(target_arch = "wasm32"))]
   h.update(&std::process::id().to_le_bytes());
-  h.finalize()
+  u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap_or([0; 8]))
 }
 
 pub(crate) fn validate_retry_config(r: &RetryConfig) -> Result<(), ConfigValidationError> {

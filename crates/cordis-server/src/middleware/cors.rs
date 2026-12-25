@@ -36,36 +36,59 @@ impl Default for CorsConfig {
 #[cfg(not(target_arch = "wasm32"))]
 struct CompiledCors {
   origin: OriginPolicy,
-  origin_set: Option<std::collections::HashSet<String>>,
-  methods: String,
-  allowed_headers: Option<String>,
-  exposed_headers: Option<String>,
+  origin_set: Option<crate::fxhash::FxHashMap<String, ntex::http::header::HeaderValue>>,
+  exact_origin_val: Option<ntex::http::header::HeaderValue>,
+  methods_val: Option<ntex::http::header::HeaderValue>,
+  allowed_headers_val: Option<ntex::http::header::HeaderValue>,
+  has_allowed_headers: bool,
+  exposed_headers_val: Option<ntex::http::header::HeaderValue>,
   credentials: bool,
-  max_age: Option<String>,
+  max_age_val: Option<ntex::http::header::HeaderValue>,
   preflight_continue: bool,
   options_success_status: u16,
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl CompiledCors {
+  fn to_hv(s: &str) -> Option<ntex::http::header::HeaderValue> {
+    ntex::http::header::HeaderValue::from_bytes(cordis_http::sanitize_header_value(s).as_bytes()).ok()
+  }
   fn new(cfg: CorsConfig) -> Self {
-    let origin_set = if let OriginPolicy::List(ref l) = cfg.origin { Some(l.iter().cloned().collect()) } else { None };
+    let origin_set = if let OriginPolicy::List(ref l) = cfg.origin {
+      let mut m = crate::fxhash::FxHashMap::with_capacity_and_hasher(l.len(), Default::default());
+      for o in l {
+        if let Some(hv) = Self::to_hv(o) {
+          m.insert(o.clone(), hv);
+        }
+      }
+      Some(m)
+    } else {
+      None
+    };
+    let exact_origin_val = if let OriginPolicy::Exact(ref e) = cfg.origin { Self::to_hv(e) } else { None };
+    let methods_str = cfg.methods.join(", ");
+    let has_allowed_headers = cfg.allowed_headers.is_some();
+    let allowed_headers_val = cfg.allowed_headers.as_ref().and_then(|a| Self::to_hv(&a.join(", ")));
+    let exposed_headers_val = (!cfg.exposed_headers.is_empty()).then(|| cfg.exposed_headers.join(", ")).and_then(|s| Self::to_hv(&s));
+    let max_age_val = cfg.max_age.and_then(|m| Self::to_hv(&m.to_string()));
     Self {
       origin: cfg.origin,
       origin_set,
-      methods: cfg.methods.join(", "),
-      allowed_headers: cfg.allowed_headers.map(|a| a.join(", ")),
-      exposed_headers: (!cfg.exposed_headers.is_empty()).then(|| cfg.exposed_headers.join(", ")),
+      exact_origin_val,
+      methods_val: Self::to_hv(&methods_str),
+      allowed_headers_val,
+      has_allowed_headers,
+      exposed_headers_val,
       credentials: cfg.credentials,
-      max_age: cfg.max_age.map(|m| m.to_string()),
+      max_age_val,
       preflight_continue: cfg.preflight_continue,
       options_success_status: cfg.options_success_status,
     }
   }
-  fn match_origin<'a>(&self, origin: &'a str) -> Option<&'a str> {
+  fn match_origin_hv(&self, origin: &str) -> Option<ntex::http::header::HeaderValue> {
     match &self.origin {
-      OriginPolicy::Any => Some("*"),
-      OriginPolicy::Exact(e) => (e == origin).then_some(origin),
-      OriginPolicy::List(_) => self.origin_set.as_ref().is_some_and(|s| s.contains(origin)).then_some(origin),
+      OriginPolicy::Any => Some(ntex::http::header::HeaderValue::from_static("*")),
+      OriginPolicy::Exact(e) => (e == origin).then(|| self.exact_origin_val.clone()).flatten(),
+      OriginPolicy::List(_) => self.origin_set.as_ref().and_then(|s| s.get(origin).cloned()),
       OriginPolicy::Reflect => {
         let ok = !origin.is_empty()
           && !origin.bytes().any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b',' | b'\\' | b'@' | b'?' | b'#'))
@@ -73,28 +96,35 @@ impl CompiledCors {
           && url::Url::parse(origin).is_ok_and(|u| {
             matches!(u.scheme(), "http" | "https") && u.has_host() && u.username().is_empty() && u.password().is_none() && u.path() == "/" && u.query().is_none() && u.fragment().is_none()
           });
-        ok.then_some(origin)
+        ok.then(|| ntex::http::header::HeaderValue::from_bytes(origin.as_bytes()).ok()).flatten()
       }
     }
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub fn register(ctx: &cordis_core::Context, cfg: CorsConfig) -> Result<cordis_core::Disposable, crate::ServerError> {
+  use ntex::http::header::{
+    ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE,
+    ACCESS_CONTROL_REQUEST_HEADERS, ACCESS_CONTROL_REQUEST_METHOD, HeaderValue, ORIGIN, VARY,
+  };
+  const HV_TRUE: HeaderValue = HeaderValue::from_static("true");
+  const HV_VARY_ORIGIN: HeaderValue = HeaderValue::from_static("Origin");
+  const HV_VARY_ACRH: HeaderValue = HeaderValue::from_static("Access-Control-Request-Headers");
   if cfg.credentials && matches!(cfg.origin, OriginPolicy::Any) {
     return Err(crate::ServerError::internal("CORS credentials cannot be combined with wildcard origin '*'"));
   }
   let cfg = CompiledCors::new(cfg);
   on_request!(ctx, move |p, next| {
     let varies = !matches!(cfg.origin, OriginPolicy::Any);
-    let origin = p.req.headers().get_joined("origin");
-    let matched = origin.as_deref().and_then(|o| cfg.match_origin(o));
-    let is_preflight = matched.is_some() && p.req.method() == "OPTIONS" && p.req.headers().get_first("access-control-request-method").is_some();
-    let req_hdrs = (is_preflight && cfg.allowed_headers.is_none()).then(|| p.req.headers().get_joined("access-control-request-headers")).flatten();
+    let origin = p.req.headers().get_ntex_joined(&ORIGIN);
+    let matched = origin.as_deref().and_then(|o| cfg.match_origin_hv(o));
+    let is_preflight = matched.is_some() && p.req.method() == "OPTIONS" && p.req.headers().get_ntex_first(&ACCESS_CONTROL_REQUEST_METHOD).is_some();
+    let req_hdrs = (is_preflight && !cfg.has_allowed_headers).then(|| p.req.headers().get_ntex_joined(&ACCESS_CONTROL_REQUEST_HEADERS)).flatten();
     if let Some(ref h) = req_hdrs
       && (!cordis_http::is_valid_http_field_value(h) || !h.is_ascii() || h.contains('\t'))
     {
       if varies {
-        p.res.append_header("vary", "Origin");
+        p.res.with_headers(|hdrs| hdrs.append_ntex_header(VARY, HV_VARY_ORIGIN));
       }
       return Box::pin(std::future::ready(Ok(Err(crate::HttpError::new(400, Some("Invalid Access-Control-Request-Headers")).into()))));
     }
@@ -102,29 +132,35 @@ pub fn register(ctx: &cordis_core::Context, cfg: CorsConfig) -> Result<cordis_co
     if varies || matched.is_some() {
       p.res.with_data(|d, fin| {
         if varies {
-          d.headers.append_sanitized("vary", "Origin");
+          d.headers.append_ntex_header(VARY, HV_VARY_ORIGIN);
         }
         let Some(o) = matched else { return };
-        d.headers.set_sanitized("access-control-allow-origin", o);
+        d.headers.set_ntex_header(ACCESS_CONTROL_ALLOW_ORIGIN, o);
         if cfg.credentials {
-          d.headers.set_sanitized("access-control-allow-credentials", "true");
+          d.headers.set_ntex_header(ACCESS_CONTROL_ALLOW_CREDENTIALS, HV_TRUE);
         }
-        if let Some(ref exposed) = cfg.exposed_headers {
-          d.headers.set_sanitized("access-control-expose-headers", exposed);
+        if let Some(ref exposed) = cfg.exposed_headers_val {
+          d.headers.set_ntex_header(ACCESS_CONTROL_EXPOSE_HEADERS, exposed.clone());
         }
         if is_preflight {
-          d.headers.set_sanitized("access-control-allow-methods", &cfg.methods);
-          match (&cfg.allowed_headers, &req_hdrs) {
-            (Some(ah), _) => d.headers.set_sanitized("access-control-allow-headers", ah),
+          if let Some(ref m) = cfg.methods_val {
+            d.headers.set_ntex_header(ACCESS_CONTROL_ALLOW_METHODS, m.clone());
+          }
+          match (&cfg.allowed_headers_val, &req_hdrs) {
+            (Some(ah), _) => d.headers.set_ntex_header(ACCESS_CONTROL_ALLOW_HEADERS, ah.clone()),
             (None, rh) => {
-              d.headers.append_sanitized("vary", "Access-Control-Request-Headers");
-              if let Some(h) = rh {
-                d.headers.set_sanitized("access-control-allow-headers", h);
+              if !cfg.has_allowed_headers {
+                d.headers.append_ntex_header(VARY, HV_VARY_ACRH);
+                if let Some(h) = rh
+                  && let Ok(hv) = HeaderValue::from_bytes(h.as_bytes())
+                {
+                  d.headers.set_ntex_header(ACCESS_CONTROL_ALLOW_HEADERS, hv);
+                }
               }
             }
           }
-          if let Some(ref ma) = cfg.max_age {
-            d.headers.set_sanitized("access-control-max-age", ma);
+          if let Some(ref ma) = cfg.max_age_val {
+            d.headers.set_ntex_header(ACCESS_CONTROL_MAX_AGE, ma.clone());
           }
           if !cfg.preflight_continue {
             d.set_status(cfg.options_success_status);

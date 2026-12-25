@@ -135,19 +135,31 @@ crate::fwd_methods! {
   pub const fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool { !(allow_loopback && is_loopback_ip(ip)) && is_private_ip(ip) }
   pub const fn is_private_ipv4(ip: Ipv4Addr) -> bool { !classify_ipv4(ip).is_public() }
   pub const fn is_private_ipv6(ip: Ipv6Addr) -> bool { !classify_ipv6(ip).is_public() }
-  pub(crate) fn normalize_hostname_cow(host: &str) -> Cow<'_, str> { let t = host.trim().trim_matches(|c| c == '[' || c == ']').trim_end_matches('.'); if t.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(t.to_ascii_lowercase()) } else { Cow::Borrowed(t) } }
+  #[inline]
+  pub(crate) fn normalize_hostname_cow(host: &str) -> Cow<'_, str> {
+    let b = host.as_bytes();
+    let trimmed = if b.first().is_some_and(|&c| c.is_ascii_whitespace() || c == b'[' || c == b']') || b.last().is_some_and(|&c| c.is_ascii_whitespace() || c == b'[' || c == b']' || c == b'.') {
+      host.trim().trim_matches(|c| c == '[' || c == ']').trim_end_matches('.')
+    } else {
+      host
+    };
+    if trimmed.bytes().any(|c| c.is_ascii_uppercase()) { Cow::Owned(trimmed.to_ascii_lowercase()) } else { Cow::Borrowed(trimmed) }
+  }
   pub fn normalize_hostname(host: &str) -> String { normalize_hostname_cow(host).into_owned() }
   pub fn is_blocked_hostname(domain: &str) -> bool { is_blocked_hostname_norm(&normalize_hostname_cow(domain), false) }
 }
 
 pub(super) fn is_blocked_hostname_norm(h: &str, allow_loopback: bool) -> bool {
-  if h.is_empty() {
+  let bytes = h.as_bytes();
+  if bytes.is_empty() {
     return true;
   }
-  if let Ok(ip) = h.parse::<IpAddr>() {
+  if (bytes[0].is_ascii_digit() || memchr::memchr(b':', bytes).is_some())
+    && let Ok(ip) = h.parse::<IpAddr>()
+  {
     return is_blocked_ip(ip, allow_loopback);
   }
-  if h == "metadata.google.internal" || [".internal", ".local"].iter().any(|s| h.strip_suffix(s).is_some_and(|p| !p.is_empty())) {
+  if h == "metadata.google.internal" || h.strip_suffix(".internal").is_some_and(|p| !p.is_empty()) || h.strip_suffix(".local").is_some_and(|p| !p.is_empty()) {
     return true;
   }
   !allow_loopback && (h == "localhost" || h.strip_suffix(".localhost").is_some_and(|p| !p.is_empty()))
