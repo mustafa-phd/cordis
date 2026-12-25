@@ -1013,7 +1013,8 @@ mod native {
     assert_eq!(exp.config().queue_capacity, DEFAULT_QUEUE_CAPACITY);
 
     for i in 1..=128u64 {
-      exp.export(&make_msg(i, 1_700_000_000_000 + i, "zero-cap", LoggerType::Info, "ok")).expect("normalized queue capacity must not drop records");
+      let msg = make_msg(i, 1_700_000_000_000 + i, "norm", LoggerType::Info, "zero-cap");
+      exp.export(&msg).expect("normalized ConsoleExporter must not drop small bursts");
     }
     exp.flush();
 
@@ -1022,60 +1023,74 @@ mod native {
   }
 
   #[test]
-  fn file_exporter_flushes_periodically_during_continuous_writes() {
+  fn file_exporter_flushes_periodically_under_continuous_writes() {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::mpsc;
+    use std::time::Instant;
+
     let dir = TempDir::new("periodic-flush");
     let path = dir.path().join("continuous.log");
-    let cfg = ExporterConfig::new().with_queue_capacity(64).with_backpressure(BackpressureMode::Block);
+    let cfg = ExporterConfig::new().with_timestamps(false).with_queue_capacity(64).with_backpressure(BackpressureMode::Block);
     let exp = Arc::new(FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(cfg)).unwrap());
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let writer = {
-      let (exp, stop) = (Arc::clone(&exp), Arc::clone(&stop));
-      std::thread::spawn(move || {
-        let mut sn = 0u64;
-        while !stop.load(Ordering::Acquire) {
-          sn += 1;
-          let msg = make_msg(sn, 1_700_000_000_000 + sn, "stream", LoggerType::Info, &format!("rec-{sn}"));
-          exp.export(&msg).expect("Block mode must not drop records");
+    // Phase 1: paced small writes (< 8 KiB total) so BufWriter cannot auto-flush;
+    // only WORKER_FLUSH_INTERVAL (50ms) can flush data to disk.
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let sent = Arc::new(AtomicU64::new(0));
+    let (exp_t, sent_t) = (Arc::clone(&exp), Arc::clone(&sent));
+    let producer = std::thread::spawn(move || {
+      let mut i = 1u64;
+      loop {
+        let msg = make_msg(i, 1_700_000_000_000 + i, "p", LoggerType::Info, "x");
+        exp_t.export(&msg).expect("Block mode write must succeed");
+        sent_t.fetch_add(1, Ordering::Release);
+        i += 1;
+        match stop_rx.recv_timeout(Duration::from_millis(5)) {
+          Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+          Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-        sn
-      })
-    };
+      }
+    });
 
-    let started = std::time::Instant::now();
-    let deadline = started + Duration::from_secs(5);
-    let mut first_len = 0u64;
-    let mut grew = false;
-    while std::time::Instant::now() < deadline {
-      let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-      if first_len == 0 && len > 0 {
-        first_len = len;
-      } else if first_len > 0 && len > first_len {
-        grew = true;
-      }
-      if grew && started.elapsed() >= Duration::from_millis(65) {
-        break;
-      }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) == 0 {
+      assert!(Instant::now() < deadline, "expected periodic flush under paced writes before deadline");
       std::thread::yield_now();
     }
-    stop.store(true, Ordering::Release);
-    let last_sn = writer.join().unwrap();
-    assert!(grew, "expected continuous writes to flush to disk without explicit flush()");
-    assert!(last_sn > 0);
+    let paced_bytes = std::fs::metadata(&path).unwrap().len();
+    assert!(paced_bytes > 0 && paced_bytes < 8_192, "expected sub-buffer periodic flush, got {paced_bytes} bytes");
+    let _ = stop_tx.send(());
+    producer.join().unwrap();
 
-    let needle = format!("rec-{last_sn}");
-    let tail_deadline = std::time::Instant::now() + Duration::from_secs(2);
-    let mut flushed_tail = false;
-    while std::time::Instant::now() < tail_deadline {
-      if std::fs::read_to_string(&path).is_ok_and(|content| content.contains(&needle)) {
-        flushed_tail = true;
-        break;
+    // Phase 2: continuous unpaced writes keeping rx.try_iter() busy past WORKER_FLUSH_INTERVAL.
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let (exp_u, stop_u, sent_u) = (Arc::clone(&exp), Arc::clone(&stop_flag), Arc::clone(&sent));
+    let fast_producer = std::thread::spawn(move || {
+      let mut i = 10_000u64;
+      while !stop_u.load(Ordering::Acquire) {
+        let msg = make_msg(i, 1_700_000_000_000 + i, "c", LoggerType::Info, "y");
+        exp_u.export(&msg).expect("Block mode continuous write must succeed");
+        sent_u.fetch_add(1, Ordering::Release);
+        i += 1;
       }
+    });
+
+    let before_fast = std::fs::metadata(&path).unwrap().len();
+    let start_fast = Instant::now();
+    let fast_deadline = start_fast + Duration::from_secs(2);
+    while start_fast.elapsed() < Duration::from_millis(75) || std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) <= before_fast {
+      assert!(Instant::now() < fast_deadline, "expected periodic flush under continuous writes before deadline");
       std::thread::yield_now();
     }
-    assert!(flushed_tail, "expected trailing record {needle} to flush periodically without explicit flush()");
-    assert_eq!(exp.dropped_count(), 0);
-    assert_eq!(exp.last_error(), None);
+    stop_flag.store(true, Ordering::Release);
+    fast_producer.join().unwrap();
+
+    exp.flush();
     exp.shutdown();
+
+    assert_eq!(exp.last_error(), None);
+    let total_sent = sent.load(Ordering::Acquire) as usize;
+    let written_lines = std::fs::read_to_string(&path).unwrap().lines().count();
+    assert_eq!(written_lines, total_sent);
   }
 }
