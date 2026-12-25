@@ -1359,6 +1359,11 @@ async fn local_copy_preserve_timestamps_dereference_and_confinement() {
     );
     assert!(!root.join("dst_contain/real_base/alias_out/out").exists());
 
+    // Copying a subdirectory into its parent directory remains valid under dereference: true.
+    root.write("sub_to_parent/sub/ok.txt", "ok-local");
+    fs.copy_with(root.url("sub_to_parent/sub"), root.url("sub_to_parent"), CopyOptions { recursive: true, dereference: true, ..Default::default() }).await.unwrap();
+    assert_eq!(fs.read_text(root.url("sub_to_parent/ok.txt")).await.unwrap(), "ok-local");
+
     // Confined LocalFs rejects escaping file and directory symlinks under dereference: true with InterceptDenied.
     let cfs = confined_local_fs(&root.url(""), FsPermissionSet::ALL);
     let out_str = outside.path().to_string_lossy().to_string();
