@@ -33,6 +33,7 @@ fn is_simple_lower_hostname(s: &str) -> bool {
 pub struct AclMatcher {
   allow: HostPatternSet,
   deny: HostPatternSet,
+  allow_any: bool,
   has_deny: bool,
   allow_exact: Box<[Box<str>]>,
   deny_exact: Box<[Box<str>]>,
@@ -41,6 +42,7 @@ pub struct AclMatcher {
 impl AclMatcher {
   pub fn new(cfg: &AclConfig) -> Self {
     let mut allow_exact = Vec::new();
+    let allow_any = matches!(&cfg.allowed_hosts, None | Some(AllowedHosts::Any));
     let allow = match &cfg.allowed_hosts {
       None | Some(AllowedHosts::Any) => HostPatternSet::from_acl_patterns(&["*".into()]),
       Some(AllowedHosts::List(l)) => {
@@ -72,6 +74,7 @@ impl AclMatcher {
     Self {
       allow,
       deny: HostPatternSet::from_acl_patterns(&cfg.deny_hosts),
+      allow_any,
       has_deny: !cfg.deny_hosts.is_empty(),
       allow_exact: allow_exact.into_boxed_slice(),
       deny_exact: deny_exact.into_boxed_slice(),
@@ -80,7 +83,7 @@ impl AclMatcher {
   }
   #[inline]
   pub fn allows_host(&self, raw: &str) -> bool {
-    if !self.allow_exact.is_empty() && self.deny_exact_only && is_simple_lower_hostname(raw) && self.allow_exact.iter().any(|h| h.as_ref() == raw) {
+    if (self.allow_any || !self.allow_exact.is_empty()) && self.deny_exact_only && is_simple_lower_hostname(raw) && (self.allow_any || self.allow_exact.iter().any(|h| h.as_ref() == raw)) {
       return !self.has_deny || !self.deny_exact.iter().any(|h| h.as_ref() == raw);
     }
     self.allow.matches_host(raw) && (!self.has_deny || !self.deny.matches_host(raw))

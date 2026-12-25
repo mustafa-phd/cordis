@@ -105,37 +105,38 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
     let u0 = || SchemaType::integer_range(Some(0), None);
     let port = || SchemaType::integer_range(Some(0), Some(65535));
     let any = || SchemaType::object().lenient().build();
+    let body_limit = SchemaType::union([SchemaType::object().required_field("Bytes", u0()).build(), SchemaType::one_of(["Unlimited"])]);
     let mut b = SchemaType::object()
-      .lenient()
       .field_with_default("host", s(), ConfigValue::String("127.0.0.1".into()))
       .with_description("Bind host address")
       .field("port", port(), false)
       .with_description("Bind TCP port")
-      .field("max_port", port(), false)
+      .field("max_port", port().optional(), false)
       .with_description("Upper port bound for fallback")
-      .field("public_url", s(), false)
+      .field("public_url", s().optional(), false)
       .with_description("Externally visible base URL")
-      .field("body_limit", u0(), false)
-      .with_description("Maximum request body size in bytes")
-      .field("force_close_connections", SchemaType::Boolean, false)
-      .with_description("Force-close connections on shutdown")
+      .field("body_limit", body_limit, false)
+      .with_description("Maximum request body size")
+      .field("force_close_connections", SchemaType::one_of(["Idle", "Force"]), false)
+      .with_description("Connection close policy on shutdown")
       .field("return_503_on_closing", SchemaType::Boolean, false)
       .with_description("Return HTTP 503 while shutting down")
-      .field("workers", SchemaType::integer_range(Some(1), None), false)
+      .field("close_timeout_ms", u0().optional(), false)
+      .field("workers", SchemaType::integer_range(Some(1), None).optional(), false)
       .with_description("HTTP worker thread count")
       .field("compression", any(), false)
       .with_description("Response compression settings")
+      .field("request_decompression", any(), false)
+      .with_description("Incoming request decompression settings")
       .field("security_headers", any(), false)
       .with_description("HTTP security response header policy")
-      .field("health", any(), false)
-      .with_description("Liveness and readiness probe configuration")
-      .field("tls", any(), false)
+      .field("tls", any().optional(), false)
       .with_description("TLS certificate and key configuration")
-      .field("request_id_header", s(), false)
-      .field("error_format", SchemaType::one_of(["json", "text", "html"]), false);
-    for k in
-      ["close_timeout_ms", "max_payload", "heartbeat_interval_ms", "heartbeat_timeout_ms", "keep_alive_ms", "client_request_timeout_ms", "request_timeout_ms", "max_connections", "max_header_bytes"]
-    {
+      .field("request_id_header", s().optional(), false)
+      .field("error_format", SchemaType::one_of(["Legacy", "ProblemDetails"]), false)
+      .field("expose_internal_errors", SchemaType::Boolean, false)
+      .with_description("Include internal error details in HTTP 500 responses");
+    for k in ["keep_alive_ms", "client_request_timeout_ms", "request_timeout_ms", "max_connections", "max_header_bytes"] {
       b = b.field(k, u0(), false);
     }
     b.build()

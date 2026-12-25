@@ -470,3 +470,147 @@ fn ledger_from_postcard_verified_with_limits_10_byte_varint_boundaries() {
     );
   }
 }
+
+// ---------------------------------------------------------------------------
+// 4. Fast ML-DSA-65 verifier boundary, tamper, and concurrency validation
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "pqc")]
+#[test]
+fn mldsa65_fast_verify_boundaries_malformed_and_concurrency() {
+  use cordis_integrity::{ML_DSA_65_SIGNATURE_LEN, MlDsa65Keypair, MlDsa65Signature};
+
+  let kp = MlDsa65Keypair::from_seed(&[0x5Au8; 32]);
+  let other_kp = MlDsa65Keypair::from_seed(&[0xA5u8; 32]);
+  let pk = kp.public_key().clone();
+
+  // Exact SHAKE256 rate=136 boundary lengths (tr=64 + header=2 = 66, so ctx+msg=70 hits 136 exactly)
+  let msg_lens = [0usize, 1, 69, 70, 71, 135, 136, 137, 256, 4096, 16 * 1024];
+  let ctx_lens = [0usize, 1, 23, 70, 71, 255];
+
+  for &clen in &ctx_lens {
+    let ctx: Vec<u8> = (0..clen).map(|i| (i as u8).wrapping_mul(13).wrapping_add(5)).collect();
+    for &mlen in &msg_lens {
+      let msg: Vec<u8> = (0..mlen).map(|i| (i as u8).wrapping_mul(7).wrapping_add(1)).collect();
+      let sig = kp.secret_key().sign_deterministic(&msg, &ctx).unwrap();
+      assert!(pk.verify(&msg, &sig, &ctx), "valid sig must verify for ctx={clen}, msg={mlen}");
+      assert!(!other_kp.public_key().verify(&msg, &sig, &ctx), "wrong key must reject");
+    }
+  }
+
+  let msg = b"cordis-integrity-mldsa65-tamper-payload";
+  let ctx = b"cordis:test:ctx";
+  let sig = kp.secret_key().sign_deterministic(msg, ctx).unwrap();
+
+  // Context > 255 bytes must fail
+  assert!(!pk.verify(msg, &sig, &[0x11u8; 256]));
+
+  // Flip c_tilde first and last byte
+  for pos in [0usize, 47] {
+    let mut bad = *sig.as_bytes();
+    bad[pos] ^= 0x01;
+    assert!(!pk.verify(msg, &MlDsa65Signature::from_bytes(bad), ctx), "flipped c_tilde[{pos}] must fail");
+  }
+
+  // Flip z bytes across all 5 polynomials
+  for poly in 0..5usize {
+    let mut bad = *sig.as_bytes();
+    bad[48 + poly * 640 + 17] ^= 0x80;
+    assert!(!pk.verify(msg, &MlDsa65Signature::from_bytes(bad), ctx), "flipped z poly {poly} must fail");
+  }
+
+  // Out-of-range z coefficient: ||z||_inf == GAMMA1 - BETA (t_0 = BETA = 196)
+  {
+    let mut bad = *sig.as_bytes();
+    let beta: u32 = 196;
+    bad[48] = (beta & 0xFF) as u8;
+    bad[49] = ((beta >> 8) & 0xFF) as u8;
+    bad[50] = (bad[50] & 0xF0) | (((beta >> 16) & 0x0F) as u8);
+    assert!(!pk.verify(msg, &MlDsa65Signature::from_bytes(bad), ctx), "||z||_inf == GAMMA1 - BETA must fail");
+  }
+
+  // Malformed hints: end > OMEGA (55), non-monotonic ends, unsorted indices, trailing non-zero byte
+  let hint_off = ML_DSA_65_SIGNATURE_LEN - 61;
+  {
+    let mut bad = *sig.as_bytes();
+    bad[hint_off + 55] = 56;
+    assert!(!pk.verify(msg, &MlDsa65Signature::from_bytes(bad), ctx), "hint end > OMEGA must fail");
+  }
+  {
+    let mut bad = *sig.as_bytes();
+    bad[hint_off + 55] = 2;
+    bad[hint_off + 56] = 1;
+    assert!(!pk.verify(msg, &MlDsa65Signature::from_bytes(bad), ctx), "non-monotonic hint ends must fail");
+  }
+  {
+    let mut bad = *sig.as_bytes();
+    bad[hint_off] = 10;
+    bad[hint_off + 1] = 10;
+    bad[hint_off + 55] = 2;
+    for slot in &mut bad[hint_off + 56..hint_off + 61] {
+      *slot = 2;
+    }
+    for slot in &mut bad[hint_off + 2..hint_off + 55] {
+      *slot = 0;
+    }
+    assert!(!pk.verify(msg, &MlDsa65Signature::from_bytes(bad), ctx), "duplicate hint index must fail");
+  }
+  {
+    let mut bad = *sig.as_bytes();
+    bad[hint_off + 54] = 1;
+    for slot in &mut bad[hint_off + 55..hint_off + 61] {
+      *slot = 0;
+    }
+    assert!(!pk.verify(msg, &MlDsa65Signature::from_bytes(bad), ctx), "non-zero trailing hint byte must fail");
+  }
+
+  // Concurrent cold OnceLock initialization across 4 threads
+  let fresh_pk = cordis_integrity::MlDsa65PublicKey::try_from_slice(pk.as_bytes()).unwrap();
+  let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+  let mut handles = Vec::new();
+  for _ in 0..4 {
+    let pk_t = fresh_pk.clone();
+    let sig_t = sig.clone();
+    let b = std::sync::Arc::clone(&barrier);
+    handles.push(std::thread::spawn(move || {
+      b.wait();
+      assert!(pk_t.verify(msg, &sig_t, ctx));
+    }));
+  }
+  for h in handles {
+    h.join().unwrap();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Merkle empty root const & checkpoint signing_payload_with_merkle_root boundaries
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "hash")]
+#[test]
+fn merkle_empty_root_matches_blake3_empty() {
+  assert_eq!(cordis_integrity::merkle_empty_root(), blake3_hash(&[]));
+}
+
+#[cfg(all(feature = "ledger", feature = "pqc"))]
+#[test]
+fn checkpoint_signing_payload_with_merkle_root_boundaries() {
+  use cordis_integrity::LedgerCheckpoint;
+
+  let head = blake3_hash(b"head");
+  let root = blake3_hash(b"root");
+  let key_id = blake3_hash(b"kid");
+  for len in [1usize, 63, 64, 65, 255, 256, 257] {
+    let origin = deterministic_ascii_kind(len);
+    let actual = LedgerCheckpoint::signing_payload_with_merkle_root(1, &origin, 42, &head, &root, &key_id);
+    let mut h = Blake3Hasher::new();
+    h.update(b"cordis:integrity:ledger-checkpoint:v1\0")
+      .update(&1u16.to_le_bytes())
+      .update(&42u64.to_le_bytes())
+      .update(head.as_bytes())
+      .update(root.as_bytes())
+      .update(key_id.as_bytes())
+      .update_len_prefixed(origin.as_bytes());
+    assert_eq!(actual, h.finalize(), "signing_payload_with_merkle_root mismatch at origin len {len}");
+  }
+}

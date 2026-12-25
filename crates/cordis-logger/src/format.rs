@@ -530,11 +530,22 @@ pub(crate) fn with_encoded_record<R>(opts: FormatOptions, msg: &Message, f: impl
   })
 }
 
-struct ExtendVec<'a>(&'a mut Vec<u8>);
-impl Extend<u8> for ExtendVec<'_> {
+struct VecFlavor<'a>(&'a mut Vec<u8>);
+impl postcard::ser_flavors::Flavor for VecFlavor<'_> {
+  type Output = ();
   #[inline]
-  fn extend<T: IntoIterator<Item = u8>>(&mut self, iter: T) {
-    self.0.extend(iter);
+  fn try_push(&mut self, data: u8) -> postcard::Result<()> {
+    self.0.push(data);
+    Ok(())
+  }
+  #[inline]
+  fn try_extend(&mut self, data: &[u8]) -> postcard::Result<()> {
+    self.0.extend_from_slice(data);
+    Ok(())
+  }
+  #[inline]
+  fn finalize(self) -> postcard::Result<()> {
+    Ok(())
   }
 }
 
@@ -553,7 +564,7 @@ pub(crate) fn encode_record_append(opts: FormatOptions, msg: &Message, scratch: 
     OutputFormat::Postcard => {
       let base = scratch.buf.len();
       scratch.buf.extend_from_slice(&[0u8; 4]);
-      if let Err(e) = postcard::to_extend(msg, ExtendVec(&mut scratch.buf)) {
+      if let Err(e) = postcard::serialize_with_flavor(msg, VecFlavor(&mut scratch.buf)) {
         scratch.buf.truncate(base);
         return Err(e.to_string());
       }
