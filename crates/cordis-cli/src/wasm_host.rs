@@ -49,6 +49,7 @@ priv_structs! {
     pub plugins: WasmPluginTable,
     pub base_dir: Option<PathBuf>,
     pub preloaded_manifests: Arc<HashMap<String, WasmPluginManifest>>,
+    pub cli_inject: Arc<[String]>,
     pub prevalidated: PrevalidatedWasmMap,
     pub verified_boot: VerifiedBootWasmMap,
   }
@@ -62,6 +63,9 @@ priv_structs! {
   }
   #[derive(Default)]
   struct PluginCeilingAcc { inject: HashSet<String>, events: HashSet<String>, outbound_hosts: HashSet<String>, env: HashSet<String>, kv_stores: HashSet<String>, variables: HashSet<String>, provides: HashSet<String> }
+}
+fn normalize_wasm_specifier(spec: &str) -> &str {
+  strip_query_and_fragment(spec).trim()
 }
 pub fn load_confined_sidecar_manifest(wasm_path: &std::path::Path, base_dir: Option<&std::path::Path>) -> Result<Option<(std::path::PathBuf, cordis_package_wasm::WasmPluginManifest)>, String> {
   let (canon_base, target): (std::path::PathBuf, &Path) = match base_dir {
@@ -382,9 +386,14 @@ impl WasmSpawnerState {
       plugins: WasmPluginTable::default(),
       base_dir,
       preloaded_manifests,
+      cli_inject: Arc::from([]),
       prevalidated: Arc::new(Mutex::new(HashMap::new())),
       verified_boot: Arc::new(Mutex::new(HashMap::new())),
     }
+  }
+  pub(crate) fn with_cli_inject(mut self, cli_inject: Vec<String>) -> Self {
+    self.cli_inject = Arc::from(cli_inject);
+    self
   }
   pub(crate) fn with_verified_boot(self, verified: HashMap<PathBuf, VerifiedBootEntry>) -> Self {
     *lock(&self.verified_boot) = verified;
@@ -416,7 +425,7 @@ impl WasmSpawnerState {
 pub fn resolve_wasm_manifest_for_path(
   path: &Path, name: &str, decl: &ConfigValue, base_dir: Option<&Path>, loader: Option<&WasmPluginLoader>, preloaded: Option<&WasmPluginManifest>,
 ) -> Result<WasmPluginManifest, (&'static str, String)> {
-  resolve_wasm_manifest_with_sidecar_override(path, name, decl, base_dir, loader, preloaded, None)
+  resolve_wasm_manifest_with_sidecar_override(path, name, decl, base_dir, loader, preloaded, None, &[])
 }
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -606,9 +615,11 @@ pub fn resolve_worker_wasm_capabilities(
     });
   }
   for (id_key, m) in wasm_manifests {
-    for k in [m.name.trim(), id_key.trim()] {
-      if !verified_keys.contains(k) {
-        merge_for_key(k, m, true);
+    let (mn, ik) = (m.name.trim(), id_key.trim());
+    if !verified_keys.contains(mn) && !verified_keys.contains(ik) {
+      merge_for_key(mn, m, true);
+      if ik != mn {
+        merge_for_key(ik, m, true);
       }
     }
   }
@@ -760,7 +771,7 @@ fn resolve_decl_wasm_manifest_with_sidecar(decl: &ConfigValue, sidecar: Option<(
   let spec = decl_name(decl);
   let logical = decl.spec_id().map(str::trim).filter(|s| !s.is_empty()).map(String::from).unwrap_or_else(|| {
     if is_wasm_path(spec) {
-      Path::new(strip_query_and_fragment(spec)).file_stem().and_then(|s| s.to_str()).filter(|s| !s.trim().is_empty()).map(String::from).unwrap_or_else(|| spec.to_owned())
+      Path::new(normalize_wasm_specifier(spec)).file_stem().and_then(|s| s.to_str()).filter(|s| !s.trim().is_empty()).map(String::from).unwrap_or_else(|| spec.to_owned())
     } else {
       spec.to_owned()
     }
@@ -770,7 +781,7 @@ fn resolve_decl_wasm_manifest_with_sidecar(decl: &ConfigValue, sidecar: Option<(
       let s = m.signature.is_some() || sig.is_signed();
       (m, s, Some(p))
     }
-    None => (WasmPluginManifest::new(logical.clone()), false, None),
+    None => (WasmPluginManifest::new(logical.clone()), sig.is_signed(), None),
   };
   let overlay: DeclManifestOverlay =
     if matches!(decl, ConfigValue::Object(_)) { crate::config::deserialize_config_value(decl, false, false).map_err(|e| merr(spec, e.to_string()))? } else { DeclManifestOverlay::default() };
@@ -782,9 +793,9 @@ fn resolve_decl_wasm_manifest_with_sidecar(decl: &ConfigValue, sidecar: Option<(
   let config_schema =
     decl.get("config_schema").or_else(|| decl.get("configSchema")).filter(|v| !matches!(v, ConfigValue::Null)).map(|v| parse_config_schema(v).map_err(|e| merr(spec, e))).transpose()?;
   let sig_suffix = sig.suffix();
-  let deny = |k: &str| {
-    let p = sc_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
-    merr(spec, format!("inline `{k}` cannot alter signed sidecar {p}{sig_suffix}"))
+  let deny = |k: &str| match &sc_path {
+    Some(p) => merr(spec, format!("inline `{k}` cannot alter signed sidecar {}{sig_suffix}", p.display())),
+    None => merr(spec, format!("inline `{k}` cannot alter signed plugin{sig_suffix}")),
   };
   let set = |k, v: Option<HashSet<String>>, dst: &mut HashSet<String>| -> Result<(), CoreError> {
     if let Some(v) = v {
@@ -861,7 +872,7 @@ fn ensure_confined(path: &Path, base: &Path, label: &str) -> Result<PathBuf, Str
 }
 
 fn resolve_confined_wasm_path(spec: &str, base_dir: Option<&Path>) -> Result<PathBuf, String> {
-  let clean = strip_query_and_fragment(spec).trim();
+  let clean = normalize_wasm_specifier(spec);
   let Some(base) = base_dir else {
     return if clean.starts_with("file://") {
       Url::parse(clean).map_err(|e| format!("INVALID_WASM_URL: `{spec}`: {e}"))?.to_file_path().map_err(|()| format!("INVALID_WASM_URL: `{spec}`"))
@@ -877,8 +888,10 @@ fn resolve_confined_wasm_path(spec: &str, base_dir: Option<&Path>) -> Result<Pat
   ensure_confined(&base.join(clean), base, spec)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_wasm_manifest_with_sidecar_override(
   path: &Path, name: &str, decl: &ConfigValue, base_dir: Option<&Path>, loader: Option<&WasmPluginLoader>, preloaded: Option<&WasmPluginManifest>, verified_sidecar: Option<&WasmPluginManifest>,
+  cli_inject: &[String],
 ) -> Result<WasmPluginManifest, (&'static str, String)> {
   let disk_sidecar =
     if let Some(vs) = verified_sidecar { Some((path.to_path_buf(), vs.clone())) } else { load_confined_sidecar_manifest(path, base_dir).map_err(|e| herr("INVALID_WASM_MANIFEST", e))? };
@@ -904,9 +917,16 @@ fn resolve_wasm_manifest_with_sidecar_override(
       let pm_sig = detect_sidecar_signature(path, base_dir, pm).map_err(|e| herr("INVALID_WASM_MANIFEST", e))?;
       (Some((PathBuf::from("<cli-manifest>"), pm.clone())), pm_sig)
     }
-    (None, None) => (None, SidecarSignature::Unsigned),
+    (None, None) => {
+      let sig = find_confined_detached_signature(path, base_dir).map_err(|e| herr("INVALID_WASM_MANIFEST", e))?.map_or(SidecarSignature::Unsigned, SidecarSignature::Detached);
+      (None, sig)
+    }
   };
-  let manifest = resolve_decl_wasm_manifest_with_sidecar(decl, effective_sidecar, sig).map_err(|e| herr("INVALID_WASM_MANIFEST", e))?;
+  let mut manifest = resolve_decl_wasm_manifest_with_sidecar(decl, effective_sidecar, sig.clone()).map_err(|e| herr("INVALID_WASM_MANIFEST", e))?;
+  if !sig.is_signed() && manifest.signature.is_none() && !cli_inject.is_empty() {
+    manifest.inject.extend(cli_inject.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_owned));
+    manifest.validate().map_err(|e| herr("INVALID_WASM_MANIFEST", e))?;
+  }
   if let Some(ref s) = manifest.config_schema {
     validate_decl_wasm_config(name, decl.get("config"), s).map_err(|e| herr("INVALID_WASM_CONFIG", e))?;
   }
@@ -925,7 +945,7 @@ pub(crate) fn validate_manifest_policy(loader: &WasmPluginLoader, manifest: &Was
 
 pub(crate) fn prepare_wasm_decl_with_verified(
   decl: &ConfigValue, name: &str, base_dir: Option<&Path>, loader: Option<&WasmPluginLoader>, preloaded_manifests: &HashMap<String, WasmPluginManifest>,
-  verified_manifests: &HashMap<PathBuf, WasmPluginManifest>,
+  verified_manifests: &HashMap<PathBuf, WasmPluginManifest>, cli_inject: &[String],
 ) -> Result<(PathBuf, WasmPluginManifest), (&'static str, String)> {
   parse_decl_wasi_http_routes(decl).map_err(|e| herr("WASI_HTTP_ROUTE_INVALID", e))?;
   if let Some(cfg) = decl.get("config") {
@@ -934,7 +954,7 @@ pub(crate) fn prepare_wasm_decl_with_verified(
   let path = resolve_confined_wasm_path(name, base_dir).map_err(|e| herr("WASM_PATH_OUTSIDE_BASE_DIR", e))?;
   let preloaded = decl.spec_id().and_then(|id| preloaded_manifests.get(id));
   let verified = verified_manifests.get(&path);
-  let manifest = resolve_wasm_manifest_with_sidecar_override(&path, name, decl, base_dir, loader, preloaded, verified)?;
+  let manifest = resolve_wasm_manifest_with_sidecar_override(&path, name, decl, base_dir, loader, preloaded, verified, cli_inject)?;
   Ok((path, manifest))
 }
 
@@ -1102,12 +1122,13 @@ fn profile_rank(p: cordis_package_wasm::WasmResourceProfile) -> u8 {
 }
 
 fn load_verified_sidecar(
-  cfg_dir: &Path, canon_cfg_dir: Option<&Path>, raw: &str, explicit_id: Option<&str>, trust_store: Option<&cordis_package_wasm::TrustStore>, max_wasm_bytes: usize,
+  cfg_dir: &Path, canon_cfg_dir: Option<&Path>, raw: &str, explicit_id: Option<&str>, preloaded: Option<&WasmPluginManifest>, trust_store: Option<&cordis_package_wasm::TrustStore>,
+  max_wasm_bytes: usize,
 ) -> Option<(PathBuf, WasmPluginManifest, Vec<u8>, WasmSignedEnvelope)> {
   let store = trust_store?;
   let canon_dir = canon_cfg_dir?;
-  let wp = cordis_fs::resolve_relative_path(cfg_dir, raw);
-  let (_, sidecar) = load_confined_sidecar_manifest(&wp, Some(cfg_dir)).ok().flatten()?;
+  let clean = normalize_wasm_specifier(raw);
+  let wp = cordis_fs::resolve_relative_path(cfg_dir, clean);
   let raw_rel = if !wp.is_absolute() {
     wp.as_path()
   } else if let Ok(r) = wp.strip_prefix(canon_dir) {
@@ -1122,39 +1143,55 @@ fn load_verified_sidecar(
     return None;
   }
   let anchor = cordis_fs::open_dir_nofollow(canon_dir).ok()?;
-  let wasm_bytes = cordis_package_wasm::read_regular_file_relative_bounded_io(&anchor, &rel_wasm, &wp, max_wasm_bytes).ok()?;
+  let baseline = load_confined_sidecar_manifest(&wp, Some(cfg_dir)).ok().flatten().map(|(_, m)| m).or_else(|| preloaded.cloned());
   let rel_sig = cordis_package_wasm::wasm_signature_sidecar_path(&rel_wasm);
   let sig_display = canon_dir.join(&rel_sig);
   let envelope = match cordis_package_wasm::read_regular_file_relative_bounded_io(&anchor, &rel_sig, &sig_display, crate::MAX_SIGNATURE_FILE_BYTES) {
     Ok(sig_bytes) => cordis_package_wasm::decode_wasm_envelope(&sig_bytes).ok()?,
-    Err(cordis_package_wasm::WasmHostError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => sidecar.signature.clone()?,
+    Err(cordis_package_wasm::WasmHostError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => baseline.as_ref()?.signature.clone()?,
     Err(_) => return None,
   };
+  let sidecar = baseline.unwrap_or_else(|| {
+    let name = crate::signing::resolve_wasm_plugin_name_with_manifest(&wp, None, None, explicit_id).unwrap_or_default();
+    WasmPluginManifest::new(name)
+  });
+  if envelope.body.manifest_digest.is_none() && sidecar.has_policy_overrides() {
+    return None;
+  }
+  let wasm_bytes = cordis_package_wasm::read_regular_file_relative_bounded_io(&anchor, &rel_wasm, &wp, max_wasm_bytes).ok()?;
   let expected_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&wp, None, Some(&sidecar), explicit_id);
-  crate::signing::verify_wasm_embedded_signature(store, &wasm_bytes, &envelope, expected_name.as_deref(), Some(&sidecar)).ok()?;
+  let check_manifest = envelope.body.manifest_digest.is_some().then_some(&sidecar);
+  crate::signing::verify_wasm_embedded_signature(store, &wasm_bytes, &envelope, expected_name.as_deref(), check_manifest).ok()?;
   let canon_wasm = std::fs::canonicalize(canon_dir.join(&rel_wasm)).unwrap_or_else(|_| canon_dir.join(&rel_wasm));
   Some((canon_wasm, sidecar, wasm_bytes, envelope))
 }
 
 pub(crate) fn collect_verified_sidecars(
-  wasm_plugins: &[String], cfg_dir: &Path, effective_tree: &[ConfigValue], trust_store: Option<&cordis_package_wasm::TrustStore>, max_wasm_bytes: usize,
+  wasm_plugins: &[String], wasm_manifests: &HashMap<String, WasmPluginManifest>, cfg_dir: &Path, effective_tree: &[ConfigValue], trust_store: Option<&cordis_package_wasm::TrustStore>,
+  max_wasm_bytes: usize,
 ) -> Vec<VerifiedWasmSidecar> {
   let (Some(_), Ok(canon_cfg_dir)) = (trust_store, std::fs::canonicalize(cfg_dir)) else { return Vec::new() };
-  let stem_of = |s: &str| Path::new(s).file_stem().and_then(|x| x.to_str()).filter(|x| !x.trim().is_empty()).map(str::to_owned);
+  let stem_of = |s: &str| Path::new(normalize_wasm_specifier(s)).file_stem().and_then(|x| x.to_str()).filter(|x| !x.trim().is_empty()).map(str::to_owned);
   let mut verified = Vec::new();
   for (idx, raw) in wasm_plugins.iter().enumerate() {
-    if let Some((path, manifest, bytes, envelope)) = load_verified_sidecar(cfg_dir, Some(&canon_cfg_dir), raw, None, trust_store, max_wasm_bytes) {
-      verified.push(VerifiedWasmSidecar { decl_key: stem_of(raw).or_else(|| Some(format!("cli-wasm-{idx}"))), path, manifest, bytes, envelope });
+    let stem = stem_of(raw);
+    let cli_id = format!("cli-wasm-{idx}");
+    let preloaded = stem.as_deref().and_then(|s| wasm_manifests.get(s)).or_else(|| wasm_manifests.get(&cli_id));
+    let explicit_id = preloaded.map(|m| m.name.as_str()).filter(|s| !s.trim().is_empty());
+    if let Some((path, manifest, bytes, envelope)) = load_verified_sidecar(cfg_dir, Some(&canon_cfg_dir), raw, explicit_id, preloaded, trust_store, max_wasm_bytes) {
+      verified.push(VerifiedWasmSidecar { decl_key: stem.or(Some(cli_id)), path, manifest, bytes, envelope });
     }
   }
   for item in effective_tree {
     let _ = walk_config_objects(item, &["plugins", "wasm_plugins", "wasmPlugins"], &mut |decl, es, disabled| -> Result<(), ()> {
-      if !disabled
-        && let Some(name) = es.get("name").and_then(ConfigValue::as_str).filter(|n| cordis_package_wasm::is_wasm_path(n))
-        && let Some((path, manifest, bytes, envelope)) = load_verified_sidecar(cfg_dir, Some(&canon_cfg_dir), name, decl.spec_id(), trust_store, max_wasm_bytes)
-      {
-        let decl_key = decl.spec_id().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).or_else(|| stem_of(name));
-        verified.push(VerifiedWasmSidecar { decl_key, path, manifest, bytes, envelope });
+      if !disabled && let Some(name) = es.get("name").and_then(ConfigValue::as_str).filter(|n| cordis_package_wasm::is_wasm_path(n)) {
+        let spec_id = decl.spec_id().map(str::trim).filter(|s| !s.is_empty());
+        let stem = stem_of(name);
+        let preloaded = spec_id.and_then(|id| wasm_manifests.get(id)).or_else(|| stem.as_deref().and_then(|s| wasm_manifests.get(s)));
+        if let Some((path, manifest, bytes, envelope)) = load_verified_sidecar(cfg_dir, Some(&canon_cfg_dir), name, spec_id, preloaded, trust_store, max_wasm_bytes) {
+          let decl_key = spec_id.map(str::to_owned).or(stem);
+          verified.push(VerifiedWasmSidecar { decl_key, path, manifest, bytes, envelope });
+        }
       }
       Ok(())
     });
@@ -1203,19 +1240,16 @@ pub(crate) fn build_cli_wasm_inserts(
   let trimmed_inject: Vec<&str> = wasm_inject.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
   if wasm_plugins.is_empty() {
     let mut typed = HashMap::with_capacity(manifests.len());
-    for (idx, mut m) in manifests.into_iter().enumerate() {
+    for (idx, m) in manifests.into_iter().enumerate() {
       let name = m.name.trim();
       ensure(!name.is_empty(), || format!("unnamed --wasm-manifest {:?} cannot match any cordis.yml plugin without a non-empty `name`", wasm_manifests.get(idx).map_or("<unnamed>", String::as_str)))?;
-      if m.signature.is_none() {
-        m.inject.extend(trimmed_inject.iter().map(|&s| s.to_owned()));
-      }
       typed.insert(name.to_owned(), m);
     }
     return Ok((Vec::new(), typed));
   }
   let (mut used, mut matched_indices) = (vec![false; manifests.len()], vec![None; wasm_plugins.len()]);
   for (idx, raw) in wasm_plugins.iter().enumerate() {
-    if let Some(&m_idx) = Path::new(raw).file_stem().and_then(|s| s.to_str()).and_then(|st| manifests_by_name.get(st))
+    if let Some(&m_idx) = Path::new(normalize_wasm_specifier(raw)).file_stem().and_then(|s| s.to_str()).and_then(|st| manifests_by_name.get(st))
       && !used[m_idx]
     {
       (used[m_idx], matched_indices[idx]) = (true, Some(m_idx));
@@ -1235,7 +1269,8 @@ pub(crate) fn build_cli_wasm_inserts(
   }
   let (canon_cfg_dir, mut inserts, mut typed) = (std::fs::canonicalize(cfg_dir).ok(), Vec::with_capacity(wasm_plugins.len()), HashMap::new());
   for (idx, raw) in wasm_plugins.iter().enumerate() {
-    let p = Path::new(raw);
+    let clean_raw = normalize_wasm_specifier(raw);
+    let p = Path::new(clean_raw);
     let specifier = (p.is_absolute())
       .then(|| {
         canon_cfg_dir.as_deref().and_then(|cb| cordis_fs::canonicalize_under_canon_root(cb, p, true).ok().and_then(|cp| cp.strip_prefix(cb).ok().map(|r| r.to_string_lossy().replace('\\', "/"))))
@@ -1253,26 +1288,24 @@ pub(crate) fn build_cli_wasm_inserts(
       }
     };
     if let Some(m) = matched {
-      let mut manifest = m.clone();
       if !trimmed_inject.is_empty() {
-        let is_signed = if manifest.signature.is_some() {
+        let clean_spec = normalize_wasm_specifier(&specifier);
+        let is_signed = if m.signature.is_some() {
           true
         } else if canon_cfg_dir.is_some() {
-          let wasm_path = cordis_fs::resolve_relative_path(cfg_dir, &specifier);
-          let sig_base = (!Path::new(&specifier).is_absolute()).then_some(cfg_dir);
+          let wasm_path = cordis_fs::resolve_relative_path(cfg_dir, clean_spec);
+          let sig_base = (!Path::new(clean_spec).is_absolute()).then_some(cfg_dir);
           find_confined_detached_signature(&wasm_path, sig_base)?.is_some()
         } else {
           false
         };
         if is_signed {
-          let mut base: Vec<String> = manifest.inject.iter().cloned().collect();
+          let mut base: Vec<String> = m.inject.iter().cloned().collect();
           base.sort();
           push_inject(&mut fields, base);
-        } else {
-          manifest.inject.extend(trimmed_inject.iter().map(|&s| s.to_owned()));
         }
       }
-      typed.insert(plugin_id, manifest);
+      typed.insert(plugin_id, m.clone());
     } else {
       push_inject(&mut fields, Vec::new());
     }
@@ -1287,7 +1320,9 @@ pub(crate) fn spawn_wasm_inner_fiber(inner_ctx: &cordis_core::Context, decl: &Co
   let loader = wasm.loader()?;
   let (path, manifest) = match lock(&wasm.prevalidated).remove(&(decl.spec_id().map(str::to_owned), name.to_owned())) {
     Some(pre) => pre,
-    None => prepare_wasm_decl_with_verified(decl, name, wasm.base_dir.as_deref(), Some(&loader), &wasm.preloaded_manifests, &HashMap::new()).map_err(|(c, m)| cerr(format!("{c}: {m}")))?,
+    None => {
+      prepare_wasm_decl_with_verified(decl, name, wasm.base_dir.as_deref(), Some(&loader), &wasm.preloaded_manifests, &HashMap::new(), &wasm.cli_inject).map_err(|(c, m)| cerr(format!("{c}: {m}")))?
+    }
   };
   let pre_verified =
     Mutex::new((!manifest.name.trim().is_empty()).then(|| lock(&wasm.verified_boot).get_mut(&path).and_then(|(sc, b)| b.take().map(|(bytes, env)| (sc.clone(), bytes, env)))).flatten());

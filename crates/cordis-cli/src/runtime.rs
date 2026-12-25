@@ -595,15 +595,16 @@ impl NativeRuntime {
       env_prefix: config.env.env_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned),
       cli_overrides: config.config_overrides.clone(),
       wasm_manifests,
+      wasm_inject: config.wasm_inject.clone(),
       ..Default::default()
     };
     let preloaded = Include::preload_config(&fs, &icfg).await.map_err(StartupError::boot)?;
     let (trust_store, verified_sidecars) = {
-      let (trust_keys_b, extra_keys_b, base_dir_b, cfg_dir_b, wasm_plugins_b, tree_b) =
-        (config.trust_keys.clone(), opts.extra_trust_keys.to_vec(), base_dir.clone(), cfg_dir.clone(), config.wasm_plugins.clone(), preloaded.effective_tree.clone());
+      let (trust_keys_b, extra_keys_b, base_dir_b, cfg_dir_b, wasm_plugins_b, wasm_manifests_b, tree_b) =
+        (config.trust_keys.clone(), opts.extra_trust_keys.to_vec(), base_dir.clone(), cfg_dir.clone(), config.wasm_plugins.clone(), icfg.wasm_manifests.clone(), preloaded.effective_tree.clone());
       tokio::task::spawn_blocking(move || -> Result<_, StartupError> {
         let trust_store = build_runtime_trust_store(&trust_keys_b, &extra_keys_b, Some(&base_dir_b), Some(&cfg_dir_b)).map_err(StartupError::boot)?;
-        let verified_sidecars = crate::wasm_host::collect_verified_sidecars(&wasm_plugins_b, &cfg_dir_b, &tree_b, trust_store.as_ref(), MAX_WASM_FILE_BYTES);
+        let verified_sidecars = crate::wasm_host::collect_verified_sidecars(&wasm_plugins_b, &wasm_manifests_b, &cfg_dir_b, &tree_b, trust_store.as_ref(), MAX_WASM_FILE_BYTES);
         Ok((trust_store, verified_sidecars))
       })
       .await
@@ -647,6 +648,7 @@ impl NativeRuntime {
       };
       emit_log(&sink_logger, plugin, lvl, msg.to_owned(), Vec::new());
     });
+    #[cfg(any(feature = "http", feature = "server"))]
     let allow_loopback_http = config.allow_loopback_http;
     let allow_unsigned_wasm = config.allow_unsigned_wasm;
     let kv_store = bridges.kv_store.clone();
@@ -658,8 +660,11 @@ impl NativeRuntime {
         .with_kv_store(kv_store)
         .with_variables_store(variables_store)
         .with_capability_ceiling(capabilities)
-        .with_allow_loopback_http(allow_loopback_http)
         .with_trust_policy(if allow_unsigned_wasm { WasmTrustPolicy::AllowUnsigned } else { WasmTrustPolicy::Strict });
+      #[cfg(any(feature = "http", feature = "server"))]
+      {
+        loader = loader.with_allow_loopback_http(allow_loopback_http);
+      }
       if let Some(root) = validated_wasm_fs_root {
         loader = loader.with_fs_root(root).map_err(StartupError::boot)?;
       }

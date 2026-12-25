@@ -45,6 +45,7 @@ use cordis_package_sdk::services::kv::{
 use cordis_package_sdk::services::server::{
   HttpResponseEnvelope, HttpStreamChunkResponse, HttpStreamRouteCloseResponse, HttpStreamRouteResponse, RegisterRouteRequest, RegisterRouteResponse, UnregisterRouteRequest, UnregisterRouteResponse,
 };
+#[cfg(feature = "ssr")]
 use cordis_package_sdk::services::ssr::{
   FragmentBody as SsrFragmentBody, HeadElement as SsrHeadElement, HtmlNode as SsrHtmlNode, RegisterHeadHookRequest, RegisterHeadHookResponse, RegisterSlotProviderRequest,
   RegisterSlotProviderResponse, RenderFragmentRequest, RenderFragmentResponse, RenderTemplateRequest, RenderTemplateResponse, SlotProviderSource, UnregisterHeadHookRequest,
@@ -1969,7 +1970,8 @@ crate::common::mt_test!(hmr_watch_dir_attaches_template_watcher_publishes_reload
   .await
   .unwrap_or(false);
   assert!(got_reload, "modifying a cached .cordis template must publish FullReload HMR event");
-  assert!(tpl_svc.get_by_path(&tpl_path).is_none(), "TemplateWatcher must invalidate modified template from cache");
+  assert!(tpl_svc.get_by_path(&tpl_path).is_some(), "incremental template HMR must keep modified template compiled in cache");
+  assert_eq!(tpl_svc.render(&tpl_path, &std::collections::HashMap::new()).expect("render v2").html, "<h1>v2</h1>");
 
   // Disposing WasmHmr must dispose the attached TemplateWatcher too.
   hmr.dispose();
@@ -1977,6 +1979,7 @@ crate::common::mt_test!(hmr_watch_dir_attaches_template_watcher_publishes_reload
   std::fs::write(&tpl_path, "<h1>v4</h1>").unwrap();
   let _ = tokio::time::timeout(Duration::from_millis(80), rx.recv()).await;
   assert!(tpl_svc.get_by_path(&tpl_path).is_some(), "disposed TemplateWatcher must no longer invalidate cache");
+  assert_eq!(tpl_svc.render(&tpl_path, &std::collections::HashMap::new()).expect("render v3").html, "<h1>v3</h1>");
 });
 
 #[cfg(feature = "template")]

@@ -32,6 +32,7 @@ use cordis_fs::{Fs, FsPermissionSet, FsProvider, LocalFs, MemoryFs};
 use cordis_integrity::{IntegrityLedger, MlDsa65Keypair, TrustStore, blake3_hash};
 use cordis_logger::LoggerService;
 use cordis_package_sdk::fs::{RemoveRequest as FsRemoveRequest, RenameRequest as FsRenameRequest};
+#[cfg(feature = "ssr")]
 use cordis_package_sdk::services::ssr::{
   FragmentBody as SsrFragmentBody, HeadElement as SsrHeadElement, HtmlNode as SsrHtmlNode, RegisterHeadHookRequest, RegisterSlotProviderRequest, RenderFragmentRequest, RenderFragmentResponse,
   SlotProviderSource, UnregisterSlotProviderRequest,
@@ -3053,6 +3054,7 @@ async fn template_routes_render_over_http_and_update_after_hmr_edit() {
   rt.shutdown().await;
 }
 
+#[cfg(feature = "template")]
 #[test]
 fn template_schema_validates_dir_root_routes_and_render_options() {
   let (schema, _, _) = cordis_cli::builtin_config_schema(Some("@cordisjs/template")).expect("@cordisjs/template schema");
@@ -3155,9 +3157,16 @@ async fn template_hmr_reloads_reverse_dependents_and_enforces_root_dir_eviction_
   let resp2 = http_get_raw_local(port, "/").await;
   assert!(resp2.starts_with("HTTP/1.1 200") && resp2.contains("Badge v2"), "reverse dependent must render v2: {resp2:?}");
 
-  // 2. Editing out-of-root `outside.cordis` must NOT leak into the `pages`-scoped template cache.
+  // 2. Editing out-of-root `outside.cordis` must NOT leak into the `pages`-scoped template cache
+  //    or trigger an out-of-root reload event.
   std::fs::write(&outside, "<p>Outside v2</p>").unwrap();
-  let _ = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
+  std::fs::write(&badge, "<span>Badge v3</span>").unwrap();
+  let ev = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
+  if let ReloadEvent::FullReload { reason } = &ev {
+    assert!(!reason.contains("outside.cordis"), "out-of-root edit must not trigger reload: {reason}");
+  }
+  let resp3 = http_get_raw_local(port, "/").await;
+  assert!(resp3.starts_with("HTTP/1.1 200") && resp3.contains("Badge v3"), "in-root edit after out-of-root edit must render v3: {resp3:?}");
   let tpl_svcs = rt.template_services().active_services();
   crate::common::assert_err_contains(tpl_svcs[0].render("outside.cordis", &HashMap::new()), "outside.cordis");
 
@@ -3227,6 +3236,94 @@ async fn template_hmr_overflow_rescans_and_reloads_template_cache() {
 
   let resp = http_get_raw_local(port, "/").await;
   assert!(resp.starts_with("HTTP/1.1 200") && resp.contains("Overflow v2"), "overflow rescan must reload templates: {resp:?}");
+
+  watcher.dispose();
+  hmr.dispose();
+  rt.shutdown().await;
+}
+
+#[cfg(all(feature = "hmr", feature = "template", feature = "server"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn template_hmr_single_file_o1_reload_and_compile_error_overlay() {
+  let dir = TestProject::new("template-hmr-o1-and-compile-err");
+  let pages = dir.create_dir("pages");
+  let index = pages.join("index.cordis");
+  std::fs::write(&index, "<h1>Initial v1</h1>").unwrap();
+  for i in 0..40 {
+    std::fs::write(pages.join(format!("sibling_{i:02}.cordis")), format!("<p>Sibling {i}</p>")).unwrap();
+  }
+
+  dir.write_file(
+    "cordis.yml",
+    r#"
+- id: srv
+  name: "@cordisjs/server"
+  config:
+    host: "127.0.0.1"
+    port: 0
+- id: tpl
+  name: "@cordisjs/template"
+  config:
+    dir: "pages"
+    render_options:
+      nonce_policy: "disabled"
+      emit_link_headers: false
+    routes:
+      "/": "index.cordis"
+"#,
+  );
+
+  let cfg = WorkerConfig {
+    path: dir.cfg_path().to_string_lossy().into_owned(),
+    base_url: Some(dir.path().to_string_lossy().into_owned()),
+    watch: false,
+    env: crate::common::no_env_opts(),
+    ..Default::default()
+  };
+  let rt = crate::common::try_boot_runtime_with_env(&cfg, None).await.expect("boot runtime");
+  let server = rt.ctx().get_service::<cordis_server::Server>().expect("Server registered");
+  let port = server.port();
+
+  let tpl_svc = rt.template_services().active_services().into_iter().next().expect("active template service");
+  let cache = tpl_svc.cache();
+  // Remove one sibling from cache manually: an O(1) single-file edit to `index.cordis` must NOT
+  // walk the directory or restore unrelated siblings via `collect_disk_templates`.
+  assert!(!cordis_core::lock::write(&cache).remove_path(Path::new("sibling_00.cordis")).is_empty());
+  assert!(cordis_core::lock::read(&cache).get_by_path(Path::new("sibling_00.cordis")).is_none());
+
+  let hmr = WasmHmr::new(rt.ctx().clone(), rt.wasm_loader().clone(), HmrConfig { debounce: Duration::from_millis(40), max_wait: Duration::from_millis(120), ..Default::default() });
+  hmr.bind_template_registry(rt.template_services());
+  let fs = setup_local_fs();
+  let watcher = hmr.watch_dir(&fs, url::Url::from_directory_path(dir.path()).unwrap()).unwrap();
+  wait_watcher_ready(&watcher).await;
+  let mut rx = hmr.subscribe();
+
+  // 1. Single-file valid edit reloads `index.cordis` cleanly without scanning/restoring `sibling_00.cordis`.
+  std::fs::write(&index, "<h1>Updated v2</h1>").unwrap();
+  let _ = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
+  let resp = http_get_raw_local(port, "/").await;
+  assert!(resp.starts_with("HTTP/1.1 200") && resp.contains("Updated v2"), "expected v2: {resp:?}");
+  assert!(cordis_core::lock::read(&cache).get_by_path(Path::new("sibling_00.cordis")).is_none(), "single-file template edit must be O(1) and not walk/restore unrelated templates");
+
+  // 2. Saving a syntactically invalid template emits `ReloadEvent::Failed` (Compile) and suppresses `FullReload`.
+  std::fs::write(&index, "<div>{ unclosed").unwrap();
+  let ev = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::Failed { .. } | ReloadEvent::FullReload { .. })).await;
+  match ev {
+    ReloadEvent::Failed { path, error } => {
+      assert!(path.contains("index.cordis"), "unexpected path: {path}");
+      assert_eq!(error.phase, ReloadErrorPhase::Compile);
+      assert!(!error.message.is_empty(), "compile error message must be non-empty");
+    }
+    other => panic!("expected ReloadEvent::Failed on syntax error, got: {other:?}"),
+  }
+  // Verify no stray FullReload followed in the same batch.
+  assert!(rx.try_recv().is_err(), "FullReload must be suppressed when template compile fails");
+
+  // 3. Fixing the syntax error recompiles cleanly and emits `ReloadEvent::FullReload`.
+  std::fs::write(&index, "<h1>Recovered v3</h1>").unwrap();
+  let _ = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
+  let resp3 = http_get_raw_local(port, "/").await;
+  assert!(resp3.starts_with("HTTP/1.1 200") && resp3.contains("Recovered v3"), "expected v3: {resp3:?}");
 
   watcher.dispose();
   hmr.dispose();

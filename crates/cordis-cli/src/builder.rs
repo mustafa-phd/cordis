@@ -268,6 +268,10 @@ pub struct BuildExec<'a> {
   pub output: CliOutputOptions,
 }
 pub async fn run_build(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl std::future::Future<Output = ()>) -> BuildResult<i32> {
+  #[cfg(not(feature = "json"))]
+  if opts.json {
+    return Err(bmsg("`cordis build --json` requires the `json` feature"));
+  }
   let base_process_env = resolve_base_process_env(exec.process_env, exec.cli_env);
   let mut current_env = match exec.cli_env {
     Some(e) => e.clone(),

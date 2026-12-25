@@ -32,6 +32,7 @@ pub_structs! {
     path: String, mode: Option<String>, initial: Option<Vec<ConfigValue>>, patches: Vec<PatchOptions>, watch: bool,
     env: Option<Arc<HashMap<String, String>>>, env_prefix: Option<String>, env_separator: String, cli_overrides: Vec<(String, String)>,
     wasm_manifests: HashMap<String, cordis_package_wasm::WasmPluginManifest>,
+    wasm_inject: Vec<String>,
   }
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32"), not(feature = "template")))]
@@ -368,6 +369,7 @@ impl Default for IncludeConfig {
       env_separator: DEFAULT_ENV_SEPARATOR.to_owned(),
       cli_overrides: vec![],
       wasm_manifests: HashMap::new(),
+      wasm_inject: vec![],
     }
   }
 }
@@ -488,7 +490,7 @@ impl Include {
         (Some(l), Some(d)) if l.module_root().is_none() => Some(l.with_module_root(d.clone())),
         (l, _) => l,
       };
-      let wasm = WasmSpawnerState::new(loader, base_dir, Arc::new(config.wasm_manifests)).with_verified_boot(verified_boot);
+      let wasm = WasmSpawnerState::new(loader, base_dir, Arc::new(config.wasm_manifests)).with_cli_inject(config.wasm_inject).with_verified_boot(verified_boot);
       let env = SpecRuntimeEnv { components: components.clone(), global_realms, wasm: wasm.clone() };
       (wasm, build_spec_spawner_from_env(env))
     };
@@ -1128,10 +1130,10 @@ fn actions_have_wasm(actions: &[GroupAction], components: &ComponentMap) -> bool
   actions.iter().any(|a| matches!(a, GroupAction::Create { config, .. } | GroupAction::Update { config, .. } if has_wasm(config, components, false)))
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn validate_wasm_actions_sync(
   actions: &[GroupAction], base_dir: Option<&std::path::Path>, loader: Option<&cordis_package_wasm::WasmPluginLoader>, components: &ComponentMap,
-  preloaded_manifests: &HashMap<String, cordis_package_wasm::WasmPluginManifest>, verified_manifests: &HashMap<std::path::PathBuf, cordis_package_wasm::WasmPluginManifest>,
+  preloaded_manifests: &HashMap<String, cordis_package_wasm::WasmPluginManifest>, verified_manifests: &HashMap<std::path::PathBuf, cordis_package_wasm::WasmPluginManifest>, cli_inject: &[String],
 ) -> Result<HashMap<(Option<String>, String), (std::path::PathBuf, cordis_package_wasm::WasmPluginManifest)>, HostError> {
   let mut out = HashMap::new();
   for a in actions {
@@ -1139,7 +1141,7 @@ fn validate_wasm_actions_sync(
       crate::wasm_host::walk_config_objects(config, &[], &mut |decl, _, dis| {
         let name = crate::wasm_host::decl_name(decl);
         if !dis && name != GROUP_NAME && !components.contains(name) && is_wasm_path(name) {
-          let prepared = crate::wasm_host::prepare_wasm_decl_with_verified(decl, name, base_dir, loader, preloaded_manifests, verified_manifests).map_err(|(c, m)| HostError::new(c, m))?;
+          let prepared = crate::wasm_host::prepare_wasm_decl_with_verified(decl, name, base_dir, loader, preloaded_manifests, verified_manifests, cli_inject).map_err(|(c, m)| HostError::new(c, m))?;
           out.insert((decl.spec_id().map(str::to_owned), name.to_owned()), prepared);
         }
         Ok(())
@@ -1154,9 +1156,9 @@ async fn prevalidate_wasm_actions_async(actions: Vec<GroupAction>, wasm: WasmSpa
     return Ok(());
   }
   let loader = wasm.ensure_loader_async().await.map_err(|e| HostError::new("WASM_LOADER_INIT_FAILED", e.to_string()))?;
-  let (base_dir, preloaded_manifests) = (wasm.base_dir.clone(), Arc::clone(&wasm.preloaded_manifests));
+  let (base_dir, preloaded_manifests, cli_inject) = (wasm.base_dir.clone(), Arc::clone(&wasm.preloaded_manifests), Arc::clone(&wasm.cli_inject));
   let verified_manifests: HashMap<std::path::PathBuf, cordis_package_wasm::WasmPluginManifest> = lock(&wasm.verified_boot).iter().map(|(p, (m, _))| (p.clone(), m.clone())).collect();
-  let prepared = tokio::task::spawn_blocking(move || validate_wasm_actions_sync(&actions, base_dir.as_deref(), Some(&loader), &components, &preloaded_manifests, &verified_manifests))
+  let prepared = tokio::task::spawn_blocking(move || validate_wasm_actions_sync(&actions, base_dir.as_deref(), Some(&loader), &components, &preloaded_manifests, &verified_manifests, &cli_inject))
     .await
     .map_err(|e| HostError::new("WASM_PREVALIDATE_JOIN_ERROR", e.to_string()))??;
   if !prepared.is_empty() {
