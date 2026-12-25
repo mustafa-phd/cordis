@@ -49,6 +49,7 @@ notify = "8"
 ntex = { version = "4.13.2", default-features = false }
 percent-encoding = "2"
 postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 saphyr-parser = "0.0.6"
 serde = { version = "1.0.230", default-features = false, features = ["alloc", "derive"] }
@@ -70,3 +71,4 @@ wasmtime = { version = "51.0.2", default-features = false, features = [
 wasmtime-wasi = { version = "51.0.2", default-features = false, features = ["p2"] }
 wat = "1"
 wit-bindgen = { version = "0.61.1", default-features = false, features = ["macros", "realloc"] }
+zeroize = { version = "1.9", default-features = false, features = ["alloc", "serde"] }

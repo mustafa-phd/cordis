@@ -275,11 +275,14 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
       Ok(ctrl) => HmrServerHandle::start(opts.hmr_port, ctrl).await.map_err(crate::builder::bmsg),
       Err(e) => Err(e),
     };
-    let Ok(srv) = srv_res else {
-      hmr.dispose();
-      rt.shutdown().await;
-      flush_logger_async(svc).await;
-      return Err(srv_res.err().unwrap());
+    let srv = match srv_res {
+      Ok(srv) => srv,
+      Err(e) => {
+        hmr.dispose();
+        rt.shutdown().await;
+        flush_logger_async(svc).await;
+        return Err(e);
+      }
     };
     if !output.quiet {
       println!("HMR server listening on http://{}", srv.addr());

@@ -10,7 +10,7 @@ repository.workspace = true
 [features]
 default = ["runtime"]
 json = ["dep:serde_json"]
-runtime = ["json", "serde/std", "dep:base64", "dep:bytes", "dep:futures-util", "dep:memchr", "dep:getrandom", "dep:tokio"]
+runtime = ["serde/std", "dep:base64", "dep:bytes", "dep:futures-util", "dep:memchr", "dep:getrandom", "dep:tokio"]
 
 [dependencies]
 base64 = { workspace = true, optional = true }

@@ -217,22 +217,13 @@ impl Response {
   }
   #[cfg(feature = "ssr")]
   fn apply_ssr_options_inner(d: &mut HttpResponseData, opts: &cordis_ssr::RenderOptions) {
-    if let Some(status) = opts.response.status() {
-      d.set_status(status);
-    }
-    let headers = std::cell::RefCell::new(&mut d.headers);
-    opts.response.apply_headers(|k, v| headers.borrow_mut().set_sanitized(k, v), |k, v| headers.borrow_mut().append_sanitized(k, v));
-    opts.response.seal();
-    if let Some(nonce) = opts.nonce.as_deref().filter(|n| !n.is_empty() && n.bytes().all(|b| !b.is_ascii_control() && !b.is_ascii_whitespace() && b != b'\'' && b != b';'))
-      && !d.headers.has("content-security-policy")
-    {
-      d.headers.set_sanitized("content-security-policy", &format!("script-src 'nonce-{nonce}'"));
-    }
-    for (k, v) in [("content-type", "text/html; charset=utf-8"), ("x-content-type-options", "nosniff"), ("cache-control", "no-store")] {
-      if !d.headers.has(k) {
-        d.headers.set_str(k, v);
-      }
-    }
+    let data = std::cell::RefCell::new(d);
+    opts.apply_response_headers(
+      |s| data.borrow_mut().set_status(s),
+      |k| data.borrow().headers.has(k),
+      |k, v| data.borrow_mut().headers.set_sanitized(k, v),
+      |k, v| data.borrow_mut().headers.append_sanitized(k, v),
+    );
   }
   #[cfg(feature = "ssr")]
   pub fn set_html_with_options(&self, html: impl Into<String>, opts: &cordis_ssr::RenderOptions) -> &Self {

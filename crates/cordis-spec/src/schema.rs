@@ -469,8 +469,11 @@ impl<'a> ImportCtx<'a> {
     if non_null.is_empty() {
       return Err(self.err("standalone \"null\" type is not supported"));
     }
-    if has_null && non_null.len() == 1 {
-      return Ok(SchemaType::Optional { inner: Box::new(non_null.pop().unwrap()) });
+    if has_null
+      && non_null.len() == 1
+      && let Some(inner) = non_null.pop()
+    {
+      return Ok(SchemaType::Optional { inner: Box::new(inner) });
     }
     let union = SchemaType::Union { variants: non_null };
     Ok(if has_null { SchemaType::Optional { inner: Box::new(union) } } else { union })

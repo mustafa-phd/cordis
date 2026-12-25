@@ -3363,12 +3363,21 @@ mod middleware_and_security {
       Ok(())
     });
 
+    get_sync(&server, &ctx, "/csp-disabled", |_, res| {
+      let mut o = RenderOptions::new().with_nonce_policy(cordis_ssr::NoncePolicy::Disabled);
+      o.nonce = Some("abc; default-src *".into());
+      res.set_html_with_options("<p>no-csp</p>", &o);
+      Ok(())
+    });
+
     for &(name, _) in &bad_nonces {
       for path in [format!("/csp-buf/{name}"), format!("/csp-stream/{name}")] {
         let r = send_get(&server, &path).await;
-        assert_eq!((r.status, r.header("content-security-policy"), r.header("x-injected")), (200, None, None), "path={path}");
+        assert_eq!((r.status, r.header("content-security-policy").as_deref(), r.header("x-injected")), (200, Some("script-src 'none'"), None), "path={path}");
       }
     }
+    let disabled = send_get(&server, "/csp-disabled").await;
+    assert_eq!((disabled.status, disabled.header("content-security-policy"), disabled.header("x-injected")), (200, None, None));
     let valid = send_get(&server, "/csp-valid").await;
     assert_eq!((valid.status, valid.header("content-security-policy").as_deref()), (200, Some("script-src 'nonce-validNonce_123-abc'")));
     dispose(&ctx).await;

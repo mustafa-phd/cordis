@@ -24,6 +24,8 @@ postcard = { workspace = true }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wit-bindgen = { workspace = true, optional = true }
 
+# Cannot inherit `[lints] workspace = true` because workspace sets `unsafe_code = "forbid"`,
+# while `wit_bindgen::generate!` requires `#[allow(unsafe_code)]` on `wasm32` targets.
 [lints.rust]
 unsafe_code = "deny"
 
