@@ -4645,3 +4645,444 @@ async fn segment_wildcard_trie_async_scopes_once_tracing_and_disposal() {
   }
   assert!(root.event_names().is_empty());
 }
+
+cordis_core::event_key!(DosNonMatchingEvent => "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.b", i32);
+cordis_core::event_key!(DosMatchingEvent => "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.c", i32);
+cordis_core::event_key!(OtherPing => "test/other-ping", i32);
+
+#[test]
+fn wildcard_backtracking_dos_protection_and_pattern_caps() {
+  let root = Context::new();
+  let hits = Arc::new(AtomicUsize::new(0));
+  let h = Arc::clone(&hits);
+  let d = root
+    .on_pattern(
+      "a.**.a.**.a.**.a.**.a.**.a.**.a.**.c",
+      move |_| {
+        h.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let start = std::time::Instant::now();
+  root.emit::<DosNonMatchingEvent>(&1).unwrap();
+  let elapsed = start.elapsed();
+  assert_eq!(hits.load(Ordering::Relaxed), 0);
+  assert!(elapsed < std::time::Duration::from_millis(5), "26-segment 7-wildcard non-matching emit took {elapsed:?} (expected sub-millisecond, <5ms)");
+
+  root.emit::<DosMatchingEvent>(&2).unwrap();
+  assert_eq!(hits.load(Ordering::Relaxed), 1);
+  d.dispose_sync().unwrap();
+
+  // Pattern caps: >16 multi-segment wildcards, >64 segments, >512 bytes must be rejected.
+  let too_many_multi = (0..17).map(|_| "a.**").collect::<Vec<_>>().join(".");
+  assert!(root.on_pattern(&too_many_multi, |_| Ok(()), EventOptions::default()).is_err());
+
+  let too_many_segs = (0..65).map(|_| "a").collect::<Vec<_>>().join(".");
+  assert!(root.on_pattern(&too_many_segs, |_| Ok(()), EventOptions::default()).is_err());
+
+  let too_long = format!("a.{}.*", "x".repeat(520));
+  assert!(root.on_pattern(&too_long, |_| Ok(()), EventOptions::default()).is_err());
+}
+
+#[test]
+fn traced_sync_skip_reason_parity_with_and_without_wildcards_or_once() {
+  for mode in 0..3 {
+    let root = Context::new();
+    let child = root.with_child_scope();
+    let _unrelated_wild = (mode == 1).then(|| root.on_pattern("unrelated.**", |_| Ok(()), EventOptions::default()).unwrap());
+    let _unrelated_once = (mode == 2).then(|| root.once::<Ping, _>(|_| Ok(()), EventOptions::priority(50).with_label("once")).unwrap());
+
+    let d_child = child.on::<Ping, _>(|_| Ok(()), EventOptions::priority(10).with_label("child")).unwrap();
+    let d_child_clone = d_child.clone();
+    let _d_root = root
+      .on::<Ping, _>(
+        move |_| {
+          d_child_clone.dispose_sync().unwrap();
+          Ok(())
+        },
+        EventOptions::priority(0).with_label("root-disposer"),
+      )
+      .unwrap();
+
+    let report = root.emit_traced::<Ping>(&42);
+    let child_skip = report.skipped.iter().find(|s| s.label.as_deref() == Some("child")).expect("child listener should be in skipped");
+    assert_eq!(child_skip.reason, SkipReason::OutOfScope, "mode {mode}: out-of-scope listener disposed by earlier listener must consistently report OutOfScope");
+  }
+}
+
+#[tokio::test]
+async fn listener_invocation_caps_zero_one_n_concurrent_reentrant_wildcard_and_async() {
+  struct DropFlag(Arc<AtomicUsize>);
+  impl Drop for DropFlag {
+    fn drop(&mut self) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  let root = Context::new();
+
+  // max_calls(0): never fires, drops immediately, not registered.
+  let drops0 = Arc::new(AtomicUsize::new(0));
+  let flag0 = DropFlag(Arc::clone(&drops0));
+  let fired0 = Arc::new(AtomicUsize::new(0));
+  let f0 = Arc::clone(&fired0);
+  let _d0 = root
+    .on::<Ping, _>(
+      move |_| {
+        let _ = &flag0;
+        f0.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::max_calls(0),
+    )
+    .unwrap();
+  assert_eq!(drops0.load(Ordering::SeqCst), 1);
+  assert_eq!(root.listener_count(Ping::NAME), 0);
+  root.emit::<Ping>(&1).unwrap();
+  assert_eq!(fired0.load(Ordering::Relaxed), 0);
+
+  // max_calls(1) == once: ListenerInfo::once is true, drops after 1st emit.
+  let drops1 = Arc::new(AtomicUsize::new(0));
+  let flag1 = DropFlag(Arc::clone(&drops1));
+  let fired1 = Arc::new(AtomicUsize::new(0));
+  let f1 = Arc::clone(&fired1);
+  let _d1 = root
+    .on::<Ping, _>(
+      move |_| {
+        let _ = &flag1;
+        f1.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::times(1),
+    )
+    .unwrap();
+  assert!(root.listeners(Ping::NAME)[0].once);
+  root.emit::<Ping>(&1).unwrap();
+  root.emit::<Ping>(&2).unwrap();
+  assert_eq!(fired1.load(Ordering::Relaxed), 1);
+  assert_eq!(drops1.load(Ordering::SeqCst), 1);
+  assert_eq!(root.listener_count(Ping::NAME), 0);
+
+  // times(3) on sync, wildcard, mut, async, and cascade_async.
+  let drops3 = Arc::new(AtomicUsize::new(0));
+  let flag3 = DropFlag(Arc::clone(&drops3));
+  let fired3 = Arc::new(AtomicUsize::new(0));
+  let f3 = Arc::clone(&fired3);
+  let _d3 = root
+    .on::<Ping, _>(
+      move |_| {
+        let _ = &flag3;
+        f3.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::times(3),
+    )
+    .unwrap();
+  for i in 0..5 {
+    root.emit::<Ping>(&i).unwrap();
+  }
+  assert_eq!(fired3.load(Ordering::Relaxed), 3);
+  assert_eq!(drops3.load(Ordering::SeqCst), 1);
+  assert_eq!(root.listener_count(Ping::NAME), 0);
+
+  // Wildcard times(2)
+  let wild_hits = Arc::new(AtomicUsize::new(0));
+  let wh = Arc::clone(&wild_hits);
+  let _dw = root
+    .on_pattern(
+      "test/**",
+      move |_| {
+        wh.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::times(2),
+    )
+    .unwrap();
+  for i in 0..4 {
+    root.emit::<Ping>(&i).unwrap();
+  }
+  assert_eq!(wild_hits.load(Ordering::Relaxed), 2);
+  assert_eq!(root.listener_count("test/**"), 0);
+
+  // Async times(2)
+  let async_hits = Arc::new(AtomicUsize::new(0));
+  let ah = Arc::clone(&async_hits);
+  let _da = root
+    .on_async::<AsyncEv, _, _>(
+      move |_| {
+        let ah = Arc::clone(&ah);
+        async move {
+          ah.fetch_add(1, Ordering::Relaxed);
+          Ok(())
+        }
+      },
+      EventOptions::times(2),
+    )
+    .unwrap();
+  for i in 0..4 {
+    root.emit_async::<AsyncEv>(Arc::new(i)).await.unwrap();
+  }
+  assert_eq!(async_hits.load(Ordering::Relaxed), 2);
+  assert_eq!(root.listener_count(AsyncEv::NAME), 0);
+
+  // Re-entrant self-emit with times(3)
+  let reentrant_hits = Arc::new(AtomicUsize::new(0));
+  let rh = Arc::clone(&reentrant_hits);
+  let r_clone = root.clone();
+  let _dr = root
+    .on::<Ping, _>(
+      move |v| {
+        rh.fetch_add(1, Ordering::Relaxed);
+        if *v < 10 {
+          r_clone.emit::<Ping>(&(*v + 1)).unwrap();
+        }
+        Ok(())
+      },
+      EventOptions::times(3),
+    )
+    .unwrap();
+  root.emit::<Ping>(&0).unwrap();
+  assert_eq!(reentrant_hits.load(Ordering::Relaxed), 3);
+  assert_eq!(root.listener_count(Ping::NAME), 0);
+
+  // Concurrent multi-thread times(5) across 4 threads
+  let mt_hits = Arc::new(AtomicUsize::new(0));
+  let mh = Arc::clone(&mt_hits);
+  let _dmt = root
+    .on::<Ping, _>(
+      move |_| {
+        mh.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      },
+      EventOptions::times(5),
+    )
+    .unwrap();
+  let bar = Arc::new(std::sync::Barrier::new(4));
+  let mut handles = Vec::new();
+  for _ in 0..4 {
+    let r = root.clone();
+    let b = Arc::clone(&bar);
+    handles.push(std::thread::spawn(move || {
+      b.wait();
+      for i in 0..10 {
+        r.emit::<Ping>(&i).unwrap();
+      }
+    }));
+  }
+  for h in handles {
+    h.join().unwrap();
+  }
+  assert_eq!(mt_hits.load(Ordering::SeqCst), 5);
+  assert_eq!(root.listener_count(Ping::NAME), 0);
+}
+
+#[tokio::test]
+async fn listener_abort_signal_pre_aborted_live_abort_and_cleanup() {
+  struct DropFlag(Arc<AtomicUsize>);
+  impl Drop for DropFlag {
+    fn drop(&mut self) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  let root = Context::new();
+
+  // Pre-aborted signal: never fires, drops immediately, listener_count == 0.
+  let ctrl_pre = AbortController::new();
+  ctrl_pre.abort();
+  let drops_pre = Arc::new(AtomicUsize::new(0));
+  let flag_pre = DropFlag(Arc::clone(&drops_pre));
+  let fired_pre = Arc::new(AtomicUsize::new(0));
+  let fp = Arc::clone(&fired_pre);
+  let _d_pre = root
+    .on::<Ping, _>(
+      move |_| {
+        let _ = &flag_pre;
+        fp.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::signal(ctrl_pre.signal()),
+    )
+    .unwrap();
+  assert_eq!(drops_pre.load(Ordering::SeqCst), 1);
+  assert_eq!(root.listener_count(Ping::NAME), 0);
+  root.emit::<Ping>(&1).unwrap();
+  assert_eq!(fired_pre.load(Ordering::Relaxed), 0);
+
+  // Live abort on sync + wildcard + async listeners.
+  let ctrl_live = AbortController::new();
+  let sig_live = ctrl_live.signal();
+  let drops_live = Arc::new(AtomicUsize::new(0));
+  let hits_live = Arc::new(AtomicUsize::new(0));
+  let fl1 = DropFlag(Arc::clone(&drops_live));
+  let hl1 = Arc::clone(&hits_live);
+  let _d_sync = root
+    .on::<Ping, _>(
+      move |_| {
+        let _ = &fl1;
+        hl1.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::signal(sig_live.clone()),
+    )
+    .unwrap();
+  let fl2 = DropFlag(Arc::clone(&drops_live));
+  let hl2 = Arc::clone(&hits_live);
+  let _d_wild = root
+    .on_pattern(
+      "test/**",
+      move |_| {
+        let _ = &fl2;
+        hl2.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::signal(sig_live.clone()),
+    )
+    .unwrap();
+  let fl3 = DropFlag(Arc::clone(&drops_live));
+  let hl3 = Arc::clone(&hits_live);
+  let _d_async = root
+    .on_async::<AsyncEv, _, _>(
+      move |_| {
+        let _ = &fl3;
+        let hl3 = Arc::clone(&hl3);
+        async move {
+          hl3.fetch_add(1, Ordering::Relaxed);
+          Ok(())
+        }
+      },
+      EventOptions::signal(sig_live.clone()),
+    )
+    .unwrap();
+
+  root.emit::<Ping>(&1).unwrap();
+  root.emit_async::<AsyncEv>(Arc::new(1)).await.unwrap();
+  assert_eq!(hits_live.load(Ordering::Relaxed), 4);
+  assert_eq!(drops_live.load(Ordering::SeqCst), 0);
+
+  ctrl_live.abort();
+  assert_eq!(drops_live.load(Ordering::SeqCst), 3);
+  assert_eq!(root.listener_count(Ping::NAME), 0);
+  assert_eq!(root.listener_count("test/**"), 0);
+  assert_eq!(root.listener_count(AsyncEv::NAME), 0);
+
+  root.emit::<Ping>(&2).unwrap();
+  root.emit_async::<AsyncEv>(Arc::new(2)).await.unwrap();
+  assert_eq!(hits_live.load(Ordering::Relaxed), 4);
+
+  // Manual dispose before abort cleans up AbortSignal subscription.
+  let ctrl_man = AbortController::new();
+  let sig_man = ctrl_man.signal();
+  let d_man = root.on::<Ping, _>(|_| Ok(()), EventOptions::signal(sig_man.clone())).unwrap();
+  assert_eq!(sig_man.listener_count(), 1);
+  d_man.dispose_sync().unwrap();
+  assert_eq!(sig_man.listener_count(), 0);
+
+  // times(2) exhaustion before abort cleans up AbortSignal subscription.
+  let ctrl_cap = AbortController::new();
+  let sig_cap = ctrl_cap.signal();
+  let _d_cap = root.on::<Ping, _>(|_| Ok(()), EventOptions::times(2).with_signal(sig_cap.clone())).unwrap();
+  assert_eq!(sig_cap.listener_count(), 1);
+  root.emit::<Ping>(&1).unwrap();
+  assert_eq!(sig_cap.listener_count(), 1);
+  root.emit::<Ping>(&2).unwrap();
+  assert_eq!(sig_cap.listener_count(), 0);
+}
+
+#[test]
+fn eventbus_hot_tls_drop_and_cross_thread_stale_eviction_no_retention() {
+  struct DropFlag(Arc<AtomicUsize>);
+  impl Drop for DropFlag {
+    fn drop(&mut self) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  // 1. Hot same-thread emits (>= 16 to promote TLS) + EventBus drop frees listener immediately.
+  let bus_drops = Arc::new(AtomicUsize::new(0));
+  {
+    let root = Context::new();
+    let flag = DropFlag(Arc::clone(&bus_drops));
+    let _d = root
+      .on::<Ping, _>(
+        move |_| {
+          let _ = &flag;
+          Ok(())
+        },
+        EventOptions::default(),
+      )
+      .unwrap();
+    for i in 0..64 {
+      root.emit::<Ping>(&i).unwrap();
+    }
+  }
+  assert_eq!(bus_drops.load(Ordering::SeqCst), 1);
+
+  // 2. Hot same-thread emits + re-entrant self-dispose drops listener immediately.
+  let self_drops = Arc::new(AtomicUsize::new(0));
+  {
+    let root = Context::new();
+    let slot: Arc<Mutex<Option<cordis_core::Disposable>>> = Arc::new(Mutex::new(None));
+    let slot_c = Arc::clone(&slot);
+    let flag = DropFlag(Arc::clone(&self_drops));
+    let d = root
+      .on::<Ping, _>(
+        move |v| {
+          let _ = &flag;
+          if *v == 50
+            && let Some(disp) = slot_c.lock().unwrap().take()
+          {
+            disp.dispose_sync().unwrap();
+          }
+          Ok(())
+        },
+        EventOptions::default(),
+      )
+      .unwrap();
+    *slot.lock().unwrap() = Some(d);
+    for i in 0..=50 {
+      root.emit::<Ping>(&i).unwrap();
+    }
+    assert_eq!(self_drops.load(Ordering::SeqCst), 1);
+  }
+
+  // 3. Cross-thread hot emits + dispose + emit on another topic evicts stale TLS slot before worker exit.
+  let ct_drops = Arc::new(AtomicUsize::new(0));
+  let root = Context::new();
+  let flag = DropFlag(Arc::clone(&ct_drops));
+  let d_ping = root
+    .on::<Ping, _>(
+      move |_| {
+        let _ = &flag;
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let _d_other = root.on::<OtherPing, _>(|_| Ok(()), EventOptions::default()).unwrap();
+
+  let b1 = Arc::new(std::sync::Barrier::new(2));
+  let b2 = Arc::new(std::sync::Barrier::new(2));
+  let b3 = Arc::new(std::sync::Barrier::new(2));
+  let (b1w, b2w, b3w, rw) = (Arc::clone(&b1), Arc::clone(&b2), Arc::clone(&b3), root.clone());
+  let worker = std::thread::spawn(move || {
+    for i in 0..64 {
+      rw.emit::<Ping>(&i).unwrap();
+    }
+    b1w.wait();
+    b2w.wait();
+    // Emit on a different topic; cold miss sweeps stale slots for this bus.
+    rw.emit::<OtherPing>(&1).unwrap();
+    b3w.wait();
+  });
+
+  b1.wait();
+  d_ping.dispose_sync().unwrap();
+  b2.wait();
+  b3.wait();
+  assert_eq!(ct_drops.load(Ordering::SeqCst), 1, "stale TLS slot should be evicted on worker thread before exit");
+  worker.join().unwrap();
+}

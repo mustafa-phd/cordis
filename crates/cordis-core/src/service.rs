@@ -3,7 +3,7 @@ use crate::{
   fiber::{Disposable, EffectEntry, Fiber, FiberInner, InternalDisposer},
   reflect::{Inject, RealmId, check_admission, declared_provisions, resolve_admission_hashed},
   utils::{
-    AnyArc, CachePadded, CoreError, EffectLabel, FastMap, HashedMap, RealmMap, RealmSlot, SingleOrMap, hash_seed, hash_str_const,
+    AnyArc, CachePadded, CoreError, EffectLabel, FastMap, RealmMap, RealmSlot, SingleOrMap, hash_seed, hash_str_const,
     lock::{lock, read, write},
     pack_short_name,
   },
@@ -229,28 +229,28 @@ const fn svc_tls_idx(reg_id: u64, name_hash: u64, iso_id: u64) -> usize {
 }
 
 #[derive(Clone, Default)]
-struct NamedShard(HashedMap<RealmSlot<Arc<SlotEntry>>>);
+struct NamedShard(SingleOrMap<Arc<str>, RealmSlot<Arc<SlotEntry>>>);
 impl NamedShard {
   #[inline(always)]
-  fn get(&self, name_hash: u64, name: &str, realm: RealmId) -> Option<&Arc<SlotEntry>> {
-    self.0.get_hashed(name_hash, name)?.get(realm)
+  fn get(&self, _name_hash: u64, name: &str, realm: RealmId) -> Option<&Arc<SlotEntry>> {
+    self.0.get(name)?.get(realm)
   }
   #[inline]
   fn contains(&self, name_hash: u64, name: &str, realm: RealmId) -> bool {
     self.get(name_hash, name, realm).is_some()
   }
-  fn insert(&mut self, name_hash: u64, name: Arc<str>, realm: RealmId, entry: Arc<SlotEntry>) {
-    if let Some(slot) = self.0.get_mut_hashed(name_hash, name.as_ref()) {
+  fn insert(&mut self, _name_hash: u64, name: Arc<str>, realm: RealmId, entry: Arc<SlotEntry>) {
+    if let Some(slot) = self.0.get_mut(name.as_ref()) {
       slot.insert(realm, entry);
     } else {
-      self.0.insert_hashed(name_hash, name, RealmSlot::One(realm, entry));
+      self.0.insert(name, RealmSlot::One(realm, entry));
     }
   }
-  fn remove(&mut self, name_hash: u64, name: &str, realm: RealmId) {
-    if let Some(slot) = self.0.get_mut_hashed(name_hash, name)
+  fn remove(&mut self, _name_hash: u64, name: &str, realm: RealmId) {
+    if let Some(slot) = self.0.get_mut(name)
       && slot.remove(realm).1
     {
-      self.0.remove_hashed(name_hash, name);
+      self.0.remove(name);
     }
   }
 }

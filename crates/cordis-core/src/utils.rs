@@ -651,71 +651,6 @@ impl IdPath {
 }
 
 #[derive(Clone, Default)]
-pub(super) enum HashedMap<V> {
-  #[default]
-  Empty,
-  Single(u64, Arc<str>, V),
-  Map(FastMap<Arc<str>, V>),
-}
-impl<V> HashedMap<V> {
-  #[inline(always)]
-  pub(super) fn get_hashed(&self, hash: u64, key: &str) -> Option<&V> {
-    match self {
-      Self::Single(h, k, v) => (*h == hash && k.as_ref() == key).then_some(v),
-      Self::Empty => None,
-      Self::Map(m) => Self::get_map(m, key),
-    }
-  }
-  #[inline(never)]
-  fn get_map<'a>(m: &'a FastMap<Arc<str>, V>, key: &str) -> Option<&'a V> {
-    m.get(key)
-  }
-  #[inline]
-  pub(super) fn get_mut_hashed(&mut self, hash: u64, key: &str) -> Option<&mut V> {
-    match self {
-      Self::Single(h, k, v) => (*h == hash && k.as_ref() == key).then_some(v),
-      Self::Empty => None,
-      Self::Map(m) => m.get_mut(key),
-    }
-  }
-  pub(super) fn insert_hashed(&mut self, hash: u64, key: Arc<str>, val: V) {
-    match self {
-      Self::Empty => *self = Self::Single(hash, key, val),
-      Self::Single(h, k, v) if *h == hash && k.as_ref() == key.as_ref() => *v = val,
-      Self::Single(..) => {
-        if let Self::Single(_, k0, v0) = std::mem::replace(self, Self::Empty) {
-          let mut m = FastMap::with_capacity_and_hasher(4, FastBuildHasher::default());
-          m.insert(k0, v0);
-          m.insert(key, val);
-          *self = Self::Map(m);
-        }
-      }
-      Self::Map(m) => _ = m.insert(key, val),
-    }
-  }
-  pub(super) fn remove_hashed(&mut self, hash: u64, key: &str) {
-    match self {
-      Self::Empty => {}
-      Self::Single(h, k, _) if *h == hash && k.as_ref() == key => *self = Self::Empty,
-      Self::Single(..) => {}
-      Self::Map(m) => {
-        m.remove(key);
-        if m.is_empty() {
-          *self = Self::Empty;
-        }
-      }
-    }
-  }
-  pub(super) fn for_each(&self, mut f: impl FnMut(&Arc<str>, &V)) {
-    match self {
-      Self::Empty => {}
-      Self::Single(_, k, v) => f(k, v),
-      Self::Map(m) => m.iter().for_each(|(k, v)| f(k, v)),
-    }
-  }
-}
-
-#[derive(Clone, Default)]
 pub(super) enum SingleOrMap<K, V> {
   #[default]
   Empty,
@@ -740,6 +675,17 @@ impl<K: Eq + Hash, V> SingleOrMap<K, V> {
     K: Borrow<Q>,
   {
     m.get(key)
+  }
+  #[inline]
+  pub(super) fn get_mut<Q: ?Sized + Eq + Hash>(&mut self, key: &Q) -> Option<&mut V>
+  where
+    K: Borrow<Q>,
+  {
+    match self {
+      Self::Single(k, v) => (<K as Borrow<Q>>::borrow(k) == key).then_some(v),
+      Self::Empty => None,
+      Self::Map(m) => m.get_mut(key),
+    }
   }
   pub(super) fn insert(&mut self, key: K, val: V) {
     match self {
