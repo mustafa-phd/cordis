@@ -16,6 +16,37 @@ pub struct TemplateWatchInvalidation {
 }
 pub type InvalidationListener = Arc<dyn Fn(TemplateWatchInvalidation) + Send + Sync>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TemplateWatchEviction {
+  #[default]
+  Immediate,
+  OnRemoveOnly,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TemplateWatchOptions {
+  pub root_dir: Option<PathBuf>,
+  pub eviction: TemplateWatchEviction,
+  pub debounce_ms: Option<u64>,
+}
+impl TemplateWatchOptions {
+  pub fn new() -> Self {
+    Self::default()
+  }
+  pub fn with_root_dir(mut self, root_dir: impl Into<PathBuf>) -> Self {
+    self.root_dir = Some(root_dir.into());
+    self
+  }
+  pub fn with_eviction(mut self, eviction: TemplateWatchEviction) -> Self {
+    self.eviction = eviction;
+    self
+  }
+  pub fn with_debounce_ms(mut self, debounce_ms: u64) -> Self {
+    self.debounce_ms = Some(debounce_ms);
+    self
+  }
+}
+
 pub struct TemplateWatcher {
   watcher: Arc<Watcher>,
   unsub: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -23,22 +54,32 @@ pub struct TemplateWatcher {
 }
 impl TemplateWatcher {
   pub fn watch(fs: &Fs, root: impl Into<PathInput>, cache: Arc<RwLock<TemplateCache>>, debounce_ms: Option<u64>, on_inv: Option<InvalidationListener>) -> FsResult<Self> {
-    Self::watch_with_root(fs, root, None, cache, debounce_ms, on_inv)
+    Self::watch_with_options(fs, root, cache, TemplateWatchOptions { root_dir: None, eviction: TemplateWatchEviction::Immediate, debounce_ms }, on_inv)
   }
   pub fn watch_with_root(
     fs: &Fs, watch_root: impl Into<PathInput>, root_dir: Option<PathBuf>, cache: Arc<RwLock<TemplateCache>>, debounce_ms: Option<u64>, on_inv: Option<InvalidationListener>,
   ) -> FsResult<Self> {
-    Ok(Self::attach_inner(fs.watch_with(watch_root, WatchOptions { filter: None, debounce_ms: debounce_ms.or(Some(DEFAULT_TEMPLATE_DEBOUNCE_MS)) })?, root_dir, cache, on_inv, true))
+    Self::watch_with_options(fs, watch_root, cache, TemplateWatchOptions { root_dir, eviction: TemplateWatchEviction::Immediate, debounce_ms }, on_inv)
+  }
+  pub fn watch_with_options(fs: &Fs, watch_root: impl Into<PathInput>, cache: Arc<RwLock<TemplateCache>>, options: TemplateWatchOptions, on_inv: Option<InvalidationListener>) -> FsResult<Self> {
+    let watcher = fs.watch_with(watch_root, WatchOptions { filter: None, debounce_ms: options.debounce_ms.or(Some(DEFAULT_TEMPLATE_DEBOUNCE_MS)) })?;
+    Ok(Self::attach_inner(watcher, options.root_dir, options.eviction, cache, on_inv, true))
   }
   pub fn attach(watcher: Arc<Watcher>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>) -> Self {
-    Self::attach_inner(watcher, None, cache, on_inv, false)
+    Self::attach_inner(watcher, None, TemplateWatchEviction::Immediate, cache, on_inv, false)
   }
   pub fn attach_with_root(watcher: Arc<Watcher>, root_dir: Option<PathBuf>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>) -> Self {
-    Self::attach_inner(watcher, root_dir, cache, on_inv, false)
+    Self::attach_inner(watcher, root_dir, TemplateWatchEviction::Immediate, cache, on_inv, false)
   }
-  fn attach_inner(watcher: Arc<Watcher>, root_dir: Option<PathBuf>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>, owns_watcher: bool) -> Self {
+  pub fn attach_with_options(watcher: Arc<Watcher>, cache: Arc<RwLock<TemplateCache>>, options: TemplateWatchOptions, on_inv: Option<InvalidationListener>) -> Self {
+    Self::attach_inner(watcher, options.root_dir, options.eviction, cache, on_inv, false)
+  }
+  fn attach_inner(
+    watcher: Arc<Watcher>, root_dir: Option<PathBuf>, eviction: TemplateWatchEviction, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>, owns_watcher: bool,
+  ) -> Self {
     let is_file = watcher.url().scheme() == "file";
     let root_confined = root_dir.is_some();
+    let evict_on_modify = eviction == TemplateWatchEviction::Immediate;
     let raw_root = root_dir.map(|d| normalize_path(&d)).unwrap_or_else(|| url_to_normalized_path(watcher.url().to_file_path(), watcher.url().path()));
     let canon_root: Arc<Mutex<Option<Option<PathBuf>>>> = Arc::new(Mutex::new(if is_file { None } else { Some(None) }));
     if is_file {
@@ -86,7 +127,7 @@ impl TemplateWatcher {
           let has_prefix = lock::read(&cache).has_dir_prefixes(&path_keys);
           has_prefix.then(|| lock::write(&cache).evict_dir_prefixes(&path_keys, false))
         }
-        WatchEventKind::CreateDir if !root_confined => {
+        WatchEventKind::CreateDir if evict_on_modify => {
           let has_prefix = lock::read(&cache).has_dir_prefixes(&path_keys);
           has_prefix.then(|| lock::write(&cache).evict_dir_prefixes(&path_keys, false))
         }
@@ -98,10 +139,10 @@ impl TemplateWatcher {
         }
         WatchEventKind::Remove if is_template_path(&path) => Some(lock::write(&cache).evict_paths(&path_keys)),
         WatchEventKind::Create | WatchEventKind::Modify if is_template_path(&path) => {
-          if root_confined {
-            Some(Vec::new())
-          } else {
+          if evict_on_modify {
             Some(lock::write(&cache).evict_paths(&path_keys))
+          } else {
+            Some(Vec::new())
           }
         }
         WatchEventKind::Any => {

@@ -26,17 +26,67 @@ use crate::ir::{
 
 type ScopeMap = HashMap<Arc<str>, (Arc<Path>, Arc<CompiledTemplate>)>;
 pub(crate) type ScopedByPath = HashMap<Arc<Path>, ScopeMap>;
+pub(crate) type FlatPaths = HashMap<Arc<str>, (Blake3Hash, Arc<Path>)>;
+pub(crate) type HashPathTable = HashMap<Blake3Hash, Option<Arc<Path>>>;
+type HashPathDelta = HashMap<Blake3Hash, Option<Option<Arc<Path>>>>;
+
+const HASH_PATH_DELTA_LIMIT: usize = 64;
+
+#[derive(Clone, Default)]
+pub(crate) struct HashPathMap {
+  base: Arc<HashPathTable>,
+  delta: Option<Arc<HashPathDelta>>,
+}
+impl HashPathMap {
+  pub(crate) fn from_map(map: HashPathTable) -> Self {
+    Self { base: Arc::new(map), delta: None }
+  }
+  #[inline]
+  pub(crate) fn get_path(&self, hash: &Blake3Hash) -> Option<&Path> {
+    if let Some(delta) = &self.delta
+      && let Some(entry) = delta.get(hash)
+    {
+      return entry.as_ref().and_then(Option::as_deref);
+    }
+    self.base.get(hash).and_then(Option::as_deref)
+  }
+  pub(crate) fn with_patched(&self, updates: impl IntoIterator<Item = (Blake3Hash, Option<Option<Arc<Path>>>)>) -> Self {
+    let mut delta = self.delta.as_deref().cloned().unwrap_or_default();
+    for (hash, val) in updates {
+      if val.is_none() && !self.base.contains_key(&hash) {
+        delta.remove(&hash);
+      } else {
+        delta.insert(hash, val);
+      }
+    }
+    if delta.len() > HASH_PATH_DELTA_LIMIT {
+      let mut base = (*self.base).clone();
+      for (hash, val) in delta {
+        match val {
+          Some(path) => {
+            base.insert(hash, path);
+          }
+          None => {
+            base.remove(&hash);
+          }
+        }
+      }
+      return Self { base: Arc::new(base), delta: None };
+    }
+    Self { base: Arc::clone(&self.base), delta: (!delta.is_empty()).then(|| Arc::new(delta)) }
+  }
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct ScopedComponents {
   pub(crate) root: Option<Arc<Path>>,
-  pub(crate) by_path: ScopedByPath,
-  pub(crate) hash_to_path: HashMap<Blake3Hash, Option<Arc<Path>>>,
-  pub(crate) flat_paths: HashMap<Arc<str>, (Blake3Hash, Arc<Path>)>,
+  pub(crate) by_path: Arc<ScopedByPath>,
+  pub(crate) hash_to_path: HashPathMap,
+  pub(crate) flat_paths: Arc<FlatPaths>,
 }
 impl ScopedComponents {
   fn resolve_fallback_path(&self, name: &str, hash: &Blake3Hash) -> Option<&Path> {
-    self.flat_paths.get(name).filter(|(h, _)| h == hash).map(|(_, p)| p.as_ref()).or_else(|| self.hash_to_path.get(hash).and_then(Option::as_deref))
+    self.flat_paths.get(name).filter(|(h, _)| h == hash).map(|(_, p)| p.as_ref()).or_else(|| self.hash_to_path.get_path(hash))
   }
 }
 
@@ -1248,7 +1298,7 @@ pub(crate) fn map_ssr_err_with_slot(e: SsrError, slot_errors: Option<&SlotErrorS
 fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: EvalCtx<'_>, allow_async: bool) -> Result<SegBuf, TemplateError> {
   let cap = tpl.estimated_size.min(ctx.limits.max_allocations);
   let (mut seg_buf, mut budget) = (SegBuf::with_capacity(cap), VmBudget::new(ctx.limits).with_cancel_flag(ctx.cancel.map(Arc::clone)));
-  let root_path = ctx.scoped_components.and_then(|sc| sc.root.as_deref().or_else(|| sc.hash_to_path.get(&tpl.hash).and_then(Option::as_deref)));
+  let root_path = ctx.scoped_components.and_then(|sc| sc.root.as_deref().or_else(|| sc.hash_to_path.get_path(&tpl.hash)));
   let mut out = OutputBuf { out: &mut seg_buf, main_ref: None };
   Eval { budget: &mut budget, ctx, root_path, depth: 0, op_depth: 0, allow_async, raw_attr_mode: false, scratch: SegBuf::new() }.eval_tpl(tpl, root_path, Props::Root(props), None, &mut out)?;
   Ok(seg_buf)

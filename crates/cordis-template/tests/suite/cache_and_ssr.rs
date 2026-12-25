@@ -1722,11 +1722,11 @@ fn hmr_delete_preserves_dependents_and_watcher_root_confinement() {
   svc.register_template("comp/badge.cordis", "<b>v2</b>").unwrap();
   assert_eq!(svc.render("pages/index.cordis", &HashMap::new()).unwrap().html, "<div><b>v2</b></div>");
 
-  // 2. Root-confined TemplateWatcher: strips root_dir, ignores out-of-root events, does not pre-evict on Modify/Create, evicts on Remove
+  // 2. Standalone root-scoped TemplateWatcher (attach_with_root): strips root_dir, ignores out-of-root events, and evicts on Modify, Create, and Remove
   let cache = Arc::new(RwLock::new(TemplateCache::new()));
   {
     let mut c = cache.write().unwrap();
-    c.compile_and_insert("comp/header.cordis", "<header>h</header>").unwrap();
+    c.compile_and_insert("comp/header.cordis", "<header>h1</header>").unwrap();
     c.compile_and_insert("pages/home.cordis", "---\nimport Header from '../comp/header.cordis';\n---\n<Header />").unwrap();
   }
   let fs_watcher = Arc::new(Watcher::new(url::Url::parse("mem:///workspace").unwrap(), WatchOptions::default()));
@@ -1737,17 +1737,102 @@ fn hmr_delete_preserves_dependents_and_watcher_root_confinement() {
 
   // Event outside root_dir (/workspace/site-b/...) is completely ignored
   fs_watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///workspace/site-b/comp/header.cordis").unwrap(), kind: WatchEventKind::Remove });
+  fs_watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///workspace/site-b/comp/header.cordis").unwrap(), kind: WatchEventKind::Modify });
   assert!(events.lock().unwrap().is_empty(), "events outside root_dir must be ignored");
   assert!(cache.read().unwrap().get_by_path("comp/header.cordis").is_some());
 
-  // Modify / Create inside root_dir does NOT pre-evict live artifacts
+  // Modify inside root_dir evicts comp/header.cordis in standalone immediate mode
   fs_watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///workspace/site-a/comp/header.cordis").unwrap(), kind: WatchEventKind::Modify });
+  assert_eq!(events.lock().unwrap().len(), 1);
+  assert!(cache.read().unwrap().get_by_path("comp/header.cordis").is_none(), "Modify in root-scoped standalone watcher must evict cached template");
+  assert!(cache.read().unwrap().get_by_path("pages/home.cordis").is_some(), "dependent page must remain compiled");
+
+  // Re-insert and verify Create inside root_dir also evicts in standalone immediate mode
+  cache.write().unwrap().compile_and_insert("comp/header.cordis", "<header>h2</header>").unwrap();
   fs_watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///workspace/site-a/comp/header.cordis").unwrap(), kind: WatchEventKind::Create });
   assert_eq!(events.lock().unwrap().len(), 2);
-  assert!(cache.read().unwrap().get_by_path("comp/header.cordis").is_some(), "Modify/Create in root-confined HMR mode must not pre-evict live artifact");
+  assert!(cache.read().unwrap().get_by_path("comp/header.cordis").is_none(), "Create in root-scoped standalone watcher must evict cached template");
 
-  // Remove inside root_dir strips root_dir -> evicts comp/header.cordis while keeping pages/home.cordis compiled
+  // Re-insert and verify Remove inside root_dir strips root_dir -> evicts comp/header.cordis while keeping pages/home.cordis compiled
+  cache.write().unwrap().compile_and_insert("comp/header.cordis", "<header>h3</header>").unwrap();
   fs_watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///workspace/site-a/comp/header.cordis").unwrap(), kind: WatchEventKind::Remove });
   assert!(cache.read().unwrap().get_by_path("comp/header.cordis").is_none());
   assert!(cache.read().unwrap().get_by_path("pages/home.cordis").is_some());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn watcher_decoupled_root_confinement_and_on_remove_only_eviction() {
+  use cordis_fs::{WatchEvent, WatchEventKind, WatchOptions, Watcher};
+  use cordis_template::{TemplateWatchEviction, TemplateWatchOptions, TemplateWatcher};
+
+  // 1. Rooted + OnRemoveOnly: ignores outside files, does NOT pre-evict on Modify/Create/CreateDir (avoids 404s during debounce), evicts on Remove/RemoveDir
+  let cache = Arc::new(RwLock::new(TemplateCache::new()));
+  {
+    let mut c = cache.write().unwrap();
+    c.compile_and_insert("comp/nav.cordis", "<nav>v1</nav>").unwrap();
+    c.compile_and_insert("pages/index.cordis", "---\nimport Nav from '../comp/nav.cordis';\n---\n<Nav />").unwrap();
+  }
+  let fs_watcher = Arc::new(Watcher::new(url::Url::parse("mem:///workspace").unwrap(), WatchOptions::default()));
+  let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+  let ev_cl = Arc::clone(&events);
+  let opts = TemplateWatchOptions::new().with_root_dir("/workspace/site-a").with_eviction(TemplateWatchEviction::OnRemoveOnly);
+  let _rooted_deferred = TemplateWatcher::attach_with_options(Arc::clone(&fs_watcher), Arc::clone(&cache), opts, Some(Arc::new(move |inv| ev_cl.lock().unwrap().push(inv))));
+
+  // Outside root_dir is ignored
+  fs_watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///workspace/site-b/comp/nav.cordis").unwrap(), kind: WatchEventKind::Modify });
+  fs_watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///workspace/site-b/comp/nav.cordis").unwrap(), kind: WatchEventKind::Remove });
+  assert!(events.lock().unwrap().is_empty());
+  assert!(cache.read().unwrap().get_by_path("comp/nav.cordis").is_some());
+
+  // Inside root_dir: Modify, Create, CreateDir notify listener without pre-evicting live artifacts
+  fs_watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///workspace/site-a/comp/nav.cordis").unwrap(), kind: WatchEventKind::Modify });
+  fs_watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///workspace/site-a/comp/nav.cordis").unwrap(), kind: WatchEventKind::Create });
+  fs_watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///workspace/site-a/comp").unwrap(), kind: WatchEventKind::CreateDir });
+  assert_eq!(events.lock().unwrap().len(), 2);
+  assert!(events.lock().unwrap().iter().all(|inv: &cordis_template::TemplateWatchInvalidation| inv.invalidated.is_empty()));
+  assert!(cache.read().unwrap().get_by_path("comp/nav.cordis").is_some(), "OnRemoveOnly must not pre-evict on Modify/Create/CreateDir");
+
+  // Remove inside root_dir evicts comp/nav.cordis while keeping pages/index.cordis compiled
+  fs_watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///workspace/site-a/comp/nav.cordis").unwrap(), kind: WatchEventKind::Remove });
+  assert!(cache.read().unwrap().get_by_path("comp/nav.cordis").is_none());
+  assert!(cache.read().unwrap().get_by_path("pages/index.cordis").is_some());
+
+  // 2. Unrooted + OnRemoveOnly: prevents premature 404s during debounce even without root_dir confinement
+  let cache2 = Arc::new(RwLock::new(TemplateCache::new()));
+  cache2.write().unwrap().compile_and_insert("/workspace/app/page.cordis", "<p>live</p>").unwrap();
+  let fs_watcher2 = Arc::new(Watcher::new(url::Url::parse("mem:///workspace/app").unwrap(), WatchOptions::default()));
+  let events2 = Arc::new(std::sync::Mutex::new(Vec::new()));
+  let ev_cl2 = Arc::clone(&events2);
+  let _unrooted_deferred = TemplateWatcher::attach_with_options(
+    Arc::clone(&fs_watcher2),
+    Arc::clone(&cache2),
+    TemplateWatchOptions::new().with_eviction(TemplateWatchEviction::OnRemoveOnly),
+    Some(Arc::new(move |inv| ev_cl2.lock().unwrap().push(inv))),
+  );
+  fs_watcher2.emit_event(WatchEvent { url: url::Url::parse("mem:///workspace/app/page.cordis").unwrap(), kind: WatchEventKind::Modify });
+  assert_eq!(events2.lock().unwrap().len(), 1);
+  assert!(cache2.read().unwrap().get_by_path("/workspace/app/page.cordis").is_some(), "unrooted OnRemoveOnly must keep live artifact during debounce");
+  fs_watcher2.emit_event(WatchEvent { url: url::Url::parse("mem:///workspace/app/page.cordis").unwrap(), kind: WatchEventKind::Remove });
+  assert!(cache2.read().unwrap().get_by_path("/workspace/app/page.cordis").is_none());
+}
+
+#[test]
+fn scoped_components_delta_patch_compaction_across_many_reloads() {
+  let svc = TemplateService::new();
+  svc.register_template("comp/item.cordis", "<span>v0</span>").unwrap();
+  for i in 0..80 {
+    svc.register_template(format!("pages/p{i}.cordis"), &format!("<p>p{i}-v0</p>")).unwrap();
+  }
+  let rc_before = svc.render_context().unwrap();
+  // Trigger >64 patched reloads to exercise both delta overlay and compaction threshold
+  for i in 0..80 {
+    svc.register_template(format!("pages/p{i}.cordis"), &format!("<p>p{i}-v1</p>")).unwrap();
+    assert_eq!(svc.render(format!("pages/p{i}.cordis"), &HashMap::new()).unwrap().html, format!("<p>p{i}-v1</p>"));
+  }
+  let rc_after = svc.render_context().unwrap();
+  // Previously captured RenderContext remains valid and unaffected by subsequent delta patches
+  let tpl0 = svc.get_by_path("pages/p0.cordis").unwrap();
+  assert_eq!(cordis_template::render_to_string(&tpl0, &HashMap::new(), &rc_before).unwrap(), "<p>p0-v1</p>");
+  assert_eq!(cordis_template::render_to_string(&tpl0, &HashMap::new(), &rc_after).unwrap(), "<p>p0-v1</p>");
 }
