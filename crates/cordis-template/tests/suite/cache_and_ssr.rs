@@ -30,7 +30,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::{MemWatcherHarness, TempDirGuard, attach_ready_watcher, wait_until_notified};
+use crate::{MemWatcherHarness, TempDir, attach_ready_watcher, wait_until_notified};
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 use crate::{
   assert_html_security_headers, assert_single_permit_route_contention, drain_finalized_body, extract_csp_nonce, inject_bytes, inject_stream, install_custom_csp_middleware, observe_server_errors,
@@ -54,7 +54,7 @@ fn cache_bounds_clock_eviction_dedup_normalization_and_ledger() {
   assert_eq!(b.status, CacheStatus::Deduplicated);
   assert_eq!(cache.artifact_count(), 1);
   assert_eq!(cache.compile_count(), 1);
-  assert!(cache.compile_and_insert("bad.cordis", "{unclosed").is_err());
+  assert!(matches!(cache.compile_and_insert("bad.cordis", "{unclosed"), Err(TemplateError::Parse { .. })));
   assert!(cache.get_by_path("bad.cordis").is_none());
 
   // CLOCK second-chance protects hot entries under cold churn and all-hot sweeps
@@ -344,8 +344,8 @@ async fn watcher_paths_prefix_index_virtual_urls_symlinks_and_real_fs() {
     assert!(c.get_by_path("/other/keep.cordis").is_some());
   }
 
-  // Real filesystem watcher with TempDirGuard + readiness signal (zero wall-clock sleeps)
-  let dir = TempDirGuard::new("cordis-tpl-watch");
+  // Real filesystem watcher with shared TempDir + readiness signal (zero wall-clock sleeps)
+  let dir = TempDir::new("tpl-watch");
   let file = dir.path().join("page.cordis");
   std::fs::write(&file, "<p>v1</p>").unwrap();
   let fs_cache = Arc::new(RwLock::new(TemplateCache::new()));
@@ -380,7 +380,7 @@ async fn watcher_paths_prefix_index_virtual_urls_symlinks_and_real_fs() {
     use cordis_fs::{WatchEvent, WatchOptions, Watcher};
     use cordis_template::TemplateWatcher;
 
-    let sym_dir = TempDirGuard::new("cordis-tpl-symlink");
+    let sym_dir = TempDir::new("tpl-symlink");
     let real_root = sym_dir.path().join("real");
     let real_sub = real_root.join("sub");
     let other_root = sym_dir.path().join("other");
@@ -459,7 +459,7 @@ async fn watcher_paths_prefix_index_virtual_urls_symlinks_and_real_fs() {
 async fn server_routes_buffered_streaming_redaction_csp_scoping_semaphore_and_tcp() {
   // Missing Server / TemplateService errors
   let empty_ctx = cordis_core::Context::new();
-  assert!(mount_template_route(&empty_ctx, "/x", "a.cordis", |_| HashMap::new()).is_err());
+  assert!(matches!(mount_template_route(&empty_ctx, "/x", "a.cordis", |_| HashMap::new()), Err(TemplateError::Render(_))));
 
   // Buffered & streaming routes, nested components, CSP nonce rotation, custom CSP preservation, error redaction, 404 before stream
   let (ctx, server, svc) = start_server_with_templates(None).await;
@@ -514,7 +514,7 @@ async fn server_routes_buffered_streaming_redaction_csp_scoping_semaphore_and_tc
 
   // Scoped server routes enforce monotonic nested namespace bounds at mount and render
   let scoped_ctx = ctx.extend().intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some("app".into()) });
-  assert!(mount_template_route(&scoped_ctx, "/bad-mount", "../other/priv.cordis", |_| HashMap::new()).is_err());
+  assert!(matches!(mount_template_route(&scoped_ctx, "/bad-mount", "../other/priv.cordis", |_| HashMap::new()), Err(TemplateError::Cache(_))));
   mount_template_route(&scoped_ctx, "/scoped-ok", "page.cordis", |_| props([("who", "ns".into())])).unwrap();
   let (st_sc, _, b_sc) = inject_bytes(&server, "/scoped-ok").await;
   assert_eq!((st_sc, b_sc.as_str()), (200, "<div><b>ns</b></div>"));
@@ -897,10 +897,12 @@ async fn sharded_resolved_cache_invalidation_bounded_eviction_and_all_hot_clock_
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn mounted_routes_honor_configured_render_timeout() {
-  // 1. Custom short render_timeout (25ms) cancels well before the 5s fallback on both buffered & stream routes
-  let short_cfg = TemplateConfig { render_options: RenderOptions::default().with_render_timeout(Some(Duration::from_millis(25))), ..Default::default() };
+  // 1. Custom short render_timeout (25ms) cancels deterministically on Tokio's paused virtual clock
+  //    well before the 5s fallback on both buffered & stream routes, with zero wall-clock assumptions.
+  let custom_timeout = Duration::from_millis(25);
+  let short_cfg = TemplateConfig { render_options: RenderOptions::default().with_render_timeout(Some(custom_timeout)), ..Default::default() };
   let (sctx, sserver, ssvc) = start_server_with_templates(Some(short_cfg)).await;
-  assert_eq!(ssvc.render_timeout(), Some(Duration::from_millis(25)));
+  assert_eq!(ssvc.render_timeout(), Some(custom_timeout));
   let serrors = observe_server_errors(&sctx);
   let (short_tx, short_rx) = std::sync::mpsc::channel::<()>();
   let short_rx = Arc::new(Mutex::new(short_rx));
@@ -912,13 +914,27 @@ async fn mounted_routes_honor_configured_render_timeout() {
   mount_template_route(&sctx, "/slow-buf", "slow.cordis", |_| HashMap::new()).unwrap();
   mount_template_stream_route(&sctx, "/slow-stream", "slow.cordis", |_| HashMap::new()).unwrap();
 
+  tokio::time::pause();
   for path in ["/slow-buf", "/slow-stream"] {
-    let start = std::time::Instant::now();
-    let (st, _, _) = inject_bytes(&sserver, path).await;
-    let elapsed = start.elapsed();
+    let mut fut = Box::pin(inject_bytes(&sserver, path));
+    tokio::select! {
+      biased;
+      _ = &mut fut => panic!("expected {path} to wait for custom render_timeout"),
+      _ = tokio::task::yield_now() => {}
+    }
+    // Just before custom_timeout (24ms < 25ms): must still be pending.
+    tokio::time::advance(Duration::from_millis(24)).await;
+    tokio::select! {
+      biased;
+      _ = &mut fut => panic!("expected {path} to remain pending before custom render_timeout"),
+      _ = tokio::task::yield_now() => {}
+    }
+    // Crossing custom_timeout (26ms < 5s default fallback): must cancel deterministically with 500.
+    tokio::time::advance(Duration::from_millis(2)).await;
+    let (st, _, _) = fut.await;
     assert_eq!(st, 500, "expected 500 timeout for {path}");
-    assert!(elapsed < Duration::from_secs(1), "expected custom 25ms timeout for {path}, elapsed={elapsed:?}");
   }
+  tokio::time::resume();
   assert!(serrors.lock().unwrap().iter().filter(|e| e.contains(cordis_template::VmErrorKind::Cancelled.redacted_label())).count() >= 2);
   drop(short_tx);
   sctx.fiber().dispose().await.unwrap();
@@ -1035,7 +1051,7 @@ async fn max_concurrent_renders_zero_clamps_to_single_permit_contention() {
   assert_single_permit_route_contention(cfg, "/hold-zero", "hold_zero", "ok").await;
 }
 
-fn with_concurrent_scoped_readers(svc: &cordis_core::Scoped<TemplateService>, scoped: &cordis_core::Scoped<TemplateService>, path: &str, rel: &str, writer: impl FnOnce()) {
+fn with_concurrent_scoped_readers(svc: &cordis_core::Scoped<TemplateService>, scoped: &cordis_core::Scoped<TemplateService>, path: &str, rel: &str, allow_not_found: bool, writer: impl FnOnce()) {
   let start = Arc::new(std::sync::Barrier::new(5));
   let stop = Arc::new(AtomicBool::new(false));
   let mut readers = Vec::new();
@@ -1045,10 +1061,11 @@ fn with_concurrent_scoped_readers(svc: &cordis_core::Scoped<TemplateService>, sc
       let empty = HashMap::new();
       b.wait();
       while !st.load(Ordering::Acquire) {
-        if tid % 2 == 0 {
-          let _ = s.render(&p, &empty);
-        } else {
-          let _ = call_path(&sc, &r_path);
+        let res = if tid % 2 == 0 { s.render(&p, &empty) } else { call_path(&sc, &r_path) };
+        match res {
+          Ok(resp) => assert!(!resp.html.is_empty(), "concurrent reader observed empty html for `{p}`"),
+          Err(TemplateError::Cache(_)) if allow_not_found => {}
+          Err(other) => panic!("unexpected concurrent reader error for `{p}` (allow_not_found={allow_not_found}): {other:?}"),
         }
       }
     }));
@@ -1071,7 +1088,7 @@ async fn resolved_cache_insert_if_version_discards_stale_entries_on_reload_and_i
 
   let cache_arc = svc.cache();
   for wave in 1..=20 {
-    with_concurrent_scoped_readers(&svc, &scoped, "tenant/page.cordis", "page.cordis", || {
+    with_concurrent_scoped_readers(&svc, &scoped, "tenant/page.cordis", "page.cordis", false, || {
       for step in 0..10 {
         let tag = format!("w{wave}-s{step}");
         let mut g = cache_arc.write().unwrap();
@@ -1091,7 +1108,7 @@ async fn resolved_cache_insert_if_version_discards_stale_entries_on_reload_and_i
     let path = format!("tenant/ephemeral_{round}.cordis");
     let rel = format!("ephemeral_{round}.cordis");
     svc.register_template(&path, &format!("<p>r{round}</p>")).unwrap();
-    with_concurrent_scoped_readers(&svc, &scoped, &path, &rel, || {
+    with_concurrent_scoped_readers(&svc, &scoped, &path, &rel, true, || {
       std::thread::yield_now();
       cache_arc.write().unwrap().remove_path(&path);
     });
@@ -1262,7 +1279,7 @@ async fn transitive_inline_safety_routes_loops_large_and_fanout_through_render_m
   assert!(svc.render("slow_loop.cordis", &props([("outer", TemplateValue::List(vec![])), ("inner", TemplateValue::List(vec![]))])).is_ok());
   assert!(svc.render("big_root.cordis", &HashMap::new()).is_ok());
   assert!(svc.render("fan_root.cordis", &HashMap::new()).is_ok());
-  assert!(svc.render("cyc_a.cordis", &HashMap::new()).is_err());
+  assert!(matches!(svc.render("cyc_a.cordis", &HashMap::new()), Err(TemplateError::Render(ref msg)) if msg.contains("maximum component nesting depth")));
 
   mount_template_route(&ctx, "/small", "small_root.cordis", |_| props([("msg", "ok".into())])).unwrap();
   mount_template_route(&ctx, "/loop", "loop_root.cordis", move |_| loop_props.clone()).unwrap();
@@ -1378,7 +1395,7 @@ async fn bounded_waiting_maps_and_watcher_retargeting_and_gated_dir_events() {
     use cordis_fs::{WatchEvent, WatchOptions, Watcher};
     use cordis_template::TemplateWatcher;
 
-    let tmp = TempDirGuard::new("cordis-tpl-retarget");
+    let tmp = TempDir::new("tpl-retarget");
     let target_a = tmp.path().join("target_a");
     let target_b = tmp.path().join("target_b");
     std::fs::create_dir_all(&target_a).unwrap();

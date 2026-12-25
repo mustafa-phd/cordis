@@ -75,7 +75,7 @@ fn core_escaping_control_flow_frontmatter_hosts_components_and_postcard() {
   assert_eq!(CompiledTemplate::from_postcard(&bytes).unwrap(), compiled);
   let val = TemplateValue::Map(map([("n", TemplateValue::Int(42)), ("xs", TemplateValue::List(vec![TemplateValue::Bool(true), TemplateValue::Null]))]));
   assert_eq!(TemplateValue::from_postcard(&val.to_postcard().unwrap()).unwrap(), val);
-  assert!(CompiledTemplate::from_postcard(&vec![0u8; 2_000_000]).is_err());
+  assert!(matches!(CompiledTemplate::from_postcard(&vec![0u8; 2_000_000]), Err(TemplateError::Codec(_))));
 }
 
 #[tokio::test]
@@ -377,11 +377,11 @@ fn budgets_fuel_depth_loops_alloc_comparisons_and_linear_scanning() {
 
   // Oversized source rejected before scanning
   let huge = "a".repeat(DEFAULT_MAX_SOURCE_BYTES + 1);
-  assert!(TemplateCompiler::new().compile(&huge).is_err());
+  assert!(matches!(TemplateCompiler::new().compile(&huge), Err(TemplateError::Parse { .. })));
 
   // Linear-time scanning on adversarial inputs (unclosed braces, unterminated decls, repeated close tags, large static HTML + UTF-8)
   let unclosed_braces = format!("<div title=\"{}\"></div>", "{a".repeat(4000));
-  assert!(TemplateCompiler::new().compile(&unclosed_braces).is_err());
+  assert!(matches!(TemplateCompiler::new().compile(&unclosed_braces), Err(TemplateError::Parse { .. })));
   let unterminated_decls = format!("{}<p>ok</p>", "<!x".repeat(4000));
   assert!(render_empty(&unterminated_decls).ends_with("<p>ok</p>"));
   let repeated_close = format!("<div>{}</div>", "</span".repeat(4000));
@@ -549,7 +549,7 @@ fn html5_punctuation_tag_names_and_linear_component_scanning() {
 
   // Dynamic tag-name interpolation must still be rejected on punctuation-bearing tag names
   for bad in ["<a.b{x}>ok</a.b>", "<my!{x}>ok</my!>", "<A:B{x}>ok</A:B>"] {
-    assert!(TemplateCompiler::new().compile(bad).is_err(), "dynamic tag name must be rejected: {bad}");
+    assert!(matches!(TemplateCompiler::new().compile(bad), Err(TemplateError::Parse { .. })), "dynamic tag name must be rejected: {bad}");
   }
 
   // Linear-time component tag scanning with trailing `{` and deterministic unquoted/self-closing parsing

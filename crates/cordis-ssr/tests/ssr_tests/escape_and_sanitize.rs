@@ -1239,7 +1239,8 @@ fn background_imagesrcset_csp_nonce_and_linear_escape_regressions() {
   // Invalid CSP nonces (empty, control, whitespace, quotes, semicolons) must be rejected by try_for_request_with
   let base = RenderOptions::new().with_nonce_policy(NoncePolicy::PerRequest);
   for bad in ["", "a b", "a\tb", "a\r\nb", "abc'def", "abc;script-src 'unsafe-inline'", "abc\x7f"] {
-    assert!(base.try_for_request_with(|| Ok(bad.to_owned())).is_err(), "invalid nonce must fail: {bad:?}");
+    let err = base.try_for_request_with(|| Ok(bad.to_owned())).expect_err(&format!("invalid nonce must fail: {bad:?}"));
+    assert!(matches!(err, SsrError::Deferred(ref msg) if msg.contains("nonce")), "expected SsrError::Deferred nonce error for {bad:?}, got {err:?}");
   }
   let ok_opts = base.try_for_request_with(|| Ok("validNonce_123-abc".to_owned())).expect("valid nonce");
   assert_eq!(ok_opts.nonce.as_deref(), Some("validNonce_123-abc"));
@@ -1691,53 +1692,60 @@ fn swar_adjacent_borrow_pairs_chunk_boundaries_long_inputs_and_utf8() {
 
 #[test]
 fn swar_le_word_decoding_avoids_big_endian_cross_byte_borrow() {
-  const LO: u64 = 0x0101_0101_0101_0101;
-  const HI: u64 = 0x8080_8080_8080_8080;
-  const MASK_7F: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+  // Exercise real cordis_ssr production SWAR escaping on counterexample 8-byte chunks where byte i is
+  // (target + 1) and byte i+1 is target — inputs that trigger cross-byte borrows under naive BE/Mycroft
+  // decoding — across all 8-byte alignment offsets (0..=8) and with multi-word prefixes/suffixes.
+  for pad in 0..=8 {
+    let pre = "a".repeat(pad);
+    let suf = "b".repeat(8 - pad);
 
-  fn mycroft_has_zero(x: u64) -> u64 {
-    x.wrapping_sub(LO) & !x & HI
-  }
-  fn carry_free_has_zero(x: u64) -> u64 {
-    !(((x & MASK_7F) + MASK_7F) | x | MASK_7F)
-  }
-  fn text_mask(w: u64, has_zero: fn(u64) -> u64) -> u64 {
-    let amp = w ^ 0x2626_2626_2626_2626;
-    let lt_gt = (w & 0xFDFD_FDFD_FDFD_FDFD) ^ 0x3C3C_3C3C_3C3C_3C3C;
-    has_zero(amp) | has_zero(lt_gt)
-  }
-  fn attr_mask(w: u64, has_zero: fn(u64) -> u64) -> u64 {
-    let amp_apos = (w & 0xFEFE_FEFE_FEFE_FEFE) ^ 0x2626_2626_2626_2626;
-    let lt_gt = (w & 0xFDFD_FDFD_FDFD_FDFD) ^ 0x3C3C_3C3C_3C3C_3C3C;
-    let quot = w ^ 0x2222_2222_2222_2222;
-    has_zero(amp_apos) | has_zero(lt_gt) | has_zero(quot)
-  }
-  fn script_json_mask(w: u64, has_zero: fn(u64) -> u64) -> u64 {
-    let e2 = w ^ 0xE2E2_E2E2_E2E2_E2E2;
-    text_mask(w, has_zero) | has_zero(e2)
-  }
+    // 1. HTML text SWAR: '&' (0x26) preceded by '\'' (0x27), '<' (0x3C) preceded by '=' (0x3D), '>' (0x3E) preceded by '?' (0x3F).
+    for (chunk, expected) in [
+      ("'&      ", "'&amp;      "),
+      ("=<      ", "=&lt;      "),
+      ("?>      ", "?&gt;      "),
+      ("'&=&lt?", "'&amp;=&amp;lt?"),
+      ("      '&", "      '&amp;"),
+      ("      =<", "      =&lt;"),
+      ("      ?>", "      ?&gt;"),
+    ] {
+      let input = format!("{pre}{chunk}{suf}");
+      let want = format!("{pre}{expected}{suf}");
+      assert_eq!(escape_text(&input).as_ref(), want, "escape_text mismatch at pad={pad} for {chunk:?}");
+      let mut buf = String::new();
+      write_escaped_text(&input, &mut buf);
+      assert_eq!(buf, want, "write_escaped_text mismatch at pad={pad} for {chunk:?}");
+      let rendered = render_sync(h("p").text(input));
+      assert_eq!(rendered, format!("<p>{want}</p>"), "render_sync text mismatch at pad={pad} for {chunk:?}");
+    }
 
-  // Counterexample chunks where byte 0 is (target + 1) and byte 1 is target:
-  // On big-endian native loads with Mycroft's subtraction, byte 1 borrows from byte 0,
-  // causing leading_zeros() >> 3 to falsely report offset 0 instead of 1.
-  type MaskFn = fn(u64, fn(u64) -> u64) -> u64;
-  let chunks: [(&[u8; 8], MaskFn, &str); 4] = [
-    (b"'&      ", text_mask, "text '&' preceded by '\''"),
-    (b"=<      ", text_mask, "text '<' preceded by '='"),
-    (b"#\"      ", attr_mask, "attr '\"' preceded by '#'"),
-    (b"'&\xc3\xa9    ", script_json_mask, "script_json '&' preceded by '\'' and followed by UTF-8"),
-  ];
+    // 2. HTML attribute SWAR: '"' (0x22) preceded by '#' (0x23), '\'' (0x27) preceded by '(' (0x28), '&' preceded by '\''.
+    for (chunk, expected) in [
+      ("#\"      ", "#&quot;      "),
+      ("('      ", "(&#39;      "),
+      ("'&      ", "&#39;&amp;      "),
+      ("=<      ", "=&lt;      "),
+      ("?>      ", "?&gt;      "),
+      ("      #\"", "      #&quot;"),
+      ("      ('", "      (&#39;"),
+    ] {
+      let input = format!("{pre}{chunk}{suf}");
+      let want = format!("{pre}{expected}{suf}");
+      let mut buf = String::new();
+      write_escaped_attr(&input, &mut buf);
+      assert_eq!(buf, want, "write_escaped_attr mismatch at pad={pad} for {chunk:?}");
+      let rendered = render_sync(h("div").attr("title", input));
+      assert_eq!(rendered, format!("<div title=\"{want}\"></div>"), "render_sync attr mismatch at pad={pad} for {chunk:?}");
+    }
 
-  for (chunk, mask_fn, label) in chunks {
-    let le_word = u64::from_le_bytes(*chunk);
-    let le_mycroft_off = (mask_fn(le_word, mycroft_has_zero).trailing_zeros() >> 3) as usize;
-    let le_carry_free_off = (mask_fn(le_word, carry_free_has_zero).trailing_zeros() >> 3) as usize;
-    assert_eq!(le_mycroft_off, 1, "LE + trailing_zeros + Mycroft must return offset 1 for {label}");
-    assert_eq!(le_carry_free_off, 1, "LE + trailing_zeros + carry-free must return offset 1 for {label}");
-
-    let be_word = u64::from_be_bytes(*chunk);
-    let old_be_mycroft_off = (mask_fn(be_word, mycroft_has_zero).leading_zeros() >> 3) as usize;
-    assert_eq!(old_be_mycroft_off, 0, "BE + leading_zeros + Mycroft demonstrates false-positive offset 0 for {label}");
+    // 3. Script JSON SWAR: '&' preceded by '\'' followed by multibyte UTF-8, '<' preceded by '=', U+2028/U+2029 (0xE2) preceded by 0xE3 (Japanese UTF-8).
+    for (chunk, expected) in
+      [("'&\u{00e9}    ", "'\\u0026\u{00e9}    "), ("=<      ", "=\\u003c      "), ("?>      ", "?\\u003e      "), ("\u{3042}\u{2028} ", "\u{3042}\\u2028 "), ("\u{3042}\u{2029} ", "\u{3042}\\u2029 ")]
+    {
+      let input = format!("{pre}{chunk}{suf}");
+      let want = format!("{pre}{expected}{suf}");
+      assert_eq!(escape_script_json(&input).as_ref(), want, "escape_script_json mismatch at pad={pad} for {chunk:?}");
+    }
   }
 }
 

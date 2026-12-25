@@ -164,8 +164,8 @@ async fn fifo_is_rejected_non_blockingly_everywhere() {
   let werr = fs.watch(&fifo_url).err().expect("watch should reject fifo");
   assert_eq!(werr.code, FsErrorCode::NotSupported);
 
-  assert!(open_file_nofollow(&fifo, SafeOpenOptions::read_only()).is_err());
-  assert!(read_bounded_string_nofollow(&fifo, 1024).is_err());
+  assert_eq!(open_file_nofollow(&fifo, SafeOpenOptions::read_only()).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+  assert_eq!(read_bounded_string_nofollow(&fifo, 1024).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
 }
 
 #[tokio::test]
@@ -187,7 +187,7 @@ async fn safe_open_and_confine_primitives() {
   assert!(matches!(canonicalize_under_canon_root(dir.path(), dir.path(), false), Err(ConfineError::Escapes)));
 
   assert_eq!(read_bounded_bytes(&f, 16).unwrap(), b"content");
-  assert!(read_bounded_bytes(&f, 3).is_err());
+  assert_eq!(read_bounded_bytes(&f, 3).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
   assert_eq!(read_bounded_string(&f, 16).unwrap(), "content");
   assert_eq!(read_bounded_string_nofollow(&f, 16).unwrap(), "content");
   assert_eq!(read_bounded_bytes_async(&f, 16).await.unwrap(), b"content");
@@ -195,7 +195,7 @@ async fn safe_open_and_confine_primitives() {
 
   let anchor = open_dir_nofollow(dir.path()).unwrap();
   assert!(open_file_nofollow_in_dir(&anchor, Path::new("a/b.txt"), SafeOpenOptions::read_only()).is_ok());
-  assert!(open_file_nofollow_in_dir(&anchor, Path::new("../x"), SafeOpenOptions::read_only()).is_err());
+  assert_eq!(open_file_nofollow_in_dir(&anchor, Path::new("../x"), SafeOpenOptions::read_only()).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
   assert!(open_file_nofollow_in(dir.path(), Path::new("a/b.txt"), SafeOpenOptions::read_only()).is_ok());
   assert!(create_dir_all_nofollow(&dir.join("new/nested"), Some(0o755)).is_ok());
   assert!(create_dir_all_leaf_nofollow(&dir.join("leaf/nested"), Some(0o755)).is_ok());
@@ -206,10 +206,13 @@ async fn safe_open_and_confine_primitives() {
     dir.symlink(dir.join("a"), "dir_sym");
     let err = open_file_nofollow_in_dir(&anchor, Path::new("leaf_sym.txt"), SafeOpenOptions::read_only()).unwrap_err();
     assert!(is_symlink_io_error(&err, &anchor, Path::new("leaf_sym.txt")));
-    assert!(open_file_leaf_nofollow(&dir.join("leaf_sym.txt"), SafeOpenOptions::read_only()).is_err());
-    assert!(open_dir_leaf_nofollow(&dir.join("dir_sym")).is_err());
+    let leaf_err = open_file_leaf_nofollow(&dir.join("leaf_sym.txt"), SafeOpenOptions::read_only()).unwrap_err();
+    assert!(is_symlink_io_error(&leaf_err, &anchor, Path::new("leaf_sym.txt")), "unexpected leaf_sym err: {leaf_err:?}");
+    let dir_sym_err = open_dir_leaf_nofollow(&dir.join("dir_sym")).unwrap_err();
+    assert!(is_symlink_io_error(&dir_sym_err, &anchor, Path::new("dir_sym")), "unexpected dir_sym err: {dir_sym_err:?}");
     assert!(open_file_leaf_nofollow(&dir.join("dir_sym/b.txt"), SafeOpenOptions::read_only()).is_ok());
-    assert!(open_file_nofollow(&dir.join("dir_sym/b.txt"), SafeOpenOptions::read_only()).is_err());
+    let inter_err = open_file_nofollow(&dir.join("dir_sym/b.txt"), SafeOpenOptions::read_only()).unwrap_err();
+    assert!(is_symlink_io_error(&inter_err, &anchor, Path::new("dir_sym")), "unexpected intermediate dir_sym err: {inter_err:?}");
   }
 }
 
@@ -478,8 +481,8 @@ async fn copy_tree_depth_cap_and_local_copy_failure_cleanup() {
   {
     let proc_mem = url::Url::from_file_path("/proc/self/mem").unwrap();
     let dst = dir.join("no_leak.bin");
-    let res = fs.copy_with(proc_mem, dir.url("no_leak.bin"), CopyOptions { force: false, error_on_exist: true, ..Default::default() }).await;
-    assert!(res.is_err(), "copying /proc/self/mem should fail on read");
+    let err = fs.copy_with(proc_mem, dir.url("no_leak.bin"), CopyOptions { force: false, error_on_exist: true, ..Default::default() }).await.expect_err("copying /proc/self/mem should fail on read");
+    assert!(matches!(err.code, FsErrorCode::Unknown | FsErrorCode::PermissionDenied), "unexpected error code copying /proc/self/mem: {:?}", err.code);
     assert!(!dst.exists(), "failed copy_with(force: false) must not leak destination file");
   }
 }
@@ -950,13 +953,13 @@ async fn cross_mount_local_rename_partial_file_cleanup_and_empty_dir() {
   {
     let proc_mem = url::Url::from_file_path("/proc/self/mem").unwrap();
     let partial_dst = dir.join("dst_mount/no_partial.bin");
-    let res = fs.rename(&proc_mem, dir.url("dst_mount/no_partial.bin")).await;
-    assert!(res.is_err(), "cross-mount rename from /proc/self/mem should fail");
+    let err = fs.rename(&proc_mem, dir.url("dst_mount/no_partial.bin")).await.expect_err("cross-mount rename from /proc/self/mem should fail");
+    assert!(matches!(err.code, FsErrorCode::Unknown | FsErrorCode::PermissionDenied), "unexpected error code renaming /proc/self/mem: {:?}", err.code);
     assert!(!partial_dst.exists(), "failed cross-mount file rename must not leave partial destination file behind");
 
     let existing_dst = dir.write("dst_mount/pre_existing.bin", "keep-me");
-    let res2 = fs.rename(&proc_mem, dir.url("dst_mount/pre_existing.bin")).await;
-    assert!(res2.is_err(), "cross-mount rename from /proc/self/mem onto existing file should fail");
+    let err2 = fs.rename(&proc_mem, dir.url("dst_mount/pre_existing.bin")).await.expect_err("cross-mount rename from /proc/self/mem onto existing file should fail");
+    assert!(matches!(err2.code, FsErrorCode::Unknown | FsErrorCode::PermissionDenied), "unexpected error code renaming /proc/self/mem onto existing: {:?}", err2.code);
     assert!(existing_dst.exists(), "failed cross-mount file rename must not delete pre-existing target file");
   }
 
@@ -1666,6 +1669,20 @@ async fn concurrent_shorter_non_atomic_write_leaves_zero_stale_tail_bytes() {
     t_long.await.unwrap();
     t_short.await.unwrap();
 
+    // Inspect post-race file contents BEFORE any follow-up write so a stale tail left by the
+    // racing shorter writer is caught immediately rather than masked by a subsequent truncation.
+    let post_race = fs.read_bytes(&target).await.unwrap();
+    assert!(
+      post_race.len() == short_buf.len() || post_race.len() == long_buf.len(),
+      "post-race file had unexpected length {} (neither short {} nor long {})",
+      post_race.len(),
+      short_buf.len(),
+      long_buf.len()
+    );
+    if post_race.len() == short_buf.len() {
+      assert!(post_race.iter().all(|&b| b == b'S' || b == b'L'), "post-race short file contained unexpected bytes: {post_race:?}");
+    }
+
     // A subsequent shorter non-atomic write must always truncate to exact length with zero 'L' tail bytes.
     let final_short = b"final-clean-16!!".to_vec();
     fs.write_file(&target, final_short.clone()).await.unwrap();
@@ -1900,7 +1917,7 @@ fn safe_open_primitives_reject_traversal_symlinks_and_fifos() {
   assert!(matches!(open_path_nofollow(&data_path), Ok(PathTarget::File(_))));
   assert!(matches!(open_path_nofollow(&nested), Ok(PathTarget::Dir(_))));
   assert!(matches!(open_path_nofollow(Path::new(&format!("{}/", nested.display()))), Ok(PathTarget::Dir(_))));
-  assert!(open_path_nofollow(Path::new(&format!("{}/", data_path.display()))).is_err());
+  assert_eq!(open_path_nofollow(Path::new(&format!("{}/", data_path.display()))).err().unwrap().kind(), io::ErrorKind::InvalidInput);
 
   // Opening a subdirectory via open_regular_file_in_dir fails closed.
   let _ = create_dir_all_nofollow_temp(&nested.join("child"), true).unwrap();
@@ -1910,8 +1927,8 @@ fn safe_open_primitives_reject_traversal_symlinks_and_fifos() {
   assert_eq!(create_dir_all_nofollow_temp(&nested.join("..").join("escape"), true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
   assert_eq!(open_path_nofollow(&nested.join("..").join("deep").join("data.bin")).err().unwrap().kind(), io::ErrorKind::InvalidInput);
   assert_eq!(open_path_nofollow(&nested.join("..")).err().unwrap().kind(), io::ErrorKind::InvalidInput);
-  assert!(open_regular_file_in_dir(&cap_dir, OsStr::new(".."), false).is_err());
-  assert!(open_regular_file_in_dir(&cap_dir, OsStr::new("../data.bin"), false).is_err());
+  assert_eq!(open_regular_file_in_dir(&cap_dir, OsStr::new(".."), false).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+  assert_eq!(open_regular_file_in_dir(&cap_dir, OsStr::new("../data.bin"), false).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
 
   // 4. Symlinks (leaf and intermediate) and FIFOs rejected without following or blocking on Unix.
   #[cfg(unix)]
@@ -1940,7 +1957,7 @@ fn safe_open_primitives_reject_traversal_symlinks_and_fifos() {
     assert_eq!(open_regular_file_in_dir(&cap_dir, OsStr::new("pipe.fifo"), false).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     assert_eq!(open_regular_file_in_dir(&cap_dir, OsStr::new("pipe.fifo"), true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     assert_eq!(open_path_nofollow(&fifo).err().unwrap().kind(), io::ErrorKind::InvalidData);
-    assert!(create_dir_all_nofollow_temp(&fifo, true).is_err());
+    assert_eq!(create_dir_all_nofollow_temp(&fifo, true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
   }
 }
 

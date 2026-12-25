@@ -12,8 +12,14 @@ use cordis_template::{
 use futures_util::{Stream, StreamExt};
 
 mod cache_and_ssr;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "../../../../tests/common_temp_dir.rs"]
+mod common_temp_dir;
 mod declarative_engine;
 mod perf_bench;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use common_temp_dir::TempDir;
 
 pub fn compile(src: &str) -> CompiledTemplate {
   TemplateCompiler::new().compile(src).unwrap()
@@ -114,38 +120,7 @@ pub async fn start_template_service_with_config(cfg: cordis_template::TemplateCo
 }
 
 pub async fn start_template_service() -> (cordis_core::Context, cordis_core::Scoped<TemplateService>) {
-  let app = cordis_core::Context::new();
-  let fiber = app.use_component(template_component()).unwrap();
-  fiber.await_active().await.unwrap();
-  let svc = app.get_service::<TemplateService>().unwrap();
-  (app, svc)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub struct TempDirGuard(std::path::PathBuf);
-
-#[cfg(not(target_arch = "wasm32"))]
-impl TempDirGuard {
-  pub fn new(prefix: &str) -> Self {
-    use std::sync::atomic::AtomicU64;
-    use std::time::{SystemTime, UNIX_EPOCH};
-    static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let path = std::env::temp_dir().join(format!("{prefix}-{}-{}-{nonce}", std::process::id(), NEXT_DIR.fetch_add(1, Ordering::Relaxed)));
-    std::fs::create_dir_all(&path).unwrap();
-    Self(path)
-  }
-
-  pub fn path(&self) -> &std::path::Path {
-    &self.0
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Drop for TempDirGuard {
-  fn drop(&mut self) {
-    let _ = std::fs::remove_dir_all(&self.0);
-  }
+  start_template_service_with_config(cordis_template::TemplateConfig::default()).await
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -335,7 +310,7 @@ pub async fn assert_single_permit_route_contention(cfg: cordis_template::Templat
     let route = route.to_owned();
     async move { inject_bytes(&srv, &route).await }
   });
-  entered.notified().await;
+  tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified()).await.expect("timed out waiting for in-flight render");
   let (st503, hdr503, _) = inject_bytes(&server, route).await;
   assert_eq!(st503, 503);
   assert_eq!(hdr503.get("retry-after"), Some("1"));

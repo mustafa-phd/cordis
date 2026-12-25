@@ -1,10 +1,10 @@
 use crate::common::watch_rx;
 use cordis_fs::{
-  CompiledWatchFilter, CopyOptions, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, GlobMatcher, WalkOptions, WatchEvent, WatchEventKind, WatchFilter, WatchOptions, Watcher, assert_location,
+  CompiledWatchFilter, CopyOptions, Fs, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, GlobMatcher, WalkOptions, WatchEvent, WatchEventKind, WatchFilter, WatchOptions, Watcher, assert_location,
   is_temporary_file, is_url, resolve_path,
 };
 #[cfg(feature = "memory")]
-use cordis_fs::{EntryType, FileTimes, Fs, FsProvider, MemoryFs, MemoryTree, OpContext, RemoveOptions, StatOptions, WriteOptions};
+use cordis_fs::{EntryType, FileTimes, FsProvider, MemoryFs, MemoryTree, OpContext, RemoveOptions, StatOptions, WriteOptions};
 #[cfg(feature = "memory")]
 use futures_util::{StreamExt, TryStreamExt};
 #[cfg(feature = "memory")]
@@ -49,7 +49,7 @@ fn path_and_url_resolution() {
   assert_eq!(resolve_path(vec!["dir".to_string(), "file name.txt".to_string()], Some(&base)).unwrap().as_str(), "memory:///workspace/dir/file%20name.txt");
   assert_eq!(resolve_path(vec!["sub".to_string()], Some(&Url::parse("mem:///").unwrap())).unwrap().as_str(), "mem:///sub");
   for bad in ["memory:///a?q=1", "memory:///a#frag", "memory:///a%2fb", "memory:///a%ZZb"] {
-    assert!(assert_location(&Url::parse(bad).unwrap()).is_err(), "expected error for {bad}");
+    assert_eq!(assert_location(&Url::parse(bad).unwrap()).unwrap_err().code, FsErrorCode::InvalidPath, "expected InvalidPath for {bad}");
   }
 }
 
@@ -142,7 +142,7 @@ async fn watcher_lifecycle_hooks_and_overflow() {
   w.dispose();
   assert!(w.is_closed());
   w.emit_event(WatchEvent { url: Url::parse("memory:///w/after.txt").unwrap(), kind: WatchEventKind::Create });
-  assert!(rx.try_recv().is_err());
+  assert_eq!(rx.try_recv().unwrap_err(), tokio::sync::mpsc::error::TryRecvError::Disconnected);
 }
 
 #[cfg(feature = "memory")]
@@ -378,9 +378,9 @@ async fn fileref_lifecycle_and_slice_guards_on_memory_fs() {
 async fn mount_prefix_matching_and_memory_dir_rename_watch_and_depth() {
   // Percent-encoding edge cases in assert_location.
   assert!(assert_location(&Url::parse("memory:///ok/file%20name.txt").unwrap()).is_ok());
-  assert!(assert_location(&Url::parse("memory:///bad%2Fslash").unwrap()).is_err());
-  assert!(assert_location(&Url::parse("memory:///bad%FFutf8").unwrap()).is_err());
-  assert!(assert_location(&Url::parse("memory:///bad%2").unwrap()).is_err());
+  assert_eq!(assert_location(&Url::parse("memory:///bad%2Fslash").unwrap()).unwrap_err().code, FsErrorCode::InvalidPath);
+  assert_eq!(assert_location(&Url::parse("memory:///bad%FFutf8").unwrap()).unwrap_err().code, FsErrorCode::InvalidPath);
+  assert_eq!(assert_location(&Url::parse("memory:///bad%2").unwrap()).unwrap_err().code, FsErrorCode::InvalidPath);
 
   // MountTable prefix matching with and without trailing slash.
   let fs = Fs::new();
@@ -1041,7 +1041,7 @@ async fn memory_fs_prefix_scoped_watcher_fanout_and_dead_pruning() {
   assert!(alpha_evs.iter().any(|e| e.kind == WatchEventKind::RemoveDir && e.url.as_str() == "memory:///alpha/sub/"));
 
   // Unrelated beta and sibling watchers must receive zero events.
-  assert!(rx_beta.try_recv().is_err(), "unrelated beta watcher must not receive alpha events");
+  assert_eq!(rx_beta.try_recv().unwrap_err(), tokio::sync::mpsc::error::TryRecvError::Empty, "unrelated beta watcher must not receive alpha events");
   for (_, cnt) in &unrelated {
     assert_eq!(cnt.load(std::sync::atomic::Ordering::Relaxed), 0);
   }
@@ -1187,6 +1187,7 @@ async fn memory_and_cross_mount_copy_preserve_timestamps_and_dereference() {
   assert!(!fs.exists("memory:///allowed/out/escape").await.unwrap());
 }
 
+#[cfg(feature = "memory")]
 #[tokio::test]
 async fn memory_fs_randomized_hasher_and_untrusted_path_collision_resistance() {
   use cordis_fs::FastBuildHasher;
@@ -1250,6 +1251,7 @@ fn globstar_literal_suffix_matches_root_and_nested_paths() {
   }
 }
 
+#[cfg(feature = "memory")]
 #[tokio::test]
 async fn prep_confined_checks_policy_before_mount_lookup() {
   let fs = Fs::new();
@@ -1268,6 +1270,7 @@ async fn prep_confined_checks_policy_before_mount_lookup() {
   assert_eq!(unmounted_allowed.stat("other:///allowed/file.txt").await.unwrap_err().code, FsErrorCode::NoProvider);
 }
 
+#[cfg(feature = "memory")]
 #[tokio::test]
 async fn memory_fs_percent_encodes_literal_percent_in_urls() {
   let fs = Fs::with_base_url("memory:///").unwrap();
@@ -1506,4 +1509,82 @@ fn glob_matcher_multibyte_utf8_any_depth_dir_no_panic() {
       assert!(!m.is_match(&non_matching), "expected {pattern} not to match {non_matching:?}");
     }
   }
+}
+
+#[test]
+fn policy_fast_path_disjoint_sorted_and_trie_fallback_beyond_eight_rules() {
+  // 1. >8 disjoint trailing-slash rules -> PolicyFastPath::DisjointSorted (binary search).
+  let mut disjoint_intercept = FsIntercept::allow("file:///r00/", FsPermissionSet::READ);
+  for i in 1..12usize {
+    let perms = if i % 2 == 0 { FsPermissionSet::READ } else { FsPermissionSet::READ | FsPermissionSet::WRITE };
+    disjoint_intercept = disjoint_intercept.with_rule(format!("file:///r{i:02}/"), perms);
+  }
+  let disjoint_policy = FsPolicy::compile(disjoint_intercept).unwrap();
+  for i in 0..12usize {
+    let exact_dir = Url::parse(&format!("file:///r{i:02}")).unwrap();
+    let child = Url::parse(&format!("file:///r{i:02}/sub/file.txt")).unwrap();
+    let sibling = Url::parse(&format!("file:///r{i:02}_extra/file.txt")).unwrap();
+    assert!(disjoint_policy.permits(&exact_dir, FsPermissionSet::READ), "exact dir r{i:02} should be permitted");
+    assert!(disjoint_policy.permits(&child, FsPermissionSet::READ), "child under r{i:02} should be permitted");
+    assert_eq!(disjoint_policy.permits(&child, FsPermissionSet::WRITE), i % 2 == 1, "write perm mismatch for r{i:02}");
+    assert!(!disjoint_policy.permits(&sibling, FsPermissionSet::READ), "sibling prefix r{i:02}_extra must be denied");
+    assert_eq!(disjoint_policy.confinement_root(&child, FsPermissionSet::READ).unwrap().as_str(), format!("file:///r{i:02}"));
+  }
+  assert!(!disjoint_policy.permits(&Url::parse("file:///r99/x").unwrap(), FsPermissionSet::READ));
+  assert!(!disjoint_policy.permits(&Url::parse("file:///a00/x").unwrap(), FsPermissionSet::READ));
+
+  // 2. >8 overlapping/nested trailing-slash rules -> PolicyFastPath::None (trie walk accumulates ancestor + child perms).
+  let mut nested_intercept = FsIntercept::allow("file:///nest/", FsPermissionSet::READ).with_rule("file:///nest/sub/", FsPermissionSet::WRITE);
+  for i in 0..9usize {
+    nested_intercept = nested_intercept.with_rule(format!("file:///other{i:02}/"), FsPermissionSet::READ);
+  }
+  let nested_policy = FsPolicy::compile(nested_intercept).unwrap();
+  let top_file = Url::parse("file:///nest/top.txt").unwrap();
+  let sub_file = Url::parse("file:///nest/sub/inner.txt").unwrap();
+  assert!(nested_policy.permits(&top_file, FsPermissionSet::READ));
+  assert!(!nested_policy.permits(&top_file, FsPermissionSet::WRITE));
+  assert!(nested_policy.permits(&sub_file, FsPermissionSet::READ | FsPermissionSet::WRITE), "nested child must inherit parent READ and own WRITE");
+  assert_eq!(nested_policy.confinement_root(&sub_file, FsPermissionSet::READ).unwrap().as_str(), "file:///nest");
+  assert_eq!(nested_policy.confinement_root(&sub_file, FsPermissionSet::READ | FsPermissionSet::WRITE).unwrap().as_str(), "file:///nest/sub");
+  assert!(nested_policy.permits(&Url::parse("file:///other08/ok.txt").unwrap(), FsPermissionSet::READ));
+  assert!(!nested_policy.permits(&Url::parse("file:///other99/no.txt").unwrap(), FsPermissionSet::READ));
+
+  // 3. >8 rules where a rule lacks a trailing slash -> PolicyFastPath::None (trie walk).
+  let mut no_slash_intercept = FsIntercept::allow("file:///exact/file.txt", FsPermissionSet::READ);
+  for i in 0..9usize {
+    no_slash_intercept = no_slash_intercept.with_rule(format!("file:///dir{i:02}/"), FsPermissionSet::READ);
+  }
+  let no_slash_policy = FsPolicy::compile(no_slash_intercept).unwrap();
+  assert!(no_slash_policy.permits(&Url::parse("file:///exact/file.txt").unwrap(), FsPermissionSet::READ));
+  assert!(!no_slash_policy.permits(&Url::parse("file:///exact/file.txt.bak").unwrap(), FsPermissionSet::READ));
+  assert!(no_slash_policy.permits(&Url::parse("file:///dir05/a.txt").unwrap(), FsPermissionSet::READ));
+  assert!(!no_slash_policy.permits(&Url::parse("file:///dir05_x/a.txt").unwrap(), FsPermissionSet::READ));
+}
+
+#[test]
+fn glob_matcher_ext_suffixes_binary_search_boundary_over_six() {
+  // 8 distinct simple extension suffixes (+ duplicates to exercise sort_unstable + dedup)
+  // crosses the ext_suffixes.len() > 6 threshold into binary_search_by.
+  let patterns = ["**/*.rs", "**/*.toml", "**/*.ts", "**/*.tsx", "**/*.js", "**/*.json", "**/*.md", "**/*.yml", "**/*.rs", "**/*.md"];
+  let m = GlobMatcher::try_new(patterns).unwrap();
+  assert_eq!(m.max_depth(), None);
+
+  for ext in ["rs", "toml", "ts", "tsx", "js", "json", "md", "yml"] {
+    assert!(m.is_match(&format!("root.{ext}")), "root .{ext} must match");
+    assert!(m.is_match(&format!("a/b/c/nested.{ext}")), "nested .{ext} must match");
+    assert!(m.is_match(&format!("dir.with.dots/file.min.{ext}")), "multi-dot .{ext} must match");
+  }
+  for miss in ["a/b/file.txt", "a/b/file.yaml", "a/b/file.jsx", "a/b/file.RS", "a/b/noext", "a/b/rs", "dir.rs/noext", "a/b/trailing."] {
+    assert!(!m.is_match(miss), "unexpected match for {miss}");
+  }
+
+  // Exact boundary: 6 extensions (linear scan) vs 7 extensions (binary search) agree on shared inputs.
+  let six = GlobMatcher::try_new(["**/*.a", "**/*.b", "**/*.c", "**/*.d", "**/*.e", "**/*.f"]).unwrap();
+  let seven = GlobMatcher::try_new(["**/*.a", "**/*.b", "**/*.c", "**/*.d", "**/*.e", "**/*.f", "**/*.g"]).unwrap();
+  for ext in ["a", "b", "c", "d", "e", "f"] {
+    let p = format!("x/y/file.{ext}");
+    assert!(six.is_match(&p) && seven.is_match(&p));
+  }
+  assert!(!six.is_match("x/y/file.g") && seven.is_match("x/y/file.g"));
+  assert!(!six.is_match("x/y/file.z") && !seven.is_match("x/y/file.z"));
 }
