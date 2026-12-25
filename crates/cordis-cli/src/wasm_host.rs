@@ -937,6 +937,7 @@ pub fn parse_decl_wasi_http_routes(decl: &ConfigValue) -> Result<Vec<Declarative
     ensure(matches!(method.as_str(), "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS" | "ALL" | "*"), || {
       cerr(format!("WASI_HTTP_ROUTE_INVALID: unsupported HTTP method `{method_raw}`"))
     })?;
+    let method = if method == "*" { "ALL".to_owned() } else { method };
     ensure(!path_raw.is_empty() && path_raw.starts_with('/') && !path_raw.contains('\0'), || cerr(format!("WASI_HTTP_ROUTE_INVALID: route path `{path_raw}` must start with `/`")))?;
     out.push(DeclarativeWasiHttpRoute { method, path: path_raw, max_body_bytes });
   }

@@ -325,7 +325,7 @@ pub fn run_doctor(o: &DoctorOptions, penv_opt: Option<&BTreeMap<String, String>>
   };
   let cfg_path = Path::new(&o.path);
   let base = base_opt.unwrap_or_else(|| base_dir(cfg_path));
-  let (mut report, planned) = run_doctor_pass(o, penv, base, base_opt, o.fix);
+  let (mut report, planned, merged_env) = run_doctor_pass(o, penv, base, base_opt, o.fix);
   if !o.fix || planned.is_empty() {
     return report;
   }
@@ -333,8 +333,9 @@ pub fn run_doctor(o: &DoctorOptions, penv_opt: Option<&BTreeMap<String, String>>
     report.fixes = planned.into_iter().map(|p| DoctorFixAction { check: p.check().to_owned(), status: DoctorFixStatus::Planned, command: p.command().to_owned(), message: p.plan_message() }).collect();
     return report;
   }
-  let actions: Vec<DoctorFixAction> = planned.into_iter().map(|p| execute_doctor_fix(p, base, penv, o.target.as_deref())).collect();
-  let (mut refreshed, _) = run_doctor_pass(o, penv, base, base_opt, false);
+  let fix_env = merged_env.as_ref().unwrap_or(penv);
+  let actions: Vec<DoctorFixAction> = planned.into_iter().map(|p| execute_doctor_fix(p, base, fix_env, o.target.as_deref())).collect();
+  let (mut refreshed, _, _) = run_doctor_pass(o, penv, base, base_opt, false);
   refreshed.fixes = actions;
   refreshed
 }
@@ -350,7 +351,8 @@ enum PlannedDoctorFix {
   #[cfg(feature = "builder")]
   BuildPlugin {
     check: String,
-    cfg: PluginBuildConfig,
+    plugin_id: String,
+    cfg: Box<PluginBuildConfig>,
     command: String,
   },
   SignPlugin {
@@ -382,7 +384,7 @@ impl PlannedDoctorFix {
       #[cfg(feature = "builder")]
       Self::InstallRustTarget { target, .. } => format!("would install Rust target `{target}`"),
       #[cfg(feature = "builder")]
-      Self::BuildPlugin { cfg, .. } => format!("would build WASM plugin `{}` -> `{}`", cfg.id.as_deref().unwrap_or(&cfg.output), cfg.output),
+      Self::BuildPlugin { plugin_id, cfg, .. } => format!("would build WASM plugin `{plugin_id}` -> `{}`", cfg.output),
       Self::SignPlugin { wasm_path, sign_key_path, .. } => format!("would sign `{}` using `{}`", wasm_path.display(), sign_key_path.display()),
     }
   }
@@ -398,7 +400,7 @@ fn execute_doctor_fix(fix: PlannedDoctorFix, base: &Path, penv: &BTreeMap<String
       Err(message) => DoctorFixAction { check, status: DoctorFixStatus::Failed, command, message },
     },
     #[cfg(feature = "builder")]
-    PlannedDoctorFix::BuildPlugin { check, cfg, command } => match crate::builder::build_plugin_for_doctor(base, &cfg, target, penv) {
+    PlannedDoctorFix::BuildPlugin { check, cfg, command, .. } => match crate::builder::build_plugin_for_doctor(base, &cfg, target, penv) {
       Ok(message) => DoctorFixAction { check, status: DoctorFixStatus::Applied, command, message },
       Err(message) => DoctorFixAction { check, status: DoctorFixStatus::Failed, command, message },
     },
@@ -413,7 +415,9 @@ fn execute_doctor_fix(fix: PlannedDoctorFix, base: &Path, penv: &BTreeMap<String
   }
 }
 
-fn run_doctor_pass(o: &DoctorOptions, penv: &BTreeMap<String, String>, base: &Path, base_opt: Option<&Path>, collect_fixes: bool) -> (DoctorReport, Vec<PlannedDoctorFix>) {
+fn run_doctor_pass(
+  o: &DoctorOptions, penv: &BTreeMap<String, String>, base: &Path, base_opt: Option<&Path>, collect_fixes: bool,
+) -> (DoctorReport, Vec<PlannedDoctorFix>, Option<BTreeMap<String, String>>) {
   use CheckStatus::*;
   let cfg_path = Path::new(&o.path);
   let (env_opts, extra, keys, unsigned, cli_overrides, target) = (&o.env, &o.extra_plugins, &o.trust_keys, o.allow_unsigned_wasm, &o.config_overrides, o.target.as_deref());
@@ -482,19 +486,19 @@ fn run_doctor_pass(o: &DoctorOptions, penv: &BTreeMap<String, String>, base: &Pa
       continue;
     }
     let p = resolve_rel(base, &raw);
-    let matched_build = plugin_builds.iter().find(|b| resolve_rel(base, &b.output) == p);
+    let matched_build = plugin_builds.iter().enumerate().find(|(_, b)| resolve_rel(base, &b.output) == p);
     let bytes = match read_bounded_bytes(&p, MAX_WASM_FILE_BYTES) {
       Ok(b) => b,
       Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
         let msg = format!("missing file {}", p.display());
-        if let Some(build_cfg) = matched_build {
-          let pid = build_cfg.id.as_deref().unwrap_or(&raw);
+        if let Some((idx, build_cfg)) = matched_build {
+          let pid = build_cfg.id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map_or_else(|| format!("plugin-{idx}"), str::to_owned);
           let cmd = format!("cordis build {} --plugin {pid}", o.path);
           let fixable = cfg!(feature = "builder");
           checks.push(dcheck_with_fix(&lbl, Fail, msg, Some(format!("Build plugin `{pid}` to produce `{raw}`")), Some(cmd.clone()), fixable));
           #[cfg(feature = "builder")]
           if collect_fixes {
-            planned.push(PlannedDoctorFix::BuildPlugin { check: lbl, cfg: build_cfg.clone(), command: cmd });
+            planned.push(PlannedDoctorFix::BuildPlugin { check: lbl, plugin_id: pid, cfg: Box::new(build_cfg.clone()), command: cmd });
           }
         } else {
           checks.push(dcheck_with_fix(&lbl, Fail, msg, Some(format!("Provide the compiled WASM component at `{raw}` or configure a `source:` build entry in cordis.yml")), None, false));
@@ -512,6 +516,27 @@ fn run_doctor_pass(o: &DoctorOptions, penv: &BTreeMap<String, String>, base: &Pa
     }
     if let Some(ref st) = store {
       let se = |e: &dyn std::fmt::Display| format!("signature verification failed: {e}");
+      let mut push_sign_remediation = |err_msg: String, resign: bool| {
+        let verb = if resign { "Re-sign" } else { "Sign" };
+        if let Some(sk_raw) = matched_build.and_then(|(_, b)| b.sign_key.as_deref()) {
+          let sk_path = resolve_rel(base, sk_raw);
+          let cmd = format!("cordis sign-wasm {raw} --key {sk_raw}");
+          checks.push(dcheck_with_fix(&lbl, Fail, err_msg, Some(format!("{verb} `{raw}` with configured ML-DSA-65 secret key `{sk_raw}`")), Some(cmd.clone()), true));
+          if collect_fixes {
+            let plugin_name = decl_id.clone().or_else(|| matched_build.and_then(|(_, b)| b.id.clone()));
+            planned.push(PlannedDoctorFix::SignPlugin { check: lbl.clone(), wasm_path: p.clone(), sign_key_path: sk_path, plugin_name, command: cmd });
+          }
+        } else {
+          checks.push(dcheck_with_fix(
+            &lbl,
+            Fail,
+            err_msg,
+            Some(format!("{verb} `{raw}` with a trusted ML-DSA-65 secret key")),
+            Some(format!("cordis sign-wasm {raw} --key {DEFAULT_SECRET_KEY_PATH}")),
+            false,
+          ));
+        }
+      };
       let sidecar = match load_confined_sidecar_manifest(&p, Some(base)) {
         Ok(s) => s,
         Err(e) => {
@@ -524,37 +549,14 @@ fn run_doctor_pass(o: &DoctorOptions, penv: &BTreeMap<String, String>, base: &Pa
         Ok(sb) => match decode_wasm_envelope(&sb) {
           Ok(env) => env,
           Err(e) => {
-            checks.push(dcheck_with_fix(
-              &lbl,
-              Fail,
-              se(&e),
-              Some(format!("Re-sign `{raw}` with a trusted ML-DSA-65 secret key")),
-              Some(format!("cordis sign-wasm {raw} --key {DEFAULT_SECRET_KEY_PATH}")),
-              false,
-            ));
+            push_sign_remediation(se(&e), true);
             continue;
           }
         },
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => match sidecar.as_ref().and_then(|(_, m)| m.signature.clone()) {
           Some(embedded) => embedded,
           None => {
-            if let Some(sk_raw) = matched_build.and_then(|b| b.sign_key.as_deref()) {
-              let sk_path = resolve_rel(base, sk_raw);
-              let cmd = format!("cordis sign-wasm {raw} --key {sk_raw}");
-              checks.push(dcheck_with_fix(&lbl, Fail, se(&err), Some(format!("Sign `{raw}` with configured ML-DSA-65 secret key `{sk_raw}`")), Some(cmd.clone()), true));
-              if collect_fixes {
-                planned.push(PlannedDoctorFix::SignPlugin { check: lbl, wasm_path: p, sign_key_path: sk_path, plugin_name: matched_build.and_then(|b| b.id.clone()), command: cmd });
-              }
-            } else {
-              checks.push(dcheck_with_fix(
-                &lbl,
-                Fail,
-                se(&err),
-                Some(format!("Sign `{raw}` with a trusted ML-DSA-65 secret key")),
-                Some(format!("cordis sign-wasm {raw} --key {DEFAULT_SECRET_KEY_PATH}")),
-                false,
-              ));
-            }
+            push_sign_remediation(se(&err), false);
             continue;
           }
         },
@@ -563,18 +565,11 @@ fn run_doctor_pass(o: &DoctorOptions, penv: &BTreeMap<String, String>, base: &Pa
           continue;
         }
       };
-      let explicit_id = decl_id.as_deref().or_else(|| matched_build.and_then(|b| b.id.as_deref()));
+      let explicit_id = decl_id.as_deref().or_else(|| matched_build.and_then(|(_, b)| b.id.as_deref()));
       let expected_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&p, None, sidecar.as_ref().map(|(_, m)| m), explicit_id);
       match verify_wasm_envelope(st, &bytes, &env, expected_name.as_deref(), sidecar.as_ref().map(|(_, m)| m)) {
         Ok(_) => checks.push(dcheck(&lbl, Pass, "valid WASM component and signature")),
-        Err(e) => checks.push(dcheck_with_fix(
-          &lbl,
-          Fail,
-          se(&e),
-          Some(format!("Re-sign `{raw}` with a trusted ML-DSA-65 secret key")),
-          Some(format!("cordis sign-wasm {raw} --key {DEFAULT_SECRET_KEY_PATH}")),
-          false,
-        )),
+        Err(e) => push_sign_remediation(se(&e), true),
       }
     } else if unsigned {
       checks.push(dcheck(&lbl, Pass, "valid WASM component header (unsigned allowed)"));
@@ -591,7 +586,8 @@ fn run_doctor_pass(o: &DoctorOptions, penv: &BTreeMap<String, String>, base: &Pa
       ));
     }
   }
-  (DoctorReport { config_path: cs, checks, fixes: Vec::new() }, planned)
+  let merged_env = collect_fixes.then(|| env_res.as_ref().ok().map(|e| e.loaded.env.as_map().clone())).flatten();
+  (DoctorReport { config_path: cs, checks, fixes: Vec::new() }, planned, merged_env)
 }
 pub fn build_dependency_graph_from_value(value: &ConfigValue) -> DependencyGraphSnapshot {
   let mut es = Vec::new();

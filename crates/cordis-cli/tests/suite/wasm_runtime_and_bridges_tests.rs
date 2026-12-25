@@ -4361,14 +4361,11 @@ fn inline_allowed_events_alias_and_deep_config_recursion_guard() {
   assert!(!dumped.is_empty());
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg(all(feature = "server", feature = "hmr", not(target_arch = "wasm32")))]
-#[tokio::test]
-async fn declarative_wasi_http_routes_mount_at_startup_and_rebind_on_hmr_reload() {
-  fn build_wasi_http_responder_wasm(status: u16, body: &str) -> Vec<u8> {
-    let body_len = body.len();
-    let wat = format!(
-      r#"(component
+#[cfg(all(feature = "server", feature = "runtime", not(target_arch = "wasm32")))]
+fn build_wasi_http_responder_wasm(status: u16, body: &str) -> Vec<u8> {
+  let body_len = body.len();
+  let wat = format!(
+    r#"(component
   (import "wasi:io/error@0.2.0" (instance $io-error (export "error" (type $e (sub resource)))))
   (alias export $io-error "error" (type $error))
   (import "wasi:io/poll@0.2.0" (instance $io-poll
@@ -4499,10 +4496,14 @@ async fn declarative_wasi_http_routes_mount_at_startup_and_rebind_on_hmr_reload(
   (instance $ih (export "incoming-request" (type $inc-req)) (export "response-outparam" (type $resp-out)) (export "handle" (func $lifted-handle)))
   (export "wasi:http/incoming-handler@0.2.0" (instance $ih))
 )"#
-    );
-    wat::parse_str(&wat).expect("parse wasi:http responder component WAT")
-  }
+  );
+  wat::parse_str(&wat).expect("parse wasi:http responder component WAT")
+}
 
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "server", feature = "hmr", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn declarative_wasi_http_routes_mount_at_startup_and_rebind_on_hmr_reload() {
   async fn http_get(port: u16, path: &str) -> String {
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     stream.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
@@ -4615,6 +4616,64 @@ async fn wasm_std_http_bridge_is_isolated_from_host_http_credentials_and_interce
   assert!(!wasm_echo.contains("secret-interceptor-value"), "WASM std:http leaked host interceptor value:\n{wasm_echo}");
 
   server_task.abort();
+  rt.shutdown().await;
+  log_svc.flush();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn parse_decl_wasi_http_routes_normalizes_star_to_all() {
+  let decl = cfg_val!({
+    "routes": [
+      "* /any-shorthand",
+      "get /explicit-get",
+      { "method": "*", "path": "/any-obj", "max_body_bytes": 4096 },
+      { "method": "all", "path": "/all-obj" },
+      { "method": "post", "path": "/post-obj" }
+    ]
+  });
+  let routes = parse_decl_wasi_http_routes(&decl).expect("parse declarative routes");
+  assert_eq!(
+    routes,
+    vec![
+      cordis_cli::DeclarativeWasiHttpRoute { method: "ALL".into(), path: "/any-shorthand".into(), max_body_bytes: 0 },
+      cordis_cli::DeclarativeWasiHttpRoute { method: "GET".into(), path: "/explicit-get".into(), max_body_bytes: 0 },
+      cordis_cli::DeclarativeWasiHttpRoute { method: "ALL".into(), path: "/any-obj".into(), max_body_bytes: 4096 },
+      cordis_cli::DeclarativeWasiHttpRoute { method: "ALL".into(), path: "/all-obj".into(), max_body_bytes: 0 },
+      cordis_cli::DeclarativeWasiHttpRoute { method: "POST".into(), path: "/post-obj".into(), max_body_bytes: 0 },
+    ]
+  );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "server", feature = "runtime"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn declarative_wasi_http_wildcard_route_matches_all_methods() {
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+  let dir = TestProject::new("decl-wasi-http-wildcard");
+  let wasm_path = dir.path().join("wildcard.wasm");
+  std::fs::write(&wasm_path, build_wasi_http_responder_wasm(200, "wildcard-ok")).unwrap();
+  let cfg_path = dir.path().join("cordis.yml");
+  std::fs::write(&cfg_path, "- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    host: \"127.0.0.1\"\n    port: 0\n- id: wasi-any\n  name: ./wildcard.wasm\n  routes:\n    - \"* /wasi-any\"\n")
+    .unwrap();
+
+  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), env: crate::common::no_env_opts(), allow_unsigned_wasm: true, ..WorkerConfig::default() };
+  let log_svc = build_logger(&cfg).unwrap();
+  let rt = NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() })
+    .await
+    .expect("boot runtime with wildcard WASI HTTP route");
+  let port = rt.ctx().get_named::<cordis_server::Server>("std:server").expect("server active").port();
+
+  for method in ["GET", "POST", "PUT", "DELETE", "PATCH"] {
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream.write_all(format!("{method} /wasi-any HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let resp = String::from_utf8_lossy(&raw);
+    assert!(resp.starts_with("HTTP/1.1 200") && resp.ends_with("wildcard-ok"), "unexpected {method} response: {resp:?}");
+  }
+
   rt.shutdown().await;
   log_svc.flush();
 }
