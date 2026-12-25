@@ -1,56 +1,18 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
 
+use cordis_core::prelude::{
+  AsyncWildcardEvent, DispatchReport, EventControl, EventListenerKind, EventSubscriber, EventSubscriptions, ListenerInfo, ListenerTrace, MutAsyncMode, MutSyncMode, SkipReason, SkippedListener,
+};
 use cordis_core::{AbortController, AsyncCascadeMode, AsyncMode, Context, CoreError, EventKey, EventOptions, SyncMode};
 
-struct Ping;
-impl EventKey for Ping {
-  const NAME: &'static str = "test/ping";
-  type Mode = SyncMode;
-  type Payload = i32;
-  type Output = ();
-}
-
-struct BailEv;
-impl EventKey for BailEv {
-  const NAME: &'static str = "test/bail";
-  type Mode = SyncMode;
-  type Payload = i32;
-  type Output = Option<String>;
-}
-
-struct AsyncEv;
-impl EventKey for AsyncEv {
-  const NAME: &'static str = "test/async";
-  type Mode = AsyncMode;
-  type Payload = i32;
-  type Output = ();
-}
-
-struct AsyncBailEv;
-impl EventKey for AsyncBailEv {
-  const NAME: &'static str = "test/async-bail";
-  type Mode = AsyncMode;
-  type Payload = i32;
-  type Output = Option<i32>;
-}
-
-struct CascadeEv;
-impl EventKey for CascadeEv {
-  const NAME: &'static str = "test/cascade";
-  type Mode = AsyncCascadeMode;
-  type Payload = String;
-  type Output = String;
-}
-
+cordis_core::event_key!(Ping => "test/ping", i32);
+cordis_core::event_key!(BailEv => "test/bail", SyncMode, i32, Option<String>);
+cordis_core::event_key!(AsyncEv => "test/async", AsyncMode, i32);
+cordis_core::event_key!(AsyncBailEv => "test/async-bail", AsyncMode, i32, Option<i32>);
+cordis_core::event_key!(CascadeEv => "test/cascade", AsyncCascadeMode, String, String);
 // Same wire name as Ping but different payload type to verify type mismatch detection.
-struct PingMismatch;
-impl EventKey for PingMismatch {
-  const NAME: &'static str = "test/ping";
-  type Mode = SyncMode;
-  type Payload = String;
-  type Output = ();
-}
+cordis_core::event_key!(PingMismatch => "test/ping", String);
 
 #[test]
 fn sync_events_ordering_once_scopes_disposal_and_error_isolation() {
@@ -531,9 +493,11 @@ async fn priority_ordering_lower_number_first_across_all_modes_and_cleanup() {
   assert_eq!(root.listener_count_of::<Ping>(), 0);
 
   // Sync bail respects lower-number-first priority.
-  let _b_late = root.on::<BailEv, _>(|_| Ok(Some("late".into())), EventOptions::priority(10)).unwrap();
-  let _b_mid = root.on::<BailEv, _>(|_| Ok(Some("mid".into())), EventOptions::priority(0)).unwrap();
-  let _b_early = root.on::<BailEv, _>(|_| Ok(None), EventOptions::priority(-10)).unwrap();
+  let _b = [
+    root.on::<BailEv, _>(|_| Ok(Some("late".into())), EventOptions::priority(10)).unwrap(),
+    root.on::<BailEv, _>(|_| Ok(Some("mid".into())), EventOptions::priority(0)).unwrap(),
+    root.on::<BailEv, _>(|_| Ok(None), EventOptions::priority(-10)).unwrap(),
+  ];
   assert_eq!(root.bail::<BailEv, _>(&1).unwrap(), Some("mid".into()));
 
   // Async emit, parallel emit, and async bail respect lower-number-first priority.
@@ -548,9 +512,10 @@ async fn priority_ordering_lower_number_first_across_all_modes_and_cleanup() {
       }
     }
   };
-  let _a1 = root.on_async::<AsyncEv, _, _>(apush("10", &a_order), EventOptions::priority(10)).unwrap();
-  let _a2 = root.on_async::<AsyncEv, _, _>(apush("-10", &a_order), EventOptions::priority(-10)).unwrap();
-  let _a3 = root.on_async::<AsyncEv, _, _>(apush("0", &a_order), EventOptions::default()).unwrap();
+  let _a: Vec<_> = [("10", EventOptions::priority(10)), ("-10", EventOptions::priority(-10)), ("0", EventOptions::default())]
+    .into_iter()
+    .map(|(tag, opt)| root.on_async::<AsyncEv, _, _>(apush(tag, &a_order), opt).unwrap())
+    .collect();
   root.emit_async::<AsyncEv>(Arc::new(1)).await.unwrap();
   assert_eq!(*a_order.lock().unwrap(), vec!["-10", "0", "10"]);
 
@@ -558,44 +523,29 @@ async fn priority_ordering_lower_number_first_across_all_modes_and_cleanup() {
   root.emit_async_parallel::<AsyncEv>(Arc::new(1), 1).await.unwrap();
   assert_eq!(*a_order.lock().unwrap(), vec!["-10", "0", "10"]);
 
-  let _ab1 = root.on_async::<AsyncBailEv, _, _>(|_| async { Ok(Some(10)) }, EventOptions::priority(10)).unwrap();
-  let _ab2 = root.on_async::<AsyncBailEv, _, _>(|_| async { Ok(Some(-10)) }, EventOptions::priority(-10)).unwrap();
+  let _ab = [
+    root.on_async::<AsyncBailEv, _, _>(|_| async { Ok(Some(10)) }, EventOptions::priority(10)).unwrap(),
+    root.on_async::<AsyncBailEv, _, _>(|_| async { Ok(Some(-10)) }, EventOptions::priority(-10)).unwrap(),
+  ];
   assert_eq!(root.bail_async::<AsyncBailEv, _>(Arc::new(0)).await.unwrap(), Some(-10));
 
   // Async cascade wraps lower-number-first as outermost middleware.
-  let _c1 = root
-    .on_cascade_async::<CascadeEv, _>(
-      |_, next| {
-        Box::pin(async move {
-          let inner = next().await?;
-          Ok(format!("p10({inner})"))
-        })
-      },
-      EventOptions::priority(10),
-    )
-    .unwrap();
-  let _c2 = root
-    .on_cascade_async::<CascadeEv, _>(
-      |_, next| {
-        Box::pin(async move {
-          let inner = next().await?;
-          Ok(format!("p-10({inner})"))
-        })
-      },
-      EventOptions::priority(-10),
-    )
-    .unwrap();
-  let _c3 = root
-    .on_cascade_async::<CascadeEv, _>(
-      |_, next| {
-        Box::pin(async move {
-          let inner = next().await?;
-          Ok(format!("p0({inner})"))
-        })
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
+  let _c: Vec<_> = [("p10", EventOptions::priority(10)), ("p-10", EventOptions::priority(-10)), ("p0", EventOptions::default())]
+    .into_iter()
+    .map(|(tag, opt)| {
+      root
+        .on_cascade_async::<CascadeEv, _>(
+          move |_, next| {
+            Box::pin(async move {
+              let inner = next().await?;
+              Ok(format!("{tag}({inner})"))
+            })
+          },
+          opt,
+        )
+        .unwrap()
+    })
+    .collect();
   let out = root.cascade_async::<CascadeEv, _>(Arc::new("x".into()), || Box::pin(async { Ok("core".into()) })).await.unwrap();
   assert_eq!(out, "p-10(p0(p10(core)))");
 }
@@ -739,7 +689,6 @@ async fn mutable_sync_and_async_payloads_stop_propagation_isolation_and_mismatch
 
 #[tokio::test]
 async fn listener_introspection_metadata_scopes_cleanup_and_serde_roundtrip() {
-  use cordis_core::prelude::{EventControl, EventListenerKind, EventSubscriber, EventSubscriptions, ListenerInfo, MutAsyncMode, MutSyncMode};
   let _ = (std::any::type_name::<MutSyncMode>(), std::any::type_name::<MutAsyncMode>(), EventControl::default());
   fn _assert_prelude_exports<S: EventSubscriber>(_: &EventSubscriptions<'_>, _: S) {}
 
@@ -821,8 +770,6 @@ async fn listener_introspection_metadata_scopes_cleanup_and_serde_roundtrip() {
 
 #[tokio::test]
 async fn event_subscriber_grouping_rollback_and_fiber_disposal() {
-  use cordis_core::{EventSubscriber, EventSubscriptions};
-
   struct MultiSub {
     log: Arc<Mutex<Vec<&'static str>>>,
     extra: Option<cordis_core::Disposable>,
@@ -939,20 +886,8 @@ async fn event_subscriber_grouping_rollback_and_fiber_disposal() {
 
 #[test]
 fn per_topic_snapshot_isolation_and_concurrent_churn() {
-  struct ChurnA;
-  impl EventKey for ChurnA {
-    const NAME: &'static str = "churn.a";
-    type Mode = SyncMode;
-    type Payload = i32;
-    type Output = ();
-  }
-  struct ChurnB;
-  impl EventKey for ChurnB {
-    const NAME: &'static str = "churn.b";
-    type Mode = SyncMode;
-    type Payload = i32;
-    type Output = ();
-  }
+  cordis_core::event_key!(ChurnA => "churn.a", i32);
+  cordis_core::event_key!(ChurnB => "churn.b", i32);
 
   let root = Context::new();
   let hits = Arc::new(AtomicUsize::new(0));
@@ -1160,8 +1095,6 @@ async fn introspection_ids_priority_has_any_hooks_once_count_and_emit_async_with
 
 #[tokio::test]
 async fn traced_dispatch_sync_mut_async_mut_async_reports_and_serde() {
-  use cordis_core::prelude::{DispatchReport, EventListenerKind, ListenerTrace, SkipReason, SkippedListener};
-
   let root = Context::new();
   let child = root.with_child_scope();
 
@@ -1266,9 +1199,6 @@ async fn traced_dispatch_sync_mut_async_mut_async_reports_and_serde() {
 
 #[tokio::test]
 async fn traced_mut_async_errors_and_post_stop_skip_attribution() {
-  use cordis_core::prelude::SkipReason;
-  use std::sync::atomic::AtomicBool;
-
   // 1. MutAsync listener error preserves DispatchReport, prior traces, and cleans up fired once hook while leaving later once hooks intact.
   let root = Context::new();
   let later_once_ran = Arc::new(AtomicUsize::new(0));
@@ -1958,8 +1888,6 @@ fn fast_sync_slice_hot_path_mid_emit_disposal_panic_isolation_and_bail_compat() 
 
 #[test]
 fn wildcard_introspection_event_names_listeners_count_has_hooks_and_priority() {
-  use cordis_core::EventListenerKind;
-
   let root = Context::new();
   let child = root.with_child_scope();
 
@@ -2077,8 +2005,6 @@ cordis_core::event_key!(AsyncBailWrongMode => "test/async-bail", SyncMode, i32, 
 
 #[tokio::test]
 async fn mismatched_emits_and_bails_preserve_once_listeners_across_all_dispatchers() {
-  use cordis_core::prelude::SkipReason;
-
   // 1. Sync `once`: payload mismatch and mode mismatch preserve the listener.
   let root = Context::new();
   let sync_hits = Arc::new(AtomicUsize::new(0));
@@ -2552,8 +2478,6 @@ cordis_core::event_key!(JobDoneAsync => "job.done.async", AsyncMode, (u64, Strin
 
 #[tokio::test]
 async fn async_wildcard_priority_ordering_once_error_panic_and_subscriptions() {
-  use cordis_core::prelude::{AsyncWildcardEvent, EventListenerKind, EventSubscriber, EventSubscriptions};
-
   // Verify Debug, Clone, downcast_payload, and into_payload on AsyncWildcardEvent.
   let sample = AsyncWildcardEvent { name: OrderCreatedAsync::NAME, payload: Arc::new((7_u64, "ok".to_owned())) };
   assert!(format!("{sample:?}").contains("order.created"));
@@ -3014,9 +2938,6 @@ async fn wait_for_when_and_wait_for_async_when_filtering_disposal_abort_drop_and
 
 #[tokio::test]
 async fn wait_for_when_and_wait_for_async_when_predicate_panic_cleanup() {
-  use std::sync::Barrier;
-  use std::sync::atomic::AtomicBool;
-
   let root = Context::new();
 
   // 1. Sync wait_for_when: panicking predicate disposes listener immediately, resolves waiter future, and returns panic error to emitter.
@@ -3102,9 +3023,6 @@ async fn wait_for_when_and_wait_for_async_when_predicate_panic_cleanup() {
 
 #[tokio::test]
 async fn traced_mut_async_error_skip_attribution_and_prior_error_serde() {
-  use cordis_core::prelude::SkipReason;
-  use std::sync::atomic::AtomicBool;
-
   assert_eq!(postcard_roundtrip(&SkipReason::PriorError), SkipReason::PriorError);
 
   let root = Context::new();
@@ -3242,8 +3160,6 @@ async fn traced_mut_async_error_skip_attribution_and_prior_error_serde() {
 
 #[tokio::test]
 async fn concurrent_wildcard_epoch_monotonicity() {
-  use std::sync::Barrier;
-
   for round in 0..16 {
     let root = Context::new();
     let _exact_sync = root.on::<Ping, _>(|_| Ok(()), EventOptions::default()).unwrap();
