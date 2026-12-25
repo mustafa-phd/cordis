@@ -71,6 +71,10 @@ pub enum SchemaType {
     min: Option<i64>,
     max: Option<i64>,
   },
+  OneOf {
+    #[serde(with = "guarded_schema_seq")]
+    variants: Vec<SchemaType>,
+  },
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -248,6 +252,7 @@ impl SchemaType {
       Self::Array { .. } => "array",
       Self::Object { .. } => "object",
       Self::Union { .. } => "union",
+      Self::OneOf { .. } => "oneOf",
       Self::Optional { .. } => "optional",
       Self::Map { .. } => "map",
     }
@@ -271,7 +276,7 @@ impl SchemaType {
       obj(e)
     };
     let type_name = match self {
-      Self::Union { .. } | Self::Optional { .. } => None,
+      Self::Union { .. } | Self::OneOf { .. } | Self::Optional { .. } => None,
       Self::Number { integer: true, .. } | Self::Integer { .. } => Some("integer"),
       Self::Map { .. } => Some("object"),
       _ => Some(self.name()),
@@ -313,6 +318,7 @@ impl SchemaType {
         push_opt(out, "additionalProperties", (*strict).then_some(V::Bool(false)));
       }
       Self::Union { variants } => out.push(("anyOf".into(), V::Array(variants.iter().map(node).collect()))),
+      Self::OneOf { variants } => out.push(("oneOf".into(), V::Array(variants.iter().map(node).collect()))),
       Self::Optional { inner } => out.push(("anyOf".into(), V::Array(vec![node(inner), obj(vec![("type".into(), V::String("null".into()))])]))),
       Self::Map { values } => out.push(("additionalProperties".into(), node(values))),
     }
@@ -323,6 +329,61 @@ impl SchemaType {
     };
     let mut ctx = ImportCtx { root, active_refs: vec!["#"], segs: Vec::with_capacity(16), nodes: 0, max_depth: 0, ref_cache: HashMap::new() };
     ctx.parse_object_node(root, 0)
+  }
+}
+
+const KW_REF: u16 = 1 << 0;
+const KW_ANY_OF: u16 = 1 << 1;
+const KW_ONE_OF: u16 = 1 << 2;
+const KW_TYPE: u16 = 1 << 3;
+const KW_CONST: u16 = 1 << 4;
+const KW_ENUM: u16 = 1 << 5;
+const KW_MINIMUM: u16 = 1 << 6;
+const KW_MAXIMUM: u16 = 1 << 7;
+const KW_MIN_LEN: u16 = 1 << 8;
+const KW_MAX_LEN: u16 = 1 << 9;
+const KW_ITEMS: u16 = 1 << 10;
+const KW_MAX_ITEMS: u16 = 1 << 11;
+const KW_PROPERTIES: u16 = 1 << 12;
+const KW_REQUIRED: u16 = 1 << 13;
+const KW_ADDL_PROPS: u16 = 1 << 14;
+
+/// Standard non-validating JSON Schema metadata/annotation keywords allowed on any schema object.
+fn is_metadata_keyword(k: &str) -> bool {
+  matches!(k, "title" | "description" | "default" | "$schema" | "$id" | "$defs" | "definitions" | "examples" | "$comment" | "deprecated" | "readOnly" | "writeOnly")
+}
+fn keyword_bit(k: &str) -> u16 {
+  match k {
+    "$ref" => KW_REF,
+    "anyOf" => KW_ANY_OF,
+    "oneOf" => KW_ONE_OF,
+    "type" => KW_TYPE,
+    "const" => KW_CONST,
+    "enum" => KW_ENUM,
+    "minimum" => KW_MINIMUM,
+    "maximum" => KW_MAXIMUM,
+    "minLength" => KW_MIN_LEN,
+    "maxLength" => KW_MAX_LEN,
+    "items" => KW_ITEMS,
+    "maxItems" => KW_MAX_ITEMS,
+    "properties" => KW_PROPERTIES,
+    "required" => KW_REQUIRED,
+    "additionalProperties" => KW_ADDL_PROPS,
+    _ => 0,
+  }
+}
+fn is_map_object(obj: &ConfigObject) -> bool {
+  !obj.contains_key("properties") && matches!(obj.get("additionalProperties"), Some(ConfigValue::Object(_)))
+}
+fn allowed_keywords_for_type(ty: &str, obj: &ConfigObject) -> Option<u16> {
+  match ty {
+    "boolean" => Some(KW_TYPE),
+    "number" | "integer" => Some(KW_TYPE | KW_MINIMUM | KW_MAXIMUM),
+    "string" => Some(KW_TYPE | KW_MIN_LEN | KW_MAX_LEN | KW_CONST | KW_ENUM),
+    "array" => Some(KW_TYPE | KW_ITEMS | KW_MAX_ITEMS),
+    "object" if is_map_object(obj) => Some(KW_TYPE | KW_ADDL_PROPS),
+    "object" => Some(KW_TYPE | KW_PROPERTIES | KW_REQUIRED | KW_ADDL_PROPS),
+    _ => None,
   }
 }
 
@@ -385,6 +446,18 @@ impl<'a> ImportCtx<'a> {
     };
     self.parse_object_node(obj, depth)
   }
+  fn reject_disallowed_keywords(&mut self, obj: &'a ConfigObject, seen: u16, allowed: u16, context: &str) -> Result<(), SchemaError> {
+    if seen & !allowed == 0 {
+      return Ok(());
+    }
+    for (k, _) in obj.as_slice() {
+      let bit = keyword_bit(k);
+      if bit != 0 && (bit & !allowed) != 0 {
+        return Err(self.err_at(ImportSeg::Field(k), format!("unsupported \"{k}\" keyword on {context}")));
+      }
+    }
+    Ok(())
+  }
   fn parse_object_node(&mut self, obj: &'a ConfigObject, depth: usize) -> Result<SchemaType, SchemaError> {
     if depth >= MAX_SCHEMA_DEPTH {
       return Err(self.err(format!("schema nesting depth exceeded (limit: {MAX_SCHEMA_DEPTH})")));
@@ -394,43 +467,47 @@ impl<'a> ImportCtx<'a> {
     }
     self.nodes += 1;
     self.max_depth = self.max_depth.max(depth);
-    let (mut ref_val, mut any_of, mut one_of, mut type_val, mut const_val) = (None, None, None, None, None);
-    let (mut has_enum, mut has_obj, mut has_items) = (false, false, false);
+    let (mut ref_val, mut any_of, mut one_of, mut type_val) = (None, None, None, None);
+    let mut seen: u16 = 0;
     for (k, v) in obj.as_slice() {
-      match k.as_str() {
-        "$ref" => ref_val = Some(v),
-        "anyOf" => any_of = Some(v),
-        "oneOf" => one_of = Some(v),
-        "type" => type_val = Some(v),
-        "const" => const_val = Some(v),
-        "enum" => has_enum = true,
-        "properties" | "additionalProperties" => has_obj = true,
-        "items" => has_items = true,
-        _ => {}
+      let bit = keyword_bit(k);
+      if bit != 0 {
+        seen |= bit;
+        match bit {
+          KW_REF => ref_val = Some(v),
+          KW_ANY_OF => any_of = Some(v),
+          KW_ONE_OF => one_of = Some(v),
+          KW_TYPE => type_val = Some(v),
+          _ => {}
+        }
+      } else if !is_metadata_keyword(k) {
+        return Err(self.err_at(ImportSeg::Field(k), format!("unsupported JSON Schema keyword \"{k}\"")));
       }
     }
     if let Some(ref_val) = ref_val {
+      self.reject_disallowed_keywords(obj, seen, KW_REF, "$ref schema")?;
       return self.resolve_ref(ref_val, depth);
     }
     if let Some(any_of) = any_of {
-      return self.with_seg(ImportSeg::Field("anyOf"), |c| c.parse_union_keyword(any_of, depth));
+      self.reject_disallowed_keywords(obj, seen, KW_ANY_OF, "anyOf schema")?;
+      return self.with_seg(ImportSeg::Field("anyOf"), |c| c.parse_union_keyword(any_of, false, depth));
     }
     if let Some(one_of) = one_of {
-      return self.with_seg(ImportSeg::Field("oneOf"), |c| c.parse_union_keyword(one_of, depth));
+      self.reject_disallowed_keywords(obj, seen, KW_ONE_OF, "oneOf schema")?;
+      return self.with_seg(ImportSeg::Field("oneOf"), |c| c.parse_union_keyword(one_of, true, depth));
     }
     if let Some(type_val) = type_val {
-      return self.parse_typed(obj, type_val, depth);
+      return self.parse_typed(obj, type_val, seen, depth);
     }
-    if let Some(const_val) = const_val {
-      return self.parse_const_string(const_val);
-    }
-    if has_enum {
+    if (seen & (KW_CONST | KW_ENUM)) != 0 {
+      self.reject_disallowed_keywords(obj, seen, KW_MIN_LEN | KW_MAX_LEN | KW_CONST | KW_ENUM, "string schema")?;
       return self.parse_string(obj);
     }
-    if has_obj {
-      return self.parse_object(obj, depth);
+    if (seen & (KW_PROPERTIES | KW_ADDL_PROPS)) != 0 {
+      return self.parse_object(obj, seen, depth);
     }
-    if has_items {
+    if (seen & KW_ITEMS) != 0 {
+      self.reject_disallowed_keywords(obj, seen, KW_ITEMS | KW_MAX_ITEMS, "array schema")?;
       return self.parse_array(obj, depth);
     }
     Err(self.err("schema object must specify \"type\", \"$ref\", \"anyOf\", \"oneOf\", \"const\", or \"enum\""))
@@ -500,18 +577,40 @@ impl<'a> ImportCtx<'a> {
     }
     res
   }
-  fn parse_union_keyword(&mut self, val: &'a ConfigValue, depth: usize) -> Result<SchemaType, SchemaError> {
+  fn classify_null_branch(&mut self, branch: &'a ConfigValue) -> Result<bool, SchemaError> {
+    let Some(obj) = branch.as_object_ref() else { return Ok(false) };
+    let (mut has_null_type, mut has_null_const) = (false, false);
+    let mut bad_key: Option<&'a str> = None;
+    for (k, v) in obj.as_slice() {
+      match k.as_str() {
+        "type" if v.as_str() == Some("null") => has_null_type = true,
+        "const" if v.is_null() => has_null_const = true,
+        k if is_metadata_keyword(k) => {}
+        _ => {
+          bad_key.get_or_insert(k.as_str());
+        }
+      }
+    }
+    if has_null_type || has_null_const {
+      if let Some(bad) = bad_key {
+        return Err(self.err_at(ImportSeg::Field(bad), format!("unsupported \"{bad}\" keyword on null schema")));
+      }
+      return Ok(true);
+    }
+    Ok(false)
+  }
+  fn parse_union_keyword(&mut self, val: &'a ConfigValue, exclusive: bool, depth: usize) -> Result<SchemaType, SchemaError> {
     let Some(branches) = val.as_array() else {
       return Err(self.err(format!("expected array of schemas, got {}", val.kind())));
     };
     if branches.is_empty() {
       return Err(self.err("union schema array must not be empty"));
     }
-    let mut has_null = false;
+    let mut null_count: usize = 0;
     let mut non_null = Vec::with_capacity(branches.len());
     for (i, branch) in branches.iter().enumerate() {
-      if is_null_schema(branch) {
-        has_null = true;
+      if self.with_seg(ImportSeg::Index(i), |c| c.classify_null_branch(branch))? {
+        null_count += 1;
       } else {
         non_null.push(self.with_seg(ImportSeg::Index(i), |c| c.parse_value(branch, depth + 1))?);
       }
@@ -519,18 +618,21 @@ impl<'a> ImportCtx<'a> {
     if non_null.is_empty() {
       return Err(self.err("standalone \"null\" type is not supported"));
     }
-    if has_null
+    if exclusive && (null_count > 1 || (null_count == 1 && non_null.iter().any(crate::eval::can_match_null))) {
+      return Err(self.err("ambiguous \"oneOf\" with overlapping \"null\" branches"));
+    }
+    if null_count > 0
       && non_null.len() == 1
       && let Some(inner) = non_null.pop()
     {
       return Ok(SchemaType::Optional { inner: Box::new(inner) });
     }
-    let union = SchemaType::Union { variants: non_null };
-    Ok(if has_null { SchemaType::Optional { inner: Box::new(union) } } else { union })
+    let union = if exclusive { SchemaType::OneOf { variants: non_null } } else { SchemaType::Union { variants: non_null } };
+    Ok(if null_count > 0 { SchemaType::Optional { inner: Box::new(union) } } else { union })
   }
-  fn parse_typed(&mut self, obj: &'a ConfigObject, type_val: &'a ConfigValue, depth: usize) -> Result<SchemaType, SchemaError> {
+  fn parse_typed(&mut self, obj: &'a ConfigObject, type_val: &'a ConfigValue, seen: u16, depth: usize) -> Result<SchemaType, SchemaError> {
     match type_val {
-      ConfigValue::String(t) => self.parse_single_type(obj, t, depth),
+      ConfigValue::String(t) => self.parse_single_type(obj, t, seen, true, depth),
       ConfigValue::Array(arr) => {
         if arr.is_empty() {
           return Err(self.err_at(ImportSeg::Field("type"), "\"type\" array must not be empty"));
@@ -551,11 +653,19 @@ impl<'a> ImportCtx<'a> {
           return Err(self.err_at(ImportSeg::Field("type"), "standalone \"null\" type is not supported"));
         }
         let inner = if non_null.len() == 1 {
-          self.parse_single_type(obj, non_null[0], depth)?
+          self.parse_single_type(obj, non_null[0], seen, true, depth)?
         } else {
+          let mut allowed: u16 = KW_TYPE;
+          for &t in &non_null {
+            let Some(bits) = allowed_keywords_for_type(t, obj) else {
+              return Err(self.err_at(ImportSeg::Field("type"), format!("unsupported schema type \"{t}\"")));
+            };
+            allowed |= bits & !(KW_CONST | KW_ENUM);
+          }
+          self.reject_disallowed_keywords(obj, seen, allowed, "multi-type schema")?;
           let mut variants = Vec::with_capacity(non_null.len());
           for t in non_null {
-            variants.push(self.parse_single_type(obj, t, depth)?);
+            variants.push(self.parse_single_type(obj, t, seen, false, depth)?);
           }
           SchemaType::Union { variants }
         };
@@ -564,9 +674,10 @@ impl<'a> ImportCtx<'a> {
       _ => Err(self.err_at(ImportSeg::Field("type"), format!("\"type\" must be a string or array of strings, got {}", type_val.kind()))),
     }
   }
-  fn parse_single_type(&mut self, obj: &'a ConfigObject, ty: &str, depth: usize) -> Result<SchemaType, SchemaError> {
-    if ty != "string" && obj.contains_key("const") {
-      return Err(self.err_at(ImportSeg::Field("const"), format!("unsupported \"const\" on \"{ty}\" schema")));
+  fn parse_single_type(&mut self, obj: &'a ConfigObject, ty: &str, seen: u16, check_keywords: bool, depth: usize) -> Result<SchemaType, SchemaError> {
+    if check_keywords && let Some(allowed) = allowed_keywords_for_type(ty, obj) {
+      let ctx = if ty == "object" && is_map_object(obj) { "map schema" } else { ty };
+      self.reject_disallowed_keywords(obj, seen, allowed, ctx)?;
     }
     match ty {
       "boolean" => Ok(SchemaType::Boolean),
@@ -574,7 +685,7 @@ impl<'a> ImportCtx<'a> {
       "integer" => self.parse_integer(obj),
       "string" => self.parse_string(obj),
       "array" => self.parse_array(obj, depth),
-      "object" => self.parse_object(obj, depth),
+      "object" => self.parse_object(obj, seen, depth),
       "null" => Err(self.err_at(ImportSeg::Field("type"), "standalone \"null\" type is not supported")),
       other => Err(self.err_at(ImportSeg::Field("type"), format!("unsupported schema type \"{other}\""))),
     }
@@ -608,6 +719,9 @@ impl<'a> ImportCtx<'a> {
       return Err(self.err(format!("minLength {lo} exceeds maxLength {hi}")));
     }
     let one_of = if let Some(cv) = obj.get("const") {
+      if obj.contains_key("enum") {
+        return Err(self.err_at(ImportSeg::Field("enum"), "cannot combine \"const\" and \"enum\""));
+      }
       let Some(s) = cv.as_str() else {
         return Err(self.err_at(ImportSeg::Field("const"), format!("unsupported non-string \"const\" value of type {}", cv.kind())));
       };
@@ -629,12 +743,6 @@ impl<'a> ImportCtx<'a> {
     };
     Ok(SchemaType::String { min_len, max_len, one_of })
   }
-  fn parse_const_string(&mut self, val: &'a ConfigValue) -> Result<SchemaType, SchemaError> {
-    let Some(s) = val.as_str() else {
-      return Err(self.err_at(ImportSeg::Field("const"), format!("unsupported non-string \"const\" value of type {}", val.kind())));
-    };
-    Ok(SchemaType::String { min_len: None, max_len: None, one_of: Some(vec![s.to_owned()]) })
-  }
   fn parse_array(&mut self, obj: &'a ConfigObject, depth: usize) -> Result<SchemaType, SchemaError> {
     let Some(items_val) = obj.get("items") else {
       return Err(self.err("array schema requires \"items\""));
@@ -643,14 +751,18 @@ impl<'a> ImportCtx<'a> {
     let max_items = obj.get("maxItems").map(|v| self.parse_usize_bound("maxItems", v)).transpose()?;
     Ok(SchemaType::Array { items: Box::new(items), max_items })
   }
-  fn parse_object(&mut self, obj: &'a ConfigObject, depth: usize) -> Result<SchemaType, SchemaError> {
+  fn parse_object(&mut self, obj: &'a ConfigObject, seen: u16, depth: usize) -> Result<SchemaType, SchemaError> {
     let props_opt = obj.get("properties");
     let ap_opt = obj.get("additionalProperties");
     if props_opt.is_none()
       && let Some(ap_val @ ConfigValue::Object(_)) = ap_opt
     {
+      self.reject_disallowed_keywords(obj, seen, KW_TYPE | KW_ADDL_PROPS, "map schema")?;
       let values = self.with_seg(ImportSeg::Field("additionalProperties"), |c| c.parse_value(ap_val, depth + 1))?;
       return Ok(SchemaType::Map { values: Box::new(values) });
+    }
+    if (seen & KW_TYPE) == 0 {
+      self.reject_disallowed_keywords(obj, seen, KW_PROPERTIES | KW_REQUIRED | KW_ADDL_PROPS, "object schema")?;
     }
     let strict = match ap_opt {
       None | Some(ConfigValue::Bool(true)) => false,
@@ -726,10 +838,6 @@ impl<'a> ImportCtx<'a> {
   }
 }
 
-fn is_null_schema(val: &ConfigValue) -> bool {
-  let Some(obj) = val.as_object_ref() else { return false };
-  obj.get("type").and_then(ConfigValue::as_str) == Some("null") || obj.get("const").is_some_and(ConfigValue::is_null)
-}
 fn unescape_pointer_segment(seg: &str) -> Result<Cow<'_, str>, &'static str> {
   if !seg.as_bytes().contains(&b'~') {
     return Ok(Cow::Borrowed(seg));

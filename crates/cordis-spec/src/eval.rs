@@ -277,6 +277,9 @@ fn detect_tag(variants: &[SchemaType]) -> Option<(&str, u64, TagLookup<'_>)> {
   }
   None
 }
+pub(super) fn can_match_null(s: &SchemaType) -> bool {
+  (compute_kind_mask(s, 0) & 1) != 0
+}
 fn compute_kind_mask(s: &SchemaType, d: usize) -> u8 {
   if d >= MAX_SCHEMA_DEPTH {
     return 63;
@@ -288,7 +291,7 @@ fn compute_kind_mask(s: &SchemaType, d: usize) -> u8 {
     SchemaType::Array { .. } => 16,
     SchemaType::Object { .. } | SchemaType::Map { .. } => 32,
     SchemaType::Optional { inner } => 1 | compute_kind_mask(inner, d + 1),
-    SchemaType::Union { variants } => variants.iter().fold(0u8, |acc, v| acc | compute_kind_mask(v, d + 1)),
+    SchemaType::Union { variants } | SchemaType::OneOf { variants } => variants.iter().fold(0u8, |acc, v| acc | compute_kind_mask(v, d + 1)),
   }
 }
 #[inline]
@@ -408,7 +411,7 @@ fn eval_object<'a, const RESOLVE: bool, const SILENT: bool, const BUILD: bool>(
   }
   Ok(out.map_or(Cow::Borrowed(val), |e| Cow::Owned(ConfigValue::Object(ConfigObject::from_unique_entries(e)))))
 }
-fn eval_union<'a, const RESOLVE: bool, const SILENT: bool, const BUILD: bool>(
+fn eval_union<'a, const EXCLUSIVE: bool, const RESOLVE: bool, const SILENT: bool, const BUILD: bool>(
   variants: &'a [SchemaType], v: &'a ConfigValue, ctx: &mut EvalCtx<'a>, d: usize,
 ) -> Result<Cow<'a, ConfigValue>, EvalErr<'a>> {
   let (vbit, at_limit, plan_idx) = (val_bit(v), d + 1 >= MAX_SCHEMA_DEPTH, ctx.union_plan_idx(variants));
@@ -426,12 +429,27 @@ fn eval_union<'a, const RESOLVE: bool, const SILENT: bool, const BUILD: bool>(
       Some(None) => 0..0,
       None => 0..variants.len(),
     };
+    let mut matched_one: Option<Cow<'a, ConfigValue>> = None;
     for idx in range {
-      if (tagged.is_some() || at_limit || (ctx.unions[plan_idx].1.masks.get(idx) & vbit) != 0)
-        && let Ok(matched) = eval::<RESOLVE, true, BUILD>(&variants[idx], v, ctx, d + 1)
-      {
-        return Ok(matched);
+      if tagged.is_some() || at_limit || (ctx.unions[plan_idx].1.masks.get(idx) & vbit) != 0 {
+        if !EXCLUSIVE {
+          if let Ok(matched) = eval::<RESOLVE, true, BUILD>(&variants[idx], v, ctx, d + 1) {
+            return Ok(matched);
+          }
+        } else if matched_one.is_none() {
+          if let Ok(matched) = eval::<RESOLVE, true, BUILD>(&variants[idx], v, ctx, d + 1) {
+            if tagged.is_some() {
+              return Ok(matched);
+            }
+            matched_one = Some(matched);
+          }
+        } else if eval::<RESOLVE, true, false>(&variants[idx], v, ctx, d + 1).is_ok() {
+          return fail::<_, SILENT>(|| format!("value matched more than one oneOf variant for a {}", v.kind()));
+        }
       }
+    }
+    if let Some(matched) = matched_one {
+      return Ok(matched);
     }
   }
   if SILENT {
@@ -500,7 +518,8 @@ fn eval<'a, const RESOLVE: bool, const SILENT: bool, const BUILD: bool>(schema: 
       Ok(out.map_or(Cow::Borrowed(val), |e| Cow::Owned(V::Object(ConfigObject::from_unique_entries(e)))))
     }
     (SchemaType::Optional { inner }, v) => eval::<RESOLVE, SILENT, BUILD>(inner, v, ctx, d + 1),
-    (SchemaType::Union { variants }, v) => eval_union::<RESOLVE, SILENT, BUILD>(variants, v, ctx, d),
+    (SchemaType::Union { variants }, v) => eval_union::<false, RESOLVE, SILENT, BUILD>(variants, v, ctx, d),
+    (SchemaType::OneOf { variants }, v) => eval_union::<true, RESOLVE, SILENT, BUILD>(variants, v, ctx, d),
     (_, got) => fail::<_, SILENT>(|| format!("expected {}, got {}", schema.name(), got.kind())),
   }
 }
@@ -653,6 +672,7 @@ enum CompiledNode {
   Array { items: u32, max_items: Option<usize> },
   Object(Box<CompiledObject>),
   Union(Box<CompiledUnion>),
+  OneOf(Box<CompiledUnion>),
   Optional { inner: u32 },
   Map { values: u32 },
 }
@@ -665,6 +685,7 @@ impl CompiledNode {
       Self::Array { .. } => "array",
       Self::Object(_) => "object",
       Self::Union(_) => "union",
+      Self::OneOf(_) => "oneOf",
       Self::Optional { .. } => "optional",
       Self::Map { .. } => "map",
     }
@@ -702,14 +723,15 @@ impl CompiledSchema {
         let lookup = (cfields.len() > OBJECT_FIELD_HASH_THRESHOLD).then(|| SlotTable::build(cfields.len(), |i| hash_str(&cfields[i].name)));
         CompiledNode::Object(Box::new(CompiledObject { fields: cfields, strict: *strict, lookup, req_mask, def_mask }))
       }
-      SchemaType::Union { variants } => {
+      SchemaType::Union { variants } | SchemaType::OneOf { variants } => {
         let (all_mask, masks) = Masks::from_variants(variants);
         let tag = detect_tag(variants).map(|(field, hash, lookup)| match lookup {
           TagLookup::Linear(entries) => CompiledTag { field: field.to_owned(), hash, entries: entries.into_iter().map(|(k, i)| (k.to_owned(), i)).collect(), table: None },
           TagLookup::Hashed { entries, table } => CompiledTag { field: field.to_owned(), hash, entries: entries.into_iter().map(|(k, i)| (k.to_owned(), i)).collect(), table: Some(table) },
         });
         let cvariants = variants.iter().map(|v| Self::compile_node(v, nodes)).collect();
-        CompiledNode::Union(Box::new(CompiledUnion { variants: cvariants, all_mask, masks, tag }))
+        let compiled = Box::new(CompiledUnion { variants: cvariants, all_mask, masks, tag });
+        if matches!(schema, SchemaType::OneOf { .. }) { CompiledNode::OneOf(compiled) } else { CompiledNode::Union(compiled) }
       }
     };
     nodes[idx] = node;
@@ -777,7 +799,9 @@ impl CompiledSchema {
     }
     Ok(out.map_or(Cow::Borrowed(val), |e| Cow::Owned(ConfigValue::Object(ConfigObject::from_unique_entries(e)))))
   }
-  fn eval_union<'a, const RESOLVE: bool, const SILENT: bool, const BUILD: bool>(&'a self, u: &'a CompiledUnion, v: &'a ConfigValue, d: usize) -> Result<Cow<'a, ConfigValue>, EvalErr<'a>> {
+  fn eval_union<'a, const EXCLUSIVE: bool, const RESOLVE: bool, const SILENT: bool, const BUILD: bool>(
+    &'a self, u: &'a CompiledUnion, v: &'a ConfigValue, d: usize,
+  ) -> Result<Cow<'a, ConfigValue>, EvalErr<'a>> {
     let (vbit, at_limit) = (val_bit(v), d + 1 >= MAX_SCHEMA_DEPTH);
     let tagged = match (&u.tag, v) {
       (Some(t), ConfigValue::Object(entries)) => Some(entries.pos_hashed(&t.field, t.hash).and_then(|i| entries[i].1.as_str()).and_then(|s| t.get(s))),
@@ -789,12 +813,27 @@ impl CompiledSchema {
         Some(None) => 0..0,
         None => 0..u.variants.len(),
       };
+      let mut matched_one: Option<Cow<'a, ConfigValue>> = None;
       for idx in range {
-        if (tagged.is_some() || at_limit || (u.masks.get(idx) & vbit) != 0)
-          && let Ok(matched) = self.eval_node::<RESOLVE, true, BUILD>(u.variants[idx], v, d + 1)
-        {
-          return Ok(matched);
+        if tagged.is_some() || at_limit || (u.masks.get(idx) & vbit) != 0 {
+          if !EXCLUSIVE {
+            if let Ok(matched) = self.eval_node::<RESOLVE, true, BUILD>(u.variants[idx], v, d + 1) {
+              return Ok(matched);
+            }
+          } else if matched_one.is_none() {
+            if let Ok(matched) = self.eval_node::<RESOLVE, true, BUILD>(u.variants[idx], v, d + 1) {
+              if tagged.is_some() {
+                return Ok(matched);
+              }
+              matched_one = Some(matched);
+            }
+          } else if self.eval_node::<RESOLVE, true, false>(u.variants[idx], v, d + 1).is_ok() {
+            return fail::<_, SILENT>(|| format!("value matched more than one oneOf variant for a {}", v.kind()));
+          }
         }
+      }
+      if let Some(matched) = matched_one {
+        return Ok(matched);
       }
     }
     if SILENT {
@@ -864,7 +903,8 @@ impl CompiledSchema {
         Ok(out.map_or(Cow::Borrowed(val), |e| Cow::Owned(V::Object(ConfigObject::from_unique_entries(e)))))
       }
       (CompiledNode::Optional { inner }, v) => self.eval_node::<RESOLVE, SILENT, BUILD>(*inner, v, d + 1),
-      (CompiledNode::Union(u), v) => self.eval_union::<RESOLVE, SILENT, BUILD>(u, v, d),
+      (CompiledNode::Union(u), v) => self.eval_union::<false, RESOLVE, SILENT, BUILD>(u, v, d),
+      (CompiledNode::OneOf(u), v) => self.eval_union::<true, RESOLVE, SILENT, BUILD>(u, v, d),
       (_, got) => fail::<_, SILENT>(|| format!("expected {}, got {}", node.name(), got.kind())),
     }
   }

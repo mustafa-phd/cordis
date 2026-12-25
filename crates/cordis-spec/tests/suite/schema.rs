@@ -622,7 +622,7 @@ fn json_schema_import_schemars_defs_ref_oneof_const_and_nullables() {
   let SchemaType::Object { fields, strict } = &schema else { panic!("expected Object") };
   assert!(*strict);
   assert_eq!(fields["primary"].description.as_deref(), Some("Primary endpoint"));
-  let SchemaType::Union { variants } = &fields["transport"].schema else { panic!("expected Union") };
+  let SchemaType::OneOf { variants } = &fields["transport"].schema else { panic!("expected OneOf") };
   let SchemaType::Object { fields: tcp_fields, .. } = &variants[0] else { panic!("expected Object") };
   assert_eq!((&tcp_fields["kind"].schema, tcp_fields["kind"].required, &tcp_fields["kind"].default), (&SchemaType::one_of(["tcp"]), true, &None));
 
@@ -819,7 +819,11 @@ fn json_schema_import_typed_arrays_and_union_keywords() {
       ]
     });
     let schema = SchemaType::from_json_schema(&doc).unwrap();
-    assert!(matches!(&schema, SchemaType::Optional { inner } if matches!(inner.as_ref(), SchemaType::Union { variants } if variants.len() == 2)));
+    if kw == "oneOf" {
+      assert!(matches!(&schema, SchemaType::Optional { inner } if matches!(inner.as_ref(), SchemaType::OneOf { variants } if variants.len() == 2)));
+    } else {
+      assert!(matches!(&schema, SchemaType::Optional { inner } if matches!(inner.as_ref(), SchemaType::Union { variants } if variants.len() == 2)));
+    }
     assert!(schema.validate(&cfg_val!(null)).is_ok() && schema.validate(&cfg_val!(3)).is_ok());
     assert!(schema.validate(&cfg_val!({ "host" => "localhost" })).is_ok());
     assert!(schema.validate(&cfg_val!(0)).is_err() && schema.validate(&cfg_val!(true)).is_err());
@@ -1049,4 +1053,219 @@ fn json_schema_import_shared_ref_dag_memoization_cycles_and_bomb_guard() {
   });
   let depth_err = SchemaType::from_json_schema(&depth_cache_doc).unwrap_err();
   assert!(depth_err.message.contains("nesting depth exceeded"), "expected depth error on cached ref, got: {depth_err}");
+}
+
+#[test]
+fn json_schema_import_fails_closed_on_unsupported_sibling_and_mismatched_constraints() {
+  let assert_err = |doc: &ConfigValue, expected_path: &str, needle: &str| {
+    let err = SchemaType::from_json_schema(doc).expect_err(&format!("expected import error for {doc:?}"));
+    assert_eq!(err.path, expected_path, "unexpected path in: {err}");
+    assert!(err.message.contains(needle), "expected {needle:?} in: {err}");
+  };
+
+  // 1. Unsupported numeric, string, array, object, and composition/conditional keywords.
+  for (doc, path, kw) in [
+    // Numeric
+    (cfg_val!({ "type" => "number", "exclusiveMinimum" => 0 }), "$.exclusiveMinimum", "exclusiveMinimum"),
+    (cfg_val!({ "type" => "number", "exclusiveMaximum" => 10 }), "$.exclusiveMaximum", "exclusiveMaximum"),
+    (cfg_val!({ "type" => "integer", "multipleOf" => 2 }), "$.multipleOf", "multipleOf"),
+    // String
+    (cfg_val!({ "type" => "string", "pattern" => "^[a-z]+$" }), "$.pattern", "pattern"),
+    (cfg_val!({ "type" => "string", "format" => "email" }), "$.format", "format"),
+    (cfg_val!({ "type" => "string", "contentEncoding" => "base64" }), "$.contentEncoding", "contentEncoding"),
+    (cfg_val!({ "type" => "string", "contentMediaType" => "application/json" }), "$.contentMediaType", "contentMediaType"),
+    (cfg_val!({ "type" => "string", "contentSchema" => { "type" => "object" } }), "$.contentSchema", "contentSchema"),
+    // Array
+    (cfg_val!({ "type" => "array", "items" => { "type" => "string" }, "minItems" => 1 }), "$.minItems", "minItems"),
+    (cfg_val!({ "type" => "array", "items" => { "type" => "string" }, "uniqueItems" => true }), "$.uniqueItems", "uniqueItems"),
+    (cfg_val!({ "type" => "array", "items" => { "type" => "string" }, "prefixItems" => [{ "type" => "string" }] }), "$.prefixItems", "prefixItems"),
+    (cfg_val!({ "type" => "array", "items" => { "type" => "string" }, "contains" => { "type" => "string" } }), "$.contains", "contains"),
+    (cfg_val!({ "type" => "array", "items" => { "type" => "string" }, "minContains" => 1 }), "$.minContains", "minContains"),
+    (cfg_val!({ "type" => "array", "items" => { "type" => "string" }, "maxContains" => 2 }), "$.maxContains", "maxContains"),
+    (cfg_val!({ "type" => "array", "items" => { "type" => "string" }, "additionalItems" => false }), "$.additionalItems", "additionalItems"),
+    // Object
+    (cfg_val!({ "type" => "object", "properties" => {}, "minProperties" => 1 }), "$.minProperties", "minProperties"),
+    (cfg_val!({ "type" => "object", "properties" => {}, "maxProperties" => 5 }), "$.maxProperties", "maxProperties"),
+    (cfg_val!({ "type" => "object", "patternProperties" => { "^x-" => { "type" => "string" } } }), "$.patternProperties", "patternProperties"),
+    (cfg_val!({ "type" => "object", "propertyNames" => { "minLength" => 1 } }), "$.propertyNames", "propertyNames"),
+    // Composition / conditional / unevaluated / dependencies
+    (cfg_val!({ "allOf" => [{ "type" => "string" }] }), "$.allOf", "allOf"),
+    (cfg_val!({ "not" => { "type" => "null" } }), "$.not", "not"),
+    (cfg_val!({ "type" => "object", "if" => { "type" => "object" }, "then" => { "type" => "object" }, "else" => { "type" => "object" } }), "$.if", "if"),
+    (cfg_val!({ "type" => "object", "dependentRequired" => { "a" => ["b"] } }), "$.dependentRequired", "dependentRequired"),
+    (cfg_val!({ "type" => "object", "dependentSchemas" => { "a" => { "type" => "object" } } }), "$.dependentSchemas", "dependentSchemas"),
+    (cfg_val!({ "type" => "object", "dependencies" => { "a" => ["b"] } }), "$.dependencies", "dependencies"),
+    (cfg_val!({ "type" => "object", "unevaluatedProperties" => false }), "$.unevaluatedProperties", "unevaluatedProperties"),
+    (cfg_val!({ "type" => "array", "items" => { "type" => "boolean" }, "unevaluatedItems" => false }), "$.unevaluatedItems", "unevaluatedItems"),
+  ] {
+    assert_err(&doc, path, kw);
+  }
+
+  // 2. Sibling validation constraints alongside `$ref`, `anyOf`, `oneOf`, and null branches.
+  for (doc, path, kw) in [
+    (cfg_val!({ "$defs" => { "S" => { "type" => "string" } }, "$ref" => "#/$defs/S", "minLength" => 3 }), "$.minLength", "minLength"),
+    (cfg_val!({ "$defs" => { "N" => { "type" => "integer" } }, "$ref" => "#/$defs/N", "minimum" => 1 }), "$.minimum", "minimum"),
+    (cfg_val!({ "$defs" => { "O" => { "type" => "object" } }, "$ref" => "#/$defs/O", "required" => ["a"] }), "$.required", "required"),
+    (cfg_val!({ "anyOf" => [{ "type" => "string" }, { "type" => "integer" }], "minLength" => 1 }), "$.minLength", "minLength"),
+    (cfg_val!({ "anyOf" => [{ "type" => "string" }], "oneOf" => [{ "type" => "integer" }] }), "$.oneOf", "oneOf"),
+    (cfg_val!({ "oneOf" => [{ "type" => "string" }, { "type" => "integer" }], "minimum" => 0 }), "$.minimum", "minimum"),
+    (cfg_val!({ "oneOf" => [{ "type" => "string" }], "type" => "string" }), "$.type", "type"),
+    (cfg_val!({ "anyOf" => [{ "type" => "string" }, { "type" => "null", "not" => { "type" => "null" } }] }), "$.anyOf[1].not", "not"),
+    (cfg_val!({ "oneOf" => [{ "type" => "string" }, { "const" => null, "minimum" => 1 }] }), "$.oneOf[1].minimum", "minimum"),
+    (cfg_val!({ "type" => "string", "const" => "a", "enum" => ["a", "b"] }), "$.enum", "cannot combine"),
+    (cfg_val!({ "type" => ["string", "integer"], "enum" => ["a", "b"] }), "$.enum", "enum"),
+    (cfg_val!({ "type" => ["string", "integer"], "const" => "a" }), "$.const", "const"),
+  ] {
+    assert_err(&doc, path, kw);
+  }
+
+  // 3. `required` on map schemas (schema-valued `additionalProperties` without `properties`).
+  for doc in [
+    cfg_val!({ "type" => "object", "additionalProperties" => { "type" => "string" }, "required" => ["a"] }),
+    cfg_val!({ "additionalProperties" => { "type" => "integer" }, "required" => ["a"] }),
+    cfg_val!({ "type" => "object", "additionalProperties" => { "type" => "string" }, "required" => [] }),
+  ] {
+    assert_err(&doc, "$.required", "required");
+  }
+
+  // 4. Mismatched-type constraints.
+  for (doc, path, kw) in [
+    (cfg_val!({ "type" => "string", "minimum" => 1 }), "$.minimum", "minimum"),
+    (cfg_val!({ "type" => "string", "maximum" => 10 }), "$.maximum", "maximum"),
+    (cfg_val!({ "type" => "integer", "minLength" => 1 }), "$.minLength", "minLength"),
+    (cfg_val!({ "type" => "number", "maxLength" => 5 }), "$.maxLength", "maxLength"),
+    (cfg_val!({ "type" => "object", "items" => { "type" => "string" } }), "$.items", "items"),
+    (cfg_val!({ "type" => "array", "items" => { "type" => "string" }, "properties" => {} }), "$.properties", "properties"),
+    (cfg_val!({ "type" => "boolean", "minimum" => 0 }), "$.minimum", "minimum"),
+    (cfg_val!({ "type" => "boolean", "enum" => ["true"] }), "$.enum", "enum"),
+    (cfg_val!({ "type" => ["string", "integer"], "items" => { "type" => "boolean" } }), "$.items", "items"),
+    (cfg_val!({ "const" => "ok", "minimum" => 1 }), "$.minimum", "minimum"),
+    (cfg_val!({ "items" => { "type" => "string" }, "minLength" => 1 }), "$.minLength", "minLength"),
+    (cfg_val!({ "properties" => { "a" => { "type" => "string" } }, "maxItems" => 2 }), "$.maxItems", "maxItems"),
+  ] {
+    assert_err(&doc, path, kw);
+  }
+}
+
+#[test]
+fn json_schema_import_preserves_valid_metadata_and_annotation_keywords() {
+  let doc = cfg_val!({
+    "$schema" => DRAFT_2020_12,
+    "$id" => "https://example.com/config.schema.json",
+    "title" => "Root Config",
+    "description" => "Top-level configuration",
+    "$comment" => "Generated for test",
+    "deprecated" => false,
+    "readOnly" => false,
+    "writeOnly" => false,
+    "examples" => [{ "name" => "demo", "count" => 3 }],
+    "default" => { "name" => "demo", "count" => 1 },
+    "$defs" => {
+      "Name" => {
+        "title" => "Name",
+        "description" => "Resource name",
+        "$comment" => "non-empty",
+        "examples" => ["alpha"],
+        "type" => "string",
+        "minLength" => 1
+      }
+    },
+    "definitions" => {
+      "Count" => {
+        "type" => "integer",
+        "minimum" => 0,
+        "deprecated" => true,
+        "readOnly" => true
+      }
+    },
+    "type" => "object",
+    "additionalProperties" => false,
+    "properties" => {
+      "name" => { "$ref" => "#/$defs/Name", "title" => "Name Ref", "description" => "Ref description", "$comment" => "ref comment", "writeOnly" => true },
+      "count" => { "$ref" => "#/definitions/Count", "default" => 1 },
+      "opt" => {
+        "title" => "Optional Choice",
+        "anyOf" => [
+          { "type" => "string", "examples" => ["x"] },
+          { "type" => "null", "description" => "No value", "$comment" => "nullable" }
+        ]
+      },
+      "labels" => {
+        "title" => "Labels Map",
+        "type" => "object",
+        "additionalProperties" => { "type" => "string", "deprecated" => false }
+      }
+    },
+    "required" => ["name"]
+  });
+
+  let schema = SchemaType::from_json_schema(&doc).unwrap();
+  assert_compiled_parity(
+    &schema,
+    &[
+      cfg_val!({ "name" => "ok" }),
+      cfg_val!({ "name" => "ok", "count" => 5, "opt" => null, "labels" => { "env" => "prod" } }),
+      cfg_val!({ "name" => "" }),
+      cfg_val!({ "name" => "ok", "count" => -1 }),
+    ],
+  );
+}
+
+#[test]
+fn json_schema_oneof_enforces_exclusive_match_with_compiled_parity() {
+  // 1. Overlapping numeric ranges: [0..10] vs [5..15].
+  let range_doc = cfg_val!({
+    "oneOf" => [
+      { "type" => "integer", "minimum" => 0, "maximum" => 10 },
+      { "type" => "integer", "minimum" => 5, "maximum" => 15 }
+    ]
+  });
+  let range_schema = SchemaType::from_json_schema(&range_doc).unwrap();
+  assert!(matches!(&range_schema, SchemaType::OneOf { variants } if variants.len() == 2));
+  // Round-trip via to_json_schema preserves `oneOf`.
+  assert_eq!(SchemaType::from_json_schema(&range_schema.to_json_schema(None, None)).unwrap(), range_schema);
+
+  // Only 0..4 and 11..15 match exactly one branch; 5..10 match BOTH and must be rejected; <0 or >15 match NONE.
+  assert!(range_schema.validate(&cfg_val!(2)).is_ok());
+  assert!(range_schema.validate(&cfg_val!(12)).is_ok());
+  let overlap_err = range_schema.validate(&cfg_val!(7)).unwrap_err();
+  assert!(overlap_err.message.contains("more than one"), "expected multi-match error, got: {overlap_err}");
+  assert!(range_schema.validate(&cfg_val!(-1)).is_err());
+  assert!(range_schema.validate(&cfg_val!(20)).is_err());
+  assert_compiled_parity(&range_schema, &[cfg_val!(0), cfg_val!(4), cfg_val!(5), cfg_val!(7), cfg_val!(10), cfg_val!(11), cfg_val!(15), cfg_val!(-1), cfg_val!(16), cfg_val!("str")]);
+
+  // 2. Overlapping object branches (including defaults in resolve).
+  let obj_doc = cfg_val!({
+    "oneOf" => [
+      { "type" => "object", "properties" => { "a" => { "type" => "string" }, "d" => { "type" => "integer", "default" => 1 } }, "required" => ["a"] },
+      { "type" => "object", "properties" => { "b" => { "type" => "string" } }, "required" => ["b"] }
+    ]
+  });
+  let obj_schema = SchemaType::from_json_schema(&obj_doc).unwrap();
+  assert!(obj_schema.validate(&cfg_val!({ "a" => "x" })).is_ok());
+  assert!(obj_schema.validate(&cfg_val!({ "b" => "y" })).is_ok());
+  assert!(obj_schema.validate(&cfg_val!({ "a" => "x", "b" => "y" })).is_err());
+  assert!(obj_schema.validate(&cfg_val!({})).is_err());
+  assert_eq!(obj_schema.resolve(&cfg_val!({ "a" => "x" })).unwrap(), cfg_val!({ "a" => "x", "d" => 1 }));
+  assert!(obj_schema.resolve(&cfg_val!({ "a" => "x", "b" => "y" })).is_err());
+  assert_compiled_parity(&obj_schema, &[cfg_val!({ "a" => "x" }), cfg_val!({ "b" => "y" }), cfg_val!({ "a" => "x", "b" => "y" }), cfg_val!({}), cfg_val!(42)]);
+
+  // 3. Disjoint tagged oneOf (fast path) + compiled parity.
+  let tagged_doc = cfg_val!({
+    "oneOf" => [
+      { "type" => "object", "additionalProperties" => false, "properties" => { "kind" => { "const" => "a" }, "v" => { "type" => "integer" } }, "required" => ["kind", "v"] },
+      { "type" => "object", "additionalProperties" => false, "properties" => { "kind" => { "const" => "b" }, "s" => { "type" => "string" } }, "required" => ["kind", "s"] }
+    ]
+  });
+  let tagged_schema = SchemaType::from_json_schema(&tagged_doc).unwrap();
+  assert_compiled_parity(&tagged_schema, &[cfg_val!({ "kind" => "a", "v" => 1 }), cfg_val!({ "kind" => "b", "s" => "hi" }), cfg_val!({ "kind" => "c" }), cfg_val!({ "kind" => "a", "v" => "bad" })]);
+
+  // 4. Overlapping null branches in `oneOf` fail closed at import time.
+  for bad_null_oneof in
+    [cfg_val!({ "oneOf" => [{ "type" => "null" }, { "const" => null }, { "type" => "string" }] }), cfg_val!({ "oneOf" => [{ "type" => "null" }, { "type" => ["string", "null"] }] })]
+  {
+    let err = SchemaType::from_json_schema(&bad_null_oneof).expect_err("expected overlapping null oneOf error");
+    assert_eq!(err.path, "$.oneOf");
+    assert!(err.message.contains("overlapping \"null\""), "unexpected error: {err}");
+  }
 }
