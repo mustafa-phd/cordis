@@ -13,7 +13,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 pub use crate::envelope::SignedEnvelope;
 use crate::error::{IntegrityError, MAX_ML_DSA_65_CONTEXT_LEN, to_arr};
 use crate::hash::{Blake3Hash, blake3_hash};
-pub use crate::trust_store::{SignedTrustStoreUpdate, TRUST_STORE_UPDATE_VERSION, TrustStore, TrustStoreUpdate};
+pub use crate::trust_store::{KeyRoles, SignedTrustStoreUpdate, TRUST_STORE_UPDATE_VERSION, TrustStore, TrustStoreUpdate};
 
 pub const ML_DSA_65_PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
 pub const ML_DSA_65_SECRET_KEY_LEN: usize = ml_dsa_65::SK_LEN;

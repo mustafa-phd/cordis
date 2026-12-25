@@ -5,7 +5,7 @@ use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, decod
 use crate::error::{DecodeGuard, IntegrityError, check_version, map_decode_err, ser_err, version_err};
 use crate::hash::Blake3Hash;
 use crate::pqc::{MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, current_unix_secs, sign_digest};
-use crate::trust_store::TrustStore;
+use crate::trust_store::{KeyRoles, TrustStore};
 
 /// Generic versioned ML-DSA-65 signed envelope with pre-allocation version validation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +64,14 @@ impl<B> SignedEnvelope<B> {
   ) -> Result<Blake3Hash, IntegrityError> {
     check_version(self.version, expected_version, label)?;
     self.verify_resolved(store.resolve_key_at(&self.key_id, now_unix_secs)?, payload_digest, ctx)?;
+    Ok(self.key_id)
+  }
+  #[allow(clippy::too_many_arguments)]
+  pub fn verify_with_trust_store_for_role_at(
+    &self, expected_version: u16, store: &TrustStore, required_role: KeyRoles, now_unix_secs: u64, payload_digest: impl FnOnce(u16, &Blake3Hash, &B) -> Blake3Hash, ctx: &[u8], label: &str,
+  ) -> Result<Blake3Hash, IntegrityError> {
+    check_version(self.version, expected_version, label)?;
+    self.verify_resolved(store.resolve_key_for_role_at(&self.key_id, required_role, now_unix_secs)?, payload_digest, ctx)?;
     Ok(self.key_id)
   }
 }
