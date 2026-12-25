@@ -1533,3 +1533,140 @@ fn all_of_conjunction_sequential_defaults_and_zod_schemars_roundtrip() {
   // Empty allOf fails closed at import time.
   assert!(SchemaType::from_json_schema(&cfg_val!({ "allOf" => [] })).is_err());
 }
+
+#[test]
+fn compiled_compound_defaults_preserve_depth_limit_parity() {
+  let wrap_objects = |mut sch: SchemaType, mut val: ConfigValue, depth: usize| {
+    for _ in 0..depth {
+      sch = SchemaType::object().required_field("n", sch).build();
+      val = cfg_val!({ "n" => val });
+    }
+    (sch, val)
+  };
+
+  // Helper: place `field_schema` with `default_val` as an optional defaulted field on an object
+  // nested `outer_depth` levels deep (so the field's schema sits at depth `outer_depth + 1`).
+  // At `at_limit_outer`, both uncompiled and compiled `resolve` must accept; at `at_limit_outer + 1`,
+  // both must reject with identical depth errors.
+  let assert_default_boundary = |field_schema: SchemaType, default_val: ConfigValue, at_limit_outer: usize| {
+    let leaf_obj = SchemaType::object().field_with_default("def", field_schema, default_val).build();
+
+    let (ok_schema, ok_input) = wrap_objects(leaf_obj.clone(), cfg_val!({}), at_limit_outer);
+    assert!(ok_schema.resolve(&ok_input).is_ok(), "expected at-limit default to resolve at outer_depth={at_limit_outer}");
+    assert_compiled_parity(&ok_schema, &[ok_input]);
+
+    let (over_schema, over_input) = wrap_objects(leaf_obj, cfg_val!({}), at_limit_outer + 1);
+    let err = over_schema.resolve(&over_input).expect_err("expected over-limit default to fail");
+    assert!(err.message.contains("nesting depth exceeded"), "unexpected error: {err}");
+    assert_compiled_parity(&over_schema, &[over_input]);
+  };
+
+  // 1. Nested Optional wrappers (3 levels -> relative depth 3 for non-null, 0 for null).
+  let opt3 = SchemaType::integer().optional().optional().optional();
+  assert_default_boundary(opt3.clone(), cfg_val!(42), MAX_SCHEMA_DEPTH - 5);
+  assert_default_boundary(opt3, cfg_val!(null), MAX_SCHEMA_DEPTH - 2);
+
+  // 2. Union default (Union adds 1, nested Optional adds 2 -> relative depth 3).
+  let union_s = SchemaType::union([SchemaType::string(), SchemaType::integer().optional().optional()]);
+  assert_default_boundary(union_s, cfg_val!(7), MAX_SCHEMA_DEPTH - 5);
+
+  // 3. OneOf default (OneOf adds 1, nested Optional adds 2 -> relative depth 3).
+  let one_of_s = SchemaType::OneOf { variants: vec![SchemaType::string(), SchemaType::integer().optional().optional()] };
+  assert_default_boundary(one_of_s, cfg_val!(9), MAX_SCHEMA_DEPTH - 5);
+
+  // 4. AllOf default (AllOf adds 1, deeper branch adds 2 -> relative depth 3).
+  let all_of_s = SchemaType::all_of([SchemaType::integer_range(Some(0), None), SchemaType::integer_range(None, Some(100)).optional().optional()]);
+  assert_default_boundary(all_of_s, cfg_val!(10), MAX_SCHEMA_DEPTH - 5);
+
+  // 5. Nested compound defaults (outer object default relies on inner object field default).
+  let inner_defaulted = SchemaType::object().field_with_default("x", SchemaType::integer().optional(), cfg_val!(1)).build();
+  assert_default_boundary(inner_defaulted, cfg_val!({}), MAX_SCHEMA_DEPTH - 4);
+
+  // 6. Non-strict object default with deeply nested extra field (> MAX_SCHEMA_DEPTH) does not
+  //    overflow or diverge, while its known field still enforces the exact depth boundary.
+  let mut deep_extra = cfg_val!(1);
+  for _ in 0..(MAX_SCHEMA_DEPTH + 16) {
+    deep_extra = cfg_val!([deep_extra]);
+  }
+  let lenient_field = SchemaType::object().optional_field("known", SchemaType::integer().optional()).lenient().build();
+  let lenient_default = cfg_val!({ "known" => 5, "extra_deep" => deep_extra.clone() });
+  assert_default_boundary(lenient_field.clone(), lenient_default, MAX_SCHEMA_DEPTH - 4);
+
+  // When only the deeply nested extra field is present in the non-strict default, known field is not
+  // traversed, so depth is bounded by the object itself (relative depth 0).
+  assert_default_boundary(lenient_field, cfg_val!({ "extra_deep" => deep_extra }), MAX_SCHEMA_DEPTH - 2);
+}
+
+#[test]
+fn json_schema_import_multi_type_map_accepts_sibling_keywords_and_rejects_invalid() {
+  // 1. Multi-type map + string with sibling string constraints (`minLength`, `maxLength`, `format`).
+  let map_or_str_doc = cfg_val!({
+    "type" => ["object", "string"],
+    "additionalProperties" => { "type" => "integer", "minimum" => 0 },
+    "minLength" => 2,
+    "maxLength" => 10
+  });
+  let map_or_str = SchemaType::from_json_schema(&map_or_str_doc).unwrap();
+  assert_eq!(
+    map_or_str,
+    SchemaType::Union { variants: vec![SchemaType::map(SchemaType::integer_range(Some(0), None)), SchemaType::String { min_len: Some(2), max_len: Some(10), one_of: None, format: None },] }
+  );
+  check_cases(
+    &map_or_str,
+    &[cfg_val!("ok"), cfg_val!({ "a" => 1, "b" => 0 }), cfg_val!({})],
+    &[(cfg_val!("x"), "shorter than 2 chars"), (cfg_val!("waytoolongstring"), "longer than 10 chars"), (cfg_val!({ "a" => -1 }), "below the minimum"), (cfg_val!(42), "no union variant matched")],
+  );
+  assert_compiled_parity(&map_or_str, &[cfg_val!("ok"), cfg_val!("x"), cfg_val!({ "a" => 1 }), cfg_val!({ "a" => -1 }), cfg_val!(42)]);
+
+  // 2. Nullable multi-type map + string with format.
+  let nullable_doc = cfg_val!({
+    "type" => ["object", "string", "null"],
+    "additionalProperties" => { "type" => "boolean" },
+    "format" => "email"
+  });
+  let nullable_s = SchemaType::from_json_schema(&nullable_doc).unwrap();
+  assert_compiled_parity(&nullable_s, &[cfg_val!(null), cfg_val!("a@b.co"), cfg_val!("bad"), cfg_val!({ "k" => true }), cfg_val!({ "k" => 1 })]);
+  assert!(nullable_s.validate(&cfg_val!(null)).is_ok());
+  assert!(nullable_s.validate(&cfg_val!("a@b.co")).is_ok());
+  assert!(nullable_s.validate(&cfg_val!({ "k" => true })).is_ok());
+  assert!(nullable_s.validate(&cfg_val!("not-an-email")).is_err());
+
+  // 3. Multi-type map + number + array with sibling constraints for all three types.
+  let triple_doc = cfg_val!({
+    "type" => ["object", "number", "array"],
+    "additionalProperties" => { "type" => "string" },
+    "minimum" => 1.5,
+    "items" => { "type" => "integer" },
+    "minItems" => 1
+  });
+  let triple_s = SchemaType::from_json_schema(&triple_doc).unwrap();
+  assert_compiled_parity(&triple_s, &[cfg_val!({ "k" => "v" }), cfg_val!(2.5), cfg_val!(1.0), cfg_val!([1, 2]), cfg_val!([]), cfg_val!(true)]);
+  assert!(triple_s.validate(&cfg_val!({ "k" => "v" })).is_ok());
+  assert!(triple_s.validate(&cfg_val!(2.5)).is_ok());
+  assert!(triple_s.validate(&cfg_val!([1, 2])).is_ok());
+  assert!(triple_s.validate(&cfg_val!(1.0)).is_err());
+  assert!(triple_s.validate(&cfg_val!([])).is_err());
+
+  // 4. Negative cases: invalid, mismatched, or disallowed keywords must still be rejected.
+  for (doc, expected_path, needle) in [
+    // `required` is still rejected on multi-type map schemas.
+    (cfg_val!({ "type" => ["object", "string"], "additionalProperties" => { "type" => "integer" }, "required" => ["a"] }), "$.required", "required"),
+    // Keyword belonging to a type NOT in the union is rejected.
+    (cfg_val!({ "type" => ["object", "string"], "additionalProperties" => { "type" => "integer" }, "minimum" => 1 }), "$.minimum", "minimum"),
+    // `const` / `enum` remain disallowed on multi-type schemas.
+    (cfg_val!({ "type" => ["object", "string"], "additionalProperties" => { "type" => "integer" }, "const" => "a" }), "$.const", "const"),
+    (cfg_val!({ "type" => ["object", "string"], "additionalProperties" => { "type" => "integer" }, "enum" => ["a"] }), "$.enum", "enum"),
+    // Unknown JSON Schema keyword is rejected.
+    (cfg_val!({ "type" => ["object", "string"], "additionalProperties" => { "type" => "integer" }, "minLength" => 1, "pattern" => "^a" }), "$.pattern", "pattern"),
+    // Single-type and nullable single-type map schemas still reject sibling string keywords.
+    (cfg_val!({ "type" => "object", "additionalProperties" => { "type" => "integer" }, "minLength" => 1 }), "$.minLength", "minLength"),
+    (cfg_val!({ "type" => ["object", "null"], "additionalProperties" => { "type" => "integer" }, "minLength" => 1 }), "$.minLength", "minLength"),
+    // Typeless map schema still rejects sibling string keywords and `required`.
+    (cfg_val!({ "additionalProperties" => { "type" => "integer" }, "minLength" => 1 }), "$.minLength", "minLength"),
+    (cfg_val!({ "additionalProperties" => { "type" => "integer" }, "required" => ["a"] }), "$.required", "required"),
+  ] {
+    let err = SchemaType::from_json_schema(&doc).expect_err(&format!("expected import error for {doc:?}"));
+    assert_eq!(err.path, expected_path, "unexpected error path in: {err}");
+    assert!(err.message.contains(needle), "expected {needle:?} in: {err}");
+  }
+}
