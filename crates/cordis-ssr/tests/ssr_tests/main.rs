@@ -4,22 +4,63 @@ use cordis_ssr::{FragmentBody, FragmentRequest, FragmentResponse, HeadElement, H
 mod escape_and_sanitize;
 #[cfg(feature = "runtime")]
 mod render_and_streaming;
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-use native_helpers::*;
+
 #[cfg(feature = "runtime")]
-use runtime_helpers::*;
+use {
+  cordis_ssr::{Html, document, h, render_to_string},
+  futures_util::FutureExt,
+  std::borrow::Cow,
+};
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+use {
+  cordis_ssr::{ErrorMode, HtmlStream, NoncePolicy, RenderOptions, SsrError, StreamingMode, fragment, into_box_byte_stream, raw, render_stream, render_stream_with_options, suspense},
+  futures_util::StreamExt,
+  std::future::Future,
+  std::sync::{Arc, Mutex},
+  std::task::{Poll, Waker},
+  std::time::Duration,
+};
+
+pub(crate) fn he_meta(name: &str, content: &str) -> HeadElement {
+  HeadElement::Meta { name: name.into(), content: content.into() }
+}
+
+pub(crate) fn he_prop(property: &str, content: &str) -> HeadElement {
+  HeadElement::PropertyMeta { property: property.into(), content: content.into() }
+}
+
+pub(crate) fn he_link(rel: &str, href: &str) -> HeadElement {
+  HeadElement::Link { rel: rel.into(), href: href.into() }
+}
+
+pub(crate) fn he_charset(charset: &str) -> HeadElement {
+  HeadElement::Charset(charset.into())
+}
+
+pub(crate) fn he_http_equiv(http_equiv: &str, content: &str) -> HeadElement {
+  HeadElement::HttpEquiv { http_equiv: http_equiv.into(), content: content.into() }
+}
+
+pub(crate) fn he_preload(href: &str, as_type: &str, crossorigin: Option<&str>) -> HeadElement {
+  HeadElement::Preload { href: href.into(), as_type: as_type.into(), crossorigin: crossorigin.map(Into::into) }
+}
+
+pub(crate) fn he_style(css: &str) -> HeadElement {
+  HeadElement::Style(css.into())
+}
 
 #[test]
 fn nostd_data_types_byte_len_iterative_drop_and_postcard_round_trip() {
   for (el, expected) in [
-    (HeadElement::Meta { name: "description".into(), content: "hello".into() }, 16),
-    (HeadElement::Link { rel: "canonical".into(), href: "/docs".into() }, 14),
-    (HeadElement::Style("body{color:red}".into()), 15),
-    (HeadElement::PropertyMeta { property: "og:title".into(), content: "Cordis".into() }, 14),
-    (HeadElement::Charset("utf-8".into()), 5),
-    (HeadElement::HttpEquiv { http_equiv: "content-language".into(), content: "en".into() }, 18),
-    (HeadElement::Preload { href: "/a.woff2".into(), as_type: "font".into(), crossorigin: None }, 12),
-    (HeadElement::Preload { href: "/a.woff2".into(), as_type: "font".into(), crossorigin: Some("anonymous".into()) }, 21),
+    (he_meta("description", "hello"), 16),
+    (he_link("canonical", "/docs"), 14),
+    (he_style("body{color:red}"), 15),
+    (he_prop("og:title", "Cordis"), 14),
+    (he_charset("utf-8"), 5),
+    (he_http_equiv("content-language", "en"), 18),
+    (he_preload("/a.woff2", "font", None), 12),
+    (he_preload("/a.woff2", "font", Some("anonymous")), 21),
   ] {
     assert_eq!(el.byte_len(), expected);
   }
@@ -34,11 +75,7 @@ fn nostd_data_types_byte_len_iterative_drop_and_postcard_round_trip() {
   let req_bytes = postcard::to_allocvec(&req).expect("encode FragmentRequest");
   assert_eq!(postcard::from_bytes::<FragmentRequest>(&req_bytes).expect("decode FragmentRequest"), req);
 
-  let res = FragmentResponse {
-    slot_id: 7,
-    head: vec![HeadElement::Meta { name: "description".into(), content: "Guide".into() }],
-    body: FragmentBody::Nodes(vec![HtmlNode::element("p").child(String::from("hi"))]),
-  };
+  let res = FragmentResponse { slot_id: 7, head: vec![he_meta("description", "Guide")], body: FragmentBody::Nodes(vec![HtmlNode::element("p").child(String::from("hi"))]) };
   let res_bytes = postcard::to_allocvec(&res).expect("encode FragmentResponse");
   assert_eq!(postcard::from_bytes::<FragmentResponse>(&res_bytes).expect("decode FragmentResponse"), res);
 }
@@ -183,151 +220,219 @@ fn http_validators_json_depth_and_template_value_bounds() {
 }
 
 #[cfg(feature = "runtime")]
-mod runtime_helpers {
-  use std::borrow::Cow;
+pub(crate) fn render_sync(html: Html) -> String {
+  render_to_string(html).now_or_never().expect("synchronous tree must resolve immediately")
+}
 
-  use cordis_ssr::{Html, document, h, render_to_string};
-  use futures_util::FutureExt;
+#[cfg(feature = "runtime")]
+pub(crate) fn meta(name: impl Into<Cow<'static, str>>, content: impl Into<Cow<'static, str>>) -> Html {
+  h("meta").attr("name", name).attr("content", content)
+}
 
-  pub(super) fn render_sync(html: Html) -> String {
-    render_to_string(html).now_or_never().expect("synchronous tree must resolve immediately")
+#[cfg(feature = "runtime")]
+pub(crate) fn link(rel: impl Into<Cow<'static, str>>, href: impl Into<Cow<'static, str>>) -> Html {
+  h("link").attr("rel", rel).attr("href", href)
+}
+
+#[cfg(feature = "runtime")]
+pub(crate) fn stylesheet(href: impl Into<Cow<'static, str>>) -> Html {
+  link("stylesheet", href)
+}
+
+#[cfg(feature = "runtime")]
+pub(crate) fn doc(head: impl IntoIterator<Item = impl Into<Html>>, body: impl IntoIterator<Item = impl Into<Html>>) -> Html {
+  document("en", h("head").children(head), h("body").children(body))
+}
+
+#[cfg(feature = "runtime")]
+pub(crate) fn collect_headers_via(apply: impl FnOnce(&mut dyn FnMut(u16), &mut dyn FnMut(&str) -> bool, &mut dyn FnMut(&str, &str), &mut dyn FnMut(&str, &str))) -> (u16, Vec<(String, String)>) {
+  let mut status = 200u16;
+  let hdrs: std::cell::RefCell<Vec<(String, String)>> = std::cell::RefCell::new(Vec::new());
+  let mut set_status = |s| status = s;
+  let mut has_hdr = |k: &str| hdrs.borrow().iter().any(|(hk, _)| hk.eq_ignore_ascii_case(k));
+  let mut set_hdr = |k: &str, v: &str| {
+    let mut h = hdrs.borrow_mut();
+    h.retain(|(hk, _)| !hk.eq_ignore_ascii_case(k));
+    h.push((k.to_ascii_lowercase(), v.to_owned()));
+  };
+  let mut append_hdr = |k: &str, v: &str| hdrs.borrow_mut().push((k.to_ascii_lowercase(), v.to_owned()));
+  apply(&mut set_status, &mut has_hdr, &mut set_hdr, &mut append_hdr);
+  (status, hdrs.into_inner())
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) fn body_doc(body: impl IntoIterator<Item = impl Into<Html>>) -> Html {
+  doc(Vec::<Html>::new(), body)
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+#[derive(Clone, Default)]
+pub(crate) struct Gate(Arc<Mutex<(bool, Vec<Waker>)>>);
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+impl Gate {
+  pub(crate) fn new() -> Self {
+    Self::default()
   }
-
-  pub(super) fn meta(name: impl Into<Cow<'static, str>>, content: impl Into<Cow<'static, str>>) -> Html {
-    h("meta").attr("name", name).attr("content", content)
+  pub(crate) fn open(&self) {
+    let mut g = self.0.lock().expect("gate lock");
+    g.0 = true;
+    for w in g.1.drain(..) {
+      w.wake();
+    }
   }
-
-  pub(super) fn link(rel: impl Into<Cow<'static, str>>, href: impl Into<Cow<'static, str>>) -> Html {
-    h("link").attr("rel", rel).attr("href", href)
-  }
-
-  pub(super) fn stylesheet(href: impl Into<Cow<'static, str>>) -> Html {
-    link("stylesheet", href)
-  }
-
-  pub(super) fn doc(head: impl IntoIterator<Item = impl Into<Html>>, body: impl IntoIterator<Item = impl Into<Html>>) -> Html {
-    document("en", h("head").children(head), h("body").children(body))
+  pub(crate) fn wait(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
+    let state = Arc::clone(&self.0);
+    std::future::poll_fn(move |cx| {
+      let mut g = state.lock().expect("gate lock");
+      if g.0 {
+        Poll::Ready(())
+      } else {
+        if !g.1.iter().any(|w| w.will_wake(cx.waker())) {
+          g.1.push(cx.waker().clone());
+        }
+        Poll::Pending
+      }
+    })
   }
 }
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-mod native_helpers {
-  use std::future::Future;
-  use std::sync::{Arc, Mutex};
-  use std::task::{Poll, Waker};
-  use std::time::Duration;
+pub(crate) fn make_gate() -> (impl FnOnce() + Send + 'static, impl Future<Output = ()> + Send + 'static) {
+  let gate = Gate::new();
+  let wait = gate.wait();
+  (move || gate.open(), wait)
+}
 
-  use cordis_ssr::{ErrorMode, Html, HtmlStream, NoncePolicy, RenderOptions, SsrError, StreamingMode, into_box_byte_stream, render_stream, render_stream_with_options, suspense};
-  use futures_util::StreamExt;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) fn opts(mode: StreamingMode, err: ErrorMode, boundary: Option<Duration>, render: Option<Duration>) -> RenderOptions {
+  RenderOptions { streaming_mode: mode, error_mode: err, boundary_timeout: boundary, render_timeout: render, nonce_policy: NoncePolicy::Disabled, ..RenderOptions::default() }
+}
 
-  use super::doc;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) fn no_nonce_opts() -> RenderOptions {
+  RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled)
+}
 
-  #[derive(Clone, Default)]
-  pub(super) struct Gate(Arc<Mutex<(bool, Vec<Waker>)>>);
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) fn in_order_opts(err: ErrorMode) -> RenderOptions {
+  opts(StreamingMode::InOrder, err, None, None)
+}
 
-  impl Gate {
-    pub(super) fn new() -> Self {
-      Self::default()
-    }
-    pub(super) fn open(&self) {
-      let mut g = self.0.lock().expect("gate lock");
-      g.0 = true;
-      for w in g.1.drain(..) {
-        w.wake();
-      }
-    }
-    pub(super) fn wait(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
-      let state = Arc::clone(&self.0);
-      std::future::poll_fn(move |cx| {
-        let mut g = state.lock().expect("gate lock");
-        if g.0 {
-          Poll::Ready(())
-        } else {
-          if !g.1.iter().any(|w| w.will_wake(cx.waker())) {
-            g.1.push(cx.waker().clone());
-          }
-          Poll::Pending
-        }
-      })
-    }
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) async fn next_ok(stream: &mut HtmlStream) -> String {
+  stream.next().await.expect("chunk").expect("chunk ok")
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) async fn next_err(stream: &mut HtmlStream) -> SsrError {
+  stream.next().await.expect("err item").expect_err("expected err")
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) async fn drain_stream(stream: &mut HtmlStream, out: &mut String) {
+  while let Some(item) = stream.next().await {
+    out.push_str(&item.expect("stream chunk ok"));
   }
+}
 
-  pub(super) fn make_gate() -> (impl FnOnce() + Send + 'static, impl Future<Output = ()> + Send + 'static) {
-    let gate = Gate::new();
-    let wait = gate.wait();
-    (move || gate.open(), wait)
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) async fn collect_stream(html: Html, options: Option<RenderOptions>) -> Vec<String> {
+  let mut stream = match options {
+    Some(o) => render_stream_with_options(html, o),
+    None => render_stream(html),
+  };
+  let mut chunks = Vec::new();
+  while let Some(item) = stream.next().await {
+    let chunk = item.expect("stream chunk ok");
+    assert!(!chunk.is_empty(), "stream must not yield empty chunks");
+    chunks.push(chunk);
   }
+  chunks
+}
 
-  pub(super) fn opts(mode: StreamingMode, err: ErrorMode, boundary: Option<Duration>, render: Option<Duration>) -> RenderOptions {
-    RenderOptions { streaming_mode: mode, error_mode: err, boundary_timeout: boundary, render_timeout: render, nonce_policy: NoncePolicy::Disabled, ..RenderOptions::default() }
-  }
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) async fn collect_stream_str(html: Html, options: Option<RenderOptions>) -> String {
+  collect_stream(html, options).await.concat()
+}
 
-  pub(super) fn in_order_opts(err: ErrorMode) -> RenderOptions {
-    opts(StreamingMode::InOrder, err, None, None)
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) async fn collect_bytes(html: Html, options: RenderOptions) -> String {
+  let mut stream = into_box_byte_stream(html, options, |e| e.to_string());
+  let mut bytes = Vec::new();
+  while let Some(item) = stream.next().await {
+    let chunk = item.expect("byte chunk ok");
+    assert!(!chunk.is_empty(), "byte stream must not yield empty chunks");
+    bytes.extend_from_slice(&chunk);
   }
+  String::from_utf8(bytes).expect("valid utf8")
+}
 
-  pub(super) async fn next_ok(stream: &mut HtmlStream) -> String {
-    stream.next().await.expect("chunk").expect("chunk ok")
-  }
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) async fn collect_slot(node: Html) -> String {
+  let page = body_doc([suspense("loading", async move { node })]);
+  let mut stream = render_stream(page);
+  let _shell = next_ok(&mut stream).await;
+  let chunk = next_ok(&mut stream).await;
+  assert!(stream.next().await.is_none());
+  chunk
+}
 
-  pub(super) async fn next_err(stream: &mut HtmlStream) -> SsrError {
-    stream.next().await.expect("err item").expect_err("expected err")
-  }
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) fn slot_template_body(chunk: &str) -> &str {
+  chunk
+    .strip_prefix("<template id=\"cordis-c-0\" data-cordis-c=\"0\">")
+    .and_then(|s| s.strip_suffix("</template><script>$cordisRC(0)</script></body></html>"))
+    .expect("valid suspense slot template wrapper")
+}
 
-  pub(super) async fn drain_stream(stream: &mut HtmlStream, out: &mut String) {
-    while let Some(item) = stream.next().await {
-      out.push_str(&item.expect("stream chunk ok"));
-    }
-  }
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) async fn assert_slot_body(node: Html, expected: &str) {
+  let chunk = collect_slot(node).await;
+  assert_eq!(slot_template_body(&chunk), expected);
+  assert!(chunk.ends_with("</template><script>$cordisRC(0)</script></body></html>"));
+}
 
-  pub(super) async fn collect_stream(html: Html, options: Option<RenderOptions>) -> Vec<String> {
-    let mut stream = match options {
-      Some(o) => render_stream_with_options(html, o),
-      None => render_stream(html),
-    };
-    let mut chunks = Vec::new();
-    while let Some(item) = stream.next().await {
-      let chunk = item.expect("stream chunk ok");
-      assert!(!chunk.is_empty(), "stream must not yield empty chunks");
-      chunks.push(chunk);
-    }
-    chunks
-  }
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) async fn assert_slot_chunks(chunks: &[&str], expected: &str) {
+  let chunk = collect_slot(fragment(chunks.iter().map(|s| raw((*s).to_owned())))).await;
+  assert_eq!(slot_template_body(&chunk), expected, "failed for {chunks:?}");
+  assert!(chunk.ends_with("</template><script>$cordisRC(0)</script></body></html>"));
+}
 
-  pub(super) async fn collect_stream_str(html: Html, options: Option<RenderOptions>) -> String {
-    collect_stream(html, options).await.concat()
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) fn assert_js_free_in_order_html(html: &str) {
+  for forbidden in ["<script", "$cordisRC", "<template id=\"cordis-"] {
+    assert!(!html.contains(forbidden), "unexpected {forbidden} in {html}");
   }
+}
 
-  pub(super) async fn collect_bytes(html: Html, options: RenderOptions) -> String {
-    let mut stream = into_box_byte_stream(html, options, |e| e.to_string());
-    let mut bytes = Vec::new();
-    while let Some(item) = stream.next().await {
-      let chunk = item.expect("byte chunk ok");
-      assert!(!chunk.is_empty(), "byte stream must not yield empty chunks");
-      bytes.extend_from_slice(&chunk);
-    }
-    String::from_utf8(bytes).expect("valid utf8")
-  }
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) const JS_VM_HARNESS_PRELUDE: &str = r#"
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const plain = (v) => JSON.parse(JSON.stringify(v));
+class CustomEvent {
+  constructor(type, init = {}) { this.type = type; this.bubbles = !!init.bubbles; this.detail = init.detail; }
+}
+const makeRegistry = () => {
+  const m = new Map();
+  return { map: m, api: { get: (n) => m.get(n), define: (n, c) => m.set(n, c) } };
+};
+const strictAtob = (s) => {
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(s) || s.length % 4 !== 0) throw new Error('Invalid base64');
+  return Buffer.from(s, 'base64').toString('binary');
+};
+"#;
 
-  pub(super) async fn collect_slot(node: Html) -> String {
-    let page = doc(Vec::<Html>::new(), [suspense("loading", async move { node })]);
-    let mut stream = render_stream(page);
-    let _shell = next_ok(&mut stream).await;
-    let chunk = next_ok(&mut stream).await;
-    assert!(stream.next().await.is_none());
-    chunk
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) fn run_node_vm(js: &str, envs: &[(&str, &str)]) {
+  let script = format!("{JS_VM_HARNESS_PRELUDE}\n{js}");
+  let mut cmd = std::process::Command::new("node");
+  cmd.arg("-e").arg(&script);
+  for &(k, v) in envs {
+    cmd.env(k, v);
   }
-
-  pub(super) fn slot_template_body(chunk: &str) -> &str {
-    chunk
-      .strip_prefix("<template id=\"cordis-c-0\" data-cordis-c=\"0\">")
-      .and_then(|s| s.strip_suffix("</template><script>$cordisRC(0)</script></body></html>"))
-      .expect("valid suspense slot template wrapper")
-  }
-
-  pub(super) fn assert_js_free_in_order_html(html: &str) {
-    for forbidden in ["<script", "$cordisRC", "<template id=\"cordis-"] {
-      assert!(!html.contains(forbidden), "unexpected {forbidden} in {html}");
-    }
-  }
+  let out = cmd.output().expect("spawn node");
+  assert!(out.status.success(), "node VM test failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 }

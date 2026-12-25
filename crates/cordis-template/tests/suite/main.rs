@@ -100,6 +100,18 @@ pub fn call_path(svc: &cordis_core::Scoped<TemplateService>, path: &str) -> Resu
   svc.call(TemplateRequest { path: path.to_owned(), props: HashMap::new() })
 }
 
+pub fn no_nonce_opts() -> cordis_ssr::RenderOptions {
+  cordis_ssr::RenderOptions::new().with_nonce_policy(cordis_ssr::NoncePolicy::Disabled)
+}
+
+pub async fn start_template_service_with_config(cfg: cordis_template::TemplateConfig) -> (cordis_core::Context, cordis_core::Scoped<TemplateService>) {
+  let app = cordis_core::Context::new();
+  let fiber = app.use_component(cordis_template::template_component_with_config(cfg)).unwrap();
+  fiber.await_active().await.unwrap();
+  let svc = app.get_service::<TemplateService>().unwrap();
+  (app, svc)
+}
+
 pub async fn start_template_service() -> (cordis_core::Context, cordis_core::Scoped<TemplateService>) {
   let app = cordis_core::Context::new();
   let fiber = app.use_component(template_component()).unwrap();
@@ -256,19 +268,106 @@ pub async fn inject_bytes(server: &cordis_server::Server, path: &str) -> (u16, c
 }
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-pub async fn inject_stream(server: &cordis_server::Server, path: &str) -> (u16, cordis_server::Headers, String) {
-  use cordis_server::{BodyLimit, FinalizedBody, Headers, Request};
-
-  let resp = server.inject(Request::new("GET", path, Headers::new(), None, BodyLimit::default())).await;
-  let FinalizedBody::Stream { stream, .. } = resp.body else {
-    panic!("expected streaming body for `{path}`");
+pub async fn drain_finalized_body(body: cordis_server::FinalizedBody, label: &str) -> String {
+  let cordis_server::FinalizedBody::Stream { stream, .. } = body else {
+    panic!("expected streaming body for `{label}`");
   };
   let mut s = stream.into_inner().unwrap();
-  let mut body = Vec::new();
+  let mut out = Vec::new();
   while let Some(chunk) = s.next().await {
-    body.extend_from_slice(&chunk.expect("stream chunk ok"));
+    out.extend_from_slice(&chunk.expect("stream chunk ok"));
   }
-  (resp.status, resp.headers, String::from_utf8(body).unwrap())
+  String::from_utf8(out).unwrap()
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub async fn inject_stream(server: &cordis_server::Server, path: &str) -> (u16, cordis_server::Headers, String) {
+  use cordis_server::{BodyLimit, Headers, Request};
+
+  let resp = server.inject(Request::new("GET", path, Headers::new(), None, BodyLimit::default())).await;
+  let body = drain_finalized_body(resp.body, path).await;
+  (resp.status, resp.headers, body)
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub fn install_custom_csp_middleware(ctx: &cordis_core::Context, path: &'static str, csp: &'static str) {
+  ctx
+    .on_cascade_async::<cordis_server::ServerRequestEvent, _>(
+      move |p, next| {
+        Box::pin(async move {
+          if p.req.path() == path {
+            p.res.set_header("content-security-policy", csp);
+          }
+          next().await
+        })
+      },
+      Default::default(),
+    )
+    .unwrap();
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub fn assert_html_security_headers(headers: &cordis_server::Headers) {
+  assert_eq!(headers.get("content-type"), Some("text/html; charset=utf-8"));
+  assert_eq!(headers.get("x-content-type-options"), Some("nosniff"));
+  assert_eq!(headers.get("cache-control"), Some("no-store"));
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub async fn assert_single_permit_route_contention(cfg: cordis_template::TemplateConfig, route: &str, host_fn_name: &str, expected_val: &str) {
+  let (ctx, server, svc) = start_server_with_templates(Some(cfg)).await;
+  assert_eq!(svc.max_concurrent_renders(), 1);
+  let entered = Arc::new(tokio::sync::Notify::new());
+  let release = Arc::new(std::sync::Barrier::new(2));
+  let (e_cl, r_cl) = (Arc::clone(&entered), Arc::clone(&release));
+  let val = expected_val.to_owned();
+  svc.register_host_fn(host_fn_name, move |_| {
+    e_cl.notify_one();
+    r_cl.wait();
+    Ok(TemplateValue::String(val.clone()))
+  });
+  svc.register_template("hold.cordis", &format!("<p>{{{host_fn_name}()}}</p>")).unwrap();
+  cordis_template::mount_template_route(&ctx, route, "hold.cordis", |_| HashMap::new()).unwrap();
+
+  let in_flight = tokio::spawn({
+    let srv = server.clone();
+    let route = route.to_owned();
+    async move { inject_bytes(&srv, &route).await }
+  });
+  entered.notified().await;
+  let (st503, hdr503, _) = inject_bytes(&server, route).await;
+  assert_eq!(st503, 503);
+  assert_eq!(hdr503.get("retry-after"), Some("1"));
+  release.wait();
+  let (st200, _, body200) = in_flight.await.unwrap();
+  assert_eq!((st200, body200.as_str()), (200, format!("<p>{expected_val}</p>").as_str()));
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub async fn start_tcp_server_with_templates(cfg: cordis_template::TemplateConfig) -> (cordis_core::Context, cordis_server::Server, cordis_core::Scoped<TemplateService>, String) {
+  let ctx = cordis_core::Context::new();
+  let srv = cordis_server::Server::start(&ctx, cordis_server::ServerConfig { host: "127.0.0.1".into(), port: 0, max_port: None, ..Default::default() }).await.unwrap();
+  ctx.use_component(cordis_template::template_component_with_config(cfg)).unwrap().await_active().await.unwrap();
+  let svc = ctx.get_service::<TemplateService>().unwrap();
+  let addr = format!("127.0.0.1:{}", srv.port());
+  (ctx, srv, svc, addr)
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub async fn tcp_get(addr: &str, path: &str) -> (u16, String, String) {
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+  let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+  let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  stream.write_all(req.as_bytes()).await.unwrap();
+  let mut raw = Vec::new();
+  stream.read_to_end(&mut raw).await.unwrap();
+  let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+  let head = std::str::from_utf8(&raw[..split]).unwrap().to_owned();
+  let status = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
+  let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") { decode_chunked_strict(&raw[split + 4..]).unwrap() } else { raw[split + 4..].to_vec() };
+  (status, head, String::from_utf8(body).unwrap())
 }
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]

@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 
-use super::render_sync;
+#[cfg(not(target_arch = "wasm32"))]
+use super::{assert_slot_body, assert_slot_chunks, body_doc, collect_slot, collect_stream, slot_template_body};
+use super::{he_charset, he_http_equiv, he_link, he_meta, he_preload, he_prop, he_style, render_sync};
 use cordis_ssr::*;
 
 fn assert_borrowed_eq(res: Cow<'_, str>, expected: &str, ctx: &str) {
@@ -118,18 +120,12 @@ fn html5_void_tags_and_mixed_case_lengths() {
   }
 }
 
-fn assert_single_char_escapes(
-  total: usize, positions: impl IntoIterator<Item = usize>, fill: &str, targets: &[(char, &str)], cow_fn: fn(&str) -> Cow<'_, str>, write_fn: fn(&str, &mut String), check_owned: bool,
-) {
+fn assert_attr_single_char_escapes(total: usize, positions: impl IntoIterator<Item = usize>, fill: &str, targets: &[(char, &str)]) {
   for pos in positions {
     for &(ch, expected) in targets {
       let mut input = fill.repeat(total);
       input.replace_range(pos..pos + 1, &ch.to_string());
-      let want = format!("{}{}{}", fill.repeat(pos), expected, fill.repeat(total - pos - 1));
-      if check_owned {
-        assert!(matches!(cow_fn(&input), Cow::Owned(_)));
-      }
-      assert_esc(cow_fn, write_fn, &input, &want);
+      assert_attr_esc(&input, &format!("{}{}{}", fill.repeat(pos), expected, fill.repeat(total - pos - 1)));
     }
   }
 }
@@ -165,23 +161,17 @@ fn write_escaped_helpers_swar_word_offsets_simd_boundaries_and_large_json() {
 
   // Exhaustive SWAR 8-byte word offsets (1..=24) + SIMD lane boundaries at total=96
   for total in 1..=24 {
-    for pos in 0..total {
-      for &(ch, expected) in &ATTR_TARGETS {
-        let mut input = "x".repeat(total);
-        input.replace_range(pos..pos + 1, &ch.to_string());
-        assert_attr_esc(&input, &format!("{}{}{}", "x".repeat(pos), expected, "x".repeat(total - pos - 1)));
-      }
-    }
+    assert_attr_single_char_escapes(total, 0..total, "x", &ATTR_TARGETS);
   }
   let simd_pos = [0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 95];
-  assert_single_char_escapes(96, simd_pos, "z", &TEXT_TARGETS, escape_text, write_escaped_text, false);
   for pos in simd_pos {
-    for &(ch, expected) in &ATTR_TARGETS {
+    for &(ch, expected) in &TEXT_TARGETS {
       let mut input = "z".repeat(96);
       input.replace_range(pos..pos + 1, &ch.to_string());
-      assert_attr_esc(&input, &format!("{}{}{}", "z".repeat(pos), expected, "z".repeat(96 - pos - 1)));
+      assert_esc(escape_text, write_escaped_text, &input, &format!("{}{}{}", "z".repeat(pos), expected, "z".repeat(96 - pos - 1)));
     }
   }
+  assert_attr_single_char_escapes(96, simd_pos, "z", &ATTR_TARGETS);
 
   // Adjacent escapables & SWAR borrow-propagation edge cases
   assert_esc(escape_text, write_escaped_text, "&&<<>>", "&amp;&amp;&lt;&lt;&gt;&gt;");
@@ -578,24 +568,17 @@ fn attr_classifiers_and_url_srcset_sanitizers() {
   }
   assert!(!is_srcset_attr("src") && !is_srcset_attr("srcdoc"));
 
-  fn collect_url(input: &str) -> String {
+  fn collect_sanitized(input: &str, label: &str, visit: impl FnOnce(&str, &mut dyn FnMut(&str) -> Result<(), std::convert::Infallible>) -> Result<(), std::convert::Infallible>) -> String {
     let mut out = String::new();
-    let Ok(()) = visit_sanitized_url_attr::<std::convert::Infallible>(input, |seg| {
-      assert!(!seg.is_empty(), "empty url seg for {input:?}");
+    let Ok(()) = visit(input, &mut |seg| {
+      assert!(!seg.is_empty(), "empty {label} seg for {input:?}");
       out.push_str(seg);
       Ok(())
     });
     out
   }
-  fn collect_srcset(input: &str) -> String {
-    let mut out = String::new();
-    let Ok(()) = visit_sanitized_srcset_attr::<std::convert::Infallible>(input, |seg| {
-      assert!(!seg.is_empty(), "empty srcset seg for {input:?}");
-      out.push_str(seg);
-      Ok(())
-    });
-    out
-  }
+  let collect_url = |input: &str| collect_sanitized(input, "url", |i, f| visit_sanitized_url_attr(i, f));
+  let collect_srcset = |input: &str| collect_sanitized(input, "srcset", |i, f| visit_sanitized_srcset_attr(i, f));
 
   for safe in [
     "", "/", "/relative/path", "/path/with:colon", "/path/to/page", "./this:that", "?query=http://example.com", "?next=//evil.com", "#section:1", "#//section", "page.html", "http://example.com",
@@ -780,18 +763,15 @@ fn html_node_allowlist_drops_forbidden_tags_and_neutralizes_urls() {
       r#"<img src="about:blank" srcset="about:blank 1x, https://cdn.example.com/ok.png 2x, about:blank 3x" alt="pic"></div>"#,
     )
   );
-  assert_eq!(render_sync(HeadElement::Link { rel: "stylesheet".to_owned(), href: "//evil.com/style.css".to_owned() }.into_html()), "");
-  assert_eq!(render_sync(HeadElement::Link { rel: "canonical".to_owned(), href: "//evil.com/page".to_owned() }.into_html()), r#"<link rel="canonical" href="about:blank">"#);
+  assert_eq!(render_sync(he_link("stylesheet", "//evil.com/style.css").into_html()), "");
+  assert_eq!(render_sync(he_link("canonical", "//evil.com/page").into_html()), r#"<link rel="canonical" href="about:blank">"#);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn suspense_template_persists_raw_text_element_foreign_and_split_modes() {
-  use super::{collect_slot, slot_template_body};
-
   for tag in ["textarea", "style", "script", "title", "xmp", "iframe", "noembed", "noframes", "noscript"] {
-    let chunk = collect_slot(fragment([h(tag).child(raw("<template>")), raw("</template><script>alert(1)</script>")])).await;
-    assert_eq!(slot_template_body(&chunk), format!("<{tag}><template></{tag}>&lt;/template><script>alert(1)</script>"));
+    assert_slot_body(fragment([h(tag).child(raw("<template>")), raw("</template><script>alert(1)</script>")]), &format!("<{tag}><template></{tag}>&lt;/template><script>alert(1)</script>")).await;
   }
   for (node, expected) in [
     (fragment([h("textarea").child(h("template").child("hi")), raw("</template>")]), "<textarea><template>hi&lt;/template></textarea>&lt;/template>"),
@@ -801,7 +781,7 @@ async fn suspense_template_persists_raw_text_element_foreign_and_split_modes() {
     (h("svg").child(h("style").child(raw("<template>")).child(raw("</template>"))), "<svg><style><template>&lt;/template></style></svg>"),
     (fragment([h("svg").child(h("title").child(raw("<template></template>"))), raw("</template>")]), "<svg><title><template></template></title></svg>&lt;/template>"),
   ] {
-    assert_eq!(slot_template_body(&collect_slot(node).await), expected);
+    assert_slot_body(node, expected).await;
   }
 
   for (chunks, expected) in [
@@ -833,8 +813,7 @@ async fn suspense_template_persists_raw_text_element_foreign_and_split_modes() {
       "<svg><foreignObject><p><hr></foreignObject><style>&lt;/template><img src=x onerror=alert(1)></style>",
     ),
   ] {
-    let chunk = collect_slot(fragment(chunks.iter().copied().map(raw))).await;
-    assert_eq!(slot_template_body(&chunk), expected, "failed for {chunks:?}");
+    assert_slot_chunks(&chunks, expected).await;
   }
 
   // Split-chunk </template> breakouts, single-byte splits, nested <template>, unclosed nested <template>, and partial prefixes
@@ -854,8 +833,7 @@ async fn suspense_template_persists_raw_text_element_foreign_and_split_modes() {
     (vec!["hello</tem"], "hello&lt;/tem"),
     (vec!["hello</template"], "hello&lt;/template"),
   ] {
-    let chunk = collect_slot(fragment(chunks.iter().copied().map(raw))).await;
-    assert_eq!(slot_template_body(&chunk), expected, "failed split case {chunks:?}");
+    assert_slot_chunks(&chunks, expected).await;
   }
 
   // Partial prefix followed by non-raw nodes (Html::Text, Html::Element, Frame::Close)
@@ -867,7 +845,7 @@ async fn suspense_template_persists_raw_text_element_foreign_and_split_modes() {
     (h("template").child(raw("<template>inner</template>")), "<template><template>inner</template></template>"),
     (fragment([h("template").child(h("p").text("ok")), raw("</tem"), raw("plate><script>1</script>")]), "<template><p>ok</p></template>&lt;/template><script>1</script>"),
   ] {
-    assert_eq!(slot_template_body(&collect_slot(node).await), expected);
+    assert_slot_body(node, expected).await;
   }
 
   let repeated = "x".repeat(32) + "</text";
@@ -883,22 +861,15 @@ async fn suspense_template_persists_raw_text_element_foreign_and_split_modes() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn suspense_template_confines_self_closing_raw_tags_and_structured_plaintext() {
-  use super::{collect_slot, collect_stream, doc, slot_template_body};
-
   // 1. Self-closing HTML raw-text / RCDATA tags in Html::Raw must still enter raw mode and close before </template>.
   for tag in ["script", "style", "textarea", "title", "xmp", "noembed", "noframes", "iframe", "noscript"] {
-    let bare = format!("<{tag}/>");
-    let chunk = collect_slot(raw(bare.clone())).await;
-    assert_eq!(slot_template_body(&chunk), format!("<{tag}/></{tag}>"), "missing close tag for {bare}");
-    assert!(chunk.ends_with("</template><script>$cordisRC(0)</script></body></html>"));
-
-    let with_breakout = format!("<{tag}/></template><p>after</p>");
-    let chunk = collect_slot(raw(with_breakout.clone())).await;
-    assert_eq!(slot_template_body(&chunk), format!("<{tag}/>&lt;/template><p>after</p></{tag}>"), "breakout failed for {with_breakout}");
-
-    let with_explicit_close = format!("<{tag}/></{tag}>");
-    let chunk = collect_slot(raw(with_explicit_close.clone())).await;
-    assert_eq!(slot_template_body(&chunk), with_explicit_close, "duplicate close tag for {with_explicit_close}");
+    for (input, expected) in [
+      (format!("<{tag}/>"), format!("<{tag}/></{tag}>")),
+      (format!("<{tag}/></template><p>after</p>"), format!("<{tag}/>&lt;/template><p>after</p></{tag}>")),
+      (format!("<{tag}/></{tag}>"), format!("<{tag}/></{tag}>")),
+    ] {
+      assert_slot_body(raw(input), &expected).await;
+    }
   }
 
   for (chunks, expected) in [
@@ -924,12 +895,10 @@ async fn suspense_template_confines_self_closing_raw_tags_and_structured_plainte
     // Self-closing <svg/> stays in HTML context, so a following <script/> must close.
     (vec!["<svg/><script/>"], "<svg/><script/></script>"),
   ] {
-    let chunk = collect_slot(fragment(chunks.iter().copied().map(raw))).await;
-    assert_eq!(slot_template_body(&chunk), expected, "failed for {chunks:?}");
-    assert!(chunk.ends_with("</template><script>$cordisRC(0)</script></body></html>"));
+    assert_slot_chunks(&chunks, expected).await;
   }
   let structured_svg = fragment([h("svg").child(h("title").text("icon")), h("template").child(h("span").text("ok")), raw("</template>")]);
-  assert_eq!(slot_template_body(&collect_slot(structured_svg).await), "<svg><title>icon</title></svg><template><span>ok</span></template>&lt;/template>");
+  assert_slot_body(structured_svg, "<svg><title>icon</title></svg><template><span>ok</span></template>&lt;/template>").await;
 
   // 2. Structured Html::Element("plaintext", ...) and case variants are neutralized inside Suspense templates.
   for (node, expected) in [
@@ -941,9 +910,7 @@ async fn suspense_template_confines_self_closing_raw_tags_and_structured_plainte
     // Inside an RCDATA element like <textarea>, <plaintext> is literal text and does not enter PLAINTEXT state.
     (h("textarea").child(h("plaintext").child("ok")), "<textarea><plaintext>ok</plaintext></textarea>"),
   ] {
-    let chunk = collect_slot(node).await;
-    assert_eq!(slot_template_body(&chunk), expected);
-    assert!(chunk.ends_with("</template><script>$cordisRC(0)</script></body></html>"));
+    assert_slot_body(node, expected).await;
   }
 
   // Deferred Html::Head inside Suspense also neutralizes structured plaintext.
@@ -954,14 +921,11 @@ async fn suspense_template_confines_self_closing_raw_tags_and_structured_plainte
   );
 
   // 3. Multi-boundary out-of-order streaming with CSP nonce: swap scripts and later chunks stay outside/intact.
-  let page = doc(
-    Vec::<Html>::new(),
-    [
-      suspense("loading-0", async { raw("<script type=\"text/javascript\"/>") }),
-      suspense("loading-1", async { h("PLAINTEXT").attr("data-k", "v").child(raw("</template>swallow")) }),
-      suspense("loading-2", async { h("p").text("third-slot") }),
-    ],
-  );
+  let page = body_doc([
+    suspense("loading-0", async { raw("<script type=\"text/javascript\"/>") }),
+    suspense("loading-1", async { h("PLAINTEXT").attr("data-k", "v").child(raw("</template>swallow")) }),
+    suspense("loading-2", async { h("p").text("third-slot") }),
+  ]);
   let chunks = collect_stream(page, Some(RenderOptions::default().with_nonce("n123"))).await;
   let full = chunks.concat();
   assert!(
@@ -1032,7 +996,7 @@ fn dom_clobbering_ids_names_and_reserved_cordis_attrs() {
 #[test]
 fn head_element_security_allowlists_and_css_hardening() {
   for disallowed_rel in ["stylesheet", "STYLESHEET", "import", "modulepreload", "preload", "prefetch", "manifest", "canonical stylesheet", "evil", ""] {
-    let el = HeadElement::Link { rel: disallowed_rel.into(), href: "/assets/a".into() };
+    let el = he_link(disallowed_rel, "/assets/a");
     assert!(!is_safe_head_element(&el) && render_sync(el.clone().into_html()).is_empty() && render_head_elements(&[el]).is_empty());
   }
   for (rel, canonical) in [
@@ -1048,30 +1012,30 @@ fn head_element_security_allowlists_and_css_hardening() {
     ("noopener", "noopener"),
     ("noreferrer", "noreferrer"),
   ] {
-    let el = HeadElement::Link { rel: rel.into(), href: "/docs/x".into() };
+    let el = he_link(rel, "/docs/x");
     let expected = format!(r#"<link rel="{canonical}" href="/docs/x">"#);
     assert_eq!(render_sync(el.clone().into_html()), expected);
     assert_eq!(render_head_elements(&[el]), expected);
   }
   for (rel, canonical) in [("dns-prefetch", "dns-prefetch"), ("preconnect", "preconnect")] {
-    let same = HeadElement::Link { rel: rel.into(), href: "/assets".into() };
+    let same = he_link(rel, "/assets");
     let expected = format!(r#"<link rel="{canonical}" href="/assets">"#);
     assert_eq!((render_sync(same.clone().into_html()), render_head_elements(&[same])), (expected.clone(), expected));
-    let cross = HeadElement::Link { rel: rel.into(), href: "https://example.com/x".into() };
+    let cross = he_link(rel, "https://example.com/x");
     assert!(!is_safe_head_element(&cross) && render_sync(cross.clone().into_html()).is_empty() && render_head_elements(&[cross]).is_empty());
   }
 
   // Valid SEO Meta, OpenGraph PropertyMeta, Charset, HttpEquiv, and same-origin Preload
   let valid_els = vec![
-    HeadElement::Meta { name: "description".into(), content: "Safe <desc>".into() },
-    HeadElement::Meta { name: "twitter:card".into(), content: "summary".into() },
-    HeadElement::PropertyMeta { property: "og:title".into(), content: "Cordis <SSR>".into() },
-    HeadElement::Charset("UTF-8".into()),
-    HeadElement::HttpEquiv { http_equiv: "X-UA-Compatible".into(), content: "IE=edge".into() },
-    HeadElement::HttpEquiv { http_equiv: "content-language".into(), content: "en".into() },
-    HeadElement::Preload { href: "/fonts/inter.woff2".into(), as_type: "FONT".into(), crossorigin: Some("ANONYMOUS".into()) },
-    HeadElement::Preload { href: "/hero.webp".into(), as_type: "image".into(), crossorigin: None },
-    HeadElement::Preload { href: "/theme.css".into(), as_type: "style".into(), crossorigin: Some("".into()) },
+    he_meta("description", "Safe <desc>"),
+    he_meta("twitter:card", "summary"),
+    he_prop("og:title", "Cordis <SSR>"),
+    he_charset("UTF-8"),
+    he_http_equiv("X-UA-Compatible", "IE=edge"),
+    he_http_equiv("content-language", "en"),
+    he_preload("/fonts/inter.woff2", "FONT", Some("ANONYMOUS")),
+    he_preload("/hero.webp", "image", None),
+    he_preload("/theme.css", "style", Some("")),
   ];
   let expected_valid = concat!(
     r#"<meta name="description" content="Safe &lt;desc&gt;">"#, r#"<meta name="twitter:card" content="summary">"#, r#"<meta property="og:title" content="Cordis &lt;SSR&gt;">"#,
@@ -1124,11 +1088,11 @@ fn head_element_security_allowlists_and_css_hardening() {
     "description", "robots", "viewport", "author", "keywords", "theme-color", "color-scheme", "generator", "application-name", "twitter:card", "twitter:title", "twitter:image:alt", "og:title",
     "dc.title", "apple-mobile-web-app-capable",
   ] {
-    let el = HeadElement::Meta { name: good_meta.into(), content: "ok".into() };
+    let el = he_meta(good_meta, "ok");
     assert!(is_safe_head_element(&el) && render_head_elements(&[el]) == format!(r#"<meta name="{good_meta}" content="ok">"#));
   }
   for good_prop in ["og:title", "og:description", "og:image:alt", "article:published_time", "twitter:card", "profile:username", "product:price.amount"] {
-    let el = HeadElement::PropertyMeta { property: good_prop.into(), content: "ok".into() };
+    let el = he_prop(good_prop, "ok");
     assert!(is_safe_head_element(&el) && render_head_elements(&[el]) == format!(r#"<meta property="{good_prop}" content="ok">"#));
   }
 
@@ -1138,39 +1102,37 @@ fn head_element_security_allowlists_and_css_hardening() {
     "desc\"x", "description\r\n", "description\0", "  ", "", "twitter:", "og:", "twitter:bad name", "twitter:bad\tname",
   ]
   .into_iter()
-  .map(|n| HeadElement::Meta { name: n.into(), content: "val".into() })
+  .map(|n| he_meta(n, "val"))
   .collect();
   blocked.extend(
-    ["http-equiv", "refresh", "content-security-policy", "set-cookie", "referrer", "evil:prop", "og:", "og:bad name", "og:title\n", "og:title\0", "", "   "]
-      .into_iter()
-      .map(|p| HeadElement::PropertyMeta { property: p.into(), content: "val".into() }),
+    ["http-equiv", "refresh", "content-security-policy", "set-cookie", "referrer", "evil:prop", "og:", "og:bad name", "og:title\n", "og:title\0", "", "   "].into_iter().map(|p| he_prop(p, "val")),
   );
   blocked.extend([
-    HeadElement::Link { rel: "canonical".into(), href: "relative/no-slash".into() },
-    HeadElement::Link { rel: "canonical".into(), href: "/bad path".into() },
-    HeadElement::Link { rel: "canonical".into(), href: "mailto:admin@example.com".into() },
-    HeadElement::Link { rel: "canonical".into(), href: "tel:+15551234567".into() },
-    HeadElement::Link { rel: "canonical".into(), href: "https://example.com/\r\ninject".into() },
-    HeadElement::Link { rel: "canonical".into(), href: "".into() },
-    HeadElement::Link { rel: "preconnect".into(), href: "https://evil.example".into() },
-    HeadElement::Link { rel: "dns-prefetch".into(), href: "https://evil.example".into() },
-    HeadElement::Link { rel: "preconnect".into(), href: "//evil.example".into() },
-    HeadElement::Charset("utf-7".into()),
-    HeadElement::Charset("utf-16".into()),
-    HeadElement::HttpEquiv { http_equiv: "refresh".into(), content: "0;url=https://evil.test".into() },
-    HeadElement::HttpEquiv { http_equiv: "Set-Cookie".into(), content: "a=1".into() },
-    HeadElement::HttpEquiv { http_equiv: "Content-Security-Policy".into(), content: "default-src *".into() },
-    HeadElement::HttpEquiv { http_equiv: "content-type".into(), content: "text/html; charset=utf-7".into() },
-    HeadElement::Preload { href: "https://cdn.example.com/f.woff2".into(), as_type: "font".into(), crossorigin: None },
-    HeadElement::Preload { href: "http://evil.example/a.png".into(), as_type: "image".into(), crossorigin: None },
-    HeadElement::Preload { href: "//evil.com/f.woff2".into(), as_type: "font".into(), crossorigin: None },
-    HeadElement::Preload { href: "/\\evil.com/f.woff2".into(), as_type: "font".into(), crossorigin: None },
-    HeadElement::Preload { href: "/\t/evil.example/a.png".into(), as_type: "image".into(), crossorigin: None },
-    HeadElement::Preload { href: "javascript:alert(1)".into(), as_type: "style".into(), crossorigin: Some("".into()) },
-    HeadElement::Preload { href: "/evil.js".into(), as_type: "script".into(), crossorigin: None },
-    HeadElement::Preload { href: "/doc.html".into(), as_type: "document".into(), crossorigin: None },
-    HeadElement::Preload { href: "/f.woff2".into(), as_type: "font".into(), crossorigin: Some("evil".into()) },
-    HeadElement::Preload { href: "relative-without-slash.png".into(), as_type: "image".into(), crossorigin: None },
+    he_link("canonical", "relative/no-slash"),
+    he_link("canonical", "/bad path"),
+    he_link("canonical", "mailto:admin@example.com"),
+    he_link("canonical", "tel:+15551234567"),
+    he_link("canonical", "https://example.com/\r\ninject"),
+    he_link("canonical", ""),
+    he_link("preconnect", "https://evil.example"),
+    he_link("dns-prefetch", "https://evil.example"),
+    he_link("preconnect", "//evil.example"),
+    he_charset("utf-7"),
+    he_charset("utf-16"),
+    he_http_equiv("refresh", "0;url=https://evil.test"),
+    he_http_equiv("Set-Cookie", "a=1"),
+    he_http_equiv("Content-Security-Policy", "default-src *"),
+    he_http_equiv("content-type", "text/html; charset=utf-7"),
+    he_preload("https://cdn.example.com/f.woff2", "font", None),
+    he_preload("http://evil.example/a.png", "image", None),
+    he_preload("//evil.com/f.woff2", "font", None),
+    he_preload("/\\evil.com/f.woff2", "font", None),
+    he_preload("/\t/evil.example/a.png", "image", None),
+    he_preload("javascript:alert(1)", "style", Some("")),
+    he_preload("/evil.js", "script", None),
+    he_preload("/doc.html", "document", None),
+    he_preload("/f.woff2", "font", Some("evil")),
+    he_preload("relative-without-slash.png", "image", None),
   ]);
   for el in &blocked {
     assert!(!is_safe_head_element(el), "must reject {el:?}");
@@ -1199,19 +1161,13 @@ fn deep_html_node_and_html_iterative_conversion_render_and_drop() {
 #[test]
 fn rfc8288_link_header_formatting_and_injection_rejection() {
   for (el, expected) in [
-    (HeadElement::Link { rel: "stylesheet".into(), href: "/assets/app.css".into() }, Some("</assets/app.css>; rel=preload; as=style")),
-    (HeadElement::Link { rel: "MODULEPRELOAD".into(), href: "/assets/app.js".into() }, Some("</assets/app.js>; rel=modulepreload")),
-    (
-      HeadElement::Preload { href: "/fonts/inter.woff2".into(), as_type: "font".into(), crossorigin: Some("anonymous".into()) },
-      Some("</fonts/inter.woff2>; rel=preload; as=font; crossorigin=anonymous"),
-    ),
-    (HeadElement::Preload { href: "/img/hero.webp".into(), as_type: "IMAGE".into(), crossorigin: Some("".into()) }, Some("</img/hero.webp>; rel=preload; as=image; crossorigin")),
-    (
-      HeadElement::Preload { href: "/data/init.bin".into(), as_type: "fetch".into(), crossorigin: Some("use-credentials".into()) },
-      Some("</data/init.bin>; rel=preload; as=fetch; crossorigin=use-credentials"),
-    ),
-    (HeadElement::Link { rel: "canonical".into(), href: "/home".into() }, None),
-    (HeadElement::Meta { name: "description".into(), content: "hi".into() }, None),
+    (he_link("stylesheet", "/assets/app.css"), Some("</assets/app.css>; rel=preload; as=style")),
+    (he_link("MODULEPRELOAD", "/assets/app.js"), Some("</assets/app.js>; rel=modulepreload")),
+    (he_preload("/fonts/inter.woff2", "font", Some("anonymous")), Some("</fonts/inter.woff2>; rel=preload; as=font; crossorigin=anonymous")),
+    (he_preload("/img/hero.webp", "IMAGE", Some("")), Some("</img/hero.webp>; rel=preload; as=image; crossorigin")),
+    (he_preload("/data/init.bin", "fetch", Some("use-credentials")), Some("</data/init.bin>; rel=preload; as=fetch; crossorigin=use-credentials")),
+    (he_link("canonical", "/home"), None),
+    (he_meta("description", "hi"), None),
   ] {
     assert_eq!(el.to_link_header().as_deref(), expected);
   }
@@ -1231,8 +1187,6 @@ fn rfc8288_link_header_formatting_and_injection_rejection() {
 
 #[test]
 fn brace_aware_scanner_and_dom_id_helpers() {
-  use cordis_ssr::{AttrScanError, TagOpenError, find_closing_brace, is_dom_id_attr, scan_html_attr_with, scan_tag_open_with, scan_unquoted_bytes};
-
   for (name, expected) in [("id", true), ("ID", true), ("name", true), ("Name", true), ("class", false), ("data-id", false), ("id-x", false)] {
     assert_eq!(is_dom_id_attr(name), expected);
   }
@@ -1304,16 +1258,19 @@ fn background_imagesrcset_csp_nonce_and_linear_escape_regressions() {
     "div { background: foo/* */url(https://evil.test/a); }", "div { background: a/**/url(https://evil.test/a); }", "div { width: foo/**/expression(alert(1)); }",
     "div { background: a/* */image-set(\"https://evil.test/a\" 1x); }", "div { background: a/* */-webkit-image-set(\"https://evil.test/a\" 1x); }", "a/**/@import \"https://evil.test/x.css\";",
   ] {
-    assert!(!is_safe_head_element(&HeadElement::Style(bad_css.into())), "comment-boundary CSS bypass must be rejected: {bad_css}");
+    assert!(!is_safe_head_element(&he_style(bad_css)), "comment-boundary CSS bypass must be rejected: {bad_css}");
   }
-  assert!(is_safe_head_element(&HeadElement::Style("div { /* safe comment */ color: red; }".into())));
+  assert!(is_safe_head_element(&he_style("div { /* safe comment */ color: red; }")));
 
   // Deterministic HTML5 unquoted/self-closing behavior in scan_tag_open_with regardless of trailing `{`
-  use cordis_ssr::{find_closing_brace, scan_tag_open_with};
-  assert_eq!(scan_tag_open_with(" a=foo'bar>tail {later}", Some(find_closing_brace)), Ok((" a=foo'bar", "tail {later}", false)));
-  assert_eq!(scan_tag_open_with(" a=foo\"bar>tail {later}", Some(find_closing_brace)), Ok((" a=foo\"bar", "tail {later}", false)));
-  assert_eq!(scan_tag_open_with(" href=https://example.com/>tail {later}", Some(find_closing_brace)), Ok((" href=https://example.com/", "tail {later}", false)));
-  assert_eq!(scan_tag_open_with(" x={a}/>rest", Some(find_closing_brace)), Ok((" x={a}", "rest", true)));
+  for (input, expected) in [
+    (" a=foo'bar>tail {later}", (" a=foo'bar", "tail {later}", false)),
+    (" a=foo\"bar>tail {later}", (" a=foo\"bar", "tail {later}", false)),
+    (" href=https://example.com/>tail {later}", (" href=https://example.com/", "tail {later}", false)),
+    (" x={a}/>rest", (" x={a}", "rest", true)),
+  ] {
+    assert_eq!(scan_tag_open_with(input, Some(find_closing_brace)), Ok(expected));
+  }
   // Linear O(N) scanning with many tags followed by a trailing `{`
   let mut many_tags = " a=1 />".repeat(4000);
   many_tags.push_str("{tail}");
@@ -1345,7 +1302,7 @@ fn single_pass_style_sanitizer_handles_all_forbidden_tokens_comments_escapes_and
     "a { -moz-bindingfoo: x; }", "a { behavior: x; }", "a { content: 'javascript:alert(1)'; }", "a { content: 'vbscript :1'; }", "a { content: 'data data:text/html,1'; }",
     "a { color: red; /* unclosed", "a { content: \"unclosed", "a { content: \"a\\\n\"; color: \0; }", "a { content: \"\\0\"; }",
   ] {
-    assert!(!is_safe_head_element(&HeadElement::Style(forbidden.into())), "must reject unsafe CSS: {forbidden:?}");
+    assert!(!is_safe_head_element(&he_style(forbidden)), "must reject unsafe CSS: {forbidden:?}");
   }
 
   for safe in [
@@ -1353,6 +1310,6 @@ fn single_pass_style_sanitizer_handles_all_forbidden_tokens_comments_escapes_and
     ".x { font-family: 'Inter', sans-serif; /* safe comment */ background: linear-gradient(90deg, red, blue); }", "@media (min-width: 768px) { .grid { display: grid; gap: 1rem; } }",
     "/* comment 1 */ .a { color: red; } /* comment 2 */ .b { color: green; }",
   ] {
-    assert!(is_safe_head_element(&HeadElement::Style(safe.into())), "must allow safe CSS: {safe:?}");
+    assert!(is_safe_head_element(&he_style(safe)), "must allow safe CSS: {safe:?}");
   }
 }

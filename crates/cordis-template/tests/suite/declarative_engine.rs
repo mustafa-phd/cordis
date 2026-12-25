@@ -4,13 +4,13 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use cordis_template::{
-  CompiledTemplate, ComponentLibrary, DEFAULT_MAX_JSON_DEPTH, DEFAULT_MAX_SOURCE_BYTES, HostEntry, HostRegistry, PropSchema, RenderContext, SourceSpan, TemplateCompiler, TemplateError, TemplateValue,
-  VmBudget, VmErrorKind, VmLimits, render_stream, render_to_string, render_to_string_async,
+  CompiledTemplate, ComponentLibrary, DEFAULT_MAX_JSON_DEPTH, DEFAULT_MAX_SOURCE_BYTES, HostEntry, HostRegistry, IrOp, PropSchema, RenderContext, SourceSpan, TemplateCompiler, TemplateError,
+  TemplateService, TemplateValue, VmBudget, VmErrorKind, VmLimits, render_stream, render_to_string, render_to_string_async,
 };
 use futures_util::{Stream, StreamExt};
 use tokio::sync::{Notify, oneshot};
 
-use crate::{DropSignal, assert_parse_err, collect_stream, compile, ctx_with_components, map, props, render, render_all_modes, render_empty, render_ok};
+use crate::{DropSignal, assert_parse_err, collect_stream, compile, ctx_with_components, map, no_nonce_opts, props, render, render_all_modes, render_empty, render_ok};
 
 fn drop_value_iteratively(root: TemplateValue) {
   let mut stack = vec![root];
@@ -343,7 +343,6 @@ async fn components_slots_case_sensitivity_inline_spill_and_500_item_parity() {
 
 #[test]
 fn budgets_fuel_depth_loops_alloc_comparisons_and_linear_scanning() {
-  let ctx = RenderContext::new();
   // Fuel, depth, loop, allocation limits
   let mut low_fuel = RenderContext::new();
   low_fuel.limits.max_fuel = 3;
@@ -396,7 +395,6 @@ fn budgets_fuel_depth_loops_alloc_comparisons_and_linear_scanning() {
     TemplateError::Parse { span, .. } => assert_eq!(span.line, 3),
     other => panic!("expected parse error on line 3, got {other:?}"),
   }
-  let _ = ctx;
 }
 
 #[test]
@@ -536,15 +534,13 @@ async fn streaming_async_slots_cancellation_drop_signals_and_structured_errors()
 #[test]
 fn html5_punctuation_tag_names_and_linear_component_scanning() {
   let ctx = RenderContext::new();
-  let mut props = HashMap::new();
-  props.insert("x".into(), TemplateValue::String("\" onmouseover=\"alert(1)".into()));
-  props.insert("url".into(), TemplateValue::String("javascript:alert(1)".into()));
+  let p = props([("x", "\" onmouseover=\"alert(1)".into()), ("url", "javascript:alert(1)".into())]);
 
   // Punctuation-bearing HTML5 start tags (lowercase and uppercase non-component) must NOT downgrade to text mode:
   // attribute escaping, event handler blocking, URL sanitization, and reserved Cordis attribute stripping must apply.
   for tag in ["a.b", "x:y", "foo_bar", "my!tag", "A!B", "A:B"] {
     let tpl = format!("<{tag} title={{x}} onclick={{x}} href={{url}} data-cordis-s=\"1\">ok</{tag}>");
-    let out = render(&tpl, &props, &ctx).unwrap();
+    let out = render(&tpl, &p, &ctx).unwrap();
     assert!(out.contains("title=\"&quot; onmouseover=&quot;alert(1)\""), "attr escaping bypassed on <{tag}>: {out}");
     assert!(!out.contains("onclick"), "event handler not blocked on <{tag}>: {out}");
     assert!(out.contains("href=\"about:blank\""), "URL sanitization bypassed on <{tag}>: {out}");
@@ -560,8 +556,7 @@ fn html5_punctuation_tag_names_and_linear_component_scanning() {
   let cctx = ctx_with_components([("Card", "<b data-v={v}>c</b>")]);
   let mut src = "<Card v=ok />".repeat(1500);
   src.push_str("{tail}");
-  let mut cprops = HashMap::new();
-  cprops.insert("tail".into(), TemplateValue::String("end".into()));
+  let cprops = props([("tail", "end".into())]);
   let out = render(&src, &cprops, &cctx).unwrap();
   assert!(out.starts_with("<b data-v=\"ok\">c</b>") && out.ends_with("end"));
 
@@ -618,29 +613,28 @@ async fn unified_sanitization_strips_static_escaped_brace_and_dynamic_attrs() {
 
 #[tokio::test]
 async fn stripped_dynamic_attrs_emit_no_dead_ir_and_coalesce_static_html() {
-  use cordis_template::IrOp;
-
   let ctx = RenderContext::new();
   let empty = HashMap::new();
 
-  let tpl = compile("<div onclick={handler} data-cordis-x={foo} srcdoc={bar}>hi</div>");
-  assert_eq!(tpl.ops, vec![IrOp::StaticHtml("<div>hi</div>".into())]);
-  assert_eq!(render_all_modes(&tpl, &empty, &ctx).await, "<div>hi</div>");
-
-  let tpl_mixed = compile("<div class=\"a\" onclick=\"x{handler}\" data-cordis-s=\"{#if ok}{foo}{/if}\"class=\"b\">hi</div>");
-  assert_eq!(tpl_mixed.ops, vec![IrOp::StaticHtml("<div class=\"a\" class=\"b\">hi</div>".into())]);
-  assert_eq!(render_all_modes(&tpl_mixed, &empty, &ctx).await, "<div class=\"a\" class=\"b\">hi</div>");
+  for (src, expected) in [
+    ("<div onclick={handler} data-cordis-x={foo} srcdoc={bar}>hi</div>", "<div>hi</div>"),
+    ("<div class=\"a\" onclick=\"x{handler}\" data-cordis-s=\"{#if ok}{foo}{/if}\"class=\"b\">hi</div>", "<div class=\"a\" class=\"b\">hi</div>"),
+  ] {
+    let tpl = compile(src);
+    assert_eq!(tpl.ops, vec![IrOp::StaticHtml(expected.into())]);
+    assert_eq!(render_all_modes(&tpl, &empty, &ctx).await, expected);
+  }
 
   // Invalid brace/expression syntax inside stripped attributes is still rejected at compile time
-  assert_parse_err("<div onclick={1 +}>hi</div>", "");
-  assert_parse_err("<div onclick={@html x}>hi</div>", "not allowed inside HTML attribute values");
-  assert_parse_err("<div data-cordis-x={unclosed>hi</div>", "unbalanced `{` brace");
+  for (src, msg) in
+    [("<div onclick={1 +}>hi</div>", ""), ("<div onclick={@html x}>hi</div>", "not allowed inside HTML attribute values"), ("<div data-cordis-x={unclosed>hi</div>", "unbalanced `{` brace")]
+  {
+    assert_parse_err(src, msg);
+  }
 }
 
 #[test]
 fn host_fn_zero_clone_fast_paths_and_ref_api_under_default_limits() {
-  use cordis_template::TemplateService;
-
   let svc = TemplateService::new();
   svc.register_host_fn("zero", |args| Ok(TemplateValue::Int(args.len() as i64)));
   svc.register_host_fn("str_len", |args| match args {
@@ -705,7 +699,7 @@ async fn vm_budget_checkpoint_cancellation_and_slot_reuse_shared_segments() {
   let mut ctx = RenderContext::new();
   ctx.components = Arc::new(ComponentLibrary::from([("Rep".into(), repeater)]));
   ctx.limits.max_allocations = 256 * 1024;
-  ctx.options = cordis_ssr::RenderOptions::new().with_nonce_policy(cordis_ssr::NoncePolicy::Disabled);
+  ctx.options = no_nonce_opts();
 
   let page = compile("<Rep>{body}</Rep>");
   let p = props([("body", TemplateValue::String(payload.clone()))]);
@@ -728,8 +722,7 @@ async fn vm_budget_checkpoint_cancellation_and_slot_reuse_shared_segments() {
 
   // Slot reuse inside buffered async slot fallback with Seg::Shared
   let fb_comp = Arc::new(compile("<div><slot /><slot name=\"slow\"><slot />-<slot /></slot></div>"));
-  let mut fb_ctx =
-    RenderContext::new().with_options(cordis_ssr::RenderOptions::new().with_nonce_policy(cordis_ssr::NoncePolicy::Disabled)).with_async_slot("slow", || async { Ok("<span>ready</span>".into()) });
+  let mut fb_ctx = RenderContext::new().with_options(no_nonce_opts()).with_async_slot("slow", || async { Ok("<span>ready</span>".into()) });
   fb_ctx.components = Arc::new(ComponentLibrary::from([("Fb".into(), fb_comp)]));
   let fb_page = compile("<Fb>{slug}</Fb>");
   let mut fb_stream = render_stream(&fb_page, &props([("slug", "hi".into())]), &fb_ctx).unwrap();
