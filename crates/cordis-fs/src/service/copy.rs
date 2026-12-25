@@ -1,6 +1,6 @@
 use super::{Fs, WriteSource, conf_root, mount::Mount, op_ctx, redact_err_any, resolve_parent_popping, resolve_policy_url_with, resolve_target_with};
 use crate::{
-  ByteStream, CopyOptions, EntryType, FileTimes, FsError, FsErrorCode, FsPermissionSet, FsResult, OpContext, PathInput, RemoveOptions, Stats, WriteOptions,
+  ByteStream, CopyOptions, EntryType, FileTimes, FsError, FsErrorCode, FsPermissionSet, FsResult, GlobMatcher, OpContext, PathInput, RemoveOptions, Stats, WriteOptions,
   error::{ensure, fserr, inv_path},
   path::{ensure_trailing_slash, join_child_url, strip_trailing_slash},
 };
@@ -17,7 +17,7 @@ use url::Url;
 const MAX_COPY_DEPTH: usize = 64;
 
 enum CopyTask {
-  Visit { src: Url, dst: Url, dst_canon: Option<Url>, depth: usize },
+  Visit { src: Url, dst: Url, dst_canon: Option<Url>, rel: String, depth: usize },
   LeaveDir { canon: Option<Url>, dst_times: Option<(Url, FileTimes)> },
 }
 
@@ -57,10 +57,18 @@ impl Fs {
     }
     if error_on_exist { Err(err) } else { Ok(0) }
   }
-  async fn copy_single(&self, from: &Url, to: &Url, sm: &Mount, dm: &Mount, opts: CopyOptions) -> FsResult<u64> {
+  async fn copy_single(&self, from: &Url, to: &Url, sm: &Mount, dm: &Mount, opts: &CopyOptions) -> FsResult<u64> {
     if sm.id == dm.id && sm.provider.supported_ops().copy {
       let (cf, ct, ctx) = self.prep_pair((sm, from, FsPermissionSet::READ), (dm, to, FsPermissionSet::WRITE), "copy", (true, opts.force)).await?;
-      match sm.provider.copy_with(cf, ct, opts, &ctx).await {
+      let single_opts = CopyOptions {
+        recursive: opts.recursive,
+        force: opts.force,
+        error_on_exist: opts.error_on_exist,
+        dereference: opts.dereference,
+        preserve_timestamps: opts.preserve_timestamps,
+        exclude: Vec::new(),
+      };
+      match sm.provider.copy_with(cf, ct, single_opts, &ctx).await {
         Ok(n) => return Ok(n),
         Err(e) if !opts.force && e.code == FsErrorCode::NotSupported => {}
         Err(e) => return Err(redact_err_any(self.policy.as_deref(), e, &[(from, FsPermissionSet::READ), (to, FsPermissionSet::WRITE)], "copy")),
@@ -151,7 +159,7 @@ impl Fs {
       }
       return self.copy_tree_tracked(from, to, opts).await.0;
     }
-    self.copy_single(&from, &to, &sm, &dm, opts).await
+    self.copy_single(&from, &to, &sm, &dm, &opts).await
   }
   pub(super) async fn copy_tree_tracked(&self, from: Url, to: Url, opts: CopyOptions) -> (FsResult<u64>, bool) {
     let mut created_root = false;
@@ -159,10 +167,11 @@ impl Fs {
     (res, created_root)
   }
   async fn copy_tree_inner(&self, from: Url, to: Url, opts: CopyOptions, created_root: &mut bool) -> FsResult<u64> {
+    let exclude = (!opts.exclude.is_empty()).then(|| GlobMatcher::try_new(&opts.exclude)).transpose()?;
     let dst_canon = if opts.dereference { Some(self.resolve_for_containment(&to).await) } else { None };
-    let (mut stack, mut ancestors, mut total) = (vec![CopyTask::Visit { src: from, dst: to, dst_canon, depth: 0 }], HashSet::new(), 0u64);
+    let (mut stack, mut ancestors, mut total, mut rel_buf) = (vec![CopyTask::Visit { src: from, dst: to, dst_canon, rel: String::new(), depth: 0 }], HashSet::new(), 0u64, String::new());
     while let Some(task) = stack.pop() {
-      let (src, dst, dst_canon, depth) = match task {
+      let (src, dst, dst_canon, rel, depth) = match task {
         CopyTask::LeaveDir { canon, dst_times } => {
           if let Some(c) = canon {
             ancestors.remove(&c);
@@ -172,7 +181,7 @@ impl Fs {
           }
           continue;
         }
-        CopyTask::Visit { src, dst, dst_canon, depth } => (src, dst, dst_canon, depth),
+        CopyTask::Visit { src, dst, dst_canon, rel, depth } => (src, dst, dst_canon, rel, depth),
       };
       ensure(depth <= MAX_COPY_DEPTH, || inv_path(&src, format!("copy tree depth exceeds {MAX_COPY_DEPTH}")))?;
       let (sm, dm) = self.route_pair(&src, FsPermissionSet::READ, &dst, FsPermissionSet::WRITE, "copy")?;
@@ -180,6 +189,9 @@ impl Fs {
       let et = st.as_ref().map_or(EntryType::File, |s| s.entry_type);
       match et {
         EntryType::Directory => {
+          if !rel.is_empty() && exclude.as_ref().is_some_and(|ex| ex.is_match_dir(&rel)) {
+            continue;
+          }
           let canon = if opts.dereference && sm.provider.supported_ops().realpath {
             let mut c = self.realpath(&src).await?;
             ensure_trailing_slash(&mut c);
@@ -218,10 +230,27 @@ impl Fs {
           let mut entries = self.readdir_stream(&sd).await?;
           let mut children = Vec::new();
           while let Some(ent) = entries.next().await.transpose()? {
+            let child_rel: &str = if rel.is_empty() {
+              &ent.name
+            } else {
+              rel_buf.clear();
+              rel_buf.reserve(rel.len() + 1 + ent.name.len());
+              rel_buf.push_str(&rel);
+              rel_buf.push('/');
+              rel_buf.push_str(&ent.name);
+              &rel_buf
+            };
+            if let Some(ref ex) = exclude {
+              let is_dir = ent.entry_type == EntryType::Directory;
+              if if is_dir { ex.is_match_dir(child_rel) } else { ex.is_match(child_rel) } {
+                continue;
+              }
+            }
             children.push(CopyTask::Visit {
               src: join_child_url(&sd, &ent.name)?,
               dst: join_child_url(&dd, &ent.name)?,
               dst_canon: dc.as_ref().map(|d| join_child_url(d, &ent.name)).transpose()?,
+              rel: child_rel.to_owned(),
               depth: depth + 1,
             });
           }
@@ -248,7 +277,7 @@ impl Fs {
             Err(e) => return Err(e),
           }
         }
-        _ => total += self.copy_single(&src, &dst, &sm, &dm, opts).await?,
+        _ => total += self.copy_single(&src, &dst, &sm, &dm, &opts).await?,
       }
     }
     Ok(total)

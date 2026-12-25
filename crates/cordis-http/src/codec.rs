@@ -315,6 +315,97 @@ fn inflate_with_tls(input: &[u8], zlib_header: bool, b: Budget, out: &mut Vec<u8
   })
 }
 
+fn decompress_gzip_tls(data: &[u8], mut b: Budget, cap: usize) -> Result<Vec<u8>, HttpError> {
+  let mut out = Vec::with_capacity(cap);
+  let mut pos = 0usize;
+  while pos < data.len() {
+    if data.len() - pos < 18 || data[pos] != 0x1f || data[pos + 1] != 0x8b || data[pos + 2] != 8 {
+      return Err(HttpError::decode_error("decompress: invalid gzip header"));
+    }
+    let flg = data[pos + 3];
+    if (flg & 0xe0) != 0 {
+      return Err(HttpError::decode_error("decompress: invalid gzip flags"));
+    }
+    pos += 10;
+    if (flg & 0x04) != 0 {
+      if data.len() - pos < 2 {
+        return Err(HttpError::decode_error("decompress: truncated gzip extra"));
+      }
+      let xlen = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+      pos += 2;
+      if data.len() - pos < xlen {
+        return Err(HttpError::decode_error("decompress: truncated gzip extra"));
+      }
+      pos += xlen;
+    }
+    if (flg & 0x08) != 0 {
+      let nul = memchr::memchr(0, &data[pos..]).ok_or_else(|| HttpError::decode_error("decompress: truncated gzip fname"))?;
+      pos += nul + 1;
+    }
+    if (flg & 0x10) != 0 {
+      let nul = memchr::memchr(0, &data[pos..]).ok_or_else(|| HttpError::decode_error("decompress: truncated gzip fcomment"))?;
+      pos += nul + 1;
+    }
+    if (flg & 0x02) != 0 {
+      if data.len() - pos < 2 {
+        return Err(HttpError::decode_error("decompress: truncated gzip fhcrc"));
+      }
+      pos += 2;
+    }
+    let start_out = out.len();
+    let consumed = inflate_with_tls(&data[pos..], false, b, &mut out)?;
+    pos += consumed;
+    if data.len() - pos < 8 {
+      return Err(HttpError::decode_error("decompress: truncated gzip trailer"));
+    }
+    let expected_crc = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+    let expected_isize = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]);
+    pos += 8;
+    let member_out = &out[start_out..];
+    let mut crc = flate2::Crc::new();
+    crc.update(member_out);
+    if crc.sum() != expected_crc || crc.amount() != expected_isize {
+      return Err(HttpError::decode_error("decompress: corrupt gzip stream does not have a matching check value"));
+    }
+    b = b.consume(member_out.len())?;
+  }
+  Ok(out)
+}
+
+fn decompress_zstd_tls_single(data: &[u8], b: Budget) -> Option<Result<Vec<u8>, HttpError>> {
+  let frame_comp_len = zstd::zstd_safe::find_frame_compressed_size(data).ok()?;
+  if frame_comp_len != data.len() {
+    return None;
+  }
+  let content_size = match zstd::zstd_safe::get_frame_content_size(data) {
+    Ok(Some(sz)) => sz,
+    _ => return None,
+  };
+  if let Some(rem) = b.0
+    && content_size > rem as u64
+  {
+    return Some(Err(HttpError::decode_error(b.1)));
+  }
+  let target_len = usize::try_from(content_size).ok()?;
+  thread_local! {
+    static TLS_ZSTD_DEC: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> = const { std::cell::RefCell::new(None) };
+  }
+  Some(TLS_ZSTD_DEC.with(|cell| {
+    let mut slot = cell.borrow_mut();
+    let dec = match slot.as_mut() {
+      Some(d) => d,
+      None => {
+        let mut d = zstd::bulk::Decompressor::new().map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
+        d.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(ZSTD_WINDOW_LOG_MAX)).map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
+        slot.insert(d)
+      }
+    };
+    let mut out = Vec::with_capacity(target_len);
+    dec.decompress_to_buffer(data, &mut out).map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
+    Ok(out)
+  }))
+}
+
 pub fn decompress_bytes(enc: CompressionEncoding, data: &[u8], max_body: Option<usize>, max_ratio: Option<usize>) -> Result<Vec<u8>, HttpError> {
   if data.is_empty() {
     return Ok(Vec::new());
@@ -325,7 +416,7 @@ pub fn decompress_bytes(enc: CompressionEncoding, data: &[u8], max_body: Option<
   let b = Budget::compute(max_body, max_ratio, data.len(), 0)?;
   let cap = decompress_hint(enc, data, b);
   let out = match enc {
-    CompressionEncoding::Gzip => StreamDecoder::Gz(flate2::write::GzDecoder::new(LimWriter::with_capacity(cap))).push_and_finish(data, b)?,
+    CompressionEncoding::Gzip => decompress_gzip_tls(data, b, cap)?,
     CompressionEncoding::Deflate => {
       let mut out = Vec::with_capacity(cap);
       if looks_like_zlib(data) {
@@ -355,7 +446,10 @@ pub fn decompress_bytes(enc: CompressionEncoding, data: &[u8], max_body: Option<
       d.write_all(data).map_err(|e| d.get_ref().map_err(e))?;
       d.into_inner().map(|w| w.buf).map_err(|w| HttpError::decode_error(w.exceeded.unwrap_or("decompress: brotli truncated")))?
     }
-    CompressionEncoding::Zstd => StreamDecoder::Zstd(Box::new(new_zstd_decoder(LimWriter::with_capacity(cap))?)).push_and_finish(data, b)?,
+    CompressionEncoding::Zstd => match decompress_zstd_tls_single(data, b) {
+      Some(res) => res?,
+      None => StreamDecoder::Zstd(Box::new(new_zstd_decoder(LimWriter::with_capacity(cap))?)).push_and_finish(data, b)?,
+    },
   };
   Budget::compute(max_body, max_ratio, data.len(), out.len())?;
   Ok(out)
@@ -424,8 +518,8 @@ pub(crate) fn wrap_response(mut resp: HttpResponse, encs: &[CompressionEncoding]
       return Some((Ok(Bytes::from(cur)), (!eof).then_some((raw, layers, comp_in, dec_out))));
     }
   });
-  resp.headers.remove_discard("content-encoding");
-  resp.headers.remove_discard("content-length");
+  resp.headers.remove_ntex(&ntex::http::header::CONTENT_ENCODING);
+  resp.headers.remove_ntex(&ntex::http::header::CONTENT_LENGTH);
   resp.body = ResponseBody::from_stream(decoded).with_max_body_bytes(max_body);
   Ok(resp)
 }
@@ -477,9 +571,77 @@ impl StreamEncoder {
   }
 }
 
+fn deflate_compress_tls(input: &[u8], zlib_header: bool, out: &mut Vec<u8>) -> io::Result<()> {
+  thread_local! {
+    static TLS_COMP_RAW: std::cell::RefCell<Option<flate2::Compress>> = const { std::cell::RefCell::new(None) };
+    static TLS_COMP_ZLIB: std::cell::RefCell<Option<flate2::Compress>> = const { std::cell::RefCell::new(None) };
+  }
+  let tls = if zlib_header { &TLS_COMP_ZLIB } else { &TLS_COMP_RAW };
+  tls.with(|cell| {
+    let mut slot = cell.borrow_mut();
+    let comp = match slot.as_mut() {
+      Some(c) => {
+        c.reset();
+        c
+      }
+      None => slot.insert(flate2::Compress::new(flate2::Compression::default(), zlib_header)),
+    };
+    let mut in_pos = 0usize;
+    loop {
+      if out.len() == out.capacity() {
+        out.reserve(out.capacity().max(256));
+      }
+      let before_in = comp.total_in();
+      let flush = if in_pos >= input.len() { flate2::FlushCompress::Finish } else { flate2::FlushCompress::None };
+      let status = comp.compress_vec(&input[in_pos..], out, flush).map_err(io::Error::other)?;
+      in_pos += (comp.total_in() - before_in) as usize;
+      if status == flate2::Status::StreamEnd {
+        return Ok(());
+      }
+    }
+  })
+}
+
+fn compress_zstd_tls(input: &[u8]) -> io::Result<ntex::util::Bytes> {
+  thread_local! {
+    static TLS_ZSTD_COMP: std::cell::RefCell<Option<zstd::bulk::Compressor<'static>>> = const { std::cell::RefCell::new(None) };
+  }
+  TLS_ZSTD_COMP.with(|cell| {
+    let mut slot = cell.borrow_mut();
+    let comp = match slot.as_mut() {
+      Some(c) => c,
+      None => slot.insert(zstd::bulk::Compressor::new(zstd::DEFAULT_COMPRESSION_LEVEL)?),
+    };
+    let mut out = Vec::with_capacity(zstd::zstd_safe::compress_bound(input.len()));
+    comp.compress_to_buffer(input, &mut out)?;
+    Ok(ntex::util::Bytes::from(out))
+  })
+}
+
+pub fn compress_bytes_native(enc: CompressionEncoding, input: &[u8]) -> io::Result<ntex::util::Bytes> {
+  match enc {
+    CompressionEncoding::Gzip => {
+      let mut out = Vec::with_capacity((input.len() / 2).max(64) + 18);
+      out.extend_from_slice(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255]);
+      deflate_compress_tls(input, false, &mut out)?;
+      let mut crc = flate2::Crc::new();
+      crc.update(input);
+      out.extend_from_slice(&crc.sum().to_le_bytes());
+      out.extend_from_slice(&crc.amount().to_le_bytes());
+      Ok(ntex::util::Bytes::from(out))
+    }
+    CompressionEncoding::Deflate => {
+      let mut out = Vec::with_capacity((input.len() / 2).max(64));
+      deflate_compress_tls(input, true, &mut out)?;
+      Ok(ntex::util::Bytes::from(out))
+    }
+    CompressionEncoding::Zstd => compress_zstd_tls(input),
+    CompressionEncoding::Br => StreamEncoder::new(enc)?.finish_native(input),
+  }
+}
+
 crate::fwd_methods! {
   async fn maybe_offload<T: Send + 'static>(offload: bool, f: impl FnOnce() -> T + Send + 'static) -> io::Result<T> { if offload && let Ok(h) = tokio::runtime::Handle::try_current() { return h.spawn_blocking(f).await.map_err(io::Error::other); } Ok(f()) }
-  pub fn compress_bytes_native(enc: CompressionEncoding, input: &[u8]) -> io::Result<ntex::util::Bytes> { StreamEncoder::new(enc)?.finish_native(input) }
   pub fn compress_bytes(enc: CompressionEncoding, input: &[u8]) -> io::Result<Vec<u8>> { compress_bytes_native(enc, input).map(|b| b.to_vec()) }
   pub async fn compress_bytes_offload_native<B: AsRef<[u8]> + Send + 'static>(enc: CompressionEncoding, input: B, offload_threshold: usize) -> io::Result<ntex::util::Bytes> { maybe_offload(input.as_ref().len() >= offload_threshold, move || compress_bytes_native(enc, input.as_ref())).await? }
   pub async fn compress_bytes_offload(enc: CompressionEncoding, input: Bytes, offload_threshold: usize) -> io::Result<Bytes> { compress_bytes_offload_native(enc, input, offload_threshold).await.map(native_to_bytes) }

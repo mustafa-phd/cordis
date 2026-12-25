@@ -290,6 +290,21 @@ mod backend {
       }
     }
   }
+  trait CoalesceTarget {
+    fn same_target(&self, other: &Self) -> bool;
+  }
+  impl CoalesceTarget for () {
+    #[inline]
+    fn same_target(&self, _other: &Self) -> bool {
+      true
+    }
+  }
+  impl CoalesceTarget for Arc<ErrorSlot> {
+    #[inline]
+    fn same_target(&self, other: &Self) -> bool {
+      Arc::ptr_eq(self, other)
+    }
+  }
   struct WorkerHandle<P = ()> {
     q: Arc<SharedQueue<P>>,
     join: Mutex<Option<thread::JoinHandle<()>>>,
@@ -298,7 +313,10 @@ mod backend {
     fn spawn_sink<S: Send + 'static>(
       name: &str, cap: usize, coalesce_encoded: bool, mut state: S, mut on_write: impl FnMut(&mut S, RecordPayload, &[u8], u32, P, &mut EncodeScratch) + Send + 'static,
       mut on_flush: impl FnMut(&mut S, bool) + Send + 'static,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, String>
+    where
+      P: CoalesceTarget,
+    {
       let cap = cap.max(1);
       let q = Arc::new(SharedQueue {
         cap,
@@ -371,8 +389,8 @@ mod backend {
                   let mut merged = 1u32;
                   let payload = match payload {
                     RecordPayload::Encoded { start, mut end, ts, is_stderr } if coalesce_encoded => {
-                      while let Some(WorkerCmd::Write { payload: RecordPayload::Encoded { start: ns, end: ne, is_stderr: nerr, .. }, err_gen: ng, .. }) = drain.as_slice().first() {
-                        if *ns == end && *nerr == is_stderr {
+                      while let Some(WorkerCmd::Write { payload: RecordPayload::Encoded { start: ns, end: ne, is_stderr: nerr, .. }, err_gen: ng, extra: next_extra }) = drain.as_slice().first() {
+                        if *ns == end && *nerr == is_stderr && extra.same_target(next_extra) {
                           end = *ne;
                           err_gen = *ng;
                           merged = merged.wrapping_add(1);
@@ -394,8 +412,8 @@ mod backend {
                         while scratch.buf.len() < WORKER_BATCH_FLUSH_BYTES {
                           let can_merge = matches!(
                             drain.as_slice().first(),
-                            Some(WorkerCmd::Write { payload: RecordPayload::Message { msg: nm, .. }, .. })
-                              if matches!(nm.kind, LoggerType::Error | LoggerType::Warn) == is_stderr
+                            Some(WorkerCmd::Write { payload: RecordPayload::Message { msg: nm, .. }, extra: next_extra, .. })
+                              if matches!(nm.kind, LoggerType::Error | LoggerType::Warn) == is_stderr && extra.same_target(next_extra)
                           );
                           if !can_merge {
                             break;
@@ -680,7 +698,7 @@ mod backend {
       WorkerHandle::spawn_sink(
         "cordis-console-0",
         DEFAULT_QUEUE_CAPACITY,
-        false,
+        true,
         ConsoleSink::stdio(),
         |sink, payload, encoded_bytes, err_gen, slot, scratch| match dispatch_payload(payload, encoded_bytes, scratch, |_ts, is_stderr, buf| sink.write_raw(buf, is_stderr, &slot)) {
           Ok(()) => slot.clear_if_epoch(err_gen),
@@ -753,7 +771,7 @@ mod backend {
         msg,
         opts,
         (),
-        SendCtx { mode: self.backpressure, pre_encode: !self.coalesce_encoded, dropped: &self.dropped, last_error, label: self.label },
+        SendCtx { mode: self.backpressure, pre_encode: true, dropped: &self.dropped, last_error, label: self.label },
       )
     }
     pub(crate) fn dropped_count(&self) -> u64 {
@@ -799,7 +817,7 @@ mod backend {
           msg,
           opts,
           Arc::clone(last_error),
-          SendCtx { mode, pre_encode: false, dropped, last_error, label: "console exporter" },
+          SendCtx { mode, pre_encode: true, dropped, last_error, label: "console exporter" },
         ),
         ConsoleWorker::Dedicated(worker) => worker.write_record(
           msg,

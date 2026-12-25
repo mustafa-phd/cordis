@@ -299,7 +299,7 @@ pub fn try_generate_csp_nonce() -> Result<String, SsrError> {
 }
 
 #[inline]
-fn is_valid_csp_nonce(nonce: &str) -> bool {
+pub(crate) fn is_valid_csp_nonce(nonce: &str) -> bool {
   let bytes = nonce.as_bytes();
   let pad = bytes.iter().rev().take_while(|&&b| b == b'=').count();
   if pad > 2 || pad == bytes.len() {

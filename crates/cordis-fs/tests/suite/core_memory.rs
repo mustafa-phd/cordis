@@ -267,11 +267,15 @@ async fn policy_enforces_and_redacts_on_memory_fs() {
 #[test]
 fn copy_options_defaults_and_serde() {
   let def = CopyOptions::default();
-  assert_eq!(def, CopyOptions { recursive: false, force: true, error_on_exist: false, dereference: false, preserve_timestamps: false });
+  assert_eq!(def, CopyOptions { recursive: false, force: true, error_on_exist: false, dereference: false, preserve_timestamps: false, exclude: Vec::new() });
   assert_eq!(serde_json::from_str::<CopyOptions>("{}").unwrap(), def);
-  assert_eq!(serde_json::from_str::<CopyOptions>(r#"{"recursive":true}"#).unwrap(), CopyOptions { recursive: true, ..def });
-  assert_eq!(serde_json::from_str::<CopyOptions>(r#"{"force":false,"error_on_exist":true}"#).unwrap(), CopyOptions { force: false, error_on_exist: true, ..def });
-  assert_eq!(serde_json::from_str::<CopyOptions>(r#"{"dereference":true,"preserve_timestamps":true}"#).unwrap(), CopyOptions { dereference: true, preserve_timestamps: true, ..def });
+  assert_eq!(serde_json::from_str::<CopyOptions>(r#"{"recursive":true}"#).unwrap(), CopyOptions { recursive: true, ..def.clone() });
+  assert_eq!(serde_json::from_str::<CopyOptions>(r#"{"force":false,"error_on_exist":true}"#).unwrap(), CopyOptions { force: false, error_on_exist: true, ..def.clone() });
+  assert_eq!(serde_json::from_str::<CopyOptions>(r#"{"dereference":true,"preserve_timestamps":true}"#).unwrap(), CopyOptions { dereference: true, preserve_timestamps: true, ..def.clone() });
+  assert_eq!(
+    serde_json::from_str::<CopyOptions>(r#"{"recursive":true,"exclude":["*.log","node_modules/"]}"#).unwrap(),
+    CopyOptions { recursive: true, exclude: vec!["*.log".into(), "node_modules/".into()], ..def }
+  );
 }
 
 #[cfg(feature = "memory")]
@@ -1587,4 +1591,123 @@ fn glob_matcher_ext_suffixes_binary_search_boundary_over_six() {
   }
   assert!(!six.is_match("x/y/file.g") && seven.is_match("x/y/file.g"));
   assert!(!six.is_match("x/y/file.z") && !seven.is_match("x/y/file.z"));
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn glob_trailing_slash_dirs_and_followed_symlinks_on_memory_fs() {
+  let fs = mounted_mem();
+  fs.mkdir_all("memory:///tree/sub/nested").await.unwrap();
+  fs.mkdir_all("memory:///tree/pkg_a").await.unwrap();
+  fs.write_file("memory:///tree/sub/file.txt", "f").await.unwrap();
+  fs.write_file("memory:///tree/pkg_b", "not-a-dir").await.unwrap();
+  fs.write_file("memory:///tree/target_file.txt", "tf").await.unwrap();
+  fs.symlink("sub", "memory:///tree/link_dir").await.unwrap();
+  fs.symlink("target_file.txt", "memory:///tree/link_file").await.unwrap();
+  fs.symlink("missing_target", "memory:///tree/broken_link").await.unwrap();
+
+  let collect_rels = |mut stream: futures_util::stream::BoxStream<'static, cordis_fs::FsResult<cordis_fs::WalkEntry>>| async move {
+    let mut out = Vec::new();
+    while let Some(e) = stream.try_next().await.unwrap() {
+      out.push((e.relative_path, e.entry_type));
+    }
+    out
+  };
+
+  // Literal trailing-slash pattern matches directory only (capped to max_depth = 1).
+  let lit = collect_rels(fs.glob("memory:///tree/", ["sub/"])).await;
+  assert_eq!(lit, vec![("sub".into(), EntryType::Directory)]);
+
+  // Wildcard trailing-slash pattern matches only directories, not files like pkg_b.
+  let wild = collect_rels(fs.glob("memory:///tree/", ["pkg_*/"])).await;
+  assert_eq!(wild, vec![("pkg_a".into(), EntryType::Directory)]);
+
+  // include_dirs: false suppresses trailing-slash directory matches.
+  let no_dirs = collect_rels(fs.glob_with("memory:///tree/", ["*/"], WalkOptions { include_dirs: false, ..Default::default() })).await;
+  assert!(no_dirs.is_empty());
+
+  // Followed symlinks: trailing-slash literal at max_depth=1 yields symlinked dir, never file or broken link.
+  let sym_lit = collect_rels(fs.glob_with("memory:///tree/", ["link_dir/"], WalkOptions { follow_symlinks: true, ..Default::default() })).await;
+  assert_eq!(sym_lit, vec![("link_dir".into(), EntryType::Directory)]);
+
+  let sym_wild = collect_rels(fs.glob_with("memory:///tree/", ["link_*/"], WalkOptions { follow_symlinks: true, ..Default::default() })).await;
+  assert_eq!(sym_wild, vec![("link_dir".into(), EntryType::Directory)]);
+
+  // Excluded symlinked directory is skipped even when follow_symlinks is true.
+  let sym_excl = collect_rels(fs.glob_with("memory:///tree/", ["link_*/"], WalkOptions { follow_symlinks: true, exclude: vec!["link_dir/".into()], ..Default::default() })).await;
+  assert!(sym_excl.is_empty());
+
+  // Deep wildcard trailing-slash matches nested directories too.
+  let deep = collect_rels(fs.glob("memory:///tree/", ["**/nested/"])).await;
+  assert_eq!(deep, vec![("sub/nested".into(), EntryType::Directory)]);
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn copy_options_exclude_files_subtrees_symlinks_and_invalid_glob() {
+  let fs = mounted_mem();
+  fs.mkdir_all("memory:///src/keep/sub").await.unwrap();
+  fs.mkdir_all("memory:///src/node_modules/pkg").await.unwrap();
+  fs.mkdir_all("memory:///src/real_dir").await.unwrap();
+  fs.write_file("memory:///src/keep/a.rs", "fn a() {}").await.unwrap();
+  fs.write_file("memory:///src/keep/debug.log", "log").await.unwrap();
+  fs.write_file("memory:///src/keep/sub/b.tmp", "tmp").await.unwrap();
+  fs.write_file("memory:///src/node_modules/pkg/index.js", "js").await.unwrap();
+  fs.write_file("memory:///src/real_dir/x.txt", "x").await.unwrap();
+  fs.symlink("real_dir", "memory:///src/linked_dir").await.unwrap();
+
+  // Invalid glob fails fast BEFORE creating destination root directory.
+  let invalid = "{".repeat(20) + "a" + &"}".repeat(20);
+  let err = fs.copy_with("memory:///src", "memory:///dst_bad", CopyOptions { recursive: true, exclude: vec![invalid], ..Default::default() }).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::InvalidPath);
+  assert!(!fs.exists("memory:///dst_bad").await.unwrap());
+
+  // Exclude files, subtrees, and dereferenced symlinked directories.
+  let opts = CopyOptions { recursive: true, dereference: true, exclude: vec!["**/*.log".into(), "**/*.tmp".into(), "node_modules/".into(), "linked_dir/".into()], ..Default::default() };
+  fs.copy_with("memory:///src", "memory:///dst_ok", opts).await.unwrap();
+  assert!(fs.exists("memory:///dst_ok/keep/a.rs").await.unwrap());
+  assert!(fs.exists("memory:///dst_ok/real_dir/x.txt").await.unwrap());
+  assert!(!fs.exists("memory:///dst_ok/keep/debug.log").await.unwrap());
+  assert!(!fs.exists("memory:///dst_ok/keep/sub/b.tmp").await.unwrap());
+  assert!(!fs.exists("memory:///dst_ok/node_modules").await.unwrap());
+  assert!(!fs.exists("memory:///dst_ok/linked_dir").await.unwrap());
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn resolve_and_open_batch_fallback_on_memory_fs() {
+  use cordis_fs::{OpenedBody, collect_stream};
+
+  let fs = mounted_mem();
+  fs.mkdir_all("memory:///site/dir").await.unwrap();
+  fs.write_file("memory:///site/small.txt", "hello").await.unwrap();
+  fs.write_file("memory:///site/large.bin", vec![b'Z'; 128]).await.unwrap();
+
+  let urls =
+    [Url::parse("memory:///site/small.txt").unwrap(), Url::parse("memory:///site/large.bin").unwrap(), Url::parse("memory:///site/dir").unwrap(), Url::parse("memory:///site/missing.txt").unwrap()];
+
+  let res = fs.resolve_and_open_batch(&urls, StatOptions::default(), 32).await.unwrap();
+  assert_eq!(res.len(), 4);
+  match res[0].as_ref().unwrap().body {
+    OpenedBody::Inline(ref b) => assert_eq!(b, b"hello"),
+    _ => panic!("expected inline body for small.txt"),
+  }
+  match &res[2].as_ref().unwrap().body {
+    OpenedBody::None => assert_eq!(res[2].as_ref().unwrap().stats.entry_type, EntryType::Directory),
+    _ => panic!("expected None body for directory"),
+  }
+  assert_eq!(res[3].as_ref().err().map(|e| e.code), Some(FsErrorCode::NotFound));
+
+  let mut iter = res.into_iter();
+  let _ = iter.next();
+  let large = iter.next().unwrap().unwrap();
+  match large.body {
+    OpenedBody::Stream(stream) => assert_eq!(collect_stream(stream).await.unwrap(), vec![b'Z'; 128]),
+    _ => panic!("expected streaming body for large.bin"),
+  }
+
+  // HEAD mode (inline_limit == 0) skips reading.
+  let head = fs.resolve_and_open_batch(&urls[..2], StatOptions::default(), 0).await.unwrap();
+  assert!(matches!(head[0].as_ref().unwrap().body, OpenedBody::None));
+  assert!(matches!(head[1].as_ref().unwrap().body, OpenedBody::None));
 }

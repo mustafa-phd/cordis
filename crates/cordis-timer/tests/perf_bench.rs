@@ -1,0 +1,350 @@
+#![forbid(unsafe_code)]
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::hint::black_box;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use cordis_core::Context;
+use cordis_timer::{CronSchedule, CronTimeZone, JobOptions, TimerSchedule, TimerService};
+use tokio::sync::Notify;
+
+fn bench(name: &str, iters: u32, mut f: impl FnMut()) {
+  for _ in 0..(iters / 10).max(1) {
+    f();
+  }
+  const SAMPLES: usize = 7;
+  let mut times = [Duration::ZERO; SAMPLES];
+  for slot in &mut times {
+    let start = Instant::now();
+    for _ in 0..iters {
+      f();
+    }
+    *slot = start.elapsed();
+  }
+  times.sort_unstable();
+  let median = times[SAMPLES / 2];
+  let ns_per_op = median.as_secs_f64() * 1e9 / f64::from(iters);
+  println!("{name:<42} {ns_per_op:>10.1} ns/op  (median of {SAMPLES} x {iters})");
+}
+
+fn bench_median(name: &str, samples: usize, iters: u32, mut f: impl FnMut()) -> f64 {
+  for _ in 0..(iters / 10).max(1) {
+    f();
+  }
+  let mut times = Vec::with_capacity(samples);
+  for _ in 0..samples {
+    let start = Instant::now();
+    for _ in 0..iters {
+      f();
+    }
+    times.push(start.elapsed());
+  }
+  times.sort_unstable();
+  let median = times[samples / 2];
+  let ns_per_op = median.as_secs_f64() * 1e9 / f64::from(iters);
+  if ns_per_op >= 1_000.0 {
+    println!("{name:<42} {:>10.2} us/op  (median of {samples} x {iters})", ns_per_op / 1_000.0);
+  } else {
+    println!("{name:<42} {:>10.1} ns/op  (median of {samples} x {iters})", ns_per_op);
+  }
+  ns_per_op
+}
+
+#[test]
+#[ignore = "performance benchmark; run with cargo test --release -p cordis-timer --test perf_bench -- --ignored --nocapture"]
+fn run_perf_benchmarks() {
+  let rt = tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build().unwrap();
+  let _guard = rt.enter();
+  let root = Context::new();
+  let timer = TimerService;
+
+  // Keep one sentinel timer alive so scheduler creation/pruning doesn't dominate microbenchmarks.
+  let _sentinel = timer.after_in(&root, Duration::from_secs(86_400), async {});
+
+  // 1: Single after_in + immediate cancel (debounce/throttle churn)
+  bench("after_schedule_cancel_pair", 50_000, || {
+    let h = timer.after_in(&root, Duration::from_secs(60), async {});
+    black_box(h.id());
+    h.cancel();
+  });
+
+  // 2: Bulk 1000 timers scheduled with varied deadlines + out-of-order cancel
+  let mut handles = Vec::with_capacity(1000);
+  bench("after_bulk_1000_schedule_cancel", 100, || {
+    handles.clear();
+    for i in 0u64..1000 {
+      let delay_ms = 1_000 + ((i.wrapping_mul(2654435761)) % 60_000);
+      handles.push(timer.after_in(&root, Duration::from_millis(delay_ms), async {}));
+    }
+    for i in (0..1000).rev() {
+      let idx = (i * 37) % 1000;
+      handles[idx].cancel();
+    }
+    for h in handles.drain(..) {
+      h.cancel();
+    }
+  });
+
+  // 3: Bulk 1000 timers on child fiber + fiber disposal (cancel_fiber)
+  bench("after_bulk_1000_fiber_dispose", 100, || {
+    let child_ctx = Arc::new(std::sync::Mutex::new(None));
+    let cc = Arc::clone(&child_ctx);
+    let child = root
+      .inject(cordis_core::Inject::default(), move |ctx| {
+        *cc.lock().unwrap() = Some(ctx);
+        Ok(cordis_core::EffectOutput::None)
+      })
+      .unwrap();
+    rt.block_on(child.await_active()).unwrap();
+    let ctx = child_ctx.lock().unwrap().take().unwrap();
+    for i in 0u64..1000 {
+      let delay_ms = 1_000 + ((i.wrapping_mul(11400714819323198485)) % 60_000);
+      black_box(timer.after_in(&ctx, Duration::from_millis(delay_ms), async {}));
+    }
+    rt.block_on(child.dispose()).unwrap();
+  });
+
+  // 4: Fire 500 one-shot timers through driver_loop to completion
+  bench("after_fire_500_to_completion", 20, || {
+    let fired = Arc::new(AtomicUsize::new(0));
+    for i in 0u64..500 {
+      let c = Arc::clone(&fired);
+      timer.after_in(&root, Duration::from_millis(10 + (i % 50)), async move {
+        c.fetch_add(1, Ordering::Relaxed);
+      });
+    }
+    rt.block_on(async {
+      tokio::time::advance(Duration::from_millis(100)).await;
+      while fired.load(Ordering::Relaxed) < 500 {
+        tokio::task::yield_now().await;
+      }
+    });
+    black_box(fired.load(Ordering::Relaxed));
+  });
+
+  // 5: In-place reschedule churn on an active Every timer
+  let resched_handle = timer.every_in(&root, Duration::from_secs(30), || async {});
+  let mut toggle = false;
+  bench("every_reschedule_in_place", 50_000, || {
+    toggle = !toggle;
+    let d = if toggle { Duration::from_secs(45) } else { Duration::from_secs(30) };
+    black_box(resched_handle.reschedule(TimerSchedule::Every(d))).unwrap();
+  });
+  resched_handle.cancel();
+
+  // 6: Named timer schedule + has_job + job_by_name + cancel_by_name
+  bench("named_schedule_lookup_cancel", 20_000, || {
+    let h = timer.schedule_in(&root, TimerSchedule::After(Duration::from_secs(60)), JobOptions::new().with_name("bench-job"), || async {}).unwrap();
+    black_box(h.id());
+    black_box(timer.has_job("bench-job"));
+    black_box(timer.job_by_name("bench-job"));
+    black_box(timer.cancel_by_name("bench-job"));
+  });
+
+  // 7: Pause / resume cycle on active timer
+  let pr_handle = timer.every_in(&root, Duration::from_secs(30), || async {});
+  bench("pause_resume_cycle", 50_000, || {
+    black_box(pr_handle.pause());
+    black_box(pr_handle.resume());
+  });
+  pr_handle.cancel();
+
+  // 8: Cron parse common expressions
+  let exprs = ["*/5 * * * *", "0 9 * * 1-5", "0 0 1,15 * *", "@daily", "0 */15 9-17 * * MON-FRI"];
+  bench("cron_parse_common_5", 50_000, || {
+    for &e in &exprs {
+      black_box(CronSchedule::parse(black_box(e))).unwrap();
+    }
+  });
+
+  // 9: Cron next_utc_secs_after on uniform schedules
+  let c_5m = CronSchedule::parse("*/5 * * * *").unwrap();
+  let c_hourly = CronSchedule::parse("@hourly").unwrap();
+  let c_daily = CronSchedule::parse("@daily").unwrap();
+  let c_daily_930 = CronSchedule::parse("0 30 9 * * *").unwrap();
+  let ts = 1_700_000_123i64;
+  bench("cron_next_utc_uniform_4", 500_000, || {
+    black_box(c_5m.next_utc_secs_after(black_box(ts)));
+    black_box(c_hourly.next_utc_secs_after(black_box(ts)));
+    black_box(c_daily.next_utc_secs_after(black_box(ts)));
+    black_box(c_daily_930.next_utc_secs_after(black_box(ts)));
+  });
+
+  // 10: Cron next_utc_secs_after on DOW and calendar DOM schedules
+  let c_dow = CronSchedule::parse("0 9 * * 1-5").unwrap();
+  let c_dom = CronSchedule::parse("0 */15 * 1,15 * *").unwrap();
+  let c_dom_hit = CronSchedule::parse("0 */5 * 14 * *").unwrap(); // 2023-11-14 matches ts
+  let c_last = CronSchedule::parse("0 12 L * *").unwrap();
+  bench("cron_next_utc_calendar_4", 200_000, || {
+    black_box(c_dow.next_utc_secs_after(black_box(ts)));
+    black_box(c_dom.next_utc_secs_after(black_box(ts)));
+    black_box(c_dom_hit.next_utc_secs_after(black_box(ts)));
+    black_box(c_last.next_utc_secs_after(black_box(ts)));
+  });
+
+  // 11: Cron next_utc_secs_after with DST timezones (winter, summer, transition)
+  let c_ny = CronSchedule::parse_with_timezone("0 9 * * *", CronTimeZone::parse("America/New_York").unwrap()).unwrap();
+  let c_berlin = CronSchedule::parse_with_timezone("*/15 * * * *", CronTimeZone::parse("Europe/Berlin").unwrap()).unwrap();
+  let c_sydney = CronSchedule::parse_with_timezone("0 9 * * 1-5", CronTimeZone::parse("Australia/Sydney").unwrap()).unwrap();
+  let ts_winter = 1_705_300_000i64; // 2024-01-15
+  let ts_summer = 1_720_000_000i64; // 2024-07-03
+  let ts_nov = 1_731_500_000i64; // 2024-11-13
+  bench("cron_next_utc_dst_3x3", 100_000, || {
+    black_box(c_ny.next_utc_secs_after(black_box(ts_winter)));
+    black_box(c_ny.next_utc_secs_after(black_box(ts_summer)));
+    black_box(c_ny.next_utc_secs_after(black_box(ts_nov)));
+    black_box(c_berlin.next_utc_secs_after(black_box(ts_winter)));
+    black_box(c_berlin.next_utc_secs_after(black_box(ts_summer)));
+    black_box(c_berlin.next_utc_secs_after(black_box(ts_nov)));
+    black_box(c_sydney.next_utc_secs_after(black_box(ts_winter)));
+    black_box(c_sydney.next_utc_secs_after(black_box(ts_summer)));
+    black_box(c_sydney.next_utc_secs_after(black_box(ts_nov)));
+  });
+}
+
+#[test]
+#[ignore = "performance benchmark; run with cargo test --release -p cordis-timer --test perf_bench -- --ignored --nocapture"]
+fn bench_timer_hot_paths() {
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+  let timer = TimerService;
+
+  // 1. jobs() with 10 active timers at HWM=10 vs HWM=100,000.
+  let (jobs_hwm10_ns, jobs_hwm100k_ns) = rt.block_on(async {
+    let root = Context::new();
+    let active: Vec<_> = (0..10).map(|_| timer.after_in(&root, Duration::from_secs(3600), async {})).collect();
+    let hwm10 = bench_median("jobs() 10 active (HWM=10)", 9, 2_000, || {
+      let list = timer.jobs();
+      black_box(list.len());
+    });
+
+    // Spike to 100,000 slots, then cancel the spike.
+    let spike: Vec<_> = (0..100_000).map(|_| timer.after_in(&root, Duration::from_secs(3600), async {})).collect();
+    for h in spike {
+      h.cancel();
+    }
+    assert_eq!(timer.active_count(), 10);
+
+    let hwm100k = bench_median("jobs() 10 active (HWM=100,000)", 9, 200, || {
+      let list = timer.jobs();
+      black_box(list.len());
+    });
+
+    let _ = bench_median("jobs_in() 10 active (HWM=100,000)", 9, 2_000, || {
+      let list = timer.jobs_in(&root);
+      black_box(list.len());
+    });
+
+    for h in active {
+      h.cancel();
+    }
+    root.fiber().dispose().await.unwrap();
+    (hwm10, hwm100k)
+  });
+  println!("  -> HWM=100k / HWM=10 ratio: {:.2}x", jobs_hwm100k_ns / jobs_hwm10_ns);
+
+  // 2. reschedule_by_name vs TimerHandle::reschedule.
+  let (resched_handle_ns, resched_name_ns) = rt.block_on(async {
+    let root = Context::new();
+    let h = timer.schedule_in(&root, TimerSchedule::Every(Duration::from_secs(60)), JobOptions::new().with_name("bench-resched"), || async {}).unwrap();
+
+    let mut toggle = false;
+    let handle_ns = bench_median("TimerHandle::reschedule", 9, 50_000, || {
+      toggle = !toggle;
+      let d = if toggle { Duration::from_secs(30) } else { Duration::from_secs(60) };
+      black_box(h.reschedule(TimerSchedule::Every(d))).unwrap();
+    });
+
+    let name_ns = bench_median("TimerService::reschedule_by_name", 9, 50_000, || {
+      toggle = !toggle;
+      let d = if toggle { Duration::from_secs(30) } else { Duration::from_secs(60) };
+      black_box(timer.reschedule_by_name("bench-resched", TimerSchedule::Every(d))).unwrap();
+    });
+
+    h.cancel();
+    root.fiber().dispose().await.unwrap();
+    (handle_ns, name_ns)
+  });
+  println!("  -> reschedule_by_name / handle ratio: {:.3}x", resched_name_ns / resched_handle_ns);
+
+  // 3. cancel_by_name vs TimerHandle::cancel (includes schedule_in setup).
+  let (cancel_handle_ns, cancel_name_ns) = rt.block_on(async {
+    let root = Context::new();
+    let handle_ns = bench_median("schedule_in + handle.cancel", 9, 20_000, || {
+      let h = timer.schedule_in(&root, TimerSchedule::After(Duration::from_secs(60)), JobOptions::new().with_name("bench-cancel"), || async {}).unwrap();
+      h.cancel();
+    });
+    let name_ns = bench_median("schedule_in + cancel_by_name", 9, 20_000, || {
+      let _h = timer.schedule_in(&root, TimerSchedule::After(Duration::from_secs(60)), JobOptions::new().with_name("bench-cancel"), || async {}).unwrap();
+      assert!(timer.cancel_by_name("bench-cancel"));
+    });
+    root.fiber().dispose().await.unwrap();
+    (handle_ns, name_ns)
+  });
+  println!("  -> cancel_by_name / handle ratio: {:.3}x", cancel_name_ns / cancel_handle_ns);
+
+  // 4. Core schedule + cancel batch (check active list link/unlink overhead).
+  rt.block_on(async {
+    let root = Context::new();
+    let _ = bench_median("schedule + cancel 1,000 timers", 9, 20, || {
+      let mut handles = Vec::with_capacity(1_000);
+      for _ in 0..1_000 {
+        handles.push(timer.after_in(&root, Duration::from_secs(3600), async {}));
+      }
+      for h in handles {
+        h.cancel();
+      }
+    });
+    root.fiber().dispose().await.unwrap();
+  });
+
+  // 5. 5,000-oneshot burst latency (current-thread and multi-thread).
+  for (label, multi_thread) in [("5,000-oneshot burst (current-thread)", false), ("5,000-oneshot burst (multi-thread, 4w)", true)] {
+    let burst_rt = if multi_thread {
+      tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap()
+    } else {
+      tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+    };
+    const N: usize = 5_000;
+    const SAMPLES: usize = 7;
+    let mut times = Vec::with_capacity(SAMPLES);
+    burst_rt.block_on(async {
+      let root = Context::new();
+      // Warmup
+      let done = Arc::new(AtomicUsize::new(0));
+      let notify = Arc::new(Notify::new());
+      for _ in 0..500 {
+        let done = Arc::clone(&done);
+        let notify = Arc::clone(&notify);
+        let _ = timer.after_in(&root, Duration::ZERO, async move {
+          if done.fetch_add(1, Ordering::AcqRel) + 1 == 500 {
+            notify.notify_one();
+          }
+        });
+      }
+      notify.notified().await;
+
+      for _ in 0..SAMPLES {
+        let done = Arc::new(AtomicUsize::new(0));
+        let notify = Arc::new(Notify::new());
+        let start = Instant::now();
+        for _ in 0..N {
+          let done = Arc::clone(&done);
+          let notify = Arc::clone(&notify);
+          let _ = timer.after_in(&root, Duration::ZERO, async move {
+            if done.fetch_add(1, Ordering::AcqRel) + 1 == N {
+              notify.notify_one();
+            }
+          });
+        }
+        notify.notified().await;
+        times.push(start.elapsed());
+      }
+      root.fiber().dispose().await.unwrap();
+    });
+    times.sort_unstable();
+    let median_ms = times[SAMPLES / 2].as_secs_f64() * 1_000.0;
+    println!("{label:<42} {:>10.2} ms     (median of {SAMPLES})", median_ms);
+  }
+}

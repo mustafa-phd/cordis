@@ -1,4 +1,4 @@
-use crate::codec::{GuestError, decode};
+use crate::codec::GuestError;
 use crate::config::{self, WireConfigValue};
 use crate::{String, Vec, format, runtime};
 
@@ -24,25 +24,29 @@ pub trait CordisPlugin {
 /// for `()`, `Option<T>`, `Vec<T>`, and `#[serde(default)]` structs.
 #[doc(hidden)]
 pub fn __apply_trait_plugin<P: CordisPlugin>(config_bytes: &[u8]) -> Result<(), String> {
+  const EMPTY_OBJ: WireConfigValue = WireConfigValue::Object(Vec::new());
+  const EMPTY_ARR: WireConfigValue = WireConfigValue::Array(Vec::new());
   let fmt_err = |e: GuestError| format!("config decode failed: {e}");
   if config_bytes.is_empty() {
-    let cfg = decode::<P::Config>(config_bytes)
-      .or_else(|_| config::decode_wire_config::<P::Config>(&WireConfigValue::Object(Vec::new())))
+    if let Ok(cfg) = runtime::decode_raw::<P::Config>(config_bytes) {
+      return P::apply(cfg);
+    }
+    let cfg = config::decode_wire_config::<P::Config>(&EMPTY_OBJ)
       .or_else(|_| config::decode_wire_config::<P::Config>(&WireConfigValue::Null))
-      .or_else(|_| config::decode_wire_config::<P::Config>(&WireConfigValue::Array(Vec::new())))
+      .or_else(|_| config::decode_wire_config::<P::Config>(&EMPTY_ARR))
       .map_err(fmt_err)?;
     return P::apply(cfg);
   }
-  let raw_err = match decode::<P::Config>(config_bytes) {
+  let raw_err = match runtime::decode_raw::<P::Config>(config_bytes) {
     Ok(cfg) => return P::apply(cfg),
-    Err(err @ (GuestError::PayloadTooLarge { .. } | GuestError::DepthExceeded { .. })) => return Err(fmt_err(err)),
+    Err(err @ (runtime::DeErr::PayloadTooLarge(_) | runtime::DeErr::DepthExceeded)) => return Err(fmt_err(err.into_guest_error())),
     Err(err) => err,
   };
-  match decode::<WireConfigValue>(config_bytes) {
-    Ok(wire_val) => P::apply(config::decode_wire_config::<P::Config>(&wire_val).map_err(fmt_err)?),
+  match config::decode_wire_config_bytes::<P::Config>(config_bytes) {
+    Ok(cfg) => P::apply(cfg),
     Err(err @ (GuestError::PayloadTooLarge { .. } | GuestError::DepthExceeded { .. })) => Err(fmt_err(err)),
-    Err(err @ GuestError::TrailingBytes { remaining }) if !matches!(raw_err, GuestError::TrailingBytes { remaining: raw_rem } if raw_rem <= remaining) => Err(fmt_err(err)),
-    Err(_) => Err(fmt_err(raw_err)),
+    Err(err @ GuestError::TrailingBytes { remaining }) if !matches!(raw_err, runtime::DeErr::TrailingBytes(raw_rem) if raw_rem <= remaining) => Err(fmt_err(err)),
+    Err(_) => Err(fmt_err(raw_err.into_guest_error())),
   }
 }
 
