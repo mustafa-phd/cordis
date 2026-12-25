@@ -10,39 +10,10 @@ use cordis_ssr::TemplateValue;
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
 use crate::ir::{BinOp, ExprId, ExprNode, Frontmatter, HostEntry, HostRegistry, PropSchema, VmLimits};
 
-const DEC_PAIRS: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
-
 #[inline]
 pub(crate) fn push_i64_str(out: &mut String, v: i64) {
-  let mut u = if v < 0 {
-    out.push('-');
-    v.unsigned_abs()
-  } else {
-    v as u64
-  };
-  if u < 10 {
-    out.push((b'0' + u as u8) as char);
-    return;
-  }
-  let mut tmp = [0u8; 20];
-  let mut pos = 20usize;
-  while u >= 100 {
-    let rem = ((u % 100) as usize) * 2;
-    u /= 100;
-    pos -= 2;
-    tmp[pos] = DEC_PAIRS[rem];
-    tmp[pos + 1] = DEC_PAIRS[rem + 1];
-  }
-  if u >= 10 {
-    let rem = (u as usize) * 2;
-    pos -= 2;
-    tmp[pos] = DEC_PAIRS[rem];
-    tmp[pos + 1] = DEC_PAIRS[rem + 1];
-  } else {
-    pos -= 1;
-    tmp[pos] = b'0' + u as u8;
-  }
-  if let Ok(s) = std::str::from_utf8(&tmp[pos..]) {
+  let mut buf = [0u8; 21];
+  if let Ok(s) = std::str::from_utf8(cordis_integrity::ascii::fmt_i64(v, &mut buf)) {
     out.push_str(s);
   }
 }
@@ -382,7 +353,7 @@ impl<'a, 'e> EvalVal<'a, 'e> {
     }
   }
   #[inline]
-  pub(crate) fn into_cow(self) -> Cow<'e, TemplateValue>
+  fn into_cow(self) -> Cow<'e, TemplateValue>
   where
     'a: 'e,
   {
@@ -539,8 +510,7 @@ where
     return Err(expr_oob_err(expr_id.0));
   };
   match node {
-    ExprNode::Literal(v) => Ok(EvalVal::Borrowed(v)),
-    ExprNode::Local(slot) => Ok(env.lookup_local(*slot)),
+    ExprNode::Literal(_) | ExprNode::Local(_) => unreachable!(),
     ExprNode::Var(name) => Ok(env.get_prop(name).map_or(EvalVal::Owned(TemplateValue::Null), EvalVal::Borrowed)),
     ExprNode::PropsMap => {
       if let Some(v) = env.get_prop("props") {
@@ -569,11 +539,6 @@ where
       }
     }
     ExprNode::Field(base, field) => {
-      if let Some(ExprNode::Local(slot)) = env.exprs.get(base.0 as usize) {
-        budget.check_depth(1, sp)?;
-        budget.charge_fuel(1, sp)?;
-        return eval_field(env.lookup_local(*slot), field, sp);
-      }
       let v = eval_expr_val(*base, env, hosts, budget, sp)?;
       eval_field(v, field, sp)
     }

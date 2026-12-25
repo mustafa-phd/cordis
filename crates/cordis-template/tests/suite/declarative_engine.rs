@@ -882,3 +882,30 @@ fn vm_budget_fuel_stride_cancellation_and_mid_render_abort() {
   assert!(matches!(render_to_string(&expr_tpl, &p, &ctx), Err(TemplateError::Vm { kind: VmErrorKind::Cancelled, .. })));
   assert_eq!(tail_calls.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn compound_list_and_map_render_compactly_and_enforce_budgets() {
+  let tpl = compile(r#"<div data-v="{v}">{v}</div>"#);
+  let nested = TemplateValue::Map(map([
+    ("a", TemplateValue::List(vec![TemplateValue::Int(1), TemplateValue::Bool(true), TemplateValue::Null, TemplateValue::String("x<y>".into())])),
+    ("b", TemplateValue::Map(map([("k", TemplateValue::Float(1.5))]))),
+  ]));
+  let html = render_to_string(&tpl, &props([("v", nested.clone())]), &RenderContext::new()).unwrap();
+  assert_eq!(html, r#"<div data-v="{a: [1, true, null, x&lt;y&gt;], b: {k: 1.5}}">{a: [1, true, null, x&lt;y&gt;], b: {k: 1.5}}</div>"#);
+
+  // Allocation budget enforcement during compound formatting
+  let mut tight_alloc = RenderContext::new();
+  tight_alloc.limits = VmLimits { max_allocations: 32, ..VmLimits::default() };
+  let err = render_to_string(&tpl, &props([("v", nested)]), &tight_alloc).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 32 }, .. }));
+
+  // Depth limit enforcement during deeply nested compound formatting
+  let mut deep = TemplateValue::Int(1);
+  for _ in 0..10 {
+    deep = TemplateValue::List(vec![deep]);
+  }
+  let mut tight_depth = RenderContext::new();
+  tight_depth.limits = VmLimits { max_depth: 4, ..VmLimits::default() };
+  let err = render_to_string(&compile("{v}"), &props([("v", deep)]), &tight_depth).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::DepthExceeded { limit: 4 }, .. }));
+}

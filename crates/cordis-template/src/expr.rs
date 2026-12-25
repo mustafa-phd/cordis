@@ -1,59 +1,10 @@
 use cordis_ssr::{TemplateValue, find_byte2, scan_unquoted_bytes};
 
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
-use crate::ir::{BinOp, Expr, ExprId, Frontmatter, TemplateImport, VmLimits};
+use crate::ir::{BinOp, ExprId, ExprNode, Frontmatter, TemplateImport, VmLimits};
 
-pub(crate) trait ExprSink {
-  type Out;
-  fn literal(&mut self, v: TemplateValue) -> Self::Out;
-  fn var(&mut self, name: &str) -> Self::Out;
-  fn field(&mut self, base: Self::Out, field: &str) -> Self::Out;
-  fn index(&mut self, base: Self::Out, idx: Self::Out) -> Self::Out;
-  fn not(&mut self, inner: Self::Out) -> Self::Out;
-  fn neg(&mut self, inner: Self::Out) -> Self::Out;
-  fn binary(&mut self, op: BinOp, left: Self::Out, right: Self::Out) -> Self::Out;
-  fn ternary(&mut self, cond: Self::Out, then_expr: Self::Out, else_expr: Self::Out) -> Self::Out;
-  fn call(&mut self, name: &str, args: Vec<Self::Out>) -> Self::Out;
-  fn list(&mut self, items: Vec<Self::Out>) -> Self::Out;
-}
-
-struct BoxExprSink;
-impl ExprSink for BoxExprSink {
-  type Out = Expr;
-  fn literal(&mut self, v: TemplateValue) -> Expr {
-    Expr::Literal(v)
-  }
-  fn var(&mut self, name: &str) -> Expr {
-    Expr::Var(name.to_owned())
-  }
-  fn field(&mut self, base: Expr, field: &str) -> Expr {
-    Expr::Field(Box::new(base), field.to_owned())
-  }
-  fn index(&mut self, base: Expr, idx: Expr) -> Expr {
-    Expr::Index(Box::new(base), Box::new(idx))
-  }
-  fn not(&mut self, inner: Expr) -> Expr {
-    Expr::Not(Box::new(inner))
-  }
-  fn neg(&mut self, inner: Expr) -> Expr {
-    Expr::Neg(Box::new(inner))
-  }
-  fn binary(&mut self, op: BinOp, left: Expr, right: Expr) -> Expr {
-    Expr::Binary { op, left: Box::new(left), right: Box::new(right) }
-  }
-  fn ternary(&mut self, cond: Expr, then_expr: Expr, else_expr: Expr) -> Expr {
-    Expr::Ternary { cond: Box::new(cond), then_expr: Box::new(then_expr), else_expr: Box::new(else_expr) }
-  }
-  fn call(&mut self, name: &str, args: Vec<Expr>) -> Expr {
-    Expr::Call { name: name.to_owned(), args }
-  }
-  fn list(&mut self, items: Vec<Expr>) -> Expr {
-    Expr::List(items)
-  }
-}
-
-pub(crate) fn compile_expr_with_sink<S: ExprSink>(src: &str, base: SourceSpan, limits: &VmLimits, sink: &mut S) -> Result<S::Out, TemplateError> {
-  let mut p = ExprParser { s: src, i: 0, base, depth: 0, max_depth: limits.max_depth, sink };
+pub(crate) fn compile_expr_into(src: &str, base: SourceSpan, limits: &VmLimits, arena: &mut Vec<ExprNode>, lookup_slot: &dyn Fn(&str) -> Option<u32>) -> Result<ExprId, TemplateError> {
+  let mut p = ExprParser { s: src, i: 0, base, depth: 0, max_depth: limits.max_depth, arena, lookup_slot };
   p.ws();
   if p.i >= p.s.len() {
     return Err(TemplateError::parse("empty expression", base));
@@ -63,8 +14,10 @@ pub(crate) fn compile_expr_with_sink<S: ExprSink>(src: &str, base: SourceSpan, l
   (p.i >= p.s.len()).then_some(expr).ok_or_else(|| TemplateError::parse(format!("unexpected trailing token `{}`", &p.s[p.i..]), p.span()))
 }
 
-pub fn compile_expression(src: &str, base: SourceSpan, limits: &VmLimits) -> Result<Expr, TemplateError> {
-  compile_expr_with_sink(src, base, limits, &mut BoxExprSink)
+pub fn compile_expression(src: &str, base: SourceSpan, limits: &VmLimits) -> Result<(Vec<ExprNode>, ExprId), TemplateError> {
+  let mut arena = Vec::new();
+  let root = compile_expr_into(src, base, limits, &mut arena, &|_| None)?;
+  Ok((arena, root))
 }
 
 fn strip_inline_comment(line: &str) -> &str {
@@ -77,8 +30,8 @@ pub(crate) fn trim_with_lead(s: &str) -> (&str, usize) {
   (s[lead..].trim_end(), lead)
 }
 
-pub(crate) fn compile_frontmatter_into<S: ExprSink<Out = ExprId>>(
-  src: &str, base: SourceSpan, limits: &VmLimits, sink: &mut S, mut bind_slot: impl FnMut(&mut S, &str) -> u32,
+pub(crate) fn compile_frontmatter_into(
+  src: &str, base: SourceSpan, limits: &VmLimits, arena: &mut Vec<ExprNode>, scopes: &mut Vec<(String, u32)>, next_slot: &mut u32,
 ) -> Result<Frontmatter, TemplateError> {
   let (mut imports, mut bindings, mut off, mut line_num) = (Vec::new(), Vec::new(), base.offset, base.line);
   for line in src.split_inclusive('\n') {
@@ -90,8 +43,7 @@ pub(crate) fn compile_frontmatter_into<S: ExprSink<Out = ExprId>>(
     }
     let sp = SourceSpan::new(cur_line, col_base + lead_ws, line_off + lead_ws);
     let stmt = trimmed.strip_suffix(';').unwrap_or(trimmed).trim_end();
-    let mut dummy = BoxExprSink;
-    let mut p = ExprParser { s: stmt, i: 0, base: sp, depth: 0, max_depth: limits.max_depth, sink: &mut dummy };
+    let mut p = ExprParser { s: stmt, i: 0, base: sp, depth: 0, max_depth: limits.max_depth, arena, lookup_slot: &|_| None };
     if p.eat_kw("import") {
       let name = p.take_ident().filter(|_| p.eat_kw("from")).ok_or_else(|| TemplateError::parse("expected `import Name from \"./path\"`", sp))?.to_owned();
       let path = p.parse_string()?;
@@ -101,9 +53,17 @@ pub(crate) fn compile_frontmatter_into<S: ExprSink<Out = ExprId>>(
     } else if p.eat_kw("const") || p.eat_kw("let") {
       let name = p.take_ident().filter(|_| p.eat("=")).ok_or_else(|| TemplateError::parse("expected `const name = expr`", sp))?;
       p.ws();
-      let esp = p.span();
-      let expr_id = compile_expr_with_sink(&p.s[p.i..], esp, limits, sink)?;
-      let slot = bind_slot(sink, name);
+      let (expr_src, esp) = (&p.s[p.i..], p.span());
+      let expr_id = compile_expr_into(expr_src, esp, limits, arena, &|n| scopes.iter().rev().find_map(|(k, s)| (k == n).then_some(*s)))?;
+      let slot = match scopes.iter().find_map(|(k, s)| (k == name).then_some(*s)) {
+        Some(existing) => existing,
+        None => {
+          let s = *next_slot;
+          *next_slot += 1;
+          scopes.push((name.to_owned(), s));
+          s
+        }
+      };
       bindings.push((slot, expr_id, esp));
     } else {
       return Err(TemplateError::parse(format!("unsupported frontmatter statement `{}`", p.s), sp));
@@ -142,15 +102,22 @@ fn peek_bin_op(bytes: &[u8], min_prec: u8) -> Option<(usize, BinOp, u8)> {
   (prec >= min_prec).then_some((len, op, prec))
 }
 
-struct ExprParser<'a, 's, S: ExprSink> {
+struct ExprParser<'a, 's> {
   s: &'a str,
   i: usize,
   base: SourceSpan,
   depth: usize,
   max_depth: usize,
-  sink: &'s mut S,
+  arena: &'s mut Vec<ExprNode>,
+  lookup_slot: &'s dyn Fn(&str) -> Option<u32>,
 }
-impl<'a, S: ExprSink> ExprParser<'a, '_, S> {
+impl<'a> ExprParser<'a, '_> {
+  #[inline]
+  fn push(&mut self, node: ExprNode) -> ExprId {
+    let id = ExprId(self.arena.len() as u32);
+    self.arena.push(node);
+    id
+  }
   fn span(&self) -> SourceSpan {
     self.base.advance(self.s, self.i)
   }
@@ -165,8 +132,7 @@ impl<'a, S: ExprSink> ExprParser<'a, '_, S> {
   fn eat(&mut self, pat: &str) -> bool {
     self.ws();
     let pb = pat.as_bytes();
-    let rem = &self.s.as_bytes()[self.i..];
-    if rem.starts_with(pb) {
+    if self.s.as_bytes()[self.i..].starts_with(pb) {
       self.i += pb.len();
       true
     } else {
@@ -207,7 +173,7 @@ impl<'a, S: ExprSink> ExprParser<'a, '_, S> {
     self.depth = saved;
     r
   }
-  fn parse_ternary(&mut self) -> Result<S::Out, TemplateError> {
+  fn parse_ternary(&mut self) -> Result<ExprId, TemplateError> {
     let cond = self.parse_bin(1)?;
     if !self.eat_byte(b'?') {
       return Ok(cond);
@@ -215,9 +181,9 @@ impl<'a, S: ExprSink> ExprParser<'a, '_, S> {
     let then_expr = self.scoped_depth(true, Self::parse_ternary)?;
     self.expect(":", "expected `:` in ternary")?;
     let else_expr = self.scoped_depth(true, Self::parse_ternary)?;
-    Ok(self.sink.ternary(cond, then_expr, else_expr))
+    Ok(self.push(ExprNode::Ternary { cond, then_expr, else_expr }))
   }
-  fn parse_bin(&mut self, min_prec: u8) -> Result<S::Out, TemplateError> {
+  fn parse_bin(&mut self, min_prec: u8) -> Result<ExprId, TemplateError> {
     let mut left = self.parse_unary()?;
     self.scoped_depth(false, |p| {
       while let Some((tok_len, op, prec)) = {
@@ -227,21 +193,21 @@ impl<'a, S: ExprSink> ExprParser<'a, '_, S> {
         p.bump_depth()?;
         p.i += tok_len;
         let right = p.parse_bin(prec + 1)?;
-        left = p.sink.binary(op, left, right);
+        left = p.push(ExprNode::Binary { op, left, right });
       }
       Ok(left)
     })
   }
-  fn parse_unary(&mut self) -> Result<S::Out, TemplateError> {
+  fn parse_unary(&mut self) -> Result<ExprId, TemplateError> {
     if self.eat_byte(b'!') {
       let inner = self.scoped_depth(true, Self::parse_unary)?;
-      return Ok(self.sink.not(inner));
+      return Ok(self.push(ExprNode::Not(inner)));
     }
     self.ws();
     if self.s.as_bytes().get(self.i) == Some(&b'-') && !self.s.as_bytes().get(self.i + 1).is_some_and(u8::is_ascii_digit) {
       self.i += 1;
       let inner = self.scoped_depth(true, Self::parse_unary)?;
-      return Ok(self.sink.neg(inner));
+      return Ok(self.push(ExprNode::Neg(inner)));
     }
     let mut expr = self.parse_primary()?;
     self.scoped_depth(false, |p| {
@@ -250,19 +216,26 @@ impl<'a, S: ExprSink> ExprParser<'a, '_, S> {
           p.bump_depth()?;
           p.ws();
           let field = p.take_ident().ok_or_else(|| TemplateError::parse("expected property name after `.`", p.span()))?;
-          expr = p.sink.field(expr, field);
+          expr = if matches!(p.arena.get(expr.0 as usize), Some(ExprNode::PropsMap)) {
+            if expr.0 as usize + 1 == p.arena.len() {
+              p.arena.pop();
+            }
+            p.push(ExprNode::PropField(field.to_owned()))
+          } else {
+            p.push(ExprNode::Field(expr, field.to_owned()))
+          };
         } else if p.eat_byte(b'[') {
           p.bump_depth()?;
           let idx = p.parse_ternary()?;
           p.expect("]", "expected `]`")?;
-          expr = p.sink.index(expr, idx);
+          expr = if matches!(p.arena.get(expr.0 as usize), Some(ExprNode::PropsMap)) { p.push(ExprNode::PropIndex(idx)) } else { p.push(ExprNode::Index(expr, idx)) };
         } else {
           return Ok(expr);
         }
       }
     })
   }
-  fn parse_list(&mut self, close: u8) -> Result<Vec<S::Out>, TemplateError> {
+  fn parse_list(&mut self, close: u8) -> Result<Vec<ExprId>, TemplateError> {
     let mut out = Vec::new();
     while !self.eat_byte(close) {
       out.push(self.scoped_depth(true, Self::parse_ternary)?);
@@ -272,7 +245,7 @@ impl<'a, S: ExprSink> ExprParser<'a, '_, S> {
     }
     Ok(out)
   }
-  fn parse_primary(&mut self) -> Result<S::Out, TemplateError> {
+  fn parse_primary(&mut self) -> Result<ExprId, TemplateError> {
     self.ws();
     let (start, bytes, s, base) = (self.i, self.s.as_bytes(), self.s, self.base);
     let sp0 = || base.advance(s, start);
@@ -287,11 +260,11 @@ impl<'a, S: ExprSink> ExprParser<'a, '_, S> {
       b'[' => {
         self.i += 1;
         let items = self.parse_list(b']')?;
-        Ok(self.sink.list(items))
+        Ok(self.push(ExprNode::List(items)))
       }
       b'"' | b'\'' => {
         let st = self.parse_string()?;
-        Ok(self.sink.literal(TemplateValue::String(st)))
+        Ok(self.push(ExprNode::Literal(TemplateValue::String(st))))
       }
       _ if b.is_ascii_digit() || (b == b'-' && bytes.get(start + 1).is_some_and(u8::is_ascii_digit)) => {
         let mut p = start + usize::from(b == b'-');
@@ -306,21 +279,28 @@ impl<'a, S: ExprSink> ExprParser<'a, '_, S> {
           }
           self.i = q;
           let f = self.s[start..self.i].parse::<f64>().map_err(|_| TemplateError::parse("invalid float", sp0()))?;
-          Ok(self.sink.literal(TemplateValue::Float(f)))
+          Ok(self.push(ExprNode::Literal(TemplateValue::Float(f))))
         } else {
           let n = self.s[start..self.i].parse::<i64>().map_err(|_| TemplateError::parse("invalid int", sp0()))?;
-          Ok(self.sink.literal(TemplateValue::Int(n)))
+          Ok(self.push(ExprNode::Literal(TemplateValue::Int(n))))
         }
       }
       _ => match self.take_ident() {
-        Some("true") => Ok(self.sink.literal(TemplateValue::Bool(true))),
-        Some("false") => Ok(self.sink.literal(TemplateValue::Bool(false))),
-        Some("null") => Ok(self.sink.literal(TemplateValue::Null)),
+        Some("true") => Ok(self.push(ExprNode::Literal(TemplateValue::Bool(true)))),
+        Some("false") => Ok(self.push(ExprNode::Literal(TemplateValue::Bool(false)))),
+        Some("null") => Ok(self.push(ExprNode::Literal(TemplateValue::Null))),
         Some(name) if self.eat_byte(b'(') => {
           let args = self.parse_list(b')')?;
-          Ok(self.sink.call(name, args))
+          Ok(self.push(ExprNode::Call { name: name.to_owned(), args }))
         }
-        Some(name) => Ok(self.sink.var(name)),
+        Some(name) => {
+          let node = match (self.lookup_slot)(name) {
+            Some(slot) => ExprNode::Local(slot),
+            None if name == "props" => ExprNode::PropsMap,
+            None => ExprNode::Var(name.to_owned()),
+          };
+          Ok(self.push(node))
+        }
         None => Err(TemplateError::parse(format!("unexpected token at `{}`", &self.s[self.i..]), sp0())),
       },
     }

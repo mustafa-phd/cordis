@@ -14,7 +14,7 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use crate::error::{TemplateError, VmErrorKind};
 use crate::ir::CompiledTemplate;
-use crate::render::{RenderContext, SlotErrorStore, TemplateStream, render_to_ssr_html_inner, render_to_string};
+use crate::render::{RenderContext, SlotErrorStore, TemplateStream, map_ssr_err_with_slot, render_to_ssr_html_inner, render_to_string};
 use crate::service::{TemplateService, resolve_scoped_entry};
 
 const TEMPLATE_RENDER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -116,7 +116,7 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
         let slot_errors = SlotErrorStore::default();
         let slot_errors_bg = slot_errors.clone();
         let (html, opts, permit) = render_mounted(t, resolved, permit, &cancel, move |tpl, rc| render_to_ssr_html_inner(tpl, &props, rc, true, Some(&slot_errors_bg))).await?;
-        let prepared = prepare_stream_with_options(html, opts).await.map_err(|err| ServerError::internal(err.to_string()))?;
+        let prepared = prepare_stream_with_options(html, opts).await.map_err(|err| ServerError::internal(map_ssr_err_with_slot(err, Some(&slot_errors)).redacted_message()))?;
         prepared.apply_response_headers(
           |s| {
             res.status(s);
