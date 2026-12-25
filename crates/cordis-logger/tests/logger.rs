@@ -1006,4 +1006,76 @@ mod native {
     let written_lines = std::fs::read_to_string(&path).unwrap().lines().count();
     assert_eq!(written_lines, THREADS * PER_THREAD);
   }
+
+  #[test]
+  fn console_exporter_zero_queue_capacity_normalizes_without_spurious_drops() {
+    let exp = ConsoleExporter::with_config(ExporterConfig::new().with_queue_capacity(0));
+    assert_eq!(exp.config().queue_capacity, DEFAULT_QUEUE_CAPACITY);
+
+    for i in 1..=128u64 {
+      exp.export(&make_msg(i, 1_700_000_000_000 + i, "zero-cap", LoggerType::Info, "ok")).expect("normalized queue capacity must not drop records");
+    }
+    exp.flush();
+
+    assert_eq!(exp.dropped_count(), 0);
+    assert_eq!(exp.last_error(), None);
+  }
+
+  #[test]
+  fn file_exporter_flushes_periodically_during_continuous_writes() {
+    let dir = TempDir::new("periodic-flush");
+    let path = dir.path().join("continuous.log");
+    let cfg = ExporterConfig::new().with_queue_capacity(64).with_backpressure(BackpressureMode::Block);
+    let exp = Arc::new(FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(cfg)).unwrap());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+      let (exp, stop) = (Arc::clone(&exp), Arc::clone(&stop));
+      std::thread::spawn(move || {
+        let mut sn = 0u64;
+        while !stop.load(Ordering::Acquire) {
+          sn += 1;
+          let msg = make_msg(sn, 1_700_000_000_000 + sn, "stream", LoggerType::Info, &format!("rec-{sn}"));
+          exp.export(&msg).expect("Block mode must not drop records");
+        }
+        sn
+      })
+    };
+
+    let started = std::time::Instant::now();
+    let deadline = started + Duration::from_secs(5);
+    let mut first_len = 0u64;
+    let mut grew = false;
+    while std::time::Instant::now() < deadline {
+      let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+      if first_len == 0 && len > 0 {
+        first_len = len;
+      } else if first_len > 0 && len > first_len {
+        grew = true;
+      }
+      if grew && started.elapsed() >= Duration::from_millis(65) {
+        break;
+      }
+      std::thread::yield_now();
+    }
+    stop.store(true, Ordering::Release);
+    let last_sn = writer.join().unwrap();
+    assert!(grew, "expected continuous writes to flush to disk without explicit flush()");
+    assert!(last_sn > 0);
+
+    let needle = format!("rec-{last_sn}");
+    let tail_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut flushed_tail = false;
+    while std::time::Instant::now() < tail_deadline {
+      if std::fs::read_to_string(&path).is_ok_and(|content| content.contains(&needle)) {
+        flushed_tail = true;
+        break;
+      }
+      std::thread::yield_now();
+    }
+    assert!(flushed_tail, "expected trailing record {needle} to flush periodically without explicit flush()");
+    assert_eq!(exp.dropped_count(), 0);
+    assert_eq!(exp.last_error(), None);
+    exp.shutdown();
+  }
 }

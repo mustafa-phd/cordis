@@ -211,7 +211,7 @@ mod backend {
       name: &str, cap: usize, mut state: S, mut on_write: impl FnMut(&mut S, Arc<Message>, FormatOptions, P, &mut EncodeScratch) + Send + 'static,
       mut on_flush: impl FnMut(&mut S, bool) + Send + 'static,
     ) -> Result<Self, String> {
-      let (tx, rx) = std_mpsc::sync_channel(cap);
+      let (tx, rx) = std_mpsc::sync_channel(cap.max(1));
       let handle = thread::Builder::new()
         .name(name.to_owned())
         .spawn(move || {
@@ -245,7 +245,9 @@ mod backend {
                 WorkerCmd::Write { msg, opts, extra } => {
                   on_write(&mut state, msg, opts, extra, &mut scratch);
                   scratch.maybe_shrink(WORKER_BUF_MAX_RETAIN);
-                  dirty_since.get_or_insert_with(Instant::now);
+                  if dirty_since.get_or_insert_with(Instant::now).elapsed() >= WORKER_FLUSH_INTERVAL {
+                    flush_now(&mut state, &mut dirty_since, false);
+                  }
                 }
                 WorkerCmd::Flush(ack) => {
                   flush_now(&mut state, &mut dirty_since, true);
@@ -523,7 +525,10 @@ impl ConsoleExporter {
   pub fn new() -> Self {
     Self::default()
   }
-  pub fn with_config(config: ExporterConfig) -> Self {
+  pub fn with_config(mut config: ExporterConfig) -> Self {
+    if config.queue_capacity == 0 {
+      config.queue_capacity = DEFAULT_QUEUE_CAPACITY;
+    }
     let backend = backend::ConsoleBackend::stdio(config.queue_capacity, config.backpressure);
     Self { config, backend, last_error: Arc::default() }
   }
