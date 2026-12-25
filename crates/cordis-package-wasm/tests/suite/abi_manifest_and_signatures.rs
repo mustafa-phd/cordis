@@ -1,6 +1,6 @@
 #![cfg(feature = "host")]
 
-use cordis_integrity::{ML_DSA_65_SEED_LEN, MlDsa65Keypair, MlDsa65Signature, TrustStore, blake3_hash};
+use cordis_integrity::{KeyRoles, ML_DSA_65_SEED_LEN, MlDsa65Keypair, MlDsa65Signature, TrustStore, blake3_hash};
 use cordis_package_wasm::abi::{decode_postcard, encode_postcard};
 use cordis_package_wasm::error::WasmHostError;
 use cordis_package_wasm::manifest::{WasmConfigFieldType, WasmConfigSchema, WasmManifestLimits, WasmPluginManifest};
@@ -175,6 +175,49 @@ fn envelope_and_manifest_canonical_ml_dsa_65_signatures_enforce_integrity() {
   verify_wasm_envelope(&store, wasm, &n_sig, Some(&mn2.name), Some(&mn2)).unwrap();
   let mn_bad = mk_nested(0.0, false, 2);
   assert!(verify_wasm_envelope(&store, wasm, &n_sig, Some(&mn_bad.name), Some(&mn_bad)).is_err());
+}
+
+#[test]
+fn wasm_envelope_enforces_wasm_plugin_key_role() {
+  let wasm_kp = MlDsa65Keypair::from_seed(&[0x51u8; ML_DSA_65_SEED_LEN]);
+  let op_kp = MlDsa65Keypair::from_seed(&[0x52u8; ML_DSA_65_SEED_LEN]);
+  let root_kp = MlDsa65Keypair::from_seed(&[0x53u8; ML_DSA_65_SEED_LEN]);
+  let cp_kp = MlDsa65Keypair::from_seed(&[0x54u8; ML_DSA_65_SEED_LEN]);
+  let none_kp = MlDsa65Keypair::from_seed(&[0x55u8; ML_DSA_65_SEED_LEN]);
+
+  let wasm = b"\0asm\x01\x00\x00\x00role-test-module";
+  let digest = blake3_hash(wasm);
+
+  let mut store = TrustStore::new();
+  store.insert_with_roles(wasm_kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+  store.insert(op_kp.public_key().clone()).unwrap(); // OPERATIONAL includes WASM_PLUGIN
+  store.insert_with_roles(root_kp.public_key().clone(), KeyRoles::ROOT).unwrap();
+  store.insert_with_roles(cp_kp.public_key().clone(), KeyRoles::CHECKPOINT).unwrap();
+  store.insert_with_roles(none_kp.public_key().clone(), KeyRoles::NONE).unwrap();
+
+  let sign_for = |kp: &MlDsa65Keypair| {
+    let body =
+      cordis_package_wasm::signature::WasmArtifactSignatureBody { artifact_digest: digest, plugin_name: Some("role-plugin".into()), manifest_digest: None, not_before: None, expires_at: None };
+    cordis_integrity::SignedEnvelope::sign_deterministic(kp.secret_key(), WASM_SIGNATURE_ENVELOPE_VERSION, body, wasm_envelope_signing_payload, WASM_SIGNATURE_CONTEXT).unwrap()
+  };
+
+  // WASM_PLUGIN and OPERATIONAL keys are accepted.
+  for kp in [&wasm_kp, &op_kp] {
+    let env = sign_for(kp);
+    let verified = verify_wasm_envelope_with_digest_at(&store, digest, &env, Some("role-plugin"), None, 1_000).unwrap();
+    assert_eq!(verified.signer_key_id, Some(kp.public_key().key_id()));
+  }
+
+  // ROOT-only, CHECKPOINT-only, and NONE keys are rejected with UnauthorizedKeyRole.
+  for (kp, expected_actual) in [(&root_kp, KeyRoles::ROOT), (&cp_kp, KeyRoles::CHECKPOINT), (&none_kp, KeyRoles::NONE)] {
+    let env = sign_for(kp);
+    let err = verify_wasm_envelope_with_digest_at(&store, digest, &env, Some("role-plugin"), None, 1_000).unwrap_err();
+    assert!(matches!(
+      err,
+      WasmHostError::UnauthorizedKeyRole { key_id, required, actual }
+        if key_id == kp.public_key().key_id() && required == KeyRoles::WASM_PLUGIN && actual == expected_actual
+    ));
+  }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1161,6 +1204,36 @@ mod host_abi_manifest_and_profiles {
       assert_eq!(f_w.settle().await, FiberSnapshot::Active);
       assert!(obs_w.latest_handle().unwrap().call_event_bytes("ping", &[]).await.is_ok());
       f_w.dispose().await.unwrap();
+    }
+  }
+
+  #[tokio::test]
+  async fn loader_enforces_wasm_plugin_key_role_end_to_end() {
+    use cordis_integrity::KeyRoles;
+
+    let wasm = build_plugin(77);
+    let wasm_kp = MlDsa65Keypair::from_seed(&[0x61u8; ML_DSA_65_SEED_LEN]);
+    let root_kp = MlDsa65Keypair::from_seed(&[0x62u8; ML_DSA_65_SEED_LEN]);
+    let cp_kp = MlDsa65Keypair::from_seed(&[0x63u8; ML_DSA_65_SEED_LEN]);
+
+    let mut store = TrustStore::new();
+    store.insert_with_roles(wasm_kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+    store.insert_with_roles(root_kp.public_key().clone(), KeyRoles::ROOT).unwrap();
+    store.insert_with_roles(cp_kp.public_key().clone(), KeyRoles::CHECKPOINT).unwrap();
+
+    let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_store(store);
+
+    let wasm_env = sign_wasm_artifact(wasm_kp.secret_key(), &wasm, Some("role-e2e".into()), None).unwrap();
+    assert!(compile_bytes(&loader, "role-e2e", wasm.clone(), opts_envelope(wasm_env)).await.is_ok());
+
+    for (kp, expected_actual) in [(&root_kp, KeyRoles::ROOT), (&cp_kp, KeyRoles::CHECKPOINT)] {
+      let env = sign_wasm_artifact(kp.secret_key(), &wasm, Some("role-e2e".into()), None).unwrap();
+      let err = compile_bytes(&loader, "role-e2e", wasm.clone(), opts_envelope(env)).await.err().unwrap();
+      assert!(matches!(
+        err,
+        WasmHostError::UnauthorizedKeyRole { key_id, required, actual }
+          if key_id == kp.public_key().key_id() && required == KeyRoles::WASM_PLUGIN && actual == expected_actual
+      ));
     }
   }
 }

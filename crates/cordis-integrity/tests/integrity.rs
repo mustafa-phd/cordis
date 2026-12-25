@@ -476,7 +476,7 @@ mod ledger_tests {
 mod pqc_tests {
   use super::*;
   use cordis_integrity::{
-    Blake3Hash, IntegrityError, ML_DSA_65_MAX_CONTEXT_LEN, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SECRET_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, MlDsa65Keypair, MlDsa65PublicKey, MlDsa65SecretKey,
+    Blake3Hash, IntegrityError, KeyRoles, ML_DSA_65_MAX_CONTEXT_LEN, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SECRET_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, MlDsa65Keypair, MlDsa65PublicKey, MlDsa65SecretKey,
     MlDsa65Signature, SignedEnvelope, TrustStore, Zeroizing,
   };
 
@@ -749,14 +749,14 @@ mod pqc_tests {
 
     let mut store = TrustStore::new();
     assert_eq!(store.version(), 0);
-    store.insert_with_window(root_kp.public_key().clone(), Some(100), Some(1000)).unwrap();
+    store.insert_with_window_and_roles(root_kp.public_key().clone(), Some(100), Some(1000), KeyRoles::ROOT).unwrap();
     store.insert(old_kp.public_key().clone()).unwrap();
     store.revoke(revoked_id);
 
     // Build v1 target store: rotate in new_kp, revoke old_kp, and attempt to resurrect revoked_kp.
     let mut v1_target = TrustStore::new();
-    v1_target.insert_with_window(root_kp.public_key().clone(), Some(100), Some(1000)).unwrap();
-    v1_target.insert_with_window(new_kp.public_key().clone(), Some(200), Some(800)).unwrap();
+    v1_target.insert_with_window_and_roles(root_kp.public_key().clone(), Some(100), Some(1000), KeyRoles::ROOT).unwrap();
+    v1_target.insert_with_window_and_roles(new_kp.public_key().clone(), Some(200), Some(800), KeyRoles::ROOT).unwrap();
     v1_target.insert(revoked_kp.public_key().clone()).unwrap();
     v1_target.revoke(old_id);
 
@@ -817,7 +817,8 @@ mod pqc_tests {
     let v2_revoked = TrustStoreUpdate::sign_deterministic(old_kp.secret_key(), 2, 900, TrustStore::new()).unwrap();
     assert!(matches!(store.apply_signed_update_at(&v2_revoked, 600), Err(IntegrityError::RevokedKey(id)) if id == old_id));
 
-    let v2_target = TrustStore::new().with_key(new_kp.public_key().clone());
+    let mut v2_target = TrustStore::new();
+    v2_target.insert_with_roles(new_kp.public_key().clone(), KeyRoles::ROOT).unwrap();
     let v2_update = TrustStoreUpdate::sign_deterministic(new_kp.secret_key(), 2, 900, v2_target).unwrap();
     assert_eq!(store.apply_signed_update_at(&v2_update, 600).unwrap(), new_id);
     assert_eq!(store.version(), 2);
@@ -931,13 +932,13 @@ mod pqc_tests {
     let revoked_id = revoked_kp.public_key().key_id();
 
     let mut store = TrustStore::new();
-    store.insert_with_window(root_kp.public_key().clone(), Some(100), Some(2_000)).unwrap();
+    store.insert_with_window_and_roles(root_kp.public_key().clone(), Some(100), Some(2_000), KeyRoles::ROOT).unwrap();
     store.revoke(revoked_id);
 
     // Advance store to version 5 via a signed monotonic update.
     let mut v5_target = TrustStore::new();
-    v5_target.insert_with_window(root_kp.public_key().clone(), Some(100), Some(2_000)).unwrap();
-    v5_target.insert_with_window(rotated_kp.public_key().clone(), Some(150), Some(1_500)).unwrap();
+    v5_target.insert_with_window_and_roles(root_kp.public_key().clone(), Some(100), Some(2_000), KeyRoles::ROOT).unwrap();
+    v5_target.insert_with_window_and_roles(rotated_kp.public_key().clone(), Some(150), Some(1_500), KeyRoles::ROOT).unwrap();
     let v5_update = TrustStoreUpdate::sign_deterministic(root_kp.secret_key(), 5, 1_000, v5_target).unwrap();
     assert_eq!(store.apply_signed_update_at(&v5_update, 500).unwrap(), root_id);
     assert_eq!(store.version(), 5);
@@ -965,7 +966,8 @@ mod pqc_tests {
     assert_eq!(reloaded_mut.version(), 5);
 
     // Higher version update still verifies and applies cleanly after reload.
-    let v6_target = TrustStore::new().with_key(rotated_kp.public_key().clone());
+    let mut v6_target = TrustStore::new();
+    v6_target.insert_with_roles(rotated_kp.public_key().clone(), KeyRoles::ROOT).unwrap();
     let v6_update = TrustStoreUpdate::sign_deterministic(rotated_kp.secret_key(), 6, 1_000, v6_target).unwrap();
     assert_eq!(reloaded_mut.apply_signed_update_at(&v6_update, 500).unwrap(), rotated_id);
     assert_eq!(reloaded_mut.version(), 6);
@@ -1294,6 +1296,146 @@ mod pqc_tests {
 
     assert!(matches!(TrustStore::from_postcard(&[0xFF, 0xFF, 0xFF]), Err(IntegrityError::Serialization(_))));
   }
+
+  #[test]
+  fn trust_store_key_roles_separation_of_duties_wire_digest_and_merge() {
+    use cordis_integrity::TrustStoreUpdate;
+
+    // 1. KeyRoles bitmask operations, from_bits validation, and Display formatting.
+    assert_eq!(KeyRoles::NONE.bits(), 0);
+    assert_eq!(KeyRoles::ROOT.bits(), 1 << 0);
+    assert_eq!(KeyRoles::CHECKPOINT.bits(), 1 << 1);
+    assert_eq!(KeyRoles::WASM_PLUGIN.bits(), 1 << 2);
+    assert_eq!(KeyRoles::OPERATIONAL, KeyRoles::CHECKPOINT | KeyRoles::WASM_PLUGIN);
+    assert_eq!(KeyRoles::ALL, KeyRoles::ROOT | KeyRoles::CHECKPOINT | KeyRoles::WASM_PLUGIN);
+    assert!(KeyRoles::NONE.is_empty());
+    assert!(!KeyRoles::ROOT.is_empty());
+    assert!(KeyRoles::ALL.contains(KeyRoles::ROOT));
+    assert!(KeyRoles::ALL.contains(KeyRoles::OPERATIONAL));
+    assert!(!KeyRoles::OPERATIONAL.contains(KeyRoles::ROOT));
+    assert_eq!(KeyRoles::ROOT.union(KeyRoles::CHECKPOINT), KeyRoles::ROOT | KeyRoles::CHECKPOINT);
+    assert_eq!(KeyRoles::ALL.intersection(KeyRoles::OPERATIONAL), KeyRoles::OPERATIONAL);
+    assert_eq!(KeyRoles::from_bits(KeyRoles::ALL.bits()), Some(KeyRoles::ALL));
+    assert_eq!(KeyRoles::from_bits(0), Some(KeyRoles::NONE));
+    assert_eq!(KeyRoles::from_bits(1 << 3), None);
+    assert_eq!(KeyRoles::from_bits(0xFF), None);
+    assert_eq!(format!("{}", KeyRoles::NONE), "NONE");
+    assert_eq!(format!("{}", KeyRoles::ROOT), "ROOT");
+    assert_eq!(format!("{}", KeyRoles::OPERATIONAL), "CHECKPOINT|WASM_PLUGIN");
+    assert_eq!(format!("{}", KeyRoles::ALL), "ROOT|CHECKPOINT|WASM_PLUGIN");
+
+    let mut mask = KeyRoles::CHECKPOINT;
+    mask |= KeyRoles::WASM_PLUGIN;
+    assert_eq!(mask, KeyRoles::OPERATIONAL);
+    mask &= KeyRoles::WASM_PLUGIN;
+    assert_eq!(mask, KeyRoles::WASM_PLUGIN);
+
+    // 2. SignedTrustStoreUpdate accepts ROOT and rejects CHECKPOINT / WASM_PLUGIN / OPERATIONAL / NONE.
+    let root_kp = MlDsa65Keypair::from_seed(&[101; 32]);
+    let cp_kp = MlDsa65Keypair::from_seed(&[102; 32]);
+    let wasm_kp = MlDsa65Keypair::from_seed(&[103; 32]);
+    let op_kp = MlDsa65Keypair::from_seed(&[104; 32]);
+    let none_kp = MlDsa65Keypair::from_seed(&[105; 32]);
+
+    let root_id = root_kp.public_key().key_id();
+    let cp_id = cp_kp.public_key().key_id();
+    let wasm_id = wasm_kp.public_key().key_id();
+    let op_id = op_kp.public_key().key_id();
+    let none_id = none_kp.public_key().key_id();
+
+    let mut store = TrustStore::new();
+    store.insert_with_window_and_roles(root_kp.public_key().clone(), Some(100), Some(1_000), KeyRoles::ROOT).unwrap();
+    store.insert_with_window_and_roles(cp_kp.public_key().clone(), Some(100), Some(1_000), KeyRoles::CHECKPOINT).unwrap();
+    store.insert_with_roles(wasm_kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+    store.insert(op_kp.public_key().clone()).unwrap(); // defaults to OPERATIONAL
+    store.insert_with_roles(none_kp.public_key().clone(), KeyRoles::NONE).unwrap();
+
+    assert_eq!(store.roles(&root_id), Some(KeyRoles::ROOT));
+    assert_eq!(store.roles(&cp_id), Some(KeyRoles::CHECKPOINT));
+    assert_eq!(store.roles(&wasm_id), Some(KeyRoles::WASM_PLUGIN));
+    assert_eq!(store.roles(&op_id), Some(KeyRoles::OPERATIONAL));
+    assert_eq!(store.roles(&none_id), Some(KeyRoles::NONE));
+
+    // Validity window is checked before role mismatch.
+    assert!(matches!(store.resolve_key_for_role_at(&cp_id, KeyRoles::ROOT, 99), Err(IntegrityError::NotYetValid { key_id, .. }) if key_id == cp_id));
+    assert!(matches!(store.resolve_key_for_role_at(&cp_id, KeyRoles::ROOT, 1_001), Err(IntegrityError::Expired { key_id, .. }) if key_id == cp_id));
+    assert_eq!(store.resolve_key_for_role_at(&cp_id, KeyRoles::ROOT, 500), Err(IntegrityError::UnauthorizedRole { key_id: cp_id, required: KeyRoles::ROOT, actual: KeyRoles::CHECKPOINT }));
+
+    for (kp, id, expected_roles) in [(&cp_kp, cp_id, KeyRoles::CHECKPOINT), (&wasm_kp, wasm_id, KeyRoles::WASM_PLUGIN), (&op_kp, op_id, KeyRoles::OPERATIONAL), (&none_kp, none_id, KeyRoles::NONE)] {
+      let attempt = TrustStoreUpdate::sign_deterministic(kp.secret_key(), 1, 900, TrustStore::new()).unwrap();
+      assert_eq!(store.apply_signed_update_at(&attempt, 500), Err(IntegrityError::UnauthorizedRole { key_id: id, required: KeyRoles::ROOT, actual: expected_roles }));
+      assert_eq!(store.version(), 0, "unauthorized update must not mutate store");
+    }
+
+    let mut target = TrustStore::new();
+    target.insert_with_roles(root_kp.public_key().clone(), KeyRoles::ROOT).unwrap();
+    target.insert_with_roles(wasm_kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+    let root_update = TrustStoreUpdate::sign_deterministic(root_kp.secret_key(), 1, 900, target).unwrap();
+    assert_eq!(store.apply_signed_update_at(&root_update, 500).unwrap(), root_id);
+    assert_eq!(store.version(), 1);
+    assert_eq!(store.roles(&root_id), Some(KeyRoles::ROOT));
+    assert_eq!(store.roles(&wasm_id), Some(KeyRoles::WASM_PLUGIN));
+
+    // 3. Postcard 5-tuple round-trip preserves exact roles; malformed role vectors rejected; legacy 2/3/4-tuples decode as OPERATIONAL.
+    let wire = store.to_postcard().unwrap();
+    let rt = TrustStore::from_postcard(&wire).unwrap();
+    assert_eq!(rt, store);
+    assert_eq!(rt.roles(&root_id), Some(KeyRoles::ROOT));
+    assert_eq!(rt.roles(&wasm_id), Some(KeyRoles::WASM_PLUGIN));
+
+    // Length-mismatched role vectors (too few and too many) rejected.
+    let short_roles = encode_postcard(&(vec![root_kp.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(None::<u64>, None::<u64>)], 0u64, Vec::<u8>::new())).unwrap();
+    assert!(matches!(TrustStore::from_postcard(&short_roles), Err(IntegrityError::Serialization(_))));
+    let long_roles =
+      encode_postcard(&(vec![root_kp.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(None::<u64>, None::<u64>)], 0u64, vec![KeyRoles::ROOT.bits(), KeyRoles::CHECKPOINT.bits()])).unwrap();
+    assert!(matches!(TrustStore::from_postcard(&long_roles), Err(IntegrityError::Serialization(_))));
+
+    // Unknown role bits rejected.
+    let unknown_bits = encode_postcard(&(vec![root_kp.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(None::<u64>, None::<u64>)], 0u64, vec![0x08u8])).unwrap();
+    assert!(matches!(TrustStore::from_postcard(&unknown_bits), Err(IntegrityError::Serialization(_))));
+
+    // Legacy 2-tuple, 3-tuple, 4-tuple, raw key, and single postcard key all decode as OPERATIONAL (never ROOT).
+    let legacy_2 = encode_postcard(&(vec![root_kp.public_key().clone()], Vec::<Blake3Hash>::new())).unwrap();
+    let legacy_3 = encode_postcard(&(vec![root_kp.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(Some(10u64), Some(20u64))])).unwrap();
+    let legacy_4 = encode_postcard(&(vec![root_kp.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(Some(10u64), Some(20u64))], 7u64)).unwrap();
+    let single_pk = encode_postcard(root_kp.public_key()).unwrap();
+    for legacy in [legacy_2.as_slice(), legacy_3.as_slice(), legacy_4.as_slice(), single_pk.as_slice(), root_kp.public_key().as_bytes()] {
+      let decoded = TrustStore::from_postcard(legacy).unwrap();
+      assert_eq!(decoded.roles(&root_id), Some(KeyRoles::OPERATIONAL));
+      assert!(!decoded.roles(&root_id).unwrap().contains(KeyRoles::ROOT));
+    }
+
+    // 4. TrustStore::digest changes whenever any key's KeyRoles changes (binding roles in SignedTrustStoreUpdate).
+    let mut s_wasm = TrustStore::new();
+    s_wasm.insert_with_roles(wasm_kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+    let mut s_all = TrustStore::new();
+    s_all.insert_with_roles(wasm_kp.public_key().clone(), KeyRoles::ALL).unwrap();
+    assert_ne!(s_wasm.digest(b"dom"), s_all.digest(b"dom"));
+
+    // 5. upsert_entry and try_extend_from intersect roles without privilege escalation.
+    let mut base = TrustStore::new();
+    base.insert_with_roles(root_kp.public_key().clone(), KeyRoles::OPERATIONAL).unwrap();
+    base.insert_with_roles(cp_kp.public_key().clone(), KeyRoles::ALL).unwrap();
+
+    // Re-inserting with ROOT intersects OPERATIONAL & ROOT => NONE (no escalation).
+    base.insert_with_roles(root_kp.public_key().clone(), KeyRoles::ROOT).unwrap();
+    assert_eq!(base.roles(&root_id), Some(KeyRoles::NONE));
+
+    let mut incoming = TrustStore::new();
+    incoming.insert_with_roles(cp_kp.public_key().clone(), KeyRoles::OPERATIONAL).unwrap();
+    incoming.insert_with_roles(wasm_kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+    base.try_extend_from(incoming).unwrap();
+    assert_eq!(base.roles(&cp_id), Some(KeyRoles::OPERATIONAL));
+    assert_eq!(base.roles(&wasm_id), Some(KeyRoles::WASM_PLUGIN));
+
+    // Merging a ROOT-granting bundle into an OPERATIONAL bundle can never escalate to ROOT.
+    let mut op_bundle = TrustStore::new();
+    op_bundle.insert_with_roles(wasm_kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+    let mut root_bundle = TrustStore::new();
+    root_bundle.insert_with_roles(wasm_kp.public_key().clone(), KeyRoles::ALL).unwrap();
+    op_bundle.try_extend_from(root_bundle).unwrap();
+    assert_eq!(op_bundle.roles(&wasm_id), Some(KeyRoles::WASM_PLUGIN));
+  }
 }
 
 #[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
@@ -1608,4 +1750,50 @@ fn ledger_checkpoint_continuity_verifies_extensions_key_rotation_and_rejects_rol
   // Revoked signer rejected.
   store.revoke(kp1.public_key().key_id());
   assert!(matches!(forked.verify_checkpoint_continuity_with_trust_store_at(&cp2_fork, &cp4_fork, &store, 175), Err(IntegrityError::RevokedKey(_))));
+}
+
+#[cfg(all(feature = "ledger", feature = "pqc"))]
+#[test]
+fn ledger_checkpoint_enforces_checkpoint_key_role() {
+  use cordis_integrity::{IntegrityError, IntegrityLedger, KeyRoles, MlDsa65Keypair, TrustStore, blake3_hash};
+
+  let cp_kp = MlDsa65Keypair::from_seed(&[111; 32]);
+  let root_kp = MlDsa65Keypair::from_seed(&[112; 32]);
+  let wasm_kp = MlDsa65Keypair::from_seed(&[113; 32]);
+  let cp_id = cp_kp.public_key().key_id();
+  let root_id = root_kp.public_key().key_id();
+  let wasm_id = wasm_kp.public_key().key_id();
+
+  let mut store = TrustStore::new();
+  store.insert_with_roles(cp_kp.public_key().clone(), KeyRoles::CHECKPOINT).unwrap();
+  store.insert_with_roles(root_kp.public_key().clone(), KeyRoles::ROOT).unwrap();
+  store.insert_with_roles(wasm_kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+
+  let mut ledger = IntegrityLedger::new();
+  ledger.append("e0", blake3_hash(b"0")).unwrap();
+  let cp_ok_1 = ledger.sign_checkpoint_deterministic(cp_kp.secret_key()).unwrap();
+  let cp_root = ledger.sign_checkpoint_deterministic(root_kp.secret_key()).unwrap();
+  let cp_wasm = ledger.sign_checkpoint_deterministic(wasm_kp.secret_key()).unwrap();
+
+  ledger.append("e1", blake3_hash(b"1")).unwrap();
+  let cp_ok_2 = ledger.sign_checkpoint_deterministic(cp_kp.secret_key()).unwrap();
+  let cp_root_2 = ledger.sign_checkpoint_deterministic(root_kp.secret_key()).unwrap();
+  let cp_wasm_2 = ledger.sign_checkpoint_deterministic(wasm_kp.secret_key()).unwrap();
+
+  // CHECKPOINT key succeeds across all trust-store verifiers.
+  assert!(cp_ok_2.verify_signature_with_trust_store_at(&store, 100).is_ok());
+  assert!(ledger.verify_checkpoint_with_trust_store_at(&cp_ok_2, &store, 100).is_ok());
+  assert!(ledger.verify_extends_checkpoint_with_trust_store_at(&cp_ok_1, &store, 100).is_ok());
+  assert!(ledger.verify_checkpoint_continuity_with_trust_store_at(&cp_ok_1, &cp_ok_2, &store, 100).is_ok());
+
+  // ROOT-only and WASM_PLUGIN-only keys are rejected with UnauthorizedRole across all verifiers.
+  for (cp_early, cp_late, id, actual) in [(&cp_root, &cp_root_2, root_id, KeyRoles::ROOT), (&cp_wasm, &cp_wasm_2, wasm_id, KeyRoles::WASM_PLUGIN)] {
+    let expected = Err(IntegrityError::UnauthorizedRole { key_id: id, required: KeyRoles::CHECKPOINT, actual });
+    assert_eq!(cp_late.verify_signature_with_trust_store_at(&store, 100), expected);
+    assert_eq!(ledger.verify_checkpoint_with_trust_store_at(cp_late, &store, 100), expected);
+    assert_eq!(ledger.verify_extends_checkpoint_with_trust_store_at(cp_early, &store, 100), expected);
+    assert_eq!(ledger.verify_checkpoint_continuity_with_trust_store_at(cp_early, &cp_ok_2, &store, 100), expected);
+    assert_eq!(ledger.verify_checkpoint_continuity_with_trust_store_at(&cp_ok_1, cp_late, &store, 100), expected);
+  }
+  assert_eq!(store.roles(&cp_id), Some(KeyRoles::CHECKPOINT));
 }

@@ -3,7 +3,7 @@ use crate::error::WasmHostError;
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_integrity::MlDsa65SecretKey;
 use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, blake3_hash, sidecar_path_for};
-pub use cordis_integrity::{SignedEnvelope, TrustStore};
+pub use cordis_integrity::{KeyRoles, SignedEnvelope, TrustStore};
 use cordis_spec::ConfigValue;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -205,14 +205,17 @@ pub fn verify_wasm_envelope_with_digest_at(
   if actual != env.body.artifact_digest {
     return Err(WasmHostError::DigestMismatch { expected: env.body.artifact_digest, actual });
   }
-  env.verify_with_trust_store_at(WASM_SIGNATURE_ENVELOPE_VERSION, store, now_unix_secs, wasm_envelope_signing_payload, WASM_SIGNATURE_CONTEXT, "signature envelope").map_err(|err| match err {
-    IntegrityError::RevokedKey(key_id) => WasmHostError::RevokedKey { key_id },
-    IntegrityError::UntrustedKey(key_id) => WasmHostError::UntrustedKey { key_id },
-    IntegrityError::NotYetValid { key_id, not_before, now } => WasmHostError::SignatureNotYetValid { key_id, not_before, now },
-    IntegrityError::Expired { key_id, expires_at, now } => WasmHostError::SignatureExpired { key_id, expires_at, now },
-    IntegrityError::VerificationFailed => WasmHostError::InvalidSignature { key_id: env.key_id },
-    other => sig_err(other),
-  })?;
+  env
+    .verify_with_trust_store_for_role_at(WASM_SIGNATURE_ENVELOPE_VERSION, store, KeyRoles::WASM_PLUGIN, now_unix_secs, wasm_envelope_signing_payload, WASM_SIGNATURE_CONTEXT, "signature envelope")
+    .map_err(|err| match err {
+      IntegrityError::RevokedKey(key_id) => WasmHostError::RevokedKey { key_id },
+      IntegrityError::UntrustedKey(key_id) => WasmHostError::UntrustedKey { key_id },
+      IntegrityError::UnauthorizedRole { key_id, required, actual } => WasmHostError::UnauthorizedKeyRole { key_id, required, actual },
+      IntegrityError::NotYetValid { key_id, not_before, now } => WasmHostError::SignatureNotYetValid { key_id, not_before, now },
+      IntegrityError::Expired { key_id, expires_at, now } => WasmHostError::SignatureExpired { key_id, expires_at, now },
+      IntegrityError::VerificationFailed => WasmHostError::InvalidSignature { key_id: env.key_id },
+      other => sig_err(other),
+    })?;
   if let Some(not_before) = env.body.not_before
     && now_unix_secs < not_before
   {

@@ -10,27 +10,80 @@ pub(crate) const MAX_ML_DSA_65_CONTEXT_LEN: usize = 255;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IntegrityError {
-  InvalidLength { kind: &'static str, expected: usize, actual: usize },
+  InvalidLength {
+    kind: &'static str,
+    expected: usize,
+    actual: usize,
+  },
   InvalidHex(String),
   InvalidKey(String),
-  ContextTooLong { actual: usize },
+  ContextTooLong {
+    actual: usize,
+  },
   SigningFailed(String),
   VerificationFailed,
   RevokedKey(Blake3Hash),
   UntrustedKey(Blake3Hash),
-  NotYetValid { key_id: Blake3Hash, not_before: u64, now: u64 },
-  Expired { key_id: Blake3Hash, expires_at: u64, now: u64 },
+  #[cfg(feature = "pqc")]
+  UnauthorizedRole {
+    key_id: Blake3Hash,
+    required: crate::trust_store::KeyRoles,
+    actual: crate::trust_store::KeyRoles,
+  },
+  NotYetValid {
+    key_id: Blake3Hash,
+    not_before: u64,
+    now: u64,
+  },
+  Expired {
+    key_id: Blake3Hash,
+    expires_at: u64,
+    now: u64,
+  },
   ClockUnavailable(String),
-  OriginMismatch { expected: String, actual: String },
-  TrustStoreRollback { current_version: u64, update_version: u64 },
-  TrustStoreExpired { version: u64, expires_at: u64, now: u64 },
+  OriginMismatch {
+    expected: String,
+    actual: String,
+  },
+  TrustStoreRollback {
+    current_version: u64,
+    update_version: u64,
+  },
+  TrustStoreExpired {
+    version: u64,
+    expires_at: u64,
+    now: u64,
+  },
   Serialization(String),
-  SequenceMismatch { index: usize, expected: u64, actual: u64 },
-  BrokenLink { index: usize, expected: Blake3Hash, actual: Blake3Hash },
-  EntryHashMismatch { index: usize, expected: Blake3Hash, actual: Blake3Hash },
-  DigestMismatch { label: String, expected: Blake3Hash, actual: Blake3Hash },
-  LimitExceeded { kind: &'static str, limit: usize, actual: usize },
-  Io { path: String, message: String },
+  SequenceMismatch {
+    index: usize,
+    expected: u64,
+    actual: u64,
+  },
+  BrokenLink {
+    index: usize,
+    expected: Blake3Hash,
+    actual: Blake3Hash,
+  },
+  EntryHashMismatch {
+    index: usize,
+    expected: Blake3Hash,
+    actual: Blake3Hash,
+  },
+  DigestMismatch {
+    label: String,
+    expected: Blake3Hash,
+    actual: Blake3Hash,
+  },
+  LimitExceeded {
+    kind: &'static str,
+    limit: usize,
+    actual: usize,
+  },
+  Io {
+    path: String,
+    message: String,
+  },
 }
 
 impl_display_error!(IntegrityError, |s, f| match s {
@@ -42,6 +95,8 @@ impl_display_error!(IntegrityError, |s, f| match s {
   Self::VerificationFailed => f.write_str("ML-DSA-65 signature verification failed"),
   Self::RevokedKey(id) => write!(f, "ML-DSA-65 key {id} is revoked"),
   Self::UntrustedKey(id) => write!(f, "ML-DSA-65 key {id} is not trusted"),
+  #[cfg(feature = "pqc")]
+  Self::UnauthorizedRole { key_id, required, actual } => write!(f, "ML-DSA-65 key {key_id} lacks required role {required} (has {actual})"),
   Self::NotYetValid { key_id, not_before, now } => write!(f, "ML-DSA-65 key {key_id} is not yet valid: not_before {not_before}, now {now}"),
   Self::Expired { key_id, expires_at, now } => write!(f, "ML-DSA-65 key {key_id} is expired: expires_at {expires_at}, now {now}"),
   Self::ClockUnavailable(m) => f.write_str(m),
