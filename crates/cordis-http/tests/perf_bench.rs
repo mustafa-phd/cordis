@@ -4,10 +4,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cordis_core::Context;
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+use cordis_http::CompressionEncoding;
 use cordis_http::{
-  CompressionEncoding, FetchFuture, FetchInit, HeaderPatch, HostPatternSet, Http, HttpConfig, HttpHeaders, HttpResponse, HttpTransport, ProxyConfig, ResolvedProxy, RetryBudgetConfig, RetryConfig,
-  classify_ipv4, classify_ipv6, compute_backoff_delay, decode_percent_lenient, is_blocked_hostname, is_blocked_ip_for_policy, mime_type_for_path, parse_retry_after_at, resolve_retry_policy,
-  resolve_url, sanitize_header_value, sanitize_url,
+  FetchFuture, FetchInit, HeaderPatch, HostPatternSet, Http, HttpConfig, HttpHeaders, HttpResponse, HttpTransport, ProxyConfig, ResolvedProxy, RetryBudgetConfig, RetryConfig, classify_ipv4,
+  classify_ipv6, compute_backoff_delay, decode_percent_lenient, is_blocked_hostname, is_blocked_ip_for_policy, mime_type_for_path, parse_retry_after_at, resolve_retry_policy, resolve_url,
+  sanitize_header_value, sanitize_url,
 };
 use url::Url;
 

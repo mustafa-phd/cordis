@@ -3389,3 +3389,80 @@ fn deflate_exact_limit_with_trailing_empty_blocks_succeeds_and_rejects_overflow_
   let gz_trunc = &gz[..gz.len() - 9];
   assert_eq!(codec::decompress_bytes(CompressionEncoding::Gzip, gz_trunc, Some(LIMIT), None).unwrap_err().code(), Some(HttpErrorCode::DecodeError));
 }
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+http_test!(stacked_decompression_per_layer_budget_and_bombs, {
+  use cordis_http::{CompressionEncoding, codec};
+
+  // Deterministic incompressible 96 KiB payload (> 64 KiB ratio floor) so each stacked layer emits ~96 KiB.
+  let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+  let payload: Vec<u8> = (0..(96 * 1024))
+    .map(|_| {
+      state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+      (state >> 56) as u8
+    })
+    .collect();
+
+  // 2-layer stacked response: Content-Encoding: deflate, gzip
+  let l1_2 = codec::compress_bytes(CompressionEncoding::Deflate, &payload).unwrap();
+  let wire_2 = codec::compress_bytes(CompressionEncoding::Gzip, &l1_2).unwrap();
+  assert!(wire_2.len() >= l1_2.len() && wire_2.len() >= payload.len());
+  let tight_body_2 = wire_2.len() + 64;
+
+  // 4-layer stacked response: Content-Encoding: gzip, deflate, zstd, gzip
+  let l1_4 = codec::compress_bytes(CompressionEncoding::Gzip, &payload).unwrap();
+  let l2_4 = codec::compress_bytes(CompressionEncoding::Deflate, &l1_4).unwrap();
+  let l3_4 = codec::compress_bytes(CompressionEncoding::Zstd, &l2_4).unwrap();
+  let wire_4 = codec::compress_bytes(CompressionEncoding::Gzip, &l3_4).unwrap();
+  let tight_body_4 = [payload.len(), l1_4.len(), l2_4.len(), l3_4.len(), wire_4.len()].into_iter().max().unwrap() + 64;
+
+  // Outer-layer bomb: gzip expands ~200B wire into 128 KiB (a valid zstd skippable frame + tiny zstd frame "ok").
+  let mut outer_inner = Vec::with_capacity(128 * 1024 + 32);
+  outer_inner.extend_from_slice(&0x184D_2A50u32.to_le_bytes());
+  outer_inner.extend_from_slice(&(128 * 1024u32).to_le_bytes());
+  outer_inner.resize(8 + 128 * 1024, 0u8);
+  outer_inner.extend_from_slice(&codec::compress_bytes(CompressionEncoding::Zstd, b"ok").unwrap());
+  let outer_bomb_wire = codec::compress_bytes(CompressionEncoding::Gzip, &outer_inner).unwrap();
+  assert!(outer_bomb_wire.len() < 4 * 1024);
+
+  // Inner-layer bomb: outer gzip output is tiny (~30B), inner zstd expands to 128 KiB.
+  let inner_bomb_zstd = codec::compress_bytes(CompressionEncoding::Zstd, &vec![0u8; 128 * 1024]).unwrap();
+  let inner_bomb_wire = codec::compress_bytes(CompressionEncoding::Gzip, &inner_bomb_zstd).unwrap();
+  assert!(inner_bomb_wire.len() < 4 * 1024);
+
+  let wire_2_srv = wire_2.clone();
+  let wire_4_srv = wire_4.clone();
+  let outer_bomb_srv = outer_bomb_wire.clone();
+  let inner_bomb_srv = inner_bomb_wire.clone();
+  let server = spawn_http_sync(move |req| match req.path.as_str() {
+    "/stacked-2" => (200, vec![("Content-Encoding".into(), "deflate, gzip".into())], wire_2_srv.clone()),
+    "/stacked-4" => (200, vec![("Content-Encoding".into(), "gzip, deflate, zstd, gzip".into())], wire_4_srv.clone()),
+    "/outer-bomb" => (200, vec![("Content-Encoding".into(), "zstd, gzip".into())], outer_bomb_srv.clone()),
+    "/inner-bomb" => (200, vec![("Content-Encoding".into(), "zstd, gzip".into())], inner_bomb_srv.clone()),
+    _ => status_resp(404, Vec::new()),
+  })
+  .await;
+  let (ctx, http) = http_with_base(server.url());
+
+  // Valid 2-layer stacked response succeeds under tight max_body_bytes and max_decompression_ratio = 1.
+  let got_2 = http.get("/stacked-2").max_body_bytes(tight_body_2).max_decompression_ratio(1).send().await.unwrap().bytes().await.unwrap();
+  assert_eq!(got_2.as_ref(), payload.as_slice());
+
+  // Valid 4-layer stacked response succeeds under tight max_body_bytes and max_decompression_ratio = 2.
+  let got_4 = http.get("/stacked-4").max_body_bytes(tight_body_4).max_decompression_ratio(2).send().await.unwrap().bytes().await.unwrap();
+  assert_eq!(got_4.as_ref(), payload.as_slice());
+
+  // Outer-layer stacked bomb fails on both max_body_bytes and max_decompression_ratio.
+  let err_outer_body = http.get("/outer-bomb").max_body_bytes(16 * 1024).max_decompression_ratio(0).send().await.unwrap().bytes().await.unwrap_err();
+  assert_eq!(err_outer_body.code(), Some(HttpErrorCode::DecodeError));
+  let err_outer_ratio = http.get("/outer-bomb").max_body_bytes(512 * 1024).max_decompression_ratio(10).send().await.unwrap().bytes().await.unwrap_err();
+  assert_eq!(err_outer_ratio.code(), Some(HttpErrorCode::DecodeError));
+
+  // Inner-layer stacked bomb fails on both max_body_bytes and max_decompression_ratio.
+  let err_inner_body = http.get("/inner-bomb").max_body_bytes(16 * 1024).max_decompression_ratio(0).send().await.unwrap().bytes().await.unwrap_err();
+  assert_eq!(err_inner_body.code(), Some(HttpErrorCode::DecodeError));
+  let err_inner_ratio = http.get("/inner-bomb").max_body_bytes(512 * 1024).max_decompression_ratio(10).send().await.unwrap().bytes().await.unwrap_err();
+  assert_eq!(err_inner_ratio.code(), Some(HttpErrorCode::DecodeError));
+
+  ctx.fiber().dispose().await.unwrap();
+});
