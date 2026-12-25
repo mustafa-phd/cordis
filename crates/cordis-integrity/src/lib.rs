@@ -39,6 +39,8 @@ mod hash;
 pub mod http;
 #[cfg(feature = "ledger")]
 pub mod ledger;
+#[cfg(feature = "hash")]
+pub mod merkle;
 #[cfg(feature = "pqc")]
 pub mod pqc;
 #[cfg(feature = "pqc")]
@@ -57,6 +59,8 @@ pub use hash::{BLAKE3_HASH_LEN, Blake3Hash, Blake3HashFlavor, Blake3Hasher, blak
 pub use http::{is_valid_http_field_value, is_valid_http_field_value_bytes, is_valid_http_header_value, is_valid_http_token, validate_http_headers};
 #[cfg(feature = "ledger")]
 pub use ledger::*;
+#[cfg(feature = "hash")]
+pub use merkle::{MerkleConsistencyProof, MerkleFrontier, MerkleInclusionProof, merkle_empty_root, merkle_leaf_hash, merkle_node_hash, verify_consistency, verify_inclusion};
 pub use postcard::Error as PostcardError;
 #[cfg(feature = "pqc")]
 pub use pqc::*;

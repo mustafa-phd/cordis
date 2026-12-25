@@ -32,6 +32,7 @@ pub const ML_KEM_768_SEED_LEN: usize = 32;
 pub const ML_KEM_768_SESSION_KEY_LEN: usize = 32;
 const ML_KEM_768_SESSION_KEY_CONTEXT: &str = "cordis-integrity 2026-12 ML-KEM-768 session key";
 const ML_KEM_768_SUBKEY_CONTEXT: &str = "cordis-integrity 2026-12 ML-KEM-768 subkey";
+const ML_KEM_768_EXPORT_SECRET_CONTEXT: &str = "cordis-integrity 2026-12 ML-KEM-768 export secret";
 const ML_KEM_768_DK_PKE_LEN: usize = 384 * 3;
 
 pub(crate) fn current_unix_secs(at_method: &'static str) -> Result<u64, IntegrityError> {
@@ -287,8 +288,8 @@ impl_pqc_secret_key!(MlDsa65SecretKey, MlDsa65PublicKey, ml_dsa_65::PrivateKey, 
 
 impl MlDsa65SecretKey {
   pub fn try_from_slice(s: &[u8]) -> Result<Self, IntegrityError> {
-    let raw = to_arr::<ML_DSA_65_SECRET_KEY_LEN>(s, "ML-DSA-65 secret key")?;
-    let inner = ml_dsa_65::PrivateKey::try_from_bytes(raw).map_err(|e| IntegrityError::InvalidKey(e.to_string()))?;
+    let raw = Zeroizing::new(to_arr::<ML_DSA_65_SECRET_KEY_LEN>(s, "ML-DSA-65 secret key")?);
+    let inner = ml_dsa_65::PrivateKey::try_from_bytes(*raw).map_err(|e| IntegrityError::InvalidKey(e.to_string()))?;
     let public = MlDsa65PublicKey::from_parsed(inner.get_public_key());
     Ok(Self { inner: Some(Box::new(inner)), public })
   }
@@ -333,9 +334,12 @@ impl MlKem768SessionKey {
     hasher.update(context);
     Self(*hasher.finalize().as_bytes())
   }
-  fn subkey_hasher(&self, label: &[u8], context: &[u8]) -> blake3::Hasher {
-    let mut hasher = blake3::Hasher::new_derive_key(ML_KEM_768_SUBKEY_CONTEXT);
+  fn derive_hasher(&self, kdf_context: &str, out_len: Option<usize>, label: &[u8], context: &[u8]) -> blake3::Hasher {
+    let mut hasher = blake3::Hasher::new_derive_key(kdf_context);
     hasher.update(&self.0);
+    if let Some(len) = out_len {
+      hasher.update(&(len as u64).to_le_bytes());
+    }
     hasher.update(&(label.len() as u64).to_le_bytes());
     hasher.update(label);
     hasher.update(context);
@@ -346,14 +350,14 @@ impl MlKem768SessionKey {
   }
   /// Derives a domain-separated 32-byte labeled subkey bound to `label` and `context`.
   pub fn derive_subkey(&self, label: &[u8], context: &[u8]) -> Self {
-    Self(*self.subkey_hasher(label, context).finalize().as_bytes())
+    Self(*self.derive_hasher(ML_KEM_768_SUBKEY_CONTEXT, None, label, context).finalize().as_bytes())
   }
-  /// Exports arbitrary-length key material bound to `label` and `context` via BLAKE3 XOF.
+  /// Exports arbitrary-length key material bound to output length, `label`, and `context` via BLAKE3 XOF.
   pub fn export_secret(&self, label: &[u8], context: &[u8], out: &mut [u8]) {
     if out.is_empty() {
       return;
     }
-    self.subkey_hasher(label, context).finalize_xof().fill(out);
+    self.derive_hasher(ML_KEM_768_EXPORT_SECRET_CONTEXT, Some(out.len()), label, context).finalize_xof().fill(out);
   }
   /// Computes a keyed BLAKE3 authentication tag for `message` under this session key.
   pub fn tag(&self, message: &[u8]) -> Blake3Hash {
@@ -403,8 +407,8 @@ impl_pqc_secret_key!(MlKem768SecretKey, MlKem768PublicKey, ml_kem_768::DecapsKey
 
 impl MlKem768SecretKey {
   pub fn try_from_slice(s: &[u8]) -> Result<Self, IntegrityError> {
-    let raw = to_arr::<ML_KEM_768_SECRET_KEY_LEN>(s, "ML-KEM-768 secret key")?;
-    let inner = ml_kem_768::DecapsKey::try_from_bytes(raw).map_err(|e| IntegrityError::InvalidKey(e.to_string()))?;
+    let raw = Zeroizing::new(to_arr::<ML_KEM_768_SECRET_KEY_LEN>(s, "ML-KEM-768 secret key")?);
+    let inner = ml_kem_768::DecapsKey::try_from_bytes(*raw).map_err(|e| IntegrityError::InvalidKey(e.to_string()))?;
     let ek_slice = &s[ML_KEM_768_DK_PKE_LEN..ML_KEM_768_DK_PKE_LEN + ML_KEM_768_PUBLIC_KEY_LEN];
     let public = MlKem768PublicKey::try_from_slice(ek_slice)?;
     Ok(Self { inner: Some(Box::new(inner)), public })
