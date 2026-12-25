@@ -8,6 +8,8 @@ use std::{
 
 #[doc(hidden)]
 pub const MAX_SCHEMA_DEPTH: usize = 128;
+#[doc(hidden)]
+pub const MAX_SCHEMA_NODES: usize = 4_096;
 
 macro_rules! guarded_mod {
   ($($m:ident => $st:ty, $dt:ty, $de:ident;)+) => {
@@ -318,7 +320,7 @@ impl SchemaType {
     let Some(root) = value.as_object_ref() else {
       return Err(SchemaError { path: "$".into(), message: format!("expected schema object, got {}", value.kind()) });
     };
-    let mut ctx = ImportCtx { root, active_refs: HashSet::from(["#"]), segs: Vec::new() };
+    let mut ctx = ImportCtx { root, active_refs: HashSet::from(["#"]), segs: Vec::new(), nodes: 0 };
     ctx.parse_object_node(root, 0)
   }
 }
@@ -332,6 +334,7 @@ struct ImportCtx<'a> {
   root: &'a ConfigObject,
   active_refs: HashSet<&'a str>,
   segs: Vec<ImportSeg<'a>>,
+  nodes: usize,
 }
 impl<'a> ImportCtx<'a> {
   fn path(&self) -> String {
@@ -377,6 +380,10 @@ impl<'a> ImportCtx<'a> {
     if depth >= MAX_SCHEMA_DEPTH {
       return Err(self.err(format!("schema nesting depth exceeded (limit: {MAX_SCHEMA_DEPTH})")));
     }
+    if self.nodes >= MAX_SCHEMA_NODES {
+      return Err(self.err(format!("schema node limit exceeded (limit: {MAX_SCHEMA_NODES})")));
+    }
+    self.nodes += 1;
     if let Some(ref_val) = obj.get("$ref") {
       return self.resolve_ref(ref_val, depth);
     }
