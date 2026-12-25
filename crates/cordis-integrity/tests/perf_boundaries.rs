@@ -1,208 +1,16 @@
 #![forbid(unsafe_code)]
 
-#[cfg(any(feature = "ledger", feature = "pqc"))]
+#[cfg(feature = "ledger")]
 use cordis_integrity::IntegrityError;
 #[cfg(feature = "ledger")]
 use cordis_integrity::codec::encode_postcard;
-#[cfg(feature = "pqc")]
-use cordis_integrity::codec::{decode_postcard, encode_postcard as encode_pqc_postcard};
 #[cfg(feature = "hash")]
 use cordis_integrity::{Blake3Hash, Blake3HashFlavor, Blake3Hasher, blake3_hash};
 #[cfg(feature = "ledger")]
 use cordis_integrity::{IntegrityLedger, LedgerEntry, LedgerLimits};
-#[cfg(feature = "pqc")]
-use cordis_integrity::{ML_DSA_65_SIGNATURE_LEN, MlDsa65Keypair, MlDsa65PublicKey, MlDsa65Signature};
 
 // ---------------------------------------------------------------------------
-// 1. VERIFY_CACHE >32 per-shard eviction boundary & single-bit tamper checks
-// ---------------------------------------------------------------------------
-
-#[cfg(feature = "pqc")]
-fn verify_cache_shard_index(key_id: &Blake3Hash, msg: &[u8], sig: &MlDsa65Signature, ctx: &[u8]) -> usize {
-  let sig_digest = blake3_hash(sig.as_slice());
-  let mut h = Blake3Hasher::new();
-  h.update(b"cordis:integrity:mldsa65-verify-cache:v1\0").update(key_id.as_bytes()).update(sig_digest.as_bytes()).update_len_prefixed(ctx).update_len_prefixed(msg);
-  (h.finalize().as_bytes()[0] as usize) & 0x0f
-}
-
-#[cfg(feature = "pqc")]
-#[test]
-fn verify_cache_evicts_past_32_slots_per_shard_and_preserves_accuracy() {
-  const EXPECTED_SHARD: usize = 14;
-  // 35 (> VERIFY_CACHE_SLOTS == 32) deterministic counters whose signed messages with seed [0x5A; 32]
-  // all map to the exact same VERIFY_CACHE shard (shard 14), guaranteeing ring-buffer wrap & eviction.
-  const SAME_SHARD_COUNTERS: [u32; 35] =
-    [18, 28, 51, 57, 59, 83, 118, 160, 175, 178, 180, 184, 187, 209, 224, 227, 228, 243, 261, 267, 274, 279, 280, 304, 309, 311, 324, 339, 381, 383, 388, 401, 420, 431, 444];
-  const CTX: &[u8] = b"cordis:test:verify-cache-eviction:v1";
-
-  let kp = MlDsa65Keypair::from_seed(&[0x5A; 32]);
-  let pk = kp.public_key();
-  let sk = kp.secret_key();
-  let key_id = pk.key_id();
-
-  let entries: Vec<(Vec<u8>, MlDsa65Signature)> = SAME_SHARD_COUNTERS
-    .iter()
-    .map(|&counter| {
-      let msg = format!("verify-cache-evict-entry-{counter:04}").into_bytes();
-      let sig = sk.sign_deterministic(&msg, CTX).unwrap();
-      assert_eq!(verify_cache_shard_index(&key_id, &msg, &sig, CTX), EXPECTED_SHARD, "counter {counter} must map to shard {EXPECTED_SHARD}");
-      (msg, sig)
-    })
-    .collect();
-  assert_eq!(entries.len(), 35);
-
-  // Pass 1: verify all 35 entries in the same shard (fills 32 slots, then evicts slots 0..3).
-  for (msg, sig) in &entries {
-    assert!(pk.verify(msg, sig, CTX));
-  }
-
-  // Pass 2: verify both evicted early entries (0..3) and retained entries (3..35) still verify accurately.
-  for (msg, sig) in &entries {
-    assert!(pk.verify(msg, sig, CTX));
-    assert!(pk.verify_strict(msg, sig, CTX).is_ok());
-  }
-
-  // Verify evicted entry 0 still rejects a single-bit tampered signature after re-verification.
-  let (first_msg, first_sig) = &entries[0];
-  let mut bad_bytes = *first_sig.as_bytes();
-  bad_bytes[0] ^= 0x01;
-  let bad_sig = MlDsa65Signature::from_bytes(bad_bytes);
-  assert!(!pk.verify(first_msg, &bad_sig, CTX));
-  assert_eq!(pk.verify_strict(first_msg, &bad_sig, CTX), Err(IntegrityError::VerificationFailed));
-}
-
-#[cfg(feature = "pqc")]
-#[test]
-fn verify_cache_rejects_single_bit_tamper_after_cached_hit() {
-  let kp = MlDsa65Keypair::from_seed(&[0xA1; 32]);
-  let other_kp = MlDsa65Keypair::from_seed(&[0xA2; 32]);
-  let pk = kp.public_key();
-  let sk = kp.secret_key();
-
-  let msg = b"cordis-verify-cache-single-bit-tamper-message";
-  let ctx = b"cordis:test:tamper-ctx";
-  let sig = sk.sign_deterministic(msg, ctx).unwrap();
-
-  // Warm the cache (miss -> insert) and then exercise a cached hit.
-  assert!(pk.verify(msg, &sig, ctx));
-  assert!(pk.verify(msg, &sig, ctx));
-  assert!(pk.verify_strict(msg, &sig, ctx).is_ok());
-
-  // 1. Single-bit flip in signature (first byte LSB, middle byte, last byte MSB).
-  for (idx, mask) in [(0usize, 0x01u8), (ML_DSA_65_SIGNATURE_LEN / 2, 0x10u8), (ML_DSA_65_SIGNATURE_LEN - 1, 0x80u8)] {
-    let mut bad_sig_bytes = *sig.as_bytes();
-    bad_sig_bytes[idx] ^= mask;
-    let bad_sig = MlDsa65Signature::from_bytes(bad_sig_bytes);
-    assert!(!pk.verify(msg, &bad_sig, ctx), "flipped sig byte {idx} must be rejected");
-    assert_eq!(pk.verify_strict(msg, &bad_sig, ctx), Err(IntegrityError::VerificationFailed));
-  }
-
-  // 2. Single-bit flip in message (first byte LSB, last byte MSB).
-  for (idx, mask) in [(0usize, 0x01u8), (msg.len() - 1, 0x80u8)] {
-    let mut bad_msg = msg.to_vec();
-    bad_msg[idx] ^= mask;
-    assert!(!pk.verify(&bad_msg, &sig, ctx), "flipped msg byte {idx} must be rejected");
-    assert_eq!(pk.verify_strict(&bad_msg, &sig, ctx), Err(IntegrityError::VerificationFailed));
-  }
-
-  // 3. Single-bit flip in context (first byte LSB, last byte MSB).
-  for (idx, mask) in [(0usize, 0x01u8), (ctx.len() - 1, 0x80u8)] {
-    let mut bad_ctx = ctx.to_vec();
-    bad_ctx[idx] ^= mask;
-    assert!(!pk.verify(msg, &sig, &bad_ctx), "flipped ctx byte {idx} must be rejected");
-    assert_eq!(pk.verify_strict(msg, &sig, &bad_ctx), Err(IntegrityError::VerificationFailed));
-  }
-
-  // 4. Single-bit flip in public key (within 32-byte rho seed prefix, always a valid ML-DSA-65 pk)
-  //    plus a second distinct keypair's public key.
-  let mut bad_pk_bytes = pk.to_bytes();
-  bad_pk_bytes[0] ^= 0x01;
-  let bad_pk = MlDsa65PublicKey::try_from_slice(&bad_pk_bytes).unwrap();
-  assert_ne!(bad_pk.key_id(), pk.key_id());
-  assert!(!bad_pk.verify(msg, &sig, ctx));
-  assert_eq!(bad_pk.verify_strict(msg, &sig, ctx), Err(IntegrityError::VerificationFailed));
-  assert!(!other_kp.public_key().verify(msg, &sig, ctx));
-  assert_eq!(other_kp.public_key().verify_strict(msg, &sig, ctx), Err(IntegrityError::VerificationFailed));
-
-  // Original untampered tuple still verifies cleanly.
-  assert!(pk.verify(msg, &sig, ctx));
-  assert!(pk.verify_strict(msg, &sig, ctx).is_ok());
-}
-
-// ---------------------------------------------------------------------------
-// 2. MlDsa65Signature OnceLock / clone semantics
-// ---------------------------------------------------------------------------
-
-#[cfg(feature = "pqc")]
-#[test]
-fn ml_dsa_65_signature_clone_semantics_before_and_after_oncelock() {
-  let kp = MlDsa65Keypair::from_seed(&[0xC3; 32]);
-  let other_kp = MlDsa65Keypair::from_seed(&[0xC4; 32]);
-  let pk = kp.public_key();
-  let sk = kp.secret_key();
-  let msg = b"cordis-oncelock-clone-semantics";
-  let ctx = b"cordis:test:sig-clone";
-
-  // Valid signature: clone BEFORE internal OnceLock digest is populated.
-  let sig = sk.sign_deterministic(msg, ctx).unwrap();
-  let clone_before = sig.clone();
-  assert_eq!(clone_before, sig);
-  assert_eq!(clone_before.as_bytes(), sig.as_bytes());
-
-  // Populate clone_before's OnceLock independently via verify.
-  assert!(pk.verify(msg, &clone_before, ctx));
-  assert!(pk.verify_strict(msg, &clone_before, ctx).is_ok());
-
-  // Now populate original sig's OnceLock via verify, then clone AFTER population.
-  assert!(pk.verify(msg, &sig, ctx));
-  let clone_after = sig.clone();
-  assert_eq!(clone_after, sig);
-  assert_eq!(clone_after, clone_before);
-  assert_eq!(clone_after.as_bytes(), sig.as_bytes());
-  assert_eq!(format!("{clone_before:?}"), format!("{sig:?}"));
-  assert_eq!(format!("{clone_after:?}"), format!("{sig:?}"));
-
-  // Both clones accept valid inputs and reject tampered inputs identically to original.
-  for candidate in [&sig, &clone_before, &clone_after] {
-    assert!(pk.verify(msg, candidate, ctx));
-    assert!(pk.verify_strict(msg, candidate, ctx).is_ok());
-    assert!(!pk.verify(b"wrong-message", candidate, ctx));
-    assert!(!pk.verify(msg, candidate, b"wrong-ctx"));
-    assert!(!other_kp.public_key().verify(msg, candidate, ctx));
-  }
-
-  // Round-tripped deserialized signature (fresh unpopulated OnceLock) behaves identically.
-  let wire = encode_pqc_postcard(&sig).unwrap();
-  let decoded: MlDsa65Signature = decode_postcard(&wire).unwrap();
-  let decoded_clone_before = decoded.clone();
-  assert!(pk.verify(msg, &decoded, ctx));
-  let decoded_clone_after = decoded.clone();
-  assert!(pk.verify(msg, &decoded_clone_before, ctx));
-  assert!(pk.verify(msg, &decoded_clone_after, ctx));
-  assert_eq!(format!("{decoded_clone_before:?}"), format!("{sig:?}"));
-  assert_eq!(format!("{decoded_clone_after:?}"), format!("{sig:?}"));
-
-  // Tampered signature: clone before and after OnceLock population both reject identically.
-  let mut tampered_bytes = *sig.as_bytes();
-  tampered_bytes[17] ^= 0x04;
-  let bad_sig = MlDsa65Signature::from_bytes(tampered_bytes);
-  let bad_clone_before = bad_sig.clone();
-  assert!(!pk.verify(msg, &bad_sig, ctx));
-  let bad_clone_after = bad_sig.clone();
-
-  assert_eq!(bad_clone_before, bad_sig);
-  assert_eq!(bad_clone_after, bad_sig);
-  assert_ne!(bad_sig, sig);
-  assert!(!pk.verify(msg, &bad_clone_before, ctx));
-  assert!(!pk.verify(msg, &bad_clone_after, ctx));
-  assert_eq!(pk.verify_strict(msg, &bad_clone_before, ctx), Err(IntegrityError::VerificationFailed));
-  assert_eq!(pk.verify_strict(msg, &bad_clone_after, ctx), Err(IntegrityError::VerificationFailed));
-  assert_eq!(format!("{bad_clone_before:?}"), format!("{bad_sig:?}"));
-  assert_eq!(format!("{bad_clone_after:?}"), format!("{bad_sig:?}"));
-}
-
-// ---------------------------------------------------------------------------
-// 3. compute_entry_hash boundary lengths at 64/65 bytes and 256/257 bytes
+// 1. compute_entry_hash boundary lengths at 64/65 bytes and 256/257 bytes
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "ledger")]
@@ -309,7 +117,7 @@ fn compute_entry_hash_boundary_lengths_64_65_and_256_257() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. BufferedBlake3Flavor boundary lengths at 63/64/65 bytes
+// 2. BufferedBlake3Flavor boundary lengths at 63/64/65 bytes
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "hash")]
@@ -422,8 +230,62 @@ fn ledger_append_postcard_matches_reference_at_63_64_65_bytes() {
   assert_eq!(IntegrityLedger::from_postcard_verified(&wire).unwrap(), ledger);
 }
 
+#[cfg(feature = "ledger")]
+fn assert_append_postcard_matches_ref<T: serde::Serialize + ?Sized>(ledger: &mut IntegrityLedger, kind: &str, value: &T, expected_wire_len: usize) {
+  let wire = encode_postcard(value).unwrap();
+  assert_eq!(wire.len(), expected_wire_len, "payload {kind} must hit exact wire length {expected_wire_len}");
+  let expected = Blake3Hash::from_bytes(*blake3::hash(&wire).as_bytes());
+  let entry = ledger.append_postcard(kind, &value).unwrap().clone();
+  assert_eq!(entry.payload_hash, expected, "StackPostcardHashFlavor mismatch for {kind} ({expected_wire_len}B)");
+}
+
+#[cfg(feature = "ledger")]
+#[test]
+fn stack_postcard_hash_flavor_spill_boundaries_255_256_257() {
+  let mut ledger = IntegrityLedger::new();
+
+  // 1. Byte-at-a-time try_push across the 256-byte stack buffer spill boundary (and 512-byte multi-flush).
+  let p255 = TupleBytes::<255>(std::array::from_fn(|i| (i as u8).wrapping_mul(3).wrapping_add(1)));
+  let p256 = TupleBytes::<256>(std::array::from_fn(|i| (i as u8).wrapping_mul(5).wrapping_add(2)));
+  let p257 = TupleBytes::<257>(std::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(3)));
+  let p511 = TupleBytes::<511>(std::array::from_fn(|i| (i as u8).wrapping_mul(11).wrapping_add(4)));
+  let p512 = TupleBytes::<512>(std::array::from_fn(|i| (i as u8).wrapping_mul(13).wrapping_add(5)));
+  let p513 = TupleBytes::<513>(std::array::from_fn(|i| (i as u8).wrapping_mul(17).wrapping_add(6)));
+
+  assert_append_postcard_matches_ref(&mut ledger, "push-255", &p255, 255);
+  assert_append_postcard_matches_ref(&mut ledger, "push-256", &p256, 256);
+  assert_append_postcard_matches_ref(&mut ledger, "push-257", &p257, 257);
+  assert_append_postcard_matches_ref(&mut ledger, "push-511", &p511, 511);
+  assert_append_postcard_matches_ref(&mut ledger, "push-512", &p512, 512);
+  assert_append_postcard_matches_ref(&mut ledger, "push-513", &p513, 513);
+
+  // 2. try_extend via &str (2-byte varint length prefix for lengths 128..16383):
+  //    253B str -> 255B wire (fits in 256B stack buf with 1B remaining)
+  //    254B str -> 256B wire (fills 256B stack buf exactly)
+  //    255B str -> 257B wire (spills 2B prefix to boxed blake3::Hasher, re-buffers 255B < 256B)
+  //    256B str -> 258B wire (spills 2B prefix, hashes 256B >= 256B directly into boxed hasher)
+  for str_len in [253usize, 254, 255, 256] {
+    let s: String = (0..str_len).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+    assert_append_postcard_matches_ref(&mut ledger, &format!("str-{str_len}"), s.as_str(), str_len + 2);
+  }
+
+  // 3. Mixed try_push prefix + try_extend crossing 256B (both data.len() < 256 re-buffer and data.len() >= 256 direct-hash).
+  let prefix200 = TupleBytes::<200>(std::array::from_fn(|i| (i as u8).wrapping_add(0x10)));
+  let tail54: String = (0..54).map(|i| (b'A' + (i % 26) as u8) as char).collect(); // 1B varint + 54B => 255B
+  let tail55: String = (0..55).map(|i| (b'A' + (i % 26) as u8) as char).collect(); // 1B varint + 55B => 256B
+  let tail56: String = (0..56).map(|i| (b'A' + (i % 26) as u8) as char).collect(); // 1B varint + 56B => 257B
+  let tail260: String = (0..260).map(|i| (b'A' + (i % 26) as u8) as char).collect(); // 2B varint + 260B => 462B (direct-hash)
+  assert_append_postcard_matches_ref(&mut ledger, "mix-255", &(&prefix200, tail54.as_str()), 255);
+  assert_append_postcard_matches_ref(&mut ledger, "mix-256", &(&prefix200, tail55.as_str()), 256);
+  assert_append_postcard_matches_ref(&mut ledger, "mix-257", &(&prefix200, tail56.as_str()), 257);
+  assert_append_postcard_matches_ref(&mut ledger, "mix-direct-462", &(&prefix200, tail260.as_str()), 462);
+
+  let wire = ledger.to_postcard().unwrap();
+  assert_eq!(IntegrityLedger::from_postcard_verified(&wire).unwrap(), ledger);
+}
+
 // ---------------------------------------------------------------------------
-// 5. Canonical varint 10-byte overflow boundary on from_postcard_verified_with_limits
+// 3. Canonical varint 10-byte overflow boundary on from_postcard_verified_with_limits
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "ledger")]

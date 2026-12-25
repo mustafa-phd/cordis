@@ -9,6 +9,7 @@ use std::collections::HashMap;
 #[cfg(feature = "std")]
 use std::path::Path;
 
+use cordis_integrity::PostcardError;
 use cordis_integrity::codec::{
   DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, PostcardCodec, PostcardDecodeError, decode_hex_array, decode_hex_bytes, decode_postcard, decode_postcard_bounded,
   decode_postcard_with_limits, encode_hex_lower, encode_postcard, hex_nibble,
@@ -27,7 +28,7 @@ use cordis_integrity::{DEFAULT_LEDGER_ORIGIN, LedgerCheckpoint, MAX_LEDGER_ORIGI
 use cordis_integrity::{
   KeyRoles, ML_DSA_65_MAX_CONTEXT_LEN, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SECRET_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, ML_KEM_768_CIPHERTEXT_LEN, ML_KEM_768_PUBLIC_KEY_LEN, ML_KEM_768_SECRET_KEY_LEN,
   ML_KEM_768_SEED_LEN, ML_KEM_768_SESSION_KEY_LEN, MlDsa65Keypair, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, MlKem768Ciphertext, MlKem768Keypair, MlKem768PublicKey, MlKem768SecretKey,
-  SignedEnvelope, TRUST_STORE_UPDATE_VERSION, TrustStore, TrustStoreUpdate, Zeroizing,
+  MlKem768SessionKey, SignedEnvelope, TRUST_STORE_UPDATE_VERSION, TrustStore, TrustStoreUpdate, Zeroizing,
 };
 
 #[test]
@@ -49,7 +50,7 @@ fn postcard_and_hex_codecs_enforce_bounds_and_strict_decoding() {
   let mut trailing = bytes.clone();
   trailing.push(0xFF);
   assert_eq!(Sample::from_postcard_bounded(&trailing), Err(PostcardDecodeError::TrailingBytes { count: 1 }));
-  assert!(Sample::from_postcard(&trailing).is_err());
+  assert_eq!(Sample::from_postcard(&trailing), Err(PostcardError::DeserializeBadEncoding));
   assert_eq!(Sample::from_postcard_with_limits(&bytes, 2, DEFAULT_MAX_POSTCARD_DEPTH), Err(PostcardDecodeError::PayloadTooLarge { actual: bytes.len(), max: 2 }));
   assert_eq!(decode_postcard_with_limits::<Sample>(&bytes, DEFAULT_MAX_POSTCARD_BYTES, 0), Err(PostcardDecodeError::DepthExceeded { max: 0 }));
 
@@ -57,9 +58,9 @@ fn postcard_and_hex_codecs_enforce_bounds_and_strict_decoding() {
   assert_eq!(encode_hex_lower(&[0x00, 0xAB, 0xFF]), "00abff");
   assert_eq!(decode_hex_array::<3>("00AbFf").unwrap(), [0x00, 0xAB, 0xFF]);
   assert_eq!(decode_hex_bytes("deadbeef").unwrap(), vec![0xDE, 0xAD, 0xBE, 0xEF]);
-  assert!(decode_hex_array::<3>("00ab").is_err());
-  assert!(decode_hex_bytes("abc").is_err());
-  assert!(decode_hex_bytes("zz").is_err());
+  assert!(decode_hex_array::<3>("00ab").unwrap_err().contains("expected 6 hex chars, got 4"));
+  assert!(decode_hex_bytes("abc").unwrap_err().contains("expected even number of hex chars"));
+  assert!(decode_hex_bytes("zz").unwrap_err().contains("offset 0"));
   assert_eq!(hex_nibble(b'a'), Some(10));
   assert_eq!(hex_nibble(b'F'), Some(15));
   assert_eq!(hex_nibble(b'g'), None);
@@ -177,8 +178,8 @@ fn blake3_hasher_update_postcard_and_flavor_match_allocvec() {
     }
   }
   let mut h_err = Blake3Hasher::new();
-  assert!(h_err.update_postcard(&FailingSerialize).is_err());
-  assert!(postcard::serialize_with_flavor(&FailingSerialize, Blake3HashFlavor::new(&mut h_err)).is_err());
+  assert_eq!(h_err.update_postcard(&FailingSerialize), Err(PostcardError::SerdeSerCustom));
+  assert_eq!(postcard::serialize_with_flavor(&FailingSerialize, Blake3HashFlavor::new(&mut h_err)), Err(PostcardError::SerdeSerCustom));
 }
 
 #[cfg(feature = "ledger")]
@@ -228,7 +229,7 @@ fn ledger_append_eviction_verify_tamper_and_postcard_limits() {
   let mut ovf_entry = ovf_ledger.get(0).unwrap().clone();
   ovf_entry.seq = u64::MAX;
   let ovf_wire = encode_postcard(&(u64::MAX, ovf_entry.prev_hash, vec![ovf_entry])).unwrap();
-  assert!(IntegrityLedger::from_postcard_verified(&ovf_wire).is_err());
+  assert_eq!(IntegrityLedger::from_postcard_verified(&ovf_wire), Err(IntegrityError::SequenceMismatch { index: 1, expected: u64::MAX, actual: u64::MAX }));
 
   // Custom limits enforced on append, to_postcard, and from_postcard_verified_with_limits.
   let limits = LedgerLimits { max_entries: 2, max_bytes: 256, max_kind_bytes: 8 };
@@ -290,7 +291,7 @@ fn ledger_streaming_decode_bounds_and_serde_json() {
   assert_eq!(serde_json::from_str::<IntegrityLedger>(&ledger_json).unwrap(), ledger);
   let mut big = entry;
   big.kind = "x".repeat(1025);
-  assert!(serde_json::from_str::<LedgerEntry>(&serde_json::to_string(&big).unwrap()).is_err());
+  assert!(serde_json::from_str::<LedgerEntry>(&serde_json::to_string(&big).unwrap()).unwrap_err().to_string().contains("ledger entry kind bytes"));
 }
 
 #[cfg(feature = "ledger")]
@@ -529,8 +530,8 @@ fn ml_dsa_65_keys_signing_zeroize_and_serde_bounds() {
   assert_eq!(*decode_postcard::<Zeroizing<Vec<u8>>>(&zw).unwrap(), vec![1, 2, 3, 4]);
 
   // Fixed-length serde rejects wrong sizes.
-  assert!(decode_postcard::<MlDsa65PublicKey>(&encode_postcard(&vec![0u8; ML_DSA_65_PUBLIC_KEY_LEN - 1]).unwrap()).is_err());
-  assert!(decode_postcard::<MlDsa65Signature>(&encode_postcard(&vec![0u8; ML_DSA_65_SIGNATURE_LEN + 1]).unwrap()).is_err());
+  assert_eq!(decode_postcard::<MlDsa65PublicKey>(&encode_postcard(&vec![0u8; ML_DSA_65_PUBLIC_KEY_LEN - 1]).unwrap()), Err(PostcardError::SerdeDeCustom));
+  assert_eq!(decode_postcard::<MlDsa65Signature>(&encode_postcard(&vec![0u8; ML_DSA_65_SIGNATURE_LEN + 1]).unwrap()), Err(PostcardError::SerdeDeCustom));
 }
 
 #[cfg(feature = "pqc")]
@@ -578,7 +579,7 @@ fn trust_store_windows_revocation_merge_serde_and_signed_envelope() {
 
   // Legacy 2-tuple is rejected; raw key and single postcard key still decode.
   let legacy_wire = encode_postcard(&(vec![kp1.public_key().clone()], vec![id2])).unwrap();
-  assert!(TrustStore::from_postcard(&legacy_wire).is_err());
+  assert!(matches!(TrustStore::from_postcard(&legacy_wire), Err(IntegrityError::Serialization(_))));
   assert!(TrustStore::from_postcard(kp1.public_key().as_bytes()).unwrap().contains(&id1));
   // Single postcard-encoded MlDsa65PublicKey (leading varint 1952 > DEFAULT_MAX_TRUST_STORE_KEYS) must still decode.
   let single_pk_wire = encode_postcard(kp1.public_key()).unwrap();
@@ -588,7 +589,7 @@ fn trust_store_windows_revocation_merge_serde_and_signed_envelope() {
   oversized_keys.resize(2 + 1025, 0);
   assert_eq!(TrustStore::from_postcard(&oversized_keys), Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, actual: 1025 }));
   assert!(serde_json::from_str::<TrustStore>(&serde_json::to_string(&store).unwrap()).is_ok());
-  assert!(serde_json::from_str::<TrustStore>("[[]]").is_err());
+  assert!(serde_json::from_str::<TrustStore>("[[]]").unwrap_err().is_data());
 
   // SignedEnvelope sign, verify, version mismatch, and trust-store window enforcement.
   let digest_fn = |v: u16, k: &Blake3Hash, body: &String| {
@@ -636,7 +637,7 @@ fn trust_store_windows_revocation_merge_serde_and_signed_envelope() {
   {
     assert!(matches!(env_rt.verify_with_trust_store_for_role(1, &store, KeyRoles::WASM_PLUGIN, digest_fn, b"env", "test"), Err(IntegrityError::ClockUnavailable(_))));
   }
-  assert!(SignedEnvelope::<String>::from_postcard(&env_wire, 2, "test").is_err());
+  assert!(matches!(SignedEnvelope::<String>::from_postcard(&env_wire, 2, "test"), Err(IntegrityError::Serialization(ref msg)) if msg.contains("unsupported test version 1 (expected 2)")));
   assert!(matches!(SignedEnvelope::<String>::from_postcard_with_max_bytes(&env_wire, 16, 1, "test"), Err(IntegrityError::LimitExceeded { .. })));
 }
 
@@ -958,11 +959,11 @@ fn trust_store_iterators_merge_intersections_and_deserialization_errors() {
   // Truncated or corrupt 3rd tuple element in postcard must be rejected.
   let valid_windowed = encode_postcard(&(vec![kp2.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(Some(10u64), Some(20u64))], 0u64, vec![KeyRoles::OPERATIONAL.bits()])).unwrap();
   let truncated_windows = &valid_windowed[..valid_windowed.len() - 1];
-  assert!(TrustStore::from_postcard(truncated_windows).is_err());
+  assert!(matches!(TrustStore::from_postcard(truncated_windows), Err(IntegrityError::Serialization(_))));
 
   let mut corrupt_windows = encode_postcard(&(vec![kp2.public_key().clone()], Vec::<Blake3Hash>::new())).unwrap();
   corrupt_windows.extend_from_slice(&[1u8, 0xFF]); // invalid Option tag in windows sequence
-  assert!(TrustStore::from_postcard(&corrupt_windows).is_err());
+  assert!(matches!(TrustStore::from_postcard(&corrupt_windows), Err(IntegrityError::Serialization(_))));
 
   let mismatched_windows = encode_postcard(&(vec![kp2.public_key().clone()], Vec::<Blake3Hash>::new(), Vec::<(Option<u64>, Option<u64>)>::new(), 0u64, vec![KeyRoles::OPERATIONAL.bits()])).unwrap();
   assert!(matches!(TrustStore::from_postcard(&mismatched_windows), Err(IntegrityError::Serialization(_))));
@@ -972,9 +973,9 @@ fn trust_store_iterators_merge_intersections_and_deserialization_errors() {
   let json_rt: TrustStore = serde_json::from_str(&json_ok).unwrap();
   assert_eq!(json_rt.validity_window(&id2), Some((Some(50), Some(80))));
   assert_eq!(json_rt.version(), 0);
-  assert!(serde_json::from_str::<TrustStore>("[[], []]").is_err());
-  assert!(serde_json::from_str::<TrustStore>("[[], [], []]").is_err());
-  assert!(serde_json::from_str::<TrustStore>("[[], [], \"invalid\", 0]").is_err());
+  assert!(serde_json::from_str::<TrustStore>("[[], []]").unwrap_err().is_data());
+  assert!(serde_json::from_str::<TrustStore>("[[], [], []]").unwrap_err().is_data());
+  assert!(serde_json::from_str::<TrustStore>("[[], [], \"invalid\", 0]").unwrap_err().is_data());
 }
 
 #[cfg(feature = "pqc")]
@@ -1030,22 +1031,22 @@ fn trust_store_version_persists_across_reload_and_supports_legacy_wire_formats()
 
   // 3. Legacy 2/3/4-tuple wire formats are rejected; canonical 5-tuple and trailing-byte checks enforced.
   let v3_wire = encode_postcard(&(vec![root_kp.public_key().clone()], vec![revoked_id], vec![(Some(100u64), Some(2_000u64))])).unwrap();
-  assert!(TrustStore::from_postcard(&v3_wire).is_err());
+  assert!(matches!(TrustStore::from_postcard(&v3_wire), Err(IntegrityError::Serialization(_))));
 
   let v2_wire = encode_postcard(&(vec![root_kp.public_key().clone()], vec![revoked_id])).unwrap();
-  assert!(TrustStore::from_postcard(&v2_wire).is_err());
+  assert!(matches!(TrustStore::from_postcard(&v2_wire), Err(IntegrityError::Serialization(_))));
 
   let v4_wire = encode_postcard(&(vec![root_kp.public_key().clone()], vec![revoked_id], vec![(Some(100u64), Some(2_000u64))], 128u64)).unwrap();
-  assert!(TrustStore::from_postcard(&v4_wire).is_err());
+  assert!(matches!(TrustStore::from_postcard(&v4_wire), Err(IntegrityError::Serialization(_))));
 
   let mut trailing_v5 = store.to_postcard().unwrap();
   trailing_v5.push(0x00);
-  assert!(TrustStore::from_postcard(&trailing_v5).is_err());
+  assert!(matches!(TrustStore::from_postcard(&trailing_v5), Err(IntegrityError::Serialization(ref msg)) if msg.contains("trailing byte")));
 
   // 4. Truncated multi-byte version varint in canonical 5-tuple is rejected.
   let high_ver_wire = encode_postcard(&(vec![root_kp.public_key().clone()], vec![revoked_id], vec![(Some(100u64), Some(2_000u64))], 128u64, vec![KeyRoles::ROOT.bits()])).unwrap();
   assert_eq!(TrustStore::from_postcard(&high_ver_wire).unwrap().version(), 128);
-  assert!(TrustStore::from_postcard(&high_ver_wire[..high_ver_wire.len() - 1]).is_err());
+  assert!(matches!(TrustStore::from_postcard(&high_ver_wire[..high_ver_wire.len() - 1]), Err(IntegrityError::Serialization(_))));
 
   // 5. Bounded decoding limits (PayloadTooLarge, revocation cap) are never masked by fallback.
   let oversized_bytes = vec![0u8; DEFAULT_MAX_POSTCARD_BYTES + 1];
@@ -1335,7 +1336,7 @@ fn trust_store_key_roles_separation_of_duties_wire_digest_and_merge() {
   let legacy_3 = encode_postcard(&(vec![root_kp.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(Some(10u64), Some(20u64))])).unwrap();
   let legacy_4 = encode_postcard(&(vec![root_kp.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(Some(10u64), Some(20u64))], 7u64)).unwrap();
   for legacy in [legacy_2.as_slice(), legacy_3.as_slice(), legacy_4.as_slice()] {
-    assert!(TrustStore::from_postcard(legacy).is_err());
+    assert!(matches!(TrustStore::from_postcard(legacy), Err(IntegrityError::Serialization(_))));
   }
   let single_pk = encode_postcard(root_kp.public_key()).unwrap();
   for single in [single_pk.as_slice(), root_kp.public_key().as_bytes()] {
@@ -1837,9 +1838,9 @@ fn ml_kem_768_round_trip_domain_separated_session_key_and_tamper() {
   }
 
   // 5. Postcard / slice validation rejects invalid lengths.
-  assert!(MlKem768PublicKey::try_from_slice(&[0u8; 16]).is_err());
-  assert!(MlKem768SecretKey::try_from_slice(&[0u8; 16]).is_err());
-  assert!(MlKem768Ciphertext::try_from_slice(&[0u8; 16]).is_err());
+  assert_eq!(MlKem768PublicKey::try_from_slice(&[0u8; 16]), Err(IntegrityError::InvalidLength { kind: "ML-KEM-768 public key", expected: ML_KEM_768_PUBLIC_KEY_LEN, actual: 16 }));
+  assert_eq!(MlKem768SecretKey::try_from_slice(&[0u8; 16]).unwrap_err(), IntegrityError::InvalidLength { kind: "ML-KEM-768 secret key", expected: ML_KEM_768_SECRET_KEY_LEN, actual: 16 });
+  assert_eq!(MlKem768Ciphertext::try_from_slice(&[0u8; 16]), Err(IntegrityError::InvalidLength { kind: "ML-KEM-768 ciphertext", expected: ML_KEM_768_CIPHERTEXT_LEN, actual: 16 }));
   let pk_wire = encode_postcard(kp_a.public_key()).unwrap();
   assert_eq!(decode_postcard::<MlKem768PublicKey>(&pk_wire).unwrap(), *kp_a.public_key());
   let ct_wire = encode_postcard(&ct).unwrap();
@@ -2040,7 +2041,7 @@ fn trust_store_enforces_limits_in_both_serde_serialize_and_to_postcard() {
   store.revoke(Blake3Hash::from_bytes(extra));
   assert_eq!(store.revoked_len(), max_rev + 1);
   assert_eq!(store.to_postcard(), Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: max_rev, actual: max_rev + 1 }));
-  assert!(encode_postcard(&store).is_err());
+  assert_eq!(encode_postcard(&store), Err(PostcardError::SerdeSerCustom));
   let json_err = serde_json::to_string(&store).unwrap_err().to_string();
   assert!(json_err.contains("trust store revocations"), "unexpected serde_json error: {json_err}");
 }
@@ -2172,4 +2173,229 @@ fn ml_kem_768_error_paths_report_accurate_messages() {
 
   let sig_err = IntegrityError::SigningFailed("rng entropy unavailable".into());
   assert_eq!(sig_err.to_string(), "ML-DSA-65 signing failed: rng entropy unavailable");
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn pqc_zeroize_on_drop_guard_debug_redaction_and_post_zeroize_fail_closed() {
+  // 1. Compile-time ZeroizeOnDrop trait bound guard for all PQC secret key and session key types.
+  const fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+  assert_zeroize_on_drop::<MlDsa65SecretKey>();
+  assert_zeroize_on_drop::<MlKem768SecretKey>();
+  assert_zeroize_on_drop::<MlKem768SessionKey>();
+
+  // 2. ML-KEM-768 Debug redaction: secret key, session key, and keypair never leak secret material.
+  let kem_kp = MlKem768Keypair::from_seed(&[0x61; ML_KEM_768_SEED_LEN], &[0x62; ML_KEM_768_SEED_LEN]);
+  let kem_sk = kem_kp.secret_key();
+  let (ct, mut session) = kem_kp.public_key().encapsulate_from_seed(&[0x63; ML_KEM_768_SEED_LEN]);
+
+  let sk_hex = encode_hex_lower(&kem_sk.try_to_bytes().unwrap()[..32]);
+  let sess_hex = encode_hex_lower(session.as_bytes());
+  let sk_dbg = format!("{kem_sk:?}");
+  let sess_dbg = format!("{session:?}");
+  let kp_dbg = format!("{kem_kp:?}");
+
+  assert_eq!(sk_dbg, "MlKem768SecretKey { bytes: \"[REDACTED]\" }");
+  assert_eq!(sess_dbg, "MlKem768SessionKey { bytes: \"[REDACTED]\" }");
+  assert!(kp_dbg.contains("[REDACTED]"), "MlKem768Keypair Debug must redact secret key: {kp_dbg}");
+  assert!(!sk_dbg.contains(&sk_hex));
+  assert!(!kp_dbg.contains(&sk_hex));
+  assert!(!sess_dbg.contains(&sess_hex));
+
+  // 3. Post-zeroize fail-closed behavior for MlKem768SecretKey, MlKem768SessionKey, and MlDsa65SecretKey.
+  let mut kem_sk_z = kem_sk.clone();
+  zeroize::Zeroize::zeroize(&mut kem_sk_z);
+  assert!(matches!(kem_sk_z.try_to_bytes(), Err(IntegrityError::InvalidKey(ref msg)) if msg.contains("ML-KEM-768 secret key has been zeroized")));
+  assert!(matches!(kem_sk_z.decapsulate(&ct), Err(IntegrityError::InvalidKey(ref msg)) if msg.contains("ML-KEM-768 secret key has been zeroized")));
+  assert!(matches!(kem_sk_z.decapsulate_with_context(&ct, b"ctx"), Err(IntegrityError::InvalidKey(ref msg)) if msg.contains("ML-KEM-768 secret key has been zeroized")));
+  // Repeated zeroize() is idempotent and keeps Debug redacted.
+  zeroize::Zeroize::zeroize(&mut kem_sk_z);
+  assert_eq!(format!("{kem_sk_z:?}"), "MlKem768SecretKey { bytes: \"[REDACTED]\" }");
+  assert!(matches!(kem_sk_z.decapsulate(&ct), Err(IntegrityError::InvalidKey(_))));
+
+  assert_ne!(session.as_bytes(), &[0u8; ML_KEM_768_SESSION_KEY_LEN]);
+  zeroize::Zeroize::zeroize(&mut session);
+  assert_eq!(session.as_bytes(), &[0u8; ML_KEM_768_SESSION_KEY_LEN]);
+
+  let dsa_kp = MlDsa65Keypair::from_seed(&[0x64; 32]);
+  let mut dsa_sk_z = dsa_kp.secret_key().clone();
+  zeroize::Zeroize::zeroize(&mut dsa_sk_z);
+  assert!(matches!(dsa_sk_z.try_to_bytes(), Err(IntegrityError::InvalidKey(ref msg)) if msg.contains("ML-DSA-65 secret key has been zeroized")));
+  assert!(matches!(dsa_sk_z.sign_deterministic(b"msg", b"ctx"), Err(IntegrityError::InvalidKey(ref msg)) if msg.contains("ML-DSA-65 secret key has been zeroized")));
+  #[cfg(not(target_arch = "wasm32"))]
+  assert!(matches!(dsa_sk_z.sign(b"msg", b"ctx"), Err(IntegrityError::InvalidKey(ref msg)) if msg.contains("ML-DSA-65 secret key has been zeroized")));
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn ml_kem_768_malformed_fips203_keys_and_from_seed_sensitivity() {
+  // 1. Malformed FIPS 203 public keys: off-by-one lengths and out-of-range 12-bit NTT coefficients (>= 3329).
+  assert_eq!(
+    MlKem768PublicKey::try_from_slice(&[0u8; ML_KEM_768_PUBLIC_KEY_LEN - 1]),
+    Err(IntegrityError::InvalidLength { kind: "ML-KEM-768 public key", expected: ML_KEM_768_PUBLIC_KEY_LEN, actual: ML_KEM_768_PUBLIC_KEY_LEN - 1 })
+  );
+  assert_eq!(
+    MlKem768PublicKey::try_from_slice(&[0u8; ML_KEM_768_PUBLIC_KEY_LEN + 1]),
+    Err(IntegrityError::InvalidLength { kind: "ML-KEM-768 public key", expected: ML_KEM_768_PUBLIC_KEY_LEN, actual: ML_KEM_768_PUBLIC_KEY_LEN + 1 })
+  );
+  assert_eq!(decode_postcard::<MlKem768PublicKey>(&encode_postcard(&vec![0u8; ML_KEM_768_PUBLIC_KEY_LEN - 1]).unwrap()), Err(PostcardError::SerdeDeCustom));
+  assert_eq!(decode_postcard::<MlKem768Ciphertext>(&encode_postcard(&vec![0u8; ML_KEM_768_CIPHERTEXT_LEN + 1]).unwrap()), Err(PostcardError::SerdeDeCustom));
+
+  let kp = MlKem768Keypair::from_seed(&[0x71; ML_KEM_768_SEED_LEN], &[0x72; ML_KEM_768_SEED_LEN]);
+  let mut bad_coeff_pk = kp.public_key().to_bytes();
+  // First 12-bit NTT coefficient set to 0xFFF = 4095 >= q (3329).
+  bad_coeff_pk[0] = 0xFF;
+  bad_coeff_pk[1] |= 0x0F;
+  assert!(matches!(MlKem768PublicKey::try_from_slice(&bad_coeff_pk), Err(IntegrityError::InvalidKey(_))));
+  assert_eq!(decode_postcard::<MlKem768PublicKey>(&encode_postcard(&bad_coeff_pk.as_slice()).unwrap()), Err(PostcardError::SerdeDeCustom));
+
+  // 2. Malformed FIPS 203 secret keys: off-by-one lengths, corrupted embedded H(ek) hash, and corrupted embedded ek.
+  assert_eq!(
+    MlKem768SecretKey::try_from_slice(&[0u8; ML_KEM_768_SECRET_KEY_LEN - 1]).unwrap_err(),
+    IntegrityError::InvalidLength { kind: "ML-KEM-768 secret key", expected: ML_KEM_768_SECRET_KEY_LEN, actual: ML_KEM_768_SECRET_KEY_LEN - 1 }
+  );
+  assert_eq!(
+    MlKem768SecretKey::try_from_slice(&[0u8; ML_KEM_768_SECRET_KEY_LEN + 1]).unwrap_err(),
+    IntegrityError::InvalidLength { kind: "ML-KEM-768 secret key", expected: ML_KEM_768_SECRET_KEY_LEN, actual: ML_KEM_768_SECRET_KEY_LEN + 1 }
+  );
+  const DK_PKE_LEN: usize = 384 * 3;
+  let valid_sk = kp.secret_key().try_to_bytes().unwrap();
+
+  // Corrupted embedded H(ek) digest (immediately after dk_pke || ek).
+  let mut bad_hash_sk = *valid_sk;
+  bad_hash_sk[DK_PKE_LEN + ML_KEM_768_PUBLIC_KEY_LEN] ^= 0x01;
+  assert!(matches!(MlKem768SecretKey::try_from_slice(&bad_hash_sk), Err(IntegrityError::InvalidKey(_))));
+
+  // Corrupted embedded ek bytes (mismatching H(ek) / invalid NTT coefficient).
+  let mut bad_ek_sk = *valid_sk;
+  bad_ek_sk[DK_PKE_LEN] = 0xFF;
+  bad_ek_sk[DK_PKE_LEN + 1] |= 0x0F;
+  assert!(matches!(MlKem768SecretKey::try_from_slice(&bad_ek_sk), Err(IntegrityError::InvalidKey(_))));
+
+  // 3. from_seed single-bit sensitivity for ML-KEM-768 (d, z, and encapsulation seed) and ML-DSA-65.
+  let d = [0xA5u8; ML_KEM_768_SEED_LEN];
+  let z = [0x5Au8; ML_KEM_768_SEED_LEN];
+  let kem_base = MlKem768Keypair::from_seed(&d, &z);
+  let kem_base_sk = kem_base.secret_key().try_to_bytes().unwrap();
+
+  // Flipping a single bit in d changes both pk and sk.
+  for (byte_idx, mask) in [(0usize, 0x01u8), (ML_KEM_768_SEED_LEN - 1, 0x80u8)] {
+    let mut d_flip = d;
+    d_flip[byte_idx] ^= mask;
+    let kp_d = MlKem768Keypair::from_seed(&d_flip, &z);
+    assert_ne!(kp_d.public_key(), kem_base.public_key(), "single-bit flip in d[{byte_idx}] must change ML-KEM pk");
+    assert_ne!(kp_d.secret_key().try_to_bytes().unwrap().as_slice(), kem_base_sk.as_slice());
+  }
+
+  // Flipping a single bit in z preserves pk (K-PKE.KeyGen uses d only) but changes sk and implicit-rejection output.
+  let (ct_base, sess_base) = kem_base.public_key().encapsulate_from_seed(&[0x3Cu8; ML_KEM_768_SEED_LEN]);
+  let mut tampered_ct_bytes = *ct_base.as_bytes();
+  tampered_ct_bytes[0] ^= 0x01;
+  let tampered_ct = MlKem768Ciphertext::from_bytes(tampered_ct_bytes);
+  let rej_base = kem_base.decapsulate(&tampered_ct).unwrap();
+  for (byte_idx, mask) in [(0usize, 0x01u8), (ML_KEM_768_SEED_LEN - 1, 0x80u8)] {
+    let mut z_flip = z;
+    z_flip[byte_idx] ^= mask;
+    let kp_z = MlKem768Keypair::from_seed(&d, &z_flip);
+    assert_eq!(kp_z.public_key(), kem_base.public_key());
+    assert_ne!(kp_z.secret_key().try_to_bytes().unwrap().as_slice(), kem_base_sk.as_slice());
+    assert_ne!(kp_z.decapsulate(&tampered_ct).unwrap(), rej_base, "single-bit flip in z[{byte_idx}] must change implicit rejection key");
+  }
+
+  // Flipping a single bit in encapsulate_from_seed seed changes both ct and derived session key.
+  let mut enc_seed_flip = [0x3Cu8; ML_KEM_768_SEED_LEN];
+  enc_seed_flip[ML_KEM_768_SEED_LEN - 1] ^= 0x01;
+  let (ct_flip, sess_flip) = kem_base.public_key().encapsulate_from_seed(&enc_seed_flip);
+  assert_ne!(ct_flip, ct_base);
+  assert_ne!(sess_flip, sess_base);
+
+  // ML-DSA-65 from_seed single-bit sensitivity.
+  let dsa_seed = [0x4Du8; 32];
+  let dsa_base = MlDsa65Keypair::from_seed(&dsa_seed);
+  let dsa_base_sig = dsa_base.secret_key().sign_deterministic(b"seed-check", b"ctx").unwrap();
+  for (byte_idx, mask) in [(0usize, 0x01u8), (31usize, 0x80u8)] {
+    let mut seed_flip = dsa_seed;
+    seed_flip[byte_idx] ^= mask;
+    let kp_flip = MlDsa65Keypair::from_seed(&seed_flip);
+    assert_ne!(kp_flip.public_key(), dsa_base.public_key());
+    assert_ne!(kp_flip.public_key().key_id(), dsa_base.public_key().key_id());
+    assert_ne!(kp_flip.secret_key().try_to_bytes().unwrap().as_slice(), dsa_base.secret_key().try_to_bytes().unwrap().as_slice());
+    assert_ne!(kp_flip.secret_key().sign_deterministic(b"seed-check", b"ctx").unwrap(), dsa_base_sig);
+  }
+}
+
+#[cfg(all(feature = "ledger", feature = "pqc"))]
+#[test]
+fn trust_store_and_checkpoint_canonical_varint_overflow_and_10_byte_boundaries() {
+  const OVERFLOW_10B: [u8; 10] = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+  const OVERLONG_11B: [u8; 11] = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01];
+  const NON_CANONICAL_10B_ZERO: [u8; 10] = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00];
+  const U16_OVERFLOW_65536: [u8; 3] = [0x80, 0x80, 0x04];
+
+  let kp = MlDsa65Keypair::from_seed(&[99; 32]);
+  let mut ledger = IntegrityLedger::new();
+  ledger.append("v", blake3_hash(b"0")).unwrap();
+  let cp = ledger.sign_checkpoint_for_origin_deterministic(kp.secret_key(), "abc").unwrap();
+  let sig_len_canonical = encode_postcard(&(ML_DSA_65_SIGNATURE_LEN as u64)).unwrap();
+
+  let build_cp = |ver: &[u8], origin_len: &[u8], entry_count: &[u8], sig_len: &[u8]| {
+    let mut out = Vec::new();
+    out.extend_from_slice(ver);
+    out.extend_from_slice(cp.key_id.as_bytes());
+    out.extend_from_slice(origin_len);
+    out.extend_from_slice(b"abc");
+    out.extend_from_slice(entry_count);
+    out.extend_from_slice(cp.head_hash.as_bytes());
+    out.extend_from_slice(sig_len);
+    out.extend_from_slice(cp.signature.as_slice());
+    out
+  };
+
+  // LedgerCheckpoint: 10-byte overflow, 11-byte overlong, 10-byte non-canonical zero, and u16 version overflow.
+  for bad_varint in [&OVERFLOW_10B[..], &OVERLONG_11B[..], &NON_CANONICAL_10B_ZERO[..]] {
+    for bad_cp in [
+      build_cp(bad_varint, &[0x03], &[0x01], &sig_len_canonical),
+      build_cp(&[0x01], bad_varint, &[0x01], &sig_len_canonical),
+      build_cp(&[0x01], &[0x03], bad_varint, &sig_len_canonical),
+      build_cp(&[0x01], &[0x03], &[0x01], bad_varint),
+    ] {
+      assert!(matches!(LedgerCheckpoint::from_postcard(&bad_cp), Err(IntegrityError::Serialization(_))), "bad varint {bad_varint:02x?} in LedgerCheckpoint must fail with Serialization");
+    }
+  }
+  assert!(matches!(LedgerCheckpoint::from_postcard(&build_cp(&U16_OVERFLOW_65536, &[0x03], &[0x01], &sig_len_canonical)), Err(IntegrityError::Serialization(_))));
+
+  // TrustStore: non-canonical expires_at + 10-byte overflow / 11-byte overlong / 10-byte non-canonical zero in every field.
+  let pk_len_canonical = encode_postcard(&(ML_DSA_65_PUBLIC_KEY_LEN as u64)).unwrap();
+  let build_store = |k_len: &[u8], nb: &[u8], exp: &[u8], ver: &[u8], roles_len: &[u8]| {
+    let mut out = Vec::new();
+    out.extend_from_slice(k_len);
+    out.extend_from_slice(&pk_len_canonical);
+    out.extend_from_slice(kp.public_key().as_bytes());
+    out.push(0x00); // 0 revoked
+    out.push(0x01); // 1 window
+    out.push(0x01); // Some(nb)
+    out.extend_from_slice(nb);
+    out.push(0x01); // Some(exp)
+    out.extend_from_slice(exp);
+    out.extend_from_slice(ver);
+    out.extend_from_slice(roles_len);
+    out.push(KeyRoles::ROOT.bits());
+    out
+  };
+
+  assert!(matches!(
+    TrustStore::from_postcard(&build_store(&[0x01], &[0x01], &[0x82, 0x00], &[0x00], &[0x01])),
+    Err(IntegrityError::Serialization(ref msg)) if msg.contains("non-canonical varint")
+  ));
+  for bad_varint in [&OVERFLOW_10B[..], &OVERLONG_11B[..], &NON_CANONICAL_10B_ZERO[..]] {
+    for bad_store in [
+      build_store(bad_varint, &[0x01], &[0x02], &[0x00], &[0x01]),
+      build_store(&[0x01], bad_varint, &[0x02], &[0x00], &[0x01]),
+      build_store(&[0x01], &[0x01], bad_varint, &[0x00], &[0x01]),
+      build_store(&[0x01], &[0x01], &[0x02], bad_varint, &[0x01]),
+      build_store(&[0x01], &[0x01], &[0x02], &[0x00], bad_varint),
+    ] {
+      assert!(matches!(TrustStore::from_postcard(&bad_store), Err(IntegrityError::Serialization(_))), "bad varint {bad_varint:02x?} in TrustStore must fail with Serialization");
+    }
+  }
 }

@@ -121,8 +121,17 @@ fn level_parsing_env_precedence_and_hierarchical_resolution() {
   f.set_default_level(None);
   assert_eq!(f.default_level(), None);
 
-  for bad in ["", "   ", "=info", "app=", "app=nope", "app=254", "app=255"] {
-    assert!(LogLevelFilter::parse_strict(bad).is_err(), "expected error for {bad:?}");
+  for (bad, expected_substr) in [
+    ("", "empty log level filter"),
+    ("   ", "empty log level filter"),
+    ("=info", "empty target"),
+    ("app=", "invalid level"),
+    ("app=nope", "invalid level"),
+    ("app=254", "invalid level"),
+    ("app=255", "invalid level"),
+  ] {
+    let err = LogLevelFilter::parse_strict(bad).unwrap_err();
+    assert!(err.contains(expected_substr), "expected {expected_substr:?} for {bad:?}, got {err:?}");
   }
 
   // Env precedence: CORDIS_LOG_LEVEL > LOG_LEVEL > RUST_LOG.
@@ -281,7 +290,7 @@ fn rotation_policy_parse_and_display() {
     assert_eq!(p.to_string(), canon);
   }
   for bad in ["", "size:0", "size:0mb", "daily-or-size:0", "hourly-or-size:0", "minutely-or-size:0", "hourly-or-size:0kb", "minutely-or-size:0mb", "size:10tb", "weekly", "size:-1"] {
-    assert!(bad.parse::<RotationPolicy>().is_err(), "expected error for {bad:?}");
+    assert_eq!(bad.parse::<RotationPolicy>(), Err(format!("invalid log rotation policy \"{bad}\"")), "expected exact error for {bad:?}");
   }
 }
 
@@ -517,11 +526,16 @@ fn sink_formats_sanitization_and_buffer_shrinking() {
 fn file_exporter_formats_rotation_pruning_and_restart() {
   let dir = TempDir::new("file-rot");
   // Invalid configs rejected.
-  assert!(FileExporter::new(FileExporterConfig::new(dir.path().join("z.log")).with_rotation(RotationPolicy::Size(0))).is_err());
-  assert!(FileExporter::new(FileExporterConfig::new(dir.path().join("z.log")).with_rotation(RotationPolicy::DailyOrSize(0))).is_err());
-  assert!(FileExporter::new(FileExporterConfig::new(dir.path().join("z.log")).with_max_files(Some(0))).is_err());
-  assert!(FileExporter::new(FileExporterConfig::new("")).is_err());
-  assert!(FileExporter::new(FileExporterConfig::new(format!("{}/", dir.path().display()))).is_err());
+  for cfg in [
+    FileExporterConfig::new(dir.path().join("z.log")).with_rotation(RotationPolicy::Size(0)),
+    FileExporterConfig::new(dir.path().join("z.log")).with_rotation(RotationPolicy::DailyOrSize(0)),
+    FileExporterConfig::new(dir.path().join("z.log")).with_max_files(Some(0)),
+    FileExporterConfig::new(""),
+    FileExporterConfig::new(format!("{}/", dir.path().display())),
+  ] {
+    let err = FileExporter::new(cfg).err().expect("invalid FileExporterConfig must be rejected");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+  }
 
   // Size rotation + max_files pruning + concurrent multi-thread writes.
   let rot_path = dir.path().join("app.log");
@@ -643,11 +657,15 @@ fn file_exporter_rejects_symlinks_and_fifos_and_preserves_symlink_archives() {
   // 1. Leaf symlink and parent symlink rejected on open.
   let leaf_sym = dir.path().join("leaf.log");
   symlink(&victim, &leaf_sym).unwrap();
-  assert!(FileExporter::new(FileExporterConfig::new(&leaf_sym)).is_err());
+  let leaf_err = FileExporter::new(FileExporterConfig::new(&leaf_sym)).err().expect("leaf symlink must be rejected");
+  assert_eq!(leaf_err.kind(), std::io::ErrorKind::InvalidInput);
+  assert!(leaf_err.to_string().contains("must not be a symlink"), "unexpected leaf symlink error: {leaf_err}");
 
   let parent_sym = dir.path().join("symdir");
   symlink(outside.path(), &parent_sym).unwrap();
-  assert!(FileExporter::new(FileExporterConfig::new(parent_sym.join("child.log"))).is_err());
+  let parent_err = FileExporter::new(FileExporterConfig::new(parent_sym.join("child.log"))).err().expect("parent symlink must be rejected");
+  assert_eq!(parent_err.kind(), std::io::ErrorKind::InvalidInput);
+  assert!(parent_err.to_string().contains("must not be a symlink"), "unexpected parent symlink error: {parent_err}");
 
   // 2. Rotation rejects swapped symlink without touching victim, then recovers.
   let active = dir.path().join("active.log");
@@ -783,14 +801,25 @@ async fn drop_is_non_blocking_on_tokio_current_thread_runtime() {
   for i in 0..64u64 {
     fexp.export(&make_msg(i + 1, 1_700_000_000_000 + i, "rt", LoggerType::Info, &format!("async-drop-payload-{i:04}"))).unwrap();
   }
-  let started = std::time::Instant::now();
+  let sibling_ran = Arc::new(AtomicBool::new(false));
+  let flag = Arc::clone(&sibling_ran);
+  let sibling = tokio::spawn(async move {
+    tokio::task::yield_now().await;
+    flag.store(true, Ordering::Release);
+    42usize
+  });
   drop(fexp);
   drop(cexp);
-  assert!(started.elapsed() < Duration::from_secs(1), "Drop must return immediately without blocking runtime");
 
-  // Verify sibling async task still runs cleanly on the same current_thread runtime.
-  let done = tokio::spawn(async { 42usize }).await.unwrap();
+  // Verify sibling async task still runs cleanly on the same current_thread runtime and records flushed.
+  let done = sibling.await.unwrap();
   assert_eq!(done, 42);
+  assert!(sibling_ran.load(Ordering::Acquire));
+  let mut total_lines = std::fs::read_to_string(&path).unwrap().lines().count();
+  for name in list_rotated(dir.path(), "async.log.") {
+    total_lines += std::fs::read_to_string(dir.path().join(name)).unwrap().lines().count();
+  }
+  assert_eq!(total_lines, 64);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -804,11 +833,19 @@ async fn drop_is_non_blocking_on_tokio_multi_thread_runtime() {
   for i in 0..32usize {
     log.info(vec![format!("mt-msg-{i}").into()]);
   }
+  let barrier = Arc::new(Barrier::new(2));
+  let sibling_barrier = Arc::clone(&barrier);
+  let sibling = tokio::spawn(async move {
+    tokio::task::spawn_blocking(move || sibling_barrier.wait()).await.unwrap();
+    tokio::task::yield_now().await;
+    7usize
+  });
   drop(log);
   drop(fexp);
-  let started = std::time::Instant::now();
   drop(svc);
-  assert!(started.elapsed() < Duration::from_secs(1), "LoggerService drop must not block Tokio worker threads");
+  barrier.wait();
+  assert_eq!(sibling.await.unwrap(), 7);
+  assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 32);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -909,27 +946,44 @@ fn file_exporter_lossy_burst_reports_exact_dropped_count() {
   let cfg = ExporterConfig::new().with_queue_capacity(1).with_backpressure(BackpressureMode::Lossy);
   let exp = Arc::new(FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(cfg)).unwrap());
 
-  const THREADS: usize = 4;
-  const PER_THREAD: usize = 1_000;
-  let barrier = Arc::new(Barrier::new(THREADS));
-  let oks = Arc::new(AtomicU64::new(0));
+  // Warm up and park the worker before launching synchronized burst waves so OnceLock init does not serialize producers.
+  exp.export(&make_msg(0, 1_700_000_000_000, "burst", LoggerType::Info, "warmup")).unwrap();
+  exp.flush();
+
+  const THREADS: usize = 8;
+  const WAVES: usize = 32;
+  const PER_WAVE: usize = 64;
+  let wave_barrier = Arc::new(Barrier::new(THREADS));
+  let oks = Arc::new(AtomicU64::new(1));
   let errs = Arc::new(AtomicU64::new(0));
+  let attempted = Arc::new(AtomicU64::new(1));
   let payload = "X".repeat(256);
 
   let handles: Vec<_> = (0..THREADS)
     .map(|t| {
-      let (exp, b, oks, errs, payload) = (Arc::clone(&exp), Arc::clone(&barrier), Arc::clone(&oks), Arc::clone(&errs), payload.clone());
+      let (exp, b, oks, errs, attempted, payload) = (Arc::clone(&exp), Arc::clone(&wave_barrier), Arc::clone(&oks), Arc::clone(&errs), Arc::clone(&attempted), payload.clone());
       std::thread::spawn(move || {
-        b.wait();
-        for i in 0..PER_THREAD {
-          let msg = make_msg((t * PER_THREAD + i + 1) as u64, 1_700_000_000_000 + i as u64, "burst", LoggerType::Info, &payload);
-          match exp.export(&msg) {
-            Ok(()) => {
-              oks.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(e) => {
-              assert!(e.contains("queue full; record dropped"), "unexpected error: {e}");
-              errs.fetch_add(1, Ordering::Relaxed);
+        for wave in 0..WAVES {
+          let is_leader = b.wait().is_leader();
+          if errs.load(Ordering::Acquire) > 0 {
+            break;
+          }
+          if is_leader {
+            exp.flush();
+          }
+          b.wait();
+          for i in 0..PER_WAVE {
+            let sn = ((wave * THREADS + t) * PER_WAVE + i + 1) as u64;
+            let msg = make_msg(sn, 1_700_000_000_000 + sn, "burst", LoggerType::Info, &payload);
+            attempted.fetch_add(1, Ordering::Relaxed);
+            match exp.export(&msg) {
+              Ok(()) => {
+                oks.fetch_add(1, Ordering::Relaxed);
+              }
+              Err(e) => {
+                assert_eq!(e, "file exporter queue full; record dropped");
+                errs.fetch_add(1, Ordering::Release);
+              }
             }
           }
         }
@@ -942,15 +996,16 @@ fn file_exporter_lossy_burst_reports_exact_dropped_count() {
   exp.flush();
   exp.shutdown();
 
-  let total_ok = oks.load(Ordering::Relaxed);
-  let total_err = errs.load(Ordering::Relaxed);
-  assert!(total_err > 0, "expected burst load with queue_capacity=1 to trigger drops");
+  let total_ok = oks.load(Ordering::Acquire);
+  let total_err = errs.load(Ordering::Acquire);
+  let total_attempted = attempted.load(Ordering::Acquire);
+  assert!(total_err > 0, "expected barriered burst waves with queue_capacity=1 to trigger drops");
   assert_eq!(exp.dropped_count(), total_err);
   let dyn_exp: Arc<dyn Exporter> = exp.clone();
   assert_eq!(dyn_exp.dropped_count(), total_err);
   let written_lines = std::fs::read_to_string(&path).unwrap().lines().count() as u64;
   assert_eq!(written_lines, total_ok);
-  assert_eq!(written_lines + exp.dropped_count(), (THREADS * PER_THREAD) as u64);
+  assert_eq!(written_lines + exp.dropped_count(), total_attempted);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -959,24 +1014,36 @@ fn console_exporter_lossy_burst_reports_exact_dropped_count() {
   let cfg = ExporterConfig::new().with_queue_capacity(1).with_backpressure(BackpressureMode::Lossy);
   let exp = Arc::new(ConsoleExporter::with_config(cfg));
 
-  const THREADS: usize = 4;
-  const MAX_PER_THREAD: usize = 1_000;
-  let barrier = Arc::new(Barrier::new(THREADS));
+  // Warm up and park the dedicated console worker before launching synchronized burst waves.
+  exp.export(&make_msg(0, 1_700_000_000_000, "c", LoggerType::Info, "warmup")).unwrap();
+  exp.flush();
+
+  const THREADS: usize = 8;
+  const WAVES: usize = 32;
+  const PER_WAVE: usize = 64;
+  let wave_barrier = Arc::new(Barrier::new(THREADS));
   let errs = Arc::new(AtomicU64::new(0));
 
   let handles: Vec<_> = (0..THREADS)
     .map(|t| {
-      let (exp, b, errs) = (Arc::clone(&exp), Arc::clone(&barrier), Arc::clone(&errs));
+      let (exp, b, errs) = (Arc::clone(&exp), Arc::clone(&wave_barrier), Arc::clone(&errs));
       std::thread::spawn(move || {
-        b.wait();
-        for i in 0..MAX_PER_THREAD {
-          if errs.load(Ordering::Relaxed) >= 25 {
+        for wave in 0..WAVES {
+          let is_leader = b.wait().is_leader();
+          if errs.load(Ordering::Acquire) > 0 {
             break;
           }
-          let msg = make_msg((t * MAX_PER_THREAD + i + 1) as u64, 1_700_000_000_000 + i as u64, "c", LoggerType::Info, "b");
-          if let Err(e) = exp.export(&msg) {
-            assert!(e.contains("queue full; record dropped"), "unexpected error: {e}");
-            errs.fetch_add(1, Ordering::Relaxed);
+          if is_leader {
+            exp.flush();
+          }
+          b.wait();
+          for i in 0..PER_WAVE {
+            let sn = ((wave * THREADS + t) * PER_WAVE + i + 1) as u64;
+            let msg = make_msg(sn, 1_700_000_000_000 + sn, "c", LoggerType::Info, "b");
+            if let Err(e) = exp.export(&msg) {
+              assert_eq!(e, "console exporter queue full; record dropped");
+              errs.fetch_add(1, Ordering::Release);
+            }
           }
         }
       })
@@ -987,8 +1054,8 @@ fn console_exporter_lossy_burst_reports_exact_dropped_count() {
   }
   exp.flush();
 
-  let total_err = errs.load(Ordering::Relaxed);
-  assert!(total_err > 0, "expected console burst load with queue_capacity=1 to trigger drops");
+  let total_err = errs.load(Ordering::Acquire);
+  assert!(total_err > 0, "expected barriered console burst waves with queue_capacity=1 to trigger drops");
   assert_eq!(exp.dropped_count(), total_err);
   let dyn_exp: Arc<dyn Exporter> = exp.clone();
   assert_eq!(dyn_exp.dropped_count(), total_err);
@@ -1295,7 +1362,7 @@ fn file_exporter_pre_init_shutdown_prevents_writes_and_worker_spawn() {
       for h in handles {
         h.join().unwrap();
       }
-      assert!(race_exp.export(&make_msg(999, 1_700_000_000_999, "race", LoggerType::Info, "post-shutdown")).is_err());
+      assert_eq!(race_exp.export(&make_msg(999, 1_700_000_000_999, "race", LoggerType::Info, "post-shutdown")), Err("file exporter worker disconnected".to_owned()));
       #[cfg(target_os = "linux")]
       assert!(!has_file_worker(), "worker thread must have exited after shutdown in round {round}");
 
@@ -1810,8 +1877,10 @@ fn file_exporter_hourly_minutely_and_mixed_cadence_pruning() {
 
   let dir = TempDir::new("cadence-rot");
   // Zero byte limits rejected for HourlyOrSize and MinutelyOrSize.
-  assert!(FileExporter::new(FileExporterConfig::new(dir.path().join("z.log")).with_rotation(RotationPolicy::HourlyOrSize(0))).is_err());
-  assert!(FileExporter::new(FileExporterConfig::new(dir.path().join("z.log")).with_rotation(RotationPolicy::MinutelyOrSize(0))).is_err());
+  for policy in [RotationPolicy::HourlyOrSize(0), RotationPolicy::MinutelyOrSize(0)] {
+    let err = FileExporter::new(FileExporterConfig::new(dir.path().join("z.log")).with_rotation(policy)).err().expect("zero rotation byte limit must be rejected");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+  }
 
   // 1. Pure Hourly rotation + sequence jump past existing hourly archive.
   let h_dir = TempDir::new("file-hourly");
