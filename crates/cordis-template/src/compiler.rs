@@ -64,14 +64,15 @@ impl TemplateCompiler {
   }
   pub(crate) fn compile_with_props_and_hash(&self, source: &str, prop_schema: PropSchema, hash: Blake3Hash) -> Result<CompiledTemplate, TemplateError> {
     let (fm_src, _, body_offset) = split_frontmatter_with_offset(source)?;
-    let mut line_starts = vec![0usize];
+    let mut line_starts = Vec::with_capacity((source.len() / 32).clamp(8, 256));
+    line_starts.push(0usize);
     let src_bytes = source.as_bytes();
     let mut pos = 0usize;
     while let Some(rel) = find_byte(b'\n', &src_bytes[pos..]) {
       pos += rel + 1;
       line_starts.push(pos);
     }
-    let mut lower = LowerState::default();
+    let mut lower = LowerState { exprs: Vec::with_capacity((source.len() / 32).clamp(8, 128)), scopes: Vec::with_capacity(8), next_slot: 0 };
     let frontmatter = fm_src
       .filter(|(fm, _)| !fm.trim().is_empty())
       .map(|(fm, fm_off)| compile_frontmatter_into(fm, span_at(&line_starts, source.len(), fm_off), &self.limits, &mut lower.exprs, &mut lower.scopes, &mut lower.next_slot))
@@ -124,10 +125,9 @@ fn push_space(lit: &mut String, need_space: bool) {
   }
 }
 
-#[derive(Default)]
-struct LowerState {
+struct LowerState<'a> {
   exprs: Vec<ExprNode>,
-  scopes: Vec<(String, u32)>,
+  scopes: Vec<(&'a str, u32)>,
   next_slot: u32,
 }
 
@@ -141,12 +141,12 @@ struct Scanner<'a, 'b> {
   max_depth: usize,
   limits: &'a VmLimits,
   eof_no_gt: bool,
-  lower: &'b mut LowerState,
+  lower: &'b mut LowerState<'a>,
 }
 impl<'a, 'b> Scanner<'a, 'b> {
   fn compile_lower(&mut self, src: &str, sp: SourceSpan) -> Result<ExprId, TemplateError> {
     let scopes = &self.lower.scopes;
-    compile_expr_into(src, sp, self.limits, &mut self.lower.exprs, &|name| scopes.iter().rev().find_map(|(k, s)| (k == name).then_some(*s)))
+    compile_expr_into(src, sp, self.limits, &mut self.lower.exprs, &|name| scopes.iter().rev().find_map(|&(k, s)| (k == name).then_some(s)))
   }
   fn rest(&self) -> &'a str {
     &self.src[self.i..self.end]
@@ -554,6 +554,21 @@ impl<'a, 'b> Scanner<'a, 'b> {
     }
     Ok(false)
   }
+  fn try_single_attr_expr(&mut self, rs: usize, re: usize) -> Result<Option<(ExprId, SourceSpan)>, TemplateError> {
+    let bytes = self.src.as_bytes();
+    if re <= rs + 2 || bytes[rs] != b'{' || bytes[re - 1] != b'}' || bytes[rs + 1] == b'{' {
+      return Ok(None);
+    }
+    if find_closing_brace(&self.src[rs + 1..re]) != Some(re - rs - 2) {
+      return Ok(None);
+    }
+    let (t, lead) = trim_with_lead(&self.src[rs + 1..re - 1]);
+    if t.starts_with(['#', '@', ':', '/']) {
+      return Ok(None);
+    }
+    let esp = self.sp(rs + 1 + lead);
+    Ok(Some((self.compile_lower(t, esp)?, esp)))
+  }
   fn emit_html_attr(&mut self, ops: &mut Vec<IrOp>, lit: &mut String, ws_start: usize, need_space: bool, attr: &HtmlAttr<'_>) -> Result<bool, TemplateError> {
     let has_braces = attr.val.is_some_and(|(_, _, rs, re)| find_byte2(b'{', b'}', &self.src.as_bytes()[rs..re]).is_some());
     let src = self.src;
@@ -597,7 +612,15 @@ impl<'a, 'b> Scanner<'a, 'b> {
           push_raw(lit, self.i);
           return Ok(false);
         }
-        let (mut parts, q) = (self.scan_sub_range(rs, re, EscapeContext::AttrQuoted)?, quoted.unwrap_or('"'));
+        let q = quoted.unwrap_or('"');
+        if let Some((expr, span)) = self.try_single_attr_expr(rs, re)? {
+          Self::flush_lit(ops, lit);
+          let mut prefix = String::with_capacity(usize::from(need_space) + (val_start - ws_start));
+          push_raw(&mut prefix, val_start);
+          ops.push(IrOp::GuardedAttr { prefix, quote: q, parts: vec![IrOp::TextExpr { expr, span, context: EscapeContext::AttrQuoted }], span: self.sp(rs) });
+          return Ok(true);
+        }
+        let mut parts = self.scan_sub_range(rs, re, EscapeContext::AttrQuoted)?;
         if let Some(combined) = take_all_static(&mut parts) {
           if is_blocked_fragment_id(&combined) {
             return Ok(true);
@@ -628,16 +651,21 @@ impl<'a, 'b> Scanner<'a, 'b> {
           write_sanitized_attr_value(&decode_entities(&src[rs..re]), kind, lit);
         } else {
           let ctx = if kind == SanitizedAttrKind::Url { EscapeContext::UrlAttr } else { EscapeContext::SrcsetAttr };
-          let mut parts = self.scan_sub_range(rs, re, ctx)?;
-          if let Some(combined) = take_all_static(&mut parts) {
-            write_sanitized_attr_value(&combined, kind, lit);
-          } else {
+          if let Some((expr, span)) = self.try_single_attr_expr(rs, re)? {
             Self::flush_lit(ops, lit);
-            if let Some((expr, span)) = single_expr(&mut parts) {
-              ops.push(IrOp::TextExpr { expr, span, context: ctx });
+            ops.push(IrOp::TextExpr { expr, span, context: ctx });
+          } else {
+            let mut parts = self.scan_sub_range(rs, re, ctx)?;
+            if let Some(combined) = take_all_static(&mut parts) {
+              write_sanitized_attr_value(&combined, kind, lit);
             } else {
-              decode_static(&mut parts);
-              ops.push(IrOp::SanitizedAttr { kind, parts, span: self.sp(rs) });
+              Self::flush_lit(ops, lit);
+              if let Some((expr, span)) = single_expr(&mut parts) {
+                ops.push(IrOp::TextExpr { expr, span, context: ctx });
+              } else {
+                decode_static(&mut parts);
+                ops.push(IrOp::SanitizedAttr { kind, parts, span: self.sp(rs) });
+              }
             }
           }
         }
@@ -650,6 +678,14 @@ impl<'a, 'b> Scanner<'a, 'b> {
           return Ok(false);
         }
         let Some((val_start, quoted, rs, re)) = attr.val else { return Ok(false) };
+        if quoted.is_none()
+          && let Some((expr, span)) = self.try_single_attr_expr(rs, re)?
+        {
+          push_raw(lit, val_start);
+          Self::flush_lit(ops, lit);
+          ops.push(IrOp::TextExpr { expr, span, context: EscapeContext::AttrUnquoted });
+          return Ok(false);
+        }
         let mut parts = self.scan_sub_range(rs, re, EscapeContext::AttrQuoted)?;
         if quoted.is_none()
           && let Some((expr, span)) = single_expr(&mut parts)
@@ -689,11 +725,11 @@ impl<'a, 'b> Scanner<'a, 'b> {
     }
     Err(TemplateError::parse("unclosed `{#if}` block", self.sp(open)))
   }
-  fn scan_each(&mut self, header: &str, sp: SourceSpan, open: usize, mode: BlockMode) -> Result<IrOp, TemplateError> {
+  fn scan_each(&mut self, header: &'a str, sp: SourceSpan, open: usize, mode: BlockMode) -> Result<IrOp, TemplateError> {
     let (iter_src, binding) = split_each_header(header).ok_or_else(|| TemplateError::parse("expected `{#each iterable as item[, index]}`", sp))?;
-    let check_ident = |s: &str, role: &str| {
+    let check_ident = |s: &'a str, role: &str| {
       is_valid_loop_ident(s)
-        .then(|| s.to_owned())
+        .then_some(s)
         .ok_or_else(|| TemplateError::parse(if s.is_empty() { format!("missing loop {role} variable name") } else { format!("invalid loop {role} variable `{s}`") }, sp))
     };
     let (item, index) = match binding.split_once(',') {
