@@ -184,22 +184,107 @@ impl_depth_wrap!(
 );
 
 pub fn encode_hex_lower(bytes: &[u8]) -> String {
-  let mut out = vec![0u8; bytes.len().saturating_mul(2)];
-  for (&b, dst) in bytes.iter().zip(out.as_chunks_mut::<2>().0) {
-    *dst = HEX_PAIR_LUT[b as usize];
+  if bytes.len() <= 64 {
+    let mut buf = [0u8; 128];
+    for (&b, dst) in bytes.iter().zip(buf.as_chunks_mut::<2>().0) {
+      *dst = HEX_PAIR_LUT[b as usize];
+    }
+    return core::str::from_utf8(&buf[..bytes.len() * 2]).map(String::from).unwrap_or_default();
+  }
+  let mut out = Vec::with_capacity(bytes.len().saturating_mul(2));
+  for &b in bytes {
+    out.extend_from_slice(&HEX_PAIR_LUT[b as usize]);
   }
   String::from_utf8(out).unwrap_or_default()
 }
 
+#[cfg(any(feature = "ledger", feature = "pqc"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VarintErr {
+  Eof,
+  Overflow,
+  NonCanonical,
+}
+
+#[cfg(any(feature = "ledger", feature = "pqc"))]
+#[inline]
+pub(crate) fn varint_len_u64(v: u64) -> usize {
+  if v < 0x80 { 1 } else { (64 - v.leading_zeros() as usize).div_ceil(7) }
+}
+
+#[cfg(any(feature = "ledger", feature = "pqc"))]
+#[inline]
+pub(crate) fn write_varint_u64(out: &mut Vec<u8>, mut v: u64) {
+  if v < 0x80 {
+    out.push(v as u8);
+    return;
+  }
+  while v >= 0x80 {
+    out.push((v as u8) | 0x80);
+    v >>= 7;
+  }
+  out.push(v as u8);
+}
+
+#[cfg(any(feature = "ledger", feature = "pqc"))]
+#[inline]
+pub(crate) fn read_varint_u64(bytes: &[u8], require_canonical: bool) -> Result<(u64, &[u8]), VarintErr> {
+  let (&first, rest) = bytes.split_first().ok_or(VarintErr::Eof)?;
+  if first < 0x80 {
+    return Ok((first as u64, rest));
+  }
+  let mut val = (first & 0x7F) as u64;
+  let mut shift = 7u32;
+  for (i, &b) in rest.iter().enumerate() {
+    if i == 8 {
+      if b > 1 {
+        return Err(VarintErr::Overflow);
+      }
+      if require_canonical && b == 0 {
+        return Err(VarintErr::NonCanonical);
+      }
+      val |= (b as u64) << 63;
+      return Ok((val, &rest[9..]));
+    }
+    if b < 0x80 {
+      if require_canonical && b == 0 {
+        return Err(VarintErr::NonCanonical);
+      }
+      val |= (b as u64) << shift;
+      return Ok((val, &rest[i + 1..]));
+    }
+    val |= ((b & 0x7F) as u64) << shift;
+    shift += 7;
+  }
+  Err(VarintErr::Eof)
+}
+
+#[cfg(any(feature = "ledger", feature = "pqc"))]
+#[inline]
+pub(crate) fn read_exact_32(bytes: &[u8]) -> Option<([u8; 32], &[u8])> {
+  let (head, tail) = bytes.split_at_checked(32)?;
+  let mut arr = [0u8; 32];
+  arr.copy_from_slice(head);
+  Some((arr, tail))
+}
+
 fn decode_hex_into(bytes: &[u8], out: &mut [u8]) -> Result<(), String> {
-  for (i, &[hi_b, lo_b]) in bytes.as_chunks::<2>().0.iter().enumerate() {
+  let mut err = 0u8;
+  for (dst, &[hi_b, lo_b]) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
     let hi = HEX_LUT[hi_b as usize];
     let lo = HEX_LUT[lo_b as usize];
-    if (hi | lo) >= 0x80 {
-      let off = if hi == 0xFF { i * 2 } else { i * 2 + 1 };
-      return Err(alloc::format!("invalid hex byte at offset {off}"));
+    err |= hi | lo;
+    *dst = (hi << 4) | lo;
+  }
+  if err >= 0x80 {
+    for (i, &[hi_b, lo_b]) in bytes.as_chunks::<2>().0.iter().enumerate() {
+      if HEX_LUT[hi_b as usize] == 0xFF {
+        return Err(alloc::format!("invalid hex byte at offset {}", i * 2));
+      }
+      if HEX_LUT[lo_b as usize] == 0xFF {
+        return Err(alloc::format!("invalid hex byte at offset {}", i * 2 + 1));
+      }
     }
-    out[i] = (hi << 4) | lo;
   }
   Ok(())
 }

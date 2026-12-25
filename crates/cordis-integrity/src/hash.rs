@@ -16,7 +16,7 @@ pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 }
 
 #[allow(clippy::derived_hash_with_manual_eq)]
-#[derive(Clone, Copy, Eq, PartialOrd, Ord, Hash, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
 #[repr(transparent)]
 pub struct Blake3Hash([u8; BLAKE3_HASH_LEN]);
 
@@ -33,6 +33,7 @@ impl Blake3Hash {
   pub fn try_from_slice(s: &[u8]) -> Result<Self, IntegrityError> {
     to_arr(s, "BLAKE3 hash").map(Self)
   }
+  #[inline]
   pub fn to_hex(&self) -> String {
     crate::codec::encode_hex_lower(&self.0)
   }
@@ -44,6 +45,24 @@ impl PartialEq for Blake3Hash {
   #[inline]
   fn eq(&self, o: &Self) -> bool {
     constant_time_eq_32(&self.0, &o.0)
+  }
+}
+impl Ord for Blake3Hash {
+  #[inline]
+  fn cmp(&self, o: &Self) -> core::cmp::Ordering {
+    let a = self.0.as_chunks::<8>().0;
+    let b = o.0.as_chunks::<8>().0;
+    u64::from_be_bytes(a[0])
+      .cmp(&u64::from_be_bytes(b[0]))
+      .then_with(|| u64::from_be_bytes(a[1]).cmp(&u64::from_be_bytes(b[1])))
+      .then_with(|| u64::from_be_bytes(a[2]).cmp(&u64::from_be_bytes(b[2])))
+      .then_with(|| u64::from_be_bytes(a[3]).cmp(&u64::from_be_bytes(b[3])))
+  }
+}
+impl PartialOrd for Blake3Hash {
+  #[inline]
+  fn partial_cmp(&self, o: &Self) -> Option<core::cmp::Ordering> {
+    Some(self.cmp(o))
   }
 }
 impl fmt::Display for Blake3Hash {
@@ -133,7 +152,7 @@ impl postcard::ser_flavors::Flavor for Blake3HashFlavor<'_> {
   type Output = ();
   #[inline]
   fn try_push(&mut self, data: u8) -> postcard::Result<()> {
-    if self.len == self.buf.len() {
+    if self.len >= self.buf.len() {
       self.hasher.inner.update(&self.buf);
       self.len = 0;
     }
@@ -163,4 +182,72 @@ impl postcard::ser_flavors::Flavor for Blake3HashFlavor<'_> {
     self.flush();
     Ok(())
   }
+}
+
+#[cfg(feature = "ledger")]
+struct StackPostcardHashFlavor {
+  buf: [u8; 256],
+  len: usize,
+  hasher: Option<alloc::boxed::Box<blake3::Hasher>>,
+}
+
+#[cfg(feature = "ledger")]
+impl StackPostcardHashFlavor {
+  #[cold]
+  fn flush_to_hasher(&mut self) {
+    let h = self.hasher.get_or_insert_with(|| alloc::boxed::Box::new(blake3::Hasher::new()));
+    if self.len > 0 {
+      h.update(&self.buf[..self.len]);
+      self.len = 0;
+    }
+  }
+}
+
+#[cfg(feature = "ledger")]
+impl postcard::ser_flavors::Flavor for StackPostcardHashFlavor {
+  type Output = Blake3Hash;
+  #[inline]
+  fn try_push(&mut self, data: u8) -> postcard::Result<()> {
+    if self.len >= self.buf.len() {
+      self.flush_to_hasher();
+    }
+    self.buf[self.len] = data;
+    self.len += 1;
+    Ok(())
+  }
+  #[inline]
+  fn try_extend(&mut self, data: &[u8]) -> postcard::Result<()> {
+    let rem = self.buf.len() - self.len;
+    if data.len() <= rem {
+      self.buf[self.len..self.len + data.len()].copy_from_slice(data);
+      self.len += data.len();
+    } else {
+      self.flush_to_hasher();
+      if data.len() < self.buf.len() {
+        self.buf[..data.len()].copy_from_slice(data);
+        self.len = data.len();
+      } else if let Some(h) = self.hasher.as_mut() {
+        h.update(data);
+      }
+    }
+    Ok(())
+  }
+  #[inline]
+  fn finalize(self) -> postcard::Result<Self::Output> {
+    match self.hasher {
+      Some(mut h) => {
+        if self.len > 0 {
+          h.update(&self.buf[..self.len]);
+        }
+        Ok(Blake3Hash(*h.finalize().as_bytes()))
+      }
+      None => Ok(blake3_hash(&self.buf[..self.len])),
+    }
+  }
+}
+
+#[cfg(feature = "ledger")]
+#[inline]
+pub(crate) fn blake3_hash_postcard<T: serde::Serialize + ?Sized>(value: &T) -> Result<Blake3Hash, postcard::Error> {
+  postcard::serialize_with_flavor(value, StackPostcardHashFlavor { buf: [0u8; 256], len: 0, hasher: None })
 }

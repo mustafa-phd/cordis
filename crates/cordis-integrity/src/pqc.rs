@@ -90,72 +90,85 @@ macro_rules! impl_pqc_serde {
   };
 }
 
-const VERIFY_CACHE_SHARDS: usize = 16;
-const VERIFY_CACHE_SLOTS: usize = 32;
+const VERIFY_CACHE_SETS: usize = 128;
+const VERIFY_CACHE_WAYS: usize = 4;
 const VERIFY_CACHE_DOMAIN: &[u8] = b"cordis:integrity:mldsa65-verify-cache:v1\0";
 
-struct VerifyCacheShardInner {
-  entries: [Blake3Hash; VERIFY_CACHE_SLOTS],
-  occupied: u32,
-  cursor: usize,
+struct VerifyCacheSlot {
+  seq: AtomicU64,
+  words: [AtomicU64; 4],
 }
 
-impl VerifyCacheShardInner {
-  const fn new() -> Self {
-    Self { entries: [Blake3Hash::ZERO; VERIFY_CACHE_SLOTS], occupied: 0, cursor: 0 }
-  }
-  fn contains(&self, key: &Blake3Hash) -> bool {
-    let mut mask = self.occupied;
-    while mask != 0 {
-      let idx = mask.trailing_zeros() as usize;
-      mask &= mask - 1;
-      if self.entries[idx] == *key {
-        return true;
-      }
-    }
-    false
-  }
-  fn insert(&mut self, key: Blake3Hash) -> Option<usize> {
-    if self.contains(&key) {
-      return None;
-    }
-    let idx = self.cursor;
-    self.entries[idx] = key;
-    self.occupied |= 1u32 << idx;
-    self.cursor = (idx + 1) & (VERIFY_CACHE_SLOTS - 1);
-    Some(idx)
-  }
-}
-
-struct VerifyCacheShard {
-  tags: [AtomicU64; VERIFY_CACHE_SLOTS],
-  inner: Mutex<VerifyCacheShardInner>,
-}
-
-impl VerifyCacheShard {
+impl VerifyCacheSlot {
   fn new() -> Self {
-    Self { tags: std::array::from_fn(|_| AtomicU64::new(0)), inner: Mutex::new(VerifyCacheShardInner::new()) }
+    Self { seq: AtomicU64::new(0), words: std::array::from_fn(|_| AtomicU64::new(0)) }
   }
   #[inline]
-  fn may_contain(&self, tag: u64) -> bool {
-    self.tags.iter().any(|slot| slot.load(Ordering::Relaxed) == tag)
+  fn matches(&self, target: &[u64; 4]) -> bool {
+    let s1 = self.seq.load(Ordering::Acquire);
+    if s1 == 0 || (s1 & 1) != 0 {
+      return false;
+    }
+    let w0 = self.words[0].load(Ordering::Relaxed);
+    let w1 = self.words[1].load(Ordering::Relaxed);
+    let w2 = self.words[2].load(Ordering::Relaxed);
+    let w3 = self.words[3].load(Ordering::Relaxed);
+    core::sync::atomic::fence(Ordering::Acquire);
+    let s2 = self.seq.load(Ordering::Relaxed);
+    s1 == s2 && ((w0 ^ target[0]) | (w1 ^ target[1]) | (w2 ^ target[2]) | (w3 ^ target[3])) == 0
+  }
+  fn write(&self, target: &[u64; 4]) {
+    let s = self.seq.load(Ordering::Relaxed);
+    self.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+    core::sync::atomic::fence(Ordering::Release);
+    for (slot, &w) in self.words.iter().zip(target.iter()) {
+      slot.store(w, Ordering::Relaxed);
+    }
+    self.seq.store(s.wrapping_add(2), Ordering::Release);
   }
 }
 
-static VERIFY_CACHE: OnceLock<[VerifyCacheShard; VERIFY_CACHE_SHARDS]> = OnceLock::new();
+struct VerifyCacheSet {
+  slots: [VerifyCacheSlot; VERIFY_CACHE_WAYS],
+  write_lock: Mutex<usize>,
+}
+
+impl VerifyCacheSet {
+  fn new() -> Self {
+    Self { slots: std::array::from_fn(|_| VerifyCacheSlot::new()), write_lock: Mutex::new(0) }
+  }
+  #[inline]
+  fn contains(&self, target: &[u64; 4]) -> bool {
+    self.slots.iter().any(|slot| slot.matches(target))
+  }
+  fn insert(&self, target: &[u64; 4]) {
+    if let Ok(mut cursor) = self.write_lock.lock() {
+      if self.contains(target) {
+        return;
+      }
+      let idx = *cursor;
+      self.slots[idx].write(target);
+      *cursor = (idx + 1) & (VERIFY_CACHE_WAYS - 1);
+    }
+  }
+}
+
+static VERIFY_CACHE: OnceLock<[VerifyCacheSet; VERIFY_CACHE_SETS]> = OnceLock::new();
 
 #[inline]
-fn verify_cache_shards() -> &'static [VerifyCacheShard; VERIFY_CACHE_SHARDS] {
-  VERIFY_CACHE.get_or_init(|| std::array::from_fn(|_| VerifyCacheShard::new()))
+fn verify_cache_sets() -> &'static [VerifyCacheSet; VERIFY_CACHE_SETS] {
+  VERIFY_CACHE.get_or_init(|| std::array::from_fn(|_| VerifyCacheSet::new()))
 }
 
 #[inline]
 fn verify_input_key(key_id: &Blake3Hash, msg: &[u8], ctx: &[u8]) -> Blake3Hash {
   const D_LEN: usize = VERIFY_CACHE_DOMAIN.len();
+  const TINY_MAX: usize = 192;
   const FAST_MAX: usize = 384;
-  let total = D_LEN + 32 + 8 + ctx.len() + 8 + msg.len();
-  if total <= FAST_MAX {
-    let mut buf = [0u8; FAST_MAX];
+
+  #[inline]
+  fn hash_with_buf<const N: usize>(key_id: &Blake3Hash, msg: &[u8], ctx: &[u8], total: usize) -> Blake3Hash {
+    let mut buf = [0u8; N];
     buf[..D_LEN].copy_from_slice(VERIFY_CACHE_DOMAIN);
     let mut off = D_LEN;
     buf[off..off + 32].copy_from_slice(key_id.as_bytes());
@@ -167,7 +180,15 @@ fn verify_input_key(key_id: &Blake3Hash, msg: &[u8], ctx: &[u8]) -> Blake3Hash {
     buf[off..off + 8].copy_from_slice(&(msg.len() as u64).to_le_bytes());
     off += 8;
     buf[off..off + msg.len()].copy_from_slice(msg);
-    return blake3_hash(&buf[..total]);
+    blake3_hash(&buf[..total])
+  }
+
+  let total = D_LEN + 32 + 8 + ctx.len() + 8 + msg.len();
+  if total <= TINY_MAX {
+    return hash_with_buf::<TINY_MAX>(key_id, msg, ctx, total);
+  }
+  if total <= FAST_MAX {
+    return hash_with_buf::<FAST_MAX>(key_id, msg, ctx, total);
   }
   let mut h = Blake3Hasher::new();
   h.update(VERIFY_CACHE_DOMAIN).update(key_id.as_bytes()).update_len_prefixed(ctx).update_len_prefixed(msg);
@@ -175,36 +196,36 @@ fn verify_input_key(key_id: &Blake3Hash, msg: &[u8], ctx: &[u8]) -> Blake3Hash {
 }
 
 #[inline]
-fn verify_cache_key(key_id: &Blake3Hash, msg: &[u8], sig: &[u8; ML_DSA_65_SIGNATURE_LEN], ctx: &[u8]) -> Blake3Hash {
+fn verify_cache_key(input_key: &Blake3Hash, sig: &[u8; ML_DSA_65_SIGNATURE_LEN]) -> Blake3Hash {
   let mut h = Blake3Hasher::new();
-  h.update(sig).update(VERIFY_CACHE_DOMAIN).update(key_id.as_bytes()).update_len_prefixed(ctx).update_len_prefixed(msg);
+  h.update(sig).update(input_key.as_bytes());
   h.finalize()
 }
 
 #[inline]
-fn cache_key_tag(key: &Blake3Hash) -> u64 {
+fn hash_to_u64x4(key: &Blake3Hash) -> [u64; 4] {
   let b = key.as_bytes();
-  u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) | 1
+  [
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+    u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
+    u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
+    u64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]),
+  ]
 }
 
-pub struct MlDsa65Signature {
-  bytes: Box<[u8; ML_DSA_65_SIGNATURE_LEN]>,
+struct MlDsa65SignatureInner {
+  bytes: [u8; ML_DSA_65_SIGNATURE_LEN],
   verified_input: OnceLock<Blake3Hash>,
 }
 
-impl Clone for MlDsa65Signature {
-  fn clone(&self) -> Self {
-    let verified_input = OnceLock::new();
-    if let Some(&v) = self.verified_input.get() {
-      let _ = verified_input.set(v);
-    }
-    Self { bytes: self.bytes.clone(), verified_input }
-  }
+#[derive(Clone)]
+pub struct MlDsa65Signature {
+  inner: Arc<MlDsa65SignatureInner>,
 }
 
 impl PartialEq for MlDsa65Signature {
   fn eq(&self, other: &Self) -> bool {
-    self.bytes == other.bytes
+    Arc::ptr_eq(&self.inner, &other.inner) || self.inner.bytes == other.inner.bytes
   }
 }
 
@@ -212,16 +233,16 @@ impl Eq for MlDsa65Signature {}
 
 impl MlDsa65Signature {
   pub fn from_bytes(b: [u8; ML_DSA_65_SIGNATURE_LEN]) -> Self {
-    Self { bytes: Box::new(b), verified_input: OnceLock::new() }
+    Self { inner: Arc::new(MlDsa65SignatureInner { bytes: b, verified_input: OnceLock::new() }) }
   }
   pub fn try_from_slice(s: &[u8]) -> Result<Self, IntegrityError> {
     to_arr(s, "ML-DSA-65 signature").map(Self::from_bytes)
   }
   pub fn as_bytes(&self) -> &[u8; ML_DSA_65_SIGNATURE_LEN] {
-    &self.bytes
+    &self.inner.bytes
   }
   pub fn as_slice(&self) -> &[u8] {
-    self.bytes.as_slice()
+    self.inner.bytes.as_slice()
   }
 }
 impl fmt::Debug for MlDsa65Signature {
@@ -269,28 +290,23 @@ impl MlDsa65PublicKey {
     if ctx.len() > ML_DSA_65_MAX_CONTEXT_LEN {
       return false;
     }
-    if let Some(verified) = sig.verified_input.get()
-      && *verified == verify_input_key(&self.inner.key_id, msg, ctx)
+    let input_key = verify_input_key(&self.inner.key_id, msg, ctx);
+    if let Some(verified) = sig.inner.verified_input.get()
+      && *verified == input_key
     {
       return true;
     }
-    let cache_key = verify_cache_key(&self.inner.key_id, msg, sig.as_bytes(), ctx);
-    let tag = cache_key_tag(&cache_key);
-    let shard_idx = (cache_key.as_bytes()[0] as usize) & (VERIFY_CACHE_SHARDS - 1);
-    let shard = &verify_cache_shards()[shard_idx];
-    if shard.may_contain(tag)
-      && let Ok(guard) = shard.inner.lock()
-      && guard.contains(&cache_key)
-    {
-      let _ = sig.verified_input.set(verify_input_key(&self.inner.key_id, msg, ctx));
+    let cache_key = verify_cache_key(&input_key, sig.as_bytes());
+    let words = hash_to_u64x4(&cache_key);
+    let set = &verify_cache_sets()[(words[0] as usize) & (VERIFY_CACHE_SETS - 1)];
+    if set.contains(&words) {
+      let _ = sig.inner.verified_input.set(input_key);
       return true;
     }
     let valid = self.inner.key.verify(msg, sig.as_bytes(), ctx);
-    if valid
-      && let Ok(mut guard) = shard.inner.lock()
-      && let Some(idx) = guard.insert(cache_key)
-    {
-      shard.tags[idx].store(tag, Ordering::Release);
+    if valid {
+      let _ = sig.inner.verified_input.set(input_key);
+      set.insert(&words);
     }
     valid
   }
