@@ -72,12 +72,6 @@ impl RedirectAction {
 
 pub type RedirectHook = Arc<dyn Fn(RedirectHop) -> Pin<Box<dyn Future<Output = Result<RedirectAction, HttpError>> + Send>> + Send + Sync>;
 
-macro_rules! option_setters {
-  ($($f:ident: $t:ty),* $(,)?) => {
-    $(pub fn $f(mut self, v: $t) -> Self { self.$f = Some(v); self })*
-  };
-}
-
 macro_rules! header_patch_builders {
   ($($path:tt)+) => {
     pub fn header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self { self.$($path)+.push_set(k, v); self }
@@ -122,18 +116,14 @@ impl fmt::Debug for HttpConfig {
     f.debug_struct("HttpConfig").field("base_url", &self.base_url).field("timeout", &self.timeout).field("tls", &self.tls).field("proxy", &self.proxy).finish()
   }
 }
-macro_rules! fwd_methods {
-  ($($sig:item)*) => { $($sig)* };
-}
-
 impl HttpConfig {
-  option_setters!(
+  crate::option_setters!(
     timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, redirect: RedirectMode,
     max_redirects: usize, max_body_bytes: usize, auto_decompress: bool, max_decompression_ratio: usize,
     keep_alive: bool, retry: RetryConfig, tls: HttpTlsConfig, proxy: ProxyConfig, block_private_ips: bool, allow_loopback: bool,
   );
   header_patch_builders!(headers);
-  fwd_methods! {
+  crate::fwd_methods! {
     pub fn new() -> Self { Self::default() }
     pub fn base_url(mut self, v: impl Into<String>) -> Self { self.base_url = Some(v.into()); self }
     pub fn with_tls(self, tls: HttpTlsConfig) -> Self { self.tls(tls) }
@@ -196,34 +186,9 @@ impl HttpConfig {
     }
   }
   pub fn merge(&self, ov: &Self) -> Self {
-    macro_rules! pick { ($($f:ident),*) => { ($(ov.$f.or(self.$f)),*) }; }
-    let mut headers = self.headers.clone();
-    headers.extend_from(&ov.headers);
-    let (timeout, connect_timeout, headers_timeout, body_timeout, redirect, max_redirects, max_body_bytes, auto_decompress, max_decompression_ratio, keep_alive, block_private_ips, allow_loopback) =
-      pick!(timeout, connect_timeout, headers_timeout, body_timeout, redirect, max_redirects, max_body_bytes, auto_decompress, max_decompression_ratio, keep_alive, block_private_ips, allow_loopback);
-    let retry = match (self.retry.as_ref(), ov.retry.as_ref()) {
-      (Some(b), Some(o)) => Some(b.merge(o)),
-      (a, b) => b.or(a).cloned(),
-    };
-    Self {
-      base_url: ov.base_url.as_ref().or(self.base_url.as_ref()).cloned(),
-      headers,
-      timeout,
-      connect_timeout,
-      headers_timeout,
-      body_timeout,
-      redirect,
-      max_redirects,
-      max_body_bytes,
-      auto_decompress,
-      max_decompression_ratio,
-      keep_alive,
-      retry,
-      tls: ov.tls.as_ref().or(self.tls.as_ref()).cloned(),
-      proxy: ov.proxy.as_ref().or(self.proxy.as_ref()).cloned(),
-      block_private_ips,
-      allow_loopback,
-    }
+    let mut out = self.clone();
+    out.merge_in_place(ov);
+    out
   }
 }
 
@@ -254,7 +219,7 @@ impl RequestConfig {
     dual: [redirect: RedirectMode, block_private_ips: bool, allow_loopback: bool]
   );
   header_patch_builders!(config.headers);
-  fwd_methods! {
+  crate::fwd_methods! {
     pub fn new() -> Self { Self::default() }
     pub fn base_url(mut self, v: impl Into<String>) -> Self { self.config.base_url = Some(v.into()); self }
     pub fn method(mut self, m: impl Into<String>) -> Self { self.method = Some(m.into()); self }

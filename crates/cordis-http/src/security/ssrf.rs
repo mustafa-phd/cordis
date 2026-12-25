@@ -149,8 +149,10 @@ crate::fwd_methods! {
   #[inline]
   pub(crate) fn normalize_hostname_cow(host: &str) -> Cow<'_, str> {
     let b = host.as_bytes();
-    let trimmed = if b.first().is_some_and(|&c| c.is_ascii_whitespace() || c == b'[' || c == b']') || b.last().is_some_and(|&c| c.is_ascii_whitespace() || c == b'[' || c == b']' || c == b'.') {
-      host.trim().trim_end_matches('.').trim_matches(|c| c == '[' || c == ']').trim_end_matches('.')
+    let trimmed = if b.first().is_some_and(|&c| !c.is_ascii() || c.is_ascii_whitespace() || c == b'[' || c == b']')
+      || b.last().is_some_and(|&c| !c.is_ascii() || c.is_ascii_whitespace() || c == b'[' || c == b']' || c == b'.')
+    {
+      host.trim().trim_end_matches('.').trim().trim_matches(|c| c == '[' || c == ']').trim().trim_end_matches('.')
     } else {
       host
     };

@@ -2852,3 +2852,74 @@ http_test!(https_proxy_reuses_prebuilt_http11_tls_config_across_repeated_connect
   }
   ctx.fiber().dispose().await.unwrap();
 });
+
+#[test]
+fn ssrf_hostname_normalization_trims_unicode_whitespace_and_blocks_loopback() {
+  use cordis_http::{HostPatternSet, is_blocked_hostname, normalize_hostname};
+
+  for (raw, expected) in [
+    ("\u{00a0}localhost\u{00a0}", "localhost"),
+    ("\u{2000}127.0.0.1\u{3000}", "127.0.0.1"),
+    ("\u{00a0}[::1]\u{00a0}.", "::1"),
+    ("\u{2003}Metadata.Google.Internal.\u{00a0}", "metadata.google.internal"),
+    ("\u{3000}sub.localhost.\u{2009}", "sub.localhost"),
+  ] {
+    assert_eq!(normalize_hostname(raw), expected, "normalize_hostname({raw:?})");
+    assert!(is_blocked_hostname(raw), "is_blocked_hostname({raw:?}) must block");
+  }
+
+  // Malformed ACL wildcards and embedded Unicode whitespace are rejected.
+  let acl = HostPatternSet::from_acl_patterns(&["*.valid.example".into(), "*.*.bad.example".into(), "foo*bar.example".into(), "bad\u{00a0}host.example".into(), "exact.example".into()]);
+  assert!(acl.matches_host("api.valid.example"));
+  assert!(acl.matches_host("exact.example"));
+  assert!(!acl.matches_host("a.b.bad.example"));
+  assert!(!acl.matches_host("foo*bar.example"));
+  assert!(!acl.matches_host("fooxbar.example"));
+  assert!(!acl.matches_host("bad\u{00a0}host.example"));
+}
+
+http_test!(ssrf_dns_cache_uses_seeded_hashing_and_deduplicates_in_flight_lookups, {
+  let hosts: Vec<String> = (0..64).map(|i| format!("host-{i}.seeded-test.example")).collect();
+  let c1 = SsrfDnsCache::new();
+  let c2 = SsrfDnsCache::new();
+  let c1_clone = c1.clone();
+  let s1: Vec<usize> = hosts.iter().map(|h| c1.shard_index_for(h)).collect();
+  let s1_clone: Vec<usize> = hosts.iter().map(|h| c1_clone.shard_index_for(h)).collect();
+  let s2: Vec<usize> = hosts.iter().map(|h| c2.shard_index_for(h)).collect();
+  assert_eq!(s1, s1_clone, "cloned SsrfDnsCache must preserve identical shard mapping");
+  assert_ne!(s1, s2, "distinct SsrfDnsCache instances must use process-random seeded shard hashing");
+
+  let lookups = Arc::new(AtomicUsize::new(0));
+  let lookups_r = Arc::clone(&lookups);
+  let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+  let started_tx = Arc::new(std::sync::Mutex::new(Some(started_tx)));
+  let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+  let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+  let cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig { capacity: 128, ttl: Duration::from_secs(60) }, move |_host, _port| {
+    lookups_r.fetch_add(1, Ordering::SeqCst);
+    if let Some(tx) = started_tx.lock().unwrap().take() {
+      let _ = tx.send(());
+    }
+    let _ = release_rx.lock().unwrap().recv();
+    Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))])
+  });
+
+  // Launch concurrent lookups for the same hostname; only one resolver call must run.
+  let cache_clone = cache.clone();
+  let f1 = cache.resolve_and_validate("dedup.seeded.example", 443, false);
+  let f2 = cache.resolve_and_validate("dedup.seeded.example", 443, false);
+  let f3 = cache_clone.resolve_and_validate("dedup.seeded.example", 443, false);
+  let releaser = async move {
+    let _ = started_rx.await;
+    let _ = release_tx.send(());
+  };
+  let (r1, r2, r3, ()) = tokio::join!(f1, f2, f3, releaser);
+  assert_eq!(r1.unwrap(), vec![SocketAddr::from(([93, 184, 216, 34], 443))]);
+  assert_eq!(r2.unwrap(), vec![SocketAddr::from(([93, 184, 216, 34], 443))]);
+  assert_eq!(r3.unwrap(), vec![SocketAddr::from(([93, 184, 216, 34], 443))]);
+  assert_eq!(lookups.load(Ordering::SeqCst), 1, "in-flight deduplication must coalesce concurrent lookups");
+  // Cached O(1) hit via cloned cache does not invoke resolver again.
+  let r4 = cache.clone().resolve_and_validate("dedup.seeded.example", 443, false).await.unwrap();
+  assert_eq!(r4, vec![SocketAddr::from(([93, 184, 216, 34], 443))]);
+  assert_eq!(lookups.load(Ordering::SeqCst), 1, "cached lookup must not re-invoke resolver");
+});

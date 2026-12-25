@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,7 +10,6 @@ use cordis_core::LruCache;
 use tokio::sync::{Semaphore, watch};
 
 use super::ssrf::{SsrfError, is_blocked_hostname_norm, is_blocked_ip, normalize_hostname_cow};
-use crate::fxhash::{FxBuildHasher, FxHashMap};
 
 pub const DEFAULT_DNS_CACHE_CAPACITY: usize = 512;
 pub const DEFAULT_DNS_CACHE_TTL_MS: u64 = 30_000;
@@ -33,7 +34,7 @@ type DnsClockFn = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 struct DnsState {
   cache: LruCache<Arc<str>, (Arc<[IpAddr]>, Instant)>,
-  in_flight: FxHashMap<Arc<str>, watch::Receiver<Option<DnsResult>>>,
+  in_flight: HashMap<Arc<str>, watch::Receiver<Option<DnsResult>>>,
 }
 
 struct CleanupGuard(Arc<[Mutex<DnsState>; DNS_SHARDS]>, usize, Arc<str>, bool);
@@ -50,7 +51,7 @@ impl Drop for CleanupGuard {
 #[derive(Clone)]
 pub struct SsrfDnsCache {
   shards: Arc<[Mutex<DnsState>; DNS_SHARDS]>,
-  hasher: FxBuildHasher,
+  hasher: RandomState,
   generation: Arc<AtomicU64>,
   ttl: Duration,
   lookup_timeout: Duration,
@@ -68,11 +69,11 @@ impl SsrfDnsCache {
     let cap = cfg.capacity.max(1);
     let shards = Arc::new(std::array::from_fn(|i| {
       let shard_cap = (cap / DNS_SHARDS + usize::from(i < cap % DNS_SHARDS)).max(1);
-      Mutex::new(DnsState { cache: LruCache::with_capacity(shard_cap), in_flight: FxHashMap::default() })
+      Mutex::new(DnsState { cache: LruCache::with_capacity(shard_cap), in_flight: HashMap::new() })
     }));
     Self {
       shards,
-      hasher: FxBuildHasher,
+      hasher: RandomState::new(),
       generation: Arc::new(AtomicU64::new(0)),
       ttl: cfg.ttl,
       lookup_timeout: Duration::from_millis(DEFAULT_DNS_LOOKUP_TIMEOUT_MS),
@@ -85,6 +86,8 @@ impl SsrfDnsCache {
     pub fn with_lookup_timeout(mut self, timeout: Duration) -> Self => { self.lookup_timeout = timeout.max(Duration::from_millis(1)); self };
     pub fn with_max_concurrent_lookups(mut self, max: usize) -> Self => { self.semaphore = Arc::new(Semaphore::new(max.max(1))); self };
     fn shard_idx(&self, host: &str) -> usize => (self.hasher.hash_one(host) as usize) & (DNS_SHARDS - 1);
+    #[doc(hidden)]
+    pub fn shard_index_for(&self, host: &str) -> usize => self.shard_idx(host);
     pub fn new() -> Self => Self::with_config(DnsCacheConfig::default());
     pub fn with_config(cfg: DnsCacheConfig) -> Self => Self::build(cfg, None);
     pub fn ttl(&self) -> Duration => self.ttl;
@@ -154,7 +157,8 @@ impl SsrfDnsCache {
         (Arc::clone(&self.shards), self.resolver.as_ref().map(Arc::clone), self.clock.as_ref().map(Arc::clone), self.ttl, Arc::clone(&self.semaphore), self.lookup_timeout);
       drop(tokio::spawn(async move {
         let mut guard = CleanupGuard(Arc::clone(&shards), sidx, Arc::clone(&key), true);
-        let permit = match tokio::time::timeout(lookup_to, sem.acquire_owned()).await {
+        let deadline = tokio::time::Instant::now() + lookup_to;
+        let permit = match tokio::time::timeout_at(deadline, sem.acquire_owned()).await {
           Ok(Ok(p)) => p,
           r => {
             drop(guard);
@@ -171,7 +175,7 @@ impl SsrfDnsCache {
           };
           raw.and_then(|ips| if ips.is_empty() { Err("no addresses returned".into()) } else { Ok(Arc::<[IpAddr]>::from(ips)) })
         });
-        let result: DnsResult = match tokio::time::timeout(lookup_to, blocking).await {
+        let result: DnsResult = match tokio::time::timeout_at(deadline, blocking).await {
           Ok(Ok(res)) => res,
           Ok(Err(e)) => Err(format!("DNS lookup task failed: {e}")),
           Err(_) => Err("DNS lookup timed out".into()),

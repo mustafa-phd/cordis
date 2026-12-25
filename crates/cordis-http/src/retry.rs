@@ -7,12 +7,6 @@ use serde::{Deserialize, Serialize};
 use crate::error::ConfigValidationError;
 use crate::settings::duration_to_ms;
 
-macro_rules! option_setters {
-  ($($f:ident: $t:ty),* $(,)?) => {
-    $(pub fn $f(mut self, v: $t) -> Self { self.$f = Some(v); self })*
-  };
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RetryConfig {
   pub max_retries: Option<u32>,
@@ -24,7 +18,7 @@ pub struct RetryConfig {
   pub status_codes: Option<Vec<u16>>,
 }
 impl RetryConfig {
-  option_setters!(max_retries: u32, delay: u64, max_delay: u64, backoff_factor: f64, jitter: bool);
+  crate::option_setters!(max_retries: u32, delay: u64, max_delay: u64, backoff_factor: f64, jitter: bool);
   crate::fwd_methods! {
     pub fn new() -> Self { Self::default() }
     pub fn delay_duration(self, d: Duration) -> Self { self.delay(duration_to_ms(d)) }

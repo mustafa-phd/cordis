@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::error::HttpError;
-use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::security::{normalize_hostname, normalize_hostname_cow, normalize_ip};
 use crate::url::{decode_percent_strict, sanitize_parsed_url, sanitize_url};
 
@@ -155,10 +154,10 @@ impl PortMatcher {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CidrBucket<T: Copy + Eq + std::hash::Hash> {
   Small(Vec<T>),
-  Large(FxHashSet<T>),
+  Large(HashSet<T>),
 }
 impl<T: Copy + Eq + std::hash::Hash> CidrBucket<T> {
-  fn from_set(set: FxHashSet<T>) -> Self {
+  fn from_set(set: HashSet<T>) -> Self {
     if set.len() <= 8 { Self::Small(set.into_iter().collect()) } else { Self::Large(set) }
   }
   #[inline]
@@ -173,9 +172,9 @@ impl<T: Copy + Eq + std::hash::Hash> CidrBucket<T> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostPatternSet {
   wildcard: bool,
-  ips: FxHashMap<IpAddr, PortMatcher>,
-  exact: FxHashMap<String, PortMatcher>,
-  suffixes: FxHashMap<String, PortMatcher>,
+  ips: HashMap<IpAddr, PortMatcher>,
+  exact: HashMap<String, PortMatcher>,
+  suffixes: HashMap<String, PortMatcher>,
   any_v4: bool,
   any_v6: bool,
   v4_cidrs: Vec<(u32, CidrBucket<u32>)>,
@@ -186,7 +185,7 @@ enum ParsedHost<'a> {
   Domain(Cow<'a, str>, Option<u16>),
 }
 impl HostPatternSet {
-  fn insert_port<K: Eq + std::hash::Hash>(map: &mut FxHashMap<K, PortMatcher>, key: K, port: Option<u16>) {
+  fn insert_port<K: Eq + std::hash::Hash>(map: &mut HashMap<K, PortMatcher>, key: K, port: Option<u16>) {
     match map.entry(key) {
       std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().add(port),
       std::collections::hash_map::Entry::Vacant(e) => {
@@ -200,7 +199,7 @@ impl HostPatternSet {
   fn parse_host_token(raw: &str) -> Option<ParsedHost<'_>> {
     let s = raw.trim();
     let bytes = s.as_bytes();
-    if bytes.is_empty() || bytes.iter().any(|&b| b == b',' || b.is_ascii_whitespace() || b.is_ascii_control()) {
+    if bytes.is_empty() || bytes.iter().any(|&b| b == b',' || b.is_ascii_whitespace() || b.is_ascii_control()) || (!s.is_ascii() && s.chars().any(|c| c.is_whitespace() || c.is_control())) {
       return None;
     }
     if bytes[0] == b'[' {
@@ -221,7 +220,7 @@ impl HostPatternSet {
     (!norm.is_empty()).then_some(ParsedHost::Domain(norm, port))
   }
   fn compile_cidrs(&mut self, ranges: impl IntoIterator<Item = IpRange>) {
-    let (mut m4, mut m6): (BTreeMap<u8, FxHashSet<u32>>, BTreeMap<u8, FxHashSet<u128>>) = Default::default();
+    let (mut m4, mut m6): (BTreeMap<u8, HashSet<u32>>, BTreeMap<u8, HashSet<u128>>) = Default::default();
     for range in ranges {
       match range.0 {
         IpNet::V4(n) if n.prefix_len() == 0 => self.any_v4 = true,
@@ -327,10 +326,10 @@ impl HostPatternSet {
           Self::insert_port(&mut self.exact, domain.to_owned(), port);
           Self::insert_port(&mut self.suffixes, domain.to_owned(), port);
         } else if let Some(suf) = host.strip_prefix("*.") {
-          if !suf.is_empty() {
+          if !suf.is_empty() && !suf.contains('*') {
             Self::insert_port(&mut self.suffixes, suf.to_owned(), None);
           }
-        } else {
+        } else if !host.contains('*') {
           Self::insert_port(&mut self.exact, host.into_owned(), None);
         }
       }

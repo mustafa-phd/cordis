@@ -3868,3 +3868,76 @@ http_test!(same_uri_warm_keep_alive_does_not_let_concurrent_cold_request_steal_d
   assert_eq!(srv.accepted_conns(), 2);
   ctx.fiber().dispose().await.unwrap();
 });
+
+#[cfg(feature = "tls")]
+http_test!(concurrent_connect_timeout_and_no_timeout_requests_do_not_steal_deadlines, {
+  use crate::common::tls_pki::{build_default_tls_server_config, test_tls_config};
+  use std::time::Instant;
+
+  let no_to_ready = Arc::new(Notify::new());
+  let no_to_ready_s = Arc::clone(&no_to_ready);
+  let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+  let release_rx = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+  let conn_seq = Arc::new(AtomicUsize::new(0));
+  let tls_cfg = build_default_tls_server_config();
+
+  // Conn 0: delays TLS handshake until released (used by no-timeout request).
+  // Conn 1: stalls TLS handshake forever (used by short connect_timeout request).
+  let srv = spawn_raw_server(move |tcp| {
+    let idx = conn_seq.fetch_add(1, Ordering::SeqCst);
+    let (cfg, ready, rel_rx) = (Arc::clone(&tls_cfg), Arc::clone(&no_to_ready_s), Arc::clone(&release_rx));
+    async move {
+      if idx == 0 {
+        ready.notify_one();
+        let rx = rel_rx.lock().unwrap().take();
+        if let Some(rx) = rx {
+          let _ = rx.await;
+        }
+        let _ = tokio::task::spawn_blocking(move || {
+          let Ok(std_tcp) = tcp.into_std() else { return };
+          let _ = (std_tcp.set_nonblocking(false), std_tcp.set_read_timeout(Some(Duration::from_secs(10))), std_tcp.set_write_timeout(Some(Duration::from_secs(10))));
+          let Ok(mut conn) = rustls::ServerConnection::new(cfg) else { return };
+          let mut tcp_ref = &std_tcp;
+          let mut stream = rustls::Stream::new(&mut conn, &mut tcp_ref);
+          let (mut buf, mut tmp) = (Vec::new(), [0u8; 4096]);
+          while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            match stream.read(&mut tmp) {
+              Ok(0) | Err(_) => return,
+              Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+          }
+          let _ = (stream.write_all(&http_ok_response(b"no-timeout-ok", true)), stream.flush());
+        })
+        .await;
+      } else {
+        let _hold = tcp;
+        std::future::pending::<()>().await;
+      }
+    }
+  })
+  .await;
+
+  let (ctx, http) = http_with_ntex(HttpConfig::default(), NtexTransportConfig::new().workers(1).tls(test_tls_config()));
+  let same_url = format!("https://localhost:{}/mixed-timeout", srv.port());
+
+  // 1. Start a no-timeout request whose TLS handshake is held open until release.
+  let no_to_fut = http.get(&same_url).send();
+  tokio::pin!(no_to_fut);
+  tokio::select! {
+    res = &mut no_to_fut => panic!("no-timeout request completed before release: {res:?}"),
+    () = no_to_ready.notified() => {}
+  }
+
+  // 2. Concurrently issue a short connect_timeout request to the exact same URI;
+  //    it must time out promptly without stealing from or poisoning the no-timeout request.
+  let t0 = Instant::now();
+  let err = timed(http.get(&same_url).connect_timeout(60).send(), "short connect_timeout must fire promptly").await.unwrap_err();
+  assert_timeout(&err, 60);
+  assert!(t0.elapsed() < Duration::from_secs(2), "connect_timeout took too long: {:?}", t0.elapsed());
+
+  // 3. Release the no-timeout request and confirm it completes cleanly.
+  let _ = release_tx.send(());
+  assert_eq!(timed(no_to_fut, "no-timeout request must complete after release").await.unwrap().text().await.unwrap(), "no-timeout-ok");
+  assert_eq!(srv.accepted_conns(), 2);
+  ctx.fiber().dispose().await.unwrap();
+});
