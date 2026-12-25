@@ -1,1493 +1,1448 @@
 #[cfg(not(target_arch = "wasm32"))]
-mod cli_and_cwd {
-  use std::path::{Path, PathBuf};
-  #[cfg(feature = "builder")]
-  use std::process::Command;
+use crate::common::{TestProject, cfg_val, sv};
+use cordis_cli::{BUILTIN_TEMPLATES, BuiltinTemplate, CANONICAL_CORDIS_PLUGIN_WIT, SUPPORTED_TEMPLATE_NAMES, format_unknown_template_error, to_valid_cargo_name, validate_template_rel_path};
+#[cfg(all(not(target_arch = "wasm32"), feature = "builder"))]
+use cordis_cli::{
+  BuildError, BuildRunOptions, BuildSummary, DevWatchEvent, PluginBuildOutcome, PluginBuildSuccess, WatchDebouncer, diff_plugin_specs, format_build_summary_lines, load_cli_env_for_config,
+  next_debounced_batch, reload_dev_specs_on_watch_batch, run_dev,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use cordis_cli::{
+  CANONICAL_WASI_HTTP_PROXY_WIT, CMD_SPECS, CliAction, CliError, ColorChoice, ConfigFormat, CreateArgs, DeclarativeWasiHttpRoute, GraphFormat, ScaffoldOptions, Shell, TargetState, WorkerConfig,
+  bind_cli_overrides, discover_config_path, ensure_safe_overwrite_target, extract_global_options, extract_plugin_builds, find_closest_match, find_command, format_error_with_color,
+  generate_completions, parse_args, parse_decl_wasi_http_routes, parse_yaml, prepare_dir, run_scaffold_with_args, run_scaffold_with_args_reader, run_wit_for_world, show_command_help,
+  show_command_list, write_template_files,
+};
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+use cordis_cli::{ConfigOutput, DependencyGraphSnapshot, InfoOptions, ManifestAction, export_config_json_schema, format_dependency_graph, run_check, run_manifest, try_collect_info};
+#[cfg(not(target_arch = "wasm32"))]
+use cordis_logger::OutputFormat;
+#[cfg(not(target_arch = "wasm32"))]
+use cordis_package_wasm::WasmResourceProfile;
+#[cfg(not(target_arch = "wasm32"))]
+use cordis_spec::ConfigValue;
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Cursor;
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+use std::io::Write;
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+use std::process::{Command, Stdio};
+#[cfg(all(not(target_arch = "wasm32"), feature = "builder"))]
+use std::sync::Arc;
+#[cfg(all(not(target_arch = "wasm32"), feature = "builder"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(all(not(target_arch = "wasm32"), feature = "builder"))]
+use std::time::Duration;
+#[cfg(all(not(target_arch = "wasm32"), feature = "builder"))]
+use tokio::sync::mpsc;
 
-  use crate::common::{TempDir, sv};
-
-  use cordis_cli::BuiltinTemplate;
-  use cordis_cli::{CMD_SPECS, ConfigFormat, GraphFormat, Shell, find_closest_match, find_command, show_command_help, show_command_list};
-  use cordis_cli::{CliAction, CliError, ColorChoice, WorkerConfig, extract_global_options, format_error_with_color, generate_completions, parse_args};
-
-  #[cfg(feature = "builder")]
-  fn run_bin(args: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cordis"));
-    cmd.args(args);
-    for &(k, v) in envs {
-      cmd.env(k, v);
-    }
-    cmd.output().unwrap()
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "builder")]
+fn run_bin(args: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
+  let mut cmd = Command::new(env!("CARGO_BIN_EXE_cordis"));
+  cmd.args(args);
+  for &(k, v) in envs {
+    cmd.env(k, v);
   }
+  cmd.output().unwrap()
+}
 
-  #[test]
-  fn help_and_completions_cover_commands_aliases_globals_paths_and_enums() {
-    for c in ["run", "start", "validate"] {
-      assert!(find_command(c).is_some());
-    }
-    assert_eq!(find_closest_match("chek", &["check", "dev", "run"]), Some("check"));
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn help_and_completions_cover_commands_aliases_globals_paths_and_enums() {
+  for c in ["run", "start", "validate"] {
+    assert!(find_command(c).is_some());
+  }
+  assert_eq!(find_closest_match("chek", &["check", "dev", "run"]), Some("check"));
 
-    let root_help = show_command_list();
-    for tok in ["-C, --cwd <dir>", "cordis [-C <dir>]", "-v, -V, --version", "-q, --quiet", "--color <when>", "[possible values: auto, always, never]"] {
-      assert!(root_help.contains(tok), "root help missing {tok}:\n{root_help}");
-    }
-    assert!(show_command_help("check").unwrap().contains("cordis check"));
+  let root_help = show_command_list();
+  for tok in ["-C, --cwd <dir>", "cordis [-C <dir>]", "-v, -V, --version", "-q, --quiet", "--color <when>", "[possible values: auto, always, never]"] {
+    assert!(root_help.contains(tok), "root help missing {tok}:\n{root_help}");
+  }
+  assert!(show_command_help("check").unwrap().contains("cordis check"));
 
-    let run_help = show_command_help("run").unwrap();
-    for tok in ["Global options:", "-C, --cwd <dir>", "-q, --quiet", "--color <when>"] {
-      assert!(run_help.contains(tok), "run help missing {tok}:\n{run_help}");
-    }
-    let build_help = show_command_help("build").unwrap();
-    for tok in ["--plugin", "--json", "[possible values: plugin, wasi-http]"] {
-      assert!(build_help.contains(tok), "build help missing {tok}:\n{build_help}");
-    }
-    assert!(!build_help.contains("plugin-v2"));
-    assert!(show_command_help("config").unwrap().contains("[possible values: yaml, json, postcard]"));
-    assert!(show_command_help("manifest").unwrap().contains("Subcommands:\n  compile\n  inspect\n  validate\n"));
-    assert!(show_command_help("completions").unwrap().contains("Subcommands:\n  bash\n  zsh\n  fish\n  powershell\n"));
-    for cmd in ["init", "new"] {
-      let help = show_command_help(cmd).unwrap();
-      for flag in ["--force", "--ignore-existing", "--git"] {
-        assert!(help.contains(flag), "help {cmd} missing {flag}");
-      }
-    }
-
-    for (sh, extra) in [
-      (
-        Shell::Bash,
-        &["run|start)", "compile inspect validate", "minimal standard polyglot", "yaml json postcard", "compgen -d", "compgen -f", "--cwd", "--color", "help|h)", "ignore-existing", "git"][..],
-      ),
-      (
-        Shell::Zsh,
-        &[
-          "'start:", "run|start)", "(-w --watch){-w,--watch}", "(compile inspect validate)", "(minimal standard polyglot)", "_directories", "_files", "--cwd", "--color", "help|h)", "ignore-existing",
-          "git",
-        ],
-      ),
-      (
-        Shell::Fish,
-        &[
-          "__fish_seen_subcommand_from run start", "-a 'compile'", "-x -a 'minimal standard polyglot'", "__fish_complete_directories", "-s C -l cwd", "-l color", "__fish_seen_subcommand_from help",
-          "ignore-existing", "git",
-        ],
-      ),
-      (Shell::PowerShell, &["$_.Desc", "-C", "--cwd", "'start' =", "'manifest' =", "'compile'", "'validate'", "'minimal', 'standard', 'polyglot'", "'-w'", "PathKind", "--color", "'help'"]),
-    ] {
-      let out = generate_completions(sh);
-      for tok in ["cwd", "quiet", "color", "auto", "always", "never"] {
-        assert!(out.contains(tok), "missing {tok} in {sh} completions");
-      }
-      assert!(out.contains("-C") || out.contains("-s C"));
-      assert!(out.contains("-q") || out.contains("-s q"));
-      assert!(out.contains("-V") || out.contains("-s V"));
-      assert!(!out.contains("plugin-v2"));
-      for spec in &CMD_SPECS[1..] {
-        assert!(out.contains(spec.name), "missing {} in {sh} completions", spec.name);
-      }
-      for &tok in extra {
-        assert!(out.contains(tok), "missing `{tok}` in {sh} completions");
-      }
+  let run_help = show_command_help("run").unwrap();
+  for tok in ["Global options:", "-C, --cwd <dir>", "-q, --quiet", "--color <when>"] {
+    assert!(run_help.contains(tok), "run help missing {tok}:\n{run_help}");
+  }
+  let build_help = show_command_help("build").unwrap();
+  for tok in ["--plugin", "--json", "[possible values: plugin, wasi-http]"] {
+    assert!(build_help.contains(tok), "build help missing {tok}:\n{build_help}");
+  }
+  assert!(!build_help.contains("plugin-v2"));
+  assert!(show_command_help("config").unwrap().contains("[possible values: yaml, json, postcard]"));
+  assert!(show_command_help("manifest").unwrap().contains("Subcommands:\n  compile\n  inspect\n  validate\n"));
+  assert!(show_command_help("completions").unwrap().contains("Subcommands:\n  bash\n  zsh\n  fish\n  powershell\n"));
+  for cmd in ["init", "new"] {
+    let help = show_command_help(cmd).unwrap();
+    for flag in ["--force", "--ignore-existing", "--git"] {
+      assert!(help.contains(flag), "help {cmd} missing {flag}");
     }
   }
 
-  #[test]
-  fn global_options_extraction_color_and_short_flag_clusters() {
-    type Case<'a> = (&'a [&'a str], Option<&'a str>, bool, ColorChoice, &'a [&'a str]);
-    let cases: &[Case<'_>] = &[
-      (&["-C", "/tmp/a", "check"], Some("/tmp/a"), false, ColorChoice::Auto, &["check"]),
-      (&["-C=/tmp/a", "--cwd", "sub", "--cwd=leaf", "run"], Some("/tmp/a/sub/leaf"), false, ColorChoice::Auto, &["run"]),
-      (&["-C", "rel", "-C", "/abs", "info"], Some("/abs"), false, ColorChoice::Auto, &["info"]),
-      (&["--", "-C", "/nope"], None, false, ColorChoice::Auto, &["--", "-C", "/nope"]),
-      (&["run", "-C", "foo"], Some("foo"), false, ColorChoice::Auto, &["run"]),
-      (&["run", "--log-file", "-C", "app.yml"], None, false, ColorChoice::Auto, &["run", "--log-file", "-C", "app.yml"]),
-      (&["check", "app.yml", "-C", "/tmp/proj", "-q", "--color", "always"], Some("/tmp/proj"), true, ColorChoice::Always, &["check", "app.yml"]),
-      (
-        &["--color=never", "--quiet", "run", "a.yml", "--", "-C", "/nope", "-q", "--color", "always"],
-        None,
-        true,
-        ColorChoice::Never,
-        &["run", "a.yml", "--", "-C", "/nope", "-q", "--color", "always"],
-      ),
-      (&["build", "-p", "-q", "--plugin", "-C", "-m", "--color", "-pquick"], None, false, ColorChoice::Auto, &["build", "-p", "-q", "--plugin", "-C", "-m", "--color", "-pquick"]),
-      (&["-qv"], None, true, ColorChoice::Auto, &["-v"]),
-      (&["init", "-yq", "-C", "/tmp/init-dir"], Some("/tmp/init-dir"), true, ColorChoice::Auto, &["init", "-y"]),
-      (&["-qC/tmp/a", "check"], Some("/tmp/a"), true, ColorChoice::Auto, &["check"]),
-      (&["-qC=/tmp/b", "check"], Some("/tmp/b"), true, ColorChoice::Auto, &["check"]),
-      (&["-qC", "/tmp/c", "check"], Some("/tmp/c"), true, ColorChoice::Auto, &["check"]),
-      (&["run", "-wC", "/tmp/app"], Some("/tmp/app"), false, ColorChoice::Auto, &["run", "-w"]),
-      (&["run", "-wC/tmp/app"], Some("/tmp/app"), false, ColorChoice::Auto, &["run", "-w"]),
-      (&["run", "-qC", "/tmp/app"], Some("/tmp/app"), true, ColorChoice::Auto, &["run"]),
-      (&["-qC/tmp/dir", "run"], Some("/tmp/dir"), true, ColorChoice::Auto, &["run"]),
-      (&["run", "-qC/tmp/dir"], Some("/tmp/dir"), true, ColorChoice::Auto, &["run"]),
-      (&["-qC", "/tmp/dir", "check"], Some("/tmp/dir"), true, ColorChoice::Auto, &["check"]),
-      (&["-qC=/tmp/dir", "check"], Some("/tmp/dir"), true, ColorChoice::Auto, &["check"]),
-      (&["-C/tmp/dir-q", "check"], Some("/tmp/dir-q"), false, ColorChoice::Auto, &["check"]),
-    ];
-    for &(args, cwd, quiet, color, rest) in cases {
-      let (g, rem) = extract_global_options(&sv(args)).unwrap_or_else(|e| panic!("failed for {args:?}: {e}"));
-      assert_eq!(g.cwd.as_deref(), cwd.map(Path::new), "cwd mismatch for {args:?}");
-      assert_eq!(g.quiet, quiet, "quiet mismatch for {args:?}");
-      assert_eq!(g.color, color, "color mismatch for {args:?}");
-      assert_eq!(rem, sv(rest), "rest mismatch for {args:?}");
-    }
-
-    match parse_args(&sv(&["run", "-w"]), WorkerConfig::default()).unwrap() {
-      CliAction::Run(o) => assert!(o.config.watch && o.config.path == "./cordis.yml"),
-      other => panic!("expected Run, got {other:?}"),
-    }
-
-    for bad in [&["-C"][..], &["--cwd="], &["run", "-wC"], &["-qC"], &["run", "-qC"], &["-qC="], &["run", "-wC="]] {
-      assert!(matches!(extract_global_options(&sv(bad)), Err(CliError::Syntax(_))), "expected syntax error for {bad:?}");
-    }
-
-    let err = extract_global_options(&sv(&["check", "--color", "alwayz"])).unwrap_err().to_string();
-    assert!(err.contains("auto, always, never") && err.contains("Did you mean 'always'?"));
-
-    assert!(ColorChoice::Auto.use_color(true, None));
-    assert!(ColorChoice::Auto.use_color(true, Some("")));
-    assert!(!ColorChoice::Auto.use_color(true, Some("1")));
-    assert!(!ColorChoice::Auto.use_color(false, None));
-    assert!(ColorChoice::Always.use_color(false, Some("1")));
-    assert!(!ColorChoice::Never.use_color(true, None));
-
-    assert!(format_error_with_color("check", "bad flag", true).contains("\x1b[1;31m"));
-    assert!(!format_error_with_color("check", "bad flag", false).contains("\x1b["));
-  }
-
-  #[test]
-  fn parse_args_core_commands_aliases_flags_rotation_and_clustering() {
-    use cordis_logger::OutputFormat;
-    use cordis_package_wasm::WasmResourceProfile;
-
-    match parse_args(&sv(&["check", "app.yml", "--json", "--mode", "production"]), WorkerConfig::default()).unwrap() {
-      CliAction::Check(o) => assert!(o.path == "app.yml" && o.json && o.env.mode.as_deref() == Some("production")),
-      other => panic!("unexpected: {other:?}"),
-    }
-    match parse_args(&sv(&["check", "--env-prefix", "MYAPP_", "--no-env", "cordis.yml"]), WorkerConfig::default()).unwrap() {
-      CliAction::Check(o) => assert_eq!(o.env.env_prefix.as_deref(), Some("MYAPP_")),
-      other => panic!("unexpected: {other:?}"),
-    }
-    match parse_args(&sv(&["check", "--no-env-prefix", "cordis.yml"]), WorkerConfig::default()).unwrap() {
-      CliAction::Check(o) => assert_eq!(o.env.env_prefix, None),
-      other => panic!("unexpected: {other:?}"),
-    }
-    match parse_args(&sv(&["build", "--release", "-j", "4", "--world", "plugin"]), WorkerConfig::default()).unwrap() {
-      CliAction::Build(o) => assert!(o.build.release && o.build.jobs == Some(4) && o.build.world.as_deref() == Some("plugin")),
-      other => panic!("unexpected: {other:?}"),
-    }
-    match parse_args(&sv(&["build", "--world", "wasi-http"]), WorkerConfig::default()).unwrap() {
-      CliAction::Build(o) => assert_eq!(o.build.world.as_deref(), Some("wasi-http")),
-      other => panic!("unexpected: {other:?}"),
-    }
-    match parse_args(&sv(&["build", "app.yml", "-p", "alpha", "--plugin", "beta", "--plugin=gamma", "--json"]), WorkerConfig::default()).unwrap() {
-      CliAction::Build(o) => assert!(o.path == "app.yml" && o.plugins == vec!["alpha", "beta", "gamma"] && o.json),
-      other => panic!("unexpected: {other:?}"),
-    }
-    for bad in [&["build", "--world", "plugin-with-schema"][..], &["build", "-j", "0"], &["run", "--wasm", "bad.node"]] {
-      assert!(parse_args(&sv(bad), WorkerConfig::default()).is_err(), "expected error for {bad:?}");
-    }
-
-    // Log rotation & max-files validation
-    for (subcmd, spec, expected) in [("run", "none", "none"), ("run", "DAILY", "daily"), ("start", "size:10mb", "size:10mb"), ("run", "daily-or-size:64kb", "daily-or-size:64kb")] {
-      match parse_args(&sv(&[subcmd, "--log-file", "app.log", "--log-rotate", spec, "--log-max-files", "4"]), WorkerConfig::default()).unwrap() {
-        CliAction::Run(o) => assert!(o.config.log_file.as_deref() == Some("app.log") && o.config.log_rotate.as_deref() == Some(expected) && o.config.log_max_files == Some(4)),
-        other => panic!("unexpected: {other:?}"),
-      }
-    }
-    for bad in [&["run", "--log-file", "app.log", "--log-rotate", "hourly"][..], &["run", "--log-file", "app.log", "--log-rotate", "size:0"], &["run", "--log-file", "app.log", "--log-max-files", "0"]]
-    {
-      assert!(matches!(parse_args(&sv(bad), WorkerConfig::default()), Err(CliError::Syntax(_))));
-    }
-    for args in [&["run", "--log-rotate", "daily"][..], &["start", "--log-rotate", "size:1mb"], &["run", "--log-max-files", "5"], &["run", "--log-file", "   ", "--log-rotate", "daily"]] {
-      assert!(parse_args(&sv(args), WorkerConfig::default()).unwrap_err().to_string().contains("--log-file"));
-    }
-
-    // Option value aliases & case-insensitive templates
-    assert!(matches!(parse_args(&sv(&["config", "--format", "yml"]), WorkerConfig::default()).unwrap(), CliAction::Config(o) if o.format == ConfigFormat::Yaml));
-    assert!(matches!(parse_args(&sv(&["info", "--graph", "mmd"]), WorkerConfig::default()).unwrap(), CliAction::Info(o) if o.graph == Some(GraphFormat::Mermaid)));
-    assert!(matches!(parse_args(&sv(&["check", "--graph", "graphviz"]), WorkerConfig::default()).unwrap(), CliAction::Check(o) if o.graph == Some(GraphFormat::Dot)));
-    match parse_args(&sv(&["run", "--log-format", "text", "--wasm-profile", "strict"]), WorkerConfig::default()).unwrap() {
-      CliAction::Run(o) => assert!(o.config.log_format == Some(OutputFormat::Pretty) && o.config.wasm_profile == Some(WasmResourceProfile::Minimal)),
-      other => panic!("unexpected: {other:?}"),
-    }
-    assert!(matches!(parse_args(&sv(&["dev", "--wasm-profile", "balanced"]), WorkerConfig::default()).unwrap(), CliAction::Dev(o) if o.config.wasm_profile == Some(WasmResourceProfile::Standard)));
-    assert!(matches!(parse_args(&sv(&["run", "--wasm-profile", "permissive"]), WorkerConfig::default()).unwrap(), CliAction::Run(o) if o.config.wasm_profile == Some(WasmResourceProfile::Polyglot)));
-    assert_eq!(BuiltinTemplate::from_name("RUST-APP"), Some(BuiltinTemplate::RustApp));
-    assert_eq!(BuiltinTemplate::from_name(" Wasm-Plugin "), Some(BuiltinTemplate::WasmPlugin));
-    assert!(matches!(parse_args(&sv(&["init", "my-app", "--template", "RUST-APP"]), WorkerConfig::default()).unwrap(), CliAction::Init(o) if o.template.as_deref() == Some("RUST-APP")));
-
-    // Version flags, info/doctor sibling flags
-    for flag in ["-v", "-V", "--version", "-qv"] {
-      match parse_args(&sv(&[flag]), WorkerConfig::default()).unwrap() {
-        CliAction::Output(out) => assert!(out.contains(cordis_cli::CORDIS_VERSION)),
-        other => panic!("expected Output for {flag}, got {other:?}"),
-      }
-    }
-    assert!(matches!(parse_args(&sv(&["info", "--env-prefix", "MYAPP_"]), WorkerConfig::default()).unwrap(), CliAction::Info(o) if o.env.env_prefix.as_deref() == Some("MYAPP_")));
-    assert!(matches!(parse_args(&sv(&["info", "--no-env-prefix"]), WorkerConfig::default()).unwrap(), CliAction::Info(o) if o.env.env_prefix.is_none()));
-    assert!(matches!(parse_args(&sv(&["info", "--env-prefix", "X_", "--no-env-prefix"]), WorkerConfig::default()), Err(CliError::Syntax(_))));
-    assert!(matches!(parse_args(&sv(&["doctor", "--target", "wasm32-wasip2"]), WorkerConfig::default()).unwrap(), CliAction::Doctor(o) if o.target.as_deref() == Some("wasm32-wasip2")));
-
-    // Strict positional arity across subcommands
-    let extra_cases: &[&[&str]] = &[
-      &["help", "run", "extra"],
-      &["init", "dir1", "extra"],
-      &["new", "app1", "extra"],
-      &["run", "a.yml", "extra"],
-      &["dev", "a.yml", "extra"],
-      &["build", "a.yml", "extra"],
-      &["info", "a.yml", "extra"],
-      &["check", "a.yml", "extra"],
-      &["config", "a.yml", "extra"],
-      &["doctor", "a.yml", "extra"],
-      &["keygen", "extra"],
-      &["sign-wasm", "a.wasm", "extra", "--key", "k.sk"],
-      &["sign-ledger", "l.bin", "extra", "--key", "k.sk"],
-      &["verify-ledger", "l.bin", "extra"],
-      &["verify-wasm", "a.wasm", "extra"],
-      &["wit", "export", "extra"],
-      &["schema", "extra"],
-      &["manifest", "validate", "m.json", "extra"],
-      &["completions", "bash", "extra"],
-    ];
-    for &args in extra_cases {
-      let err = parse_args(&sv(args), WorkerConfig::default()).expect_err(&format!("expected syntax error for {args:?}"));
-      assert!(matches!(err, CliError::Syntax(_)) && err.to_string().contains("unexpected argument `extra`"), "{args:?}: {err}");
-    }
-
-    // OptSpec values validation & typo suggestions
-    let suggestion_cases: &[(&[&str], &str, &str)] = &[
-      (&["run", "--log-level", "inf"], "trace, debug, info, warn, error, silent", "Did you mean 'info'?"),
-      (&["run", "--log-format", "jsn"], "pretty, json", "Did you mean 'json'?"),
-      (&["run", "--wasm-profile", "minmal"], "minimal, standard, polyglot", "Did you mean 'minimal'?"),
-      (&["config", "--format", "jsn"], "yaml, json, postcard", "Did you mean 'json'?"),
-      (&["info", "--graph", "mermid"], "dot, mermaid, postcard", "Did you mean 'mermaid'?"),
-      (&["schema", "--service", "servr"], "server, http, env, template, wasm-manifest", "Did you mean 'server'?"),
-      (&["new", "demo", "--template", "wasm-plugn"], "rust-app, wasm-plugin", "Did you mean 'wasm-plugin'?"),
-      (&["build", "--world", "plugn"], "plugin", "Did you mean 'plugin'?"),
-      (&["--color", "nevr"], "auto, always, never", "Did you mean 'never'?"),
-      (&["chek"], "check", "Did you mean 'check'?"),
-      (&["help", "chek"], "check", "Did you mean 'check'?"),
-      (&["wit", "exprt"], "export", "Did you mean 'export'?"),
-      (&["manifest", "valdate", "m.json"], "compile, inspect, validate", "Did you mean 'validate'?"),
-      (&["completions", "bsh"], "bash, zsh, fish, powershell", "Did you mean 'bash'?"),
-      (&["check", "--jso"], "--json", "did you mean `--json`?"),
-    ];
-    for &(args, expected_choices, expected_hint) in suggestion_cases {
-      let msg = parse_args(&sv(args), WorkerConfig::default()).expect_err(&format!("expected error for {args:?}")).to_string();
-      assert!(msg.contains(expected_choices) && msg.contains(expected_hint), "for {args:?} got: {msg}");
-    }
-
-    // Short-flag clustering positive & boundary cases
-    for args in [&["new", "demo", "-yt", "wasm-plugin"][..], &["new", "demo", "-yt=wasm-plugin"]] {
-      assert!(matches!(parse_args(&sv(args), WorkerConfig::default()).unwrap(), CliAction::New(o) if o.yes && o.template.as_deref() == Some("wasm-plugin")));
-    }
-    assert!(matches!(parse_args(&sv(&["new", "demo", "-fytwasm-plugin"]), WorkerConfig::default()).unwrap(), CliAction::New(o) if o.forced && o.yes && o.template.as_deref() == Some("wasm-plugin")));
-    assert!(matches!(parse_args(&sv(&["keygen", "-fs", "my.sk"]), WorkerConfig::default()).unwrap(), CliAction::Keygen(o) if o.force && o.out_secret == "my.sk"));
-    assert!(matches!(parse_args(&sv(&["keygen", "-fs-p"]), WorkerConfig::default()).unwrap(), CliAction::Keygen(o) if o.force && o.out_secret == "-p"));
-    assert!(matches!(parse_args(&sv(&["build", "-p日本語"]), WorkerConfig::default()).unwrap(), CliAction::Build(o) if o.plugins == vec!["日本語".to_string()]));
-    assert!(matches!(parse_args(&sv(&["new", "demo", "-yyf"]), WorkerConfig::default()).unwrap(), CliAction::New(o) if o.yes && o.forced));
-    assert!(matches!(parse_args(&sv(&["new", "--", "-yt"]), WorkerConfig::default()).unwrap(), CliAction::New(o) if o.project.as_deref() == Some("-yt") && !o.yes && o.template.is_none()));
-
-    let bad_cluster = parse_args(&sv(&["new", "demo", "-yt", "wasm-plugn"]), WorkerConfig::default()).unwrap_err().to_string();
-    assert!(bad_cluster.contains("rust-app, wasm-plugin") && bad_cluster.contains("Did you mean 'wasm-plugin'?"));
-    assert!(parse_args(&sv(&["new", "demo", "-yt"]), WorkerConfig::default()).is_err());
-    for bad in [&["new", "demo", "-yz"][..], &["new", "demo", "-zy"], &["-qz"], &["new", "demo", "-yé"]] {
-      assert!(parse_args(&sv(bad), WorkerConfig::default()).unwrap_err().to_string().contains("unknown option"));
-    }
-    assert!(parse_args(&sv(&["keygen", "-fs"]), WorkerConfig::default()).unwrap_err().to_string().contains("requires a value"));
-  }
-
-  #[cfg(feature = "builder")]
-  #[test]
-  fn subprocess_cwd_exit_codes_quiet_color_and_keygen_scaffold_flags() {
-    let dir = TempDir::new("cli-globals");
-    let d = dir.path().to_str().unwrap();
-    dir.write_file("cordis.yml", "plugins: []\n");
-
-    // -C before and after subcommand, nonexistent dir, init --dry-run
-    for args in [&["-C", d, "check"][..], &["check", "-C", d]] {
-      let out = run_bin(args, &[]);
-      assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-      assert!(String::from_utf8_lossy(&out.stdout).contains("OK:"));
-    }
-    assert!(!run_bin(&["--cwd", "/nonexistent-cordis-dir-xyz-999", "check"], &[]).status.success());
-    let init_dir = TempDir::new("cwd-init");
-    assert!(run_bin(&["--cwd", init_dir.path().to_str().unwrap(), "init", "--yes", "--dry-run"], &[]).status.success());
-
-    // -V succeeds, syntax errors exit 2, runtime errors exit 1
-    let v_out = run_bin(&["-V"], &[]);
-    assert!(v_out.status.success() && String::from_utf8_lossy(&v_out.stdout).contains(cordis_cli::CORDIS_VERSION));
-    for args in [&["--unknown-flag"][..], &["check", "a.yml", "extra"], &["keygen", "extra"]] {
-      assert_eq!(run_bin(args, &[]).status.code(), Some(2), "expected exit 2 for {args:?}");
-    }
-    let missing = dir.path().join("does-not-exist.yml");
-    assert_eq!(run_bin(&["check", missing.to_str().unwrap()], &[]).status.code(), Some(1));
-
-    // --quiet / -q suppresses routine output while keeping errors visible
-    for args in [&["check", "-q", "-C", d][..], &["build", "--quiet", "--cwd", d]] {
-      let out = run_bin(args, &[]);
-      assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).trim().is_empty());
-    }
-    let q_err = run_bin(&["check", "-q", missing.to_str().unwrap()], &[]);
-    assert_eq!(q_err.status.code(), Some(1));
-    assert!(!String::from_utf8_lossy(&q_err.stderr).trim().is_empty());
-
-    // --color always / never / auto + NO_COLOR
-    let c_always = run_bin(&["check", "--color", "always", "-C", d], &[("NO_COLOR", "1")]);
-    assert!(c_always.status.success() && String::from_utf8_lossy(&c_always.stdout).contains("\x1b["));
-    let c_err = run_bin(&["--color", "always", "--unknown-flag"], &[("NO_COLOR", "1")]);
-    assert_eq!(c_err.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&c_err.stderr).contains("\x1b[1;31m"));
-    let c_never = run_bin(&["check", "--color", "never", "-C", d], &[]);
-    assert!(c_never.status.success() && !String::from_utf8_lossy(&c_never.stdout).contains("\x1b["));
-    let c_auto = run_bin(&["check", "--color", "auto", "-C", d], &[("NO_COLOR", "1")]);
-    assert!(c_auto.status.success() && !String::from_utf8_lossy(&c_auto.stdout).contains("\x1b["));
-
-    // Build summary quiet/color formatting helper
-    use cordis_cli::{BuildError, BuildSummary, PluginBuildOutcome, PluginBuildSuccess, format_build_summary_lines};
-    let sum = BuildSummary {
-      outcomes: vec![
-        PluginBuildOutcome::Success(PluginBuildSuccess { id: "alpha".into(), output_path: PathBuf::from("dist/alpha.wasm"), bytes: 128, duration_ms: 12, signed: false }),
-        PluginBuildOutcome::Failed { id: "beta".into(), error: BuildError::Message("compile failed".into()) },
+  for (sh, extra) in [
+    (
+      Shell::Bash,
+      &["run|start)", "compile inspect validate", "minimal standard polyglot", "yaml json postcard", "compgen -d", "compgen -f", "--cwd", "--color", "help|h)", "ignore-existing", "git"][..],
+    ),
+    (
+      Shell::Zsh,
+      &[
+        "'start:", "run|start)", "(-w --watch){-w,--watch}", "(compile inspect validate)", "(minimal standard polyglot)", "_directories", "_files", "--cwd", "--color", "help|h)", "ignore-existing",
+        "git",
       ],
-    };
-    let (q_out, q_err_lines) = format_build_summary_lines(&sum, true, false, false);
-    assert!(q_out.is_empty() && q_err_lines.len() == 1 && q_err_lines[0].contains("Failed to build beta: compile failed"));
-    let (c_out_lines, c_err_lines) = format_build_summary_lines(&sum, false, true, true);
-    assert!(c_out_lines[0].contains("\x1b[32mBuilt\x1b[0m") && c_err_lines[0].contains("\x1b[1;31mFailed to build beta:\x1b[0m"));
-
-    // Keygen defaults + custom paths + scaffold --git / --ignore-existing / --force mutual exclusion
-    let key_dir = TempDir::new("cwd-keygen");
-    let kd = key_dir.path().to_str().unwrap();
-    assert!(run_bin(&["-C", kd, "keygen"], &[]).status.success());
-    assert!(key_dir.path().join("cordis.ml-dsa-65.sk").is_file() && key_dir.path().join("cordis.ml-dsa-65.pk").is_file());
-    assert!(run_bin(&["-C", kd, "keygen", "--out-secret", "custom.sk", "--out-public", "custom.pk"], &[]).status.success());
-    assert!(key_dir.path().join("custom.sk").is_file() && key_dir.path().join("custom.pk").is_file());
-
-    let scaf_dir = TempDir::new("cwd-scaf");
-    let new_out = run_bin(&["-C", scaf_dir.path().to_str().unwrap(), "new", "demo-plug", "--template", "wasm-plugin", "--yes", "--git"], &[]);
-    assert!(new_out.status.success());
-    let stdout = String::from_utf8_lossy(&new_out.stdout);
-    assert!(stdout.contains("./cordis.ml-dsa-65.sk") && stdout.contains("./cordis.ml-dsa-65.pk") && scaf_dir.path().join("demo-plug/.git").is_dir());
-
-    let keep_dir = TempDir::new("cwd-keep");
-    let kpd = keep_dir.path().to_str().unwrap();
-    std::fs::create_dir_all(keep_dir.path().join("proj")).unwrap();
-    std::fs::write(keep_dir.path().join("proj/existing.txt"), "keep-me").unwrap();
-    let both = run_bin(&["-C", kpd, "new", "proj", "--yes", "--force", "--ignore-existing"], &[]);
-    assert!(!both.status.success());
-    let both_err = String::from_utf8_lossy(&both.stderr);
-    assert!(both_err.contains("--force") && both_err.contains("--ignore-existing"));
-    assert!(run_bin(&["-C", kpd, "new", "proj", "--yes", "--ignore-existing"], &[]).status.success());
-    assert_eq!(std::fs::read_to_string(keep_dir.path().join("proj/existing.txt")).unwrap(), "keep-me");
-    assert!(keep_dir.path().join("proj/cordis.yml").is_file());
-    assert!(run_bin(&["-C", kpd, "new", "proj", "--yes", "--force"], &[]).status.success());
-    assert!(!keep_dir.path().join("proj/existing.txt").exists() && keep_dir.path().join("proj/cordis.yml").is_file());
-  }
-
-  #[test]
-  fn discover_config_path_walks_ancestors_prefers_yml_over_yaml_and_skips_dirs() {
-    use cordis_cli::discover_config_path;
-
-    let root = TempDir::new("discover-cfg");
-    let nested = root.path().join("a/b/c");
-    std::fs::create_dir_all(&nested).unwrap();
-
-    std::fs::write(root.path().join("cordis.yaml"), "[]\n").unwrap();
-    assert_eq!(discover_config_path(&nested), root.path().join("cordis.yaml").to_string_lossy());
-    std::fs::create_dir_all(root.path().join("a/cordis.yml")).unwrap();
-    assert_eq!(discover_config_path(&nested), root.path().join("cordis.yaml").to_string_lossy());
-    std::fs::write(root.path().join("cordis.yml"), "[]\n").unwrap();
-    assert_eq!(discover_config_path(&nested), root.path().join("cordis.yml").to_string_lossy());
-    std::fs::write(root.path().join("a/b/cordis.yaml"), "[]\n").unwrap();
-    assert_eq!(discover_config_path(&nested), root.path().join("a/b/cordis.yaml").to_string_lossy());
-
-    #[cfg(feature = "builder")]
-    {
-      let out = run_bin(&["-C", nested.to_str().unwrap(), "info", "--json"], &[]);
-      assert!(out.status.success(), "info failed: {}", String::from_utf8_lossy(&out.stderr));
-      assert!(String::from_utf8_lossy(&out.stdout).contains("cordis.yaml"));
+    ),
+    (
+      Shell::Fish,
+      &[
+        "__fish_seen_subcommand_from run start", "-a 'compile'", "-x -a 'minimal standard polyglot'", "__fish_complete_directories", "-s C -l cwd", "-l color", "__fish_seen_subcommand_from help",
+        "ignore-existing", "git",
+      ],
+    ),
+    (Shell::PowerShell, &["$_.Desc", "-C", "--cwd", "'start' =", "'manifest' =", "'compile'", "'validate'", "'minimal', 'standard', 'polyglot'", "'-w'", "PathKind", "--color", "'help'"]),
+  ] {
+    let out = generate_completions(sh);
+    for tok in ["cwd", "quiet", "color", "auto", "always", "never"] {
+      assert!(out.contains(tok), "missing {tok} in {sh} completions");
     }
-  }
-
-  #[test]
-  fn cli_docs_match_cmd_specs_and_relative_links_exist() {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let repo_root = manifest_dir.parent().and_then(|p| p.parent()).expect("repo root");
-    let cli_md = std::fs::read_to_string(repo_root.join("docs/guide/essentials/cli.md")).expect("read cli.md");
-
-    for spec in CMD_SPECS.iter().skip(1) {
-      assert!(cli_md.contains(&format!("`{}`", spec.name)), "docs/guide/essentials/cli.md missing command `{}`", spec.name);
-      for opt in spec.options.iter().filter(|o| !matches!(o.long, "help" | "port" | "host" | "listen" | "run" | "trust-store" | "fix")) {
-        assert!(cli_md.contains(&format!("--{}", opt.long)), "cli.md missing `--{}` (from `{}`)", opt.long, spec.name);
-      }
+    assert!(out.contains("-C") || out.contains("-s C"));
+    assert!(out.contains("-q") || out.contains("-s q"));
+    assert!(out.contains("-V") || out.contains("-s V"));
+    assert!(!out.contains("plugin-v2"));
+    for spec in &CMD_SPECS[1..] {
+      assert!(out.contains(spec.name), "missing {} in {sh} completions", spec.name);
     }
-
-    fn collect_md(dir: &Path, out: &mut Vec<PathBuf>) {
-      let Ok(rd) = std::fs::read_dir(dir) else { return };
-      for entry in rd.flatten() {
-        let p = entry.path();
-        if matches!(entry.file_name().to_str(), Some("node_modules" | "target" | "dist" | "build")) {
-          continue;
-        }
-        if p.is_dir() {
-          collect_md(&p, out);
-        } else if p.extension().and_then(|e| e.to_str()) == Some("md") {
-          out.push(p);
-        }
-      }
-    }
-    let mut md_files = vec![manifest_dir.join("README.md")];
-    collect_md(&repo_root.join("docs"), &mut md_files);
-    collect_md(&repo_root.join("examples"), &mut md_files);
-
-    for md_path in md_files {
-      let content = std::fs::read_to_string(&md_path).expect("read markdown");
-      let parent = md_path.parent().expect("md parent");
-      let mut in_fence = false;
-      for line in content.lines() {
-        if line.trim_start().starts_with("```") {
-          in_fence = !in_fence;
-          continue;
-        }
-        if in_fence {
-          continue;
-        }
-        let bytes = line.as_bytes();
-        let mut i = 0;
-        while i + 2 < bytes.len() {
-          if bytes[i] == b']' && bytes[i + 1] == b'(' {
-            let start = i + 2;
-            if let Some(rel_end) = line[start..].find(')') {
-              let raw_target = line[start..start + rel_end].trim();
-              let path_part = raw_target.split_whitespace().next().unwrap_or("").split('#').next().unwrap_or("").split('?').next().unwrap_or("");
-              if !path_part.is_empty() && !["http://", "https://", "mailto:", "/"].iter().any(|p| path_part.starts_with(p)) {
-                assert!(parent.join(path_part).exists(), "broken relative link `{raw_target}` in {}", md_path.display());
-              }
-              i = start + rel_end + 1;
-              continue;
-            }
-          }
-          i += 1;
-        }
-      }
-    }
-  }
-
-  #[cfg(feature = "builder")]
-  #[tokio::test]
-  async fn dev_watch_overflow_and_quiet_log_level_e2e() {
-    use std::collections::BTreeMap;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
-
-    use cordis_cli::WatchDebouncer;
-    use cordis_cli::load_cli_env_for_config;
-    use cordis_cli::next_debounced_batch;
-    use cordis_cli::{BuildRunOptions, DevWatchEvent, diff_plugin_specs, reload_dev_specs_on_watch_batch, run_dev};
-    use tokio::sync::mpsc;
-
-    // 1. Watch channel overflow triggers config reload & spec diffing
-    let dir = TempDir::new("dev-overflow-reload");
-    dir.create_dir("plug-a");
-    dir.create_dir("plug-b");
-    let cfg = dir.path().join("cordis.yml");
-    let p_a = "  - id: plug-a\n    name: ./dist/plug-a.wasm\n    source: ./plug-a\n    build: [\"sh\", \"-c\", \"true\"]\n";
-    let p_a_mod = "  - id: plug-a\n    name: ./dist/plug-a.wasm\n    source: ./plug-a\n    build: [\"sh\", \"-c\", \"echo modified\"]\n";
-    let p_b = "  - id: plug-b\n    name: ./dist/plug-b.wasm\n    source: ./plug-b\n    build: [\"sh\", \"-c\", \"true\"]\n";
-    std::fs::write(&cfg, format!("plugins:\n{p_a}")).unwrap();
-
-    let (env_opts, env_map, build_opts) = (crate::common::no_env_opts(), BTreeMap::new(), BuildRunOptions::default());
-    let cfg_s = cfg.to_str().unwrap();
-    assert!(reload_dev_specs_on_watch_batch(&[DevWatchEvent::Plugin("plug-a".into())], false, cfg_s, &build_opts, &env_opts, &env_map, &[], &[]).await.is_none());
-
-    std::fs::write(&cfg, format!("plugins:\n{p_a}{p_b}")).unwrap();
-    let (tx, mut rx) = mpsc::channel::<DevWatchEvent>(1);
-    let overflow = Arc::new(AtomicBool::new(false));
-    tx.try_send(DevWatchEvent::Plugin("plug-a".into())).unwrap();
-    if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(DevWatchEvent::ConfigReload) {
-      overflow.store(true, Ordering::Release);
-    }
-    assert!(overflow.load(Ordering::Acquire));
-
-    let mut deb = WatchDebouncer::with_limits(Duration::from_millis(10), Duration::from_millis(40), 4);
-    let batch = next_debounced_batch(&mut rx, &overflow, &mut deb).await.unwrap();
-    assert!(batch.overflowed && !batch.items.contains(&DevWatchEvent::ConfigReload));
-
-    let initial = reload_dev_specs_on_watch_batch(&[DevWatchEvent::ConfigReload], false, cfg_s, &build_opts, &env_opts, &env_map, &[], &[]).await.unwrap().unwrap();
-    let reloaded = reload_dev_specs_on_watch_batch(&batch.items, batch.overflowed, cfg_s, &build_opts, &env_opts, &env_map, &[], &[]).await.unwrap().unwrap();
-    assert_eq!(reloaded.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["plug-a", "plug-b"]);
-    let (unchanged, dirty) = diff_plugin_specs(&initial, &reloaded);
-    assert!(!unchanged && dirty.is_empty());
-
-    std::fs::write(&cfg, format!("plugins:\n{p_a_mod}{p_b}")).unwrap();
-    let modified = reload_dev_specs_on_watch_batch(&[], true, cfg_s, &build_opts, &env_opts, &env_map, &[], &[]).await.unwrap().unwrap();
-    let (mod_changed, mod_dirty) = diff_plugin_specs(&reloaded, &modified);
-    assert!(mod_changed && mod_dirty.iter().map(|s| s.id.as_str()).collect::<Vec<_>>() == vec!["plug-a"]);
-
-    std::fs::write(&cfg, format!("plugins:\n{p_a_mod}")).unwrap();
-    let removed = reload_dev_specs_on_watch_batch(&[], true, cfg_s, &build_opts, &env_opts, &env_map, &[], &[]).await.unwrap().unwrap();
-    let (rem_changed, rem_dirty) = diff_plugin_specs(&modified, &removed);
-    assert!(rem_changed && rem_dirty.is_empty());
-
-    // 2. --quiet wires error log level end-to-end unless overridden
-    let qdir = TempDir::new("quiet-log-level-e2e");
-    let qcfg = qdir.path().join("cordis.yml");
-    std::fs::write(&qcfg, "[]\n").unwrap();
-    let run_case = |cli_args: &[&str], log_name: &str| {
-      let log_path = qdir.path().join(log_name);
-      let mut raw: Vec<String> = cli_args.iter().map(|s| (*s).to_owned()).collect();
-      raw.push(qcfg.to_str().unwrap().to_owned());
-      async move {
-        let (globals, rem) = extract_global_options(&raw).unwrap();
-        let CliAction::Dev(mut dev_opts) = parse_args(&rem, WorkerConfig::default()).unwrap() else { panic!("expected Dev") };
-        dev_opts.config.log_file = Some(log_path.to_string_lossy().into_owned());
-        dev_opts.config.watch = true;
-        dev_opts.config.env.env_files = vec!["../escape.env".into()];
-        dev_opts.config.env.no_env = false;
-        let env = load_cli_env_for_config(&dev_opts.config.path, &crate::common::no_env_opts(), None).unwrap();
-        assert_eq!(run_dev(*dev_opts, cordis_cli::DevExec { cli_env: Some(&env), output: globals.output_options(), ..Default::default() }, std::future::ready(())).await.unwrap(), 0);
-        std::fs::read_to_string(&log_path).unwrap_or_default()
-      }
-    };
-    assert!(run_case(&["dev", "--no-hmr", "--skip-build"], "normal.log").await.contains("skipping .env watcher candidate"));
-    assert!(!run_case(&["--quiet", "dev", "--no-hmr", "--skip-build"], "quiet.log").await.contains("skipping .env watcher candidate"));
-    assert!(run_case(&["--quiet", "dev", "--no-hmr", "--skip-build", "--log-level", "warn"], "override.log").await.contains("skipping .env watcher candidate"));
-  }
-
-  #[cfg(feature = "builder")]
-  mod bugfix_integration {
-    use std::collections::BTreeMap;
-
-    use cordis_cli::{ConfigOutput, GraphFormat, format_dependency_graph, run_manifest};
-    use cordis_cli::{DependencyGraphSnapshot, export_config_json_schema, run_check, try_collect_info};
-    use cordis_cli::{InfoOptions, ManifestAction};
-
-    use crate::common::TempDir;
-
-    #[test]
-    fn check_info_mermaid_manifest_and_schema_regressions() {
-      // 1. Check resolves overlays & env without --config overrides and fails on bad overlay
-      let dir = TempDir::new("check-overlay");
-      let (cfg, overlay) = (dir.path().join("cordis.yml"), dir.path().join("cordis.development.yml"));
-      let env_opts = crate::common::no_env_opts();
-      std::fs::write(&cfg, "plugins:\n  - id: srv\n    name: \"@cordisjs/server\"\n    config:\n      port: 3000\n").unwrap();
-      std::fs::write(&overlay, "plugins:\n  - id: srv\n    config:\n      host: \"${REQUIRED_HOST:?missing host}\"\n").unwrap();
-
-      let r_missing = run_check(
-        &cordis_cli::CheckOptions { path: cfg.to_string_lossy().into_owned(), extra_plugins: [].to_vec(), env: env_opts.clone(), config_overrides: [].to_vec(), json: false, graph: None },
-        Some(&BTreeMap::new()),
-      );
-      assert!(!r_missing.is_ok() && r_missing.diagnostics.iter().any(|d| d.message.contains("missing host") || d.message.contains("REQUIRED_HOST")));
-
-      let env = BTreeMap::from([("REQUIRED_HOST".into(), "127.0.0.1".into())]);
-      assert!(
-        run_check(
-          &cordis_cli::CheckOptions { path: cfg.to_string_lossy().into_owned(), extra_plugins: [].to_vec(), env: env_opts.clone(), config_overrides: [].to_vec(), json: false, graph: None },
-          Some(&env)
-        )
-        .is_ok()
-      );
-
-      std::fs::write(&overlay, "plugins: [unterminated\n").unwrap();
-      let r_bad = run_check(
-        &cordis_cli::CheckOptions { path: cfg.to_string_lossy().into_owned(), extra_plugins: [].to_vec(), env: env_opts.clone(), config_overrides: [].to_vec(), json: false, graph: None },
-        Some(&env),
-      );
-      assert!(!r_bad.is_ok() && r_bad.diagnostics.iter().any(|d| d.kind == "config_error"));
-
-      // 2. try_collect_info & `cordis info --config` apply overrides
-      let idir = TempDir::new("info-overrides");
-      let icfg = idir.path().join("cordis.yml");
-      std::fs::write(&icfg, "log_level: info\nmode: development\nplugins: []\n").unwrap();
-      let info = try_collect_info(&InfoOptions {
-        config_path: icfg.to_string_lossy().into_owned(),
-        log_level: None,
-        env: env_opts,
-        config_overrides: vec![("log_level".into(), "debug".into()), ("mode".into(), "staging".into())],
-        json: false,
-        graph: None,
-      })
-      .unwrap();
-      assert_eq!((info.log_level.as_str(), info.mode.as_str()), ("debug", "staging"));
-      let out = super::run_bin(&["info", "--no-env", "--json", "--config", "log_level=warn", "--config", "mode=production", icfg.to_str().unwrap()], &[]);
-      assert!(out.status.success());
-      let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-      assert_eq!((&json["log_level"], &json["mode"]), (&serde_json::json!("warn"), &serde_json::json!("production")));
-
-      // 3. Mermaid emits isolated nodes and quotes special IDs
-      let snap =
-        DependencyGraphSnapshot { nodes: vec!["@cordisjs/server".into(), "./plugins/auth.wasm".into(), "solo\"node".into()], edges: vec![("./plugins/auth.wasm".into(), "@cordisjs/server".into())] };
-      let ConfigOutput::Text(mmd) = format_dependency_graph(&snap, GraphFormat::Mermaid).unwrap() else { panic!("expected text") };
-      for tok in ["graph TD", "\"@cordisjs/server\"", "\"./plugins/auth.wasm\" --> \"@cordisjs/server\"", "\"solo\\\"node\""] {
-        assert!(mmd.contains(tok), "mermaid missing {tok}: {mmd}");
-      }
-
-      // 4. Manifest validate --json escapes special chars
-      let mdir = TempDir::new("manifest-json");
-      let weird = mdir.path().join("quoted\"name\\manifest.json");
-      std::fs::write(&weird, r#"{"name":"demo"}"#).unwrap();
-      let _ = run_manifest(&ManifestAction::Validate { path: weird.to_string_lossy().into_owned(), json: true });
-      let mout = super::run_bin(&["manifest", "validate", "--json", weird.to_str().unwrap()], &[]);
-      let parsed: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&mout.stdout).trim()).unwrap();
-      assert!(parsed.get("valid").is_some() && parsed["path"] == weird.to_string_lossy().as_ref());
-
-      // 5. Exported config JSON schema omits stale js, ts, populate
-      let schema: serde_json::Value = serde_json::from_str(&export_config_json_schema(None).unwrap()).unwrap();
-      let toolchains: Vec<&str> = schema["properties"]["builds"]["items"]["properties"]["toolchain"]["enum"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
-      assert_eq!(toolchains, vec!["auto", "rust"]);
-      let env_schema: serde_json::Value = serde_json::from_str(&export_config_json_schema(Some("@cordisjs/env")).unwrap()).unwrap();
-      assert!(!env_schema["properties"].as_object().unwrap().contains_key("populate"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn build_propagates_dotenv_variables_into_spawned_child_processes() {
-      use std::os::unix::fs::PermissionsExt;
-
-      let dir = TempDir::new("build-dotenv");
-      let plugin_dir = dir.path().join("my-plugin");
-      std::fs::create_dir_all(&plugin_dir).unwrap();
-      dir.write_file(".env", "BUILD_MARKER_FROM_DOTENV=hello-from-dotenv\n");
-
-      let (script, captured, out_wasm) = (plugin_dir.join("build.sh"), dir.path().join("captured-env.txt"), dir.path().join("dist/my-plugin.wasm"));
-      std::fs::write(
-        &script,
-        format!(
-          "#!/bin/sh\nset -e\nprintf '%s' \"$BUILD_MARKER_FROM_DOTENV\" > '{}'\nmkdir -p '{}'\nprintf '\\000asm\\015\\000\\001\\000' > '{}'\n",
-          captured.display(),
-          out_wasm.parent().unwrap().display(),
-          out_wasm.display()
-        ),
-      )
-      .unwrap();
-      std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-      let cfg = dir.path().join("cordis.yml");
-      std::fs::write(&cfg, "plugins:\n  - id: my-plugin\n    name: ./dist/my-plugin.wasm\n    source: ./my-plugin\n    build:\n      - sh\n      - ./build.sh\n").unwrap();
-      let out = std::process::Command::new(env!("CARGO_BIN_EXE_cordis")).current_dir(dir.path()).args(["build", cfg.to_str().unwrap()]).output().unwrap();
-      assert!(out.status.success(), "stdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-      assert_eq!(std::fs::read_to_string(&captured).unwrap(), "hello-from-dotenv");
+    for &tok in extra {
+      assert!(out.contains(tok), "missing `{tok}` in {sh} completions");
     }
   }
 }
 
-mod scaffold {
-  //! Consolidated CLI scaffold (`cordis new`) tests.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn global_options_extraction_color_and_short_flag_clusters() {
+  type Case<'a> = (&'a [&'a str], Option<&'a str>, bool, ColorChoice, &'a [&'a str]);
+  let cases: &[Case<'_>] = &[
+    (&["-C", "/tmp/a", "check"], Some("/tmp/a"), false, ColorChoice::Auto, &["check"]),
+    (&["-C=/tmp/a", "--cwd", "sub", "--cwd=leaf", "run"], Some("/tmp/a/sub/leaf"), false, ColorChoice::Auto, &["run"]),
+    (&["-C", "rel", "-C", "/abs", "info"], Some("/abs"), false, ColorChoice::Auto, &["info"]),
+    (&["--", "-C", "/nope"], None, false, ColorChoice::Auto, &["--", "-C", "/nope"]),
+    (&["run", "-C", "foo"], Some("foo"), false, ColorChoice::Auto, &["run"]),
+    (&["run", "--log-file", "-C", "app.yml"], None, false, ColorChoice::Auto, &["run", "--log-file", "-C", "app.yml"]),
+    (&["check", "app.yml", "-C", "/tmp/proj", "-q", "--color", "always"], Some("/tmp/proj"), true, ColorChoice::Always, &["check", "app.yml"]),
+    (&["--color=never", "--quiet", "run", "a.yml", "--", "-C", "/nope", "-q", "--color", "always"], None, true, ColorChoice::Never, &["run", "a.yml", "--", "-C", "/nope", "-q", "--color", "always"]),
+    (&["build", "-p", "-q", "--plugin", "-C", "-m", "--color", "-pquick"], None, false, ColorChoice::Auto, &["build", "-p", "-q", "--plugin", "-C", "-m", "--color", "-pquick"]),
+    (&["-qv"], None, true, ColorChoice::Auto, &["-v"]),
+    (&["init", "-yq", "-C", "/tmp/init-dir"], Some("/tmp/init-dir"), true, ColorChoice::Auto, &["init", "-y"]),
+    (&["-qC/tmp/a", "check"], Some("/tmp/a"), true, ColorChoice::Auto, &["check"]),
+    (&["-qC=/tmp/b", "check"], Some("/tmp/b"), true, ColorChoice::Auto, &["check"]),
+    (&["-qC", "/tmp/c", "check"], Some("/tmp/c"), true, ColorChoice::Auto, &["check"]),
+    (&["run", "-wC", "/tmp/app"], Some("/tmp/app"), false, ColorChoice::Auto, &["run", "-w"]),
+    (&["run", "-wC/tmp/app"], Some("/tmp/app"), false, ColorChoice::Auto, &["run", "-w"]),
+    (&["run", "-qC", "/tmp/app"], Some("/tmp/app"), true, ColorChoice::Auto, &["run"]),
+    (&["-qC/tmp/dir", "run"], Some("/tmp/dir"), true, ColorChoice::Auto, &["run"]),
+    (&["run", "-qC/tmp/dir"], Some("/tmp/dir"), true, ColorChoice::Auto, &["run"]),
+    (&["-qC", "/tmp/dir", "check"], Some("/tmp/dir"), true, ColorChoice::Auto, &["check"]),
+    (&["-qC=/tmp/dir", "check"], Some("/tmp/dir"), true, ColorChoice::Auto, &["check"]),
+    (&["-C/tmp/dir-q", "check"], Some("/tmp/dir-q"), false, ColorChoice::Auto, &["check"]),
+  ];
+  for &(args, cwd, quiet, color, rest) in cases {
+    let (g, rem) = extract_global_options(&sv(args)).unwrap_or_else(|e| panic!("failed for {args:?}: {e}"));
+    assert_eq!(g.cwd.as_deref(), cwd.map(Path::new), "cwd mismatch for {args:?}");
+    assert_eq!(g.quiet, quiet, "quiet mismatch for {args:?}");
+    assert_eq!(g.color, color, "color mismatch for {args:?}");
+    assert_eq!(rem, sv(rest), "rest mismatch for {args:?}");
+  }
 
-  #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
-  mod integration {
-    use std::io::Write;
-    use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
+  match parse_args(&sv(&["run", "-w"]), WorkerConfig::default()).unwrap() {
+    CliAction::Run(o) => assert!(o.config.watch && o.config.path == "./cordis.yml"),
+    other => panic!("expected Run, got {other:?}"),
+  }
 
-    use cordis_cli::{CreateArgs, to_valid_cargo_name, validate_template_rel_path};
-    use cordis_cli::{ScaffoldOptions, run_scaffold_with_args};
+  for bad in [&["-C"][..], &["--cwd="], &["run", "-wC"], &["-qC"], &["run", "-qC"], &["-qC="], &["run", "-wC="]] {
+    assert!(matches!(extract_global_options(&sv(bad)), Err(CliError::Syntax(_))), "expected syntax error for {bad:?}");
+  }
 
-    use crate::common::TempDir;
+  let err = extract_global_options(&sv(&["check", "--color", "alwayz"])).unwrap_err().to_string();
+  assert!(err.contains("auto, always, never") && err.contains("Did you mean 'always'?"));
 
-    struct CliRes {
-      code: i32,
-      stdout: String,
-      stderr: String,
-      output: String,
-      cwd: PathBuf,
-      _dir: Option<TempDir>,
+  assert!(ColorChoice::Auto.use_color(true, None));
+  assert!(ColorChoice::Auto.use_color(true, Some("")));
+  assert!(!ColorChoice::Auto.use_color(true, Some("1")));
+  assert!(!ColorChoice::Auto.use_color(false, None));
+  assert!(ColorChoice::Always.use_color(false, Some("1")));
+  assert!(!ColorChoice::Never.use_color(true, None));
+
+  assert!(format_error_with_color("check", "bad flag", true).contains("\x1b[1;31m"));
+  assert!(!format_error_with_color("check", "bad flag", false).contains("\x1b["));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn parse_args_core_commands_aliases_flags_rotation_and_clustering() {
+  match parse_args(&sv(&["check", "app.yml", "--json", "--mode", "production"]), WorkerConfig::default()).unwrap() {
+    CliAction::Check(o) => assert!(o.path == "app.yml" && o.json && o.env.mode.as_deref() == Some("production")),
+    other => panic!("unexpected: {other:?}"),
+  }
+  match parse_args(&sv(&["check", "--env-prefix", "MYAPP_", "--no-env", "cordis.yml"]), WorkerConfig::default()).unwrap() {
+    CliAction::Check(o) => assert_eq!(o.env.env_prefix.as_deref(), Some("MYAPP_")),
+    other => panic!("unexpected: {other:?}"),
+  }
+  match parse_args(&sv(&["check", "--no-env-prefix", "cordis.yml"]), WorkerConfig::default()).unwrap() {
+    CliAction::Check(o) => assert_eq!(o.env.env_prefix, None),
+    other => panic!("unexpected: {other:?}"),
+  }
+  match parse_args(&sv(&["build", "--release", "-j", "4", "--world", "plugin"]), WorkerConfig::default()).unwrap() {
+    CliAction::Build(o) => assert!(o.build.release && o.build.jobs == Some(4) && o.build.world.as_deref() == Some("plugin")),
+    other => panic!("unexpected: {other:?}"),
+  }
+  match parse_args(&sv(&["build", "--world", "wasi-http"]), WorkerConfig::default()).unwrap() {
+    CliAction::Build(o) => assert_eq!(o.build.world.as_deref(), Some("wasi-http")),
+    other => panic!("unexpected: {other:?}"),
+  }
+  match parse_args(&sv(&["build", "app.yml", "-p", "alpha", "--plugin", "beta", "--plugin=gamma", "--json"]), WorkerConfig::default()).unwrap() {
+    CliAction::Build(o) => assert!(o.path == "app.yml" && o.plugins == vec!["alpha", "beta", "gamma"] && o.json),
+    other => panic!("unexpected: {other:?}"),
+  }
+  for bad in [&["build", "--world", "plugin-with-schema"][..], &["build", "-j", "0"], &["run", "--wasm", "bad.node"]] {
+    assert!(parse_args(&sv(bad), WorkerConfig::default()).is_err(), "expected error for {bad:?}");
+  }
+
+  // Log rotation & max-files validation
+  for (subcmd, spec, expected) in [("run", "none", "none"), ("run", "DAILY", "daily"), ("start", "size:10mb", "size:10mb"), ("run", "daily-or-size:64kb", "daily-or-size:64kb")] {
+    match parse_args(&sv(&[subcmd, "--log-file", "app.log", "--log-rotate", spec, "--log-max-files", "4"]), WorkerConfig::default()).unwrap() {
+      CliAction::Run(o) => assert!(o.config.log_file.as_deref() == Some("app.log") && o.config.log_rotate.as_deref() == Some(expected) && o.config.log_max_files == Some(4)),
+      other => panic!("unexpected: {other:?}"),
     }
+  }
+  for bad in [&["run", "--log-file", "app.log", "--log-rotate", "hourly"][..], &["run", "--log-file", "app.log", "--log-rotate", "size:0"], &["run", "--log-file", "app.log", "--log-max-files", "0"]] {
+    assert!(matches!(parse_args(&sv(bad), WorkerConfig::default()), Err(CliError::Syntax(_))));
+  }
+  for args in [&["run", "--log-rotate", "daily"][..], &["start", "--log-rotate", "size:1mb"], &["run", "--log-max-files", "5"], &["run", "--log-file", "   ", "--log-rotate", "daily"]] {
+    assert!(parse_args(&sv(args), WorkerConfig::default()).unwrap_err().to_string().contains("--log-file"));
+  }
 
-    fn run_in(cwd: &Path, args: &[&str], stdin_data: Option<&str>) -> CliRes {
-      let mut child = Command::new(env!("CARGO_BIN_EXE_cordis")).current_dir(cwd).arg("new").args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-      if let (Some(mut stdin), Some(data)) = (child.stdin.take(), stdin_data) {
-        let _ = stdin.write_all(data.as_bytes());
-      }
-      let out = child.wait_with_output().unwrap();
-      let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
-      let output = format!("{stdout}{stderr}");
-      CliRes { code: out.status.code().unwrap_or(1), stdout, stderr, output, cwd: cwd.to_path_buf(), _dir: None }
+  // Option value aliases & case-insensitive templates
+  assert!(matches!(parse_args(&sv(&["config", "--format", "yml"]), WorkerConfig::default()).unwrap(), CliAction::Config(o) if o.format == ConfigFormat::Yaml));
+  assert!(matches!(parse_args(&sv(&["info", "--graph", "mmd"]), WorkerConfig::default()).unwrap(), CliAction::Info(o) if o.graph == Some(GraphFormat::Mermaid)));
+  assert!(matches!(parse_args(&sv(&["check", "--graph", "graphviz"]), WorkerConfig::default()).unwrap(), CliAction::Check(o) if o.graph == Some(GraphFormat::Dot)));
+  match parse_args(&sv(&["run", "--log-format", "text", "--wasm-profile", "strict"]), WorkerConfig::default()).unwrap() {
+    CliAction::Run(o) => assert!(o.config.log_format == Some(OutputFormat::Pretty) && o.config.wasm_profile == Some(WasmResourceProfile::Minimal)),
+    other => panic!("unexpected: {other:?}"),
+  }
+  assert!(matches!(parse_args(&sv(&["dev", "--wasm-profile", "balanced"]), WorkerConfig::default()).unwrap(), CliAction::Dev(o) if o.config.wasm_profile == Some(WasmResourceProfile::Standard)));
+  assert!(matches!(parse_args(&sv(&["run", "--wasm-profile", "permissive"]), WorkerConfig::default()).unwrap(), CliAction::Run(o) if o.config.wasm_profile == Some(WasmResourceProfile::Polyglot)));
+  assert_eq!(BuiltinTemplate::from_name("RUST-APP"), Some(BuiltinTemplate::RustApp));
+  assert_eq!(BuiltinTemplate::from_name(" Wasm-Plugin "), Some(BuiltinTemplate::WasmPlugin));
+  assert!(matches!(parse_args(&sv(&["init", "my-app", "--template", "RUST-APP"]), WorkerConfig::default()).unwrap(), CliAction::Init(o) if o.template.as_deref() == Some("RUST-APP")));
+
+  // Version flags, info/doctor sibling flags
+  for flag in ["-v", "-V", "--version", "-qv"] {
+    match parse_args(&sv(&[flag]), WorkerConfig::default()).unwrap() {
+      CliAction::Output(out) => assert!(out.contains(cordis_cli::CORDIS_VERSION)),
+      other => panic!("expected Output for {flag}, got {other:?}"),
     }
+  }
+  assert!(matches!(parse_args(&sv(&["info", "--env-prefix", "MYAPP_"]), WorkerConfig::default()).unwrap(), CliAction::Info(o) if o.env.env_prefix.as_deref() == Some("MYAPP_")));
+  assert!(matches!(parse_args(&sv(&["info", "--no-env-prefix"]), WorkerConfig::default()).unwrap(), CliAction::Info(o) if o.env.env_prefix.is_none()));
+  assert!(matches!(parse_args(&sv(&["info", "--env-prefix", "X_", "--no-env-prefix"]), WorkerConfig::default()), Err(CliError::Syntax(_))));
+  assert!(matches!(parse_args(&sv(&["doctor", "--target", "wasm32-wasip2"]), WorkerConfig::default()).unwrap(), CliAction::Doctor(o) if o.target.as_deref() == Some("wasm32-wasip2")));
 
-    fn run_cli(args: &[&str], stdin_data: Option<&str>) -> CliRes {
-      let dir = TempDir::new("run");
-      let mut res = run_in(&dir, args, stdin_data);
-      res._dir = Some(dir);
-      res
-    }
+  // Strict positional arity across subcommands
+  let extra_cases: &[&[&str]] = &[
+    &["help", "run", "extra"],
+    &["init", "dir1", "extra"],
+    &["new", "app1", "extra"],
+    &["run", "a.yml", "extra"],
+    &["dev", "a.yml", "extra"],
+    &["build", "a.yml", "extra"],
+    &["info", "a.yml", "extra"],
+    &["check", "a.yml", "extra"],
+    &["config", "a.yml", "extra"],
+    &["doctor", "a.yml", "extra"],
+    &["keygen", "extra"],
+    &["sign-wasm", "a.wasm", "extra", "--key", "k.sk"],
+    &["sign-ledger", "l.bin", "extra", "--key", "k.sk"],
+    &["verify-ledger", "l.bin", "extra"],
+    &["verify-wasm", "a.wasm", "extra"],
+    &["wit", "export", "extra"],
+    &["schema", "extra"],
+    &["manifest", "validate", "m.json", "extra"],
+    &["completions", "bash", "extra"],
+  ];
+  for &args in extra_cases {
+    let err = parse_args(&sv(args), WorkerConfig::default()).expect_err(&format!("expected syntax error for {args:?}"));
+    assert!(matches!(err, CliError::Syntax(_)) && err.to_string().contains("unexpected argument `extra`"), "{args:?}: {err}");
+  }
 
-    #[test]
-    fn dry_run_force_symlink_ancestors_and_git_behaviors() {
-      // 1. Dry-run (fresh, existing with --force, non-empty without --force)
-      let r1 = run_cli(&["demo", "--template", "rust-app", "--dry-run"], None);
-      assert_eq!(r1.code, 0, "{}", r1.output);
-      for tok in ["Dry run (no files will be modified)", "Template: rust-app (built-in offline)", "demo/Cargo.toml", "demo/src/main.rs", "demo/cordis.yml"] {
-        assert!(r1.stdout.contains(tok));
-      }
-      assert!(!r1.cwd.join("demo").exists());
+  // OptSpec values validation & typo suggestions
+  let suggestion_cases: &[(&[&str], &str, &str)] = &[
+    (&["run", "--log-level", "inf"], "trace, debug, info, warn, error, silent", "Did you mean 'info'?"),
+    (&["run", "--log-format", "jsn"], "pretty, json", "Did you mean 'json'?"),
+    (&["run", "--wasm-profile", "minmal"], "minimal, standard, polyglot", "Did you mean 'minimal'?"),
+    (&["config", "--format", "jsn"], "yaml, json, postcard", "Did you mean 'json'?"),
+    (&["info", "--graph", "mermid"], "dot, mermaid, postcard", "Did you mean 'mermaid'?"),
+    (&["schema", "--service", "servr"], "server, http, env, template, wasm-manifest", "Did you mean 'server'?"),
+    (&["new", "demo", "--template", "wasm-plugn"], "rust-app, wasm-plugin", "Did you mean 'wasm-plugin'?"),
+    (&["build", "--world", "plugn"], "plugin", "Did you mean 'plugin'?"),
+    (&["--color", "nevr"], "auto, always, never", "Did you mean 'never'?"),
+    (&["chek"], "check", "Did you mean 'check'?"),
+    (&["help", "chek"], "check", "Did you mean 'check'?"),
+    (&["wit", "exprt"], "export", "Did you mean 'export'?"),
+    (&["manifest", "valdate", "m.json"], "compile, inspect, validate", "Did you mean 'validate'?"),
+    (&["completions", "bsh"], "bash, zsh, fish, powershell", "Did you mean 'bash'?"),
+    (&["check", "--jso"], "--json", "did you mean `--json`?"),
+  ];
+  for &(args, expected_choices, expected_hint) in suggestion_cases {
+    let msg = parse_args(&sv(args), WorkerConfig::default()).expect_err(&format!("expected error for {args:?}")).to_string();
+    assert!(msg.contains(expected_choices) && msg.contains(expected_hint), "for {args:?} got: {msg}");
+  }
 
-      let cwd2 = TempDir::new("dry-run-existing");
-      std::fs::create_dir_all(cwd2.join("demo/.git")).unwrap();
-      std::fs::write(cwd2.join("demo/keep.txt"), "do-not-delete").unwrap();
-      let r2 = run_in(&cwd2, &["demo", "--template", "wasm-plugin", "--dry-run", "--force"], None);
-      assert_eq!(r2.code, 0, "{}", r2.output);
-      assert!(r2.stdout.contains("overwrite non-empty directory \"demo\"") && r2.stdout.contains("demo/src/lib.rs"));
-      assert_eq!(std::fs::read_to_string(r2.cwd.join("demo/keep.txt")).unwrap(), "do-not-delete");
-      assert!(!r2.cwd.join("demo/Cargo.toml").exists());
+  // Short-flag clustering positive & boundary cases
+  for args in [&["new", "demo", "-yt", "wasm-plugin"][..], &["new", "demo", "-yt=wasm-plugin"]] {
+    assert!(matches!(parse_args(&sv(args), WorkerConfig::default()).unwrap(), CliAction::New(o) if o.yes && o.template.as_deref() == Some("wasm-plugin")));
+  }
+  assert!(matches!(parse_args(&sv(&["new", "demo", "-fytwasm-plugin"]), WorkerConfig::default()).unwrap(), CliAction::New(o) if o.forced && o.yes && o.template.as_deref() == Some("wasm-plugin")));
+  assert!(matches!(parse_args(&sv(&["keygen", "-fs", "my.sk"]), WorkerConfig::default()).unwrap(), CliAction::Keygen(o) if o.force && o.out_secret == "my.sk"));
+  assert!(matches!(parse_args(&sv(&["keygen", "-fs-p"]), WorkerConfig::default()).unwrap(), CliAction::Keygen(o) if o.force && o.out_secret == "-p"));
+  assert!(matches!(parse_args(&sv(&["build", "-p日本語"]), WorkerConfig::default()).unwrap(), CliAction::Build(o) if o.plugins == vec!["日本語".to_string()]));
+  assert!(matches!(parse_args(&sv(&["new", "demo", "-yyf"]), WorkerConfig::default()).unwrap(), CliAction::New(o) if o.yes && o.forced));
+  assert!(matches!(parse_args(&sv(&["new", "--", "-yt"]), WorkerConfig::default()).unwrap(), CliAction::New(o) if o.project.as_deref() == Some("-yt") && !o.yes && o.template.is_none()));
 
-      let cwd3 = TempDir::new("dry-run-non-empty-fail");
-      std::fs::create_dir_all(cwd3.join("demo")).unwrap();
-      std::fs::write(cwd3.join("demo/keep.txt"), "safe").unwrap();
-      let r3 = run_in(&cwd3, &["demo", "--template", "rust-app", "--yes", "--dry-run"], None);
-      assert!(r3.code == 1 && r3.stderr.contains("is not empty") && std::fs::read_to_string(r3.cwd.join("demo/keep.txt")).unwrap() == "safe");
+  let bad_cluster = parse_args(&sv(&["new", "demo", "-yt", "wasm-plugn"]), WorkerConfig::default()).unwrap_err().to_string();
+  assert!(bad_cluster.contains("rust-app, wasm-plugin") && bad_cluster.contains("Did you mean 'wasm-plugin'?"));
+  assert!(parse_args(&sv(&["new", "demo", "-yt"]), WorkerConfig::default()).is_err());
+  for bad in [&["new", "demo", "-yz"][..], &["new", "demo", "-zy"], &["-qz"], &["new", "demo", "-yé"]] {
+    assert!(parse_args(&sv(bad), WorkerConfig::default()).unwrap_err().to_string().contains("unknown option"));
+  }
+  assert!(parse_args(&sv(&["keygen", "-fs"]), WorkerConfig::default()).unwrap_err().to_string().contains("requires a value"));
+}
 
-      // 2. --force / -f clears non-.git entries and preserves .git
-      for flag in ["--force", "-f"] {
-        let cwd = TempDir::new("force-alias");
-        std::fs::create_dir_all(cwd.join("demo/.git")).unwrap();
-        std::fs::write(cwd.join("demo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        std::fs::write(cwd.join("demo/stale.txt"), "old").unwrap();
-        let r = run_in(&cwd, &["demo", "--template", "rust-app", "--yes", flag], None);
-        assert_eq!(r.code, 0, "flag {flag}: {}", r.output);
-        assert!(!r.cwd.join("demo/stale.txt").exists() && r.cwd.join("demo/Cargo.toml").exists() && r.cwd.join("demo/src/main.rs").exists());
-        assert_eq!(std::fs::read_to_string(r.cwd.join("demo/.git/HEAD")).unwrap(), "ref: refs/heads/main\n");
-      }
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "builder")]
+#[test]
+fn subprocess_cwd_exit_codes_quiet_color_and_keygen_scaffold_flags() {
+  let dir = TestProject::new("cli-globals");
+  let d = dir.path().to_str().unwrap();
+  dir.write_file("cordis.yml", "plugins: []\n");
 
-      // 3. Refuses symlink target & git init via API (unix)
-      #[cfg(unix)]
-      {
-        use std::os::unix::fs::symlink;
-        let cwd = TempDir::new("symlink-target");
-        std::fs::create_dir_all(cwd.join("real-dir")).unwrap();
-        std::fs::write(cwd.join("real-dir/keep.txt"), "untouched").unwrap();
-        symlink(cwd.join("real-dir"), cwd.join("linked-app")).unwrap();
-        let r = run_in(&cwd, &["linked-app", "--yes", "--force"], None);
-        assert!(r.code == 1 && r.stderr.contains("symlink") && std::fs::read_to_string(r.cwd.join("real-dir/keep.txt")).unwrap() == "untouched");
+  // -C before and after subcommand, nonexistent dir, init --dry-run
+  for args in [&["-C", d, "check"][..], &["check", "-C", d]] {
+    let out = run_bin(args, &[]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("OK:"));
+  }
+  assert!(!run_bin(&["--cwd", "/nonexistent-cordis-dir-xyz-999", "check"], &[]).status.success());
+  let init_dir = TestProject::new("cwd-init");
+  assert!(run_bin(&["--cwd", init_dir.path().to_str().unwrap(), "init", "--yes", "--dry-run"], &[]).status.success());
 
-        let gcwd = TempDir::new("git-api");
-        assert_eq!(run_scaffold_with_args(ScaffoldOptions::default(), CreateArgs { project: Some("git-app".into()), yes: true, git: true, ..Default::default() }, &gcwd), 0);
-        assert!(gcwd.join("git-app/.git").is_dir());
-      }
+  // -V succeeds, syntax errors exit 2, runtime errors exit 1
+  let v_out = run_bin(&["-V"], &[]);
+  assert!(v_out.status.success() && String::from_utf8_lossy(&v_out.stdout).contains(cordis_cli::CORDIS_VERSION));
+  for args in [&["--unknown-flag"][..], &["check", "a.yml", "extra"], &["keygen", "extra"]] {
+    assert_eq!(run_bin(args, &[]).status.code(), Some(2), "expected exit 2 for {args:?}");
+  }
+  let missing = dir.path().join("does-not-exist.yml");
+  assert_eq!(run_bin(&["check", missing.to_str().unwrap()], &[]).status.code(), Some(1));
 
-      // 4. Refuses to overwrite non-empty cwd or ancestors in all modes
-      let base = TempDir::new("refuse-ancestors");
-      let (parent, workdir) = (base.join("workspace"), base.join("workspace/app"));
-      std::fs::create_dir_all(&workdir).unwrap();
-      std::fs::write(parent.join("parent-keep.txt"), "parent-safe").unwrap();
-      std::fs::write(workdir.join("keep.txt"), "cwd-safe").unwrap();
-      let ancestor_abs = parent.to_string_lossy().into_owned();
-      let targets = [
-        ".",
-        "..",
-        "../app",
-        ancestor_abs.as_str(),
-        #[cfg(unix)]
-        "/",
-      ];
-      for target in targets {
-        for (args, stdin, expect_menu) in [
-          (&[target, "--template", "rust-app", "--yes", "--force"][..], None, false),
-          (&[target, "--template", "rust-app", "--dry-run", "--force"], None, false),
-          (&[target, "--template", "rust-app"], Some("y\n"), true),
-        ] {
-          let r = run_in(&workdir, args, stdin);
-          assert_eq!(r.code, 1, "target {target:?}: {}", r.output);
-          assert!(r.stderr.contains("ancestor directory"), "target {target:?}: {}", r.stderr);
-          if expect_menu {
-            assert!(r.stdout.contains("Select an action"), "target {target:?}: {}", r.stdout);
-          }
-        }
-      }
-      assert_eq!(std::fs::read_to_string(workdir.join("keep.txt")).unwrap(), "cwd-safe");
-      assert_eq!(std::fs::read_to_string(parent.join("parent-keep.txt")).unwrap(), "parent-safe");
-      assert!(!workdir.join("Cargo.toml").exists() && !parent.join("Cargo.toml").exists());
+  // --quiet / -q suppresses routine output while keeping errors visible
+  for args in [&["check", "-q", "-C", d][..], &["build", "--quiet", "--cwd", d]] {
+    let out = run_bin(args, &[]);
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).trim().is_empty());
+  }
+  let q_err = run_bin(&["check", "-q", missing.to_str().unwrap()], &[]);
+  assert_eq!(q_err.status.code(), Some(1));
+  assert!(!String::from_utf8_lossy(&q_err.stderr).trim().is_empty());
 
-      // 5. Allows scaffolding into empty `.` and non-empty sibling
-      let empty_cwd = TempDir::new("empty-dot");
-      let r_dot = run_in(&empty_cwd, &[".", "--template", "rust-app", "--yes"], None);
-      assert!(r_dot.code == 0 && r_dot.cwd.join("Cargo.toml").exists() && r_dot.cwd.join("cordis.yml").exists() && r_dot.cwd.join("src/main.rs").exists());
+  // --color always / never / auto + NO_COLOR
+  let c_always = run_bin(&["check", "--color", "always", "-C", d], &[("NO_COLOR", "1")]);
+  assert!(c_always.status.success() && String::from_utf8_lossy(&c_always.stdout).contains("\x1b["));
+  let c_err = run_bin(&["--color", "always", "--unknown-flag"], &[("NO_COLOR", "1")]);
+  assert_eq!(c_err.status.code(), Some(2));
+  assert!(String::from_utf8_lossy(&c_err.stderr).contains("\x1b[1;31m"));
+  let c_never = run_bin(&["check", "--color", "never", "-C", d], &[]);
+  assert!(c_never.status.success() && !String::from_utf8_lossy(&c_never.stdout).contains("\x1b["));
+  let c_auto = run_bin(&["check", "--color", "auto", "-C", d], &[("NO_COLOR", "1")]);
+  assert!(c_auto.status.success() && !String::from_utf8_lossy(&c_auto.stdout).contains("\x1b["));
 
-      let sbase = TempDir::new("sibling-overwrite");
-      let (sibling, swd) = (sbase.join("app"), sbase.join("app2"));
-      std::fs::create_dir_all(&sibling).unwrap();
-      std::fs::create_dir_all(&swd).unwrap();
-      std::fs::write(sibling.join("old.txt"), "stale").unwrap();
-      std::fs::write(swd.join("cwd.txt"), "keep-me").unwrap();
-      let r_sib = run_in(&swd, &["../app", "--template", "wasm-plugin", "--yes", "--force"], None);
-      assert!(r_sib.code == 0 && !sibling.join("old.txt").exists() && sibling.join("Cargo.toml").exists() && sibling.join("cordis.yml").exists() && sibling.join("src/lib.rs").exists());
-      assert_eq!(std::fs::read_to_string(swd.join("cwd.txt")).unwrap(), "keep-me");
-    }
+  // Build summary quiet/color formatting helper
+  let sum = BuildSummary {
+    outcomes: vec![
+      PluginBuildOutcome::Success(PluginBuildSuccess { id: "alpha".into(), output_path: PathBuf::from("dist/alpha.wasm"), bytes: 128, duration_ms: 12, signed: false }),
+      PluginBuildOutcome::Failed { id: "beta".into(), error: BuildError::Message("compile failed".into()) },
+    ],
+  };
+  let (q_out, q_err_lines) = format_build_summary_lines(&sum, true, false, false);
+  assert!(q_out.is_empty() && q_err_lines.len() == 1 && q_err_lines[0].contains("Failed to build beta: compile failed"));
+  let (c_out_lines, c_err_lines) = format_build_summary_lines(&sum, false, true, true);
+  assert!(c_out_lines[0].contains("\x1b[32mBuilt\x1b[0m") && c_err_lines[0].contains("\x1b[1;31mFailed to build beta:\x1b[0m"));
 
-    #[test]
-    fn interactive_eof_template_picker_and_non_empty_dot() {
-      // 1. EOF on project name, template picker, non-empty dir, existing file
-      let r1 = run_cli(&[], Some(""));
-      assert!(r1.code == 1 && r1.stderr.contains("--yes") && std::fs::read_dir(&r1.cwd).unwrap().next().is_none());
+  // Keygen defaults + custom paths + scaffold --git / --ignore-existing / --force mutual exclusion
+  let key_dir = TestProject::new("cwd-keygen");
+  let kd = key_dir.path().to_str().unwrap();
+  assert!(run_bin(&["-C", kd, "keygen"], &[]).status.success());
+  assert!(key_dir.path().join("cordis.ml-dsa-65.sk").is_file() && key_dir.path().join("cordis.ml-dsa-65.pk").is_file());
+  assert!(run_bin(&["-C", kd, "keygen", "--out-secret", "custom.sk", "--out-public", "custom.pk"], &[]).status.success());
+  assert!(key_dir.path().join("custom.sk").is_file() && key_dir.path().join("custom.pk").is_file());
 
-      let r2 = run_cli(&["cancelled"], Some(""));
-      assert!(r2.code == 1 && r2.stderr.contains("--template") && r2.stderr.contains("--yes") && !r2.cwd.join("cancelled").exists());
+  let scaf_dir = TestProject::new("cwd-scaf");
+  let new_out = run_bin(&["-C", scaf_dir.path().to_str().unwrap(), "new", "demo-plug", "--template", "wasm-plugin", "--yes", "--git"], &[]);
+  assert!(new_out.status.success());
+  let stdout = String::from_utf8_lossy(&new_out.stdout);
+  assert!(stdout.contains("./cordis.ml-dsa-65.sk") && stdout.contains("./cordis.ml-dsa-65.pk") && scaf_dir.path().join("demo-plug/.git").is_dir());
 
-      let cwd3 = TempDir::new("eof-overwrite");
-      std::fs::create_dir_all(cwd3.join("existing")).unwrap();
-      std::fs::write(cwd3.join("existing/keep.txt"), "important").unwrap();
-      let r3 = run_in(&cwd3, &["existing", "--template", "rust-app"], Some(""));
-      assert!(r3.code == 1 && r3.stderr.contains("--force") && !r3.stderr.contains("--forced") && !r3.stderr.contains("--yes"));
-      assert_eq!(std::fs::read_to_string(r3.cwd.join("existing/keep.txt")).unwrap(), "important");
-      assert!(!r3.cwd.join("existing/Cargo.toml").exists());
+  let keep_dir = TestProject::new("cwd-keep");
+  let kpd = keep_dir.path().to_str().unwrap();
+  std::fs::create_dir_all(keep_dir.path().join("proj")).unwrap();
+  std::fs::write(keep_dir.path().join("proj/existing.txt"), "keep-me").unwrap();
+  let both = run_bin(&["-C", kpd, "new", "proj", "--yes", "--force", "--ignore-existing"], &[]);
+  assert!(!both.status.success());
+  let both_err = String::from_utf8_lossy(&both.stderr);
+  assert!(both_err.contains("--force") && both_err.contains("--ignore-existing"));
+  assert!(run_bin(&["-C", kpd, "new", "proj", "--yes", "--ignore-existing"], &[]).status.success());
+  assert_eq!(std::fs::read_to_string(keep_dir.path().join("proj/existing.txt")).unwrap(), "keep-me");
+  assert!(keep_dir.path().join("proj/cordis.yml").is_file());
+  assert!(run_bin(&["-C", kpd, "new", "proj", "--yes", "--force"], &[]).status.success());
+  assert!(!keep_dir.path().join("proj/existing.txt").exists() && keep_dir.path().join("proj/cordis.yml").is_file());
+}
 
-      let cwd4 = TempDir::new("eof-overwrite-file");
-      std::fs::write(cwd4.join("existing-file"), "keep me").unwrap();
-      let r4 = run_in(&cwd4, &["existing-file", "--template", "rust-app"], Some(""));
-      assert!(r4.code == 1 && r4.stderr.contains("--force") && !r4.stderr.contains("--forced") && !r4.stderr.contains("--yes"));
-      assert!(r4.cwd.join("existing-file").is_file() && std::fs::read_to_string(r4.cwd.join("existing-file")).unwrap() == "keep me");
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn discover_config_path_walks_ancestors_prefers_yml_over_yaml_and_skips_dirs() {
+  let root = TestProject::new("discover-cfg");
+  let nested = root.path().join("a/b/c");
+  std::fs::create_dir_all(&nested).unwrap();
 
-      // 2. Interactive template picker: numeric 1 & 2, invalid retry, empty Enter default
-      let r_rust = run_cli(&["rust-demo"], Some("1\n"));
-      assert!(
-        r_rust.code == 0
-          && r_rust.stdout.contains("[1-3 or name]")
-          && r_rust.stdout.contains("rust-app")
-          && r_rust.stdout.contains("wasm-plugin")
-          && r_rust.stdout.contains("wasi-http")
-          && r_rust.cwd.join("rust-demo/src/main.rs").exists()
-      );
+  std::fs::write(root.path().join("cordis.yaml"), "[]\n").unwrap();
+  assert_eq!(discover_config_path(&nested), root.path().join("cordis.yaml").to_string_lossy());
+  std::fs::create_dir_all(root.path().join("a/cordis.yml")).unwrap();
+  assert_eq!(discover_config_path(&nested), root.path().join("cordis.yaml").to_string_lossy());
+  std::fs::write(root.path().join("cordis.yml"), "[]\n").unwrap();
+  assert_eq!(discover_config_path(&nested), root.path().join("cordis.yml").to_string_lossy());
+  std::fs::write(root.path().join("a/b/cordis.yaml"), "[]\n").unwrap();
+  assert_eq!(discover_config_path(&nested), root.path().join("a/b/cordis.yaml").to_string_lossy());
 
-      let r_wasm = run_cli(&["demo"], Some("2\n"));
-      assert!(r_wasm.code == 0 && r_wasm.stdout.contains("Select a template:") && r_wasm.cwd.join("demo/src/lib.rs").exists() && r_wasm.cwd.join("demo/cordis.yml").exists());
-      for tok in ["  cordis dev", "  cordis build", "  cordis run"] {
-        assert!(r_wasm.stdout.contains(tok));
-      }
+  #[cfg(feature = "builder")]
+  {
+    let out = run_bin(&["-C", nested.to_str().unwrap(), "info", "--json"], &[]);
+    assert!(out.status.success(), "info failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("cordis.yaml"));
+  }
+}
 
-      let r_retry = run_cli(&["my-app"], Some("unknown\nrust-app\n"));
-      assert!(r_retry.code == 0 && r_retry.stderr.contains("Invalid template selection") && r_retry.cwd.join("my-app/src/main.rs").exists() && r_retry.stdout.contains("  cargo run"));
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cli_docs_match_cmd_specs_and_relative_links_exist() {
+  let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+  let repo_root = manifest_dir.parent().and_then(|p| p.parent()).expect("repo root");
+  let cli_md = std::fs::read_to_string(repo_root.join("docs/guide/essentials/cli.md")).expect("read cli.md");
 
-      let r_def = run_cli(&["srv"], Some("\n"));
-      assert!(r_def.code == 0 && r_def.cwd.join("srv/src/main.rs").exists() && r_def.stdout.contains("  cargo run"));
-
-      // 3. Interactive non-empty `.`: remove refused, ignore allowed
-      let cwd_rm = TempDir::new("interactive-dot-remove-cli");
-      std::fs::write(cwd_rm.join("keep.txt"), "safe").unwrap();
-      let r_rm = run_in(&cwd_rm, &[".", "--template", "rust-app"], Some("2\n"));
-      assert!(r_rm.code == 1 && r_rm.stderr.contains("refusing ancestor directory") && std::fs::read_to_string(cwd_rm.join("keep.txt")).unwrap() == "safe" && !cwd_rm.join("Cargo.toml").exists());
-
-      let cwd_ign = TempDir::new("interactive-dot-ignore-cli");
-      std::fs::write(cwd_ign.join("keep.txt"), "safe").unwrap();
-      let r_ign = run_in(&cwd_ign, &[".", "--template", "rust-app"], Some("3\n"));
-      assert!(r_ign.code == 0 && std::fs::read_to_string(cwd_ign.join("keep.txt")).unwrap() == "safe" && cwd_ign.join("Cargo.toml").is_file());
-    }
-
-    #[test]
-    fn scaffolds_builtin_templates_api_and_rejects_legacy_templates() {
-      // 1. Default rust-app offline
-      let r1 = run_cli(&["demo", "--yes"], None);
-      assert_eq!(r1.code, 0, "{}", r1.output);
-      let cargo1 = std::fs::read_to_string(r1.cwd.join("demo/Cargo.toml")).unwrap();
-      let main1 = std::fs::read_to_string(r1.cwd.join("demo/src/main.rs")).unwrap();
-      let tc1 = std::fs::read_to_string(r1.cwd.join("demo/rust-toolchain.toml")).unwrap();
-      let yml1 = std::fs::read_to_string(r1.cwd.join("demo/cordis.yml")).unwrap();
-      for tok in [
-        "resolver = \"3\"", "name = \"demo\"", "edition = \"2024\"", "rust-version = \"1.100.1\"", "cordis-core", "cordis-server", "ntex", "tokio", "serde", "futures-util", "postcard",
-        "unsafe_code = \"forbid\"", "overflow-checks = true", "panic = \"unwind\"",
-      ] {
-        assert!(cargo1.contains(tok), "rust-app Cargo.toml missing {tok}");
-      }
-      assert!(!cargo1.contains("regex"));
-      for tok in ["#![forbid(unsafe_code)]", "cordis_core", "cordis_server", "POSTCARD_CONTENT_TYPE", "demo"] {
-        assert!(main1.contains(tok));
-      }
-      assert!(tc1.contains("1.100.1") && yml1.contains("demo") && yml1.contains("[]"));
-      assert!(!r1.cwd.join("demo/package.json").exists() && !r1.cwd.join("demo/.yarn").exists());
-      for tok in ["  cd demo", "  cargo check", "  cargo test", "  cargo run", "  cordis check", "  cordis doctor", "  cordis run"] {
-        assert!(r1.stdout.contains(tok));
-      }
-
-      let r_exp = run_cli(&["my-svc", "--template", "rust-app", "--yes"], None);
-      assert!(r_exp.code == 0 && r_exp.cwd.join("my-svc/Cargo.toml").exists() && r_exp.cwd.join("my-svc/src/main.rs").exists() && r_exp.cwd.join("my-svc/cordis.yml").exists());
-
-      // 2. Explicit wasm-plugin offline
-      let r2 = run_cli(&["my-plugin", "--template", "wasm-plugin", "--yes"], None);
-      assert_eq!(r2.code, 0, "{}", r2.output);
-      let cargo2 = std::fs::read_to_string(r2.cwd.join("my-plugin/Cargo.toml")).unwrap();
-      let lib2 = std::fs::read_to_string(r2.cwd.join("my-plugin/src/lib.rs")).unwrap();
-      let tc2 = std::fs::read_to_string(r2.cwd.join("my-plugin/rust-toolchain.toml")).unwrap();
-      let yml2 = std::fs::read_to_string(r2.cwd.join("my-plugin/cordis.yml")).unwrap();
-      let readme2 = std::fs::read_to_string(r2.cwd.join("my-plugin/README.md")).unwrap();
-      for tok in [
-        "resolver = \"3\"", "name = \"my-plugin\"", "edition = \"2024\"", "rust-version = \"1.100.1\"", "cdylib", "cordis-package-sdk", "serde", "postcard", "unsafe_code = \"forbid\"",
-        "overflow-checks = true",
-      ] {
-        assert!(cargo2.contains(tok));
-      }
-      assert!(!cargo2.contains("regex"));
-      for tok in ["#![forbid(unsafe_code)]", "CordisPlugin", "export_plugin!", "postcard::from_bytes", "my-plugin"] {
-        assert!(lib2.contains(tok));
-      }
-      assert!(r2.cwd.join("my-plugin/tests/plugin_tests.rs").is_file() && tc2.contains("wasm32-wasip2") && !r2.cwd.join("my-plugin/package.json").exists());
-      for tok in [
-        "- id: my-plugin", "name: ./target/wasm32-wasip2/release/my_plugin.wasm", "source: .", "toolchain: rust", "profile: standard", "cordis dev", "cordis build", "cordis keygen",
-        "cordis build --release --sign-key ./cordis.ml-dsa-65.sk", "cordis run --trust-key ./cordis.ml-dsa-65.pk",
-      ] {
-        assert!(yml2.contains(tok));
-      }
-      for tok in [
-        "cordis dev", "cordis build", "cordis keygen", "cordis build --release --sign-key ./cordis.ml-dsa-65.sk", "cordis run --trust-key ./cordis.ml-dsa-65.pk", "cordis check", "cordis doctor",
-        "cargo test",
-      ] {
-        assert!(readme2.contains(tok));
-      }
-      for content in [&yml2, &readme2, &r2.stdout] {
-        assert!(!content.contains("./cordis.key") && !content.contains("./cordis.pub"));
-      }
-      for content in [&cargo2, &lib2, &tc2, &yml2, &readme2] {
-        for forbidden in ["wasm-bindgen", "wasm_bindgen", "js-sys", "serde-wasm-bindgen"] {
-          assert!(!content.contains(forbidden));
-        }
-      }
-      for tok in [
-        "  cd my-plugin", "  cargo test", "  cordis dev", "  cordis build --release --sign-key ./cordis.ml-dsa-65.sk", "  cordis check", "  cordis doctor",
-        "  cordis run --trust-key ./cordis.ml-dsa-65.pk", "  cordis run --wasm ./target/wasm32-wasip2/release/my_plugin.wasm --trust-key ./cordis.ml-dsa-65.pk",
-      ] {
-        assert!(r2.stdout.contains(tok));
-      }
-      assert!(!r2.stdout.contains("  cargo build --target wasm32-wasip2 --release"));
-
-      // 3. Public helpers, postcard round-trip, legacy template rejections
-      assert_eq!(to_valid_cargo_name("My App!"), "my-app");
-      assert!(validate_template_rel_path(".GIT/config").is_err());
-      let opts = ScaffoldOptions::default();
-      assert_eq!(opts.template, "rust-app");
-      assert_eq!(postcard::from_bytes::<ScaffoldOptions>(&postcard::to_allocvec(&opts).unwrap()).unwrap(), opts);
-      let args = CreateArgs { dry_run: true, forced: true, template: Some("wasm-plugin".into()), yes: true, project: Some("demo".into()), ..Default::default() };
-      assert_eq!(postcard::from_bytes::<CreateArgs>(&postcard::to_allocvec(&args).unwrap()).unwrap(), args);
-
-      for template in ["wasm-plugin-c", "wasm-plugin-cpp", "wasm-plugin-go", "wasm-plugin-python", "wasm-plugin-js", "wasm-plugin-ts", "wasm-plugin-ruby"] {
-        let rej = run_cli(&["legacy-demo", "--template", template, "--yes"], None);
-        assert!(rej.code == 2 && rej.stderr.contains("rust-app, wasm-plugin"));
-      }
-
-      // 4. run_scaffold_with_args direct API
-      let cwd = TempDir::new("with-args");
-      assert_eq!(run_scaffold_with_args(ScaffoldOptions::default(), CreateArgs { project: Some("lib-app".into()), template: Some("rust-app".into()), yes: true, ..Default::default() }, &cwd), 0);
-      assert!(cwd.join("lib-app/Cargo.toml").is_file() && cwd.join("lib-app/cordis.yml").is_file());
-
-      assert_eq!(
-        run_scaffold_with_args(ScaffoldOptions::default(), CreateArgs { project: Some("dry-only".into()), template: Some("wasm-plugin".into()), dry_run: true, yes: true, ..Default::default() }, &cwd),
-        0
-      );
-      assert!(!cwd.join("dry-only").exists());
-
-      let inplace = TempDir::new("with-args-inplace");
-      std::fs::create_dir_all(inplace.join(".git")).unwrap();
-      std::fs::write(inplace.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-      assert_eq!(run_scaffold_with_args(ScaffoldOptions::default(), CreateArgs { project: Some(".".into()), template: Some("wasm-plugin".into()), yes: true, ..Default::default() }, &inplace), 0);
-      assert!(inplace.join("Cargo.toml").is_file() && inplace.join("wit/cordis-plugin.wit").is_file() && inplace.join(".git/HEAD").is_file());
-
-      let sibling = cwd.join("existing-plugin");
-      std::fs::create_dir_all(sibling.join(".git")).unwrap();
-      std::fs::write(sibling.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-      std::fs::write(sibling.join("old.txt"), "stale").unwrap();
-      assert_eq!(
-        run_scaffold_with_args(
-          ScaffoldOptions::default(),
-          CreateArgs { project: Some("existing-plugin".into()), template: Some("wasm-plugin".into()), forced: true, yes: true, ..Default::default() },
-          &cwd
-        ),
-        0
-      );
-      assert!(sibling.join("Cargo.toml").is_file() && sibling.join(".git/HEAD").is_file() && !sibling.join("old.txt").exists());
-
-      assert_eq!(run_scaffold_with_args(ScaffoldOptions::default(), CreateArgs { project: Some("bad-tpl".into()), template: Some("not-a-template".into()), yes: true, ..Default::default() }, &cwd), 1);
-      assert!(!cwd.join("bad-tpl").exists());
+  for spec in CMD_SPECS.iter().skip(1) {
+    assert!(cli_md.contains(&format!("`{}`", spec.name)), "docs/guide/essentials/cli.md missing command `{}`", spec.name);
+    for opt in spec.options.iter().filter(|o| !matches!(o.long, "help" | "port" | "host" | "listen" | "run" | "trust-store" | "fix")) {
+      assert!(cli_md.contains(&format!("--{}", opt.long)), "cli.md missing `--{}` (from `{}`)", opt.long, spec.name);
     }
   }
 
-  mod templates {
-    use std::path::PathBuf;
-
-    use cordis_cli::{BUILTIN_TEMPLATES, BuiltinTemplate, CANONICAL_CORDIS_PLUGIN_WIT, SUPPORTED_TEMPLATE_NAMES, format_unknown_template_error, to_valid_cargo_name, validate_template_rel_path};
-
-    #[test]
-    fn template_lookup_sanitization_path_safety_postcard_and_typo_suggestions() {
-      assert_eq!(BUILTIN_TEMPLATES.len(), 3);
-      assert_eq!(BuiltinTemplate::from_name("rust-app"), Some(BuiltinTemplate::RustApp));
-      assert_eq!(BuiltinTemplate::from_name("wasm-plugin"), Some(BuiltinTemplate::WasmPlugin));
-      assert_eq!(BuiltinTemplate::from_name("wasi-http"), Some(BuiltinTemplate::WasiHttp));
-      assert_eq!(BuiltinTemplate::from_name("wasi-http-plugin"), Some(BuiltinTemplate::WasiHttp));
-      for bad in ["wasm-plugin-c", "wasm-plugin-cpp", "wasm-plugin-go", "wasm-plugin-python", "wasm-plugin-js", "wasm-plugin-ts", "@cordisjs/boilerplate", "ts-app", ""] {
-        assert_eq!(BuiltinTemplate::from_name(bad), None);
+  fn collect_md(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+      let p = entry.path();
+      if matches!(entry.file_name().to_str(), Some("node_modules" | "target" | "dist" | "build")) {
+        continue;
       }
-      for &tpl in BUILTIN_TEMPLATES {
-        assert_eq!(BuiltinTemplate::from_name(tpl.name()), Some(tpl));
-        assert!(SUPPORTED_TEMPLATE_NAMES.contains(tpl.name()) && !tpl.description().is_empty() && !tpl.files().is_empty());
-        for f in tpl.files() {
-          assert!(validate_template_rel_path(f.path).is_ok());
-        }
-        assert_eq!(postcard::from_bytes::<BuiltinTemplate>(&postcard::to_allocvec(&tpl).unwrap()).unwrap(), tpl);
-      }
-
-      for (inp, exp) in [("demo", "demo"), ("my-app", "my-app"), ("My App!", "my-app"), ("123app", "cordis-123app"), ("___", "cordis-app"), ("", "cordis-app")] {
-        assert_eq!(to_valid_cargo_name(inp), exp);
-      }
-      for bad in [
-        "", "../escape.txt", "a/../../escape.txt", "/etc/passwd", "src\\main.rs", "src/main.rs\0", ".git/HEAD", ".git", ".GIT/config", ".Git/hooks/post-checkout", "nested/.git/HEAD",
-        "nested/.GIT/config",
-      ] {
-        assert!(validate_template_rel_path(bad).is_err());
-      }
-      assert_eq!(validate_template_rel_path("src/main.rs").unwrap(), PathBuf::from("src/main.rs"));
-
-      for (inp, exp) in [("rustapp", "rust-app"), ("rsut-app", "rust-app"), ("wasmplugin", "wasm-plugin"), ("wasm-plguin", "wasm-plugin")] {
-        let err = format_unknown_template_error(inp);
-        assert!(err.contains(&format!("Did you mean \"{exp}\"?")) && err.contains(SUPPORTED_TEMPLATE_NAMES));
-      }
-      for unrelated in ["@cordisjs/boilerplate", "python-cli", "foobar"] {
-        let err = format_unknown_template_error(unrelated);
-        assert!(!err.contains("Did you mean") && err.contains(SUPPORTED_TEMPLATE_NAMES));
-      }
-    }
-
-    #[test]
-    fn embedded_template_contents_and_wit_match_canonical_invariants() {
-      let file = |tpl: BuiltinTemplate, p: &str| tpl.files().iter().find(|f| f.path == p).unwrap_or_else(|| panic!("{} missing {p}", tpl.name())).contents;
-
-      for &tpl in BUILTIN_TEMPLATES {
-        let _ = file(tpl, "cordis.yml");
-        let gi = file(tpl, ".gitignore");
-        assert!(gi.lines().any(|l| l.trim() == "*.ml-dsa-65.sk") && gi.lines().any(|l| l.trim() == "*.wasm.sig"));
-      }
-      for tok in ["cordis-core", "cordis-server", "ntex", "tokio", "serde", "futures-util", "postcard"] {
-        assert!(BuiltinTemplate::RustApp.description().contains(tok));
-      }
-      for tok in ["cordis:plugin@1.0.0", "cordis-package-sdk", "wasm32-wasip2", "postcard"] {
-        assert!(BuiltinTemplate::WasmPlugin.description().contains(tok));
-      }
-
-      let rcargo = file(BuiltinTemplate::RustApp, "Cargo.toml");
-      for tok in ["resolver = \"3\"", "edition = \"2024\"", "rust-version = \"1.100.1\"", "cordis-core", "cordis-server"] {
-        assert!(rcargo.contains(tok));
-      }
-      assert!(!rcargo.contains("regex"));
-      let rmain = file(BuiltinTemplate::RustApp, "src/main.rs");
-      for tok in ["cordis_core", "cordis_server", "POSTCARD_CONTENT_TYPE"] {
-        assert!(rmain.contains(tok));
-      }
-
-      let w = BuiltinTemplate::WasmPlugin;
-      let wcargo = file(w, "Cargo.toml");
-      for tok in ["resolver = \"3\"", "edition = \"2024\"", "rust-version = \"1.100.1\""] {
-        assert!(wcargo.contains(tok));
-      }
-      assert!(!file(w, "src/lib.rs").contains("#[cfg(test)]") && file(w, "tests/plugin_tests.rs").contains("#[test]"));
-      assert!(CANONICAL_CORDIS_PLUGIN_WIT.contains("package cordis:plugin@1.0.0;"));
-      assert_eq!(file(w, "wit/cordis-plugin.wit"), CANONICAL_CORDIS_PLUGIN_WIT);
-
-      let wyml = file(w, "cordis.yml");
-      let wreadme = file(w, "README.md");
-      for tok in ["source: .", "toolchain: rust", "profile: standard", "allowed_provides: [{{project_name}}]", "allowed_events: [lifecycle:disposed]"] {
-        assert!(wyml.contains(tok));
-      }
-      for content in [wyml, wreadme] {
-        for tok in ["cordis dev", "cordis build", "cordis check", "cordis doctor", "cargo test", "./cordis.ml-dsa-65.sk", "./cordis.ml-dsa-65.pk"] {
-          assert!(content.contains(tok));
-        }
-        assert!(!content.contains("./cordis.key") && !content.contains("./cordis.pub"));
-      }
-      for f in w.files() {
-        for forbidden in
-          ["wasm-bindgen", "wasm_bindgen", "js-sys", "serde-wasm-bindgen", "cordis:plugin@0.1.0", "decode_plugin_config", "decodePluginConfig", "TestHarness", "cordis_package_sdk::testing"]
-        {
-          assert!(!f.contents.contains(forbidden), "wasm-plugin {} must not reference {forbidden}", f.path);
-        }
+      if p.is_dir() {
+        collect_md(&p, out);
+      } else if p.extension().and_then(|e| e.to_str()) == Some("md") {
+        out.push(p);
       }
     }
   }
+  let mut md_files = vec![manifest_dir.join("README.md")];
+  collect_md(&repo_root.join("docs"), &mut md_files);
+  collect_md(&repo_root.join("examples"), &mut md_files);
 
-  #[cfg(not(target_arch = "wasm32"))]
-  mod unit {
-    use std::io::Cursor;
-    use std::path::Path;
-
-    use cordis_cli::{BuiltinTemplate, CreateArgs, TargetState, ensure_safe_overwrite_target, prepare_dir, run_scaffold_with_args_reader, write_template_files};
-    use cordis_cli::{ScaffoldOptions, run_scaffold_with_args};
-
-    use crate::common::TempDir;
-
-    fn run_reader(cwd: &Path, args: CreateArgs, input: &[u8]) -> (i32, u64) {
-      let mut cur = Cursor::new(input.to_vec());
-      let code = run_scaffold_with_args_reader(ScaffoldOptions::default(), args, cwd, &mut cur);
-      (code, cur.position())
-    }
-
-    #[test]
-    fn eof_ancestry_safety_and_symlink_guards() {
-      let cwd = TempDir::new("eof-project-name");
-      assert_eq!(run_reader(&cwd, CreateArgs::default(), b"").0, 1);
-      assert!(std::fs::read_dir(&cwd).unwrap().next().is_none());
-
-      let cwd2 = TempDir::new("eof-template-picker");
-      assert_eq!(run_reader(&cwd2, CreateArgs { project: Some("demo".into()), ..Default::default() }, b"").0, 1);
-      assert!(!cwd2.join("demo").exists());
-
-      let base = TempDir::new("overwrite-ancestry");
-      let (app, app2, nested, child) = (base.join("app"), base.join("app2"), base.join("app/nested"), base.join("app/nested/child"));
-      std::fs::create_dir_all(&child).unwrap();
-      std::fs::create_dir_all(&app2).unwrap();
-      for (t, label) in [(nested.as_path(), "."), (nested.join("..").as_path(), ".."), (app.as_path(), "app"), (base.path(), "base")] {
-        assert!(ensure_safe_overwrite_target(t, &nested, label).is_err());
+  for md_path in md_files {
+    let content = std::fs::read_to_string(&md_path).expect("read markdown");
+    let parent = md_path.parent().expect("md parent");
+    let mut in_fence = false;
+    for line in content.lines() {
+      if line.trim_start().starts_with("```") {
+        in_fence = !in_fence;
+        continue;
       }
-      #[cfg(unix)]
-      assert!(ensure_safe_overwrite_target(Path::new("/"), &nested, "/").unwrap_err().contains("ancestor directory"));
-
-      let missing = base.join("does-not-exist");
-      assert!(ensure_safe_overwrite_target(&missing, &nested, "does-not-exist").is_err());
-      assert!(ensure_safe_overwrite_target(&child, &missing, "child").is_err());
-      assert!(ensure_safe_overwrite_target(&child, &nested, "child").is_ok());
-      assert!(ensure_safe_overwrite_target(&app, &app2, "app").is_ok());
-      assert!(ensure_safe_overwrite_target(&app2, &app, "app2").is_ok());
-
-      std::fs::write(nested.join("keep.txt"), "safe").unwrap();
-      assert!(prepare_dir(&nested, &nested, ".", &TargetState::NonEmptyDir, false).unwrap_err().contains("ancestor directory"));
-      assert_eq!(std::fs::read_to_string(nested.join("keep.txt")).unwrap(), "safe");
-
-      #[cfg(unix)]
-      {
-        use std::os::unix::fs::symlink;
-        let sbase = TempDir::new("symlink-parent");
-        let (outside, target) = (sbase.join("outside"), sbase.join("app"));
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::create_dir_all(&target).unwrap();
-        symlink(&outside, target.join("src")).unwrap();
-        assert!(write_template_files(&target, "app", BuiltinTemplate::RustApp, false).unwrap_err().contains("symlinked directory"));
-        assert!(!outside.join("main.rs").exists() && !target.join("Cargo.toml").exists());
-
-        let abase = TempDir::new("overwrite-symlink-ancestry");
-        let (real_parent, real_sub, linked) = (abase.join("real"), abase.join("real/sub"), abase.join("linked"));
-        std::fs::create_dir_all(&real_sub).unwrap();
-        symlink(&real_parent, &linked).unwrap();
-        let scwd = linked.join("sub");
-        assert!(ensure_safe_overwrite_target(&real_sub, &scwd, "sub").is_err());
-        assert!(ensure_safe_overwrite_target(&real_parent, &scwd, "real").is_err());
+      if in_fence {
+        continue;
       }
-    }
-
-    #[test]
-    fn ignore_existing_interactive_prompts_conflicts_and_partial_rollback() {
-      // 1. ignore_existing into non-empty `.` preserves existing files
-      let cwd = TempDir::new("ignore-existing-dot");
-      std::fs::create_dir_all(cwd.join(".git")).unwrap();
-      std::fs::write(cwd.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-      std::fs::write(cwd.join("keep.txt"), "user-file").unwrap();
-      std::fs::write(cwd.join("Cargo.toml"), "# custom cargo manifest\n").unwrap();
-      assert_eq!(run_scaffold_with_args(ScaffoldOptions::default(), CreateArgs { project: Some(".".into()), template: Some("rust-app".into()), ignore_existing: true, ..Default::default() }, &cwd), 0);
-      assert_eq!(std::fs::read_to_string(cwd.join("Cargo.toml")).unwrap(), "# custom cargo manifest\n");
-      assert_eq!(std::fs::read_to_string(cwd.join("keep.txt")).unwrap(), "user-file");
-      assert_eq!(std::fs::read_to_string(cwd.join(".git/HEAD")).unwrap(), "ref: refs/heads/main\n");
-      for p in ["src/main.rs", "cordis.yml", "rust-toolchain.toml", "README.md"] {
-        assert!(cwd.join(p).is_file());
-      }
-
-      // 2. Interactive non-empty `.` (1=cancel, 3=ignore, 2=remove refused) + sibling (3=ignore, retry, empty Enter cancel)
-      for (name, input, exp_code, expect_written) in [("dot-cancel", b"1\n" as &[u8], 0, false), ("dot-ignore", b"3\n", 0, true), ("dot-remove", b"2\n", 1, false)] {
-        let d = TempDir::new(name);
-        std::fs::write(d.join("Cargo.toml"), "# keep me\n").unwrap();
-        let (code, pos) = run_reader(&d, CreateArgs { project: Some(".".into()), template: Some("rust-app".into()), ..Default::default() }, input);
-        assert_eq!(code, exp_code, "{name}");
-        assert!(pos > 0);
-        assert_eq!(std::fs::read_to_string(d.join("Cargo.toml")).unwrap(), "# keep me\n");
-        assert_eq!(d.join("src/main.rs").is_file(), expect_written);
-      }
-
-      let scwd = TempDir::new("interactive-ignore-sibling");
-      let starget = scwd.join("existing-app");
-      std::fs::create_dir_all(&starget).unwrap();
-      std::fs::write(starget.join("Cargo.toml"), "# keep me\n").unwrap();
-      std::fs::write(starget.join("notes.txt"), "do not delete").unwrap();
-      assert_eq!(run_reader(&scwd, CreateArgs { project: Some("existing-app".into()), template: Some("rust-app".into()), ..Default::default() }, b"3\n").0, 0);
-      assert_eq!(std::fs::read_to_string(starget.join("Cargo.toml")).unwrap(), "# keep me\n");
-      assert_eq!(std::fs::read_to_string(starget.join("notes.txt")).unwrap(), "do not delete");
-      assert!(starget.join("src/main.rs").is_file() && starget.join("cordis.yml").is_file());
-
-      let rcwd = TempDir::new("interactive-ignore-retry");
-      std::fs::create_dir_all(rcwd.join("demo")).unwrap();
-      std::fs::write(rcwd.join("demo/existing.txt"), "safe").unwrap();
-      assert_eq!(run_reader(&rcwd, CreateArgs { project: Some("demo".into()), template: Some("rust-app".into()), ..Default::default() }, b"9\nignore\n").0, 0);
-      assert!(std::fs::read_to_string(rcwd.join("demo/existing.txt")).unwrap() == "safe" && rcwd.join("demo/Cargo.toml").is_file());
-
-      let ccwd = TempDir::new("interactive-cancel");
-      std::fs::create_dir_all(ccwd.join("cancel-app")).unwrap();
-      std::fs::write(ccwd.join("cancel-app/keep.txt"), "still-here").unwrap();
-      assert_eq!(run_reader(&ccwd, CreateArgs { project: Some("cancel-app".into()), template: Some("rust-app".into()), ..Default::default() }, b"\n").0, 0);
-      assert!(std::fs::read_to_string(ccwd.join("cancel-app/keep.txt")).unwrap() == "still-here" && !ccwd.join("cancel-app/Cargo.toml").exists());
-
-      // 3. dry_run + ignore_existing, yes without forced/ignore_existing, forced + ignore_existing conflict, file target
-      let dcwd = TempDir::new("dry-run-ignore");
-      std::fs::write(dcwd.join("existing.txt"), "keep").unwrap();
-      assert_eq!(
-        run_scaffold_with_args(
-          ScaffoldOptions::default(),
-          CreateArgs { project: Some(".".into()), template: Some("rust-app".into()), dry_run: true, ignore_existing: true, ..Default::default() },
-          &dcwd
-        ),
-        0
-      );
-      assert!(!dcwd.join("Cargo.toml").exists() && std::fs::read_to_string(dcwd.join("existing.txt")).unwrap() == "keep");
-      for dry_run in [true, false] {
-        assert_eq!(run_scaffold_with_args(ScaffoldOptions::default(), CreateArgs { project: Some(".".into()), template: Some("rust-app".into()), yes: true, dry_run, ..Default::default() }, &dcwd), 1);
-      }
-
-      let fcwd = TempDir::new("conflict-and-file");
-      assert_eq!(
-        run_scaffold_with_args(
-          ScaffoldOptions::default(),
-          CreateArgs { project: Some("demo".into()), template: Some("rust-app".into()), forced: true, ignore_existing: true, ..Default::default() },
-          &fcwd
-        ),
-        1
-      );
-      assert!(!fcwd.join("demo").exists());
-      std::fs::write(fcwd.join("regular-file"), "original-bytes").unwrap();
-      for dry_run in [false, true] {
-        assert_eq!(
-          run_scaffold_with_args(
-            ScaffoldOptions::default(),
-            CreateArgs { project: Some("regular-file".into()), template: Some("rust-app".into()), ignore_existing: true, dry_run, ..Default::default() },
-            &fcwd
-          ),
-          1
-        );
-        assert!(fcwd.join("regular-file").is_file() && std::fs::read_to_string(fcwd.join("regular-file")).unwrap() == "original-bytes");
-      }
-
-      // 4. Partial write rollback preserves preexisting files & dirs
-      let pcwd = TempDir::new("partial-cleanup");
-      std::fs::create_dir_all(pcwd.join("src")).unwrap();
-      std::fs::write(pcwd.join("Cargo.toml"), "# preexisting cargo\n").unwrap();
-      std::fs::write(pcwd.join("keep.txt"), "preexisting user file").unwrap();
-      std::fs::write(pcwd.join("src/existing.rs"), "// preexisting source\n").unwrap();
-      std::fs::create_dir_all(pcwd.join("cordis.yml")).unwrap();
-      assert_eq!(run_reader(&pcwd, CreateArgs { project: Some(".".into()), template: Some("rust-app".into()), ignore_existing: true, ..Default::default() }, b"").0, 1);
-      assert!(!pcwd.join("rust-toolchain.toml").exists() && !pcwd.join("src/main.rs").exists() && pcwd.join("cordis.yml").is_dir());
-      assert_eq!(std::fs::read_to_string(pcwd.join("Cargo.toml")).unwrap(), "# preexisting cargo\n");
-      assert_eq!(std::fs::read_to_string(pcwd.join("keep.txt")).unwrap(), "preexisting user file");
-      assert_eq!(std::fs::read_to_string(pcwd.join("src/existing.rs")).unwrap(), "// preexisting source\n");
-
-      // 5. Symlink refusal under ignore_existing (unix)
-      #[cfg(unix)]
-      {
-        use std::os::unix::fs::symlink;
-        let b1 = TempDir::new("ignore-symlink-file");
-        let (out1, c1) = (b1.join("outside.yml"), b1.join("workspace"));
-        std::fs::create_dir_all(&c1).unwrap();
-        std::fs::write(&out1, "outside-secret").unwrap();
-        std::fs::write(c1.join("Cargo.toml"), "# preexisting cargo\n").unwrap();
-        symlink(&out1, c1.join("cordis.yml")).unwrap();
-        assert_eq!(
-          run_scaffold_with_args(ScaffoldOptions::default(), CreateArgs { project: Some(".".into()), template: Some("rust-app".into()), ignore_existing: true, ..Default::default() }, &c1),
-          1
-        );
-        assert!(std::fs::read_to_string(&out1).unwrap() == "outside-secret" && std::fs::read_to_string(c1.join("Cargo.toml")).unwrap() == "# preexisting cargo\n");
-        assert!(!c1.join("rust-toolchain.toml").exists() && !c1.join("src/main.rs").exists() && !c1.join("src").exists());
-
-        let b2 = TempDir::new("ignore-symlink-parent");
-        let (out2, c2) = (b2.join("outside_dir"), b2.join("workspace"));
-        std::fs::create_dir_all(&out2).unwrap();
-        std::fs::create_dir_all(&c2).unwrap();
-        std::fs::write(c2.join("Cargo.toml"), "# preexisting cargo\n").unwrap();
-        symlink(&out2, c2.join("src")).unwrap();
-        assert_eq!(
-          run_scaffold_with_args(ScaffoldOptions::default(), CreateArgs { project: Some(".".into()), template: Some("rust-app".into()), ignore_existing: true, ..Default::default() }, &c2),
-          1
-        );
-        assert!(!out2.join("main.rs").exists() && !c2.join("rust-toolchain.toml").exists() && std::fs::read_to_string(c2.join("Cargo.toml")).unwrap() == "# preexisting cargo\n");
-      }
-
-      // 6. wasm-plugin scaffold renders clean tests without TestHarness
-      let wcwd = TempDir::new("wasm-plugin-no-harness");
-      assert_eq!(run_scaffold_with_args(ScaffoldOptions::default(), CreateArgs { project: Some("my-wasm-plugin".into()), template: Some("wasm-plugin".into()), ..Default::default() }, &wcwd), 0);
-      let rendered = std::fs::read_to_string(wcwd.join("my-wasm-plugin/tests/plugin_tests.rs")).unwrap();
-      for forbidden in ["TestHarness", "cordis_package_sdk::testing", "{{crate_name}}", "{{project_name}}"] {
-        assert!(!rendered.contains(forbidden));
-      }
-      for required in ["use my_wasm_plugin::{", "\"my-wasm-plugin\"", "PluginConfig", "u32::MAX"] {
-        assert!(rendered.contains(required));
-      }
-    }
-
-    #[test]
-    fn cli_bind_flags_on_run_dev_and_build_watch_run_flags() {
-      use crate::common::sv;
-      use cordis_cli::bind_cli_overrides;
-      use cordis_cli::{CliAction, CliError, WorkerConfig, parse_args};
-      use cordis_spec::ConfigValue;
-
-      // 1. run --port / --host / --listen coexist with --config dot-path overrides.
-      let run_act = parse_args(&sv(&["run", "app.yml", "--config", "app.debug=true", "--host", "0.0.0.0", "--port", "8080"]), WorkerConfig::default()).unwrap();
-      match run_act {
-        CliAction::Run(r) => {
-          assert_eq!(r.config.config_overrides, vec![("app.debug".into(), "true".into()), ("server.host".into(), "0.0.0.0".into()), ("server.port".into(), "8080".into())]);
-        }
-        other => panic!("expected Run, got {other:?}"),
-      }
-
-      // 2. dev --listen supports IPv4 and bracketed IPv6, with --port overriding listen port.
-      let dev_v6 = parse_args(&sv(&["dev", "app.yml", "--listen", "[::1]:9000", "--port", "9090"]), WorkerConfig::default()).unwrap();
-      match dev_v6 {
-        CliAction::Dev(d) => {
-          assert_eq!(d.config.config_overrides, vec![("server.host".into(), "::1".into()), ("server.port".into(), "9000".into()), ("server.port".into(), "9090".into())]);
-        }
-        other => panic!("expected Dev, got {other:?}"),
-      }
-
-      // 3. Invalid --port / --host / --listen values fail with syntax errors.
-      for bad in
-        [&["run", "--port", "99999"][..], &["run", "--port", "abc"], &["run", "--host", "   "], &["run", "--listen", "127.0.0.1"], &["run", "--listen", "::1:8080"], &["dev", "--listen", ":8080"]]
-      {
-        assert!(matches!(parse_args(&sv(bad), WorkerConfig::default()), Err(CliError::Syntax(_))), "expected syntax error for {bad:?}");
-      }
-
-      // 4. Server bind overrides resolve both `id: server` and custom-id `@cordisjs/server` entries.
-      let mut items = vec![ConfigValue::object(vec![
-        ("id".into(), ConfigValue::String("http_main".into())),
-        ("name".into(), ConfigValue::String("@cordisjs/server".into())),
-        ("config".into(), ConfigValue::object(vec![("host".into(), ConfigValue::String("127.0.0.1".into())), ("port".into(), ConfigValue::Int(3000))])),
-      ])];
-      let applied = bind_cli_overrides(&mut items, &[("server.host".into(), "0.0.0.0".into()), ("server.port".into(), "8080".into())]);
-      assert_eq!(applied.len(), 2);
-      assert_eq!(items[0].get("config").and_then(|c| c.get("host")).and_then(ConfigValue::as_str), Some("0.0.0.0"));
-      assert_eq!(items[0].get("config").and_then(|c| c.get("port")).and_then(ConfigValue::as_i64), Some(8080));
-
-      // 5. build --watch / --run flags parse cleanly (long and short forms).
-      assert!(matches!(parse_args(&sv(&["build", "--watch", "--run"]), WorkerConfig::default()).unwrap(), CliAction::Build(o) if o.watch && o.run));
-      assert!(matches!(parse_args(&sv(&["build", "-w", "-r"]), WorkerConfig::default()).unwrap(), CliAction::Build(o) if o.watch && o.run));
-      assert!(matches!(parse_args(&sv(&["build"]), WorkerConfig::default()).unwrap(), CliAction::Build(o) if !o.watch && !o.run));
-    }
-
-    #[test]
-    fn help_supports_multi_word_subcommand_queries_and_rejects_invalid_paths() {
-      use crate::common::sv;
-      use cordis_cli::{CliAction, WorkerConfig, parse_args, show_command_help};
-      // Valid multi-word queries via `cordis help <cmd> <sub>` and `show_command_help`.
-      for (args, query, expected) in [
-        (&["help", "manifest", "compile"][..], "manifest compile", "cordis manifest compile <path>"),
-        (&["help", "manifest", "inspect"][..], "manifest inspect", "cordis manifest inspect <path>"),
-        (&["help", "manifest", "validate"][..], "manifest validate", "cordis manifest validate <path>"),
-        (&["help", "wit", "export"][..], "wit export", "cordis wit export"),
-        (&["help", "completions", "bash"][..], "completions bash", "cordis completions bash"),
-        (&["help", "completion", "zsh"][..], "completion zsh", "cordis completions zsh"),
-        (&["help", "completions", "pwsh"][..], "completions pwsh", "cordis completions powershell"),
-      ] {
-        let direct = show_command_help(query).unwrap_or_else(|| panic!("expected show_command_help({query:?}) to succeed"));
-        assert!(direct.contains(expected), "show_command_help({query:?}) missing {expected:?}:\n{direct}");
-        match parse_args(&sv(args), WorkerConfig::default()).unwrap_or_else(|e| panic!("parse_args({args:?}) failed: {e}")) {
-          CliAction::Output(out) => {
-            assert_eq!(out, direct);
-            assert!(out.contains("Global options:"), "subcommand help missing global options:\n{out}");
+      let bytes = line.as_bytes();
+      let mut i = 0;
+      while i + 2 < bytes.len() {
+        if bytes[i] == b']' && bytes[i + 1] == b'(' {
+          let start = i + 2;
+          if let Some(rel_end) = line[start..].find(')') {
+            let raw_target = line[start..start + rel_end].trim();
+            let path_part = raw_target.split_whitespace().next().unwrap_or("").split('#').next().unwrap_or("").split('?').next().unwrap_or("");
+            if !path_part.is_empty() && !["http://", "https://", "mailto:", "/"].iter().any(|p| path_part.starts_with(p)) {
+              assert!(parent.join(path_part).exists(), "broken relative link `{raw_target}` in {}", md_path.display());
+            }
+            i = start + rel_end + 1;
+            continue;
           }
-          other => panic!("expected CliAction::Output for {args:?}, got {other:?}"),
         }
+        i += 1;
       }
-
-      // `<cmd> <sub> --help` also resolves focused subcommand help.
-      match parse_args(&sv(&["manifest", "compile", "--help"]), WorkerConfig::default()).unwrap() {
-        CliAction::Output(out) => assert!(out.contains("cordis manifest compile <path>"), "unexpected output:\n{out}"),
-        other => panic!("expected Output, got {other:?}"),
-      }
-
-      // Invalid multi-word help paths are rejected with clear syntax errors.
-      for (args, expected_err) in [
-        (&["help", "manifest", "bogus"][..], "unknown manifest subcommand"),
-        (&["help", "wit", "bogus"][..], "unknown wit subcommand"),
-        (&["help", "completions", "csh"][..], "unknown completions subcommand"),
-        (&["help", "run", "extra"][..], "has no subcommands"),
-        (&["help", "unknowncmd", "sub"][..], "unknown command"),
-        (&["help", "manifest", "compile", "extra"][..], "unexpected argument"),
-      ] {
-        let err = parse_args(&sv(args), WorkerConfig::default()).expect_err(&format!("expected syntax error for {args:?}"));
-        assert!(err.to_string().contains(expected_err), "error for {args:?} did not contain {expected_err:?}: {err}");
-      }
-      assert!(show_command_help("manifest bogus").is_none());
-      assert!(show_command_help("run extra").is_none());
-      assert!(show_command_help("manifest compile extra").is_none());
     }
+  }
+}
 
-    #[test]
-    fn wasi_http_scaffold_wit_export_help_and_completions_integration() {
-      use crate::common::sv;
-      use cordis_cli::{
-        BuiltinTemplate, CANONICAL_WASI_HTTP_PROXY_WIT, CliAction, CreateArgs, DeclarativeWasiHttpRoute, ScaffoldOptions, Shell, WorkerConfig, extract_plugin_builds, generate_completions, parse_args,
-        parse_decl_wasi_http_routes, parse_yaml, run_scaffold_with_args_reader, run_wit_for_world, show_command_help,
-      };
-      use std::io::Cursor;
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "builder")]
+#[tokio::test]
+async fn dev_watch_overflow_and_quiet_log_level_e2e() {
+  // 1. Watch channel overflow triggers config reload & spec diffing
+  let dir = TestProject::new("dev-overflow-reload");
+  dir.create_dir("plug-a");
+  dir.create_dir("plug-b");
+  let cfg = dir.path().join("cordis.yml");
+  let p_a = "  - id: plug-a\n    name: ./dist/plug-a.wasm\n    source: ./plug-a\n    build: [\"sh\", \"-c\", \"true\"]\n";
+  let p_a_mod = "  - id: plug-a\n    name: ./dist/plug-a.wasm\n    source: ./plug-a\n    build: [\"sh\", \"-c\", \"echo modified\"]\n";
+  let p_b = "  - id: plug-b\n    name: ./dist/plug-b.wasm\n    source: ./plug-b\n    build: [\"sh\", \"-c\", \"true\"]\n";
+  std::fs::write(&cfg, format!("plugins:\n{p_a}")).unwrap();
 
-      // 1. Template discovery, alias, help text, and shell completions.
-      assert_eq!(BuiltinTemplate::from_name("wasi-http"), Some(BuiltinTemplate::WasiHttp));
-      assert_eq!(BuiltinTemplate::from_name("WASI-HTTP-PLUGIN"), Some(BuiltinTemplate::WasiHttp));
-      for cmd in ["init", "new"] {
-        let help = show_command_help(cmd).unwrap();
-        assert!(help.contains("wasi-http"), "{cmd} help missing wasi-http:\n{help}");
+  let (env_opts, env_map, build_opts) = (crate::common::no_env_opts(), BTreeMap::new(), BuildRunOptions::default());
+  let cfg_s = cfg.to_str().unwrap();
+  assert!(reload_dev_specs_on_watch_batch(&[DevWatchEvent::Plugin("plug-a".into())], false, cfg_s, &build_opts, &env_opts, &env_map, &[], &[]).await.is_none());
+
+  std::fs::write(&cfg, format!("plugins:\n{p_a}{p_b}")).unwrap();
+  let (tx, mut rx) = mpsc::channel::<DevWatchEvent>(1);
+  let overflow = Arc::new(AtomicBool::new(false));
+  tx.try_send(DevWatchEvent::Plugin("plug-a".into())).unwrap();
+  if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(DevWatchEvent::ConfigReload) {
+    overflow.store(true, Ordering::Release);
+  }
+  assert!(overflow.load(Ordering::Acquire));
+
+  let mut deb = WatchDebouncer::with_limits(Duration::from_millis(10), Duration::from_millis(40), 4);
+  let batch = next_debounced_batch(&mut rx, &overflow, &mut deb).await.unwrap();
+  assert!(batch.overflowed && !batch.items.contains(&DevWatchEvent::ConfigReload));
+
+  let initial = reload_dev_specs_on_watch_batch(&[DevWatchEvent::ConfigReload], false, cfg_s, &build_opts, &env_opts, &env_map, &[], &[]).await.unwrap().unwrap();
+  let reloaded = reload_dev_specs_on_watch_batch(&batch.items, batch.overflowed, cfg_s, &build_opts, &env_opts, &env_map, &[], &[]).await.unwrap().unwrap();
+  assert_eq!(reloaded.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["plug-a", "plug-b"]);
+  let (unchanged, dirty) = diff_plugin_specs(&initial, &reloaded);
+  assert!(!unchanged && dirty.is_empty());
+
+  std::fs::write(&cfg, format!("plugins:\n{p_a_mod}{p_b}")).unwrap();
+  let modified = reload_dev_specs_on_watch_batch(&[], true, cfg_s, &build_opts, &env_opts, &env_map, &[], &[]).await.unwrap().unwrap();
+  let (mod_changed, mod_dirty) = diff_plugin_specs(&reloaded, &modified);
+  assert!(mod_changed && mod_dirty.iter().map(|s| s.id.as_str()).collect::<Vec<_>>() == vec!["plug-a"]);
+
+  std::fs::write(&cfg, format!("plugins:\n{p_a_mod}")).unwrap();
+  let removed = reload_dev_specs_on_watch_batch(&[], true, cfg_s, &build_opts, &env_opts, &env_map, &[], &[]).await.unwrap().unwrap();
+  let (rem_changed, rem_dirty) = diff_plugin_specs(&modified, &removed);
+  assert!(rem_changed && rem_dirty.is_empty());
+
+  // 2. --quiet wires error log level end-to-end unless overridden
+  let qdir = TestProject::new("quiet-log-level-e2e").with_config("[]\n");
+  let qcfg = qdir.cfg_path().to_path_buf();
+  let run_case = |cli_args: &[&str], log_name: &str| {
+    let log_path = qdir.path().join(log_name);
+    let mut raw: Vec<String> = cli_args.iter().map(|s| (*s).to_owned()).collect();
+    raw.push(qcfg.to_str().unwrap().to_owned());
+    async move {
+      let (globals, rem) = extract_global_options(&raw).unwrap();
+      let CliAction::Dev(mut dev_opts) = parse_args(&rem, WorkerConfig::default()).unwrap() else { panic!("expected Dev") };
+      dev_opts.config.log_file = Some(log_path.to_string_lossy().into_owned());
+      dev_opts.config.watch = true;
+      dev_opts.config.env.env_files = vec!["../escape.env".into()];
+      dev_opts.config.env.no_env = false;
+      let env = load_cli_env_for_config(&dev_opts.config.path, &crate::common::no_env_opts(), None).unwrap();
+      assert_eq!(run_dev(*dev_opts, cordis_cli::DevExec { cli_env: Some(&env), output: globals.output_options(), ..Default::default() }, std::future::ready(())).await.unwrap(), 0);
+      std::fs::read_to_string(&log_path).unwrap_or_default()
+    }
+  };
+  assert!(run_case(&["dev", "--no-hmr", "--skip-build"], "normal.log").await.contains("skipping .env watcher candidate"));
+  assert!(!run_case(&["--quiet", "dev", "--no-hmr", "--skip-build"], "quiet.log").await.contains("skipping .env watcher candidate"));
+  assert!(run_case(&["--quiet", "dev", "--no-hmr", "--skip-build", "--log-level", "warn"], "override.log").await.contains("skipping .env watcher candidate"));
+}
+
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+#[test]
+fn check_info_mermaid_manifest_and_schema_regressions() {
+  // 1. Check resolves overlays & env without --config overrides and fails on bad overlay
+  let dir = TestProject::new("check-overlay");
+  let (cfg, overlay) = (dir.path().join("cordis.yml"), dir.path().join("cordis.development.yml"));
+  let env_opts = crate::common::no_env_opts();
+  std::fs::write(&cfg, "plugins:\n  - id: srv\n    name: \"@cordisjs/server\"\n    config:\n      port: 3000\n").unwrap();
+  std::fs::write(&overlay, "plugins:\n  - id: srv\n    config:\n      host: \"${REQUIRED_HOST:?missing host}\"\n").unwrap();
+
+  let r_missing = run_check(
+    &cordis_cli::CheckOptions { path: cfg.to_string_lossy().into_owned(), extra_plugins: [].to_vec(), env: env_opts.clone(), config_overrides: [].to_vec(), json: false, graph: None },
+    Some(&BTreeMap::new()),
+  );
+  assert!(!r_missing.is_ok() && r_missing.diagnostics.iter().any(|d| d.message.contains("missing host") || d.message.contains("REQUIRED_HOST")));
+
+  let env = BTreeMap::from([("REQUIRED_HOST".into(), "127.0.0.1".into())]);
+  assert!(
+    run_check(
+      &cordis_cli::CheckOptions { path: cfg.to_string_lossy().into_owned(), extra_plugins: [].to_vec(), env: env_opts.clone(), config_overrides: [].to_vec(), json: false, graph: None },
+      Some(&env)
+    )
+    .is_ok()
+  );
+
+  std::fs::write(&overlay, "plugins: [unterminated\n").unwrap();
+  let r_bad = run_check(
+    &cordis_cli::CheckOptions { path: cfg.to_string_lossy().into_owned(), extra_plugins: [].to_vec(), env: env_opts.clone(), config_overrides: [].to_vec(), json: false, graph: None },
+    Some(&env),
+  );
+  assert!(!r_bad.is_ok() && r_bad.diagnostics.iter().any(|d| d.kind == "config_error"));
+
+  // 2. try_collect_info & `cordis info --config` apply overrides
+  let idir = TestProject::new("info-overrides").with_config("log_level: info\nmode: development\nplugins: []\n");
+  let icfg = idir.cfg_path().to_path_buf();
+  let info = try_collect_info(&InfoOptions {
+    config_path: icfg.to_string_lossy().into_owned(),
+    log_level: None,
+    env: env_opts,
+    config_overrides: vec![("log_level".into(), "debug".into()), ("mode".into(), "staging".into())],
+    json: false,
+    graph: None,
+  })
+  .unwrap();
+  assert_eq!((info.log_level.as_str(), info.mode.as_str()), ("debug", "staging"));
+  let out = run_bin(&["info", "--no-env", "--json", "--config", "log_level=warn", "--config", "mode=production", icfg.to_str().unwrap()], &[]);
+  assert!(out.status.success());
+  let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+  assert_eq!((&json["log_level"], &json["mode"]), (&serde_json::json!("warn"), &serde_json::json!("production")));
+
+  // 3. Mermaid emits isolated nodes and quotes special IDs
+  let snap =
+    DependencyGraphSnapshot { nodes: vec!["@cordisjs/server".into(), "./plugins/auth.wasm".into(), "solo\"node".into()], edges: vec![("./plugins/auth.wasm".into(), "@cordisjs/server".into())] };
+  let ConfigOutput::Text(mmd) = format_dependency_graph(&snap, GraphFormat::Mermaid).unwrap() else { panic!("expected text") };
+  for tok in ["graph TD", "\"@cordisjs/server\"", "\"./plugins/auth.wasm\" --> \"@cordisjs/server\"", "\"solo\\\"node\""] {
+    assert!(mmd.contains(tok), "mermaid missing {tok}: {mmd}");
+  }
+
+  // 4. Manifest validate --json escapes special chars
+  let mdir = TestProject::new("manifest-json");
+  let weird = mdir.path().join("quoted\"name\\manifest.json");
+  std::fs::write(&weird, r#"{"name":"demo"}"#).unwrap();
+  let _ = run_manifest(&ManifestAction::Validate { path: weird.to_string_lossy().into_owned(), json: true });
+  let mout = run_bin(&["manifest", "validate", "--json", weird.to_str().unwrap()], &[]);
+  let parsed: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&mout.stdout).trim()).unwrap();
+  assert!(parsed.get("valid").is_some() && parsed["path"] == weird.to_string_lossy().as_ref());
+
+  // 5. Exported config JSON schema omits stale js, ts, populate
+  let schema: serde_json::Value = serde_json::from_str(&export_config_json_schema(None).unwrap()).unwrap();
+  let toolchains: Vec<&str> = schema["properties"]["builds"]["items"]["properties"]["toolchain"]["enum"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+  assert_eq!(toolchains, vec!["auto", "rust"]);
+  let env_schema: serde_json::Value = serde_json::from_str(&export_config_json_schema(Some("@cordisjs/env")).unwrap()).unwrap();
+  assert!(!env_schema["properties"].as_object().unwrap().contains_key("populate"));
+}
+
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+#[cfg(unix)]
+#[test]
+fn build_propagates_dotenv_variables_into_spawned_child_processes() {
+  let dir = TestProject::new("build-dotenv");
+  let plugin_dir = dir.path().join("my-plugin");
+  std::fs::create_dir_all(&plugin_dir).unwrap();
+  dir.write_file(".env", "BUILD_MARKER_FROM_DOTENV=hello-from-dotenv\n");
+
+  let (script, captured, out_wasm) = (plugin_dir.join("build.sh"), dir.path().join("captured-env.txt"), dir.path().join("dist/my-plugin.wasm"));
+  std::fs::write(
+    &script,
+    format!(
+      "#!/bin/sh\nset -e\nprintf '%s' \"$BUILD_MARKER_FROM_DOTENV\" > '{}'\nmkdir -p '{}'\nprintf '\\000asm\\015\\000\\001\\000' > '{}'\n",
+      captured.display(),
+      out_wasm.parent().unwrap().display(),
+      out_wasm.display()
+    ),
+  )
+  .unwrap();
+  std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+  let cfg = dir.path().join("cordis.yml");
+  std::fs::write(&cfg, "plugins:\n  - id: my-plugin\n    name: ./dist/my-plugin.wasm\n    source: ./my-plugin\n    build:\n      - sh\n      - ./build.sh\n").unwrap();
+  let out = std::process::Command::new(env!("CARGO_BIN_EXE_cordis")).current_dir(dir.path()).args(["build", cfg.to_str().unwrap()]).output().unwrap();
+  assert!(out.status.success(), "stdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+  assert_eq!(std::fs::read_to_string(&captured).unwrap(), "hello-from-dotenv");
+}
+
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+struct CliRes {
+  code: i32,
+  stdout: String,
+  stderr: String,
+  output: String,
+  cwd: PathBuf,
+  _dir: Option<TestProject>,
+}
+
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+fn run_in(cwd: &Path, args: &[&str], stdin_data: Option<&str>) -> CliRes {
+  let mut child = Command::new(env!("CARGO_BIN_EXE_cordis")).current_dir(cwd).arg("new").args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+  if let (Some(mut stdin), Some(data)) = (child.stdin.take(), stdin_data) {
+    let _ = stdin.write_all(data.as_bytes());
+  }
+  let out = child.wait_with_output().unwrap();
+  let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
+  let output = format!("{stdout}{stderr}");
+  CliRes { code: out.status.code().unwrap_or(1), stdout, stderr, output, cwd: cwd.to_path_buf(), _dir: None }
+}
+
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+fn run_cli(args: &[&str], stdin_data: Option<&str>) -> CliRes {
+  let dir = TestProject::new("run");
+  let mut res = run_in(&dir, args, stdin_data);
+  res._dir = Some(dir);
+  res
+}
+
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+#[test]
+fn dry_run_force_symlink_ancestors_and_git_behaviors() {
+  // 1. Dry-run (fresh, existing with --force, non-empty without --force)
+  let r1 = run_cli(&["demo", "--template", "rust-app", "--dry-run"], None);
+  assert_eq!(r1.code, 0, "{}", r1.output);
+  for tok in ["Dry run (no files will be modified)", "Template: rust-app (built-in offline)", "demo/Cargo.toml", "demo/src/main.rs", "demo/cordis.yml"] {
+    assert!(r1.stdout.contains(tok));
+  }
+  assert!(!r1.cwd.join("demo").exists());
+
+  let cwd2 = TestProject::new("dry-run-existing");
+  std::fs::create_dir_all(cwd2.join("demo/.git")).unwrap();
+  std::fs::write(cwd2.join("demo/keep.txt"), "do-not-delete").unwrap();
+  let r2 = run_in(&cwd2, &["demo", "--template", "wasm-plugin", "--dry-run", "--force"], None);
+  assert_eq!(r2.code, 0, "{}", r2.output);
+  assert!(r2.stdout.contains("overwrite non-empty directory \"demo\"") && r2.stdout.contains("demo/src/lib.rs"));
+  assert_eq!(std::fs::read_to_string(r2.cwd.join("demo/keep.txt")).unwrap(), "do-not-delete");
+  assert!(!r2.cwd.join("demo/Cargo.toml").exists());
+
+  let cwd3 = TestProject::new("dry-run-non-empty-fail");
+  std::fs::create_dir_all(cwd3.join("demo")).unwrap();
+  std::fs::write(cwd3.join("demo/keep.txt"), "safe").unwrap();
+  let r3 = run_in(&cwd3, &["demo", "--template", "rust-app", "--yes", "--dry-run"], None);
+  assert!(r3.code == 1 && r3.stderr.contains("is not empty") && std::fs::read_to_string(r3.cwd.join("demo/keep.txt")).unwrap() == "safe");
+
+  // 2. --force / -f clears non-.git entries and preserves .git
+  for flag in ["--force", "-f"] {
+    let cwd = TestProject::new("force-alias");
+    std::fs::create_dir_all(cwd.join("demo/.git")).unwrap();
+    std::fs::write(cwd.join("demo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(cwd.join("demo/stale.txt"), "old").unwrap();
+    let r = run_in(&cwd, &["demo", "--template", "rust-app", "--yes", flag], None);
+    assert_eq!(r.code, 0, "flag {flag}: {}", r.output);
+    assert!(!r.cwd.join("demo/stale.txt").exists() && r.cwd.join("demo/Cargo.toml").exists() && r.cwd.join("demo/src/main.rs").exists());
+    assert_eq!(std::fs::read_to_string(r.cwd.join("demo/.git/HEAD")).unwrap(), "ref: refs/heads/main\n");
+  }
+
+  // 3. Refuses symlink target & git init via API (unix)
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::symlink;
+    let cwd = TestProject::new("symlink-target");
+    std::fs::create_dir_all(cwd.join("real-dir")).unwrap();
+    std::fs::write(cwd.join("real-dir/keep.txt"), "untouched").unwrap();
+    symlink(cwd.join("real-dir"), cwd.join("linked-app")).unwrap();
+    let r = run_in(&cwd, &["linked-app", "--yes", "--force"], None);
+    assert!(r.code == 1 && r.stderr.contains("symlink") && std::fs::read_to_string(r.cwd.join("real-dir/keep.txt")).unwrap() == "untouched");
+
+    let gcwd = TestProject::new("git-api");
+    assert_eq!(run_scaffold_with_args(ScaffoldOptions::default(), CreateArgs { project: Some("git-app".into()), yes: true, git: true, ..Default::default() }, &gcwd), 0);
+    assert!(gcwd.join("git-app/.git").is_dir());
+  }
+
+  // 4. Refuses to overwrite non-empty cwd or ancestors in all modes
+  let base = TestProject::new("refuse-ancestors");
+  let (parent, workdir) = (base.join("workspace"), base.join("workspace/app"));
+  std::fs::create_dir_all(&workdir).unwrap();
+  std::fs::write(parent.join("parent-keep.txt"), "parent-safe").unwrap();
+  std::fs::write(workdir.join("keep.txt"), "cwd-safe").unwrap();
+  let ancestor_abs = parent.to_string_lossy().into_owned();
+  let targets = [
+    ".",
+    "..",
+    "../app",
+    ancestor_abs.as_str(),
+    #[cfg(unix)]
+    "/",
+  ];
+  for target in targets {
+    for (args, stdin, expect_menu) in [
+      (&[target, "--template", "rust-app", "--yes", "--force"][..], None, false),
+      (&[target, "--template", "rust-app", "--dry-run", "--force"], None, false),
+      (&[target, "--template", "rust-app"], Some("y\n"), true),
+    ] {
+      let r = run_in(&workdir, args, stdin);
+      assert_eq!(r.code, 1, "target {target:?}: {}", r.output);
+      assert!(r.stderr.contains("ancestor directory"), "target {target:?}: {}", r.stderr);
+      if expect_menu {
+        assert!(r.stdout.contains("Select an action"), "target {target:?}: {}", r.stdout);
       }
-      for query in ["wit", "wit export"] {
-        let help = show_command_help(query).unwrap();
-        assert!(help.contains("--world <world>") && help.contains("wasi-http"), "{query} help missing --world wasi-http:\n{help}");
-      }
-      let doc_help = show_command_help("doctor").unwrap();
-      assert!(doc_help.contains("--fix") && doc_help.contains("--dry-run"), "doctor help missing --fix/--dry-run:\n{doc_help}");
-      for sh in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
-        let comp = generate_completions(sh);
-        for tok in ["wasi-http", "fix", "dry-run"] {
-          assert!(comp.contains(tok), "{sh} completions missing `{tok}`");
-        }
-      }
+    }
+  }
+  assert_eq!(std::fs::read_to_string(workdir.join("keep.txt")).unwrap(), "cwd-safe");
+  assert_eq!(std::fs::read_to_string(parent.join("parent-keep.txt")).unwrap(), "parent-safe");
+  assert!(!workdir.join("Cargo.toml").exists() && !parent.join("Cargo.toml").exists());
 
-      // 2. CLI parsing for `init --template wasi-http`, `new --template wasi-http-plugin`, and `wit export --world wasi-http`.
-      assert!(matches!(parse_args(&sv(&["init", "my-proxy", "--template", "wasi-http", "-y"]), WorkerConfig::default()).unwrap(), CliAction::Init(a) if a.template.as_deref() == Some("wasi-http")));
-      assert!(
-        matches!(parse_args(&sv(&["new", "my-proxy", "--template", "wasi-http-plugin", "-y"]), WorkerConfig::default()).unwrap(), CliAction::New(a) if a.template.as_deref() == Some("wasi-http-plugin"))
-      );
+  // 5. Allows scaffolding into empty `.` and non-empty sibling
+  let empty_cwd = TestProject::new("empty-dot");
+  let r_dot = run_in(&empty_cwd, &[".", "--template", "rust-app", "--yes"], None);
+  assert!(r_dot.code == 0 && r_dot.cwd.join("Cargo.toml").exists() && r_dot.cwd.join("cordis.yml").exists() && r_dot.cwd.join("src/main.rs").exists());
 
-      let dir = TempDir::new("wasi-http-scaffold-and-wit");
-      let wit_out = dir.path().join("exported/proxy.wit");
-      let wit_out_str = wit_out.to_string_lossy().into_owned();
-      let parsed_export = parse_args(&sv(&["wit", "export", "--world", "wasi-http", "--out", &wit_out_str]), WorkerConfig::default()).unwrap();
-      assert_eq!(parsed_export, CliAction::Wit { version: "0.2.0".into(), world: "wasi-http".into(), out_path: Some(wit_out_str.clone()) });
-      let summary = run_wit_for_world("0.2.0", "wasi-http", Some(&wit_out_str)).expect("export wasi-http WIT");
-      assert!(summary.contains("wasi:http@0.2.0"), "unexpected wit summary: {summary}");
-      let exported_wit = std::fs::read_to_string(&wit_out).expect("read exported WIT");
-      assert_eq!(exported_wit, CANONICAL_WASI_HTTP_PROXY_WIT);
-      assert!(exported_wit.contains("world proxy") && exported_wit.contains("export incoming-handler;"));
+  let sbase = TestProject::new("sibling-overwrite");
+  let (sibling, swd) = (sbase.join("app"), sbase.join("app2"));
+  std::fs::create_dir_all(&sibling).unwrap();
+  std::fs::create_dir_all(&swd).unwrap();
+  std::fs::write(sibling.join("old.txt"), "stale").unwrap();
+  std::fs::write(swd.join("cwd.txt"), "keep-me").unwrap();
+  let r_sib = run_in(&swd, &["../app", "--template", "wasm-plugin", "--yes", "--force"], None);
+  assert!(r_sib.code == 0 && !sibling.join("old.txt").exists() && sibling.join("Cargo.toml").exists() && sibling.join("cordis.yml").exists() && sibling.join("src/lib.rs").exists());
+  assert_eq!(std::fs::read_to_string(swd.join("cwd.txt")).unwrap(), "keep-me");
+}
 
-      // 3. Real scaffold of a `wasi-http` project and verification of generated files, WIT parity, and declarative HTTP routes.
-      let mut reader = Cursor::new(Vec::<u8>::new());
-      let code = run_scaffold_with_args_reader(
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+#[test]
+fn interactive_eof_template_picker_and_non_empty_dot() {
+  // 1. EOF on project name, template picker, non-empty dir, existing file
+  let r1 = run_cli(&[], Some(""));
+  assert!(r1.code == 1 && r1.stderr.contains("--yes") && std::fs::read_dir(&r1.cwd).unwrap().next().is_none());
+
+  let r2 = run_cli(&["cancelled"], Some(""));
+  assert!(r2.code == 1 && r2.stderr.contains("--template") && r2.stderr.contains("--yes") && !r2.cwd.join("cancelled").exists());
+
+  let cwd3 = TestProject::new("eof-overwrite");
+  std::fs::create_dir_all(cwd3.join("existing")).unwrap();
+  std::fs::write(cwd3.join("existing/keep.txt"), "important").unwrap();
+  let r3 = run_in(&cwd3, &["existing", "--template", "rust-app"], Some(""));
+  assert!(r3.code == 1 && r3.stderr.contains("--force") && !r3.stderr.contains("--forced") && !r3.stderr.contains("--yes"));
+  assert_eq!(std::fs::read_to_string(r3.cwd.join("existing/keep.txt")).unwrap(), "important");
+  assert!(!r3.cwd.join("existing/Cargo.toml").exists());
+
+  let cwd4 = TestProject::new("eof-overwrite-file");
+  std::fs::write(cwd4.join("existing-file"), "keep me").unwrap();
+  let r4 = run_in(&cwd4, &["existing-file", "--template", "rust-app"], Some(""));
+  assert!(r4.code == 1 && r4.stderr.contains("--force") && !r4.stderr.contains("--forced") && !r4.stderr.contains("--yes"));
+  assert!(r4.cwd.join("existing-file").is_file() && std::fs::read_to_string(r4.cwd.join("existing-file")).unwrap() == "keep me");
+
+  // 2. Interactive template picker: numeric 1 & 2, invalid retry, empty Enter default
+  let r_rust = run_cli(&["rust-demo"], Some("1\n"));
+  assert!(
+    r_rust.code == 0
+      && r_rust.stdout.contains("[1-3 or name]")
+      && r_rust.stdout.contains("rust-app")
+      && r_rust.stdout.contains("wasm-plugin")
+      && r_rust.stdout.contains("wasi-http")
+      && r_rust.cwd.join("rust-demo/src/main.rs").exists()
+  );
+
+  let r_wasm = run_cli(&["demo"], Some("2\n"));
+  assert!(r_wasm.code == 0 && r_wasm.stdout.contains("Select a template:") && r_wasm.cwd.join("demo/src/lib.rs").exists() && r_wasm.cwd.join("demo/cordis.yml").exists());
+  for tok in ["  cordis dev", "  cordis build", "  cordis run"] {
+    assert!(r_wasm.stdout.contains(tok));
+  }
+
+  let r_retry = run_cli(&["my-app"], Some("unknown\nrust-app\n"));
+  assert!(r_retry.code == 0 && r_retry.stderr.contains("Invalid template selection") && r_retry.cwd.join("my-app/src/main.rs").exists() && r_retry.stdout.contains("  cargo run"));
+
+  let r_def = run_cli(&["srv"], Some("\n"));
+  assert!(r_def.code == 0 && r_def.cwd.join("srv/src/main.rs").exists() && r_def.stdout.contains("  cargo run"));
+
+  // 3. Interactive non-empty `.`: remove refused, ignore allowed
+  let cwd_rm = TestProject::new("interactive-dot-remove-cli");
+  std::fs::write(cwd_rm.join("keep.txt"), "safe").unwrap();
+  let r_rm = run_in(&cwd_rm, &[".", "--template", "rust-app"], Some("2\n"));
+  assert!(r_rm.code == 1 && r_rm.stderr.contains("refusing ancestor directory") && std::fs::read_to_string(cwd_rm.join("keep.txt")).unwrap() == "safe" && !cwd_rm.join("Cargo.toml").exists());
+
+  let cwd_ign = TestProject::new("interactive-dot-ignore-cli");
+  std::fs::write(cwd_ign.join("keep.txt"), "safe").unwrap();
+  let r_ign = run_in(&cwd_ign, &[".", "--template", "rust-app"], Some("3\n"));
+  assert!(r_ign.code == 0 && std::fs::read_to_string(cwd_ign.join("keep.txt")).unwrap() == "safe" && cwd_ign.join("Cargo.toml").is_file());
+}
+
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+#[test]
+fn scaffolds_builtin_templates_api_and_rejects_legacy_templates() {
+  // 1. Default rust-app offline
+  let r1 = run_cli(&["demo", "--yes"], None);
+  assert_eq!(r1.code, 0, "{}", r1.output);
+  let cargo1 = std::fs::read_to_string(r1.cwd.join("demo/Cargo.toml")).unwrap();
+  let main1 = std::fs::read_to_string(r1.cwd.join("demo/src/main.rs")).unwrap();
+  let tc1 = std::fs::read_to_string(r1.cwd.join("demo/rust-toolchain.toml")).unwrap();
+  let yml1 = std::fs::read_to_string(r1.cwd.join("demo/cordis.yml")).unwrap();
+  for tok in [
+    "resolver = \"3\"", "name = \"demo\"", "edition = \"2024\"", "rust-version = \"1.100.1\"", "cordis-core", "cordis-server", "ntex", "tokio", "serde", "futures-util", "postcard",
+    "unsafe_code = \"forbid\"", "overflow-checks = true", "panic = \"unwind\"",
+  ] {
+    assert!(cargo1.contains(tok), "rust-app Cargo.toml missing {tok}");
+  }
+  assert!(!cargo1.contains("regex"));
+  for tok in ["#![forbid(unsafe_code)]", "cordis_core", "cordis_server", "POSTCARD_CONTENT_TYPE", "demo"] {
+    assert!(main1.contains(tok));
+  }
+  assert!(tc1.contains("1.100.1") && yml1.contains("demo") && yml1.contains("[]"));
+  assert!(!r1.cwd.join("demo/package.json").exists() && !r1.cwd.join("demo/.yarn").exists());
+  for tok in ["  cd demo", "  cargo check", "  cargo test", "  cargo run", "  cordis check", "  cordis doctor", "  cordis run"] {
+    assert!(r1.stdout.contains(tok));
+  }
+
+  let r_exp = run_cli(&["my-svc", "--template", "rust-app", "--yes"], None);
+  assert!(r_exp.code == 0 && r_exp.cwd.join("my-svc/Cargo.toml").exists() && r_exp.cwd.join("my-svc/src/main.rs").exists() && r_exp.cwd.join("my-svc/cordis.yml").exists());
+
+  // 2. Explicit wasm-plugin offline
+  let r2 = run_cli(&["my-plugin", "--template", "wasm-plugin", "--yes"], None);
+  assert_eq!(r2.code, 0, "{}", r2.output);
+  let cargo2 = std::fs::read_to_string(r2.cwd.join("my-plugin/Cargo.toml")).unwrap();
+  let lib2 = std::fs::read_to_string(r2.cwd.join("my-plugin/src/lib.rs")).unwrap();
+  let tc2 = std::fs::read_to_string(r2.cwd.join("my-plugin/rust-toolchain.toml")).unwrap();
+  let yml2 = std::fs::read_to_string(r2.cwd.join("my-plugin/cordis.yml")).unwrap();
+  let readme2 = std::fs::read_to_string(r2.cwd.join("my-plugin/README.md")).unwrap();
+  for tok in [
+    "resolver = \"3\"", "name = \"my-plugin\"", "edition = \"2024\"", "rust-version = \"1.100.1\"", "cdylib", "cordis-package-sdk", "serde", "postcard", "unsafe_code = \"forbid\"",
+    "overflow-checks = true",
+  ] {
+    assert!(cargo2.contains(tok));
+  }
+  assert!(!cargo2.contains("regex"));
+  for tok in ["#![forbid(unsafe_code)]", "CordisPlugin", "export_plugin!", "postcard::from_bytes", "my-plugin"] {
+    assert!(lib2.contains(tok));
+  }
+  assert!(r2.cwd.join("my-plugin/tests/plugin_tests.rs").is_file() && tc2.contains("wasm32-wasip2") && !r2.cwd.join("my-plugin/package.json").exists());
+  for tok in [
+    "- id: my-plugin", "name: ./target/wasm32-wasip2/release/my_plugin.wasm", "source: .", "toolchain: rust", "profile: standard", "cordis dev", "cordis build", "cordis keygen",
+    "cordis build --release --sign-key ./cordis.ml-dsa-65.sk", "cordis run --trust-key ./cordis.ml-dsa-65.pk",
+  ] {
+    assert!(yml2.contains(tok));
+  }
+  for tok in [
+    "cordis dev", "cordis build", "cordis keygen", "cordis build --release --sign-key ./cordis.ml-dsa-65.sk", "cordis run --trust-key ./cordis.ml-dsa-65.pk", "cordis check", "cordis doctor",
+    "cargo test",
+  ] {
+    assert!(readme2.contains(tok));
+  }
+  for content in [&yml2, &readme2, &r2.stdout] {
+    assert!(!content.contains("./cordis.key") && !content.contains("./cordis.pub"));
+  }
+  for content in [&cargo2, &lib2, &tc2, &yml2, &readme2] {
+    for forbidden in ["wasm-bindgen", "wasm_bindgen", "js-sys", "serde-wasm-bindgen"] {
+      assert!(!content.contains(forbidden));
+    }
+  }
+  for tok in [
+    "  cd my-plugin", "  cargo test", "  cordis dev", "  cordis build --release --sign-key ./cordis.ml-dsa-65.sk", "  cordis check", "  cordis doctor",
+    "  cordis run --trust-key ./cordis.ml-dsa-65.pk", "  cordis run --wasm ./target/wasm32-wasip2/release/my_plugin.wasm --trust-key ./cordis.ml-dsa-65.pk",
+  ] {
+    assert!(r2.stdout.contains(tok));
+  }
+  assert!(!r2.stdout.contains("  cargo build --target wasm32-wasip2 --release"));
+
+  // 3. Public helpers, postcard round-trip, legacy template rejections
+  assert_eq!(to_valid_cargo_name("My App!"), "my-app");
+  assert!(validate_template_rel_path(".GIT/config").is_err());
+  let opts = ScaffoldOptions::default();
+  assert_eq!(opts.template, "rust-app");
+  assert_eq!(postcard::from_bytes::<ScaffoldOptions>(&postcard::to_allocvec(&opts).unwrap()).unwrap(), opts);
+  let args = CreateArgs { dry_run: true, forced: true, template: Some("wasm-plugin".into()), yes: true, project: Some("demo".into()), ..Default::default() };
+  assert_eq!(postcard::from_bytes::<CreateArgs>(&postcard::to_allocvec(&args).unwrap()).unwrap(), args);
+
+  for template in ["wasm-plugin-c", "wasm-plugin-cpp", "wasm-plugin-go", "wasm-plugin-python", "wasm-plugin-js", "wasm-plugin-ts", "wasm-plugin-ruby"] {
+    let rej = run_cli(&["legacy-demo", "--template", template, "--yes"], None);
+    assert!(rej.code == 2 && rej.stderr.contains("rust-app, wasm-plugin"));
+  }
+
+  // 4. run_scaffold_with_args direct API
+  let cwd = TestProject::new("with-args");
+  assert_eq!(run_scaffold_with_args(ScaffoldOptions::default(), CreateArgs { project: Some("lib-app".into()), template: Some("rust-app".into()), yes: true, ..Default::default() }, &cwd), 0);
+  assert!(cwd.join("lib-app/Cargo.toml").is_file() && cwd.join("lib-app/cordis.yml").is_file());
+
+  assert_eq!(
+    run_scaffold_with_args(ScaffoldOptions::default(), CreateArgs { project: Some("dry-only".into()), template: Some("wasm-plugin".into()), dry_run: true, yes: true, ..Default::default() }, &cwd),
+    0
+  );
+  assert!(!cwd.join("dry-only").exists());
+
+  let inplace = TestProject::new("with-args-inplace");
+  std::fs::create_dir_all(inplace.join(".git")).unwrap();
+  std::fs::write(inplace.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+  assert_eq!(run_scaffold_with_args(ScaffoldOptions::default(), CreateArgs { project: Some(".".into()), template: Some("wasm-plugin".into()), yes: true, ..Default::default() }, &inplace), 0);
+  assert!(inplace.join("Cargo.toml").is_file() && inplace.join("wit/cordis-plugin.wit").is_file() && inplace.join(".git/HEAD").is_file());
+
+  let sibling = cwd.join("existing-plugin");
+  std::fs::create_dir_all(sibling.join(".git")).unwrap();
+  std::fs::write(sibling.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+  std::fs::write(sibling.join("old.txt"), "stale").unwrap();
+  assert_eq!(
+    run_scaffold_with_args(
+      ScaffoldOptions::default(),
+      CreateArgs { project: Some("existing-plugin".into()), template: Some("wasm-plugin".into()), forced: true, yes: true, ..Default::default() },
+      &cwd
+    ),
+    0
+  );
+  assert!(sibling.join("Cargo.toml").is_file() && sibling.join(".git/HEAD").is_file() && !sibling.join("old.txt").exists());
+
+  assert_eq!(run_scaffold_with_args(ScaffoldOptions::default(), CreateArgs { project: Some("bad-tpl".into()), template: Some("not-a-template".into()), yes: true, ..Default::default() }, &cwd), 1);
+  assert!(!cwd.join("bad-tpl").exists());
+}
+
+#[test]
+fn template_lookup_sanitization_path_safety_postcard_and_typo_suggestions() {
+  assert_eq!(BUILTIN_TEMPLATES.len(), 3);
+  assert_eq!(BuiltinTemplate::from_name("rust-app"), Some(BuiltinTemplate::RustApp));
+  assert_eq!(BuiltinTemplate::from_name("wasm-plugin"), Some(BuiltinTemplate::WasmPlugin));
+  assert_eq!(BuiltinTemplate::from_name("wasi-http"), Some(BuiltinTemplate::WasiHttp));
+  assert_eq!(BuiltinTemplate::from_name("wasi-http-plugin"), Some(BuiltinTemplate::WasiHttp));
+  for bad in ["wasm-plugin-c", "wasm-plugin-cpp", "wasm-plugin-go", "wasm-plugin-python", "wasm-plugin-js", "wasm-plugin-ts", "@cordisjs/boilerplate", "ts-app", ""] {
+    assert_eq!(BuiltinTemplate::from_name(bad), None);
+  }
+  for &tpl in BUILTIN_TEMPLATES {
+    assert_eq!(BuiltinTemplate::from_name(tpl.name()), Some(tpl));
+    assert!(SUPPORTED_TEMPLATE_NAMES.contains(tpl.name()) && !tpl.description().is_empty() && !tpl.files().is_empty());
+    for f in tpl.files() {
+      assert!(validate_template_rel_path(f.path).is_ok());
+    }
+    assert_eq!(postcard::from_bytes::<BuiltinTemplate>(&postcard::to_allocvec(&tpl).unwrap()).unwrap(), tpl);
+  }
+
+  for (inp, exp) in [("demo", "demo"), ("my-app", "my-app"), ("My App!", "my-app"), ("123app", "cordis-123app"), ("___", "cordis-app"), ("", "cordis-app")] {
+    assert_eq!(to_valid_cargo_name(inp), exp);
+  }
+  for bad in [
+    "", "../escape.txt", "a/../../escape.txt", "/etc/passwd", "src\\main.rs", "src/main.rs\0", ".git/HEAD", ".git", ".GIT/config", ".Git/hooks/post-checkout", "nested/.git/HEAD", "nested/.GIT/config",
+  ] {
+    assert!(validate_template_rel_path(bad).is_err());
+  }
+  assert_eq!(validate_template_rel_path("src/main.rs").unwrap(), PathBuf::from("src/main.rs"));
+
+  for (inp, exp) in [("rustapp", "rust-app"), ("rsut-app", "rust-app"), ("wasmplugin", "wasm-plugin"), ("wasm-plguin", "wasm-plugin")] {
+    let err = format_unknown_template_error(inp);
+    assert!(err.contains(&format!("Did you mean \"{exp}\"?")) && err.contains(SUPPORTED_TEMPLATE_NAMES));
+  }
+  for unrelated in ["@cordisjs/boilerplate", "python-cli", "foobar"] {
+    let err = format_unknown_template_error(unrelated);
+    assert!(!err.contains("Did you mean") && err.contains(SUPPORTED_TEMPLATE_NAMES));
+  }
+}
+
+#[test]
+fn embedded_template_contents_and_wit_match_canonical_invariants() {
+  let file = |tpl: BuiltinTemplate, p: &str| tpl.files().iter().find(|f| f.path == p).unwrap_or_else(|| panic!("{} missing {p}", tpl.name())).contents;
+
+  for &tpl in BUILTIN_TEMPLATES {
+    let _ = file(tpl, "cordis.yml");
+    let gi = file(tpl, ".gitignore");
+    assert!(gi.lines().any(|l| l.trim() == "*.ml-dsa-65.sk") && gi.lines().any(|l| l.trim() == "*.wasm.sig"));
+  }
+  for tok in ["cordis-core", "cordis-server", "ntex", "tokio", "serde", "futures-util", "postcard"] {
+    assert!(BuiltinTemplate::RustApp.description().contains(tok));
+  }
+  for tok in ["cordis:plugin@1.0.0", "cordis-package-sdk", "wasm32-wasip2", "postcard"] {
+    assert!(BuiltinTemplate::WasmPlugin.description().contains(tok));
+  }
+
+  let rcargo = file(BuiltinTemplate::RustApp, "Cargo.toml");
+  for tok in ["resolver = \"3\"", "edition = \"2024\"", "rust-version = \"1.100.1\"", "cordis-core", "cordis-server"] {
+    assert!(rcargo.contains(tok));
+  }
+  assert!(!rcargo.contains("regex"));
+  let rmain = file(BuiltinTemplate::RustApp, "src/main.rs");
+  for tok in ["cordis_core", "cordis_server", "POSTCARD_CONTENT_TYPE"] {
+    assert!(rmain.contains(tok));
+  }
+
+  let w = BuiltinTemplate::WasmPlugin;
+  let wcargo = file(w, "Cargo.toml");
+  for tok in ["resolver = \"3\"", "edition = \"2024\"", "rust-version = \"1.100.1\""] {
+    assert!(wcargo.contains(tok));
+  }
+  assert!(!file(w, "src/lib.rs").contains("#[cfg(test)]") && file(w, "tests/plugin_tests.rs").contains("#[test]"));
+  assert!(CANONICAL_CORDIS_PLUGIN_WIT.contains("package cordis:plugin@1.0.0;"));
+  assert_eq!(file(w, "wit/cordis-plugin.wit"), CANONICAL_CORDIS_PLUGIN_WIT);
+
+  let wyml = file(w, "cordis.yml");
+  let wreadme = file(w, "README.md");
+  for tok in ["source: .", "toolchain: rust", "profile: standard", "allowed_provides: [{{project_name}}]", "allowed_events: [lifecycle:disposed]"] {
+    assert!(wyml.contains(tok));
+  }
+  for content in [wyml, wreadme] {
+    for tok in ["cordis dev", "cordis build", "cordis check", "cordis doctor", "cargo test", "./cordis.ml-dsa-65.sk", "./cordis.ml-dsa-65.pk"] {
+      assert!(content.contains(tok));
+    }
+    assert!(!content.contains("./cordis.key") && !content.contains("./cordis.pub"));
+  }
+  for f in w.files() {
+    for forbidden in ["wasm-bindgen", "wasm_bindgen", "js-sys", "serde-wasm-bindgen", "cordis:plugin@0.1.0", "decode_plugin_config", "decodePluginConfig", "TestHarness", "cordis_package_sdk::testing"]
+    {
+      assert!(!f.contents.contains(forbidden), "wasm-plugin {} must not reference {forbidden}", f.path);
+    }
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_reader(cwd: &Path, args: CreateArgs, input: &[u8]) -> (i32, u64) {
+  let mut cur = Cursor::new(input.to_vec());
+  let code = run_scaffold_with_args_reader(ScaffoldOptions::default(), args, cwd, &mut cur);
+  (code, cur.position())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn eof_ancestry_safety_and_symlink_guards() {
+  let cwd = TestProject::new("eof-project-name");
+  assert_eq!(run_reader(&cwd, CreateArgs::default(), b"").0, 1);
+  assert!(std::fs::read_dir(&cwd).unwrap().next().is_none());
+
+  let cwd2 = TestProject::new("eof-template-picker");
+  assert_eq!(run_reader(&cwd2, CreateArgs { project: Some("demo".into()), ..Default::default() }, b"").0, 1);
+  assert!(!cwd2.join("demo").exists());
+
+  let base = TestProject::new("overwrite-ancestry");
+  let (app, app2, nested, child) = (base.join("app"), base.join("app2"), base.join("app/nested"), base.join("app/nested/child"));
+  std::fs::create_dir_all(&child).unwrap();
+  std::fs::create_dir_all(&app2).unwrap();
+  for (t, label) in [(nested.as_path(), "."), (nested.join("..").as_path(), ".."), (app.as_path(), "app"), (base.path(), "base")] {
+    assert!(ensure_safe_overwrite_target(t, &nested, label).is_err());
+  }
+  #[cfg(unix)]
+  assert!(ensure_safe_overwrite_target(Path::new("/"), &nested, "/").unwrap_err().contains("ancestor directory"));
+
+  let missing = base.join("does-not-exist");
+  assert!(ensure_safe_overwrite_target(&missing, &nested, "does-not-exist").is_err());
+  assert!(ensure_safe_overwrite_target(&child, &missing, "child").is_err());
+  assert!(ensure_safe_overwrite_target(&child, &nested, "child").is_ok());
+  assert!(ensure_safe_overwrite_target(&app, &app2, "app").is_ok());
+  assert!(ensure_safe_overwrite_target(&app2, &app, "app2").is_ok());
+
+  std::fs::write(nested.join("keep.txt"), "safe").unwrap();
+  assert!(prepare_dir(&nested, &nested, ".", &TargetState::NonEmptyDir, false).unwrap_err().contains("ancestor directory"));
+  assert_eq!(std::fs::read_to_string(nested.join("keep.txt")).unwrap(), "safe");
+
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::symlink;
+    let sbase = TestProject::new("symlink-parent");
+    let (outside, target) = (sbase.join("outside"), sbase.join("app"));
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+    symlink(&outside, target.join("src")).unwrap();
+    assert!(write_template_files(&target, "app", BuiltinTemplate::RustApp, false).unwrap_err().contains("symlinked directory"));
+    assert!(!outside.join("main.rs").exists() && !target.join("Cargo.toml").exists());
+
+    let abase = TestProject::new("overwrite-symlink-ancestry");
+    let (real_parent, real_sub, linked) = (abase.join("real"), abase.join("real/sub"), abase.join("linked"));
+    std::fs::create_dir_all(&real_sub).unwrap();
+    symlink(&real_parent, &linked).unwrap();
+    let scwd = linked.join("sub");
+    assert!(ensure_safe_overwrite_target(&real_sub, &scwd, "sub").is_err());
+    assert!(ensure_safe_overwrite_target(&real_parent, &scwd, "real").is_err());
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ignore_existing_interactive_prompts_conflicts_and_partial_rollback() {
+  // 1. ignore_existing into non-empty `.` preserves existing files
+  let cwd = TestProject::new("ignore-existing-dot");
+  std::fs::create_dir_all(cwd.join(".git")).unwrap();
+  std::fs::write(cwd.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+  std::fs::write(cwd.join("keep.txt"), "user-file").unwrap();
+  std::fs::write(cwd.join("Cargo.toml"), "# custom cargo manifest\n").unwrap();
+  assert_eq!(run_scaffold_with_args(ScaffoldOptions::default(), CreateArgs { project: Some(".".into()), template: Some("rust-app".into()), ignore_existing: true, ..Default::default() }, &cwd), 0);
+  assert_eq!(std::fs::read_to_string(cwd.join("Cargo.toml")).unwrap(), "# custom cargo manifest\n");
+  assert_eq!(std::fs::read_to_string(cwd.join("keep.txt")).unwrap(), "user-file");
+  assert_eq!(std::fs::read_to_string(cwd.join(".git/HEAD")).unwrap(), "ref: refs/heads/main\n");
+  for p in ["src/main.rs", "cordis.yml", "rust-toolchain.toml", "README.md"] {
+    assert!(cwd.join(p).is_file());
+  }
+
+  // 2. Interactive non-empty `.` (1=cancel, 3=ignore, 2=remove refused) + sibling (3=ignore, retry, empty Enter cancel)
+  for (name, input, exp_code, expect_written) in [("dot-cancel", b"1\n" as &[u8], 0, false), ("dot-ignore", b"3\n", 0, true), ("dot-remove", b"2\n", 1, false)] {
+    let d = TestProject::new(name);
+    std::fs::write(d.join("Cargo.toml"), "# keep me\n").unwrap();
+    let (code, pos) = run_reader(&d, CreateArgs { project: Some(".".into()), template: Some("rust-app".into()), ..Default::default() }, input);
+    assert_eq!(code, exp_code, "{name}");
+    assert!(pos > 0);
+    assert_eq!(std::fs::read_to_string(d.join("Cargo.toml")).unwrap(), "# keep me\n");
+    assert_eq!(d.join("src/main.rs").is_file(), expect_written);
+  }
+
+  let scwd = TestProject::new("interactive-ignore-sibling");
+  let starget = scwd.join("existing-app");
+  std::fs::create_dir_all(&starget).unwrap();
+  std::fs::write(starget.join("Cargo.toml"), "# keep me\n").unwrap();
+  std::fs::write(starget.join("notes.txt"), "do not delete").unwrap();
+  assert_eq!(run_reader(&scwd, CreateArgs { project: Some("existing-app".into()), template: Some("rust-app".into()), ..Default::default() }, b"3\n").0, 0);
+  assert_eq!(std::fs::read_to_string(starget.join("Cargo.toml")).unwrap(), "# keep me\n");
+  assert_eq!(std::fs::read_to_string(starget.join("notes.txt")).unwrap(), "do not delete");
+  assert!(starget.join("src/main.rs").is_file() && starget.join("cordis.yml").is_file());
+
+  let rcwd = TestProject::new("interactive-ignore-retry");
+  std::fs::create_dir_all(rcwd.join("demo")).unwrap();
+  std::fs::write(rcwd.join("demo/existing.txt"), "safe").unwrap();
+  assert_eq!(run_reader(&rcwd, CreateArgs { project: Some("demo".into()), template: Some("rust-app".into()), ..Default::default() }, b"9\nignore\n").0, 0);
+  assert!(std::fs::read_to_string(rcwd.join("demo/existing.txt")).unwrap() == "safe" && rcwd.join("demo/Cargo.toml").is_file());
+
+  let ccwd = TestProject::new("interactive-cancel");
+  std::fs::create_dir_all(ccwd.join("cancel-app")).unwrap();
+  std::fs::write(ccwd.join("cancel-app/keep.txt"), "still-here").unwrap();
+  assert_eq!(run_reader(&ccwd, CreateArgs { project: Some("cancel-app".into()), template: Some("rust-app".into()), ..Default::default() }, b"\n").0, 0);
+  assert!(std::fs::read_to_string(ccwd.join("cancel-app/keep.txt")).unwrap() == "still-here" && !ccwd.join("cancel-app/Cargo.toml").exists());
+
+  // 3. dry_run + ignore_existing, yes without forced/ignore_existing, forced + ignore_existing conflict, file target
+  let dcwd = TestProject::new("dry-run-ignore");
+  std::fs::write(dcwd.join("existing.txt"), "keep").unwrap();
+  assert_eq!(
+    run_scaffold_with_args(ScaffoldOptions::default(), CreateArgs { project: Some(".".into()), template: Some("rust-app".into()), dry_run: true, ignore_existing: true, ..Default::default() }, &dcwd),
+    0
+  );
+  assert!(!dcwd.join("Cargo.toml").exists() && std::fs::read_to_string(dcwd.join("existing.txt")).unwrap() == "keep");
+  for dry_run in [true, false] {
+    assert_eq!(run_scaffold_with_args(ScaffoldOptions::default(), CreateArgs { project: Some(".".into()), template: Some("rust-app".into()), yes: true, dry_run, ..Default::default() }, &dcwd), 1);
+  }
+
+  let fcwd = TestProject::new("conflict-and-file");
+  assert_eq!(
+    run_scaffold_with_args(
+      ScaffoldOptions::default(),
+      CreateArgs { project: Some("demo".into()), template: Some("rust-app".into()), forced: true, ignore_existing: true, ..Default::default() },
+      &fcwd
+    ),
+    1
+  );
+  assert!(!fcwd.join("demo").exists());
+  std::fs::write(fcwd.join("regular-file"), "original-bytes").unwrap();
+  for dry_run in [false, true] {
+    assert_eq!(
+      run_scaffold_with_args(
         ScaffoldOptions::default(),
-        CreateArgs { project: Some("edge-proxy".into()), template: Some("wasi-http".into()), yes: true, ..Default::default() },
-        dir.path(),
-        &mut reader,
-      );
-      assert_eq!(code, 0, "wasi-http scaffold should succeed");
+        CreateArgs { project: Some("regular-file".into()), template: Some("rust-app".into()), ignore_existing: true, dry_run, ..Default::default() },
+        &fcwd
+      ),
+      1
+    );
+    assert!(fcwd.join("regular-file").is_file() && std::fs::read_to_string(fcwd.join("regular-file")).unwrap() == "original-bytes");
+  }
 
-      let proj = dir.path().join("edge-proxy");
-      for rel in ["rust-toolchain.toml", "Cargo.toml", "cordis.yml", "src/lib.rs", "tests/http_tests.rs", "wit/proxy.wit", ".gitignore", "README.md"] {
-        assert!(proj.join(rel).is_file(), "missing scaffolded file {rel}");
+  // 4. Partial write rollback preserves preexisting files & dirs
+  let pcwd = TestProject::new("partial-cleanup");
+  std::fs::create_dir_all(pcwd.join("src")).unwrap();
+  std::fs::write(pcwd.join("Cargo.toml"), "# preexisting cargo\n").unwrap();
+  std::fs::write(pcwd.join("keep.txt"), "preexisting user file").unwrap();
+  std::fs::write(pcwd.join("src/existing.rs"), "// preexisting source\n").unwrap();
+  std::fs::create_dir_all(pcwd.join("cordis.yml")).unwrap();
+  assert_eq!(run_reader(&pcwd, CreateArgs { project: Some(".".into()), template: Some("rust-app".into()), ignore_existing: true, ..Default::default() }, b"").0, 1);
+  assert!(!pcwd.join("rust-toolchain.toml").exists() && !pcwd.join("src/main.rs").exists() && pcwd.join("cordis.yml").is_dir());
+  assert_eq!(std::fs::read_to_string(pcwd.join("Cargo.toml")).unwrap(), "# preexisting cargo\n");
+  assert_eq!(std::fs::read_to_string(pcwd.join("keep.txt")).unwrap(), "preexisting user file");
+  assert_eq!(std::fs::read_to_string(pcwd.join("src/existing.rs")).unwrap(), "// preexisting source\n");
+
+  // 5. Symlink refusal under ignore_existing (unix)
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::symlink;
+    let b1 = TestProject::new("ignore-symlink-file");
+    let (out1, c1) = (b1.join("outside.yml"), b1.join("workspace"));
+    std::fs::create_dir_all(&c1).unwrap();
+    std::fs::write(&out1, "outside-secret").unwrap();
+    std::fs::write(c1.join("Cargo.toml"), "# preexisting cargo\n").unwrap();
+    symlink(&out1, c1.join("cordis.yml")).unwrap();
+    assert_eq!(run_scaffold_with_args(ScaffoldOptions::default(), CreateArgs { project: Some(".".into()), template: Some("rust-app".into()), ignore_existing: true, ..Default::default() }, &c1), 1);
+    assert!(std::fs::read_to_string(&out1).unwrap() == "outside-secret" && std::fs::read_to_string(c1.join("Cargo.toml")).unwrap() == "# preexisting cargo\n");
+    assert!(!c1.join("rust-toolchain.toml").exists() && !c1.join("src/main.rs").exists() && !c1.join("src").exists());
+
+    let b2 = TestProject::new("ignore-symlink-parent");
+    let (out2, c2) = (b2.join("outside_dir"), b2.join("workspace"));
+    std::fs::create_dir_all(&out2).unwrap();
+    std::fs::create_dir_all(&c2).unwrap();
+    std::fs::write(c2.join("Cargo.toml"), "# preexisting cargo\n").unwrap();
+    symlink(&out2, c2.join("src")).unwrap();
+    assert_eq!(run_scaffold_with_args(ScaffoldOptions::default(), CreateArgs { project: Some(".".into()), template: Some("rust-app".into()), ignore_existing: true, ..Default::default() }, &c2), 1);
+    assert!(!out2.join("main.rs").exists() && !c2.join("rust-toolchain.toml").exists() && std::fs::read_to_string(c2.join("Cargo.toml")).unwrap() == "# preexisting cargo\n");
+  }
+
+  // 6. wasm-plugin scaffold renders clean tests without TestHarness
+  let wcwd = TestProject::new("wasm-plugin-no-harness");
+  assert_eq!(run_scaffold_with_args(ScaffoldOptions::default(), CreateArgs { project: Some("my-wasm-plugin".into()), template: Some("wasm-plugin".into()), ..Default::default() }, &wcwd), 0);
+  let rendered = std::fs::read_to_string(wcwd.join("my-wasm-plugin/tests/plugin_tests.rs")).unwrap();
+  for forbidden in ["TestHarness", "cordis_package_sdk::testing", "{{crate_name}}", "{{project_name}}"] {
+    assert!(!rendered.contains(forbidden));
+  }
+  for required in ["use my_wasm_plugin::{", "\"my-wasm-plugin\"", "PluginConfig", "u32::MAX"] {
+    assert!(rendered.contains(required));
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cli_bind_flags_on_run_dev_and_build_watch_run_flags() {
+  // 1. run --port / --host / --listen coexist with --config dot-path overrides.
+  let run_act = parse_args(&sv(&["run", "app.yml", "--config", "app.debug=true", "--host", "0.0.0.0", "--port", "8080"]), WorkerConfig::default()).unwrap();
+  match run_act {
+    CliAction::Run(r) => {
+      assert_eq!(r.config.config_overrides, vec![("app.debug".into(), "true".into()), ("server.host".into(), "0.0.0.0".into()), ("server.port".into(), "8080".into())]);
+    }
+    other => panic!("expected Run, got {other:?}"),
+  }
+
+  // 2. dev --listen supports IPv4 and bracketed IPv6, with --port overriding listen port.
+  let dev_v6 = parse_args(&sv(&["dev", "app.yml", "--listen", "[::1]:9000", "--port", "9090"]), WorkerConfig::default()).unwrap();
+  match dev_v6 {
+    CliAction::Dev(d) => {
+      assert_eq!(d.config.config_overrides, vec![("server.host".into(), "::1".into()), ("server.port".into(), "9000".into()), ("server.port".into(), "9090".into())]);
+    }
+    other => panic!("expected Dev, got {other:?}"),
+  }
+
+  // 3. Invalid --port / --host / --listen values fail with syntax errors.
+  for bad in [&["run", "--port", "99999"][..], &["run", "--port", "abc"], &["run", "--host", "   "], &["run", "--listen", "127.0.0.1"], &["run", "--listen", "::1:8080"], &["dev", "--listen", ":8080"]]
+  {
+    assert!(matches!(parse_args(&sv(bad), WorkerConfig::default()), Err(CliError::Syntax(_))), "expected syntax error for {bad:?}");
+  }
+
+  // 4. Server bind overrides resolve both `id: server` and custom-id `@cordisjs/server` entries.
+  let mut items = vec![ConfigValue::object(vec![
+    ("id".into(), cfg_val!("http_main")),
+    ("name".into(), cfg_val!("@cordisjs/server")),
+    ("config".into(), ConfigValue::object(vec![("host".into(), cfg_val!("127.0.0.1")), ("port".into(), cfg_val!(3000))])),
+  ])];
+  let applied = bind_cli_overrides(&mut items, &[("server.host".into(), "0.0.0.0".into()), ("server.port".into(), "8080".into())]);
+  assert_eq!(applied.len(), 2);
+  assert_eq!(items[0].get("config").and_then(|c| c.get("host")).and_then(ConfigValue::as_str), Some("0.0.0.0"));
+  assert_eq!(items[0].get("config").and_then(|c| c.get("port")).and_then(ConfigValue::as_i64), Some(8080));
+
+  // 5. build --watch / --run flags parse cleanly (long and short forms).
+  assert!(matches!(parse_args(&sv(&["build", "--watch", "--run"]), WorkerConfig::default()).unwrap(), CliAction::Build(o) if o.watch && o.run));
+  assert!(matches!(parse_args(&sv(&["build", "-w", "-r"]), WorkerConfig::default()).unwrap(), CliAction::Build(o) if o.watch && o.run));
+  assert!(matches!(parse_args(&sv(&["build"]), WorkerConfig::default()).unwrap(), CliAction::Build(o) if !o.watch && !o.run));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn help_supports_multi_word_subcommand_queries_and_rejects_invalid_paths() {
+  // Valid multi-word queries via `cordis help <cmd> <sub>` and `show_command_help`.
+  for (args, query, expected) in [
+    (&["help", "manifest", "compile"][..], "manifest compile", "cordis manifest compile <path>"),
+    (&["help", "manifest", "inspect"][..], "manifest inspect", "cordis manifest inspect <path>"),
+    (&["help", "manifest", "validate"][..], "manifest validate", "cordis manifest validate <path>"),
+    (&["help", "wit", "export"][..], "wit export", "cordis wit export"),
+    (&["help", "completions", "bash"][..], "completions bash", "cordis completions bash"),
+    (&["help", "completion", "zsh"][..], "completion zsh", "cordis completions zsh"),
+    (&["help", "completions", "pwsh"][..], "completions pwsh", "cordis completions powershell"),
+  ] {
+    let direct = show_command_help(query).unwrap_or_else(|| panic!("expected show_command_help({query:?}) to succeed"));
+    assert!(direct.contains(expected), "show_command_help({query:?}) missing {expected:?}:\n{direct}");
+    match parse_args(&sv(args), WorkerConfig::default()).unwrap_or_else(|e| panic!("parse_args({args:?}) failed: {e}")) {
+      CliAction::Output(out) => {
+        assert_eq!(out, direct);
+        assert!(out.contains("Global options:"), "subcommand help missing global options:\n{out}");
       }
-      assert_eq!(std::fs::read_to_string(proj.join("wit/proxy.wit")).unwrap(), CANONICAL_WASI_HTTP_PROXY_WIT);
-      let cargo_toml = std::fs::read_to_string(proj.join("Cargo.toml")).unwrap();
-      assert!(cargo_toml.contains("name = \"edge-proxy\"") && cargo_toml.contains("cdylib"));
-
-      let cordis_yml = std::fs::read_to_string(proj.join("cordis.yml")).unwrap();
-      let doc = parse_yaml(&cordis_yml);
-      assert!(doc.errors.is_empty(), "scaffolded cordis.yml has YAML errors: {:?}", doc.errors);
-      let builds = extract_plugin_builds(&doc.value).expect("extract plugin builds from wasi-http cordis.yml");
-      assert_eq!(builds.len(), 1);
-      assert_eq!(builds[0].world.as_deref(), Some("wasi-http"));
-      assert!(builds[0].output.ends_with("edge_proxy.wasm"), "unexpected output: {}", builds[0].output);
-
-      let items = doc.value.as_array().expect("cordis.yml top-level list");
-      let plugin_decl = items.iter().find(|it| it.get("id").and_then(|v| v.as_str()) == Some("edge-proxy")).expect("plugin entry in cordis.yml");
-      let routes = parse_decl_wasi_http_routes(plugin_decl).expect("parse declarative HTTP routes");
-      assert_eq!(
-        routes,
-        vec![DeclarativeWasiHttpRoute { method: "GET".into(), path: "/".into(), max_body_bytes: 0 }, DeclarativeWasiHttpRoute { method: "GET".into(), path: "/health".into(), max_body_bytes: 0 },]
-      );
+      other => panic!("expected CliAction::Output for {args:?}, got {other:?}"),
     }
   }
+
+  // `<cmd> <sub> --help` also resolves focused subcommand help.
+  match parse_args(&sv(&["manifest", "compile", "--help"]), WorkerConfig::default()).unwrap() {
+    CliAction::Output(out) => assert!(out.contains("cordis manifest compile <path>"), "unexpected output:\n{out}"),
+    other => panic!("expected Output, got {other:?}"),
+  }
+
+  // Invalid multi-word help paths are rejected with clear syntax errors.
+  for (args, expected_err) in [
+    (&["help", "manifest", "bogus"][..], "unknown manifest subcommand"),
+    (&["help", "wit", "bogus"][..], "unknown wit subcommand"),
+    (&["help", "completions", "csh"][..], "unknown completions subcommand"),
+    (&["help", "run", "extra"][..], "has no subcommands"),
+    (&["help", "unknowncmd", "sub"][..], "unknown command"),
+    (&["help", "manifest", "compile", "extra"][..], "unexpected argument"),
+  ] {
+    let err = parse_args(&sv(args), WorkerConfig::default()).expect_err(&format!("expected syntax error for {args:?}"));
+    assert!(err.to_string().contains(expected_err), "error for {args:?} did not contain {expected_err:?}: {err}");
+  }
+  assert!(show_command_help("manifest bogus").is_none());
+  assert!(show_command_help("run extra").is_none());
+  assert!(show_command_help("manifest compile extra").is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wasi_http_scaffold_wit_export_help_and_completions_integration() {
+  // 1. Template discovery, alias, help text, and shell completions.
+  assert_eq!(BuiltinTemplate::from_name("wasi-http"), Some(BuiltinTemplate::WasiHttp));
+  assert_eq!(BuiltinTemplate::from_name("WASI-HTTP-PLUGIN"), Some(BuiltinTemplate::WasiHttp));
+  for cmd in ["init", "new"] {
+    let help = show_command_help(cmd).unwrap();
+    assert!(help.contains("wasi-http"), "{cmd} help missing wasi-http:\n{help}");
+  }
+  for query in ["wit", "wit export"] {
+    let help = show_command_help(query).unwrap();
+    assert!(help.contains("--world <world>") && help.contains("wasi-http"), "{query} help missing --world wasi-http:\n{help}");
+  }
+  let doc_help = show_command_help("doctor").unwrap();
+  assert!(doc_help.contains("--fix") && doc_help.contains("--dry-run"), "doctor help missing --fix/--dry-run:\n{doc_help}");
+  for sh in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
+    let comp = generate_completions(sh);
+    for tok in ["wasi-http", "fix", "dry-run"] {
+      assert!(comp.contains(tok), "{sh} completions missing `{tok}`");
+    }
+  }
+
+  // 2. CLI parsing for `init --template wasi-http`, `new --template wasi-http-plugin`, and `wit export --world wasi-http`.
+  assert!(matches!(parse_args(&sv(&["init", "my-proxy", "--template", "wasi-http", "-y"]), WorkerConfig::default()).unwrap(), CliAction::Init(a) if a.template.as_deref() == Some("wasi-http")));
+  assert!(
+    matches!(parse_args(&sv(&["new", "my-proxy", "--template", "wasi-http-plugin", "-y"]), WorkerConfig::default()).unwrap(), CliAction::New(a) if a.template.as_deref() == Some("wasi-http-plugin"))
+  );
+
+  let dir = TestProject::new("wasi-http-scaffold-and-wit");
+  let wit_out = dir.path().join("exported/proxy.wit");
+  let wit_out_str = wit_out.to_string_lossy().into_owned();
+  let parsed_export = parse_args(&sv(&["wit", "export", "--world", "wasi-http", "--out", &wit_out_str]), WorkerConfig::default()).unwrap();
+  assert_eq!(parsed_export, CliAction::Wit { version: "0.2.0".into(), world: "wasi-http".into(), out_path: Some(wit_out_str.clone()) });
+  let summary = run_wit_for_world("0.2.0", "wasi-http", Some(&wit_out_str)).expect("export wasi-http WIT");
+  assert!(summary.contains("wasi:http@0.2.0"), "unexpected wit summary: {summary}");
+  let exported_wit = std::fs::read_to_string(&wit_out).expect("read exported WIT");
+  assert_eq!(exported_wit, CANONICAL_WASI_HTTP_PROXY_WIT);
+  assert!(exported_wit.contains("world proxy") && exported_wit.contains("export incoming-handler;"));
+
+  // 3. Real scaffold of a `wasi-http` project and verification of generated files, WIT parity, and declarative HTTP routes.
+  let mut reader = Cursor::new(Vec::<u8>::new());
+  let code = run_scaffold_with_args_reader(
+    ScaffoldOptions::default(),
+    CreateArgs { project: Some("edge-proxy".into()), template: Some("wasi-http".into()), yes: true, ..Default::default() },
+    dir.path(),
+    &mut reader,
+  );
+  assert_eq!(code, 0, "wasi-http scaffold should succeed");
+
+  let proj = dir.path().join("edge-proxy");
+  for rel in ["rust-toolchain.toml", "Cargo.toml", "cordis.yml", "src/lib.rs", "tests/http_tests.rs", "wit/proxy.wit", ".gitignore", "README.md"] {
+    assert!(proj.join(rel).is_file(), "missing scaffolded file {rel}");
+  }
+  assert_eq!(std::fs::read_to_string(proj.join("wit/proxy.wit")).unwrap(), CANONICAL_WASI_HTTP_PROXY_WIT);
+  let cargo_toml = std::fs::read_to_string(proj.join("Cargo.toml")).unwrap();
+  assert!(cargo_toml.contains("name = \"edge-proxy\"") && cargo_toml.contains("cdylib"));
+
+  let cordis_yml = std::fs::read_to_string(proj.join("cordis.yml")).unwrap();
+  let doc = parse_yaml(&cordis_yml);
+  assert!(doc.errors.is_empty(), "scaffolded cordis.yml has YAML errors: {:?}", doc.errors);
+  let builds = extract_plugin_builds(&doc.value).expect("extract plugin builds from wasi-http cordis.yml");
+  assert_eq!(builds.len(), 1);
+  assert_eq!(builds[0].world.as_deref(), Some("wasi-http"));
+  assert!(builds[0].output.ends_with("edge_proxy.wasm"), "unexpected output: {}", builds[0].output);
+
+  let items = doc.value.as_array().expect("cordis.yml top-level list");
+  let plugin_decl = items.iter().find(|it| it.get("id").and_then(|v| v.as_str()) == Some("edge-proxy")).expect("plugin entry in cordis.yml");
+  let routes = parse_decl_wasi_http_routes(plugin_decl).expect("parse declarative HTTP routes");
+  assert_eq!(
+    routes,
+    vec![DeclarativeWasiHttpRoute { method: "GET".into(), path: "/".into(), max_body_bytes: 0 }, DeclarativeWasiHttpRoute { method: "GET".into(), path: "/health".into(), max_body_bytes: 0 },]
+  );
 }

@@ -92,6 +92,84 @@ pub(crate) fn obj(entries: impl IntoIterator<Item = (&'static str, cordis_spec::
   cordis_spec::ConfigValue::object(entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect::<Vec<_>>())
 }
 
+/// Conversion trait backing the `cfg_val!` declarative macro.
+#[cfg(feature = "runtime")]
+pub(crate) trait IntoConfigValue {
+  fn into_cfg_val(self) -> cordis_spec::ConfigValue;
+}
+
+#[cfg(feature = "runtime")]
+impl IntoConfigValue for cordis_spec::ConfigValue {
+  fn into_cfg_val(self) -> cordis_spec::ConfigValue {
+    self
+  }
+}
+
+#[cfg(feature = "runtime")]
+impl IntoConfigValue for bool {
+  fn into_cfg_val(self) -> cordis_spec::ConfigValue {
+    cordis_spec::ConfigValue::Bool(self)
+  }
+}
+
+#[cfg(feature = "runtime")]
+impl IntoConfigValue for i64 {
+  fn into_cfg_val(self) -> cordis_spec::ConfigValue {
+    cordis_spec::ConfigValue::Int(self)
+  }
+}
+
+#[cfg(feature = "runtime")]
+impl IntoConfigValue for f64 {
+  fn into_cfg_val(self) -> cordis_spec::ConfigValue {
+    cordis_spec::ConfigValue::Float(self)
+  }
+}
+
+#[cfg(feature = "runtime")]
+impl IntoConfigValue for &str {
+  fn into_cfg_val(self) -> cordis_spec::ConfigValue {
+    cordis_spec::ConfigValue::String(self.to_owned())
+  }
+}
+
+#[cfg(feature = "runtime")]
+impl IntoConfigValue for String {
+  fn into_cfg_val(self) -> cordis_spec::ConfigValue {
+    cordis_spec::ConfigValue::String(self)
+  }
+}
+
+#[cfg(feature = "runtime")]
+impl IntoConfigValue for Vec<cordis_spec::ConfigValue> {
+  fn into_cfg_val(self) -> cordis_spec::ConfigValue {
+    cordis_spec::ConfigValue::Array(self)
+  }
+}
+
+/// Concise declarative constructor for `cordis_spec::ConfigValue` literals and trees.
+#[cfg(feature = "runtime")]
+macro_rules! cfg_val {
+  (null) => { cordis_spec::ConfigValue::Null };
+  (true) => { cordis_spec::ConfigValue::Bool(true) };
+  (false) => { cordis_spec::ConfigValue::Bool(false) };
+  ([ $($tt:tt)* ]) => { cordis_spec::ConfigValue::Array(crate::common::cfg_val!(@arr [] $($tt)*)) };
+  ({ $($tt:tt)* }) => { cordis_spec::ConfigValue::object(crate::common::cfg_val!(@obj [] $($tt)*)) };
+  ($e:expr) => { crate::common::IntoConfigValue::into_cfg_val($e) };
+  (@arr [ $($elems:expr,)* ]) => { vec![ $($elems),* ] };
+  (@arr [ $($elems:expr,)* ] null $(, $($rest:tt)*)?) => { crate::common::cfg_val!(@arr [ $($elems,)* cordis_spec::ConfigValue::Null, ] $($($rest)*)?) };
+  (@arr [ $($elems:expr,)* ] [ $($inner:tt)* ] $(, $($rest:tt)*)?) => { crate::common::cfg_val!(@arr [ $($elems,)* crate::common::cfg_val!([ $($inner)* ]), ] $($($rest)*)?) };
+  (@arr [ $($elems:expr,)* ] { $($inner:tt)* } $(, $($rest:tt)*)?) => { crate::common::cfg_val!(@arr [ $($elems,)* crate::common::cfg_val!({ $($inner)* }), ] $($($rest)*)?) };
+  (@arr [ $($elems:expr,)* ] $next:expr $(, $($rest:tt)*)?) => { crate::common::cfg_val!(@arr [ $($elems,)* crate::common::IntoConfigValue::into_cfg_val($next), ] $($($rest)*)?) };
+  (@obj [ $($entries:expr,)* ]) => { vec![ $($entries),* ] };
+  (@obj [ $($entries:expr,)* ] $k:literal : null $(, $($rest:tt)*)?) => { crate::common::cfg_val!(@obj [ $($entries,)* (String::from($k), cordis_spec::ConfigValue::Null), ] $($($rest)*)?) };
+  (@obj [ $($entries:expr,)* ] $k:literal : [ $($inner:tt)* ] $(, $($rest:tt)*)?) => { crate::common::cfg_val!(@obj [ $($entries,)* (String::from($k), crate::common::cfg_val!([ $($inner)* ])), ] $($($rest)*)?) };
+  (@obj [ $($entries:expr,)* ] $k:literal : { $($inner:tt)* } $(, $($rest:tt)*)?) => { crate::common::cfg_val!(@obj [ $($entries,)* (String::from($k), crate::common::cfg_val!({ $($inner)* })), ] $($($rest)*)?) };
+  (@obj [ $($entries:expr,)* ] $k:literal : $v:expr $(, $($rest:tt)*)?) => { crate::common::cfg_val!(@obj [ $($entries,)* (String::from($k), crate::common::IntoConfigValue::into_cfg_val($v)), ] $($($rest)*)?) };
+}
+#[cfg(feature = "runtime")]
+pub(crate) use cfg_val;
+
 /// Converts a slice of `&str` CLI arguments into `Vec<String>`.
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) fn sv(xs: &[&str]) -> Vec<String> {
@@ -105,18 +183,22 @@ pub(crate) fn no_env_opts() -> cordis_cli::EnvLoadOptions {
 }
 
 /// Reusable project fixture builder wrapping `TempDir` for `cordis.yml` and WASM modules.
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) struct TestProject {
   dir: TempDir,
   cfg_path: PathBuf,
 }
 
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 impl TestProject {
   pub(crate) fn new(prefix: &str) -> Self {
     let dir = TempDir::new(prefix);
     let cfg_path = dir.path().join("cordis.yml");
     Self { dir, cfg_path }
+  }
+
+  #[cfg(all(unix, feature = "runtime"))]
+  pub(crate) fn from_existing(path: PathBuf) -> Self {
+    let cfg_path = path.join("cordis.yml");
+    Self { dir: TempDir::from_existing(path), cfg_path }
   }
 
   pub(crate) fn with_config(self, yaml: impl AsRef<[u8]>) -> Self {
@@ -126,6 +208,11 @@ impl TestProject {
 
   pub(crate) fn with_empty_config(self) -> Self {
     self.with_config("[]\n")
+  }
+
+  pub(crate) fn with_file(self, rel: &str, content: impl AsRef<[u8]>) -> Self {
+    self.dir.write_file(rel, content);
+    self
   }
 
   pub(crate) fn with_dir(self, rel: &str) -> Self {
@@ -138,12 +225,41 @@ impl TestProject {
     self
   }
 
+  #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+  pub(crate) fn with_signed_wasm(self, rel: &str, kp: &cordis_integrity::MlDsa65Keypair, bytes: &[u8], plugin_name: Option<&str>) -> Self {
+    let wasm_path = self.dir.path().join(rel);
+    if let Some(parent) = wasm_path.parent() {
+      std::fs::create_dir_all(parent).expect("create parent");
+    }
+    wasm_helpers::write_signed_wasm(kp, &wasm_path, bytes, plugin_name);
+    self
+  }
+
   pub(crate) fn write_file(&self, rel: &str, content: impl AsRef<[u8]>) -> PathBuf {
     self.dir.write_file(rel, content)
   }
 
   pub(crate) fn write_config(&self, yaml: impl AsRef<[u8]>) -> PathBuf {
     self.dir.write_file("cordis.yml", yaml)
+  }
+
+  pub(crate) fn create_dir(&self, rel: &str) -> PathBuf {
+    self.dir.create_dir(rel)
+  }
+
+  #[cfg(feature = "runtime")]
+  pub(crate) fn remove_file(&self, rel: &str) {
+    self.dir.remove_file(rel);
+  }
+
+  #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+  pub(crate) fn url(&self) -> url::Url {
+    self.dir.url()
+  }
+
+  #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+  pub(crate) fn local_fs(&self) -> (cordis_fs::Fs, cordis_fs::MountGuard) {
+    self.dir.local_fs()
   }
 
   pub(crate) fn path(&self) -> &Path {
@@ -154,13 +270,19 @@ impl TestProject {
     &self.cfg_path
   }
 
+  #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
   pub(crate) fn worker_config(&self) -> cordis_cli::WorkerConfig {
     let mut cfg = base_worker_config(&self.cfg_path);
     cfg.base_url = Some(self.dir.path().to_string_lossy().into_owned());
     cfg
   }
 
-  #[cfg(feature = "builder")]
+  #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+  pub(crate) fn config_opts(&self) -> cordis_cli::ConfigOptions {
+    base_config_opts(&self.cfg_path)
+  }
+
+  #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
   pub(crate) fn dev_opts(&self, cfg: cordis_cli::WorkerConfig, plugins: Vec<String>) -> cordis_cli::DevOptions {
     dev_opts(cfg, plugins)
   }
@@ -172,7 +294,6 @@ pub(crate) fn dev_opts(config: cordis_cli::WorkerConfig, plugins: Vec<String>) -
   cordis_cli::DevOptions { config, build: cordis_cli::BuildRunOptions::default(), plugins, skip_build: false, env: no_env_opts(), debounce_ms: 40, hmr_port: 0, hmr_port_explicit: false, no_hmr: true }
 }
 
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 impl Deref for TestProject {
   type Target = Path;
 
@@ -181,10 +302,15 @@ impl Deref for TestProject {
   }
 }
 
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 impl AsRef<Path> for TestProject {
   fn as_ref(&self) -> &Path {
     self.dir.path()
+  }
+}
+
+impl AsRef<std::ffi::OsStr> for TestProject {
+  fn as_ref(&self) -> &std::ffi::OsStr {
+    self.dir.path().as_os_str()
   }
 }
 
@@ -413,6 +539,11 @@ impl HmrTestClient {
     let req = cordis_server::Request::new(method, uri, hdrs, (!body.is_empty()).then(|| body.to_vec()), cordis_server::BodyLimit::default());
     self.server.inject(req).await
   }
+
+  pub(crate) async fn close(self) {
+    self.handle.dispose();
+    let _ = self._ctx.fiber().dispose().await;
+  }
 }
 
 #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
@@ -582,15 +713,56 @@ pub(crate) mod wasm_helpers {
     wat::parse_str(&wat).expect("valid guest component WAT")
   }
 
-  /// Builds a minimal Component Model `.wasm` binary implementing `cordis:plugin/guest@1.0.0`
-  /// that returns `call_bytes` from `on-call`.
-  pub(crate) fn build_static_plugin_wasm(call_bytes: &[u8], _event_bytes: &[u8]) -> Vec<u8> {
-    let call_hex = escape_wat_bytes(call_bytes);
-    let call_len = call_bytes.len();
-    let data_seg = if call_len > 0 { format!("    (data (i32.const 512) \"{call_hex}\")\n") } else { String::new() };
+  /// Builds a Component Model `.wasm` binary that executes each `(service, method, payload)` host
+  /// `$call` during `apply` (optionally propagating the first error) and returns `on_call_bytes`
+  /// from `on-call`.
+  pub(crate) fn build_apply_calls_wasm(calls: &[(&str, &str, &[u8])], on_call_bytes: &[u8], propagate_apply_err: bool) -> Vec<u8> {
+    let mut data_segs = String::new();
+    let mut apply_calls = String::new();
+    let mut off = 512usize;
+    let align16 = |x: usize| (x + 15) & !15;
+    for &(svc, method, payload) in calls {
+      let svc_off = off;
+      off = align16(off + svc.len().max(1));
+      let m_off = off;
+      off = align16(off + method.len().max(1));
+      let p_off = off;
+      off = align16(off + payload.len().max(1));
+      let svc_hex = escape_wat_bytes(svc.as_bytes());
+      let m_hex = escape_wat_bytes(method.as_bytes());
+      let p_hex = escape_wat_bytes(payload);
+      use std::fmt::Write;
+      let _ = writeln!(data_segs, "    (data (i32.const {svc_off}) \"{svc_hex}\")");
+      let _ = writeln!(data_segs, "    (data (i32.const {m_off}) \"{m_hex}\")");
+      if !payload.is_empty() {
+        let _ = writeln!(data_segs, "    (data (i32.const {p_off}) \"{p_hex}\")");
+      }
+      let _ = writeln!(
+        apply_calls,
+        "      (call $call (i32.const {svc_off}) (i32.const {}) (i32.const {m_off}) (i32.const {}) (i32.const {p_off}) (i32.const {}) (i32.const 128))",
+        svc.len(),
+        method.len(),
+        payload.len()
+      );
+      if propagate_apply_err {
+        apply_calls.push_str(
+          "      (if (i32.ne (i32.load8_u (i32.const 128)) (i32.const 0)) (then (i32.store (i32.const 256) (i32.const 1)) (i32.store (i32.const 260) (i32.load (i32.const 132))) (i32.store (i32.const 264) (i32.load (i32.const 136))) (return (i32.const 256))))\n",
+        );
+      }
+    }
+    let resp_off = off;
+    let resp_len = on_call_bytes.len();
+    if resp_len > 0 {
+      use std::fmt::Write;
+      let _ = writeln!(data_segs, "    (data (i32.const {resp_off}) \"{}\")", escape_wat_bytes(on_call_bytes));
+      off = align16(off + resp_len);
+    }
+    let heap_start = align16(off.max(4096) + 64);
+    let init_pages = (heap_start + 65536).div_ceil(65536);
+    let imports = if calls.is_empty() { HostImports::NONE } else { HostImports { call: true, ..HostImports::NONE } };
     let body = format!(
-      r#"{data_seg}    (func (export "apply") (param i32 i32) (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
+      r#"{data_segs}    (func (export "apply") (param i32 i32) (result i32)
+{apply_calls}      (i32.store (i32.const 256) (i32.const 0))
       (i32.const 256)
     )
     (func (export "on-event") (param i32 i32 i32 i32) (result i32)
@@ -599,13 +771,19 @@ pub(crate) mod wasm_helpers {
     )
     (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
       (i32.store (i32.const 256) (i32.const 0))
-      (i32.store (i32.const 260) (i32.const 512))
-      (i32.store (i32.const 264) (i32.const {call_len}))
+      (i32.store (i32.const 260) (i32.const {resp_off}))
+      (i32.store (i32.const 264) (i32.const {resp_len}))
       (i32.const 256)
     )
     (func (export "dispose"))"#
     );
-    build_guest_component_wasm(HostImports::NONE, 1, 4096, &body)
+    build_guest_component_wasm(imports, init_pages, heap_start, &body)
+  }
+
+  /// Builds a minimal Component Model `.wasm` binary implementing `cordis:plugin/guest@1.0.0`
+  /// that returns `call_bytes` from `on-call`.
+  pub(crate) fn build_static_plugin_wasm(call_bytes: &[u8], _event_bytes: &[u8]) -> Vec<u8> {
+    build_apply_calls_wasm(&[], call_bytes, false)
   }
 
   /// Builds a minimal no-op Component Model `.wasm` plugin binary.
@@ -710,6 +888,17 @@ pub(crate) mod wasm_helpers {
     sig_path
   }
 
+  /// Signs `wasm_bytes` bound to `manifest` and attaches the signature.
+  pub(crate) fn sign_manifest_in_place(kp: &cordis_integrity::MlDsa65Keypair, manifest: &mut cordis_package_wasm::WasmPluginManifest, wasm_bytes: &[u8]) {
+    let sig = cordis_package_wasm::sign_wasm_artifact(kp.secret_key(), wasm_bytes, Some(manifest.name.clone()), Some(&*manifest)).expect("sign manifest");
+    manifest.signature = Some(sig);
+  }
+
+  /// Creates a `WasmPluginLoader` with `limits` and `WasmTrustPolicy::AllowUnsigned`.
+  pub(crate) fn allow_unsigned_loader_with_limits(limits: cordis_package_wasm::WasmResourceLimits) -> cordis_package_wasm::WasmPluginLoader {
+    cordis_package_wasm::WasmPluginLoader::new(limits).expect("create WasmPluginLoader").with_trust_policy(cordis_package_wasm::WasmTrustPolicy::AllowUnsigned)
+  }
+
   /// Creates a `WasmPluginLoader` with `WasmTrustPolicy::Strict` trusting `keys`.
   pub(crate) fn strict_wasm_loader(keys: &[&cordis_integrity::MlDsa65PublicKey]) -> cordis_package_wasm::WasmPluginLoader {
     let mut store = cordis_integrity::TrustStore::new();
@@ -717,6 +906,40 @@ pub(crate) mod wasm_helpers {
       store = store.with_key(k.clone());
     }
     cordis_package_wasm::WasmPluginLoader::with_defaults().expect("loader").with_trust_store(store).with_trust_policy(cordis_package_wasm::WasmTrustPolicy::Strict)
+  }
+
+  /// Compiles in-memory WASM bytes and converts them into a `cordis_core::Component`.
+  pub(crate) async fn compile_bytes_component_with(loader: &cordis_package_wasm::WasmPluginLoader, name: &str, bytes: Vec<u8>, opts: cordis_package_wasm::ComponentOptions) -> cordis_core::Component {
+    let compiled =
+      loader.compile(cordis_package_wasm::WasmSource::Bytes { name: name.into(), bytes }, cordis_package_wasm::CompileOptions::default()).await.expect("compile wasm").expect("compiled wasm");
+    loader.into_component(compiled, opts).expect("into_component")
+  }
+
+  /// Compiles in-memory WASM bytes into a `Component` injecting `inject` service names.
+  pub(crate) async fn compile_bytes_component(loader: &cordis_package_wasm::WasmPluginLoader, name: &str, bytes: Vec<u8>, inject: &[&str]) -> cordis_core::Component {
+    let opts = cordis_package_wasm::ComponentOptions {
+      inject: if inject.is_empty() { cordis_core::Inject::default() } else { cordis_core::Inject::from_names(inject.iter().copied()) },
+      ..cordis_package_wasm::ComponentOptions::default()
+    };
+    compile_bytes_component_with(loader, name, bytes, opts).await
+  }
+
+  /// Compiles, mounts with empty `WasmPluginConfig`, and settles a WASM plugin fiber.
+  pub(crate) async fn mount_wasm_bytes_with(
+    ctx: &cordis_core::Context, loader: &cordis_package_wasm::WasmPluginLoader, name: &str, bytes: Vec<u8>, opts: cordis_package_wasm::ComponentOptions,
+  ) -> cordis_core::Fiber {
+    let comp = compile_bytes_component_with(loader, name, bytes, opts).await;
+    let fiber = ctx.use_component_with(comp, std::sync::Arc::new(cordis_package_wasm::WasmPluginConfig::empty()), cordis_core::FiberOptions::default()).expect("mount wasm component");
+    assert_eq!(fiber.settle().await, cordis_core::FiberSnapshot::Active);
+    fiber
+  }
+
+  /// Compiles, mounts with empty `WasmPluginConfig`, and settles a WASM plugin fiber injecting `inject`.
+  pub(crate) async fn mount_wasm_bytes(ctx: &cordis_core::Context, loader: &cordis_package_wasm::WasmPluginLoader, name: &str, bytes: Vec<u8>, inject: &[&str]) -> cordis_core::Fiber {
+    let comp = compile_bytes_component(loader, name, bytes, inject).await;
+    let fiber = ctx.use_component_with(comp, std::sync::Arc::new(cordis_package_wasm::WasmPluginConfig::empty()), cordis_core::FiberOptions::default()).expect("mount wasm component");
+    assert_eq!(fiber.settle().await, cordis_core::FiberSnapshot::Active);
+    fiber
   }
 
   #[cfg(feature = "hmr")]
