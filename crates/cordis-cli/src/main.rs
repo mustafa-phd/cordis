@@ -201,13 +201,7 @@ mod app {
           .unwrap_or_else(|e| die("build", e, c_err));
           exit_if(code);
           if o.run {
-            let mut extra_trust_keys = Vec::new();
-            if !o.allow_unsigned_wasm
-              && let Some(ref sk_path) = o.build.sign_key
-            {
-              let sk = load_secret_key(Path::new(sk_path)).unwrap_or_else(|e| die("build", e, c_err));
-              extra_trust_keys.push(sk.public_key());
-            }
+            let extra_trust_keys = run_async(collect_build_trust_keys_for_options(&o, &env), c_err).unwrap_or_else(|e| die("build", e, c_err));
             run_worker_in_process(
               "build",
               WorkerConfig {

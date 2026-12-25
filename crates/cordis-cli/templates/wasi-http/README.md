@@ -15,10 +15,10 @@ cordis doctor
 
 ## WIT Contract
 
-The bundled `wit/proxy.wit` contract matches `cordis wit export --world wasi-http`:
+The bundled `wit/` package tree matches `cordis wit export --world wasi-http`:
 
 ```bash
-cordis wit export --world wasi-http --out ./wit/proxy.wit
+cordis wit export --world wasi-http --out ./wit
 ```
 
 ## Signed Production Build

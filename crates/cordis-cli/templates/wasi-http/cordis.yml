@@ -1,7 +1,7 @@
 # Cordis configuration for {{project_name}} (wasi:http/proxy)
 # Develop with live reload using `cordis dev` (ephemeral ML-DSA-65 dev signing).
 # Export or refresh the WIT contract with:
-#   cordis wit export --world wasi-http --out ./wit/proxy.wit
+#   cordis wit export --world wasi-http --out ./wit
 # For signed production builds:
 #   cordis keygen
 #   cordis build --release --world wasi-http --sign-key ./cordis.ml-dsa-65.sk

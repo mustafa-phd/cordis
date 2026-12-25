@@ -26,6 +26,7 @@ pub_structs! {
     allow_loopback_http: bool, trust_keys: Vec<String>, log_format: Option<cordis_logger::OutputFormat>,
     log_file: Option<String>, log_rotate: Option<String>, log_max_files: Option<usize>,
     ledger_out: Option<String>, config_overrides: Vec<(String, String)>,
+    #[serde(default)] variables: Vec<(String, String)>, #[serde(default)] kv_store: Option<String>,
   }
   #[derive(Debug, Clone, Copy, PartialEq, Eq)]
   pub struct BuiltinServiceFeature { service: &'static str, feature: &'static str, enabled: bool }
@@ -106,6 +107,8 @@ impl Default for WorkerConfig {
       log_max_files: None,
       ledger_out: None,
       config_overrides: vec![],
+      variables: vec![],
+      kv_store: None,
     }
   }
 }

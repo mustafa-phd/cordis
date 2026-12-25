@@ -42,6 +42,11 @@ mod dev;
 pub const CORDIS_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CANONICAL_CORDIS_PLUGIN_WIT: &str = include_str!("../../cordis-package-wasm/wit/plugin.wit");
 pub const CANONICAL_WASI_HTTP_PROXY_WIT: &str = include_str!("../../cordis-package-wasm/wit/wasi-http/proxy.wit");
+pub const CANONICAL_WASI_HTTP_WIT_FILES: &[(&str, &str)] = &[
+  ("proxy.wit", CANONICAL_WASI_HTTP_PROXY_WIT),
+  ("deps/clocks/clocks.wit", include_str!("../../cordis-package-wasm/wit/wasi-http/deps/clocks/clocks.wit")),
+  ("deps/io/io.wit", include_str!("../../cordis-package-wasm/wit/wasi-http/deps/io/io.wit")),
+];
 pub const CANONICAL_WASI_CLOUD_WORLD_WIT: &str = include_str!("../../cordis-package-wasm/wit/wasi-cloud/world.wit");
 pub const CANONICAL_WASI_CLOUD_WIT_FILES: &[(&str, &str)] = &[
   ("world.wit", CANONICAL_WASI_CLOUD_WORLD_WIT),
@@ -51,7 +56,7 @@ pub const CANONICAL_WASI_CLOUD_WIT_FILES: &[(&str, &str)] = &[
   ("deps/keyvalue-draft2/keyvalue.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/keyvalue-draft2/keyvalue.wit")),
   ("deps/logging-draft/logging.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/logging-draft/logging.wit")),
 ];
-pub const SUPPORTED_TEMPLATE_NAMES: &str = "rust-app, wasm-plugin, wasi-http";
+pub const SUPPORTED_TEMPLATE_NAMES: &str = "rust-app, wasm-plugin, wasi-http, wasi-cloud";
 pub const MAX_CONFIG_FILE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_MANIFEST_FILE_BYTES: usize = 1024 * 1024;
 pub const MAX_KEY_FILE_BYTES: usize = 64 * 1024;

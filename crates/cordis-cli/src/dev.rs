@@ -5,6 +5,8 @@ use crate::ensure;
 use crate::env::{CliEnvResult, EnvLoadOptions, load_cli_env_for_config, resolve_base_process_env};
 #[cfg(feature = "hmr")]
 use crate::hmr::{HmrConfig, HmrHttpControl, HmrServerHandle, ReloadError, ReloadErrorPhase, ReloadEvent, WasmHmr};
+#[cfg(feature = "hmr")]
+use crate::include::Include;
 use crate::runtime::{BootOptions, EnvWatchGuard, NativeRuntime, WatchDebouncer, build_logger_async, flush_logger_async, next_debounced_batch, run_debounced_channel_loop};
 use crate::signing::BuildRunOptions;
 #[cfg(feature = "hmr")]
@@ -31,9 +33,18 @@ priv_structs! {
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "builder", feature = "hmr"))]
 pub fn sync_hmr_wasm_plugins(hmr: &WasmHmr, plugins: &WasmPluginTable) {
-  for p in plugins.all() {
+  let active = plugins.all();
+  let mut active_paths = HashSet::with_capacity(active.len());
+  for p in active {
+    let canon = std::fs::canonicalize(&p.path).unwrap_or_else(|_| p.path.clone());
+    active_paths.insert(canon);
     if hmr.source_component_id(&p.path) != Some(p.component.id()) {
       let _ = hmr.register_with_reload_context(&p.path, p.component, (*p.manifest).clone(), Some(p.observer), p.reload_context);
+    }
+  }
+  for reg in hmr.registered_paths() {
+    if !active_paths.contains(&reg) {
+      hmr.unregister(&reg);
     }
   }
 }
@@ -149,30 +160,17 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
   }
   let mut extra_trust_keys = Vec::new();
   if !opts.config.allow_unsigned_wasm {
-    if let Some(ref sk) = key {
-      extra_trust_keys.push(sk.public_key());
-    } else {
+    if key.is_none() {
       let kp = tokio::task::spawn_blocking(MlDsa65Keypair::generate)
         .await
         .map_err(|e| crate::builder::bctx("generate ephemeral dev signing key task failed", e))?
         .map_err(|e| crate::builder::bctx("generate ephemeral dev signing key", e))?;
-      extra_trust_keys.push(kp.public_key().clone());
       key = Some(Arc::new(kp.secret_key().clone()));
     }
-    let per_plugin_key_paths: Vec<PathBuf> = specs.iter().filter_map(|s| s.sign_key_path.clone()).collect();
-    if !per_plugin_key_paths.is_empty() {
-      let pks = tokio::task::spawn_blocking(move || -> Result<Vec<_>, String> {
-        let mut out = Vec::new();
-        for p in per_plugin_key_paths {
-          out.push(crate::signing::load_secret_key(&p)?.public_key());
-        }
-        Ok(out)
-      })
+    let (key_clone, specs_clone) = (key.clone(), specs.clone());
+    extra_trust_keys = tokio::task::spawn_blocking(move || crate::builder::collect_build_trust_keys(key_clone.as_deref(), &specs_clone))
       .await
-      .map_err(|e| crate::builder::bctx("load plugin signing public keys task failed", e))?
-      .map_err(crate::builder::bmsg)?;
-      extra_trust_keys.extend(pks);
-    }
+      .map_err(|e| crate::builder::bctx("load plugin signing public keys task failed", e))??;
   }
   let win = Duration::from_millis(opts.debounce_ms.max(10));
   let max_wait = win.saturating_mul(4);
@@ -252,25 +250,8 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
     let hmr = WasmHmr::new(rt.ctx().clone(), rt.wasm_loader().clone(), HmrConfig { debounce: win, max_wait, ..Default::default() });
     #[cfg(feature = "template")]
     hmr.bind_template_registry(rt.template_services());
-    sync_hmr_wasm_plugins_async(&hmr, &rt.include().wasm_plugins()).await;
-    let raw_dirs: Vec<PathBuf> = std::iter::once(parent_dir_or_dot(Path::new(&opts.config.path)).to_path_buf())
-      .chain(rt.include().wasm_plugins().all().into_iter().filter_map(|p| non_empty_parent(&p.path).map(Path::to_path_buf)))
-      .collect();
-    let mut candidates: Vec<PathBuf> = tokio::task::spawn_blocking(move || raw_dirs.into_iter().filter_map(|d| std::fs::canonicalize(&d).ok()).collect()).await.unwrap_or_default();
-    candidates.sort_by(|a, b| a.components().count().cmp(&b.components().count()).then_with(|| a.cmp(b)));
-    let mut watched = HashSet::with_capacity(candidates.len());
-    for dir in candidates {
-      if !dir.ancestors().any(|a| watched.contains(a))
-        && let Ok(url) = Url::from_directory_path(&dir)
-        && let Ok(watcher) = hmr.watch_dir_async(&fs, url).await
-      {
-        #[cfg(feature = "template")]
-        let _ = hmr.attach_child_template_watchers(&watcher, rt.include().children().into_iter().map(|(_, f)| f));
-        #[cfg(not(feature = "template"))]
-        let _ = watcher;
-        watched.insert(dir);
-      }
-    }
+    let cfg_dir = parent_dir_or_dot(Path::new(&opts.config.path)).to_path_buf();
+    sync_hmr_wasm_plugins_async(&hmr, rt.include(), &fs, std::slice::from_ref(&cfg_dir)).await;
     let srv_res = match HmrHttpControl::try_new(hmr.clone()).map_err(crate::builder::bmsg) {
       Ok(ctrl) => HmrServerHandle::start(opts.hmr_port, ctrl).await.map_err(crate::builder::bmsg),
       Err(e) => Err(e),
@@ -323,6 +304,17 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
   let (bg_state_main, kc, jobs, live_env, initial_len, ov_task) =
     (Arc::clone(&bg_state), key, opts.build.jobs, rt.live_env(), bg_state.lock().unwrap_or_else(|e| e.into_inner()).0.len().max(1), Arc::clone(&overflow));
   #[cfg(feature = "hmr")]
+  let reload_sync_task = hmr.as_ref().map(|hmr_ref| {
+    let (hmr_sub, include_sub, fs_sub) = (hmr_ref.clone(), rt.include().clone(), fs.clone());
+    let mut reload_rx = include_sub.subscribe_reload();
+    tokio::spawn(async move {
+      while reload_rx.changed().await.is_ok() {
+        let _ = include_sub.settle().await;
+        sync_hmr_wasm_plugins_async(&hmr_sub, &include_sub, &fs_sub, &[]).await;
+      }
+    })
+  });
+  #[cfg(feature = "hmr")]
   let (hmr_bg, include_bg) = (hmr.clone(), rt.include().clone());
   #[cfg(not(feature = "hmr"))]
   let no_hmr_bg = opts.no_hmr;
@@ -351,12 +343,6 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
             dirty.extend(changed);
           }
         }
-        #[cfg(feature = "hmr")]
-        if (overflowed || batch.items.contains(&DevWatchEvent::ConfigReload))
-          && let Some(ref hmr_bg) = hmr_bg
-        {
-          sync_hmr_wasm_plugins_async(hmr_bg, &include_bg.wasm_plugins()).await;
-        }
         collect_dirty_specs(&bg_state.lock().unwrap_or_else(|e| e.into_inner()).0, &batch.items, overflowed, &mut dirty);
         if !dirty.is_empty() {
           let build_env = reloaded_env_map.unwrap_or_else(|| if has_runtime_env_watch { live_env.snapshot() } else { Arc::clone(&bg_state.lock().unwrap_or_else(|e| e.into_inner()).2) });
@@ -384,7 +370,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
               }
             }
             if !rebuilt.is_empty() {
-              sync_hmr_wasm_plugins_async(hmr_bg, &include_bg.wasm_plugins()).await;
+              sync_hmr_wasm_plugins_async(hmr_bg, &include_bg, &bg_cfg.5, &[]).await;
               log_hmr_reload_events(&hmr_bg.reload_paths(&rebuilt).await, output);
             }
           }
@@ -427,7 +413,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
               if let Some(ref hmr) = hmr {
                 let paths: Vec<_> = rt.include().wasm_plugins().all().into_iter().map(|p| p.path.to_string_lossy().into_owned()).collect();
                 if !paths.is_empty() {
-                  sync_hmr_wasm_plugins_async(hmr, &rt.include().wasm_plugins()).await;
+                  sync_hmr_wasm_plugins_async(hmr, rt.include(), &fs, &[]).await;
                   log_hmr_reload_events(&hmr.reload_paths(&paths).await, output);
                 }
               }
@@ -443,6 +429,11 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
   }
   task.abort();
   let _ = task.await;
+  #[cfg(feature = "hmr")]
+  if let Some(sub_task) = reload_sync_task {
+    sub_task.abort();
+    let _ = sub_task.await;
+  }
   drop(config_ws);
   #[cfg(feature = "hmr")]
   {
@@ -471,9 +462,30 @@ fn log_hmr_reload_events(events: &[ReloadEvent], output: CliOutputOptions) {
 }
 
 #[cfg(feature = "hmr")]
-async fn sync_hmr_wasm_plugins_async(hmr: &WasmHmr, plugins: &WasmPluginTable) {
-  let (hmr, plugins) = (hmr.clone(), plugins.clone());
-  let _ = tokio::task::spawn_blocking(move || sync_hmr_wasm_plugins(&hmr, &plugins)).await;
+async fn sync_hmr_wasm_plugins_async(hmr: &WasmHmr, include: &Include, fs: &Fs, extra_dirs: &[PathBuf]) {
+  let plugins = include.wasm_plugins();
+  let (hmr_b, plugins_b) = (hmr.clone(), plugins.clone());
+  let _ = tokio::task::spawn_blocking(move || sync_hmr_wasm_plugins(&hmr_b, &plugins_b)).await;
+  let raw_dirs: Vec<PathBuf> = extra_dirs.iter().cloned().chain(plugins.all().into_iter().filter_map(|p| non_empty_parent(&p.path).map(Path::to_path_buf))).collect();
+  if raw_dirs.is_empty() {
+    return;
+  }
+  let mut candidates: Vec<PathBuf> = tokio::task::spawn_blocking(move || raw_dirs.into_iter().filter_map(|d| std::fs::canonicalize(&d).ok()).collect()).await.unwrap_or_default();
+  candidates.sort_by(|a, b| a.components().count().cmp(&b.components().count()).then_with(|| a.cmp(b)));
+  let mut watched = HashSet::with_capacity(candidates.len());
+  for dir in candidates {
+    if !hmr.is_dir_watched(&dir)
+      && !dir.ancestors().any(|a| watched.contains(a))
+      && let Ok(url) = Url::from_directory_path(&dir)
+      && let Ok(watcher) = hmr.watch_dir_async(fs, url).await
+    {
+      #[cfg(feature = "template")]
+      let _ = hmr.attach_child_template_watchers(&watcher, include.children().into_iter().map(|(_, f)| f));
+      #[cfg(not(feature = "template"))]
+      let _ = watcher;
+      watched.insert(dir);
+    }
+  }
 }
 
 fn active_dev_server_url(rt: &NativeRuntime) -> Option<String> {
