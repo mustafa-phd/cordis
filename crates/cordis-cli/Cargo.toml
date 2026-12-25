@@ -8,7 +8,8 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["runtime", "builder", "full-services"]
+default = ["runtime", "builder", "full-services", "json"]
+json = ["dep:serde_json", "cordis-http?/json", "cordis-server?/json"]
 runtime = [
   "dep:cordis-core",
   "dep:cordis-integrity",
@@ -24,11 +25,10 @@ runtime = [
   "dep:futures-util",
   "dep:getrandom",
   "dep:saphyr-parser",
-  "dep:serde_json",
   "dep:tokio",
   "dep:url",
 ]
-builder = ["runtime", "dep:toml"]
+builder = ["runtime", "dep:serde_json", "dep:toml"]
 full-services = ["runtime", "server", "http", "timer", "ssr", "template", "hmr"]
 server = ["runtime", "dep:cordis-server", "cordis-package-wasm/bridge-server", "cordis-template?/server"]
 http = ["runtime", "dep:cordis-http", "cordis-package-wasm/bridge-http"]

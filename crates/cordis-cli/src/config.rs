@@ -8,8 +8,11 @@ use crate::{DECL_RESERVED_FIELDS, DEFAULT_CONFIG_PATH, DEFAULT_ENV_SEPARATOR, MA
 use cordis_package_wasm::WasmResourceProfile;
 use cordis_spec::ConfigObject;
 use cordis_spec::value::{ConfigValue, PathSegment};
+#[cfg(feature = "json")]
+use serde::Serializer;
+#[cfg(feature = "json")]
 use serde::ser::{SerializeMap as _, SerializeSeq as _};
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
@@ -40,13 +43,7 @@ priv_structs! {
 }
 pub fn normalize_config_keys(v: &ConfigValue) -> ConfigValue {
   match v {
-    ConfigValue::Array(xs) => {
-      let mut out = Vec::with_capacity(xs.len());
-      for x in xs {
-        out.push(normalize_config_keys(x));
-      }
-      ConfigValue::Array(out)
-    }
+    ConfigValue::Array(xs) => ConfigValue::Array(xs.iter().map(normalize_config_keys).collect()),
     ConfigValue::Object(es) => {
       let mut obj = ConfigObject::with_capacity(es.len());
       for (k, val) in es {
@@ -57,7 +54,9 @@ pub fn normalize_config_keys(v: &ConfigValue) -> ConfigValue {
     other => other.clone(),
   }
 }
+#[cfg(feature = "json")]
 pub(crate) struct ConfigValueJson<'a>(pub(crate) &'a ConfigValue);
+#[cfg(feature = "json")]
 impl Serialize for ConfigValueJson<'_> {
   fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
     use ConfigValue as V;
@@ -333,15 +332,13 @@ impl DeclPosIndex {
     }
   }
   fn get_ci(&self, id: &str) -> Option<&[PathSegment]> {
-    if id.bytes().any(|b| b.is_ascii_uppercase()) {
-      let low = id.to_ascii_lowercase();
-      if let Some(&i) = self.lower.get(&low) {
-        return Some(self.positions[i].as_slice());
-      }
-    } else if let Some(&i) = self.lower.get(id) {
-      return Some(self.positions[i].as_slice());
-    }
-    (id.eq_ignore_ascii_case("server") || id.eq_ignore_ascii_case("@cordisjs/server")).then_some(self.server_pos).flatten().map(|i| self.positions[i].as_slice())
+    let low = id.bytes().any(|b| b.is_ascii_uppercase()).then(|| id.to_ascii_lowercase());
+    self
+      .lower
+      .get(low.as_deref().unwrap_or(id))
+      .copied()
+      .or_else(|| (id.eq_ignore_ascii_case("server") || id.eq_ignore_ascii_case("@cordisjs/server")).then_some(self.server_pos).flatten())
+      .map(|i| self.positions[i].as_slice())
   }
 }
 pub struct OriginTrack<'a> {
@@ -353,13 +350,12 @@ pub struct OriginTrack<'a> {
 /// Scans `env` in a single linear pass (no regex) for variables matching `prefix`
 /// and binds coerced scalar values into matching declarations in `items`.
 pub fn bind_prefixed_env(items: &mut [ConfigValue], env: &HashMap<String, String>, prefix: &str, separator: &str) -> Vec<(String, String)> {
-  if env.is_empty() {
-    return Vec::new();
-  }
-  bind_prefixed_env_iter(items, env.iter().map(|(k, v)| (k.as_str(), v.as_str())), prefix, separator)
+  if env.is_empty() { Vec::new() } else { bind_prefixed_env_core(items, env.iter().map(|(k, v)| (k.as_str(), v.as_str())), prefix, separator, None) }
 }
 
-fn bind_prefixed_env_iter<'a>(items: &mut [ConfigValue], env: impl Iterator<Item = (&'a str, &'a str)>, prefix: &str, separator: &str) -> Vec<(String, String)> {
+fn bind_prefixed_env_core<'a>(
+  items: &mut [ConfigValue], env: impl Iterator<Item = (&'a str, &'a str)>, prefix: &str, separator: &str, mut origin_ctx: Option<(&BTreeMap<String, EnvValueSource>, &[PathSegment], &mut OriginMap)>,
+) -> Vec<(String, String)> {
   if prefix.is_empty() || items.is_empty() {
     return Vec::new();
   }
@@ -372,12 +368,13 @@ fn bind_prefixed_env_iter<'a>(items: &mut [ConfigValue], env: impl Iterator<Item
       (!rest.is_empty() && !rest.contains('\0')).then_some((k, rest, v))
     })
     .collect();
-  matches.sort_unstable_by_key(|(k, _, _)| *k);
   if matches.is_empty() {
     return Vec::new();
   }
-  let index = DeclPosIndex::build(items, &[]);
-  let mut applied = Vec::with_capacity(matches.len());
+  matches.sort_unstable_by_key(|(k, _, _)| *k);
+  let root_prefix = origin_ctx.as_ref().map_or(&[][..], |(_, rp, _)| *rp);
+  let index = DeclPosIndex::build(items, root_prefix);
+  let mut applied = if origin_ctx.is_none() { Vec::with_capacity(matches.len()) } else { Vec::new() };
   let mut segs: Vec<&str> = Vec::with_capacity(6);
   for (env_var, rest, raw_val) in matches {
     segs.clear();
@@ -385,12 +382,20 @@ fn bind_prefixed_env_iter<'a>(items: &mut [ConfigValue], env: impl Iterator<Item
     if segs.len() < 2 || segs.iter().any(|s| s.is_empty()) || segs[1].eq_ignore_ascii_case("id") {
       continue;
     }
-    let Some(pos) = index.get_ci(segs[0]) else { continue };
-    let Some(decl) = resolve_items_pos_path_mut(items, pos) else { continue };
+    let Some(full_pos) = index.get_ci(segs[0]) else { continue };
+    let Some(decl) = resolve_items_pos_path_mut(items, &full_pos[root_prefix.len()..]) else { continue };
     let Some(decl_id) = decl.spec_id().map(str::to_owned) else { continue };
     let into_cfg = !is_reserved_or_existing_field(decl, segs[1]) && decl.get("config").and_then(ConfigValue::as_object_ref).is_some();
     if let Some(keys) = set_decl_field(decl, &segs[1..], coerce_env_scalar(raw_val), into_cfg, true, false, None) {
-      applied.push((format_canonical_path(&decl_id, &keys), env_var.to_owned()));
+      if let Some((sources, _, env_origins)) = origin_ctx.as_mut() {
+        let mut pos_path = Vec::with_capacity(full_pos.len() + keys.len());
+        pos_path.extend_from_slice(full_pos);
+        pos_path.extend(keys.into_iter().map(PathSegment::Key));
+        let src = sources.get(env_var).map_or_else(|| "process.env".to_owned(), format_env_source);
+        env_origins.insert(pos_path, format!("EnvPrefixed({env_var} via {src})"));
+      } else {
+        applied.push((format_canonical_path(&decl_id, &keys), env_var.to_owned()));
+      }
     }
   }
   applied
@@ -426,7 +431,8 @@ pub fn lookup_config_key_with_paths<'a>(v: &'a ConfigValue, key_path: &str) -> O
         if !sem.is_empty() {
           sem.push('.');
         }
-        push_array_semantic_segment_single(xs, item, idx, &mut sem);
+        let unique = item.spec_id().is_some_and(|id| xs.iter().enumerate().all(|(i, other)| i == idx || other.spec_id() != Some(id)));
+        push_array_seg(item, idx, xs.len(), unique, &mut sem);
         pos.push(PathSegment::Index(idx));
         cur = item;
       }
@@ -514,31 +520,42 @@ pub(crate) fn disabled_optional_features() -> Vec<&'static str> {
   COMPILED_FEATURES[2..].iter().filter(|&&(_, on)| !on).map(|&(name, _)| name).collect()
 }
 
-fn record_leaf_origins(v: &ConfigValue, pos_path: &mut Vec<PathSegment>, source: &str, out: &mut OriginMap) {
+fn walk_origin_paths(v: &ConfigValue, pos: &mut Vec<PathSegment>, visit_interior: bool, f: &mut impl FnMut(&[PathSegment])) {
+  if visit_interior && !pos.is_empty() {
+    f(pos);
+  }
   match v {
     ConfigValue::Object(es) if !es.is_empty() => {
       for (k, val) in es {
-        pos_path.push(PathSegment::Key(k.clone()));
-        record_leaf_origins(val, pos_path, source, out);
-        pos_path.pop();
+        pos.push(PathSegment::Key(k.clone()));
+        walk_origin_paths(val, pos, visit_interior, f);
+        pos.pop();
       }
     }
     ConfigValue::Array(xs) if !xs.is_empty() => {
       for (i, val) in xs.iter().enumerate() {
-        pos_path.push(PathSegment::Index(i));
-        record_leaf_origins(val, pos_path, source, out);
-        pos_path.pop();
+        pos.push(PathSegment::Index(i));
+        walk_origin_paths(val, pos, visit_interior, f);
+        pos.pop();
       }
     }
-    _ if !pos_path.is_empty() => {
-      out.insert(pos_path.clone(), source.to_owned());
-    }
+    _ if !visit_interior && !pos.is_empty() => f(pos),
     _ => {}
   }
 }
 
+fn record_leaf_origins(v: &ConfigValue, pos_path: &mut Vec<PathSegment>, source: &str, out: &mut OriginMap) {
+  walk_origin_paths(v, pos_path, false, &mut |p| {
+    out.insert(p.to_vec(), source.to_owned());
+  });
+}
+
 fn push_issue(issues: &mut Vec<InterpolationIssue>, key: &str, path: &[PathSegment], msg: impl Into<String>) {
   issues.push(InterpolationIssue { key: key.to_owned(), path: path.to_vec(), message: msg.into(), location: None });
+}
+
+fn is_static_scalar(v: &ConfigValue) -> bool {
+  !matches!(v, ConfigValue::Array(_) | ConfigValue::Object(_)) && !matches!(v, ConfigValue::String(s) if s.as_bytes().contains(&b'$'))
 }
 
 fn interpolate_walk<E: EnvLookup>(
@@ -566,18 +583,9 @@ fn interpolate_walk<E: EnvLookup>(
       let next_depth = depth + 1;
       let mut out = Vec::with_capacity(items.len());
       for (idx, item) in items.iter().enumerate() {
-        if next_depth < MAX_INTERPOLATION_DEPTH {
-          match item {
-            ConfigValue::Null | ConfigValue::Bool(_) | ConfigValue::Int(_) | ConfigValue::Float(_) => {
-              out.push(item.clone());
-              continue;
-            }
-            ConfigValue::String(s) if !s.as_bytes().contains(&b'$') => {
-              out.push(item.clone());
-              continue;
-            }
-            _ => {}
-          }
+        if next_depth < MAX_INTERPOLATION_DEPTH && is_static_scalar(item) {
+          out.push(item.clone());
+          continue;
         }
         path.push(PathSegment::Index(idx));
         out.push(interpolate_walk(item, env, path, issues, pos_vars.as_deref_mut(), next_depth));
@@ -589,18 +597,9 @@ fn interpolate_walk<E: EnvLookup>(
       let next_depth = depth + 1;
       let mut obj = ConfigObject::with_capacity(entries.len());
       for (k, val) in entries {
-        if next_depth < MAX_INTERPOLATION_DEPTH {
-          match val {
-            ConfigValue::Null | ConfigValue::Bool(_) | ConfigValue::Int(_) | ConfigValue::Float(_) => {
-              obj.insert(k.clone(), val.clone());
-              continue;
-            }
-            ConfigValue::String(s) if !s.as_bytes().contains(&b'$') => {
-              obj.insert(k.clone(), val.clone());
-              continue;
-            }
-            _ => {}
-          }
+        if next_depth < MAX_INTERPOLATION_DEPTH && is_static_scalar(val) {
+          obj.insert(k.clone(), val.clone());
+          continue;
         }
         path.push(PathSegment::Key(k.clone()));
         let resolved_val = interpolate_walk(val, env, path, issues, pos_vars.as_deref_mut(), next_depth);
@@ -649,34 +648,13 @@ fn resolve_obj_key(obj: &ConfigObject, seg: &str, lowercase_new: bool) -> String
   }
 }
 
-fn remove_leaf_origins(v: &ConfigValue, pos_path: &mut Vec<PathSegment>, file_origins: &mut OriginMap, env_origins: &mut OriginMap) {
-  if !pos_path.is_empty() {
-    file_origins.remove(pos_path);
-    env_origins.remove(pos_path);
-  }
-  match v {
-    ConfigValue::Object(es) => {
-      for (k, val) in es {
-        pos_path.push(PathSegment::Key(k.clone()));
-        remove_leaf_origins(val, pos_path, file_origins, env_origins);
-        pos_path.pop();
-      }
-    }
-    ConfigValue::Array(xs) => {
-      for (i, val) in xs.iter().enumerate() {
-        pos_path.push(PathSegment::Index(i));
-        remove_leaf_origins(val, pos_path, file_origins, env_origins);
-        pos_path.pop();
-      }
-    }
-    _ => {}
-  }
-}
-
 fn apply_origin_leaf(origins: &mut Option<OriginTrack<'_>>, pos_path: &mut Vec<PathSegment>, prev: Option<&ConfigValue>, value: &ConfigValue) {
   if let Some(o) = origins.as_mut() {
     if let Some(old) = prev {
-      remove_leaf_origins(old, pos_path, o.file_origins, o.env_origins);
+      walk_origin_paths(old, pos_path, true, &mut |p| {
+        o.file_origins.remove(p);
+        o.env_origins.remove(p);
+      });
     }
     record_leaf_origins(value, pos_path, o.source, o.file_origins);
   }
@@ -803,22 +781,10 @@ fn array_spec_id_counts(xs: &[ConfigValue]) -> Option<FxHashMap<&str, usize>> {
   counts
 }
 
-fn push_array_semantic_segment(item: &ConfigValue, idx: usize, len: usize, counts: Option<&FxHashMap<&str, usize>>, out: &mut String) {
-  if let Some(counts) = counts
+fn push_array_seg(item: &ConfigValue, idx: usize, len: usize, unique: bool, out: &mut String) {
+  if unique
     && let Some(id) = item.spec_id()
-    && counts.get(id) == Some(&1)
     && !is_numeric_index_collision(id, idx, len)
-  {
-    out.push_str(id);
-  } else {
-    push_u64(out, idx as u64);
-  }
-}
-
-fn push_array_semantic_segment_single(xs: &[ConfigValue], item: &ConfigValue, idx: usize, out: &mut String) {
-  if let Some(id) = item.spec_id()
-    && xs.iter().enumerate().all(|(i, other)| i == idx || other.spec_id() != Some(id))
-    && !is_numeric_index_collision(id, idx, xs.len())
   {
     out.push_str(id);
   } else {
@@ -862,7 +828,8 @@ fn collect_diff_leaf_refs_buf<'a>(v: &'a ConfigValue, prefix: &mut String, pos: 
         if saved > 0 {
           prefix.push('.');
         }
-        push_array_semantic_segment(val, i, xs.len(), counts.as_ref(), prefix);
+        let unique = counts.as_ref().zip(val.spec_id()).is_some_and(|(c, id)| c.get(id) == Some(&1));
+        push_array_seg(val, i, xs.len(), unique, prefix);
         pos.push(PathSegment::Index(i));
         collect_diff_leaf_refs_buf(val, prefix, pos, out);
         pos.pop();
@@ -894,51 +861,6 @@ fn format_env_source(src: &EnvValueSource) -> String {
   match src {
     EnvValueSource::File { file, line } => format!("{file}:{line}"),
     EnvValueSource::ProcessEnv => "process.env".to_owned(),
-  }
-}
-
-fn apply_prefixed_env_to_items<'a>(
-  items: &mut [ConfigValue], env_iter: impl Iterator<Item = (&'a str, &'a str)>, prefix: &str, separator: &str, sources: &BTreeMap<String, EnvValueSource>, root_prefix: &[PathSegment],
-  env_origins: &mut OriginMap,
-) {
-  if prefix.is_empty() || items.is_empty() {
-    return;
-  }
-  let sep = if separator.is_empty() { DEFAULT_ENV_SEPARATOR } else { separator };
-  let prefix_has_sep = prefix.ends_with(sep);
-  let mut matches: Vec<(&str, &str, &str)> = env_iter
-    .filter_map(|(k, v)| {
-      let after = k.strip_prefix(prefix)?;
-      let rest = if prefix_has_sep { after } else { after.strip_prefix(sep)? };
-      (!rest.is_empty() && !rest.contains('\0')).then_some((k, rest, v))
-    })
-    .collect();
-  if matches.is_empty() {
-    return;
-  }
-  matches.sort_unstable_by_key(|(k, _, _)| *k);
-  let index = DeclPosIndex::build(items, root_prefix);
-  let mut segs: Vec<&str> = Vec::with_capacity(6);
-  for (env_var, rest, raw_val) in matches {
-    segs.clear();
-    segs.extend(rest.split(sep));
-    if segs.len() < 2 || segs.iter().any(|s| s.is_empty()) || segs[1].eq_ignore_ascii_case("id") {
-      continue;
-    }
-    let Some(full_pos) = index.get_ci(segs[0]) else { continue };
-    let item_pos = &full_pos[root_prefix.len()..];
-    let Some(decl) = resolve_items_pos_path_mut(items, item_pos) else { continue };
-    if decl.spec_id().is_none() {
-      continue;
-    }
-    let into_cfg = !is_reserved_or_existing_field(decl, segs[1]) && decl.get("config").and_then(ConfigValue::as_object_ref).is_some();
-    if let Some(keys) = set_decl_field(decl, &segs[1..], coerce_env_scalar(raw_val), into_cfg, true, false, None) {
-      let mut pos_path = Vec::with_capacity(full_pos.len() + keys.len());
-      pos_path.extend_from_slice(full_pos);
-      pos_path.extend(keys.into_iter().map(PathSegment::Key));
-      let src = sources.get(env_var).map_or_else(|| "process.env".to_owned(), format_env_source);
-      env_origins.insert(pos_path, format!("EnvPrefixed({env_var} via {src})"));
-    }
   }
 }
 
@@ -987,11 +909,11 @@ pub(crate) fn apply_env_and_overrides_generic<'a, E: EnvLookup>(
       _ => None,
     };
     if let Some((items, root_seg)) = target {
-      if let Some(sources) = env_sources {
-        apply_prefixed_env_to_items(items, env_iter, prefix, DEFAULT_ENV_SEPARATOR, sources, root_seg.as_slice(), &mut env_origins);
-      } else {
-        let _ = bind_prefixed_env_iter(items, env_iter, prefix, env_separator);
-      }
+      let (sep, ctx) = match env_sources {
+        Some(sources) => (DEFAULT_ENV_SEPARATOR, Some((sources, root_seg.as_slice(), &mut env_origins))),
+        None => (env_separator, None),
+      };
+      let _ = bind_prefixed_env_core(items, env_iter, prefix, sep, ctx);
     }
   }
   if !cli_overrides.is_empty() {

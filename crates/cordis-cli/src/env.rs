@@ -57,38 +57,28 @@ pub fn push_str_capped(out: &mut String, s: &str, max_bytes: Option<usize>) -> b
   out.push_str(&s[..cut]);
   out.len() >= cap || cut < s.len()
 }
-fn build_brace_map(b: &[u8], start: usize, esc_bs: bool) -> FxHashMap<usize, usize> {
-  let (mut st, mut map, mut j) = (Vec::new(), FxHashMap::default(), start);
+fn match_brace(b: &[u8], open: usize, esc_bs: bool, bmap: &mut Option<FxHashMap<usize, usize>>) -> Option<usize> {
+  if let Some(map) = bmap.as_ref() {
+    return map.get(&open).copied();
+  }
+  let (mut st, mut map, mut j) = (vec![open], FxHashMap::default(), open + 2);
   while j < b.len() {
     match b[j] {
       b'\\' if esc_bs && j + 1 < b.len() => j += 2,
       b'$' if b.get(j + 1) == Some(&b'{') => (st.push(j), j += 2).0,
-      b'}' => (st.pop().into_iter().for_each(|o| _ = map.insert(o, j)), j += 1).0,
-      _ => j += 1,
-    }
-  }
-  map
-}
-#[inline]
-fn find_matching_brace(b: &[u8], open: usize, esc_bs: bool) -> Option<usize> {
-  let (mut depth, mut j) = (1usize, open + 2);
-  while j < b.len() {
-    match b[j] {
-      b'\\' if esc_bs && j + 1 < b.len() => j += 2,
-      b'$' if b.get(j + 1) == Some(&b'{') => {
-        depth += 1;
-        j += 2;
-      }
       b'}' => {
-        depth -= 1;
-        if depth == 0 {
-          return Some(j);
+        if let Some(o) = st.pop() {
+          if o == open && st.is_empty() {
+            return Some(j);
+          }
+          map.insert(o, j);
         }
         j += 1;
       }
       _ => j += 1,
     }
   }
+  *bmap = Some(map);
   None
 }
 
@@ -124,25 +114,9 @@ pub fn expand_template(input: &str, out: &mut String, depth: usize, hooks: &mut 
       }
       (i, lit) = (i + 3, i + 3);
     } else if b.get(i + 1) == Some(&b'{') {
-      let close = if let Some(ref map) = bmap {
-        match map.get(&i) {
-          Some(&c) => c,
-          None => {
-            i += 1;
-            continue;
-          }
-        }
-      } else if let Some(c) = find_matching_brace(b, i, esc_bs) {
-        c
-      } else {
-        let map = bmap.insert(build_brace_map(b, i, esc_bs));
-        match map.get(&i) {
-          Some(&c) => c,
-          None => {
-            i += 1;
-            continue;
-          }
-        }
+      let Some(close) = match_brace(b, i, esc_bs, &mut bmap) else {
+        i += 1;
+        continue;
       };
       if flush(out, lit, i) {
         return true;
@@ -258,11 +232,9 @@ impl EnvMap {
   pub fn get(&self, key: &str) -> Option<&str> {
     self.values.get(key).map(String::as_str)
   }
-  pub fn is_empty(&self) -> bool {
-    self.values.is_empty()
-  }
-  pub fn as_map(&self) -> &BTreeMap<String, String> {
-    &self.values
+  ref_getters! {
+    is_empty -> bool : |s| s.values.is_empty();
+    as_map -> &BTreeMap<String, String> : |s| &s.values;
   }
 }
 impl fmt::Debug for EnvMap {
@@ -271,30 +243,9 @@ impl fmt::Debug for EnvMap {
   }
 }
 pub fn is_sensitive_key(key: &str) -> bool {
+  const PATS: &[&[u8]] = &[b"AUTH", b"API_KEY", b"ACCESS_KEY", b"CREDENTIAL", b"ENCRYPTION_KEY", b"PASSWD", b"PRIVATE", b"PASSWORD", b"SECRET", b"SIGNING_KEY", b"TOKEN"];
   let b = key.as_bytes();
-  if b.len() < 4 {
-    return false;
-  }
-  for i in 0..=b.len() - 4 {
-    let rest = &b[i..];
-    let matched = match rest[0].to_ascii_uppercase() {
-      b'A' => rest[..4].eq_ignore_ascii_case(b"AUTH") || (rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"API_KEY")) || (rest.len() >= 10 && rest[..10].eq_ignore_ascii_case(b"ACCESS_KEY")),
-      b'C' => rest.len() >= 10 && rest[..10].eq_ignore_ascii_case(b"CREDENTIAL"),
-      b'E' => rest.len() >= 14 && rest[..14].eq_ignore_ascii_case(b"ENCRYPTION_KEY"),
-      b'P' => {
-        (rest.len() >= 6 && rest[..6].eq_ignore_ascii_case(b"PASSWD"))
-          || (rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"PRIVATE"))
-          || (rest.len() >= 8 && rest[..8].eq_ignore_ascii_case(b"PASSWORD"))
-      }
-      b'S' => (rest.len() >= 6 && rest[..6].eq_ignore_ascii_case(b"SECRET")) || (rest.len() >= 11 && rest[..11].eq_ignore_ascii_case(b"SIGNING_KEY")),
-      b'T' => rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"TOKEN"),
-      _ => false,
-    };
-    if matched {
-      return true;
-    }
-  }
-  false
+  b.len() >= 4 && (0..=b.len() - 4).any(|i| PATS.iter().any(|p| b[i..].len() >= p.len() && b[i..i + p.len()].eq_ignore_ascii_case(p)))
 }
 fn effective_mode_str<'a>(mode: Option<&'a str>, process_env: &'a BTreeMap<String, String>) -> &'a str {
   mode.map(str::trim).filter(|m| !m.is_empty()).or_else(|| process_env.get("CORDIS_ENV").map(|m| m.trim()).filter(|m| !m.is_empty())).unwrap_or("development")
@@ -400,25 +351,7 @@ impl_disp! {
   EnvParseDiagnostic => |self, f| match &self.file { Some(file) => write!(f, "{file}:{} ({}): {}", self.line, self.kind, self.message), None => write!(f, "line {} ({}): {}", self.line, self.kind, self.message) };
 }
 pub fn parse_dotenv_with_diagnostics(src: &str, file: Option<&str>) -> ParsedDotenv {
-  let norm = if src.as_bytes().contains(&b'\r') {
-    let mut out = String::with_capacity(src.len());
-    let b = src.as_bytes();
-    let (mut i, mut lit) = (0, 0);
-    while i < b.len() {
-      if b[i] == b'\r' {
-        out.push_str(&src[lit..i]);
-        out.push('\n');
-        i += if b.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
-        lit = i;
-      } else {
-        i += 1;
-      }
-    }
-    out.push_str(&src[lit..]);
-    Cow::Owned(out)
-  } else {
-    Cow::Borrowed(src)
-  };
+  let norm = if src.as_bytes().contains(&b'\r') { Cow::Owned(src.replace("\r\n", "\n").replace('\r', "\n")) } else { Cow::Borrowed(src) };
   let (s, sb) = (norm.as_ref(), norm.as_bytes());
   let (mut pos, mut line) = (0usize, 1usize);
   let est = (sb.len() / 32).clamp(8, 1024);
@@ -534,27 +467,9 @@ pub fn parse_dotenv_with_diagnostics(src: &str, file: Option<&str>) -> ParsedDot
       skip_to_eol(&mut pos);
       val
     } else {
-      let val_start = pos;
-      let mut stop = sb.len();
-      let mut eol = sb.len();
-      let mut i = pos;
-      while i < sb.len() {
-        match sb[i] {
-          b'\n' => {
-            if stop == sb.len() {
-              stop = i;
-            }
-            eol = i;
-            break;
-          }
-          b'#' if stop == sb.len() => {
-            stop = i;
-          }
-          _ => {}
-        }
-        i += 1;
-      }
-      let val = s[val_start..stop].trim().to_owned();
+      let eol = sb[pos..].iter().position(|&c| c == b'\n').map_or(sb.len(), |r| pos + r);
+      let stop = sb[pos..eol].iter().position(|&c| c == b'#').map_or(eol, |r| pos + r);
+      let val = s[pos..stop].trim().to_owned();
       pos = eol;
       val
     };

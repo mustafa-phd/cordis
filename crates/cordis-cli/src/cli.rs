@@ -230,15 +230,7 @@ pub fn find_command(name: &str) -> Option<&'static CmdSpec> {
 /// Walks `start_dir.ancestors()` checking `cordis.yml` before `cordis.yaml` (regular files only), falling back to `"./cordis.yml"`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn discover_config_path(start_dir: &std::path::Path) -> String {
-  for dir in start_dir.ancestors() {
-    for name in ["cordis.yml", "cordis.yaml"] {
-      let cand = dir.join(name);
-      if cand.is_file() {
-        return cand.to_string_lossy().into_owned();
-      }
-    }
-  }
-  "./cordis.yml".to_owned()
+  start_dir.ancestors().find_map(|d| ["cordis.yml", "cordis.yaml"].into_iter().map(|n| d.join(n)).find(|p| p.is_file())).map_or_else(|| "./cordis.yml".to_owned(), |p| p.to_string_lossy().into_owned())
 }
 struct CmdOptIndex {
   by_long: FxHashMap<&'static str, &'static OptSpec>,
@@ -271,12 +263,10 @@ fn format_invalid_opt_value(lbl: &str, raw: &str, valid: &[&str]) -> String {
   format!("invalid value `{raw}` for `{lbl}` (expected one of: {}).{hint}", valid.join(", "))
 }
 fn parse_bool_val(cmd: &str, lbl: &str, raw: &str) -> Result<bool, CliError> {
-  if raw.eq_ignore_ascii_case("true") || raw == "1" || raw.eq_ignore_ascii_case("yes") {
-    Ok(true)
-  } else if raw.eq_ignore_ascii_case("false") || raw == "0" || raw.eq_ignore_ascii_case("no") {
-    Ok(false)
-  } else {
-    Err(syn(cmd, format!("invalid boolean `{raw}` for `{lbl}` (expected one of: true, false)")))
+  match raw.to_ascii_lowercase().as_str() {
+    "true" | "1" | "yes" => Ok(true),
+    "false" | "0" | "no" => Ok(false),
+    _ => Err(syn(cmd, format!("invalid boolean `{raw}` for `{lbl}` (expected one of: true, false)"))),
   }
 }
 fn apply_cwd(cwd: &mut Option<PathBuf>, raw: &str) -> Result<(), CliError> {
@@ -387,49 +377,31 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
   }
   Ok((globals, out))
 }
-fn edit_distance(a: &str, b: &str) -> usize {
-  if a.is_ascii() && b.is_ascii() {
-    let (ab, bb) = (a.as_bytes(), b.as_bytes());
-    if ab.is_empty() || bb.is_empty() {
-      return ab.len().max(bb.len());
-    }
-    if bb.len() <= 64 {
-      let n = bb.len();
-      let mut prev = [0usize; 65];
-      let mut curr = [0usize; 65];
-      for (j, slot) in prev.iter_mut().enumerate().take(n + 1) {
-        *slot = j;
-      }
-      for (i, &ca) in ab.iter().enumerate() {
-        curr[0] = i + 1;
-        for (j, &cb) in bb.iter().enumerate() {
-          curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + usize::from(ca != cb));
-        }
-        std::mem::swap(&mut prev, &mut curr);
-      }
-      return prev[n];
-    }
-  }
-  let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+fn levenshtein_slice<T: Eq>(a: &[T], b: &[T]) -> usize {
   if a.is_empty() || b.is_empty() {
     return a.len().max(b.len());
   }
   let (mut prev, mut curr) = ((0..=b.len()).collect::<Vec<_>>(), vec![0; b.len() + 1]);
-  for (i, &ca) in a.iter().enumerate() {
+  for (i, ca) in a.iter().enumerate() {
     curr[0] = i + 1;
-    for (j, &cb) in b.iter().enumerate() {
+    for (j, cb) in b.iter().enumerate() {
       curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + usize::from(ca != cb));
     }
     std::mem::swap(&mut prev, &mut curr);
   }
   prev[b.len()]
 }
+fn edit_distance(a: &str, b: &str) -> usize {
+  if a.is_ascii() && b.is_ascii() {
+    return levenshtein_slice(a.as_bytes(), b.as_bytes());
+  }
+  let (ac, bc): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+  levenshtein_slice(&ac, &bc)
+}
 pub fn find_closest_match<'a>(input: &str, cands: &[&'a str]) -> Option<&'a str> {
-  let max_d = (input.len() / 2).clamp(1, 3);
-  let input_ascii = input.is_ascii();
-  let mut best: Option<(usize, &'a str)> = None;
+  let (max_d, ascii, mut best) = ((input.len() / 2).clamp(1, 3), input.is_ascii(), None::<(usize, &'a str)>);
   for &c in cands {
-    if input_ascii && c.is_ascii() && input.len().abs_diff(c.len()) > max_d {
+    if ascii && c.is_ascii() && input.len().abs_diff(c.len()) > max_d {
       continue;
     }
     let d = edit_distance(input, c);
@@ -442,44 +414,22 @@ pub fn find_closest_match<'a>(input: &str, cands: &[&'a str]) -> Option<&'a str>
 fn fmt_opt_into(buf: &mut String, o: &OptSpec) {
   buf.push_str("  ");
   let col_start = buf.len();
-  match (o.short, o.short_aliases) {
-    (Some(c), aliases) => {
-      buf.push('-');
-      buf.push(c);
-      buf.push_str(", ");
-      for &a in aliases {
-        buf.push('-');
-        buf.push(a);
-        buf.push_str(", ");
-      }
+  if let Some(c) = o.short {
+    let _ = write!(buf, "-{c}, ");
+    for &a in o.short_aliases {
+      let _ = write!(buf, "-{a}, ");
     }
-    (None, _) => buf.push_str("    "),
+  } else {
+    buf.push_str("    ");
   }
-  buf.push_str("--");
-  buf.push_str(o.long);
-  match o.kind {
-    OptKind::Bool => {}
-    OptKind::Value(m) | OptKind::Multi(m) => {
-      buf.push_str(" <");
-      buf.push_str(m);
-      buf.push('>');
-    }
+  let _ = write!(buf, "--{}", o.long);
+  if let OptKind::Value(m) | OptKind::Multi(m) = o.kind {
+    let _ = write!(buf, " <{m}>");
   }
-  let col_len = buf.len() - col_start;
-  for _ in col_len..28 {
-    buf.push(' ');
-  }
-  buf.push(' ');
-  buf.push_str(o.desc);
+  let pad = 28usize.saturating_sub(buf.len() - col_start);
+  let _ = write!(buf, "{:pad$} {}", "", o.desc);
   if !o.values.is_empty() {
-    buf.push_str(" [possible values: ");
-    for (i, v) in o.values.iter().enumerate() {
-      if i > 0 {
-        buf.push_str(", ");
-      }
-      buf.push_str(v);
-    }
-    buf.push(']');
+    let _ = write!(buf, " [possible values: {}]", o.values.join(", "));
   }
   buf.push('\n');
 }
@@ -508,11 +458,8 @@ fn resolve_subcommand_help(spec: &CmdSpec, sub: &str) -> Option<(&'static str, S
 }
 pub fn show_command_help(name: &str) -> Option<String> {
   let mut parts = name.split_whitespace();
-  let Some(cmd) = parts.next() else {
-    return Some(show_command_list());
-  };
-  let s = find_command(cmd)?;
-  let sub = parts.next();
+  let Some(cmd) = parts.next() else { return Some(show_command_list()) };
+  let (s, sub) = (find_command(cmd)?, parts.next());
   if parts.next().is_some() {
     return None;
   }
@@ -523,34 +470,21 @@ pub fn show_command_help(name: &str) -> Option<String> {
   } else {
     let _ = write!(out, "{}\n\nUsage:\n  {}\n", s.desc, s.usage);
     if !s.aliases.is_empty() {
-      out.push_str("\nAliases: ");
-      for (i, a) in s.aliases.iter().enumerate() {
-        if i > 0 {
-          out.push_str(", ");
-        }
-        out.push_str(a);
-      }
-      out.push('\n');
+      let _ = writeln!(out, "\nAliases: {}", s.aliases.join(", "));
     }
     if !s.subcommands.is_empty() {
       out.push_str("\nSubcommands:\n");
       for &sc in s.subcommands {
-        out.push_str("  ");
-        out.push_str(sc);
-        out.push('\n');
+        let _ = writeln!(out, "  {sc}");
       }
     }
   }
   if !s.options.is_empty() {
     out.push_str("\nOptions:\n");
-    for o in s.options {
-      fmt_opt_into(&mut out, o);
-    }
+    s.options.iter().for_each(|o| fmt_opt_into(&mut out, o));
   }
   out.push_str("\nGlobal options:\n");
-  for o in SUBCMD_GLOBAL_O {
-    fmt_opt_into(&mut out, o);
-  }
+  SUBCMD_GLOBAL_O.iter().for_each(|o| fmt_opt_into(&mut out, o));
   Some(out)
 }
 pub fn format_error_with_color(cmd: &str, msg: &str, use_color: bool) -> String {
@@ -559,29 +493,21 @@ pub fn format_error_with_color(cmd: &str, msg: &str, use_color: bool) -> String 
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 priv_structs! {
-  #[derive(Debug, Default)] struct Parsed { pos: Vec<String>, flags: Vec<(&'static str, bool)>, vals: Vec<(&'static str, Vec<String>)> }
+  #[derive(Debug, Default)] struct Parsed { pos: Vec<String>, flags: FxHashMap<&'static str, bool>, vals: FxHashMap<&'static str, Vec<String>> }
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 impl Parsed {
   fn set_flag(&mut self, k: &'static str, v: bool) {
-    if let Some((_, slot)) = self.flags.iter_mut().find(|(name, _)| *name == k) {
-      *slot = v;
-    } else {
-      self.flags.push((k, v));
-    }
+    self.flags.insert(k, v);
   }
   fn push_val(&mut self, k: &'static str, v: String) {
-    if let Some((_, list)) = self.vals.iter_mut().find(|(name, _)| *name == k) {
-      list.push(v);
-    } else {
-      self.vals.push((k, vec![v]));
-    }
+    self.vals.entry(k).or_default().push(v);
   }
   fn vals_slice(&self, k: &str) -> &[String] {
-    self.vals.iter().find(|(name, _)| *name == k).map_or(&[], |(_, v)| v.as_slice())
+    self.vals.get(k).map_or(&[], Vec::as_slice)
   }
   fn fl(&self, k: &str) -> bool {
-    self.flags.iter().find(|(name, _)| *name == k).is_some_and(|(_, v)| *v)
+    self.flags.get(k).copied().unwrap_or(false)
   }
   fn opt(&self, k: &str) -> Option<&str> {
     self.vals_slice(k).last().map(String::as_str)
@@ -732,8 +658,7 @@ pub fn parse_args(args: &[String], base: WorkerConfig) -> Result<CliAction, CliE
   }
   let tok = args[0].as_str();
   let Some(spec) = find_command(tok) else {
-    let ns: Vec<&str> = CMD_SPECS[1..].iter().map(|c| c.name).collect();
-    return Err(syn("", format_invalid_choice("unknown command", tok, &ns, "")));
+    return Err(unknown_cmd_err("", tok));
   };
   let p = parse_for_spec(spec, &args[1..])?;
   if p.fl("help") {
@@ -752,11 +677,9 @@ pub fn parse_args(args: &[String], base: WorkerConfig) -> Result<CliAction, CliE
   match c {
     "help" => match p.pos.as_slice() {
       [] => Ok(CliAction::Output(show_command_list())),
-      [cmd] => show_command_help(cmd).map(CliAction::Output).ok_or_else(|| syn(c, format_invalid_choice("unknown command", cmd, &CMD_SPECS[1..].iter().map(|s| s.name).collect::<Vec<_>>(), ""))),
+      [cmd] => show_command_help(cmd).map(CliAction::Output).ok_or_else(|| unknown_cmd_err(c, cmd)),
       [cmd, sub] => {
-        let Some(target) = find_command(cmd) else {
-          return Err(syn(c, format_invalid_choice("unknown command", cmd, &CMD_SPECS[1..].iter().map(|s| s.name).collect::<Vec<_>>(), "")));
-        };
+        let Some(target) = find_command(cmd) else { return Err(unknown_cmd_err(c, cmd)) };
         show_command_help(&format!("{cmd} {sub}")).map(CliAction::Output).ok_or_else(|| {
           if target.subcommands.is_empty() {
             syn(c, format!("command `{}` has no subcommands (unexpected argument `{sub}`)", target.name))
@@ -926,6 +849,12 @@ pub fn parse_args(args: &[String], base: WorkerConfig) -> Result<CliAction, CliE
 }
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+fn unknown_cmd_err(ctx: &str, cmd: &str) -> CliError {
+  let ns: Vec<&str> = CMD_SPECS[1..].iter().map(|s| s.name).collect();
+  syn(ctx, format_invalid_choice("unknown command", cmd, &ns, ""))
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 fn format_invalid_choice(subject: &str, input: &str, valid: &[&str], prefix: &str) -> String {
   let hint = format_did_you_mean(input, valid, prefix);
   format!("{subject} `{input}` (expected one of: {}).{hint}", valid.join(", "))
@@ -946,20 +875,6 @@ fn unknown_short_opt_msg(spec: &CmdSpec, ch: char) -> String {
   if shorts.is_empty() { format!("unknown option `-{ch}`") } else { format!("unknown option `-{ch}` (valid short options: {})", shorts.join(", ")) }
 }
 
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-enum OptLbl<'a> {
-  Long(&'a str),
-  Short(char),
-}
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-impl OptLbl<'_> {
-  fn format(&self) -> String {
-    match *self {
-      Self::Long(n) => format!("--{n}"),
-      Self::Short(c) => format!("-{c}"),
-    }
-  }
-}
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 fn parse_for_spec(spec: &'static CmdSpec, args: &[String]) -> Result<Parsed, CliError> {
   let idx = opt_index_for(spec);
@@ -982,10 +897,10 @@ fn parse_for_spec(spec: &'static CmdSpec, args: &[String]) -> Result<Parsed, Cli
         let valid: Vec<String> = ns.iter().map(|n| format!("--{n}")).collect();
         return Err(syn(spec.name, format!("unknown option `--{name}`{h} (valid options: {})", valid.join(", "))));
       };
-      (o, inl, OptLbl::Long(name))
+      (o, inl, format!("--{name}"))
     } else {
       let body = &tok[1..];
-      let mut found_val: Option<(&'static OptSpec, Option<&str>, OptLbl<'_>)> = None;
+      let mut found_val = None;
       for (byte_pos, ch) in body.char_indices() {
         let &o = idx.by_short.get(&ch).ok_or_else(|| syn(spec.name, unknown_short_opt_msg(spec, ch)))?;
         if matches!(o.kind, OptKind::Bool) {
@@ -993,7 +908,7 @@ fn parse_for_spec(spec: &'static CmdSpec, args: &[String]) -> Result<Parsed, Cli
         } else {
           let rem = &body[byte_pos + ch.len_utf8()..];
           let inl = rem.strip_prefix('=').or_else(|| (!rem.is_empty()).then_some(rem));
-          found_val = Some((o, inl, OptLbl::Short(ch)));
+          found_val = Some((o, inl, format!("-{ch}")));
           break;
         }
       }
@@ -1006,14 +921,14 @@ fn parse_for_spec(spec: &'static CmdSpec, args: &[String]) -> Result<Parsed, Cli
     if matches!(opt.kind, OptKind::Bool) {
       let v = match inline {
         None => true,
-        Some(raw) => parse_bool_val(spec.name, &lbl.format(), raw)?,
+        Some(raw) => parse_bool_val(spec.name, &lbl, raw)?,
       };
       p.set_flag(opt.long, v);
       i += 1;
     } else {
-      let v = take_opt_val(args, &mut i, inline, spec.name, || format!("option `{}` requires a value", lbl.format()))?;
+      let v = take_opt_val(args, &mut i, inline, spec.name, || format!("option `{lbl}` requires a value"))?;
       if !opt.values.is_empty() && !opt.values.iter().chain(opt.value_aliases.iter()).any(|&allowed| allowed.eq_ignore_ascii_case(v)) {
-        return Err(syn(spec.name, format_invalid_opt_value(&lbl.format(), v, opt.values)));
+        return Err(syn(spec.name, format_invalid_opt_value(&lbl, v, opt.values)));
       }
       p.push_val(opt.long, v.to_owned());
     }
@@ -1069,50 +984,58 @@ fn parse_variable_file(cmd: &str, path_raw: &str, out: &mut Vec<(String, String)
   let path = std::path::Path::new(trimmed);
   let text = crate::read_bounded_string(path, crate::MAX_CONFIG_FILE_BYTES).map_err(|e| CliError::Runtime(format!("read `--variable` file `{trimmed}`: {e}")))?;
   let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-  if ext.eq_ignore_ascii_case("json") {
-    let val: serde_json::Value = serde_json::from_str(&text).map_err(|e| syn(cmd, format!("invalid JSON in `--variable` file `{trimmed}`: {e}")))?;
-    let Some(obj) = val.as_object() else {
-      return Err(syn(cmd, format!("`--variable` JSON file `{trimmed}` must contain a top-level object")));
-    };
-    for (k, v) in obj {
-      let key = k.trim();
-      ensure(!key.is_empty(), || syn(cmd, format!("`--variable` file `{trimmed}` contains an empty key")))?;
-      let s = match v {
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Bool(b) => b.to_string(),
-        serde_json::Value::Number(n) => n.to_string(),
-        _ => return Err(syn(cmd, format!("`--variable` file `{trimmed}` key `{key}` must be a string, number, or boolean"))),
-      };
-      out.push((key.to_owned(), s));
-    }
+  let push_kv = |out: &mut Vec<(String, String)>, k: &str, val: String| -> Result<(), CliError> {
+    let key = k.trim();
+    ensure(!key.is_empty(), || syn(cmd, format!("`--variable` file `{trimmed}` contains an empty key")))?;
+    out.push((key.to_owned(), val));
     Ok(())
+  };
+  if ext.eq_ignore_ascii_case("json") {
+    #[cfg(feature = "json")]
+    {
+      let val: serde_json::Value = serde_json::from_str(&text).map_err(|e| syn(cmd, format!("invalid JSON in `--variable` file `{trimmed}`: {e}")))?;
+      let obj = val.as_object().ok_or_else(|| syn(cmd, format!("`--variable` JSON file `{trimmed}` must contain a top-level object")))?;
+      for (k, v) in obj {
+        let s = match v {
+          serde_json::Value::String(s) => s.clone(),
+          serde_json::Value::Bool(b) => b.to_string(),
+          serde_json::Value::Number(n) => n.to_string(),
+          _ => return Err(syn(cmd, format!("`--variable` file `{trimmed}` key `{}` must be a string, number, or boolean", k.trim()))),
+        };
+        push_kv(out, k, s)?;
+      }
+      Ok(())
+    }
+    #[cfg(not(feature = "json"))]
+    {
+      let _ = (&text, out, push_kv);
+      Err(syn(cmd, format!("`--variable` JSON file `{trimmed}` requires the `json` feature")))
+    }
   } else if ext.eq_ignore_ascii_case("toml") {
     #[cfg(feature = "builder")]
     {
       let val: toml::Value = toml::from_str(&text).map_err(|e| syn(cmd, format!("invalid TOML in `--variable` file `{trimmed}`: {e}")))?;
-      let Some(tbl) = val.as_table() else {
-        return Err(syn(cmd, format!("`--variable` TOML file `{trimmed}` must contain a top-level table")));
-      };
+      let tbl = val.as_table().ok_or_else(|| syn(cmd, format!("`--variable` TOML file `{trimmed}` must contain a top-level table")))?;
       for (k, v) in tbl {
-        let key = k.trim();
-        ensure(!key.is_empty(), || syn(cmd, format!("`--variable` file `{trimmed}` contains an empty key")))?;
         let s = match v {
           toml::Value::String(s) => s.clone(),
           toml::Value::Integer(i) => i.to_string(),
           toml::Value::Float(f) => f.to_string(),
           toml::Value::Boolean(b) => b.to_string(),
           toml::Value::Datetime(d) => d.to_string(),
-          _ => return Err(syn(cmd, format!("`--variable` file `{trimmed}` key `{key}` must be a scalar value"))),
+          _ => return Err(syn(cmd, format!("`--variable` file `{trimmed}` key `{}` must be a scalar value", k.trim()))),
         };
-        out.push((key.to_owned(), s));
+        push_kv(out, k, s)?;
       }
       Ok(())
     }
     #[cfg(not(feature = "builder"))]
     {
+      let _ = (&text, out, push_kv);
       Err(syn(cmd, format!("`--variable` TOML file `{trimmed}` requires the `builder` feature")))
     }
   } else {
+    let _ = (&text, out, push_kv);
     Err(syn(cmd, format!("unsupported `--variable` file `{trimmed}`: expected `.json` or `.toml`")))
   }
 }
@@ -1195,8 +1118,7 @@ fn apply_worker(cmd: &str, p: &Parsed, mut c: WorkerConfig) -> Result<WorkerConf
     ensure(!trimmed.is_empty(), || syn(cmd, "`--kv-store` requires a non-empty path"))?;
     c.kv_store = Some(trimmed.to_owned());
   }
-  c.trust_keys.extend(p.list("trust-key"));
-  c.trust_keys.extend(p.list("trust-store"));
+  c.trust_keys = p.trust_keys(c.trust_keys);
   c.config_overrides = merge_overrides(c.config_overrides, p, cmd)?;
   apply_bind_overrides(cmd, p, &mut c.config_overrides)?;
   Ok(c)

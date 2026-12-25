@@ -33,24 +33,9 @@ pub_structs! {
   }
 }
 impl_disp! {
-  KeygenOutput => |self, f| match &self.trust_store_path {
-    Some(ts) => write!(
-      f,
-      "Generated ML-DSA-65 keypair\nSecret key : {}\nPublic key : {}\nTrust store: {}\nRole       : {}\nKey ID     : {}",
-      self.secret_key_path.display(),
-      self.public_key_path.display(),
-      ts.display(),
-      self.role,
-      self.key_id.to_hex()
-    ),
-    None => write!(
-      f,
-      "Generated ML-DSA-65 keypair\nSecret key : {}\nPublic key : {}\nRole       : {}\nKey ID     : {}",
-      self.secret_key_path.display(),
-      self.public_key_path.display(),
-      self.role,
-      self.key_id.to_hex()
-    ),
+  KeygenOutput => |self, f| {
+    let ts = self.trust_store_path.as_ref().map_or_else(String::new, |p| format!("\nTrust store: {}", p.display()));
+    write!(f, "Generated ML-DSA-65 keypair\nSecret key : {}\nPublic key : {}{ts}\nRole       : {}\nKey ID     : {}", self.secret_key_path.display(), self.public_key_path.display(), self.role, self.key_id.to_hex())
   };
   SignWasmOutput => |self, f| write!(f, "Signed WASM component\nWASM      : {}\nSignature : {}\nPlugin    : {}\nDigest    : {}\nSigner ID : {}", self.wasm_path.display(), self.signature_path.display(), self.plugin_name, self.digest.to_hex(), self.signer_key_id.to_hex());
   SignLedgerOutput => |self, f| write!(f, "Signed integrity ledger\nLedger    : {}\nSignature : {}\nEntries   : {}\nHead Hash : {}\nSigner ID : {}", self.ledger_path.display(), self.signature_path.display(), self.entry_count, self.head_hash.to_hex(), self.signer_key_id.to_hex());
@@ -94,12 +79,8 @@ impl PluginToolchain {
 }
 impl_disp! { PluginToolchain => |self, f| f.write_str(self.as_str()); }
 pub fn validate_wit_world(raw: &str) -> Result<&'static str, String> {
-  match raw.trim() {
-    "plugin" => Ok("plugin"),
-    "wasi-http" => Ok("wasi-http"),
-    "wasi-cloud" => Ok("wasi-cloud"),
-    o => Err(format!("unsupported WIT world \"{o}\" (expected: {})", SUPPORTED_WIT_WORLDS.join(", "))),
-  }
+  let t = raw.trim();
+  SUPPORTED_WIT_WORLDS.iter().copied().find(|&w| w == t).ok_or_else(|| format!("unsupported WIT world \"{t}\" (expected: {})", SUPPORTED_WIT_WORLDS.join(", ")))
 }
 pub fn validate_wasm_plugin_path(path: &str) -> Result<(), PluginPolicyError> {
   let t = path.trim();
@@ -141,17 +122,7 @@ impl KeygenRole {
   }
 }
 pub(crate) fn resolve_wasm_plugin_name_with_manifest(wasm_path: &Path, explicit_override: Option<&str>, manifest: Option<&WasmPluginManifest>, explicit_id: Option<&str>) -> Option<String> {
-  explicit_override
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
-    .map(String::from)
-    .or_else(|| manifest.map(|m| m.name.trim()).filter(|s| !s.is_empty()).map(String::from))
-    .or_else(|| explicit_id.map(str::trim).filter(|s| !s.is_empty()).map(String::from))
-    .or_else(|| wasm_path.file_stem().and_then(|s| s.to_str()).filter(|s| !s.trim().is_empty()).map(String::from))
-}
-pub fn resolve_wasm_signing_plugin_name(wasm_path: &Path, explicit_override: Option<&str>, explicit_id: Option<&str>) -> Option<String> {
-  let manifest = if explicit_override.map(str::trim).is_some_and(|s| !s.is_empty()) { None } else { load_confined_sidecar_manifest(wasm_path, None).ok().flatten().map(|(_, m)| m) };
-  resolve_wasm_plugin_name_with_manifest(wasm_path, explicit_override, manifest.as_ref(), explicit_id)
+  [explicit_override, manifest.map(|m| m.name.as_str()), explicit_id, wasm_path.file_stem().and_then(|s| s.to_str())].into_iter().flatten().map(str::trim).find(|s| !s.is_empty()).map(String::from)
 }
 fn open_secret_key_checked(path: &Path) -> Result<std::fs::File, String> {
   let file = open_file_leaf_nofollow(path, SafeOpenOptions::read_only()).map_err(|e| format!("open secret key {}: {e}", path.display()))?;
@@ -196,14 +167,7 @@ pub fn load_trust_store_from_paths_with_fallback(paths: &[String], primary_base:
       PathBuf::from(raw)
     } else {
       let primary = primary_base.map_or_else(|| PathBuf::from(raw), |b| cordis_fs::resolve_relative_path(b, raw));
-      if primary.exists() {
-        primary
-      } else if let Some(fb) = fallback_base {
-        let secondary = cordis_fs::resolve_relative_path(fb, raw);
-        if secondary.exists() { secondary } else { primary }
-      } else {
-        primary
-      }
+      if primary.exists() { primary } else { fallback_base.map(|fb| cordis_fs::resolve_relative_path(fb, raw)).filter(|s| s.exists()).unwrap_or(primary) }
     };
     store.try_extend_from(cordis_package_wasm::load_trust_store_from_path(&res).map_err(|e| format!("load trust key: {e}"))?).map_err(|e| format!("merge trust store: {e}"))?;
   }
@@ -213,14 +177,16 @@ fn default_trust_store_path(pk_path: &Path) -> PathBuf {
   let raw = pk_path.as_os_str().to_string_lossy();
   let lower = raw.to_ascii_lowercase();
   if lower.ends_with(".trust.postcard") {
-    pk_path.to_path_buf()
-  } else if lower.ends_with(".pk") {
-    PathBuf::from(format!("{}.trust.postcard", &raw[..raw.len() - 3]))
-  } else if lower.ends_with(".pub") {
-    PathBuf::from(format!("{}.trust.postcard", &raw[..raw.len() - 4]))
-  } else {
-    PathBuf::from(format!("{raw}.trust.postcard"))
+    return pk_path.to_path_buf();
   }
+  let trim = if lower.ends_with(".pk") {
+    3
+  } else if lower.ends_with(".pub") {
+    4
+  } else {
+    0
+  };
+  PathBuf::from(format!("{}.trust.postcard", &raw[..raw.len() - trim]))
 }
 pub fn run_keygen(o: &KeygenOptions) -> Result<KeygenOutput, String> {
   let (sk_p, pk_p) = (PathBuf::from(&o.out_secret), PathBuf::from(&o.out_public));
@@ -238,30 +204,26 @@ pub fn run_keygen(o: &KeygenOptions) -> Result<KeygenOutput, String> {
       store.to_postcard().map_err(|e| format!("encode trust store: {e}"))
     })
     .transpose()?;
-  write_file_atomic_with_mode(&sk_p, &sk_b, 0o600, "secret key", o.force)?;
-  let same_pk_and_ts = ts_p.as_deref() == Some(pk_p.as_path());
-  if same_pk_and_ts {
-    if let Err(err) = write_file_atomic_with_mode(&pk_p, ts_b.as_deref().unwrap_or(&pk_b), 0o644, "trust store", o.force) {
+  let mut written: Vec<PathBuf> = Vec::with_capacity(3);
+  let mut write_checked = |p: &'static str, path: &Path, bytes: &[u8], mode: u32| -> Result<(), String> {
+    if let Err(err) = write_file_atomic_with_mode(path, bytes, mode, p, o.force) {
       if !o.force {
-        let _ = std::fs::remove_file(&sk_p);
+        written.iter().for_each(|w| {
+          let _ = std::fs::remove_file(w);
+        });
       }
       return Err(err);
     }
+    written.push(path.to_path_buf());
+    Ok(())
+  };
+  write_checked("secret key", &sk_p, &sk_b, 0o600)?;
+  if ts_p.as_deref() == Some(pk_p.as_path()) {
+    write_checked("trust store", &pk_p, ts_b.as_deref().unwrap_or(&pk_b), 0o644)?;
   } else {
-    if let Err(err) = write_file_atomic_with_mode(&pk_p, &pk_b, 0o644, "public key", o.force) {
-      if !o.force {
-        let _ = std::fs::remove_file(&sk_p);
-      }
-      return Err(err);
-    }
-    if let (Some(trust_path), Some(bytes)) = (&ts_p, &ts_b)
-      && let Err(err) = write_file_atomic_with_mode(trust_path, bytes, 0o644, "trust store", o.force)
-    {
-      if !o.force {
-        let _ = std::fs::remove_file(&sk_p);
-        let _ = std::fs::remove_file(&pk_p);
-      }
-      return Err(err);
+    write_checked("public key", &pk_p, &pk_b, 0o644)?;
+    if let (Some(trust_path), Some(bytes)) = (&ts_p, &ts_b) {
+      write_checked("trust store", trust_path, bytes, 0o644)?;
     }
   }
   Ok(KeygenOutput { secret_key_path: sk_p, public_key_path: pk_p, trust_store_path: ts_p, role: o.role, key_id })

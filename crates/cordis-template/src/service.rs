@@ -22,7 +22,8 @@ pub const TEMPLATE_SERVICE_NAME: &str = "std:template";
 pub const DEFAULT_MAX_CONCURRENT_RENDERS: usize = 32;
 pub const DEFAULT_RENDER_PERMIT_TIMEOUT: Duration = Duration::from_millis(250);
 
-#[derive(Clone)]
+#[derive(Clone, Deserialize)]
+#[serde(try_from = "TemplateConfigRaw")]
 pub struct TemplateConfig {
   pub limits: VmLimits,
   pub render_options: RenderOptions,
@@ -44,6 +45,121 @@ impl Default for TemplateConfig {
       render_permit_timeout: DEFAULT_RENDER_PERMIT_TIMEOUT,
     }
   }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RenderOptionsRaw {
+  nonce_policy: Option<String>,
+  error_mode: Option<String>,
+  streaming_mode: Option<String>,
+  boundary_timeout_ms: Option<u64>,
+  render_timeout_ms: Option<u64>,
+  max_output_bytes: Option<usize>,
+  max_suspense_boundaries: Option<usize>,
+  emit_link_headers: Option<bool>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct TemplateConfigRaw {
+  max_fuel: Option<u64>,
+  max_depth: Option<usize>,
+  max_loop_iterations: Option<usize>,
+  max_allocations: Option<usize>,
+  max_artifacts: Option<usize>,
+  max_source_bytes: Option<usize>,
+  max_scoped_per_shard: Option<usize>,
+  max_concurrent_renders: Option<usize>,
+  render_permit_timeout_ms: Option<u64>,
+  render_options: Option<RenderOptionsRaw>,
+}
+
+impl TryFrom<TemplateConfigRaw> for TemplateConfig {
+  type Error = String;
+  fn try_from(d: TemplateConfigRaw) -> Result<Self, Self::Error> {
+    fn pos<T: PartialEq + From<u8>>(name: &str, val: Option<T>, default: T) -> Result<T, String> {
+      match val {
+        Some(v) if v == T::from(0) => Err(format!("`{name}` must be >= 1")),
+        Some(v) => Ok(v),
+        None => Ok(default),
+      }
+    }
+    let mut cfg = Self::default();
+    cfg.limits.max_fuel = pos("max_fuel", d.max_fuel, cfg.limits.max_fuel)?;
+    cfg.limits.max_depth = pos("max_depth", d.max_depth, cfg.limits.max_depth)?;
+    cfg.limits.max_loop_iterations = pos("max_loop_iterations", d.max_loop_iterations, cfg.limits.max_loop_iterations)?;
+    cfg.limits.max_allocations = pos("max_allocations", d.max_allocations, cfg.limits.max_allocations)?;
+    cfg.max_artifacts = pos("max_artifacts", d.max_artifacts, cfg.max_artifacts)?;
+    cfg.max_source_bytes = pos("max_source_bytes", d.max_source_bytes, cfg.max_source_bytes)?;
+    cfg.max_scoped_per_shard = pos("max_scoped_per_shard", d.max_scoped_per_shard, cfg.max_scoped_per_shard)?;
+    cfg.max_concurrent_renders = pos("max_concurrent_renders", d.max_concurrent_renders, cfg.max_concurrent_renders)?;
+    if let Some(ms) = d.render_permit_timeout_ms {
+      cfg.render_permit_timeout = Duration::from_millis(ms);
+    }
+    if let Some(ro) = d.render_options {
+      if let Some(np) = ro.nonce_policy.as_deref() {
+        cfg.render_options.nonce_policy = match np.trim().to_ascii_lowercase().as_str() {
+          "per_request" | "per-request" | "perrequest" => cordis_ssr::NoncePolicy::PerRequest,
+          "disabled" | "none" => cordis_ssr::NoncePolicy::Disabled,
+          other => return Err(format!("invalid `render_options.nonce_policy` `{other}` (expected `per_request` or `disabled`)")),
+        };
+      }
+      if let Some(em) = ro.error_mode.as_deref() {
+        cfg.render_options.error_mode = match em.trim().to_ascii_lowercase().as_str() {
+          "fallback" => cordis_ssr::ErrorMode::Fallback,
+          "strict" => cordis_ssr::ErrorMode::Strict,
+          other => return Err(format!("invalid `render_options.error_mode` `{other}` (expected `fallback` or `strict`)")),
+        };
+      }
+      if let Some(sm) = ro.streaming_mode.as_deref() {
+        cfg.render_options.streaming_mode = match sm.trim().to_ascii_lowercase().as_str() {
+          "out_of_order" | "out-of-order" | "outoforder" => cordis_ssr::StreamingMode::OutOfOrder,
+          "in_order" | "in-order" | "inorder" => cordis_ssr::StreamingMode::InOrder,
+          other => return Err(format!("invalid `render_options.streaming_mode` `{other}` (expected `out_of_order` or `in_order`)")),
+        };
+      }
+      if let Some(ms) = ro.boundary_timeout_ms {
+        cfg.render_options.boundary_timeout = (ms > 0).then(|| Duration::from_millis(ms));
+      }
+      if let Some(ms) = ro.render_timeout_ms {
+        cfg.render_options.render_timeout = (ms > 0).then(|| Duration::from_millis(ms));
+      }
+      if let Some(max_out) = ro.max_output_bytes {
+        cfg.render_options.max_output_bytes = Some(pos("render_options.max_output_bytes", Some(max_out), max_out)?);
+      }
+      if let Some(max_susp) = ro.max_suspense_boundaries {
+        cfg.render_options.max_suspense_boundaries = Some(pos("render_options.max_suspense_boundaries", Some(max_susp), max_susp)?);
+      }
+      if let Some(emit) = ro.emit_link_headers {
+        cfg.render_options.emit_link_headers = emit;
+      }
+    }
+    Ok(cfg)
+  }
+}
+
+pub fn config_schema() -> &'static cordis_spec::SchemaType {
+  use cordis_spec::SchemaType;
+  static SCHEMA: std::sync::LazyLock<SchemaType> = std::sync::LazyLock::new(|| {
+    let u1 = || SchemaType::Integer { min: Some(1), max: None };
+    let u0 = SchemaType::Integer { min: Some(0), max: None };
+    let mut b = SchemaType::object();
+    for (k, d) in [
+      ("max_fuel", "Maximum VM execution fuel per render"),
+      ("max_depth", "Maximum template nesting/call depth"),
+      ("max_loop_iterations", "Maximum loop iterations per render"),
+      ("max_allocations", "Maximum heap allocations per render"),
+      ("max_artifacts", "Maximum compiled templates retained in cache"),
+      ("max_source_bytes", "Maximum template source file size in bytes"),
+      ("max_scoped_per_shard", "Maximum scoped compiled templates per cache shard"),
+      ("max_concurrent_renders", "Maximum concurrent template renders"),
+    ] {
+      b = b.field(k, u1(), false).with_description(d);
+    }
+    b.field("render_permit_timeout_ms", u0, false).with_description("Maximum wait time in milliseconds for a render permit (0 fails fast)").build()
+  });
+  &SCHEMA
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

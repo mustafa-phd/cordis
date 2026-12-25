@@ -86,13 +86,13 @@ pub fn to_valid_cargo_name(name: &str) -> String {
 }
 pub fn validate_template_rel_path(p: &str) -> Result<PathBuf, String> {
   let err = || format!("unsafe template path \"{p}\"");
-  ensure(!(p.is_empty() || p.bytes().any(|b| matches!(b, 0 | b'\\'))), err)?;
+  let path = Path::new(p);
+  ensure(!(p.is_empty() || p.bytes().any(|b| matches!(b, 0 | b'\\')) || cordis_fs::has_traversal_or_abs(path)), err)?;
   let mut clean = PathBuf::new();
-  for c in Path::new(p).components() {
-    match c {
-      Component::Normal(s) if !s.eq_ignore_ascii_case(".git") => clean.push(s),
-      Component::CurDir => {}
-      _ => return Err(err()),
+  for c in path.components() {
+    if let Component::Normal(s) = c {
+      ensure(!s.eq_ignore_ascii_case(".git"), err)?;
+      clean.push(s);
     }
   }
   (!clean.as_os_str().is_empty()).then_some(clean).ok_or_else(err)
@@ -320,12 +320,12 @@ fn scaffold_run_inner<R: BufRead>(o: ScaffoldOptions, a: CreateArgs, cwd: &Path,
     WasmPlugin => print!(
       "  Next steps:\n\n{cd}  cargo test\n  cordis dev\n  cordis check\n  cordis doctor\n  cordis keygen\n  cordis build --release --sign-key {sk}\n  cordis run --trust-key {pk}\n  cordis run --wasm ./target/wasm32-wasip2/release/{id}.wasm --trust-key {pk}\n\n"
     ),
-    WasiHttp => print!(
-      "  Next steps:\n\n{cd}  cargo test\n  cordis dev\n  cordis check\n  cordis doctor\n  cordis wit export --world wasi-http --out ./wit\n  cordis keygen\n  cordis build --release --world wasi-http --sign-key {sk}\n  cordis run --trust-key {pk}\n\n"
-    ),
-    WasiCloud => print!(
-      "  Next steps:\n\n{cd}  cargo test\n  cordis dev\n  cordis check\n  cordis doctor\n  cordis wit export --world wasi-cloud --out ./wit\n  cordis keygen\n  cordis build --release --world wasi-cloud --sign-key {sk}\n  cordis run --trust-key {pk}\n\n"
-    ),
+    WasiHttp | WasiCloud => {
+      let w = tpl.name();
+      print!(
+        "  Next steps:\n\n{cd}  cargo test\n  cordis dev\n  cordis check\n  cordis doctor\n  cordis wit export --world {w} --out ./wit\n  cordis keygen\n  cordis build --release --world {w} --sign-key {sk}\n  cordis run --trust-key {pk}\n\n"
+      );
+    }
   }
   Ok(())
 }

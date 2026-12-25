@@ -140,132 +140,53 @@ fn parse_template_plugin_config(v: &ConfigValue) -> Result<ParsedTemplatePluginC
     Map(BTreeMap<String, RouteTargetDto>),
     List(Vec<RouteListItemDto>),
   }
-  #[derive(Default, Deserialize)]
-  #[serde(default, deny_unknown_fields)]
-  struct RenderOptionsDto {
-    nonce_policy: Option<String>,
-    error_mode: Option<String>,
-    streaming_mode: Option<String>,
-    boundary_timeout_ms: Option<u64>,
-    render_timeout_ms: Option<u64>,
-    max_output_bytes: Option<usize>,
-    max_suspense_boundaries: Option<usize>,
-    emit_link_headers: Option<bool>,
+  if matches!(v, ConfigValue::Null) {
+    return Ok(ParsedTemplatePluginConfig { config: cordis_template::TemplateConfig::default(), dir: None, routes: Vec::new() });
   }
-  #[derive(Default, Deserialize)]
-  #[serde(default, deny_unknown_fields)]
-  struct Dto {
-    max_fuel: Option<u64>,
-    max_depth: Option<usize>,
-    max_loop_iterations: Option<usize>,
-    max_allocations: Option<usize>,
-    max_artifacts: Option<usize>,
-    max_source_bytes: Option<usize>,
-    max_scoped_per_shard: Option<usize>,
-    max_concurrent_renders: Option<usize>,
-    render_permit_timeout_ms: Option<u64>,
-    #[serde(alias = "root")]
-    dir: Option<String>,
-    routes: Option<RoutesDto>,
-    render_options: Option<RenderOptionsDto>,
-  }
-  fn pos<T: PartialEq + From<u8>>(name: &str, val: Option<T>, default: T) -> Result<T, String> {
-    match val {
-      Some(v) if v == T::from(0) => Err(format!("`{name}` must be >= 1")),
-      Some(v) => Ok(v),
-      None => Ok(default),
+  let obj = v.as_object_ref().ok_or_else(|| format!("expected object, got {}", v.kind()))?;
+  let (mut dir_raw, mut routes_raw, mut rest) = (None::<&ConfigValue>, None::<&ConfigValue>, cordis_spec::ConfigObject::with_capacity(obj.len()));
+  for (k, val) in obj {
+    match cordis_integrity::normalize_config_key(k).as_ref() {
+      "dir" | "root" => {
+        ensure(dir_raw.is_none(), || "duplicate field `dir`".to_owned())?;
+        dir_raw = Some(val);
+      }
+      "routes" => routes_raw = Some(val),
+      _ => rest.insert(k.clone(), val.clone()),
     }
   }
-  let d: Dto = decode_cv(v)?;
-  let mut cfg = cordis_template::TemplateConfig::default();
-  let l = &mut cfg.limits;
-  l.max_fuel = pos("max_fuel", d.max_fuel, l.max_fuel)?;
-  l.max_depth = pos("max_depth", d.max_depth, l.max_depth)?;
-  l.max_loop_iterations = pos("max_loop_iterations", d.max_loop_iterations, l.max_loop_iterations)?;
-  l.max_allocations = pos("max_allocations", d.max_allocations, l.max_allocations)?;
-  cfg.max_artifacts = pos("max_artifacts", d.max_artifacts, cfg.max_artifacts)?;
-  cfg.max_source_bytes = pos("max_source_bytes", d.max_source_bytes, cfg.max_source_bytes)?;
-  cfg.max_scoped_per_shard = pos("max_scoped_per_shard", d.max_scoped_per_shard, cfg.max_scoped_per_shard)?;
-  cfg.max_concurrent_renders = pos("max_concurrent_renders", d.max_concurrent_renders, cfg.max_concurrent_renders)?;
-  if let Some(ms) = d.render_permit_timeout_ms {
-    cfg.render_permit_timeout = std::time::Duration::from_millis(ms);
-  }
-  if let Some(ro) = d.render_options {
-    if let Some(np) = ro.nonce_policy.as_deref() {
-      cfg.render_options.nonce_policy = match np.trim().to_ascii_lowercase().as_str() {
-        "per_request" | "per-request" | "perrequest" => cordis_ssr::NoncePolicy::PerRequest,
-        "disabled" | "none" => cordis_ssr::NoncePolicy::Disabled,
-        other => return Err(format!("invalid `render_options.nonce_policy` `{other}` (expected `per_request` or `disabled`)")),
-      };
-    }
-    if let Some(em) = ro.error_mode.as_deref() {
-      cfg.render_options.error_mode = match em.trim().to_ascii_lowercase().as_str() {
-        "fallback" => cordis_ssr::ErrorMode::Fallback,
-        "strict" => cordis_ssr::ErrorMode::Strict,
-        other => return Err(format!("invalid `render_options.error_mode` `{other}` (expected `fallback` or `strict`)")),
-      };
-    }
-    if let Some(sm) = ro.streaming_mode.as_deref() {
-      cfg.render_options.streaming_mode = match sm.trim().to_ascii_lowercase().as_str() {
-        "out_of_order" | "out-of-order" | "outoforder" => cordis_ssr::StreamingMode::OutOfOrder,
-        "in_order" | "in-order" | "inorder" => cordis_ssr::StreamingMode::InOrder,
-        other => return Err(format!("invalid `render_options.streaming_mode` `{other}` (expected `out_of_order` or `in_order`)")),
-      };
-    }
-    if let Some(ms) = ro.boundary_timeout_ms {
-      cfg.render_options.boundary_timeout = (ms > 0).then(|| Duration::from_millis(ms));
-    }
-    if let Some(ms) = ro.render_timeout_ms {
-      cfg.render_options.render_timeout = (ms > 0).then(|| Duration::from_millis(ms));
-    }
-    if let Some(max_out) = ro.max_output_bytes {
-      cfg.render_options.max_output_bytes = Some(pos("render_options.max_output_bytes", Some(max_out), max_out)?);
-    }
-    if let Some(max_susp) = ro.max_suspense_boundaries {
-      cfg.render_options.max_suspense_boundaries = Some(pos("render_options.max_suspense_boundaries", Some(max_susp), max_susp)?);
-    }
-    if let Some(emit) = ro.emit_link_headers {
-      cfg.render_options.emit_link_headers = emit;
-    }
-  }
-  let dir = match d.dir {
-    Some(raw) => {
+  let config: cordis_template::TemplateConfig = decode_cv(&ConfigValue::Object(rest))?;
+  let dir = dir_raw
+    .map(decode_cv::<Option<String>>)
+    .transpose()?
+    .flatten()
+    .map(|raw| {
       let trimmed = raw.trim();
-      if trimmed.is_empty() {
-        return Err("`dir` must be a non-empty relative path".into());
-      }
-      if trimmed.as_bytes().contains(&0) || has_traversal_or_abs(Path::new(trimmed)) {
-        return Err(format!("`dir` `{trimmed}` must be a relative path confined to the project directory"));
-      }
-      Some(trimmed.to_owned())
-    }
-    None => None,
-  };
+      ensure(!trimmed.is_empty(), || "`dir` must be a non-empty relative path".to_owned())?;
+      ensure(!trimmed.as_bytes().contains(&0) && !has_traversal_or_abs(Path::new(trimmed)), || format!("`dir` `{trimmed}` must be a relative path confined to the project directory"))?;
+      Ok::<_, String>(trimmed.to_owned())
+    })
+    .transpose()?;
   let mut routes = Vec::new();
-  if let Some(rs) = d.routes {
-    let items: Vec<TemplateRouteEntry> = match rs {
+  if let Some(rs) = routes_raw.map(decode_cv::<Option<RoutesDto>>).transpose()?.flatten() {
+    let raw_routes: Vec<(String, String, bool)> = match rs {
       RoutesDto::Map(map) => map
         .into_iter()
-        .map(|(path, target)| match target {
-          RouteTargetDto::Path(template) => TemplateRouteEntry { path, template, stream: false },
-          RouteTargetDto::Detailed { template, stream } => TemplateRouteEntry { path, template, stream },
+        .map(|(p, t)| match t {
+          RouteTargetDto::Path(tpl) => (p, tpl, false),
+          RouteTargetDto::Detailed { template, stream } => (p, template, stream),
         })
         .collect(),
-      RoutesDto::List(list) => list.into_iter().map(|i| TemplateRouteEntry { path: i.path, template: i.template, stream: i.stream }).collect(),
+      RoutesDto::List(list) => list.into_iter().map(|i| (i.path, i.template, i.stream)).collect(),
     };
-    for item in items {
-      let path = item.path.trim();
-      let template = item.template.trim();
-      if path.is_empty() || !path.starts_with('/') {
-        return Err(format!("template route path `{}` must start with `/`", item.path));
-      }
-      if template.is_empty() {
-        return Err(format!("template route `{path}` requires a non-empty template path"));
-      }
-      routes.push(TemplateRouteEntry { path: path.to_owned(), template: template.to_owned(), stream: item.stream });
+    for (p, tpl, stream) in raw_routes {
+      let (path, template) = (p.trim(), tpl.trim());
+      ensure(!path.is_empty() && path.starts_with('/'), || format!("template route path `{p}` must start with `/`"))?;
+      ensure(!template.is_empty(), || format!("template route `{path}` requires a non-empty template path"))?;
+      routes.push(TemplateRouteEntry { path: path.to_owned(), template: template.to_owned(), stream });
     }
   }
-  Ok(ParsedTemplatePluginConfig { config: cfg, dir, routes })
+  Ok(ParsedTemplatePluginConfig { config, dir, routes })
 }
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32"), feature = "template"))]
@@ -313,35 +234,22 @@ fn provide_ssr_bridge(ctx: &Context) -> Result<(), CoreError> {
 }
 #[cfg(feature = "template")]
 fn preload_templates_from_dir(svc: &cordis_template::TemplateService, root: &Path, max_source_bytes: usize, max_artifacts: usize) {
-  let Ok(canon_root) = std::fs::canonicalize(root) else {
-    return;
-  };
-  let mut stack = vec![canon_root.clone()];
-  let mut loaded = 0usize;
-  while let Some(dir) = stack.pop() {
-    if loaded >= max_artifacts {
-      break;
-    }
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-      continue;
-    };
+  let Ok(canon_root) = std::fs::canonicalize(root) else { return };
+  let (mut stack, mut loaded) = (vec![canon_root.clone()], 0usize);
+  while let Some(dir) = stack.pop().filter(|_| loaded < max_artifacts) {
+    let Ok(rd) = std::fs::read_dir(&dir) else { continue };
     let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
       if loaded >= max_artifacts {
         break;
       }
-      let Ok(ft) = entry.file_type() else {
-        continue;
-      };
+      let Ok(ft) = entry.file_type() else { continue };
       if ft.is_symlink() {
         continue;
       }
       let path = entry.path();
-      if ft.is_dir() {
-        if entry.file_name().to_str().is_some_and(is_default_ignored_watch_dir) {
-          continue;
-        }
+      if ft.is_dir() && !entry.file_name().to_str().is_some_and(is_default_ignored_watch_dir) {
         stack.push(path);
       } else if ft.is_file()
         && cordis_template::is_template_path(&path)
@@ -701,16 +609,10 @@ impl NativeRuntime {
     let effective_profile = crate::wasm_host::resolve_worker_wasm_profile(config.wasm_profile, &preloaded.effective_tree, &icfg.wasm_manifests, &sidecar_manifests);
     let capabilities = resolve_worker_wasm_capabilities(&config.wasm_inject, &config.env_allow, &preloaded.effective_tree, &icfg.wasm_manifests, &sidecar_manifests).map_err(StartupError::boot)?;
     let verified_boot: HashMap<_, _> = verified_sidecars.into_iter().map(|v| (v.path, (v.manifest, Some((v.bytes, v.envelope))))).collect();
-    let has_http_decl = preloaded.effective_tree.iter().any(|item| {
-      let mut found = false;
-      let _ = crate::wasm_host::walk_config_objects(item, &["plugins"], &mut |decl, _es, disabled| -> Result<(), ()> {
-        if !disabled && decl.spec_name() == Some("@cordisjs/http") {
-          found = true;
-        }
-        Ok(())
-      });
-      found
-    });
+    let has_http_decl = preloaded
+      .effective_tree
+      .iter()
+      .any(|item| crate::wasm_host::walk_config_objects(item, &["plugins"], &mut |decl, _, disabled| if !disabled && decl.spec_name() == Some("@cordisjs/http") { Err(()) } else { Ok(()) }).is_err());
     let bridges = register_wasm_rpc_bridges(&ctx, logger, &config.env_allow, &config.variables, Some(Arc::clone(&env_map)), config.allow_loopback_http, !has_http_decl).map_err(StartupError::boot)?;
     let kv_store_path = resolve_kv_store_path(config.kv_store.as_deref(), &base_dir, &cfg_dir);
     if let Some(kv_path) = kv_store_path.clone() {
@@ -732,19 +634,14 @@ impl NativeRuntime {
     let sink_logger = logger.clone();
     let log_sink: cordis_package_wasm::WasmLogSink = Arc::new(move |plugin, level, msg| {
       use cordis_package_wasm::WasmLogLevel::*;
-      emit_log(
-        &sink_logger,
-        plugin,
-        match level {
-          Error => 0,
-          Warn => 1,
-          Info => 2,
-          Debug => 3,
-          Trace => 4,
-        },
-        msg.to_owned(),
-        Vec::new(),
-      );
+      let lvl = match level {
+        Error => 0,
+        Warn => 1,
+        Info => 2,
+        Debug => 3,
+        Trace => 4,
+      };
+      emit_log(&sink_logger, plugin, lvl, msg.to_owned(), Vec::new());
     });
     let allow_loopback_http = config.allow_loopback_http;
     let allow_unsigned_wasm = config.allow_unsigned_wasm;
@@ -846,29 +743,25 @@ impl NativeRuntime {
     if let Some(kv_path) = self.kv_store_path.clone()
       && !self.bridges.kv_store.is_empty()
     {
-      let res = match self.bridges.kv_store.export_snapshot() {
-        Ok(bytes) => {
-          let p = kv_path.clone();
-          tokio::task::spawn_blocking(move || write_file_atomic(&p, &bytes, "kv store snapshot")).await.unwrap_or_else(|e| Err(format!("kv store snapshot write task failed: {e}")))
-        }
-        Err(e) => Err(e),
-      };
-      if let Err(err) = res {
-        self.logger.error(vec![format!("failed to persist kv store snapshot to `{}`: {err}", kv_path.display()).into()]);
-      }
+      persist_artifact_async(kv_path, "kv store snapshot", self.bridges.kv_store.export_snapshot(), &self.logger).await;
     }
     if let Some(out_path) = self.ledger_out.clone() {
-      let res = match self.build_unified_ledger(template_ledger).to_postcard().map_err(|e| format!("encode integrity ledger: {e}")) {
-        Ok(bytes) => {
-          let p = out_path.clone();
-          tokio::task::spawn_blocking(move || write_file_atomic(&p, &bytes, "integrity ledger")).await.unwrap_or_else(|e| Err(format!("integrity ledger write task failed: {e}")))
-        }
-        Err(e) => Err(e),
-      };
-      if let Err(err) = res {
-        self.logger.error(vec![format!("failed to persist integrity ledger to `{}`: {err}", out_path.display()).into()]);
-      }
+      let encoded = self.build_unified_ledger(template_ledger).to_postcard().map_err(|e| format!("encode integrity ledger: {e}"));
+      persist_artifact_async(out_path, "integrity ledger", encoded, &self.logger).await;
     }
+  }
+}
+
+async fn persist_artifact_async(path: PathBuf, label: &'static str, encoded: Result<Vec<u8>, String>, logger: &Logger) {
+  let res = match encoded {
+    Ok(bytes) => {
+      let p = path.clone();
+      tokio::task::spawn_blocking(move || write_file_atomic(&p, &bytes, label)).await.unwrap_or_else(|e| Err(format!("{label} write task failed: {e}")))
+    }
+    Err(e) => Err(e),
+  };
+  if let Err(err) = res {
+    logger.error(vec![format!("failed to persist {label} to `{}`: {err}", path.display()).into()]);
   }
 }
 #[doc(hidden)]
@@ -911,17 +804,14 @@ pub async fn run_supervised_worker(socket_path: &Path) -> Result<i32, IpcError> 
   let Some(IpcMessage::ConfigBootstrap(bs)) = read_frame(&mut stream, DEFAULT_MAX_FRAME_SIZE).await? else {
     return Ok(1);
   };
-  let (svc, rt) = match build_logger_async(&bs.config).await {
-    Ok(svc) => match NativeRuntime::boot(&bs.config, &svc.logger("worker"), BootOptions::default()).await {
-      Ok(rt) => (svc, rt),
-      Err(e) => {
-        eprintln!("cordis worker boot error: {e}");
-        flush_logger_async(svc).await;
-        return Ok(1);
-      }
-    },
+  let Ok(svc) = build_logger_async(&bs.config).await.inspect_err(|e| eprintln!("cordis worker boot error: {e}")) else {
+    return Ok(1);
+  };
+  let rt = match NativeRuntime::boot(&bs.config, &svc.logger("worker"), BootOptions::default()).await {
+    Ok(rt) => rt,
     Err(e) => {
       eprintln!("cordis worker boot error: {e}");
+      flush_logger_async(svc).await;
       return Ok(1);
     }
   };
@@ -986,19 +876,21 @@ impl<T: Eq + Hash> WatchDebouncer<T> {
   pub fn with_limits(window: Duration, max_wait: Duration, max_pending: usize) -> Self {
     Self { window, max_wait: max_wait.max(window), max_pending, pending: FxHashSet::default(), first_event_at: None, deadline: None, overflowed: false }
   }
-  pub fn push(&mut self, item: T, now: Instant) {
+  fn bump_deadline(&mut self, now: Instant) {
     let first = *self.first_event_at.get_or_insert(now);
+    self.deadline = Some((now + self.window).min(first + self.max_wait));
+  }
+  pub fn push(&mut self, item: T, now: Instant) {
     if self.pending.len() < self.max_pending {
       self.pending.insert(item);
     } else if !self.pending.contains(&item) {
       self.overflowed = true;
     }
-    self.deadline = Some((now + self.window).min(first + self.max_wait));
+    self.bump_deadline(now);
   }
   fn mark_overflow(&mut self, now: Instant) {
-    let first = *self.first_event_at.get_or_insert(now);
     self.overflowed = true;
-    self.deadline = Some((now + self.window).min(first + self.max_wait));
+    self.bump_deadline(now);
   }
   ref_getters! {
     deadline -> Option<Instant> : |s| s.deadline;
@@ -1135,19 +1027,12 @@ impl TemplateServiceRegistry {
       let st = lock(&self.state);
       (st.entries.values().cloned().collect::<Vec<_>>(), st.archived_ledger.clone())
     };
-    let (mut seen, mut deduped) = (std::collections::HashSet::with_capacity(active.len() + 1), Vec::with_capacity(active.len() + 1));
-    for c in root_cache.into_iter().chain(active.into_iter().map(|s| s.cache())) {
-      if seen.insert(Arc::as_ptr(&c) as usize) {
-        deduped.push(c);
-      }
-    }
+    let mut seen = std::collections::HashSet::with_capacity(active.len() + 1);
+    let deduped: Vec<_> = root_cache.into_iter().chain(active.into_iter().map(|s| s.cache())).filter(|c| seen.insert(Arc::as_ptr(c) as usize)).collect();
     if archived.is_empty() && deduped.is_empty() {
       return None;
     }
-    let mut merged = cordis_integrity::IntegrityLedger::new();
-    for e in archived.iter() {
-      let _ = merged.append(e.kind.clone(), e.payload_hash);
-    }
+    let mut merged = archived;
     for c in deduped {
       for e in read(&c).ledger().iter() {
         let _ = merged.append(e.kind.clone(), e.payload_hash);
@@ -1159,7 +1044,7 @@ impl TemplateServiceRegistry {
 
 #[cfg(any(feature = "hmr", feature = "builder"))]
 pub(crate) fn is_default_ignored_watch_dir(seg: &str) -> bool {
-  matches!(seg, "target" | ".git" | ".hg" | ".svn" | "dist" | "build" | "out" | "gen" | "node_modules" | "__pycache__" | ".venv" | "venv" | ".mypy_cache" | ".pytest_cache" | ".ruff_cache")
+  crate::signing::DEFAULT_IGNORED_WATCH_DIRS.contains(&seg)
 }
 
 fn reg_async<F, Fut>(map: &ComponentMap, name: &'static str, f: F)
@@ -1295,20 +1180,23 @@ where
 }
 
 fn collect_confined_env_watch_targets(cfg_dir: &Path, env_options: &EnvLoadOptions, process_env: &BTreeMap<String, String>, logger: &Logger) -> (Vec<PathBuf>, HashMap<PathBuf, HashSet<String>>) {
+  let empty = || (Vec::new(), HashMap::new());
   if env_options.no_env {
-    return (Vec::new(), HashMap::new());
+    return empty();
   }
   let candidates = if !env_options.env_files.is_empty() {
     env_options.env_files.clone()
-  } else {
-    let Ok(c) = resolve_cli_env_files(env_options, process_env) else { return (Vec::new(), HashMap::new()) };
+  } else if let Ok(c) = resolve_cli_env_files(env_options, process_env) {
     c
+  } else {
+    return empty();
   };
-  let Ok(cfg_canon) = std::fs::canonicalize(cfg_dir) else { return (Vec::new(), HashMap::new()) };
+  let Ok(cfg_canon) = std::fs::canonicalize(cfg_dir) else { return empty() };
+  let warn = |msg: String| logger.warn(vec![msg.into()]);
   let (mut watched, mut by_dir) = (Vec::new(), HashMap::<PathBuf, HashSet<String>>::new());
   for raw in candidates {
     if raw.as_bytes().contains(&0) {
-      logger.warn(vec![format!("skipping .env watcher candidate containing NUL byte: {raw:?}").into()]);
+      warn(format!("skipping .env watcher candidate containing NUL byte: {raw:?}"));
       continue;
     }
     let trimmed = raw.trim();
@@ -1317,15 +1205,14 @@ fn collect_confined_env_watch_targets(cfg_dir: &Path, env_options: &EnvLoadOptio
     }
     let p = Path::new(trimmed);
     if has_traversal_or_abs(p) {
-      logger.warn(vec![format!("skipping .env watcher candidate `{trimmed}`: path must be relative to config directory").into()]);
+      warn(format!("skipping .env watcher candidate `{trimmed}`: path must be relative to config directory"));
       continue;
     }
     let joined = cfg_dir.join(p);
-    let parent = non_empty_parent(&joined).unwrap_or(cfg_dir);
-    let parent_canon = match canonicalize_under_canon_root(&cfg_canon, parent, true) {
+    let parent_canon = match canonicalize_under_canon_root(&cfg_canon, non_empty_parent(&joined).unwrap_or(cfg_dir), true) {
       Ok(c) => c,
       Err(ConfineError::Escapes) => {
-        logger.warn(vec![format!("skipping .env watcher candidate `{trimmed}`: resolved parent escapes config directory `{}`", cfg_canon.display()).into()]);
+        warn(format!("skipping .env watcher candidate `{trimmed}`: resolved parent escapes config directory `{}`", cfg_canon.display()));
         continue;
       }
       Err(_) => continue,

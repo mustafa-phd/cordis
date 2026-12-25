@@ -93,3 +93,48 @@ pub use response::{FinalizedBody, Html, HttpResponseData, IntoResponse, Postcard
 #[cfg(not(target_arch = "wasm32"))]
 pub use server::{FallbackHandle, HttpMiddleware, HttpRoute, RouteGroup, RouteHooks, RouteNext, Server, ServerHookHandle, async_handler, async_middleware, typed_handler};
 pub use wasm::{WasmHttpHandler, WasmPluginHandler};
+
+pub fn config_schema() -> &'static cordis_spec::SchemaType {
+  use cordis_spec::{SchemaType, value::ConfigValue};
+  static SCHEMA: std::sync::LazyLock<SchemaType> = std::sync::LazyLock::new(|| {
+    let s = || SchemaType::String { min_len: None, max_len: None, one_of: None };
+    let u0 = || SchemaType::Integer { min: Some(0), max: None };
+    let port = || SchemaType::Integer { min: Some(0), max: Some(65535) };
+    let any = || SchemaType::object().lenient().build();
+    let mut b = SchemaType::object()
+      .lenient()
+      .field_with_default("host", s(), ConfigValue::String("127.0.0.1".into()))
+      .with_description("Bind host address")
+      .field("port", port(), false)
+      .with_description("Bind TCP port")
+      .field("max_port", port(), false)
+      .with_description("Upper port bound for fallback")
+      .field("public_url", s(), false)
+      .with_description("Externally visible base URL")
+      .field("body_limit", u0(), false)
+      .with_description("Maximum request body size in bytes")
+      .field("force_close_connections", SchemaType::Boolean, false)
+      .with_description("Force-close connections on shutdown")
+      .field("return_503_on_closing", SchemaType::Boolean, false)
+      .with_description("Return HTTP 503 while shutting down")
+      .field("workers", SchemaType::Integer { min: Some(1), max: None }, false)
+      .with_description("HTTP worker thread count")
+      .field("compression", any(), false)
+      .with_description("Response compression settings")
+      .field("security_headers", any(), false)
+      .with_description("HTTP security response header policy")
+      .field("health", any(), false)
+      .with_description("Liveness and readiness probe configuration")
+      .field("tls", any(), false)
+      .with_description("TLS certificate and key configuration")
+      .field("request_id_header", s(), false)
+      .field("error_format", SchemaType::String { min_len: None, max_len: None, one_of: Some(vec!["json".into(), "text".into(), "html".into()]) }, false);
+    for k in
+      ["close_timeout_ms", "max_payload", "heartbeat_interval_ms", "heartbeat_timeout_ms", "keep_alive_ms", "client_request_timeout_ms", "request_timeout_ms", "max_connections", "max_header_bytes"]
+    {
+      b = b.field(k, u0(), false);
+    }
+    b.build()
+  });
+  &SCHEMA
+}

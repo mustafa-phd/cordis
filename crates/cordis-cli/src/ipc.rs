@@ -371,12 +371,13 @@ impl Supervisor {
         };
         #[cfg(not(unix))]
         let peer_err: Option<String> = None;
-        if let Some(msg) = peer_err {
+        let init_err = peer_err.map_or(Ok(()), Err);
+        let boot_res = match init_err {
+          Err(msg) => Err(msg),
+          Ok(()) => self.write_ipc(&mut stream, &IpcMessage::ConfigBootstrap(ConfigBootstrap { config: self.config.clone(), shared: shared.clone() })).await.map_err(|e| e.to_string()),
+        };
+        if let Err(msg) = boot_res {
           eprintln!("cordis supervisor ipc error: {msg}");
-          ipc_error = true;
-          let _ = child.start_kill();
-        } else if let Err(err) = self.write_ipc(&mut stream, &IpcMessage::ConfigBootstrap(ConfigBootstrap { config: self.config.clone(), shared: shared.clone() })).await {
-          eprintln!("cordis supervisor ipc error: {err}");
           ipc_error = true;
           let _ = child.start_kill();
         } else {
@@ -410,14 +411,8 @@ impl Supervisor {
         }
       }
       let mut ipc_killed = false;
-      let reap_timeout = if exiting && exit_timeout_ms > 0 {
-        Some((Duration::from_millis(exit_timeout_ms), false))
-      } else if ipc_error {
-        Some((Duration::from_millis(250), true))
-      } else {
-        None
-      };
-      let status = match reap_timeout {
+      let reap = (exiting && exit_timeout_ms > 0).then(|| (Duration::from_millis(exit_timeout_ms), false)).or_else(|| ipc_error.then_some((Duration::from_millis(250), true)));
+      let status = match reap {
         Some((dur, mark_ipc)) => match tokio::time::timeout(dur, child.wait()).await {
           Ok(res) => res?,
           Err(_) => {
@@ -458,12 +453,10 @@ impl Supervisor {
 }
 
 fn check_len(len: usize, max: usize) -> Result<(), IpcError> {
-  if len == 0 {
-    Err(IpcError::EmptyFrame)
-  } else if len > max {
-    Err(IpcError::FrameTooLarge { len, max })
-  } else {
-    Ok(())
+  match len {
+    0 => Err(IpcError::EmptyFrame),
+    n if n > max => Err(IpcError::FrameTooLarge { len: n, max }),
+    _ => Ok(()),
   }
 }
 
@@ -472,6 +465,9 @@ fn exit_status_signal(status: &std::process::ExitStatus) -> Option<SignalKind> {
   {
     use SignalKind::*;
     use std::os::unix::process::ExitStatusExt;
+    const IS_BSD: bool = cfg!(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"));
+    const SIG_BUS: i32 = if IS_BSD { 10 } else { 7 };
+    const SIG_STOP: i32 = if IS_BSD { 17 } else { 19 };
     status.signal().and_then(|n| match n {
       1 => Some(SigHup),
       2 => Some(SigInt),
@@ -481,14 +477,8 @@ fn exit_status_signal(status: &std::process::ExitStatus) -> Option<SignalKind> {
       9 => Some(SigKill),
       11 => Some(SigSegv),
       15 => Some(SigTerm),
-      #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
-      10 => Some(SigBus),
-      #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
-      7 => Some(SigBus),
-      #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
-      17 => Some(SigStop),
-      #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
-      19 => Some(SigStop),
+      SIG_BUS => Some(SigBus),
+      SIG_STOP => Some(SigStop),
       _ => None,
     })
   }
