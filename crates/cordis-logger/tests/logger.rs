@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::os::unix::fs::symlink;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
-#[cfg(all(not(target_arch = "wasm32"), unix))]
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
@@ -1104,4 +1104,79 @@ fn file_exporter_flushes_periodically_under_continuous_writes() {
   let total_sent = sent.load(Ordering::Acquire) as usize;
   let written_lines = std::fs::read_to_string(&path).unwrap().lines().count();
   assert_eq!(written_lines, total_sent);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_console_exporter_drains_and_flushes_on_drop_in_subprocess() {
+  const CHILD_ENV: &str = "CORDIS_TEST_DEDICATED_CONSOLE_SHUTDOWN_CHILD";
+  const COUNT: usize = 24;
+
+  if std::env::var_os(CHILD_ENV).is_some() {
+    let svc = service_clean();
+    let cfg = ExporterConfig::new().with_timestamps(false).with_queue_capacity(64).with_backpressure(BackpressureMode::Block).with_default_level(LoggerLevel::Trace.as_u8());
+    let exp = Arc::new(ConsoleExporter::with_config(cfg));
+    svc.register_exporter(exp.clone());
+    let log = svc.logger("sub");
+    for i in 0..COUNT {
+      log.info(vec![format!("dedicated-out-{i:02}").into()]);
+      if i % 2 == 0 {
+        log.warn(vec![format!("dedicated-err-{i:02}").into()]);
+      } else {
+        log.error(vec![format!("dedicated-err-{i:02}").into()]);
+      }
+    }
+    assert_eq!(exp.dropped_count(), 0);
+    drop(log);
+    drop(exp);
+    drop(svc);
+    std::process::exit(0);
+  }
+
+  let exe = std::env::current_exe().unwrap();
+  let output = Command::new(exe).args(["--exact", "dedicated_console_exporter_drains_and_flushes_on_drop_in_subprocess", "--nocapture", "--test-threads=1"]).env(CHILD_ENV, "1").output().unwrap();
+  assert!(output.status.success(), "subprocess failed: status={:?}, stderr={}", output.status, String::from_utf8_lossy(&output.stderr));
+
+  let stdout = String::from_utf8(output.stdout).unwrap();
+  let stderr = String::from_utf8(output.stderr).unwrap();
+  for i in 0..COUNT {
+    let expected_out = format!("[I] sub dedicated-out-{i:02}\n");
+    assert!(stdout.contains(&expected_out), "missing stdout record {expected_out:?} in:\n{stdout}");
+    let expected_err = if i % 2 == 0 { format!("[W] sub dedicated-err-{i:02}") } else { format!("[E] sub dedicated-err-{i:02}") };
+    assert!(stderr.lines().any(|line| line == expected_err), "missing stderr record {expected_err:?} in:\n{stderr}");
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn unused_dedicated_console_exporter_drops_without_spawning_worker() {
+  const CHILD_ENV: &str = "CORDIS_TEST_UNUSED_DEDICATED_CONSOLE_CHILD";
+
+  if std::env::var_os(CHILD_ENV).is_some() {
+    #[cfg(target_os = "linux")]
+    let has_console_worker = || std::fs::read_dir("/proc/self/task").unwrap().flatten().filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok()).any(|name| name.trim() == "cordis-console");
+
+    #[cfg(target_os = "linux")]
+    assert!(!has_console_worker(), "unexpected pre-existing cordis-console worker thread");
+
+    let cfg = ExporterConfig::new().with_queue_capacity(32).with_backpressure(BackpressureMode::Block);
+    let exp = ConsoleExporter::with_config(cfg);
+    assert_eq!(exp.dropped_count(), 0);
+    assert_eq!(exp.last_error(), None);
+    exp.flush();
+
+    #[cfg(target_os = "linux")]
+    assert!(!has_console_worker(), "unused dedicated ConsoleExporter must not spawn worker thread");
+
+    drop(exp);
+
+    #[cfg(target_os = "linux")]
+    assert!(!has_console_worker(), "dropping unused dedicated ConsoleExporter must not spawn worker thread");
+
+    std::process::exit(0);
+  }
+
+  let exe = std::env::current_exe().unwrap();
+  let output = Command::new(exe).args(["--exact", "unused_dedicated_console_exporter_drops_without_spawning_worker", "--nocapture", "--test-threads=1"]).env(CHILD_ENV, "1").output().unwrap();
+  assert!(output.status.success(), "subprocess failed: status={:?}, stderr={}", output.status, String::from_utf8_lossy(&output.stderr));
 }
