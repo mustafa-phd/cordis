@@ -1,5 +1,5 @@
 use crate::http::{is_protocol_relative, is_same_origin_path, lookup_sorted};
-use memchr::{memchr, memchr2};
+use memchr::{memchr, memchr2, memchr3};
 use std::prelude::v1::*;
 
 pub(crate) fn lower_ascii<'a>(s: &str, buf: &'a mut [u8; 16]) -> Option<&'a [u8]> {
@@ -114,6 +114,23 @@ struct CssTokenMatcher {
   ident: [u8; 17],
 }
 
+impl PartialEq for CssTokenMatcher {
+  #[inline]
+  fn eq(&self, other: &Self) -> bool {
+    self.at == other.at
+      && self.ident_len == other.ident_len
+      && self.wait == other.wait
+      && (self.ident_len == 0 || self.ident_len == u8::MAX || self.ident[..self.ident_len as usize] == other.ident[..other.ident_len as usize])
+  }
+}
+
+impl Eq for CssTokenMatcher {}
+
+#[inline]
+const fn is_css_ident(c: u8) -> bool {
+  c.is_ascii_alphanumeric() || c == b'-'
+}
+
 impl CssTokenMatcher {
   const fn new() -> Self {
     Self { at: false, ident_len: 0, wait: 0, ident: [0; 17] }
@@ -128,7 +145,7 @@ impl CssTokenMatcher {
       (self.at, self.ident_len, self.wait) = (true, 0, 0);
       return false;
     }
-    if c.is_ascii_alphanumeric() || c == b'-' {
+    if is_css_ident(c) {
       self.wait = 0;
       let n = self.ident_len as usize;
       if n == 0 && !matches!(c, b'-' | b'b' | b'c' | b'd' | b'e' | b'i' | b'j' | b'u' | b'v') {
@@ -195,40 +212,105 @@ fn find_css_comment_end(bytes: &[u8]) -> Option<usize> {
   None
 }
 
-const CSS_IDLE_STOP: [u8; 256] = {
-  // 0 = safe punctuation/whitespace (no state change when idle)
-  // 1 = non-dangerous ident char [a-zA-Z0-9] (skip entire ident)
-  // 2 = dangerous ident start / special byte (@, /, \, ", ', -, b, c, d, e, i, j, u, v case-insensitive)
-  let mut t = [0u8; 256];
-  let mut i = 0usize;
-  while i < 256 {
-    let b = i as u8;
-    if b.is_ascii_alphanumeric() {
-      t[i] = 1;
+#[inline]
+fn find_css_special(bytes: &[u8]) -> Option<usize> {
+  let mut pos = 0;
+  while let Some(off) = memchr2(b'/', b'\\', &bytes[pos..]) {
+    let idx = pos + off;
+    if bytes[idx] == b'\\' || bytes.get(idx + 1) == Some(&b'*') {
+      return Some(idx);
     }
-    i += 1;
+    pos = idx + 1;
   }
-  let specials = b"@/\\\"'-bcdeijuvBCDEIJUV";
-  let mut j = 0;
-  while j < specials.len() {
-    t[specials[j] as usize] = 2;
-    j += 1;
-  }
-  t
-};
+  None
+}
 
-const CSS_IDENT_CONT: [u8; 256] = {
-  let mut t = [0u8; 256];
-  let mut i = 0usize;
-  while i < 256 {
-    let b = i as u8;
-    if b.is_ascii_alphanumeric() || b == b'-' {
-      t[i] = 1;
+#[inline]
+fn ends_with_ident_word(span: &[u8], end: usize, word: &[u8]) -> bool {
+  end >= word.len() && span[end - word.len()..end].eq_ignore_ascii_case(word) && (end == word.len() || !is_css_ident(span[end - word.len() - 1]))
+}
+
+#[inline]
+fn is_safe_css_tokens_clean(span: &[u8]) -> bool {
+  let mut pos = 0;
+  while let Some(off) = memchr3(b':', b'(', b'@', &span[pos..]) {
+    let at = pos + off;
+    match span[at] {
+      b':' => {
+        let mut end = at;
+        while end > 0 && span[end - 1].is_ascii_whitespace() {
+          end -= 1;
+        }
+        if end > 0 {
+          let blocked = match span[end - 1] | 0x20 {
+            b'a' => ends_with_ident_word(span, end, b"data"),
+            b'r' => ends_with_ident_word(span, end, b"behavior"),
+            b't' => ends_with_ident_word(span, end, b"vbscript") || ends_with_ident_word(span, end, b"javascript"),
+            _ => false,
+          };
+          if blocked {
+            return false;
+          }
+        }
+      }
+      b'(' => {
+        let mut end = at;
+        while end > 0 && span[end - 1].is_ascii_whitespace() {
+          end -= 1;
+        }
+        if end > 0 {
+          let blocked = match span[end - 1] | 0x20 {
+            b'l' => ends_with_ident_word(span, end, b"url"),
+            b'n' => ends_with_ident_word(span, end, b"expression"),
+            b't' => ends_with_ident_word(span, end, b"image-set") || ends_with_ident_word(span, end, b"-webkit-image-set"),
+            _ => false,
+          };
+          if blocked {
+            return false;
+          }
+        }
+      }
+      _ => {
+        let rest = &span[at + 1..];
+        if (rest.len() >= 6 && rest[..6].eq_ignore_ascii_case(b"import")) || (rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"charset")) {
+          return false;
+        }
+      }
     }
-    i += 1;
+    pos = at + 1;
   }
-  t
-};
+  pos = 0;
+  while let Some(off) = memchr2(b'z', b'Z', &span[pos..]) {
+    let at = pos + off;
+    if at >= 3 && at + 9 <= span.len() && span[at - 3..at + 9].eq_ignore_ascii_case(b"-moz-binding") && (at == 3 || !is_css_ident(span[at - 4])) {
+      return false;
+    }
+    pos = at + 1;
+  }
+  true
+}
+
+#[inline]
+fn scan_css_quotes_clean(span: &[u8], allow_trailing_open: bool) -> Option<usize> {
+  let mut pos = 0;
+  while let Some(off) = memchr2(b'"', b'\'', &span[pos..]) {
+    let open = pos + off;
+    let Some(close_rel) = memchr(span[open], &span[open + 1..]) else {
+      return allow_trailing_open.then_some(open);
+    };
+    let close = open + 1 + close_rel;
+    if memchr3(b'\n', b'\r', b'\x0C', &span[open + 1..close]).is_some() {
+      return None;
+    }
+    pos = close + 1;
+  }
+  Some(span.len())
+}
+
+#[inline]
+fn is_safe_head_style_clean(span: &[u8]) -> bool {
+  scan_css_quotes_clean(span, false).is_some() && is_safe_css_tokens_clean(span)
+}
 
 pub(crate) fn is_safe_head_style(css: &str) -> bool {
   let b = css.as_bytes();
@@ -237,40 +319,32 @@ pub(crate) fn is_safe_head_style(css: &str) -> bool {
   }
   let (mut spaced, mut stripped, mut has_comment, mut quote, mut i) = (CssTokenMatcher::new(), CssTokenMatcher::new(), false, 0u8, 0usize);
   while i < b.len() {
-    if quote == 0 && !has_comment {
-      if spaced.ident_len == u8::MAX {
-        while i < b.len() && CSS_IDENT_CONT[b[i] as usize] != 0 {
-          i += 1;
-        }
-        if i >= b.len() {
-          break;
-        }
-        let next = b[i];
-        if next != b'\\' && next != b'/' {
-          spaced.ident_len = 0;
-        }
-      }
-      if spaced.is_idle() {
-        while i < b.len() {
-          let cls = CSS_IDLE_STOP[b[i] as usize];
-          if cls == 0 {
-            i += 1;
-          } else if cls == 1 {
-            i += 1;
-            while i < b.len() && CSS_IDENT_CONT[b[i] as usize] != 0 {
-              i += 1;
-            }
-            if i < b.len() && (b[i] == b'\\' || b[i] == b'/') {
-              spaced.ident_len = u8::MAX;
+    if quote == 0 && !has_comment && spaced.is_idle() {
+      match find_css_special(&b[i..]) {
+        None => return is_safe_head_style_clean(&b[i..]),
+        Some(rel) if rel >= 64 => {
+          let Some(mut safe_end) = scan_css_quotes_clean(&b[i..i + rel], true) else {
+            return false;
+          };
+          while safe_end > 0 {
+            let c = b[i + safe_end - 1];
+            if matches!(c, b'"' | b'\'') {
+              safe_end = 0;
               break;
             }
-          } else {
-            break;
+            if !is_css_ident(c) && !c.is_ascii_whitespace() && c != b'@' {
+              break;
+            }
+            safe_end -= 1;
+          }
+          if safe_end > 0 {
+            if !is_safe_css_tokens_clean(&b[i..i + safe_end]) {
+              return false;
+            }
+            i += safe_end;
           }
         }
-        if i >= b.len() {
-          break;
-        }
+        Some(_) => {}
       }
     }
     let c = b[i];
@@ -280,6 +354,9 @@ pub(crate) fn is_safe_head_style(css: &str) -> bool {
       }
       if spaced.feed(b' ') {
         return false;
+      }
+      if spaced == stripped {
+        has_comment = false;
       }
       let Some(end) = find_css_comment_end(&b[i + 2..]) else { return false };
       i += end + 4;
@@ -314,7 +391,7 @@ pub(crate) fn is_safe_head_style(css: &str) -> bool {
       if stripped.feed(ch) {
         return false;
       }
-      if spaced.is_idle() && stripped.is_idle() {
+      if spaced == stripped {
         has_comment = false;
       }
     }
