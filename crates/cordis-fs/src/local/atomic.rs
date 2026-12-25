@@ -79,6 +79,7 @@ pub(super) fn open_atomic_temp(path: &Path, root: Option<&Path>, cache: Option<&
     Some(exp) if e.code == FsErrorCode::NotFound => mismatch(url, exp, "no entry"),
     _ => e,
   };
+  let mut pre_existing: Option<Option<Stats>> = None;
   let (parent_handle, leaf, conf_root) = if let Some(rp) = root {
     let rel = clean_rel(rp, path, url)?;
     match ConfinedRoot::open(rp, cache, url, Op::Mut, rel.as_os_str().is_empty()).map_err(&map_miss)? {
@@ -92,10 +93,17 @@ pub(super) fn open_atomic_temp(path: &Path, root: Option<&Path>, cache: Option<&
           let (h, leaf, _, _) = resolve_symlink_parent(CapHandle::Cached(Arc::clone(&vd)), &vd.root, &rel, false, url, Op::Mut).map_err(&map_miss)?;
           (h, leaf)
         } else {
-          let rr = vd.resolve_rel(&rel, false, url, false).map_err(&map_miss)?.0;
+          let (rr, _, leaf_meta, par_dir) = vd.resolve_rel_with_parent(&rel, false, url, false).map_err(&map_miss)?;
           let leaf = rr.file_name().ok_or_else(|| is_dir_err(url))?.to_os_string();
           let pr = rr.parent().unwrap_or_else(|| Path::new(""));
-          let h = if pr.as_os_str().is_empty() { CapHandle::Cached(Arc::clone(&vd)) } else { CapHandle::Owned(vd.dir.open_dir(pr).map_err(|e| map_miss(err_for(true, e, url, Op::Mut)))?) };
+          let h = if let Some(d) = par_dir {
+            CapHandle::Owned(d)
+          } else if pr.as_os_str().is_empty() {
+            CapHandle::Cached(Arc::clone(&vd))
+          } else {
+            CapHandle::Owned(vd.dir.open_dir(pr).map_err(|e| map_miss(err_for(true, e, url, Op::Mut)))?)
+          };
+          pre_existing = Some(leaf_meta.as_ref().map(cap_to_stats));
           (h, leaf)
         };
         (h, leaf, Some(AtomicRoot::Dir(vd)))
@@ -111,7 +119,10 @@ pub(super) fn open_atomic_temp(path: &Path, root: Option<&Path>, cache: Option<&
     (CapHandle::Owned(CapDir::open_ambient_dir(par, ambient_authority()).map_err(|e| map_miss(io_err(e, url, Op::Mut)))?), leaf, None)
   };
   let is_conf = conf_root.is_some();
-  let existing = stat_leaf_opt(&parent_handle, &leaf, is_conf, url)?;
+  let existing = match pre_existing {
+    Some(e) => e,
+    None => stat_leaf_opt(&parent_handle, &leaf, is_conf, url)?,
+  };
   if let Some(ref exp) = opts.if_match {
     match_version(url, existing.as_ref(), exp, "local")?;
   }
@@ -151,7 +162,9 @@ pub(super) fn commit_atomic_temp(mut gf: GuardedFile, tail: &[u8], target: Atomi
     };
     ensure(valid, || denied(url, "confinement root changed"))?;
     #[cfg(unix)]
-    ensure(pdir.dir_metadata().is_ok_and(|m| m.nlink() > 0), || denied(url, "confinement root unlinked"))?;
+    if !matches!(target.guard.parent, CapHandle::Cached(_)) {
+      ensure(pdir.dir_metadata().is_ok_and(|m| m.nlink() > 0), || denied(url, "confinement root unlinked"))?;
+    }
   }
   if let Some(ref exp) = opts.if_match {
     match_version(url, stat_leaf_opt(pdir, &target.leaf, is_conf, url)?.as_ref(), exp, "local")?;

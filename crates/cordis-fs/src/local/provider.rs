@@ -3,8 +3,8 @@ use super::{
   confinement::{ConfinedRoot, RootCache, Target, new_root_cache, resolve_realpath_sync},
   io_util::{Op, assert_file, denied, io_err, ms_to_system_time, not_dir, to_entry, to_entry_owned, to_path, to_version},
   ops::{
-    CHUNK, READ_BATCH_CHUNKS, READDIR_BATCH, batched_stream, copy_sync, ensure_dir_stats, hard_link_sync, mkdir_sync, open_for_write, open_local, read_chunk_std, read_dir_batch, read_link_sync,
-    rename_sync, resolve_and_stat_with_root, spawn_fs, stat_sync, stream_write_chunks, symlink_sync, unlink_if_inode,
+    CHUNK, READ_BATCH_CHUNKS, READDIR_BATCH, batched_stream, copy_sync, ensure_dir_stats, hard_link_sync, mkdir_sync, open_for_write, open_for_write_sized, open_local, read_chunk_std, read_dir_batch,
+    read_link_sync, rename_sync, resolve_and_stat_with_root, spawn_fs, stat_sync, stream_write_chunks, symlink_sync, unlink_if_inode,
   },
   safe_open::SafeOpenOptions,
   watcher::watch_path,
@@ -20,10 +20,12 @@ use futures_util::stream;
 use std::{
   collections::VecDeque,
   io::{Seek, SeekFrom, Write},
-  path::PathBuf,
+  path::{Path, PathBuf},
   sync::Arc,
 };
 use url::Url;
+
+const INLINE_IO_LIMIT: usize = 64 * 1024;
 
 #[derive(Clone)]
 pub struct LocalFs {
@@ -109,6 +111,22 @@ impl FsProvider for LocalFs {
     let fut = self.run(url, ctx, false, |p, t, ctx, r, u| resolve_realpath_sync(&p, t, ctx.primary_root(), Some(&r), &u, true));
     Box::pin(async move { Some(fut.await) })
   }
+  fn read_bytes(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<Vec<u8>>> {
+    let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
+    Box::pin(async move {
+      let (p, t) = to_path(&url)?;
+      assert_file(t, &url)?;
+      let (mut sf, meta) = open_local(&p, ctx.primary_root(), Some(&roots), &url, Op::Read, SafeOpenOptions::read_only(), None)?;
+      let len = usize::try_from(meta.len()).unwrap_or(0);
+      if len == 0 {
+        return Ok(Vec::new());
+      }
+      if len <= INLINE_IO_LIMIT {
+        return read_chunk_std(&mut sf, len, &url);
+      }
+      spawn_fs(move || read_chunk_std(&mut sf, len, &url)).await
+    })
+  }
   fn read(&self, url: Url, opts: ReadOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<ReadResult>> {
     let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
     Box::pin(async move {
@@ -151,6 +169,58 @@ impl FsProvider for LocalFs {
         Ok((batch, (!eof && rem > 0).then_some((sf, rem))))
       });
       Ok(ReadResult { stream: rest, version: ver })
+    })
+  }
+  fn write_bytes(&self, url: Url, data: Vec<u8>, opts: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
+    let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
+    Box::pin(async move {
+      let (p, t) = to_path(&url)?;
+      assert_file(t, &url)?;
+      let run_inline = data.len() <= INLINE_IO_LIMIT && !opts.sync;
+      if opts.atomic {
+        validate_write_opts(&opts, &url)?;
+        if run_inline {
+          let (gf, target) = open_atomic_temp(&p, ctx.primary_root(), Some(&roots), &url, &opts)?;
+          commit_atomic_temp(gf, &data, target, &url, &opts)?;
+          return Ok(WriteResult::default());
+        }
+        spawn_fs(move || {
+          let (gf, target) = open_atomic_temp(&p, ctx.primary_root(), Some(&roots), &url, &opts)?;
+          commit_atomic_temp(gf, &data, target, &url, &opts)
+        })
+        .await?;
+        return Ok(WriteResult::default());
+      }
+      let write_non_atomic = |p: &Path, roots: &RootCache, ctx: &OpContext, url: &Url, opts: &WriteOptions, data: &[u8]| -> FsResult<()> {
+        let mut opened = open_for_write_sized(p, ctx.primary_root(), Some(roots), url, opts, data.len())?;
+        let res = (|| -> std::io::Result<()> {
+          if !data.is_empty() {
+            opened.file.write_all(data)?;
+          }
+          if !opts.append && opened.existing_len > data.len() as u64 {
+            opened.file.set_len(data.len() as u64)?;
+          }
+          if opts.sync {
+            opened.file.sync_all()?;
+          }
+          Ok(())
+        })()
+        .map_err(|e| io_err(e, url, Op::Mut));
+        if let Err(e) = res {
+          drop(opened.file);
+          if let Some(di) = opened.created {
+            unlink_if_inode(p, ctx.primary_root(), Some(roots), di, url);
+          }
+          return Err(e);
+        }
+        Ok(())
+      };
+      if run_inline {
+        write_non_atomic(&p, &roots, &ctx, &url, &opts, &data)?;
+        return Ok(WriteResult::default());
+      }
+      spawn_fs(move || write_non_atomic(&p, &roots, &ctx, &url, &opts, &data)).await?;
+      Ok(WriteResult::default())
     })
   }
   fn write(&self, url: Url, body: ByteStream, opts: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
@@ -251,27 +321,26 @@ impl FsProvider for LocalFs {
     })
   }
   fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
-    self.run(url, ctx, false, move |e, t, ctx, r, u| stat_sync(&e, ctx.primary_root(), Some(&r), follow, t, &u))
+    let res = to_path(&url).and_then(|(p, t)| stat_sync(&to_entry(&p), ctx.primary_root(), Some(&self.roots), follow, t, &url));
+    Box::pin(std::future::ready(res))
   }
   fn readdir(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<DirEntryStream>> {
-    let (r, ctx) = (Arc::clone(&self.roots), ctx.clone());
-    Box::pin(async move {
+    let res = (|| -> FsResult<DirEntryStream> {
       let (p, _) = to_path(&url)?;
-      let (first, cont, url) = spawn_fs(move || {
-        let entry = to_entry(&p);
-        let mut target = Target::open(&entry, ctx.primary_root(), Some(&r), &url, Op::Other, false, false)?;
-        let is_conf = target.confined;
-        let mut iter = target.run_io(true, true, &url, Op::Other, false, Target::read_dir)?;
-        let (batch, done) = read_dir_batch(&mut iter, is_conf, &url, READDIR_BATCH);
-        Ok((batch, (!done).then_some((iter, is_conf)), url))
-      })
-      .await?;
-      let Some(state) = cont else { return Ok(Box::pin(stream::iter(first)) as DirEntryStream) };
-      Ok(batched_stream(state, first, url, |(mut iter, is_conf), u| {
+      let entry = to_entry(&p);
+      let mut target = Target::open(&entry, ctx.primary_root(), Some(&self.roots), &url, Op::Other, false, false)?;
+      let is_conf = target.confined;
+      let mut iter = target.run_io(true, true, &url, Op::Other, false, Target::read_dir)?;
+      let (first, done) = read_dir_batch(&mut iter, is_conf, &url, READDIR_BATCH);
+      if done {
+        return Ok(Box::pin(stream::iter(first)) as DirEntryStream);
+      }
+      Ok(batched_stream((iter, is_conf), first, url, |(mut iter, is_conf), u| {
         let (batch, done) = read_dir_batch(&mut iter, is_conf, u, READDIR_BATCH);
         Ok((batch, (!done).then_some((iter, is_conf))))
       }))
-    })
+    })();
+    Box::pin(std::future::ready(res))
   }
   fn mkdir(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
     self.run(url, ctx, false, move |e, _, ctx, r, u| mkdir_sync(&e, ctx.primary_root(), Some(&r), recursive, &u))

@@ -3,7 +3,12 @@ use super::{
   io_util::{Op, classify_io, io_err},
   ops::stat_sync,
 };
-use crate::{CompiledWatchFilter, EntryType, FsError, FsErrorCode, FsPermissionSet, FsPolicy, FsResult, WatchDisposer, WatchEvent, WatchEventKind, Watcher, error::fserr, is_temporary_file};
+use crate::{
+  CompiledWatchFilter, EntryType, FsError, FsErrorCode, FsPermissionSet, FsPolicy, FsResult, WatchDisposer, WatchEvent, WatchEventKind, Watcher,
+  error::fserr,
+  is_temporary_file,
+  path::{FastHashMap, FastHashSet},
+};
 use cordis_core::lock::lock;
 use notify::{
   Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher,
@@ -11,7 +16,7 @@ use notify::{
 };
 use std::{
   borrow::Cow,
-  collections::{HashMap, HashSet, VecDeque},
+  collections::VecDeque,
   ffi::{OsStr, OsString},
   path::{Path, PathBuf},
   sync::{
@@ -93,8 +98,8 @@ fn stat_path(conf: Option<&ConfinedRoot>, path: &Path, url: &Url) -> (Option<(bo
   (meta, is_dir)
 }
 
-fn seed_known_dirs(root: &Path) -> HashSet<PathBuf> {
-  let (mut dirs, mut stack) = (HashSet::new(), vec![root.to_path_buf()]);
+fn seed_known_dirs(root: &Path) -> FastHashSet<PathBuf> {
+  let (mut dirs, mut stack) = (FastHashSet::default(), vec![root.to_path_buf()]);
   while let Some(dir) = stack.pop() {
     let Ok(rd) = std::fs::read_dir(&dir) else { continue };
     for entry in rd.flatten() {
@@ -126,10 +131,10 @@ struct Worker {
   filter: Option<CompiledWatchFilter>,
   conf: Option<ConfinedRoot>,
   debounce: Duration,
-  pending: HashMap<PathBuf, (WatchEventKind, u64)>,
+  pending: FastHashMap<PathBuf, (WatchEventKind, u64)>,
   debounce_queue: VecDeque<(Instant, PathBuf, u64)>,
   next_gen: u64,
-  known_dirs: HashSet<PathBuf>,
+  known_dirs: FastHashSet<PathBuf>,
   nw: Arc<Mutex<Option<RecommendedWatcher>>>,
   weak: Weak<Watcher>,
   stop: Arc<AtomicBool>,
@@ -176,14 +181,18 @@ impl Worker {
       self.next_gen = self.next_gen.wrapping_add(1);
       let seq = self.next_gen;
       let due = now + self.debounce;
-      self.pending.entry(path.clone()).and_modify(|(pk, pg)| (*pk, *pg) = (merge_event_kind(*pk, kind), seq)).or_insert((kind, seq));
+      if let Some((pk, pg)) = self.pending.get_mut(&path) {
+        (*pk, *pg) = (merge_event_kind(*pk, kind), seq);
+      } else {
+        self.pending.insert(path.clone(), (kind, seq));
+      }
       self.debounce_queue.push_back((due, path, seq));
       if self.debounce_queue.len() > self.pending.len() * 2 + 256 {
         self.compact_debounce_queue();
       }
     }
   }
-  fn handle(&mut self, res: notify::Result<Event>, refresh_state: &mut RefreshState) -> bool {
+  fn handle(&mut self, res: notify::Result<Event>, refresh_state: &mut RefreshState, now: Instant) -> bool {
     let Some(w) = self.alive() else { return false };
     let ev = match res {
       Ok(ev) => ev,
@@ -195,7 +204,7 @@ impl Worker {
     if map_event_kind(&ev.kind).is_none() {
       return true;
     }
-    let (pol, now) = (w.policy().map(Arc::as_ref), Instant::now());
+    let pol = w.policy().map(Arc::as_ref);
     let both_dst = matches!(ev.kind, EventKind::Modify(MK::Name(RM::Both))).then(|| ev.paths.get(1).cloned()).flatten();
     for (idx, p) in ev.paths.into_iter().enumerate() {
       if self.stop.load(Ordering::Acquire) {
@@ -263,6 +272,7 @@ impl Worker {
         Err(RecvTimeoutError::Timeout) => None,
       };
       let mut refresh_state = RefreshState::Pending;
+      let batch_now = Instant::now();
       for _ in 0..256 {
         let Some(res) = first.take().or_else(|| match rx.try_recv() {
           Ok(Msg::Ev(r)) => Some(r),
@@ -271,7 +281,7 @@ impl Worker {
         }) else {
           break;
         };
-        if self.stop.load(Ordering::Acquire) || !self.handle(res, &mut refresh_state) {
+        if self.stop.load(Ordering::Acquire) || !self.handle(res, &mut refresh_state, batch_now) {
           break 'outer;
         }
       }
@@ -312,7 +322,7 @@ pub fn watch_path(watcher: Arc<Watcher>, filename: PathBuf) -> FsResult<WatchDis
   )
   .map_err(map_n)?;
   nw.watch(&root, if is_file { RecursiveMode::NonRecursive } else { RecursiveMode::Recursive }).map_err(map_n)?;
-  let known_dirs = if is_file { HashSet::new() } else { seed_known_dirs(&root) };
+  let known_dirs = if is_file { FastHashSet::default() } else { seed_known_dirs(&root) };
   let nw_slot = Arc::new(Mutex::new(Some(nw)));
   let worker = Worker {
     root,
@@ -321,7 +331,7 @@ pub fn watch_path(watcher: Arc<Watcher>, filename: PathBuf) -> FsResult<WatchDis
     filter,
     conf,
     debounce,
-    pending: HashMap::new(),
+    pending: FastHashMap::default(),
     debounce_queue: VecDeque::new(),
     next_gen: 0,
     known_dirs,
