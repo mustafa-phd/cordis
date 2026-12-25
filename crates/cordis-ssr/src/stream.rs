@@ -1,11 +1,11 @@
 use crate::{
   error::SsrError,
-  escape::{write_attr, write_escaped_attr, write_escaped_text},
+  escape::{escape_text, write_attr, write_escaped_attr, write_escaped_text},
   head::{HeadCollector, HeadKeySet, collect_link_headers_from_nodes},
   html::{Attrs, ClientDirective, Html, raw},
-  response::{ErrorFallback, ErrorMode, NoncePolicy, RenderOptions, ResponseMeta, StreamingMode, TimeoutFuture, require_script_nonce},
+  response::{DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_SUSPENSE_BOUNDARIES, ErrorFallback, ErrorMode, NoncePolicy, RenderOptions, ResponseMeta, StreamingMode, TimeoutFuture, require_script_nonce},
   sanitize::{has_ascii_prefix, is_blocked_fragment_id, is_rawtext_or_rcdata_tag, is_void_tag, lower_ascii, sanitize_url_slice, valid_name, visit_sanitized_srcset_attr},
-  scan::find_raw_tag_close,
+  scan::find_head_close,
   template_scan::TemplateScanState,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -492,25 +492,38 @@ fn assemble_head(pre: Option<String>, close_tag: Option<&'static str>, mut head:
     Some(mut p) => {
       let close_len = close_tag.map_or(0, |t| t.len() + 3);
       let prefix_len = p.len() + head.len() + close_len;
-      if prefix_len <= 512 && post.capacity() >= prefix_len + post.len() + extra {
-        let mut buf = [0u8; 512];
-        let mut n = 0;
-        buf[n..n + p.len()].copy_from_slice(p.as_bytes());
-        n += p.len();
-        buf[n..n + head.len()].copy_from_slice(head.as_bytes());
-        n += head.len();
-        if let Some(tag) = close_tag {
-          buf[n..n + 2].copy_from_slice(b"</");
-          n += 2;
-          buf[n..n + tag.len()].copy_from_slice(tag.as_bytes());
-          n += tag.len();
-          buf[n] = b'>';
-          n += 1;
-        }
-        if let Ok(prefix) = std::str::from_utf8(&buf[..n]) {
-          post.insert_str(0, prefix);
+      if post.capacity() >= prefix_len + post.len() + extra {
+        if head.is_empty() && close_tag.is_none() {
+          post.insert_str(0, &p);
           return post;
         }
+        if prefix_len <= 1024 {
+          let mut buf = [0u8; 1024];
+          let mut n = 0;
+          buf[n..n + p.len()].copy_from_slice(p.as_bytes());
+          n += p.len();
+          buf[n..n + head.len()].copy_from_slice(head.as_bytes());
+          n += head.len();
+          if let Some(tag) = close_tag {
+            buf[n..n + 2].copy_from_slice(b"</");
+            n += 2;
+            buf[n..n + tag.len()].copy_from_slice(tag.as_bytes());
+            n += tag.len();
+            buf[n] = b'>';
+            n += 1;
+          }
+          if let Ok(prefix) = std::str::from_utf8(&buf[..n]) {
+            post.insert_str(0, prefix);
+            return post;
+          }
+        }
+        p.reserve(head.len() + close_len);
+        p.push_str(&head);
+        if let Some(tag) = close_tag {
+          p.extend(["</", tag, ">"]);
+        }
+        post.insert_str(0, &p);
+        return post;
       }
       p.reserve_exact(head.len() + close_len + post.len() + extra);
       p.push_str(&head);
@@ -524,16 +537,26 @@ fn assemble_head(pre: Option<String>, close_tag: Option<&'static str>, mut head:
       post.reserve(extra);
       post
     }
-    None => match find_raw_tag_close(&post, "head").map_or(0, |(p, _)| p) {
-      0 => {
-        head.reserve_exact(post.len() + extra);
-        head.push_str(&post);
-        head
+    None => match find_head_close(&post) {
+      None | Some(0) => {
+        if post.capacity() >= post.len() + head.len() + extra {
+          post.insert_str(0, &head);
+          post
+        } else {
+          head.reserve_exact(post.len() + extra);
+          head.push_str(&post);
+          head
+        }
       }
-      s => {
-        let mut o = String::with_capacity(post.len() + head.len() + extra);
-        o.extend([&post[..s], &head, &post[s..]]);
-        o
+      Some(s) => {
+        if post.capacity() >= post.len() + head.len() + extra {
+          post.insert_str(s, &head);
+          post
+        } else {
+          let mut o = String::with_capacity(post.len() + head.len() + extra);
+          o.extend([&post[..s], &head, &post[s..]]);
+          o
+        }
       }
     },
   }
@@ -1473,20 +1496,39 @@ fn has_async_boundary(root: &Html) -> bool {
   has_async_boundary_rec(root, 32)
 }
 
-fn render_sync_to_string(html: Html, opts: &RenderOptions) -> Result<String, SsrError> {
+fn render_sync_inner(
+  mut html: Html, nonce: Option<&str>, nonce_policy: NoncePolicy, max_output_bytes: Option<usize>, max_suspense_boundaries: Option<usize>, link_target: Option<&ResponseMeta>,
+) -> Result<String, SsrError> {
+  match &mut html {
+    Html::Empty => return Ok(String::new()),
+    Html::Raw(s) => {
+      check_max_bytes(s.len(), max_output_bytes)?;
+      return Ok(std::mem::take(s).into_owned());
+    }
+    Html::Text(s) => {
+      check_max_bytes(s.len(), max_output_bytes)?;
+      let out = match escape_text(s) {
+        Cow::Borrowed(_) => std::mem::take(s).into_owned(),
+        Cow::Owned(esc) => esc,
+      };
+      check_max_bytes(out.len(), max_output_bytes)?;
+      return Ok(out);
+    }
+    _ => {}
+  }
   let (mut out, mut hs, mut has_island) = (String::with_capacity(initial_capacity(&html)), HeadState::default(), false);
-  let mut budget = WalkBudget::new(0, opts.max_output_bytes, opts.max_suspense_boundaries);
+  let mut budget = WalkBudget::new(0, max_output_bytes, max_suspense_boundaries);
   walk_v([html], &mut out, Some(&mut hs), None, None, &mut has_island, &mut budget);
   if let Some(e) = budget.err.take() {
     return Err(e);
   }
-  let mut em = HeadKeySet::default();
-  let mut head_keys = HeadKeySet::default();
-  let hoisted_nodes = hs.hoisted.drain_keys(&mut em, &mut head_keys);
-  if opts.emit_link_headers && !hoisted_nodes.is_empty() {
+  let hoisted_nodes = hs.hoisted.0;
+  if let Some(response) = link_target
+    && !hoisted_nodes.is_empty()
+  {
     let mut seen = HashSet::new();
     collect_link_headers_from_nodes(&hoisted_nodes, &mut seen, |hdr| {
-      opts.response.append_header("link", hdr);
+      response.append_header("link", hdr);
     });
   }
   let mut head_html = String::new();
@@ -1497,20 +1539,23 @@ fn render_sync_to_string(html: Html, opts: &RenderOptions) -> Result<String, Ssr
       return Err(e);
     }
   }
-  let island_extra = if has_island { ISLAND_RUNTIME_BODY.len() + 26 + opts.nonce.as_deref().map_or(0, str::len) } else { 0 };
+  let island_extra = if has_island { ISLAND_RUNTIME_BODY.len() + 26 + nonce.map_or(0, str::len) } else { 0 };
   let mut res = assemble_head(hs.pre, None, head_html, out, island_extra);
-  maybe_append_island_runtime(&mut res, has_island, opts.nonce.as_deref(), opts.nonce_policy)?;
-  check_max_bytes(res.len(), opts.max_output_bytes)?;
+  maybe_append_island_runtime(&mut res, has_island, nonce, nonce_policy)?;
+  check_max_bytes(res.len(), max_output_bytes)?;
   Ok(res)
 }
 
 pub async fn render_to_string(html: Html) -> String {
+  if !has_async_boundary(&html) {
+    return render_sync_inner(html, None, NoncePolicy::Disabled, Some(DEFAULT_MAX_OUTPUT_BYTES), Some(DEFAULT_MAX_SUSPENSE_BOUNDARIES), None).unwrap_or_default();
+  }
   render_to_string_with_options(html, &RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled)).await.unwrap_or_default()
 }
 
 pub async fn render_to_string_with_options(html: Html, opts: &RenderOptions) -> Result<String, SsrError> {
   if !has_async_boundary(&html) {
-    return render_sync_to_string(html, opts);
+    return render_sync_inner(html, opts.nonce.as_deref(), opts.nonce_policy, opts.max_output_bytes, opts.max_suspense_boundaries, opts.emit_link_headers.then_some(&opts.response));
   }
   StreamEngine::new(html, opts, StreamingMode::InOrder, 0, make_to(opts)).render_buffered().await
 }

@@ -1,4 +1,4 @@
-use crate::sanitize::{has_ascii_prefix, is_boundary_byte, is_tag_match, lower_ascii};
+use crate::sanitize::{has_ascii_prefix, is_boundary_byte, is_rawtext_or_rcdata_tag, is_tag_match, lower_ascii};
 use memchr::{memchr, memchr2};
 use std::{borrow::Cow, prelude::v1::*};
 
@@ -377,6 +377,53 @@ pub fn find_raw_tag_close(src: &str, tag: &str) -> Option<(usize, usize)> {
           i = pos + 1;
         }
       }
+    }
+  }
+  None
+}
+
+/// Finds the first real `</head>` closing tag in HTML data context, skipping HTML comments,
+/// markup declarations, quoted attribute values, and rawtext/RCDATA elements (`<script>`, `<style>`,
+/// `<textarea>`, `<title>`, `<xmp>`, `<iframe>`, `<noembed>`, `<noframes>`, `<noscript>`, `<plaintext>`).
+pub(crate) fn find_head_close(src: &str) -> Option<usize> {
+  let b = src.as_bytes();
+  let mut i = 0usize;
+  while let Some(rel) = memchr(b'<', &b[i..]) {
+    let pos = i + rel;
+    match b.get(pos + 1).copied() {
+      Some(b'/') => match scan_close_tag_inner(&src[pos..], "head", false) {
+        CloseTagScan::Matched(_) => return Some(pos),
+        CloseTagScan::NoGt => return None,
+        CloseTagScan::NoMatch => {
+          if b.get(pos + 2).is_some_and(u8::is_ascii_alphabetic) {
+            let (_, rest, _) = scan_tag_open_with(&src[pos + 2..], None).ok()?;
+            i = src.len() - rest.len();
+          } else {
+            let gt = memchr(b'>', &b[pos + 2..])?;
+            i = pos + 2 + gt + 1;
+          }
+        }
+      },
+      Some(b'!' | b'?') => {
+        let len = scan_markup_decl(&src[pos..])?;
+        i = pos + len;
+      }
+      Some(c) if c.is_ascii_alphabetic() => {
+        let name_len = html_tag_name_len(&src[pos + 1..]);
+        let tag = &src[pos + 1..pos + 1 + name_len];
+        let (_, rest, _) = scan_tag_open_with(&src[pos + 1..], None).ok()?;
+        let after_open = src.len() - rest.len();
+        if is_rawtext_or_rcdata_tag(tag) {
+          if tag.eq_ignore_ascii_case("plaintext") {
+            return None;
+          }
+          let (_, close_end) = find_raw_tag_close(&src[after_open..], tag)?;
+          i = after_open + close_end;
+        } else {
+          i = after_open;
+        }
+      }
+      _ => i = pos + 1,
     }
   }
   None
