@@ -425,14 +425,24 @@ impl IntegrityLedger {
     if lo >= hi || hi > self.total_count() {
       return None;
     }
+    if self.frontier.len() == self.total_count()
+      && let Some(h) = self.frontier.subtree_hash(lo, hi)
+    {
+      return Some(h);
+    }
     if hi <= self.evicted_count {
       return self.evicted_frontier.subtree_hash(lo, hi);
     }
     if lo >= self.evicted_count {
+      let start = usize::try_from(lo - self.evicted_count).ok()?;
+      let end = usize::try_from(hi - self.evicted_count).ok()?;
+      let (s1, s2) = self.entries.as_slices();
+      let first = &s1[start.min(s1.len())..end.min(s1.len())];
+      let second = &s2[start.saturating_sub(s1.len())..end.saturating_sub(s1.len())];
       let mut stack = [Blake3Hash::ZERO; 64];
       let mut depth = 0usize;
-      for (offset, seq) in (lo..hi).enumerate() {
-        let mut cur = merkle_leaf_hash(&self.get(seq)?.entry_hash);
+      for (offset, e) in first.iter().chain(second.iter()).enumerate() {
+        let mut cur = merkle_leaf_hash(&e.entry_hash);
         let mut s = offset as u64;
         while (s & 1) == 1 {
           depth -= 1;
