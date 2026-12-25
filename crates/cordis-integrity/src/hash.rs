@@ -99,7 +99,7 @@ impl Blake3Hasher {
   }
   #[inline]
   pub fn update_postcard<T: serde::Serialize + ?Sized>(&mut self, value: &T) -> Result<(), postcard::Error> {
-    postcard::serialize_with_flavor(value, BufferedBlake3Flavor::new(self))
+    postcard::serialize_with_flavor(value, Blake3HashFlavor::new(self))
   }
   #[inline]
   pub fn finalize(&self) -> Blake3Hash {
@@ -107,44 +107,17 @@ impl Blake3Hasher {
   }
 }
 
-/// Streaming `postcard` serialization flavor that feeds canonical bytes directly into a [`Blake3Hasher`].
+/// Streaming `postcard` serialization flavor that buffers and feeds canonical bytes directly into a [`Blake3Hasher`].
 #[derive(Debug)]
-pub struct Blake3HashFlavor<'a>(pub &'a mut Blake3Hasher);
-
-impl<'a> Blake3HashFlavor<'a> {
-  #[inline]
-  pub fn new(hasher: &'a mut Blake3Hasher) -> Self {
-    Self(hasher)
-  }
-}
-
-impl postcard::ser_flavors::Flavor for Blake3HashFlavor<'_> {
-  type Output = ();
-  #[inline]
-  fn try_push(&mut self, data: u8) -> postcard::Result<()> {
-    self.0.update(&[data]);
-    Ok(())
-  }
-  #[inline]
-  fn try_extend(&mut self, data: &[u8]) -> postcard::Result<()> {
-    self.0.update(data);
-    Ok(())
-  }
-  #[inline]
-  fn finalize(self) -> postcard::Result<Self::Output> {
-    Ok(())
-  }
-}
-
-struct BufferedBlake3Flavor<'a> {
+pub struct Blake3HashFlavor<'a> {
   hasher: &'a mut Blake3Hasher,
   buf: [u8; 64],
   len: usize,
 }
 
-impl<'a> BufferedBlake3Flavor<'a> {
+impl<'a> Blake3HashFlavor<'a> {
   #[inline]
-  fn new(hasher: &'a mut Blake3Hasher) -> Self {
+  pub fn new(hasher: &'a mut Blake3Hasher) -> Self {
     Self { hasher, buf: [0u8; 64], len: 0 }
   }
   #[inline]
@@ -156,7 +129,7 @@ impl<'a> BufferedBlake3Flavor<'a> {
   }
 }
 
-impl postcard::ser_flavors::Flavor for BufferedBlake3Flavor<'_> {
+impl postcard::ser_flavors::Flavor for Blake3HashFlavor<'_> {
   type Output = ();
   #[inline]
   fn try_push(&mut self, data: u8) -> postcard::Result<()> {
