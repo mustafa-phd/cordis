@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use cordis_spec::schema::{Field, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, SchemaType, StringFormat};
+use cordis_spec::schema::{Field, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, SchemaType, StringFormat, TupleRest};
 use cordis_spec::value::ConfigValue;
 
 const DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
@@ -1073,7 +1073,7 @@ fn json_schema_import_fails_closed_on_unsupported_sibling_and_mismatched_constra
     (cfg_val!({ "type" => "string", "contentMediaType" => "application/json" }), "$.contentMediaType", "contentMediaType"),
     (cfg_val!({ "type" => "string", "contentSchema" => { "type" => "object" } }), "$.contentSchema", "contentSchema"),
     // Array
-    (cfg_val!({ "type" => "array", "items" => { "type" => "string" }, "prefixItems" => [{ "type" => "string" }] }), "$.prefixItems", "prefixItems"),
+    (cfg_val!({ "type" => "string", "prefixItems" => [{ "type" => "string" }] }), "$.prefixItems", "prefixItems"),
     (cfg_val!({ "type" => "array", "items" => { "type" => "string" }, "contains" => { "type" => "string" } }), "$.contains", "contains"),
     (cfg_val!({ "type" => "array", "items" => { "type" => "string" }, "minContains" => 1 }), "$.minContains", "minContains"),
     (cfg_val!({ "type" => "array", "items" => { "type" => "string" }, "maxContains" => 2 }), "$.maxContains", "maxContains"),
@@ -1764,4 +1764,242 @@ fn json_schema_import_ref_cache_and_required_fields_over_8_entries() {
     "required" => ConfigValue::Array(bad_req),
   });
   assert_import_err(&bad_doc, "$.required[9]", "required field \"ghost\" is not defined in \"properties\"");
+}
+
+#[test]
+fn one_of_and_union_default_resolution_parity_all_of_and_unique_items() {
+  // 1. OneOf ambiguity detection with AllOf default chaining:
+  //    Branch 1 accepts any lenient object with `a`.
+  //    Branch 2 is AllOf([sets default `x = 10`, requires `x >= 5`]), which ONLY matches after defaults materialize!
+  let branch_direct = SchemaType::object().required_field("a", SchemaType::string()).lenient().build();
+  let branch_all_of_def = SchemaType::all_of([
+    SchemaType::object().required_field("a", SchemaType::string()).field_with_default("x", SchemaType::integer(), cfg_val!(10)).lenient().build(),
+    SchemaType::object().required_field("x", SchemaType::integer_range(Some(5), None)).lenient().build(),
+  ]);
+  let one_of_ambig = SchemaType::OneOf { variants: vec![branch_direct.clone(), branch_all_of_def.clone()] };
+  let input_a = cfg_val!({ "a" => "hello" });
+  // Without defaults (validate), branch 2 fails missing `x`, so validate accepts branch 1.
+  assert!(one_of_ambig.validate(&input_a).is_ok());
+  // With defaults (resolve), BOTH branches match -> must report ambiguity!
+  let err = one_of_ambig.resolve(&input_a).expect_err("expected OneOf ambiguity after AllOf default chaining");
+  assert!(err.message.contains("more than one"), "unexpected error: {err}");
+  assert_compiled_parity(&one_of_ambig, &[input_a.clone(), cfg_val!({ "a" => "hello", "x" => 1 })]);
+  // Reversed branch order must also report ambiguity.
+  let one_of_ambig_rev = SchemaType::OneOf { variants: vec![branch_all_of_def, branch_direct] };
+  assert_err_contains(one_of_ambig_rev.resolve(&input_a), "more than one");
+  assert_compiled_parity(&one_of_ambig_rev, &[input_a]);
+
+  // 2. OneOf acceptance when secondary branch fails `unique_items` ONLY after object defaults materialize.
+  let item_obj = SchemaType::object().required_field("a", SchemaType::integer()).field_with_default("b", SchemaType::integer(), cfg_val!(2)).build();
+  let branch_plain_arr = SchemaType::array(item_obj.clone()).build();
+  let branch_unique_arr = SchemaType::array(item_obj).unique_items(true).build();
+  let one_of_unique = SchemaType::OneOf { variants: vec![branch_plain_arr, branch_unique_arr] };
+
+  // Elements are distinct before defaults, duplicate after `b = 2` materializes -> only branch 1 matches!
+  let dup_after_def = cfg_val!([{ "a" => 1 }, { "a" => 1, "b" => 2 }]);
+  let resolved = one_of_unique.resolve(&dup_after_def).expect("secondary branch must fail unique_items after defaults");
+  assert_eq!(resolved, cfg_val!([{ "a" => 1, "b" => 2 }, { "a" => 1, "b" => 2 }]));
+  // Distinct even after defaults -> both branches match -> ambiguity!
+  let distinct_after_def = cfg_val!([{ "a" => 1 }, { "a" => 2 }]);
+  assert_err_contains(one_of_unique.resolve(&distinct_after_def), "more than one");
+  assert_compiled_parity(&one_of_unique, &[dup_after_def, distinct_after_def]);
+
+  // 3. Union and OneOf error diagnostics preserve post-default failure paths & messages.
+  //    Branch 1: AllOf where `x` defaults to 3, then second branch requires `x >= 10` -> fails at `$.x` ("below the minimum").
+  //    Branch 2: AllOf where `y` defaults to "short", then second branch requires `min_len: 10` -> fails at `$.y` ("shorter than 10 chars").
+  let fail_all_of_1 = SchemaType::all_of([
+    SchemaType::object().field_with_default("x", SchemaType::integer(), cfg_val!(3)).lenient().build(),
+    SchemaType::object().required_field("x", SchemaType::integer_range(Some(10), None)).lenient().build(),
+  ]);
+  let fail_all_of_2 = SchemaType::all_of([
+    SchemaType::object().field_with_default("y", SchemaType::string(), cfg_val!("short")).lenient().build(),
+    SchemaType::object().required_field("y", SchemaType::String { min_len: Some(10), max_len: None, one_of: None, format: None }).lenient().build(),
+  ]);
+  for schema in [SchemaType::Union { variants: vec![fail_all_of_1.clone(), fail_all_of_2.clone()] }, SchemaType::OneOf { variants: vec![fail_all_of_1, fail_all_of_2] }] {
+    let err = schema.resolve(&cfg_val!({})).expect_err("expected post-default union failure");
+    assert_eq!(err.path, "$");
+    assert!(err.message.contains("$.x: 3 is below the minimum 10"), "missing post-default AllOf path/msg in: {err}");
+    assert!(err.message.contains("$.y: string shorter than 10 chars"), "missing second post-default AllOf path/msg in: {err}");
+    assert_compiled_parity(&schema, &[cfg_val!({})]);
+  }
+
+  //    Array unique_items post-default failure diagnostics in Union and OneOf.
+  let dup_branch = SchemaType::array(SchemaType::object().required_field("a", SchemaType::integer()).field_with_default("b", SchemaType::integer(), cfg_val!(2)).build()).unique_items(true).build();
+  let str_arr_branch = SchemaType::array(SchemaType::string()).build();
+  let dup_input = cfg_val!([{ "a" => 1 }, { "a" => 1, "b" => 2 }]);
+  for schema in [SchemaType::Union { variants: vec![dup_branch.clone(), str_arr_branch.clone()] }, SchemaType::OneOf { variants: vec![dup_branch, str_arr_branch] }] {
+    let err = schema.resolve(&dup_input).expect_err("expected post-default unique_items union failure");
+    assert!(err.message.contains("$[1]: duplicate array item"), "missing post-default duplicate path/msg in: {err}");
+    assert_compiled_parity(&schema, std::slice::from_ref(&dup_input));
+  }
+}
+
+#[test]
+fn tuple_closed_open_rest_defaults_unique_union_and_postcard_roundtrip() {
+  // 1. Closed tuple via builder (`items: false`): (string, integer >= 0, boolean)
+  let closed = SchemaType::tuple([SchemaType::string(), SchemaType::integer_range(Some(0), None), SchemaType::boolean()]).min_items(2).build();
+  assert_eq!(closed.name(), "array");
+  check_cases(
+    &closed,
+    &[cfg_val!(["ok", 42]), cfg_val!(["ok", 0, true])],
+    &[
+      (cfg_val!(["only-one"]), "fewer than 2 items"),
+      (cfg_val!(["ok", 1, true, "extra"]), "more than 3 items"),
+      (cfg_val!([123, 1]), "expected string, got number"),
+      (cfg_val!(["ok", -5]), "below the minimum"),
+      (cfg_val!(["ok", 1, "nope"]), "expected boolean, got string"),
+      (cfg_val!("not-an-array"), "expected array, got string"),
+    ],
+  );
+  let err_pos = closed.validate(&cfg_val!(["ok", -5])).unwrap_err();
+  assert_eq!(err_pos.path, "$[1]");
+  assert_compiled_parity(&closed, &[cfg_val!(["ok", 42]), cfg_val!(["ok", 0, true]), cfg_val!(["only-one"]), cfg_val!(["ok", 1, true, "extra"]), cfg_val!(["ok", -5]), cfg_val!("not-an-array")]);
+
+  // 2. Open tuple: validates prefix positions, allows arbitrary trailing items up to max_items.
+  let open = SchemaType::tuple([SchemaType::string(), SchemaType::integer()]).open().max_items(4).build();
+  check_cases(
+    &open,
+    &[cfg_val!([]), cfg_val!(["a"]), cfg_val!(["a", 1]), cfg_val!(["a", 1, true, { "k" => "v" }])],
+    &[(cfg_val!(["a", "bad"]), "expected number, got string"), (cfg_val!(["a", 1, 2, 3, 4]), "more than 4 items")],
+  );
+  assert_compiled_parity(&open, &[cfg_val!([]), cfg_val!(["a", 1, true, null]), cfg_val!(["a", "bad"]), cfg_val!(["a", 1, 2, 3, 4])]);
+
+  // 3. Rest-typed tuple (`items: { ... }`): validates prefix positionally and tail against rest schema.
+  let rest_typed = SchemaType::tuple([SchemaType::string(), SchemaType::boolean()]).rest(SchemaType::integer_range(Some(10), None)).build();
+  check_cases(
+    &rest_typed,
+    &[cfg_val!(["head", true]), cfg_val!(["head", false, 10, 20, 30])],
+    &[(cfg_val!(["head", true, 5]), "below the minimum"), (cfg_val!(["head", true, 10, "bad"]), "expected number, got string")],
+  );
+  let err_tail = rest_typed.validate(&cfg_val!(["head", true, 10, "bad"])).unwrap_err();
+  assert_eq!(err_tail.path, "$[3]");
+  assert_compiled_parity(&rest_typed, &[cfg_val!(["head", true]), cfg_val!(["head", false, 10, 20]), cfg_val!(["head", true, 5]), cfg_val!(["head", true, 10, "bad"])]);
+
+  // 4. Nested defaults in prefix AND rest items, plus open tuple preserving trailing items when prefix defaults materialize.
+  let def_obj = SchemaType::object().required_field("a", SchemaType::integer()).field_with_default("b", SchemaType::integer(), cfg_val!(2)).build();
+  let open_with_defs = SchemaType::tuple([def_obj.clone(), SchemaType::string()]).open().build();
+  let open_in = cfg_val!([{ "a" => 1 }, "tag", { "extra" => true }, 99]);
+  assert_eq!(open_with_defs.resolve(&open_in).unwrap(), cfg_val!([{ "a" => 1, "b" => 2 }, "tag", { "extra" => true }, 99]));
+  assert_compiled_parity(&open_with_defs, &[open_in, cfg_val!([{ "a" => 1, "b" => 9 }, "tag", "tail"])]);
+
+  let rest_with_defs = SchemaType::tuple([def_obj.clone()]).rest(def_obj.clone()).unique_items(true).build();
+  let tup_ok = cfg_val!([{ "a" => 1 }, { "a" => 2 }]);
+  assert_eq!(rest_with_defs.resolve(&tup_ok).unwrap(), cfg_val!([{ "a" => 1, "b" => 2 }, { "a" => 2, "b" => 2 }]));
+  // Distinct before defaults, duplicate after defaults materialize across prefix and rest!
+  let tup_dup = cfg_val!([{ "a" => 1 }, { "a" => 1, "b" => 2 }]);
+  assert!(rest_with_defs.validate(&tup_dup).is_ok());
+  let err_dup = rest_with_defs.resolve(&tup_dup).expect_err("expected post-default tuple duplicate");
+  assert_eq!(err_dup.path, "$[1]");
+  assert!(err_dup.message.contains("duplicate array item"), "got: {err_dup}");
+  assert_compiled_parity(&rest_with_defs, &[tup_ok, tup_dup]);
+
+  // 5. Tuple in Union & OneOf (kind-mask bit 16 + overlapping array/tuple variants).
+  let union_s = SchemaType::Union { variants: vec![SchemaType::string(), closed.clone()] };
+  let one_of_s = SchemaType::OneOf {
+    variants: vec![SchemaType::tuple([SchemaType::string(), SchemaType::integer()]).closed().build(), SchemaType::tuple([SchemaType::boolean(), SchemaType::integer()]).closed().build()],
+  };
+  assert_compiled_parity(&union_s, &[cfg_val!("hi"), cfg_val!(["ok", 1]), cfg_val!(["ok", -1]), cfg_val!(42)]);
+  assert_compiled_parity(&one_of_s, &[cfg_val!(["a", 1]), cfg_val!([true, 2]), cfg_val!([1, 2]), cfg_val!("bad")]);
+
+  // 6. Postcard binary round-trip for all TupleRest variants and unchanged SchemaType::Array compatibility.
+  for s in [&closed, &open, &rest_typed, &rest_with_defs] {
+    let bytes = postcard::to_allocvec(s).expect("postcard encode tuple");
+    let decoded: SchemaType = postcard::from_bytes(&bytes).expect("postcard decode tuple");
+    assert_eq!(&decoded, s);
+  }
+  let arr_s = SchemaType::array(SchemaType::integer()).min_items(1).max_items(5).unique_items(true).build();
+  let arr_bytes = postcard::to_allocvec(&arr_s).expect("postcard encode array");
+  // SchemaType::Array discriminant must remain 3 (0=Boolean, 1=Number, 2=String, 3=Array).
+  assert_eq!(arr_bytes[0], 3);
+  assert_eq!(postcard::from_bytes::<SchemaType>(&arr_bytes).unwrap(), arr_s);
+}
+
+#[test]
+fn json_schema_draft_2020_12_prefix_items_roundtrip_and_rejection() {
+  // 1. schemars-style closed tuple: prefixItems + items: false + minItems/maxItems
+  let closed_doc = cfg_val!({
+    "$schema" => DRAFT_2020_12,
+    "type" => "array",
+    "prefixItems" => [
+      { "type" => "string", "minLength" => 1 },
+      { "type" => "integer", "minimum" => 0 }
+    ],
+    "items" => false,
+    "minItems" => 2,
+    "maxItems" => 2
+  });
+  let closed_s = SchemaType::from_json_schema(&closed_doc).unwrap();
+  assert!(matches!(&closed_s, SchemaType::Tuple { prefix_items, rest: TupleRest::Closed, min_items: Some(2), max_items: Some(2), unique_items: false } if prefix_items.len() == 2));
+  let exported_closed = closed_s.to_json_schema(None, None);
+  assert_eq!(exported_closed.get("type"), Some(&cfg_val!("array")));
+  assert_eq!(exported_closed.get("items"), Some(&cfg_val!(false)));
+  assert_eq!(SchemaType::from_json_schema(&exported_closed).unwrap(), closed_s);
+
+  // 2. Open tuple: omitted items AND items: true both import as TupleRest::Open, export omits items.
+  let open_omitted_doc = cfg_val!({ "type" => "array", "prefixItems" => [{ "type" => "string" }, { "type" => "boolean" }] });
+  let open_true_doc = cfg_val!({ "type" => "array", "prefixItems" => [{ "type" => "string" }, { "type" => "boolean" }], "items" => true });
+  let open_s = SchemaType::from_json_schema(&open_omitted_doc).unwrap();
+  assert_eq!(SchemaType::from_json_schema(&open_true_doc).unwrap(), open_s);
+  assert!(matches!(&open_s, SchemaType::Tuple { rest: TupleRest::Open, .. }));
+  let exported_open = open_s.to_json_schema(None, None);
+  assert_eq!(exported_open.get("items"), None);
+  assert_eq!(SchemaType::from_json_schema(&exported_open).unwrap(), open_s);
+
+  // 3. Rest-typed tuple: prefixItems + items schema + uniqueItems.
+  let rest_doc = cfg_val!({
+    "type" => "array",
+    "prefixItems" => [{ "type" => "string" }],
+    "items" => { "type" => "number", "minimum" => 0.0 },
+    "uniqueItems" => true
+  });
+  let rest_s = SchemaType::from_json_schema(&rest_doc).unwrap();
+  assert!(matches!(&rest_s, SchemaType::Tuple { rest: TupleRest::Schema(_), unique_items: true, .. }));
+  assert_eq!(SchemaType::from_json_schema(&rest_s.to_json_schema(None, None)).unwrap(), rest_s);
+
+  // 4. Typeless prefixItems and multi-type ["array", "string"] with prefixItems.
+  let typeless_s = SchemaType::from_json_schema(&cfg_val!({ "prefixItems" => [{ "type" => "integer" }], "items" => false })).unwrap();
+  assert!(matches!(typeless_s, SchemaType::Tuple { rest: TupleRest::Closed, .. }));
+  let multi_s = SchemaType::from_json_schema(&cfg_val!({
+    "type" => ["array", "string"],
+    "prefixItems" => [{ "type" => "integer" }],
+    "items" => false,
+    "minLength" => 2
+  }))
+  .unwrap();
+  assert_compiled_parity(&multi_s, &[cfg_val!([1]), cfg_val!([1, 2]), cfg_val!("ok"), cfg_val!("x"), cfg_val!(true)]);
+
+  // 5. Invalid prefixItems / items rejection with accurate paths.
+  for (doc, path, needle) in [
+    (cfg_val!({ "type" => "array", "prefixItems" => [] }), "$.prefixItems", "must not be empty"),
+    (cfg_val!({ "type" => "array", "prefixItems" => { "type" => "string" } }), "$.prefixItems", "must be an array"),
+    (cfg_val!({ "type" => "array", "prefixItems" => [{ "type" => "string" }, 42] }), "$.prefixItems[1]", "expected schema object"),
+    (cfg_val!({ "type" => "array", "prefixItems" => [{ "type" => "string" }], "items" => 42 }), "$.items", "must be a boolean or schema object"),
+    (cfg_val!({ "type" => "array", "items" => false }), "$.items", "expected schema object"),
+    (cfg_val!({ "type" => "array", "items" => [{ "type" => "string" }] }), "$.items", "expected schema object"),
+    (cfg_val!({ "type" => "array", "prefixItems" => [{ "type" => "string" }], "minItems" => 3, "maxItems" => 1 }), "$", "exceeds maxItems"),
+  ] {
+    assert_import_err(&doc, path, needle);
+  }
+
+  // 6. Depth limit and node limit enforcement on prefixItems import & tuple validation.
+  let mut deep_doc = cfg_val!({ "type" => "boolean" });
+  for _ in 0..MAX_SCHEMA_DEPTH {
+    deep_doc = cfg_val!({ "type" => "array", "prefixItems" => [deep_doc], "items" => false });
+  }
+  let depth_err = SchemaType::from_json_schema(&deep_doc).expect_err("expected depth limit error");
+  assert!(depth_err.message.contains("nesting depth exceeded"), "got: {depth_err}");
+
+  let too_many = ConfigValue::Array(vec![cfg_val!({ "type" => "boolean" }); MAX_SCHEMA_NODES]);
+  let node_err = SchemaType::from_json_schema(&cfg_val!({ "type" => "array", "prefixItems" => too_many })).expect_err("expected node limit error");
+  assert!(node_err.message.contains("node limit exceeded"), "got: {node_err}");
+
+  let mut deep_tuple = SchemaType::boolean();
+  let mut deep_val = cfg_val!(true);
+  for _ in 0..MAX_SCHEMA_DEPTH {
+    deep_tuple = SchemaType::tuple([deep_tuple]).build();
+    deep_val = cfg_val!([deep_val]);
+  }
+  let runtime_depth_err = deep_tuple.validate(&deep_val).expect_err("expected runtime tuple depth error");
+  assert!(runtime_depth_err.message.contains("nesting depth exceeded"), "got: {runtime_depth_err}");
+  assert_compiled_parity(&deep_tuple, &[deep_val]);
 }

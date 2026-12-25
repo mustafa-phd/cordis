@@ -73,6 +73,13 @@ impl StringFormat {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum TupleRest {
+  Closed,
+  Open,
+  Schema(#[serde(with = "guarded_schema_box")] Box<SchemaType>),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SchemaType {
   Boolean,
   Number {
@@ -132,6 +139,17 @@ pub enum SchemaType {
   AllOf {
     #[serde(with = "guarded_schema_seq")]
     variants: Vec<SchemaType>,
+  },
+  Tuple {
+    #[serde(with = "guarded_schema_seq")]
+    prefix_items: Vec<SchemaType>,
+    rest: TupleRest,
+    #[serde(default)]
+    min_items: Option<usize>,
+    #[serde(default)]
+    max_items: Option<usize>,
+    #[serde(default)]
+    unique_items: bool,
   },
 }
 
@@ -200,6 +218,44 @@ impl ArrayBuilder {
 }
 
 #[derive(Debug, Clone)]
+pub struct TupleBuilder {
+  prefix_items: Vec<SchemaType>,
+  rest: TupleRest,
+  min_items: Option<usize>,
+  max_items: Option<usize>,
+  unique_items: bool,
+}
+impl TupleBuilder {
+  pub fn closed(mut self) -> Self {
+    self.rest = TupleRest::Closed;
+    self
+  }
+  pub fn open(mut self) -> Self {
+    self.rest = TupleRest::Open;
+    self
+  }
+  pub fn rest(mut self, schema: SchemaType) -> Self {
+    self.rest = TupleRest::Schema(Box::new(schema));
+    self
+  }
+  pub fn min_items(mut self, min: usize) -> Self {
+    self.min_items = Some(min);
+    self
+  }
+  pub fn max_items(mut self, max: usize) -> Self {
+    self.max_items = Some(max);
+    self
+  }
+  pub fn unique_items(mut self, unique: bool) -> Self {
+    self.unique_items = unique;
+    self
+  }
+  pub fn build(self) -> SchemaType {
+    SchemaType::Tuple { prefix_items: self.prefix_items, rest: self.rest, min_items: self.min_items, max_items: self.max_items, unique_items: self.unique_items }
+  }
+}
+
+#[derive(Debug, Clone)]
 pub struct ObjectBuilder {
   fields: BTreeMap<String, Field>,
   strict: bool,
@@ -264,6 +320,9 @@ impl SchemaType {
     array(items: SchemaType) -> ArrayBuilder => ArrayBuilder { items, max_items: None, min_items: None, unique_items: false };
     map(values: SchemaType) -> Self => Self::Map { values: Box::new(values) };
     object() -> ObjectBuilder => ObjectBuilder { fields: BTreeMap::new(), strict: true, last: None };
+  }
+  pub fn tuple(prefix_items: impl Into<Vec<SchemaType>>) -> TupleBuilder {
+    TupleBuilder { prefix_items: prefix_items.into(), rest: TupleRest::Closed, min_items: None, max_items: None, unique_items: false }
   }
   pub fn one_of(values: impl IntoIterator<Item = impl Into<String>>) -> Self {
     Self::String { min_len: None, max_len: None, one_of: Some(values.into_iter().map(Into::into).collect()), format: None }
@@ -353,7 +412,7 @@ impl SchemaType {
       Self::Boolean => "boolean",
       Self::Number { .. } | Self::Integer { .. } => "number",
       Self::String { .. } => "string",
-      Self::Array { .. } => "array",
+      Self::Array { .. } | Self::Tuple { .. } => "array",
       Self::Object { .. } => "object",
       Self::Union { .. } => "union",
       Self::OneOf { .. } => "oneOf",
@@ -374,6 +433,9 @@ impl SchemaType {
       Self::Boolean | Self::Union { .. } | Self::OneOf { .. } | Self::AllOf { .. } | Self::Optional { .. } => 1,
       Self::Map { .. } => 2,
       Self::Array { max_items, min_items, unique_items, .. } => 2 + usize::from(min_items.is_some()) + usize::from(max_items.is_some()) + usize::from(*unique_items),
+      Self::Tuple { rest, min_items, max_items, unique_items, .. } => {
+        2 + usize::from(!matches!(rest, TupleRest::Open)) + usize::from(min_items.is_some()) + usize::from(max_items.is_some()) + usize::from(*unique_items)
+      }
       Self::Number { min, max, exclusive_min, exclusive_max, .. } => {
         1 + usize::from(min.is_some()) + usize::from(max.is_some()) + usize::from(exclusive_min.is_some()) + usize::from(exclusive_max.is_some())
       }
@@ -424,6 +486,17 @@ impl SchemaType {
       }
       Self::Array { items, max_items, min_items, unique_items } => {
         out.push(("items".into(), node(items)));
+        push_opt(out, "minItems", min_items.map(int_len));
+        push_opt(out, "maxItems", max_items.map(int_len));
+        push_opt(out, "uniqueItems", (*unique_items).then_some(V::Bool(true)));
+      }
+      Self::Tuple { prefix_items, rest, min_items, max_items, unique_items } => {
+        out.push(("prefixItems".into(), V::Array(prefix_items.iter().map(node).collect())));
+        match rest {
+          TupleRest::Closed => out.push(("items".into(), V::Bool(false))),
+          TupleRest::Open => {}
+          TupleRest::Schema(s) => out.push(("items".into(), node(s))),
+        }
         push_opt(out, "minItems", min_items.map(int_len));
         push_opt(out, "maxItems", max_items.map(int_len));
         push_opt(out, "uniqueItems", (*unique_items).then_some(V::Bool(true)));
@@ -483,9 +556,10 @@ const ID_UNIQUE_ITEMS: usize = 17;
 const ID_PROPERTIES: usize = 18;
 const ID_REQUIRED: usize = 19;
 const ID_ADDL_PROPS: usize = 20;
-const ID_DESCRIPTION: usize = 21;
-const ID_DEFAULT: usize = 22;
-const KW_SLOTS: usize = 23;
+const ID_PREFIX_ITEMS: usize = 21;
+const ID_DESCRIPTION: usize = 22;
+const ID_DEFAULT: usize = 23;
+const KW_SLOTS: usize = 24;
 
 const KW_REF: u32 = 1 << ID_REF;
 const KW_ANY_OF: u32 = 1 << ID_ANY_OF;
@@ -508,6 +582,7 @@ const KW_UNIQUE_ITEMS: u32 = 1 << ID_UNIQUE_ITEMS;
 const KW_PROPERTIES: u32 = 1 << ID_PROPERTIES;
 const KW_REQUIRED: u32 = 1 << ID_REQUIRED;
 const KW_ADDL_PROPS: u32 = 1 << ID_ADDL_PROPS;
+const KW_PREFIX_ITEMS: u32 = 1 << ID_PREFIX_ITEMS;
 
 enum KwKind {
   Valid(usize),
@@ -533,6 +608,7 @@ fn classify_keyword(k: &str) -> KwKind {
     "maxLength" => KwKind::Valid(ID_MAX_LEN),
     "format" => KwKind::Valid(ID_FORMAT),
     "items" => KwKind::Valid(ID_ITEMS),
+    "prefixItems" => KwKind::Valid(ID_PREFIX_ITEMS),
     "minItems" => KwKind::Valid(ID_MIN_ITEMS),
     "maxItems" => KwKind::Valid(ID_MAX_ITEMS),
     "uniqueItems" => KwKind::Valid(ID_UNIQUE_ITEMS),
@@ -556,7 +632,7 @@ fn allowed_keywords_for_type(ty: &str, seen: u32, vals: &[Option<&ConfigValue>; 
     "boolean" => Some(KW_TYPE),
     "number" | "integer" => Some(KW_TYPE | KW_MINIMUM | KW_MAXIMUM | KW_EXCL_MIN | KW_EXCL_MAX),
     "string" => Some(KW_TYPE | KW_MIN_LEN | KW_MAX_LEN | KW_FORMAT | KW_CONST | KW_ENUM),
-    "array" => Some(KW_TYPE | KW_ITEMS | KW_MIN_ITEMS | KW_MAX_ITEMS | KW_UNIQUE_ITEMS),
+    "array" => Some(KW_TYPE | KW_ITEMS | KW_PREFIX_ITEMS | KW_MIN_ITEMS | KW_MAX_ITEMS | KW_UNIQUE_ITEMS),
     "object" if is_map_object(seen, vals) => Some(KW_TYPE | KW_ADDL_PROPS),
     "object" => Some(KW_TYPE | KW_PROPERTIES | KW_REQUIRED | KW_ADDL_PROPS),
     _ => None,
@@ -704,8 +780,8 @@ impl<'a> ImportCtx<'a> {
       self.parse_string(&vals)?
     } else if (seen & (KW_PROPERTIES | KW_ADDL_PROPS)) != 0 {
       self.parse_object(obj, seen, &vals, depth)?
-    } else if (seen & KW_ITEMS) != 0 {
-      self.reject_disallowed_keywords(obj, seen, KW_ITEMS | KW_MIN_ITEMS | KW_MAX_ITEMS | KW_UNIQUE_ITEMS, "array schema")?;
+    } else if (seen & (KW_ITEMS | KW_PREFIX_ITEMS)) != 0 {
+      self.reject_disallowed_keywords(obj, seen, KW_ITEMS | KW_PREFIX_ITEMS | KW_MIN_ITEMS | KW_MAX_ITEMS | KW_UNIQUE_ITEMS, "array schema")?;
       self.parse_array(&vals, depth)?
     } else {
       return Err(self.err("schema object must specify \"type\", \"$ref\", \"anyOf\", \"oneOf\", \"allOf\", \"const\", or \"enum\""));
@@ -999,10 +1075,6 @@ impl<'a> ImportCtx<'a> {
     Ok(SchemaType::String { min_len, max_len, one_of, format })
   }
   fn parse_array(&mut self, vals: &[Option<&'a ConfigValue>; KW_SLOTS], depth: usize) -> Result<SchemaType, SchemaError> {
-    let Some(items_val) = vals[ID_ITEMS] else {
-      return Err(self.err("array schema requires \"items\""));
-    };
-    let items = self.with_seg(ImportSeg::Field("items"), |c| c.parse_value(items_val, depth + 1))?;
     let min_items = vals[ID_MIN_ITEMS].map(|v| self.parse_usize_bound("minItems", v)).transpose()?;
     let max_items = vals[ID_MAX_ITEMS].map(|v| self.parse_usize_bound("maxItems", v)).transpose()?;
     if let (Some(lo), Some(hi)) = (min_items, max_items)
@@ -1015,6 +1087,32 @@ impl<'a> ImportCtx<'a> {
       Some(ConfigValue::Bool(b)) => *b,
       Some(other) => return Err(self.err_at(ImportSeg::Field("uniqueItems"), format!("\"uniqueItems\" must be a boolean, got {}", other.kind()))),
     };
+    if let Some(prefix_val) = vals[ID_PREFIX_ITEMS] {
+      let Some(arr) = prefix_val.as_array() else {
+        return Err(self.err_at(ImportSeg::Field("prefixItems"), format!("\"prefixItems\" must be an array, got {}", prefix_val.kind())));
+      };
+      if arr.is_empty() {
+        return Err(self.err_at(ImportSeg::Field("prefixItems"), "\"prefixItems\" must not be empty"));
+      }
+      let prefix_items = self.with_seg(ImportSeg::Field("prefixItems"), |c| {
+        let mut out = Vec::with_capacity(arr.len());
+        for (i, item) in arr.iter().enumerate() {
+          out.push(c.with_seg(ImportSeg::Index(i), |c| c.parse_value(item, depth + 1))?);
+        }
+        Ok(out)
+      })?;
+      let rest = match vals[ID_ITEMS] {
+        None | Some(ConfigValue::Bool(true)) => TupleRest::Open,
+        Some(ConfigValue::Bool(false)) => TupleRest::Closed,
+        Some(v @ ConfigValue::Object(_)) => TupleRest::Schema(Box::new(self.with_seg(ImportSeg::Field("items"), |c| c.parse_value(v, depth + 1))?)),
+        Some(other) => return Err(self.err_at(ImportSeg::Field("items"), format!("\"items\" must be a boolean or schema object, got {}", other.kind()))),
+      };
+      return Ok(SchemaType::Tuple { prefix_items, rest, min_items, max_items, unique_items });
+    }
+    let Some(items_val) = vals[ID_ITEMS] else {
+      return Err(self.err("array schema requires \"items\""));
+    };
+    let items = self.with_seg(ImportSeg::Field("items"), |c| c.parse_value(items_val, depth + 1))?;
     Ok(SchemaType::Array { items: Box::new(items), max_items, min_items, unique_items })
   }
   fn parse_object(&mut self, obj: &'a ConfigObject, seen: u32, vals: &[Option<&'a ConfigValue>; KW_SLOTS], depth: usize) -> Result<SchemaType, SchemaError> {

@@ -205,6 +205,31 @@ fn run_perf_benchmarks() {
     black_box(arr_obj_compiled.validate(black_box(&arr_obj_val))).unwrap();
   });
 
+  // 11b: CompiledSchema::validate heterogeneous tuple
+  let tuple_schema = SchemaType::tuple([
+    SchemaType::String { min_len: Some(1), max_len: Some(64), one_of: None, format: None },
+    SchemaType::integer_range(Some(0), Some(100_000)),
+    SchemaType::boolean(),
+    SchemaType::number_range(Some(0.0), Some(1.0)),
+  ])
+  .rest(SchemaType::integer_range(Some(0), Some(10_000)))
+  .max_items(32)
+  .build();
+  let tuple_compiled = tuple_schema.compile();
+  let tuple_val = ConfigValue::Array(vec![
+    ConfigValue::String("event_alpha".into()),
+    ConfigValue::Int(42),
+    ConfigValue::Bool(true),
+    ConfigValue::Float(0.75),
+    ConfigValue::Int(10),
+    ConfigValue::Int(20),
+    ConfigValue::Int(30),
+    ConfigValue::Int(40),
+  ]);
+  bench("compiled_validate_tuple_hetero", 200_000, || {
+    black_box(tuple_compiled.validate(black_box(&tuple_val))).unwrap();
+  });
+
   // 12: CompiledSchema::validate 64-variant tagged union
   let tagged_variants: Vec<SchemaType> =
     (0..64).map(|i| SchemaType::object().required_field("kind", SchemaType::one_of([format!("v{i:02}")])).required_field("val", SchemaType::integer_range(Some(0), Some(1000))).build()).collect();
