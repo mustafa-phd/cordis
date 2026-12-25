@@ -1,6 +1,19 @@
 #![forbid(unsafe_code)]
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
+
+#[cfg(not(target_arch = "wasm32"))]
+use cordis_core::{Context, EffectOutput, ErrorEvent, Service as _};
 use cordis_timer::{CronError, CronSchedule, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGMENTS, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
+#[cfg(not(target_arch = "wasm32"))]
+use cordis_timer::{TimerHandle, TimerKind, TimerService};
+#[cfg(not(target_arch = "wasm32"))]
+use tokio::sync::{mpsc, oneshot};
 
 fn utc(year: i64, month: u8, day: u8, hour: u8, min: u8, sec: u8) -> i64 {
   let y = year - i64::from(month <= 2);
@@ -49,42 +62,28 @@ fn cron_parsing_presets_names_wildcards_and_next_runs() {
 
 #[test]
 fn cron_extended_specifiers_vixie_or_leap_years_and_pre_1970() {
-  // L, L-N, LW, nW nearest-weekday boundaries (Sat 1st -> Mon 3rd; Sun 31st -> Fri 29th).
+  // L, L-N, LW, nW nearest-weekday boundaries, dL, d#n, Vixie OR, leap-year jump, pre-1970, DOW 7.
   let last_day = CronSchedule::parse("0 0 L * *").unwrap();
   assert_eq!(upcoming(&last_day, utc(2024, 1, 30, 0, 0, 0), 3), vec![utc(2024, 1, 31, 0, 0, 0), utc(2024, 2, 29, 0, 0, 0), utc(2024, 3, 31, 0, 0, 0)]);
 
-  let l_minus = CronSchedule::parse("0 0 L-2 * *").unwrap();
-  assert_eq!(l_minus.next_utc_secs_after(utc(2025, 2, 1, 0, 0, 0)), Some(utc(2025, 2, 26, 0, 0, 0)));
+  for (expr, after, expected) in [
+    ("0 0 L-2 * *", utc(2025, 2, 1, 0, 0, 0), utc(2025, 2, 26, 0, 0, 0)),
+    ("0 0 LW * *", utc(2026, 1, 1, 0, 0, 0), utc(2026, 1, 30, 0, 0, 0)),  // Jan 31 2026 is Sat -> Fri 30
+    ("0 0 1W * *", utc(2025, 1, 31, 0, 0, 0), utc(2025, 2, 3, 0, 0, 0)),  // Feb 1 2025 is Sat -> Mon 3
+    ("0 0 31W * *", utc(2025, 8, 1, 0, 0, 0), utc(2025, 8, 29, 0, 0, 0)), // Aug 31 2025 is Sun -> Fri 29
+    ("0 0 * * 5L", utc(2026, 1, 1, 0, 0, 0), utc(2026, 1, 30, 0, 0, 0)),  // last Friday
+    ("0 0 * * 1#3", utc(2026, 1, 1, 0, 0, 0), utc(2026, 1, 19, 0, 0, 0)), // 3rd Monday
+    ("0 0 31 2 MON", utc(2026, 2, 1, 0, 0, 0), utc(2026, 2, 2, 0, 0, 0)), // Vixie OR
+    ("0 0 29 2 *", utc(2096, 2, 29, 0, 0, 0), utc(2104, 2, 29, 0, 0, 0)), // 8-year leap jump skipping 2100
+    ("0 0 29 2 *", utc(1968, 1, 1, 0, 0, 0), utc(1968, 2, 29, 0, 0, 0)),  // pre-1970 negative epoch
+    ("0 0 * * 7/2", utc(2026, 1, 3, 0, 0, 0), utc(2026, 1, 4, 0, 0, 0)),  // DOW 7 with step
+  ] {
+    assert_eq!(CronSchedule::parse(expr).unwrap().next_utc_secs_after(after), Some(expected), "failed for {expr}");
+  }
 
-  let lw = CronSchedule::parse("0 0 LW * *").unwrap();
-  assert_eq!(lw.next_utc_secs_after(utc(2026, 1, 1, 0, 0, 0)), Some(utc(2026, 1, 30, 0, 0, 0))); // Jan 31 2026 is Sat -> Fri 30
-
-  let nw1 = CronSchedule::parse("0 0 1W * *").unwrap();
-  assert_eq!(nw1.next_utc_secs_after(utc(2025, 1, 31, 0, 0, 0)), Some(utc(2025, 2, 3, 0, 0, 0))); // Feb 1 2025 is Sat -> Mon 3
-
-  let nw31 = CronSchedule::parse("0 0 31W * *").unwrap();
-  assert_eq!(nw31.next_utc_secs_after(utc(2025, 8, 1, 0, 0, 0)), Some(utc(2025, 8, 29, 0, 0, 0))); // Aug 31 2025 is Sun -> Fri 29
-
-  // dL (last Friday) and d#n (3rd Monday).
-  let last_fri = CronSchedule::parse("0 0 * * 5L").unwrap();
-  assert_eq!(last_fri.next_utc_secs_after(utc(2026, 1, 1, 0, 0, 0)), Some(utc(2026, 1, 30, 0, 0, 0)));
-  let third_mon = CronSchedule::parse("0 0 * * 1#3").unwrap();
-  assert_eq!(third_mon.next_utc_secs_after(utc(2026, 1, 1, 0, 0, 0)), Some(utc(2026, 1, 19, 0, 0, 0)));
-
-  // Vixie OR semantics: impossible DOM (Feb 31) allowed when DOW is explicit, rejected when DOW is wildcard.
+  // Impossible DOM (Feb 31) rejected when DOW is wildcard; timestamp overflow returns None.
   assert!(CronSchedule::parse("0 0 31 2 *").is_err());
-  let vixie = CronSchedule::parse("0 0 31 2 MON").unwrap();
-  assert_eq!(vixie.next_utc_secs_after(utc(2026, 2, 1, 0, 0, 0)), Some(utc(2026, 2, 2, 0, 0, 0)));
-
-  // Leap-year 8-year jump (2096 -> 2104, skipping non-leap 2100) and pre-1970 negative epoch.
-  let feb29 = CronSchedule::parse("0 0 29 2 *").unwrap();
-  assert_eq!(feb29.next_utc_secs_after(utc(2096, 2, 29, 0, 0, 0)), Some(utc(2104, 2, 29, 0, 0, 0)));
-  assert_eq!(feb29.next_utc_secs_after(utc(1968, 1, 1, 0, 0, 0)), Some(utc(1968, 2, 29, 0, 0, 0)));
-
-  // DOW 7 (Sunday) with step and timestamp overflow.
-  let dow7 = CronSchedule::parse("0 0 * * 7/2").unwrap();
-  assert_eq!(dow7.next_utc_secs_after(utc(2026, 1, 3, 0, 0, 0)), Some(utc(2026, 1, 4, 0, 0, 0)));
-  assert_eq!(feb29.next_utc_secs_after(i64::MAX), None);
+  assert_eq!(CronSchedule::parse("0 0 29 2 *").unwrap().next_utc_secs_after(i64::MAX), None);
 }
 
 #[test]
@@ -202,1465 +201,1476 @@ fn cron_wrap_around_ranges_dow7_and_postcard_roundtrip() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-mod runtime_tests {
-  use super::*;
-  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-  use std::sync::{Arc, Mutex};
-  use std::time::Duration;
+async fn recv_tick<T>(rx: &mut mpsc::UnboundedReceiver<T>, what: &str) -> T {
+  tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap_or_else(|_| panic!("timed out waiting for {what}")).unwrap_or_else(|| panic!("{what} channel closed"))
+}
 
-  use cordis_core::{Context, EffectOutput, ErrorEvent, Service as _};
-  use cordis_timer::{TimerHandle, TimerKind, TimerService};
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn after_fires_once_handles_zero_delay_cancel_and_disposal() {
+  assert_eq!(TimerService::NAME, "std:timer");
+  let root = Context::new();
+  let timer = TimerService;
 
-  use tokio::sync::{mpsc, oneshot};
+  // 1. Normal firing + completed handle stays uncancelled after fiber disposal.
+  let (tx, mut rx) = mpsc::unbounded_channel();
+  let tx1 = tx.clone();
+  let fired = Arc::new(AtomicUsize::new(0));
+  let f1 = Arc::clone(&fired);
+  let h_done = timer.after_in(&root, Duration::from_millis(50), async move {
+    f1.fetch_add(1, Ordering::SeqCst);
+    let _ = tx1.send(());
+  });
+  assert!(h_done.is_active());
+  tokio::time::advance(Duration::from_millis(49)).await;
+  assert!(rx.try_recv().is_err());
+  assert_eq!(fired.load(Ordering::SeqCst), 0);
+  tokio::time::advance(Duration::from_millis(1)).await;
+  recv_tick(&mut rx, "after_in 50ms tick").await;
+  assert!(rx.try_recv().is_err());
+  assert_eq!(fired.load(Ordering::SeqCst), 1);
+  assert!(!h_done.is_active() && !h_done.is_cancelled());
 
-  async fn recv_tick<T>(rx: &mut mpsc::UnboundedReceiver<T>, what: &str) -> T {
-    tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap_or_else(|_| panic!("timed out waiting for {what}")).unwrap_or_else(|| panic!("{what} channel closed"))
+  // 2. Zero duration fires promptly.
+  let tx2 = tx.clone();
+  let f2 = Arc::clone(&fired);
+  let h_zero = timer.after_in(&root, Duration::ZERO, async move {
+    f2.fetch_add(1, Ordering::SeqCst);
+    let _ = tx2.send(());
+  });
+  recv_tick(&mut rx, "after_in zero-delay tick").await;
+  assert!(rx.try_recv().is_err());
+  assert_eq!(fired.load(Ordering::SeqCst), 2);
+  assert!(!h_zero.is_active() && !h_zero.is_cancelled());
+
+  // 3. Explicit cancel/dispose drops abort subscription and prevents firing.
+  let cancelled_fired = Arc::new(AtomicUsize::new(0));
+  let cf = Arc::clone(&cancelled_fired);
+  let h_cancel = timer.after_in(&root, Duration::from_millis(100), async move {
+    cf.fetch_add(1, Ordering::SeqCst);
+    let _ = tx.send(());
+  });
+  h_cancel.dispose();
+  assert!(h_cancel.is_cancelled() && !h_cancel.is_active());
+  tokio::time::advance(Duration::from_millis(200)).await;
+  assert!(rx.try_recv().is_err());
+  assert_eq!(cancelled_fired.load(Ordering::SeqCst), 0);
+
+  // 4. Sleeping timer becomes cancelled on fiber disposal while completed timer stays uncancelled.
+  let h_sleep = timer.after_in(&root, Duration::from_secs(10), async {});
+  assert!(h_sleep.is_active());
+  root.fiber().dispose().await.unwrap();
+  assert!(h_sleep.is_cancelled() && !h_sleep.is_active());
+  assert!(!h_done.is_cancelled());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn every_repeats_non_overlapping_clamps_zero_and_cancels() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  // Non-overlapping delay: callback takes 30ms on a 20ms period -> next tick is 20ms AFTER completion.
+  let (tick_tx, mut tick_rx) = mpsc::unbounded_channel();
+  let (done_tx, mut done_rx) = mpsc::unbounded_channel();
+  let ticks = Arc::new(AtomicUsize::new(0));
+  let t = Arc::clone(&ticks);
+  let h = timer.every_in(&root, Duration::from_millis(20), move || {
+    let (t, tick_tx, done_tx) = (Arc::clone(&t), tick_tx.clone(), done_tx.clone());
+    async move {
+      t.fetch_add(1, Ordering::SeqCst);
+      let _ = tick_tx.send(());
+      tokio::time::sleep(Duration::from_millis(30)).await;
+      let _ = done_tx.send(());
+    }
+  });
+  tokio::time::advance(Duration::from_millis(20)).await;
+  recv_tick(&mut tick_rx, "every_in first tick").await;
+  assert_eq!(ticks.load(Ordering::SeqCst), 1);
+  tokio::time::advance(Duration::from_millis(30)).await; // callback finishes at t=50ms, schedules next at t=70ms
+  recv_tick(&mut done_rx, "every_in first callback completion").await;
+  assert_eq!(ticks.load(Ordering::SeqCst), 1);
+  tokio::time::advance(Duration::from_millis(19)).await;
+  assert!(tick_rx.try_recv().is_err());
+  assert_eq!(ticks.load(Ordering::SeqCst), 1);
+  tokio::time::advance(Duration::from_millis(1)).await;
+  recv_tick(&mut tick_rx, "every_in second tick").await;
+  assert!(tick_rx.try_recv().is_err());
+  assert_eq!(ticks.load(Ordering::SeqCst), 2);
+  h.cancel();
+  assert!(h.is_cancelled() && !h.is_active());
+
+  // Zero duration clamps to 1ms deterministically under paused clock.
+  let (ztick_tx, mut ztick_rx) = mpsc::unbounded_channel();
+  let zticks = Arc::new(AtomicUsize::new(0));
+  let zt = Arc::clone(&zticks);
+  let hz = timer.every_in(&root, Duration::ZERO, move || {
+    let (zt, ztick_tx) = (Arc::clone(&zt), ztick_tx.clone());
+    async move {
+      zt.fetch_add(1, Ordering::SeqCst);
+      let _ = ztick_tx.send(());
+    }
+  });
+  for expected in 1..=5usize {
+    tokio::time::advance(Duration::from_millis(1)).await;
+    recv_tick(&mut ztick_rx, "every_in 1ms clamped tick").await;
+    assert!(ztick_rx.try_recv().is_err());
+    assert_eq!(zticks.load(Ordering::SeqCst), expected);
   }
+  hz.cancel();
+  root.fiber().dispose().await.unwrap();
+}
 
-  #[tokio::test(start_paused = true)]
-  async fn after_fires_once_handles_zero_delay_cancel_and_disposal() {
-    assert_eq!(TimerService::NAME, "std:timer");
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn cron_in_smoke_and_extreme_duration_max() {
+  let root = Context::new();
+  let timer = TimerService;
+  let h_cron = timer.cron_in(&root, CronSchedule::parse("0 0 0 1 1 *").unwrap(), || async {});
+  assert!(h_cron.is_active());
+  let hmax = timer.after_in(&root, Duration::MAX, async {});
+  tokio::time::advance(Duration::from_secs(1)).await;
+  assert!(hmax.is_active());
+  hmax.cancel();
+  root.fiber().dispose().await.unwrap();
+  assert!(h_cron.is_cancelled());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn panic_isolation_and_error_event_reporting() {
+  let root = Context::new();
+  let timer = TimerService;
+  let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+  let (err_tx, mut err_rx) = mpsc::unbounded_channel();
+  let ec = Arc::clone(&errors);
+  let _sub = root.on::<ErrorEvent, _>(
+    move |rep| {
+      let msg = rep.error.to_string();
+      ec.lock().unwrap().push(msg.clone());
+      let _ = err_tx.send(msg);
+      Ok(())
+    },
+    cordis_core::EventOptions::default(),
+  );
+
+  // 1. after_in panic reports to ErrorEvent without affecting concurrent timer.
+  let (ok_tx, mut ok_rx) = mpsc::unbounded_channel();
+  let ok_ran = Arc::new(AtomicBool::new(false));
+  let okc = Arc::clone(&ok_ran);
+  let hp = timer.after_in(&root, Duration::from_millis(10), async { panic!("after boom") });
+  let _hok = timer.after_in(&root, Duration::from_millis(10), async move {
+    okc.store(true, Ordering::SeqCst);
+    let _ = ok_tx.send(());
+  });
+  tokio::time::advance(Duration::from_millis(10)).await;
+  recv_tick(&mut err_rx, "after_in panic report").await;
+  recv_tick(&mut ok_rx, "concurrent after_in tick").await;
+  assert!(ok_ran.load(Ordering::SeqCst));
+  assert!(hp.is_cancelled() && !hp.is_active());
+
+  // 2. every_in survives sync and async panics and continues firing.
+  let (succ_tx, mut succ_rx) = mpsc::unbounded_channel();
+  let calls = Arc::new(AtomicUsize::new(0));
+  let successes = Arc::new(AtomicUsize::new(0));
+  let (cc, sc) = (Arc::clone(&calls), Arc::clone(&successes));
+  let he = timer.every_in(&root, Duration::from_millis(10), move || {
+    let n = cc.fetch_add(1, Ordering::SeqCst);
+    if n == 0 {
+      panic!("every sync boom");
+    }
+    let (sc, succ_tx) = (Arc::clone(&sc), succ_tx.clone());
+    async move {
+      if n == 1 {
+        panic!("every async boom");
+      }
+      sc.fetch_add(1, Ordering::SeqCst);
+      let _ = succ_tx.send(());
+    }
+  });
+  for i in 0..4usize {
+    tokio::time::advance(Duration::from_millis(10)).await;
+    if i < 2 {
+      recv_tick(&mut err_rx, "every_in panic report").await;
+    } else {
+      recv_tick(&mut succ_rx, "every_in success tick").await;
+    }
+  }
+  assert_eq!(calls.load(Ordering::SeqCst), 4);
+  assert_eq!(successes.load(Ordering::SeqCst), 2);
+  he.cancel();
+
+  let errs = errors.lock().unwrap().clone();
+  assert_eq!(errs.len(), 3, "expected 3 panic reports, got {errs:?}");
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn scoped_panic_delivers_to_matching_listener_only() {
+  let root = Context::new();
+  let timer = TimerService;
+  let scope_a = root.with_child_scope();
+  let scope_b = root.with_child_scope();
+
+  let errors_a = Arc::new(Mutex::new(Vec::<String>::new()));
+  let errors_b = Arc::new(Mutex::new(Vec::<String>::new()));
+  let (err_a_tx, mut err_a_rx) = mpsc::unbounded_channel();
+  let ea = Arc::clone(&errors_a);
+  let eb = Arc::clone(&errors_b);
+  let _sub_a = scope_a
+    .on_error(move |rep| {
+      ea.lock().unwrap().push(rep.error.to_string());
+      let _ = err_a_tx.send(());
+      Ok(())
+    })
+    .unwrap();
+  let _sub_b = scope_b
+    .on_error(move |rep| {
+      eb.lock().unwrap().push(rep.error.to_string());
+      Ok(())
+    })
+    .unwrap();
+
+  let hp = timer.after_in(&scope_a, Duration::from_millis(10), async {
+    panic!("scoped-a-boom");
+  });
+  tokio::time::advance(Duration::from_millis(10)).await;
+  recv_tick(&mut err_a_rx, "scope_a panic delivery").await;
+
+  assert!(hp.is_cancelled() && !hp.is_active());
+  let got_a = errors_a.lock().unwrap().clone();
+  let got_b = errors_b.lock().unwrap().clone();
+  assert_eq!(got_a.len(), 1, "expected matching scope listener to receive panic, got {got_a:?}");
+  assert!(got_a[0].contains("timer after panicked: scoped-a-boom"), "unexpected error message: {}", got_a[0]);
+  assert!(got_b.is_empty(), "unrelated sibling scope listener must not receive panic, got {got_b:?}");
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn isolated_scope_panic_falls_back_to_stderr_when_only_sibling_listens() {
+  const PROBE_ENV: &str = "CORDIS_TIMER_STDERR_FALLBACK_PROBE";
+  const PANIC_MSG: &str = "isolated-sibling-stderr-probe";
+
+  if std::env::var_os(PROBE_ENV).is_some() {
     let root = Context::new();
     let timer = TimerService;
+    let sibling_scope = root.with_child_scope();
+    let timer_scope = root.with_child_scope();
 
-    // 1. Normal firing + completed handle stays uncancelled after fiber disposal.
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let tx1 = tx.clone();
-    let fired = Arc::new(AtomicUsize::new(0));
-    let f1 = Arc::clone(&fired);
-    let h_done = timer.after_in(&root, Duration::from_millis(50), async move {
-      f1.fetch_add(1, Ordering::SeqCst);
-      let _ = tx1.send(());
+    let sibling_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let se = Arc::clone(&sibling_errors);
+    let _sub = sibling_scope
+      .on_error(move |rep| {
+        se.lock().unwrap().push(rep.error.to_string());
+        Ok(())
+      })
+      .unwrap();
+
+    // Root-wide listener count is non-zero because of the sibling scope,
+    // even though timer_scope itself has zero matching listeners.
+    assert!(timer_scope.has_hooks_of::<ErrorEvent>());
+
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let hp = timer.after_in(&timer_scope, Duration::from_millis(10), async move {
+      let _drop_on_unwind = done_tx;
+      panic!("{PANIC_MSG}");
     });
-    assert!(h_done.is_active());
-    tokio::time::advance(Duration::from_millis(49)).await;
-    assert!(rx.try_recv().is_err());
-    assert_eq!(fired.load(Ordering::SeqCst), 0);
-    tokio::time::advance(Duration::from_millis(1)).await;
-    recv_tick(&mut rx, "after_in 50ms tick").await;
-    assert!(rx.try_recv().is_err());
-    assert_eq!(fired.load(Ordering::SeqCst), 1);
-    assert!(!h_done.is_active() && !h_done.is_cancelled());
+    tokio::time::advance(Duration::from_millis(10)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), done_rx).await.expect("panicking timer must unwind");
 
-    // 2. Zero duration fires promptly.
-    let tx2 = tx.clone();
-    let f2 = Arc::clone(&fired);
-    let h_zero = timer.after_in(&root, Duration::ZERO, async move {
-      f2.fetch_add(1, Ordering::SeqCst);
-      let _ = tx2.send(());
+    assert!(hp.is_cancelled() && !hp.is_active());
+    assert!(sibling_errors.lock().unwrap().is_empty(), "sibling scope listener must not receive timer_scope panic");
+    root.fiber().dispose().await.unwrap();
+    return;
+  }
+
+  let exe = std::env::current_exe().expect("current test binary path");
+  let output = std::process::Command::new(exe)
+    .args(["--exact", "isolated_scope_panic_falls_back_to_stderr_when_only_sibling_listens", "--nocapture"])
+    .env(PROBE_ENV, "1")
+    .output()
+    .expect("spawn stderr fallback probe subprocess");
+
+  assert!(
+    output.status.success(),
+    "stderr fallback probe subprocess failed: status={:?}\nstdout={}\nstderr={}",
+    output.status,
+    String::from_utf8_lossy(&output.stdout),
+    String::from_utf8_lossy(&output.stderr)
+  );
+  let stderr = String::from_utf8_lossy(&output.stderr);
+  assert!(stderr.contains("[cordis] error in "), "expected Context::report_error stderr fallback prefix, got stderr:\n{stderr}");
+  assert!(stderr.contains(&format!("timer after panicked: {PANIC_MSG}")), "expected panic message in Context::report_error stderr fallback, got stderr:\n{stderr}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn fiber_scoping_stale_contexts_and_self_disposal_without_deadlock() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  // 1. Stale generation context rejects scheduling with cancelled handle.
+  let ctxs = Arc::new(Mutex::new(Vec::<Context>::new()));
+  let cc = Arc::clone(&ctxs);
+  let child = root
+    .inject(cordis_core::Inject::default(), move |ctx| {
+      cc.lock().unwrap().push(ctx);
+      Ok(EffectOutput::None)
+    })
+    .unwrap();
+  child.await_active().await.unwrap();
+  child.restart().unwrap();
+  child.await_active().await.unwrap();
+  let (stale_ctx, fresh_ctx) = {
+    let g = ctxs.lock().unwrap();
+    (g[0].clone(), g[1].clone())
+  };
+
+  let h_stale = timer.after_in(&stale_ctx, Duration::from_millis(1), async {});
+  assert!(h_stale.is_cancelled() && !h_stale.is_active());
+
+  // 2. Child fiber disposal cancels child timer while root timer stays active.
+  let h_child = timer.every_in(&fresh_ctx, Duration::from_millis(50), || async {});
+  let h_root = timer.every_in(&root, Duration::from_millis(50), || async {});
+  child.dispose().await.unwrap();
+  assert!(h_child.is_cancelled() && !h_child.is_active());
+  assert!(h_root.is_active());
+  h_root.cancel();
+
+  // 3. Self-disposal from inside a timer callback completes without deadlock.
+  let dropped = Arc::new(AtomicBool::new(false));
+  let (dropped_tx, dropped_rx) = oneshot::channel::<()>();
+  let dropped_tx = Arc::new(Mutex::new(Some(dropped_tx)));
+  let dc = Arc::clone(&dropped);
+  let self_child = root
+    .inject(cordis_core::Inject::default(), move |ctx| {
+      let dc = Arc::clone(&dc);
+      let dtx = Arc::clone(&dropped_tx);
+      let c = ctx.clone();
+      let _: TimerHandle = TimerService.after_in(&ctx, Duration::from_millis(10), async move {
+        struct DropFlag(Arc<AtomicBool>, Option<oneshot::Sender<()>>);
+        impl Drop for DropFlag {
+          fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            if let Some(tx) = self.1.take() {
+              let _ = tx.send(());
+            }
+          }
+        }
+        let _flag = DropFlag(dc, dtx.lock().unwrap().take());
+        let _ = c.fiber().dispose().await;
+      });
+      Ok(EffectOutput::None)
+    })
+    .unwrap();
+  self_child.await_active().await.unwrap();
+  tokio::time::advance(Duration::from_millis(10)).await;
+  tokio::time::timeout(Duration::from_secs(5), dropped_rx).await.expect("self-disposing timer must unwind").expect("drop signal");
+  self_child.dispose().await.unwrap();
+  assert!(dropped.load(Ordering::SeqCst), "self-disposing timer callback must unwind/drop without deadlock");
+  assert_eq!(self_child.state(), cordis_core::FiberState::Disposed);
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn cancel_state_concurrent_cancel_and_finish_races() {
+  let root = Context::new();
+  let timer = TimerService;
+  for _ in 0..64 {
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let g_task = Arc::clone(&gate);
+    let handle = timer.after_in(&root, Duration::ZERO, async move {
+      let _drop_done = done_tx;
+      g_task.wait();
     });
-    recv_tick(&mut rx, "after_in zero-delay tick").await;
-    assert!(rx.try_recv().is_err());
-    assert_eq!(fired.load(Ordering::SeqCst), 2);
-    assert!(!h_zero.is_active() && !h_zero.is_cancelled());
+    let h_cancel = handle.clone();
+    let canceler = std::thread::spawn(move || {
+      gate.wait();
+      h_cancel.cancel();
+    });
+    let _ = tokio::time::timeout(Duration::from_secs(5), done_rx).await.expect("raced timer must settle");
+    canceler.join().unwrap();
+    assert!(!handle.is_active(), "settled handle must never remain active");
+    assert!(handle.is_cancelled(), "explicitly cancelled handle must report cancelled");
+  }
+  root.fiber().dispose().await.unwrap();
+}
 
-    // 3. Explicit cancel/dispose drops abort subscription and prevents firing.
-    let cancelled_fired = Arc::new(AtomicUsize::new(0));
-    let cf = Arc::clone(&cancelled_fired);
-    let h_cancel = timer.after_in(&root, Duration::from_millis(100), async move {
-      cf.fetch_add(1, Ordering::SeqCst);
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn centralized_scheduler_ordering_early_preemption_and_bulk_cancellation() {
+  let root = Context::new();
+  let timer = TimerService;
+  let order = Arc::new(Mutex::new(Vec::<usize>::new()));
+  let (tx, mut rx) = mpsc::unbounded_channel();
+
+  // Schedule a far-future timer first, then bulk out-of-order timers to verify heap ordering & Notify preemption.
+  let h_far = timer.after_in(&root, Duration::from_secs(3600), async {});
+  let mut handles = Vec::new();
+  for i in (1..=200usize).rev() {
+    let ord = Arc::clone(&order);
+    let tx = tx.clone();
+    let h = timer.after_in(&root, Duration::from_millis(i as u64), async move {
+      ord.lock().unwrap().push(i);
+      let _ = tx.send(i);
+    });
+    handles.push((i, h));
+  }
+  assert_eq!(timer.active_count(), 201);
+
+  // Cancel all even-numbered timers before they fire.
+  for (i, h) in &handles {
+    if i % 2 == 0 {
+      h.cancel();
+    }
+  }
+  assert_eq!(timer.active_count(), 101);
+
+  // Schedule an earlier 1ms timer AFTER all others and verify immediate preemption.
+  let (early_tx, mut early_rx) = mpsc::unbounded_channel();
+  let _h_early = timer.after_in(&root, Duration::from_millis(1), async move {
+    let _ = early_tx.send(());
+  });
+
+  tokio::time::advance(Duration::from_millis(1)).await;
+  recv_tick(&mut early_rx, "preempting 1ms timer").await;
+  let first = recv_tick(&mut rx, "first odd timer").await;
+  assert_eq!(first, 1);
+
+  tokio::time::advance(Duration::from_millis(200)).await;
+  for _ in 1..100 {
+    recv_tick(&mut rx, "odd bulk timer").await;
+  }
+  assert!(rx.try_recv().is_err());
+
+  let expected: Vec<usize> = (1..=200).filter(|i| i % 2 == 1).collect();
+  assert_eq!(*order.lock().unwrap(), expected);
+
+  h_far.cancel();
+  assert_eq!(timer.active_count(), 0);
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn cron_fires_accurately_over_long_interval_without_idle_polling() {
+  let root = Context::new();
+  let timer = TimerService;
+  let (tx, mut rx) = mpsc::unbounded_channel();
+
+  // Every minute on second 0 (> 30s old polling slice).
+  let sched = CronSchedule::parse("0 * * * * *").unwrap();
+  let h = timer.cron_in(&root, sched, move || {
+    let tx = tx.clone();
+    async move {
       let _ = tx.send(());
-    });
-    h_cancel.dispose();
-    assert!(h_cancel.is_cancelled() && !h_cancel.is_active());
-    tokio::time::advance(Duration::from_millis(200)).await;
+    }
+  });
+
+  assert_eq!(h.kind(), Some(TimerKind::Cron));
+  assert!(h.is_active() && !h.is_paused() && !h.is_running());
+  assert_eq!(h.runs(), 0);
+  assert_eq!(h.previous_run(), None);
+
+  let first_next = h.next_run().expect("cron must report next_run");
+  let upcoming_three = h.next_runs(3);
+  assert_eq!(upcoming_three, vec![first_next, first_next + 60_000, first_next + 120_000]);
+
+  let now_ms = cordis_core::now_epoch_ms() as i64;
+  let delta_ms = (first_next - now_ms).max(1) as u64;
+
+  if delta_ms > 1 {
+    tokio::time::advance(Duration::from_millis(delta_ms - 1)).await;
     assert!(rx.try_recv().is_err());
-    assert_eq!(cancelled_fired.load(Ordering::SeqCst), 0);
-
-    // 4. Sleeping timer becomes cancelled on fiber disposal while completed timer stays uncancelled.
-    let h_sleep = timer.after_in(&root, Duration::from_secs(10), async {});
-    assert!(h_sleep.is_active());
-    root.fiber().dispose().await.unwrap();
-    assert!(h_sleep.is_cancelled() && !h_sleep.is_active());
-    assert!(!h_done.is_cancelled());
-  }
-
-  #[tokio::test(start_paused = true)]
-  async fn every_repeats_non_overlapping_clamps_zero_and_cancels() {
-    let root = Context::new();
-    let timer = TimerService;
-
-    // Non-overlapping delay: callback takes 30ms on a 20ms period -> next tick is 20ms AFTER completion.
-    let (tick_tx, mut tick_rx) = mpsc::unbounded_channel();
-    let (done_tx, mut done_rx) = mpsc::unbounded_channel();
-    let ticks = Arc::new(AtomicUsize::new(0));
-    let t = Arc::clone(&ticks);
-    let h = timer.every_in(&root, Duration::from_millis(20), move || {
-      let (t, tick_tx, done_tx) = (Arc::clone(&t), tick_tx.clone(), done_tx.clone());
-      async move {
-        t.fetch_add(1, Ordering::SeqCst);
-        let _ = tick_tx.send(());
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        let _ = done_tx.send(());
-      }
-    });
-    tokio::time::advance(Duration::from_millis(20)).await;
-    recv_tick(&mut tick_rx, "every_in first tick").await;
-    assert_eq!(ticks.load(Ordering::SeqCst), 1);
-    tokio::time::advance(Duration::from_millis(30)).await; // callback finishes at t=50ms, schedules next at t=70ms
-    recv_tick(&mut done_rx, "every_in first callback completion").await;
-    assert_eq!(ticks.load(Ordering::SeqCst), 1);
-    tokio::time::advance(Duration::from_millis(19)).await;
-    assert!(tick_rx.try_recv().is_err());
-    assert_eq!(ticks.load(Ordering::SeqCst), 1);
-    tokio::time::advance(Duration::from_millis(1)).await;
-    recv_tick(&mut tick_rx, "every_in second tick").await;
-    assert!(tick_rx.try_recv().is_err());
-    assert_eq!(ticks.load(Ordering::SeqCst), 2);
-    h.cancel();
-    assert!(h.is_cancelled() && !h.is_active());
-
-    // Zero duration clamps to 1ms deterministically under paused clock.
-    let (ztick_tx, mut ztick_rx) = mpsc::unbounded_channel();
-    let zticks = Arc::new(AtomicUsize::new(0));
-    let zt = Arc::clone(&zticks);
-    let hz = timer.every_in(&root, Duration::ZERO, move || {
-      let (zt, ztick_tx) = (Arc::clone(&zt), ztick_tx.clone());
-      async move {
-        zt.fetch_add(1, Ordering::SeqCst);
-        let _ = ztick_tx.send(());
-      }
-    });
-    for expected in 1..=5usize {
-      tokio::time::advance(Duration::from_millis(1)).await;
-      recv_tick(&mut ztick_rx, "every_in 1ms clamped tick").await;
-      assert!(ztick_rx.try_recv().is_err());
-      assert_eq!(zticks.load(Ordering::SeqCst), expected);
-    }
-    hz.cancel();
-    root.fiber().dispose().await.unwrap();
-  }
-
-  #[tokio::test(start_paused = true)]
-  async fn cron_in_smoke_and_extreme_duration_max() {
-    let root = Context::new();
-    let timer = TimerService;
-    let h_cron = timer.cron_in(&root, CronSchedule::parse("0 0 0 1 1 *").unwrap(), || async {});
-    assert!(h_cron.is_active());
-    let hmax = timer.after_in(&root, Duration::MAX, async {});
-    tokio::time::advance(Duration::from_secs(1)).await;
-    assert!(hmax.is_active());
-    hmax.cancel();
-    root.fiber().dispose().await.unwrap();
-    assert!(h_cron.is_cancelled());
-  }
-
-  #[tokio::test(start_paused = true)]
-  async fn panic_isolation_and_error_event_reporting() {
-    let root = Context::new();
-    let timer = TimerService;
-    let errors = Arc::new(Mutex::new(Vec::<String>::new()));
-    let (err_tx, mut err_rx) = mpsc::unbounded_channel();
-    let ec = Arc::clone(&errors);
-    let _sub = root.on::<ErrorEvent, _>(
-      move |rep| {
-        let msg = rep.error.to_string();
-        ec.lock().unwrap().push(msg.clone());
-        let _ = err_tx.send(msg);
-        Ok(())
-      },
-      cordis_core::EventOptions::default(),
-    );
-
-    // 1. after_in panic reports to ErrorEvent without affecting concurrent timer.
-    let (ok_tx, mut ok_rx) = mpsc::unbounded_channel();
-    let ok_ran = Arc::new(AtomicBool::new(false));
-    let okc = Arc::clone(&ok_ran);
-    let hp = timer.after_in(&root, Duration::from_millis(10), async { panic!("after boom") });
-    let _hok = timer.after_in(&root, Duration::from_millis(10), async move {
-      okc.store(true, Ordering::SeqCst);
-      let _ = ok_tx.send(());
-    });
-    tokio::time::advance(Duration::from_millis(10)).await;
-    recv_tick(&mut err_rx, "after_in panic report").await;
-    recv_tick(&mut ok_rx, "concurrent after_in tick").await;
-    assert!(ok_ran.load(Ordering::SeqCst));
-    assert!(hp.is_cancelled() && !hp.is_active());
-
-    // 2. every_in survives sync and async panics and continues firing.
-    let (succ_tx, mut succ_rx) = mpsc::unbounded_channel();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let successes = Arc::new(AtomicUsize::new(0));
-    let (cc, sc) = (Arc::clone(&calls), Arc::clone(&successes));
-    let he = timer.every_in(&root, Duration::from_millis(10), move || {
-      let n = cc.fetch_add(1, Ordering::SeqCst);
-      if n == 0 {
-        panic!("every sync boom");
-      }
-      let (sc, succ_tx) = (Arc::clone(&sc), succ_tx.clone());
-      async move {
-        if n == 1 {
-          panic!("every async boom");
-        }
-        sc.fetch_add(1, Ordering::SeqCst);
-        let _ = succ_tx.send(());
-      }
-    });
-    for i in 0..4usize {
-      tokio::time::advance(Duration::from_millis(10)).await;
-      if i < 2 {
-        recv_tick(&mut err_rx, "every_in panic report").await;
-      } else {
-        recv_tick(&mut succ_rx, "every_in success tick").await;
-      }
-    }
-    assert_eq!(calls.load(Ordering::SeqCst), 4);
-    assert_eq!(successes.load(Ordering::SeqCst), 2);
-    he.cancel();
-
-    let errs = errors.lock().unwrap().clone();
-    assert_eq!(errs.len(), 3, "expected 3 panic reports, got {errs:?}");
-    root.fiber().dispose().await.unwrap();
-  }
-
-  #[tokio::test(start_paused = true)]
-  async fn scoped_panic_delivers_to_matching_listener_only() {
-    let root = Context::new();
-    let timer = TimerService;
-    let scope_a = root.with_child_scope();
-    let scope_b = root.with_child_scope();
-
-    let errors_a = Arc::new(Mutex::new(Vec::<String>::new()));
-    let errors_b = Arc::new(Mutex::new(Vec::<String>::new()));
-    let (err_a_tx, mut err_a_rx) = mpsc::unbounded_channel();
-    let ea = Arc::clone(&errors_a);
-    let eb = Arc::clone(&errors_b);
-    let _sub_a = scope_a
-      .on_error(move |rep| {
-        ea.lock().unwrap().push(rep.error.to_string());
-        let _ = err_a_tx.send(());
-        Ok(())
-      })
-      .unwrap();
-    let _sub_b = scope_b
-      .on_error(move |rep| {
-        eb.lock().unwrap().push(rep.error.to_string());
-        Ok(())
-      })
-      .unwrap();
-
-    let hp = timer.after_in(&scope_a, Duration::from_millis(10), async {
-      panic!("scoped-a-boom");
-    });
-    tokio::time::advance(Duration::from_millis(10)).await;
-    recv_tick(&mut err_a_rx, "scope_a panic delivery").await;
-
-    assert!(hp.is_cancelled() && !hp.is_active());
-    let got_a = errors_a.lock().unwrap().clone();
-    let got_b = errors_b.lock().unwrap().clone();
-    assert_eq!(got_a.len(), 1, "expected matching scope listener to receive panic, got {got_a:?}");
-    assert!(got_a[0].contains("timer after panicked: scoped-a-boom"), "unexpected error message: {}", got_a[0]);
-    assert!(got_b.is_empty(), "unrelated sibling scope listener must not receive panic, got {got_b:?}");
-
-    root.fiber().dispose().await.unwrap();
-  }
-
-  #[tokio::test(start_paused = true)]
-  async fn isolated_scope_panic_falls_back_to_stderr_when_only_sibling_listens() {
-    const PROBE_ENV: &str = "CORDIS_TIMER_STDERR_FALLBACK_PROBE";
-    const PANIC_MSG: &str = "isolated-sibling-stderr-probe";
-
-    if std::env::var_os(PROBE_ENV).is_some() {
-      let root = Context::new();
-      let timer = TimerService;
-      let sibling_scope = root.with_child_scope();
-      let timer_scope = root.with_child_scope();
-
-      let sibling_errors = Arc::new(Mutex::new(Vec::<String>::new()));
-      let se = Arc::clone(&sibling_errors);
-      let _sub = sibling_scope
-        .on_error(move |rep| {
-          se.lock().unwrap().push(rep.error.to_string());
-          Ok(())
-        })
-        .unwrap();
-
-      // Root-wide listener count is non-zero because of the sibling scope,
-      // even though timer_scope itself has zero matching listeners.
-      assert!(timer_scope.has_hooks_of::<ErrorEvent>());
-
-      let (done_tx, done_rx) = oneshot::channel::<()>();
-      let hp = timer.after_in(&timer_scope, Duration::from_millis(10), async move {
-        let _drop_on_unwind = done_tx;
-        panic!("{PANIC_MSG}");
-      });
-      tokio::time::advance(Duration::from_millis(10)).await;
-      let _ = tokio::time::timeout(Duration::from_secs(5), done_rx).await.expect("panicking timer must unwind");
-
-      assert!(hp.is_cancelled() && !hp.is_active());
-      assert!(sibling_errors.lock().unwrap().is_empty(), "sibling scope listener must not receive timer_scope panic");
-      root.fiber().dispose().await.unwrap();
-      return;
-    }
-
-    let exe = std::env::current_exe().expect("current test binary path");
-    let output = std::process::Command::new(exe)
-      .args(["--exact", "runtime_tests::isolated_scope_panic_falls_back_to_stderr_when_only_sibling_listens", "--nocapture"])
-      .env(PROBE_ENV, "1")
-      .output()
-      .expect("spawn stderr fallback probe subprocess");
-
-    assert!(
-      output.status.success(),
-      "stderr fallback probe subprocess failed: status={:?}\nstdout={}\nstderr={}",
-      output.status,
-      String::from_utf8_lossy(&output.stdout),
-      String::from_utf8_lossy(&output.stderr)
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("[cordis] error in "), "expected Context::report_error stderr fallback prefix, got stderr:\n{stderr}");
-    assert!(stderr.contains(&format!("timer after panicked: {PANIC_MSG}")), "expected panic message in Context::report_error stderr fallback, got stderr:\n{stderr}");
-  }
-
-  #[tokio::test(start_paused = true)]
-  async fn fiber_scoping_stale_contexts_and_self_disposal_without_deadlock() {
-    let root = Context::new();
-    let timer = TimerService;
-
-    // 1. Stale generation context rejects scheduling with cancelled handle.
-    let ctxs = Arc::new(Mutex::new(Vec::<Context>::new()));
-    let cc = Arc::clone(&ctxs);
-    let child = root
-      .inject(cordis_core::Inject::default(), move |ctx| {
-        cc.lock().unwrap().push(ctx);
-        Ok(EffectOutput::None)
-      })
-      .unwrap();
-    child.await_active().await.unwrap();
-    child.restart().unwrap();
-    child.await_active().await.unwrap();
-    let (stale_ctx, fresh_ctx) = {
-      let g = ctxs.lock().unwrap();
-      (g[0].clone(), g[1].clone())
-    };
-
-    let h_stale = timer.after_in(&stale_ctx, Duration::from_millis(1), async {});
-    assert!(h_stale.is_cancelled() && !h_stale.is_active());
-
-    // 2. Child fiber disposal cancels child timer while root timer stays active.
-    let h_child = timer.every_in(&fresh_ctx, Duration::from_millis(50), || async {});
-    let h_root = timer.every_in(&root, Duration::from_millis(50), || async {});
-    child.dispose().await.unwrap();
-    assert!(h_child.is_cancelled() && !h_child.is_active());
-    assert!(h_root.is_active());
-    h_root.cancel();
-
-    // 3. Self-disposal from inside a timer callback completes without deadlock.
-    let dropped = Arc::new(AtomicBool::new(false));
-    let (dropped_tx, dropped_rx) = oneshot::channel::<()>();
-    let dropped_tx = Arc::new(Mutex::new(Some(dropped_tx)));
-    let dc = Arc::clone(&dropped);
-    let self_child = root
-      .inject(cordis_core::Inject::default(), move |ctx| {
-        let dc = Arc::clone(&dc);
-        let dtx = Arc::clone(&dropped_tx);
-        let c = ctx.clone();
-        let _: TimerHandle = TimerService.after_in(&ctx, Duration::from_millis(10), async move {
-          struct DropFlag(Arc<AtomicBool>, Option<oneshot::Sender<()>>);
-          impl Drop for DropFlag {
-            fn drop(&mut self) {
-              self.0.store(true, Ordering::SeqCst);
-              if let Some(tx) = self.1.take() {
-                let _ = tx.send(());
-              }
-            }
-          }
-          let _flag = DropFlag(dc, dtx.lock().unwrap().take());
-          let _ = c.fiber().dispose().await;
-        });
-        Ok(EffectOutput::None)
-      })
-      .unwrap();
-    self_child.await_active().await.unwrap();
-    tokio::time::advance(Duration::from_millis(10)).await;
-    tokio::time::timeout(Duration::from_secs(5), dropped_rx).await.expect("self-disposing timer must unwind").expect("drop signal");
-    self_child.dispose().await.unwrap();
-    assert!(dropped.load(Ordering::SeqCst), "self-disposing timer callback must unwind/drop without deadlock");
-    assert_eq!(self_child.state(), cordis_core::FiberState::Disposed);
-
-    root.fiber().dispose().await.unwrap();
-  }
-
-  #[tokio::test]
-  async fn cancel_state_concurrent_cancel_and_finish_races() {
-    let root = Context::new();
-    let timer = TimerService;
-    for _ in 0..64 {
-      let gate = Arc::new(std::sync::Barrier::new(2));
-      let (done_tx, done_rx) = oneshot::channel::<()>();
-      let g_task = Arc::clone(&gate);
-      let handle = timer.after_in(&root, Duration::ZERO, async move {
-        let _drop_done = done_tx;
-        g_task.wait();
-      });
-      let h_cancel = handle.clone();
-      let canceler = std::thread::spawn(move || {
-        gate.wait();
-        h_cancel.cancel();
-      });
-      let _ = tokio::time::timeout(Duration::from_secs(5), done_rx).await.expect("raced timer must settle");
-      canceler.join().unwrap();
-      assert!(!handle.is_active(), "settled handle must never remain active");
-      assert!(handle.is_cancelled(), "explicitly cancelled handle must report cancelled");
-    }
-    root.fiber().dispose().await.unwrap();
-  }
-
-  #[tokio::test(start_paused = true)]
-  async fn centralized_scheduler_ordering_early_preemption_and_bulk_cancellation() {
-    let root = Context::new();
-    let timer = TimerService;
-    let order = Arc::new(Mutex::new(Vec::<usize>::new()));
-    let (tx, mut rx) = mpsc::unbounded_channel();
-
-    // Schedule a far-future timer first, then bulk out-of-order timers to verify heap ordering & Notify preemption.
-    let h_far = timer.after_in(&root, Duration::from_secs(3600), async {});
-    let mut handles = Vec::new();
-    for i in (1..=200usize).rev() {
-      let ord = Arc::clone(&order);
-      let tx = tx.clone();
-      let h = timer.after_in(&root, Duration::from_millis(i as u64), async move {
-        ord.lock().unwrap().push(i);
-        let _ = tx.send(i);
-      });
-      handles.push((i, h));
-    }
-    assert_eq!(timer.active_count(), 201);
-
-    // Cancel all even-numbered timers before they fire.
-    for (i, h) in &handles {
-      if i % 2 == 0 {
-        h.cancel();
-      }
-    }
-    assert_eq!(timer.active_count(), 101);
-
-    // Schedule an earlier 1ms timer AFTER all others and verify immediate preemption.
-    let (early_tx, mut early_rx) = mpsc::unbounded_channel();
-    let _h_early = timer.after_in(&root, Duration::from_millis(1), async move {
-      let _ = early_tx.send(());
-    });
-
-    tokio::time::advance(Duration::from_millis(1)).await;
-    recv_tick(&mut early_rx, "preempting 1ms timer").await;
-    let first = recv_tick(&mut rx, "first odd timer").await;
-    assert_eq!(first, 1);
-
-    tokio::time::advance(Duration::from_millis(200)).await;
-    for _ in 1..100 {
-      recv_tick(&mut rx, "odd bulk timer").await;
-    }
-    assert!(rx.try_recv().is_err());
-
-    let expected: Vec<usize> = (1..=200).filter(|i| i % 2 == 1).collect();
-    assert_eq!(*order.lock().unwrap(), expected);
-
-    h_far.cancel();
-    assert_eq!(timer.active_count(), 0);
-    root.fiber().dispose().await.unwrap();
-  }
-
-  #[tokio::test(start_paused = true)]
-  async fn cron_fires_accurately_over_long_interval_without_idle_polling() {
-    let root = Context::new();
-    let timer = TimerService;
-    let (tx, mut rx) = mpsc::unbounded_channel();
-
-    // Every minute on second 0 (> 30s old polling slice).
-    let sched = CronSchedule::parse("0 * * * * *").unwrap();
-    let h = timer.cron_in(&root, sched, move || {
-      let tx = tx.clone();
-      async move {
-        let _ = tx.send(());
-      }
-    });
-
-    assert_eq!(h.kind(), Some(TimerKind::Cron));
-    assert!(h.is_active() && !h.is_paused() && !h.is_running());
     assert_eq!(h.runs(), 0);
-    assert_eq!(h.previous_run(), None);
+  }
 
-    let first_next = h.next_run().expect("cron must report next_run");
-    let upcoming_three = h.next_runs(3);
-    assert_eq!(upcoming_three, vec![first_next, first_next + 60_000, first_next + 120_000]);
+  tokio::time::advance(Duration::from_millis(1)).await;
+  recv_tick(&mut rx, "first minute-boundary cron tick").await;
+  assert_eq!(h.runs(), 1);
+  assert!(h.previous_run().is_some());
+  assert_eq!(h.next_run(), Some(first_next + 60_000));
 
-    let now_ms = cordis_core::now_epoch_ms() as i64;
-    let delta_ms = (first_next - now_ms).max(1) as u64;
+  tokio::time::advance(Duration::from_millis(59_999)).await;
+  assert!(rx.try_recv().is_err());
+  assert_eq!(h.runs(), 1);
 
-    if delta_ms > 1 {
-      tokio::time::advance(Duration::from_millis(delta_ms - 1)).await;
-      assert!(rx.try_recv().is_err());
-      assert_eq!(h.runs(), 0);
+  tokio::time::advance(Duration::from_millis(1)).await;
+  recv_tick(&mut rx, "second minute-boundary cron tick").await;
+  assert_eq!(h.runs(), 2);
+  assert_eq!(h.next_run(), Some(first_next + 120_000));
+
+  h.cancel();
+  assert_eq!(h.next_run(), None);
+  assert!(h.next_runs(3).is_empty());
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn pause_resume_and_is_paused_across_timer_kinds() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  // 1. after_in preserves remaining delay across pause/resume.
+  let (after_tx, mut after_rx) = mpsc::unbounded_channel();
+  let h_after = timer.after_in(&root, Duration::from_millis(100), async move {
+    let _ = after_tx.send(());
+  });
+  assert!(h_after.next_run().is_some());
+  assert_eq!(h_after.next_runs(5).len(), 1);
+
+  tokio::time::advance(Duration::from_millis(40)).await;
+  assert!(h_after.pause());
+  assert!(!h_after.pause()); // already paused
+  assert!(h_after.is_paused() && h_after.is_active());
+  assert_eq!(h_after.next_run(), None);
+  assert!(h_after.next_runs(2).is_empty());
+
+  tokio::time::advance(Duration::from_millis(500)).await;
+  assert!(after_rx.try_recv().is_err());
+
+  assert!(h_after.resume());
+  assert!(!h_after.resume()); // already resumed
+  assert!(!h_after.is_paused());
+  assert!(h_after.next_run().is_some());
+
+  tokio::time::advance(Duration::from_millis(59)).await;
+  assert!(after_rx.try_recv().is_err());
+  tokio::time::advance(Duration::from_millis(1)).await;
+  recv_tick(&mut after_rx, "resumed after_in tick").await;
+  assert_eq!(h_after.runs(), 1);
+  assert!(!h_after.is_active() && !h_after.is_paused());
+
+  // 2. every_in pauses and resumes without firing while paused.
+  let (every_tx, mut every_rx) = mpsc::unbounded_channel();
+  let h_every = timer.every_in(&root, Duration::from_millis(50), move || {
+    let tx = every_tx.clone();
+    async move {
+      let _ = tx.send(());
     }
+  });
+  assert_eq!(h_every.next_runs(3).len(), 3);
+  tokio::time::advance(Duration::from_millis(50)).await;
+  recv_tick(&mut every_rx, "every_in tick before pause").await;
+  assert_eq!(h_every.runs(), 1);
 
-    tokio::time::advance(Duration::from_millis(1)).await;
-    recv_tick(&mut rx, "first minute-boundary cron tick").await;
-    assert_eq!(h.runs(), 1);
-    assert!(h.previous_run().is_some());
-    assert_eq!(h.next_run(), Some(first_next + 60_000));
+  assert!(h_every.pause());
+  tokio::time::advance(Duration::from_millis(500)).await;
+  assert!(every_rx.try_recv().is_err());
+  assert_eq!(h_every.runs(), 1);
 
-    tokio::time::advance(Duration::from_millis(59_999)).await;
-    assert!(rx.try_recv().is_err());
-    assert_eq!(h.runs(), 1);
+  assert!(h_every.resume());
+  tokio::time::advance(Duration::from_millis(50)).await;
+  recv_tick(&mut every_rx, "every_in tick after resume").await;
+  assert_eq!(h_every.runs(), 2);
+  h_every.cancel();
 
-    tokio::time::advance(Duration::from_millis(1)).await;
-    recv_tick(&mut rx, "second minute-boundary cron tick").await;
-    assert_eq!(h.runs(), 2);
-    assert_eq!(h.next_run(), Some(first_next + 120_000));
+  // 3. cron_in skips ticks while paused and resumes on next future schedule instant.
+  let (cron_tx, mut cron_rx) = mpsc::unbounded_channel();
+  let h_cron = timer.cron_in(&root, CronSchedule::parse("* * * * * *").unwrap(), move || {
+    let tx = cron_tx.clone();
+    async move {
+      let _ = tx.send(());
+    }
+  });
+  assert!(h_cron.pause());
+  tokio::time::advance(Duration::from_secs(10)).await;
+  assert!(cron_rx.try_recv().is_err());
+  assert_eq!(h_cron.runs(), 0);
 
-    h.cancel();
-    assert_eq!(h.next_run(), None);
-    assert!(h.next_runs(3).is_empty());
-    root.fiber().dispose().await.unwrap();
-  }
+  assert!(h_cron.resume());
+  tokio::time::advance(Duration::from_secs(1)).await;
+  recv_tick(&mut cron_rx, "resumed cron_in tick").await;
+  assert_eq!(h_cron.runs(), 1);
+  h_cron.cancel();
 
-  #[tokio::test(start_paused = true)]
-  async fn pause_resume_and_is_paused_across_timer_kinds() {
-    let root = Context::new();
-    let timer = TimerService;
+  root.fiber().dispose().await.unwrap();
+}
 
-    // 1. after_in preserves remaining delay across pause/resume.
-    let (after_tx, mut after_rx) = mpsc::unbounded_channel();
-    let h_after = timer.after_in(&root, Duration::from_millis(100), async move {
-      let _ = after_tx.send(());
-    });
-    assert!(h_after.next_run().is_some());
-    assert_eq!(h_after.next_runs(5).len(), 1);
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn trigger_fires_on_demand_for_active_and_paused_jobs() {
+  let root = Context::new();
+  let timer = TimerService;
 
-    tokio::time::advance(Duration::from_millis(40)).await;
-    assert!(h_after.pause());
-    assert!(!h_after.pause()); // already paused
-    assert!(h_after.is_paused() && h_after.is_active());
-    assert_eq!(h_after.next_run(), None);
-    assert!(h_after.next_runs(2).is_empty());
+  // 1. Triggering after_in fires immediately once and finishes without a duplicate delayed firing.
+  let (after_tx, mut after_rx) = mpsc::unbounded_channel();
+  let h_after = timer.after_in(&root, Duration::from_secs(60), async move {
+    let _ = after_tx.send(());
+  });
+  assert!(h_after.trigger());
+  recv_tick(&mut after_rx, "triggered after_in").await;
+  assert_eq!(h_after.runs(), 1);
+  assert!(h_after.previous_run().is_some());
+  assert!(!h_after.is_active() && !h_after.is_cancelled());
+  assert!(!h_after.trigger());
+  tokio::time::advance(Duration::from_secs(60)).await;
+  assert!(after_rx.try_recv().is_err());
 
-    tokio::time::advance(Duration::from_millis(500)).await;
-    assert!(after_rx.try_recv().is_err());
+  // 2. Triggering a paused every_in runs on demand without unpausing regular ticks.
+  let (every_tx, mut every_rx) = mpsc::unbounded_channel();
+  let h_every = timer.every_in(&root, Duration::from_millis(100), move || {
+    let tx = every_tx.clone();
+    async move {
+      let _ = tx.send(());
+    }
+  });
+  assert!(h_every.pause());
+  assert!(h_every.trigger());
+  recv_tick(&mut every_rx, "triggered paused every_in").await;
+  assert_eq!(h_every.runs(), 1);
+  assert!(h_every.is_paused());
+  tokio::time::advance(Duration::from_millis(500)).await;
+  assert!(every_rx.try_recv().is_err());
+  h_every.cancel();
 
-    assert!(h_after.resume());
-    assert!(!h_after.resume()); // already resumed
-    assert!(!h_after.is_paused());
-    assert!(h_after.next_run().is_some());
+  // 3. Triggering a paused cron_in runs on demand without unpausing.
+  let (cron_tx, mut cron_rx) = mpsc::unbounded_channel();
+  let h_cron = timer.cron_in(&root, CronSchedule::parse("0 0 * * * *").unwrap(), move || {
+    let tx = cron_tx.clone();
+    async move {
+      let _ = tx.send(());
+    }
+  });
+  assert!(h_cron.pause());
+  assert!(h_cron.trigger());
+  recv_tick(&mut cron_rx, "triggered paused cron_in").await;
+  assert_eq!(h_cron.runs(), 1);
+  assert!(h_cron.previous_run().is_some());
+  assert!(h_cron.is_paused());
+  h_cron.cancel();
 
-    tokio::time::advance(Duration::from_millis(59)).await;
-    assert!(after_rx.try_recv().is_err());
-    tokio::time::advance(Duration::from_millis(1)).await;
-    recv_tick(&mut after_rx, "resumed after_in tick").await;
-    assert_eq!(h_after.runs(), 1);
-    assert!(!h_after.is_active() && !h_after.is_paused());
+  root.fiber().dispose().await.unwrap();
+}
 
-    // 2. every_in pauses and resumes without firing while paused.
-    let (every_tx, mut every_rx) = mpsc::unbounded_channel();
-    let h_every = timer.every_in(&root, Duration::from_millis(50), move || {
-      let tx = every_tx.clone();
-      async move {
-        let _ = tx.send(());
-      }
-    });
-    assert_eq!(h_every.next_runs(3).len(), 3);
-    tokio::time::advance(Duration::from_millis(50)).await;
-    recv_tick(&mut every_rx, "every_in tick before pause").await;
-    assert_eq!(h_every.runs(), 1);
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn service_job_lookup_listing_and_fiber_scoped_introspection() {
+  let root = Context::new();
+  let timer = TimerService;
 
-    assert!(h_every.pause());
-    tokio::time::advance(Duration::from_millis(500)).await;
-    assert!(every_rx.try_recv().is_err());
-    assert_eq!(h_every.runs(), 1);
+  let child_ctx_slot = Arc::new(Mutex::new(None::<Context>));
+  let slot = Arc::clone(&child_ctx_slot);
+  let child = root
+    .inject(cordis_core::Inject::default(), move |ctx| {
+      *slot.lock().unwrap() = Some(ctx);
+      Ok(EffectOutput::None)
+    })
+    .unwrap();
+  child.await_active().await.unwrap();
+  let child_ctx = child_ctx_slot.lock().unwrap().clone().unwrap();
 
-    assert!(h_every.resume());
-    tokio::time::advance(Duration::from_millis(50)).await;
-    recv_tick(&mut every_rx, "every_in tick after resume").await;
-    assert_eq!(h_every.runs(), 2);
-    h_every.cancel();
+  let h_root = timer.after_in(&root, Duration::from_secs(30), async {});
+  let h_every = timer.every_in(&child_ctx, Duration::from_secs(10), || async {});
+  let h_cron = timer.cron_in(&child_ctx, CronSchedule::parse("0 0 * * * *").unwrap(), || async {});
 
-    // 3. cron_in skips ticks while paused and resumes on next future schedule instant.
-    let (cron_tx, mut cron_rx) = mpsc::unbounded_channel();
-    let h_cron = timer.cron_in(&root, CronSchedule::parse("* * * * * *").unwrap(), move || {
-      let tx = cron_tx.clone();
-      async move {
-        let _ = tx.send(());
-      }
-    });
-    assert!(h_cron.pause());
-    tokio::time::advance(Duration::from_secs(10)).await;
-    assert!(cron_rx.try_recv().is_err());
-    assert_eq!(h_cron.runs(), 0);
+  assert_ne!(h_root.id(), 0);
+  assert!(h_root.id() < h_every.id() && h_every.id() < h_cron.id());
+  assert_eq!(h_root.kind(), Some(TimerKind::After));
+  assert_eq!(h_every.kind(), Some(TimerKind::Every));
+  assert_eq!(h_cron.kind(), Some(TimerKind::Cron));
 
-    assert!(h_cron.resume());
-    tokio::time::advance(Duration::from_secs(1)).await;
-    recv_tick(&mut cron_rx, "resumed cron_in tick").await;
-    assert_eq!(h_cron.runs(), 1);
-    h_cron.cancel();
+  assert_eq!(timer.active_count(), 3);
+  let all_ids: Vec<u64> = timer.jobs().iter().map(TimerHandle::id).collect();
+  assert_eq!(all_ids, vec![h_root.id(), h_every.id(), h_cron.id()]);
+  assert_eq!(timer.jobs_in(&root).len(), 1);
+  assert_eq!(timer.jobs_in(&child_ctx).len(), 2);
 
-    root.fiber().dispose().await.unwrap();
-  }
+  // Lookup by ID and control via looked-up handle.
+  assert!(timer.job(0).is_none());
+  assert!(timer.job(u64::MAX).is_none());
+  let looked_up = timer.job(h_every.id()).expect("job lookup should succeed");
+  assert!(looked_up.pause());
+  assert!(h_every.is_paused());
+  assert!(looked_up.resume());
+  assert!(!h_every.is_paused());
 
-  #[tokio::test(start_paused = true)]
-  async fn trigger_fires_on_demand_for_active_and_paused_jobs() {
-    let root = Context::new();
-    let timer = TimerService;
+  // Child disposal cleans up child-scoped jobs while root job remains.
+  child.dispose().await.unwrap();
+  assert!(timer.jobs_in(&child_ctx).is_empty());
+  assert!(timer.job(h_every.id()).is_none());
+  assert!(timer.job(h_cron.id()).is_none());
+  assert_eq!(timer.active_count(), 1);
+  assert_eq!(timer.job(h_root.id()).map(|h| h.id()), Some(h_root.id()));
 
-    // 1. Triggering after_in fires immediately once and finishes without a duplicate delayed firing.
-    let (after_tx, mut after_rx) = mpsc::unbounded_channel();
-    let h_after = timer.after_in(&root, Duration::from_secs(60), async move {
-      let _ = after_tx.send(());
-    });
-    assert!(h_after.trigger());
-    recv_tick(&mut after_rx, "triggered after_in").await;
-    assert_eq!(h_after.runs(), 1);
-    assert!(h_after.previous_run().is_some());
-    assert!(!h_after.is_active() && !h_after.is_cancelled());
-    assert!(!h_after.trigger());
-    tokio::time::advance(Duration::from_secs(60)).await;
-    assert!(after_rx.try_recv().is_err());
+  root.fiber().dispose().await.unwrap();
+  assert_eq!(timer.active_count(), 0);
+  assert!(timer.jobs().is_empty());
+}
 
-    // 2. Triggering a paused every_in runs on demand without unpausing regular ticks.
-    let (every_tx, mut every_rx) = mpsc::unbounded_channel();
-    let h_every = timer.every_in(&root, Duration::from_millis(100), move || {
-      let tx = every_tx.clone();
-      async move {
-        let _ = tx.send(());
-      }
-    });
-    assert!(h_every.pause());
-    assert!(h_every.trigger());
-    recv_tick(&mut every_rx, "triggered paused every_in").await;
-    assert_eq!(h_every.runs(), 1);
-    assert!(h_every.is_paused());
-    tokio::time::advance(Duration::from_millis(500)).await;
-    assert!(every_rx.try_recv().is_err());
-    h_every.cancel();
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn cron_in_multi_minute_and_multi_hour_virtual_clock_jumps() {
+  let root = Context::new();
+  let timer = TimerService;
 
-    // 3. Triggering a paused cron_in runs on demand without unpausing.
-    let (cron_tx, mut cron_rx) = mpsc::unbounded_channel();
-    let h_cron = timer.cron_in(&root, CronSchedule::parse("0 0 * * * *").unwrap(), move || {
-      let tx = cron_tx.clone();
-      async move {
-        let _ = tx.send(());
-      }
-    });
-    assert!(h_cron.pause());
-    assert!(h_cron.trigger());
-    recv_tick(&mut cron_rx, "triggered paused cron_in").await;
-    assert_eq!(h_cron.runs(), 1);
-    assert!(h_cron.previous_run().is_some());
-    assert!(h_cron.is_paused());
-    h_cron.cancel();
+  // 1. Multi-minute cron (every 15 minutes = 900,000 ms): verify boundary precision, cursor advancement, and multi-tick jump.
+  const FIFTEEN_MIN_MS: i64 = 15 * 60 * 1000;
+  let (min_tx, mut min_rx) = mpsc::unbounded_channel();
+  let h_min = timer.cron_in(&root, CronSchedule::parse("0 */15 * * * *").unwrap(), move || {
+    let tx = min_tx.clone();
+    async move {
+      let _ = tx.send(());
+    }
+  });
+  assert_eq!(h_min.kind(), Some(TimerKind::Cron));
+  assert_eq!(h_min.runs(), 0);
+  assert_eq!(h_min.previous_run(), None);
 
-    root.fiber().dispose().await.unwrap();
-  }
+  let first_min = h_min.next_run().expect("15m cron must report next_run");
+  assert_eq!(h_min.next_runs(3), vec![first_min, first_min + FIFTEEN_MIN_MS, first_min + 2 * FIFTEEN_MIN_MS]);
 
-  #[tokio::test(start_paused = true)]
-  async fn service_job_lookup_listing_and_fiber_scoped_introspection() {
-    let root = Context::new();
-    let timer = TimerService;
-
-    let child_ctx_slot = Arc::new(Mutex::new(None::<Context>));
-    let slot = Arc::clone(&child_ctx_slot);
-    let child = root
-      .inject(cordis_core::Inject::default(), move |ctx| {
-        *slot.lock().unwrap() = Some(ctx);
-        Ok(EffectOutput::None)
-      })
-      .unwrap();
-    child.await_active().await.unwrap();
-    let child_ctx = child_ctx_slot.lock().unwrap().clone().unwrap();
-
-    let h_root = timer.after_in(&root, Duration::from_secs(30), async {});
-    let h_every = timer.every_in(&child_ctx, Duration::from_secs(10), || async {});
-    let h_cron = timer.cron_in(&child_ctx, CronSchedule::parse("0 0 * * * *").unwrap(), || async {});
-
-    assert_ne!(h_root.id(), 0);
-    assert!(h_root.id() < h_every.id() && h_every.id() < h_cron.id());
-    assert_eq!(h_root.kind(), Some(TimerKind::After));
-    assert_eq!(h_every.kind(), Some(TimerKind::Every));
-    assert_eq!(h_cron.kind(), Some(TimerKind::Cron));
-
-    assert_eq!(timer.active_count(), 3);
-    let all_ids: Vec<u64> = timer.jobs().iter().map(TimerHandle::id).collect();
-    assert_eq!(all_ids, vec![h_root.id(), h_every.id(), h_cron.id()]);
-    assert_eq!(timer.jobs_in(&root).len(), 1);
-    assert_eq!(timer.jobs_in(&child_ctx).len(), 2);
-
-    // Lookup by ID and control via looked-up handle.
-    assert!(timer.job(0).is_none());
-    assert!(timer.job(u64::MAX).is_none());
-    let looked_up = timer.job(h_every.id()).expect("job lookup should succeed");
-    assert!(looked_up.pause());
-    assert!(h_every.is_paused());
-    assert!(looked_up.resume());
-    assert!(!h_every.is_paused());
-
-    // Child disposal cleans up child-scoped jobs while root job remains.
-    child.dispose().await.unwrap();
-    assert!(timer.jobs_in(&child_ctx).is_empty());
-    assert!(timer.job(h_every.id()).is_none());
-    assert!(timer.job(h_cron.id()).is_none());
-    assert_eq!(timer.active_count(), 1);
-    assert_eq!(timer.job(h_root.id()).map(|h| h.id()), Some(h_root.id()));
-
-    root.fiber().dispose().await.unwrap();
-    assert_eq!(timer.active_count(), 0);
-    assert!(timer.jobs().is_empty());
-  }
-
-  #[tokio::test(start_paused = true)]
-  async fn cron_in_multi_minute_and_multi_hour_virtual_clock_jumps() {
-    let root = Context::new();
-    let timer = TimerService;
-
-    // 1. Multi-minute cron (every 15 minutes = 900,000 ms): verify boundary precision, cursor advancement, and multi-tick jump.
-    const FIFTEEN_MIN_MS: i64 = 15 * 60 * 1000;
-    let (min_tx, mut min_rx) = mpsc::unbounded_channel();
-    let h_min = timer.cron_in(&root, CronSchedule::parse("0 */15 * * * *").unwrap(), move || {
-      let tx = min_tx.clone();
-      async move {
-        let _ = tx.send(());
-      }
-    });
-    assert_eq!(h_min.kind(), Some(TimerKind::Cron));
+  let delta_ms = (first_min - cordis_core::now_epoch_ms() as i64).max(1) as u64;
+  if delta_ms > 5 {
+    tokio::time::advance(Duration::from_millis(delta_ms - 5)).await;
+    assert!(min_rx.try_recv().is_err());
     assert_eq!(h_min.runs(), 0);
-    assert_eq!(h_min.previous_run(), None);
+  }
+  tokio::time::advance(Duration::from_millis(delta_ms.min(5))).await;
+  recv_tick(&mut min_rx, "15m cron tick 1").await;
+  assert!(min_rx.try_recv().is_err());
+  assert_eq!(h_min.runs(), 1);
+  assert!(h_min.previous_run().is_some());
+  assert_eq!(h_min.next_run(), Some(first_min + FIFTEEN_MIN_MS));
 
-    let first_min = h_min.next_run().expect("15m cron must report next_run");
-    assert_eq!(h_min.next_runs(3), vec![first_min, first_min + FIFTEEN_MIN_MS, first_min + 2 * FIFTEEN_MIN_MS]);
-
-    let delta_ms = (first_min - cordis_core::now_epoch_ms() as i64).max(1) as u64;
-    if delta_ms > 5 {
-      tokio::time::advance(Duration::from_millis(delta_ms - 5)).await;
-      assert!(min_rx.try_recv().is_err());
-      assert_eq!(h_min.runs(), 0);
-    }
-    tokio::time::advance(Duration::from_millis(delta_ms.min(5))).await;
-    recv_tick(&mut min_rx, "15m cron tick 1").await;
+  // Step across 2nd and 3rd 15-minute boundaries, checking no premature or spurious ticks.
+  for tick in 2..=3u64 {
+    let rem_ms = (h_min.next_run().unwrap() - h_min.previous_run().unwrap()).max(1) as u64;
+    tokio::time::advance(Duration::from_millis(rem_ms.saturating_sub(5))).await;
     assert!(min_rx.try_recv().is_err());
-    assert_eq!(h_min.runs(), 1);
-    assert!(h_min.previous_run().is_some());
-    assert_eq!(h_min.next_run(), Some(first_min + FIFTEEN_MIN_MS));
-
-    // Step across 2nd and 3rd 15-minute boundaries, checking no premature or spurious ticks.
-    for tick in 2..=3u64 {
-      let rem_ms = (h_min.next_run().unwrap() - h_min.previous_run().unwrap()).max(1) as u64;
-      tokio::time::advance(Duration::from_millis(rem_ms.saturating_sub(5))).await;
-      assert!(min_rx.try_recv().is_err());
-      assert_eq!(h_min.runs(), tick - 1);
-      tokio::time::advance(Duration::from_millis(5)).await;
-      recv_tick(&mut min_rx, "15m cron boundary tick").await;
-      assert!(min_rx.try_recv().is_err());
-      assert_eq!(h_min.runs(), tick);
-      assert_eq!(h_min.next_run(), Some(first_min + tick as i64 * FIFTEEN_MIN_MS));
-    }
-
-    // Single 30-minute overshoot jump fires once without bursting and advances cursor strictly past now to +45m.
-    tokio::time::advance(Duration::from_secs(30 * 60)).await;
-    recv_tick(&mut min_rx, "15m cron overshoot tick 4").await;
+    assert_eq!(h_min.runs(), tick - 1);
+    tokio::time::advance(Duration::from_millis(5)).await;
+    recv_tick(&mut min_rx, "15m cron boundary tick").await;
     assert!(min_rx.try_recv().is_err());
-    assert_eq!(h_min.runs(), 4);
-    assert_eq!(h_min.next_run(), Some(first_min + 5 * FIFTEEN_MIN_MS));
+    assert_eq!(h_min.runs(), tick);
+    assert_eq!(h_min.next_run(), Some(first_min + tick as i64 * FIFTEEN_MIN_MS));
+  }
 
-    // Next 15-minute tick after overshoot resumes normally with zero missed/spurious ticks.
-    tokio::time::advance(Duration::from_millis(FIFTEEN_MIN_MS as u64)).await;
-    recv_tick(&mut min_rx, "15m cron post-overshoot tick 5").await;
-    assert!(min_rx.try_recv().is_err());
-    assert_eq!(h_min.runs(), 5);
-    assert_eq!(h_min.next_run(), Some(first_min + 6 * FIFTEEN_MIN_MS));
-    h_min.cancel();
+  // Single 30-minute overshoot jump fires once without bursting and advances cursor strictly past now to +45m.
+  tokio::time::advance(Duration::from_secs(30 * 60)).await;
+  recv_tick(&mut min_rx, "15m cron overshoot tick 4").await;
+  assert!(min_rx.try_recv().is_err());
+  assert_eq!(h_min.runs(), 4);
+  assert_eq!(h_min.next_run(), Some(first_min + 5 * FIFTEEN_MIN_MS));
 
-    // 2. Multi-hour cron (every 2 hours = 7,200,000 ms): verify multi-hour virtual-clock jumps & cursor advancement.
-    const TWO_HOUR_MS: i64 = 2 * 3600 * 1000;
-    let (hr_tx, mut hr_rx) = mpsc::unbounded_channel();
-    let h_hr = timer.cron_in(&root, CronSchedule::parse("0 0 */2 * * *").unwrap(), move || {
-      let tx = hr_tx.clone();
-      async move {
-        let _ = tx.send(());
-      }
-    });
-    let first_hr = h_hr.next_run().expect("2h cron must report next_run");
-    assert_eq!(h_hr.next_runs(3), vec![first_hr, first_hr + TWO_HOUR_MS, first_hr + 2 * TWO_HOUR_MS]);
+  // Next 15-minute tick after overshoot resumes normally with zero missed/spurious ticks.
+  tokio::time::advance(Duration::from_millis(FIFTEEN_MIN_MS as u64)).await;
+  recv_tick(&mut min_rx, "15m cron post-overshoot tick 5").await;
+  assert!(min_rx.try_recv().is_err());
+  assert_eq!(h_min.runs(), 5);
+  assert_eq!(h_min.next_run(), Some(first_min + 6 * FIFTEEN_MIN_MS));
+  h_min.cancel();
 
-    // Advance to first 2-hour boundary relative to virtual clock at h_min's 5th tick.
-    let hr_delta = (first_hr - h_min.previous_run().unwrap()).max(1) as u64;
-    if hr_delta > 5 {
-      tokio::time::advance(Duration::from_millis(hr_delta - 5)).await;
-      assert!(hr_rx.try_recv().is_err());
-      assert_eq!(h_hr.runs(), 0);
+  // 2. Multi-hour cron (every 2 hours = 7,200,000 ms): verify multi-hour virtual-clock jumps & cursor advancement.
+  const TWO_HOUR_MS: i64 = 2 * 3600 * 1000;
+  let (hr_tx, mut hr_rx) = mpsc::unbounded_channel();
+  let h_hr = timer.cron_in(&root, CronSchedule::parse("0 0 */2 * * *").unwrap(), move || {
+    let tx = hr_tx.clone();
+    async move {
+      let _ = tx.send(());
     }
-    tokio::time::advance(Duration::from_millis(hr_delta.min(5))).await;
-    recv_tick(&mut hr_rx, "2h cron tick 1").await;
+  });
+  let first_hr = h_hr.next_run().expect("2h cron must report next_run");
+  assert_eq!(h_hr.next_runs(3), vec![first_hr, first_hr + TWO_HOUR_MS, first_hr + 2 * TWO_HOUR_MS]);
+
+  // Advance to first 2-hour boundary relative to virtual clock at h_min's 5th tick.
+  let hr_delta = (first_hr - h_min.previous_run().unwrap()).max(1) as u64;
+  if hr_delta > 5 {
+    tokio::time::advance(Duration::from_millis(hr_delta - 5)).await;
     assert!(hr_rx.try_recv().is_err());
-    assert_eq!(h_hr.runs(), 1);
-    assert_eq!(h_hr.next_run(), Some(first_hr + TWO_HOUR_MS));
+    assert_eq!(h_hr.runs(), 0);
+  }
+  tokio::time::advance(Duration::from_millis(hr_delta.min(5))).await;
+  recv_tick(&mut hr_rx, "2h cron tick 1").await;
+  assert!(hr_rx.try_recv().is_err());
+  assert_eq!(h_hr.runs(), 1);
+  assert_eq!(h_hr.next_run(), Some(first_hr + TWO_HOUR_MS));
 
-    for tick in 2..=3u64 {
-      let rem_ms = (h_hr.next_run().unwrap() - h_hr.previous_run().unwrap()).max(1) as u64;
-      tokio::time::advance(Duration::from_millis(rem_ms.saturating_sub(5))).await;
-      assert!(hr_rx.try_recv().is_err());
-      assert_eq!(h_hr.runs(), tick - 1);
-      tokio::time::advance(Duration::from_millis(5)).await;
-      recv_tick(&mut hr_rx, "2h cron boundary tick").await;
-      assert!(hr_rx.try_recv().is_err());
-      assert_eq!(h_hr.runs(), tick);
-      assert_eq!(h_hr.next_run(), Some(first_hr + tick as i64 * TWO_HOUR_MS));
+  for tick in 2..=3u64 {
+    let rem_ms = (h_hr.next_run().unwrap() - h_hr.previous_run().unwrap()).max(1) as u64;
+    tokio::time::advance(Duration::from_millis(rem_ms.saturating_sub(5))).await;
+    assert!(hr_rx.try_recv().is_err());
+    assert_eq!(h_hr.runs(), tick - 1);
+    tokio::time::advance(Duration::from_millis(5)).await;
+    recv_tick(&mut hr_rx, "2h cron boundary tick").await;
+    assert!(hr_rx.try_recv().is_err());
+    assert_eq!(h_hr.runs(), tick);
+    assert_eq!(h_hr.next_run(), Some(first_hr + tick as i64 * TWO_HOUR_MS));
+  }
+
+  h_hr.cancel();
+  assert_eq!(timer.active_count(), 0);
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn cron_in_disposed_context_early_return_and_immediate_cancellation() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  // 1. Scheduling cron_in on an already-disposed child Context returns an inactive cancelled handle immediately.
+  let disposed_slot = Arc::new(Mutex::new(None::<Context>));
+  let slot = Arc::clone(&disposed_slot);
+  let dead_child = root
+    .inject(cordis_core::Inject::default(), move |ctx| {
+      *slot.lock().unwrap() = Some(ctx);
+      Ok(EffectOutput::None)
+    })
+    .unwrap();
+  dead_child.await_active().await.unwrap();
+  let dead_ctx = disposed_slot.lock().unwrap().clone().unwrap();
+  dead_child.dispose().await.unwrap();
+
+  let dead_fired = Arc::new(AtomicUsize::new(0));
+  let df = Arc::clone(&dead_fired);
+  let h_dead = timer.cron_in(&dead_ctx, CronSchedule::parse("* * * * * *").unwrap(), move || {
+    let df = Arc::clone(&df);
+    async move {
+      df.fetch_add(1, Ordering::SeqCst);
     }
+  });
+  assert_eq!(h_dead.id(), 0);
+  assert_eq!(h_dead.kind(), None);
+  assert!(h_dead.is_cancelled() && !h_dead.is_active());
+  assert_eq!(h_dead.next_run(), None);
+  assert!(h_dead.next_runs(3).is_empty());
+  assert_eq!(timer.active_count(), 0);
 
-    h_hr.cancel();
-    assert_eq!(timer.active_count(), 0);
-    root.fiber().dispose().await.unwrap();
-  }
+  tokio::time::advance(Duration::from_secs(5)).await;
+  assert_eq!(dead_fired.load(Ordering::SeqCst), 0);
 
-  #[tokio::test(start_paused = true)]
-  async fn cron_in_disposed_context_early_return_and_immediate_cancellation() {
-    let root = Context::new();
-    let timer = TimerService;
+  // 2. Disposing a live Context cancels its scheduled cron jobs immediately without firing again,
+  //    while a cron job on the live root Context continues firing normally.
+  let live_slot = Arc::new(Mutex::new(None::<Context>));
+  let lslot = Arc::clone(&live_slot);
+  let child = root
+    .inject(cordis_core::Inject::default(), move |ctx| {
+      *lslot.lock().unwrap() = Some(ctx);
+      Ok(EffectOutput::None)
+    })
+    .unwrap();
+  child.await_active().await.unwrap();
+  let child_ctx = live_slot.lock().unwrap().clone().unwrap();
 
-    // 1. Scheduling cron_in on an already-disposed child Context returns an inactive cancelled handle immediately.
-    let disposed_slot = Arc::new(Mutex::new(None::<Context>));
-    let slot = Arc::clone(&disposed_slot);
-    let dead_child = root
-      .inject(cordis_core::Inject::default(), move |ctx| {
-        *slot.lock().unwrap() = Some(ctx);
-        Ok(EffectOutput::None)
-      })
-      .unwrap();
-    dead_child.await_active().await.unwrap();
-    let dead_ctx = disposed_slot.lock().unwrap().clone().unwrap();
-    dead_child.dispose().await.unwrap();
+  let (child_tx, mut child_rx) = mpsc::unbounded_channel();
+  let (pending_tx, mut pending_rx) = mpsc::unbounded_channel();
+  let (root_tx, mut root_rx) = mpsc::unbounded_channel();
 
-    let dead_fired = Arc::new(AtomicUsize::new(0));
-    let df = Arc::clone(&dead_fired);
-    let h_dead = timer.cron_in(&dead_ctx, CronSchedule::parse("* * * * * *").unwrap(), move || {
-      let df = Arc::clone(&df);
-      async move {
-        df.fetch_add(1, Ordering::SeqCst);
+  let h_child_active = timer.cron_in(&child_ctx, CronSchedule::parse("* * * * * *").unwrap(), move || {
+    let tx = child_tx.clone();
+    async move {
+      let _ = tx.send(());
+    }
+  });
+  let h_root = timer.cron_in(&root, CronSchedule::parse("* * * * * *").unwrap(), move || {
+    let tx = root_tx.clone();
+    async move {
+      let _ = tx.send(());
+    }
+  });
+
+  // Let the 1-second crons fire once, then register a pending child cron before disposing child_ctx.
+  tokio::time::advance(Duration::from_secs(1)).await;
+  recv_tick(&mut child_rx, "child cron initial tick").await;
+  recv_tick(&mut root_rx, "root cron initial tick").await;
+  let h_child_pending = timer.cron_in(&child_ctx, CronSchedule::parse("0 */5 * * * *").unwrap(), move || {
+    let tx = pending_tx.clone();
+    async move {
+      let _ = tx.send(());
+    }
+  });
+  assert_eq!(h_child_active.runs(), 1);
+  assert_eq!(h_child_pending.runs(), 0);
+
+  child.dispose().await.unwrap();
+  assert!(h_child_active.is_cancelled() && !h_child_active.is_active());
+  assert!(h_child_pending.is_cancelled() && !h_child_pending.is_active());
+  assert_eq!(h_child_active.next_run(), None);
+  assert_eq!(h_child_pending.next_run(), None);
+  assert!(timer.jobs_in(&child_ctx).is_empty());
+  assert!(timer.job(h_child_active.id()).is_none());
+  assert!(timer.job(h_child_pending.id()).is_none());
+  assert!(h_root.is_active());
+
+  // Advance 10 minutes: disposed child crons must never fire again; root cron keeps firing.
+  tokio::time::advance(Duration::from_secs(1)).await;
+  recv_tick(&mut root_rx, "root cron tick after child disposal").await;
+  tokio::time::advance(Duration::from_secs(10 * 60)).await;
+  assert!(child_rx.try_recv().is_err());
+  assert!(pending_rx.try_recv().is_err());
+  assert_eq!(h_child_active.runs(), 1);
+  assert_eq!(h_child_pending.runs(), 0);
+  assert!(h_root.runs() >= 2);
+
+  h_root.cancel();
+  root.fiber().dispose().await.unwrap();
+  assert_eq!(timer.active_count(), 0);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn cron_in_panic_isolation_reports_errors_and_keeps_scheduler_healthy() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+  let (err_tx, mut err_rx) = mpsc::unbounded_channel();
+  let ec = Arc::clone(&errors);
+  let _sub = root
+    .on_error(move |rep| {
+      let msg = rep.error.to_string();
+      ec.lock().unwrap().push(msg.clone());
+      let _ = err_tx.send(msg);
+      Ok(())
+    })
+    .unwrap();
+
+  // 1. cron_in (every minute) survives sync and async panics, reports them to Context::report_error, and keeps firing.
+  const ONE_MIN_MS: i64 = 60_000;
+  let (cron_ok_tx, mut cron_ok_rx) = mpsc::unbounded_channel();
+  let cron_calls = Arc::new(AtomicUsize::new(0));
+  let cc = Arc::clone(&cron_calls);
+  let h_cron = timer.cron_in(&root, CronSchedule::parse("0 * * * * *").unwrap(), move || {
+    let n = cc.fetch_add(1, Ordering::SeqCst);
+    if n == 0 {
+      panic!("cron sync boom");
+    }
+    let tx = cron_ok_tx.clone();
+    async move {
+      if n == 1 {
+        panic!("cron async boom");
       }
-    });
-    assert_eq!(h_dead.id(), 0);
-    assert_eq!(h_dead.kind(), None);
-    assert!(h_dead.is_cancelled() && !h_dead.is_active());
-    assert_eq!(h_dead.next_run(), None);
-    assert!(h_dead.next_runs(3).is_empty());
-    assert_eq!(timer.active_count(), 0);
+      let _ = tx.send(n);
+    }
+  });
 
-    tokio::time::advance(Duration::from_secs(5)).await;
-    assert_eq!(dead_fired.load(Ordering::SeqCst), 0);
+  // Tick 1: sync panic inside cron_in callback closure.
+  let first_cron = h_cron.next_run().expect("cron next_run");
+  let first_delta = (first_cron - cordis_core::now_epoch_ms() as i64).max(1) as u64;
+  tokio::time::advance(Duration::from_millis(first_delta)).await;
+  let err_cron_sync = recv_tick(&mut err_rx, "cron_in sync panic report").await;
+  assert!(err_cron_sync.contains("timer cron panicked: cron sync boom"), "unexpected error: {err_cron_sync}");
+  tokio::task::yield_now().await;
+  assert!(h_cron.is_active() && !h_cron.is_cancelled());
+  assert_eq!(h_cron.next_run(), Some(first_cron + ONE_MIN_MS));
 
-    // 2. Disposing a live Context cancels its scheduled cron jobs immediately without firing again,
-    //    while a cron job on the live root Context continues firing normally.
-    let live_slot = Arc::new(Mutex::new(None::<Context>));
-    let lslot = Arc::clone(&live_slot);
-    let child = root
-      .inject(cordis_core::Inject::default(), move |ctx| {
-        *lslot.lock().unwrap() = Some(ctx);
-        Ok(EffectOutput::None)
-      })
-      .unwrap();
-    child.await_active().await.unwrap();
-    let child_ctx = live_slot.lock().unwrap().clone().unwrap();
-
-    let (child_tx, mut child_rx) = mpsc::unbounded_channel();
-    let (pending_tx, mut pending_rx) = mpsc::unbounded_channel();
-    let (root_tx, mut root_rx) = mpsc::unbounded_channel();
-
-    let h_child_active = timer.cron_in(&child_ctx, CronSchedule::parse("* * * * * *").unwrap(), move || {
-      let tx = child_tx.clone();
-      async move {
-        let _ = tx.send(());
-      }
-    });
-    let h_root = timer.cron_in(&root, CronSchedule::parse("* * * * * *").unwrap(), move || {
-      let tx = root_tx.clone();
-      async move {
-        let _ = tx.send(());
-      }
-    });
-
-    // Let the 1-second crons fire once, then register a pending child cron before disposing child_ctx.
-    tokio::time::advance(Duration::from_secs(1)).await;
-    recv_tick(&mut child_rx, "child cron initial tick").await;
-    recv_tick(&mut root_rx, "root cron initial tick").await;
-    let h_child_pending = timer.cron_in(&child_ctx, CronSchedule::parse("0 */5 * * * *").unwrap(), move || {
-      let tx = pending_tx.clone();
-      async move {
-        let _ = tx.send(());
-      }
-    });
-    assert_eq!(h_child_active.runs(), 1);
-    assert_eq!(h_child_pending.runs(), 0);
-
-    child.dispose().await.unwrap();
-    assert!(h_child_active.is_cancelled() && !h_child_active.is_active());
-    assert!(h_child_pending.is_cancelled() && !h_child_pending.is_active());
-    assert_eq!(h_child_active.next_run(), None);
-    assert_eq!(h_child_pending.next_run(), None);
-    assert!(timer.jobs_in(&child_ctx).is_empty());
-    assert!(timer.job(h_child_active.id()).is_none());
-    assert!(timer.job(h_child_pending.id()).is_none());
-    assert!(h_root.is_active());
-
-    // Advance 10 minutes: disposed child crons must never fire again; root cron keeps firing.
-    tokio::time::advance(Duration::from_secs(1)).await;
-    recv_tick(&mut root_rx, "root cron tick after child disposal").await;
-    tokio::time::advance(Duration::from_secs(10 * 60)).await;
-    assert!(child_rx.try_recv().is_err());
-    assert!(pending_rx.try_recv().is_err());
-    assert_eq!(h_child_active.runs(), 1);
-    assert_eq!(h_child_pending.runs(), 0);
-    assert!(h_root.runs() >= 2);
-
-    h_root.cancel();
-    root.fiber().dispose().await.unwrap();
-    assert_eq!(timer.active_count(), 0);
-  }
-
-  #[tokio::test(start_paused = true)]
-  async fn cron_in_panic_isolation_reports_errors_and_keeps_scheduler_healthy() {
-    let root = Context::new();
-    let timer = TimerService;
-
-    let errors = Arc::new(Mutex::new(Vec::<String>::new()));
-    let (err_tx, mut err_rx) = mpsc::unbounded_channel();
-    let ec = Arc::clone(&errors);
-    let _sub = root
-      .on_error(move |rep| {
-        let msg = rep.error.to_string();
-        ec.lock().unwrap().push(msg.clone());
-        let _ = err_tx.send(msg);
-        Ok(())
-      })
-      .unwrap();
-
-    // 1. cron_in (every minute) survives sync and async panics, reports them to Context::report_error, and keeps firing.
-    const ONE_MIN_MS: i64 = 60_000;
-    let (cron_ok_tx, mut cron_ok_rx) = mpsc::unbounded_channel();
-    let cron_calls = Arc::new(AtomicUsize::new(0));
-    let cc = Arc::clone(&cron_calls);
-    let h_cron = timer.cron_in(&root, CronSchedule::parse("0 * * * * *").unwrap(), move || {
-      let n = cc.fetch_add(1, Ordering::SeqCst);
+  // 2. While cron_in is scheduled 60s out, concurrent panicking after_in & every_in run on the same scheduler.
+  let h_after_panic = timer.after_in(&root, Duration::from_millis(50), async {
+    panic!("after concurrent boom");
+  });
+  let every_calls = Arc::new(AtomicUsize::new(0));
+  let evc = Arc::clone(&every_calls);
+  let (every_ok_tx, mut every_ok_rx) = mpsc::unbounded_channel();
+  let h_every_panic = timer.every_in(&root, Duration::from_millis(100), move || {
+    let n = evc.fetch_add(1, Ordering::SeqCst);
+    let tx = every_ok_tx.clone();
+    async move {
       if n == 0 {
-        panic!("cron sync boom");
+        panic!("every concurrent boom");
       }
-      let tx = cron_ok_tx.clone();
-      async move {
-        if n == 1 {
-          panic!("cron async boom");
-        }
-        let _ = tx.send(n);
-      }
-    });
-
-    // Tick 1: sync panic inside cron_in callback closure.
-    let first_cron = h_cron.next_run().expect("cron next_run");
-    let first_delta = (first_cron - cordis_core::now_epoch_ms() as i64).max(1) as u64;
-    tokio::time::advance(Duration::from_millis(first_delta)).await;
-    let err_cron_sync = recv_tick(&mut err_rx, "cron_in sync panic report").await;
-    assert!(err_cron_sync.contains("timer cron panicked: cron sync boom"), "unexpected error: {err_cron_sync}");
-    tokio::task::yield_now().await;
-    assert!(h_cron.is_active() && !h_cron.is_cancelled());
-    assert_eq!(h_cron.next_run(), Some(first_cron + ONE_MIN_MS));
-
-    // 2. While cron_in is scheduled 60s out, concurrent panicking after_in & every_in run on the same scheduler.
-    let h_after_panic = timer.after_in(&root, Duration::from_millis(50), async {
-      panic!("after concurrent boom");
-    });
-    let every_calls = Arc::new(AtomicUsize::new(0));
-    let evc = Arc::clone(&every_calls);
-    let (every_ok_tx, mut every_ok_rx) = mpsc::unbounded_channel();
-    let h_every_panic = timer.every_in(&root, Duration::from_millis(100), move || {
-      let n = evc.fetch_add(1, Ordering::SeqCst);
-      let tx = every_ok_tx.clone();
-      async move {
-        if n == 0 {
-          panic!("every concurrent boom");
-        }
-        let _ = tx.send(n);
-      }
-    });
-
-    tokio::time::advance(Duration::from_millis(50)).await;
-    let err_after = recv_tick(&mut err_rx, "after_in panic report").await;
-    assert!(err_after.contains("timer after panicked: after concurrent boom"), "unexpected error: {err_after}");
-    assert!(h_after_panic.is_cancelled() && !h_after_panic.is_active());
-
-    tokio::time::advance(Duration::from_millis(50)).await;
-    let err_every = recv_tick(&mut err_rx, "every_in panic report").await;
-    assert!(err_every.contains("timer every panicked: every concurrent boom"), "unexpected error: {err_every}");
-    assert!(h_every_panic.is_active());
-
-    tokio::time::advance(Duration::from_millis(100)).await;
-    assert_eq!(recv_tick(&mut every_ok_rx, "every_in recovery tick").await, 1);
-    h_every_panic.cancel();
-
-    // Tick 2: async panic inside cron_in future; scheduler must keep cron_in alive and advance cursor.
-    tokio::time::advance(Duration::from_millis((ONE_MIN_MS - 200) as u64)).await;
-    let err_cron_async = recv_tick(&mut err_rx, "cron_in async panic report").await;
-    assert!(err_cron_async.contains("timer cron panicked: cron async boom"), "unexpected error: {err_cron_async}");
-    tokio::task::yield_now().await;
-    assert!(h_cron.is_active() && !h_cron.is_cancelled());
-    assert_eq!(h_cron.next_run(), Some(first_cron + 2 * ONE_MIN_MS));
-
-    // Ticks 3 & 4: healthy subsequent cron ticks succeed cleanly.
-    tokio::time::advance(Duration::from_millis(ONE_MIN_MS as u64)).await;
-    assert_eq!(recv_tick(&mut cron_ok_rx, "cron_in healthy tick 3").await, 2);
-    assert_eq!(h_cron.next_run(), Some(first_cron + 3 * ONE_MIN_MS));
-
-    tokio::time::advance(Duration::from_millis(ONE_MIN_MS as u64)).await;
-    assert_eq!(recv_tick(&mut cron_ok_rx, "cron_in healthy tick 4").await, 3);
-    assert_eq!(h_cron.runs(), 4);
-    assert_eq!(cron_calls.load(Ordering::SeqCst), 4);
-    assert_eq!(errors.lock().unwrap().len(), 4);
-
-    h_cron.cancel();
-    root.fiber().dispose().await.unwrap();
-    assert_eq!(timer.active_count(), 0);
-  }
-
-  async fn wait_for_alive_tasks(metrics: &tokio::runtime::RuntimeMetrics, expected: usize, context: &str) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while metrics.num_alive_tasks() != expected {
-      assert!(std::time::Instant::now() < deadline, "timed out waiting for {context}: expected {expected} alive tasks, got {}", metrics.num_alive_tasks());
-      tokio::task::yield_now().await;
+      let _ = tx.send(n);
     }
+  });
+
+  tokio::time::advance(Duration::from_millis(50)).await;
+  let err_after = recv_tick(&mut err_rx, "after_in panic report").await;
+  assert!(err_after.contains("timer after panicked: after concurrent boom"), "unexpected error: {err_after}");
+  assert!(h_after_panic.is_cancelled() && !h_after_panic.is_active());
+
+  tokio::time::advance(Duration::from_millis(50)).await;
+  let err_every = recv_tick(&mut err_rx, "every_in panic report").await;
+  assert!(err_every.contains("timer every panicked: every concurrent boom"), "unexpected error: {err_every}");
+  assert!(h_every_panic.is_active());
+
+  tokio::time::advance(Duration::from_millis(100)).await;
+  assert_eq!(recv_tick(&mut every_ok_rx, "every_in recovery tick").await, 1);
+  h_every_panic.cancel();
+
+  // Tick 2: async panic inside cron_in future; scheduler must keep cron_in alive and advance cursor.
+  tokio::time::advance(Duration::from_millis((ONE_MIN_MS - 200) as u64)).await;
+  let err_cron_async = recv_tick(&mut err_rx, "cron_in async panic report").await;
+  assert!(err_cron_async.contains("timer cron panicked: cron async boom"), "unexpected error: {err_cron_async}");
+  tokio::task::yield_now().await;
+  assert!(h_cron.is_active() && !h_cron.is_cancelled());
+  assert_eq!(h_cron.next_run(), Some(first_cron + 2 * ONE_MIN_MS));
+
+  // Ticks 3 & 4: healthy subsequent cron ticks succeed cleanly.
+  tokio::time::advance(Duration::from_millis(ONE_MIN_MS as u64)).await;
+  assert_eq!(recv_tick(&mut cron_ok_rx, "cron_in healthy tick 3").await, 2);
+  assert_eq!(h_cron.next_run(), Some(first_cron + 3 * ONE_MIN_MS));
+
+  tokio::time::advance(Duration::from_millis(ONE_MIN_MS as u64)).await;
+  assert_eq!(recv_tick(&mut cron_ok_rx, "cron_in healthy tick 4").await, 3);
+  assert_eq!(h_cron.runs(), 4);
+  assert_eq!(cron_calls.load(Ordering::SeqCst), 4);
+  assert_eq!(errors.lock().unwrap().len(), 4);
+
+  h_cron.cancel();
+  root.fiber().dispose().await.unwrap();
+  assert_eq!(timer.active_count(), 0);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn wait_for_alive_tasks(metrics: &tokio::runtime::RuntimeMetrics, expected: usize, context: &str) {
+  let deadline = std::time::Instant::now() + Duration::from_secs(5);
+  while metrics.num_alive_tasks() != expected {
+    assert!(std::time::Instant::now() < deadline, "timed out waiting for {context}: expected {expected} alive tasks, got {}", metrics.num_alive_tasks());
+    tokio::task::yield_now().await;
   }
+}
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-  async fn multithreaded_driver_exit_never_spawns_duplicate_drivers() {
-    let handle = tokio::runtime::Handle::current();
-    let metrics = handle.metrics();
-    let root = Context::new();
-    let timer = TimerService;
-    let baseline = metrics.num_alive_tasks();
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multithreaded_driver_exit_never_spawns_duplicate_drivers() {
+  let handle = tokio::runtime::Handle::current();
+  let metrics = handle.metrics();
+  let root = Context::new();
+  let timer = TimerService;
+  let baseline = metrics.num_alive_tasks();
 
-    const ROUNDS: usize = 60;
-    const WORKERS: usize = 4;
-    const OPS_PER_WORKER: usize = 8;
-    let fired = Arc::new(AtomicUsize::new(0));
+  const ROUNDS: usize = 60;
+  const WORKERS: usize = 4;
+  const OPS_PER_WORKER: usize = 8;
+  let fired = Arc::new(AtomicUsize::new(0));
 
-    for round in 0..ROUNDS {
-      let barrier = Arc::new(tokio::sync::Barrier::new(WORKERS));
-      let (done_tx, mut done_rx) = mpsc::unbounded_channel();
-      let mut joins = Vec::with_capacity(WORKERS);
+  for round in 0..ROUNDS {
+    let barrier = Arc::new(tokio::sync::Barrier::new(WORKERS));
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel();
+    let mut joins = Vec::with_capacity(WORKERS);
 
-      for worker in 0..WORKERS {
-        let b = Arc::clone(&barrier);
-        let ctx = root.clone();
-        let fired = Arc::clone(&fired);
-        let tx = done_tx.clone();
-        joins.push(tokio::spawn(async move {
-          b.wait().await;
-          for i in 0..OPS_PER_WORKER {
-            // Interleave schedule+immediate-cancel (forcing idle driver exit) with zero-delay fires.
-            let ephemeral = timer.after_in(&ctx, Duration::from_secs(60), async {});
-            ephemeral.cancel();
-
-            let f = Arc::clone(&fired);
-            let tx_i = tx.clone();
-            let _h = timer.after_in(&ctx, Duration::ZERO, async move {
-              f.fetch_add(1, Ordering::SeqCst);
-              let _ = tx_i.send((worker, i));
-            });
-
-            if (round + worker + i) % 3 == 0 {
-              let h_rep = timer.every_in(&ctx, Duration::from_secs(60), || async {});
-              let _ = h_rep.pause();
-              let _ = h_rep.resume();
-              h_rep.cancel();
-            }
-          }
-        }));
-      }
-      drop(done_tx);
-
-      for j in joins {
-        j.await.expect("worker task must not panic");
-      }
-      for _ in 0..(WORKERS * OPS_PER_WORKER) {
-        recv_tick(&mut done_rx, "multithreaded zero-delay after_in").await;
-      }
-
-      // Hold a single long-lived sentinel job: strictly one driver task may be alive.
-      let sentinel = timer.after_in(&root, Duration::from_secs(3600), async {});
-      assert!(sentinel.is_active());
-      assert!(timer.job(sentinel.id()).is_some());
-      wait_for_alive_tasks(&metrics, baseline + 1, "single driver task with sentinel active").await;
-      assert_eq!(timer.active_count(), 1);
-
-      sentinel.cancel();
-      assert_eq!(timer.active_count(), 0);
-      wait_for_alive_tasks(&metrics, baseline, "driver exit after sentinel cancel").await;
-    }
-
-    assert_eq!(fired.load(Ordering::SeqCst), ROUNDS * WORKERS * OPS_PER_WORKER);
-    assert_eq!(timer.active_count(), 0);
-    root.fiber().dispose().await.unwrap();
-    wait_for_alive_tasks(&metrics, baseline, "clean shutdown with zero leaked drivers").await;
-  }
-
-  #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-  async fn multithreaded_driver_exit_never_hides_active_jobs_from_introspection() {
-    let rt_handle = tokio::runtime::Handle::current();
-    let metrics = rt_handle.metrics();
-    let root = Context::new();
-    let timer = TimerService;
-    let baseline = metrics.num_alive_tasks();
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let mut churn_threads = Vec::new();
-    for _ in 0..2 {
-      let stop = Arc::clone(&stop);
+    for worker in 0..WORKERS {
+      let b = Arc::clone(&barrier);
       let ctx = root.clone();
-      let h = rt_handle.clone();
-      churn_threads.push(std::thread::spawn(move || {
-        let _guard = h.enter();
-        while !stop.load(Ordering::Acquire) {
-          let job = timer.after_in(&ctx, Duration::from_secs(60), async {});
-          job.cancel();
-          std::thread::yield_now();
+      let fired = Arc::clone(&fired);
+      let tx = done_tx.clone();
+      joins.push(tokio::spawn(async move {
+        b.wait().await;
+        for i in 0..OPS_PER_WORKER {
+          // Interleave schedule+immediate-cancel (forcing idle driver exit) with zero-delay fires.
+          let ephemeral = timer.after_in(&ctx, Duration::from_secs(60), async {});
+          ephemeral.cancel();
+
+          let f = Arc::clone(&fired);
+          let tx_i = tx.clone();
+          let _h = timer.after_in(&ctx, Duration::ZERO, async move {
+            f.fetch_add(1, Ordering::SeqCst);
+            let _ = tx_i.send((worker, i));
+          });
+
+          if (round + worker + i) % 3 == 0 {
+            let h_rep = timer.every_in(&ctx, Duration::from_secs(60), || async {});
+            let _ = h_rep.pause();
+            let _ = h_rep.resume();
+            h_rep.cancel();
+          }
         }
       }));
     }
+    drop(done_tx);
 
-    let mut churn_tasks = Vec::new();
-    for _ in 0..2 {
-      let stop = Arc::clone(&stop);
-      let ctx = root.clone();
-      churn_tasks.push(tokio::spawn(async move {
-        while !stop.load(Ordering::Acquire) {
-          let job = timer.after_in(&ctx, Duration::from_secs(60), async {});
-          job.cancel();
-          tokio::task::yield_now().await;
-        }
-      }));
+    for j in joins {
+      j.await.expect("worker task must not panic");
+    }
+    for _ in 0..(WORKERS * OPS_PER_WORKER) {
+      recv_tick(&mut done_rx, "multithreaded zero-delay after_in").await;
     }
 
-    let cron = CronSchedule::parse("0 0 0 1 1 *").unwrap();
-    for _ in 0..300 {
-      let h_after = timer.after_in(&root, Duration::from_secs(3600), async {});
-      let h_every = timer.every_in(&root, Duration::from_secs(3600), || async {});
-      let h_cron = timer.cron_in(&root, cron.clone(), || async {});
-
-      let all_jobs = timer.jobs();
-      let fiber_jobs = timer.jobs_in(&root);
-      let count = timer.active_count();
-      assert!(count >= 3, "expected at least 3 active jobs, got {count}");
-
-      for h in [&h_after, &h_every, &h_cron] {
-        assert!(h.is_active(), "newly scheduled job {} must be active", h.id());
-        assert!(timer.job(h.id()).is_some(), "active job {} must not be hidden from TimerService::job", h.id());
-        assert!(all_jobs.iter().any(|j| j.id() == h.id()), "active job {} must not be hidden from TimerService::jobs", h.id());
-        assert!(fiber_jobs.iter().any(|j| j.id() == h.id()), "active job {} must not be hidden from TimerService::jobs_in", h.id());
-      }
-
-      h_after.cancel();
-      h_every.cancel();
-      h_cron.cancel();
-      tokio::task::yield_now().await;
-    }
-
-    stop.store(true, Ordering::Release);
-    for t in churn_threads {
-      t.join().expect("churn thread must not panic");
-    }
-    for task in churn_tasks {
-      task.await.expect("churn task must not panic");
-    }
-
-    assert_eq!(timer.active_count(), 0);
-    assert!(timer.jobs().is_empty());
-    assert!(timer.jobs_in(&root).is_empty());
-    wait_for_alive_tasks(&metrics, baseline, "driver exit after introspection race test").await;
-    root.fiber().dispose().await.unwrap();
-  }
-
-  #[tokio::test(start_paused = true)]
-  async fn trigger_dedup_jobs_in_ordering_active_count_and_concurrent_disposal() {
-    let root = Context::new();
-    let timer = TimerService;
-
-    // 1. O(1) trigger_queued dedup: duplicate trigger() before driver pops returns false; re-trigger after completion succeeds.
-    let (trig_tx, mut trig_rx) = mpsc::unbounded_channel();
-    let h_trig = timer.every_in(&root, Duration::from_secs(3600), move || {
-      let tx = trig_tx.clone();
-      async move {
-        let _ = tx.send(());
-      }
-    });
-    assert!(h_trig.trigger(), "first manual trigger must be accepted");
-    assert!(!h_trig.trigger(), "duplicate queued manual trigger must be rejected");
-    recv_tick(&mut trig_rx, "first manual trigger").await;
-    // Yield so complete_repeat_job re-arms callback.
-    tokio::task::yield_now().await;
-    assert!(h_trig.trigger(), "trigger after completion must be accepted again");
-    recv_tick(&mut trig_rx, "second manual trigger").await;
-    h_trig.cancel();
-    assert_eq!(timer.active_count(), 0);
-
-    // 2. jobs_in returns strictly sorted job IDs per fiber and active_count tracks insert/cancel/oneshot accurately.
-    let c1_slot = Arc::new(Mutex::new(None::<Context>));
-    let c2_slot = Arc::new(Mutex::new(None::<Context>));
-    let (c1s, c2s) = (Arc::clone(&c1_slot), Arc::clone(&c2_slot));
-    let f1 = root
-      .inject(cordis_core::Inject::default(), move |ctx| {
-        *c1s.lock().unwrap() = Some(ctx);
-        Ok(EffectOutput::None)
-      })
-      .unwrap();
-    let f2 = root
-      .inject(cordis_core::Inject::default(), move |ctx| {
-        *c2s.lock().unwrap() = Some(ctx);
-        Ok(EffectOutput::None)
-      })
-      .unwrap();
-    f1.await_active().await.unwrap();
-    f2.await_active().await.unwrap();
-    let ctx1 = c1_slot.lock().unwrap().clone().unwrap();
-    let ctx2 = c2_slot.lock().unwrap().clone().unwrap();
-
-    let h1a = timer.after_in(&ctx1, Duration::from_secs(60), async {});
-    let h2a = timer.after_in(&ctx2, Duration::from_secs(60), async {});
-    let h1b = timer.every_in(&ctx1, Duration::from_secs(60), || async {});
-    let (shot_tx, mut shot_rx) = mpsc::unbounded_channel();
-    let h1c = timer.after_in(&ctx1, Duration::from_millis(10), async move {
-      let _ = shot_tx.send(());
-    });
-    assert_eq!(timer.active_count(), 4);
-    let f1_ids: Vec<u64> = timer.jobs_in(&ctx1).into_iter().map(|h| h.id()).collect();
-    assert_eq!(f1_ids, vec![h1a.id(), h1b.id(), h1c.id()]);
-    let f2_ids: Vec<u64> = timer.jobs_in(&ctx2).into_iter().map(|h| h.id()).collect();
-    assert_eq!(f2_ids, vec![h2a.id()]);
-
-    tokio::time::advance(Duration::from_millis(10)).await;
-    recv_tick(&mut shot_rx, "oneshot fire").await;
-    assert_eq!(timer.active_count(), 3);
-    assert_eq!(timer.jobs_in(&ctx1).into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![h1a.id(), h1b.id()]);
-
-    // 3. Disposing fiber 1 evicts all its jobs from jobs_in and decrements active_count accurately.
-    f1.dispose().await.unwrap();
-    assert!(timer.jobs_in(&ctx1).is_empty());
-    assert_eq!(timer.active_count(), 1);
-    assert_eq!(timer.jobs_in(&ctx2).into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![h2a.id()]);
-
-    // 4. Scheduling on already-disposed fiber returns cancelled handle and never bumps active_count.
-    let h_dead = timer.after_in(&ctx1, Duration::from_millis(5), async {});
-    assert!(h_dead.is_cancelled() && !h_dead.is_active());
-    assert_eq!(timer.active_count(), 1);
-
-    f2.dispose().await.unwrap();
-    assert_eq!(timer.active_count(), 0);
-    assert!(timer.jobs().is_empty());
-    root.fiber().dispose().await.unwrap();
-  }
-
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn repeating_timer_completion_lock_ordering_prevents_trigger_and_resume_races() {
-    let root = Context::new();
-    let timer = TimerService;
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let completed = Arc::new(AtomicUsize::new(0));
-
-    let (e_cl, r_cl, c_cl) = (Arc::clone(&entered), Arc::clone(&release), Arc::clone(&completed));
-    let handle = timer.every_in(&root, Duration::from_secs(3600), move || {
-      let (e, r, c) = (Arc::clone(&e_cl), Arc::clone(&r_cl), Arc::clone(&c_cl));
-      async move {
-        e.notify_one();
-        r.notified().await;
-        c.fetch_add(1, Ordering::AcqRel);
-      }
-    });
-
-    // Repeatedly release an in-flight callback while concurrently racing trigger() and pause()/resume()
-    // across worker threads to verify FLAG_RUNNING is never cleared before callback restoration.
-    let mut expected = 0usize;
-    for round in 1..=40 {
-      assert!(handle.trigger() || handle.is_running());
-      entered.notified().await;
-      assert!(handle.is_running());
-
-      let h_race = handle.clone();
-      let racer = tokio::spawn(async move {
-        for _ in 0..64 {
-          if h_race.pause() {
-            let _ = h_race.resume();
-          }
-          tokio::task::yield_now().await;
-        }
-      });
-
-      expected += 1;
-      release.notify_one();
-      racer.await.unwrap();
-
-      // Wait until the round's callback finishes and FLAG_RUNNING is cleared under the lock.
-      while completed.load(Ordering::Acquire) < expected || handle.is_running() {
-        tokio::task::yield_now().await;
-      }
-      assert!(handle.is_active(), "repeating timer must remain active after round {round}");
-      // Immediately after !is_running(), callback slot must already be restored so trigger() succeeds.
-      assert!(handle.trigger(), "callback slot must be restored when FLAG_RUNNING clears (round {round})");
-      entered.notified().await;
-      tokio::task::yield_now().await;
-      assert!(handle.is_running(), "newly triggered invocation must remain marked running (round {round})");
-      expected += 1;
-      release.notify_one();
-      while completed.load(Ordering::Acquire) < expected || handle.is_running() {
-        tokio::task::yield_now().await;
-      }
-    }
-
-    handle.cancel();
-    root.fiber().dispose().await.unwrap();
-    assert_eq!(timer.active_count(), 0);
-  }
-
-  #[tokio::test(start_paused = true)]
-  async fn oneshot_in_flight_visibility_completion_and_pause_rejection() {
-    let metrics = tokio::runtime::Handle::current().metrics();
-    let baseline = metrics.num_alive_tasks();
-    let root = Context::new();
-    let timer = TimerService;
-
-    let child_ctx_slot = Arc::new(Mutex::new(None::<Context>));
-    let slot = Arc::clone(&child_ctx_slot);
-    let child = root
-      .inject(cordis_core::Inject::default(), move |ctx| {
-        *slot.lock().unwrap() = Some(ctx);
-        Ok(EffectOutput::None)
-      })
-      .unwrap();
-    child.await_active().await.unwrap();
-    let child_ctx = child_ctx_slot.lock().unwrap().clone().unwrap();
-
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let (e_cl, r_cl) = (Arc::clone(&entered), Arc::clone(&release));
-    let handle = timer.after_in(&child_ctx, Duration::from_millis(20), async move {
-      e_cl.notify_one();
-      r_cl.notified().await;
-    });
-
-    tokio::time::advance(Duration::from_millis(20)).await;
-    entered.notified().await;
-
-    // While the async callback is running, the one-shot job must remain visible across all service APIs.
-    assert!(handle.is_active());
-    assert!(handle.is_running());
-    assert!(!handle.is_cancelled());
-    assert_eq!(timer.active_count(), 1);
-    assert!(timer.job(handle.id()).is_some_and(|h| h.id() == handle.id() && h.is_running()));
-    assert_eq!(timer.jobs().into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![handle.id()]);
-    assert_eq!(timer.jobs_in(&child_ctx).into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![handle.id()]);
-    assert!(timer.jobs_in(&root).is_empty());
-
-    // Pausing or re-triggering a running one-shot timer must be rejected.
-    assert!(!handle.pause(), "pause() must return false on a running one-shot timer");
-    assert!(!handle.is_paused());
-    assert!(!handle.trigger(), "trigger() must return false on a running one-shot timer");
-
-    // Normal completion evicts the job and wakes the idle driver to exit cleanly.
-    release.notify_one();
-    while handle.is_running() {
-      tokio::task::yield_now().await;
-    }
-
-    assert!(!handle.is_active());
-    assert!(!handle.is_running());
-    assert!(!handle.is_cancelled());
-    assert_eq!(handle.runs(), 1);
-    assert_eq!(timer.active_count(), 0);
-    assert!(timer.job(handle.id()).is_none());
-    assert!(timer.jobs().is_empty());
-    assert!(timer.jobs_in(&child_ctx).is_empty());
-    wait_for_alive_tasks(&metrics, baseline, "driver exit after oneshot normal completion").await;
-
-    root.fiber().dispose().await.unwrap();
-  }
-
-  #[tokio::test(start_paused = true)]
-  async fn oneshot_in_flight_panic_and_cancellation_evict_and_wake_driver() {
-    let metrics = tokio::runtime::Handle::current().metrics();
-    let baseline = metrics.num_alive_tasks();
-    let root = Context::new();
-    let timer = TimerService;
-
-    let (err_tx, mut err_rx) = mpsc::unbounded_channel();
-    let _err_sub = root
-      .on_error(move |rep| {
-        let _ = err_tx.send(rep.error.to_string());
-        Ok(())
-      })
-      .unwrap();
-
-    // 1. Panicking one-shot callback stays visible while in-flight, then evicts and wakes the driver on panic.
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let (e_cl, r_cl) = (Arc::clone(&entered), Arc::clone(&release));
-    let h_panic = timer.after_in(&root, Duration::from_millis(10), async move {
-      e_cl.notify_one();
-      r_cl.notified().await;
-      panic!("oneshot in-flight boom");
-    });
-
-    tokio::time::advance(Duration::from_millis(10)).await;
-    entered.notified().await;
-    assert!(h_panic.is_active() && h_panic.is_running());
-    assert_eq!(timer.active_count(), 1);
-    assert!(timer.job(h_panic.id()).is_some());
-    assert_eq!(timer.jobs().into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![h_panic.id()]);
-    assert_eq!(timer.jobs_in(&root).into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![h_panic.id()]);
-    assert!(!h_panic.pause());
-
-    release.notify_one();
-    let msg = recv_tick(&mut err_rx, "oneshot panic error event").await;
-    assert!(msg.contains("oneshot in-flight boom"), "unexpected panic message: {msg}");
-    while h_panic.is_running() {
-      tokio::task::yield_now().await;
-    }
-
-    assert!(!h_panic.is_active());
-    assert!(!h_panic.is_running());
-    assert!(h_panic.is_cancelled());
-    assert_eq!(timer.active_count(), 0);
-    assert!(timer.job(h_panic.id()).is_none());
-    assert!(timer.jobs().is_empty());
-    assert!(timer.jobs_in(&root).is_empty());
-    wait_for_alive_tasks(&metrics, baseline, "driver exit after oneshot panic").await;
-
-    // 2. Cancelling an in-flight one-shot timer decrements active_count exactly once and preserves sibling jobs.
+    // Hold a single long-lived sentinel job: strictly one driver task may be alive.
     let sentinel = timer.after_in(&root, Duration::from_secs(3600), async {});
-    let entered_cancel = Arc::new(tokio::sync::Notify::new());
-    let ec = Arc::clone(&entered_cancel);
-    let h_cancel = timer.after_in(&root, Duration::from_millis(10), async move {
-      ec.notify_one();
-      std::future::pending::<()>().await;
-    });
-
-    tokio::time::advance(Duration::from_millis(10)).await;
-    entered_cancel.notified().await;
-    assert!(h_cancel.is_active() && h_cancel.is_running());
-    assert_eq!(timer.active_count(), 2);
-    assert!(timer.job(h_cancel.id()).is_some());
-    assert_eq!(timer.jobs_in(&root).into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![sentinel.id(), h_cancel.id()]);
-    assert!(!h_cancel.pause());
-
-    h_cancel.cancel();
-    assert!(h_cancel.is_cancelled() && !h_cancel.is_active());
-    assert_eq!(timer.active_count(), 1);
-    assert!(timer.job(h_cancel.id()).is_none());
-
-    while h_cancel.is_running() {
-      tokio::task::yield_now().await;
-    }
-
-    // CallbackExitGuard::drop after cancel must not double-decrement active_count.
-    assert_eq!(timer.active_count(), 1);
-    assert_eq!(timer.jobs().into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![sentinel.id()]);
+    assert!(sentinel.is_active());
     assert!(timer.job(sentinel.id()).is_some());
+    wait_for_alive_tasks(&metrics, baseline + 1, "single driver task with sentinel active").await;
+    assert_eq!(timer.active_count(), 1);
 
     sentinel.cancel();
     assert_eq!(timer.active_count(), 0);
-    assert!(timer.jobs().is_empty());
-    wait_for_alive_tasks(&metrics, baseline, "driver exit after oneshot cancellation").await;
-
-    root.fiber().dispose().await.unwrap();
+    wait_for_alive_tasks(&metrics, baseline, "driver exit after sentinel cancel").await;
   }
+
+  assert_eq!(fired.load(Ordering::SeqCst), ROUNDS * WORKERS * OPS_PER_WORKER);
+  assert_eq!(timer.active_count(), 0);
+  root.fiber().dispose().await.unwrap();
+  wait_for_alive_tasks(&metrics, baseline, "clean shutdown with zero leaked drivers").await;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multithreaded_driver_exit_never_hides_active_jobs_from_introspection() {
+  let rt_handle = tokio::runtime::Handle::current();
+  let metrics = rt_handle.metrics();
+  let root = Context::new();
+  let timer = TimerService;
+  let baseline = metrics.num_alive_tasks();
+
+  let stop = Arc::new(AtomicBool::new(false));
+  let mut churn_threads = Vec::new();
+  for _ in 0..2 {
+    let stop = Arc::clone(&stop);
+    let ctx = root.clone();
+    let h = rt_handle.clone();
+    churn_threads.push(std::thread::spawn(move || {
+      let _guard = h.enter();
+      while !stop.load(Ordering::Acquire) {
+        let job = timer.after_in(&ctx, Duration::from_secs(60), async {});
+        job.cancel();
+        std::thread::yield_now();
+      }
+    }));
+  }
+
+  let mut churn_tasks = Vec::new();
+  for _ in 0..2 {
+    let stop = Arc::clone(&stop);
+    let ctx = root.clone();
+    churn_tasks.push(tokio::spawn(async move {
+      while !stop.load(Ordering::Acquire) {
+        let job = timer.after_in(&ctx, Duration::from_secs(60), async {});
+        job.cancel();
+        tokio::task::yield_now().await;
+      }
+    }));
+  }
+
+  let cron = CronSchedule::parse("0 0 0 1 1 *").unwrap();
+  for _ in 0..300 {
+    let h_after = timer.after_in(&root, Duration::from_secs(3600), async {});
+    let h_every = timer.every_in(&root, Duration::from_secs(3600), || async {});
+    let h_cron = timer.cron_in(&root, cron.clone(), || async {});
+
+    let all_jobs = timer.jobs();
+    let fiber_jobs = timer.jobs_in(&root);
+    let count = timer.active_count();
+    assert!(count >= 3, "expected at least 3 active jobs, got {count}");
+
+    for h in [&h_after, &h_every, &h_cron] {
+      assert!(h.is_active(), "newly scheduled job {} must be active", h.id());
+      assert!(timer.job(h.id()).is_some(), "active job {} must not be hidden from TimerService::job", h.id());
+      assert!(all_jobs.iter().any(|j| j.id() == h.id()), "active job {} must not be hidden from TimerService::jobs", h.id());
+      assert!(fiber_jobs.iter().any(|j| j.id() == h.id()), "active job {} must not be hidden from TimerService::jobs_in", h.id());
+    }
+
+    h_after.cancel();
+    h_every.cancel();
+    h_cron.cancel();
+    tokio::task::yield_now().await;
+  }
+
+  stop.store(true, Ordering::Release);
+  for t in churn_threads {
+    t.join().expect("churn thread must not panic");
+  }
+  for task in churn_tasks {
+    task.await.expect("churn task must not panic");
+  }
+
+  assert_eq!(timer.active_count(), 0);
+  assert!(timer.jobs().is_empty());
+  assert!(timer.jobs_in(&root).is_empty());
+  wait_for_alive_tasks(&metrics, baseline, "driver exit after introspection race test").await;
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn trigger_dedup_jobs_in_ordering_active_count_and_concurrent_disposal() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  // 1. O(1) trigger_queued dedup: duplicate trigger() before driver pops returns false; re-trigger after completion succeeds.
+  let (trig_tx, mut trig_rx) = mpsc::unbounded_channel();
+  let h_trig = timer.every_in(&root, Duration::from_secs(3600), move || {
+    let tx = trig_tx.clone();
+    async move {
+      let _ = tx.send(());
+    }
+  });
+  assert!(h_trig.trigger(), "first manual trigger must be accepted");
+  assert!(!h_trig.trigger(), "duplicate queued manual trigger must be rejected");
+  recv_tick(&mut trig_rx, "first manual trigger").await;
+  // Yield so complete_repeat_job re-arms callback.
+  tokio::task::yield_now().await;
+  assert!(h_trig.trigger(), "trigger after completion must be accepted again");
+  recv_tick(&mut trig_rx, "second manual trigger").await;
+  h_trig.cancel();
+  assert_eq!(timer.active_count(), 0);
+
+  // 2. jobs_in returns strictly sorted job IDs per fiber and active_count tracks insert/cancel/oneshot accurately.
+  let c1_slot = Arc::new(Mutex::new(None::<Context>));
+  let c2_slot = Arc::new(Mutex::new(None::<Context>));
+  let (c1s, c2s) = (Arc::clone(&c1_slot), Arc::clone(&c2_slot));
+  let f1 = root
+    .inject(cordis_core::Inject::default(), move |ctx| {
+      *c1s.lock().unwrap() = Some(ctx);
+      Ok(EffectOutput::None)
+    })
+    .unwrap();
+  let f2 = root
+    .inject(cordis_core::Inject::default(), move |ctx| {
+      *c2s.lock().unwrap() = Some(ctx);
+      Ok(EffectOutput::None)
+    })
+    .unwrap();
+  f1.await_active().await.unwrap();
+  f2.await_active().await.unwrap();
+  let ctx1 = c1_slot.lock().unwrap().clone().unwrap();
+  let ctx2 = c2_slot.lock().unwrap().clone().unwrap();
+
+  let h1a = timer.after_in(&ctx1, Duration::from_secs(60), async {});
+  let h2a = timer.after_in(&ctx2, Duration::from_secs(60), async {});
+  let h1b = timer.every_in(&ctx1, Duration::from_secs(60), || async {});
+  let (shot_tx, mut shot_rx) = mpsc::unbounded_channel();
+  let h1c = timer.after_in(&ctx1, Duration::from_millis(10), async move {
+    let _ = shot_tx.send(());
+  });
+  assert_eq!(timer.active_count(), 4);
+  let f1_ids: Vec<u64> = timer.jobs_in(&ctx1).into_iter().map(|h| h.id()).collect();
+  assert_eq!(f1_ids, vec![h1a.id(), h1b.id(), h1c.id()]);
+  let f2_ids: Vec<u64> = timer.jobs_in(&ctx2).into_iter().map(|h| h.id()).collect();
+  assert_eq!(f2_ids, vec![h2a.id()]);
+
+  tokio::time::advance(Duration::from_millis(10)).await;
+  recv_tick(&mut shot_rx, "oneshot fire").await;
+  assert_eq!(timer.active_count(), 3);
+  assert_eq!(timer.jobs_in(&ctx1).into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![h1a.id(), h1b.id()]);
+
+  // 3. Disposing fiber 1 evicts all its jobs from jobs_in and decrements active_count accurately.
+  f1.dispose().await.unwrap();
+  assert!(timer.jobs_in(&ctx1).is_empty());
+  assert_eq!(timer.active_count(), 1);
+  assert_eq!(timer.jobs_in(&ctx2).into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![h2a.id()]);
+
+  // 4. Scheduling on already-disposed fiber returns cancelled handle and never bumps active_count.
+  let h_dead = timer.after_in(&ctx1, Duration::from_millis(5), async {});
+  assert!(h_dead.is_cancelled() && !h_dead.is_active());
+  assert_eq!(timer.active_count(), 1);
+
+  f2.dispose().await.unwrap();
+  assert_eq!(timer.active_count(), 0);
+  assert!(timer.jobs().is_empty());
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeating_timer_completion_lock_ordering_prevents_trigger_and_resume_races() {
+  let root = Context::new();
+  let timer = TimerService;
+  let entered = Arc::new(tokio::sync::Notify::new());
+  let release = Arc::new(tokio::sync::Notify::new());
+  let completed = Arc::new(AtomicUsize::new(0));
+
+  let (e_cl, r_cl, c_cl) = (Arc::clone(&entered), Arc::clone(&release), Arc::clone(&completed));
+  let handle = timer.every_in(&root, Duration::from_secs(3600), move || {
+    let (e, r, c) = (Arc::clone(&e_cl), Arc::clone(&r_cl), Arc::clone(&c_cl));
+    async move {
+      e.notify_one();
+      r.notified().await;
+      c.fetch_add(1, Ordering::AcqRel);
+    }
+  });
+
+  // Repeatedly release an in-flight callback while concurrently racing trigger() and pause()/resume()
+  // across worker threads to verify FLAG_RUNNING is never cleared before callback restoration.
+  let mut expected = 0usize;
+  for round in 1..=40 {
+    assert!(handle.trigger() || handle.is_running());
+    entered.notified().await;
+    assert!(handle.is_running());
+
+    let h_race = handle.clone();
+    let racer = tokio::spawn(async move {
+      for _ in 0..64 {
+        if h_race.pause() {
+          let _ = h_race.resume();
+        }
+        tokio::task::yield_now().await;
+      }
+    });
+
+    expected += 1;
+    release.notify_one();
+    racer.await.unwrap();
+
+    // Wait until the round's callback finishes and FLAG_RUNNING is cleared under the lock.
+    while completed.load(Ordering::Acquire) < expected || handle.is_running() {
+      tokio::task::yield_now().await;
+    }
+    assert!(handle.is_active(), "repeating timer must remain active after round {round}");
+    // Immediately after !is_running(), callback slot must already be restored so trigger() succeeds.
+    assert!(handle.trigger(), "callback slot must be restored when FLAG_RUNNING clears (round {round})");
+    entered.notified().await;
+    tokio::task::yield_now().await;
+    assert!(handle.is_running(), "newly triggered invocation must remain marked running (round {round})");
+    expected += 1;
+    release.notify_one();
+    while completed.load(Ordering::Acquire) < expected || handle.is_running() {
+      tokio::task::yield_now().await;
+    }
+  }
+
+  handle.cancel();
+  root.fiber().dispose().await.unwrap();
+  assert_eq!(timer.active_count(), 0);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn oneshot_in_flight_visibility_completion_and_pause_rejection() {
+  let metrics = tokio::runtime::Handle::current().metrics();
+  let baseline = metrics.num_alive_tasks();
+  let root = Context::new();
+  let timer = TimerService;
+
+  let child_ctx_slot = Arc::new(Mutex::new(None::<Context>));
+  let slot = Arc::clone(&child_ctx_slot);
+  let child = root
+    .inject(cordis_core::Inject::default(), move |ctx| {
+      *slot.lock().unwrap() = Some(ctx);
+      Ok(EffectOutput::None)
+    })
+    .unwrap();
+  child.await_active().await.unwrap();
+  let child_ctx = child_ctx_slot.lock().unwrap().clone().unwrap();
+
+  let entered = Arc::new(tokio::sync::Notify::new());
+  let release = Arc::new(tokio::sync::Notify::new());
+  let (e_cl, r_cl) = (Arc::clone(&entered), Arc::clone(&release));
+  let handle = timer.after_in(&child_ctx, Duration::from_millis(20), async move {
+    e_cl.notify_one();
+    r_cl.notified().await;
+  });
+
+  tokio::time::advance(Duration::from_millis(20)).await;
+  entered.notified().await;
+
+  // While the async callback is running, the one-shot job must remain visible across all service APIs.
+  assert!(handle.is_active());
+  assert!(handle.is_running());
+  assert!(!handle.is_cancelled());
+  assert_eq!(timer.active_count(), 1);
+  assert!(timer.job(handle.id()).is_some_and(|h| h.id() == handle.id() && h.is_running()));
+  assert_eq!(timer.jobs().into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![handle.id()]);
+  assert_eq!(timer.jobs_in(&child_ctx).into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![handle.id()]);
+  assert!(timer.jobs_in(&root).is_empty());
+
+  // Pausing or re-triggering a running one-shot timer must be rejected.
+  assert!(!handle.pause(), "pause() must return false on a running one-shot timer");
+  assert!(!handle.is_paused());
+  assert!(!handle.trigger(), "trigger() must return false on a running one-shot timer");
+
+  // Normal completion evicts the job and wakes the idle driver to exit cleanly.
+  release.notify_one();
+  while handle.is_running() {
+    tokio::task::yield_now().await;
+  }
+
+  assert!(!handle.is_active());
+  assert!(!handle.is_running());
+  assert!(!handle.is_cancelled());
+  assert_eq!(handle.runs(), 1);
+  assert_eq!(timer.active_count(), 0);
+  assert!(timer.job(handle.id()).is_none());
+  assert!(timer.jobs().is_empty());
+  assert!(timer.jobs_in(&child_ctx).is_empty());
+  wait_for_alive_tasks(&metrics, baseline, "driver exit after oneshot normal completion").await;
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn oneshot_in_flight_panic_and_cancellation_evict_and_wake_driver() {
+  let metrics = tokio::runtime::Handle::current().metrics();
+  let baseline = metrics.num_alive_tasks();
+  let root = Context::new();
+  let timer = TimerService;
+
+  let (err_tx, mut err_rx) = mpsc::unbounded_channel();
+  let _err_sub = root
+    .on_error(move |rep| {
+      let _ = err_tx.send(rep.error.to_string());
+      Ok(())
+    })
+    .unwrap();
+
+  // 1. Panicking one-shot callback stays visible while in-flight, then evicts and wakes the driver on panic.
+  let entered = Arc::new(tokio::sync::Notify::new());
+  let release = Arc::new(tokio::sync::Notify::new());
+  let (e_cl, r_cl) = (Arc::clone(&entered), Arc::clone(&release));
+  let h_panic = timer.after_in(&root, Duration::from_millis(10), async move {
+    e_cl.notify_one();
+    r_cl.notified().await;
+    panic!("oneshot in-flight boom");
+  });
+
+  tokio::time::advance(Duration::from_millis(10)).await;
+  entered.notified().await;
+  assert!(h_panic.is_active() && h_panic.is_running());
+  assert_eq!(timer.active_count(), 1);
+  assert!(timer.job(h_panic.id()).is_some());
+  assert_eq!(timer.jobs().into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![h_panic.id()]);
+  assert_eq!(timer.jobs_in(&root).into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![h_panic.id()]);
+  assert!(!h_panic.pause());
+
+  release.notify_one();
+  let msg = recv_tick(&mut err_rx, "oneshot panic error event").await;
+  assert!(msg.contains("oneshot in-flight boom"), "unexpected panic message: {msg}");
+  while h_panic.is_running() {
+    tokio::task::yield_now().await;
+  }
+
+  assert!(!h_panic.is_active());
+  assert!(!h_panic.is_running());
+  assert!(h_panic.is_cancelled());
+  assert_eq!(timer.active_count(), 0);
+  assert!(timer.job(h_panic.id()).is_none());
+  assert!(timer.jobs().is_empty());
+  assert!(timer.jobs_in(&root).is_empty());
+  wait_for_alive_tasks(&metrics, baseline, "driver exit after oneshot panic").await;
+
+  // 2. Cancelling an in-flight one-shot timer decrements active_count exactly once and preserves sibling jobs.
+  let sentinel = timer.after_in(&root, Duration::from_secs(3600), async {});
+  let entered_cancel = Arc::new(tokio::sync::Notify::new());
+  let ec = Arc::clone(&entered_cancel);
+  let h_cancel = timer.after_in(&root, Duration::from_millis(10), async move {
+    ec.notify_one();
+    std::future::pending::<()>().await;
+  });
+
+  tokio::time::advance(Duration::from_millis(10)).await;
+  entered_cancel.notified().await;
+  assert!(h_cancel.is_active() && h_cancel.is_running());
+  assert_eq!(timer.active_count(), 2);
+  assert!(timer.job(h_cancel.id()).is_some());
+  assert_eq!(timer.jobs_in(&root).into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![sentinel.id(), h_cancel.id()]);
+  assert!(!h_cancel.pause());
+
+  h_cancel.cancel();
+  assert!(h_cancel.is_cancelled() && !h_cancel.is_active());
+  assert_eq!(timer.active_count(), 1);
+  assert!(timer.job(h_cancel.id()).is_none());
+
+  while h_cancel.is_running() {
+    tokio::task::yield_now().await;
+  }
+
+  // CallbackExitGuard::drop after cancel must not double-decrement active_count.
+  assert_eq!(timer.active_count(), 1);
+  assert_eq!(timer.jobs().into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![sentinel.id()]);
+  assert!(timer.job(sentinel.id()).is_some());
+
+  sentinel.cancel();
+  assert_eq!(timer.active_count(), 0);
+  assert!(timer.jobs().is_empty());
+  wait_for_alive_tasks(&metrics, baseline, "driver exit after oneshot cancellation").await;
+
+  root.fiber().dispose().await.unwrap();
 }

@@ -1,5 +1,67 @@
 #![forbid(unsafe_code)]
 
+pub(crate) trait IntoWireVal {
+  fn into_wire_val(self) -> cordis_package_sdk::WireConfigValue;
+}
+macro_rules! impl_wire_val {
+  ($($ty:ty => $f:expr),+ $(,)?) => {
+    $(impl IntoWireVal for $ty {
+      fn into_wire_val(self) -> cordis_package_sdk::WireConfigValue { ($f)(self) }
+    })+
+  };
+}
+impl_wire_val!(
+  cordis_package_sdk::WireConfigValue => |v| v,
+  bool => cordis_package_sdk::WireConfigValue::Bool,
+  i64 => cordis_package_sdk::WireConfigValue::Int,
+  f64 => cordis_package_sdk::WireConfigValue::Float,
+  &str => |s: &str| cordis_package_sdk::WireConfigValue::String(String::from(s)),
+  String => cordis_package_sdk::WireConfigValue::String,
+);
+
+macro_rules! cfg_val {
+  (null) => {
+    cordis_package_sdk::WireConfigValue::Null
+  };
+  ([$($elem:tt)*]) => {
+    cordis_package_sdk::WireConfigValue::Array(cfg_val!(@arr [] $($elem)*))
+  };
+  ({ $($body:tt)* }) => {
+    cordis_package_sdk::WireConfigValue::Object(cfg_val!(@obj [] $($body)*))
+  };
+  ($val:expr) => {
+    $crate::IntoWireVal::into_wire_val($val)
+  };
+
+  (@arr [$($acc:expr,)*]) => { vec![$($acc),*] };
+  (@arr [$($acc:expr,)*] null $(, $($rest:tt)*)?) => {
+    cfg_val!(@arr [$($acc,)* cfg_val!(null),] $($($rest)*)?)
+  };
+  (@arr [$($acc:expr,)*] [$($inner:tt)*] $(, $($rest:tt)*)?) => {
+    cfg_val!(@arr [$($acc,)* cfg_val!([$($inner)*]),] $($($rest)*)?)
+  };
+  (@arr [$($acc:expr,)*] { $($inner:tt)* } $(, $($rest:tt)*)?) => {
+    cfg_val!(@arr [$($acc,)* cfg_val!({ $($inner)* }),] $($($rest)*)?)
+  };
+  (@arr [$($acc:expr,)*] $e:expr $(, $($rest:tt)*)?) => {
+    cfg_val!(@arr [$($acc,)* cfg_val!($e),] $($($rest)*)?)
+  };
+
+  (@obj [$($acc:expr,)*]) => { vec![$($acc),*] };
+  (@obj [$($acc:expr,)*] $k:expr => null $(, $($rest:tt)*)?) => {
+    cfg_val!(@obj [$($acc,)* (String::from($k), cfg_val!(null)),] $($($rest)*)?)
+  };
+  (@obj [$($acc:expr,)*] $k:expr => [$($inner:tt)*] $(, $($rest:tt)*)?) => {
+    cfg_val!(@obj [$($acc,)* (String::from($k), cfg_val!([$($inner)*])),] $($($rest)*)?)
+  };
+  (@obj [$($acc:expr,)*] $k:expr => { $($inner:tt)* } $(, $($rest:tt)*)?) => {
+    cfg_val!(@obj [$($acc,)* (String::from($k), cfg_val!({ $($inner)* })),] $($($rest)*)?)
+  };
+  (@obj [$($acc:expr,)*] $k:expr => $v:expr $(, $($rest:tt)*)?) => {
+    cfg_val!(@obj [$($acc,)* (String::from($k), cfg_val!($v)),] $($($rest)*)?)
+  };
+}
+
 #[cfg(all(feature = "runtime", feature = "std"))]
 pub(crate) mod common {
   use std::collections::BTreeMap;

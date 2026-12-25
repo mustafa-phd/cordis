@@ -1,13 +1,23 @@
+#[cfg(feature = "local")]
 use crate::common_temp_dir::TempDir;
-use cordis_fs::{Fs, FsIntercept, FsPermissionSet, LocalFs, WatchEvent, Watcher};
+#[cfg(feature = "local")]
+use cordis_fs::{Fs, FsIntercept, FsPermissionSet, LocalFs};
+use cordis_fs::{WatchEvent, Watcher};
+#[cfg(feature = "local")]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(feature = "local")]
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
+#[cfg(feature = "local")]
+use tokio::sync::oneshot;
+#[cfg(feature = "local")]
 use url::Url;
 
+#[cfg(feature = "local")]
 pub struct TestDir(TempDir);
 
+#[cfg(feature = "local")]
 impl TestDir {
   pub fn new(prefix: &str) -> Self {
     Self(TempDir::new_canonical(&format!("fs-{prefix}")))
@@ -47,6 +57,7 @@ impl TestDir {
   }
 }
 
+#[cfg(feature = "local")]
 pub fn local_fs() -> Fs {
   let fs = Fs::new();
   let guard = fs.mount("file:", Arc::new(LocalFs::new())).expect("mount file:");
@@ -54,12 +65,13 @@ pub fn local_fs() -> Fs {
   fs
 }
 
+#[cfg(feature = "local")]
 pub fn confined_local_fs(root: &Url, perms: FsPermissionSet) -> Fs {
   let fs = local_fs();
   fs.with_intercept(FsIntercept::allow(root.as_str(), perms)).expect("with_intercept")
 }
 
-#[cfg(unix)]
+#[cfg(all(feature = "local", unix))]
 pub fn create_fifo(path: &Path) {
   if let Some(par) = path.parent() {
     std::fs::create_dir_all(par).expect("mkdir parent");
@@ -76,6 +88,7 @@ pub fn watch_rx(w: &Arc<Watcher>) -> (mpsc::UnboundedReceiver<WatchEvent>, Box<d
   (rx, unsub)
 }
 
+#[cfg(feature = "local")]
 pub async fn wait_ready(w: &Arc<Watcher>) {
   if w.is_ready() {
     return;
@@ -94,6 +107,7 @@ pub async fn wait_ready(w: &Arc<Watcher>) {
   }
 }
 
+#[cfg(feature = "local")]
 pub async fn next_matching_event(
   rx: &mut mpsc::UnboundedReceiver<WatchEvent>, timeout: Duration, mut inspect: impl FnMut(&WatchEvent), mut pred: impl FnMut(&WatchEvent) -> bool,
 ) -> Option<WatchEvent> {

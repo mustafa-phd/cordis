@@ -1,17 +1,30 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use cordis_package_sdk::fs::{
+  ReadFileRangeRequest, ReadFileRangeResponse, WriteStreamAbortRequest, WriteStreamAbortResponse, WriteStreamChunkRequest, WriteStreamChunkResponse, WriteStreamFinishRequest, WriteStreamOpenRequest,
+  WriteStreamOpenResponse,
+};
 use cordis_package_sdk::prelude::*;
 use cordis_package_sdk::runtime::{dispatch_call, dispatch_event, run_disposers};
-use cordis_package_sdk::services::http::HttpStreamOpenResponse;
+use cordis_package_sdk::services::http::{
+  HttpRequest, HttpResponse, HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamFinishRequest, HttpStreamOpenRequest, HttpStreamOpenResponse, HttpStreamReadRequest, HttpStreamReadResponse,
+  HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteRequest, HttpStreamWriteResponse,
+};
 use cordis_package_sdk::services::kv::{
   KvCasResult, KvCompareAndSwapRequest, KvCompareAndSwapResponse, KvDeleteManyRequest, KvDeleteManyResponse, KvGetManyRequest, KvGetManyResponse, KvGetRequest, KvGetResponse, KvGetVersionedRequest,
-  KvGetVersionedResponse, KvListKeysPageRequest, KvListKeysPageResponse, KvSetEntry, KvSetManyRequest, KvSetRequest, KvSetWithTtlRequest, KvVersionedValue,
+  KvGetVersionedResponse, KvIncrementRequest, KvIncrementResponse, KvListKeysPageRequest, KvListKeysPageResponse, KvSetEntry, KvSetManyRequest, KvSetRequest, KvSetWithTtlRequest, KvVersionedValue,
 };
-use cordis_package_sdk::services::server::{HttpStreamChunkResponse, HttpStreamRouteCloseResponse, HttpStreamRouteResponse};
+use cordis_package_sdk::services::logger::LogEntry;
+use cordis_package_sdk::services::server::{
+  HttpRequestBodyCloseRequest, HttpRequestBodyCloseResponse, HttpRequestBodyReadRequest, HttpRequestBodyReadResponse, HttpStreamChunkResponse, HttpStreamRouteCloseResponse, HttpStreamRouteResponse,
+  POSTCARD_CONTENT_TYPE, RegisterRouteRequest, RegisterRouteResponse, UnregisterRouteRequest, UnregisterRouteResponse,
+};
 #[cfg(feature = "ssr")]
 use cordis_package_sdk::services::ssr::HeadElement;
+use cordis_package_sdk::services::timer::{ScheduleTimerRequest, ScheduleTimerResponse};
 use cordis_package_sdk::{HttpRequestStream as RootReqStream, HttpResponseStream as RootRespStream, KvStore as RootKvStore, Logger as RootLogger, with_host_call_handler};
 
 use crate::common::{ResetGuard, UNSUPPORTED_HOST_MSG, assert_unsupported, close_stream, dispatch_http, dispatch_typed, make_http_request, open_stream, pull_chunk};
@@ -661,10 +674,6 @@ fn cordis_plugin_macros_and_service_router_contract() {
 
 #[test]
 fn dx_helpers_plugin_macros_responses_timers_kv_and_http() {
-  use cordis_package_sdk::services::http::{HttpRequest, HttpResponse};
-  use cordis_package_sdk::services::kv::{KvIncrementRequest, KvIncrementResponse};
-  use cordis_package_sdk::services::timer::{ScheduleTimerRequest, ScheduleTimerResponse};
-
   let _guard = ResetGuard::new();
 
   // 1. Concise `plugin!` macro forms: zero-config and custom dispose hook.
@@ -793,12 +802,6 @@ fn dx_helpers_plugin_macros_responses_timers_kv_and_http() {
 
 #[test]
 fn http_response_stream_read_all_bounds_and_request_stream_lifecycle() {
-  use cordis_package_sdk::services::http::{
-    HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamFinishRequest, HttpStreamOpenRequest, HttpStreamReadRequest, HttpStreamReadResponse, HttpStreamRequestOpenRequest,
-    HttpStreamRequestOpenResponse, HttpStreamWriteRequest, HttpStreamWriteResponse,
-  };
-  use std::collections::VecDeque;
-
   let _guard = ResetGuard::new();
 
   let read_chunks = Arc::new(Mutex::new(BTreeMap::from([
@@ -923,16 +926,6 @@ fn http_response_stream_read_all_bounds_and_request_stream_lifecycle() {
 
 #[test]
 fn chunked_fs_and_inbound_duplex_server_streaming_rpc() {
-  use cordis_package_sdk::fs::{
-    ReadFileRangeRequest, ReadFileRangeResponse, WriteStreamAbortRequest, WriteStreamAbortResponse, WriteStreamChunkRequest, WriteStreamChunkResponse, WriteStreamFinishRequest,
-    WriteStreamOpenRequest, WriteStreamOpenResponse,
-  };
-  use cordis_package_sdk::services::server::{
-    HttpRequestBodyCloseRequest, HttpRequestBodyCloseResponse, HttpRequestBodyReadRequest, HttpRequestBodyReadResponse, RegisterRouteRequest, RegisterRouteResponse, UnregisterRouteRequest,
-    UnregisterRouteResponse,
-  };
-  use std::collections::VecDeque;
-
   let _guard = ResetGuard::new();
 
   // 1. Chunked rpc::fs write stream (finish + abort) and looped read_file_range.
@@ -1116,9 +1109,6 @@ fn chunked_fs_and_inbound_duplex_server_streaming_rpc() {
 
 #[test]
 fn http_post_postcard_serialization_and_response_handling() {
-  use cordis_package_sdk::services::http::{HttpRequest, HttpResponse};
-  use cordis_package_sdk::services::server::POSTCARD_CONTENT_TYPE;
-
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
   struct CreateItem {
     name: String,
@@ -1181,8 +1171,6 @@ fn http_post_postcard_serialization_and_response_handling() {
 
 #[test]
 fn event_and_callback_reentrancy_and_host_handler_panic_safety() {
-  use std::panic::{AssertUnwindSafe, catch_unwind};
-
   let _guard = ResetGuard::new();
 
   // 1. Nested dispatch_event inside a custom plugin listener and inside a dispatch_call callback.
@@ -1266,9 +1254,6 @@ fn event_and_callback_reentrancy_and_host_handler_panic_safety() {
 
 #[test]
 fn reentrant_encoding_pool_structured_logging_and_dispatch_semantics() {
-  use cordis_package_sdk::services::logger::LogEntry;
-  use cordis_package_sdk::services::timer::{ScheduleTimerRequest, ScheduleTimerResponse};
-
   let _guard = ResetGuard::new();
 
   // 1. Nested/reentrant typed RPC encoding preserves all layers cleanly via the scratch buffer pool.

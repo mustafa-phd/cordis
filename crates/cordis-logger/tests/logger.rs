@@ -1,13 +1,35 @@
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "../../../tests/common_temp_dir.rs"]
+mod common_temp_dir;
 
+use std::collections::{BTreeMap, HashMap};
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+use std::os::unix::fs::symlink;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Barrier, mpsc};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{Duration, Instant};
+
+use cordis_core::Service as _;
+#[cfg(not(target_arch = "wasm32"))]
+use cordis_logger::{BackpressureMode, ConsoleExporter, DEFAULT_QUEUE_CAPACITY, FileExporter, FileExporterConfig};
 use cordis_logger::{
-  BackpressureMode, Bindings, ConsoleExporter, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, DEFAULT_QUEUE_CAPACITY, Exporter, ExporterConfig, LogLevelFilter, LogValue, LoggerLevel,
-  LoggerService, LoggerType, Message, OutputFormat, PostcardDecodeError, RotationPolicy,
+  Bindings, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, Exporter, ExporterConfig, LogLevelFilter, LogValue, LoggerLevel, LoggerService, LoggerType, Message, OutputFormat,
+  PostcardDecodeError, RotationPolicy,
 };
+
+#[cfg(not(target_arch = "wasm32"))]
+use common_temp_dir::TempDir;
 
 struct RecordingExporter {
   config: ExporterConfig,
@@ -59,6 +81,7 @@ fn service_clean() -> LoggerService {
   svc.refresh_env_log_filter_from(|_| None);
   svc
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn make_msg(sn: u64, ts: u64, name: &str, kind: LoggerType, text: &str) -> Message {
   let level = match kind {
     LoggerType::Error => LoggerLevel::Error.as_u8(),
@@ -87,11 +110,11 @@ fn level_parsing_env_precedence_and_hierarchical_resolution() {
 
   let mut f = LogLevelFilter::parse_strict("warn, app=debug, app:http=trace, app:http:tls=off, custom=7").unwrap();
   assert_eq!(f.default_level(), Some(LoggerLevel::Warn.as_u8()));
-  assert_eq!(f.effective_level("other"), Some(LoggerLevel::Warn.as_u8()));
-  assert_eq!(f.effective_level("app:db"), Some(LoggerLevel::Debug.as_u8()));
-  assert_eq!(f.effective_level("app:http:req"), Some(LoggerLevel::Trace.as_u8()));
-  assert_eq!(f.effective_level("app:http:tls:h2"), Some(LoggerLevel::Off.as_u8()));
-  assert_eq!(f.effective_level("custom"), Some(7));
+  for (target, exp) in
+    [("other", LoggerLevel::Warn.as_u8()), ("app:db", LoggerLevel::Debug.as_u8()), ("app:http:req", LoggerLevel::Trace.as_u8()), ("app:http:tls:h2", LoggerLevel::Off.as_u8()), ("custom", 7)]
+  {
+    assert_eq!(f.effective_level(target), Some(exp));
+  }
   f.set_target("app:db", LoggerLevel::Error.as_u8());
   assert_eq!(f.effective_level("app:db"), Some(LoggerLevel::Error.as_u8()));
   assert_eq!(f.remove_target("app:db"), Some(LoggerLevel::Error.as_u8()));
@@ -178,7 +201,6 @@ fn dispatch_bindings_overlay_arc_sharing_and_runtime_filter_updates() {
 
 #[test]
 fn failure_suppression_recovery_and_logger_service_trait() {
-  use cordis_core::Service as _;
   assert_eq!(LoggerService::NAME, "std:logger");
 
   let svc = service_clean();
@@ -203,15 +225,17 @@ fn failure_suppression_recovery_and_logger_service_trait() {
 #[test]
 fn formatting_sanitization_typed_values_and_postcard_bounds() {
   // LogValue conversions & Display.
-  assert_eq!(LogValue::from("hi").to_string(), "hi");
-  assert_eq!(LogValue::from(-7i32).to_string(), "-7");
-  assert_eq!(LogValue::from(9usize).to_string(), "9");
-  assert_eq!(LogValue::from(1.5f64).to_string(), "1.5");
-  assert_eq!(LogValue::from(true).to_string(), "true");
-  assert_eq!(LogValue::from(Option::<&str>::None).to_string(), "null");
-  assert_eq!(OutputFormat::parse("JSON"), Some(OutputFormat::Json));
-  assert_eq!(OutputFormat::Postcard.as_str(), "postcard");
-  assert_eq!(OutputFormat::parse("yaml"), None);
+  for (val, exp) in [
+    (LogValue::from("hi"), "hi"),
+    (LogValue::from(-7i32), "-7"),
+    (LogValue::from(9usize), "9"),
+    (LogValue::from(1.5f64), "1.5"),
+    (LogValue::from(true), "true"),
+    (LogValue::from(Option::<&str>::None), "null"),
+  ] {
+    assert_eq!(val.to_string(), exp);
+  }
+  assert_eq!((OutputFormat::parse("JSON"), OutputFormat::Postcard.as_str(), OutputFormat::parse("yaml")), (Some(OutputFormat::Json), "postcard", None));
 
   // Postcard round-trip and decode bounds.
   let msg = Message {
@@ -251,846 +275,833 @@ fn rotation_policy_parse_and_display() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[path = "../../../tests/common_temp_dir.rs"]
-mod common_temp_dir;
+const DAY_MS: u64 = 86_400_000;
 
 #[cfg(not(target_arch = "wasm32"))]
-mod native {
-  use super::common_temp_dir::TempDir;
-  use super::*;
-  use std::path::Path;
-  use std::sync::{Barrier, mpsc};
-  use std::time::Duration;
+fn list_rotated(dir: &Path, prefix: &str) -> Vec<String> {
+  let mut out: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(prefix)).collect();
+  out.sort();
+  out
+}
 
-  use cordis_logger::{FileExporter, FileExporterConfig};
-
-  const DAY_MS: u64 = 86_400_000;
-
-  fn list_rotated(dir: &Path, prefix: &str) -> Vec<String> {
-    let mut out: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(prefix)).collect();
-    out.sort();
-    out
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_postcard_frames(mut raw: &[u8]) -> Vec<Message> {
+  let mut out = Vec::new();
+  while !raw.is_empty() {
+    let len = u32::from_be_bytes(raw[..4].try_into().unwrap()) as usize;
+    raw = &raw[4..];
+    out.push(Message::from_postcard(&raw[..len]).unwrap());
+    raw = &raw[len..];
   }
+  out
+}
 
-  fn decode_postcard_frames(mut raw: &[u8]) -> Vec<Message> {
-    let mut out = Vec::new();
-    while !raw.is_empty() {
-      let len = u32::from_be_bytes(raw[..4].try_into().unwrap()) as usize;
-      raw = &raw[4..];
-      out.push(Message::from_postcard(&raw[..len]).unwrap());
-      raw = &raw[len..];
-    }
-    out
-  }
-
-  #[test]
-  fn concurrent_dispatch_dynamic_registry_and_delayed_failure_suppression() {
-    // 1. Concurrent dispatch + dynamic filter/exporter churn.
-    let svc = service_clean();
-    let base = rec(LoggerLevel::Info);
-    svc.register_exporter(base.clone());
-    let barrier = Arc::new(Barrier::new(5));
-    let mut handles = Vec::new();
-    for t in 0..4usize {
-      let (svc, b) = (svc.clone(), Arc::clone(&barrier));
-      handles.push(std::thread::spawn(move || {
-        let log = svc.logger(format!("worker:{t}"));
-        b.wait();
-        for i in 0..50usize {
-          log.info(vec![format!("msg-{t}-{i}").into()]);
-        }
-      }));
-    }
-    {
-      let (svc, b) = (svc.clone(), Arc::clone(&barrier));
-      handles.push(std::thread::spawn(move || {
-        b.wait();
-        for i in 0..20usize {
-          let tmp = rec(LoggerLevel::Debug);
-          let id = svc.register_exporter(tmp);
-          svc.set_level_filter((i % 2 == 0).then(|| LogLevelFilter::parse("info").unwrap()));
-          svc.remove_exporter(id);
-        }
-      }));
-    }
-    for h in handles {
-      h.join().unwrap();
-    }
-    assert_eq!(base.len(), 200);
-
-    // 2. Out-of-order delayed failure after newer success must NOT suppress a subsequent failure.
-    struct GatedFail {
-      entered: Mutex<Option<mpsc::Sender<()>>>,
-      release: Mutex<Option<mpsc::Receiver<()>>>,
-      fail: AtomicBool,
-    }
-    impl Exporter for GatedFail {
-      fn config(&self) -> ExporterConfig {
-        ExporterConfig::new().with_default_level(LoggerLevel::Debug.as_u8())
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn concurrent_dispatch_dynamic_registry_and_delayed_failure_suppression() {
+  // 1. Concurrent dispatch + dynamic filter/exporter churn.
+  let svc = service_clean();
+  let base = rec(LoggerLevel::Info);
+  svc.register_exporter(base.clone());
+  let barrier = Arc::new(Barrier::new(5));
+  let mut handles = Vec::new();
+  for t in 0..4usize {
+    let (svc, b) = (svc.clone(), Arc::clone(&barrier));
+    handles.push(std::thread::spawn(move || {
+      let log = svc.logger(format!("worker:{t}"));
+      b.wait();
+      for i in 0..50usize {
+        log.info(vec![format!("msg-{t}-{i}").into()]);
       }
-      fn export(&self, msg: &Message) -> Result<(), String> {
-        if msg.args.first().and_then(LogValue::as_str) == Some("gate") {
-          if let Some(tx) = self.entered.lock().unwrap().take() {
-            let _ = tx.send(());
-          }
-          if let Some(rx) = self.release.lock().unwrap().take() {
-            let _ = rx.recv();
-          }
-          return Err("delayed stale failure".into());
+    }));
+  }
+  {
+    let (svc, b) = (svc.clone(), Arc::clone(&barrier));
+    handles.push(std::thread::spawn(move || {
+      b.wait();
+      for i in 0..20usize {
+        let tmp = rec(LoggerLevel::Debug);
+        let id = svc.register_exporter(tmp);
+        svc.set_level_filter((i % 2 == 0).then(|| LogLevelFilter::parse("info").unwrap()));
+        svc.remove_exporter(id);
+      }
+    }));
+  }
+  for h in handles {
+    h.join().unwrap();
+  }
+  assert_eq!(base.len(), 200);
+
+  // 2. Out-of-order delayed failure after newer success must NOT suppress a subsequent failure.
+  struct GatedFail {
+    entered: Mutex<Option<mpsc::Sender<()>>>,
+    release: Mutex<Option<mpsc::Receiver<()>>>,
+    fail: AtomicBool,
+  }
+  impl Exporter for GatedFail {
+    fn config(&self) -> ExporterConfig {
+      ExporterConfig::new().with_default_level(LoggerLevel::Debug.as_u8())
+    }
+    fn export(&self, msg: &Message) -> Result<(), String> {
+      if msg.args.first().and_then(LogValue::as_str) == Some("gate") {
+        if let Some(tx) = self.entered.lock().unwrap().take() {
+          let _ = tx.send(());
         }
-        if self.fail.load(Ordering::Acquire) { Err("fresh failure".into()) } else { Ok(()) }
+        if let Some(rx) = self.release.lock().unwrap().take() {
+          let _ = rx.recv();
+        }
+        return Err("delayed stale failure".into());
       }
-    }
-    let (e_tx, e_rx) = mpsc::channel();
-    let (r_tx, r_rx) = mpsc::channel();
-    let gated = Arc::new(GatedFail { entered: Mutex::new(Some(e_tx)), release: Mutex::new(Some(r_rx)), fail: AtomicBool::new(false) });
-    let obs = rec(LoggerLevel::Debug);
-    let svc2 = service_clean();
-    svc2.register_exporter(gated.clone());
-    svc2.register_exporter(obs.clone());
-
-    let svc_bg = svc2.clone();
-    let t = std::thread::spawn(move || svc_bg.logger("g").info(vec!["gate".into()]));
-    e_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    // Newer record succeeds while older gated record is still in flight.
-    svc2.logger("g").info(vec!["ok-newer".into()]);
-    r_tx.send(()).unwrap();
-    t.join().unwrap();
-    assert_eq!(obs.error_reports(), 1);
-    gated.fail.store(true, Ordering::Release);
-    svc2.logger("g").info(vec!["fail-after-ok".into()]);
-    assert_eq!(obs.error_reports(), 2, "stale failure must not suppress newer failure after intervening success");
-  }
-
-  #[test]
-  fn sink_formats_sanitization_and_buffer_shrinking() {
-    let dir = TempDir::new("formats");
-    const SHRINK_THRESHOLD: usize = 64 * 1024;
-
-    // 1. Pretty format sanitization + ANSI + timestamp boundaries + buffer shrinking via FileExporter.
-    let pretty_path = dir.path().join("pretty.log");
-    let exp = FileExporter::new(FileExporterConfig::new(&pretty_path)).unwrap();
-    let msg = Message {
-      sn: 42,
-      ts: 1_700_000_000_042,
-      name: Arc::from("auth role=admin"),
-      kind: LoggerType::Warn,
-      level: LoggerLevel::Warn.as_u8(),
-      args: vec!["line1\r\n[E] forged\x1b[31m\u{0085}\u{2028}\u{2029}\u{202E}rtl".into(), "".into()],
-      bindings: Bindings::from(BTreeMap::from([("forged=k".into(), LogValue::from("v1")), ("ok".into(), LogValue::from("plain"))])),
-    };
-    let edge_msg = Message {
-      sn: 1,
-      ts: 86_399_999,
-      name: Arc::from("café"),
-      kind: LoggerType::Trace,
-      level: LoggerLevel::Trace.as_u8(),
-      args: vec![
-        LogValue::Int(i64::MIN),
-        LogValue::Int(i64::MAX),
-        LogValue::Int(0),
-        LogValue::Uint(0),
-        LogValue::Uint(u64::MAX),
-        LogValue::Bool(false),
-        LogValue::Null,
-        LogValue::from("日本語"),
-        LogValue::from("a\tb"),
-        LogValue::from("a\"b\\c\x00\x0b\x0c\x7f"),
-        LogValue::from("a\u{00A0}b"),
-        LogValue::from("日本語\u{202E}x"),
-      ],
-      bindings: Bindings::default(),
-    };
-    let zero_ts = make_msg(1, 0, "z", LoggerType::Error, "ok");
-    let big = "X".repeat(96 * 1024);
-    exp.export(&msg).unwrap();
-    exp.export(&edge_msg).unwrap();
-    exp.export(&zero_ts).unwrap();
-    exp.export(&make_msg(6, 6, "c", LoggerType::Info, &big)).unwrap();
-    exp.export(&make_msg(7, 7, "c", LoggerType::Info, "after-shrink")).unwrap();
-    exp.flush();
-    assert_eq!(exp.last_error(), None);
-    let lines: Vec<String> = std::fs::read_to_string(&pretty_path).unwrap().lines().map(str::to_owned).collect();
-    assert!(!lines[0].contains('\r') && !lines[0].contains('\x1b') && !lines[0].contains('\u{202E}'));
-    assert!(lines[0].starts_with("22:13:20.042 [W] \"auth role=admin\" "));
-    assert!(lines[0].contains("\\r\\n[E] forged\\x1b[31m\\u{0085}\\u{2028}\\u{2029}\\u{202e}rtl"));
-    assert!(lines[0].ends_with(" \"\" \"forged=k\"=v1 ok=plain"));
-    assert_eq!(
-      lines[1],
-      "23:59:59.999 [T] café -9223372036854775808 9223372036854775807 0 0 18446744073709551615 false null 日本語 \"a\tb\" \"a\\\"b\\\\c\\u{0000}\\u{000b}\\u{000c}\\u{007f}\" \"a\u{00A0}b\" \"日本語\\u{202e}x\""
-    );
-    assert_eq!(lines[2], "00:00:00.000 [E] z ok");
-    assert!(lines[3].contains(&big) && lines[4].contains("after-shrink"));
-
-    // 2. Postcard framing, including >64 KiB shrink boundary.
-    let pc_path = dir.path().join("frames.bin");
-    let pexp = FileExporter::new(FileExporterConfig::new(&pc_path).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Postcard))).unwrap();
-    let m1 = make_msg(1, 100, "pc", LoggerType::Info, "frame-1");
-    let m2 = make_msg(2, 200, "pc", LoggerType::Error, &"P".repeat(SHRINK_THRESHOLD + 1024));
-    let m3 = make_msg(3, 300, "pc", LoggerType::Info, "frame-after-shrink");
-    pexp.export(&m1).unwrap();
-    pexp.export(&m2).unwrap();
-    pexp.export(&m3).unwrap();
-    pexp.flush();
-    assert_eq!(decode_postcard_frames(&std::fs::read(&pc_path).unwrap()), vec![m1, m2, m3]);
-
-    // 3. ExporterConfig timestamps=false + ansi=true end-to-end (including export_shared).
-    let ansi_path = dir.path().join("ansi.log");
-    let aexp = FileExporter::new(FileExporterConfig::new(&ansi_path).with_exporter_config(ExporterConfig::new().with_timestamps(false).with_ansi(true))).unwrap();
-    aexp.export(&make_msg(1, 0, "ansi", LoggerType::Warn, "styled")).unwrap();
-    aexp.export_shared(&Arc::new(make_msg(2, 0, "ansi", LoggerType::Debug, "shared"))).unwrap();
-    aexp.flush();
-    assert_eq!(std::fs::read_to_string(&ansi_path).unwrap(), "\x1b[33m[W]\x1b[0m ansi styled\n\x1b[36m[D]\x1b[0m ansi shared\n");
-
-    // 4. JSON format: flat primitives, bidi sanitization, non-finite float rejection, and >64 KiB bidi scratch shrinking.
-    #[cfg(feature = "json")]
-    {
-      let json_path = dir.path().join("out.jsonl");
-      let jexp = FileExporter::new(FileExporterConfig::new(&json_path).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json))).unwrap();
-      let mut bad_msg = make_msg(1, 0, "j", LoggerType::Info, "bad");
-      bad_msg.args.push(LogValue::Float(f64::NAN));
-      assert!(jexp.export(&bad_msg).unwrap_err().contains("non-finite"));
-
-      let svc = service_clean();
-      let r = rec(LoggerLevel::Trace);
-      svc.register_exporter(r.clone());
-      let log = svc.logger("svc\u{202E}admin").child([("bad", LogValue::Float(f64::INFINITY)), ("k", LogValue::Bool(true))]);
-      log.info_fields(vec!["hi\u{2066}x".into(), LogValue::Int(-3), LogValue::Uint(7), LogValue::Null], [("bad", LogValue::Int(42))]);
-      let snap = r.snapshot();
-      jexp.export(&snap[0]).expect("shadowed Infinity must pass JSON validation");
-      let big_bidi = format!("{}Z\u{202E}end", "J".repeat(SHRINK_THRESHOLD + 512));
-      jexp.export(&make_msg(2, 1, "j", LoggerType::Info, &big_bidi)).unwrap();
-      jexp.export(&make_msg(3, 2, "j", LoggerType::Info, "ok\u{2066}after")).unwrap();
-      jexp.flush();
-      let raw = std::fs::read_to_string(&json_path).unwrap();
-      assert!(!raw.contains('\u{202E}') && !raw.contains('\u{2066}'));
-      let lines: Vec<&str> = raw.lines().collect();
-      assert_eq!(lines.len(), 3);
-      let v: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
-      assert_eq!(v["args"], serde_json::json!(["hi\\u{2066}x", -3, 7, null]));
-      assert_eq!(v["bindings"], serde_json::json!({"bad": 42, "k": true}));
-      let v2: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
-      assert!(v2["args"][0].as_str().unwrap().ends_with("Z\\u{202e}end"));
-      let v3: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
-      assert_eq!(v3["args"], serde_json::json!(["ok\\u{2066}after"]));
-    }
-    #[cfg(not(feature = "json"))]
-    {
-      let cexp = ConsoleExporter::with_config(ExporterConfig::new().with_format(OutputFormat::Json));
-      let err = cexp.export(&make_msg(1, 0, "j", LoggerType::Info, "no-json")).unwrap_err();
-      assert!(err.contains("requires the `json` feature"));
-      assert_eq!(cexp.last_error().as_deref(), Some(err.as_str()));
-    }
-    // Smoke-check ConsoleExporter::with_config construction.
-    let cexp = ConsoleExporter::with_config(ExporterConfig::new());
-    assert_eq!(cexp.last_error(), None);
-  }
-
-  #[test]
-  fn file_exporter_formats_rotation_pruning_and_restart() {
-    let dir = TempDir::new("file-rot");
-    // Invalid configs rejected.
-    assert!(FileExporter::new(FileExporterConfig::new(dir.path().join("z.log")).with_rotation(RotationPolicy::Size(0))).is_err());
-    assert!(FileExporter::new(FileExporterConfig::new(dir.path().join("z.log")).with_rotation(RotationPolicy::DailyOrSize(0))).is_err());
-    assert!(FileExporter::new(FileExporterConfig::new(dir.path().join("z.log")).with_max_files(Some(0))).is_err());
-    assert!(FileExporter::new(FileExporterConfig::new("")).is_err());
-    assert!(FileExporter::new(FileExporterConfig::new(format!("{}/", dir.path().display()))).is_err());
-
-    // Size rotation + max_files pruning + concurrent multi-thread writes.
-    let rot_path = dir.path().join("app.log");
-    let exp = Arc::new(FileExporter::new(FileExporterConfig::new(&rot_path).with_rotation(RotationPolicy::Size(120)).with_max_files(Some(3))).unwrap());
-    let barrier = Arc::new(Barrier::new(4));
-    let handles: Vec<_> = (0..4usize)
-      .map(|t| {
-        let (exp, b) = (Arc::clone(&exp), Arc::clone(&barrier));
-        std::thread::spawn(move || {
-          b.wait();
-          for i in 0..25usize {
-            exp.export(&make_msg((t * 25 + i + 1) as u64, 1_700_000_000_000 + i as u64, "w", LoggerType::Info, &format!("t{t}-i{i:02}-payload-0123456789"))).unwrap();
-          }
-        })
-      })
-      .collect();
-    for h in handles {
-      h.join().unwrap();
-    }
-    exp.flush();
-    let archives = list_rotated(dir.path(), "app.log.");
-    assert!(!archives.is_empty() && archives.len() <= 3, "expected 1..=3 archives, got {}", archives.len());
-    for p in archives.iter().map(|n| dir.path().join(n)).chain(std::iter::once(rot_path.clone())) {
-      for line in std::fs::read_to_string(&p).unwrap().lines() {
-        assert!(line.contains("[I] w t") && line.ends_with("-payload-0123456789"));
-      }
-    }
-
-    // Daily rotation + restart sequence jump past existing archives.
-    let daily_dir = TempDir::new("file-daily");
-    let daily_path = daily_dir.path().join("d.log");
-    std::fs::write(daily_dir.path().join("d.log.1970-01-02.000001"), "old1\n").unwrap();
-    std::fs::write(daily_dir.path().join("d.log.1970-01-02.000005"), "old5\n").unwrap();
-    {
-      let dexp = FileExporter::new(FileExporterConfig::new(&daily_path).with_rotation(RotationPolicy::DailyOrSize(1024))).unwrap();
-      dexp.export(&make_msg(1, DAY_MS + 1000, "d", LoggerType::Info, "day1")).unwrap();
-      dexp.export(&make_msg(2, 2 * DAY_MS + 1000, "d", LoggerType::Info, "day2")).unwrap();
-      dexp.flush();
-    }
-    let daily_archives = list_rotated(daily_dir.path(), "d.log.1970-01-02.");
-    assert!(daily_archives.contains(&"d.log.1970-01-02.000006".to_owned()), "got {daily_archives:?}");
-    assert!(std::fs::read_to_string(&daily_path).unwrap().contains("day2"));
-
-    // Postcard file rotation preserves framed messages.
-    let pc_dir = TempDir::new("file-pc");
-    let pc_path = pc_dir.path().join("pc.bin");
-    {
-      let pexp = FileExporter::new(FileExporterConfig::new(&pc_path).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Postcard)).with_rotation(RotationPolicy::Size(64))).unwrap();
-      pexp.export(&make_msg(1, 1000, "pc", LoggerType::Info, "first-framed-message-0123456789")).unwrap();
-      pexp.export(&make_msg(2, 2000, "pc", LoggerType::Info, "second-framed-message-0123456789")).unwrap();
-      pexp.flush();
-    }
-    let pc_archives = list_rotated(pc_dir.path(), "pc.bin.");
-    assert_eq!(pc_archives.len(), 1);
-    assert_eq!(decode_postcard_frames(&std::fs::read(pc_dir.path().join(&pc_archives[0])).unwrap()).len(), 1);
-    assert_eq!(decode_postcard_frames(&std::fs::read(&pc_path).unwrap()).len(), 1);
-
-    // Pure RotationPolicy::Daily rotates only on day change, and max_files=Some(1) keeps the newest archive.
-    let pure_daily_dir = TempDir::new("file-pure-daily");
-    let pure_daily_path = pure_daily_dir.path().join("pd.log");
-    {
-      let exp = FileExporter::new(FileExporterConfig::new(&pure_daily_path).with_rotation(RotationPolicy::Daily).with_max_files(Some(1))).unwrap();
-      exp.export(&make_msg(1, DAY_MS + 1, "pd", LoggerType::Info, &"A".repeat(256))).unwrap();
-      exp.export(&make_msg(2, DAY_MS + 2, "pd", LoggerType::Info, &"B".repeat(256))).unwrap();
-      exp.flush();
-      assert!(list_rotated(pure_daily_dir.path(), "pd.log.").is_empty(), "same-day writes must not rotate under Daily");
-      exp.export(&make_msg(3, 2 * DAY_MS + 1, "pd", LoggerType::Info, "day2")).unwrap();
-      exp.export(&make_msg(4, 3 * DAY_MS + 1, "pd", LoggerType::Info, "day3")).unwrap();
-      exp.flush();
-    }
-    assert_eq!(list_rotated(pure_daily_dir.path(), "pd.log."), vec!["pd.log.1970-01-03.000001".to_owned()]);
-    assert!(std::fs::read_to_string(&pure_daily_path).unwrap().contains("day3"));
-
-    // RotationPolicy::None never rotates across day boundaries or large writes.
-    let none_dir = TempDir::new("file-none");
-    let none_path = none_dir.path().join("n.log");
-    {
-      let exp = FileExporter::new(FileExporterConfig::new(&none_path).with_rotation(RotationPolicy::None)).unwrap();
-      exp.export(&make_msg(1, DAY_MS + 1, "n", LoggerType::Info, "day1")).unwrap();
-      exp.export(&make_msg(2, 5 * DAY_MS + 1, "n", LoggerType::Info, "day5")).unwrap();
-      exp.flush();
-    }
-    assert!(list_rotated(none_dir.path(), "n.log.").is_empty());
-    let none_text = std::fs::read_to_string(&none_path).unwrap();
-    assert!(none_text.contains("day1") && none_text.contains("day5"));
-
-    // FileExporter JSON validation/error-path (both with and without `json` feature).
-    let json_dir = TempDir::new("file-json");
-    let json_path = json_dir.path().join("j.ndjson");
-    let jexp = FileExporter::new(FileExporterConfig::new(&json_path).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json))).unwrap();
-    #[cfg(feature = "json")]
-    {
-      let mut bad = make_msg(1, 0, "fj", LoggerType::Info, "bad");
-      bad.args.push(LogValue::Float(f64::NEG_INFINITY));
-      let err = jexp.export(&bad).unwrap_err();
-      assert!(err.contains("non-finite"));
-      assert_eq!(jexp.last_error().as_deref(), Some(err.as_str()));
-      jexp.export(&make_msg(2, 10, "fj", LoggerType::Info, "good-json")).unwrap();
-      jexp.flush();
-      let v: serde_json::Value = serde_json::from_str(std::fs::read_to_string(&json_path).unwrap().trim()).unwrap();
-      assert_eq!(v["args"], serde_json::json!(["good-json"]));
-    }
-    #[cfg(not(feature = "json"))]
-    {
-      let err = jexp.export(&make_msg(1, 0, "fj", LoggerType::Info, "no-json")).unwrap_err();
-      assert!(err.contains("requires the `json` feature"));
-      assert_eq!(jexp.last_error().as_deref(), Some(err.as_str()));
+      if self.fail.load(Ordering::Acquire) { Err("fresh failure".into()) } else { Ok(()) }
     }
   }
+  let (e_tx, e_rx) = mpsc::channel();
+  let (r_tx, r_rx) = mpsc::channel();
+  let gated = Arc::new(GatedFail { entered: Mutex::new(Some(e_tx)), release: Mutex::new(Some(r_rx)), fail: AtomicBool::new(false) });
+  let obs = rec(LoggerLevel::Debug);
+  let svc2 = service_clean();
+  svc2.register_exporter(gated.clone());
+  svc2.register_exporter(obs.clone());
 
-  #[cfg(unix)]
-  #[test]
-  fn file_exporter_rejects_symlinks_and_fifos_and_preserves_symlink_archives() {
-    use std::os::unix::fs::symlink;
-    use std::process::Command;
+  let svc_bg = svc2.clone();
+  let t = std::thread::spawn(move || svc_bg.logger("g").info(vec!["gate".into()]));
+  e_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+  // Newer record succeeds while older gated record is still in flight.
+  svc2.logger("g").info(vec!["ok-newer".into()]);
+  r_tx.send(()).unwrap();
+  t.join().unwrap();
+  assert_eq!(obs.error_reports(), 1);
+  gated.fail.store(true, Ordering::Release);
+  svc2.logger("g").info(vec!["fail-after-ok".into()]);
+  assert_eq!(obs.error_reports(), 2, "stale failure must not suppress newer failure after intervening success");
+}
 
-    let dir = TempDir::new("unix-sec");
-    let outside = TempDir::new("unix-outside");
-    let victim = outside.path().join("victim.log");
-    std::fs::write(&victim, "untouched\n").unwrap();
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn sink_formats_sanitization_and_buffer_shrinking() {
+  let dir = TempDir::new("formats");
+  const SHRINK_THRESHOLD: usize = 64 * 1024;
 
-    // 1. Leaf symlink and parent symlink rejected on open.
-    let leaf_sym = dir.path().join("leaf.log");
-    symlink(&victim, &leaf_sym).unwrap();
-    assert!(FileExporter::new(FileExporterConfig::new(&leaf_sym)).is_err());
+  // 1. Pretty format sanitization + ANSI + timestamp boundaries + buffer shrinking via FileExporter.
+  let pretty_path = dir.path().join("pretty.log");
+  let exp = FileExporter::new(FileExporterConfig::new(&pretty_path)).unwrap();
+  let msg = Message {
+    sn: 42,
+    ts: 1_700_000_000_042,
+    name: Arc::from("auth role=admin"),
+    kind: LoggerType::Warn,
+    level: LoggerLevel::Warn.as_u8(),
+    args: vec!["line1\r\n[E] forged\x1b[31m\u{0085}\u{2028}\u{2029}\u{202E}rtl".into(), "".into()],
+    bindings: Bindings::from(BTreeMap::from([("forged=k".into(), LogValue::from("v1")), ("ok".into(), LogValue::from("plain"))])),
+  };
+  let edge_msg = Message {
+    sn: 1,
+    ts: 86_399_999,
+    name: Arc::from("café"),
+    kind: LoggerType::Trace,
+    level: LoggerLevel::Trace.as_u8(),
+    args: vec![
+      LogValue::Int(i64::MIN),
+      LogValue::Int(i64::MAX),
+      LogValue::Int(0),
+      LogValue::Uint(0),
+      LogValue::Uint(u64::MAX),
+      LogValue::Bool(false),
+      LogValue::Null,
+      LogValue::from("日本語"),
+      LogValue::from("a\tb"),
+      LogValue::from("a\"b\\c\x00\x0b\x0c\x7f"),
+      LogValue::from("a\u{00A0}b"),
+      LogValue::from("日本語\u{202E}x"),
+    ],
+    bindings: Bindings::default(),
+  };
+  let zero_ts = make_msg(1, 0, "z", LoggerType::Error, "ok");
+  let big = "X".repeat(96 * 1024);
+  exp.export(&msg).unwrap();
+  exp.export(&edge_msg).unwrap();
+  exp.export(&zero_ts).unwrap();
+  exp.export(&make_msg(6, 6, "c", LoggerType::Info, &big)).unwrap();
+  exp.export(&make_msg(7, 7, "c", LoggerType::Info, "after-shrink")).unwrap();
+  exp.flush();
+  assert_eq!(exp.last_error(), None);
+  let lines: Vec<String> = std::fs::read_to_string(&pretty_path).unwrap().lines().map(str::to_owned).collect();
+  assert!(!lines[0].contains('\r') && !lines[0].contains('\x1b') && !lines[0].contains('\u{202E}'));
+  assert!(lines[0].starts_with("22:13:20.042 [W] \"auth role=admin\" "));
+  assert!(lines[0].contains("\\r\\n[E] forged\\x1b[31m\\u{0085}\\u{2028}\\u{2029}\\u{202e}rtl"));
+  assert!(lines[0].ends_with(" \"\" \"forged=k\"=v1 ok=plain"));
+  assert_eq!(
+    lines[1],
+    "23:59:59.999 [T] café -9223372036854775808 9223372036854775807 0 0 18446744073709551615 false null 日本語 \"a\tb\" \"a\\\"b\\\\c\\u{0000}\\u{000b}\\u{000c}\\u{007f}\" \"a\u{00A0}b\" \"日本語\\u{202e}x\""
+  );
+  assert_eq!(lines[2], "00:00:00.000 [E] z ok");
+  assert!(lines[3].contains(&big) && lines[4].contains("after-shrink"));
 
-    let parent_sym = dir.path().join("symdir");
-    symlink(outside.path(), &parent_sym).unwrap();
-    assert!(FileExporter::new(FileExporterConfig::new(parent_sym.join("child.log"))).is_err());
+  // 2. Postcard framing, including >64 KiB shrink boundary.
+  let pc_path = dir.path().join("frames.bin");
+  let pexp = FileExporter::new(FileExporterConfig::new(&pc_path).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Postcard))).unwrap();
+  let m1 = make_msg(1, 100, "pc", LoggerType::Info, "frame-1");
+  let m2 = make_msg(2, 200, "pc", LoggerType::Error, &"P".repeat(SHRINK_THRESHOLD + 1024));
+  let m3 = make_msg(3, 300, "pc", LoggerType::Info, "frame-after-shrink");
+  pexp.export(&m1).unwrap();
+  pexp.export(&m2).unwrap();
+  pexp.export(&m3).unwrap();
+  pexp.flush();
+  assert_eq!(decode_postcard_frames(&std::fs::read(&pc_path).unwrap()), vec![m1, m2, m3]);
 
-    // 2. Rotation rejects swapped symlink without touching victim, then recovers.
-    let active = dir.path().join("active.log");
-    let exp = FileExporter::new(FileExporterConfig::new(&active).with_rotation(RotationPolicy::Size(64)).with_max_files(Some(1))).unwrap();
-    exp.export(&make_msg(1, DAY_MS, "s", LoggerType::Info, "initial-record-padding-0123456789abcdef")).unwrap();
-    exp.flush();
-    // Place a symlinked archive name that prune_archives must skip rather than unlink.
-    let sym_archive = dir.path().join("active.log.1970-01-01.000001");
-    symlink(&victim, &sym_archive).unwrap();
+  // 3. ExporterConfig timestamps=false + ansi=true end-to-end (including export_shared).
+  let ansi_path = dir.path().join("ansi.log");
+  let aexp = FileExporter::new(FileExporterConfig::new(&ansi_path).with_exporter_config(ExporterConfig::new().with_timestamps(false).with_ansi(true))).unwrap();
+  aexp.export(&make_msg(1, 0, "ansi", LoggerType::Warn, "styled")).unwrap();
+  aexp.export_shared(&Arc::new(make_msg(2, 0, "ansi", LoggerType::Debug, "shared"))).unwrap();
+  aexp.flush();
+  assert_eq!(std::fs::read_to_string(&ansi_path).unwrap(), "\x1b[33m[W]\x1b[0m ansi styled\n\x1b[36m[D]\x1b[0m ansi shared\n");
 
-    std::fs::remove_file(&active).unwrap();
-    symlink(&victim, &active).unwrap();
-    exp.export(&make_msg(2, DAY_MS + 1, "s", LoggerType::Info, "trigger-symlink-rot-0123456789abcdef012345")).unwrap();
-    exp.flush();
-    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched\n");
-
-    std::fs::remove_file(&active).unwrap();
-    exp.export(&make_msg(3, DAY_MS + 2, "s", LoggerType::Info, "recovered-after-unlink-0123456789abcdef")).unwrap();
-    exp.flush();
-    assert!(std::fs::read_to_string(&active).unwrap().contains("recovered-after-unlink"));
-    assert!(sym_archive.symlink_metadata().unwrap().file_type().is_symlink(), "prune_archives must not unlink symlink");
-
-    // 3. FIFO rejected immediately without hanging (no reader).
-    let fifo = dir.path().join("trap.fifo");
-    assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
-    let (res_tx, res_rx) = mpsc::sync_channel(1);
-    let fifo_path = fifo.clone();
-    let handle = std::thread::spawn(move || {
-      let _ = res_tx.send(FileExporter::new(FileExporterConfig::new(&fifo_path)).err());
-    });
-    let err = res_rx.recv_timeout(Duration::from_secs(10)).expect("FIFO open must not block without a reader").expect("FIFO must be rejected");
-    handle.join().unwrap();
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-  }
-
+  // 4. JSON format: flat primitives, bidi sanitization, non-finite float rejection, and >64 KiB bidi scratch shrinking.
   #[cfg(feature = "json")]
-  #[test]
-  fn json_escapes_all_c1_control_characters() {
-    let dir = TempDir::new("json-c1");
-    let json_path = dir.path().join("c1.jsonl");
+  {
+    let json_path = dir.path().join("out.jsonl");
     let jexp = FileExporter::new(FileExporterConfig::new(&json_path).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json))).unwrap();
+    let mut bad_msg = make_msg(1, 0, "j", LoggerType::Info, "bad");
+    bad_msg.args.push(LogValue::Float(f64::NAN));
+    assert!(jexp.export(&bad_msg).unwrap_err().contains("non-finite"));
 
-    let all_c1: String = ('\u{0080}'..='\u{009F}').collect();
-    let msg = Message {
-      sn: 1,
-      ts: 1_700_000_000_000,
-      name: Arc::from("svc\u{009B}31mname"),
-      kind: LoggerType::Warn,
-      level: LoggerLevel::Warn.as_u8(),
-      args: vec![LogValue::from(format!("prefix-{all_c1}-café")), LogValue::from("csi\u{009B}2Jnel\u{0085}end")],
-      bindings: Bindings::from(BTreeMap::from([("k\u{0080}ey".into(), LogValue::from("v\u{009F}al")), ("plain".into(), LogValue::from("ascii"))])),
-    };
-    jexp.export(&msg).unwrap();
+    let svc = service_clean();
+    let r = rec(LoggerLevel::Trace);
+    svc.register_exporter(r.clone());
+    let log = svc.logger("svc\u{202E}admin").child([("bad", LogValue::Float(f64::INFINITY)), ("k", LogValue::Bool(true))]);
+    log.info_fields(vec!["hi\u{2066}x".into(), LogValue::Int(-3), LogValue::Uint(7), LogValue::Null], [("bad", LogValue::Int(42))]);
+    let snap = r.snapshot();
+    jexp.export(&snap[0]).expect("shadowed Infinity must pass JSON validation");
+    let big_bidi = format!("{}Z\u{202E}end", "J".repeat(SHRINK_THRESHOLD + 512));
+    jexp.export(&make_msg(2, 1, "j", LoggerType::Info, &big_bidi)).unwrap();
+    jexp.export(&make_msg(3, 2, "j", LoggerType::Info, "ok\u{2066}after")).unwrap();
     jexp.flush();
-    jexp.shutdown();
-
     let raw = std::fs::read_to_string(&json_path).unwrap();
-    assert!(!raw.chars().any(|c| matches!(c, '\u{0080}'..='\u{009F}')), "raw JSON must not contain unescaped C1 control characters: {raw:?}");
-    for code in 0x80u32..=0x9Fu32 {
-      let needle = format!("\\u00{code:02x}");
-      assert!(raw.contains(&needle), "expected {needle} in JSON output: {raw}");
-    }
-    let parsed: serde_json::Value = serde_json::from_str(raw.trim()).expect("JSON with C1 escapes must remain valid JSON");
-    assert_eq!(parsed["name"], "svc\u{009B}31mname");
-    assert_eq!(parsed["args"][0], format!("prefix-{all_c1}-café"));
-    assert_eq!(parsed["args"][1], "csi\u{009B}2Jnel\u{0085}end");
-    assert_eq!(parsed["bindings"]["k\u{0080}ey"], "v\u{009F}al");
-    assert_eq!(parsed["bindings"]["plain"], "ascii");
+    assert!(!raw.contains('\u{202E}') && !raw.contains('\u{2066}'));
+    let lines: Vec<&str> = raw.lines().collect();
+    assert_eq!(lines.len(), 3);
+    let v: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(v["args"], serde_json::json!(["hi\\u{2066}x", -3, 7, null]));
+    assert_eq!(v["bindings"], serde_json::json!({"bad": 42, "k": true}));
+    let v2: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+    assert!(v2["args"][0].as_str().unwrap().ends_with("Z\\u{202e}end"));
+    let v3: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
+    assert_eq!(v3["args"], serde_json::json!(["ok\\u{2066}after"]));
   }
-
-  #[test]
-  fn disabled_level_fast_path_skips_allocation_and_sequence_numbers() {
-    // 1. Per-target env filter with explicit default: Trace is above global max (Debug), so it short-circuits in O(1).
-    let svc = service_clean();
-    let exp = Arc::new(RecordingExporter::new(ExporterConfig::new()));
-    svc.register_exporter(exp.clone());
-    svc.set_level_filter(Some(LogLevelFilter::parse("warn,app:http=debug").unwrap()));
-
-    let mut http = svc.logger("app:http");
-    let other = svc.logger("other");
-    http.warn(vec!["first".into()]);
-    assert_eq!(exp.snapshot()[0].sn, 1);
-
-    // Disabled above global max (Trace) and disabled by target (other Debug) must not allocate messages or advance sn.
-    assert!(!http.is_enabled(LoggerLevel::Trace.as_u8()));
-    assert!(!other.is_enabled(LoggerLevel::Debug.as_u8()));
-    assert!(!other.is_enabled(LoggerLevel::Trace.as_u8()));
-    http.trace(vec!["dropped-trace".into()]);
-    http.trace_fields(vec!["dropped-trace-fields".into()], [("k", LogValue::from("v"))]);
-    other.debug(vec!["dropped-other-debug".into()]);
-
-    // Even with a higher per-logger override, explicit env default prevents fallback to override.
-    http.level = Some(LoggerLevel::Trace.as_u8());
-    assert!(!http.is_enabled(LoggerLevel::Trace.as_u8()));
-    http.trace(vec!["still-dropped".into()]);
-
-    http.debug(vec!["second".into()]);
-    let snap = exp.snapshot();
-    assert_eq!(snap.len(), 2);
-    assert_eq!(snap[1].sn, 2, "disabled logs must not allocate Messages or consume sequence numbers");
-
-    // 2. Per-target env filter WITHOUT default: unmatched target falls back to level override when present.
-    svc.set_level_filter(Some(LogLevelFilter::parse("app:http=error").unwrap()));
-    let mut custom = svc.logger("custom");
-    assert!(!custom.is_enabled(LoggerLevel::Trace.as_u8()));
-    custom.level = Some(LoggerLevel::Trace.as_u8());
-    assert!(custom.is_enabled(LoggerLevel::Trace.as_u8()));
-    custom.trace(vec!["override-allowed".into()]);
-    assert_eq!(exp.len(), 3);
-
-    // 3. Dynamic exporter with explicit default + target rule: levels above max short-circuit.
-    let svc2 = service_clean();
-    let dyn_cfg = ExporterConfig { levels: Some(HashMap::from([("default".into(), LoggerLevel::Error.as_u8()), ("net".into(), LoggerLevel::Info.as_u8())])), ..ExporterConfig::default() };
-    let dyn_exp = Arc::new(RecordingExporter::new(dyn_cfg));
-    svc2.register_exporter(dyn_exp.clone());
-    let net = svc2.logger("net:tcp");
-    assert!(net.is_enabled(LoggerLevel::Info.as_u8()));
-    assert!(!net.is_enabled(LoggerLevel::Debug.as_u8()));
-    assert!(!net.is_enabled(LoggerLevel::Trace.as_u8()));
-    net.debug(vec!["dropped".into()]);
-    net.info(vec!["kept".into()]);
-    assert_eq!(dyn_exp.len(), 1);
-    assert_eq!(dyn_exp.snapshot()[0].sn, 1);
+  #[cfg(not(feature = "json"))]
+  {
+    let cexp = ConsoleExporter::with_config(ExporterConfig::new().with_format(OutputFormat::Json));
+    let err = cexp.export(&make_msg(1, 0, "j", LoggerType::Info, "no-json")).unwrap_err();
+    assert!(err.contains("requires the `json` feature"));
+    assert_eq!(cexp.last_error().as_deref(), Some(err.as_str()));
   }
+  // Smoke-check ConsoleExporter::with_config construction.
+  let cexp = ConsoleExporter::with_config(ExporterConfig::new());
+  assert_eq!(cexp.last_error(), None);
+}
 
-  #[tokio::test(flavor = "current_thread")]
-  async fn drop_is_non_blocking_on_tokio_current_thread_runtime() {
-    let dir = TempDir::new("tokio-drop-ct");
-    let path = dir.path().join("async.log");
-    let fexp = FileExporter::new(FileExporterConfig::new(&path).with_rotation(RotationPolicy::Size(1024)).with_max_files(Some(3))).unwrap();
-    let cexp = ConsoleExporter::with_config(ExporterConfig::new());
-    for i in 0..64u64 {
-      fexp.export(&make_msg(i + 1, 1_700_000_000_000 + i, "rt", LoggerType::Info, &format!("async-drop-payload-{i:04}"))).unwrap();
-    }
-    let started = std::time::Instant::now();
-    drop(fexp);
-    drop(cexp);
-    assert!(started.elapsed() < Duration::from_secs(1), "Drop must return immediately without blocking runtime");
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_exporter_formats_rotation_pruning_and_restart() {
+  let dir = TempDir::new("file-rot");
+  // Invalid configs rejected.
+  assert!(FileExporter::new(FileExporterConfig::new(dir.path().join("z.log")).with_rotation(RotationPolicy::Size(0))).is_err());
+  assert!(FileExporter::new(FileExporterConfig::new(dir.path().join("z.log")).with_rotation(RotationPolicy::DailyOrSize(0))).is_err());
+  assert!(FileExporter::new(FileExporterConfig::new(dir.path().join("z.log")).with_max_files(Some(0))).is_err());
+  assert!(FileExporter::new(FileExporterConfig::new("")).is_err());
+  assert!(FileExporter::new(FileExporterConfig::new(format!("{}/", dir.path().display()))).is_err());
 
-    // Verify sibling async task still runs cleanly on the same current_thread runtime.
-    let done = tokio::spawn(async { 42usize }).await.unwrap();
-    assert_eq!(done, 42);
-  }
-
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn drop_is_non_blocking_on_tokio_multi_thread_runtime() {
-    let dir = TempDir::new("tokio-drop-mt");
-    let path = dir.path().join("mt.log");
-    let svc = service_clean();
-    let fexp = Arc::new(FileExporter::new(FileExporterConfig::new(&path)).unwrap());
-    svc.register_exporter(fexp.clone());
-    let log = svc.logger("mt");
-    for i in 0..32usize {
-      log.info(vec![format!("mt-msg-{i}").into()]);
-    }
-    drop(log);
-    drop(fexp);
-    let started = std::time::Instant::now();
-    drop(svc);
-    assert!(started.elapsed() < Duration::from_secs(1), "LoggerService drop must not block Tokio worker threads");
-  }
-
-  #[test]
-  fn buffered_file_exporter_cached_rotation_and_pruning_across_many_rotations() {
-    let dir = TempDir::new("cached-rot");
-    let path = dir.path().join("many.log");
-    // Unrelated file in the same directory must never be touched by cached pruning.
-    let unrelated = dir.path().join("README.txt");
-    std::fs::write(&unrelated, "keep-me\n").unwrap();
-
-    let exp = FileExporter::new(FileExporterConfig::new(&path).with_rotation(RotationPolicy::Size(90)).with_max_files(Some(3))).unwrap();
-    for i in 1..=60u64 {
-      exp.export(&make_msg(i, 1_700_000_000_000 + i, "rot", LoggerType::Info, &format!("record-{i:03}-padding-0123456789abcdef"))).unwrap();
-    }
-    exp.flush();
-    exp.shutdown();
-
-    assert_eq!(exp.last_error(), None);
-    let archives = list_rotated(dir.path(), "many.log.");
-    assert_eq!(archives.len(), 3, "cached pruning must enforce max_files=3, got {archives:?}");
-    // Archives should be the 3 highest sequence numbers.
-    let seqs: Vec<u64> = archives.iter().map(|n| n.rsplit('.').next().unwrap().parse::<u64>().unwrap()).collect();
-    assert_eq!(seqs[1], seqs[0] + 1);
-    assert_eq!(seqs[2], seqs[1] + 1);
-    assert!(seqs[0] > 10, "expected many rotations to have pruned earlier archives, got {seqs:?}");
-    assert_eq!(std::fs::read_to_string(&unrelated).unwrap(), "keep-me\n");
-    let active = std::fs::read_to_string(&path).unwrap();
-    assert!(active.contains("record-060-padding-0123456789abcdef"));
-  }
-
-  #[test]
-  fn logger_flush_delegates_to_service_and_flushes_file_exporter() {
-    use std::sync::atomic::AtomicUsize;
-
-    let dir = TempDir::new("logger-flush");
-    let path = dir.path().join("app.log");
-    let svc = LoggerService::new();
-    if let Some(cid) = svc.console_exporter_id() {
-      svc.remove_exporter(cid);
-    }
-    let flushes = Arc::new(AtomicUsize::new(0));
-    struct CountFlushExporter(Arc<AtomicUsize>);
-    impl Exporter for CountFlushExporter {
-      fn export(&self, _: &Message) -> Result<(), String> {
-        Ok(())
-      }
-      fn flush(&self) {
-        self.0.fetch_add(1, Ordering::AcqRel);
-      }
-    }
-    svc.register_exporter(Arc::new(CountFlushExporter(Arc::clone(&flushes))));
-    let file_exp = Arc::new(FileExporter::new(FileExporterConfig::new(&path)).unwrap());
-    svc.register_exporter(file_exp);
-
-    let root_log = svc.logger("app");
-    let child_log = root_log.child([("req", LogValue::String("42".into()))]);
-    root_log.info(vec![LogValue::String("root-msg".into())]);
-    child_log.info(vec![LogValue::String("child-msg".into())]);
-
-    child_log.flush();
-    assert_eq!(flushes.load(Ordering::Acquire), 1);
-    let content = std::fs::read_to_string(&path).unwrap();
-    assert!(content.contains("root-msg") && content.contains("child-msg"), "expected flushed file records, got: {content}");
-
-    root_log.flush();
-    assert_eq!(flushes.load(Ordering::Acquire), 2);
-  }
-
-  #[test]
-  fn backpressure_config_defaults_and_zero_queue_capacity_rejected() {
-    assert_eq!(BackpressureMode::default(), BackpressureMode::Lossy);
-    let default_cfg = ExporterConfig::default();
-    assert_eq!(default_cfg.queue_capacity, DEFAULT_QUEUE_CAPACITY);
-    assert_eq!(default_cfg.backpressure, BackpressureMode::Lossy);
-
-    let custom_cfg = ExporterConfig::new().with_queue_capacity(16).with_backpressure(BackpressureMode::Block);
-    assert_eq!(custom_cfg.queue_capacity, 16);
-    assert_eq!(custom_cfg.backpressure, BackpressureMode::Block);
-
-    // Default Exporter::dropped_count() returns 0 through trait object.
-    let dyn_rec: Arc<dyn Exporter> = rec(LoggerLevel::Info);
-    assert_eq!(dyn_rec.dropped_count(), 0);
-    let dyn_console: Arc<dyn Exporter> = Arc::new(ConsoleExporter::new());
-    assert_eq!(dyn_console.dropped_count(), 0);
-
-    let dir = TempDir::new("zero-qcap");
-    let path = dir.path().join("zero.log");
-    let err = FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(ExporterConfig::new().with_queue_capacity(0))).err().expect("queue_capacity == 0 must be rejected");
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-  }
-
-  #[test]
-  fn file_exporter_lossy_burst_reports_exact_dropped_count() {
-    use std::sync::atomic::AtomicU64;
-
-    let dir = TempDir::new("lossy-file");
-    let path = dir.path().join("burst.log");
-    let cfg = ExporterConfig::new().with_queue_capacity(1).with_backpressure(BackpressureMode::Lossy);
-    let exp = Arc::new(FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(cfg)).unwrap());
-
-    const THREADS: usize = 4;
-    const PER_THREAD: usize = 1_000;
-    let barrier = Arc::new(Barrier::new(THREADS));
-    let oks = Arc::new(AtomicU64::new(0));
-    let errs = Arc::new(AtomicU64::new(0));
-    let payload = "X".repeat(256);
-
-    let handles: Vec<_> = (0..THREADS)
-      .map(|t| {
-        let (exp, b, oks, errs, payload) = (Arc::clone(&exp), Arc::clone(&barrier), Arc::clone(&oks), Arc::clone(&errs), payload.clone());
-        std::thread::spawn(move || {
-          b.wait();
-          for i in 0..PER_THREAD {
-            let msg = make_msg((t * PER_THREAD + i + 1) as u64, 1_700_000_000_000 + i as u64, "burst", LoggerType::Info, &payload);
-            match exp.export(&msg) {
-              Ok(()) => {
-                oks.fetch_add(1, Ordering::Relaxed);
-              }
-              Err(e) => {
-                assert!(e.contains("queue full; record dropped"), "unexpected error: {e}");
-                errs.fetch_add(1, Ordering::Relaxed);
-              }
-            }
-          }
-        })
+  // Size rotation + max_files pruning + concurrent multi-thread writes.
+  let rot_path = dir.path().join("app.log");
+  let exp = Arc::new(FileExporter::new(FileExporterConfig::new(&rot_path).with_rotation(RotationPolicy::Size(120)).with_max_files(Some(3))).unwrap());
+  let barrier = Arc::new(Barrier::new(4));
+  let handles: Vec<_> = (0..4usize)
+    .map(|t| {
+      let (exp, b) = (Arc::clone(&exp), Arc::clone(&barrier));
+      std::thread::spawn(move || {
+        b.wait();
+        for i in 0..25usize {
+          exp.export(&make_msg((t * 25 + i + 1) as u64, 1_700_000_000_000 + i as u64, "w", LoggerType::Info, &format!("t{t}-i{i:02}-payload-0123456789"))).unwrap();
+        }
       })
-      .collect();
-    for h in handles {
-      h.join().unwrap();
+    })
+    .collect();
+  for h in handles {
+    h.join().unwrap();
+  }
+  exp.flush();
+  let archives = list_rotated(dir.path(), "app.log.");
+  assert!(!archives.is_empty() && archives.len() <= 3, "expected 1..=3 archives, got {}", archives.len());
+  for p in archives.iter().map(|n| dir.path().join(n)).chain(std::iter::once(rot_path.clone())) {
+    for line in std::fs::read_to_string(&p).unwrap().lines() {
+      assert!(line.contains("[I] w t") && line.ends_with("-payload-0123456789"));
     }
-    exp.flush();
-    exp.shutdown();
-
-    let total_ok = oks.load(Ordering::Relaxed);
-    let total_err = errs.load(Ordering::Relaxed);
-    assert!(total_err > 0, "expected burst load with queue_capacity=1 to trigger drops");
-    assert_eq!(exp.dropped_count(), total_err);
-    let dyn_exp: Arc<dyn Exporter> = exp.clone();
-    assert_eq!(dyn_exp.dropped_count(), total_err);
-    let written_lines = std::fs::read_to_string(&path).unwrap().lines().count() as u64;
-    assert_eq!(written_lines, total_ok);
-    assert_eq!(written_lines + exp.dropped_count(), (THREADS * PER_THREAD) as u64);
   }
 
-  #[test]
-  fn console_exporter_lossy_burst_reports_exact_dropped_count() {
-    use std::sync::atomic::AtomicU64;
+  // Daily rotation + restart sequence jump past existing archives.
+  let daily_dir = TempDir::new("file-daily");
+  let daily_path = daily_dir.path().join("d.log");
+  std::fs::write(daily_dir.path().join("d.log.1970-01-02.000001"), "old1\n").unwrap();
+  std::fs::write(daily_dir.path().join("d.log.1970-01-02.000005"), "old5\n").unwrap();
+  {
+    let dexp = FileExporter::new(FileExporterConfig::new(&daily_path).with_rotation(RotationPolicy::DailyOrSize(1024))).unwrap();
+    dexp.export(&make_msg(1, DAY_MS + 1000, "d", LoggerType::Info, "day1")).unwrap();
+    dexp.export(&make_msg(2, 2 * DAY_MS + 1000, "d", LoggerType::Info, "day2")).unwrap();
+    dexp.flush();
+  }
+  let daily_archives = list_rotated(daily_dir.path(), "d.log.1970-01-02.");
+  assert!(daily_archives.contains(&"d.log.1970-01-02.000006".to_owned()), "got {daily_archives:?}");
+  assert!(std::fs::read_to_string(&daily_path).unwrap().contains("day2"));
 
-    let cfg = ExporterConfig::new().with_queue_capacity(1).with_backpressure(BackpressureMode::Lossy);
-    let exp = Arc::new(ConsoleExporter::with_config(cfg));
+  // Postcard file rotation preserves framed messages.
+  let pc_dir = TempDir::new("file-pc");
+  let pc_path = pc_dir.path().join("pc.bin");
+  {
+    let pexp = FileExporter::new(FileExporterConfig::new(&pc_path).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Postcard)).with_rotation(RotationPolicy::Size(64))).unwrap();
+    pexp.export(&make_msg(1, 1000, "pc", LoggerType::Info, "first-framed-message-0123456789")).unwrap();
+    pexp.export(&make_msg(2, 2000, "pc", LoggerType::Info, "second-framed-message-0123456789")).unwrap();
+    pexp.flush();
+  }
+  let pc_archives = list_rotated(pc_dir.path(), "pc.bin.");
+  assert_eq!(pc_archives.len(), 1);
+  assert_eq!(decode_postcard_frames(&std::fs::read(pc_dir.path().join(&pc_archives[0])).unwrap()).len(), 1);
+  assert_eq!(decode_postcard_frames(&std::fs::read(&pc_path).unwrap()).len(), 1);
 
-    const THREADS: usize = 4;
-    const MAX_PER_THREAD: usize = 1_000;
-    let barrier = Arc::new(Barrier::new(THREADS));
-    let errs = Arc::new(AtomicU64::new(0));
+  // Pure RotationPolicy::Daily rotates only on day change, and max_files=Some(1) keeps the newest archive.
+  let pure_daily_dir = TempDir::new("file-pure-daily");
+  let pure_daily_path = pure_daily_dir.path().join("pd.log");
+  {
+    let exp = FileExporter::new(FileExporterConfig::new(&pure_daily_path).with_rotation(RotationPolicy::Daily).with_max_files(Some(1))).unwrap();
+    exp.export(&make_msg(1, DAY_MS + 1, "pd", LoggerType::Info, &"A".repeat(256))).unwrap();
+    exp.export(&make_msg(2, DAY_MS + 2, "pd", LoggerType::Info, &"B".repeat(256))).unwrap();
+    exp.flush();
+    assert!(list_rotated(pure_daily_dir.path(), "pd.log.").is_empty(), "same-day writes must not rotate under Daily");
+    exp.export(&make_msg(3, 2 * DAY_MS + 1, "pd", LoggerType::Info, "day2")).unwrap();
+    exp.export(&make_msg(4, 3 * DAY_MS + 1, "pd", LoggerType::Info, "day3")).unwrap();
+    exp.flush();
+  }
+  assert_eq!(list_rotated(pure_daily_dir.path(), "pd.log."), vec!["pd.log.1970-01-03.000001".to_owned()]);
+  assert!(std::fs::read_to_string(&pure_daily_path).unwrap().contains("day3"));
 
-    let handles: Vec<_> = (0..THREADS)
-      .map(|t| {
-        let (exp, b, errs) = (Arc::clone(&exp), Arc::clone(&barrier), Arc::clone(&errs));
-        std::thread::spawn(move || {
-          b.wait();
-          for i in 0..MAX_PER_THREAD {
-            if errs.load(Ordering::Relaxed) >= 25 {
-              break;
+  // RotationPolicy::None never rotates across day boundaries or large writes.
+  let none_dir = TempDir::new("file-none");
+  let none_path = none_dir.path().join("n.log");
+  {
+    let exp = FileExporter::new(FileExporterConfig::new(&none_path).with_rotation(RotationPolicy::None)).unwrap();
+    exp.export(&make_msg(1, DAY_MS + 1, "n", LoggerType::Info, "day1")).unwrap();
+    exp.export(&make_msg(2, 5 * DAY_MS + 1, "n", LoggerType::Info, "day5")).unwrap();
+    exp.flush();
+  }
+  assert!(list_rotated(none_dir.path(), "n.log.").is_empty());
+  let none_text = std::fs::read_to_string(&none_path).unwrap();
+  assert!(none_text.contains("day1") && none_text.contains("day5"));
+
+  // FileExporter JSON validation/error-path (both with and without `json` feature).
+  let json_dir = TempDir::new("file-json");
+  let json_path = json_dir.path().join("j.ndjson");
+  let jexp = FileExporter::new(FileExporterConfig::new(&json_path).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json))).unwrap();
+  #[cfg(feature = "json")]
+  {
+    let mut bad = make_msg(1, 0, "fj", LoggerType::Info, "bad");
+    bad.args.push(LogValue::Float(f64::NEG_INFINITY));
+    let err = jexp.export(&bad).unwrap_err();
+    assert!(err.contains("non-finite"));
+    assert_eq!(jexp.last_error().as_deref(), Some(err.as_str()));
+    jexp.export(&make_msg(2, 10, "fj", LoggerType::Info, "good-json")).unwrap();
+    jexp.flush();
+    let v: serde_json::Value = serde_json::from_str(std::fs::read_to_string(&json_path).unwrap().trim()).unwrap();
+    assert_eq!(v["args"], serde_json::json!(["good-json"]));
+  }
+  #[cfg(not(feature = "json"))]
+  {
+    let err = jexp.export(&make_msg(1, 0, "fj", LoggerType::Info, "no-json")).unwrap_err();
+    assert!(err.contains("requires the `json` feature"));
+    assert_eq!(jexp.last_error().as_deref(), Some(err.as_str()));
+  }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+#[test]
+fn file_exporter_rejects_symlinks_and_fifos_and_preserves_symlink_archives() {
+  let dir = TempDir::new("unix-sec");
+  let outside = TempDir::new("unix-outside");
+  let victim = outside.path().join("victim.log");
+  std::fs::write(&victim, "untouched\n").unwrap();
+
+  // 1. Leaf symlink and parent symlink rejected on open.
+  let leaf_sym = dir.path().join("leaf.log");
+  symlink(&victim, &leaf_sym).unwrap();
+  assert!(FileExporter::new(FileExporterConfig::new(&leaf_sym)).is_err());
+
+  let parent_sym = dir.path().join("symdir");
+  symlink(outside.path(), &parent_sym).unwrap();
+  assert!(FileExporter::new(FileExporterConfig::new(parent_sym.join("child.log"))).is_err());
+
+  // 2. Rotation rejects swapped symlink without touching victim, then recovers.
+  let active = dir.path().join("active.log");
+  let exp = FileExporter::new(FileExporterConfig::new(&active).with_rotation(RotationPolicy::Size(64)).with_max_files(Some(1))).unwrap();
+  exp.export(&make_msg(1, DAY_MS, "s", LoggerType::Info, "initial-record-padding-0123456789abcdef")).unwrap();
+  exp.flush();
+  // Place a symlinked archive name that prune_archives must skip rather than unlink.
+  let sym_archive = dir.path().join("active.log.1970-01-01.000001");
+  symlink(&victim, &sym_archive).unwrap();
+
+  std::fs::remove_file(&active).unwrap();
+  symlink(&victim, &active).unwrap();
+  exp.export(&make_msg(2, DAY_MS + 1, "s", LoggerType::Info, "trigger-symlink-rot-0123456789abcdef012345")).unwrap();
+  exp.flush();
+  assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched\n");
+
+  std::fs::remove_file(&active).unwrap();
+  exp.export(&make_msg(3, DAY_MS + 2, "s", LoggerType::Info, "recovered-after-unlink-0123456789abcdef")).unwrap();
+  exp.flush();
+  assert!(std::fs::read_to_string(&active).unwrap().contains("recovered-after-unlink"));
+  assert!(sym_archive.symlink_metadata().unwrap().file_type().is_symlink(), "prune_archives must not unlink symlink");
+
+  // 3. FIFO rejected immediately without hanging (no reader).
+  let fifo = dir.path().join("trap.fifo");
+  assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+  let (res_tx, res_rx) = mpsc::sync_channel(1);
+  let fifo_path = fifo.clone();
+  let handle = std::thread::spawn(move || {
+    let _ = res_tx.send(FileExporter::new(FileExporterConfig::new(&fifo_path)).err());
+  });
+  let err = res_rx.recv_timeout(Duration::from_secs(10)).expect("FIFO open must not block without a reader").expect("FIFO must be rejected");
+  handle.join().unwrap();
+  assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
+#[test]
+fn json_escapes_all_c1_control_characters() {
+  let dir = TempDir::new("json-c1");
+  let json_path = dir.path().join("c1.jsonl");
+  let jexp = FileExporter::new(FileExporterConfig::new(&json_path).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json))).unwrap();
+
+  let all_c1: String = ('\u{0080}'..='\u{009F}').collect();
+  let msg = Message {
+    sn: 1,
+    ts: 1_700_000_000_000,
+    name: Arc::from("svc\u{009B}31mname"),
+    kind: LoggerType::Warn,
+    level: LoggerLevel::Warn.as_u8(),
+    args: vec![LogValue::from(format!("prefix-{all_c1}-café")), LogValue::from("csi\u{009B}2Jnel\u{0085}end")],
+    bindings: Bindings::from(BTreeMap::from([("k\u{0080}ey".into(), LogValue::from("v\u{009F}al")), ("plain".into(), LogValue::from("ascii"))])),
+  };
+  jexp.export(&msg).unwrap();
+  jexp.flush();
+  jexp.shutdown();
+
+  let raw = std::fs::read_to_string(&json_path).unwrap();
+  assert!(!raw.chars().any(|c| matches!(c, '\u{0080}'..='\u{009F}')), "raw JSON must not contain unescaped C1 control characters: {raw:?}");
+  for code in 0x80u32..=0x9Fu32 {
+    let needle = format!("\\u00{code:02x}");
+    assert!(raw.contains(&needle), "expected {needle} in JSON output: {raw}");
+  }
+  let parsed: serde_json::Value = serde_json::from_str(raw.trim()).expect("JSON with C1 escapes must remain valid JSON");
+  assert_eq!(parsed["name"], "svc\u{009B}31mname");
+  assert_eq!(parsed["args"][0], format!("prefix-{all_c1}-café"));
+  assert_eq!(parsed["args"][1], "csi\u{009B}2Jnel\u{0085}end");
+  assert_eq!(parsed["bindings"]["k\u{0080}ey"], "v\u{009F}al");
+  assert_eq!(parsed["bindings"]["plain"], "ascii");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn disabled_level_fast_path_skips_allocation_and_sequence_numbers() {
+  // 1. Per-target env filter with explicit default: Trace is above global max (Debug), so it short-circuits in O(1).
+  let svc = service_clean();
+  let exp = Arc::new(RecordingExporter::new(ExporterConfig::new()));
+  svc.register_exporter(exp.clone());
+  svc.set_level_filter(Some(LogLevelFilter::parse("warn,app:http=debug").unwrap()));
+
+  let mut http = svc.logger("app:http");
+  let other = svc.logger("other");
+  http.warn(vec!["first".into()]);
+  assert_eq!(exp.snapshot()[0].sn, 1);
+
+  // Disabled above global max (Trace) and disabled by target (other Debug) must not allocate messages or advance sn.
+  assert!(!http.is_enabled(LoggerLevel::Trace.as_u8()));
+  assert!(!other.is_enabled(LoggerLevel::Debug.as_u8()));
+  assert!(!other.is_enabled(LoggerLevel::Trace.as_u8()));
+  http.trace(vec!["dropped-trace".into()]);
+  http.trace_fields(vec!["dropped-trace-fields".into()], [("k", LogValue::from("v"))]);
+  other.debug(vec!["dropped-other-debug".into()]);
+
+  // Even with a higher per-logger override, explicit env default prevents fallback to override.
+  http.level = Some(LoggerLevel::Trace.as_u8());
+  assert!(!http.is_enabled(LoggerLevel::Trace.as_u8()));
+  http.trace(vec!["still-dropped".into()]);
+
+  http.debug(vec!["second".into()]);
+  let snap = exp.snapshot();
+  assert_eq!(snap.len(), 2);
+  assert_eq!(snap[1].sn, 2, "disabled logs must not allocate Messages or consume sequence numbers");
+
+  // 2. Per-target env filter WITHOUT default: unmatched target falls back to level override when present.
+  svc.set_level_filter(Some(LogLevelFilter::parse("app:http=error").unwrap()));
+  let mut custom = svc.logger("custom");
+  assert!(!custom.is_enabled(LoggerLevel::Trace.as_u8()));
+  custom.level = Some(LoggerLevel::Trace.as_u8());
+  assert!(custom.is_enabled(LoggerLevel::Trace.as_u8()));
+  custom.trace(vec!["override-allowed".into()]);
+  assert_eq!(exp.len(), 3);
+
+  // 3. Dynamic exporter with explicit default + target rule: levels above max short-circuit.
+  let svc2 = service_clean();
+  let dyn_cfg = ExporterConfig { levels: Some(HashMap::from([("default".into(), LoggerLevel::Error.as_u8()), ("net".into(), LoggerLevel::Info.as_u8())])), ..ExporterConfig::default() };
+  let dyn_exp = Arc::new(RecordingExporter::new(dyn_cfg));
+  svc2.register_exporter(dyn_exp.clone());
+  let net = svc2.logger("net:tcp");
+  assert!(net.is_enabled(LoggerLevel::Info.as_u8()));
+  assert!(!net.is_enabled(LoggerLevel::Debug.as_u8()));
+  assert!(!net.is_enabled(LoggerLevel::Trace.as_u8()));
+  net.debug(vec!["dropped".into()]);
+  net.info(vec!["kept".into()]);
+  assert_eq!(dyn_exp.len(), 1);
+  assert_eq!(dyn_exp.snapshot()[0].sn, 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn drop_is_non_blocking_on_tokio_current_thread_runtime() {
+  let dir = TempDir::new("tokio-drop-ct");
+  let path = dir.path().join("async.log");
+  let fexp = FileExporter::new(FileExporterConfig::new(&path).with_rotation(RotationPolicy::Size(1024)).with_max_files(Some(3))).unwrap();
+  let cexp = ConsoleExporter::with_config(ExporterConfig::new());
+  for i in 0..64u64 {
+    fexp.export(&make_msg(i + 1, 1_700_000_000_000 + i, "rt", LoggerType::Info, &format!("async-drop-payload-{i:04}"))).unwrap();
+  }
+  let started = std::time::Instant::now();
+  drop(fexp);
+  drop(cexp);
+  assert!(started.elapsed() < Duration::from_secs(1), "Drop must return immediately without blocking runtime");
+
+  // Verify sibling async task still runs cleanly on the same current_thread runtime.
+  let done = tokio::spawn(async { 42usize }).await.unwrap();
+  assert_eq!(done, 42);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drop_is_non_blocking_on_tokio_multi_thread_runtime() {
+  let dir = TempDir::new("tokio-drop-mt");
+  let path = dir.path().join("mt.log");
+  let svc = service_clean();
+  let fexp = Arc::new(FileExporter::new(FileExporterConfig::new(&path)).unwrap());
+  svc.register_exporter(fexp.clone());
+  let log = svc.logger("mt");
+  for i in 0..32usize {
+    log.info(vec![format!("mt-msg-{i}").into()]);
+  }
+  drop(log);
+  drop(fexp);
+  let started = std::time::Instant::now();
+  drop(svc);
+  assert!(started.elapsed() < Duration::from_secs(1), "LoggerService drop must not block Tokio worker threads");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn buffered_file_exporter_cached_rotation_and_pruning_across_many_rotations() {
+  let dir = TempDir::new("cached-rot");
+  let path = dir.path().join("many.log");
+  // Unrelated file in the same directory must never be touched by cached pruning.
+  let unrelated = dir.path().join("README.txt");
+  std::fs::write(&unrelated, "keep-me\n").unwrap();
+
+  let exp = FileExporter::new(FileExporterConfig::new(&path).with_rotation(RotationPolicy::Size(90)).with_max_files(Some(3))).unwrap();
+  for i in 1..=60u64 {
+    exp.export(&make_msg(i, 1_700_000_000_000 + i, "rot", LoggerType::Info, &format!("record-{i:03}-padding-0123456789abcdef"))).unwrap();
+  }
+  exp.flush();
+  exp.shutdown();
+
+  assert_eq!(exp.last_error(), None);
+  let archives = list_rotated(dir.path(), "many.log.");
+  assert_eq!(archives.len(), 3, "cached pruning must enforce max_files=3, got {archives:?}");
+  // Archives should be the 3 highest sequence numbers.
+  let seqs: Vec<u64> = archives.iter().map(|n| n.rsplit('.').next().unwrap().parse::<u64>().unwrap()).collect();
+  assert_eq!(seqs[1], seqs[0] + 1);
+  assert_eq!(seqs[2], seqs[1] + 1);
+  assert!(seqs[0] > 10, "expected many rotations to have pruned earlier archives, got {seqs:?}");
+  assert_eq!(std::fs::read_to_string(&unrelated).unwrap(), "keep-me\n");
+  let active = std::fs::read_to_string(&path).unwrap();
+  assert!(active.contains("record-060-padding-0123456789abcdef"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn logger_flush_delegates_to_service_and_flushes_file_exporter() {
+  let dir = TempDir::new("logger-flush");
+  let path = dir.path().join("app.log");
+  let svc = LoggerService::new();
+  if let Some(cid) = svc.console_exporter_id() {
+    svc.remove_exporter(cid);
+  }
+  let flushes = Arc::new(AtomicUsize::new(0));
+  struct CountFlushExporter(Arc<AtomicUsize>);
+  impl Exporter for CountFlushExporter {
+    fn export(&self, _: &Message) -> Result<(), String> {
+      Ok(())
+    }
+    fn flush(&self) {
+      self.0.fetch_add(1, Ordering::AcqRel);
+    }
+  }
+  svc.register_exporter(Arc::new(CountFlushExporter(Arc::clone(&flushes))));
+  let file_exp = Arc::new(FileExporter::new(FileExporterConfig::new(&path)).unwrap());
+  svc.register_exporter(file_exp);
+
+  let root_log = svc.logger("app");
+  let child_log = root_log.child([("req", LogValue::String("42".into()))]);
+  root_log.info(vec![LogValue::String("root-msg".into())]);
+  child_log.info(vec![LogValue::String("child-msg".into())]);
+
+  child_log.flush();
+  assert_eq!(flushes.load(Ordering::Acquire), 1);
+  let content = std::fs::read_to_string(&path).unwrap();
+  assert!(content.contains("root-msg") && content.contains("child-msg"), "expected flushed file records, got: {content}");
+
+  root_log.flush();
+  assert_eq!(flushes.load(Ordering::Acquire), 2);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn backpressure_config_defaults_and_zero_queue_capacity_rejected() {
+  assert_eq!(BackpressureMode::default(), BackpressureMode::Lossy);
+  let default_cfg = ExporterConfig::default();
+  assert_eq!(default_cfg.queue_capacity, DEFAULT_QUEUE_CAPACITY);
+  assert_eq!(default_cfg.backpressure, BackpressureMode::Lossy);
+
+  let custom_cfg = ExporterConfig::new().with_queue_capacity(16).with_backpressure(BackpressureMode::Block);
+  assert_eq!(custom_cfg.queue_capacity, 16);
+  assert_eq!(custom_cfg.backpressure, BackpressureMode::Block);
+
+  // Default Exporter::dropped_count() returns 0 through trait object.
+  let dyn_rec: Arc<dyn Exporter> = rec(LoggerLevel::Info);
+  assert_eq!(dyn_rec.dropped_count(), 0);
+  let dyn_console: Arc<dyn Exporter> = Arc::new(ConsoleExporter::new());
+  assert_eq!(dyn_console.dropped_count(), 0);
+
+  let dir = TempDir::new("zero-qcap");
+  let path = dir.path().join("zero.log");
+  let err = FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(ExporterConfig::new().with_queue_capacity(0))).err().expect("queue_capacity == 0 must be rejected");
+  assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_exporter_lossy_burst_reports_exact_dropped_count() {
+  let dir = TempDir::new("lossy-file");
+  let path = dir.path().join("burst.log");
+  let cfg = ExporterConfig::new().with_queue_capacity(1).with_backpressure(BackpressureMode::Lossy);
+  let exp = Arc::new(FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(cfg)).unwrap());
+
+  const THREADS: usize = 4;
+  const PER_THREAD: usize = 1_000;
+  let barrier = Arc::new(Barrier::new(THREADS));
+  let oks = Arc::new(AtomicU64::new(0));
+  let errs = Arc::new(AtomicU64::new(0));
+  let payload = "X".repeat(256);
+
+  let handles: Vec<_> = (0..THREADS)
+    .map(|t| {
+      let (exp, b, oks, errs, payload) = (Arc::clone(&exp), Arc::clone(&barrier), Arc::clone(&oks), Arc::clone(&errs), payload.clone());
+      std::thread::spawn(move || {
+        b.wait();
+        for i in 0..PER_THREAD {
+          let msg = make_msg((t * PER_THREAD + i + 1) as u64, 1_700_000_000_000 + i as u64, "burst", LoggerType::Info, &payload);
+          match exp.export(&msg) {
+            Ok(()) => {
+              oks.fetch_add(1, Ordering::Relaxed);
             }
-            let msg = make_msg((t * MAX_PER_THREAD + i + 1) as u64, 1_700_000_000_000 + i as u64, "c", LoggerType::Info, "b");
-            if let Err(e) = exp.export(&msg) {
+            Err(e) => {
               assert!(e.contains("queue full; record dropped"), "unexpected error: {e}");
               errs.fetch_add(1, Ordering::Relaxed);
             }
           }
-        })
-      })
-      .collect();
-    for h in handles {
-      h.join().unwrap();
-    }
-    exp.flush();
-
-    let total_err = errs.load(Ordering::Relaxed);
-    assert!(total_err > 0, "expected console burst load with queue_capacity=1 to trigger drops");
-    assert_eq!(exp.dropped_count(), total_err);
-    let dyn_exp: Arc<dyn Exporter> = exp.clone();
-    assert_eq!(dyn_exp.dropped_count(), total_err);
-  }
-
-  #[test]
-  fn file_exporter_block_mode_delivers_all_records_losslessly() {
-    let dir = TempDir::new("block-file");
-    let path = dir.path().join("lossless.log");
-    let cfg = ExporterConfig::new().with_queue_capacity(2).with_backpressure(BackpressureMode::Block);
-    let exp = Arc::new(FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(cfg)).unwrap());
-
-    const THREADS: usize = 4;
-    const PER_THREAD: usize = 250;
-    let barrier = Arc::new(Barrier::new(THREADS));
-
-    let handles: Vec<_> = (0..THREADS)
-      .map(|t| {
-        let (exp, b) = (Arc::clone(&exp), Arc::clone(&barrier));
-        std::thread::spawn(move || {
-          b.wait();
-          for i in 0..PER_THREAD {
-            let msg = make_msg((t * PER_THREAD + i + 1) as u64, 1_700_000_000_000 + i as u64, "audit", LoggerType::Info, &format!("rec-{t}-{i}"));
-            exp.export(&msg).expect("Block mode must not drop records");
-          }
-        })
-      })
-      .collect();
-    for h in handles {
-      h.join().unwrap();
-    }
-    exp.flush();
-    exp.shutdown();
-
-    assert_eq!(exp.dropped_count(), 0);
-    let dyn_exp: Arc<dyn Exporter> = exp.clone();
-    assert_eq!(dyn_exp.dropped_count(), 0);
-    assert_eq!(exp.last_error(), None);
-    let written_lines = std::fs::read_to_string(&path).unwrap().lines().count();
-    assert_eq!(written_lines, THREADS * PER_THREAD);
-  }
-
-  #[test]
-  fn console_exporter_zero_queue_capacity_normalizes_without_spurious_drops() {
-    let exp = ConsoleExporter::with_config(ExporterConfig::new().with_queue_capacity(0));
-    assert_eq!(exp.config().queue_capacity, DEFAULT_QUEUE_CAPACITY);
-
-    for i in 1..=128u64 {
-      let msg = make_msg(i, 1_700_000_000_000 + i, "norm", LoggerType::Info, "zero-cap");
-      exp.export(&msg).expect("normalized ConsoleExporter must not drop small bursts");
-    }
-    exp.flush();
-
-    assert_eq!(exp.dropped_count(), 0);
-    assert_eq!(exp.last_error(), None);
-  }
-
-  #[test]
-  fn file_exporter_flushes_periodically_under_continuous_writes() {
-    use std::sync::atomic::AtomicU64;
-    use std::sync::mpsc;
-    use std::time::Instant;
-
-    let dir = TempDir::new("periodic-flush");
-    let path = dir.path().join("continuous.log");
-    let cfg = ExporterConfig::new().with_timestamps(false).with_queue_capacity(64).with_backpressure(BackpressureMode::Block);
-    let exp = Arc::new(FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(cfg)).unwrap());
-
-    // Phase 1: paced small writes (< 8 KiB total) so BufWriter cannot auto-flush;
-    // only WORKER_FLUSH_INTERVAL (50ms) can flush data to disk.
-    let (stop_tx, stop_rx) = mpsc::channel::<()>();
-    let sent = Arc::new(AtomicU64::new(0));
-    let (exp_t, sent_t) = (Arc::clone(&exp), Arc::clone(&sent));
-    let producer = std::thread::spawn(move || {
-      let mut i = 1u64;
-      loop {
-        let msg = make_msg(i, 1_700_000_000_000 + i, "p", LoggerType::Info, "x");
-        exp_t.export(&msg).expect("Block mode write must succeed");
-        sent_t.fetch_add(1, Ordering::Release);
-        i += 1;
-        match stop_rx.recv_timeout(Duration::from_millis(5)) {
-          Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-          Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-      }
-    });
-
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) == 0 {
-      assert!(Instant::now() < deadline, "expected periodic flush under paced writes before deadline");
-      std::thread::yield_now();
-    }
-    let paced_bytes = std::fs::metadata(&path).unwrap().len();
-    assert!(paced_bytes > 0 && paced_bytes < 8_192, "expected sub-buffer periodic flush, got {paced_bytes} bytes");
-    let _ = stop_tx.send(());
-    producer.join().unwrap();
-
-    // Phase 2: continuous unpaced writes keeping rx.try_iter() busy past WORKER_FLUSH_INTERVAL.
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let (exp_u, stop_u, sent_u) = (Arc::clone(&exp), Arc::clone(&stop_flag), Arc::clone(&sent));
-    let fast_producer = std::thread::spawn(move || {
-      let mut i = 10_000u64;
-      while !stop_u.load(Ordering::Acquire) {
-        let msg = make_msg(i, 1_700_000_000_000 + i, "c", LoggerType::Info, "y");
-        exp_u.export(&msg).expect("Block mode continuous write must succeed");
-        sent_u.fetch_add(1, Ordering::Release);
-        i += 1;
-      }
-    });
-
-    let before_fast = std::fs::metadata(&path).unwrap().len();
-    let start_fast = Instant::now();
-    let fast_deadline = start_fast + Duration::from_secs(2);
-    while start_fast.elapsed() < Duration::from_millis(75) || std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) <= before_fast {
-      assert!(Instant::now() < fast_deadline, "expected periodic flush under continuous writes before deadline");
-      std::thread::yield_now();
-    }
-    stop_flag.store(true, Ordering::Release);
-    fast_producer.join().unwrap();
-
-    exp.flush();
-    exp.shutdown();
-
-    assert_eq!(exp.last_error(), None);
-    let total_sent = sent.load(Ordering::Acquire) as usize;
-    let written_lines = std::fs::read_to_string(&path).unwrap().lines().count();
-    assert_eq!(written_lines, total_sent);
+      })
+    })
+    .collect();
+  for h in handles {
+    h.join().unwrap();
   }
+  exp.flush();
+  exp.shutdown();
+
+  let total_ok = oks.load(Ordering::Relaxed);
+  let total_err = errs.load(Ordering::Relaxed);
+  assert!(total_err > 0, "expected burst load with queue_capacity=1 to trigger drops");
+  assert_eq!(exp.dropped_count(), total_err);
+  let dyn_exp: Arc<dyn Exporter> = exp.clone();
+  assert_eq!(dyn_exp.dropped_count(), total_err);
+  let written_lines = std::fs::read_to_string(&path).unwrap().lines().count() as u64;
+  assert_eq!(written_lines, total_ok);
+  assert_eq!(written_lines + exp.dropped_count(), (THREADS * PER_THREAD) as u64);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn console_exporter_lossy_burst_reports_exact_dropped_count() {
+  let cfg = ExporterConfig::new().with_queue_capacity(1).with_backpressure(BackpressureMode::Lossy);
+  let exp = Arc::new(ConsoleExporter::with_config(cfg));
+
+  const THREADS: usize = 4;
+  const MAX_PER_THREAD: usize = 1_000;
+  let barrier = Arc::new(Barrier::new(THREADS));
+  let errs = Arc::new(AtomicU64::new(0));
+
+  let handles: Vec<_> = (0..THREADS)
+    .map(|t| {
+      let (exp, b, errs) = (Arc::clone(&exp), Arc::clone(&barrier), Arc::clone(&errs));
+      std::thread::spawn(move || {
+        b.wait();
+        for i in 0..MAX_PER_THREAD {
+          if errs.load(Ordering::Relaxed) >= 25 {
+            break;
+          }
+          let msg = make_msg((t * MAX_PER_THREAD + i + 1) as u64, 1_700_000_000_000 + i as u64, "c", LoggerType::Info, "b");
+          if let Err(e) = exp.export(&msg) {
+            assert!(e.contains("queue full; record dropped"), "unexpected error: {e}");
+            errs.fetch_add(1, Ordering::Relaxed);
+          }
+        }
+      })
+    })
+    .collect();
+  for h in handles {
+    h.join().unwrap();
+  }
+  exp.flush();
+
+  let total_err = errs.load(Ordering::Relaxed);
+  assert!(total_err > 0, "expected console burst load with queue_capacity=1 to trigger drops");
+  assert_eq!(exp.dropped_count(), total_err);
+  let dyn_exp: Arc<dyn Exporter> = exp.clone();
+  assert_eq!(dyn_exp.dropped_count(), total_err);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_exporter_block_mode_delivers_all_records_losslessly() {
+  let dir = TempDir::new("block-file");
+  let path = dir.path().join("lossless.log");
+  let cfg = ExporterConfig::new().with_queue_capacity(2).with_backpressure(BackpressureMode::Block);
+  let exp = Arc::new(FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(cfg)).unwrap());
+
+  const THREADS: usize = 4;
+  const PER_THREAD: usize = 250;
+  let barrier = Arc::new(Barrier::new(THREADS));
+
+  let handles: Vec<_> = (0..THREADS)
+    .map(|t| {
+      let (exp, b) = (Arc::clone(&exp), Arc::clone(&barrier));
+      std::thread::spawn(move || {
+        b.wait();
+        for i in 0..PER_THREAD {
+          let msg = make_msg((t * PER_THREAD + i + 1) as u64, 1_700_000_000_000 + i as u64, "audit", LoggerType::Info, &format!("rec-{t}-{i}"));
+          exp.export(&msg).expect("Block mode must not drop records");
+        }
+      })
+    })
+    .collect();
+  for h in handles {
+    h.join().unwrap();
+  }
+  exp.flush();
+  exp.shutdown();
+
+  assert_eq!(exp.dropped_count(), 0);
+  let dyn_exp: Arc<dyn Exporter> = exp.clone();
+  assert_eq!(dyn_exp.dropped_count(), 0);
+  assert_eq!(exp.last_error(), None);
+  let written_lines = std::fs::read_to_string(&path).unwrap().lines().count();
+  assert_eq!(written_lines, THREADS * PER_THREAD);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn console_exporter_zero_queue_capacity_normalizes_without_spurious_drops() {
+  let exp = ConsoleExporter::with_config(ExporterConfig::new().with_queue_capacity(0));
+  assert_eq!(exp.config().queue_capacity, DEFAULT_QUEUE_CAPACITY);
+
+  for i in 1..=128u64 {
+    let msg = make_msg(i, 1_700_000_000_000 + i, "norm", LoggerType::Info, "zero-cap");
+    exp.export(&msg).expect("normalized ConsoleExporter must not drop small bursts");
+  }
+  exp.flush();
+
+  assert_eq!(exp.dropped_count(), 0);
+  assert_eq!(exp.last_error(), None);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_exporter_flushes_periodically_under_continuous_writes() {
+  let dir = TempDir::new("periodic-flush");
+  let path = dir.path().join("continuous.log");
+  let cfg = ExporterConfig::new().with_timestamps(false).with_queue_capacity(64).with_backpressure(BackpressureMode::Block);
+  let exp = Arc::new(FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(cfg)).unwrap());
+
+  // Phase 1: paced small writes (< 8 KiB total) so BufWriter cannot auto-flush;
+  // only WORKER_FLUSH_INTERVAL (50ms) can flush data to disk.
+  let (stop_tx, stop_rx) = mpsc::channel::<()>();
+  let sent = Arc::new(AtomicU64::new(0));
+  let (exp_t, sent_t) = (Arc::clone(&exp), Arc::clone(&sent));
+  let producer = std::thread::spawn(move || {
+    let mut i = 1u64;
+    loop {
+      let msg = make_msg(i, 1_700_000_000_000 + i, "p", LoggerType::Info, "x");
+      exp_t.export(&msg).expect("Block mode write must succeed");
+      sent_t.fetch_add(1, Ordering::Release);
+      i += 1;
+      match stop_rx.recv_timeout(Duration::from_millis(5)) {
+        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        Err(mpsc::RecvTimeoutError::Timeout) => {}
+      }
+    }
+  });
+
+  let deadline = Instant::now() + Duration::from_secs(2);
+  while std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) == 0 {
+    assert!(Instant::now() < deadline, "expected periodic flush under paced writes before deadline");
+    std::thread::yield_now();
+  }
+  let paced_bytes = std::fs::metadata(&path).unwrap().len();
+  assert!(paced_bytes > 0 && paced_bytes < 8_192, "expected sub-buffer periodic flush, got {paced_bytes} bytes");
+  let _ = stop_tx.send(());
+  producer.join().unwrap();
+
+  // Phase 2: continuous unpaced writes keeping rx.try_iter() busy past WORKER_FLUSH_INTERVAL.
+  let stop_flag = Arc::new(AtomicBool::new(false));
+  let (exp_u, stop_u, sent_u) = (Arc::clone(&exp), Arc::clone(&stop_flag), Arc::clone(&sent));
+  let fast_producer = std::thread::spawn(move || {
+    let mut i = 10_000u64;
+    while !stop_u.load(Ordering::Acquire) {
+      let msg = make_msg(i, 1_700_000_000_000 + i, "c", LoggerType::Info, "y");
+      exp_u.export(&msg).expect("Block mode continuous write must succeed");
+      sent_u.fetch_add(1, Ordering::Release);
+      i += 1;
+    }
+  });
+
+  let before_fast = std::fs::metadata(&path).unwrap().len();
+  let start_fast = Instant::now();
+  let fast_deadline = start_fast + Duration::from_secs(2);
+  while start_fast.elapsed() < Duration::from_millis(75) || std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) <= before_fast {
+    assert!(Instant::now() < fast_deadline, "expected periodic flush under continuous writes before deadline");
+    std::thread::yield_now();
+  }
+  stop_flag.store(true, Ordering::Release);
+  fast_producer.join().unwrap();
+
+  exp.flush();
+  exp.shutdown();
+
+  assert_eq!(exp.last_error(), None);
+  let total_sent = sent.load(Ordering::Acquire) as usize;
+  let written_lines = std::fs::read_to_string(&path).unwrap().lines().count();
+  assert_eq!(written_lines, total_sent);
 }

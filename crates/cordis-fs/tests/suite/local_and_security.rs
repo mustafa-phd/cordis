@@ -14,10 +14,13 @@ use cordis_fs::{
   CopyOptions, EntryType, FileTimes, Fs, FsErrorCode, FsIntercept, FsPermissionSet, LocalFs, RemoveOptions, StatOptions, WatchEvent, WatchEventKind, WatchFilter, WatchOptions, WriteOptions,
   is_temporary_file,
 };
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream};
 use notify::event::{CreateKind, DataChange, EventKind, ModifyKind, RemoveKind, RenameMode};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use tokio::sync::oneshot;
 
 #[tokio::test]
 async fn local_fs_crud_atomic_exclusive_conditional_and_walk() {
@@ -213,23 +216,31 @@ async fn safe_open_and_confine_primitives() {
 #[test]
 fn watcher_kind_classification_and_merging() {
   assert_eq!(map_event_kind(&EventKind::Create(CreateKind::File)), Some(WatchEventKind::Create));
-  assert_eq!(classify_event_kind(&EventKind::Create(CreateKind::Folder), true, true, false), Some(WatchEventKind::CreateDir));
-  assert_eq!(classify_event_kind(&EventKind::Remove(RemoveKind::Folder), false, false, true), Some(WatchEventKind::RemoveDir));
-  assert_eq!(classify_event_kind(&EventKind::Remove(RemoveKind::Any), false, false, true), Some(WatchEventKind::RemoveDir));
-  assert_eq!(classify_event_kind(&EventKind::Remove(RemoveKind::Any), false, false, false), Some(WatchEventKind::Remove));
-  assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::From)), false, false, true), Some(WatchEventKind::RemoveDir));
-  assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::From)), false, false, false), Some(WatchEventKind::Remove));
-  assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::Both)), false, false, true), Some(WatchEventKind::RemoveDir));
-  assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::Both)), false, false, false), Some(WatchEventKind::Remove));
-  assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::Both)), true, true, false), Some(WatchEventKind::CreateDir));
-  assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::Both)), true, false, false), Some(WatchEventKind::Modify));
-  assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::Any)), false, false, true), Some(WatchEventKind::RemoveDir));
-  assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::Any)), false, false, false), Some(WatchEventKind::Remove));
-  assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Data(DataChange::Content)), true, true, false), None);
-  assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::To)), true, true, false), Some(WatchEventKind::CreateDir));
-  assert_eq!(merge_event_kind(WatchEventKind::Create, WatchEventKind::Modify), WatchEventKind::Create);
-  assert_eq!(merge_event_kind(WatchEventKind::Create, WatchEventKind::Remove), WatchEventKind::Remove);
-  assert_eq!(merge_event_kind(WatchEventKind::Any, WatchEventKind::Modify), WatchEventKind::Modify);
+  for (kind, exists, is_dir, was_dir, expected) in [
+    (EventKind::Create(CreateKind::Folder), true, true, false, Some(WatchEventKind::CreateDir)),
+    (EventKind::Remove(RemoveKind::Folder), false, false, true, Some(WatchEventKind::RemoveDir)),
+    (EventKind::Remove(RemoveKind::Any), false, false, true, Some(WatchEventKind::RemoveDir)),
+    (EventKind::Remove(RemoveKind::Any), false, false, false, Some(WatchEventKind::Remove)),
+    (EventKind::Modify(ModifyKind::Name(RenameMode::From)), false, false, true, Some(WatchEventKind::RemoveDir)),
+    (EventKind::Modify(ModifyKind::Name(RenameMode::From)), false, false, false, Some(WatchEventKind::Remove)),
+    (EventKind::Modify(ModifyKind::Name(RenameMode::Both)), false, false, true, Some(WatchEventKind::RemoveDir)),
+    (EventKind::Modify(ModifyKind::Name(RenameMode::Both)), false, false, false, Some(WatchEventKind::Remove)),
+    (EventKind::Modify(ModifyKind::Name(RenameMode::Both)), true, true, false, Some(WatchEventKind::CreateDir)),
+    (EventKind::Modify(ModifyKind::Name(RenameMode::Both)), true, false, false, Some(WatchEventKind::Modify)),
+    (EventKind::Modify(ModifyKind::Name(RenameMode::Any)), false, false, true, Some(WatchEventKind::RemoveDir)),
+    (EventKind::Modify(ModifyKind::Name(RenameMode::Any)), false, false, false, Some(WatchEventKind::Remove)),
+    (EventKind::Modify(ModifyKind::Data(DataChange::Content)), true, true, false, None),
+    (EventKind::Modify(ModifyKind::Name(RenameMode::To)), true, true, false, Some(WatchEventKind::CreateDir)),
+  ] {
+    assert_eq!(classify_event_kind(&kind, exists, is_dir, was_dir), expected);
+  }
+  for (a, b, exp) in [
+    (WatchEventKind::Create, WatchEventKind::Modify, WatchEventKind::Create),
+    (WatchEventKind::Create, WatchEventKind::Remove, WatchEventKind::Remove),
+    (WatchEventKind::Any, WatchEventKind::Modify, WatchEventKind::Modify),
+  ] {
+    assert_eq!(merge_event_kind(a, b), exp);
+  }
 }
 
 #[tokio::test]
@@ -974,11 +985,6 @@ async fn cross_mount_local_rename_partial_file_cleanup_and_empty_dir() {
 
 #[tokio::test]
 async fn local_watcher_fifo_debounce_compaction_and_excluded_subtree_filtering() {
-  use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-  };
-
   // 1. Rapid repeated writes to one file coalesce and trigger stale-generation compaction while
   //    preserving delivery for all distinct files.
   let dir = TestDir::new("watch-fifo-debounce");
@@ -1086,8 +1092,6 @@ async fn local_watcher_fifo_debounce_compaction_and_excluded_subtree_filtering()
 #[tokio::test]
 async fn atomic_write_rejects_mid_stream_root_rotation_for_subdir_and_file_roots() {
   use cordis_fs::{FsProvider, OpContext};
-  use futures_util::stream;
-  use tokio::sync::oneshot;
 
   fn gated_stream(payload: &'static [u8]) -> (cordis_fs::ByteStream, oneshot::Receiver<()>, oneshot::Sender<()>) {
     let (opened_tx, opened_rx) = oneshot::channel();

@@ -32,24 +32,24 @@ fn config_object_below_at_and_above_index_threshold() {
   // Grow past threshold (12) to 20, checking every step.
   for i in 0..20_i64 {
     let k = format!("k{i}");
-    let v = ConfigValue::Int(i);
+    let v = cfg_val!(i);
     obj.insert(k.clone(), v.clone());
     expected.push((k, v));
     assert_object_matches(&obj, &expected);
   }
 
   // Overwrite existing keys & mutate via get_mut.
-  obj.insert("k0", ConfigValue::Int(100));
-  expected[0].1 = ConfigValue::Int(100);
-  *obj.get_mut("k15").unwrap() = ConfigValue::String("fifteen".into());
-  expected[15].1 = ConfigValue::String("fifteen".into());
+  obj.insert("k0", cfg_val!(100));
+  expected[0].1 = cfg_val!(100);
+  *obj.get_mut("k15").unwrap() = cfg_val!("fifteen");
+  expected[15].1 = cfg_val!("fifteen");
   assert_object_matches(&obj, &expected);
 
   // Clone preserves indexed lookups and independence.
   let mut cloned = obj.clone();
-  cloned.insert("k1", ConfigValue::Bool(true));
-  assert_eq!(obj.get("k1"), Some(&ConfigValue::Int(1)));
-  assert_eq!(cloned.get("k1"), Some(&ConfigValue::Bool(true)));
+  cloned.insert("k1", cfg_val!(true));
+  assert_eq!(obj.get("k1"), Some(&cfg_val!(1)));
+  assert_eq!(cloned.get("k1"), Some(&cfg_val!(true)));
 
   // Remove across threshold boundary down to empty, then regrow.
   for key in ["k0", "k10", "k19", "k5", "k12", "k7", "k3", "k15", "k1"] {
@@ -66,94 +66,90 @@ fn config_object_below_at_and_above_index_threshold() {
 
   // Regrow above threshold after draining.
   for i in 0..16_i64 {
-    obj.insert(format!("r{i}"), ConfigValue::Int(i * 2));
+    obj.insert(format!("r{i}"), cfg_val!(i * 2));
   }
   assert_eq!(obj.len(), 16);
-  assert_eq!(obj.get("r15"), Some(&ConfigValue::Int(30)));
+  assert_eq!(obj.get("r15"), Some(&cfg_val!(30)));
 }
 
 #[test]
 fn config_object_from_entries_deduplicates_last_wins() {
-  let mut entries: Vec<(String, ConfigValue)> = (0..18_i64).map(|i| (format!("k{i}"), ConfigValue::Int(i))).collect();
-  entries.push(("k2".into(), ConfigValue::Int(200)));
-  entries.push(("k15".into(), ConfigValue::Int(1500)));
+  let mut entries: Vec<(String, ConfigValue)> = (0..18_i64).map(|i| (format!("k{i}"), cfg_val!(i))).collect();
+  entries.push(("k2".into(), cfg_val!(200)));
+  entries.push(("k15".into(), cfg_val!(1500)));
   let obj = ConfigObject::from_entries(entries);
   assert_eq!(obj.len(), 18);
-  assert_eq!(obj.get("k2"), Some(&ConfigValue::Int(200)));
-  assert_eq!(obj.get("k15"), Some(&ConfigValue::Int(1500)));
+  assert_eq!(obj.get("k2"), Some(&cfg_val!(200)));
+  assert_eq!(obj.get("k15"), Some(&cfg_val!(1500)));
 
   // Small path dedup too.
-  let small = ConfigObject::from_entries(vec![("a".into(), ConfigValue::Int(1)), ("b".into(), ConfigValue::Int(2)), ("a".into(), ConfigValue::Int(3))]);
-  assert_eq!(small.as_slice(), &[("a".into(), ConfigValue::Int(3)), ("b".into(), ConfigValue::Int(2))]);
+  let small = ConfigObject::from_entries(vec![("a".into(), cfg_val!(1)), ("b".into(), cfg_val!(2)), ("a".into(), cfg_val!(3))]);
+  assert_eq!(small.as_slice(), &[("a".into(), cfg_val!(3)), ("b".into(), cfg_val!(2))]);
 }
 
 #[test]
 fn config_object_handles_large_tables() {
   let mut obj = ConfigObject::with_capacity(256);
   for i in 0..256_i64 {
-    obj.insert(format!("field_{i:04}"), ConfigValue::Int(i));
+    obj.insert(format!("field_{i:04}"), cfg_val!(i));
   }
   for i in 0..256_i64 {
-    assert_eq!(obj.get(&format!("field_{i:04}")), Some(&ConfigValue::Int(i)));
+    assert_eq!(obj.get(&format!("field_{i:04}")), Some(&cfg_val!(i)));
   }
 }
 
 #[test]
 fn config_value_accessors_paths_and_spec_metadata() {
-  assert_eq!(ConfigValue::Null.kind(), "null");
-  assert!(ConfigValue::Null.is_null());
-  assert_eq!(ConfigValue::from(true).as_bool(), Some(true));
-  assert_eq!(ConfigValue::from(42_i64).as_i64(), Some(42));
-  assert_eq!(ConfigValue::from(42_i64).as_f64(), Some(42.0));
-  assert_eq!(ConfigValue::from(1.5_f64).as_f64(), Some(1.5));
-  assert_eq!(ConfigValue::from("hi").as_str(), Some("hi"));
+  assert_eq!(cfg_val!(null).kind(), "null");
+  assert!(cfg_val!(null).is_null());
+  assert_eq!(cfg_val!(true).as_bool(), Some(true));
+  assert_eq!(cfg_val!(42_i64).as_i64(), Some(42));
+  assert_eq!(cfg_val!(42_i64).as_f64(), Some(42.0));
+  assert_eq!(cfg_val!(1.5_f64).as_f64(), Some(1.5));
+  assert_eq!(cfg_val!("hi").as_str(), Some("hi"));
 
-  let mut root = ConfigValue::object(vec![
-    ("id".into(), ConfigValue::String("svc-1".into())),
-    ("name".into(), ConfigValue::String("demo".into())),
-    ("items".into(), ConfigValue::Array(vec![ConfigValue::object(vec![("port".into(), ConfigValue::Int(8080))])])),
-  ]);
+  let mut root = cfg_val!({ "id" => "svc-1", "name" => "demo", "items" => [{ "port" => 8080 }] });
   assert_eq!(root.spec_id(), Some("svc-1"));
   assert_eq!(root.spec_name(), Some("demo"));
 
   let path = [PathSegment::Key("items".into()), PathSegment::Index(0), PathSegment::Key("port".into())];
-  assert_eq!(root.get_path(&path), Some(&ConfigValue::Int(8080)));
+  assert_eq!(root.get_path(&path), Some(&cfg_val!(8080)));
   assert_eq!(root.get_path(&[PathSegment::Key("items".into()), PathSegment::Index(99)]), None);
 
-  root.set_field("extra", ConfigValue::Bool(true));
-  assert_eq!(root.get("extra"), Some(&ConfigValue::Bool(true)));
+  root.set_field("extra", cfg_val!(true));
+  assert_eq!(root.get("extra"), Some(&cfg_val!(true)));
 }
 
 #[test]
 fn cmp_i64_f64_and_deep_equal_exact_boundaries() {
-  assert_eq!(cmp_i64_f64(0, 0.0), Some(Ordering::Equal));
-  assert_eq!(cmp_i64_f64(0, -0.0), Some(Ordering::Equal));
-  assert_eq!(cmp_i64_f64(0, f64::NAN), None);
-  assert_eq!(cmp_i64_f64(i64::MAX, f64::INFINITY), Some(Ordering::Less));
-  assert_eq!(cmp_i64_f64(i64::MIN, f64::NEG_INFINITY), Some(Ordering::Greater));
-  // 2^63 as f64 is strictly greater than i64::MAX (2^63 - 1).
-  assert_eq!(cmp_i64_f64(i64::MAX, 9_223_372_036_854_775_808.0), Some(Ordering::Less));
-  // -2^63 as f64 equals i64::MIN exactly.
-  assert_eq!(cmp_i64_f64(i64::MIN, -9_223_372_036_854_775_808.0), Some(Ordering::Equal));
-  // Beyond 2^53 precision: i64(2^53 + 1) > f64(2^53).
-  assert_eq!(cmp_i64_f64((1_i64 << 53) + 1, (1_i64 << 53) as f64), Some(Ordering::Greater));
+  for (i, f, expected) in [
+    (0, 0.0, Some(Ordering::Equal)),
+    (0, -0.0, Some(Ordering::Equal)),
+    (0, f64::NAN, None),
+    (i64::MAX, f64::INFINITY, Some(Ordering::Less)),
+    (i64::MIN, f64::NEG_INFINITY, Some(Ordering::Greater)),
+    (i64::MAX, 9_223_372_036_854_775_808.0, Some(Ordering::Less)),      // 2^63 > i64::MAX
+    (i64::MIN, -9_223_372_036_854_775_808.0, Some(Ordering::Equal)),    // -2^63 == i64::MIN
+    ((1_i64 << 53) + 1, (1_i64 << 53) as f64, Some(Ordering::Greater)), // beyond 2^53 precision
+  ] {
+    assert_eq!(cmp_i64_f64(i, f), expected);
+  }
 
-  assert!(deep_equal(&ConfigValue::Int(42), &ConfigValue::Float(42.0)));
-  assert!(deep_equal(&ConfigValue::Int(0), &ConfigValue::Float(-0.0)));
-  assert!(!deep_equal(&ConfigValue::Int((1_i64 << 53) + 1), &ConfigValue::Float((1_i64 << 53) as f64)));
-  assert!(deep_equal(&ConfigValue::Float(f64::NAN), &ConfigValue::Float(f64::NAN)));
-
-  // Object equality is key-order independent.
-  let o1 = ConfigValue::object(vec![("a".into(), ConfigValue::Int(1)), ("b".into(), ConfigValue::Float(2.0))]);
-  let o2 = ConfigValue::object(vec![("b".into(), ConfigValue::Int(2)), ("a".into(), ConfigValue::Float(1.0))]);
-  assert!(deep_equal(&o1, &o2));
+  for (a, b, eq) in [
+    (cfg_val!(42), cfg_val!(42.0), true),
+    (cfg_val!(0), cfg_val!(-0.0), true),
+    (cfg_val!((1_i64 << 53) + 1), cfg_val!((1_i64 << 53) as f64), false),
+    (cfg_val!(f64::NAN), cfg_val!(f64::NAN), true),
+    (cfg_val!({ "a" => 1, "b" => 2.0 }), cfg_val!({ "b" => 2, "a" => 1.0 }), true), // key-order independent
+  ] {
+    assert_eq!(deep_equal(&a, &b), eq);
+  }
 
   // Deep nesting (2,000 levels) must not stack overflow in iterative deep_equal.
-  let mut deep_a = ConfigValue::Int(7);
-  let mut deep_b = ConfigValue::Float(7.0);
+  let (mut deep_a, mut deep_b) = (cfg_val!(7), cfg_val!(7.0));
   for _ in 0..2_000 {
-    deep_a = ConfigValue::Array(vec![deep_a]);
-    deep_b = ConfigValue::Array(vec![deep_b]);
+    deep_a = cfg_val!([deep_a]);
+    deep_b = cfg_val!([deep_b]);
   }
   assert!(deep_equal(&deep_a, &deep_b));
 }
@@ -177,14 +173,14 @@ fn decode_strict<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, postcard::Error
 
 #[test]
 fn postcard_roundtrip_strict_decode_and_corruption_guards() {
-  let val = ConfigValue::object(vec![
-    ("null".into(), ConfigValue::Null),
-    ("bool".into(), ConfigValue::Bool(true)),
-    ("int".into(), ConfigValue::Int(-9_007_199_254_740_991)),
-    ("float".into(), ConfigValue::Float(std::f64::consts::PI)),
-    ("str".into(), ConfigValue::String("héllo 🚀".into())),
-    ("arr".into(), ConfigValue::Array(vec![ConfigValue::Int(1), ConfigValue::Null])),
-  ]);
+  let val = cfg_val!({
+    "null" => null,
+    "bool" => true,
+    "int" => -9_007_199_254_740_991_i64,
+    "float" => std::f64::consts::PI,
+    "str" => "héllo 🚀",
+    "arr" => [1, null],
+  });
   let bytes = postcard::to_allocvec(&val).unwrap();
   assert_eq!(decode_strict::<ConfigValue>(&bytes).unwrap(), val);
 
@@ -206,16 +202,14 @@ fn postcard_roundtrip_strict_decode_and_corruption_guards() {
 
   let schema = SchemaType::object()
     .field("host", SchemaType::String { min_len: Some(1), max_len: Some(64), one_of: None }, true)
-    .field_with_default("port", SchemaType::Integer { min: Some(1), max: Some(65535) }, ConfigValue::Int(8080))
+    .field_with_default("port", SchemaType::Integer { min: Some(1), max: Some(65535) }, cfg_val!(8080))
     .with_description("HTTP port")
     .build();
   let schema_bytes = postcard::to_allocvec(&schema).unwrap();
-  let decoded_schema: SchemaType = decode_strict(&schema_bytes).unwrap();
-  assert_eq!(decoded_schema, schema);
+  assert_eq!(decode_strict::<SchemaType>(&schema_bytes).unwrap(), schema);
 
   // Postcard Field roundtrip with default & description.
-  let mut fields = BTreeMap::new();
-  fields.insert("f".to_owned(), Field::new(SchemaType::Boolean, false).with_default(ConfigValue::Bool(false)));
+  let fields = BTreeMap::from([("f".to_owned(), Field::new(SchemaType::Boolean, false).with_default(cfg_val!(false)))]);
   let obj_schema = SchemaType::Object { fields, strict: true };
   assert_eq!(decode_strict::<SchemaType>(&postcard::to_allocvec(&obj_schema).unwrap()).unwrap(), obj_schema);
 }

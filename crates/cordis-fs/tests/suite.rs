@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "local")]
 #[path = "suite/common.rs"]
 mod common;
 #[cfg(feature = "local")]

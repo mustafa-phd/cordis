@@ -1,3 +1,4 @@
+use crate::common::watch_rx;
 use cordis_fs::{
   CompiledWatchFilter, CopyOptions, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, GlobMatcher, WatchEvent, WatchEventKind, WatchFilter, WatchOptions, Watcher, assert_location,
   is_temporary_file, is_url, resolve_path,
@@ -10,16 +11,7 @@ use futures_util::StreamExt;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::sync::mpsc;
 use url::Url;
-
-fn watch_rx(w: &Arc<Watcher>) -> (mpsc::UnboundedReceiver<WatchEvent>, Box<dyn FnOnce() + Send>) {
-  let (tx, rx) = mpsc::unbounded_channel();
-  let unsub = w.on_event(move |ev| {
-    let _ = tx.send(ev.clone());
-  });
-  (rx, unsub)
-}
 
 #[cfg(feature = "memory")]
 fn mounted_mem() -> Fs {
@@ -30,88 +22,75 @@ fn mounted_mem() -> Fs {
 
 #[test]
 fn path_and_url_resolution() {
-  assert!(is_url("file:///tmp/a"));
-  assert!(is_url("memory:///a/b"));
-  assert!(!is_url("/tmp/a"));
+  for (raw, expected) in [("file:///tmp/a", true), ("memory:///a/b", true), ("/tmp/a", false)] {
+    assert_eq!(is_url(raw), expected);
+  }
 
   let base = Url::parse("memory:///workspace/").unwrap();
-  assert_eq!(resolve_path("src/main.rs", Some(&base)).unwrap().as_str(), "memory:///workspace/src/main.rs");
-  assert_eq!(resolve_path("../other/a.txt", Some(&base)).unwrap().as_str(), "memory:///other/a.txt");
+  for (input, b, exp) in
+    [("src/main.rs", Some(&base), "memory:///workspace/src/main.rs"), ("../other/a.txt", Some(&base), "memory:///other/a.txt"), ("memory:///a/b/../c/./d", None, "memory:///a/c/d")]
+  {
+    assert_eq!(resolve_path(input, b).unwrap().as_str(), exp);
+  }
   assert_eq!(resolve_path(vec!["dir".to_string(), "file name.txt".to_string()], Some(&base)).unwrap().as_str(), "memory:///workspace/dir/file%20name.txt");
-  assert_eq!(resolve_path("memory:///a/b/../c/./d", None).unwrap().as_str(), "memory:///a/c/d");
-  assert!(assert_location(&resolve_path("memory:///a?q=1", None).unwrap()).is_err());
-  assert!(assert_location(&resolve_path("memory:///a#frag", None).unwrap()).is_err());
-  assert!(assert_location(&Url::parse("memory:///a%2fb").unwrap()).is_err());
-  assert!(assert_location(&Url::parse("memory:///a%ZZb").unwrap()).is_err());
+  for bad in ["memory:///a?q=1", "memory:///a#frag", "memory:///a%2fb", "memory:///a%ZZb"] {
+    assert!(assert_location(&Url::parse(bad).unwrap()).is_err(), "expected error for {bad}");
+  }
 }
 
 #[test]
 fn glob_matcher_indexes_pruning_and_dos_caps() {
   let m = GlobMatcher::try_new(["src/**/*.ts", "README.md", "docs/", "*.json", "pkg/{a,b}/index.js"]).unwrap();
-  assert!(m.is_match("src/app/main.ts"));
-  assert!(m.is_match("README.md"));
-  assert!(m.is_match("package.json"));
-  assert!(!m.is_match("sub/package.json"));
-  assert!(m.is_match("pkg/a/index.js"));
-  assert!(m.is_match("pkg/b/index.js"));
-  assert!(!m.is_match("pkg/c/index.js"));
+  for (path, matched) in
+    [("src/app/main.ts", true), ("README.md", true), ("package.json", true), ("sub/package.json", false), ("pkg/a/index.js", true), ("pkg/b/index.js", true), ("pkg/c/index.js", false)]
+  {
+    assert_eq!(m.is_match(path), matched, "glob mismatch for {path}");
+  }
 
   let ext = GlobMatcher::try_new(["**/*.{rs,toml}", "*.md"]).unwrap();
-  assert!(ext.is_match("a/b/c.rs"));
-  assert!(ext.is_match("Cargo.toml"));
-  assert!(ext.is_match("README.md"));
-  assert!(!ext.is_match("sub/README.md"));
+  for (path, matched) in [("a/b/c.rs", true), ("Cargo.toml", true), ("README.md", true), ("sub/README.md", false)] {
+    assert_eq!(ext.is_match(path), matched);
+  }
   assert_eq!(ext.max_depth(), None);
 
   let bounded = GlobMatcher::try_new(["src/a/*.rs", "src/b/c.rs"]).unwrap();
   assert_eq!(bounded.max_depth(), Some(3));
-  assert!(bounded.is_match("src/a/lib.rs"));
-  assert!(!bounded.is_match("src/a/sub/lib.rs"));
+  assert!(bounded.is_match("src/a/lib.rs") && !bounded.is_match("src/a/sub/lib.rs"));
 
   let deep_brace = format!("{}a{}", "{".repeat(20), "}".repeat(20));
-  assert_eq!(GlobMatcher::try_new([&deep_brace]).unwrap_err().code, FsErrorCode::InvalidPath);
-
-  let huge = "a".repeat(5000);
-  assert_eq!(GlobMatcher::try_new([format!("{huge}*")]).unwrap_err().code, FsErrorCode::InvalidPath);
-
-  let dangling = GlobMatcher::try_new(["foo\\"]).unwrap();
-  assert!(!dangling.is_match("foo\\"));
+  let huge = format!("{}*", "a".repeat(5000));
+  for bad in [&deep_brace, &huge] {
+    assert_eq!(GlobMatcher::try_new([bad]).unwrap_err().code, FsErrorCode::InvalidPath);
+  }
+  assert!(!GlobMatcher::try_new(["foo\\"]).unwrap().is_match("foo\\"));
 }
 
 #[test]
 fn watch_filter_and_temp_file_detection() {
-  assert!(is_temporary_file(".cordis-0123456789ab.tmp"));
-  assert!(is_temporary_file(".cordis-ABCDEF012345.TMP"));
-  assert!(!is_temporary_file(".cordis-short.tmp"));
-  assert!(!is_temporary_file("main.rs"));
+  for (name, expected) in [(".cordis-0123456789ab.tmp", true), (".cordis-ABCDEF012345.TMP", true), (".cordis-short.tmp", false), ("main.rs", false)] {
+    assert_eq!(is_temporary_file(name), expected);
+  }
 
   let f_pat = CompiledWatchFilter::compile(&WatchFilter::Patterns(vec!["src/*.ts".into()])).unwrap();
-  assert!(f_pat.matches("src/index.ts", false));
-  assert!(!f_pat.matches("src/nested/index.ts", false));
+  assert!(f_pat.matches("src/index.ts", false) && !f_pat.matches("src/nested/index.ts", false));
 
   let f_pred = CompiledWatchFilter::compile(&WatchFilter::Predicate(Arc::new(|p, is_dir| is_dir || p.ends_with(".rs")))).unwrap();
-  assert!(f_pred.matches("lib.rs", false));
-  assert!(!f_pred.matches("lib.ts", false));
+  assert!(f_pred.matches("lib.rs", false) && !f_pred.matches("lib.ts", false));
 }
 
 #[test]
 fn policy_permissions_and_specificity() {
   let rw = FsPermissionSet::READ | FsPermissionSet::WRITE;
-  assert!(rw.contains(FsPermissionSet::READ));
-  assert!(rw.contains(FsPermissionSet::WRITE));
-  assert!(!rw.contains(FsPermissionSet::WATCH));
+  assert!(rw.contains(FsPermissionSet::READ) && rw.contains(FsPermissionSet::WRITE) && !rw.contains(FsPermissionSet::WATCH));
 
-  let intercept = FsIntercept::allow("file:///app/src/", FsPermissionSet::READ).with_rule("file:///app/out/", FsPermissionSet::ALL);
-  let policy = FsPolicy::compile(intercept).unwrap();
-
+  let policy = FsPolicy::compile(FsIntercept::allow("file:///app/src/", FsPermissionSet::READ).with_rule("file:///app/out/", FsPermissionSet::ALL)).unwrap();
   let src_u = Url::parse("file:///app/src/main.rs").unwrap();
   let out_u = Url::parse("file:///app/out/bundle.js").unwrap();
   let other_u = Url::parse("file:///other/file.txt").unwrap();
 
-  assert!(policy.permits(&src_u, FsPermissionSet::READ));
-  assert!(!policy.permits(&src_u, FsPermissionSet::WRITE));
-  assert!(policy.permits(&out_u, FsPermissionSet::WRITE));
-  assert!(!policy.permits(&other_u, FsPermissionSet::READ));
+  for (u, perm, ok) in [(&src_u, FsPermissionSet::READ, true), (&src_u, FsPermissionSet::WRITE, false), (&out_u, FsPermissionSet::WRITE, true), (&other_u, FsPermissionSet::READ, false)] {
+    assert_eq!(policy.permits(u, perm), ok);
+  }
   assert_eq!(policy.confinement_root(&src_u, FsPermissionSet::READ).unwrap().as_str(), "file:///app/src");
   assert!(policy.confinement_root(&other_u, FsPermissionSet::READ).is_none());
 }
