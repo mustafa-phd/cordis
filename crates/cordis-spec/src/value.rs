@@ -8,60 +8,66 @@ const EMPTY_SLOT: u32 = u32::MAX;
 pub(super) const I64_MIN_F64: f64 = i64::MIN as f64;
 thread_local! { static SERDE_DEPTH: Cell<usize> = const { Cell::new(0) }; }
 
+#[cfg(feature = "std")]
+static HASH_SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+#[inline]
+fn hash_seed() -> u64 {
+  #[cfg(feature = "std")]
+  {
+    use std::hash::{BuildHasher, RandomState};
+    *HASH_SEED.get_or_init(|| RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15_u64))
+  }
+  #[cfg(not(feature = "std"))]
+  {
+    0xcbf2_9ce4_8422_2325
+  }
+}
+
 #[inline]
 pub(super) fn hash_str(s: &str) -> u64 {
+  const K: u64 = 0x517c_c1b7_2722_0a95;
   let bytes = s.as_bytes();
-  let mut h: u64 = 0xcbf29ce484222325 ^ (bytes.len() as u64);
-  let mut i = 0;
-  while i + 8 <= bytes.len() {
-    let chunk = u64::from_ne_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]);
-    h = (h ^ chunk).wrapping_mul(0x9e3779b97f4a7c15);
-    i += 8;
+  let mut h = hash_seed() ^ (bytes.len() as u64).wrapping_mul(K);
+  let (chunks, rem) = bytes.as_chunks::<8>();
+  for &c in chunks {
+    h = (h.rotate_left(5) ^ u64::from_ne_bytes(c)).wrapping_mul(K);
   }
-  while i < bytes.len() {
-    h = (h ^ u64::from(bytes[i])).wrapping_mul(0x100000001b3);
-    i += 1;
+  for &b in rem {
+    h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
   }
+  h ^= h >> 33;
+  h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
   h ^ (h >> 33)
 }
 
 #[derive(Debug, Clone)]
-struct KeyIndex {
+pub(super) struct SlotTable {
   slots: Vec<u32>,
   mask: usize,
 }
-impl KeyIndex {
-  fn table_len(entries: usize) -> usize {
-    entries.saturating_mul(10).div_ceil(7).max(8).next_power_of_two()
-  }
-  fn with_capacity(entries: usize) -> Self {
-    let len = Self::table_len(entries);
+impl SlotTable {
+  pub(super) fn with_capacity(entries: usize) -> Self {
+    let len = entries.saturating_mul(10).div_ceil(7).max(8).next_power_of_two();
     Self { slots: vec![EMPTY_SLOT; len], mask: len - 1 }
   }
-  fn build(entries: &[(String, ConfigValue)]) -> Self {
-    let mut idx = Self::with_capacity(entries.len());
-    for (i, (k, _)) in entries.iter().enumerate() {
-      idx.insert_new_hashed(hash_str(k), i);
+  pub(super) fn build(len: usize, mut hash_at: impl FnMut(usize) -> u64) -> Self {
+    let mut table = Self::with_capacity(len);
+    for i in 0..len {
+      table.insert_new_hashed(hash_at(i), i);
     }
-    idx
+    table
   }
   #[inline]
-  fn get_hashed(&self, entries: &[(String, ConfigValue)], key: &str, hash: u64) -> Option<usize> {
-    let mut pos = (hash as usize) & self.mask;
-    loop {
-      let slot = self.slots[pos];
-      if slot == EMPTY_SLOT {
-        return None;
-      }
-      let i = slot as usize;
-      if entries[i].0 == key {
-        return Some(i);
-      }
-      pos = (pos + 1) & self.mask;
-    }
+  pub(super) fn needs_grow(&self, next_len: usize) -> bool {
+    next_len * 10 > self.slots.len() * 7
   }
   #[inline]
-  fn insert_new_hashed(&mut self, hash: u64, entry_idx: usize) {
+  pub(super) fn set_slot(&mut self, slot_pos: usize, entry_idx: usize) {
+    self.slots[slot_pos] = entry_idx as u32;
+  }
+  #[inline]
+  pub(super) fn insert_new_hashed(&mut self, hash: u64, entry_idx: usize) {
     let mut pos = (hash as usize) & self.mask;
     while self.slots[pos] != EMPTY_SLOT {
       pos = (pos + 1) & self.mask;
@@ -69,7 +75,22 @@ impl KeyIndex {
     self.slots[pos] = entry_idx as u32;
   }
   #[inline]
-  fn lookup_or_empty(&self, entries: &[(String, ConfigValue)], key: &str, hash: u64) -> Result<usize, usize> {
+  pub(super) fn get_hashed(&self, hash: u64, mut eq: impl FnMut(usize) -> bool) -> Option<usize> {
+    let mut pos = (hash as usize) & self.mask;
+    loop {
+      let slot = self.slots[pos];
+      if slot == EMPTY_SLOT {
+        return None;
+      }
+      let i = slot as usize;
+      if eq(i) {
+        return Some(i);
+      }
+      pos = (pos + 1) & self.mask;
+    }
+  }
+  #[inline]
+  pub(super) fn lookup_or_empty(&self, hash: u64, mut eq: impl FnMut(usize) -> bool) -> Result<usize, usize> {
     let mut pos = (hash as usize) & self.mask;
     loop {
       let slot = self.slots[pos];
@@ -77,19 +98,14 @@ impl KeyIndex {
         return Err(pos);
       }
       let i = slot as usize;
-      if entries[i].0 == key {
+      if eq(i) {
         return Ok(i);
       }
       pos = (pos + 1) & self.mask;
     }
   }
-  fn ensure_capacity(&mut self, entries: &[(String, ConfigValue)], next_len: usize) {
-    if next_len * 10 > self.slots.len() * 7 {
-      *self = Self::build(entries);
-    }
-  }
-  fn remove(&mut self, entries: &[(String, ConfigValue)], key: &str, removed_idx: usize) {
-    let mut pos = (hash_str(key) as usize) & self.mask;
+  pub(super) fn remove(&mut self, hash: u64, removed_idx: usize, mut hash_at: impl FnMut(usize) -> u64) {
+    let mut pos = (hash as usize) & self.mask;
     loop {
       let slot = self.slots[pos];
       if slot == EMPTY_SLOT {
@@ -108,7 +124,7 @@ impl KeyIndex {
         self.slots[hole] = EMPTY_SLOT;
         return;
       }
-      let ideal = (hash_str(&entries[slot as usize].0) as usize) & self.mask;
+      let ideal = (hash_at(slot as usize) as usize) & self.mask;
       let dist_cur = cur.wrapping_sub(ideal) & self.mask;
       let dist_hole = cur.wrapping_sub(hole) & self.mask;
       if dist_cur >= dist_hole {
@@ -118,8 +134,8 @@ impl KeyIndex {
       cur = (cur + 1) & self.mask;
     }
   }
-  fn remap_slot(&mut self, key: &str, old_idx: usize, new_idx: usize) {
-    let mut pos = (hash_str(key) as usize) & self.mask;
+  pub(super) fn remap_slot(&mut self, hash: u64, old_idx: usize, new_idx: usize) {
+    let mut pos = (hash as usize) & self.mask;
     loop {
       let slot = self.slots[pos];
       if slot == EMPTY_SLOT {
@@ -189,14 +205,14 @@ fn de_seq_with<'de, T: Deserialize<'de>, Out, D: serde::Deserializer<'de>>(kind:
 #[derive(Debug, Clone, Default)]
 pub struct ConfigObject {
   entries: Vec<(String, ConfigValue)>,
-  index: Option<KeyIndex>,
+  index: Option<SlotTable>,
 }
 impl ConfigObject {
   pub fn new() -> Self {
     Self::default()
   }
   pub fn with_capacity(cap: usize) -> Self {
-    Self { entries: Vec::with_capacity(cap), index: (cap > OBJECT_INDEX_THRESHOLD).then(|| KeyIndex::with_capacity(cap)) }
+    Self { entries: Vec::with_capacity(cap), index: (cap > OBJECT_INDEX_THRESHOLD).then(|| SlotTable::with_capacity(cap)) }
   }
   pub fn as_slice(&self) -> &[(String, ConfigValue)] {
     &self.entries
@@ -205,14 +221,14 @@ impl ConfigObject {
   pub(super) fn pos(&self, key: &str) -> Option<usize> {
     match &self.index {
       None => self.entries.iter().position(|(k, _)| k == key),
-      Some(m) => m.get_hashed(&self.entries, key, hash_str(key)),
+      Some(m) => m.get_hashed(hash_str(key), |i| self.entries[i].0 == key),
     }
   }
   #[inline]
   pub(super) fn pos_hashed(&self, key: &str, hash: u64) -> Option<usize> {
     match &self.index {
       None => self.entries.iter().position(|(k, _)| k == key),
-      Some(m) => m.get_hashed(&self.entries, key, hash),
+      Some(m) => m.get_hashed(hash, |i| self.entries[i].0 == key),
     }
   }
   #[inline]
@@ -228,7 +244,8 @@ impl ConfigObject {
     self.pos(key).is_some()
   }
   pub(super) fn from_unique_entries(entries: Vec<(String, ConfigValue)>) -> Self {
-    Self { index: (entries.len() > OBJECT_INDEX_THRESHOLD).then(|| KeyIndex::build(&entries)), entries }
+    let index = (entries.len() > OBJECT_INDEX_THRESHOLD).then(|| SlotTable::build(entries.len(), |i| hash_str(&entries[i].0)));
+    Self { entries, index }
   }
   pub fn from_entries(entries: Vec<(String, ConfigValue)>) -> Self {
     let mut m = Self::with_capacity(entries.len());
@@ -244,7 +261,7 @@ impl ConfigObject {
     let key = key.into();
     if let Some(m) = &mut self.index {
       let h = hash_str(&key);
-      match m.lookup_or_empty(&self.entries, &key, h) {
+      match m.lookup_or_empty(h, |i| self.entries[i].0 == key) {
         Ok(pos) => {
           self.entries[pos].1 = value;
           return;
@@ -252,10 +269,10 @@ impl ConfigObject {
         Err(slot_pos) => {
           let idx = self.entries.len();
           self.entries.push((key, value));
-          if self.entries.len() * 10 > m.slots.len() * 7 {
-            m.ensure_capacity(&self.entries, self.entries.len());
+          if m.needs_grow(self.entries.len()) {
+            *m = SlotTable::build(self.entries.len(), |i| hash_str(&self.entries[i].0));
           } else {
-            m.slots[slot_pos] = idx as u32;
+            m.set_slot(slot_pos, idx);
           }
           return;
         }
@@ -267,7 +284,7 @@ impl ConfigObject {
     }
     self.entries.push((key, value));
     if self.entries.len() > OBJECT_INDEX_THRESHOLD {
-      self.index = Some(KeyIndex::build(&self.entries));
+      self.index = Some(SlotTable::build(self.entries.len(), |i| hash_str(&self.entries[i].0)));
     }
   }
   pub fn remove(&mut self, key: &str) -> Option<ConfigValue> {
@@ -277,9 +294,9 @@ impl ConfigObject {
       if self.entries.len() - 1 <= OBJECT_INDEX_THRESHOLD {
         self.index = None;
       } else {
-        m.remove(&self.entries, key, idx);
+        m.remove(hash_str(key), idx, |i| hash_str(&self.entries[i].0));
         if idx != last_idx {
-          m.remap_slot(&self.entries[last_idx].0, last_idx, idx);
+          m.remap_slot(hash_str(&self.entries[last_idx].0), last_idx, idx);
         }
       }
     }

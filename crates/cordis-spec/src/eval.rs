@@ -1,5 +1,5 @@
 use crate::schema::{Field, MAX_SCHEMA_DEPTH, SchemaType};
-use crate::value::{ConfigObject, ConfigValue, I64_MIN_F64, cmp_i64_f64, hash_str};
+use crate::value::{ConfigObject, ConfigValue, I64_MIN_F64, SlotTable, cmp_i64_f64, hash_str};
 use serde::{Deserialize, Serialize};
 use std::{
   borrow::Cow,
@@ -11,8 +11,8 @@ use std::{
 const MAX_UNION_REASONS: usize = 8;
 const ONE_OF_INDEX_THRESHOLD: usize = 8;
 const TAG_HASH_THRESHOLD: usize = 8;
+const OBJECT_FIELD_HASH_THRESHOLD: usize = 4;
 const INLINE_MASKS: usize = 16;
-const EMPTY_U32: u32 = u32::MAX;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaError {
@@ -75,6 +75,7 @@ impl<'a> RawError<'a> {
   }
 }
 
+#[derive(Debug, Clone)]
 enum Masks {
   Inline([u8; INLINE_MASKS]),
   Heap(Vec<u8>),
@@ -111,27 +112,14 @@ impl Masks {
 
 enum TagLookup<'a> {
   Linear(Vec<(&'a str, usize)>),
-  Hashed { entries: Vec<(&'a str, usize)>, slots: Vec<u32>, mask: usize },
+  Hashed { entries: Vec<(&'a str, usize)>, table: SlotTable },
 }
 impl<'a> TagLookup<'a> {
   #[inline]
   fn get(&self, key: &str) -> Option<usize> {
     match self {
       Self::Linear(v) => v.iter().find_map(|&(k, idx)| (k == key).then_some(idx)),
-      Self::Hashed { entries, slots, mask } => {
-        let mut pos = (hash_str(key) as usize) & *mask;
-        loop {
-          let slot = slots[pos];
-          if slot == EMPTY_U32 {
-            return None;
-          }
-          let (k, idx) = entries[slot as usize];
-          if k == key {
-            return Some(idx);
-          }
-          pos = (pos + 1) & *mask;
-        }
-      }
+      Self::Hashed { entries, table } => table.get_hashed(hash_str(key), |i| entries[i].0 == key).map(|i| entries[i].1),
     }
   }
 }
@@ -142,44 +130,17 @@ struct UnionPlan<'a> {
   tag: Option<(&'a str, u64, TagLookup<'a>)>,
 }
 
-struct ObjectFieldPlan<'a> {
-  key: &'a str,
-  hash: u64,
-  field: &'a Field,
-}
-
 struct OneOfIndex<'a> {
-  slots: Vec<u32>,
-  mask: usize,
+  table: SlotTable,
   allowed: &'a [String],
 }
 impl<'a> OneOfIndex<'a> {
   fn build(allowed: &'a [String]) -> Self {
-    let len = allowed.len().saturating_mul(10).div_ceil(7).max(8).next_power_of_two();
-    let mask = len - 1;
-    let mut slots = vec![EMPTY_U32; len];
-    for (i, s) in allowed.iter().enumerate() {
-      let mut pos = (hash_str(s) as usize) & mask;
-      while slots[pos] != EMPTY_U32 {
-        pos = (pos + 1) & mask;
-      }
-      slots[pos] = i as u32;
-    }
-    Self { slots, mask, allowed }
+    Self { table: SlotTable::build(allowed.len(), |i| hash_str(&allowed[i])), allowed }
   }
   #[inline]
   fn contains(&self, s: &str) -> bool {
-    let mut pos = (hash_str(s) as usize) & self.mask;
-    loop {
-      let slot = self.slots[pos];
-      if slot == EMPTY_U32 {
-        return false;
-      }
-      if self.allowed[slot as usize] == s {
-        return true;
-      }
-      pos = (pos + 1) & self.mask;
-    }
+    self.table.get_hashed(hash_str(s), |i| self.allowed[i] == s).is_some()
   }
 }
 
@@ -187,7 +148,7 @@ impl<'a> OneOfIndex<'a> {
 struct EvalCtx<'a> {
   unions: Vec<(usize, UnionPlan<'a>)>,
   one_ofs: Vec<(usize, OneOfIndex<'a>)>,
-  objects: Vec<(usize, Vec<ObjectFieldPlan<'a>>)>,
+  seen_one_of: Option<usize>,
 }
 impl<'a> EvalCtx<'a> {
   #[inline]
@@ -203,20 +164,6 @@ impl<'a> EvalCtx<'a> {
     idx
   }
   #[inline]
-  fn object_plan_idx(&mut self, fields: &'a BTreeMap<String, Field>) -> usize {
-    let key = (fields as *const BTreeMap<String, Field>) as usize;
-    if let Some(i) = self.objects.iter().position(|(k, _)| *k == key) {
-      return i;
-    }
-    let mut plan = Vec::with_capacity(fields.len());
-    for (k, f) in fields {
-      plan.push(ObjectFieldPlan { key: k.as_str(), hash: hash_str(k), field: f });
-    }
-    let idx = self.objects.len();
-    self.objects.push((key, plan));
-    idx
-  }
-  #[inline]
   fn one_of_contains(&mut self, allowed: &'a [String], s: &str) -> bool {
     if allowed.len() < ONE_OF_INDEX_THRESHOLD {
       return allowed.iter().any(|x| x == s);
@@ -224,6 +171,10 @@ impl<'a> EvalCtx<'a> {
     let key = allowed.as_ptr() as usize;
     if let Some((_, idx)) = self.one_ofs.iter().find(|(k, _)| *k == key) {
       return idx.contains(s);
+    }
+    if self.seen_one_of != Some(key) {
+      self.seen_one_of = Some(key);
+      return allowed.iter().any(|x| x == s);
     }
     let idx = OneOfIndex::build(allowed);
     let found = idx.contains(s);
@@ -309,28 +260,20 @@ fn detect_tag(variants: &[SchemaType]) -> Option<(&str, u64, TagLookup<'_>)> {
       }
       return Some((k.as_str(), hash_str(k), TagLookup::Linear(entries)));
     }
-    let len = variants.len().saturating_mul(10).div_ceil(7).max(8).next_power_of_two();
-    let mask = len - 1;
-    let mut slots = vec![EMPTY_U32; len];
-    let mut entries = Vec::with_capacity(variants.len());
+    let mut table = SlotTable::with_capacity(variants.len());
+    let mut entries: Vec<(&str, usize)> = Vec::with_capacity(variants.len());
     for (idx, var) in variants.iter().enumerate() {
       let SchemaType::Object { fields, .. } = var else { return None };
       let Some(tag) = fields.get(k).and_then(extract_string_tag) else { continue 'cand };
-      let mut pos = (hash_str(tag) as usize) & mask;
-      loop {
-        let slot = slots[pos];
-        if slot == EMPTY_U32 {
-          slots[pos] = entries.len() as u32;
+      match table.lookup_or_empty(hash_str(tag), |i| entries[i].0 == tag) {
+        Ok(_) => continue 'cand,
+        Err(slot_pos) => {
+          table.set_slot(slot_pos, entries.len());
           entries.push((tag, idx));
-          break;
         }
-        if entries[slot as usize].0 == tag {
-          continue 'cand;
-        }
-        pos = (pos + 1) & mask;
       }
     }
-    return Some((k.as_str(), hash_str(k), TagLookup::Hashed { entries, slots, mask }));
+    return Some((k.as_str(), hash_str(k), TagLookup::Hashed { entries, table }));
   }
   None
 }
@@ -382,22 +325,53 @@ fn check_number<'a, T: fmt::Display, const SILENT: bool>(
   }
   Ok(Cow::Borrowed(val))
 }
+#[inline]
+fn check_f64_number<'a, const SILENT: bool>(val: &'a ConfigValue, min: Option<f64>, max: Option<f64>, integer: bool) -> Result<Cow<'a, ConfigValue>, EvalErr<'a>> {
+  let cmp = |b: f64| match *val {
+    ConfigValue::Int(i) => (cmp_i64_f64(i, b), b),
+    ConfigValue::Float(f) => (f.partial_cmp(&b), b),
+    _ => (None, b),
+  };
+  check_number::<f64, SILENT>(val, min.map(cmp), max.map(cmp), integer)
+}
+#[inline]
+fn check_i64_number<'a, const SILENT: bool>(val: &'a ConfigValue, min: Option<i64>, max: Option<i64>) -> Result<Cow<'a, ConfigValue>, EvalErr<'a>> {
+  let cmp = |b: i64| match *val {
+    ConfigValue::Int(i) => (Some(i.cmp(&b)), b),
+    ConfigValue::Float(f) => (cmp_i64_f64(b, f).map(Ordering::reverse), b),
+    _ => (None, b),
+  };
+  check_number::<i64, SILENT>(val, min.map(cmp), max.map(cmp), true)
+}
+#[inline]
+fn check_string_len<'a, const SILENT: bool>(s: &str, min_len: Option<usize>, max_len: Option<usize>) -> Result<(), EvalErr<'a>> {
+  let need_min = min_len.is_some_and(|m| s.len() < m.saturating_mul(4));
+  let need_max = max_len.is_some_and(|m| s.len() > m);
+  if need_min || need_max {
+    let len = if s.is_ascii() || min_len.is_some_and(|m| s.len() < m) { s.len() } else { s.chars().count() };
+    if let Some(m) = min_len
+      && len < m
+    {
+      return fail::<_, SILENT>(|| format!("string shorter than {m} chars"));
+    }
+    if let Some(m) = max_len
+      && len > m
+    {
+      return fail::<_, SILENT>(|| format!("string longer than {m} chars"));
+    }
+  }
+  Ok(())
+}
 fn eval_object<'a, const RESOLVE: bool, const SILENT: bool, const BUILD: bool>(
   fields: &'a BTreeMap<String, Field>, strict: bool, entries: &'a ConfigObject, val: &'a ConfigValue, ctx: &mut EvalCtx<'a>, d: usize,
 ) -> Result<Cow<'a, ConfigValue>, EvalErr<'a>> {
   if strict && entries.len() > fields.len() && SILENT {
     return fail::<_, true>(String::new);
   }
-  let plan_idx = ctx.object_plan_idx(fields);
-  let plan_len = ctx.objects[plan_idx].1.len();
   let (mut out, mut matched): (Option<Vec<(String, ConfigValue)>>, usize) = (None, 0);
-  let target_cap = if BUILD { entries.len().max(plan_len) } else { 0 };
-  for p_i in 0..plan_len {
-    let (k, h, f) = {
-      let p = &ctx.objects[plan_idx].1[p_i];
-      (p.key, p.hash, p.field)
-    };
-    match (matched < entries.len()).then(|| entries.pos_hashed(k, h)).flatten() {
+  let target_cap = if BUILD { entries.len().max(fields.len()) } else { 0 };
+  for (k, f) in fields {
+    match (matched < entries.len()).then(|| entries.pos(k)).flatten() {
       Some(i) => {
         matched += 1;
         let res = eval_at::<RESOLVE, SILENT, BUILD>(Seg::Field(k), &f.schema, &entries[i].1, ctx, d + 1)?;
@@ -419,7 +393,7 @@ fn eval_object<'a, const RESOLVE: bool, const SILENT: bool, const BUILD: bool>(
               v.extend_from_slice(entries.as_slice());
               v
             })
-            .push((k.to_owned(), res.into_owned()));
+            .push((k.clone(), res.into_owned()));
         }
       }
       None if f.required => return fail::<_, SILENT>(|| format!("missing required field \"{k}\"")),
@@ -488,38 +462,10 @@ fn eval<'a, const RESOLVE: bool, const SILENT: bool, const BUILD: bool>(schema: 
   }
   match (schema, val) {
     (SchemaType::Boolean, V::Bool(_)) | (SchemaType::Optional { .. }, V::Null) => Ok(Cow::Borrowed(val)),
-    (SchemaType::Number { min, max, integer }, V::Int(_) | V::Float(_)) => {
-      let cmp = |b: f64| match *val {
-        V::Int(i) => (cmp_i64_f64(i, b), b),
-        V::Float(f) => (f.partial_cmp(&b), b),
-        _ => (None, b),
-      };
-      check_number::<f64, SILENT>(val, min.map(cmp), max.map(cmp), *integer)
-    }
-    (SchemaType::Integer { min, max }, V::Int(_) | V::Float(_)) => {
-      let cmp = |b: i64| match *val {
-        V::Int(i) => (Some(i.cmp(&b)), b),
-        V::Float(f) => (cmp_i64_f64(b, f).map(Ordering::reverse), b),
-        _ => (None, b),
-      };
-      check_number::<i64, SILENT>(val, min.map(cmp), max.map(cmp), true)
-    }
+    (SchemaType::Number { min, max, integer }, V::Int(_) | V::Float(_)) => check_f64_number::<SILENT>(val, *min, *max, *integer),
+    (SchemaType::Integer { min, max }, V::Int(_) | V::Float(_)) => check_i64_number::<SILENT>(val, *min, *max),
     (SchemaType::String { min_len, max_len, one_of }, V::String(s)) => {
-      let need_min = min_len.is_some_and(|m| s.len() < m.saturating_mul(4));
-      let need_max = max_len.is_some_and(|m| s.len() > m);
-      if need_min || need_max {
-        let len = if s.is_ascii() || min_len.is_some_and(|m| s.len() < m) { s.len() } else { s.chars().count() };
-        if let Some(m) = *min_len
-          && len < m
-        {
-          return fail::<_, SILENT>(|| format!("string shorter than {m} chars"));
-        }
-        if let Some(m) = *max_len
-          && len > m
-        {
-          return fail::<_, SILENT>(|| format!("string longer than {m} chars"));
-        }
-      }
+      check_string_len::<SILENT>(s, *min_len, *max_len)?;
       if let Some(a) = one_of
         && !ctx.one_of_contains(a, s)
       {
@@ -558,7 +504,384 @@ fn eval<'a, const RESOLVE: bool, const SILENT: bool, const BUILD: bool>(schema: 
     (_, got) => fail::<_, SILENT>(|| format!("expected {}, got {}", schema.name(), got.kind())),
   }
 }
+
+#[derive(Debug, Clone)]
+enum FieldMask {
+  Inline(u64),
+  Heap(Vec<u64>),
+}
+impl FieldMask {
+  fn new(len: usize) -> Self {
+    if len <= 64 { Self::Inline(0) } else { Self::Heap(vec![0; len.div_ceil(64)]) }
+  }
+  #[inline]
+  fn set(&mut self, i: usize) {
+    match self {
+      Self::Inline(m) => *m |= 1u64 << i,
+      Self::Heap(v) => v[i >> 6] |= 1u64 << (i & 63),
+    }
+  }
+  #[inline]
+  fn first_missing(&self, seen: &Self, exclude: Option<&Self>) -> Option<usize> {
+    match (self, seen, exclude) {
+      (Self::Inline(req), Self::Inline(s), None) => {
+        let m = *req & !*s;
+        (m != 0).then(|| m.trailing_zeros() as usize)
+      }
+      (Self::Inline(req), Self::Inline(s), Some(Self::Inline(ex))) => {
+        let m = *req & !*ex & !*s;
+        (m != 0).then(|| m.trailing_zeros() as usize)
+      }
+      (Self::Heap(req), Self::Heap(s), ex) => {
+        for (w, (&r, &sw)) in req.iter().zip(s).enumerate() {
+          let ex_w = match ex {
+            Some(Self::Heap(ev)) => ev[w],
+            _ => 0,
+          };
+          let m = r & !ex_w & !sw;
+          if m != 0 {
+            return Some((w << 6) + m.trailing_zeros() as usize);
+          }
+        }
+        None
+      }
+      _ => None,
+    }
+  }
+  #[inline]
+  fn try_for_each_missing<E>(&self, seen: &Self, mut f: impl FnMut(usize) -> Result<(), E>) -> Result<(), E> {
+    match (self, seen) {
+      (Self::Inline(mask), Self::Inline(s)) => {
+        let mut rem = *mask & !*s;
+        while rem != 0 {
+          let i = rem.trailing_zeros() as usize;
+          rem &= rem - 1;
+          f(i)?;
+        }
+      }
+      (Self::Heap(mask), Self::Heap(s)) => {
+        for (w, (&mw, &sw)) in mask.iter().zip(s).enumerate() {
+          let mut rem = mw & !sw;
+          while rem != 0 {
+            let i = (w << 6) + rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            f(i)?;
+          }
+        }
+      }
+      _ => {}
+    }
+    Ok(())
+  }
+}
+
+#[derive(Debug, Clone)]
+struct CompiledOneOf {
+  values: Vec<String>,
+  table: Option<SlotTable>,
+}
+impl CompiledOneOf {
+  fn compile(values: &[String]) -> Self {
+    let table = (values.len() >= ONE_OF_INDEX_THRESHOLD).then(|| SlotTable::build(values.len(), |i| hash_str(&values[i])));
+    Self { values: values.to_vec(), table }
+  }
+  #[inline]
+  fn contains(&self, s: &str) -> bool {
+    match &self.table {
+      None => self.values.iter().any(|x| x == s),
+      Some(t) => t.get_hashed(hash_str(s), |i| self.values[i] == s).is_some(),
+    }
+  }
+}
+
+#[derive(Debug, Clone)]
+struct CompiledTag {
+  field: String,
+  hash: u64,
+  entries: Vec<(String, usize)>,
+  table: Option<SlotTable>,
+}
+impl CompiledTag {
+  #[inline]
+  fn get(&self, key: &str) -> Option<usize> {
+    match &self.table {
+      None => self.entries.iter().find_map(|(k, idx)| (k == key).then_some(*idx)),
+      Some(t) => t.get_hashed(hash_str(key), |i| self.entries[i].0 == key).map(|i| self.entries[i].1),
+    }
+  }
+}
+
+#[derive(Debug, Clone)]
+struct CompiledUnion {
+  variants: Vec<u32>,
+  all_mask: u8,
+  masks: Masks,
+  tag: Option<CompiledTag>,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledField {
+  name: String,
+  node: u32,
+  default: Option<ConfigValue>,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledObject {
+  fields: Vec<CompiledField>,
+  strict: bool,
+  lookup: Option<SlotTable>,
+  req_mask: FieldMask,
+  def_mask: FieldMask,
+}
+impl CompiledObject {
+  #[inline]
+  fn find_field(&self, key: &str) -> Option<usize> {
+    match &self.lookup {
+      None => self.fields.iter().position(|f| f.name == key),
+      Some(t) => t.get_hashed(hash_str(key), |i| self.fields[i].name == key),
+    }
+  }
+}
+
+#[derive(Debug, Clone)]
+enum CompiledNode {
+  Boolean,
+  Number { min: Option<f64>, max: Option<f64>, integer: bool },
+  Integer { min: Option<i64>, max: Option<i64> },
+  String { min_len: Option<usize>, max_len: Option<usize>, one_of: Option<CompiledOneOf> },
+  Array { items: u32, max_items: Option<usize> },
+  Object(Box<CompiledObject>),
+  Union(Box<CompiledUnion>),
+  Optional { inner: u32 },
+  Map { values: u32 },
+}
+impl CompiledNode {
+  fn name(&self) -> &'static str {
+    match self {
+      Self::Boolean => "boolean",
+      Self::Number { .. } | Self::Integer { .. } => "number",
+      Self::String { .. } => "string",
+      Self::Array { .. } => "array",
+      Self::Object(_) => "object",
+      Self::Union(_) => "union",
+      Self::Optional { .. } => "optional",
+      Self::Map { .. } => "map",
+    }
+  }
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledSchema {
+  nodes: Vec<CompiledNode>,
+}
+impl CompiledSchema {
+  fn compile_node(schema: &SchemaType, nodes: &mut Vec<CompiledNode>) -> u32 {
+    let idx = nodes.len();
+    nodes.push(CompiledNode::Boolean);
+    let node = match schema {
+      SchemaType::Boolean => CompiledNode::Boolean,
+      SchemaType::Number { min, max, integer } => CompiledNode::Number { min: *min, max: *max, integer: *integer },
+      SchemaType::Integer { min, max } => CompiledNode::Integer { min: *min, max: *max },
+      SchemaType::String { min_len, max_len, one_of } => CompiledNode::String { min_len: *min_len, max_len: *max_len, one_of: one_of.as_deref().map(CompiledOneOf::compile) },
+      SchemaType::Array { items, max_items } => CompiledNode::Array { items: Self::compile_node(items, nodes), max_items: *max_items },
+      SchemaType::Optional { inner } => CompiledNode::Optional { inner: Self::compile_node(inner, nodes) },
+      SchemaType::Map { values } => CompiledNode::Map { values: Self::compile_node(values, nodes) },
+      SchemaType::Object { fields, strict } => {
+        let mut cfields = Vec::with_capacity(fields.len());
+        let (mut req_mask, mut def_mask) = (FieldMask::new(fields.len()), FieldMask::new(fields.len()));
+        for (i, (k, f)) in fields.iter().enumerate() {
+          if f.required {
+            req_mask.set(i);
+          }
+          if f.default.is_some() {
+            def_mask.set(i);
+          }
+          cfields.push(CompiledField { name: k.clone(), node: Self::compile_node(&f.schema, nodes), default: f.default.clone() });
+        }
+        let lookup = (cfields.len() > OBJECT_FIELD_HASH_THRESHOLD).then(|| SlotTable::build(cfields.len(), |i| hash_str(&cfields[i].name)));
+        CompiledNode::Object(Box::new(CompiledObject { fields: cfields, strict: *strict, lookup, req_mask, def_mask }))
+      }
+      SchemaType::Union { variants } => {
+        let (all_mask, masks) = Masks::from_variants(variants);
+        let tag = detect_tag(variants).map(|(field, hash, lookup)| match lookup {
+          TagLookup::Linear(entries) => CompiledTag { field: field.to_owned(), hash, entries: entries.into_iter().map(|(k, i)| (k.to_owned(), i)).collect(), table: None },
+          TagLookup::Hashed { entries, table } => CompiledTag { field: field.to_owned(), hash, entries: entries.into_iter().map(|(k, i)| (k.to_owned(), i)).collect(), table: Some(table) },
+        });
+        let cvariants = variants.iter().map(|v| Self::compile_node(v, nodes)).collect();
+        CompiledNode::Union(Box::new(CompiledUnion { variants: cvariants, all_mask, masks, tag }))
+      }
+    };
+    nodes[idx] = node;
+    idx as u32
+  }
+  #[inline]
+  fn eval_at<'a, const RESOLVE: bool, const SILENT: bool, const BUILD: bool>(&'a self, seg: Seg<'a>, node: u32, val: &'a ConfigValue, d: usize) -> Result<Cow<'a, ConfigValue>, EvalErr<'a>> {
+    match self.eval_node::<RESOLVE, SILENT, BUILD>(node, val, d) {
+      Ok(v) => Ok(v),
+      Err(mut e) => {
+        if !SILENT && let EvalErr::Full(ref mut raw) = e {
+          raw.rev_segs.push(seg);
+        }
+        Err(e)
+      }
+    }
+  }
+  fn eval_object<'a, const RESOLVE: bool, const SILENT: bool, const BUILD: bool>(
+    &'a self, obj: &'a CompiledObject, entries: &'a ConfigObject, val: &'a ConfigValue, d: usize,
+  ) -> Result<Cow<'a, ConfigValue>, EvalErr<'a>> {
+    if obj.strict && entries.len() > obj.fields.len() && SILENT {
+      return fail::<_, true>(String::new);
+    }
+    let mut seen = FieldMask::new(obj.fields.len());
+    let mut out: Option<Vec<(String, ConfigValue)>> = None;
+    let target_cap = if BUILD { entries.len().max(obj.fields.len()) } else { 0 };
+    for (i, (k, v)) in entries.iter().enumerate() {
+      let Some(fi) = obj.find_field(k) else {
+        if obj.strict {
+          return fail::<_, SILENT>(|| format!("unknown field \"{k}\""));
+        }
+        continue;
+      };
+      seen.set(fi);
+      let f = &obj.fields[fi];
+      let res = self.eval_at::<RESOLVE, SILENT, BUILD>(Seg::Field(&f.name), f.node, v, d + 1)?;
+      if BUILD && let Cow::Owned(u) = res {
+        out.get_or_insert_with(|| {
+          let mut vec = Vec::with_capacity(target_cap);
+          vec.extend_from_slice(entries.as_slice());
+          vec
+        })[i]
+          .1 = u;
+      }
+    }
+    if let Some(fi) = obj.req_mask.first_missing(&seen, RESOLVE.then_some(&obj.def_mask)) {
+      return fail::<_, SILENT>(|| format!("missing required field \"{}\"", obj.fields[fi].name));
+    }
+    if RESOLVE {
+      obj.def_mask.try_for_each_missing(&seen, |fi| {
+        let f = &obj.fields[fi];
+        let Some(def) = &f.default else { return Ok(()) };
+        let res = self.eval_at::<true, SILENT, BUILD>(Seg::Field(&f.name), f.node, def, d + 1)?;
+        if BUILD {
+          out
+            .get_or_insert_with(|| {
+              let mut vec = Vec::with_capacity(target_cap);
+              vec.extend_from_slice(entries.as_slice());
+              vec
+            })
+            .push((f.name.clone(), res.into_owned()));
+        }
+        Ok(())
+      })?;
+    }
+    Ok(out.map_or(Cow::Borrowed(val), |e| Cow::Owned(ConfigValue::Object(ConfigObject::from_unique_entries(e)))))
+  }
+  fn eval_union<'a, const RESOLVE: bool, const SILENT: bool, const BUILD: bool>(&'a self, u: &'a CompiledUnion, v: &'a ConfigValue, d: usize) -> Result<Cow<'a, ConfigValue>, EvalErr<'a>> {
+    let (vbit, at_limit) = (val_bit(v), d + 1 >= MAX_SCHEMA_DEPTH);
+    let tagged = match (&u.tag, v) {
+      (Some(t), ConfigValue::Object(entries)) => Some(entries.pos_hashed(&t.field, t.hash).and_then(|i| entries[i].1.as_str()).and_then(|s| t.get(s))),
+      _ => None,
+    };
+    if at_limit || (u.all_mask & vbit) != 0 {
+      let range = match tagged {
+        Some(Some(idx)) => idx..idx + 1,
+        Some(None) => 0..0,
+        None => 0..u.variants.len(),
+      };
+      for idx in range {
+        if (tagged.is_some() || at_limit || (u.masks.get(idx) & vbit) != 0)
+          && let Ok(matched) = self.eval_node::<RESOLVE, true, BUILD>(u.variants[idx], v, d + 1)
+        {
+          return Ok(matched);
+        }
+      }
+    }
+    if SILENT {
+      return fail::<_, true>(String::new);
+    }
+    let count = u.variants.len().min(MAX_UNION_REASONS);
+    let mut reasons = Vec::with_capacity(count);
+    for (idx, &var_id) in u.variants.iter().take(count).enumerate() {
+      if !at_limit && (u.masks.get(idx) & vbit) == 0 {
+        let (mut leaf, mut ld) = (var_id, d + 1);
+        while let CompiledNode::Optional { inner } = &self.nodes[leaf as usize]
+          && ld < MAX_SCHEMA_DEPTH
+        {
+          (leaf, ld) = (*inner, ld + 1);
+        }
+        reasons.push(("$".into(), format!("expected {}, got {}", self.nodes[leaf as usize].name(), v.kind())));
+      } else if let Err(raw) = self.eval_node::<RESOLVE, false, false>(var_id, v, d + 1) {
+        let e = raw.into_schema_error();
+        reasons.push((e.path, e.message));
+      }
+    }
+    Err(EvalErr::Full(Box::new(RawError { rev_segs: Vec::new(), msg: ErrorMsg::Union { kind: v.kind(), reasons, total: u.variants.len() } })))
+  }
+  fn eval_node<'a, const RESOLVE: bool, const SILENT: bool, const BUILD: bool>(&'a self, node_id: u32, val: &'a ConfigValue, d: usize) -> Result<Cow<'a, ConfigValue>, EvalErr<'a>> {
+    use ConfigValue as V;
+    if d >= MAX_SCHEMA_DEPTH {
+      return fail::<_, SILENT>(|| format!("schema validation nesting depth exceeded (limit: {MAX_SCHEMA_DEPTH})"));
+    }
+    let node = &self.nodes[node_id as usize];
+    match (node, val) {
+      (CompiledNode::Boolean, V::Bool(_)) | (CompiledNode::Optional { .. }, V::Null) => Ok(Cow::Borrowed(val)),
+      (CompiledNode::Number { min, max, integer }, V::Int(_) | V::Float(_)) => check_f64_number::<SILENT>(val, *min, *max, *integer),
+      (CompiledNode::Integer { min, max }, V::Int(_) | V::Float(_)) => check_i64_number::<SILENT>(val, *min, *max),
+      (CompiledNode::String { min_len, max_len, one_of }, V::String(s)) => {
+        check_string_len::<SILENT>(s, *min_len, *max_len)?;
+        if let Some(a) = one_of
+          && !a.contains(s)
+        {
+          return fail::<_, SILENT>(|| format!("value must be one of {:?}", a.values));
+        }
+        Ok(Cow::Borrowed(val))
+      }
+      (CompiledNode::Array { items, max_items }, V::Array(arr)) => {
+        if let Some(m) = *max_items
+          && arr.len() > m
+        {
+          return fail::<_, SILENT>(|| format!("more than {m} items"));
+        }
+        let mut out: Option<Vec<ConfigValue>> = None;
+        for (i, item) in arr.iter().enumerate() {
+          let res = self.eval_at::<RESOLVE, SILENT, BUILD>(Seg::Index(i), *items, item, d + 1)?;
+          if BUILD && (out.is_some() || matches!(res, Cow::Owned(_))) {
+            cow_push(&mut out, arr, i, res.into_owned());
+          }
+        }
+        Ok(out.map_or(Cow::Borrowed(val), |a| Cow::Owned(V::Array(a))))
+      }
+      (CompiledNode::Object(obj), V::Object(entries)) => self.eval_object::<RESOLVE, SILENT, BUILD>(obj, entries, val, d),
+      (CompiledNode::Map { values }, V::Object(entries)) => {
+        let mut out: Option<Vec<(String, ConfigValue)>> = None;
+        for (i, (k, v)) in entries.iter().enumerate() {
+          let res = self.eval_at::<RESOLVE, SILENT, BUILD>(Seg::Field(k), *values, v, d + 1)?;
+          if BUILD && (out.is_some() || matches!(res, Cow::Owned(_))) {
+            cow_push(&mut out, entries, i, (k.clone(), res.into_owned()));
+          }
+        }
+        Ok(out.map_or(Cow::Borrowed(val), |e| Cow::Owned(V::Object(ConfigObject::from_unique_entries(e)))))
+      }
+      (CompiledNode::Optional { inner }, v) => self.eval_node::<RESOLVE, SILENT, BUILD>(*inner, v, d + 1),
+      (CompiledNode::Union(u), v) => self.eval_union::<RESOLVE, SILENT, BUILD>(u, v, d),
+      (_, got) => fail::<_, SILENT>(|| format!("expected {}, got {}", node.name(), got.kind())),
+    }
+  }
+  pub fn validate(&self, value: &ConfigValue) -> Result<(), SchemaError> {
+    self.eval_node::<false, false, false>(0, value, 0).map(|_| ()).map_err(|e| e.into_schema_error())
+  }
+  pub fn resolve(&self, value: &ConfigValue) -> Result<ConfigValue, SchemaError> {
+    self.eval_node::<true, false, true>(0, value, 0).map(Cow::into_owned).map_err(|e| e.into_schema_error())
+  }
+}
+
 impl SchemaType {
+  pub fn compile(&self) -> CompiledSchema {
+    let mut nodes = Vec::new();
+    CompiledSchema::compile_node(self, &mut nodes);
+    CompiledSchema { nodes }
+  }
   pub fn validate(&self, value: &ConfigValue) -> Result<(), SchemaError> {
     eval::<false, false, false>(self, value, &mut EvalCtx::default(), 0).map(|_| ()).map_err(|e| e.into_schema_error())
   }

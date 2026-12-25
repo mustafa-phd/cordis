@@ -3,7 +3,7 @@ use crate::value::{ConfigObject, ConfigValue, I64_MIN_F64, de_guarded, de_guarde
 use serde::{Deserialize, Serialize};
 use std::{
   borrow::Cow,
-  collections::{BTreeMap, HashSet},
+  collections::{BTreeMap, HashMap, HashSet},
   fmt::Write as _,
 };
 
@@ -321,7 +321,7 @@ impl SchemaType {
     let Some(root) = value.as_object_ref() else {
       return Err(SchemaError { path: "$".into(), message: format!("expected schema object, got {}", value.kind()) });
     };
-    let mut ctx = ImportCtx { root, active_refs: vec!["#"], segs: Vec::with_capacity(16), nodes: 0 };
+    let mut ctx = ImportCtx { root, active_refs: vec!["#"], segs: Vec::with_capacity(16), nodes: 0, max_depth: 0, ref_cache: HashMap::new() };
     ctx.parse_object_node(root, 0)
   }
 }
@@ -331,11 +331,19 @@ enum ImportSeg<'a> {
   Field(&'a str),
   Index(usize),
 }
+struct CachedRef<'a> {
+  schema: SchemaType,
+  nodes: usize,
+  rel_depth: usize,
+  target: &'a ConfigValue,
+}
 struct ImportCtx<'a> {
   root: &'a ConfigObject,
   active_refs: Vec<&'a str>,
   segs: Vec<ImportSeg<'a>>,
   nodes: usize,
+  max_depth: usize,
+  ref_cache: HashMap<&'a str, CachedRef<'a>>,
 }
 impl<'a> ImportCtx<'a> {
   fn path(&self) -> String {
@@ -385,28 +393,44 @@ impl<'a> ImportCtx<'a> {
       return Err(self.err(format!("schema node limit exceeded (limit: {MAX_SCHEMA_NODES})")));
     }
     self.nodes += 1;
-    if let Some(ref_val) = obj.get("$ref") {
+    self.max_depth = self.max_depth.max(depth);
+    let (mut ref_val, mut any_of, mut one_of, mut type_val, mut const_val) = (None, None, None, None, None);
+    let (mut has_enum, mut has_obj, mut has_items) = (false, false, false);
+    for (k, v) in obj.as_slice() {
+      match k.as_str() {
+        "$ref" => ref_val = Some(v),
+        "anyOf" => any_of = Some(v),
+        "oneOf" => one_of = Some(v),
+        "type" => type_val = Some(v),
+        "const" => const_val = Some(v),
+        "enum" => has_enum = true,
+        "properties" | "additionalProperties" => has_obj = true,
+        "items" => has_items = true,
+        _ => {}
+      }
+    }
+    if let Some(ref_val) = ref_val {
       return self.resolve_ref(ref_val, depth);
     }
-    if let Some(any_of) = obj.get("anyOf") {
+    if let Some(any_of) = any_of {
       return self.with_seg(ImportSeg::Field("anyOf"), |c| c.parse_union_keyword(any_of, depth));
     }
-    if let Some(one_of) = obj.get("oneOf") {
+    if let Some(one_of) = one_of {
       return self.with_seg(ImportSeg::Field("oneOf"), |c| c.parse_union_keyword(one_of, depth));
     }
-    if let Some(type_val) = obj.get("type") {
+    if let Some(type_val) = type_val {
       return self.parse_typed(obj, type_val, depth);
     }
-    if let Some(const_val) = obj.get("const") {
+    if let Some(const_val) = const_val {
       return self.parse_const_string(const_val);
     }
-    if obj.contains_key("enum") {
+    if has_enum {
       return self.parse_string(obj);
     }
-    if obj.contains_key("properties") || obj.contains_key("additionalProperties") {
+    if has_obj {
       return self.parse_object(obj, depth);
     }
-    if obj.contains_key("items") {
+    if has_items {
       return self.parse_array(obj, depth);
     }
     Err(self.err("schema object must specify \"type\", \"$ref\", \"anyOf\", \"oneOf\", \"const\", or \"enum\""))
@@ -417,6 +441,24 @@ impl<'a> ImportCtx<'a> {
     };
     if ptr == "#" {
       return Err(self.err_at(ImportSeg::Field("$ref"), "circular $ref \"#\""));
+    }
+    if self.active_refs.contains(&ptr) {
+      return Err(self.err_at(ImportSeg::Field("$ref"), format!("circular $ref \"{ptr}\"")));
+    }
+    if let Some(cached) = self.ref_cache.get(ptr) {
+      if depth + 1 + cached.rel_depth >= MAX_SCHEMA_DEPTH {
+        let target = cached.target;
+        self.active_refs.push(ptr);
+        let res = self.parse_value(target, depth + 1);
+        self.active_refs.pop();
+        return res;
+      }
+      if self.nodes.saturating_add(cached.nodes) > MAX_SCHEMA_NODES {
+        return Err(self.err(format!("schema node limit exceeded (limit: {MAX_SCHEMA_NODES})")));
+      }
+      self.nodes += cached.nodes;
+      self.max_depth = self.max_depth.max(depth + 1 + cached.rel_depth);
+      return Ok(cached.schema.clone());
     }
     if !ptr.starts_with("#/") {
       let msg = if ptr.starts_with('#') { format!("unsupported local $ref \"{ptr}\": expected JSON Pointer starting with \"#/\"") } else { format!("remote $ref URI \"{ptr}\" is not supported") };
@@ -444,12 +486,18 @@ impl<'a> ImportCtx<'a> {
     if !saw_segment {
       return Err(self.err_at(ImportSeg::Field("$ref"), format!("unresolvable $ref \"{ptr}\": missing definition name")));
     }
-    if self.active_refs.contains(&ptr) {
-      return Err(self.err_at(ImportSeg::Field("$ref"), format!("circular $ref \"{ptr}\"")));
-    }
+    let (nodes_before, prev_max_depth) = (self.nodes, self.max_depth);
+    self.max_depth = depth + 1;
     self.active_refs.push(ptr);
     let res = self.parse_value(cur, depth + 1);
     self.active_refs.pop();
+    let subtree_max_depth = self.max_depth;
+    self.max_depth = prev_max_depth.max(subtree_max_depth);
+    if let Ok(schema) = &res {
+      let nodes = self.nodes - nodes_before;
+      let rel_depth = subtree_max_depth.saturating_sub(depth + 1);
+      self.ref_cache.insert(ptr, CachedRef { schema: schema.clone(), nodes, rel_depth, target: cur });
+    }
     res
   }
   fn parse_union_keyword(&mut self, val: &'a ConfigValue, depth: usize) -> Result<SchemaType, SchemaError> {
