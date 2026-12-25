@@ -138,17 +138,19 @@ enum EntryKind {
 struct Entry {
   kind: EntryKind,
   mtime: i64,
+  atime: i64,
+  birthtime: i64,
   mode: u32,
 }
 impl Entry {
-  fn dir(mtime: i64) -> Self {
-    Self { kind: EntryKind::Dir, mtime, mode: 0o755 }
+  fn dir(now: i64) -> Self {
+    Self { kind: EntryKind::Dir, mtime: now, atime: now, birthtime: now, mode: 0o755 }
   }
-  fn file(data: Vec<u8>, mtime: i64, mode: u32, version: u64) -> Self {
-    Self::file_arc(Arc::new(data), mtime, mode, version)
+  fn file(data: Vec<u8>, now: i64, mode: u32, version: u64) -> Self {
+    Self::file_arc(Arc::new(data), now, now, now, mode, version)
   }
-  fn file_arc(data: Arc<Vec<u8>>, mtime: i64, mode: u32, version: u64) -> Self {
-    Self { kind: EntryKind::File { data, version }, mtime, mode }
+  fn file_arc(data: Arc<Vec<u8>>, mtime: i64, atime: i64, birthtime: i64, mode: u32, version: u64) -> Self {
+    Self { kind: EntryKind::File { data, version }, mtime, atime, birthtime, mode }
   }
   fn is_dir(&self) -> bool {
     matches!(self.kind, EntryKind::Dir)
@@ -165,10 +167,28 @@ impl Entry {
   }
   fn stats(&self) -> Stats {
     match &self.kind {
-      EntryKind::File { data, version } => {
-        Stats { entry_type: EntryType::File, size: data.len() as u64, mtime_ms: self.mtime, mode: Some(self.mode), version: Some(format_version(*version)), dev: None, ino: None }
-      }
-      _ => Stats { entry_type: self.entry_type(), size: 0, mtime_ms: self.mtime, mode: Some(self.mode), version: None, dev: None, ino: None },
+      EntryKind::File { data, version } => Stats {
+        entry_type: EntryType::File,
+        size: data.len() as u64,
+        mtime_ms: self.mtime,
+        atime_ms: Some(self.atime),
+        birthtime_ms: Some(self.birthtime),
+        mode: Some(self.mode),
+        version: Some(format_version(*version)),
+        dev: None,
+        ino: None,
+      },
+      _ => Stats {
+        entry_type: self.entry_type(),
+        size: 0,
+        mtime_ms: self.mtime,
+        atime_ms: Some(self.atime),
+        birthtime_ms: Some(self.birthtime),
+        mode: Some(self.mode),
+        version: None,
+        dev: None,
+        ino: None,
+      },
     }
   }
 }
@@ -685,7 +705,7 @@ impl MemoryFs {
   fn write_op<'a, T: Send + 'a>(&self, url: Url, f: impl FnOnce(Loc, &mut State, bool) -> FsResult<(T, Option<PendingBatch>)>) -> BoxFuture<'a, FsResult<T>> {
     ready_fut(locate(url).and_then(|loc| self.with_write(|st, hw| f(loc, st, hw))))
   }
-  fn mutate_meta(&self, url: Url, f: impl FnOnce(&mut i64, &mut u32)) -> FsResult<()> {
+  fn mutate_meta(&self, url: Url, f: impl FnOnce(&mut i64, &mut i64, &mut u32)) -> FsResult<()> {
     let loc = locate(url)?;
     self.with_write(|st, hw| {
       let (key, exists) = st.resolve(&loc.root, &loc.segs, &loc.url, FOLLOW)?;
@@ -694,7 +714,7 @@ impl MemoryFs {
       ensure(!(loc.trail && !is_dir), || err(FsErrorCode::NotADirectory, &loc.url))?;
       let ver = (!is_dir).then(|| st.next_version());
       if let Some(entry) = st.entry_mut(&loc.root, &key) {
-        f(&mut entry.mtime, &mut entry.mode);
+        f(&mut entry.mtime, &mut entry.atime, &mut entry.mode);
         if let (EntryKind::File { version, .. }, Some(v)) = (&mut entry.kind, ver) {
           *version = v;
         }
@@ -762,7 +782,7 @@ impl MemoryFs {
     let created = prev.is_none();
     let ver = st.next_version();
     let store = st.root_mut(root, now);
-    if let Some(Entry { kind: EntryKind::File { data, version }, mtime, mode: em }) = store.get_mut(key) {
+    if let Some(Entry { kind: EntryKind::File { data, version }, mtime, mode: em, .. }) = store.get_mut(key) {
       if opts.append {
         Arc::make_mut(data).extend_from_slice(&incoming);
       } else {
@@ -903,10 +923,10 @@ impl FsProvider for MemoryFs {
       sl.check_file(false)?;
       dl.check_file(false)?;
       let (s_key, s_ok) = st.resolve(&sl.root, &sl.segs, &sl.url, FOLLOW)?;
-      let Entry { kind: EntryKind::File { data, .. }, mode, mtime, .. } = st.entry_if(&sl.root, &s_key, s_ok).ok_or_else(|| err(FsErrorCode::NotFound, &sl.url))? else {
+      let Entry { kind: EntryKind::File { data, .. }, mode, mtime, atime, .. } = st.entry_if(&sl.root, &s_key, s_ok).ok_or_else(|| err(FsErrorCode::NotFound, &sl.url))? else {
         return Err(err(FsErrorCode::IsADirectory, &sl.url));
       };
-      let (data, mode, src_mtime, len) = (Arc::clone(data), *mode, *mtime, data.len() as u64);
+      let (data, mode, src_mtime, src_atime, len) = (Arc::clone(data), *mode, *mtime, *atime, data.len() as u64);
       ensure(len <= self.max_file_bytes, || size_limit_err(len, self.max_file_bytes, &dl.url))?;
       let now = now_millis();
       st.root_mut(&dl.root, now);
@@ -924,8 +944,8 @@ impl FsProvider for MemoryFs {
       let ver = st.next_version();
       let store = st.root_mut(&dl.root, now);
       store.touch_parent(&d_key, now);
-      let dst_mtime = if opts.preserve_timestamps { src_mtime } else { now };
-      store.insert(d_key.clone(), Entry::file_arc(data, dst_mtime, mode, ver));
+      let (dst_mtime, dst_atime) = if opts.preserve_timestamps { (src_mtime, src_atime) } else { (now, now) };
+      store.insert(d_key.clone(), Entry::file_arc(data, dst_mtime, dst_atime, now, mode, ver));
       Ok((len, pending_one(hw, dl.root, d_key, false, if created { WatchEventKind::Create } else { WatchEventKind::Modify })))
     })
   }
@@ -940,7 +960,7 @@ impl FsProvider for MemoryFs {
       ensure(!exists, || err(FsErrorCode::AlreadyExists, &loc.url))?;
       let store = st.root_mut(&loc.root, now);
       store.touch_parent(&key, now);
-      store.insert(key.clone(), Entry { kind: EntryKind::Symlink(target), mtime: now, mode: 0o777 });
+      store.insert(key.clone(), Entry { kind: EntryKind::Symlink(target), mtime: now, atime: now, birthtime: now, mode: 0o777 });
       Ok(((), pending_one(hw, loc.root, key, false, WatchEventKind::Create)))
     })
   }
@@ -956,7 +976,7 @@ impl FsProvider for MemoryFs {
     })
   }
   fn set_permissions(&self, url: Url, mode: u32, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
-    ready_fut(self.mutate_meta(url, |_, m| *m = mode & 0o7777))
+    ready_fut(self.mutate_meta(url, |_, _, m| *m = mode & 0o7777))
   }
   fn truncate(&self, url: Url, len: u64, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
     self.write_op(url, |loc, st, hw| {
@@ -975,7 +995,14 @@ impl FsProvider for MemoryFs {
     })
   }
   fn set_times(&self, url: Url, times: FileTimes, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
-    ready_fut(self.mutate_meta(url, |mt, _| times.modified_ms.into_iter().for_each(|m| *mt = m)))
+    ready_fut(self.mutate_meta(url, |mt, at, _| {
+      if let Some(m) = times.modified_ms {
+        *mt = m;
+      }
+      if let Some(a) = times.accessed_ms {
+        *at = a;
+      }
+    }))
   }
   fn rename(&self, src: Url, dest: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
     self.write_op(src, |sl, st, hw| {
@@ -1071,7 +1098,10 @@ impl FsProvider for MemoryFs {
       follow,
       false,
       false,
-      Some(|| Stats { entry_type: EntryType::Directory, size: 0, mtime_ms: now_millis(), mode: Some(0o755), version: None, dev: None, ino: None }),
+      Some(|| {
+        let now = now_millis();
+        Stats { entry_type: EntryType::Directory, size: 0, mtime_ms: now, atime_ms: Some(now), birthtime_ms: Some(now), mode: Some(0o755), version: None, dev: None, ino: None }
+      }),
       |_, _, entry, trail, u| {
         ensure(!(trail && !entry.is_dir()), || err(FsErrorCode::NotADirectory, u))?;
         Ok(entry.stats())

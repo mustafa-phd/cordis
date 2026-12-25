@@ -1788,3 +1788,84 @@ async fn local_watcher_reparents_and_prunes_descendant_dirs_on_rename_and_remove
 
   watcher.dispose();
 }
+
+#[tokio::test]
+async fn local_fs_stats_timestamps_set_times_and_copy_preservation() {
+  let dir = TestDir::new("local-timestamps");
+  let fs = local_fs();
+
+  let sub_url = dir.url("src/sub");
+  fs.mkdir_all(&sub_url).await.unwrap();
+  let file_url = dir.url("src/sub/data.txt");
+  fs.write_file(&file_url, "hello").await.unwrap();
+
+  let st0 = fs.stat(&file_url).await.unwrap();
+  assert!(st0.atime_ms.is_some());
+  let orig_birth = st0.birthtime_ms;
+
+  // Round-trip set_times for both accessed_ms and modified_ms (whole seconds for broad FS compatibility).
+  let target_atime = 1_700_000_111_000;
+  let target_mtime = 1_700_000_222_000;
+  fs.set_times(&file_url, FileTimes { accessed_ms: Some(target_atime), modified_ms: Some(target_mtime) }).await.unwrap();
+  let st1 = fs.stat(&file_url).await.unwrap();
+  assert_eq!(st1.atime_ms, Some(target_atime));
+  assert_eq!(st1.mtime_ms, target_mtime);
+  assert_eq!(st1.birthtime_ms, orig_birth);
+
+  // Pre-epoch negative timestamp round-trip without overflow.
+  let pre_epoch_atime = -86_400_000;
+  let pre_epoch_mtime = -172_800_000;
+  fs.set_times(&file_url, FileTimes { accessed_ms: Some(pre_epoch_atime), modified_ms: Some(pre_epoch_mtime) }).await.unwrap();
+  let st_neg = fs.stat(&file_url).await.unwrap();
+  assert_eq!(st_neg.atime_ms, Some(pre_epoch_atime));
+  assert_eq!(st_neg.mtime_ms, pre_epoch_mtime);
+  assert_eq!(st_neg.birthtime_ms, orig_birth);
+
+  // Restore positive timestamps for copy tests and set directory timestamps too.
+  fs.set_times(&file_url, FileTimes { accessed_ms: Some(target_atime), modified_ms: Some(target_mtime) }).await.unwrap();
+  let dir_atime = 1_700_000_333_000;
+  let dir_mtime = 1_700_000_444_000;
+  fs.set_times(&sub_url, FileTimes { accessed_ms: Some(dir_atime), modified_ms: Some(dir_mtime) }).await.unwrap();
+
+  // Same-provider LocalFs copy preserves both atime_ms and mtime_ms.
+  let same_copy = dir.url("same_copy.txt");
+  fs.copy_with(&file_url, &same_copy, CopyOptions { preserve_timestamps: true, ..Default::default() }).await.unwrap();
+  let st_same = fs.stat(&same_copy).await.unwrap();
+  assert_eq!(st_same.atime_ms, Some(target_atime));
+  assert_eq!(st_same.mtime_ms, target_mtime);
+
+  // Cross-provider LocalFs <-> MemoryFs copy preserves both atime_ms and mtime_ms for files and directories.
+  #[cfg(feature = "memory")]
+  {
+    let _mem = fs.mount("memory:", Arc::new(cordis_fs::MemoryFs::new())).unwrap();
+
+    // Re-apply source timestamps since same_copy read file_url (which updates kernel relatime atime).
+    fs.set_times(&file_url, FileTimes { accessed_ms: Some(target_atime), modified_ms: Some(target_mtime) }).await.unwrap();
+    fs.copy_with(&file_url, "memory:///from_local.txt", CopyOptions { preserve_timestamps: true, ..Default::default() }).await.unwrap();
+    let st_to_mem = fs.stat("memory:///from_local.txt").await.unwrap();
+    assert_eq!(st_to_mem.atime_ms, Some(target_atime));
+    assert_eq!(st_to_mem.mtime_ms, target_mtime);
+
+    // Re-apply directory timestamps in case reading src/sub updated its atime on the host FS.
+    fs.set_times(&sub_url, FileTimes { accessed_ms: Some(dir_atime), modified_ms: Some(dir_mtime) }).await.unwrap();
+    fs.set_times(&file_url, FileTimes { accessed_ms: Some(target_atime), modified_ms: Some(target_mtime) }).await.unwrap();
+
+    fs.copy_with(dir.url("src"), "memory:///tree_from_local", CopyOptions { recursive: true, preserve_timestamps: true, ..Default::default() }).await.unwrap();
+    let st_mem_dir = fs.stat("memory:///tree_from_local/sub").await.unwrap();
+    assert_eq!(st_mem_dir.atime_ms, Some(dir_atime));
+    assert_eq!(st_mem_dir.mtime_ms, dir_mtime);
+    let st_mem_file = fs.stat("memory:///tree_from_local/sub/data.txt").await.unwrap();
+    assert_eq!(st_mem_file.atime_ms, Some(target_atime));
+    assert_eq!(st_mem_file.mtime_ms, target_mtime);
+
+    // Copy back MemoryFs -> LocalFs (recursive directory).
+    let back_dir = dir.url("from_mem");
+    fs.copy_with("memory:///tree_from_local", &back_dir, CopyOptions { recursive: true, preserve_timestamps: true, ..Default::default() }).await.unwrap();
+    let st_back_dir = fs.stat(dir.url("from_mem/sub")).await.unwrap();
+    assert_eq!(st_back_dir.atime_ms, Some(dir_atime));
+    assert_eq!(st_back_dir.mtime_ms, dir_mtime);
+    let st_back_file = fs.stat(dir.url("from_mem/sub/data.txt")).await.unwrap();
+    assert_eq!(st_back_file.atime_ms, Some(target_atime));
+    assert_eq!(st_back_file.mtime_ms, target_mtime);
+  }
+}

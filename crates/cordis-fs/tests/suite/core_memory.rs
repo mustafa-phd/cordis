@@ -32,7 +32,22 @@ fn path_and_url_resolution() {
   {
     assert_eq!(resolve_path(input, b).unwrap().as_str(), exp);
   }
+  for (base_raw, rel, exp) in [
+    ("mem:///", "sub", "mem:///sub"),
+    ("mem:///", "sub/nested.txt", "mem:///sub/nested.txt"),
+    ("file:///", "sub", "file:///sub"),
+    ("mem://", "sub", "mem:///sub"),
+    ("mem://host", "sub", "mem://host/sub"),
+    ("mem://host/", "sub", "mem://host/sub"),
+    ("mem:///a/b", "sub", "mem:///a/b/sub"),
+    ("mem:///a/b/", "sub", "mem:///a/b/sub"),
+    ("mem:/", "sub", "mem:/sub"),
+  ] {
+    let b = Url::parse(base_raw).unwrap();
+    assert_eq!(resolve_path(rel, Some(&b)).unwrap().as_str(), exp, "base={base_raw} rel={rel}");
+  }
   assert_eq!(resolve_path(vec!["dir".to_string(), "file name.txt".to_string()], Some(&base)).unwrap().as_str(), "memory:///workspace/dir/file%20name.txt");
+  assert_eq!(resolve_path(vec!["sub".to_string()], Some(&Url::parse("mem:///").unwrap())).unwrap().as_str(), "mem:///sub");
   for bad in ["memory:///a?q=1", "memory:///a#frag", "memory:///a%2fb", "memory:///a%ZZb"] {
     assert!(assert_location(&Url::parse(bad).unwrap()).is_err(), "expected error for {bad}");
   }
@@ -1290,4 +1305,74 @@ async fn memory_fs_percent_encodes_literal_percent_in_urls() {
   assert_eq!(w2.url().as_str(), "memory:///dir%2525/");
   w2.dispose();
   watcher.dispose();
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn memory_fs_stats_timestamps_set_times_and_copy_preservation() {
+  let fs = Fs::new();
+  let _g1 = fs.mount("mem1:", Arc::new(MemoryFs::new())).unwrap();
+  let _g2 = fs.mount("mem2:", Arc::new(MemoryFs::new())).unwrap();
+
+  // Virtual root fallback exposes atime_ms and birthtime_ms.
+  let root_st = fs.stat("mem1:///").await.unwrap();
+  assert!(root_st.atime_ms.is_some());
+  assert!(root_st.birthtime_ms.is_some());
+
+  // Newly created file and directory expose atime_ms and birthtime_ms.
+  fs.mkdir_all("mem1:///dir/sub").await.unwrap();
+  fs.write_file("mem1:///dir/sub/f.txt", "payload").await.unwrap();
+  let st0 = fs.stat("mem1:///dir/sub/f.txt").await.unwrap();
+  assert_eq!(st0.atime_ms, Some(st0.mtime_ms));
+  assert_eq!(st0.birthtime_ms, Some(st0.mtime_ms));
+  let orig_birth = st0.birthtime_ms;
+
+  // set_times updates accessed_ms and modified_ms without altering birthtime_ms.
+  let target_atime = 1_700_000_111_000;
+  let target_mtime = 1_700_000_222_000;
+  fs.set_times("mem1:///dir/sub/f.txt", FileTimes { accessed_ms: Some(target_atime), modified_ms: Some(target_mtime) }).await.unwrap();
+  let st1 = fs.stat("mem1:///dir/sub/f.txt").await.unwrap();
+  assert_eq!(st1.atime_ms, Some(target_atime));
+  assert_eq!(st1.mtime_ms, target_mtime);
+  assert_eq!(st1.birthtime_ms, orig_birth);
+
+  // Partial update (accessed_ms only, including negative pre-epoch timestamp).
+  fs.set_times("mem1:///dir/sub/f.txt", FileTimes { accessed_ms: Some(-86_400_000), modified_ms: None }).await.unwrap();
+  let st_neg = fs.stat("mem1:///dir/sub/f.txt").await.unwrap();
+  assert_eq!(st_neg.atime_ms, Some(-86_400_000));
+  assert_eq!(st_neg.mtime_ms, target_mtime);
+  assert_eq!(st_neg.birthtime_ms, orig_birth);
+
+  // Restore positive timestamps for copy tests and also set timestamps on directory.
+  fs.set_times("mem1:///dir/sub/f.txt", FileTimes { accessed_ms: Some(target_atime), modified_ms: Some(target_mtime) }).await.unwrap();
+  let dir_atime = 1_700_000_333_000;
+  let dir_mtime = 1_700_000_444_000;
+  fs.set_times("mem1:///dir/sub", FileTimes { accessed_ms: Some(dir_atime), modified_ms: Some(dir_mtime) }).await.unwrap();
+
+  // Same-provider copy preserves both atime_ms and mtime_ms when preserve_timestamps is true.
+  fs.copy_with("mem1:///dir/sub/f.txt", "mem1:///same_preserved.txt", CopyOptions { preserve_timestamps: true, ..Default::default() }).await.unwrap();
+  let st_same = fs.stat("mem1:///same_preserved.txt").await.unwrap();
+  assert_eq!(st_same.atime_ms, Some(target_atime));
+  assert_eq!(st_same.mtime_ms, target_mtime);
+  assert!(st_same.birthtime_ms.is_some());
+
+  fs.copy_with("mem1:///dir/sub/f.txt", "mem1:///same_fresh.txt", CopyOptions { preserve_timestamps: false, ..Default::default() }).await.unwrap();
+  let st_fresh = fs.stat("mem1:///same_fresh.txt").await.unwrap();
+  assert_ne!(st_fresh.atime_ms, Some(target_atime));
+  assert_ne!(st_fresh.mtime_ms, target_mtime);
+
+  // Cross-provider single-file copy preserves both atime_ms and mtime_ms.
+  fs.copy_with("mem1:///dir/sub/f.txt", "mem2:///single.txt", CopyOptions { preserve_timestamps: true, ..Default::default() }).await.unwrap();
+  let st_xsingle = fs.stat("mem2:///single.txt").await.unwrap();
+  assert_eq!(st_xsingle.atime_ms, Some(target_atime));
+  assert_eq!(st_xsingle.mtime_ms, target_mtime);
+
+  // Cross-provider recursive directory copy preserves atime_ms and mtime_ms on both dir and file.
+  fs.copy_with("mem1:///dir", "mem2:///dir_copy", CopyOptions { recursive: true, preserve_timestamps: true, ..Default::default() }).await.unwrap();
+  let st_xdir = fs.stat("mem2:///dir_copy/sub").await.unwrap();
+  assert_eq!(st_xdir.atime_ms, Some(dir_atime));
+  assert_eq!(st_xdir.mtime_ms, dir_mtime);
+  let st_xfile = fs.stat("mem2:///dir_copy/sub/f.txt").await.unwrap();
+  assert_eq!(st_xfile.atime_ms, Some(target_atime));
+  assert_eq!(st_xfile.mtime_ms, target_mtime);
 }

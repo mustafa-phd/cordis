@@ -18,7 +18,7 @@ const MAX_COPY_DEPTH: usize = 64;
 
 enum CopyTask {
   Visit { src: Url, dst: Url, dst_canon: Option<Url>, depth: usize },
-  LeaveDir { canon: Option<Url>, dst_mtime: Option<(Url, i64)> },
+  LeaveDir { canon: Option<Url>, dst_times: Option<(Url, FileTimes)> },
 }
 
 impl Fs {
@@ -83,6 +83,12 @@ impl Fs {
     {
       return Ok(sr.stats.size);
     }
+    let src_times = if opts.preserve_timestamps && sops.stat && dops.set_times {
+      let st = self.stat(from).await?;
+      Some(FileTimes { accessed_ms: st.atime_ms, modified_ms: Some(st.mtime_ms) })
+    } else {
+      None
+    };
     let rd = self.open_read(from, None, None)?.await?;
     let use_exclusive = !opts.force && dm.provider.capabilities().exclusive;
     if !opts.force && !use_exclusive && dops.stat {
@@ -102,7 +108,6 @@ impl Fs {
       }
       item
     }));
-    let src_mtime = if opts.preserve_timestamps && sops.stat && dops.set_times { Some(self.stat(from).await?.mtime_ms) } else { None };
     let write_opts = WriteOptions { exclusive: use_exclusive, ..Default::default() };
     if let Err(err) = self.write_source(to, WriteSource::Stream(counted), write_opts).await {
       if !opts.force && err.code == FsErrorCode::AlreadyExists {
@@ -113,8 +118,8 @@ impl Fs {
       }
       return Err(err);
     }
-    if let Some(mtime_ms) = src_mtime {
-      self.set_times(to, FileTimes { accessed_ms: None, modified_ms: Some(mtime_ms) }).await?;
+    if let Some(times) = src_times {
+      self.set_times(to, times).await?;
     }
     Ok(total.load(Ordering::Relaxed))
   }
@@ -158,12 +163,12 @@ impl Fs {
     let (mut stack, mut ancestors, mut total) = (vec![CopyTask::Visit { src: from, dst: to, dst_canon, depth: 0 }], HashSet::new(), 0u64);
     while let Some(task) = stack.pop() {
       let (src, dst, dst_canon, depth) = match task {
-        CopyTask::LeaveDir { canon, dst_mtime } => {
+        CopyTask::LeaveDir { canon, dst_times } => {
           if let Some(c) = canon {
             ancestors.remove(&c);
           }
-          if let Some((dir_dst, mtime_ms)) = dst_mtime {
-            self.set_times(&dir_dst, FileTimes { accessed_ms: None, modified_ms: Some(mtime_ms) }).await?;
+          if let Some((dir_dst, times)) = dst_times {
+            self.set_times(&dir_dst, times).await?;
           }
           continue;
         }
@@ -201,7 +206,9 @@ impl Fs {
             self.mkdir(&dst).await?;
             *created_root |= depth == 0;
           }
-          let dst_mtime = (opts.preserve_timestamps && dm.provider.supported_ops().set_times).then(|| st.as_ref().map(|s| (dst.clone(), s.mtime_ms))).flatten();
+          let dst_times = (opts.preserve_timestamps && dm.provider.supported_ops().set_times)
+            .then(|| st.as_ref().map(|s| (dst.clone(), FileTimes { accessed_ms: s.atime_ms, modified_ms: Some(s.mtime_ms) })))
+            .flatten();
           let (mut sd, mut dd, mut dc) = (src, dst, dst_canon);
           ensure_trailing_slash(&mut sd);
           ensure_trailing_slash(&mut dd);
@@ -218,8 +225,8 @@ impl Fs {
               depth: depth + 1,
             });
           }
-          if canon.is_some() || dst_mtime.is_some() {
-            stack.push(CopyTask::LeaveDir { canon, dst_mtime });
+          if canon.is_some() || dst_times.is_some() {
+            stack.push(CopyTask::LeaveDir { canon, dst_times });
           }
           stack.extend(children.into_iter().rev());
         }

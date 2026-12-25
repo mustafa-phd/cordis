@@ -237,6 +237,12 @@ pub(super) fn to_version(m: &Metadata) -> String {
   let di = None;
   version_str(m.len(), m.modified().ok(), di)
 }
+fn system_time_to_ms(t: SystemTime) -> i64 {
+  match t.duration_since(UNIX_EPOCH) {
+    Ok(d) => i64::try_from(d.as_millis()).unwrap_or(i64::MAX),
+    Err(e) => i64::try_from(e.duration().as_millis()).map_or(i64::MIN, |v| -v),
+  }
+}
 pub(super) fn cap_to_stats(m: &CapMetadata) -> Stats {
   let ft = m.file_type();
   #[cfg(unix)]
@@ -244,15 +250,16 @@ pub(super) fn cap_to_stats(m: &CapMetadata) -> Stats {
   #[cfg(not(unix))]
   let (mode, di) = (if m.permissions().readonly() { 0o444 } else { 0o666 }, None);
   let modified = m.modified().ok().map(cap_std::time::SystemTime::into_std);
+  let atime_ms = m.accessed().ok().map(cap_std::time::SystemTime::into_std).map(system_time_to_ms);
+  let birthtime_ms = m.created().ok().map(cap_std::time::SystemTime::into_std).map(system_time_to_ms);
   let et = entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink());
-  let mtime_ms = modified.map_or(0, |t| match t.duration_since(UNIX_EPOCH) {
-    Ok(d) => d.as_millis() as i64,
-    Err(e) => -(e.duration().as_millis() as i64),
-  });
+  let mtime_ms = modified.map_or(0, system_time_to_ms);
   Stats {
     entry_type: et,
     size: if et == EntryType::File { m.len() } else { 0 },
     mtime_ms,
+    atime_ms,
+    birthtime_ms,
     mode: Some(mode),
     version: (et == EntryType::File).then(|| version_str(m.len(), modified, di)),
     dev: di.map(|(d, _)| d),
