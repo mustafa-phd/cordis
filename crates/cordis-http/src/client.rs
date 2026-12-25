@@ -347,10 +347,6 @@ impl Http {
             resp.cancel();
             rerr(format!("invalid Location '{}': {e}", sanitize_url(raw_loc)))
           })?;
-          if let Err(e) = check_redirect_scheme(&init.method, cur_url.as_str(), &next_url) {
-            resp.cancel();
-            return Err(e);
-          }
           let same_host = match (cur_url.host_str(), next_url.host_str()) {
             (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
             (None, None) => true,
@@ -376,6 +372,10 @@ impl Http {
             }
           }
           if !stop {
+            if let Err(e) = check_redirect_scheme(&init.method, cur_url.as_str(), &next_url) {
+              resp.cancel();
+              return Err(e);
+            }
             let downgrade = (resp.status == 303 && init.method != "HEAD") || (matches!(resp.status, 301 | 302) && init.method == "POST");
             let strip_body = downgrade || resp.status == 303;
             resp.cancel();
