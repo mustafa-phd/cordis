@@ -252,7 +252,7 @@ pub fn observe_server_errors(ctx: &cordis_core::Context) -> Arc<std::sync::Mutex
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub fn extract_csp_nonce(csp: &str) -> String {
-  let n = csp.strip_prefix("script-src 'nonce-").and_then(|s| s.strip_suffix('\'')).expect("valid CSP nonce header");
+  let n = csp.strip_prefix("script-src 'nonce-").and_then(|s| s.strip_suffix("' 'strict-dynamic'")).expect("valid CSP nonce header");
   assert_eq!(n.len(), 22, "expected 128-bit base64url nonce: {n}");
   n.to_owned()
 }
