@@ -1,5 +1,4 @@
 use super::trim_http_ows;
-use mime as _;
 use std::borrow::Cow;
 
 const MAX_ACCEPT_RANGES: usize = 64;
@@ -285,7 +284,7 @@ fn parse_encoding_q(r: &str) -> Option<u16> {
 pub(super) fn negotiate_compression_encoding(header: Option<&str>, offered: &[crate::protocol::CompressionEncoding]) -> Option<crate::protocol::CompressionEncoding> {
   use crate::protocol::CompressionEncoding;
   let raw = header.filter(|_| !offered.is_empty())?;
-  let (mut scores, mut wc) = ([None::<u16>; 3], 0u16);
+  let (mut scores, mut wc) = ([None::<u16>; 4], 0u16);
   for item in raw.split(',') {
     let (k, r) = item.split_once(';').unwrap_or((item, ""));
     let k = trim_http_ows(k);
@@ -298,10 +297,11 @@ pub(super) fn negotiate_compression_encoding(header: Option<&str>, offered: &[cr
         wc = wc.max(q);
         continue;
       }
-      2 if k.eq_ignore_ascii_case("br") => 0,
-      4 if k.eq_ignore_ascii_case("gzip") => 1,
-      6 if k.eq_ignore_ascii_case("x-gzip") => 1,
-      7 if k.eq_ignore_ascii_case("deflate") => 2,
+      4 if k.eq_ignore_ascii_case("zstd") => 0,
+      2 if k.eq_ignore_ascii_case("br") => 1,
+      4 if k.eq_ignore_ascii_case("gzip") => 2,
+      6 if k.eq_ignore_ascii_case("x-gzip") => 2,
+      7 if k.eq_ignore_ascii_case("deflate") => 3,
       _ => continue,
     };
     scores[idx] = Some(scores[idx].map_or(q, |m| m.max(q)));
@@ -309,9 +309,10 @@ pub(super) fn negotiate_compression_encoding(header: Option<&str>, offered: &[cr
   let mut best: Option<(CompressionEncoding, u16)> = None;
   for &enc in offered {
     let idx = match enc {
-      CompressionEncoding::Br => 0,
-      CompressionEncoding::Gzip => 1,
-      CompressionEncoding::Deflate => 2,
+      CompressionEncoding::Zstd => 0,
+      CompressionEncoding::Br => 1,
+      CompressionEncoding::Gzip => 2,
+      CompressionEncoding::Deflate => 3,
     };
     let q = scores[idx].unwrap_or(wc);
     if q > 0 && best.is_none_or(|(_, bq)| q > bq) {
@@ -350,8 +351,8 @@ fn score_encodings(header: &str, targets: &[&str], scores: &mut [Option<u16>]) -
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
-pub(crate) fn encoding_q_pair(header: &str, a: &str, b: &str) -> (u16, u16) {
-  let mut scores = [None; 2];
-  let wc = score_encodings(header, &[a, b], &mut scores);
-  (scores[0].unwrap_or(wc), scores[1].unwrap_or(wc))
+pub(crate) fn encoding_q_triple(header: &str, a: &str, b: &str, c: &str) -> (u16, u16, u16) {
+  let mut scores = [None; 3];
+  let wc = score_encodings(header, &[a, b, c], &mut scores);
+  (scores[0].unwrap_or(wc), scores[1].unwrap_or(wc), scores[2].unwrap_or(wc))
 }

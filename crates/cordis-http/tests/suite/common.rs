@@ -1007,6 +1007,9 @@ pub mod compression {
     brotli::CompressorWriter::new(&mut out, 4096, 4, 22).write_all(data).unwrap();
     out
   }
+  pub fn zstd_bytes(data: &[u8]) -> Vec<u8> {
+    cordis_http::codec::compress_bytes(cordis_http::CompressionEncoding::Zstd, data).unwrap()
+  }
 }
 
 #[cfg(feature = "tls")]

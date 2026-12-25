@@ -3028,3 +3028,79 @@ async fn sync_hmr_unregisters_removed_plugins_and_include_reload_watch_fires_aft
   hmr.dispose();
   rt.shutdown().await;
 }
+
+#[cfg(all(feature = "hmr", feature = "template", feature = "server"))]
+#[tokio::test]
+async fn template_routes_render_over_http_and_update_after_hmr_edit() {
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+  async fn http_get_raw(port: u16, path: &str) -> String {
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.expect("connect to server");
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    s.write_all(req.as_bytes()).await.expect("write HTTP request");
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).await.expect("read HTTP response");
+    String::from_utf8_lossy(&buf).into_owned()
+  }
+
+  let dir = TestProject::new("template-routes-http-hmr");
+  std::fs::create_dir_all(dir.path().join("pages")).unwrap();
+  let page = dir.path().join("pages/index.cordis");
+  std::fs::write(&page, "<h1>Hello v1</h1>").unwrap();
+  dir.write_file(
+    "cordis.yml",
+    r#"
+- id: srv
+  name: "@cordisjs/server"
+  config:
+    host: "127.0.0.1"
+    port: 0
+- id: tpl
+  name: "@cordisjs/template"
+  config:
+    dir: "pages"
+    render_options:
+      nonce_policy: "disabled"
+      emit_link_headers: false
+    routes:
+      "/": "index.cordis"
+"#,
+  );
+
+  let cfg = WorkerConfig {
+    path: dir.cfg_path().to_string_lossy().into_owned(),
+    base_url: Some(dir.path().to_string_lossy().into_owned()),
+    watch: false,
+    env: crate::common::no_env_opts(),
+    ..Default::default()
+  };
+  let rt = crate::common::try_boot_runtime_with_env(&cfg, None).await.expect("boot runtime with server + template routes");
+  let server = rt.ctx().get_service::<cordis_server::Server>().expect("Server service registered");
+  let port = server.port();
+
+  // Initial HTTP GET renders mounted template with HTTP 200.
+  let resp1 = http_get_raw(port, "/").await;
+  assert!(resp1.starts_with("HTTP/1.1 200"), "expected 200 before HMR edit, got: {resp1:?}");
+  assert!(resp1.contains("<h1>Hello v1</h1>"), "expected initial HTML, got: {resp1:?}");
+
+  // Attach WasmHmr watching the project root and edit pages/index.cordis on disk.
+  let hmr = WasmHmr::new(rt.ctx().clone(), rt.wasm_loader().clone(), HmrConfig { debounce: Duration::from_millis(50), max_wait: Duration::from_millis(150), ..Default::default() });
+  hmr.bind_template_registry(rt.template_services());
+  let fs = setup_local_fs();
+  let watcher = hmr.watch_dir(&fs, url::Url::from_directory_path(dir.path()).unwrap()).unwrap();
+  wait_watcher_ready(&watcher).await;
+  let mut rx = hmr.subscribe();
+
+  std::fs::write(&page, "<h1>Hello v2</h1>").unwrap();
+  let ev = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
+  assert!(matches!(ev, ReloadEvent::FullReload { .. }));
+
+  // Subsequent HTTP GET must render updated HTML with HTTP 200 (never 404).
+  let resp2 = http_get_raw(port, "/").await;
+  assert!(resp2.starts_with("HTTP/1.1 200"), "expected 200 after HMR edit, got: {resp2:?}");
+  assert!(resp2.contains("<h1>Hello v2</h1>"), "expected updated HTML after HMR edit, got: {resp2:?}");
+
+  watcher.dispose();
+  hmr.dispose();
+  rt.shutdown().await;
+}

@@ -42,7 +42,7 @@ pub use client::{Http, HttpFetchEvent, HttpFetchPayload, RequestBuilder};
 pub use error::{ConfigValidationError, HttpError, HttpErrorCode, HttpErrorMeta};
 pub use headers::{HeaderPatch, HeaderPatchOp, HttpHeaders, is_valid_http_field_value, is_valid_http_header_value, is_valid_http_token, sanitize_header_value, validate_http_headers};
 pub use proxy::{HostPatternSet, IpRange, ProxyConfig, ResolvedProxy, parse_bracketed_ipv6, split_host_port};
-pub use retry::{ResolvedRetryPolicy, RetryConfig, compute_backoff_delay, compute_backoff_delay_with_random, parse_retry_after, resolve_retry_policy};
+pub use retry::{ResolvedRetryPolicy, RetryConfig, compute_backoff_delay, compute_backoff_delay_with_random, parse_retry_after, parse_retry_after_at, resolve_retry_policy};
 pub use settings::{DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_DECOMPRESSION_RATIO, HttpConfig, RedirectAction, RedirectHook, RedirectHop, RedirectMode, RequestConfig, validate_http_config};
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]

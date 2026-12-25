@@ -30,8 +30,6 @@ macro_rules! rpc_dispatch {
 mod core_services;
 pub mod fs;
 pub mod kv;
-#[cfg(feature = "bridge-http")]
-mod late_http;
 #[cfg(any(feature = "bridge-server", feature = "bridge-http"))]
 mod net;
 #[cfg(feature = "bridge-ssr")]
@@ -41,8 +39,6 @@ mod table;
 pub mod timer;
 
 pub use core_services::{VariablesStore, env_rpc_service_with_keys, logger_rpc_service_with_sink, variables_rpc_service};
-#[cfg(feature = "bridge-http")]
-pub use late_http::LateBindingHttpBridge;
 #[cfg(feature = "bridge-http")]
 pub use net::http::{
   DEFAULT_MAX_DOWNLOAD_BYTES, DEFAULT_MAX_UPLOAD_BYTES, WasmHttpPolicy, http_client_rpc_service_with_limits, http_client_rpc_service_with_policy, http_client_rpc_service_with_upload_limit,

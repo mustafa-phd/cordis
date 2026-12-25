@@ -43,6 +43,8 @@ flate2 = "1.1"
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "async-await"] }
 getrandom = "0.4"
 httpdate = "1"
+httparse = "1.10.1"
+ipnet = "2.12.3"
 libc = "0.2"
 memchr = "2"
 notify = "8"
@@ -72,3 +74,4 @@ wasmtime-wasi = { version = "51.0.2", default-features = false, features = ["p2"
 wat = "1"
 wit-bindgen = { version = "0.61.1", default-features = false, features = ["macros", "realloc"] }
 zeroize = { version = "1.9", default-features = false, features = ["alloc", "serde"] }
+zstd = "0.14.5"

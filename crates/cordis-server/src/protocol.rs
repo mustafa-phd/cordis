@@ -78,7 +78,7 @@ pub struct CompressionConfig {
 impl Default for CompressionConfig {
   fn default() -> Self {
     use CompressionEncoding::*;
-    Self { enabled: true, threshold: 1024, encodings: vec![Br, Gzip, Deflate], mime_types: None }
+    Self { enabled: true, threshold: 1024, encodings: vec![Zstd, Br, Gzip, Deflate], mime_types: None }
   }
 }
 

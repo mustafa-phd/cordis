@@ -37,6 +37,7 @@ impl std::io::Write for NativeBytesWriter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CompressionEncoding {
+  Zstd,
   Br,
   Gzip,
   Deflate,
@@ -44,13 +45,16 @@ pub enum CompressionEncoding {
 impl CompressionEncoding {
   pub const fn as_str(self) -> &'static str {
     match self {
+      Self::Zstd => "zstd",
       Self::Br => "br",
       Self::Gzip => "gzip",
       Self::Deflate => "deflate",
     }
   }
   pub fn parse(t: &str) -> Option<Self> {
-    if t.eq_ignore_ascii_case("br") {
+    if t.eq_ignore_ascii_case("zstd") {
+      Some(Self::Zstd)
+    } else if t.eq_ignore_ascii_case("br") {
       Some(Self::Br)
     } else if t.eq_ignore_ascii_case("gzip") || t.eq_ignore_ascii_case("x-gzip") {
       Some(Self::Gzip)

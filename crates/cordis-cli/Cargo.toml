@@ -30,7 +30,7 @@ runtime = [
 ]
 builder = ["runtime", "dep:toml"]
 full-services = ["runtime", "server", "http", "timer", "ssr", "template", "hmr"]
-server = ["runtime", "dep:cordis-server", "cordis-package-wasm/bridge-server"]
+server = ["runtime", "dep:cordis-server", "cordis-package-wasm/bridge-server", "cordis-template?/server"]
 http = ["runtime", "dep:cordis-http", "cordis-package-wasm/bridge-http"]
 timer = ["runtime", "dep:cordis-timer", "cordis-package-wasm/bridge-timer"]
 ssr = ["runtime", "dep:cordis-ssr", "cordis-package-wasm/bridge-ssr"]
