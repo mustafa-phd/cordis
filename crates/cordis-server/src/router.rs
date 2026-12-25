@@ -1,59 +1,13 @@
 use crate::request::{MatchedParams, MatchedVals, NO_WILDCARD, ParamSchema, ParamVal, ParamVals, RoutePath};
 use crate::{http, protocol};
+use cordis_core::FastBuildHasher;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map::RandomState};
-use std::hash::{BuildHasher, Hasher};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
-#[derive(Clone, Copy)]
-struct SeededBuildHasher(u64);
-impl Default for SeededBuildHasher {
-  fn default() -> Self {
-    Self(RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15u64))
-  }
-}
-struct SeededHasher(u64);
-impl SeededHasher {
-  const K: u64 = 0x517c_c1b7_2722_0a95;
-  #[inline]
-  fn mix(&mut self, word: u64) {
-    self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
-  }
-}
-impl Hasher for SeededHasher {
-  #[inline]
-  fn write(&mut self, bytes: &[u8]) {
-    let (chunks, rem) = bytes.as_chunks::<8>();
-    for c in chunks {
-      self.mix(u64::from_ne_bytes(*c));
-    }
-    let mut tail = 0u64;
-    for (i, &b) in rem.iter().enumerate() {
-      tail |= (b as u64) << (i * 8);
-    }
-    self.mix(tail ^ ((bytes.len() as u64) << 56));
-  }
-  #[inline]
-  fn write_u64(&mut self, i: u64) {
-    self.mix(i);
-  }
-  #[inline]
-  fn finish(&self) -> u64 {
-    let mut h = self.0;
-    h ^= h >> 33;
-    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    h ^= h >> 33;
-    h
-  }
-}
-impl BuildHasher for SeededBuildHasher {
-  type Hasher = SeededHasher;
-  #[inline]
-  fn build_hasher(&self) -> SeededHasher {
-    SeededHasher(self.0)
-  }
-}
-type RouteMap<K, V> = HashMap<K, V, SeededBuildHasher>;
+type RouteMap<K, V> = HashMap<K, V, FastBuildHasher>;
+
+const MAX_OPTIONAL_PARAMS: usize = 4;
 
 const M_GET: u16 = 1 << 0;
 const M_HEAD: u16 = 1 << 1;
@@ -313,7 +267,7 @@ impl<E: Clone> StatChildren<E> {
         }
       }
       Self::Small(v) if !v.iter().any(|(ek, _)| ek.as_ref() == k) && v.len() >= SMALL_STAT_CAP => {
-        let mut map = RouteMap::with_capacity_and_hasher(v.len() + 2, SeededBuildHasher::default());
+        let mut map = RouteMap::with_capacity_and_hasher(v.len() + 2, FastBuildHasher::default());
         for (ek, node) in std::mem::take(v) {
           map.insert(ek, node);
         }
@@ -364,44 +318,180 @@ impl<E: Clone> StatChildren<E> {
   }
 }
 
+#[inline]
+fn is_param_char(b: u8) -> bool {
+  b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct InlineMatcher {
+  prefix: Box<str>,
+  seps: Box<[Box<str>]>,
+  suffix: Box<str>,
+}
+impl InlineMatcher {
+  #[inline]
+  fn match_seg<'a>(&self, seg: &'a str, cap: &mut ParamCap<'a>) -> bool {
+    let Some(mut rest) = seg.strip_prefix(self.prefix.as_ref()) else { return false };
+    let Some(r) = rest.strip_suffix(self.suffix.as_ref()) else { return false };
+    rest = r;
+    let saved = cap.len();
+    for sep in &self.seps {
+      let Some(pos) = rest.find(sep.as_ref()) else {
+        cap.truncate(saved);
+        return false;
+      };
+      if pos == 0 {
+        cap.truncate(saved);
+        return false;
+      }
+      cap.push(&rest[..pos]);
+      rest = &rest[pos + sep.len()..];
+    }
+    if rest.is_empty() {
+      cap.truncate(saved);
+      return false;
+    }
+    cap.push(rest);
+    true
+  }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum CompiledSeg {
+  Static(Box<str>),
+  Param,
+  Inline(InlineMatcher),
+  Wildcard,
+}
+
+#[derive(Clone)]
+enum ParsedSeg {
+  Static(Box<str>),
+  Param(Box<str>),
+  OptParam(Box<str>),
+  Inline(InlineMatcher, Box<[Box<str>]>),
+  Wildcard(Option<Box<str>>),
+}
+
+fn parse_segment(seg: &str) -> ParsedSeg {
+  if let Some(w) = seg.strip_prefix('*') {
+    return ParsedSeg::Wildcard((!w.is_empty()).then(|| Box::from(w)));
+  }
+  if !seg.as_bytes().contains(&b':') {
+    return ParsedSeg::Static(Box::from(seg));
+  }
+  if let Some(rest) = seg.strip_prefix(':') {
+    if let Some(name) = rest.strip_suffix('?')
+      && !name.is_empty()
+      && name.bytes().all(is_param_char)
+    {
+      return ParsedSeg::OptParam(Box::from(name));
+    }
+    if !rest.is_empty() && rest.bytes().all(is_param_char) {
+      return ParsedSeg::Param(Box::from(rest));
+    }
+  }
+  let bytes = seg.as_bytes();
+  let (mut i, mut lit_start) = (0usize, 0usize);
+  let (mut prefix, mut seps, mut names) = (None::<Box<str>>, Vec::<Box<str>>::new(), Vec::<Box<str>>::new());
+  while i < bytes.len() {
+    if bytes[i] == b':' {
+      let start = i + 1;
+      let mut end = start;
+      while end < bytes.len() && is_param_char(bytes[end]) {
+        end += 1;
+      }
+      if end > start {
+        let lit = &seg[lit_start..i];
+        if prefix.is_none() {
+          prefix = Some(Box::from(lit));
+        } else if lit.is_empty() {
+          return ParsedSeg::Static(Box::from(seg));
+        } else {
+          seps.push(Box::from(lit));
+        }
+        names.push(Box::from(&seg[start..end]));
+        i = end;
+        lit_start = end;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  if let Some(prefix) = prefix {
+    ParsedSeg::Inline(InlineMatcher { prefix, seps: seps.into_boxed_slice(), suffix: Box::from(&seg[lit_start..]) }, names.into_boxed_slice())
+  } else {
+    ParsedSeg::Static(Box::from(seg))
+  }
+}
+
+type InlineEdges<E> = Vec<(InlineMatcher, DynamicRadixNode<E>)>;
+
 #[derive(Clone)]
 struct DynamicRadixNode<E> {
   bits: MaskCounts,
   stat: StatChildren<E>,
+  inline: Option<Box<InlineEdges<E>>>,
   param: Option<Box<DynamicRadixNode<E>>>,
   wc: Vec<CompiledRoute<E>>,
   ids: Vec<CompiledRoute<E>>,
 }
 impl<E> Default for DynamicRadixNode<E> {
   fn default() -> Self {
-    Self { bits: MaskCounts::default(), stat: StatChildren::Empty, param: None, wc: Vec::new(), ids: Vec::new() }
+    Self { bits: MaskCounts::default(), stat: StatChildren::Empty, inline: None, param: None, wc: Vec::new(), ids: Vec::new() }
   }
 }
 impl<E: Clone> DynamicRadixNode<E> {
   fn is_empty(&self) -> bool {
-    self.ids.is_empty() && self.wc.is_empty() && self.param.is_none() && self.stat.is_empty()
+    self.ids.is_empty() && self.wc.is_empty() && self.param.is_none() && self.inline.is_none() && self.stat.is_empty()
   }
-  fn insert(&mut self, segs: &[&str], route: CompiledRoute<E>) {
+  fn insert(&mut self, segs: &[CompiledSeg], route: CompiledRoute<E>) {
     self.bits.update(route.method_mask, true);
     match segs.split_first() {
       None => insert_sorted(&mut self.ids, route),
-      Some((&h, _)) if h.starts_with('*') => insert_sorted(&mut self.wc, route),
-      Some((&h, rest)) if h.starts_with(':') => self.param.get_or_insert_with(Box::default).insert(rest, route),
-      Some((&h, rest)) => self.stat.get_or_insert(h).insert(rest, route),
+      Some((CompiledSeg::Wildcard, _)) => insert_sorted(&mut self.wc, route),
+      Some((CompiledSeg::Param, rest)) => self.param.get_or_insert_with(Box::default).insert(rest, route),
+      Some((CompiledSeg::Inline(matcher), rest)) => {
+        let edges = self.inline.get_or_insert_with(|| Box::new(Vec::new()));
+        if let Some((_, child)) = edges.iter_mut().find(|(m, _)| m == matcher) {
+          child.insert(rest, route);
+        } else {
+          let mut child = DynamicRadixNode::default();
+          child.insert(rest, route);
+          edges.push((matcher.clone(), child));
+        }
+      }
+      Some((CompiledSeg::Static(h), rest)) => self.stat.get_or_insert(h).insert(rest, route),
     }
   }
-  fn remove(&mut self, segs: &[&str], id: u64) -> Option<u16> {
+  fn remove(&mut self, segs: &[CompiledSeg], id: u64) -> Option<u16> {
     let removed = match segs.split_first() {
       None => remove_sorted(&mut self.ids, id).map(|r| r.method_mask),
-      Some((&h, _)) if h.starts_with('*') => remove_sorted(&mut self.wc, id).map(|r| r.method_mask),
-      Some((&h, rest)) if h.starts_with(':') => {
+      Some((CompiledSeg::Wildcard, _)) => remove_sorted(&mut self.wc, id).map(|r| r.method_mask),
+      Some((CompiledSeg::Param, rest)) => {
         let r = self.param.as_mut().and_then(|p| p.remove(rest, id));
         if r.is_some() && self.param.as_ref().is_some_and(|p| p.is_empty()) {
           self.param = None;
         }
         r
       }
-      Some((&h, rest)) => {
+      Some((CompiledSeg::Inline(matcher), rest)) => {
+        let mut r = None;
+        if let Some(edges) = self.inline.as_mut()
+          && let Some(pos) = edges.iter().position(|(m, _)| m == matcher)
+        {
+          r = edges[pos].1.remove(rest, id);
+          if r.is_some() && edges[pos].1.is_empty() {
+            edges.swap_remove(pos);
+          }
+          if edges.is_empty() {
+            self.inline = None;
+          }
+        }
+        r
+      }
+      Some((CompiledSeg::Static(h), rest)) => {
         let r = self.stat.get_mut(h).and_then(|c| c.remove(rest, id));
         if r.is_some() && self.stat.get(h).is_some_and(|c| c.is_empty()) {
           self.stat.remove(h);
@@ -432,15 +522,16 @@ impl<E: Clone> DynamicRadixNode<E> {
         break;
       };
       let has_stat = !node.stat.is_empty();
+      let has_inline = node.inline.is_some();
       let has_param = node.param.is_some();
       let has_wc = !node.wc.is_empty();
-      if has_stat && !has_param && !has_wc {
+      if has_stat && !has_inline && !has_param && !has_wc {
         let Some(c) = node.stat.get(h) else { break };
         node = c;
         path = rest;
         continue;
       }
-      if has_param && !has_stat && !has_wc {
+      if has_param && !has_stat && !has_inline && !has_wc {
         if let Some(ref c) = node.param {
           cap.push(h);
           node = c;
@@ -449,7 +540,7 @@ impl<E: Clone> DynamicRadixNode<E> {
         }
         break;
       }
-      if has_wc && !has_stat && !has_param {
+      if has_wc && !has_stat && !has_inline && !has_param {
         let slice = cap.as_slice();
         for r in &node.wc {
           on_route(r, slice, Some(path));
@@ -458,6 +549,18 @@ impl<E: Clone> DynamicRadixNode<E> {
       }
       if has_stat && let Some(c) = node.stat.get(h) {
         c.visit(rest, mask, cap, on_route);
+      }
+      if let Some(ref edges) = node.inline {
+        for (matcher, c) in edges.iter() {
+          if (c.bits.mask & mask) == 0 {
+            continue;
+          }
+          let before = cap.len();
+          if matcher.match_seg(h, cap) {
+            c.visit(rest, mask, cap, on_route);
+            cap.truncate(before);
+          }
+        }
       }
       if let Some(ref c) = node.param {
         cap.push(h);
@@ -544,7 +647,7 @@ impl<'a> ParamCap<'a> {
 #[derive(Clone)]
 enum RouteLocation {
   Exact(String),
-  Dynamic(String),
+  Dynamic(Vec<CompiledSeg>),
 }
 pub(crate) enum RouteLookup<'a, E> {
   Single(&'a E, Option<MatchedParams>),
@@ -559,75 +662,154 @@ pub(crate) struct RouteTable<E> {
   exact_len_mask: u64,
   dynamic_root: DynamicRadixNode<E>,
   dynamic_count: usize,
-  index: RouteMap<u64, RouteLocation>,
+  index: RouteMap<u64, Vec<RouteLocation>>,
   descriptors: BTreeMap<u64, Arc<protocol::RouteDescriptor>>,
 }
 impl<E> Default for RouteTable<E> {
   fn default() -> Self {
     Self {
-      exact: RouteMap::with_hasher(SeededBuildHasher::default()),
+      exact: RouteMap::with_hasher(FastBuildHasher::default()),
       exact_len_mask: 0,
       dynamic_root: DynamicRadixNode::default(),
       dynamic_count: 0,
-      index: RouteMap::with_hasher(SeededBuildHasher::default()),
+      index: RouteMap::with_hasher(FastBuildHasher::default()),
       descriptors: BTreeMap::new(),
     }
   }
 }
 impl<E: Clone> RouteTable<E> {
-  pub(crate) fn insert(&mut self, id: u64, method: String, pattern: &str, desc: Arc<protocol::RouteDescriptor>, entry: E) {
-    let norm = RoutePath::new(pattern).0;
-    let segs = path_segs(&norm);
-    let method_mask = method_bit(&method);
-    let (mut params, mut wildcard, mut has_wc, mut is_dynamic) = (Vec::<Box<str>>::new(), None::<Box<str>>, false, false);
-    for &s in &segs {
-      if let Some(w) = s.strip_prefix('*') {
-        is_dynamic = true;
-        has_wc = true;
-        wildcard = (!w.is_empty()).then(|| Box::from(w));
-        break;
-      }
-      if let Some(p) = s.strip_prefix(':') {
-        is_dynamic = true;
-        params.push(Box::from(p));
+  fn insert_variant(&mut self, id: u64, method_mask: u16, method: String, variant: &[ParsedSeg], entry: E) -> RouteLocation {
+    let (mut compiled_segs, mut params, mut wildcard, mut has_wc, mut is_dynamic) = (Vec::with_capacity(variant.len()), Vec::<Box<str>>::new(), None::<Box<str>>, false, false);
+    for seg in variant {
+      match seg {
+        ParsedSeg::Static(s) => compiled_segs.push(CompiledSeg::Static(s.clone())),
+        ParsedSeg::Param(p) | ParsedSeg::OptParam(p) => {
+          is_dynamic = true;
+          params.push(p.clone());
+          compiled_segs.push(CompiledSeg::Param);
+        }
+        ParsedSeg::Inline(matcher, names) => {
+          is_dynamic = true;
+          params.extend(names.iter().cloned());
+          compiled_segs.push(CompiledSeg::Inline(matcher.clone()));
+        }
+        ParsedSeg::Wildcard(w) => {
+          is_dynamic = true;
+          has_wc = true;
+          wildcard = w.clone();
+          compiled_segs.push(CompiledSeg::Wildcard);
+          break;
+        }
       }
     }
     let schema = (is_dynamic && (!params.is_empty() || has_wc)).then(|| Arc::new(ParamSchema { names: params.into_boxed_slice(), wildcard_name: wildcard }));
     let compiled = CompiledRoute { id, method_mask, method, schema, entry };
     if is_dynamic {
-      self.dynamic_root.insert(&segs, compiled);
+      self.dynamic_root.insert(&compiled_segs, compiled);
       self.dynamic_count += 1;
-      self.index.insert(id, RouteLocation::Dynamic(norm));
+      RouteLocation::Dynamic(compiled_segs)
     } else {
-      let key = segs.join("/");
+      let key = compiled_segs
+        .iter()
+        .filter_map(|s| match s {
+          CompiledSeg::Static(st) => Some(st.as_ref()),
+          _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
       self.exact_len_mask |= 1u64 << key.len().min(63);
       let slot = self.exact.entry(key.clone()).or_insert_with(|| ExactPathEntry { bits: MaskCounts::default(), routes: Vec::new() });
       slot.bits.update(method_mask, true);
       insert_sorted(&mut slot.routes, compiled);
-      self.index.insert(id, RouteLocation::Exact(key));
+      RouteLocation::Exact(key)
     }
+  }
+  pub(crate) fn insert(&mut self, id: u64, method: String, pattern: &str, desc: Arc<protocol::RouteDescriptor>, entry: E) {
+    let norm = RoutePath::new(pattern).0;
+    let raw_segs = path_segs(&norm);
+    let method_mask = method_bit(&method);
+    let mut parsed = Vec::with_capacity(raw_segs.len());
+    let mut opt_indices = Vec::new();
+    for &s in &raw_segs {
+      let seg = parse_segment(s);
+      let is_wc = matches!(seg, ParsedSeg::Wildcard(_));
+      match seg {
+        ParsedSeg::OptParam(name) if opt_indices.len() < MAX_OPTIONAL_PARAMS => {
+          opt_indices.push(parsed.len());
+          parsed.push(ParsedSeg::OptParam(name));
+        }
+        ParsedSeg::OptParam(name) => parsed.push(ParsedSeg::Param(name)),
+        other => parsed.push(other),
+      }
+      if is_wc {
+        break;
+      }
+    }
+    let locs = if opt_indices.is_empty() {
+      vec![self.insert_variant(id, method_mask, method, &parsed, entry)]
+    } else {
+      let mut seen_shapes: Vec<Vec<CompiledSeg>> = Vec::new();
+      let mut locs = Vec::new();
+      let total = 1usize << opt_indices.len();
+      // Include-first order so consecutive optional segments bind left-to-right.
+      for bits in (0..total).rev() {
+        let mut variant = Vec::with_capacity(parsed.len());
+        let mut shape = Vec::with_capacity(parsed.len());
+        let mut opt_pos = 0usize;
+        for (idx, seg) in parsed.iter().enumerate() {
+          if opt_pos < opt_indices.len() && opt_indices[opt_pos] == idx {
+            let bit = opt_indices.len() - 1 - opt_pos;
+            opt_pos += 1;
+            if ((bits >> bit) & 1) == 0 {
+              continue;
+            }
+          }
+          let cs = match seg {
+            ParsedSeg::Static(s) => CompiledSeg::Static(s.clone()),
+            ParsedSeg::Param(_) | ParsedSeg::OptParam(_) => CompiledSeg::Param,
+            ParsedSeg::Inline(m, _) => CompiledSeg::Inline(m.clone()),
+            ParsedSeg::Wildcard(_) => CompiledSeg::Wildcard,
+          };
+          shape.push(cs);
+          variant.push(seg.clone());
+        }
+        if seen_shapes.contains(&shape) {
+          continue;
+        }
+        seen_shapes.push(shape);
+        locs.push(self.insert_variant(id, method_mask, method.clone(), &variant, entry.clone()));
+      }
+      locs
+    };
+    self.index.insert(id, locs);
     self.descriptors.insert(id, desc);
   }
   pub(crate) fn remove(&mut self, id: u64) -> bool {
-    let Some(loc) = self.index.remove(&id) else { return false };
+    let Some(locs) = self.index.remove(&id) else { return false };
     self.descriptors.remove(&id);
-    match loc {
-      RouteLocation::Exact(key) => {
-        if let Some(slot) = self.exact.get_mut(&key) {
-          if let Some(removed) = remove_sorted(&mut slot.routes, id) {
-            slot.bits.update(removed.method_mask, false);
+    let mut exact_emptied = false;
+    for loc in locs {
+      match loc {
+        RouteLocation::Exact(key) => {
+          if let Some(slot) = self.exact.get_mut(&key) {
+            if let Some(removed) = remove_sorted(&mut slot.routes, id) {
+              slot.bits.update(removed.method_mask, false);
+            }
+            if slot.routes.is_empty() {
+              self.exact.remove(&key);
+              exact_emptied = true;
+            }
           }
-          if slot.routes.is_empty() {
-            self.exact.remove(&key);
-            self.exact_len_mask = self.exact.keys().fold(0u64, |m, k| m | (1u64 << k.len().min(63)));
+        }
+        RouteLocation::Dynamic(segs) => {
+          if self.dynamic_root.remove(&segs, id).is_some() {
+            self.dynamic_count = self.dynamic_count.saturating_sub(1);
           }
         }
       }
-      RouteLocation::Dynamic(norm) => {
-        if self.dynamic_root.remove(&path_segs(&norm), id).is_some() {
-          self.dynamic_count = self.dynamic_count.saturating_sub(1);
-        }
-      }
+    }
+    if exact_emptied {
+      self.exact_len_mask = self.exact.keys().fold(0u64, |m, k| m | (1u64 << k.len().min(63)));
     }
     true
   }
@@ -677,7 +859,11 @@ impl<E: Clone> RouteTable<E> {
         if !multi.is_empty() {
           multi.push((id, e, p.map(Arc::new)));
         } else if let Some((pid, pe, pp)) = first.take() {
-          multi.extend([(pid, pe, pp.map(Arc::new)), (id, e, p.map(Arc::new))]);
+          if pid == id {
+            first = Some((pid, pe, pp));
+          } else {
+            multi.extend([(pid, pe, pp.map(Arc::new)), (id, e, p.map(Arc::new))]);
+          }
         } else {
           first = Some((id, e, p));
         }
@@ -687,6 +873,7 @@ impl<E: Clone> RouteTable<E> {
       if !multi.is_sorted_by_key(|x| x.0) {
         multi.sort_by_key(|x| x.0);
       }
+      multi.dedup_by_key(|x| x.0);
       return RouteLookup::Matched(multi);
     }
     if let Some((_, e, p)) = first {
@@ -711,6 +898,10 @@ impl<E: Clone> RouteTable<E> {
         |r| r.method_mask != M_ALL && !method_matches(r.method_mask, &r.method, req_mask, method),
         |id, e, p| list.push((id, e, p.map(Arc::new))),
       );
+      if list.len() > 1 {
+        list.sort_by_key(|x| x.0);
+        list.dedup_by_key(|x| x.0);
+      }
       if list.is_empty() { RouteLookup::NotFound } else { RouteLookup::OtherMethods(list) }
     }
   }

@@ -280,18 +280,25 @@ fn parse_encoding_q(r: &str) -> Option<u16> {
   }
 }
 
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "compression", feature = "static-files")))]
+#[inline]
+fn parse_accept_encoding_items(header: &str) -> impl Iterator<Item = (&str, u16)> {
+  header.split(',').filter_map(|item| {
+    let (k, r) = item.split_once(';').unwrap_or((item, ""));
+    let k = trim_http_ows(k);
+    if k.is_empty() {
+      return None;
+    }
+    Some((k, parse_encoding_q(r)?))
+  })
+}
+
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 pub(super) fn negotiate_compression_encoding(header: Option<&str>, offered: &[crate::protocol::CompressionEncoding]) -> Option<crate::protocol::CompressionEncoding> {
   use crate::protocol::CompressionEncoding;
   let raw = header.filter(|_| !offered.is_empty())?;
   let (mut scores, mut wc) = ([None::<u16>; 4], 0u16);
-  for item in raw.split(',') {
-    let (k, r) = item.split_once(';').unwrap_or((item, ""));
-    let k = trim_http_ows(k);
-    if k.is_empty() {
-      continue;
-    }
-    let Some(q) = parse_encoding_q(r) else { continue };
+  for (k, q) in parse_accept_encoding_items(raw) {
     let idx = match k.len() {
       1 if k == "*" => {
         wc = wc.max(q);
@@ -329,13 +336,7 @@ fn score_encodings(header: &str, targets: &[&str], scores: &mut [Option<u16>]) -
     if e.len() == 6 && e.eq_ignore_ascii_case("x-gzip") { "gzip" } else { e }
   }
   let mut wc = 0u16;
-  for item in header.split(',') {
-    let (k, r) = item.split_once(';').unwrap_or((item, ""));
-    let k = trim_http_ows(k);
-    if k.is_empty() {
-      continue;
-    }
-    let Some(q) = parse_encoding_q(r) else { continue };
+  for (k, q) in parse_accept_encoding_items(header) {
     let k = norm(k);
     if k == "*" {
       wc = wc.max(q);

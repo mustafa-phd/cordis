@@ -1,4 +1,4 @@
-use super::{ActiveGuard, DispatchSnapshot, Res, RouteEntry, RouteNext, RouteOut, ServerState, run_on_send_hooks, run_pre_handlers};
+use super::{ActiveGuard, DispatchSnapshot, Res, RouteEntry, RouteNext, RouteOut, ServerState, run_mw_chain, run_on_send_hooks, run_pre_handlers};
 use crate::events::*;
 #[cfg(feature = "compression")]
 use crate::http::compression::{apply_compression_headers, compress_bytes_inner_native, compress_stream_inner_native, select_compression};
@@ -244,7 +244,7 @@ impl RequestDeadline {
   }
 }
 
-async fn with_lazy_sleep<T>(fut: impl Future<Output = Res<T>>, make_sleep: impl Fn() -> tokio::time::Sleep) -> Res<T> {
+async fn with_lazy_sleep<T>(fut: impl Future<Output = Res<T>>, mut make_sleep: impl FnMut() -> tokio::time::Sleep) -> Res<T> {
   futures_util::pin_mut!(fut);
   let mut sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
   std::future::poll_fn(|cx| {
@@ -263,20 +263,9 @@ async fn with_lazy_deadline<T>(timeout_ms: u64, base: &mut Option<tokio::time::I
   if timeout_ms == 0 {
     return fut.await;
   }
-  futures_util::pin_mut!(fut);
-  let mut sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
-  std::future::poll_fn(|cx| {
-    if let std::task::Poll::Ready(res) = fut.as_mut().poll(cx) {
-      return std::task::Poll::Ready(res);
-    }
-    let sl = sleep.get_or_insert_with(|| {
-      let dl = *base.get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_millis(timeout_ms));
-      Box::pin(tokio::time::sleep_until(dl))
-    });
-    if sl.as_mut().poll(cx).is_ready() {
-      return std::task::Poll::Ready(Err(req_timeout_err()));
-    }
-    std::task::Poll::Pending
+  with_lazy_sleep(fut, || {
+    let dl = *base.get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_millis(timeout_ms));
+    tokio::time::sleep_until(dl)
   })
   .await
 }
@@ -479,23 +468,12 @@ async fn dispatch_http_request(state: &Arc<ServerState>, snap: &Arc<DispatchSnap
   Ok(())
 }
 
-struct GlobalMwChain {
-  state: Arc<ServerState>,
-  snap: Arc<DispatchSnapshot>,
-  req: Request,
-  res: Response,
-  dl: RequestDeadline,
-}
-fn run_global_mw_step(ctx: Arc<GlobalMwChain>, idx: usize) -> RouteOut {
-  if let Some(mw) = ctx.snap.global_hooks.middlewares.get(idx) {
-    let next_ctx = Arc::clone(&ctx);
-    mw(ctx.req.clone(), ctx.res.clone(), Arc::new(move || run_global_mw_step(Arc::clone(&next_ctx), idx + 1)))
-  } else {
-    Box::pin(async move { dispatch_route_and_fallbacks(&ctx.state, &ctx.snap, &ctx.req, &ctx.res, &ctx.dl).await })
-  }
-}
 fn run_global_mw_chain(state: Arc<ServerState>, snap: Arc<DispatchSnapshot>, req: Request, res: Response, dl: RequestDeadline) -> RouteOut {
-  run_global_mw_step(Arc::new(GlobalMwChain { state, snap, req, res, dl }), 0)
+  let mws = Arc::clone(&snap.global_hooks.middlewares);
+  run_mw_chain(mws, req, res, move |req, res| {
+    let (state, snap, dl) = (Arc::clone(&state), Arc::clone(&snap), dl.clone());
+    Box::pin(async move { dispatch_route_and_fallbacks(&state, &snap, &req, &res, &dl).await })
+  })
 }
 
 fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
