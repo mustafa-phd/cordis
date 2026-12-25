@@ -17,7 +17,7 @@ use serde::{Serialize, de::DeserializeOwned};
 pub mod wit {
   wit_bindgen::generate!({
     path: "../cordis-package-wasm/wit/wasi-cloud",
-    world: "wasi-cloud",
+    world: "wasi-cloud-sdk",
     generate_all,
   });
 }
@@ -138,6 +138,11 @@ pub mod kv {
       super::imp::kv_increment(self, key, delta)
     }
 
+    /// Starts a compare-and-swap operation on `key` (`wasi:keyvalue/atomics.cas.new`).
+    pub fn cas(&self, key: impl Into<String>) -> Result<Cas, KvError> {
+      Cas::new(self, key)
+    }
+
     /// Fetches multiple keys in a single batch (`wasi:keyvalue/batch.get-many`).
     pub fn get_many(&self, keys: &[impl AsRef<str>]) -> Result<Vec<KeyValueEntry>, KvError> {
       super::imp::kv_get_many(self, keys)
@@ -162,6 +167,101 @@ pub mod kv {
 
     pub(super) fn bucket(&self) -> &super::wit::wasi::keyvalue0_2_0_draft2::store::Bucket {
       &self.bucket
+    }
+  }
+
+  /// Errors returned by WASI key-value compare-and-swap (`wasi:keyvalue/atomics.swap`).
+  #[derive(Debug)]
+  pub enum CasError {
+    StoreError(KvError),
+    CasFailed(Cas),
+  }
+
+  impl fmt::Display for CasError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      match self {
+        Self::StoreError(err) => fmt::Display::fmt(err, f),
+        Self::CasFailed(cas) => write!(f, "key-value compare-and-swap conflict for key \"{}\"", cas.key()),
+      }
+    }
+  }
+
+  impl core::error::Error for CasError {}
+
+  impl From<KvError> for CasError {
+    fn from(err: KvError) -> Self {
+      Self::StoreError(err)
+    }
+  }
+
+  /// Compare-and-swap handle for a key in a WASI key-value store (`wasi:keyvalue/atomics.cas`).
+  pub struct Cas {
+    key: String,
+    #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+    handle: super::wit::wasi::keyvalue0_2_0_draft2::atomics::Cas,
+  }
+
+  impl fmt::Debug for Cas {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.debug_struct("Cas").field("key", &self.key).finish()
+    }
+  }
+
+  impl Cas {
+    /// Creates a new compare-and-swap handle for `key` in `store` (`wasi:keyvalue/atomics.cas.new`).
+    pub fn new(store: &Store, key: impl Into<String>) -> Result<Self, KvError> {
+      super::imp::kv_cas_new(store, key.into())
+    }
+
+    /// Returns the key associated with this compare-and-swap handle.
+    pub fn key(&self) -> &str {
+      &self.key
+    }
+
+    /// Reads the value captured when this CAS handle was created (`wasi:keyvalue/atomics.cas.current`).
+    pub fn current(&self) -> Result<Option<Vec<u8>>, KvError> {
+      super::imp::kv_cas_current(self)
+    }
+
+    /// Reads the captured value as UTF-8 text.
+    pub fn current_str(&self) -> Result<Option<String>, KvError> {
+      self.current()?.map(|bytes| String::from_utf8(bytes).map_err(|e| KvError::Utf8(e.to_string()))).transpose()
+    }
+
+    /// Reads the captured value as a `postcard`-encoded type.
+    pub fn current_postcard<T: DeserializeOwned>(&self) -> Result<Option<T>, KvError> {
+      self.current()?.map(|bytes| decode(&bytes).map_err(KvError::Codec)).transpose()
+    }
+
+    /// Atomically swaps the key to `value` if unchanged since this handle was created (`wasi:keyvalue/atomics.swap`).
+    pub fn swap(self, value: &[u8]) -> Result<(), CasError> {
+      super::imp::kv_cas_swap(self, value)
+    }
+
+    /// Atomically swaps the key to a UTF-8 string value.
+    pub fn swap_str(self, value: &str) -> Result<(), CasError> {
+      self.swap(value.as_bytes())
+    }
+
+    /// Atomically swaps the key to a `postcard`-encoded value.
+    pub fn swap_postcard<T: Serialize + ?Sized>(self, value: &T) -> Result<(), CasError> {
+      let bytes = encode(value).map_err(KvError::Codec)?;
+      self.swap(&bytes)
+    }
+  }
+
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+  impl Cas {
+    pub(super) fn from_wit(key: String, handle: super::wit::wasi::keyvalue0_2_0_draft2::atomics::Cas) -> Self {
+      Self { key, handle }
+    }
+
+    pub(super) fn handle(&self) -> &super::wit::wasi::keyvalue0_2_0_draft2::atomics::Cas {
+      &self.handle
+    }
+
+    pub(super) fn into_parts(self) -> (String, super::wit::wasi::keyvalue0_2_0_draft2::atomics::Cas) {
+      (self.key, self.handle)
     }
   }
 }
@@ -278,7 +378,7 @@ pub mod logging {
 #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
 mod imp {
   use super::config::ConfigError;
-  use super::kv::{KeyResponse, KeyValueEntry, KvError, Store};
+  use super::kv::{Cas, CasError, KeyResponse, KeyValueEntry, KvError, Store};
   use super::logging::Level;
   use super::wit::wasi::config0_2_0_rc_1::store as wit_cfg;
   use super::wit::wasi::keyvalue0_2_0_draft2::{atomics as wit_atomics, batch as wit_batch, store as wit_kv};
@@ -331,6 +431,23 @@ mod imp {
     wit_atomics::increment(store.bucket(), key, delta).map_err(map_kv_err)
   }
 
+  pub(super) fn kv_cas_new(store: &Store, key: String) -> Result<Cas, KvError> {
+    let handle = wit_atomics::Cas::new(store.bucket(), &key).map_err(map_kv_err)?;
+    Ok(Cas::from_wit(key, handle))
+  }
+
+  pub(super) fn kv_cas_current(cas: &Cas) -> Result<Option<Vec<u8>>, KvError> {
+    cas.handle().current().map_err(map_kv_err)
+  }
+
+  pub(super) fn kv_cas_swap(cas: Cas, value: &[u8]) -> Result<(), CasError> {
+    let (key, handle) = cas.into_parts();
+    wit_atomics::swap(handle, value).map_err(|err| match err {
+      wit_atomics::CasError::StoreError(e) => CasError::StoreError(map_kv_err(e)),
+      wit_atomics::CasError::CasFailed(next) => CasError::CasFailed(Cas::from_wit(key, next)),
+    })
+  }
+
   pub(super) fn kv_get_many(store: &Store, keys: &[impl AsRef<str>]) -> Result<Vec<KeyValueEntry>, KvError> {
     let owned: Vec<String> = keys.iter().map(|k| String::from(k.as_ref())).collect();
     wit_batch::get_many(store.bucket(), &owned).map_err(map_kv_err)
@@ -370,7 +487,7 @@ mod imp {
 #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
 mod imp {
   use super::config::ConfigError;
-  use super::kv::{KeyResponse, KeyValueEntry, KvError, Store};
+  use super::kv::{Cas, CasError, KeyResponse, KeyValueEntry, KvError, Store};
   use super::logging::Level;
   use alloc::string::String;
   use alloc::vec::Vec;
@@ -392,9 +509,15 @@ mod imp {
     kv_exists(_store: &Store, _key: &str) -> bool;
     kv_list_keys(_store: &Store, _cursor: Option<&str>) -> KeyResponse;
     kv_increment(_store: &Store, _key: &str, _delta: i64) -> i64;
+    kv_cas_new(_store: &Store, _key: String) -> Cas;
+    kv_cas_current(_cas: &Cas) -> Option<Vec<u8>>;
     kv_get_many(_store: &Store, _keys: &[impl AsRef<str>]) -> Vec<KeyValueEntry>;
     kv_set_many(_store: &Store, _entries: &[(impl AsRef<str>, impl AsRef<[u8]>)]) -> ();
     kv_delete_many(_store: &Store, _keys: &[impl AsRef<str>]) -> ();
+  }
+
+  pub(super) fn kv_cas_swap(_cas: Cas, _value: &[u8]) -> Result<(), CasError> {
+    Err(CasError::StoreError(KvError::Other(String::from(UNSUPPORTED_KV))))
   }
 
   pub(super) fn config_get(_key: &str) -> Result<Option<String>, ConfigError> {

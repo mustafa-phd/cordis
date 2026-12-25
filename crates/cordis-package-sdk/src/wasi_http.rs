@@ -1185,10 +1185,11 @@ pub fn __handle_wasi_streaming_incoming<H: StreamingHttpHandler>(request: wit::w
 }
 
 /// Exports an [`HttpHandler`] implementation for `wasi:http/incoming-handler@0.2.0`.
+#[cfg(feature = "wasi-http")]
 #[macro_export]
 macro_rules! export_http_handler {
   ($handler:ty) => {
-    #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
+    #[cfg(target_arch = "wasm32")]
     mod __cordis_wasi_http_export {
       use super::*;
       struct __CordisWasiHttpGuest;
@@ -1202,11 +1203,22 @@ macro_rules! export_http_handler {
   };
 }
 
+/// Exports an [`HttpHandler`] implementation for `wasi:http/incoming-handler@0.2.0`.
+#[cfg(not(feature = "wasi-http"))]
+#[macro_export]
+macro_rules! export_http_handler {
+  ($handler:ty) => {
+    #[cfg(target_arch = "wasm32")]
+    compile_error!("`export_http_handler!` requires enabling the `wasi-http` feature on `cordis-package-sdk`");
+  };
+}
+
 /// Exports a [`StreamingHttpHandler`] implementation for `wasi:http/incoming-handler@0.2.0`.
+#[cfg(feature = "wasi-http")]
 #[macro_export]
 macro_rules! export_streaming_http_handler {
   ($handler:ty) => {
-    #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
+    #[cfg(target_arch = "wasm32")]
     mod __cordis_wasi_http_streaming_export {
       use super::*;
       struct __CordisWasiHttpStreamingGuest;
@@ -1217,6 +1229,16 @@ macro_rules! export_streaming_http_handler {
       }
       $crate::wasi_http::wit::export_wasi_http_proxy!(__CordisWasiHttpStreamingGuest with_types_in $crate::wasi_http::wit);
     }
+  };
+}
+
+/// Exports a [`StreamingHttpHandler`] implementation for `wasi:http/incoming-handler@0.2.0`.
+#[cfg(not(feature = "wasi-http"))]
+#[macro_export]
+macro_rules! export_streaming_http_handler {
+  ($handler:ty) => {
+    #[cfg(target_arch = "wasm32")]
+    compile_error!("`export_streaming_http_handler!` requires enabling the `wasi-http` feature on `cordis-package-sdk`");
   };
 }
 

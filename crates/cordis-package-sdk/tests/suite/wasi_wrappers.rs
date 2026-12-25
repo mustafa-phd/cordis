@@ -1,10 +1,8 @@
-#[cfg(feature = "std")]
 use cordis_package_sdk::wasi_cloud::{config, kv, logging};
 use cordis_package_sdk::wasi_http::{
-  BYTES_CONTENT_TYPE, HTML_CONTENT_TYPE, HttpError, HttpHandler, IntoResponse, JSON_CONTENT_TYPE, Method, Request, Response, Scheme, TEXT_CONTENT_TYPE, dispatch_handler,
+  BYTES_CONTENT_TYPE, DEFAULT_MAX_HTTP_BODY_BYTES, HTML_CONTENT_TYPE, HttpError, HttpHandler, IntoResponse, JSON_CONTENT_TYPE, Method, Request, RequestOptions, Response, Scheme, TEXT_CONTENT_TYPE,
+  dispatch_handler, send, send_with_options,
 };
-#[cfg(feature = "std")]
-use cordis_package_sdk::wasi_http::{DEFAULT_MAX_HTTP_BODY_BYTES, RequestOptions, send, send_with_options};
 use cordis_package_sdk::{Deserialize, POSTCARD_CONTENT_TYPE, Serialize, export_http_handler, http_handler};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -274,4 +272,8 @@ fn wasi_cloud_native_unsupported_and_types() {
   logging::error("cfg", "e");
   logging::critical("sys", "c");
   assert_eq!(logging::Level::Critical.to_string(), "critical");
+
+  let cas_err = kv::CasError::from(kv::KvError::AccessDenied);
+  assert!(matches!(cas_err, kv::CasError::StoreError(kv::KvError::AccessDenied)));
+  assert_eq!(cas_err.to_string(), "key-value store access denied");
 }

@@ -216,7 +216,9 @@ pub(super) fn remove_owned_entry<S, T>(
   }
 }
 
-pub(super) use crate::stores::{MAX_DURATION_MS, postcard_varint_len};
+#[cfg(feature = "bridge-timer")]
+pub(super) use crate::stores::MAX_DURATION_MS;
+pub(super) use crate::stores::postcard_varint_len;
 
 pub(super) struct BridgeQuotaReservation<S, T, A: Fn(&mut S) -> &mut OwnedBridgeTable<T>> {
   registry: Arc<std::sync::Mutex<S>>,

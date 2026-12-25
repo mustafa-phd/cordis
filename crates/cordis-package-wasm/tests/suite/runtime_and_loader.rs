@@ -2692,3 +2692,37 @@ async fn wasmtime_disk_compilation_cache_persists_across_loader_restarts() {
   let _compiled2 = compile_bytes(&loader2, "disk-cache-probe", wasm).await.expect("second compile");
   assert!(loader2.compilation_cache_hits() >= 1, "restarted loader must reuse cached compiled artifact from disk (hits={})", loader2.compilation_cache_hits());
 }
+
+#[tokio::test]
+async fn strict_trust_rejects_stripped_or_missing_manifest_after_signed_compile() {
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let wasm = minimal_bytes(11);
+  let signed_manifest = WasmPluginManifest::new("strict-signed-manifest").with_inject(["kv"]).with_wasi(WasmWasiPolicy::new().with_stdout(true));
+  let env = cordis_package_wasm::sign_wasm_artifact(kp.secret_key(), &wasm, Some("strict-signed-manifest".into()), Some(&signed_manifest)).unwrap();
+  let loader = trusted_loader(&kp);
+
+  // 1. Detached signature envelope with manifest digest:
+  let compiled_detached = compile_bytes_opts(&loader, "strict-signed-manifest", wasm.clone(), CompileOptions::default().with_envelope(env.clone()).with_manifest(signed_manifest.clone()))
+    .await
+    .expect("compile with valid signed envelope");
+  assert!(compiled_detached.verified_manifest_digest().is_some());
+
+  // Passing manifest = None must be rejected under Strict trust.
+  let err_missing = loader.into_component(compiled_detached.clone(), ComponentOptions::default()).err().expect("missing manifest must fail under Strict");
+  assert!(matches!(err_missing, WasmHostError::UnsignedPluginRejected { .. }), "expected UnsignedPluginRejected, got {err_missing:?}");
+
+  // Passing a stripped manifest with empty policy fields must be rejected under Strict trust.
+  let stripped = WasmPluginManifest::new("strict-signed-manifest");
+  let err_stripped = loader.into_component(compiled_detached.clone(), ComponentOptions::new().with_manifest(stripped.clone())).err().expect("stripped manifest must fail under Strict");
+  assert!(matches!(err_stripped, WasmHostError::DigestMismatch { .. } | WasmHostError::UnsignedPluginRejected { .. }), "expected DigestMismatch or UnsignedPluginRejected, got {err_stripped:?}");
+
+  // Passing the original signed manifest succeeds.
+  loader.into_component(compiled_detached, ComponentOptions::new().with_manifest(signed_manifest.clone())).expect("original signed manifest must succeed");
+
+  // 2. Inline signature on manifest:
+  let signed_inline_manifest = with_inline_sig(&kp, &wasm, signed_manifest);
+  let compiled_re = compile_bytes_opts(&loader, "strict-signed-manifest", wasm, CompileOptions::default().with_envelope(env).with_manifest(signed_inline_manifest.clone())).await.expect("recompile");
+  assert!(matches!(loader.into_component(compiled_re.clone(), ComponentOptions::default()), Err(WasmHostError::UnsignedPluginRejected { .. })));
+  assert!(loader.into_component(compiled_re.clone(), ComponentOptions::new().with_manifest(stripped)).is_err());
+  loader.into_component(compiled_re, ComponentOptions::new().with_manifest(signed_inline_manifest)).expect("original signed manifest with inline sig must succeed");
+}

@@ -380,11 +380,10 @@ pub(super) struct LivePluginInstance {
 
 impl LivePluginInstance {
   pub(super) fn should_recycle_on_checkin(&self) -> bool {
-    if self.limits.max_invocations_per_instance.is_some_and(|max| self.invocations >= max) || self.limits.max_idle_memory_bytes.is_some_and(|max| self.store.data().current_memory_bytes() > max) {
-      return true;
-    }
+    let basic =
+      self.limits.max_invocations_per_instance.is_some_and(|max| self.invocations >= max) || self.limits.max_idle_memory_bytes.is_some_and(|max| self.store.data().current_memory_bytes() > max);
     #[cfg(feature = "wasi-cloud")]
-    {
+    if !basic {
       let live = self.store.data().live_wasi_cloud_handles();
       if live > 0 {
         #[cfg(feature = "wasi-http")]
@@ -392,12 +391,10 @@ impl LivePluginInstance {
           return true;
         }
         let high_water = (self.limits.max_wasi_resources / 2).max(1);
-        if live >= high_water {
-          return true;
-        }
+        return live >= high_water;
       }
     }
-    false
+    basic
   }
 
   pub(super) fn is_idle_expired(&self, now: tokio::time::Instant) -> bool {

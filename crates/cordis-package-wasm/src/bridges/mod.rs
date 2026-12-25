@@ -64,11 +64,11 @@ pub use ssr::{SsrBridge, ssr_rpc_service};
 #[cfg(feature = "bridge-timer")]
 pub use timer::timer_rpc_service;
 
-#[allow(unused_imports)]
-use table::{
-  BridgeQuotaReservation, MAX_DURATION_MS, OwnedBridgeEntry, OwnedBridgeTable, OwnerCounts, StreamWriteOutcome, TaskAbortGuard, dispose_cleanup, postcard_varint_len, register_bridge_cleanup,
-  remove_owned_entry, send_bounded_stream_chunk,
-};
+#[cfg(feature = "bridge-timer")]
+use table::MAX_DURATION_MS;
+#[cfg(any(feature = "bridge-http", feature = "bridge-server", feature = "bridge-ssr", feature = "bridge-timer"))]
+use table::OwnedBridgeEntry;
+use table::{BridgeQuotaReservation, OwnedBridgeTable, StreamWriteOutcome, TaskAbortGuard, postcard_varint_len, register_bridge_cleanup, remove_owned_entry, send_bounded_stream_chunk};
 
 #[inline]
 pub fn encode_rpc_bounded<T: serde::Serialize + ?Sized>(val: &T, max_bytes: usize) -> Result<Vec<u8>, String> {
