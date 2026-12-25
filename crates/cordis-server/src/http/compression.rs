@@ -22,21 +22,19 @@ pub fn select_compression(cfg: &CompressionConfig, status: u16, ae: Option<&str>
   let ok = match cfg.mime_types.as_ref() {
     Some(r) => r.iter().any(|x| x == "*" || x == "*/*" || m.eq_ignore_ascii_case(x)),
     None => {
-      b.get(..5).is_some_and(|p| p.eq_ignore_ascii_case(b"text/"))
-        || b.len().checked_sub(5).is_some_and(|i| b[i..].eq_ignore_ascii_case(b"+json"))
-        || b.len().checked_sub(4).is_some_and(|i| b[i..].eq_ignore_ascii_case(b"+xml"))
-        || ["application/json", "application/javascript", "application/xml", "application/wasm"].iter().any(|&t| m.eq_ignore_ascii_case(t))
+      (b.len() >= 5 && b[..5].eq_ignore_ascii_case(b"text/"))
+        || (b.len() == 16 && b.eq_ignore_ascii_case(b"application/json"))
+        || (b.len() == 22 && b.eq_ignore_ascii_case(b"application/javascript"))
+        || (b.len() == 15 && b.eq_ignore_ascii_case(b"application/xml"))
+        || (b.len() == 16 && b.eq_ignore_ascii_case(b"application/wasm"))
+        || (b.len() >= 5 && b[b.len() - 5..].eq_ignore_ascii_case(b"+json"))
+        || (b.len() >= 4 && b[b.len() - 4..].eq_ignore_ascii_case(b"+xml"))
     }
   };
   if !ok {
     return None;
   }
-  let mut names = [""; 3];
-  let n = cfg.encodings.len().min(3);
-  for (dst, enc) in names.iter_mut().zip(cfg.encodings.iter()) {
-    *dst = enc.as_str();
-  }
-  super::accept::negotiate_encodings(ae, &names[..n]).and_then(CompressionEncoding::parse)
+  super::accept::negotiate_compression_encoding(ae, &cfg.encodings)
 }
 pub fn apply_compression_headers(h: &mut Headers, enc: CompressionEncoding) {
   h.delete("content-length");

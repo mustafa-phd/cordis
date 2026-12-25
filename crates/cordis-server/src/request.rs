@@ -79,14 +79,6 @@ macro_rules! define_method_normalizers {
         _ => Cow::Owned(m.to_ascii_uppercase()),
       }
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    #[inline]
-    pub(crate) fn lowercase_method(m: &str) -> Cow<'static, str> {
-      match m {
-        $($up | $lo => Cow::Borrowed($lo),)*
-        _ => Cow::Owned(m.to_ascii_lowercase()),
-      }
-    }
   };
 }
 define_method_normalizers!(
@@ -106,6 +98,9 @@ fn empty_params_ref() -> &'static RouteParams {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) const NO_WILDCARD: (u32, u32) = (u32::MAX, u32::MAX);
+
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub(crate) enum ParamVal {
   #[default]
@@ -115,6 +110,7 @@ pub(crate) enum ParamVal {
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl ParamVal {
+  #[inline]
   fn as_str<'a>(&'a self, path: &'a str) -> &'a str {
     match self {
       Self::Empty => "",
@@ -157,67 +153,165 @@ impl ParamVals {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct ParamSchema {
+  pub(crate) names: Box<[Box<str>]>,
+  pub(crate) wildcard_name: Option<Box<str>>,
+}
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct MatchedParams {
-  pub(crate) names: Arc<[Arc<str>]>,
-  pub(crate) wildcard_name: Option<Arc<str>>,
-  pub(crate) vals: ParamVals,
-  pub(crate) wildcard: Option<ParamVal>,
-  pub(crate) materialized: OnceLock<RouteParams>,
+  pub(crate) schema: Arc<ParamSchema>,
+  pub(crate) vals: MatchedVals,
+  pub(crate) materialized: OnceLock<Box<RouteParams>>,
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) enum MatchedVals {
+  Slices { vals: [(u32, u32); 4], len: u8, wildcard: (u32, u32) },
+  General(Box<(ParamVals, Option<ParamVal>)>),
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl MatchedParams {
+  #[inline]
   fn get<'a>(&'a self, key: &str, path: &'a str) -> Option<&'a str> {
-    if self.wildcard_name.as_deref() == Some(key)
-      && let Some(w) = &self.wildcard
-    {
-      return Some(w.as_str(path));
+    let schema = &*self.schema;
+    match &self.vals {
+      MatchedVals::Slices { vals, len, wildcard } => {
+        if schema.wildcard_name.as_deref() == Some(key) && *wildcard != NO_WILDCARD {
+          return Some(&path[wildcard.0 as usize..wildcard.1 as usize]);
+        }
+        let n = (*len as usize).min(schema.names.len());
+        for i in (0..n).rev() {
+          if schema.names[i].as_ref() == key {
+            let (s, e) = vals[i];
+            return Some(&path[s as usize..e as usize]);
+          }
+        }
+        None
+      }
+      MatchedVals::General(g) => {
+        let (vals, wildcard) = &**g;
+        if schema.wildcard_name.as_deref() == Some(key)
+          && let Some(w) = wildcard
+        {
+          return Some(w.as_str(path));
+        }
+        let vals = vals.as_slice();
+        schema.names.iter().enumerate().rev().find(|(_, n)| n.as_ref() == key).and_then(|(i, _)| vals.get(i).map(|v| v.as_str(path)))
+      }
     }
-    let vals = self.vals.as_slice();
-    self.names.iter().enumerate().rev().find(|(_, n)| n.as_ref() == key).and_then(|(i, _)| vals.get(i).map(|v| v.as_str(path)))
   }
   fn for_each_named<'a>(&'a self, path: &'a str, mut f: impl FnMut(&'a str, &'a str)) {
-    let wn = self.wildcard_name.as_deref();
-    let vals = self.vals.as_slice();
-    for (i, name) in self.names.iter().enumerate() {
-      let k = name.as_ref();
-      if (wn == Some(k) && self.wildcard.is_some()) || self.names[i + 1..].iter().any(|later| later.as_ref() == k) {
-        continue;
+    let schema = &*self.schema;
+    let wn = schema.wildcard_name.as_deref();
+    match &self.vals {
+      MatchedVals::Slices { vals, len, wildcard } => {
+        let has_wc = *wildcard != NO_WILDCARD;
+        let n = (*len as usize).min(schema.names.len());
+        for i in 0..n {
+          let k = schema.names[i].as_ref();
+          if (wn == Some(k) && has_wc) || schema.names[i + 1..n].iter().any(|later| later.as_ref() == k) {
+            continue;
+          }
+          let (s, e) = vals[i];
+          f(k, &path[s as usize..e as usize]);
+        }
+        if let Some(k) = wn
+          && has_wc
+        {
+          f(k, &path[wildcard.0 as usize..wildcard.1 as usize]);
+        }
       }
-      if let Some(v) = vals.get(i) {
-        f(k, v.as_str(path));
+      MatchedVals::General(g) => {
+        let (vals, wildcard) = &**g;
+        let vals = vals.as_slice();
+        for (i, name) in schema.names.iter().enumerate() {
+          let k = name.as_ref();
+          if (wn == Some(k) && wildcard.is_some()) || schema.names[i + 1..].iter().any(|later| later.as_ref() == k) {
+            continue;
+          }
+          if let Some(v) = vals.get(i) {
+            f(k, v.as_str(path));
+          }
+        }
+        if let (Some(k), Some(w)) = (wn, wildcard) {
+          f(k, w.as_str(path));
+        }
       }
-    }
-    if let (Some(k), Some(w)) = (wn, &self.wildcard) {
-      f(k, w.as_str(path));
     }
   }
-  fn to_route_params(&self, path: &str) -> RouteParams {
-    let mut named: BTreeMap<String, String> = self.names.iter().zip(self.vals.as_slice()).map(|(n, v)| (n.to_string(), v.as_str(path).to_owned())).collect();
-    let wildcard = self.wildcard.as_ref().map(|w| w.as_str(path).to_owned());
-    if let (Some(wn), Some(wv)) = (&self.wildcard_name, &wildcard) {
+  fn to_route_params(&self, path: &str) -> Box<RouteParams> {
+    let schema = &*self.schema;
+    let mut named = BTreeMap::new();
+    let wildcard = match &self.vals {
+      MatchedVals::Slices { vals, len, wildcard } => {
+        let n = (*len as usize).min(schema.names.len());
+        for i in 0..n {
+          let (s, e) = vals[i];
+          named.insert(schema.names[i].to_string(), path[s as usize..e as usize].to_owned());
+        }
+        (*wildcard != NO_WILDCARD).then(|| path[wildcard.0 as usize..wildcard.1 as usize].to_owned())
+      }
+      MatchedVals::General(g) => {
+        let (vals, wildcard) = &**g;
+        for (n, v) in schema.names.iter().zip(vals.as_slice()) {
+          named.insert(n.to_string(), v.as_str(path).to_owned());
+        }
+        wildcard.as_ref().map(|w| w.as_str(path).to_owned())
+      }
+    };
+    if let (Some(wn), Some(wv)) = (&schema.wildcard_name, &wildcard) {
       named.insert(wn.to_string(), wv.clone());
     }
-    RouteParams { named, wildcard }
+    Box::new(RouteParams { named, wildcard })
   }
 }
 
 pub(crate) type AppStateMap = HashMap<TypeId, Arc<dyn Any + Send + Sync>>;
 
+#[derive(Default)]
+struct LazyRequestData {
+  query: OnceLock<Vec<(String, String)>>,
+  query_index: OnceLock<HashMap<String, usize>>,
+  remote_addr: OnceLock<String>,
+  cookies: OnceLock<HashMap<String, String>>,
+  extensions: Extensions,
+}
+
 struct RequestInner {
   method: Cow<'static, str>,
   url: String,
   path_len: usize,
-  query: OnceLock<Vec<(String, String)>>,
-  query_index: OnceLock<HashMap<String, usize>>,
   headers: Headers,
   body: Mutex<IncomingBody>,
   body_limit: AtomicUsize,
   remote_ip: Option<std::net::IpAddr>,
-  remote_addr: OnceLock<String>,
-  cookies: OnceLock<HashMap<String, String>>,
-  extensions: Extensions,
+  lazy: OnceLock<Box<LazyRequestData>>,
   app_state: OnceLock<Arc<AppStateMap>>,
 }
+impl Clone for RequestInner {
+  #[cold]
+  #[inline(never)]
+  fn clone(&self) -> Self {
+    let body = match &*lock(&self.body) {
+      IncomingBody::Buffered(b) => IncomingBody::Buffered(b.clone()),
+      _ => IncomingBody::Empty,
+    };
+    Request::new_inner(self.method.clone(), self.url.clone(), self.path_len, self.headers.clone(), body, self.body_limit.load(Ordering::Acquire), self.remote_ip)
+  }
+}
+
+// 0 = invalid, 1 = valid target byte, 2 = '%'
+const TARGET_BYTE_LUT: [u8; 256] = {
+  let mut t = [0u8; 256];
+  let mut i = 0x21usize;
+  while i < 0x7f {
+    let b = i as u8;
+    if !matches!(b, b'#' | b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}') {
+      t[i] = if b == b'%' { 2 } else { 1 };
+    }
+    i += 1;
+  }
+  t
+};
 
 #[derive(Clone)]
 pub struct Request {
@@ -240,51 +334,60 @@ impl Request {
     pub fn head(u: impl Into<String>) -> Self => Self::build(Cow::Borrowed("HEAD"), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None);
     pub fn options(u: impl Into<String>) -> Self => Self::build(Cow::Borrowed("OPTIONS"), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None);
   }
+  #[inline]
   fn new_inner(method: Cow<'static, str>, url: String, path_len: usize, headers: Headers, body: IncomingBody, limit: usize, remote_ip: Option<std::net::IpAddr>) -> RequestInner {
-    RequestInner {
-      method,
-      url,
-      path_len,
-      headers,
-      remote_ip,
-      body: Mutex::new(body),
-      body_limit: AtomicUsize::new(limit),
-      query: OnceLock::new(),
-      query_index: OnceLock::new(),
-      remote_addr: OnceLock::new(),
-      cookies: OnceLock::new(),
-      extensions: Extensions::default(),
-      app_state: OnceLock::new(),
-    }
+    RequestInner { method, url, path_len, headers, remote_ip, body: Mutex::new(body), body_limit: AtomicUsize::new(limit), lazy: OnceLock::new(), app_state: OnceLock::new() }
   }
+  #[inline]
   fn inner_mut(&mut self) -> &mut RequestInner {
-    if Arc::strong_count(&self.inner) > 1 {
-      let body = match &*lock(&self.inner.body) {
-        IncomingBody::Buffered(b) => IncomingBody::Buffered(b.clone()),
-        _ => IncomingBody::Empty,
-      };
-      let i = &self.inner;
-      self.inner = Arc::new(Self::new_inner(i.method.clone(), i.url.clone(), i.path_len, i.headers.clone(), body, i.body_limit.load(Ordering::Acquire), i.remote_ip));
-    }
-    Arc::get_mut(&mut self.inner).expect("unique RequestInner")
+    Arc::make_mut(&mut self.inner)
+  }
+  #[inline]
+  fn lazy(&self) -> &LazyRequestData {
+    self.inner.lazy.get_or_init(|| Box::new(LazyRequestData::default()))
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  #[inline]
+  fn active_params(&self) -> Option<&MatchedParams> {
+    self.params.as_deref()
   }
   impl_delegators! {
-    pub fn with_header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self => { self.inner_mut().headers.set_sanitized(k.as_ref(), &v.into()); self };
-    pub fn with_append_header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self => { self.inner_mut().headers.append_sanitized(k.as_ref(), &v.into()); self };
+    pub fn with_header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self => {
+      let (k, v) = (k.as_ref(), v.into());
+      if cordis_http::is_valid_http_token(k) {
+        match cordis_http::sanitize_header_value(&v) {
+          Cow::Borrowed(_) => self.inner_mut().headers.set(k, v),
+          Cow::Owned(s) => self.inner_mut().headers.set(k, s),
+        }
+      }
+      self
+    };
+    pub fn with_append_header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self => {
+      let (k, v) = (k.as_ref(), v.into());
+      if cordis_http::is_valid_http_token(k) {
+        match cordis_http::sanitize_header_value(&v) {
+          Cow::Borrowed(_) => self.inner_mut().headers.append(k, v),
+          Cow::Owned(s) => self.inner_mut().headers.append(k, s),
+        }
+      }
+      self
+    };
     pub fn with_headers(mut self, headers: Headers) -> Self => { self.inner_mut().headers.extend_from(&headers); self };
     pub fn with_body(mut self, body: impl Into<Vec<u8>>) -> Self => { let b = body.into(); *lock(&self.inner_mut().body) = if b.is_empty() { IncomingBody::Empty } else { IncomingBody::Buffered(b.into()) }; self };
     pub fn with_text(mut self, text: impl Into<String>) -> Self => { if !self.inner.headers.has("content-type") { self.inner_mut().headers.set_sanitized("content-type", "text/plain; charset=utf-8"); } self.with_body(text.into().into_bytes()) };
     pub fn with_json[T: Serialize + ?Sized](self, value: &T) -> Res<Self> => Ok(self.with_header("content-type", "application/json").with_body(serde_json::to_vec(value).map_err(|e| ServerError::internal(e.to_string()))?));
     pub fn with_body_limit(mut self, lim: BodyLimit) -> Self => { self.inner_mut().body_limit.store(Self::limit_to_usize(lim), Ordering::Release); self };
-    pub fn with_remote_ip(mut self, ip: std::net::IpAddr) -> Self => { let inner = self.inner_mut(); inner.remote_ip = Some(ip); inner.remote_addr = OnceLock::new(); self };
+    pub fn with_remote_ip(mut self, ip: std::net::IpAddr) -> Self => { let inner = self.inner_mut(); inner.remote_ip = Some(ip); if let Some(l) = inner.lazy.get_mut() { l.remote_addr = OnceLock::new(); } self };
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn from_ntex(m: &str, url: String, h: Headers, body: IncomingBody, lim: BodyLimit, remote_ip: Option<std::net::IpAddr>) -> Self => Self::build(canonical_method(m), url, h, body, lim, remote_ip);
     fn limit_to_usize(lim: BodyLimit) -> usize => match lim { BodyLimit::Bytes(n) => n, BodyLimit::Unlimited => 0 };
+    #[inline]
     fn build(method: Cow<'static, str>, url: String, headers: Headers, body: IncomingBody, lim: BodyLimit, remote_ip: Option<std::net::IpAddr>) -> Self => {
-      let path_len = url.find('?').unwrap_or(url.len());
+      let path_len = url.as_bytes().iter().position(|&b| b == b'?').unwrap_or(url.len());
       Self { inner: Arc::new(Self::new_inner(method, url, path_len, headers, body, Self::limit_to_usize(lim), remote_ip)), #[cfg(not(target_arch = "wasm32"))] params: None }
     };
   }
+  #[inline]
   pub fn has_valid_target(&self) -> bool {
     let (m, t) = (self.method(), self.url());
     let bytes = t.as_bytes();
@@ -293,35 +396,49 @@ impl Request {
     }
     let mut has_pct = false;
     for &c in bytes {
-      if c <= 0x20 || c >= 0x7f || matches!(c, b'#' | b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}') {
-        return false;
-      }
-      if c == b'%' {
-        has_pct = true;
+      match TARGET_BYTE_LUT[c as usize] {
+        1 => {}
+        2 => has_pct = true,
+        _ => return false,
       }
     }
     if has_pct && cordis_http::decode_percent_strict(t).is_err() {
       return false;
     }
-    if bytes[0] == b'/' && !m.eq_ignore_ascii_case("CONNECT") {
+    if bytes[0] == b'/' && m.as_bytes() != b"CONNECT" {
       return true;
     }
     if t == "*" {
-      return m.eq_ignore_ascii_case("OPTIONS");
+      return m.as_bytes() == b"OPTIONS";
     }
-    if m.eq_ignore_ascii_case("CONNECT") {
+    if m.as_bytes() == b"CONNECT" {
       return !t.contains(['/', '?', '@']) && t.rsplit_once(':').is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok());
     }
     url::Url::parse(t).is_ok_and(|u| u.has_host() && !u.authority().contains('@'))
   }
   impl_delegators! {
+    #[inline]
     pub fn method(&self) -> &str => &self.inner.method;
+    #[inline]
     pub fn url(&self) -> &str => &self.inner.url;
+    #[inline]
     pub fn path(&self) -> &str => &self.inner.url[..self.inner.path_len];
     pub fn query_param(&self, key: &str) -> Option<&str> => {
       if self.inner.path_len == self.inner.url.len() { return None; }
+      let raw = &self.inner.url[self.inner.path_len + 1..];
+      if self.inner.lazy.get().and_then(|l| l.query.get()).is_none() && !raw.as_bytes().iter().any(|&b| b == b'%' || b == b'+') {
+        for part in raw.split('&') {
+          if part.is_empty() { continue; }
+          let (k, v) = part.split_once('=').unwrap_or((part, ""));
+          if k == key { return Some(v); }
+        }
+        return None;
+      }
       let q = self.query();
-      let idx = self.inner.query_index.get_or_init(|| {
+      if q.len() <= 12 {
+        return q.iter().find_map(|(k, v)| (k == key).then_some(v.as_str()));
+      }
+      let idx = self.lazy().query_index.get_or_init(|| {
         let mut m = HashMap::with_capacity(q.len());
         for (i, (k, _)) in q.iter().enumerate() { m.entry(k.clone()).or_insert(i); }
         m
@@ -329,49 +446,53 @@ impl Request {
       idx.get(key).and_then(|&i| q.get(i)).map(|(_, v)| v.as_str())
     };
     pub fn query_as[T: DeserializeOwned](&self) -> Res<T> => serde_urlencoded::from_str(if self.inner.path_len == self.inner.url.len() { "" } else { &self.inner.url[self.inner.path_len + 1..] }).map_err(|e| ServerError::bad_request(e.to_string()).with_code("INVALID_QUERY"));
-    pub fn remote_addr(&self) -> Option<&str> => self.inner.remote_ip.map(|ip| self.inner.remote_addr.get_or_init(|| ip.to_string()).as_str());
+    pub fn remote_addr(&self) -> Option<&str> => self.inner.remote_ip.map(|ip| self.lazy().remote_addr.get_or_init(|| ip.to_string()).as_str());
     #[cfg(all(not(target_arch = "wasm32"), feature = "rate-limit"))]
     pub(crate) fn remote_ip(&self) -> Option<std::net::IpAddr> => self.inner.remote_ip;
+    #[inline]
     pub fn headers(&self) -> &Headers => &self.inner.headers;
     pub fn header(&self, k: &str) -> Option<Cow<'_, str>> => self.inner.headers.get_joined(k);
     pub fn header_first(&self, k: &str) -> Option<&str> => self.inner.headers.get_first(k);
     pub fn accepts['a](&self, offered: &'a [&'a str]) -> Option<&'a str> => http::accept::negotiate_media_type(self.inner.headers.get_joined("accept").as_deref(), offered);
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn params(&self) -> &RouteParams => match self.params.as_deref() { Some(p) => p.materialized.get_or_init(|| p.to_route_params(self.path())), None => empty_params_ref() };
+    pub fn params(&self) -> &RouteParams => match self.active_params() { Some(p) => p.materialized.get_or_init(|| p.to_route_params(self.path())).as_ref(), None => empty_params_ref() };
     #[cfg(target_arch = "wasm32")]
     pub fn params(&self) -> &RouteParams => empty_params_ref();
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn param(&self, k: &str) -> Option<&str> => self.params.as_deref().and_then(|p| p.get(k, self.path()));
+    #[inline]
+    pub fn param(&self, k: &str) -> Option<&str> => self.active_params().and_then(|p| p.get(k, self.path()));
     #[cfg(target_arch = "wasm32")]
     pub fn param(&self, _k: &str) -> Option<&str> => None;
     pub fn param_as[T: FromStr](&self, key: &str) -> Res<T> where [T::Err: Display] => self.param(key).ok_or_else(|| ServerError::bad_request(format!("missing route parameter: {key}")).with_code("INVALID_PARAM"))?.parse::<T>().map_err(|e| ServerError::bad_request(format!("invalid route parameter '{key}': {e}")).with_code("INVALID_PARAM"));
     #[cfg(not(target_arch = "wasm32"))]
     pub fn params_as[T: DeserializeOwned](&self) -> Res<T> => {
       let mut ser = url::form_urlencoded::Serializer::new(String::new());
-      if let Some(p) = self.params.as_deref() {
+      if let Some(p) = self.active_params() {
         p.for_each_named(self.path(), |k, v| { ser.append_pair(k, v); });
       }
       serde_urlencoded::from_str(&ser.finish()).map_err(|e| ServerError::bad_request(e.to_string()).with_code("INVALID_PARAM"))
     };
     #[cfg(target_arch = "wasm32")]
     pub fn params_as[T: DeserializeOwned](&self) -> Res<T> => serde_urlencoded::from_str("").map_err(|e| ServerError::bad_request(e.to_string()).with_code("INVALID_PARAM"));
-    pub fn insert_ext[T: Send + Sync + 'static](&self, value: T) -> Option<Arc<T>> => write(&self.inner.extensions.0).get_or_insert_with(HashMap::new).insert(TypeId::of::<T>(), Arc::new(value)).and_then(|p| p.downcast::<T>().ok());
-    pub fn ext[T: Send + Sync + 'static](&self) -> Option<Arc<T>> => read(&self.inner.extensions.0).as_ref().and_then(downcast_arc);
-    pub fn remove_ext[T: Send + Sync + 'static](&self) -> Option<Arc<T>> => write(&self.inner.extensions.0).as_mut().and_then(|m| m.remove(&TypeId::of::<T>())).and_then(|v| v.downcast::<T>().ok());
-    pub fn has_ext[T: 'static](&self) -> bool => read(&self.inner.extensions.0).as_ref().is_some_and(|m| m.contains_key(&TypeId::of::<T>()));
+    pub fn insert_ext[T: Send + Sync + 'static](&self, value: T) -> Option<Arc<T>> => write(&self.lazy().extensions.0).get_or_insert_with(HashMap::new).insert(TypeId::of::<T>(), Arc::new(value)).and_then(|p| p.downcast::<T>().ok());
+    pub fn ext[T: Send + Sync + 'static](&self) -> Option<Arc<T>> => self.inner.lazy.get().and_then(|l| read(&l.extensions.0).as_ref().and_then(downcast_arc));
+    pub fn remove_ext[T: Send + Sync + 'static](&self) -> Option<Arc<T>> => self.inner.lazy.get().and_then(|l| write(&l.extensions.0).as_mut().and_then(|m| m.remove(&TypeId::of::<T>()))).and_then(|v| v.downcast::<T>().ok());
+    pub fn has_ext[T: 'static](&self) -> bool => self.inner.lazy.get().is_some_and(|l| read(&l.extensions.0).as_ref().is_some_and(|m| m.contains_key(&TypeId::of::<T>())));
     pub fn state[T: Send + Sync + 'static](&self) -> Option<Arc<T>> => self.inner.app_state.get().and_then(|m| downcast_arc(m));
     pub fn has_state[T: 'static](&self) -> bool => self.inner.app_state.get().is_some_and(|m| m.contains_key(&TypeId::of::<T>()));
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn attach_app_state(&self, state: Arc<AppStateMap>) => { let _ = self.inner.app_state.set(state); };
     #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
     pub(crate) fn with_params_arc(&self, params: Arc<MatchedParams>) -> Self => Self { inner: Arc::clone(&self.inner), params: Some(params) };
     #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
     pub(crate) fn set_body_limit(&self, lim: BodyLimit) => { self.inner.body_limit.store(Self::limit_to_usize(lim), Ordering::Release); };
     pub fn cookie(&self, name: &str) -> Option<&str> => self.cookies().get(name).map(String::as_str);
     fn effective_body_limit(&self) -> Option<usize> => { let n = self.inner.body_limit.load(Ordering::Acquire); (n > 0).then_some(n) };
     fn take_body(&self) -> IncomingBody => std::mem::replace(&mut *lock(&self.inner.body), IncomingBody::Consumed);
-    pub fn query(&self) -> &[(String, String)] => if self.inner.path_len == self.inner.url.len() { &[] } else { self.inner.query.get_or_init(|| url::form_urlencoded::parse(&self.inner.url.as_bytes()[self.inner.path_len + 1..]).into_owned().collect()) };
-    pub fn cookies(&self) -> &HashMap<String, String> => self.inner.cookies.get_or_init(|| { let mut m = HashMap::new(); for v in self.inner.headers.get_all_iter("cookie") { http::cookie::parse_cookie_header_into(v, &mut m); } m });
+    pub fn query(&self) -> &[(String, String)] => if self.inner.path_len == self.inner.url.len() { &[] } else { self.lazy().query.get_or_init(|| url::form_urlencoded::parse(&self.inner.url.as_bytes()[self.inner.path_len + 1..]).into_owned().collect()) };
+    pub fn cookies(&self) -> &HashMap<String, String> => self.lazy().cookies.get_or_init(|| { let mut m = HashMap::new(); for v in self.inner.headers.get_all_iter("cookie") { http::cookie::parse_cookie_header_into(v, &mut m); } m });
     #[cfg(not(target_arch = "wasm32"))]
     fn inner_to_bytes(b: InnerBytes) -> Bytes => Bytes::from_owner(b);
     #[cfg(target_arch = "wasm32")]

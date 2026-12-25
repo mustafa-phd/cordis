@@ -43,7 +43,7 @@ impl SseEvent {
     pub fn id(self, id: impl AsRef<str>) -> Res<Self> => self.field(b"id: ", id.as_ref(), true);
     pub fn retry(mut self, duration: Duration) -> Self => {
       let mut tmp = [0u8; 40];
-      let digits = crate::fmt_stack(duration.as_millis(), &mut tmp);
+      let digits = crate::fmt_u128(duration.as_millis(), &mut tmp);
       self.buf.reserve(7 + digits.len() + 1);
       self.buf.extend_from_slice(b"retry: ");
       self.buf.extend_from_slice(digits);
