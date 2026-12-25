@@ -2505,6 +2505,7 @@ mod proxy {
     for raw_resp in [
       b"HTTP/1.1 200 Connection Established\n\n".as_slice(),
       b"HTTP/1.1 200 Connection Established\r\nX-Foo: bar\n\r\n".as_slice(),
+      b"HTTP/1.1 200 Connection Established\r\nX-Foo: bar\nX-Baz: qux\r\n\r\n".as_slice(),
       b"HTTP/1.1 200 Connection Established\r\nContent-Length: 0\r\nContent-Length: 5\r\n\r\n".as_slice(),
     ] {
       let wire = raw_resp.to_vec();
@@ -2525,6 +2526,63 @@ mod proxy {
       assert_err_code(&err, HttpErrorCode::NetworkError);
       ctx.fiber().dispose().await.unwrap();
     }
+  });
+
+  #[cfg(feature = "tls")]
+  http_test!(proxy_connect_allows_lf_in_error_bodies_and_coalesced_tunnel_payload, {
+    use tokio::io::AsyncWriteExt;
+    let large_lf_body = format!("<html>\n<body>\n{}\n</body>\n</html>\n", "proxy-error-line\n".repeat(1_200));
+    assert!(large_lf_body.len() > 16 * 1024, "large error body must exceed MAX_HEAD_BYTES");
+    let cases: [(&str, &str, &str); 4] = [
+      ("407 Proxy Authentication Required", "<html>\n<body>Auth required</body>\n</html>\n", "HTTP 407 Proxy Authentication Required"),
+      ("403 Forbidden", "access denied\npolicy blocked\n", "HTTP 403 Forbidden"),
+      ("502 Bad Gateway", "upstream failed\nplease retry\n", "HTTP 502 Bad Gateway"),
+      ("502 Bad Gateway", &large_lf_body, "HTTP 502 Bad Gateway"),
+    ];
+    for (status_line, body, expected_msg) in cases {
+      let wire = format!("HTTP/1.1 {status_line}\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes();
+      let err_proxy = spawn_raw_server(move |mut sock| {
+        let wire = wire.clone();
+        async move {
+          let mut leftover = Vec::new();
+          if read_http_request(&mut sock, &mut leftover).await.is_some() {
+            let _ = sock.write_all(&wire).await;
+            let _ = sock.flush().await;
+          }
+        }
+      })
+      .await;
+      let (ctx, http) = single_worker_http(HttpConfig::default().with_proxy(ProxyConfig::https(err_proxy.url())));
+      let err = timed(http.get("https://localhost:443/probe").connect_timeout(2_000).send(), "CONNECT error response with LF body must report HTTP status")
+        .await
+        .expect_err("non-200 CONNECT response must fail");
+      assert_err_code_msg(&err, HttpErrorCode::NetworkError, expected_msg);
+      assert!(!err.message().contains("bare LF"), "LF bytes in CONNECT error body must not trigger bare-LF framing error: {}", err.message());
+      ctx.fiber().dispose().await.unwrap();
+    }
+
+    // Coalesced 200 CONNECT response + tunnel bytes containing 0x0A (TLS 1.2 fatal unexpected_message alert: 0x15 0x03 0x03 0x00 0x02 0x02 0x0a).
+    let mut coalesced = b"HTTP/1.1 200 Connection Established\r\n\r\n".to_vec();
+    coalesced.extend_from_slice(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x0a]);
+    let coalesced_proxy = spawn_raw_server(move |mut sock| {
+      let wire = coalesced.clone();
+      async move {
+        let mut leftover = Vec::new();
+        if read_http_request(&mut sock, &mut leftover).await.is_some() {
+          let _ = sock.write_all(&wire).await;
+          let _ = sock.flush().await;
+          std::future::pending::<()>().await;
+        }
+      }
+    })
+    .await;
+    let (ctx, http) = single_worker_http(HttpConfig::default().with_proxy(ProxyConfig::https(coalesced_proxy.url())));
+    let err =
+      timed(http.get("https://localhost:443/probe").connect_timeout(2_000).send(), "coalesced 200 CONNECT + TLS alert must reach TLS layer").await.expect_err("TLS fatal alert must fail handshake");
+    assert_err_code(&err, HttpErrorCode::NetworkError);
+    assert!(!err.message().contains("bare LF"), "0x0A in coalesced tunnel payload must not trigger bare-LF error: {}", err.message());
+    assert!(!err.message().contains("CONNECT"), "200 CONNECT response must decode cleanly before TLS alert: {}", err.message());
+    ctx.fiber().dispose().await.unwrap();
   });
 
   #[tokio::test]
