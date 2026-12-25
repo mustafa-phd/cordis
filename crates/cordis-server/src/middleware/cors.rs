@@ -128,46 +128,47 @@ pub fn register(ctx: &cordis_core::Context, cfg: CorsConfig) -> Result<cordis_co
       }
       return Box::pin(std::future::ready(Ok(Err(crate::HttpError::new(400, Some("Invalid Access-Control-Request-Headers")).into()))));
     }
-    let mut short_circuit = false;
+    let short_circuit = is_preflight && !cfg.preflight_continue;
     if varies || matched.is_some() {
-      p.res.with_data(|d, fin| {
+      let apply_headers = |h: &mut crate::Headers| {
         if varies {
-          d.headers.append_ntex_header(VARY, HV_VARY_ORIGIN);
+          h.append_ntex_header(VARY, HV_VARY_ORIGIN);
         }
         let Some(o) = matched else { return };
-        d.headers.set_ntex_header(ACCESS_CONTROL_ALLOW_ORIGIN, o);
+        h.set_ntex_header(ACCESS_CONTROL_ALLOW_ORIGIN, o);
         if cfg.credentials {
-          d.headers.set_ntex_header(ACCESS_CONTROL_ALLOW_CREDENTIALS, HV_TRUE);
+          h.set_ntex_header(ACCESS_CONTROL_ALLOW_CREDENTIALS, HV_TRUE);
         }
         if let Some(ref exposed) = cfg.exposed_headers_val {
-          d.headers.set_ntex_header(ACCESS_CONTROL_EXPOSE_HEADERS, exposed.clone());
+          h.set_ntex_header(ACCESS_CONTROL_EXPOSE_HEADERS, exposed.clone());
         }
         if is_preflight {
           if let Some(ref m) = cfg.methods_val {
-            d.headers.set_ntex_header(ACCESS_CONTROL_ALLOW_METHODS, m.clone());
+            h.set_ntex_header(ACCESS_CONTROL_ALLOW_METHODS, m.clone());
           }
           match (&cfg.allowed_headers_val, &req_hdrs) {
-            (Some(ah), _) => d.headers.set_ntex_header(ACCESS_CONTROL_ALLOW_HEADERS, ah.clone()),
+            (Some(ah), _) => h.set_ntex_header(ACCESS_CONTROL_ALLOW_HEADERS, ah.clone()),
             (None, rh) => {
               if !cfg.has_allowed_headers {
-                d.headers.append_ntex_header(VARY, HV_VARY_ACRH);
-                if let Some(h) = rh
-                  && let Ok(hv) = HeaderValue::from_bytes(h.as_bytes())
+                h.append_ntex_header(VARY, HV_VARY_ACRH);
+                if let Some(h_val) = rh
+                  && let Ok(hv) = HeaderValue::from_bytes(h_val.as_bytes())
                 {
-                  d.headers.set_ntex_header(ACCESS_CONTROL_ALLOW_HEADERS, hv);
+                  h.set_ntex_header(ACCESS_CONTROL_ALLOW_HEADERS, hv);
                 }
               }
             }
           }
           if let Some(ref ma) = cfg.max_age_val {
-            d.headers.set_ntex_header(ACCESS_CONTROL_MAX_AGE, ma.clone());
-          }
-          if !cfg.preflight_continue {
-            d.set_status(cfg.options_success_status);
-            (d.body, *fin, short_circuit) = (crate::FinalizedBody::Empty, true, true);
+            h.set_ntex_header(ACCESS_CONTROL_MAX_AGE, ma.clone());
           }
         }
-      });
+      };
+      if short_circuit {
+        p.res.finish_empty(cfg.options_success_status, apply_headers);
+      } else {
+        p.res.with_headers(apply_headers);
+      }
     }
     if short_circuit { Box::pin(std::future::ready(Ok(Ok(())))) } else { next() }
   })
