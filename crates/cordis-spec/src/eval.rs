@@ -1,5 +1,5 @@
 use crate::format::check_format;
-use crate::schema::{Field, MAX_SCHEMA_DEPTH, SchemaType, StringFormat};
+use crate::schema::{Field, MAX_SCHEMA_DEPTH, SchemaType, StringFormat, TupleRest};
 use crate::value::{ConfigObject, ConfigValue, I64_MIN_F64, SlotTable, cmp_i64_f64, deep_equal, hash_config_value, hash_str};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -482,7 +482,7 @@ fn compute_kind_mask(s: &SchemaType, d: usize) -> u8 {
     SchemaType::Boolean => 2,
     SchemaType::Number { .. } | SchemaType::Integer { .. } => 4,
     SchemaType::String { .. } => 8,
-    SchemaType::Array { .. } => 16,
+    SchemaType::Array { .. } | SchemaType::Tuple { .. } => 16,
     SchemaType::Object { .. } | SchemaType::Map { .. } => 32,
     SchemaType::Optional { inner } => 1 | compute_kind_mask(inner, d + 1),
     SchemaType::Union { variants } | SchemaType::OneOf { variants } => variants.iter().fold(0u8, |acc, v| acc | compute_kind_mask(v, d + 1)),
@@ -554,6 +554,14 @@ struct CompiledArray {
   unique_items: bool,
 }
 #[derive(Debug, Clone, Copy)]
+struct CompiledTuple {
+  prefix: Span,
+  rest: u32,
+  min_items: usize,
+  max_items: usize,
+  unique_items: bool,
+}
+#[derive(Debug, Clone, Copy)]
 struct CompiledField {
   name: Span,
   node: u32,
@@ -595,6 +603,7 @@ enum CompiledNode {
   StringOneOf(u32),
   Array { items: u32, max_items: usize },
   ArrayEx(u32),
+  Tuple(u32),
   Object(u32),
   Union(u32),
   OneOf(u32),
@@ -609,7 +618,7 @@ impl CompiledNode {
       Self::Boolean => "boolean",
       Self::Number { .. } | Self::Integer { .. } => "number",
       Self::String { .. } | Self::StringOneOf(_) => "string",
-      Self::Array { .. } | Self::ArrayEx(_) => "array",
+      Self::Array { .. } | Self::ArrayEx(_) | Self::Tuple(_) => "array",
       Self::Object(_) => "object",
       Self::Union(_) => "union",
       Self::OneOf(_) => "oneOf",
@@ -638,6 +647,7 @@ pub struct CompiledSchema {
   variants: Vec<u32>,
   one_ofs: Vec<CompiledOneOf>,
   arrays: Vec<CompiledArray>,
+  tuples: Vec<CompiledTuple>,
   strings: String,
   str_spans: Vec<Span>,
 }
@@ -761,6 +771,20 @@ impl CompiledSchema {
         let (vspan, any_def) = self.compile_variants(variants, depth + 1);
         (CompiledNode::AllOf(vspan), any_def)
       }
+      SchemaType::Tuple { prefix_items, rest, min_items, max_items, unique_items } => {
+        let (prefix, mut any_def) = self.compile_variants(prefix_items, depth + 1);
+        let (rest_node, folded_max) = match rest {
+          TupleRest::Closed => (NO_UNIQUE, max_items.unwrap_or(usize::MAX).min(prefix_items.len())),
+          TupleRest::Open => (NO_UNIQUE, max_items.unwrap_or(usize::MAX)),
+          TupleRest::Schema(s) => {
+            let (rn, rhd) = self.compile_node(s, depth + 1);
+            any_def |= rhd;
+            (rn, max_items.unwrap_or(usize::MAX))
+          }
+        };
+        self.tuples.push(CompiledTuple { prefix, rest: rest_node, min_items: min_items.unwrap_or(0), max_items: folded_max, unique_items: *unique_items });
+        (CompiledNode::Tuple(self.tuples.len() as u32 - 1), any_def)
+      }
     };
     self.nodes[idx] = node;
     self.has_defaults[idx] = has_def;
@@ -779,7 +803,7 @@ impl CompiledSchema {
   fn pre_resolve_defaults(&mut self) {
     for di in (0..self.defaults.len()).rev() {
       let (node, start_d) = (self.defaults[di].node, usize::from(self.defaults[di].depth));
-      if let Ok(resolved) = self.resolve_node::<Silent, true>(node, &self.defaults[di].value, start_d) {
+      if let Ok(resolved) = self.resolve_node::<Silent>(node, &self.defaults[di].value, start_d) {
         if let Cow::Owned(v) = resolved {
           self.defaults[di].value = v;
         }
@@ -925,6 +949,29 @@ impl CompiledSchema {
     }
     Ok(())
   }
+  fn validate_tuple<'a, M: EvalMode<'a>>(&'a self, t: CompiledTuple, arr: &'a [ConfigValue], d: usize) -> Result<(), M::Err> {
+    check_arr_len::<M>(arr.len(), t.min_items, t.max_items)?;
+    let prefix = self.variant_slice(t.prefix);
+    let prefix_len = arr.len().min(prefix.len());
+    for (i, (&node_id, item)) in prefix[..prefix_len].iter().zip(&arr[..prefix_len]).enumerate() {
+      if let Err(e) = self.validate_node::<M>(node_id, item, d + 1) {
+        return Err(M::push_seg(e, Seg::Index(i)));
+      }
+    }
+    if t.rest != NO_UNIQUE && arr.len() > prefix.len() {
+      for (i, item) in arr[prefix.len()..].iter().enumerate() {
+        if let Err(e) = self.validate_node::<M>(t.rest, item, d + 1) {
+          return Err(M::push_seg(e, Seg::Index(prefix.len() + i)));
+        }
+      }
+    }
+    if t.unique_items
+      && let Some(dup_idx) = find_duplicate_idx(arr)
+    {
+      return Err(M::err_at(Seg::Index(dup_idx), || "duplicate array item".to_owned()));
+    }
+    Ok(())
+  }
   fn validate_union<'a, M: EvalMode<'a>, const EXCLUSIVE: bool>(&'a self, uid: u32, v: &'a ConfigValue, d: usize) -> Result<(), M::Err> {
     let u = &self.unions[uid as usize];
     self.eval_union::<M, (), EXCLUSIVE>(
@@ -970,6 +1017,7 @@ impl CompiledSchema {
         }
         Ok(())
       }
+      (CompiledNode::Tuple(tid), V::Array(arr)) => self.validate_tuple::<M>(self.tuples[tid as usize], arr, d),
       (CompiledNode::Object(obj_idx), V::Object(entries)) => self.validate_object::<M>(&self.objects[obj_idx as usize], entries, d),
       (CompiledNode::Map(values), V::Object(entries)) => entries.iter().try_for_each(|(k, v)| self.validate_node::<M>(values, v, d + 1).map_err(|e| M::push_seg(e, Seg::Field(k)))),
       (CompiledNode::Optional(inner), v) => self.validate_node::<M>(inner, v, d + 1),
@@ -980,30 +1028,27 @@ impl CompiledSchema {
     }
   }
 
-  fn resolve_field_default<'a, M: EvalMode<'a>, const BUILD: bool>(&'a self, f: CompiledField, out_vec: Option<&mut Vec<(String, ConfigValue)>>, d: usize) -> Result<(), M::Err> {
+  fn resolve_field_default<'a, M: EvalMode<'a>>(&'a self, f: CompiledField, out_vec: &mut Vec<(String, ConfigValue)>, d: usize) -> Result<(), M::Err> {
     let (cd, fname) = (&self.defaults[f.default_idx as usize], slice_str(&self.strings, f.name));
-    let resolved = if cd.pre_resolved { Cow::Borrowed(&cd.value) } else { self.resolve_node::<M, BUILD>(f.node, &cd.value, d + 1).map_err(|e| M::push_seg(e, Seg::Field(fname)))? };
-    if let Some(vec) = out_vec {
-      vec.push((fname.to_owned(), resolved.into_owned()));
-    }
+    let resolved = if cd.pre_resolved { Cow::Borrowed(&cd.value) } else { self.resolve_node::<M>(f.node, &cd.value, d + 1).map_err(|e| M::push_seg(e, Seg::Field(fname)))? };
+    out_vec.push((fname.to_owned(), resolved.into_owned()));
     Ok(())
   }
-  fn resolve_object<'a, M: EvalMode<'a>, const BUILD: bool>(&'a self, obj: &'a CompiledObject, entries: &'a ConfigObject, val: &'a ConfigValue, d: usize) -> Result<Cow<'a, ConfigValue>, M::Err> {
+  fn resolve_object<'a, M: EvalMode<'a>>(&'a self, obj: &'a CompiledObject, entries: &'a ConfigObject, val: &'a ConfigValue, d: usize) -> Result<Cow<'a, ConfigValue>, M::Err> {
     let fields = self.obj_fields(obj);
     if fields.len() <= 64 {
-      self.resolve_object_with::<M, BUILD, _>(obj, fields, entries, val, d, InlineBits(0))
+      self.resolve_object_with::<M, _>(obj, fields, entries, val, d, InlineBits(0))
     } else {
-      self.resolve_object_with::<M, BUILD, _>(obj, fields, entries, val, d, WideBits(vec![0u64; fields.len().div_ceil(64)]))
+      self.resolve_object_with::<M, _>(obj, fields, entries, val, d, WideBits(vec![0u64; fields.len().div_ceil(64)]))
     }
   }
-  fn resolve_object_with<'a, M: EvalMode<'a>, const BUILD: bool, B: FieldBitSet>(
+  fn resolve_object_with<'a, M: EvalMode<'a>, B: FieldBitSet>(
     &'a self, obj: &'a CompiledObject, fields: &[CompiledField], entries: &'a ConfigObject, val: &'a ConfigValue, d: usize, mut seen: B,
   ) -> Result<Cow<'a, ConfigValue>, M::Err> {
     if M::SILENT && obj.strict && entries.len() > fields.len() {
       return Err(M::err_plain(String::new));
     }
-    let (bytes, mut out, mut first_unknown) = (self.strings.as_bytes(), None::<Vec<(String, ConfigValue)>>, None::<&'a str>);
-    let target_cap = if BUILD { entries.len().max(fields.len()) } else { 0 };
+    let (bytes, mut out, mut first_unknown, target_cap) = (self.strings.as_bytes(), None::<Vec<(String, ConfigValue)>>, None::<&'a str>, entries.len().max(fields.len()));
     for (i, (k, v)) in entries.iter().enumerate() {
       let Some(fi) = obj.find_field(bytes, fields, k) else {
         if obj.strict {
@@ -1021,9 +1066,9 @@ impl CompiledSchema {
           return Err(M::push_seg(e, Seg::Field(slice_str(&self.strings, f.name))));
         }
       } else {
-        match self.resolve_node::<M, BUILD>(f.node, v, d + 1) {
-          Ok(Cow::Owned(u)) if BUILD => clone_entries(&mut out, entries, target_cap)[i].1 = u,
-          Ok(_) => {}
+        match self.resolve_node::<M>(f.node, v, d + 1) {
+          Ok(Cow::Owned(u)) => clone_entries(&mut out, entries, target_cap)[i].1 = u,
+          Ok(Cow::Borrowed(_)) => {}
           Err(e) => return Err(M::push_seg(e, Seg::Field(slice_str(&self.strings, f.name)))),
         }
       }
@@ -1031,21 +1076,18 @@ impl CompiledSchema {
     if let Some(fi) = seen.first_unset::<true>(obj) {
       return Err(M::err_plain(|| format!("missing required field \"{}\"", slice_str(&self.strings, fields[fi].name))));
     }
-    seen.for_each_unset_def(obj, |fi| {
-      let vec = BUILD.then(|| clone_entries(&mut out, entries, target_cap));
-      self.resolve_field_default::<M, BUILD>(fields[fi], vec, d)
-    })?;
+    seen.for_each_unset_def(obj, |fi| self.resolve_field_default::<M>(fields[fi], clone_entries(&mut out, entries, target_cap), d))?;
     if let Some(u) = first_unknown {
       return Err(M::err_plain(|| format!("unknown field \"{u}\"")));
     }
     Ok(out.map_or(Cow::Borrowed(val), |e| Cow::Owned(ConfigValue::Object(ConfigObject::from_unique_entries(e)))))
   }
-  fn resolve_array<'a, M: EvalMode<'a>, const BUILD: bool>(&'a self, a: CompiledArray, arr: &'a [ConfigValue], val: &'a ConfigValue, d: usize) -> Result<Cow<'a, ConfigValue>, M::Err> {
+  fn resolve_array<'a, M: EvalMode<'a>>(&'a self, a: CompiledArray, arr: &'a [ConfigValue], val: &'a ConfigValue, d: usize) -> Result<Cow<'a, ConfigValue>, M::Err> {
     check_arr_len::<M>(arr.len(), a.min_items, a.max_items)?;
     let mut out: Option<Vec<ConfigValue>> = None;
     for (i, item) in arr.iter().enumerate() {
-      let res = self.resolve_node::<M, BUILD>(a.items, item, d + 1).map_err(|e| M::push_seg(e, Seg::Index(i)))?;
-      if BUILD && (out.is_some() || matches!(res, Cow::Owned(_))) {
+      let res = self.resolve_node::<M>(a.items, item, d + 1).map_err(|e| M::push_seg(e, Seg::Index(i)))?;
+      if out.is_some() || matches!(res, Cow::Owned(_)) {
         cow_push(&mut out, arr, i, res.into_owned());
       }
     }
@@ -1056,18 +1098,45 @@ impl CompiledSchema {
     }
     Ok(out.map_or(Cow::Borrowed(val), |v| Cow::Owned(ConfigValue::Array(v))))
   }
-  fn resolve_union<'a, M: EvalMode<'a>, const EXCLUSIVE: bool, const BUILD: bool>(&'a self, uid: u32, v: &'a ConfigValue, d: usize) -> Result<Cow<'a, ConfigValue>, M::Err> {
+  fn resolve_tuple<'a, M: EvalMode<'a>>(&'a self, t: CompiledTuple, arr: &'a [ConfigValue], val: &'a ConfigValue, d: usize) -> Result<Cow<'a, ConfigValue>, M::Err> {
+    check_arr_len::<M>(arr.len(), t.min_items, t.max_items)?;
+    let prefix = self.variant_slice(t.prefix);
+    let mut out: Option<Vec<ConfigValue>> = None;
+    for (i, item) in arr.iter().enumerate() {
+      let node_id = match prefix.get(i) {
+        Some(&id) => id,
+        None if t.rest != NO_UNIQUE => t.rest,
+        None => {
+          if let Some(v) = &mut out {
+            v.push(item.clone());
+          }
+          continue;
+        }
+      };
+      let res = self.resolve_node::<M>(node_id, item, d + 1).map_err(|e| M::push_seg(e, Seg::Index(i)))?;
+      if out.is_some() || matches!(res, Cow::Owned(_)) {
+        cow_push(&mut out, arr, i, res.into_owned());
+      }
+    }
+    if t.unique_items
+      && let Some(dup_idx) = find_duplicate_idx(out.as_deref().unwrap_or(arr))
+    {
+      return Err(M::err_at(Seg::Index(dup_idx), || "duplicate array item".to_owned()));
+    }
+    Ok(out.map_or(Cow::Borrowed(val), |v| Cow::Owned(ConfigValue::Array(v))))
+  }
+  fn resolve_union<'a, M: EvalMode<'a>, const EXCLUSIVE: bool>(&'a self, uid: u32, v: &'a ConfigValue, d: usize) -> Result<Cow<'a, ConfigValue>, M::Err> {
     let u = &self.unions[uid as usize];
     self.eval_union::<M, _, EXCLUSIVE>(
       u,
       v,
       d,
-      |id| self.resolve_node::<Silent, BUILD>(id, v, d + 1).ok(),
-      |id| self.resolve_node::<Silent, false>(id, v, d + 1).is_ok(),
-      |id| self.resolve_node::<Detailed, false>(id, v, d + 1).err(),
+      |id| self.resolve_node::<Silent>(id, v, d + 1).ok(),
+      |id| self.resolve_node::<Silent>(id, v, d + 1).is_ok(),
+      |id| self.resolve_node::<Detailed>(id, v, d + 1).err(),
     )
   }
-  fn resolve_node<'a, M: EvalMode<'a>, const BUILD: bool>(&'a self, node_id: u32, val: &'a ConfigValue, d: usize) -> Result<Cow<'a, ConfigValue>, M::Err> {
+  fn resolve_node<'a, M: EvalMode<'a>>(&'a self, node_id: u32, val: &'a ConfigValue, d: usize) -> Result<Cow<'a, ConfigValue>, M::Err> {
     if !self.has_defaults[node_id as usize] {
       self.validate_node::<M>(node_id, val, d)?;
       return Ok(Cow::Borrowed(val));
@@ -1079,29 +1148,30 @@ impl CompiledSchema {
     let node = self.nodes[node_id as usize];
     match (node, val) {
       (CompiledNode::Optional(_), V::Null) => Ok(Cow::Borrowed(val)),
-      (CompiledNode::Array { items, max_items }, V::Array(arr)) => self.resolve_array::<M, BUILD>(CompiledArray { items, min_items: 0, max_items, unique_items: false }, arr, val, d),
-      (CompiledNode::ArrayEx(aid), V::Array(arr)) => self.resolve_array::<M, BUILD>(self.arrays[aid as usize], arr, val, d),
-      (CompiledNode::Object(obj_idx), V::Object(entries)) => self.resolve_object::<M, BUILD>(&self.objects[obj_idx as usize], entries, val, d),
+      (CompiledNode::Array { items, max_items }, V::Array(arr)) => self.resolve_array::<M>(CompiledArray { items, min_items: 0, max_items, unique_items: false }, arr, val, d),
+      (CompiledNode::ArrayEx(aid), V::Array(arr)) => self.resolve_array::<M>(self.arrays[aid as usize], arr, val, d),
+      (CompiledNode::Tuple(tid), V::Array(arr)) => self.resolve_tuple::<M>(self.tuples[tid as usize], arr, val, d),
+      (CompiledNode::Object(obj_idx), V::Object(entries)) => self.resolve_object::<M>(&self.objects[obj_idx as usize], entries, val, d),
       (CompiledNode::Map(values), V::Object(entries)) => {
         let mut out: Option<Vec<(String, ConfigValue)>> = None;
         for (i, (k, v)) in entries.iter().enumerate() {
-          let res = self.resolve_node::<M, BUILD>(values, v, d + 1).map_err(|e| M::push_seg(e, Seg::Field(k)))?;
-          if BUILD && (out.is_some() || matches!(res, Cow::Owned(_))) {
+          let res = self.resolve_node::<M>(values, v, d + 1).map_err(|e| M::push_seg(e, Seg::Field(k)))?;
+          if out.is_some() || matches!(res, Cow::Owned(_)) {
             cow_push(&mut out, entries, i, (k.clone(), res.into_owned()));
           }
         }
         Ok(out.map_or(Cow::Borrowed(val), |e| Cow::Owned(V::Object(ConfigObject::from_unique_entries(e)))))
       }
-      (CompiledNode::Optional(inner), v) => self.resolve_node::<M, BUILD>(inner, v, d + 1),
-      (CompiledNode::Union(uid), v) => self.resolve_union::<M, false, BUILD>(uid, v, d),
-      (CompiledNode::OneOf(uid), v) => self.resolve_union::<M, true, BUILD>(uid, v, d),
+      (CompiledNode::Optional(inner), v) => self.resolve_node::<M>(inner, v, d + 1),
+      (CompiledNode::Union(uid), v) => self.resolve_union::<M, false>(uid, v, d),
+      (CompiledNode::OneOf(uid), v) => self.resolve_union::<M, true>(uid, v, d),
       (CompiledNode::AllOf(vspan), v) => self.variant_slice(vspan).iter().try_fold(Cow::Borrowed(v), |cur, &var_id| match cur {
-        Cow::Borrowed(bv) => self.resolve_node::<M, BUILD>(var_id, bv, d + 1),
+        Cow::Borrowed(bv) => self.resolve_node::<M>(var_id, bv, d + 1),
         Cow::Owned(owned) => {
           let next = if M::SILENT {
-            self.resolve_node::<Silent, BUILD>(var_id, &owned, d + 1).map_err(|()| M::err_plain(String::new))?
+            self.resolve_node::<Silent>(var_id, &owned, d + 1).map_err(|()| M::err_plain(String::new))?
           } else {
-            self.resolve_node::<Detailed, BUILD>(var_id, &owned, d + 1).map_err(|e| M::err_raw(|| e.into_owned_segs()))?
+            self.resolve_node::<Detailed>(var_id, &owned, d + 1).map_err(|e| M::err_raw(|| e.into_owned_segs()))?
           };
           Ok(Cow::Owned(if let Cow::Owned(nv) = next { nv } else { owned }))
         }
@@ -1116,7 +1186,7 @@ impl CompiledSchema {
     if !self.has_defaults[0] {
       return self.validate(value).map(|()| value.clone());
     }
-    self.resolve_node::<Detailed, true>(0, value, 0).map(Cow::into_owned).map_err(|e| e.into_schema_error())
+    self.resolve_node::<Detailed>(0, value, 0).map(Cow::into_owned).map_err(|e| e.into_schema_error())
   }
 }
 
