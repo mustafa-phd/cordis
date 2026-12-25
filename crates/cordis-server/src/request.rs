@@ -274,19 +274,227 @@ impl Clone for RequestInner {
   }
 }
 
-// 0 = invalid, 1 = valid target byte, 2 = '%'
+// 0 = valid target byte, 1 = '%', 2 = invalid
 const TARGET_BYTE_LUT: [u8; 256] = {
-  let mut t = [0u8; 256];
+  let mut t = [2u8; 256];
   let mut i = 0x21usize;
   while i < 0x7f {
     let b = i as u8;
     if !matches!(b, b'#' | b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}') {
-      t[i] = if b == b'%' { 2 } else { 1 };
+      t[i] = if b == b'%' { 1 } else { 0 };
     }
     i += 1;
   }
   t
 };
+
+#[inline]
+fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
+  let mask = u64::from_ne_bytes([needle; 8]);
+  let (chunks, rem) = haystack.as_chunks::<8>();
+  for (ci, chunk) in chunks.iter().enumerate() {
+    let v = u64::from_ne_bytes(*chunk) ^ mask;
+    let z = v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080;
+    if z != 0 {
+      let base = ci * 8;
+      for (j, &b) in chunk.iter().enumerate() {
+        if b == needle {
+          return Some(base + j);
+        }
+      }
+    }
+  }
+  let tail_start = chunks.len() * 8;
+  for (j, &b) in rem.iter().enumerate() {
+    if b == needle {
+      return Some(tail_start + j);
+    }
+  }
+  None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod params_de {
+  use super::MatchedParams;
+  use serde::de::{self, Deserializer, IntoDeserializer, MapAccess, Visitor};
+  use std::fmt;
+
+  #[derive(Debug)]
+  pub(super) struct ParamDeError(String);
+  impl fmt::Display for ParamDeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.write_str(&self.0)
+    }
+  }
+  impl std::error::Error for ParamDeError {}
+  impl de::Error for ParamDeError {
+    fn custom<T: fmt::Display>(msg: T) -> Self {
+      Self(msg.to_string())
+    }
+  }
+
+  struct Pairs<'a> {
+    inline: [(&'a str, &'a str); 6],
+    len: usize,
+    heap: Vec<(&'a str, &'a str)>,
+  }
+  impl<'a> Pairs<'a> {
+    #[inline]
+    fn collect(params: Option<&'a MatchedParams>, path: &'a str) -> Self {
+      let mut out = Self { inline: [("", ""); 6], len: 0, heap: Vec::new() };
+      if let Some(p) = params {
+        p.for_each_named(path, |k, v| {
+          if !out.heap.is_empty() {
+            out.heap.push((k, v));
+          } else if out.len < out.inline.len() {
+            out.inline[out.len] = (k, v);
+            out.len += 1;
+          } else {
+            out.heap.reserve(out.len + 4);
+            out.heap.extend_from_slice(&out.inline[..out.len]);
+            out.heap.push((k, v));
+          }
+        });
+      }
+      out
+    }
+    #[inline]
+    fn as_slice(&self) -> &[(&'a str, &'a str)] {
+      if self.heap.is_empty() { &self.inline[..self.len] } else { self.heap.as_slice() }
+    }
+  }
+
+  struct StrValDe<'a>(&'a str);
+  macro_rules! parse_prim {
+    ($fn_name:ident, $visit:ident, $ty:ty) => {
+      #[inline]
+      fn $fn_name<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        let v = self.0.parse::<$ty>().map_err(de::Error::custom)?;
+        visitor.$visit(v)
+      }
+    };
+  }
+  impl<'de> Deserializer<'de> for StrValDe<'de> {
+    type Error = ParamDeError;
+    #[inline]
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+      visitor.visit_borrowed_str(self.0)
+    }
+    #[inline]
+    fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+      visitor.visit_borrowed_str(self.0)
+    }
+    #[inline]
+    fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+      visitor.visit_borrowed_str(self.0)
+    }
+    #[inline]
+    fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+      visitor.visit_borrowed_str(self.0)
+    }
+    parse_prim!(deserialize_bool, visit_bool, bool);
+    parse_prim!(deserialize_i8, visit_i8, i8);
+    parse_prim!(deserialize_i16, visit_i16, i16);
+    parse_prim!(deserialize_i32, visit_i32, i32);
+    parse_prim!(deserialize_i64, visit_i64, i64);
+    parse_prim!(deserialize_i128, visit_i128, i128);
+    parse_prim!(deserialize_u8, visit_u8, u8);
+    parse_prim!(deserialize_u16, visit_u16, u16);
+    parse_prim!(deserialize_u32, visit_u32, u32);
+    parse_prim!(deserialize_u64, visit_u64, u64);
+    parse_prim!(deserialize_u128, visit_u128, u128);
+    parse_prim!(deserialize_f32, visit_f32, f32);
+    parse_prim!(deserialize_f64, visit_f64, f64);
+    #[inline]
+    fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+      let mut it = self.0.chars();
+      match (it.next(), it.next()) {
+        (Some(c), None) => visitor.visit_char(c),
+        _ => Err(de::Error::custom("expected a single character")),
+      }
+    }
+    #[inline]
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+      visitor.visit_some(self)
+    }
+    #[inline]
+    fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+      visitor.visit_unit()
+    }
+    #[inline]
+    fn deserialize_unit_struct<V: Visitor<'de>>(self, _name: &'static str, visitor: V) -> Result<V::Value, Self::Error> {
+      visitor.visit_unit()
+    }
+    #[inline]
+    fn deserialize_newtype_struct<V: Visitor<'de>>(self, _name: &'static str, visitor: V) -> Result<V::Value, Self::Error> {
+      visitor.visit_newtype_struct(self)
+    }
+    #[inline]
+    fn deserialize_enum<V: Visitor<'de>>(self, _name: &'static str, _variants: &'static [&'static str], visitor: V) -> Result<V::Value, Self::Error> {
+      visitor.visit_enum(self.0.into_deserializer())
+    }
+    serde::forward_to_deserialize_any! { bytes byte_buf seq tuple tuple_struct map struct ignored_any }
+  }
+
+  struct ParamsMap<'a> {
+    pairs: &'a [(&'a str, &'a str)],
+    idx: usize,
+  }
+  impl<'de> MapAccess<'de> for ParamsMap<'de> {
+    type Error = ParamDeError;
+    #[inline]
+    fn next_key_seed<K: de::DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
+      if self.idx >= self.pairs.len() {
+        return Ok(None);
+      }
+      seed.deserialize(StrValDe(self.pairs[self.idx].0)).map(Some)
+    }
+    #[inline]
+    fn next_value_seed<V: de::DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
+      let val = self.pairs[self.idx].1;
+      self.idx += 1;
+      seed.deserialize(StrValDe(val))
+    }
+    #[inline]
+    fn size_hint(&self) -> Option<usize> {
+      Some(self.pairs.len() - self.idx)
+    }
+  }
+
+  struct ParamsDe<'a>(&'a [(&'a str, &'a str)]);
+  impl<'de> Deserializer<'de> for ParamsDe<'de> {
+    type Error = ParamDeError;
+    #[inline]
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+      visitor.visit_map(ParamsMap { pairs: self.0, idx: 0 })
+    }
+    #[inline]
+    fn deserialize_newtype_struct<V: Visitor<'de>>(self, _name: &'static str, visitor: V) -> Result<V::Value, Self::Error> {
+      visitor.visit_newtype_struct(self)
+    }
+    #[inline]
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+      visitor.visit_some(self)
+    }
+    #[inline]
+    fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+      visitor.visit_unit()
+    }
+    #[inline]
+    fn deserialize_unit_struct<V: Visitor<'de>>(self, _name: &'static str, visitor: V) -> Result<V::Value, Self::Error> {
+      visitor.visit_unit()
+    }
+    serde::forward_to_deserialize_any! {
+      bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf seq tuple tuple_struct map struct enum identifier ignored_any
+    }
+  }
+
+  #[inline]
+  pub(super) fn deserialize<T: de::DeserializeOwned>(params: Option<&MatchedParams>, path: &str) -> Result<T, ParamDeError> {
+    let pairs = Pairs::collect(params, path);
+    T::deserialize(ParamsDe(pairs.as_slice()))
+  }
+}
 
 #[derive(Clone)]
 pub struct Request {
@@ -359,7 +567,7 @@ impl Request {
     fn limit_to_usize(lim: BodyLimit) -> usize => match lim { BodyLimit::Bytes(n) => n, BodyLimit::Unlimited => 0 };
     #[inline]
     fn build(method: Cow<'static, str>, url: String, headers: Headers, body: IncomingBody, lim: BodyLimit, remote_ip: Option<std::net::IpAddr>) -> Self => {
-      let path_len = url.as_bytes().iter().position(|&b| b == b'?').unwrap_or(url.len());
+      let path_len = find_byte_swar(url.as_bytes(), b'?').unwrap_or(url.len());
       Self { inner: Arc::new(Self::new_inner(method, url, path_len, headers, body, Self::limit_to_usize(lim), remote_ip)), #[cfg(not(target_arch = "wasm32"))] params: None }
     };
   }
@@ -370,15 +578,18 @@ impl Request {
     if bytes.is_empty() {
       return false;
     }
-    let mut has_pct = false;
-    for &c in bytes {
-      match TARGET_BYTE_LUT[c as usize] {
-        1 => {}
-        2 => has_pct = true,
-        _ => return false,
-      }
+    let mut acc = 0u8;
+    let (chunks, rem) = bytes.as_chunks::<4>();
+    for c in chunks {
+      acc |= TARGET_BYTE_LUT[c[0] as usize] | TARGET_BYTE_LUT[c[1] as usize] | TARGET_BYTE_LUT[c[2] as usize] | TARGET_BYTE_LUT[c[3] as usize];
     }
-    if has_pct && cordis_http::decode_percent_strict(t).is_err() {
+    for &c in rem {
+      acc |= TARGET_BYTE_LUT[c as usize];
+    }
+    if (acc & 2) != 0 {
+      return false;
+    }
+    if (acc & 1) != 0 && cordis_http::decode_percent_strict(t).is_err() {
       return false;
     }
     if bytes[0] == b'/' && m.as_bytes() != b"CONNECT" {
@@ -401,14 +612,27 @@ impl Request {
     pub fn path(&self) -> &str => &self.inner.url[..self.inner.path_len];
     pub fn query_param(&self, key: &str) -> Option<&str> => {
       if self.inner.path_len == self.inner.url.len() { return None; }
-      let raw = &self.inner.url[self.inner.path_len + 1..];
-      if self.inner.lazy.get().and_then(|l| l.query.get()).is_none() && !raw.as_bytes().iter().any(|&b| b == b'%' || b == b'+') {
+      if self.inner.lazy.get().and_then(|l| l.query.get()).is_none() {
+        let raw = &self.inner.url[self.inner.path_len + 1..];
+        let mut saw_encoded_key = false;
+        let mut fallback = false;
         for part in raw.split('&') {
           if part.is_empty() { continue; }
           let (k, v) = part.split_once('=').unwrap_or((part, ""));
-          if k == key { return Some(v); }
+          if !saw_encoded_key && k == key {
+            if !v.as_bytes().iter().any(|&b| b == b'%' || b == b'+') {
+              return Some(v);
+            }
+            fallback = true;
+            break;
+          }
+          if !saw_encoded_key && k.as_bytes().iter().any(|&b| b == b'%' || b == b'+') {
+            saw_encoded_key = true;
+          }
         }
-        return None;
+        if !saw_encoded_key && !fallback {
+          return None;
+        }
       }
       let q = self.query();
       if q.len() <= 12 {
@@ -441,13 +665,7 @@ impl Request {
     pub fn param(&self, _k: &str) -> Option<&str> => None;
     pub fn param_as[T: FromStr](&self, key: &str) -> Res<T> where [T::Err: Display] => self.param(key).ok_or_else(|| ServerError::bad_request(format!("missing route parameter: {key}")).with_code("INVALID_PARAM"))?.parse::<T>().map_err(|e| ServerError::bad_request(format!("invalid route parameter '{key}': {e}")).with_code("INVALID_PARAM"));
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn params_as[T: DeserializeOwned](&self) -> Res<T> => {
-      let mut ser = url::form_urlencoded::Serializer::new(String::new());
-      if let Some(p) = self.active_params() {
-        p.for_each_named(self.path(), |k, v| { ser.append_pair(k, v); });
-      }
-      serde_urlencoded::from_str(&ser.finish()).map_err(|e| ServerError::bad_request(e.to_string()).with_code("INVALID_PARAM"))
-    };
+    pub fn params_as[T: DeserializeOwned](&self) -> Res<T> => params_de::deserialize(self.active_params(), self.path()).map_err(|e| ServerError::bad_request(e.to_string()).with_code("INVALID_PARAM"));
     #[cfg(target_arch = "wasm32")]
     pub fn params_as[T: DeserializeOwned](&self) -> Res<T> => serde_urlencoded::from_str("").map_err(|e| ServerError::bad_request(e.to_string()).with_code("INVALID_PARAM"));
     pub fn insert_ext[T: Send + Sync + 'static](&self, value: T) -> Option<Arc<T>> => write(&self.lazy().extensions.0).get_or_insert_with(HashMap::new).insert(TypeId::of::<T>(), Arc::new(value)).and_then(|p| p.downcast::<T>().ok());
@@ -463,8 +681,28 @@ impl Request {
     pub(crate) fn with_params_arc(&self, params: Arc<MatchedParams>) -> Self => Self { inner: Arc::clone(&self.inner), params: Some(params) };
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]
-    pub(crate) fn set_body_limit(&self, lim: BodyLimit) => { self.inner.body_limit.store(Self::limit_to_usize(lim), Ordering::Release); };
-    pub fn cookie(&self, name: &str) -> Option<&str> => self.cookies().get(name).map(String::as_str);
+    pub(crate) fn set_body_limit(&self, lim: BodyLimit) => {
+      let n = Self::limit_to_usize(lim);
+      if self.inner.body_limit.load(Ordering::Relaxed) != n {
+        self.inner.body_limit.store(n, Ordering::Release);
+      }
+    };
+    pub fn cookie(&self, name: &str) -> Option<&str> => {
+      if name.is_empty() { return None; }
+      if let Some(map) = self.inner.lazy.get().and_then(|l| l.cookies.get()) {
+        return map.get(name).map(String::as_str);
+      }
+      for header in self.inner.headers.get_all_iter("cookie") {
+        for part in header.split(';') {
+          if let Some((k, v)) = part.split_once('=')
+            && http::trim_http_ows(k) == name
+          {
+            return Some(http::trim_http_ows(v).trim_matches('"'));
+          }
+        }
+      }
+      None
+    };
     fn effective_body_limit(&self) -> Option<usize> => { let n = self.inner.body_limit.load(Ordering::Acquire); (n > 0).then_some(n) };
     fn take_body(&self) -> IncomingBody => std::mem::replace(&mut *lock(&self.inner.body), IncomingBody::Consumed);
     pub fn query(&self) -> &[(String, String)] => if self.inner.path_len == self.inner.url.len() { &[] } else { self.lazy().query.get_or_init(|| url::form_urlencoded::parse(&self.inner.url.as_bytes()[self.inner.path_len + 1..]).into_owned().collect()) };

@@ -1,4 +1,4 @@
-use super::{ActiveGuard, DispatchSnapshot, Res, RouteEntry, RouteNext, RouteOut, ServerState, run_mw_chain, run_on_send_hooks, run_pre_handlers};
+use super::{ActiveGuard, DispatchSnapshot, Res, RouteEntry, RouteNext, RouteOut, ServerState, run_on_send_hooks, run_pre_handlers};
 use crate::events::*;
 #[cfg(feature = "compression")]
 use crate::http::compression::{apply_compression_headers, compress_bytes_inner_native, compress_stream_inner_native, select_compression};
@@ -10,8 +10,6 @@ use crate::{Headers, NativeBytes};
 use bytes::Bytes;
 #[cfg(feature = "compression")]
 use cordis_core::lock::into_inner;
-#[cfg(feature = "json")]
-use cordis_http::NativeBytesWriter;
 use futures_util::{FutureExt, future::BoxFuture};
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -114,7 +112,7 @@ pub(super) async fn execute_http_pipeline_native(state: &Arc<ServerState>, snap:
       .await;
     }
   }
-  let (mut data, mut native) = res.finalize_native();
+  let (mut data, mut native) = res.into_native();
   if !state.security_headers.is_empty() || (state.request_id_header.is_some() && req_id_val.is_some()) {
     let req_pair = state.request_id_header.as_ref().zip(req_id_val.as_ref());
     data.headers.set_ntex_if_absent_batch(req_pair, &state.security_headers);
@@ -468,12 +466,23 @@ async fn dispatch_http_request(state: &Arc<ServerState>, snap: &Arc<DispatchSnap
   Ok(())
 }
 
+struct GlobalMwCtx {
+  state: Arc<ServerState>,
+  snap: Arc<DispatchSnapshot>,
+  req: Request,
+  res: Response,
+  dl: RequestDeadline,
+}
+fn run_global_mw_step(ctx: Arc<GlobalMwCtx>, idx: usize) -> RouteOut {
+  if let Some(mw) = ctx.snap.global_hooks.middlewares.get(idx) {
+    let next_ctx = Arc::clone(&ctx);
+    mw(ctx.req.clone(), ctx.res.clone(), Arc::new(move || run_global_mw_step(Arc::clone(&next_ctx), idx + 1)))
+  } else {
+    Box::pin(async move { dispatch_route_and_fallbacks(&ctx.state, &ctx.snap, &ctx.req, &ctx.res, &ctx.dl).await })
+  }
+}
 fn run_global_mw_chain(state: Arc<ServerState>, snap: Arc<DispatchSnapshot>, req: Request, res: Response, dl: RequestDeadline) -> RouteOut {
-  let mws = Arc::clone(&snap.global_hooks.middlewares);
-  run_mw_chain(mws, req, res, move |req, res| {
-    let (state, snap, dl) = (Arc::clone(&state), Arc::clone(&snap), dl.clone());
-    Box::pin(async move { dispatch_route_and_fallbacks(&state, &snap, &req, &res, &dl).await })
-  })
+  run_global_mw_step(Arc::new(GlobalMwCtx { state, snap, req, res, dl }), 0)
 }
 
 fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
@@ -495,28 +504,6 @@ fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
   })
 }
 
-#[cfg(feature = "json")]
-#[derive(serde::Serialize)]
-struct ProblemDetailsPayload<'a> {
-  #[serde(rename = "type")]
-  kind: &'static str,
-  title: &'static str,
-  status: u16,
-  detail: &'a str,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  code: Option<&'a str>,
-}
-
-#[cfg(feature = "json")]
-#[derive(serde::Serialize)]
-struct LegacyErrorPayload<'a> {
-  status: u16,
-  message: &'a str,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  code: Option<&'a str>,
-}
-
-#[cfg(not(feature = "json"))]
 fn push_json_str(out: &mut ntex::util::BytesMut, s: &str) {
   const HEX: &[u8; 16] = b"0123456789abcdef";
   out.extend_from_slice(b"\"");
@@ -550,9 +537,10 @@ fn push_json_str(out: &mut ntex::util::BytesMut, s: &str) {
   out.extend_from_slice(b"\"");
 }
 
-#[cfg(not(feature = "json"))]
-fn write_error_json(format: ErrorFormat, status: u16, msg: &str, code: Option<&str>) -> (NativeBytes, &'static str) {
-  let mut out = ntex::util::BytesMut::with_capacity(128 + msg.len());
+fn write_error_json(format: ErrorFormat, status: u16, msg: &str, code: Option<&str>) -> (NativeBytes, ntex::http::header::HeaderValue) {
+  const CT_PROBLEM: ntex::http::header::HeaderValue = ntex::http::header::HeaderValue::from_static("application/problem+json");
+  const CT_JSON: ntex::http::header::HeaderValue = ntex::http::header::HeaderValue::from_static("application/json");
+  let mut out = ntex::util::BytesMut::with_capacity(96 + msg.len());
   let mut status_buf = [0u8; 20];
   let status_bytes = cordis_integrity::ascii::fmt_u64(u64::from(status), &mut status_buf);
   let ct = match format {
@@ -568,7 +556,7 @@ fn write_error_json(format: ErrorFormat, status: u16, msg: &str, code: Option<&s
         push_json_str(&mut out, c);
       }
       out.extend_from_slice(b"}");
-      "application/problem+json"
+      CT_PROBLEM
     }
     ErrorFormat::Legacy => {
       out.extend_from_slice(b"{\"status\":");
@@ -580,7 +568,7 @@ fn write_error_json(format: ErrorFormat, status: u16, msg: &str, code: Option<&s
         push_json_str(&mut out, c);
       }
       out.extend_from_slice(b"}");
-      "application/json"
+      CT_JSON
     }
   };
   (out.freeze(), ct)
@@ -617,22 +605,6 @@ async fn handle_error(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &R
       (500, if state.config.expose_internal_errors { err.to_string() } else { default_status_message(500).into() }, Some("INTERNAL_ERROR".into()), vec![])
     }
   };
-  #[cfg(feature = "json")]
-  let (body, ct) = {
-    let mut w = NativeBytesWriter::default();
-    let ct = match state.config.error_format {
-      ErrorFormat::ProblemDetails => {
-        let _ = serde_json::to_writer(&mut w, &ProblemDetailsPayload { kind: "about:blank", title: default_status_message(status), status, detail: &msg, code: code.as_deref() });
-        "application/problem+json"
-      }
-      ErrorFormat::Legacy => {
-        let _ = serde_json::to_writer(&mut w, &LegacyErrorPayload { status, message: &msg, code: code.as_deref() });
-        "application/json"
-      }
-    };
-    (w.0.freeze(), ct)
-  };
-  #[cfg(not(feature = "json"))]
   let (body, ct) = write_error_json(state.config.error_format, status, &msg, code.as_deref());
   res.finish_native_with(
     |d| {
@@ -640,7 +612,7 @@ async fn handle_error(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &R
       for (k, v) in extra {
         d.headers.append_sanitized(&k, &v);
       }
-      d.headers.set_str("content-type", ct);
+      d.headers.set_ntex_header(ntex::http::header::CONTENT_TYPE, ct);
     },
     (!body.is_empty()).then_some(NativeBody::Bytes(body)),
   );

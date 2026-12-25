@@ -13,7 +13,8 @@ pub fn select_compression(cfg: &CompressionConfig, status: u16, ae: Option<&str>
   if h.contains_ntex(&ntex::http::header::CACHE_CONTROL) && h.get_all_iter("cache-control").any(|c| c.as_bytes().windows(12).any(|w| w.eq_ignore_ascii_case(b"no-transform"))) {
     return None;
   }
-  let m = super::trim_http_ows(h.get_ntex_first(&ntex::http::header::CONTENT_TYPE)?.split(';').next()?);
+  let ct = h.get_ntex_first(&ntex::http::header::CONTENT_TYPE)?;
+  let m = super::trim_http_ows(ct.split_once(';').map_or(ct, |(head, _)| head));
   if m.is_empty() || m.eq_ignore_ascii_case("text/event-stream") {
     return None;
   }
@@ -21,11 +22,11 @@ pub fn select_compression(cfg: &CompressionConfig, status: u16, ae: Option<&str>
   let ok = match cfg.mime_types.as_ref() {
     Some(r) => r.iter().any(|x| x == "*" || x == "*/*" || m.eq_ignore_ascii_case(x)),
     None => {
-      (b.len() >= 5 && b[..5].eq_ignore_ascii_case(b"text/"))
-        || (b.len() == 16 && b.eq_ignore_ascii_case(b"application/json"))
+      matches!(b, b"application/json" | b"text/html" | b"text/plain" | b"application/javascript" | b"text/css" | b"application/xml" | b"application/wasm")
+        || (b.len() >= 5 && b[..5].eq_ignore_ascii_case(b"text/"))
+        || (b.len() == 16 && (b.eq_ignore_ascii_case(b"application/json") || b.eq_ignore_ascii_case(b"application/wasm")))
         || (b.len() == 22 && b.eq_ignore_ascii_case(b"application/javascript"))
         || (b.len() == 15 && b.eq_ignore_ascii_case(b"application/xml"))
-        || (b.len() == 16 && b.eq_ignore_ascii_case(b"application/wasm"))
         || (b.len() >= 5 && b[b.len() - 5..].eq_ignore_ascii_case(b"+json"))
         || (b.len() >= 4 && b[b.len() - 4..].eq_ignore_ascii_case(b"+xml"))
     }

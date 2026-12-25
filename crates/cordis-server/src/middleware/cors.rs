@@ -34,12 +34,57 @@ impl Default for CorsConfig {
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn is_valid_simple_dns_origin(origin: &str) -> bool {
+  let Some(auth) = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://")) else { return false };
+  let (host, port) = match auth.as_bytes().iter().position(|&b| b == b':') {
+    Some(i) => (&auth[..i], Some(&auth[i + 1..])),
+    None => (auth, None),
+  };
+  if let Some(p) = port {
+    if p.is_empty() || p.len() > 5 {
+      return false;
+    }
+    let mut v = 0u32;
+    for &b in p.as_bytes() {
+      let d = b.wrapping_sub(b'0');
+      if d > 9 {
+        return false;
+      }
+      v = v * 10 + d as u32;
+    }
+    if v > u16::MAX as u32 {
+      return false;
+    }
+  }
+  let hb = host.as_bytes();
+  if hb.is_empty() || hb.len() > 253 || hb[0] == b'.' || hb[hb.len() - 1] == b'.' {
+    return false;
+  }
+  let (mut label_start, mut last_label_start) = (0usize, 0usize);
+  for (i, &b) in hb.iter().enumerate() {
+    if b == b'.' {
+      let l = i - label_start;
+      if l == 0 || l > 63 || hb[label_start] == b'-' || hb[i - 1] == b'-' {
+        return false;
+      }
+      label_start = i + 1;
+      last_label_start = label_start;
+    } else if !(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+      return false;
+    }
+  }
+  let last_len = hb.len() - last_label_start;
+  last_len > 0 && last_len <= 63 && hb[last_label_start].is_ascii_lowercase() && hb[hb.len() - 1] != b'-'
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 enum CompiledOrigin {
   Any,
   Reflect,
   Exact(Box<str>, Option<ntex::http::header::HeaderValue>),
   SmallList(Box<[(Box<str>, ntex::http::header::HeaderValue)]>),
-  MapList(std::collections::HashMap<Box<str>, ntex::http::header::HeaderValue>),
+  MapList(std::collections::HashMap<Box<str>, ntex::http::header::HeaderValue, cordis_core::FastBuildHasher>),
 }
 #[cfg(not(target_arch = "wasm32"))]
 struct CompiledCors {
@@ -73,7 +118,7 @@ impl CompiledCors {
         CompiledOrigin::SmallList(v.into_boxed_slice())
       }
       OriginPolicy::List(l) => {
-        let mut m = std::collections::HashMap::with_capacity(l.len());
+        let mut m = std::collections::HashMap::with_capacity_and_hasher(l.len(), cordis_core::FastBuildHasher::default());
         for o in l {
           if let Some(hv) = Self::to_hv(&o) {
             m.insert(o.into_boxed_str(), hv);
@@ -108,12 +153,13 @@ impl CompiledCors {
       CompiledOrigin::SmallList(l) => l.iter().find_map(|(k, hv)| (k.as_ref() == origin).then(|| hv.clone())),
       CompiledOrigin::MapList(m) => m.get(origin).cloned(),
       CompiledOrigin::Reflect => {
-        let ok = !origin.is_empty()
-          && !origin.bytes().any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b',' | b'\\' | b'@' | b'?' | b'#'))
-          && origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://")).is_some_and(|a| !a.is_empty() && !a.contains('/'))
-          && url::Url::parse(origin).is_ok_and(|u| {
-            matches!(u.scheme(), "http" | "https") && u.has_host() && u.username().is_empty() && u.password().is_none() && u.path() == "/" && u.query().is_none() && u.fragment().is_none()
-          });
+        let ok = is_valid_simple_dns_origin(origin)
+          || (!origin.is_empty()
+            && !origin.bytes().any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b',' | b'\\' | b'@' | b'?' | b'#'))
+            && origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://")).is_some_and(|a| !a.is_empty() && !a.contains('/'))
+            && url::Url::parse(origin).is_ok_and(|u| {
+              matches!(u.scheme(), "http" | "https") && u.has_host() && u.username().is_empty() && u.password().is_none() && u.path() == "/" && u.query().is_none() && u.fragment().is_none()
+            }));
         ok.then(|| ntex::http::header::HeaderValue::from_bytes(origin.as_bytes()).ok()).flatten()
       }
     }
