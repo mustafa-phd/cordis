@@ -637,6 +637,11 @@ impl Parsed {
     }
     Ok(base)
   }
+  fn trust_keys(&self, mut base: Vec<String>) -> Vec<String> {
+    base.extend(self.list("trust-key"));
+    base.extend(self.list("trust-store"));
+    base
+  }
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 str_enum! { #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum GraphFormat { Dot => "dot" | "graphviz", Mermaid => "mermaid" | "mmd", Postcard => "postcard" } err: "unsupported graph format" }
@@ -797,23 +802,18 @@ pub fn parse_args(args: &[String], base: WorkerConfig) -> Result<CliAction, CliE
         env,
       })))
     }
-    "build" => {
-      let mut trust_keys = base.trust_keys;
-      trust_keys.extend(p.list("trust-key"));
-      trust_keys.extend(p.list("trust-store"));
-      Ok(CliAction::Build(BuildOptions {
-        path,
-        build: p.build_opts(c)?,
-        env,
-        config_overrides: merge_overrides(base.config_overrides, &p, c)?,
-        plugins: p.list("plugin"),
-        trust_keys,
-        allow_unsigned_wasm: base.allow_unsigned_wasm || p.fl("allow-unsigned-wasm"),
-        json: p.fl("json"),
-        watch: p.fl("watch"),
-        run: p.fl("run"),
-      }))
-    }
+    "build" => Ok(CliAction::Build(BuildOptions {
+      path,
+      build: p.build_opts(c)?,
+      env,
+      config_overrides: merge_overrides(base.config_overrides, &p, c)?,
+      plugins: p.list("plugin"),
+      trust_keys: p.trust_keys(base.trust_keys),
+      allow_unsigned_wasm: base.allow_unsigned_wasm || p.fl("allow-unsigned-wasm"),
+      json: p.fl("json"),
+      watch: p.fl("watch"),
+      run: p.fl("run"),
+    })),
     "info" => Ok(CliAction::Info(InfoOptions {
       config_path: path,
       log_level: p.sopt("log-level").or(base.log_level),
@@ -846,15 +846,12 @@ pub fn parse_args(args: &[String], base: WorkerConfig) -> Result<CliAction, CliE
     "doctor" => {
       let (fix, dry_run) = (p.fl("fix"), p.fl("dry-run"));
       ensure(!dry_run || fix, || syn(c, "`--dry-run` requires `--fix`"))?;
-      let mut trust_keys = base.trust_keys;
-      trust_keys.extend(p.list("trust-key"));
-      trust_keys.extend(p.list("trust-store"));
       let target = p.opt("target").map(|t| validate_wasm_build_target(t).map(str::to_owned).map_err(|e| syn(c, e))).transpose()?;
       Ok(CliAction::Doctor(DoctorOptions {
         path,
         target,
         extra_plugins: p.wasm(c, base.wasm_plugins)?,
-        trust_keys,
+        trust_keys: p.trust_keys(base.trust_keys),
         allow_unsigned_wasm: base.allow_unsigned_wasm || p.fl("allow-unsigned-wasm"),
         env,
         config_overrides: merge_overrides(base.config_overrides, &p, c)?,
@@ -881,22 +878,14 @@ pub fn parse_args(args: &[String], base: WorkerConfig) -> Result<CliAction, CliE
       manifest_path: p.sopt("manifest"),
     })),
     "sign-ledger" => Ok(CliAction::SignLedger(SignLedgerOptions { ledger_path: p.req(c, 0, "missing required <ledger> path")?, secret_key_path: req_key()?, out_path: p.sopt("out") })),
-    "verify-ledger" => {
-      let mut trust_keys = p.list("trust-key");
-      trust_keys.extend(p.list("trust-store"));
-      Ok(CliAction::VerifyLedger(VerifyLedgerOptions { ledger_path: p.req(c, 0, "missing required <ledger> path")?, sig_path: p.sopt("sig"), trust_keys }))
-    }
-    "verify-wasm" => {
-      let mut trust_keys = p.list("trust-key");
-      trust_keys.extend(p.list("trust-store"));
-      Ok(CliAction::VerifyWasm(VerifyWasmOptions {
-        wasm_path: p.req(c, 0, "missing required <wasm> path")?,
-        sig_path: p.sopt("sig"),
-        trust_keys,
-        plugin_name: p.sopt("plugin-name"),
-        manifest_path: p.sopt("manifest"),
-      }))
-    }
+    "verify-ledger" => Ok(CliAction::VerifyLedger(VerifyLedgerOptions { ledger_path: p.req(c, 0, "missing required <ledger> path")?, sig_path: p.sopt("sig"), trust_keys: p.trust_keys(Vec::new()) })),
+    "verify-wasm" => Ok(CliAction::VerifyWasm(VerifyWasmOptions {
+      wasm_path: p.req(c, 0, "missing required <wasm> path")?,
+      sig_path: p.sopt("sig"),
+      trust_keys: p.trust_keys(Vec::new()),
+      plugin_name: p.sopt("plugin-name"),
+      manifest_path: p.sopt("manifest"),
+    })),
     "wit" => {
       if let Some(sub) = p.pos.first()
         && sub != "export"

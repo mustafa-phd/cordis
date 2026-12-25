@@ -590,8 +590,9 @@ impl WasmHmr {
       (cur_sig, cur_man, resolved)
     })
     .await;
-    let Ok((cur_sig_digest, cur_manifest_digest, resolved_manifest)) = prep_res else {
-      return mk_err(&fallback_name, ReloadErrorPhase::Compile, format!("reload preparation task failed: {}", prep_res.unwrap_err()), vec![]);
+    let (cur_sig_digest, cur_manifest_digest, resolved_manifest) = match prep_res {
+      Ok(v) => v,
+      Err(err) => return mk_err(&fallback_name, ReloadErrorPhase::Compile, format!("reload preparation task failed: {err}"), vec![]),
     };
     let (sig_unchanged, manifest_unchanged) = (cur_sig_digest == e.sig_digest, cur_manifest_digest == e.manifest_digest);
     let effective_manifest = match resolved_manifest {
@@ -697,6 +698,7 @@ impl WasmHmr {
           }
           #[cfg(feature = "template")]
           if !template_paths.is_empty() {
+            h.reload_template_paths(&template_paths).await;
             let reason = if template_paths.len() == 1 {
               format!("template invalidated: {}", template_paths[0].display())
             } else {
@@ -706,6 +708,29 @@ impl WasmHmr {
           }
         }
         true
+      }
+    })
+    .await;
+  }
+  #[cfg(feature = "template")]
+  async fn reload_template_paths(&self, paths: &[PathBuf]) {
+    let roots: Vec<(PathBuf, PathBuf)> = lock(&self.inner.watches).iter().map(|(w, cached, _)| Self::watcher_roots(w, cached.as_deref())).collect();
+    let caches: Vec<Arc<std::sync::RwLock<cordis_template::TemplateCache>>> = lock(&self.inner.template_caches).values().map(|e| Arc::clone(&e.cache)).collect();
+    if caches.is_empty() {
+      return;
+    }
+    let paths_owned = paths.to_vec();
+    let _ = tokio::task::spawn_blocking(move || {
+      for path in &paths_owned {
+        let norm_path = Self::normalize_watch_path(path);
+        let rel = roots.iter().find_map(|(raw, canon)| norm_path.strip_prefix(canon).or_else(|_| norm_path.strip_prefix(raw)).ok().filter(|p| !p.as_os_str().is_empty())).map(Path::to_path_buf);
+        let Ok(source) = cordis_fs::read_bounded_string(path, crate::MAX_CONFIG_FILE_BYTES) else {
+          continue;
+        };
+        let key = rel.as_deref().unwrap_or(norm_path.as_path());
+        for cache in &caches {
+          let _ = cordis_core::lock::write(cache).reload_source(key, &source);
+        }
       }
     })
     .await;
@@ -768,11 +793,22 @@ impl HmrHttpControl {
     self.sse_permits = Arc::new(tokio::sync::Semaphore::new(max));
     self
   }
+  fn fail_closed(hmr: WasmHmr) -> Self {
+    // Fail-closed sentinel: empty token with non-matching digest so no client can authenticate if OS CSPRNG fails.
+    Self {
+      hmr,
+      auth_token: Arc::from(""),
+      auth_digest: blake3_hash(b"cordis-hmr-csprng-unavailable"),
+      events_cookie_token: Arc::from(""),
+      events_cookie_digest: blake3_hash(b"cordis-hmr-csprng-unavailable"),
+      sse_permits: Arc::new(tokio::sync::Semaphore::new(MAX_HMR_SSE_SUBSCRIBERS)),
+    }
+  }
   pub fn new(hmr: WasmHmr) -> Self {
-    Self::try_new(hmr).expect("OS CSPRNG unavailable for HMR token generation")
+    Self::try_new(hmr.clone()).unwrap_or_else(|_| Self::fail_closed(hmr))
   }
   pub fn with_token(hmr: WasmHmr, token: impl Into<String>) -> Self {
-    Self::try_with_token(hmr, token).expect("OS CSPRNG unavailable for HMR session cookie token generation")
+    Self::try_with_token(hmr.clone(), token).unwrap_or_else(|_| Self::fail_closed(hmr))
   }
   pub fn auth_token(&self) -> &str {
     &self.auth_token

@@ -312,17 +312,63 @@ pub fn run_verify_ledger(o: &VerifyLedgerOptions) -> Result<VerifyLedgerOutput, 
   })?;
   Ok(VerifyLedgerOutput { ledger_path: lp, signature_path: Some(sp), entry_count, head_hash, signer_key_id: Some(cp.key_id) })
 }
+#[derive(Debug)]
+pub(crate) enum WasmSigVerifyError {
+  MissingSignature(String),
+  InvalidSignatureEnvelope(String),
+  SignatureIo(String),
+  VerificationFailed(String),
+}
+impl WasmSigVerifyError {
+  pub(crate) fn message(&self) -> &str {
+    match self {
+      Self::MissingSignature(m) | Self::InvalidSignatureEnvelope(m) | Self::SignatureIo(m) | Self::VerificationFailed(m) => m,
+    }
+  }
+}
+pub(crate) struct VerifiedWasmSig {
+  pub(crate) signature_path: PathBuf,
+  pub(crate) envelope: cordis_package_wasm::WasmSignedEnvelope,
+}
+pub(crate) fn verify_wasm_embedded_signature(
+  store: &cordis_package_wasm::TrustStore, bytes: &[u8], env: &cordis_package_wasm::WasmSignedEnvelope, expected_name: Option<&str>, manifest: Option<&WasmPluginManifest>,
+) -> Result<(), WasmSigVerifyError> {
+  verify_wasm_envelope(store, bytes, env, expected_name, manifest).map(|_| ()).map_err(|e| WasmSigVerifyError::VerificationFailed(e.to_string()))
+}
+pub(crate) fn verify_wasm_bytes_signature(
+  store: &cordis_package_wasm::TrustStore, wasm_path: &Path, bytes: &[u8], explicit_sig_path: Option<&Path>, manifest: Option<&WasmPluginManifest>, expected_name: Option<&str>,
+) -> Result<VerifiedWasmSig, WasmSigVerifyError> {
+  let sp = explicit_sig_path.map_or_else(|| wasm_signature_sidecar_path(wasm_path), Path::to_path_buf);
+  let env = match read_bounded_bytes(&sp, MAX_SIGNATURE_FILE_BYTES) {
+    Ok(sb) => decode_wasm_envelope(&sb).map_err(|e| WasmSigVerifyError::InvalidSignatureEnvelope(e.to_string()))?,
+    Err(err) if err.kind() == std::io::ErrorKind::NotFound && explicit_sig_path.is_none() => match manifest.and_then(|m| m.signature.clone()) {
+      Some(embedded) => embedded,
+      None => return Err(WasmSigVerifyError::MissingSignature(err.to_string())),
+    },
+    Err(err) => return Err(WasmSigVerifyError::SignatureIo(err.to_string())),
+  };
+  verify_wasm_envelope(store, bytes, &env, expected_name, manifest).map_err(|e| WasmSigVerifyError::VerificationFailed(e.to_string()))?;
+  Ok(VerifiedWasmSig { signature_path: sp, envelope: env })
+}
 pub fn run_verify_wasm(o: &VerifyWasmOptions) -> Result<VerifyWasmOutput, String> {
   ensure(!(o.trust_keys.is_empty()), || "missing required `--trust-key <path>` to verify WASM signature".to_owned())?;
   let wp = PathBuf::from(&o.wasm_path);
   let bytes = read_valid_wasm(&wp)?;
   let manifest = load_sign_or_verify_manifest(&wp, o.manifest_path.as_deref())?;
-  let sp = o.sig_path.as_deref().map_or_else(|| wasm_signature_sidecar_path(&wp), PathBuf::from);
-  let env = decode_wasm_envelope(&read_bounded_bytes(&sp, MAX_SIGNATURE_FILE_BYTES).map_err(|e| format!("read sig: {e}"))?).map_err(|e| format!("invalid sig: {e}"))?;
   let store = load_trust_store_from_paths(&o.trust_keys, None)?;
   let expected_name = resolve_wasm_plugin_name_with_manifest(&wp, o.plugin_name.as_deref(), manifest.as_ref(), None);
-  verify_wasm_envelope(&store, &bytes, &env, expected_name.as_deref(), manifest.as_ref()).map_err(|e| format!("verify failed: {e}"))?;
-  Ok(VerifyWasmOutput { wasm_path: wp, signature_path: sp, digest: env.body.artifact_digest, signer_key_id: env.key_id, plugin_name: env.body.plugin_name })
+  let verified = verify_wasm_bytes_signature(&store, &wp, &bytes, o.sig_path.as_deref().map(Path::new), manifest.as_ref(), expected_name.as_deref()).map_err(|e| match e {
+    WasmSigVerifyError::MissingSignature(m) | WasmSigVerifyError::SignatureIo(m) => format!("read sig: {m}"),
+    WasmSigVerifyError::InvalidSignatureEnvelope(m) => format!("invalid sig: {m}"),
+    WasmSigVerifyError::VerificationFailed(m) => format!("verify failed: {m}"),
+  })?;
+  Ok(VerifyWasmOutput {
+    wasm_path: wp,
+    signature_path: verified.signature_path,
+    digest: verified.envelope.body.artifact_digest,
+    signer_key_id: verified.envelope.key_id,
+    plugin_name: verified.envelope.body.plugin_name,
+  })
 }
 
 fn read_valid_wasm(p: &Path) -> Result<Vec<u8>, String> {

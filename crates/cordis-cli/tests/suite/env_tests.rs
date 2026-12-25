@@ -1,3 +1,4 @@
+#[cfg(feature = "runtime")]
 use crate::common::{TestProject, cfg_val};
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 use cordis_cli::wasm_bridges::ServerRouteRegistry;
@@ -1209,8 +1210,6 @@ async fn p1_builtin_env_service_anchors_relative_env_dir_and_rejects_escape() {
     None,
     #[cfg(feature = "template")]
     None,
-    #[cfg(feature = "http")]
-    None,
   );
   let comp = map.get("@cordisjs/env").expect("registered");
   let decl = parse_yaml("envDir: config\n").value;
@@ -2202,4 +2201,23 @@ async fn worker_config_wasm_profile_auto_sizes_when_none_and_clamps_when_explici
   assert_eq!(rt_clamped.wasm_loader().limits().max_memory_bytes, WasmResourceLimits::from_profile(WasmResourceProfile::Minimal).max_memory_bytes);
   assert_eq!(rt_clamped.wasm_loader().limits().max_payload_bytes, WasmResourceLimits::from_profile(WasmResourceProfile::Minimal).max_payload_bytes);
   rt_clamped.shutdown().await;
+}
+
+#[test]
+fn env_expander_exceeding_memo_cap_preserves_expanded_values() {
+  use std::fmt::Write as _;
+  let mut dotenv = String::new();
+  // Fill 4,095 entries so memo_vals has 4,095 entries before TARGET is evaluated.
+  // Evaluating TARGET=${REF_1}_${REF_2} memoizes REF_1 (reaching 4,096) and then
+  // expands REF_2 past the memo cap; REF_2 must still resolve to "second" (not "").
+  for i in 0..4_095 {
+    let _ = writeln!(dotenv, "K_{i}=v_{i}");
+  }
+  dotenv.push_str("TARGET=${REF_1}_${REF_2}\nREF_1=first\nREF_2=second\n");
+  let reader = MemReader::from_files(&[(".env", &dotenv)]);
+  let loaded = load_default(&reader, &BTreeMap::new()).expect("load env hitting memo cap during lookup_ref");
+  assert_eq!(loaded.env.get("K_0"), Some("v_0"));
+  assert_eq!(loaded.env.get("K_4094"), Some("v_4094"));
+  assert_eq!(loaded.env.get("REF_1"), Some("first"));
+  assert_eq!(loaded.env.get("TARGET"), Some("first_second"), "lookup_ref past 4096 memo cap must return owned expanded value instead of empty string");
 }

@@ -11,7 +11,6 @@ use cordis_cli::{
 };
 #[cfg(unix)]
 use cordis_cli::{CliOutputOptions, ComponentMap, DevExec, Include, IncludeConfig, PluginBuildOutcome, build_all_plugins_with_signing_and_env, extract_process_env, load_cli_env_for_config};
-#[cfg(feature = "hmr")]
 use cordis_cli::{DevOptions, run_dev};
 #[cfg(unix)]
 use cordis_core::Context;
@@ -28,7 +27,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(unix)]
 use std::sync::Arc;
-#[cfg(feature = "hmr")]
 use std::time::Duration;
 
 const VALID_COMPONENT_WASM: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];

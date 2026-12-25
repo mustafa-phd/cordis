@@ -10,10 +10,10 @@ use crate::wasm_host::{builtin_config_schema, load_confined_sidecar_manifest, lo
 use crate::yaml::{YamlError, dump_json, dump_yaml, parse_yaml, validate_mode_name};
 use crate::{
   CANONICAL_WASI_CLOUD_WIT_FILES, CANONICAL_WASI_CLOUD_WORLD_WIT, CANONICAL_WASI_HTTP_PROXY_WIT, CORDIS_PLUGIN_WIT_V1_0_0, CORDIS_VERSION, DEFAULT_SECRET_KEY_PATH, GROUP_NAME, MAX_CONFIG_FILE_BYTES,
-  MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, REDACTED_VALUE, SUPPORTED_WIT_WORLDS, WASM_POLICY_STATUS, encode_postcard, read_bounded_bytes, read_bounded_string,
+  MAX_WASM_FILE_BYTES, REDACTED_VALUE, SUPPORTED_WIT_WORLDS, WASM_POLICY_STATUS, encode_postcard, read_bounded_bytes, read_bounded_string,
 };
 use cordis_fs::{parent_dir_or_dot as base_dir, resolve_relative_path as resolve_rel};
-use cordis_package_wasm::{decode_wasm_envelope, is_wasm_path, validate_wasm_component_header, verify_wasm_envelope, wasm_signature_sidecar_path};
+use cordis_package_wasm::{is_wasm_path, validate_wasm_component_header};
 use cordis_spec::SchemaType;
 use cordis_spec::value::ConfigValue;
 use serde::Serialize;
@@ -583,50 +583,41 @@ fn run_doctor_pass(
       let has_sidecar_name = sidecar.as_ref().is_some_and(|(_, m)| !m.name.trim().is_empty());
       let file_stem = p.file_stem().and_then(|s| s.to_str()).filter(|s| !s.trim().is_empty());
       let name_arg = (!has_sidecar_name).then(|| expected_name.as_deref().filter(|n| Some(*n) != file_stem)).flatten().map_or_else(String::new, |n| format!(" --plugin-name {n}"));
-      let mut push_sign_remediation = |err_msg: String, resign: bool| {
-        let verb = if resign { "Re-sign" } else { "Sign" };
-        if let Some(sk_raw) = matched_build.and_then(|(_, b)| b.sign_key.as_deref()) {
-          let sk_path = resolve_rel(base, sk_raw);
-          let cmd = format!("cordis sign-wasm {raw} --key {sk_raw}{name_arg}");
-          checks.push(dcheck_with_fix(&lbl, Fail, err_msg, Some(format!("{verb} `{raw}` with configured ML-DSA-65 secret key `{sk_raw}`")), Some(cmd.clone()), true));
-          if collect_fixes {
-            planned.push(PlannedDoctorFix::SignPlugin { check: lbl.clone(), wasm_path: p.clone(), sign_key_path: sk_path, plugin_name: expected_name.clone(), command: cmd });
+      match crate::signing::verify_wasm_bytes_signature(st, &p, &bytes, None, sidecar.as_ref().map(|(_, m)| m), expected_name.as_deref()) {
+        Ok(_) => checks.push(dcheck(&lbl, Pass, "valid WASM component and signature")),
+        Err(crate::signing::WasmSigVerifyError::MissingSignature(err)) => {
+          let err_msg = se(&err);
+          if let Some(sk_raw) = matched_build.and_then(|(_, b)| b.sign_key.as_deref()) {
+            let sk_path = resolve_rel(base, sk_raw);
+            let cmd = format!("cordis sign-wasm {raw} --key {sk_raw}{name_arg}");
+            checks.push(dcheck_with_fix(&lbl, Fail, err_msg, Some(format!("Sign `{raw}` with configured ML-DSA-65 secret key `{sk_raw}`")), Some(cmd.clone()), true));
+            if collect_fixes {
+              planned.push(PlannedDoctorFix::SignPlugin { check: lbl.clone(), wasm_path: p.clone(), sign_key_path: sk_path, plugin_name: expected_name.clone(), command: cmd });
+            }
+          } else {
+            checks.push(dcheck_with_fix(
+              &lbl,
+              Fail,
+              err_msg,
+              Some(format!("Sign `{raw}` with a trusted ML-DSA-65 secret key")),
+              Some(format!("cordis sign-wasm {raw} --key {DEFAULT_SECRET_KEY_PATH}{name_arg}")),
+              false,
+            ));
           }
-        } else {
+        }
+        Err(e @ (crate::signing::WasmSigVerifyError::InvalidSignatureEnvelope(_) | crate::signing::WasmSigVerifyError::VerificationFailed(_))) => {
           checks.push(dcheck_with_fix(
             &lbl,
             Fail,
-            err_msg,
-            Some(format!("{verb} `{raw}` with a trusted ML-DSA-65 secret key")),
-            Some(format!("cordis sign-wasm {raw} --key {DEFAULT_SECRET_KEY_PATH}{name_arg}")),
+            se(&e.message()),
+            Some(format!("Refusing to auto-re-sign `{raw}`: inspect artifact/manifest provenance for tampering or corruption before manually re-signing")),
+            None,
             false,
           ));
         }
-      };
-      let sig_path = wasm_signature_sidecar_path(&p);
-      let env = match read_bounded_bytes(&sig_path, MAX_SIGNATURE_FILE_BYTES) {
-        Ok(sb) => match decode_wasm_envelope(&sb) {
-          Ok(env) => env,
-          Err(e) => {
-            push_sign_remediation(se(&e), true);
-            continue;
-          }
-        },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => match sidecar.as_ref().and_then(|(_, m)| m.signature.clone()) {
-          Some(embedded) => embedded,
-          None => {
-            push_sign_remediation(se(&err), false);
-            continue;
-          }
-        },
-        Err(err) => {
+        Err(crate::signing::WasmSigVerifyError::SignatureIo(err)) => {
           checks.push(dcheck(&lbl, Fail, se(&err)));
-          continue;
         }
-      };
-      match verify_wasm_envelope(st, &bytes, &env, expected_name.as_deref(), sidecar.as_ref().map(|(_, m)| m)) {
-        Ok(_) => checks.push(dcheck(&lbl, Pass, "valid WASM component and signature")),
-        Err(e) => push_sign_remediation(se(&e), true),
       }
     } else if unsigned {
       checks.push(dcheck(&lbl, Pass, "valid WASM component header (unsigned allowed)"));

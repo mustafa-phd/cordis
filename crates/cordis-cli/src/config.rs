@@ -35,7 +35,7 @@ pub_structs! {
   pub struct ResolvedConfig { value: ConfigValue, mode: String, file_origins: OriginMap, env_origins: OriginMap }
 }
 priv_structs! {
-  struct DeclPosIndex { positions: Vec<Vec<PathSegment>>, exact: FxHashMap<String, usize>, lower: FxHashMap<String, usize>, server_pos: Option<usize> }
+  struct DeclPosIndex { positions: Vec<Vec<PathSegment>>, lower: FxHashMap<String, usize>, server_pos: Option<usize> }
 }
 pub fn normalize_config_keys(v: &ConfigValue) -> ConfigValue {
   match v {
@@ -294,7 +294,7 @@ pub fn coerce_env_scalar(raw: &str) -> ConfigValue {
 }
 impl DeclPosIndex {
   fn build(items: &[ConfigValue], prefix: &[PathSegment]) -> Self {
-    let mut idx = Self { positions: Vec::with_capacity(items.len()), exact: FxHashMap::with_capacity_and_hasher(items.len(), Default::default()), lower: FxHashMap::default(), server_pos: None };
+    let mut idx = Self { positions: Vec::with_capacity(items.len()), lower: FxHashMap::with_capacity_and_hasher(items.len(), Default::default()), server_pos: None };
     let mut cur = Vec::with_capacity(prefix.len() + 4);
     cur.extend_from_slice(prefix);
     idx.visit(items, &mut cur);
@@ -314,13 +314,11 @@ impl DeclPosIndex {
       if self.server_pos.is_none() && item.spec_name() == Some("@cordisjs/server") {
         self.server_pos = Some(ensure_slot(&mut self.positions, cur));
       }
-      if let Some(id) = item.spec_id()
-        && !self.exact.contains_key(id)
-      {
-        let pos_idx = ensure_slot(&mut self.positions, cur);
-        self.exact.insert(id.to_owned(), pos_idx);
-        if id.bytes().any(|b| b.is_ascii_uppercase()) {
-          self.lower.entry(id.to_ascii_lowercase()).or_insert(pos_idx);
+      if let Some(id) = item.spec_id() {
+        let low = if id.bytes().any(|b| b.is_ascii_uppercase()) { id.to_ascii_lowercase() } else { id.to_owned() };
+        if !self.lower.contains_key(&low) {
+          let pos_idx = ensure_slot(&mut self.positions, cur);
+          self.lower.insert(low, pos_idx);
         }
       }
       if let Some(members) = group_members(item) {
@@ -332,12 +330,9 @@ impl DeclPosIndex {
     }
   }
   fn get_ci(&self, id: &str) -> Option<&[PathSegment]> {
-    if let Some(&i) = self.exact.get(id) {
-      return Some(self.positions[i].as_slice());
-    }
     if id.bytes().any(|b| b.is_ascii_uppercase()) {
       let low = id.to_ascii_lowercase();
-      if let Some(&i) = self.exact.get(&low).or_else(|| self.lower.get(&low)) {
+      if let Some(&i) = self.lower.get(&low) {
         return Some(self.positions[i].as_slice());
       }
     } else if let Some(&i) = self.lower.get(id) {
@@ -957,7 +952,7 @@ fn apply_cli_overrides_with_origins(value: &mut ConfigValue, overrides: &[(Strin
   }
 }
 
-pub(crate) fn apply_env_and_overrides_to_value(
+fn apply_env_and_overrides_to_value(
   merged: &ConfigValue, env_map: &BTreeMap<String, String>, env_sources: Option<&BTreeMap<String, EnvValueSource>>, env_prefix: Option<&str>, env_separator: &str, cli_overrides: &[(String, String)],
   file_origins: Option<&mut OriginMap>,
 ) -> Result<(ConfigValue, OriginMap), Vec<InterpolationIssue>> {

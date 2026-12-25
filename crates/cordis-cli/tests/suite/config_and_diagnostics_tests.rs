@@ -3,7 +3,9 @@ use crate::common::{TestProject, cfg_val, obj};
 use crate::common::{base_config_opts, build_static_plugin_wasm, no_env_opts, sv};
 #[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
 use cordis_cli::resolve_config_sync;
-#[cfg(all(any(feature = "http", feature = "server"), not(target_arch = "wasm32")))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "builder", not(feature = "hmr")))]
+use cordis_cli::run_dev;
+#[cfg(not(target_arch = "wasm32"))]
 use cordis_cli::validate_builtin_service_config;
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_cli::{
@@ -15,7 +17,7 @@ use cordis_cli::{
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "builder"))]
 use cordis_cli::{BuildError, validate_rust_plugin_source};
-#[cfg(all(any(feature = "builder", feature = "hmr"), not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 use cordis_cli::{CliAction, WorkerConfig, parse_args};
 use cordis_cli::{
   ComponentMap, ConfigValue, GROUP_NAME, Group, GroupAction, Include, IncludeConfig, IncludeError, MAX_EVAL_DEPTH, MAX_EVAL_NODES, MAX_INTERPOLATION_DEPTH, PatchOptions, PathSegment, apply_patches,
@@ -1276,19 +1278,65 @@ async fn include_watch_reconciles_atomic_temp_file_rename() {
 
 #[tokio::test]
 async fn include_watch_dispose_during_confirmation_window_exits_promptly() {
+  struct NotifyOnBrokenReadFs {
+    inner: LocalFs,
+    observed_broken: Arc<Notify>,
+  }
+  impl FsProvider for NotifyOnBrokenReadFs {
+    fn capabilities(&self) -> cordis_fs::Capabilities {
+      self.inner.capabilities()
+    }
+    fn supported_ops(&self) -> cordis_fs::SupportedOps {
+      self.inner.supported_ops()
+    }
+    fn read(&self, url: Url, opts: cordis_fs::ReadOptions, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::ReadResult>> {
+      if let Ok(path) = url.to_file_path()
+        && std::fs::read(&path).is_ok_and(|b| b.windows(7).any(|w| w == b"[broken"))
+      {
+        self.observed_broken.notify_waiters();
+      }
+      self.inner.read(url, opts, ctx)
+    }
+    fn read_bytes(&self, url: Url, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<Vec<u8>>> {
+      let fut = self.inner.read_bytes(url, ctx);
+      let notify = Arc::clone(&self.observed_broken);
+      Box::pin(async move {
+        let bytes = fut.await?;
+        if bytes.windows(7).any(|w| w == b"[broken") {
+          notify.notify_waiters();
+        }
+        Ok(bytes)
+      })
+    }
+    fn stat(&self, url: Url, follow: bool, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::Stats>> {
+      self.inner.stat(url, follow, ctx)
+    }
+    fn realpath(&self, url: Url, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::RealpathResult>> {
+      self.inner.realpath(url, ctx)
+    }
+    fn watch(&self, watcher: Arc<cordis_fs::Watcher>) -> cordis_fs::FsResult<Box<dyn FnOnce() + Send + Sync + 'static>> {
+      self.inner.watch(watcher)
+    }
+  }
+
   let ws = TestProject::new("watch-dispose-confirm").with_config("- id: app\n  name: item\n");
 
   let ctx = Context::new();
   let comps = ComponentMap::new();
   comps.register("item", Component::new(|_| Ok(EffectOutput::None)));
 
-  let (fs, _mount) = ws.local_fs();
+  let observed_broken = Arc::new(Notify::new());
+  let fs = Fs::with_base_url(Url::from_directory_path(ws.path()).unwrap()).unwrap();
+  let _mount = fs.mount("file:", Arc::new(NotifyOnBrokenReadFs { inner: LocalFs::new(), observed_broken: Arc::clone(&observed_broken) })).unwrap();
   let inc = Include::start(ctx, fs, IncludeConfig { path: "cordis.yml".into(), watch: true, ..Default::default() }, comps).await.expect("start watch include");
   inc.settle().await.expect("settle");
 
-  // Trigger a watch event that enters the retry/confirmation window, then immediately dispose.
+  // Deterministically wait until the watcher reads the broken config and enters the retry/confirmation window.
+  let entered_confirm = observed_broken.notified();
+  tokio::pin!(entered_confirm);
+  entered_confirm.as_mut().enable();
   ws.write_file("cordis.yml", "- id: app\n  name: [broken");
-  tokio::task::yield_now().await;
+  tokio::time::timeout(Duration::from_secs(4), entered_confirm).await.expect("watcher must observe broken config and enter confirmation window");
 
   tokio::time::timeout(Duration::from_millis(500), inc.dispose()).await.expect("dispose must exit promptly during active retry/confirmation window").expect("dispose ok");
 }
@@ -3091,10 +3139,12 @@ fn doctor_synthetic_plugin_ids_corrupt_sidecar_resign_and_dotenv_propagation() {
   let ch_corrupt = dry_sig.checks.iter().find(|c| c.name == "plugin:./corrupt.wasm").unwrap();
   let ch_stale = dry_sig.checks.iter().find(|c| c.name == "plugin:./stale.wasm").unwrap();
   let ch_manual = dry_sig.checks.iter().find(|c| c.name == "plugin:./manual_corrupt.wasm").unwrap();
-  assert!(ch_corrupt.fixable, "corrupt sidecar with sign_key must be fixable");
-  assert!(ch_stale.fixable, "stale signature with sign_key must be fixable");
+  assert!(!ch_corrupt.fixable, "corrupt sidecar must fail closed even with sign_key");
+  assert!(!ch_stale.fixable, "stale/tampered signature must fail closed even with sign_key");
   assert!(!ch_manual.fixable, "corrupt sidecar without sign_key must remain non-fixable");
-  assert!(ch_manual.fix_command.as_deref().unwrap_or_default().contains("cordis sign-wasm ./manual_corrupt.wasm"));
+  assert!(ch_corrupt.fix_command.is_none());
+  assert!(ch_stale.fix_command.is_none());
+  assert!(ch_manual.fix_command.is_none());
 
   let fixed_sig = run_doctor(
     &DoctorOptions {
@@ -3112,11 +3162,10 @@ fn doctor_synthetic_plugin_ids_corrupt_sidecar_resign_and_dotenv_propagation() {
     Some(&host_path),
     Some(dir.path()),
   );
-  assert_eq!(fixed_sig.checks.iter().find(|c| c.name == "plugin:./corrupt.wasm").unwrap().status, CheckStatus::Pass);
-  assert_eq!(fixed_sig.checks.iter().find(|c| c.name == "plugin:./stale.wasm").unwrap().status, CheckStatus::Pass);
+  assert_eq!(fixed_sig.checks.iter().find(|c| c.name == "plugin:./corrupt.wasm").unwrap().status, CheckStatus::Fail);
+  assert_eq!(fixed_sig.checks.iter().find(|c| c.name == "plugin:./stale.wasm").unwrap().status, CheckStatus::Fail);
   assert_eq!(fixed_sig.checks.iter().find(|c| c.name == "plugin:./manual_corrupt.wasm").unwrap().status, CheckStatus::Fail);
-  assert_eq!(fixed_sig.fixes.len(), 2);
-  assert!(fixed_sig.fixes.iter().all(|f| f.status == DoctorFixStatus::Applied));
+  assert!(fixed_sig.fixes.is_empty(), "doctor --fix must never auto-re-sign corrupt or stale signatures");
 
   // 3. `.env` values are propagated into custom build commands during `doctor --fix`, with fallback to raw `penv` on `.env` error.
   #[cfg(all(unix, feature = "builder"))]
@@ -3270,4 +3319,111 @@ fn doctor_sign_fix_resolves_manifest_name_priority_and_plugin_name_flag() {
   let blank_env = decode_wasm_envelope(&std::fs::read(dir.path().join("blank_manifest.wasm.sig")).unwrap()).expect("decode blank_manifest.wasm.sig");
   assert_eq!(blank_env.body.plugin_name.as_deref(), Some("blank-manifest-id"));
   verify_wasm_envelope(&store, &wasm_bytes, &blank_env, Some("blank-manifest-id"), Some(&blank_man)).expect("blank-manifest fallback signature must verify");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn doctor_fix_fails_closed_on_tampered_wasm_corrupted_sig_and_manifest_mismatch() {
+  use cordis_package_wasm::{WasmPluginManifest, encode_postcard, encode_wasm_envelope, sign_wasm_artifact};
+
+  let dir = TestProject::new("doctor-fix-fail-closed");
+  let keys_dir = dir.create_dir("keys");
+  let (sk_path, pk_path) = (keys_dir.join("dev.ml-dsa-65.sk"), keys_dir.join("dev.ml-dsa-65.pk"));
+  run_keygen(&KeygenOptions { out_secret: sk_path.to_string_lossy().into(), out_public: pk_path.to_string_lossy().into(), role: Default::default(), out_trust_store: None, force: true })
+    .expect("keygen");
+  let kp = load_secret_key(&sk_path).expect("load secret key");
+
+  let orig_wasm = build_static_plugin_wasm(b"orig", b"");
+  let tampered_wasm = build_static_plugin_wasm(b"evil", b"");
+
+  // 1. Tampered WASM binary: valid signature for orig_wasm, but tampered_wasm is on disk.
+  std::fs::write(dir.path().join("tampered.wasm"), &tampered_wasm).unwrap();
+  let tampered_sig = encode_wasm_envelope(&sign_wasm_artifact(&kp, &orig_wasm, Some("tampered".into()), None).unwrap()).unwrap();
+  std::fs::write(dir.path().join("tampered.wasm.sig"), &tampered_sig).unwrap();
+
+  // 2. Corrupted .wasm.sig envelope bytes.
+  std::fs::write(dir.path().join("corrupt_sig.wasm"), &orig_wasm).unwrap();
+  let corrupt_sig = b"not-a-valid-wasm-sig-envelope".to_vec();
+  std::fs::write(dir.path().join("corrupt_sig.wasm.sig"), &corrupt_sig).unwrap();
+
+  // 3. Manifest mismatch: signed with manifest A, but manifest B is on disk.
+  std::fs::write(dir.path().join("mismatch.wasm"), &orig_wasm).unwrap();
+  let man_a = WasmPluginManifest { name: "mismatch".into(), ..Default::default() };
+  let mut man_b = WasmPluginManifest { name: "mismatch".into(), ..Default::default() };
+  man_b.allowed_events = HashSet::from(["evil.event".into()]);
+  let mismatch_sig = encode_wasm_envelope(&sign_wasm_artifact(&kp, &orig_wasm, Some("mismatch".into()), Some(&man_a)).unwrap()).unwrap();
+  std::fs::write(dir.path().join("mismatch.wasm.sig"), &mismatch_sig).unwrap();
+  std::fs::write(dir.path().join("mismatch.wasm.postcard"), encode_postcard(&man_b).unwrap()).unwrap();
+
+  dir.write_file(
+    "cordis.yml",
+    r#"
+- id: tampered
+  name: "./tampered.wasm"
+  sign_key: "./keys/dev.ml-dsa-65.sk"
+- id: corrupt_sig
+  name: "./corrupt_sig.wasm"
+  sign_key: "./keys/dev.ml-dsa-65.sk"
+- id: mismatch
+  name: "./mismatch.wasm"
+  sign_key: "./keys/dev.ml-dsa-65.sk"
+"#,
+  );
+
+  let host_path = BTreeMap::from([("PATH".into(), std::env::var("PATH").unwrap_or_default())]);
+  let report = run_doctor(
+    &DoctorOptions {
+      path: dir.cfg_path().to_string_lossy().into(),
+      target: None,
+      extra_plugins: vec![],
+      trust_keys: vec!["./keys/dev.ml-dsa-65.pk".into()],
+      allow_unsigned_wasm: false,
+      env: no_env_opts(),
+      config_overrides: vec![],
+      json: false,
+      fix: true,
+      dry_run: false,
+    },
+    Some(&host_path),
+    Some(dir.path()),
+  );
+
+  for name in ["plugin:./tampered.wasm", "plugin:./corrupt_sig.wasm", "plugin:./mismatch.wasm"] {
+    let ch = report.checks.iter().find(|c| c.name == name).expect("plugin check present");
+    assert_eq!(ch.status, CheckStatus::Fail, "{name} must fail closed: {ch:?}");
+    assert!(!ch.fixable, "{name} must NOT be marked fixable when tampered/corrupted/mismatched: {ch:?}");
+    assert!(ch.fix_command.is_none(), "{name} must NOT offer auto-re-sign fix_command: {ch:?}");
+  }
+  assert!(report.fixes.is_empty(), "doctor --fix must NEVER auto-re-sign tampered/corrupted/mismatched plugins: {:?}", report.fixes);
+  assert_eq!(std::fs::read(dir.path().join("tampered.wasm.sig")).unwrap(), tampered_sig, "tampered.wasm.sig must remain untouched");
+  assert_eq!(std::fs::read(dir.path().join("corrupt_sig.wasm.sig")).unwrap(), corrupt_sig, "corrupt_sig.wasm.sig must remain untouched");
+  assert_eq!(std::fs::read(dir.path().join("mismatch.wasm.sig")).unwrap(), mismatch_sig, "mismatch.wasm.sig must remain untouched");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn decl_pos_index_preserves_earliest_mixed_case_declaration_order() {
+  let ws = TestProject::new("decl-pos-ci-order").with_config(
+    r#"
+- id: MyPlugin
+  name: custom
+  config:
+    port: 1000
+- id: myplugin
+  name: custom
+  config:
+    port: 2000
+"#,
+  );
+  let env = BTreeMap::from([("CORDIS__MYPLUGIN__PORT".into(), "9090".into())]);
+  let opts = ConfigOptions { env: EnvLoadOptions { env_prefix: Some(DEFAULT_ENV_PREFIX.into()), ..no_env_opts() }, ..base_config_opts(ws.cfg_path()) };
+  let ConfigOutput::Text(rendered) = run_config(&opts, Some(&env)).expect("run_config with mixed-case and lowercase ids") else {
+    panic!("expected YAML text output");
+  };
+  let parsed = parse_yaml(&rendered).value;
+  let list = parsed.as_array().expect("declaration list");
+  assert_eq!(list[0].get("id"), Some(&cfg_val!("MyPlugin")));
+  assert_eq!(list[0].get("config").and_then(|c| c.get("port")), Some(&cfg_val!(9090)), "CORDIS__MYPLUGIN__PORT must target earliest declaration MyPlugin, not later lowercase myplugin");
+  assert_eq!(list[1].get("id"), Some(&cfg_val!("myplugin")));
+  assert_eq!(list[1].get("config").and_then(|c| c.get("port")), Some(&cfg_val!(2000)));
 }

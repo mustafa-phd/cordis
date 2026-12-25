@@ -3,7 +3,7 @@ use crate::common;
 use crate::common::{TestProject, cfg_val};
 #[cfg(feature = "builder")]
 use common::{base_worker_config, build_static_plugin_wasm, subscribe_service_notify, wait_notified};
-#[cfg(any(feature = "builder", feature = "hmr"))]
+#[cfg(feature = "hmr")]
 use cordis_cli::WasmHmr;
 #[cfg(feature = "runtime")]
 use cordis_cli::resolve_worker_wasm_capabilities;
@@ -24,7 +24,7 @@ use cordis_cli::{
 };
 #[cfg(unix)]
 use cordis_cli::{ConfigBootstrap, ExitPayload, SharedState, StartPayload, Supervisor, WorkerConfig, WorkerLaunchSpec, bind_unix_listener, create_private_socket_dir, run_supervised_worker};
-#[cfg(any(feature = "builder", feature = "hmr"))]
+#[cfg(feature = "hmr")]
 use cordis_cli::{HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE};
 #[cfg(feature = "hmr")]
 use cordis_cli::{HMR_RELOAD_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl, HmrReloadRequest, HmrServerHandle, MAX_HMR_RELOAD_PATH_LEN, MAX_HMR_RELOAD_PATHS};
@@ -52,19 +52,19 @@ use cordis_spec::ConfigValue;
 use std::collections::{BTreeMap, HashMap};
 #[cfg(feature = "builder")]
 use std::fs::File;
-#[cfg(feature = "builder")]
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
-use std::path::Path;
-#[cfg(feature = "builder")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 #[cfg(feature = "builder")]
 use std::time::Instant;
-#[cfg(any(all(feature = "builder", feature = "hmr"), feature = "hmr"))]
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(feature = "hmr")]
+use tokio::io::AsyncReadExt;
+#[cfg(any(unix, feature = "hmr"))]
+use tokio::io::AsyncWriteExt;
 #[cfg(feature = "hmr")]
 use tokio::net::TcpStream;
 #[cfg(unix)]
@@ -1505,7 +1505,7 @@ crate::common::mt_test!(run_dev_rejects_oversized_unselected_wasm_signature_side
   assert!(msg.contains("beta"), "error must name unselected plugin: {msg}");
 });
 
-#[cfg(feature = "builder")]
+#[cfg(all(feature = "builder", feature = "hmr"))]
 #[cfg(unix)]
 #[tokio::test]
 async fn run_dev_defers_runtime_boot_until_failing_initial_build_recovers() {
@@ -1591,7 +1591,7 @@ async fn run_dev_defers_runtime_boot_until_failing_initial_build_recovers() {
   assert_eq!(handle.await.unwrap().expect("clean shutdown"), 0);
 }
 
-#[cfg(feature = "builder")]
+#[cfg(all(feature = "builder", feature = "timer"))]
 #[tokio::test]
 async fn native_runtime_derives_cli_capability_ceiling_and_clamps_allowed_env() {
   let dir = TestProject::new("cli-cap-ceiling");
@@ -2133,8 +2133,6 @@ fn canonical_module_paths_remain_accessible() {
     None,
     None,
     #[cfg(feature = "template")]
-    None,
-    #[cfg(feature = "http")]
     None,
   );
   assert!(map.get("@cordisjs/env").is_some(), "register_builtin_components_with_wasm_loader must register @cordisjs/env");

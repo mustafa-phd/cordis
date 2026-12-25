@@ -432,7 +432,7 @@ impl Include {
   }
   pub(crate) async fn start_with_wasm_loader_and_preloaded(
     ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: cordis_package_wasm::WasmPluginLoader, preloaded: PreloadedInclude,
-    verified_boot: HashMap<std::path::PathBuf, (cordis_package_wasm::WasmPluginManifest, Arc<Vec<u8>>)>,
+    verified_boot: HashMap<std::path::PathBuf, (cordis_package_wasm::WasmPluginManifest, Option<Vec<u8>>)>,
   ) -> Result<Self, IncludeError> {
     Self::start_internal(ctx, fs, config, components, Some(wasm_loader), Some(preloaded), verified_boot).await
   }
@@ -484,7 +484,7 @@ impl Include {
   }
   async fn start_internal(
     ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: Option<cordis_package_wasm::WasmPluginLoader>, preloaded: Option<PreloadedInclude>,
-    verified_boot: HashMap<std::path::PathBuf, (cordis_package_wasm::WasmPluginManifest, Arc<Vec<u8>>)>,
+    verified_boot: HashMap<std::path::PathBuf, (cordis_package_wasm::WasmPluginManifest, Option<Vec<u8>>)>,
   ) -> Result<Self, IncludeError> {
     let (url, overlay_urls) = Self::resolve_config_urls(&fs, config.path.as_str(), config.mode.as_deref())?;
     let global_realms: GlobalRealmMap = Arc::new(Mutex::new(HashMap::new()));
@@ -823,15 +823,19 @@ fn extract_group_items_slice(d: &ConfigValue) -> &[ConfigValue] {
   d.get("config").and_then(ConfigValue::as_array).unwrap_or(&[])
 }
 
+fn normalize_service_alias(name: &str) -> &str {
+  if name == "template" { TEMPLATE_SERVICE_NAME } else { name }
+}
+
 fn parse_decl_inject(decl: &ConfigValue) -> Result<Inject, CoreError> {
   let Some(raw) = decl.get("inject") else { return Ok(Inject::empty()) };
   let mut inject = Inject::empty();
   match raw {
-    ConfigValue::String(n) if !n.is_empty() => inject = inject.with_name(n.clone()),
+    ConfigValue::String(n) if !n.is_empty() => inject = inject.with_name(normalize_service_alias(n).to_owned()),
     ConfigValue::Array(items) => {
       for n in items.iter().filter_map(ConfigValue::as_str) {
         if !n.is_empty() {
-          inject = inject.with_name(n.to_owned());
+          inject = inject.with_name(normalize_service_alias(n).to_owned());
         }
       }
     }
@@ -840,22 +844,24 @@ fn parse_decl_inject(decl: &ConfigValue) -> Result<Inject, CoreError> {
         if svc.is_empty() {
           continue;
         }
+        let canon = normalize_service_alias(svc);
         let optional = matches!(raw_spec, ConfigValue::Object(_) if matches!(raw_spec.get("required"), Some(ConfigValue::Bool(false))));
         match raw_spec {
           ConfigValue::Bool(false) | ConfigValue::Null => {}
-          ConfigValue::Bool(true) => inject = inject.with_name(svc.clone()),
+          ConfigValue::Bool(true) => inject = inject.with_name(canon.to_owned()),
           ConfigValue::Object(obj) if optional && obj.iter().all(|(k, _)| k == "required") => {
-            inject = inject.optional_name(svc.clone());
+            inject = inject.optional_name(canon.to_owned());
           }
           other if svc == Fs::NAME => {
             let meta = parse_fs_intercept(other)?;
             inject = if optional { inject.optional_named_meta(svc.clone(), meta) } else { inject.with_named_meta(svc.clone(), meta) };
           }
-          other if svc == TEMPLATE_SERVICE_NAME => {
+          other if svc == TEMPLATE_SERVICE_NAME || svc == "template" => {
             #[cfg(feature = "template")]
             {
               let meta = parse_template_intercept(other)?;
-              inject = if optional { inject.optional_named_meta(svc.clone(), meta) } else { inject.with_named_meta(svc.clone(), meta) };
+              let target = TEMPLATE_SERVICE_NAME.to_owned();
+              inject = if optional { inject.optional_named_meta(target, meta) } else { inject.with_named_meta(target, meta) };
             }
             #[cfg(not(feature = "template"))]
             {
@@ -910,7 +916,7 @@ fn apply_decl_intercepts(ctx: &Context, decl: &ConfigValue) -> Result<Context, C
     }
     if svc == Fs::NAME {
       batch.push((Fs::NAME.to_owned(), Arc::new(parse_fs_intercept(meta)?)));
-    } else if svc == TEMPLATE_SERVICE_NAME {
+    } else if svc == TEMPLATE_SERVICE_NAME || svc == "template" {
       #[cfg(feature = "template")]
       batch.push((TEMPLATE_SERVICE_NAME.to_owned(), Arc::new(parse_template_intercept(meta)?)));
       #[cfg(not(feature = "template"))]

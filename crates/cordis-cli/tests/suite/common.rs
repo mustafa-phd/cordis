@@ -410,7 +410,7 @@ pub(crate) fn base_worker_config(cfg_path: impl AsRef<Path>) -> cordis_cli::Work
 }
 
 /// Builds a default `WasmPluginLoader` with `WasmTrustPolicy::AllowUnsigned`.
-#[cfg(all(any(feature = "builder", feature = "server", feature = "hmr"), not(target_arch = "wasm32")))]
+#[cfg(all(any(feature = "runtime", feature = "builder", feature = "server", feature = "hmr"), not(target_arch = "wasm32")))]
 pub(crate) fn allow_unsigned_wasm_loader() -> cordis_package_wasm::WasmPluginLoader {
   cordis_package_wasm::WasmPluginLoader::with_defaults().expect("create WasmPluginLoader").with_trust_policy(cordis_package_wasm::WasmTrustPolicy::AllowUnsigned)
 }

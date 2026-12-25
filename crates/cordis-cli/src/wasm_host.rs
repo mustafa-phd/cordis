@@ -29,7 +29,7 @@ pub_structs! {
 priv_structs! {
   #[derive(Default)] struct TableInner { by_path: HashMap<PathBuf, (ActiveWasmPlugin, usize)>, by_fiber: HashMap<u64, PathBuf>, ledger: IntegrityLedger }
   #[derive(Clone, Default)] pub struct WasmPluginTable { inner: Arc<Mutex<TableInner>> }
-  pub(crate) struct VerifiedWasmSidecar { pub decl_key: Option<String>, pub path: PathBuf, pub manifest: WasmPluginManifest, pub bytes: Arc<Vec<u8>> }
+  pub(crate) struct VerifiedWasmSidecar { pub decl_key: Option<String>, pub path: PathBuf, pub manifest: WasmPluginManifest, pub bytes: Vec<u8> }
   #[derive(Default, serde::Deserialize)] #[serde(default)]
   struct DeclManifestOverlay {
     inject: Option<InjectSpec>, #[serde(alias = "allowed_events", alias = "allowedEvents")] events: Option<StringOrVec>,
@@ -280,7 +280,7 @@ impl WasmPluginTable {
   }
 }
 type PrevalidatedWasmMap = Arc<Mutex<HashMap<(Option<String>, String), (PathBuf, WasmPluginManifest)>>>;
-type VerifiedBootWasmMap = Arc<Mutex<HashMap<PathBuf, (WasmPluginManifest, Arc<Vec<u8>>)>>>;
+type VerifiedBootWasmMap = Arc<Mutex<HashMap<PathBuf, (WasmPluginManifest, Option<Vec<u8>>)>>>;
 impl WasmSpawnerState {
   pub fn new(loader: Option<WasmPluginLoader>, base_dir: Option<PathBuf>, preloaded_manifests: Arc<HashMap<String, WasmPluginManifest>>) -> Self {
     let cell = loader.map_or_else(tokio::sync::OnceCell::new, tokio::sync::OnceCell::from);
@@ -294,7 +294,7 @@ impl WasmSpawnerState {
       verified_boot: Arc::new(Mutex::new(HashMap::new())),
     }
   }
-  pub(crate) fn with_verified_boot(self, verified: HashMap<PathBuf, (WasmPluginManifest, Arc<Vec<u8>>)>) -> Self {
+  pub(crate) fn with_verified_boot(self, verified: HashMap<PathBuf, (WasmPluginManifest, Option<Vec<u8>>)>) -> Self {
     *lock(&self.verified_boot) = verified;
     self
   }
@@ -1069,7 +1069,7 @@ fn profile_rank(p: cordis_package_wasm::WasmResourceProfile) -> u8 {
 
 fn load_verified_sidecar(
   cfg_dir: &Path, canon_cfg_dir: Option<&Path>, raw: &str, trust_store: Option<&cordis_package_wasm::TrustStore>, max_wasm_bytes: usize,
-) -> Option<(PathBuf, WasmPluginManifest, Arc<Vec<u8>>)> {
+) -> Option<(PathBuf, WasmPluginManifest, Vec<u8>)> {
   let store = trust_store?;
   let canon_dir = canon_cfg_dir?;
   let wp = cordis_fs::resolve_relative_path(cfg_dir, raw);
@@ -1091,9 +1091,9 @@ fn load_verified_sidecar(
   let anchor = cordis_fs::open_dir_nofollow(canon_dir).ok()?;
   let wasm_bytes = cordis_package_wasm::read_regular_file_relative_bounded_io(&anchor, &rel_wasm, &wp, max_wasm_bytes).ok()?;
   let expected_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&wp, None, Some(&sidecar), None);
-  cordis_package_wasm::verify_wasm_envelope(store, &wasm_bytes, sig, expected_name.as_deref(), Some(&sidecar)).ok()?;
+  crate::signing::verify_wasm_embedded_signature(store, &wasm_bytes, sig, expected_name.as_deref(), Some(&sidecar)).ok()?;
   let canon_wasm = std::fs::canonicalize(canon_dir.join(&rel_wasm)).unwrap_or_else(|_| canon_dir.join(&rel_wasm));
-  Some((canon_wasm, sidecar, Arc::new(wasm_bytes)))
+  Some((canon_wasm, sidecar, wasm_bytes))
 }
 
 pub(crate) fn collect_verified_sidecars(
@@ -1253,7 +1253,7 @@ pub(crate) fn spawn_wasm_inner_fiber(inner_ctx: &cordis_core::Context, decl: &Co
     None => prepare_wasm_decl(decl, name, wasm.base_dir.as_deref(), Some(&loader), &wasm.preloaded_manifests).map_err(|(c, m)| cerr(format!("{c}: {m}")))?,
   };
   let http_routes = parse_decl_wasi_http_routes(decl)?;
-  let pre_verified_bytes = (!manifest.name.trim().is_empty()).then(|| lock(&wasm.verified_boot).get(&path).map(|(_, b)| Arc::clone(b))).flatten();
+  let pre_verified_bytes = Mutex::new((!manifest.name.trim().is_empty()).then(|| lock(&wasm.verified_boot).get_mut(&path).and_then(|(_, b)| b.take())).flatten());
   let manifest = Arc::new(manifest);
   let preloaded_manifest = decl.spec_id().and_then(|id| wasm.preloaded_manifests.get(id)).cloned();
   let inject = merge_component_inject(&loader.resolve_manifest_inject(&manifest), decl_inject.clone());
@@ -1270,8 +1270,8 @@ pub(crate) fn spawn_wasm_inner_fiber(inner_ctx: &cordis_core::Context, decl: &Co
       }
       let cur_routes = parse_decl_wasi_http_routes(&cur)?;
       let routes = if cur_routes.is_empty() { initial_routes.clone() } else { cur_routes };
-      let source = match pre_verified_bytes {
-        Some(bytes) => WasmSource::Bytes { name: manifest.name.clone(), bytes: (**bytes).clone() },
+      let source = match lock(pre_verified_bytes).take() {
+        Some(bytes) => WasmSource::bytes(manifest.name.clone(), bytes),
         None => WasmSource::File(path.clone()),
       };
       let compiled = loader
