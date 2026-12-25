@@ -101,6 +101,7 @@ pub fn parse_env_config_value(v: &ConfigValue) -> Result<EnvConfig, String> {
   decode_cv(v)
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32"), feature = "template"))]
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
 struct TemplateRouteEntry {
   path: String,
   template: String,
@@ -233,15 +234,15 @@ fn provide_ssr_bridge(ctx: &Context) -> Result<(), CoreError> {
   Ok(())
 }
 #[cfg(feature = "template")]
-fn preload_templates_from_dir(svc: &cordis_template::TemplateService, root: &Path, max_source_bytes: usize, max_artifacts: usize) {
-  let Ok(canon_root) = std::fs::canonicalize(root) else { return };
-  let (mut stack, mut loaded) = (vec![canon_root.clone()], 0usize);
-  while let Some(dir) = stack.pop().filter(|_| loaded < max_artifacts) {
+fn preload_templates_from_dir(svc: &cordis_template::TemplateService, root: &Path, max_source_bytes: usize, max_artifacts: usize) -> Vec<PathBuf> {
+  let Ok(canon_root) = std::fs::canonicalize(root) else { return Vec::new() };
+  let (mut stack, mut loaded) = (vec![canon_root.clone()], Vec::new());
+  while let Some(dir) = stack.pop().filter(|_| loaded.len() < max_artifacts) {
     let Ok(rd) = std::fs::read_dir(&dir) else { continue };
     let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
-      if loaded >= max_artifacts {
+      if loaded.len() >= max_artifacts {
         break;
       }
       let Ok(ft) = entry.file_type() else { continue };
@@ -257,10 +258,11 @@ fn preload_templates_from_dir(svc: &cordis_template::TemplateService, root: &Pat
         && let Ok(source) = crate::read_bounded_string(&path, max_source_bytes)
         && svc.register_template(rel, &source).is_ok()
       {
-        loaded += 1;
+        loaded.push(rel.to_path_buf());
       }
     }
   }
+  loaded
 }
 #[allow(clippy::too_many_arguments)]
 pub fn register_builtin_components_with_wasm_loader(
@@ -347,11 +349,13 @@ pub fn register_builtin_components_with_wasm_loader(
         (None, Some(sub)) => Some(PathBuf::from(sub)),
         (None, None) => None,
       };
-      if let Some(ref dir) = preload_dir {
+      let preloaded_paths = if let Some(ref dir) = preload_dir {
         let svc_b = Arc::clone(&svc);
         let dir_b = dir.clone();
-        let _ = tokio::task::spawn_blocking(move || preload_templates_from_dir(&svc_b, &dir_b, max_src, max_art)).await;
-      }
+        tokio::task::spawn_blocking(move || preload_templates_from_dir(&svc_b, &dir_b, max_src, max_art)).await.unwrap_or_default()
+      } else {
+        Vec::new()
+      };
       #[cfg(feature = "ssr")]
       provide_ssr_bridge(&ctx)?;
       ctx.provide(Arc::clone(&svc))?;
@@ -381,7 +385,7 @@ pub fn register_builtin_components_with_wasm_loader(
         return Err(ce("@cordisjs/template route", "template routes require the `server` feature"));
       }
       template_registry.as_ref().map_or(Ok(EffectOutput::None), |reg| {
-        let (id, reg_c) = (reg.register_with_root(svc, preload_dir), reg.clone());
+        let (id, reg_c) = (reg.register_with_root_and_paths(svc, preload_dir, preloaded_paths), reg.clone());
         sync_disposer(move || reg_c.unregister(id))
       })
     }
@@ -741,7 +745,7 @@ impl NativeRuntime {
       let _ = iso_ctx.fiber().dispose().await;
     }
     if let Some(kv_path) = self.kv_store_path.clone()
-      && !self.bridges.kv_store.is_empty()
+      && (!self.bridges.kv_store.is_empty() || kv_path.exists())
     {
       persist_artifact_async(kv_path, "kv store snapshot", self.bridges.kv_store.export_snapshot(), &self.logger).await;
     }
@@ -947,7 +951,7 @@ pub enum TemplateServiceEvent {
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32"), feature = "template"))]
 priv_structs! {
-  #[derive(Default)] struct State { entries: HashMap<u64, Arc<cordis_template::TemplateService>>, roots: HashMap<u64, PathBuf>, listeners: HashMap<u64, Arc<dyn Fn(TemplateServiceEvent) + Send + Sync>>, archived_ledger: cordis_integrity::IntegrityLedger }
+  #[derive(Default)] struct State { entries: HashMap<u64, Arc<cordis_template::TemplateService>>, roots: HashMap<u64, PathBuf>, initial_paths: HashMap<u64, Vec<PathBuf>>, listeners: HashMap<u64, Arc<dyn Fn(TemplateServiceEvent) + Send + Sync>>, archived_ledger: cordis_integrity::IntegrityLedger }
   #[derive(Clone, Default)] pub struct TemplateServiceRegistry { state: Arc<Mutex<State>>, next_id: Arc<AtomicU64> }
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32"), feature = "template"))]
@@ -963,15 +967,21 @@ impl TemplateServiceRegistry {
     lock(&self.state).entries.values().cloned().collect()
   }
   pub fn register(&self, svc: Arc<cordis_template::TemplateService>) -> u64 {
-    self.register_with_root(svc, None)
+    self.register_with_root_and_paths(svc, None, Vec::new())
   }
-  pub(crate) fn register_with_root(&self, svc: Arc<cordis_template::TemplateService>, root: Option<PathBuf>) -> u64 {
+  pub fn register_with_root(&self, svc: Arc<cordis_template::TemplateService>, root: Option<PathBuf>) -> u64 {
+    self.register_with_root_and_paths(svc, root, Vec::new())
+  }
+  pub(crate) fn register_with_root_and_paths(&self, svc: Arc<cordis_template::TemplateService>, root: Option<PathBuf>, paths: Vec<PathBuf>) -> u64 {
     let id = self.next_id.fetch_add(1, Ordering::Relaxed);
     let listeners: Vec<_> = {
       let mut st = lock(&self.state);
       st.entries.insert(id, Arc::clone(&svc));
       if let Some(r) = root {
         st.roots.insert(id, std::fs::canonicalize(&r).unwrap_or(r));
+      }
+      if !paths.is_empty() {
+        st.initial_paths.insert(id, paths);
       }
       st.listeners.values().cloned().collect()
     };
@@ -985,10 +995,16 @@ impl TemplateServiceRegistry {
     let st = lock(&self.state);
     st.entries.iter().find_map(|(id, svc)| Arc::ptr_eq(&svc.cache(), cache).then(|| st.roots.get(id).cloned()).flatten())
   }
+  #[cfg(feature = "hmr")]
+  pub(crate) fn initial_paths_for_cache(&self, cache: &Arc<std::sync::RwLock<cordis_template::TemplateCache>>) -> Vec<PathBuf> {
+    let st = lock(&self.state);
+    st.entries.iter().find_map(|(id, svc)| Arc::ptr_eq(&svc.cache(), cache).then(|| st.initial_paths.get(id).cloned()).flatten()).unwrap_or_default()
+  }
   pub fn unregister(&self, id: u64) {
     let Some(svc) = ({
       let mut st = lock(&self.state);
       st.roots.remove(&id);
+      st.initial_paths.remove(&id);
       st.entries.remove(&id)
     }) else {
       return;
@@ -1042,7 +1058,7 @@ impl TemplateServiceRegistry {
   }
 }
 
-#[cfg(any(feature = "hmr", feature = "builder"))]
+#[cfg(any(feature = "hmr", feature = "builder", feature = "template"))]
 pub(crate) fn is_default_ignored_watch_dir(seg: &str) -> bool {
   crate::signing::DEFAULT_IGNORED_WATCH_DIRS.contains(&seg)
 }

@@ -11,6 +11,9 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[dependencies]
+cordis-package-sdk = { version = "0.1.0", features = ["wasi-cloud"] }
+
 [lints.rust]
 unsafe_code = "deny"
 

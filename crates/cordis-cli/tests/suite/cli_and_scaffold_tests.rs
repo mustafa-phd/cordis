@@ -216,13 +216,21 @@ fn parse_args_core_commands_aliases_flags_rotation_and_clustering() {
   }
 
   // Log rotation & max-files validation
-  for (subcmd, spec, expected) in [("run", "none", "none"), ("run", "DAILY", "daily"), ("start", "size:10mb", "size:10mb"), ("run", "daily-or-size:64kb", "daily-or-size:64kb")] {
+  for (subcmd, spec, expected) in [
+    ("run", "none", "none"),
+    ("run", "DAILY", "daily"),
+    ("run", "HOURLY", "hourly"),
+    ("run", "minutely", "minutely"),
+    ("start", "size:10mb", "size:10mb"),
+    ("run", "daily-or-size:64kb", "daily-or-size:64kb"),
+    ("run", "hourly-or-size:32kb", "hourly-or-size:32kb"),
+  ] {
     match parse_args(&sv(&[subcmd, "--log-file", "app.log", "--log-rotate", spec, "--log-max-files", "4"]), WorkerConfig::default()).unwrap() {
       CliAction::Run(o) => assert!(o.config.log_file.as_deref() == Some("app.log") && o.config.log_rotate.as_deref() == Some(expected) && o.config.log_max_files == Some(4)),
       other => panic!("unexpected: {other:?}"),
     }
   }
-  for bad in [&["run", "--log-file", "app.log", "--log-rotate", "hourly"][..], &["run", "--log-file", "app.log", "--log-rotate", "size:0"], &["run", "--log-file", "app.log", "--log-max-files", "0"]] {
+  for bad in [&["run", "--log-file", "app.log", "--log-rotate", "weekly"][..], &["run", "--log-file", "app.log", "--log-rotate", "size:0"], &["run", "--log-file", "app.log", "--log-max-files", "0"]] {
     assert!(matches!(parse_args(&sv(bad), WorkerConfig::default()), Err(CliError::Syntax(_))));
   }
   for args in [&["run", "--log-rotate", "daily"][..], &["start", "--log-rotate", "size:1mb"], &["run", "--log-max-files", "5"], &["run", "--log-file", "   ", "--log-rotate", "daily"]] {
@@ -1608,7 +1616,7 @@ fn wit_export_wasi_http_writes_full_tree_for_dir_and_dot_wit_paths_and_wasi_clou
   assert_eq!(cloud_builds[0].world.as_deref(), Some("wasi-cloud"));
 }
 
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "runtime", feature = "json", not(target_arch = "wasm32")))]
 #[test]
 fn cli_parses_variable_and_kv_store_flags_on_run_and_dev() {
   let dir = TestProject::new("cli-var-kv-flags");
@@ -1648,4 +1656,59 @@ fn cli_parses_variable_and_kv_store_flags_on_run_and_dev() {
   assert!(parse_args(&sv(&["run", "--variable", "MISSING_EQ"]), WorkerConfig::default()).is_err());
   assert!(parse_args(&sv(&["run", "--variable", "=empty_key"]), WorkerConfig::default()).is_err());
   assert!(parse_args(&sv(&["run", "--variable", "@"]), WorkerConfig::default()).is_err());
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+#[test]
+fn wasi_cloud_and_wasi_http_scaffolds_and_wit_file_export_work() {
+  let dir = TestProject::new("wasi-templates-and-wit-file");
+
+  // 1. wasi-cloud scaffold declares cordis-package-sdk (wasi-cloud) and exports CordisPlugin + exercises config/kv/logging.
+  let cloud_dir = dir.path().join("my-cloud");
+  let mut rdr1 = Cursor::new(Vec::<u8>::new());
+  assert_eq!(
+    run_scaffold_with_args_reader(
+      ScaffoldOptions::default(),
+      CreateArgs { project: Some("my-cloud".into()), template: Some("wasi-cloud".into()), yes: true, git: false, ..Default::default() },
+      dir.path(),
+      &mut rdr1
+    ),
+    0
+  );
+  let cloud_toml = std::fs::read_to_string(cloud_dir.join("Cargo.toml")).unwrap();
+  assert!(cloud_toml.contains("cordis-package-sdk") && cloud_toml.contains("wasi-cloud"), "wasi-cloud Cargo.toml must depend on cordis-package-sdk with wasi-cloud:\n{cloud_toml}");
+  let cloud_lib = std::fs::read_to_string(cloud_dir.join("src/lib.rs")).unwrap();
+  assert!(cloud_lib.contains("CordisPlugin") && cloud_lib.contains("export_plugin!"), "wasi-cloud src/lib.rs must export CordisPlugin:\n{cloud_lib}");
+  assert!(cloud_lib.contains("greeting") && cloud_lib.contains("\"default\"") && cloud_lib.contains("wasi_cloud"), "wasi-cloud src/lib.rs must exercise config/kv/logging:\n{cloud_lib}");
+
+  // 2. wasi-http scaffold uses cordis-package-sdk (wasi-http) without unlocked external wasi = "0.14" or #[allow(unsafe_code)].
+  let http_dir = dir.path().join("my-http");
+  let mut rdr2 = Cursor::new(Vec::<u8>::new());
+  assert_eq!(
+    run_scaffold_with_args_reader(
+      ScaffoldOptions::default(),
+      CreateArgs { project: Some("my-http".into()), template: Some("wasi-http".into()), yes: true, git: false, ..Default::default() },
+      dir.path(),
+      &mut rdr2
+    ),
+    0
+  );
+  let http_toml = std::fs::read_to_string(http_dir.join("Cargo.toml")).unwrap();
+  assert!(http_toml.contains("cordis-package-sdk") && http_toml.contains("wasi-http"), "wasi-http Cargo.toml must use cordis-package-sdk:\n{http_toml}");
+  assert!(!http_toml.contains("wasi = \"0.14\""), "wasi-http Cargo.toml must not depend on unlocked wasi 0.14:\n{http_toml}");
+  let http_lib = std::fs::read_to_string(http_dir.join("src/lib.rs")).unwrap();
+  assert!(http_lib.contains("cordis_package_sdk::wasi_http") && !http_lib.contains("#[allow(unsafe_code)]"), "wasi-http src/lib.rs:\n{http_lib}");
+
+  // 3. Passing a .wit file path (with uncreated parent dirs) or an existing file path writes a regular file, not a directory.
+  let nested_wit = dir.path().join("nested/export/my-cloud.wit");
+  cordis_cli::run_wit_for_world("0.1.0", "wasi-cloud", Some(nested_wit.to_str().unwrap())).expect("export wasi-cloud to .wit file");
+  assert!(nested_wit.is_file(), "expected regular file at {}", nested_wit.display());
+  assert!(std::fs::read_to_string(&nested_wit).unwrap().contains("package cordis:wasi-cloud"));
+  assert!(nested_wit.parent().unwrap().join("deps").is_dir());
+
+  let existing_file = dir.path().join("existing-world.txt");
+  std::fs::write(&existing_file, "old").unwrap();
+  cordis_cli::run_wit_for_world("0.1.0", "wasi-cloud", Some(existing_file.to_str().unwrap())).expect("overwrite existing file path");
+  assert!(existing_file.is_file());
+  assert!(std::fs::read_to_string(&existing_file).unwrap().contains("package cordis:wasi-cloud"));
 }

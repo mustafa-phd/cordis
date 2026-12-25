@@ -2370,3 +2370,30 @@ async fn validate_rust_plugin_source_does_not_panic_in_multi_thread_tokio_runtim
 
   cordis_cli::validate_rust_plugin_source(dir.path(), "async-plug-mt").expect("validate_rust_plugin_source must succeed without panicking inside multi_thread Tokio runtime");
 }
+
+#[test]
+fn resolve_plugin_builds_resolves_cli_sign_key_from_cwd_and_config_sign_key_from_config_dir() {
+  let dir = TestProject::new("sign-key-path-resolution");
+  let sub = dir.create_dir("nested");
+  let src = sub.join("plug-src");
+  std::fs::create_dir_all(&src).unwrap();
+  std::fs::write(src.join("Cargo.toml"), "[package]\nname = \"p\"\nversion = \"0.1.0\"\n").unwrap();
+  let cfg_path = sub.join("cordis.yml");
+  std::fs::write(&cfg_path, "builds:\n  - id: p1\n    source: ./plug-src\n    output: ./p1.wasm\n    sign_key: ./cfg.sk\n  - id: p2\n    source: ./plug-src\n    output: ./p2.wasm\n").unwrap();
+
+  let doc = cordis_cli::parse_yaml(&std::fs::read_to_string(&cfg_path).unwrap());
+  assert!(doc.errors.is_empty());
+  let cfgs = cordis_cli::extract_plugin_builds(&doc.value).expect("extract plugin builds");
+  let cwd = std::env::current_dir().unwrap();
+
+  // Config-level sign_key resolves relative to the config directory (`sub`); CLI --sign-key resolves relative to CWD.
+  let specs_cli = cordis_cli::resolve_plugin_builds(&sub, &cfgs, &BuildRunOptions { sign_key: Some("cli-rel.sk".into()), ..Default::default() }).expect("resolve with cli sign_key");
+  assert_eq!(specs_cli.len(), 2);
+  assert_eq!(specs_cli[0].sign_key_path.as_deref(), Some(sub.join("cfg.sk").as_path()));
+  assert_eq!(specs_cli[1].sign_key_path.as_deref(), Some(cwd.join("cli-rel.sk").as_path()));
+
+  // Without CLI --sign-key, config-level sign_key still resolves relative to `sub` and p2 has None.
+  let specs_cfg = cordis_cli::resolve_plugin_builds(&sub, &cfgs, &BuildRunOptions::default()).expect("resolve with config sign_key");
+  assert_eq!(specs_cfg[0].sign_key_path.as_deref(), Some(sub.join("cfg.sk").as_path()));
+  assert_eq!(specs_cfg[1].sign_key_path, None);
+}

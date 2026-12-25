@@ -13,11 +13,11 @@ use crate::common::wasm_helpers::{HostImports, build_guest_component_wasm};
 use crate::common::{TestProject, cfg_val};
 #[cfg(all(any(feature = "runtime", feature = "ssr", feature = "template"), not(target_arch = "wasm32")))]
 use cordis_cli::ConfigValue;
-#[cfg(all(any(feature = "hmr", feature = "template"), not(target_arch = "wasm32")))]
+#[cfg(all(feature = "hmr", not(target_arch = "wasm32")))]
 use cordis_cli::HmrConfig;
-#[cfg(all(any(feature = "hmr", feature = "server", feature = "ssr", feature = "template"), not(target_arch = "wasm32")))]
+#[cfg(all(feature = "hmr", not(target_arch = "wasm32")))]
 use cordis_cli::ReloadEvent;
-#[cfg(all(any(feature = "hmr", feature = "server", feature = "ssr", feature = "template"), not(target_arch = "wasm32")))]
+#[cfg(all(feature = "hmr", not(target_arch = "wasm32")))]
 use cordis_cli::WasmHmr;
 #[cfg(all(any(feature = "hmr", feature = "runtime", feature = "server", feature = "ssr"), not(target_arch = "wasm32")))]
 use cordis_cli::WorkerConfig;
@@ -32,7 +32,7 @@ use cordis_cli::parse_template_config_value;
 use cordis_cli::parse_template_intercept;
 #[cfg(all(any(feature = "server", feature = "ssr", feature = "template", feature = "timer"), not(target_arch = "wasm32")))]
 use cordis_cli::wasm_bridges::SsrBridge;
-#[cfg(all(any(feature = "hmr", feature = "http", feature = "server", feature = "ssr", feature = "template", feature = "timer"), not(target_arch = "wasm32")))]
+#[cfg(all(feature = "server", feature = "ssr", feature = "timer", not(target_arch = "wasm32")))]
 use cordis_cli::wasm_bridges::VariablesStore;
 #[cfg(all(any(feature = "http", feature = "server"), not(target_arch = "wasm32")))]
 use cordis_cli::wasm_bridges::WasmHttpBridge;
@@ -44,11 +44,11 @@ use cordis_cli::wasm_bridges::http_client_rpc_service_with_policy;
 use cordis_cli::wasm_bridges::http_client_rpc_service_with_upload_limit;
 #[cfg(all(any(feature = "server", feature = "ssr", feature = "template", feature = "timer"), not(target_arch = "wasm32")))]
 use cordis_cli::wasm_bridges::ssr_rpc_service;
-#[cfg(all(any(feature = "server", feature = "ssr", feature = "timer"), not(target_arch = "wasm32")))]
+#[cfg(all(feature = "timer", not(target_arch = "wasm32")))]
 use cordis_cli::wasm_bridges::timer_rpc_service;
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_cli::wasm_bridges::{KvStore, env_rpc_service_with_keys, fs_rpc_service_with_max_dir_entries, kv_rpc_service};
-#[cfg(all(any(feature = "http", feature = "server", feature = "ssr", feature = "timer"), not(target_arch = "wasm32")))]
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 use cordis_cli::wasm_bridges::{ServerRouteRegistry, server_rpc_service};
 #[cfg(any(not(target_arch = "wasm32"), all(not(target_arch = "wasm32"), unix)))]
 use cordis_cli::wasm_bridges::{WasmFsScope, fs_rpc_service};
@@ -67,7 +67,9 @@ use cordis_core::Context;
 #[cfg(all(not(target_arch = "wasm32"), feature = "timer"))]
 use cordis_core::EventOptions;
 #[cfg(all(any(feature = "hmr", feature = "http", feature = "server", feature = "ssr", feature = "template", feature = "timer"), not(target_arch = "wasm32")))]
-use cordis_core::{Component, EffectOutput, FiberOptions, FiberSnapshot, Inject};
+use cordis_core::{Component, EffectOutput, Inject};
+#[cfg(all(any(feature = "hmr", feature = "http", feature = "server", feature = "timer"), not(target_arch = "wasm32")))]
+use cordis_core::{FiberOptions, FiberSnapshot};
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_fs::LocalFs;
 #[cfg(not(target_arch = "wasm32"))]
@@ -80,11 +82,11 @@ use cordis_http::RequestConfig;
 use cordis_http::{Http, HttpConfig};
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_integrity::MlDsa65Keypair;
-#[cfg(all(any(feature = "http", feature = "server", feature = "ssr", feature = "timer"), not(target_arch = "wasm32")))]
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 use cordis_package_sdk::SERVICE_SERVER;
 #[cfg(all(any(feature = "hmr", feature = "server", feature = "ssr", feature = "template", feature = "timer"), not(target_arch = "wasm32")))]
 use cordis_package_sdk::SERVICE_SSR;
-#[cfg(all(any(feature = "server", feature = "ssr", feature = "timer"), not(target_arch = "wasm32")))]
+#[cfg(all(feature = "timer", not(target_arch = "wasm32")))]
 use cordis_package_sdk::SERVICE_TIMER;
 #[cfg(any(not(target_arch = "wasm32"), all(not(target_arch = "wasm32"), unix)))]
 use cordis_package_sdk::fs::{MkdirRequest as FsMkdirRequest, WriteFileRequest as FsWriteFileRequest};
@@ -110,7 +112,7 @@ use cordis_package_sdk::services::kv::KvGetRequest;
 use cordis_package_sdk::services::kv::{KvGetResponse, KvIncrementRequest, KvIncrementResponse, KvListKeysPrefixRequest, KvListKeysRequest, KvListKeysResponse, KvSetRequest, KvSetWithTtlRequest};
 #[cfg(all(any(feature = "http", feature = "server"), not(target_arch = "wasm32")))]
 use cordis_package_sdk::services::server::HttpResponseEnvelope;
-#[cfg(all(any(feature = "http", feature = "server", feature = "ssr", feature = "timer"), not(target_arch = "wasm32")))]
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 use cordis_package_sdk::services::server::RegisterRouteRequest;
 #[cfg(all(any(feature = "http", feature = "server"), not(target_arch = "wasm32")))]
 use cordis_package_sdk::services::server::{HttpStreamChunkResponse, HttpStreamRouteCloseResponse, HttpStreamRouteResponse, UnregisterRouteResponse};
@@ -125,7 +127,7 @@ use cordis_package_sdk::services::ssr::{
 use cordis_package_sdk::services::ssr::{RegisterHeadHookRequest, RegisterSlotProviderRequest, SlotProviderSource};
 #[cfg(all(any(feature = "hmr", feature = "ssr", feature = "template"), not(target_arch = "wasm32")))]
 use cordis_package_sdk::services::ssr::{RenderTemplateRequest, RenderTemplateResponse};
-#[cfg(all(any(feature = "server", feature = "ssr", feature = "timer"), not(target_arch = "wasm32")))]
+#[cfg(all(feature = "timer", not(target_arch = "wasm32")))]
 use cordis_package_sdk::services::timer::ScheduleTimerRequest;
 #[cfg(all(not(target_arch = "wasm32"), feature = "timer"))]
 use cordis_package_sdk::services::timer::{
@@ -140,7 +142,7 @@ use cordis_package_sdk::{SERVICE_ENV, SERVICE_VARIABLES};
 use cordis_package_wasm::OutboundHostMatcher;
 #[cfg(all(not(target_arch = "wasm32"), feature = "timer"))]
 use cordis_package_wasm::WasmEvent;
-#[cfg(all(any(feature = "hmr", feature = "http", feature = "server", feature = "ssr", feature = "template", feature = "timer"), not(target_arch = "wasm32")))]
+#[cfg(all(any(feature = "hmr", feature = "http", feature = "server", feature = "timer"), not(target_arch = "wasm32")))]
 use cordis_package_wasm::WasmPluginConfig;
 #[cfg(all(not(target_arch = "wasm32"), feature = "ssr"))]
 use cordis_package_wasm::WasmPluginHandleSlot;
@@ -454,7 +456,7 @@ async fn signed_sidecar_postcard_round_trip_and_fill_vs_override_semantics() {
   inc.dispose().await.expect("dispose");
 }
 
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "runtime", feature = "json", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn declarative_manifest_preserves_allowed_provides_and_max_provided_services_and_rejects_signed_conflicts() {
   // 1. Schema exposes allowed_provides/allowedProvides and max_provided_services/maxProvidedServices.
@@ -5082,4 +5084,85 @@ fn parse_template_config_value_applies_render_options() {
   assert!(parse_template_config_value(&crate::common::cfg_val!({ "render_options": { "error_mode": "bogus" } })).is_err());
   assert!(parse_template_config_value(&crate::common::cfg_val!({ "dir": "../escape" })).is_err());
   assert!(parse_template_config_value(&crate::common::cfg_val!({ "routes": { "no-leading-slash": "index.cordis" } })).is_err());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn kv_store_empty_shutdown_overwrites_stale_snapshot_preventing_resurrection() {
+  use cordis_package_wasm::wire::services::kv::{KvDeleteRequest, KvGetRequest, KvGetResponse, KvSetRequest};
+
+  let dir = TestProject::new("kv-empty-shutdown-no-resurrect");
+  let cfg_path = dir.path().join("cordis.yml");
+  std::fs::write(&cfg_path, "[]\n").unwrap();
+  let limits = WasmResourceLimits::default();
+  let caller = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &limits).with_allowed_kv_stores(Arc::new(["app".to_owned()].into_iter().collect()));
+  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), base_url: Some(dir.path().to_string_lossy().into()), env: crate::common::no_env_opts(), ..WorkerConfig::default() };
+  let log_svc = build_logger(&cfg).expect("build logger");
+
+  // Boot 1: write a key and shut down -> persists snapshot.
+  let rt1 = NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() }).await.expect("boot 1");
+  let kv1 = rt1.ctx().get_named::<WasmRpcService>(cordis_package_wasm::wire::services::SERVICE_KV).unwrap();
+  kv1.call_with_context(&caller, "set", encode_postcard(&KvSetRequest { store: "app".into(), key: "ephemeral".into(), value: b"v1".to_vec() }).unwrap()).await.unwrap();
+  rt1.shutdown().await;
+
+  // Boot 2: confirm key exists, delete it (making KV store empty), and shut down -> must overwrite snapshot with empty state.
+  let rt2 = NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() }).await.expect("boot 2");
+  let kv2 = rt2.ctx().get_named::<WasmRpcService>(cordis_package_wasm::wire::services::SERVICE_KV).unwrap();
+  let got: KvGetResponse = decode_postcard(&kv2.call_with_context(&caller, "get", encode_postcard(&KvGetRequest { store: "app".into(), key: "ephemeral".into() }).unwrap()).await.unwrap()).unwrap();
+  assert_eq!(got.value.as_deref(), Some(&b"v1"[..]));
+  kv2.call_with_context(&caller, "delete", encode_postcard(&KvDeleteRequest { store: "app".into(), key: "ephemeral".into() }).unwrap()).await.unwrap();
+  rt2.shutdown().await;
+
+  // Boot 3: deleted key must NOT resurrect.
+  let rt3 = NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() }).await.expect("boot 3");
+  let kv3 = rt3.ctx().get_named::<WasmRpcService>(cordis_package_wasm::wire::services::SERVICE_KV).unwrap();
+  let after: KvGetResponse = decode_postcard(&kv3.call_with_context(&caller, "get", encode_postcard(&KvGetRequest { store: "app".into(), key: "ephemeral".into() }).unwrap()).await.unwrap()).unwrap();
+  assert_eq!(after.value, None, "deleted KV key must not resurrect after empty shutdown");
+  rt3.shutdown().await;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn invalid_live_config_reload_prevalidates_and_preserves_active_wasm_plugin() {
+  let dir = TestProject::new("live-reload-prevalidate");
+  let wasm_path = dir.path().join("plug.wasm");
+  std::fs::write(&wasm_path, build_static_plugin_wasm(&[], &[])).unwrap();
+  let cfg_path = dir.path().join("cordis.yml");
+  std::fs::write(&cfg_path, "- id: active-plug\n  name: \"./plug.wasm\"\n").unwrap();
+
+  let cfg = WorkerConfig {
+    path: cfg_path.to_string_lossy().into(),
+    base_url: Some(dir.path().to_string_lossy().into()),
+    allow_unsigned_wasm: true,
+    watch: false,
+    env: crate::common::no_env_opts(),
+    ..WorkerConfig::default()
+  };
+  let log_svc = build_logger(&cfg).expect("build logger");
+  let rt = NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() }).await.expect("boot runtime");
+  let initial_children = rt.include().effective_tree().len();
+  assert_eq!(initial_children, 1, "active plugin must be mounted before reload");
+  let before_uid = rt.include().children().into_iter().find(|(id, _)| id == "active-plug").expect("active-plug fiber mounted").1.id();
+
+  // Overwrite config with invalid WASI HTTP route path (missing leading slash) -> refresh must fail WITHOUT tearing down active plugin.
+  std::fs::write(&cfg_path, "- id: active-plug\n  name: \"./plug.wasm\"\n  routes:\n    - path: \"invalid-no-slash\"\n").unwrap();
+  let err = rt.include().refresh().await.expect_err("invalid live config reload must be rejected during prevalidation");
+  assert!(err.to_string().contains("WASI_HTTP_ROUTE_INVALID") || err.to_string().contains("must start with '/'"), "unexpected error: {err}");
+  let after_uid = rt.include().children().into_iter().find(|(id, _)| id == "active-plug").expect("active-plug fiber must remain mounted").1.id();
+  assert_eq!(after_uid, before_uid, "active plugin fiber must remain untouched (not torn down) after failed reload");
+  assert_eq!(rt.include().effective_tree().len(), initial_children, "active config tree must remain intact after failed reload");
+
+  rt.shutdown().await;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn short_template_alias_normalizes_to_std_template_in_inject_spec() {
+  let list_decl = cfg_val!({ "inject": ["template"] });
+  let list_man = parse_decl_wasm_manifest(&list_decl).expect("parse inject list with short template alias");
+  assert!(list_man.inject.contains("std:template"), "inject list must normalize `template` -> `std:template`: {:?}", list_man.inject);
+
+  let map_decl = cfg_val!({ "inject": { "template": true } });
+  let map_man = parse_decl_wasm_manifest(&map_decl).expect("parse inject map with short template alias");
+  assert!(map_man.inject.contains("std:template"), "inject map must normalize `template` -> `std:template`: {:?}", map_man.inject);
 }

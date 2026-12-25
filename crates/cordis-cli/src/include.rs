@@ -857,14 +857,15 @@ fn apply_decl_isolates(base_ctx: &Context, decl: &ConfigValue, local_realms: &mu
     if svc.is_empty() {
       continue;
     }
+    let canon = normalize_service_alias(svc);
     let id = match raw_t {
       ConfigValue::Null | ConfigValue::Bool(false) => continue,
-      ConfigValue::Bool(true) => *local_realms.entry(svc.clone()).or_default(),
-      ConfigValue::String(l) if !l.trim().is_empty() => *lock(global_realms).entry((svc.clone(), l.clone())).or_default(),
+      ConfigValue::Bool(true) => *local_realms.entry(canon.to_owned()).or_default(),
+      ConfigValue::String(l) if !l.trim().is_empty() => *lock(global_realms).entry((canon.to_owned(), l.clone())).or_default(),
       ConfigValue::String(_) => return Err(crate::wasm_host::cerr(format!("isolate.{svc} label empty"))),
       o => return Err(crate::wasm_host::cerr(format!("isolate.{svc} invalid: {}", o.kind()))),
     };
-    batch.push((svc.clone(), Some(id)));
+    batch.push((canon.to_owned(), Some(id)));
   }
   Ok(base_ctx.isolate_named_batch(batch))
 }
@@ -895,17 +896,75 @@ fn apply_decl_intercepts(ctx: &Context, decl: &ConfigValue) -> Result<Context, C
   Ok(ctx.intercept_named_batch(batch))
 }
 
+fn prevalidate_decl_fields(decl: &ConfigValue) -> Result<(), HostError> {
+  if let Some(iso) = decl.get("isolate")
+    && !matches!(iso, ConfigValue::Null)
+  {
+    let Some(entries) = iso.as_object_ref() else {
+      return Err(HostError::new("INVALID_CONFIG", format!("isolate must be object, got {}", iso.kind())));
+    };
+    for (svc, raw_t) in entries {
+      if svc.is_empty() {
+        continue;
+      }
+      match raw_t {
+        ConfigValue::Null | ConfigValue::Bool(_) => {}
+        ConfigValue::String(l) if !l.trim().is_empty() => {}
+        ConfigValue::String(_) => return Err(HostError::new("INVALID_CONFIG", format!("isolate.{svc} label empty"))),
+        o => return Err(HostError::new("INVALID_CONFIG", format!("isolate.{svc} invalid: {}", o.kind()))),
+      }
+    }
+  }
+  if let Some(inter) = decl.get("intercept")
+    && !matches!(inter, ConfigValue::Null)
+  {
+    let Some(entries) = inter.as_object_ref() else {
+      return Err(HostError::new("INVALID_CONFIG", format!("intercept must be object, got {}", inter.kind())));
+    };
+    for (svc, meta) in entries {
+      if svc.is_empty() || matches!(meta, ConfigValue::Null) {
+        continue;
+      }
+      if svc == Fs::NAME {
+        parse_fs_intercept(meta).map_err(|e| HostError::new("INVALID_CONFIG", e.to_string()))?;
+      } else if svc == TEMPLATE_SERVICE_NAME || svc == "template" {
+        #[cfg(feature = "template")]
+        parse_template_intercept(meta).map_err(|e| HostError::new("INVALID_CONFIG", e.to_string()))?;
+        #[cfg(not(feature = "template"))]
+        return Err(HostError::new("FEATURE_DISABLED", "built-in service `std:template` is not enabled in this build"));
+      }
+    }
+  }
+  parse_decl_inject(decl).map_err(|e| HostError::new("INVALID_CONFIG", e.to_string()))?;
+  Ok(())
+}
+
 fn validate_decl_target(decl: &ConfigValue, components: &ComponentMap, anc_dis: bool) -> Result<(), HostError> {
   let name = crate::wasm_host::decl_name(decl);
   ensure(!(cordis_package_wasm::wasm_policy::is_forbidden_native_extension(name)), || HostError::new("NATIVE_MODULE_REJECTED", format!("native dynamic library `{name}` is forbidden")))?;
   let dis = anc_dis || is_decl_disabled(decl);
+  if !dis {
+    prevalidate_decl_fields(decl)?;
+  }
   if name == GROUP_NAME {
     for item in extract_group_items_slice(decl) {
       validate_decl_target(item, components, dis)?;
     }
     return Ok(());
   }
-  if dis || components.contains(name) || is_wasm_path(name) {
+  if dis {
+    return Ok(());
+  }
+  if components.contains(name) {
+    if builtin_service_feature(name).is_some()
+      && let Some(cfg) = decl.get("config")
+    {
+      crate::runtime::validate_builtin_service_config(name, cfg).map_err(|e| HostError::new("INVALID_CONFIG", format!("{name}: {e}")))?;
+    }
+    return Ok(());
+  }
+  if is_wasm_path(name) {
+    crate::wasm_host::parse_decl_wasi_http_routes(decl).map_err(|e| HostError::new("WASI_HTTP_ROUTE_INVALID", e.to_string()))?;
     return Ok(());
   }
   if let Some(cap) = builtin_service_feature(name)

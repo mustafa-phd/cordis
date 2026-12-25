@@ -587,24 +587,24 @@ pub fn run_wit_for_world(version: &str, world: &str, out_path: Option<&str>) -> 
   let (v, content) = resolve_wit_contract_for_world(version, world)?;
   let Some(p) = out_path else { return Ok(content.to_string()) };
   let w = world.trim();
+  let path = Path::new(p);
+  let is_file_target = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wit")) || path.is_file();
   let multi = match w {
-    "wasi-http" => {
-      let path = Path::new(p);
-      let dir = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wit")) { base_dir(path) } else { path };
-      Some(("wasi:http", dir, CANONICAL_WASI_HTTP_WIT_FILES))
-    }
-    "wasi-cloud" => Some(("cordis:wasi-cloud", Path::new(p), CANONICAL_WASI_CLOUD_WIT_FILES)),
+    "wasi-http" => Some(("wasi:http", CANONICAL_WASI_HTTP_WIT_FILES)),
+    "wasi-cloud" => Some(("cordis:wasi-cloud", CANONICAL_WASI_CLOUD_WIT_FILES)),
     _ => None,
   };
-  if let Some((pkg, dir, files)) = multi {
+  if let Some((pkg, files)) = multi {
+    let dir = if is_file_target { base_dir(path) } else { path };
     let mut total_bytes = 0usize;
-    for (rel, body) in files {
-      write_file_atomic(&dir.join(rel), body.as_bytes(), "WIT")?;
+    for (idx, (rel, body)) in files.iter().enumerate() {
+      let target = if idx == 0 && is_file_target { path.to_path_buf() } else { dir.join(rel) };
+      write_file_atomic(&target, body.as_bytes(), "WIT")?;
       total_bytes = total_bytes.saturating_add(body.len());
     }
     return Ok(format!("Wrote {pkg}@{v} WIT contract tree to {} ({} files, {total_bytes} bytes)", dir.display(), files.len()));
   }
-  write_file_atomic(Path::new(p), content.as_bytes(), "WIT")?;
+  write_file_atomic(path, content.as_bytes(), "WIT")?;
   Ok(format!("Wrote cordis:plugin@{v} WIT contract to {p} ({} bytes)", content.len()))
 }
 pub fn run_schema(service: Option<&str>, out_path: Option<&str>) -> Result<String, String> {

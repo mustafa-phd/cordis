@@ -175,6 +175,74 @@ impl F {
 pub fn decl_wasm_manifest_schema() -> &'static SchemaType {
   cordis_package_wasm::decl_wasm_manifest_schema()
 }
+#[cfg(feature = "template")]
+fn template_service_config_schema() -> &'static SchemaType {
+  static SCHEMA: std::sync::LazyLock<SchemaType> = std::sync::LazyLock::new(|| {
+    let u1 = || SchemaType::Integer { min: Some(1), max: None };
+    let u0 = || SchemaType::Integer { min: Some(0), max: None };
+    let s1 = || SchemaType::String { min_len: Some(1), max_len: None, one_of: None };
+    let en = |vs: &[&str]| SchemaType::String { min_len: None, max_len: None, one_of: Some(vs.iter().map(|&v| v.to_owned()).collect()) };
+    let route_detailed = SchemaType::object()
+      .field("template", s1(), true)
+      .with_description("Relative template path to render")
+      .field("stream", SchemaType::Boolean, false)
+      .with_description("Enable streaming HTML responses")
+      .build();
+    let route_list_item = SchemaType::object()
+      .field("path", s1(), true)
+      .with_description("HTTP route path starting with `/`")
+      .field("template", s1(), true)
+      .with_description("Relative template path to render")
+      .field("stream", SchemaType::Boolean, false)
+      .with_description("Enable streaming HTML responses")
+      .build();
+    let routes_schema = SchemaType::Union {
+      variants: vec![SchemaType::Map { values: Box::new(SchemaType::Union { variants: vec![s1(), route_detailed] }) }, SchemaType::Array { items: Box::new(route_list_item), max_items: None }],
+    };
+    let render_options_schema = SchemaType::object()
+      .field("nonce_policy", en(&["per_request", "per-request", "perrequest", "disabled", "none"]), false)
+      .with_description("CSP nonce policy for rendered responses")
+      .field("error_mode", en(&["fallback", "strict"]), false)
+      .with_description("Error handling mode for template rendering")
+      .field("streaming_mode", en(&["out_of_order", "out-of-order", "outoforder", "in_order", "in-order", "inorder"]), false)
+      .with_description("Streaming suspense flush order")
+      .field("boundary_timeout_ms", u0(), false)
+      .with_description("Suspense boundary timeout in milliseconds (0 disables)")
+      .field("render_timeout_ms", u0(), false)
+      .with_description("Overall render timeout in milliseconds (0 disables)")
+      .field("max_output_bytes", u1(), false)
+      .with_description("Maximum rendered HTML output size in bytes")
+      .field("max_suspense_boundaries", u1(), false)
+      .with_description("Maximum suspense boundaries per render")
+      .field("emit_link_headers", SchemaType::Boolean, false)
+      .with_description("Emit HTTP Link preload headers for rendered assets")
+      .build();
+    let mut b = SchemaType::object()
+      .field("dir", s1(), false)
+      .with_description("Relative directory under project root to preload and watch templates")
+      .field("root", s1(), false)
+      .with_description("Alias for `dir`")
+      .field("routes", routes_schema, false)
+      .with_description("Declarative HTTP routes mapped to templates (map or list form)")
+      .field("render_options", render_options_schema, false)
+      .with_description("SSR rendering options");
+    for (k, d) in [
+      ("max_fuel", "Maximum VM execution fuel per render"),
+      ("max_depth", "Maximum template nesting/call depth"),
+      ("max_loop_iterations", "Maximum loop iterations per render"),
+      ("max_allocations", "Maximum heap allocations per render"),
+      ("max_artifacts", "Maximum compiled templates retained in cache"),
+      ("max_source_bytes", "Maximum template source file size in bytes"),
+      ("max_scoped_per_shard", "Maximum scoped compiled templates per cache shard"),
+      ("max_concurrent_renders", "Maximum concurrent template renders"),
+    ] {
+      b = b.field(k, u1(), false).with_description(d);
+    }
+    b.field("render_permit_timeout_ms", u0(), false).with_description("Maximum wait time in milliseconds for a render permit (0 fails fast)").build()
+  });
+  &SCHEMA
+}
+
 pub fn builtin_config_schema(service: Option<&str>) -> Result<(&'static SchemaType, &'static str, &'static str), String> {
   let s = builtin_schemas();
   match service {
@@ -185,7 +253,7 @@ pub fn builtin_config_schema(service: Option<&str>) -> Result<(&'static SchemaTy
     #[cfg(feature = "http")]
     Some("@cordisjs/http" | "http") => Ok((cordis_http::config_schema(), "@cordisjs/http", "Cordis HTTP client service configuration")),
     #[cfg(feature = "template")]
-    Some("@cordisjs/template" | "template") => Ok((cordis_template::config_schema(), "@cordisjs/template", "Cordis template service configuration")),
+    Some("@cordisjs/template" | "template") => Ok((template_service_config_schema(), "@cordisjs/template", "Cordis template service configuration")),
     Some("wasm-manifest" | "manifest") => Ok((decl_wasm_manifest_schema(), "wasm-manifest", "Declarative WASM plugin manifest configuration")),
     Some(other) => Err(format!("unknown service `{other}` for schema export")),
   }
@@ -221,9 +289,17 @@ enum InjectSpec {
 }
 impl InjectSpec {
   fn into_set(self) -> HashSet<String> {
+    let norm = |s: String| if s == "template" { "std:template".to_owned() } else { s };
     match self {
-      Self::List(l) => l.into_set(),
-      Self::Map(m) => m.into_iter().filter(|(_, v)| !matches!(v, InjectMapVal::Bool(false) | InjectMapVal::Null)).filter_map(|(k, _)| (!k.trim().is_empty()).then(|| k.trim().to_owned())).collect(),
+      Self::List(l) => l.into_set().into_iter().map(norm).collect(),
+      Self::Map(m) => m
+        .into_iter()
+        .filter(|(_, v)| !matches!(v, InjectMapVal::Bool(false) | InjectMapVal::Null))
+        .filter_map(|(k, _)| {
+          let t = k.trim();
+          (!t.is_empty()).then(|| norm(t.to_owned()))
+        })
+        .collect(),
     }
   }
 }
@@ -852,6 +928,10 @@ pub(crate) fn prepare_wasm_decl_with_verified(
   decl: &ConfigValue, name: &str, base_dir: Option<&Path>, loader: Option<&WasmPluginLoader>, preloaded_manifests: &HashMap<String, WasmPluginManifest>,
   verified_manifests: &HashMap<PathBuf, WasmPluginManifest>,
 ) -> Result<(PathBuf, WasmPluginManifest), (&'static str, String)> {
+  parse_decl_wasi_http_routes(decl).map_err(|e| herr("WASI_HTTP_ROUTE_INVALID", e))?;
+  if let Some(cfg) = decl.get("config") {
+    config_value_to_wire(cfg).map_err(|e| herr("WASM_CONFIG_ENCODE_FAILED", e))?;
+  }
   let path = resolve_confined_wasm_path(name, base_dir).map_err(|e| herr("WASM_PATH_OUTSIDE_BASE_DIR", e))?;
   let preloaded = decl.spec_id().and_then(|id| preloaded_manifests.get(id));
   let verified = verified_manifests.get(&path);

@@ -94,6 +94,13 @@ impl ReloadEvent {
     }
   }
 }
+#[cfg(feature = "template")]
+struct TemplateCacheSnapshot {
+  key: usize,
+  cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>,
+  root_dir: Option<PathBuf>,
+  known_paths: HashSet<PathBuf>,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Change {
   Wasm(PathBuf),
@@ -107,6 +114,7 @@ enum Change {
 struct TrackedTemplateCache {
   cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>,
   root_dir: Option<PathBuf>,
+  known_paths: HashSet<PathBuf>,
   registry_refs: usize,
   watchers: HashMap<usize, cordis_template::TemplateWatcher>,
 }
@@ -416,7 +424,7 @@ impl WasmHmr {
     self.attach_template_watchers(caches.into_iter().map(|(k, c)| (k, Arc::clone(watcher), c)));
   }
   #[cfg(feature = "template")]
-  fn on_template_cache_added(&self, cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>, root_dir: Option<PathBuf>) {
+  fn on_template_cache_added(&self, cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>, root_dir: Option<PathBuf>, initial_paths: Vec<PathBuf>) {
     let ckey = Arc::as_ptr(&cache) as usize;
     let needs_attach = {
       let mut map = lock(&self.inner.template_caches);
@@ -425,12 +433,13 @@ impl WasmHmr {
           if e.root_dir.is_none() {
             e.root_dir = root_dir;
           }
+          e.known_paths.extend(initial_paths);
           let z = e.registry_refs == 0;
           e.registry_refs = e.registry_refs.saturating_add(1);
           z
         }
         None => {
-          map.insert(ckey, TrackedTemplateCache { cache: Arc::clone(&cache), root_dir, registry_refs: 1, watchers: HashMap::new() });
+          map.insert(ckey, TrackedTemplateCache { cache: Arc::clone(&cache), root_dir, known_paths: initial_paths.into_iter().collect(), registry_refs: 1, watchers: HashMap::new() });
           true
         }
       }
@@ -472,7 +481,7 @@ impl WasmHmr {
       match ev {
         TemplateServiceEvent::Added(svc) => {
           let cache = svc.cache();
-          hmr.on_template_cache_added(Arc::clone(&cache), reg_cb.root_for_cache(&cache));
+          hmr.on_template_cache_added(Arc::clone(&cache), reg_cb.root_for_cache(&cache), reg_cb.initial_paths_for_cache(&cache));
         }
         TemplateServiceEvent::Removed(svc) => hmr.on_template_cache_removed(svc.cache()),
       }
@@ -484,7 +493,7 @@ impl WasmHmr {
     }
     for svc in initial {
       let cache = svc.cache();
-      self.on_template_cache_added(Arc::clone(&cache), registry.root_for_cache(&cache));
+      self.on_template_cache_added(Arc::clone(&cache), registry.root_for_cache(&cache), registry.initial_paths_for_cache(&cache));
     }
   }
   #[cfg(feature = "template")]
@@ -494,7 +503,11 @@ impl WasmHmr {
       return;
     }
     let tw = cordis_template::TemplateWatcher::attach(Arc::clone(&watcher), Arc::clone(&cache), Some(self.template_invalidation_listener(&watcher)));
-    let prev = lock(&self.inner.template_caches).entry(ckey).or_insert_with(|| TrackedTemplateCache { cache, root_dir: None, registry_refs: 0, watchers: HashMap::new() }).watchers.insert(wkey, tw);
+    let prev = lock(&self.inner.template_caches)
+      .entry(ckey)
+      .or_insert_with(|| TrackedTemplateCache { cache, root_dir: None, known_paths: HashSet::new(), registry_refs: 0, watchers: HashMap::new() })
+      .watchers
+      .insert(wkey, tw);
     if let Some(old) = prev {
       old.dispose();
     }
@@ -661,6 +674,8 @@ impl WasmHmr {
             let ev = h.reload_one(&p, false).await;
             h.publish_event(ev);
           }
+          #[cfg(feature = "template")]
+          h.rescan_all_template_caches().await;
           h.publish_event(ReloadEvent::FullReload { reason: "watch queue overflow".into() });
         } else {
           #[cfg(feature = "template")]
@@ -695,28 +710,174 @@ impl WasmHmr {
     .await;
   }
   #[cfg(feature = "template")]
+  fn collect_disk_templates(scan_root: &Path, max_artifacts: usize) -> Vec<(PathBuf, String)> {
+    let Ok(canon_root) = std::fs::canonicalize(scan_root) else { return Vec::new() };
+    let (mut stack, mut out) = (vec![canon_root.clone()], Vec::new());
+    while let Some(dir) = stack.pop().filter(|_| out.len() < max_artifacts) {
+      let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+      let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
+      entries.sort_by_key(|e| e.file_name());
+      for entry in entries {
+        if out.len() >= max_artifacts {
+          break;
+        }
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+          continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() && !entry.file_name().to_str().is_some_and(crate::runtime::is_default_ignored_watch_dir) {
+          stack.push(path);
+        } else if ft.is_file()
+          && cordis_template::is_template_path(&path)
+          && let Ok(rel) = path.strip_prefix(&canon_root)
+          && let Ok(source) = cordis_fs::read_bounded_string(&path, crate::MAX_CONFIG_FILE_BYTES)
+        {
+          out.push((rel.to_path_buf(), source));
+        }
+      }
+    }
+    out
+  }
+  #[cfg(feature = "template")]
+  fn resolve_cache_key(norm_path: &Path, canon_path: Option<&Path>, root_dir: Option<&Path>, watcher_roots: &[(PathBuf, PathBuf)]) -> Option<PathBuf> {
+    let strip_from = |root: &Path| {
+      let nr = Self::normalize_watch_path(root);
+      let cr = std::fs::canonicalize(root).ok().map(|p| Self::normalize_watch_path(&p));
+      canon_path
+        .and_then(|cp| cr.as_deref().and_then(|r| cp.strip_prefix(r).ok()).or_else(|| cp.strip_prefix(&nr).ok()))
+        .or_else(|| cr.as_deref().and_then(|r| norm_path.strip_prefix(r).ok()))
+        .or_else(|| norm_path.strip_prefix(&nr).ok())
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+    };
+    if let Some(root) = root_dir {
+      return strip_from(root);
+    }
+    watcher_roots
+      .iter()
+      .find_map(|(raw, canon)| {
+        canon_path
+          .and_then(|cp| cp.strip_prefix(canon).ok().or_else(|| cp.strip_prefix(raw).ok()))
+          .or_else(|| norm_path.strip_prefix(canon).ok())
+          .or_else(|| norm_path.strip_prefix(raw).ok())
+          .filter(|p| !p.as_os_str().is_empty())
+          .map(Path::to_path_buf)
+      })
+      .or_else(|| Some(norm_path.to_path_buf()))
+  }
+  #[cfg(feature = "template")]
+  fn restore_evicted_templates(cache: &std::sync::RwLock<cordis_template::TemplateCache>, scan_roots: &[PathBuf], known: &mut HashSet<PathBuf>) {
+    let max_art = cordis_core::lock::read(cache).max_artifacts();
+    for root in scan_roots {
+      for (rel, src) in Self::collect_disk_templates(root, max_art) {
+        if cordis_core::lock::read(cache).get_by_path(&rel).is_none() && cordis_core::lock::write(cache).compile_and_insert(&rel, &src).is_ok() {
+          known.insert(rel);
+        }
+      }
+    }
+  }
+  #[cfg(feature = "template")]
+  fn snapshot_template_caches(&self) -> Vec<TemplateCacheSnapshot> {
+    lock(&self.inner.template_caches).iter().map(|(&key, e)| TemplateCacheSnapshot { key, cache: Arc::clone(&e.cache), root_dir: e.root_dir.clone(), known_paths: e.known_paths.clone() }).collect()
+  }
+  #[cfg(feature = "template")]
   async fn reload_template_paths(&self, paths: &[PathBuf]) {
     let roots: Vec<(PathBuf, PathBuf)> = lock(&self.inner.watches).iter().map(|(w, cached, _)| Self::watcher_roots(w, cached.as_deref())).collect();
-    let caches: Vec<(Arc<std::sync::RwLock<cordis_template::TemplateCache>>, Option<PathBuf>)> =
-      lock(&self.inner.template_caches).values().map(|e| (Arc::clone(&e.cache), e.root_dir.clone())).collect();
+    let caches = self.snapshot_template_caches();
     if caches.is_empty() {
       return;
     }
     let paths_owned = paths.to_vec();
-    let _ = tokio::task::spawn_blocking(move || {
-      for path in &paths_owned {
-        let norm_path = Self::normalize_watch_path(path);
-        let rel = roots.iter().find_map(|(raw, canon)| norm_path.strip_prefix(canon).or_else(|_| norm_path.strip_prefix(raw)).ok().filter(|p| !p.as_os_str().is_empty())).map(Path::to_path_buf);
-        let Ok(source) = cordis_fs::read_bounded_string(path, crate::MAX_CONFIG_FILE_BYTES) else {
-          continue;
-        };
-        for (cache, root_dir) in &caches {
-          let key = root_dir.as_deref().and_then(|r| norm_path.strip_prefix(r).ok().filter(|p| !p.as_os_str().is_empty())).or(rel.as_deref()).unwrap_or(norm_path.as_path());
-          let _ = cordis_core::lock::write(cache).reload_source(key, &source);
+    let updated = tokio::task::spawn_blocking(move || {
+      let mut out = Vec::with_capacity(caches.len());
+      let watcher_scan_roots: Vec<PathBuf> = roots.iter().map(|(_, c)| c.clone()).collect();
+      for TemplateCacheSnapshot { key: ckey, cache, root_dir, known_paths: mut known } in caches {
+        let mut touched = false;
+        for path in &paths_owned {
+          let norm_path = Self::normalize_watch_path(path);
+          let canon_path = std::fs::canonicalize(path).ok().map(|p| Self::normalize_watch_path(&p));
+          let Some(key) = Self::resolve_cache_key(&norm_path, canon_path.as_deref(), root_dir.as_deref(), &roots) else {
+            continue;
+          };
+          touched = true;
+          match cordis_fs::read_bounded_string(path, crate::MAX_CONFIG_FILE_BYTES) {
+            Ok(source) => {
+              let _ = cordis_core::lock::write(&cache).reload_source(&key, &source);
+              known.insert(key);
+            }
+            Err(_) => {
+              let _ = cordis_core::lock::write(&cache).remove_path(&key);
+              known.remove(&key);
+            }
+          }
+        }
+        if touched {
+          let scan_roots: Vec<PathBuf> = root_dir.as_ref().map_or_else(|| watcher_scan_roots.clone(), |r| vec![r.clone()]);
+          Self::restore_evicted_templates(&cache, &scan_roots, &mut known);
+          out.push((ckey, known));
         }
       }
+      out
     })
-    .await;
+    .await
+    .unwrap_or_default();
+    let mut map = lock(&self.inner.template_caches);
+    for (ckey, known) in updated {
+      if let Some(entry) = map.get_mut(&ckey) {
+        entry.known_paths = known;
+      }
+    }
+  }
+  #[cfg(feature = "template")]
+  async fn rescan_all_template_caches(&self) {
+    let roots: Vec<PathBuf> = lock(&self.inner.watches).iter().map(|(w, cached, _)| Self::watcher_roots(w, cached.as_deref()).1).collect();
+    let caches = self.snapshot_template_caches();
+    if caches.is_empty() {
+      return;
+    }
+    let updated = tokio::task::spawn_blocking(move || {
+      let mut out = Vec::with_capacity(caches.len());
+      for TemplateCacheSnapshot { key: ckey, cache, root_dir, known_paths: prev_known } in caches {
+        let scan_roots: Vec<PathBuf> = root_dir.as_ref().map_or_else(|| roots.clone(), |r| vec![r.clone()]);
+        let max_art = cordis_core::lock::read(&cache).max_artifacts();
+        let mut disk_files: Vec<(PathBuf, String)> = Vec::new();
+        let mut disk_set: HashSet<PathBuf> = HashSet::new();
+        for root in &scan_roots {
+          for (rel, src) in Self::collect_disk_templates(root, max_art) {
+            if disk_set.insert(rel.clone()) {
+              disk_files.push((rel, src));
+            }
+          }
+        }
+        {
+          let mut w = cordis_core::lock::write(&cache);
+          for old in &prev_known {
+            if !disk_set.contains(old) {
+              let _ = w.remove_path(old);
+            }
+          }
+          for (rel, src) in &disk_files {
+            let _ = w.reload_source(rel, src);
+          }
+          for (rel, src) in &disk_files {
+            if w.get_by_path(rel).is_none() {
+              let _ = w.compile_and_insert(rel, src);
+            }
+          }
+        }
+        out.push((ckey, disk_set));
+      }
+      out
+    })
+    .await
+    .unwrap_or_default();
+    let mut map = lock(&self.inner.template_caches);
+    for (ckey, known) in updated {
+      if let Some(entry) = map.get_mut(&ckey) {
+        entry.known_paths = known;
+      }
+    }
   }
   fn hash_bounded_file(path: &Path, max_bytes: usize) -> Option<Blake3Hash> {
     cordis_fs::read_bounded_bytes(path, max_bytes).ok().map(|b| blake3_hash(&b))
