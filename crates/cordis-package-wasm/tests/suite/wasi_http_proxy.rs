@@ -1270,3 +1270,306 @@ async fn wasi_http_proxy_max_concurrent_instances_validation_serialization_and_p
   let _ = par_task.await;
   fiber_par.dispose().await.expect("dispose par");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_http_enforces_max_host_calls_and_host_call_fuel_cost() {
+  let ctx = Context::new();
+
+  // 1. max_host_calls enforced on WASI HTTP proxy calls: responder makes 4 calls (fields-new, fields-append, resp-new, outparam-set).
+  let simple_wasm = compile_wasi_http_component(
+    "wasi-http-call-limit",
+    WasiHttpWatSpec {
+      data: r#"(data (i32.const 1024) "x-k") (data (i32.const 1040) "v")"#,
+      imports: &["fields-new", "fields-append", "resp-new", "outparam-set"],
+      body: r#"(local $hdrs i32) (local $resp i32)
+        (local.set $hdrs (call $fields-new))
+        (call $fields-append (local.get $hdrs) (i32.const 1024) (i32.const 3) (i32.const 1040) (i32.const 1) (i32.const 2048))
+        (local.set $resp (call $resp-new (local.get $hdrs)))
+        (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))"#,
+      ..Default::default()
+    },
+  );
+  let ok_loader = permissive_loader(WasmResourceLimits { max_host_calls: Some(4), ..Default::default() });
+  let (f_ok, h_ok) = mount_loaded(&ctx, &ok_loader, "http-calls-ok", simple_wasm.clone()).await.expect("mount ok");
+  assert_eq!(h_ok.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("4 calls within limit").status, 200);
+  f_ok.dispose().await.expect("dispose ok");
+
+  let tight_loader = permissive_loader(WasmResourceLimits { max_host_calls: Some(3), ..Default::default() });
+  let (f_tight, h_tight) = mount_loaded(&ctx, &tight_loader, "http-calls-tight", simple_wasm).await.expect("mount tight");
+  let limit_err = h_tight.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.unwrap_err();
+  assert!(limit_err.to_string().contains("host call limit exceeded"), "expected host call limit trap, got: {limit_err}");
+  f_tight.dispose().await.expect("dispose tight");
+
+  // 2. Typed HeaderError::Other on fields.append and ErrorCode::HttpRequestDenied on outgoing-handler.handle when max_host_calls is exhausted.
+  let typed_err_wasm = compile_wasi_http_component(
+    "wasi-http-typed-limit",
+    WasiHttpWatSpec {
+      pages: 2,
+      bump_start: 8192,
+      outgoing_handler: true,
+      cordis_guest: true,
+      data: r#"(data (i32.const 1024) "x-k") (data (i32.const 1040) "v") (data (i32.const 1056) "hdr-other") (data (i32.const 1072) "req-denied") (data (i32.const 1088) "unexpected")"#,
+      imports: &["fields-new", "fields-append", "out-req-new", "oh-handle"],
+      body: &format!(
+        r#"(func (export "apply") (param i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param i32) (param i32) (result i32)
+          (local $h i32) (local $oreq i32)
+          (if (i32.eq (i32.load8_u (local.get $mp)) (i32.const 104)) ;; 'h' => test fields.append HeaderError::Other (variant 3)
+            (then
+              (local.set $h (call $fields-new))
+              (call $fields-append (local.get $h) (i32.const 1024) (i32.const 3) (i32.const 1040) (i32.const 1) (i32.const 2048))
+              (call $fields-append (local.get $h) (i32.const 1024) (i32.const 3) (i32.const 1040) (i32.const 1) (i32.const 2048))
+              (if (i32.and (i32.eq (i32.load8_u (i32.const 2048)) (i32.const 1)) (i32.eq (i32.load8_u (i32.const 2052)) (i32.const 3)))
+                (then (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 1056)) (i32.store (i32.const 264) (i32.const 9)) (return (i32.const 256)))))
+            (else ;; test outgoing-handler.handle ErrorCode::HttpRequestDenied (variant 15)
+              (local.set $oreq (call $out-req-new (call $fields-new)))
+              (call $oh-handle (local.get $oreq) (i32.const 0) (i32.const 0) (i32.const 2048))
+              (if (i32.and (i32.eq (i32.load8_u (i32.const 2048)) (i32.const 1)) (i32.eq (i32.load8_u (i32.const 2056)) (i32.const 15)))
+                (then (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 1072)) (i32.store (i32.const 264) (i32.const 10)) (return (i32.const 256))))))
+          (i32.store (i32.const 256) (i32.const 1)) (i32.store (i32.const 260) (i32.const 1088)) (i32.store (i32.const 264) (i32.const 10)) (i32.const 256))
+        (func (export "dispose"))"#
+      ),
+      ..Default::default()
+    },
+  );
+  let typed_loader = permissive_loader(WasmResourceLimits { max_host_calls: Some(2), ..Default::default() });
+  let (f_typed, h_typed) = mount_loaded(&ctx, &typed_loader, "http-typed-limit", typed_err_wasm).await.expect("mount typed");
+  assert_eq!(h_typed.call_service_bytes("s", "h", b"").await.expect("HeaderError::Other"), b"hdr-other");
+  assert_eq!(h_typed.call_service_bytes("s", "o", b"").await.expect("HttpRequestDenied"), b"req-denied");
+  f_typed.dispose().await.expect("dispose typed");
+
+  // 3. host_call_fuel_cost charges fuel per WASI HTTP call and triggers Trap::OutOfFuel immediately.
+  let fuel_loop_wasm = compile_wasi_http_component(
+    "wasi-http-fuel-cost",
+    WasiHttpWatSpec {
+      imports: &["fields-new", "fields-drop", "resp-new", "outparam-set"],
+      body: r#"(local $i i32) (local $resp i32)
+        (loop $l
+          (call $fields-drop (call $fields-new))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $l (i32.lt_u (local.get $i) (i32.const 5))))
+        (local.set $resp (call $resp-new (call $fields-new)))
+        (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))"#,
+      ..Default::default()
+    },
+  );
+  let fuel_ok_loader = permissive_loader(WasmResourceLimits { initial_fuel: Some(50_000), host_call_fuel_cost: None, ..Default::default() });
+  let (f_fok, h_fok) = mount_loaded(&ctx, &fuel_ok_loader, "http-fuel-ok", fuel_loop_wasm.clone()).await.expect("mount fuel ok");
+  assert_eq!(h_fok.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("succeeds without host_call_fuel_cost").status, 200);
+  f_fok.dispose().await.expect("dispose fuel ok");
+
+  let fuel_cost_loader = permissive_loader(WasmResourceLimits { initial_fuel: Some(50_000), host_call_fuel_cost: Some(20_000), ..Default::default() });
+  let (f_fc, h_fc) = mount_loaded(&ctx, &fuel_cost_loader, "http-fuel-cost", fuel_loop_wasm).await.expect("mount fuel cost");
+  let fuel_err = h_fc.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.unwrap_err();
+  assert!(matches!(fuel_err.trap_kind(), Some(WasmTrapKind::OutOfFuel { .. })), "expected OutOfFuel trap from host_call_fuel_cost, got: {fuel_err:?}");
+  f_fc.dispose().await.expect("dispose fuel cost");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_http_task_tracker_stays_bounded_across_fields_allocate_and_drop_loop() {
+  let ctx = Context::new();
+  let loop_wasm = compile_wasi_http_component(
+    "fields-alloc-drop-loop",
+    WasiHttpWatSpec {
+      data: r#"(data (i32.const 1024) "loop-ok")"#,
+      imports: &["fields-new", "fields-drop", "resp-new", "resp-body", "body-write", "body-finish", "outparam-set", "stream-write", "stream-drop"],
+      body: r#"(local $i i32) (local $resp i32) (local $body i32) (local $stream i32)
+        (loop $alloc_drop
+          (call $fields-drop (call $fields-new))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $alloc_drop (i32.lt_u (local.get $i) (i32.const 5000))))
+        (local.set $resp (call $resp-new (call $fields-new)))
+        (call $resp-body (local.get $resp) (i32.const 2048))
+        (local.set $body (i32.load (i32.const 2052)))
+        (call $body-write (local.get $body) (i32.const 2048))
+        (local.set $stream (i32.load (i32.const 2052)))
+        (call $stream-write (local.get $stream) (i32.const 1024) (i32.const 7) (i32.const 2048))
+        (call $stream-drop (local.get $stream))
+        (call $body-finish (local.get $body) (i32.const 0) (i32.const 0) (i32.const 2048))
+        (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))"#,
+      ..Default::default()
+    },
+  );
+
+  let loader = permissive_loader(WasmResourceLimits { max_wasi_resources: 16, max_host_calls: None, ..Default::default() });
+  let (fiber, handle) = mount_loaded(&ctx, &loader, "fields-loop", loop_wasm).await.expect("mount fields-loop");
+  let resp = handle.handle_wasi_http_request(wasi_get_request("localhost", "/loop")).await.expect("5000 alloc/drop iterations must succeed");
+  assert_eq!((resp.status, resp.body.as_slice()), (200, b"loop-ok".as_slice()));
+  let peak = handle.wasi_http_peak_tracked_resources();
+  assert!(peak <= 16, "WasiHttpTaskTracker must stay O(1) bounded by live handles across 5000 alloc/drop cycles, got peak={peak}");
+  fiber.dispose().await.expect("dispose fields-loop");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_http_task_tracker_reset_preserves_reused_dyn_pollable_rep() {
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+  let authority = format!("127.0.0.1:{}", listener.local_addr().expect("addr").port());
+  let release = Arc::new(Notify::new());
+  let rel_srv = Arc::clone(&release);
+  let server_task = tokio::spawn(async move {
+    if let Ok((mut sock, _)) = listener.accept().await {
+      let mut buf = [0u8; 512];
+      let _ = sock.read(&mut buf).await;
+      rel_srv.notified().await;
+      drop(sock);
+    }
+  });
+
+  let data = format!(r#"(data (i32.const 1024) "{authority}") (data (i32.const 1280) "/hold") (data (i32.const 1400) "setup-ok") (data (i32.const 1416) "intact")"#);
+  let defs = "(global $saved_poll (mut i32) (i32.const 0))";
+  let body = format!(
+    r#"(func (export "apply") (param i32 i32) (result i32) {OK_UNIT_WAT})
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32) {OK_UNIT_WAT})
+    (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param i32) (param i32) (result i32)
+      (local $oreq i32) (local $fut i32) (local $p1 i32) (local $p2 i32)
+      (if (i32.eq (i32.load8_u (local.get $mp)) (i32.const 115)) ;; 's' => setup rep reuse before reset()
+        (then
+          (local.set $oreq (call $out-req-new (call $fields-new)))
+          (drop (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
+          (drop (call $out-req-set-authority (local.get $oreq) (i32.const 1) (i32.const 1024) (i32.const {})))
+          (drop (call $out-req-set-path (local.get $oreq) (i32.const 1) (i32.const 1280) (i32.const 5)))
+          (call $oh-handle (local.get $oreq) (i32.const 0) (i32.const 0) (i32.const 2048))
+          (local.set $fut (i32.load (i32.const 2056)))
+          (local.set $p1 (call $fut-sub (local.get $fut)))
+          (call $poll-drop (local.get $p1))
+          ;; Allocate unrelated monotonic-clock pollable reusing $p1's rep, then subscribe again so $fut still has a child.
+          (local.set $p2 (call $clock-sub (i64.const 1000000000000)))
+          (global.set $saved_poll (local.get $p2))
+          (drop (call $fut-sub (local.get $fut)))
+          (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 1400)) (i32.store (i32.const 264) (i32.const 8))
+          (return (i32.const 256))))
+      ;; Second invocation after reset(): unrelated monotonic-clock pollable must still be valid.
+      (drop (call $poll-ready (global.get $saved_poll)))
+      (call $poll-drop (global.get $saved_poll))
+      (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 1416)) (i32.store (i32.const 264) (i32.const 6))
+      (i32.const 256))
+    (func (export "dispose"))"#,
+    authority.len()
+  );
+  let wasm = compile_wasi_http_component(
+    "pollable-rep-reuse",
+    WasiHttpWatSpec {
+      pages: 2,
+      bump_start: 8192,
+      outgoing_handler: true,
+      mono_clock: true,
+      cordis_guest: true,
+      data: &data,
+      imports: &["fields-new", "out-req-new", "out-req-set-scheme", "out-req-set-authority", "out-req-set-path", "oh-handle", "fut-sub", "clock-sub", "poll-ready", "poll-drop"],
+      defs,
+      body: &body,
+      ..Default::default()
+    },
+  );
+
+  let loader = outbound_loader(WasmResourceLimits { max_concurrent_instances: Some(1), ..Default::default() }, [format!("http://{authority}")]);
+  let ctx = Context::new();
+  let (fiber, handle) = mount_loaded(&ctx, &loader, "pollable-reuse", wasm).await.expect("mount pollable-reuse");
+  assert_eq!(handle.call_service_bytes("s", "setup", b"").await.expect("setup"), b"setup-ok");
+  assert_eq!(handle.call_service_bytes("s", "verify", b"").await.expect("reused DynPollable rep must survive WasiHttpTaskTracker::reset"), b"intact");
+
+  release.notify_waiters();
+  fiber.dispose().await.expect("dispose pollable-reuse");
+  server_task.abort();
+  let _ = server_task.await;
+}
+
+#[cfg(feature = "bridge-server")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_http_blocks_forbidden_header_smuggling_and_post_set_mutation_into_cordis_server() {
+  let ctx = Context::new();
+  let server = Server::new_in_memory(&ctx, ServerConfig::default()).expect("in-memory server");
+  let bridge = WasmHttpBridge::new(server.clone());
+  let loader = default_loader();
+
+  // 1. Guest reads incoming host & connection headers (read-only access preserved), clones them into
+  //    outgoing-response, grabs outgoing-response.headers() before response-outparam::set, and attempts
+  //    to mutate headers after response-outparam::set (must fail with HeaderError::Immutable).
+  let clone_and_mutate_wasm = compile_wasi_http_component(
+    "clone-and-post-set-mutate",
+    WasiHttpWatSpec {
+      data: r#"(data (i32.const 1024) "host") (data (i32.const 1040) "connection")
+               (data (i32.const 1056) "x-seen-incoming") (data (i32.const 1072) "yes")
+               (data (i32.const 1088) "x-safe") (data (i32.const 1104) "ok")
+               (data (i32.const 1120) "x-post-set") (data (i32.const 1136) "smuggled")"#,
+      imports: &["req-headers", "fields-has", "fields-clone", "fields-append", "fields-drop", "resp-new", "resp-headers", "outparam-set"],
+      body: r#"(local $in_h i32) (local $cloned i32) (local $resp i32) (local $out_h i32)
+        (local.set $in_h (call $req-headers (local.get $req)))
+        (local.set $cloned (call $fields-clone (local.get $in_h)))
+        (if (i32.and (call $fields-has (local.get $in_h) (i32.const 1024) (i32.const 4))
+                     (call $fields-has (local.get $in_h) (i32.const 1040) (i32.const 10)))
+          (then (call $fields-append (local.get $cloned) (i32.const 1056) (i32.const 15) (i32.const 1072) (i32.const 3) (i32.const 2048))))
+        (call $fields-append (local.get $cloned) (i32.const 1088) (i32.const 6) (i32.const 1104) (i32.const 2) (i32.const 2048))
+        (call $fields-drop (local.get $in_h))
+        (local.set $resp (call $resp-new (local.get $cloned)))
+        (local.set $out_h (call $resp-headers (local.get $resp)))
+        (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+        ;; Attempting to mutate outgoing-response.headers() after set() must fail with HeaderError::Immutable (tag=1, variant=2).
+        (call $fields-append (local.get $out_h) (i32.const 1120) (i32.const 10) (i32.const 1136) (i32.const 8) (i32.const 2048))
+        (if (i32.or (i32.ne (i32.load8_u (i32.const 2048)) (i32.const 1)) (i32.ne (i32.load8_u (i32.const 2052)) (i32.const 2)))
+          (then (unreachable)))
+        (call $fields-drop (local.get $out_h))"#,
+      ..Default::default()
+    },
+  );
+  let (f1, h1) = mount_loaded(&ctx, &loader, "hdr-smuggle-clone", clone_and_mutate_wasm).await.expect("mount clone");
+  let _r1 = bridge.mount_wasi_http_route(&ctx, "GET", "/smuggle/clone", h1, 64 * 1024).expect("mount route");
+
+  let mut req_hdrs = Headers::new();
+  req_hdrs.set("host", "evil.example");
+  req_hdrs.set("connection", "keep-alive");
+  req_hdrs.set("transfer-encoding", "chunked");
+  req_hdrs.set("upgrade", "websocket");
+  req_hdrs.set("x-client", "hello");
+  let resp = server.inject(Request::new("GET", "/smuggle/clone", req_hdrs, None, BodyLimit::default())).await;
+  assert_eq!(resp.status, 200);
+  assert_eq!(resp.headers.get_first("x-seen-incoming"), Some("yes"), "guest must keep read-only access to incoming host/connection headers");
+  assert_eq!(resp.headers.get_first("x-safe"), Some("ok"));
+  assert_eq!(resp.headers.get_first("x-client"), Some("hello"));
+  for forbidden in ["host", "connection", "transfer-encoding", "upgrade", "x-post-set"] {
+    assert_eq!(resp.headers.get_first(forbidden), None, "forbidden or post-set header `{forbidden}` leaked into cordis-server response");
+  }
+
+  // 2. Passing immutable incoming headers directly to outgoing-response::new AND outgoing-body::finish trailers
+  //    must strip forbidden headers from both response headers and trailers.
+  let direct_and_trailers_wasm = compile_wasi_http_component(
+    "direct-and-trailers-smuggle",
+    WasiHttpWatSpec {
+      imports: &["req-headers", "resp-new", "resp-body", "body-finish", "outparam-set"],
+      body: r#"(local $in_h1 i32) (local $in_h2 i32) (local $resp i32) (local $body i32)
+        (local.set $in_h1 (call $req-headers (local.get $req)))
+        (local.set $in_h2 (call $req-headers (local.get $req)))
+        (local.set $resp (call $resp-new (local.get $in_h1)))
+        (call $resp-body (local.get $resp) (i32.const 2048))
+        (local.set $body (i32.load (i32.const 2052)))
+        (call $body-finish (local.get $body) (i32.const 1) (local.get $in_h2) (i32.const 2048))
+        (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))"#,
+      ..Default::default()
+    },
+  );
+  let (f2, h2) = mount_loaded(&ctx, &loader, "hdr-smuggle-direct", direct_and_trailers_wasm).await.expect("mount direct");
+  let direct_resp = h2
+    .handle_wasi_http_request(WasiHttpIncomingRequestData {
+      headers: vec![
+        ("host".to_owned(), b"evil.example".to_vec()),
+        ("connection".to_owned(), b"keep-alive".to_vec()),
+        ("transfer-encoding".to_owned(), b"chunked".to_vec()),
+        ("upgrade".to_owned(), b"websocket".to_vec()),
+        ("x-client".to_owned(), b"kept".to_vec()),
+      ],
+      ..wasi_get_request("evil.example", "/direct")
+    })
+    .await
+    .expect("direct pass should succeed with sanitized headers and trailers");
+  assert!(direct_resp.headers.iter().any(|(k, v)| k == "x-client" && v == b"kept"));
+  for forbidden in ["host", "connection", "transfer-encoding", "upgrade"] {
+    assert!(!direct_resp.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(forbidden)), "forbidden header `{forbidden}` leaked into response headers");
+    assert!(!direct_resp.trailers.as_ref().is_some_and(|ts| ts.iter().any(|(k, _)| k.eq_ignore_ascii_case(forbidden))), "forbidden header `{forbidden}` leaked into response trailers");
+  }
+  assert!(direct_resp.trailers.as_ref().is_some_and(|ts| ts.iter().any(|(k, v)| k == "x-client" && v == b"kept")));
+
+  for f in [f2, f1] {
+    f.dispose().await.expect("dispose");
+  }
+}

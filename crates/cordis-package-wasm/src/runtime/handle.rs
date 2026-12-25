@@ -354,7 +354,10 @@ impl WasmPluginHandle {
         live.store.data_mut().flush_stdio();
         live.store.data_mut().set_active_event_hops(0);
         #[cfg(feature = "wasi-http")]
-        live.store.data_mut().reset_wasi_http_state();
+        {
+          self.host.wasi_http_peak_tracked.fetch_max(live.store.data().wasi_http_tasks.peak_tracked(), Ordering::Relaxed);
+          live.store.data_mut().reset_wasi_http_state();
+        }
         live.invocations = live.invocations.saturating_add(1);
         if live.limits.idle_ttl.is_some() {
           live.last_used_at = tokio::time::Instant::now();
@@ -477,6 +480,12 @@ impl WasmPluginHandle {
     let payload = encode_postcard(req)?;
     let bytes = self.call_service_bytes(service, method, &payload).await?;
     decode_postcard(&bytes).map_err(|e| e.with_context(self.decode_ctx(Some(&format!("{service}.{method}")))))
+  }
+
+  #[cfg(feature = "wasi-http")]
+  #[doc(hidden)]
+  pub fn wasi_http_peak_tracked_resources(&self) -> usize {
+    self.host.wasi_http_peak_tracked.load(Ordering::Relaxed)
   }
 
   pub async fn is_alive(&self) -> bool {

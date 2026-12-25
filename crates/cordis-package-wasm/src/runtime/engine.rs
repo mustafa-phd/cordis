@@ -603,6 +603,8 @@ pub(super) struct PluginInstanceHost {
   pub(super) dispose_tx: watch::Sender<bool>,
   pub(super) resources: Arc<PluginResourceRegistry>,
   pub(super) factory: InstanceFactory,
+  #[cfg(feature = "wasi-http")]
+  pub(super) wasi_http_peak_tracked: std::sync::atomic::AtomicUsize,
 }
 
 pub(super) fn handle_delivery_err(alive: bool, obs: &Option<WasmPluginObserver>, ctx: &Context, err: &WasmHostError) -> bool {

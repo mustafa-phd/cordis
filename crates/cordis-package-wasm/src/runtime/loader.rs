@@ -831,6 +831,8 @@ impl WasmPluginLoader {
           dispose_tx,
           resources,
           factory,
+          #[cfg(feature = "wasi-http")]
+          wasi_http_peak_tracked: std::sync::atomic::AtomicUsize::new(0),
         });
         let handle = WasmPluginHandle { plugin_name: Arc::clone(&spec.plugin_name), host: Arc::clone(&host) };
         handle_slot.set(handle.clone());
