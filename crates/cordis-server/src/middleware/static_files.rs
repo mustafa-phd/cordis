@@ -113,7 +113,7 @@ mod native {
   use crate::{BoxNativeByteStream, HttpResponseData, HttpRoute, NativeBytes, Request, Response, RouteNext, RouteOptions, Server, ServerError};
   use bytes::Bytes;
   use cordis_core::Context;
-  use cordis_fs::{EntryType, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, ResolveAndStatResult, StatOptions, Stats, glob::GlobMatcher};
+  use cordis_fs::{EntryType, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, OpenedBody, ResolveAndOpenResult, StatOptions, Stats, glob::GlobMatcher};
   use futures_util::StreamExt;
   use std::{borrow::Cow, sync::Arc};
   use tokio::sync::OnceCell;
@@ -202,6 +202,7 @@ mod native {
     logical: Url,
     canonical: Url,
     stats: Stats,
+    body: OpenedBody,
     precompressed: Option<&'static str>,
   }
   enum ResolveOutcome {
@@ -223,17 +224,16 @@ mod native {
     };
     Ok(Some(HttpResponseData::new(status, Bytes::new())))
   }
-  async fn open_static_body(fs: &Fs, url: Url, range: Option<(u64, u64)>, expected_len: u64, is_head: bool, version: Option<String>) -> Result<OpenedStatic, FsError> {
-    if is_head || expected_len == 0 {
+  async fn consume_or_stream_body(mut strm: cordis_fs::ByteStream, expected_len: u64) -> Result<OpenedStatic, FsError> {
+    let ver_err = |msg| FsError::new(FsErrorCode::VersionMismatch, None, msg);
+    if expected_len == 0 {
+      while let Some(chunk) = strm.next().await.transpose()? {
+        if !chunk.is_empty() {
+          return Err(ver_err("static file grew during read"));
+        }
+      }
       return Ok(OpenedStatic::Empty);
     }
-    let ver_err = |msg| FsError::new(FsErrorCode::VersionMismatch, None, msg);
-    let mut strm = fs.file(url).and_then(|mut f| {
-      if let Some((a, b)) = range {
-        f = f.slice(Some(a as i64), Some((b + 1) as i64));
-      }
-      f.stream_with(version)
-    })?;
     let mut rem = expected_len;
     let first = strm.next().await.ok_or_else(|| ver_err("static file truncated during read"))??;
     check_exact_step(&mut rem, first.len() as u64).map_err(ver_err)?;
@@ -258,6 +258,46 @@ mod native {
       return Err(ver_err("static file shrank during read"));
     }
     Ok(OpenedStatic::Inline(buf.freeze()))
+  }
+  async fn open_static_body(fs: &Fs, url: Url, range: Option<(u64, u64)>, expected_len: u64, version: Option<String>) -> Result<OpenedStatic, FsError> {
+    if expected_len == 0 {
+      return Ok(OpenedStatic::Empty);
+    }
+    let strm = fs.file(url).and_then(|mut f| {
+      if let Some((a, b)) = range {
+        f = f.slice(Some(a as i64), Some((b + 1) as i64));
+      }
+      f.stream_with(version)
+    })?;
+    consume_or_stream_body(strm, expected_len).await
+  }
+  async fn finalize_opened_body(fs: &Fs, url: Url, body: OpenedBody, s: &mut Stats, range: Option<(u64, u64)>, is_head: bool) -> Result<OpenedStatic, FsError> {
+    if is_head {
+      return Ok(OpenedStatic::Empty);
+    }
+    let expected_len = range.map_or(s.size, |(a, b)| b - a + 1);
+    match body {
+      OpenedBody::Inline(buf) => {
+        let actual = buf.len() as u64;
+        if actual != s.size {
+          let msg = if actual > s.size { "static file grew during read" } else { "static file shrank during read" };
+          return Err(FsError::new(FsErrorCode::VersionMismatch, None, msg));
+        }
+        if expected_len == 0 {
+          return Ok(OpenedStatic::Empty);
+        }
+        if let Some((a, b)) = range {
+          let (start, end) = (a as usize, (b as usize).saturating_add(1));
+          if start <= end && end <= buf.len() {
+            return Ok(OpenedStatic::Inline(NativeBytes::from(buf).slice(start..end)));
+          }
+          return Err(FsError::new(FsErrorCode::VersionMismatch, None, "static file shrank during read"));
+        }
+        Ok(OpenedStatic::Inline(NativeBytes::from(buf)))
+      }
+      OpenedBody::Stream(strm) if range.is_none() => consume_or_stream_body(strm, expected_len).await,
+      OpenedBody::Stream(_) | OpenedBody::None => open_static_body(fs, url, range, expected_len, s.version.take()).await,
+    }
   }
   fn exact_length_stream(first: NativeBytes, rest: cordis_fs::ByteStream, expected_len: u64) -> BoxNativeByteStream {
     let remaining = expected_len.saturating_sub(first.len() as u64);
@@ -318,12 +358,15 @@ mod native {
       ([("", ""); 3], 0)
     };
     let pre_encs = &pre_buf[..pre_len];
-    let rctx = ResolveCtx { st, cached, pre_encs };
+    let is_head = req.method() == "HEAD";
+    let has_cond = req.headers().get("if-none-match").is_some() || req.headers().get("if-modified-since").is_some();
+    let inline_limit = if is_head || has_cond { 0 } else { INLINE_STATIC_LIMIT as usize };
+    let rctx = ResolveCtx { st, cached, pre_encs, inline_limit };
     let mut attempt = 0u8;
     let mut etag_buf = [0u8; 64];
     let (logical, s, pre, etag_len, last_mod, range, opened) = loop {
       let target = rctx.resolve(&segs, raw_path.ends_with('/'), st.cfg.redirect && !raw_path.ends_with('/')).await;
-      let (logical, url, mut s, pre) = match target {
+      let (logical, url, mut s, body, pre) = match target {
         Ok(ResolveOutcome::RedirectDir) => {
           let mut loc = format!("/{}/", raw_path.trim_start_matches('/'));
           if let Some((_, q)) = req.url().split_once('?') {
@@ -333,8 +376,8 @@ mod native {
           res.finish_empty(301, |h| h.set_sanitized("location", &loc));
           return Ok(None);
         }
-        Ok(ResolveOutcome::File(f)) => (f.logical, f.canonical, f.stats, f.precompressed),
-        Err(e) if matches!(e.code, FsErrorCode::Unknown | FsErrorCode::Busy) && attempt < 4 => {
+        Ok(ResolveOutcome::File(f)) => (f.logical, f.canonical, f.stats, f.body, f.precompressed),
+        Err(e) if matches!(e.code, FsErrorCode::Unknown | FsErrorCode::Busy | FsErrorCode::VersionMismatch) && attempt < 4 => {
           attempt += 1;
           continue;
         }
@@ -365,8 +408,7 @@ mod native {
         },
         _ => None,
       };
-      let expected_len = range.map_or(s.size, |(a, b)| b - a + 1);
-      match open_static_body(&cached.confined_fs, url, range, expected_len, req.method() == "HEAD", s.version.take()).await {
+      match finalize_opened_body(&cached.confined_fs, url, body, &mut s, range, is_head).await {
         Ok(opened) => break (logical, s, pre, etag_len, last_mod, range, opened),
         Err(e) if matches!(e.code, FsErrorCode::Unknown | FsErrorCode::Busy | FsErrorCode::VersionMismatch) && attempt < 4 => {
           attempt += 1;
@@ -424,6 +466,7 @@ mod native {
     st: &'a State,
     cached: &'a CachedRoot,
     pre_encs: &'a [(&'static str, &'static str)],
+    inline_limit: usize,
   }
   impl ResolveCtx<'_> {
     fn check_url_access(&self, logical: &Url, canonical: &Url) -> Result<(), FsError> {
@@ -447,14 +490,15 @@ mod native {
       }
       Ok(())
     }
-    async fn eval_candidates(&self, list: Vec<FileCandidate>, results: Vec<Result<ResolveAndStatResult, FsError>>) -> Result<Option<ResolveOutcome>, FsError> {
+    fn eval_candidates(&self, list: Vec<FileCandidate>, results: Vec<Result<ResolveAndOpenResult, FsError>>) -> Result<Option<ResolveOutcome>, FsError> {
       for ((_, logical, precompressed), res) in list.into_iter().zip(results) {
         match res {
           Ok(r) if r.stats.entry_type == EntryType::File => match self.check_url_access(&logical, &r.url) {
-            Ok(()) => return Ok(Some(ResolveOutcome::File(Box::new(ResolvedFile { logical, canonical: r.url, stats: r.stats, precompressed })))),
+            Ok(()) => return Ok(Some(ResolveOutcome::File(Box::new(ResolvedFile { logical, canonical: r.url, stats: r.stats, body: r.body, precompressed })))),
             Err(e) if e.code == FsErrorCode::PermissionDenied => return Err(e),
             Err(_) => {}
           },
+          Err(e) if matches!(e.code, FsErrorCode::VersionMismatch | FsErrorCode::Busy) => return Err(e),
           Err(e) if precompressed.is_none() && matches!(e.code, FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported) => return Err(e),
           _ => {}
         }
@@ -470,8 +514,8 @@ mod native {
         return Ok(None);
       }
       let batch: Vec<Url> = list.iter().map(|c| c.0.clone()).collect();
-      let results = self.cached.confined_fs.resolve_and_stat_batch(&batch, StatOptions::default()).await?;
-      self.eval_candidates(list, results).await
+      let results = self.cached.confined_fs.resolve_and_open_batch(&batch, StatOptions::default(), self.inline_limit).await?;
+      self.eval_candidates(list, results)
     }
     async fn resolve_phase(&self, segs: &[&str], ends_with_slash: bool, allow_redirect: bool, probe_index: bool, probe_extensions: bool) -> Result<ResolveOutcome, FsError> {
       let (fs, root, cfg) = (&self.cached.confined_fs, &self.cached.root, &self.st.cfg);
@@ -483,16 +527,16 @@ mod native {
         cands.push((t.clone(), t.clone(), None));
       }
       let batch: Vec<Url> = cands.iter().map(|c| c.0.clone()).collect();
-      let mut results = fs.resolve_and_stat_batch(&batch, StatOptions::default()).await?;
+      let mut results = fs.resolve_and_open_batch(&batch, StatOptions::default(), self.inline_limit).await?;
       let direct_res = if results.len() >= cands.len() { results.swap_remove(cands.len() - 1) } else { Err(FsError::new(FsErrorCode::NotFound, None, "not found")) };
       cands.pop();
       match direct_res {
         Ok(r) if r.stats.entry_type == EntryType::File => {
           self.check_url_access(&t, &r.url)?;
-          if let Some(found) = self.eval_candidates(cands, results).await? {
+          if let Some(found) = self.eval_candidates(cands, results)? {
             return Ok(found);
           }
-          Ok(ResolveOutcome::File(Box::new(ResolvedFile { logical: t, canonical: r.url, stats: r.stats, precompressed: None })))
+          Ok(ResolveOutcome::File(Box::new(ResolvedFile { logical: t, canonical: r.url, stats: r.stats, body: r.body, precompressed: None })))
         }
         Ok(r) if r.stats.entry_type == EntryType::Directory => {
           self.check_url_access(&t, &r.url)?;
@@ -506,7 +550,7 @@ mod native {
         }
         Err(e) if matches!(e.code, FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported) => Err(e),
         Err(e) if e.code == FsErrorCode::NotFound => {
-          if let Some(found) = self.eval_candidates(cands, results).await? {
+          if let Some(found) = self.eval_candidates(cands, results)? {
             return Ok(found);
           }
           if probe_extensions
