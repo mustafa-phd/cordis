@@ -2843,3 +2843,256 @@ fn round2_perf_fast_paths_preserve_edge_cases() {
     assert_eq!(serde_json::from_str::<HeaderPatch>(&json).unwrap(), p3);
   }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn deserialized_header_patch_normalizes_case_and_guards_auto_decompress() {
+  use cordis_http::HeaderPatchOp;
+  #[derive(Serialize)]
+  struct RawPatchWire<'a> {
+    ops: &'a [(&'a str, HeaderPatchOp)],
+  }
+  let deser_patch = |ops: &[(&str, HeaderPatchOp)]| -> HeaderPatch {
+    let raw = to_postcard_bytes(&RawPatchWire { ops }).unwrap();
+    from_postcard_bytes::<HeaderPatch>(&raw).unwrap()
+  };
+
+  // 1. Single-op and multi-op deserialized HeaderPatch normalize keys to lowercase.
+  let p_range_one = deser_patch(&[("RANGE", HeaderPatchOp::Set("bytes=0-10".into()))]);
+  assert_eq!(p_range_one, HeaderPatch::new().set("range", "bytes=0-10"));
+  assert_eq!(p_range_one.entries(), &[("range".to_owned(), HeaderPatchOp::Set("bytes=0-10".into()))]);
+
+  let p_ae_many = deser_patch(&[("X-Custom", HeaderPatchOp::Set("1".into())), ("Accept-Encoding", HeaderPatchOp::Set("identity".into()))]);
+  assert_eq!(p_ae_many, HeaderPatch::new().set("x-custom", "1").set("accept-encoding", "identity"));
+
+  #[cfg(feature = "json")]
+  {
+    let p_json_range: HeaderPatch = serde_json::from_str(r#"{"ops":[["Range",{"Set":"bytes=0-3"}]]}"#).unwrap();
+    assert_eq!(p_json_range, HeaderPatch::new().set("range", "bytes=0-3"));
+    let p_json_ae: HeaderPatch = serde_json::from_str(r#"{"ops":[["ACCEPT-ENCODING",{"Set":"gzip"}]]}"#).unwrap();
+    assert_eq!(p_json_ae, HeaderPatch::new().set("accept-encoding", "gzip"));
+  }
+
+  // 2. Per-request deserialized uppercase/mixed-case Range and Accept-Encoding suppress default Accept-Encoding.
+  let (_ctx, http, transport) = make_client(2, HeaderPatch::new(), None);
+  let mut req_range = RequestConfig::new();
+  req_range.config.headers = p_range_one.clone();
+  http.request("/range-upper", req_range).await.unwrap();
+  let h = transport.take_headers();
+  assert_eq!(h.get("range"), Some("bytes=0-10"));
+  assert!(!h.contains("accept-encoding"), "deserialized RANGE must suppress auto accept-encoding");
+
+  let mut req_ae = RequestConfig::new();
+  req_ae.config.headers = p_ae_many.clone();
+  http.request("/ae-mixed", req_ae).await.unwrap();
+  let h = transport.take_headers();
+  assert_eq!(h.get("accept-encoding"), Some("identity"));
+  assert_eq!(h.get("x-custom"), Some("1"));
+
+  // 3. Deserialized uppercase Omit("RANGE") over a base Range re-enables auto accept-encoding.
+  let (_ctx_b, http_b, transport_b) = make_client(2, HeaderPatch::new().set("range", "bytes=0-5"), None);
+  let mut req_omit = RequestConfig::new();
+  req_omit.config.headers = deser_patch(&[("RANGE", HeaderPatchOp::Omit)]);
+  http_b.request("/omit-upper", req_omit).await.unwrap();
+  let h = transport_b.take_headers();
+  assert!(!h.contains("range"));
+  assert!(h.contains("accept-encoding"), "deserialized Omit(RANGE) must re-enable auto accept-encoding");
+
+  // 4. Live HTTP server verifying automatic decompression is disabled for deserialized mixed/uppercase Range & Accept-Encoding.
+  #[cfg(feature = "compression")]
+  {
+    use std::io::Write as _;
+    let plain = b"hello-cordis-auto-decompress-guard-payload";
+    let mut gz_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz_enc.write_all(plain).unwrap();
+    let gz_bytes = gz_enc.finish().unwrap();
+    let gz_for_srv = Arc::new(gz_bytes.clone());
+    let seen_ae = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let seen_ae_srv = Arc::clone(&seen_ae);
+    let srv = RouteServer::new()
+      .fallback(move |r| {
+        seen_ae_srv.lock().unwrap().push(r.header("accept-encoding").map(str::to_owned));
+        let cl = gz_for_srv.len().to_string();
+        RouteAction::raw(http_raw_response(200, &[("Content-Encoding", "gzip"), ("Content-Length", &cl), ("Connection", "close")], &gz_for_srv), false)
+      })
+      .spawn()
+      .await;
+    let (ctx_live, http_live) = single_worker_http(HttpConfig::new().base_url(srv.url()));
+
+    // Baseline: default request sends Accept-Encoding and auto-decompresses gzip body.
+    let baseline = http_live.get("/base").send().await.unwrap().bytes().await.unwrap();
+    assert_eq!(baseline.as_ref(), plain);
+
+    // Deserialized mixed-case Range disables both Accept-Encoding and auto-decompression.
+    let mut cfg_range = RequestConfig::new();
+    cfg_range.config.headers = deser_patch(&[("Range", HeaderPatchOp::Set("bytes=0-99".into()))]);
+    let raw_range = http_live.request("/range", cfg_range).await.unwrap().bytes().await.unwrap();
+    assert_eq!(raw_range.as_ref(), gz_bytes.as_slice(), "deserialized Range must disable auto decompression");
+
+    // Deserialized uppercase ACCEPT-ENCODING preserves header and disables auto-decompression.
+    let mut cfg_ae = RequestConfig::new();
+    cfg_ae.config.headers = deser_patch(&[("ACCEPT-ENCODING", HeaderPatchOp::Set("gzip".into()))]);
+    let raw_ae = http_live.request("/ae", cfg_ae).await.unwrap().bytes().await.unwrap();
+    assert_eq!(raw_ae.as_ref(), gz_bytes.as_slice(), "deserialized ACCEPT-ENCODING must disable auto decompression");
+
+    let recorded = seen_ae.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 3);
+    assert!(recorded[0].is_some(), "baseline should send auto accept-encoding");
+    assert_eq!(recorded[1], None, "deserialized Range must not send accept-encoding");
+    assert_eq!(recorded[2].as_deref(), Some("gzip"), "deserialized ACCEPT-ENCODING must be forwarded");
+    ctx_live.fiber().dispose().await.unwrap();
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn unified_redirect_state_machine_first_hop_and_multi_hop() {
+  use cordis_http::{RedirectAction, RedirectHop};
+
+  // Origin B: final destination recording headers, method, and body.
+  let seen_b = Arc::new(Mutex::new(Vec::<(String, String, Option<String>, Option<String>, Option<String>, Option<String>, Vec<u8>)>::new()));
+  let seen_b_srv = Arc::clone(&seen_b);
+  let origin_b = RouteServer::new()
+    .route("/final", move |r| {
+      seen_b_srv.lock().unwrap().push((
+        r.method.clone(),
+        r.path.clone(),
+        r.header("authorization").map(str::to_owned),
+        r.header("proxy-authorization").map(str::to_owned),
+        r.header("cookie").map(str::to_owned),
+        r.header("x-trace").map(str::to_owned),
+        r.body.clone(),
+      ));
+      RouteAction::ok_close(b"reached-b")
+    })
+    .route("/stream-big", |_| RouteAction::chunked("application/octet-stream", &[b"0123456789", b"0123456789"], false))
+    .route("/stream-small", |_| RouteAction::chunked("application/octet-stream", &[b"01234"], false))
+    .spawn()
+    .await;
+
+  // Origin A: first-hop and multi-hop redirect chains.
+  let b_final = origin_b.url_for("/final");
+  let b_big = origin_b.url_for("/stream-big");
+  let b_small = origin_b.url_for("/stream-small");
+  let seen_a_hop1 = Arc::new(Mutex::new(Vec::<(String, Option<String>, Option<String>, Vec<u8>)>::new()));
+  let seen_a_hop1_srv = Arc::clone(&seen_a_hop1);
+  let seen_a_hop1_308 = Arc::clone(&seen_a_hop1);
+  let b_final_1 = b_final.clone();
+  let b_final_2 = b_final.clone();
+  let b_final_3 = b_final.clone();
+  let b_final_4 = b_final.clone();
+  let b_big_1 = b_big.clone();
+  let b_small_1 = b_small.clone();
+  let origin_a = RouteServer::new()
+    .route("/cred-start", |_| RouteAction::redirect(302, "/cred-mid"))
+    .route("/cred-mid", move |r| {
+      seen_a_hop1_srv.lock().unwrap().push((r.method.clone(), r.header("authorization").map(str::to_owned), r.header("cookie").map(str::to_owned), r.body.clone()));
+      RouteAction::redirect(302, &b_final_1)
+    })
+    .route("/cred-direct", move |_| RouteAction::redirect(302, &b_final_2))
+    .route("/bad-scheme-first", |_| RouteAction::redirect(302, "ftp://example.test/disallowed"))
+    .route("/bad-scheme-multi", |_| RouteAction::redirect(302, "/bad-scheme-hop2"))
+    .route("/bad-scheme-hop2", |_| RouteAction::redirect(302, "file:///etc/passwd"))
+    .route("/downgrade-301", |_| RouteAction::redirect(301, "/downgrade-302"))
+    .route("/downgrade-302", move |_| RouteAction::redirect(302, &b_final_3))
+    .route("/downgrade-303", move |_| RouteAction::redirect(303, &b_final_4))
+    .route("/preserve-307", |_| RouteAction::redirect(307, "/preserve-308"))
+    .route("/preserve-308", move |r| {
+      seen_a_hop1_308.lock().unwrap().push((r.method.clone(), r.header("authorization").map(str::to_owned), r.header("cookie").map(str::to_owned), r.body.clone()));
+      RouteAction::redirect(308, &b_final)
+    })
+    .route("/limit-first", move |_| RouteAction::redirect(302, &b_big_1))
+    .route("/limit-multi", |_| RouteAction::redirect(302, "/limit-hop2"))
+    .route("/limit-hop2", move |_| RouteAction::redirect(302, &b_big))
+    .route("/limit-ok-multi", |_| RouteAction::redirect(302, "/limit-ok-hop2"))
+    .route("/limit-ok-hop2", move |_| RouteAction::redirect(302, &b_small_1))
+    .spawn()
+    .await;
+
+  // Test both owned path (max_retries = 0) and borrowed first-hop path (max_retries = 1).
+  for retries in [0u32, 1] {
+    let cfg = if retries > 0 { HttpConfig::new().retry(RetryConfig::new().max_retries(retries).delay(1).jitter(false)) } else { HttpConfig::new() };
+    let (ctx, http) = single_worker_http(cfg);
+
+    // 1. Multi-hop credential preservation (same-origin hop 1) then stripping (cross-origin hop 2).
+    seen_a_hop1.lock().unwrap().clear();
+    seen_b.lock().unwrap().clear();
+    let res = http
+      .get(origin_a.url_for("/cred-start"))
+      .header("authorization", "Bearer secret")
+      .header("proxy-authorization", "Basic cHJveHk=")
+      .header("cookie", "sid=abc")
+      .header("x-trace", "keep-me")
+      .send()
+      .await
+      .unwrap();
+    assert_eq!(res.text().await.unwrap(), "reached-b");
+    let a_hop1 = seen_a_hop1.lock().unwrap().pop().unwrap();
+    assert_eq!((a_hop1.0.as_str(), a_hop1.1.as_deref(), a_hop1.2.as_deref()), ("GET", Some("Bearer secret"), Some("sid=abc")));
+    let b_rec = seen_b.lock().unwrap().pop().unwrap();
+    assert_eq!((b_rec.0.as_str(), b_rec.2.as_deref(), b_rec.3.as_deref(), b_rec.4.as_deref(), b_rec.5.as_deref()), ("GET", None, None, None, Some("keep-me")));
+
+    // Direct first-hop cross-origin credential stripping.
+    let res_direct = http.get(origin_a.url_for("/cred-direct")).header("authorization", "Bearer secret").header("cookie", "sid=abc").header("x-trace", "direct").send().await.unwrap();
+    assert_eq!(res_direct.text().await.unwrap(), "reached-b");
+    let b_direct = seen_b.lock().unwrap().pop().unwrap();
+    assert_eq!((b_direct.2.as_deref(), b_direct.4.as_deref(), b_direct.5.as_deref()), (None, None, Some("direct")));
+
+    // 2. Scheme validation on first-hop and multi-hop redirects.
+    expect_err_code(http.get(origin_a.url_for("/bad-scheme-first")).send().await, HttpErrorCode::RedirectError);
+    expect_err_code(http.get(origin_a.url_for("/bad-scheme-multi")).send().await, HttpErrorCode::RedirectError);
+
+    // 3. Method downgrades: 301/302/303 vs 307/308 + non-replayable streaming body rejection.
+    http.post(origin_a.url_for("/downgrade-301")).body("post-payload").send().await.unwrap().text().await.unwrap();
+    let r301 = seen_b.lock().unwrap().pop().unwrap();
+    assert_eq!((r301.0.as_str(), r301.6.as_slice()), ("GET", b"".as_slice()));
+
+    http.post(origin_a.url_for("/downgrade-303")).body("post-payload").send().await.unwrap().text().await.unwrap();
+    let r303 = seen_b.lock().unwrap().pop().unwrap();
+    assert_eq!((r303.0.as_str(), r303.6.as_slice()), ("GET", b"".as_slice()));
+
+    let r303_head = http.head(origin_a.url_for("/downgrade-303")).send().await.unwrap();
+    assert_eq!(r303_head.status, 200);
+    assert_eq!(seen_b.lock().unwrap().pop().unwrap().0, "HEAD");
+
+    seen_a_hop1.lock().unwrap().clear();
+    http.post(origin_a.url_for("/preserve-307")).body("keep-body").send().await.unwrap().text().await.unwrap();
+    let a_308 = seen_a_hop1.lock().unwrap().pop().unwrap();
+    assert_eq!((a_308.0.as_str(), a_308.3.as_slice()), ("POST", b"keep-body".as_slice()));
+    let r307 = seen_b.lock().unwrap().pop().unwrap();
+    assert_eq!((r307.0.as_str(), r307.6.as_slice()), ("POST", b"keep-body".as_slice()));
+
+    let stream_body = RequestBody::stream(Box::pin(stream::iter(vec![Ok(Bytes::from_static(b"non-replayable"))])), None);
+    expect_err_code(http.post(origin_a.url_for("/preserve-307")).body(stream_body).send().await, HttpErrorCode::RedirectError);
+
+    // 4. Redirect hooks: observe multi-hop chain, stop on hop 1, and propagate hook error.
+    let hops_seen = Arc::new(Mutex::new(Vec::<(usize, u16, usize)>::new()));
+    let hops_cb = Arc::clone(&hops_seen);
+    let hook_follow = Arc::new(move |hop: RedirectHop| {
+      hops_cb.lock().unwrap().push((hop.hop, hop.status, hop.previous.len()));
+      Box::pin(async { Ok(RedirectAction::follow()) }) as std::pin::Pin<Box<dyn std::future::Future<Output = Result<RedirectAction, HttpError>> + Send>>
+    });
+    let r_hook = http.get(origin_a.url_for("/cred-start")).on_redirect(hook_follow).send().await.unwrap();
+    assert_eq!(r_hook.text().await.unwrap(), "reached-b");
+    assert_eq!(*hops_seen.lock().unwrap(), vec![(1, 302, 1), (2, 302, 2)]);
+
+    let hook_stop = Arc::new(|_hop: RedirectHop| Box::pin(async { Ok(RedirectAction::stop()) }) as std::pin::Pin<Box<dyn std::future::Future<Output = Result<RedirectAction, HttpError>> + Send>>);
+    let stopped = http.get(origin_a.url_for("/cred-start")).on_redirect(hook_stop).send().await.unwrap();
+    assert_eq!(stopped.status, 302);
+    assert_eq!(stopped.headers.get("location"), Some("/cred-mid"));
+
+    let hook_err =
+      Arc::new(|_hop: RedirectHop| Box::pin(async { Err(HttpError::config_error("hook-rejected")) }) as std::pin::Pin<Box<dyn std::future::Future<Output = Result<RedirectAction, HttpError>> + Send>>);
+    assert_err_code_msg(&http.get(origin_a.url_for("/cred-start")).on_redirect(hook_err).send().await.unwrap_err(), HttpErrorCode::ConfigError, "hook-rejected");
+
+    // 5. Streaming body limits enforced after first-hop and multi-hop redirects.
+    let err_first = http.get(origin_a.url_for("/limit-first")).max_body_bytes(10).send().await.unwrap().bytes().await.unwrap_err();
+    assert_err_code(&err_first, HttpErrorCode::DecodeError);
+    let err_multi = http.get(origin_a.url_for("/limit-multi")).max_body_bytes(10).send().await.unwrap().bytes().await.unwrap_err();
+    assert_err_code(&err_multi, HttpErrorCode::DecodeError);
+    let ok_multi = http.get(origin_a.url_for("/limit-ok-multi")).max_body_bytes(10).send().await.unwrap().bytes().await.unwrap();
+    assert_eq!(ok_multi.as_ref(), b"01234");
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+}

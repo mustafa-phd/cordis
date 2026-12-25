@@ -191,7 +191,7 @@ impl Http {
       {
         return Err(HttpError::config_error(format!("headers.{name}: invalid HTTP header value")));
       }
-      if name == "accept-encoding" || name == "range" {
+      if name.eq_ignore_ascii_case("accept-encoding") || name.eq_ignore_ascii_case("range") {
         touches_ae_or_range = true;
       }
     }
@@ -337,7 +337,7 @@ impl Http {
           let Some(base_ref) = base_init.as_ref() else {
             return Err(HttpError::config_error("request state exhausted"));
           };
-          self.run_fetch_hops_borrowed(&target, base_ref, attempt_body, &hop_ctx).await
+          self.run_fetch_hops(Cow::Borrowed(&target), HopState::from_borrowed(base_ref, attempt_body), &hop_ctx).await
         } else {
           let mut init = if is_last { base_init.take() } else { base_init.clone() }.ok_or_else(|| HttpError::config_error("request state exhausted"))?;
           init.body = attempt_body;
@@ -379,78 +379,106 @@ impl Http {
     }
     run_attempts.await
   }
-  async fn run_fetch_hops_borrowed(&self, initial_url: &Url, base_init: &FetchInit, body: RequestBody, hop_ctx: &HopCtx) -> Result<HttpResponse, HttpError> {
-    let p = hop_ctx.policy;
-    let redirect_mode = base_init.redirect;
-    let max_redirects = base_init.max_redirects.unwrap_or(p.max_redirects);
-    let max_body = base_init.max_body_bytes;
-    check_abort(base_init.signal.as_ref())?;
-    validate_url_scheme(initial_url, base_init.block_private_ips)?;
-    let can_follow = redirect_mode == RedirectMode::Follow && max_redirects > 0;
-    let body_backup = if can_follow { body.try_clone_replayable() } else { None };
-    let mut hop_init = FetchInit { body, ..base_init.clone() };
-    if hop_init.proxy.is_none() {
-      hop_init.proxy = hop_ctx.proxy.as_deref().and_then(|pr| pr.resolve_for(initial_url));
-    }
-    let resp = self.shared.transport.fetch(initial_url.clone(), hop_init).await?;
-    if is_redirect_response(&resp) {
-      let mut init = base_init.clone();
-      let mut previous = Vec::new();
-      return match resolve_redirect_hop(initial_url, &mut init, (redirect_mode, max_redirects, 0), body_backup, resp, hop_ctx, &mut previous).await? {
-        RedirectStep::Follow(next_url) => self.run_fetch_hops_from(next_url, init, hop_ctx, 1, previous).await,
-        RedirectStep::Return(resp) => finalize_response(resp, init.method, sanitize_parsed_url(initial_url), max_body, p),
-      };
-    }
-    finalize_response(resp, base_init.method.clone(), sanitize_parsed_url(initial_url), max_body, p)
-  }
   async fn fetch_single_attempt(&self, initial_url: &Url, base_init: FetchInit, eff: &HttpConfig, hop_ctx: &HopCtx, has_fetch_hooks: bool) -> Result<HttpResponse, HttpError> {
     if !has_fetch_hooks {
-      return self.run_fetch_hops(initial_url.clone(), base_init, hop_ctx).await;
+      return self.run_fetch_hops(Cow::Borrowed(initial_url), HopState::from_owned(base_init), hop_ctx).await;
     }
     let payload = Arc::new(HttpFetchPayload { url: initial_url.clone(), init: Mutex::new(base_init), config: eff.clone() });
     let (p_in, http, ctx_c) = (Arc::clone(&payload), self.clone(), Arc::new(HopCtx { proxy: hop_ctx.proxy.clone(), on_redirect: hop_ctx.on_redirect.clone(), policy: hop_ctx.policy }));
     self
       .ctx
-      .cascade_async::<HttpFetchEvent, _>(payload, move || Box::pin(async move { Ok(http.run_fetch_hops(p_in.url.clone(), p_in.take_init(), &ctx_c).await) }))
+      .cascade_async::<HttpFetchEvent, _>(payload, move || Box::pin(async move { Ok(http.run_fetch_hops(Cow::Owned(p_in.url.clone()), HopState::from_owned(p_in.take_init()), &ctx_c).await) }))
       .await
       .map_err(|e| HttpError::simple(HttpErrorCode::NetworkError, e.to_string()))?
   }
-  async fn run_fetch_hops(&self, cur_url: Url, init: FetchInit, hop_ctx: &HopCtx) -> Result<HttpResponse, HttpError> {
-    self.run_fetch_hops_from(cur_url, init, hop_ctx, 0, Vec::new()).await
-  }
-  async fn run_fetch_hops_from(&self, mut cur_url: Url, mut init: FetchInit, hop_ctx: &HopCtx, mut hops: usize, mut previous: Vec<Url>) -> Result<HttpResponse, HttpError> {
+  async fn run_fetch_hops<'a>(&self, mut cur_url: Cow<'a, Url>, mut init: HopState<'a>, hop_ctx: &HopCtx) -> Result<HttpResponse, HttpError> {
     let p = hop_ctx.policy;
-    let hop_sig = init.signal.take();
-    let custom_proxy = init.proxy.take();
-    let redirect_mode = init.redirect;
-    let max_redirects = init.max_redirects.unwrap_or(p.max_redirects);
-    let max_body = init.max_body_bytes;
+    let (hop_sig, custom_proxy) = if let Some(i) = init.owned.as_mut() {
+      (i.signal.take(), i.proxy.take())
+    } else {
+      let base = init.as_ref();
+      (base.signal.clone(), base.proxy.clone())
+    };
+    let redirect_mode = init.as_ref().redirect;
+    let max_redirects = init.as_ref().max_redirects.unwrap_or(p.max_redirects);
+    let max_body = init.as_ref().max_body_bytes;
+    let mut hops = 0usize;
+    let mut previous = Vec::new();
     loop {
       check_abort(hop_sig.as_ref())?;
       let can_follow = redirect_mode == RedirectMode::Follow && hops < max_redirects;
-      let body_backup = if can_follow { init.body.try_clone_replayable() } else { None };
-      validate_url_scheme(&cur_url, init.block_private_ips)?;
-      let saved_method = if can_follow { String::new() } else { init.method.clone() };
-      let mut hop_init = if can_follow { FetchInit { body: std::mem::take(&mut init.body), ..init.clone() } } else { std::mem::take(&mut init) };
-      if !can_follow {
-        init.method = saved_method;
-      }
+      validate_url_scheme(cur_url.as_ref(), init.as_ref().block_private_ips)?;
+      let (body_backup, mut hop_init) = if let Some(i) = init.owned.as_mut() {
+        let backup = if can_follow { i.body.try_clone_replayable() } else { None };
+        let hop_init = if can_follow {
+          FetchInit { body: std::mem::take(&mut i.body), ..i.clone() }
+        } else {
+          let saved_method = i.method.clone();
+          let taken = std::mem::take(i);
+          i.method = saved_method;
+          taken
+        };
+        (backup, hop_init)
+      } else {
+        let body = init.borrowed_body.take().unwrap_or_default();
+        let base = init.as_ref();
+        let backup = if can_follow { body.try_clone_replayable() } else { None };
+        (backup, FetchInit { body, ..base.clone() })
+      };
       hop_init.signal = hop_sig.clone();
-      hop_init.proxy = custom_proxy.clone().or_else(|| hop_ctx.proxy.as_deref().and_then(|pr| pr.resolve_for(&cur_url)));
-      let resp = self.shared.transport.fetch(cur_url.clone(), hop_init).await?;
+      hop_init.proxy = custom_proxy.clone().or_else(|| hop_ctx.proxy.as_deref().and_then(|pr| pr.resolve_for(cur_url.as_ref())));
+      let resp = self.shared.transport.fetch(cur_url.as_ref().clone(), hop_init).await?;
       if is_redirect_response(&resp) {
-        match resolve_redirect_hop(&cur_url, &mut init, (redirect_mode, max_redirects, hops), body_backup, resp, hop_ctx, &mut previous).await? {
+        let owned_init = init.to_owned_mut();
+        match resolve_redirect_hop(cur_url.as_ref(), owned_init, (redirect_mode, max_redirects, hops), body_backup, resp, hop_ctx, &mut previous).await? {
           RedirectStep::Follow(next_url) => {
-            (cur_url, hops) = (next_url, hops + 1);
+            (cur_url, hops) = (Cow::Owned(next_url), hops + 1);
             continue;
           }
-          RedirectStep::Return(resp) => return finalize_response(resp, init.method, sanitize_parsed_url_owned(cur_url), max_body, p),
+          RedirectStep::Return(resp) => return finalize_response(resp, init.take_method(), sanitize_url_cow(cur_url), max_body, p),
         }
       }
-      return finalize_response(resp, init.method, sanitize_parsed_url_owned(cur_url), max_body, p);
+      return finalize_response(resp, init.take_method(), sanitize_url_cow(cur_url), max_body, p);
     }
   }
   http_verbs!(get => "GET", delete => "DELETE", post => "POST", put => "PUT", patch => "PATCH", head => "HEAD");
+}
+
+struct HopState<'a> {
+  borrowed: Option<&'a FetchInit>,
+  borrowed_body: Option<RequestBody>,
+  owned: Option<FetchInit>,
+}
+impl<'a> HopState<'a> {
+  fn from_borrowed(base: &'a FetchInit, body: RequestBody) -> Self {
+    Self { borrowed: Some(base), borrowed_body: Some(body), owned: None }
+  }
+  fn from_owned(init: FetchInit) -> Self {
+    Self { borrowed: None, borrowed_body: None, owned: Some(init) }
+  }
+  #[inline]
+  fn as_ref(&self) -> &FetchInit {
+    self.owned.as_ref().or(self.borrowed).expect("hop state initialized")
+  }
+  fn to_owned_mut(&mut self) -> &mut FetchInit {
+    if self.owned.is_none() {
+      let mut owned = self.borrowed.take().expect("hop state initialized").clone();
+      owned.signal = None;
+      owned.proxy = None;
+      self.owned = Some(owned);
+    }
+    self.owned.as_mut().expect("hop state owned")
+  }
+  fn take_method(self) -> String {
+    if let Some(owned) = self.owned { owned.method } else { self.borrowed.expect("hop state initialized").method.clone() }
+  }
+}
+
+fn sanitize_url_cow(url: Cow<'_, Url>) -> String {
+  match url {
+    Cow::Borrowed(u) => sanitize_parsed_url(u),
+    Cow::Owned(u) => sanitize_parsed_url_owned(u),
+  }
 }
 
 enum RedirectStep {

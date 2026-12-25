@@ -388,6 +388,11 @@ impl<'de> Deserialize<'de> for HeaderPatch {
       ops: Vec<(String, HeaderPatchOp)>,
     }
     let mut w = Wire::deserialize(deserializer)?;
+    for (k, _) in &mut w.ops {
+      if k.bytes().any(|b| b.is_ascii_uppercase()) {
+        k.make_ascii_lowercase();
+      }
+    }
     let repr = match w.ops.len() {
       0 => PatchRepr::Empty,
       1 => PatchRepr::One(w.ops.pop().unwrap_or_else(|| (String::new(), HeaderPatchOp::Omit))),
