@@ -100,7 +100,10 @@ impl_delegators! {
   fn method_matches(em: u16, entry_m: &str, rm: u16, req_m: &str) -> bool => (em & rm) != 0 && (em != M_CUSTOM || entry_m.eq_ignore_ascii_case(req_m));
   fn format_allow_header_from_mask(mut mask: u16) -> String => {
     const ALLOW_METHODS: [(&str, u16); 9] = [("CONNECT", M_CONNECT), ("DELETE", M_DELETE), ("GET", M_GET), ("HEAD", M_HEAD), ("OPTIONS", M_OPTIONS), ("PATCH", M_PATCH), ("POST", M_POST), ("PUT", M_PUT), ("TRACE", M_TRACE)];
-    if (mask & M_GET) != 0 { mask |= M_HEAD; }
+    if mask != 0 {
+      mask |= M_OPTIONS;
+      if (mask & M_GET) != 0 { mask |= M_HEAD; }
+    }
     let mut out = String::with_capacity(48);
     for (name, bit) in ALLOW_METHODS {
       if (mask & bit) != 0 {
@@ -832,6 +835,7 @@ pub(crate) struct RouteTable<E> {
   exact_len_mask: u64,
   dynamic_root: DynamicRadixNode<E>,
   dynamic_count: usize,
+  all_methods: MaskCounts,
   index: RouteMap<u64, Vec<RouteLocation>>,
   descriptors: BTreeMap<u64, Arc<protocol::RouteDescriptor>>,
 }
@@ -842,6 +846,7 @@ impl<E> Default for RouteTable<E> {
       exact_len_mask: 0,
       dynamic_root: DynamicRadixNode::default(),
       dynamic_count: 0,
+      all_methods: MaskCounts::default(),
       index: RouteMap::with_hasher(FastBuildHasher::default()),
       descriptors: BTreeMap::new(),
     }
@@ -951,12 +956,16 @@ impl<E: Clone> RouteTable<E> {
       }
       locs
     };
+    self.all_methods.update(method_mask, true);
     self.index.insert(id, locs);
     self.descriptors.insert(id, desc);
   }
   pub(crate) fn remove(&mut self, id: u64) -> bool {
     let Some(locs) = self.index.remove(&id) else { return false };
-    self.descriptors.remove(&id);
+    if let Some(desc) = self.descriptors.remove(&id) {
+      let protocol::RouteKind::Http { ref method } = desc.kind;
+      self.all_methods.update(method_bit(method), false);
+    }
     let mut exact_emptied = false;
     for loc in locs {
       match loc {
@@ -1004,6 +1013,7 @@ impl<E: Clone> RouteTable<E> {
       exact_len_mask,
       dynamic_root: CompiledNode::from_dynamic(&self.dynamic_root),
       dynamic_count: self.dynamic_count,
+      all_methods_mask: self.all_methods.mask,
       descriptors: self.descriptors.values().cloned().collect(),
     }
   }
@@ -1022,16 +1032,24 @@ pub(crate) struct CompiledRouteTable<E> {
   exact_len_mask: u64,
   dynamic_root: CompiledNode<E>,
   dynamic_count: usize,
+  all_methods_mask: u16,
   descriptors: Box<[Arc<protocol::RouteDescriptor>]>,
 }
 impl<E> Default for CompiledRouteTable<E> {
   fn default() -> Self {
-    Self { exact: RouteMap::with_hasher(FastBuildHasher::default()), exact_len_mask: 0, dynamic_root: CompiledNode::default(), dynamic_count: 0, descriptors: Box::new([]) }
+    Self { exact: RouteMap::with_hasher(FastBuildHasher::default()), exact_len_mask: 0, dynamic_root: CompiledNode::default(), dynamic_count: 0, all_methods_mask: 0, descriptors: Box::new([]) }
   }
 }
 impl<E> CompiledRouteTable<E> {
   pub(crate) fn descriptors(&self) -> Vec<protocol::RouteDescriptor> {
     self.descriptors.iter().map(|d| (**d).clone()).collect()
+  }
+  pub(crate) fn server_allow_header(&self) -> String {
+    let mut mask = self.all_methods_mask | M_OPTIONS;
+    if (mask & M_ALL) != 0 {
+      mask |= M_GET | M_HEAD | M_POST | M_PUT | M_PATCH | M_DELETE | M_OPTIONS;
+    }
+    format_allow_header_from_mask(mask)
   }
   #[inline]
   fn lookup_exact<'s>(&'s self, path: &str) -> Option<&'s CompiledExactEntry<E>> {

@@ -118,6 +118,8 @@ struct ServerState {
   state_id: u64,
   ctx: Context,
   config: ServerConfig,
+  #[cfg(feature = "compression")]
+  request_decompression: Arc<RequestDecompressionConfig>,
   request_id_header: Option<::ntex::http::header::HeaderName>,
   security_headers: Vec<(::ntex::http::header::HeaderName, ::ntex::http::header::HeaderValue)>,
   bound_port: u16,
@@ -362,10 +364,14 @@ impl Server {
         }
       }
     }
+    #[cfg(feature = "compression")]
+    let request_decompression = Arc::new(config.request_decompression.clone());
     let state = Arc::new(ServerState {
       state_id: NEXT_SERVER_STATE_ID.fetch_add(1, Ordering::Relaxed),
       ctx: ctx.clone(),
       config,
+      #[cfg(feature = "compression")]
+      request_decompression,
       request_id_header,
       security_headers,
       bound_port,

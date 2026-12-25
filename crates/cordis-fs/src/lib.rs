@@ -39,7 +39,8 @@ pub use local::safe_open::{
 pub use memory::{MemoryFs, MemoryTree};
 pub use path::{FastBuildHasher, PathInput, assert_location, decode_percent_strict, is_hierarchical, is_scheme_only, is_temporary_file, is_url, percent_decode_segment, resolve_path};
 pub use provider::{
-  BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, DirEntryStream, FsProvider, OpContext, RangeCapability, ReadResult, SupportedOps, bytes_stream, collect_stream, empty_stream,
+  BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, DirEntryStream, FsProvider, OpContext, OpenedBody, RangeCapability, ReadResult, ResolveAndOpenResult, SupportedOps, bytes_stream,
+  collect_stream, empty_stream,
 };
 pub use service::{FileRef, Fs, MountGuard, WriteSource};
 pub use watcher::{ChangeListener, ErrorListener, EventListener, ReadyListener, WatchDisposer, WatchEvent, WatchEventKind, WatchOptions, Watcher};

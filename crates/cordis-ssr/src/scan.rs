@@ -6,6 +6,142 @@ use memchr::{memchr, memchr2, memchr3};
 use std::{borrow::Cow, prelude::v1::*};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NsFrame {
+  #[default]
+  Svg,
+  Math,
+  MathMglyph,
+  MathMalignmark,
+  SvgForeignObject,
+  SvgDesc,
+  SvgTitle,
+  MathAnnotationXml,
+  MathMi,
+  MathMo,
+  MathMn,
+  MathMs,
+  MathMtext,
+}
+
+impl NsFrame {
+  pub(crate) const fn is_foreign(self) -> bool {
+    matches!(self, Self::Svg | Self::Math | Self::MathMglyph | Self::MathMalignmark)
+  }
+  pub(crate) const fn is_math_text_ip(self) -> bool {
+    matches!(self, Self::MathMi | Self::MathMo | Self::MathMn | Self::MathMs | Self::MathMtext)
+  }
+  pub(crate) const fn is_math_ns(self) -> bool {
+    matches!(self, Self::Math | Self::MathMglyph | Self::MathMalignmark | Self::MathAnnotationXml | Self::MathMi | Self::MathMo | Self::MathMn | Self::MathMs | Self::MathMtext)
+  }
+  pub(crate) const fn tag_bytes(self) -> &'static [u8] {
+    match self {
+      Self::Svg => b"svg",
+      Self::Math => b"math",
+      Self::MathMglyph => b"mglyph",
+      Self::MathMalignmark => b"malignmark",
+      Self::SvgForeignObject => b"foreignobject",
+      Self::SvgDesc => b"desc",
+      Self::SvgTitle => b"title",
+      Self::MathAnnotationXml => b"annotation-xml",
+      Self::MathMi => b"mi",
+      Self::MathMo => b"mo",
+      Self::MathMn => b"mn",
+      Self::MathMs => b"ms",
+      Self::MathMtext => b"mtext",
+    }
+  }
+}
+
+pub(crate) const FOREIGN_BREAKOUT_TAGS: &[&[u8]] = &[
+  b"b", b"big", b"blockquote", b"body", b"br", b"center", b"code", b"dd", b"div", b"dl", b"dt", b"em", b"embed", b"h1", b"h2", b"h3", b"h4", b"h5", b"h6", b"head", b"hr", b"i", b"img", b"li",
+  b"listing", b"menu", b"meta", b"nobr", b"ol", b"p", b"pre", b"ruby", b"s", b"small", b"span", b"strike", b"strong", b"sub", b"sup", b"table", b"tt", b"u", b"ul", b"var",
+];
+pub(crate) const SVG_INTEGRATION_POINTS: &[NsFrame] = &[NsFrame::SvgForeignObject, NsFrame::SvgDesc, NsFrame::SvgTitle];
+pub(crate) const MATH_INTEGRATION_POINTS: &[NsFrame] = &[NsFrame::MathMi, NsFrame::MathMo, NsFrame::MathMn, NsFrame::MathMs, NsFrame::MathMtext];
+const NS_STACK_CAP: usize = 64;
+
+pub(crate) struct NsStack {
+  stack: [NsFrame; NS_STACK_CAP],
+  len: u8,
+  overflow: usize,
+}
+
+impl Default for NsStack {
+  fn default() -> Self {
+    Self { stack: [NsFrame::Svg; NS_STACK_CAP], len: 0, overflow: 0 }
+  }
+}
+
+impl NsStack {
+  #[inline]
+  pub(crate) fn top(&self) -> Option<NsFrame> {
+    self.len.checked_sub(1).map(|i| self.stack[i as usize])
+  }
+  #[inline]
+  pub(crate) fn in_foreign(&self) -> bool {
+    self.overflow > 0 || self.top().is_some_and(NsFrame::is_foreign)
+  }
+  #[inline]
+  pub(crate) fn is_root(&self) -> bool {
+    self.len == 0 && self.overflow == 0
+  }
+  #[inline]
+  pub(crate) fn has_overflow(&self) -> bool {
+    self.overflow > 0
+  }
+  #[inline]
+  pub(crate) fn snapshot(&self) -> (u8, usize) {
+    (self.len, self.overflow)
+  }
+  #[inline]
+  pub(crate) fn restore(&mut self, (len, overflow): (u8, usize)) {
+    self.len = self.len.min(len);
+    self.overflow = self.overflow.min(overflow);
+  }
+  pub(crate) fn push(&mut self, frame: NsFrame) {
+    let len = self.len as usize;
+    if self.overflow == 0 && len < NS_STACK_CAP {
+      self.stack[len] = frame;
+      self.len += 1;
+    } else if frame.is_foreign() {
+      self.overflow = self.overflow.saturating_add(1);
+    }
+  }
+  pub(crate) fn pop(&mut self, frame: NsFrame) {
+    if self.overflow > 0 {
+      if frame.is_foreign() {
+        self.overflow -= 1;
+      }
+      return;
+    }
+    if self.top() == Some(frame) {
+      self.len -= 1;
+      return;
+    }
+    if frame.is_math_ns() && self.in_foreign() {
+      let mut idx = self.len as usize;
+      while idx > 0 {
+        idx -= 1;
+        let cur = self.stack[idx];
+        if cur == frame {
+          self.len = idx as u8;
+          return;
+        }
+        if !cur.is_math_ns() {
+          break;
+        }
+      }
+    }
+  }
+  pub(crate) fn pop_foreign(&mut self) {
+    self.overflow = 0;
+    while self.top().is_some_and(NsFrame::is_foreign) {
+      self.len -= 1;
+    }
+  }
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ScriptEsc(u8);
 
 impl ScriptEsc {
@@ -423,8 +559,7 @@ fn scan_gt_state(b: &[u8], mut step_gt: impl FnMut(&[u8]) -> bool) -> Option<usi
   None
 }
 
-/// Scans an HTML markup declaration (`<!...>` or `<?...>`, including comments and CDATA) starting at `<`.
-pub fn scan_markup_decl(src: &str) -> Option<usize> {
+fn scan_markup_decl_in(src: &str, allow_cdata: bool) -> Option<usize> {
   let r = src.strip_prefix('<')?;
   if let Some(after) = r.strip_prefix("!--") {
     let mut st = CommentState::default();
@@ -433,7 +568,7 @@ pub fn scan_markup_decl(src: &str) -> Option<usize> {
       st.on_gt()
     })
     .map(|n| 4 + n)
-  } else if let Some(after) = r.strip_prefix("![CDATA[") {
+  } else if allow_cdata && let Some(after) = r.strip_prefix("![CDATA[") {
     let mut st = CdataState(0);
     scan_gt_state(after.as_bytes(), |seg| {
       st.step(seg);
@@ -445,6 +580,11 @@ pub fn scan_markup_decl(src: &str) -> Option<usize> {
   } else {
     None
   }
+}
+
+/// Scans an HTML markup declaration (`<!...>` or `<?...>`, including comments and CDATA) starting at `<`.
+pub fn scan_markup_decl(src: &str) -> Option<usize> {
+  scan_markup_decl_in(src, true)
 }
 
 fn decode_named_entity(ent: &str) -> Option<char> {
@@ -577,9 +717,54 @@ pub fn find_raw_tag_close(src: &str, tag: &str) -> Option<(usize, usize)> {
   None
 }
 
+fn attrs_match(attrs: &str, mut f: impl FnMut(&str, Option<&str>) -> bool) -> bool {
+  let b = attrs.as_bytes();
+  let mut pos = 0usize;
+  while pos < b.len() {
+    while pos < b.len() && (b[pos].is_ascii_whitespace() || b[pos] == b'/') {
+      pos += 1;
+    }
+    if pos >= b.len() {
+      break;
+    }
+    match scan_html_attr_with(attrs, pos, b.len(), |_, _| Ok(Some(1))) {
+      Ok(Some(attr)) => {
+        let val = attr.val.map(|(_, _, vs, ve)| &attrs[vs..ve]);
+        if f(attr.name, val) {
+          return true;
+        }
+        pos = attr.next;
+      }
+      Ok(None) => pos += 1,
+      Err(_) => break,
+    }
+  }
+  false
+}
+
+fn is_foreign_breakout_start(tag: &str, attrs: &str) -> bool {
+  if tag.eq_ignore_ascii_case("font") {
+    return attrs_match(attrs, |name, _| name.eq_ignore_ascii_case("color") || name.eq_ignore_ascii_case("face") || name.eq_ignore_ascii_case("size"));
+  }
+  let mut buf = [0; 16];
+  let Some(low) = lower_ascii(tag, &mut buf) else { return false };
+  FOREIGN_BREAKOUT_TAGS.contains(&low)
+}
+
+fn is_html_annotation_xml(attrs: &str) -> bool {
+  let mut encoding_seen = false;
+  attrs_match(attrs, |name, val| {
+    if !encoding_seen && name.eq_ignore_ascii_case("encoding") {
+      encoding_seen = true;
+      return val.is_some_and(|v| v.eq_ignore_ascii_case("text/html") || v.eq_ignore_ascii_case("application/xhtml+xml"));
+    }
+    false
+  })
+}
+
 fn scan_html_data<T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize, usize) -> Option<T>) -> Option<T> {
   let b = src.as_bytes();
-  let (mut i, mut template_depth, mut foreign_depth) = (0usize, 0usize, 0usize);
+  let (mut i, mut ns, mut tmpl_ns) = (0usize, NsStack::default(), Vec::<(u8, usize)>::new());
   while let Some(rel) = memchr(b'<', &b[i..]) {
     let pos = i + rel;
     match b.get(pos + 1).copied() {
@@ -588,27 +773,55 @@ fn scan_html_data<T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize,
           let name_len = html_tag_name_len(&src[pos + 2..]);
           let tag = &src[pos + 2..pos + 2 + name_len];
           let attr_start = pos + 2 + name_len;
-          let gt = memchr(b'>', &b[attr_start..])?;
-          let attr_end = attr_start + gt;
-          if foreign_depth > 0 {
-            if tag.eq_ignore_ascii_case("svg") || tag.eq_ignore_ascii_case("math") {
-              foreign_depth -= 1;
+          let (attr_end, after_close) = match scan_tag_open_with(&src[attr_start..], None) {
+            Ok((_, rest, _)) => {
+              let after = src.len() - rest.len();
+              (after - 1, after)
             }
-          } else if tag.eq_ignore_ascii_case("template") {
-            template_depth = template_depth.saturating_sub(1);
-          } else if template_depth == 0
+            Err(TagOpenError::UnclosedQuote(_)) => {
+              let gt = memchr(b'>', &b[attr_start..])?;
+              (attr_start + gt, attr_start + gt + 1)
+            }
+            Err(_) => return None,
+          };
+          if tag.eq_ignore_ascii_case("template")
+            && let Some(saved) = tmpl_ns.pop()
+          {
+            ns.restore(saved);
+          } else if ns.in_foreign() {
+            if tag.eq_ignore_ascii_case("svg") {
+              ns.pop(NsFrame::Svg);
+            } else if tag.eq_ignore_ascii_case("math") {
+              ns.pop(NsFrame::Math);
+            } else if tag.eq_ignore_ascii_case("br") || tag.eq_ignore_ascii_case("p") {
+              ns.pop_foreign();
+            } else if !ns.has_overflow()
+              && let Some(top @ (NsFrame::MathMglyph | NsFrame::MathMalignmark)) = ns.top()
+            {
+              if tag.as_bytes().eq_ignore_ascii_case(top.tag_bytes()) {
+                ns.pop(top);
+              } else if let Some(&ip) = MATH_INTEGRATION_POINTS.iter().find(|f| tag.as_bytes().eq_ignore_ascii_case(f.tag_bytes())) {
+                ns.pop(ip);
+              }
+            }
+          } else if let Some(top) = ns.top()
+            && !top.is_foreign()
+            && tag.as_bytes().eq_ignore_ascii_case(top.tag_bytes())
+          {
+            ns.pop(top);
+          } else if tmpl_ns.is_empty()
             && let Some(hit) = on_tag(false, tag, pos, attr_start, attr_end)
           {
             return Some(hit);
           }
-          i = attr_end + 1;
+          i = after_close;
         } else {
           let gt = memchr(b'>', &b[pos + 2..])?;
           i = pos + 2 + gt + 1;
         }
       }
       Some(b'!' | b'?') => {
-        let len = scan_markup_decl(&src[pos..])?;
+        let len = scan_markup_decl_in(&src[pos..], ns.in_foreign())?;
         i = pos + len;
       }
       Some(c) if c.is_ascii_alphabetic() => {
@@ -618,37 +831,83 @@ fn scan_html_data<T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize,
         let (attrs, rest, self_closing) = scan_tag_open_with(&src[attr_start..], None).ok()?;
         let attr_end = attr_start + attrs.len();
         let after_open = src.len() - rest.len();
-        if foreign_depth > 0 {
-          if !self_closing && (tag.eq_ignore_ascii_case("svg") || tag.eq_ignore_ascii_case("math")) {
-            foreign_depth += 1;
-          }
-          i = after_open;
-        } else {
-          if template_depth == 0
-            && let Some(hit) = on_tag(true, tag, pos, attr_start, attr_end)
-          {
-            return Some(hit);
-          }
-          let flags = classify_tag(tag);
-          if flags.is_special_tmpl() {
-            if flags.is_rawtext_or_rcdata() {
-              if flags.is_plaintext() {
-                return None;
+        if ns.in_foreign() {
+          if is_foreign_breakout_start(tag, attrs) {
+            ns.pop_foreign();
+          } else if !self_closing && tag.eq_ignore_ascii_case("script") {
+            let (_, close_end) = find_raw_tag_close(&src[after_open..], tag)?;
+            i = after_open + close_end;
+            continue;
+          } else {
+            if !self_closing {
+              let top = ns.top();
+              if tag.eq_ignore_ascii_case("svg") && top == Some(NsFrame::Svg) {
+                ns.push(NsFrame::Svg);
+              } else if tag.eq_ignore_ascii_case("math") && top == Some(NsFrame::Math) {
+                ns.push(NsFrame::Math);
+              } else if !ns.has_overflow() {
+                if top == Some(NsFrame::Math) && tag.eq_ignore_ascii_case("annotation-xml") {
+                  if is_html_annotation_xml(attrs) {
+                    ns.push(NsFrame::MathAnnotationXml);
+                  }
+                } else {
+                  let ips = match top {
+                    Some(NsFrame::Svg) => SVG_INTEGRATION_POINTS,
+                    Some(NsFrame::Math) => MATH_INTEGRATION_POINTS,
+                    _ => &[],
+                  };
+                  if let Some(&ip) = ips.iter().find(|f| tag.as_bytes().eq_ignore_ascii_case(f.tag_bytes())) {
+                    ns.push(ip);
+                  }
+                }
               }
-              let (_, close_end) = find_raw_tag_close(&src[after_open..], tag)?;
-              i = after_open + close_end;
-            } else if tag.eq_ignore_ascii_case("template") {
-              template_depth += 1;
-              i = after_open;
-            } else if !self_closing {
-              foreign_depth += 1;
-              i = after_open;
-            } else {
-              i = after_open;
             }
+            i = after_open;
+            continue;
+          }
+        }
+        if let Some(top) = ns.top()
+          && top.is_math_text_ip()
+        {
+          if !self_closing && tag.eq_ignore_ascii_case("mglyph") {
+            ns.push(NsFrame::MathMglyph);
+            i = after_open;
+            continue;
+          }
+          if !self_closing && tag.eq_ignore_ascii_case("malignmark") {
+            ns.push(NsFrame::MathMalignmark);
+            i = after_open;
+            continue;
+          }
+        }
+        if tmpl_ns.is_empty()
+          && let Some(hit) = on_tag(true, tag, pos, attr_start, attr_end)
+        {
+          return Some(hit);
+        }
+        let flags = classify_tag(tag);
+        if flags.is_special_tmpl() {
+          if flags.is_rawtext_or_rcdata() {
+            if flags.is_plaintext() {
+              return None;
+            }
+            let (_, close_end) = find_raw_tag_close(&src[after_open..], tag)?;
+            i = after_open + close_end;
+          } else if tag.eq_ignore_ascii_case("template") {
+            tmpl_ns.push(ns.snapshot());
+            i = after_open;
+          } else if !self_closing {
+            if tag.eq_ignore_ascii_case("svg") {
+              ns.push(NsFrame::Svg);
+            } else if tag.eq_ignore_ascii_case("math") {
+              ns.push(NsFrame::Math);
+            }
+            i = after_open;
           } else {
             i = after_open;
           }
+        } else {
+          i = after_open;
         }
       }
       _ => i = pos + 1,
