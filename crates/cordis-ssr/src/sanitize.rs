@@ -705,6 +705,25 @@ pub(crate) fn sanitize_url_slice(url: &str) -> &str {
   t
 }
 
+#[inline]
+pub(crate) fn sanitize_island_module_url(url: &str) -> Option<&str> {
+  let s = sanitize_url_slice(url);
+  if s.is_empty() || s == "about:blank" {
+    return None;
+  }
+  for (i, &c) in s.as_bytes().iter().enumerate() {
+    match c {
+      b':' => {
+        let scheme = &s[..i];
+        return (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")).then_some(s);
+      }
+      b'/' | b'?' | b'#' => return Some(s),
+      _ => {}
+    }
+  }
+  Some(s)
+}
+
 pub fn visit_sanitized_url_attr<E>(url: &str, mut emit: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
   let s = sanitize_url_slice(url);
   if !s.is_empty() {
