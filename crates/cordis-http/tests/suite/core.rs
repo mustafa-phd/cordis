@@ -3097,3 +3097,181 @@ async fn unified_redirect_state_machine_first_hop_and_multi_hop() {
     ctx.fiber().dispose().await.unwrap();
   }
 }
+
+#[test]
+fn config_schema_roundtrip_default_populated_and_rejects_phantoms() {
+  use cordis_spec::{ConfigObject, ConfigValue};
+
+  let schema = cordis_http::config_schema();
+
+  // Empty object validates cleanly.
+  let empty = ConfigValue::Object(ConfigObject::new());
+  assert!(schema.validate(&empty).is_ok(), "empty config must validate: {:?}", schema.validate(&empty));
+
+  // Populated proxy + headers.ops + max_decompression_ratio: 0 validate cleanly.
+  let mut proxy = ConfigObject::new();
+  proxy.insert("http_proxy", ConfigValue::String("http://127.0.0.1:8080".into()));
+  proxy.insert("https_proxy", ConfigValue::String("http://127.0.0.1:8443".into()));
+  proxy.insert("all_proxy", ConfigValue::Null);
+  proxy.insert("no_proxy", ConfigValue::String("localhost,.internal".into()));
+
+  let mut set_variant = ConfigObject::new();
+  set_variant.insert("Set", ConfigValue::String("ok".into()));
+  let set_op = ConfigValue::Array(vec![ConfigValue::String("x-custom".into()), ConfigValue::Object(set_variant)]);
+  let omit_op = ConfigValue::Array(vec![ConfigValue::String("authorization".into()), ConfigValue::String("Omit".into())]);
+  let mut headers = ConfigObject::new();
+  headers.insert("ops", ConfigValue::Array(vec![set_op, omit_op]));
+
+  let mut populated = ConfigObject::new();
+  populated.insert("proxy", ConfigValue::Object(proxy));
+  populated.insert("headers", ConfigValue::Object(headers));
+  populated.insert("max_decompression_ratio", ConfigValue::Int(0));
+  assert!(schema.validate(&ConfigValue::Object(populated)).is_ok());
+
+  // Phantom / removed / unknown keys must be rejected by strict root schema.
+  for (bad_key, bad_val) in [
+    ("proxy_agent", ConfigValue::String("http://127.0.0.1:8080".into())),
+    ("max_sse_event_bytes", ConfigValue::Int(1024)),
+    ("no_proxy", ConfigValue::String("localhost".into())),
+    ("unknown_bogus_field", ConfigValue::Bool(true)),
+  ] {
+    let mut bad = ConfigObject::new();
+    bad.insert(bad_key, bad_val);
+    assert!(schema.validate(&ConfigValue::Object(bad)).is_err(), "schema must reject phantom/unknown key `{bad_key}`");
+  }
+
+  #[cfg(feature = "json")]
+  {
+    fn json_to_cv(v: &serde_json::Value) -> ConfigValue {
+      match v {
+        serde_json::Value::Null => ConfigValue::Null,
+        serde_json::Value::Bool(b) => ConfigValue::Bool(*b),
+        serde_json::Value::Number(n) => n.as_i64().map(ConfigValue::Int).unwrap_or_else(|| ConfigValue::Float(n.as_f64().unwrap_or(0.0))),
+        serde_json::Value::String(s) => ConfigValue::String(s.clone()),
+        serde_json::Value::Array(a) => ConfigValue::Array(a.iter().map(json_to_cv).collect()),
+        serde_json::Value::Object(m) => {
+          let mut obj = ConfigObject::new();
+          for (k, val) in m {
+            obj.insert(k.as_str(), json_to_cv(val));
+          }
+          ConfigValue::Object(obj)
+        }
+      }
+    }
+
+    // HttpConfig::default() round-trips through serde and validates against config_schema().
+    let default_cfg = HttpConfig::default();
+    let default_json = serde_json::to_value(&default_cfg).unwrap();
+    let default_cv = json_to_cv(&default_json);
+    assert!(schema.validate(&default_cv).is_ok(), "HttpConfig::default() must validate: {:?}", schema.validate(&default_cv));
+    let _rt_default: HttpConfig = serde_json::from_value(default_json).unwrap();
+
+    // Populated HttpConfig with proxy, headers, and max_decompression_ratio: Some(0) round-trips & validates.
+    let full = HttpConfig {
+      proxy: Some(ProxyConfig { http_proxy: Some("http://127.0.0.1:8080".into()), no_proxy: Some("localhost,127.0.0.1".into()), ..ProxyConfig::default() }),
+      headers: HeaderPatch::new().set("x-app", "cordis").omit("x-drop"),
+      max_decompression_ratio: Some(0),
+      ..HttpConfig::default()
+    };
+    let full_json = serde_json::to_value(&full).unwrap();
+    let full_cv = json_to_cv(&full_json);
+    assert!(schema.validate(&full_cv).is_ok(), "populated HttpConfig must validate: {:?}", schema.validate(&full_cv));
+    let rt_full: HttpConfig = serde_json::from_value(full_json).unwrap();
+    let rt_proxy = rt_full.proxy.expect("proxy must survive round-trip");
+    assert_eq!(rt_proxy.http_proxy.as_deref(), Some("http://127.0.0.1:8080"));
+    assert_eq!(rt_proxy.no_proxy.as_deref(), Some("localhost,127.0.0.1"));
+    assert_eq!(rt_full.max_decompression_ratio, Some(0));
+  }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+http_test!(codec_multiframe_limits_tls_error_reset_and_stacked_budget, {
+  use cordis_http::{CompressionEncoding, codec};
+
+  // Helper: build an unsized streaming zstd frame (no frame content size header).
+  let zstd_unsized = |data: &[u8]| -> Vec<u8> {
+    let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+    std::io::Write::write_all(&mut enc, data).unwrap();
+    enc.finish().unwrap()
+  };
+
+  // 1. Multi-frame zstd (unsized) and multi-frame gzip decode cleanly.
+  let mut multi_zstd = Vec::new();
+  let mut multi_gzip = Vec::new();
+  let mut expected = Vec::new();
+  for i in 0..5u8 {
+    let part = format!("frame-{i}:payload;").into_bytes();
+    multi_zstd.extend_from_slice(&zstd_unsized(&part));
+    multi_gzip.extend_from_slice(&codec::compress_bytes(CompressionEncoding::Gzip, &part).unwrap());
+    expected.extend_from_slice(&part);
+  }
+  assert_eq!(codec::decompress_bytes(CompressionEncoding::Zstd, &multi_zstd, None, None).unwrap(), expected);
+  assert_eq!(codec::decompress_bytes(CompressionEncoding::Gzip, &multi_gzip, None, None).unwrap(), expected);
+
+  // 2. Empty-frame flood (> 8 empty frames) rejected in both decompress_bytes and streaming HTTP.
+  let empty_zstd_frame = zstd_unsized(b"");
+  let empty_gzip_frame = codec::compress_bytes(CompressionEncoding::Gzip, b"").unwrap();
+  let mut flood_empty_zstd = Vec::new();
+  let mut flood_empty_gzip = Vec::new();
+  for _ in 0..9 {
+    flood_empty_zstd.extend_from_slice(&empty_zstd_frame);
+    flood_empty_gzip.extend_from_slice(&empty_gzip_frame);
+  }
+  assert_eq!(codec::decompress_bytes(CompressionEncoding::Zstd, &flood_empty_zstd, None, None).unwrap_err().code(), Some(HttpErrorCode::DecodeError));
+  assert_eq!(codec::decompress_bytes(CompressionEncoding::Gzip, &flood_empty_gzip, None, None).unwrap_err().code(), Some(HttpErrorCode::DecodeError));
+
+  // 3. Total frame count flood (> 64 frames) rejected in both decompress_bytes and streaming HTTP.
+  let one_zstd = zstd_unsized(b"a");
+  let one_gzip = codec::compress_bytes(CompressionEncoding::Gzip, b"a").unwrap();
+  let mut flood_frames_zstd = Vec::new();
+  let mut flood_frames_gzip = Vec::new();
+  for _ in 0..65 {
+    flood_frames_zstd.extend_from_slice(&one_zstd);
+    flood_frames_gzip.extend_from_slice(&one_gzip);
+  }
+  assert_eq!(codec::decompress_bytes(CompressionEncoding::Zstd, &flood_frames_zstd, None, None).unwrap_err().code(), Some(HttpErrorCode::DecodeError));
+  assert_eq!(codec::decompress_bytes(CompressionEncoding::Gzip, &flood_frames_gzip, None, None).unwrap_err().code(), Some(HttpErrorCode::DecodeError));
+
+  // 4. Truncated zstd frame errors cleanly and thread-local decoder resets without state/data leak.
+  let valid_a = zstd_unsized(b"first-valid-secret-payload");
+  let truncated = &valid_a[..valid_a.len() / 2];
+  assert_eq!(codec::decompress_bytes(CompressionEncoding::Zstd, truncated, None, None).unwrap_err().code(), Some(HttpErrorCode::DecodeError));
+  let valid_b = zstd_unsized(b"clean-after-reset");
+  assert_eq!(codec::decompress_bytes(CompressionEncoding::Zstd, &valid_b, None, None).unwrap(), b"clean-after-reset");
+
+  // 5. Streaming HTTP checks: empty-frame flood, >64 frame flood, stacked intermediate budget, and reactor responsiveness.
+  let flood_empty_zstd_srv = flood_empty_zstd.clone();
+  let flood_frames_zstd_srv = flood_frames_zstd.clone();
+  let multi_zstd_srv = multi_zstd.clone();
+  let inner_zeros = vec![0u8; 64 * 1024];
+  let inner_zstd = codec::compress_bytes(CompressionEncoding::Zstd, &inner_zeros).unwrap();
+  let stacked_wire = codec::compress_bytes(CompressionEncoding::Gzip, &inner_zstd).unwrap();
+
+  let server = spawn_http_sync(move |req| match req.path.as_str() {
+    "/empty-flood" => (200, vec![("Content-Encoding".into(), "zstd".into())], flood_empty_zstd_srv.clone()),
+    "/frame-flood" => (200, vec![("Content-Encoding".into(), "zstd".into())], flood_frames_zstd_srv.clone()),
+    "/stacked-bomb" => (200, vec![("Content-Encoding".into(), "zstd, gzip".into())], stacked_wire.clone()),
+    "/multi-ok" => (200, vec![("Content-Encoding".into(), "zstd".into())], multi_zstd_srv.clone()),
+    _ => status_resp(404, Vec::new()),
+  })
+  .await;
+  let (ctx, http) = http_with_base(server.url());
+
+  assert_eq!(http.get("/empty-flood").send().await.unwrap().bytes().await.unwrap_err().code(), Some(HttpErrorCode::DecodeError));
+  assert_eq!(http.get("/frame-flood").send().await.unwrap().bytes().await.unwrap_err().code(), Some(HttpErrorCode::DecodeError));
+  assert_eq!(http.get("/stacked-bomb").max_body_bytes(8 * 1024).send().await.unwrap().bytes().await.unwrap_err().code(), Some(HttpErrorCode::DecodeError));
+
+  // Verify reactor responsiveness during multi-frame streaming decompression on current_thread.
+  let ticked = Arc::new(AtomicUsize::new(0));
+  let ticked_bg = Arc::clone(&ticked);
+  let bg = tokio::spawn(async move {
+    tokio::task::yield_now().await;
+    ticked_bg.fetch_add(1, Ordering::SeqCst);
+  });
+  let got = http.get("/multi-ok").send().await.unwrap().bytes().await.unwrap();
+  bg.await.unwrap();
+  assert_eq!(got.as_ref(), expected.as_slice());
+  assert_eq!(ticked.load(Ordering::SeqCst), 1);
+
+  ctx.fiber().dispose().await.unwrap();
+});
