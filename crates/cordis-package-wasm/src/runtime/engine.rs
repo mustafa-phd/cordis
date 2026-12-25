@@ -371,10 +371,12 @@ impl LivePluginInstance {
     #[cfg(feature = "wasi-http")]
     self.store.data_mut().reset_wasi_http_state();
     set_store_epoch_callback(&mut self.store, &self.tick_epoch, &self.deadline_tick, None);
-    let LiveBindings::CordisPlugin(_) = &self.bindings else {
+    #[cfg(feature = "wasi-http")]
+    if !matches!(self.bindings, LiveBindings::CordisPlugin(_)) {
       return Ok(());
-    };
+    }
     self.arm_invocation(self.limits.dispose_fuel, 0).map_err(|e| contextualize_wasmtime_error(plugin_name, WasmLifecycleStage::Dispose, None, &self.limits, e, None))?;
+    #[allow(irrefutable_let_patterns)]
     let LiveBindings::CordisPlugin(plugin_bindings) = &self.bindings else {
       return Ok(());
     };
@@ -553,13 +555,19 @@ impl InstanceFactory {
         match apply_outcome {
           Ok(Ok(Ok(()))) => {
             store.data_mut().flush_stdio();
+            #[cfg(feature = "wasi-http")]
+            store.data_mut().reset_wasi_http_state();
           }
           Ok(Ok(Err(msg))) => {
             store.data_mut().flush_stdio();
+            #[cfg(feature = "wasi-http")]
+            store.data_mut().reset_wasi_http_state();
             return Err(WasmHostError::GuestError(truncate_guest_error(msg)).with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Init)));
           }
           Ok(Err(e)) => {
             let ex = store.data_mut().flush_stdio_and_take_stderr_excerpt();
+            #[cfg(feature = "wasi-http")]
+            store.data_mut().reset_wasi_http_state();
             return Err(contextualize_wasmtime_error(&spec.plugin_name, WasmLifecycleStage::Init, None, &spec.limits, e, ex));
           }
           Err(timeout) => {
@@ -571,6 +579,7 @@ impl InstanceFactory {
       #[cfg(feature = "wasi-http")]
       LiveBindings::WasiHttpProxy(_) => {
         store.data_mut().flush_stdio();
+        store.data_mut().reset_wasi_http_state();
       }
     }
     Ok(LivePluginInstance {

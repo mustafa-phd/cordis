@@ -761,8 +761,8 @@ mod host_abi_manifest_and_profiles {
       let l = WasmPluginLoader::with_profile(p).unwrap();
       assert_eq!(l.limits(), &WasmResourceLimits::from_profile(p));
       assert_eq!(
-        (l.limits().prewarm_instances, l.limits().min_idle_instances, l.limits().max_outbound_http_timeout_ms, l.limits().max_open_http_streams),
-        (1, 1, DEFAULT_MAX_OUTBOUND_HTTP_TIMEOUT_MS, DEFAULT_MAX_OPEN_HTTP_STREAMS)
+        (l.limits().max_concurrent_instances, l.limits().max_outbound_http_timeout_ms, l.limits().max_open_http_streams),
+        (None, DEFAULT_MAX_OUTBOUND_HTTP_TIMEOUT_MS, DEFAULT_MAX_OPEN_HTTP_STREAMS)
       );
     }
 
@@ -778,9 +778,7 @@ mod host_abi_manifest_and_profiles {
       initial_fuel: Some(100_000),
       dispose_fuel: Some(10_000),
       epoch_deadline: Some(5),
-      max_concurrent_instances: 4,
-      prewarm_instances: 3,
-      min_idle_instances: 2,
+      max_concurrent_instances: Some(4),
       max_outbound_http_timeout_ms: 15_000,
       max_open_http_streams: 4,
       ..Default::default()

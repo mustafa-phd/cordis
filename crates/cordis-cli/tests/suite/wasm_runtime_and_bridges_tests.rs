@@ -3416,15 +3416,7 @@ mod wasm_bridges_hardening {
 
     // Quota = 1 per resource, while prewarm_instances = 2 forces a secondary apply().
     // Without is_secondary_apply() gating + O(1) dedup, the secondary apply() would fail quota.
-    let limits = WasmResourceLimits {
-      max_concurrent_instances: 2,
-      prewarm_instances: 2,
-      min_idle_instances: 2,
-      max_head_hooks_per_plugin: 1,
-      max_routes_per_plugin: 1,
-      max_active_timers: 1,
-      ..WasmResourceLimits::default()
-    };
+    let limits = WasmResourceLimits { max_concurrent_instances: Some(2), max_head_hooks_per_plugin: 1, max_routes_per_plugin: 1, max_active_timers: 1, ..WasmResourceLimits::default() };
     let mut man = cordis_package_wasm::WasmPluginManifest::new("prewarm-dedup");
     man.inject = [SERVICE_SSR, SERVICE_SERVER, SERVICE_TIMER].into_iter().map(str::to_owned).collect();
     man.allowed_events.insert("tick".into());

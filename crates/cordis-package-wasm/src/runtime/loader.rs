@@ -809,11 +809,14 @@ impl WasmPluginLoader {
         let resources = PluginResourceRegistry::new(&ctx, spec.limits.max_subscriptions, spec.limits.max_provided_services);
         let factory = InstanceFactory { spec: Arc::clone(&spec), ctx: ctx.clone(), event_tx, handle_slot: handle_slot.clone(), resources: Arc::clone(&resources), aborted, config_bytes };
         let initial = factory.instantiate_and_apply().await?;
-        let mut max_concurrent = spec.limits.max_concurrent_instances.max(1);
         #[cfg(feature = "wasi-http")]
-        if matches!(spec.plugin_pre.world(), super::WasmComponentWorld::WasiHttpProxy) {
-          max_concurrent = max_concurrent.max(crate::limits::DEFAULT_WASI_HTTP_MAX_CONCURRENT_INSTANCES);
-        }
+        let default_concurrent = match spec.plugin_pre.world() {
+          super::WasmComponentWorld::WasiHttpProxy => crate::limits::DEFAULT_WASI_HTTP_MAX_CONCURRENT_INSTANCES,
+          _ => 1,
+        };
+        #[cfg(not(feature = "wasi-http"))]
+        let default_concurrent = 1;
+        let mut max_concurrent = spec.limits.max_concurrent_instances.unwrap_or(default_concurrent).max(1);
         if spec.limits.enable_pooling_allocator {
           let pool_cap = usize::try_from(spec.limits.pool_total_component_instances.max(1)).unwrap_or(usize::MAX);
           max_concurrent = max_concurrent.min(pool_cap).max(1);

@@ -526,7 +526,7 @@ async fn plugin_rpc_events_capability_scoping_and_bidirectional_bridge() {
       })),
     )
     .unwrap();
-  let ev_l = permissive_loader(WasmResourceLimits { max_concurrent_instances: 1, max_payload_bytes: 512, ..Default::default() }).with_allowed_events(["t:alpha", "t:beta"]);
+  let ev_l = permissive_loader(WasmResourceLimits { max_concurrent_instances: Some(1), max_payload_bytes: 512, ..Default::default() }).with_allowed_events(["t:alpha", "t:beta"]);
   let (f1, h1, _) = mount_active(&ctx, &ev_l, "sub1", build_event_pubsub_plugin_wasm("t:alpha", "rec"), Inject::from(["rec"]), None).await;
   let (f2, _, _) = mount_active(&ctx, &ev_l, "sub2", build_event_pubsub_plugin_wasm("t:beta", "rec"), Inject::from(["rec"]), None).await;
   assert_eq!(ctx.events().listener_count(WasmEvent::NAME), 1);
@@ -601,7 +601,7 @@ async fn subscribed_event_delivery_concurrency_serialization_errors_and_panics()
       })),
     )
     .unwrap();
-  let l4 = permissive_loader(WasmResourceLimits { max_concurrent_instances: 4, ..Default::default() }).with_allowed_events(["job", "err.ev", "hang.ev"]);
+  let l4 = permissive_loader(WasmResourceLimits { max_concurrent_instances: Some(4), ..Default::default() }).with_allowed_events(["job", "err.ev", "hang.ev"]);
   let (f_par, h_par, _) = mount_active(&ctx, &l4, "par-sub", build_event_pubsub_plugin_wasm("job", "work"), Inject::from_names(["work"]), None).await;
   let par_tasks: Vec<_> = (0u8..4)
     .map(|i| {
@@ -641,7 +641,7 @@ async fn subscribed_event_delivery_concurrency_serialization_errors_and_panics()
       })),
     )
     .unwrap();
-  let l1 = permissive_loader(WasmResourceLimits { max_concurrent_instances: 1, ..Default::default() }).with_allowed_events(["fifo"]);
+  let l1 = permissive_loader(WasmResourceLimits { max_concurrent_instances: Some(1), ..Default::default() }).with_allowed_events(["fifo"]);
   let (f_ser, _, _) = mount_active(&ctx, &l1, "ser-sub", build_event_pubsub_plugin_wasm("fifo", "serial"), Inject::from_names(["serial"]), None).await;
   for i in 0u8..4 {
     ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "fifo".into(), payload: Arc::from([i]), hops: 0 }).unwrap();
@@ -721,7 +721,7 @@ async fn subscribed_event_delivery_concurrency_serialization_errors_and_panics()
     oe.lock().unwrap().push(e.to_string());
     pnc.notify_waiters();
   });
-  let pl = permissive_loader(WasmResourceLimits { max_concurrent_instances: 2, ..Default::default() }).with_allowed_inject(["panic_rpc"]).with_allowed_events(["p:ev"]);
+  let pl = permissive_loader(WasmResourceLimits { max_concurrent_instances: Some(2), ..Default::default() }).with_allowed_inject(["panic_rpc"]).with_allowed_events(["p:ev"]);
   let pm = WasmPluginManifest::new("panic-p").with_inject(["panic_rpc"]).with_allowed_events(["p:ev"]);
   let pc = compile_bytes_opts(&pl, "panic-p", build_event_pubsub_plugin_wasm("p:ev", "panic_rpc"), opts_manifest(pm.clone())).await.unwrap();
   let pf = pctx
@@ -864,7 +864,7 @@ async fn pool_parallelism_lifo_reuse_concurrent_disposal_and_metrics() {
     )
     .unwrap();
   ctx.provide_named("pm_disp", Arc::new(WasmRpcService::new_sync("pm_disp", |_, _| Ok(vec![])))).unwrap();
-  let l2 = permissive_loader(WasmResourceLimits { max_concurrent_instances: 2, ..Default::default() });
+  let l2 = permissive_loader(WasmResourceLimits { max_concurrent_instances: Some(2), ..Default::default() });
   let (fm, hm, om) = mount_active(&ctx, &l2, "pm", build_gated_loop_plugin_wasm("pm_gate", "pm_disp", 1, b"done"), Inject::from_names(["pm_gate", "pm_disp"]), None).await;
   assert_eq!((hm.health(), om.snapshot()), (WasmPluginHealth::Healthy, WasmPluginMetricsSnapshot::default()));
   let hc = hm.clone();
@@ -1102,9 +1102,7 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
   let (rtx, rrx) = std::sync::mpsc::sync_channel::<()>(1);
   let (etx_m, rrx_m, dfin) = (Arc::new(Mutex::new(Some(etx))), Arc::new(Mutex::new(rrx)), Arc::new(AtomicUsize::new(0)));
   let pd_l = permissive_loader(WasmResourceLimits {
-    max_concurrent_instances: 3,
-    prewarm_instances: 3,
-    min_idle_instances: 3,
+    max_concurrent_instances: Some(3),
     epoch_tick_interval: Some(Duration::from_millis(5)),
     epoch_deadline: Some(100),
     max_call_duration: Some(Duration::from_millis(80)),
@@ -1221,7 +1219,7 @@ async fn prewarm_secondary_apply_replenishment_and_reentrancy_stack() {
       })),
     )
     .unwrap();
-  let lj = permissive_loader(WasmResourceLimits { max_concurrent_instances: 2, prewarm_instances: 2, ..Default::default() }).with_allowed_events(["s:js"]);
+  let lj = permissive_loader(WasmResourceLimits { max_concurrent_instances: Some(2), ..Default::default() }).with_allowed_events(["s:js"]);
   let cj = compile_bytes(&lj, "sjs", build_event_pubsub_plugin_wasm("s:js", "re_ev")).await.unwrap();
   let fj = ctx
     .components()
@@ -1376,7 +1374,7 @@ async fn pooled_calls_contention_disposal_reentrancy_and_affinity() {
     )
     .unwrap();
   ctx.provide_named("cd", Arc::new(WasmRpcService::new_sync("cd", |_, _| Ok(vec![])))).unwrap();
-  let l1 = permissive_loader(WasmResourceLimits { max_concurrent_instances: 1, max_call_duration: None, ..Default::default() });
+  let l1 = permissive_loader(WasmResourceLimits { max_concurrent_instances: Some(1), max_call_duration: None, ..Default::default() });
   let (f1, h1, o1) = mount_active(&ctx, &l1, "cont", build_gated_loop_plugin_wasm("cg", "cd", 1, b"done"), Inject::from_names(["cg", "cd"]), None).await;
   let (ha, hb) = (h1.clone(), h1.clone());
   let t1 = tokio::spawn(async move { ha.call_service_bytes("s", "r", b"1").await });
@@ -1500,7 +1498,7 @@ async fn paused_time_pool_deadlines_and_idle_ttl_eviction() {
   ctx.provide_named("td", Arc::new(WasmRpcService::new_sync("td", |_, _| Ok(vec![])))).unwrap();
 
   let timeout = Duration::from_millis(100);
-  let l = permissive_loader(WasmResourceLimits { max_concurrent_instances: 1, max_call_duration: Some(timeout), epoch_tick_interval: None, ..Default::default() });
+  let l = permissive_loader(WasmResourceLimits { max_concurrent_instances: Some(1), max_call_duration: Some(timeout), epoch_tick_interval: None, ..Default::default() });
   let (f, h, obs) = mount_active(&ctx, &l, "ts", build_gated_loop_plugin_wasm("tg", "td", 1, b"ok"), Inject::from_names(["tg", "td"]), None).await;
   // Timeout during permit wait.
   let (h1, h2) = (h.clone(), h.clone());
@@ -2275,7 +2273,7 @@ async fn pool_idle_expiry_recycling_and_eviction_run_guest_dispose() {
 
   // 1. Check-in invocation recycling (max_invocations_per_instance = 1) runs call_dispose immediately.
   {
-    let (_ctx, fiber, handle, disp_ids) = mount_probe(WasmResourceLimits { max_concurrent_instances: 1, max_invocations_per_instance: Some(1), ..Default::default() }).await;
+    let (_ctx, fiber, handle, disp_ids) = mount_probe(WasmResourceLimits { max_concurrent_instances: Some(1), max_invocations_per_instance: Some(1), ..Default::default() }).await;
     handle.call_service_bytes("s", "work", b"a").await.unwrap();
     assert_eq!(*disp_ids.lock().unwrap(), vec![1], "recycled instance #1 must run guest dispose on check-in");
     handle.call_service_bytes("s", "work", b"b").await.unwrap();
@@ -2285,7 +2283,7 @@ async fn pool_idle_expiry_recycling_and_eviction_run_guest_dispose() {
 
   // 2. Idle TTL expiry runs call_dispose on the expired idle instance before instantiating a replacement.
   {
-    let (_ctx, fiber, handle, disp_ids) = mount_probe(WasmResourceLimits { max_concurrent_instances: 1, idle_ttl: Some(Duration::from_secs(5)), ..Default::default() }).await;
+    let (_ctx, fiber, handle, disp_ids) = mount_probe(WasmResourceLimits { max_concurrent_instances: Some(1), idle_ttl: Some(Duration::from_secs(5)), ..Default::default() }).await;
     handle.call_service_bytes("s", "work", b"a").await.unwrap();
     assert!(disp_ids.lock().unwrap().is_empty(), "idle instance must not be disposed before idle_ttl");
     tokio::time::advance(Duration::from_secs(6)).await;
@@ -2297,7 +2295,7 @@ async fn pool_idle_expiry_recycling_and_eviction_run_guest_dispose() {
 
   // 3. Check-in idle memory recycling (max_idle_memory_bytes = 1) runs call_dispose immediately.
   {
-    let (_ctx, fiber, handle, disp_ids) = mount_probe(WasmResourceLimits { max_concurrent_instances: 1, max_idle_memory_bytes: Some(1), ..Default::default() }).await;
+    let (_ctx, fiber, handle, disp_ids) = mount_probe(WasmResourceLimits { max_concurrent_instances: Some(1), max_idle_memory_bytes: Some(1), ..Default::default() }).await;
     handle.call_service_bytes("s", "work", b"a").await.unwrap();
     assert_eq!(*disp_ids.lock().unwrap(), vec![1], "memory-recycled instance #1 must run guest dispose on check-in");
     fiber.dispose().await.unwrap();
@@ -2345,7 +2343,7 @@ async fn on_demand_instantiation_enforces_caller_deadline() {
 
   // Single permit + recycle-after-1-call so call #2 waits 300ms for the permit, then must
   // instantiate on demand with only 200ms of its 500ms caller deadline remaining.
-  let limits = WasmResourceLimits { max_concurrent_instances: 1, max_invocations_per_instance: Some(1), max_call_duration: Some(Duration::from_millis(500)), ..Default::default() };
+  let limits = WasmResourceLimits { max_concurrent_instances: Some(1), max_invocations_per_instance: Some(1), max_call_duration: Some(Duration::from_millis(500)), ..Default::default() };
   let loader = permissive_loader(limits);
   let (fiber, handle, _) = mount_active(&ctx, &loader, "ondemand-deadline", build_pool_probe_plugin_wasm(), Inject::from(["pool_probe"]), None).await;
 
