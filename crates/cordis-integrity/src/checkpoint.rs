@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Serialize};
 
-use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, read_exact_32, read_varint_u64, varint_len_u64, write_varint_u64};
+use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, WireReader, encode_postcard_bounded};
 use crate::envelope::{SignedEnvelope, SignedEnvelopeRef};
-use crate::error::{IntegrityError, check_version, ser_err, version_err};
+use crate::error::{IntegrityError, check_version, map_decode_err, ser_err, version_err};
 use crate::hash::{Blake3Hash, Blake3Hasher, blake3_hash};
 use crate::ledger::IntegrityLedger;
 use crate::pqc::{ML_DSA_65_SIGNATURE_LEN, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, current_unix_secs};
@@ -187,24 +187,7 @@ impl LedgerCheckpoint {
   }
   pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
     validate_origin(&self.origin)?;
-    let exact = varint_len_u64(self.version as u64)
-      + 32
-      + varint_len_u64(self.origin.len() as u64)
-      + self.origin.len()
-      + varint_len_u64(self.entry_count)
-      + 32
-      + varint_len_u64(ML_DSA_65_SIGNATURE_LEN as u64)
-      + ML_DSA_65_SIGNATURE_LEN;
-    let mut buf = Vec::with_capacity(exact);
-    write_varint_u64(&mut buf, self.version as u64);
-    buf.extend_from_slice(self.key_id.as_bytes());
-    write_varint_u64(&mut buf, self.origin.len() as u64);
-    buf.extend_from_slice(self.origin.as_bytes());
-    write_varint_u64(&mut buf, self.entry_count);
-    buf.extend_from_slice(self.head_hash.as_bytes());
-    write_varint_u64(&mut buf, ML_DSA_65_SIGNATURE_LEN as u64);
-    buf.extend_from_slice(self.signature.as_slice());
-    Ok(buf)
+    encode_postcard_bounded(self, DEFAULT_MAX_POSTCARD_BYTES).map_err(|e| map_decode_err(e, "postcard bytes", LEDGER_CHECKPOINT_LABEL))
   }
   pub fn sidecar_path_for(p: &Path) -> PathBuf {
     crate::sidecar_path_for(p, "sig")
@@ -213,35 +196,26 @@ impl LedgerCheckpoint {
     if bytes.len() > DEFAULT_MAX_POSTCARD_BYTES {
       return Err(IntegrityError::LimitExceeded { kind: "postcard bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, actual: bytes.len() });
     }
-    let bad = || IntegrityError::Serialization(format!("failed to decode {LEDGER_CHECKPOINT_LABEL}: invalid encoding"));
-    let (v_u64, rem) = read_varint_u64(bytes, false).map_err(|_| bad())?;
-    let version = u16::try_from(v_u64).map_err(|_| bad())?;
+    let mut r = WireReader::new(bytes, LEDGER_CHECKPOINT_LABEL);
+    let version = r.read_u16()?;
     if version != LEDGER_CHECKPOINT_VERSION {
       return Err(version_err(version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL));
     }
-    let (key_id_bytes, rem) = read_exact_32(rem).ok_or_else(bad)?;
-    let (origin_len_u64, rem) = read_varint_u64(rem, false).map_err(|_| bad())?;
-    let origin_len = usize::try_from(origin_len_u64).unwrap_or(usize::MAX);
+    let key_id = r.read_hash()?;
+    let origin_len = r.read_usize()?;
     if origin_len == 0 {
       return Err(IntegrityError::Serialization("ledger checkpoint origin cannot be empty".into()));
     }
     if origin_len > MAX_LEDGER_ORIGIN_BYTES {
       return Err(IntegrityError::LimitExceeded { kind: "ledger checkpoint origin bytes", limit: MAX_LEDGER_ORIGIN_BYTES, actual: origin_len });
     }
-    let (origin_bytes, rem) = rem.split_at_checked(origin_len).ok_or_else(bad)?;
+    let origin_bytes = r.read_bytes(origin_len)?;
     let origin = core::str::from_utf8(origin_bytes).map_err(|e| ser_err(format!("failed to decode {LEDGER_CHECKPOINT_LABEL}: {e}")))?.to_owned();
-    let (entry_count, rem) = read_varint_u64(rem, false).map_err(|_| bad())?;
-    let (head_bytes, rem) = read_exact_32(rem).ok_or_else(bad)?;
-    let (sig_len_u64, rem) = read_varint_u64(rem, false).map_err(|_| bad())?;
-    let sig_len = usize::try_from(sig_len_u64).map_err(|_| bad())?;
-    if sig_len != ML_DSA_65_SIGNATURE_LEN {
-      return Err(bad());
-    }
-    let (sig_bytes, rem) = rem.split_at_checked(ML_DSA_65_SIGNATURE_LEN).ok_or_else(bad)?;
-    if !rem.is_empty() {
-      return Err(IntegrityError::Serialization(format!("failed to decode {LEDGER_CHECKPOINT_LABEL} (unexpected {} trailing byte(s))", rem.len())));
-    }
-    Ok(Self { version, origin, entry_count, head_hash: Blake3Hash::from_bytes(head_bytes), key_id: Blake3Hash::from_bytes(key_id_bytes), signature: MlDsa65Signature::try_from_slice(sig_bytes)? })
+    let entry_count = r.read_varint_u64()?;
+    let head_hash = r.read_hash()?;
+    let sig_bytes = r.read_fixed_prefixed(ML_DSA_65_SIGNATURE_LEN)?;
+    r.finish()?;
+    Ok(Self { version, origin, entry_count, head_hash, key_id, signature: MlDsa65Signature::try_from_slice(sig_bytes)? })
   }
   fn verify_with_resolved(&self, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
     validate_origin(&self.origin)?;
