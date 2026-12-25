@@ -4,7 +4,7 @@ use crate::{
   reflect::{Inject, RealmId, declared_provisions, downcast_cfg, empty_inject},
   service::Service,
   utils::{
-    AnyArc, CoreError, FastMap, FastSet,
+    AnyArc, CoreError, EffectLabel, FastMap, FastSet,
     chain::{Chain, Key},
     into_any_arc,
     lock::{read, write},
@@ -14,7 +14,6 @@ use crate::{
 use futures_util::future::{BoxFuture, ready};
 use std::{
   any::Any,
-  borrow::Cow,
   collections::{HashMap, HashSet},
   future::Future,
   sync::{
@@ -70,11 +69,11 @@ fn cycle_dfs(
   reg: &ComponentRegistryInner, cur_id: u64, start_id: u64, overrides: &HashMap<u64, OverrideSpec<'_>>, overlay: &HashMap<String, Vec<u64>>, live: &mut HashMap<u64, Fiber>, path: &mut Vec<u64>,
   visited: &mut HashSet<u64>,
 ) -> Option<Vec<String>> {
-  let (ctx, req_deps) = if let Some(ov) = overrides.get(&cur_id) {
-    (ov.ctx.clone(), Arc::clone(&ov.inject.required))
+  let (ctx, req_deps): (Context, Vec<String>) = if let Some(ov) = overrides.get(&cur_id) {
+    (ov.ctx.clone(), ov.inject.required_names().map(str::to_owned).collect())
   } else {
     let f = live.get(&cur_id)?;
-    (f.ctx(), Arc::clone(&read(&f.inner.data).inject.required))
+    (f.ctx(), read(&f.inner.data).inject.required_names().map(str::to_owned).collect())
   };
   for dep in req_deps.iter() {
     let realm = ctx.realm_id(dep);
@@ -160,10 +159,9 @@ impl Component {
     })))
   }
   pub fn with_config_async<C: Any + Send + Sync + 'static, F: Fn(Context, Arc<C>) -> BoxFuture<'static, Result<EffectOutput, CoreError>> + Send + Sync + 'static>(f: F) -> Self {
-    let f = Arc::new(f);
-    Self::from_executor(Arc::new(move |ctx, cfg| {
-      let f = Arc::clone(&f);
-      Box::pin(async move { f(ctx.clone(), downcast_cfg::<C>(&ctx.fiber().name(), cfg)?).await })
+    Self::from_executor(Arc::new(move |ctx, cfg| match downcast_cfg::<C>(&ctx.fiber().name(), cfg) {
+      Ok(typed) => f(ctx, typed),
+      Err(e) => Box::pin(ready(Err(e))),
     }))
   }
   pub const fn id(&self) -> u64 {
@@ -267,7 +265,7 @@ impl FiberSet {
 
 pub(super) struct ComponentRuntime {
   pub(super) id: u64,
-  pub(super) name: Option<String>,
+  pub(super) name: Option<Arc<str>>,
   pub(super) provide: Vec<String>,
   pub(super) provide_set: FastSet<String>,
   pub(super) executor: ComponentExecutor,
@@ -277,7 +275,7 @@ impl ComponentRuntime {
   fn from_component(c: &Component) -> Arc<Self> {
     Arc::new(Self {
       id: c.id,
-      name: c.name.clone(),
+      name: c.name.as_deref().map(Arc::from),
       provide_set: if c.provide.is_empty() { FastSet::default() } else { c.provide.iter().cloned().collect() },
       provide: c.provide.clone(),
       executor: c.executor.clone(),
@@ -483,15 +481,15 @@ impl Context {
     let fiber_ctx = owner.map_inner(|i| {
       (i.fiber, i.generation, i.is_root) = (fiber.clone(), 1, false);
     });
-    write(&fiber.inner.data).ctx = Some(fiber_ctx.clone());
     runtime.add_fiber(fiber.clone());
     let (f_disp, owner_weak) = (fiber.clone(), Arc::downgrade(&owner.fiber().inner));
-    let parent_disp =
-      owner.fiber().effect_with_entry(&owner, move || Ok(EffectEntry::from_internal(InternalDisposer::ChildFiber(f_disp), Some(Cow::Borrowed("fiber")), Some(owner_weak)))).inspect_err(|_| {
+    let parent_disp = owner
+      .fiber()
+      .effect_with_entry(&owner, move || Ok(EffectEntry::from_internal(InternalDisposer::ChildFiber(f_disp), Some(EffectLabel::Borrowed("fiber")), Some(owner_weak))))
+      .inspect_err(|_| {
         if runtime.remove_fiber(fiber.id()) {
           comps.remove_if_drained(&runtime);
         }
-        write(&fiber.inner.data).ctx = None;
       })?;
     if !runtime.provide.is_empty() {
       let mut idx = write(&comps.providers);
@@ -500,8 +498,7 @@ impl Context {
     if !inject.is_empty() {
       self.inner.root.services.update_watchers(&fiber, &fiber_ctx, &Inject::empty(), &inject);
     }
-    drop(fiber_ctx);
-    fiber.finish_mount(parent_disp);
+    fiber.finish_mount(fiber_ctx, parent_disp);
     Ok(fiber)
   }
 }

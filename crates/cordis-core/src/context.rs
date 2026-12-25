@@ -4,13 +4,12 @@ use crate::{
   fiber::{Disposable, EffectOutput, Fiber, FiberInner, RuntimeTracker},
   reflect::{InterceptLink, IsolateMap, NEXT_ISOLATE_VER, RealmId},
   service::{Service, ServiceRegistryInner},
-  utils::{AnyArc, CachePadded, CoreError, FastMap, hash_str_const},
+  utils::{AnyArc, CachePadded, CoreError, EffectLabel, SingleOrMap, hash_str_const},
 };
 use futures_util::future::BoxFuture;
 use std::{
   any::Any,
   borrow::Cow,
-  collections::HashMap,
   fmt,
   sync::{
     Arc, OnceLock, Weak,
@@ -48,7 +47,7 @@ impl RootState {
     ((name_hash ^ (name_hash >> 32)) as usize) & (ADM_EPOCH_STRIPES - 1)
   }
   #[inline]
-  pub(super) fn adm_epoch_hashed(&self, name_hash: u64) -> (u64, u64) {
+  pub(super) fn adm_epochs(&self, name_hash: u64) -> (u64, u64) {
     (self.adm_struct_epoch.load(Ordering::Acquire), self.adm_stripes[Self::adm_stripe_idx_hashed(name_hash)].load(Ordering::Acquire))
   }
   #[inline]
@@ -72,7 +71,7 @@ pub(super) struct ContextInner {
   isolate_id: u64,
   isolate_named: Option<Arc<IsolateMap>>,
   intercept: Option<Arc<InterceptLink>>,
-  meta: Option<Arc<HashMap<Arc<str>, AnyArc>>>,
+  meta: Option<Arc<SingleOrMap<Arc<str>, AnyArc>>>,
 }
 
 #[derive(Clone)]
@@ -102,7 +101,7 @@ impl Context {
     self.map_inner(|i| {
       let ver = NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed);
       i.isolate_id = ver;
-      let _ = Arc::make_mut(i.isolate_named.get_or_insert_with(|| Arc::new(FastMap::default()))).insert(name, (realm.unwrap_or_default(), ver));
+      Arc::make_mut(i.isolate_named.get_or_insert_with(|| Arc::new(IsolateMap::Empty))).insert(name, (realm.unwrap_or_default(), ver));
     })
   }
   getters! { |s|
@@ -119,7 +118,7 @@ impl Context {
     pub fn extend(&self) -> Context => s.map_inner(|_| {});
   }
   pub fn extend_with<T: Any + Send + Sync + 'static>(&self, key: impl Into<String>, value: T) -> Context {
-    self.map_inner(|i| _ = Arc::make_mut(i.meta.get_or_insert_with(|| Arc::new(HashMap::new()))).insert(Arc::from(key.into()), Arc::new(value)))
+    self.map_inner(|i| Arc::make_mut(i.meta.get_or_insert_with(|| Arc::new(SingleOrMap::Empty))).insert(Arc::from(key.into()), Arc::new(value)))
   }
   pub fn isolate<S: Service>(&self, realm: Option<RealmId>) -> Context {
     self.isolate_cow(Cow::Borrowed(S::NAME), realm)
@@ -134,7 +133,7 @@ impl Context {
     self.fiber().effect_in_context(self, setup, label)
   }
   pub fn on_dispose<F: FnOnce() -> Result<(), CoreError> + Send + 'static>(&self, f: F) -> Result<Disposable, CoreError> {
-    self.effect(|| Ok(EffectOutput::sync(f)), Some("dispose"))
+    self.fiber().effect_with_label(self, || Ok(EffectOutput::sync(f)), Some(EffectLabel::Borrowed("dispose")))
   }
   pub fn meta<T: Any + Send + Sync + 'static>(&self, key: &str) -> Option<Arc<T>> {
     self.inner.meta.as_ref()?.get(key).and_then(|v| Arc::clone(v).downcast::<T>().ok())
@@ -146,16 +145,24 @@ impl Context {
     self.inner.root.runtime.wait_until(&self.inner.root.runtime.idle, || self.inner.root.runtime.active.load(Ordering::Acquire) == 0).await;
   }
   pub(super) fn collect_intercepts<M: Clone + Send + Sync + 'static>(&self, name: &str, leading: Option<M>) -> Vec<M> {
-    let (mut rev, mut cur) = (Vec::new(), self.inner.intercept.as_deref());
+    let mut cur = self.inner.intercept.as_deref();
+    if cur.is_none() {
+      return leading.into_iter().collect();
+    }
+    let mut out = Vec::new();
     while let Some(node) = cur {
       if node.name.as_ref() == name
         && let Some(m) = node.value.downcast_ref::<M>()
       {
-        rev.push(m.clone());
+        out.push(m.clone());
       }
       cur = node.parent.as_deref();
     }
-    leading.into_iter().chain(rev.into_iter().rev()).collect()
+    if let Some(lead) = leading {
+      out.push(lead);
+    }
+    out.reverse();
+    out
   }
   pub fn isolate_named_batch<I: IntoIterator<Item = (N, Option<RealmId>)>, N: Into<String>>(&self, entries: I) -> Context {
     let mut it = entries.into_iter().peekable();
@@ -163,12 +170,12 @@ impl Context {
       return self.clone();
     }
     self.map_inner(|i| {
-      let m = Arc::make_mut(i.isolate_named.get_or_insert_with(|| Arc::new(FastMap::default())));
+      let m = Arc::make_mut(i.isolate_named.get_or_insert_with(|| Arc::new(IsolateMap::Empty)));
       let mut last_ver = i.isolate_id;
       it.for_each(|(n, r)| {
         let ver = NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed);
         last_ver = ver;
-        let _ = m.insert(Cow::Owned(n.into()), (r.unwrap_or_default(), ver));
+        m.insert(Cow::Owned(n.into()), (r.unwrap_or_default(), ver));
       });
       i.isolate_id = last_ver;
     })

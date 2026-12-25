@@ -1,3 +1,4 @@
+mod bench_r2;
 mod dx;
 mod events;
 mod lifecycle;
