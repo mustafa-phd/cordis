@@ -283,10 +283,12 @@ mod backend {
                     dirty_since = Some(Instant::now());
                   } else if (batch_writes & WORKER_TIMER_CHECK_MASK) == 0 && dirty_since.is_some_and(|s| s.elapsed() >= WORKER_FLUSH_INTERVAL) {
                     flush_now(&mut state, &mut dirty_since, false);
+                    batch_writes = 0;
                   }
                 }
                 WorkerCmd::Flush(ack) => {
                   flush_now(&mut state, &mut dirty_since, true);
+                  batch_writes = 0;
                   let _ = ack.send(());
                 }
                 WorkerCmd::FlushAsync => flush_now(&mut state, &mut dirty_since, false),

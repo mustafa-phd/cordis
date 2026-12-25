@@ -215,7 +215,7 @@ http_test!(pinned_https_connect_proxy_isolates_same_host_and_port, {
 });
 
 http_test!(ssrf_dns_ttl_rotation_failover_isolates_new_ip_immediately, {
-  use std::sync::atomic::AtomicBool;
+  use std::sync::atomic::{AtomicBool, AtomicU64};
   use std::time::Instant;
   let (hits_a, hits_b) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
   let (ha, hb) = (Arc::clone(&hits_a), Arc::clone(&hits_b));
@@ -237,13 +237,17 @@ http_test!(ssrf_dns_ttl_rotation_failover_isolates_new_ip_immediately, {
     .unwrap();
   let use_b = Arc::new(AtomicBool::new(false));
   let use_b_r = Arc::clone(&use_b);
-  let dns_cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig { capacity: 16, ttl: Duration::from_millis(2) }, move |host, _| {
+  let base_instant = Instant::now();
+  let clock_offset_ms = Arc::new(AtomicU64::new(0));
+  let clock_off_r = Arc::clone(&clock_offset_ms);
+  let dns_cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig { capacity: 16, ttl: Duration::from_secs(10) }, move |host, _| {
     if host == "rotate.cordis.test" {
       Ok(vec![if use_b_r.load(Ordering::SeqCst) { IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)) } else { IpAddr::V4(Ipv4Addr::LOCALHOST) }])
     } else {
       Err(format!("unexpected host: {host}"))
     }
-  });
+  })
+  .with_clock(move || base_instant + Duration::from_millis(clock_off_r.load(Ordering::SeqCst)));
   let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).dns_cache(dns_cache)).unwrap();
   let url = Url::parse(&format!("http://rotate.cordis.test:{port}/ping")).unwrap();
   assert_eq!(fetch_text(&transport, url.clone(), direct_fetch_init(None, true, true, Some(true))).await, "ssrf-rot-a");
@@ -251,10 +255,7 @@ http_test!(ssrf_dns_ttl_rotation_failover_isolates_new_ip_immediately, {
   assert_eq!((srv_a.accepted_conns(), hits_a.load(Ordering::SeqCst)), (1, 2));
 
   use_b.store(true, Ordering::SeqCst);
-  let wait_until = Instant::now() + Duration::from_millis(10);
-  while Instant::now() < wait_until {
-    tokio::task::yield_now().await;
-  }
+  clock_offset_ms.store(10_001, Ordering::SeqCst);
 
   assert_eq!(fetch_text(&transport, url.clone(), direct_fetch_init(None, true, true, Some(true))).await, "ssrf-rot-b");
   assert_eq!(fetch_text(&transport, url, direct_fetch_init(None, true, true, Some(true))).await, "ssrf-rot-b");

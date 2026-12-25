@@ -275,26 +275,25 @@ impl LedgerEntry {
     const OFF_PAY: usize = OFF_PREV + 32;
     const OFF_KLEN: usize = OFF_PAY + 32;
     const PREFIX: usize = OFF_KLEN + 8;
+
+    #[inline]
+    fn hash_with_buf<const N: usize>(seq: u64, prev: &Blake3Hash, payload: &Blake3Hash, kb: &[u8]) -> Blake3Hash {
+      let mut buf = [0u8; N];
+      buf[..D_LEN].copy_from_slice(LEDGER_DOMAIN);
+      buf[OFF_SEQ..OFF_PREV].copy_from_slice(&seq.to_le_bytes());
+      buf[OFF_PREV..OFF_PAY].copy_from_slice(prev.as_bytes());
+      buf[OFF_PAY..OFF_KLEN].copy_from_slice(payload.as_bytes());
+      buf[OFF_KLEN..PREFIX].copy_from_slice(&(kb.len() as u64).to_le_bytes());
+      buf[PREFIX..PREFIX + kb.len()].copy_from_slice(kb);
+      blake3_hash(&buf[..PREFIX + kb.len()])
+    }
+
     let kb = kind.as_bytes();
     if kb.len() <= TINY_MAX {
-      let mut buf = [0u8; PREFIX + TINY_MAX];
-      buf[..D_LEN].copy_from_slice(LEDGER_DOMAIN);
-      buf[OFF_SEQ..OFF_PREV].copy_from_slice(&seq.to_le_bytes());
-      buf[OFF_PREV..OFF_PAY].copy_from_slice(prev.as_bytes());
-      buf[OFF_PAY..OFF_KLEN].copy_from_slice(payload.as_bytes());
-      buf[OFF_KLEN..PREFIX].copy_from_slice(&(kb.len() as u64).to_le_bytes());
-      buf[PREFIX..PREFIX + kb.len()].copy_from_slice(kb);
-      return blake3_hash(&buf[..PREFIX + kb.len()]);
+      return hash_with_buf::<{ PREFIX + TINY_MAX }>(seq, prev, payload, kb);
     }
     if kb.len() <= FAST_MAX {
-      let mut buf = [0u8; PREFIX + FAST_MAX];
-      buf[..D_LEN].copy_from_slice(LEDGER_DOMAIN);
-      buf[OFF_SEQ..OFF_PREV].copy_from_slice(&seq.to_le_bytes());
-      buf[OFF_PREV..OFF_PAY].copy_from_slice(prev.as_bytes());
-      buf[OFF_PAY..OFF_KLEN].copy_from_slice(payload.as_bytes());
-      buf[OFF_KLEN..PREFIX].copy_from_slice(&(kb.len() as u64).to_le_bytes());
-      buf[PREFIX..PREFIX + kb.len()].copy_from_slice(kb);
-      return blake3_hash(&buf[..PREFIX + kb.len()]);
+      return hash_with_buf::<{ PREFIX + FAST_MAX }>(seq, prev, payload, kb);
     }
     let mut h = Blake3Hasher::new();
     h.update(LEDGER_DOMAIN).update(&seq.to_le_bytes()).update(prev.as_bytes()).update(payload.as_bytes()).update_len_prefixed(kb);

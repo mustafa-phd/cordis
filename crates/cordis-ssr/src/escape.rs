@@ -30,12 +30,11 @@ pub(crate) fn write_attr(o: &mut String, name: &str, val: &str) {
   o.push('"');
 }
 
-const MASK7F: u64 = 0x7F7F_7F7F_7F7F_7F7F;
-const HI: u64 = 0x8080_8080_8080_8080;
+const MASK_7F: u64 = 0x7F7F_7F7F_7F7F_7F7F;
 
 #[inline(always)]
 const fn has_zero_byte(x: u64) -> u64 {
-  !(((x & MASK7F) + MASK7F) | x) & HI
+  !(((x & MASK_7F) + MASK_7F) | x | MASK_7F)
 }
 
 #[inline(always)]
@@ -148,25 +147,33 @@ fn find_script_json_swar(b: &[u8], start: usize) -> Option<usize> {
   None
 }
 
-#[inline]
-fn esc_html_byte(c: u8) -> &'static str {
-  match c {
-    b'&' => "&amp;",
-    b'<' => "&lt;",
-    b'>' => "&gt;",
-    b'"' => "&quot;",
-    _ => "&#39;",
+#[inline(always)]
+fn esc_html_byte<const ATTR: bool>(c: u8) -> &'static str {
+  if ATTR {
+    match c {
+      b'&' => "&amp;",
+      b'<' => "&lt;",
+      b'>' => "&gt;",
+      b'"' => "&quot;",
+      _ => "&#39;",
+    }
+  } else {
+    match c {
+      b'&' => "&amp;",
+      b'<' => "&lt;",
+      _ => "&gt;",
+    }
   }
 }
 
-#[inline]
+#[inline(always)]
 fn write_escaped_html_from<const ATTR: bool>(s: &str, p: usize, o: &mut String) {
   let b = s.as_bytes();
   o.reserve(b.len().saturating_add(16));
   if p > 0 {
     o.push_str(&s[..p]);
   }
-  o.push_str(esc_html_byte(b[p]));
+  o.push_str(esc_html_byte::<ATTR>(b[p]));
   let mut last = p + 1;
   let (chunks, rem) = b[last..].as_chunks::<8>();
   let mut base = last;
@@ -178,7 +185,7 @@ fn write_escaped_html_from<const ATTR: bool>(s: &str, p: usize, o: &mut String) 
       if last < pos {
         o.push_str(&s[last..pos]);
       }
-      o.push_str(esc_html_byte(b[pos]));
+      o.push_str(esc_html_byte::<ATTR>(b[pos]));
       last = pos + 1;
       m = clear_first_mask_bit(m, off);
     }
@@ -190,7 +197,7 @@ fn write_escaped_html_from<const ATTR: bool>(s: &str, p: usize, o: &mut String) 
       if last < pos {
         o.push_str(&s[last..pos]);
       }
-      o.push_str(esc_html_byte(c));
+      o.push_str(esc_html_byte::<ATTR>(c));
       last = pos + 1;
     }
   }

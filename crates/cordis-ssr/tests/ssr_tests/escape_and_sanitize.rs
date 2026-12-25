@@ -1616,18 +1616,26 @@ fn simd_tag_open_scanner_differential_and_error_offsets() {
   assert_eq!(scan_tag_open_with("div a={unbalanced", Some(find_closing_brace)), Err(TagOpenError::UnbalancedBrace(6)));
   assert_eq!(scan_tag_open_with("div {unbalanced", Some(find_closing_brace)), Err(TagOpenError::UnbalancedBrace(4)));
 
-  // find_closing_brace & scan_unquoted_bytes edge cases
+  // find_closing_brace & scan_unquoted_bytes edge cases (including 64-byte hybrid boundary)
   assert_eq!(find_closing_brace(r#"a + "}" + { b: '\"' } + '\\'}rest"#), Some(28));
   assert_eq!(find_closing_brace(r#""unclosed\"#), None);
   assert_eq!(find_closing_brace(r#""escaped\\"}rest"#), Some(11));
+  let b63_esc = format!("{}\"a\\\"", "x".repeat(60));
+  assert_eq!(find_closing_brace(&format!("{b63_esc}still_in_quote\"}}tail")), Some(b63_esc.len() + 15));
+  let b60_span = format!("{}\"open_before_64}}close_after_64\"}}tail", "x".repeat(60));
+  assert_eq!(find_closing_brace(&b60_span), Some(b60_span.len() - 5));
+  let b60_unclosed = format!("{}\"unclosed_across_64_boundary}}", "x".repeat(60));
+  assert_eq!(find_closing_brace(&b60_unclosed), None);
+  let b63_trail_bs = format!("{}\"a\\", "x".repeat(60));
+  assert_eq!(find_closing_brace(&b63_trail_bs), None);
   assert_eq!(scan_unquoted_bytes(br#""skip:x" 'skip\'s:y' target:here"#, |_, b| b == b':'), Some(27));
   assert_eq!(scan_unquoted_bytes(br#""unclosed\"#, |_, b| b == b'u'), None);
 
   // scan_html_attr_with unquoted lookup table edge cases
-  let attr_src = "href=https://a.com/x/>rest";
+  let attr_src = "href=https://a.com/x?k=v&c=1}/>rest";
   let a = scan_html_attr_with(attr_src, 0, attr_src.len(), |_, _| Ok(None)).unwrap().unwrap();
   assert_eq!(a.name, "href");
-  assert_eq!(a.val, Some((5, None, 5, 20)));
+  assert_eq!(a.val, Some((5, None, 5, 29)));
   assert_eq!(scan_html_attr_with("a=x\"y>", 0, 6, |_, _| Ok(None)), Err(AttrScanError::UnquotedQuote(3)));
   assert_eq!(scan_html_attr_with("a=x{bad>", 0, 8, |_, _| Err(())), Err(AttrScanError::UnbalancedBrace(3)));
 

@@ -31,7 +31,7 @@ type ChainCtx = Arc<(Arc<ServerState>, Request, Response, Vec<(u64, Arc<RouteEnt
 fn early_response_native(status: u16, body: &'static [u8], close_hdr: bool) -> (HttpResponseData, Option<NativeBody>) {
   let mut r = HttpResponseData::new(status, Bytes::new());
   if close_hdr {
-    r.headers.set_str("connection", "close");
+    r.headers.set_ntex_header(ntex::http::header::CONNECTION, ntex::http::header::HeaderValue::from_static("close"));
   }
   r.force_close = true;
   (r, (!body.is_empty()).then(|| NativeBody::Bytes(NativeBytes::from_static(body))))

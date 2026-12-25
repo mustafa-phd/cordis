@@ -10,6 +10,57 @@ use cordis_ssr::TemplateValue;
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
 use crate::ir::{BinOp, Expr, Frontmatter, HostEntry, HostRegistry, PropSchema, VmLimits};
 
+const DEC_PAIRS: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+#[inline]
+pub(crate) fn push_i64_str(out: &mut String, v: i64) {
+  let mut u = if v < 0 {
+    out.push('-');
+    v.unsigned_abs()
+  } else {
+    v as u64
+  };
+  if u < 10 {
+    out.push((b'0' + u as u8) as char);
+    return;
+  }
+  let mut tmp = [0u8; 20];
+  let mut pos = 20usize;
+  while u >= 100 {
+    let rem = ((u % 100) as usize) * 2;
+    u /= 100;
+    pos -= 2;
+    tmp[pos] = DEC_PAIRS[rem];
+    tmp[pos + 1] = DEC_PAIRS[rem + 1];
+  }
+  if u >= 10 {
+    let rem = (u as usize) * 2;
+    pos -= 2;
+    tmp[pos] = DEC_PAIRS[rem];
+    tmp[pos + 1] = DEC_PAIRS[rem + 1];
+  } else {
+    pos -= 1;
+    tmp[pos] = b'0' + u as u8;
+  }
+  if let Ok(s) = std::str::from_utf8(&tmp[pos..]) {
+    out.push_str(s);
+  }
+}
+
+#[inline]
+fn push_template_val(out: &mut String, v: &TemplateValue) {
+  match v {
+    TemplateValue::String(s) => out.push_str(s),
+    TemplateValue::Int(n) => push_i64_str(out, *n),
+    TemplateValue::Bool(true) => out.push_str("true"),
+    TemplateValue::Bool(false) => out.push_str("false"),
+    TemplateValue::Null => {}
+    other => {
+      let _ = write!(out, "{other}");
+    }
+  }
+}
+
 #[derive(Debug, Clone)]
 pub struct VmBudget {
   limits: VmLimits,
@@ -410,10 +461,30 @@ where
               s
             }
             (EvalVal::Owned(TemplateValue::String(mut a)), r) => {
-              let _ = write!(a, "{}", r.as_ref());
+              push_template_val(&mut a, r.as_ref());
               a
             }
-            (l, r) => format!("{}{}", l.as_ref(), r.as_ref()),
+            (l, r) => match (l.as_ref(), r.as_ref()) {
+              (TemplateValue::String(a), TemplateValue::String(b)) => {
+                let mut s = String::with_capacity(a.len() + b.len());
+                s.push_str(a);
+                s.push_str(b);
+                s
+              }
+              (TemplateValue::String(a), rv) => {
+                let mut s = String::with_capacity(a.len() + 20);
+                s.push_str(a);
+                push_template_val(&mut s, rv);
+                s
+              }
+              (lv, TemplateValue::String(b)) => {
+                let mut s = String::with_capacity(b.len() + 20);
+                push_template_val(&mut s, lv);
+                s.push_str(b);
+                s
+              }
+              _ => unreachable!(),
+            },
           };
           charge_extra(budget, s.len(), pre, sp)?;
           TemplateValue::String(s)

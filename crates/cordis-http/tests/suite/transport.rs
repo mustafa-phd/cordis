@@ -1273,6 +1273,95 @@ http_test!(streaming_body_redirect_follow_stop_and_downgrade_boundaries, {
   assert_eq!(seen.as_slice(), &[("GET".into(), false, false, false, 0), ("GET".into(), false, false, false, 0), ("GET".into(), false, false, false, 0)]);
 });
 
+http_test!(streaming_put_patch_redirect_301_302_boundaries, {
+  let target_hits = Arc::new(AtomicUsize::new(0));
+  let target_hits_srv = Arc::clone(&target_hits);
+  let first_hop_seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String, Vec<u8>)>::new()));
+  let first_hop_srv = Arc::clone(&first_hop_seen);
+  let downgraded_seen = Arc::new(std::sync::Mutex::new(Vec::<(String, bool, bool, bool, usize)>::new()));
+  let downgraded_srv = Arc::clone(&downgraded_seen);
+  let server = spawn_http_sync(move |req| match req.path.as_str() {
+    "/r301" => {
+      first_hop_srv.lock().unwrap().push((req.method.clone(), req.path.clone(), req.body.clone()));
+      (301, vec![("Location".into(), "/never".into()), ("X-Hop".into(), "301".into())], b"stop-301".to_vec())
+    }
+    "/r302" => {
+      first_hop_srv.lock().unwrap().push((req.method.clone(), req.path.clone(), req.body.clone()));
+      (302, vec![("Location".into(), "/never".into()), ("X-Hop".into(), "302".into())], b"stop-302".to_vec())
+    }
+    "/r303" => {
+      assert_eq!(req.body, b"stream-payload");
+      (303, vec![("Location".into(), "/downgraded".into())], Vec::new())
+    }
+    "/never" => {
+      target_hits_srv.fetch_add(1, Ordering::SeqCst);
+      status_resp(200, b"unreachable".to_vec())
+    }
+    "/downgraded" => {
+      downgraded_srv.lock().unwrap().push((
+        req.method.clone(),
+        req.header("content-length").is_some(),
+        req.header("content-type").is_some(),
+        req.header("transfer-encoding").is_some(),
+        req.body.len(),
+      ));
+      status_resp(200, b"reached-get".to_vec())
+    }
+    _ => status_resp(404, Vec::new()),
+  })
+  .await;
+  let (_ctx, http) = http_with_base(server.url());
+  let make_stream = || RequestBody::stream(stream::iter([Ok(Bytes::from_static(b"stream-")), Ok(Bytes::from_static(b"payload"))]), Some("text/plain".into()));
+
+  // 1. PUT and PATCH do not downgrade to GET on 301/302; RedirectMode::Follow cannot replay a streaming body.
+  for method in ["PUT", "PATCH"] {
+    for path in ["/r301", "/r302"] {
+      let err = http.request_builder(method, path).body(make_stream()).redirect(RedirectMode::Follow).send().await.expect_err("streaming PUT/PATCH 301/302 follow must fail");
+      assert_err_code_msg(&err, HttpErrorCode::RedirectError, "cannot replay streaming body across redirect");
+    }
+  }
+  assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+
+  // 2. on_redirect returning RedirectAction::stop() returns 301/302 intact with preserved PUT/PATCH method metadata.
+  for method in ["PUT", "PATCH"] {
+    for (path, expected_status, expected_hdr, expected_body) in [("/r301", 301, "301", "stop-301"), ("/r302", 302, "302", "stop-302")] {
+      let resp = http.request_builder(method, path).body(make_stream()).redirect(RedirectMode::Follow).on_redirect(Arc::new(|_| Box::pin(async { Ok(RedirectAction::stop()) }))).send().await.unwrap();
+      assert_eq!(resp.status, expected_status);
+      assert_eq!(resp.headers.get("location"), Some("/never"));
+      assert_eq!(resp.headers.get("x-hop"), Some(expected_hdr));
+      let meta_err = resp.error_for_status_ref().unwrap_err();
+      assert_eq!(meta_err.meta().method.as_deref(), Some(method));
+      assert_eq!(meta_err.meta().url.as_deref(), Some(format!("{}{path}", server.url()).as_str()));
+      assert_eq!(resp.text().await.unwrap(), expected_body);
+    }
+  }
+  assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+
+  // 3. RedirectMode::Manual returns 301/302 intact without hitting target.
+  for method in ["PUT", "PATCH"] {
+    for (path, expected_status) in [("/r301", 301), ("/r302", 302)] {
+      let resp = http.request_builder(method, path).body(make_stream()).redirect(RedirectMode::Manual).send().await.unwrap();
+      assert_eq!(resp.status, expected_status);
+      assert_eq!(resp.headers.get("location"), Some("/never"));
+    }
+  }
+  assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+  {
+    let seen = first_hop_seen.lock().unwrap();
+    assert_eq!(seen.len(), 12);
+    assert!(seen.iter().all(|(_, _, body)| body == b"stream-payload"));
+  }
+
+  // 4. Contrast with 303: PUT and PATCH with streaming bodies downgrade to GET and strip body + entity headers.
+  for method in ["PUT", "PATCH"] {
+    let resp = http.request_builder(method, "/r303").body(make_stream()).redirect(RedirectMode::Follow).send().await.unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.text().await.unwrap(), "reached-get");
+  }
+  let seen = downgraded_seen.lock().unwrap();
+  assert_eq!(seen.as_slice(), &[("GET".into(), false, false, false, 0), ("GET".into(), false, false, false, 0)]);
+});
+
 http_test!(on_redirect_previous_tracks_history_and_detects_loops, {
   let server = spawn_http_sync(|req| match req.path.as_str() {
     "/a" => (302, vec![("Location".into(), "/b".into())], Vec::new()),
@@ -3453,6 +3542,17 @@ http_test!(concurrent_stalled_connect_deadlines_do_not_serialize_or_steal_across
   })
   .await;
   let stalled_tls_b = spawn_accept_stall_server().await;
+  let cleanup_accepted = Arc::new(Notify::new());
+  let cleanup_acc_s = Arc::clone(&cleanup_accepted);
+  let stalled_tls_c = spawn_raw_server(move |tcp| {
+    let acc = Arc::clone(&cleanup_acc_s);
+    async move {
+      acc.notify_one();
+      let _hold = tcp;
+      std::future::pending::<()>().await;
+    }
+  })
+  .await;
   let fast_srv = spawn_keep_alive_server("fast-ok").await;
 
   let (ctx, http) = single_worker_http(HttpConfig::default());
@@ -3464,7 +3564,7 @@ http_test!(concurrent_stalled_connect_deadlines_do_not_serialize_or_steal_across
   let short_b_url = format!("{stall_b_base}/short");
   let queued_first_url = format!("{stall_b_base}/queued-first");
   let queued_second_url = format!("{stall_b_base}/queued-second");
-  let cleanup_url = format!("{stall_b_base}/cleanup");
+  let cleanup_url = format!("https://127.0.0.1:{}/cleanup", stalled_tls_c.port());
   let long_ctrl = AbortController::new();
   let long_fut = http.request(&long_url, req().connect_timeout(5_000).headers_timeout(10_000).signal(long_ctrl.signal()));
   tokio::pin!(long_fut);
@@ -3501,8 +3601,14 @@ http_test!(concurrent_stalled_connect_deadlines_do_not_serialize_or_steal_across
 
   let cancel_ctrl = AbortController::new();
   let cancelled_fut = http.request(&cleanup_url, req().connect_timeout(5_000).headers_timeout(10_000).signal(cancel_ctrl.signal()));
+  tokio::pin!(cancelled_fut);
+  tokio::select! {
+    res = &mut cancelled_fut => panic!("cancelled stalled TLS connect completed unexpectedly: {res:?}"),
+    () = cleanup_accepted.notified() => {}
+  }
+  assert_eq!(stalled_tls_c.accepted_conns(), 1, "cancelled request must register deadline and reach accept barrier before abort");
   cancel_ctrl.abort_with_reason("cancel-cleanup-probe");
-  assert_err_code(&cancelled_fut.await.unwrap_err(), HttpErrorCode::Aborted);
+  assert_err_code(&timed(cancelled_fut, "aborted cleanup connect must exit promptly").await.unwrap_err(), HttpErrorCode::Aborted);
 
   let after_start = Instant::now();
   let after_err = timed(http.request(&cleanup_url, req().connect_timeout(50).headers_timeout(5_000)), "post-cancel connect_timeout must fire").await.unwrap_err();
@@ -3571,7 +3677,13 @@ http_test!(refreshed_hot_authority_at_cap_does_not_block_eviction_of_expired_ent
     batch.push(http.get(url).block_private_ips(true).allow_loopback(true).pinned_addrs(vec![closed_addr]).send());
     if batch.len() == 64 || i == 4094 {
       let results = futures_util::future::join_all(std::mem::take(&mut batch)).await;
-      assert!(results.iter().all(Result::is_err), "refused fill probes should fail quickly");
+      for res in results {
+        let err = res.expect_err("refused fill probe should fail");
+        assert_err_code(&err, HttpErrorCode::NetworkError);
+        let msg = err.message();
+        assert!(!msg.contains(cordis_http::SSRF_BLOCKED_PREFIX), "refused fill probe must reach TCP dial (not SSRF block): {err}");
+        assert!(msg.contains("refused") || msg.contains("connect") || msg.contains("Connect") || msg.contains("reset"), "unexpected fill probe network error: {err}");
+      }
     }
   }
 
@@ -3659,4 +3771,100 @@ fn connect_deadlines_insertion_cancellation_compaction_and_ordering() {
   assert_eq!((deadlines.borrow().live_len(), deadlines.borrow().queued_len()), (1, 1));
   drop(g_only);
   assert_eq!((deadlines.borrow().live_len(), deadlines.borrow().queued_len()), (0, 0));
+
+  // 5. Tightest live deadline is always popped first on the same (uri, addr), preventing a cold request
+  //    from stealing a looser deadline left by a concurrent warm keep-alive request.
+  let d_warm = (now + Duration::from_millis(5_000), 5_000);
+  let d_cold = (now + Duration::from_millis(50), 50);
+  let g_warm = ConnectDeadlines::register(&deadlines, uri, Some(addr_a), d_warm);
+  let g_cold = ConnectDeadlines::register(&deadlines, uri, Some(addr_a), d_cold);
+  assert_eq!(deadlines.borrow_mut().pop(uri, Some(addr_a)), Some(d_cold));
+  assert_eq!(deadlines.borrow().live_len(), 1);
+  drop(g_cold);
+  drop(g_warm);
+  assert_eq!((deadlines.borrow().live_len(), deadlines.borrow().queued_len()), (0, 0));
 }
+
+#[cfg(feature = "tls")]
+http_test!(same_uri_warm_keep_alive_does_not_let_concurrent_cold_request_steal_deadline, {
+  use crate::common::tls_pki::{build_default_tls_server_config, test_tls_config};
+  use std::time::Instant;
+
+  let warm_in_flight = Arc::new(Notify::new());
+  let warm_in_flight_s = Arc::clone(&warm_in_flight);
+  let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+  let release_rx = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+  let conn_seq = Arc::new(AtomicUsize::new(0));
+  let tls_cfg = build_default_tls_server_config();
+
+  let srv = spawn_raw_server(move |tcp| {
+    let idx = conn_seq.fetch_add(1, Ordering::SeqCst);
+    let (cfg, in_flight, rel_rx) = (Arc::clone(&tls_cfg), Arc::clone(&warm_in_flight_s), Arc::clone(&release_rx));
+    async move {
+      if idx == 0 {
+        let _ = tokio::task::spawn_blocking(move || {
+          let Ok(std_tcp) = tcp.into_std() else { return };
+          let _ = (std_tcp.set_nonblocking(false), std_tcp.set_read_timeout(Some(Duration::from_secs(10))), std_tcp.set_write_timeout(Some(Duration::from_secs(10))));
+          let Ok(mut conn) = rustls::ServerConnection::new(cfg) else { return };
+          let mut tcp_ref = &std_tcp;
+          let mut stream = rustls::Stream::new(&mut conn, &mut tcp_ref);
+          let (mut buf, mut tmp) = (Vec::new(), [0u8; 4096]);
+          for req_idx in 0..2 {
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+              match stream.read(&mut tmp) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+              }
+            }
+            let head_end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            buf.drain(..head_end);
+            if req_idx == 1 {
+              in_flight.notify_one();
+              if let Some(rx) = rel_rx.lock().unwrap().take() {
+                let _ = rx.blocking_recv();
+              }
+            }
+            let body: &[u8] = if req_idx == 0 { b"prime" } else { b"warm-ok" };
+            if stream.write_all(&http_ok_response(body, true)).is_err() || stream.flush().is_err() {
+              return;
+            }
+          }
+        })
+        .await;
+      } else {
+        // Stall TLS handshake on the second (cold) connection so its connect_timeout must fire.
+        let _hold = tcp;
+        std::future::pending::<()>().await;
+      }
+    }
+  })
+  .await;
+
+  let (ctx, http) = http_with_ntex(HttpConfig::default(), NtexTransportConfig::new().workers(1).tls(test_tls_config()));
+  let same_url = format!("https://localhost:{}/shared", srv.port());
+
+  // 1. Prime a warm keep-alive TLS connection to `same_url`.
+  assert_eq!(http.get(&same_url).connect_timeout(5_000).headers_timeout(5_000).send().await.unwrap().text().await.unwrap(), "prime");
+  assert_eq!(srv.accepted_conns(), 1);
+
+  // 2. Start a long-timeout request on `same_url` that reuses the warm socket and never calls TimeoutConnector::call.
+  let warm_fut = http.get(&same_url).connect_timeout(5_000).headers_timeout(10_000).send();
+  tokio::pin!(warm_fut);
+  tokio::select! {
+    res = &mut warm_fut => panic!("warm keep-alive request completed before release: {res:?}"),
+    () = warm_in_flight.notified() => {}
+  }
+
+  // 3. Issue a concurrent short-timeout cold request to the exact same URI; it must enforce its 60ms connect_timeout
+  //    rather than stealing the warm request's 5000ms deadline.
+  let cold_start = Instant::now();
+  let cold_err = timed(http.get(&same_url).connect_timeout(60).headers_timeout(5_000).send(), "cold request short connect_timeout must fire").await.unwrap_err();
+  assert_timeout(&cold_err, 60);
+  assert!(cold_start.elapsed() < Duration::from_secs(2), "cold connect_timeout stole warm deadline: {:?}", cold_start.elapsed());
+
+  // 4. Release the warm request and verify it completes cleanly on the warm socket.
+  let _ = release_tx.send(());
+  assert_eq!(timed(warm_fut, "warm request must finish after release").await.unwrap().text().await.unwrap(), "warm-ok");
+  assert_eq!(srv.accepted_conns(), 2);
+  ctx.fiber().dispose().await.unwrap();
+});

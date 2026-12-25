@@ -2012,3 +2012,153 @@ async fn by_fiber_swap_remove_reindexing_under_out_of_order_cancellation() {
   assert_eq!(timer.active_count(), 0);
   root.fiber().dispose().await.unwrap();
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn restarted_fiber_preserves_new_generation_timers_and_isolates_jobs_in() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  type GenRecord = (Context, TimerHandle, TimerHandle);
+  let gens = Arc::new(Mutex::new(Vec::<GenRecord>::new()));
+  let (tx, mut rx) = mpsc::unbounded_channel::<u64>();
+  let (gens_cl, tx_cl) = (Arc::clone(&gens), tx.clone());
+
+  let child = root
+    .inject(cordis_core::Inject::default(), move |ctx| {
+      let gen_id = ctx.generation();
+      let tx_after = tx_cl.clone();
+      let tx_every = tx_cl.clone();
+      let h_after = TimerService.after_in(&ctx, Duration::from_millis(40), async move {
+        let _ = tx_after.send(gen_id * 10 + 1);
+      });
+      let h_every = TimerService.every_in(&ctx, Duration::from_millis(60), move || {
+        let tx = tx_every.clone();
+        async move {
+          let _ = tx.send(gen_id * 10 + 2);
+        }
+      });
+      gens_cl.lock().unwrap().push((ctx, h_after, h_every));
+      Ok(EffectOutput::None)
+    })
+    .unwrap();
+
+  child.await_active().await.unwrap();
+  let (ctx1, h1_after, h1_every) = gens.lock().unwrap()[0].clone();
+  assert!(h1_after.is_active() && h1_every.is_active());
+  assert_eq!(timer.jobs_in(&ctx1).into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![h1_after.id(), h1_every.id()]);
+
+  // Restart the fiber to generation 2 before generation 1's timers fire.
+  child.restart().unwrap();
+  child.await_active().await.unwrap();
+  let (ctx2, h2_after, h2_every) = gens.lock().unwrap()[1].clone();
+  assert_ne!(ctx1.generation(), ctx2.generation());
+
+  // Old generation's timers are cancelled and absent from jobs_in(&ctx1).
+  assert!(h1_after.is_cancelled() && !h1_after.is_active());
+  assert!(h1_every.is_cancelled() && !h1_every.is_active());
+  assert!(timer.jobs_in(&ctx1).is_empty(), "stale generation context must not observe restarted fiber's live timers");
+
+  // New generation's timers are active, visible in jobs_in(&ctx2), and fire on schedule.
+  assert!(h2_after.is_active() && !h2_after.is_cancelled());
+  assert!(h2_every.is_active() && !h2_every.is_cancelled());
+  assert_eq!(timer.jobs_in(&ctx2).into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![h2_after.id(), h2_every.id()]);
+  assert_eq!(timer.active_count(), 2);
+
+  tokio::time::advance(Duration::from_millis(40)).await;
+  assert_eq!(recv_tick(&mut rx, "gen2 after_in tick").await, ctx2.generation() * 10 + 1);
+  tokio::time::advance(Duration::from_millis(20)).await;
+  assert_eq!(recv_tick(&mut rx, "gen2 every_in tick").await, ctx2.generation() * 10 + 2);
+  assert!(rx.try_recv().is_err(), "cancelled gen1 timers must never fire");
+
+  // Disposing the restarted fiber cancels gen2's remaining live timer via gen2's own AbortSubscription.
+  child.dispose().await.unwrap();
+  assert!(h2_every.is_cancelled() && !h2_every.is_active());
+  assert!(timer.jobs_in(&ctx2).is_empty());
+  assert_eq!(timer.active_count(), 0);
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restarted_fiber_overlapping_old_generation_abort_preserves_live_timers() {
+  let rt_handle = tokio::runtime::Handle::current();
+  let root = Context::new();
+  let timer = TimerService;
+
+  type GenSlot = (Context, TimerHandle, TimerHandle, Arc<AtomicUsize>);
+  let current_gen = Arc::new(Mutex::new(None::<GenSlot>));
+  let gen_slot = Arc::clone(&current_gen);
+
+  let child = root
+    .inject(cordis_core::Inject::default(), move |ctx| {
+      let ticks = Arc::new(AtomicUsize::new(0));
+      let t = Arc::clone(&ticks);
+      let h_after = TimerService.after_in(&ctx, Duration::from_secs(3600), async {});
+      let h_every = TimerService.every_in(&ctx, Duration::from_secs(3600), move || {
+        let t = Arc::clone(&t);
+        async move {
+          t.fetch_add(1, Ordering::AcqRel);
+        }
+      });
+      *gen_slot.lock().unwrap() = Some((ctx, h_after, h_every, ticks));
+      Ok(EffectOutput::None)
+    })
+    .unwrap();
+  child.await_active().await.unwrap();
+
+  // Repeatedly race old-generation timer registrations (and their late abort/cleanup callbacks)
+  // against fiber.restart() + new-generation timer registration.
+  for round in 0..64usize {
+    let (old_ctx, old_after, old_every, _) = current_gen.lock().unwrap().clone().expect("active generation slot");
+    let old_gen = old_ctx.generation();
+
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    let g_race = Arc::clone(&gate);
+    let race_handle = rt_handle.clone();
+    let stale_ctx = old_ctx.clone();
+    let racer = std::thread::spawn(move || {
+      let _enter = race_handle.enter();
+      g_race.wait();
+      let mut raced = Vec::with_capacity(8);
+      for i in 0..8usize {
+        let h = if i % 2 == 0 { TimerService.after_in(&stale_ctx, Duration::from_secs(3600), async {}) } else { TimerService.every_in(&stale_ctx, Duration::from_secs(3600), || async {}) };
+        raced.push(h);
+      }
+      raced
+    });
+
+    gate.wait();
+    child.restart().unwrap();
+    child.await_active().await.unwrap();
+    let raced_handles = racer.join().expect("racer thread must not panic");
+
+    let (new_ctx, new_after, new_every, new_ticks) = current_gen.lock().unwrap().clone().expect("restarted generation slot");
+    assert!(new_ctx.generation() > old_gen, "restart must advance fiber generation (round {round})");
+
+    // Old-generation timers (both pre-existing and raced) must be cancelled and evicted.
+    assert!(old_after.is_cancelled() && !old_after.is_active(), "old after timer must be cancelled (round {round})");
+    assert!(old_every.is_cancelled() && !old_every.is_active(), "old every timer must be cancelled (round {round})");
+    for h in &raced_handles {
+      assert!(h.is_cancelled() && !h.is_active(), "raced stale-generation timer must be cancelled (round {round})");
+      assert!(timer.job(h.id()).is_none(), "raced stale-generation timer must be evicted (round {round})");
+    }
+    assert!(timer.jobs_in(&old_ctx).is_empty(), "old generation must have no remaining jobs (round {round})");
+
+    // New-generation timers must remain intact, introspectable, and triggerable.
+    assert!(new_after.is_active() && !new_after.is_cancelled(), "new after timer must stay active (round {round})");
+    assert!(new_every.is_active() && !new_every.is_cancelled(), "new every timer must stay active (round {round})");
+    assert_eq!(timer.jobs_in(&new_ctx).into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![new_after.id(), new_every.id()], "new generation jobs_in mismatch (round {round})");
+    assert_eq!(timer.active_count(), 2, "only the 2 new-generation timers must remain active (round {round})");
+
+    assert!(new_every.trigger(), "new generation repeating timer must remain triggerable (round {round})");
+    yield_until(|| new_ticks.load(Ordering::Acquire) >= 1 && !new_every.is_running(), "restarted generation triggered callback completion").await;
+  }
+
+  let (final_ctx, final_after, final_every, _) = current_gen.lock().unwrap().clone().expect("final generation slot");
+  child.dispose().await.unwrap();
+  assert!(final_after.is_cancelled() && final_every.is_cancelled());
+  assert!(timer.jobs_in(&final_ctx).is_empty());
+  assert_eq!(timer.active_count(), 0);
+  root.fiber().dispose().await.unwrap();
+}
