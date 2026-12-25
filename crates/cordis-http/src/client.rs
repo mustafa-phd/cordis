@@ -481,7 +481,7 @@ impl Http {
   }
   async fn run_fetch_hops<'a>(&self, mut cur_url: Cow<'a, Url>, mut init: HopState<'a>, hop_ctx: &HopCtx) -> Result<HttpResponse, HttpError> {
     let p = hop_ctx.policy;
-    let (hop_sig, custom_proxy) = match &mut init {
+    let (hop_sig, mut custom_proxy) = match &mut init {
       HopState::Owned(i) => (i.signal.take(), i.proxy.take()),
       HopState::Borrowed { base, .. } => (base.signal.clone(), base.proxy.clone()),
     };
@@ -522,7 +522,10 @@ impl Http {
         let mut owned_init = init.into_owned();
         let step = resolve_redirect_hop(cur_url.as_ref(), &mut owned_init, (redirect_mode, max_redirects, hops), body_backup, resp, hop_ctx, &mut previous).await?;
         match step {
-          RedirectStep::Follow(next_url) => {
+          RedirectStep::Follow(next_url, origin_changed) => {
+            if origin_changed {
+              custom_proxy = None;
+            }
             init = HopState::from_owned(owned_init);
             (cur_url, hops) = (Cow::Owned(next_url), hops + 1);
             continue;
@@ -533,7 +536,7 @@ impl Http {
       return finalize_response(resp, init.take_method(), sanitize_url_cow(cur_url), max_body, p);
     }
   }
-  http_verbs!(get => "GET", delete => "DELETE", post => "POST", put => "PUT", patch => "PATCH", head => "HEAD");
+  http_verbs!(get => "GET", delete => "DELETE", post => "POST", put => "PUT", patch => "PATCH", head => "HEAD", options => "OPTIONS");
 }
 
 enum HopState<'a> {
@@ -581,7 +584,7 @@ fn sanitize_url_cow(url: Cow<'_, Url>) -> String {
 }
 
 enum RedirectStep {
-  Follow(Url),
+  Follow(Url, bool),
   Return(HttpResponse),
 }
 
@@ -635,12 +638,17 @@ async fn resolve_redirect_hop(
     resp.cancel();
     rerr(format!("invalid Location '{}': {e}", sanitize_url(raw_loc)))
   })?;
+  if let Err(e) = check_redirect_scheme(&init.method, cur_url, &next_url) {
+    resp.cancel();
+    return Err(e);
+  }
   let same_host = match (cur_url.host_str(), next_url.host_str()) {
     (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
     (None, None) => true,
     _ => false,
   };
-  if !same_host || cur_url.port_or_known_default() != next_url.port_or_known_default() || !cur_url.scheme().eq_ignore_ascii_case(next_url.scheme()) {
+  let origin_changed = !same_host || cur_url.port_or_known_default() != next_url.port_or_known_default() || !cur_url.scheme().eq_ignore_ascii_case(next_url.scheme());
+  if origin_changed {
     init.pinned_addrs = None;
     for h in ["authorization", "proxy-authorization", "cookie", "host"] {
       init.headers.remove_discard(h);
@@ -658,10 +666,6 @@ async fn resolve_redirect_hop(
       }
     }
   }
-  if let Err(e) = check_redirect_scheme(&init.method, cur_url.as_str(), &next_url) {
-    resp.cancel();
-    return Err(e);
-  }
   let downgrade = (resp.status == 303 && init.method != "HEAD") || (matches!(resp.status, 301 | 302) && init.method == "POST");
   let strip_body = downgrade || resp.status == 303;
   resp.cancel();
@@ -676,7 +680,7 @@ async fn resolve_redirect_hop(
   } else {
     init.body = body_backup.ok_or_else(|| rerr("cannot replay streaming body across redirect".into()))?;
   }
-  Ok(RedirectStep::Follow(next_url))
+  Ok(RedirectStep::Follow(next_url, origin_changed))
 }
 
 fn check_abort(sig: Option<&AbortSignal>) -> Result<(), HttpError> {

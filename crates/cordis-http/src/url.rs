@@ -248,7 +248,15 @@ crate::fwd_methods! {
   }
   pub fn to_postcard_bytes<T: Serialize + ?Sized>(v: &T) -> Result<Vec<u8>, HttpError> { cordis_integrity::codec::encode_postcard(v).map_err(|e| HttpError::decode_error(format!("postcard serialize: {e}"))) }
   pub fn from_postcard_bytes<T: DeserializeOwned>(b: &[u8]) -> Result<T, HttpError> { cordis_integrity::codec::decode_postcard(b).map_err(|e| HttpError::decode_error(format!("postcard deserialize: {e}"))) }
-  pub(crate) fn check_redirect_scheme(method: &str, from_url: &str, next_url: &Url) -> Result<(), HttpError> { if matches!(next_url.scheme(), "http" | "https") { Ok(()) } else { Err(HttpError::redirect_error(method, from_url, format!("disallowed redirect scheme: {}", next_url.scheme()))) } }
+  pub(crate) fn check_redirect_scheme(method: &str, from_url: &Url, next_url: &Url) -> Result<(), HttpError> {
+    if !matches!(next_url.scheme(), "http" | "https") {
+      return Err(HttpError::redirect_error(method, from_url.as_str(), format!("disallowed redirect scheme: {}", next_url.scheme())));
+    }
+    if from_url.scheme().eq_ignore_ascii_case("https") && next_url.scheme().eq_ignore_ascii_case("http") {
+      return Err(HttpError::redirect_error(method, from_url.as_str(), "HTTPS to HTTP downgrade redirect blocked"));
+    }
+    Ok(())
+  }
 }
 
 #[inline]

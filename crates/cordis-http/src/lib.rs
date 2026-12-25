@@ -35,7 +35,7 @@ pub use cordis_core::{AbortController, AbortSignal, AbortSubscription};
 pub use security as ssrf;
 pub use security::*;
 
-pub use body::{BoxByteStream, CompressionEncoding, HttpRequestMeta, HttpResponse, RequestBody, ResponseBody};
+pub use body::{BoxByteStream, CompressionEncoding, HttpRequestMeta, HttpResponse, HttpVersion, RequestBody, ResponseBody};
 #[cfg(not(target_arch = "wasm32"))]
 pub use body::{BoxNativeByteStream, NativeBytesWriter, bytes_to_native, native_to_bytes};
 pub use client::{Http, HttpFetchEvent, HttpFetchPayload, RequestBuilder};
@@ -61,32 +61,39 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
     let s = SchemaType::string;
     let u0 = || SchemaType::integer_range(Some(0), None);
     let any = || SchemaType::object().lenient().build();
+    let header_op = SchemaType::union([SchemaType::object().required_field("Set", s()).build(), SchemaType::object().required_field("Append", s()).build(), SchemaType::one_of(["Omit"])]);
+    let headers = SchemaType::object().required_field("ops", SchemaType::array(SchemaType::tuple([s(), header_op]).closed().build()).build()).build();
+    let proxy = SchemaType::object()
+      .field("http_proxy", s().optional(), false)
+      .field("https_proxy", s().optional(), false)
+      .field("all_proxy", s().optional(), false)
+      .field("no_proxy", s().optional(), false)
+      .build();
     let mut b = SchemaType::object()
-      .lenient()
-      .field("base_url", s(), false)
+      .field("base_url", s().optional(), false)
       .with_description("Default base URL for outbound requests")
-      .field("headers", SchemaType::Map { values: Box::new(s()) }, false)
+      .field("headers", headers, false)
       .with_description("Default request headers")
-      .field("timeout", u0(), false)
+      .field("timeout", u0().optional(), false)
       .with_description("Total request timeout in milliseconds")
-      .field("connect_timeout", u0(), false)
+      .field("connect_timeout", u0().optional(), false)
       .with_description("TCP connect timeout in milliseconds")
-      .field("retry", any(), false)
+      .field("retry", any().optional(), false)
       .with_description("Retry policy configuration")
-      .field("tls", any(), false)
+      .field("tls", any().optional(), false)
       .with_description("Outbound TLS configuration")
-      .field("block_private_ips", SchemaType::Boolean, false)
+      .field("proxy", proxy.optional(), false)
+      .with_description("Outbound proxy configuration")
+      .field("block_private_ips", SchemaType::Boolean.optional(), false)
       .with_description("SSRF protection blocking private IP ranges")
-      .field("allow_loopback", SchemaType::Boolean, false)
+      .field("allow_loopback", SchemaType::Boolean.optional(), false)
       .with_description("Permit requests to loopback addresses")
-      .field("redirect", SchemaType::one_of(["follow", "error", "manual"]), false)
-      .field("auto_decompress", SchemaType::Boolean, false)
-      .field("keep_alive", SchemaType::Boolean, false)
-      .field("max_decompression_ratio", SchemaType::integer_range(Some(1), None), false)
-      .field("proxy_agent", s(), false)
-      .field("no_proxy", SchemaType::array(s()).build(), false);
-    for k in ["headers_timeout", "body_timeout", "max_redirects", "max_body_bytes", "max_sse_event_bytes"] {
-      b = b.field(k, u0(), false);
+      .field("redirect", SchemaType::one_of(["follow", "error", "manual"]).optional(), false)
+      .field("auto_decompress", SchemaType::Boolean.optional(), false)
+      .field("keep_alive", SchemaType::Boolean.optional(), false)
+      .field("max_decompression_ratio", u0().optional(), false);
+    for k in ["headers_timeout", "body_timeout", "max_redirects", "max_body_bytes"] {
+      b = b.field(k, u0().optional(), false);
     }
     b.build()
   });

@@ -855,7 +855,7 @@ http_test!(end_to_end_http_fetch_rejects_two_phase_dns_rebinding_to_local_listen
 type CapturedRequests = Arc<Mutex<Vec<(String, HashMap<String, String>)>>>;
 
 #[cfg(feature = "tls")]
-http_test!(https_to_http_same_host_downgrade_strips_authorization_and_cookie, {
+http_test!(https_to_http_same_host_downgrade_is_rejected_and_never_hits_plaintext, {
   let plain_captured: CapturedRequests = Arc::new(Mutex::new(Vec::new()));
   let plain_cap_srv = Arc::clone(&plain_captured);
   let plain_srv = spawn_http_sync(move |req| {
@@ -891,7 +891,7 @@ http_test!(https_to_http_same_host_downgrade_strips_authorization_and_cookie, {
   .await;
   let tls = HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(TEST_CA_CERT_PEM.as_bytes());
   let (ctx, http) = http_with_ntex(HttpConfig::default(), NtexTransportConfig::new().tls(tls));
-  let resp = http
+  let err = http
     .get(format!("https://127.0.0.1:{}/downgrade", tls_srv.port()))
     .redirect(RedirectMode::Follow)
     .header("authorization", "Bearer super-secret-token")
@@ -899,17 +899,20 @@ http_test!(https_to_http_same_host_downgrade_strips_authorization_and_cookie, {
     .header("x-trace-id", "trace-123")
     .send()
     .await
-    .expect("HTTPS->HTTP redirect must complete");
-  assert_eq!((resp.status, resp.text().await.unwrap().as_str()), (200, "downgraded-ok"));
+    .expect_err("HTTPS->HTTP redirect must fail closed");
+  assert_err_code(&err, HttpErrorCode::RedirectError);
+  assert!(err.message().contains("HTTPS to HTTP"), "unexpected error message: {}", err.message());
+  assert!(plain_captured.lock().unwrap().is_empty(), "plaintext server must receive zero requests on HTTPS->HTTP downgrade");
+
+  let manual = http.get(format!("https://127.0.0.1:{}/downgrade", tls_srv.port())).redirect(RedirectMode::Manual).send().await.expect("RedirectMode::Manual must return raw 302");
+  assert_eq!(manual.status, 302);
+  assert_eq!(manual.headers.get("location"), Some(format!("http://127.0.0.1:{plain_port}/target").as_str()));
+  assert!(plain_captured.lock().unwrap().is_empty(), "RedirectMode::Manual must not hit plaintext server");
   {
-    let (tls_reqs, plain_reqs) = (tls_captured.lock().unwrap(), plain_captured.lock().unwrap());
-    assert_eq!((tls_reqs.len(), tls_reqs[0].0.as_str()), (1, "/downgrade"));
+    let tls_reqs = tls_captured.lock().unwrap();
+    assert_eq!((tls_reqs.len(), tls_reqs[0].0.as_str()), (2, "/downgrade"));
     for (k, expected) in [("authorization", Some("Bearer super-secret-token")), ("cookie", Some("sid=explicit-secret-cookie")), ("x-trace-id", Some("trace-123"))] {
       assert_eq!(tls_reqs[0].1.get(k).map(String::as_str), expected);
-    }
-    assert_eq!((plain_reqs.len(), plain_reqs[0].0.as_str()), (1, "/target"));
-    for (k, expected) in [("authorization", None), ("cookie", None), ("x-trace-id", Some("trace-123"))] {
-      assert_eq!(plain_reqs[0].1.get(k).map(String::as_str), expected);
     }
   }
   ctx.fiber().dispose().await.unwrap();
@@ -2924,4 +2927,138 @@ http_test!(ssrf_dns_cache_uses_seeded_hashing_and_deduplicates_in_flight_lookups
   let r4 = cache.clone().resolve_and_validate("dedup.seeded.example", 443, false).await.unwrap();
   assert_eq!(r4, vec![SocketAddr::from(([93, 184, 216, 34], 443))]);
   assert_eq!(lookups.load(Ordering::SeqCst), 1, "cached lookup must not re-invoke resolver");
+});
+
+#[cfg(feature = "tls")]
+http_test!(https_to_http_307_308_never_replays_body_and_hook_never_runs, {
+  let plain_hits = Arc::new(AtomicUsize::new(0));
+  let plain_hits_srv = Arc::clone(&plain_hits);
+  let plain_srv = spawn_http_sync(move |_req| {
+    plain_hits_srv.fetch_add(1, Ordering::SeqCst);
+    status_resp(200, b"should-never-run".to_vec())
+  })
+  .await;
+  let plain_port = plain_srv.port();
+  let tls_srv = spawn_tls_raw_server(build_default_tls_server_config(), move |stream| {
+    let (mut buf, mut tmp) = (Vec::new(), [0u8; 4096]);
+    let header_end = loop {
+      match stream.read(&mut tmp) {
+        Ok(0) | Err(_) => return,
+        Ok(n) => {
+          buf.extend_from_slice(&tmp[..n]);
+          if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+          }
+        }
+      }
+    };
+    let (req_line, _) = parse_header_map(&String::from_utf8_lossy(&buf[..header_end]));
+    let status = if request_path(&req_line) == "/r308" { 308 } else { 307 };
+    let location = format!("http://127.0.0.1:{plain_port}/leak");
+    let resp = http_redirect_response(status, &location, &[]);
+    let _ = (stream.write_all(&resp), stream.flush());
+  })
+  .await;
+  let tls = HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(TEST_CA_CERT_PEM.as_bytes());
+  let (ctx, http) = http_with_ntex(HttpConfig::default(), NtexTransportConfig::new().tls(tls));
+  for path in ["/r307", "/r308"] {
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let hook_calls_cb = Arc::clone(&hook_calls);
+    let err = http
+      .post(format!("https://127.0.0.1:{}{path}", tls_srv.port()))
+      .body("top-secret-post-body")
+      .redirect(RedirectMode::Follow)
+      .on_redirect(Arc::new(move |_| {
+        hook_calls_cb.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(cordis_http::RedirectAction::follow()) })
+      }))
+      .send()
+      .await
+      .expect_err("HTTPS->HTTP 307/308 must fail closed");
+    assert_err_code(&err, HttpErrorCode::RedirectError);
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 0, "on_redirect hook must not run on HTTPS->HTTP downgrade");
+  }
+  assert_eq!(plain_hits.load(Ordering::SeqCst), 0, "plaintext server must receive zero requests on 307/308 downgrade");
+  ctx.fiber().dispose().await.unwrap();
+});
+
+http_test!(cross_origin_redirect_clears_custom_proxy_and_reevaluates_no_proxy, {
+  use cordis_http::{HttpResponse, ResolvedProxy};
+
+  type SeenProxies = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+  struct ProxySpyTransport {
+    seen: SeenProxies,
+  }
+  impl HttpTransport for ProxySpyTransport {
+    fn fetch(&self, url: Url, init: FetchInit) -> cordis_http::FetchFuture {
+      let seen = Arc::clone(&self.seen);
+      Box::pin(async move {
+        let proxy_url = init.proxy.as_ref().map(|p| p.sanitized_url.clone());
+        seen.lock().unwrap().push((url.as_str().to_owned(), proxy_url));
+        match (url.host_str(), url.path()) {
+          (Some("origin-a.test"), "/same-origin") => {
+            let mut resp = HttpResponse::empty(302, "Found");
+            resp.headers.set("location", "/same-target");
+            Ok(resp)
+          }
+          (Some("origin-a.test"), "/to-bypassed") => {
+            let mut resp = HttpResponse::empty(302, "Found");
+            resp.headers.set("location", "http://bypassed.internal/final");
+            Ok(resp)
+          }
+          (Some("origin-a.test"), "/to-proxied") => {
+            let mut resp = HttpResponse::empty(302, "Found");
+            resp.headers.set("location", "http://origin-b.test/final");
+            Ok(resp)
+          }
+          _ => Ok(HttpResponse::new(200, "OK", b"done".as_slice())),
+        }
+      })
+    }
+  }
+
+  let seen = Arc::new(Mutex::new(Vec::new()));
+  let transport = Arc::new(ProxySpyTransport { seen: Arc::clone(&seen) });
+  let cfg = HttpConfig {
+    proxy: Some(ProxyConfig { http_proxy: Some("http://default-proxy.local:8080".into()), no_proxy: Some("bypassed.internal".into()), ..ProxyConfig::default() }),
+    ..HttpConfig::default()
+  };
+  let (ctx, http) = http_with_transport(cfg, transport);
+  let custom = ResolvedProxy::from_url("http://custom-proxy.local:9090").unwrap();
+  let _g_proxy = ctx
+    .on_cascade_async::<cordis_http::HttpFetchEvent, _>(
+      move |p, next| {
+        p.init.lock().unwrap().proxy = Some(custom.clone());
+        next()
+      },
+      Default::default(),
+    )
+    .unwrap();
+
+  // 1. Same-origin redirect keeps custom_proxy.
+  seen.lock().unwrap().clear();
+  let r1 = http.get("http://origin-a.test/same-origin").send().await.unwrap();
+  assert_eq!(r1.text().await.unwrap(), "done");
+  assert_eq!(
+    *seen.lock().unwrap(),
+    vec![("http://origin-a.test/same-origin".into(), Some("http://custom-proxy.local:9090/".into())), ("http://origin-a.test/same-target".into(), Some("http://custom-proxy.local:9090/".into())),]
+  );
+
+  // 2. Cross-origin redirect to no_proxy host clears custom_proxy and bypasses default proxy.
+  seen.lock().unwrap().clear();
+  let r2 = http.get("http://origin-a.test/to-bypassed").send().await.unwrap();
+  assert_eq!(r2.text().await.unwrap(), "done");
+  assert_eq!(*seen.lock().unwrap(), vec![("http://origin-a.test/to-bypassed".into(), Some("http://custom-proxy.local:9090/".into())), ("http://bypassed.internal/final".into(), None),]);
+
+  // 3. Cross-origin redirect to non-bypassed host clears custom_proxy and falls back to configured proxy.
+  seen.lock().unwrap().clear();
+  let r3 = http.get("http://origin-a.test/to-proxied").send().await.unwrap();
+  assert_eq!(r3.text().await.unwrap(), "done");
+  assert_eq!(
+    *seen.lock().unwrap(),
+    vec![("http://origin-a.test/to-proxied".into(), Some("http://custom-proxy.local:9090/".into())), ("http://origin-b.test/final".into(), Some("http://default-proxy.local:8080/".into())),]
+  );
+
+  ctx.fiber().dispose().await.unwrap();
 });
