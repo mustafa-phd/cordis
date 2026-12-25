@@ -198,6 +198,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
         )
         .await
         {
+          let env_changed = reloaded.env.loaded.env != current_env.loaded.env;
           current_env = reloaded.env;
           if let Some((new_specs, new_ws, _)) = reloaded.specs {
             (specs, plugin_ws, reloaded_cfg) = (new_specs, new_ws, true);
@@ -205,6 +206,8 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
             if specs.is_empty() {
               break;
             }
+          } else if env_changed {
+            reloaded_cfg = true;
           }
         }
         let rebuild: Vec<ResolvedPluginBuild> = if reloaded_cfg || overflowed {

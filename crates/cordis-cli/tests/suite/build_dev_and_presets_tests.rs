@@ -822,8 +822,9 @@ mod build_dev_doctor_presets {
     let dir = TempDir::new("dev-watch-dotenv-reload");
     let (cfg_path, env_path, src_dir, stub, build_log) =
       (dir.path().join("cordis.yml"), dir.path().join(".env"), dir.path().join("plug-src"), dir.path().join("stub.wasm"), dir.path().join("build.log"));
+    let src_file = src_dir.join("main.rs");
     std::fs::create_dir_all(&src_dir).unwrap();
-    std::fs::write(src_dir.join("main.rs"), "// v1\n").unwrap();
+    std::fs::write(&src_file, "// v1\n").unwrap();
     std::fs::write(&stub, crate::common::build_static_plugin_wasm(b"ok", b"ev")).unwrap();
     std::fs::write(&env_path, "OUT_WASM=dev_v1.wasm\nBUILD_FLAG=dev-dotenv-v1\nOS_OVERRIDE=dev-dotenv-v1\n").unwrap();
 
@@ -871,16 +872,36 @@ mod build_dev_doctor_presets {
     assert!(dir.path().join("dist/dev_v1.wasm").is_file());
     assert!(std::fs::read_to_string(&build_log).unwrap().contains("OUT=dev_v1.wasm|FLAG=dev-dotenv-v1|OS=from-os"));
 
-    // Edit existing .env keys and trigger a config reload; base_process_env extracted from preloaded cli_env must allow .env edits while preserving OS_OVERRIDE.
+    // 1. Edit existing .env keys and trigger a config reload; base_process_env extracted from preloaded cli_env must allow .env edits while preserving OS_OVERRIDE.
     std::fs::write(&env_path, "OUT_WASM=dev_v2.wasm\nBUILD_FLAG=dev-dotenv-v2\nOS_OVERRIDE=dev-dotenv-v2\n").unwrap();
-    std::fs::write(&cfg_path, format!("{cfg_body}# reload-dev\n")).unwrap();
+    let mut seq = 0u32;
     let reloaded = tokio::time::timeout(Duration::from_secs(6), async {
-      let mut tick = tokio::time::interval(Duration::from_millis(25));
+      let mut tick = tokio::time::interval(Duration::from_millis(120));
       loop {
         tick.tick().await;
         if dir.path().join("dist/dev_v2.wasm").is_file() && std::fs::read_to_string(&build_log).is_ok_and(|c| c.contains("OUT=dev_v2.wasm|FLAG=dev-dotenv-v2|OS=from-os")) {
           return true;
         }
+        seq += 1;
+        std::fs::write(&cfg_path, format!("{cfg_body}# reload-dev-{seq}\n")).unwrap();
+      }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(reloaded, "expected dev watch reload to apply edited .env keys; log:\n{}", std::fs::read_to_string(&build_log).unwrap_or_default());
+
+    // 2. Edit a build-only .env key (no ResolvedPluginBuild change) and trigger a source rebuild.
+    std::fs::write(&env_path, "OUT_WASM=dev_v2.wasm\nBUILD_FLAG=dev-dotenv-v3\nOS_OVERRIDE=dev-dotenv-v3\n").unwrap();
+    let reloaded_v3 = tokio::time::timeout(Duration::from_secs(6), async {
+      let mut tick = tokio::time::interval(Duration::from_millis(120));
+      loop {
+        tick.tick().await;
+        if std::fs::read_to_string(&build_log).is_ok_and(|c| c.contains("OUT=dev_v2.wasm|FLAG=dev-dotenv-v3|OS=from-os")) {
+          return true;
+        }
+        seq += 1;
+        std::fs::write(&cfg_path, format!("{cfg_body}# reload-dev-{seq}\n")).unwrap();
+        std::fs::write(&src_file, format!("// v{seq}\n")).unwrap();
       }
     })
     .await
@@ -888,7 +909,7 @@ mod build_dev_doctor_presets {
 
     let _ = sh_tx.send(());
     assert_eq!(tokio::time::timeout(Duration::from_secs(5), dev_task).await.expect("dev shutdown").unwrap().expect("dev run ok"), 0);
-    assert!(reloaded, "expected dev watch reload to apply edited .env keys; log:\n{}", std::fs::read_to_string(&build_log).unwrap_or_default());
+    assert!(reloaded_v3, "expected dev rebuild to pick up edited .env key without spec changes; log:\n{}", std::fs::read_to_string(&build_log).unwrap_or_default());
   });
 }
 
