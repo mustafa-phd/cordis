@@ -11,7 +11,7 @@ use serde::de::{self, DeserializeOwned, DeserializeSeed, Deserializer, EnumAcces
 pub const DEFAULT_MAX_POSTCARD_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_POSTCARD_DEPTH: usize = 128;
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
-pub(crate) const HEX_PAIR_LUT: [[u8; 2]; 256] = {
+const HEX_PAIR_LUT: [[u8; 2]; 256] = {
   let mut t = [[0u8; 2]; 256];
   let mut i = 0usize;
   while i < 256 {

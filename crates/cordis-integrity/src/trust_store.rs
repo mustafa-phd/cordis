@@ -1,6 +1,6 @@
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::hash_map::{Entry, RandomState};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::hash::{BuildHasher, Hasher};
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 
 use serde::de;
@@ -9,41 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, decode_postcard};
 
-#[derive(Default)]
-struct Blake3IdentityHasher(u64);
-
-impl Hasher for Blake3IdentityHasher {
-  #[inline]
-  fn write(&mut self, bytes: &[u8]) {
-    if bytes.len() >= 8 {
-      self.0 = u64::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]);
-    } else {
-      let mut h = self.0;
-      for &b in bytes {
-        h = h.rotate_left(8) ^ u64::from(b);
-      }
-      self.0 = h;
-    }
-  }
-  #[inline]
-  fn finish(&self) -> u64 {
-    self.0
-  }
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-struct Blake3IdentityBuildHasher;
-
-impl BuildHasher for Blake3IdentityBuildHasher {
-  type Hasher = Blake3IdentityHasher;
-  #[inline]
-  fn build_hasher(&self) -> Self::Hasher {
-    Blake3IdentityHasher(0)
-  }
-}
-
-type Blake3Map<V> = HashMap<Blake3Hash, V, Blake3IdentityBuildHasher>;
-type Blake3Set = HashSet<Blake3Hash, Blake3IdentityBuildHasher>;
+type Blake3Map<V> = HashMap<Blake3Hash, V, RandomState>;
+type Blake3Set = HashSet<Blake3Hash, RandomState>;
 use crate::envelope::SignedEnvelope;
 use crate::error::{DecodeGuard, IntegrityError, check_version, de_bounded_seq, ser_err};
 use crate::hash::{Blake3Hash, Blake3Hasher};
@@ -477,7 +444,7 @@ impl TrustStore {
       None => None,
     };
     let revoked: Blake3Set = wire_revoked.into_iter().collect();
-    let mut keys: Blake3Map<TrustStoreEntry> = HashMap::with_capacity_and_hasher(wire_keys.len(), Blake3IdentityBuildHasher);
+    let mut keys: Blake3Map<TrustStoreEntry> = HashMap::with_capacity(wire_keys.len());
     for (idx, key) in wire_keys.into_iter().enumerate() {
       let (not_before, expires_at) = windows.as_ref().map_or((None, None), |w| w[idx]);
       let key_roles = match roles.as_ref() {
