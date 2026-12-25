@@ -1,5 +1,6 @@
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::io;
@@ -34,7 +35,7 @@ use super::proxy_wire::{HttpProxyConnector, ProxyBase, ProxyConnectConnector, Tl
 use super::{FetchFuture, FetchInit, HttpTransport};
 use crate::body::{HttpResponse, RequestBody, bytes_to_native, native_to_bytes};
 use crate::error::HttpError;
-use crate::fxhash::{FxHashMap, FxHashSet, FxHasher};
+use crate::fxhash::{FxHashMap, FxHasher};
 use crate::headers::HttpHeaders;
 use crate::security::{DEFAULT_DNS_CACHE_TTL_MS, DnsCacheConfig, HttpTlsConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_blocked_ip};
 #[cfg(feature = "tls")]
@@ -55,7 +56,7 @@ crate::fwd_methods! {
 }
 
 type ConnectDeadline = (Instant, u64);
-type ConnectDeadlineQueue = VecDeque<(u64, ConnectDeadline)>;
+type ConnectDeadlineQueue = BinaryHeap<Reverse<(Instant, u64, u64)>>;
 const CONNECT_DEADLINE_COMPACT_MIN: usize = 64;
 
 #[doc(hidden)]
@@ -63,7 +64,7 @@ const CONNECT_DEADLINE_COMPACT_MIN: usize = 64;
 pub struct ConnectDeadlines {
   next_id: u64,
   entries: FxHashMap<String, Vec<(Option<SocketAddr>, ConnectDeadlineQueue)>>,
-  live: FxHashSet<u64>,
+  live: FxHashMap<u64, oneshot::Receiver<()>>,
   queued: usize,
 }
 impl ConnectDeadlines {
@@ -71,30 +72,35 @@ impl ConnectDeadlines {
     let mut table = deadlines.borrow_mut();
     let id = table.next_id;
     table.next_id = id.wrapping_add(1);
+    let item = Reverse((deadline.0, id, deadline.1));
     if let Some(buckets) = table.entries.get_mut(uri) {
       if let Some((_, q)) = buckets.iter_mut().find(|(a, _)| *a == addr) {
-        q.push_back((id, deadline));
+        q.push(item);
       } else {
-        buckets.push((addr, VecDeque::from([(id, deadline)])));
+        buckets.push((addr, BinaryHeap::from([item])));
       }
     } else {
-      table.entries.insert(uri.to_owned(), vec![(addr, VecDeque::from([(id, deadline)]))]);
+      table.entries.insert(uri.to_owned(), vec![(addr, BinaryHeap::from([item]))]);
     }
-    table.live.insert(id);
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    table.live.insert(id, cancel_rx);
     table.queued += 1;
-    ConnectDeadlineGuard { deadlines: Rc::clone(deadlines), id }
+    ConnectDeadlineGuard { deadlines: Rc::clone(deadlines), id, _cancel: cancel_tx }
   }
   pub fn pop(&mut self, uri: &str, addr: Option<SocketAddr>) -> Option<ConnectDeadline> {
+    self.pop_with_cancel(uri, addr).map(|(dl, _)| dl)
+  }
+  fn pop_with_cancel(&mut self, uri: &str, addr: Option<SocketAddr>) -> Option<(ConnectDeadline, oneshot::Receiver<()>)> {
     if self.live.is_empty() {
       return None;
     }
     let buckets = self.entries.get_mut(uri)?;
     let pos = buckets.iter().position(|(a, _)| *a == addr)?;
     let mut found = None;
-    while let Some((id, deadline)) = buckets[pos].1.pop_front() {
+    while let Some(Reverse((dl, id, ms))) = buckets[pos].1.pop() {
       self.queued -= 1;
-      if self.live.remove(&id) {
-        found = Some(deadline);
+      if let Some(cancel_rx) = self.live.remove(&id) {
+        found = Some(((dl, ms), cancel_rx));
         break;
       }
     }
@@ -115,7 +121,7 @@ impl ConnectDeadlines {
   fn compact(&mut self) {
     self.entries.retain(|_, buckets| {
       buckets.retain_mut(|(_, q)| {
-        q.retain(|(id, _)| self.live.contains(id));
+        q.retain(|Reverse((_, id, _))| self.live.contains_key(id));
         !q.is_empty()
       });
       !buckets.is_empty()
@@ -128,11 +134,12 @@ impl ConnectDeadlines {
 pub struct ConnectDeadlineGuard {
   deadlines: Rc<RefCell<ConnectDeadlines>>,
   id: u64,
+  _cancel: oneshot::Sender<()>,
 }
 impl Drop for ConnectDeadlineGuard {
   fn drop(&mut self) {
     let mut table = self.deadlines.borrow_mut();
-    if !table.live.remove(&self.id) {
+    if table.live.remove(&self.id).is_none() {
       return;
     }
     if table.live.is_empty() {
@@ -163,16 +170,20 @@ where
   type Error = NtexError<ConnectError>;
 
   fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> impl Future<Output = Result<Self::Res, Self::Error>> {
-    let deadline = self.deadlines.borrow_mut().pop(req.get_ref().as_str(), req.addrs().next());
+    let entry = self.deadlines.borrow_mut().pop_with_cancel(req.get_ref().as_str(), req.addrs().next());
     async move {
       let fut = ctx.call(&self.inner, req);
-      match deadline {
-        Some((dl, ms)) => {
+      match entry {
+        Some(((dl, ms), cancel_rx)) => {
           let rem = dl.saturating_duration_since(Instant::now());
           if rem.is_zero() {
             return Err(conn_err(io::ErrorKind::TimedOut, format!("connect timeout after {ms}ms")));
           }
-          timeout(rem, fut).await.map_err(|_| conn_err(io::ErrorKind::TimedOut, format!("connect timeout after {ms}ms")))?
+          match select_until(timeout(rem, fut), cancel_rx).await {
+            Some(Ok(res)) => res,
+            Some(Err(_)) => Err(conn_err(io::ErrorKind::TimedOut, format!("connect timeout after {ms}ms"))),
+            None => Err(conn_err(io::ErrorKind::ConnectionAborted, "connect aborted")),
+          }
         }
         None => fut.await,
       }
