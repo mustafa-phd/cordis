@@ -310,7 +310,18 @@ Start from [`examples/wasm-plugin-js`](https://github.com/cordiverse/cordis/tree
   name: ./build/cordis_example_wasm_plugin_js.wasm
   source: .
   profile: polyglot
-  build: ['jco', 'componentize', 'src/plugin.js', '--wit', '../wit', '--world-name', 'plugin', '-o', 'build/cordis_example_wasm_plugin_js.wasm']
+  build:
+    [
+      'jco',
+      'componentize',
+      'src/plugin.js',
+      '--wit',
+      '../wit',
+      '--world-name',
+      'plugin',
+      '-o',
+      'build/cordis_example_wasm_plugin_js.wasm',
+    ]
   watch_extensions: ['js', 'mjs', 'cjs', 'wit']
   config:
     greeting: Hello
@@ -336,7 +347,12 @@ Start from [`examples/wasm-plugin-ts`](https://github.com/cordiverse/cordis/tree
   name: ./build/cordis_example_wasm_plugin_ts.wasm
   source: .
   profile: polyglot
-  build: ['sh', '-c', 'tsc && jco componentize dist/plugin.js --wit ../wit --world-name plugin -o build/cordis_example_wasm_plugin_ts.wasm']
+  build:
+    [
+      'sh',
+      '-c',
+      'tsc && jco componentize dist/plugin.js --wit ../wit --world-name plugin -o build/cordis_example_wasm_plugin_ts.wasm',
+    ]
   watch_extensions: ['ts', 'mts', 'cts', 'wit']
   config:
     greeting: Hello
