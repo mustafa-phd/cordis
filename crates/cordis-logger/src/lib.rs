@@ -9,7 +9,7 @@ mod service;
 mod sink;
 
 pub use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError};
-pub use format::OutputFormat;
+pub use format::{EncodeScratch, FormatOptions, OutputFormat, encode_record, encode_record_into};
 pub use level::{LogLevelFilter, LoggerLevel, LoggerType};
 pub use message::{Bindings, BindingsIter, LogValue, Message};
 pub use rotation::RotationPolicy;
