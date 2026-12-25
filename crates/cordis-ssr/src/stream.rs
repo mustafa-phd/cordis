@@ -20,7 +20,6 @@ use futures_util::{
 use std::{
   borrow::Cow,
   collections::VecDeque,
-  fmt::{self, Write as _},
   future::Future,
   pin::Pin,
   prelude::v1::*,
@@ -265,14 +264,36 @@ impl HeadState {
   }
 }
 
-fn write_island_open_prefix(n: &str, d: Option<&ClientDirective>, url: Option<&str>, o: &mut String) {
+#[inline]
+fn push_u64(o: &mut String, mut n: u64) {
+  let mut buf = [0u8; 20];
+  let mut i = 20usize;
+  loop {
+    i -= 1;
+    buf[i] = b'0' + (n % 10) as u8;
+    n /= 10;
+    if n == 0 {
+      break;
+    }
+  }
+  if let Ok(s) = std::str::from_utf8(&buf[i..]) {
+    o.push_str(s);
+  }
+}
+
+#[inline]
+fn write_island_open_prefix(n: &str, d: Option<&ClientDirective>, mod_url: Option<&str>, o: &mut String) {
   o.push_str("<cordis-island");
   write_attr(o, "data-cordis-island", n);
   if let Some(d) = d {
-    write_attr(o, "data-cordis-client", d.as_str());
+    o.push_str(" data-cordis-client=\"");
+    o.push_str(d.as_str());
+    o.push('"');
     match d {
       ClientDirective::Idle(Some(ms)) if *ms > 0 => {
-        let _ = write!(o, " data-cordis-timeout=\"{ms}\"");
+        o.push_str(" data-cordis-timeout=\"");
+        push_u64(o, u64::from(*ms));
+        o.push('"');
       }
       ClientDirective::Visible(Some(m)) if !m.is_empty() => write_attr(o, "data-cordis-margin", m),
       ClientDirective::Media(q) => write_attr(o, "data-cordis-media", q),
@@ -280,14 +301,14 @@ fn write_island_open_prefix(n: &str, d: Option<&ClientDirective>, url: Option<&s
       _ => {}
     }
   }
-  if let Some(u) = url.and_then(sanitize_island_module_url) {
+  if let Some(u) = mod_url {
     write_attr(o, "data-cordis-url", u);
   }
 }
 
 enum Frame {
   Node(Html),
-  Close(&'static str),
+  Close(&'static str, crate::sanitize::TagFlags),
   EndSlot(u64),
 }
 
@@ -308,31 +329,73 @@ enum DrainStop {
   FatalErr(SsrError),
 }
 
-#[derive(Default)]
 struct WalkBudget {
   base_bytes: usize,
   max_bytes: Option<usize>,
+  limit: usize,
   max_suspense: Option<usize>,
   rawtext_depth: usize,
   err: Option<SsrError>,
 }
 
 impl WalkBudget {
+  #[inline]
   fn new(base_bytes: usize, max_bytes: Option<usize>, max_suspense: Option<usize>) -> Self {
-    Self { base_bytes, max_bytes, max_suspense, rawtext_depth: 0, err: None }
+    let mut b = Self { base_bytes: 0, max_bytes, limit: usize::MAX, max_suspense, rawtext_depth: 0, err: None };
+    b.set_base_bytes(base_bytes);
+    b
   }
-  fn check(&mut self, res: Result<(), SsrError>) -> bool {
-    if let Err(e) = res {
-      self.err = Some(e);
-      return false;
+  #[inline]
+  fn set_base_bytes(&mut self, base: usize) {
+    self.base_bytes = base;
+    if let Some(max) = self.max_bytes {
+      if base > max {
+        self.limit = 0;
+        self.fail_bytes();
+      } else {
+        self.limit = max - base;
+      }
+    }
+  }
+  #[inline]
+  fn add_base_bytes(&mut self, delta: usize) {
+    self.set_base_bytes(self.base_bytes.saturating_add(delta));
+  }
+  #[cold]
+  #[inline(never)]
+  fn fail_bytes(&mut self) -> bool {
+    if self.err.is_none()
+      && let Some(max) = self.max_bytes
+    {
+      self.err = Some(SsrError::Limit(format!("max output bytes ({max}) exceeded")));
+    }
+    false
+  }
+  #[cold]
+  #[inline(never)]
+  fn fail_suspense(&mut self) -> bool {
+    if self.err.is_none()
+      && let Some(max) = self.max_suspense
+    {
+      self.err = Some(SsrError::Limit(format!("max suspense boundaries ({max}) exceeded")));
+    }
+    false
+  }
+  #[inline(always)]
+  fn check_bytes(&mut self, current_out_len: usize) -> bool {
+    if current_out_len <= self.limit {
+      return true;
+    }
+    self.fail_bytes()
+  }
+  #[inline(always)]
+  fn check_suspense(&mut self, next_id: u64) -> bool {
+    if let Some(max) = self.max_suspense
+      && next_id >= max as u64
+    {
+      return self.fail_suspense();
     }
     true
-  }
-  fn check_bytes(&mut self, current_out_len: usize) -> bool {
-    self.check(check_max_bytes(self.base_bytes.saturating_add(current_out_len), self.max_bytes))
-  }
-  fn check_suspense(&mut self, next_id: u64) -> bool {
-    self.check(check_max_suspense(next_id, self.max_suspense))
   }
 }
 
@@ -357,7 +420,7 @@ fn take_prefix_keeping_cap(out: &mut String) -> String {
 
 fn push_seg(segs: &mut Vec<Seg>, out: &mut String, seg: Seg, budget: &mut WalkBudget) {
   if !out.is_empty() {
-    budget.base_bytes = budget.base_bytes.saturating_add(out.len());
+    budget.add_base_bytes(out.len());
     segs.push(Seg::Html(take_prefix_keeping_cap(out)));
   }
   segs.push(seg);
@@ -383,7 +446,8 @@ fn push_pend_item((v, nid): &mut Pend, err_fb: Option<Box<Html>>, content: SuspF
   })
 }
 
-fn island_open_min_bytes(island: &Island) -> usize {
+#[inline]
+fn island_open_min_bytes(island: &Island, mod_url: Option<&str>) -> usize {
   let mut n = 14usize.saturating_add(22).saturating_add(island.name.len());
   if let Some(d) = island.directive.as_ref() {
     n = n.saturating_add(22).saturating_add(d.as_str().len());
@@ -397,13 +461,14 @@ fn island_open_min_bytes(island: &Island) -> usize {
       _ => {}
     }
   }
-  if let Some(u) = island.module_url.as_deref().and_then(sanitize_island_module_url) {
+  if let Some(u) = mod_url {
     n = n.saturating_add(19).saturating_add(u.len());
   }
   let b64_len = island.props.len().div_ceil(3).saturating_mul(4);
   n.saturating_add(22).saturating_add(b64_len)
 }
 
+#[inline]
 fn write_elem_attrs(attrs: &[(Cow<'static, str>, Cow<'static, str>)], out: &mut String, prefix_len: usize, budget: &mut WalkBudget) -> bool {
   for (n, v) in attrs {
     let val = match classify_attr(n) {
@@ -415,7 +480,10 @@ fn write_elem_attrs(attrs: &[(Cow<'static, str>, Cow<'static, str>)], out: &mut 
         if !budget.check_bytes(prefix_len.saturating_add(out.len()).saturating_add(n.len()).saturating_add(4)) {
           return false;
         }
-        out.extend([" ", n, "=\""]);
+        out.reserve(n.len() + v.len() + 4);
+        out.push(' ');
+        out.push_str(n);
+        out.push_str("=\"");
         if visit_sanitized_srcset_attr::<()>(v, |seg| {
           if !budget.check_bytes(prefix_len.saturating_add(out.len()).saturating_add(seg.len()).saturating_add(1)) {
             return Err(());
@@ -434,11 +502,13 @@ fn write_elem_attrs(attrs: &[(Cow<'static, str>, Cow<'static, str>)], out: &mut 
         continue;
       }
     };
-    if !budget.check_bytes(prefix_len.saturating_add(out.len()).saturating_add(n.len()).saturating_add(val.len()).saturating_add(4)) {
+    let before = out.len();
+    let min_end = prefix_len.saturating_add(before).saturating_add(n.len()).saturating_add(val.len()).saturating_add(4);
+    if !budget.check_bytes(min_end) {
       return false;
     }
     write_attr(out, n, val);
-    if !budget.check_bytes(prefix_len.saturating_add(out.len())) {
+    if out.len() > before + n.len() + val.len() + 4 && !budget.check_bytes(prefix_len.saturating_add(out.len())) {
       return false;
     }
   }
@@ -449,32 +519,82 @@ fn segs_bytes(segs: &[Seg]) -> usize {
   segs.iter().map(|s| if let Seg::Html(h) = s { h.len() } else { 0 }).fold(0usize, usize::saturating_add)
 }
 
-#[inline]
-fn emit_tpl(
-  tmpl: &mut Option<&mut TemplateScanState>, out: &mut String, scratch: &mut String, direct: impl FnOnce(&TemplateScanState) -> bool, write_fn: impl FnOnce(&mut String, usize) -> bool,
-) -> bool {
-  if let Some(s) = tmpl.as_deref_mut() {
-    s.flush(out);
-    if direct(s) {
-      write_fn(out, 0)
-    } else {
-      scratch.clear();
-      if !write_fn(scratch, out.len()) {
-        return false;
-      }
-      s.push_raw(scratch, out);
-      true
-    }
-  } else {
+trait TmplSink {
+  const HAS_TMPL: bool;
+  fn is_html_data(&self) -> bool;
+  fn in_foreign(&self) -> bool;
+  fn push_raw(&mut self, r: &str, out: &mut String);
+  fn emit(&mut self, out: &mut String, direct: impl FnOnce(&TemplateScanState) -> bool, write_fn: impl FnOnce(&mut String, usize) -> bool) -> bool;
+}
+
+struct NoTmpl;
+
+impl TmplSink for NoTmpl {
+  const HAS_TMPL: bool = false;
+  #[inline(always)]
+  fn is_html_data(&self) -> bool {
+    false
+  }
+  #[inline(always)]
+  fn in_foreign(&self) -> bool {
+    false
+  }
+  #[inline(always)]
+  fn push_raw(&mut self, r: &str, out: &mut String) {
+    out.push_str(r);
+  }
+  #[inline(always)]
+  fn emit(&mut self, out: &mut String, _direct: impl FnOnce(&TemplateScanState) -> bool, write_fn: impl FnOnce(&mut String, usize) -> bool) -> bool {
     write_fn(out, 0)
   }
 }
 
+struct WithTmpl<'a> {
+  state: &'a mut TemplateScanState,
+  scratch: String,
+}
+
+impl TmplSink for WithTmpl<'_> {
+  const HAS_TMPL: bool = true;
+  #[inline(always)]
+  fn is_html_data(&self) -> bool {
+    self.state.is_html_data()
+  }
+  #[inline(always)]
+  fn in_foreign(&self) -> bool {
+    self.state.in_foreign()
+  }
+  #[inline(always)]
+  fn push_raw(&mut self, r: &str, out: &mut String) {
+    self.state.push_raw(r, out);
+  }
+  #[inline(always)]
+  fn emit(&mut self, out: &mut String, direct: impl FnOnce(&TemplateScanState) -> bool, write_fn: impl FnOnce(&mut String, usize) -> bool) -> bool {
+    self.state.flush(out);
+    if direct(self.state) {
+      write_fn(out, 0)
+    } else {
+      self.scratch.clear();
+      if !write_fn(&mut self.scratch, out.len()) {
+        return false;
+      }
+      self.state.push_raw(&self.scratch, out);
+      true
+    }
+  }
+}
+
 #[inline]
-fn emit_suspense_placeholder(tmpl: &mut Option<&mut TemplateScanState>, out: &mut String, scratch: &mut String, id: u64) {
-  let close = if tmpl.as_deref().is_some_and(TemplateScanState::in_foreign) { "/>" } else { "></template>" };
-  emit_tpl(tmpl, out, scratch, TemplateScanState::is_root_html_data, |o, _| {
-    let _ = write!(o, "<template id=\"cordis-s-{id}\" data-cordis-s=\"{id}\"{close}");
+fn emit_suspense_placeholder<T: TmplSink>(tmpl: &mut T, out: &mut String, id: u64) {
+  let close = if tmpl.in_foreign() { "/>" } else { "></template>" };
+  tmpl.emit(out, TemplateScanState::is_root_html_data, |o, _| {
+    o.reserve(56);
+    o.push_str("<template id=\"cordis-s-");
+    push_u64(o, id);
+    o.push_str("\" data-cordis-s=\"");
+    push_u64(o, id);
+    o.push('"');
+    o.push_str(close);
     true
   });
 }
@@ -484,9 +604,8 @@ trait WalkMode {
   fn on_head(&mut self, v: Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> Option<Vec<Html>>;
   fn on_root_attrs(&mut self, is_body: bool, attrs: Attrs, out: &mut String, budget: &mut WalkBudget);
   fn on_head_tag(&mut self, tag: &'static str, ch: &mut Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool;
-  #[allow(clippy::too_many_arguments)]
-  fn on_async(
-    &mut self, fb_node: Option<Html>, err_fb: Option<Box<Html>>, content: SuspFut, out: &mut String, tmpl: &mut Option<&mut TemplateScanState>, scratch: &mut String, budget: &mut WalkBudget,
+  fn on_async<T: TmplSink>(
+    &mut self, fb_node: Option<Html>, err_fb: Option<Box<Html>>, content: SuspFut, out: &mut String, tmpl: &mut T, budget: &mut WalkBudget,
   ) -> Option<(Option<Html>, Option<u64>)>;
 }
 
@@ -528,21 +647,24 @@ impl WalkMode for OooWalk<'_, '_> {
     let Some(hs) = self.head.as_deref_mut() else { return false };
     hs.hoisted.extend(std::mem::take(ch));
     if hs.pre.is_none() {
-      budget.base_bytes = budget.base_bytes.saturating_add(out.len());
+      budget.add_base_bytes(out.len());
       hs.pre = Some(take_prefix_keeping_cap(out));
     }
-    out.extend(["</", tag, ">"]);
+    out.reserve(tag.len() + 3);
+    out.push_str("</");
+    out.push_str(tag);
+    out.push('>');
     true
   }
   #[inline]
-  fn on_async(
-    &mut self, fb_node: Option<Html>, err_fb: Option<Box<Html>>, content: SuspFut, out: &mut String, tmpl: &mut Option<&mut TemplateScanState>, scratch: &mut String, budget: &mut WalkBudget,
+  fn on_async<T: TmplSink>(
+    &mut self, fb_node: Option<Html>, err_fb: Option<Box<Html>>, content: SuspFut, out: &mut String, tmpl: &mut T, budget: &mut WalkBudget,
   ) -> Option<(Option<Html>, Option<u64>)> {
     let slot_id = if budget.rawtext_depth == 0
       && let Some(p) = self.pend.as_deref_mut()
     {
       let id = push_pend_item(p, err_fb, content, budget)?;
-      emit_suspense_placeholder(tmpl, out, scratch, id);
+      emit_suspense_placeholder(tmpl, out, id);
       Some(id)
     } else {
       None
@@ -576,8 +698,8 @@ impl WalkMode for InOrderWalk<'_, '_> {
     true
   }
   #[inline]
-  fn on_async(
-    &mut self, _fb_node: Option<Html>, err_fb: Option<Box<Html>>, content: SuspFut, out: &mut String, _tmpl: &mut Option<&mut TemplateScanState>, _scratch: &mut String, budget: &mut WalkBudget,
+  fn on_async<T: TmplSink>(
+    &mut self, _fb_node: Option<Html>, err_fb: Option<Box<Html>>, content: SuspFut, out: &mut String, _tmpl: &mut T, budget: &mut WalkBudget,
   ) -> Option<(Option<Html>, Option<u64>)> {
     let id = push_pend_item(self.pend, err_fb, content, budget)?;
     push_seg(self.segs, out, Seg::Slot(id), budget);
@@ -585,37 +707,120 @@ impl WalkMode for InOrderWalk<'_, '_> {
   }
 }
 
-struct WalkCtx<'a, M> {
+struct SyncOrAsyncWalk {
+  hs: HeadState,
+  segs: Vec<Seg>,
+  pend: Pend,
+  in_order: bool,
+  hoist_head: bool,
+}
+
+impl SyncOrAsyncWalk {
+  fn new(hoist_head: bool) -> Self {
+    Self { hs: HeadState::default(), segs: Vec::new(), pend: (Vec::new(), 0), in_order: false, hoist_head }
+  }
+}
+
+impl WalkMode for SyncOrAsyncWalk {
+  #[inline]
+  fn track_rawtext(&self) -> bool {
+    false
+  }
+  #[inline]
+  fn on_head(&mut self, v: Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> Option<Vec<Html>> {
+    if self.in_order {
+      push_seg(&mut self.segs, out, Seg::Head(v), budget);
+      None
+    } else if self.hoist_head {
+      self.hs.hoisted.extend(v);
+      None
+    } else {
+      let mut hc = HeadCollector::default();
+      hc.extend(v);
+      Some(hc.nodes)
+    }
+  }
+  #[inline]
+  fn on_root_attrs(&mut self, is_body: bool, attrs: Attrs, out: &mut String, budget: &mut WalkBudget) {
+    if self.in_order {
+      push_seg(&mut self.segs, out, if is_body { Seg::BodyAttrs(attrs) } else { Seg::HtmlAttrs(attrs) }, budget);
+    } else if self.hoist_head {
+      if is_body {
+        self.hs.hoisted.body_attrs.extend(attrs);
+      } else {
+        self.hs.hoisted.html_attrs.extend(attrs);
+      }
+    }
+  }
+  #[inline]
+  fn on_head_tag(&mut self, tag: &'static str, ch: &mut Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool {
+    if self.in_order {
+      push_seg(&mut self.segs, out, Seg::HeadTag(tag, std::mem::take(ch)), budget);
+      return true;
+    }
+    if !self.hoist_head {
+      return false;
+    }
+    self.hs.hoisted.extend(std::mem::take(ch));
+    if self.hs.pre.is_none() {
+      budget.add_base_bytes(out.len().saturating_add(tag.len() + 3));
+      self.hs.pre = Some(take_prefix_keeping_cap(out));
+      self.hs.close_tag = Some(tag);
+    } else {
+      out.reserve(tag.len() + 3);
+      out.push_str("</");
+      out.push_str(tag);
+      out.push('>');
+    }
+    true
+  }
+  #[inline]
+  fn on_async<T: TmplSink>(
+    &mut self, _fb_node: Option<Html>, err_fb: Option<Box<Html>>, content: SuspFut, out: &mut String, _tmpl: &mut T, budget: &mut WalkBudget,
+  ) -> Option<(Option<Html>, Option<u64>)> {
+    self.in_order = true;
+    let id = push_pend_item(&mut self.pend, err_fb, content, budget)?;
+    push_seg(&mut self.segs, out, Seg::Slot(id), budget);
+    None
+  }
+}
+
+struct WalkCtx<'a, M, T> {
   out: &'a mut String,
   mode: &'a mut M,
-  tmpl: Option<&'a mut TemplateScanState>,
-  scratch: String,
+  tmpl: T,
   has_island: &'a mut bool,
   nonce: Option<&'a str>,
   budget: &'a mut WalkBudget,
   stack: Vec<Frame>,
 }
 
-impl<M: WalkMode> WalkCtx<'_, M> {
-  fn emit_close(&mut self, t: &'static str) {
-    if self.mode.track_rawtext() && classify_tag(t).is_rawtext_or_rcdata() {
+impl<M: WalkMode, T: TmplSink> WalkCtx<'_, M, T> {
+  #[inline]
+  fn emit_close(&mut self, t: &'static str, flags: crate::sanitize::TagFlags) {
+    if self.mode.track_rawtext() && flags.is_rawtext_or_rcdata() {
       self.budget.rawtext_depth = self.budget.rawtext_depth.saturating_sub(1);
     }
-    emit_tpl(
-      &mut self.tmpl,
+    self.tmpl.emit(
       self.out,
-      &mut self.scratch,
-      |s| !classify_tag(t).is_special_tmpl() && s.is_root_html_data(),
+      |s| !flags.is_special_tmpl() && s.is_root_html_data(),
       |o, _| {
-        o.extend(["</", t, ">"]);
+        o.reserve(t.len() + 3);
+        o.push_str("</");
+        o.push_str(t);
+        o.push('>');
         true
       },
     );
   }
 
+  #[inline]
   fn emit_end_slot(&mut self, id: u64) {
-    emit_tpl(&mut self.tmpl, self.out, &mut self.scratch, TemplateScanState::is_root_html_data, |o, _| {
-      let _ = write!(o, "<!--/cordis-s-{id}-->");
+    self.tmpl.emit(self.out, TemplateScanState::is_root_html_data, |o, _| {
+      o.reserve(36);
+      o.push_str("<!--/cordis-s-");
+      push_u64(o, id);
+      o.push_str("-->");
       true
     });
   }
@@ -630,7 +835,7 @@ impl<M: WalkMode> WalkCtx<'_, M> {
         break;
       }
       match frame {
-        Frame::Close(t) => self.emit_close(t),
+        Frame::Close(t, f) => self.emit_close(t, f),
         Frame::EndSlot(id) => self.emit_end_slot(id),
         Frame::Node(node) => self.walk_node(node, 0),
       }
@@ -652,6 +857,10 @@ impl<M: WalkMode> WalkCtx<'_, M> {
 
   #[inline]
   fn walk_list(&mut self, nodes: Vec<Html>, depth: usize) {
+    if nodes.len() >= 8 {
+      let est = nodes.len().saturating_mul(32).min(65536).min(self.budget.limit.saturating_sub(self.out.len()));
+      self.out.reserve(est);
+    }
     if depth == 0 {
       push_rev(&mut self.stack, nodes);
     } else {
@@ -676,7 +885,7 @@ impl<M: WalkMode> WalkCtx<'_, M> {
         if !self.budget.check_bytes(self.out.len().saturating_add(t.len())) {
           return;
         }
-        emit_tpl(&mut self.tmpl, self.out, &mut self.scratch, TemplateScanState::can_emit_plain_text, |o, _| {
+        self.tmpl.emit(self.out, TemplateScanState::can_emit_plain_text, |o, _| {
           write_escaped_text(t, o);
           true
         });
@@ -685,10 +894,7 @@ impl<M: WalkMode> WalkCtx<'_, M> {
         if !self.budget.check_bytes(self.out.len().saturating_add(r.len())) {
           return;
         }
-        match self.tmpl.as_deref_mut() {
-          Some(s) => s.push_raw(r, self.out),
-          None => self.out.push_str(r),
-        }
+        self.tmpl.push_raw(r, self.out);
       }
       Html::Fragment(v) => self.walk_list(std::mem::take(v), depth),
       Html::Head(v) => {
@@ -703,14 +909,13 @@ impl<M: WalkMode> WalkCtx<'_, M> {
           self.walk_list(std::mem::take(ch), depth);
           return;
         }
-        let skip_close = flags.is_plaintext() && self.tmpl.as_deref().is_some_and(TemplateScanState::is_html_data);
+        let skip_close = T::HAS_TMPL && flags.is_plaintext() && self.tmpl.is_html_data();
         let auto_nonce = self.nonce.filter(|_| (tag.eq_ignore_ascii_case("script") || tag.eq_ignore_ascii_case("style")) && !attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("nonce")));
-        let ok = emit_tpl(
-          &mut self.tmpl,
+        let ok = self.tmpl.emit(
           self.out,
-          &mut self.scratch,
           |s| !flags.is_special_tmpl() && s.is_root_html_data(),
           |o, prefix_len| {
+            o.reserve(tag.len() + 2);
             o.push('<');
             o.push_str(tag);
             if !attrs.is_empty() && !write_elem_attrs(attrs, o, prefix_len, self.budget) {
@@ -733,7 +938,7 @@ impl<M: WalkMode> WalkCtx<'_, M> {
           return;
         }
         if !flags.is_void() {
-          if flags.is_head() && self.tmpl.is_none() && self.mode.on_head_tag(tag, ch, self.out, self.budget) {
+          if flags.is_head() && !T::HAS_TMPL && self.mode.on_head_tag(tag, ch, self.out, self.budget) {
             return;
           }
           let ch = std::mem::take(ch);
@@ -742,10 +947,14 @@ impl<M: WalkMode> WalkCtx<'_, M> {
               if self.mode.track_rawtext() && flags.is_rawtext_or_rcdata() {
                 self.budget.rawtext_depth += 1;
               }
-              self.stack.push(Frame::Close(tag));
+              self.stack.push(Frame::Close(tag, flags));
             }
             push_rev(&mut self.stack, ch);
           } else {
+            if ch.len() >= 8 {
+              let est = ch.len().saturating_mul(32).min(65536).min(self.budget.limit.saturating_sub(self.out.len()));
+              self.out.reserve(est);
+            }
             let entered_raw = !skip_close && self.mode.track_rawtext() && flags.is_rawtext_or_rcdata();
             if entered_raw {
               self.budget.rawtext_depth += 1;
@@ -760,18 +969,21 @@ impl<M: WalkMode> WalkCtx<'_, M> {
               }
             }
             if !skip_close {
-              self.emit_close(tag);
+              self.emit_close(tag, flags);
             }
           }
         }
       }
       Html::Island(island) => {
         *self.has_island = true;
-        if self.budget.max_bytes.is_some() && !self.budget.check_bytes(self.out.len().saturating_add(island_open_min_bytes(island))) {
+        let mod_url = island.module_url.as_deref().and_then(sanitize_island_module_url);
+        let min_bytes = island_open_min_bytes(island, mod_url);
+        if self.budget.max_bytes.is_some() && !self.budget.check_bytes(self.out.len().saturating_add(min_bytes)) {
           return;
         }
-        emit_tpl(&mut self.tmpl, self.out, &mut self.scratch, TemplateScanState::is_root_html_data, |o, _| {
-          write_island_open_prefix(&island.name, island.directive.as_ref(), island.module_url.as_deref(), o);
+        self.tmpl.emit(self.out, TemplateScanState::is_root_html_data, |o, _| {
+          o.reserve(min_bytes);
+          write_island_open_prefix(&island.name, island.directive.as_ref(), mod_url, o);
           o.push_str(" data-cordis-props=\"");
           STANDARD.encode_string(&island.props, o);
           o.push_str("\">");
@@ -781,8 +993,9 @@ impl<M: WalkMode> WalkCtx<'_, M> {
           return;
         }
         let child = if matches!(island.directive, Some(ClientDirective::Only(_))) { island.fallback.take().unwrap_or(Html::Empty) } else { std::mem::replace(&mut island.child, Html::Empty) };
+        let island_flags = classify_tag("cordis-island");
         if depth == 0 {
-          self.stack.push(Frame::Close("cordis-island"));
+          self.stack.push(Frame::Close("cordis-island", island_flags));
           if !matches!(child, Html::Empty) {
             self.stack.push(Frame::Node(child));
           }
@@ -793,7 +1006,7 @@ impl<M: WalkMode> WalkCtx<'_, M> {
               return;
             }
           }
-          self.emit_close("cordis-island");
+          self.emit_close("cordis-island", island_flags);
         }
       }
       Html::Suspense(..) | Html::Blocking(..) => {
@@ -802,7 +1015,7 @@ impl<M: WalkMode> WalkCtx<'_, M> {
           Html::Blocking(e, c) => (None, e.take(), std::mem::replace(c, Box::pin(std::future::pending()))),
           _ => unreachable!(),
         };
-        let Some((fb_node, slot_id)) = self.mode.on_async(fb_node, err_fb, content, self.out, &mut self.tmpl, &mut self.scratch, self.budget) else {
+        let Some((fb_node, slot_id)) = self.mode.on_async(fb_node, err_fb, content, self.out, &mut self.tmpl, self.budget) else {
           return;
         };
         if depth == 0 {
@@ -828,10 +1041,9 @@ impl<M: WalkMode> WalkCtx<'_, M> {
   }
 }
 
-fn walk_with_mode<I: IntoIterator<Item = Html>, M: WalkMode>(
-  nodes: I, out: &mut String, mode: &mut M, tmpl: Option<&mut TemplateScanState>, has_island: &mut bool, nonce: Option<&str>, budget: &mut WalkBudget,
-) {
-  let mut ctx = WalkCtx { out, mode, tmpl, scratch: String::new(), has_island, nonce, budget, stack: Vec::new() };
+#[allow(clippy::too_many_arguments)]
+fn walk_with_sink<I: IntoIterator<Item = Html>, M: WalkMode, T: TmplSink>(nodes: I, out: &mut String, mode: &mut M, tmpl: T, has_island: &mut bool, nonce: Option<&str>, budget: &mut WalkBudget) {
+  let mut ctx = WalkCtx { out, mode, tmpl, has_island, nonce, budget, stack: Vec::new() };
   for node in nodes {
     ctx.walk_node(node, REC_WALK_DEPTH);
     if ctx.budget.err.is_some() {
@@ -839,6 +1051,16 @@ fn walk_with_mode<I: IntoIterator<Item = Html>, M: WalkMode>(
     }
   }
   ctx.budget.check_bytes(ctx.out.len());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_with_mode<I: IntoIterator<Item = Html>, M: WalkMode>(
+  nodes: I, out: &mut String, mode: &mut M, tmpl: Option<&mut TemplateScanState>, has_island: &mut bool, nonce: Option<&str>, budget: &mut WalkBudget,
+) {
+  match tmpl {
+    Some(state) => walk_with_sink(nodes, out, mode, WithTmpl { state, scratch: String::new() }, has_island, nonce, budget),
+    None => walk_with_sink(nodes, out, mode, NoTmpl, has_island, nonce, budget),
+  }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -919,7 +1141,13 @@ fn write_root_attr_tpl(prefix: &str, id: u64, attrs: &AttrCollector, out: &mut S
   if !write_elem_attrs(attrs.as_slice(), &mut rendered, out.len(), budget) || rendered.is_empty() {
     return;
   }
-  let _ = write!(out, "<template id=\"{prefix}{id}\"><i{rendered}></i></template>");
+  out.reserve(prefix.len() + rendered.len() + 48);
+  out.push_str("<template id=\"");
+  out.push_str(prefix);
+  push_u64(out, id);
+  out.push_str("\"><i");
+  out.push_str(&rendered);
+  out.push_str("></i></template>");
   budget.check_bytes(out.len());
 }
 
@@ -1025,10 +1253,10 @@ fn island_runtime_extra(has_island: bool, nonce: Option<&str>) -> usize {
 
 #[allow(clippy::too_many_arguments)]
 fn finalize_sync_html(
-  pre: Option<String>, head_html: String, body: String, html_attrs: &AttrCollector, body_attrs: &AttrCollector, has_island: bool, nonce: Option<&str>, nonce_policy: NoncePolicy,
-  max_output_bytes: Option<usize>,
+  pre: Option<String>, close_tag: Option<&'static str>, head_html: String, body: String, html_attrs: &AttrCollector, body_attrs: &AttrCollector, has_island: bool, nonce: Option<&str>,
+  nonce_policy: NoncePolicy, max_output_bytes: Option<usize>,
 ) -> Result<String, SsrError> {
-  let mut res = assemble_head(pre, None, head_html, body, island_runtime_extra(has_island, nonce));
+  let mut res = assemble_head(pre, close_tag, head_html, body, island_runtime_extra(has_island, nonce));
   splice_root_attrs(&mut res, html_attrs, body_attrs, max_output_bytes)?;
   maybe_append_island_runtime(&mut res, has_island, nonce, nonce_policy)?;
   check_max_bytes(res.len(), max_output_bytes)?;
@@ -1052,12 +1280,13 @@ fn maybe_append_island_runtime(html: &mut String, has_island: bool, nonce: Optio
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_template<I>(id_attr: impl fmt::Display, nodes: I, head: Option<&mut HeadState>, out: &mut String, p: Option<&mut Pend>, has_island: &mut bool, nonce: Option<&str>, budget: &mut WalkBudget)
-where
+fn write_template<I>(
+  write_open: impl FnOnce(&mut String), nodes: I, head: Option<&mut HeadState>, out: &mut String, p: Option<&mut Pend>, has_island: &mut bool, nonce: Option<&str>, budget: &mut WalkBudget,
+) where
   I: IntoIterator<Item = Html>,
   I::IntoIter: DoubleEndedIterator + ExactSizeIterator,
 {
-  let _ = write!(out, "<template {id_attr}>");
+  write_open(out);
   let mut state = TemplateScanState::default();
   walk_v(nodes, out, head, Some(&mut state), p, has_island, nonce, budget);
   if budget.err.is_some() {
@@ -1133,7 +1362,7 @@ impl StreamCore {
       return;
     }
     collect_link_headers_from_nodes(nodes, &mut self.emitted_links, |hdr| {
-      if self.response.append_header("link", hdr.clone()) {
+      if self.response.append_validated_link_header(hdr.clone()) {
         self.link_headers.push(hdr);
       }
     });
@@ -1200,6 +1429,12 @@ struct HeadFlushPending {
   deferred_strict: Option<(u64, SsrError)>,
 }
 
+enum ReadySlot {
+  Html(String),
+  Segs(Vec<Seg>),
+  Err(SsrError),
+}
+
 #[derive(Default)]
 struct InOrderMode {
   q: VecDeque<Seg>,
@@ -1211,21 +1446,21 @@ struct InOrderMode {
   head_tmpl: Option<TemplateScanState>,
   pending_late_html_attrs: AttrCollector,
   pending_late_body_attrs: AttrCollector,
-  ready: SlotQueue<Result<Vec<Seg>, SsrError>>,
+  ready: SlotQueue<ReadySlot>,
   buffered_bytes: usize,
   limit_err: Option<SsrError>,
   head_flush: Option<HeadFlushPending>,
 }
 
 impl InOrderMode {
-  fn take_ready(&mut self, idx: usize) -> Option<Result<Vec<Seg>, SsrError>> {
+  fn take_ready(&mut self, idx: usize) -> Option<ReadySlot> {
     self.ready.take(idx)
   }
-  fn insert_ready(&mut self, idx: usize, entry: Result<Vec<Seg>, SsrError>) {
+  fn insert_ready(&mut self, idx: usize, entry: ReadySlot) {
     self.ready.insert(idx, entry);
   }
   fn requeue_strict_err(&mut self, id: u64, idx: usize, e: SsrError) {
-    self.insert_ready(idx, Err(e));
+    self.insert_ready(idx, ReadySlot::Err(e));
     self.q.push_front(Seg::Slot(id));
   }
   fn finish_flushed_chunk(&mut self, base_id: u64, deferred_strict: Option<(u64, SsrError)>) {
@@ -1301,7 +1536,7 @@ impl StreamEngine {
     let hoisted_nodes = hs.hoisted.drain_keys(&mut core.em, &mut core.head_keys);
     core.synthesize_links(&hoisted_nodes);
     let mut head_html = String::with_capacity(if hoisted_nodes.is_empty() { 0 } else { 256 });
-    budget.base_bytes = hs.pre.as_ref().map_or(0, String::len).saturating_add(shell.len());
+    budget.set_base_bytes(hs.pre.as_ref().map_or(0, String::len).saturating_add(shell.len()));
     let head_pend_start = pend.0.len();
     walk_v(hoisted_nodes, &mut head_html, None, None, Some(&mut pend), &mut has_island, elem_nonce, &mut budget);
     if let Some(e) = budget.err.take() {
@@ -1312,7 +1547,7 @@ impl StreamEngine {
     core.nid = nid;
     core.island_emitted = has_island;
     if pending.is_empty() {
-      return match finalize_sync_html(hs.pre, head_html, shell, &html_attrs, &body_attrs, has_island, opts.nonce.as_deref(), opts.nonce_policy, opts.max_output_bytes) {
+      return match finalize_sync_html(hs.pre, None, head_html, shell, &html_attrs, &body_attrs, has_island, opts.nonce.as_deref(), opts.nonce_policy, opts.max_output_bytes) {
         Ok(init) => Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), tail: None, open: String::new(), act: SlotBitSet::default() }) },
         Err(e) => fail(e),
       };
@@ -1368,7 +1603,23 @@ impl StreamEngine {
     let pend_start = p.as_deref().map_or(0, |(v, _)| v.len());
     let (mut hs, mut has_island) = (HeadState::default(), false);
     let elem_nonce = core.active_nonce();
-    write_template(format_args!("id=\"cordis-c-{id}\" data-cordis-c=\"{id}\""), [body], Some(&mut hs), out, p.as_deref_mut(), &mut has_island, elem_nonce, budget);
+    write_template(
+      |o| {
+        o.reserve(56);
+        o.push_str("<template id=\"cordis-c-");
+        push_u64(o, id);
+        o.push_str("\" data-cordis-c=\"");
+        push_u64(o, id);
+        o.push_str("\">");
+      },
+      [body],
+      Some(&mut hs),
+      out,
+      p.as_deref_mut(),
+      &mut has_island,
+      elem_nonce,
+      budget,
+    );
     if budget.err.is_some() {
       return;
     }
@@ -1380,7 +1631,21 @@ impl StreamEngine {
     if !nodes.is_empty() {
       let head_pend_start = p.as_deref().map_or(0, |(v, _)| v.len());
       let elem_nonce = core.active_nonce();
-      write_template(format_args!("id=\"cordis-head-{id}\""), nodes, None, out, p.as_deref_mut(), &mut has_island, elem_nonce, budget);
+      write_template(
+        |o| {
+          o.reserve(40);
+          o.push_str("<template id=\"cordis-head-");
+          push_u64(o, id);
+          o.push_str("\">");
+        },
+        nodes,
+        None,
+        out,
+        p.as_deref_mut(),
+        &mut has_island,
+        elem_nonce,
+        budget,
+      );
       if budget.err.is_some() {
         return;
       }
@@ -1400,7 +1665,11 @@ impl StreamEngine {
       core.island_emitted = true;
       out.extend([open, ISLAND_RUNTIME_BODY, "</script>"]);
     }
-    let _ = write!(out, "{open}$cordisRC({id})</script>");
+    out.reserve(open.len() + 36);
+    out.push_str(open);
+    out.push_str("$cordisRC(");
+    push_u64(out, id);
+    out.push_str(")</script>");
   }
 
   fn abort_in_place(&mut self, e: SsrError) -> Poll<Option<Result<String, SsrError>>> {
@@ -1530,7 +1799,10 @@ impl StreamEngine {
               let io = self.io_mut();
               let hid = io.next_head_id;
               io.next_head_id += 1;
-              let _ = write!(out, "<template id=\"cordis-head-{hid}\">");
+              out.reserve(40);
+              out.push_str("<template id=\"cordis-head-");
+              push_u64(out, hid);
+              out.push_str("\">");
               io.head_tmpl = Some(TemplateScanState::default());
               Some(Seg::CloseHeadTemplate(hid))
             };
@@ -1568,7 +1840,9 @@ impl StreamEngine {
             write_script(out, nonce, SWAP_RUNTIME_BODY);
           }
           write_script_open(out, nonce);
-          let _ = write!(out, "$cordisRC({hid})</script>");
+          out.push_str("$cordisRC(");
+          push_u64(out, hid);
+          out.push_str(")</script>");
         }
         Seg::HeadTag(tag, ch) if hoist_head && !self.io().flushed => {
           let hs = &mut self.io_mut().hs;
@@ -1588,9 +1862,9 @@ impl StreamEngine {
         Seg::Slot(id) => {
           let idx = self.core.slot_idx(id);
           match self.io_mut().take_ready(idx) {
-            Some(Err(e @ SsrError::Limit(_))) => return DrainStop::FatalErr(e),
-            Some(Err(e)) if self.core.mode == ErrorMode::Strict => return DrainStop::StrictErr(id, e),
-            Some(Err(e)) => {
+            Some(ReadySlot::Err(e @ SsrError::Limit(_))) => return DrainStop::FatalErr(e),
+            Some(ReadySlot::Err(e)) if self.core.mode == ErrorMode::Strict => return DrainStop::StrictErr(id, e),
+            Some(ReadySlot::Err(e)) => {
               if let Some(node) = self.core.take_err_fb(id) {
                 let (node, _) = self.core.filter_head_slot(id, node);
                 let mut budget = self.core.budget(self.io().buffered_bytes.saturating_add(self.io().hs.pre_len()));
@@ -1610,7 +1884,18 @@ impl StreamEngine {
                 }
               }
             }
-            Some(Ok(segs)) => {
+            Some(ReadySlot::Html(h)) => {
+              self.core.take_err_fb(id);
+              self.io_mut().buffered_bytes = self.io().buffered_bytes.saturating_sub(h.len());
+              if let Some(tmpl) = self.io_mut().head_tmpl.as_mut() {
+                tmpl.push_raw(&h, out);
+              } else if out.is_empty() {
+                *out = h;
+              } else {
+                out.push_str(&h);
+              }
+            }
+            Some(ReadySlot::Segs(segs)) => {
               self.core.take_err_fb(id);
               prepend(q, segs);
             }
@@ -1631,16 +1916,25 @@ impl StreamEngine {
       Ok(node) => {
         let (node, is_head_slot) = self.core.filter_head_slot(id, node);
         match self.walk_in_order(node, out_len, is_head_slot, 256) {
-          Ok(segs) => {
-            let bytes = segs_bytes(&segs);
-            self.io_mut().buffered_bytes = self.io().buffered_bytes.saturating_add(bytes);
-            Ok(segs)
+          Ok(mut segs) => {
+            if segs.len() == 1 && matches!(segs.first(), Some(Seg::Html(_))) {
+              if let Some(Seg::Html(h)) = segs.pop() {
+                self.io_mut().buffered_bytes = self.io().buffered_bytes.saturating_add(h.len());
+                ReadySlot::Html(h)
+              } else {
+                ReadySlot::Segs(segs)
+              }
+            } else {
+              let bytes = segs_bytes(&segs);
+              self.io_mut().buffered_bytes = self.io().buffered_bytes.saturating_add(bytes);
+              ReadySlot::Segs(segs)
+            }
           }
           Err(e @ SsrError::Limit(_)) => return Err(e),
-          Err(e) => Err(e),
+          Err(e) => ReadySlot::Err(e),
         }
       }
-      Err(e) => Err(e),
+      Err(e) => ReadySlot::Err(e),
     };
     let idx = self.core.slot_idx(id);
     self.io_mut().insert_ready(idx, entry);
@@ -1693,7 +1987,9 @@ impl StreamEngine {
         write_script(out, nonce, SWAP_RUNTIME_BODY);
       }
       write_script_open(out, nonce);
-      let _ = write!(out, "$cordisRC({hid})</script>");
+      out.push_str("$cordisRC(");
+      push_u64(out, hid);
+      out.push_str(")</script>");
     }
     Ok(())
   }
@@ -2078,48 +2374,11 @@ async fn resolve_blocking_tree(mut root: Html, opts: &RenderOptions, to: To) -> 
   Ok((root, total_boundaries))
 }
 
-fn has_async_boundary_rec(node: &Html, depth: usize) -> bool {
-  if depth == 0 {
-    let mut stack = vec![node];
-    while let Some(n) = stack.pop() {
-      match n {
-        Html::Suspense(..) | Html::Blocking(..) => return true,
-        Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) => stack.extend(ch.iter()),
-        Html::Island(island) => {
-          if matches!(island.directive, Some(ClientDirective::Only(_))) {
-            if let Some(fb) = island.fallback.as_ref() {
-              stack.push(fb);
-            }
-          } else {
-            stack.push(&island.child);
-          }
-        }
-        Html::Text(_) | Html::Raw(_) | Html::HtmlAttrs(_) | Html::BodyAttrs(_) | Html::Empty => {}
-      }
-    }
-    return false;
-  }
-  match node {
-    Html::Suspense(..) | Html::Blocking(..) => true,
-    Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) => ch.iter().any(|c| has_async_boundary_rec(c, depth - 1)),
-    Html::Island(island) => {
-      if matches!(island.directive, Some(ClientDirective::Only(_))) {
-        island.fallback.as_ref().is_some_and(|fb| has_async_boundary_rec(fb, depth - 1))
-      } else {
-        has_async_boundary_rec(&island.child, depth - 1)
-      }
-    }
-    Html::Text(_) | Html::Raw(_) | Html::HtmlAttrs(_) | Html::BodyAttrs(_) | Html::Empty => false,
-  }
-}
-
-fn has_async_boundary(root: &Html) -> bool {
-  has_async_boundary_rec(root, 32)
-}
-
-fn render_sync_inner(
-  mut html: Html, nonce: Option<&str>, nonce_policy: NoncePolicy, max_output_bytes: Option<usize>, max_suspense_boundaries: Option<usize>, link_target: Option<&ResponseMeta>,
-) -> Result<String, SsrError> {
+async fn render_to_string_inner(mut html: Html, opts: Option<&RenderOptions>) -> Result<String, SsrError> {
+  let (nonce, nonce_policy, max_output_bytes, max_suspense_boundaries, link_target) = match opts {
+    Some(o) => (o.nonce.as_deref(), o.nonce_policy, o.max_output_bytes, o.max_suspense_boundaries, o.emit_link_headers.then_some(&o.response)),
+    None => (None, NoncePolicy::Disabled, Some(DEFAULT_MAX_OUTPUT_BYTES), Some(DEFAULT_MAX_SUSPENSE_BOUNDARIES), None),
+  };
   match &mut html {
     Html::Empty => return Ok(String::new()),
     Html::Raw(s) => {
@@ -2138,45 +2397,93 @@ fn render_sync_inner(
     _ => {}
   }
   let elem_nonce = active_nonce(nonce);
-  let (mut out, mut hs, mut has_island) = (String::with_capacity(initial_capacity(&html)), HeadState::default(), false);
+  let (mut out, mut mode, mut has_island) = (String::with_capacity(initial_capacity(&html)), SyncOrAsyncWalk::new(true), false);
   let mut budget = WalkBudget::new(0, max_output_bytes, max_suspense_boundaries);
-  walk_v([html], &mut out, Some(&mut hs), None, None, &mut has_island, elem_nonce, &mut budget);
+  walk_with_sink([html], &mut out, &mut mode, NoTmpl, &mut has_island, elem_nonce, &mut budget);
   if let Some(e) = budget.err.take() {
     return Err(e);
   }
-  let (html_attrs, body_attrs) = hs.hoisted.take_root_attrs();
-  let hoisted_nodes = hs.hoisted.nodes;
-  if let Some(response) = link_target
-    && !hoisted_nodes.is_empty()
-  {
-    let mut seen = SmallStringSet::default();
-    collect_link_headers_from_nodes(&hoisted_nodes, &mut seen, |hdr| {
-      response.append_header("link", hdr);
-    });
+  if !mode.in_order {
+    let pre_len = mode.hs.pre_len();
+    let (mut html_attrs, mut body_attrs) = mode.hs.hoisted.take_root_attrs();
+    let hoisted_nodes = std::mem::take(&mut mode.hs.hoisted.nodes);
+    if let Some(response) = link_target
+      && !hoisted_nodes.is_empty()
+    {
+      let mut seen = SmallStringSet::default();
+      collect_link_headers_from_nodes(&hoisted_nodes, &mut seen, |hdr| {
+        response.append_validated_link_header(hdr);
+      });
+    }
+    let mut head_html = String::with_capacity(if hoisted_nodes.is_empty() { 0 } else { 256 });
+    if !hoisted_nodes.is_empty() {
+      let mut head_mode = SyncOrAsyncWalk::new(false);
+      budget.set_base_bytes(pre_len.saturating_add(out.len()));
+      walk_with_sink(hoisted_nodes, &mut head_html, &mut head_mode, NoTmpl, &mut has_island, elem_nonce, &mut budget);
+      if let Some(e) = budget.err.take() {
+        return Err(e);
+      }
+      if head_mode.in_order {
+        if !head_html.is_empty() {
+          head_mode.segs.push(Seg::Html(head_html));
+        }
+        let default_opts;
+        let opts = match opts {
+          Some(o) => o,
+          None => {
+            default_opts = RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled);
+            &default_opts
+          }
+        };
+        let to = make_to(opts);
+        let mut core = StreamCore::new(opts, 0, false, to);
+        core.nid = head_mode.pend.1;
+        mode.hs.hoisted.record_keys(&mut core.em, &mut core.head_keys);
+        core.mark_head_slots(&head_mode.pend.0);
+        core.spawn(head_mode.pend.0, None);
+        let bytes = segs_bytes(&head_mode.segs);
+        let mut engine = StreamEngine { core, mode: EngineMode::InOrder(Box::new(InOrderMode { out, has_island, buffered_bytes: bytes, ..InOrderMode::default() })) };
+        let mut hq = VecDeque::from(head_mode.segs);
+        let mut resolved_head = String::new();
+        engine.drain_to_completion(&mut hq, &mut resolved_head, false, Some((&mut html_attrs, &mut body_attrs))).await?;
+        return Ok(engine.finish_head_chunk(mode.hs.pre, mode.hs.close_tag, &html_attrs, &body_attrs, resolved_head, true)?.unwrap_or_default());
+      }
+    }
+    return finalize_sync_html(mode.hs.pre, mode.hs.close_tag, head_html, out, &html_attrs, &body_attrs, has_island, nonce, nonce_policy, max_output_bytes);
   }
-  let mut head_html = String::with_capacity(if hoisted_nodes.is_empty() { 0 } else { 256 });
-  if !hoisted_nodes.is_empty() {
-    budget.base_bytes = hs.pre.as_ref().map_or(0, String::len).saturating_add(out.len());
-    walk_v(hoisted_nodes, &mut head_html, None, None, None, &mut has_island, elem_nonce, &mut budget);
-    if let Some(e) = budget.err.take() {
-      return Err(e);
+  if !out.is_empty() {
+    mode.segs.push(Seg::Html(out));
+  }
+  let default_opts;
+  let opts = match opts {
+    Some(o) => o,
+    None => {
+      default_opts = RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled);
+      &default_opts
+    }
+  };
+  let to = make_to(opts);
+  let mut core = StreamCore::new(opts, 0, false, to);
+  core.nid = mode.pend.1;
+  if core.emit_link_headers {
+    for seg in &mode.segs {
+      if let Seg::Head(v) | Seg::HeadTag(_, v) = seg {
+        core.synthesize_links(v);
+      }
     }
   }
-  finalize_sync_html(hs.pre, head_html, out, &html_attrs, &body_attrs, has_island, nonce, nonce_policy, max_output_bytes)
+  core.spawn(mode.pend.0, None);
+  let bytes = segs_bytes(&mode.segs);
+  let engine = StreamEngine { core, mode: EngineMode::InOrder(Box::new(InOrderMode { q: VecDeque::from(mode.segs), hs: mode.hs, has_island, buffered_bytes: bytes, ..InOrderMode::default() })) };
+  engine.render_buffered().await
 }
 
 pub async fn render_to_string(html: Html) -> String {
-  if !has_async_boundary(&html) {
-    return render_sync_inner(html, None, NoncePolicy::Disabled, Some(DEFAULT_MAX_OUTPUT_BYTES), Some(DEFAULT_MAX_SUSPENSE_BOUNDARIES), None).unwrap_or_default();
-  }
-  render_to_string_with_options(html, &RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled)).await.unwrap_or_default()
+  render_to_string_inner(html, None).await.unwrap_or_default()
 }
 
 pub async fn render_to_string_with_options(html: Html, opts: &RenderOptions) -> Result<String, SsrError> {
-  if !has_async_boundary(&html) {
-    return render_sync_inner(html, opts.nonce.as_deref(), opts.nonce_policy, opts.max_output_bytes, opts.max_suspense_boundaries, opts.emit_link_headers.then_some(&opts.response));
-  }
-  StreamEngine::new(html, opts, StreamingMode::InOrder, 0, make_to(opts)).render_buffered().await
+  render_to_string_inner(html, Some(opts)).await
 }
 
 pub fn render_stream(html: Html) -> HtmlStream {

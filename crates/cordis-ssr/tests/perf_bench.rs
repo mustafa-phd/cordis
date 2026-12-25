@@ -1,0 +1,321 @@
+#![cfg(feature = "runtime")]
+
+use std::hint::black_box;
+use std::time::{Duration, Instant};
+
+use cordis_ssr::{
+  ClientDirective, FragmentBody, FragmentResponse, HeadElement, Html, HtmlNode, IntoHtml, NoncePolicy, PageInfo, RenderHead, RenderOptions, StreamingMode, body_attrs, charset, decode_entities,
+  document, escape_script_json, escape_style, find_closing_brace, h, head, html_attrs, island, meta, raw, render_head_elements, render_stream_with_options, render_to_string,
+  render_to_string_with_options, scan_tag_open_with, suspense, title, visit_sanitized_srcset_attr, write_escaped_attr, write_escaped_text,
+};
+use futures_util::StreamExt;
+
+fn bench(name: &str, iters: u32, mut f: impl FnMut()) {
+  for _ in 0..(iters / 10).max(1) {
+    f();
+  }
+  const SAMPLES: usize = 7;
+  let mut times = [Duration::ZERO; SAMPLES];
+  for slot in &mut times {
+    let start = Instant::now();
+    for _ in 0..iters {
+      f();
+    }
+    *slot = start.elapsed();
+  }
+  times.sort_unstable();
+  let median = times[SAMPLES / 2];
+  let ns_per_op = median.as_secs_f64() * 1e9 / f64::from(iters);
+  println!("{name:<38} {ns_per_op:>10.1} ns/op  (median of {SAMPLES} x {iters})");
+}
+
+fn make_small_page() -> Html {
+  let cards: Vec<Html> = (0..5)
+    .map(|i| {
+      h("article")
+        .attr("class", "card shadow-sm")
+        .attr("id", format!("card-{i}"))
+        .child(h("h2").text(format!("Article Title #{i} & Summary")))
+        .child(h("p").text("Server-side rendered content with clean text and <escaped> markers."))
+        .child(h("a").attr("href", format!("https://example.com/posts/{i}?ref=home")).text("Read more"))
+    })
+    .collect();
+  document(
+    "en",
+    h("head").child(charset("utf-8")).child(title("Cordis SSR Benchmark")).child(meta("description", "High-throughput streaming SSR benchmark")),
+    h("body")
+      .attr("class", "theme-light")
+      .child(h("header").child(h("nav").child(h("a").attr("href", "/").text("Home")).child(h("a").attr("href", "/docs").text("Docs"))))
+      .child(h("main").children(cards)),
+  )
+}
+
+fn make_large_table_page() -> Html {
+  let rows: Vec<Html> = (0..200)
+    .map(|i| {
+      h("tr")
+        .attr("class", if i % 2 == 0 { "row-even" } else { "row-odd" })
+        .attr("data-row", format!("{i}"))
+        .child(h("td").text(format!("USR-{i:04}")))
+        .child(h("td").text("Alice & Bob <team@example.com>"))
+        .child(h("td").child(h("a").attr("href", format!("https://example.com/users/{i}")).attr("title", "View \"profile\" details").text("Profile")))
+        .child(h("td").text("Active / Verified Member"))
+        .child(h("td").attr("class", "num").text(format!("{}.00", i * 17 + 42)))
+    })
+    .collect();
+  document(
+    "en",
+    h("head").child(charset("utf-8")).child(title("User Directory")).child(h("link").attr("rel", "stylesheet").attr("href", "/assets/app.css")),
+    h("body").child(h("main").child(h("table").attr("class", "data-grid").child(h("tbody").children(rows)))),
+  )
+}
+
+fn make_islands_page() -> Html {
+  let props: Vec<u8> = (0u8..96).collect();
+  let islands: Vec<Html> = (0..20)
+    .map(|i| {
+      let dir = match i % 4 {
+        0 => Some(ClientDirective::Load),
+        1 => Some(ClientDirective::Idle(Some(500))),
+        2 => Some(ClientDirective::Visible(Some("200px".into()))),
+        _ => Some(ClientDirective::Media("(min-width: 768px)".into())),
+      };
+      island(format!("Widget{i}"), props.clone(), dir, h("div").attr("class", "island-inner").text(format!("Hydrated widget #{i}"))).module_url(format!("/assets/widget-{i}.js"))
+    })
+    .collect();
+  document("en", h("head").child(charset("utf-8")).child(title("Islands")), h("body").children(islands))
+}
+
+fn make_hoisting_page(render_head: &RenderHead, info: &PageInfo) -> Html {
+  let body = h("body")
+    .attr("class", "app-shell")
+    .child(html_attrs().attr("data-theme", "dark").attr("class", "js-enabled"))
+    .child(body_attrs().attr("class", "hydrated").attr("data-route", "/dashboard"))
+    .child(head([
+      h("link").attr("rel", "stylesheet").attr("href", "/assets/dashboard.css"),
+      h("link").attr("rel", "modulepreload").attr("href", "/assets/entry.js"),
+      h("link").attr("rel", "preload").attr("href", "/assets/font.woff2").attr("as", "font").attr("crossorigin", "anonymous"),
+      meta("description", "Dashboard overview"),
+      meta("og:title", "Cordis Dashboard"),
+    ]))
+    .child(h("main").children((0..20).map(|i| h("section").attr("class", "panel").child(h("p").text(format!("Panel content item #{i}"))))));
+  render_head.document("en", info, body)
+}
+
+fn make_suspense_page(count: usize, raw_chunk: &'static str) -> Html {
+  let slots: Vec<Html> = (0..count)
+    .map(|i| {
+      suspense(h("div").attr("class", "skeleton").text("Loading..."), async move {
+        if raw_chunk.is_empty() {
+          h("section").attr("class", "resolved-slot").child(h("h3").text(format!("Slot #{i}"))).child(h("p").text("Async content resolved with <safe> escaping & entities."))
+        } else {
+          raw(raw_chunk)
+        }
+      })
+    })
+    .collect();
+  document(
+    "en",
+    h("head").child(charset("utf-8")).child(title("Streaming SSR")).child(h("link").attr("rel", "stylesheet").attr("href", "/assets/stream.css")),
+    h("body").child(h("main").children(slots)),
+  )
+}
+
+fn make_fragment_response() -> FragmentResponse {
+  let nodes: Vec<HtmlNode> = (0..50)
+    .map(|i| {
+      HtmlNode::element("div")
+        .attr("class", "frag-item")
+        .attr("id", format!("item-{i}"))
+        .attr("data-index", format!("{i}"))
+        .child(HtmlNode::element("a").attr("href", format!("https://example.com/item/{i}")).child(format!("Item #{i}")))
+        .child(HtmlNode::element("span").attr("class", "badge").child("verified"))
+    })
+    .collect();
+  let head = vec![
+    HeadElement::Charset("utf-8".into()),
+    HeadElement::Meta { name: "description".into(), content: "Fragment description".into() },
+    HeadElement::PropertyMeta { property: "og:title".into(), content: "Fragment OG".into() },
+    HeadElement::HttpEquiv { http_equiv: "content-language".into(), content: "en".into() },
+    HeadElement::Link { rel: "canonical".into(), href: "https://example.com/page".into() },
+    HeadElement::Preload { href: "/assets/frag.css".into(), as_type: "style".into(), crossorigin: None },
+    HeadElement::Preload { href: "/assets/frag.woff2".into(), as_type: "font".into(), crossorigin: Some("anonymous".into()) },
+    HeadElement::Style(".frag-item { display: flex; gap: 8px; color: #222; background: #fff; padding: 12px 16px; border-radius: 6px; }".into()),
+  ];
+  FragmentResponse { slot_id: 1, head, body: FragmentBody::Nodes(nodes) }
+}
+
+#[test]
+#[ignore]
+fn perf_bench_cordis_ssr() {
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio rt");
+
+  // 1-3: HTML text escaping
+  let clean_256 = "The quick brown fox jumps over the lazy dog 0123456789. ".repeat(4) + "Server-side rendering throughput!";
+  let clean_short_24 = "Hello, Cordis SSR world!";
+  let dirty_256 = "Hello <world> & friends > all; a < b & c > d; <div class=x> &copy; ".repeat(4);
+  let mut buf = String::with_capacity(1024);
+
+  bench("escape_text_clean_256", 500_000, || {
+    buf.clear();
+    write_escaped_text(black_box(&clean_256), &mut buf);
+    black_box(buf.len());
+  });
+  bench("escape_text_clean_short_24", 1_000_000, || {
+    buf.clear();
+    write_escaped_text(black_box(clean_short_24), &mut buf);
+    black_box(buf.len());
+  });
+  bench("escape_text_dirty_256", 200_000, || {
+    buf.clear();
+    write_escaped_text(black_box(&dirty_256), &mut buf);
+    black_box(buf.len());
+  });
+
+  // 4-5: HTML attribute escaping
+  let attr_clean_64 = "https://cdn.example.com/assets/v2/bundles/app.min.abcdef0123.js";
+  let attr_dirty_128 = "Click \"here\" & <check> 'options' > default; value=\"foo\" & bar='baz' <x> ".repeat(2);
+  bench("escape_attr_clean_64", 1_000_000, || {
+    buf.clear();
+    write_escaped_attr(black_box(attr_clean_64), &mut buf);
+    black_box(buf.len());
+  });
+  bench("escape_attr_dirty_128", 200_000, || {
+    buf.clear();
+    write_escaped_attr(black_box(&attr_dirty_128), &mut buf);
+    black_box(buf.len());
+  });
+
+  // 6-8: Script JSON & style escaping
+  let json_clean_512 = r#"{"user":{"id":12345,"name":"Alice Smith","roles":["admin","editor"],"active":true,"prefs":{"theme":"dark","lang":"en-US"}}}"#.repeat(4);
+  let json_dirty_512 = "{\"html\":\"<script>alert(1)</script> & <b>hi</b>\",\"sep\":\"a\u{2028}b\",\"gt\":\"x>y\",\"ok\":1234567890}".repeat(5);
+  let style_clean_512 = ".card { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1rem; color: #111; background: #fafafa; border: 1px solid #ddd; } ".repeat(4);
+
+  bench("escape_script_json_clean_512", 500_000, || {
+    black_box(escape_script_json(black_box(&json_clean_512)));
+  });
+  bench("escape_script_json_dirty_512", 100_000, || {
+    black_box(escape_script_json(black_box(&json_dirty_512)));
+  });
+  bench("escape_style_clean_512", 500_000, || {
+    black_box(escape_style(black_box(&style_clean_512)));
+  });
+
+  // 9-12: Entity decoding, tag scanning, brace matching, srcset sanitization
+  let entities_dirty = "Tom &amp; Jerry &lt;show&gt; &#x27;classic&#39; &quot;1940&quot; &amp; &#65;BC &lt;end&gt; &sol; &colon; &amp; more text here";
+  bench("decode_entities_dirty_128", 200_000, || {
+    black_box(decode_entities(black_box(entities_dirty)));
+  });
+
+  let tag_open = r#" class="btn btn-primary" id="submit-btn" data-action="save" aria-label="Save changes" href="https://example.com/save" disabled>Save</button>"#;
+  bench("scan_tag_open_attrs", 500_000, || {
+    black_box(scan_tag_open_with(black_box(tag_open), None).ok());
+  });
+
+  let nested_braces = r#"const obj = { a: "hello } world", b: { c: 'nested } quote', d: [1, 2, { e: 3 }] } }; return obj; } trailing"#;
+  bench("find_closing_brace_nested", 500_000, || {
+    black_box(find_closing_brace(black_box(nested_braces)));
+  });
+
+  let srcset_clean = "https://cdn.example.com/img-320.webp 320w, https://cdn.example.com/img-640.webp 640w, https://cdn.example.com/img-1280.webp 1280w, https://cdn.example.com/img-1920.webp 1920w";
+  bench("sanitize_srcset_4_entries", 500_000, || {
+    let mut total = 0usize;
+    let _ = visit_sanitized_srcset_attr::<()>(black_box(srcset_clean), |seg| {
+      total += seg.len();
+      Ok(())
+    });
+    black_box(total);
+  });
+
+  // 13-16: Sync SSR rendering
+  bench("render_sync_page_small", 50_000, || {
+    let page = make_small_page();
+    let html = rt.block_on(render_to_string(page));
+    black_box(html.len());
+  });
+
+  bench("render_sync_page_large_200_rows", 2_000, || {
+    let page = make_large_table_page();
+    let html = rt.block_on(render_to_string(page));
+    black_box(html.len());
+  });
+
+  bench("render_sync_islands_20", 10_000, || {
+    let page = make_islands_page();
+    let html = rt.block_on(render_to_string(page));
+    black_box(html.len());
+  });
+
+  let mut rh = RenderHead::new();
+  rh.register_fn(|info| {
+    vec![
+      h("link").attr("rel", "canonical").attr("href", format!("https://example.com{}", info.path)),
+      h("link").attr("rel", "stylesheet").attr("href", "/assets/base.css"),
+      meta("robots", "index,follow"),
+    ]
+  });
+  let page_info = PageInfo::new("/dashboard", "Cordis Dashboard");
+  let base_opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled);
+
+  bench("render_sync_head_hoisting_links", 10_000, || {
+    let opts = base_opts.clone();
+    let page = make_hoisting_page(&rh, &page_info);
+    let html = rt.block_on(render_to_string_with_options(page, &opts)).expect("render");
+    black_box(html.len());
+  });
+
+  // 17-19: Streaming SSR rendering (OOO & InOrder & raw template scan)
+  let ooo_opts = RenderOptions::new().with_nonce("dGVzdG5vbmNlMTIzNDU2Nzg").with_streaming_mode(StreamingMode::OutOfOrder);
+  bench("render_stream_ooo_16_suspense", 5_000, || {
+    let page = make_suspense_page(16, "");
+    let opts = ooo_opts.clone();
+    let total = rt.block_on(async move {
+      let mut s = render_stream_with_options(page, opts);
+      let mut n = 0usize;
+      while let Some(chunk) = s.next().await {
+        n += chunk.expect("chunk").len();
+      }
+      n
+    });
+    black_box(total);
+  });
+
+  let io_opts = RenderOptions::new().with_nonce("dGVzdG5vbmNlMTIzNDU2Nzg").with_streaming_mode(StreamingMode::InOrder);
+  bench("render_stream_in_order_16_suspense", 5_000, || {
+    let page = make_suspense_page(16, "");
+    let opts = io_opts.clone();
+    let total = rt.block_on(async move {
+      let mut s = render_stream_with_options(page, opts);
+      let mut n = 0usize;
+      while let Some(chunk) = s.next().await {
+        n += chunk.expect("chunk").len();
+      }
+      n
+    });
+    black_box(total);
+  });
+
+  const RAW_SLOT_HTML: &str = r#"<div class="card"><header><h3>Title</h3></header><p class="body">Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.</p><ul><li>One</li><li>Two</li><li>Three</li><li>Four</li></ul><footer><a href="/more">Read more</a></footer></div>"#;
+  bench("render_stream_ooo_raw_template_scan", 5_000, || {
+    let page = make_suspense_page(16, RAW_SLOT_HTML);
+    let opts = ooo_opts.clone();
+    let total = rt.block_on(async move {
+      let mut s = render_stream_with_options(page, opts);
+      let mut n = 0usize;
+      while let Some(chunk) = s.next().await {
+        n += chunk.expect("chunk").len();
+      }
+      n
+    });
+    black_box(total);
+  });
+
+  // 20: FragmentResponse conversion + HeadElement rendering
+  let frag_template = make_fragment_response();
+  bench("fragment_nodes_into_html_and_head", 10_000, || {
+    let resp = frag_template.clone();
+    let head_html = render_head_elements(&resp.head);
+    let html = resp.into_html().expect("into_html");
+    black_box((head_html.len(), matches!(html, Html::Fragment(_))));
+  });
+}

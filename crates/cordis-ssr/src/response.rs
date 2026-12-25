@@ -110,10 +110,87 @@ pub enum StreamingMode {
 
 type HeaderEntry = (u64, bool, String, String);
 
+const HEADER_SMALL_CAP: usize = 16;
+
+#[derive(Clone)]
+enum HeaderStore {
+  Small(Vec<(String, usize, Vec<HeaderEntry>)>),
+  Large(HashMap<String, (usize, Vec<HeaderEntry>)>),
+}
+
+impl Default for HeaderStore {
+  fn default() -> Self {
+    Self::Small(Vec::new())
+  }
+}
+
+impl HeaderStore {
+  fn get(&self, k: &str) -> Option<(usize, usize)> {
+    match self {
+      Self::Small(v) => v.iter().find(|(ek, _, _)| ek.as_str() == k).map(|(_, b, entries)| (*b, entries.len())),
+      Self::Large(m) => m.get(k).map(|(b, entries)| (*b, entries.len())),
+    }
+  }
+  fn upsert(&mut self, low_key: &str, entry_bytes: usize, seq: u64, name: String, value: String, replace: bool) {
+    let entry = (seq, replace, name, value);
+    match self {
+      Self::Small(v) => {
+        if let Some((_, bts, entries)) = v.iter_mut().find(|(ek, _, _)| ek.as_str() == low_key) {
+          if replace {
+            entries.clear();
+            *bts = entry_bytes;
+          } else {
+            *bts = bts.saturating_add(entry_bytes);
+          }
+          entries.push(entry);
+          return;
+        }
+        if v.len() < HEADER_SMALL_CAP {
+          v.push((low_key.to_owned(), entry_bytes, vec![entry]));
+          return;
+        }
+        let mut m = HashMap::with_capacity(v.len() * 2);
+        for (ek, bts, entries) in v.drain(..) {
+          m.insert(ek, (bts, entries));
+        }
+        m.insert(low_key.to_owned(), (entry_bytes, vec![entry]));
+        *self = Self::Large(m);
+      }
+      Self::Large(m) => {
+        if let Some((bts, entries)) = m.get_mut(low_key) {
+          if replace {
+            entries.clear();
+            *bts = entry_bytes;
+          } else {
+            *bts = bts.saturating_add(entry_bytes);
+          }
+          entries.push(entry);
+        } else {
+          m.insert(low_key.to_owned(), (entry_bytes, vec![entry]));
+        }
+      }
+    }
+  }
+  fn extend_entries<'a>(&'a self, dst: &mut Vec<&'a HeaderEntry>) {
+    match self {
+      Self::Small(v) => {
+        for (_, _, entries) in v {
+          dst.extend(entries.iter());
+        }
+      }
+      Self::Large(m) => {
+        for (_, entries) in m.values() {
+          dst.extend(entries.iter());
+        }
+      }
+    }
+  }
+}
+
 #[derive(Clone)]
 struct ResponseMetaState {
   status: Option<u16>,
-  headers: HashMap<String, (usize, Vec<HeaderEntry>)>,
+  headers: HeaderStore,
   next_seq: u64,
   count: usize,
   bytes: usize,
@@ -124,16 +201,23 @@ struct ResponseMetaState {
 
 impl Default for ResponseMetaState {
   fn default() -> Self {
-    Self { status: None, headers: HashMap::new(), next_seq: 0, count: 0, bytes: 0, sealed: false, max_headers: DEFAULT_MAX_RESPONSE_HEADERS, max_header_bytes: DEFAULT_MAX_RESPONSE_HEADER_BYTES }
+    Self {
+      status: None,
+      headers: HeaderStore::default(),
+      next_seq: 0,
+      count: 0,
+      bytes: 0,
+      sealed: false,
+      max_headers: DEFAULT_MAX_RESPONSE_HEADERS,
+      max_header_bytes: DEFAULT_MAX_RESPONSE_HEADER_BYTES,
+    }
   }
 }
 
 impl ResponseMetaState {
   fn sorted_entries(&self) -> Vec<&HeaderEntry> {
     let mut flat = Vec::with_capacity(self.count);
-    for (_, v) in self.headers.values() {
-      flat.extend(v.iter());
-    }
+    self.headers.extend_entries(&mut flat);
     flat.sort_unstable_by_key(|e| e.0);
     flat
   }
@@ -198,17 +282,12 @@ impl ResponseMeta {
       return false;
     }
     let mut low_buf = [0u8; DEFAULT_MAX_HEADER_NAME_BYTES];
-    let low_key = if name.bytes().any(|b| b.is_ascii_uppercase()) {
-      for (dst, &b) in low_buf.iter_mut().zip(name.as_bytes()) {
-        *dst = b.to_ascii_lowercase();
-      }
-      let Ok(s) = std::str::from_utf8(&low_buf[..name.len()]) else { return false };
-      s
-    } else {
-      name.as_str()
-    };
+    for (dst, &b) in low_buf.iter_mut().zip(name.as_bytes()) {
+      *dst = b.to_ascii_lowercase();
+    }
+    let Ok(low_key) = std::str::from_utf8(&low_buf[..name.len()]) else { return false };
     let entry_bytes = name.len().saturating_add(value.len());
-    let (drop_count, drop_bytes) = if replace { g.headers.get(low_key).map_or((0, 0), |(b, v)| (v.len(), *b)) } else { (0, 0) };
+    let (drop_count, drop_bytes) = if replace { g.headers.get(low_key).map_or((0, 0), |(b, len)| (len, b)) } else { (0, 0) };
     let new_count = g.count.saturating_sub(drop_count).saturating_add(1);
     let new_bytes = g.bytes.saturating_sub(drop_bytes).saturating_add(entry_bytes);
     if new_count > g.max_headers || new_bytes > g.max_header_bytes {
@@ -216,17 +295,7 @@ impl ResponseMeta {
     }
     let seq = g.next_seq;
     g.next_seq = g.next_seq.wrapping_add(1);
-    if let Some((bts, vec)) = g.headers.get_mut(low_key) {
-      if replace {
-        vec.clear();
-        *bts = entry_bytes;
-      } else {
-        *bts = bts.saturating_add(entry_bytes);
-      }
-      vec.push((seq, replace, name, value));
-    } else {
-      g.headers.insert(low_key.to_owned(), (entry_bytes, vec![(seq, replace, name, value)]));
-    }
+    g.headers.upsert(low_key, entry_bytes, seq, name, value, replace);
     (g.count, g.bytes) = (new_count, new_bytes);
     true
   }
@@ -236,6 +305,9 @@ impl ResponseMeta {
       && is_valid_http_token(&name)
       && is_valid_http_field_value(&value)
       && self.try_mutate(|g| Self::try_set_header_locked(g, name, value, replace))
+  }
+  pub(crate) fn append_validated_link_header(&self, value: String) -> bool {
+    value.len() <= DEFAULT_MAX_HEADER_VALUE_BYTES && self.try_mutate(|g| Self::try_set_header_locked(g, "link".into(), value, false))
   }
   pub fn insert_header(&self, name: impl Into<String>, value: impl Into<String>) -> bool {
     self.push_header(name.into(), value.into(), true)
