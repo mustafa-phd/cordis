@@ -123,6 +123,10 @@ impl CssTokenMatcher {
     Self { at: false, ident_len: 0, wait: 0, ident: [0; 17] }
   }
   #[inline]
+  const fn is_idle(&self) -> bool {
+    !self.at && self.ident_len == 0 && self.wait == 0
+  }
+  #[inline]
   fn feed(&mut self, c: u8) -> bool {
     if c == b'@' {
       (self.at, self.ident_len, self.wait) = (true, 0, 0);
@@ -131,11 +135,20 @@ impl CssTokenMatcher {
     if c.is_ascii_alphanumeric() || c == b'-' {
       self.wait = 0;
       let n = self.ident_len as usize;
+      if n == 0 && !matches!(c, b'-' | b'b' | b'c' | b'd' | b'e' | b'i' | b'j' | b'u' | b'v') {
+        self.ident_len = u8::MAX;
+        return false;
+      }
       if n < self.ident.len() {
         self.ident[n] = c;
-        self.ident_len = (n + 1) as u8;
-        let tok = &self.ident[..n + 1];
-        return (self.at && matches!(tok, b"import" | b"charset")) || tok == b"-moz-binding";
+        let new_len = n + 1;
+        self.ident_len = new_len as u8;
+        return match new_len {
+          6 => self.at && &self.ident[..6] == b"import",
+          7 => self.at && &self.ident[..7] == b"charset",
+          12 => &self.ident[..12] == b"-moz-binding",
+          _ => false,
+        };
       }
       self.ident_len = u8::MAX;
       return false;
@@ -148,10 +161,15 @@ impl CssTokenMatcher {
       if !c.is_ascii_whitespace() {
         self.wait = 0;
       }
-    } else if self.ident_len > 0 && self.ident_len <= self.ident.len() as u8 {
-      let expected = match &self.ident[..self.ident_len as usize] {
-        b"javascript" | b"vbscript" | b"data" | b"behavior" => b':',
-        b"expression" | b"url" | b"image-set" | b"-webkit-image-set" => b'(',
+    } else if self.ident_len >= 3 && self.ident_len <= self.ident.len() as u8 {
+      let expected = match self.ident_len {
+        3 if &self.ident[..3] == b"url" => b'(',
+        4 if &self.ident[..4] == b"data" => b':',
+        8 if matches!(&self.ident[..8], b"vbscript" | b"behavior") => b':',
+        9 if &self.ident[..9] == b"image-set" => b'(',
+        10 if &self.ident[..10] == b"javascript" => b':',
+        10 if &self.ident[..10] == b"expression" => b'(',
+        17 if &self.ident[..17] == b"-webkit-image-set" => b'(',
         _ => 0,
       };
       if expected != 0 {
@@ -166,6 +184,19 @@ impl CssTokenMatcher {
     self.ident_len = 0;
     false
   }
+}
+
+#[inline]
+fn find_css_comment_end(bytes: &[u8]) -> Option<usize> {
+  let mut pos = 0;
+  while let Some(off) = memchr(b'*', &bytes[pos..]) {
+    let star = pos + off;
+    if bytes.get(star + 1) == Some(&b'/') {
+      return Some(star);
+    }
+    pos = star + 1;
+  }
+  None
 }
 
 pub(crate) fn is_safe_head_style(css: &str) -> bool {
@@ -183,7 +214,7 @@ pub(crate) fn is_safe_head_style(css: &str) -> bool {
       if spaced.feed(b' ') {
         return false;
       }
-      let Some(end) = b[i + 2..].windows(2).position(|w| w == b"*/") else { return false };
+      let Some(end) = find_css_comment_end(&b[i + 2..]) else { return false };
       i += end + 4;
       continue;
     }
@@ -209,8 +240,16 @@ pub(crate) fn is_safe_head_style(css: &str) -> bool {
       i += 1;
       c.to_ascii_lowercase()
     };
-    if spaced.feed(ch) || (has_comment && stripped.feed(ch)) {
+    if spaced.feed(ch) {
       return false;
+    }
+    if has_comment {
+      if stripped.feed(ch) {
+        return false;
+      }
+      if spaced.is_idle() && stripped.is_idle() {
+        has_comment = false;
+      }
     }
   }
   quote == 0

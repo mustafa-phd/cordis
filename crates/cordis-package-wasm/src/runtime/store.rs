@@ -513,11 +513,10 @@ impl WasmStoreState {
     check
   }
 
-  pub(super) fn ensure_wire(&mut self) -> Option<Arc<Wire>> {
+  pub(super) fn ensure_wire_init(&mut self) {
     if self.wire.is_none() {
       self.wire = Wire::for_context(&self.root_ctx).ok();
     }
-    self.wire.clone()
   }
 
   pub(super) fn host_emit_slice(&self, wire: Option<&Wire>, topic: &str, payload: &[u8], next_hops: u8) -> Result<u32, String> {
@@ -662,14 +661,15 @@ pub(super) fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtim
       }
       return Ok((Err(err),));
     }
-    let wire = store.data_mut().ensure_wire();
+    store.data_mut().ensure_wire_init();
     let topic_str = topic.to_str(&store)?;
     let payload_slice = payload.as_le_slice(&store);
-    let next_hops = match store.data().validate_host_emit(&topic_str, payload_slice.len()) {
+    let state = store.data();
+    let next_hops = match state.validate_host_emit(&topic_str, payload_slice.len()) {
       Ok(h) => h,
       Err(err) => return Ok((Err(err),)),
     };
-    Ok((store.data().host_emit_slice(wire.as_deref(), &topic_str, payload_slice, next_hops),))
+    Ok((state.host_emit_slice(state.wire.as_deref(), &topic_str, payload_slice, next_hops),))
   })?;
   inst.func_wrap_async("call", |mut store, (service, method, payload): (WasmStr, WasmStr, WasmList<u8>)| {
     Box::new(async move {
@@ -681,16 +681,17 @@ pub(super) fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtim
         let svc_str = service.to_str(&store)?;
         let meth_str = method.to_str(&store)?;
         let payload_slice = payload.as_le_slice(&store);
-        if let Err(err) = store.data().validate_host_call(&svc_str, &meth_str, payload_slice.len()) {
+        let state = store.data();
+        if let Err(err) = state.validate_host_call(&svc_str, &meth_str, payload_slice.len()) {
           return Ok((Err(err),));
         }
-        let cached = if cacheable { store.data().service_cache.get(svc_str.as_ref()).cloned() } else { None };
-        if let Some(ref svc) = cached
-          && let Some(res) = svc.dispatch_sync_borrowed(&store.data().caller_context, &meth_str, payload_slice)
+        let cached_ref = if cacheable { state.service_cache.get(svc_str.as_ref()) } else { None };
+        if let Some(svc) = cached_ref
+          && let Some(res) = svc.dispatch_sync_borrowed(&state.caller_context, &meth_str, payload_slice)
         {
-          return Ok((res.and_then(|resp| store.data().check_payload_size(resp.len()).map(|()| resp)),));
+          return Ok((res.and_then(|resp| state.check_payload_size(resp.len()).map(|()| resp)),));
         }
-        (cached, svc_str.into_owned(), meth_str.into_owned())
+        (cached_ref.cloned(), svc_str.into_owned(), meth_str.into_owned())
       };
       let svc = match cached_svc {
         Some(svc) => svc,

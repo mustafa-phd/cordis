@@ -48,8 +48,14 @@ pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
         Ok::<_, String>(KvCompareAndSwapResponse { result: store.compare_and_swap(req.store, req.key, req.expected_version, req.value, req.ttl_ms)? })
       },
       "get_many" (req: KvGetManyRequest) => {
+        struct SharedSliceList<'a>(&'a [Option<std::sync::Arc<[u8]>>]);
+        impl serde::Serialize for SharedSliceList<'_> {
+          fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.collect_seq(self.0.iter().map(|v| v.as_deref()))
+          }
+        }
         let shared = store.get_many_bounded(&req.store, &req.keys, max_bytes)?;
-        encode_rpc_bounded(&(shared.iter().map(|v| v.as_deref()).collect::<Vec<_>>(),), max_bytes)
+        encode_rpc_bounded(&(SharedSliceList(&shared),), max_bytes)
       },
       "set_many" (req: KvSetManyRequest) -> store.set_many(req.store, req.entries, Some(max_bytes)),
       "delete_many" (req: KvDeleteManyRequest) -> Ok::<_, String>(KvDeleteManyResponse { deleted: store.delete_many(&req.store, &req.keys)? }),
