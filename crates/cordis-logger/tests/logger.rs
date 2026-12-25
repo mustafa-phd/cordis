@@ -2853,3 +2853,240 @@ fn exporter_status_over_32_threads_concurrency_no_lost_updates() {
   svc.logger("probe").info(vec!["fail-final".into()]);
   assert_eq!(obs.error_reports(), ROUNDS + 1, "post-recovery failure after >32-thread concurrency must never be lost");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_subprocess_with_timeout(cmd: &mut Command, timeout: Duration) -> std::process::Output {
+  let child = cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+  let (tx, rx) = mpsc::sync_channel(1);
+  let waiter = std::thread::spawn(move || {
+    let _ = tx.send(child.wait_with_output());
+  });
+  match rx.recv_timeout(timeout) {
+    Ok(res) => {
+      waiter.join().unwrap();
+      res.unwrap()
+    }
+    Err(_) => panic!("subprocess timed out after {timeout:?}"),
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn shared_console_exporter_flushes_on_drop_without_explicit_flush_in_subprocess() {
+  const CHILD_ENV: &str = "CORDIS_TEST_SHARED_CONSOLE_DROP_FLUSH_CHILD";
+  const COUNT: usize = 24;
+
+  if std::env::var_os(CHILD_ENV).is_some() {
+    println!();
+    {
+      let cfg = ExporterConfig::new().with_timestamps(false).with_default_level(LoggerLevel::Trace.as_u8());
+      let exp = ConsoleExporter::with_config(cfg);
+      for i in 0..COUNT {
+        exp.export(&make_msg((i * 2 + 1) as u64, 1_700_000_000_000 + i as u64, "shdrop", LoggerType::Info, &format!("shared-out-{i:02}"))).unwrap();
+        let err_kind = if i % 2 == 0 { LoggerType::Warn } else { LoggerType::Error };
+        exp.export(&make_msg((i * 2 + 2) as u64, 1_700_000_000_000 + i as u64, "shdrop", err_kind, &format!("shared-err-{i:02}"))).unwrap();
+      }
+      assert_eq!(exp.dropped_count(), 0);
+      // Drop without calling flush().
+    }
+    {
+      let svc = LoggerService::new();
+      svc.refresh_env_log_filter_from(|_| None);
+      let log = svc.logger("shsvc");
+      log.info(vec!["svc-final-info".into()]);
+      log.warn(vec!["svc-final-warn".into()]);
+      log.error(vec!["svc-final-error".into()]);
+      // Drop LoggerService and its default ConsoleExporter without calling flush().
+    }
+    std::process::exit(0);
+  }
+
+  let exe = std::env::current_exe().unwrap();
+  let mut cmd = Command::new(exe);
+  cmd.args(["--exact", "shared_console_exporter_flushes_on_drop_without_explicit_flush_in_subprocess", "--nocapture", "--test-threads=1"]).env(CHILD_ENV, "1");
+  let output = run_subprocess_with_timeout(&mut cmd, Duration::from_secs(15));
+  assert!(output.status.success(), "subprocess failed: status={:?}, stderr={}", output.status, String::from_utf8_lossy(&output.stderr));
+
+  let stdout = String::from_utf8(output.stdout).unwrap();
+  let stderr = String::from_utf8(output.stderr).unwrap();
+  for i in 0..COUNT {
+    let expected_out = format!("[I] shdrop shared-out-{i:02}");
+    assert!(stdout.lines().any(|line| line == expected_out), "missing stdout record {expected_out:?} in:\n{stdout}");
+    let expected_err = if i % 2 == 0 { format!("[W] shdrop shared-err-{i:02}") } else { format!("[E] shdrop shared-err-{i:02}") };
+    assert!(stderr.lines().any(|line| line == expected_err), "missing stderr record {expected_err:?} in:\n{stderr}");
+  }
+  assert!(stdout.lines().any(|line| line.ends_with("[I] shsvc svc-final-info")), "missing default LoggerService info line in:\n{stdout}");
+  assert!(stderr.lines().any(|line| line.ends_with("[W] shsvc svc-final-warn")), "missing default LoggerService warn line in:\n{stderr}");
+  assert!(stderr.lines().any(|line| line.ends_with("[E] shsvc svc-final-error")), "missing default LoggerService error line in:\n{stderr}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn shared_console_exporter_full_queue_drop_flushes_without_deadlock_in_subprocess() {
+  const CHILD_ENV: &str = "CORDIS_TEST_SHARED_CONSOLE_SAT_DROP_CHILD";
+  const COUNTS_ENV: &str = "CORDIS_TEST_SHARED_CONSOLE_SAT_COUNTS";
+
+  if std::env::var_os(CHILD_ENV).is_some() {
+    println!();
+    let counts_path = std::env::var_os(COUNTS_ENV).unwrap();
+    let accepted_out = Arc::new(AtomicU64::new(0));
+    let accepted_err = Arc::new(AtomicU64::new(0));
+    let dropped = Arc::new(AtomicU64::new(0));
+    {
+      let exp = Arc::new(ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false)));
+      const THREADS: usize = 8;
+      const PER_THREAD: usize = 768;
+      let barrier = Arc::new(Barrier::new(THREADS));
+      let pad = "S".repeat(512);
+      let handles: Vec<_> = (0..THREADS)
+        .map(|t| {
+          let (exp, b, out_c, err_c, drop_c, pad) = (Arc::clone(&exp), Arc::clone(&barrier), Arc::clone(&accepted_out), Arc::clone(&accepted_err), Arc::clone(&dropped), pad.clone());
+          std::thread::spawn(move || {
+            b.wait();
+            for i in 0..PER_THREAD {
+              let sn = (t * PER_THREAD + i + 1) as u64;
+              let is_err = i % 4 == 0;
+              let kind = if is_err { LoggerType::Error } else { LoggerType::Info };
+              match exp.export(&make_msg(sn, sn, "shsat", kind, &format!("t{t}-i{i:04}-{pad}"))) {
+                Ok(()) => {
+                  if is_err {
+                    err_c.fetch_add(1, Ordering::Relaxed);
+                  } else {
+                    out_c.fetch_add(1, Ordering::Relaxed);
+                  }
+                }
+                Err(_) => {
+                  drop_c.fetch_add(1, Ordering::Relaxed);
+                }
+              }
+            }
+          })
+        })
+        .collect();
+      for h in handles {
+        h.join().unwrap();
+      }
+      assert_eq!(exp.dropped_count(), dropped.load(Ordering::Acquire));
+      // Drop exp without calling flush() while the shared queue is under heavy/full-queue load.
+    }
+    let summary = format!("{}\n{}\n", accepted_out.load(Ordering::Acquire), accepted_err.load(Ordering::Acquire));
+    std::fs::write(counts_path, summary).unwrap();
+    std::process::exit(0);
+  }
+
+  let dir = TempDir::new("shared-console-sat");
+  let counts_path = dir.path().join("counts.txt");
+  let exe = std::env::current_exe().unwrap();
+  let mut cmd = Command::new(exe);
+  cmd.args(["--exact", "shared_console_exporter_full_queue_drop_flushes_without_deadlock_in_subprocess", "--nocapture", "--test-threads=1"]).env(CHILD_ENV, "1").env(COUNTS_ENV, &counts_path);
+  let output = run_subprocess_with_timeout(&mut cmd, Duration::from_secs(20));
+  assert!(output.status.success(), "subprocess failed: status={:?}, stderr={}", output.status, String::from_utf8_lossy(&output.stderr));
+
+  let raw_counts = std::fs::read_to_string(&counts_path).unwrap();
+  let mut lines = raw_counts.lines();
+  let expected_out: usize = lines.next().unwrap().parse().unwrap();
+  let expected_err: usize = lines.next().unwrap().parse().unwrap();
+  assert!(expected_out > 0 && expected_err > 0, "expected accepted stdout/stderr records");
+
+  let actual_out = std::str::from_utf8(&output.stdout).unwrap().lines().filter(|l| l.starts_with("[I] shsat ")).count();
+  let actual_err = std::str::from_utf8(&output.stderr).unwrap().lines().filter(|l| l.starts_with("[E] shsat ")).count();
+  assert_eq!(actual_out, expected_out, "all accepted stdout records must flush before exit");
+  assert_eq!(actual_err, expected_err, "all accepted stderr records must flush before exit");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dropping_one_shared_console_exporter_flushes_while_sibling_continues_logging() {
+  const CHILD_ENV: &str = "CORDIS_TEST_SHARED_CONSOLE_SIBLING_CHILD";
+
+  if std::env::var_os(CHILD_ENV).is_some() {
+    println!();
+    let exp_a = ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false));
+    let exp_b = ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false));
+
+    exp_a.export(&make_msg(1, 1, "sib", LoggerType::Info, "a-out-1")).unwrap();
+    exp_a.export(&make_msg(2, 2, "sib", LoggerType::Error, "a-err-1")).unwrap();
+    exp_b.export(&make_msg(3, 3, "sib", LoggerType::Info, "b-out-before")).unwrap();
+    exp_b.export(&make_msg(4, 4, "sib", LoggerType::Warn, "b-err-before")).unwrap();
+
+    // Drop exp_a without calling flush(); STDIO_WORKER must flush and stay open.
+    drop(exp_a);
+
+    exp_b.export(&make_msg(5, 5, "sib", LoggerType::Info, "b-out-after")).unwrap();
+    exp_b.export(&make_msg(6, 6, "sib", LoggerType::Warn, "b-err-after")).unwrap();
+    exp_b.flush();
+    assert_eq!(exp_b.dropped_count(), 0);
+    assert_eq!(exp_b.last_error(), None);
+
+    let exp_c = ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false));
+    exp_c.export(&make_msg(7, 7, "sib", LoggerType::Info, "c-out-after")).unwrap();
+    exp_c.export(&make_msg(8, 8, "sib", LoggerType::Error, "c-err-after")).unwrap();
+    assert_eq!(exp_c.dropped_count(), 0);
+    assert_eq!(exp_c.last_error(), None);
+    drop(exp_b);
+    drop(exp_c);
+    std::process::exit(0);
+  }
+
+  let exe = std::env::current_exe().unwrap();
+  let mut cmd = Command::new(exe);
+  cmd.args(["--exact", "dropping_one_shared_console_exporter_flushes_while_sibling_continues_logging", "--nocapture", "--test-threads=1"]).env(CHILD_ENV, "1");
+  let output = run_subprocess_with_timeout(&mut cmd, Duration::from_secs(15));
+  assert!(output.status.success(), "subprocess failed: status={:?}, stderr={}", output.status, String::from_utf8_lossy(&output.stderr));
+
+  let stdout_lines: Vec<&str> = std::str::from_utf8(&output.stdout).unwrap().lines().filter(|l| l.contains(" sib ")).collect();
+  let stderr_lines: Vec<&str> = std::str::from_utf8(&output.stderr).unwrap().lines().filter(|l| l.contains(" sib ")).collect();
+  assert_eq!(stdout_lines, vec!["[I] sib a-out-1", "[I] sib b-out-before", "[I] sib b-out-after", "[I] sib c-out-after"]);
+  assert_eq!(stderr_lines, vec!["[E] sib a-err-1", "[W] sib b-err-before", "[W] sib b-err-after", "[E] sib c-err-after"]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn unused_default_console_exporter_drops_without_spawning_shared_worker() {
+  const CHILD_ENV: &str = "CORDIS_TEST_UNUSED_DEFAULT_CONSOLE_CHILD";
+
+  if std::env::var_os(CHILD_ENV).is_some() {
+    #[cfg(target_os = "linux")]
+    let has_shared_console_worker = || {
+      std::fs::read_dir("/proc/self/task").unwrap().flatten().filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok()).any(|name| {
+        let name = name.trim();
+        name == "cordis-console-0" || name == "cordis-console-"
+      })
+    };
+
+    #[cfg(target_os = "linux")]
+    assert!(!has_shared_console_worker(), "unexpected pre-existing cordis-console-0 worker thread");
+
+    let exp = ConsoleExporter::new();
+    let svc = LoggerService::new();
+    assert_eq!(exp.dropped_count(), 0);
+    assert_eq!(exp.last_error(), None);
+    exp.flush();
+    svc.flush();
+
+    #[cfg(target_os = "linux")]
+    assert!(!has_shared_console_worker(), "unused default ConsoleExporter must not spawn cordis-console-0");
+
+    drop(exp);
+    drop(svc);
+
+    #[cfg(target_os = "linux")]
+    assert!(!has_shared_console_worker(), "dropping unused default ConsoleExporter must not spawn cordis-console-0");
+
+    // Verify the detector observes the worker once a default exporter actually writes.
+    let active = ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false));
+    active.export(&make_msg(1, 1, "lazy", LoggerType::Info, "spawn-now")).unwrap();
+    active.flush();
+    #[cfg(target_os = "linux")]
+    assert!(has_shared_console_worker(), "writing to default ConsoleExporter must spawn cordis-console-0");
+    drop(active);
+
+    std::process::exit(0);
+  }
+
+  let exe = std::env::current_exe().unwrap();
+  let mut cmd = Command::new(exe);
+  cmd.args(["--exact", "unused_default_console_exporter_drops_without_spawning_shared_worker", "--nocapture", "--test-threads=1"]).env(CHILD_ENV, "1");
+  let output = run_subprocess_with_timeout(&mut cmd, Duration::from_secs(15));
+  assert!(output.status.success(), "subprocess failed: status={:?}, stderr={}", output.status, String::from_utf8_lossy(&output.stderr));
+}
