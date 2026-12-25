@@ -441,15 +441,24 @@ impl PolicyIndex {
         while lcp > 0 && !entries[0].0.is_char_boundary(lcp) {
           lcp -= 1;
         }
-        let first_rem = entries[0].1.as_bytes()[lcp..].iter().filter(|&&b| b == b'/').count();
-        if entries.iter().all(|(_, t, _)| t.len() >= lcp && t.as_bytes()[lcp..].iter().filter(|&&b| b == b'/').count() == first_rem) {
-          let common = entries[0].0[..lcp].to_owned();
-          let mut map = FastHashMap::with_capacity_and_hasher(entries.len(), Default::default());
-          for (_, trimmed, e) in entries {
-            map.insert(trimmed[lcp..].to_owned(), e);
+        fn key_of(s: &str) -> &str {
+          s.strip_suffix('/').unwrap_or(s)
+        }
+        let first_key = key_of(&entries[0].0);
+        if first_key.len() >= lcp {
+          let first_rem = first_key.as_bytes()[lcp..].iter().filter(|&&b| b == b'/').count();
+          if entries.iter().all(|(s, _, _)| {
+            let k = key_of(s);
+            k.len() >= lcp && k.as_bytes()[lcp..].iter().filter(|&&b| b == b'/').count() == first_rem
+          }) {
+            let common = entries[0].0[..lcp].to_owned();
+            let mut map = FastHashMap::with_capacity_and_hasher(entries.len(), Default::default());
+            for (slash_pre, _, e) in entries {
+              map.insert(key_of(&slash_pre)[lcp..].to_owned(), e);
+            }
+            self.fast = PolicyFastPath::DisjointFixedDepth { common, rem_slashes: first_rem, entries: map };
+            return;
           }
-          self.fast = PolicyFastPath::DisjointFixedDepth { common, rem_slashes: first_rem, entries: map };
-          return;
         }
         let (mut prefixes, mut vals) = (Vec::with_capacity(entries.len()), Vec::with_capacity(entries.len()));
         for (slash_pre, _, e) in entries {

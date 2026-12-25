@@ -254,89 +254,58 @@ fn system_time_to_ms(t: SystemTime) -> i64 {
     Err(e) => i64::try_from(e.duration().as_millis()).map_or(i64::MIN, |v| -v),
   }
 }
+#[cfg(unix)]
+fn build_stats(et: EntryType, raw_len: u64, birthtime_ms: Option<i64>, mode: u32, di: (u64, u64), mtime: (i64, i64), atime: (i64, i64)) -> Stats {
+  let len = if et == EntryType::File { raw_len } else { 0 };
+  Stats {
+    entry_type: et,
+    size: len,
+    mtime_ms: unix_ts_to_ms(mtime.0, mtime.1),
+    atime_ms: Some(unix_ts_to_ms(atime.0, atime.1)),
+    birthtime_ms,
+    mode: Some(mode & 0o7777),
+    version: (et == EntryType::File).then(|| version_str_nanos(len, unix_ts_to_nanos(mtime.0, mtime.1), Some(di))),
+    dev: Some(di.0),
+    ino: Some(di.1),
+  }
+}
+#[cfg(not(unix))]
+fn build_stats(et: EntryType, raw_len: u64, birthtime_ms: Option<i64>, readonly: bool, modified: Option<SystemTime>, atime_ms: Option<i64>) -> Stats {
+  let len = if et == EntryType::File { raw_len } else { 0 };
+  Stats {
+    entry_type: et,
+    size: len,
+    mtime_ms: modified.map_or(0, system_time_to_ms),
+    atime_ms,
+    birthtime_ms,
+    mode: Some(if readonly { 0o444 } else { 0o666 }),
+    version: (et == EntryType::File).then(|| version_str(len, modified, None)),
+    dev: None,
+    ino: None,
+  }
+}
 pub(super) fn std_to_stats(m: &Metadata) -> Stats {
   let ft = m.file_type();
-  let et = entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink());
-  let birthtime_ms = m.created().ok().map(system_time_to_ms);
+  let (et, bt) = (entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink()), m.created().ok().map(system_time_to_ms));
   #[cfg(unix)]
-  {
-    let (mode, di) = (m.mode() & 0o7777, (m.dev(), m.ino()));
-    let (mtime_sec, mtime_nsec) = (m.mtime(), m.mtime_nsec());
-    let mtime_ms = unix_ts_to_ms(mtime_sec, mtime_nsec);
-    let atime_ms = Some(unix_ts_to_ms(m.atime(), m.atime_nsec()));
-    let len = if et == EntryType::File { m.len() } else { 0 };
-    Stats {
-      entry_type: et,
-      size: len,
-      mtime_ms,
-      atime_ms,
-      birthtime_ms,
-      mode: Some(mode),
-      version: (et == EntryType::File).then(|| version_str_nanos(len, unix_ts_to_nanos(mtime_sec, mtime_nsec), Some(di))),
-      dev: Some(di.0),
-      ino: Some(di.1),
-    }
-  }
+  return build_stats(et, m.len(), bt, m.mode(), (m.dev(), m.ino()), (m.mtime(), m.mtime_nsec()), (m.atime(), m.atime_nsec()));
   #[cfg(not(unix))]
-  {
-    let mode = if m.permissions().readonly() { 0o444 } else { 0o666 };
-    let modified = m.modified().ok();
-    let atime_ms = m.accessed().ok().map(system_time_to_ms);
-    let mtime_ms = modified.map_or(0, system_time_to_ms);
-    Stats {
-      entry_type: et,
-      size: if et == EntryType::File { m.len() } else { 0 },
-      mtime_ms,
-      atime_ms,
-      birthtime_ms,
-      mode: Some(mode),
-      version: (et == EntryType::File).then(|| version_str(m.len(), modified, None)),
-      dev: None,
-      ino: None,
-    }
-  }
+  build_stats(et, m.len(), bt, m.permissions().readonly(), m.modified().ok(), m.accessed().ok().map(system_time_to_ms))
 }
 pub(super) fn cap_to_stats(m: &CapMetadata) -> Stats {
   let ft = m.file_type();
-  let et = entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink());
-  let birthtime_ms = m.created().ok().map(cap_std::time::SystemTime::into_std).map(system_time_to_ms);
+  let (et, bt) = (entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink()), m.created().ok().map(cap_std::time::SystemTime::into_std).map(system_time_to_ms));
   #[cfg(unix)]
-  {
-    let (mode, di) = (m.mode() & 0o7777, (m.dev(), m.ino()));
-    let (mtime_sec, mtime_nsec) = (m.mtime(), m.mtime_nsec());
-    let mtime_ms = unix_ts_to_ms(mtime_sec, mtime_nsec);
-    let atime_ms = Some(unix_ts_to_ms(m.atime(), m.atime_nsec()));
-    let len = if et == EntryType::File { m.len() } else { 0 };
-    Stats {
-      entry_type: et,
-      size: len,
-      mtime_ms,
-      atime_ms,
-      birthtime_ms,
-      mode: Some(mode),
-      version: (et == EntryType::File).then(|| version_str_nanos(len, unix_ts_to_nanos(mtime_sec, mtime_nsec), Some(di))),
-      dev: Some(di.0),
-      ino: Some(di.1),
-    }
-  }
+  return build_stats(et, m.len(), bt, m.mode(), (m.dev(), m.ino()), (m.mtime(), m.mtime_nsec()), (m.atime(), m.atime_nsec()));
   #[cfg(not(unix))]
-  {
-    let mode = if m.permissions().readonly() { 0o444 } else { 0o666 };
-    let modified = m.modified().ok().map(cap_std::time::SystemTime::into_std);
-    let atime_ms = m.accessed().ok().map(cap_std::time::SystemTime::into_std).map(system_time_to_ms);
-    let mtime_ms = modified.map_or(0, system_time_to_ms);
-    Stats {
-      entry_type: et,
-      size: if et == EntryType::File { m.len() } else { 0 },
-      mtime_ms,
-      atime_ms,
-      birthtime_ms,
-      mode: Some(mode),
-      version: (et == EntryType::File).then(|| version_str(m.len(), modified, None)),
-      dev: None,
-      ino: None,
-    }
-  }
+  build_stats(
+    et,
+    m.len(),
+    bt,
+    m.permissions().readonly(),
+    m.modified().ok().map(cap_std::time::SystemTime::into_std),
+    m.accessed().ok().map(cap_std::time::SystemTime::into_std).map(system_time_to_ms),
+  )
 }
 pub(super) fn cap_meta(dir: &CapDir, rel: &Path, follow: bool) -> io::Result<CapMetadata> {
   if rel.as_os_str().is_empty() {

@@ -1,14 +1,18 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "memory")]
 use std::collections::BTreeMap;
 use std::hint::black_box;
+#[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cordis_fs::{
-  CompiledWatchFilter, Fs, FsIntercept, FsPermissionSet, FsPolicy, GlobMatcher, MemoryFs, MemoryTree, StatOptions, WalkOptions, WatchFilter, assert_location, decode_percent_strict, is_url,
-  resolve_path,
-};
+use cordis_fs::{CompiledWatchFilter, FsIntercept, FsPermissionSet, FsPolicy, GlobMatcher, WatchFilter, assert_location, decode_percent_strict, is_url, resolve_path};
+#[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
+use cordis_fs::{Fs, StatOptions};
+#[cfg(feature = "memory")]
+use cordis_fs::{MemoryFs, MemoryTree, WalkOptions};
+#[cfg(feature = "memory")]
 use futures_util::StreamExt;
 use url::Url;
 
@@ -31,6 +35,7 @@ fn bench(name: &str, iters: u32, mut f: impl FnMut()) {
   println!("{name:<42} {ns_per_op:>10.1} ns/op  (median of {SAMPLES} x {iters})");
 }
 
+#[cfg(feature = "memory")]
 fn build_memory_tree(pkgs: usize, files_per_pkg: usize) -> BTreeMap<String, MemoryTree> {
   let mut root = BTreeMap::new();
   for p in 0..pkgs {
@@ -112,68 +117,73 @@ fn perf_bench_round3() {
     black_box(wf.matches(black_box("crates/cordis-fs/src/local/confinement.txt"), false));
   });
 
-  // 12-18: MemoryFs async operations
+  #[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
   let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
-  let mem = Arc::new(MemoryFs::new());
-  mem.populate("memory:///", &build_memory_tree(10, 20)).expect("populate");
-  let fs = Fs::new();
-  let _guard = fs.mount("memory:", mem).expect("mount");
 
-  let mem_file = Url::parse("memory:///pkg_05/src/mod_10.rs").expect("mem_file");
-  bench("memory_read_bytes", 100_000, || {
-    let b = rt.block_on(fs.read_bytes(&mem_file)).expect("read");
-    black_box(b);
-  });
+  // 12-18: MemoryFs async operations
+  #[cfg(feature = "memory")]
+  {
+    let mem = Arc::new(MemoryFs::new());
+    mem.populate("memory:///", &build_memory_tree(10, 20)).expect("populate");
+    let fs = Fs::new();
+    let _guard = fs.mount("memory:", mem).expect("mount");
 
-  let payload = vec![b'a'; 256];
-  bench("memory_write_bytes_overwrite", 50_000, || {
-    let r = rt.block_on(fs.write_file(&mem_file, payload.clone())).expect("write");
-    black_box(r);
-  });
-
-  bench("memory_stat", 100_000, || {
-    let s = rt.block_on(fs.stat(&mem_file)).expect("stat");
-    black_box(s);
-  });
-
-  let tmp_dir = Url::parse("memory:///pkg_05/src/tmp_bench_dir").expect("tmp_dir");
-  bench("memory_mkdir_remove_cycle", 50_000, || {
-    rt.block_on(fs.mkdir(&tmp_dir)).expect("mkdir");
-    rt.block_on(fs.remove(&tmp_dir)).expect("remove");
-  });
-
-  let batch_urls: Vec<Url> = (0..64).map(|i| Url::parse(&format!("memory:///pkg_{:02}/src/mod_{:02}.{}", i / 20, i % 20, if (i % 20) % 2 == 0 { "rs" } else { "md" })).expect("u")).collect();
-  bench("memory_resolve_and_stat_batch_64", 2_000, || {
-    let res = rt.block_on(fs.resolve_and_stat_batch(&batch_urls, StatOptions::default())).expect("batch");
-    black_box(res);
-  });
-
-  let mem_root = Url::parse("memory:///").expect("mem_root");
-  bench("memory_walk_tree_200", 500, || {
-    let count = rt.block_on(async {
-      let mut st = fs.walk(&mem_root);
-      let mut n = 0usize;
-      while let Some(item) = st.next().await {
-        black_box(item.expect("entry"));
-        n += 1;
-      }
-      n
+    let mem_file = Url::parse("memory:///pkg_05/src/mod_10.rs").expect("mem_file");
+    bench("memory_read_bytes", 100_000, || {
+      let b = rt.block_on(fs.read_bytes(&mem_file)).expect("read");
+      black_box(b);
     });
-    assert!(count >= 200);
-  });
 
-  bench("memory_glob_subtree_pruned", 1_000, || {
-    let count = rt.block_on(async {
-      let mut st = fs.glob_with(&mem_root, ["pkg_00/**/*.rs"], WalkOptions::default());
-      let mut n = 0usize;
-      while let Some(item) = st.next().await {
-        black_box(item.expect("entry"));
-        n += 1;
-      }
-      n
+    let payload = vec![b'a'; 256];
+    bench("memory_write_bytes_overwrite", 50_000, || {
+      let r = rt.block_on(fs.write_file(&mem_file, payload.clone())).expect("write");
+      black_box(r);
     });
-    assert_eq!(count, 10);
-  });
+
+    bench("memory_stat", 100_000, || {
+      let s = rt.block_on(fs.stat(&mem_file)).expect("stat");
+      black_box(s);
+    });
+
+    let tmp_dir = Url::parse("memory:///pkg_05/src/tmp_bench_dir").expect("tmp_dir");
+    bench("memory_mkdir_remove_cycle", 50_000, || {
+      rt.block_on(fs.mkdir(&tmp_dir)).expect("mkdir");
+      rt.block_on(fs.remove(&tmp_dir)).expect("remove");
+    });
+
+    let batch_urls: Vec<Url> = (0..64).map(|i| Url::parse(&format!("memory:///pkg_{:02}/src/mod_{:02}.{}", i / 20, i % 20, if (i % 20) % 2 == 0 { "rs" } else { "md" })).expect("u")).collect();
+    bench("memory_resolve_and_stat_batch_64", 2_000, || {
+      let res = rt.block_on(fs.resolve_and_stat_batch(&batch_urls, StatOptions::default())).expect("batch");
+      black_box(res);
+    });
+
+    let mem_root = Url::parse("memory:///").expect("mem_root");
+    bench("memory_walk_tree_200", 500, || {
+      let count = rt.block_on(async {
+        let mut st = fs.walk(&mem_root);
+        let mut n = 0usize;
+        while let Some(item) = st.next().await {
+          black_box(item.expect("entry"));
+          n += 1;
+        }
+        n
+      });
+      assert!(count >= 200);
+    });
+
+    bench("memory_glob_subtree_pruned", 1_000, || {
+      let count = rt.block_on(async {
+        let mut st = fs.glob_with(&mem_root, ["pkg_00/**/*.rs"], WalkOptions::default());
+        let mut n = 0usize;
+        while let Some(item) = st.next().await {
+          black_box(item.expect("entry"));
+          n += 1;
+        }
+        n
+      });
+      assert_eq!(count, 10);
+    });
+  }
 
   // 19-22: LocalFs confined operations
   #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]

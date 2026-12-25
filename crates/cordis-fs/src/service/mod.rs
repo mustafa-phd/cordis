@@ -5,6 +5,8 @@ mod walk;
 
 pub use file_ref::{FileRef, WriteSource};
 pub use mount::MountGuard;
+#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+pub(crate) use walk::{WalkCore, WalkFrame, WalkTask};
 
 use crate::{
   BoxFuture, ByteStream, CopyOptions, DirEntryStream, EntryType, FileTimes, FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, FsProvider, FsResult, MkdirOptions, OpContext, PathInput,
@@ -517,7 +519,10 @@ impl Fs {
     let res = m.provider.resolve_and_stat(c, fl, &ctx).await.map_err(|e| self.redact_err(e, &u, FsPermissionSet::READ, "resolve_and_stat"))?;
     self.check_policy(&res.url, FsPermissionSet::READ, "resolve_and_stat").map(|()| res)
   }
-  pub async fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions) -> FsResult<Vec<FsResult<ResolveAndStatResult>>> {
+  async fn run_resolve_batch<T>(
+    &self, urls: &[Url], opts: StatOptions, op: &str, need_read: bool, url_of: impl Fn(&T) -> &Url,
+    run: impl for<'a> Fn(&'a dyn FsProvider, &'a [Url], &'a OpContext) -> BoxFuture<'a, Vec<FsResult<T>>>,
+  ) -> FsResult<Vec<FsResult<T>>> {
     if urls.is_empty() {
       return Ok(Vec::new());
     }
@@ -526,9 +531,12 @@ impl Fs {
       let st = read(&self.inner.state);
       for (idx, u) in urls.iter().enumerate() {
         assert_location(u)?;
-        let root = conf_root(self.policy.as_deref(), u, u, FsPermissionSet::READ, "resolve_and_stat_batch")?;
+        let root = conf_root(self.policy.as_deref(), u, u, FsPermissionSet::READ, op)?;
         let m = st.mounts.match_url_ref(u).ok_or_else(|| fserr(FsErrorCode::NoProvider, u, format!("no provider for {u}")))?;
-        m.require_op(|o| o.stat, "resolve_and_stat_batch", u)?;
+        m.require_op(|o| o.stat, op, u)?;
+        if need_read {
+          m.require_op(|o| o.read, op, u)?;
+        }
         if let Some(last) = runs.last_mut()
           && last.0.id == m.id
           && last.1 == root
@@ -539,9 +547,9 @@ impl Fs {
         }
       }
     }
-    let check = |item: Option<FsResult<ResolveAndStatResult>>, u: &Url| match item {
-      Some(Ok(r)) => self.check_policy(&r.url, FsPermissionSet::READ, "resolve_and_stat_batch").map(|()| r),
-      Some(Err(e)) => Err(self.redact_err(e, u, FsPermissionSet::READ, "resolve_and_stat_batch")),
+    let check = |item: Option<FsResult<T>>, u: &Url| match item {
+      Some(Ok(r)) => self.check_policy(url_of(&r), FsPermissionSet::READ, op).map(|()| r),
+      Some(Err(e)) => Err(self.redact_err(e, u, FsPermissionSet::READ, op)),
       None => Err(fserr(FsErrorCode::Unknown, u, "provider returned short batch")),
     };
     let mut out = Vec::with_capacity(urls.len());
@@ -550,63 +558,22 @@ impl Fs {
       if self.policy.is_some() && m.provider.supported_ops().realpath && (root.is_none() || !m.provider.capabilities().local_confinement) {
         let (mut pre, mut dispatch) = (Vec::with_capacity(slice.len()), Vec::with_capacity(slice.len()));
         for u in slice {
-          pre.push(resolve_policy_url_with(self.policy.as_deref(), &m, u, FsPermissionSet::READ, "resolve_and_stat_batch", opts.follow || is_trailing_dir(u)).await.map(|c| dispatch.push(c)));
+          pre.push(resolve_policy_url_with(self.policy.as_deref(), &m, u, FsPermissionSet::READ, op, opts.follow || is_trailing_dir(u)).await.map(|c| dispatch.push(c)));
         }
-        let mut batch = if dispatch.is_empty() { Vec::new() } else { m.provider.resolve_and_stat_batch(&dispatch, opts, &op_ctx(root)).await }.into_iter();
+        let mut batch = if dispatch.is_empty() { Vec::new() } else { run(m.provider.as_ref(), &dispatch, &op_ctx(root)).await }.into_iter();
         out.extend(slice.iter().zip(pre).map(|(u, p)| p.and_then(|()| check(batch.next(), u))));
       } else {
-        let mut batch = m.provider.resolve_and_stat_batch(slice, opts, &op_ctx(root)).await.into_iter();
+        let mut batch = run(m.provider.as_ref(), slice, &op_ctx(root)).await.into_iter();
         out.extend(slice.iter().map(|u| check(batch.next(), u)));
       }
     }
     Ok(out)
   }
+  pub async fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions) -> FsResult<Vec<FsResult<ResolveAndStatResult>>> {
+    self.run_resolve_batch(urls, opts, "resolve_and_stat_batch", false, |r: &ResolveAndStatResult| &r.url, |p, s, ctx| p.resolve_and_stat_batch(s, opts, ctx)).await
+  }
   pub async fn resolve_and_open_batch(&self, urls: &[Url], opts: StatOptions, inline_limit: usize) -> FsResult<Vec<FsResult<ResolveAndOpenResult>>> {
-    if urls.is_empty() {
-      return Ok(Vec::new());
-    }
-    let mut runs: Vec<(Mount, Option<Arc<Path>>, usize, usize)> = Vec::new();
-    {
-      let st = read(&self.inner.state);
-      for (idx, u) in urls.iter().enumerate() {
-        assert_location(u)?;
-        let root = conf_root(self.policy.as_deref(), u, u, FsPermissionSet::READ, "resolve_and_open_batch")?;
-        let m = st.mounts.match_url_ref(u).ok_or_else(|| fserr(FsErrorCode::NoProvider, u, format!("no provider for {u}")))?;
-        m.require_op(|o| o.stat, "resolve_and_open_batch", u)?;
-        if inline_limit > 0 {
-          m.require_op(|o| o.read, "resolve_and_open_batch", u)?;
-        }
-        if let Some(last) = runs.last_mut()
-          && last.0.id == m.id
-          && last.1 == root
-        {
-          last.3 = idx + 1;
-        } else {
-          runs.push((m.clone(), root, idx, idx + 1));
-        }
-      }
-    }
-    let check = |item: Option<FsResult<ResolveAndOpenResult>>, u: &Url| match item {
-      Some(Ok(r)) => self.check_policy(&r.url, FsPermissionSet::READ, "resolve_and_open_batch").map(|()| r),
-      Some(Err(e)) => Err(self.redact_err(e, u, FsPermissionSet::READ, "resolve_and_open_batch")),
-      None => Err(fserr(FsErrorCode::Unknown, u, "provider returned short batch")),
-    };
-    let mut out = Vec::with_capacity(urls.len());
-    for (m, root, start, end) in runs {
-      let slice = &urls[start..end];
-      if self.policy.is_some() && m.provider.supported_ops().realpath && (root.is_none() || !m.provider.capabilities().local_confinement) {
-        let (mut pre, mut dispatch) = (Vec::with_capacity(slice.len()), Vec::with_capacity(slice.len()));
-        for u in slice {
-          pre.push(resolve_policy_url_with(self.policy.as_deref(), &m, u, FsPermissionSet::READ, "resolve_and_open_batch", opts.follow || is_trailing_dir(u)).await.map(|c| dispatch.push(c)));
-        }
-        let mut batch = if dispatch.is_empty() { Vec::new() } else { m.provider.resolve_and_open_batch(&dispatch, opts, inline_limit, &op_ctx(root)).await }.into_iter();
-        out.extend(slice.iter().zip(pre).map(|(u, p)| p.and_then(|()| check(batch.next(), u))));
-      } else {
-        let mut batch = m.provider.resolve_and_open_batch(slice, opts, inline_limit, &op_ctx(root)).await.into_iter();
-        out.extend(slice.iter().map(|u| check(batch.next(), u)));
-      }
-    }
-    Ok(out)
+    self.run_resolve_batch(urls, opts, "resolve_and_open_batch", inline_limit > 0, |r: &ResolveAndOpenResult| &r.url, |p, s, ctx| p.resolve_and_open_batch(s, opts, inline_limit, ctx)).await
   }
   fn open_read(&self, url: &Url, range: Option<(Option<i64>, Option<i64>)>, if_match: Option<String>) -> FsResult<impl Future<Output = FsResult<ReadResult>> + Send + 'static> {
     let mount = self.route_op(url, FsPermissionSet::READ, |o| o.read, "read")?;
