@@ -134,32 +134,91 @@ pub fn check_yaml_content(content: &str, cfg_path: &str, mode: &str) -> CheckRep
   check_config_value(&doc.value, cfg_path, &mut diags);
   CheckReport { config_path: cfg_path.into(), mode: mode.into(), diagnostics: diags }
 }
+#[inline]
+fn push_dot_escaped(out: &mut String, s: &str) {
+  let b = s.as_bytes();
+  let mut lit = 0;
+  for (i, &c) in b.iter().enumerate() {
+    if c == b'"' {
+      if lit < i {
+        out.push_str(&s[lit..i]);
+      }
+      out.push_str("\\\"");
+      lit = i + 1;
+    }
+  }
+  if lit < b.len() {
+    out.push_str(&s[lit..]);
+  }
+}
+
+#[inline]
+fn push_mermaid_node(out: &mut String, id: &str) {
+  if !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+    out.push_str(id);
+    return;
+  }
+  out.push('"');
+  let b = id.as_bytes();
+  let mut lit = 0;
+  for (i, &c) in b.iter().enumerate() {
+    let esc = match c {
+      b'\\' => "\\\\",
+      b'"' => "\\\"",
+      _ => continue,
+    };
+    if lit < i {
+      out.push_str(&id[lit..i]);
+    }
+    out.push_str(esc);
+    lit = i + 1;
+  }
+  if lit < b.len() {
+    out.push_str(&id[lit..]);
+  }
+  out.push('"');
+}
+
 pub fn format_dependency_graph(s: &DependencyGraphSnapshot, fmt: GraphFormat) -> Result<ConfigOutput, String> {
   if matches!(fmt, GraphFormat::Postcard) {
     return cordis_integrity::codec::encode_postcard(s).map(ConfigOutput::Binary).map_err(|e| e.to_string());
   }
   let mut o = String::with_capacity(64 + s.nodes.len() * 32 + s.edges.len() * 48);
   if matches!(fmt, GraphFormat::Dot) {
-    let esc = |x: &str| x.replace('"', "\\\"");
     o.push_str("digraph cordis {\n");
     for n in &s.nodes {
-      let _ = writeln!(o, "  \"{}\";", esc(n));
+      o.push_str("  \"");
+      push_dot_escaped(&mut o, n);
+      o.push_str("\";\n");
     }
     for (a, b) in &s.edges {
-      let _ = writeln!(o, "  \"{}\" -> \"{}\";", esc(a), esc(b));
+      o.push_str("  \"");
+      push_dot_escaped(&mut o, a);
+      o.push_str("\" -> \"");
+      push_dot_escaped(&mut o, b);
+      o.push_str("\";\n");
     }
     o.push_str("}\n");
   } else {
-    let fmt_node = |id: &str| {
-      if !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') { id.to_owned() } else { format!("\"{}\"", id.replace('\\', "\\\\").replace('"', "\\\"")) }
-    };
     o.push_str("graph TD\n");
-    let connected: FxHashSet<&str> = s.edges.iter().flat_map(|(a, b)| [a.as_str(), b.as_str()]).collect();
-    for n in s.nodes.iter().filter(|n| !connected.contains(n.as_str())) {
-      let _ = writeln!(o, "  {}", fmt_node(n));
+    let mut connected: FxHashSet<&str> = FxHashSet::with_capacity_and_hasher(s.nodes.len(), Default::default());
+    for (a, b) in &s.edges {
+      connected.insert(a.as_str());
+      connected.insert(b.as_str());
+    }
+    for n in &s.nodes {
+      if !connected.contains(n.as_str()) {
+        o.push_str("  ");
+        push_mermaid_node(&mut o, n);
+        o.push('\n');
+      }
     }
     for (a, b) in &s.edges {
-      let _ = writeln!(o, "  {} --> {}", fmt_node(a), fmt_node(b));
+      o.push_str("  ");
+      push_mermaid_node(&mut o, a);
+      o.push_str(" --> ");
+      push_mermaid_node(&mut o, b);
+      o.push('\n');
     }
   }
   Ok(ConfigOutput::Text(o))
@@ -168,31 +227,67 @@ pub fn format_check_report(r: &CheckReport) -> String {
   if r.diagnostics.is_empty() {
     return format!("OK: {} (mode: {})", r.config_path, r.mode);
   }
-  let mut o = format!("Check report for {} (mode: {})\n", r.config_path, r.mode);
+  let mut o = String::with_capacity(64 + r.config_path.len() + r.mode.len() + r.diagnostics.len() * 64);
+  o.push_str("Check report for ");
+  o.push_str(&r.config_path);
+  o.push_str(" (mode: ");
+  o.push_str(&r.mode);
+  o.push_str(")\n");
   for d in &r.diagnostics {
-    let p = d.path.as_deref().map_or_else(String::new, |s| format!(" [{s}]"));
-    let _ = writeln!(o, "  {}{p}: {}", d.severity.tag(), d.message);
+    o.push_str("  ");
+    o.push_str(d.severity.tag());
+    if let Some(p) = d.path.as_deref() {
+      o.push_str(" [");
+      o.push_str(p);
+      o.push(']');
+    }
+    o.push_str(": ");
+    o.push_str(&d.message);
+    o.push('\n');
   }
   o
 }
 pub fn format_doctor_report(r: &DoctorReport) -> String {
-  let mut o = format!("Cordis Doctor ({})\n", r.config_path);
+  let mut o = String::with_capacity(96 + r.config_path.len() + r.checks.len() * 96 + r.fixes.len() * 80);
+  o.push_str("Cordis Doctor (");
+  o.push_str(&r.config_path);
+  o.push_str(")\n");
   for c in &r.checks {
-    let _ = writeln!(o, "  [{}] {}: {}", c.status.tag(), c.name, c.message);
+    o.push_str("  [");
+    o.push_str(c.status.tag());
+    o.push_str("] ");
+    o.push_str(&c.name);
+    o.push_str(": ");
+    o.push_str(&c.message);
+    o.push('\n');
     if c.status != CheckStatus::Pass {
       if let Some(ref hint) = c.fix_hint {
-        let _ = writeln!(o, "    hint: {hint}");
+        o.push_str("    hint: ");
+        o.push_str(hint);
+        o.push('\n');
       }
       if let Some(ref cmd) = c.fix_command {
-        let _ = writeln!(o, "    fix : {cmd}{}", if c.fixable { " (auto-fixable with --fix)" } else { "" });
+        o.push_str("    fix : ");
+        o.push_str(cmd);
+        if c.fixable {
+          o.push_str(" (auto-fixable with --fix)");
+        }
+        o.push('\n');
       }
     }
   }
   if !r.fixes.is_empty() {
-    let heading = if r.fixes.iter().all(|f| f.status == DoctorFixStatus::Planned) { "Planned fixes (dry-run):" } else { "Fixes:" };
-    let _ = writeln!(o, "{heading}");
+    o.push_str(if r.fixes.iter().all(|f| f.status == DoctorFixStatus::Planned) { "Planned fixes (dry-run):\n" } else { "Fixes:\n" });
     for f in &r.fixes {
-      let _ = writeln!(o, "  [{}] {}: {} (`{}`)", f.status.tag(), f.check, f.message, f.command);
+      o.push_str("  [");
+      o.push_str(f.status.tag());
+      o.push_str("] ");
+      o.push_str(&f.check);
+      o.push_str(": ");
+      o.push_str(&f.message);
+      o.push_str(" (`");
+      o.push_str(&f.command);
+      o.push_str("`)\n");
     }
   }
   let (p, w, f) = r.counts();
@@ -695,7 +790,11 @@ fn redact_config_value(v: &ConfigValue, reveal: bool) -> ConfigValue {
   }
   match v {
     ConfigValue::Object(es) => {
-      ConfigValue::object(es.iter().map(|(k, val)| (k.clone(), if is_sensitive_key(k) { ConfigValue::String(REDACTED_VALUE.into()) } else { redact_config_value(val, false) })).collect::<Vec<_>>())
+      let mut obj = cordis_spec::value::ConfigObject::with_capacity(es.len());
+      for (k, val) in es {
+        obj.insert(k.clone(), if is_sensitive_key(k) { ConfigValue::String(REDACTED_VALUE.into()) } else { redact_config_value(val, false) });
+      }
+      ConfigValue::Object(obj)
     }
     ConfigValue::Array(xs) => ConfigValue::Array(xs.iter().map(|x| redact_config_value(x, false)).collect()),
     other => other.clone(),

@@ -1,5 +1,5 @@
 use crate::ensure;
-use crate::macros::{FxHashMap, FxHashSet};
+use crate::macros::FxHashMap;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 use cordis_fs::{CapDir, has_traversal_or_abs, is_symlink_io_error, open_dir_leaf_nofollow, read_bounded_string_display, read_bounded_string_in_dir};
 use serde::{Deserialize, Serialize};
@@ -61,21 +61,40 @@ fn match_brace(b: &[u8], open: usize, esc_bs: bool, bmap: &mut Option<FxHashMap<
   if let Some(map) = bmap.as_ref() {
     return map.get(&open).copied();
   }
-  let (mut st, mut map, mut j) = (vec![open], FxHashMap::default(), open + 2);
+  let (mut depth, mut j) = (1usize, open + 2);
   while j < b.len() {
     match b[j] {
       b'\\' if esc_bs && j + 1 < b.len() => j += 2,
-      b'$' if b.get(j + 1) == Some(&b'{') => (st.push(j), j += 2).0,
+      b'$' if b.get(j + 1) == Some(&b'{') => {
+        depth += 1;
+        j += 2;
+      }
       b'}' => {
-        if let Some(o) = st.pop() {
-          if o == open && st.is_empty() {
-            return Some(j);
-          }
-          map.insert(o, j);
+        depth -= 1;
+        if depth == 0 {
+          return Some(j);
         }
         j += 1;
       }
       _ => j += 1,
+    }
+  }
+  // Unclosed `${` — build full map once to keep malformed inputs O(N).
+  let (mut st, mut map, mut k) = (vec![open], FxHashMap::default(), open + 2);
+  while k < b.len() {
+    match b[k] {
+      b'\\' if esc_bs && k + 1 < b.len() => k += 2,
+      b'$' if b.get(k + 1) == Some(&b'{') => {
+        st.push(k);
+        k += 2;
+      }
+      b'}' => {
+        if let Some(o) = st.pop() {
+          map.insert(o, k);
+        }
+        k += 1;
+      }
+      _ => k += 1,
     }
   }
   *bmap = Some(map);
@@ -243,9 +262,31 @@ impl fmt::Debug for EnvMap {
   }
 }
 pub fn is_sensitive_key(key: &str) -> bool {
-  const PATS: &[&[u8]] = &[b"AUTH", b"API_KEY", b"ACCESS_KEY", b"CREDENTIAL", b"ENCRYPTION_KEY", b"PASSWD", b"PRIVATE", b"PASSWORD", b"SECRET", b"SIGNING_KEY", b"TOKEN"];
+  #[inline]
+  fn starts_ci(hay: &[u8], needle: &[u8]) -> bool {
+    hay.len() >= needle.len() && hay[..needle.len()].eq_ignore_ascii_case(needle)
+  }
   let b = key.as_bytes();
-  b.len() >= 4 && (0..=b.len() - 4).any(|i| PATS.iter().any(|p| b[i..].len() >= p.len() && b[i..i + p.len()].eq_ignore_ascii_case(p)))
+  if b.len() < 4 {
+    return false;
+  }
+  let end = b.len() - 3;
+  for i in 0..end {
+    let rem = &b[i..];
+    let hit = match b[i] | 0x20 {
+      b'a' => starts_ci(rem, b"auth") || starts_ci(rem, b"api_key") || starts_ci(rem, b"access_key"),
+      b'c' => starts_ci(rem, b"credential"),
+      b'e' => starts_ci(rem, b"encryption_key"),
+      b'p' => starts_ci(rem, b"passwd") || starts_ci(rem, b"private") || starts_ci(rem, b"password"),
+      b's' => starts_ci(rem, b"secret") || starts_ci(rem, b"signing_key"),
+      b't' => starts_ci(rem, b"token"),
+      _ => false,
+    };
+    if hit {
+      return true;
+    }
+  }
+  false
 }
 fn effective_mode_str<'a>(mode: Option<&'a str>, process_env: &'a BTreeMap<String, String>) -> &'a str {
   mode.map(str::trim).filter(|m| !m.is_empty()).or_else(|| process_env.get("CORDIS_ENV").map(|m| m.trim()).filter(|m| !m.is_empty())).unwrap_or("development")
@@ -400,7 +441,7 @@ pub fn parse_dotenv_with_diagnostics(src: &str, file: Option<&str>) -> ParsedDot
     while pos < sb.len() && matches!(sb[pos], b' ' | b'\t') {
       pos += 1;
     }
-    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')) {
+    if key.is_empty() || !key.bytes().all(|b| ENV_KEY_LUT[usize::from(b)]) {
       diag(entry_line, EnvParseDiagnosticKind::InvalidKey, if key.is_empty() { "empty environment variable key".into() } else { format!("invalid environment variable key '{key}'") });
       skip_to_eol(&mut pos);
       continue;
@@ -416,9 +457,16 @@ pub fn parse_dotenv_with_diagnostics(src: &str, file: Option<&str>) -> ParsedDot
       let mut closed = false;
       let mut lit_start = pos;
       let mut has_escapes = false;
+      let is_double = quote_byte == b'"';
       while pos < sb.len() {
+        let next_rel = if is_double { sb[pos..].iter().position(|&c| c == b'"' || c == b'\\' || c == b'\n') } else { sb[pos..].iter().position(|&c| c == quote_byte || c == b'\n') };
+        let Some(rel) = next_rel else {
+          pos = sb.len();
+          break;
+        };
+        pos += rel;
         let b = sb[pos];
-        if quote_byte == b'"' && b == b'\\' && pos + 1 < sb.len() {
+        if is_double && b == b'\\' && pos + 1 < sb.len() {
           has_escapes = true;
           if lit_start < pos {
             val.push_str(&s[lit_start..pos]);
@@ -450,9 +498,7 @@ pub fn parse_dotenv_with_diagnostics(src: &str, file: Option<&str>) -> ParsedDot
           closed = true;
           break;
         } else {
-          if b == b'\n' {
-            line += 1;
-          }
+          line += usize::from(b == b'\n');
           pos += 1;
         }
       }
@@ -467,8 +513,16 @@ pub fn parse_dotenv_with_diagnostics(src: &str, file: Option<&str>) -> ParsedDot
       skip_to_eol(&mut pos);
       val
     } else {
-      let eol = sb[pos..].iter().position(|&c| c == b'\n').map_or(sb.len(), |r| pos + r);
-      let stop = sb[pos..eol].iter().position(|&c| c == b'#').map_or(eol, |r| pos + r);
+      let mut stop = sb.len();
+      let mut eol = sb.len();
+      if let Some(rel) = sb[pos..].iter().position(|&c| c == b'\n' || c == b'#') {
+        stop = pos + rel;
+        if sb[stop] == b'\n' {
+          eol = stop;
+        } else {
+          eol = sb[stop + 1..].iter().position(|&c| c == b'\n').map_or(sb.len(), |r| stop + 1 + r);
+        }
+      }
       let val = s[pos..stop].trim().to_owned();
       pos = eol;
       val
@@ -485,12 +539,22 @@ pub fn parse_dotenv_with_diagnostics(src: &str, file: Option<&str>) -> ParsedDot
 pub fn parse_dotenv(src: &str) -> Vec<(String, String)> {
   parse_dotenv_with_diagnostics(src, None).entries.into_iter().map(|e| (e.key, e.value)).collect()
 }
+const ENV_KEY_LUT: [bool; 256] = {
+  let mut t = [false; 256];
+  let mut i = 0usize;
+  while i < 256 {
+    let b = i as u8;
+    t[i] = b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-');
+    i += 1;
+  }
+  t
+};
 struct EnvExpander<'a> {
   process_env: &'a BTreeMap<String, String>,
   raw: FxHashMap<&'a str, &'a str>,
   memo_idx: FxHashMap<&'a str, usize>,
   memo_vals: Vec<(&'a str, String)>,
-  active: FxHashSet<&'a str>,
+  active: Vec<&'a str>,
   rem_steps: usize,
   total_rem_steps: usize,
   total_bytes: usize,
@@ -522,27 +586,34 @@ impl<'a> EnvExpander<'a> {
   }
   fn eval(&mut self, key: &'a str, raw: &'a str, depth: usize, cap: usize) -> (String, bool) {
     if !raw.as_bytes().contains(&b'$') {
-      let mut out = String::with_capacity(raw.len().min(cap));
-      push_str_capped(&mut out, raw, Some(cap));
+      let out = if raw.len() <= cap {
+        raw.to_owned()
+      } else {
+        let mut s = String::with_capacity(cap);
+        push_str_capped(&mut s, raw, Some(cap));
+        s
+      };
       return (out, false);
     }
-    self.active.insert(key);
+    self.active.push(key);
     let (saved_cap, saved_tainted) = (std::mem::replace(&mut self.cap, cap), std::mem::replace(&mut self.tainted, false));
     let mut out = String::with_capacity(raw.len().min(cap));
     expand_template(raw, &mut out, depth, self);
     let child_tainted = self.tainted;
     (self.cap, self.tainted) = (saved_cap, saved_tainted || child_tainted);
-    self.active.remove(key);
+    self.active.pop();
     (out, child_tainted)
   }
   fn lookup_ref(&mut self, name: &str, depth: usize) -> Option<Cow<'_, str>> {
-    if let Some(val) = self.process_env.get(name) {
+    if !self.process_env.is_empty()
+      && let Some(val) = self.process_env.get(name)
+    {
       return Some(Cow::Borrowed(val.as_str()));
     }
     if let Some(&idx) = self.memo_idx.get(name) {
       return Some(Cow::Borrowed(self.memo_vals[idx].1.as_str()));
     }
-    if self.active.contains(name) {
+    if self.active.contains(&name) {
       self.tainted = true;
       return Some(Cow::Borrowed(""));
     }
@@ -583,13 +654,30 @@ impl ExpandHooks for EnvExpander<'_> {
   }
   fn resolve_braced(&mut self, expr: &str, out: &mut String, depth: usize) -> Option<bool> {
     let b = expr.as_bytes();
-    let op = b.iter().enumerate().find_map(|(i, &c)| match (c, b.get(i + 1)) {
-      (b':', Some(b'-')) => Some((i, ":-")),
-      (b':', Some(b'+')) => Some((i, ":+")),
-      (b'-', _) => Some((i, "-")),
-      (b'+', _) => Some((i, "+")),
-      _ => None,
-    });
+    let mut op = None;
+    let mut scan = 0;
+    while let Some(rel) = b[scan..].iter().position(|&c| matches!(c, b':' | b'-' | b'+')) {
+      let i = scan + rel;
+      match (b[i], b.get(i + 1)) {
+        (b':', Some(b'-')) => {
+          op = Some((i, ":-"));
+          break;
+        }
+        (b':', Some(b'+')) => {
+          op = Some((i, ":+"));
+          break;
+        }
+        (b'-', _) => {
+          op = Some((i, "-"));
+          break;
+        }
+        (b'+', _) => {
+          op = Some((i, "+"));
+          break;
+        }
+        _ => scan = i + 1,
+      }
+    }
     Some(if let Some((pos, op)) = op {
       let max_b = self.max_bytes();
       let fb = match self.lookup_ref(&expr[..pos], depth) {
@@ -627,7 +715,7 @@ pub fn expand_env(parsed: &[(String, String)], process_env: &BTreeMap<String, St
     raw: raw_map,
     memo_idx: FxHashMap::with_capacity_and_hasher(cap_entries, Default::default()),
     memo_vals: Vec::with_capacity(cap_entries),
-    active: FxHashSet::default(),
+    active: Vec::with_capacity(8),
     rem_steps: MAX_EXPANSION_STEPS,
     total_rem_steps: MAX_TOTAL_EXPANSION_STEPS,
     total_bytes: 0,
