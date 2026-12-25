@@ -13,7 +13,6 @@ fn cfg_err(msg: impl Into<String>) -> GuestError {
 /// Deserializes a [`WireConfigValue`] (wire-compatible with `cordis_spec::ConfigValue`)
 /// into any `serde::Deserialize` config type `T`, enforcing [`MAX_CONFIG_DECODE_DEPTH`].
 pub fn decode_wire_config<T: DeserializeOwned>(value: &WireConfigValue) -> Result<T, GuestError> {
-  check_depth(value, 0)?;
   T::deserialize(ConfigDeserializer { value, depth: 0 })
 }
 
@@ -91,6 +90,7 @@ impl<'de> de::Deserializer<'de> for ConfigDeserializer<'de> {
   }
 
   fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+    check_depth(self.value, self.depth)?;
     visitor.visit_unit()
   }
 

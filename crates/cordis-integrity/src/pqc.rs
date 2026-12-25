@@ -1,7 +1,7 @@
 //! Post-quantum signing (FIPS 204 ML-DSA-65) and revocation-aware [`TrustStore`].
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
@@ -12,7 +12,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub use crate::envelope::SignedEnvelope;
 use crate::error::{IntegrityError, MAX_ML_DSA_65_CONTEXT_LEN, to_arr};
-use crate::hash::{Blake3Hash, blake3_hash};
+use crate::hash::{Blake3Hash, Blake3Hasher, blake3_hash};
 pub use crate::trust_store::{KeyRoles, SignedTrustStoreUpdate, TRUST_STORE_UPDATE_VERSION, TrustStore, TrustStoreUpdate};
 
 pub const ML_DSA_65_PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
@@ -89,14 +89,82 @@ macro_rules! impl_pqc_serde {
   };
 }
 
-#[derive(Clone, PartialEq, Eq)]
+const VERIFY_CACHE_SHARDS: usize = 16;
+const VERIFY_CACHE_SLOTS: usize = 32;
+const VERIFY_CACHE_DOMAIN: &[u8] = b"cordis:integrity:mldsa65-verify-cache:v1\0";
+
+struct VerifyCacheShard {
+  entries: [Blake3Hash; VERIFY_CACHE_SLOTS],
+  occupied: u32,
+  cursor: usize,
+}
+
+impl VerifyCacheShard {
+  const fn new() -> Self {
+    Self { entries: [Blake3Hash::ZERO; VERIFY_CACHE_SLOTS], occupied: 0, cursor: 0 }
+  }
+  fn contains(&self, key: &Blake3Hash) -> bool {
+    let mut mask = self.occupied;
+    while mask != 0 {
+      let idx = mask.trailing_zeros() as usize;
+      mask &= mask - 1;
+      if self.entries[idx] == *key {
+        return true;
+      }
+    }
+    false
+  }
+  fn insert(&mut self, key: Blake3Hash) {
+    if self.contains(&key) {
+      return;
+    }
+    let idx = self.cursor;
+    self.entries[idx] = key;
+    self.occupied |= 1u32 << idx;
+    self.cursor = (idx + 1) & (VERIFY_CACHE_SLOTS - 1);
+  }
+}
+
+static VERIFY_CACHE: OnceLock<[Mutex<VerifyCacheShard>; VERIFY_CACHE_SHARDS]> = OnceLock::new();
+
+#[inline]
+fn verify_cache_shards() -> &'static [Mutex<VerifyCacheShard>; VERIFY_CACHE_SHARDS] {
+  VERIFY_CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::new(VerifyCacheShard::new())))
+}
+
+#[inline]
+fn verify_cache_key(key_id: &Blake3Hash, msg: &[u8], sig_digest: &Blake3Hash, ctx: &[u8]) -> Blake3Hash {
+  let mut h = Blake3Hasher::new();
+  h.update(VERIFY_CACHE_DOMAIN).update(key_id.as_bytes()).update(sig_digest.as_bytes()).update_len_prefixed(ctx).update_len_prefixed(msg);
+  h.finalize()
+}
+
 pub struct MlDsa65Signature {
   bytes: Box<[u8; ML_DSA_65_SIGNATURE_LEN]>,
+  digest: OnceLock<Blake3Hash>,
 }
+
+impl Clone for MlDsa65Signature {
+  fn clone(&self) -> Self {
+    let digest = OnceLock::new();
+    if let Some(&d) = self.digest.get() {
+      let _ = digest.set(d);
+    }
+    Self { bytes: self.bytes.clone(), digest }
+  }
+}
+
+impl PartialEq for MlDsa65Signature {
+  fn eq(&self, other: &Self) -> bool {
+    self.bytes == other.bytes
+  }
+}
+
+impl Eq for MlDsa65Signature {}
 
 impl MlDsa65Signature {
   pub fn from_bytes(b: [u8; ML_DSA_65_SIGNATURE_LEN]) -> Self {
-    Self { bytes: Box::new(b) }
+    Self { bytes: Box::new(b), digest: OnceLock::new() }
   }
   pub fn try_from_slice(s: &[u8]) -> Result<Self, IntegrityError> {
     to_arr(s, "ML-DSA-65 signature").map(Self::from_bytes)
@@ -107,10 +175,14 @@ impl MlDsa65Signature {
   pub fn as_slice(&self) -> &[u8] {
     self.bytes.as_slice()
   }
+  #[inline]
+  fn cached_digest(&self) -> Blake3Hash {
+    *self.digest.get_or_init(|| blake3_hash(self.as_slice()))
+  }
 }
 impl fmt::Debug for MlDsa65Signature {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("MlDsa65Signature").field("len", &ML_DSA_65_SIGNATURE_LEN).field("digest", &blake3_hash(self.as_slice())).finish()
+    f.debug_struct("MlDsa65Signature").field("len", &ML_DSA_65_SIGNATURE_LEN).field("digest", &self.cached_digest()).finish()
   }
 }
 
@@ -150,7 +222,23 @@ impl MlDsa65PublicKey {
   }
   #[must_use]
   pub fn verify(&self, msg: &[u8], sig: &MlDsa65Signature, ctx: &[u8]) -> bool {
-    ctx.len() <= ML_DSA_65_MAX_CONTEXT_LEN && self.inner.key.verify(msg, sig.as_bytes(), ctx)
+    if ctx.len() > ML_DSA_65_MAX_CONTEXT_LEN {
+      return false;
+    }
+    let sig_digest = sig.cached_digest();
+    let cache_key = verify_cache_key(&self.inner.key_id, msg, &sig_digest, ctx);
+    let shard_idx = (cache_key.as_bytes()[0] as usize) & (VERIFY_CACHE_SHARDS - 1);
+    let shard = &verify_cache_shards()[shard_idx];
+    if let Ok(guard) = shard.lock()
+      && guard.contains(&cache_key)
+    {
+      return true;
+    }
+    let valid = self.inner.key.verify(msg, sig.as_bytes(), ctx);
+    if valid && let Ok(mut guard) = shard.lock() {
+      guard.insert(cache_key);
+    }
+    valid
   }
   pub fn verify_strict(&self, msg: &[u8], sig: &MlDsa65Signature, ctx: &[u8]) -> Result<(), IntegrityError> {
     check_pqc_ctx(ctx)?;

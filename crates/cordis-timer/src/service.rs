@@ -1,10 +1,12 @@
+use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
+use std::hash::{BuildHasher, Hasher};
 use std::panic::AssertUnwindSafe;
 use std::pin::pin;
-use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::Poll;
 use std::time::Duration;
@@ -17,6 +19,51 @@ use tokio::time::Instant;
 
 use crate::CronSchedule;
 
+const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
+
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+  #[inline]
+  fn write(&mut self, bytes: &[u8]) {
+    let mut h = self.0;
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for &c in chunks {
+      h = (h.rotate_left(5) ^ u64::from_ne_bytes(c)).wrapping_mul(FX_SEED);
+    }
+    for &b in remainder {
+      h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(FX_SEED);
+    }
+    self.0 = h;
+  }
+  #[inline]
+  fn write_u64(&mut self, i: u64) {
+    self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(FX_SEED);
+  }
+  #[inline]
+  fn write_usize(&mut self, i: usize) {
+    self.write_u64(i as u64);
+  }
+  #[inline]
+  fn finish(&self) -> u64 {
+    self.0
+  }
+}
+
+#[derive(Default, Clone, Copy)]
+struct FxBuildHasher;
+
+impl BuildHasher for FxBuildHasher {
+  type Hasher = FxHasher;
+  #[inline]
+  fn build_hasher(&self) -> Self::Hasher {
+    FxHasher(0)
+  }
+}
+
+type FxMap<K, V> = HashMap<K, V, FxBuildHasher>;
+
 const MAX_SLEEP_CHUNK: Duration = Duration::from_secs(30 * 86_400);
 const MIN_INTERVAL: Duration = Duration::from_millis(1);
 const FLAG_CANCELLED: u8 = 1;
@@ -28,6 +75,10 @@ const NONE_TS: i64 = i64::MIN;
 
 static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
 static SCHEDULERS: OnceLock<Mutex<HashMap<RuntimeId, Arc<Scheduler>>>> = OnceLock::new();
+
+thread_local! {
+  static CACHED_SCHED: RefCell<Option<(RuntimeId, Weak<Scheduler>)>> = const { RefCell::new(None) };
+}
 
 fn schedulers_map() -> &'static Mutex<HashMap<RuntimeId, Arc<Scheduler>>> {
   SCHEDULERS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -134,6 +185,15 @@ impl JobState {
       self.notify.notify_waiters();
     }
     changed
+  }
+  fn mark_cancelled_and_finished_batch(&self) -> usize {
+    let prev = self.flags.fetch_or(FLAG_CANCELLED | FLAG_FINISHED, Ordering::AcqRel);
+    self.next_run_ms.store(NONE_TS, Ordering::Release);
+    let was_counted = if prev & FLAG_COUNTED != 0 { usize::from(self.flags.fetch_and(!FLAG_COUNTED, Ordering::AcqRel) & FLAG_COUNTED != 0) } else { 0 };
+    if prev & FLAG_CANCELLED == 0 {
+      self.notify.notify_waiters();
+    }
+    was_counted
   }
   fn mark_finished(&self) {
     self.flags.fetch_or(FLAG_FINISHED, Ordering::Release);
@@ -286,18 +346,19 @@ struct JobRecord {
   state: Arc<JobState>,
   ctx: Context,
   generation: u64,
+  fiber_slot: usize,
   chunk_deadline: Option<Instant>,
   extra_remaining: Duration,
   paused_remaining: Option<Duration>,
   trigger_queued: bool,
   payload: JobPayload,
-  abort_sub: Option<AbortSubscription>,
 }
 
 #[derive(Default)]
 struct SchedulerInner {
-  jobs: BTreeMap<u64, JobRecord>,
-  by_fiber: HashMap<u64, BTreeSet<u64>>,
+  jobs: FxMap<u64, JobRecord>,
+  by_fiber: FxMap<u64, Vec<u64>>,
+  fiber_subs: FxMap<u64, AbortSubscription>,
   heap: BinaryHeap<Reverse<HeapEntry>>,
   immediate_triggers: VecDeque<u64>,
   active_driver: Option<u64>,
@@ -305,18 +366,33 @@ struct SchedulerInner {
   removed: bool,
 }
 impl SchedulerInner {
-  fn insert_job(&mut self, id: u64, record: JobRecord, sched: &Arc<Scheduler>) {
+  fn insert_job(&mut self, id: u64, mut record: JobRecord, sched: &Arc<Scheduler>) {
     record.state.mark_counted(sched);
-    self.by_fiber.entry(record.state.fiber_id).or_default().insert(id);
+    let list = self.by_fiber.entry(record.state.fiber_id).or_default();
+    record.fiber_slot = list.len();
+    list.push(id);
     self.jobs.insert(id, record);
   }
   fn evict_job(&mut self, id: u64) -> Option<AbortSubscription> {
-    let mut record = self.jobs.remove(&id)?;
+    let record = self.jobs.remove(&id)?;
     record.state.uncount();
-    if self.by_fiber.get_mut(&record.state.fiber_id).is_some_and(|set| set.remove(&id) && set.is_empty()) {
-      self.by_fiber.remove(&record.state.fiber_id);
+    let fiber_id = record.state.fiber_id;
+    let slot = record.fiber_slot;
+    if let Some(list) = self.by_fiber.get_mut(&fiber_id) {
+      if slot < list.len() && list[slot] == id {
+        list.swap_remove(slot);
+        if let Some(&moved_id) = list.get(slot)
+          && let Some(moved) = self.jobs.get_mut(&moved_id)
+        {
+          moved.fiber_slot = slot;
+        }
+      }
+      if list.is_empty() {
+        self.by_fiber.remove(&fiber_id);
+        return self.fiber_subs.remove(&fiber_id);
+      }
     }
-    record.abort_sub.take()
+    None
   }
   fn cancel_and_evict(&mut self, id: u64) -> Option<AbortSubscription> {
     if let Some(job) = self.jobs.get(&id) {
@@ -325,25 +401,27 @@ impl SchedulerInner {
     }
     self.evict_job(id)
   }
-  fn schedule_or_evict(&mut self, clock: &VirtualClock, job_id: u64, now: Instant, delay: Option<Duration>, cron_cursor: Option<i64>) -> (Option<u64>, Option<AbortSubscription>) {
-    let scheduled = if let Some(cursor) = cron_cursor {
+  fn schedule_or_evict(&mut self, clock: &VirtualClock, job_id: u64, now: Instant, delay: Option<Duration>, cron_cursor: Option<i64>) -> (Option<u64>, bool, Option<AbortSubscription>) {
+    let prev_top = self.heap.peek().map(|Reverse(e)| e.deadline);
+    let scheduled_deadline = if let Some(cursor) = cron_cursor {
       schedule_cron_into_heap(self, clock, job_id, now, cursor)
     } else if let Some(d) = delay {
       if let Some(j) = self.jobs.get(&job_id) {
         j.state.set_next_run_ms(i64::try_from(d.as_millis()).ok().and_then(|ms| clock.now_ms().checked_add(ms)));
       }
-      schedule_chunk_into_heap(self, job_id, now, d);
-      true
+      Some(schedule_chunk_into_heap(self, job_id, now, d))
     } else {
-      false
+      None
     };
-    if scheduled {
-      (Scheduler::ensure_driver(self), None)
+    if let Some(maybe_deadline) = scheduled_deadline {
+      let driver_gen = Scheduler::ensure_driver(self);
+      let should_notify = driver_gen.is_none() && (prev_top.is_none() || maybe_deadline.is_some_and(|d| prev_top.is_some_and(|top| d < top)));
+      (driver_gen, should_notify, None)
     } else {
       if let Some(j) = self.jobs.get(&job_id) {
         j.state.mark_finished();
       }
-      (None, self.evict_job(job_id))
+      (None, false, self.evict_job(job_id))
     }
   }
 }
@@ -354,16 +432,46 @@ struct Scheduler {
   notify: Notify,
   clock: VirtualClock,
   active_count: AtomicUsize,
+  removed: AtomicBool,
   inner: Mutex<SchedulerInner>,
 }
 
+#[inline]
+fn cached_scheduler_for(id: RuntimeId) -> Option<Arc<Scheduler>> {
+  CACHED_SCHED.with(|cell| {
+    let borrow = cell.borrow();
+    let (cached_id, weak) = borrow.as_ref()?;
+    if *cached_id != id {
+      return None;
+    }
+    let sched = weak.upgrade()?;
+    (!sched.removed.load(Ordering::Acquire)).then_some(sched)
+  })
+}
+
+#[inline]
+fn cache_scheduler(id: RuntimeId, sched: &Arc<Scheduler>) {
+  CACHED_SCHED.with(|cell| {
+    *cell.borrow_mut() = Some((id, Arc::downgrade(sched)));
+  });
+}
+
 fn current_scheduler() -> Option<Arc<Scheduler>> {
-  lock(schedulers_map()).get(&RuntimeHandle::try_current().ok()?.id()).cloned()
+  let id = RuntimeHandle::try_current().ok()?.id();
+  if let Some(sched) = cached_scheduler_for(id) {
+    return Some(sched);
+  }
+  let sched = lock(schedulers_map()).get(&id).cloned()?;
+  cache_scheduler(id, &sched);
+  Some(sched)
 }
 
 fn get_or_create_scheduler_for(handle: &RuntimeHandle) -> Arc<Scheduler> {
   let id = handle.id();
-  lock(schedulers_map())
+  if let Some(sched) = cached_scheduler_for(id) {
+    return sched;
+  }
+  let sched = lock(schedulers_map())
     .entry(id)
     .or_insert_with(|| {
       Arc::new(Scheduler {
@@ -372,32 +480,36 @@ fn get_or_create_scheduler_for(handle: &RuntimeHandle) -> Arc<Scheduler> {
         notify: Notify::new(),
         clock: VirtualClock::new(),
         active_count: AtomicUsize::new(0),
+        removed: AtomicBool::new(false),
         inner: Mutex::new(SchedulerInner::default()),
       })
     })
-    .clone()
+    .clone();
+  cache_scheduler(id, &sched);
+  sched
 }
 
-fn schedule_chunk_into_heap(inner: &mut SchedulerInner, job_id: u64, now: Instant, delay: Duration) {
-  let Some(job) = inner.jobs.get_mut(&job_id) else { return };
+fn schedule_chunk_into_heap(inner: &mut SchedulerInner, job_id: u64, now: Instant, delay: Duration) -> Option<Instant> {
+  let job = inner.jobs.get_mut(&job_id)?;
   job.generation = job.generation.wrapping_add(1);
   let (generation, chunk) = (job.generation, delay.min(MAX_SLEEP_CHUNK));
-  (job.chunk_deadline, job.extra_remaining) = if let Some(deadline) = now.checked_add(chunk) {
+  let res = if let Some(deadline) = now.checked_add(chunk) {
     inner.heap.push(Reverse(HeapEntry { deadline, job_id, generation }));
     (Some(deadline), delay.saturating_sub(chunk))
   } else {
     (None, Duration::ZERO)
   };
+  (job.chunk_deadline, job.extra_remaining) = res;
+  res.0
 }
 
-fn schedule_cron_into_heap(inner: &mut SchedulerInner, clock: &VirtualClock, job_id: u64, now: Instant, cursor_ms: i64) -> bool {
-  let Some(job) = inner.jobs.get_mut(&job_id) else { return false };
-  let (TimerMeta::Cron(schedule), JobPayload::Cron { next_target_ms, .. }) = (&job.state.meta, &mut job.payload) else { return false };
+fn schedule_cron_into_heap(inner: &mut SchedulerInner, clock: &VirtualClock, job_id: u64, now: Instant, cursor_ms: i64) -> Option<Option<Instant>> {
+  let job = inner.jobs.get_mut(&job_id)?;
+  let (TimerMeta::Cron(schedule), JobPayload::Cron { next_target_ms, .. }) = (&job.state.meta, &mut job.payload) else { return None };
   *next_target_ms = schedule.next_utc_millis_after(cursor_ms);
   job.state.set_next_run_ms(*next_target_ms);
-  let Some(target_ms) = *next_target_ms else { return false };
-  schedule_chunk_into_heap(inner, job_id, now, Duration::from_millis(target_ms.saturating_sub(clock.now_ms()).max(0) as u64));
-  true
+  let target_ms = (*next_target_ms)?;
+  Some(schedule_chunk_into_heap(inner, job_id, now, Duration::from_millis(target_ms.saturating_sub(clock.now_ms()).max(0) as u64)))
 }
 
 struct Dispatch {
@@ -443,56 +555,46 @@ impl Drop for CallbackExitGuard {
 }
 
 fn schedule_job(ctx: &Context, meta: TimerMeta, mut payload: JobPayload, initial_delay: Option<Duration>, use_cron_clock: bool) -> TimerHandle {
-  let signal = ctx.fiber().signal();
+  let fiber = ctx.fiber();
+  let signal = fiber.signal();
   if signal.is_aborted() || !is_context_live(ctx) {
     return TimerHandle(None);
   }
   let Ok(handle) = RuntimeHandle::try_current() else { return TimerHandle(None) };
   let id = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
+  let fiber_id = fiber.id();
 
   loop {
     let sched = get_or_create_scheduler_for(&handle);
-    let state = Arc::new(JobState::new(id, ctx.fiber().id(), meta.clone(), signal.clone(), &sched));
-    let (abort_sched, abort_state) = (Arc::downgrade(&sched), Arc::clone(&state));
-    let abort_sub = signal.on_abort_scoped(move || {
-      let changed = abort_state.mark_cancelled();
-      if let Some(sched) = abort_sched.upgrade() {
-        sched.remove_job(id, changed);
-      }
-    });
-    if signal.is_aborted() || !is_context_live(ctx) {
-      drop(abort_sub);
-      state.mark_cancelled();
-      sched.prune_if_idle();
-      return TimerHandle(None);
-    }
+    let state = Arc::new(JobState::new(id, fiber_id, meta.clone(), signal.clone(), &sched));
 
     let _enter = sched.runtime.enter();
     let (now, cron_cursor_ms) = (Instant::now(), use_cron_clock.then(|| sched.clock.now_ms()));
-    let (retry, cancelled, driver_gen, drop_sub, needs_prune) = {
+    let (retry, cancelled, driver_gen, should_notify, drop_sub, needs_prune, needs_fiber_sub) = {
       let mut inner = lock(&sched.inner);
       if inner.removed {
-        (Some(payload), false, None, Some(abort_sub), false)
+        (Some(payload), false, None, false, None, false, false)
       } else if state.is_cancelled() || !is_context_live(ctx) {
         state.mark_cancelled();
         let needs_prune = inner.active_driver.is_none() && inner.jobs.is_empty();
-        (None, true, None, Some(abort_sub), needs_prune)
+        (None, true, None, false, None, needs_prune, false)
       } else {
         let record = JobRecord {
           state: Arc::clone(&state),
           ctx: ctx.clone(),
           generation: 0,
+          fiber_slot: 0,
           chunk_deadline: None,
           extra_remaining: Duration::ZERO,
           paused_remaining: None,
           trigger_queued: false,
           payload,
-          abort_sub: Some(abort_sub),
         };
         inner.insert_job(id, record, &sched);
-        let (driver_gen, sub) = inner.schedule_or_evict(&sched.clock, id, now, initial_delay, cron_cursor_ms);
+        let (driver_gen, should_notify, sub) = inner.schedule_or_evict(&sched.clock, id, now, initial_delay, cron_cursor_ms);
+        let needs_fiber_sub = sub.is_none() && inner.by_fiber.contains_key(&fiber_id) && !inner.fiber_subs.contains_key(&fiber_id);
         let needs_prune = driver_gen.is_none() && inner.active_driver.is_none() && inner.jobs.is_empty();
-        (None, false, driver_gen, sub, needs_prune)
+        (None, false, driver_gen, should_notify, sub, needs_prune, needs_fiber_sub)
       }
     };
     drop(drop_sub);
@@ -504,9 +606,46 @@ fn schedule_job(ctx: &Context, meta: TimerMeta, mut payload: JobPayload, initial
       }
       return TimerHandle(None);
     } else {
+      if needs_fiber_sub {
+        let abort_sched = Arc::downgrade(&sched);
+        let abort_sub = signal.on_abort_scoped(move || {
+          if let Some(sched) = abort_sched.upgrade() {
+            sched.cancel_fiber(fiber_id);
+          }
+        });
+        if signal.is_aborted() || !is_context_live(ctx) {
+          drop(abort_sub);
+          sched.cancel_fiber(fiber_id);
+          if let Some(driver_gen) = driver_gen {
+            sched.spawn_driver(driver_gen);
+          } else {
+            sched.prune_if_idle();
+          }
+          return TimerHandle(None);
+        }
+        let unused_sub = {
+          let mut inner = lock(&sched.inner);
+          if !inner.removed && !signal.is_aborted() && inner.by_fiber.contains_key(&fiber_id) && !inner.fiber_subs.contains_key(&fiber_id) {
+            inner.fiber_subs.insert(fiber_id, abort_sub);
+            None
+          } else {
+            Some(abort_sub)
+          }
+        };
+        drop(unused_sub);
+        if signal.is_aborted() || !is_context_live(ctx) {
+          sched.cancel_fiber(fiber_id);
+          if let Some(driver_gen) = driver_gen {
+            sched.spawn_driver(driver_gen);
+          } else {
+            sched.prune_if_idle();
+          }
+          return TimerHandle(None);
+        }
+      }
       if needs_prune {
         sched.prune_if_idle();
-      } else {
+      } else if driver_gen.is_some() || should_notify {
         sched.wake_or_spawn(driver_gen);
       }
       return TimerHandle(Some(state));
@@ -537,8 +676,45 @@ impl Scheduler {
   }
 
   fn remove_job(self: &Arc<Self>, job_id: u64, notify_driver: bool) {
-    drop(lock(&self.inner).evict_job(job_id));
-    if notify_driver {
+    let (drop_sub, should_notify) = {
+      let mut inner = lock(&self.inner);
+      let was_top = inner.heap.peek().is_some_and(|Reverse(e)| e.job_id == job_id);
+      let sub = inner.evict_job(job_id);
+      let should_notify = notify_driver && (was_top || inner.jobs.is_empty());
+      (sub, should_notify)
+    };
+    drop(drop_sub);
+    if should_notify {
+      self.notify.notify_one();
+    }
+  }
+
+  fn cancel_fiber(self: &Arc<Self>, fiber_id: u64) {
+    let (evicted, drop_sub, should_notify) = {
+      let mut inner = lock(&self.inner);
+      let sub = inner.fiber_subs.remove(&fiber_id);
+      let Some(ids) = inner.by_fiber.remove(&fiber_id) else {
+        drop(inner);
+        drop(sub);
+        return;
+      };
+      let mut evicted = Vec::with_capacity(ids.len());
+      let mut uncount_total = 0usize;
+      for id in ids {
+        if let Some(record) = inner.jobs.remove(&id) {
+          uncount_total += record.state.mark_cancelled_and_finished_batch();
+          evicted.push(record);
+        }
+      }
+      if uncount_total > 0 {
+        self.active_count.fetch_sub(uncount_total, Ordering::AcqRel);
+      }
+      let should_notify = !evicted.is_empty();
+      (evicted, sub, should_notify)
+    };
+    drop(drop_sub);
+    drop(evicted);
+    if should_notify {
       self.notify.notify_one();
     }
   }
@@ -566,7 +742,7 @@ impl Scheduler {
   fn resume_job(self: &Arc<Self>, job_id: u64) -> bool {
     let _enter = self.runtime.enter();
     let now = Instant::now();
-    let (spawn_driver, drop_sub) = {
+    let (spawn_driver, should_notify, drop_sub) = {
       let mut inner = lock(&self.inner);
       let Some(job) = inner.jobs.get_mut(&job_id).filter(|j| j.state.is_active() && j.state.is_paused()) else {
         return false;
@@ -584,7 +760,9 @@ impl Scheduler {
       inner.schedule_or_evict(&self.clock, job_id, now, delay, cron_cursor)
     };
     drop(drop_sub);
-    self.wake_or_spawn(spawn_driver);
+    if spawn_driver.is_some() || should_notify {
+      self.wake_or_spawn(spawn_driver);
+    }
     true
   }
 
@@ -646,10 +824,7 @@ impl Scheduler {
             TimerMeta::After => None,
           }
         };
-        spec.map_or((None, false, None), |(delay, cron_cursor)| {
-          let (driver_gen, sub) = inner.schedule_or_evict(&self.clock, job_id, now, delay, cron_cursor);
-          (driver_gen, true, sub)
-        })
+        spec.map_or((None, false, None), |(delay, cron_cursor)| inner.schedule_or_evict(&self.clock, job_id, now, delay, cron_cursor))
       }
     };
     drop(drop_sub);
@@ -671,6 +846,7 @@ impl Scheduler {
       if map.get(&self.runtime_id).is_some_and(|s| Arc::ptr_eq(s, self)) {
         map.remove(&self.runtime_id);
         inner.removed = true;
+        self.removed.store(true, Ordering::Release);
       }
     }
   }
@@ -808,16 +984,16 @@ fn spawn_dispatch(sched: &Arc<Scheduler>, dispatch: Dispatch) {
 async fn driver_loop(mut guard: DriverDropGuard) {
   let sched = Arc::clone(&guard.sched);
   let mut sleep = pin!(tokio::time::sleep_until(Instant::now()));
+  let mut dispatches = Vec::new();
+  let mut drop_subs = Vec::new();
 
   loop {
     let mut notified = pin!(sched.notify.notified());
     notified.as_mut().enable();
 
-    let (dispatches, drop_subs, next_deadline) = {
+    let next_deadline = {
       let mut inner = lock(&sched.inner);
       let now = Instant::now();
-      let mut dispatches = Vec::new();
-      let mut drop_subs = Vec::new();
 
       while let Some(job_id) = inner.immediate_triggers.pop_front() {
         if let Some(job) = inner.jobs.get_mut(&job_id) {
@@ -857,11 +1033,11 @@ async fn driver_loop(mut guard: DriverDropGuard) {
         inner_ref.heap.retain(|Reverse(e)| jobs.get(&e.job_id).is_some_and(|j| j.generation == e.generation && !j.state.is_cancelled() && !j.state.is_paused()));
       }
 
-      (dispatches, drop_subs, next)
+      next
     };
 
-    drop(drop_subs);
-    for dispatch in dispatches {
+    drop_subs.clear();
+    for dispatch in dispatches.drain(..) {
       spawn_dispatch(&sched, dispatch);
     }
 
@@ -944,14 +1120,19 @@ impl TimerService {
 
   /// Lists all active timer jobs on the current Tokio runtime, sorted by job ID.
   pub fn jobs(&self) -> Vec<TimerHandle> {
-    current_scheduler().map_or_else(Vec::new, |s| lock(&s.inner).jobs.values().filter_map(active_handle).collect())
+    let Some(s) = current_scheduler() else { return Vec::new() };
+    let mut out: Vec<TimerHandle> = lock(&s.inner).jobs.values().filter_map(active_handle).collect();
+    out.sort_unstable_by_key(TimerHandle::id);
+    out
   }
 
   /// Lists all active timer jobs scoped to `ctx`'s fiber on the current Tokio runtime, sorted by job ID.
   pub fn jobs_in(&self, ctx: &Context) -> Vec<TimerHandle> {
     let Some(sched) = current_scheduler() else { return Vec::new() };
     let inner = lock(&sched.inner);
-    inner.by_fiber.get(&ctx.fiber().id()).map_or_else(Vec::new, |ids| ids.iter().filter_map(|id| inner.jobs.get(id).and_then(active_handle)).collect())
+    let mut out: Vec<TimerHandle> = inner.by_fiber.get(&ctx.fiber().id()).map_or_else(Vec::new, |ids| ids.iter().filter_map(|id| inner.jobs.get(id).and_then(active_handle)).collect());
+    out.sort_unstable_by_key(TimerHandle::id);
+    out
   }
 
   /// Returns the number of currently active timer jobs on the current Tokio runtime.
