@@ -277,6 +277,85 @@ fn run_perf_benchmarks() {
     black_box(def_schema.resolve(black_box(&def_input))).unwrap();
   });
 
+  // 18b-18e: Flat 12-field & nested/enum 12-field uncompiled vs compiled
+  let flat12_schema = make_obj_schema(12, false);
+  let flat12_compiled = flat12_schema.compile();
+  let flat12_val = make_obj_val(12, false);
+  bench("compiled_validate_flat_12", 100_000, || {
+    black_box(flat12_compiled.validate(black_box(&flat12_val))).unwrap();
+  });
+  bench("uncompiled_validate_flat_12", 50_000, || {
+    black_box(flat12_schema.validate(black_box(&flat12_val))).unwrap();
+  });
+  let flat12_def_schema = make_obj_schema(12, true);
+  let flat12_def_compiled = flat12_def_schema.compile();
+  let flat12_def_val = make_obj_val(12, true);
+  bench("compiled_resolve_flat_12", 50_000, || {
+    black_box(flat12_def_compiled.resolve(black_box(&flat12_def_val))).unwrap();
+  });
+  bench("uncompiled_resolve_flat_12", 20_000, || {
+    black_box(flat12_def_schema.resolve(black_box(&flat12_def_val))).unwrap();
+  });
+
+  let nested_enum_12_schema = SchemaType::object()
+    .required_field("name", SchemaType::String { min_len: Some(1), max_len: Some(64), one_of: None, format: None })
+    .required_field("mode", SchemaType::one_of(["fast", "safe", "strict", "balanced"]))
+    .required_field("port", SchemaType::integer_range(Some(1), Some(65535)))
+    .required_field("ratio", SchemaType::number_range(Some(0.0), Some(1.0)))
+    .required_field("enabled", SchemaType::boolean())
+    .optional_field("label", SchemaType::string().optional())
+    .required_field("tags", SchemaType::array(SchemaType::string()).max_items(16).build())
+    .required_field(
+      "limits",
+      SchemaType::object()
+        .required_field("max_conn", SchemaType::integer_range(Some(1), Some(10_000)))
+        .field_with_default("timeout_ms", SchemaType::integer_range(Some(1), Some(60_000)), ConfigValue::Int(5000))
+        .build(),
+    )
+    .optional_field("meta", SchemaType::map(SchemaType::string()))
+    .field_with_default("retries", SchemaType::integer_range(Some(0), Some(10)), ConfigValue::Int(3))
+    .field_with_default("level", SchemaType::one_of(["debug", "info", "warn", "error"]), ConfigValue::String("info".into()))
+    .field_with_default("version", SchemaType::integer_range(Some(1), Some(99)), ConfigValue::Int(1))
+    .build();
+  let nested_enum_12_compiled = nested_enum_12_schema.compile();
+  let nested_enum_12_val = ConfigValue::object(vec![
+    ("name".into(), ConfigValue::String("worker".into())),
+    ("mode".into(), ConfigValue::String("safe".into())),
+    ("port".into(), ConfigValue::Int(8080)),
+    ("ratio".into(), ConfigValue::Float(0.5)),
+    ("enabled".into(), ConfigValue::Bool(true)),
+    ("label".into(), ConfigValue::String("prod".into())),
+    ("tags".into(), ConfigValue::Array(vec![ConfigValue::String("a".into()), ConfigValue::String("b".into())])),
+    ("limits".into(), ConfigValue::object(vec![("max_conn".into(), ConfigValue::Int(128))])),
+    ("meta".into(), ConfigValue::object(vec![("env".into(), ConfigValue::String("prod".into()))])),
+    ("retries".into(), ConfigValue::Int(2)),
+    ("level".into(), ConfigValue::String("warn".into())),
+    ("version".into(), ConfigValue::Int(1)),
+  ]);
+  let nested_enum_12_resolve_val = ConfigValue::object(vec![
+    ("name".into(), ConfigValue::String("worker".into())),
+    ("mode".into(), ConfigValue::String("safe".into())),
+    ("port".into(), ConfigValue::Int(8080)),
+    ("ratio".into(), ConfigValue::Float(0.5)),
+    ("enabled".into(), ConfigValue::Bool(true)),
+    ("label".into(), ConfigValue::String("prod".into())),
+    ("tags".into(), ConfigValue::Array(vec![ConfigValue::String("a".into()), ConfigValue::String("b".into())])),
+    ("limits".into(), ConfigValue::object(vec![("max_conn".into(), ConfigValue::Int(128))])),
+    ("meta".into(), ConfigValue::object(vec![("env".into(), ConfigValue::String("prod".into()))])),
+  ]);
+  bench("compiled_validate_nested_enum_12", 100_000, || {
+    black_box(nested_enum_12_compiled.validate(black_box(&nested_enum_12_val))).unwrap();
+  });
+  bench("uncompiled_validate_nested_enum_12", 20_000, || {
+    black_box(nested_enum_12_schema.validate(black_box(&nested_enum_12_val))).unwrap();
+  });
+  bench("compiled_resolve_nested_enum_12", 50_000, || {
+    black_box(nested_enum_12_compiled.resolve(black_box(&nested_enum_12_resolve_val))).unwrap();
+  });
+  bench("uncompiled_resolve_nested_enum_12", 20_000, || {
+    black_box(nested_enum_12_schema.resolve(black_box(&nested_enum_12_resolve_val))).unwrap();
+  });
+
   // 19-20: JSON Schema import & emission
   let json_schema_doc = make_json_schema_with_refs();
   bench("schema_from_json_schema_refs", 5_000, || {
