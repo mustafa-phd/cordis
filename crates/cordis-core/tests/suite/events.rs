@@ -4,7 +4,21 @@ use std::sync::{Arc, Barrier, Mutex};
 use cordis_core::prelude::{
   AsyncWildcardEvent, DispatchReport, EventControl, EventListenerKind, EventSubscriber, EventSubscriptions, ListenerInfo, ListenerTrace, MutAsyncMode, MutSyncMode, SkipReason, SkippedListener,
 };
-use cordis_core::{AbortController, AsyncCascadeMode, AsyncMode, Context, CoreError, EventKey, EventOptions, SyncMode};
+use cordis_core::{AbortController, AsyncCascadeMode, AsyncMode, Context, CoreError, Disposable, EventKey, EventOptions, SyncMode};
+
+fn assert_invalid_pattern(res: Result<Disposable, CoreError>, pattern: &str) {
+  let err = res.expect_err(&format!("expected invalid pattern to be rejected: {pattern}"));
+  assert!(matches!(&err, CoreError::Custom(msg) if msg == &format!("invalid wildcard pattern \"{pattern}\"")), "unexpected error for pattern {pattern:?}: {err:?}");
+}
+
+fn push_wildcard(tag: &'static str, log: &Arc<Mutex<Vec<String>>>) -> impl Fn(&cordis_core::WildcardEvent<'_>) -> Result<(), CoreError> + use<> {
+  let l = Arc::clone(log);
+  move |ev: &cordis_core::WildcardEvent<'_>| {
+    let val = ev.downcast_payload::<i32>().copied().unwrap_or(-1);
+    l.lock().unwrap().push(format!("{tag}:{}:{val}", ev.name));
+    Ok(())
+  }
+}
 
 cordis_core::event_key!(Ping => "test/ping", i32);
 cordis_core::event_key!(BailEv => "test/bail", SyncMode, i32, Option<String>);
@@ -1441,28 +1455,17 @@ async fn wildcard_dispatch_delimiters_priority_merge_scopes_once_and_subscriber(
   let log = Arc::new(Mutex::new(Vec::<String>::new()));
 
   // Invalid patterns are rejected.
-  assert!(root.on_pattern_default("", |_| Ok(())).is_err());
-  assert!(root.on_pattern_default("user", |_| Ok(())).is_err());
-  assert!(root.on_pattern_default("user*", |_| Ok(())).is_err());
-  assert!(root.on_pattern_default("user..*", |_| Ok(())).is_err());
-  assert!(root.on_pattern_default("user.a/b.*", |_| Ok(())).is_err());
+  for bad in ["", "user", "user*", "user..*", "user.a/b.*"] {
+    assert_invalid_pattern(root.on_pattern_default(bad, |_| Ok(())), bad);
+  }
 
-  let push = |tag: &'static str, log: &Arc<Mutex<Vec<String>>>| {
-    let l = Arc::clone(log);
-    move |ev: &cordis_core::WildcardEvent<'_>| {
-      let val = ev.downcast_payload::<i32>().copied().unwrap_or(-1);
-      l.lock().unwrap().push(format!("{tag}:{}:{val}", ev.name));
-      Ok(())
-    }
-  };
-
-  let d_any = root.on_any(push("any", &log), EventOptions::priority(100)).unwrap();
-  let d_dot = root.on_pattern("user.*", push("dot", &log), EventOptions::priority(-20)).unwrap();
-  let d_dot_multi = root.on_pattern("user.**", push("dot-multi", &log), EventOptions::priority(-15)).unwrap();
-  let d_slash = root.on_pattern("http/**", push("slash", &log), EventOptions::priority(-10)).unwrap();
-  let d_colon = root.on_pattern("auth:**", push("colon", &log), EventOptions::priority(-10)).unwrap();
-  let _d_child_wild = child.on_pattern("user.**", push("child-dot", &log), EventOptions::priority(-30)).unwrap();
-  let _d_once_any = root.once_any(push("once-any", &log), EventOptions::priority(-5)).unwrap();
+  let d_any = root.on_any(push_wildcard("any", &log), EventOptions::priority(100)).unwrap();
+  let d_dot = root.on_pattern("user.*", push_wildcard("dot", &log), EventOptions::priority(-20)).unwrap();
+  let d_dot_multi = root.on_pattern("user.**", push_wildcard("dot-multi", &log), EventOptions::priority(-15)).unwrap();
+  let d_slash = root.on_pattern("http/**", push_wildcard("slash", &log), EventOptions::priority(-10)).unwrap();
+  let d_colon = root.on_pattern("auth:**", push_wildcard("colon", &log), EventOptions::priority(-10)).unwrap();
+  let _d_child_wild = child.on_pattern("user.**", push_wildcard("child-dot", &log), EventOptions::priority(-30)).unwrap();
+  let _d_once_any = root.once_any(push_wildcard("once-any", &log), EventOptions::priority(-5)).unwrap();
 
   assert_eq!(root.listener_priority("**", &d_any), Some(100));
   assert_eq!(root.listener_priority("*", &d_any), None);
@@ -2510,9 +2513,9 @@ async fn async_wildcard_priority_ordering_once_error_panic_and_subscriptions() {
   let child = root.with_child_scope();
 
   // Invalid patterns return an error.
-  assert!(root.on_pattern_async("order", |_| async { Ok(()) }, EventOptions::default()).is_err());
-  assert!(root.once_pattern_async("order..*", |_| async { Ok(()) }, EventOptions::default()).is_err());
-  assert!(root.once_pattern_async("order.a/b.*", |_| async { Ok(()) }, EventOptions::default()).is_err());
+  assert_invalid_pattern(root.on_pattern_async("order", |_| async { Ok(()) }, EventOptions::default()), "order");
+  assert_invalid_pattern(root.once_pattern_async("order..*", |_| async { Ok(()) }, EventOptions::default()), "order..*");
+  assert_invalid_pattern(root.once_pattern_async("order.a/b.*", |_| async { Ok(()) }, EventOptions::default()), "order.a/b.*");
 
   // 1. Lower-number-first priority ordering across exact, sync wildcard, and async wildcard.
   let order = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -4370,32 +4373,24 @@ fn segment_wildcard_trie_leading_middle_trailing_combined_delimiters_and_validat
 
   // Invalid patterns rejected.
   for bad in ["", "user", "user.created", "user*", "*user", "a*b", "***", "user..*", ".*", "user.", "user.*.", "user.profile/updated.*", "http/*/v1:get", "a.b:*"] {
-    assert!(root.on_pattern_default(bad, |_| Ok(())).is_err(), "expected invalid pattern to be rejected: {bad}");
+    assert_invalid_pattern(root.on_pattern_default(bad, |_| Ok(())), bad);
   }
 
   let log = Arc::new(Mutex::new(Vec::<String>::new()));
-  let push = |tag: &'static str, log: &Arc<Mutex<Vec<String>>>| {
-    let l = Arc::clone(log);
-    move |ev: &cordis_core::WildcardEvent<'_>| {
-      let val = ev.downcast_payload::<i32>().copied().unwrap_or(-1);
-      l.lock().unwrap().push(format!("{tag}:{}:{val}", ev.name));
-      Ok(())
-    }
-  };
 
-  let d_single_any = root.on_pattern("*", push("star", &log), EventOptions::priority(90)).unwrap();
-  let d_catch_all = root.on_pattern("**", push("dstar", &log), EventOptions::priority(100)).unwrap();
-  let d_user_single = root.on_pattern("user.*", push("u.*", &log), EventOptions::priority(-20)).unwrap();
-  let d_user_multi = root.on_pattern("user.**", push("u.**", &log), EventOptions::priority(-10)).unwrap();
-  let d_lead_single = root.on_pattern("*.error", push("*.err", &log), EventOptions::priority(-15)).unwrap();
-  let d_lead_multi = root.on_pattern("**.error", push("**.err", &log), EventOptions::priority(-5)).unwrap();
-  let d_mid_single = root.on_pattern("user.*.updated", push("u.*.upd", &log), EventOptions::priority(-25)).unwrap();
-  let d_mid_multi = root.on_pattern("app.**.ready", push("app.**.rdy", &log), EventOptions::priority(-12)).unwrap();
-  let d_combined = root.on_pattern("foo.*.bar.*", push("foo.*.bar.*", &log), EventOptions::priority(0)).unwrap();
-  let d_slash_mid = root.on_pattern("http/*/v1", push("http/*/v1", &log), EventOptions::priority(0)).unwrap();
-  let d_colon_mid = root.on_pattern("auth:*:login", push("auth:*:login", &log), EventOptions::priority(0)).unwrap();
-  let d_multi_dedup = root.on_pattern("**.m.**", push("**.m.**", &log), EventOptions::priority(0)).unwrap();
-  let d_collapsed = root.on_pattern("a.**.**.**.b", push("a.**.b", &log), EventOptions::priority(0)).unwrap();
+  let d_single_any = root.on_pattern("*", push_wildcard("star", &log), EventOptions::priority(90)).unwrap();
+  let d_catch_all = root.on_pattern("**", push_wildcard("dstar", &log), EventOptions::priority(100)).unwrap();
+  let d_user_single = root.on_pattern("user.*", push_wildcard("u.*", &log), EventOptions::priority(-20)).unwrap();
+  let d_user_multi = root.on_pattern("user.**", push_wildcard("u.**", &log), EventOptions::priority(-10)).unwrap();
+  let d_lead_single = root.on_pattern("*.error", push_wildcard("*.err", &log), EventOptions::priority(-15)).unwrap();
+  let d_lead_multi = root.on_pattern("**.error", push_wildcard("**.err", &log), EventOptions::priority(-5)).unwrap();
+  let d_mid_single = root.on_pattern("user.*.updated", push_wildcard("u.*.upd", &log), EventOptions::priority(-25)).unwrap();
+  let d_mid_multi = root.on_pattern("app.**.ready", push_wildcard("app.**.rdy", &log), EventOptions::priority(-12)).unwrap();
+  let d_combined = root.on_pattern("foo.*.bar.*", push_wildcard("foo.*.bar.*", &log), EventOptions::priority(0)).unwrap();
+  let d_slash_mid = root.on_pattern("http/*/v1", push_wildcard("http/*/v1", &log), EventOptions::priority(0)).unwrap();
+  let d_colon_mid = root.on_pattern("auth:*:login", push_wildcard("auth:*:login", &log), EventOptions::priority(0)).unwrap();
+  let d_multi_dedup = root.on_pattern("**.m.**", push_wildcard("**.m.**", &log), EventOptions::priority(0)).unwrap();
+  let d_collapsed = root.on_pattern("a.**.**.**.b", push_wildcard("a.**.b", &log), EventOptions::priority(0)).unwrap();
 
   let l_exact = Arc::clone(&log);
   let d_exact = root
@@ -4678,13 +4673,13 @@ fn wildcard_backtracking_dos_protection_and_pattern_caps() {
 
   // Pattern caps: >16 multi-segment wildcards, >64 segments, >512 bytes must be rejected.
   let too_many_multi = (0..17).map(|_| "a.**").collect::<Vec<_>>().join(".");
-  assert!(root.on_pattern(&too_many_multi, |_| Ok(()), EventOptions::default()).is_err());
+  assert_invalid_pattern(root.on_pattern(&too_many_multi, |_| Ok(()), EventOptions::default()), &too_many_multi);
 
   let too_many_segs = (0..65).map(|_| "a").collect::<Vec<_>>().join(".");
-  assert!(root.on_pattern(&too_many_segs, |_| Ok(()), EventOptions::default()).is_err());
+  assert_invalid_pattern(root.on_pattern(&too_many_segs, |_| Ok(()), EventOptions::default()), &too_many_segs);
 
   let too_long = format!("a.{}.*", "x".repeat(520));
-  assert!(root.on_pattern(&too_long, |_| Ok(()), EventOptions::default()).is_err());
+  assert_invalid_pattern(root.on_pattern(&too_long, |_| Ok(()), EventOptions::default()), &too_long);
 }
 
 #[test]
@@ -5085,4 +5080,156 @@ fn eventbus_hot_tls_drop_and_cross_thread_stale_eviction_no_retention() {
   b3.wait();
   assert_eq!(ct_drops.load(Ordering::SeqCst), 1, "stale TLS slot should be evicted on worker thread before exit");
   worker.join().unwrap();
+}
+
+cordis_core::event_key!(DeepTrie16 => "s0.s1.s2.s3.s4.s5.s6.s7.s8.s9.s10.s11.s12.s13.s14.s15", i32);
+cordis_core::event_key!(DeepTrie18 => "s0.s1.s2.s3.s4.s5.s6.s7.s8.s9.s10.s11.s12.s13.s14.s15.s16.s17", i32);
+cordis_core::event_key!(SeenLeavesTopic => "a.b.c.d", i32);
+
+#[test]
+fn segment_trie_remove_overflow_16_plus_segments_and_seen_leaves_overflow() {
+  let root = Context::new();
+  let log = Arc::new(Mutex::new(Vec::<String>::new()));
+
+  // 1. SegmentTrie::remove overflow path (>= 16 segments) with shared prefix sibling + full prune.
+  let d16 = root.on_pattern("s0.s1.s2.s3.s4.s5.s6.s7.s8.s9.s10.s11.s12.s13.s14.*", push_wildcard("p16", &log), EventOptions::default()).unwrap();
+  let d18 = root.on_pattern("s0.s1.s2.s3.s4.s5.s6.s7.s8.s9.s10.s11.s12.s13.s14.s15.*.**", push_wildcard("p18", &log), EventOptions::default()).unwrap();
+
+  root.emit::<DeepTrie16>(&1).unwrap();
+  root.emit::<DeepTrie18>(&2).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["p16:s0.s1.s2.s3.s4.s5.s6.s7.s8.s9.s10.s11.s12.s13.s14.s15:1", "p18:s0.s1.s2.s3.s4.s5.s6.s7.s8.s9.s10.s11.s12.s13.s14.s15.s16.s17:2"]);
+  log.lock().unwrap().clear();
+
+  // Removing the 16-segment pattern takes the Vec overflow path and preserves the 18-segment sibling.
+  d16.dispose_sync().unwrap();
+  root.emit::<DeepTrie16>(&3).unwrap();
+  root.emit::<DeepTrie18>(&4).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["p18:s0.s1.s2.s3.s4.s5.s6.s7.s8.s9.s10.s11.s12.s13.s14.s15.s16.s17:4"]);
+  log.lock().unwrap().clear();
+
+  // Removing the 18-segment pattern prunes all nodes cleanly back to empty.
+  d18.dispose_sync().unwrap();
+  root.emit::<DeepTrie18>(&5).unwrap();
+  assert!(log.lock().unwrap().is_empty());
+
+  // 2. SeenLeaves overflow (> 8 distinct matching leaves on a single emit, including multi-segment deduplication).
+  let patterns = ["*.b.c.d", "a.*.c.d", "a.b.*.d", "a.b.c.*", "*.*.c.d", "*.b.*.d", "*.b.c.*", "a.*.*.d", "a.*.c.*", "a.b.*.*", "**.d", "a.**.d", "**.c.**", "**.b.**"];
+  let mut disps = Vec::with_capacity(patterns.len());
+  for (idx, pat) in patterns.iter().enumerate() {
+    let l = Arc::clone(&log);
+    disps.push(
+      root
+        .on_pattern(
+          pat,
+          move |ev| {
+            let v = ev.downcast_payload::<i32>().copied().unwrap_or(-1);
+            l.lock().unwrap().push(format!("{idx}:{v}"));
+            Ok(())
+          },
+          EventOptions::priority(idx as i32),
+        )
+        .unwrap(),
+    );
+  }
+  root.emit::<SeenLeavesTopic>(&9).unwrap();
+  let expected: Vec<String> = (0..patterns.len()).map(|i| format!("{i}:9")).collect();
+  assert_eq!(*log.lock().unwrap(), expected, "each of the {} matching wildcard leaves must fire exactly once", patterns.len());
+  for d in disps {
+    d.dispose_sync().unwrap();
+  }
+  log.lock().unwrap().clear();
+  root.emit::<SeenLeavesTopic>(&10).unwrap();
+  assert!(log.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn called_flags_heap_over_64_cascade_layers_and_double_next_rejection() {
+  let root = Context::new();
+  let visited = Arc::new(Mutex::new(Vec::<usize>::new()));
+  let mut disps = Vec::new();
+
+  // 66 cascade layers -> CalledFlags::new(67) takes the Heap(Box<[AtomicBool]>) path (> 64).
+  for i in 0..66usize {
+    let v = Arc::clone(&visited);
+    disps.push(
+      root
+        .on_cascade_async::<CascadeEv, _>(
+          move |_payload, next| {
+            let v = Arc::clone(&v);
+            Box::pin(async move {
+              v.lock().unwrap().push(i);
+              next().await
+            })
+          },
+          EventOptions::priority(i as i32),
+        )
+        .unwrap(),
+    );
+  }
+
+  let out = root.cascade_async::<CascadeEv, _>(Arc::new("go".into()), || Box::pin(async { Ok("leaf".into()) })).await.unwrap();
+  assert_eq!(out, "leaf");
+  assert_eq!(*visited.lock().unwrap(), (0..66).collect::<Vec<_>>());
+
+  // Layer 66 (index > 64) calling next() twice must be rejected by CalledFlags::Heap.
+  let _d_dup = root
+    .on_cascade_async::<CascadeEv, _>(
+      |_payload, next| {
+        Box::pin(async move {
+          let first = next().await?;
+          let second = next().await;
+          let err = second.expect_err("second next() at index > 64 must fail");
+          assert!(matches!(&err, CoreError::Custom(m) if m.contains("next() called multiple times")), "unexpected error: {err:?}");
+          Ok(first)
+        })
+      },
+      EventOptions::priority(66),
+    )
+    .unwrap();
+  let out2 = root.cascade_async::<CascadeEv, _>(Arc::new("go".into()), || Box::pin(async { Ok("leaf2".into()) })).await.unwrap();
+  assert_eq!(out2, "leaf2");
+  drop(disps);
+}
+
+#[test]
+fn id_path_deep_over_4_nested_scopes_preserves_ancestry_and_sibling_isolation() {
+  let root = Context::new();
+  let s1 = root.with_child_scope();
+  let s2 = s1.with_child_scope();
+  let s3 = s2.with_child_scope();
+  let s4 = s3.with_child_scope();
+  // s5 (5 segments) and s6 (6 segments) overflow IdPath::Inline([u64; 4]) into IdPath::Deep.
+  let s5 = s4.with_child_scope();
+  let s5_sib = s4.with_child_scope();
+  let s6 = s5.with_child_scope();
+
+  let hits = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+  let reg = |ctx: &Context, tag: &'static str, prio: i32| {
+    let h = Arc::clone(&hits);
+    ctx
+      .on::<Ping, _>(
+        move |_| {
+          h.lock().unwrap().push(tag);
+          Ok(())
+        },
+        EventOptions::priority(prio),
+      )
+      .unwrap()
+  };
+  let _d0 = reg(&root, "root", 0);
+  let _d4 = reg(&s4, "s4", 1);
+  let _d5 = reg(&s5, "s5", 2);
+  let _d5_sib = reg(&s5_sib, "s5_sib", 3);
+  let _d6 = reg(&s6, "s6", 4);
+
+  s6.emit::<Ping>(&1).unwrap();
+  assert_eq!(*hits.lock().unwrap(), vec!["root", "s4", "s5", "s6"]);
+  hits.lock().unwrap().clear();
+
+  s5_sib.emit::<Ping>(&2).unwrap();
+  assert_eq!(*hits.lock().unwrap(), vec!["root", "s4", "s5_sib"]);
+  hits.lock().unwrap().clear();
+
+  s4.emit::<Ping>(&3).unwrap();
+  assert_eq!(*hits.lock().unwrap(), vec!["root", "s4"]);
 }

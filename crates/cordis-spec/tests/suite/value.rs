@@ -190,11 +190,15 @@ fn postcard_roundtrip_strict_decode_and_corruption_guards() {
   assert_eq!(decode_strict::<ConfigValue>(&trailing), Err(postcard::Error::DeserializeBadEncoding));
   assert_eq!(decode_strict::<ConfigValue>(&[]), Err(postcard::Error::DeserializeUnexpectedEnd));
   for len in 0..bytes.len() {
-    assert!(decode_strict::<ConfigValue>(&bytes[..len]).is_err());
+    let err = decode_strict::<ConfigValue>(&bytes[..len]).expect_err(&format!("truncated prefix len={len} must fail"));
+    assert!(
+      matches!(err, postcard::Error::DeserializeUnexpectedEnd | postcard::Error::DeserializeBadEncoding | postcard::Error::DeserializeBadUtf8),
+      "unexpected postcard error for len={len}: {err:?}"
+    );
   }
 
   // Invalid discriminant fails cleanly.
-  assert!(decode_strict::<ConfigValue>(&[99]).is_err());
+  assert_eq!(decode_strict::<ConfigValue>(&[99]), Err(postcard::Error::SerdeDeCustom));
 
   // PathSegment & SchemaType roundtrip.
   let path = vec![PathSegment::Key("a".into()), PathSegment::Index(3)];

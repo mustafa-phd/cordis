@@ -641,3 +641,38 @@ fn sync_mount_failure_outside_tokio_runtime_disposes_sync_child_fibers() {
   root.emit::<LifecyclePing>(&1).unwrap();
   assert_eq!(hook_hits.load(Ordering::SeqCst), 0, "child and grandchild event hooks must be disposed");
 }
+
+#[tokio::test]
+async fn can_dispose_sync_tree_over_64_nested_fibers_disposes_cleanly_in_order() {
+  const DEPTH: usize = 70;
+  let root = Context::new();
+  let disposed_order = Arc::new(Mutex::new(Vec::<usize>::new()));
+  let fibers = Arc::new(Mutex::new(Vec::<Fiber>::new()));
+
+  fn make_chain(level: usize, limit: usize, order: Arc<Mutex<Vec<usize>>>, fibers: Arc<Mutex<Vec<Fiber>>>) -> Component {
+    Component::new(move |ctx| {
+      if level + 1 < limit {
+        let child = ctx.use_component(make_chain(level + 1, limit, Arc::clone(&order), Arc::clone(&fibers)))?;
+        fibers.lock().unwrap().push(child);
+      }
+      let ord = Arc::clone(&order);
+      Ok(EffectOutput::sync(move || {
+        ord.lock().unwrap().push(level);
+        Ok(())
+      }))
+    })
+  }
+
+  // 70 nested child fibers exceed both IdPath::Inline (4) and can_dispose_sync_tree's depth > 64 limit.
+  let top = root.use_component(make_chain(0, DEPTH, Arc::clone(&disposed_order), Arc::clone(&fibers))).unwrap();
+  top.await_active().await.unwrap();
+  assert_eq!(fibers.lock().unwrap().len(), DEPTH - 1);
+
+  tokio::time::timeout(Duration::from_secs(5), top.dispose()).await.expect("deep fiber tree disposal must not hang").unwrap();
+  root.flush().await;
+
+  assert_eq!(top.state(), FiberState::Disposed);
+  assert!(fibers.lock().unwrap().iter().all(|f| f.state() == FiberState::Disposed));
+  // Each component returns EffectOutput after mounting its child, so LIFO disposal runs each fiber's own disposer before its child.
+  assert_eq!(*disposed_order.lock().unwrap(), (0..DEPTH).collect::<Vec<_>>());
+}
