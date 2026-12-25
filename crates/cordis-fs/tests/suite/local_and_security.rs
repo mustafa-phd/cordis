@@ -1732,3 +1732,59 @@ async fn concurrent_root_cache_contention_and_rotation_liveness() {
   }
   assert_eq!(format!("{local:?}"), "LocalFs { cached_roots: 2 }");
 }
+
+#[tokio::test]
+async fn local_watcher_reparents_and_prunes_descendant_dirs_on_rename_and_remove() {
+  let dir = TestDir::new("watch-rename-subdirs");
+  let outside = TestDir::new("watch-rename-outside");
+  dir.mkdir("a/sub/deep");
+  dir.mkdir("stale/child");
+  outside.mkdir("moved/nested");
+
+  let fs = confined_local_fs(&dir.url(""), FsPermissionSet::ALL);
+  let watcher = fs.watch_with(dir.url(""), WatchOptions { debounce_ms: Some(10), filter: None }).unwrap();
+  let (mut stream, _unsub) = watch_rx(&watcher);
+  wait_ready(&watcher).await;
+
+  // Rename directory with nested subdirectories inside the watched root.
+  std::fs::rename(dir.join("a"), dir.join("b")).unwrap();
+  let ev_b = next_matching_event(&mut stream, Duration::from_secs(3), |_| {}, |e| e.kind == WatchEventKind::CreateDir && e.url.as_str().ends_with("/b/")).await;
+  assert!(ev_b.is_some(), "expected CreateDir for renamed /b/");
+
+  // Removing renamed descendants must be classified as RemoveDir, not Remove.
+  std::fs::remove_dir(dir.join("b/sub/deep")).unwrap();
+  let ev_deep = next_matching_event(&mut stream, Duration::from_secs(3), |_| {}, |e| e.url.as_str().contains("/b/sub/deep")).await;
+  assert_eq!(ev_deep.map(|e| e.kind), Some(WatchEventKind::RemoveDir), "expected RemoveDir for b/sub/deep");
+
+  std::fs::remove_dir(dir.join("b/sub")).unwrap();
+  let ev_sub = next_matching_event(&mut stream, Duration::from_secs(3), |_| {}, |e| e.url.as_str().contains("/b/sub")).await;
+  assert_eq!(ev_sub.map(|e| e.kind), Some(WatchEventKind::RemoveDir), "expected RemoveDir for b/sub");
+
+  // Moving a pre-populated directory tree in from outside must seed its descendants.
+  std::fs::rename(outside.join("moved"), dir.join("moved")).unwrap();
+  let ev_moved = next_matching_event(&mut stream, Duration::from_secs(3), |_| {}, |e| e.kind == WatchEventKind::CreateDir && e.url.as_str().ends_with("/moved/")).await;
+  assert!(ev_moved.is_some(), "expected CreateDir for moved-in /moved/");
+
+  std::fs::remove_dir(dir.join("moved/nested")).unwrap();
+  let ev_nested = next_matching_event(&mut stream, Duration::from_secs(3), |_| {}, |e| e.url.as_str().contains("/moved/nested")).await;
+  assert_eq!(ev_nested.map(|e| e.kind), Some(WatchEventKind::RemoveDir), "expected RemoveDir for moved/nested");
+
+  // Moving a directory out must prune its descendants so a later file at the same path is classified as Remove.
+  std::fs::rename(dir.join("stale"), outside.join("stale_out")).unwrap();
+  let ev_stale = next_matching_event(&mut stream, Duration::from_secs(3), |_| {}, |e| e.kind == WatchEventKind::RemoveDir && e.url.as_str().ends_with("/stale/")).await;
+  assert!(ev_stale.is_some(), "expected RemoveDir for moved-out /stale/");
+
+  dir.mkdir("stale");
+  let ev_stale_new = next_matching_event(&mut stream, Duration::from_secs(3), |_| {}, |e| e.kind == WatchEventKind::CreateDir && e.url.as_str().ends_with("/stale/")).await;
+  assert!(ev_stale_new.is_some(), "expected CreateDir for recreated /stale/");
+
+  dir.write("stale/child", "now-a-file");
+  let ev_file = next_matching_event(&mut stream, Duration::from_secs(3), |_| {}, |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/stale/child")).await;
+  assert!(ev_file.is_some(), "expected Create for recreated file /stale/child");
+
+  std::fs::remove_file(dir.join("stale/child")).unwrap();
+  let ev_rm_file = next_matching_event(&mut stream, Duration::from_secs(3), |_| {}, |e| e.url.as_str().contains("/stale/child")).await;
+  assert_eq!(ev_rm_file.map(|e| e.kind), Some(WatchEventKind::Remove), "expected Remove (file) for stale/child after pruning");
+
+  watcher.dispose();
+}

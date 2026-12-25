@@ -309,17 +309,12 @@ impl Fs {
     })))
   }
   async fn prep_confined(&self, url: &Url, req: FsPermissionSet, chk: fn(SupportedOps) -> bool, name: &str, fl: bool) -> FsResult<(Mount, Url, OpContext)> {
+    let fast_root = conf_root(self.policy.as_deref(), url, url, req, name)?;
     let m = self.route(url)?;
-    let fast_root = if m.provider.capabilities().local_confinement
-      && let Some(pol) = self.policy.as_deref()
-    {
-      conf_root(Some(pol), url, url, req, name)?
-    } else {
-      self.check_policy(url, req, name)?;
-      None
-    };
     m.require_op(chk, name, url)?;
-    if let Some(root) = fast_root {
+    if m.provider.capabilities().local_confinement
+      && let Some(root) = fast_root
+    {
       return Ok((m, url.clone(), op_ctx(Some(root))));
     }
     let (c, ctx) = resolve_target_with(self.policy.as_deref(), &m, url, req, name, fl).await?;
