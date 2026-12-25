@@ -1298,7 +1298,7 @@ mod streaming_and_lifecycle {
             seen.fetch_add(1, Ordering::SeqCst);
             assert_eq!(hop.status, 302);
             assert_eq!(hop.to.path(), "/step2");
-            Ok(RedirectAction { pinned_addrs: Some(vec![addr]) })
+            Ok(RedirectAction::follow_pinned(vec![addr]))
           })
         }))
         .send()
@@ -1310,14 +1310,116 @@ mod streaming_and_lifecycle {
       let err = http
         .get("/blocked")
         .redirect(RedirectMode::Follow)
-        .on_redirect(Arc::new(|hop| {
-          Box::pin(async move { if hop.to.path() == "/forbidden" { Err(HttpError::config_error("redirect blocked by hook")) } else { Ok(RedirectAction { pinned_addrs: None }) } })
-        }))
+        .on_redirect(Arc::new(|hop| Box::pin(async move { if hop.to.path() == "/forbidden" { Err(HttpError::config_error("redirect blocked by hook")) } else { Ok(RedirectAction::follow()) } })))
         .send()
         .await
         .unwrap_err();
       assert_err_code(&err, HttpErrorCode::ConfigError);
       assert!(err.message().contains("redirect blocked by hook"));
+    });
+
+    http_test!(on_redirect_stop_returns_3xx_response_intact, {
+      let hop3_hits = Arc::new(AtomicUsize::new(0));
+      let hop3_hits_srv = Arc::clone(&hop3_hits);
+      let server = spawn_http_sync(move |req| match req.path.as_str() {
+        "/hop1" => (307, vec![("Location".into(), "/hop2".into())], Vec::new()),
+        "/hop2" => (302, vec![("Location".into(), "/hop3".into()), ("X-Stop-Here".into(), "yes".into())], b"stop-body".to_vec()),
+        "/hop3" => {
+          hop3_hits_srv.fetch_add(1, Ordering::SeqCst);
+          status_resp(200, b"should-not-reach".to_vec())
+        }
+        _ => status_resp(404, Vec::new()),
+      })
+      .await;
+      let (_ctx, http) = http_with_base(server.url());
+      let resp = http
+        .post("/hop1")
+        .body("payload")
+        .redirect(RedirectMode::Follow)
+        .on_redirect(Arc::new(|hop| Box::pin(async move { Ok(if hop.hop == 2 { RedirectAction::stop() } else { RedirectAction::follow() }) })))
+        .send()
+        .await
+        .unwrap();
+      assert_eq!(resp.status, 302);
+      assert_eq!(resp.headers.get("location"), Some("/hop3"));
+      assert_eq!(resp.headers.get("x-stop-here"), Some("yes"));
+      let meta_err = resp.error_for_status_ref().unwrap_err();
+      assert_eq!(meta_err.meta().method.as_deref(), Some("POST"));
+      assert_eq!(meta_err.meta().url.as_deref(), Some(format!("{}/hop2", server.url()).as_str()));
+      assert_eq!(resp.text().await.unwrap(), "stop-body");
+      assert_eq!(hop3_hits.load(Ordering::SeqCst), 0);
+    });
+
+    http_test!(on_redirect_previous_tracks_history_and_detects_loops, {
+      let server = spawn_http_sync(|req| match req.path.as_str() {
+        "/a" => (302, vec![("Location".into(), "/b".into())], Vec::new()),
+        "/b" => (302, vec![("Location".into(), "/c".into())], Vec::new()),
+        "/c" => (302, vec![("Location".into(), "/a".into())], b"loop-stop".to_vec()),
+        _ => status_resp(404, Vec::new()),
+      })
+      .await;
+      let (_ctx, http) = http_with_base(server.url());
+      let history = Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+      let history_hook = Arc::clone(&history);
+      let resp = http
+        .get("/a")
+        .redirect(RedirectMode::Follow)
+        .on_redirect(Arc::new(move |hop| {
+          let history_hook = Arc::clone(&history_hook);
+          Box::pin(async move {
+            history_hook.lock().unwrap().push(hop.previous.iter().map(|u| u.path().to_owned()).collect());
+            if hop.previous.contains(&hop.to) { Ok(RedirectAction::stop()) } else { Ok(RedirectAction::follow()) }
+          })
+        }))
+        .send()
+        .await
+        .unwrap();
+      assert_eq!(resp.status, 302);
+      assert_eq!(resp.headers.get("location"), Some("/a"));
+      assert_eq!(resp.text().await.unwrap(), "loop-stop");
+      assert_eq!(*history.lock().unwrap(), vec![vec!["/a".to_owned()], vec!["/a".to_owned(), "/b".to_owned()], vec!["/a".to_owned(), "/b".to_owned(), "/c".to_owned()]]);
+
+      let err = http
+        .get("/a")
+        .redirect(RedirectMode::Follow)
+        .on_redirect(Arc::new(|hop| Box::pin(async move { if hop.previous.contains(&hop.to) { Err(HttpError::config_error("redirect loop detected")) } else { Ok(RedirectAction::follow()) } })))
+        .send()
+        .await
+        .unwrap_err();
+      assert_err_code(&err, HttpErrorCode::ConfigError);
+      assert!(err.message().contains("redirect loop detected"));
+    });
+
+    http_test!(on_redirect_exposes_3xx_response_headers, {
+      let server = spawn_http_sync(|req| match req.path.as_str() {
+        "/start" => (301, vec![("Location".into(), "/next".into()), ("X-Redirect-Token".into(), "tok-123".into()), ("Set-Cookie".into(), "sid=abc".into())], Vec::new()),
+        "/next" => status_resp(200, b"done".to_vec()),
+        _ => status_resp(404, Vec::new()),
+      })
+      .await;
+      let (_ctx, http) = http_with_base(server.url());
+      let seen = Arc::new(AtomicUsize::new(0));
+      let seen_hook = Arc::clone(&seen);
+      let resp = http
+        .get("/start")
+        .redirect(RedirectMode::Follow)
+        .on_redirect(Arc::new(move |hop| {
+          let seen_hook = Arc::clone(&seen_hook);
+          Box::pin(async move {
+            seen_hook.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(hop.status, 301);
+            assert_eq!(hop.headers.get("location"), Some("/next"));
+            assert_eq!(hop.headers.get("x-redirect-token"), Some("tok-123"));
+            assert_eq!(hop.headers.get("set-cookie"), Some("sid=abc"));
+            Ok(RedirectAction::follow())
+          })
+        }))
+        .send()
+        .await
+        .unwrap();
+      assert_eq!(resp.status, 200);
+      assert_eq!(resp.text().await.unwrap(), "done");
+      assert_eq!(seen.load(Ordering::SeqCst), 1);
     });
   }
 
