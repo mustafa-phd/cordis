@@ -147,11 +147,12 @@ pub fn prepare_dir(r: &Path, cwd: &Path, p: &str, st: &TargetState, ign: bool) -
 pub fn write_template_files(root: &Path, proj: &str, tpl: BuiltinTemplate, ign: bool) -> Result<(), String> {
   let mut log = Vec::new();
   let res = (|| -> ScaffoldRes {
+    let canon_root = std::fs::canonicalize(root)?;
     let cargo = to_valid_cargo_name(proj);
     let id = cargo.replace('-', "_");
     for f in tpl.files() {
       let rel = validate_template_rel_path(f.path)?;
-      let mut cur = root.to_path_buf();
+      let mut cur = canon_root.clone();
       for c in rel.parent().into_iter().flat_map(Path::components) {
         cur.push(c);
         match std::fs::symlink_metadata(&cur) {
@@ -164,15 +165,25 @@ pub fn write_template_files(root: &Path, proj: &str, tpl: BuiltinTemplate, ign: 
           }
         }
       }
-      let t = root.join(&rel);
-      match std::fs::symlink_metadata(&t) {
-        Ok(m) if m.is_symlink() => return Err("refusing symlink".into()),
-        Ok(m) if ign && m.is_file() => continue,
-        Ok(_) if ign => return Err("expected file".into()),
-        _ => {}
+      let rendered = f.contents.replace("{{project_name}}", &cargo).replace("{{crate_name}}", &id);
+      let target = canon_root.join(&rel);
+      match cordis_fs::open_file_nofollow_in(&canon_root, &rel, cordis_fs::SafeOpenOptions::write_create_new()) {
+        Ok(mut file) => {
+          file.write_all(rendered.as_bytes())?;
+          log.push((target, false));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match std::fs::symlink_metadata(&target) {
+          Ok(m) if m.is_symlink() => return Err("refusing symlink".into()),
+          Ok(m) if ign && m.is_file() => continue,
+          Ok(_) if ign => return Err("expected file".into()),
+          Ok(_) => {
+            crate::signing::write_file_atomic(&target, rendered.as_bytes(), "template file")?;
+            log.push((target, false));
+          }
+          Err(err) => return Err(err.into()),
+        },
+        Err(e) => return Err(e.into()),
       }
-      std::fs::write(&t, f.contents.replace("{{project_name}}", &cargo).replace("{{crate_name}}", &id))?;
-      log.push((t, false));
     }
     Ok(())
   })();

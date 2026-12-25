@@ -8,12 +8,10 @@ use crate::signing::{
   write_file_atomic,
 };
 use crate::wasm_host::load_confined_sidecar_manifest;
-use crate::{
-  DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_WASM_BUILD_TARGET, DEFAULT_WIT_WORLD, MAX_CMD_OUTPUT_BYTES, MAX_CONFIG_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, ensure, read_bounded_bytes,
-};
+use crate::{DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_WASM_BUILD_TARGET, DEFAULT_WIT_WORLD, MAX_CMD_OUTPUT_BYTES, MAX_CONFIG_FILE_BYTES, MAX_WASM_FILE_BYTES, ensure, read_bounded_bytes};
 use cordis_fs::{ConfineError, GlobMatcher, WatchFilter, canonicalize_under_canon_root, non_empty_parent, parent_dir_or_dot, resolve_relative_path, resolve_relative_path as resolve_rel};
 use cordis_integrity::MlDsa65SecretKey;
-use cordis_package_wasm::{WasmSignedEnvelope, decode_wasm_envelope, encode_wasm_envelope, sign_wasm_artifact, validate_wasm_component_header, verify_wasm_envelope, wasm_signature_sidecar_path};
+use cordis_package_wasm::{WasmSignedEnvelope, encode_wasm_envelope, sign_wasm_artifact, validate_wasm_component_header, wasm_signature_sidecar_path};
 use cordis_spec::value::ConfigValue;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -982,13 +980,8 @@ pub(crate) fn check_unselected_signed(specs: &[ResolvedPluginBuild], selected: &
       !store.as_ref().is_some_and(|st| {
         let Some(wb) = read_bounded_bytes(&u.output_path, MAX_WASM_FILE_BYTES).ok() else { return false };
         let sidecar = load_confined_sidecar_manifest(&u.output_path, Some(cfg_dir)).ok().flatten();
-        let env = match read_bounded_bytes(&wasm_signature_sidecar_path(&u.output_path), MAX_SIGNATURE_FILE_BYTES) {
-          Ok(sb) => decode_wasm_envelope(&sb).ok(),
-          Err(err) if err.kind() == std::io::ErrorKind::NotFound => sidecar.as_ref().and_then(|(_, m)| m.signature.clone()),
-          Err(_) => None,
-        };
         let expected_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&u.output_path, None, sidecar.as_ref().map(|(_, m)| m), u.explicit_id.as_deref());
-        env.and_then(|e| verify_wasm_envelope(st, &wb, &e, expected_name.as_deref(), sidecar.as_ref().map(|(_, m)| m)).ok()).is_some()
+        crate::signing::verify_wasm_bytes_signature(st, &u.output_path, &wb, None, sidecar.as_ref().map(|(_, m)| m), expected_name.as_deref()).is_ok()
       })
     })
     .map(|u| u.id.as_str())

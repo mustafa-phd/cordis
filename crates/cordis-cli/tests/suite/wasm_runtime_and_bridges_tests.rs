@@ -32,7 +32,7 @@ use cordis_cli::parse_template_config_value;
 use cordis_cli::parse_template_intercept;
 #[cfg(all(any(feature = "server", feature = "ssr", feature = "template", feature = "timer"), not(target_arch = "wasm32")))]
 use cordis_cli::wasm_bridges::SsrBridge;
-#[cfg(all(any(feature = "server", feature = "ssr", feature = "timer"), not(target_arch = "wasm32")))]
+#[cfg(all(any(feature = "hmr", feature = "http", feature = "server", feature = "ssr", feature = "template", feature = "timer"), not(target_arch = "wasm32")))]
 use cordis_cli::wasm_bridges::VariablesStore;
 #[cfg(all(any(feature = "http", feature = "server"), not(target_arch = "wasm32")))]
 use cordis_cli::wasm_bridges::WasmHttpBridge;
@@ -58,27 +58,21 @@ use cordis_cli::{ComponentMap, Include, IncludeConfig};
 use cordis_cli::{HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 use cordis_cli::{IncludeError, config_value_to_wire, validate_decl_wasm_config};
-#[cfg(all(any(feature = "hmr", feature = "server"), not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 use cordis_cli::{NativeRuntime, build_logger};
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_cli::{WasmSpawnerState, dump_yaml, normalize_config_keys, parse_decl_wasi_http_routes, parse_fs_intercept};
-#[cfg(all(any(feature = "hmr", feature = "http", feature = "server", feature = "ssr", feature = "template", feature = "timer"), not(target_arch = "wasm32")))]
-use cordis_core::Component;
-#[cfg(all(any(feature = "hmr", feature = "http", feature = "runtime", feature = "server", feature = "ssr", feature = "template", feature = "timer"), not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 use cordis_core::Context;
-#[cfg(all(any(feature = "hmr", feature = "http", feature = "ssr", feature = "template"), not(target_arch = "wasm32")))]
-use cordis_core::EffectOutput;
 #[cfg(all(not(target_arch = "wasm32"), feature = "timer"))]
 use cordis_core::EventOptions;
-#[cfg(all(any(feature = "http", feature = "server", feature = "ssr"), not(target_arch = "wasm32")))]
-use cordis_core::Inject;
-#[cfg(all(any(feature = "http", feature = "server", feature = "ssr", feature = "timer"), not(target_arch = "wasm32")))]
-use cordis_core::{FiberOptions, FiberSnapshot};
-#[cfg(all(any(feature = "hmr", feature = "template"), not(target_arch = "wasm32")))]
+#[cfg(all(any(feature = "hmr", feature = "http", feature = "server", feature = "ssr", feature = "template", feature = "timer"), not(target_arch = "wasm32")))]
+use cordis_core::{Component, EffectOutput, FiberOptions, FiberSnapshot, Inject};
+#[cfg(not(target_arch = "wasm32"))]
 use cordis_fs::LocalFs;
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_fs::MemoryFs;
-#[cfg(all(any(feature = "hmr", feature = "template"), not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 use cordis_fs::{Fs, FsProvider};
 #[cfg(all(not(target_arch = "wasm32"), feature = "http"))]
 use cordis_http::RequestConfig;
@@ -146,25 +140,25 @@ use cordis_package_sdk::{SERVICE_ENV, SERVICE_VARIABLES};
 use cordis_package_wasm::OutboundHostMatcher;
 #[cfg(all(not(target_arch = "wasm32"), feature = "timer"))]
 use cordis_package_wasm::WasmEvent;
-#[cfg(all(any(feature = "http", feature = "server", feature = "ssr", feature = "timer"), not(target_arch = "wasm32")))]
+#[cfg(all(any(feature = "hmr", feature = "http", feature = "server", feature = "ssr", feature = "template", feature = "timer"), not(target_arch = "wasm32")))]
 use cordis_package_wasm::WasmPluginConfig;
 #[cfg(all(not(target_arch = "wasm32"), feature = "ssr"))]
 use cordis_package_wasm::WasmPluginHandleSlot;
-#[cfg(all(any(feature = "hmr", feature = "http", feature = "runtime", feature = "server", feature = "ssr", feature = "template", feature = "timer"), not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 use cordis_package_wasm::WasmPluginLoader;
-#[cfg(all(any(feature = "hmr", feature = "http", feature = "runtime", feature = "server", feature = "ssr", feature = "template", feature = "timer"), not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 use cordis_package_wasm::WasmResourceLimits;
-#[cfg(all(any(feature = "hmr", feature = "runtime", feature = "ssr", feature = "template"), not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 use cordis_package_wasm::WasmResourceProfile;
-#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 use cordis_package_wasm::WasmRpcCallerContext;
-#[cfg(all(any(feature = "hmr", feature = "http", feature = "runtime", feature = "server", feature = "ssr", feature = "template"), not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 use cordis_package_wasm::WasmRpcService;
-#[cfg(all(any(feature = "hmr", feature = "http", feature = "runtime", feature = "server", feature = "ssr", feature = "template", feature = "timer"), not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 use cordis_package_wasm::WasmTrustPolicy;
-#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 use cordis_package_wasm::decode_postcard;
-#[cfg(all(any(feature = "http", feature = "runtime"), not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 use cordis_package_wasm::encode_postcard;
 #[cfg(all(not(target_arch = "wasm32"), feature = "http"))]
 use cordis_package_wasm::wire::services::SERVICE_HTTP;
@@ -183,21 +177,17 @@ use cordis_template::TemplateService;
 use cordis_template::{SourceSpan, TemplateError, VmErrorKind};
 #[cfg(all(any(feature = "ssr", feature = "template"), not(target_arch = "wasm32")))]
 use cordis_template::{TemplateInterceptMeta, TemplateValue};
-#[cfg(all(any(feature = "http", feature = "runtime", feature = "ssr"), not(target_arch = "wasm32")))]
-use std::collections::BTreeMap;
-#[cfg(all(any(feature = "ssr", feature = "template"), not(target_arch = "wasm32")))]
-use std::collections::HashMap;
-#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
-use std::collections::HashSet;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(all(not(target_arch = "wasm32"), unix))]
 use std::os::unix::fs::symlink;
-#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
-#[cfg(all(any(feature = "hmr", feature = "ssr", feature = "template"), not(target_arch = "wasm32")))]
+#[cfg(all(any(feature = "hmr", feature = "http", feature = "server", feature = "ssr", feature = "template", feature = "timer"), not(target_arch = "wasm32")))]
 use std::sync::Mutex;
 #[cfg(all(any(feature = "http", feature = "server", feature = "timer"), not(target_arch = "wasm32")))]
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(all(any(feature = "hmr", feature = "http", feature = "ssr", feature = "template", feature = "timer"), not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
 use std::time::Instant;
@@ -209,7 +199,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 #[cfg(all(any(feature = "http", feature = "server", feature = "timer"), not(target_arch = "wasm32")))]
 use tokio::sync::Notify;
-#[cfg(all(any(feature = "hmr", feature = "template"), not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 use url::Url;
 
 #[test]
@@ -552,7 +542,7 @@ async fn declarative_manifest_preserves_allowed_provides_and_max_provided_servic
   rt.shutdown().await;
 }
 
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "runtime", feature = "http", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn unverified_sidecar_cannot_escalate_capabilities_or_profile_while_verified_sidecar_succeeds() {
   let ws = TestProject::new("sidecar-trust-boundary");
@@ -1594,15 +1584,19 @@ async fn server_bridge_calls_stream_close_on_host_abort_but_not_guest_eof() {
       if close_count.load(Ordering::SeqCst) == 0 {
         assert!(tokio::time::timeout(Duration::from_secs(2), closed_wait).await.is_ok(), "timed out waiting for stream_close notification in mode {mode}");
       }
+      let count = close_count.load(Ordering::SeqCst);
+      let _ = fiber.dispose().await;
+      registry.detach_http_bridge();
+      let _ = server.close().await;
+      count
     } else {
-      assert!(tokio::time::timeout(Duration::from_millis(30), closed_wait).await.is_err(), "clean guest EOF must not notify stream_close");
+      assert!(String::from_utf8_lossy(&raw).contains("200"), "expected clean 200 HTTP response in guest_eof mode");
+      // Deterministically drain the HTTP server and guest fiber so any spurious stream_close would have fired.
+      let _ = server.close().await;
+      let _ = fiber.dispose().await;
+      registry.detach_http_bridge();
+      close_count.load(Ordering::SeqCst)
     }
-
-    let count = close_count.load(Ordering::SeqCst);
-    let _ = fiber.dispose().await;
-    registry.detach_http_bridge();
-    let _ = server.close().await;
-    count
   }
 
   assert_eq!(run_mode("empty_exhaust").await, 1, "empty-chunk exhaustion must trigger stream_close on drop");

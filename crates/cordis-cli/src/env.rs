@@ -586,19 +586,23 @@ impl<'a> EnvExpander<'a> {
   fn value_cap(&self) -> usize {
     MAX_EXPANDED_VALUE_BYTES.min(MAX_TOTAL_EXPANDED_BYTES.saturating_sub(self.total_bytes))
   }
-  fn memoize(&mut self, key: &'a str, mut val: String) -> usize {
+  fn cap_and_account(&mut self, mut val: String) -> String {
     let rem = MAX_TOTAL_EXPANDED_BYTES.saturating_sub(self.total_bytes);
     if val.len() > rem {
       val.truncate(val.floor_char_boundary(rem));
     }
     self.total_bytes = self.total_bytes.saturating_add(val.len()).min(MAX_TOTAL_EXPANDED_BYTES);
+    val
+  }
+  fn memoize(&mut self, key: &'a str, val: String) -> Result<usize, String> {
+    let val = self.cap_and_account(val);
     if self.memo_vals.len() < MAX_EXPANDED_ENTRIES {
       let idx = self.memo_vals.len();
       self.memo_vals.push((key, val));
       self.memo_idx.insert(key, idx);
-      idx
+      Ok(idx)
     } else {
-      usize::MAX
+      Err(val)
     }
   }
   fn eval(&mut self, key: &'a str, raw: &'a str, depth: usize, cap: usize) -> (String, bool) {
@@ -636,11 +640,13 @@ impl<'a> EnvExpander<'a> {
     (self.rem_steps, self.total_rem_steps) = (self.rem_steps - 1, self.total_rem_steps - 1);
     let (out, child_tainted) = self.eval(key_ref, raw, depth + 1, cap);
     if child_tainted {
-      self.total_bytes = self.total_bytes.saturating_add(out.len()).min(MAX_TOTAL_EXPANDED_BYTES);
+      let out = self.cap_and_account(out);
       Some(Cow::Owned(out))
     } else {
-      let idx = self.memoize(key_ref, out);
-      Some(Cow::Borrowed(self.memo_vals.get(idx).map_or("", |(_, v)| v.as_str())))
+      match self.memoize(key_ref, out) {
+        Ok(idx) => Some(Cow::Borrowed(self.memo_vals[idx].1.as_str())),
+        Err(val) => Some(Cow::Owned(val)),
+      }
     }
   }
 }
@@ -713,6 +719,7 @@ pub fn expand_env(parsed: &[(String, String)], process_env: &BTreeMap<String, St
     cap: MAX_EXPANDED_VALUE_BYTES,
     tainted: false,
   };
+  let mut extra = Vec::new();
   for (key, _) in parsed {
     let k = key.as_str();
     if exp.memo_vals.len() >= MAX_EXPANDED_ENTRIES {
@@ -723,22 +730,24 @@ pub fn expand_env(parsed: &[(String, String)], process_env: &BTreeMap<String, St
     }
     let cap = exp.value_cap();
     if cap == 0 {
-      exp.memoize(k, String::new());
+      let _ = exp.memoize(k, String::new());
       continue;
     }
     let raw_v = exp.raw.get(k).copied().unwrap_or("");
     if !raw_v.as_bytes().contains(&b'$') {
       let mut out = String::with_capacity(raw_v.len().min(cap));
       push_str_capped(&mut out, raw_v, Some(cap));
-      exp.memoize(k, out);
+      let _ = exp.memoize(k, out);
       continue;
     }
     exp.rem_steps = MAX_EXPANSION_STEPS.min(exp.total_rem_steps);
     let (out, _) = exp.eval(k, raw_v, 0, cap);
-    exp.memoize(k, out);
+    if let Err(val) = exp.memoize(k, out) {
+      extra.push((k, val));
+    }
   }
   let mut env = process_env.clone();
-  for (k, v) in exp.memo_vals {
+  for (k, v) in exp.memo_vals.into_iter().chain(extra) {
     env.insert(k.to_string(), v);
   }
   env

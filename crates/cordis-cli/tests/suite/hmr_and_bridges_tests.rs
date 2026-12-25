@@ -1,8 +1,8 @@
 #[cfg(feature = "hmr")]
 use crate::common::{
-  HmrTestClient, PluginVersion, SseBodyStream, allow_unsigned_wasm_loader as test_loader, cfg_val, extract_body_bytes, next_hmr_event, next_sse_chunk, strict_wasm_loader, write_signed_wasm,
+  HmrTestClient, PluginVersion, SseBodyStream, allow_unsigned_wasm_loader as test_loader, extract_body_bytes, next_hmr_event, next_sse_chunk, strict_wasm_loader, write_signed_wasm,
 };
-use crate::common::{TestProject, build_static_plugin_wasm};
+use crate::common::{TestProject, build_static_plugin_wasm, cfg_val};
 #[cfg(any(feature = "hmr", all(feature = "hmr", feature = "builder")))]
 use crate::common::{build_trapping_init_plugin_wasm, setup_local_fs, wait_watcher_ready};
 #[cfg(all(feature = "hmr", feature = "template"))]
@@ -23,20 +23,20 @@ use cordis_cli::{
   HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_RELOAD_ROUTE, HMR_SESSION_COOKIE_NAME, HmrError, HmrHttpControl, HmrReloadRequest, HmrReloadResponse, JS_CONTENT_TYPE, POSTCARD_CONTENT_TYPE, ReloadError,
   SSE_CONTENT_TYPE, decode_postcard, is_css_path, is_forbidden_native_extension, is_wasm_path, loopback_bind_addr,
 };
-#[cfg(any(feature = "builder", feature = "hmr"))]
+#[cfg(feature = "hmr")]
 use cordis_cli::{HmrConfig, ReloadEvent, WasmHmr};
 #[cfg(all(feature = "hmr", feature = "template"))]
 use cordis_cli::{TemplateServiceRegistry, register_builtin_components_with_wasm_loader};
 #[cfg(feature = "hmr")]
 use cordis_core::Component;
-#[cfg(any(feature = "builder", feature = "hmr"))]
+#[cfg(feature = "hmr")]
 use cordis_core::Context;
 #[cfg(all(feature = "hmr", feature = "template"))]
 use cordis_core::EffectOutput;
 #[cfg(any(feature = "hmr", all(feature = "hmr", feature = "builder")))]
 use cordis_core::{FiberOptions, FiberSnapshot};
 use cordis_fs::FsPermissionSet;
-#[cfg(any(feature = "builder", feature = "hmr", feature = "template"))]
+#[cfg(any(unix, feature = "builder", feature = "hmr", feature = "template"))]
 use cordis_fs::{Fs, LocalFs};
 #[cfg(feature = "hmr")]
 use cordis_fs::{FsProvider, MemoryFs};
@@ -57,14 +57,12 @@ use cordis_package_sdk::services::ssr::{
 };
 #[cfg(feature = "ssr")]
 use cordis_package_wasm::WasmPluginHandleSlot;
-#[cfg(any(feature = "builder", feature = "hmr", feature = "ssr"))]
-use cordis_package_wasm::WasmPluginLoader;
-#[cfg(any(feature = "builder", feature = "hmr", feature = "ssr"))]
-use cordis_package_wasm::WasmTrustPolicy;
 #[cfg(feature = "hmr")]
 use cordis_package_wasm::{WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmWasiPolicy, encode_wasm_envelope};
 #[cfg(any(feature = "hmr", all(feature = "hmr", feature = "builder")))]
 use cordis_package_wasm::{WasmPluginConfig, WasmPluginObserver, sign_wasm_artifact};
+#[cfg(any(feature = "hmr", feature = "ssr"))]
+use cordis_package_wasm::{WasmPluginLoader, WasmTrustPolicy};
 use cordis_package_wasm::{WasmPluginManifest, WasmResourceLimits, WasmRpcCallerContext, encode_postcard};
 use cordis_spec::ConfigValue;
 #[cfg(all(feature = "hmr", feature = "template"))]
@@ -83,7 +81,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "hmr")]
 use std::time::Duration;
-#[cfg(any(feature = "builder", feature = "hmr", feature = "template"))]
+#[cfg(any(unix, feature = "builder", feature = "hmr", feature = "template"))]
 use url::Url;
 
 #[cfg(feature = "hmr")]
@@ -1247,10 +1245,11 @@ crate::common::mt_test!(template_hmr_coalesces_burst_edits_and_invalidates_dedup
   }
   assert!(extra_reloads <= 1, "expected burst template edits across multi-realm caches to coalesce, saw {} extra FullReloads", extra_reloads);
 
-  // Every distinct cache (root + child realm A + child realm B) must have been invalidated.
+  // Every distinct cache (root + child realm A + child realm B) must have recompiled the edited templates.
   for (label, svc) in [("root", &root_svc), ("realm_a", &svc_a), ("realm_b", &svc_b)] {
-    for tpl in ["a.cordis", "b.cordis", "c.cordis"] {
-      assert!(svc.get_by_path(tpl).is_none(), "expected {label} cache to invalidate {tpl}");
+    for (tpl, expected) in [("a.cordis", "<p>a2</p>"), ("b.cordis", "<p>b2</p>"), ("c.cordis", "<p>c2</p>")] {
+      let rendered = svc.render(tpl, &HashMap::new()).unwrap_or_else(|e| panic!("expected {label} cache to reload {tpl}: {e}"));
+      assert_eq!(rendered.html, expected, "expected {label} cache to recompile {tpl}");
     }
   }
 
@@ -1305,7 +1304,7 @@ async fn template_hmr_tracks_isolated_grouped_and_reloaded_services_via_registry
   let ev = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
   assert!(matches!(ev, ReloadEvent::FullReload { .. }));
   for svc in &initial_svcs {
-    assert!(svc.get_by_path("page.cordis").is_none(), "expected isolated/grouped cache invalidation");
+    assert_eq!(svc.render("page.cordis", &HashMap::new()).expect("recompiled page.cordis").html, "<p>v2</p>", "expected isolated/grouped cache to recompile page.cordis");
   }
 
   // Hot-reload cordis.yml: remove old isolated + grouped template plugins and add a brand-new one.
@@ -1348,9 +1347,9 @@ async fn template_hmr_tracks_isolated_grouped_and_reloaded_services_via_registry
   std::fs::write(&page, "<p>v3</p>").unwrap();
   let ev2 = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
   assert!(matches!(ev2, ReloadEvent::FullReload { .. }));
-  assert!(new_svc.get_by_path("page.cordis").is_none(), "new TemplateService cache must invalidate");
+  assert_eq!(new_svc.render("page.cordis", &HashMap::new()).expect("recompiled v3").html, "<p>v3</p>", "new TemplateService cache must recompile");
   for old in &old_svcs {
-    assert!(old.get_by_path("page.cordis").is_some(), "disposed old TemplateService cache must no longer have an active TemplateWatcher");
+    assert_eq!(old.render("page.cordis", &HashMap::new()).expect("stale entry").html, "<p>stale</p>", "disposed old TemplateService cache must no longer reload");
   }
 
   watcher.dispose();
@@ -1415,7 +1414,7 @@ async fn template_hmr_allows_ancestor_build_and_out_dirs_while_ignoring_inner_di
   std::fs::write(&home_tpl, "<p>home2</p>").unwrap();
   let home_ev = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
   assert!(matches!(home_ev, ReloadEvent::FullReload { .. }));
-  assert!(svc.get_by_path("pages/home.cordis").is_none());
+  assert_eq!(svc.render("pages/home.cordis", &HashMap::new()).expect("recompiled home.cordis").html, "<p>home2</p>");
 
   watcher.dispose();
   hmr.dispose();
@@ -1653,8 +1652,6 @@ async fn declarative_hmr_binds_template_registry_and_deduplicates_registry_refs_
     Some(loader.clone()),
     None,
     Some(tpl_reg.clone()),
-    #[cfg(feature = "http")]
-    None,
   );
 
   // 1. Declarative `@cordisjs/hmr` automatically binds `TemplateServiceRegistry` without manual `bind_template_registry`.
@@ -1677,7 +1674,7 @@ async fn declarative_hmr_binds_template_registry_and_deduplicates_registry_refs_
   std::fs::write(&page, "<p>v2</p>").unwrap();
   let ev = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
   assert!(matches!(ev, ReloadEvent::FullReload { .. }));
-  assert!(decl_svc.get_by_path("page.cordis").is_none());
+  assert_eq!(decl_svc.render("page.cordis", &HashMap::new()).expect("recompiled v2").html, "<p>v2</p>");
 
   // 2. Duplicate `bind_template_registry` calls are O(1) no-ops, and manual `attach_template_watcher` (0)
   //    transitions 0 -> 1 on registry add and 1 -> 0 (removing & disposing watchers) on registry remove.
@@ -1695,8 +1692,8 @@ async fn declarative_hmr_binds_template_registry_and_deduplicates_registry_refs_
   while rx.try_recv().is_ok() {}
   std::fs::write(&page, "<p>v3</p>").unwrap();
   let _ = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
-  assert!(decl_svc.get_by_path("page.cordis").is_none());
-  assert!(manual_svc.get_by_path("page.cordis").is_some(), "0 -> 1 -> 0 transition must remove and dispose template watcher");
+  assert_eq!(decl_svc.render("page.cordis", &HashMap::new()).expect("recompiled v3").html, "<p>v3</p>");
+  assert_eq!(manual_svc.render("page.cordis", &HashMap::new()).expect("manual stale").html, "<p>after-remove</p>", "0 -> 1 -> 0 transition must remove and dispose template watcher");
 
   let _ = tpl_fiber.dispose().await;
   watcher.dispose();
@@ -2860,3 +2857,123 @@ crate::common::mt_test!(sync_hmr_wasm_plugins_refreshes_after_config_reload_and_
   inc.dispose().await.unwrap();
   ctx.fiber().dispose().await.unwrap();
 });
+
+#[cfg(feature = "template")]
+#[tokio::test]
+async fn template_component_preloads_from_disk_auto_registers_ssr_and_normalizes_intercept_alias() {
+  let dir = TestProject::new("template-preload-ssr-alias");
+  std::fs::create_dir_all(dir.path().join("pages")).unwrap();
+  std::fs::write(dir.path().join("pages/index.cordis"), "<h1>Hello</h1>").unwrap();
+  dir.write_file(
+    "cordis.yml", r#"
+- id: tpl
+  name: "@cordisjs/template"
+  intercept:
+    template:
+      namespace: "pages"
+"#,
+  );
+
+  let cfg = WorkerConfig {
+    path: dir.cfg_path().to_string_lossy().into_owned(),
+    base_url: Some(dir.path().to_string_lossy().into_owned()),
+    watch: false,
+    env: crate::common::no_env_opts(),
+    ..Default::default()
+  };
+  let rt = crate::common::try_boot_runtime_with_env(&cfg, None).await.expect("boot runtime with @cordisjs/template");
+
+  // 1. Preload from disk on startup: pages/index.cordis is immediately renderable without manual register_template.
+  let active = rt.template_services().active_services();
+  assert_eq!(active.len(), 1);
+  let rendered = active[0].render("pages/index.cordis", &HashMap::new()).expect("preloaded template must render");
+  assert_eq!(rendered.html, "<h1>Hello</h1>");
+
+  // 2. Auto-register SERVICE_SSR when @cordisjs/template is declared without @cordisjs/ssr.
+  #[cfg(feature = "ssr")]
+  {
+    assert!(rt.ctx().get_named::<cordis_package_wasm::WasmRpcService>(cordis_package_sdk::SERVICE_SSR).is_some(), "@cordisjs/template must auto-register SERVICE_SSR");
+  }
+
+  // 3. "template" intercept alias normalizes to "std:template" in Include intercept resolution.
+  let ws_alias = TestProject::new("template-intercept-alias");
+  ws_alias.write_file(
+    "cordis.yml", r#"
+- id: reader
+  name: tpl-probe
+  inject:
+    - template
+  intercept:
+    template:
+      namespace: "pages"
+"#,
+  );
+  let alias_ctx = cordis_core::Context::new();
+  let alias_tpl = Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig::default()));
+  alias_tpl.register_template("pages/hello.cordis", "<span>scoped</span>").unwrap();
+  let _prov = alias_ctx.provide(alias_tpl).expect("provide TemplateService");
+  let seen_html = Arc::new(std::sync::Mutex::new(None::<String>));
+  let seen_html_cb = Arc::clone(&seen_html);
+  let comps = cordis_cli::ComponentMap::new();
+  comps.register(
+    "tpl-probe",
+    cordis_core::Component::new(move |ctx| {
+      let scoped = ctx.get_service::<cordis_template::TemplateService>().expect("std:template must be injected via template alias");
+      let resp = cordis_template::TemplateService::call_with_cancel(&scoped, cordis_template::TemplateRequest { path: "hello.cordis".into(), props: HashMap::new() }, None)
+        .expect("scoped render via template intercept alias");
+      *seen_html_cb.lock().unwrap() = Some(resp.html);
+      Ok(cordis_core::EffectOutput::None)
+    }),
+  );
+  let (alias_fs, _alias_mount) = ws_alias.local_fs();
+  let inc = cordis_cli::Include::start(alias_ctx, alias_fs, cordis_cli::IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, comps).await.expect("start alias include");
+  inc.settle().await.expect("settle alias include");
+  assert_eq!(seen_html.lock().unwrap().as_deref(), Some("<span>scoped</span>"), "intercept: template must normalize to std:template and apply prefix");
+  inc.dispose().await.expect("dispose alias include");
+
+  rt.shutdown().await;
+}
+
+#[cfg(all(feature = "hmr", feature = "template"))]
+#[tokio::test]
+async fn template_hmr_recompiles_before_full_reload_and_evicts_on_delete() {
+  let dir = TestProject::new("template-hmr-reload-delete");
+  let page = dir.path().join("index.cordis");
+  std::fs::write(&page, "<p>initial</p>").unwrap();
+  dir.write_file("cordis.yml", "- id: tpl\n  name: \"@cordisjs/template\"\n");
+
+  let cfg = WorkerConfig {
+    path: dir.cfg_path().to_string_lossy().into_owned(),
+    base_url: Some(dir.path().to_string_lossy().into_owned()),
+    watch: false,
+    env: crate::common::no_env_opts(),
+    ..Default::default()
+  };
+  let rt = crate::common::try_boot_runtime_with_env(&cfg, None).await.expect("boot runtime");
+  let svc = rt.template_services().active_services().into_iter().next().expect("active template service");
+  assert_eq!(svc.render("index.cordis", &HashMap::new()).expect("preloaded initial").html, "<p>initial</p>");
+
+  let hmr = WasmHmr::new(rt.ctx().clone(), rt.wasm_loader().clone(), HmrConfig { debounce: Duration::from_millis(50), max_wait: Duration::from_millis(150), ..Default::default() });
+  hmr.bind_template_registry(rt.template_services());
+  let fs = setup_local_fs();
+  let watcher = hmr.watch_dir(&fs, url::Url::from_directory_path(dir.path()).unwrap()).unwrap();
+  wait_watcher_ready(&watcher).await;
+
+  let mut rx = hmr.subscribe();
+
+  // Edit template on disk -> cache MUST be recompiled BEFORE FullReload is delivered.
+  std::fs::write(&page, "<p>updated</p>").unwrap();
+  let ev = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
+  assert!(matches!(ev, ReloadEvent::FullReload { .. }));
+  assert_eq!(svc.render("index.cordis", &HashMap::new()).expect("recompiled updated").html, "<p>updated</p>");
+
+  // Delete template on disk -> cache MUST evict it before FullReload.
+  std::fs::remove_file(&page).unwrap();
+  let ev_del = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
+  assert!(matches!(ev_del, ReloadEvent::FullReload { .. }));
+  assert!(svc.get_by_path("index.cordis").is_none(), "deleted template must be evicted from TemplateCache");
+
+  watcher.dispose();
+  hmr.dispose();
+  rt.shutdown().await;
+}

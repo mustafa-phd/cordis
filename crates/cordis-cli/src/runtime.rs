@@ -44,8 +44,6 @@ priv_structs! {
     pub kv_store: wasm_bridges::KvStore,
     pub variables_store: wasm_bridges::VariablesStore,
     #[cfg(feature = "http")]
-    pub http_bridge: LateBindingHttpBridge,
-    #[cfg(feature = "http")]
     http_bridge_ctx: Option<Context>,
   }
   pub struct NativeRuntime {
@@ -157,23 +155,81 @@ pub fn validate_builtin_service_config(name: &str, cfg: &ConfigValue) -> Result<
     _ => Ok(()),
   }
 }
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32"), feature = "http"))]
-pub use cordis_package_wasm::bridges::LateBindingHttpBridge;
 impl RegisteredWasmBridges {
   pub fn dispose(&self) {
     #[cfg(feature = "server")]
     self.route_registry.detach_http_bridge();
-    #[cfg(feature = "http")]
-    self.http_bridge.clear_all();
+  }
+}
+#[cfg(feature = "ssr")]
+fn provide_ssr_bridge(ctx: &Context) -> Result<(), CoreError> {
+  if ctx.get_named::<cordis_package_wasm::WasmRpcService>(cordis_package_wasm::wire::services::SERVICE_SSR).is_some() {
+    return Ok(());
+  }
+  let (br, mut head) = (wasm_bridges::SsrBridge::new(), cordis_ssr::RenderHead::new());
+  let hook_br = br.clone();
+  head.register_async_fn(move |info| {
+    let (br, path, title) = (hook_br.clone(), info.path.clone(), info.title.clone());
+    async move { br.collect_head_elements(&path, &title).await.iter().map(|el| cordis_ssr::IntoHtml::into_html(wasm_bridges::ssr::SsrBridge::to_ssr_head_element(el))).collect() }
+  });
+  pn(ctx, "std:ssr", head)?;
+  pn(ctx, SSR_BRIDGE_SERVICE, br.clone())?;
+  pn(ctx, cordis_package_wasm::wire::services::SERVICE_SSR, wasm_bridges::ssr_rpc_service(br))?;
+  Ok(())
+}
+#[cfg(feature = "template")]
+fn preload_templates_from_dir(svc: &cordis_template::TemplateService, root: &Path, max_source_bytes: usize, max_artifacts: usize) {
+  let Ok(canon_root) = std::fs::canonicalize(root) else {
+    return;
+  };
+  let mut stack = vec![canon_root.clone()];
+  let mut loaded = 0usize;
+  while let Some(dir) = stack.pop() {
+    if loaded >= max_artifacts {
+      break;
+    }
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+      continue;
+    };
+    let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+      if loaded >= max_artifacts {
+        break;
+      }
+      let Ok(ft) = entry.file_type() else {
+        continue;
+      };
+      if ft.is_symlink() {
+        continue;
+      }
+      let path = entry.path();
+      if ft.is_dir() {
+        if entry.file_name().to_str().is_some_and(is_default_ignored_watch_dir) {
+          continue;
+        }
+        stack.push(path);
+      } else if ft.is_file()
+        && cordis_template::is_template_path(&path)
+        && let Ok(rel) = path.strip_prefix(&canon_root)
+        && let Ok(source) = crate::read_bounded_string(&path, max_source_bytes)
+        && svc.register_template(rel, &source).is_ok()
+      {
+        loaded += 1;
+      }
+    }
   }
 }
 #[allow(clippy::too_many_arguments)]
 pub fn register_builtin_components_with_wasm_loader(
   map: &ComponentMap, fs: Fs, logger: Logger, base_dir: Option<PathBuf>, env_map: Option<Arc<BTreeMap<String, String>>>, route_registry: wasm_bridges::ServerRouteRegistry, allow_loopback_http: bool,
   wasm_loader: Option<wasm::WasmPluginLoader>, env_reload: Option<EnvReloadRegistry>, #[cfg(feature = "template")] template_registry: Option<TemplateServiceRegistry>,
-  #[cfg(feature = "http")] http_bridge: Option<LateBindingHttpBridge>,
 ) {
   let (bd, em) = (base_dir.clone(), env_map.clone());
+  #[cfg(feature = "template")]
+  let tpl_base_dir = base_dir;
+  #[cfg(not(feature = "template"))]
+  let _ = base_dir;
   reg_async(map, "@cordisjs/env", move |ctx, decl| {
     let (bd, em, env_reload) = (bd.clone(), em.clone(), env_reload.clone());
     async move {
@@ -207,7 +263,7 @@ pub fn register_builtin_components_with_wasm_loader(
   let _ = route_registry;
   #[cfg(feature = "http")]
   {
-    let _ = (http_bridge, allow_loopback_http);
+    let _ = allow_loopback_http;
     reg_sync(map, "@cordisjs/http", move |ctx, decl| {
       let _ = Http::register(&ctx, decode_cv(&decl).map_err(|e| ce("@cordisjs/http config", e))?)?;
       Ok(EffectOutput::None)
@@ -219,27 +275,30 @@ pub fn register_builtin_components_with_wasm_loader(
   reg_sync(map, "@cordisjs/timer", |ctx, _| ctx.provide(Arc::new(cordis_timer::TimerService)).map(|_| EffectOutput::None));
   #[cfg(feature = "ssr")]
   reg_sync(map, "@cordisjs/ssr", |ctx, _| {
-    let (br, mut head) = (wasm_bridges::SsrBridge::new(), cordis_ssr::RenderHead::new());
-    let hook_br = br.clone();
-    head.register_async_fn(move |info| {
-      let (br, path, title) = (hook_br.clone(), info.path.clone(), info.title.clone());
-      async move { br.collect_head_elements(&path, &title).await.iter().map(|el| cordis_ssr::IntoHtml::into_html(wasm_bridges::ssr::SsrBridge::to_ssr_head_element(el))).collect() }
-    });
-    pn(&ctx, "std:ssr", head)?;
-    pn(&ctx, SSR_BRIDGE_SERVICE, br.clone())?;
-    pn(&ctx, cordis_package_wasm::wire::services::SERVICE_SSR, wasm_bridges::ssr_rpc_service(br))?;
+    provide_ssr_bridge(&ctx)?;
     Ok(EffectOutput::None)
   });
   #[cfg(all(feature = "template", feature = "hmr"))]
   let hmr_tpl_reg = template_registry.clone();
   #[cfg(feature = "template")]
-  reg_sync(map, "@cordisjs/template", move |ctx, decl| {
-    let svc = Arc::new(cordis_template::TemplateService::with_config(parse_template_config_value(&decl).map_err(|e| ce("@cordisjs/template config", e))?));
-    ctx.provide(Arc::clone(&svc))?;
-    template_registry.as_ref().map_or(Ok(EffectOutput::None), |reg| {
-      let (id, reg_c) = (reg.register(svc), reg.clone());
-      sync_disposer(move || reg_c.unregister(id))
-    })
+  reg_async(map, "@cordisjs/template", move |ctx, decl| {
+    let (template_registry, tpl_base_dir) = (template_registry.clone(), tpl_base_dir.clone());
+    async move {
+      let cfg = parse_template_config_value(&decl).map_err(|e| ce("@cordisjs/template config", e))?;
+      let (max_src, max_art) = (cfg.max_source_bytes, cfg.max_artifacts);
+      let svc = Arc::new(cordis_template::TemplateService::with_config(cfg));
+      if let Some(dir) = tpl_base_dir {
+        let svc_b = Arc::clone(&svc);
+        let _ = tokio::task::spawn_blocking(move || preload_templates_from_dir(&svc_b, &dir, max_src, max_art)).await;
+      }
+      #[cfg(feature = "ssr")]
+      provide_ssr_bridge(&ctx)?;
+      ctx.provide(Arc::clone(&svc))?;
+      template_registry.as_ref().map_or(Ok(EffectOutput::None), |reg| {
+        let (id, reg_c) = (reg.register(svc), reg.clone());
+        sync_disposer(move || reg_c.unregister(id))
+      })
+    }
   });
   #[cfg(feature = "hmr")]
   reg_sync(map, "@cordisjs/hmr", move |ctx, _| {
@@ -463,7 +522,7 @@ impl NativeRuntime {
     let sidecar_manifests: Vec<_> = verified_sidecars.iter().map(|v| (v.decl_key.clone(), v.manifest.clone())).collect();
     let effective_profile = crate::wasm_host::resolve_worker_wasm_profile(config.wasm_profile, &preloaded.effective_tree, &icfg.wasm_manifests, &sidecar_manifests);
     let capabilities = resolve_worker_wasm_capabilities(&config.wasm_inject, &config.env_allow, &preloaded.effective_tree, &icfg.wasm_manifests, &sidecar_manifests).map_err(StartupError::boot)?;
-    let verified_boot: HashMap<_, _> = verified_sidecars.into_iter().map(|v| (v.path, (v.manifest, v.bytes))).collect();
+    let verified_boot: HashMap<_, _> = verified_sidecars.into_iter().map(|v| (v.path, (v.manifest, Some(v.bytes)))).collect();
     let has_http_decl = preloaded.effective_tree.iter().any(|item| {
       let mut found = false;
       let _ = crate::wasm_host::walk_config_objects(item, &["plugins"], &mut |decl, _es, disabled| -> Result<(), ()> {
@@ -530,8 +589,6 @@ impl NativeRuntime {
       Some(env_reload.clone()),
       #[cfg(feature = "template")]
       Some(template_services.clone()),
-      #[cfg(feature = "http")]
-      Some(bridges.http_bridge.clone()),
     );
     let (watched_env_paths, env_watches, env_watch_rx) = if config.watch {
       let (cfg_dir_b, env_opts_b, penv_b, logger_b) = (cfg_dir.clone(), config.env.clone(), Arc::clone(&penv), logger.clone());
@@ -966,21 +1023,18 @@ fn register_wasm_rpc_bridges(
   #[cfg(feature = "timer")]
   pn(ctx, cordis_package_wasm::wire::services::SERVICE_TIMER, wasm_bridges::timer_rpc_service(ctx.clone()))?;
   #[cfg(feature = "http")]
-  let (http_bridge, http_bridge_ctx) = {
-    let bridge = LateBindingHttpBridge::new();
+  let http_bridge_ctx = {
     let isolated_ctx = Context::new();
-    let iso_ctx = if let Ok(fb) = Http::register(&isolated_ctx, HttpConfig::default()) {
+    if let Ok(fb) = Http::register(&isolated_ctx, HttpConfig::default()) {
       if provide_default_http {
         pn(ctx, "std:http", fb.clone())?;
       }
       let pol = wasm_bridges::WasmHttpPolicy::default().with_allow_loopback(allow_loopback_http);
-      bridge.set_fallback(Arc::new(wasm_bridges::http_client_rpc_service_with_policy(Arc::new(fb), pol)));
+      pn(ctx, cordis_package_wasm::wire::services::SERVICE_HTTP, wasm_bridges::http_client_rpc_service_with_policy(Arc::new(fb), pol))?;
       Some(isolated_ctx)
     } else {
       None
-    };
-    pn(ctx, cordis_package_wasm::wire::services::SERVICE_HTTP, bridge.as_rpc_service())?;
-    (bridge, iso_ctx)
+    }
   };
   #[cfg(not(feature = "http"))]
   let _ = (allow_loopback_http, provide_default_http);
@@ -989,8 +1043,6 @@ fn register_wasm_rpc_bridges(
     route_registry,
     kv_store: kv,
     variables_store: variables,
-    #[cfg(feature = "http")]
-    http_bridge,
     #[cfg(feature = "http")]
     http_bridge_ctx,
   })
