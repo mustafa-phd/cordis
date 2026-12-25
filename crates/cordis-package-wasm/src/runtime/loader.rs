@@ -846,7 +846,7 @@ impl WasmPluginLoader {
         }
         let (dispose_tx, _dispose_rx) = watch::channel(false);
         let host = Arc::new(PluginInstanceHost {
-          permits: tokio::sync::Semaphore::new(max_concurrent),
+          permits: Arc::new(tokio::sync::Semaphore::new(max_concurrent)),
           max_concurrent,
           idle: Mutex::new(VecDeque::from([initial])),
           disposing: AtomicBool::new(false),
@@ -870,21 +870,19 @@ impl WasmPluginLoader {
             host.disposing.store(true, Ordering::Release);
             let _ = host.dispose_tx.send(true);
             host.factory.aborted.store(true, Ordering::Release);
+            spec.engine.increment_epoch();
             slot.clear();
             host.resources.close();
             event_delivery.shutdown().await;
             let drain_permits = u32::try_from(host.max_concurrent).unwrap_or(u32::MAX);
             let _all_permits = match host.permits.try_acquire_many(drain_permits) {
               Ok(permits) => Some(Ok(permits)),
-              Err(_) => {
-                spec.engine.increment_epoch();
-                run_with_timeout(spec.limits.max_call_duration, host.permits.acquire_many(drain_permits)).await.ok()
-              }
+              Err(_) => run_with_timeout(spec.limits.max_call_duration, host.permits.acquire_many(drain_permits)).await.ok(),
             };
             let live_instances = std::mem::take(&mut *lock(&host.idle));
             let mut dispose_err = None;
             for mut live in live_instances {
-              if let Err(err) = live.dispose(&spec.plugin_name, true).await {
+              if let Err(err) = live.dispose(&spec.plugin_name, true, None).await {
                 dispose_err = Some(err);
               }
               drop(live);

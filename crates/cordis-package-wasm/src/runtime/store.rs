@@ -398,15 +398,14 @@ impl WasmStoreState {
   }
 
   #[cfg(feature = "wasi-cloud")]
-  pub(super) fn reset_wasi_cloud_state(&mut self) {
-    self.wasi_cloud_resources.reset(&mut self.wasi_table);
+  #[inline]
+  pub(super) fn live_wasi_cloud_handles(&self) -> usize {
+    self.wasi_cloud_resources.live_handles()
   }
 
   pub(super) fn reset_transient_wasi_state(&mut self) {
     #[cfg(feature = "wasi-http")]
     self.reset_wasi_http_state();
-    #[cfg(feature = "wasi-cloud")]
-    self.reset_wasi_cloud_state();
   }
 
   pub fn ctx(&self) -> &Context {

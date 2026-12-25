@@ -33,5 +33,5 @@ pub use loader::{CompileOptions, ComponentOptions, WasmPluginLoader, WasmSource}
 pub use rpc::{WasmRpcCallerContext, WasmRpcService};
 pub use store::WasmStoreState;
 #[cfg(feature = "wasi-http")]
-pub use wasi_http::{WasiHttpIncomingRequestData, WasiHttpOutgoingResponseData};
+pub use wasi_http::{WasiHttpIncomingRequestData, WasiHttpOutgoingResponseData, WasiHttpStreamingIncomingRequest, WasiHttpStreamingOutgoingResponse};
 pub use wire::{WasmEvent, Wire};

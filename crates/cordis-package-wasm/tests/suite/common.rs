@@ -897,6 +897,8 @@ pub const WASI_HTTP_TYPES_IMPORT_DECL: &str = r#"
     (export "output-stream" (type $os (sub resource)))
     (export "[method]input-stream.blocking-read" (func (param "self" (borrow $is)) (param "len" u64) (result (result (list u8) (error $se)))))
     (export "[method]input-stream.subscribe" (func (param "self" (borrow $is)) (result (own $p))))
+    (export "[method]output-stream.check-write" (func (param "self" (borrow $os)) (result (result u64 (error $se)))))
+    (export "[method]output-stream.write" (func (param "self" (borrow $os)) (param "contents" (list u8)) (result (result (error $se)))))
     (export "[method]output-stream.blocking-write-and-flush" (func (param "self" (borrow $os)) (param "contents" (list u8)) (result (result (error $se)))))
     (export "[method]output-stream.subscribe" (func (param "self" (borrow $os)) (result (own $p))))
   ))
@@ -965,7 +967,7 @@ pub const WASI_HTTP_TYPES_IMPORT_DECL: &str = r#"
       (case "internal-error" (option string))
     ))
     (export "error-code" (type $ec (eq $ec-def)))
-    (type $he-def (variant (case "invalid-syntax") (case "forbidden") (case "immutable") (case "other" string)))
+    (type $he-def (variant (case "invalid-syntax") (case "forbidden") (case "immutable")))
     (export "header-error" (type $he (eq $he-def)))
     (export "fields" (type $fields (sub resource)))
     (export "incoming-request" (type $inc-req (sub resource)))
@@ -992,6 +994,11 @@ pub const WASI_HTTP_TYPES_IMPORT_DECL: &str = r#"
     (export "[constructor]outgoing-request" (func (param "headers" (own $fields)) (result (own $out-req))))
     (export "[method]incoming-request.scheme" (func (param "self" (borrow $inc-req)) (result (option $scheme))))
     (export "[method]incoming-request.headers" (func (param "self" (borrow $inc-req)) (result (own $fields))))
+    (export "[method]incoming-request.consume" (func (param "self" (borrow $inc-req)) (result (result (own $inc-body)))))
+    (export "[constructor]request-options" (func (result (own $req-opts))))
+    (export "[method]request-options.set-connect-timeout" (func (param "self" (borrow $req-opts)) (param "duration" (option u64)) (result (result))))
+    (export "[method]request-options.set-first-byte-timeout" (func (param "self" (borrow $req-opts)) (param "duration" (option u64)) (result (result))))
+    (export "[method]request-options.set-between-bytes-timeout" (func (param "self" (borrow $req-opts)) (param "duration" (option u64)) (result (result))))
     (export "[method]outgoing-request.set-method" (func (param "self" (borrow $out-req)) (param "method" $method) (result (result))))
     (export "[method]outgoing-request.body" (func (param "self" (borrow $out-req)) (result (result (own $out-body)))))
     (export "[method]outgoing-request.set-scheme" (func (param "self" (borrow $out-req)) (param "scheme" (option $scheme)) (result (result))))
@@ -1088,9 +1095,7 @@ fn wasi_http_binding_spec(name: &str) -> (&'static str, &'static str, &'static s
     "fields-drop" => (r#"(alias export $http-types "fields" (type $fields-ty))"#, "(canon resource.drop $fields-ty)", "(param i32)"),
     "fields-has" => (r#"(alias export $http-types "[method]fields.has" (func $fields-has))"#, "(canon lower (func $fields-has) (memory $memory))", "(param i32 i32 i32) (result i32)"),
     "fields-clone" => (r#"(alias export $http-types "[method]fields.clone" (func $fields-clone))"#, "(canon lower (func $fields-clone))", "(param i32) (result i32)"),
-    "fields-append" => {
-      (r#"(alias export $http-types "[method]fields.append" (func $fields-append))"#, "(canon lower (func $fields-append) (memory $memory) (realloc $realloc))", "(param i32 i32 i32 i32 i32 i32)")
-    }
+    "fields-append" => (r#"(alias export $http-types "[method]fields.append" (func $fields-append))"#, "(canon lower (func $fields-append) (memory $memory))", "(param i32 i32 i32 i32 i32 i32)"),
     "resp-new" => (r#"(alias export $http-types "[constructor]outgoing-response" (func $resp-new))"#, "(canon lower (func $resp-new))", "(param i32) (result i32)"),
     "resp-set-status" => (r#"(alias export $http-types "[method]outgoing-response.set-status-code" (func $resp-set-status))"#, "(canon lower (func $resp-set-status))", "(param i32 i32) (result i32)"),
     "resp-headers" => (r#"(alias export $http-types "[method]outgoing-response.headers" (func $resp-headers))"#, "(canon lower (func $resp-headers))", "(param i32) (result i32)"),
@@ -1110,6 +1115,24 @@ fn wasi_http_binding_spec(name: &str) -> (&'static str, &'static str, &'static s
     "stream-drop" => ("", "(canon resource.drop $output-stream)", "(param i32)"),
     "req-scheme" => (r#"(alias export $http-types "[method]incoming-request.scheme" (func $req-scheme))"#, "(canon lower (func $req-scheme) (memory $memory) (realloc $realloc))", "(param i32 i32)"),
     "req-headers" => (r#"(alias export $http-types "[method]incoming-request.headers" (func $req-headers))"#, "(canon lower (func $req-headers))", "(param i32) (result i32)"),
+    "req-consume" => (r#"(alias export $http-types "[method]incoming-request.consume" (func $req-consume))"#, "(canon lower (func $req-consume) (memory $memory))", "(param i32 i32)"),
+    "opt-new" => (r#"(alias export $http-types "[constructor]request-options" (func $opt-new))"#, "(canon lower (func $opt-new))", "(result i32)"),
+    "opt-set-connect" => {
+      (r#"(alias export $http-types "[method]request-options.set-connect-timeout" (func $opt-set-connect))"#, "(canon lower (func $opt-set-connect))", "(param i32 i32 i64) (result i32)")
+    }
+    "opt-set-first-byte" => {
+      (r#"(alias export $http-types "[method]request-options.set-first-byte-timeout" (func $opt-set-first-byte))"#, "(canon lower (func $opt-set-first-byte))", "(param i32 i32 i64) (result i32)")
+    }
+    "opt-set-between-bytes" => (
+      r#"(alias export $http-types "[method]request-options.set-between-bytes-timeout" (func $opt-set-between-bytes))"#, "(canon lower (func $opt-set-between-bytes))",
+      "(param i32 i32 i64) (result i32)",
+    ),
+    "stream-check-write" => (
+      r#"(alias export $io-streams "[method]output-stream.check-write" (func $stream-check-write))"#, "(canon lower (func $stream-check-write) (memory $memory) (realloc $realloc))", "(param i32 i32)",
+    ),
+    "stream-write-nb" => {
+      (r#"(alias export $io-streams "[method]output-stream.write" (func $stream-write-nb))"#, "(canon lower (func $stream-write-nb) (memory $memory) (realloc $realloc))", "(param i32 i32 i32 i32)")
+    }
     "out-req-new" => (r#"(alias export $http-types "[constructor]outgoing-request" (func $out-req-new))"#, "(canon lower (func $out-req-new))", "(param i32) (result i32)"),
     "out-req-set-method" => (
       r#"(alias export $http-types "[method]outgoing-request.set-method" (func $out-req-set-method))"#, "(canon lower (func $out-req-set-method) (memory $memory))",

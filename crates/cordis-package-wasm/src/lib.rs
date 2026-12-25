@@ -62,7 +62,7 @@ pub mod loader {
     WasmPluginObserver, WasmSource, validate_fs_root, validate_wasm_component_header,
   };
   #[cfg(feature = "wasi-http")]
-  pub use crate::runtime::{WasiHttpIncomingRequestData, WasiHttpOutgoingResponseData};
+  pub use crate::runtime::{WasiHttpIncomingRequestData, WasiHttpOutgoingResponseData, WasiHttpStreamingIncomingRequest, WasiHttpStreamingOutgoingResponse};
   #[cfg(any(feature = "bridges", feature = "wasi-cloud"))]
   pub use crate::stores::{KvStore, VariablesStore};
 }

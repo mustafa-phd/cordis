@@ -222,6 +222,13 @@ impl StoreDir {
       Self::Large(m) => m.values().cloned().collect(),
     }
   }
+
+  fn snapshot_named(&self) -> Vec<(String, Arc<RwLock<StoreBucket>>)> {
+    match self {
+      Self::Small(v) => v.iter().map(|(k, b)| (k.clone(), Arc::clone(b))).collect(),
+      Self::Large(m) => m.iter().map(|(k, b)| (k.clone(), Arc::clone(b))).collect(),
+    }
+  }
 }
 
 struct KvInner {
@@ -517,6 +524,10 @@ impl KvStore {
   pub fn total_keys(&self) -> usize {
     self.inner.purge_all_expired(self.inner.now());
     self.inner.total_keys.load(Ordering::Acquire)
+  }
+
+  pub fn is_empty(&self) -> bool {
+    self.total_keys() == 0
   }
 
   pub fn total_bytes(&self) -> usize {
@@ -1030,6 +1041,91 @@ impl KvStore {
     self.inner.apply_purged(rk.saturating_add(deleted_count), rb.saturating_add(deleted_bytes));
     Ok(u32::try_from(deleted_count).unwrap_or(u32::MAX))
   }
+
+  pub fn export_snapshot(&self) -> Result<Vec<u8>, String> {
+    let now = self.inner.now();
+    let mut named_buckets = read(&self.inner.stores).snapshot_named();
+    named_buckets.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let mut stores = Vec::with_capacity(named_buckets.len());
+    for (name, bucket) in named_buckets {
+      let mut g = write(&bucket);
+      if !g.expiry_heap.is_empty() {
+        let (rk, rb) = g.purge_expired(now);
+        self.inner.apply_purged(rk, rb);
+      }
+      let mut entries = Vec::with_capacity(g.entries.len());
+      for (key, entry) in &g.entries {
+        let remaining_ttl_ms = match entry.expires_at {
+          Some(exp) => {
+            if exp <= now {
+              continue;
+            }
+            let rem = u64::try_from(exp.saturating_duration_since(now).as_millis()).unwrap_or(MAX_DURATION_MS).clamp(1, MAX_DURATION_MS);
+            Some(rem)
+          }
+          None => None,
+        };
+        entries.push(KvSnapshotEntry { key: key.as_ref().to_owned(), value: entry.value.to_vec(), remaining_ttl_ms });
+      }
+      if !entries.is_empty() {
+        entries.sort_by(|a, b| a.key.cmp(&b.key));
+        stores.push(KvSnapshotStore { name, entries });
+      }
+    }
+    let snapshot = KvSnapshot { version: KV_SNAPSHOT_VERSION, stores };
+    postcard::to_allocvec(&snapshot).map_err(|e| format!("failed to encode kv snapshot: {e}"))
+  }
+
+  pub fn import_snapshot(&self, bytes: &[u8]) -> Result<usize, String> {
+    let (snapshot, rest) = postcard::take_from_bytes::<KvSnapshot>(bytes).map_err(|e| format!("failed to decode kv snapshot: {e}"))?;
+    if !rest.is_empty() {
+      return Err(format!("kv snapshot contains {} trailing byte(s)", rest.len()));
+    }
+    if snapshot.version != KV_SNAPSHOT_VERSION {
+      return Err(format!("unsupported kv snapshot version {} (expected {KV_SNAPSHOT_VERSION})", snapshot.version));
+    }
+    for store in &snapshot.stores {
+      for entry in &store.entries {
+        if let Some(ms) = entry.remaining_ttl_ms
+          && ms > MAX_DURATION_MS
+        {
+          return Err(format!("kv ttl_ms ({ms}) exceeds maximum allowed ({MAX_DURATION_MS}ms)"));
+        }
+      }
+    }
+    let mut imported = 0usize;
+    for store in snapshot.stores {
+      for entry in store.entries {
+        if entry.remaining_ttl_ms == Some(0) {
+          continue;
+        }
+        self.set(store.name.clone(), entry.key, entry.value, entry.remaining_ttl_ms)?;
+        imported = imported.saturating_add(1);
+      }
+    }
+    Ok(imported)
+  }
+}
+
+const KV_SNAPSHOT_VERSION: u8 = 1;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KvSnapshotEntry {
+  key: String,
+  value: Vec<u8>,
+  remaining_ttl_ms: Option<u64>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KvSnapshotStore {
+  name: String,
+  entries: Vec<KvSnapshotEntry>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KvSnapshot {
+  version: u8,
+  stores: Vec<KvSnapshotStore>,
 }
 
 pub(crate) fn check_kv_val_len(len: usize, max: usize) -> Result<(), String> {

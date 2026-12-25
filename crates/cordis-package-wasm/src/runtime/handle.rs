@@ -3,7 +3,7 @@ use super::bindings;
 use super::engine::{LivePluginInstance, PluginInstanceHost, contextualize_wasmtime_error};
 use super::store::WasmStoreState;
 #[cfg(feature = "wasi-http")]
-use super::wasi_http::{self, WasiHttpIncomingRequestData, WasiHttpOutgoingResponseData};
+use super::wasi_http::{self, WasiHttpIncomingRequestData, WasiHttpOutgoingResponseData, WasiHttpStreamingIncomingRequest, WasiHttpStreamingOutgoingResponse};
 use crate::abi::{WasmPluginAbiVersion, decode_postcard, encode_postcard};
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};
 use cordis_core::lock::{lock, read, write};
@@ -23,6 +23,7 @@ pub(super) type WasmEventDropHook = Arc<dyn Fn(&str) + Send + Sync + 'static>;
 pub(super) type WasmPluginErrorHook = Arc<dyn Fn(&WasmHostError) + Send + Sync + 'static>;
 
 pub(super) const MAX_GUEST_ERROR_BYTES: usize = 4 * 1024;
+const FALLBACK_CHECKIN_DISPOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) fn truncate_guest_error(mut msg: String) -> String {
   if msg.len() > MAX_GUEST_ERROR_BYTES {
@@ -338,10 +339,14 @@ impl WasmPluginHandle {
       (lock(&self.host.idle).pop_back(), Vec::new())
     };
     if !expired.is_empty() {
-      let was_aborted = self.host.factory.aborted.load(Ordering::Acquire);
+      let dispose_dl = timeout.and_then(|dur| (*deadline.get_or_insert_with(|| tokio::time::Instant::now().checked_add(dur))).map(|dl| (dur, dl)));
       let dispose_fut = async {
         for mut inst in expired {
-          let _ = inst.dispose(&self.plugin_name, was_aborted).await;
+          if self.host.disposing.load(Ordering::Acquire) || self.host.factory.aborted.load(Ordering::Acquire) {
+            drop(inst);
+            break;
+          }
+          let _ = inst.dispose(&self.plugin_name, false, dispose_dl).await;
         }
       };
       match race_disposed_inner(&self.host.disposing, &self.host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), dispose_fut).await {
@@ -442,14 +447,9 @@ impl WasmPluginHandle {
         } else {
           (Some(live), Vec::new())
         };
+        drop(_permit);
         if !expired_on_checkin.is_empty() || discarded.is_some() {
-          let was_aborted = self.host.factory.aborted.load(Ordering::Acquire);
-          for mut inst in expired_on_checkin {
-            let _ = inst.dispose(&self.plugin_name, was_aborted).await;
-          }
-          if let Some(mut inst) = discarded {
-            let _ = inst.dispose(&self.plugin_name, was_aborted).await;
-          }
+          Self::dispose_checked_in(&self.host, &self.plugin_name, expired_on_checkin, discarded, timeout, &mut deadline, &mut dispose_rx).await;
         }
         guest_res.map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(err_ctx()))
       }
@@ -460,6 +460,46 @@ impl WasmPluginHandle {
         Err(contextualize_wasmtime_error(&self.plugin_name, stage, Some(lbl.as_ref()), &self.host.factory.spec.limits, err, ex))
       }
     }
+  }
+
+  async fn dispose_checked_in(
+    host: &PluginInstanceHost, plugin_name: &str, expired_on_checkin: Vec<LivePluginInstance>, discarded: Option<LivePluginInstance>, timeout: Option<Duration>,
+    deadline: &mut Option<Option<tokio::time::Instant>>, dispose_rx: &mut Option<watch::Receiver<bool>>,
+  ) {
+    if host.disposing.load(Ordering::Acquire) || host.factory.aborted.load(Ordering::Acquire) {
+      drop(expired_on_checkin);
+      drop(discarded);
+      return;
+    }
+    let mut fallback_deadline: Option<Option<tokio::time::Instant>>;
+    let (dispose_timeout, effective_dl) = match timeout {
+      Some(dur) => {
+        let dl = *deadline.get_or_insert_with(|| tokio::time::Instant::now().checked_add(dur));
+        (Some((dur, deadline)), dl.map(|i| (dur, i)))
+      }
+      None => {
+        let dl = tokio::time::Instant::now().checked_add(FALLBACK_CHECKIN_DISPOSE_TIMEOUT);
+        fallback_deadline = Some(dl);
+        (Some((FALLBACK_CHECKIN_DISPOSE_TIMEOUT, &mut fallback_deadline)), dl.map(|i| (FALLBACK_CHECKIN_DISPOSE_TIMEOUT, i)))
+      }
+    };
+    let dispose_fut = async {
+      for mut inst in expired_on_checkin {
+        if host.disposing.load(Ordering::Acquire) || host.factory.aborted.load(Ordering::Acquire) {
+          drop(inst);
+          break;
+        }
+        let _ = inst.dispose(plugin_name, false, effective_dl).await;
+      }
+      if let Some(mut inst) = discarded {
+        if host.disposing.load(Ordering::Acquire) || host.factory.aborted.load(Ordering::Acquire) {
+          drop(inst);
+        } else {
+          let _ = inst.dispose(plugin_name, false, effective_dl).await;
+        }
+      }
+    };
+    let _ = race_disposed_inner(&host.disposing, &host.dispose_tx, dispose_rx, dispose_timeout, dispose_fut).await;
   }
 
   pub(super) fn check_payload_size<'a, L>(&self, stage: WasmLifecycleStage, label: L, actual: usize, max: usize) -> Result<(), WasmHostError>
@@ -548,6 +588,261 @@ impl WasmPluginHandle {
       .await?;
     self.check_return_size(label, resp.body.len(), max)?;
     Ok(resp)
+  }
+
+  #[cfg(feature = "wasi-http")]
+  pub async fn handle_wasi_http_request_streaming(&self, req: WasiHttpStreamingIncomingRequest) -> Result<WasiHttpStreamingOutgoingResponse, WasmHostError> {
+    let stage = WasmLifecycleStage::Call;
+    let label_str = "wasi:http/incoming-handler.handle";
+    let err_ctx = || WasmErrorContext::new(&*self.plugin_name, stage).with_event(label_str);
+    let disposed = || WasmHostError::GuestError(format!("plugin \"{}\" has been disposed", self.plugin_name)).with_context(err_ctx());
+    let aborted = || WasmHostError::GuestError(format!("plugin \"{}\" has been aborted", self.plugin_name)).with_context(err_ctx());
+    let timed_out = |timeout| WasmHostError::CallTimedOut { timeout }.with_context(err_ctx().with_trap(WasmTrapKind::CallTimedOut { timeout }));
+    if self.host.disposing.load(Ordering::Acquire) {
+      return Err(disposed());
+    }
+    let fiber_id = self.host.resources.fiber_id();
+    let next_stack = match try_push_active_plugin_fiber(fiber_id) {
+      Ok(stack) => stack,
+      Err(active_depth) => {
+        return Err(
+          WasmHostError::GuestError(format!("re-entrant call cycle detected for plugin \"{}\" (fiber #{fiber_id}, active depth {active_depth} >= 1)", self.plugin_name)).with_context(err_ctx()),
+        );
+      }
+    };
+    let timeout = self.host.factory.spec.limits.max_call_duration;
+    let mut deadline: Option<Option<tokio::time::Instant>> = None;
+    let mut dispose_rx: Option<watch::Receiver<bool>> = None;
+
+    let permit = match Arc::clone(&self.host.permits).try_acquire_owned() {
+      Ok(permit) => permit,
+      Err(tokio::sync::TryAcquireError::Closed) => return Err(disposed()),
+      Err(tokio::sync::TryAcquireError::NoPermits) => {
+        match race_disposed_inner(&self.host.disposing, &self.host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), Arc::clone(&self.host.permits).acquire_owned()).await {
+          None => return Err(disposed()),
+          Some(Ok(Ok(permit))) => permit,
+          Some(Ok(Err(_))) => return Err(disposed()),
+          Some(Err(dur)) => return Err(timed_out(dur)),
+        }
+      }
+    };
+    if self.host.disposing.load(Ordering::Acquire) {
+      return Err(disposed());
+    }
+    if self.host.factory.aborted.load(Ordering::Acquire) {
+      return Err(aborted());
+    }
+    let (popped, expired) = if self.host.factory.spec.limits.idle_ttl.is_some() {
+      let mut idle = lock(&self.host.idle);
+      let mut expired = Vec::new();
+      let now = tokio::time::Instant::now();
+      while idle.front().is_some_and(|inst| inst.is_idle_expired(now)) {
+        if let Some(inst) = idle.pop_front() {
+          expired.push(inst);
+        }
+      }
+      (idle.pop_back(), expired)
+    } else {
+      (lock(&self.host.idle).pop_back(), Vec::new())
+    };
+    if !expired.is_empty() {
+      let dispose_dl = timeout.and_then(|dur| (*deadline.get_or_insert_with(|| tokio::time::Instant::now().checked_add(dur))).map(|dl| (dur, dl)));
+      let dispose_fut = async {
+        for mut inst in expired {
+          if self.host.disposing.load(Ordering::Acquire) || self.host.factory.aborted.load(Ordering::Acquire) {
+            drop(inst);
+            break;
+          }
+          let _ = inst.dispose(&self.plugin_name, false, dispose_dl).await;
+        }
+      };
+      match race_disposed_inner(&self.host.disposing, &self.host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), dispose_fut).await {
+        None => return Err(disposed()),
+        Some(Ok(())) => {}
+        Some(Err(dur)) => return Err(timed_out(dur)),
+      }
+    }
+    let mut live = match popped {
+      Some(l) => l,
+      None => {
+        if let Some(dur) = timeout {
+          deadline.get_or_insert_with(|| tokio::time::Instant::now().checked_add(dur));
+        }
+        let inst_fut: Pin<Box<dyn Future<Output = Result<LivePluginInstance, WasmHostError>> + Send + '_>> =
+          Box::pin(ACTIVE_PLUGIN_STACK.scope(next_stack.clone(), self.host.factory.instantiate_and_apply(true)));
+        match race_disposed_inner(&self.host.disposing, &self.host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), inst_fut).await {
+          None => return Err(disposed()),
+          Some(Ok(res)) => res?,
+          Some(Err(dur)) => return Err(timed_out(dur)),
+        }
+      }
+    };
+    if !matches!(live.bindings, LiveBindings::WasiHttpProxy(_)) {
+      let mut idle = lock(&self.host.idle);
+      if idle.len() < self.host.max_concurrent {
+        idle.push_back(live);
+      }
+      return Err(WasmHostError::GuestError("component exports cordis:plugin/guest@1.0.0, not wasi:http/incoming-handler@0.2.0".to_owned()).with_context(err_ctx()));
+    }
+    let initial_fuel = match live.arm_invocation(live.limits.initial_fuel, 0) {
+      Ok(fuel) => fuel,
+      Err(err) => {
+        drop(live);
+        return Err(contextualize_wasmtime_error(&self.plugin_name, stage, Some(label_str), &self.host.factory.spec.limits, err, None));
+      }
+    };
+    let effective_max_body = if req.max_body_bytes > 0 { req.max_body_bytes } else { self.host.factory.spec.limits.max_payload_bytes };
+    let inbound_overflowed = Arc::new(AtomicBool::new(false));
+    let (req_res, out_res, mut resp_rx) = match wasi_http::push_streaming_incoming_request_and_outparam(live.store.data_mut(), req, effective_max_body, Arc::clone(&inbound_overflowed)) {
+      Ok(handles) => handles,
+      Err(err) => {
+        drop(live);
+        return Err(contextualize_wasmtime_error(&self.plugin_name, stage, Some(label_str), &self.host.factory.spec.limits, err, None));
+      }
+    };
+
+    let (client_drop_tx, client_drop_rx) = tokio::sync::oneshot::channel::<()>();
+    let (bg_done_tx, mut bg_done_rx) = tokio::sync::oneshot::channel::<Result<(), WasmHostError>>();
+    let host = Arc::clone(&self.host);
+    let plugin_name = Arc::clone(&self.plugin_name);
+    let started = host.factory.spec.observer.as_ref().map(|_| Instant::now());
+    let bg_overflow = Arc::clone(&inbound_overflowed);
+
+    tokio::spawn(async move {
+      let _permit = permit;
+      let mut deadline = deadline;
+      let mut dispose_rx = dispose_rx;
+      let outcome = {
+        let call_fut = async {
+          let LiveBindings::WasiHttpProxy(proxy) = &live.bindings else {
+            return Ok(());
+          };
+          proxy.wasi_http_incoming_handler().call_handle(&mut live.store, req_res, out_res).await
+        };
+        match select(
+          pin!(client_drop_rx),
+          pin!(race_disposed_inner(&host.disposing, &host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), ACTIVE_PLUGIN_STACK.scope(next_stack, call_fut))),
+        )
+        .await
+        {
+          Either::Left(_) => None,
+          Either::Right((outcome, _)) => Some(outcome),
+        }
+      };
+      let Some(outcome) = outcome else {
+        drop(live);
+        return;
+      };
+      let err_ctx = || WasmErrorContext::new(&*plugin_name, stage).with_event(label_str);
+      match outcome {
+        None => {
+          drop(live);
+          let _ = bg_done_tx.send(Err(WasmHostError::GuestError(format!("plugin \"{plugin_name}\" has been disposed")).with_context(err_ctx())));
+        }
+        Some(Err(dur)) => {
+          if let (Some(obs), Some(started)) = (&host.factory.spec.observer, started) {
+            let consumed = match live.store.get_fuel() {
+              Ok(rem) => initial_fuel.saturating_sub(rem),
+              Err(_) => live.limits.initial_fuel.unwrap_or(0),
+            };
+            obs.record_invocation(consumed, u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
+          }
+          drop(live);
+          let _ = bg_done_tx.send(Err(WasmHostError::CallTimedOut { timeout: dur }.with_context(err_ctx().with_trap(WasmTrapKind::CallTimedOut { timeout: dur }))));
+        }
+        Some(Ok(Ok(()))) => {
+          if let (Some(obs), Some(started)) = (&host.factory.spec.observer, started) {
+            let rem = live.store.get_fuel().unwrap_or(initial_fuel);
+            obs.record_invocation(initial_fuel.saturating_sub(rem), u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
+          }
+          {
+            let data = live.store.data_mut();
+            data.flush_stdio();
+            let peak = data.wasi_http_tasks.peak_tracked();
+            if peak > 0 && peak > host.wasi_http_peak_tracked.load(Ordering::Relaxed) {
+              host.wasi_http_peak_tracked.fetch_max(peak, Ordering::Relaxed);
+            }
+            data.reset_transient_wasi_state();
+          }
+          live.invocations = live.invocations.saturating_add(1);
+          let now = live.limits.idle_ttl.map(|_| tokio::time::Instant::now());
+          if now.is_some() {
+            live.last_used_at = now;
+          }
+          let keep_alive = !live.should_recycle_on_checkin() && !host.disposing.load(Ordering::Acquire) && !host.factory.aborted.load(Ordering::Acquire);
+          let (discarded, expired_on_checkin) = if keep_alive {
+            let mut idle = lock(&host.idle);
+            let mut expired = Vec::new();
+            if let Some(now) = now {
+              while idle.front().is_some_and(|inst| inst.is_idle_expired(now)) {
+                if let Some(inst) = idle.pop_front() {
+                  expired.push(inst);
+                }
+              }
+            }
+            let discarded = if idle.len() < host.max_concurrent {
+              idle.push_back(live);
+              None
+            } else {
+              Some(live)
+            };
+            (discarded, expired)
+          } else {
+            (Some(live), Vec::new())
+          };
+          drop(_permit);
+          if !expired_on_checkin.is_empty() || discarded.is_some() {
+            Self::dispose_checked_in(&host, &plugin_name, expired_on_checkin, discarded, timeout, &mut deadline, &mut dispose_rx).await;
+          }
+          let _ = bg_done_tx.send(Ok(()));
+        }
+        Some(Ok(Err(err))) => {
+          let ex = live.store.data_mut().flush_stdio_and_take_stderr_excerpt();
+          drop(live);
+          let mapped = if bg_overflow.load(Ordering::Acquire) {
+            WasmHostError::PayloadTooLarge { actual_bytes: effective_max_body.saturating_add(1), max_bytes: effective_max_body }.with_context(err_ctx())
+          } else {
+            contextualize_wasmtime_error(&plugin_name, stage, Some(label_str), &host.factory.spec.limits, err, ex)
+          };
+          let _ = bg_done_tx.send(Err(mapped));
+        }
+      }
+    });
+
+    match select(pin!(&mut resp_rx), pin!(&mut bg_done_rx)).await {
+      Either::Left((Ok(Ok(captured)), _)) => wasi_http::into_streaming_response(captured, client_drop_tx).map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(err_ctx())),
+      Either::Left((Ok(Err(code)), _)) => {
+        if inbound_overflowed.load(Ordering::Acquire) {
+          return Err(WasmHostError::PayloadTooLarge { actual_bytes: effective_max_body.saturating_add(1), max_bytes: effective_max_body }.with_context(err_ctx()));
+        }
+        Err(WasmHostError::GuestError(truncate_guest_error(format!("wasi:http response error: {code:?}"))).with_context(err_ctx()))
+      }
+      Either::Left((Err(_), _)) => {
+        if let Ok(Err(err)) = bg_done_rx.await {
+          return Err(err);
+        }
+        if inbound_overflowed.load(Ordering::Acquire) {
+          return Err(WasmHostError::PayloadTooLarge { actual_bytes: effective_max_body.saturating_add(1), max_bytes: effective_max_body }.with_context(err_ctx()));
+        }
+        Err(WasmHostError::GuestError("wasi:http response-outparam dropped without setting response (http-response-incomplete)".to_owned()).with_context(err_ctx()))
+      }
+      Either::Right((Ok(Err(err)), _)) => Err(err),
+      Either::Right((Ok(Ok(())), _)) | Either::Right((Err(_), _)) => match resp_rx.try_recv() {
+        Ok(Ok(captured)) => wasi_http::into_streaming_response(captured, client_drop_tx).map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(err_ctx())),
+        Ok(Err(code)) => {
+          if inbound_overflowed.load(Ordering::Acquire) {
+            return Err(WasmHostError::PayloadTooLarge { actual_bytes: effective_max_body.saturating_add(1), max_bytes: effective_max_body }.with_context(err_ctx()));
+          }
+          Err(WasmHostError::GuestError(truncate_guest_error(format!("wasi:http response error: {code:?}"))).with_context(err_ctx()))
+        }
+        Err(_) => {
+          if inbound_overflowed.load(Ordering::Acquire) {
+            return Err(WasmHostError::PayloadTooLarge { actual_bytes: effective_max_body.saturating_add(1), max_bytes: effective_max_body }.with_context(err_ctx()));
+          }
+          Err(WasmHostError::GuestError("wasi:http response-outparam dropped without setting response (http-response-incomplete)".to_owned()).with_context(err_ctx()))
+        }
+      },
+    }
   }
 
   pub async fn call_service_typed<Req: Serialize + ?Sized, Res: DeserializeOwned>(&self, service: &str, method: &str, req: &Req) -> Result<Res, WasmHostError> {

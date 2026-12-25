@@ -1968,16 +1968,295 @@ async fn wasi_cloud_cleans_up_resources_leaked_in_apply_and_dispose() {
   );
   let wasm = wat::parse_str(&wat).expect("parse apply/dispose leaking KV component WAT");
 
-  // Table capacity of 3 can hold at most 3 resources at once. Leaking 2 in `apply`, 2 in each
-  // `on-call`, and 2 in `dispose` only succeeds if `reset_transient_wasi_state` runs after `apply` and `dispose`.
-  let limits = WasmResourceLimits { max_wasi_resources: 3, max_concurrent_instances: Some(1), ..WasmResourceLimits::default() };
-  let loader = permissive_loader(limits).with_kv_store(KvStore::new()).with_allowed_kv_stores(["app"]);
-  let (_ctx, fiber, handle) = load_guest_handle(&loader, "kv-apply-dispose-cleanup", wasm).await.unwrap();
+  // High-water mark is (max_wasi_resources / 2).max(1).
+  // With max_wasi_resources = 3, high-water mark is 1, so leaking 2 handles in `apply()`
+  // must fail initialization cleanly instead of silently discarding live handles.
+  let tight_limits = WasmResourceLimits { max_wasi_resources: 3, max_concurrent_instances: Some(1), ..WasmResourceLimits::default() };
+  let tight_loader = permissive_loader(tight_limits).with_kv_store(KvStore::new()).with_allowed_kv_stores(["app"]);
+  let err = load_guest_handle(&tight_loader, "kv-apply-hwm-reject", wasm.clone()).await.err().expect("apply() exceeding high-water mark must fail");
+  let msg = err.to_string();
+  assert!(msg.contains("retained 2 live WASI Cloud handles") && msg.contains("high-water mark"), "unexpected error: {msg}");
 
-  for i in 0..4 {
+  // With max_wasi_resources = 8, high-water mark is 4: `apply()` retaining 2 handles succeeds,
+  // and each `on-call` leaking 2 more reaches 4 >= 4, triggering instance recycling on checkin
+  // so repeated invocations never exhaust the resource table.
+  let recycle_limits = WasmResourceLimits { max_wasi_resources: 8, max_concurrent_instances: Some(1), max_invocations_per_instance: Some(100), ..WasmResourceLimits::default() };
+  let recycle_loader = permissive_loader(recycle_limits).with_kv_store(KvStore::new()).with_allowed_kv_stores(["app"]);
+  let (_ctx, fiber, handle) = load_guest_handle(&recycle_loader, "kv-apply-dispose-recycle", wasm).await.unwrap();
+
+  for i in 0..8 {
     let res = handle.call_service("s", "open", Vec::new()).await.unwrap();
-    assert_eq!(res, vec![0], "invocation {i} failed because apply/call leaked WASI Cloud handles");
+    assert_eq!(res, vec![0], "invocation {i} failed because leaked handles were not recycled on checkin");
   }
 
   fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn wasi_cloud_preserves_cached_handles_across_plugin_lifecycle() {
+  // 1. Plugin opens a bucket in `apply()`, caches it in a global, writes in `on-event`,
+  //    reads/writes in `on-call`, and writes + drops it in `dispose()`.
+  let mem = mem_mod_wat(2, 16384, r#"(data (i32.const 1024) "app") (data (i32.const 1040) "ev") (data (i32.const 1048) "call") (data (i32.const 1056) "disp") (data (i32.const 1064) "ok")"#);
+  let wat = format!(
+    r#"(component
+  (import "wasi:keyvalue/store@0.2.0-draft2" (instance $kv-store
+    (type $err-def (variant (case "no-such-store") (case "access-denied") (case "other" string)))
+    (export "error" (type $err (eq $err-def)))
+    (export "bucket" (type $bucket (sub resource)))
+    (export "open" (func (param "identifier" string) (result (result (own $bucket) (error $err)))))
+    (export "[method]bucket.set" (func (param "self" (borrow $bucket)) (param "key" string) (param "value" (list u8)) (result (result (error $err)))))
+    (export "[method]bucket.get" (func (param "self" (borrow $bucket)) (param "key" string) (result (result (option (list u8)) (error $err)))))
+  ))
+  (alias export $kv-store "bucket" (type $bucket))
+  (alias export $kv-store "open" (func $f-open))
+  (alias export $kv-store "[method]bucket.set" (func $f-set))
+  (alias export $kv-store "[method]bucket.get" (func $f-get))
+  {mem}
+  (core func $c-open (canon lower (func $f-open) (memory $memory) (realloc $realloc)))
+  (core func $c-set (canon lower (func $f-set) (memory $memory) (realloc $realloc)))
+  (core func $c-get (canon lower (func $f-get) (memory $memory) (realloc $realloc)))
+  (core func $c-drop (canon resource.drop $bucket))
+  (core module $impl
+    (import "env" "memory" (memory 2))
+    (import "env" "open" (func $open (param i32 i32 i32)))
+    (import "env" "set" (func $set (param i32 i32 i32 i32 i32 i32)))
+    (import "env" "get" (func $get (param i32 i32 i32 i32)))
+    (import "env" "drop-bucket" (func $drop-bucket (param i32)))
+    (global $cached (mut i32) (i32.const 0))
+
+    (func (export "apply") (param i32 i32) (result i32)
+      (call $open (i32.const 1024) (i32.const 3) (i32.const 512))
+      (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (unreachable)))
+      (global.set $cached (i32.load (i32.const 516)))
+      {OK_UNIT_WAT}
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (call $set (global.get $cached) (i32.const 1040) (i32.const 2) (i32.const 1064) (i32.const 2) (i32.const 512))
+      (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (unreachable)))
+      {OK_UNIT_WAT}
+    )
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+      (call $set (global.get $cached) (i32.const 1048) (i32.const 4) (i32.const 1064) (i32.const 2) (i32.const 512))
+      (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (unreachable)))
+      (call $get (global.get $cached) (i32.const 1040) (i32.const 2) (i32.const 512))
+      (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (unreachable)))
+      (if (i32.ne (i32.load8_u (i32.const 516)) (i32.const 1)) (then (unreachable)))
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.load (i32.const 520)))
+      (i32.store (i32.const 264) (i32.load (i32.const 524)))
+      (i32.const 256)
+    )
+    (func (export "dispose")
+      (call $set (global.get $cached) (i32.const 1056) (i32.const 4) (i32.const 1064) (i32.const 2) (i32.const 512))
+      (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (unreachable)))
+      (call $drop-bucket (global.get $cached))
+    )
+  )
+  (core instance $impl_inst (instantiate $impl (with "env" (instance
+    (export "memory" (memory $memory))
+    (export "open" (func $c-open))
+    (export "set" (func $c-set))
+    (export "get" (func $c-get))
+    (export "drop-bucket" (func $c-drop))
+  ))))
+  {GUEST_LIFTS_AND_EXPORT_WAT}
+)"#
+  );
+  let wasm = wat::parse_str(&wat).expect("parse cached bucket lifecycle WAT");
+
+  let kv = KvStore::new();
+  let limits = WasmResourceLimits { max_wasi_resources: 8, max_concurrent_instances: Some(1), max_invocations_per_instance: Some(100), ..WasmResourceLimits::default() };
+  let loader = permissive_loader(limits).with_kv_store(kv.clone()).with_allowed_kv_stores(["app"]);
+  let (_ctx, fiber, handle) = load_guest_handle(&loader, "kv-cached-lifecycle", wasm).await.unwrap();
+
+  handle.call_event("evt", Vec::new()).await.unwrap();
+  assert_eq!(kv.get("app", "ev"), Some(b"ok".to_vec()));
+
+  for _ in 0..3 {
+    let out = handle.call_service("s", "read", Vec::new()).await.unwrap();
+    assert_eq!(out, b"ok");
+  }
+  assert_eq!(kv.get("app", "call"), Some(b"ok".to_vec()));
+
+  fiber.dispose().await.unwrap();
+  assert_eq!(kv.get("app", "disp"), Some(b"ok".to_vec()));
+
+  // 2. Plugin lazily opens a bucket on first `on-call`, caches it in a global, and reuses it on subsequent calls.
+  let lazy_mem = mem_mod_wat(2, 16384, r#"(data (i32.const 1024) "app") (data (i32.const 1040) "lazy") (data (i32.const 1048) "v")"#);
+  let lazy_wat = format!(
+    r#"(component
+  (import "wasi:keyvalue/store@0.2.0-draft2" (instance $kv-store
+    (type $err-def (variant (case "no-such-store") (case "access-denied") (case "other" string)))
+    (export "error" (type $err (eq $err-def)))
+    (export "bucket" (type $bucket (sub resource)))
+    (export "open" (func (param "identifier" string) (result (result (own $bucket) (error $err)))))
+    (export "[method]bucket.set" (func (param "self" (borrow $bucket)) (param "key" string) (param "value" (list u8)) (result (result (error $err)))))
+  ))
+  (alias export $kv-store "open" (func $f-open))
+  (alias export $kv-store "[method]bucket.set" (func $f-set))
+  {lazy_mem}
+  (core func $c-open (canon lower (func $f-open) (memory $memory) (realloc $realloc)))
+  (core func $c-set (canon lower (func $f-set) (memory $memory) (realloc $realloc)))
+  (core module $impl
+    (import "env" "memory" (memory 2))
+    (import "env" "open" (func $open (param i32 i32 i32)))
+    (import "env" "set" (func $set (param i32 i32 i32 i32 i32 i32)))
+    (global $has_bucket (mut i32) (i32.const 0))
+    (global $bucket (mut i32) (i32.const 0))
+    (global $opens (mut i32) (i32.const 0))
+
+    (func (export "apply") (param i32 i32) (result i32) {OK_UNIT_WAT})
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32) {OK_UNIT_WAT})
+    (func (export "dispose"))
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+      (if (i32.eqz (global.get $has_bucket)) (then
+        (call $open (i32.const 1024) (i32.const 3) (i32.const 512))
+        (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (unreachable)))
+        (global.set $bucket (i32.load (i32.const 516)))
+        (global.set $has_bucket (i32.const 1))
+        (global.set $opens (i32.add (global.get $opens) (i32.const 1)))
+      ))
+      (call $set (global.get $bucket) (i32.const 1040) (i32.const 4) (i32.const 1048) (i32.const 1) (i32.const 512))
+      (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (unreachable)))
+      (i32.store8 (i32.const 2048) (global.get $opens))
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 2048))
+      (i32.store (i32.const 264) (i32.const 1))
+      (i32.const 256)
+    )
+  )
+  (core instance $impl_inst (instantiate $impl (with "env" (instance
+    (export "memory" (memory $memory))
+    (export "open" (func $c-open))
+    (export "set" (func $c-set))
+  ))))
+  {GUEST_LIFTS_AND_EXPORT_WAT}
+)"#
+  );
+  let lazy_wasm = wat::parse_str(&lazy_wat).expect("parse lazy bucket WAT");
+  let lazy_kv = KvStore::new();
+  let lazy_loader = permissive_loader(WasmResourceLimits { max_wasi_resources: 8, max_concurrent_instances: Some(1), max_invocations_per_instance: Some(100), ..WasmResourceLimits::default() })
+    .with_kv_store(lazy_kv.clone())
+    .with_allowed_kv_stores(["app"]);
+  let (_ctx2, fiber2, handle2) = load_guest_handle(&lazy_loader, "kv-lazy-cached", lazy_wasm).await.unwrap();
+
+  for _ in 0..4 {
+    let out = handle2.call_service("s", "work", Vec::new()).await.unwrap();
+    assert_eq!(out, vec![1], "cached bucket must survive across calls so open() runs only once");
+  }
+  assert_eq!(lazy_kv.get("app", "lazy"), Some(b"v".to_vec()));
+  fiber2.dispose().await.unwrap();
+}
+
+#[cfg(feature = "wasi-http")]
+#[tokio::test]
+async fn wasi_cloud_recycles_wasi_http_proxy_with_leaked_kv_handles() {
+  // Stateless wasi:http/proxy component that opens a wasi:keyvalue bucket on every request and never drops it.
+  // Because WasiHttpProxy recycles on checkin whenever live WASI Cloud handles > 0,
+  // repeated requests must never exhaust max_wasi_resources.
+  let kv_imports = r#"
+  (import "wasi:keyvalue/store@0.2.0-draft2" (instance $kv-store
+    (type $kv-err-def (variant (case "no-such-store") (case "access-denied") (case "other" string)))
+    (export "error" (type $kv-err (eq $kv-err-def)))
+    (export "bucket" (type $kv-bucket (sub resource)))
+    (export "open" (func (param "identifier" string) (result (result (own $kv-bucket) (error $kv-err)))))
+  ))
+  (alias export $kv-store "open" (func $f-kv-open))"#;
+  let kv_core_lower = r#"(core func $c-kv-open (canon lower (func $f-kv-open) (memory $memory) (realloc $realloc)))"#;
+  let wasm = compile_wasi_http_component(
+    "http-proxy-kv-leak",
+    WasiHttpWatSpec {
+      pages: 2,
+      bump_start: 16384,
+      extra_imports: kv_imports,
+      extra_lowers: kv_core_lower,
+      extra_core_imports: r#"(import "env" "kv-open" (func $kv-open (param i32 i32 i32)))"#,
+      extra_env_exports: r#"(export "kv-open" (func $c-kv-open))"#,
+      data: r#"(data (i32.const 1024) "app") (data (i32.const 1040) "ok")"#,
+      imports: &["fields-new", "resp-new", "resp-body", "body-write", "stream-write", "stream-drop", "body-finish", "outparam-set"],
+      body: r#"(local $resp i32) (local $body i32) (local $stream i32)
+        (call $kv-open (i32.const 1024) (i32.const 3) (i32.const 512))
+        (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (unreachable)))
+        (local.set $resp (call $resp-new (call $fields-new)))
+        (call $resp-body (local.get $resp) (i32.const 2048))
+        (local.set $body (i32.load (i32.const 2052)))
+        (call $body-write (local.get $body) (i32.const 2048))
+        (local.set $stream (i32.load (i32.const 2052)))
+        (call $stream-write (local.get $stream) (i32.const 1040) (i32.const 2) (i32.const 2048))
+        (call $stream-drop (local.get $stream))
+        (call $body-finish (local.get $body) (i32.const 0) (i32.const 0) (i32.const 2048))
+        (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))"#,
+      ..Default::default()
+    },
+  );
+
+  let limits = WasmResourceLimits { max_wasi_resources: 12, max_concurrent_instances: Some(1), max_invocations_per_instance: Some(100), ..WasmResourceLimits::default() };
+  let loader = permissive_loader(limits).with_kv_store(KvStore::new()).with_allowed_kv_stores(["app"]);
+  let (_ctx, fiber, handle) = load_guest_handle(&loader, "http-proxy-kv-leak", wasm).await.unwrap();
+
+  for i in 0..16 {
+    let resp = handle.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.unwrap_or_else(|e| panic!("request {i} failed: {e}"));
+    assert_eq!((resp.status, resp.body.as_slice()), (200, b"ok".as_slice()));
+  }
+  fiber.dispose().await.unwrap();
+}
+
+#[test]
+fn kv_store_postcard_snapshot_export_import_ttl_and_quotas() {
+  use std::time::Duration;
+
+  let store = KvStore::new();
+  assert!(store.is_empty());
+
+  store.set("app".to_owned(), "persist".to_owned(), b"hello".to_vec(), None).unwrap();
+  store.set("app".to_owned(), "short".to_owned(), b"gone".to_vec(), Some(5_000)).unwrap();
+  store.set("cache".to_owned(), "ttl".to_owned(), b"alive".to_vec(), Some(20_000)).unwrap();
+  assert!(!store.is_empty());
+
+  // Advance 10s: "short" expires, "ttl" has ~10s remaining, "persist" has no TTL.
+  store.advance_clock(Duration::from_secs(10));
+  let bytes = store.export_snapshot().unwrap();
+
+  // Import into a fresh store and verify pruned + surviving keys and remaining TTL.
+  let restored = KvStore::new();
+  assert!(restored.is_empty());
+  let imported = restored.import_snapshot(&bytes).unwrap();
+  assert_eq!(imported, 2);
+  assert!(!restored.is_empty());
+  assert_eq!(restored.get("app", "persist"), Some(b"hello".to_vec()));
+  assert_eq!(restored.get("app", "short"), None);
+  assert_eq!(restored.get("cache", "ttl"), Some(b"alive".to_vec()));
+
+  // Remaining TTL (~10s) must expire after advancing 11s on the restored store.
+  restored.advance_clock(Duration::from_secs(11));
+  assert_eq!(restored.get("cache", "ttl"), None);
+  assert_eq!(restored.get("app", "persist"), Some(b"hello".to_vec()));
+
+  // Deleting the last remaining key makes is_empty() return true.
+  assert!(restored.delete("app", "persist"));
+  assert!(restored.is_empty());
+
+  // Quota enforcement on import_snapshot.
+  let tight_total = KvStore::new().with_max_total_keys(1);
+  assert!(tight_total.import_snapshot(&bytes).is_err());
+
+  let tight_bytes = KvStore::new().with_max_total_bytes(4);
+  assert!(tight_bytes.import_snapshot(&bytes).is_err());
+
+  let multi_in_one = KvStore::new();
+  multi_in_one.set("app".to_owned(), "k1".to_owned(), b"1".to_vec(), None).unwrap();
+  multi_in_one.set("app".to_owned(), "k2".to_owned(), b"2".to_vec(), None).unwrap();
+  let multi_bytes = multi_in_one.export_snapshot().unwrap();
+  let tight_per_store = KvStore::new().with_max_keys_per_store(1);
+  assert!(tight_per_store.import_snapshot(&multi_bytes).is_err());
+
+  // Malformed snapshots must be rejected cleanly.
+  assert!(KvStore::new().import_snapshot(&[]).is_err());
+  assert!(KvStore::new().import_snapshot(&[0xff, 0x00, 0x01]).is_err());
+  let mut bad_ver = bytes.clone();
+  bad_ver[0] = 99;
+  assert!(KvStore::new().import_snapshot(&bad_ver).is_err());
+  let mut trailing = bytes;
+  trailing.push(0x42);
+  assert!(KvStore::new().import_snapshot(&trailing).is_err());
 }

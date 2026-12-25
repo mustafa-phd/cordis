@@ -357,7 +357,24 @@ pub(super) struct LivePluginInstance {
 
 impl LivePluginInstance {
   pub(super) fn should_recycle_on_checkin(&self) -> bool {
-    self.limits.max_invocations_per_instance.is_some_and(|max| self.invocations >= max) || self.limits.max_idle_memory_bytes.is_some_and(|max| self.store.data().current_memory_bytes() > max)
+    if self.limits.max_invocations_per_instance.is_some_and(|max| self.invocations >= max) || self.limits.max_idle_memory_bytes.is_some_and(|max| self.store.data().current_memory_bytes() > max) {
+      return true;
+    }
+    #[cfg(feature = "wasi-cloud")]
+    {
+      let live = self.store.data().live_wasi_cloud_handles();
+      if live > 0 {
+        #[cfg(feature = "wasi-http")]
+        if matches!(self.bindings, LiveBindings::WasiHttpProxy(_)) {
+          return true;
+        }
+        let high_water = (self.limits.max_wasi_resources / 2).max(1);
+        if live >= high_water {
+          return true;
+        }
+      }
+    }
+    false
   }
 
   pub(super) fn is_idle_expired(&self, now: tokio::time::Instant) -> bool {
@@ -386,13 +403,13 @@ impl LivePluginInstance {
     Ok(fuel)
   }
 
-  pub(super) async fn dispose(&mut self, plugin_name: &str, was_aborted: bool) -> Result<(), WasmHostError> {
+  pub(super) async fn dispose(&mut self, plugin_name: &str, clear_abort_callback: bool, deadline: Option<(Duration, tokio::time::Instant)>) -> Result<(), WasmHostError> {
     if self.disposed {
       return Ok(());
     }
     self.disposed = true;
     self.store.data_mut().reset_transient_wasi_state();
-    if was_aborted {
+    if clear_abort_callback {
       set_store_epoch_callback(&mut self.store, &self.tick_epoch, &self.deadline_tick, None);
     }
     #[cfg(feature = "wasi-http")]
@@ -405,7 +422,11 @@ impl LivePluginInstance {
     let LiveBindings::CordisPlugin(plugin_bindings) = &self.bindings else {
       return Ok(());
     };
-    let outcome = run_with_timeout(self.limits.max_call_duration, with_active_plugin_fiber(fiber_id, plugin_bindings.cordis_plugin_guest().call_dispose(&mut self.store))).await;
+    let dispose_fut = with_active_plugin_fiber(fiber_id, plugin_bindings.cordis_plugin_guest().call_dispose(&mut self.store));
+    let outcome = match deadline {
+      Some((dur, instant)) => tokio::time::timeout_at(instant, dispose_fut).await.map_err(|_| dur),
+      None => run_with_timeout(self.limits.max_call_duration, dispose_fut).await,
+    };
     self.store.data_mut().reset_transient_wasi_state();
     match outcome {
       Ok(Ok(())) => {
@@ -739,6 +760,20 @@ impl InstanceFactory {
             store.data_mut().set_reapply(false);
             store.data_mut().flush_stdio();
             store.data_mut().reset_transient_wasi_state();
+            #[cfg(feature = "wasi-cloud")]
+            {
+              let live = store.data().live_wasi_cloud_handles();
+              let high_water = (spec.limits.max_wasi_resources / 2).max(1);
+              if live >= high_water {
+                return Err(
+                  WasmHostError::GuestError(format!(
+                    "plugin apply() retained {live} live WASI Cloud handles, reaching high-water mark ({high_water} of {} max_wasi_resources)",
+                    spec.limits.max_wasi_resources
+                  ))
+                  .with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Init)),
+                );
+              }
+            }
           }
           Ok(Ok(Err(msg))) => {
             store.data_mut().flush_stdio();
@@ -777,7 +812,7 @@ impl InstanceFactory {
 }
 
 pub(super) struct PluginInstanceHost {
-  pub(super) permits: tokio::sync::Semaphore,
+  pub(super) permits: Arc<tokio::sync::Semaphore>,
   pub(super) max_concurrent: usize,
   pub(super) idle: Mutex<std::collections::VecDeque<LivePluginInstance>>,
   pub(super) disposing: AtomicBool,
