@@ -9,8 +9,9 @@ use futures_util::future::{BoxFuture, join_all};
 use serde::{Deserialize, Serialize};
 use std::{
   borrow::Cow,
-  collections::{HashMap, HashSet},
+  collections::{HashMap, HashSet, hash_map::Entry},
   future::Future,
+  hash::Hash,
   prelude::v1::*,
 };
 
@@ -107,81 +108,72 @@ pub(crate) fn collect_link_headers_from_nodes(nodes: &[Html], seen: &mut HashSet
 
 const HEAD_SMALL_CAP: usize = 16;
 
-enum HeadKeySetInner {
-  Small(Vec<HeadKey>),
-  Large(HashSet<HeadKey>),
+enum SmallMap<K, V> {
+  Small(Vec<(K, V)>),
+  Large(HashMap<K, V>),
 }
 
-pub(crate) struct HeadKeySet(HeadKeySetInner);
-
-impl Default for HeadKeySet {
-  fn default() -> Self {
-    Self(HeadKeySetInner::Small(Vec::new()))
-  }
-}
-
-impl HeadKeySet {
-  fn insert(&mut self, k: HeadKey) -> bool {
-    match &mut self.0 {
-      HeadKeySetInner::Small(v) => {
-        if v.iter().any(|ek| ek == &k) {
-          return false;
-        }
-        if v.len() < HEAD_SMALL_CAP {
-          v.push(k);
-          return true;
-        }
-        let mut s = HashSet::with_capacity(v.len() * 2);
-        for ek in v.drain(..) {
-          s.insert(ek);
-        }
-        let inserted = s.insert(k);
-        self.0 = HeadKeySetInner::Large(s);
-        inserted
-      }
-      HeadKeySetInner::Large(s) => s.insert(k),
-    }
-  }
-}
-
-enum HeadIndex {
-  Small(Vec<(HeadKey, usize)>),
-  Large(HashMap<HeadKey, usize>),
-}
-
-impl Default for HeadIndex {
+impl<K, V> Default for SmallMap<K, V> {
   fn default() -> Self {
     Self::Small(Vec::new())
   }
 }
 
-impl HeadIndex {
-  fn contains_key(&self, k: &HeadKey) -> bool {
+impl<K: Eq + Hash, V> SmallMap<K, V> {
+  fn insert_if_absent(&mut self, k: K, v: V) -> bool {
     match self {
-      Self::Small(v) => v.iter().any(|(ek, _)| ek == k),
-      Self::Large(m) => m.contains_key(k),
+      Self::Small(entries) => {
+        if entries.iter().any(|(ek, _)| ek == &k) {
+          return false;
+        }
+        if entries.len() < HEAD_SMALL_CAP {
+          entries.push((k, v));
+          return true;
+        }
+        let mut m = HashMap::with_capacity(entries.len() * 2);
+        for (ek, ev) in entries.drain(..) {
+          m.insert(ek, ev);
+        }
+        m.insert(k, v);
+        *self = Self::Large(m);
+        true
+      }
+      Self::Large(m) => match m.entry(k) {
+        Entry::Occupied(_) => false,
+        Entry::Vacant(e) => {
+          e.insert(v);
+          true
+        }
+      },
     }
   }
-  fn insert(&mut self, k: HeadKey, idx: usize) {
+  fn for_each(self, mut f: impl FnMut(K, V)) {
     match self {
-      Self::Small(v) if v.len() < HEAD_SMALL_CAP => v.push((k, idx)),
-      Self::Small(v) => {
-        let mut m = HashMap::with_capacity(v.len() * 2);
-        for (ek, ei) in v.drain(..) {
-          m.insert(ek, ei);
+      Self::Small(entries) => {
+        for (k, v) in entries {
+          f(k, v);
         }
-        m.insert(k, idx);
-        *self = Self::Large(m);
       }
       Self::Large(m) => {
-        m.insert(k, idx);
+        for (k, v) in m {
+          f(k, v);
+        }
       }
     }
   }
 }
 
 #[derive(Default)]
-pub(crate) struct HeadCollector(pub(crate) Vec<Html>, HeadIndex);
+pub(crate) struct HeadKeySet(SmallMap<HeadKey, ()>);
+
+impl HeadKeySet {
+  fn insert(&mut self, k: HeadKey) -> bool {
+    self.0.insert_if_absent(k, ())
+  }
+}
+
+#[derive(Default)]
+pub(crate) struct HeadCollector(pub(crate) Vec<Html>, SmallMap<HeadKey, usize>);
 
 impl HeadCollector {
   #[inline]
@@ -191,11 +183,11 @@ impl HeadCollector {
     }
     match head_key(&n) {
       None => self.0.push(n),
-      Some(k) if !self.1.contains_key(&k) => {
-        self.1.insert(k, self.0.len());
-        self.0.push(n);
+      Some(k) => {
+        if self.1.insert_if_absent(k, self.0.len()) {
+          self.0.push(n);
+        }
       }
-      Some(_) => {}
     }
   }
   pub(crate) fn extend(&mut self, items: impl IntoIterator<Item = Html>) {
@@ -234,23 +226,11 @@ impl HeadCollector {
   }
   fn retain_by(mut self, mut keep: impl FnMut(HeadKey) -> bool) -> Vec<Html> {
     let mut drop_idx: Option<Vec<bool>> = None;
-    let mut check = |k: HeadKey, i: usize| {
+    self.1.for_each(|k, i| {
       if !keep(k) {
         drop_idx.get_or_insert_with(|| vec![false; self.0.len()])[i] = true;
       }
-    };
-    match self.1 {
-      HeadIndex::Small(v) => {
-        for (k, i) in v {
-          check(k, i);
-        }
-      }
-      HeadIndex::Large(m) => {
-        for (k, i) in m {
-          check(k, i);
-        }
-      }
-    }
+    });
     if let Some(drop_idx) = drop_idx {
       let mut it = drop_idx.into_iter();
       self.0.retain(|_| !it.next().unwrap_or(false));

@@ -1,8 +1,8 @@
 use crate::{
   sanitize::is_boundary_byte,
-  scan::{CdataState, CommentState, ScriptEsc, step_tag_attr_state},
+  scan::{CdataState, CommentState, ScriptEsc, advance_tag_state_no_eq, is_self_closing_before_gt, step_tag_attr_state},
 };
-use memchr::{memchr, memchr2};
+use memchr::{memchr, memchr2, memchr3};
 use std::{borrow::Cow, prelude::v1::*};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -212,7 +212,59 @@ enum TagStop {
   Eof,
 }
 
-fn scan_tag_unquoted(b: &[u8], mut i: usize, st: &mut u8, mut track: Option<(TagPending, &mut TagAttrTrack)>) -> TagStop {
+fn scan_tag_unquoted_fast(b: &[u8], mut i: usize, st: &mut u8) -> TagStop {
+  while i < b.len() {
+    if *st == 4 {
+      while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+      }
+      if i >= b.len() {
+        return TagStop::Eof;
+      }
+      match b[i] {
+        b'>' => return TagStop::Gt(i, false),
+        b'<' => return TagStop::Lt(i),
+        c @ (b'"' | b'\'') => {
+          if let Some(q_rel) = memchr2(b'<', c, &b[i + 1..])
+            && b[i + 1 + q_rel] == c
+          {
+            *st = 1;
+            i += q_rel + 2;
+            continue;
+          }
+          return TagStop::Quote(i, c);
+        }
+        _ => {
+          *st = 5;
+          i += 1;
+        }
+      }
+      continue;
+    }
+    let Some(rel) = memchr3(b'>', b'<', b'=', &b[i..]) else {
+      *st = advance_tag_state_no_eq(*st, &b[i..]);
+      return TagStop::Eof;
+    };
+    let pos = i + rel;
+    match b[pos] {
+      b'>' => return TagStop::Gt(pos, is_self_closing_before_gt(*st, &b[i..pos])),
+      b'<' => {
+        *st = advance_tag_state_no_eq(*st, &b[i..pos]);
+        return TagStop::Lt(pos);
+      }
+      _ => {
+        *st = step_tag_attr_state(advance_tag_state_no_eq(*st, &b[i..pos]), b'=');
+        i = pos + 1;
+      }
+    }
+  }
+  TagStop::Eof
+}
+
+fn scan_tag_unquoted(b: &[u8], mut i: usize, st: &mut u8, track: Option<(TagPending, &mut TagAttrTrack)>) -> TagStop {
+  let Some((pending, t)) = track else {
+    return scan_tag_unquoted_fast(b, i, st);
+  };
   while i < b.len() {
     let prev = *st;
     let next = match b[i] {
@@ -223,9 +275,7 @@ fn scan_tag_unquoted(b: &[u8], mut i: usize, st: &mut u8, mut track: Option<(Tag
       c => step_tag_attr_state(prev, c),
     };
     *st = next;
-    if let Some((pending, t)) = track.as_mut() {
-      t.step_unquoted(prev, next, b[i], *pending);
-    }
+    t.step_unquoted(prev, next, b[i], pending);
     i += 1;
   }
   TagStop::Eof
@@ -610,6 +660,7 @@ impl TemplateScanState {
     if b.is_empty() {
       return;
     }
+    out.reserve(b.len());
     let mut i = 0usize;
     if self.buf_len > 0 {
       let old = self.buf_len as usize;
@@ -642,8 +693,23 @@ impl TemplateScanState {
             out.push_str(&s[i..]);
             return;
           };
-          out.push_str(&s[i..i + rel]);
-          let Some(n) = self.scan_lt(s, i + rel, out) else { return };
+          let pos = i + rel;
+          if self.raw_tag.is_none()
+            && self.ns_len == 0
+            && self.ns_overflow == 0
+            && let Some(&b1) = b.get(pos + 1)
+            && b1.is_ascii_alphabetic()
+            && !matches!(b1 | 0x20, b'i' | b'm' | b'n' | b'p' | b's' | b't' | b'x')
+          {
+            let mut st = 0u8;
+            if let TagStop::Gt(gt, _) = scan_tag_unquoted_fast(b, pos + 2, &mut st) {
+              out.push_str(&s[i..=gt]);
+              i = gt + 1;
+              continue;
+            }
+          }
+          out.push_str(&s[i..pos]);
+          let Some(n) = self.scan_lt(s, pos, out) else { return };
           i = n;
         }
         ScanMode::Tag(mut st, 0, p) => {

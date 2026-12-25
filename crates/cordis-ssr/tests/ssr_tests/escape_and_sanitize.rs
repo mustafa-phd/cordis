@@ -1350,3 +1350,294 @@ fn large_payload_linear_escaping_attr_and_script_json_under_16mib_limit() {
   let clean_e2 = "—…€→".repeat(32 * 1024);
   assert_borrowed_eq(escape_script_json(&clean_e2), &clean_e2, "large non-LS/PS 0xE2");
 }
+
+#[test]
+fn simd_style_sanitizer_differential_matches_reference_scalar() {
+  #[derive(Clone, Copy)]
+  struct RefMatcher {
+    at: bool,
+    ident_len: u8,
+    wait: u8,
+    ident: [u8; 17],
+  }
+  impl RefMatcher {
+    const fn new() -> Self {
+      Self { at: false, ident_len: 0, wait: 0, ident: [0; 17] }
+    }
+    fn feed(&mut self, c: u8) -> bool {
+      if c == b'@' {
+        (self.at, self.ident_len, self.wait) = (true, 0, 0);
+        return false;
+      }
+      if c.is_ascii_alphanumeric() || c == b'-' {
+        self.wait = 0;
+        let n = self.ident_len as usize;
+        if n == 0 && !matches!(c, b'-' | b'b' | b'c' | b'd' | b'e' | b'i' | b'j' | b'u' | b'v') {
+          self.ident_len = u8::MAX;
+          return false;
+        }
+        if n < self.ident.len() {
+          self.ident[n] = c;
+          let new_len = n + 1;
+          self.ident_len = new_len as u8;
+          return match new_len {
+            6 => self.at && &self.ident[..6] == b"import",
+            7 => self.at && &self.ident[..7] == b"charset",
+            12 => &self.ident[..12] == b"-moz-binding",
+            _ => false,
+          };
+        }
+        self.ident_len = u8::MAX;
+        return false;
+      }
+      self.at = false;
+      if self.wait != 0 {
+        if c == self.wait {
+          return true;
+        }
+        if !c.is_ascii_whitespace() {
+          self.wait = 0;
+        }
+      } else if self.ident_len >= 3 && self.ident_len <= self.ident.len() as u8 {
+        let expected = match self.ident_len {
+          3 if &self.ident[..3] == b"url" => b'(',
+          4 if &self.ident[..4] == b"data" => b':',
+          8 if matches!(&self.ident[..8], b"vbscript" | b"behavior") => b':',
+          9 if &self.ident[..9] == b"image-set" => b'(',
+          10 if &self.ident[..10] == b"javascript" => b':',
+          10 if &self.ident[..10] == b"expression" => b'(',
+          17 if &self.ident[..17] == b"-webkit-image-set" => b'(',
+          _ => 0,
+        };
+        if expected != 0 {
+          if c == expected {
+            return true;
+          }
+          if c.is_ascii_whitespace() {
+            self.wait = expected;
+          }
+        }
+      }
+      self.ident_len = 0;
+      false
+    }
+  }
+  fn ref_is_safe_css(css: &str) -> bool {
+    let b = css.as_bytes();
+    if b.contains(&0) {
+      return false;
+    }
+    let (mut spaced, mut stripped, mut has_comment, mut quote, mut i) = (RefMatcher::new(), RefMatcher::new(), false, 0u8, 0usize);
+    while i < b.len() {
+      let c = b[i];
+      if quote == 0 && c == b'/' && b.get(i + 1) == Some(&b'*') {
+        if !has_comment {
+          (stripped, has_comment) = (spaced, true);
+        }
+        if spaced.feed(b' ') {
+          return false;
+        }
+        let Some(end) = b[i + 2..].windows(2).position(|w| w == b"*/") else { return false };
+        i += end + 4;
+        continue;
+      }
+      if quote != 0 && matches!(c, b'\n' | b'\r' | b'\x0C') {
+        return false;
+      }
+      let ch = if c == b'\\' {
+        i += 1;
+        if i >= b.len() {
+          return quote == 0;
+        }
+        if matches!(b[i], b'\n' | b'\r' | b'\x0C') {
+          i += 1 + usize::from(b[i] == b'\r' && b.get(i + 1) == Some(&b'\n'));
+          continue;
+        } else if b[i].is_ascii_hexdigit() {
+          let end = (i + 6).min(b.len());
+          let mut val = 0u32;
+          while i < end && b[i].is_ascii_hexdigit() {
+            let x = b[i];
+            val = (val << 4) | u32::from(if x.is_ascii_digit() { x - b'0' } else { x.to_ascii_lowercase() - b'a' + 10 });
+            i += 1;
+          }
+          if b.get(i).is_some_and(|x| matches!(x, b' ' | b'\t' | b'\n' | b'\r' | b'\x0C')) {
+            i += 1 + usize::from(b[i] == b'\r' && b.get(i + 1) == Some(&b'\n'));
+          }
+          if val == 0 {
+            return false;
+          }
+          if val < 0x80 { (val as u8).to_ascii_lowercase() } else { 0xFF }
+        } else {
+          let out = b[i].to_ascii_lowercase();
+          i += 1;
+          out
+        }
+      } else {
+        if quote == 0 && matches!(c, b'"' | b'\'') {
+          quote = c;
+        } else if quote == c {
+          quote = 0;
+        }
+        i += 1;
+        c.to_ascii_lowercase()
+      };
+      if spaced.feed(ch) {
+        return false;
+      }
+      if has_comment && stripped.feed(ch) {
+        return false;
+      }
+    }
+    quote == 0
+  }
+
+  let pad = ".card-header > .title { color: #1e293b; background: rgb(248, 250, 252); margin: 0 12px; }\n".repeat(2);
+  let cases: Vec<String> = vec![
+    String::new(),
+    "body { color: red; }".into(),
+    "/* license */ body { color: red; }".into(),
+    format!("/* license */ {pad}"),
+    format!("{pad} /* mid comment */ {pad}"),
+    format!("{pad} content: \"/* not a comment */\"; {pad}"),
+    format!("{pad} content: 'unclosed /* comment';"),
+    format!("{pad} content: \"a\\nb\";"),
+    format!("{pad} content: \"a\\\nb\";"),
+    format!("{pad} content: \"a\\\r\nb\";"),
+    format!("{pad} content: \"a\nb\";"),
+    format!("{pad} content: 'a\rb';"),
+    format!("{pad} content: \"a\x0Cb\";"),
+    format!("{pad} a {{ background: u/*x*/rl(x); }}"),
+    format!("{pad} a {{ background: ja/*x*/vascript:alert(1); }}"),
+    format!("{pad} @im/*x*/port 'x.css';"),
+    format!("{pad} @char/*x*/set 'utf-8';"),
+    format!("{pad} a {{ -moz-/*x*/binding: none; }}"),
+    format!("{pad} a {{ background: \\75rl(x); }}"),
+    format!("{pad} a {{ background: \\000075 rl(x); }}"),
+    format!("{pad} a {{ background: url\\28 x); }}"),
+    format!("{pad} a {{ content: \"\\0\"; }}"),
+    format!("{pad} a {{ content: \"ok\\"),
+    format!("{pad} a {{ color: red; }}\\"),
+    format!("{pad} a {{ background: URL \t\n (x); }}"),
+    format!("{pad} a {{ background: IMAGE-SET(x); }}"),
+    format!("{pad} a {{ background: -WebKit-Image-Set (x); }}"),
+    format!("{pad} a {{ width: ExPrEsSiOn(1); }}"),
+    format!("{pad} a {{ behavior : url; }}"),
+    format!("{pad} a {{ content: 'vbscript :1'; }}"),
+    format!("{pad} a {{ content: 'data :text/html'; }}"),
+    format!("{pad} a {{ -MOZ-BINDING: 1; }}"),
+    format!("{pad} a {{ foo-moz-binding: 1; }}"),
+    format!("{pad} a {{ foo-url(1); --data: 2; }}"),
+    format!("{pad} a {{ content: \"a/b/c\"; }} /* * / ** */ body {{ color: #000; }}"),
+    format!("{pad} a {{ content: \"open quote across comment /* still string */ end\"; }}"),
+    format!("{pad} a {{ content: \"open quote across \\\" escaped quote\"; }}"),
+    format!("{pad} /* leading */ a {{ color: red; }} /* url( */ b {{ background: url(x); }}"),
+    format!("{pad} url/*x*/(a)"),
+    format!("{pad} data/*x*/:text/plain,1"),
+    format!("{pad} a {{ color: \0; }}"),
+    "/* comment with \0 */ body { color: red; }".into(),
+    "@@import 'x';".into(),
+    "@-moz-binding: 1;".into(),
+    "a { content: \"url(x)\"; }".into(),
+    "a { content: 'javascript:1'; }".into(),
+    "/* unclosed comment".into(),
+    "a { content: \"unclosed".into(),
+  ];
+
+  for css in &cases {
+    assert_eq!(is_safe_head_element(&he_style(css)), ref_is_safe_css(css), "differential mismatch on CSS: {css:?}");
+  }
+}
+
+#[test]
+fn simd_tag_open_scanner_differential_and_error_offsets() {
+  fn ref_step(st: u8, c: u8) -> u8 {
+    if c.is_ascii_whitespace() {
+      match st {
+        2 => 3,
+        0 | 5 | 6 => 1,
+        _ => st,
+      }
+    } else if matches!(st, 2 | 3) && c == b'=' {
+      4
+    } else if matches!(st, 1 | 3 | 6) {
+      2
+    } else if st == 4 {
+      5
+    } else {
+      st
+    }
+  }
+  fn ref_scan_tag_open(s: &str, brace_hook: Option<fn(&str) -> Option<usize>>) -> Result<(&str, &str, bool), TagOpenError> {
+    let b = s.as_bytes();
+    let (mut p, mut st) = (0usize, 0u8);
+    while p < b.len() {
+      match b[p] {
+        b'>' => {
+          let sc = st == 6;
+          let end = if sc { p - 1 } else { p };
+          return Ok((&s[..end], &s[p + 1..], sc));
+        }
+        b'/' if st <= 3 => {
+          st = 6;
+          p += 1;
+        }
+        c @ (b'"' | b'\'') if st == 4 => {
+          let off = b[p + 1..].iter().position(|&x| x == c).ok_or(TagOpenError::UnclosedQuote(p))?;
+          p += off + 2;
+          st = 1;
+        }
+        b'{' if brace_hook.is_some() => {
+          let hook = brace_hook.unwrap();
+          p += 2 + hook(&s[p + 1..]).ok_or(TagOpenError::UnbalancedBrace(p))?;
+          st = 1;
+        }
+        c => {
+          st = ref_step(st, c);
+          p += 1;
+        }
+      }
+    }
+    Err(TagOpenError::UnclosedTag)
+  }
+
+  let inputs = [
+    ">", "/>", "//>", "///>", "div>", "div/>", "div//>", "div///>", "div a=1/>rest", "div a=1 //>rest", "div a=1 ///>rest", "div a=http://example.com/x=1&y=2/>rest",
+    "div a=http://example.com/x=1 />rest", "div a = \"hello > world\" b = 'x=y/>' />tail", "div a=\"unclosed>tail", "div a = 'unclosed", "div {expr} a={nested{1}} />tail", "div a = {unbalanced>tail",
+    "div {unbalanced", "div a=x{y}z/>tail", "div=foo>tail", "div = >tail", "div a= >tail", "div a=/>tail", "div a= />tail", "div / / >tail", "div // / >tail", "unclosed tag",
+  ];
+  for input in inputs {
+    assert_eq!(scan_tag_open_with(input, None), ref_scan_tag_open(input, None), "no-hook mismatch on {input:?}");
+    assert_eq!(scan_tag_open_with(input, Some(find_closing_brace)), ref_scan_tag_open(input, Some(find_closing_brace)), "hook mismatch on {input:?}");
+  }
+
+  // Exact error offsets
+  assert_eq!(scan_tag_open_with("div a=\"unclosed", None), Err(TagOpenError::UnclosedQuote(6)));
+  assert_eq!(scan_tag_open_with("div a = 'unclosed", None), Err(TagOpenError::UnclosedQuote(8)));
+  assert_eq!(scan_tag_open_with("div a={unbalanced", Some(find_closing_brace)), Err(TagOpenError::UnbalancedBrace(6)));
+  assert_eq!(scan_tag_open_with("div {unbalanced", Some(find_closing_brace)), Err(TagOpenError::UnbalancedBrace(4)));
+
+  // find_closing_brace & scan_unquoted_bytes edge cases
+  assert_eq!(find_closing_brace(r#"a + "}" + { b: '\"' } + '\\'}rest"#), Some(28));
+  assert_eq!(find_closing_brace(r#""unclosed\"#), None);
+  assert_eq!(find_closing_brace(r#""escaped\\"}rest"#), Some(11));
+  assert_eq!(scan_unquoted_bytes(br#""skip:x" 'skip\'s:y' target:here"#, |_, b| b == b':'), Some(27));
+  assert_eq!(scan_unquoted_bytes(br#""unclosed\"#, |_, b| b == b'u'), None);
+
+  // scan_html_attr_with unquoted lookup table edge cases
+  let attr_src = "href=https://a.com/x/>rest";
+  let a = scan_html_attr_with(attr_src, 0, attr_src.len(), |_, _| Ok(None)).unwrap().unwrap();
+  assert_eq!(a.name, "href");
+  assert_eq!(a.val, Some((5, None, 5, 20)));
+  assert_eq!(scan_html_attr_with("a=x\"y>", 0, 6, |_, _| Ok(None)), Err(AttrScanError::UnquotedQuote(3)));
+  assert_eq!(scan_html_attr_with("a=x{bad>", 0, 8, |_, _| Err(())), Err(AttrScanError::UnbalancedBrace(3)));
+
+  // SWAR exactness on adjacent bytes (e.g. &' in text, "# in attr, <= in text) across all 8-byte alignments
+  for pad_len in 0..8 {
+    let p = "a".repeat(pad_len);
+    assert_eq!(escape_text(&format!("{p}<script>\"&'</script>")).as_ref(), format!("{p}&lt;script&gt;\"&amp;'&lt;/script&gt;"));
+    assert_eq!(escape_text(&format!("{p}<=&'")).as_ref(), format!("{p}&lt;=&amp;'"));
+    let mut attr_out = String::new();
+    write_escaped_attr(&format!("{p}\"#&'<>"), &mut attr_out);
+    assert_eq!(attr_out, format!("{p}&quot;#&amp;&#39;&lt;&gt;"));
+  }
+}
