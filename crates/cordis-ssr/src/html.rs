@@ -165,24 +165,28 @@ pub fn island(name: impl Into<Cow<'static, str>>, props: Vec<u8>, directive: Opt
   Html::Island(Box::new(Island { name: name.into(), props, directive, module_url: None, child: child.into(), fallback: None }))
 }
 
+#[inline]
 pub fn document(lang: &'static str, head: Html, body: Html) -> Html {
-  fragment([raw("<!doctype html>"), h("html").attr("lang", lang).child(head).child(body)])
+  Html::Fragment(vec![raw("<!doctype html>"), Html::Element("html", vec![(Cow::Borrowed("lang"), Cow::Borrowed(lang))], vec![head, body])])
 }
 
 pub fn head(items: impl IntoIterator<Item = impl Into<Html>>) -> Html {
   Html::Head(items.into_iter().map(Into::into).collect())
 }
 
+#[inline]
 pub fn title(text: impl Into<Cow<'static, str>>) -> Html {
-  h("title").text(text)
+  Html::Element("title", Vec::new(), vec![Html::Text(text.into())])
 }
 
+#[inline]
 pub fn charset(enc: impl Into<Cow<'static, str>>) -> Html {
-  h("meta").attr("charset", enc)
+  Html::Element("meta", vec![(Cow::Borrowed("charset"), enc.into())], Vec::new())
 }
 
+#[inline]
 pub fn meta(name: impl Into<Cow<'static, str>>, content: impl Into<Cow<'static, str>>) -> Html {
-  h("meta").attr("name", name).attr("content", content)
+  Html::Element("meta", vec![(Cow::Borrowed("name"), name.into()), (Cow::Borrowed("content"), content.into())], Vec::new())
 }
 
 pub fn html_attrs() -> Html {
@@ -194,23 +198,33 @@ pub fn body_attrs() -> Html {
 }
 
 impl Html {
+  #[inline]
   pub fn attr(mut self, k: impl Into<Cow<'static, str>>, v: impl Into<Cow<'static, str>>) -> Self {
     if let Html::Element(_, a, _) | Html::HtmlAttrs(a) | Html::BodyAttrs(a) = &mut self {
       a.push((k.into(), v.into()));
     }
     self
   }
-  pub fn child(self, c: impl Into<Html>) -> Self {
-    self.children([c])
+  #[inline]
+  pub fn child(mut self, c: impl Into<Html>) -> Self {
+    if let Html::Element(_, _, v) | Html::Fragment(v) = &mut self {
+      v.push(c.into());
+    }
+    self
   }
+  #[inline]
   pub fn children(mut self, items: impl IntoIterator<Item = impl Into<Html>>) -> Self {
     if let Html::Element(_, _, c) | Html::Fragment(c) = &mut self {
       c.extend(items.into_iter().map(Into::into));
     }
     self
   }
-  pub fn text(self, s: impl Into<Cow<'static, str>>) -> Self {
-    self.child(Html::Text(s.into()))
+  #[inline]
+  pub fn text(mut self, s: impl Into<Cow<'static, str>>) -> Self {
+    if let Html::Element(_, _, v) | Html::Fragment(v) = &mut self {
+      v.push(Html::Text(s.into()));
+    }
+    self
   }
   pub fn module_url(mut self, url: impl Into<Cow<'static, str>>) -> Self {
     if let Html::Island(island) = &mut self {

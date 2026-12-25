@@ -42,44 +42,85 @@ fn cow_lower(c: Cow<'static, str>) -> Cow<'static, str> {
   if c.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(c.to_ascii_lowercase()) } else { c }
 }
 
-fn find_attr_cow<'a>(attrs: &'a [(Cow<'static, str>, Cow<'static, str>)], name: &str) -> Option<&'a Cow<'static, str>> {
-  attrs.iter().find_map(|(k, v)| k.eq_ignore_ascii_case(name).then_some(v))
-}
-
-fn find_attr<'a>(attrs: &'a [(Cow<'static, str>, Cow<'static, str>)], name: &str) -> Option<&'a str> {
-  find_attr_cow(attrs, name).map(Cow::as_ref)
-}
-
 fn head_key(node: &Html) -> Option<HeadKey> {
   let Html::Element(tag, attrs, _) = node else { return None };
-  let attr = |t| find_attr_cow(attrs, t);
-  match lower_ascii(tag, &mut [0; 16])? {
-    b"title" => Some(HeadKey::Title),
-    b"meta" if attr("charset").is_some() => Some(HeadKey::Charset),
-    b"meta" => attr("name")
-      .map(|n| HeadKey::MetaName(cow_lower(n.clone())))
-      .or_else(|| attr("property").map(|p| HeadKey::MetaProp(cow_lower(p.clone()))))
-      .or_else(|| attr("http-equiv").map(|h| HeadKey::MetaHttpEquiv(cow_lower(h.clone())))),
-    b"link" => match lower_ascii(attr("rel")?.as_ref(), &mut [0; 16])? {
-      b"canonical" => Some(HeadKey::Canonical),
-      b"stylesheet" => Some(HeadKey::Stylesheet(attr("href")?.clone())),
-      b"modulepreload" => Some(HeadKey::ModulePreload(attr("href")?.clone())),
-      b"preload" => Some(HeadKey::Preload(attr("as").map(|a| cow_lower(a.clone())), attr("href")?.clone())),
+  let tb = tag.as_bytes();
+  match tb.len() {
+    4 => match tb[0] | 0x20 {
+      b'm' if tb.eq_ignore_ascii_case(b"meta") => {
+        let (mut name, mut prop, mut http_equiv) = (None, None, None);
+        for (k, v) in attrs {
+          let kb = k.as_bytes();
+          match kb.len() {
+            7 if kb.eq_ignore_ascii_case(b"charset") => return Some(HeadKey::Charset),
+            4 if name.is_none() && kb.eq_ignore_ascii_case(b"name") => name = Some(v),
+            8 if prop.is_none() && kb.eq_ignore_ascii_case(b"property") => prop = Some(v),
+            10 if http_equiv.is_none() && kb.eq_ignore_ascii_case(b"http-equiv") => http_equiv = Some(v),
+            _ => {}
+          }
+        }
+        name
+          .map(|n| HeadKey::MetaName(cow_lower(n.clone())))
+          .or_else(|| prop.map(|p| HeadKey::MetaProp(cow_lower(p.clone()))))
+          .or_else(|| http_equiv.map(|h| HeadKey::MetaHttpEquiv(cow_lower(h.clone()))))
+      }
+      b'l' if tb.eq_ignore_ascii_case(b"link") => {
+        let (mut rel, mut href, mut as_attr) = (None, None, None);
+        for (k, v) in attrs {
+          let kb = k.as_bytes();
+          match kb.len() {
+            3 if rel.is_none() && kb.eq_ignore_ascii_case(b"rel") => rel = Some(v),
+            4 if href.is_none() && kb.eq_ignore_ascii_case(b"href") => href = Some(v),
+            2 if as_attr.is_none() && kb.eq_ignore_ascii_case(b"as") => as_attr = Some(v),
+            _ => {}
+          }
+        }
+        let rel = rel?;
+        match lower_ascii(rel.as_ref(), &mut [0; 16])? {
+          b"canonical" => Some(HeadKey::Canonical),
+          b"stylesheet" => Some(HeadKey::Stylesheet(href?.clone())),
+          b"modulepreload" => Some(HeadKey::ModulePreload(href?.clone())),
+          b"preload" => Some(HeadKey::Preload(as_attr.map(|a| cow_lower(a.clone())), href?.clone())),
+          _ => None,
+        }
+      }
       _ => None,
     },
+    5 if (tb[0] | 0x20) == b't' && tb.eq_ignore_ascii_case(b"title") => Some(HeadKey::Title),
     _ => None,
   }
 }
 
 fn html_node_to_link_header(node: &Html) -> Option<String> {
   let Html::Element(tag, attrs, _) = node else { return None };
-  tag.eq_ignore_ascii_case("link").then(|| format_link_header(find_attr(attrs, "href")?, find_attr(attrs, "rel")?, find_attr(attrs, "as"), find_attr(attrs, "crossorigin"))).flatten()
+  if !tag.eq_ignore_ascii_case("link") {
+    return None;
+  }
+  let (mut href, mut rel, mut as_attr, mut crossorigin) = (None, None, None, None);
+  for (k, v) in attrs {
+    let kb = k.as_bytes();
+    match kb.len() {
+      2 if as_attr.is_none() && kb.eq_ignore_ascii_case(b"as") => as_attr = Some(v.as_ref()),
+      3 if rel.is_none() && kb.eq_ignore_ascii_case(b"rel") => rel = Some(v.as_ref()),
+      4 if href.is_none() && kb.eq_ignore_ascii_case(b"href") => href = Some(v.as_ref()),
+      11 if crossorigin.is_none() && kb.eq_ignore_ascii_case(b"crossorigin") => crossorigin = Some(v.as_ref()),
+      _ => {}
+    }
+  }
+  format_link_header(href?, rel?, as_attr, crossorigin)
 }
 
 #[derive(Default)]
 pub(crate) struct SmallStringSet(SmallMap<String, ()>);
 
 impl SmallStringSet {
+  #[inline]
+  pub(crate) fn contains(&self, s: &str) -> bool {
+    match &self.0 {
+      SmallMap::Small(entries) => entries.iter().any(|(ek, _)| ek.as_str() == s),
+      SmallMap::Large(m) => m.contains_key(s),
+    }
+  }
   #[inline]
   pub(crate) fn insert(&mut self, s: String) -> bool {
     self.0.insert_if_absent(s, ())
@@ -97,8 +138,9 @@ pub(crate) fn collect_link_headers_from_nodes(nodes: &[Html], seen: &mut SmallSt
             Html::Fragment(v) | Html::Head(v) if depth < MAX_HEAD_COLLECT_DEPTH => stack.extend(v.iter().rev().map(|c| (depth + 1, c))),
             _ => {
               if let Some(hdr) = html_node_to_link_header(node)
-                && seen.insert(hdr.clone())
+                && !seen.contains(&hdr)
               {
+                seen.insert(hdr.clone());
                 on_header(hdr);
               }
             }
@@ -107,8 +149,9 @@ pub(crate) fn collect_link_headers_from_nodes(nodes: &[Html], seen: &mut SmallSt
       }
       _ => {
         if let Some(hdr) = html_node_to_link_header(root)
-          && seen.insert(hdr.clone())
+          && !seen.contains(&hdr)
         {
+          seen.insert(hdr.clone());
           on_header(hdr);
         }
       }
@@ -309,6 +352,13 @@ impl HeadCollector {
   }
   pub(crate) fn drain_keys(self, em: &mut HeadKeySet, keys: &mut HeadKeySet) -> Vec<Html> {
     self.retain_new(keys, em)
+  }
+  pub(crate) fn record_keys(self, em: &mut HeadKeySet, keys: &mut HeadKeySet) {
+    self.keys.for_each(|k, _| {
+      if keys.insert(k.clone()) && k.emit_once() {
+        em.insert(k);
+      }
+    });
   }
   fn retain_by(mut self, mut keep: impl FnMut(HeadKey) -> bool) -> Vec<Html> {
     let mut drop_idx: Option<Vec<bool>> = None;
