@@ -2996,3 +2996,188 @@ fn doctor_auto_fix_failure_branches_and_mixed_report() {
     assert!(format_doctor_report(&target_rep).contains("[FAILED] toolchain:tp:"));
   }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn doctor_synthetic_plugin_ids_corrupt_sidecar_resign_and_dotenv_propagation() {
+  const VALID_COMPONENT_WASM_A: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+  const VALID_COMPONENT_WASM_B: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00, 0x00, 0x00];
+
+  let dir = TestProject::new("doctor-ids-resign-dotenv");
+  let keys_dir = dir.create_dir("keys");
+  let sk_path = keys_dir.join("dev.ml-dsa-65.sk");
+  let pk_path = keys_dir.join("dev.ml-dsa-65.pk");
+  run_keygen(&KeygenOptions { out_secret: sk_path.to_string_lossy().into_owned(), out_public: pk_path.to_string_lossy().into_owned(), role: Default::default(), out_trust_store: None, force: true })
+    .expect("keygen");
+  let host_path = BTreeMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap_or_default())]);
+
+  // 1. Unnamed plugins in `cordis.yml` resolve to synthetic `plugin-{idx}` IDs in commands and dry-run plan messages.
+  dir.create_dir("src_a");
+  dir.create_dir("src_b");
+  let unnamed_cfg = dir.write_file(
+    "unnamed.yml",
+    concat!("- name: ./dist/first.wasm\n", "  source: ./src_a\n", "  build: [sh, -c, \"true\"]\n", "- name: ./dist/second.wasm\n", "  source: ./src_b\n", "  build: [sh, -c, \"true\"]\n",),
+  );
+  let dry_unnamed = run_doctor(
+    &DoctorOptions {
+      path: unnamed_cfg.to_string_lossy().into_owned(),
+      target: None,
+      extra_plugins: vec![],
+      trust_keys: vec![],
+      allow_unsigned_wasm: true,
+      env: no_env_opts(),
+      config_overrides: vec![],
+      json: false,
+      fix: true,
+      dry_run: true,
+    },
+    Some(&host_path),
+    Some(dir.path()),
+  );
+  let c0 = dry_unnamed.checks.iter().find(|c| c.name == "plugin:./dist/first.wasm").expect("first plugin check");
+  let c1 = dry_unnamed.checks.iter().find(|c| c.name == "plugin:./dist/second.wasm").expect("second plugin check");
+  assert!(c0.fix_command.as_deref().unwrap_or_default().ends_with(" --plugin plugin-0"), "expected --plugin plugin-0, got {:?}", c0.fix_command);
+  assert!(c1.fix_command.as_deref().unwrap_or_default().ends_with(" --plugin plugin-1"), "expected --plugin plugin-1, got {:?}", c1.fix_command);
+  #[cfg(feature = "builder")]
+  {
+    assert_eq!(dry_unnamed.fixes.len(), 2);
+    assert!(dry_unnamed.fixes[0].message.contains("`plugin-0`"), "expected plugin-0 in plan_message, got: {}", dry_unnamed.fixes[0].message);
+    assert!(dry_unnamed.fixes[1].message.contains("`plugin-1`"), "expected plugin-1 in plan_message, got: {}", dry_unnamed.fixes[1].message);
+  }
+
+  // 2. Corrupt and stale .wasm.sig sidecars auto-repair when `sign_key` is configured, and remain manual when omitted.
+  dir.create_dir("sig_src");
+  let corrupt_wasm = dir.write_file("corrupt.wasm", VALID_COMPONENT_WASM_A);
+  dir.write_file("corrupt.wasm.sig", b"not-a-valid-postcard-envelope");
+  let stale_wasm = dir.write_file("stale.wasm", VALID_COMPONENT_WASM_A);
+  cordis_cli::run_sign_wasm(&cordis_cli::SignWasmOptions {
+    wasm_path: stale_wasm.to_string_lossy().into_owned(),
+    secret_key_path: sk_path.to_string_lossy().into_owned(),
+    out_path: None,
+    plugin_name: Some("stale-plug".into()),
+    manifest_path: None,
+  })
+  .expect("initial sign stale.wasm");
+  // Mutate wasm bytes so the existing signature is now stale (verification fails).
+  std::fs::write(&stale_wasm, VALID_COMPONENT_WASM_B).unwrap();
+
+  let manual_wasm = dir.write_file("manual_corrupt.wasm", VALID_COMPONENT_WASM_A);
+  dir.write_file("manual_corrupt.wasm.sig", b"corrupt-no-key");
+  let _ = (&corrupt_wasm, &manual_wasm);
+
+  let sig_cfg = dir.write_file(
+    "sig.yml",
+    concat!(
+      "- id: corrupt-plug\n", "  name: ./corrupt.wasm\n", "  source: ./sig_src\n", "  build: [sh, -c, \"true\"]\n", "  sign_key: ./keys/dev.ml-dsa-65.sk\n", "- id: stale-plug\n",
+      "  name: ./stale.wasm\n", "  source: ./sig_src\n", "  build: [sh, -c, \"true\"]\n", "  sign_key: ./keys/dev.ml-dsa-65.sk\n", "- id: manual-plug\n", "  name: ./manual_corrupt.wasm\n",
+    ),
+  );
+  let dry_sig = run_doctor(
+    &DoctorOptions {
+      path: sig_cfg.to_string_lossy().into_owned(),
+      target: None,
+      extra_plugins: vec![],
+      trust_keys: vec!["./keys/dev.ml-dsa-65.pk".into()],
+      allow_unsigned_wasm: false,
+      env: no_env_opts(),
+      config_overrides: vec![],
+      json: false,
+      fix: true,
+      dry_run: true,
+    },
+    Some(&host_path),
+    Some(dir.path()),
+  );
+  let ch_corrupt = dry_sig.checks.iter().find(|c| c.name == "plugin:./corrupt.wasm").unwrap();
+  let ch_stale = dry_sig.checks.iter().find(|c| c.name == "plugin:./stale.wasm").unwrap();
+  let ch_manual = dry_sig.checks.iter().find(|c| c.name == "plugin:./manual_corrupt.wasm").unwrap();
+  assert!(ch_corrupt.fixable, "corrupt sidecar with sign_key must be fixable");
+  assert!(ch_stale.fixable, "stale signature with sign_key must be fixable");
+  assert!(!ch_manual.fixable, "corrupt sidecar without sign_key must remain non-fixable");
+  assert!(ch_manual.fix_command.as_deref().unwrap_or_default().contains("cordis sign-wasm ./manual_corrupt.wasm"));
+
+  let fixed_sig = run_doctor(
+    &DoctorOptions {
+      path: sig_cfg.to_string_lossy().into_owned(),
+      target: None,
+      extra_plugins: vec![],
+      trust_keys: vec!["./keys/dev.ml-dsa-65.pk".into()],
+      allow_unsigned_wasm: false,
+      env: no_env_opts(),
+      config_overrides: vec![],
+      json: false,
+      fix: true,
+      dry_run: false,
+    },
+    Some(&host_path),
+    Some(dir.path()),
+  );
+  assert_eq!(fixed_sig.checks.iter().find(|c| c.name == "plugin:./corrupt.wasm").unwrap().status, CheckStatus::Pass);
+  assert_eq!(fixed_sig.checks.iter().find(|c| c.name == "plugin:./stale.wasm").unwrap().status, CheckStatus::Pass);
+  assert_eq!(fixed_sig.checks.iter().find(|c| c.name == "plugin:./manual_corrupt.wasm").unwrap().status, CheckStatus::Fail);
+  assert_eq!(fixed_sig.fixes.len(), 2);
+  assert!(fixed_sig.fixes.iter().all(|f| f.status == DoctorFixStatus::Applied));
+
+  // 3. `.env` values are propagated into custom build commands during `doctor --fix`, with fallback to raw `penv` on `.env` error.
+  #[cfg(all(unix, feature = "builder"))]
+  {
+    let env_dir = TestProject::new("doctor-dotenv-build");
+    env_dir.create_dir("plug_src");
+    env_dir.write_file(".env", "DOCTOR_BUILD_TOKEN=from-dotenv-42\n");
+    let marker = env_dir.path().join("seen_env.txt");
+    let out_wasm = env_dir.path().join("dist/env_plug.wasm");
+    let build_sh = env_dir.write_file(
+      "plug_src/build.sh",
+      format!(
+        "#!/bin/sh\nset -e\nmkdir -p '{}'\nprintf '%s' \"$DOCTOR_BUILD_TOKEN\" > '{}'\nprintf '\\000asm\\015\\000\\001\\000' > '{}'\n",
+        out_wasm.parent().unwrap().display(),
+        marker.display(),
+        out_wasm.display()
+      ),
+    );
+    let env_cfg = env_dir.write_file("cordis.yml", format!("- id: env-plug\n  name: ./dist/env_plug.wasm\n  source: ./plug_src\n  build: [sh, '{}']\n", build_sh.display()));
+
+    let rep = run_doctor(
+      &DoctorOptions {
+        path: env_cfg.to_string_lossy().into_owned(),
+        target: None,
+        extra_plugins: vec![],
+        trust_keys: vec![],
+        allow_unsigned_wasm: true,
+        env: EnvLoadOptions::default(),
+        config_overrides: vec![],
+        json: false,
+        fix: true,
+        dry_run: false,
+      },
+      Some(&host_path),
+      Some(env_dir.path()),
+    );
+    assert!(!rep.has_failures(), "expected doctor --fix with .env to pass: {:?} fixes={:?}", rep.checks, rep.fixes);
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "from-dotenv-42");
+
+    // Fallback to raw `penv` when `.env` loading fails (e.g. missing explicit `--env-file`).
+    std::fs::remove_file(&out_wasm).unwrap();
+    let mut fallback_penv = host_path.clone();
+    fallback_penv.insert("DOCTOR_BUILD_TOKEN".into(), "from-raw-penv".into());
+    let rep_fb = run_doctor(
+      &DoctorOptions {
+        path: env_cfg.to_string_lossy().into_owned(),
+        target: None,
+        extra_plugins: vec![],
+        trust_keys: vec![],
+        allow_unsigned_wasm: true,
+        env: EnvLoadOptions { env_files: vec!["nonexistent.env".into()], ..EnvLoadOptions::default() },
+        config_overrides: vec![],
+        json: false,
+        fix: true,
+        dry_run: false,
+      },
+      Some(&fallback_penv),
+      Some(env_dir.path()),
+    );
+    assert_eq!(rep_fb.fixes.len(), 1);
+    assert_eq!(rep_fb.fixes[0].status, DoctorFixStatus::Applied);
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "from-raw-penv");
+  }
+}

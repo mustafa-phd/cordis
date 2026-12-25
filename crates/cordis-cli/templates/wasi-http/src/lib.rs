@@ -84,6 +84,5 @@ mod guest {
         }
     }
 
-    #[allow(unsafe_code)]
     wasi::http::proxy::export!(Component with_types_in wasi);
 }

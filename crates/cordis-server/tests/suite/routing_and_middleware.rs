@@ -4876,3 +4876,35 @@ async fn dispose_and_close_immediately_drop_captured_state_on_idle_live_ntex_ser
   assert!(close_fb_weak.upgrade().is_none(), "Server::close must drop live fallback handlers");
   dispose(&ctx).await;
 }
+
+#[tokio::test]
+async fn wildcard_star_method_matches_all_http_methods() {
+  let (ctx, server) = start_default().await;
+
+  text_route(&server, &ctx, "*", "/star-exact", "star-exact");
+  server
+    .register_route(
+      &ctx,
+      "*",
+      "/star-dyn/:id",
+      async_handler(|req, res| async move {
+        let method = req.method().to_owned();
+        let id = req.param("id").unwrap_or_default().to_owned();
+        res.text(format!("{method}:{id}"));
+        Ok(())
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+
+  for method in ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"] {
+    let r = send(&server, TestRequest::new(method, "/star-exact")).await;
+    assert_eq!((r.status, r.text().as_str()), (200, "star-exact"), "exact * route failed for {method}");
+    let d = send(&server, TestRequest::new(method, "/star-dyn/42")).await;
+    assert_eq!((d.status, d.text().as_str()), (200, format!("{method}:42").as_str()), "dynamic * route failed for {method}");
+  }
+  let head = send(&server, TestRequest::head("/star-exact")).await;
+  assert_eq!((head.status, head.body.is_empty()), (200, true));
+
+  dispose(&ctx).await;
+}

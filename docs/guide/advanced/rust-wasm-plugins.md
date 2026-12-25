@@ -73,7 +73,7 @@ Key properties of `1.0.0`:
 In addition to `cordis:plugin@1.0.0` (`--world plugin`, the default), `cordis-package-wasm` supports standard WASI Preview 2 HTTP proxy components (`wasi:http/proxy@0.2.0`, WIT vendored in [`crates/cordis-package-wasm/wit/wasi-http/proxy.wit`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-package-wasm/wit/wasi-http/proxy.wit)) when the `wasi-http` feature is enabled (on by default):
 
 - **Automatic world detection**: `WasmPluginLoader::compile` inspects component exports and detects `WasmComponentWorld::WasiHttpProxy` (`wasi:http/incoming-handler@0.2.0`) vs `WasmComponentWorld::CordisPlugin` (`cordis:plugin/guest@1.0.0`).
-- **Declarative `cordis.yml` build & server setup**: Configure `world: wasi-http` on the plugin build entry alongside `@cordisjs/server` (or override via `--world wasi-http` on `cordis build` / `cordis dev`):
+- **Declarative `cordis.yml` build & server setup**: Configure `world: wasi-http` and declarative `routes:` on the plugin entry alongside `@cordisjs/server` (or override the world via `--world wasi-http` on `cordis build` / `cordis dev`). Each route entry can be a shorthand string (`"GET /health"`, `"* /api/*rest"`, or `"/hello"` defaulting to `GET`) or an object (`{ method, path, max_body_bytes }`), where `*` is normalized to `ALL`:
 
 ```yaml
 - id: server
@@ -88,6 +88,11 @@ In addition to `cordis:plugin@1.0.0` (`--world plugin`, the default), `cordis-pa
   toolchain: rust
   world: wasi-http
   profile: standard
+  routes:
+    - GET /health
+    - method: '*'
+      path: /api/*rest
+      max_body_bytes: 1048576
 ```
 
 - **Mounting WASI HTTP routes in a Rust host**: With `cordis-package-wasm` features `["host", "wasi-http", "bridge-server"]`, mount a loaded `WasmPluginHandle` onto `cordis-server` via `WasmHttpBridge::mount_wasi_http_route` (or dispatch directly via `handle_wasi_http_server_request` / `handle.handle_wasi_http_request(WasiHttpIncomingRequestData { ... })`). Outbound `wasi:http/outgoing-handler@0.2.0` calls are routed through `cordis-http` with SSRF and `allowed_outbound_hosts` enforcement.
@@ -98,6 +103,14 @@ use cordis_package_wasm::bridges::WasmHttpBridge;
 // Mount a compiled WasiHttpProxy component handle on a cordis-server route:
 let _route = bridge.mount_wasi_http_route(&ctx, "GET", "/wasi/hello", handle, 1024 * 1024)?;
 ```
+
+## WASI Cloud (`cordis:wasi-cloud@0.1.0`) Host Bindings
+
+When the `wasi-cloud` feature is enabled on `cordis-package-wasm` (on by default), the host linker also binds standard WASI Cloud interfaces declared in [`crates/cordis-package-wasm/wit/wasi-cloud/world.wit`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-package-wasm/wit/wasi-cloud/world.wit) directly onto Cordis host stores so both `cordis:plugin@1.0.0` and `wasi:http/proxy@0.2.0` components can import them natively:
+
+- **Runtime config (`VariablesStore`)**: `wasi:config/store@0.2.0-draft-2024-09-27` and `wasi:config/store@0.2.0-rc.1`
+- **Key-value storage (`KvStore`)**: `wasi:keyvalue/store`, `wasi:keyvalue/atomics`, and `wasi:keyvalue/batch` (both `@0.2.0-draft` and `@0.2.0-draft2`)
+- **Structured logging (`WasmLogSink`)**: `wasi:logging/logging@0.1.0-draft`
 
 ## Resource Profiles & WASI Sandbox Policy
 

@@ -1426,6 +1426,8 @@ fn wasi_http_scaffold_wit_export_help_and_completions_integration() {
   for rel in ["rust-toolchain.toml", "Cargo.toml", "cordis.yml", "src/lib.rs", "tests/http_tests.rs", "wit/proxy.wit", ".gitignore", "README.md"] {
     assert!(proj.join(rel).is_file(), "missing scaffolded file {rel}");
   }
+  let lib_rs = std::fs::read_to_string(proj.join("src/lib.rs")).unwrap();
+  assert!(!lib_rs.contains("#[allow(unsafe_code)]"), "wasi-http template src/lib.rs must not contain unused #[allow(unsafe_code)]");
   assert_eq!(std::fs::read_to_string(proj.join("wit/proxy.wit")).unwrap(), CANONICAL_WASI_HTTP_PROXY_WIT);
   let cargo_toml = std::fs::read_to_string(proj.join("Cargo.toml")).unwrap();
   assert!(cargo_toml.contains("name = \"edge-proxy\"") && cargo_toml.contains("cdylib"));
