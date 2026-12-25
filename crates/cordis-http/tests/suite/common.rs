@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -15,25 +14,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use url::Url;
 
-static TEMP_DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
-
-pub struct TempDirGuard(PathBuf);
-impl TempDirGuard {
-  pub fn new(prefix: &str) -> Self {
-    let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    Self(dir)
-  }
-  pub fn path(&self) -> &Path {
-    &self.0
-  }
-}
-impl Drop for TempDirGuard {
-  fn drop(&mut self) {
-    let _ = std::fs::remove_dir_all(&self.0);
-  }
-}
+pub use crate::common_temp_dir::TempDir;
 
 pub fn http_client(cfg: HttpConfig) -> (Context, Http) {
   let ctx = Context::new();

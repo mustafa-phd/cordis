@@ -700,11 +700,11 @@ fn retain_keys_get_joined_sanitized_and_shared_codec_round_trip() {
   {
     use cordis_http::{CompressionEncoding, codec};
     let payload = b"cordis-shared-codec-round-trip-".repeat(4096);
-    for enc in [CompressionEncoding::Gzip, CompressionEncoding::Deflate, CompressionEncoding::Br] {
+    for enc in [CompressionEncoding::Gzip, CompressionEncoding::Deflate, CompressionEncoding::Br, CompressionEncoding::Zstd] {
       let compressed = codec::compress_bytes(enc, &payload).unwrap();
       assert_eq!(codec::decompress_bytes(enc, &compressed, None, None).unwrap(), payload);
-      assert!(codec::decompress_bytes(enc, &compressed, Some(1024), None).is_err());
-      assert!(codec::decompress_bytes(enc, &compressed, None, Some(2)).is_err());
+      assert_eq!(codec::decompress_bytes(enc, &compressed, Some(1024), None).unwrap_err().code(), Some(HttpErrorCode::DecodeError));
+      assert_eq!(codec::decompress_bytes(enc, &compressed, None, Some(2)).unwrap_err().code(), Some(HttpErrorCode::DecodeError));
     }
   }
 }
@@ -928,7 +928,8 @@ fn http_token_and_header_validators_reject_injection_and_malformed_inputs() {
   for bad_patch in
     [HeaderPatch::new().set("Bad:Name", "ok"), HeaderPatch::new().set("X-Test", "val\r\nX-Injected: 1"), HeaderPatch::new().append("X-Test", "val\0null"), HeaderPatch::new().omit("Bad Name")]
   {
-    assert!(validate_http_config(&HttpConfig { headers: bad_patch, ..HttpConfig::default() }).is_err(), "validate_http_config must reject invalid header patch");
+    let err = validate_http_config(&HttpConfig { headers: bad_patch, ..HttpConfig::default() }).expect_err("validate_http_config must reject invalid header patch");
+    assert!(err.path.starts_with("headers"), "expected headers validation error, got: {err}");
   }
   // Verify HttpHeaders mutators, with(), HeaderPatch::apply_to(), and Deserialize reject CRLF/NUL/C0/DEL values
   // while preserving valid ASCII, empty, HTAB, and obs-text values.
@@ -1254,7 +1255,7 @@ http_test!(timeout_and_abort_signal, {
   let signal2 = controller2.signal();
   let mid_flight_url = server.url_for("/abort-mid-flight");
   let aborter = tokio::spawn(async move {
-    mid_flight_received.notified().await;
+    timed(mid_flight_received.notified(), "server did not receive /abort-mid-flight").await;
     controller2.abort_with_reason("mid-flight");
   });
   let err2 = http.get(&mid_flight_url).signal(signal2).send().await.unwrap_err();
@@ -2210,23 +2211,23 @@ http_test!(http_config_tls_validation_merge_postcard_and_register, {
     assert!(validate_http_config(&valid_cfg).is_ok());
     // validate_http_config rejects invalid PEM
     let bad_pem_cfg = HttpConfig { tls: Some(HttpTlsConfig::new().with_custom_ca_pem("not-a-pem")), ..Default::default() };
-    assert!(validate_http_config(&bad_pem_cfg).is_err());
+    assert_eq!(validate_http_config(&bad_pem_cfg).unwrap_err().path, "tls");
     // validate_http_config rejects empty DER
     let bad_der_cfg = HttpConfig { tls: Some(HttpTlsConfig::new().with_custom_ca_der(vec![])), ..Default::default() };
-    assert!(validate_http_config(&bad_der_cfg).is_err());
+    assert_eq!(validate_http_config(&bad_der_cfg).unwrap_err().path, "tls");
     // Http::register succeeds with valid HttpTlsConfig
     let ctx = Context::new();
     let http = Http::register(&ctx, valid_cfg);
     assert!(http.is_ok());
     // Http::register fails with invalid custom CA PEM
     let ctx2 = Context::new();
-    assert!(Http::register(&ctx2, bad_pem_cfg).is_err());
+    assert!(matches!(Http::register(&ctx2, bad_pem_cfg), Err(cordis_core::CoreError::Custom(ref msg)) if msg.contains("tls")));
   }
   #[cfg(not(feature = "tls"))]
   {
-    assert!(validate_http_config(&valid_cfg).is_err());
+    assert_eq!(validate_http_config(&valid_cfg).unwrap_err().path, "tls");
     let ctx = Context::new();
-    assert!(Http::register(&ctx, valid_cfg).is_err());
+    assert!(matches!(Http::register(&ctx, valid_cfg), Err(cordis_core::CoreError::Custom(ref msg)) if msg.contains("tls")));
   }
 });
 
@@ -2540,7 +2541,7 @@ fn compress_stream_keeps_small_chunks_inline_after_threshold() {
         let _ = entered_tx.send(());
         let _ = release_rx.recv();
       });
-      entered_rx.await.unwrap();
+      timed(entered_rx, "blocking pool occupier did not start").await.unwrap();
       // 3. Feed a small chunk (< threshold) while the blocking pool is occupied.
       // Because compress_stream checks batch_len >= offload_threshold (not total_in),
       // it must compress inline and reach input Poll::Pending without blocking.
@@ -2664,7 +2665,7 @@ async fn fluent_http_config_and_retry_config_builders_parity_and_live_request() 
   };
   assert_eq!(retry_fluent, retry_literal);
   validate_http_config(&HttpConfig::new().retry(retry_fluent.clone())).unwrap();
-  assert!(validate_http_config(&HttpConfig::new().retry(RetryConfig::new().backoff_factor(0.5))).is_err());
+  assert_eq!(validate_http_config(&HttpConfig::new().retry(RetryConfig::new().backoff_factor(0.5))).unwrap_err().path, "retry.backoff_factor");
   let proxy = ProxyConfig::http("http://127.0.0.1:8080");
   let cfg_fluent = HttpConfig::new()
     .base_url("http://example.test/api")
@@ -2712,7 +2713,7 @@ async fn fluent_http_config_and_retry_config_builders_parity_and_live_request() 
   );
   assert_eq!(HttpConfig::new().with_proxy(proxy.clone()), HttpConfig::new().proxy(proxy));
   validate_http_config(&cfg_fluent).unwrap();
-  assert!(validate_http_config(&HttpConfig::new().base_url("not-a-url")).is_err());
+  assert_eq!(validate_http_config(&HttpConfig::new().base_url("not-a-url")).unwrap_err().path, "base_url");
   // Live request exercising base_url, user_agent, bearer_auth, header, append_header, and omit_header.
   let srv = RouteServer::new()
     .fallback(|r| {
@@ -2807,8 +2808,8 @@ fn round2_perf_fast_paths_preserve_edge_cases() {
   assert_eq!(sanitize_parsed_url(&Url::parse("https://u:p@example.com:8443/x").unwrap()), "https://example.com:8443/x");
   // 2. Single-pass percent decoding (strict + lenient)
   assert_eq!(decode_percent_strict("hello%20world%2F%E2%9C%93").unwrap(), "hello world/\u{2713}");
-  assert!(decode_percent_strict("bad%2G").is_err());
-  assert!(decode_percent_strict("trunc%2").is_err());
+  assert_eq!(decode_percent_strict("bad%2G"), Err("malformed percent-encoding"));
+  assert_eq!(decode_percent_strict("trunc%2"), Err("malformed percent-encoding"));
   assert_eq!(decode_percent_lenient("a%20b%ZZc%2").as_ref(), "a b%ZZc%2");
   // 3. HostPatternSet merged adjacent CIDRs + >8 CIDR binary search + >8 IP/domain promotion
   let cidrs: Vec<IpRange> = (10u8..22u8).map(|o| IpRange::parse(&format!("{o}.0.0.0/8")).unwrap()).collect();

@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
+#[path = "../../../../tests/common_temp_dir.rs"]
+mod common_temp_dir;
+
 #[cfg(not(target_arch = "wasm32"))]
 mod common;
 

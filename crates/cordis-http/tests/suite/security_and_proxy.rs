@@ -24,11 +24,10 @@ use url::Url;
 use crate::common::tls_pki::{TEST_CA_CERT_PEM, build_default_tls_server_config, spawn_tls_raw_server};
 use crate::common::*;
 
-fn write_canary_file(name: &str) -> (TempDirGuard, std::path::PathBuf, String) {
-  let dir = TempDirGuard::new("cordis-http-ssrf");
-  let path = dir.path().join(name);
+fn write_canary_file(name: &str) -> (TempDir, std::path::PathBuf, String) {
+  let dir = TempDir::new("http-ssrf");
   let secret = "cordis-ssrf-canary-do-not-leak-9f8e7d6c";
-  std::fs::write(&path, secret).unwrap();
+  let path = dir.write_file(name, secret);
   (dir, path, secret.to_owned())
 }
 // Pinned direct connection pooling
@@ -422,7 +421,7 @@ http_test!(concurrent_conflicting_explicit_pinned_addrs_same_host_port_isolated,
         return;
       };
       a_in.notify_one();
-      let _ = tokio::time::timeout(Duration::from_secs(2), b_in.notified()).await;
+      timed(b_in.notified(), "request B must reach server B before server A responds").await;
       let _ = write_http_ok(&mut sock, b"server-a", false).await;
     }
   })
@@ -446,7 +445,7 @@ http_test!(concurrent_conflicting_explicit_pinned_addrs_same_host_port_isolated,
   let u_a = url.clone();
   let addr_a = srv_a.addr();
   let fut_a = tokio::spawn(async move { t_a.fetch(u_a, direct_fetch_init(Some(vec![addr_a]), false, false, None)).await.unwrap().text().await.unwrap() });
-  tokio::time::timeout(Duration::from_secs(2), a_entered.notified()).await.expect("request A must reach server A");
+  timed(a_entered.notified(), "request A must reach server A").await;
   let body_b = transport.fetch(url, direct_fetch_init(Some(vec![srv_b.addr()]), false, false, None)).await.unwrap().text().await.unwrap();
   let body_a = fut_a.await.unwrap();
   assert_eq!(body_a, "server-a", "request A must dial server A");
@@ -1061,7 +1060,7 @@ http_test!(worker_pin_table_expires_stale_binding_after_ttl_and_respects_active_
       let mut leftover = Vec::new();
       if read_http_request(&mut sock, &mut leftover).await.is_some() {
         entered.notify_one();
-        let _ = tokio::time::timeout(Duration::from_secs(2), release.notified()).await;
+        timed(release.notified(), "in-flight request release must be signaled").await;
         let _ = write_http_ok(&mut sock, b"slow-old", false).await;
       }
     }
@@ -1072,7 +1071,7 @@ http_test!(worker_pin_table_expires_stale_binding_after_ttl_and_respects_active_
   let active_url = Url::parse(&format!("http://active-rot.cordis.invalid:{}/probe", srv_slow.port())).unwrap();
   let (t_bg, u_bg, slow_addr) = (Arc::clone(&transport_active), active_url.clone(), srv_slow.addr());
   let in_flight = tokio::spawn(async move { fetch_text(&t_bg, u_bg, direct_fetch_init(Some(vec![slow_addr]), false, false, Some(true))).await });
-  tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.expect("in-flight request must reach old server");
+  timed(entered.notified(), "in-flight request must reach old server").await;
   for _ in 0..2 {
     assert_eq!(fetch_text(&transport_active, active_url.clone(), direct_fetch_init(Some(vec![srv_c.addr()]), false, false, Some(true))).await, "server-c");
   }
@@ -1311,7 +1310,7 @@ http_test!(concurrent_https_proxy_connect_errors_are_isolated_per_request, {
         gate.notify_one();
         futures_util::future::pending::<()>().await;
       } else {
-        gate.notified().await;
+        timed(gate.notified(), "stalling CONNECT request must arrive before 407 reply").await;
         let _ = client_sock.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n").await;
         let _ = client_sock.flush().await;
       }
@@ -1406,7 +1405,7 @@ http_test!(proxy_chunked_streaming_rejects_oversized_chunk_immediately_without_b
       let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n200000\r\n").await;
       let _ = sock.write_all(&vec![b'a'; 64 * 1024]).await;
       let _ = sock.flush().await;
-      release.notified().await;
+      timed(release.notified(), "proxy chunked test must release server").await;
     }
   })
   .await;
@@ -2913,7 +2912,7 @@ http_test!(ssrf_dns_cache_uses_seeded_hashing_and_deduplicates_in_flight_lookups
   let f2 = cache.resolve_and_validate("dedup.seeded.example", 443, false);
   let f3 = cache_clone.resolve_and_validate("dedup.seeded.example", 443, false);
   let releaser = async move {
-    let _ = started_rx.await;
+    timed(started_rx, "DNS resolver must start before release").await.unwrap();
     let _ = release_tx.send(());
   };
   let (r1, r2, r3, ()) = tokio::join!(f1, f2, f3, releaser);
