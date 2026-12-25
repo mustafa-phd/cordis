@@ -213,16 +213,18 @@ fn find_css_comment_end(bytes: &[u8]) -> Option<usize> {
 }
 
 #[inline]
-fn find_css_special(bytes: &[u8]) -> Option<usize> {
+fn find_css_special_or_nul(bytes: &[u8]) -> Result<Option<usize>, ()> {
   let mut pos = 0;
-  while let Some(off) = memchr2(b'/', b'\\', &bytes[pos..]) {
+  while let Some(off) = memchr3(0, b'/', b'\\', &bytes[pos..]) {
     let idx = pos + off;
-    if bytes[idx] == b'\\' || bytes.get(idx + 1) == Some(&b'*') {
-      return Some(idx);
+    match bytes[idx] {
+      0 => return Err(()),
+      b'\\' => return Ok(Some(idx)),
+      _ if bytes.get(idx + 1) == Some(&b'*') => return Ok(Some(idx)),
+      _ => pos = idx + 1,
     }
-    pos = idx + 1;
   }
-  None
+  Ok(None)
 }
 
 #[inline]
@@ -237,43 +239,54 @@ fn is_safe_css_tokens_clean(span: &[u8]) -> bool {
     let at = pos + off;
     match span[at] {
       b':' => {
-        let mut end = at;
-        while end > 0 && span[end - 1].is_ascii_whitespace() {
-          end -= 1;
-        }
-        if end > 0 {
-          let blocked = match span[end - 1] | 0x20 {
-            b'a' => ends_with_ident_word(span, end, b"data"),
-            b'r' => ends_with_ident_word(span, end, b"behavior"),
-            b't' => ends_with_ident_word(span, end, b"vbscript") || ends_with_ident_word(span, end, b"javascript"),
-            _ => false,
-          };
-          if blocked {
-            return false;
+        if at >= 4 {
+          let mut end = at;
+          if span[end - 1] <= b' ' {
+            while end > 0 && span[end - 1].is_ascii_whitespace() {
+              end -= 1;
+            }
+          }
+          if end >= 4 {
+            let blocked = match span[end - 1] | 0x20 {
+              b'a' => (span[end - 2] | 0x20) == b't' && ends_with_ident_word(span, end, b"data"),
+              b'r' => end >= 8 && (span[end - 3] | 0x20) == b'i' && ends_with_ident_word(span, end, b"behavior"),
+              b't' => end >= 8 && (span[end - 2] | 0x20) == b'p' && (ends_with_ident_word(span, end, b"vbscript") || ends_with_ident_word(span, end, b"javascript")),
+              _ => false,
+            };
+            if blocked {
+              return false;
+            }
           }
         }
       }
       b'(' => {
-        let mut end = at;
-        while end > 0 && span[end - 1].is_ascii_whitespace() {
-          end -= 1;
-        }
-        if end > 0 {
-          let blocked = match span[end - 1] | 0x20 {
-            b'l' => ends_with_ident_word(span, end, b"url"),
-            b'n' => ends_with_ident_word(span, end, b"expression"),
-            b't' => ends_with_ident_word(span, end, b"image-set") || ends_with_ident_word(span, end, b"-webkit-image-set"),
-            _ => false,
-          };
-          if blocked {
-            return false;
+        if at >= 3 {
+          let mut end = at;
+          if span[end - 1] <= b' ' {
+            while end > 0 && span[end - 1].is_ascii_whitespace() {
+              end -= 1;
+            }
+          }
+          if end >= 3 {
+            let blocked = match span[end - 1] | 0x20 {
+              b'l' => (span[end - 2] | 0x20) == b'r' && ends_with_ident_word(span, end, b"url"),
+              b'n' => end >= 10 && (span[end - 4] | 0x20) == b's' && ends_with_ident_word(span, end, b"expression"),
+              b't' => end >= 9 && (span[end - 2] | 0x20) == b'e' && (ends_with_ident_word(span, end, b"image-set") || ends_with_ident_word(span, end, b"-webkit-image-set")),
+              _ => false,
+            };
+            if blocked {
+              return false;
+            }
           }
         }
       }
       _ => {
         let rest = &span[at + 1..];
-        if (rest.len() >= 6 && rest[..6].eq_ignore_ascii_case(b"import")) || (rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"charset")) {
-          return false;
+        if rest.len() >= 6 {
+          let b0 = rest[0] | 0x20;
+          if (b0 == b'i' && rest[..6].eq_ignore_ascii_case(b"import")) || (b0 == b'c' && rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"charset")) {
+            return false;
+          }
         }
       }
     }
@@ -282,7 +295,7 @@ fn is_safe_css_tokens_clean(span: &[u8]) -> bool {
   pos = 0;
   while let Some(off) = memchr2(b'z', b'Z', &span[pos..]) {
     let at = pos + off;
-    if at >= 3 && at + 9 <= span.len() && span[at - 3..at + 9].eq_ignore_ascii_case(b"-moz-binding") && (at == 3 || !is_css_ident(span[at - 4])) {
+    if at >= 3 && at + 9 <= span.len() && span[at - 3] == b'-' && span[at - 3..at + 9].eq_ignore_ascii_case(b"-moz-binding") && (at == 3 || !is_css_ident(span[at - 4])) {
       return false;
     }
     pos = at + 1;
@@ -299,7 +312,9 @@ fn scan_css_quotes_clean(span: &[u8], allow_trailing_open: bool) -> Option<usize
       return allow_trailing_open.then_some(open);
     };
     let close = open + 1 + close_rel;
-    if memchr3(b'\n', b'\r', b'\x0C', &span[open + 1..close]).is_some() {
+    let inner = &span[open + 1..close];
+    let has_nl = if inner.len() < 32 { inner.iter().any(|&c| c <= 0x0D && matches!(c, b'\n' | b'\r' | b'\x0C')) } else { memchr3(b'\n', b'\r', b'\x0C', inner).is_some() };
+    if has_nl {
       return None;
     }
     pos = close + 1;
@@ -314,15 +329,13 @@ fn is_safe_head_style_clean(span: &[u8]) -> bool {
 
 pub(crate) fn is_safe_head_style(css: &str) -> bool {
   let b = css.as_bytes();
-  if memchr(0, b).is_some() {
-    return false;
-  }
   let (mut spaced, mut stripped, mut has_comment, mut quote, mut i) = (CssTokenMatcher::new(), CssTokenMatcher::new(), false, 0u8, 0usize);
   while i < b.len() {
     if quote == 0 && !has_comment && spaced.is_idle() {
-      match find_css_special(&b[i..]) {
-        None => return is_safe_head_style_clean(&b[i..]),
-        Some(rel) if rel >= 64 => {
+      match find_css_special_or_nul(&b[i..]) {
+        Err(()) => return false,
+        Ok(None) => return is_safe_head_style_clean(&b[i..]),
+        Ok(Some(rel)) if rel >= 16 => {
           let Some(mut safe_end) = scan_css_quotes_clean(&b[i..i + rel], true) else {
             return false;
           };
@@ -344,10 +357,13 @@ pub(crate) fn is_safe_head_style(css: &str) -> bool {
             i += safe_end;
           }
         }
-        Some(_) => {}
+        Ok(Some(_)) => {}
       }
     }
     let c = b[i];
+    if c == 0 {
+      return false;
+    }
     if quote == 0 && c == b'/' && b.get(i + 1) == Some(&b'*') {
       if !has_comment {
         (stripped, has_comment) = (spaced, true);
@@ -359,6 +375,9 @@ pub(crate) fn is_safe_head_style(css: &str) -> bool {
         has_comment = false;
       }
       let Some(end) = find_css_comment_end(&b[i + 2..]) else { return false };
+      if memchr(0, &b[i + 2..i + 2 + end]).is_some() {
+        return false;
+      }
       i += end + 4;
       continue;
     }
@@ -438,8 +457,32 @@ pub fn is_blocked_fragment_id(val: &str) -> bool {
     "prototype", "proxy", "queryselector", "queryselectorall", "readystate", "referrer", "reflect", "requestidlecallback", "screen", "scripts", "self", "sessionstorage", "set", "settimeout",
     "string", "stylesheets", "symbol", "title", "top", "tostring", "url", "valueof", "window",
   ];
+  const MAX_LEN: usize = {
+    let mut m = 0usize;
+    let mut i = 0usize;
+    while i < BLOCKED_DOM_GLOBALS.len() {
+      let l = BLOCKED_DOM_GLOBALS[i].len();
+      if l > m {
+        m = l;
+      }
+      i += 1;
+    }
+    m
+  };
   let t = val.trim();
-  t.is_empty() || has_ascii_prefix(t, b"cordis-") || has_ascii_prefix(t, b"$cordis") || t.eq_ignore_ascii_case("cordis") || lookup_sorted(t, BLOCKED_DOM_GLOBALS).is_some()
+  let b = t.as_bytes();
+  if b.is_empty() {
+    return true;
+  }
+  match b[0] {
+    b'c' | b'C' if has_ascii_prefix(t, b"cordis-") || t.eq_ignore_ascii_case("cordis") => return true,
+    b'$' if has_ascii_prefix(t, b"$cordis") => return true,
+    _ => {}
+  }
+  if b.len() < 3 || b.len() > MAX_LEN || b.iter().any(|&c| !c.is_ascii_alphabetic() && c != b'_') {
+    return false;
+  }
+  lookup_sorted(t, BLOCKED_DOM_GLOBALS).is_some()
 }
 
 pub fn is_reserved_cordis_attr(n: &str) -> bool {
@@ -490,43 +533,37 @@ pub(crate) fn classify_attr(n: &str) -> AttrKind {
     return AttrKind::Blocked;
   }
   let b = n.as_bytes();
-  if b.len() > 2 && b[..2].eq_ignore_ascii_case(b"on") {
+  let b0 = b[0] | 0x20;
+  if b.len() > 2 && b0 == b'o' && (b[1] | 0x20) == b'n' {
     return AttrKind::Blocked;
   }
-  if b.len() >= 11 && b[..11].eq_ignore_ascii_case(b"data-cordis") {
+  if b.len() >= 11 && b0 == b'd' && b[..11].eq_ignore_ascii_case(b"data-cordis") {
     return AttrKind::Blocked;
   }
   match b.len() {
-    2 if b.eq_ignore_ascii_case(b"id") => AttrKind::DomId,
-    3 if b.eq_ignore_ascii_case(b"src") => AttrKind::Url,
-    4 => {
-      if b.eq_ignore_ascii_case(b"name") {
-        AttrKind::DomId
-      } else if b.eq_ignore_ascii_case(b"href") || b.eq_ignore_ascii_case(b"cite") || b.eq_ignore_ascii_case(b"data") {
-        AttrKind::Url
-      } else {
-        AttrKind::Normal
-      }
-    }
-    6 => {
-      if b.eq_ignore_ascii_case(b"srcdoc") {
-        AttrKind::Blocked
-      } else if b.eq_ignore_ascii_case(b"srcset") {
-        AttrKind::Srcset
-      } else if b.eq_ignore_ascii_case(b"action") || b.eq_ignore_ascii_case(b"poster") {
-        AttrKind::Url
-      } else {
-        AttrKind::Normal
-      }
-    }
-    10 => {
-      if b.eq_ignore_ascii_case(b"formaction") || b.eq_ignore_ascii_case(b"xlink:href") || b.eq_ignore_ascii_case(b"background") {
-        AttrKind::Url
-      } else {
-        AttrKind::Normal
-      }
-    }
-    11 if b.eq_ignore_ascii_case(b"imagesrcset") => AttrKind::Srcset,
+    2 if b0 == b'i' && (b[1] | 0x20) == b'd' => AttrKind::DomId,
+    3 if b0 == b's' && b.eq_ignore_ascii_case(b"src") => AttrKind::Url,
+    4 => match b0 {
+      b'n' if b.eq_ignore_ascii_case(b"name") => AttrKind::DomId,
+      b'h' if b.eq_ignore_ascii_case(b"href") => AttrKind::Url,
+      b'c' if b.eq_ignore_ascii_case(b"cite") => AttrKind::Url,
+      b'd' if b.eq_ignore_ascii_case(b"data") => AttrKind::Url,
+      _ => AttrKind::Normal,
+    },
+    6 => match b0 {
+      b's' if b.eq_ignore_ascii_case(b"srcdoc") => AttrKind::Blocked,
+      b's' if b.eq_ignore_ascii_case(b"srcset") => AttrKind::Srcset,
+      b'a' if b.eq_ignore_ascii_case(b"action") => AttrKind::Url,
+      b'p' if b.eq_ignore_ascii_case(b"poster") => AttrKind::Url,
+      _ => AttrKind::Normal,
+    },
+    10 => match b0 {
+      b'f' if b.eq_ignore_ascii_case(b"formaction") => AttrKind::Url,
+      b'x' if b.eq_ignore_ascii_case(b"xlink:href") => AttrKind::Url,
+      b'b' if b.eq_ignore_ascii_case(b"background") => AttrKind::Url,
+      _ => AttrKind::Normal,
+    },
+    11 if b0 == b'i' && b.eq_ignore_ascii_case(b"imagesrcset") => AttrKind::Srcset,
     _ => AttrKind::Normal,
   }
 }
@@ -574,50 +611,49 @@ pub(crate) fn classify_tag(tag: &str) -> TagFlags {
     return TagFlags(0);
   }
   let b = tag.as_bytes();
+  let b0 = b[0] | 0x20;
   let mut f = TagFlags::VALID;
   match b.len() {
-    2 if b.eq_ignore_ascii_case(b"br") || b.eq_ignore_ascii_case(b"hr") => f |= TagFlags::VOID,
-    3 => {
-      if b.eq_ignore_ascii_case(b"img") || b.eq_ignore_ascii_case(b"col") || b.eq_ignore_ascii_case(b"wbr") {
-        f |= TagFlags::VOID;
-      } else if b.eq_ignore_ascii_case(b"svg") {
-        f |= TagFlags::SPECIAL_TMPL;
-      } else if b.eq_ignore_ascii_case(b"xmp") {
-        f |= TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL;
-      }
-    }
-    4 => {
-      if b.eq_ignore_ascii_case(b"head") {
-        f |= TagFlags::HEAD;
-      } else if b.eq_ignore_ascii_case(b"meta") || b.eq_ignore_ascii_case(b"link") || b.eq_ignore_ascii_case(b"area") || b.eq_ignore_ascii_case(b"base") {
-        f |= TagFlags::VOID;
-      } else if b.eq_ignore_ascii_case(b"math") {
-        f |= TagFlags::SPECIAL_TMPL;
-      }
-    }
-    5 => {
-      if b.eq_ignore_ascii_case(b"input") || b.eq_ignore_ascii_case(b"embed") || b.eq_ignore_ascii_case(b"track") {
-        f |= TagFlags::VOID;
-      } else if b.eq_ignore_ascii_case(b"style") || b.eq_ignore_ascii_case(b"title") {
-        f |= TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL;
-      }
-    }
-    6 => {
-      if b.eq_ignore_ascii_case(b"source") {
-        f |= TagFlags::VOID;
-      } else if b.eq_ignore_ascii_case(b"script") || b.eq_ignore_ascii_case(b"iframe") {
-        f |= TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL;
-      }
-    }
-    7 if b.eq_ignore_ascii_case(b"noembed") => f |= TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL,
-    8 => {
-      if b.eq_ignore_ascii_case(b"textarea") || b.eq_ignore_ascii_case(b"noframes") || b.eq_ignore_ascii_case(b"noscript") {
-        f |= TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL;
-      } else if b.eq_ignore_ascii_case(b"template") {
-        f |= TagFlags::SPECIAL_TMPL;
-      }
-    }
-    9 if b.eq_ignore_ascii_case(b"plaintext") => f |= TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL | TagFlags::PLAINTEXT,
+    2 if (b0 == b'b' || b0 == b'h') && (b[1] | 0x20) == b'r' => f |= TagFlags::VOID,
+    3 => match b0 {
+      b'i' if b.eq_ignore_ascii_case(b"img") => f |= TagFlags::VOID,
+      b'c' if b.eq_ignore_ascii_case(b"col") => f |= TagFlags::VOID,
+      b'w' if b.eq_ignore_ascii_case(b"wbr") => f |= TagFlags::VOID,
+      b's' if b.eq_ignore_ascii_case(b"svg") => f |= TagFlags::SPECIAL_TMPL,
+      b'x' if b.eq_ignore_ascii_case(b"xmp") => f |= TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL,
+      _ => {}
+    },
+    4 => match b0 {
+      b'h' if b.eq_ignore_ascii_case(b"head") => f |= TagFlags::HEAD,
+      b'm' if b.eq_ignore_ascii_case(b"meta") => f |= TagFlags::VOID,
+      b'm' if b.eq_ignore_ascii_case(b"math") => f |= TagFlags::SPECIAL_TMPL,
+      b'l' if b.eq_ignore_ascii_case(b"link") => f |= TagFlags::VOID,
+      b'a' if b.eq_ignore_ascii_case(b"area") => f |= TagFlags::VOID,
+      b'b' if b.eq_ignore_ascii_case(b"base") => f |= TagFlags::VOID,
+      _ => {}
+    },
+    5 => match b0 {
+      b'i' if b.eq_ignore_ascii_case(b"input") => f |= TagFlags::VOID,
+      b'e' if b.eq_ignore_ascii_case(b"embed") => f |= TagFlags::VOID,
+      b't' if b.eq_ignore_ascii_case(b"track") => f |= TagFlags::VOID,
+      b't' if b.eq_ignore_ascii_case(b"title") => f |= TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL,
+      b's' if b.eq_ignore_ascii_case(b"style") => f |= TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL,
+      _ => {}
+    },
+    6 => match b0 {
+      b's' if b.eq_ignore_ascii_case(b"source") => f |= TagFlags::VOID,
+      b's' if b.eq_ignore_ascii_case(b"script") => f |= TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL,
+      b'i' if b.eq_ignore_ascii_case(b"iframe") => f |= TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL,
+      _ => {}
+    },
+    7 if b0 == b'n' && b.eq_ignore_ascii_case(b"noembed") => f |= TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL,
+    8 => match b0 {
+      b't' if b.eq_ignore_ascii_case(b"textarea") => f |= TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL,
+      b't' if b.eq_ignore_ascii_case(b"template") => f |= TagFlags::SPECIAL_TMPL,
+      b'n' if b.eq_ignore_ascii_case(b"noframes") || b.eq_ignore_ascii_case(b"noscript") => f |= TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL,
+      _ => {}
+    },
+    9 if b0 == b'p' && b.eq_ignore_ascii_case(b"plaintext") => f |= TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL | TagFlags::PLAINTEXT,
     _ => {}
   }
   TagFlags(f)
@@ -644,9 +680,29 @@ preds!(
   pub fn is_srcset_attr(n) = n.eq_ignore_ascii_case("srcset") || n.eq_ignore_ascii_case("imagesrcset");
 );
 
+#[inline]
 pub(crate) fn sanitize_url_slice(url: &str) -> &str {
-  let t = url.trim_start_matches(|c: char| (c as u32) <= 0x20);
-  if is_protocol_relative(t) || t.find([':', '/', '?', '#']).is_some_and(|i| t.as_bytes()[i] == b':' && !is_safe_url_scheme(&t[..i])) { "about:blank" } else { t }
+  let b = url.as_bytes();
+  let mut start = 0usize;
+  while start < b.len() && b[start] <= 0x20 {
+    start += 1;
+  }
+  let t = &url[start..];
+  let tb = t.as_bytes();
+  if tb.starts_with(b"https://") || tb.starts_with(b"http://") {
+    return t;
+  }
+  if is_protocol_relative(t) {
+    return "about:blank";
+  }
+  for (i, &c) in tb.iter().enumerate() {
+    match c {
+      b':' => return if is_safe_url_scheme(&t[..i]) { t } else { "about:blank" },
+      b'/' | b'?' | b'#' => return t,
+      _ => {}
+    }
+  }
+  t
 }
 
 pub fn visit_sanitized_url_attr<E>(url: &str, mut emit: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {

@@ -38,8 +38,10 @@ pub enum Html {
   Empty,
 }
 
-impl Drop for Html {
-  fn drop(&mut self) {
+impl Html {
+  #[cold]
+  #[inline(never)]
+  fn drop_iterative(&mut self) {
     fn push_non_empty(slot: &mut Html, stack: &mut Vec<Html>) {
       let child = std::mem::replace(slot, Html::Empty);
       if !matches!(child, Html::Empty) {
@@ -64,6 +66,17 @@ impl Drop for Html {
     take_children(self, &mut stack);
     while let Some(mut node) = stack.pop() {
       take_children(&mut node, &mut stack);
+    }
+  }
+}
+
+impl Drop for Html {
+  #[inline]
+  fn drop(&mut self) {
+    match self {
+      Html::Empty | Html::Text(_) | Html::Raw(_) => {}
+      Html::Element(_, _, v) | Html::Fragment(v) | Html::Head(v) if v.is_empty() => {}
+      _ => self.drop_iterative(),
     }
   }
 }

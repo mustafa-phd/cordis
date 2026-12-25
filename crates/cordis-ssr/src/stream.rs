@@ -1,7 +1,7 @@
 use crate::{
   error::SsrError,
   escape::{escape_text, write_attr, write_escaped_attr, write_escaped_text},
-  head::{HeadCollector, HeadKeySet, collect_link_headers_from_nodes},
+  head::{HeadCollector, HeadKeySet, SmallStringSet, collect_link_headers_from_nodes},
   html::{Attrs, ClientDirective, Html, raw},
   response::{DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_SUSPENSE_BOUNDARIES, ErrorFallback, ErrorMode, NoncePolicy, RenderOptions, ResponseMeta, StreamingMode, TimeoutFuture, require_script_nonce},
   sanitize::{AttrKind, classify_attr, classify_tag, has_ascii_prefix, is_blocked_fragment_id, is_rawtext_or_rcdata_tag, lower_ascii, sanitize_url_slice, visit_sanitized_srcset_attr},
@@ -16,7 +16,7 @@ use futures_util::{
 };
 use std::{
   borrow::Cow,
-  collections::{HashSet, VecDeque},
+  collections::VecDeque,
   fmt::{self, Write as _},
   future::Future,
   pin::Pin,
@@ -34,7 +34,7 @@ const ISLAND_RUNTIME_BODY: &str = "if(!customElements.get('cordis-island')){(fun
 type Deadline = Option<tokio::time::Instant>;
 #[cfg(target_arch = "wasm32")]
 type Deadline = ();
-type To = (Option<Duration>, Deadline);
+type To = (Option<Duration>, Deadline, bool);
 type SuspFut = BoxFuture<'static, Result<Html, SsrError>>;
 type PendItem = (u64, Option<Html>, SuspFut);
 type Pend = (Vec<PendItem>, u64);
@@ -124,11 +124,11 @@ fn remaining(_: To) -> Option<Duration> {
 }
 #[cfg(not(target_arch = "wasm32"))]
 fn make_to(opts: &RenderOptions) -> To {
-  if tokio::runtime::Handle::try_current().is_err() { (None, None) } else { (opts.boundary_timeout, opts.render_timeout.map(|d| tokio::time::Instant::now() + d)) }
+  if tokio::runtime::Handle::try_current().is_err() { (None, None, false) } else { (opts.boundary_timeout, opts.render_timeout.map(|d| tokio::time::Instant::now() + d), true) }
 }
 #[cfg(target_arch = "wasm32")]
 fn make_to(opts: &RenderOptions) -> To {
-  (opts.boundary_timeout, ())
+  (opts.boundary_timeout, (), false)
 }
 
 #[derive(Default)]
@@ -189,12 +189,13 @@ struct WalkBudget {
   base_bytes: usize,
   max_bytes: Option<usize>,
   max_suspense: Option<usize>,
+  rawtext_depth: usize,
   err: Option<SsrError>,
 }
 
 impl WalkBudget {
   fn new(base_bytes: usize, max_bytes: Option<usize>, max_suspense: Option<usize>) -> Self {
-    Self { base_bytes, max_bytes, max_suspense, err: None }
+    Self { base_bytes, max_bytes, max_suspense, rawtext_depth: 0, err: None }
   }
   fn check(&mut self, res: Result<(), SsrError>) -> bool {
     if let Err(e) = res {
@@ -246,11 +247,268 @@ fn push_rev(st: &mut Vec<Frame>, v: Vec<Html>) {
   st.extend(v.into_iter().rev().map(Frame::Node));
 }
 
-fn walk_v<I>(v: I, o: &mut String, h: Option<&mut HeadState>, t: Option<&mut TemplateScanState>, p: Option<&mut Pend>, has_island: &mut bool, budget: &mut WalkBudget)
+const REC_WALK_DEPTH: usize = 64;
+
+#[inline]
+fn push_pend_item((v, nid): &mut Pend, err_fb: Option<Box<Html>>, content: SuspFut, budget: &mut WalkBudget) -> Option<u64> {
+  budget.check_suspense(*nid).then(|| {
+    let id = *nid;
+    *nid += 1;
+    v.push((id, err_fb.map(|b| *b), content));
+    id
+  })
+}
+
+fn walk_ooo_rec(mut node: Html, out: &mut String, head: &mut Option<&mut HeadState>, pend: &mut Option<&mut Pend>, has_island: &mut bool, budget: &mut WalkBudget, depth: usize) {
+  if !budget.check_bytes(out.len()) {
+    return;
+  }
+  if depth == 0 {
+    let mut st = vec![Frame::Node(node)];
+    walk(&mut st, out, head.as_deref_mut(), None, Mode::Ooo(pend.as_deref_mut()), has_island, budget);
+    return;
+  }
+  match &mut node {
+    Html::Empty => {}
+    Html::Text(t) => {
+      if !budget.check_bytes(out.len().saturating_add(t.len())) {
+        return;
+      }
+      write_escaped_text(t, out);
+    }
+    Html::Raw(r) => {
+      if !budget.check_bytes(out.len().saturating_add(r.len())) {
+        return;
+      }
+      out.push_str(r);
+    }
+    Html::Fragment(v) => {
+      for child in std::mem::take(v) {
+        walk_ooo_rec(child, out, head, pend, has_island, budget, depth - 1);
+        if budget.err.is_some() {
+          return;
+        }
+      }
+    }
+    Html::Head(v) => {
+      let v = std::mem::take(v);
+      if let Some(hs) = head.as_deref_mut() {
+        hs.hoisted.extend(v);
+      } else {
+        let nodes = if v.len() <= 1 && v.first().is_none_or(|n| !matches!(n, Html::Fragment(_) | Html::Head(_))) {
+          v
+        } else {
+          let mut hc = HeadCollector::default();
+          hc.extend(v);
+          hc.0
+        };
+        for child in nodes {
+          walk_ooo_rec(child, out, head, pend, has_island, budget, depth - 1);
+          if budget.err.is_some() {
+            return;
+          }
+        }
+      }
+    }
+    Html::Element(tag, attrs, ch) => {
+      let tag = *tag;
+      let flags = classify_tag(tag);
+      if !flags.is_valid() {
+        for child in std::mem::take(ch) {
+          walk_ooo_rec(child, out, head, pend, has_island, budget, depth - 1);
+          if budget.err.is_some() {
+            return;
+          }
+        }
+        return;
+      }
+      out.push('<');
+      out.push_str(tag);
+      if !attrs.is_empty() {
+        write_elem_attrs(attrs, out);
+      }
+      out.push('>');
+      if !flags.is_void() {
+        let ch = std::mem::take(ch);
+        if flags.is_head()
+          && let Some(hs) = head.as_deref_mut()
+        {
+          hs.hoisted.extend(ch);
+          if hs.pre.is_none() {
+            budget.base_bytes = budget.base_bytes.saturating_add(out.len());
+            hs.pre = Some(take_prefix_keeping_cap(out));
+          }
+          out.push_str("</");
+          out.push_str(tag);
+          out.push('>');
+        } else {
+          let entered_raw = pend.is_some() && flags.is_rawtext_or_rcdata();
+          if entered_raw {
+            budget.rawtext_depth += 1;
+          }
+          for child in ch {
+            walk_ooo_rec(child, out, head, pend, has_island, budget, depth - 1);
+            if budget.err.is_some() {
+              if entered_raw {
+                budget.rawtext_depth = budget.rawtext_depth.saturating_sub(1);
+              }
+              return;
+            }
+          }
+          if entered_raw {
+            budget.rawtext_depth = budget.rawtext_depth.saturating_sub(1);
+          }
+          out.push_str("</");
+          out.push_str(tag);
+          out.push('>');
+        }
+      }
+    }
+    Html::Island(name, props, dir, ch) => {
+      *has_island = true;
+      write_island_open_prefix(name, dir.as_ref(), out);
+      out.push_str(" data-cordis-props=\"");
+      STANDARD.encode_string(props, out);
+      out.push_str("\">");
+      let child = std::mem::replace(ch.as_mut(), Html::Empty);
+      walk_ooo_rec(child, out, head, pend, has_island, budget, depth - 1);
+      if budget.err.is_some() {
+        return;
+      }
+      out.push_str("</cordis-island>");
+    }
+    Html::Suspense(..) | Html::Blocking(..) => {
+      let (fb_node, err_fb, content) = match &mut node {
+        Html::Suspense(fb, e, c) => (Some(std::mem::replace(fb.as_mut(), Html::Empty)), e.take(), std::mem::replace(c, Box::pin(std::future::pending()))),
+        Html::Blocking(e, c) => (None, e.take(), std::mem::replace(c, Box::pin(std::future::pending()))),
+        _ => unreachable!(),
+      };
+      let slot_id = if budget.rawtext_depth == 0
+        && let Some(p) = pend.as_deref_mut()
+      {
+        let Some(id) = push_pend_item(p, err_fb, content, budget) else { return };
+        let _ = write!(out, "<template id=\"cordis-s-{id}\" data-cordis-s=\"{id}\"></template>");
+        Some(id)
+      } else {
+        None
+      };
+      if let Some(fb) = fb_node {
+        walk_ooo_rec(fb, out, head, pend, has_island, budget, depth - 1);
+        if budget.err.is_some() {
+          return;
+        }
+      }
+      if let Some(id) = slot_id {
+        let _ = write!(out, "<!--/cordis-s-{id}-->");
+      }
+    }
+  }
+}
+
+fn walk_in_order_rec(mut node: Html, out: &mut String, segs: &mut Vec<Seg>, pend: &mut Pend, has_island: &mut bool, budget: &mut WalkBudget, depth: usize) {
+  if !budget.check_bytes(out.len()) {
+    return;
+  }
+  if depth == 0 {
+    let mut st = vec![Frame::Node(node)];
+    walk(&mut st, out, None, None, Mode::InOrder(segs, pend), has_island, budget);
+    return;
+  }
+  match &mut node {
+    Html::Empty => {}
+    Html::Text(t) => {
+      if !budget.check_bytes(out.len().saturating_add(t.len())) {
+        return;
+      }
+      write_escaped_text(t, out);
+    }
+    Html::Raw(r) => {
+      if !budget.check_bytes(out.len().saturating_add(r.len())) {
+        return;
+      }
+      out.push_str(r);
+    }
+    Html::Fragment(v) => {
+      for child in std::mem::take(v) {
+        walk_in_order_rec(child, out, segs, pend, has_island, budget, depth - 1);
+        if budget.err.is_some() {
+          return;
+        }
+      }
+    }
+    Html::Head(v) => push_seg(segs, out, Seg::Head(std::mem::take(v)), budget),
+    Html::Element(tag, attrs, ch) => {
+      let tag = *tag;
+      let flags = classify_tag(tag);
+      if !flags.is_valid() {
+        for child in std::mem::take(ch) {
+          walk_in_order_rec(child, out, segs, pend, has_island, budget, depth - 1);
+          if budget.err.is_some() {
+            return;
+          }
+        }
+        return;
+      }
+      out.push('<');
+      out.push_str(tag);
+      if !attrs.is_empty() {
+        write_elem_attrs(attrs, out);
+      }
+      out.push('>');
+      if !flags.is_void() {
+        let ch = std::mem::take(ch);
+        if flags.is_head() {
+          push_seg(segs, out, Seg::HeadTag(tag, ch), budget);
+        } else {
+          for child in ch {
+            walk_in_order_rec(child, out, segs, pend, has_island, budget, depth - 1);
+            if budget.err.is_some() {
+              return;
+            }
+          }
+          out.push_str("</");
+          out.push_str(tag);
+          out.push('>');
+        }
+      }
+    }
+    Html::Island(name, props, dir, ch) => {
+      *has_island = true;
+      write_island_open_prefix(name, dir.as_ref(), out);
+      out.push_str(" data-cordis-props=\"");
+      STANDARD.encode_string(props, out);
+      out.push_str("\">");
+      let child = std::mem::replace(ch.as_mut(), Html::Empty);
+      walk_in_order_rec(child, out, segs, pend, has_island, budget, depth - 1);
+      if budget.err.is_some() {
+        return;
+      }
+      out.push_str("</cordis-island>");
+    }
+    Html::Suspense(_, err_fb, content) | Html::Blocking(err_fb, content) => {
+      let Some(id) = push_pend_item(pend, err_fb.take(), std::mem::replace(content, Box::pin(std::future::pending())), budget) else {
+        return;
+      };
+      push_seg(segs, out, Seg::Slot(id), budget);
+    }
+  }
+}
+
+fn walk_v<I>(v: I, o: &mut String, mut h: Option<&mut HeadState>, t: Option<&mut TemplateScanState>, mut p: Option<&mut Pend>, has_island: &mut bool, budget: &mut WalkBudget)
 where
   I: IntoIterator<Item = Html>,
   I::IntoIter: DoubleEndedIterator + ExactSizeIterator,
 {
+  if t.is_none() {
+    for node in v {
+      walk_ooo_rec(node, o, &mut h, &mut p, has_island, budget, REC_WALK_DEPTH);
+      if budget.err.is_some() {
+        return;
+      }
+    }
+    budget.check_bytes(o.len());
+    return;
+  }
   let it = v.into_iter();
   let mut st = Vec::with_capacity(it.len().max(16));
   st.extend(it.rev().map(Frame::Node));
@@ -316,7 +574,7 @@ fn emit_suspense_placeholder(tmpl: &mut Option<&mut TemplateScanState>, out: &mu
 
 fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>, mut tmpl: Option<&mut TemplateScanState>, mut mode: Mode<'_>, has_island: &mut bool, budget: &mut WalkBudget) {
   let track_rawtext = matches!(mode, Mode::Ooo(Some(_)));
-  let (mut rawtext_depth, mut scratch) = (0usize, String::new());
+  let mut scratch = String::new();
   while let Some(f) = st.pop() {
     if !budget.check_bytes(out.len()) {
       break;
@@ -324,7 +582,7 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
     match f {
       Frame::Close(t) => {
         if track_rawtext && is_rawtext_or_rcdata_tag(t) {
-          rawtext_depth = rawtext_depth.saturating_sub(1);
+          budget.rawtext_depth = budget.rawtext_depth.saturating_sub(1);
         }
         emit_tpl(&mut tmpl, out, &mut scratch, |s| !is_template_scan_special_tag(t) && s.is_root_html_data(), |o| o.extend(["</", t, ">"]));
       }
@@ -395,7 +653,7 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
             } else {
               if !skip_close {
                 if track_rawtext && flags.is_rawtext_or_rcdata() {
-                  rawtext_depth += 1;
+                  budget.rawtext_depth += 1;
                 }
                 st.push(Frame::Close(tag));
               }
@@ -420,6 +678,7 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
             Html::Blocking(e, c) => (None, e, c),
             _ => unreachable!(),
           };
+          let in_rawtext = budget.rawtext_depth != 0;
           let mut push_pend = |(v, nid): &mut Pend| {
             budget.check_suspense(*nid).then(|| {
               let id = *nid;
@@ -434,9 +693,7 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
               push_seg(segs, out, Seg::Slot(id), budget);
             }
             Mode::Ooo(pend) => {
-              if rawtext_depth == 0
-                && let Some(p) = pend.as_deref_mut()
-              {
+              if !in_rawtext && let Some(p) = pend.as_deref_mut() {
                 let Some(id) = push_pend(p) else { break };
                 emit_suspense_placeholder(&mut tmpl, out, &mut scratch, id);
                 st.push(Frame::EndSlot(id));
@@ -603,7 +860,7 @@ struct StreamCore {
   em: HeadKeySet,
   head_keys: HeadKeySet,
   head_slots: Vec<u64>,
-  emitted_links: HashSet<String>,
+  emitted_links: SmallStringSet,
   link_headers: Vec<String>,
   island_emitted: bool,
   swap_emitted: bool,
@@ -669,7 +926,7 @@ impl StreamCore {
       if let Some(efb) = err_fb {
         self.err_fbs.push((id, efb));
       }
-      self.inf.push(PendingBoundary { id, fut: TimeoutFuture::new(content, to.0, rem, "boundary", id) });
+      self.inf.push(PendingBoundary { id, fut: TimeoutFuture::new_checked(content, to.0, rem, "boundary", id, to.2) });
     }
   }
   fn take_err_fb(&mut self, id: u64) -> Option<Html> {
@@ -814,7 +1071,7 @@ impl StreamEngine {
     let mut core = StreamCore::new(opts, start_id, has_island, to);
     let hoisted_nodes = hs.hoisted.drain_keys(&mut core.em, &mut core.head_keys);
     core.synthesize_links(&hoisted_nodes);
-    let mut head_html = String::new();
+    let mut head_html = String::with_capacity(if hoisted_nodes.is_empty() { 0 } else { 256 });
     budget.base_bytes = hs.pre.as_ref().map_or(0, String::len).saturating_add(shell.len());
     let head_pend_start = pend.0.len();
     walk_v(hoisted_nodes, &mut head_html, None, None, Some(&mut pend), &mut has_island, &mut budget);
@@ -913,9 +1170,12 @@ impl StreamEngine {
 
   fn walk_in_order(&mut self, html: Html, extra_base: usize, is_head: bool, cap: usize) -> Result<Vec<Seg>, SsrError> {
     let base = self.io().buffered_bytes.saturating_add(self.io().hs.pre_len()).saturating_add(extra_base);
-    let (mut st, mut segs, mut pend, mut tail) = (vec![Frame::Node(html)], Vec::new(), (Vec::new(), self.core.nid), String::with_capacity(cap));
+    let (mut segs, mut pend, mut tail) = (Vec::new(), (Vec::new(), self.core.nid), String::with_capacity(cap));
     let mut budget = self.core.budget(base);
-    walk(&mut st, &mut tail, None, None, Mode::InOrder(&mut segs, &mut pend), &mut self.io_mut().has_island, &mut budget);
+    walk_in_order_rec(html, &mut tail, &mut segs, &mut pend, &mut self.io_mut().has_island, &mut budget, REC_WALK_DEPTH);
+    if budget.err.is_none() {
+      budget.check_bytes(tail.len());
+    }
     if let Some(e) = budget.err.take() {
       return Err(e);
     }
@@ -1059,7 +1319,7 @@ impl StreamEngine {
     let entry = match res {
       Ok(node) => {
         let (node, is_head_slot) = self.core.filter_head_slot(id, node);
-        match self.walk_in_order(node, out_len, is_head_slot, 0) {
+        match self.walk_in_order(node, out_len, is_head_slot, 256) {
           Ok(segs) => {
             let bytes = segs_bytes(&segs);
             self.io_mut().buffered_bytes = self.io().buffered_bytes.saturating_add(bytes);
@@ -1120,7 +1380,7 @@ impl StreamEngine {
     if nodes.is_empty() {
       return Ok(PreparedHeadFlush::Ready { pre, close_tag, head_html: String::new() });
     }
-    let mut segs = self.walk_in_order(Html::Fragment(nodes), pre_len.saturating_add(out_len), true, 0)?;
+    let mut segs = self.walk_in_order(Html::Fragment(nodes), pre_len.saturating_add(out_len), true, 256)?;
     if segs.len() == 1 && matches!(segs.first(), Some(Seg::Html(_))) {
       let head_html = match segs.pop() {
         Some(Seg::Html(h)) => h,
@@ -1157,7 +1417,9 @@ impl StreamEngine {
 
   fn poll_head_flush(&mut self, cx: &mut Context<'_>) -> Poll<HeadFlushResult> {
     loop {
-      let mut hf = self.io_mut().head_flush.take().unwrap();
+      let Some(mut hf) = self.io_mut().head_flush.take() else {
+        return Poll::Ready(Ok((None, false, None)));
+      };
       let stop = self.drain_queue(&mut hf.hq, &mut hf.head_html, false);
       match stop {
         DrainStop::Done => {
@@ -1428,7 +1690,7 @@ async fn resolve_blocking_tree(mut root: Html, opts: &RenderOptions, to: To) -> 
     let rem = remaining(to);
     for (id, efb, fut) in pending {
       err_fbs.push(efb);
-      inf.push(PendingBoundary { id, fut: TimeoutFuture::new(fut, to.0, rem, "blocking", id) });
+      inf.push(PendingBoundary { id, fut: TimeoutFuture::new_checked(fut, to.0, rem, "blocking", id, to.2) });
     }
     let mut resolved: Vec<Option<Html>> = (0..wave_len).map(|_| None).collect();
     while let Some((id, res)) = inf.next().await {
@@ -1507,12 +1769,12 @@ fn render_sync_inner(
   if let Some(response) = link_target
     && !hoisted_nodes.is_empty()
   {
-    let mut seen = HashSet::new();
+    let mut seen = SmallStringSet::default();
     collect_link_headers_from_nodes(&hoisted_nodes, &mut seen, |hdr| {
       response.append_header("link", hdr);
     });
   }
-  let mut head_html = String::new();
+  let mut head_html = String::with_capacity(if hoisted_nodes.is_empty() { 0 } else { 256 });
   if !hoisted_nodes.is_empty() {
     budget.base_bytes = hs.pre.as_ref().map_or(0, String::len).saturating_add(out.len());
     walk_v(hoisted_nodes, &mut head_html, None, None, None, &mut has_island, &mut budget);

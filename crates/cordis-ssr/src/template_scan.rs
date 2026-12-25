@@ -1,8 +1,7 @@
 use crate::{
   sanitize::is_boundary_byte,
-  scan::{CdataState, CommentState, ScriptEsc, advance_tag_state_no_eq, is_self_closing_before_gt, step_tag_attr_state},
+  scan::{CdataState, CommentState, ScriptEsc, advance_tag_state_no_eq, find_byte_fast, find_byte2_fast, find_byte3_fast, is_self_closing_before_gt, step_tag_attr_state},
 };
-use memchr::{memchr, memchr2, memchr3};
 use std::{borrow::Cow, prelude::v1::*};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -225,7 +224,7 @@ fn scan_tag_unquoted_fast(b: &[u8], mut i: usize, st: &mut u8) -> TagStop {
         b'>' => return TagStop::Gt(i, false),
         b'<' => return TagStop::Lt(i),
         c @ (b'"' | b'\'') => {
-          if let Some(q_rel) = memchr2(b'<', c, &b[i + 1..])
+          if let Some(q_rel) = find_byte2_fast(b'<', c, &b[i + 1..])
             && b[i + 1 + q_rel] == c
           {
             *st = 1;
@@ -241,7 +240,7 @@ fn scan_tag_unquoted_fast(b: &[u8], mut i: usize, st: &mut u8) -> TagStop {
       }
       continue;
     }
-    let Some(rel) = memchr3(b'>', b'<', b'=', &b[i..]) else {
+    let Some(rel) = find_byte3_fast(b'>', b'<', b'=', &b[i..]) else {
       *st = advance_tag_state_no_eq(*st, &b[i..]);
       return TagStop::Eof;
     };
@@ -298,13 +297,18 @@ fn match_exact(cand: &[u8], target: &[u8]) -> Option<bool> {
 
 fn advance(s: &str, i: usize, delim: u8, out: &mut String) -> Option<(usize, bool)> {
   let b = s.as_bytes();
-  let Some(rel) = memchr2(b'<', delim, &b[i..]) else {
+  let Some(rel) = find_byte2_fast(b'<', delim, &b[i..]) else {
     out.push_str(&s[i..]);
     return None;
   };
   let pos = i + rel;
   out.push_str(&s[i..pos]);
   Some((pos, b[pos] == delim))
+}
+
+#[inline(always)]
+const fn is_special_open_prefix(b1: u8, b2: u8) -> bool {
+  matches!((b1 | 0x20, b2 | 0x20), (b't', b'e' | b'i') | (b's', b'v' | b't' | b'c') | (b'm', b'a') | (b'x', b'm') | (b'i', b'f') | (b'n', b'o') | (b'p', b'l'))
 }
 
 pub(crate) struct TemplateScanState {
@@ -686,31 +690,36 @@ impl TemplateScanState {
         }
       }
     }
+    let mut copy_start = i;
     while i < b.len() {
       match self.mode {
         ScanMode::Data if self.raw_tag != Some("script") || !self.script_esc.is_active() => {
-          let Some(rel) = memchr(b'<', &b[i..]) else {
-            out.push_str(&s[i..]);
+          let Some(rel) = find_byte_fast(b'<', &b[i..]) else {
+            out.push_str(&s[copy_start..]);
             return;
           };
           let pos = i + rel;
-          if self.raw_tag.is_none()
-            && self.ns_len == 0
-            && self.ns_overflow == 0
-            && let Some(&b1) = b.get(pos + 1)
-            && b1.is_ascii_alphabetic()
-            && !matches!(b1 | 0x20, b'i' | b'm' | b'n' | b'p' | b's' | b't' | b'x')
-          {
-            let mut st = 0u8;
-            if let TagStop::Gt(gt, _) = scan_tag_unquoted_fast(b, pos + 2, &mut st) {
-              out.push_str(&s[i..=gt]);
-              i = gt + 1;
+          if self.raw_tag.is_none() && self.ns_len == 0 && self.ns_overflow == 0 && pos + 2 < b.len() {
+            let b1 = b[pos + 1];
+            let b2 = b[pos + 2];
+            if b1 == b'/' && (b2 | 0x20) != b't' {
+              i = pos + 2;
               continue;
             }
+            if b1.is_ascii_alphabetic() && !is_special_open_prefix(b1, b2) {
+              let mut st = 0u8;
+              if let TagStop::Gt(gt, _) = scan_tag_unquoted_fast(b, pos + 2, &mut st) {
+                i = gt + 1;
+                continue;
+              }
+            }
           }
-          out.push_str(&s[i..pos]);
+          if copy_start < pos {
+            out.push_str(&s[copy_start..pos]);
+          }
           let Some(n) = self.scan_lt(s, pos, out) else { return };
           i = n;
+          copy_start = n;
         }
         ScanMode::Tag(mut st, 0, p) => {
           let stop = scan_tag_unquoted(b, i, &mut st, p.tracks_attrs().then_some((p, &mut self.attr_track)));
@@ -719,17 +728,20 @@ impl TemplateScanState {
               out.push_str(&s[i..=pos]);
               self.finish_tag(p, self_closing);
               i = pos + 1;
+              copy_start = i;
             }
             TagStop::Lt(pos) => {
               out.push_str(&s[i..pos]);
               self.mode = ScanMode::Tag(if st == 6 { 1 } else { st }, 0, p);
               let Some(n) = self.scan_lt(s, pos, out) else { return };
               i = n;
+              copy_start = n;
             }
             TagStop::Quote(pos, c) => {
               out.push_str(&s[i..=pos]);
               self.mode = ScanMode::Tag(1, c, p);
               i = pos + 1;
+              copy_start = i;
             }
             TagStop::Eof => {
               out.push_str(&s[i..]);
@@ -742,8 +754,12 @@ impl TemplateScanState {
           let delim = if let ScanMode::Tag(_, q, _) = mode { q } else { b'>' };
           let Some(n) = self.step_delim(s, i, delim, out) else { return };
           i = n;
+          copy_start = n;
         }
       }
+    }
+    if copy_start < b.len() {
+      out.push_str(&s[copy_start..]);
     }
   }
 }
