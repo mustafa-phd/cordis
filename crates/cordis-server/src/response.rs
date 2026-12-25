@@ -226,8 +226,8 @@ impl Response {
     pub fn postcard[T: Serialize](&self, value: &T) -> Res<&Self> => Ok(self.finish_with_ct(CT_POSTCARD, true, cordis_integrity::codec::encode_postcard(value).map_err(|e| ServerError::internal(format!("postcard error: {e}")))?));
     /// Appends a formatted `Set-Cookie` header using `http::cookie::format_set_cookie`.
     pub fn set_cookie(&self, name: &str, value: &str, options: &http::cookie::CookieOptions) -> Res<&Self> => Ok(self.append_header("set-cookie", http::cookie::format_set_cookie(name, value, options)?));
-    /// Appends a `Set-Cookie` header expiring `name` (`Max-Age=0`) while preserving scope attributes from `options`.
-    pub fn clear_cookie(&self, name: &str, options: &http::cookie::CookieOptions) -> Res<&Self> => Ok(self.append_header("set-cookie", http::cookie::format_set_cookie(name, "", &http::cookie::CookieOptions { max_age: Some(0), ..options.clone() })?));
+    /// Appends a `Set-Cookie` header expiring `name` (`Max-Age=0` and `Expires` at Unix epoch) while preserving scope attributes from `options`.
+    pub fn clear_cookie(&self, name: &str, options: &http::cookie::CookieOptions) -> Res<&Self> => Ok(self.append_header("set-cookie", http::cookie::format_set_cookie(name, "", &http::cookie::CookieOptions { max_age: Some(0), expires: Some(0), ..options.clone() })?));
     /// Sends a `204 No Content` response, clearing `content-type` and `content-length` and finalizing an empty body.
     pub fn no_content(&self) -> &Self => self.finish_empty(204, |h| { h.delete("content-type"); h.delete("content-length"); });
     pub fn redirect(&self, location: impl AsRef<str>) -> Res<&Self> => self.redirect_with_status(303, location);

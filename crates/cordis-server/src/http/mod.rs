@@ -32,7 +32,18 @@ pub(crate) fn append_vary_accept_encoding(h: &mut Headers) {
   }
 }
 
-pub use cordis_http::decode_percent_lenient;
+#[inline]
+pub fn decode_percent_lenient(input: &str) -> std::borrow::Cow<'_, str> {
+  let b = input.as_bytes();
+  let mut i = 0;
+  while i + 2 < b.len() {
+    if b[i] == b'%' && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit() {
+      return cordis_http::decode_percent_lenient(input);
+    }
+    i += 1;
+  }
+  std::borrow::Cow::Borrowed(input)
+}
 pub fn format_http_date(s: u64) -> Option<String> {
   (s <= 253_402_300_799).then(|| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(s)).map(httpdate::fmt_http_date)).flatten()
 }
