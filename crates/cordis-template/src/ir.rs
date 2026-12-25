@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
 
 pub(crate) const DEFAULT_SLOT: &str = "default";
-pub const TEMPLATE_HASH_DOMAIN: &[u8] = b"cordis-template-ir-v3\0";
+pub const TEMPLATE_HASH_DOMAIN: &[u8] = b"cordis-template-ir-v4\0";
 pub(crate) const DEFAULT_MAX_COMPONENT_DEPTH: usize = 32;
 pub const DEFAULT_MAX_SOURCE_BYTES: usize = 1024 * 1024;
 
@@ -80,10 +80,32 @@ pub enum Expr {
   List(Vec<Expr>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(transparent)]
+pub struct ExprId(pub u32);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ExprNode {
+  Literal(TemplateValue),
+  Local(u32),
+  Var(String),
+  PropsMap,
+  PropField(String),
+  PropIndex(ExprId),
+  Field(ExprId, String),
+  Index(ExprId, ExprId),
+  Not(ExprId),
+  Neg(ExprId),
+  Binary { op: BinOp, left: ExprId, right: ExprId },
+  Ternary { cond: ExprId, then_expr: ExprId, else_expr: ExprId },
+  Call { name: String, args: Vec<ExprId> },
+  List(Vec<ExprId>),
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Frontmatter {
   pub imports: Vec<TemplateImport>,
-  pub bindings: Vec<(String, Expr, SourceSpan)>,
+  pub bindings: Vec<(u32, ExprId, SourceSpan)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -104,18 +126,18 @@ pub enum SanitizedAttrKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PropArg {
   Static(TemplateValue),
-  Expr { expr: Expr, span: SourceSpan },
+  Expr { expr: ExprId, span: SourceSpan },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum IrOp {
   StaticHtml(String),
-  TextExpr { expr: Expr, span: SourceSpan, context: EscapeContext },
-  RawExpr { expr: Expr, span: SourceSpan },
+  TextExpr { expr: ExprId, span: SourceSpan, context: EscapeContext },
+  RawExpr { expr: ExprId, span: SourceSpan },
   SanitizedAttr { kind: SanitizedAttrKind, parts: Vec<IrOp>, span: SourceSpan },
   GuardedAttr { prefix: String, quote: char, parts: Vec<IrOp>, span: SourceSpan },
-  Conditional { branches: Vec<(Expr, SourceSpan, Vec<IrOp>)>, else_ops: Vec<IrOp> },
-  Loop { iterable: Expr, item: String, index: Option<String>, span: SourceSpan, body: Vec<IrOp>, else_ops: Vec<IrOp> },
+  Conditional { branches: Vec<(ExprId, SourceSpan, Vec<IrOp>)>, else_ops: Vec<IrOp> },
+  Loop { iterable: ExprId, item_slot: u32, index_slot: Option<u32>, span: SourceSpan, body: Vec<IrOp>, else_ops: Vec<IrOp> },
   SlotOutlet { name: Option<String>, fallback: Vec<IrOp> },
   ComponentCall { name: String, props: Vec<(String, PropArg)>, slots: BTreeMap<String, Vec<IrOp>> },
 }
@@ -126,6 +148,8 @@ pub struct CompiledTemplate {
   pub frontmatter: Option<Frontmatter>,
   pub prop_schema: PropSchema,
   pub imports: Vec<TemplateImport>,
+  pub exprs: Vec<ExprNode>,
+  pub fm_slots: u32,
   pub ops: Vec<IrOp>,
   pub estimated_size: usize,
 }
@@ -142,8 +166,137 @@ impl CompiledTemplate {
       PostcardDecodeError::DepthExceeded { .. } => TemplateError::vm(VmErrorKind::DepthExceeded { limit: limits.max_depth }, SourceSpan::default()),
       other => TemplateError::from(other),
     })?;
+    tpl.validate_decoded(limits.max_depth)?;
     tpl.estimated_size = tpl.estimated_size.min(limits.max_allocations);
     Ok(tpl)
+  }
+  fn validate_decoded(&self, max_depth: usize) -> Result<(), TemplateError> {
+    let len = self.exprs.len();
+    let check_id = |id: ExprId| -> Result<usize, TemplateError> {
+      let idx = id.0 as usize;
+      (idx < len).then_some(idx).ok_or_else(|| TemplateError::Codec(format!("expression index {} out of bounds (len {len})", id.0)))
+    };
+    let max_fm_slots = self.frontmatter.as_ref().map_or(0, |fm| fm.bindings.len());
+    if self.fm_slots as usize > max_fm_slots {
+      return Err(TemplateError::Codec(format!("frontmatter slot count {} exceeds binding count {max_fm_slots}", self.fm_slots)));
+    }
+    if let Some(fm) = &self.frontmatter {
+      for &(slot, expr_id, _) in &fm.bindings {
+        if slot >= self.fm_slots {
+          return Err(TemplateError::Codec(format!("frontmatter slot {slot} out of bounds ({})", self.fm_slots)));
+        }
+        check_id(expr_id)?;
+      }
+    }
+    // Validate expr arena DAG acyclicity, child bounds, and max_depth via iterative 3-color DFS
+    let mut state = vec![0u8; len];
+    let mut depths = vec![0usize; len];
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    for root in 0..len {
+      if state[root] != 0 {
+        continue;
+      }
+      stack.push((root, false));
+      while let Some((idx, expanded)) = stack.pop() {
+        if expanded {
+          let mut max_child = 0usize;
+          for_each_expr_child(&self.exprs[idx], |cid| {
+            max_child = max_child.max(depths[cid.0 as usize]);
+          });
+          let d = max_child.saturating_add(1);
+          if d > max_depth {
+            return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: max_depth }, SourceSpan::default()));
+          }
+          depths[idx] = d;
+          state[idx] = 2;
+          continue;
+        }
+        if state[idx] == 2 {
+          continue;
+        }
+        if state[idx] == 1 {
+          return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: max_depth }, SourceSpan::default()));
+        }
+        state[idx] = 1;
+        stack.push((idx, true));
+        let mut child_err = None;
+        for_each_expr_child(&self.exprs[idx], |cid| {
+          if child_err.is_some() {
+            return;
+          }
+          match check_id(cid) {
+            Ok(cidx) if state[cidx] == 1 => child_err = Some(TemplateError::vm(VmErrorKind::DepthExceeded { limit: max_depth }, SourceSpan::default())),
+            Ok(cidx) if state[cidx] == 0 => stack.push((cidx, false)),
+            Ok(_) => {}
+            Err(e) => child_err = Some(e),
+          }
+        });
+        if let Some(e) = child_err {
+          return Err(e);
+        }
+      }
+    }
+    // Validate all ExprIds referenced in ops and op nesting depth
+    let mut op_stack: Vec<(&[IrOp], usize)> = vec![(&self.ops, 0)];
+    while let Some((ops, depth)) = op_stack.pop() {
+      if depth > max_depth {
+        return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: max_depth }, SourceSpan::default()));
+      }
+      for op in ops {
+        match op {
+          IrOp::StaticHtml(_) => {}
+          IrOp::TextExpr { expr, .. } | IrOp::RawExpr { expr, .. } => {
+            check_id(*expr)?;
+          }
+          IrOp::SanitizedAttr { parts, .. } | IrOp::GuardedAttr { parts, .. } => op_stack.push((parts, depth + 1)),
+          IrOp::Conditional { branches, else_ops } => {
+            for (cond, _, bops) in branches {
+              check_id(*cond)?;
+              op_stack.push((bops, depth + 1));
+            }
+            op_stack.push((else_ops, depth + 1));
+          }
+          IrOp::Loop { iterable, body, else_ops, .. } => {
+            check_id(*iterable)?;
+            op_stack.push((body, depth + 1));
+            op_stack.push((else_ops, depth + 1));
+          }
+          IrOp::SlotOutlet { fallback, .. } => op_stack.push((fallback, depth + 1)),
+          IrOp::ComponentCall { props, slots, .. } => {
+            for (_, arg) in props {
+              if let PropArg::Expr { expr, .. } = arg {
+                check_id(*expr)?;
+              }
+            }
+            for sops in slots.values() {
+              op_stack.push((sops, depth + 1));
+            }
+          }
+        }
+      }
+    }
+    Ok(())
+  }
+}
+
+fn for_each_expr_child(node: &ExprNode, mut f: impl FnMut(ExprId)) {
+  match node {
+    ExprNode::Literal(_) | ExprNode::Local(_) | ExprNode::Var(_) | ExprNode::PropsMap | ExprNode::PropField(_) => {}
+    ExprNode::PropIndex(a) | ExprNode::Field(a, _) | ExprNode::Not(a) | ExprNode::Neg(a) => f(*a),
+    ExprNode::Index(a, b) | ExprNode::Binary { left: a, right: b, .. } => {
+      f(*a);
+      f(*b);
+    }
+    ExprNode::Ternary { cond, then_expr, else_expr } => {
+      f(*cond);
+      f(*then_expr);
+      f(*else_expr);
+    }
+    ExprNode::Call { args, .. } | ExprNode::List(args) => {
+      for &a in args {
+        f(a);
+      }
+    }
   }
 }
 

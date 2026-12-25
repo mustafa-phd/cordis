@@ -14,7 +14,7 @@ use crate::compiler::TemplateCompiler;
 use crate::error::TemplateError;
 use crate::ir::{CompiledTemplate, ComponentLibrary, PropSchema, compute_template_hash};
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-use crate::ir::{Expr, IrOp, PropArg};
+use crate::ir::{DEFAULT_MAX_COMPONENT_DEPTH, ExprNode, IrOp};
 use crate::render::{ScopedByPath, ScopedComponents};
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
@@ -23,76 +23,128 @@ const INLINE_RENDER_MAX_BYTES: usize = 16 * 1024;
 const INLINE_RENDER_MAX_OPS: usize = 256;
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-fn expr_has_call(expr: &Expr) -> bool {
-  let mut stack = vec![expr];
-  while let Some(e) = stack.pop() {
-    match e {
-      Expr::Call { .. } => return true,
-      Expr::Field(b, _) | Expr::Not(b) | Expr::Neg(b) => stack.push(b),
-      Expr::Index(a, b) | Expr::Binary { left: a, right: b, .. } => stack.extend([a.as_ref(), b.as_ref()]),
-      Expr::Ternary { cond, then_expr, else_expr } => stack.extend([cond.as_ref(), then_expr.as_ref(), else_expr.as_ref()]),
-      Expr::List(items) => stack.extend(items.iter()),
-      Expr::Literal(_) | Expr::Var(_) => {}
-    }
-  }
-  false
-}
-
-#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-fn tpl_has_host_call(tpl: &CompiledTemplate) -> bool {
-  if tpl.frontmatter.as_ref().is_some_and(|fm| fm.bindings.iter().any(|(_, e, _)| expr_has_call(e))) {
+fn tpl_has_loop_or_call(tpl: &CompiledTemplate) -> bool {
+  if tpl.exprs.iter().any(|n| matches!(n, ExprNode::Call { .. })) {
     return true;
   }
   let mut stack: Vec<&IrOp> = tpl.ops.iter().collect();
   while let Some(op) = stack.pop() {
     match op {
-      IrOp::TextExpr { expr, .. } | IrOp::RawExpr { expr, .. } => {
-        if expr_has_call(expr) {
-          return true;
-        }
-      }
+      IrOp::Loop { .. } => return true,
       IrOp::SanitizedAttr { parts, .. } | IrOp::GuardedAttr { parts, .. } => stack.extend(parts.iter()),
       IrOp::Conditional { branches, else_ops } => {
-        for (cond, _, bops) in branches {
-          if expr_has_call(cond) {
-            return true;
-          }
+        for (_, _, bops) in branches {
           stack.extend(bops.iter());
         }
         stack.extend(else_ops.iter());
       }
-      IrOp::Loop { iterable, body, else_ops, .. } => {
-        if expr_has_call(iterable) {
-          return true;
-        }
-        stack.extend(body.iter());
-        stack.extend(else_ops.iter());
-      }
       IrOp::SlotOutlet { fallback, .. } => stack.extend(fallback.iter()),
-      IrOp::ComponentCall { props, slots, .. } => {
-        for (_, arg) in props {
-          if let PropArg::Expr { expr, .. } = arg
-            && expr_has_call(expr)
-          {
-            return true;
-          }
-        }
+      IrOp::ComponentCall { slots, .. } => {
         for sops in slots.values() {
           stack.extend(sops.iter());
         }
       }
-      IrOp::StaticHtml(_) => {}
+      IrOp::StaticHtml(_) | IrOp::TextExpr { .. } | IrOp::RawExpr { .. } => {}
     }
   }
   false
 }
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+fn resolve_component<'a>(graph: &'a ResolvedGraph, cur_path: Option<&Path>, name: &str) -> Option<(Option<&'a Path>, &'a CompiledTemplate)> {
+  if let Some((dp, dt)) = cur_path.and_then(|p| graph.scoped.by_path.get(p)).and_then(|m| m.get(name)) {
+    return Some((Some(dp.as_ref()), dt.as_ref()));
+  }
+  let allow_flat = !(cur_path.is_some() && graph.scoped.root.as_deref() != cur_path);
+  allow_flat
+    .then(|| {
+      graph.components.get(name).map(|dt| {
+        let p = graph.scoped.flat_paths.get(name).filter(|(h, _)| h == &dt.hash).map(|(_, p)| p.as_ref()).or_else(|| graph.scoped.hash_to_path.get(&dt.hash).and_then(Option::as_deref));
+        (p, dt.as_ref())
+      })
+    })
+    .flatten()
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+struct InlineAnalyzer<'a> {
+  graph: &'a ResolvedGraph,
+  total_ops: usize,
+  total_bytes: usize,
+  active_stack: Vec<*const CompiledTemplate>,
+  checked: HashSet<*const CompiledTemplate>,
+}
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+impl<'a> InlineAnalyzer<'a> {
+  fn visit_tpl(&mut self, cur_path: Option<&'a Path>, tpl: &'a CompiledTemplate) -> bool {
+    let ptr = std::ptr::from_ref(tpl);
+    if self.active_stack.len() > DEFAULT_MAX_COMPONENT_DEPTH || self.active_stack.contains(&ptr) {
+      return false;
+    }
+    self.total_bytes = self.total_bytes.saturating_add(tpl.estimated_size);
+    if self.total_bytes > INLINE_RENDER_MAX_BYTES || tpl.exprs.iter().any(|n| matches!(n, ExprNode::Call { .. })) {
+      return false;
+    }
+    self.checked.insert(ptr);
+    self.active_stack.push(ptr);
+    let ok = self.visit_ops(cur_path, &tpl.ops);
+    self.active_stack.pop();
+    ok
+  }
+  fn visit_ops(&mut self, cur_path: Option<&'a Path>, ops: &'a [IrOp]) -> bool {
+    let mut stack: Vec<&'a IrOp> = ops.iter().rev().collect();
+    while let Some(op) = stack.pop() {
+      self.total_ops = self.total_ops.saturating_add(1);
+      if self.total_ops > INLINE_RENDER_MAX_OPS {
+        return false;
+      }
+      match op {
+        IrOp::Loop { .. } => return false,
+        IrOp::SanitizedAttr { parts, .. } | IrOp::GuardedAttr { parts, .. } => stack.extend(parts.iter().rev()),
+        IrOp::Conditional { branches, else_ops } => {
+          stack.extend(else_ops.iter().rev());
+          for (_, _, bops) in branches.iter().rev() {
+            stack.extend(bops.iter().rev());
+          }
+        }
+        IrOp::SlotOutlet { fallback, .. } => stack.extend(fallback.iter().rev()),
+        IrOp::ComponentCall { name, slots, .. } => {
+          for sops in slots.values() {
+            stack.extend(sops.iter().rev());
+          }
+          let Some((child_path, child_tpl)) = resolve_component(self.graph, cur_path, name) else {
+            return false;
+          };
+          if !self.visit_tpl(child_path, child_tpl) {
+            return false;
+          }
+        }
+        IrOp::StaticHtml(_) | IrOp::TextExpr { .. } | IrOp::RawExpr { .. } => {}
+      }
+    }
+    true
+  }
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 fn is_inline_safe(tpl: &CompiledTemplate, graph: &ResolvedGraph) -> bool {
-  if tpl.estimated_size > INLINE_RENDER_MAX_BYTES || tpl.ops.len() > INLINE_RENDER_MAX_OPS || tpl_has_host_call(tpl) {
+  let mut analyzer = InlineAnalyzer { graph, total_ops: 0, total_bytes: 0, active_stack: Vec::new(), checked: HashSet::new() };
+  if !analyzer.visit_tpl(graph.scoped.root.as_deref(), tpl) {
     return false;
   }
-  !graph.components.values().any(|c| tpl_has_host_call(c)) && !graph.scoped.by_path.values().any(|m| m.values().any(|(_, c)| tpl_has_host_call(c)))
+  for comp in graph.components.values() {
+    if analyzer.checked.insert(std::ptr::from_ref(comp.as_ref())) && tpl_has_loop_or_call(comp) {
+      return false;
+    }
+  }
+  for scope in graph.scoped.by_path.values() {
+    for (_, comp) in scope.values() {
+      if analyzer.checked.insert(std::ptr::from_ref(comp.as_ref())) && tpl_has_loop_or_call(comp) {
+        return false;
+      }
+    }
+  }
+  true
 }
 
 pub const DEFAULT_MAX_ARTIFACTS: usize = 1024;
@@ -172,6 +224,7 @@ fn map_remove_nested<K1: Eq + std::hash::Hash, K2: Eq + std::hash::Hash, V>(map:
   }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn set_map_remove<K: Eq + std::hash::Hash + std::borrow::Borrow<Q>, V: Eq + std::hash::Hash, Q: Eq + std::hash::Hash + ?Sized>(map: &mut HashMap<K, HashSet<V>>, k: &Q, v: &V) {
   if map.get_mut(k).is_some_and(|s| s.remove(v) && s.is_empty()) {
     map.remove(k);
@@ -345,7 +398,12 @@ pub struct TemplateCache {
   evict_list: Chain<TemplateId>,
   unbound_list: Chain<TemplateId>,
   waiting_parents_by_dep: HashMap<Arc<Path>, HashSet<TemplateId>>,
-  waiting_deps_by_parent: HashMap<TemplateId, HashSet<Arc<Path>>>,
+  waiting_deps_by_parent: HashMap<TemplateId, HashMap<Arc<Path>, ChainKey>>,
+  waiting_order: Chain<(TemplateId, Arc<Path>)>,
+  #[cfg(not(target_arch = "wasm32"))]
+  waiting_dir_index: HashMap<PathBuf, HashSet<Arc<Path>>>,
+  #[cfg(not(target_arch = "wasm32"))]
+  waiting_relative_deps: HashSet<Arc<Path>>,
   bound_paths: usize,
   max_artifacts: usize,
   path_to_id: HashMap<Arc<Path>, TemplateId>,
@@ -374,6 +432,11 @@ impl TemplateCache {
       unbound_list: Chain::new(),
       waiting_parents_by_dep: HashMap::new(),
       waiting_deps_by_parent: HashMap::new(),
+      waiting_order: Chain::new(),
+      #[cfg(not(target_arch = "wasm32"))]
+      waiting_dir_index: HashMap::new(),
+      #[cfg(not(target_arch = "wasm32"))]
+      waiting_relative_deps: HashSet::new(),
       bound_paths: 0,
       max_artifacts: DEFAULT_MAX_ARTIFACTS,
       path_to_id: HashMap::new(),
@@ -405,13 +468,30 @@ impl TemplateCache {
   }
   #[cfg(target_arch = "wasm32")]
   fn update_path_index(&mut self, _id: TemplateId, _path: &Path, _add: bool) {}
+  #[cfg(not(target_arch = "wasm32"))]
+  fn update_waiting_dir_index(&mut self, dep_path: &Arc<Path>, add: bool) {
+    if dep_path.is_relative() {
+      let _ = if add { self.waiting_relative_deps.insert(Arc::clone(dep_path)) } else { self.waiting_relative_deps.remove(dep_path) };
+    }
+    for anc in dep_path.ancestors().filter(|a| !a.as_os_str().is_empty()) {
+      if add {
+        self.waiting_dir_index.entry(anc.to_path_buf()).or_default().insert(Arc::clone(dep_path));
+      } else {
+        set_map_remove(&mut self.waiting_dir_index, anc, dep_path);
+      }
+    }
+  }
+  #[cfg(target_arch = "wasm32")]
+  fn update_waiting_dir_index(&mut self, _dep_path: &Arc<Path>, _add: bool) {}
   fn max_unbound(&self) -> usize {
     self.max_artifacts.saturating_mul(2)
   }
   pub fn set_max_artifacts(&mut self, cap: usize) {
     self.max_artifacts = cap.max(1);
     self.evict_paths_to(self.max_artifacts);
-    self.prune_unbound_to(self.max_unbound());
+    let max_unbound = self.max_unbound();
+    self.prune_unbound_to(max_unbound);
+    self.evict_waiting_to(max_unbound);
   }
   pub fn set_max_scoped(&mut self, cap: usize) {
     self.resolved.set_max_scoped(cap);
@@ -434,16 +514,60 @@ impl TemplateCache {
       self.prune_unbound_to(self.max_unbound());
     }
   }
+  fn evict_waiting_to(&mut self, cap: usize) {
+    while self.waiting_order.len() > cap {
+      let Some((parent, dep_path)) = self.waiting_order.pop_front() else { break };
+      map_remove_nested(&mut self.waiting_deps_by_parent, &parent, &dep_path);
+      if self.waiting_parents_by_dep.get_mut(&dep_path).is_some_and(|s| s.remove(&parent) && s.is_empty()) {
+        self.waiting_parents_by_dep.remove(&dep_path);
+        self.update_waiting_dir_index(&dep_path, false);
+      }
+    }
+  }
   fn add_waiting_dep(&mut self, parent: TemplateId, dep_path: Arc<Path>) {
-    self.waiting_deps_by_parent.entry(parent).or_default().insert(Arc::clone(&dep_path));
-    self.waiting_parents_by_dep.entry(dep_path).or_default().insert(parent);
+    if let Some(&key) = self.waiting_deps_by_parent.get(&parent).and_then(|m| m.get(&dep_path)) {
+      self.waiting_order.move_to_back(key);
+      return;
+    }
+    let cap = self.max_unbound();
+    if cap == 0 {
+      return;
+    }
+    self.evict_waiting_to(cap.saturating_sub(1));
+    let key = self.waiting_order.push_back((parent, Arc::clone(&dep_path)));
+    self.waiting_deps_by_parent.entry(parent).or_default().insert(Arc::clone(&dep_path), key);
+    let parents = self.waiting_parents_by_dep.entry(Arc::clone(&dep_path)).or_default();
+    let is_new = parents.is_empty();
+    parents.insert(parent);
+    if is_new {
+      self.update_waiting_dir_index(&dep_path, true);
+    }
   }
   fn clear_waiting_deps(&mut self, parent: TemplateId) {
     if let Some(dep_paths) = self.waiting_deps_by_parent.remove(&parent) {
-      for dep_path in dep_paths {
-        set_map_remove(&mut self.waiting_parents_by_dep, &dep_path, &parent);
+      for (dep_path, key) in dep_paths {
+        self.waiting_order.remove(key);
+        if self.waiting_parents_by_dep.get_mut(&dep_path).is_some_and(|s| s.remove(&parent) && s.is_empty()) {
+          self.waiting_parents_by_dep.remove(&dep_path);
+          self.update_waiting_dir_index(&dep_path, false);
+        }
       }
     }
+  }
+  fn take_waiting_parents(&mut self, dep_path: &Path) -> Vec<TemplateId> {
+    let Some((dep_key, waiters)) = self.waiting_parents_by_dep.remove_entry(dep_path) else {
+      return Vec::new();
+    };
+    self.update_waiting_dir_index(&dep_key, false);
+    for &parent_id in &waiters {
+      if let Some(key) = self.waiting_deps_by_parent.get_mut(&parent_id).and_then(|m| m.remove(&dep_key)) {
+        self.waiting_order.remove(key);
+        if self.waiting_deps_by_parent.get(&parent_id).is_some_and(HashMap::is_empty) {
+          self.waiting_deps_by_parent.remove(&parent_id);
+        }
+      }
+    }
+    waiters.into_iter().collect()
   }
   fn prune_unbound_entry(&mut self, tid: TemplateId) {
     let Some((dep_path, rdeps)) = self.entries.get_mut(&tid).filter(|e| e.hash.is_none()).map(|e| (Arc::clone(&e.path), std::mem::take(&mut e.rdeps))) else {
@@ -487,7 +611,7 @@ impl TemplateCache {
     entry.touch();
     Some(Arc::clone(&a.tpl))
   }
-  pub(crate) fn artifact_tpl(&self, hash: &Blake3Hash) -> Option<Arc<CompiledTemplate>> {
+  fn artifact_tpl(&self, hash: &Blake3Hash) -> Option<Arc<CompiledTemplate>> {
     self.artifacts.get(hash).map(|a| Arc::clone(&a.tpl))
   }
   fn lookup_id(&self, path: &Path) -> Option<TemplateId> {
@@ -562,17 +686,33 @@ impl TemplateCache {
     evicted
   }
   pub(crate) fn evict_paths(&mut self, paths: &[Option<&Path>]) -> Vec<TemplateId> {
-    let ids: Vec<_> = paths.iter().flatten().filter_map(|p| self.lookup_id(p)).collect();
+    let mut ids = Vec::new();
+    for p in paths.iter().flatten() {
+      let norm = normalize_path_cow(p);
+      if let Some(&id) = self.path_to_id.get(norm.as_ref()) {
+        ids.push(id);
+      }
+      ids.extend(self.take_waiting_parents(norm.as_ref()));
+    }
     self.evict_root_ids(ids)
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn has_dir_prefixes(&self, prefixes: &[Option<&Path>]) -> bool {
-    prefixes.iter().flatten().any(|p| self.dir_index.get(*p).is_some_and(|s| !s.is_empty()))
+    prefixes.iter().flatten().any(|p| self.dir_index.get(*p).is_some_and(|s| !s.is_empty()) || self.waiting_dir_index.get(*p).is_some_and(|s| !s.is_empty()))
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn evict_dir_prefixes(&mut self, prefixes: &[Option<&Path>], include_relative: bool) -> Vec<TemplateId> {
-    let ids: Vec<_> =
+    let mut ids: Vec<_> =
       include_relative.then(|| self.relative_ids.iter().copied()).into_iter().flatten().chain(prefixes.iter().flatten().filter_map(|p| self.dir_index.get(*p)).flatten().copied()).collect();
+    let waiting_deps: Vec<Arc<Path>> = include_relative
+      .then(|| self.waiting_relative_deps.iter().cloned())
+      .into_iter()
+      .flatten()
+      .chain(prefixes.iter().flatten().filter_map(|p| self.waiting_dir_index.get(*p)).flatten().cloned())
+      .collect();
+    for dep in waiting_deps {
+      ids.extend(self.take_waiting_parents(&dep));
+    }
     self.evict_root_ids(ids)
   }
   fn remove_entry(&mut self, id: TemplateId) -> Option<Entry> {
@@ -666,12 +806,9 @@ impl TemplateCache {
       }
     }
     self.set_dependencies_inner(id, deps);
-    if let Some(waiters) = self.waiting_parents_by_dep.remove(path) {
-      for parent_id in waiters {
-        set_map_remove(&mut self.waiting_deps_by_parent, &parent_id, &Arc::from(path));
-        if parent_id != id && self.entries.get(&parent_id).is_some_and(|e| e.hash.is_some()) {
-          self.link_dep(parent_id, id);
-        }
+    for parent_id in self.take_waiting_parents(path) {
+      if parent_id != id && self.entries.get(&parent_id).is_some_and(|e| e.hash.is_some()) {
+        self.link_dep(parent_id, id);
       }
     }
     self.invalidate_reverse([id]);
@@ -777,7 +914,7 @@ impl TemplateCache {
   pub fn remove_path(&mut self, path: impl AsRef<Path>) -> Vec<TemplateId> {
     self.evict_paths(&[Some(path.as_ref())])
   }
-  pub(crate) fn lookup_unchanged(&self, norm: &Path, hash: Blake3Hash) -> Option<CacheUpdateOutcome> {
+  fn lookup_unchanged(&self, norm: &Path, hash: Blake3Hash) -> Option<CacheUpdateOutcome> {
     let id = *self.path_to_id.get(norm)?;
     let entry = self.entries.get(&id).filter(|e| e.hash == Some(hash))?;
     let a = self.artifacts.get(&hash)?;

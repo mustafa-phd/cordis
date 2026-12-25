@@ -222,12 +222,10 @@ impl TemplateService {
   pub(crate) fn resolve_for_render(&self, path: &Path, namespace: Option<&Path>) -> Result<Arc<ResolvedEntry>, TemplateError> {
     TemplateCache::resolve_for_render_cached(&self.cache, &self.resolved, path, namespace)
   }
-  fn render_buffered(&self, path: &Path, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>, cancel: Option<&Arc<AtomicBool>>) -> Result<TemplateResponse, TemplateError> {
+  fn render_buffered_inner(&self, path: &Path, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>, cancel: Option<&Arc<AtomicBool>>) -> Result<TemplateResponse, TemplateError> {
     if cancel.is_some_and(|f| f.load(AtomicOrdering::Relaxed)) {
       return Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()));
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _permit = self.try_acquire_render_permit()?;
     let entry = self.resolve_for_render(path, namespace)?;
     let hosts = self.hosts.load();
     let ctx = EvalCtx {
@@ -240,6 +238,26 @@ impl TemplateService {
       cancel,
     };
     Ok(TemplateResponse { digest: entry.tpl.hash, html: eval_to_string(&entry.tpl, props, ctx)? })
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  fn render_buffered_with_permit(
+    &self, path: &Path, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>, _permit: tokio::sync::OwnedSemaphorePermit, cancel: Option<&Arc<AtomicBool>>,
+  ) -> Result<TemplateResponse, TemplateError> {
+    self.render_buffered_inner(path, namespace, props, cancel)
+  }
+  fn render_buffered(&self, path: &Path, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>, cancel: Option<&Arc<AtomicBool>>) -> Result<TemplateResponse, TemplateError> {
+    if cancel.is_some_and(|f| f.load(AtomicOrdering::Relaxed)) {
+      return Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      let permit = self.try_acquire_render_permit()?;
+      self.render_buffered_with_permit(path, namespace, props, permit, cancel)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      self.render_buffered_inner(path, namespace, props, cancel)
+    }
   }
   pub fn render_context(&self) -> Result<RenderContext, TemplateError> {
     let resolved = TemplateCache::resolve_all_components_cached(&self.cache, &self.resolved);
@@ -270,6 +288,14 @@ impl TemplateService {
     let (path, ns) = resolve_scoped_entry(scope, &input.path)?;
     let cancel = cancel.into();
     scope.render_buffered(&path, ns.as_deref(), &input.props, cancel.as_ref())
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn call_with_permit_and_cancel(
+    scope: &Scoped<Self>, input: TemplateRequest, permit: tokio::sync::OwnedSemaphorePermit, cancel: impl Into<Option<Arc<AtomicBool>>>,
+  ) -> Result<TemplateResponse, TemplateError> {
+    let (path, ns) = resolve_scoped_entry(scope, &input.path)?;
+    let cancel = cancel.into();
+    scope.render_buffered_with_permit(&path, ns.as_deref(), &input.props, permit, cancel.as_ref())
   }
   pub fn render_stream(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateStream, TemplateError> {
     #[cfg(not(target_arch = "wasm32"))]

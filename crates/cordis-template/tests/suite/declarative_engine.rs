@@ -729,3 +729,70 @@ async fn vm_budget_checkpoint_cancellation_and_slot_reuse_shared_segments() {
   let first_chunk = fb_stream.next().await.unwrap().unwrap();
   assert!(first_chunk.contains("<div>hi") && first_chunk.contains("hi-hi"), "expected shared slot in fallback: {first_chunk}");
 }
+
+#[test]
+fn component_attr_rejects_unexpected_tokens_and_mixed_unquoted_braces() {
+  // Shorthand / unexpected tokens in component and <slot> tags must fail fast instead of dropping trailing attrs
+  assert_parse_err(r#"<Card {foo} title="Hi" slot="header"></Card>"#, "shorthand");
+  assert_parse_err(r#"<slot {x} name="header" />"#, "shorthand");
+  assert_parse_err(r#"<Card =bad title="Hi" />"#, "unexpected `=`");
+  assert_parse_err(r#"<Card "quoted" title="Hi" />"#, "unexpected quote");
+  assert_parse_err(r#"<Card 'quoted' title="Hi" />"#, "unexpected quote");
+  assert_parse_err(r#"<Card } title="Hi" />"#, "unbalanced `}`");
+
+  // Mixed unquoted braced values must fail instead of falling through to literal strings
+  assert_parse_err(r#"<Card a={x}suffix />"#, "trailing characters");
+  assert_parse_err(r#"<Card a={x}{y} />"#, "trailing characters");
+
+  // Valid boolean, quoted (including braces), self-closing, and single unquoted {expr} attributes still work
+  let ctx = ctx_with_components([("Card", "<div data-a=\"{a}\" data-b=\"{b}\" data-flag=\"{flag}\"><slot /></div>")]);
+  let html = render_ok(r#"<Card flag a="{x}suffix" b={val} />"#, &props([("val", "ok".into())]), &ctx);
+  assert_eq!(html, r#"<div data-a="{x}suffix" data-b="ok" data-flag="true"></div>"#);
+  let html2 = render_ok(r#"<Card a={val} />"#, &props([("val", "expr".into())]), &ctx);
+  assert_eq!(html2, r#"<div data-a="expr" data-b="" data-flag=""></div>"#);
+}
+
+#[test]
+fn sanitized_and_guarded_attrs_charge_allocations_once_and_lexical_slots_preserve_shadowing() {
+  // SanitizedAttr & GuardedAttr must not double-charge VmLimits::max_allocations
+  let payload = "a".repeat(200);
+  let tpl = compile(r#"<div id="sec-{p}"><a href="https://example.com/{p}">ok</a></div>"#);
+  let p = props([("p", TemplateValue::String(payload.clone()))]);
+  let expected = format!(r#"<div id="sec-{payload}"><a href="https://example.com/{payload}">ok</a></div>"#);
+  let mut ctx = RenderContext::new();
+  // Budget fits ~1x rendered output (expected.len() + small margin) and is strictly less than 2x payload
+  ctx.limits.max_allocations = expected.len() + 32;
+  assert_eq!(render_to_string(&tpl, &p, &ctx).unwrap(), expected);
+
+  // Lexical slot shadowing: frontmatter re-binding, loop shadowing frontmatter, inner loop shadowing outer, item shadowing index, props shadowing
+  let shadow_tpl = compile("---\nconst x = x + 1;\nconst x = x + 10;\nconst k = props.x;\n---\n{x}:{k}|{#each xs as x, i}[{x}/{i}:{#each ys as x, x}({x}){/each}]{/each}|{props.x}");
+  let sp = props([("x", TemplateValue::Int(5)), ("xs", TemplateValue::List(vec![TemplateValue::Int(100)])), ("ys", TemplateValue::List(vec![TemplateValue::String("v".into())]))]);
+  assert_eq!(render_to_string(&shadow_tpl, &sp, &RenderContext::new()).unwrap(), "16:5|[100/0:(v)]|5");
+
+  // Prop literally named "props" shadows synthetic props map
+  let props_prop_tpl = compile("{props.inner}|{props['inner']}");
+  let mut inner = BTreeMap::new();
+  inner.insert("inner".into(), TemplateValue::String("hit".into()));
+  assert_eq!(render_to_string(&props_prop_tpl, &props([("props", TemplateValue::Map(inner))]), &RenderContext::new()).unwrap(), "hit|hit");
+
+  // Postcard arena depth & bounds validation
+  let deep_src = format!("{{{}}}", "(".repeat(10) + "1" + &")".repeat(10));
+  let nested_add = format!("{{{}}}", "1 + ".repeat(12) + "1");
+  let deep_tpl = compile(&nested_add);
+  let encoded = deep_tpl.to_postcard().unwrap();
+  let tight_limits = VmLimits { max_depth: 4, ..VmLimits::default() };
+  assert!(matches!(CompiledTemplate::from_postcard_with_limits(&encoded, &tight_limits), Err(TemplateError::Vm { kind: VmErrorKind::DepthExceeded { limit: 4 }, .. })));
+  assert!(CompiledTemplate::from_postcard_with_limits(&encoded, &VmLimits::default()).is_ok());
+  assert_eq!(render_empty(&deep_src), "1");
+
+  // Crafted cyclic & out-of-bounds ExprNode arena must be rejected on postcard decode
+  let mut cyclic = compile("{a}");
+  cyclic.exprs = vec![cordis_template::ExprNode::Not(cordis_template::ExprId(0))];
+  let cyclic_bytes = cyclic.to_postcard().unwrap();
+  assert!(matches!(CompiledTemplate::from_postcard(&cyclic_bytes), Err(TemplateError::Vm { kind: VmErrorKind::DepthExceeded { .. }, .. })));
+
+  let mut oob = compile("{a}");
+  oob.exprs = vec![cordis_template::ExprNode::Not(cordis_template::ExprId(99))];
+  let oob_bytes = oob.to_postcard().unwrap();
+  assert!(matches!(CompiledTemplate::from_postcard(&oob_bytes), Err(TemplateError::Codec(_))));
+}

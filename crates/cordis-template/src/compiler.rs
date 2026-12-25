@@ -9,7 +9,9 @@ use cordis_ssr::{
 
 use crate::error::{SourceSpan, TemplateError};
 use crate::expr::{compile_expression, compile_frontmatter_with_base, trim_with_lead};
-use crate::ir::{CompiledTemplate, DEFAULT_MAX_SOURCE_BYTES, DEFAULT_SLOT, EscapeContext, IrOp, PropArg, PropSchema, SanitizedAttrKind, VmLimits, compute_template_hash};
+use crate::ir::{
+  CompiledTemplate, DEFAULT_MAX_SOURCE_BYTES, DEFAULT_SLOT, EscapeContext, Expr, ExprId, ExprNode, Frontmatter, IrOp, PropArg, PropSchema, SanitizedAttrKind, VmLimits, compute_template_hash,
+};
 use crate::render::{AttrPolicy, classify_html_attr, write_sanitized_attr_value};
 
 type FrontmatterSplit<'a> = (Option<(&'a str, usize)>, &'a str, usize);
@@ -62,12 +64,32 @@ impl TemplateCompiler {
       pos += rel + 1;
       line_starts.push(pos);
     }
-    let frontmatter = fm_src.filter(|(fm, _)| !fm.trim().is_empty()).map(|(fm, fm_off)| compile_frontmatter_with_base(fm, span_at(&line_starts, source.len(), fm_off), &self.limits)).transpose()?;
+    let raw_fm = fm_src.filter(|(fm, _)| !fm.trim().is_empty()).map(|(fm, fm_off)| compile_frontmatter_with_base(fm, span_at(&line_starts, source.len(), fm_off), &self.limits)).transpose()?;
+    let mut lower = LowerState::default();
+    let frontmatter = raw_fm.map(|rfm| {
+      let mut bindings = Vec::with_capacity(rfm.bindings.len());
+      for (name, expr, sp) in rfm.bindings {
+        let expr_id = lower.lower_expr(expr);
+        let slot = match lower.scopes.iter().find_map(|(k, s)| (*k == name).then_some(*s)) {
+          Some(existing) => existing,
+          None => {
+            let s = lower.next_slot;
+            lower.next_slot += 1;
+            lower.scopes.push((name, s));
+            s
+          }
+        };
+        bindings.push((slot, expr_id, sp));
+      }
+      Frontmatter { imports: rfm.imports, bindings }
+    });
+    let fm_slots = lower.next_slot;
     let imports = frontmatter.as_ref().map_or_else(Vec::new, |fm| fm.imports.clone());
-    let mut sc = Scanner { src: source, line_starts: &line_starts, i: body_offset, end: source.len(), depth: 0, max_depth: self.limits.max_depth, limits: &self.limits, eof_no_gt: false };
+    let mut sc =
+      Scanner { src: source, line_starts: &line_starts, i: body_offset, end: source.len(), depth: 0, max_depth: self.limits.max_depth, limits: &self.limits, eof_no_gt: false, lower: &mut lower };
     let ops = sc.scan_body(None, &[], EscapeContext::Text, None)?;
     let estimated_size = ops.iter().map(|o| if let IrOp::StaticHtml(s) = o { s.len() } else { 32 }).sum::<usize>().max(64);
-    Ok(CompiledTemplate { hash, frontmatter, prop_schema, imports, ops, estimated_size })
+    Ok(CompiledTemplate { hash, frontmatter, prop_schema, imports, exprs: lower.exprs, fm_slots, ops, estimated_size })
   }
 }
 
@@ -99,7 +121,80 @@ fn push_space(lit: &mut String, need_space: bool) {
   }
 }
 
-struct Scanner<'a> {
+#[derive(Default)]
+struct LowerState {
+  exprs: Vec<ExprNode>,
+  scopes: Vec<(String, u32)>,
+  next_slot: u32,
+}
+impl LowerState {
+  fn lookup_slot(&self, name: &str) -> Option<u32> {
+    self.scopes.iter().rev().find_map(|(k, s)| (k == name).then_some(*s))
+  }
+  fn push_node(&mut self, node: ExprNode) -> ExprId {
+    let id = ExprId(self.exprs.len() as u32);
+    self.exprs.push(node);
+    id
+  }
+  fn lower_expr(&mut self, expr: Expr) -> ExprId {
+    let node = match expr {
+      Expr::Literal(v) => ExprNode::Literal(v),
+      Expr::Var(name) => match self.lookup_slot(&name) {
+        Some(slot) => ExprNode::Local(slot),
+        None if name == "props" => ExprNode::PropsMap,
+        None => ExprNode::Var(name),
+      },
+      Expr::Field(base, field) => {
+        if matches!(base.as_ref(), Expr::Var(v) if v == "props") && self.lookup_slot("props").is_none() {
+          ExprNode::PropField(field)
+        } else {
+          let b = self.lower_expr(*base);
+          ExprNode::Field(b, field)
+        }
+      }
+      Expr::Index(base, idx) => {
+        if matches!(base.as_ref(), Expr::Var(v) if v == "props") && self.lookup_slot("props").is_none() {
+          let i = self.lower_expr(*idx);
+          ExprNode::PropIndex(i)
+        } else {
+          let b = self.lower_expr(*base);
+          let i = self.lower_expr(*idx);
+          ExprNode::Index(b, i)
+        }
+      }
+      Expr::Not(inner) => {
+        let a = self.lower_expr(*inner);
+        ExprNode::Not(a)
+      }
+      Expr::Neg(inner) => {
+        let a = self.lower_expr(*inner);
+        ExprNode::Neg(a)
+      }
+      Expr::Binary { op, left, right } => {
+        let l = self.lower_expr(*left);
+        let r = self.lower_expr(*right);
+        ExprNode::Binary { op, left: l, right: r }
+      }
+      Expr::Ternary { cond, then_expr, else_expr } => {
+        let c = self.lower_expr(*cond);
+        let t = self.lower_expr(*then_expr);
+        let e = self.lower_expr(*else_expr);
+        ExprNode::Ternary { cond: c, then_expr: t, else_expr: e }
+      }
+      Expr::Call { name, args } => {
+        let lowered = args.into_iter().map(|a| self.lower_expr(a)).collect();
+        ExprNode::Call { name, args: lowered }
+      }
+      Expr::List(items) => {
+        let lowered = items.into_iter().map(|a| self.lower_expr(a)).collect();
+        ExprNode::List(lowered)
+      }
+    };
+    self.push_node(node)
+  }
+}
+
+struct Scanner<'a, 'b> {
   src: &'a str,
   line_starts: &'a [usize],
   i: usize,
@@ -108,8 +203,13 @@ struct Scanner<'a> {
   max_depth: usize,
   limits: &'a VmLimits,
   eof_no_gt: bool,
+  lower: &'b mut LowerState,
 }
-impl<'a> Scanner<'a> {
+impl<'a, 'b> Scanner<'a, 'b> {
+  fn compile_lower(&mut self, src: &str, sp: SourceSpan) -> Result<ExprId, TemplateError> {
+    let raw = compile_expression(src, sp, self.limits)?;
+    Ok(self.lower.lower_expr(raw))
+  }
   fn rest(&self) -> &'a str {
     &self.src[self.i..self.end]
   }
@@ -300,7 +400,7 @@ impl<'a> Scanner<'a> {
       match mode {
         BlockMode::Content(EscapeContext::Text) => {
           let esp = self.sp(t_off + rel);
-          Ok(IrOp::RawExpr { expr: compile_expression(e, esp, self.limits)?, span: esp })
+          Ok(IrOp::RawExpr { expr: self.compile_lower(e, esp)?, span: esp })
         }
         BlockMode::Content(_) => Err(TemplateError::parse("raw `{@html ...}` expression is not allowed inside HTML attribute values; use `{expr}` instead", sp)),
         BlockMode::HtmlAttrs(_) => Err(TemplateError::parse("raw `{@html ...}` expression is not allowed in HTML start-tag attribute position", sp)),
@@ -309,7 +409,7 @@ impl<'a> Scanner<'a> {
       Err(TemplateError::parse(format!("unexpected block directive `{{{t}}}`"), if matches!(mode, BlockMode::HtmlAttrs(_)) { sp } else { self.sp(t_off) }))
     } else if let BlockMode::Content(context) = mode {
       let esp = self.sp(t_off);
-      Ok(IrOp::TextExpr { expr: compile_expression(t, esp, self.limits)?, span: esp, context })
+      Ok(IrOp::TextExpr { expr: self.compile_lower(t, esp)?, span: esp, context })
     } else {
       Err(TemplateError::parse("bare `{...}` expression is not allowed in HTML start-tag attribute position", sp))
     }
@@ -357,7 +457,12 @@ impl<'a> Scanner<'a> {
     Ok(true)
   }
   fn scan_sub_range(&mut self, start: usize, end: usize, text_ctx: EscapeContext) -> Result<Vec<IrOp>, TemplateError> {
-    Scanner { src: self.src, line_starts: self.line_starts, i: start, end, depth: self.depth, max_depth: self.max_depth, limits: self.limits, eof_no_gt: false }.scan_body(None, &[], text_ctx, None)
+    Scanner { src: self.src, line_starts: self.line_starts, i: start, end, depth: self.depth, max_depth: self.max_depth, limits: self.limits, eof_no_gt: false, lower: self.lower }.scan_body(
+      None,
+      &[],
+      text_ctx,
+      None,
+    )
   }
   fn scan_html_start_tag(&mut self, ops: &mut Vec<IrOp>, lit: &mut String, slot_out: Option<&mut Option<String>>) -> Result<(&'a str, bool), TemplateError> {
     let open = self.i;
@@ -569,7 +674,7 @@ impl<'a> Scanner<'a> {
     }
   }
   fn scan_if(&mut self, cond_src: &str, sp: SourceSpan, open: usize, mode: BlockMode) -> Result<IrOp, TemplateError> {
-    let mut branches = vec![(compile_expression(cond_src, sp, self.limits)?, sp, self.scan_block_body(mode, &[":else if", ":else", "/if"])?)];
+    let mut branches = vec![(self.compile_lower(cond_src, sp)?, sp, self.scan_block_body(mode, &[":else if", ":else", "/if"])?)];
     while self.i < self.end {
       let (tag, tsp) = self.read_braced()?;
       let (trimmed, lead) = trim_with_lead(tag);
@@ -579,7 +684,7 @@ impl<'a> Scanner<'a> {
         t => {
           let (nc, rel) = strip_kw_rel(t, ":else if").ok_or_else(|| TemplateError::parse(format!("expected `{{/if}}`, got `{{{t}}}`"), tsp))?;
           let nc_sp = self.sp(tsp.offset + lead + rel);
-          branches.push((compile_expression(nc, nc_sp, self.limits)?, nc_sp, self.scan_block_body(mode, &[":else if", ":else", "/if"])?));
+          branches.push((self.compile_lower(nc, nc_sp)?, nc_sp, self.scan_block_body(mode, &[":else if", ":else", "/if"])?));
         }
       }
     }
@@ -598,8 +703,23 @@ impl<'a> Scanner<'a> {
     };
     let (iter_trimmed, iter_lead) = trim_with_lead(iter_src);
     let iter_sp = self.sp(sp.offset + iter_lead);
-    let iterable = compile_expression(iter_trimmed, iter_sp, self.limits)?;
-    let mut body = self.scan_block_body(mode, &[":else", "/each"])?;
+    let iterable = self.compile_lower(iter_trimmed, iter_sp)?;
+    let saved_scopes = self.lower.scopes.len();
+    let saved_slot = self.lower.next_slot;
+    let item_slot = self.lower.next_slot;
+    self.lower.next_slot += 1;
+    let index_slot = index.map(|idx_name| {
+      let s = self.lower.next_slot;
+      self.lower.next_slot += 1;
+      self.lower.scopes.push((idx_name, s));
+      s
+    });
+    // Push item after index so item shadows index if identically named (matching runtime precedence).
+    self.lower.scopes.push((item, item_slot));
+    let body_res = self.scan_block_body(mode, &[":else", "/each"]);
+    self.lower.scopes.truncate(saved_scopes);
+    self.lower.next_slot = saved_slot;
+    let mut body = body_res?;
     if matches!(mode, BlockMode::HtmlAttrs(_))
       && !body.is_empty()
       && !matches!(body.first(), Some(IrOp::StaticHtml(s)) if s.starts_with(|c: char| c.is_ascii_whitespace()))
@@ -619,7 +739,7 @@ impl<'a> Scanner<'a> {
       ":else" => self.scan_else("/each", open, mode)?,
       other => return Err(TemplateError::parse(format!("expected `{{/each}}`, got `{{{other}}}`"), tsp)),
     };
-    Ok(IrOp::Loop { iterable, item, index, span: iter_sp, body, else_ops })
+    Ok(IrOp::Loop { iterable, item_slot, index_slot, span: iter_sp, body, else_ops })
   }
   fn try_scan_tag(&mut self, extract_slot_prop: bool) -> Result<Option<(IrOp, Option<String>)>, TemplateError> {
     let rest = self.rest();
@@ -662,7 +782,7 @@ impl<'a> Scanner<'a> {
           ComponentAttrVal::Expr { src: expr_src, offset } => {
             let (trimmed, lead) = trim_with_lead(expr_src);
             let esp = self.sp(offset + lead);
-            PropArg::Expr { expr: compile_expression(trimmed, esp, self.limits)?, span: esp }
+            PropArg::Expr { expr: self.compile_lower(trimmed, esp)?, span: esp }
           }
         };
         props.push((k.to_owned(), value));
@@ -810,19 +930,30 @@ fn scan_tag_open_braced<'a>(s: &'a str, base_off: usize, sp: impl Fn(usize) -> S
 fn scan_component_attr<'a>(header: &'a str, mut p: usize, base_off: usize, sp: impl Fn(usize) -> SourceSpan) -> Result<Option<(&'a str, ComponentAttrVal<'a>, usize)>, TemplateError> {
   let bytes = header.as_bytes();
   p += bytes[p..].iter().take_while(|b| b.is_ascii_whitespace() || **b == b'/').count();
-  let Some(attr) = (p < bytes.len())
-    .then(|| {
-      scan_html_attr_with(header, p, bytes.len(), |slice, is_quoted| if is_quoted { Ok(Some(1)) } else { find_closing_brace(&slice[1..]).map(|rel| Some(2 + rel)).ok_or(()) })
-        .map_err(|e| map_attr_scan_err(e, base_off, sp, true))
-    })
-    .transpose()?
-    .flatten()
-  else {
+  if p >= bytes.len() {
     return Ok(None);
+  }
+  let Some(attr) = scan_html_attr_with(header, p, bytes.len(), |slice, is_quoted| if is_quoted { Ok(Some(1)) } else { find_closing_brace(&slice[1..]).map(|rel| Some(2 + rel)).ok_or(()) })
+    .map_err(|e| map_attr_scan_err(e, base_off, &sp, true))?
+  else {
+    let msg = match bytes[p] {
+      b'{' => "shorthand `{...}` attribute is not supported in component tags; use `name={expr}`",
+      b'}' => "unbalanced `}` brace in component attribute position",
+      b'=' => "unexpected `=` in component attribute position",
+      b'"' | b'\'' => "unexpected quote in component attribute position",
+      _ => "unexpected token in component attribute position",
+    };
+    return Err(TemplateError::parse(msg, sp(base_off + p)));
   };
   let val = match attr.val {
     None => ComponentAttrVal::Bool,
-    Some((val_start, None, rs, re)) if bytes[val_start] == b'{' && re > rs + 1 && bytes[re - 1] == b'}' => ComponentAttrVal::Expr { src: &header[rs + 1..re - 1], offset: base_off + rs + 1 },
+    Some((val_start, None, rs, re)) if bytes[val_start] == b'{' => {
+      if re > rs + 1 && bytes[re - 1] == b'}' && find_closing_brace(&header[rs + 1..re]) == Some(re - rs - 2) {
+        ComponentAttrVal::Expr { src: &header[rs + 1..re - 1], offset: base_off + rs + 1 }
+      } else {
+        return Err(TemplateError::parse("unquoted `{expr}` component attribute cannot contain trailing characters; quote the value or use a single `{expr}`", sp(base_off + val_start)));
+      }
+    }
     Some((_, _, rs, re)) => ComponentAttrVal::Str(&header[rs..re]),
   };
   Ok(Some((attr.name, val, attr.next)))
