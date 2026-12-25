@@ -15,7 +15,7 @@ use tokio::runtime::{Handle as RuntimeHandle, Id as RuntimeId};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-use crate::CronSchedule;
+use crate::{CronSchedule, CronTimeZone, DstPolicy};
 
 type FiberKey = (u64, u64);
 
@@ -97,6 +97,10 @@ pub struct JobOptions {
   pub run_timeout: Option<Duration>,
   /// Optional bounded drift-free schedule jitter in `[0, jitter]`.
   pub jitter: Option<Duration>,
+  /// Optional timezone override applied to [`TimerSchedule::Cron`] jobs.
+  pub timezone: Option<CronTimeZone>,
+  /// Optional DST transition policy override applied to [`TimerSchedule::Cron`] jobs.
+  pub dst_policy: Option<DstPolicy>,
 }
 impl JobOptions {
   /// Creates empty default [`JobOptions`].
@@ -138,6 +142,16 @@ impl JobOptions {
     self.jitter = Some(jitter);
     self
   }
+  /// Sets the timezone override for [`TimerSchedule::Cron`] jobs.
+  pub fn with_timezone(mut self, timezone: CronTimeZone) -> Self {
+    self.timezone = Some(timezone);
+    self
+  }
+  /// Sets the DST transition policy override for [`TimerSchedule::Cron`] jobs.
+  pub fn with_dst_policy(mut self, dst_policy: DstPolicy) -> Self {
+    self.dst_policy = Some(dst_policy);
+    self
+  }
 }
 
 /// Schedule specification for [`TimerService::schedule_in`], [`TimerHandle::reschedule`], and [`TimerService::reschedule_by_name`].
@@ -166,6 +180,8 @@ pub enum ScheduleError {
   RuntimeUnavailable,
   /// Rescheduling is not supported for this job or target schedule.
   UnsupportedReschedule,
+  /// The configured timezone in [`JobOptions`] is invalid.
+  InvalidTimezone,
 }
 impl fmt::Display for ScheduleError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -176,6 +192,7 @@ impl fmt::Display for ScheduleError {
       Self::InactiveContext => f.write_str("cannot schedule timer on an inactive, aborted, or stale context"),
       Self::RuntimeUnavailable => f.write_str("no active Tokio runtime is available"),
       Self::UnsupportedReschedule => f.write_str("timer job cannot be rescheduled with the requested schedule"),
+      Self::InvalidTimezone => f.write_str("invalid timer timezone configuration"),
     }
   }
 }
@@ -222,6 +239,8 @@ struct JobConfig {
   misfire: Option<MisfirePolicy>,
   run_timeout: Option<Duration>,
   jitter: Option<Duration>,
+  timezone: Option<CronTimeZone>,
+  dst_policy: Option<DstPolicy>,
 }
 impl From<JobOptions> for JobConfig {
   fn from(opts: JobOptions) -> Self {
@@ -233,6 +252,8 @@ impl From<JobOptions> for JobConfig {
       misfire: opts.misfire,
       run_timeout: opts.run_timeout,
       jitter: opts.jitter,
+      timezone: opts.timezone,
+      dst_policy: opts.dst_policy,
     }
   }
 }
@@ -247,6 +268,8 @@ struct JobState {
   misfire: Option<MisfirePolicy>,
   run_timeout: Option<Duration>,
   jitter: Option<Duration>,
+  timezone: Option<CronTimeZone>,
+  dst_policy: Option<DstPolicy>,
   kind: AtomicU8,
   flags: AtomicU8,
   next_run_ms: AtomicI64,
@@ -273,6 +296,8 @@ impl fmt::Debug for JobState {
       .field("misfire", &self.misfire)
       .field("run_timeout", &self.run_timeout)
       .field("jitter", &self.jitter)
+      .field("timezone", &self.timezone)
+      .field("dst_policy", &self.dst_policy)
       .finish()
   }
 }
@@ -288,6 +313,8 @@ impl JobState {
       misfire: config.misfire,
       run_timeout: config.run_timeout,
       jitter: config.jitter,
+      timezone: config.timezone,
+      dst_policy: config.dst_policy,
       kind: AtomicU8::new(kind as u8),
       flags: AtomicU8::new(FLAG_COUNTED),
       next_run_ms: AtomicI64::new(NONE_TS),
@@ -471,6 +498,14 @@ impl TimerHandle {
   /// Returns the optional maximum schedule jitter configured for this timer job.
   pub fn jitter(&self) -> Option<Duration> {
     self.0.as_ref().and_then(|s| s.jitter)
+  }
+  /// Returns the optional timezone override configured for this timer job.
+  pub fn timezone(&self) -> Option<CronTimeZone> {
+    self.0.as_ref().and_then(|s| s.timezone)
+  }
+  /// Returns the optional DST transition policy override configured for this timer job.
+  pub fn dst_policy(&self) -> Option<DstPolicy> {
+    self.0.as_ref().and_then(|s| s.dst_policy)
   }
   /// Returns the kind of timer represented by this handle, or `None` if inactive at creation.
   pub fn kind(&self) -> Option<TimerKind> {
@@ -1172,6 +1207,10 @@ fn schedule_job(ctx: &Context, mut meta: TimerMeta, mut payload: JobPayload, ini
   }
   if options.run_timeout.is_some_and(|d| d.is_zero()) {
     return Err(ScheduleError::InvalidTimeout);
+  }
+  let mut options = options;
+  if let Some(tz) = options.timezone {
+    options.timezone = Some(tz.validate().map_err(|_| ScheduleError::InvalidTimezone)?);
   }
   let fiber = ctx.fiber();
   let signal = fiber.signal();
@@ -1974,7 +2013,13 @@ impl TimerService {
         let callback: RepeatCallback = Box::new(move || Box::pin(task()));
         schedule_job(ctx, TimerMeta::Every(period), JobPayload::Every(Some(callback)), Some(period), false, options)
       }
-      TimerSchedule::Cron(cron) => {
+      TimerSchedule::Cron(mut cron) => {
+        if let Some(tz) = options.timezone {
+          cron = cron.with_timezone(tz).map_err(|_| ScheduleError::InvalidTimezone)?;
+        }
+        if let Some(policy) = options.dst_policy {
+          cron = cron.with_dst_policy(policy);
+        }
         let callback: RepeatCallback = Box::new(move || Box::pin(task()));
         schedule_job(ctx, TimerMeta::Cron(Box::new(cron)), JobPayload::Cron { callback: Some(callback), next_target_ms: None }, None, true, options)
       }

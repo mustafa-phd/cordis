@@ -9,7 +9,10 @@ use std::time::Duration;
 
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_core::{Context, CoreError, EffectOutput, ErrorEvent, Service as _};
-use cordis_timer::{CronError, CronSchedule, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGMENTS, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
+use cordis_timer::{
+  CronError, CronSchedule, CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, DstRule, DstTransition, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGMENTS, MAX_TIMEZONE_BYTES, MAX_UTC_OFFSET_SECS,
+  MIN_UTC_OFFSET_SECS,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_timer::{JobOptions, MisfirePolicy, ScheduleError, TimerHandle, TimerKind, TimerSchedule, TimerService};
 #[cfg(not(target_arch = "wasm32"))]
@@ -3259,5 +3262,297 @@ async fn four_ary_heap_retain_compaction_past_threshold_preserves_deadline_order
   assert!(rx.try_recv().is_err());
   assert_eq!(cancelled_hits.load(Ordering::SeqCst), 0);
   assert_eq!(timer.active_count(), 0);
+  root.fiber().dispose().await.unwrap();
+}
+
+#[test]
+fn dst_spring_forward_gaps_northern_and_southern_hemispheres() {
+  // 1. America/New_York: 2026-03-08 02:00 EST (-5) -> 03:00 EDT (-4) at 07:00:00Z.
+  let ny_shift = CronSchedule::parse_in_timezone("30 2 * * *", "America/New_York").unwrap();
+  assert_eq!(ny_shift.dst_policy(), DstPolicy::new(DstGapPolicy::ShiftForward, DstFoldPolicy::First));
+  let ny_skip = ny_shift.clone().with_dst_policy(DstPolicy::default().with_gap(DstGapPolicy::Skip));
+
+  // Before gap: 2026-03-07 02:30 EST = 07:30Z; 2026-03-08 02:30 is skipped -> ShiftForward fires at 07:00Z (03:00 EDT);
+  // 2026-03-09 02:30 EDT = 06:30Z.
+  assert_eq!(upcoming(&ny_shift, utc(2026, 3, 7, 7, 29, 59), 3), vec![utc(2026, 3, 7, 7, 30, 0), utc(2026, 3, 8, 7, 0, 0), utc(2026, 3, 9, 6, 30, 0)]);
+  // Exact boundary seconds around the 07:00:00Z transition.
+  assert_eq!(ny_shift.next_utc_secs_after(utc(2026, 3, 8, 6, 59, 58)), Some(utc(2026, 3, 8, 7, 0, 0)));
+  assert_eq!(ny_shift.next_utc_secs_after(utc(2026, 3, 8, 6, 59, 59)), Some(utc(2026, 3, 8, 7, 0, 0)));
+  assert_eq!(ny_shift.next_utc_secs_after(utc(2026, 3, 8, 7, 0, 0)), Some(utc(2026, 3, 9, 6, 30, 0)));
+
+  // Skip policy drops 2026-03-08 02:30 completely and advances to 2026-03-09 02:30 EDT (06:30Z).
+  assert_eq!(upcoming(&ny_skip, utc(2026, 3, 7, 7, 29, 59), 2), vec![utc(2026, 3, 7, 7, 30, 0), utc(2026, 3, 9, 6, 30, 0)]);
+  assert_eq!(ny_skip.next_utc_secs_after(utc(2026, 3, 8, 6, 59, 59)), Some(utc(2026, 3, 9, 6, 30, 0)));
+
+  // Every 15 minutes across the spring-forward gap: 01:45 EST (06:45Z) -> 03:00 EDT (07:00Z) -> 03:15 EDT (07:15Z).
+  let ny_15m = CronSchedule::parse_in_timezone("*/15 * * * *", "America/New_York").unwrap();
+  assert_eq!(upcoming(&ny_15m, utc(2026, 3, 8, 6, 30, 0), 4), vec![utc(2026, 3, 8, 6, 45, 0), utc(2026, 3, 8, 7, 0, 0), utc(2026, 3, 8, 7, 15, 0), utc(2026, 3, 8, 7, 30, 0)]);
+
+  // 2. Europe/London: 2026-03-29 01:00 GMT (0) -> 02:00 BST (+1) at 01:00:00Z.
+  let lon_shift = CronSchedule::parse_in_timezone("30 1 * * *", "Europe/London").unwrap();
+  let lon_skip = lon_shift.clone().with_dst_policy(DstPolicy::default().with_gap(DstGapPolicy::Skip));
+  assert_eq!(lon_shift.next_utc_secs_after(utc(2026, 3, 29, 0, 59, 59)), Some(utc(2026, 3, 29, 1, 0, 0)));
+  assert_eq!(lon_skip.next_utc_secs_after(utc(2026, 3, 29, 0, 59, 59)), Some(utc(2026, 3, 30, 0, 30, 0)));
+
+  // 3. Australia/Sydney (Southern Hemisphere): 2026-10-04 02:00 AEST (+10) -> 03:00 AEDT (+11) at 2026-10-03T16:00:00Z.
+  let syd_shift = CronSchedule::parse_in_timezone("30 2 * * *", "Australia/Sydney").unwrap();
+  let syd_skip = syd_shift.clone().with_dst_policy(DstPolicy::default().with_gap(DstGapPolicy::Skip));
+  assert_eq!(upcoming(&syd_shift, utc(2026, 10, 3, 15, 0, 0), 2), vec![utc(2026, 10, 3, 16, 0, 0), utc(2026, 10, 4, 15, 30, 0)]);
+  assert_eq!(syd_skip.next_utc_secs_after(utc(2026, 10, 3, 15, 0, 0)), Some(utc(2026, 10, 4, 15, 30, 0)));
+
+  // 4. Australia/Lord_Howe (30-min DST): 2026-10-04 02:00 LHST (+10:30) -> 02:30 LHDT (+11:00) at 2026-10-03T15:30:00Z.
+  let lh_shift = CronSchedule::parse_in_timezone("15 2 * * *", "Australia/Lord_Howe").unwrap();
+  let lh_skip = lh_shift.clone().with_dst_policy(DstPolicy::default().with_gap(DstGapPolicy::Skip));
+  assert_eq!(upcoming(&lh_shift, utc(2026, 10, 3, 15, 0, 0), 2), vec![utc(2026, 10, 3, 15, 30, 0), utc(2026, 10, 4, 15, 15, 0)]);
+  assert_eq!(lh_skip.next_utc_secs_after(utc(2026, 10, 3, 15, 0, 0)), Some(utc(2026, 10, 4, 15, 15, 0)));
+  // 02:30 exists in Lord Howe on transition day (not in the 30-min gap [02:00, 02:30)).
+  let lh_0230 = CronSchedule::parse_in_timezone("30 2 * * *", "Australia/Lord_Howe").unwrap().with_dst_policy(DstPolicy::default().with_gap(DstGapPolicy::Skip));
+  assert_eq!(lh_0230.next_utc_secs_after(utc(2026, 10, 3, 15, 0, 0)), Some(utc(2026, 10, 3, 15, 30, 0)));
+}
+
+#[test]
+fn dst_fall_back_folds_first_second_and_both() {
+  // 1. America/New_York: 2026-11-01 02:00 EDT (-4) -> 01:00 EST (-5) at 06:00:00Z.
+  // Ambiguous local interval [01:00, 02:00):
+  //   01:30 EDT = 05:30:00Z (First), 01:30 EST = 06:30:00Z (Second), next day 01:30 EST = 2026-11-02T06:30:00Z.
+  let ny_first = CronSchedule::parse_in_timezone("30 1 * * *", "America/New_York").unwrap();
+  let ny_second = ny_first.clone().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Second));
+  let ny_both = ny_first.clone().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Both));
+
+  assert_eq!(upcoming(&ny_first, utc(2026, 11, 1, 4, 59, 59), 2), vec![utc(2026, 11, 1, 5, 30, 0), utc(2026, 11, 2, 6, 30, 0)]);
+  // Mid-fold cursor in second half (06:00:01Z = 01:00:01 EST): First must NOT fire 01:30 EST.
+  assert_eq!(ny_first.next_utc_secs_after(utc(2026, 11, 1, 6, 0, 0)), Some(utc(2026, 11, 2, 6, 30, 0)));
+
+  assert_eq!(upcoming(&ny_second, utc(2026, 11, 1, 4, 0, 0), 2), vec![utc(2026, 11, 1, 6, 30, 0), utc(2026, 11, 2, 6, 30, 0)]);
+  // Mid-fold cursor in first half (05:45:00Z = 01:45 EDT): Second MUST still fire 01:30 EST (06:30Z).
+  assert_eq!(ny_second.next_utc_secs_after(utc(2026, 11, 1, 5, 45, 0)), Some(utc(2026, 11, 1, 6, 30, 0)));
+
+  assert_eq!(upcoming(&ny_both, utc(2026, 11, 1, 4, 59, 59), 3), vec![utc(2026, 11, 1, 5, 30, 0), utc(2026, 11, 1, 6, 30, 0), utc(2026, 11, 2, 6, 30, 0)]);
+
+  // Every 15 minutes across the fold under First, Second, and Both.
+  let ny_15_first = CronSchedule::parse_in_timezone("*/15 * * * *", "America/New_York").unwrap();
+  let ny_15_second = ny_15_first.clone().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Second));
+  let ny_15_both = ny_15_first.clone().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Both));
+  assert_eq!(
+    upcoming(&ny_15_first, utc(2026, 11, 1, 4, 45, 0), 5),
+    vec![utc(2026, 11, 1, 5, 0, 0), utc(2026, 11, 1, 5, 15, 0), utc(2026, 11, 1, 5, 30, 0), utc(2026, 11, 1, 5, 45, 0), utc(2026, 11, 1, 7, 0, 0)]
+  );
+  assert_eq!(
+    upcoming(&ny_15_second, utc(2026, 11, 1, 4, 45, 0), 5),
+    vec![utc(2026, 11, 1, 6, 0, 0), utc(2026, 11, 1, 6, 15, 0), utc(2026, 11, 1, 6, 30, 0), utc(2026, 11, 1, 6, 45, 0), utc(2026, 11, 1, 7, 0, 0)]
+  );
+  assert_eq!(
+    upcoming(&ny_15_both, utc(2026, 11, 1, 4, 45, 0), 9),
+    vec![
+      utc(2026, 11, 1, 5, 0, 0),
+      utc(2026, 11, 1, 5, 15, 0),
+      utc(2026, 11, 1, 5, 30, 0),
+      utc(2026, 11, 1, 5, 45, 0),
+      utc(2026, 11, 1, 6, 0, 0),
+      utc(2026, 11, 1, 6, 15, 0),
+      utc(2026, 11, 1, 6, 30, 0),
+      utc(2026, 11, 1, 6, 45, 0),
+      utc(2026, 11, 1, 7, 0, 0),
+    ]
+  );
+
+  // 2. Europe/Berlin: 2026-10-25 03:00 CEST (+2) -> 02:00 CET (+1) at 01:00:00Z.
+  let ber_both = CronSchedule::parse_in_timezone("30 2 * * *", "Europe/Berlin").unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Both));
+  assert_eq!(upcoming(&ber_both, utc(2026, 10, 24, 23, 59, 59), 2), vec![utc(2026, 10, 25, 0, 30, 0), utc(2026, 10, 25, 1, 30, 0)]);
+
+  // 3. Australia/Sydney (Southern Hemisphere): 2026-04-05 03:00 AEDT (+11) -> 02:00 AEST (+10) at 2026-04-04T16:00:00Z.
+  let syd_both = CronSchedule::parse_in_timezone("30 2 * * *", "Australia/Sydney").unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Both));
+  assert_eq!(upcoming(&syd_both, utc(2026, 4, 4, 15, 0, 0), 2), vec![utc(2026, 4, 4, 15, 30, 0), utc(2026, 4, 4, 16, 30, 0)]);
+
+  // 4. Australia/Lord_Howe (30-min fold): 2026-04-05 02:00 LHDT (+11:00) -> 01:30 LHST (+10:30) at 2026-04-04T15:00:00Z.
+  // Fold is [01:30, 02:00): 01:45 LHDT = 14:45Z, 01:45 LHST = 15:15Z.
+  let lh_both = CronSchedule::parse_in_timezone("45 1 * * *", "Australia/Lord_Howe").unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Both));
+  assert_eq!(upcoming(&lh_both, utc(2026, 4, 4, 14, 0, 0), 2), vec![utc(2026, 4, 4, 14, 45, 0), utc(2026, 4, 4, 15, 15, 0)]);
+}
+
+#[test]
+fn dst_daily_weekly_wall_clock_invariance_and_leap_years() {
+  // Daily 09:00 America/New_York shifts 14:00Z (EST) -> 13:00Z (EDT) on 2026-03-08 and back on 2026-11-01.
+  let ny_9am = CronSchedule::parse_in_timezone("0 9 * * *", "America/New_York").unwrap();
+  assert_eq!(upcoming(&ny_9am, utc(2026, 3, 7, 13, 59, 59), 3), vec![utc(2026, 3, 7, 14, 0, 0), utc(2026, 3, 8, 13, 0, 0), utc(2026, 3, 9, 13, 0, 0)]);
+  assert_eq!(upcoming(&ny_9am, utc(2026, 10, 31, 12, 59, 59), 3), vec![utc(2026, 10, 31, 13, 0, 0), utc(2026, 11, 1, 14, 0, 0), utc(2026, 11, 2, 14, 0, 0)]);
+
+  // Weekly 09:00 MON in Europe/Paris across spring (2026-03-29) and fall (2026-10-25).
+  let par_mon = CronSchedule::parse_in_timezone("0 9 * * MON", "Europe/Paris").unwrap();
+  assert_eq!(upcoming(&par_mon, utc(2026, 3, 23, 7, 59, 59), 2), vec![utc(2026, 3, 23, 8, 0, 0), utc(2026, 3, 30, 7, 0, 0)]);
+  assert_eq!(upcoming(&par_mon, utc(2026, 10, 19, 6, 59, 59), 2), vec![utc(2026, 10, 19, 7, 0, 0), utc(2026, 10, 26, 8, 0, 0)]);
+
+  // Pacific/Chatham (45-min offset: +12:45 standard, +13:45 DST).
+  let chatham = CronSchedule::parse_in_timezone("0 14 * * *", "Pacific/Chatham").unwrap();
+  assert_eq!(chatham.next_utc_secs_after(utc(2026, 7, 1, 0, 0, 0)), Some(utc(2026, 7, 1, 1, 15, 0))); // 14:00 +12:45 = 01:15Z
+  assert_eq!(chatham.next_utc_secs_after(utc(2026, 1, 1, 0, 0, 0)), Some(utc(2026, 1, 1, 0, 15, 0))); // 14:00 +13:45 = 00:15Z
+
+  // Europe/Dublin negative DST (IST +1 in summer, GMT 0 in winter).
+  let dublin = CronSchedule::parse_in_timezone("0 9 * * *", "Europe/Dublin").unwrap();
+  assert_eq!(dublin.next_utc_secs_after(utc(2026, 1, 15, 0, 0, 0)), Some(utc(2026, 1, 15, 9, 0, 0)));
+  assert_eq!(dublin.next_utc_secs_after(utc(2026, 7, 15, 0, 0, 0)), Some(utc(2026, 7, 15, 8, 0, 0)));
+
+  // Leap year Feb 29 across DST zones (including 8-year jump 2096 -> 2104 skipping 2100).
+  let ny_leap = CronSchedule::parse_in_timezone("0 9 29 2 *", "America/New_York").unwrap();
+  assert_eq!(ny_leap.next_utc_secs_after(utc(2024, 2, 29, 14, 0, 0)), Some(utc(2028, 2, 29, 14, 0, 0)));
+  assert_eq!(ny_leap.next_utc_secs_after(utc(2096, 2, 29, 14, 0, 0)), Some(utc(2104, 2, 29, 14, 0, 0)));
+  // Sydney is in DST (+11) on Feb 29: 2024-02-29 09:00 AEDT = 2024-02-28 22:00Z.
+  let syd_leap = CronSchedule::parse_in_timezone("0 9 29 2 *", "Australia/Sydney").unwrap();
+  assert_eq!(syd_leap.next_utc_secs_after(utc(2024, 2, 28, 0, 0, 0)), Some(utc(2024, 2, 28, 22, 0, 0)));
+
+  // POSIX Julian1 (J60 = always Mar 1) vs Julian0 (59 = Feb 29 in leap year, Mar 1 in non-leap year).
+  let tz_j1 = CronTimeZone::parse("TST0TDT,J60/2,J305/2").unwrap();
+  let tz_j0 = CronTimeZone::parse("TST0TDT,59/2,304/2").unwrap();
+  // In leap year 2024: J60 is Mar 1 (so Feb 29 12:00Z is still std=0), whereas 59 is Feb 29 (so Feb 29 12:00Z is dst=+3600).
+  assert_eq!(tz_j1.offset_at_utc(utc(2024, 2, 29, 12, 0, 0)), 0);
+  assert_eq!(tz_j1.offset_at_utc(utc(2024, 3, 1, 12, 0, 0)), 3600);
+  assert_eq!(tz_j0.offset_at_utc(utc(2024, 2, 29, 12, 0, 0)), 3600);
+  // In non-leap year 2025: both J60 and 59 are Mar 1.
+  assert_eq!(tz_j1.offset_at_utc(utc(2025, 2, 28, 12, 0, 0)), 0);
+  assert_eq!(tz_j0.offset_at_utc(utc(2025, 2, 28, 12, 0, 0)), 0);
+  assert_eq!(tz_j0.offset_at_utc(utc(2025, 3, 1, 12, 0, 0)), 3600);
+}
+
+#[test]
+fn dst_posix_tz_parsing_validation_and_postcard_roundtrip() {
+  // POSIX strings match built-in IANA aliases exactly.
+  assert_eq!(CronTimeZone::parse("EST5EDT,M3.2.0,M11.1.0").unwrap(), CronTimeZone::parse("America/New_York").unwrap());
+  assert_eq!(CronTimeZone::parse("CET-1CEST,M3.5.0,M10.5.0/3").unwrap(), CronTimeZone::parse("Europe/Berlin").unwrap());
+  assert_eq!(CronTimeZone::parse("GMT0BST,M3.5.0/1,M10.5.0").unwrap(), CronTimeZone::parse("Europe/London").unwrap());
+  assert_eq!(CronTimeZone::parse("AEST-10AEDT,M10.1.0,M4.1.0/3").unwrap(), CronTimeZone::parse("Australia/Sydney").unwrap());
+  assert_eq!(CronTimeZone::parse("LHST-10:30LHDT-11,M10.1.0,M4.1.0").unwrap(), CronTimeZone::parse("Australia/Lord_Howe").unwrap());
+  assert_eq!(CronTimeZone::parse("NZST-12NZDT,M9.5.0,M4.1.0/3").unwrap(), CronTimeZone::parse("Pacific/Auckland").unwrap());
+  assert_eq!(CronTimeZone::parse("JST-9").unwrap(), CronTimeZone::FixedOffset(9 * 3600));
+  assert_eq!(CronTimeZone::parse("UTC0").unwrap(), CronTimeZone::Utc);
+  assert_eq!(CronTimeZone::parse("<+0530>-5:30").unwrap(), CronTimeZone::FixedOffset(5 * 3600 + 1800));
+  assert_eq!(CronTimeZone::parse("UTC").unwrap(), CronTimeZone::Utc);
+  assert_eq!(CronTimeZone::parse("Etc/UTC").unwrap(), CronTimeZone::Utc);
+  assert_eq!(CronTimeZone::parse("Asia/Tokyo").unwrap(), CronTimeZone::FixedOffset(9 * 3600));
+  assert_eq!(CronTimeZone::parse("Asia/Shanghai").unwrap(), CronTimeZone::FixedOffset(8 * 3600));
+
+  // Invalid, unknown, empty, malformed, and oversized timezone strings are rejected.
+  let oversized = "A".repeat(MAX_TIMEZONE_BYTES + 1);
+  for bad in [
+    "",
+    " ",
+    "UTC ",
+    " UTC",
+    "Mars/Olympus",
+    "America/Not_A_City",
+    "EST",
+    "EST5EDT",
+    "EST5EDT,M3.2.0",
+    "EST5EDT,M13.1.0,M11.1.0",
+    "EST5EDT,M0.1.0,M11.1.0",
+    "EST5EDT,M3.6.0,M11.1.0",
+    "EST5EDT,M3.2.7,M11.1.0",
+    "EST5EDT,J0,J100",
+    "EST5EDT,J366,J100",
+    "EST5EDT,366,100",
+    "EST5EDT,M3.2.0,M3.2.0",
+    "EST5EST5,M3.2.0,M11.1.0",
+    "EST25",
+    "EST-25",
+    "EST5EDT,M3.2.0/200,M11.1.0",
+    "EST5EDT,M3.2.0,M11.1.0,extra",
+    "<+1>-1",
+    oversized.as_str(),
+  ] {
+    assert!(CronTimeZone::parse(bad).is_err(), "expected error for timezone {bad:?}");
+  }
+
+  // Postcard wire round-trip for UTC, FixedOffset, and DST + DstPolicy.
+  let policy = DstPolicy::new(DstGapPolicy::Skip, DstFoldPolicy::Both);
+  for sched in [
+    CronSchedule::parse("0 9 * * *").unwrap(),
+    CronSchedule::parse_with_offset("0 9 * * *", 5 * 3600 + 1800).unwrap(),
+    CronSchedule::parse_in_timezone("30 2 * * *", "America/New_York").unwrap().with_dst_policy(policy),
+    CronSchedule::parse_in_timezone("15 2 * * *", "Australia/Lord_Howe").unwrap().with_dst_policy(DstPolicy::new(DstGapPolicy::ShiftForward, DstFoldPolicy::Second)),
+    CronSchedule::parse_in_timezone("0 12 * * *", "TST0TDT,J60/2,J305/2").unwrap(),
+    CronSchedule::parse_in_timezone("0 12 * * *", "TST0TDT,59/2,304/2").unwrap(),
+  ] {
+    let bytes = postcard::to_allocvec(&sched).unwrap();
+    let decoded: CronSchedule = postcard::from_bytes(&bytes).unwrap();
+    assert_eq!(decoded, sched);
+    assert_eq!(decoded.next_utc_secs_after(utc(2026, 3, 8, 6, 0, 0)), sched.next_utc_secs_after(utc(2026, 3, 8, 6, 0, 0)));
+  }
+
+  // Crafted invalid wire payloads are rejected on deserialization.
+  let bad_fixed_wire = postcard::to_allocvec(&CronTimeZone::FixedOffset(MAX_UTC_OFFSET_SECS + 1)).unwrap();
+  assert!(postcard::from_bytes::<CronTimeZone>(&bad_fixed_wire).is_err());
+
+  let bad_rule =
+    DstRule::new(0, 3600, DstTransition::MonthWeekDay { month: 3, week: 2, weekday: 0, time_secs: 7200 }, DstTransition::MonthWeekDay { month: 11, week: 1, weekday: 0, time_secs: 7200 }).unwrap();
+  let mut bad_sched_wire = postcard::to_allocvec(&("0 9 * * *", CronTimeZone::FixedOffset(MIN_UTC_OFFSET_SECS - 1), DstPolicy::default())).unwrap();
+  assert!(postcard::from_bytes::<CronSchedule>(&bad_sched_wire).is_err());
+  bad_sched_wire = postcard::to_allocvec(&("0 9 * * *", CronTimeZone::Dst(bad_rule), DstPolicy::default())).unwrap();
+  assert!(postcard::from_bytes::<CronSchedule>(&bad_sched_wire).is_ok());
+
+  // Direct invalid DstTransition wire payload (month=13).
+  #[derive(serde::Serialize)]
+  enum BadTransition {
+    MonthWeekDay { month: u8, week: u8, weekday: u8, time_secs: i32 },
+  }
+  let bad_tr_wire = postcard::to_allocvec(&BadTransition::MonthWeekDay { month: 13, week: 1, weekday: 0, time_secs: 7200 }).unwrap();
+  assert!(postcard::from_bytes::<DstTransition>(&bad_tr_wire).is_err());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn service_job_options_timezone_dst_policy_and_next_runs_across_transitions() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  let ny = CronTimeZone::parse("America/New_York").unwrap();
+  let base_cron = CronSchedule::parse("30 2 * * *").unwrap();
+
+  // Invalid timezone in JobOptions is rejected cleanly with ScheduleError::InvalidTimezone.
+  let bad_res = timer.schedule_in(&root, TimerSchedule::Cron(base_cron.clone()), JobOptions::new().with_timezone(CronTimeZone::FixedOffset(MAX_UTC_OFFSET_SECS + 1)), || async {});
+  assert_eq!(bad_res.unwrap_err(), ScheduleError::InvalidTimezone);
+
+  // Schedule across 2027-03-14 America/New_York spring-forward (02:00 EST -> 03:00 EDT at 07:00:00Z).
+  let start_spring_ms = utc(2027, 3, 13, 0, 0, 0) * 1000;
+  let h_shift =
+    timer.schedule_in(&root, TimerSchedule::Cron(base_cron.clone()), JobOptions::new().with_name("ny-spring-shift").with_timezone(ny).with_start_at_ms(start_spring_ms), || async {}).unwrap();
+  assert_eq!(h_shift.timezone(), Some(ny));
+  assert_eq!(h_shift.dst_policy(), None);
+  assert_eq!(h_shift.next_runs(3), vec![utc(2027, 3, 13, 7, 30, 0) * 1000, utc(2027, 3, 14, 7, 0, 0) * 1000, utc(2027, 3, 15, 6, 30, 0) * 1000]);
+
+  let skip_policy = DstPolicy::new(DstGapPolicy::Skip, DstFoldPolicy::First);
+  let h_skip = timer
+    .schedule_in(&root, TimerSchedule::Cron(base_cron), JobOptions::new().with_name("ny-spring-skip").with_timezone(ny).with_dst_policy(skip_policy).with_start_at_ms(start_spring_ms), || async {})
+    .unwrap();
+  assert_eq!(h_skip.dst_policy(), Some(skip_policy));
+  assert_eq!(h_skip.next_runs(2), vec![utc(2027, 3, 13, 7, 30, 0) * 1000, utc(2027, 3, 15, 6, 30, 0) * 1000]);
+
+  // Schedule across 2027-11-07 America/New_York fall-back (02:00 EDT -> 01:00 EST at 06:00:00Z) with Both policy.
+  let start_fall_ms = utc(2027, 11, 7, 4, 0, 0) * 1000;
+  let both_policy = DstPolicy::new(DstGapPolicy::ShiftForward, DstFoldPolicy::Both);
+  let h_fold = timer
+    .schedule_in(&root, TimerSchedule::Cron(CronSchedule::parse("30 1 * * *").unwrap()), JobOptions::new().with_timezone(ny).with_dst_policy(both_policy).with_start_at_ms(start_fall_ms), || async {})
+    .unwrap();
+  assert_eq!(h_fold.next_runs(3), vec![utc(2027, 11, 7, 5, 30, 0) * 1000, utc(2027, 11, 7, 6, 30, 0) * 1000, utc(2027, 11, 8, 6, 30, 0) * 1000]);
+
+  // Verify cron_in respects a pre-configured DST-aware CronSchedule and fires accurately via the driver.
+  let now_ms = clock_now_ms(&root, &timer);
+  let (tx, mut rx) = mpsc::unbounded_channel();
+  let ny_every_min = CronSchedule::parse_in_timezone("0 * * * * *", "America/New_York").unwrap();
+  let h_cron = timer.cron_in(&root, ny_every_min.clone(), move || {
+    let tx = tx.clone();
+    async move {
+      let _ = tx.send(());
+    }
+  });
+  let expected_first = ny_every_min.next_utc_millis_after(now_ms).unwrap();
+  assert_eq!(h_cron.next_run(), Some(expected_first));
+  let delta_ms = (expected_first - now_ms).max(1) as u64;
+  tokio::time::advance(Duration::from_millis(delta_ms)).await;
+  recv_tick(&mut rx, "DST-aware cron_in tick").await;
+  assert_eq!(h_cron.runs(), 1);
+
+  h_shift.cancel();
+  h_skip.cancel();
+  h_fold.cancel();
+  h_cron.cancel();
   root.fiber().dispose().await.unwrap();
 }
