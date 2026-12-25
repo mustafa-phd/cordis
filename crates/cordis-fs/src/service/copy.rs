@@ -17,7 +17,7 @@ use url::Url;
 const MAX_COPY_DEPTH: usize = 64;
 
 enum CopyTask {
-  Visit { src: Url, dst: Url, depth: usize },
+  Visit { src: Url, dst: Url, dst_canon: Option<Url>, depth: usize },
   LeaveDir { canon: Option<Url>, dst_mtime: Option<(Url, i64)> },
 }
 
@@ -154,9 +154,10 @@ impl Fs {
     (res, created_root)
   }
   async fn copy_tree_inner(&self, from: Url, to: Url, opts: CopyOptions, created_root: &mut bool) -> FsResult<u64> {
-    let (mut stack, mut ancestors, mut total) = (vec![CopyTask::Visit { src: from, dst: to, depth: 0 }], HashSet::new(), 0u64);
+    let dst_canon = if opts.dereference { Some(self.resolve_for_containment(&to).await) } else { None };
+    let (mut stack, mut ancestors, mut total) = (vec![CopyTask::Visit { src: from, dst: to, dst_canon, depth: 0 }], HashSet::new(), 0u64);
     while let Some(task) = stack.pop() {
-      let (src, dst, depth) = match task {
+      let (src, dst, dst_canon, depth) = match task {
         CopyTask::LeaveDir { canon, dst_mtime } => {
           if let Some(c) = canon {
             ancestors.remove(&c);
@@ -166,7 +167,7 @@ impl Fs {
           }
           continue;
         }
-        CopyTask::Visit { src, dst, depth } => (src, dst, depth),
+        CopyTask::Visit { src, dst, dst_canon, depth } => (src, dst, dst_canon, depth),
       };
       ensure(depth <= MAX_COPY_DEPTH, || inv_path(&src, format!("copy tree depth exceeds {MAX_COPY_DEPTH}")))?;
       let (sm, dm) = self.route_pair(&src, FsPermissionSet::READ, &dst, FsPermissionSet::WRITE, "copy")?;
@@ -177,6 +178,7 @@ impl Fs {
           let canon = if opts.dereference && sm.provider.supported_ops().realpath {
             let mut c = self.realpath(&src).await?;
             ensure_trailing_slash(&mut c);
+            ensure(!Self::is_same_or_descendant(&c, &dst) && !dst_canon.as_ref().is_some_and(|dc| Self::is_same_or_descendant(&c, dc)), || inv_path(&dst, format!("cannot copy {src} into {dst}")))?;
             ensure(ancestors.insert(c.clone()), || inv_path(&src, format!("symlink cycle detected at {src}")))?;
             Some(c)
           } else {
@@ -200,13 +202,17 @@ impl Fs {
             *created_root |= depth == 0;
           }
           let dst_mtime = (opts.preserve_timestamps && dm.provider.supported_ops().set_times).then(|| st.as_ref().map(|s| (dst.clone(), s.mtime_ms))).flatten();
-          let (mut sd, mut dd) = (src, dst);
+          let (mut sd, mut dd, mut dc) = (src, dst, dst_canon);
           ensure_trailing_slash(&mut sd);
           ensure_trailing_slash(&mut dd);
+          if let Some(ref mut d) = dc {
+            ensure_trailing_slash(d);
+          }
           let mut entries = self.readdir_stream(&sd).await?;
           let mut children = Vec::new();
           while let Some(ent) = entries.next().await.transpose()? {
-            children.push(CopyTask::Visit { src: join_child_url(&sd, &ent.name)?, dst: join_child_url(&dd, &ent.name)?, depth: depth + 1 });
+            let child_dc = dc.as_ref().map(|d| join_child_url(d, &ent.name)).transpose()?;
+            children.push(CopyTask::Visit { src: join_child_url(&sd, &ent.name)?, dst: join_child_url(&dd, &ent.name)?, dst_canon: child_dc, depth: depth + 1 });
           }
           if canon.is_some() || dst_mtime.is_some() {
             stack.push(CopyTask::LeaveDir { canon, dst_mtime });
