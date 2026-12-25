@@ -594,3 +594,56 @@ fn config_object_adversarial_hash_patterns_and_postcard_roundtrip() {
   assert_eq!(decoded.as_slice(), obj.as_slice());
   assert_eq!(decoded, obj);
 }
+
+#[test]
+fn config_object_small_cow_sharing_and_mutation() {
+  // Base small object (4 entries, well within ObjectRepr::Small <= 8).
+  let base_expected = vec![("a".into(), cfg_val!(1)), ("b".into(), cfg_val!("two")), ("c".into(), cfg_val!(true)), ("d".into(), cfg_val!([10, 20]))];
+  let base = ConfigObject::from_entries(base_expected.clone());
+
+  // 1. Mutating an existing entry via get_mut on a shared clone leaves the original untouched.
+  let mut via_get_mut = base.clone();
+  assert_eq!(via_get_mut.get_mut("missing"), None);
+  *via_get_mut.get_mut("b").unwrap() = cfg_val!("updated");
+  assert_object_matches(&base, &base_expected);
+  assert_object_matches(&via_get_mut, &[("a".into(), cfg_val!(1)), ("b".into(), cfg_val!("updated")), ("c".into(), cfg_val!(true)), ("d".into(), cfg_val!([10, 20]))]);
+
+  // 2. Updating an existing entry via insert on a shared clone preserves both copies independently.
+  let mut via_overwrite = base.clone();
+  via_overwrite.insert("c", cfg_val!(false));
+  assert_object_matches(&base, &base_expected);
+  assert_object_matches(&via_overwrite, &[("a".into(), cfg_val!(1)), ("b".into(), cfg_val!("two")), ("c".into(), cfg_val!(false)), ("d".into(), cfg_val!([10, 20]))]);
+
+  // 3. Inserting new entries while remaining in Small (4 -> 8 entries) leaves original untouched.
+  let mut grown_small = base.clone();
+  let mut grown_expected = base_expected.clone();
+  for (k, v) in [("e", cfg_val!(5)), ("f", cfg_val!(6)), ("g", cfg_val!(7)), ("h", cfg_val!(8))] {
+    grown_small.insert(k, v.clone());
+    grown_expected.push((k.into(), v));
+  }
+  assert_eq!(grown_small.len(), 8);
+  assert_object_matches(&base, &base_expected);
+  assert_object_matches(&grown_small, &grown_expected);
+
+  // 4. Promoting a shared 8-entry Small object to Indexed (9 entries) leaves the 8-entry clone intact.
+  let mut promoted = grown_small.clone();
+  promoted.insert("i", cfg_val!(9));
+  let mut promoted_expected = grown_expected.clone();
+  promoted_expected.push(("i".into(), cfg_val!(9)));
+  assert_object_matches(&grown_small, &grown_expected);
+  assert_object_matches(&promoted, &promoted_expected);
+
+  // 5. Removing an entry from a shared multi-entry Small object leaves the original intact.
+  let mut removed_one = base.clone();
+  assert_eq!(removed_one.remove("missing"), None);
+  assert_eq!(removed_one.remove("b"), Some(cfg_val!("two")));
+  assert_object_matches(&base, &base_expected);
+  assert_object_matches(&removed_one, &[("a".into(), cfg_val!(1)), ("c".into(), cfg_val!(true)), ("d".into(), cfg_val!([10, 20]))]);
+
+  // 6. Removing the sole entry from a shared 1-entry Small object transitions the clone to Empty without affecting the original.
+  let single = ConfigObject::from_entries(vec![("only".into(), cfg_val!(42))]);
+  let mut drained = single.clone();
+  assert_eq!(drained.remove("only"), Some(cfg_val!(42)));
+  assert_object_matches(&drained, &[]);
+  assert_object_matches(&single, &[("only".into(), cfg_val!(42))]);
+}
