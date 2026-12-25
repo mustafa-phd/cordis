@@ -1,8 +1,8 @@
 //! `#![no_std]` + `alloc` WebAssembly Component Model guest SDK for Cordis (`cordis:plugin@1.0.0`).
 
 #![cfg_attr(not(feature = "std"), no_std)]
-#![cfg_attr(not(all(target_arch = "wasm32", feature = "runtime")), forbid(unsafe_code))]
-#![cfg_attr(all(target_arch = "wasm32", feature = "runtime"), deny(unsafe_code))]
+#![cfg_attr(not(all(target_arch = "wasm32", any(feature = "runtime", feature = "wasi-http", feature = "wasi-cloud"))), forbid(unsafe_code))]
+#![cfg_attr(all(target_arch = "wasm32", any(feature = "runtime", feature = "wasi-http", feature = "wasi-cloud")), deny(unsafe_code))]
 
 extern crate alloc;
 
@@ -15,6 +15,8 @@ mod plugin;
 pub mod rpc;
 #[cfg(feature = "runtime")]
 pub mod runtime;
+pub mod wasi_cloud;
+pub mod wasi_http;
 
 #[cfg(all(feature = "runtime", target_arch = "wasm32"))]
 #[doc(hidden)]
@@ -72,7 +74,7 @@ pub mod prelude {
     ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPlugin, DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, HostLogLevel, HttpRequestEnvelope,
     HttpRequestStream, HttpResponseEnvelope, HttpResponseStream, HttpStreamingRequestEnvelope, KvStore, Logger, MAX_CONFIG_DECODE_DEPTH, SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV,
     SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, Serialize, ServiceRouter, String, ToString, Vec, WireConfigValue, call, call_raw, debug, decode, decode_bounded,
-    decode_bounded_with_depth, emit, emit_raw, encode, encode_bounded, env, error, export_plugin, format, fs, http, info, kv, log, logger, on, on_dispose, on_raw, plugin, provide, register_callback,
-    register_callback_raw, rpc, server, timer, trace, unregister_callback, variables, vec, warn,
+    decode_bounded_with_depth, emit, emit_raw, encode, encode_bounded, env, error, export_http_handler, export_plugin, format, fs, http, http_handler, info, kv, log, logger, on, on_dispose, on_raw,
+    plugin, provide, register_callback, register_callback_raw, rpc, server, timer, trace, unregister_callback, variables, vec, warn, wasi_cloud, wasi_http,
   };
 }
