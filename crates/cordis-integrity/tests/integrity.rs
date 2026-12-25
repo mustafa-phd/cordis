@@ -1863,3 +1863,247 @@ fn ascii_integer_formatting_matches_std_display() {
     assert_eq!(fmt_u128(n, &mut buf_u128), n.to_string().as_bytes());
   }
 }
+
+#[cfg(all(feature = "ledger", feature = "pqc"))]
+#[test]
+fn checkpoint_rejects_overlong_non_canonical_varints_and_matches_serde_wire() {
+  let kp = MlDsa65Keypair::from_seed(&[77; 32]);
+  let mut ledger = IntegrityLedger::new();
+  ledger.append("e0", blake3_hash(b"0")).unwrap();
+  let cp = ledger.sign_checkpoint_for_origin_deterministic(kp.secret_key(), "abc").unwrap();
+
+  // Direct to_postcard must match Serde encode_postcard byte-for-byte.
+  let wire = cp.to_postcard().unwrap();
+  assert_eq!(wire, encode_postcard(&cp).unwrap());
+  assert_eq!(LedgerCheckpoint::from_postcard(&wire).unwrap(), cp);
+
+  let build = |ver: &[u8], origin_len: &[u8], entry_count: &[u8], sig_len: &[u8]| {
+    let mut out = Vec::new();
+    out.extend_from_slice(ver);
+    out.extend_from_slice(cp.key_id.as_bytes());
+    out.extend_from_slice(origin_len);
+    out.extend_from_slice(b"abc");
+    out.extend_from_slice(entry_count);
+    out.extend_from_slice(cp.head_hash.as_bytes());
+    out.extend_from_slice(sig_len);
+    out.extend_from_slice(cp.signature.as_slice());
+    out
+  };
+
+  // Canonical baseline matches wire.
+  let sig_len_canonical = encode_postcard(&(ML_DSA_65_SIGNATURE_LEN as u64)).unwrap();
+  assert_eq!(build(&[0x01], &[0x03], &[0x01], &sig_len_canonical), wire);
+
+  // Overlong varint in each position (version, origin_len, entry_count, sig_len) must be rejected.
+  let sig_len_overlong = [0xEDu8, 0x99, 0x00]; // overlong 3309
+  for bad in [
+    build(&[0x81, 0x00], &[0x03], &[0x01], &sig_len_canonical),
+    build(&[0x01], &[0x83, 0x00], &[0x01], &sig_len_canonical),
+    build(&[0x01], &[0x03], &[0x81, 0x00], &sig_len_canonical),
+    build(&[0x01], &[0x03], &[0x01], &sig_len_overlong),
+  ] {
+    assert!(
+      matches!(LedgerCheckpoint::from_postcard(&bad), Err(IntegrityError::Serialization(ref msg)) if msg.contains("non-canonical varint")),
+      "overlong varint in LedgerCheckpoint must fail with non-canonical varint error"
+    );
+  }
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_and_update_reject_overlong_non_canonical_varints() {
+  let root_kp = MlDsa65Keypair::from_seed(&[88; 32]);
+  let mut store = TrustStore::new();
+  store.insert_with_window_and_roles(root_kp.public_key().clone(), Some(1), Some(2), KeyRoles::ROOT).unwrap();
+  let wire = store.to_postcard().unwrap();
+  assert_eq!(wire, encode_postcard(&store).unwrap());
+  assert_eq!(TrustStore::from_postcard(&wire).unwrap(), store);
+
+  let pk_len_canonical = encode_postcard(&(ML_DSA_65_PUBLIC_KEY_LEN as u64)).unwrap();
+  let pk_len_overlong = [0xA0u8, 0x8F, 0x00]; // overlong 1952
+
+  #[allow(clippy::too_many_arguments)]
+  let build_store = |k_len: &[u8], pk_len: &[u8], r_len: &[u8], w_len: &[u8], nb: &[u8], ver: &[u8], roles_len: &[u8]| {
+    let mut out = Vec::new();
+    out.extend_from_slice(k_len);
+    out.extend_from_slice(pk_len);
+    out.extend_from_slice(root_kp.public_key().as_bytes());
+    out.extend_from_slice(r_len);
+    out.extend_from_slice(w_len);
+    out.push(1); // Some(nb)
+    out.extend_from_slice(nb);
+    out.push(1); // Some(2)
+    out.push(2);
+    out.extend_from_slice(ver);
+    out.extend_from_slice(roles_len);
+    out.push(KeyRoles::ROOT.bits());
+    out
+  };
+
+  assert_eq!(build_store(&[0x01], &pk_len_canonical, &[0x00], &[0x01], &[0x01], &[0x00], &[0x01]), wire);
+
+  // Overlong varints in every TrustStore wire position must be rejected.
+  for bad_store in [
+    build_store(&[0x81, 0x00], &pk_len_canonical, &[0x00], &[0x01], &[0x01], &[0x00], &[0x01]),
+    build_store(&[0x01], &pk_len_overlong, &[0x00], &[0x01], &[0x01], &[0x00], &[0x01]),
+    build_store(&[0x01], &pk_len_canonical, &[0x80, 0x00], &[0x01], &[0x01], &[0x00], &[0x01]),
+    build_store(&[0x01], &pk_len_canonical, &[0x00], &[0x81, 0x00], &[0x01], &[0x00], &[0x01]),
+    build_store(&[0x01], &pk_len_canonical, &[0x00], &[0x01], &[0x81, 0x00], &[0x00], &[0x01]),
+    build_store(&[0x01], &pk_len_canonical, &[0x00], &[0x01], &[0x01], &[0x80, 0x00], &[0x01]),
+    build_store(&[0x01], &pk_len_canonical, &[0x00], &[0x01], &[0x01], &[0x00], &[0x81, 0x00]),
+  ] {
+    assert!(
+      matches!(TrustStore::from_postcard(&bad_store), Err(IntegrityError::Serialization(ref msg)) if msg.contains("non-canonical varint")),
+      "overlong varint in TrustStore must fail with non-canonical varint error"
+    );
+  }
+
+  // Single postcard-encoded MlDsa65PublicKey fallback must also reject overlong length prefix.
+  let mut overlong_single_pk = Vec::from(pk_len_overlong);
+  overlong_single_pk.extend_from_slice(root_kp.public_key().as_bytes());
+  assert!(
+    matches!(TrustStore::from_postcard(&overlong_single_pk), Err(IntegrityError::Serialization(ref msg)) if msg.contains("non-canonical varint")),
+    "overlong varint in single-key TrustStore fallback must fail"
+  );
+
+  // TrustStoreUpdate::from_postcard_with_max_bytes rejects overlong varints in every position.
+  let update = TrustStoreUpdate::sign_deterministic(root_kp.secret_key(), 1, 10, store.clone()).unwrap();
+  let update_wire = update.to_postcard().unwrap();
+  assert_eq!(TrustStoreUpdate::from_postcard(&update_wire).unwrap(), update);
+
+  let sig_len_canonical = encode_postcard(&(ML_DSA_65_SIGNATURE_LEN as u64)).unwrap();
+  let sig_len_overlong = [0xEDu8, 0x99, 0x00];
+  let build_update = |env_ver: &[u8], body_ver: &[u8], expires_at: &[u8], store_bytes: &[u8], sig_len: &[u8]| {
+    let mut out = Vec::new();
+    out.extend_from_slice(env_ver);
+    out.extend_from_slice(update.key_id.as_bytes());
+    out.extend_from_slice(body_ver);
+    out.extend_from_slice(expires_at);
+    out.extend_from_slice(store_bytes);
+    out.extend_from_slice(sig_len);
+    out.extend_from_slice(update.signature.as_slice());
+    out
+  };
+  assert_eq!(build_update(&[0x01], &[0x01], &[0x0A], &wire, &sig_len_canonical), update_wire);
+
+  let overlong_inner_store = build_store(&[0x01], &pk_len_canonical, &[0x00], &[0x01], &[0x01], &[0x80, 0x00], &[0x01]);
+  for bad_update in [
+    build_update(&[0x81, 0x00], &[0x01], &[0x0A], &wire, &sig_len_canonical),
+    build_update(&[0x01], &[0x81, 0x00], &[0x0A], &wire, &sig_len_canonical),
+    build_update(&[0x01], &[0x01], &[0x8A, 0x00], &wire, &sig_len_canonical),
+    build_update(&[0x01], &[0x01], &[0x0A], &overlong_inner_store, &sig_len_canonical),
+    build_update(&[0x01], &[0x01], &[0x0A], &wire, &sig_len_overlong),
+  ] {
+    assert!(
+      matches!(TrustStoreUpdate::from_postcard(&bad_update), Err(IntegrityError::Serialization(ref msg)) if msg.contains("non-canonical varint")),
+      "overlong varint in TrustStoreUpdate must fail with non-canonical varint error"
+    );
+  }
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_enforces_limits_in_both_serde_serialize_and_to_postcard() {
+  let max_rev = TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED;
+  let mut store = TrustStore::new();
+  for i in 0..max_rev {
+    let mut raw = [0u8; 32];
+    raw[..8].copy_from_slice(&(i as u64).to_le_bytes());
+    store.revoke(Blake3Hash::from_bytes(raw));
+  }
+  assert_eq!(store.revoked_len(), max_rev);
+  // At exact cap: to_postcard, Serde postcard, and Serde JSON all succeed and match.
+  let wire = store.to_postcard().unwrap();
+  assert_eq!(wire, encode_postcard(&store).unwrap());
+  assert!(serde_json::to_string(&store).is_ok());
+
+  // One past cap: both to_postcard and Serde Serialize (postcard & JSON) must fail closed.
+  let mut extra = [0u8; 32];
+  extra[..8].copy_from_slice(&(max_rev as u64).to_le_bytes());
+  store.revoke(Blake3Hash::from_bytes(extra));
+  assert_eq!(store.revoked_len(), max_rev + 1);
+  assert_eq!(store.to_postcard(), Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: max_rev, actual: max_rev + 1 }));
+  assert!(encode_postcard(&store).is_err());
+  let json_err = serde_json::to_string(&store).unwrap_err().to_string();
+  assert!(json_err.contains("trust store revocations"), "unexpected serde_json error: {json_err}");
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn ml_kem_768_context_binding_and_labeled_subkey_derivation() {
+  let d = [0x33u8; ML_KEM_768_SEED_LEN];
+  let z = [0x44u8; ML_KEM_768_SEED_LEN];
+  let seed = [0x55u8; ML_KEM_768_SEED_LEN];
+  let kp = MlKem768Keypair::from_seed(&d, &z);
+  let pk = kp.public_key();
+  let sk = kp.secret_key();
+
+  // 1. Empty-context backward compatibility: explicit &[] matches legacy methods identically.
+  let (ct_legacy, sess_legacy) = pk.encapsulate_from_seed(&seed);
+  let (ct_empty, sess_empty) = pk.encapsulate_from_seed_with_context(&seed, &[]);
+  assert_eq!(ct_legacy, ct_empty);
+  assert_eq!(sess_legacy, sess_empty);
+  assert_eq!(kp.decapsulate(&ct_empty).unwrap(), sess_legacy);
+  assert_eq!(kp.decapsulate_with_context(&ct_empty, &[]).unwrap(), sess_legacy);
+  assert_eq!(sk.decapsulate_with_context(&ct_empty, &[]).unwrap(), sess_legacy);
+
+  // 2. Context-bound round-trip & mismatched context separation.
+  let ctx_a = b"cordis:session:tenant-a:v1";
+  let ctx_b = b"cordis:session:tenant-b:v1";
+  let (ct_a, sess_a) = pk.encapsulate_from_seed_with_context(&seed, ctx_a);
+  assert_eq!(ct_a, ct_legacy, "ML-KEM ciphertext depends only on seed, not KDF context");
+  assert_ne!(sess_a, sess_legacy, "non-empty context must derive a distinct session key");
+  assert_eq!(kp.decapsulate_with_context(&ct_a, ctx_a).unwrap(), sess_a);
+  assert_eq!(sk.decapsulate_with_context(&ct_a, ctx_a).unwrap(), sess_a);
+  assert_ne!(kp.decapsulate_with_context(&ct_a, ctx_b).unwrap(), sess_a, "mismatched context must derive a distinct session key");
+  assert_ne!(kp.decapsulate(&ct_a).unwrap(), sess_a, "empty context must not match non-empty context");
+
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    let (rand_ct, rand_enc) = pk.encapsulate_with_context(ctx_a).unwrap();
+    assert_eq!(kp.decapsulate_with_context(&rand_ct, ctx_a).unwrap(), rand_enc);
+    assert_ne!(kp.decapsulate_with_context(&rand_ct, ctx_b).unwrap(), rand_enc);
+  }
+
+  // 3. Labeled subkey derivation: distinct labels/contexts produce distinct keys, distinct from base session key.
+  let sub_enc = sess_a.derive_subkey(b"aead-key", b"dir=c2s");
+  let sub_mac = sess_a.derive_subkey(b"mac-key", b"dir=c2s");
+  let sub_s2c = sess_a.derive_subkey(b"aead-key", b"dir=s2c");
+  assert_ne!(sub_enc, sess_a);
+  assert_ne!(sub_enc, sub_mac);
+  assert_ne!(sub_enc, sub_s2c);
+  assert_ne!(sub_mac, sub_s2c);
+  assert_eq!(sub_enc, sess_a.derive_subkey(b"aead-key", b"dir=c2s"));
+
+  // 4. Boundary-ambiguity resistance: ("ab", "c") != ("a", "bc").
+  let ambig_1 = sess_a.derive_subkey(b"ab", b"c");
+  let ambig_2 = sess_a.derive_subkey(b"a", b"bc");
+  assert_ne!(ambig_1, ambig_2);
+  let mut exp_ambig_1 = [0u8; 48];
+  let mut exp_ambig_2 = [0u8; 48];
+  sess_a.export_secret(b"ab", b"c", &mut exp_ambig_1);
+  sess_a.export_secret(b"a", b"bc", &mut exp_ambig_2);
+  assert_ne!(exp_ambig_1, exp_ambig_2);
+
+  // 5. Variable-length and zero-length export_secret + 32-byte consistency with derive_subkey.
+  sess_a.export_secret(b"aead-key", b"dir=c2s", &mut []);
+  let mut out16 = [0u8; 16];
+  let mut out32 = [0u8; 32];
+  let mut out64 = [0u8; 64];
+  let mut out128 = [0u8; 128];
+  sess_a.export_secret(b"aead-key", b"dir=c2s", &mut out16);
+  sess_a.export_secret(b"aead-key", b"dir=c2s", &mut out32);
+  sess_a.export_secret(b"aead-key", b"dir=c2s", &mut out64);
+  sess_a.export_secret(b"aead-key", b"dir=c2s", &mut out128);
+  assert_eq!(&out32, sub_enc.as_bytes());
+  assert_eq!(&out16, &out32[..16]);
+  assert_eq!(&out32, &out64[..32]);
+  assert_eq!(&out64, &out128[..64]);
+  assert_ne!(&out64[..32], &out64[32..]);
+
+  // 6. Zeroized MlKem768SecretKey fails closed on both try_to_bytes and decapsulate_with_context.
+  let mut sk_clone = sk.clone();
+  zeroize::Zeroize::zeroize(&mut sk_clone);
+  assert!(matches!(sk_clone.try_to_bytes(), Err(IntegrityError::InvalidKey(_))));
+  assert!(matches!(sk_clone.decapsulate_with_context(&ct_a, ctx_a), Err(IntegrityError::InvalidKey(_))));
+}

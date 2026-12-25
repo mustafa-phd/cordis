@@ -254,6 +254,37 @@ pub fn encode_hex_lower(bytes: &[u8]) -> String {
 }
 
 #[cfg(any(feature = "ledger", feature = "pqc"))]
+struct SizeCountFlavor(usize);
+
+#[cfg(any(feature = "ledger", feature = "pqc"))]
+impl postcard::ser_flavors::Flavor for SizeCountFlavor {
+  type Output = usize;
+
+  #[inline]
+  fn try_push(&mut self, _data: u8) -> Result<(), postcard::Error> {
+    self.0 = self.0.saturating_add(1);
+    Ok(())
+  }
+
+  #[inline]
+  fn try_extend(&mut self, data: &[u8]) -> Result<(), postcard::Error> {
+    self.0 = self.0.saturating_add(data.len());
+    Ok(())
+  }
+
+  #[inline]
+  fn finalize(self) -> Result<Self::Output, postcard::Error> {
+    Ok(self.0)
+  }
+}
+
+#[cfg(any(feature = "ledger", feature = "pqc"))]
+#[inline]
+pub(crate) fn encoded_postcard_len<T: Serialize + ?Sized>(value: &T) -> Result<usize, postcard::Error> {
+  postcard::serialize_with_flavor(value, SizeCountFlavor(0))
+}
+
+#[cfg(any(feature = "ledger", feature = "pqc"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VarintErr {
   Eof,
@@ -263,27 +294,7 @@ pub(crate) enum VarintErr {
 
 #[cfg(any(feature = "ledger", feature = "pqc"))]
 #[inline]
-pub(crate) fn varint_len_u64(v: u64) -> usize {
-  if v < 0x80 { 1 } else { (64 - v.leading_zeros() as usize).div_ceil(7) }
-}
-
-#[cfg(any(feature = "ledger", feature = "pqc"))]
-#[inline]
-pub(crate) fn write_varint_u64(out: &mut Vec<u8>, mut v: u64) {
-  if v < 0x80 {
-    out.push(v as u8);
-    return;
-  }
-  while v >= 0x80 {
-    out.push((v as u8) | 0x80);
-    v >>= 7;
-  }
-  out.push(v as u8);
-}
-
-#[cfg(any(feature = "ledger", feature = "pqc"))]
-#[inline]
-pub(crate) fn read_varint_u64(bytes: &[u8], require_canonical: bool) -> Result<(u64, &[u8]), VarintErr> {
+pub(crate) fn read_varint_u64(bytes: &[u8]) -> Result<(u64, &[u8]), VarintErr> {
   let (&first, rest) = bytes.split_first().ok_or(VarintErr::Eof)?;
   if first < 0x80 {
     return Ok((first as u64, rest));
@@ -295,14 +306,14 @@ pub(crate) fn read_varint_u64(bytes: &[u8], require_canonical: bool) -> Result<(
       if b > 1 {
         return Err(VarintErr::Overflow);
       }
-      if require_canonical && b == 0 {
+      if b == 0 {
         return Err(VarintErr::NonCanonical);
       }
       val |= (b as u64) << 63;
       return Ok((val, &rest[9..]));
     }
     if b < 0x80 {
-      if require_canonical && b == 0 {
+      if b == 0 {
         return Err(VarintErr::NonCanonical);
       }
       val |= (b as u64) << shift;
@@ -315,12 +326,97 @@ pub(crate) fn read_varint_u64(bytes: &[u8], require_canonical: bool) -> Result<(
 }
 
 #[cfg(any(feature = "ledger", feature = "pqc"))]
-#[inline]
-pub(crate) fn read_exact_32(bytes: &[u8]) -> Option<([u8; 32], &[u8])> {
-  let (head, tail) = bytes.split_at_checked(32)?;
-  let mut arr = [0u8; 32];
-  arr.copy_from_slice(head);
-  Some((arr, tail))
+pub(crate) struct WireReader<'a> {
+  rem: &'a [u8],
+  label: &'static str,
+}
+
+#[cfg(any(feature = "ledger", feature = "pqc"))]
+impl<'a> WireReader<'a> {
+  #[inline]
+  pub(crate) const fn new(bytes: &'a [u8], label: &'static str) -> Self {
+    Self { rem: bytes, label }
+  }
+
+  #[inline]
+  pub(crate) const fn remaining(&self) -> &'a [u8] {
+    self.rem
+  }
+
+  #[inline]
+  fn eof(&self) -> crate::error::IntegrityError {
+    crate::error::IntegrityError::Serialization(alloc::format!("failed to decode {}: unexpected end of input", self.label))
+  }
+
+  #[inline]
+  fn map_varint_err(&self, err: VarintErr) -> crate::error::IntegrityError {
+    match err {
+      VarintErr::NonCanonical => crate::error::IntegrityError::Serialization(alloc::format!("failed to decode {}: non-canonical varint encoding", self.label)),
+      VarintErr::Eof => self.eof(),
+      VarintErr::Overflow => crate::error::IntegrityError::Serialization(alloc::format!("failed to decode {}: varint overflow", self.label)),
+    }
+  }
+
+  #[inline]
+  pub(crate) fn read_varint_u64(&mut self) -> Result<u64, crate::error::IntegrityError> {
+    let (v, rest) = read_varint_u64(self.rem).map_err(|e| self.map_varint_err(e))?;
+    self.rem = rest;
+    Ok(v)
+  }
+
+  #[cfg(feature = "pqc")]
+  #[inline]
+  pub(crate) fn read_u16(&mut self) -> Result<u16, crate::error::IntegrityError> {
+    let v = self.read_varint_u64()?;
+    u16::try_from(v).map_err(|_| crate::error::IntegrityError::Serialization(alloc::format!("failed to decode {}: invalid encoding", self.label)))
+  }
+
+  #[inline]
+  pub(crate) fn read_usize(&mut self) -> Result<usize, crate::error::IntegrityError> {
+    let v = self.read_varint_u64()?;
+    Ok(usize::try_from(v).unwrap_or(usize::MAX))
+  }
+
+  #[cfg(feature = "pqc")]
+  #[inline]
+  pub(crate) fn read_u8(&mut self) -> Result<u8, crate::error::IntegrityError> {
+    let (&b, rest) = self.rem.split_first().ok_or_else(|| self.eof())?;
+    self.rem = rest;
+    Ok(b)
+  }
+
+  #[inline]
+  pub(crate) fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], crate::error::IntegrityError> {
+    let (head, tail) = self.rem.split_at_checked(len).ok_or_else(|| self.eof())?;
+    self.rem = tail;
+    Ok(head)
+  }
+
+  #[inline]
+  pub(crate) fn read_hash(&mut self) -> Result<crate::hash::Blake3Hash, crate::error::IntegrityError> {
+    let head = self.read_bytes(32)?;
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(head);
+    Ok(crate::hash::Blake3Hash::from_bytes(arr))
+  }
+
+  #[cfg(feature = "pqc")]
+  #[inline]
+  pub(crate) fn read_fixed_prefixed(&mut self, expected: usize) -> Result<&'a [u8], crate::error::IntegrityError> {
+    let len = self.read_varint_u64()?;
+    if len != expected as u64 {
+      return Err(crate::error::IntegrityError::Serialization(alloc::format!("failed to decode {}: invalid encoding", self.label)));
+    }
+    self.read_bytes(expected)
+  }
+
+  #[inline]
+  pub(crate) fn finish(self) -> Result<(), crate::error::IntegrityError> {
+    if !self.rem.is_empty() {
+      return Err(crate::error::IntegrityError::Serialization(alloc::format!("failed to decode {} (unexpected {} trailing byte(s))", self.label, self.rem.len())));
+    }
+    Ok(())
+  }
 }
 
 fn decode_hex_into(bytes: &[u8], out: &mut [u8]) -> Result<(), String> {
