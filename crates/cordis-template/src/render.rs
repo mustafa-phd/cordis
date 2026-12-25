@@ -18,10 +18,10 @@ use cordis_ssr::{
 use futures_util::{future::BoxFuture, stream::Stream};
 
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
-use crate::eval::{EvalEnv, EvalVal, InlineMap, Props, STR_CMP_CHUNK, SlotTable, SlotVal, VmBudget, charge_extra, eval_expr, eval_expr_val, eval_field, push_i64_str, run_frontmatter};
+use crate::eval::{EvalEnv, EvalVal, InlineMap, Props, STR_CMP_CHUNK, SlotTable, SlotVal, SlotsView, VmBudget, charge_extra, eval_expr, eval_expr_val, eval_field, push_i64_str, run_frontmatter};
 use crate::ir::{
-  AsyncSlotProducer, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, DEFAULT_SLOT, EscapeContext, ExecOp, ExecProgram, ExprNode, HostRegistry, PropArg, SanitizedAttrKind, VmLimits,
-  WriteCtx,
+  AsyncSlotProducer, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, DEFAULT_SLOT, EscapeContext, ExecOp, ExecProgram, ExprNode, GuardedTarget, HostRegistry, PropArg,
+  SanitizedAttrKind, VmLimits, WriteCtx,
 };
 
 type ScopeMap = HashMap<Arc<str>, (Arc<Path>, Arc<CompiledTemplate>)>;
@@ -385,6 +385,83 @@ fn format_compound_value(root: &TemplateValue, budget: &mut VmBudget, sp: Source
 }
 
 #[inline]
+fn write_guarded_i64(prefix: &str, quote: char, n: i64, budget: &mut VmBudget, sp: SourceSpan, out: &mut SegBuf) -> Result<(), TemplateError> {
+  budget.charge_fuel(1, sp)?;
+  let mut num_buf = [0u8; 21];
+  let Ok(s) = std::str::from_utf8(cordis_integrity::ascii::fmt_i64(n, &mut num_buf)) else {
+    return Ok(());
+  };
+  let total = prefix.len().saturating_add(s.len()).saturating_add(2);
+  budget.charge_alloc(total, sp)?;
+  out.buf.push_str(prefix);
+  out.buf.push(quote);
+  out.buf.push_str(s);
+  out.buf.push(quote);
+  Ok(())
+}
+
+#[inline]
+fn write_guarded_val(prefix: &str, quote: char, v: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan, out: &mut SegBuf) -> Result<(), TemplateError> {
+  match v {
+    TemplateValue::Null => Ok(()),
+    TemplateValue::String(s) => {
+      budget.charge_fuel(s.len().div_ceil(STR_CMP_CHUNK) as u64, sp)?;
+      if !is_blocked_fragment_id(s) {
+        let min_len = prefix.len().saturating_add(s.len()).saturating_add(2);
+        write_charged(min_len, 0, false, budget, sp, out, |buf| {
+          buf.push_str(prefix);
+          buf.push(quote);
+          write_escaped_attr(s, buf);
+          buf.push(quote);
+        })?;
+      }
+      Ok(())
+    }
+    TemplateValue::Int(n) => write_guarded_i64(prefix, quote, *n, budget, sp, out),
+    TemplateValue::Bool(b) => {
+      budget.charge_fuel(1, sp)?;
+      let s = if *b { "true" } else { "false" };
+      let total = prefix.len().saturating_add(s.len()).saturating_add(2);
+      budget.charge_alloc(total, sp)?;
+      out.buf.push_str(prefix);
+      out.buf.push(quote);
+      out.buf.push_str(s);
+      out.buf.push(quote);
+      Ok(())
+    }
+    TemplateValue::Float(_) => {
+      let mut s = String::new();
+      let _ = write!(s, "{v}");
+      budget.charge_fuel(s.len().div_ceil(STR_CMP_CHUNK) as u64, sp)?;
+      if !is_blocked_fragment_id(&s) {
+        let min_len = prefix.len().saturating_add(s.len()).saturating_add(2);
+        write_charged(min_len, 0, false, budget, sp, out, |buf| {
+          buf.push_str(prefix);
+          buf.push(quote);
+          write_escaped_attr(&s, buf);
+          buf.push(quote);
+        })?;
+      }
+      Ok(())
+    }
+    other => {
+      let formatted = format_compound_value(other, budget, sp)?;
+      budget.charge_fuel(formatted.len().div_ceil(STR_CMP_CHUNK) as u64, sp)?;
+      if !is_blocked_fragment_id(&formatted) {
+        let min_len = prefix.len().saturating_add(formatted.len()).saturating_add(2);
+        write_charged(min_len, formatted.len(), false, budget, sp, out, |buf| {
+          buf.push_str(prefix);
+          buf.push(quote);
+          write_escaped_attr(&formatted, buf);
+          buf.push(quote);
+        })?;
+      }
+      Ok(())
+    }
+  }
+}
+
+#[inline]
 fn write_val(v: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan, out: &mut SegBuf, mode: WriteMode) -> Result<(), TemplateError> {
   let quote = mode == WriteMode::Escaped(EscapeContext::AttrUnquoted);
   match v {
@@ -700,7 +777,7 @@ impl Eval<'_> {
     let locals =
       tpl.frontmatter.as_ref().filter(|fm| !fm.bindings.is_empty()).map(|fm| run_frontmatter(fm, &tpl.exprs, tpl.fm_slots, props, Some(&tpl.prop_schema), self.ctx.hosts, self.budget)).transpose()?;
     let prog = tpl.exec_program();
-    let mut slot_table = SlotTable::new(prog.max_slots as usize);
+    let mut slot_table = SlotTable::new_budgeted(prog.max_slots as usize, self.budget, SourceSpan::default())?;
     if let Some(ref fm) = locals {
       for (dst, src) in slot_table.as_mut_slice().iter_mut().zip(fm.as_slice().iter()) {
         if let Some(v) = src {
@@ -708,7 +785,7 @@ impl Eval<'_> {
         }
       }
     }
-    let env = EvalEnv { exprs: &tpl.exprs, props, prop_schema: Some(&tpl.prop_schema), slots: slot_table.as_slice() };
+    let env = EvalEnv { exprs: &tpl.exprs, props, prop_schema: Some(&tpl.prop_schema), slots: SlotsView::Table(slot_table.as_slice()) };
     self.exec_range(prog.root_start, prog.root_end, EvalFrame { prog, scope, env: &env, slots }, out)
   }
   fn run_loop_slice<'b>(&mut self, lp: crate::ir::LoopExec, sp: SourceSpan, slice: &'b [TemplateValue], frame: EvalFrame<'b>, out: &mut OutputBuf<'_>) -> Result<(), TemplateError> {
@@ -716,7 +793,7 @@ impl Eval<'_> {
       let est = slice.len().saturating_mul(lp.min_body_bytes as usize).min(self.budget.remaining_alloc());
       out.out.buf.reserve(est);
     }
-    let mut table = SlotTable::from_slice(frame.env.slots);
+    let mut table = SlotTable::from_slice_budgeted(frame.env.slot_table_slice(), self.budget, sp)?;
     let item_idx = lp.item_slot as usize;
     let index_idx = lp.index_slot as usize;
     self.with_op_depth(sp, |e| {
@@ -731,7 +808,7 @@ impl Eval<'_> {
         if let Some(c) = s.get_mut(item_idx) {
           *c = SlotVal::Ref(elem);
         }
-        let iter_env = EvalEnv { exprs: frame.env.exprs, props: frame.env.props, prop_schema: frame.env.prop_schema, slots: table.as_slice() };
+        let iter_env = EvalEnv { exprs: frame.env.exprs, props: frame.env.props, prop_schema: frame.env.prop_schema, slots: SlotsView::Table(table.as_slice()) };
         e.exec_range(lp.body_start, lp.body_end, EvalFrame { env: &iter_env, ..frame }, out)?;
       }
       Ok(())
@@ -739,6 +816,7 @@ impl Eval<'_> {
   }
   fn exec_range(&mut self, start: u32, end: u32, frame: EvalFrame<'_>, out: &mut OutputBuf<'_>) -> Result<(), TemplateError> {
     let EvalFrame { prog, scope, env, slots } = frame;
+    let slot_slice = env.slot_table_slice();
     let ops = &prog.ops[start as usize..end as usize];
     for &op in ops {
       match op {
@@ -754,7 +832,7 @@ impl Eval<'_> {
           self.budget.check_depth(1, sp)?;
           self.budget.charge_fuel(2, sp)?;
           let mode = self.write_mode(ctx);
-          match env.get_slot(slot) {
+          match slot_slice.get(slot as usize).copied().unwrap_or(SlotVal::Empty) {
             SlotVal::Ref(v) => write_val(v, self.budget, sp, out.out, mode)?,
             SlotVal::Int(n) => write_i64(n, self.budget, sp, out.out, mode)?,
             SlotVal::Empty => write_null(self.budget, sp, out.out, mode)?,
@@ -766,7 +844,7 @@ impl Eval<'_> {
           self.budget.charge_fuel(3, sp)?;
           let field = prog.pool_str(field_off, field_len);
           let mode = self.write_mode(ctx);
-          match env.get_slot(slot) {
+          match slot_slice.get(slot as usize).copied().unwrap_or(SlotVal::Empty) {
             SlotVal::Ref(TemplateValue::Map(m)) => match m.get(field) {
               Some(v) => write_val(v, self.budget, sp, out.out, mode)?,
               None => write_null(self.budget, sp, out.out, mode)?,
@@ -803,7 +881,7 @@ impl Eval<'_> {
         ExecOp::WriteLocalAddInt { slot, imm, expr, ctx, span } => {
           let sp = prog.span(span);
           let mode = self.write_mode(ctx);
-          let fast_int = match env.get_slot(slot) {
+          let fast_int = match slot_slice.get(slot as usize).copied().unwrap_or(SlotVal::Empty) {
             SlotVal::Int(n) => Some(n),
             SlotVal::Ref(TemplateValue::Int(n)) => Some(*n),
             _ => None,
@@ -824,7 +902,7 @@ impl Eval<'_> {
           self.budget.check_depth(2, sp)?;
           self.budget.charge_fuel(5, sp)?;
           let field = prog.pool_str(t.field_off, t.field_len);
-          let truthy = match env.get_slot(t.slot) {
+          let truthy = match slot_slice.get(t.slot as usize).copied().unwrap_or(SlotVal::Empty) {
             SlotVal::Ref(TemplateValue::Map(m)) => m.get(field).is_some_and(TemplateValue::is_truthy),
             SlotVal::Empty | SlotVal::Ref(TemplateValue::Null) => false,
             SlotVal::Ref(v) => eval_field(EvalVal::Local(v), field, sp)?.as_ref().is_truthy(),
@@ -866,6 +944,61 @@ impl Eval<'_> {
             }
             Ok(())
           })?;
+        }
+        ExecOp::GuardedAttrExpr(idx) => {
+          let ga = prog.guarded_exprs[idx as usize];
+          let sp = prog.span(ga.span);
+          let prefix = prog.pool_str(ga.prefix_off, ga.prefix_len);
+          match ga.target {
+            GuardedTarget::Local(slot) => {
+              self.budget.check_depth(1, sp)?;
+              self.budget.charge_fuel(2, sp)?;
+              match slot_slice.get(slot as usize).copied().unwrap_or(SlotVal::Empty) {
+                SlotVal::Ref(v) => write_guarded_val(prefix, ga.quote, v, self.budget, sp, out.out)?,
+                SlotVal::Int(n) => write_guarded_i64(prefix, ga.quote, n, self.budget, sp, out.out)?,
+                SlotVal::Empty => {}
+              }
+            }
+            GuardedTarget::LocalField { slot, field_off, field_len } => {
+              self.budget.check_depth(2, sp)?;
+              self.budget.charge_fuel(3, sp)?;
+              let field = prog.pool_str(field_off, field_len);
+              match slot_slice.get(slot as usize).copied().unwrap_or(SlotVal::Empty) {
+                SlotVal::Ref(TemplateValue::Map(m)) => {
+                  if let Some(v) = m.get(field) {
+                    write_guarded_val(prefix, ga.quote, v, self.budget, sp, out.out)?;
+                  }
+                }
+                SlotVal::Empty | SlotVal::Ref(TemplateValue::Null) => {}
+                SlotVal::Ref(v) => {
+                  let res = eval_field(EvalVal::Local(v), field, sp)?;
+                  write_guarded_val(prefix, ga.quote, res.as_ref(), self.budget, sp, out.out)?;
+                }
+                SlotVal::Int(n) => {
+                  let res = eval_field(EvalVal::Owned(TemplateValue::Int(n)), field, sp)?;
+                  write_guarded_val(prefix, ga.quote, res.as_ref(), self.budget, sp, out.out)?;
+                }
+              }
+            }
+            GuardedTarget::PropField { field_off, field_len, check_props_key } => {
+              self.budget.check_depth(1, sp)?;
+              self.budget.charge_fuel(2, sp)?;
+              let field = prog.pool_str(field_off, field_len);
+              if check_props_key && let Some(pv) = env.get_prop("props") {
+                self.budget.check_depth(1, sp)?;
+                self.budget.charge_fuel(1, sp)?;
+                let res = eval_field(EvalVal::Borrowed(pv), field, sp)?;
+                write_guarded_val(prefix, ga.quote, res.as_ref(), self.budget, sp, out.out)?;
+              } else if let Some(v) = env.get_prop(field) {
+                write_guarded_val(prefix, ga.quote, v, self.budget, sp, out.out)?;
+              }
+            }
+            GuardedTarget::Expr(expr) => {
+              self.budget.charge_fuel(1, SourceSpan::default())?;
+              let val = eval_expr_val(expr, env, self.ctx.hosts, self.budget, sp)?;
+              write_guarded_val(prefix, ga.quote, val.as_ref(), self.budget, sp, out.out)?;
+            }
+          }
         }
         ExecOp::Cond(idx) => {
           self.budget.charge_fuel(1, SourceSpan::default())?;

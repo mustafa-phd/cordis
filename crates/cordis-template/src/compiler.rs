@@ -12,8 +12,8 @@ use cordis_ssr::{
 use crate::error::{SourceSpan, TemplateError};
 use crate::expr::{compile_expr_into, compile_frontmatter_into, trim_with_lead};
 use crate::ir::{
-  CompiledTemplate, DEFAULT_MAX_SOURCE_BYTES, DEFAULT_SLOT, EscapeContext, ExecSlot, ExprId, ExprNode, IrOp, PropArg, PropSchema, SanitizedAttrKind, VmLimits, compute_inline_summary,
-  compute_template_hash,
+  CompiledTemplate, DEFAULT_MAX_SOURCE_BYTES, DEFAULT_SLOT, EscapeContext, ExecSlot, ExprId, ExprNode, IrOp, PropArg, PropSchema, SanitizedAttrKind, VmLimits, compute_template_hash,
+  compute_template_summary,
 };
 use crate::render::{AttrPolicy, classify_html_attr, write_sanitized_attr_value};
 
@@ -91,8 +91,7 @@ impl TemplateCompiler {
       lower: &mut lower,
     };
     let ops = sc.scan_body(None, &[], EscapeContext::Text, None)?;
-    let estimated_size = ops.iter().map(|o| if let IrOp::StaticHtml(s) = o { s.len() } else { 32 }).sum::<usize>().max(64);
-    let inline_summary = compute_inline_summary(&lower.exprs, &ops);
+    let (inline_summary, estimated_size) = compute_template_summary(frontmatter.as_ref(), &lower.exprs, &ops);
     Ok(CompiledTemplate { hash, frontmatter, prop_schema, imports, exprs: lower.exprs, fm_slots, ops, estimated_size, inline_summary, exec: ExecSlot::default() })
   }
 }

@@ -240,32 +240,34 @@ pub(crate) enum SlotTable<'a> {
 }
 impl<'a> SlotTable<'a> {
   #[inline]
-  pub(crate) fn new(len: usize) -> Self {
+  pub(crate) fn new_budgeted(len: usize, budget: &mut VmBudget, sp: SourceSpan) -> Result<Self, TemplateError> {
     if len == 0 {
-      Self::Empty
+      Ok(Self::Empty)
     } else if len <= 4 {
-      Self::Inline4 { slots: [SlotVal::Empty; 4], len }
+      Ok(Self::Inline4 { slots: [SlotVal::Empty; 4], len })
     } else if len <= 16 {
-      Self::Inline16 { slots: [SlotVal::Empty; 16], len }
+      Ok(Self::Inline16 { slots: [SlotVal::Empty; 16], len })
     } else {
-      Self::Heap(vec![SlotVal::Empty; len])
+      budget.charge_alloc(len.saturating_mul(std::mem::size_of::<SlotVal<'_>>()), sp)?;
+      Ok(Self::Heap(vec![SlotVal::Empty; len]))
     }
   }
   #[inline]
-  pub(crate) fn from_slice(src: &[SlotVal<'a>]) -> Self {
+  pub(crate) fn from_slice_budgeted(src: &[SlotVal<'a>], budget: &mut VmBudget, sp: SourceSpan) -> Result<Self, TemplateError> {
     let len = src.len();
     if len == 0 {
-      Self::Empty
+      Ok(Self::Empty)
     } else if len <= 4 {
       let mut slots = [SlotVal::Empty; 4];
       slots[..len].copy_from_slice(src);
-      Self::Inline4 { slots, len }
+      Ok(Self::Inline4 { slots, len })
     } else if len <= 16 {
       let mut slots = [SlotVal::Empty; 16];
       slots[..len].copy_from_slice(src);
-      Self::Inline16 { slots, len }
+      Ok(Self::Inline16 { slots, len })
     } else {
-      Self::Heap(src.to_vec())
+      budget.charge_alloc(len.saturating_mul(std::mem::size_of::<SlotVal<'_>>()), sp)?;
+      Ok(Self::Heap(src.to_vec()))
     }
   }
   #[inline]
@@ -392,11 +394,17 @@ impl<'a, 'e> EvalVal<'a, 'e> {
   }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SlotsView<'a, 'e> {
+  Table(&'e [SlotVal<'e>]),
+  Locals(&'e [Option<Cow<'a, TemplateValue>>]),
+}
+
 pub(crate) struct EvalEnv<'a, 'e> {
   pub(crate) exprs: &'a [ExprNode],
   pub(crate) props: Props<'a>,
   pub(crate) prop_schema: Option<&'a PropSchema>,
-  pub(crate) slots: &'e [SlotVal<'e>],
+  pub(crate) slots: SlotsView<'a, 'e>,
 }
 impl<'a, 'e> EvalEnv<'a, 'e> {
   #[inline]
@@ -404,8 +412,21 @@ impl<'a, 'e> EvalEnv<'a, 'e> {
     self.props.get(name).or_else(|| self.prop_schema.and_then(|s| s.get(name)?.as_ref()))
   }
   #[inline]
+  pub(crate) fn slot_table_slice(&self) -> &'e [SlotVal<'e>] {
+    match self.slots {
+      SlotsView::Table(s) => s,
+      SlotsView::Locals(_) => &[],
+    }
+  }
+  #[inline]
   pub(crate) fn get_slot(&self, slot: u32) -> SlotVal<'e> {
-    self.slots.get(slot as usize).copied().unwrap_or(SlotVal::Empty)
+    match self.slots {
+      SlotsView::Table(s) => s.get(slot as usize).copied().unwrap_or(SlotVal::Empty),
+      SlotsView::Locals(s) => match s.get(slot as usize) {
+        Some(Some(v)) => SlotVal::Ref(v.as_ref()),
+        _ => SlotVal::Empty,
+      },
+    }
   }
   #[inline]
   fn lookup_local(&self, slot: u32) -> EvalVal<'a, 'e> {
@@ -422,13 +443,7 @@ pub(crate) fn run_frontmatter<'a>(
 ) -> Result<LocalSlots<'a>, TemplateError> {
   let mut slots = LocalSlots::with_len(fm_slots as usize);
   for &(slot, expr, sp) in &fm.bindings {
-    let mut table = SlotTable::new(fm_slots as usize);
-    for (dst, src) in table.as_mut_slice().iter_mut().zip(slots.as_slice().iter()) {
-      if let Some(v) = src {
-        *dst = SlotVal::Ref(v.as_ref());
-      }
-    }
-    let env = EvalEnv { exprs, props, prop_schema, slots: table.as_slice() };
+    let env = EvalEnv { exprs, props, prop_schema, slots: SlotsView::Locals(slots.as_slice()) };
     let val = eval_expr_val(expr, &env, hosts, budget, sp)?.into_long_cow(budget, sp)?;
     slots.set(slot as usize, val);
   }

@@ -103,9 +103,9 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
       if !stream
         && let Some(entry) = t.get_cached_for_render(&resolved.0, resolved.1.as_deref())
         && entry.inline_safe
+        && let Some(html) = t.render_entry_inline(&entry, &props).map_err(|e| ServerError::internal(e.redacted_message()))?
       {
         let opts = t.request_render_options().map_err(|e| ServerError::internal(e.redacted_message()))?;
-        let html = t.render_entry_inline(&entry, &props).map_err(|e| ServerError::internal(e.redacted_message()))?;
         drop(permit);
         res.set_html_with_options(html, &opts);
         return Ok(None);

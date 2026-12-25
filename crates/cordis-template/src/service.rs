@@ -317,22 +317,26 @@ impl TemplateService {
   pub(crate) fn request_render_options(&self) -> Result<RenderOptions, TemplateError> {
     self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))
   }
-  fn eval_entry(&self, entry: &ResolvedEntry, props: &HashMap<String, TemplateValue>, cancel: Option<&Arc<AtomicBool>>) -> Result<String, TemplateError> {
+  fn eval_entry_with_limits(&self, entry: &ResolvedEntry, props: &HashMap<String, TemplateValue>, limits: VmLimits, cancel: Option<&Arc<AtomicBool>>) -> Result<String, TemplateError> {
     let hosts = self.hosts.load();
-    let ctx = EvalCtx {
-      components: &entry.graph.components,
-      hosts: &hosts,
-      limits: self.limits,
-      max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH,
-      async_slots: None,
-      scoped_components: Some(&entry.graph.scoped),
-      cancel,
-    };
+    let ctx =
+      EvalCtx { components: &entry.graph.components, hosts: &hosts, limits, max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH, async_slots: None, scoped_components: Some(&entry.graph.scoped), cancel };
     eval_to_string(&entry.tpl, props, ctx)
   }
+  fn eval_entry(&self, entry: &ResolvedEntry, props: &HashMap<String, TemplateValue>, cancel: Option<&Arc<AtomicBool>>) -> Result<String, TemplateError> {
+    self.eval_entry_with_limits(entry, props, self.limits, cancel)
+  }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-  pub(crate) fn render_entry_inline(&self, entry: &ResolvedEntry, props: &HashMap<String, TemplateValue>) -> Result<String, TemplateError> {
-    self.eval_entry(entry, props, None)
+  pub(crate) fn render_entry_inline(&self, entry: &ResolvedEntry, props: &HashMap<String, TemplateValue>) -> Result<Option<String>, TemplateError> {
+    const INLINE_RENDER_MAX_FUEL: u64 = 1024;
+    const INLINE_RENDER_MAX_ALLOC: usize = 32 * 1024;
+    let inline_limits = VmLimits { max_fuel: self.limits.max_fuel.min(INLINE_RENDER_MAX_FUEL), max_allocations: self.limits.max_allocations.min(INLINE_RENDER_MAX_ALLOC), ..self.limits };
+    match self.eval_entry_with_limits(entry, props, inline_limits, None) {
+      Ok(html) => Ok(Some(html)),
+      Err(TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit }, .. }) if limit < self.limits.max_fuel => Ok(None),
+      Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit }, .. }) if limit < self.limits.max_allocations => Ok(None),
+      Err(e) => Err(e),
+    }
   }
   pub(crate) fn build_render_context(&self, resolved: &ResolvedGraph) -> Result<RenderContext, TemplateError> {
     let opts = self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))?;

@@ -909,3 +909,122 @@ fn compound_list_and_map_render_compactly_and_enforce_budgets() {
   let err = render_to_string(&compile("{v}"), &props([("v", deep)]), &tight_depth).unwrap_err();
   assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::DepthExceeded { limit: 4 }, .. }));
 }
+
+#[test]
+fn loop_slot_validation_rejects_crafted_postcard_and_budgets_heap_slots() {
+  let base = compile("{#each items as it}<span>{it}</span>{/each}");
+  // Crafted postcard payloads with out-of-bounds item_slot / index_slot must be rejected with Codec error
+  for (item_slot, index_slot) in [(u32::MAX - 1, None), (u32::MAX, None), (0, Some(u32::MAX - 1)), (0, Some(u32::MAX)), (2, None), (0, Some(2))] {
+    let mut crafted = base.clone();
+    if let Some(IrOp::Loop { item_slot: is, index_slot: idxs, .. }) = crafted.ops.first_mut() {
+      *is = item_slot;
+      *idxs = index_slot;
+    }
+    let bytes = crafted.to_postcard().unwrap();
+    let err = CompiledTemplate::from_postcard(&bytes).unwrap_err();
+    assert!(matches!(err, TemplateError::Codec(_)), "expected Codec error for item_slot={item_slot}, index_slot={index_slot:?}, got {err:?}");
+  }
+
+  // Valid nested loops round-trip through postcard and render accurately
+  let nested_src = "{#each rows as row, r}{#each row as cell, c}[{r},{c}:{cell}]{/each}{/each}";
+  let nested = compile(nested_src);
+  let decoded = CompiledTemplate::from_postcard(&nested.to_postcard().unwrap()).unwrap();
+  let p = props([("rows", TemplateValue::List(vec![TemplateValue::List(vec![TemplateValue::Int(10), TemplateValue::Int(20)]), TemplateValue::List(vec![TemplateValue::Int(30)])]))]);
+  assert_eq!(render_to_string(&decoded, &p, &RenderContext::new()).unwrap(), "[0,0:10][0,1:20][1,0:30]");
+
+  // Heap SlotTable (> 16 slots) charges VmLimits::max_allocations before allocating
+  let mut fm_src = String::from("---\n");
+  for i in 0..20 {
+    fm_src.push_str(&format!("const v{i} = {i};\n"));
+  }
+  fm_src.push_str("---\n{#each items as it}{v19}:{it}{/each}");
+  let heap_tpl = compile(&fm_src);
+  let items_p = props([("items", TemplateValue::List(vec![TemplateValue::Int(1)]))]);
+  assert_eq!(render_to_string(&heap_tpl, &items_p, &RenderContext::new()).unwrap(), "19:1");
+  let mut tight = RenderContext::new();
+  tight.limits = VmLimits { max_allocations: 128, ..VmLimits::default() };
+  let err = render_to_string(&heap_tpl, &items_p, &tight).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 128 }, .. }), "expected AllocationLimitExceeded for heap SlotTable, got {err:?}");
+}
+
+#[test]
+fn frontmatter_linear_scaling_and_zero_slot_table_cloning() {
+  // 80 frontmatter bindings referencing previous bindings: O(N) evaluation with zero per-binding SlotTable allocations
+  let mut src = String::from("---\nconst v0 = 1;\n");
+  for i in 1..80 {
+    src.push_str(&format!("const v{i} = v{} + 1;\n", i - 1));
+  }
+  src.push_str("---\n<p>{v79}</p>");
+  let tpl = compile(&src);
+  // With 80 slots (~1280 bytes for one SlotTable), a tight budget of 2048 bytes succeeds in O(N)
+  // whereas O(N^2) per-binding SlotTable allocation would require > 100 KiB.
+  let mut ctx = RenderContext::new();
+  ctx.limits = VmLimits { max_allocations: 2048, ..VmLimits::default() };
+  let html = render_to_string(&tpl, &HashMap::new(), &ctx).unwrap();
+  assert_eq!(html, "<p>80</p>");
+}
+
+#[test]
+fn single_expr_guarded_attr_fast_path_parity_and_budgets() {
+  let ctx = RenderContext::new();
+  let cases: Vec<TemplateValue> = vec![
+    TemplateValue::String("card-1".into()),
+    TemplateValue::String("a&b\"c<d>".into()),
+    TemplateValue::String("location".into()),
+    TemplateValue::String("window".into()),
+    TemplateValue::String("cordis-root".into()),
+    TemplateValue::String(String::new()),
+    TemplateValue::String("   ".into()),
+    TemplateValue::Int(42),
+    TemplateValue::Int(-7),
+    TemplateValue::Int(0),
+    TemplateValue::Bool(true),
+    TemplateValue::Bool(false),
+    TemplateValue::Null,
+    TemplateValue::Float(1.5),
+    TemplateValue::List(vec![TemplateValue::Int(1), TemplateValue::String("x".into())]),
+  ];
+
+  // Compare single-expr fast path vs multi-part buffered path across PropField, Local, LocalField, and general Expr
+  let fast_prop = compile(r#"<div id={v} name={props.v}></div>"#);
+  let buf_prop = compile(r#"<div id="{""}{v}" name="{""}{props.v}"></div>"#);
+  let fast_local = compile(
+    r#"---
+const lv = v;
+---
+<div id={lv} name={lv}></div>"#,
+  );
+  let buf_local = compile(
+    r#"---
+const lv = v;
+---
+<div id="{""}{lv}" name="{""}{lv}"></div>"#,
+  );
+  let fast_local_field = compile(r#"{#each items as it}<div id={it.v} name={it.v}></div>{/each}"#);
+  let buf_local_field = compile(r#"{#each items as it}<div id="{""}{it.v}" name="{""}{it.v}"></div>{/each}"#);
+  let fast_expr = compile(r#"<div id={v || ""}></div>"#);
+  let buf_expr = compile(r#"<div id="{""}{v || ""}"></div>"#);
+
+  for val in &cases {
+    let p = props([("v", val.clone())]);
+    assert_eq!(render_to_string(&fast_prop, &p, &ctx).unwrap(), render_to_string(&buf_prop, &p, &ctx).unwrap(), "PropField parity failed for {val:?}");
+    assert_eq!(render_to_string(&fast_local, &p, &ctx).unwrap(), render_to_string(&buf_local, &p, &ctx).unwrap(), "Local parity failed for {val:?}");
+    assert_eq!(render_to_string(&fast_expr, &p, &ctx).unwrap(), render_to_string(&buf_expr, &p, &ctx).unwrap(), "Expr parity failed for {val:?}");
+    let lp = props([("items", TemplateValue::List(vec![TemplateValue::Map(map([("v", val.clone())]))]))]);
+    assert_eq!(render_to_string(&fast_local_field, &lp, &ctx).unwrap(), render_to_string(&buf_local_field, &lp, &ctx).unwrap(), "LocalField parity failed for {val:?}");
+  }
+
+  // Loop index (SlotVal::Int) directly in id={idx}
+  let idx_fast = compile(r#"{#each items as it, idx}<li id={idx}>{it}</li>{/each}"#);
+  let idx_buf = compile(r#"{#each items as it, idx}<li id="{""}{idx}">{it}</li>{/each}"#);
+  let ip = props([("items", TemplateValue::List(vec!["a".into(), "b".into()]))]);
+  assert_eq!(render_to_string(&idx_fast, &ip, &ctx).unwrap(), render_to_string(&idx_buf, &ip, &ctx).unwrap());
+
+  // Allocation budget enforcement: blocked DOM global does not charge output allocation, safe value does
+  let id_tpl = compile(r#"<div id={v}></div>"#);
+  let mut tight = RenderContext::new();
+  tight.limits = VmLimits { max_allocations: 16, ..VmLimits::default() };
+  assert_eq!(render_to_string(&id_tpl, &props([("v", "location".into())]), &tight).unwrap(), "<div></div>");
+  let err = render_to_string(&id_tpl, &props([("v", "very-long-safe-dom-id-value".into())]), &tight).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 16 }, .. }));
+}

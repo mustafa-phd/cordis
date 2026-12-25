@@ -138,8 +138,18 @@ pub(crate) struct InlineSummary {
   pub(crate) component_calls: Vec<String>,
 }
 
-fn walk_ops_summary(ops: &[IrOp], max_depth: Option<usize>, mut check_expr: impl FnMut(ExprId) -> Result<(), TemplateError>) -> Result<InlineSummary, TemplateError> {
-  let (mut has_loop, mut op_count, mut component_calls) = (false, 0usize, Vec::new());
+fn walk_ops_summary(
+  frontmatter: Option<&Frontmatter>, exprs: &[ExprNode], ops: &[IrOp], max_depth: Option<usize>, validate_fm_slots: Option<u32>, mut check_expr: impl FnMut(ExprId) -> Result<(), TemplateError>,
+) -> Result<(InlineSummary, usize), TemplateError> {
+  let mut has_loop = false;
+  let mut op_count = frontmatter.map_or(0, |fm| fm.bindings.len()).saturating_add(exprs.len());
+  let mut est_bytes = 0usize;
+  for node in exprs {
+    if let ExprNode::Literal(TemplateValue::String(s)) = node {
+      est_bytes = est_bytes.saturating_add(s.len());
+    }
+  }
+  let mut component_calls = Vec::new();
   let mut stack: Vec<(&[IrOp], usize)> = vec![(ops, 0)];
   while let Some((slice, depth)) = stack.pop() {
     if let Some(limit) = max_depth
@@ -150,9 +160,19 @@ fn walk_ops_summary(ops: &[IrOp], max_depth: Option<usize>, mut check_expr: impl
     for op in slice {
       op_count = op_count.saturating_add(1);
       match op {
-        IrOp::StaticHtml(_) => {}
-        IrOp::TextExpr { expr, .. } | IrOp::RawExpr { expr, .. } => check_expr(*expr)?,
-        IrOp::SanitizedAttr { parts, .. } | IrOp::GuardedAttr { parts, .. } => stack.push((parts, depth + 1)),
+        IrOp::StaticHtml(s) => est_bytes = est_bytes.saturating_add(s.len()),
+        IrOp::TextExpr { expr, .. } | IrOp::RawExpr { expr, .. } => {
+          est_bytes = est_bytes.saturating_add(32);
+          check_expr(*expr)?;
+        }
+        IrOp::SanitizedAttr { parts, .. } => {
+          est_bytes = est_bytes.saturating_add(32);
+          stack.push((parts, depth + 1));
+        }
+        IrOp::GuardedAttr { prefix, parts, .. } => {
+          est_bytes = est_bytes.saturating_add(prefix.len()).saturating_add(2);
+          stack.push((parts, depth + 1));
+        }
         IrOp::Conditional { branches, else_ops } => {
           for (cond, _, bops) in branches {
             check_expr(*cond)?;
@@ -160,8 +180,19 @@ fn walk_ops_summary(ops: &[IrOp], max_depth: Option<usize>, mut check_expr: impl
           }
           stack.push((else_ops, depth + 1));
         }
-        IrOp::Loop { iterable, body, else_ops, .. } => {
+        IrOp::Loop { iterable, item_slot, index_slot, body, else_ops, .. } => {
           has_loop = true;
+          if let Some(fm_slots) = validate_fm_slots {
+            let max_slot = (fm_slots as u64).saturating_add((depth as u64).saturating_add(1).saturating_mul(2)).min(u32::MAX as u64 - 1) as u32;
+            if *item_slot >= max_slot {
+              return Err(TemplateError::Codec(format!("loop item_slot {item_slot} out of bounds (max {max_slot})")));
+            }
+            if let Some(idx_slot) = *index_slot
+              && idx_slot >= max_slot
+            {
+              return Err(TemplateError::Codec(format!("loop index_slot {idx_slot} out of bounds (max {max_slot})")));
+            }
+          }
           check_expr(*iterable)?;
           stack.push((body, depth + 1));
           stack.push((else_ops, depth + 1));
@@ -169,9 +200,12 @@ fn walk_ops_summary(ops: &[IrOp], max_depth: Option<usize>, mut check_expr: impl
         IrOp::SlotOutlet { fallback, .. } => stack.push((fallback, depth + 1)),
         IrOp::ComponentCall { name, props, slots } => {
           component_calls.push(name.clone());
+          op_count = op_count.saturating_add(props.len());
           for (_, arg) in props {
-            if let PropArg::Expr { expr, .. } = arg {
-              check_expr(*expr)?;
+            match arg {
+              PropArg::Static(TemplateValue::String(s)) => est_bytes = est_bytes.saturating_add(s.len()),
+              PropArg::Static(_) => {}
+              PropArg::Expr { expr, .. } => check_expr(*expr)?,
             }
           }
           for sops in slots.values() {
@@ -181,13 +215,13 @@ fn walk_ops_summary(ops: &[IrOp], max_depth: Option<usize>, mut check_expr: impl
       }
     }
   }
-  Ok(InlineSummary { has_host_call: false, has_loop, op_count, component_calls })
+  Ok((InlineSummary { has_host_call: false, has_loop, op_count, component_calls }, est_bytes.max(64)))
 }
 
-pub(crate) fn compute_inline_summary(exprs: &[ExprNode], ops: &[IrOp]) -> InlineSummary {
-  let mut summary = walk_ops_summary(ops, None, |_| Ok(())).unwrap_or_default();
+pub(crate) fn compute_template_summary(frontmatter: Option<&Frontmatter>, exprs: &[ExprNode], ops: &[IrOp]) -> (InlineSummary, usize) {
+  let (mut summary, estimated_size) = walk_ops_summary(frontmatter, exprs, ops, None, None, |_| Ok(())).unwrap_or_else(|_| (InlineSummary::default(), 64));
   summary.has_host_call = exprs.iter().any(|n| matches!(n, ExprNode::Call { .. }));
-  summary
+  (summary, estimated_size)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,6 +259,7 @@ pub(crate) enum ExecOp {
   Loop(u32),
   SanitizedAttr(u32),
   GuardedAttr(u32),
+  GuardedAttrExpr(u32),
   SlotOutlet(u32),
   ComponentCall(u32),
 }
@@ -281,6 +316,23 @@ pub(crate) struct GuardedExec {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GuardedTarget {
+  Local(u32),
+  LocalField { slot: u32, field_off: u32, field_len: u32 },
+  PropField { field_off: u32, field_len: u32, check_props_key: bool },
+  Expr(ExprId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GuardedExprExec {
+  pub(crate) prefix_off: u32,
+  pub(crate) prefix_len: u32,
+  pub(crate) quote: char,
+  pub(crate) target: GuardedTarget,
+  pub(crate) span: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SlotExec {
   pub(crate) name_off: u32,
   pub(crate) name_len: u32,
@@ -310,6 +362,7 @@ pub(crate) struct ExecProgram {
   pub(crate) loops: Vec<LoopExec>,
   pub(crate) sanitized: Vec<SanitizedExec>,
   pub(crate) guarded: Vec<GuardedExec>,
+  pub(crate) guarded_exprs: Vec<GuardedExprExec>,
   pub(crate) slots: Vec<SlotExec>,
   pub(crate) components: Vec<ComponentExec>,
 }
@@ -415,12 +468,39 @@ impl ExecProgram {
           ExecOp::SanitizedAttr(idx)
         }
         IrOp::GuardedAttr { prefix, quote, parts, span } => {
-          let sp = self.push_span(*span);
           let (prefix_off, prefix_len) = self.push_pool(prefix);
-          let (parts_start, parts_end, _) = self.emit_block(exprs, parts);
-          let idx = self.guarded.len() as u32;
-          self.guarded.push(GuardedExec { prefix_off, prefix_len, quote: *quote, parts_start, parts_end, span: sp });
-          ExecOp::GuardedAttr(idx)
+          if let [IrOp::TextExpr { expr, span: expr_span, .. }] = parts.as_slice() {
+            let sp = self.push_span(*expr_span);
+            let target = match exprs.get(expr.0 as usize) {
+              Some(ExprNode::Local(slot)) => GuardedTarget::Local(*slot),
+              Some(ExprNode::Var(name)) => {
+                let (field_off, field_len) = self.push_pool(name);
+                GuardedTarget::PropField { field_off, field_len, check_props_key: false }
+              }
+              Some(ExprNode::PropField(field)) => {
+                let (field_off, field_len) = self.push_pool(field);
+                GuardedTarget::PropField { field_off, field_len, check_props_key: true }
+              }
+              Some(ExprNode::Field(base, field)) => {
+                if let Some(ExprNode::Local(slot)) = exprs.get(base.0 as usize) {
+                  let (field_off, field_len) = self.push_pool(field);
+                  GuardedTarget::LocalField { slot: *slot, field_off, field_len }
+                } else {
+                  GuardedTarget::Expr(*expr)
+                }
+              }
+              _ => GuardedTarget::Expr(*expr),
+            };
+            let idx = self.guarded_exprs.len() as u32;
+            self.guarded_exprs.push(GuardedExprExec { prefix_off, prefix_len, quote: *quote, target, span: sp });
+            ExecOp::GuardedAttrExpr(idx)
+          } else {
+            let sp = self.push_span(*span);
+            let (parts_start, parts_end, _) = self.emit_block(exprs, parts);
+            let idx = self.guarded.len() as u32;
+            self.guarded.push(GuardedExec { prefix_off, prefix_len, quote: *quote, parts_start, parts_end, span: sp });
+            ExecOp::GuardedAttr(idx)
+          }
         }
         IrOp::Conditional { branches, else_ops } => {
           let default_span = branches.first().map_or(0, |(_, sp, _)| self.push_span(*sp));
@@ -436,9 +516,11 @@ impl ExecProgram {
           ExecOp::Cond(idx)
         }
         IrOp::Loop { iterable, item_slot, index_slot, span, body, else_ops } => {
-          self.max_slots = self.max_slots.max(item_slot.saturating_add(1));
-          if let Some(is) = index_slot {
-            self.max_slots = self.max_slots.max(is.saturating_add(1));
+          if let Some(needed) = item_slot.checked_add(1) {
+            self.max_slots = self.max_slots.max(needed);
+          }
+          if let Some(needed) = index_slot.and_then(|is| is.checked_add(1)) {
+            self.max_slots = self.max_slots.max(needed);
           }
           let sp = self.push_span(*span);
           let (body_start, body_end, body_min) = self.emit_block(exprs, body);
@@ -536,7 +618,6 @@ impl CompiledTemplate {
       other => TemplateError::from(other),
     })?;
     tpl.validate_decoded(limits.max_depth)?;
-    tpl.estimated_size = tpl.estimated_size.min(limits.max_allocations);
     Ok(tpl)
   }
   fn validate_decoded(&mut self, max_depth: usize) -> Result<(), TemplateError> {
@@ -642,8 +723,9 @@ impl CompiledTemplate {
         }
       }
     }
-    let mut summary = walk_ops_summary(&self.ops, Some(max_depth), |id| check_id(id).map(|_| ()))?;
+    let (mut summary, estimated_size) = walk_ops_summary(self.frontmatter.as_ref(), &self.exprs, &self.ops, Some(max_depth), Some(self.fm_slots), |id| check_id(id).map(|_| ()))?;
     summary.has_host_call = has_host_call;
+    self.estimated_size = estimated_size;
     self.inline_summary = summary;
     self.exec = ExecSlot::default();
     Ok(())
