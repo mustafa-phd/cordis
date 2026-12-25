@@ -463,18 +463,20 @@ fn schedule_job(ctx: &Context, meta: TimerMeta, mut payload: JobPayload, initial
     if signal.is_aborted() || !is_context_live(ctx) {
       drop(abort_sub);
       state.mark_cancelled();
+      sched.prune_if_idle();
       return TimerHandle(None);
     }
 
     let _enter = sched.runtime.enter();
     let (now, cron_cursor_ms) = (Instant::now(), use_cron_clock.then(|| sched.clock.now_ms()));
-    let (retry, cancelled, driver_gen, drop_sub) = {
+    let (retry, cancelled, driver_gen, drop_sub, needs_prune) = {
       let mut inner = lock(&sched.inner);
       if inner.removed {
-        (Some(payload), false, None, Some(abort_sub))
+        (Some(payload), false, None, Some(abort_sub), false)
       } else if state.is_cancelled() || !is_context_live(ctx) {
         state.mark_cancelled();
-        (None, true, None, Some(abort_sub))
+        let needs_prune = inner.active_driver.is_none() && inner.jobs.is_empty();
+        (None, true, None, Some(abort_sub), needs_prune)
       } else {
         let record = JobRecord {
           state: Arc::clone(&state),
@@ -489,16 +491,24 @@ fn schedule_job(ctx: &Context, meta: TimerMeta, mut payload: JobPayload, initial
         };
         inner.insert_job(id, record, &sched);
         let (driver_gen, sub) = inner.schedule_or_evict(&sched.clock, id, now, initial_delay, cron_cursor_ms);
-        (None, false, driver_gen, sub)
+        let needs_prune = driver_gen.is_none() && inner.active_driver.is_none() && inner.jobs.is_empty();
+        (None, false, driver_gen, sub, needs_prune)
       }
     };
     drop(drop_sub);
     if let Some(returned) = retry {
       payload = returned;
     } else if cancelled {
+      if needs_prune {
+        sched.prune_if_idle();
+      }
       return TimerHandle(None);
     } else {
-      sched.wake_or_spawn(driver_gen);
+      if needs_prune {
+        sched.prune_if_idle();
+      } else {
+        sched.wake_or_spawn(driver_gen);
+      }
       return TimerHandle(Some(state));
     }
   }
@@ -653,6 +663,23 @@ impl Scheduler {
     state.flags.fetch_and(!FLAG_RUNNING, Ordering::AcqRel);
     self.remove_job(job_id, true);
   }
+
+  fn remove_if_empty_locked(self: &Arc<Self>, map: &mut HashMap<RuntimeId, Arc<Self>>, inner: &mut SchedulerInner) {
+    if inner.active_driver.is_none() && inner.jobs.is_empty() {
+      inner.heap.clear();
+      inner.immediate_triggers.clear();
+      if map.get(&self.runtime_id).is_some_and(|s| Arc::ptr_eq(s, self)) {
+        map.remove(&self.runtime_id);
+        inner.removed = true;
+      }
+    }
+  }
+
+  fn prune_if_idle(self: &Arc<Self>) {
+    let mut map = lock(schedulers_map());
+    let mut inner = lock(&self.inner);
+    self.remove_if_empty_locked(&mut map, &mut inner);
+  }
 }
 
 struct DriverDropGuard {
@@ -664,14 +691,7 @@ impl DriverDropGuard {
   fn release_locked(sched: &Arc<Scheduler>, driver_gen: u64, map: &mut HashMap<RuntimeId, Arc<Scheduler>>, inner: &mut SchedulerInner) {
     if inner.active_driver == Some(driver_gen) {
       inner.active_driver = None;
-      if inner.jobs.is_empty() {
-        inner.heap.clear();
-        inner.immediate_triggers.clear();
-        if map.get(&sched.runtime_id).is_some_and(|s| Arc::ptr_eq(s, sched)) {
-          map.remove(&sched.runtime_id);
-          inner.removed = true;
-        }
-      }
+      sched.remove_if_empty_locked(map, inner);
     }
   }
 }
