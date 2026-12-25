@@ -291,3 +291,13 @@ async fn same_id_try_replace_updates_alias_metadata_chained_replace_and_prunes_t
   f4.dispose().await.unwrap();
   root.flush().await;
 }
+
+#[test]
+fn component_id_is_unique_and_preserved_across_clone() {
+  let c1 = Component::new(|_| Ok(EffectOutput::None));
+  let c2 = Component::new(|_| Ok(EffectOutput::None));
+  assert_ne!(c1.id(), 0);
+  assert_ne!(c2.id(), 0);
+  assert_ne!(c1.id(), c2.id());
+  assert_eq!(c1.id(), c1.clone().id());
+}

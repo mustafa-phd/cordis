@@ -3247,3 +3247,458 @@ async fn concurrent_wildcard_epoch_monotonicity() {
     assert_eq!(sentinel_async.load(Ordering::SeqCst), 1, "emit_async missed sentinel wildcard (stale wild_epoch) in round {round}");
   }
 }
+
+#[test]
+fn fast_slice_stop_propagation_before_panic_halts_subsequent_listeners() {
+  // 1. Initial fast path (`emit_mut_in_scope`) and wildcard-epoch-refreshed fast path
+  //    (`emit_mut_refresh_in_scope`): stop_propagation() + panic must halt immediately.
+  let root = Context::new();
+  let second_runs = Arc::new(AtomicUsize::new(0));
+  let _l1 = root
+    .on_mut::<MutSyncEv, _>(
+      |payload, ctrl| {
+        payload.push("first-before-panic".to_owned());
+        ctrl.stop_propagation();
+        panic!("stop-then-panic");
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let s2 = Arc::clone(&second_runs);
+  let _l2 = root
+    .on_mut::<MutSyncEv, _>(
+      move |payload, _| {
+        s2.fetch_add(1, Ordering::SeqCst);
+        payload.push("second-should-not-run".to_owned());
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let mut payload = Vec::new();
+  let err = root.emit_mut::<MutSyncEv>(&mut payload).unwrap_err();
+  assert!(err.errors.iter().any(|e| e.contains("stop-then-panic")), "expected panic error, got: {:?}", err.errors);
+  assert_eq!(payload, vec!["first-before-panic".to_owned()]);
+  assert_eq!(second_runs.load(Ordering::SeqCst), 0);
+
+  // Advance sync wildcard epoch with a non-matching wildcard to exercise `emit_mut_refresh_in_scope`.
+  let _unrelated = root.on_pattern("unrelated/*", |_| Ok(()), EventOptions::default()).unwrap();
+  let mut payload_refresh = Vec::new();
+  let err_refresh = root.emit_mut::<MutSyncEv>(&mut payload_refresh).unwrap_err();
+  assert!(err_refresh.errors.iter().any(|e| e.contains("stop-then-panic")), "expected panic error on refresh path, got: {:?}", err_refresh.errors);
+  assert_eq!(payload_refresh, vec!["first-before-panic".to_owned()]);
+  assert_eq!(second_runs.load(Ordering::SeqCst), 0);
+
+  // 2. Panic WITHOUT stop_propagation() on fast MutSyncMode path still isolates and runs later listeners.
+  let root2 = Context::new();
+  let ran_after_mut = Arc::new(AtomicUsize::new(0));
+  let _m1 = root2
+    .on_mut::<MutSyncEv, _>(
+      |payload, _| {
+        payload.push("mut-panicker".to_owned());
+        panic!("mut-panic-continue");
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let ram = Arc::clone(&ran_after_mut);
+  let _m2 = root2
+    .on_mut::<MutSyncEv, _>(
+      move |payload, _| {
+        ram.fetch_add(1, Ordering::SeqCst);
+        payload.push("mut-after".to_owned());
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let mut p2 = Vec::new();
+  let e2 = root2.emit_mut::<MutSyncEv>(&mut p2).unwrap_err();
+  assert!(e2.errors.iter().any(|e| e.contains("mut-panic-continue")));
+  assert_eq!(p2, vec!["mut-panicker".to_owned(), "mut-after".to_owned()]);
+  assert_eq!(ran_after_mut.load(Ordering::SeqCst), 1);
+
+  // 3. Fast SyncMode counted paths (`emit_in_scope_counted` and `emit_refresh_in_scope_counted`)
+  //    continue executing subsequent listeners after a panic.
+  let ran_after_sync = Arc::new(AtomicUsize::new(0));
+  let _s1 = root2.on::<Ping, _>(|_| panic!("sync-panic-continue"), EventOptions::default()).unwrap();
+  let ras = Arc::clone(&ran_after_sync);
+  let _s2 = root2
+    .on::<Ping, _>(
+      move |_| {
+        ras.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let es1 = root2.emit::<Ping>(&1).unwrap_err();
+  assert!(es1.errors.iter().any(|e| e.contains("sync-panic-continue")));
+  assert_eq!(ran_after_sync.load(Ordering::SeqCst), 1);
+
+  let _unrelated2 = root2.on_pattern("unrelated/*", |_| Ok(()), EventOptions::default()).unwrap();
+  let es2 = root2.emit::<Ping>(&2).unwrap_err();
+  assert!(es2.errors.iter().any(|e| e.contains("sync-panic-continue")));
+  assert_eq!(ran_after_sync.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn lazy_emit_with_filters_by_caller_scope() {
+  let root = Context::new();
+  let parent = root.with_child_scope();
+  let child = parent.with_child_scope();
+  let sibling = root.with_child_scope();
+
+  let builds = Arc::new(AtomicUsize::new(0));
+  let take_builds = || builds.swap(0, Ordering::SeqCst);
+
+  // 1. Exact listeners in sibling scope: parent/child/root skip payload construction; sibling builds.
+  let d_sib_mut = sibling
+    .on_mut::<MutSyncEv, _>(
+      |v, _| {
+        v.push("sib-mut".to_owned());
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let d_sib_ma = sibling
+    .on_mut_async::<MutAsyncEv, _, _>(
+      |mut v, ctrl| async move {
+        v.push("sib-ma".to_owned());
+        Ok((v, ctrl))
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let d_sib_async = sibling.on_async::<AsyncEv, _, _>(|_| async { Ok(()) }, EventOptions::default()).unwrap();
+
+  for emitter in [&root, &parent, &child] {
+    let b = Arc::clone(&builds);
+    assert!(
+      emitter
+        .emit_mut_with::<MutSyncEv>(|| {
+          b.fetch_add(1, Ordering::SeqCst);
+          Vec::new()
+        })
+        .unwrap()
+        .is_none()
+    );
+    let b = Arc::clone(&builds);
+    assert!(
+      emitter
+        .emit_mut_async_with::<MutAsyncEv>(|| {
+          b.fetch_add(1, Ordering::SeqCst);
+          Vec::new()
+        })
+        .await
+        .unwrap()
+        .is_none()
+    );
+    let b = Arc::clone(&builds);
+    emitter
+      .emit_async_with::<AsyncEv>(|| {
+        b.fetch_add(1, Ordering::SeqCst);
+        1
+      })
+      .await
+      .unwrap();
+  }
+  assert_eq!(take_builds(), 0);
+
+  let b = Arc::clone(&builds);
+  let res = sibling
+    .emit_mut_with::<MutSyncEv>(|| {
+      b.fetch_add(1, Ordering::SeqCst);
+      Vec::new()
+    })
+    .unwrap();
+  assert_eq!(res, Some((vec!["sib-mut".to_owned()], false)));
+  let b = Arc::clone(&builds);
+  let res_ma = sibling
+    .emit_mut_async_with::<MutAsyncEv>(|| {
+      b.fetch_add(1, Ordering::SeqCst);
+      Vec::new()
+    })
+    .await
+    .unwrap();
+  assert_eq!(res_ma, Some((vec!["sib-ma".to_owned()], false)));
+  let b = Arc::clone(&builds);
+  sibling
+    .emit_async_with::<AsyncEv>(|| {
+      b.fetch_add(1, Ordering::SeqCst);
+      2
+    })
+    .await
+    .unwrap();
+  assert_eq!(take_builds(), 3);
+
+  d_sib_mut.dispose_sync().unwrap();
+  d_sib_ma.dispose_sync().unwrap();
+  d_sib_async.dispose_sync().unwrap();
+
+  // After disposal, even sibling skips payload construction.
+  let b = Arc::clone(&builds);
+  assert!(
+    sibling
+      .emit_mut_with::<MutSyncEv>(|| {
+        b.fetch_add(1, Ordering::SeqCst);
+        Vec::new()
+      })
+      .unwrap()
+      .is_none()
+  );
+  assert_eq!(take_builds(), 0);
+
+  // 2. Child listener: parent/root skip; child builds.
+  let d_child_mut = child.on_mut::<MutSyncEv, _>(|_, _| Ok(()), EventOptions::default()).unwrap();
+  let b = Arc::clone(&builds);
+  assert!(
+    parent
+      .emit_mut_with::<MutSyncEv>(|| {
+        b.fetch_add(1, Ordering::SeqCst);
+        Vec::new()
+      })
+      .unwrap()
+      .is_none()
+  );
+  let b = Arc::clone(&builds);
+  assert!(
+    root
+      .emit_mut_with::<MutSyncEv>(|| {
+        b.fetch_add(1, Ordering::SeqCst);
+        Vec::new()
+      })
+      .unwrap()
+      .is_none()
+  );
+  assert_eq!(take_builds(), 0);
+  let b = Arc::clone(&builds);
+  assert!(
+    child
+      .emit_mut_with::<MutSyncEv>(|| {
+        b.fetch_add(1, Ordering::SeqCst);
+        Vec::new()
+      })
+      .unwrap()
+      .is_some()
+  );
+  assert_eq!(take_builds(), 1);
+  d_child_mut.dispose_sync().unwrap();
+
+  // 3. Parent listener: child hears parent -> builds; sibling/root skip.
+  let d_parent_mut = parent.on_mut::<MutSyncEv, _>(|_, _| Ok(()), EventOptions::default()).unwrap();
+  let b = Arc::clone(&builds);
+  assert!(
+    sibling
+      .emit_mut_with::<MutSyncEv>(|| {
+        b.fetch_add(1, Ordering::SeqCst);
+        Vec::new()
+      })
+      .unwrap()
+      .is_none()
+  );
+  let b = Arc::clone(&builds);
+  assert!(
+    root
+      .emit_mut_with::<MutSyncEv>(|| {
+        b.fetch_add(1, Ordering::SeqCst);
+        Vec::new()
+      })
+      .unwrap()
+      .is_none()
+  );
+  assert_eq!(take_builds(), 0);
+  let b = Arc::clone(&builds);
+  assert!(
+    child
+      .emit_mut_with::<MutSyncEv>(|| {
+        b.fetch_add(1, Ordering::SeqCst);
+        Vec::new()
+      })
+      .unwrap()
+      .is_some()
+  );
+  assert_eq!(take_builds(), 1);
+  d_parent_mut.dispose_sync().unwrap();
+
+  // 4. Root listener and EventOptions::global() listener in sibling scope are visible to child.
+  let d_root_mut = root.on_mut::<MutSyncEv, _>(|_, _| Ok(()), EventOptions::default()).unwrap();
+  let b = Arc::clone(&builds);
+  assert!(
+    child
+      .emit_mut_with::<MutSyncEv>(|| {
+        b.fetch_add(1, Ordering::SeqCst);
+        Vec::new()
+      })
+      .unwrap()
+      .is_some()
+  );
+  assert_eq!(take_builds(), 1);
+  d_root_mut.dispose_sync().unwrap();
+
+  let d_global_mut = sibling.on_mut::<MutSyncEv, _>(|_, _| Ok(()), EventOptions::global()).unwrap();
+  let b = Arc::clone(&builds);
+  assert!(
+    child
+      .emit_mut_with::<MutSyncEv>(|| {
+        b.fetch_add(1, Ordering::SeqCst);
+        Vec::new()
+      })
+      .unwrap()
+      .is_some()
+  );
+  assert_eq!(take_builds(), 1);
+  d_global_mut.dispose_sync().unwrap();
+
+  // 5. Fired `once` listener must not trigger payload construction on subsequent emits.
+  let _d_once = child.once_mut::<MutSyncEv, _>(|_, _| Ok(()), EventOptions::default()).unwrap();
+  let b = Arc::clone(&builds);
+  assert!(
+    child
+      .emit_mut_with::<MutSyncEv>(|| {
+        b.fetch_add(1, Ordering::SeqCst);
+        Vec::new()
+      })
+      .unwrap()
+      .is_some()
+  );
+  assert_eq!(take_builds(), 1);
+  let b = Arc::clone(&builds);
+  assert!(
+    child
+      .emit_mut_with::<MutSyncEv>(|| {
+        b.fetch_add(1, Ordering::SeqCst);
+        Vec::new()
+      })
+      .unwrap()
+      .is_none()
+  );
+  assert_eq!(take_builds(), 0);
+
+  // 6. Sync wildcard in sibling scope: parent/child skip; sibling builds; global wildcard builds everywhere.
+  let d_wild_sib = sibling.on_pattern("test/*", |_| Ok(()), EventOptions::default()).unwrap();
+  let b = Arc::clone(&builds);
+  assert!(
+    child
+      .emit_mut_with::<MutSyncEv>(|| {
+        b.fetch_add(1, Ordering::SeqCst);
+        Vec::new()
+      })
+      .unwrap()
+      .is_none()
+  );
+  let b = Arc::clone(&builds);
+  assert!(
+    child
+      .emit_mut_async_with::<MutAsyncEv>(|| {
+        b.fetch_add(1, Ordering::SeqCst);
+        Vec::new()
+      })
+      .await
+      .unwrap()
+      .is_none()
+  );
+  let b = Arc::clone(&builds);
+  child
+    .emit_async_with::<AsyncEv>(|| {
+      b.fetch_add(1, Ordering::SeqCst);
+      3
+    })
+    .await
+    .unwrap();
+  assert_eq!(take_builds(), 0);
+
+  let b = Arc::clone(&builds);
+  assert!(
+    sibling
+      .emit_mut_with::<MutSyncEv>(|| {
+        b.fetch_add(1, Ordering::SeqCst);
+        Vec::new()
+      })
+      .unwrap()
+      .is_some()
+  );
+  let b = Arc::clone(&builds);
+  assert!(
+    sibling
+      .emit_mut_async_with::<MutAsyncEv>(|| {
+        b.fetch_add(1, Ordering::SeqCst);
+        Vec::new()
+      })
+      .await
+      .unwrap()
+      .is_some()
+  );
+  let b = Arc::clone(&builds);
+  sibling
+    .emit_async_with::<AsyncEv>(|| {
+      b.fetch_add(1, Ordering::SeqCst);
+      4
+    })
+    .await
+    .unwrap();
+  assert_eq!(take_builds(), 3);
+  d_wild_sib.dispose_sync().unwrap();
+
+  let d_wild_global = sibling.on_pattern("test/*", |_| Ok(()), EventOptions::global()).unwrap();
+  let b = Arc::clone(&builds);
+  assert!(
+    child
+      .emit_mut_with::<MutSyncEv>(|| {
+        b.fetch_add(1, Ordering::SeqCst);
+        Vec::new()
+      })
+      .unwrap()
+      .is_some()
+  );
+  assert_eq!(take_builds(), 1);
+  d_wild_global.dispose_sync().unwrap();
+
+  // 7. Async wildcard: never triggers emit_mut_with/emit_mut_async_with; triggers emit_async_with only in scope.
+  let d_awild_sib = sibling.on_pattern_async("test/*", |_| async { Ok(()) }, EventOptions::default()).unwrap();
+  let b = Arc::clone(&builds);
+  assert!(
+    sibling
+      .emit_mut_with::<MutSyncEv>(|| {
+        b.fetch_add(1, Ordering::SeqCst);
+        Vec::new()
+      })
+      .unwrap()
+      .is_none()
+  );
+  let b = Arc::clone(&builds);
+  assert!(
+    sibling
+      .emit_mut_async_with::<MutAsyncEv>(|| {
+        b.fetch_add(1, Ordering::SeqCst);
+        Vec::new()
+      })
+      .await
+      .unwrap()
+      .is_none()
+  );
+  let b = Arc::clone(&builds);
+  child
+    .emit_async_with::<AsyncEv>(|| {
+      b.fetch_add(1, Ordering::SeqCst);
+      5
+    })
+    .await
+    .unwrap();
+  assert_eq!(take_builds(), 0);
+
+  let b = Arc::clone(&builds);
+  sibling
+    .emit_async_with::<AsyncEv>(|| {
+      b.fetch_add(1, Ordering::SeqCst);
+      6
+    })
+    .await
+    .unwrap();
+  assert_eq!(take_builds(), 1);
+  d_awild_sib.dispose_sync().unwrap();
+}
