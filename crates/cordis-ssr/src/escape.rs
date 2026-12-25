@@ -64,27 +64,7 @@ const fn swar_script_json_mask(w: u64) -> u64 {
 
 #[inline(always)]
 const fn first_mask_offset(mask: u64) -> usize {
-  #[cfg(target_endian = "little")]
-  {
-    (mask.trailing_zeros() >> 3) as usize
-  }
-  #[cfg(target_endian = "big")]
-  {
-    (mask.leading_zeros() >> 3) as usize
-  }
-}
-
-#[inline(always)]
-const fn clear_first_mask_bit(mask: u64, off: usize) -> u64 {
-  #[cfg(target_endian = "little")]
-  {
-    let _ = off;
-    mask & (mask - 1)
-  }
-  #[cfg(target_endian = "big")]
-  {
-    mask & !(0x80u64 << (56 - (off << 3)))
-  }
+  (mask.trailing_zeros() >> 3) as usize
 }
 
 #[inline(always)]
@@ -103,7 +83,7 @@ fn find_html_swar<const ATTR: bool>(b: &[u8], start: usize) -> Option<usize> {
   let (chunks, rem) = slice.as_chunks::<8>();
   let mut off = 0usize;
   for chunk in chunks {
-    let m = swar_html_mask::<ATTR>(u64::from_ne_bytes(*chunk));
+    let m = swar_html_mask::<ATTR>(u64::from_le_bytes(*chunk));
     if m != 0 {
       return Some(start + off + first_mask_offset(m));
     }
@@ -128,14 +108,14 @@ fn find_script_json_swar(b: &[u8], start: usize) -> Option<usize> {
   let (chunks, rem) = slice.as_chunks::<8>();
   let mut base = start;
   for chunk in chunks {
-    let mut m = swar_script_json_mask(u64::from_ne_bytes(*chunk));
+    let mut m = swar_script_json_mask(u64::from_le_bytes(*chunk));
     while m != 0 {
       let off = first_mask_offset(m);
       let pos = base + off;
       if b[pos] != 0xE2 || is_ls_or_ps(b, pos) {
         return Some(pos);
       }
-      m = clear_first_mask_bit(m, off);
+      m &= m - 1;
     }
     base += 8;
   }
@@ -178,7 +158,7 @@ fn write_escaped_html_from<const ATTR: bool>(s: &str, p: usize, o: &mut String) 
   let (chunks, rem) = b[last..].as_chunks::<8>();
   let mut base = last;
   for chunk in chunks {
-    let mut m = swar_html_mask::<ATTR>(u64::from_ne_bytes(*chunk));
+    let mut m = swar_html_mask::<ATTR>(u64::from_le_bytes(*chunk));
     while m != 0 {
       let off = first_mask_offset(m);
       let pos = base + off;
@@ -187,7 +167,7 @@ fn write_escaped_html_from<const ATTR: bool>(s: &str, p: usize, o: &mut String) 
       }
       o.push_str(esc_html_byte::<ATTR>(b[pos]));
       last = pos + 1;
-      m = clear_first_mask_bit(m, off);
+      m &= m - 1;
     }
     base += 8;
   }
@@ -267,11 +247,11 @@ pub fn escape_script_json(s: &str) -> Cow<'_, str> {
   let (chunks, rem) = b[last..].as_chunks::<8>();
   let mut base = last;
   for chunk in chunks {
-    let mut m = swar_script_json_mask(u64::from_ne_bytes(*chunk));
+    let mut m = swar_script_json_mask(u64::from_le_bytes(*chunk));
     while m != 0 {
       let off = first_mask_offset(m);
       let pos = base + off;
-      m = clear_first_mask_bit(m, off);
+      m &= m - 1;
       if let Some((rep, len)) = script_json_rep(b, pos) {
         if last < pos {
           o.push_str(&s[last..pos]);

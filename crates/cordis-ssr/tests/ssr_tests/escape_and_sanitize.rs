@@ -1649,3 +1649,94 @@ fn simd_tag_open_scanner_differential_and_error_offsets() {
     assert_eq!(attr_out, format!("{p}&quot;#&amp;&#39;&lt;&gt;"));
   }
 }
+
+#[test]
+fn swar_adjacent_borrow_pairs_chunk_boundaries_long_inputs_and_utf8() {
+  let cases =
+    [("'&", "'&amp;", "&#39;&amp;", r"'\u0026"), ("=<", "=&lt;", "=&lt;", r"=\u003c"), ("#\"", "#\"", "#&quot;", "#\""), ("'&\u{00e9}", "'&amp;\u{00e9}", "&#39;&amp;\u{00e9}", "'\\u0026\u{00e9}")];
+
+  // Offsets spanning within and across 8-byte chunk boundaries (0..=16) and >64-byte inputs (60..=72)
+  for pad in (0..=16).chain(60..=72) {
+    let prefix = "x".repeat(pad);
+    let suffix = "y".repeat(16 - (pad % 8));
+    for &(pair, exp_text, exp_attr, exp_json) in &cases {
+      let input = format!("{prefix}{pair}{suffix}");
+      assert_esc(escape_text, write_escaped_text, &input, &format!("{prefix}{exp_text}{suffix}"));
+      assert_attr_esc(&input, &format!("{prefix}{exp_attr}{suffix}"));
+      let got_json = escape_script_json(&input);
+      assert_eq!(got_json.as_ref(), format!("{prefix}{exp_json}{suffix}"), "script_json mismatch at pad={pad} pair={pair:?}");
+      if pair == "#\"" {
+        assert!(matches!(got_json, Cow::Borrowed(_)), "must borrow clean script_json for {input:?}");
+      }
+
+      // Trigger a first hit before the pair so the post-first-hit SWAR loops also process the borrow pair
+      let chained = format!("{prefix}&{prefix}{pair}{suffix}");
+      assert_esc(escape_text, write_escaped_text, &chained, &format!("{prefix}&amp;{prefix}{exp_text}{suffix}"));
+      assert_attr_esc(&chained, &format!("{prefix}&amp;{prefix}{exp_attr}{suffix}"));
+      assert_eq!(escape_script_json(&chained).as_ref(), format!("{prefix}\\u0026{prefix}{exp_json}{suffix}"));
+    }
+  }
+
+  // Multibyte UTF-8 boundaries (0xE2 / \u{2028} / \u{2029} / \u{00e9} / em-dash / euro) in escape_script_json
+  for pad in (0..=16).chain([63, 64, 65]) {
+    let p = "z".repeat(pad);
+    let input = format!("{p}'&\u{00e9}—€=<#\u{2028}'&\u{2029}\u{00e9}");
+    let expected = format!("{p}'\\u0026\u{00e9}—€=\\u003c#\\u2028'\\u0026\\u2029\u{00e9}");
+    assert_eq!(escape_script_json(&input).as_ref(), expected, "script_json UTF-8 boundary mismatch at pad={pad}");
+
+    let clean_e2 = format!("{p}—€…→'=#\"\u{00e9}");
+    assert_borrowed_eq(escape_script_json(&clean_e2), &clean_e2, "script_json clean multibyte");
+  }
+}
+
+#[test]
+fn swar_le_word_decoding_avoids_big_endian_cross_byte_borrow() {
+  const LO: u64 = 0x0101_0101_0101_0101;
+  const HI: u64 = 0x8080_8080_8080_8080;
+  const MASK_7F: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+
+  fn mycroft_has_zero(x: u64) -> u64 {
+    x.wrapping_sub(LO) & !x & HI
+  }
+  fn carry_free_has_zero(x: u64) -> u64 {
+    !(((x & MASK_7F) + MASK_7F) | x | MASK_7F)
+  }
+  fn text_mask(w: u64, has_zero: fn(u64) -> u64) -> u64 {
+    let amp = w ^ 0x2626_2626_2626_2626;
+    let lt_gt = (w & 0xFDFD_FDFD_FDFD_FDFD) ^ 0x3C3C_3C3C_3C3C_3C3C;
+    has_zero(amp) | has_zero(lt_gt)
+  }
+  fn attr_mask(w: u64, has_zero: fn(u64) -> u64) -> u64 {
+    let amp_apos = (w & 0xFEFE_FEFE_FEFE_FEFE) ^ 0x2626_2626_2626_2626;
+    let lt_gt = (w & 0xFDFD_FDFD_FDFD_FDFD) ^ 0x3C3C_3C3C_3C3C_3C3C;
+    let quot = w ^ 0x2222_2222_2222_2222;
+    has_zero(amp_apos) | has_zero(lt_gt) | has_zero(quot)
+  }
+  fn script_json_mask(w: u64, has_zero: fn(u64) -> u64) -> u64 {
+    let e2 = w ^ 0xE2E2_E2E2_E2E2_E2E2;
+    text_mask(w, has_zero) | has_zero(e2)
+  }
+
+  // Counterexample chunks where byte 0 is (target + 1) and byte 1 is target:
+  // On big-endian native loads with Mycroft's subtraction, byte 1 borrows from byte 0,
+  // causing leading_zeros() >> 3 to falsely report offset 0 instead of 1.
+  type MaskFn = fn(u64, fn(u64) -> u64) -> u64;
+  let chunks: [(&[u8; 8], MaskFn, &str); 4] = [
+    (b"'&      ", text_mask, "text '&' preceded by '\''"),
+    (b"=<      ", text_mask, "text '<' preceded by '='"),
+    (b"#\"      ", attr_mask, "attr '\"' preceded by '#'"),
+    (b"'&\xc3\xa9    ", script_json_mask, "script_json '&' preceded by '\'' and followed by UTF-8"),
+  ];
+
+  for (chunk, mask_fn, label) in chunks {
+    let le_word = u64::from_le_bytes(*chunk);
+    let le_mycroft_off = (mask_fn(le_word, mycroft_has_zero).trailing_zeros() >> 3) as usize;
+    let le_carry_free_off = (mask_fn(le_word, carry_free_has_zero).trailing_zeros() >> 3) as usize;
+    assert_eq!(le_mycroft_off, 1, "LE + trailing_zeros + Mycroft must return offset 1 for {label}");
+    assert_eq!(le_carry_free_off, 1, "LE + trailing_zeros + carry-free must return offset 1 for {label}");
+
+    let be_word = u64::from_be_bytes(*chunk);
+    let old_be_mycroft_off = (mask_fn(be_word, mycroft_has_zero).leading_zeros() >> 3) as usize;
+    assert_eq!(old_be_mycroft_off, 0, "BE + leading_zeros + Mycroft demonstrates false-positive offset 0 for {label}");
+  }
+}
