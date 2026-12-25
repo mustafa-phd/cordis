@@ -11,9 +11,8 @@ use std::fs::File;
 use std::io::{self, Read as _};
 use std::path::{Component, Path, PathBuf};
 
-#[cfg(windows)]
+const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-#[cfg(windows)]
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 pub enum PathTarget {
@@ -34,9 +33,11 @@ pub struct SafeOpenOptions {
   pub create_new: bool,
   pub truncate: bool,
   pub mode: Option<u32>,
+  pub backup_semantics: bool,
+  pub write_attributes: bool,
 }
 impl SafeOpenOptions {
-  const EMPTY: Self = Self { read: false, write: false, append: false, create: false, create_new: false, truncate: false, mode: None };
+  const EMPTY: Self = Self { read: false, write: false, append: false, create: false, create_new: false, truncate: false, mode: None, backup_semantics: false, write_attributes: false };
   pub const fn read_only() -> Self {
     Self { read: true, ..Self::EMPTY }
   }
@@ -46,9 +47,23 @@ impl SafeOpenOptions {
   pub const fn write_create_new() -> Self {
     Self { write: true, create_new: true, ..Self::EMPTY }
   }
+  pub const fn for_set_times() -> Self {
+    Self { backup_semantics: true, write_attributes: true, ..Self::EMPTY }
+  }
   pub const fn with_mode(mut self, mode: u32) -> Self {
     self.mode = Some(mode);
     self
+  }
+  pub const fn windows_open_flags(self, nofollow: bool) -> (Option<u32>, u32) {
+    let access = if self.write_attributes && !self.read && !self.write && !self.append { Some(FILE_WRITE_ATTRIBUTES) } else { None };
+    let mut flags = 0u32;
+    if self.backup_semantics {
+      flags |= FILE_FLAG_BACKUP_SEMANTICS;
+    }
+    if nofollow {
+      flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+    }
+    (access, flags)
   }
   pub fn to_cap_options(self, nofollow: bool) -> CapOpenOptions {
     let mut o = CapOpenOptions::new();
@@ -61,8 +76,14 @@ impl SafeOpenOptions {
       }
     }
     #[cfg(windows)]
-    if nofollow {
-      o.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    {
+      let (access, flags) = self.windows_open_flags(nofollow);
+      if let Some(mode) = access {
+        o.access_mode(mode);
+      }
+      if flags != 0 {
+        o.custom_flags(flags);
+      }
     }
     #[cfg(not(any(unix, windows)))]
     let _ = nofollow;

@@ -80,6 +80,8 @@ pub(super) async fn execute_http_pipeline_native(state: &Arc<ServerState>, snap:
   if state.has_app_state.load(Ordering::Acquire) {
     req.attach_app_state(Arc::clone(&snap.app_state));
   }
+  #[cfg(feature = "compression")]
+  req.attach_decompression(Arc::clone(&state.request_decompression));
   let req_id_val: Option<ntex::http::header::HeaderValue> = state.request_id_header.as_ref().and_then(|h| {
     if !req.headers().is_empty()
       && let Some(existing) = req.headers().get_ntex_joined(h)
@@ -353,6 +355,8 @@ async fn run_fallbacks(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &
       continue;
     }
     req.set_body_limit(entry.0.options.body_limit.unwrap_or(state.config.body_limit));
+    #[cfg(feature = "compression")]
+    req.set_request_decompression(entry.0.options.request_decompression);
     res.status(404);
     if let Some(data) = with_route_timeout(entry.0.options.timeout_ms, dl, (entry.1)(req.clone(), res.clone(), noop_next())).await? {
       res.apply_data(data);
@@ -379,6 +383,12 @@ async fn invoke_route_entry(state: &Arc<ServerState>, entry: &Arc<RouteEntry>, r
 }
 
 async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &Request, res: &Response, dl: &RequestDeadline) -> Res<Option<HttpResponseData>> {
+  let is_options = req.method().eq_ignore_ascii_case("OPTIONS");
+  if is_options && req.path() == "*" {
+    let allow = snap.routes.server_allow_header();
+    res.finish_empty(200, |h| h.set_str("allow", &allow));
+    return Ok(None);
+  }
   let has_route_check = state.ctx.has_hooks_of::<ServerRouteCheckEvent>();
   let lookup = snap.routes.lookup(req.method(), req.path(), has_route_check);
   let out = match lookup {
@@ -388,13 +398,21 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchS
         Some(p) => req.with_params_arc(Arc::new(p)),
       };
       req.set_body_limit(entry.0.options.body_limit.unwrap_or(state.config.body_limit));
+      #[cfg(feature = "compression")]
+      req.set_request_decompression(entry.0.options.request_decompression);
       if has_route_check && route_bailed(state, req.clone(), &entry.0) { None } else { invoke_route_entry(state, entry, req, res, noop_next(), dl).await? }
     }
     RouteLookup::Matched(matched) => {
       let owned = matched.into_iter().map(|(id, e, p)| (id, Arc::clone(e), p)).collect();
       run_chain(Arc::new((Arc::clone(state), req.clone(), res.clone(), owned, dl.to_pausable())), 0).await?
     }
-    RouteLookup::MethodNotAllowed(allow_hdr) => return Err(HttpError::new(405, Some("Method Not Allowed")).with_header("allow", allow_hdr).into()),
+    RouteLookup::MethodNotAllowed(allow_hdr) => {
+      if is_options {
+        res.finish_empty(200, |h| h.set_str("allow", &allow_hdr));
+        return Ok(None);
+      }
+      return Err(HttpError::new(405, Some("Method Not Allowed")).with_header("allow", allow_hdr).into());
+    }
     RouteLookup::OtherMethods(other_methods) => {
       let mut allowed = BTreeSet::new();
       for (_, entry, params) in other_methods {
@@ -409,7 +427,13 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchS
         allowed.insert(up);
       }
       if !allowed.is_empty() {
-        return Err(HttpError::new(405, Some("Method Not Allowed")).with_header("allow", allowed.into_iter().collect::<Vec<_>>().join(", ")).into());
+        allowed.insert("OPTIONS".to_owned());
+        let allow_hdr = allowed.into_iter().collect::<Vec<_>>().join(", ");
+        if is_options {
+          res.finish_empty(200, |h| h.set_str("allow", &allow_hdr));
+          return Ok(None);
+        }
+        return Err(HttpError::new(405, Some("Method Not Allowed")).with_header("allow", allow_hdr).into());
       }
       None
     }
@@ -482,6 +506,8 @@ fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
     let (state, res, dl) = (&ctx.0, &ctx.2, &ctx.4);
     let req = params.as_ref().map_or_else(|| ctx.1.clone(), |p| ctx.1.with_params_arc(Arc::clone(p)));
     req.set_body_limit(entry.0.options.body_limit.unwrap_or(state.config.body_limit));
+    #[cfg(feature = "compression")]
+    req.set_request_decompression(entry.0.options.request_decompression);
     if state.ctx.has_hooks_of::<ServerRouteCheckEvent>() && route_bailed(state, req.clone(), &entry.0) {
       return run_chain(ctx, idx + 1).await;
     }

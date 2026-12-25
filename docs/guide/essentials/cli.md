@@ -124,5 +124,5 @@ cordis wit export --world wasi-cloud --out ./wit
 - **Integrity ledger export & verification (`--ledger-out`, `sign-ledger`, `verify-ledger`)**: Passing `--ledger-out <path>` on `cordis run` or `cordis dev` atomically persists the unified binary `postcard` integrity ledger on clean shutdown. Sign with `cordis sign-ledger <ledger> --key <sk>` and verify with `cordis verify-ledger <ledger> [--trust-key <path>] [--trust-store <path>] [--sig <path>]`.
 - **Watch & hot reload (`cordis run --watch` vs. `cordis dev`)**:
   - `cordis run --watch` (`-w, --watch`) watches the entry config file (and mode overlays) and confined `.env` files to reconcile declarative configuration and re-settle fibers on edits.
-  - `cordis dev` builds and watches configured plugin sources and runs `WasmHmr` (unless `--no-hmr` is set) to hot-reload `.wasm` artifacts in place with clean Wasmtime `Store` disposal while serving HMR events on `--hmr-port`.
+  - `cordis dev` builds and watches configured plugin sources and runs `WasmHmr` (unless `--no-hmr` is set) to hot-reload `.wasm` artifacts in place with clean Wasmtime `Store` disposal, watch and invalidate configured templates (`TemplateCache`) for template hot reload, and serve HMR events on `--hmr-port`.
 - See also: [Rust Quickstart](../rust-quickstart.md) and [WebAssembly Component Model Plugins](../advanced/rust-wasm-plugins.md).

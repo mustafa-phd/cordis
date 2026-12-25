@@ -8,7 +8,8 @@ pub use mount::MountGuard;
 
 use crate::{
   BoxFuture, ByteStream, CopyOptions, DirEntryStream, EntryType, FileTimes, FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, FsProvider, FsResult, MkdirOptions, OpContext, PathInput,
-  RangeCapability, ReadOptions, ReadResult, ReaddirEntry, RemoveOptions, ResolveAndStatResult, StatOptions, Stats, SupportedOps, WatchOptions, Watcher, WriteOptions, WriteResult, bytes_stream,
+  RangeCapability, ReadOptions, ReadResult, ReaddirEntry, RemoveOptions, ResolveAndOpenResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps, WatchOptions, Watcher, WriteOptions,
+  WriteResult, bytes_stream,
   entry::{clamp_range, match_version, validate_atomic_target, validate_write_opts},
   error::{denied, ensure, fserr, inv_path, not_sup},
   path::{
@@ -252,6 +253,9 @@ impl Fs {
   }
   fn match_mount(&self, url: &Url) -> Option<Mount> {
     read(&self.inner.state).mounts.match_url(url)
+  }
+  pub(super) fn has_submounts(&self, url: &Url) -> bool {
+    read(&self.inner.state).mounts.has_submounts(url)
   }
   fn route(&self, url: &Url) -> FsResult<Mount> {
     self.match_mount(url).ok_or_else(|| fserr(FsErrorCode::NoProvider, url, format!("no provider for {url}")))
@@ -546,6 +550,53 @@ impl Fs {
         out.extend(slice.iter().zip(pre).map(|(u, p)| p.and_then(|()| check(batch.next(), u))));
       } else {
         let mut batch = m.provider.resolve_and_stat_batch(slice, opts, &op_ctx(root)).await.into_iter();
+        out.extend(slice.iter().map(|u| check(batch.next(), u)));
+      }
+    }
+    Ok(out)
+  }
+  pub async fn resolve_and_open_batch(&self, urls: &[Url], opts: StatOptions, inline_limit: usize) -> FsResult<Vec<FsResult<ResolveAndOpenResult>>> {
+    if urls.is_empty() {
+      return Ok(Vec::new());
+    }
+    let mut runs: Vec<(Mount, Option<Arc<Path>>, usize, usize)> = Vec::new();
+    {
+      let st = read(&self.inner.state);
+      for (idx, u) in urls.iter().enumerate() {
+        assert_location(u)?;
+        let root = conf_root(self.policy.as_deref(), u, u, FsPermissionSet::READ, "resolve_and_open_batch")?;
+        let m = st.mounts.match_url_ref(u).ok_or_else(|| fserr(FsErrorCode::NoProvider, u, format!("no provider for {u}")))?;
+        m.require_op(|o| o.stat, "resolve_and_open_batch", u)?;
+        if inline_limit > 0 {
+          m.require_op(|o| o.read, "resolve_and_open_batch", u)?;
+        }
+        if let Some(last) = runs.last_mut()
+          && last.0.id == m.id
+          && last.1 == root
+        {
+          last.3 = idx + 1;
+        } else {
+          runs.push((m.clone(), root, idx, idx + 1));
+        }
+      }
+    }
+    let check = |item: Option<FsResult<ResolveAndOpenResult>>, u: &Url| match item {
+      Some(Ok(r)) => self.check_policy(&r.url, FsPermissionSet::READ, "resolve_and_open_batch").map(|()| r),
+      Some(Err(e)) => Err(self.redact_err(e, u, FsPermissionSet::READ, "resolve_and_open_batch")),
+      None => Err(fserr(FsErrorCode::Unknown, u, "provider returned short batch")),
+    };
+    let mut out = Vec::with_capacity(urls.len());
+    for (m, root, start, end) in runs {
+      let slice = &urls[start..end];
+      if self.policy.is_some() && m.provider.supported_ops().realpath && (root.is_none() || !m.provider.capabilities().local_confinement) {
+        let (mut pre, mut dispatch) = (Vec::with_capacity(slice.len()), Vec::with_capacity(slice.len()));
+        for u in slice {
+          pre.push(resolve_policy_url_with(self.policy.as_deref(), &m, u, FsPermissionSet::READ, "resolve_and_open_batch", opts.follow || is_trailing_dir(u)).await.map(|c| dispatch.push(c)));
+        }
+        let mut batch = if dispatch.is_empty() { Vec::new() } else { m.provider.resolve_and_open_batch(&dispatch, opts, inline_limit, &op_ctx(root)).await }.into_iter();
+        out.extend(slice.iter().zip(pre).map(|(u, p)| p.and_then(|()| check(batch.next(), u))));
+      } else {
+        let mut batch = m.provider.resolve_and_open_batch(slice, opts, inline_limit, &op_ctx(root)).await.into_iter();
         out.extend(slice.iter().map(|u| check(batch.next(), u)));
       }
     }

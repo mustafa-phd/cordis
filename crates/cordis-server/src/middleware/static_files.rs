@@ -486,12 +486,12 @@ mod native {
       let mut results = fs.resolve_and_stat_batch(&batch, StatOptions::default()).await?;
       let direct_res = if results.len() >= cands.len() { results.swap_remove(cands.len() - 1) } else { Err(FsError::new(FsErrorCode::NotFound, None, "not found")) };
       cands.pop();
-      if let Some(found) = self.eval_candidates(cands, results).await? {
-        return Ok(found);
-      }
       match direct_res {
         Ok(r) if r.stats.entry_type == EntryType::File => {
           self.check_url_access(&t, &r.url)?;
+          if let Some(found) = self.eval_candidates(cands, results).await? {
+            return Ok(found);
+          }
           Ok(ResolveOutcome::File(Box::new(ResolvedFile { logical: t, canonical: r.url, stats: r.stats, precompressed: None })))
         }
         Ok(r) if r.stats.entry_type == EntryType::Directory => {
@@ -504,9 +504,12 @@ mod native {
           }
           Err(FsError::new(FsErrorCode::NotFound, None, "index not found"))
         }
-        Err(e) => {
-          if e.code == FsErrorCode::NotFound
-            && probe_extensions
+        Err(e) if matches!(e.code, FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported) => Err(e),
+        Err(e) if e.code == FsErrorCode::NotFound => {
+          if let Some(found) = self.eval_candidates(cands, results).await? {
+            return Ok(found);
+          }
+          if probe_extensions
             && let Some((last, init)) = segs.split_last()
             && let Some(found) = self
               .probe_urls(cfg.extensions.iter().filter_map(|x| {
@@ -521,6 +524,7 @@ mod native {
           }
           Err(e)
         }
+        Err(e) => Err(e),
         Ok(_) => Err(FsError::new(FsErrorCode::NotFound, None, "not a file")),
       }
     }

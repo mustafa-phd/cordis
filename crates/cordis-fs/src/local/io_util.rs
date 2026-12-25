@@ -230,6 +230,29 @@ fn system_time_to_ms(t: SystemTime) -> i64 {
     Err(e) => i64::try_from(e.duration().as_millis()).map_or(i64::MIN, |v| -v),
   }
 }
+pub(super) fn std_to_stats(m: &Metadata) -> Stats {
+  let ft = m.file_type();
+  #[cfg(unix)]
+  let (mode, di) = (m.mode() & 0o7777, Some((m.dev(), m.ino())));
+  #[cfg(not(unix))]
+  let (mode, di) = (if m.permissions().readonly() { 0o444 } else { 0o666 }, None);
+  let modified = m.modified().ok();
+  let atime_ms = m.accessed().ok().map(system_time_to_ms);
+  let birthtime_ms = m.created().ok().map(system_time_to_ms);
+  let et = entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink());
+  let mtime_ms = modified.map_or(0, system_time_to_ms);
+  Stats {
+    entry_type: et,
+    size: if et == EntryType::File { m.len() } else { 0 },
+    mtime_ms,
+    atime_ms,
+    birthtime_ms,
+    mode: Some(mode),
+    version: (et == EntryType::File).then(|| version_str(m.len(), modified, di)),
+    dev: di.map(|(d, _)| d),
+    ino: di.map(|(_, i)| i),
+  }
+}
 pub(super) fn cap_to_stats(m: &CapMetadata) -> Stats {
   let ft = m.file_type();
   #[cfg(unix)]

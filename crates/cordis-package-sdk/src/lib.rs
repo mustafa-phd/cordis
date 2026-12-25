@@ -28,7 +28,7 @@ pub mod wit {
 #[cfg(feature = "runtime")]
 #[inline]
 pub(crate) fn decode_str<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
-  decode(bytes).map_err(|e| e.to_string())
+  runtime::decode_fast(bytes).map_err(|e| e.to_string())
 }
 
 #[cfg(feature = "runtime")]
