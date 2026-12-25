@@ -1,7 +1,10 @@
 pub use crate::eval::SchemaError;
-use crate::value::{ConfigObject, ConfigValue, de_guarded, de_guarded_seq, ser_guarded};
+use crate::value::{ConfigObject, ConfigValue, I64_MIN_F64, de_guarded, de_guarded_seq, ser_guarded};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::{
+  collections::{BTreeMap, HashSet},
+  fmt::Write as _,
+};
 
 #[doc(hidden)]
 pub const MAX_SCHEMA_DEPTH: usize = 128;
@@ -311,4 +314,378 @@ impl SchemaType {
       Self::Map { values } => out.push(("additionalProperties".into(), node(values))),
     }
   }
+  pub fn from_json_schema(value: &ConfigValue) -> Result<Self, SchemaError> {
+    let Some(root) = value.as_object_ref() else {
+      return Err(SchemaError { path: "$".into(), message: format!("expected schema object, got {}", value.kind()) });
+    };
+    let mut ctx = ImportCtx { root, active_refs: HashSet::from(["#"]), segs: Vec::new() };
+    ctx.parse_object_node(root, 0)
+  }
+}
+
+#[derive(Clone, Copy)]
+enum ImportSeg<'a> {
+  Field(&'a str),
+  Index(usize),
+}
+struct ImportCtx<'a> {
+  root: &'a ConfigObject,
+  active_refs: HashSet<&'a str>,
+  segs: Vec<ImportSeg<'a>>,
+}
+impl<'a> ImportCtx<'a> {
+  fn path(&self) -> String {
+    let mut out = String::from("$");
+    for s in &self.segs {
+      let _ = match s {
+        ImportSeg::Field(k) => write!(out, ".{k}"),
+        ImportSeg::Index(i) => write!(out, "[{i}]"),
+      };
+    }
+    out
+  }
+  fn err(&self, message: impl Into<String>) -> SchemaError {
+    SchemaError { path: self.path(), message: message.into() }
+  }
+  fn err_at(&mut self, seg: ImportSeg<'a>, message: impl Into<String>) -> SchemaError {
+    self.segs.push(seg);
+    let e = self.err(message);
+    self.segs.pop();
+    e
+  }
+  fn err_at2(&mut self, a: ImportSeg<'a>, b: ImportSeg<'a>, message: impl Into<String>) -> SchemaError {
+    self.segs.push(a);
+    self.segs.push(b);
+    let e = self.err(message);
+    self.segs.pop();
+    self.segs.pop();
+    e
+  }
+  fn with_seg<T>(&mut self, seg: ImportSeg<'a>, f: impl FnOnce(&mut Self) -> Result<T, SchemaError>) -> Result<T, SchemaError> {
+    self.segs.push(seg);
+    let res = f(self);
+    self.segs.pop();
+    res
+  }
+  fn parse_value(&mut self, value: &'a ConfigValue, depth: usize) -> Result<SchemaType, SchemaError> {
+    let Some(obj) = value.as_object_ref() else {
+      return Err(self.err(format!("expected schema object, got {}", value.kind())));
+    };
+    self.parse_object_node(obj, depth)
+  }
+  fn parse_object_node(&mut self, obj: &'a ConfigObject, depth: usize) -> Result<SchemaType, SchemaError> {
+    if depth >= MAX_SCHEMA_DEPTH {
+      return Err(self.err(format!("schema nesting depth exceeded (limit: {MAX_SCHEMA_DEPTH})")));
+    }
+    if let Some(ref_val) = obj.get("$ref") {
+      return self.resolve_ref(ref_val, depth);
+    }
+    if let Some(any_of) = obj.get("anyOf") {
+      return self.with_seg(ImportSeg::Field("anyOf"), |c| c.parse_union_keyword(any_of, depth));
+    }
+    if let Some(one_of) = obj.get("oneOf") {
+      return self.with_seg(ImportSeg::Field("oneOf"), |c| c.parse_union_keyword(one_of, depth));
+    }
+    if let Some(type_val) = obj.get("type") {
+      return self.parse_typed(obj, type_val, depth);
+    }
+    if let Some(const_val) = obj.get("const") {
+      return self.parse_const_string(const_val);
+    }
+    if obj.contains_key("enum") {
+      return self.parse_string(obj);
+    }
+    if obj.contains_key("properties") || obj.contains_key("additionalProperties") {
+      return self.parse_object(obj, depth);
+    }
+    if obj.contains_key("items") {
+      return self.parse_array(obj, depth);
+    }
+    Err(self.err("schema object must specify \"type\", \"$ref\", \"anyOf\", \"oneOf\", \"const\", or \"enum\""))
+  }
+  fn resolve_ref(&mut self, ref_val: &'a ConfigValue, depth: usize) -> Result<SchemaType, SchemaError> {
+    let Some(ptr) = ref_val.as_str() else {
+      return Err(self.err_at(ImportSeg::Field("$ref"), format!("$ref must be a string, got {}", ref_val.kind())));
+    };
+    if ptr == "#" {
+      return Err(self.err_at(ImportSeg::Field("$ref"), "circular $ref \"#\""));
+    }
+    if !ptr.starts_with("#/") {
+      let msg = if ptr.starts_with('#') { format!("unsupported local $ref \"{ptr}\": expected JSON Pointer starting with \"#/\"") } else { format!("remote $ref URI \"{ptr}\" is not supported") };
+      return Err(self.err_at(ImportSeg::Field("$ref"), msg));
+    }
+    let mut parts = ptr[2..].split('/');
+    let first = parts.next().unwrap_or("");
+    if first != "$defs" && first != "definitions" {
+      return Err(self.err_at(ImportSeg::Field("$ref"), format!("unsupported local $ref \"{ptr}\": pointer must target #/$defs/... or #/definitions/...")));
+    }
+    let Some(mut cur) = self.root.get(first) else {
+      return Err(self.err_at(ImportSeg::Field("$ref"), format!("unresolvable $ref \"{ptr}\": root has no \"{first}\"")));
+    };
+    let mut saw_segment = false;
+    for raw in parts {
+      saw_segment = true;
+      let key = unescape_pointer_segment(raw).map_err(|m| self.err_at(ImportSeg::Field("$ref"), format!("invalid JSON Pointer \"{ptr}\": {m}")))?;
+      cur = match cur {
+        ConfigValue::Object(o) => o.get(&key),
+        ConfigValue::Array(a) => key.parse::<usize>().ok().and_then(|i| a.get(i)),
+        _ => None,
+      }
+      .ok_or_else(|| self.err_at(ImportSeg::Field("$ref"), format!("unresolvable $ref \"{ptr}\"")))?;
+    }
+    if !saw_segment {
+      return Err(self.err_at(ImportSeg::Field("$ref"), format!("unresolvable $ref \"{ptr}\": missing definition name")));
+    }
+    if !self.active_refs.insert(ptr) {
+      return Err(self.err_at(ImportSeg::Field("$ref"), format!("circular $ref \"{ptr}\"")));
+    }
+    let res = self.parse_value(cur, depth + 1);
+    self.active_refs.remove(ptr);
+    res
+  }
+  fn parse_union_keyword(&mut self, val: &'a ConfigValue, depth: usize) -> Result<SchemaType, SchemaError> {
+    let Some(branches) = val.as_array() else {
+      return Err(self.err(format!("expected array of schemas, got {}", val.kind())));
+    };
+    if branches.is_empty() {
+      return Err(self.err("union schema array must not be empty"));
+    }
+    let mut has_null = false;
+    let mut non_null = Vec::with_capacity(branches.len());
+    for (i, branch) in branches.iter().enumerate() {
+      if is_null_schema(branch) {
+        has_null = true;
+      } else {
+        non_null.push(self.with_seg(ImportSeg::Index(i), |c| c.parse_value(branch, depth + 1))?);
+      }
+    }
+    if non_null.is_empty() {
+      return Err(self.err("standalone \"null\" type is not supported"));
+    }
+    if has_null && non_null.len() == 1 {
+      return Ok(SchemaType::Optional { inner: Box::new(non_null.pop().unwrap()) });
+    }
+    let union = SchemaType::Union { variants: non_null };
+    Ok(if has_null { SchemaType::Optional { inner: Box::new(union) } } else { union })
+  }
+  fn parse_typed(&mut self, obj: &'a ConfigObject, type_val: &'a ConfigValue, depth: usize) -> Result<SchemaType, SchemaError> {
+    match type_val {
+      ConfigValue::String(t) => self.parse_single_type(obj, t, depth),
+      ConfigValue::Array(arr) => {
+        if arr.is_empty() {
+          return Err(self.err_at(ImportSeg::Field("type"), "\"type\" array must not be empty"));
+        }
+        let mut has_null = false;
+        let mut non_null = Vec::with_capacity(arr.len());
+        for (i, item) in arr.iter().enumerate() {
+          let Some(s) = item.as_str() else {
+            return Err(self.err_at2(ImportSeg::Field("type"), ImportSeg::Index(i), format!("expected type name string, got {}", item.kind())));
+          };
+          if s == "null" {
+            has_null = true;
+          } else if !non_null.contains(&s) {
+            non_null.push(s);
+          }
+        }
+        if non_null.is_empty() {
+          return Err(self.err_at(ImportSeg::Field("type"), "standalone \"null\" type is not supported"));
+        }
+        let inner = if non_null.len() == 1 {
+          self.parse_single_type(obj, non_null[0], depth)?
+        } else {
+          let mut variants = Vec::with_capacity(non_null.len());
+          for t in non_null {
+            variants.push(self.parse_single_type(obj, t, depth)?);
+          }
+          SchemaType::Union { variants }
+        };
+        Ok(if has_null { SchemaType::Optional { inner: Box::new(inner) } } else { inner })
+      }
+      _ => Err(self.err_at(ImportSeg::Field("type"), format!("\"type\" must be a string or array of strings, got {}", type_val.kind()))),
+    }
+  }
+  fn parse_single_type(&mut self, obj: &'a ConfigObject, ty: &str, depth: usize) -> Result<SchemaType, SchemaError> {
+    if ty != "string" && obj.contains_key("const") {
+      return Err(self.err_at(ImportSeg::Field("const"), format!("unsupported \"const\" on \"{ty}\" schema")));
+    }
+    match ty {
+      "boolean" => Ok(SchemaType::Boolean),
+      "number" => self.parse_number(obj),
+      "integer" => self.parse_integer(obj),
+      "string" => self.parse_string(obj),
+      "array" => self.parse_array(obj, depth),
+      "object" => self.parse_object(obj, depth),
+      "null" => Err(self.err_at(ImportSeg::Field("type"), "standalone \"null\" type is not supported")),
+      other => Err(self.err_at(ImportSeg::Field("type"), format!("unsupported schema type \"{other}\""))),
+    }
+  }
+  fn parse_number(&mut self, obj: &'a ConfigObject) -> Result<SchemaType, SchemaError> {
+    let min = obj.get("minimum").map(|v| self.parse_f64_bound("minimum", v)).transpose()?;
+    let max = obj.get("maximum").map(|v| self.parse_f64_bound("maximum", v)).transpose()?;
+    if let (Some(lo), Some(hi)) = (min, max)
+      && lo > hi
+    {
+      return Err(self.err(format!("minimum {lo} exceeds maximum {hi}")));
+    }
+    Ok(SchemaType::Number { min, max, integer: false })
+  }
+  fn parse_integer(&mut self, obj: &'a ConfigObject) -> Result<SchemaType, SchemaError> {
+    let min = obj.get("minimum").map(|v| self.parse_i64_bound("minimum", v)).transpose()?;
+    let max = obj.get("maximum").map(|v| self.parse_i64_bound("maximum", v)).transpose()?;
+    if let (Some(lo), Some(hi)) = (min, max)
+      && lo > hi
+    {
+      return Err(self.err(format!("minimum {lo} exceeds maximum {hi}")));
+    }
+    Ok(SchemaType::Integer { min, max })
+  }
+  fn parse_string(&mut self, obj: &'a ConfigObject) -> Result<SchemaType, SchemaError> {
+    let min_len = obj.get("minLength").map(|v| self.parse_usize_bound("minLength", v)).transpose()?;
+    let max_len = obj.get("maxLength").map(|v| self.parse_usize_bound("maxLength", v)).transpose()?;
+    if let (Some(lo), Some(hi)) = (min_len, max_len)
+      && lo > hi
+    {
+      return Err(self.err(format!("minLength {lo} exceeds maxLength {hi}")));
+    }
+    let one_of = if let Some(cv) = obj.get("const") {
+      let Some(s) = cv.as_str() else {
+        return Err(self.err_at(ImportSeg::Field("const"), format!("unsupported non-string \"const\" value of type {}", cv.kind())));
+      };
+      Some(vec![s.to_owned()])
+    } else if let Some(ev) = obj.get("enum") {
+      let Some(arr) = ev.as_array() else {
+        return Err(self.err_at(ImportSeg::Field("enum"), format!("\"enum\" must be an array, got {}", ev.kind())));
+      };
+      let mut vals = Vec::with_capacity(arr.len());
+      for (i, item) in arr.iter().enumerate() {
+        let Some(s) = item.as_str() else {
+          return Err(self.err_at2(ImportSeg::Field("enum"), ImportSeg::Index(i), format!("non-string \"enum\" entry of type {}", item.kind())));
+        };
+        vals.push(s.to_owned());
+      }
+      Some(vals)
+    } else {
+      None
+    };
+    Ok(SchemaType::String { min_len, max_len, one_of })
+  }
+  fn parse_const_string(&mut self, val: &'a ConfigValue) -> Result<SchemaType, SchemaError> {
+    let Some(s) = val.as_str() else {
+      return Err(self.err_at(ImportSeg::Field("const"), format!("unsupported non-string \"const\" value of type {}", val.kind())));
+    };
+    Ok(SchemaType::String { min_len: None, max_len: None, one_of: Some(vec![s.to_owned()]) })
+  }
+  fn parse_array(&mut self, obj: &'a ConfigObject, depth: usize) -> Result<SchemaType, SchemaError> {
+    let Some(items_val) = obj.get("items") else {
+      return Err(self.err("array schema requires \"items\""));
+    };
+    let items = self.with_seg(ImportSeg::Field("items"), |c| c.parse_value(items_val, depth + 1))?;
+    let max_items = obj.get("maxItems").map(|v| self.parse_usize_bound("maxItems", v)).transpose()?;
+    Ok(SchemaType::Array { items: Box::new(items), max_items })
+  }
+  fn parse_object(&mut self, obj: &'a ConfigObject, depth: usize) -> Result<SchemaType, SchemaError> {
+    let props_opt = obj.get("properties");
+    let ap_opt = obj.get("additionalProperties");
+    if props_opt.is_none()
+      && let Some(ap_val @ ConfigValue::Object(_)) = ap_opt
+    {
+      let values = self.with_seg(ImportSeg::Field("additionalProperties"), |c| c.parse_value(ap_val, depth + 1))?;
+      return Ok(SchemaType::Map { values: Box::new(values) });
+    }
+    let strict = match ap_opt {
+      None | Some(ConfigValue::Bool(true)) => false,
+      Some(ConfigValue::Bool(false)) => true,
+      Some(ConfigValue::Object(_)) => return Err(self.err_at(ImportSeg::Field("additionalProperties"), "cannot combine \"properties\" with schema-valued \"additionalProperties\"")),
+      Some(other) => return Err(self.err_at(ImportSeg::Field("additionalProperties"), format!("\"additionalProperties\" must be a boolean or schema object, got {}", other.kind()))),
+    };
+    let mut req_keys: Vec<(&'a str, usize)> = Vec::new();
+    let mut req_set: HashSet<&'a str> = HashSet::new();
+    if let Some(req_val) = obj.get("required") {
+      let Some(arr) = req_val.as_array() else {
+        return Err(self.err_at(ImportSeg::Field("required"), format!("\"required\" must be an array, got {}", req_val.kind())));
+      };
+      for (i, item) in arr.iter().enumerate() {
+        let Some(k) = item.as_str() else {
+          return Err(self.err_at2(ImportSeg::Field("required"), ImportSeg::Index(i), format!("expected string in \"required\", got {}", item.kind())));
+        };
+        req_keys.push((k, i));
+        req_set.insert(k);
+      }
+    }
+    let mut fields = BTreeMap::new();
+    if let Some(props_val) = props_opt {
+      let Some(props_obj) = props_val.as_object_ref() else {
+        return Err(self.err_at(ImportSeg::Field("properties"), format!("\"properties\" must be an object, got {}", props_val.kind())));
+      };
+      self.with_seg(ImportSeg::Field("properties"), |c| {
+        for (name, prop_val) in props_obj {
+          let field = c.with_seg(ImportSeg::Field(name), |c| {
+            let Some(prop_obj) = prop_val.as_object_ref() else {
+              return Err(c.err(format!("expected schema object, got {}", prop_val.kind())));
+            };
+            let schema = c.parse_object_node(prop_obj, depth + 1)?;
+            let description = match prop_obj.get("description") {
+              None => None,
+              Some(ConfigValue::String(s)) => Some(s.clone()),
+              Some(other) => return Err(c.err_at(ImportSeg::Field("description"), format!("\"description\" must be a string, got {}", other.kind()))),
+            };
+            let default = prop_obj.get("default").cloned();
+            Ok(Field { schema, required: req_set.contains(name.as_str()), default, description })
+          })?;
+          fields.insert(name.clone(), field);
+        }
+        Ok(())
+      })?;
+    }
+    for (k, i) in req_keys {
+      if !fields.contains_key(k) {
+        return Err(self.err_at2(ImportSeg::Field("required"), ImportSeg::Index(i), format!("required field \"{k}\" is not defined in \"properties\"")));
+      }
+    }
+    Ok(SchemaType::Object { fields, strict })
+  }
+  fn parse_f64_bound(&mut self, key: &'static str, val: &ConfigValue) -> Result<f64, SchemaError> {
+    match *val {
+      ConfigValue::Int(i) => Ok(i as f64),
+      ConfigValue::Float(f) if f.is_finite() => Ok(f),
+      ConfigValue::Float(f) => Err(self.err_at(ImportSeg::Field(key), format!("invalid numeric bound {f}: expected finite number"))),
+      _ => Err(self.err_at(ImportSeg::Field(key), format!("invalid numeric bound: expected number, got {}", val.kind()))),
+    }
+  }
+  fn parse_i64_bound(&mut self, key: &'static str, val: &ConfigValue) -> Result<i64, SchemaError> {
+    match *val {
+      ConfigValue::Int(i) => Ok(i),
+      ConfigValue::Float(f) if f.is_finite() && (I64_MIN_F64..-I64_MIN_F64).contains(&f) && (f as i64) as f64 == f => Ok(f as i64),
+      ConfigValue::Float(f) => Err(self.err_at(ImportSeg::Field(key), format!("invalid integer bound {f}"))),
+      _ => Err(self.err_at(ImportSeg::Field(key), format!("invalid integer bound: expected integer, got {}", val.kind()))),
+    }
+  }
+  fn parse_usize_bound(&mut self, key: &'static str, val: &ConfigValue) -> Result<usize, SchemaError> {
+    let i = self.parse_i64_bound(key, val)?;
+    usize::try_from(i).map_err(|_| self.err_at(ImportSeg::Field(key), format!("invalid non-negative bound {i}")))
+  }
+}
+
+fn is_null_schema(val: &ConfigValue) -> bool {
+  let Some(obj) = val.as_object_ref() else { return false };
+  obj.get("type").and_then(ConfigValue::as_str) == Some("null") || obj.get("const").is_some_and(ConfigValue::is_null)
+}
+fn unescape_pointer_segment(seg: &str) -> Result<String, &'static str> {
+  if !seg.contains('~') {
+    return Ok(seg.to_owned());
+  }
+  let mut out = String::with_capacity(seg.len());
+  let mut chars = seg.chars();
+  while let Some(ch) = chars.next() {
+    if ch == '~' {
+      match chars.next() {
+        Some('0') => out.push('~'),
+        Some('1') => out.push('/'),
+        _ => return Err("invalid '~' escape sequence (expected ~0 or ~1)"),
+      }
+    } else {
+      out.push(ch);
+    }
+  }
+  Ok(out)
 }
