@@ -52,7 +52,7 @@ use cordis_ssr::{
 };
 #[cfg(feature = "compression")]
 use futures_util::Stream;
-#[cfg(any(feature = "compression", feature = "ssr", feature = "static-files", feature = "tls"))]
+#[cfg(any(feature = "compression", feature = "static-files", feature = "tls"))]
 use futures_util::StreamExt;
 #[cfg(any(feature = "tls", all(unix, feature = "static-files")))]
 use futures_util::future::join_all;

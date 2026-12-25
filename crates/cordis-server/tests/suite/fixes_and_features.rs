@@ -1,6 +1,8 @@
 use crate::common::*;
 #[cfg(feature = "compression")]
 use bytes::Bytes;
+#[cfg(all(feature = "compression", feature = "json"))]
+use cordis_server::Json;
 #[cfg(feature = "acl")]
 use cordis_server::acl::{self, AclConfig, AllowedHosts};
 #[cfg(feature = "cors")]
@@ -8,7 +10,7 @@ use cordis_server::cors::{self, CorsConfig, OriginPolicy};
 #[cfg(any(feature = "compression", feature = "json"))]
 use cordis_server::{BodyLimit, CompressionEncoding, RequestDecompressionConfig};
 #[cfg(feature = "json")]
-use cordis_server::{ErrorFormat, ForceCloseConnections, Json};
+use cordis_server::{ErrorFormat, ForceCloseConnections};
 #[cfg(feature = "compression")]
 use cordis_server::{Form, Postcard, RouteOptions};
 use cordis_server::{Path, Request, ServerConfig, config_schema};
