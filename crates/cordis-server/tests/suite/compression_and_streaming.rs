@@ -464,7 +464,7 @@ async fn streaming_compression_roundtrip_parity_errors_drop_and_sync_fallback() 
     for (chunks, expected) in [(chunks_4k.clone(), expected_4k.as_slice()), (small_with_empty, small_512_exp.as_slice()), (large_mixed.clone(), large_mixed_exp.as_slice())] {
       let (input, prod) = yielding_stream(chunks, 1);
       assert_stream_roundtrip(enc, input, expected).await;
-      prod.await.unwrap();
+      timed(prod, "yielding stream producer did not finish").await.unwrap();
     }
 
     let resp = assert_compressed_get(&server, "/stream-large", enc, &expected_32).await;
@@ -481,7 +481,7 @@ async fn streaming_compression_roundtrip_parity_errors_drop_and_sync_fallback() 
         let _ = tx.send(Err(ServerError::internal(err_msg))).await;
       });
       assert_stream_err(inject_compressed_stream(enc, Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx)))).await, &msg).await;
-      prod.await.unwrap();
+      timed(prod, "error stream producer did not finish").await.unwrap();
     }
   }
 
@@ -546,10 +546,16 @@ fn single_thread_reactor_offloads_4kib_batches_and_32kib_eof_flush() {
     let done_coop = Arc::clone(&done);
     let coop_task = tokio::spawn(async move {
       let mut ticks = 0usize;
-      while !done_coop.load(Ordering::Relaxed) {
-        ticks += 1;
-        tokio::task::yield_now().await;
-      }
+      timed(
+        async {
+          while !done_coop.load(Ordering::Relaxed) {
+            ticks += 1;
+            tokio::task::yield_now().await;
+          }
+        },
+        "cooperative yield loop timed out waiting for stream tasks",
+      )
+      .await;
       ticks
     });
 
@@ -576,16 +582,16 @@ fn single_thread_reactor_offloads_4kib_batches_and_32kib_eof_flush() {
       .collect();
     let mut total_pending = 0usize;
     for t in stream_tasks {
-      total_pending += t.await.unwrap();
+      total_pending += timed(t, "compressed stream task did not finish").await.unwrap();
     }
     done.store(true, Ordering::Relaxed);
-    assert!(total_pending > 0 && coop_task.await.unwrap() >= 1);
+    assert!(total_pending > 0 && timed(coop_task, "cooperative task did not finish").await.unwrap() >= 1);
 
     // 2. Async 4 KiB chunks yielded across Poll::Pending boundaries roundtrip cleanly.
     for enc in ALL_ENCS {
       let (input, prod) = yielding_stream(chunk_data.clone(), 1);
       assert_stream_roundtrip(enc, input, &expected).await;
-      prod.await.unwrap();
+      timed(prod, "yielding stream producer did not finish").await.unwrap();
     }
 
     // 3. 32 KiB chunk followed by delayed EOF must offload Enc::finish() on EOF.
@@ -629,7 +635,7 @@ fn single_thread_reactor_offloads_4kib_batches_and_32kib_eof_flush() {
       let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
       let blocker = tokio::task::spawn_blocking(move || {
         let _ = entered_tx.send(());
-        let _ = release_rx.recv();
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
       });
       timed(entered_rx, "blocking pool occupier did not start").await.unwrap();
 
@@ -638,7 +644,7 @@ fn single_thread_reactor_offloads_4kib_batches_and_32kib_eof_flush() {
       assert!(eof_poll.is_pending(), "EOF flush for 32 KiB {enc:?} must yield Poll::Pending while blocking pool is occupied");
 
       release_tx.send(()).unwrap();
-      blocker.await.unwrap();
+      timed(blocker, "blocking pool occupier did not finish").await.unwrap();
       out.extend_from_slice(&collect_stream(s).await);
       assert_eq!(decompress_all(enc, &out), block_32k.as_ref());
     }
@@ -824,7 +830,7 @@ async fn h2_streaming_body_limit_sse_and_rst_stream_cancellation() {
     .get_async(&ctx, "/events", move |_, res| {
       let rx = sse_slot.lock().unwrap().take().expect("SSE route called once");
       async move {
-        res.sse(stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|ev| (ev, rx)) }));
+        res.sse(stream::unfold(rx, |mut rx| async move { timed(rx.recv(), "SSE event channel timed out").await.map(|ev| (ev, rx)) }));
         Ok(())
       }
     })
@@ -913,7 +919,7 @@ async fn h2_streaming_body_limit_sse_and_rst_stream_cancellation() {
   })
   .await;
 
-  sse_producer.await.unwrap();
+  timed(sse_producer, "SSE producer did not finish").await.unwrap();
   assert_eq!((post.0, post.1, post.2.as_str(), post.3.as_slice()), (Version::HTTP_2, 200, "0", b"chunk-one-chunk-two-chunk-three".as_slice()));
   assert_eq!((put.0, put.1, put.2.as_str(), put.3.as_slice()), (Version::HTTP_2, 200, "0", b"alpha:beta:gamma".as_slice()));
   assert_eq!(limited, (Version::HTTP_2, 413));
