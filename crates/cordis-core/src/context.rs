@@ -4,7 +4,7 @@ use crate::{
   fiber::{Disposable, EffectOutput, Fiber, FiberInner, RuntimeTracker},
   reflect::{InterceptLink, IsolateMap, NEXT_ISOLATE_VER, RealmId},
   service::{Service, ServiceRegistryInner},
-  utils::{AnyArc, CoreError, FastMap, fast_hash},
+  utils::{AnyArc, CachePadded, CoreError, FastMap, hash_str_const},
 };
 use futures_util::future::BoxFuture;
 use std::{
@@ -25,8 +25,8 @@ pub(super) struct RootState {
   pub(super) services: Arc<ServiceRegistryInner>,
   pub(super) components: Arc<ComponentRegistryInner>,
   pub(super) events: Arc<EventBus>,
-  adm_stripes: [AtomicU64; ADM_EPOCH_STRIPES],
-  adm_struct_epoch: AtomicU64,
+  adm_stripes: [CachePadded<AtomicU64>; ADM_EPOCH_STRIPES],
+  adm_struct_epoch: CachePadded<AtomicU64>,
   root_fiber: OnceLock<Weak<FiberInner>>,
 }
 impl Default for RootState {
@@ -36,25 +36,24 @@ impl Default for RootState {
       services: Arc::default(),
       components: Arc::default(),
       events: Arc::default(),
-      adm_stripes: std::array::from_fn(|_| AtomicU64::new(0)),
-      adm_struct_epoch: AtomicU64::new(0),
+      adm_stripes: std::array::from_fn(|_| CachePadded(AtomicU64::new(0))),
+      adm_struct_epoch: CachePadded(AtomicU64::new(0)),
       root_fiber: OnceLock::new(),
     }
   }
 }
 impl RootState {
   #[inline]
-  fn adm_stripe_idx(name: &str) -> usize {
-    let h = fast_hash(name);
-    ((h ^ (h >> 32)) as usize) & (ADM_EPOCH_STRIPES - 1)
+  const fn adm_stripe_idx_hashed(name_hash: u64) -> usize {
+    ((name_hash ^ (name_hash >> 32)) as usize) & (ADM_EPOCH_STRIPES - 1)
   }
   #[inline]
-  pub(super) fn adm_epoch(&self, name: &str) -> (u64, u64) {
-    (self.adm_struct_epoch.load(Ordering::Acquire), self.adm_stripes[Self::adm_stripe_idx(name)].load(Ordering::Acquire))
+  pub(super) fn adm_epoch_hashed(&self, name_hash: u64) -> (u64, u64) {
+    (self.adm_struct_epoch.load(Ordering::Acquire), self.adm_stripes[Self::adm_stripe_idx_hashed(name_hash)].load(Ordering::Acquire))
   }
   #[inline]
   pub(super) fn bump_adm_service(&self, name: &str) {
-    self.adm_stripes[Self::adm_stripe_idx(name)].fetch_add(1, Ordering::Release);
+    self.adm_stripes[Self::adm_stripe_idx_hashed(hash_str_const(name))].fetch_add(1, Ordering::Release);
   }
   #[inline]
   pub(super) fn bump_adm_structural(&self) {
@@ -67,6 +66,7 @@ pub(super) struct ContextInner {
   pub(super) root: Arc<RootState>,
   root_fiber: Fiber,
   pub(super) fiber: Fiber,
+  pub(super) is_root: bool,
   pub(super) generation: u64,
   pub(super) scope: Scope,
   isolate_named: Option<Arc<IsolateMap>>,
@@ -89,7 +89,8 @@ impl Context {
     Self::root_with_fiber(root, rf)
   }
   pub(super) fn root_with_fiber(root: Arc<RootState>, fiber: Fiber) -> Self {
-    Self { inner: Arc::new(ContextInner { root, root_fiber: fiber.clone(), fiber, generation: 1, scope: Scope::root(), isolate_named: None, intercept: None, meta: None }) }
+    let is_root = fiber.is_root();
+    Self { inner: Arc::new(ContextInner { root, root_fiber: fiber.clone(), fiber, is_root, generation: 1, scope: Scope::root(), isolate_named: None, intercept: None, meta: None }) }
   }
   pub(super) fn map_inner(&self, f: impl FnOnce(&mut ContextInner)) -> Self {
     let mut i = (*self.inner).clone();
@@ -101,6 +102,7 @@ impl Context {
       .map_inner(|i| _ = Arc::make_mut(i.isolate_named.get_or_insert_with(|| Arc::new(FastMap::default()))).insert(name, (realm.unwrap_or_default(), NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed))))
   }
   getters! { |s|
+    pub(super) fn is_root(&self) -> bool => s.inner.is_root;
     pub(super) fn realm_and_version(&self, name: &str) -> (RealmId, u64) => s.inner.isolate_named.as_ref().and_then(|m| m.get(name).copied()).unwrap_or((RealmId::SHARED, 0));
     pub fn realm_id(&self, name: &str) -> RealmId => s.realm_and_version(name).0;
     pub fn root(&self) -> Context => Self::root_with_fiber(Arc::clone(&s.inner.root), s.inner.root.root_fiber.get().and_then(Weak::upgrade).map_or_else(|| s.inner.root_fiber.clone(), |inner| Fiber { inner }));

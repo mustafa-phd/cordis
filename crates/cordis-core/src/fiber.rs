@@ -2,7 +2,7 @@ use crate::{
   component::ComponentRuntime,
   context::{Context, RootState},
   events::{AsyncNext, build_cascade},
-  reflect::{FiberAdmCache, Inject, RealmId},
+  reflect::{FastAdmSlot, FiberAdmCache, Inject, RealmId},
   service::{ServiceBinding, ServiceRegistryInner},
   utils::{
     AbortInner, AbortSignal, AnyArc, CoreError, Deadline, DropGuard, RealmMap, append_u64, catch_async_call, catch_async_res, catch_sync,
@@ -15,6 +15,7 @@ use arc_swap::ArcSwapOption;
 use futures_util::future::{BoxFuture, ready};
 use serde::{Deserialize, Serialize};
 use std::{
+  borrow::Cow,
   collections::HashSet,
   fmt,
   future::Future,
@@ -94,7 +95,7 @@ struct EffectState {
 }
 pub(super) struct EffectEntry {
   id: u64,
-  label: Option<String>,
+  label: Option<Cow<'static, str>>,
   has_async_subtree: bool,
   disposed: AtomicBool,
   state: Mutex<EffectState>,
@@ -114,19 +115,19 @@ impl EffectEntry {
       i.remove_disposable(k, id);
     }
   }
-  fn new(has_async_subtree: bool, children: Vec<Arc<Self>>, disposer: Option<InternalDisposer>, label: Option<&str>, owner_fiber: Option<Weak<FiberInner>>) -> Arc<Self> {
+  fn new(has_async_subtree: bool, children: Vec<Arc<Self>>, disposer: Option<InternalDisposer>, label: Option<Cow<'static, str>>, owner_fiber: Option<Weak<FiberInner>>) -> Arc<Self> {
     Arc::new(Self {
       id: NEXT_EFFECT_ID.fetch_add(1, Ordering::Relaxed),
-      label: label.map(str::to_owned),
+      label,
       has_async_subtree,
       disposed: AtomicBool::new(false),
       state: Mutex::new(EffectState { children, disposer, owner_fiber, owner_key: None }),
     })
   }
-  pub(super) fn from_internal(disposer: InternalDisposer, label: Option<&str>, owner_fiber: Option<Weak<FiberInner>>) -> Arc<Self> {
+  pub(super) fn from_internal(disposer: InternalDisposer, label: Option<Cow<'static, str>>, owner_fiber: Option<Weak<FiberInner>>) -> Arc<Self> {
     Self::new(disposer.is_async(), Vec::new(), Some(disposer), label, owner_fiber)
   }
-  fn from_output(output: EffectOutput, label: Option<&str>, owner_fiber: Option<Weak<FiberInner>>) -> Arc<Self> {
+  fn from_output(output: EffectOutput, label: Option<Cow<'static, str>>, owner_fiber: Option<Weak<FiberInner>>) -> Arc<Self> {
     match output {
       EffectOutput::None => Self::new(false, Vec::new(), None, label, owner_fiber),
       EffectOutput::Disposer(d) => Self::new(matches!(d, DisposerFn::Async(_)), Vec::new(), Some(InternalDisposer::User(d)), label, owner_fiber),
@@ -411,6 +412,7 @@ pub(super) struct FiberInner {
   tasks_notify: Notify,
   settle_notify: Notify,
   pub(super) data: RwLock<FiberData>,
+  pub(super) fast_adm: FastAdmSlot,
   pub(super) adm_cache: ArcSwapOption<FiberAdmCache>,
 }
 impl FiberInner {
@@ -456,6 +458,7 @@ impl Fiber {
         tasks_notify: Notify::new(),
         settle_notify: Notify::new(),
         data: RwLock::new(data),
+        fast_adm: FastAdmSlot::new(),
         adm_cache: ArcSwapOption::empty(),
       }),
     }
@@ -522,7 +525,14 @@ impl Fiber {
     self.effect_in_context(&self.ctx(), setup, label)
   }
   fn make_ctx(&self, g: u64) -> Context {
-    self.inner.parent.as_ref().map_or_else(|| Context::root_with_fiber(Arc::clone(&self.inner.root), self.clone()), |p| p.map_inner(|i| (i.fiber, i.generation) = (self.clone(), g)))
+    self.inner.parent.as_ref().map_or_else(
+      || Context::root_with_fiber(Arc::clone(&self.inner.root), self.clone()),
+      |p| {
+        p.map_inner(|i| {
+          (i.fiber, i.generation, i.is_root) = (self.clone(), g, self.is_root());
+        })
+      },
+    )
   }
   fn timeout_err(&self, phase: &str, d: Duration) -> CoreError {
     CoreError::Timeout { component: Some(self.name()), phase: phase.to_owned(), timeout_ms: Some(u64::try_from(d.as_millis()).unwrap_or(u64::MAX)) }
@@ -557,7 +567,7 @@ impl Fiber {
     }
   }
   pub(super) fn effect_in_context<F: FnOnce() -> Result<EffectOutput, CoreError>>(&self, ctx: &Context, setup: F, label: Option<&str>) -> Result<Disposable, CoreError> {
-    self.effect_with_entry(ctx, || Ok(EffectEntry::from_output(catch_sync(label.unwrap_or("effect"), setup)?, label, Some(Arc::downgrade(&self.inner)))))
+    self.effect_with_entry(ctx, || Ok(EffectEntry::from_output(catch_sync(label.unwrap_or("effect"), setup)?, label.map(|s| Cow::Owned(s.to_owned())), Some(Arc::downgrade(&self.inner)))))
   }
   fn notify_provisions_if(&self, notify: bool) {
     if notify {
@@ -1222,7 +1232,7 @@ impl Fiber {
     match res {
       Ok(output) => {
         if !matches!(output, EffectOutput::None) {
-          let entry = EffectEntry::from_output(output, Some("component"), Some(Arc::downgrade(&self.inner)));
+          let entry = EffectEntry::from_output(output, Some(Cow::Borrowed("component")), Some(Arc::downgrade(&self.inner)));
           if !self.attach_disposable_locked(&mut write(&self.inner.data), run_ctx.generation(), &entry) {
             if let Some(err) = self.dispose_effect_entry(entry, || self.deadline(false)).await {
               self.ctx().report_error(err);
@@ -1230,13 +1240,13 @@ impl Fiber {
             return;
           }
         }
-        if read(&self.inner.data).disposed {
-          return;
-        }
         let missing_provs: Vec<String> = if rt.provide.is_empty() {
           Vec::new()
         } else {
           let d = read(&self.inner.data);
+          if d.disposed {
+            return;
+          }
           rt.provide.iter().filter(|p| !d.provisions.contains_name(p)).cloned().collect()
         };
         if !missing_provs.is_empty() {
