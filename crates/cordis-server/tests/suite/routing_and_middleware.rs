@@ -227,10 +227,10 @@ async fn method_not_allowed_405_with_allow_header_cors_and_acl_hiding() {
 
   for method in ["POST", "PUT", "DELETE"] {
     let r = send(&server, TestRequest::new(method, "/items")).await;
-    assert_eq!((r.status, r.header("allow").as_deref(), r.header("content-type").as_deref()), (405, Some("GET, HEAD"), Some("application/problem+json")));
+    assert_eq!((r.status, r.header("allow").as_deref(), r.header("content-type").as_deref()), (405, Some("GET, HEAD, OPTIONS"), Some("application/problem+json")));
   }
   let multi = send(&server, TestRequest::delete("/multi")).await;
-  assert_eq!((multi.status, multi.header("allow").as_deref()), (405, Some("GET, HEAD, POST")));
+  assert_eq!((multi.status, multi.header("allow").as_deref()), (405, Some("GET, HEAD, OPTIONS, POST")));
   assert_eq!(send(&server, TestRequest::new("PATCH", "/any")).await.status, 200);
   let nf = send(&server, TestRequest::post("/unknown")).await;
   assert_eq!((nf.status, nf.header("allow")), (404, None));
@@ -239,7 +239,7 @@ async fn method_not_allowed_405_with_allow_header_cors_and_acl_hiding() {
   assert_eq!((r_get.status(), r_get.text().as_str()), (200, "get:9"));
   assert_eq!(send(&server, TestRequest::head("/items/9")).await.status(), 200);
   let r_del = send(&server, TestRequest::delete("/items/9")).await;
-  assert_eq!((r_del.status(), r_del.header("allow").as_deref()), (405, Some("GET, HEAD, POST")));
+  assert_eq!((r_del.status(), r_del.header("allow").as_deref()), (405, Some("GET, HEAD, OPTIONS, POST")));
 
   #[cfg(feature = "cors")]
   {
@@ -259,7 +259,7 @@ async fn method_not_allowed_405_with_allow_header_cors_and_acl_hiding() {
     let blocked = send(&acl_server, TestRequest::post("/private").header("host", "evil.example")).await;
     assert_eq!((blocked.status, blocked.header("allow")), (404, None));
     let allowed = send(&acl_server, TestRequest::post("/private").header("host", "allowed.example")).await;
-    assert_eq!((allowed.status, allowed.header("allow").as_deref()), (405, Some("GET, HEAD")));
+    assert_eq!((allowed.status, allowed.header("allow").as_deref()), (405, Some("GET, HEAD, OPTIONS")));
     dispose(&acl_ctx).await;
   }
   dispose(&ctx).await;
@@ -403,7 +403,7 @@ async fn prefix_scoped_fallbacks_cascading_hooks_disposal_and_wasm() {
   let r_seg = send_get(&server, "/api-other").await;
   assert_eq!((r_seg.status, r_seg.text().as_str(), r_seg.headers().has("x-request-id"), r_seg.header("x-content-type-options").as_deref()), (404, "root-fb:/api-other", true, Some("nosniff")));
   let r_405 = send(&server, TestRequest::post("/api/only-get")).await;
-  assert_eq!((r_405.status, r_405.header("allow").as_deref()), (405, Some("GET, HEAD")));
+  assert_eq!((r_405.status, r_405.header("allow").as_deref()), (405, Some("GET, HEAD, OPTIONS")));
   let r_wasm = send_get(&server, "/wasm-scope/anything").await;
   assert_eq!((r_wasm.status, r_wasm.header("x-wasm-fb").as_deref(), r_wasm.text().as_str()), (404, Some("1"), "wasm-fb:/wasm-scope/anything"));
 
@@ -993,7 +993,7 @@ async fn arc_swap_snapshot_concurrent_mutation_custom_method_405_and_deferred_qu
   assert_eq!((s, h.get("allow")), (405, Some("GET, HEAD, OPTIONS")));
   assert_eq!(inject_req(&server, "PURGE", "/custom", &[], b"").await.0, 200);
   let (s, h, _) = inject_get(&server, "/custom").await;
-  assert_eq!((s, h.get("allow")), (405, Some("PURGE")));
+  assert_eq!((s, h.get("allow")), (405, Some("OPTIONS, PURGE")));
 
   let req_no_q = Request::new("GET", "/exact", Headers::new(), None, BodyLimit::default());
   assert!(req_no_q.query().is_empty() && req_no_q.query_param("a").is_none());
@@ -1016,7 +1016,7 @@ async fn arc_swap_snapshot_concurrent_mutation_custom_method_405_and_deferred_qu
       Ok(())
     });
     let (s, hdrs, _) = inject_req(&server, "POST", &format!("/dyn/{j}/99"), &[], b"").await;
-    assert_eq!((s, hdrs.get("allow")), (405, Some("GET, HEAD")));
+    assert_eq!((s, hdrs.get("allow")), (405, Some("GET, HEAD, OPTIONS")));
     h.dispose();
     assert_eq!(inject_get(&server, &format!("/dyn/{j}/99")).await.0, 404);
   }
@@ -3487,11 +3487,11 @@ async fn incremental_route_table_bulk_1000_register_dispose_order_and_405() {
 
   assert_eq!((inject_get(&server, "/exact/599").await.0, String::from_utf8(inject_get(&server, "/exact/599").await.2).unwrap()), (200, "exact-599".into()));
   let (s, h, _) = inject_req(&server, "DELETE", "/exact/42", &[], b"").await;
-  assert_eq!((s, h.get("allow")), (405, Some("GET, HEAD")));
+  assert_eq!((s, h.get("allow")), (405, Some("GET, HEAD, OPTIONS")));
   let (s, _, b) = inject_req(&server, "POST", "/dyn/399/abc/sub", &[], b"").await;
   assert_eq!((s, String::from_utf8(b).unwrap()), (200, "dyn-399:abc".into()));
   let (s, h, _) = inject_get(&server, "/dyn/399/abc/sub").await;
-  assert_eq!((s, h.get("allow")), (405, Some("POST")));
+  assert_eq!((s, h.get("allow")), (405, Some("OPTIONS, POST")));
   assert_eq!(String::from_utf8(inject_get(&server, "/order/fixed").await.2).unwrap(), "first");
 
   h1.dispose();
@@ -4663,7 +4663,7 @@ async fn live_dispatch_snapshot_mutation_updates_routes_methods_and_fallbacks_ac
         2 => assert_eq!(send_get(&s, "/assets/js/app.js").await.text(), "asset:js/app.js"),
         _ => {
           let m = send(&s, TestRequest::put("/v1/a")).await;
-          assert_eq!((m.status, m.header("allow").as_deref()), (405, Some("GET, HEAD, POST")));
+          assert_eq!((m.status, m.header("allow").as_deref()), (405, Some("GET, HEAD, OPTIONS, POST")));
         }
       }
     }
@@ -4683,7 +4683,7 @@ async fn live_dispatch_snapshot_mutation_updates_routes_methods_and_fallbacks_ac
     let miss = send_get(&srv, "/v1/b").await;
     assert_eq!((miss.status, miss.text().as_str()), (404, "fb:/v1/b"));
     let m = send(&srv, TestRequest::put("/v1/a")).await;
-    assert_eq!((m.status, m.header("allow").as_deref()), (405, Some("GET, HEAD")));
+    assert_eq!((m.status, m.header("allow").as_deref()), (405, Some("GET, HEAD, OPTIONS")));
   }
 
   let r_b2 = get_sync(&srv, &ctx, "/v1/b", |_, res| {
