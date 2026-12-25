@@ -1203,6 +1203,44 @@ http_test!(on_redirect_stop_returns_3xx_response_intact, {
   assert_eq!(hop3_hits.load(Ordering::SeqCst), 0);
 });
 
+http_test!(on_redirect_custom_scheme_stop_succeeds_and_follow_rejects, {
+  let target = "myapp://callback?code=123";
+  let server = spawn_http_sync(move |req| match req.path.as_str() {
+    "/start" => (302, vec![("Location".into(), "/authorize".into())], Vec::new()),
+    "/authorize" => (302, vec![("Location".into(), target.into())], b"oauth-callback".to_vec()),
+    _ => status_resp(404, Vec::new()),
+  })
+  .await;
+  let (_ctx, http) = http_with_base(server.url());
+  let seen_hops = Arc::new(AtomicUsize::new(0));
+  let seen_stop = Arc::clone(&seen_hops);
+  let resp = http
+    .get("/start")
+    .redirect(RedirectMode::Follow)
+    .on_redirect(Arc::new(move |hop| {
+      let seen = Arc::clone(&seen_stop);
+      Box::pin(async move {
+        seen.fetch_add(1, Ordering::SeqCst);
+        Ok(if matches!(hop.to.scheme(), "http" | "https") { RedirectAction::follow() } else { RedirectAction::stop() })
+      })
+    }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(resp.status, 302);
+  assert_eq!(resp.headers.get("location"), Some(target));
+  assert_eq!(resp.text().await.unwrap(), "oauth-callback");
+  assert_eq!(seen_hops.load(Ordering::SeqCst), 2);
+
+  let follow_err = http.get("/start").redirect(RedirectMode::Follow).on_redirect(Arc::new(|_| Box::pin(async { Ok(RedirectAction::follow()) }))).send().await.unwrap_err();
+  assert_err_code(&follow_err, HttpErrorCode::RedirectError);
+  assert!(follow_err.message().contains("disallowed redirect scheme"));
+
+  let no_hook_err = http.get("/start").redirect(RedirectMode::Follow).send().await.unwrap_err();
+  assert_err_code(&no_hook_err, HttpErrorCode::RedirectError);
+  assert!(no_hook_err.message().contains("disallowed redirect scheme"));
+});
+
 http_test!(streaming_body_redirect_follow_stop_and_downgrade_boundaries, {
   let target_hits = Arc::new(AtomicUsize::new(0));
   let target_hits_srv = Arc::clone(&target_hits);

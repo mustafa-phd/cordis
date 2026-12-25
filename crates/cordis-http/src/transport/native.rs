@@ -41,8 +41,7 @@ use crate::headers::HttpHeaders;
 use crate::security::{DEFAULT_DNS_CACHE_TTL_MS, DnsCacheConfig, HttpTlsConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_blocked_ip};
 #[cfg(feature = "tls")]
 use crate::security::{cached_http_rustls_client_config, cached_http_rustls_client_config_with_digest, validated_tls_cache_builds, validated_tls_cache_hits, validated_tls_cache_len};
-use crate::settings::RedirectMode;
-use crate::url::{check_redirect_scheme, sanitize_parsed_url};
+use crate::url::sanitize_parsed_url;
 
 const H1_KEEP_ALIVE_SECS: u64 = 60;
 const INLINE_BODY_LIMIT: usize = 64 * 1024;
@@ -1043,13 +1042,6 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
     let (status, status_text) = (resp.status().as_u16(), resp.status().canonical_reason().unwrap_or("").to_owned());
     let resp_headers = HttpHeaders::from_ntex_owned(std::mem::take(resp.headers_mut()));
     let is_upgrade = status == 101 || resp_headers.get_all_iter("connection").any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade")));
-    if init.redirect == RedirectMode::Follow
-      && matches!(status, 301 | 302 | 303 | 307 | 308)
-      && let Some(loc) = resp_headers.get("location")
-      && let Ok(next_url) = url.join(loc)
-    {
-      check_redirect_scheme(&init.method, &url_str, &next_url)?;
-    }
     let decl_len = resp_headers.get("content-length").and_then(|v| v.trim().parse::<u64>().ok());
     let is_empty = method == Method::HEAD || matches!(status, 204 | 304) || (decl_len == Some(0) && !resp_headers.contains("transfer-encoding"));
     Ok((resp, status, status_text, resp_headers, decl_len, is_empty, is_upgrade))
