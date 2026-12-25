@@ -178,7 +178,7 @@ pub(crate) fn validate_record_format(format: OutputFormat, msg: &Message) -> Res
     OutputFormat::Pretty | OutputFormat::Postcard => Ok(()),
     #[cfg(feature = "json")]
     OutputFormat::Json => {
-      if msg.args.iter().chain(msg.bindings.iter().map(|(_, v)| v)).any(|v| matches!(v, LogValue::Float(f) if !f.is_finite())) {
+      if msg.args.iter().any(|v| matches!(v, LogValue::Float(f) if !f.is_finite())) || msg.bindings.has_non_finite_float() {
         return Err("cannot serialize non-finite float to JSON".into());
       }
       Ok(())
@@ -192,18 +192,34 @@ pub(crate) fn validate_record_format(format: OutputFormat, msg: &Message) -> Res
 }
 
 #[cfg(feature = "json")]
+#[inline]
+fn find_first_non_ascii(bytes: &[u8]) -> Option<usize> {
+  const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+  let (chunks, rem) = bytes.as_chunks::<8>();
+  let mut i = 0;
+  for chunk in chunks {
+    if (u64::from_ne_bytes(*chunk) & HIGH_BITS) != 0 {
+      return chunk.iter().position(|&b| b >= 0x80).map(|off| i + off);
+    }
+    i += 8;
+  }
+  rem.iter().position(|&b| b >= 0x80).map(|off| i + off)
+}
+
+#[cfg(feature = "json")]
 struct C1EscapeFormatter;
 #[cfg(feature = "json")]
 impl serde_json::ser::Formatter for C1EscapeFormatter {
   fn write_string_fragment<W: ?Sized + std::io::Write>(&mut self, writer: &mut W, fragment: &str) -> std::io::Result<()> {
-    if fragment.is_ascii() {
-      return writer.write_all(fragment.as_bytes());
-    }
     let bytes = fragment.as_bytes();
+    let Some(first_non_ascii) = find_first_non_ascii(bytes) else {
+      return writer.write_all(bytes);
+    };
     let mut start = 0;
-    for (i, ch) in fragment.char_indices() {
+    for (rel, ch) in fragment[first_non_ascii..].char_indices() {
       let is_c1 = matches!(ch, '\u{0080}'..='\u{009F}');
       if is_c1 || is_bidi_char(ch) {
+        let i = first_non_ascii + rel;
         if start < i {
           writer.write_all(&bytes[start..i])?;
         }

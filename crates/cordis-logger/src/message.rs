@@ -55,11 +55,11 @@ pub(crate) type BindingsArc = Arc<BTreeMap<String, LogValue>>;
 #[derive(Debug, Clone, Default)]
 pub struct Bindings {
   parent: BindingsArc,
-  overlay: Box<[(String, LogValue)]>,
+  overlay: Vec<(String, LogValue)>,
 }
 impl Bindings {
   pub fn from_parent(parent: BindingsArc) -> Self {
-    Self { parent, overlay: Box::default() }
+    Self { parent, overlay: Vec::new() }
   }
   pub(crate) fn with_overlay<K: Into<String>>(parent: BindingsArc, extra: impl IntoIterator<Item = (K, LogValue)>) -> Self {
     let mut items: Vec<(String, LogValue)> = extra.into_iter().map(|(k, v)| (k.into(), v)).collect();
@@ -76,7 +76,21 @@ impl Bindings {
         eq
       });
     }
-    Self { parent, overlay: items.into_boxed_slice() }
+    Self { parent, overlay: items }
+  }
+  #[cfg(feature = "json")]
+  pub(crate) fn has_non_finite_float(&self) -> bool {
+    let is_bad = |v: &LogValue| matches!(v, LogValue::Float(f) if !f.is_finite());
+    if self.overlay.iter().any(|(_, v)| is_bad(v)) {
+      return true;
+    }
+    if self.overlay.is_empty() {
+      return self.parent.values().any(is_bad);
+    }
+    if !self.parent.values().any(is_bad) {
+      return false;
+    }
+    self.iter().any(|(_, v)| is_bad(v))
   }
   pub fn get(&self, key: &str) -> Option<&LogValue> {
     if !self.overlay.is_empty()
@@ -158,6 +172,20 @@ impl<K: Into<String>> FromIterator<(K, LogValue)> for Bindings {
 impl Serialize for Bindings {
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
     use serde::ser::SerializeMap as _;
+    if self.overlay.is_empty() {
+      let mut map = serializer.serialize_map(Some(self.parent.len()))?;
+      for (k, v) in self.parent.iter() {
+        map.serialize_entry(k.as_str(), v)?;
+      }
+      return map.end();
+    }
+    if self.parent.is_empty() {
+      let mut map = serializer.serialize_map(Some(self.overlay.len()))?;
+      for (k, v) in &self.overlay {
+        map.serialize_entry(k.as_str(), v)?;
+      }
+      return map.end();
+    }
     let mut map = serializer.serialize_map(Some(self.len()))?;
     for (k, v) in self.iter() {
       map.serialize_entry(k, v)?;

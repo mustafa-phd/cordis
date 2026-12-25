@@ -108,23 +108,47 @@ impl CompiledWasmPlugin {
 }
 
 #[derive(Clone)]
-pub(super) struct ActivePluginStack(Vec<u64>);
+pub(super) enum ActivePluginStack {
+  Inline { ids: [u64; 4], len: u8 },
+  Heap(Vec<u64>),
+}
 
 impl ActivePluginStack {
   #[inline]
   pub(super) fn single(fiber_id: u64) -> Self {
-    Self(vec![fiber_id])
+    Self::Inline { ids: [fiber_id, 0, 0, 0], len: 1 }
   }
   #[inline]
   pub(super) fn push_cloned(&self, fiber_id: u64) -> Self {
-    let mut next = Vec::with_capacity(self.0.len() + 1);
-    next.extend_from_slice(&self.0);
-    next.push(fiber_id);
-    Self(next)
+    match self {
+      Self::Inline { ids, len } => {
+        let n = *len as usize;
+        if n < ids.len() {
+          let mut next = *ids;
+          next[n] = fiber_id;
+          Self::Inline { ids: next, len: *len + 1 }
+        } else {
+          let mut next = Vec::with_capacity(n + 1);
+          next.extend_from_slice(ids);
+          next.push(fiber_id);
+          Self::Heap(next)
+        }
+      }
+      Self::Heap(v) => {
+        let mut next = Vec::with_capacity(v.len() + 1);
+        next.extend_from_slice(v);
+        next.push(fiber_id);
+        Self::Heap(next)
+      }
+    }
   }
   #[inline]
   pub(super) fn count(&self, fiber_id: u64) -> usize {
-    self.0.iter().filter(|&&id| id == fiber_id).count()
+    let slice = match self {
+      Self::Inline { ids, len } => &ids[..*len as usize],
+      Self::Heap(v) => v.as_slice(),
+    };
+    slice.iter().filter(|&&id| id == fiber_id).count()
   }
 }
 

@@ -68,11 +68,12 @@ pub struct WasiHttpOutgoingResponseData {
   pub trailers: Option<Vec<(String, Vec<u8>)>>,
 }
 
-type IsolatedHttpClientSlot = Arc<Mutex<Option<(cordis_core::Context, Arc<Http>)>>>;
+type IsolatedHttpClientFast = Arc<std::sync::OnceLock<(cordis_core::Context, Arc<Http>)>>;
 
 #[derive(Clone)]
 pub(super) struct WasiHttpHostState {
-  http_client: IsolatedHttpClientSlot,
+  http_client_fast: IsolatedHttpClientFast,
+  http_client_init: Arc<Mutex<()>>,
   outbound_semaphore: Arc<Semaphore>,
   pub(super) allow_loopback: bool,
   pub(super) block_private_ips: bool,
@@ -82,7 +83,8 @@ pub(super) struct WasiHttpHostState {
 impl WasiHttpHostState {
   pub(super) fn new() -> Self {
     Self {
-      http_client: Arc::new(Mutex::new(None)),
+      http_client_fast: Arc::new(std::sync::OnceLock::new()),
+      http_client_init: Arc::new(Mutex::new(())),
       outbound_semaphore: Arc::new(Semaphore::new(crate::limits::DEFAULT_MAX_OPEN_HTTP_STREAMS)),
       allow_loopback: false,
       block_private_ips: true,
@@ -92,7 +94,8 @@ impl WasiHttpHostState {
 
   pub(super) fn for_plugin(&self, max_open_streams: usize) -> Self {
     Self {
-      http_client: Arc::clone(&self.http_client),
+      http_client_fast: Arc::clone(&self.http_client_fast),
+      http_client_init: Arc::clone(&self.http_client_init),
       outbound_semaphore: Arc::new(Semaphore::new(max_open_streams.max(1))),
       allow_loopback: self.allow_loopback,
       block_private_ips: self.block_private_ips,
@@ -103,13 +106,16 @@ impl WasiHttpHostState {
   /// Resolves an isolated outbound HTTP client that NEVER inherits host
   /// `std:http` credentials, cookies, proxy auth, interceptors, or mTLS identities.
   fn resolve_isolated_client(&self) -> Result<Arc<Http>, ErrorCode> {
-    let mut g = lock(&self.http_client);
-    if let Some((_, ref c)) = *g {
+    if let Some((_, c)) = self.http_client_fast.get() {
+      return Ok(Arc::clone(c));
+    }
+    let _g = lock(&self.http_client_init);
+    if let Some((_, c)) = self.http_client_fast.get() {
       return Ok(Arc::clone(c));
     }
     let isolated_ctx = cordis_core::Context::new();
     let created = Arc::new(Http::register(&isolated_ctx, HttpConfig::default()).map_err(|_| ErrorCode::InternalError(None))?);
-    *g = Some((isolated_ctx, Arc::clone(&created)));
+    let _ = self.http_client_fast.set((isolated_ctx, Arc::clone(&created)));
     Ok(created)
   }
 }
@@ -431,56 +437,104 @@ impl FieldsInner {
   }
 }
 
-fn sanitize_outgoing_headers(headers: Vec<(String, Vec<u8>)>) -> Vec<(String, Vec<u8>)> {
-  headers.into_iter().filter(|(k, v)| validate_header_name(k).is_ok() && validate_header_value(v).is_ok()).collect()
+#[derive(Clone)]
+enum FieldsStorage {
+  Mutable(Arc<Mutex<FieldsInner>>),
+  Immutable(Arc<FieldsInner>),
 }
 
 #[derive(Clone)]
 pub struct WasiHttpFields {
-  inner: Arc<Mutex<FieldsInner>>,
+  storage: FieldsStorage,
   mutable: bool,
 }
 
 impl WasiHttpFields {
   fn new_mutable() -> Self {
-    Self { inner: Arc::new(Mutex::new(FieldsInner::default())), mutable: true }
+    Self { storage: FieldsStorage::Mutable(Arc::new(Mutex::new(FieldsInner::default()))), mutable: true }
   }
 
   fn from_immutable_entries(entries: Vec<(String, Vec<u8>)>) -> Self {
-    Self { inner: Arc::new(Mutex::new(FieldsInner::from_entries_unchecked_immutable(entries))), mutable: false }
+    Self { storage: FieldsStorage::Immutable(Arc::new(FieldsInner::from_entries_unchecked_immutable(entries))), mutable: false }
+  }
+
+  fn with_inner<R>(&self, f: impl FnOnce(&FieldsInner) -> R) -> R {
+    match &self.storage {
+      FieldsStorage::Mutable(m) => f(&lock(m)),
+      FieldsStorage::Immutable(a) => f(a),
+    }
   }
 
   fn clone_mutable(&self) -> Self {
-    let g = lock(&self.inner);
-    Self { inner: Arc::new(Mutex::new(g.clone_sanitized())), mutable: true }
+    let cloned = self.with_inner(FieldsInner::clone_sanitized);
+    Self { storage: FieldsStorage::Mutable(Arc::new(Mutex::new(cloned))), mutable: true }
+  }
+
+  fn into_owned_mutable(self) -> Self {
+    if let FieldsStorage::Mutable(arc) = &self.storage
+      && Arc::strong_count(arc) == 1
+    {
+      return Self { storage: self.storage, mutable: true };
+    }
+    self.clone_mutable()
   }
 
   fn share(&self, mutable: bool) -> Self {
-    Self { inner: Arc::clone(&self.inner), mutable }
+    Self { storage: self.storage.clone(), mutable }
   }
 
   fn snapshot(&self) -> Vec<(String, Vec<u8>)> {
-    lock(&self.inner).snapshot_mapped(|b| b.to_vec())
+    self.with_inner(|g| g.snapshot_mapped(|b| b.to_vec()))
   }
 
   fn snapshot_sanitized(&self) -> Vec<(String, Vec<u8>)> {
-    let g = lock(&self.inner);
-    let mut out = Vec::with_capacity(g.entry_count);
-    for (k, vs) in &g.entries {
-      if validate_header_name(k).is_err() {
-        continue;
+    self.with_inner(|g| {
+      let mut out = Vec::with_capacity(g.entry_count);
+      for (k, vs) in &g.entries {
+        if validate_header_name(k).is_err() {
+          continue;
+        }
+        for v in vs {
+          if validate_header_value(v).is_ok() {
+            out.push((k.clone(), v.to_vec()));
+          }
+        }
       }
-      for v in vs {
-        if validate_header_value(v).is_ok() {
-          out.push((k.clone(), v.to_vec()));
+      out
+    })
+  }
+
+  fn into_sanitized_entries(self) -> Vec<(String, Vec<u8>)> {
+    if let FieldsStorage::Mutable(arc) = self.storage {
+      match Arc::try_unwrap(arc) {
+        Ok(mutex) => {
+          let inner = mutex.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+          let mut out = Vec::with_capacity(inner.entry_count);
+          for (k, vs) in inner.entries {
+            if validate_header_name(&k).is_err() {
+              continue;
+            }
+            let mut key = Some(k);
+            let mut it = vs.into_iter().filter(|v| validate_header_value(v).is_ok()).peekable();
+            while let Some(v) = it.next() {
+              let k_out = if it.peek().is_some() { key.clone() } else { key.take() };
+              if let Some(k_out) = k_out {
+                out.push((k_out, v.to_vec()));
+              }
+            }
+          }
+          return out;
+        }
+        Err(arc) => {
+          return Self { storage: FieldsStorage::Mutable(arc), mutable: self.mutable }.snapshot_sanitized();
         }
       }
     }
-    out
+    self.snapshot_sanitized()
   }
 
   fn snapshot_bytes(&self) -> Vec<(String, Bytes)> {
-    lock(&self.inner).snapshot_mapped(Bytes::clone)
+    self.with_inner(|g| g.snapshot_mapped(Bytes::clone))
   }
 }
 
@@ -1065,7 +1119,10 @@ impl WasmStoreState {
 
   fn mutate_fields(&self, self_: &Resource<WasiHttpFields>, op: impl FnOnce(&mut FieldsInner) -> Result<(), HeaderError>) -> wasmtime::Result<Result<(), HeaderError>> {
     let f = self.wasi_table.get(self_)?;
-    Ok(if f.mutable { op(&mut lock(&f.inner)) } else { Err(HeaderError::Immutable) })
+    Ok(match (&f.storage, f.mutable) {
+      (FieldsStorage::Mutable(m), true) => op(&mut lock(m)),
+      _ => Err(HeaderError::Immutable),
+    })
   }
 }
 
@@ -1109,7 +1166,6 @@ macro_rules! wasi_http_headers_and_consume {
 }
 
 pub(super) fn finalize_captured_response(captured: CapturedOutgoingResponse) -> Result<WasiHttpOutgoingResponseData, String> {
-  let headers = sanitize_outgoing_headers(captured.headers);
   let mut g = lock(&captured.body_buf);
   if g.overflowed {
     return Err(format!("wasi:http response body exceeded maximum allowed ({} bytes)", g.max_bytes));
@@ -1117,8 +1173,8 @@ pub(super) fn finalize_captured_response(captured: CapturedOutgoingResponse) -> 
   if g.aborted || (captured.body_taken && !g.finished) {
     return Err("wasi:http response body dropped before finish (http-response-incomplete)".to_owned());
   }
-  let trailers = g.trailers.take().map(sanitize_outgoing_headers);
-  Ok(WasiHttpOutgoingResponseData { status: captured.status, headers, body: std::mem::take(&mut g.data), trailers })
+  let trailers = g.trailers.take();
+  Ok(WasiHttpOutgoingResponseData { status: captured.status, headers: captured.headers, body: std::mem::take(&mut g.data), trailers })
 }
 
 macro_rules! wasi_http_resources {
@@ -1277,22 +1333,20 @@ impl wasi::http::types::HostFields for WasmStoreState {
     self.push_http(WasiHttpFields::new_mutable())
   }
   async fn from_list(&mut self, entries: Vec<(String, Vec<u8>)>) -> wasmtime::Result<Result<Resource<WasiHttpFields>, HeaderError>> {
-    let fields = WasiHttpFields::new_mutable();
-    {
-      let mut g = lock(&fields.inner);
-      for (k, v) in entries {
-        if let Err(e) = g.append(k, v) {
-          return Ok(Err(e));
-        }
+    let mut inner = FieldsInner::default();
+    for (k, v) in entries {
+      if let Err(e) = inner.append(k, v) {
+        return Ok(Err(e));
       }
     }
+    let fields = WasiHttpFields { storage: FieldsStorage::Mutable(Arc::new(Mutex::new(inner))), mutable: true };
     Ok(Ok(self.push_http(fields)?))
   }
   async fn get(&mut self, self_: Resource<WasiHttpFields>, name: String) -> wasmtime::Result<Vec<Vec<u8>>> {
-    Ok(lock(&self.wasi_table.get(&self_)?.inner).get(&name))
+    Ok(self.wasi_table.get(&self_)?.with_inner(|g| g.get(&name)))
   }
   async fn has(&mut self, self_: Resource<WasiHttpFields>, name: String) -> wasmtime::Result<bool> {
-    Ok(lock(&self.wasi_table.get(&self_)?.inner).has(&name))
+    Ok(self.wasi_table.get(&self_)?.with_inner(|g| g.has(&name)))
   }
   async fn set(&mut self, self_: Resource<WasiHttpFields>, name: String, value: Vec<Vec<u8>>) -> wasmtime::Result<Result<(), HeaderError>> {
     self.mutate_fields(&self_, |g| g.set(name, value))
@@ -1322,7 +1376,7 @@ impl wasi::http::types::HostIncomingRequest for WasmStoreState {
 
 impl wasi::http::types::HostOutgoingRequest for WasmStoreState {
   async fn new(&mut self, headers: Resource<WasiHttpFields>) -> wasmtime::Result<Resource<WasiHttpOutgoingRequest>> {
-    let fields = self.delete_http(headers)?.clone_mutable();
+    let fields = self.delete_http(headers)?.into_owned_mutable();
     let (body_channel, body_rx) = RequestBodyChannel::new(self.caller_context.max_payload_bytes());
     self.push_http(WasiHttpOutgoingRequest { method: Method::Get, path_with_query: None, scheme: None, authority: None, headers: fields, body_channel, body_rx: Some(body_rx), body_taken: false })
   }
@@ -1403,7 +1457,7 @@ impl wasi::http::types::HostResponseOutparam for WasmStoreState {
     match response {
       Ok(resp_res) => {
         let resp = self.delete_http(resp_res)?;
-        let _ = tx.send(Ok(CapturedOutgoingResponse { status: resp.status_code, headers: resp.headers.snapshot_sanitized(), body_buf: resp.body_buf, body_taken: resp.body_taken }));
+        let _ = tx.send(Ok(CapturedOutgoingResponse { status: resp.status_code, headers: resp.headers.into_sanitized_entries(), body_buf: resp.body_buf, body_taken: resp.body_taken }));
       }
       Err(code) => {
         let _ = tx.send(Err(code));
@@ -1465,7 +1519,7 @@ impl wasi::http::types::HostFutureTrailers for WasmStoreState {
 
 impl wasi::http::types::HostOutgoingResponse for WasmStoreState {
   async fn new(&mut self, headers: Resource<WasiHttpFields>) -> wasmtime::Result<Resource<WasiHttpOutgoingResponse>> {
-    let fields = self.delete_http(headers)?.clone_mutable();
+    let fields = self.delete_http(headers)?.into_owned_mutable();
     let max_bytes = self.caller_context.max_payload_bytes();
     self.push_http(WasiHttpOutgoingResponse { status_code: 200, headers: fields, body_buf: ResponseBodyBuffer::new(max_bytes), body_taken: false })
   }
@@ -1506,7 +1560,7 @@ impl wasi::http::types::HostOutgoingBody for WasmStoreState {
   async fn finish(&mut self, this: Resource<WasiHttpOutgoingBody>, trailers: Option<Resource<WasiHttpFields>>) -> wasmtime::Result<Result<(), ErrorCode>> {
     let mut body = self.delete_http(this)?;
     let trailer_entries = match trailers {
-      Some(t) => Some(self.delete_http(t)?.snapshot_sanitized()),
+      Some(t) => Some(self.delete_http(t)?.into_sanitized_entries()),
       None => None,
     };
     body.finished = true;

@@ -212,7 +212,8 @@ impl ResolvedShard {
 }
 
 pub(crate) struct ResolvedCache {
-  version: AtomicU64,
+  all_version: AtomicU64,
+  shard_versions: Box<[AtomicU64]>,
   eviction_epoch: AtomicU64,
   max_scoped: AtomicUsize,
   all: ArcSwapOption<ResolvedGraph>,
@@ -222,10 +223,23 @@ pub(crate) struct ResolvedCache {
 impl Default for ResolvedCache {
   fn default() -> Self {
     let shards = (0..RESOLVED_SHARDS).map(|_| RwLock::new(ResolvedShard::default())).collect::<Vec<_>>().into_boxed_slice();
-    Self { version: AtomicU64::new(0), eviction_epoch: AtomicU64::new(1), max_scoped: AtomicUsize::new(DEFAULT_MAX_SCOPED_PER_SHARD), all: ArcSwapOption::empty(), all_writer: Mutex::new(()), shards }
+    let shard_versions = (0..RESOLVED_SHARDS).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice();
+    Self {
+      all_version: AtomicU64::new(0),
+      shard_versions,
+      eviction_epoch: AtomicU64::new(1),
+      max_scoped: AtomicUsize::new(DEFAULT_MAX_SCOPED_PER_SHARD),
+      all: ArcSwapOption::empty(),
+      all_writer: Mutex::new(()),
+      shards,
+    }
   }
 }
 impl ResolvedCache {
+  #[inline]
+  fn shard_version(&self, idx: usize) -> u64 {
+    self.shard_versions[idx].load(AtomicOrdering::Acquire)
+  }
   pub(crate) fn set_max_scoped(&self, cap: usize) {
     let cap = cap.max(1);
     self.max_scoped.store(cap, AtomicOrdering::Release);
@@ -237,12 +251,12 @@ impl ResolvedCache {
     self.shards.iter().map(|s| lock::read(s).scoped_order.len()).max().unwrap_or(0)
   }
   fn get_all(&self) -> Option<Arc<ResolvedGraph>> {
-    let ver = self.version.load(AtomicOrdering::Acquire);
+    let ver = self.all_version.load(AtomicOrdering::Acquire);
     self.all.load_full().filter(|g| g.cache_version == ver)
   }
   fn store_all(&self, graph: Arc<ResolvedGraph>) {
     let _g = lock::lock(&self.all_writer);
-    if self.version.load(AtomicOrdering::Acquire) == graph.cache_version {
+    if self.all_version.load(AtomicOrdering::Acquire) == graph.cache_version {
       self.all.store(Some(graph));
     }
   }
@@ -258,9 +272,9 @@ impl ResolvedCache {
     entry.graph.touch(&self.eviction_epoch);
     Some(entry)
   }
-  fn insert_if_version(&self, norm_path: Arc<Path>, namespace: Option<&Path>, entry: Arc<ResolvedEntry>, expected_version: u64) {
-    let mut shard = lock::write(&self.shards[shard_index(&norm_path)]);
-    if self.version.load(AtomicOrdering::Acquire) != expected_version {
+  fn insert_if_version(&self, idx: usize, norm_path: Arc<Path>, namespace: Option<&Path>, entry: Arc<ResolvedEntry>, expected_version: u64) {
+    let mut shard = lock::write(&self.shards[idx]);
+    if self.shard_versions[idx].load(AtomicOrdering::Acquire) != expected_version {
       return;
     }
     match namespace {
@@ -289,13 +303,16 @@ impl ResolvedCache {
     if it.peek().is_none() {
       return;
     }
-    self.version.fetch_add(1, AtomicOrdering::AcqRel);
+    self.all_version.fetch_add(1, AtomicOrdering::AcqRel);
     {
       let _g = lock::lock(&self.all_writer);
       self.all.store(None);
     }
     for path in it {
-      lock::write(&self.shards[shard_index(path)]).remove_path(path);
+      let idx = shard_index(path);
+      let mut shard = lock::write(&self.shards[idx]);
+      self.shard_versions[idx].fetch_add(1, AtomicOrdering::AcqRel);
+      shard.remove_path(path);
     }
   }
 }
@@ -865,10 +882,11 @@ impl TemplateCache {
     if let Some(hit) = resolved.get(&norm, namespace) {
       return Ok(hit);
     }
+    let shard_idx = shard_index(norm.as_ref());
     let not_found = || TemplateError::Cache(format!("template `{}` not found in cache", path.display()));
     let (ver, entry_path, tpl, graph) = {
       let guard = lock::read(cache);
-      let ver = resolved.version.load(AtomicOrdering::Acquire);
+      let ver = resolved.shard_version(shard_idx);
       let (id, entry_path, entry_ref, tpl) = guard.lookup_node(norm.as_ref(), true).ok_or_else(not_found)?;
       let graph = guard.resolve_graph_locked(resolved, Some((id, Arc::clone(&entry_path), entry_ref, Arc::clone(&tpl))), namespace, ver)?;
       (ver, entry_path, tpl, graph)
@@ -881,7 +899,7 @@ impl TemplateCache {
       #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
       inline_safe,
     });
-    resolved.insert_if_version(entry_path, namespace, Arc::clone(&entry), ver);
+    resolved.insert_if_version(shard_idx, entry_path, namespace, Arc::clone(&entry), ver);
     Ok(entry)
   }
   pub(crate) fn resolve_all_components_cached(cache: &RwLock<Self>, resolved: &ResolvedCache) -> Arc<ResolvedGraph> {
@@ -890,12 +908,12 @@ impl TemplateCache {
     }
     let (ver, graph) = {
       let guard = lock::read(cache);
-      let ver = resolved.version.load(AtomicOrdering::Acquire);
+      let ver = resolved.all_version.load(AtomicOrdering::Acquire);
       let graph = guard.resolve_graph_locked(resolved, None, None, ver).unwrap_or_default();
       (ver, graph)
     };
     let graph = Arc::new(graph);
-    if resolved.version.load(AtomicOrdering::Acquire) == ver {
+    if resolved.all_version.load(AtomicOrdering::Acquire) == ver {
       resolved.store_all(Arc::clone(&graph));
     }
     graph
