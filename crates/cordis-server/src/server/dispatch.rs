@@ -481,6 +481,25 @@ fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
   })
 }
 
+#[derive(serde::Serialize)]
+struct ProblemDetailsPayload<'a> {
+  #[serde(rename = "type")]
+  kind: &'static str,
+  title: &'static str,
+  status: u16,
+  detail: &'a str,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  code: Option<&'a str>,
+}
+
+#[derive(serde::Serialize)]
+struct LegacyErrorPayload<'a> {
+  status: u16,
+  message: &'a str,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  code: Option<&'a str>,
+}
+
 async fn handle_error(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &Request, res: &Response, mut err: ServerError, deadline: Option<tokio::time::Instant>) {
   res.reset_for_error();
   if state.has_error_hooks.load(Ordering::Acquire) {
@@ -512,15 +531,17 @@ async fn handle_error(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &R
       (500, if state.config.expose_internal_errors { err.to_string() } else { default_status_message(500).into() }, Some("INTERNAL_ERROR".into()), vec![])
     }
   };
-  let (ct, mut val) = match state.config.error_format {
-    ErrorFormat::ProblemDetails => ("application/problem+json", serde_json::json!({ "type": "about:blank", "title": default_status_message(status), "status": status, "detail": msg })),
-    ErrorFormat::Legacy => ("application/json", serde_json::json!({ "status": status, "message": msg })),
-  };
-  if let Some(c) = code {
-    val["code"] = c.into();
-  }
   let mut w = NativeBytesWriter::default();
-  let _ = serde_json::to_writer(&mut w, &val);
+  let ct = match state.config.error_format {
+    ErrorFormat::ProblemDetails => {
+      let _ = serde_json::to_writer(&mut w, &ProblemDetailsPayload { kind: "about:blank", title: default_status_message(status), status, detail: &msg, code: code.as_deref() });
+      "application/problem+json"
+    }
+    ErrorFormat::Legacy => {
+      let _ = serde_json::to_writer(&mut w, &LegacyErrorPayload { status, message: &msg, code: code.as_deref() });
+      "application/json"
+    }
+  };
   let body = w.0.freeze();
   res.finish_native_with(
     |d| {

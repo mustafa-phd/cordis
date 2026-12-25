@@ -114,7 +114,7 @@ impl SsrfDnsCache {
     if let Ok(ip) = norm.parse::<IpAddr>() {
       return check(&[ip]);
     }
-    if is_blocked_hostname_norm(&norm, lb) {
+    if is_blocked_hostname_norm(&norm, lb, true) {
       return Err(SsrfError::BlockedHostname { host: norm.into_owned() });
     }
     let sidx = self.shard_idx(norm.as_ref());
