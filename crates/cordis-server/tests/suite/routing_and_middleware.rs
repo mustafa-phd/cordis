@@ -4688,3 +4688,191 @@ async fn deferred_bulk_route_and_fallback_snapshot_publish_and_concurrent_dispat
   assert!(srv.routes().is_empty());
   dispose(&ctx).await;
 }
+
+#[tokio::test]
+async fn dispose_and_close_immediately_drop_captured_state_in_memory() {
+  let (ctx, srv) = in_mem(no_comp_cfg());
+
+  // 1. Disposing a route after a request immediately drops captured Arc state without another request.
+  let route_token = Arc::new(());
+  let route_weak = Arc::downgrade(&route_token);
+  let route = get_sync(&srv, &ctx, "/drop-route", move |_, res| {
+    let _keep = &route_token;
+    res.text("ok");
+    Ok(())
+  });
+  assert_eq!(inject_get(&srv, "/drop-route").await.0, 200);
+  assert!(route_weak.upgrade().is_some());
+  route.dispose();
+  assert!(route_weak.upgrade().is_none(), "HttpRoute::dispose must immediately drop captured handler state");
+
+  // 2. Disposing a fallback after a request immediately drops captured Arc state without another request.
+  let fb_token = Arc::new(());
+  let fb_weak = Arc::downgrade(&fb_token);
+  let fb = srv
+    .prefix_fallback(
+      &ctx,
+      "/drop-fb",
+      async_handler(move |_, res| {
+        let _keep = Arc::clone(&fb_token);
+        async move {
+          res.status(200).text("fb");
+          Ok(())
+        }
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+  assert_eq!(inject_get(&srv, "/drop-fb/hit").await.0, 200);
+  assert!(fb_weak.upgrade().is_some());
+  fb.dispose();
+  assert!(fb_weak.upgrade().is_none(), "FallbackHandle::dispose must immediately drop captured fallback state");
+
+  // 3. Disposing while dispatch_dirty is still set also drops captured state immediately.
+  let dirty_token = Arc::new(());
+  let dirty_weak = Arc::downgrade(&dirty_token);
+  let dirty_route = get_sync(&srv, &ctx, "/dirty-only", move |_, res| {
+    let _keep = &dirty_token;
+    res.text("dirty");
+    Ok(())
+  });
+  assert!(dirty_weak.upgrade().is_some());
+  dirty_route.dispose();
+  assert!(dirty_weak.upgrade().is_none(), "disposing an unpublished route must drop captured state immediately");
+
+  // 4. Server::close clears routes, fallbacks, hooks, and app state even when Server and Context remain alive.
+  let close_route_token = Arc::new(());
+  let close_route_weak = Arc::downgrade(&close_route_token);
+  let _r = get_sync(&srv, &ctx, "/close-route", move |_, res| {
+    let _keep = &close_route_token;
+    res.text("r");
+    Ok(())
+  });
+  let close_fb_token = Arc::new(());
+  let close_fb_weak = Arc::downgrade(&close_fb_token);
+  let _f = srv
+    .prefix_fallback(
+      &ctx,
+      "/close-fb",
+      async_handler(move |_, res| {
+        let _keep = Arc::clone(&close_fb_token);
+        async move {
+          res.status(200).text("f");
+          Ok(())
+        }
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+  let close_hook_token = Arc::new(());
+  let close_hook_weak = Arc::downgrade(&close_hook_token);
+  let _h = srv
+    .on_send(&ctx, move |_, _| {
+      let _keep = Arc::clone(&close_hook_token);
+      async move { Ok(()) }
+    })
+    .unwrap();
+  #[derive(Clone)]
+  struct CloseState(#[allow(dead_code)] Arc<()>);
+  let close_state_token = Arc::new(());
+  let close_state_weak = Arc::downgrade(&close_state_token);
+  srv.set_state(CloseState(close_state_token));
+
+  assert_eq!(inject_get(&srv, "/close-route").await.0, 200);
+  assert!(close_route_weak.upgrade().is_some());
+  assert!(close_fb_weak.upgrade().is_some());
+  assert!(close_hook_weak.upgrade().is_some());
+  assert!(close_state_weak.upgrade().is_some());
+
+  srv.close().await;
+  assert!(close_route_weak.upgrade().is_none(), "Server::close must drop route handlers");
+  assert!(close_fb_weak.upgrade().is_none(), "Server::close must drop fallback handlers");
+  assert!(close_hook_weak.upgrade().is_none(), "Server::close must drop global hooks");
+  assert!(close_state_weak.upgrade().is_none(), "Server::close must drop app state");
+  assert!(srv.routes().is_empty());
+  assert!(!srv.has_state::<CloseState>());
+  dispose(&ctx).await;
+}
+
+#[tokio::test]
+async fn dispose_and_close_immediately_drop_captured_state_on_idle_live_ntex_server() {
+  let (ctx, srv) = start_with(|c| c.workers = Some(2)).await;
+
+  // 1. Warm worker cache(s) with route requests, then dispose while workers are idle.
+  let route_token = Arc::new(());
+  let route_weak = Arc::downgrade(&route_token);
+  let route = get_sync(&srv, &ctx, "/live-drop-route", move |_, res| {
+    let _keep = &route_token;
+    res.text("live-ok");
+    Ok(())
+  });
+  for _ in 0..4 {
+    let r = send_get(&srv, "/live-drop-route").await;
+    assert_eq!((r.status, r.text().as_str()), (200, "live-ok"));
+  }
+  assert!(route_weak.upgrade().is_some());
+  route.dispose();
+  assert!(route_weak.upgrade().is_none(), "idle ntex worker cache must not retain disposed route state");
+
+  // 2. Warm worker cache(s) with fallback requests, then dispose while workers are idle.
+  let fb_token = Arc::new(());
+  let fb_weak = Arc::downgrade(&fb_token);
+  let fb = srv
+    .prefix_fallback(
+      &ctx,
+      "/live-drop-fb",
+      async_handler(move |_, res| {
+        let _keep = Arc::clone(&fb_token);
+        async move {
+          res.status(200).text("live-fb");
+          Ok(())
+        }
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+  for _ in 0..4 {
+    let r = send_get(&srv, "/live-drop-fb/x").await;
+    assert_eq!((r.status, r.text().as_str()), (200, "live-fb"));
+  }
+  assert!(fb_weak.upgrade().is_some());
+  fb.dispose();
+  assert!(fb_weak.upgrade().is_none(), "idle ntex worker cache must not retain disposed fallback state");
+
+  // Workers reload cleanly after weak snapshot upgrade returns None.
+  assert_eq!(send_get(&srv, "/live-drop-route").await.status, 404);
+  assert_eq!(send_get(&srv, "/live-drop-fb/x").await.status, 404);
+
+  // 3. Server::close drops all captured state even while Server and Context are still retained.
+  let close_route_token = Arc::new(());
+  let close_route_weak = Arc::downgrade(&close_route_token);
+  let _r = get_sync(&srv, &ctx, "/live-close-route", move |_, res| {
+    let _keep = &close_route_token;
+    res.text("live-close");
+    Ok(())
+  });
+  let close_fb_token = Arc::new(());
+  let close_fb_weak = Arc::downgrade(&close_fb_token);
+  let _f = srv
+    .prefix_fallback(
+      &ctx,
+      "/live-close-fb",
+      async_handler(move |_, res| {
+        let _keep = Arc::clone(&close_fb_token);
+        async move {
+          res.status(200).text("live-close-fb");
+          Ok(())
+        }
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+  assert_eq!(send_get(&srv, "/live-close-route").await.status, 200);
+  assert!(close_route_weak.upgrade().is_some());
+  assert!(close_fb_weak.upgrade().is_some());
+
+  srv.close().await;
+  assert!(close_route_weak.upgrade().is_none(), "Server::close must drop live route handlers");
+  assert!(close_fb_weak.upgrade().is_none(), "Server::close must drop live fallback handlers");
+  dispose(&ctx).await;
+}

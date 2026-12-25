@@ -9,7 +9,7 @@ use futures_util::{Stream, StreamExt};
 use ntex::http::{ConnectionType, HttpServiceConfig, KeepAlive};
 use ntex::web::{self, HttpResponse};
 use ntex::{SharedCfg, time::Seconds};
-use std::sync::{Arc, LazyLock, atomic::Ordering};
+use std::sync::{Arc, LazyLock, Weak, atomic::Ordering};
 use tokio::sync::{mpsc, oneshot};
 
 pub(super) fn run_ntex(
@@ -26,17 +26,23 @@ pub(super) fn run_ntex(
     let (scfg, sf) = (SharedCfg::new("cordis-server").add(hcfg), Arc::clone(&st));
     let mut b = web::HttpServer::new(async move |_| {
       let s = Arc::clone(&sf);
-      let cache = std::rc::Rc::new(std::cell::RefCell::new(s.load_dispatch_versioned()));
+      let cache = std::rc::Rc::new(std::cell::RefCell::new((0u64, Weak::<DispatchSnapshot>::new())));
       ntex::service::fn_service(move |r: ntex::http::Request| {
         let s = Arc::clone(&s);
         let snap = {
           let mut c = cache.borrow_mut();
           let dirty = s.dispatch_dirty.load(Ordering::Acquire);
           let ver = s.dispatch_ver.load(Ordering::Acquire);
-          if dirty || c.0 != ver {
-            *c = s.load_dispatch_versioned();
+          if !dirty
+            && c.0 == ver
+            && let Some(snap) = c.1.upgrade()
+          {
+            snap
+          } else {
+            let (next_ver, snap) = s.load_dispatch_versioned();
+            *c = (next_ver, Arc::downgrade(&snap));
+            snap
           }
-          Arc::clone(&c.1)
         };
         async move { Ok::<_, ntex::http::error::HttpError>(handle_ntex_request(s, snap, r).await) }
       })

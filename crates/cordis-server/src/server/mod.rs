@@ -167,13 +167,17 @@ impl ServerState {
     self.load_dispatch_versioned().1
   }
   fn update_dispatch<R>(&self, f: impl FnOnce(&mut DispatchMutable, &mut DispatchSnapshot) -> R) -> R {
-    let mut m = lock(&self.dispatch_write);
-    let mut next = (**read(&self.dispatch_pub)).clone();
-    Self::flush_dirty_locked(&mut m, &mut next);
-    let out = f(&mut m, &mut next);
-    *write(&self.dispatch_pub) = Arc::new(next);
-    self.dispatch_ver.fetch_add(1, Ordering::Release);
-    self.dispatch_dirty.store(false, Ordering::Release);
+    let (out, old_pub) = {
+      let mut m = lock(&self.dispatch_write);
+      let mut next = (**read(&self.dispatch_pub)).clone();
+      let out = f(&mut m, &mut next);
+      Self::flush_dirty_locked(&mut m, &mut next);
+      let old_pub = std::mem::replace(&mut *write(&self.dispatch_pub), Arc::new(next));
+      self.dispatch_ver.fetch_add(1, Ordering::Release);
+      self.dispatch_dirty.store(false, Ordering::Release);
+      (out, old_pub)
+    };
+    drop(old_pub);
     out
   }
   fn sync_hook_flags(&self, hooks: &GlobalHooks, next: &mut DispatchSnapshot) {
@@ -225,20 +229,20 @@ macro_rules! dispose_handle {
   };
 }
 dispose_handle!(HttpRoute, |st, id| {
-  let mut m = lock(&st.dispatch_write);
-  if m.routes.remove(id) {
-    m.routes_dirty = true;
-    st.dispatch_dirty.store(true, Ordering::Release);
-  }
+  st.update_dispatch(|m, _| {
+    if m.routes.remove(id) {
+      m.routes_dirty = true;
+    }
+  });
 });
 dispose_handle!(FallbackHandle, |st, id| {
-  let mut m = lock(&st.dispatch_write);
-  if m.fallbacks.fallbacks.remove(&id).is_some() {
-    m.fallbacks.index.remove(id);
-    m.fallbacks_dirty = true;
-    st.has_fallbacks.store(!m.fallbacks.fallbacks.is_empty(), Ordering::Release);
-    st.dispatch_dirty.store(true, Ordering::Release);
-  }
+  st.update_dispatch(|m, _| {
+    if m.fallbacks.fallbacks.remove(&id).is_some() {
+      m.fallbacks.index.remove(id);
+      m.fallbacks_dirty = true;
+      st.has_fallbacks.store(!m.fallbacks.fallbacks.is_empty(), Ordering::Release);
+    }
+  });
 });
 dispose_handle!(ServerHookHandle, |st, id| {
   st.remove_global_hook(id);
@@ -530,6 +534,19 @@ impl Server {
         let _ = tokio::task::spawn_blocking(move || h.join()).await;
       }
     }
+    let (old_write, old_pub) = {
+      let mut m = lock(&self.state.dispatch_write);
+      let old_write = std::mem::take(&mut *m);
+      let old_pub = std::mem::replace(&mut *write(&self.state.dispatch_pub), Arc::new(DispatchSnapshot::default()));
+      self.state.has_app_state.store(false, Ordering::Release);
+      self.state.has_global_hooks.store(false, Ordering::Release);
+      self.state.has_error_hooks.store(false, Ordering::Release);
+      self.state.has_fallbacks.store(false, Ordering::Release);
+      self.state.dispatch_dirty.store(false, Ordering::Release);
+      self.state.dispatch_ver.fetch_add(1, Ordering::Release);
+      (old_write, old_pub)
+    };
+    drop((old_write, old_pub));
   }
 }
 
