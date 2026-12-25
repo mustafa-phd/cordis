@@ -1,86 +1,9 @@
 use crate::{
-  escape::{first_mask_offset, has_zero_byte, splat},
-  sanitize::{has_ascii_prefix, is_boundary_byte, is_rawtext_or_rcdata_tag, is_tag_match, lower_ascii},
+  escape::{first_mask_offset, has_zero_byte},
+  sanitize::{classify_tag, has_ascii_prefix, is_boundary_byte, is_tag_match, lower_ascii},
 };
 use memchr::{memchr, memchr2, memchr3};
 use std::{borrow::Cow, prelude::v1::*};
-
-#[inline(always)]
-pub(crate) fn find_byte_fast(a: u8, hay: &[u8]) -> Option<usize> {
-  let sa = splat(a);
-  let limit = hay.len().min(32);
-  let (chunks, _) = hay[..limit].as_chunks::<8>();
-  let mut off = 0usize;
-  for chunk in chunks {
-    let m = has_zero_byte(u64::from_le_bytes(*chunk) ^ sa);
-    if m != 0 {
-      return Some(off + first_mask_offset(m));
-    }
-    off += 8;
-  }
-  if hay.len() <= 32 {
-    for (j, &c) in hay[off..].iter().enumerate() {
-      if c == a {
-        return Some(off + j);
-      }
-    }
-    None
-  } else {
-    memchr(a, &hay[off..]).map(|r| off + r)
-  }
-}
-
-#[inline(always)]
-pub(crate) fn find_byte2_fast(a: u8, b: u8, hay: &[u8]) -> Option<usize> {
-  let (sa, sb) = (splat(a), splat(b));
-  let limit = hay.len().min(32);
-  let (chunks, _) = hay[..limit].as_chunks::<8>();
-  let mut off = 0usize;
-  for chunk in chunks {
-    let w = u64::from_le_bytes(*chunk);
-    let m = has_zero_byte(w ^ sa) | has_zero_byte(w ^ sb);
-    if m != 0 {
-      return Some(off + first_mask_offset(m));
-    }
-    off += 8;
-  }
-  if hay.len() <= 32 {
-    for (j, &c) in hay[off..].iter().enumerate() {
-      if c == a || c == b {
-        return Some(off + j);
-      }
-    }
-    None
-  } else {
-    memchr2(a, b, &hay[off..]).map(|r| off + r)
-  }
-}
-
-#[inline(always)]
-pub(crate) fn find_byte3_fast(a: u8, b: u8, c: u8, hay: &[u8]) -> Option<usize> {
-  let (sa, sb, sc) = (splat(a), splat(b), splat(c));
-  let limit = hay.len().min(32);
-  let (chunks, _) = hay[..limit].as_chunks::<8>();
-  let mut off = 0usize;
-  for chunk in chunks {
-    let w = u64::from_le_bytes(*chunk);
-    let m = has_zero_byte(w ^ sa) | has_zero_byte(w ^ sb) | has_zero_byte(w ^ sc);
-    if m != 0 {
-      return Some(off + first_mask_offset(m));
-    }
-    off += 8;
-  }
-  if hay.len() <= 32 {
-    for (j, &ch) in hay[off..].iter().enumerate() {
-      if ch == a || ch == b || ch == c {
-        return Some(off + j);
-      }
-    }
-    None
-  } else {
-    memchr3(a, b, c, &hay[off..]).map(|r| off + r)
-  }
-}
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ScriptEsc(u8);
@@ -201,7 +124,7 @@ pub(crate) fn step_tag_attr_state(st: u8, c: u8) -> u8 {
 }
 
 #[inline]
-pub(crate) fn is_self_closing_before_gt(st: u8, seg: &[u8]) -> bool {
+fn is_self_closing_before_gt(st: u8, seg: &[u8]) -> bool {
   if seg.is_empty() {
     return st == 6;
   }
@@ -220,7 +143,7 @@ pub(crate) fn is_self_closing_before_gt(st: u8, seg: &[u8]) -> bool {
 }
 
 #[inline]
-pub(crate) fn advance_tag_state_no_eq(mut st: u8, mut seg: &[u8]) -> u8 {
+fn advance_tag_state_no_eq(mut st: u8, mut seg: &[u8]) -> u8 {
   if seg.is_empty() {
     return st;
   }
@@ -276,7 +199,7 @@ pub fn html_tag_name_len(s: &str) -> usize {
 #[inline]
 fn skip_quoted_string(bytes: &[u8], q: u8, mut cur: usize) -> Option<usize> {
   loop {
-    let off = find_byte2_fast(q, b'\\', &bytes[cur..])?;
+    let off = memchr2(q, b'\\', &bytes[cur..])?;
     cur += off;
     if bytes[cur] == b'\\' {
       cur += 2;
@@ -367,6 +290,77 @@ pub fn find_closing_brace(text: &str) -> Option<usize> {
   None
 }
 
+pub(crate) enum TagScanStop {
+  Gt(usize, bool),
+  Quote(usize, u8),
+  Lt(usize),
+  Brace(usize),
+  Eof,
+}
+
+#[inline(always)]
+pub(crate) fn scan_tag_unquoted_kernel<const STOP_LT: bool, const STOP_BRACE: bool>(b: &[u8], mut p: usize, st: &mut u8) -> TagScanStop {
+  while p < b.len() {
+    if *st == 4 {
+      while p < b.len() && b[p].is_ascii_whitespace() {
+        p += 1;
+      }
+      if p >= b.len() {
+        return TagScanStop::Eof;
+      }
+      match b[p] {
+        b'>' => return TagScanStop::Gt(p, false),
+        b'<' if STOP_LT => return TagScanStop::Lt(p),
+        b'{' if STOP_BRACE => return TagScanStop::Brace(p),
+        c @ (b'"' | b'\'') => {
+          let closed = if STOP_LT { memchr2(b'<', c, &b[p + 1..]).filter(|&rel| b[p + 1 + rel] == c) } else { memchr(c, &b[p + 1..]) };
+          if let Some(q_rel) = closed {
+            *st = 1;
+            p += q_rel + 2;
+            continue;
+          }
+          return TagScanStop::Quote(p, c);
+        }
+        _ => {
+          *st = 5;
+          p += 1;
+        }
+      }
+      continue;
+    }
+    let rel = if STOP_LT {
+      memchr3(b'>', b'<', b'=', &b[p..])
+    } else if STOP_BRACE {
+      memchr3(b'>', b'=', b'{', &b[p..])
+    } else {
+      memchr2(b'>', b'=', &b[p..])
+    };
+    let Some(rel) = rel else {
+      if STOP_LT {
+        *st = advance_tag_state_no_eq(*st, &b[p..]);
+      }
+      return TagScanStop::Eof;
+    };
+    let pos = p + rel;
+    match b[pos] {
+      b'>' => {
+        let self_closing = if pos > p && b[pos - 1] != b'/' { false } else { is_self_closing_before_gt(*st, &b[p..pos]) };
+        return TagScanStop::Gt(pos, self_closing);
+      }
+      b'<' if STOP_LT => {
+        *st = advance_tag_state_no_eq(*st, &b[p..pos]);
+        return TagScanStop::Lt(pos);
+      }
+      b'{' if STOP_BRACE => return TagScanStop::Brace(pos),
+      _ => {
+        *st = if matches!(*st, 1..=3) && pos > p && !b[pos - 1].is_ascii_whitespace() && b[pos - 1] != b'/' { 4 } else { step_tag_attr_state(advance_tag_state_no_eq(*st, &b[p..pos]), b'=') };
+        p = pos + 1;
+      }
+    }
+  }
+  TagScanStop::Eof
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TagOpenError {
   UnclosedQuote(usize),
@@ -393,74 +387,21 @@ fn scan_tag_open_inner<const HAS_BRACE: bool>(s: &str, brace_hook: Option<fn(&st
     }
     p += 1;
   }
-  while p < b.len() {
-    if st == 4 {
-      while p < b.len() && b[p].is_ascii_whitespace() {
-        p += 1;
-      }
-      if p >= b.len() {
-        return Err(TagOpenError::UnclosedTag);
-      }
-      match b[p] {
-        b'>' => return Ok((&s[..p], &s[p + 1..], false)),
-        c @ (b'"' | b'\'') => {
-          p = p + memchr(c, &b[p + 1..]).ok_or(TagOpenError::UnclosedQuote(p))? + 2;
-          st = 1;
-        }
-        b'{' if HAS_BRACE => {
-          let Some(hook) = brace_hook else { unreachable!() };
-          p += 2 + hook(&s[p + 1..]).ok_or(TagOpenError::UnbalancedBrace(p))?;
-          st = 1;
-        }
-        _ => {
-          st = 5;
-          p += 1;
-        }
-      }
-      continue;
-    }
-    let rel = if HAS_BRACE { memchr3(b'>', b'=', b'{', &b[p..]) } else { memchr2(b'>', b'=', &b[p..]) }.ok_or(TagOpenError::UnclosedTag)?;
-    let pos = p + rel;
-    match b[pos] {
-      b'>' => {
-        let self_closing = if pos > p && b[pos - 1] != b'/' { false } else { is_self_closing_before_gt(st, &b[p..pos]) };
+  loop {
+    match scan_tag_unquoted_kernel::<false, HAS_BRACE>(b, p, &mut st) {
+      TagScanStop::Gt(pos, self_closing) => {
         let end = if self_closing { pos - 1 } else { pos };
         return Ok((&s[..end], &s[pos + 1..], self_closing));
       }
-      b'{' if HAS_BRACE => {
+      TagScanStop::Quote(pos, _) => return Err(TagOpenError::UnclosedQuote(pos)),
+      TagScanStop::Brace(pos) => {
         let Some(hook) = brace_hook else { unreachable!() };
         p = pos + 2 + hook(&s[pos + 1..]).ok_or(TagOpenError::UnbalancedBrace(pos))?;
         st = 1;
       }
-      _ => {
-        st = if matches!(st, 1..=3) && pos > p && !b[pos - 1].is_ascii_whitespace() && b[pos - 1] != b'/' { 4 } else { step_tag_attr_state(advance_tag_state_no_eq(st, &b[p..pos]), b'=') };
-        p = pos + 1;
-        if st == 4 {
-          match b.get(p) {
-            Some(&c @ (b'"' | b'\'')) => {
-              p = p + memchr(c, &b[p + 1..]).ok_or(TagOpenError::UnclosedQuote(p))? + 2;
-              st = 1;
-            }
-            Some(&b'{') if HAS_BRACE => {
-              let Some(hook) = brace_hook else { unreachable!() };
-              p += 2 + hook(&s[p + 1..]).ok_or(TagOpenError::UnbalancedBrace(p))?;
-              st = 1;
-            }
-            Some(&b'>') => return Ok((&s[..p], &s[p + 1..], false)),
-            Some(&ch) if !ch.is_ascii_whitespace() => {
-              st = 5;
-              p += 1;
-              if b.get(p) == Some(&b'>') {
-                return Ok((&s[..p], &s[p + 1..], false));
-              }
-            }
-            _ => {}
-          }
-        }
-      }
+      TagScanStop::Lt(_) | TagScanStop::Eof => return Err(TagOpenError::UnclosedTag),
     }
   }
-  Err(TagOpenError::UnclosedTag)
 }
 
 /// Scans an HTML or component start-tag header starting immediately after `<` (or `<TagName`),
@@ -506,9 +447,25 @@ pub fn scan_markup_decl(src: &str) -> Option<usize> {
   }
 }
 
+fn decode_named_entity(ent: &str) -> Option<char> {
+  match lower_ascii(ent, &mut [0; 16])? {
+    b"amp" => Some('&'),
+    b"lt" => Some('<'),
+    b"gt" => Some('>'),
+    b"quot" => Some('"'),
+    b"apos" => Some('\''),
+    b"colon" => Some(':'),
+    b"tab" => Some('\t'),
+    b"newline" => Some('\n'),
+    b"sol" => Some('/'),
+    b"bsol" => Some('\\'),
+    _ => None,
+  }
+}
+
 /// Decodes HTML numeric character references and common named entities.
 pub fn decode_entities(s: &str) -> Cow<'_, str> {
-  let Some(first) = find_byte_fast(b'&', s.as_bytes()) else {
+  let Some(first) = memchr(b'&', s.as_bytes()) else {
     return Cow::Borrowed(s);
   };
   let mut out = String::with_capacity(s.len());
@@ -525,45 +482,13 @@ pub fn decode_entities(s: &str) -> Cow<'_, str> {
       } else {
         out.push('&');
       }
+    } else if let Some((e, c)) = rb[..rb.len().min(8)].iter().position(|&b| b == b';').and_then(|e| decode_named_entity(&r[..e]).map(|ch| (e, ch))) {
+      out.push(c);
+      r = &r[e + 1..];
     } else {
-      let end = rb[..rb.len().min(8)].iter().position(|&b| b == b';');
-      let decoded = end.and_then(|e| {
-        let ent = &rb[..e];
-        let c = match ent {
-          b"amp" => Some('&'),
-          b"lt" => Some('<'),
-          b"gt" => Some('>'),
-          b"quot" => Some('"'),
-          b"apos" => Some('\''),
-          b"colon" => Some(':'),
-          b"tab" => Some('\t'),
-          b"newline" => Some('\n'),
-          b"sol" => Some('/'),
-          b"bsol" => Some('\\'),
-          _ => lower_ascii(&r[..e], &mut [0; 16]).and_then(|l| match l {
-            b"amp" => Some('&'),
-            b"lt" => Some('<'),
-            b"gt" => Some('>'),
-            b"quot" => Some('"'),
-            b"apos" => Some('\''),
-            b"colon" => Some(':'),
-            b"tab" => Some('\t'),
-            b"newline" => Some('\n'),
-            b"sol" => Some('/'),
-            b"bsol" => Some('\\'),
-            _ => None,
-          }),
-        };
-        c.map(|ch| (e, ch))
-      });
-      if let Some((e, c)) = decoded {
-        out.push(c);
-        r = &r[e + 1..];
-      } else {
-        out.push('&');
-      }
+      out.push('&');
     }
-    let Some(i) = find_byte_fast(b'&', r.as_bytes()) else {
+    let Some(i) = memchr(b'&', r.as_bytes()) else {
       out.push_str(r);
       break;
     };
@@ -652,28 +577,36 @@ pub fn find_raw_tag_close(src: &str, tag: &str) -> Option<(usize, usize)> {
   None
 }
 
-/// Finds the first real `</head>` closing tag in HTML data context, skipping HTML comments,
-/// markup declarations, quoted attribute values, and rawtext/RCDATA elements (`<script>`, `<style>`,
-/// `<textarea>`, `<title>`, `<xmp>`, `<iframe>`, `<noembed>`, `<noframes>`, `<noscript>`, `<plaintext>`).
-pub(crate) fn find_head_close(src: &str) -> Option<usize> {
+fn scan_html_data<T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize, usize) -> Option<T>) -> Option<T> {
   let b = src.as_bytes();
   let mut i = 0usize;
   while let Some(rel) = memchr(b'<', &b[i..]) {
     let pos = i + rel;
     match b.get(pos + 1).copied() {
-      Some(b'/') => match scan_close_tag_inner(&src[pos..], "head", false) {
-        CloseTagScan::Matched(_) => return Some(pos),
-        CloseTagScan::NoGt => return None,
-        CloseTagScan::NoMatch => {
-          if b.get(pos + 2).is_some_and(u8::is_ascii_alphabetic) {
-            let (_, rest, _) = scan_tag_open_with(&src[pos + 2..], None).ok()?;
-            i = src.len() - rest.len();
-          } else {
-            let gt = memchr(b'>', &b[pos + 2..])?;
-            i = pos + 2 + gt + 1;
+      Some(b'/') => {
+        if b.get(pos + 2).is_some_and(u8::is_ascii_alphabetic) {
+          let name_len = html_tag_name_len(&src[pos + 2..]);
+          let tag = &src[pos + 2..pos + 2 + name_len];
+          if classify_tag(tag).is_head() {
+            match scan_close_tag_inner(&src[pos..], "head", false) {
+              CloseTagScan::Matched(len) => {
+                if let Some(hit) = on_tag(false, tag, pos, pos + 2 + name_len, pos + len - 1) {
+                  return Some(hit);
+                }
+                i = pos + len;
+                continue;
+              }
+              CloseTagScan::NoGt => return None,
+              CloseTagScan::NoMatch => {}
+            }
           }
+          let (_, rest, _) = scan_tag_open_with(&src[pos + 2..], None).ok()?;
+          i = src.len() - rest.len();
+        } else {
+          let gt = memchr(b'>', &b[pos + 2..])?;
+          i = pos + 2 + gt + 1;
         }
-      },
+      }
       Some(b'!' | b'?') => {
         let len = scan_markup_decl(&src[pos..])?;
         i = pos + len;
@@ -681,10 +614,16 @@ pub(crate) fn find_head_close(src: &str) -> Option<usize> {
       Some(c) if c.is_ascii_alphabetic() => {
         let name_len = html_tag_name_len(&src[pos + 1..]);
         let tag = &src[pos + 1..pos + 1 + name_len];
-        let (_, rest, _) = scan_tag_open_with(&src[pos + 1..], None).ok()?;
+        let attr_start = pos + 1 + name_len;
+        let (attrs, rest, _) = scan_tag_open_with(&src[attr_start..], None).ok()?;
+        let attr_end = attr_start + attrs.len();
+        if let Some(hit) = on_tag(true, tag, pos, attr_start, attr_end) {
+          return Some(hit);
+        }
         let after_open = src.len() - rest.len();
-        if is_rawtext_or_rcdata_tag(tag) {
-          if tag.eq_ignore_ascii_case("plaintext") {
+        let flags = classify_tag(tag);
+        if flags.is_rawtext_or_rcdata() {
+          if flags.is_plaintext() {
             return None;
           }
           let (_, close_end) = find_raw_tag_close(&src[after_open..], tag)?;
@@ -697,6 +636,36 @@ pub(crate) fn find_head_close(src: &str) -> Option<usize> {
     }
   }
   None
+}
+
+/// Finds the first real `</head>` closing tag in HTML data context, skipping HTML comments,
+/// markup declarations, quoted attribute values, and rawtext/RCDATA elements (`<script>`, `<style>`,
+/// `<textarea>`, `<title>`, `<xmp>`, `<iframe>`, `<noembed>`, `<noframes>`, `<noscript>`, `<plaintext>`).
+pub(crate) fn find_head_close(src: &str) -> Option<usize> {
+  scan_html_data(src, |is_open, tag, pos, _, _| (!is_open && classify_tag(tag).is_head()).then_some(pos))
+}
+
+pub(crate) type TagAttrSpan = (usize, usize);
+
+/// Finds the attribute spans `(attr_start, attr_end)` of the first real `<html>` and `<body>`
+/// opening tags in HTML data context.
+pub(crate) fn find_root_open_tags(src: &str, want_html: bool, want_body: bool) -> (Option<TagAttrSpan>, Option<TagAttrSpan>) {
+  let (mut html_span, mut body_span) = (None, None);
+  let _ = scan_html_data(src, |is_open, tag, _, attr_start, attr_end| {
+    if is_open {
+      let flags = classify_tag(tag);
+      if want_html && html_span.is_none() && flags.is_html() {
+        html_span = Some((attr_start, attr_end));
+      } else if want_body && body_span.is_none() && flags.is_body() {
+        body_span = Some((attr_start, attr_end));
+      }
+      if (!want_html || html_span.is_some()) && (!want_body || body_span.is_some()) {
+        return Some(());
+      }
+    }
+    None
+  });
+  (html_span, body_span)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

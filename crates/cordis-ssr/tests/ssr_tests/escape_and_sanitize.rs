@@ -1740,3 +1740,74 @@ fn swar_le_word_decoding_avoids_big_endian_cross_byte_borrow() {
     assert_eq!(old_be_mycroft_off, 0, "BE + leading_zeros + Mycroft demonstrates false-positive offset 0 for {label}");
   }
 }
+
+#[test]
+fn root_attr_hoisting_sanitizes_xss_event_handlers_dom_clobbering_and_ignores_decoy_tags() {
+  // 1. Pre-flush splicing must block on* handlers, data-cordis*, invalid names, DOM-clobbering IDs, srcdoc, unsafe URLs, and escape quote breakouts
+  let malicious_page = document(
+    "en",
+    h("head").child(h("title").text("Sec")),
+    h("body").children([
+      html_attrs()
+        .attr("onclick", "alert(1)")
+        .attr("ONLOAD", "evil()")
+        .attr("data-cordis-island", "pwn")
+        .attr("bad name", "x")
+        .attr("id", "document")
+        .attr("name", "location")
+        .attr("srcdoc", "<script>alert(1)</script>")
+        .attr("data-quote", r#"" onmouseover="alert(1)"#)
+        .attr("dir", "rtl"),
+      body_attrs().attr("onmouseover", "alert(2)").attr("data-cordis-s", "0").attr("id", "window").attr("href", "javascript:alert(3)").attr("class", r#"safe" onclick="evil()"#),
+      h("p").text("ok"),
+    ]),
+  );
+  let out = render_sync(malicious_page);
+  for forbidden in [
+    r#" onclick=""#, r#" ONLOAD=""#, r#" onload=""#, r#" onmouseover=""#, "data-cordis-island", "data-cordis-s", "bad name", r#"id="document""#, r#"name="location""#, r#"id="window""#, "srcdoc=",
+    "javascript:",
+  ] {
+    assert!(!out.contains(forbidden), "forbidden payload {forbidden:?} leaked into output: {out}");
+  }
+  assert!(out.contains(r#"dir="rtl""#), "safe dir attr missing: {out}");
+  assert!(out.contains(r#"data-quote="&quot; onmouseover=&quot;alert(1)""#), "quote breakout not escaped: {out}");
+  assert!(out.contains(r#"class="safe&quot; onclick=&quot;evil()""#), "class quote breakout not escaped: {out}");
+
+  // 2. Root tag finder must ignore decoy <html>/<body> tags inside comments, scripts, styles, titles, and quoted attributes
+  for (label, prefix, html_open, mid, body_open, suffix) in [
+    ("comment decoy", "<!doctype html><!-- <html class=\"fake\"><body> -->", "<html lang=\"en\">", "<head></head>", "<body>", "ok</body></html>"),
+    ("script decoy", "<!doctype html>", "<html lang=\"en\">", "<head><script>const s = \"<body class='fake'>\";</script></head>", "<body>", "ok</body></html>"),
+    ("style decoy", "<!doctype html>", "<html lang=\"en\">", "<head><style>/* <body> */</style></head>", "<body>", "ok</body></html>"),
+    ("title decoy", "<!doctype html>", "<html lang=\"en\">", "<head><title><body></title></head>", "<body>", "ok</body></html>"),
+    ("quoted attr decoy", "<!doctype html>", "<html lang=\"en\">", "<head><meta content=\"<body class='fake'>\"></head>", "<body>", "ok</body></html>"),
+  ] {
+    let raw_doc = format!("{prefix}{html_open}{mid}{body_open}{suffix}");
+    let rendered = render_sync(fragment([raw(raw_doc), html_attrs().attr("dir", "rtl"), body_attrs().attr("data-real", "1")]));
+    assert!(rendered.contains(&format!("{prefix}<html lang=\"en\" dir=\"rtl\">{mid}<body data-real=\"1\">{suffix}")), "decoy case {label} spliced into wrong tag: {rendered}");
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn late_suspense_root_attr_templates_block_xss_and_clobbering() {
+  use futures_util::StreamExt;
+  let page = document(
+    "en",
+    h("head").child(h("title").text("LateSec")),
+    h("body").child(suspense("wait", async {
+      fragment([
+        html_attrs().attr("onclick", "alert(1)").attr("data-cordis-x", "1").attr("id", "document").attr("dir", "rtl"),
+        body_attrs().attr("onload", "evil()").attr("data-quote", r#"" onload="x"#).attr("class", "ok"),
+        h("p").text("done"),
+      ])
+    })),
+  );
+  let mut s = render_stream_with_options(page, RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled));
+  let _shell = s.next().await.unwrap().unwrap();
+  let deferred = s.next().await.unwrap().unwrap();
+  for forbidden in [r#" onclick=""#, r#" onload=""#, "data-cordis-x", r#"id="document""#] {
+    assert!(!deferred.contains(forbidden), "late template leaked {forbidden:?}: {deferred}");
+  }
+  assert!(deferred.contains(r#"<template id="cordis-ha-0"><i dir="rtl"></i></template>"#), "missing sanitized late html template: {deferred}");
+  assert!(deferred.contains(r#"<template id="cordis-ba-0"><i data-quote="&quot; onload=&quot;x" class="ok"></i></template>"#), "missing sanitized late body template: {deferred}");
+}

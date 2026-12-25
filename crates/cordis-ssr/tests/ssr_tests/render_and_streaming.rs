@@ -3487,3 +3487,249 @@ async fn head_hoisting_csp_script_protection_holds_across_streaming_modes() {
   let buffered = render_to_string_with_options(make_page(), &RenderOptions::new().with_nonce("sec-123")).await.expect("buffered ok");
   assert!(buffered.contains(want_head), "buffered render spliced into script: {buffered}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn pre_encode_byte_budget_enforced_for_islands_and_element_attrs_with_exact_boundary() {
+  async fn assert_limit_err(tree: Html, o: RenderOptions, skip_first: bool) {
+    let mut s = render_stream_with_options(tree, o.clone());
+    if skip_first {
+      let _ = next_ok(&mut s).await;
+    }
+    let mut saw_limit = false;
+    while let Some(item) = s.next().await {
+      if let Err(SsrError::Limit(_)) = item {
+        saw_limit = true;
+        break;
+      }
+    }
+    assert!(saw_limit, "expected SsrError::Limit in stream (mode={:?}, max={:?})", o.streaming_mode, o.max_output_bytes);
+  }
+
+  let no_nonce = no_nonce_opts();
+
+  // 1. Exact max_output_bytes boundary passes (exact.len() succeeds, exact.len() - 1 fails)
+  type Case = (&'static str, fn() -> Html);
+  let exact_cases: [Case; 6] = [
+    ("island no directive", || island("Counter", vec![1u8, 2, 3, 4, 5], None, h("span").text("ok"))),
+    ("island with directive & module_url", || {
+      Html::Island(Box::new(Island {
+        name: Cow::Borrowed("Widget"),
+        props: vec![9u8; 17],
+        directive: Some(ClientDirective::Visible(None)),
+        module_url: Some(Cow::Borrowed("/assets/widget.js")),
+        child: h("b").text("hi"),
+        fallback: None,
+      }))
+    }),
+    ("element plain attrs", || h("div").attr("data-a", "hello").attr("data-b", "world").text("x")),
+    ("element url attr", || h("a").attr("href", "https://example.com/a?b=1&c=2").text("link")),
+    ("element dom-id attr", || h("section").attr("id", "hero-1").text("s")),
+    ("element srcset attr", || h("img").attr("srcset", "/a.png 1x, https://cdn.example/b.png 2x")),
+  ];
+  for (label, make_tree) in exact_cases {
+    let exact = render_to_string_with_options(make_tree(), &no_nonce).await.expect("unbounded render ok");
+    let pass_opts = no_nonce.clone().with_max_output_bytes(Some(exact.len()));
+    let got = render_to_string_with_options(make_tree(), &pass_opts).await.unwrap_or_else(|e| panic!("{label}: exact budget {} failed: {e}", exact.len()));
+    assert_eq!(got, exact, "{label}: exact budget output mismatch");
+
+    let fail_opts = no_nonce.clone().with_max_output_bytes(Some(exact.len() - 1));
+    let err = render_to_string_with_options(make_tree(), &fail_opts).await.expect_err(&format!("{label}: budget {} should fail", exact.len() - 1));
+    assert!(matches!(err, SsrError::Limit(_)), "{label}: expected SsrError::Limit, got {err:?}");
+  }
+
+  // 2. Oversized Html::Island props rejected before base64 encoding across buffered, OutOfOrder, InOrder, and template-scanned OOO slot
+  let big_island = || island("Huge", vec![0xAB; 4096], Some(ClientDirective::Load), h("span").text("x"));
+  let small_cap = no_nonce.clone().with_max_output_bytes(Some(512));
+  assert!(matches!(render_to_string_with_options(big_island(), &small_cap).await, Err(SsrError::Limit(_))));
+  assert_limit_err(big_island(), small_cap.clone(), false).await;
+  assert_limit_err(big_island(), in_order_opts(ErrorMode::Fallback).with_max_output_bytes(Some(512)), false).await;
+  assert_limit_err(h("div").child(suspense("wait", async move { big_island() })), no_nonce.clone().with_max_output_bytes(Some(3200)), true).await;
+
+  // 3. Large single, cumulative, and srcset element attrs rejected across buffered, OutOfOrder, InOrder, and template-scanned OOO slot
+  let big_attr = || h("div").attr("data-payload", "a".repeat(2048));
+  let cumulative_attrs = || {
+    let mut el = h("div");
+    for i in 0..40 {
+      el = el.attr(format!("data-k{i}"), "v".repeat(64));
+    }
+    el
+  };
+  let big_srcset = || {
+    let mut srcset = String::new();
+    for i in 0..80 {
+      if i > 0 {
+        srcset.push_str(", ");
+      }
+      srcset.push_str(&format!("/img/photo-{i:03}.webp {}w", (i + 1) * 100));
+    }
+    h("img").attr("srcset", srcset)
+  };
+  for (make_tree, ooo_cap) in [(big_attr as fn() -> Html, 3200usize), (cumulative_attrs as fn() -> Html, 3200usize), (big_srcset as fn() -> Html, 3200usize)] {
+    assert!(matches!(render_to_string_with_options(make_tree(), &small_cap).await, Err(SsrError::Limit(_))));
+    assert_limit_err(make_tree(), small_cap.clone(), false).await;
+    assert_limit_err(make_tree(), in_order_opts(ErrorMode::Fallback).with_max_output_bytes(Some(512)), false).await;
+    assert_limit_err(h("div").child(suspense("wait", async move { make_tree() })), no_nonce.clone().with_max_output_bytes(Some(ooo_cap)), true).await;
+  }
+
+  // 4. Blocked attrs, blocked DomId values, and sanitized javascript: URLs do not inflate byte budget
+  let huge_js_url = format!("javascript:{}", "x".repeat(4096));
+  let filtered_el = h("a")
+    .attr("onclick", "alert(1)".repeat(500))
+    .attr("data-cordis-secret", "y".repeat(2000))
+    .attr("bad attr name", "z".repeat(2000))
+    .attr("id", "window")
+    .attr("name", "cordis-s-0")
+    .attr("href", huge_js_url)
+    .text("ok");
+  let expected = r#"<a href="about:blank">ok</a>"#;
+  let tight = no_nonce.clone().with_max_output_bytes(Some(expected.len()));
+  let rendered = render_to_string_with_options(filtered_el, &tight).await.expect("blocked attrs & sanitized url must fit exact budget");
+  assert_eq!(rendered, expected);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn root_html_and_body_attr_hoisting_across_modes_hooks_blocking_and_suspense() {
+  // 1. Sync, buffered, OutOfOrder, and InOrder hoisting: lang override, dir, data-theme, class append
+  let make_shell_page = || {
+    fragment([
+      raw(r#"<!doctype html><html lang="en" class="base"><head><title>Hoist</title></head><body class="shell">"#),
+      html_attrs().attr("lang", "ar").attr("dir", "rtl").attr("class", "dark").attr("data-theme", "midnight"),
+      body_attrs().attr("class", "page-home").attr("data-section", "docs"),
+      html_attrs().attr("class", "contrast"),
+      h("main").text("hello"),
+      raw("</body></html>"),
+    ])
+  };
+  let expected_html_tag = r#"<html lang="ar" class="base dark contrast" dir="rtl" data-theme="midnight">"#;
+  let expected_body_tag = r#"<body class="shell page-home" data-section="docs">"#;
+
+  let sync_out = render_sync(make_shell_page());
+  assert!(sync_out.contains(expected_html_tag), "sync missing html tag: {sync_out}");
+  assert!(sync_out.contains(expected_body_tag), "sync missing body tag: {sync_out}");
+
+  let buffered_out = render_to_string_with_options(make_shell_page(), &no_nonce_opts()).await.expect("buffered ok");
+  assert_eq!(buffered_out, sync_out);
+
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let o = no_nonce_opts().with_streaming_mode(mode);
+    let streamed = collect_stream_str(make_shell_page(), Some(o)).await;
+    assert_eq!(streamed, sync_out, "mode {mode:?} mismatch");
+  }
+
+  // 2. RenderHead sync & async hooks returning html_attrs() / body_attrs()
+  let mut rh = RenderHead::new();
+  rh.register_fn(|_p| vec![html_attrs().attr("dir", "rtl").attr("class", "from-sync-hook")]);
+  rh.register_async_fn(|_p| async { vec![body_attrs().attr("data-hook", "async").attr("class", "hydrated")] });
+  let wrapped = rh.document_async("en", &PageInfo::new("/ar", "Hooks"), h("body").child(h("p").text("body"))).await;
+  let hook_out = render_to_string_with_options(wrapped, &no_nonce_opts()).await.expect("hook render ok");
+  assert!(hook_out.contains(r#"<html lang="en" dir="rtl" class="from-sync-hook">"#), "missing hook html attrs: {hook_out}");
+  assert!(hook_out.contains(r#"<body data-hook="async" class="hydrated">"#), "missing hook body attrs: {hook_out}");
+
+  // 3. Html::Blocking hoisting via prepare_stream_with_options
+  let blocking_doc =
+    doc([h("title").text("Blocking")], [blocking(async { fragment([html_attrs().attr("lang", "fr").attr("data-mode", "blocking"), body_attrs().attr("class", "ready"), h("p").text("loaded")]) })]);
+  let prepared = prepare_stream_with_options(blocking_doc, no_nonce_opts()).await.expect("prepare ok");
+  let mut blocking_out = String::new();
+  drain_stream(&mut prepared.into_stream(), &mut blocking_out).await;
+  assert!(blocking_out.contains(r#"<html lang="fr" data-mode="blocking">"#), "missing blocking html attrs: {blocking_out}");
+  assert!(blocking_out.contains(r#"<body class="ready">"#), "missing blocking body attrs: {blocking_out}");
+
+  // 4. Late Html::Suspense root attrs in OutOfOrder + Node VM verification of swap_runtime.js
+  let ooo_late_doc = doc(
+    [h("title").text("Late")],
+    [suspense("loading", async {
+      fragment([html_attrs().attr("dir", "rtl").attr("class", "late-html").attr("data-theme", "night"), body_attrs().attr("class", "late-body").attr("data-ready", "true"), h("p").text("resolved")])
+    })],
+  );
+  let mut ooo_stream = render_stream_with_options(ooo_late_doc, no_nonce_opts());
+  let shell = next_ok(&mut ooo_stream).await;
+  let deferred = next_ok(&mut ooo_stream).await;
+  assert!(ooo_stream.next().await.is_none());
+  assert!(shell.contains(r#"<html lang="en">"#), "shell must stay untouched before suspense resolves: {shell}");
+  assert!(deferred.contains(r#"<template id="cordis-ha-0"><i dir="rtl" class="late-html" data-theme="night"></i></template>"#), "missing html attr template: {deferred}");
+  assert!(deferred.contains(r#"<template id="cordis-ba-0"><i class="late-body" data-ready="true"></i></template>"#), "missing body attr template: {deferred}");
+
+  // Execute swap_runtime.js in Node VM under DOM clobbering to verify ma() merges class and overwrites other attrs
+  const ROOT_ATTR_VM_JS: &str = r#"
+const swapJs = process.env.CORDIS_SWAP_JS;
+const realById = new Map();
+function makeEl(initAttrs = {}) {
+  const attrs = { ...initAttrs };
+  return {
+    _attrs: attrs,
+    style: {},
+    get attributes() { return Object.entries(attrs).map(([name, value]) => ({ name, value })); },
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
+    setAttribute(k, v) { attrs[k] = String(v); },
+    appendChild() {},
+    remove() {},
+  };
+}
+const htmlEl = makeEl({ lang: 'en', class: 'base' });
+const bodyEl = makeEl({ class: 'shell' });
+const headEl = { firstElementChild: null, appendChild() {} };
+const currentScript = { remove() {} };
+class Document {}
+Object.defineProperties(Document.prototype, {
+  documentElement: { get() { return htmlEl; }, configurable: true },
+  body: { get() { return bodyEl; }, configurable: true },
+  head: { get() { return headEl; }, configurable: true },
+  activeElement: { get() { return null; }, configurable: true },
+  currentScript: { get() { return currentScript; }, configurable: true },
+});
+Document.prototype.getElementById = (id) => realById.get(id) || null;
+Document.prototype.createElement = () => makeEl();
+const doc = new Document();
+// Clobber own properties on document to ensure prototype getters are used
+Object.defineProperty(doc, 'documentElement', { value: { tagName: 'IMG' }, configurable: true });
+Object.defineProperty(doc, 'body', { value: { tagName: 'IMG' }, configurable: true });
+let haRemoved = false, baRemoved = false;
+realById.set('cordis-ha-0', { content: { firstElementChild: makeEl({ dir: 'rtl', class: 'late-html', 'data-theme': 'night' }) }, remove() { haRemoved = true; } });
+realById.set('cordis-ba-0', { content: { firstElementChild: makeEl({ class: 'late-body', 'data-ready': 'true' }) }, remove() { baRemoved = true; } });
+realById.set('cordis-c-0', { content: { querySelector: () => null, firstElementChild: null }, remove() {} });
+const endComment = { nodeType: 8, nodeValue: '/cordis-s-0', nextSibling: null, remove() {} };
+realById.set('cordis-s-0', { nextSibling: endComment, replaceWith() {} });
+const sandbox = { console, Object, Document, document: doc, setTimeout: (fn) => fn() };
+sandbox.window = sandbox;
+vm.runInNewContext(swapJs, sandbox);
+sandbox.$cordisRC(0);
+assert.equal(haRemoved, true);
+assert.equal(baRemoved, true);
+assert.equal(htmlEl.getAttribute('lang'), 'en');
+assert.equal(htmlEl.getAttribute('dir'), 'rtl');
+assert.equal(htmlEl.getAttribute('class'), 'base late-html');
+assert.equal(htmlEl.getAttribute('data-theme'), 'night');
+assert.equal(htmlEl.getAttribute('id'), null);
+assert.equal(bodyEl.getAttribute('class'), 'shell late-body');
+assert.equal(bodyEl.getAttribute('data-ready'), 'true');
+assert.equal(bodyEl.getAttribute('id'), null);
+"#;
+  let script_start = shell.find("<script>").expect("swap runtime script start") + "<script>".len();
+  let script_end = shell[script_start..].find("</script>").expect("swap runtime script end") + script_start;
+  run_node_vm(ROOT_ATTR_VM_JS, &[("CORDIS_SWAP_JS", &shell[script_start..script_end])]);
+
+  // 5. Post-flush InOrder late suspense root attrs emit merge template + script
+  let io_late_doc = doc([h("title").text("IO Late")], [suspense("loading", async { fragment([html_attrs().attr("dir", "rtl"), body_attrs().attr("data-io", "1"), h("p").text("done")]) })]);
+  let io_streamed = collect_stream_str(io_late_doc, Some(in_order_opts(ErrorMode::Fallback))).await;
+  assert!(io_streamed.contains(r#"<template id="cordis-ha-"#) && io_streamed.contains(r#"dir="rtl""#), "missing in-order html attr patch: {io_streamed}");
+  assert!(io_streamed.contains(r#"<template id="cordis-ba-"#) && io_streamed.contains(r#"data-io="1""#), "missing in-order body attr patch: {io_streamed}");
+
+  // 6. Fragment without <html>/<body> safely drops hoisted attributes without error or corruption
+  let frag_only = fragment([html_attrs().attr("dir", "rtl"), body_attrs().attr("class", "ignored"), h("div").text("fragment-only")]);
+  assert_eq!(render_sync(frag_only), "<div>fragment-only</div>");
+
+  // 7. Hoisted attribute cap (DEFAULT_MAX_HEAD_ELEMENTS) and max_output_bytes enforcement during splicing
+  let mut capped = html_attrs();
+  for i in 0..(DEFAULT_MAX_HEAD_ELEMENTS + 20) {
+    capped = capped.attr(format!("data-k{i}"), "1");
+  }
+  let capped_out = render_sync(body_doc([capped, h("p").text("ok")]));
+  assert!(capped_out.contains("data-k0=\"1\""), "first attr should be kept");
+  assert!(!capped_out.contains(&format!("data-k{}=\"1\"", DEFAULT_MAX_HEAD_ELEMENTS + 10)), "attrs beyond cap must be dropped");
+
+  let budget_doc = body_doc([html_attrs().attr("data-big", "x".repeat(256)), h("p").text("ok")]);
+  let budget_err = render_to_string_with_options(budget_doc, &no_nonce_opts().with_max_output_bytes(Some(128))).await;
+  assert!(matches!(budget_err, Err(SsrError::Limit(_))), "root attr splicing must enforce max_output_bytes: {budget_err:?}");
+}

@@ -33,11 +33,6 @@ pub(crate) fn write_attr(o: &mut String, name: &str, val: &str) {
 const MASK_7F: u64 = 0x7F7F_7F7F_7F7F_7F7F;
 
 #[inline(always)]
-pub(crate) const fn splat(b: u8) -> u64 {
-  u64::from_ne_bytes([b; 8])
-}
-
-#[inline(always)]
 pub(crate) const fn has_zero_byte(x: u64) -> u64 {
   !(((x & MASK_7F) + MASK_7F) | x | MASK_7F)
 }

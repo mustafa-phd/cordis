@@ -513,7 +513,7 @@ const NAME_CHAR_LUT: [u8; 256] = {
 };
 
 #[inline]
-pub(crate) fn valid_name(n: &str) -> bool {
+fn valid_name(n: &str) -> bool {
   let b = n.as_bytes();
   !b.is_empty() && b.iter().all(|&c| NAME_CHAR_LUT[c as usize] != 0)
 }
@@ -578,6 +578,8 @@ impl TagFlags {
   const SPECIAL_TMPL: u8 = 1 << 3;
   const HEAD: u8 = 1 << 4;
   const PLAINTEXT: u8 = 1 << 5;
+  const HTML: u8 = 1 << 6;
+  const BODY: u8 = 1 << 7;
 
   #[inline]
   pub(crate) const fn is_valid(self) -> bool {
@@ -603,6 +605,14 @@ impl TagFlags {
   pub(crate) const fn is_plaintext(self) -> bool {
     (self.0 & Self::PLAINTEXT) != 0
   }
+  #[inline]
+  pub(crate) const fn is_html(self) -> bool {
+    (self.0 & Self::HTML) != 0
+  }
+  #[inline]
+  pub(crate) const fn is_body(self) -> bool {
+    (self.0 & Self::BODY) != 0
+  }
 }
 
 #[inline]
@@ -625,11 +635,13 @@ pub(crate) fn classify_tag(tag: &str) -> TagFlags {
     },
     4 => match b0 {
       b'h' if b.eq_ignore_ascii_case(b"head") => f |= TagFlags::HEAD,
+      b'h' if b.eq_ignore_ascii_case(b"html") => f |= TagFlags::HTML,
       b'm' if b.eq_ignore_ascii_case(b"meta") => f |= TagFlags::VOID,
       b'm' if b.eq_ignore_ascii_case(b"math") => f |= TagFlags::SPECIAL_TMPL,
       b'l' if b.eq_ignore_ascii_case(b"link") => f |= TagFlags::VOID,
       b'a' if b.eq_ignore_ascii_case(b"area") => f |= TagFlags::VOID,
       b'b' if b.eq_ignore_ascii_case(b"base") => f |= TagFlags::VOID,
+      b'b' if b.eq_ignore_ascii_case(b"body") => f |= TagFlags::BODY,
       _ => {}
     },
     5 => match b0 {
@@ -663,16 +675,8 @@ macro_rules! preds { ($($v:vis fn $f:ident($a:ident) = $e:expr;)*) => {$( $v fn 
 preds!(
   fn is_allowed_fragment_attr(n) = is_ascii_lower!(n, b"alt" | b"class" | b"href" | b"id" | b"rel" | b"role" | b"src" | b"srcset" | b"target" | b"title");
   fn is_safe_url_scheme(s) = is_ascii_lower!(s, b"http" | b"https" | b"mailto" | b"tel");
-  pub fn is_void_tag(t) = match t.len() {
-    2 => t.eq_ignore_ascii_case("br") || t.eq_ignore_ascii_case("hr"),
-    3 => matches!(t.as_bytes()[0] | 0x20, b'c' | b'i' | b'w') && (t.eq_ignore_ascii_case("col") || t.eq_ignore_ascii_case("img") || t.eq_ignore_ascii_case("wbr")),
-    4 => matches!(t.as_bytes()[0] | 0x20, b'a' | b'b' | b'l' | b'm') && (t.eq_ignore_ascii_case("area") || t.eq_ignore_ascii_case("base") || t.eq_ignore_ascii_case("link") || t.eq_ignore_ascii_case("meta")),
-    5 => matches!(t.as_bytes()[0] | 0x20, b'e' | b'i' | b't') && (t.eq_ignore_ascii_case("embed") || t.eq_ignore_ascii_case("input") || t.eq_ignore_ascii_case("track")),
-    6 => t.eq_ignore_ascii_case("source"),
-    _ => false,
-  };
+  pub fn is_void_tag(t) = classify_tag(t).is_void();
   pub fn is_raw_text_tag(t) = is_ascii_lower!(t, b"style" | b"script" | b"textarea" | b"title" | b"xmp" | b"noembed" | b"noframes" | b"plaintext");
-  pub(crate) fn is_rawtext_or_rcdata_tag(t) = is_ascii_lower!(t, b"textarea" | b"style" | b"script" | b"title" | b"xmp" | b"iframe" | b"noembed" | b"noframes" | b"noscript" | b"plaintext");
   pub fn is_url_attr(n) = is_ascii_lower!(n, b"src" | b"href" | b"cite" | b"data" | b"action" | b"poster" | b"formaction" | b"xlink:href" | b"background");
   pub fn is_event_handler_attr(n) = n.len() > 2 && n.as_bytes()[..2].eq_ignore_ascii_case(b"on");
   pub fn is_dom_id_attr(n) = n.eq_ignore_ascii_case("id") || n.eq_ignore_ascii_case("name");

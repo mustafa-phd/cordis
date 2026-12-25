@@ -44,6 +44,8 @@ pub enum Html {
   Suspense(Box<Html>, Option<Box<Html>>, BoxFuture<'static, Result<Html, SsrError>>),
   Blocking(Option<Box<Html>>, BoxFuture<'static, Result<Html, SsrError>>),
   Island(Box<Island>),
+  HtmlAttrs(Attrs),
+  BodyAttrs(Attrs),
   Empty,
 }
 
@@ -88,7 +90,7 @@ impl Drop for Html {
   #[inline]
   fn drop(&mut self) {
     match self {
-      Html::Empty | Html::Text(_) | Html::Raw(_) => {}
+      Html::Empty | Html::Text(_) | Html::Raw(_) | Html::HtmlAttrs(_) | Html::BodyAttrs(_) => {}
       Html::Element(_, _, v) | Html::Fragment(v) | Html::Head(v) if v.is_empty() => {}
       _ => self.drop_iterative(),
     }
@@ -183,9 +185,17 @@ pub fn meta(name: impl Into<Cow<'static, str>>, content: impl Into<Cow<'static, 
   h("meta").attr("name", name).attr("content", content)
 }
 
+pub fn html_attrs() -> Html {
+  Html::HtmlAttrs(Vec::new())
+}
+
+pub fn body_attrs() -> Html {
+  Html::BodyAttrs(Vec::new())
+}
+
 impl Html {
   pub fn attr(mut self, k: impl Into<Cow<'static, str>>, v: impl Into<Cow<'static, str>>) -> Self {
-    if let Html::Element(_, a, _) = &mut self {
+    if let Html::Element(_, a, _) | Html::HtmlAttrs(a) | Html::BodyAttrs(a) = &mut self {
       a.push((k.into(), v.into()));
     }
     self

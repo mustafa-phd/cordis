@@ -1,13 +1,11 @@
 use crate::{
   error::SsrError,
   escape::{escape_text, write_attr, write_escaped_attr, write_escaped_text},
-  head::{HeadCollector, HeadKeySet, SmallStringSet, collect_link_headers_from_nodes},
-  html::{Attrs, ClientDirective, Html, raw},
+  head::{AttrCollector, HeadCollector, HeadKeySet, SmallStringSet, collect_link_headers_from_nodes},
+  html::{Attrs, ClientDirective, Html, Island, raw},
   response::{DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_SUSPENSE_BOUNDARIES, ErrorFallback, ErrorMode, NoncePolicy, RenderOptions, ResponseMeta, StreamingMode, TimeoutFuture, require_script_nonce},
-  sanitize::{
-    AttrKind, classify_attr, classify_tag, has_ascii_prefix, is_blocked_fragment_id, is_rawtext_or_rcdata_tag, lower_ascii, sanitize_island_module_url, sanitize_url_slice, visit_sanitized_srcset_attr,
-  },
-  scan::find_head_close,
+  sanitize::{AttrKind, classify_attr, classify_tag, has_ascii_prefix, is_blocked_fragment_id, sanitize_island_module_url, sanitize_url_slice, visit_sanitized_srcset_attr},
+  scan::{decode_entities, find_head_close, find_root_open_tags, scan_html_attr_with},
   template_scan::TemplateScanState,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -29,8 +27,8 @@ use std::{
 
 pub const FALLBACK: &str = "<section role=\"alert\"><p>This section is temporarily unavailable.</p></section>";
 const CLOSING_TAIL: &str = "</body></html>";
-const SWAP_RUNTIME_BODY: &str = "window.$cordisRC=(function(){var dp=typeof Document==='function'&&Document.prototype,ge=dp&&dp.getElementById,ce=dp&&dp.createElement;function pg(p){var d=dp&&Object.getOwnPropertyDescriptor(dp,p);return d&&d.get?function(){return d.get.call(document);}:function(){return document[p];};}var gH=pg('head'),gB=pg('body'),gA=pg('activeElement'),gCS=pg('currentScript');function byId(id){return ge?ge.call(document,id):document.getElementById(id);}function mkEl(t){return ce?ce.call(document,t):document.createElement(t);}var hk;function k(e){var n=e.tagName;if(n==='TITLE')return 't';if(n==='META'){if(e.hasAttribute('charset'))return 'mc';var a=e.getAttribute('name');if(a!==null)return 'mn:'+a.toLowerCase();a=e.getAttribute('property');if(a!==null)return 'mp:'+a.toLowerCase();a=e.getAttribute('http-equiv');if(a!==null)return 'mh:'+a.toLowerCase();}if(n==='LINK'){var r=(e.getAttribute('rel')||'').toLowerCase();if(r==='canonical')return 'lc';var u=e.getAttribute('href');if(u!==null){if(r==='stylesheet')return 'e:s:'+u;if(r==='modulepreload')return 'e:m:'+u;if(r==='preload'){var t=e.getAttribute('as');return 'e:p:'+(t===null?'0':'1'+t.toLowerCase())+'\\x00'+u;}}}return '';}function mh(h){var hd=gH();if(!hd)return;if(!hk){hk=Object.create(null);for(var c=hd.firstElementChild;c;c=c.nextElementSibling){var y=k(c);if(y)hk[y]=c;}}while(h.content.firstChild){var n=h.content.firstChild;if(n.nodeType===1){var y=k(n);if(y){if(y.slice(0,2)==='e:'&&hk[y]){n.remove();continue;}var ex=hk[y];if(ex&&ex.parentNode){ex.replaceWith(n);hk[y]=n;continue;}hk[y]=n;}}hd.appendChild(n);}h.remove();}var s0=gCS();if(s0)s0.remove();return function(i){var h=byId('cordis-head-'+i);if(h)mh(h);var t=byId('cordis-c-'+i),s=byId('cordis-s-'+i);if(t&&s){var end='/cordis-s-'+i,a=gA(),f=false,n=s.nextSibling;while(n){if(n.nodeType===8&&n.nodeValue===end){n.remove();break;}if(a&&(n===a||(n.contains&&n.contains(a))))f=true;var nx=n.nextSibling;n.remove();n=nx;}var al=!!t.content.querySelector('[role=\"alert\"]'),e=null,fb=false;if(f){e=t.content.querySelector('a[href],button:not([disabled]),input:not([disabled]):not([type=\"hidden\"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex=\"-1\"])');if(!e){e=t.content.firstElementChild;fb=true;}}s.replaceWith(t.content);t.remove();if(e){if(fb)e.setAttribute('tabindex','-1');if(e.focus)e.focus({preventScroll:true});}var bd=gB();if(!al&&bd){var lr=byId('cordis-live');if(!lr){lr=mkEl('div');lr.id='cordis-live';lr.setAttribute('role','status');lr.setAttribute('aria-live','polite');lr.setAttribute('aria-atomic','true');lr.style.cssText='position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap';bd.appendChild(lr);}lr.textContent='';setTimeout(function(){lr.textContent='Content updated';},0);}}var cs=gCS();if(cs)cs.remove();};})();";
-const ISLAND_RUNTIME_BODY: &str = "if(!customElements.get('cordis-island')){(function(){var dp=typeof Document==='function'&&Document.prototype,ep=typeof EventTarget==='function'&&EventTarget.prototype,rsd=dp&&Object.getOwnPropertyDescriptor(dp,'readyState'),rs=rsd&&rsd.get?rsd.get.call(document):document.readyState,ael=ep&&ep.addEventListener,q=Object.create(null),im=Object.create(null);function ev(e,t,d){try{e.dispatchEvent(new CustomEvent(t,{bubbles:true,detail:d}));}catch(_){}}function enq(n,e){var s=q[n];if(!s)q[n]=s=new Set();s.add(e);e._p=n;}function deq(e){var n=e._p;if(n){var s=q[n];if(s){s.delete(e);if(!s.size)delete q[n];}e._p=null;}}function fl(n){var s=q[n];if(!s)return;delete q[n];s.forEach(function(e){e._p=null;if(e.isConnected)e._y();});}function wrap(r){return typeof Proxy==='function'?new Proxy(r,{set:function(t,k,v){t[k]=v;if(typeof v==='function')fl(k);return true;}}):r;}var b0=window.$cordisIslands;window.$cordisIslands=wrap(b0&&typeof b0==='object'?b0:Object.create(null));window.$cordisRegisterIsland=function(n,fn){var r=window.$cordisIslands;if(!r||typeof r!=='object')r=window.$cordisIslands=wrap(Object.create(null));r[n]=fn;if(typeof fn==='function')fl(n);};if(rs==='loading')(ael||document.addEventListener).call(document,'DOMContentLoaded',function(){var r=window.$cordisIslands;if(!r)return;var ks=Object.keys(q);for(var i=0;i<ks.length;i++){var k=ks[i];if(Object.prototype.hasOwnProperty.call(r,k)&&typeof r[k]==='function')fl(k);}},{once:true});customElements.define('cordis-island',class extends HTMLElement{connectedCallback(){if(this._h)return;this._x();deq(this);var t=this,c=t.getAttribute('data-cordis-client')||'load';if(c==='idle'){var to=Number(t.getAttribute('data-cordis-timeout'));if(window.requestIdleCallback){var i=requestIdleCallback(function(){t._y();},to>0&&isFinite(to)?{timeout:to}:undefined);t._c=function(){cancelIdleCallback(i);};}else{var i=setTimeout(function(){t._y();},1);t._c=function(){clearTimeout(i);};}}else if(c==='visible'){if(window.IntersectionObserver){var mg=t.getAttribute('data-cordis-margin');var o=new IntersectionObserver(function(es){for(var i=0;i<es.length;i++)if(es[i].isIntersecting){t._y();break;}},mg?{rootMargin:mg}:undefined);o.observe(t);t._c=function(){o.disconnect();};}else t._y();}else if(c==='media'){var mq=t.getAttribute('data-cordis-media');if(mq&&window.matchMedia){var m=matchMedia(mq);if(m.matches)t._y();else{var f=function(e){if(e.matches)t._y();};m.addEventListener('change',f);t._c=function(){m.removeEventListener('change',f);};}}else t._y();}else t._y();}disconnectedCallback(){this._x();deq(this);this._l=null;}_x(){if(this._c){this._c();this._c=null;}}_y(){if(this._h)return;this._x();var e=this,n=e.getAttribute('data-cordis-island'),r=window.$cordisIslands,fn=n&&r&&Object.prototype.hasOwnProperty.call(r,n)&&r[n];if(typeof fn==='function'){deq(e);if(!e.isConnected)return;e._h=1;try{var p=e.getAttribute('data-cordis-props'),b;if(p){var s=atob(p);b=new Uint8Array(s.length);for(var i=0;i<s.length;i++)b[i]=s.charCodeAt(i);}else b=new Uint8Array(0);var res=fn(e,b,{client:e.getAttribute('data-cordis-client'),media:e.getAttribute('data-cordis-media'),only:e.getAttribute('data-cordis-only'),margin:e.getAttribute('data-cordis-margin')});if(res&&typeof res.then==='function')res.then(function(){ev(e,'cordis:hydrate',{name:n});},function(err){ev(e,'cordis:hydrate-error',{name:n,error:err});});else ev(e,'cordis:hydrate',{name:n});}catch(err){ev(e,'cordis:hydrate-error',{name:n,error:err});}}else if(n&&e.isConnected){enq(n,e);var u=e.getAttribute('data-cordis-url');if(u&&e._l!==u){e._l=u;var pr=im[u];if(!pr)pr=im[u]=import(u).catch(function(err){delete im[u];throw err;});pr.then(function(m){e._l=null;if(e._h||!e.isConnected)return;var h=m&&(Object.prototype.hasOwnProperty.call(m,n)&&typeof m[n]==='function'?m[n]:typeof m.default==='function'?m.default:null);if(h){window.$cordisRegisterIsland(n,h);if(!e._h&&e.isConnected)e._y();}else{deq(e);ev(e,'cordis:hydrate-error',{name:n,error:new Error('Missing island handler: '+n)});}},function(err){e._l=null;if(e._h||!e.isConnected)return;deq(e);ev(e,'cordis:hydrate-error',{name:n,error:err});});}}}});})();}(function(){var dp=typeof Document==='function'&&Document.prototype,d=dp&&Object.getOwnPropertyDescriptor(dp,'currentScript'),cs=d&&d.get?d.get.call(document):document.currentScript;if(cs)cs.remove();})();";
+const SWAP_RUNTIME_BODY: &str = include_str!("swap_runtime.js");
+const ISLAND_RUNTIME_BODY: &str = include_str!("island_runtime.js");
 
 #[cfg(not(target_arch = "wasm32"))]
 type Deadline = Option<tokio::time::Instant>;
@@ -176,13 +174,10 @@ enum Seg {
   Html(String),
   Head(Vec<Html>),
   HeadTag(&'static str, Vec<Html>),
+  HtmlAttrs(Attrs),
+  BodyAttrs(Attrs),
   Slot(u64),
   CloseHeadTemplate(u64),
-}
-
-enum Mode<'a> {
-  Ooo(Option<&'a mut Pend>),
-  InOrder(&'a mut Vec<Seg>, &'a mut Pend),
 }
 
 enum DrainStop {
@@ -267,464 +262,527 @@ fn push_pend_item((v, nid): &mut Pend, err_fb: Option<Box<Html>>, content: SuspF
   })
 }
 
-fn walk_ooo_rec(mut node: Html, out: &mut String, head: &mut Option<&mut HeadState>, pend: &mut Option<&mut Pend>, has_island: &mut bool, budget: &mut WalkBudget, depth: usize) {
-  if !budget.check_bytes(out.len()) {
-    return;
-  }
-  if depth == 0 {
-    let mut st = vec![Frame::Node(node)];
-    walk(&mut st, out, head.as_deref_mut(), None, Mode::Ooo(pend.as_deref_mut()), has_island, budget);
-    return;
-  }
-  match &mut node {
-    Html::Empty => {}
-    Html::Text(t) => {
-      if !budget.check_bytes(out.len().saturating_add(t.len())) {
-        return;
+fn island_open_min_bytes(island: &Island) -> usize {
+  let mut n = 14usize.saturating_add(22).saturating_add(island.name.len());
+  if let Some(d) = island.directive.as_ref() {
+    n = n.saturating_add(22).saturating_add(d.as_str().len());
+    match d {
+      ClientDirective::Idle(Some(ms)) if *ms > 0 => {
+        n = n.saturating_add(23).saturating_add(ms.checked_ilog10().unwrap_or(0) as usize + 1);
       }
-      write_escaped_text(t, out);
-    }
-    Html::Raw(r) => {
-      if !budget.check_bytes(out.len().saturating_add(r.len())) {
-        return;
-      }
-      out.push_str(r);
-    }
-    Html::Fragment(v) => {
-      for child in std::mem::take(v) {
-        walk_ooo_rec(child, out, head, pend, has_island, budget, depth - 1);
-        if budget.err.is_some() {
-          return;
-        }
-      }
-    }
-    Html::Head(v) => {
-      let v = std::mem::take(v);
-      if let Some(hs) = head.as_deref_mut() {
-        hs.hoisted.extend(v);
-      } else {
-        let nodes = if v.len() <= 1 && v.first().is_none_or(|n| !matches!(n, Html::Fragment(_) | Html::Head(_))) {
-          v
-        } else {
-          let mut hc = HeadCollector::default();
-          hc.extend(v);
-          hc.0
-        };
-        for child in nodes {
-          walk_ooo_rec(child, out, head, pend, has_island, budget, depth - 1);
-          if budget.err.is_some() {
-            return;
-          }
-        }
-      }
-    }
-    Html::Element(tag, attrs, ch) => {
-      let tag = *tag;
-      let flags = classify_tag(tag);
-      if !flags.is_valid() {
-        for child in std::mem::take(ch) {
-          walk_ooo_rec(child, out, head, pend, has_island, budget, depth - 1);
-          if budget.err.is_some() {
-            return;
-          }
-        }
-        return;
-      }
-      out.push('<');
-      out.push_str(tag);
-      if !attrs.is_empty() {
-        write_elem_attrs(attrs, out);
-      }
-      out.push('>');
-      if !flags.is_void() {
-        let ch = std::mem::take(ch);
-        if flags.is_head()
-          && let Some(hs) = head.as_deref_mut()
-        {
-          hs.hoisted.extend(ch);
-          if hs.pre.is_none() {
-            budget.base_bytes = budget.base_bytes.saturating_add(out.len());
-            hs.pre = Some(take_prefix_keeping_cap(out));
-          }
-          out.push_str("</");
-          out.push_str(tag);
-          out.push('>');
-        } else {
-          let entered_raw = pend.is_some() && flags.is_rawtext_or_rcdata();
-          if entered_raw {
-            budget.rawtext_depth += 1;
-          }
-          for child in ch {
-            walk_ooo_rec(child, out, head, pend, has_island, budget, depth - 1);
-            if budget.err.is_some() {
-              if entered_raw {
-                budget.rawtext_depth = budget.rawtext_depth.saturating_sub(1);
-              }
-              return;
-            }
-          }
-          if entered_raw {
-            budget.rawtext_depth = budget.rawtext_depth.saturating_sub(1);
-          }
-          out.push_str("</");
-          out.push_str(tag);
-          out.push('>');
-        }
-      }
-    }
-    Html::Island(island) => {
-      *has_island = true;
-      write_island_open_prefix(&island.name, island.directive.as_ref(), island.module_url.as_deref(), out);
-      out.push_str(" data-cordis-props=\"");
-      STANDARD.encode_string(&island.props, out);
-      out.push_str("\">");
-      let child = if matches!(island.directive, Some(ClientDirective::Only(_))) { island.fallback.take().unwrap_or(Html::Empty) } else { std::mem::replace(&mut island.child, Html::Empty) };
-      if !matches!(child, Html::Empty) {
-        walk_ooo_rec(child, out, head, pend, has_island, budget, depth - 1);
-        if budget.err.is_some() {
-          return;
-        }
-      }
-      out.push_str("</cordis-island>");
-    }
-    Html::Suspense(..) | Html::Blocking(..) => {
-      let (fb_node, err_fb, content) = match &mut node {
-        Html::Suspense(fb, e, c) => (Some(std::mem::replace(fb.as_mut(), Html::Empty)), e.take(), std::mem::replace(c, Box::pin(std::future::pending()))),
-        Html::Blocking(e, c) => (None, e.take(), std::mem::replace(c, Box::pin(std::future::pending()))),
-        _ => unreachable!(),
-      };
-      let slot_id = if budget.rawtext_depth == 0
-        && let Some(p) = pend.as_deref_mut()
-      {
-        let Some(id) = push_pend_item(p, err_fb, content, budget) else { return };
-        let _ = write!(out, "<template id=\"cordis-s-{id}\" data-cordis-s=\"{id}\"></template>");
-        Some(id)
-      } else {
-        None
-      };
-      if let Some(fb) = fb_node {
-        walk_ooo_rec(fb, out, head, pend, has_island, budget, depth - 1);
-        if budget.err.is_some() {
-          return;
-        }
-      }
-      if let Some(id) = slot_id {
-        let _ = write!(out, "<!--/cordis-s-{id}-->");
-      }
+      ClientDirective::Visible(Some(m)) if !m.is_empty() => n = n.saturating_add(22).saturating_add(m.len()),
+      ClientDirective::Media(q) => n = n.saturating_add(21).saturating_add(q.len()),
+      ClientDirective::Only(Some(h)) => n = n.saturating_add(20).saturating_add(h.len()),
+      _ => {}
     }
   }
+  if let Some(u) = island.module_url.as_deref().and_then(sanitize_island_module_url) {
+    n = n.saturating_add(19).saturating_add(u.len());
+  }
+  let b64_len = island.props.len().div_ceil(3).saturating_mul(4);
+  n.saturating_add(22).saturating_add(b64_len)
 }
 
-fn walk_in_order_rec(mut node: Html, out: &mut String, segs: &mut Vec<Seg>, pend: &mut Pend, has_island: &mut bool, budget: &mut WalkBudget, depth: usize) {
-  if !budget.check_bytes(out.len()) {
-    return;
-  }
-  if depth == 0 {
-    let mut st = vec![Frame::Node(node)];
-    walk(&mut st, out, None, None, Mode::InOrder(segs, pend), has_island, budget);
-    return;
-  }
-  match &mut node {
-    Html::Empty => {}
-    Html::Text(t) => {
-      if !budget.check_bytes(out.len().saturating_add(t.len())) {
-        return;
-      }
-      write_escaped_text(t, out);
-    }
-    Html::Raw(r) => {
-      if !budget.check_bytes(out.len().saturating_add(r.len())) {
-        return;
-      }
-      out.push_str(r);
-    }
-    Html::Fragment(v) => {
-      for child in std::mem::take(v) {
-        walk_in_order_rec(child, out, segs, pend, has_island, budget, depth - 1);
-        if budget.err.is_some() {
-          return;
-        }
-      }
-    }
-    Html::Head(v) => push_seg(segs, out, Seg::Head(std::mem::take(v)), budget),
-    Html::Element(tag, attrs, ch) => {
-      let tag = *tag;
-      let flags = classify_tag(tag);
-      if !flags.is_valid() {
-        for child in std::mem::take(ch) {
-          walk_in_order_rec(child, out, segs, pend, has_island, budget, depth - 1);
-          if budget.err.is_some() {
-            return;
-          }
-        }
-        return;
-      }
-      out.push('<');
-      out.push_str(tag);
-      if !attrs.is_empty() {
-        write_elem_attrs(attrs, out);
-      }
-      out.push('>');
-      if !flags.is_void() {
-        let ch = std::mem::take(ch);
-        if flags.is_head() {
-          push_seg(segs, out, Seg::HeadTag(tag, ch), budget);
-        } else {
-          for child in ch {
-            walk_in_order_rec(child, out, segs, pend, has_island, budget, depth - 1);
-            if budget.err.is_some() {
-              return;
-            }
-          }
-          out.push_str("</");
-          out.push_str(tag);
-          out.push('>');
-        }
-      }
-    }
-    Html::Island(island) => {
-      *has_island = true;
-      write_island_open_prefix(&island.name, island.directive.as_ref(), island.module_url.as_deref(), out);
-      out.push_str(" data-cordis-props=\"");
-      STANDARD.encode_string(&island.props, out);
-      out.push_str("\">");
-      let child = if matches!(island.directive, Some(ClientDirective::Only(_))) { island.fallback.take().unwrap_or(Html::Empty) } else { std::mem::replace(&mut island.child, Html::Empty) };
-      if !matches!(child, Html::Empty) {
-        walk_in_order_rec(child, out, segs, pend, has_island, budget, depth - 1);
-        if budget.err.is_some() {
-          return;
-        }
-      }
-      out.push_str("</cordis-island>");
-    }
-    Html::Suspense(_, err_fb, content) | Html::Blocking(err_fb, content) => {
-      let Some(id) = push_pend_item(pend, err_fb.take(), std::mem::replace(content, Box::pin(std::future::pending())), budget) else {
-        return;
-      };
-      push_seg(segs, out, Seg::Slot(id), budget);
-    }
-  }
-}
-
-fn walk_v<I>(v: I, o: &mut String, mut h: Option<&mut HeadState>, t: Option<&mut TemplateScanState>, mut p: Option<&mut Pend>, has_island: &mut bool, budget: &mut WalkBudget)
-where
-  I: IntoIterator<Item = Html>,
-  I::IntoIter: DoubleEndedIterator + ExactSizeIterator,
-{
-  if t.is_none() {
-    for node in v {
-      walk_ooo_rec(node, o, &mut h, &mut p, has_island, budget, REC_WALK_DEPTH);
-      if budget.err.is_some() {
-        return;
-      }
-    }
-    budget.check_bytes(o.len());
-    return;
-  }
-  let it = v.into_iter();
-  let mut st = Vec::with_capacity(it.len().max(16));
-  st.extend(it.rev().map(Frame::Node));
-  walk(&mut st, o, h, t, Mode::Ooo(p), has_island, budget);
-}
-
-fn write_elem_attrs(attrs: &Attrs, out: &mut String) {
+fn write_elem_attrs(attrs: &[(Cow<'static, str>, Cow<'static, str>)], out: &mut String, prefix_len: usize, budget: &mut WalkBudget) -> bool {
   for (n, v) in attrs {
-    match classify_attr(n) {
+    let val = match classify_attr(n) {
       AttrKind::Blocked => continue,
-      AttrKind::DomId => {
-        if is_blocked_fragment_id(v) {
-          continue;
-        }
-        write_attr(out, n, v);
-      }
-      AttrKind::Url => write_attr(out, n, sanitize_url_slice(v)),
+      AttrKind::DomId if is_blocked_fragment_id(v) => continue,
+      AttrKind::Url => sanitize_url_slice(v),
+      AttrKind::DomId | AttrKind::Normal => v.as_ref(),
       AttrKind::Srcset => {
+        if !budget.check_bytes(prefix_len.saturating_add(out.len()).saturating_add(n.len()).saturating_add(4)) {
+          return false;
+        }
         out.extend([" ", n, "=\""]);
-        let Ok(()) = visit_sanitized_srcset_attr::<std::convert::Infallible>(v, |seg| {
+        if visit_sanitized_srcset_attr::<()>(v, |seg| {
+          if !budget.check_bytes(prefix_len.saturating_add(out.len()).saturating_add(seg.len()).saturating_add(1)) {
+            return Err(());
+          }
           write_escaped_attr(seg, out);
           Ok(())
-        });
+        })
+        .is_err()
+        {
+          return false;
+        }
         out.push('"');
+        if !budget.check_bytes(prefix_len.saturating_add(out.len())) {
+          return false;
+        }
+        continue;
       }
-      AttrKind::Normal => write_attr(out, n, v),
+    };
+    if !budget.check_bytes(prefix_len.saturating_add(out.len()).saturating_add(n.len()).saturating_add(val.len()).saturating_add(4)) {
+      return false;
+    }
+    write_attr(out, n, val);
+    if !budget.check_bytes(prefix_len.saturating_add(out.len())) {
+      return false;
     }
   }
+  true
 }
 
 fn segs_bytes(segs: &[Seg]) -> usize {
   segs.iter().map(|s| if let Seg::Html(h) = s { h.len() } else { 0 }).fold(0usize, usize::saturating_add)
 }
 
-fn is_template_scan_special_tag(tag: &str) -> bool {
-  lower_ascii(tag, &mut [0; 16])
-    .is_some_and(|l| matches!(l, b"template" | b"svg" | b"math" | b"script" | b"style" | b"textarea" | b"title" | b"xmp" | b"iframe" | b"noembed" | b"noframes" | b"noscript" | b"plaintext"))
-}
-
 #[inline]
-fn emit_tpl(tmpl: &mut Option<&mut TemplateScanState>, out: &mut String, scratch: &mut String, direct: impl FnOnce(&TemplateScanState) -> bool, write_fn: impl FnOnce(&mut String)) {
+fn emit_tpl(
+  tmpl: &mut Option<&mut TemplateScanState>, out: &mut String, scratch: &mut String, direct: impl FnOnce(&TemplateScanState) -> bool, write_fn: impl FnOnce(&mut String, usize) -> bool,
+) -> bool {
   if let Some(s) = tmpl.as_deref_mut() {
     s.flush(out);
     if direct(s) {
-      write_fn(out);
+      write_fn(out, 0)
     } else {
       scratch.clear();
-      write_fn(scratch);
+      if !write_fn(scratch, out.len()) {
+        return false;
+      }
       s.push_raw(scratch, out);
+      true
     }
   } else {
-    write_fn(out);
+    write_fn(out, 0)
   }
 }
 
 #[inline]
 fn emit_suspense_placeholder(tmpl: &mut Option<&mut TemplateScanState>, out: &mut String, scratch: &mut String, id: u64) {
   let close = if tmpl.as_deref().is_some_and(TemplateScanState::in_foreign) { "/>" } else { "></template>" };
-  emit_tpl(tmpl, out, scratch, TemplateScanState::is_root_html_data, |o| {
+  emit_tpl(tmpl, out, scratch, TemplateScanState::is_root_html_data, |o, _| {
     let _ = write!(o, "<template id=\"cordis-s-{id}\" data-cordis-s=\"{id}\"{close}");
+    true
   });
 }
 
-fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>, mut tmpl: Option<&mut TemplateScanState>, mut mode: Mode<'_>, has_island: &mut bool, budget: &mut WalkBudget) {
-  let track_rawtext = matches!(mode, Mode::Ooo(Some(_)));
-  let mut scratch = String::new();
-  while let Some(f) = st.pop() {
-    if !budget.check_bytes(out.len()) {
+trait WalkMode {
+  fn track_rawtext(&self) -> bool;
+  fn on_head(&mut self, v: Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> Option<Vec<Html>>;
+  fn on_root_attrs(&mut self, is_body: bool, attrs: Attrs, out: &mut String, budget: &mut WalkBudget);
+  fn on_head_tag(&mut self, tag: &'static str, ch: &mut Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool;
+  #[allow(clippy::too_many_arguments)]
+  fn on_async(
+    &mut self, fb_node: Option<Html>, err_fb: Option<Box<Html>>, content: SuspFut, out: &mut String, tmpl: &mut Option<&mut TemplateScanState>, scratch: &mut String, budget: &mut WalkBudget,
+  ) -> Option<(Option<Html>, Option<u64>)>;
+}
+
+struct OooWalk<'a, 'b> {
+  head: Option<&'a mut HeadState>,
+  pend: Option<&'b mut Pend>,
+}
+
+impl WalkMode for OooWalk<'_, '_> {
+  #[inline]
+  fn track_rawtext(&self) -> bool {
+    self.pend.is_some()
+  }
+  #[inline]
+  fn on_head(&mut self, v: Vec<Html>, _out: &mut String, _budget: &mut WalkBudget) -> Option<Vec<Html>> {
+    if let Some(hs) = self.head.as_deref_mut() {
+      hs.hoisted.extend(v);
+      None
+    } else if v.len() <= 1 && v.first().is_none_or(|n| !matches!(n, Html::Fragment(_) | Html::Head(_) | Html::HtmlAttrs(_) | Html::BodyAttrs(_))) {
+      Some(v)
+    } else {
+      let mut hc = HeadCollector::default();
+      hc.extend(v);
+      Some(hc.nodes)
+    }
+  }
+  #[inline]
+  fn on_root_attrs(&mut self, is_body: bool, attrs: Attrs, _out: &mut String, _budget: &mut WalkBudget) {
+    if let Some(hs) = self.head.as_deref_mut() {
+      if is_body {
+        hs.hoisted.body_attrs.extend(attrs);
+      } else {
+        hs.hoisted.html_attrs.extend(attrs);
+      }
+    }
+  }
+  #[inline]
+  fn on_head_tag(&mut self, tag: &'static str, ch: &mut Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool {
+    let Some(hs) = self.head.as_deref_mut() else { return false };
+    hs.hoisted.extend(std::mem::take(ch));
+    if hs.pre.is_none() {
+      budget.base_bytes = budget.base_bytes.saturating_add(out.len());
+      hs.pre = Some(take_prefix_keeping_cap(out));
+    }
+    out.extend(["</", tag, ">"]);
+    true
+  }
+  #[inline]
+  fn on_async(
+    &mut self, fb_node: Option<Html>, err_fb: Option<Box<Html>>, content: SuspFut, out: &mut String, tmpl: &mut Option<&mut TemplateScanState>, scratch: &mut String, budget: &mut WalkBudget,
+  ) -> Option<(Option<Html>, Option<u64>)> {
+    let slot_id = if budget.rawtext_depth == 0
+      && let Some(p) = self.pend.as_deref_mut()
+    {
+      let id = push_pend_item(p, err_fb, content, budget)?;
+      emit_suspense_placeholder(tmpl, out, scratch, id);
+      Some(id)
+    } else {
+      None
+    };
+    Some((fb_node, slot_id))
+  }
+}
+
+struct InOrderWalk<'a, 'b> {
+  segs: &'a mut Vec<Seg>,
+  pend: &'b mut Pend,
+}
+
+impl WalkMode for InOrderWalk<'_, '_> {
+  #[inline]
+  fn track_rawtext(&self) -> bool {
+    false
+  }
+  #[inline]
+  fn on_head(&mut self, v: Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> Option<Vec<Html>> {
+    push_seg(self.segs, out, Seg::Head(v), budget);
+    None
+  }
+  #[inline]
+  fn on_root_attrs(&mut self, is_body: bool, attrs: Attrs, out: &mut String, budget: &mut WalkBudget) {
+    push_seg(self.segs, out, if is_body { Seg::BodyAttrs(attrs) } else { Seg::HtmlAttrs(attrs) }, budget);
+  }
+  #[inline]
+  fn on_head_tag(&mut self, tag: &'static str, ch: &mut Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool {
+    push_seg(self.segs, out, Seg::HeadTag(tag, std::mem::take(ch)), budget);
+    true
+  }
+  #[inline]
+  fn on_async(
+    &mut self, _fb_node: Option<Html>, err_fb: Option<Box<Html>>, content: SuspFut, out: &mut String, _tmpl: &mut Option<&mut TemplateScanState>, _scratch: &mut String, budget: &mut WalkBudget,
+  ) -> Option<(Option<Html>, Option<u64>)> {
+    let id = push_pend_item(self.pend, err_fb, content, budget)?;
+    push_seg(self.segs, out, Seg::Slot(id), budget);
+    None
+  }
+}
+
+struct WalkCtx<'a, M> {
+  out: &'a mut String,
+  mode: &'a mut M,
+  tmpl: Option<&'a mut TemplateScanState>,
+  scratch: String,
+  has_island: &'a mut bool,
+  budget: &'a mut WalkBudget,
+  stack: Vec<Frame>,
+}
+
+impl<M: WalkMode> WalkCtx<'_, M> {
+  fn emit_close(&mut self, t: &'static str) {
+    if self.mode.track_rawtext() && classify_tag(t).is_rawtext_or_rcdata() {
+      self.budget.rawtext_depth = self.budget.rawtext_depth.saturating_sub(1);
+    }
+    emit_tpl(
+      &mut self.tmpl,
+      self.out,
+      &mut self.scratch,
+      |s| !classify_tag(t).is_special_tmpl() && s.is_root_html_data(),
+      |o, _| {
+        o.extend(["</", t, ">"]);
+        true
+      },
+    );
+  }
+
+  fn emit_end_slot(&mut self, id: u64) {
+    emit_tpl(&mut self.tmpl, self.out, &mut self.scratch, TemplateScanState::is_root_html_data, |o, _| {
+      let _ = write!(o, "<!--/cordis-s-{id}-->");
+      true
+    });
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn drain_stack(&mut self, base_len: usize) {
+    while self.stack.len() > base_len {
+      let Some(frame) = self.stack.pop() else { break };
+      if !self.budget.check_bytes(self.out.len()) {
+        self.stack.truncate(base_len);
+        break;
+      }
+      match frame {
+        Frame::Close(t) => self.emit_close(t),
+        Frame::EndSlot(id) => self.emit_end_slot(id),
+        Frame::Node(node) => self.walk_node(node, 0),
+      }
+      if self.budget.err.is_some() {
+        self.stack.truncate(base_len);
+        break;
+      }
+    }
+  }
+
+  #[inline]
+  fn walk_child(&mut self, child: Html, depth: usize) {
+    let base = self.stack.len();
+    self.walk_node(child, depth - 1);
+    if depth == 1 && self.stack.len() > base {
+      self.drain_stack(base);
+    }
+  }
+
+  #[inline]
+  fn walk_list(&mut self, nodes: Vec<Html>, depth: usize) {
+    if depth == 0 {
+      push_rev(&mut self.stack, nodes);
+    } else {
+      for child in nodes {
+        self.walk_child(child, depth);
+        if self.budget.err.is_some() {
+          return;
+        }
+      }
+    }
+  }
+
+  fn walk_node(&mut self, mut node: Html, depth: usize) {
+    if !self.budget.check_bytes(self.out.len()) {
+      return;
+    }
+    match &mut node {
+      Html::Empty => {}
+      Html::HtmlAttrs(a) => self.mode.on_root_attrs(false, std::mem::take(a), self.out, self.budget),
+      Html::BodyAttrs(a) => self.mode.on_root_attrs(true, std::mem::take(a), self.out, self.budget),
+      Html::Text(t) => {
+        if !self.budget.check_bytes(self.out.len().saturating_add(t.len())) {
+          return;
+        }
+        emit_tpl(&mut self.tmpl, self.out, &mut self.scratch, TemplateScanState::can_emit_plain_text, |o, _| {
+          write_escaped_text(t, o);
+          true
+        });
+      }
+      Html::Raw(r) => {
+        if !self.budget.check_bytes(self.out.len().saturating_add(r.len())) {
+          return;
+        }
+        match self.tmpl.as_deref_mut() {
+          Some(s) => s.push_raw(r, self.out),
+          None => self.out.push_str(r),
+        }
+      }
+      Html::Fragment(v) => self.walk_list(std::mem::take(v), depth),
+      Html::Head(v) => {
+        if let Some(nodes) = self.mode.on_head(std::mem::take(v), self.out, self.budget) {
+          self.walk_list(nodes, depth);
+        }
+      }
+      Html::Element(tag, attrs, ch) => {
+        let tag = *tag;
+        let flags = classify_tag(tag);
+        if !flags.is_valid() {
+          self.walk_list(std::mem::take(ch), depth);
+          return;
+        }
+        let skip_close = flags.is_plaintext() && self.tmpl.as_deref().is_some_and(TemplateScanState::is_html_data);
+        let ok = emit_tpl(
+          &mut self.tmpl,
+          self.out,
+          &mut self.scratch,
+          |s| !flags.is_special_tmpl() && s.is_root_html_data(),
+          |o, prefix_len| {
+            o.push('<');
+            o.push_str(tag);
+            if !attrs.is_empty() && !write_elem_attrs(attrs, o, prefix_len, self.budget) {
+              return false;
+            }
+            o.push('>');
+            true
+          },
+        );
+        if !ok || self.budget.err.is_some() {
+          return;
+        }
+        if !flags.is_void() {
+          if flags.is_head() && self.tmpl.is_none() && self.mode.on_head_tag(tag, ch, self.out, self.budget) {
+            return;
+          }
+          let ch = std::mem::take(ch);
+          if depth == 0 {
+            if !skip_close {
+              if self.mode.track_rawtext() && flags.is_rawtext_or_rcdata() {
+                self.budget.rawtext_depth += 1;
+              }
+              self.stack.push(Frame::Close(tag));
+            }
+            push_rev(&mut self.stack, ch);
+          } else {
+            let entered_raw = !skip_close && self.mode.track_rawtext() && flags.is_rawtext_or_rcdata();
+            if entered_raw {
+              self.budget.rawtext_depth += 1;
+            }
+            for child in ch {
+              self.walk_child(child, depth);
+              if self.budget.err.is_some() {
+                if entered_raw {
+                  self.budget.rawtext_depth = self.budget.rawtext_depth.saturating_sub(1);
+                }
+                return;
+              }
+            }
+            if !skip_close {
+              self.emit_close(tag);
+            }
+          }
+        }
+      }
+      Html::Island(island) => {
+        *self.has_island = true;
+        if self.budget.max_bytes.is_some() && !self.budget.check_bytes(self.out.len().saturating_add(island_open_min_bytes(island))) {
+          return;
+        }
+        emit_tpl(&mut self.tmpl, self.out, &mut self.scratch, TemplateScanState::is_root_html_data, |o, _| {
+          write_island_open_prefix(&island.name, island.directive.as_ref(), island.module_url.as_deref(), o);
+          o.push_str(" data-cordis-props=\"");
+          STANDARD.encode_string(&island.props, o);
+          o.push_str("\">");
+          true
+        });
+        if !self.budget.check_bytes(self.out.len()) {
+          return;
+        }
+        let child = if matches!(island.directive, Some(ClientDirective::Only(_))) { island.fallback.take().unwrap_or(Html::Empty) } else { std::mem::replace(&mut island.child, Html::Empty) };
+        if depth == 0 {
+          self.stack.push(Frame::Close("cordis-island"));
+          if !matches!(child, Html::Empty) {
+            self.stack.push(Frame::Node(child));
+          }
+        } else {
+          if !matches!(child, Html::Empty) {
+            self.walk_child(child, depth);
+            if self.budget.err.is_some() {
+              return;
+            }
+          }
+          self.emit_close("cordis-island");
+        }
+      }
+      Html::Suspense(..) | Html::Blocking(..) => {
+        let (fb_node, err_fb, content) = match &mut node {
+          Html::Suspense(fb, e, c) => (Some(std::mem::replace(fb.as_mut(), Html::Empty)), e.take(), std::mem::replace(c, Box::pin(std::future::pending()))),
+          Html::Blocking(e, c) => (None, e.take(), std::mem::replace(c, Box::pin(std::future::pending()))),
+          _ => unreachable!(),
+        };
+        let Some((fb_node, slot_id)) = self.mode.on_async(fb_node, err_fb, content, self.out, &mut self.tmpl, &mut self.scratch, self.budget) else {
+          return;
+        };
+        if depth == 0 {
+          if let Some(id) = slot_id {
+            self.stack.push(Frame::EndSlot(id));
+          }
+          if let Some(fb) = fb_node {
+            self.stack.push(Frame::Node(fb));
+          }
+        } else {
+          if let Some(fb) = fb_node {
+            self.walk_child(fb, depth);
+            if self.budget.err.is_some() {
+              return;
+            }
+          }
+          if let Some(id) = slot_id {
+            self.emit_end_slot(id);
+          }
+        }
+      }
+    }
+  }
+}
+
+fn walk_with_mode<I: IntoIterator<Item = Html>, M: WalkMode>(nodes: I, out: &mut String, mode: &mut M, tmpl: Option<&mut TemplateScanState>, has_island: &mut bool, budget: &mut WalkBudget) {
+  let mut ctx = WalkCtx { out, mode, tmpl, scratch: String::new(), has_island, budget, stack: Vec::new() };
+  for node in nodes {
+    ctx.walk_node(node, REC_WALK_DEPTH);
+    if ctx.budget.err.is_some() {
+      return;
+    }
+  }
+  ctx.budget.check_bytes(ctx.out.len());
+}
+
+fn walk_v<I: IntoIterator<Item = Html>>(v: I, o: &mut String, h: Option<&mut HeadState>, t: Option<&mut TemplateScanState>, p: Option<&mut Pend>, has_island: &mut bool, budget: &mut WalkBudget) {
+  let mut mode = OooWalk { head: h, pend: p };
+  walk_with_mode(v, o, &mut mode, t, has_island, budget);
+}
+
+fn parse_open_tag_attrs(attr_str: &str, dst: &mut AttrCollector) {
+  let b = attr_str.as_bytes();
+  let mut pos = 0usize;
+  while pos < b.len() {
+    while pos < b.len() && b[pos].is_ascii_whitespace() {
+      pos += 1;
+    }
+    if pos >= b.len() {
       break;
     }
-    match f {
-      Frame::Close(t) => {
-        if track_rawtext && is_rawtext_or_rcdata_tag(t) {
-          budget.rawtext_depth = budget.rawtext_depth.saturating_sub(1);
-        }
-        emit_tpl(&mut tmpl, out, &mut scratch, |s| !is_template_scan_special_tag(t) && s.is_root_html_data(), |o| o.extend(["</", t, ">"]));
+    match scan_html_attr_with(attr_str, pos, b.len(), |_, _| Ok(None)) {
+      Ok(Some(attr)) => {
+        let val = match attr.val {
+          Some((_, _, vs, ve)) => Cow::Owned(decode_entities(&attr_str[vs..ve]).into_owned()),
+          None => Cow::Borrowed(""),
+        };
+        dst.push(Cow::Owned(attr.name.to_owned()), val);
+        pos = attr.next;
       }
-      Frame::EndSlot(id) => emit_tpl(&mut tmpl, out, &mut scratch, TemplateScanState::is_root_html_data, |o| {
-        let _ = write!(o, "<!--/cordis-s-{id}-->");
-      }),
-      Frame::Node(mut node) => match &mut node {
-        Html::Empty => {}
-        Html::Text(t) | Html::Raw(t) if !budget.check_bytes(out.len().saturating_add(t.len())) => break,
-        Html::Text(t) => emit_tpl(&mut tmpl, out, &mut scratch, TemplateScanState::can_emit_plain_text, |o| write_escaped_text(t, o)),
-        Html::Raw(r) => match tmpl.as_deref_mut() {
-          Some(s) => s.push_raw(r, out),
-          None => out.push_str(r),
-        },
-        Html::Fragment(v) => push_rev(st, std::mem::take(v)),
-        Html::Head(v) => {
-          let v = std::mem::take(v);
-          match &mut mode {
-            Mode::InOrder(segs, _) => push_seg(segs, out, Seg::Head(v), budget),
-            Mode::Ooo(_) => {
-              if let Some(hs) = head.as_deref_mut() {
-                hs.hoisted.extend(v);
-              } else if v.len() <= 1 && v.first().is_none_or(|n| !matches!(n, Html::Fragment(_) | Html::Head(_))) {
-                push_rev(st, v);
-              } else {
-                let mut hc = HeadCollector::default();
-                hc.extend(v);
-                push_rev(st, hc.0);
-              }
-            }
-          }
-        }
-        Html::Element(tag, attrs, ch) => {
-          let tag = *tag;
-          let flags = classify_tag(tag);
-          if !flags.is_valid() {
-            push_rev(st, std::mem::take(ch));
-            continue;
-          }
-          let skip_close = flags.is_plaintext() && tmpl.as_deref().is_some_and(TemplateScanState::is_html_data);
-          emit_tpl(
-            &mut tmpl,
-            out,
-            &mut scratch,
-            |s| !flags.is_special_tmpl() && s.is_root_html_data(),
-            |o| {
-              o.extend(["<", tag]);
-              write_elem_attrs(attrs, o);
-              o.push('>');
-            },
-          );
-          if !flags.is_void() {
-            let ch = std::mem::take(ch);
-            if flags.is_head() && tmpl.is_none() {
-              if let Mode::InOrder(segs, _) = &mut mode {
-                push_seg(segs, out, Seg::HeadTag(tag, ch), budget);
-              } else if let Some(hs) = head.as_deref_mut() {
-                hs.hoisted.extend(ch);
-                if hs.pre.is_none() {
-                  budget.base_bytes = budget.base_bytes.saturating_add(out.len());
-                  hs.pre = Some(take_prefix_keeping_cap(out));
-                }
-                out.extend(["</", tag, ">"]);
-              } else {
-                st.push(Frame::Close(tag));
-                push_rev(st, ch);
-              }
-            } else {
-              if !skip_close {
-                if track_rawtext && flags.is_rawtext_or_rcdata() {
-                  budget.rawtext_depth += 1;
-                }
-                st.push(Frame::Close(tag));
-              }
-              push_rev(st, ch);
-            }
-          }
-        }
-        Html::Island(island) => {
-          *has_island = true;
-          emit_tpl(&mut tmpl, out, &mut scratch, TemplateScanState::is_root_html_data, |o| {
-            write_island_open_prefix(&island.name, island.directive.as_ref(), island.module_url.as_deref(), o);
-            o.push_str(" data-cordis-props=\"");
-            STANDARD.encode_string(&island.props, o);
-            o.push_str("\">");
-          });
-          let child = if matches!(island.directive, Some(ClientDirective::Only(_))) { island.fallback.take().unwrap_or(Html::Empty) } else { std::mem::replace(&mut island.child, Html::Empty) };
-          st.push(Frame::Close("cordis-island"));
-          if !matches!(child, Html::Empty) {
-            st.push(Frame::Node(child));
-          }
-        }
-        Html::Suspense(..) | Html::Blocking(..) => {
-          let (fb_node, err_fb, content) = match &mut node {
-            Html::Suspense(fb, e, c) => (Some(std::mem::replace(fb.as_mut(), Html::Empty)), e, c),
-            Html::Blocking(e, c) => (None, e, c),
-            _ => unreachable!(),
-          };
-          let in_rawtext = budget.rawtext_depth != 0;
-          let mut push_pend = |(v, nid): &mut Pend| {
-            budget.check_suspense(*nid).then(|| {
-              let id = *nid;
-              *nid += 1;
-              v.push((id, err_fb.as_mut().map(|b| std::mem::replace(b.as_mut(), Html::Empty)), std::mem::replace(content, Box::pin(std::future::pending()))));
-              id
-            })
-          };
-          match &mut mode {
-            Mode::InOrder(segs, pend) => {
-              let Some(id) = push_pend(pend) else { break };
-              push_seg(segs, out, Seg::Slot(id), budget);
-            }
-            Mode::Ooo(pend) => {
-              if !in_rawtext && let Some(p) = pend.as_deref_mut() {
-                let Some(id) = push_pend(p) else { break };
-                emit_suspense_placeholder(&mut tmpl, out, &mut scratch, id);
-                st.push(Frame::EndSlot(id));
-              }
-              if let Some(fb) = fb_node {
-                st.push(Frame::Node(fb));
-              }
-            }
-          }
-        }
-      },
+      _ => break,
     }
   }
-  if budget.err.is_none() {
-    budget.check_bytes(out.len());
+}
+
+fn splice_one_root_tag(html: &mut String, (start, end): (usize, usize), hoisted: &AttrCollector, max_output_bytes: Option<usize>) -> Result<(), SsrError> {
+  let mut merged = AttrCollector::default();
+  parse_open_tag_attrs(&html[start..end], &mut merged);
+  for (k, v) in hoisted.as_slice() {
+    merged.push(k.clone(), v.clone());
   }
+  let base = html.len().saturating_sub(end - start);
+  let mut budget = WalkBudget::new(base, max_output_bytes, None);
+  let mut rendered = String::with_capacity(end - start + 32);
+  if !write_elem_attrs(merged.as_slice(), &mut rendered, 0, &mut budget) {
+    return Err(budget.err.unwrap_or_else(|| SsrError::Limit("max output bytes exceeded".into())));
+  }
+  html.replace_range(start..end, &rendered);
+  Ok(())
+}
+
+fn splice_root_attrs(html: &mut String, html_attrs: &AttrCollector, body_attrs: &AttrCollector, max_output_bytes: Option<usize>) -> Result<(), SsrError> {
+  if html_attrs.is_empty() && body_attrs.is_empty() {
+    return Ok(());
+  }
+  let (html_span, body_span) = find_root_open_tags(html, !html_attrs.is_empty(), !body_attrs.is_empty());
+  match (html_span, body_span) {
+    (Some(hs), Some(bs)) if bs.0 >= hs.0 => {
+      splice_one_root_tag(html, bs, body_attrs, max_output_bytes)?;
+      splice_one_root_tag(html, hs, html_attrs, max_output_bytes)?;
+    }
+    (Some(hs), Some(bs)) => {
+      splice_one_root_tag(html, hs, html_attrs, max_output_bytes)?;
+      splice_one_root_tag(html, bs, body_attrs, max_output_bytes)?;
+    }
+    (Some(hs), None) => splice_one_root_tag(html, hs, html_attrs, max_output_bytes)?,
+    (None, Some(bs)) => splice_one_root_tag(html, bs, body_attrs, max_output_bytes)?,
+    (None, None) => {}
+  }
+  Ok(())
+}
+
+fn write_root_attr_tpl(prefix: &str, id: u64, attrs: &AttrCollector, out: &mut String, budget: &mut WalkBudget) {
+  if attrs.is_empty() {
+    return;
+  }
+  let mut rendered = String::new();
+  if !write_elem_attrs(attrs.as_slice(), &mut rendered, out.len(), budget) || rendered.is_empty() {
+    return;
+  }
+  let _ = write!(out, "<template id=\"{prefix}{id}\"><i{rendered}></i></template>");
+  budget.check_bytes(out.len());
 }
 
 fn assemble_head(pre: Option<String>, close_tag: Option<&'static str>, mut head: String, mut post: String, extra: usize) -> String {
@@ -827,10 +885,13 @@ fn island_runtime_extra(has_island: bool, nonce: Option<&str>) -> usize {
   if has_island { ISLAND_RUNTIME_BODY.len() + 26 + nonce.map_or(0, str::len) } else { 0 }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_sync_html(
-  pre: Option<String>, head_html: String, body: String, has_island: bool, nonce: Option<&str>, nonce_policy: NoncePolicy, max_output_bytes: Option<usize>,
+  pre: Option<String>, head_html: String, body: String, html_attrs: &AttrCollector, body_attrs: &AttrCollector, has_island: bool, nonce: Option<&str>, nonce_policy: NoncePolicy,
+  max_output_bytes: Option<usize>,
 ) -> Result<String, SsrError> {
   let mut res = assemble_head(pre, None, head_html, body, island_runtime_extra(has_island, nonce));
+  splice_root_attrs(&mut res, html_attrs, body_attrs, max_output_bytes)?;
   maybe_append_island_runtime(&mut res, has_island, nonce, nonce_policy)?;
   check_max_bytes(res.len(), max_output_bytes)?;
   Ok(res)
@@ -982,6 +1043,8 @@ struct HeadFlushPending {
   head_html: String,
   pre: Option<String>,
   close_tag: Option<&'static str>,
+  html_attrs: AttrCollector,
+  body_attrs: AttrCollector,
   is_final: bool,
   deferred_strict: Option<(u64, SsrError)>,
 }
@@ -1025,8 +1088,8 @@ impl InOrderMode {
 }
 
 enum PreparedHeadFlush {
-  Ready { pre: Option<String>, close_tag: Option<&'static str>, head_html: String },
-  Pending { pre: Option<String>, close_tag: Option<&'static str>, hq: VecDeque<Seg> },
+  Ready { pre: Option<String>, close_tag: Option<&'static str>, html_attrs: AttrCollector, body_attrs: AttrCollector, head_html: String },
+  Pending { pre: Option<String>, close_tag: Option<&'static str>, html_attrs: AttrCollector, body_attrs: AttrCollector, hq: VecDeque<Seg> },
 }
 
 type HeadFlushResult = Result<(Option<String>, bool, Option<(u64, SsrError)>), SsrError>;
@@ -1084,6 +1147,7 @@ impl StreamEngine {
       return fail(e);
     }
     let mut core = StreamCore::new(opts, start_id, has_island, to);
+    let (html_attrs, body_attrs) = hs.hoisted.take_root_attrs();
     let hoisted_nodes = hs.hoisted.drain_keys(&mut core.em, &mut core.head_keys);
     core.synthesize_links(&hoisted_nodes);
     let mut head_html = String::with_capacity(if hoisted_nodes.is_empty() { 0 } else { 256 });
@@ -1098,7 +1162,7 @@ impl StreamEngine {
     core.nid = nid;
     core.island_emitted = has_island;
     if pending.is_empty() {
-      return match finalize_sync_html(hs.pre, head_html, shell, has_island, opts.nonce.as_deref(), opts.nonce_policy, opts.max_output_bytes) {
+      return match finalize_sync_html(hs.pre, head_html, shell, &html_attrs, &body_attrs, has_island, opts.nonce.as_deref(), opts.nonce_policy, opts.max_output_bytes) {
         Ok(init) => Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), tail: None, open: String::new(), act: Vec::new() }) },
         Err(e) => fail(e),
       };
@@ -1112,6 +1176,9 @@ impl StreamEngine {
     let tail = shell.ends_with(CLOSING_TAIL).then(|| shell.split_off(shell.len() - CLOSING_TAIL.len()));
     let extra = open.len() + SWAP_RUNTIME_BODY.len() + 9 + usize::from(has_island) * (open.len() + ISLAND_RUNTIME_BODY.len() + 9);
     let mut init = assemble_head(hs.pre, None, head_html, shell, extra);
+    if let Err(e) = splice_root_attrs(&mut init, &html_attrs, &body_attrs, opts.max_output_bytes) {
+      return fail(e);
+    }
     init.extend([open.as_str(), SWAP_RUNTIME_BODY, "</script>"]);
     if has_island {
       init.extend([open.as_str(), ISLAND_RUNTIME_BODY, "</script>"]);
@@ -1157,6 +1224,7 @@ impl StreamEngine {
     if is_head_slot && let Some((v, _)) = p.as_deref() {
       core.mark_head_slots(&v[pend_start..]);
     }
+    let (html_attrs, body_attrs) = hs.hoisted.take_root_attrs();
     let nodes = hs.hoisted.filter_emit_once(&mut core.em);
     if !nodes.is_empty() {
       let head_pend_start = p.as_deref().map_or(0, |(v, _)| v.len());
@@ -1167,6 +1235,14 @@ impl StreamEngine {
       if let Some((v, _)) = p.as_deref() {
         core.mark_head_slots(&v[head_pend_start..]);
       }
+    }
+    write_root_attr_tpl("cordis-ha-", id, &html_attrs, out, budget);
+    if budget.err.is_some() {
+      return;
+    }
+    write_root_attr_tpl("cordis-ba-", id, &body_attrs, out, budget);
+    if budget.err.is_some() {
+      return;
     }
     if has_island && !core.island_emitted {
       core.island_emitted = true;
@@ -1187,10 +1263,8 @@ impl StreamEngine {
     let base = self.io().buffered_bytes.saturating_add(self.io().hs.pre_len()).saturating_add(extra_base);
     let (mut segs, mut pend, mut tail) = (Vec::new(), (Vec::new(), self.core.nid), String::with_capacity(cap));
     let mut budget = self.core.budget(base);
-    walk_in_order_rec(html, &mut tail, &mut segs, &mut pend, &mut self.io_mut().has_island, &mut budget, REC_WALK_DEPTH);
-    if budget.err.is_none() {
-      budget.check_bytes(tail.len());
-    }
+    let mut mode = InOrderWalk { segs: &mut segs, pend: &mut pend };
+    walk_with_mode([html], &mut tail, &mut mode, None, &mut self.io_mut().has_island, &mut budget);
     if let Some(e) = budget.err.take() {
       return Err(e);
     }
@@ -1238,11 +1312,37 @@ impl StreamEngine {
             out.push_str(&h);
           }
         }
+        Seg::HtmlAttrs(a) if hoist_head && !self.io().flushed => self.io_mut().hs.hoisted.html_attrs.extend(a),
+        Seg::BodyAttrs(a) if hoist_head && !self.io().flushed => self.io_mut().hs.hoisted.body_attrs.extend(a),
+        Seg::HtmlAttrs(a) | Seg::BodyAttrs(a) if !hoist_head => {
+          let _ = a;
+        }
+        Seg::HtmlAttrs(a) => {
+          let mut ac = AttrCollector::default();
+          ac.extend(a);
+          if let Err(e) = self.emit_late_root_attrs(out, &ac, &AttrCollector::default()) {
+            return DrainStop::FatalErr(e);
+          }
+        }
+        Seg::BodyAttrs(a) => {
+          let mut ac = AttrCollector::default();
+          ac.extend(a);
+          if let Err(e) = self.emit_late_root_attrs(out, &AttrCollector::default(), &ac) {
+            return DrainStop::FatalErr(e);
+          }
+        }
         Seg::Head(v) if hoist_head && !self.io().flushed => self.io_mut().hs.hoisted.extend(v),
         Seg::Head(v) => {
           let mut hc = HeadCollector::default();
           hc.extend(v);
-          let nodes = if hoist_head { hc.filter_emit_once(&mut self.core.em) } else { hc.0 };
+          let (html_attrs, body_attrs) = hc.take_root_attrs();
+          if hoist_head
+            && (!html_attrs.is_empty() || !body_attrs.is_empty())
+            && let Err(e) = self.emit_late_root_attrs(out, &html_attrs, &body_attrs)
+          {
+            return DrainStop::FatalErr(e);
+          }
+          let nodes = if hoist_head { hc.filter_emit_once(&mut self.core.em) } else { hc.nodes };
           if !nodes.is_empty() {
             let extra = if !hoist_head || self.io().head_tmpl.is_some() {
               None
@@ -1367,7 +1467,42 @@ impl StreamEngine {
     }
   }
 
-  fn finish_head_chunk(&mut self, pre: Option<String>, close_tag: Option<&'static str>, head_html: String, is_final: bool) -> Result<Option<String>, SsrError> {
+  fn emit_late_root_attrs(&mut self, out: &mut String, html_attrs: &AttrCollector, body_attrs: &AttrCollector) -> Result<(), SsrError> {
+    if html_attrs.is_empty() && body_attrs.is_empty() {
+      return Ok(());
+    }
+    let _ = require_script_nonce(self.core.nonce.as_deref(), self.core.nonce_policy)?;
+    let hid = {
+      let io = self.io_mut();
+      let id = io.next_head_id;
+      io.next_head_id += 1;
+      id
+    };
+    let mut budget = self.core.budget(self.io().buffered_bytes.saturating_add(self.io().hs.pre_len()));
+    let before = out.len();
+    write_root_attr_tpl("cordis-ha-", hid, html_attrs, out, &mut budget);
+    if let Some(e) = budget.err.take() {
+      return Err(e);
+    }
+    write_root_attr_tpl("cordis-ba-", hid, body_attrs, out, &mut budget);
+    if let Some(e) = budget.err.take() {
+      return Err(e);
+    }
+    if out.len() > before {
+      let nonce = require_script_nonce(self.core.nonce.as_deref(), self.core.nonce_policy)?;
+      if !self.core.swap_emitted {
+        self.core.swap_emitted = true;
+        write_script(out, nonce, SWAP_RUNTIME_BODY);
+      }
+      write_script_open(out, nonce);
+      let _ = write!(out, "$cordisRC({hid})</script>");
+    }
+    Ok(())
+  }
+
+  fn finish_head_chunk(
+    &mut self, pre: Option<String>, close_tag: Option<&'static str>, html_attrs: &AttrCollector, body_attrs: &AttrCollector, head_html: String, is_final: bool,
+  ) -> Result<Option<String>, SsrError> {
     let (has_island, out) = {
       let io = self.io_mut();
       (io.has_island, std::mem::take(&mut io.out))
@@ -1375,6 +1510,9 @@ impl StreamEngine {
     let need_island = is_final && has_island && !self.core.island_emitted;
     let island_extra = island_runtime_extra(need_island, self.core.nonce.as_deref());
     let mut chunk = (pre.is_some() || close_tag.is_some() || !out.is_empty() || !head_html.is_empty()).then(|| assemble_head(pre, close_tag, head_html, out, island_extra));
+    if let Some(ref mut c) = chunk {
+      splice_root_attrs(c, html_attrs, body_attrs, self.core.max_output_bytes)?;
+    }
     if need_island {
       self.core.island_emitted = true;
       maybe_append_island_runtime(chunk.get_or_insert_with(String::new), true, self.core.nonce.as_deref(), self.core.nonce_policy)?;
@@ -1386,14 +1524,16 @@ impl StreamEngine {
   }
 
   fn prepare_head_flush(&mut self) -> Result<PreparedHeadFlush, SsrError> {
-    let (nodes, pre, close_tag, out_len) = {
+    let (nodes, html_attrs, body_attrs, pre, close_tag, out_len) = {
       let EngineMode::InOrder(io) = &mut self.mode else { unreachable!() };
-      (std::mem::take(&mut io.hs.hoisted).drain_keys(&mut self.core.em, &mut self.core.head_keys), io.hs.pre.take(), io.hs.close_tag.take(), io.out.len())
+      let mut hoisted = std::mem::take(&mut io.hs.hoisted);
+      let (ha, ba) = hoisted.take_root_attrs();
+      (hoisted.drain_keys(&mut self.core.em, &mut self.core.head_keys), ha, ba, io.hs.pre.take(), io.hs.close_tag.take(), io.out.len())
     };
     let pre_len = pre.as_ref().map_or(0, String::len).saturating_add(close_tag.map_or(0, |t| t.len() + 3));
     self.core.synthesize_links(&nodes);
     if nodes.is_empty() {
-      return Ok(PreparedHeadFlush::Ready { pre, close_tag, head_html: String::new() });
+      return Ok(PreparedHeadFlush::Ready { pre, close_tag, html_attrs, body_attrs, head_html: String::new() });
     }
     let mut segs = self.walk_in_order(Html::Fragment(nodes), pre_len.saturating_add(out_len), true, 256)?;
     if segs.len() == 1 && matches!(segs.first(), Some(Seg::Html(_))) {
@@ -1401,22 +1541,22 @@ impl StreamEngine {
         Some(Seg::Html(h)) => h,
         _ => String::new(),
       };
-      return Ok(PreparedHeadFlush::Ready { pre, close_tag, head_html });
+      return Ok(PreparedHeadFlush::Ready { pre, close_tag, html_attrs, body_attrs, head_html });
     }
     self.io_mut().buffered_bytes = self.io().buffered_bytes.saturating_add(segs_bytes(&segs));
-    Ok(PreparedHeadFlush::Pending { pre, close_tag, hq: VecDeque::from(segs) })
+    Ok(PreparedHeadFlush::Pending { pre, close_tag, html_attrs, body_attrs, hq: VecDeque::from(segs) })
   }
 
   async fn flush_head(&mut self, is_final: bool) -> Result<Option<String>, SsrError> {
-    let (pre, close_tag, head_html) = match self.prepare_head_flush()? {
-      PreparedHeadFlush::Ready { pre, close_tag, head_html } => (pre, close_tag, head_html),
-      PreparedHeadFlush::Pending { pre, close_tag, mut hq } => {
+    let (pre, close_tag, html_attrs, body_attrs, head_html) = match self.prepare_head_flush()? {
+      PreparedHeadFlush::Ready { pre, close_tag, html_attrs, body_attrs, head_html } => (pre, close_tag, html_attrs, body_attrs, head_html),
+      PreparedHeadFlush::Pending { pre, close_tag, html_attrs, body_attrs, mut hq } => {
         let mut head_html = String::new();
         self.drain_to_completion(&mut hq, &mut head_html, false).await?;
-        (pre, close_tag, head_html)
+        (pre, close_tag, html_attrs, body_attrs, head_html)
       }
     };
-    self.finish_head_chunk(pre, close_tag, head_html, is_final)
+    self.finish_head_chunk(pre, close_tag, &html_attrs, &body_attrs, head_html, is_final)
   }
 
   async fn render_buffered(mut self) -> Result<String, SsrError> {
@@ -1438,7 +1578,7 @@ impl StreamEngine {
       let stop = self.drain_queue(&mut hf.hq, &mut hf.head_html, false);
       match stop {
         DrainStop::Done => {
-          let chunk = self.finish_head_chunk(hf.pre, hf.close_tag, hf.head_html, hf.is_final)?;
+          let chunk = self.finish_head_chunk(hf.pre, hf.close_tag, &hf.html_attrs, &hf.body_attrs, hf.head_html, hf.is_final)?;
           return Poll::Ready(Ok((chunk, hf.is_final, hf.deferred_strict)));
         }
         DrainStop::StrictErr(_, e) | DrainStop::FatalErr(e) => return Poll::Ready(Err(e)),
@@ -1452,7 +1592,7 @@ impl StreamEngine {
             self.record_resolved_in_order(id, res)?;
           }
           Poll::Ready(None) => {
-            let chunk = self.finish_head_chunk(hf.pre, hf.close_tag, hf.head_html, hf.is_final)?;
+            let chunk = self.finish_head_chunk(hf.pre, hf.close_tag, &hf.html_attrs, &hf.body_attrs, hf.head_html, hf.is_final)?;
             return Poll::Ready(Ok((chunk, hf.is_final, hf.deferred_strict)));
           }
         },
@@ -1462,9 +1602,9 @@ impl StreamEngine {
 
   fn begin_head_flush(&mut self, is_final: bool, deferred_strict: &mut Option<(u64, SsrError)>) -> Result<Option<String>, SsrError> {
     match self.prepare_head_flush()? {
-      PreparedHeadFlush::Ready { pre, close_tag, head_html } => self.finish_head_chunk(pre, close_tag, head_html, is_final),
-      PreparedHeadFlush::Pending { pre, close_tag, hq } => {
-        self.io_mut().head_flush = Some(HeadFlushPending { hq, head_html: String::new(), pre, close_tag, is_final, deferred_strict: deferred_strict.take() });
+      PreparedHeadFlush::Ready { pre, close_tag, html_attrs, body_attrs, head_html } => self.finish_head_chunk(pre, close_tag, &html_attrs, &body_attrs, head_html, is_final),
+      PreparedHeadFlush::Pending { pre, close_tag, html_attrs, body_attrs, hq } => {
+        self.io_mut().head_flush = Some(HeadFlushPending { hq, head_html: String::new(), pre, close_tag, html_attrs, body_attrs, is_final, deferred_strict: deferred_strict.take() });
         Ok(None)
       }
     }
@@ -1700,7 +1840,7 @@ async fn resolve_blocking_tree(mut root: Html, opts: &RenderOptions, to: To) -> 
             frontier.push(&mut island.child);
           }
         }
-        Html::Suspense(..) | Html::Text(_) | Html::Raw(_) | Html::Empty => {}
+        Html::Suspense(..) | Html::Text(_) | Html::Raw(_) | Html::HtmlAttrs(_) | Html::BodyAttrs(_) | Html::Empty => {}
       }
     }
     if pending.is_empty() {
@@ -1753,7 +1893,7 @@ fn has_async_boundary_rec(node: &Html, depth: usize) -> bool {
             stack.push(&island.child);
           }
         }
-        Html::Text(_) | Html::Raw(_) | Html::Empty => {}
+        Html::Text(_) | Html::Raw(_) | Html::HtmlAttrs(_) | Html::BodyAttrs(_) | Html::Empty => {}
       }
     }
     return false;
@@ -1768,7 +1908,7 @@ fn has_async_boundary_rec(node: &Html, depth: usize) -> bool {
         has_async_boundary_rec(&island.child, depth - 1)
       }
     }
-    Html::Text(_) | Html::Raw(_) | Html::Empty => false,
+    Html::Text(_) | Html::Raw(_) | Html::HtmlAttrs(_) | Html::BodyAttrs(_) | Html::Empty => false,
   }
 }
 
@@ -1802,7 +1942,8 @@ fn render_sync_inner(
   if let Some(e) = budget.err.take() {
     return Err(e);
   }
-  let hoisted_nodes = hs.hoisted.0;
+  let (html_attrs, body_attrs) = hs.hoisted.take_root_attrs();
+  let hoisted_nodes = hs.hoisted.nodes;
   if let Some(response) = link_target
     && !hoisted_nodes.is_empty()
   {
@@ -1819,7 +1960,7 @@ fn render_sync_inner(
       return Err(e);
     }
   }
-  finalize_sync_html(hs.pre, head_html, out, has_island, nonce, nonce_policy, max_output_bytes)
+  finalize_sync_html(hs.pre, head_html, out, &html_attrs, &body_attrs, has_island, nonce, nonce_policy, max_output_bytes)
 }
 
 pub async fn render_to_string(html: Html) -> String {
