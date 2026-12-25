@@ -32,6 +32,46 @@ fn push_opt(out: &mut Vec<(String, ConfigValue)>, k: &str, v: Option<ConfigValue
   }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StringFormat {
+  Email,
+  Uri,
+  Uuid,
+  DateTime,
+  Date,
+  Ipv4,
+  Ipv6,
+  Hostname,
+}
+impl StringFormat {
+  pub const fn as_str(self) -> &'static str {
+    match self {
+      Self::Email => "email",
+      Self::Uri => "uri",
+      Self::Uuid => "uuid",
+      Self::DateTime => "date-time",
+      Self::Date => "date",
+      Self::Ipv4 => "ipv4",
+      Self::Ipv6 => "ipv6",
+      Self::Hostname => "hostname",
+    }
+  }
+  pub fn from_name(name: &str) -> Option<Self> {
+    match name {
+      "email" => Some(Self::Email),
+      "uri" => Some(Self::Uri),
+      "uuid" => Some(Self::Uuid),
+      "date-time" => Some(Self::DateTime),
+      "date" => Some(Self::Date),
+      "ipv4" => Some(Self::Ipv4),
+      "ipv6" => Some(Self::Ipv6),
+      "hostname" => Some(Self::Hostname),
+      _ => None,
+    }
+  }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SchemaType {
   Boolean,
@@ -39,16 +79,26 @@ pub enum SchemaType {
     min: Option<f64>,
     max: Option<f64>,
     integer: bool,
+    #[serde(default)]
+    exclusive_min: Option<f64>,
+    #[serde(default)]
+    exclusive_max: Option<f64>,
   },
   String {
     min_len: Option<usize>,
     max_len: Option<usize>,
     one_of: Option<Vec<String>>,
+    #[serde(default)]
+    format: Option<StringFormat>,
   },
   Array {
     #[serde(with = "guarded_schema_box")]
     items: Box<SchemaType>,
     max_items: Option<usize>,
+    #[serde(default)]
+    min_items: Option<usize>,
+    #[serde(default)]
+    unique_items: bool,
   },
   Object {
     #[serde(with = "guarded_schema_map")]
@@ -70,8 +120,16 @@ pub enum SchemaType {
   Integer {
     min: Option<i64>,
     max: Option<i64>,
+    #[serde(default)]
+    exclusive_min: Option<i64>,
+    #[serde(default)]
+    exclusive_max: Option<i64>,
   },
   OneOf {
+    #[serde(with = "guarded_schema_seq")]
+    variants: Vec<SchemaType>,
+  },
+  AllOf {
     #[serde(with = "guarded_schema_seq")]
     variants: Vec<SchemaType>,
   },
@@ -120,14 +178,24 @@ impl Serialize for Field {
 pub struct ArrayBuilder {
   items: SchemaType,
   max_items: Option<usize>,
+  min_items: Option<usize>,
+  unique_items: bool,
 }
 impl ArrayBuilder {
+  pub fn min_items(mut self, min: usize) -> Self {
+    self.min_items = Some(min);
+    self
+  }
   pub fn max_items(mut self, max: usize) -> Self {
     self.max_items = Some(max);
     self
   }
+  pub fn unique_items(mut self, unique: bool) -> Self {
+    self.unique_items = unique;
+    self
+  }
   pub fn build(self) -> SchemaType {
-    SchemaType::Array { items: Box::new(self.items), max_items: self.max_items }
+    SchemaType::Array { items: Box::new(self.items), max_items: self.max_items, min_items: self.min_items, unique_items: self.unique_items }
   }
 }
 
@@ -183,25 +251,61 @@ macro_rules! schema_ctors {
 impl SchemaType {
   schema_ctors! {
     const boolean() -> Self => Self::Boolean;
-    const string() -> Self => Self::String { min_len: None, max_len: None, one_of: None };
-    const number() -> Self => Self::Number { min: None, max: None, integer: false };
-    const integer() -> Self => Self::Integer { min: None, max: None };
-    const integer_range(min: Option<i64>, max: Option<i64>) -> Self => Self::Integer { min, max };
-    const number_range(min: Option<f64>, max: Option<f64>) -> Self => Self::Number { min, max, integer: false };
+    const string() -> Self => Self::String { min_len: None, max_len: None, one_of: None, format: None };
+    const string_format(format: StringFormat) -> Self => Self::String { min_len: None, max_len: None, one_of: None, format: Some(format) };
+    const number() -> Self => Self::Number { min: None, max: None, integer: false, exclusive_min: None, exclusive_max: None };
+    const integer() -> Self => Self::Integer { min: None, max: None, exclusive_min: None, exclusive_max: None };
+    const integer_range(min: Option<i64>, max: Option<i64>) -> Self => Self::Integer { min, max, exclusive_min: None, exclusive_max: None };
+    const number_range(min: Option<f64>, max: Option<f64>) -> Self => Self::Number { min, max, integer: false, exclusive_min: None, exclusive_max: None };
+    const integer_exclusive_range(exclusive_min: Option<i64>, exclusive_max: Option<i64>) -> Self => Self::Integer { min: None, max: None, exclusive_min, exclusive_max };
+    const number_exclusive_range(exclusive_min: Option<f64>, exclusive_max: Option<f64>) -> Self => Self::Number { min: None, max: None, integer: false, exclusive_min, exclusive_max };
   }
   schema_ctors! {
-    array(items: SchemaType) -> ArrayBuilder => ArrayBuilder { items, max_items: None };
+    array(items: SchemaType) -> ArrayBuilder => ArrayBuilder { items, max_items: None, min_items: None, unique_items: false };
     map(values: SchemaType) -> Self => Self::Map { values: Box::new(values) };
     object() -> ObjectBuilder => ObjectBuilder { fields: BTreeMap::new(), strict: true, last: None };
   }
   pub fn one_of(values: impl IntoIterator<Item = impl Into<String>>) -> Self {
-    Self::String { min_len: None, max_len: None, one_of: Some(values.into_iter().map(Into::into).collect()) }
+    Self::String { min_len: None, max_len: None, one_of: Some(values.into_iter().map(Into::into).collect()), format: None }
+  }
+  pub fn with_format(mut self, fmt: StringFormat) -> Self {
+    if let Self::String { format, .. } = &mut self {
+      *format = Some(fmt);
+    }
+    self
+  }
+  pub fn exclusive_min_f64(mut self, v: f64) -> Self {
+    if let Self::Number { exclusive_min, .. } = &mut self {
+      *exclusive_min = Some(v);
+    }
+    self
+  }
+  pub fn exclusive_max_f64(mut self, v: f64) -> Self {
+    if let Self::Number { exclusive_max, .. } = &mut self {
+      *exclusive_max = Some(v);
+    }
+    self
+  }
+  pub fn exclusive_min_i64(mut self, v: i64) -> Self {
+    if let Self::Integer { exclusive_min, .. } = &mut self {
+      *exclusive_min = Some(v);
+    }
+    self
+  }
+  pub fn exclusive_max_i64(mut self, v: i64) -> Self {
+    if let Self::Integer { exclusive_max, .. } = &mut self {
+      *exclusive_max = Some(v);
+    }
+    self
   }
   pub fn optional(self) -> Self {
     Self::Optional { inner: Box::new(self) }
   }
   pub fn union(variants: impl Into<Vec<SchemaType>>) -> Self {
     Self::Union { variants: variants.into() }
+  }
+  pub fn all_of(variants: impl Into<Vec<SchemaType>>) -> Self {
+    Self::AllOf { variants: variants.into() }
   }
   pub fn extend(mut self, extra: impl IntoIterator<Item = (impl Into<String>, Field)>) -> Self {
     if let Self::Object { fields, .. } = &mut self {
@@ -253,6 +357,7 @@ impl SchemaType {
       Self::Object { .. } => "object",
       Self::Union { .. } => "union",
       Self::OneOf { .. } => "oneOf",
+      Self::AllOf { .. } => "allOf",
       Self::Optional { .. } => "optional",
       Self::Map { .. } => "map",
     }
@@ -266,12 +371,16 @@ impl SchemaType {
   }
   fn json_schema_entry_cap(&self) -> usize {
     match self {
-      Self::Boolean | Self::Union { .. } | Self::OneOf { .. } | Self::Optional { .. } => 1,
-      Self::Map { .. } | Self::Array { max_items: None, .. } => 2,
-      Self::Array { max_items: Some(_), .. } => 3,
-      Self::Number { min, max, .. } => 1 + usize::from(min.is_some()) + usize::from(max.is_some()),
-      Self::Integer { min, max } => 1 + usize::from(min.is_some()) + usize::from(max.is_some()),
-      Self::String { min_len, max_len, one_of } => 1 + usize::from(min_len.is_some()) + usize::from(max_len.is_some()) + usize::from(one_of.is_some()),
+      Self::Boolean | Self::Union { .. } | Self::OneOf { .. } | Self::AllOf { .. } | Self::Optional { .. } => 1,
+      Self::Map { .. } => 2,
+      Self::Array { max_items, min_items, unique_items, .. } => 2 + usize::from(min_items.is_some()) + usize::from(max_items.is_some()) + usize::from(*unique_items),
+      Self::Number { min, max, exclusive_min, exclusive_max, .. } => {
+        1 + usize::from(min.is_some()) + usize::from(max.is_some()) + usize::from(exclusive_min.is_some()) + usize::from(exclusive_max.is_some())
+      }
+      Self::Integer { min, max, exclusive_min, exclusive_max } => {
+        1 + usize::from(min.is_some()) + usize::from(max.is_some()) + usize::from(exclusive_min.is_some()) + usize::from(exclusive_max.is_some())
+      }
+      Self::String { min_len, max_len, one_of, format } => 1 + usize::from(min_len.is_some()) + usize::from(max_len.is_some()) + usize::from(one_of.is_some()) + usize::from(format.is_some()),
       Self::Object { fields, strict } => 2 + usize::from(fields.values().any(|f| f.required)) + usize::from(*strict),
     }
   }
@@ -287,7 +396,7 @@ impl SchemaType {
       obj(e)
     };
     let type_name = match self {
-      Self::Union { .. } | Self::OneOf { .. } | Self::Optional { .. } => None,
+      Self::Union { .. } | Self::OneOf { .. } | Self::AllOf { .. } | Self::Optional { .. } => None,
       Self::Number { integer: true, .. } | Self::Integer { .. } => Some("integer"),
       Self::Map { .. } => Some("object"),
       _ => Some(self.name()),
@@ -295,22 +404,29 @@ impl SchemaType {
     push_opt(out, "type", type_name.map(|s| V::String(s.into())));
     match self {
       Self::Boolean => {}
-      Self::Number { min, max, .. } => {
+      Self::Number { min, max, exclusive_min, exclusive_max, .. } => {
         push_opt(out, "minimum", min.filter(|v| v.is_finite()).map(V::Float));
         push_opt(out, "maximum", max.filter(|v| v.is_finite()).map(V::Float));
+        push_opt(out, "exclusiveMinimum", exclusive_min.filter(|v| v.is_finite()).map(V::Float));
+        push_opt(out, "exclusiveMaximum", exclusive_max.filter(|v| v.is_finite()).map(V::Float));
       }
-      Self::Integer { min, max } => {
+      Self::Integer { min, max, exclusive_min, exclusive_max } => {
         push_opt(out, "minimum", min.map(V::Int));
         push_opt(out, "maximum", max.map(V::Int));
+        push_opt(out, "exclusiveMinimum", exclusive_min.map(V::Int));
+        push_opt(out, "exclusiveMaximum", exclusive_max.map(V::Int));
       }
-      Self::String { min_len, max_len, one_of } => {
+      Self::String { min_len, max_len, one_of, format } => {
         push_opt(out, "minLength", min_len.map(int_len));
         push_opt(out, "maxLength", max_len.map(int_len));
+        push_opt(out, "format", format.map(|f| V::String(f.as_str().into())));
         push_opt(out, "enum", one_of.as_ref().map(|vals| V::Array(vals.iter().cloned().map(V::String).collect())));
       }
-      Self::Array { items, max_items } => {
+      Self::Array { items, max_items, min_items, unique_items } => {
         out.push(("items".into(), node(items)));
+        push_opt(out, "minItems", min_items.map(int_len));
         push_opt(out, "maxItems", max_items.map(int_len));
+        push_opt(out, "uniqueItems", (*unique_items).then_some(V::Bool(true)));
       }
       Self::Object { fields, strict } => {
         let req_count = fields.values().filter(|f| f.required).count();
@@ -332,6 +448,7 @@ impl SchemaType {
       }
       Self::Union { variants } => out.push(("anyOf".into(), V::Array(variants.iter().map(node).collect()))),
       Self::OneOf { variants } => out.push(("oneOf".into(), V::Array(variants.iter().map(node).collect()))),
+      Self::AllOf { variants } => out.push(("allOf".into(), V::Array(variants.iter().map(node).collect()))),
       Self::Optional { inner } => out.push(("anyOf".into(), V::Array(vec![node(inner), obj(vec![("type".into(), V::String("null".into()))])]))),
       Self::Map { values } => out.push(("additionalProperties".into(), node(values))),
     }
@@ -348,36 +465,49 @@ impl SchemaType {
 const ID_REF: usize = 0;
 const ID_ANY_OF: usize = 1;
 const ID_ONE_OF: usize = 2;
-const ID_TYPE: usize = 3;
-const ID_CONST: usize = 4;
-const ID_ENUM: usize = 5;
-const ID_MINIMUM: usize = 6;
-const ID_MAXIMUM: usize = 7;
-const ID_MIN_LEN: usize = 8;
-const ID_MAX_LEN: usize = 9;
-const ID_ITEMS: usize = 10;
-const ID_MAX_ITEMS: usize = 11;
-const ID_PROPERTIES: usize = 12;
-const ID_REQUIRED: usize = 13;
-const ID_ADDL_PROPS: usize = 14;
-const ID_DESCRIPTION: usize = 15;
-const ID_DEFAULT: usize = 16;
+const ID_ALL_OF: usize = 3;
+const ID_TYPE: usize = 4;
+const ID_CONST: usize = 5;
+const ID_ENUM: usize = 6;
+const ID_MINIMUM: usize = 7;
+const ID_MAXIMUM: usize = 8;
+const ID_EXCL_MIN: usize = 9;
+const ID_EXCL_MAX: usize = 10;
+const ID_MIN_LEN: usize = 11;
+const ID_MAX_LEN: usize = 12;
+const ID_FORMAT: usize = 13;
+const ID_ITEMS: usize = 14;
+const ID_MIN_ITEMS: usize = 15;
+const ID_MAX_ITEMS: usize = 16;
+const ID_UNIQUE_ITEMS: usize = 17;
+const ID_PROPERTIES: usize = 18;
+const ID_REQUIRED: usize = 19;
+const ID_ADDL_PROPS: usize = 20;
+const ID_DESCRIPTION: usize = 21;
+const ID_DEFAULT: usize = 22;
+const KW_SLOTS: usize = 23;
 
-const KW_REF: u16 = 1 << ID_REF;
-const KW_ANY_OF: u16 = 1 << ID_ANY_OF;
-const KW_ONE_OF: u16 = 1 << ID_ONE_OF;
-const KW_TYPE: u16 = 1 << ID_TYPE;
-const KW_CONST: u16 = 1 << ID_CONST;
-const KW_ENUM: u16 = 1 << ID_ENUM;
-const KW_MINIMUM: u16 = 1 << ID_MINIMUM;
-const KW_MAXIMUM: u16 = 1 << ID_MAXIMUM;
-const KW_MIN_LEN: u16 = 1 << ID_MIN_LEN;
-const KW_MAX_LEN: u16 = 1 << ID_MAX_LEN;
-const KW_ITEMS: u16 = 1 << ID_ITEMS;
-const KW_MAX_ITEMS: u16 = 1 << ID_MAX_ITEMS;
-const KW_PROPERTIES: u16 = 1 << ID_PROPERTIES;
-const KW_REQUIRED: u16 = 1 << ID_REQUIRED;
-const KW_ADDL_PROPS: u16 = 1 << ID_ADDL_PROPS;
+const KW_REF: u32 = 1 << ID_REF;
+const KW_ANY_OF: u32 = 1 << ID_ANY_OF;
+const KW_ONE_OF: u32 = 1 << ID_ONE_OF;
+const KW_ALL_OF: u32 = 1 << ID_ALL_OF;
+const KW_TYPE: u32 = 1 << ID_TYPE;
+const KW_CONST: u32 = 1 << ID_CONST;
+const KW_ENUM: u32 = 1 << ID_ENUM;
+const KW_MINIMUM: u32 = 1 << ID_MINIMUM;
+const KW_MAXIMUM: u32 = 1 << ID_MAXIMUM;
+const KW_EXCL_MIN: u32 = 1 << ID_EXCL_MIN;
+const KW_EXCL_MAX: u32 = 1 << ID_EXCL_MAX;
+const KW_MIN_LEN: u32 = 1 << ID_MIN_LEN;
+const KW_MAX_LEN: u32 = 1 << ID_MAX_LEN;
+const KW_FORMAT: u32 = 1 << ID_FORMAT;
+const KW_ITEMS: u32 = 1 << ID_ITEMS;
+const KW_MIN_ITEMS: u32 = 1 << ID_MIN_ITEMS;
+const KW_MAX_ITEMS: u32 = 1 << ID_MAX_ITEMS;
+const KW_UNIQUE_ITEMS: u32 = 1 << ID_UNIQUE_ITEMS;
+const KW_PROPERTIES: u32 = 1 << ID_PROPERTIES;
+const KW_REQUIRED: u32 = 1 << ID_REQUIRED;
+const KW_ADDL_PROPS: u32 = 1 << ID_ADDL_PROPS;
 
 enum KwKind {
   Valid(usize),
@@ -391,15 +521,21 @@ fn classify_keyword(k: &str) -> KwKind {
     "$ref" => KwKind::Valid(ID_REF),
     "anyOf" => KwKind::Valid(ID_ANY_OF),
     "oneOf" => KwKind::Valid(ID_ONE_OF),
+    "allOf" => KwKind::Valid(ID_ALL_OF),
     "type" => KwKind::Valid(ID_TYPE),
     "const" => KwKind::Valid(ID_CONST),
     "enum" => KwKind::Valid(ID_ENUM),
     "minimum" => KwKind::Valid(ID_MINIMUM),
     "maximum" => KwKind::Valid(ID_MAXIMUM),
+    "exclusiveMinimum" => KwKind::Valid(ID_EXCL_MIN),
+    "exclusiveMaximum" => KwKind::Valid(ID_EXCL_MAX),
     "minLength" => KwKind::Valid(ID_MIN_LEN),
     "maxLength" => KwKind::Valid(ID_MAX_LEN),
+    "format" => KwKind::Valid(ID_FORMAT),
     "items" => KwKind::Valid(ID_ITEMS),
+    "minItems" => KwKind::Valid(ID_MIN_ITEMS),
     "maxItems" => KwKind::Valid(ID_MAX_ITEMS),
+    "uniqueItems" => KwKind::Valid(ID_UNIQUE_ITEMS),
     "properties" => KwKind::Valid(ID_PROPERTIES),
     "required" => KwKind::Valid(ID_REQUIRED),
     "additionalProperties" => KwKind::Valid(ID_ADDL_PROPS),
@@ -411,16 +547,16 @@ fn classify_keyword(k: &str) -> KwKind {
 }
 
 #[inline]
-fn is_map_object(seen: u16, vals: &[Option<&ConfigValue>; 17]) -> bool {
+fn is_map_object(seen: u32, vals: &[Option<&ConfigValue>; KW_SLOTS]) -> bool {
   (seen & KW_PROPERTIES) == 0 && matches!(vals[ID_ADDL_PROPS], Some(ConfigValue::Object(_)))
 }
 #[inline]
-fn allowed_keywords_for_type(ty: &str, seen: u16, vals: &[Option<&ConfigValue>; 17]) -> Option<u16> {
+fn allowed_keywords_for_type(ty: &str, seen: u32, vals: &[Option<&ConfigValue>; KW_SLOTS]) -> Option<u32> {
   match ty {
     "boolean" => Some(KW_TYPE),
-    "number" | "integer" => Some(KW_TYPE | KW_MINIMUM | KW_MAXIMUM),
-    "string" => Some(KW_TYPE | KW_MIN_LEN | KW_MAX_LEN | KW_CONST | KW_ENUM),
-    "array" => Some(KW_TYPE | KW_ITEMS | KW_MAX_ITEMS),
+    "number" | "integer" => Some(KW_TYPE | KW_MINIMUM | KW_MAXIMUM | KW_EXCL_MIN | KW_EXCL_MAX),
+    "string" => Some(KW_TYPE | KW_MIN_LEN | KW_MAX_LEN | KW_FORMAT | KW_CONST | KW_ENUM),
+    "array" => Some(KW_TYPE | KW_ITEMS | KW_MIN_ITEMS | KW_MAX_ITEMS | KW_UNIQUE_ITEMS),
     "object" if is_map_object(seen, vals) => Some(KW_TYPE | KW_ADDL_PROPS),
     "object" => Some(KW_TYPE | KW_PROPERTIES | KW_REQUIRED | KW_ADDL_PROPS),
     _ => None,
@@ -513,13 +649,13 @@ impl<'a> ImportCtx<'a> {
     };
     self.parse_object_node(obj, depth).map(|(s, _, _)| s)
   }
-  fn reject_disallowed_keywords(&mut self, obj: &'a ConfigObject, seen: u16, allowed: u16, context: &str) -> Result<(), SchemaError> {
+  fn reject_disallowed_keywords(&mut self, obj: &'a ConfigObject, seen: u32, allowed: u32, context: &str) -> Result<(), SchemaError> {
     if seen & !allowed == 0 {
       return Ok(());
     }
     for (k, _) in obj.as_slice() {
       if let KwKind::Valid(id) = classify_keyword(k)
-        && ((1u16 << id) & !allowed) != 0
+        && ((1u32 << id) & !allowed) != 0
       {
         return Err(self.err_at(ImportSeg::Field(k), format!("unsupported \"{k}\" keyword on {context}")));
       }
@@ -535,12 +671,12 @@ impl<'a> ImportCtx<'a> {
     }
     self.nodes += 1;
     self.max_depth = self.max_depth.max(depth);
-    let mut vals: [Option<&'a ConfigValue>; 17] = [None; 17];
-    let mut seen: u16 = 0;
+    let mut vals: [Option<&'a ConfigValue>; KW_SLOTS] = [None; KW_SLOTS];
+    let mut seen: u32 = 0;
     for (k, v) in obj.as_slice() {
       match classify_keyword(k) {
         KwKind::Valid(id) => {
-          seen |= 1u16 << id;
+          seen |= 1u32 << id;
           vals[id] = Some(v);
         }
         KwKind::Meta(Some(id)) => vals[id] = Some(v),
@@ -558,18 +694,21 @@ impl<'a> ImportCtx<'a> {
     } else if let Some(one_of) = vals[ID_ONE_OF] {
       self.reject_disallowed_keywords(obj, seen, KW_ONE_OF, "oneOf schema")?;
       self.with_seg(ImportSeg::Field("oneOf"), |c| c.parse_union_keyword(one_of, true, depth))?
+    } else if let Some(all_of) = vals[ID_ALL_OF] {
+      self.reject_disallowed_keywords(obj, seen, KW_ALL_OF, "allOf schema")?;
+      self.with_seg(ImportSeg::Field("allOf"), |c| c.parse_all_of(all_of, depth))?
     } else if let Some(type_val) = vals[ID_TYPE] {
       self.parse_typed(obj, type_val, seen, &vals, depth)?
     } else if (seen & (KW_CONST | KW_ENUM)) != 0 {
-      self.reject_disallowed_keywords(obj, seen, KW_MIN_LEN | KW_MAX_LEN | KW_CONST | KW_ENUM, "string schema")?;
+      self.reject_disallowed_keywords(obj, seen, KW_MIN_LEN | KW_MAX_LEN | KW_FORMAT | KW_CONST | KW_ENUM, "string schema")?;
       self.parse_string(&vals)?
     } else if (seen & (KW_PROPERTIES | KW_ADDL_PROPS)) != 0 {
       self.parse_object(obj, seen, &vals, depth)?
     } else if (seen & KW_ITEMS) != 0 {
-      self.reject_disallowed_keywords(obj, seen, KW_ITEMS | KW_MAX_ITEMS, "array schema")?;
+      self.reject_disallowed_keywords(obj, seen, KW_ITEMS | KW_MIN_ITEMS | KW_MAX_ITEMS | KW_UNIQUE_ITEMS, "array schema")?;
       self.parse_array(&vals, depth)?
     } else {
-      return Err(self.err("schema object must specify \"type\", \"$ref\", \"anyOf\", \"oneOf\", \"const\", or \"enum\""));
+      return Err(self.err("schema object must specify \"type\", \"$ref\", \"anyOf\", \"oneOf\", \"allOf\", \"const\", or \"enum\""));
     };
     Ok((schema, desc, def))
   }
@@ -691,7 +830,20 @@ impl<'a> ImportCtx<'a> {
     let union = if exclusive { SchemaType::OneOf { variants: non_null } } else { SchemaType::Union { variants: non_null } };
     Ok(if null_count > 0 { SchemaType::Optional { inner: Box::new(union) } } else { union })
   }
-  fn parse_typed(&mut self, obj: &'a ConfigObject, type_val: &'a ConfigValue, seen: u16, vals: &[Option<&'a ConfigValue>; 17], depth: usize) -> Result<SchemaType, SchemaError> {
+  fn parse_all_of(&mut self, val: &'a ConfigValue, depth: usize) -> Result<SchemaType, SchemaError> {
+    let Some(branches) = val.as_array() else {
+      return Err(self.err(format!("expected array of schemas, got {}", val.kind())));
+    };
+    if branches.is_empty() {
+      return Err(self.err("\"allOf\" schema array must not be empty"));
+    }
+    let mut variants = Vec::with_capacity(branches.len());
+    for (i, branch) in branches.iter().enumerate() {
+      variants.push(self.with_seg(ImportSeg::Index(i), |c| c.parse_value(branch, depth + 1))?);
+    }
+    Ok(SchemaType::AllOf { variants })
+  }
+  fn parse_typed(&mut self, obj: &'a ConfigObject, type_val: &'a ConfigValue, seen: u32, vals: &[Option<&'a ConfigValue>; KW_SLOTS], depth: usize) -> Result<SchemaType, SchemaError> {
     match type_val {
       ConfigValue::String(t) => self.parse_single_type(obj, t, seen, vals, true, depth),
       ConfigValue::Array(arr) => {
@@ -716,7 +868,7 @@ impl<'a> ImportCtx<'a> {
         let inner = if non_null.len() == 1 {
           self.parse_single_type(obj, non_null[0], seen, vals, true, depth)?
         } else {
-          let mut allowed: u16 = KW_TYPE;
+          let mut allowed: u32 = KW_TYPE;
           for &t in &non_null {
             let Some(bits) = allowed_keywords_for_type(t, seen, vals) else {
               return Err(self.err_at(ImportSeg::Field("type"), format!("unsupported schema type \"{t}\"")));
@@ -735,7 +887,7 @@ impl<'a> ImportCtx<'a> {
       _ => Err(self.err_at(ImportSeg::Field("type"), format!("\"type\" must be a string or array of strings, got {}", type_val.kind()))),
     }
   }
-  fn parse_single_type(&mut self, obj: &'a ConfigObject, ty: &str, seen: u16, vals: &[Option<&'a ConfigValue>; 17], check_keywords: bool, depth: usize) -> Result<SchemaType, SchemaError> {
+  fn parse_single_type(&mut self, obj: &'a ConfigObject, ty: &str, seen: u32, vals: &[Option<&'a ConfigValue>; KW_SLOTS], check_keywords: bool, depth: usize) -> Result<SchemaType, SchemaError> {
     if check_keywords && let Some(allowed) = allowed_keywords_for_type(ty, seen, vals) {
       let ctx = if ty == "object" && is_map_object(seen, vals) { "map schema" } else { ty };
       self.reject_disallowed_keywords(obj, seen, allowed, ctx)?;
@@ -751,27 +903,57 @@ impl<'a> ImportCtx<'a> {
       other => Err(self.err_at(ImportSeg::Field("type"), format!("unsupported schema type \"{other}\""))),
     }
   }
-  fn parse_number(&mut self, vals: &[Option<&'a ConfigValue>; 17]) -> Result<SchemaType, SchemaError> {
+  fn parse_number(&mut self, vals: &[Option<&'a ConfigValue>; KW_SLOTS]) -> Result<SchemaType, SchemaError> {
     let min = vals[ID_MINIMUM].map(|v| self.parse_f64_bound("minimum", v)).transpose()?;
     let max = vals[ID_MAXIMUM].map(|v| self.parse_f64_bound("maximum", v)).transpose()?;
-    if let (Some(lo), Some(hi)) = (min, max)
-      && lo > hi
+    let exclusive_min = vals[ID_EXCL_MIN].map(|v| self.parse_f64_bound("exclusiveMinimum", v)).transpose()?;
+    let exclusive_max = vals[ID_EXCL_MAX].map(|v| self.parse_f64_bound("exclusiveMaximum", v)).transpose()?;
+    let eff_min = match (min, exclusive_min) {
+      (Some(a), Some(b)) => Some(if b >= a { (b, true) } else { (a, false) }),
+      (Some(a), None) => Some((a, false)),
+      (None, Some(b)) => Some((b, true)),
+      (None, None) => None,
+    };
+    let eff_max = match (max, exclusive_max) {
+      (Some(a), Some(b)) => Some(if b <= a { (b, true) } else { (a, false) }),
+      (Some(a), None) => Some((a, false)),
+      (None, Some(b)) => Some((b, true)),
+      (None, None) => None,
+    };
+    if let (Some((lo, excl_lo)), Some((hi, excl_hi))) = (eff_min, eff_max)
+      && (lo > hi || (lo == hi && (excl_lo || excl_hi)))
     {
       return Err(self.err(format!("minimum {lo} exceeds maximum {hi}")));
     }
-    Ok(SchemaType::Number { min, max, integer: false })
+    Ok(SchemaType::Number { min, max, integer: false, exclusive_min, exclusive_max })
   }
-  fn parse_integer(&mut self, vals: &[Option<&'a ConfigValue>; 17]) -> Result<SchemaType, SchemaError> {
+  fn parse_integer(&mut self, vals: &[Option<&'a ConfigValue>; KW_SLOTS]) -> Result<SchemaType, SchemaError> {
     let min = vals[ID_MINIMUM].map(|v| self.parse_i64_bound("minimum", v)).transpose()?;
     let max = vals[ID_MAXIMUM].map(|v| self.parse_i64_bound("maximum", v)).transpose()?;
-    if let (Some(lo), Some(hi)) = (min, max)
+    let exclusive_min = vals[ID_EXCL_MIN].map(|v| self.parse_i64_bound("exclusiveMinimum", v)).transpose()?;
+    let exclusive_max = vals[ID_EXCL_MAX].map(|v| self.parse_i64_bound("exclusiveMaximum", v)).transpose()?;
+    let eff_lo = match exclusive_min {
+      Some(v) => match v.checked_add(1) {
+        Some(n) => Some(min.map_or(n, |m| m.max(n))),
+        None => return Err(self.err(format!("exclusiveMinimum {v} leaves no valid 64-bit integer"))),
+      },
+      None => min,
+    };
+    let eff_hi = match exclusive_max {
+      Some(v) => match v.checked_sub(1) {
+        Some(n) => Some(max.map_or(n, |m| m.min(n))),
+        None => return Err(self.err(format!("exclusiveMaximum {v} leaves no valid 64-bit integer"))),
+      },
+      None => max,
+    };
+    if let (Some(lo), Some(hi)) = (eff_lo, eff_hi)
       && lo > hi
     {
       return Err(self.err(format!("minimum {lo} exceeds maximum {hi}")));
     }
-    Ok(SchemaType::Integer { min, max })
+    Ok(SchemaType::Integer { min, max, exclusive_min, exclusive_max })
   }
-  fn parse_string(&mut self, vals: &[Option<&'a ConfigValue>; 17]) -> Result<SchemaType, SchemaError> {
+  fn parse_string(&mut self, vals: &[Option<&'a ConfigValue>; KW_SLOTS]) -> Result<SchemaType, SchemaError> {
     let min_len = vals[ID_MIN_LEN].map(|v| self.parse_usize_bound("minLength", v)).transpose()?;
     let max_len = vals[ID_MAX_LEN].map(|v| self.parse_usize_bound("maxLength", v)).transpose()?;
     if let (Some(lo), Some(hi)) = (min_len, max_len)
@@ -779,6 +961,18 @@ impl<'a> ImportCtx<'a> {
     {
       return Err(self.err(format!("minLength {lo} exceeds maxLength {hi}")));
     }
+    let format = match vals[ID_FORMAT] {
+      None => None,
+      Some(fv) => {
+        let Some(name) = fv.as_str() else {
+          return Err(self.err_at(ImportSeg::Field("format"), format!("\"format\" must be a string, got {}", fv.kind())));
+        };
+        let Some(parsed) = StringFormat::from_name(name) else {
+          return Err(self.err_at(ImportSeg::Field("format"), format!("unsupported string format \"{name}\"")));
+        };
+        Some(parsed)
+      }
+    };
     let one_of = if let Some(cv) = vals[ID_CONST] {
       if vals[ID_ENUM].is_some() {
         return Err(self.err_at(ImportSeg::Field("enum"), "cannot combine \"const\" and \"enum\""));
@@ -802,17 +996,28 @@ impl<'a> ImportCtx<'a> {
     } else {
       None
     };
-    Ok(SchemaType::String { min_len, max_len, one_of })
+    Ok(SchemaType::String { min_len, max_len, one_of, format })
   }
-  fn parse_array(&mut self, vals: &[Option<&'a ConfigValue>; 17], depth: usize) -> Result<SchemaType, SchemaError> {
+  fn parse_array(&mut self, vals: &[Option<&'a ConfigValue>; KW_SLOTS], depth: usize) -> Result<SchemaType, SchemaError> {
     let Some(items_val) = vals[ID_ITEMS] else {
       return Err(self.err("array schema requires \"items\""));
     };
     let items = self.with_seg(ImportSeg::Field("items"), |c| c.parse_value(items_val, depth + 1))?;
+    let min_items = vals[ID_MIN_ITEMS].map(|v| self.parse_usize_bound("minItems", v)).transpose()?;
     let max_items = vals[ID_MAX_ITEMS].map(|v| self.parse_usize_bound("maxItems", v)).transpose()?;
-    Ok(SchemaType::Array { items: Box::new(items), max_items })
+    if let (Some(lo), Some(hi)) = (min_items, max_items)
+      && lo > hi
+    {
+      return Err(self.err(format!("minItems {lo} exceeds maxItems {hi}")));
+    }
+    let unique_items = match vals[ID_UNIQUE_ITEMS] {
+      None => false,
+      Some(ConfigValue::Bool(b)) => *b,
+      Some(other) => return Err(self.err_at(ImportSeg::Field("uniqueItems"), format!("\"uniqueItems\" must be a boolean, got {}", other.kind()))),
+    };
+    Ok(SchemaType::Array { items: Box::new(items), max_items, min_items, unique_items })
   }
-  fn parse_object(&mut self, obj: &'a ConfigObject, seen: u16, vals: &[Option<&'a ConfigValue>; 17], depth: usize) -> Result<SchemaType, SchemaError> {
+  fn parse_object(&mut self, obj: &'a ConfigObject, seen: u32, vals: &[Option<&'a ConfigValue>; KW_SLOTS], depth: usize) -> Result<SchemaType, SchemaError> {
     let props_opt = vals[ID_PROPERTIES];
     let ap_opt = vals[ID_ADDL_PROPS];
     if props_opt.is_none()

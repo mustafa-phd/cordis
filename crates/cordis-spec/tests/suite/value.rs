@@ -201,8 +201,8 @@ fn postcard_roundtrip_strict_decode_and_corruption_guards() {
   assert_eq!(decode_strict::<Vec<PathSegment>>(&postcard::to_allocvec(&path).unwrap()).unwrap(), path);
 
   let schema = SchemaType::object()
-    .field("host", SchemaType::String { min_len: Some(1), max_len: Some(64), one_of: None }, true)
-    .field_with_default("port", SchemaType::Integer { min: Some(1), max: Some(65535) }, cfg_val!(8080))
+    .field("host", SchemaType::String { min_len: Some(1), max_len: Some(64), one_of: None, format: None }, true)
+    .field_with_default("port", SchemaType::integer_range(Some(1), Some(65535)), cfg_val!(8080))
     .with_description("HTTP port")
     .build();
   let schema_bytes = postcard::to_allocvec(&schema).unwrap();
@@ -416,14 +416,17 @@ fn human_readable_serializer_omits_none_field_metadata() {
   let bare_node = bare.serialize(HumanSer).unwrap();
   assert_eq!(bare_node, SerNode::Struct("Field", vec![("schema", SerNode::Variant("Boolean", Box::new(SerNode::Null))), ("required", SerNode::Bool(true))]));
 
-  let rich = Field::new(SchemaType::Integer { min: Some(0), max: None }, true).with_default(ConfigValue::Int(5)).with_description("count");
+  let rich = Field::new(SchemaType::integer_range(Some(0), None), true).with_default(ConfigValue::Int(5)).with_description("count");
   let rich_node = rich.serialize(HumanSer).unwrap();
   assert_eq!(
     rich_node,
     SerNode::Struct(
       "Field",
       vec![
-        ("schema", SerNode::Variant("Integer", Box::new(SerNode::Struct("Integer", vec![("min", SerNode::I64(0)), ("max", SerNode::Null)])))),
+        (
+          "schema",
+          SerNode::Variant("Integer", Box::new(SerNode::Struct("Integer", vec![("min", SerNode::I64(0)), ("max", SerNode::Null), ("exclusive_min", SerNode::Null), ("exclusive_max", SerNode::Null)])),),
+        ),
         ("required", SerNode::Bool(true)),
         ("default", SerNode::Variant("Int", Box::new(SerNode::I64(5)))),
         ("description", SerNode::Str("count".into())),

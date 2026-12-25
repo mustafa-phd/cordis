@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use cordis_spec::schema::{Field, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, SchemaType};
+use cordis_spec::schema::{Field, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, SchemaType, StringFormat};
 use cordis_spec::value::ConfigValue;
 
 const DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
@@ -29,15 +29,15 @@ fn primitives_numbers_and_integers_validate_and_reject_invalid() {
 
   // Number with bounds, NaN rejection, and integer flag.
   check_cases(
-    &SchemaType::Number { min: Some(0.0), max: Some(10.0), integer: false },
+    &SchemaType::Number { min: Some(0.0), max: Some(10.0), integer: false, exclusive_min: None, exclusive_max: None },
     &[cfg_val!(5), cfg_val!(9.5)],
     &[(cfg_val!(-0.1), "below the minimum"), (cfg_val!(10.1), "above the maximum"), (cfg_val!(f64::NAN), "expected finite number"), (cfg_val!(f64::INFINITY), "expected finite number")],
   );
-  check_cases(&SchemaType::Number { min: Some(0.0), max: Some(10.0), integer: true }, &[cfg_val!(4), cfg_val!(4.0)], &[(cfg_val!(4.5), "expected integer")]);
+  check_cases(&SchemaType::Number { min: Some(0.0), max: Some(10.0), integer: true, exclusive_min: None, exclusive_max: None }, &[cfg_val!(4), cfg_val!(4.0)], &[(cfg_val!(4.5), "expected integer")]);
 
   // Integer exact i64 & f64 boundary handling.
   check_cases(
-    &SchemaType::Integer { min: Some(-10), max: Some(10) },
+    &SchemaType::Integer { min: Some(-10), max: Some(10), exclusive_min: None, exclusive_max: None },
     &[cfg_val!(-10), cfg_val!(10.0)],
     &[
       (cfg_val!(3.25), "expected integer"),
@@ -51,7 +51,11 @@ fn primitives_numbers_and_integers_validate_and_reject_invalid() {
 #[test]
 fn string_constraints_small_and_large_one_of() {
   // Unicode scalar count (not UTF-8 byte length).
-  check_cases(&SchemaType::String { min_len: Some(2), max_len: Some(4), one_of: None }, &[cfg_val!("hé")], &[(cfg_val!("🚀"), "shorter than 2 chars"), (cfg_val!("abcde"), "longer than 4 chars")]);
+  check_cases(
+    &SchemaType::String { min_len: Some(2), max_len: Some(4), one_of: None, format: None },
+    &[cfg_val!("hé")],
+    &[(cfg_val!("🚀"), "shorter than 2 chars"), (cfg_val!("abcde"), "longer than 4 chars")],
+  );
 
   // Small one_of (linear scan) and large one_of (>= 24 triggers indexed lookup cache).
   check_cases(&SchemaType::one_of(["red", "green", "blue"]), &[cfg_val!("green")], &[(cfg_val!("yellow"), "value must be one of")]);
@@ -60,17 +64,14 @@ fn string_constraints_small_and_large_one_of() {
 
 #[test]
 fn array_max_items_and_element_validation() {
-  let arr = SchemaType::array(SchemaType::Integer { min: Some(0), max: None }).max_items(4).build();
+  let arr = SchemaType::array(SchemaType::integer_range(Some(0), None)).max_items(4).build();
   check_cases(&arr, &[cfg_val!([1, 2])], &[(ConfigValue::Array(vec![cfg_val!(1); 5]), "more than 4 items"), (cfg_val!([-1]), "below the minimum")]);
 }
 
 #[test]
 fn object_strict_lenient_defaults_and_wide_objects() {
-  let schema = SchemaType::object()
-    .field("host", s_str(), true)
-    .field_with_default("port", SchemaType::Integer { min: Some(1), max: Some(65535) }, cfg_val!(8080))
-    .field("debug", SchemaType::Boolean, false)
-    .build();
+  let schema =
+    SchemaType::object().field("host", s_str(), true).field_with_default("port", SchemaType::integer_range(Some(1), Some(65535)), cfg_val!(8080)).field("debug", SchemaType::Boolean, false).build();
 
   let input = cfg_val!({ "host" => "localhost" });
   assert!(schema.validate(&input).is_ok());
@@ -90,10 +91,10 @@ fn object_strict_lenient_defaults_and_wide_objects() {
   for i in 0..128_i64 {
     let name = format!("f{i:03}");
     if i % 2 == 0 {
-      builder = builder.field(&name, SchemaType::Integer { min: None, max: None }, true);
+      builder = builder.field(&name, SchemaType::integer(), true);
       input_entries.push((name, cfg_val!(i)));
     } else {
-      builder = builder.field_with_default(&name, SchemaType::Integer { min: None, max: None }, cfg_val!(i * 10));
+      builder = builder.field_with_default(&name, SchemaType::integer(), cfg_val!(i * 10));
     }
   }
   let resolved_wide = builder.build().resolve(&ConfigValue::object(input_entries)).unwrap();
@@ -125,7 +126,7 @@ fn map_optional_and_union_with_kind_mask_and_tagged_variants() {
 #[test]
 fn validation_depth_limit() {
   // Depth boundary: MAX_SCHEMA_DEPTH - 1 nested arrays succeeds, MAX_SCHEMA_DEPTH fails.
-  let mut s_ok = SchemaType::Integer { min: None, max: None };
+  let mut s_ok = SchemaType::integer();
   let mut v_ok = cfg_val!(1);
   for _ in 0..(MAX_SCHEMA_DEPTH - 1) {
     s_ok = SchemaType::array(s_ok).build();
@@ -147,7 +148,7 @@ fn json_schema_draft_2020_12_emission_all_variants_and_depth_guard() {
 
   // Object with strict=true -> additionalProperties: false, required, default, description.
   let obj_s = SchemaType::object()
-    .field("host", SchemaType::String { min_len: Some(1), max_len: Some(255), one_of: None }, true)
+    .field("host", SchemaType::String { min_len: Some(1), max_len: Some(255), one_of: None, format: None }, true)
     .field_with_default("mode", SchemaType::one_of(["a", "b"]), cfg_val!("a"))
     .with_description("Execution mode")
     .build();
@@ -515,7 +516,7 @@ fn json_schema_round_trip_all_variants_and_validate_resolve_parity() {
     .optional_field("ratio", SchemaType::number_range(Some(-1.5), Some(99.5)))
     .with_default(cfg_val!(0.5))
     .required_field("port", SchemaType::integer_range(Some(1), Some(65535)))
-    .optional_field("name", SchemaType::String { min_len: Some(2), max_len: Some(16), one_of: None })
+    .optional_field("name", SchemaType::String { min_len: Some(2), max_len: Some(16), one_of: None, format: None })
     .optional_field("mode", SchemaType::one_of(["fast", "balanced", "strict"]))
     .with_default(cfg_val!("balanced"))
     .with_description("Execution mode")
@@ -552,9 +553,9 @@ fn json_schema_round_trip_all_variants_and_validate_resolve_parity() {
     assert_eq!(imported.validate(&bad), complex.validate(&bad));
   }
 
-  let num_int = SchemaType::Number { min: Some(0.0), max: Some(10.0), integer: true };
+  let num_int = SchemaType::Number { min: Some(0.0), max: Some(10.0), integer: true, exclusive_min: None, exclusive_max: None };
   let num_int_rt = SchemaType::from_json_schema(&num_int.to_json_schema(None, None)).unwrap();
-  assert_eq!(num_int_rt, SchemaType::Integer { min: Some(0), max: Some(10) });
+  assert_eq!(num_int_rt, SchemaType::integer_range(Some(0), Some(10)));
   assert!(num_int_rt.validate(&cfg_val!(5)).is_ok() && num_int_rt.validate(&cfg_val!(5.0)).is_ok() && num_int_rt.validate(&cfg_val!(5.5)).is_err());
 
   for standalone in [
@@ -767,11 +768,11 @@ fn json_schema_import_ref_array_pointer_boundaries() {
   assert!(s0.validate(&cfg_val!(true)).is_ok() && s0.resolve(&cfg_val!(false)).unwrap() == cfg_val!(false));
 
   let s1 = SchemaType::from_json_schema(&cfg_val!({ "definitions" => defs.clone(), "$ref" => "#/definitions/arr/1" })).unwrap();
-  assert_eq!(s1, SchemaType::Integer { min: Some(1), max: None });
+  assert_eq!(s1, SchemaType::integer_range(Some(1), None));
   assert!(s1.validate(&cfg_val!(5)).is_ok() && s1.validate(&cfg_val!(0)).is_err());
 
   let sn = SchemaType::from_json_schema(&cfg_val!({ "$defs" => defs.clone(), "$ref" => "#/$defs/nested/0/items/0" })).unwrap();
-  assert_eq!(sn, SchemaType::String { min_len: Some(2), max_len: None, one_of: None });
+  assert_eq!(sn, SchemaType::String { min_len: Some(2), max_len: None, one_of: None, format: None });
   assert!(sn.validate(&cfg_val!("ok")).is_ok() && sn.validate(&cfg_val!("x")).is_err());
 
   // Out-of-bounds, usize overflow, non-numeric, `-`, scalar traversal, leading zeros, and signed indices.
@@ -872,13 +873,13 @@ fn compiled_schema_is_send_sync_and_matches_schema_type_parity() {
   // 1. Primitives, numbers, integers, strings, and large one_of enums.
   assert_compiled_parity(&SchemaType::Boolean, &[cfg_val!(true), cfg_val!(false), cfg_val!(1), cfg_val!(null)]);
   assert_compiled_parity(
-    &SchemaType::Number { min: Some(-2.5), max: Some(10.0), integer: true },
+    &SchemaType::Number { min: Some(-2.5), max: Some(10.0), integer: true, exclusive_min: None, exclusive_max: None },
     &[cfg_val!(0), cfg_val!(4.0), cfg_val!(-3), cfg_val!(10.5), cfg_val!(4.25), cfg_val!(f64::NAN), cfg_val!("x")],
   );
-  assert_compiled_parity(&SchemaType::Integer { min: Some(-10), max: Some(10) }, &[cfg_val!(-10), cfg_val!(10.0), cfg_val!(-11), cfg_val!(11), cfg_val!(2.5), cfg_val!(9_223_372_036_854_775_808.0)]);
+  assert_compiled_parity(&SchemaType::integer_range(Some(-10), Some(10)), &[cfg_val!(-10), cfg_val!(10.0), cfg_val!(-11), cfg_val!(11), cfg_val!(2.5), cfg_val!(9_223_372_036_854_775_808.0)]);
   let one_of_64 = SchemaType::one_of((0..64).map(|i| format!("opt_{i:02}")));
   assert_compiled_parity(&one_of_64, &[cfg_val!("opt_00"), cfg_val!("opt_63"), cfg_val!("missing"), cfg_val!(42)]);
-  assert_compiled_parity(&SchemaType::String { min_len: Some(2), max_len: Some(4), one_of: None }, &[cfg_val!("hé"), cfg_val!("🚀"), cfg_val!("abcde")]);
+  assert_compiled_parity(&SchemaType::String { min_len: Some(2), max_len: Some(4), one_of: None, format: None }, &[cfg_val!("hé"), cfg_val!("🚀"), cfg_val!("abcde")]);
 
   // 2. Nested strict & lenient objects, defaults, required+default, arrays, and maps.
   let mut req_def_fields = BTreeMap::new();
@@ -1066,18 +1067,13 @@ fn json_schema_import_fails_closed_on_unsupported_sibling_and_mismatched_constra
   // 1. Unsupported numeric, string, array, object, and composition/conditional keywords.
   for (doc, path, kw) in [
     // Numeric
-    (cfg_val!({ "type" => "number", "exclusiveMinimum" => 0 }), "$.exclusiveMinimum", "exclusiveMinimum"),
-    (cfg_val!({ "type" => "number", "exclusiveMaximum" => 10 }), "$.exclusiveMaximum", "exclusiveMaximum"),
     (cfg_val!({ "type" => "integer", "multipleOf" => 2 }), "$.multipleOf", "multipleOf"),
     // String
     (cfg_val!({ "type" => "string", "pattern" => "^[a-z]+$" }), "$.pattern", "pattern"),
-    (cfg_val!({ "type" => "string", "format" => "email" }), "$.format", "format"),
     (cfg_val!({ "type" => "string", "contentEncoding" => "base64" }), "$.contentEncoding", "contentEncoding"),
     (cfg_val!({ "type" => "string", "contentMediaType" => "application/json" }), "$.contentMediaType", "contentMediaType"),
     (cfg_val!({ "type" => "string", "contentSchema" => { "type" => "object" } }), "$.contentSchema", "contentSchema"),
     // Array
-    (cfg_val!({ "type" => "array", "items" => { "type" => "string" }, "minItems" => 1 }), "$.minItems", "minItems"),
-    (cfg_val!({ "type" => "array", "items" => { "type" => "string" }, "uniqueItems" => true }), "$.uniqueItems", "uniqueItems"),
     (cfg_val!({ "type" => "array", "items" => { "type" => "string" }, "prefixItems" => [{ "type" => "string" }] }), "$.prefixItems", "prefixItems"),
     (cfg_val!({ "type" => "array", "items" => { "type" => "string" }, "contains" => { "type" => "string" } }), "$.contains", "contains"),
     (cfg_val!({ "type" => "array", "items" => { "type" => "string" }, "minContains" => 1 }), "$.minContains", "minContains"),
@@ -1089,7 +1085,6 @@ fn json_schema_import_fails_closed_on_unsupported_sibling_and_mismatched_constra
     (cfg_val!({ "type" => "object", "patternProperties" => { "^x-" => { "type" => "string" } } }), "$.patternProperties", "patternProperties"),
     (cfg_val!({ "type" => "object", "propertyNames" => { "minLength" => 1 } }), "$.propertyNames", "propertyNames"),
     // Composition / conditional / unevaluated / dependencies
-    (cfg_val!({ "allOf" => [{ "type" => "string" }] }), "$.allOf", "allOf"),
     (cfg_val!({ "not" => { "type" => "null" } }), "$.not", "not"),
     (cfg_val!({ "type" => "object", "if" => { "type" => "object" }, "then" => { "type" => "object" }, "else" => { "type" => "object" } }), "$.if", "if"),
     (cfg_val!({ "type" => "object", "dependentRequired" => { "a" => ["b"] } }), "$.dependentRequired", "dependentRequired"),
@@ -1268,4 +1263,273 @@ fn json_schema_oneof_enforces_exclusive_match_with_compiled_parity() {
     assert_eq!(err.path, "$.oneOf");
     assert!(err.message.contains("overlapping \"null\""), "unexpected error: {err}");
   }
+}
+
+#[test]
+fn compiled_schema_deep_nesting_does_not_stack_overflow() {
+  // Build a 2,048-level deep schema (far beyond MAX_SCHEMA_DEPTH = 64).
+  let mut deep_schema = SchemaType::Boolean;
+  for _ in 0..2048 {
+    deep_schema = SchemaType::optional(deep_schema);
+  }
+  let compiled = deep_schema.compile();
+  assert!(compiled.validate(&cfg_val!(null)).is_ok());
+
+  let err_c = compiled.validate(&cfg_val!(true)).expect_err("expected depth error");
+  assert!(err_c.message.contains("nesting depth exceeded"), "got: {err_c}");
+  assert_eq!(compiled.resolve(&cfg_val!(true)), Err(err_c.clone()));
+  assert_eq!(deep_schema.validate(&cfg_val!(true)), Err(err_c.clone()));
+  assert_eq!(deep_schema.resolve(&cfg_val!(true)), Err(err_c));
+
+  // Deeply nested array schema beyond MAX_SCHEMA_DEPTH.
+  let mut deep_arr = SchemaType::integer();
+  for _ in 0..2048 {
+    deep_arr = SchemaType::array(deep_arr).build();
+  }
+  let compiled_arr = deep_arr.compile();
+  let mut deep_val = cfg_val!(1);
+  for _ in 0..(MAX_SCHEMA_DEPTH + 4) {
+    deep_val = ConfigValue::Array(vec![deep_val]);
+  }
+  let err = compiled_arr.validate(&deep_val).expect_err("expected array depth error");
+  assert!(err.message.contains("nesting depth exceeded"), "got: {err}");
+  assert_eq!(deep_arr.validate(&deep_val), Err(err));
+}
+
+#[test]
+fn string_format_scanners_rfc_edge_cases_and_json_schema_roundtrip() {
+  let long_label = "a".repeat(63);
+  let over_label = "a".repeat(64);
+  let valid_long_host = format!("{long_label}.{long_label}.{long_label}.com");
+  let over_253_host = format!("{long_label}.{long_label}.{long_label}.{long_label}.com");
+
+  let cases: &[(StringFormat, &str, &[&str], &[&str])] = &[
+    (
+      StringFormat::Email,
+      "email",
+      &["user@example.com", "first.last+tag@sub.domain.co", "a@b.cd"],
+      &["", "no-at", "a@b@c.com", "@example.com", "user@", ".user@example.com", "user.@example.com", "a..b@example.com", "user@nodot", "user@bad..com", "user name@example.com"],
+    ),
+    (
+      StringFormat::Uri,
+      "uri",
+      &["https://example.com:8080/a%20b?x=1#frag", "urn:isbn:0451450523", "http://[::1]/path", "custom+scheme-1.0:opaque"],
+      &["", "noscheme", "1abc:foo", ":missing", "https://example.com/has space", "https://example.com/%2", "https://example.com/%ZZ", "ht!tp://example.com"],
+    ),
+    (
+      StringFormat::Uuid,
+      "uuid",
+      &["550e8400-e29b-41d4-a716-446655440000", "550E8400-E29B-41D4-A716-446655440000", "00000000-0000-0000-0000-000000000000"],
+      &["", "550e8400e29b41d4a716446655440000", "550e8400-e29b-41d4-a716-44665544000", "550e8400-e29b-41d4-a716-44665544000g", "550e8400_e29b_41d4_a716_446655440000"],
+    ),
+    (
+      StringFormat::Date,
+      "date",
+      &["2000-02-29", "2024-02-29", "2025-12-31", "1970-01-01"],
+      &["", "1900-02-29", "2023-02-29", "2024-00-10", "2024-13-01", "2024-04-31", "2024-02-00", "2024/01/01", "2024-1-1", "2024-01-01T00:00:00Z"],
+    ),
+    (
+      StringFormat::DateTime,
+      "date-time",
+      &["2024-02-29T23:59:59Z", "2024-02-29t12:30:00.123456+05:30", "2024-06-30T23:59:60Z", "2024-01-01T00:00:00-00:00"],
+      &["", "2024-02-29", "2024-02-29T12:00:00", "2024-02-29T24:00:00Z", "2024-02-29T12:60:00Z", "2024-02-29T12:00:61Z", "2024-02-29T12:00:00+24:00", "2024-02-29T12:00:00.Z", "1900-02-29T00:00:00Z"],
+    ),
+    (
+      StringFormat::Ipv4,
+      "ipv4",
+      &["0.0.0.0", "127.0.0.1", "192.168.1.42", "255.255.255.255"],
+      &["", "01.2.3.4", "256.0.0.1", "1.2.3", "1.2.3.4.5", "1.2.3.", ".1.2.3", "1..2.3", "-1.0.0.0", "1.2.3.a"],
+    ),
+    (
+      StringFormat::Ipv6,
+      "ipv6",
+      &["::", "::1", "2001:db8::1", "fe80::1ff:fe23:4567:890a", "::ffff:192.0.2.128", "2001:db8:0:0:0:0:2:1"],
+      &["", "::1::2", "1:2:3:4:5:6:7:8:9", "1:2:3:4:5:6:7", "12345::1", ":::", "::ffff:256.0.0.1", "2001:db8::g", ":1:2:3:4:5:6:7"],
+    ),
+    (
+      StringFormat::Hostname,
+      "hostname",
+      &["localhost", "a.b-c.example.com", "0-9.example.org", valid_long_host.as_str()],
+      &["", "-bad.com", "bad-.com", "a..b", "bad_host.com", "example.com.", over_label.as_str(), over_253_host.as_str()],
+    ),
+  ];
+
+  for &(fmt, name, ok_vals, bad_vals) in cases {
+    let schema = SchemaType::string_format(fmt);
+    let doc = schema.to_json_schema(None, None);
+    assert_eq!(doc.get("format"), Some(&cfg_val!(name)));
+    assert_eq!(SchemaType::from_json_schema(&doc).unwrap(), schema);
+
+    let mut samples: Vec<ConfigValue> = ok_vals.iter().map(|s| cfg_val!(*s)).collect();
+    for s in ok_vals {
+      assert!(schema.validate(&cfg_val!(*s)).is_ok(), "expected {name} to accept {s:?}");
+    }
+    for s in bad_vals {
+      assert_err_contains(schema.validate(&cfg_val!(*s)), &format!("format \"{name}\""));
+      samples.push(cfg_val!(*s));
+    }
+    assert_compiled_parity(&schema, &samples);
+  }
+
+  // format combined with one_of and min/max len.
+  let fmt_one_of = SchemaType::String { min_len: Some(3), max_len: Some(32), one_of: Some(vec!["a@b.co".into(), "c@d.io".into()]), format: Some(StringFormat::Email) };
+  assert_compiled_parity(&fmt_one_of, &[cfg_val!("a@b.co"), cfg_val!("x@y.zz"), cfg_val!("not-an-email"), cfg_val!("ab")]);
+
+  // Unknown and non-string format names fail closed at import time.
+  let err = SchemaType::from_json_schema(&cfg_val!({ "type" => "string", "format" => "unknown-fmt" })).expect_err("expected unknown format error");
+  assert!(err.message.contains("unsupported string format"), "got: {err}");
+  let err = SchemaType::from_json_schema(&cfg_val!({ "type" => "string", "format" => 42 })).expect_err("expected non-string format error");
+  assert!(err.message.contains("must be a string"), "got: {err}");
+}
+
+#[test]
+fn exclusive_numeric_bounds_tightening_and_json_schema_roundtrip() {
+  // Exclusive number bounds + tightening with inclusive bounds.
+  let num = SchemaType::number_exclusive_range(Some(0.0), Some(10.0));
+  assert_eq!(SchemaType::from_json_schema(&num.to_json_schema(None, None)).unwrap(), num);
+  check_cases(&num, &[cfg_val!(0.001), cfg_val!(5), cfg_val!(9.999)], &[(cfg_val!(0.0), "must be greater than 0"), (cfg_val!(0), "must be greater than 0"), (cfg_val!(10.0), "must be less than 10")]);
+  assert_compiled_parity(&num, &[cfg_val!(-1.0), cfg_val!(0.0), cfg_val!(0.5), cfg_val!(10.0), cfg_val!(11.0)]);
+
+  // Combined inclusive + exclusive tightening (exclusive wins when tighter or equal).
+  let tightened_num = SchemaType::Number { min: Some(0.0), max: Some(10.0), integer: false, exclusive_min: Some(0.0), exclusive_max: Some(10.0) };
+  assert_compiled_parity(&tightened_num, &[cfg_val!(0.0), cfg_val!(0.1), cfg_val!(9.9), cfg_val!(10.0)]);
+  assert!(tightened_num.validate(&cfg_val!(0.0)).is_err());
+  assert!(tightened_num.validate(&cfg_val!(10.0)).is_err());
+
+  // Exclusive integer bounds + i64 boundary edge cases.
+  let int_s = SchemaType::integer_exclusive_range(Some(0), Some(10));
+  assert_eq!(SchemaType::from_json_schema(&int_s.to_json_schema(None, None)).unwrap(), int_s);
+  check_cases(&int_s, &[cfg_val!(1), cfg_val!(9), cfg_val!(5.0)], &[(cfg_val!(0), "below the minimum"), (cfg_val!(10), "above the maximum"), (cfg_val!(5.5), "expected integer")]);
+  assert_compiled_parity(&int_s, &[cfg_val!(0), cfg_val!(1), cfg_val!(9), cfg_val!(10), cfg_val!(5.0), cfg_val!(5.5)]);
+
+  let empty_hi = SchemaType::integer_exclusive_range(Some(i64::MAX), None);
+  assert!(empty_hi.validate(&cfg_val!(i64::MAX)).is_err());
+  assert_compiled_parity(&empty_hi, &[cfg_val!(i64::MAX), cfg_val!(0), cfg_val!(i64::MIN)]);
+
+  let empty_lo = SchemaType::integer_exclusive_range(None, Some(i64::MIN));
+  assert!(empty_lo.validate(&cfg_val!(i64::MIN)).is_err());
+  assert_compiled_parity(&empty_lo, &[cfg_val!(i64::MIN), cfg_val!(0), cfg_val!(i64::MAX)]);
+
+  // Contradictory bounds fail closed at import time.
+  for bad_doc in [
+    cfg_val!({ "type" => "number", "exclusiveMinimum" => 5, "maximum" => 5 }),
+    cfg_val!({ "type" => "number", "minimum" => 5, "exclusiveMaximum" => 5 }),
+    cfg_val!({ "type" => "number", "exclusiveMinimum" => 5, "exclusiveMaximum" => 5 }),
+    cfg_val!({ "type" => "integer", "exclusiveMinimum" => 5, "exclusiveMaximum" => 6 }),
+    cfg_val!({ "type" => "integer", "exclusiveMinimum" => 1.5 }),
+  ] {
+    assert!(SchemaType::from_json_schema(&bad_doc).is_err(), "expected import error for {bad_doc:?}");
+  }
+}
+
+#[test]
+fn array_min_items_and_unique_items_with_deep_equal_and_resolve() {
+  // minItems + maxItems + uniqueItems round-trip.
+  let schema = SchemaType::array(SchemaType::number()).min_items(2).max_items(20).unique_items(true).build();
+  let doc = schema.to_json_schema(None, None);
+  assert_eq!(doc.get("minItems"), Some(&cfg_val!(2)));
+  assert_eq!(doc.get("uniqueItems"), Some(&cfg_val!(true)));
+  assert_eq!(SchemaType::from_json_schema(&doc).unwrap(), schema);
+
+  // Small array (<= 8 linear path): minItems, 1 == 1.0, -0.0 == 0.
+  check_cases(
+    &schema,
+    &[cfg_val!([1, 2, 3]), cfg_val!([1.5, 2.5])],
+    &[(cfg_val!([1]), "fewer than 2 items"), (cfg_val!([1, 1.0]), "duplicate array item"), (cfg_val!([-0.0, 0]), "duplicate array item")],
+  );
+  assert_compiled_parity(&schema, &[cfg_val!([1]), cfg_val!([1, 2]), cfg_val!([1, 1.0]), cfg_val!([-0.0, 0])]);
+
+  // Large array (> 8 SlotTable + hash_config_value path): 1 == 1.0, -0.0 == 0, reordered object keys.
+  let mut large_distinct: Vec<ConfigValue> = (0..12_i64).map(ConfigValue::Int).collect();
+  assert!(schema.validate(&ConfigValue::Array(large_distinct.clone())).is_ok());
+  large_distinct.push(ConfigValue::Float(3.0)); // duplicates Int(3)
+  let err = schema.validate(&ConfigValue::Array(large_distinct.clone())).expect_err("expected duplicate 3.0");
+  assert_eq!(err.path, "$[12]");
+  assert!(err.message.contains("duplicate array item"), "got: {err}");
+  assert_compiled_parity(&schema, &[ConfigValue::Array(large_distinct)]);
+
+  let mut neg_zero_large: Vec<ConfigValue> = (0..10_i64).map(ConfigValue::Int).collect();
+  neg_zero_large.push(ConfigValue::Float(-0.0)); // duplicates Int(0)
+  assert_compiled_parity(&schema, &[ConfigValue::Array(neg_zero_large.clone())]);
+  assert!(schema.validate(&ConfigValue::Array(neg_zero_large)).is_err());
+
+  // Reordered object keys in uniqueItems (both <= 8 and > 8).
+  let obj_arr = SchemaType::array(SchemaType::object().field("a", SchemaType::integer(), true).field_with_default("b", SchemaType::integer(), cfg_val!(2)).build()).unique_items(true).build();
+  let reordered_small = cfg_val!([{ "a" => 1, "b" => 2 }, { "b" => 2, "a" => 1 }]);
+  assert_err_contains(obj_arr.validate(&reordered_small), "duplicate array item");
+  assert_compiled_parity(&obj_arr, &[reordered_small]);
+
+  let mut reordered_large: Vec<ConfigValue> = (0..10_i64).map(|i| cfg_val!({ "a" => i, "b" => i + 10 })).collect();
+  reordered_large.push(cfg_val!({ "b" => 15, "a" => 5 })); // matches index 5 with reversed key order
+  let err_large = obj_arr.validate(&ConfigValue::Array(reordered_large.clone())).expect_err("expected reordered dup");
+  assert_eq!(err_large.path, "$[10]");
+  assert_compiled_parity(&obj_arr, &[ConfigValue::Array(reordered_large)]);
+
+  // Default-induced duplicate during resolve: distinct before defaults, duplicate after!
+  let def_dup = cfg_val!([{ "a" => 1 }, { "a" => 1, "b" => 2 }]);
+  assert!(obj_arr.validate(&def_dup).is_ok());
+  let err_res = obj_arr.resolve(&def_dup).expect_err("expected duplicate after default resolution");
+  assert_eq!(err_res.path, "$[1]");
+  assert!(err_res.message.contains("duplicate array item"), "got: {err_res}");
+  assert_compiled_parity(&obj_arr, &[def_dup]);
+
+  // Invalid import constraints fail closed.
+  assert!(SchemaType::from_json_schema(&cfg_val!({ "type" => "array", "items" => { "type" => "integer" }, "minItems" => 5, "maxItems" => 2 })).is_err());
+  assert!(SchemaType::from_json_schema(&cfg_val!({ "type" => "array", "items" => { "type" => "integer" }, "uniqueItems" => "yes" })).is_err());
+}
+
+#[test]
+fn all_of_conjunction_sequential_defaults_and_zod_schemars_roundtrip() {
+  // 1. Numeric intersection via allOf.
+  let num_all = SchemaType::all_of(vec![SchemaType::integer_range(Some(0), None), SchemaType::integer_range(None, Some(10))]);
+  assert_eq!(SchemaType::from_json_schema(&num_all.to_json_schema(None, None)).unwrap(), num_all);
+  check_cases(&num_all, &[cfg_val!(0), cfg_val!(5), cfg_val!(10)], &[(cfg_val!(-1), "below the minimum"), (cfg_val!(11), "above the maximum")]);
+  assert_compiled_parity(&num_all, &[cfg_val!(-1), cfg_val!(0), cfg_val!(5), cfg_val!(10), cfg_val!(11), cfg_val!("bad")]);
+
+  // 2. Realistic Zod / schemars Draft 2020-12 schema combining $defs/$ref, allOf, format, exclusive bounds, minItems, uniqueItems, and sequential defaults.
+  let doc = cfg_val!({
+    "$schema" => DRAFT_2020_12,
+    "$defs" => {
+      "BaseEndpoint" => {
+        "type" => "object",
+        "properties" => {
+          "url" => { "type" => "string", "format" => "uri" },
+          "timeout" => { "type" => "number", "exclusiveMinimum" => 0, "maximum" => 60, "default" => 5.0 }
+        },
+        "required" => ["url"]
+      }
+    },
+    "allOf" => [
+      { "$ref" => "#/$defs/BaseEndpoint" },
+      {
+        "type" => "object",
+        "properties" => {
+          "contact" => { "type" => "string", "format" => "email" },
+          "tags" => { "type" => "array", "items" => { "type" => "string", "minLength" => 1 }, "minItems" => 1, "uniqueItems" => true, "default" => ["default"] }
+        },
+        "required" => ["contact"]
+      }
+    ]
+  });
+  let schema = SchemaType::from_json_schema(&doc).unwrap();
+  assert_eq!(SchemaType::from_json_schema(&schema.to_json_schema(None, None)).unwrap(), schema);
+
+  let minimal = cfg_val!({ "url" => "https://api.example.com/v1", "contact" => "ops@example.com" });
+  assert!(schema.validate(&minimal).is_ok());
+  let resolved = schema.resolve(&minimal).unwrap();
+  assert_eq!(resolved.get("timeout"), Some(&cfg_val!(5.0)));
+  assert_eq!(resolved.get("tags"), Some(&cfg_val!(["default"])));
+
+  let samples = [
+    minimal,
+    cfg_val!({ "url" => "not a uri", "contact" => "ops@example.com" }),
+    cfg_val!({ "url" => "https://api.example.com", "contact" => "bad-email" }),
+    cfg_val!({ "url" => "https://api.example.com", "contact" => "ops@example.com", "timeout" => 0 }),
+    cfg_val!({ "url" => "https://api.example.com", "contact" => "ops@example.com", "tags" => ["a", "a"] }),
+    cfg_val!({ "url" => "https://api.example.com", "contact" => "ops@example.com", "tags" => [] }),
+  ];
+  assert_compiled_parity(&schema, &samples);
+
+  // Empty allOf fails closed at import time.
+  assert!(SchemaType::from_json_schema(&cfg_val!({ "allOf" => [] })).is_err());
 }
