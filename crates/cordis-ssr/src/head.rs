@@ -9,7 +9,7 @@ use futures_util::future::{BoxFuture, join_all};
 use serde::{Deserialize, Serialize};
 use std::{
   borrow::Cow,
-  collections::{HashMap, HashSet, hash_map::Entry},
+  collections::{HashMap, hash_map::Entry},
   future::Future,
   hash::Hash,
   prelude::v1::*,
@@ -76,7 +76,17 @@ fn html_node_to_link_header(node: &Html) -> Option<String> {
   tag.eq_ignore_ascii_case("link").then(|| format_link_header(find_attr(attrs, "href")?, find_attr(attrs, "rel")?, find_attr(attrs, "as"), find_attr(attrs, "crossorigin"))).flatten()
 }
 
-pub(crate) fn collect_link_headers_from_nodes(nodes: &[Html], seen: &mut HashSet<String>, mut on_header: impl FnMut(String)) {
+#[derive(Default)]
+pub(crate) struct SmallStringSet(SmallMap<String, ()>);
+
+impl SmallStringSet {
+  #[inline]
+  pub(crate) fn insert(&mut self, s: String) -> bool {
+    self.0.insert_if_absent(s, ())
+  }
+}
+
+pub(crate) fn collect_link_headers_from_nodes(nodes: &[Html], seen: &mut SmallStringSet, mut on_header: impl FnMut(String)) {
   let mut stack: Vec<(usize, &Html)> = Vec::new();
   for root in nodes {
     match root {
@@ -310,7 +320,7 @@ impl RenderHead {
   }
   /// Collects deduplicated RFC 8288 HTTP `Link` preload header values from synchronous head hooks.
   pub fn collect_link_headers(&self, info: &PageInfo) -> Vec<String> {
-    let (mut seen, mut out) = (HashSet::new(), Vec::new());
+    let (mut seen, mut out) = (SmallStringSet::default(), Vec::new());
     collect_link_headers_from_nodes(&self.collect(info), &mut seen, |hdr| out.push(hdr));
     out
   }

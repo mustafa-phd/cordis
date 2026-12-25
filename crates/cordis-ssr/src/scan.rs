@@ -1,6 +1,86 @@
-use crate::sanitize::{has_ascii_prefix, is_boundary_byte, is_rawtext_or_rcdata_tag, is_tag_match, lower_ascii};
+use crate::{
+  escape::{first_mask_offset, has_zero_byte, splat},
+  sanitize::{has_ascii_prefix, is_boundary_byte, is_rawtext_or_rcdata_tag, is_tag_match, lower_ascii},
+};
 use memchr::{memchr, memchr2, memchr3};
 use std::{borrow::Cow, prelude::v1::*};
+
+#[inline(always)]
+pub(crate) fn find_byte_fast(a: u8, hay: &[u8]) -> Option<usize> {
+  let sa = splat(a);
+  let limit = hay.len().min(32);
+  let (chunks, _) = hay[..limit].as_chunks::<8>();
+  let mut off = 0usize;
+  for chunk in chunks {
+    let m = has_zero_byte(u64::from_le_bytes(*chunk) ^ sa);
+    if m != 0 {
+      return Some(off + first_mask_offset(m));
+    }
+    off += 8;
+  }
+  if hay.len() <= 32 {
+    for (j, &c) in hay[off..].iter().enumerate() {
+      if c == a {
+        return Some(off + j);
+      }
+    }
+    None
+  } else {
+    memchr(a, &hay[off..]).map(|r| off + r)
+  }
+}
+
+#[inline(always)]
+pub(crate) fn find_byte2_fast(a: u8, b: u8, hay: &[u8]) -> Option<usize> {
+  let (sa, sb) = (splat(a), splat(b));
+  let limit = hay.len().min(32);
+  let (chunks, _) = hay[..limit].as_chunks::<8>();
+  let mut off = 0usize;
+  for chunk in chunks {
+    let w = u64::from_le_bytes(*chunk);
+    let m = has_zero_byte(w ^ sa) | has_zero_byte(w ^ sb);
+    if m != 0 {
+      return Some(off + first_mask_offset(m));
+    }
+    off += 8;
+  }
+  if hay.len() <= 32 {
+    for (j, &c) in hay[off..].iter().enumerate() {
+      if c == a || c == b {
+        return Some(off + j);
+      }
+    }
+    None
+  } else {
+    memchr2(a, b, &hay[off..]).map(|r| off + r)
+  }
+}
+
+#[inline(always)]
+pub(crate) fn find_byte3_fast(a: u8, b: u8, c: u8, hay: &[u8]) -> Option<usize> {
+  let (sa, sb, sc) = (splat(a), splat(b), splat(c));
+  let limit = hay.len().min(32);
+  let (chunks, _) = hay[..limit].as_chunks::<8>();
+  let mut off = 0usize;
+  for chunk in chunks {
+    let w = u64::from_le_bytes(*chunk);
+    let m = has_zero_byte(w ^ sa) | has_zero_byte(w ^ sb) | has_zero_byte(w ^ sc);
+    if m != 0 {
+      return Some(off + first_mask_offset(m));
+    }
+    off += 8;
+  }
+  if hay.len() <= 32 {
+    for (j, &ch) in hay[off..].iter().enumerate() {
+      if ch == a || ch == b || ch == c {
+        return Some(off + j);
+      }
+    }
+    None
+  } else {
+    memchr3(a, b, c, &hay[off..]).map(|r| off + r)
+  }
+}
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ScriptEsc(u8);
@@ -196,7 +276,7 @@ pub fn html_tag_name_len(s: &str) -> usize {
 #[inline]
 fn skip_quoted_string(bytes: &[u8], q: u8, mut cur: usize) -> Option<usize> {
   loop {
-    let off = memchr2(q, b'\\', &bytes[cur..])?;
+    let off = find_byte2_fast(q, b'\\', &bytes[cur..])?;
     cur += off;
     if bytes[cur] == b'\\' {
       cur += 2;
@@ -226,42 +306,9 @@ pub fn scan_unquoted_bytes(bytes: &[u8], mut f: impl FnMut(usize, u8) -> bool) -
   None
 }
 
-const BRACE_LUT: [u8; 256] = {
-  let mut t = [0u8; 256];
-  t[b'{' as usize] = 1;
-  t[b'}' as usize] = 2;
-  t[b'"' as usize] = 3;
-  t[b'\'' as usize] = 4;
-  t
-};
-
-#[cold]
-#[inline(never)]
-fn find_closing_brace_long(bytes: &[u8], mut i: usize, mut depth: usize) -> Option<usize> {
-  while i < bytes.len() {
-    let brace_pos = i + memchr2(b'{', b'}', &bytes[i..])?;
-    if let Some(q_off) = memchr2(b'"', b'\'', &bytes[i..brace_pos]) {
-      let qpos = i + q_off;
-      i = skip_quoted_string(bytes, bytes[qpos], qpos + 1)?;
-      continue;
-    }
-    if bytes[brace_pos] == b'{' {
-      depth += 1;
-    } else if depth == 0 {
-      return Some(brace_pos);
-    } else {
-      depth -= 1;
-    }
-    i = brace_pos + 1;
-  }
-  None
-}
-
-#[cold]
-#[inline(never)]
-fn find_closing_brace_in_quote(bytes: &[u8], q: u8, i: usize, depth: usize) -> Option<usize> {
-  let next = skip_quoted_string(bytes, q, i)?;
-  find_closing_brace_long(bytes, next, depth)
+#[inline(always)]
+const fn swar_brace_mask(w: u64) -> u64 {
+  has_zero_byte(w ^ 0x7B7B_7B7B_7B7B_7B7B) | has_zero_byte(w ^ 0x7D7D_7D7D_7D7D_7D7D) | has_zero_byte(w ^ 0x2222_2222_2222_2222) | has_zero_byte(w ^ 0x2727_2727_2727_2727)
 }
 
 /// Finds the matching `}` for an already-opened `{`, skipping nested `{...}` and quoted strings.
@@ -269,47 +316,55 @@ pub fn find_closing_brace(text: &str) -> Option<usize> {
   let bytes = text.as_bytes();
   let mut depth = 0usize;
   let mut i = 0usize;
-  let fast = &bytes[..bytes.len().min(64)];
-  while i < fast.len() {
-    match BRACE_LUT[fast[i] as usize] {
-      0 => i += 1,
-      1 => {
-        depth += 1;
-        i += 1;
-      }
-      2 => {
-        if depth == 0 {
-          return Some(i);
-        }
-        depth -= 1;
-        i += 1;
-      }
-      _ => {
-        let q = fast[i];
-        i += 1;
-        let mut closed = false;
-        while i < fast.len() {
-          let b = fast[i];
-          if b == b'\\' {
-            i += 2;
-            if i > bytes.len() {
-              return None;
-            }
-          } else if b == q {
-            i += 1;
-            closed = true;
-            break;
-          } else {
-            i += 1;
-          }
-        }
-        if !closed {
-          return find_closing_brace_in_quote(bytes, q, i, depth);
-        }
+  'outer: while i < bytes.len() {
+    let (chunks, rem) = bytes[i..].as_chunks::<8>();
+    let mut hit = None;
+    for (ci, chunk) in chunks.iter().enumerate() {
+      let m = swar_brace_mask(u64::from_le_bytes(*chunk));
+      if m != 0 {
+        hit = Some(i + (ci << 3) + first_mask_offset(m));
+        break;
       }
     }
+    if let Some(pos) = hit {
+      match bytes[pos] {
+        b'{' => {
+          depth += 1;
+          i = pos + 1;
+        }
+        b'}' => {
+          if depth == 0 {
+            return Some(pos);
+          }
+          depth -= 1;
+          i = pos + 1;
+        }
+        q => {
+          i = skip_quoted_string(bytes, q, pos + 1)?;
+        }
+      }
+      continue;
+    }
+    let base = i + (chunks.len() << 3);
+    for (j, &c) in rem.iter().enumerate() {
+      match c {
+        b'{' => depth += 1,
+        b'}' => {
+          if depth == 0 {
+            return Some(base + j);
+          }
+          depth -= 1;
+        }
+        b'"' | b'\'' => {
+          i = skip_quoted_string(bytes, c, base + j + 1)?;
+          continue 'outer;
+        }
+        _ => {}
+      }
+    }
+    return None;
   }
-  if i < bytes.len() { find_closing_brace_long(bytes, i, depth) } else { None }
+  None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,11 +374,25 @@ pub enum TagOpenError {
   UnclosedTag,
 }
 
-/// Scans an HTML or component start-tag header starting immediately after `<` (or `<TagName`),
-/// optionally invoking `brace_hook` on `{` to skip balanced template interpolations.
-pub fn scan_tag_open_with(s: &str, brace_hook: Option<fn(&str) -> Option<usize>>) -> Result<(&str, &str, bool), TagOpenError> {
+#[inline(always)]
+fn scan_tag_open_inner<const HAS_BRACE: bool>(s: &str, brace_hook: Option<fn(&str) -> Option<usize>>) -> Result<(&str, &str, bool), TagOpenError> {
   let b = s.as_bytes();
   let (mut p, mut st) = (0usize, 0u8);
+  while p < b.len() {
+    let c = b[p];
+    if c == b'>' {
+      return Ok((&s[..p], &s[p + 1..], false));
+    }
+    if c.is_ascii_whitespace() {
+      p += 1;
+      st = 1;
+      break;
+    }
+    if c == b'/' || (HAS_BRACE && c == b'{') {
+      break;
+    }
+    p += 1;
+  }
   while p < b.len() {
     if st == 4 {
       while p < b.len() && b[p].is_ascii_whitespace() {
@@ -338,7 +407,7 @@ pub fn scan_tag_open_with(s: &str, brace_hook: Option<fn(&str) -> Option<usize>>
           p = p + memchr(c, &b[p + 1..]).ok_or(TagOpenError::UnclosedQuote(p))? + 2;
           st = 1;
         }
-        b'{' if brace_hook.is_some() => {
+        b'{' if HAS_BRACE => {
           let Some(hook) = brace_hook else { unreachable!() };
           p += 2 + hook(&s[p + 1..]).ok_or(TagOpenError::UnbalancedBrace(p))?;
           st = 1;
@@ -350,26 +419,55 @@ pub fn scan_tag_open_with(s: &str, brace_hook: Option<fn(&str) -> Option<usize>>
       }
       continue;
     }
-    let rel = if brace_hook.is_some() { memchr3(b'>', b'=', b'{', &b[p..]) } else { memchr2(b'>', b'=', &b[p..]) }.ok_or(TagOpenError::UnclosedTag)?;
+    let rel = if HAS_BRACE { memchr3(b'>', b'=', b'{', &b[p..]) } else { memchr2(b'>', b'=', &b[p..]) }.ok_or(TagOpenError::UnclosedTag)?;
     let pos = p + rel;
     match b[pos] {
       b'>' => {
-        let self_closing = is_self_closing_before_gt(st, &b[p..pos]);
+        let self_closing = if pos > p && b[pos - 1] != b'/' { false } else { is_self_closing_before_gt(st, &b[p..pos]) };
         let end = if self_closing { pos - 1 } else { pos };
         return Ok((&s[..end], &s[pos + 1..], self_closing));
       }
-      b'{' => {
+      b'{' if HAS_BRACE => {
         let Some(hook) = brace_hook else { unreachable!() };
         p = pos + 2 + hook(&s[pos + 1..]).ok_or(TagOpenError::UnbalancedBrace(pos))?;
         st = 1;
       }
       _ => {
-        st = step_tag_attr_state(advance_tag_state_no_eq(st, &b[p..pos]), b'=');
+        st = if matches!(st, 1..=3) && pos > p && !b[pos - 1].is_ascii_whitespace() && b[pos - 1] != b'/' { 4 } else { step_tag_attr_state(advance_tag_state_no_eq(st, &b[p..pos]), b'=') };
         p = pos + 1;
+        if st == 4 {
+          match b.get(p) {
+            Some(&c @ (b'"' | b'\'')) => {
+              p = p + memchr(c, &b[p + 1..]).ok_or(TagOpenError::UnclosedQuote(p))? + 2;
+              st = 1;
+            }
+            Some(&b'{') if HAS_BRACE => {
+              let Some(hook) = brace_hook else { unreachable!() };
+              p += 2 + hook(&s[p + 1..]).ok_or(TagOpenError::UnbalancedBrace(p))?;
+              st = 1;
+            }
+            Some(&b'>') => return Ok((&s[..p], &s[p + 1..], false)),
+            Some(&ch) if !ch.is_ascii_whitespace() => {
+              st = 5;
+              p += 1;
+              if b.get(p) == Some(&b'>') {
+                return Ok((&s[..p], &s[p + 1..], false));
+              }
+            }
+            _ => {}
+          }
+        }
       }
     }
   }
   Err(TagOpenError::UnclosedTag)
+}
+
+/// Scans an HTML or component start-tag header starting immediately after `<` (or `<TagName`),
+/// optionally invoking `brace_hook` on `{` to skip balanced template interpolations.
+#[inline]
+pub fn scan_tag_open_with(s: &str, brace_hook: Option<fn(&str) -> Option<usize>>) -> Result<(&str, &str, bool), TagOpenError> {
+  if brace_hook.is_some() { scan_tag_open_inner::<true>(s, brace_hook) } else { scan_tag_open_inner::<false>(s, None) }
 }
 
 fn scan_gt_state(b: &[u8], mut step_gt: impl FnMut(&[u8]) -> bool) -> Option<usize> {
@@ -410,43 +508,68 @@ pub fn scan_markup_decl(src: &str) -> Option<usize> {
 
 /// Decodes HTML numeric character references and common named entities.
 pub fn decode_entities(s: &str) -> Cow<'_, str> {
-  if memchr(b'&', s.as_bytes()).is_none() {
+  let Some(first) = find_byte_fast(b'&', s.as_bytes()) else {
     return Cow::Borrowed(s);
-  }
-  let (mut out, mut r) = (String::with_capacity(s.len()), s);
-  while let Some(i) = memchr(b'&', r.as_bytes()) {
-    out.push_str(&r[..i]);
-    r = &r[i + 1..];
+  };
+  let mut out = String::with_capacity(s.len());
+  out.push_str(&s[..first]);
+  let mut r = &s[first + 1..];
+  loop {
+    let rb = r.as_bytes();
     if let Some(n) = r.strip_prefix('#') {
       let (rad, d) = n.strip_prefix(['x', 'X']).map_or((10, n), |h| (16, h));
       let k = d.bytes().take_while(|b| b.is_ascii_digit() || (rad == 16 && b.is_ascii_hexdigit())).count();
       if k > 0 {
         out.push(u32::from_str_radix(&d[..k], rad).ok().filter(|&v| v > 0).and_then(char::from_u32).unwrap_or('\u{FFFD}'));
         r = d[k..].strip_prefix(';').unwrap_or(&d[k..]);
-        continue;
+      } else {
+        out.push('&');
       }
-    } else if let Some(e) = memchr(b';', &r.as_bytes()[..r.len().min(8)])
-      && let Some(c) = lower_ascii(&r[..e], &mut [0; 16]).and_then(|l| match l {
-        b"amp" => Some('&'),
-        b"lt" => Some('<'),
-        b"gt" => Some('>'),
-        b"quot" => Some('"'),
-        b"apos" => Some('\''),
-        b"colon" => Some(':'),
-        b"tab" => Some('\t'),
-        b"newline" => Some('\n'),
-        b"sol" => Some('/'),
-        b"bsol" => Some('\\'),
-        _ => None,
-      })
-    {
-      out.push(c);
-      r = &r[e + 1..];
-      continue;
+    } else {
+      let end = rb[..rb.len().min(8)].iter().position(|&b| b == b';');
+      let decoded = end.and_then(|e| {
+        let ent = &rb[..e];
+        let c = match ent {
+          b"amp" => Some('&'),
+          b"lt" => Some('<'),
+          b"gt" => Some('>'),
+          b"quot" => Some('"'),
+          b"apos" => Some('\''),
+          b"colon" => Some(':'),
+          b"tab" => Some('\t'),
+          b"newline" => Some('\n'),
+          b"sol" => Some('/'),
+          b"bsol" => Some('\\'),
+          _ => lower_ascii(&r[..e], &mut [0; 16]).and_then(|l| match l {
+            b"amp" => Some('&'),
+            b"lt" => Some('<'),
+            b"gt" => Some('>'),
+            b"quot" => Some('"'),
+            b"apos" => Some('\''),
+            b"colon" => Some(':'),
+            b"tab" => Some('\t'),
+            b"newline" => Some('\n'),
+            b"sol" => Some('/'),
+            b"bsol" => Some('\\'),
+            _ => None,
+          }),
+        };
+        c.map(|ch| (e, ch))
+      });
+      if let Some((e, c)) = decoded {
+        out.push(c);
+        r = &r[e + 1..];
+      } else {
+        out.push('&');
+      }
     }
-    out.push('&');
+    let Some(i) = find_byte_fast(b'&', r.as_bytes()) else {
+      out.push_str(r);
+      break;
+    };
+    out.push_str(&r[..i]);
+    r = &r[i + 1..];
   }
-  out.push_str(r);
   Cow::Owned(out)
 }
 
@@ -615,6 +738,7 @@ const ATTR_NAME_STOP: [bool; 256] = {
 /// - `Ok(Some(len))` advances past the brace construct by `len` bytes,
 /// - `Ok(None)` terminates an unquoted value at `p` (e.g., template block delimiter),
 /// - `Err(())` reports [`AttrScanError::UnbalancedBrace`].
+#[inline]
 pub fn scan_html_attr_with<'a>(src: &'a str, start: usize, end: usize, mut on_brace: impl FnMut(&str, bool) -> Result<Option<usize>, ()>) -> Result<Option<HtmlAttr<'a>>, AttrScanError> {
   let (bytes, mut p) = (src.as_bytes(), start);
   let slice = &bytes[..end];
@@ -625,30 +749,37 @@ pub fn scan_html_attr_with<'a>(src: &'a str, start: usize, end: usize, mut on_br
     return Ok(None);
   }
   let (name, after_name) = (&src[start..p], p);
-  while p < slice.len() && slice[p].is_ascii_whitespace() {
-    p += 1;
-  }
-  if p >= slice.len() || slice[p] != b'=' {
+  if p >= slice.len() {
     return Ok(Some(HtmlAttr { name, after_name, val: None, next: after_name }));
   }
+  if slice[p] != b'=' {
+    while p < slice.len() && slice[p].is_ascii_whitespace() {
+      p += 1;
+    }
+    if p >= slice.len() || slice[p] != b'=' {
+      return Ok(Some(HtmlAttr { name, after_name, val: None, next: after_name }));
+    }
+  }
   p += 1;
-  while p < slice.len() && slice[p].is_ascii_whitespace() {
+  if p < slice.len() && slice[p].is_ascii_whitespace() {
     p += 1;
+    while p < slice.len() && slice[p].is_ascii_whitespace() {
+      p += 1;
+    }
   }
   if p >= slice.len() {
     return Err(AttrScanError::MissingValue(p));
   }
   let (val_start, qb) = (p, slice[p]);
-  let quote = matches!(qb, b'"' | b'\'').then_some(qb);
-  let mut cur = val_start + usize::from(quote.is_some());
-  if let Some(q) = quote {
+  if matches!(qb, b'"' | b'\'') {
+    let mut cur = val_start + 1;
     while cur < slice.len() {
-      let Some(off) = memchr2(q, b'{', &slice[cur..]) else {
+      let Some(off) = memchr2(qb, b'{', &slice[cur..]) else {
         return Err(AttrScanError::UnclosedQuote(val_start));
       };
       cur += off;
-      if slice[cur] == q {
-        return Ok(Some(HtmlAttr { name, after_name, val: Some((val_start, Some(q as char), val_start + 1, cur)), next: cur + 1 }));
+      if slice[cur] == qb {
+        return Ok(Some(HtmlAttr { name, after_name, val: Some((val_start, Some(qb as char), val_start + 1, cur)), next: cur + 1 }));
       }
       match on_brace(&src[cur..end], true) {
         Ok(Some(adv)) => cur += adv,
@@ -658,6 +789,7 @@ pub fn scan_html_attr_with<'a>(src: &'a str, start: usize, end: usize, mut on_br
     }
     return Err(AttrScanError::UnclosedQuote(val_start));
   }
+  let mut cur = val_start;
   while cur < slice.len() {
     while cur < slice.len() && !ATTR_NAME_STOP[slice[cur] as usize] {
       cur += 1;
@@ -675,7 +807,12 @@ pub fn scan_html_attr_with<'a>(src: &'a str, start: usize, end: usize, mut on_br
         cur += 1;
       }
       b'{' => match on_brace(&src[cur..end], false) {
-        Ok(Some(adv)) => cur += adv,
+        Ok(Some(adv)) => {
+          cur += adv;
+          if cur >= slice.len() || slice[cur].is_ascii_whitespace() {
+            break;
+          }
+        }
         Ok(None) => break,
         Err(()) => return Err(AttrScanError::UnbalancedBrace(cur)),
       },

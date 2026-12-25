@@ -45,14 +45,23 @@ impl<F: Unpin> Unpin for TimeoutFuture<F> {}
 impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> TimeoutFuture<F> {
   pub(crate) fn new(fut: F, boundary: Option<Duration>, rem: Option<Duration>, label: &'static str, id: u64) -> Self {
     #[cfg(not(target_arch = "wasm32"))]
+    let has_rt = (boundary.is_some() || rem.is_some()) && tokio::runtime::Handle::try_current().is_ok();
+    #[cfg(target_arch = "wasm32")]
+    let has_rt = false;
+    Self::new_checked(fut, boundary, rem, label, id, has_rt)
+  }
+
+  #[inline]
+  pub(crate) fn new_checked(fut: F, boundary: Option<Duration>, rem: Option<Duration>, label: &'static str, id: u64, has_rt: bool) -> Self {
+    #[cfg(not(target_arch = "wasm32"))]
     {
-      let dur = if boundary.is_some() || rem.is_some() { if tokio::runtime::Handle::try_current().is_ok() { boundary.into_iter().chain(rem).min() } else { None } } else { None };
+      let dur = if has_rt { boundary.into_iter().chain(rem).min() } else { None };
       let expired_zero = dur == Some(Duration::ZERO) && rem == Some(Duration::ZERO);
       Self { fut, dur, expired_zero, sleep: None, label, id }
     }
     #[cfg(target_arch = "wasm32")]
     {
-      let _ = (boundary, rem, label, id);
+      let _ = (boundary, rem, label, id, has_rt);
       Self { fut }
     }
   }
@@ -189,10 +198,15 @@ impl ResponseMeta {
       return false;
     }
     let mut low_buf = [0u8; DEFAULT_MAX_HEADER_NAME_BYTES];
-    for (dst, &b) in low_buf.iter_mut().zip(name.as_bytes()) {
-      *dst = b.to_ascii_lowercase();
-    }
-    let Ok(low_key) = std::str::from_utf8(&low_buf[..name.len()]) else { return false };
+    let low_key = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+      for (dst, &b) in low_buf.iter_mut().zip(name.as_bytes()) {
+        *dst = b.to_ascii_lowercase();
+      }
+      let Ok(s) = std::str::from_utf8(&low_buf[..name.len()]) else { return false };
+      s
+    } else {
+      name.as_str()
+    };
     let entry_bytes = name.len().saturating_add(value.len());
     let (drop_count, drop_bytes) = if replace { g.headers.get(low_key).map_or((0, 0), |(b, v)| (v.len(), *b)) } else { (0, 0) };
     let new_count = g.count.saturating_sub(drop_count).saturating_add(1);
