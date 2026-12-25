@@ -63,6 +63,8 @@ impl CompressionEncoding {
 }
 
 pub type BoxByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, HttpError>> + Send>>;
+#[cfg(not(target_arch = "wasm32"))]
+pub type BoxNativeByteStream = Pin<Box<dyn Stream<Item = Result<ntex::util::Bytes, HttpError>> + Send>>;
 
 fn decode_json_bytes<T: DeserializeOwned>(b: &[u8]) -> Result<T, HttpError> {
   serde_json::from_slice(b).map_err(|e| HttpError::decode_error(format!("JSON decode: {e}")))
@@ -76,8 +78,19 @@ pub enum RequestBody {
     data: Bytes,
     content_type: Option<String>,
   },
+  #[cfg(not(target_arch = "wasm32"))]
+  NativeBytes {
+    data: ntex::util::Bytes,
+    content_type: Option<String>,
+  },
   Stream {
     stream: Arc<Mutex<Option<BoxByteStream>>>,
+    content_type: Option<String>,
+    content_length: Option<u64>,
+  },
+  #[cfg(not(target_arch = "wasm32"))]
+  NativeStream {
+    stream: Arc<Mutex<Option<BoxNativeByteStream>>>,
     content_type: Option<String>,
     content_length: Option<u64>,
   },
@@ -87,7 +100,11 @@ impl fmt::Debug for RequestBody {
     match self {
       Self::Empty => f.write_str("RequestBody::Empty"),
       Self::Bytes { data, content_type } => write!(f, "RequestBody::Bytes({}B, ct={content_type:?})", data.len()),
+      #[cfg(not(target_arch = "wasm32"))]
+      Self::NativeBytes { data, content_type } => write!(f, "RequestBody::NativeBytes({}B, ct={content_type:?})", data.len()),
       Self::Stream { content_type, content_length, .. } => write!(f, "RequestBody::Stream(ct={content_type:?}, len={content_length:?})"),
+      #[cfg(not(target_arch = "wasm32"))]
+      Self::NativeStream { content_type, content_length, .. } => write!(f, "RequestBody::NativeStream(ct={content_type:?}, len={content_length:?})"),
     }
   }
 }
@@ -98,38 +115,111 @@ req_body_from!(&str => text, String => text, Bytes => bytes, Vec<u8> => bytes);
 #[cfg(not(target_arch = "wasm32"))]
 impl From<ntex::util::Bytes> for RequestBody {
   fn from(v: ntex::util::Bytes) -> Self {
-    Self::bytes(native_to_bytes(v))
+    Self::native_bytes(v)
   }
 }
 impl RequestBody {
   fwd_methods! {
     pub fn empty() -> Self { Self::Empty }
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn native_bytes(data: impl Into<ntex::util::Bytes>) -> Self { Self::bytes(native_to_bytes(data.into())) }
+    pub fn native_bytes(data: impl Into<ntex::util::Bytes>) -> Self { Self::NativeBytes { data: data.into(), content_type: None } }
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn native_bytes_with_content_type(data: impl Into<ntex::util::Bytes>, ct: impl Into<String>) -> Self { Self::bytes_with_content_type(native_to_bytes(data.into()), ct) }
+    pub fn native_bytes_with_content_type(data: impl Into<ntex::util::Bytes>, ct: impl Into<String>) -> Self { Self::NativeBytes { data: data.into(), content_type: Some(ct.into()) } }
     pub fn text(s: impl Into<String>) -> Self { Self::bytes_with_content_type(Bytes::from(s.into().into_bytes()), "text/plain; charset=utf-8") }
     pub fn bytes(data: impl Into<Bytes>) -> Self { Self::Bytes { data: data.into(), content_type: None } }
     pub fn bytes_with_content_type(data: impl Into<Bytes>, ct: impl Into<String>) -> Self { Self::Bytes { data: data.into(), content_type: Some(ct.into()) } }
-    pub fn json<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> { Ok(Self::bytes_with_content_type(serde_json::to_vec(v).map_err(|e| HttpError::config_error(format!("JSON encode: {e}")))?, "application/json")) }
-    pub fn postcard<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> { Ok(Self::bytes_with_content_type(to_postcard_bytes(v).map_err(|e| HttpError::config_error(e.message()))?, "application/x-postcard")) }
-    pub fn form<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> { Ok(Self::bytes_with_content_type(serde_urlencoded::to_string(v).map_err(|e| HttpError::config_error(format!("form encode: {e}")))?.into_bytes(), "application/x-www-form-urlencoded")) }
-    pub fn as_bytes(&self) -> Option<&[u8]> { match self { Self::Empty => Some(&[]), Self::Bytes { data, .. } => Some(data.as_ref()), Self::Stream { .. } => None } }
+    pub fn json<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> {
+      #[cfg(not(target_arch = "wasm32"))]
+      {
+        let mut w = NativeBytesWriter(ntex::util::BytesMut::with_capacity(128));
+        serde_json::to_writer(&mut w, v).map_err(|e| HttpError::config_error(format!("JSON encode: {e}")))?;
+        Ok(Self::native_bytes_with_content_type(w.0.freeze(), "application/json"))
+      }
+      #[cfg(target_arch = "wasm32")]
+      Ok(Self::bytes_with_content_type(serde_json::to_vec(v).map_err(|e| HttpError::config_error(format!("JSON encode: {e}")))?, "application/json"))
+    }
+    pub fn postcard<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> {
+      let b = to_postcard_bytes(v).map_err(|e| HttpError::config_error(e.message()))?;
+      #[cfg(not(target_arch = "wasm32"))]
+      {
+        Ok(Self::native_bytes_with_content_type(ntex::util::Bytes::from(b), "application/x-postcard"))
+      }
+      #[cfg(target_arch = "wasm32")]
+      Ok(Self::bytes_with_content_type(b, "application/x-postcard"))
+    }
+    pub fn form<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> {
+      let s = serde_urlencoded::to_string(v).map_err(|e| HttpError::config_error(format!("form encode: {e}")))?;
+      #[cfg(not(target_arch = "wasm32"))]
+      {
+        let mut w = NativeBytesWriter(ntex::util::BytesMut::with_capacity(s.len()));
+        w.0.extend_from_slice(s.as_bytes());
+        Ok(Self::native_bytes_with_content_type(w.0.freeze(), "application/x-www-form-urlencoded"))
+      }
+      #[cfg(target_arch = "wasm32")]
+      Ok(Self::bytes_with_content_type(s.into_bytes(), "application/x-www-form-urlencoded"))
+    }
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+      match self {
+        Self::Empty => Some(&[]),
+        Self::Bytes { data, .. } => Some(data.as_ref()),
+        #[cfg(not(target_arch = "wasm32"))]
+        Self::NativeBytes { data, .. } => Some(data.as_ref()),
+        Self::Stream { .. } => None,
+        #[cfg(not(target_arch = "wasm32"))]
+        Self::NativeStream { .. } => None,
+      }
+    }
     pub fn is_empty(&self) -> bool { matches!(self, Self::Empty) }
-    pub fn is_replayable(&self) -> bool { !matches!(self, Self::Stream { .. }) }
+    pub fn is_replayable(&self) -> bool {
+      #[cfg(not(target_arch = "wasm32"))]
+      { !matches!(self, Self::Stream { .. } | Self::NativeStream { .. }) }
+      #[cfg(target_arch = "wasm32")]
+      { !matches!(self, Self::Stream { .. }) }
+    }
     pub fn try_clone_replayable(&self) -> Option<Self> { self.is_replayable().then(|| self.clone()) }
-    pub fn default_content_type(&self) -> Option<&str> { match self { Self::Empty => None, Self::Bytes { content_type, .. } | Self::Stream { content_type, .. } => content_type.as_deref() } }
-    pub fn content_length(&self) -> Option<u64> { match self { Self::Empty => Some(0), Self::Bytes { data, .. } => Some(data.len() as u64), Self::Stream { content_length, .. } => *content_length } }
+    pub fn default_content_type(&self) -> Option<&str> {
+      match self {
+        Self::Empty => None,
+        Self::Bytes { content_type, .. } | Self::Stream { content_type, .. } => content_type.as_deref(),
+        #[cfg(not(target_arch = "wasm32"))]
+        Self::NativeBytes { content_type, .. } | Self::NativeStream { content_type, .. } => content_type.as_deref(),
+      }
+    }
+    pub fn content_length(&self) -> Option<u64> {
+      match self {
+        Self::Empty => Some(0),
+        Self::Bytes { data, .. } => Some(data.len() as u64),
+        #[cfg(not(target_arch = "wasm32"))]
+        Self::NativeBytes { data, .. } => Some(data.len() as u64),
+        Self::Stream { content_length, .. } => *content_length,
+        #[cfg(not(target_arch = "wasm32"))]
+        Self::NativeStream { content_length, .. } => *content_length,
+      }
+    }
     pub fn stream<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(s: S, content_type: Option<String>) -> Self { Self::stream_with_length(s, content_type, None) }
     pub fn stream_with_length<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(s: S, content_type: Option<String>, content_length: Option<u64>) -> Self { Self::Stream { stream: Arc::new(Mutex::new(Some(Box::pin(s)))), content_type, content_length } }
     pub fn take_stream(&self) -> Option<BoxByteStream> { match self { Self::Stream { stream, .. } => stream.lock().ok().and_then(|mut g| g.take()), _ => None } }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn native_stream<S: Stream<Item = Result<ntex::util::Bytes, HttpError>> + Send + 'static>(s: S, content_type: Option<String>) -> Self { Self::native_stream_with_length(s, content_type, None) }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn native_stream_with_length<S: Stream<Item = Result<ntex::util::Bytes, HttpError>> + Send + 'static>(s: S, content_type: Option<String>, content_length: Option<u64>) -> Self { Self::NativeStream { stream: Arc::new(Mutex::new(Some(Box::pin(s)))), content_type, content_length } }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn take_native_stream(&self) -> Option<BoxNativeByteStream> { match self { Self::NativeStream { stream, .. } => stream.lock().ok().and_then(|mut g| g.take()), _ => None } }
   }
   pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(pairs: I) -> Self {
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
     for (k, v) in pairs {
       ser.append_pair(k.as_ref(), v.as_ref());
     }
-    Self::bytes_with_content_type(ser.finish().into_bytes(), "application/x-www-form-urlencoded")
+    let s = ser.finish();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      let mut w = NativeBytesWriter(ntex::util::BytesMut::with_capacity(s.len()));
+      w.0.extend_from_slice(s.as_bytes());
+      Self::native_bytes_with_content_type(w.0.freeze(), "application/x-www-form-urlencoded")
+    }
+    #[cfg(target_arch = "wasm32")]
+    Self::bytes_with_content_type(s.into_bytes(), "application/x-www-form-urlencoded")
   }
 }
 

@@ -1,6 +1,5 @@
 use crate::protocol::{CompressionConfig, CompressionEncoding};
-use crate::{BoxByteStream, Headers, ServerError};
-use bytes::Bytes;
+use crate::{BoxNativeByteStream, Headers, NativeBytes, ServerError};
 
 pub const BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD: usize = 16 * 1024;
 
@@ -48,13 +47,14 @@ pub fn apply_compression_headers(h: &mut Headers, enc: CompressionEncoding) {
   super::append_vary_accept_encoding(h);
 }
 
-pub(crate) async fn compress_bytes_inner(enc: CompressionEncoding, input: Bytes) -> std::io::Result<Bytes> {
-  cordis_http::codec::compress_bytes_offload(enc, input, BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD).await
+pub(crate) async fn compress_bytes_inner_native<B: AsRef<[u8]> + Send + 'static>(enc: CompressionEncoding, input: B) -> std::io::Result<NativeBytes> {
+  cordis_http::codec::compress_bytes_offload_native(enc, input, BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD).await
 }
 #[cfg(feature = "compression")]
-pub(crate) fn compress_stream_inner<S>(enc: CompressionEncoding, inp: S) -> BoxByteStream
+pub(crate) fn compress_stream_inner_native<B, S>(enc: CompressionEncoding, inp: S) -> BoxNativeByteStream
 where
-  S: futures_util::Stream<Item = Result<Bytes, ServerError>> + Send + Unpin + 'static,
+  B: AsRef<[u8]> + Send + 'static,
+  S: futures_util::Stream<Item = Result<B, ServerError>> + Send + Unpin + 'static,
 {
-  cordis_http::codec::compress_stream(enc, inp, BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD, |e| ServerError::internal(e.to_string()))
+  cordis_http::codec::compress_stream_native(enc, inp, BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD, |e| ServerError::internal(e.to_string()))
 }

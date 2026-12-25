@@ -1,7 +1,7 @@
 use super::{ActiveGuard, DispatchSnapshot, Res, RouteEntry, RouteNext, RouteOut, ServerState, run_on_send_hooks, run_pre_handlers};
 use crate::events::*;
 #[cfg(feature = "compression")]
-use crate::http::compression::{apply_compression_headers, compress_bytes_inner, compress_stream_inner, select_compression};
+use crate::http::compression::{apply_compression_headers, compress_bytes_inner_native, compress_stream_inner_native, select_compression};
 use crate::protocol::*;
 use crate::request::{MatchedParams, Request};
 use crate::response::{FinalizedBody, HttpResponseData, NativeBody, Response};
@@ -11,8 +11,6 @@ use bytes::Bytes;
 #[cfg(feature = "compression")]
 use cordis_core::lock::into_inner;
 use cordis_http::NativeBytesWriter;
-#[cfg(feature = "compression")]
-use futures_util::StreamExt;
 use futures_util::{FutureExt, future::BoxFuture};
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -145,9 +143,11 @@ pub(super) async fn execute_http_pipeline_native(state: &Arc<ServerState>, snap:
 }
 
 #[cfg(feature = "compression")]
-async fn try_compress_bytes(comp: &CompressionConfig, ae: Option<&str>, data: &mut HttpResponseData, len: u64, to_bytes: impl FnOnce() -> Bytes) -> Option<Bytes> {
+async fn try_compress_native_bytes<B: AsRef<[u8]> + Send + 'static>(
+  comp: &CompressionConfig, ae: Option<&str>, data: &mut HttpResponseData, len: u64, to_input: impl FnOnce() -> B,
+) -> Option<NativeBytes> {
   let e = select_compression(comp, data.status, ae, &data.headers, Some(len))?;
-  let c = compress_bytes_inner(e, to_bytes()).await.ok()?;
+  let c = compress_bytes_inner_native(e, to_input()).await.ok()?;
   apply_compression_headers(&mut data.headers, e);
   Some(c)
 }
@@ -173,16 +173,16 @@ async fn apply_response_compression(comp: &CompressionConfig, ae: Option<&str>, 
   let hdr_cl = single_content_length(&data.headers);
   match native.take() {
     Some(NativeBody::Bytes(nb)) => {
-      let out = match try_compress_bytes(comp, ae, data, nb.len() as u64, || cordis_http::native_to_bytes(nb.clone())).await {
-        Some(c) => cordis_http::bytes_to_native(c),
+      let out = match try_compress_native_bytes(comp, ae, data, nb.len() as u64, || nb.clone()).await {
+        Some(c) => c,
         None => nb,
       };
-      *native = Some(NativeBody::Bytes(out));
+      *native = (!out.is_empty()).then_some(NativeBody::Bytes(out));
       return;
     }
     Some(NativeBody::Stream(ns)) => {
       *native = Some(NativeBody::Stream(match try_select_stream_compression(comp, ae, data, hdr_cl) {
-        Some(e) => Box::pin(compress_stream_inner(e, ns.map(|r| r.map(cordis_http::native_to_bytes))).map(|r| r.map(cordis_http::bytes_to_native))),
+        Some(e) => compress_stream_inner_native(e, ns),
         None => ns,
       }));
       return;
@@ -191,14 +191,18 @@ async fn apply_response_compression(comp: &CompressionConfig, ae: Option<&str>, 
   }
   match std::mem::replace(&mut data.body, FinalizedBody::Empty) {
     FinalizedBody::Bytes(b) => {
-      data.body = FinalizedBody::Bytes(try_compress_bytes(comp, ae, data, b.len() as u64, || b.clone()).await.unwrap_or(b));
+      if let Some(c) = try_compress_native_bytes(comp, ae, data, b.len() as u64, || b.clone()).await {
+        *native = (!c.is_empty()).then_some(NativeBody::Bytes(c));
+      } else {
+        data.body = FinalizedBody::Bytes(b);
+      }
     }
     FinalizedBody::Stream { stream, content_length } => {
       let len = content_length.or(hdr_cl);
-      data.body = match try_select_stream_compression(comp, ae, data, len) {
-        Some(e) => FinalizedBody::Stream { stream: std::sync::Mutex::new(compress_stream_inner(e, into_inner(stream))), content_length: None },
-        None => FinalizedBody::Stream { stream, content_length: len },
-      };
+      match try_select_stream_compression(comp, ae, data, len) {
+        Some(e) => *native = Some(NativeBody::Stream(compress_stream_inner_native(e, into_inner(stream)))),
+        None => data.body = FinalizedBody::Stream { stream, content_length: len },
+      }
     }
     other => data.body = other,
   }

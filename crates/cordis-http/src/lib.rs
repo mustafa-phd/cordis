@@ -37,7 +37,7 @@ pub use security::*;
 
 pub use body::{BoxByteStream, CompressionEncoding, HttpRequestMeta, HttpResponse, RequestBody, ResponseBody};
 #[cfg(not(target_arch = "wasm32"))]
-pub use body::{NativeBytesWriter, bytes_to_native, native_to_bytes};
+pub use body::{BoxNativeByteStream, NativeBytesWriter, bytes_to_native, native_to_bytes};
 pub use client::{Http, HttpFetchEvent, HttpFetchPayload, RequestBuilder};
 pub use error::{ConfigValidationError, HttpError, HttpErrorCode, HttpErrorMeta};
 pub use headers::{HeaderPatch, HeaderPatchOp, HttpHeaders, is_valid_http_field_value, is_valid_http_header_value, is_valid_http_token, sanitize_header_value, validate_http_headers};

@@ -247,7 +247,13 @@ impl Http {
     {
       base_headers.set_str("content-type", ct);
     }
-    if let RequestBody::Stream { content_length: Some(len), .. } = &body
+    let stream_cl = match &body {
+      RequestBody::Stream { content_length, .. } => *content_length,
+      #[cfg(not(target_arch = "wasm32"))]
+      RequestBody::NativeStream { content_length, .. } => *content_length,
+      _ => None,
+    };
+    if let Some(len) = stream_cl
       && !base_headers.contains("content-length")
       && !base_headers.contains("transfer-encoding")
     {
