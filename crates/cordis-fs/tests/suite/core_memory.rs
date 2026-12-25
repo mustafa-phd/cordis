@@ -1566,6 +1566,99 @@ fn policy_fast_path_disjoint_sorted_and_trie_fallback_beyond_eight_rules() {
 }
 
 #[test]
+fn policy_fast_path_disjoint_fixed_depth_root_urls() {
+  // 1. >8 disjoint mem:// root URLs (mem://b0/..mem://b9/)
+  let mut mem_ic = FsIntercept::deny_all();
+  for i in 0..10usize {
+    let perms = if i % 2 == 0 { FsPermissionSet::READ } else { FsPermissionSet::READ | FsPermissionSet::WRITE };
+    mem_ic = mem_ic.with_rule(format!("mem://b{i}/"), perms);
+  }
+  let mem_pol = FsPolicy::compile(mem_ic).unwrap();
+  for i in 0..10usize {
+    let root = Url::parse(&format!("mem://b{i}/")).unwrap();
+    let nested = Url::parse(&format!("mem://b{i}/sub/file.txt")).unwrap();
+    let sibling = Url::parse(&format!("mem://b{i}x/file.txt")).unwrap();
+    assert!(mem_pol.permits(&root, FsPermissionSet::READ), "mem root b{i} should be permitted");
+    assert!(mem_pol.permits(&nested, FsPermissionSet::READ), "nested file under b{i} should be permitted");
+    assert_eq!(mem_pol.permits(&nested, FsPermissionSet::WRITE), i % 2 == 1, "write perm mismatch for b{i}");
+    assert!(!mem_pol.permits(&sibling, FsPermissionSet::READ), "sibling b{i}x must be denied");
+    assert_eq!(mem_pol.confinement_root(&nested, FsPermissionSet::READ), None);
+  }
+  assert!(!mem_pol.permits(&Url::parse("mem://other/file.txt").unwrap(), FsPermissionSet::READ));
+
+  // 2. >8 disjoint https:// root URLs (https://h0.example/..https://h9.example/)
+  let mut https_ic = FsIntercept::deny_all();
+  for i in 0..10usize {
+    https_ic = https_ic.with_rule(format!("https://h{i}.example/"), FsPermissionSet::READ);
+  }
+  let https_pol = FsPolicy::compile(https_ic).unwrap();
+  for i in 0..10usize {
+    let root = Url::parse(&format!("https://h{i}.example/")).unwrap();
+    let nested = Url::parse(&format!("https://h{i}.example/api/v1/item.json")).unwrap();
+    let sibling = Url::parse(&format!("https://h{i}.example.evil/api")).unwrap();
+    assert!(https_pol.permits(&root, FsPermissionSet::READ));
+    assert!(https_pol.permits(&nested, FsPermissionSet::READ));
+    assert!(!https_pol.permits(&sibling, FsPermissionSet::READ));
+    assert_eq!(https_pol.confinement_root(&nested, FsPermissionSet::READ), None);
+  }
+
+  // 3. file:/// mixed with >8 other file:// host roots (lcp == "file://", empty key "" for file:///)
+  let mut file_ic = FsIntercept::allow("file:///", FsPermissionSet::READ);
+  for i in 0..9usize {
+    file_ic = file_ic.with_rule(format!("file://a{i}/"), FsPermissionSet::READ | FsPermissionSet::WRITE);
+  }
+  let file_pol = FsPolicy::compile(file_ic).unwrap();
+  assert!(file_pol.permits(&Url::parse("file:///").unwrap(), FsPermissionSet::READ));
+  assert!(file_pol.permits(&Url::parse("file:///etc/hosts").unwrap(), FsPermissionSet::READ));
+  assert!(!file_pol.permits(&Url::parse("file:///etc/hosts").unwrap(), FsPermissionSet::WRITE));
+  assert_eq!(file_pol.confinement_root(&Url::parse("file:///etc/hosts").unwrap(), FsPermissionSet::READ).unwrap().as_str(), "file:///");
+  assert!(file_pol.permits(&Url::parse("file://a4/dir/doc.txt").unwrap(), FsPermissionSet::READ | FsPermissionSet::WRITE));
+  assert_eq!(file_pol.confinement_root(&Url::parse("file://a4/dir/doc.txt").unwrap(), FsPermissionSet::READ).unwrap().as_str(), "file://a4/");
+  assert!(!file_pol.permits(&Url::parse("file://other/doc.txt").unwrap(), FsPermissionSet::READ));
+
+  // 4. file:/// mixed with >8 mem:// roots (lcp == "", rem_slashes == 2)
+  let mut mixed_scheme_ic = FsIntercept::allow("file:///", FsPermissionSet::READ);
+  for i in 0..9usize {
+    mixed_scheme_ic = mixed_scheme_ic.with_rule(format!("mem://b{i}/"), FsPermissionSet::READ);
+  }
+  let mixed_scheme_pol = FsPolicy::compile(mixed_scheme_ic).unwrap();
+  assert!(mixed_scheme_pol.permits(&Url::parse("file:///").unwrap(), FsPermissionSet::READ));
+  assert!(mixed_scheme_pol.permits(&Url::parse("file:///var/log/a.txt").unwrap(), FsPermissionSet::READ));
+  assert!(mixed_scheme_pol.permits(&Url::parse("mem://b7/").unwrap(), FsPermissionSet::READ));
+  assert!(mixed_scheme_pol.permits(&Url::parse("mem://b7/dir/f.txt").unwrap(), FsPermissionSet::READ));
+  assert!(!mixed_scheme_pol.permits(&Url::parse("mem://b7x/dir/f.txt").unwrap(), FsPermissionSet::READ));
+
+  // 5. Mixed depths (root URLs + deeper directory) fall back to DisjointSorted cleanly.
+  let mut mixed_depth_ic = FsIntercept::deny_all();
+  for i in 0..9usize {
+    mixed_depth_ic = mixed_depth_ic.with_rule(format!("mem://b{i}/"), FsPermissionSet::READ);
+  }
+  mixed_depth_ic = mixed_depth_ic.with_rule("mem://deep/sub/", FsPermissionSet::READ);
+  let mixed_depth_pol = FsPolicy::compile(mixed_depth_ic).unwrap();
+  assert!(mixed_depth_pol.permits(&Url::parse("mem://b3/file.txt").unwrap(), FsPermissionSet::READ));
+  assert!(mixed_depth_pol.permits(&Url::parse("mem://deep/sub/file.txt").unwrap(), FsPermissionSet::READ));
+  assert!(!mixed_depth_pol.permits(&Url::parse("mem://deep/other.txt").unwrap(), FsPermissionSet::READ));
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn memory_fs_operations_under_disjoint_fixed_depth_root_url_policy() {
+  let fs = Fs::new();
+  let _g = fs.mount("mem:", Arc::new(MemoryFs::new())).unwrap();
+  let mut ic = FsIntercept::deny_all();
+  for i in 0..10usize {
+    ic = ic.with_rule(format!("mem://b{i}/"), FsPermissionSet::ALL);
+  }
+  let scoped = fs.with_intercept(ic).unwrap();
+  scoped.mkdir_all("mem://b3/sub/dir").await.unwrap();
+  scoped.write_file("mem://b3/sub/dir/hello.txt", "world").await.unwrap();
+  assert_eq!(scoped.read_text("mem://b3/sub/dir/hello.txt").await.unwrap(), "world");
+  assert_eq!(scoped.stat("mem://b3/").await.unwrap().entry_type, EntryType::Directory);
+  let err = scoped.read_text("mem://b99/nope.txt").await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::InterceptDenied);
+}
+
+#[test]
 fn glob_matcher_ext_suffixes_binary_search_boundary_over_six() {
   // 8 distinct simple extension suffixes (+ duplicates to exercise sort_unstable + dedup)
   // crosses the ext_suffixes.len() > 6 threshold into binary_search_by.
