@@ -2823,3 +2823,46 @@ async fn stateful_bridges_encode_failure_leaves_zero_leaked_resources() {
 
   root.fiber().dispose().await.unwrap();
 }
+
+#[cfg(all(feature = "bridge-http", feature = "bridge-server"))]
+#[tokio::test]
+async fn rpc_http_and_server_bridges_enforce_method_status_forbidden_and_bounded_headers() {
+  use cordis_package_wasm::bridges::{WasmHttpPolicy, http_client_rpc_service_with_policy};
+  use cordis_package_wasm::wire::codec::encode_bounded;
+  use cordis_package_wasm::wire::services::http::{HttpRequest, MAX_HTTP_HEADER_VALUE_BYTES, MAX_HTTP_HEADERS};
+
+  let root = Context::new();
+  let http = Arc::new(cordis_http::Http::register(&root, cordis_http::HttpConfig::default()).expect("register http"));
+  let limits = WasmResourceLimits::default();
+  let caller = WasmRpcCallerContext::for_plugin(201, Arc::new(HashSet::new()), &limits);
+
+  // 1. Outbound HTTP bridge rejects CONNECT, TRACE, content-length, >MAX_HTTP_HEADERS, and oversized header values.
+  let http_svc = Arc::new(http_client_rpc_service_with_policy(http, WasmHttpPolicy::default().with_allow_loopback(true).with_block_private_ips(false)));
+  let invoke_http = |req: HttpRequest| {
+    let svc = Arc::clone(&http_svc);
+    let c = caller.clone();
+    async move {
+      let bytes = encode_bounded(&req, 2 * 1024 * 1024).unwrap();
+      svc.call_with_context(&c, "request", bytes).await
+    }
+  };
+  for bad_method in ["CONNECT", "TRACE", "connect", "trace"] {
+    let err = invoke_http(HttpRequest::new(bad_method, "http://127.0.0.1:9/")).await.unwrap_err();
+    assert!(err.contains("forbidden"), "expected forbidden method error for {bad_method}, got: {err}");
+  }
+  let cl_err = invoke_http(HttpRequest::post("http://127.0.0.1:9/").body(b"hi".to_vec()).header("Content-Length", "999")).await.unwrap_err();
+  assert!(cl_err.contains("forbidden"), "expected forbidden content-length error, got: {cl_err}");
+
+  let mut too_many = HttpRequest::get("http://127.0.0.1:9/");
+  for i in 0..=MAX_HTTP_HEADERS {
+    too_many.headers.push((format!("x-h-{i}"), "v".to_owned()));
+  }
+  let many_err = invoke_http(too_many).await.unwrap_err();
+  assert!(many_err.contains("limit"), "expected max headers error, got: {many_err}");
+
+  let big_val = HttpRequest::get("http://127.0.0.1:9/").header("x-big", "a".repeat(MAX_HTTP_HEADER_VALUE_BYTES + 1));
+  let big_err = invoke_http(big_val).await.unwrap_err();
+  assert!(big_err.contains("limit") || big_err.contains("invalid"), "expected max header value error, got: {big_err}");
+
+  root.fiber().dispose().await.unwrap();
+}

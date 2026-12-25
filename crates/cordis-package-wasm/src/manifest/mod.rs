@@ -487,22 +487,31 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
       }
       b
     };
+    let u8_num = || SchemaType::Number { min: Some(0.0), max: Some(255.0), integer: true, exclusive_min: None, exclusive_max: None };
+    let u16_num = || SchemaType::Number { min: Some(0.0), max: Some(65535.0), integer: true, exclusive_min: None, exclusive_max: None };
+    let fixed_bytes = |len: usize| SchemaType::Array { items: Box::new(u8_num()), max_items: Some(len), min_items: Some(len), unique_items: false };
     let limits = add_opt(
-      SchemaType::object().field("max_event_hops", opt(SchemaType::Number { min: Some(0.0), max: Some(255.0), integer: true, exclusive_min: None, exclusive_max: None }), false),
+      SchemaType::object().field("max_event_hops", opt(u8_num()), false),
       concat!(
         "max_memory_bytes max_payload_bytes max_stdio_line_bytes max_stdio_buffer_bytes max_subscriptions ",
-        "max_provided_services maxProvidedServices max_routes_per_plugin max_head_hooks_per_plugin max_active_timers ",
-        "min_timer_interval_ms event_queue_capacity max_concurrent_instances max_table_elements max_instances ", "max_tables max_memories init_fuel initial_fuel dispose_fuel epoch_deadline"
+        "max_provided_services maxProvidedServices max_routes_per_plugin max_head_hooks_per_plugin max_active_timers ", "min_timer_interval_ms event_queue_capacity max_table_elements max_instances ",
+        "max_tables max_memories init_fuel initial_fuel dispose_fuel epoch_deadline ", "max_invocations_per_instance max_idle_memory_bytes idle_ttl_ms"
       ),
       &u,
     )
     .build();
+    let preopen_dir = SchemaType::object()
+      .field("host_path", s(), true)
+      .field("guest_path", s(), true)
+      .field("mode", opt(SchemaType::String { min_len: None, max_len: None, one_of: Some(vec!["read_only".into(), "read_write".into()]), format: None }), false)
+      .build();
     let wasi = add_opt(
       add_opt(
         SchemaType::object()
           .field("stdio_mode", opt(SchemaType::String { min_len: None, max_len: None, one_of: Some(vec!["drop".into(), "bounded_logger".into()]), format: None }), false)
           .field("env", opt(SchemaType::Map { values: Box::new(s()) }), false)
-          .field("args", opt(sa()), false),
+          .field("args", opt(sa()), false)
+          .field("preopened_dirs", opt(SchemaType::Array { items: Box::new(preopen_dir), max_items: None, min_items: None, unique_items: false }), false),
         "allow_stdout allow_stderr allow_wall_clock allow_monotonic_clock",
         &|| SchemaType::Boolean,
       ),
@@ -510,7 +519,19 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
       &u,
     )
     .build();
-    let sig = add_opt(SchemaType::object().field("algorithm", s(), true).field("signature", s(), true), "public_key publicKey", &s).build();
+    let sig_body = SchemaType::object()
+      .field("artifact_digest", fixed_bytes(cordis_integrity::BLAKE3_HASH_LEN), true)
+      .field("plugin_name", opt(s()), false)
+      .field("manifest_digest", opt(fixed_bytes(cordis_integrity::BLAKE3_HASH_LEN)), false)
+      .field("not_before", opt(u()), false)
+      .field("expires_at", opt(u()), false)
+      .build();
+    let sig = SchemaType::object()
+      .field("version", u16_num(), true)
+      .field("key_id", fixed_bytes(cordis_integrity::BLAKE3_HASH_LEN), true)
+      .field("body", sig_body, true)
+      .field("signature", fixed_bytes(cordis_integrity::ML_DSA_65_SIGNATURE_LEN), true)
+      .build();
     let inject = SchemaType::Union { variants: vec![s(), sa(), SchemaType::object().lenient().build()] };
     let b = SchemaType::object().field("inject", opt(inject), false).field("limits", opt(limits), false).field("wasi", opt(wasi), false).field("signature", opt(sig), false);
     let b = add_opt(
@@ -519,7 +540,7 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
       &str_or_arr,
     );
     let b = add_opt(b, "max_provided_services maxProvidedServices", &u);
-    let b = add_opt(b, "fs_root fsRoot profile blake3 expected_blake3", &s);
+    let b = add_opt(b, "name fs_root fsRoot profile blake3 expected_blake3", &s);
     let route_obj = SchemaType::object().field("method", opt(s()), false).field("path", s(), true).field("max_body_bytes", opt(u()), false).field("maxBodyBytes", opt(u()), false).build();
     let route_item = SchemaType::Union { variants: vec![s(), route_obj] };
     let route_field = SchemaType::Union { variants: vec![route_item.clone(), SchemaType::Array { items: Box::new(route_item), max_items: None, min_items: None, unique_items: false }] };

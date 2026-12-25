@@ -450,6 +450,49 @@ async fn run_all_benchmarks() {
       let keys = vars.list_keys(&caller);
       black_box(keys);
     });
+
+    // 10b. KvStore snapshot export/import and list_keys_bounded
+    let snap_kv = KvStore::new();
+    for s in 0..4 {
+      let store = format!("store_{s}");
+      for i in 0..128 {
+        snap_kv.set(store.clone(), format!("key_{i:04}"), vec![b'a' + (s as u8); 256], None).expect("seed snap");
+      }
+    }
+    bench_sync("kv_store_snapshot_export", 500, || {
+      let snap = snap_kv.export_snapshot().expect("export");
+      black_box(snap);
+    });
+    let exported_snap = snap_kv.export_snapshot().expect("export once");
+    let target_kv = KvStore::new();
+    bench_sync("kv_store_snapshot_import", 500, || {
+      target_kv.import_snapshot(&exported_snap).expect("import");
+    });
+    bench_sync("kv_store_list_keys_bounded", 2_000, || {
+      let keys = snap_kv.list_keys_bounded("store_0", None, 64 * 1024).expect("list");
+      black_box(keys);
+    });
+  }
+
+  // 10c. Hot-cache signed WASM load (Strict trust policy + signed manifest)
+  {
+    let kp = cordis_integrity::MlDsa65Keypair::generate().expect("keygen");
+    let ts = cordis_package_wasm::TrustStore::new().with_key(kp.public_key().clone());
+    let signed_loader = default_loader().with_trust_store(ts).with_trust_policy(cordis_package_wasm::WasmTrustPolicy::Strict);
+    let mut signed_manifest = WasmPluginManifest::new("bench-signed-echo");
+    let env = cordis_package_wasm::sign_wasm_artifact(kp.secret_key(), &echo_wasm, Some("bench-signed-echo".into()), Some(&signed_manifest)).expect("sign");
+    signed_manifest.signature = Some(env);
+    let _ = signed_loader.load_bytes("bench-signed-echo", echo_wasm.clone(), ComponentOptions::new().with_manifest(signed_manifest.clone())).await.expect("warm signed load");
+    bench_async("hot_cache_signed_wasm_load", 200, || {
+      let l = &signed_loader;
+      let bytes = echo_wasm.clone();
+      let m = signed_manifest.clone();
+      async move {
+        let comp = l.load_bytes("bench-signed-echo", bytes, ComponentOptions::new().with_manifest(m)).await.expect("signed load");
+        black_box(comp);
+      }
+    })
+    .await;
   }
 
   // 11. WASI HTTP proxy round-trip (real Wasmtime wasi:http/proxy@0.2.0)

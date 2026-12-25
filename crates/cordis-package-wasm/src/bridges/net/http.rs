@@ -63,6 +63,8 @@ fn validate_http_url_scheme_and_userinfo(parsed: &Url, kind: &str) -> Result<(),
 }
 
 fn build_request_config(url: &str, method: String, headers: Vec<(String, String)>, timeout_ms: u64, policy: &WasmHttpPolicy, caller: &WasmRpcCallerContext) -> Result<RequestConfig, String> {
+  crate::wire::services::http::validate_outbound_http_method(&method)?;
+  crate::wire::services::http::validate_http_headers_bounded(headers.iter().map(|(k, v)| (k.as_str(), v.as_bytes())))?;
   let parsed = Url::parse(url).map_err(|e| format!("invalid URL {url:?}: {e}"))?;
   validate_http_url_scheme_and_userinfo(&parsed, "HTTP")?;
   caller.check_outbound_host(&parsed)?;
@@ -75,12 +77,6 @@ fn build_request_config(url: &str, method: String, headers: Vec<(String, String)
     .timeout(timeout_ms);
 
   for (k, v) in headers {
-    if !cordis_http::is_valid_http_token(&k) || !cordis_http::is_valid_http_field_value(&v) {
-      return Err(format!("invalid HTTP header {k:?}"));
-    }
-    if crate::wire::services::http::is_forbidden_http_header(&k) {
-      return Err(format!("forbidden HTTP header {k:?}"));
-    }
     cfg.config.headers.push_append(k, v);
   }
 

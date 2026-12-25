@@ -17,6 +17,7 @@ pub mod rpc;
 pub mod runtime;
 pub mod wasi_cloud;
 pub mod wasi_http;
+mod wasi_router;
 
 #[cfg(all(feature = "runtime", target_arch = "wasm32"))]
 #[doc(hidden)]

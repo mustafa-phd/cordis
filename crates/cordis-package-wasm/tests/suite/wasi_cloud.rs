@@ -2163,3 +2163,80 @@ fn kv_store_postcard_snapshot_export_import_ttl_and_quotas() {
   assert_eq!(live.get("app", "k1"), None);
   assert_eq!(live.get("app", "k2"), None);
 }
+
+#[test]
+fn kv_snapshot_repeated_store_blocks_deduplication_long_names_and_concurrent_read() {
+  use cordis_package_wasm::KvStore;
+  use serde::Serialize;
+
+  #[derive(Serialize)]
+  struct RawSnapEntry<'a> {
+    key: &'a str,
+    value: &'a [u8],
+    ttl_ms: Option<u64>,
+  }
+  #[derive(Serialize)]
+  struct RawSnapStore<'a> {
+    store: &'a str,
+    entries: Vec<RawSnapEntry<'a>>,
+  }
+  #[derive(Serialize)]
+  struct RawSnap<'a> {
+    version: u8,
+    stores: Vec<RawSnapStore<'a>>,
+  }
+
+  // 1. Repeated store blocks for the same store must NOT reset per-store key/byte quotas.
+  let split_blocks = RawSnap {
+    version: 1,
+    stores: vec![
+      RawSnapStore { store: "app", entries: vec![RawSnapEntry { key: "k1", value: b"1234", ttl_ms: None }] },
+      RawSnapStore { store: "app", entries: vec![RawSnapEntry { key: "k2", value: b"5678", ttl_ms: None }] },
+    ],
+  };
+  let split_bytes = postcard::to_allocvec(&split_blocks).unwrap();
+  let limited_keys = KvStore::new().with_max_keys_per_store(1);
+  assert!(limited_keys.import_snapshot(&split_bytes).unwrap_err().contains("limit"));
+  assert_eq!(limited_keys.total_keys(), 0, "failed repeated-block import must leave store untouched");
+
+  let limited_bytes = KvStore::new().with_max_bytes_per_store(8); // k1(2)+4 + k2(2)+4 = 12 > 8
+  assert!(limited_bytes.import_snapshot(&split_bytes).unwrap_err().contains("limit"));
+
+  // 2. Duplicate keys across blocks deduplicate cleanly (last write wins) and count once against quotas.
+  let dup_key = RawSnap {
+    version: 1,
+    stores: vec![
+      RawSnapStore { store: "app", entries: vec![RawSnapEntry { key: "k1", value: b"old", ttl_ms: None }] },
+      RawSnapStore { store: "app", entries: vec![RawSnapEntry { key: "k1", value: b"new", ttl_ms: None }] },
+    ],
+  };
+  let dup_bytes = postcard::to_allocvec(&dup_key).unwrap();
+  let exact_one = KvStore::new().with_max_keys_per_store(1).with_max_bytes_per_store(5);
+  assert_eq!(exact_one.import_snapshot(&dup_bytes).expect("deduplicated key fits limit"), 1);
+  assert_eq!(exact_one.get("app", "k1"), Some(b"new".to_vec()));
+
+  // 3. Long store names and multiple stores export & import cleanly.
+  let long_src = KvStore::new();
+  for i in 0..8 {
+    let store_name = format!("tenant-{i:02}-{}", "x".repeat(64));
+    long_src.set(store_name, "k".to_owned(), b"val".to_vec(), None).unwrap();
+  }
+  let long_bytes = long_src.export_snapshot().expect("export long store names");
+  let long_dst = KvStore::new();
+  assert_eq!(long_dst.import_snapshot(&long_bytes).expect("import long store names"), 8);
+  assert_eq!(long_dst.total_keys(), 8);
+
+  // 4. Concurrent reads succeed alongside export_snapshot (read locks, no write-lock blocking).
+  let shared = Arc::new(long_dst);
+  let reader = Arc::clone(&shared);
+  let handle = std::thread::spawn(move || {
+    for _ in 0..64 {
+      let _ = reader.list_keys_bounded(&format!("tenant-00-{}", "x".repeat(64)), None, 4096).unwrap();
+    }
+  });
+  for _ in 0..16 {
+    let snap = shared.export_snapshot().unwrap();
+    assert!(!snap.is_empty());
+  }
+  handle.join().expect("reader thread");
+}

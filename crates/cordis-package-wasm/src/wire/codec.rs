@@ -147,8 +147,14 @@ pub fn encode_into_bounded<T: Serialize + ?Sized>(value: &T, buf: &mut Vec<u8>, 
   let flavor = BoundedMutVecFlavor { buf, limit: max_bytes, overflow: &mut overflow };
   match postcard::serialize_with_flavor(value, flavor) {
     Ok(()) => Ok(()),
-    Err(postcard::Error::SerializeBufferFull) if overflow > 0 => Err(GuestError::PayloadTooLarge { size: overflow, limit: max_bytes }),
-    Err(err) => Err(GuestError::Postcard(err)),
+    Err(postcard::Error::SerializeBufferFull) if overflow > 0 => {
+      buf.clear();
+      Err(GuestError::PayloadTooLarge { size: overflow, limit: max_bytes })
+    }
+    Err(err) => {
+      buf.clear();
+      Err(GuestError::Postcard(err))
+    }
   }
 }
 

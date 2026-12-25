@@ -369,7 +369,9 @@ fn build_streaming_body(handle: WasmPluginHandle, stream_id: u64, initial_chunk:
   }))
 }
 
-fn apply_response_head(res: &cordis_server::Response, status: u16, status_text: String, headers: Vec<(String, String)>) {
+fn apply_response_head(res: &cordis_server::Response, status: u16, status_text: String, headers: Vec<(String, String)>) -> Result<(), ServerError> {
+  let status = crate::wire::services::http::validate_http_status(status).map_err(ServerError::internal)?;
+  crate::wire::services::http::validate_http_headers_bounded(headers.iter().map(|(k, v)| (k.as_str(), v.as_bytes()))).map_err(ServerError::internal)?;
   res.status(status);
   if !status_text.is_empty() {
     res.set_status_text(status_text);
@@ -377,6 +379,7 @@ fn apply_response_head(res: &cordis_server::Response, status: u16, status_text: 
   for (k, v) in headers {
     res.append_header(k, v);
   }
+  Ok(())
 }
 
 fn dispose_live_route(rec: RouteRecord) {
@@ -454,7 +457,7 @@ async fn dispatch_route_envelope<Req: serde::Serialize + Sync>(
     if resp.initial_chunk.len() > max_payload_bytes {
       return Err(ServerError::internal(format!("streaming response initial chunk ({} bytes) exceeds maximum allowed ({max_payload_bytes} bytes)", resp.initial_chunk.len())));
     }
-    apply_response_head(res, resp.status, resp.status_text, resp.headers);
+    apply_response_head(res, resp.status, resp.status_text, resp.headers)?;
     if resp.eof {
       res.bytes(resp.initial_chunk);
     } else {
@@ -462,7 +465,7 @@ async fn dispatch_route_envelope<Req: serde::Serialize + Sync>(
     }
   } else {
     let resp = handle.call_service_typed::<Req, HttpResponseEnvelope>(SERVICE_SERVER, ev, envelope).await.map_err(map_err)?;
-    apply_response_head(res, resp.status, resp.status_text, resp.headers);
+    apply_response_head(res, resp.status, resp.status_text, resp.headers)?;
     res.bytes(resp.body);
   }
   Ok(())

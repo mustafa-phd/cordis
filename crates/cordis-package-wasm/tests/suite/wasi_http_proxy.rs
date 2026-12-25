@@ -1,8 +1,10 @@
 //! Real compiled WASI 0.2.0 `wasi:http/proxy@0.2.0` component conformance tests.
 
+#[cfg(feature = "bridge-server")]
+use crate::common::spawn_static_http_server;
 use crate::common::{
   self, OK_UNIT_WAT, TempDir, WasiHttpWatSpec, compile_bytes, compile_wasi_http_component, default_loader, mount_loaded, opts_envelope, outbound_loader, permissive_loader, read_http_headers,
-  sign_bytes, spawn_static_http_server, spawn_tcp_server, spawn_tcp_server_concurrent, trusted_loader, wasi_get_request,
+  sign_bytes, spawn_tcp_server, spawn_tcp_server_concurrent, trusted_loader, wasi_get_request,
 };
 use cordis_core::Context;
 #[cfg(feature = "bridge-server")]
@@ -2947,4 +2949,89 @@ cordis_package_sdk::export_streaming_http_handler!(MyStreamHandler);
   }
   assert_eq!(streamed, b"part-1:part-2");
   f_str.dispose().await.expect("dispose streaming");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_http_streaming_observer_records_invocations_on_trap_and_client_disconnect() {
+  use cordis_package_wasm::WasiHttpStreamingIncomingRequest;
+  use futures_util::{StreamExt, stream};
+
+  // 1. Streaming request where guest traps must still record invocation + error in WasmPluginObserver.
+  let trap_wasm = compile_wasi_http_component("stream-trap-obs", WasiHttpWatSpec { body: "(unreachable)", ..Default::default() });
+  let ctx = Context::new();
+  let trap_obs = WasmPluginObserver::new();
+  let trap_comp = default_loader().load_bytes("stream-trap-obs", trap_wasm, ComponentOptions::new().with_observer(trap_obs.clone())).await.expect("load trap");
+  let trap_fiber = ctx.use_component(trap_comp).expect("mount trap");
+  trap_fiber.await_active().await.expect("active trap");
+  let trap_handle = trap_obs.latest_handle().expect("trap handle");
+
+  let trap_res = trap_handle
+    .handle_wasi_http_request_streaming(WasiHttpStreamingIncomingRequest {
+      method: "GET".to_owned(),
+      scheme: Some("http".to_owned()),
+      authority: Some("localhost".to_owned()),
+      path_with_query: Some("/trap".to_owned()),
+      headers: Vec::new(),
+      body: Box::pin(stream::empty()),
+      max_body_bytes: 1024,
+      between_bytes_timeout: None,
+    })
+    .await;
+  assert!(trap_res.is_err(), "trapping streaming guest must return Err");
+  let trap_snap = trap_obs.snapshot();
+  assert_eq!(trap_snap.invocation_count, 1, "streaming trap must record invocation in observer");
+  assert_eq!(trap_snap.error_count, 1, "streaming trap must record error in observer");
+  trap_fiber.dispose().await.expect("dispose trap");
+
+  // 2. Streaming request where client disconnects mid-stream (drops response body) must record invocation.
+  let infinite_wasm = compile_wasi_http_component(
+    "stream-disconnect-obs",
+    WasiHttpWatSpec {
+      data: r#"(data (i32.const 1024) "ping")"#,
+      imports: &["fields-new", "resp-new", "resp-body", "body-write", "stream-write", "outparam-set"],
+      body: r#"(local $resp i32) (local $body i32) (local $stream i32)
+        (local.set $resp (call $resp-new (call $fields-new)))
+        (call $resp-body (local.get $resp) (i32.const 2048)) (local.set $body (i32.load (i32.const 2052)))
+        (call $body-write (local.get $body) (i32.const 2048)) (local.set $stream (i32.load (i32.const 2052)))
+        (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+        (loop $forever
+          (call $stream-write (local.get $stream) (i32.const 1024) (i32.const 4) (i32.const 2048))
+          (br $forever))"#,
+      ..Default::default()
+    },
+  );
+  let disc_obs = WasmPluginObserver::new();
+  let disc_loader = permissive_loader(WasmResourceLimits { max_concurrent_instances: Some(1), max_call_duration: Some(Duration::from_secs(10)), initial_fuel: None, ..Default::default() });
+  let disc_comp = disc_loader.load_bytes("stream-disconnect-obs", infinite_wasm, ComponentOptions::new().with_observer(disc_obs.clone())).await.expect("load sse");
+  let disc_fiber = ctx.use_component(disc_comp).expect("mount sse");
+  disc_fiber.await_active().await.expect("active sse");
+  let disc_handle = disc_obs.latest_handle().expect("sse handle");
+
+  let mut stream_resp = disc_handle
+    .handle_wasi_http_request_streaming(WasiHttpStreamingIncomingRequest {
+      method: "GET".to_owned(),
+      scheme: Some("http".to_owned()),
+      authority: Some("localhost".to_owned()),
+      path_with_query: Some("/sse".to_owned()),
+      headers: Vec::new(),
+      body: Box::pin(stream::empty()),
+      max_body_bytes: 1024,
+      between_bytes_timeout: None,
+    })
+    .await
+    .expect("streaming response head");
+  let first = stream_resp.body.next().await.expect("first chunk").expect("chunk ok");
+  assert_eq!(&first[..], b"ping");
+  // Drop the streaming response mid-stream to simulate client disconnect.
+  drop(stream_resp);
+  // Wait deterministically for the background streaming task to observe channel closure and record invocation.
+  tokio::time::timeout(Duration::from_secs(5), async {
+    while disc_obs.snapshot().invocation_count == 0 {
+      tokio::task::yield_now().await;
+    }
+  })
+  .await
+  .expect("client disconnect must still record invocation in observer");
+  assert_eq!(disc_obs.snapshot().invocation_count, 1);
+  disc_fiber.dispose().await.expect("dispose sse");
 }

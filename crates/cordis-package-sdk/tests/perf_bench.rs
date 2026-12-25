@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
+use cordis_package_sdk::__apply_trait_plugin;
 use cordis_package_sdk::prelude::*;
 use cordis_package_sdk::runtime::{dispatch_call, dispatch_event, run_disposers};
-use cordis_package_sdk::wasi_http::{Method, Request, ResponseWriter, StreamingRequest, dispatch_streaming_handler};
-use cordis_package_sdk::{__apply_trait_plugin, streaming_http_handler};
+use cordis_package_sdk::wasi_http::{Method, Request, Response, Router};
 
 const SAMPLES: usize = 9;
 
@@ -229,18 +229,14 @@ fn cordis_package_sdk_perf_suite() {
     black_box(v);
   });
 
-  // 16. wasi_http::dispatch_streaming_handler
-  streaming_http_handler!(BenchStreamHandler, |mut req: StreamingRequest, res: ResponseWriter| {
-    let mut writer = res.start(200, vec![(String::from("content-type"), String::from("application/octet-stream"))])?;
-    while let Some(chunk) = req.body.next_chunk(4096)? {
-      writer.write_chunk(&chunk)?;
-    }
-    writer.finish()
-  });
-  let stream_payload = vec![b'a'; 1024];
-  bench("wasi_http_streaming_dispatch", 50_000, || {
-    let req = Request::post("/stream").body(stream_payload.clone());
-    let resp = dispatch_streaming_handler::<BenchStreamHandler>(black_box(req)).unwrap();
+  // 16. wasi_http::Router dispatch
+  let mut http_router = Router::new();
+  http_router
+    .get("/api/v1/users/:id/posts/{post_id}", |_req, params| Response::text(format!("{}:{}", params.get("id").unwrap_or(""), params.get("post_id").unwrap_or(""))))
+    .get("/static/*path", |_req, params| Response::text(params.get("path").unwrap_or("")));
+  bench("wasi_http_router_dispatch", 100_000, || {
+    let req = Request::get("/api/v1/users/42/posts/99?expand=true");
+    let resp = http_router.handle(black_box(req));
     black_box(resp);
   });
 
