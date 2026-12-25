@@ -32,7 +32,7 @@ priv_structs! {
 #[cfg(all(not(target_arch = "wasm32"), feature = "builder", feature = "hmr"))]
 pub fn sync_hmr_wasm_plugins(hmr: &WasmHmr, plugins: &WasmPluginTable) {
   for p in plugins.all() {
-    if hmr.get_component(&p.path).is_none() {
+    if hmr.source_component_id(&p.path) != Some(p.component.id()) {
       let _ = hmr.register_with_reload_context(&p.path, p.component, (*p.manifest).clone(), Some(p.observer), p.reload_context);
     }
   }
@@ -350,6 +350,12 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
             (guard.0, guard.1) = (new_specs, new_ws);
             dirty.extend(changed);
           }
+        }
+        #[cfg(feature = "hmr")]
+        if (overflowed || batch.items.contains(&DevWatchEvent::ConfigReload))
+          && let Some(ref hmr_bg) = hmr_bg
+        {
+          sync_hmr_wasm_plugins_async(hmr_bg, &include_bg.wasm_plugins()).await;
         }
         collect_dirty_specs(&bg_state.lock().unwrap_or_else(|e| e.into_inner()).0, &batch.items, overflowed, &mut dirty);
         if !dirty.is_empty() {
