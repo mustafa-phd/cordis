@@ -261,6 +261,18 @@ impl ConfinedRoot {
       Self::File { identity, .. } => resolve_realpath_sync(p, false, Some(&identity.root), None, url, deep_missing).and_then(|u| u.to_file_path().map_err(|()| inv(url, "invalid path"))),
     }
   }
+  pub(super) fn read_dir(&self, dir: &Path, url: &Url) -> FsResult<impl Iterator<Item = PathBuf> + use<>> {
+    let rd = match self {
+      Self::Dir(vd) => {
+        let rel = vd.rel_for(dir, url)?;
+        let entries = if rel.as_os_str().is_empty() { vd.dir.entries() } else { reopen_rel_dir(&vd.dir, &rel).and_then(|d| d.entries()) };
+        Some(entries.map_err(|e| err_for(true, e, url, Op::Other))?)
+      }
+      Self::File { .. } => None,
+    };
+    let base = dir.to_path_buf();
+    Ok(rd.into_iter().flatten().flatten().filter_map(move |entry| entry.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()).then(|| base.join(entry.file_name()))))
+  }
 }
 
 pub(super) enum CapHandle {

@@ -4,12 +4,9 @@ use super::{
   ops::stat_sync,
 };
 use crate::{
-  CompiledWatchFilter, EntryType, FsError, FsErrorCode, FsPermissionSet, FsPolicy, FsResult, WatchDisposer, WatchEvent, WatchEventKind, Watcher,
-  error::fserr,
-  is_temporary_file,
-  path::{FastHashMap, FastHashSet},
+  CompiledWatchFilter, EntryType, FsError, FsErrorCode, FsPermissionSet, FsPolicy, FsResult, WatchDisposer, WatchEvent, WatchEventKind, Watcher, error::fserr, is_temporary_file, path::FastHashMap,
 };
-use cordis_core::lock::lock;
+use cordis_core::{LruCache, lock::lock};
 use notify::{
   Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher,
   event::{ModifyKind as MK, RemoveKind as RK, RenameMode as RM},
@@ -29,6 +26,8 @@ use std::{
 use url::Url;
 
 const MAX_DEBOUNCE_PENDING: usize = 16_384;
+const MAX_KNOWN_DIRS: usize = 16_384;
+const MAX_SEED_DEPTH: usize = 32;
 
 fn path_url(p: &Path, is_dir: bool) -> Result<Url, ()> {
   if is_dir { Url::from_directory_path(p) } else { Url::from_file_path(p) }
@@ -98,22 +97,6 @@ fn stat_path(conf: Option<&ConfinedRoot>, path: &Path, url: &Url) -> (Option<(bo
   (meta, is_dir)
 }
 
-fn seed_known_dirs(root: &Path) -> FastHashSet<PathBuf> {
-  let (mut dirs, mut stack) = (FastHashSet::default(), vec![root.to_path_buf()]);
-  while let Some(dir) = stack.pop() {
-    let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-    for entry in rd.flatten() {
-      if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-        let p = entry.path();
-        if dirs.insert(p.clone()) {
-          stack.push(p);
-        }
-      }
-    }
-  }
-  dirs
-}
-
 enum Msg {
   Ev(notify::Result<Event>),
   Stop,
@@ -134,7 +117,7 @@ struct Worker {
   pending: FastHashMap<PathBuf, (WatchEventKind, u64)>,
   debounce_queue: VecDeque<(Instant, PathBuf, u64)>,
   next_gen: u64,
-  known_dirs: FastHashSet<PathBuf>,
+  known_dirs: LruCache<PathBuf, ()>,
   nw: Arc<Mutex<Option<RecommendedWatcher>>>,
   weak: Weak<Watcher>,
   stop: Arc<AtomicBool>,
@@ -192,6 +175,54 @@ impl Worker {
       }
     }
   }
+  fn seed_dir(&mut self, queue: &mut VecDeque<(PathBuf, usize)>, p: PathBuf, next_depth: usize) -> bool {
+    if self.stop.load(Ordering::Acquire) || self.known_dirs.len() >= MAX_KNOWN_DIRS {
+      return false;
+    }
+    if !self.may_filter_ok(&p) {
+      return true;
+    }
+    if self.known_dirs.get(&p).is_none() {
+      self.known_dirs.insert(p.clone(), ());
+      if next_depth < MAX_SEED_DEPTH {
+        queue.push_back((p, next_depth));
+      }
+    }
+    true
+  }
+  fn seed_known_dirs(&mut self) {
+    if self.is_file || self.stop.load(Ordering::Acquire) {
+      return;
+    }
+    let Some(w) = self.alive() else { return };
+    if let Some(cs) = self.conf.as_mut()
+      && cs.refresh(w.url()).is_err()
+    {
+      return;
+    }
+    let mut queue = VecDeque::from([(self.root.clone(), 0usize)]);
+    while let Some((dir, depth)) = queue.pop_front() {
+      if self.stop.load(Ordering::Acquire) || self.known_dirs.len() >= MAX_KNOWN_DIRS {
+        break;
+      }
+      let next_depth = depth + 1;
+      if let Some(cs) = self.conf.as_ref() {
+        let Ok(subdirs) = cs.read_dir(&dir, w.url()) else { continue };
+        for p in subdirs {
+          if !self.seed_dir(&mut queue, p, next_depth) {
+            break;
+          }
+        }
+      } else {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+          if entry.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()) && !self.seed_dir(&mut queue, entry.path(), next_depth) {
+            break;
+          }
+        }
+      }
+    }
+  }
   fn handle(&mut self, res: notify::Result<Event>, refresh_state: &mut RefreshState, now: Instant) -> bool {
     let Some(w) = self.alive() else { return false };
     let ev = match res {
@@ -236,7 +267,7 @@ impl Worker {
       let is_both_src = idx == 0 && matches!(ev.kind, EventKind::Modify(MK::Name(RM::Both)));
       let both_dst_is_dir = is_both_src && both_dst.as_deref().is_some_and(|dst| stat_path(self.conf.as_ref(), dst, w.url()).1);
       let kind = if is_both_src { EventKind::Modify(MK::Name(RM::From)) } else { ev.kind };
-      let was_dir = self.known_dirs.contains(&p) || both_dst_is_dir || self.pending.get(&p).is_some_and(|&(k, _)| k == WatchEventKind::RemoveDir);
+      let was_dir = self.known_dirs.get(&p).is_some() || both_dst_is_dir || self.pending.get(&p).is_some_and(|&(k, _)| k == WatchEventKind::RemoveDir);
       let classified = classify_event_kind(&kind, meta.is_some(), is_dir, was_dir);
       let cp = match &self.conf {
         Some(cs) => cs.resolve_path_buf(&p, w.url(), true).ok(),
@@ -247,7 +278,7 @@ impl Worker {
       }
       if !self.is_file {
         if is_dir {
-          self.known_dirs.insert(p.clone());
+          self.known_dirs.insert(p.clone(), ());
         } else if classified == Some(WatchEventKind::RemoveDir) || meta.is_some() {
           self.known_dirs.remove(&p);
         }
@@ -261,6 +292,7 @@ impl Worker {
     true
   }
   fn run(mut self, rx: mpsc::Receiver<Msg>, overflow: Arc<AtomicBool>) {
+    self.seed_known_dirs();
     'outer: while !self.stop.load(Ordering::Acquire) {
       if let Some(w) = overflow.swap(false, Ordering::AcqRel).then(|| self.alive()).flatten() {
         w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any });
@@ -322,7 +354,7 @@ pub fn watch_path(watcher: Arc<Watcher>, filename: PathBuf) -> FsResult<WatchDis
   )
   .map_err(map_n)?;
   nw.watch(&root, if is_file { RecursiveMode::NonRecursive } else { RecursiveMode::Recursive }).map_err(map_n)?;
-  let known_dirs = if is_file { FastHashSet::default() } else { seed_known_dirs(&root) };
+  let known_dirs = LruCache::with_capacity(if is_file { 0 } else { MAX_KNOWN_DIRS });
   let nw_slot = Arc::new(Mutex::new(Some(nw)));
   let worker = Worker {
     root,
