@@ -135,7 +135,7 @@ pub(crate) const ROOT_O: &[OptSpec] = &[
   H,
 ];
 const SCAF_O: &[OptSpec] = &[
-  opt!(v "template", Some('t'), "tpl", "Project template", ["rust-app", "wasm-plugin"]),
+  opt!(v "template", Some('t'), "tpl", "Project template", ["rust-app", "wasm-plugin", "wasi-http"], ["wasi-http-plugin"]),
   opt!(b "yes", Some('y'), "Accept defaults"),
   opt!(b "force", Some('f'), "Overwrite non-empty dir"),
   opt!(b "ignore-existing", None, "Keep existing files in non-empty dir"),
@@ -169,7 +169,11 @@ pub const CMD_SPECS: &[CmdSpec] = cmd_table! {
     opt!(v "key", None, "path", "Inspect dot-separated key"), opt!(b "origins", None, "Show key origins"),
     opt!(v "diff", None, "mode", "Diff against mode"), opt!(b "reveal", None, "Reveal redacted secrets"), MD, EF, NE, EP, NEP, CF, H
   ];
-  "doctor" [] "cordis doctor [config] [options]" => "Run env & integrity diagnostics" : &[TG, WS, TK, TS, UW, MD, EF, NE, EP, NEP, CF, JS, H];
+  "doctor" [] "cordis doctor [config] [options]" => "Run env & integrity diagnostics" : &[
+    opt!(b "fix", None, "Auto-remediate fixable diagnostic issues"),
+    opt!(b "dry-run", None, "Preview --fix actions without modifying files"),
+    TG, WS, TK, TS, UW, MD, EF, NE, EP, NEP, CF, JS, H
+  ];
   "keygen" [] "cordis keygen [options]" => "Generate ML-DSA-65 signing keypair" : &[
     opt!(v "out-secret", Some('s'), "path", "Secret key output"), opt!(v "out-public", Some('p'), "path", "Public key output"), opt!(b "force", Some('f'), "Overwrite existing keys"), H
   ];
@@ -554,7 +558,7 @@ define_opts! {
   #[derive(Eq)] pub struct InfoOptions { config_path: String, log_level: Option<String>, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool, graph: Option<GraphFormat> }
   #[derive(Eq)] pub struct CheckOptions { path: String, extra_plugins: Vec<String>, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool, graph: Option<GraphFormat> }
   #[derive(Eq)] pub struct ConfigOptions { path: String, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, format: ConfigFormat, key: Option<String>, origins: bool, diff: Option<String>, reveal: bool }
-  #[derive(Eq)] pub struct DoctorOptions { path: String, target: Option<String>, extra_plugins: Vec<String>, trust_keys: Vec<String>, allow_unsigned_wasm: bool, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool }
+  #[derive(Eq)] pub struct DoctorOptions { path: String, target: Option<String>, extra_plugins: Vec<String>, trust_keys: Vec<String>, allow_unsigned_wasm: bool, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool, fix: bool, dry_run: bool }
   #[derive(Eq)] pub struct KeygenOptions { out_secret: String, out_public: String, force: bool }
   #[derive(Eq)] pub struct SignWasmOptions { wasm_path: String, secret_key_path: String, out_path: Option<String>, plugin_name: Option<String> }
   #[derive(Eq)] pub struct SignLedgerOptions { ledger_path: String, secret_key_path: String, out_path: Option<String> }
@@ -729,6 +733,8 @@ pub fn parse_args(args: &[String], base: WorkerConfig) -> Result<CliAction, CliE
       }))
     }
     "doctor" => {
+      let (fix, dry_run) = (p.fl("fix"), p.fl("dry-run"));
+      ensure(!dry_run || fix, || syn(c, "`--dry-run` requires `--fix`"))?;
       let mut trust_keys = base.trust_keys;
       trust_keys.extend(p.list("trust-key"));
       trust_keys.extend(p.list("trust-store"));
@@ -742,6 +748,8 @@ pub fn parse_args(args: &[String], base: WorkerConfig) -> Result<CliAction, CliE
         env,
         config_overrides: merge_overrides(base.config_overrides, &p, c)?,
         json: p.fl("json"),
+        fix,
+        dry_run,
       }))
     }
     "keygen" => Ok(CliAction::Keygen(KeygenOptions {

@@ -596,6 +596,8 @@ mod config_formats_and_overlay {
           env: EnvLoadOptions::default().clone(),
           config_overrides: [("p1.config.mode".into(), "staging".into())].to_vec(),
           json: false,
+          fix: false,
+          dry_run: false,
         },
         Some(&BTreeMap::new()),
         Some(dir.path()),
@@ -2058,6 +2060,8 @@ mod diagnostics {
           env: o.env.clone(),
           config_overrides: Vec::new(),
           json: false,
+          fix: false,
+          dry_run: false,
         },
         Some(&penv),
         Some(d.path()),
@@ -2077,7 +2081,9 @@ mod diagnostics {
           allow_unsigned_wasm: true,
           env: EnvLoadOptions::default().clone(),
           config_overrides: Vec::new(),
-          json: false
+          json: false,
+          fix: false,
+          dry_run: false,
         },
         Some(&penv),
         Some(dok.path())
@@ -2496,6 +2502,8 @@ mod diagnostics {
           env: env_opts.clone(),
           config_overrides: Vec::new(),
           json: false,
+          fix: false,
+          dry_run: false,
         },
         Some(&BTreeMap::new()),
         Some(dir.path()),
@@ -2909,6 +2917,148 @@ mod diagnostics {
         let cfg = ConfigValue::object(vec![("timeout".into(), ConfigValue::Float(bad))]);
         let err = validate_builtin_service_config("@cordisjs/http", &cfg).expect_err("non-finite float must be rejected rather than coerced to null");
         assert!(err.contains("non-finite float"), "unexpected error for {bad}: {err}");
+      }
+    }
+
+    #[test]
+    fn doctor_structured_fix_hints_dry_run_and_real_auto_fix() {
+      use crate::common::{no_env_opts, sv};
+      use cordis_cli::{CheckStatus, CliAction, CliError, DoctorFixStatus, DoctorOptions, KeygenOptions, WorkerConfig, format_doctor_report, format_report_json, parse_args, run_doctor, run_keygen};
+      use std::collections::BTreeMap;
+
+      const VALID_COMPONENT_WASM_A: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+
+      // 1. CLI argument validation: `--dry-run` requires `--fix`.
+      let err = parse_args(&sv(&["doctor", "--dry-run"]), WorkerConfig::default()).expect_err("--dry-run without --fix must be rejected");
+      assert!(matches!(err, CliError::Syntax(_)) && err.to_string().contains("--fix"), "unexpected error: {err}");
+      assert!(matches!(parse_args(&sv(&["doctor", "--fix", "--dry-run"]), WorkerConfig::default()).unwrap(), CliAction::Doctor(o) if o.fix && o.dry_run));
+      assert!(matches!(parse_args(&sv(&["doctor", "--fix"]), WorkerConfig::default()).unwrap(), CliAction::Doctor(o) if o.fix && !o.dry_run));
+
+      let dir = TempDir::new("doctor-autofix");
+      let keys_dir = dir.path().join("keys");
+      std::fs::create_dir_all(&keys_dir).unwrap();
+      let sk_path = keys_dir.join("dev.ml-dsa-65.sk");
+      let pk_path = keys_dir.join("dev.ml-dsa-65.pk");
+      run_keygen(&KeygenOptions { out_secret: sk_path.to_string_lossy().into_owned(), out_public: pk_path.to_string_lossy().into_owned(), force: true }).expect("keygen");
+
+      // 2. Real auto-fix for missing plugin signature when `sign_key` is configured.
+      let sign_src = dir.path().join("sign_src");
+      std::fs::create_dir_all(&sign_src).unwrap();
+      let unsigned_wasm = dir.path().join("signed_plug.wasm");
+      std::fs::write(&unsigned_wasm, VALID_COMPONENT_WASM_A).unwrap();
+      let sig_path = dir.path().join("signed_plug.wasm.sig");
+      let sign_cfg = dir.path().join("sign.yml");
+      std::fs::write(&sign_cfg, "- id: signed-plug\n  name: ./signed_plug.wasm\n  source: ./sign_src\n  build: [sh, -c, \"true\"]\n  sign_key: ./keys/dev.ml-dsa-65.sk\n").unwrap();
+
+      let base_opts = |path: &std::path::Path, trust_keys: Vec<String>, allow_unsigned_wasm: bool, fix: bool, dry_run: bool| DoctorOptions {
+        path: path.to_string_lossy().into_owned(),
+        target: None,
+        extra_plugins: vec![],
+        trust_keys,
+        allow_unsigned_wasm,
+        env: no_env_opts(),
+        config_overrides: vec![],
+        json: false,
+        fix,
+        dry_run,
+      };
+      let host_path = BTreeMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap_or_default())]);
+
+      // 2a. Structured fix metadata in JSON report (omitted on passing checks, present on failing fixable check).
+      let before_sign = run_doctor(&base_opts(&sign_cfg, vec!["./keys/dev.ml-dsa-65.pk".into()], false, false, false), Some(&host_path), Some(dir.path()));
+      assert!(before_sign.has_failures());
+      assert!(before_sign.fixes.is_empty());
+      let json_before: serde_json::Value = serde_json::from_str(&format_report_json(&before_sign).unwrap()).unwrap();
+      assert!(json_before.get("fixes").is_none(), "empty fixes must be omitted from JSON");
+      let checks_arr = json_before["checks"].as_array().unwrap();
+      let env_json = checks_arr.iter().find(|c| c["name"] == "env").unwrap();
+      assert!(env_json.get("fix_hint").is_none() && env_json.get("fix_command").is_none() && env_json.get("fixable").is_none(), "passing check must omit fix metadata: {env_json}");
+      let plug_json = checks_arr.iter().find(|c| c["name"] == "plugin:./signed_plug.wasm").unwrap();
+      assert_eq!(plug_json["fixable"], serde_json::Value::Bool(true));
+      assert!(plug_json["fix_hint"].as_str().unwrap().contains("sign") || plug_json["fix_hint"].as_str().unwrap().contains("Sign"));
+      assert!(plug_json["fix_command"].as_str().unwrap().contains("cordis sign-wasm ./signed_plug.wasm --key ./keys/dev.ml-dsa-65.sk"));
+
+      // 2b. `--fix --dry-run` plans signing without mutating disk.
+      let dry_sign = run_doctor(&base_opts(&sign_cfg, vec!["./keys/dev.ml-dsa-65.pk".into()], false, true, true), Some(&host_path), Some(dir.path()));
+      assert!(dry_sign.has_failures());
+      assert!(!sig_path.exists(), "--fix --dry-run must not write signature file");
+      assert_eq!(dry_sign.fixes.len(), 1);
+      assert_eq!(dry_sign.fixes[0].status, DoctorFixStatus::Planned);
+      assert!(format_doctor_report(&dry_sign).contains("Planned fixes (dry-run):"));
+
+      // 2c. Real `--fix` signs the plugin and re-evaluates to Pass.
+      let fixed_sign = run_doctor(&base_opts(&sign_cfg, vec!["./keys/dev.ml-dsa-65.pk".into()], false, true, false), Some(&host_path), Some(dir.path()));
+      assert!(!fixed_sign.has_failures(), "expected all checks to pass after --fix: {:?}", fixed_sign.checks);
+      assert!(sig_path.is_file(), "--fix must create detached signature file");
+      assert_eq!(fixed_sign.fixes.len(), 1);
+      assert_eq!(fixed_sign.fixes[0].status, DoctorFixStatus::Applied);
+      assert_eq!(fixed_sign.checks.iter().find(|c| c.name == "plugin:./signed_plug.wasm").unwrap().status, CheckStatus::Pass);
+
+      // 3. Real auto-fix for unbuilt WASM plugin artifact & missing Rust target (unix shims).
+      #[cfg(all(unix, feature = "builder"))]
+      {
+        use std::os::unix::fs::PermissionsExt;
+
+        let build_src = dir.path().join("build_src");
+        std::fs::create_dir_all(&build_src).unwrap();
+        let stub_wasm = dir.path().join("stub_component.wasm");
+        std::fs::write(&stub_wasm, VALID_COMPONENT_WASM_A).unwrap();
+        let out_wasm = dir.path().join("dist/auto_built.wasm");
+        let build_cfg = dir.path().join("build.yml");
+        std::fs::write(
+          &build_cfg,
+          format!(
+            "- id: auto-plug\n  name: ./dist/auto_built.wasm\n  source: ./build_src\n  build: [sh, -c, \"mkdir -p '{}' && cp '{}' '{}'\"]\n",
+            dir.path().join("dist").display(),
+            stub_wasm.display(),
+            out_wasm.display()
+          ),
+        )
+        .unwrap();
+
+        let dry_build = run_doctor(&base_opts(&build_cfg, vec![], true, true, true), Some(&host_path), Some(dir.path()));
+        assert!(dry_build.has_failures());
+        assert!(!out_wasm.exists(), "--fix --dry-run must not build wasm artifact");
+        assert_eq!(dry_build.fixes.len(), 1);
+        assert_eq!(dry_build.fixes[0].status, DoctorFixStatus::Planned);
+        assert!(dry_build.fixes[0].command.contains("cordis build"));
+
+        let fixed_build = run_doctor(&base_opts(&build_cfg, vec![], true, true, false), Some(&host_path), Some(dir.path()));
+        assert!(!fixed_build.has_failures(), "expected build --fix to pass: {:?} fixes={:?}", fixed_build.checks, fixed_build.fixes);
+        assert!(out_wasm.is_file(), "--fix must produce built wasm artifact");
+        assert_eq!(fixed_build.fixes[0].status, DoctorFixStatus::Applied);
+
+        // 4. Missing Rust target auto-fix using isolated fake rustc/cargo/rustup shims (zero host mutation).
+        let bin_dir = dir.path().join("fake_bin");
+        let sysroot_dir = dir.path().join("fake_sysroot");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(sysroot_dir.join("lib/rustlib")).unwrap();
+        let write_sh = |name: &str, body: &str| {
+          let p = bin_dir.join(name);
+          std::fs::write(&p, body).unwrap();
+          std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write_sh("cargo", "#!/bin/sh\nexit 0\n");
+        write_sh("rustc", &format!("#!/bin/sh\necho '{}'\n", sysroot_dir.display()));
+        write_sh("rustup", &format!("#!/bin/sh\nif [ \"$1\" = \"target\" ] && [ \"$2\" = \"add\" ]; then mkdir -p '{}/lib/rustlib/'\"$3\"; exit 0; fi\nexit 1\n", sysroot_dir.display()));
+
+        let rust_src = dir.path().join("rust_target_plug");
+        std::fs::create_dir_all(&rust_src).unwrap();
+        std::fs::write(rust_src.join("Cargo.toml"), "[package]\nname = \"tp\"\nversion = \"0.1.0\"\n").unwrap();
+        let target_cfg = dir.path().join("target.yml");
+        std::fs::write(&target_cfg, "builds:\n  - id: tp\n    source: ./rust_target_plug\n    output: ./dist/tp.wasm\n").unwrap();
+        let fake_env = BTreeMap::from([("PATH".to_owned(), format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default()))]);
+
+        let dry_target = run_doctor(&base_opts(&target_cfg, vec![], true, true, true), Some(&fake_env), Some(dir.path()));
+        assert!(dry_target.has_failures());
+        assert!(!sysroot_dir.join("lib/rustlib/wasm32-wasip2").exists(), "--fix --dry-run must not install target");
+        assert_eq!(dry_target.fixes.len(), 1);
+        assert_eq!(dry_target.fixes[0].command, "rustup target add wasm32-wasip2");
+
+        let fixed_target = run_doctor(&base_opts(&target_cfg, vec![], true, true, false), Some(&fake_env), Some(dir.path()));
+        assert!(!fixed_target.has_failures(), "expected target --fix to pass: {:?} fixes={:?}", fixed_target.checks, fixed_target.fixes);
+        assert!(sysroot_dir.join("lib/rustlib/wasm32-wasip2").is_dir());
+        assert_eq!(fixed_target.fixes[0].status, DoctorFixStatus::Applied);
       }
     }
   }

@@ -94,6 +94,8 @@ mod build_dev_doctor_presets {
         env: EnvLoadOptions::default().clone(),
         config_overrides: [].to_vec(),
         json: false,
+        fix: false,
+        dry_run: false,
       },
       Some(&BTreeMap::new()),
       Some(dir.path()),
@@ -110,7 +112,9 @@ mod build_dev_doctor_presets {
           allow_unsigned_wasm: true,
           env: EnvLoadOptions::default().clone(),
           config_overrides: [].to_vec(),
-          json: false
+          json: false,
+          fix: false,
+          dry_run: false,
         },
         Some(&BTreeMap::new()),
         Some(dir.path())
@@ -1247,7 +1251,7 @@ print("OK")
   mod wit_templates {
     use std::path::{Path, PathBuf};
 
-    use cordis_cli::{BUILTIN_TEMPLATES, BuiltinTemplate, CANONICAL_CORDIS_PLUGIN_WIT};
+    use cordis_cli::{BUILTIN_TEMPLATES, BuiltinTemplate, CANONICAL_CORDIS_PLUGIN_WIT, CANONICAL_WASI_HTTP_PROXY_WIT};
     use cordis_cli::{PluginToolchain, SUPPORTED_WIT_WORLDS, validate_wit_world};
     use cordis_cli::{detect_plugin_toolchain, matches_source_watch_path_with_filters, preset_build_steps};
 
@@ -1277,14 +1281,24 @@ print("OK")
       assert_eq!(CANONICAL_CORDIS_PLUGIN_WIT, canonical_wit, "embedded CANONICAL_CORDIS_PLUGIN_WIT must match crates/cordis-package-wasm/wit/plugin.wit");
       assert!(canonical_wit.contains("package cordis:plugin@1.0.0;"));
 
-      // 1. Every embedded CLI WASM template has exact WIT parity and zero 0.2.0 symbols.
+      let canonical_wasi_http_wit = std::fs::read_to_string(root.join("crates/cordis-package-wasm/wit/wasi-http/proxy.wit")).expect("read canonical proxy.wit");
+      assert_eq!(CANONICAL_WASI_HTTP_PROXY_WIT, canonical_wasi_http_wit, "embedded CANONICAL_WASI_HTTP_PROXY_WIT must match crates/cordis-package-wasm/wit/wasi-http/proxy.wit");
+      assert!(canonical_wasi_http_wit.contains("package wasi:http@0.2.0;"));
+
+      // 1. Every embedded CLI WASM template has exact WIT parity and zero legacy cordis:plugin@0.2.0 symbols.
       for &tpl in BUILTIN_TEMPLATES {
         if tpl.name().starts_with("wasm-plugin") {
           let wit = tpl.files().iter().find(|f| f.path == "wit/cordis-plugin.wit").unwrap_or_else(|| panic!("{} missing wit/cordis-plugin.wit", tpl.name()));
           assert_eq!(wit.contents, canonical_wit, "{} WIT file drifted from canonical plugin.wit", tpl.name());
+        } else if tpl == BuiltinTemplate::WasiHttp {
+          let wit = tpl.files().iter().find(|f| f.path == "wit/proxy.wit").unwrap_or_else(|| panic!("{} missing wit/proxy.wit", tpl.name()));
+          assert_eq!(wit.contents, canonical_wasi_http_wit, "{} WIT file drifted from canonical wasi-http/proxy.wit", tpl.name());
         }
         for file in tpl.files() {
           for forbidden in FORBIDDEN_0_2_0_SYMBOLS {
+            if tpl == BuiltinTemplate::WasiHttp && file.path == "wit/proxy.wit" && *forbidden == "0.2.0" {
+              continue;
+            }
             assert!(!file.contents.contains(forbidden), "CLI template {} file {} contains forbidden legacy symbol {forbidden:?}", tpl.name(), file.path);
           }
         }
@@ -1773,6 +1787,8 @@ print("OK")
         env: crate::common::no_env_opts(),
         config_overrides: vec![],
         json: false,
+        fix: false,
+        dry_run: false,
       },
       Some(&BTreeMap::new()),
       None,
