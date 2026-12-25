@@ -1,31 +1,15 @@
 //! Real compiled WASI cloud (`wasi:config/store`, `wasi:keyvalue/{store,atomics,batch}`, `wasi:logging/logging`) component tests.
 
-use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, OK_UNIT_WAT, escape_wat_bytes};
-use cordis_core::{Context, Fiber, FiberOptions, FiberSnapshot};
-use cordis_package_wasm::{
-  ComponentOptions, KvStore, VariablesStore, WasmHostError, WasmLogLevel, WasmPluginConfig, WasmPluginHandle, WasmPluginLoader, WasmPluginObserver, WasmResourceLimits, WasmTrapKind, WasmTrustPolicy,
-};
+use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, OK_UNIT_WAT, default_loader, escape_wat_bytes, mem_mod_wat, mount_loaded, permissive_loader};
+#[cfg(feature = "wasi-http")]
+use crate::common::{WasiHttpWatSpec, compile_wasi_http_component, wasi_get_request};
+use cordis_core::{Context, Fiber};
+use cordis_package_wasm::{KvStore, VariablesStore, WasmHostError, WasmLogLevel, WasmPluginHandle, WasmPluginLoader, WasmResourceLimits, WasmTrapKind};
 use std::sync::{Arc, Mutex};
 
-const CORE_ALLOC_WAT: &str = r#"
-    (memory (export "memory") 2)
-    (global $bump (mut i32) (i32.const 16384))
-    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
-      (local $ptr i32) (local $mask i32)
-      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
-      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
-      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
-      (local.get $ptr)
-    )
-"#;
-
 async fn load_guest_handle(loader: &WasmPluginLoader, name: &str, wasm: Vec<u8>) -> Result<(Context, Fiber, WasmPluginHandle), WasmHostError> {
-  let obs = WasmPluginObserver::default();
-  let comp = loader.load_bytes(name, wasm, ComponentOptions::new().with_observer(obs.clone())).await?;
   let ctx = Context::new();
-  let fiber = ctx.use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).map_err(|e| WasmHostError::GuestError(e.to_string()))?;
-  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
-  let handle = obs.latest_handle().expect("WasmPluginHandle registered");
+  let (fiber, handle) = mount_loaded(&ctx, loader, name, wasm).await?;
   Ok((ctx, fiber, handle))
 }
 
@@ -34,6 +18,7 @@ async fn load_guest_handle(loader: &WasmPluginLoader, name: &str, wasm: Vec<u8>)
 ///   - method `"get"` with key in payload -> returns `[0]` if Ok(None), `[1, val..]` if Ok(Some(val)), `[2, err..]` if Err(upstream/io)
 ///   - method `"get_all"` -> returns `[1, count, (klen, k.., vlen, v..)...]` if Ok, `[2, err..]` if Err
 fn build_wasi_config_component(ver: &str) -> Vec<u8> {
+  let mem = mem_mod_wat(2, 16384, "");
   let wat = format!(
     r#"(component
   (import "wasi:config/store@{ver}" (instance $cfg
@@ -45,10 +30,7 @@ fn build_wasi_config_component(ver: &str) -> Vec<u8> {
   (alias export $cfg "get" (func $cfg-get))
   (alias export $cfg "get-all" (func $cfg-get-all))
 
-  (core module $mem-mod {CORE_ALLOC_WAT})
-  (core instance $mem-inst (instantiate $mem-mod))
-  (alias core export $mem-inst "memory" (core memory $memory))
-  (alias core export $mem-inst "realloc" (core func $realloc))
+  {mem}
 
   (core func $c-get (canon lower (func $cfg-get) (memory $memory) (realloc $realloc)))
   (core func $c-get-all (canon lower (func $cfg-get-all) (memory $memory) (realloc $realloc)))
@@ -183,8 +165,7 @@ async fn wasi_config_store_rc1_and_draft_get_and_get_all() {
     vars.set("allowed_b", "beta");
     vars.set("secret_key", "do-not-leak");
 
-    let loader =
-      WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_variables_store(vars).with_allowed_variables(["allowed_a", "allowed_b", "missing_ok"]);
+    let loader = default_loader().with_variables_store(vars).with_allowed_variables(["allowed_a", "allowed_b", "missing_ok"]);
 
     let (_ctx, _fiber, handle) = load_guest_handle(&loader, "cfg-plugin", build_wasi_config_component(ver)).await.unwrap();
 
@@ -227,7 +208,7 @@ async fn wasi_config_store_rc1_and_draft_get_and_get_all() {
 #[tokio::test]
 async fn wasi_config_store_fails_closed_without_store_and_enforces_payload_limit() {
   // 1. Missing VariablesStore fails closed
-  let loader_no_store = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_variables(["allowed_a"]);
+  let loader_no_store = default_loader().with_allowed_variables(["allowed_a"]);
   let (_ctx1, _fiber1, handle1) = load_guest_handle(&loader_no_store, "cfg-no-store", build_wasi_config_component("0.2.0-rc.1")).await.unwrap();
   let res_get = handle1.call_service("s", "get", b"allowed_a".to_vec()).await.unwrap();
   assert_eq!(res_get[0], 2);
@@ -240,7 +221,7 @@ async fn wasi_config_store_fails_closed_without_store_and_enforces_payload_limit
   let vars = VariablesStore::new();
   vars.set("big", "x".repeat(120));
   let limits = WasmResourceLimits { max_payload_bytes: 96, ..WasmResourceLimits::default() };
-  let loader_small = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_variables_store(vars).with_allowed_variables(["big"]);
+  let loader_small = permissive_loader(limits).with_variables_store(vars).with_allowed_variables(["big"]);
   let (_ctx2, _fiber2, handle2) = load_guest_handle(&loader_small, "cfg-small", build_wasi_config_component("0.2.0-rc.1")).await.unwrap();
   let res_big_val = handle2.call_service("s", "get", b"big".to_vec()).await.unwrap();
   assert_eq!(res_big_val[0], 2);
@@ -267,6 +248,23 @@ fn build_wasi_kv_component(ver: &str, is_draft2: bool) -> Vec<u8> {
   // In draft2: each element is tuple<string, option<list<u8>>> = 20 bytes: [kptr:4, klen:4, opt_disc:4, vptr:4, vlen:4]
   // In draft:  each element is option<tuple<string, list<u8>>> = 20 bytes: [opt_disc:4, kptr:4, klen:4, vptr:4, vlen:4]
   let hit_check_offset = if is_draft2 { 8 } else { 0 };
+  let mem = mem_mod_wat(
+    2,
+    16384,
+    r#"
+    (data (i32.const 1024) "app")
+    (data (i32.const 1032) "k1")
+    (data (i32.const 1040) "v1")
+    (data (i32.const 1048) "ctr")
+    (data (i32.const 1056) "ck")
+    (data (i32.const 1064) "v2")
+    (data (i32.const 1072) "host-race")
+    (data (i32.const 1088) "a")
+    (data (i32.const 1096) "1")
+    (data (i32.const 1104) "b")
+    (data (i32.const 1112) "2")
+    (data (i32.const 1120) "missing")"#,
+  );
   let wat = format!(
     r#"(component
   (import "wasi:keyvalue/store@{ver}" (instance $kv-store
@@ -324,24 +322,7 @@ fn build_wasi_kv_component(ver: &str, is_draft2: bool) -> Vec<u8> {
   (alias export $kv-batch "set-many" (func $f-set-many))
   (alias export $kv-batch "delete-many" (func $f-del-many))
 
-  (core module $mem-mod
-    {CORE_ALLOC_WAT}
-    (data (i32.const 1024) "app")
-    (data (i32.const 1032) "k1")
-    (data (i32.const 1040) "v1")
-    (data (i32.const 1048) "ctr")
-    (data (i32.const 1056) "ck")
-    (data (i32.const 1064) "v2")
-    (data (i32.const 1072) "host-race")
-    (data (i32.const 1088) "a")
-    (data (i32.const 1096) "1")
-    (data (i32.const 1104) "b")
-    (data (i32.const 1112) "2")
-    (data (i32.const 1120) "missing")
-  )
-  (core instance $mem-inst (instantiate $mem-mod))
-  (alias core export $mem-inst "memory" (core memory $memory))
-  (alias core export $mem-inst "realloc" (core func $realloc))
+  {mem}
 
   (core func $c-open (canon lower (func $f-open) (memory $memory) (realloc $realloc)))
   (core func $c-get (canon lower (func $f-get) (memory $memory) (realloc $realloc)))
@@ -673,7 +654,7 @@ fn build_wasi_kv_component(ver: &str, is_draft2: bool) -> Vec<u8> {
 async fn wasi_keyvalue_store_atomics_and_batch_draft_and_draft2() {
   for (ver, is_draft2) in [("0.2.0-draft", false), ("0.2.0-draft2", true)] {
     let kv = KvStore::new();
-    let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_kv_store(kv.clone()).with_allowed_kv_stores(["app"]);
+    let loader = default_loader().with_kv_store(kv.clone()).with_allowed_kv_stores(["app"]);
 
     let (_ctx, _fiber, handle) = load_guest_handle(&loader, "kv-plugin", build_wasi_kv_component(ver, is_draft2)).await.unwrap();
 
@@ -712,7 +693,7 @@ async fn wasi_keyvalue_list_keys_cursor_pagination() {
   }
   // Small max_payload_bytes forces multiple cursor pages
   let limits = WasmResourceLimits { max_payload_bytes: 28, ..WasmResourceLimits::default() };
-  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_kv_store(kv).with_allowed_kv_stores(["app"]);
+  let loader = permissive_loader(limits).with_kv_store(kv).with_allowed_kv_stores(["app"]);
 
   let (_ctx, _fiber, handle) = load_guest_handle(&loader, "kv-list", build_wasi_kv_component("0.2.0-draft2", true)).await.unwrap();
   let res = handle.call_service("s", "list", Vec::new()).await.unwrap();
@@ -724,20 +705,20 @@ async fn wasi_keyvalue_list_keys_cursor_pagination() {
 async fn wasi_keyvalue_capability_denial_missing_store_payload_and_resource_limits() {
   // 1. Denied store -> access-denied (tag 2)
   let kv = KvStore::new();
-  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_kv_store(kv.clone()).with_allowed_kv_stores(["app"]);
+  let loader = default_loader().with_kv_store(kv.clone()).with_allowed_kv_stores(["app"]);
   let (_ctx, _fiber, handle) = load_guest_handle(&loader, "kv-neg", build_wasi_kv_component("0.2.0-draft", false)).await.unwrap();
   assert_eq!(handle.call_service("s", "open", b"forbidden".to_vec()).await.unwrap(), vec![2]);
   assert_eq!(kv.total_keys(), 0);
 
   // 2. Missing KvStore -> no-such-store (tag 1)
-  let loader_no_kv = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_kv_stores(["app"]);
+  let loader_no_kv = default_loader().with_allowed_kv_stores(["app"]);
   let (_ctx_no, _fiber_no, handle_no) = load_guest_handle(&loader_no_kv, "kv-none", build_wasi_kv_component("0.2.0-draft", false)).await.unwrap();
   assert_eq!(handle_no.call_service("s", "open", b"app".to_vec()).await.unwrap(), vec![1]);
 
   // 3. Payload limit on value -> other (tag 3) on both write and read; host store untouched on rejected write
   let limits_small = WasmResourceLimits { max_payload_bytes: 16, ..WasmResourceLimits::default() };
   let kv_small = KvStore::new();
-  let loader_small = WasmPluginLoader::new(limits_small).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_kv_store(kv_small.clone()).with_allowed_kv_stores(["app"]);
+  let loader_small = permissive_loader(limits_small).with_kv_store(kv_small.clone()).with_allowed_kv_stores(["app"]);
   let (_ctx_sm, _fiber_sm, handle_sm) = load_guest_handle(&loader_small, "kv-small", build_wasi_kv_component("0.2.0-draft", false)).await.unwrap();
   // Write 64 bytes -> rejected with Error::Other (tag 3) and store remains empty
   assert_eq!(handle_sm.call_service("s", "set_big", Vec::new()).await.unwrap(), vec![3]);
@@ -750,7 +731,7 @@ async fn wasi_keyvalue_capability_denial_missing_store_payload_and_resource_limi
 
   // 4. Resource table limit (max_wasi_resources = 3)
   let limits_res = WasmResourceLimits { max_wasi_resources: 3, ..WasmResourceLimits::default() };
-  let loader_res = WasmPluginLoader::new(limits_res).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_kv_store(KvStore::new()).with_allowed_kv_stores(["app"]);
+  let loader_res = permissive_loader(limits_res).with_kv_store(KvStore::new()).with_allowed_kv_stores(["app"]);
   let (_ctx_r, _fiber_r, handle_r) = load_guest_handle(&loader_res, "kv-res", build_wasi_kv_component("0.2.0-draft", false)).await.unwrap();
   let leak = handle_r.call_service("s", "leak_buckets", vec![10]).await.unwrap();
   assert_eq!(leak[0], 3, "expected exactly 3 buckets before max_wasi_resources cap");
@@ -764,6 +745,7 @@ async fn wasi_keyvalue_capability_denial_missing_store_payload_and_resource_limi
 ///   - method `"spin"` (payload = count byte): calls `log` `count` times
 fn build_wasi_logging_component() -> Vec<u8> {
   let long_msg = "L".repeat(200);
+  let mem = mem_mod_wat(2, 16384, &format!(r#"(data (i32.const 1024) "ctx") (data (i32.const 1032) "hello") (data (i32.const 1040) "{long_msg}")"#));
   let wat = format!(
     r#"(component
   (import "wasi:logging/logging@0.1.0-draft" (instance $wlog
@@ -773,15 +755,7 @@ fn build_wasi_logging_component() -> Vec<u8> {
   ))
   (alias export $wlog "log" (func $f-log))
 
-  (core module $mem-mod
-    {CORE_ALLOC_WAT}
-    (data (i32.const 1024) "ctx")
-    (data (i32.const 1032) "hello")
-    (data (i32.const 1040) "{long_msg}")
-  )
-  (core instance $mem-inst (instantiate $mem-mod))
-  (alias core export $mem-inst "memory" (core memory $memory))
-  (alias core export $mem-inst "realloc" (core func $realloc))
+  {mem}
   (core func $c-log (canon lower (func $f-log) (memory $memory) (realloc $realloc)))
 
   (core module $impl
@@ -855,7 +829,7 @@ async fn wasi_logging_routes_all_levels_and_enforces_payload_bound() {
   });
 
   let limits = WasmResourceLimits { max_payload_bytes: 32, ..WasmResourceLimits::default() };
-  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_log_sink(sink);
+  let loader = permissive_loader(limits).with_log_sink(sink);
   let (_ctx, _fiber, handle) = load_guest_handle(&loader, "log-plugin", build_wasi_logging_component()).await.unwrap();
 
   handle.call_service("s", "all", Vec::new()).await.unwrap();
@@ -885,15 +859,14 @@ async fn wasi_cloud_host_call_limit_and_fuel_exhaustion() {
   let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
   let cap_clone = Arc::clone(&captured);
   let limits_calls = WasmResourceLimits { max_host_calls: Some(2), ..WasmResourceLimits::default() };
-  let loader_calls =
-    WasmPluginLoader::new(limits_calls).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_log_sink(Arc::new(move |_, _, m| cap_clone.lock().unwrap().push(m.to_owned())));
+  let loader_calls = permissive_loader(limits_calls).with_log_sink(Arc::new(move |_, _, m| cap_clone.lock().unwrap().push(m.to_owned())));
   let (_ctx1, _fiber1, handle1) = load_guest_handle(&loader_calls, "log-cap", build_wasi_logging_component()).await.unwrap();
   handle1.call_service("s", "spin", vec![5]).await.unwrap();
   assert_eq!(captured.lock().unwrap().len(), 2, "only 2 log calls should be accepted under max_host_calls=2");
 
   // 2. host_call_fuel_cost + initial_fuel causes OutOfFuel trap on WASI cloud calls
   let limits_fuel = WasmResourceLimits { initial_fuel: Some(5_000), init_fuel: Some(50_000), host_call_fuel_cost: Some(3_000), ..WasmResourceLimits::default() };
-  let loader_fuel = WasmPluginLoader::new(limits_fuel).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let loader_fuel = permissive_loader(limits_fuel);
   let (_ctx2, _fiber2, handle2) = load_guest_handle(&loader_fuel, "log-fuel", build_wasi_logging_component()).await.unwrap();
   let err = handle2.call_service("s", "spin", vec![4]).await.expect_err("expected OutOfFuel trap");
   let trap = err.context().and_then(|c| c.trap.as_ref());
@@ -903,68 +876,20 @@ async fn wasi_cloud_host_call_limit_and_fuel_exhaustion() {
 #[cfg(feature = "wasi-http")]
 #[tokio::test]
 async fn portable_wasi_http_component_with_config_kv_and_logging() {
-  use cordis_package_wasm::WasiHttpIncomingRequestData;
-
-  let key_bytes = escape_wat_bytes(b"greeting");
-  let store_bytes = escape_wat_bytes(b"app");
-  let kv_key_bytes = escape_wat_bytes(b"last");
-  let wat = format!(
-    r#"(component
-  (import "wasi:io/error@0.2.0" (instance $io-error (export "error" (type $e (sub resource)))))
-  (alias export $io-error "error" (type $error))
-  (import "wasi:io/poll@0.2.0" (instance $io-poll (export "pollable" (type $p (sub resource)))))
-  (alias export $io-poll "pollable" (type $pollable))
-  (import "wasi:io/streams@0.2.0" (instance $io-streams
-    (alias outer 1 $error (type $e-outer)) (export "error" (type $e (eq $e-outer)))
-    (alias outer 1 $pollable (type $p-outer)) (export "pollable" (type $p (eq $p-outer)))
-    (type $se-def (variant (case "last-operation-failed" (own $e)) (case "closed")))
-    (export "stream-error" (type $se (eq $se-def)))
-    (export "input-stream" (type $is (sub resource)))
-    (export "output-stream" (type $os (sub resource)))
-    (export "[method]output-stream.blocking-write-and-flush" (func (param "self" (borrow $os)) (param "contents" (list u8)) (result (result (error $se)))))
-  ))
-  (alias export $io-streams "input-stream" (type $input-stream))
-  (alias export $io-streams "output-stream" (type $output-stream))
-  (import "wasi:http/types@0.2.0" (instance $http-types
-    (alias outer 1 $input-stream (type $is-outer)) (export "input-stream" (type $is (eq $is-outer)))
-    (alias outer 1 $output-stream (type $os-outer)) (export "output-stream" (type $os (eq $os-outer)))
-    (alias outer 1 $pollable (type $p-outer)) (export "pollable" (type $p (eq $p-outer)))
-    (type $dns-def (record (field "rcode" (option string)) (field "info-code" (option u16))))
-    (export "DNS-error-payload" (type $dns (eq $dns-def)))
-    (type $tls-def (record (field "alert-id" (option u8)) (field "alert-message" (option string))))
-    (export "TLS-alert-received-payload" (type $tls (eq $tls-def)))
-    (type $fsp-def (record (field "field-name" (option string)) (field "field-size" (option u32))))
-    (export "field-size-payload" (type $fsp (eq $fsp-def)))
-    (type $ec-def (variant
-      (case "DNS-timeout") (case "DNS-error" $dns) (case "destination-not-found") (case "destination-unavailable")
-      (case "destination-IP-prohibited") (case "destination-IP-unroutable") (case "connection-refused")
-      (case "connection-terminated") (case "connection-timeout") (case "connection-read-timeout")
-      (case "connection-write-timeout") (case "connection-limit-reached") (case "TLS-protocol-error")
-      (case "TLS-certificate-error") (case "TLS-alert-received" $tls) (case "HTTP-request-denied")
-      (case "HTTP-request-length-required") (case "HTTP-request-body-size" (option u64)) (case "HTTP-request-method-invalid")
-      (case "HTTP-request-URI-invalid") (case "HTTP-request-URI-too-long") (case "HTTP-request-header-section-size" (option u32))
-      (case "HTTP-request-header-size" (option $fsp)) (case "HTTP-request-trailer-section-size" (option u32))
-      (case "HTTP-request-trailer-size" $fsp) (case "HTTP-response-incomplete") (case "HTTP-response-header-section-size" (option u32))
-      (case "HTTP-response-header-size" $fsp) (case "HTTP-response-body-size" (option u64))
-      (case "HTTP-response-trailer-section-size" (option u32)) (case "HTTP-response-trailer-size" $fsp)
-      (case "HTTP-response-transfer-coding" (option string)) (case "HTTP-response-content-coding" (option string))
-      (case "HTTP-response-timeout") (case "HTTP-upgrade-failed") (case "HTTP-protocol-error")
-      (case "loop-detected") (case "configuration-error") (case "internal-error" (option string))
-    ))
-    (export "error-code" (type $ec (eq $ec-def)))
-    (export "fields" (type $fields (sub resource)))
-    (export "incoming-request" (type $inc-req (sub resource)))
-    (export "response-outparam" (type $resp-out (sub resource)))
-    (export "outgoing-response" (type $out-resp (sub resource)))
-    (export "outgoing-body" (type $out-body (sub resource)))
-    (export "[constructor]fields" (func (result (own $fields))))
-    (export "[constructor]outgoing-response" (func (param "headers" (own $fields)) (result (own $out-resp))))
-    (export "[method]outgoing-response.set-status-code" (func (param "self" (borrow $out-resp)) (param "status-code" u16) (result (result))))
-    (export "[method]outgoing-response.body" (func (param "self" (borrow $out-resp)) (result (result (own $out-body)))))
-    (export "[method]outgoing-body.write" (func (param "self" (borrow $out-body)) (result (result (own $os)))))
-    (export "[static]outgoing-body.finish" (func (param "this" (own $out-body)) (param "trailers" (option (own $fields))) (result (result (error $ec)))))
-    (export "[static]response-outparam.set" (func (param "param" (own $resp-out)) (param "response" (result (own $out-resp) (error $ec)))))
-  ))
+  let data = format!(
+    r#"(data (i32.const 1024) "{}") (data (i32.const 1040) "{}") (data (i32.const 1056) "{}") (data (i32.const 1072) "http")"#,
+    escape_wat_bytes(b"greeting"),
+    escape_wat_bytes(b"app"),
+    escape_wat_bytes(b"last"),
+  );
+  let wasm = compile_wasi_http_component(
+    "portable wasi:http + cloud",
+    WasiHttpWatSpec {
+      pages: 2,
+      bump_start: 16384,
+      data: &data,
+      imports: &["fields-new", "resp-new", "resp-set-status", "resp-body", "body-write", "body-finish", "outparam-set", "stream-write", "stream-drop"],
+      extra_imports: r#"
   (import "wasi:config/store@0.2.0-rc.1" (instance $cfg
     (type $err-def (variant (case "upstream" string) (case "io" string)))
     (export "error" (type $err (eq $err-def)))
@@ -981,122 +906,57 @@ async fn portable_wasi_http_component_with_config_kv_and_logging() {
     (type $lvl-def (enum "trace" "debug" "info" "warn" "error" "critical"))
     (export "level" (type $lvl (eq $lvl-def)))
     (export "log" (func (param "level" $lvl) (param "context" string) (param "message" string)))
-  ))
-
-  (core module $mem-mod
-    {CORE_ALLOC_WAT}
-    (data (i32.const 1024) "{key_bytes}")
-    (data (i32.const 1040) "{store_bytes}")
-    (data (i32.const 1056) "{kv_key_bytes}")
-    (data (i32.const 1072) "http")
-  )
-  (core instance $mem-inst (instantiate $mem-mod))
-  (alias core export $mem-inst "memory" (core memory $memory))
-  (alias core export $mem-inst "realloc" (core func $realloc))
-
-  (alias export $http-types "[constructor]fields" (func $f-fields))
-  (alias export $http-types "[constructor]outgoing-response" (func $f-resp))
-  (alias export $http-types "[method]outgoing-response.set-status-code" (func $f-status))
-  (alias export $http-types "[method]outgoing-response.body" (func $f-body))
-  (alias export $http-types "[method]outgoing-body.write" (func $f-write))
-  (alias export $http-types "[static]outgoing-body.finish" (func $f-finish))
-  (alias export $http-types "[static]response-outparam.set" (func $f-outparam))
-  (alias export $io-streams "[method]output-stream.blocking-write-and-flush" (func $f-swrite))
+  ))"#,
+      extra_aliases: r#"
   (alias export $cfg "get" (func $f-cfg-get))
   (alias export $kv "open" (func $f-kv-open))
   (alias export $kv "[method]bucket.set" (func $f-kv-set))
   (alias export $kv "bucket" (type $bucket-ty))
-  (alias export $wlog "log" (func $f-log))
-
-  (core func $c-fields (canon lower (func $f-fields)))
-  (core func $c-resp (canon lower (func $f-resp)))
-  (core func $c-status (canon lower (func $f-status)))
-  (core func $c-body (canon lower (func $f-body) (memory $memory)))
-  (core func $c-write (canon lower (func $f-write) (memory $memory)))
-  (core func $c-finish (canon lower (func $f-finish) (memory $memory) (realloc $realloc)))
-  (core func $c-outparam (canon lower (func $f-outparam) (memory $memory)))
-  (core func $c-swrite (canon lower (func $f-swrite) (memory $memory) (realloc $realloc)))
-  (core func $c-sdrop (canon resource.drop $output-stream))
+  (alias export $wlog "log" (func $f-log))"#,
+      extra_lowers: r#"
   (core func $c-cfg-get (canon lower (func $f-cfg-get) (memory $memory) (realloc $realloc)))
   (core func $c-kv-open (canon lower (func $f-kv-open) (memory $memory) (realloc $realloc)))
   (core func $c-kv-set (canon lower (func $f-kv-set) (memory $memory) (realloc $realloc)))
   (core func $c-bdrop (canon resource.drop $bucket-ty))
-  (core func $c-log (canon lower (func $f-log) (memory $memory) (realloc $realloc)))
-
-  (core module $impl
-    (import "env" "memory" (memory 2))
-    (import "env" "fields" (func $fields (result i32)))
-    (import "env" "resp" (func $resp (param i32) (result i32)))
-    (import "env" "status" (func $status (param i32 i32) (result i32)))
-    (import "env" "body" (func $body (param i32 i32)))
-    (import "env" "write" (func $write (param i32 i32)))
-    (import "env" "finish" (func $finish (param i32 i32 i32 i32)))
-    (import "env" "outparam" (func $outparam (param i32 i32 i32 i32 i64 i32 i32 i32 i32)))
-    (import "env" "swrite" (func $swrite (param i32 i32 i32 i32)))
-    (import "env" "sdrop" (func $sdrop (param i32)))
+  (core func $c-log (canon lower (func $f-log) (memory $memory) (realloc $realloc)))"#,
+      extra_core_imports: r#"
     (import "env" "cfg-get" (func $cfg-get (param i32 i32 i32)))
     (import "env" "kv-open" (func $kv-open (param i32 i32 i32)))
     (import "env" "kv-set" (func $kv-set (param i32 i32 i32 i32 i32 i32)))
     (import "env" "bdrop" (func $bdrop (param i32)))
-    (import "env" "log" (func $log (param i32 i32 i32 i32 i32)))
-
-    (func (export "handle") (param $req i32) (param $out i32)
+    (import "env" "log" (func $log (param i32 i32 i32 i32 i32)))"#,
+      extra_env_exports: r#"
+      (export "cfg-get" (func $c-cfg-get))
+      (export "kv-open" (func $c-kv-open))
+      (export "kv-set" (func $c-kv-set))
+      (export "bdrop" (func $c-bdrop))
+      (export "log" (func $c-log))"#,
+      body: r#"
       (local $vp i32) (local $vl i32) (local $b i32)
       (local $hdrs i32) (local $r i32) (local $ob i32) (local $os i32)
-      ;; Read config "greeting"
+      ;; Read config "greeting", store in KV "app"/"last", log it, and respond 200 with greeting body
       (call $cfg-get (i32.const 1024) (i32.const 8) (i32.const 512))
       (local.set $vp (i32.load (i32.const 520)))
       (local.set $vl (i32.load (i32.const 524)))
-      ;; Store greeting in KV bucket "app" under key "last"
       (call $kv-open (i32.const 1040) (i32.const 3) (i32.const 512))
       (local.set $b (i32.load (i32.const 516)))
       (call $kv-set (local.get $b) (i32.const 1056) (i32.const 4) (local.get $vp) (local.get $vl) (i32.const 512))
       (call $bdrop (local.get $b))
-      ;; Log the greeting
       (call $log (i32.const 2) (i32.const 1072) (i32.const 4) (local.get $vp) (local.get $vl))
-      ;; Respond 200 with greeting body
-      (local.set $hdrs (call $fields))
-      (local.set $r (call $resp (local.get $hdrs)))
-      (drop (call $status (local.get $r) (i32.const 200)))
-      (call $body (local.get $r) (i32.const 512))
+      (local.set $hdrs (call $fields-new))
+      (local.set $r (call $resp-new (local.get $hdrs)))
+      (drop (call $resp-set-status (local.get $r) (i32.const 200)))
+      (call $resp-body (local.get $r) (i32.const 512))
       (local.set $ob (i32.load (i32.const 516)))
-      (call $write (local.get $ob) (i32.const 512))
+      (call $body-write (local.get $ob) (i32.const 512))
       (local.set $os (i32.load (i32.const 516)))
-      (call $swrite (local.get $os) (local.get $vp) (local.get $vl) (i32.const 512))
-      (call $sdrop (local.get $os))
-      (call $finish (local.get $ob) (i32.const 0) (i32.const 0) (i32.const 512))
-      (call $outparam (local.get $out) (i32.const 0) (local.get $r) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
-    )
-  )
-
-  (core instance $impl-inst (instantiate $impl (with "env" (instance
-    (export "memory" (memory $memory))
-    (export "fields" (func $c-fields))
-    (export "resp" (func $c-resp))
-    (export "status" (func $c-status))
-    (export "body" (func $c-body))
-    (export "write" (func $c-write))
-    (export "finish" (func $c-finish))
-    (export "outparam" (func $c-outparam))
-    (export "swrite" (func $c-swrite))
-    (export "sdrop" (func $c-sdrop))
-    (export "cfg-get" (func $c-cfg-get))
-    (export "kv-open" (func $c-kv-open))
-    (export "kv-set" (func $c-kv-set))
-    (export "bdrop" (func $c-bdrop))
-    (export "log" (func $c-log))
-  ))))
-
-  (alias export $http-types "incoming-request" (type $inc-req-ty))
-  (alias export $http-types "response-outparam" (type $resp-out-ty))
-  (func $lifted-handle (param "request" (own $inc-req-ty)) (param "response-out" (own $resp-out-ty))
-    (canon lift (core func $impl-inst "handle"))
-  )
-  (instance $handler (export "handle" (func $lifted-handle)))
-  (export "wasi:http/incoming-handler@0.2.0" (instance $handler))
-)"#
+      (call $stream-write (local.get $os) (local.get $vp) (local.get $vl) (i32.const 512))
+      (call $stream-drop (local.get $os))
+      (call $body-finish (local.get $ob) (i32.const 0) (i32.const 0) (i32.const 512))
+      (call $outparam-set (local.get $out) (i32.const 0) (local.get $r) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))"#,
+      ..Default::default()
+    },
   );
-  let wasm = wat::parse_str(&wat).expect("parse portable wasi:http + cloud component WAT");
 
   let kv = KvStore::new();
   let vars = VariablesStore::new();
@@ -1104,9 +964,7 @@ async fn portable_wasi_http_component_with_config_kv_and_logging() {
   let logs: Arc<Mutex<Vec<(WasmLogLevel, String)>>> = Arc::new(Mutex::new(Vec::new()));
   let logs_sink = Arc::clone(&logs);
 
-  let loader = WasmPluginLoader::with_defaults()
-    .unwrap()
-    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+  let loader = default_loader()
     .with_kv_store(kv.clone())
     .with_variables_store(vars)
     .with_allowed_kv_stores(["app"])
@@ -1114,17 +972,7 @@ async fn portable_wasi_http_component_with_config_kv_and_logging() {
     .with_log_sink(Arc::new(move |_, lvl, msg| logs_sink.lock().unwrap().push((lvl, msg.to_owned()))));
 
   let (_ctx, _fiber, handle) = load_guest_handle(&loader, "portable-cloud-http", wasm).await.unwrap();
-  let resp = handle
-    .handle_wasi_http_request(WasiHttpIncomingRequestData {
-      method: "GET".to_owned(),
-      scheme: Some("http".to_owned()),
-      authority: Some("example.com".to_owned()),
-      path_with_query: Some("/".to_owned()),
-      headers: Vec::new(),
-      body: Vec::new(),
-    })
-    .await
-    .unwrap();
+  let resp = handle.handle_wasi_http_request(wasi_get_request("example.com", "/")).await.unwrap();
 
   assert_eq!(resp.status, 200);
   assert_eq!(resp.body, b"hello-wasi-cloud");
