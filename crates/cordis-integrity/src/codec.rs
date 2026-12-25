@@ -11,6 +11,15 @@ use serde::de::{self, DeserializeOwned, DeserializeSeed, Deserializer, EnumAcces
 pub const DEFAULT_MAX_POSTCARD_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_POSTCARD_DEPTH: usize = 128;
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+const HEX_PAIR_LUT: [[u8; 2]; 256] = {
+  let mut t = [[0u8; 2]; 256];
+  let mut i = 0usize;
+  while i < 256 {
+    t[i] = [HEX_LOWER[i >> 4], HEX_LOWER[i & 0x0f]];
+    i += 1;
+  }
+  t
+};
 const HEX_LUT: [u8; 256] = {
   let mut t = [0xFFu8; 256];
   let mut i = 0u8;
@@ -177,8 +186,7 @@ impl_depth_wrap!(
 pub fn encode_hex_lower(bytes: &[u8]) -> String {
   let mut out = vec![0u8; bytes.len().saturating_mul(2)];
   for (&b, dst) in bytes.iter().zip(out.as_chunks_mut::<2>().0) {
-    dst[0] = HEX_LOWER[(b >> 4) as usize];
-    dst[1] = HEX_LOWER[(b & 0x0f) as usize];
+    *dst = HEX_PAIR_LUT[b as usize];
   }
   String::from_utf8(out).unwrap_or_default()
 }

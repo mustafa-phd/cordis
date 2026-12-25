@@ -1837,3 +1837,126 @@ fn ledger_checkpoint_enforces_checkpoint_key_role() {
   }
   assert_eq!(store.roles(&cp_id), Some(KeyRoles::CHECKPOINT));
 }
+
+#[cfg(feature = "ledger")]
+#[test]
+fn ledger_rejects_overlong_non_canonical_varints() {
+  // 1. Overlong evicted_count ([0x80, 0x00] for 0) on an otherwise valid empty ledger.
+  let mut overlong_evicted = vec![0x80, 0x00];
+  overlong_evicted.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+  overlong_evicted.push(0x00); // count = 0
+  assert!(matches!(IntegrityLedger::from_postcard_verified(&overlong_evicted), Err(IntegrityError::Serialization(_))));
+
+  // 2. Overlong entry count ([0x80, 0x00] for 0) on an otherwise valid empty ledger.
+  let mut overlong_count = vec![0x00];
+  overlong_count.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+  overlong_count.extend_from_slice(&[0x80, 0x00]); // count = 0 (overlong)
+  assert!(matches!(IntegrityLedger::from_postcard_verified(&overlong_count), Err(IntegrityError::Serialization(_))));
+
+  // Build a valid single-entry ledger to splice overlong entry varints.
+  let mut ledger = IntegrityLedger::new();
+  let entry = ledger.append("k", blake3_hash(b"payload")).unwrap().clone();
+  assert!(IntegrityLedger::from_postcard_verified(&ledger.to_postcard().unwrap()).is_ok());
+
+  // 3. Overlong entry seq ([0x80, 0x00] for 0).
+  let mut overlong_seq = vec![0x00];
+  overlong_seq.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+  overlong_seq.push(0x01); // count = 1
+  overlong_seq.extend_from_slice(&[0x80, 0x00]); // seq = 0 (overlong)
+  overlong_seq.extend_from_slice(entry.prev_hash.as_bytes());
+  overlong_seq.extend_from_slice(entry.payload_hash.as_bytes());
+  overlong_seq.push(0x01); // kind len = 1
+  overlong_seq.push(b'k');
+  overlong_seq.extend_from_slice(entry.entry_hash.as_bytes());
+  assert!(matches!(IntegrityLedger::from_postcard_verified(&overlong_seq), Err(IntegrityError::Serialization(_))));
+
+  // 4. Overlong entry kind length ([0x81, 0x00] for 1).
+  let mut overlong_kind_len = vec![0x00];
+  overlong_kind_len.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+  overlong_kind_len.push(0x01); // count = 1
+  overlong_kind_len.push(0x00); // seq = 0
+  overlong_kind_len.extend_from_slice(entry.prev_hash.as_bytes());
+  overlong_kind_len.extend_from_slice(entry.payload_hash.as_bytes());
+  overlong_kind_len.extend_from_slice(&[0x81, 0x00]); // kind len = 1 (overlong)
+  overlong_kind_len.push(b'k');
+  overlong_kind_len.extend_from_slice(entry.entry_hash.as_bytes());
+  assert!(matches!(IntegrityLedger::from_postcard_verified(&overlong_kind_len), Err(IntegrityError::Serialization(_))));
+}
+
+#[cfg(feature = "ledger")]
+#[test]
+fn ledger_evicted_u64_max_with_entries_returns_sequence_mismatch_without_overflow() {
+  let mut sample = IntegrityLedger::new();
+  let mut entry = sample.append("a", blake3_hash(b"1")).unwrap().clone();
+  entry.seq = u64::MAX;
+
+  // 1. Wire with evicted_count == u64::MAX and 1 entry fails with SequenceMismatch.
+  let wire = encode_postcard(&(u64::MAX, blake3_hash(b"anchor"), vec![entry.clone()])).unwrap();
+  assert!(matches!(IntegrityLedger::from_postcard_verified(&wire), Err(IntegrityError::SequenceMismatch { index: 1, expected: u64::MAX, actual: u64::MAX })));
+
+  // 2. Wire with evicted_count == u64::MAX and large declared count (no entry bytes) fails immediately at anchor check without allocating entries.
+  let mut header_only = encode_postcard(&u64::MAX).unwrap();
+  header_only.extend_from_slice(blake3_hash(b"anchor").as_bytes());
+  header_only.extend_from_slice(&encode_postcard(&(DEFAULT_LEDGER_MAX_ENTRIES as u64)).unwrap());
+  assert!(matches!(IntegrityLedger::from_postcard_verified(&header_only), Err(IntegrityError::SequenceMismatch { expected: u64::MAX, actual: u64::MAX, .. })));
+
+  // 3. Direct IntegrityLedger::verify on unverified JSON-deserialized ledger with evicted_count == u64::MAX fails cleanly without wrapping/panicking.
+  let json = serde_json::to_string(&(u64::MAX, blake3_hash(b"anchor"), vec![entry])).unwrap();
+  let deserialized: IntegrityLedger = serde_json::from_str(&json).unwrap();
+  assert!(matches!(deserialized.verify(), Err(IntegrityError::SequenceMismatch { index: 1, expected: u64::MAX, actual: u64::MAX })));
+}
+
+#[cfg(feature = "ledger")]
+#[test]
+fn ledger_corrupt_first_entry_or_anchor_with_large_count_fails_fast_without_allocating() {
+  // 1. Corrupt first entry with declared count == DEFAULT_LEDGER_MAX_ENTRIES and NO remaining 65,535 entries.
+  // Streaming verification must fail on entry 0 with EntryHashMismatch rather than reading/allocating the remaining entries (which would hit EOF/Serialization).
+  let mut ledger = IntegrityLedger::new();
+  let mut corrupt = ledger.append("e0", blake3_hash(b"0")).unwrap().clone();
+  corrupt.entry_hash = blake3_hash(b"corrupt-hash");
+
+  let mut wire = vec![0x00]; // evicted_count = 0
+  wire.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+  wire.extend_from_slice(&encode_postcard(&(DEFAULT_LEDGER_MAX_ENTRIES as u64)).unwrap());
+  wire.extend_from_slice(&encode_postcard(&corrupt).unwrap());
+  assert!(matches!(IntegrityLedger::from_postcard_verified(&wire), Err(IntegrityError::EntryHashMismatch { index: 0, .. })));
+
+  // 2. Invalid anchor (evicted_count == 0 with non-zero anchor) and declared count == DEFAULT_LEDGER_MAX_ENTRIES with NO entry bytes at all.
+  let mut bad_anchor_wire = vec![0x00];
+  bad_anchor_wire.extend_from_slice(blake3_hash(b"non-zero-anchor").as_bytes());
+  bad_anchor_wire.extend_from_slice(&encode_postcard(&(DEFAULT_LEDGER_MAX_ENTRIES as u64)).unwrap());
+  assert!(matches!(IntegrityLedger::from_postcard_verified(&bad_anchor_wire), Err(IntegrityError::BrokenLink { index: 0, .. })));
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_from_postcard_handles_4096_shared_prefix_revocations_cleanly() {
+  let count = TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED;
+  let shared_prefix = [0xAAu8; 8];
+  let mut store = TrustStore::new();
+  let mut hashes = Vec::with_capacity(count);
+  for i in 0..count {
+    let mut raw = [0u8; 32];
+    raw[..8].copy_from_slice(&shared_prefix);
+    raw[8..16].copy_from_slice(&(i as u64).to_le_bytes());
+    let h = Blake3Hash::from_bytes(raw);
+    assert!(store.revoke(h));
+    hashes.push(h);
+  }
+  assert_eq!(store.revoked_len(), count);
+
+  let wire = store.to_postcard().unwrap();
+  let rt = TrustStore::from_postcard(&wire).unwrap();
+  assert_eq!(rt.revoked_len(), count);
+  assert_eq!(rt, store);
+  assert_eq!(rt.digest(b"prefix-dos-test"), store.digest(b"prefix-dos-test"));
+  assert_eq!(rt.to_postcard().unwrap(), wire);
+
+  for h in &hashes {
+    assert!(rt.is_revoked(h));
+  }
+  let mut unrevoked = [0u8; 32];
+  unrevoked[..8].copy_from_slice(&shared_prefix);
+  unrevoked[8..16].copy_from_slice(&(count as u64).to_le_bytes());
+  assert!(!rt.is_revoked(&Blake3Hash::from_bytes(unrevoked)));
+}

@@ -24,44 +24,58 @@ impl OutputFormat {
   }
 }
 
-#[cfg(feature = "json")]
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
-const DEC_PAIRS: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 
 #[inline]
-fn push_u64(buf: &mut Vec<u8>, mut v: u64) {
-  if v < 10 {
-    buf.push(b'0' + v as u8);
+fn push_u64(buf: &mut Vec<u8>, mut n: u64) {
+  if n < 10 {
+    buf.push(b'0' + n as u8);
     return;
   }
   let mut tmp = [0u8; 20];
-  let mut pos = 20usize;
-  while v >= 100 {
-    let rem = ((v % 100) as usize) * 2;
-    v /= 100;
+  let mut pos = 20;
+  while n >= 100 {
+    let d = ((n % 100) as usize) * 2;
+    n /= 100;
     pos -= 2;
-    tmp[pos] = DEC_PAIRS[rem];
-    tmp[pos + 1] = DEC_PAIRS[rem + 1];
+    tmp[pos] = DEC_DIGITS_LUT[d];
+    tmp[pos + 1] = DEC_DIGITS_LUT[d + 1];
   }
-  if v >= 10 {
-    let rem = (v as usize) * 2;
+  if n >= 10 {
+    let d = (n as usize) * 2;
     pos -= 2;
-    tmp[pos] = DEC_PAIRS[rem];
-    tmp[pos + 1] = DEC_PAIRS[rem + 1];
+    tmp[pos] = DEC_DIGITS_LUT[d];
+    tmp[pos + 1] = DEC_DIGITS_LUT[d + 1];
   } else {
     pos -= 1;
-    tmp[pos] = b'0' + v as u8;
+    tmp[pos] = b'0' + n as u8;
   }
   buf.extend_from_slice(&tmp[pos..]);
 }
 
 #[inline]
-fn push_i64(buf: &mut Vec<u8>, v: i64) {
-  if v < 0 {
+fn push_i64(buf: &mut Vec<u8>, n: i64) {
+  if n < 0 {
     buf.push(b'-');
-    push_u64(buf, v.unsigned_abs());
+    push_u64(buf, n.unsigned_abs());
   } else {
-    push_u64(buf, v as u64);
+    push_u64(buf, n as u64);
+  }
+}
+
+#[cfg(feature = "json")]
+#[inline]
+fn push_u8(buf: &mut Vec<u8>, n: u8) {
+  if n < 10 {
+    buf.push(b'0' + n);
+  } else if n < 100 {
+    let d = (n as usize) * 2;
+    buf.extend_from_slice(&[DEC_DIGITS_LUT[d], DEC_DIGITS_LUT[d + 1]]);
+  } else {
+    let d = ((n % 100) as usize) * 2;
+    buf.extend_from_slice(&[b'0' + (n / 100), DEC_DIGITS_LUT[d], DEC_DIGITS_LUT[d + 1]]);
   }
 }
 
@@ -75,166 +89,201 @@ fn is_pretty_quote_trigger(c: char) -> bool {
   c.is_whitespace() || matches!(c, '=' | '"' | '\\') || is_pretty_unsafe_char(c)
 }
 
-const PRETTY_QUOTE_LUT: [u8; 256] = {
+const PRETTY_TRIGGERS: [u8; 256] = {
   let mut t = [0u8; 256];
   let mut i = 0usize;
   while i < 256 {
-    if i <= 0x20 || i == b'=' as usize || i == b'"' as usize || i == b'\\' as usize || i >= 0x7f {
+    if i < 0x20 || i == 0x7F || i == b' ' as usize || i == b'=' as usize || i == b'"' as usize || i == b'\\' as usize {
       t[i] = 1;
+    } else if i >= 0x80 {
+      t[i] = 2;
     }
     i += 1;
   }
   t
 };
 
-const PRETTY_ESCAPE_LUT: [u8; 256] = {
-  let mut t = [0u8; 256];
-  let mut i = 0usize;
-  while i < 256 {
-    if (i < 0x20 && i != b'\t' as usize) || i == b'"' as usize || i == b'\\' as usize || i >= 0x7f {
-      t[i] = 1;
-    }
-    i += 1;
-  }
-  t
-};
-
-fn push_escaped_char(buf: &mut Vec<u8>, ch: char) {
+fn write_escaped_char(out: &mut Vec<u8>, ch: char) {
   match ch {
-    '"' => buf.extend_from_slice(b"\\\""),
-    '\\' => buf.extend_from_slice(b"\\\\"),
-    '\n' => buf.extend_from_slice(b"\\n"),
-    '\r' => buf.extend_from_slice(b"\\r"),
-    '\x1b' => buf.extend_from_slice(b"\\x1b"),
+    '"' => out.extend_from_slice(b"\\\""),
+    '\\' => out.extend_from_slice(b"\\\\"),
+    '\n' => out.extend_from_slice(b"\\n"),
+    '\r' => out.extend_from_slice(b"\\r"),
+    '\x1b' => out.extend_from_slice(b"\\x1b"),
     c => {
-      let _ = write!(Utf8Buf(buf), "\\u{{{:04x}}}", c as u32);
+      let _ = write!(Utf8Buf(out), "\\u{{{:04x}}}", c as u32);
     }
   }
 }
 
-fn push_sanitized(buf: &mut Vec<u8>, input: &str) {
-  let bytes = input.as_bytes();
-  if bytes.is_empty() {
-    buf.extend_from_slice(b"\"\"");
-    return;
-  }
+const PRETTY_ESCAPE_SCAN: [u8; 256] = {
+  let mut t = [0u8; 256];
   let mut i = 0usize;
-  let mut first_quote = None;
-  while i < bytes.len() {
-    let b = bytes[i];
-    if PRETTY_QUOTE_LUT[b as usize] != 0 {
-      if b < 0x80 {
-        first_quote = Some(i);
-        break;
-      }
-      if let Some(ch) = input[i..].chars().next() {
-        if is_pretty_quote_trigger(ch) {
-          first_quote = Some(i);
-          break;
-        }
-        i += ch.len_utf8();
-        continue;
-      }
+  while i < 0x20 {
+    if i != b'\t' as usize {
+      t[i] = 1;
     }
     i += 1;
   }
-  let Some(first) = first_quote else {
-    buf.extend_from_slice(bytes);
+  t[b'"' as usize] = 1;
+  t[b'\\' as usize] = 1;
+  t[0x7F] = 1;
+  // Lead bytes for C1 (U+0080..=U+009F incl. U+0085), U+061C, U+200E..=200F, U+2028..=202E, U+2066..=2069.
+  t[0xC2] = 2;
+  t[0xD8] = 2;
+  t[0xE2] = 2;
+  t
+};
+
+fn push_sanitized(out: &mut Vec<u8>, input: &str) {
+  if input.is_empty() {
+    out.extend_from_slice(b"\"\"");
     return;
+  }
+  let bytes = input.as_bytes();
+  let mut idx = 0;
+  let first = loop {
+    if idx >= bytes.len() {
+      out.extend_from_slice(bytes);
+      return;
+    }
+    let cls = PRETTY_TRIGGERS[bytes[idx] as usize];
+    if cls != 0 {
+      if cls == 1 {
+        break idx;
+      }
+      match input[idx..].find(is_pretty_quote_trigger) {
+        Some(rel) => break idx + rel,
+        None => {
+          out.extend_from_slice(bytes);
+          return;
+        }
+      }
+    }
+    idx += 1;
   };
-  buf.push(b'"');
-  buf.extend_from_slice(&bytes[..first]);
-  let mut start = first;
-  let mut pos = first;
-  while pos < bytes.len() {
-    let b = bytes[pos];
-    if PRETTY_ESCAPE_LUT[b as usize] == 0 {
-      pos += 1;
+  out.push(b'"');
+  let mut start = 0usize;
+  let mut i = first;
+  while i < bytes.len() {
+    let b = bytes[i];
+    let cls = PRETTY_ESCAPE_SCAN[b as usize];
+    if cls == 0 {
+      i += 1;
       continue;
     }
-    if b < 0x80 {
-      if start < pos {
-        buf.extend_from_slice(&bytes[start..pos]);
+    if cls == 1 {
+      if start < i {
+        out.extend_from_slice(&bytes[start..i]);
       }
-      push_escaped_char(buf, b as char);
-      pos += 1;
-      start = pos;
-    } else if let Some(ch) = input[pos..].chars().next() {
-      let clen = ch.len_utf8();
-      if is_pretty_unsafe_char(ch) {
-        if start < pos {
-          buf.extend_from_slice(&bytes[start..pos]);
+      write_escaped_char(out, b as char);
+      i += 1;
+      start = i;
+      continue;
+    }
+    match b {
+      0xC2 if i + 1 < bytes.len() && bytes[i + 1] <= 0x9F => {
+        if start < i {
+          out.extend_from_slice(&bytes[start..i]);
         }
-        push_escaped_char(buf, ch);
-        start = pos + clen;
+        write_escaped_char(out, char::from(bytes[i + 1]));
+        i += 2;
+        start = i;
       }
-      pos += clen;
-    } else {
-      pos += 1;
+      0xD8 if i + 1 < bytes.len() && bytes[i + 1] == 0x9C => {
+        if start < i {
+          out.extend_from_slice(&bytes[start..i]);
+        }
+        out.extend_from_slice(b"\\u{061c}");
+        i += 2;
+        start = i;
+      }
+      0xE2 if i + 2 < bytes.len() => {
+        let b1 = bytes[i + 1];
+        let b2 = bytes[i + 2];
+        if (b1 == 0x80 && matches!(b2, 0x8E..=0x8F | 0xA8..=0xAE)) || (b1 == 0x81 && matches!(b2, 0xA6..=0xA9)) {
+          if start < i {
+            out.extend_from_slice(&bytes[start..i]);
+          }
+          let lo = if b1 == 0x80 { b2 & 0x3F } else { 0x40 | (b2 & 0x3F) };
+          out.extend_from_slice(&[b'\\', b'u', b'{', b'2', b'0', HEX_LOWER[(lo >> 4) as usize], HEX_LOWER[(lo & 0x0F) as usize], b'}']);
+          i += 3;
+          start = i;
+        } else {
+          i += 3;
+        }
+      }
+      _ => i += 1,
     }
   }
   if start < bytes.len() {
-    buf.extend_from_slice(&bytes[start..]);
+    out.extend_from_slice(&bytes[start..]);
   }
-  buf.push(b'"');
+  out.push(b'"');
 }
 
-fn write_val(buf: &mut Vec<u8>, v: &LogValue) {
+fn write_val_pretty(out: &mut Vec<u8>, v: &LogValue) {
   match v {
-    LogValue::String(s) => push_sanitized(buf, s),
-    LogValue::Int(n) => push_i64(buf, *n),
-    LogValue::Uint(n) => push_u64(buf, *n),
-    LogValue::Bool(true) => buf.extend_from_slice(b"true"),
-    LogValue::Bool(false) => buf.extend_from_slice(b"false"),
-    LogValue::Null => buf.extend_from_slice(b"null"),
+    LogValue::String(s) => push_sanitized(out, s),
+    LogValue::Int(n) => push_i64(out, *n),
+    LogValue::Uint(n) => push_u64(out, *n),
     LogValue::Float(f) => {
-      let _ = write!(Utf8Buf(buf), "{f}");
+      let _ = write!(Utf8Buf(out), "{f}");
+    }
+    LogValue::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+    LogValue::Null => out.extend_from_slice(b"null"),
+  }
+}
+
+fn write_pretty(out: &mut Vec<u8>, msg: &Message, timestamps: bool, ansi: bool) {
+  if timestamps {
+    let day_ms = (msg.ts % 86_400_000) as u32;
+    let (secs, ms) = (day_ms / 1_000, day_ms % 1_000);
+    let (h, m, s) = ((secs / 3_600) as usize, ((secs % 3_600) / 60) as usize, (secs % 60) as usize);
+    let ms_hi = (ms / 100) as u8;
+    let ms_lo = ((ms % 100) as usize) * 2;
+    let ts_bytes = [
+      DEC_DIGITS_LUT[h * 2],
+      DEC_DIGITS_LUT[h * 2 + 1],
+      b':',
+      DEC_DIGITS_LUT[m * 2],
+      DEC_DIGITS_LUT[m * 2 + 1],
+      b':',
+      DEC_DIGITS_LUT[s * 2],
+      DEC_DIGITS_LUT[s * 2 + 1],
+      b'.',
+      b'0' + ms_hi,
+      DEC_DIGITS_LUT[ms_lo],
+      DEC_DIGITS_LUT[ms_lo + 1],
+    ];
+    if ansi {
+      out.extend_from_slice(b"\x1b[2m");
+      out.extend_from_slice(&ts_bytes);
+      out.extend_from_slice(b"\x1b[0m ");
+    } else {
+      out.extend_from_slice(&ts_bytes);
+      out.push(b' ');
     }
   }
-}
-
-#[inline]
-fn write_pretty_timestamp(buf: &mut Vec<u8>, ts: u64, ansi: bool) {
-  let day_ms = (ts % 86_400_000) as u32;
-  let (secs, ms) = (day_ms / 1_000, day_ms % 1_000);
-  let (h, m, s) = ((secs / 3_600) as usize, ((secs % 3_600) / 60) as usize, (secs % 60) as usize);
-  let ms_hi = (ms / 100) as u8;
-  let ms_lo = ((ms % 100) as usize) * 2;
-  let ts_bytes =
-    [DEC_PAIRS[h * 2], DEC_PAIRS[h * 2 + 1], b':', DEC_PAIRS[m * 2], DEC_PAIRS[m * 2 + 1], b':', DEC_PAIRS[s * 2], DEC_PAIRS[s * 2 + 1], b'.', b'0' + ms_hi, DEC_PAIRS[ms_lo], DEC_PAIRS[ms_lo + 1]];
-  if ansi {
-    buf.extend_from_slice(b"\x1b[2m");
-    buf.extend_from_slice(&ts_bytes);
-    buf.extend_from_slice(b"\x1b[0m ");
-  } else {
-    buf.extend_from_slice(&ts_bytes);
-    buf.push(b' ');
-  }
-}
-
-fn write_pretty(buf: &mut Vec<u8>, msg: &Message, timestamps: bool, ansi: bool) {
-  if timestamps {
-    write_pretty_timestamp(buf, msg.ts, ansi);
-  }
-  buf.extend_from_slice(msg.kind.pretty_badge(ansi).as_bytes());
-  push_sanitized(buf, &msg.name);
-  buf.push(b' ');
+  out.extend_from_slice(msg.kind.pretty_badge(ansi).as_bytes());
+  push_sanitized(out, &msg.name);
+  out.push(b' ');
   for (i, arg) in msg.args.iter().enumerate() {
     if i > 0 {
-      buf.push(b' ');
+      out.push(b' ');
     }
-    write_val(buf, arg);
+    write_val_pretty(out, arg);
   }
-  msg.bindings.for_each(|k, v| {
-    buf.push(b' ');
-    push_sanitized(buf, k);
-    buf.push(b'=');
-    write_val(buf, v);
+  msg.bindings.for_each_entry(|k, v| {
+    out.push(b' ');
+    push_sanitized(out, k);
+    out.push(b'=');
+    write_val_pretty(out, v);
   });
 }
 
 #[cfg(feature = "json")]
-const JSON_STR_LUT: [u8; 256] = {
+const JSON_SCAN: [u8; 256] = {
   let mut t = [0u8; 256];
   let mut i = 0usize;
   while i < 0x20 {
@@ -243,159 +292,145 @@ const JSON_STR_LUT: [u8; 256] = {
   }
   t[b'"' as usize] = 1;
   t[b'\\' as usize] = 1;
-  t[0xC2] = 2; // U+0080..=U+009F (C1 controls)
-  t[0xD8] = 2; // U+061C (Arabic Letter Mark)
-  t[0xE2] = 2; // U+200E..=U+200F, U+202A..=U+202E, U+2066..=U+2069 (bidi)
+  // UTF-8 lead bytes that can begin C1 (U+0080..=U+009F) or bidi (U+061C, U+200E..=200F, U+202A..=202E, U+2066..=2069).
+  // These bytes never appear as UTF-8 continuation bytes (0x80..=0xBF).
+  t[0xC2] = 2;
+  t[0xD8] = 2;
+  t[0xE2] = 2;
   t
 };
 
 #[cfg(feature = "json")]
-fn push_json_str(buf: &mut Vec<u8>, s: &str) {
+#[inline]
+fn push_json_str(out: &mut Vec<u8>, s: &str) {
   let bytes = s.as_bytes();
-  buf.push(b'"');
+  out.reserve(bytes.len() + 2);
+  out.push(b'"');
   let mut start = 0usize;
   let mut i = 0usize;
   while i < bytes.len() {
     let b = bytes[i];
-    let cls = JSON_STR_LUT[b as usize];
+    let cls = JSON_SCAN[b as usize];
     if cls == 0 {
       i += 1;
       continue;
     }
     if cls == 1 {
       if start < i {
-        buf.extend_from_slice(&bytes[start..i]);
+        out.extend_from_slice(&bytes[start..i]);
       }
       match b {
-        b'"' => buf.extend_from_slice(b"\\\""),
-        b'\\' => buf.extend_from_slice(b"\\\\"),
-        0x08 => buf.extend_from_slice(b"\\b"),
-        0x0C => buf.extend_from_slice(b"\\f"),
-        b'\n' => buf.extend_from_slice(b"\\n"),
-        b'\r' => buf.extend_from_slice(b"\\r"),
-        b'\t' => buf.extend_from_slice(b"\\t"),
-        c => buf.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX_LOWER[(c >> 4) as usize], HEX_LOWER[(c & 0xf) as usize]]),
+        b'"' => out.extend_from_slice(b"\\\""),
+        b'\\' => out.extend_from_slice(b"\\\\"),
+        0x08 => out.extend_from_slice(b"\\b"),
+        0x09 => out.extend_from_slice(b"\\t"),
+        0x0A => out.extend_from_slice(b"\\n"),
+        0x0C => out.extend_from_slice(b"\\f"),
+        0x0D => out.extend_from_slice(b"\\r"),
+        c => out.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX_LOWER[(c >> 4) as usize], HEX_LOWER[(c & 0x0F) as usize]]),
       }
       i += 1;
       start = i;
       continue;
     }
-    // cls == 2: check exact UTF-8 sequences for C1 controls and bidi chars.
-    if b == 0xC2 && i + 1 < bytes.len() && (0x80..=0x9F).contains(&bytes[i + 1]) {
-      let c = bytes[i + 1];
-      if start < i {
-        buf.extend_from_slice(&bytes[start..i]);
-      }
-      buf.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX_LOWER[(c >> 4) as usize], HEX_LOWER[(c & 0xf) as usize]]);
-      i += 2;
-      start = i;
-      continue;
-    }
-    if b == 0xD8 && i + 1 < bytes.len() && bytes[i + 1] == 0x9C {
-      if start < i {
-        buf.extend_from_slice(&bytes[start..i]);
-      }
-      buf.extend_from_slice(b"\\\\u{061c}");
-      i += 2;
-      start = i;
-      continue;
-    }
-    if b == 0xE2 && i + 2 < bytes.len() {
-      let (b1, b2) = (bytes[i + 1], bytes[i + 2]);
-      let cp: Option<u32> = if b1 == 0x80 && (matches!(b2, 0x8E..=0x8F) || matches!(b2, 0xAA..=0xAE)) {
-        Some(0x2000 | (u32::from(b2) & 0x3F))
-      } else if b1 == 0x81 && matches!(b2, 0xA6..=0xA9) {
-        Some(0x2040 | (u32::from(b2) & 0x3F))
-      } else {
-        None
-      };
-      if let Some(cp) = cp {
+    // cls == 2: lead byte 0xC2, 0xD8, or 0xE2.
+    match b {
+      0xC2 if i + 1 < bytes.len() && bytes[i + 1] <= 0x9F => {
         if start < i {
-          buf.extend_from_slice(&bytes[start..i]);
+          out.extend_from_slice(&bytes[start..i]);
         }
-        buf.extend_from_slice(&[
-          b'\\',
-          b'\\',
-          b'u',
-          b'{',
-          HEX_LOWER[((cp >> 12) & 0xf) as usize],
-          HEX_LOWER[((cp >> 8) & 0xf) as usize],
-          HEX_LOWER[((cp >> 4) & 0xf) as usize],
-          HEX_LOWER[(cp & 0xf) as usize],
-          b'}',
-        ]);
-        i += 3;
+        let lo = bytes[i + 1];
+        out.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX_LOWER[(lo >> 4) as usize], HEX_LOWER[(lo & 0x0F) as usize]]);
+        i += 2;
         start = i;
-        continue;
       }
+      0xD8 if i + 1 < bytes.len() && bytes[i + 1] == 0x9C => {
+        if start < i {
+          out.extend_from_slice(&bytes[start..i]);
+        }
+        out.extend_from_slice(b"\\\\u{061c}");
+        i += 2;
+        start = i;
+      }
+      0xE2 if i + 2 < bytes.len() => {
+        let b1 = bytes[i + 1];
+        let b2 = bytes[i + 2];
+        if (b1 == 0x80 && matches!(b2, 0x8E..=0x8F | 0xAA..=0xAE)) || (b1 == 0x81 && matches!(b2, 0xA6..=0xA9)) {
+          if start < i {
+            out.extend_from_slice(&bytes[start..i]);
+          }
+          let lo = if b1 == 0x80 { b2 & 0x3F } else { 0x40 | (b2 & 0x3F) };
+          out.extend_from_slice(&[b'\\', b'\\', b'u', b'{', b'2', b'0', HEX_LOWER[(lo >> 4) as usize], HEX_LOWER[(lo & 0x0F) as usize], b'}']);
+          i += 3;
+          start = i;
+        } else {
+          i += 3;
+        }
+      }
+      _ => i += 1,
     }
-    i += 1;
   }
   if start < bytes.len() {
-    buf.extend_from_slice(&bytes[start..]);
+    out.extend_from_slice(&bytes[start..]);
   }
-  buf.push(b'"');
+  out.push(b'"');
 }
 
 #[cfg(feature = "json")]
-fn push_json_val(buf: &mut Vec<u8>, v: &LogValue) -> Result<(), String> {
+#[inline]
+fn push_json_val(out: &mut Vec<u8>, v: &LogValue) -> Result<(), String> {
   match v {
-    LogValue::String(s) => push_json_str(buf, s),
-    LogValue::Int(n) => push_i64(buf, *n),
-    LogValue::Uint(n) => push_u64(buf, *n),
-    LogValue::Float(f) => {
-      if !f.is_finite() {
-        return Err("cannot serialize non-finite float to JSON".into());
-      }
-      serde_json::to_writer(&mut *buf, f).map_err(|e| e.to_string())?;
-    }
-    LogValue::Bool(true) => buf.extend_from_slice(b"true"),
-    LogValue::Bool(false) => buf.extend_from_slice(b"false"),
-    LogValue::Null => buf.extend_from_slice(b"null"),
+    LogValue::String(s) => push_json_str(out, s),
+    LogValue::Int(n) => push_i64(out, *n),
+    LogValue::Uint(n) => push_u64(out, *n),
+    LogValue::Float(f) => serde_json::to_writer(&mut *out, f).map_err(|e| e.to_string())?,
+    LogValue::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+    LogValue::Null => out.extend_from_slice(b"null"),
   }
   Ok(())
 }
 
 #[cfg(feature = "json")]
-fn write_json(buf: &mut Vec<u8>, msg: &Message) -> Result<(), String> {
-  buf.extend_from_slice(b"{\"sn\":");
-  push_u64(buf, msg.sn);
-  buf.extend_from_slice(b",\"ts\":");
-  push_u64(buf, msg.ts);
-  buf.extend_from_slice(b",\"name\":");
-  push_json_str(buf, &msg.name);
-  buf.extend_from_slice(b",\"type\":\"");
-  buf.extend_from_slice(msg.kind.as_json_str().as_bytes());
-  buf.extend_from_slice(b"\",\"level\":");
-  push_u64(buf, u64::from(msg.level));
-  buf.extend_from_slice(b",\"args\":[");
+fn write_json_record(out: &mut Vec<u8>, msg: &Message) -> Result<(), String> {
+  out.extend_from_slice(b"{\"sn\":");
+  push_u64(out, msg.sn);
+  out.extend_from_slice(b",\"ts\":");
+  push_u64(out, msg.ts);
+  out.extend_from_slice(b",\"name\":");
+  push_json_str(out, &msg.name);
+  out.extend_from_slice(b",\"type\":\"");
+  out.extend_from_slice(msg.kind.as_str().as_bytes());
+  out.extend_from_slice(b"\",\"level\":");
+  push_u8(out, msg.level);
+  out.extend_from_slice(b",\"args\":[");
   for (i, arg) in msg.args.iter().enumerate() {
     if i > 0 {
-      buf.push(b',');
+      out.push(b',');
     }
-    push_json_val(buf, arg)?;
+    push_json_val(out, arg)?;
   }
-  buf.extend_from_slice(b"],\"bindings\":{");
+  out.extend_from_slice(b"],\"bindings\":{");
   let mut first = true;
   let mut err: Option<String> = None;
-  msg.bindings.for_each(|k, v| {
+  msg.bindings.for_each_entry(|k, v| {
     if err.is_some() {
       return;
     }
     if !first {
-      buf.push(b',');
+      out.push(b',');
     }
     first = false;
-    push_json_str(buf, k);
-    buf.push(b':');
-    if let Err(e) = push_json_val(buf, v) {
+    push_json_str(out, k);
+    out.push(b':');
+    if let Err(e) = push_json_val(out, v) {
       err = Some(e);
     }
   });
   if let Some(e) = err {
+    out.clear();
     return Err(e);
   }
-  buf.extend_from_slice(b"}}\n");
+  out.extend_from_slice(b"}}\n");
   Ok(())
 }
 
@@ -462,10 +497,7 @@ pub(crate) fn encode_validated_record_into(opts: FormatOptions, msg: &Message, s
     }
     #[cfg(feature = "json")]
     OutputFormat::Json => {
-      if let Err(e) = write_json(&mut scratch.buf, msg) {
-        scratch.buf.clear();
-        return Err(e);
-      }
+      write_json_record(&mut scratch.buf, msg)?;
     }
     #[cfg(not(feature = "json"))]
     OutputFormat::Json => return Err("json output format requires the `json` feature".into()),

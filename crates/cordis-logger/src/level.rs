@@ -13,16 +13,16 @@ pub enum LoggerType {
   Trace,
 }
 impl LoggerType {
+  #[cfg(feature = "json")]
+  pub(crate) const fn as_str(self) -> &'static str {
+    ["error", "warn", "info", "debug", "trace"][self as usize]
+  }
   pub(crate) const fn pretty_badge(self, ansi: bool) -> &'static str {
     if ansi {
       ["\x1b[1;31m[E]\x1b[0m ", "\x1b[33m[W]\x1b[0m ", "\x1b[32m[I]\x1b[0m ", "\x1b[36m[D]\x1b[0m ", "\x1b[90m[T]\x1b[0m "][self as usize]
     } else {
       ["[E] ", "[W] ", "[I] ", "[D] ", "[T] "][self as usize]
     }
-  }
-  #[cfg(feature = "json")]
-  pub(crate) const fn as_json_str(self) -> &'static str {
-    ["error", "warn", "info", "debug", "trace"][self as usize]
   }
 }
 

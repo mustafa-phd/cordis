@@ -29,6 +29,7 @@ macro_rules! impl_async_delegators {
 
 mod error;
 pub mod events;
+mod fxhash;
 pub mod http;
 pub mod middleware;
 pub mod protocol;

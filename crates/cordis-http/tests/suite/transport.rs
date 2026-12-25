@@ -3597,3 +3597,66 @@ http_test!(refreshed_hot_authority_at_cap_does_not_block_eviction_of_expired_ent
   ctx.fiber().dispose().await.unwrap();
   ctx_canary.fiber().dispose().await.unwrap();
 });
+
+#[test]
+fn connect_deadlines_insertion_cancellation_compaction_and_ordering() {
+  use cordis_http::ConnectDeadlines;
+  use std::cell::RefCell;
+  use std::net::SocketAddr;
+  use std::rc::Rc;
+  use std::time::Instant;
+
+  let deadlines = Rc::new(RefCell::new(ConnectDeadlines::default()));
+  let now = Instant::now();
+  let addr_a: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+  let addr_b: SocketAddr = "127.0.0.2:8080".parse().unwrap();
+  let uri = "http://example.test:8080/api";
+
+  // 1. FIFO insertion and pop ordering + isolation across URI and SocketAddr (zero-alloc &str pop).
+  let g1 = ConnectDeadlines::register(&deadlines, uri, Some(addr_a), (now + Duration::from_millis(100), 100));
+  let g2 = ConnectDeadlines::register(&deadlines, uri, Some(addr_a), (now + Duration::from_millis(200), 200));
+  let g3 = ConnectDeadlines::register(&deadlines, uri, Some(addr_b), (now + Duration::from_millis(300), 300));
+  let g4 = ConnectDeadlines::register(&deadlines, uri, None, (now + Duration::from_millis(400), 400));
+  assert_eq!((deadlines.borrow().live_len(), deadlines.borrow().queued_len()), (4, 4));
+  assert_eq!(deadlines.borrow_mut().pop(uri, Some(addr_a)), Some((now + Duration::from_millis(100), 100)));
+  assert_eq!(deadlines.borrow_mut().pop(uri, Some(addr_b)), Some((now + Duration::from_millis(300), 300)));
+  assert_eq!(deadlines.borrow_mut().pop(uri, None), Some((now + Duration::from_millis(400), 400)));
+  assert_eq!(deadlines.borrow_mut().pop(uri, Some(addr_a)), Some((now + Duration::from_millis(200), 200)));
+  assert_eq!(deadlines.borrow_mut().pop(uri, Some(addr_a)), None);
+  assert_eq!((deadlines.borrow().live_len(), deadlines.borrow().queued_len()), (0, 0));
+  drop((g1, g2, g3, g4));
+
+  // 2. Cancellation via guard drop skips tombstones while preserving expiration order of live entries.
+  let d_first = (now + Duration::from_millis(50), 50);
+  let d_mid = (now + Duration::from_millis(150), 150);
+  let d_last = (now + Duration::from_millis(250), 250);
+  let g_first = ConnectDeadlines::register(&deadlines, uri, Some(addr_a), d_first);
+  let g_mid = ConnectDeadlines::register(&deadlines, uri, Some(addr_a), d_mid);
+  let g_last = ConnectDeadlines::register(&deadlines, uri, Some(addr_a), d_last);
+  drop(g_mid);
+  assert_eq!(deadlines.borrow().live_len(), 2);
+  let p1 = deadlines.borrow_mut().pop(uri, Some(addr_a)).unwrap();
+  let p2 = deadlines.borrow_mut().pop(uri, Some(addr_a)).unwrap();
+  assert_eq!((p1, p2), (d_first, d_last));
+  assert!(p1.0 < p2.0, "live deadlines must pop in registration/expiration order");
+  assert_eq!(deadlines.borrow_mut().pop(uri, Some(addr_a)), None);
+  drop((g_first, g_last));
+
+  // 3. Amortized compaction prevents unbounded tombstone growth when many guards drop while one stays live.
+  let keeper = ConnectDeadlines::register(&deadlines, "http://keeper.test/live", Some(addr_a), (now + Duration::from_millis(900), 900));
+  for i in 0..200u64 {
+    let transient = ConnectDeadlines::register(&deadlines, "http://churn.test/req", Some(addr_b), (now + Duration::from_millis(i + 1), i + 1));
+    drop(transient);
+  }
+  assert_eq!(deadlines.borrow().live_len(), 1);
+  assert!(deadlines.borrow().queued_len() <= 64, "compaction must bound tombstone queue length, got {}", deadlines.borrow().queued_len());
+  assert_eq!(deadlines.borrow_mut().pop("http://churn.test/req", Some(addr_b)), None);
+  assert_eq!(deadlines.borrow_mut().pop("http://keeper.test/live", Some(addr_a)), Some((now + Duration::from_millis(900), 900)));
+  drop(keeper);
+
+  // 4. Dropping the final live guard immediately clears all remaining tombstones.
+  let g_only = ConnectDeadlines::register(&deadlines, uri, None, (now + Duration::from_millis(10), 10));
+  assert_eq!((deadlines.borrow().live_len(), deadlines.borrow().queued_len()), (1, 1));
+  drop(g_only);
+  assert_eq!((deadlines.borrow().live_len(), deadlines.borrow().queued_len()), (0, 0));
+}

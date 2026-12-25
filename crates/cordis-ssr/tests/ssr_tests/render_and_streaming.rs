@@ -3120,3 +3120,66 @@ async fn frontier_blocking_resolution_deep_nesting_order_and_ooo_raw_fast_path()
   let mut raw_over = render_stream_with_options(raw("0123456789"), no_nonce_opts().with_max_output_bytes(Some(5)));
   assert!(matches!(raw_over.next().await, Some(Err(SsrError::Limit(_)))));
 }
+
+#[test]
+fn head_hoisting_skips_scripts_comments_rawtext_and_quoted_attrs_to_prevent_csp_injection() {
+  let hoisted = || Html::Head(vec![meta("description", "hoisted-ok")]);
+  let tag = "<meta name=\"description\" content=\"hoisted-ok\">";
+
+  for (label, shell_prefix, real_close_suffix) in [
+    ("inline script", "<!doctype html><html><head><script>const x = \"</head>\";</script>", "</head><body>ok</body></html>"),
+    ("nonce-authorized script", "<!doctype html><html><head><script nonce=\"csp-secret\">var s = \"</head>\";</script>", "</head><body>ok</body></html>"),
+    ("double-escaped script comment", "<!doctype html><html><head><script nonce=\"n1\"><!-- <script></script> </head> // --></script>", "</head><body>ok</body></html>"),
+    ("script attr containing gt", "<!doctype html><html><head><script nonce=\"n1\" data-x=\">\">var s = \"</head>\";</script>", "</head><body>ok</body></html>"),
+    ("html comment", "<!doctype html><html><head><!-- </head> -->", "</head><body>ok</body></html>"),
+    ("html comment bang close", "<!doctype html><html><head><!-- </head> --!>", "</head><body>ok</body></html>"),
+    ("style rawtext", "<!doctype html><html><head><style>/* </head> */ body{color:red}</style>", "</head><body>ok</body></html>"),
+    ("textarea rcdata", "<!doctype html><html><head><textarea></head></textarea>", "</head><body>ok</body></html>"),
+    ("title rcdata", "<!doctype html><html><head><title>A </head> B</title>", "</head><body>ok</body></html>"),
+    ("xmp rawtext", "<!doctype html><html><head><xmp></head></xmp>", "</head><body>ok</body></html>"),
+    ("iframe rawtext", "<!doctype html><html><head><iframe></head></iframe>", "</head><body>ok</body></html>"),
+    ("noembed rawtext", "<!doctype html><html><head><noembed></head></noembed>", "</head><body>ok</body></html>"),
+    ("noframes rawtext", "<!doctype html><html><head><noframes></head></noframes>", "</head><body>ok</body></html>"),
+    ("noscript rawtext", "<!doctype html><html><head><noscript></head></noscript>", "</head><body>ok</body></html>"),
+    ("double-quoted attr", "<!doctype html><html><head><meta name=\"x\" content=\"</head>\">", "</head><body>ok</body></html>"),
+    ("single-quoted attr", "<!doctype html><html><head><meta name=\"x\" content='</head>'>", "</head><body>ok</body></html>"),
+    ("end tag with quoted attr", "<!doctype html><html><head></div data-x=\"</head>\">", "</head><body>ok</body></html>"),
+    (
+      "combined decoys before real close", "<!doctype html><html><head><!-- </head> --><title></head></title><meta content=\"</head>\"><script nonce=\"sec\">\"</head>\"</script>",
+      "</HeAd ><body>ok</body></html>",
+    ),
+  ] {
+    let shell = format!("{shell_prefix}{real_close_suffix}");
+    let expected = format!("{shell_prefix}{tag}{real_close_suffix}");
+    let out = render_sync(fragment([raw(shell), hoisted()]));
+    assert_eq!(out, expected, "head hoisted into wrong HTML context for case: {label}");
+  }
+
+  // Unclosed script / comment / quoted attr / plaintext must never be spliced into (fail closed by prepending before post)
+  for (label, unclosed_shell) in [
+    ("unclosed script", "<html><head><script nonce=\"sec\">var x = \"</head>\";"),
+    ("unclosed comment", "<html><head><!-- </head>"),
+    ("unclosed double quote", "<html><head><meta content=\"</head>"),
+    ("unclosed single quote", "<html><head><meta content='</head>"),
+    ("plaintext", "<html><head><plaintext></head>"),
+  ] {
+    let out = render_sync(fragment([raw(unclosed_shell), hoisted()]));
+    assert_eq!(out, format!("{tag}{unclosed_shell}"), "must not splice into {label}");
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn head_hoisting_csp_script_protection_holds_across_streaming_modes() {
+  let shell = "<!doctype html><html><head><script nonce=\"sec-123\">const x = \"</head>\";</script></head><body>";
+  let make_page = || fragment([raw(shell), Html::Head(vec![meta("description", "safe-hoist")]), suspense("loading", async { h("p").text("done") }), raw("</body></html>")]);
+  let want_head = "<script nonce=\"sec-123\">const x = \"</head>\";</script><meta name=\"description\" content=\"safe-hoist\"></head>";
+
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let o = RenderOptions::new().with_nonce("sec-123").with_streaming_mode(mode);
+    let streamed = collect_stream_str(make_page(), Some(o.clone())).await;
+    assert!(streamed.contains(want_head), "streaming mode {mode:?} spliced into script: {streamed}");
+  }
+  let buffered = render_to_string_with_options(make_page(), &RenderOptions::new().with_nonce("sec-123")).await.expect("buffered ok");
+  assert!(buffered.contains(want_head), "buffered render spliced into script: {buffered}");
+}

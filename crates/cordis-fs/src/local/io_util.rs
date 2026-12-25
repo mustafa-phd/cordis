@@ -149,12 +149,35 @@ pub(super) fn entry_type_of(f: bool, d: bool, s: bool) -> EntryType {
     _ => EntryType::Other,
   }
 }
+fn push_hex_u128(buf: &mut Vec<u8>, mut val: u128) {
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  if val == 0 {
+    buf.push(b'0');
+    return;
+  }
+  let mut tmp = [0u8; 32];
+  let mut i = tmp.len();
+  while val > 0 {
+    i -= 1;
+    tmp[i] = HEX[(val & 0xf) as usize];
+    val >>= 4;
+  }
+  buf.extend_from_slice(&tmp[i..]);
+}
+
 pub(super) fn version_str(len: u64, modified: Option<SystemTime>, di: Option<(u64, u64)>) -> String {
   let mt = modified.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
-  match di {
-    Some((d, i)) => format!("{d:x}:{i:x}:{len:x}:{mt:x}"),
-    None => format!("{len:x}:{mt:x}"),
+  let mut out = Vec::with_capacity(64);
+  if let Some((d, i)) = di {
+    push_hex_u128(&mut out, u128::from(d));
+    out.push(b':');
+    push_hex_u128(&mut out, u128::from(i));
+    out.push(b':');
   }
+  push_hex_u128(&mut out, u128::from(len));
+  out.push(b':');
+  push_hex_u128(&mut out, mt);
+  String::from_utf8(out).unwrap_or_default()
 }
 pub(super) fn to_version(m: &Metadata) -> String {
   #[cfg(unix)]

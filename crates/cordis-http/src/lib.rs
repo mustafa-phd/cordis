@@ -14,6 +14,7 @@ mod client;
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 pub mod codec;
 mod error;
+mod fxhash;
 mod headers;
 mod proxy;
 mod retry;
@@ -37,6 +38,9 @@ pub use headers::{HeaderPatch, HeaderPatchOp, HttpHeaders, is_valid_http_field_v
 pub use proxy::{HostPatternSet, IpRange, ProxyConfig, ResolvedProxy, parse_bracketed_ipv6, split_host_port};
 pub use retry::{ResolvedRetryPolicy, RetryConfig, compute_backoff_delay, compute_backoff_delay_with_random, parse_retry_after, resolve_retry_policy};
 pub use settings::{DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_DECOMPRESSION_RATIO, HttpConfig, RedirectAction, RedirectHook, RedirectHop, RedirectMode, RequestConfig, validate_http_config};
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub use transport::{ConnectDeadlineGuard, ConnectDeadlines};
 pub use transport::{FetchFuture, FetchInit, HttpTransport, WasmStubTransport, default_transport};
 #[cfg(not(target_arch = "wasm32"))]
 pub use transport::{NtexHttpTransport, NtexTransportConfig};

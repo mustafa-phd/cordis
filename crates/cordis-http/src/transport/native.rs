@@ -1,6 +1,5 @@
 use std::cell::RefCell;
-use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::io;
@@ -35,6 +34,7 @@ use super::proxy_wire::{HttpProxyConnector, ProxyBase, ProxyConnectConnector, Tl
 use super::{FetchFuture, FetchInit, HttpTransport};
 use crate::body::{HttpResponse, RequestBody, bytes_to_native, native_to_bytes};
 use crate::error::HttpError;
+use crate::fxhash::{FxHashMap, FxHashSet, FxHasher};
 use crate::headers::HttpHeaders;
 use crate::security::{DEFAULT_DNS_CACHE_TTL_MS, DnsCacheConfig, HttpTlsConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_blocked_ip};
 #[cfg(feature = "tls")]
@@ -54,53 +54,92 @@ crate::fwd_methods! {
   fn is_stale_disconnect(e: &ClientError) -> bool { match e { ClientError::Connect(ntex::client::error::ConnectError::Disconnected(None)) => true, ClientError::Connect(ntex::client::error::ConnectError::Disconnected(Some(io_e))) | ClientError::Send(io_e) => matches!(io_e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionAborted), _ => false } }
 }
 
-type ConnectDeadlineKey = (String, Option<SocketAddr>);
 type ConnectDeadline = (Instant, u64);
-type ConnectDeadlineQueue = VecDeque<(u64, Option<ConnectDeadline>)>;
+type ConnectDeadlineQueue = VecDeque<(u64, ConnectDeadline)>;
+const CONNECT_DEADLINE_COMPACT_MIN: usize = 64;
 
+#[doc(hidden)]
 #[derive(Default)]
-struct ConnectDeadlines {
+pub struct ConnectDeadlines {
   next_id: u64,
-  entries: HashMap<ConnectDeadlineKey, ConnectDeadlineQueue>,
+  entries: FxHashMap<String, Vec<(Option<SocketAddr>, ConnectDeadlineQueue)>>,
+  live: FxHashSet<u64>,
+  queued: usize,
 }
 impl ConnectDeadlines {
-  fn register(deadlines: &Rc<RefCell<Self>>, key: ConnectDeadlineKey, deadline: Option<ConnectDeadline>) -> ConnectDeadlineGuard {
+  pub fn register(deadlines: &Rc<RefCell<Self>>, uri: &str, addr: Option<SocketAddr>, deadline: ConnectDeadline) -> ConnectDeadlineGuard {
     let mut table = deadlines.borrow_mut();
     let id = table.next_id;
     table.next_id = id.wrapping_add(1);
-    if let Some(q) = table.entries.get_mut(&key) {
-      q.push_back((id, deadline));
+    if let Some(buckets) = table.entries.get_mut(uri) {
+      if let Some((_, q)) = buckets.iter_mut().find(|(a, _)| *a == addr) {
+        q.push_back((id, deadline));
+      } else {
+        buckets.push((addr, VecDeque::from([(id, deadline)])));
+      }
     } else {
-      table.entries.insert(key.clone(), VecDeque::from([(id, deadline)]));
+      table.entries.insert(uri.to_owned(), vec![(addr, VecDeque::from([(id, deadline)]))]);
     }
-    ConnectDeadlineGuard { deadlines: Rc::clone(deadlines), key, id }
+    table.live.insert(id);
+    table.queued += 1;
+    ConnectDeadlineGuard { deadlines: Rc::clone(deadlines), id }
   }
-  fn pop(&mut self, uri: &str, addr: Option<SocketAddr>) -> Option<ConnectDeadline> {
-    let key = (uri.to_owned(), addr);
-    let q = self.entries.get_mut(&key)?;
-    let (_, deadline) = q.pop_front()?;
-    if q.is_empty() {
-      self.entries.remove(&key);
+  pub fn pop(&mut self, uri: &str, addr: Option<SocketAddr>) -> Option<ConnectDeadline> {
+    if self.live.is_empty() {
+      return None;
     }
-    deadline
+    let buckets = self.entries.get_mut(uri)?;
+    let pos = buckets.iter().position(|(a, _)| *a == addr)?;
+    let mut found = None;
+    while let Some((id, deadline)) = buckets[pos].1.pop_front() {
+      self.queued -= 1;
+      if self.live.remove(&id) {
+        found = Some(deadline);
+        break;
+      }
+    }
+    if buckets[pos].1.is_empty() {
+      buckets.swap_remove(pos);
+    }
+    if buckets.is_empty() {
+      self.entries.remove(uri);
+    }
+    found
+  }
+  pub fn live_len(&self) -> usize {
+    self.live.len()
+  }
+  pub fn queued_len(&self) -> usize {
+    self.queued
+  }
+  fn compact(&mut self) {
+    self.entries.retain(|_, buckets| {
+      buckets.retain_mut(|(_, q)| {
+        q.retain(|(id, _)| self.live.contains(id));
+        !q.is_empty()
+      });
+      !buckets.is_empty()
+    });
+    self.queued = self.live.len();
   }
 }
 
-struct ConnectDeadlineGuard {
+#[doc(hidden)]
+pub struct ConnectDeadlineGuard {
   deadlines: Rc<RefCell<ConnectDeadlines>>,
-  key: ConnectDeadlineKey,
   id: u64,
 }
 impl Drop for ConnectDeadlineGuard {
   fn drop(&mut self) {
     let mut table = self.deadlines.borrow_mut();
-    if let Some(q) = table.entries.get_mut(&self.key) {
-      if let Some(pos) = q.iter().position(|(id, _)| *id == self.id) {
-        q.remove(pos);
-      }
-      if q.is_empty() {
-        table.entries.remove(&self.key);
-      }
+    if !table.live.remove(&self.id) {
+      return;
+    }
+    if table.live.is_empty() {
+      table.entries.clear();
+      table.queued = 0;
+    } else if table.queued.saturating_sub(table.live.len()) >= CONNECT_DEADLINE_COMPACT_MIN.max(table.live.len()) {
+      table.compact();
     }
   }
 }
@@ -322,7 +361,7 @@ impl NtexHttpTransport {
     if init.proxy.is_none() && url.host_str().is_none() {
       return self.next_worker.fetch_add(1, Ordering::Relaxed) % n;
     }
-    let mut h = DefaultHasher::new();
+    let mut h = FxHasher::default();
     if let Some(p) = &init.proxy {
       p.is_https.hash(&mut h);
       hash_ascii_lower(&p.host, &mut h);
@@ -458,13 +497,13 @@ struct AuthorityEntry {
 }
 
 struct AuthorityTargets {
-  entries: HashMap<AuthorityKey, AuthorityEntry>,
+  entries: FxHashMap<AuthorityKey, AuthorityEntry>,
   chains: [Chain<AuthorityKey>; 2],
   cap: usize,
 }
 impl AuthorityTargets {
   fn with_capacity(cap: usize) -> Self {
-    Self { entries: HashMap::new(), chains: [Chain::new(), Chain::new()], cap }
+    Self { entries: FxHashMap::default(), chains: [Chain::new(), Chain::new()], cap }
   }
   fn clear(&mut self) {
     self.entries.clear();
@@ -745,7 +784,7 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
         req.headers_mut().append(CONNECTION, HeaderValue::from_static("close"));
       }
       let attempt_deadline = connect_timeout.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)).map(|dl| (dl, ms)));
-      let deadline_guard = ConnectDeadlines::register(&pooled.deadlines, (req.get_uri().as_str().to_owned(), addr), attempt_deadline);
+      let deadline_guard = attempt_deadline.map(|dl| ConnectDeadlines::register(&pooled.deadlines, req.get_uri().as_str(), addr, dl));
       async move {
         let _deadline_guard = deadline_guard;
         match body {

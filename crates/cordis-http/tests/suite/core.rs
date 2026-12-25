@@ -425,6 +425,126 @@ fn is_loopback_and_is_blocked_ip_cover_native_and_ipv4_mapped_loopback() {
   }
 }
 
+#[test]
+fn policy_aware_ssrf_ip_blocking_matrix_covers_all_v4_and_v6_special_ranges() {
+  use cordis_http::{is_blocked_hostname_for_policy, is_blocked_ip_for_policy};
+
+  // Unspecified is always blocked regardless of (allow_loopback, block_private_ips).
+  for raw in ["0.0.0.0", "0.1.2.3", "::", "::ffff:0.0.0.0", "::0.0.0.0", "64:ff9b::0.0.0.0", "2002:0000:0000::1"] {
+    let ip: IpAddr = raw.parse().unwrap();
+    for allow_lb in [false, true] {
+      for block_priv in [false, true] {
+        assert!(is_blocked_ip_for_policy(ip, allow_lb, block_priv), "unspecified must always be blocked: ip={ip} allow_lb={allow_lb} block_priv={block_priv}");
+      }
+    }
+  }
+
+  // Native & IPv4-mapped loopback: blocked iff !allow_loopback (independent of block_private_ips).
+  for raw in ["127.0.0.1", "127.0.1.1", "127.255.255.254", "::1", "::ffff:127.0.0.1", "::ffff:127.255.255.254"] {
+    let ip: IpAddr = raw.parse().unwrap();
+    for block_priv in [false, true] {
+      assert!(is_blocked_ip_for_policy(ip, false, block_priv), "loopback must be blocked when allow_lb=false: ip={ip} block_priv={block_priv}");
+      assert!(!is_blocked_ip_for_policy(ip, true, block_priv), "loopback must be allowed when allow_lb=true: ip={ip} block_priv={block_priv}");
+    }
+  }
+
+  // Embedded/transition loopback (IPv4-compatible, NAT64, 6to4, Teredo): blocked when !allow_loopback || block_private_ips.
+  for raw in ["::127.0.0.1", "64:ff9b::127.0.0.1", "2002:7f00:0001::1", "2001:0:4136:e378:8000:63bf:80ff:fffe"] {
+    let ip: IpAddr = raw.parse().unwrap();
+    assert!(is_blocked_ip_for_policy(ip, false, false), "embedded loopback blocked when allow_lb=false: {ip}");
+    assert!(is_blocked_ip_for_policy(ip, false, true), "embedded loopback blocked when strict: {ip}");
+    assert!(is_blocked_ip_for_policy(ip, true, true), "embedded loopback blocked when block_priv=true: {ip}");
+    assert!(!is_blocked_ip_for_policy(ip, true, false), "embedded loopback allowed when allow_lb=true & block_priv=false: {ip}");
+  }
+
+  // Non-public IPv4 & IPv6 special ranges: blocked iff block_private_ips is true.
+  let non_public = [
+    // IPv4 private, CGNAT, link-local, documentation, benchmarking, multicast, broadcast, reserved
+    "10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.1.1", "100.64.0.1", "100.127.255.254", "169.254.169.254", "192.0.2.1", "198.51.100.1", "203.0.113.1", "198.18.0.1", "198.19.255.254",
+    "224.0.0.1", "239.255.255.250", "255.255.255.255", "192.0.0.1", "240.0.0.1", // IPv4-mapped IPv6
+    "::ffff:10.0.0.1", "::ffff:169.254.169.254", "::ffff:192.168.1.1", "::ffff:100.64.0.1", // IPv4-compatible IPv6 (non-public)
+    "::10.0.0.1", "::169.254.169.254", // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+    "64:ff9b::10.0.0.1", "64:ff9b::8.8.8.8", "64:ff9b:1::1", // 6to4 (2002::/16)
+    "2002:0a00:0001::1", "2002:0808:0808::1", // Teredo (2001:0000::/32)
+    "2001::1", "2001:0:4136:e378:8000:63bf:3fff:fdd2", // IPv4-translated (::ffff:0:0:0/96)
+    "::ffff:0:10.0.0.1", "::ffff:0:8.8.8.8", // ULA (fc00::/7), site-local (fec0::/10), link-local (fe80::/10), multicast (ff00::/8)
+    "fc00::1", "fd12:3456::1", "fec0::1", "fe80::1", "ff02::1", // Discard (100::/64) and documentation (2001:db8::/32)
+    "100::1", "2001:db8::1",
+  ];
+  for raw in non_public {
+    let ip: IpAddr = raw.parse().unwrap();
+    for allow_lb in [false, true] {
+      assert!(is_blocked_ip_for_policy(ip, allow_lb, true), "non-public must be blocked when block_priv=true: ip={ip} allow_lb={allow_lb}");
+      assert!(!is_blocked_ip_for_policy(ip, allow_lb, false), "non-public must be allowed when block_priv=false: ip={ip} allow_lb={allow_lb}");
+    }
+    assert_eq!(is_blocked_ip(ip, false), is_blocked_ip_for_policy(ip, false, true));
+    assert_eq!(is_blocked_ip(ip, true), is_blocked_ip_for_policy(ip, true, true));
+  }
+
+  // Public IPv4 & IPv6 are never blocked under any policy combination.
+  for raw in ["1.1.1.1", "8.8.8.8", "93.184.216.34", "2001:4860:4860::8888", "2606:2800:220:1:248:1893:25c8:1946", "::ffff:93.184.216.34", "::93.184.216.34"] {
+    let ip: IpAddr = raw.parse().unwrap();
+    for allow_lb in [false, true] {
+      for block_priv in [false, true] {
+        assert!(!is_blocked_ip_for_policy(ip, allow_lb, block_priv), "public must never be blocked: ip={ip} allow_lb={allow_lb} block_priv={block_priv}");
+      }
+    }
+  }
+
+  // Hostname policy matrix: empty / dot-only always blocked
+  for empty in ["", "   ", ".", "...", "[]", "[]."] {
+    for allow_lb in [false, true] {
+      for block_priv in [false, true] {
+        assert!(is_blocked_hostname_for_policy(empty, allow_lb, block_priv), "empty host must be blocked: {empty:?}");
+      }
+    }
+  }
+
+  // localhost / *.localhost: blocked iff !allow_loopback
+  for lb_host in ["localhost", "LOCALHOST", "LocalHost.", "localhost...", "api.localhost", "A.B.LOCALHOST."] {
+    for block_priv in [false, true] {
+      assert!(is_blocked_hostname_for_policy(lb_host, false, block_priv), "expected blocked when allow_lb=false: {lb_host}");
+      assert!(!is_blocked_hostname_for_policy(lb_host, true, block_priv), "expected allowed when allow_lb=true: {lb_host}");
+    }
+  }
+
+  // metadata.google.internal, *.internal, *.local: blocked iff block_private_ips
+  for priv_host in ["metadata.google.internal", "METADATA.GOOGLE.INTERNAL.", "svc.internal", "A.B.INTERNAL..", "printer.local", "MY-HOST.LOCAL."] {
+    for allow_lb in [false, true] {
+      assert!(is_blocked_hostname_for_policy(priv_host, allow_lb, true), "expected blocked when block_priv=true: {priv_host}");
+      assert!(!is_blocked_hostname_for_policy(priv_host, allow_lb, false), "expected allowed when block_priv=false: {priv_host}");
+    }
+  }
+
+  // IP literal hostnames (bracketed, trailing dots, mixed case, IPv4-mapped IPv6)
+  for (host, expected_ff, expected_ft, expected_tf, expected_tt) in [
+    ("0.0.0.0", true, true, true, true),
+    ("[::]", true, true, true, true),
+    ("[::].", true, true, true, true),
+    ("127.0.0.1", true, true, false, false),
+    ("[::1]", true, true, false, false),
+    ("[::1].", true, true, false, false),
+    ("[::FFFF:127.0.0.1]", true, true, false, false),
+    ("10.0.0.1", false, true, false, true),
+    ("[2001:DB8::1]", false, true, false, true),
+    ("[::FFFF:169.254.169.254]", false, true, false, true),
+    ("93.184.216.34", false, false, false, false),
+    ("[2001:4860:4860::8888]", false, false, false, false),
+    ("example.com.", false, false, false, false),
+    ("localhost.example.com", false, false, false, false),
+    ("internal.example.com", false, false, false, false),
+    (".localhost", false, false, false, false),
+    (".internal", false, false, false, false),
+    (".local", false, false, false, false),
+  ] {
+    assert_eq!(is_blocked_hostname_for_policy(host, false, false), expected_ff, "host={host} (false,false)");
+    assert_eq!(is_blocked_hostname_for_policy(host, false, true), expected_ft, "host={host} (false,true)");
+    assert_eq!(is_blocked_hostname_for_policy(host, true, false), expected_tf, "host={host} (true,false)");
+    assert_eq!(is_blocked_hostname_for_policy(host, true, true), expected_tt, "host={host} (true,true)");
+    assert_eq!(is_blocked_hostname(host), expected_ft, "legacy is_blocked_hostname mismatch for {host}");
+  }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn cache_blocks_private_ips_and_allows_loopback_when_configured() {

@@ -1180,3 +1180,225 @@ fn unused_dedicated_console_exporter_drops_without_spawning_worker() {
   let output = Command::new(exe).args(["--exact", "unused_dedicated_console_exporter_drops_without_spawning_worker", "--nocapture", "--test-threads=1"]).env(CHILD_ENV, "1").output().unwrap();
   assert!(output.status.success(), "subprocess failed: status={:?}, stderr={}", output.status, String::from_utf8_lossy(&output.stderr));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_exporter_drop_flushes_and_joins_worker() {
+  const CHILD_ENV: &str = "CORDIS_TEST_FILE_DROP_FLUSH_CHILD";
+  const COUNT: usize = 32;
+
+  if std::env::var_os(CHILD_ENV).is_some() {
+    #[cfg(target_os = "linux")]
+    let has_file_worker = || std::fs::read_dir("/proc/self/task").unwrap().flatten().filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok()).any(|name| name.trim() == "cordis-file");
+
+    let dir = TempDir::new("file-drop-flush");
+    let path = dir.path().join("drop.log");
+    {
+      let cfg = ExporterConfig::new().with_timestamps(false).with_queue_capacity(64).with_backpressure(BackpressureMode::Block);
+      let exp = FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(cfg)).unwrap();
+      for i in 0..COUNT {
+        exp.export(&make_msg((i + 1) as u64, 1_700_000_000_000 + i as u64, "drop", LoggerType::Info, &format!("drop-rec-{i:03}"))).unwrap();
+      }
+      // Drop without calling flush() or shutdown().
+    }
+
+    #[cfg(target_os = "linux")]
+    assert!(!has_file_worker(), "dropping FileExporter must join the cordis-file worker thread");
+
+    let content = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = content.lines().collect();
+    assert_eq!(lines.len(), COUNT, "all buffered records must be flushed on drop");
+    for (i, line) in lines.iter().enumerate() {
+      assert_eq!(*line, format!("[I] drop drop-rec-{i:03}"));
+    }
+    std::process::exit(0);
+  }
+
+  let exe = std::env::current_exe().unwrap();
+  let output = Command::new(exe).args(["--exact", "file_exporter_drop_flushes_and_joins_worker", "--nocapture", "--test-threads=1"]).env(CHILD_ENV, "1").output().unwrap();
+  assert!(output.status.success(), "subprocess failed: status={:?}, stderr={}", output.status, String::from_utf8_lossy(&output.stderr));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_exporter_pre_init_shutdown_prevents_writes_and_worker_spawn() {
+  const CHILD_ENV: &str = "CORDIS_TEST_FILE_PRE_INIT_SHUTDOWN_CHILD";
+
+  if std::env::var_os(CHILD_ENV).is_some() {
+    #[cfg(target_os = "linux")]
+    let has_file_worker = || std::fs::read_dir("/proc/self/task").unwrap().flatten().filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok()).any(|name| name.trim() == "cordis-file");
+
+    #[cfg(target_os = "linux")]
+    assert!(!has_file_worker(), "unexpected pre-existing cordis-file worker thread");
+
+    let dir = TempDir::new("file-pre-init");
+    let path = dir.path().join("closed.log");
+    let exp = FileExporter::new(FileExporterConfig::new(&path)).unwrap();
+
+    // Shutdown before first write must permanently close without spawning a worker.
+    exp.shutdown();
+    assert_eq!(exp.last_error(), None);
+    #[cfg(target_os = "linux")]
+    assert!(!has_file_worker(), "pre-init shutdown must not spawn cordis-file worker");
+
+    let err = exp.export(&make_msg(1, 1_700_000_000_001, "pre", LoggerType::Info, "after-shutdown")).unwrap_err();
+    assert!(err.contains("worker disconnected"), "unexpected error: {err}");
+    assert_eq!(exp.last_error().as_deref(), Some(err.as_str()));
+    #[cfg(target_os = "linux")]
+    assert!(!has_file_worker(), "write after pre-init shutdown must not spawn cordis-file worker");
+
+    // Repeated flush/shutdown must remain idempotent and deadlock-free.
+    exp.flush();
+    exp.shutdown();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+    drop(exp);
+
+    // Concurrent first-write vs pre-init shutdown race must never drop accepted records or leak a worker.
+    for round in 0..16usize {
+      let race_path = dir.path().join(format!("race-{round}.log"));
+      let cfg = ExporterConfig::new().with_timestamps(false).with_queue_capacity(32).with_backpressure(BackpressureMode::Block);
+      let race_exp = Arc::new(FileExporter::new(FileExporterConfig::new(&race_path).with_exporter_config(cfg)).unwrap());
+      let barrier = Arc::new(Barrier::new(5));
+      let accepted = Arc::new(Mutex::new(Vec::<String>::new()));
+
+      let mut handles = Vec::new();
+      for t in 0..4usize {
+        let (exp_t, b, acc) = (Arc::clone(&race_exp), Arc::clone(&barrier), Arc::clone(&accepted));
+        handles.push(std::thread::spawn(move || {
+          b.wait();
+          for i in 0..8usize {
+            let tag = format!("r{round}-t{t}-i{i}");
+            if exp_t.export(&make_msg((t * 8 + i + 1) as u64, 1_700_000_000_000 + i as u64, "race", LoggerType::Info, &tag)).is_ok() {
+              acc.lock().unwrap().push(tag);
+            }
+          }
+        }));
+      }
+      {
+        let (exp_s, b) = (Arc::clone(&race_exp), Arc::clone(&barrier));
+        handles.push(std::thread::spawn(move || {
+          b.wait();
+          exp_s.shutdown();
+        }));
+      }
+      for h in handles {
+        h.join().unwrap();
+      }
+      assert!(race_exp.export(&make_msg(999, 1_700_000_000_999, "race", LoggerType::Info, "post-shutdown")).is_err());
+      #[cfg(target_os = "linux")]
+      assert!(!has_file_worker(), "worker thread must have exited after shutdown in round {round}");
+
+      let mut expected = accepted.lock().unwrap().clone();
+      expected.sort();
+      let mut actual: Vec<String> = std::fs::read_to_string(&race_path).unwrap().lines().map(|l| l.strip_prefix("[I] race ").unwrap().to_owned()).collect();
+      actual.sort();
+      assert_eq!(actual, expected, "every accepted write in pre-init race round {round} must be persisted");
+    }
+
+    std::process::exit(0);
+  }
+
+  let exe = std::env::current_exe().unwrap();
+  let output = Command::new(exe).args(["--exact", "file_exporter_pre_init_shutdown_prevents_writes_and_worker_spawn", "--nocapture", "--test-threads=1"]).env(CHILD_ENV, "1").output().unwrap();
+  assert!(output.status.success(), "subprocess failed: status={:?}, stderr={}", output.status, String::from_utf8_lossy(&output.stderr));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_exporter_concurrent_shutdown_waits_for_flush_and_exit() {
+  let dir = TempDir::new("concurrent-shutdown");
+  const ROUNDS: usize = 16;
+  const RECORDS: usize = 256;
+  const CALLERS: usize = 6;
+
+  for round in 0..ROUNDS {
+    let path = dir.path().join(format!("shutdown-{round}.log"));
+    let cfg = ExporterConfig::new().with_timestamps(false).with_queue_capacity(RECORDS).with_backpressure(BackpressureMode::Block);
+    let exp = Arc::new(FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(cfg)).unwrap());
+
+    for i in 0..RECORDS {
+      exp.export(&make_msg((i + 1) as u64, 1_700_000_000_000 + i as u64, "sd", LoggerType::Info, &format!("payload-{round}-{i:03}-0123456789abcdef"))).unwrap();
+    }
+
+    let barrier = Arc::new(Barrier::new(CALLERS));
+    let handles: Vec<_> = (0..CALLERS)
+      .map(|caller| {
+        let (exp_c, b, p) = (Arc::clone(&exp), Arc::clone(&barrier), path.clone());
+        std::thread::spawn(move || {
+          b.wait();
+          exp_c.shutdown();
+          // Every concurrent shutdown caller must observe all records flushed immediately on return.
+          let written = std::fs::read_to_string(&p).unwrap().lines().count();
+          assert_eq!(written, RECORDS, "round {round} caller {caller} returned from shutdown before flush completed");
+        })
+      })
+      .collect();
+    for h in handles {
+      h.join().unwrap();
+    }
+    // Idempotent repeat shutdown after exit.
+    exp.shutdown();
+    assert_eq!(exp.last_error(), None);
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_exporter_concurrent_write_and_shutdown_never_drops_accepted_records() {
+  let dir = TempDir::new("write-shutdown-race");
+  const WRITERS: usize = 4;
+  const SHUTDOWNS: usize = 2;
+  const PER_WRITER: usize = 200;
+
+  for (mode_idx, (mode, queue_cap)) in [(BackpressureMode::Lossy, 16usize), (BackpressureMode::Block, 4usize)].into_iter().enumerate() {
+    for round in 0..8usize {
+      let path = dir.path().join(format!("race-{mode_idx}-{round}.log"));
+      let cfg = ExporterConfig::new().with_timestamps(false).with_queue_capacity(queue_cap).with_backpressure(mode);
+      let exp = Arc::new(FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(cfg)).unwrap());
+
+      // Seed one record so the worker is already spawned before the concurrent race begins.
+      exp.export(&make_msg(1, 1_700_000_000_000, "ws", LoggerType::Info, "seed")).unwrap();
+
+      let barrier = Arc::new(Barrier::new(WRITERS + SHUTDOWNS));
+      let accepted = Arc::new(Mutex::new(vec!["seed".to_owned()]));
+      let mut handles = Vec::new();
+
+      for t in 0..WRITERS {
+        let (exp_w, b, acc) = (Arc::clone(&exp), Arc::clone(&barrier), Arc::clone(&accepted));
+        handles.push(std::thread::spawn(move || {
+          b.wait();
+          let mut local_ok = Vec::new();
+          for i in 0..PER_WRITER {
+            let tag = format!("m{mode_idx}-r{round}-t{t}-i{i:03}");
+            match exp_w.export(&make_msg((t * PER_WRITER + i + 2) as u64, 1_700_000_000_001 + i as u64, "ws", LoggerType::Info, &tag)) {
+              Ok(()) => local_ok.push(tag),
+              Err(e) => {
+                let valid = e.contains("worker disconnected") || (mode == BackpressureMode::Lossy && e.contains("queue full; record dropped"));
+                assert!(valid, "unexpected export error in {mode:?}: {e}");
+              }
+            }
+          }
+          acc.lock().unwrap().extend(local_ok);
+        }));
+      }
+
+      for _ in 0..SHUTDOWNS {
+        let (exp_s, b) = (Arc::clone(&exp), Arc::clone(&barrier));
+        handles.push(std::thread::spawn(move || {
+          b.wait();
+          exp_s.shutdown();
+        }));
+      }
+
+      for h in handles {
+        h.join().unwrap();
+      }
+
+      let mut expected = accepted.lock().unwrap().clone();
+      expected.sort();
+      let mut actual: Vec<String> = std::fs::read_to_string(&path).unwrap().lines().map(|l| l.strip_prefix("[I] ws ").unwrap().to_owned()).collect();
+      actual.sort();
+      assert_eq!(actual, expected, "silent record loss detected for {mode:?} round {round}");
+    }
+  }
+}

@@ -19,27 +19,27 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::{Notify, oneshot};
 
-pub(super) type Res<T = ()> = Result<T, ServerError>;
+type Res<T = ()> = Result<T, ServerError>;
 type RouteRes = Res<Arc<HttpRoute>>;
-pub(super) type RouteOut = BoxFuture<'static, Res<Option<HttpResponseData>>>;
-pub(super) type OnSendOut = BoxFuture<'static, Res>;
-pub(super) type RouteEntry = (Arc<RouteDescriptor>, HttpMiddleware);
-pub(super) type FallbackEntry = (Arc<RouteDescriptor>, HttpMiddleware);
+type RouteOut = BoxFuture<'static, Res<Option<HttpResponseData>>>;
+type OnSendOut = BoxFuture<'static, Res>;
+type RouteEntry = (Arc<RouteDescriptor>, HttpMiddleware);
+type FallbackEntry = (Arc<RouteDescriptor>, HttpMiddleware);
 type NtexRuntime = (::ntex::server::Server, ::ntex::rt::System, Option<std::thread::JoinHandle<()>>);
-pub(super) type PreHook = Arc<dyn Fn(Request, Response) -> RouteOut + Send + Sync + 'static>;
-pub(super) type OnSendHook = Arc<dyn Fn(Request, Response) -> OnSendOut + Send + Sync + 'static>;
-pub(super) type OnErrorHook = Arc<dyn Fn(ServerError, Request, Response) -> OnSendOut + Send + Sync + 'static>;
+type PreHook = Arc<dyn Fn(Request, Response) -> RouteOut + Send + Sync + 'static>;
+type OnSendHook = Arc<dyn Fn(Request, Response) -> OnSendOut + Send + Sync + 'static>;
+type OnErrorHook = Arc<dyn Fn(ServerError, Request, Response) -> OnSendOut + Send + Sync + 'static>;
 pub type RouteNext = Arc<dyn Fn() -> RouteOut + Send + Sync + 'static>;
 pub type HttpMiddleware = Arc<dyn Fn(Request, Response, RouteNext) -> RouteOut + Send + Sync + 'static>;
 
 impl_delegators! {
   /// Wraps a plain async `(Request, Response) -> Result<(), ServerError>` function or closure into an `HttpMiddleware`.
-  pub fn async_handler[F, Fut](f: F) -> HttpMiddleware where [F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static] => { let f = Arc::new(f); Arc::new(move |req, res, _| { let f = Arc::clone(&f); Box::pin(async move { f(req, res).await.map(|()| None) }) }) };
+  pub fn async_handler[F, Fut](f: F) -> HttpMiddleware where [F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static] => Arc::new(move |req, res, _| { let fut = f(req, res); Box::pin(async move { fut.await.map(|()| None) }) });
   /// Wraps a typed async `(Request) -> R` handler where `R: IntoResponse` into an `HttpMiddleware`.
-  pub fn typed_handler[F, Fut, R](f: F) -> HttpMiddleware where [F: Fn(Request) -> Fut + Send + Sync + 'static, Fut: Future<Output = R> + Send + 'static, R: IntoResponse] => { let f = Arc::new(f); Arc::new(move |req, res, _| { let f = Arc::clone(&f); Box::pin(async move { f(req).await.into_response(&res)?; Ok(None) }) }) };
+  pub fn typed_handler[F, Fut, R](f: F) -> HttpMiddleware where [F: Fn(Request) -> Fut + Send + Sync + 'static, Fut: Future<Output = R> + Send + 'static, R: IntoResponse] => Arc::new(move |req, res, _| { let fut = f(req); Box::pin(async move { fut.await.into_response(&res)?; Ok(None) }) });
   /// Wraps an async `(Request, Response, RouteNext) -> Result<Option<HttpResponseData>, ServerError>` function or closure into an `HttpMiddleware`.
-  pub fn async_middleware[F, Fut](f: F) -> HttpMiddleware where [F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static] => { let f = Arc::new(f); Arc::new(move |req, res, next| { let f = Arc::clone(&f); Box::pin(async move { f(req, res, next).await }) }) };
-  pub(super) fn run_mw_chain[F](mws: Arc<[HttpMiddleware]>, req: Request, res: Response, terminal: F) -> RouteOut where [F: Fn(Request, Response) -> RouteOut + Send + Sync + 'static] => run_mw_step(Arc::new(MwChain { mws, req, res, terminal }), 0);
+  pub fn async_middleware[F, Fut](f: F) -> HttpMiddleware where [F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static] => Arc::new(move |req, res, next| Box::pin(f(req, res, next)));
+  fn run_mw_chain[F](mws: Arc<[HttpMiddleware]>, req: Request, res: Response, terminal: F) -> RouteOut where [F: Fn(Request, Response) -> RouteOut + Send + Sync + 'static] => run_mw_step(Arc::new(MwChain { mws, req, res, terminal }), 0);
 }
 
 struct MwChain<F> {
@@ -58,17 +58,17 @@ fn run_mw_step<F: Fn(Request, Response) -> RouteOut + Send + Sync + 'static>(ctx
 }
 
 #[derive(Clone, Default)]
-pub(super) struct FallbackTable {
-  pub(super) index: PrefixIndex,
-  pub(super) fallbacks: HashMap<u64, Arc<FallbackEntry>>,
+struct FallbackTable {
+  index: PrefixIndex,
+  fallbacks: HashMap<u64, Arc<FallbackEntry>>,
 }
 
 #[derive(Default)]
-pub(super) struct GlobalHookSnapshot {
-  pub(super) pre_handlers: Arc<[PreHook]>,
-  pub(super) middlewares: Arc<[HttpMiddleware]>,
-  pub(super) on_send: Arc<[OnSendHook]>,
-  pub(super) on_error: Arc<[OnErrorHook]>,
+struct GlobalHookSnapshot {
+  pre_handlers: Arc<[PreHook]>,
+  middlewares: Arc<[HttpMiddleware]>,
+  on_send: Arc<[OnSendHook]>,
+  on_error: Arc<[OnErrorHook]>,
 }
 
 #[derive(Default)]
@@ -90,11 +90,11 @@ impl GlobalHooks {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct DispatchSnapshot {
-  pub(super) routes: Arc<RouteTable<Arc<RouteEntry>>>,
-  pub(super) global_hooks: Arc<GlobalHookSnapshot>,
-  pub(super) app_state: Arc<AppStateMap>,
-  pub(super) fallbacks: Arc<FallbackTable>,
+struct DispatchSnapshot {
+  routes: Arc<RouteTable<Arc<RouteEntry>>>,
+  global_hooks: Arc<GlobalHookSnapshot>,
+  app_state: Arc<AppStateMap>,
+  fallbacks: Arc<FallbackTable>,
 }
 
 #[derive(Default)]
@@ -107,25 +107,32 @@ struct DispatchMutable {
   fallbacks_dirty: bool,
 }
 
-pub(super) struct ServerState {
-  pub(super) ctx: Context,
-  pub(super) config: ServerConfig,
-  pub(super) request_id_header: Option<::ntex::http::header::HeaderName>,
-  pub(super) security_headers: Vec<(::ntex::http::header::HeaderName, ::ntex::http::header::HeaderValue)>,
+static NEXT_SERVER_STATE_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+  static DISPATCH_CACHE: std::cell::RefCell<(u64, u64, std::sync::Weak<DispatchSnapshot>)> = const { std::cell::RefCell::new((0, 0, std::sync::Weak::new())) };
+}
+
+struct ServerState {
+  state_id: u64,
+  ctx: Context,
+  config: ServerConfig,
+  request_id_header: Option<::ntex::http::header::HeaderName>,
+  security_headers: Vec<(::ntex::http::header::HeaderName, ::ntex::http::header::HeaderValue)>,
   bound_port: u16,
-  pub(super) closing: AtomicBool,
-  pub(super) active: AtomicUsize,
-  pub(super) drain: Notify,
+  closing: AtomicBool,
+  active: AtomicUsize,
+  drain: Notify,
   next_route_id: AtomicU64,
   next_fallback_id: AtomicU64,
   next_hook_id: AtomicU64,
-  pub(super) next_req_id: AtomicU64,
-  pub(super) has_app_state: AtomicBool,
-  pub(super) has_global_hooks: AtomicBool,
-  pub(super) has_error_hooks: AtomicBool,
-  pub(super) has_fallbacks: AtomicBool,
-  pub(super) dispatch_dirty: AtomicBool,
-  pub(super) dispatch_ver: AtomicU64,
+  next_req_id: AtomicU64,
+  has_app_state: AtomicBool,
+  has_global_hooks: AtomicBool,
+  has_error_hooks: AtomicBool,
+  has_fallbacks: AtomicBool,
+  dispatch_dirty: AtomicBool,
+  dispatch_ver: AtomicU64,
   dispatch_pub: RwLock<Arc<DispatchSnapshot>>,
   dispatch_write: Mutex<DispatchMutable>,
   runtime: Mutex<Option<NtexRuntime>>,
@@ -145,7 +152,7 @@ impl ServerState {
     }
     changed
   }
-  pub(super) fn load_dispatch_versioned(&self) -> (u64, Arc<DispatchSnapshot>) {
+  fn load_dispatch_versioned(&self) -> (u64, Arc<DispatchSnapshot>) {
     if self.dispatch_dirty.load(Ordering::Acquire) {
       let mut m = lock(&self.dispatch_write);
       if m.routes_dirty || m.fallbacks_dirty {
@@ -155,15 +162,23 @@ impl ServerState {
         *write(&self.dispatch_pub) = Arc::clone(&snap);
         let ver = self.dispatch_ver.fetch_add(1, Ordering::Release) + 1;
         self.dispatch_dirty.store(false, Ordering::Release);
+        DISPATCH_CACHE.with(|c| *c.borrow_mut() = (self.state_id, ver, Arc::downgrade(&snap)));
         return (ver, snap);
       }
       self.dispatch_dirty.store(false, Ordering::Release);
     }
     let ver = self.dispatch_ver.load(Ordering::Acquire);
+    if let Some(snap) = DISPATCH_CACHE.with(|c| {
+      let b = c.borrow();
+      (b.0 == self.state_id && b.1 == ver).then(|| b.2.upgrade()).flatten()
+    }) {
+      return (ver, snap);
+    }
     let snap = Arc::clone(&read(&self.dispatch_pub));
+    DISPATCH_CACHE.with(|c| *c.borrow_mut() = (self.state_id, ver, Arc::downgrade(&snap)));
     (ver, snap)
   }
-  pub(super) fn load_dispatch(&self) -> Arc<DispatchSnapshot> {
+  fn load_dispatch(&self) -> Arc<DispatchSnapshot> {
     self.load_dispatch_versioned().1
   }
   fn update_dispatch<R>(&self, f: impl FnOnce(&mut DispatchMutable, &mut DispatchSnapshot) -> R) -> R {
@@ -196,7 +211,7 @@ impl ServerState {
   }
 }
 
-pub(super) struct ActiveGuard<'a>(pub(super) &'a ServerState);
+struct ActiveGuard<'a>(&'a ServerState);
 impl Drop for ActiveGuard<'_> {
   fn drop(&mut self) {
     if self.0.active.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -349,6 +364,7 @@ impl Server {
       }
     }
     let state = Arc::new(ServerState {
+      state_id: NEXT_SERVER_STATE_ID.fetch_add(1, Ordering::Relaxed),
       ctx: ctx.clone(),
       config,
       request_id_header,
@@ -504,7 +520,7 @@ impl Server {
     if !req.has_valid_target() {
       return dispatch::early_response(400, b"Bad Request", true);
     }
-    let hbytes = req.headers().iter().fold(0usize, |acc, (k, v)| acc.saturating_add(k.len() + v.len() + 4));
+    let hbytes = if self.state.config.max_header_bytes == 0 || req.headers().is_empty() { 0 } else { req.headers().iter().fold(0usize, |acc, (k, v)| acc.saturating_add(k.len() + v.len() + 4)) };
     dispatch::execute_http_pipeline(Arc::clone(&self.state), req, hbytes).await
   }
   pub async fn close(&self) {
@@ -592,7 +608,7 @@ fn join_prefix(prefix: &str, path: &str) -> String {
 pub struct RouteHooks {
   pre_handlers: Vec<PreHook>,
   middlewares: Vec<HttpMiddleware>,
-  pub(super) on_send: Vec<OnSendHook>,
+  on_send: Vec<OnSendHook>,
 }
 impl RouteHooks {
   impl_delegators! {
@@ -611,7 +627,7 @@ struct RouteChain {
   on_send: Arc<[OnSendHook]>,
   handler: HttpMiddleware,
 }
-pub(super) async fn run_pre_handlers(pre_handlers: &[PreHook], req: &Request, res: &Response) -> Res {
+async fn run_pre_handlers(pre_handlers: &[PreHook], req: &Request, res: &Response) -> Res {
   for h in pre_handlers {
     if let Some(data) = h(req.clone(), res.clone()).await? {
       res.apply_data(data);
@@ -623,7 +639,7 @@ pub(super) async fn run_pre_handlers(pre_handlers: &[PreHook], req: &Request, re
   }
   Ok(())
 }
-pub(super) async fn run_on_send_hooks(on_send: &[OnSendHook], req: &Request, res: &Response) -> Res {
+async fn run_on_send_hooks(on_send: &[OnSendHook], req: &Request, res: &Response) -> Res {
   for h in on_send {
     h(req.clone(), res.clone()).await?;
   }
@@ -658,7 +674,7 @@ fn wrap_with_hooks(cb: HttpMiddleware, hooks: RouteHooks) -> HttpMiddleware {
 #[derive(Clone)]
 pub struct RouteGroup {
   server: Server,
-  pub(super) ctx: Context,
+  ctx: Context,
   prefix: String,
   options: RouteOptions,
   hooks: RouteHooks,

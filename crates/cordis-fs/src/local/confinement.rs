@@ -46,30 +46,35 @@ pub(super) fn clean_rel(root: &Path, path: &Path, url: &Url) -> FsResult<PathBuf
 fn verify_dir_identity(dir: &CapDir, root: &Path, canon: &Path, url: &Url, op: Op, msg: &str) -> FsResult<(u64, u64)> {
   let dm = dir.dir_metadata().map_err(|e| err_for(true, e, url, op))?;
   ensure(dm.nlink() > 0, || denied(url, msg))?;
-  let rm = std::fs::symlink_metadata(to_entry(root)).map_err(|e| err_for(true, e, url, op))?;
+  let entry = to_entry(root);
+  let rm = std::fs::symlink_metadata(&entry).map_err(|e| err_for(true, e, url, op))?;
   ensure(!rm.file_type().is_symlink() && rm.is_dir() && (dm.dev(), dm.ino()) == (rm.dev(), rm.ino()), || denied(url, msg))?;
-  let cm = std::fs::symlink_metadata(canon).map_err(|e| err_for(true, e, url, op))?;
-  ensure((dm.dev(), dm.ino()) == (cm.dev(), cm.ino()), || denied(url, msg))?;
+  if entry.as_ref() != canon {
+    let cm = std::fs::symlink_metadata(canon).map_err(|e| err_for(true, e, url, op))?;
+    ensure((dm.dev(), dm.ino()) == (cm.dev(), cm.ino()), || denied(url, msg))?;
+  }
   Ok((dm.dev(), dm.ino()))
 }
 
-fn dir_is_live(dir: &CapDir, path: &Path, canon: &Path, #[cfg(unix)] dev_ino: (u64, u64)) -> bool {
+fn dir_is_live(dir: &CapDir, entry_path: &Path, canon: &Path, canon_same: bool, #[cfg(unix)] dev_ino: (u64, u64)) -> bool {
   #[cfg(unix)]
   {
     let same = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir() && (m.dev(), m.ino()) == dev_ino);
-    dir.dir_metadata().is_ok_and(|dm| dm.nlink() > 0 && (dm.dev(), dm.ino()) == dev_ino) && same(&to_entry(path)) && (path == canon || same(canon))
+    dir.dir_metadata().is_ok_and(|dm| dm.nlink() > 0 && (dm.dev(), dm.ino()) == dev_ino) && same(entry_path) && (canon_same || same(canon))
   }
   #[cfg(not(unix))]
   {
-    let _ = dir;
-    std::fs::symlink_metadata(to_entry(path)).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir() && std::fs::canonicalize(path).ok().as_deref() == Some(canon))
+    let _ = (dir, canon_same);
+    std::fs::symlink_metadata(entry_path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir() && std::fs::canonicalize(entry_path).ok().as_deref() == Some(canon))
   }
 }
 
 #[derive(Debug)]
 pub(super) struct ConfinedDir {
   pub(super) root: PathBuf,
+  entry_root: PathBuf,
   pub(super) canon_root: PathBuf,
+  canon_same: bool,
   pub(super) dir: CapDir,
   #[cfg(unix)]
   dev_ino: (u64, u64),
@@ -80,9 +85,13 @@ impl ConfinedDir {
     let canon_root = std::fs::canonicalize(root).map_err(|e| err_for(true, e, url, op))?;
     #[cfg(unix)]
     let dev_ino = verify_dir_identity(&dir, root, &canon_root, url, op, "confinement root changed")?;
+    let entry_root = to_entry(root).into_owned();
+    let canon_same = entry_root == canon_root;
     Ok(Self {
       root: root.to_path_buf(),
+      entry_root,
       canon_root,
+      canon_same,
       dir,
       #[cfg(unix)]
       dev_ino,
@@ -94,11 +103,15 @@ impl ConfinedDir {
   }
   pub(super) fn is_still_valid(&self) -> bool {
     dir_is_live(
-      &self.dir, &self.root, &self.canon_root, #[cfg(unix)]
+      &self.dir, &self.entry_root, &self.canon_root, self.canon_same, #[cfg(unix)]
       self.dev_ino,
     )
   }
   pub(super) fn resolve_rel(&self, rel: &Path, trailing: bool, url: &Url, deep_missing: bool) -> FsResult<(PathBuf, bool, Option<CapMetadata>)> {
+    let (p, t, m, _) = resolve_rel_in_dir(&self.dir, &self.root, &self.canon_root, rel, trailing, url, deep_missing)?;
+    Ok((p, t, m))
+  }
+  pub(super) fn resolve_rel_with_parent(&self, rel: &Path, trailing: bool, url: &Url, deep_missing: bool) -> FsResult<(PathBuf, bool, Option<CapMetadata>, Option<CapDir>)> {
     resolve_rel_in_dir(&self.dir, &self.root, &self.canon_root, rel, trailing, url, deep_missing)
   }
   pub(super) fn resolve_parent_leaf(&self, rel: &Path, url: &Url, deep_missing: bool, decode: bool) -> FsResult<PathBuf> {
@@ -155,9 +168,14 @@ pub(super) struct FileRootIdentity {
 impl FileRootIdentity {
   pub(super) fn is_still_valid(&self, dir: &CapDir, name: &OsStr) -> bool {
     let Some(par) = self.root.parent() else { return false };
+    let entry_par = to_entry(par);
     self.canon_path.parent().is_some_and(|cp| {
       dir_is_live(
-        dir, par, cp, #[cfg(unix)]
+        dir,
+        &entry_par,
+        cp,
+        entry_par.as_ref() == cp,
+        #[cfg(unix)]
         self.parent_dev_ino,
       )
     }) && !dir.symlink_metadata(name).is_ok_and(|m| m.file_type().is_symlink())
@@ -242,6 +260,18 @@ impl ConfinedRoot {
       Self::Dir(vd) => Ok(vd.canon_root.join(vd.resolve_rel(&vd.rel_for(p, url)?, false, url, deep_missing)?.0)),
       Self::File { identity, .. } => resolve_realpath_sync(p, false, Some(&identity.root), None, url, deep_missing).and_then(|u| u.to_file_path().map_err(|()| inv(url, "invalid path"))),
     }
+  }
+  pub(super) fn read_dir(&self, dir: &Path, url: &Url) -> FsResult<impl Iterator<Item = PathBuf> + use<>> {
+    let rd = match self {
+      Self::Dir(vd) => {
+        let rel = vd.rel_for(dir, url)?;
+        let entries = if rel.as_os_str().is_empty() { vd.dir.entries() } else { reopen_rel_dir(&vd.dir, &rel).and_then(|d| d.entries()) };
+        Some(entries.map_err(|e| err_for(true, e, url, Op::Other))?)
+      }
+      Self::File { .. } => None,
+    };
+    let base = dir.to_path_buf();
+    Ok(rd.into_iter().flatten().flatten().filter_map(move |entry| entry.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()).then(|| base.join(entry.file_name()))))
   }
 }
 
@@ -412,7 +442,9 @@ fn reopen_rel_dir(root_dir: &CapDir, rel: &Path) -> io::Result<CapDir> {
   }
   Ok(cur)
 }
-pub(super) fn resolve_rel_in_dir(root_dir: &CapDir, root: &Path, canon_root: &Path, rel: &Path, trailing: bool, url: &Url, deep_missing: bool) -> FsResult<(PathBuf, bool, Option<CapMetadata>)> {
+pub(super) fn resolve_rel_in_dir(
+  root_dir: &CapDir, root: &Path, canon_root: &Path, rel: &Path, trailing: bool, url: &Url, deep_missing: bool,
+) -> FsResult<(PathBuf, bool, Option<CapMetadata>, Option<CapDir>)> {
   let mut queue: VecDeque<OsString> = rel.components().filter_map(|c| if let Component::Normal(s) = c { Some(s.to_os_string()) } else { None }).collect();
   let (mut cur_rel, mut cur_dir, mut dir_flag, mut links) = (PathBuf::new(), None::<CapDir>, trailing, 0usize);
   let drain_missing = |cur_rel: &mut PathBuf, seg: &OsStr, q: VecDeque<OsString>| -> FsResult<()> {
@@ -443,7 +475,7 @@ pub(super) fn resolve_rel_in_dir(root_dir: &CapDir, root: &Path, canon_root: &Pa
         Err(e) if e.kind() == ErrorKind::NotFound => {
           ensure(deep_missing, || err_for(true, e, url, Op::Other))?;
           drain_missing(&mut cur_rel, &seg, queue)?;
-          return Ok((cur_rel, dir_flag, None));
+          return Ok((cur_rel, dir_flag, None, None));
         }
         Err(hop_err) => match base.symlink_metadata(seg_path) {
           Ok(m) if m.file_type().is_symlink() => m,
@@ -452,7 +484,7 @@ pub(super) fn resolve_rel_in_dir(root_dir: &CapDir, root: &Path, canon_root: &Pa
           Err(e) if e.kind() == ErrorKind::NotFound => {
             ensure(deep_missing, || err_for(true, e, url, Op::Other))?;
             drain_missing(&mut cur_rel, &seg, queue)?;
-            return Ok((cur_rel, dir_flag, None));
+            return Ok((cur_rel, dir_flag, None, None));
           }
           Err(e) => return Err(err_for(true, e, url, Op::Other)),
         },
@@ -462,7 +494,7 @@ pub(super) fn resolve_rel_in_dir(root_dir: &CapDir, root: &Path, canon_root: &Pa
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => {
           cur_rel.push(&seg);
-          return Ok((cur_rel, dir_flag, None));
+          return Ok((cur_rel, dir_flag, None, cur_dir));
         }
         Err(e) => return Err(err_for(true, e, url, Op::Other)),
       }
@@ -484,11 +516,11 @@ pub(super) fn resolve_rel_in_dir(root_dir: &CapDir, root: &Path, canon_root: &Pa
       ensure(meta.is_dir() || (is_last && !dir_flag), || not_dir(url))?;
       cur_rel.push(&seg);
       if is_last {
-        return Ok((cur_rel, false, Some(meta)));
+        return Ok((cur_rel, false, Some(meta), cur_dir));
       }
     }
   }
-  Ok((cur_rel, false, None))
+  Ok((cur_rel, false, None, None))
 }
 pub(super) fn resolve_realpath_sync(path: &Path, trailing: bool, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, deep_missing: bool) -> FsResult<Url> {
   if let Some(rp) = root {

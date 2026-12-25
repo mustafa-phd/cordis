@@ -5,17 +5,16 @@ use bytes::Bytes;
 pub const BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD: usize = 16 * 1024;
 
 pub fn select_compression(cfg: &CompressionConfig, status: u16, ae: Option<&str>, h: &Headers, len: Option<u64>) -> Option<CompressionEncoding> {
-  if !cfg.enabled
-    || cfg.encodings.is_empty()
-    || status < 200
-    || matches!(status, 204 | 206 | 304)
-    || len.is_some_and(|l| l < cfg.threshold as u64)
-    || h.get_all_iter("content-encoding").any(|s| !s.trim().is_empty())
-    || h.get_all_iter("cache-control").any(|c| c.as_bytes().windows(12).any(|w| w.eq_ignore_ascii_case(b"no-transform")))
-  {
+  if !cfg.enabled || cfg.encodings.is_empty() || status < 200 || matches!(status, 204 | 206 | 304) || len.is_some_and(|l| l < cfg.threshold as u64) {
     return None;
   }
-  let m = h.get_first("content-type")?.split(';').next()?.trim();
+  if h.contains_ntex(&ntex::http::header::CONTENT_ENCODING) && h.get_all_iter("content-encoding").any(|s| !s.trim().is_empty()) {
+    return None;
+  }
+  if h.contains_ntex(&ntex::http::header::CACHE_CONTROL) && h.get_all_iter("cache-control").any(|c| c.as_bytes().windows(12).any(|w| w.eq_ignore_ascii_case(b"no-transform"))) {
+    return None;
+  }
+  let m = h.get_ntex_first(&ntex::http::header::CONTENT_TYPE)?.split(';').next()?.trim();
   if m.is_empty() || m.eq_ignore_ascii_case("text/event-stream") {
     return None;
   }

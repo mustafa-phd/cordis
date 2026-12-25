@@ -1,4 +1,4 @@
-use crate::sanitize::{has_ascii_prefix, is_boundary_byte, is_tag_match, lower_ascii};
+use crate::sanitize::{has_ascii_prefix, is_boundary_byte, is_rawtext_or_rcdata_tag, is_tag_match, lower_ascii};
 use memchr::{memchr, memchr2};
 use std::{borrow::Cow, prelude::v1::*};
 
@@ -391,6 +391,53 @@ pub fn find_raw_tag_close(src: &str, tag: &str) -> Option<(usize, usize)> {
   None
 }
 
+/// Finds the first real `</head>` closing tag in HTML data context, skipping HTML comments,
+/// markup declarations, quoted attribute values, and rawtext/RCDATA elements (`<script>`, `<style>`,
+/// `<textarea>`, `<title>`, `<xmp>`, `<iframe>`, `<noembed>`, `<noframes>`, `<noscript>`, `<plaintext>`).
+pub(crate) fn find_head_close(src: &str) -> Option<usize> {
+  let b = src.as_bytes();
+  let mut i = 0usize;
+  while let Some(rel) = memchr(b'<', &b[i..]) {
+    let pos = i + rel;
+    match b.get(pos + 1).copied() {
+      Some(b'/') => match scan_close_tag_inner(&src[pos..], "head", false) {
+        CloseTagScan::Matched(_) => return Some(pos),
+        CloseTagScan::NoGt => return None,
+        CloseTagScan::NoMatch => {
+          if b.get(pos + 2).is_some_and(u8::is_ascii_alphabetic) {
+            let (_, rest, _) = scan_tag_open_with(&src[pos + 2..], None).ok()?;
+            i = src.len() - rest.len();
+          } else {
+            let gt = memchr(b'>', &b[pos + 2..])?;
+            i = pos + 2 + gt + 1;
+          }
+        }
+      },
+      Some(b'!' | b'?') => {
+        let len = scan_markup_decl(&src[pos..])?;
+        i = pos + len;
+      }
+      Some(c) if c.is_ascii_alphabetic() => {
+        let name_len = html_tag_name_len(&src[pos + 1..]);
+        let tag = &src[pos + 1..pos + 1 + name_len];
+        let (_, rest, _) = scan_tag_open_with(&src[pos + 1..], None).ok()?;
+        let after_open = src.len() - rest.len();
+        if is_rawtext_or_rcdata_tag(tag) {
+          if tag.eq_ignore_ascii_case("plaintext") {
+            return None;
+          }
+          let (_, close_end) = find_raw_tag_close(&src[after_open..], tag)?;
+          i = after_open + close_end;
+        } else {
+          i = after_open;
+        }
+      }
+      _ => i = pos + 1,
+    }
+  }
+  None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HtmlAttr<'a> {
   pub name: &'a str,
@@ -407,20 +454,20 @@ pub enum AttrScanError {
   UnbalancedBrace(usize),
 }
 
-const ATTR_NAME_STOP_LUT: [u8; 256] = {
-  let mut t = [0u8; 256];
-  t[b' ' as usize] = 1;
-  t[b'\t' as usize] = 1;
-  t[b'\n' as usize] = 1;
-  t[b'\r' as usize] = 1;
-  t[0x0C] = 1;
-  t[b'=' as usize] = 1;
-  t[b'>' as usize] = 1;
-  t[b'/' as usize] = 1;
-  t[b'"' as usize] = 1;
-  t[b'\'' as usize] = 1;
-  t[b'{' as usize] = 1;
-  t[b'}' as usize] = 1;
+const ATTR_NAME_STOP: [bool; 256] = {
+  let mut t = [false; 256];
+  t[b' ' as usize] = true;
+  t[b'\t' as usize] = true;
+  t[b'\n' as usize] = true;
+  t[b'\r' as usize] = true;
+  t[0x0C] = true;
+  t[b'=' as usize] = true;
+  t[b'>' as usize] = true;
+  t[b'/' as usize] = true;
+  t[b'"' as usize] = true;
+  t[b'\'' as usize] = true;
+  t[b'{' as usize] = true;
+  t[b'}' as usize] = true;
   t
 };
 
@@ -432,36 +479,38 @@ const ATTR_NAME_STOP_LUT: [u8; 256] = {
 /// - `Err(())` reports [`AttrScanError::UnbalancedBrace`].
 pub fn scan_html_attr_with<'a>(src: &'a str, start: usize, end: usize, mut on_brace: impl FnMut(&str, bool) -> Result<Option<usize>, ()>) -> Result<Option<HtmlAttr<'a>>, AttrScanError> {
   let (bytes, mut p) = (src.as_bytes(), start);
-  while p < end && ATTR_NAME_STOP_LUT[bytes[p] as usize] == 0 {
+  let slice = &bytes[..end];
+  while p < slice.len() && !ATTR_NAME_STOP[slice[p] as usize] {
     p += 1;
   }
   if p == start {
     return Ok(None);
   }
   let (name, after_name) = (&src[start..p], p);
-  while p < end && bytes[p].is_ascii_whitespace() {
+  while p < slice.len() && slice[p].is_ascii_whitespace() {
     p += 1;
   }
-  if p >= end || bytes[p] != b'=' {
+  if p >= slice.len() || slice[p] != b'=' {
     return Ok(Some(HtmlAttr { name, after_name, val: None, next: after_name }));
   }
   p += 1;
-  while p < end && bytes[p].is_ascii_whitespace() {
+  while p < slice.len() && slice[p].is_ascii_whitespace() {
     p += 1;
   }
-  if p >= end {
+  if p >= slice.len() {
     return Err(AttrScanError::MissingValue(p));
   }
-  let (val_start, qb) = (p, bytes[p]);
-  if qb == b'"' || qb == b'\'' {
-    let mut cur = val_start + 1;
+  let (val_start, qb) = (p, slice[p]);
+  let quote = matches!(qb, b'"' | b'\'').then_some(qb);
+  let mut cur = val_start + usize::from(quote.is_some());
+  if let Some(q) = quote {
     while cur < end {
-      let Some(off) = memchr2(qb, b'{', &bytes[cur..end]) else {
+      let Some(off) = memchr2(q, b'{', &bytes[cur..end]) else {
         return Err(AttrScanError::UnclosedQuote(val_start));
       };
       cur += off;
-      if bytes[cur] == qb {
-        return Ok(Some(HtmlAttr { name, after_name, val: Some((val_start, Some(qb as char), val_start + 1, cur)), next: cur + 1 }));
+      if bytes[cur] == q {
+        return Ok(Some(HtmlAttr { name, after_name, val: Some((val_start, Some(q as char), val_start + 1, cur)), next: cur + 1 }));
       }
       match on_brace(&src[cur..end], true) {
         Ok(Some(adv)) => cur += adv,
@@ -471,7 +520,6 @@ pub fn scan_html_attr_with<'a>(src: &'a str, start: usize, end: usize, mut on_br
     }
     return Err(AttrScanError::UnclosedQuote(val_start));
   }
-  let mut cur = val_start;
   while cur < end {
     let b = bytes[cur];
     if b.is_ascii_whitespace() || b == b'>' || (b == b'/' && cur + 1 < end && bytes[cur + 1] == b'>') {

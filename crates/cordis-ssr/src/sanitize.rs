@@ -550,7 +550,14 @@ macro_rules! preds { ($($v:vis fn $f:ident($a:ident) = $e:expr;)*) => {$( $v fn 
 preds!(
   fn is_allowed_fragment_attr(n) = is_ascii_lower!(n, b"alt" | b"class" | b"href" | b"id" | b"rel" | b"role" | b"src" | b"srcset" | b"target" | b"title");
   fn is_safe_url_scheme(s) = is_ascii_lower!(s, b"http" | b"https" | b"mailto" | b"tel");
-  pub fn is_void_tag(t) = is_ascii_lower!(t, b"area" | b"base" | b"br" | b"col" | b"embed" | b"hr" | b"img" | b"input" | b"link" | b"meta" | b"source" | b"track" | b"wbr");
+  pub fn is_void_tag(t) = match t.len() {
+    2 => t.eq_ignore_ascii_case("br") || t.eq_ignore_ascii_case("hr"),
+    3 => matches!(t.as_bytes()[0] | 0x20, b'c' | b'i' | b'w') && (t.eq_ignore_ascii_case("col") || t.eq_ignore_ascii_case("img") || t.eq_ignore_ascii_case("wbr")),
+    4 => matches!(t.as_bytes()[0] | 0x20, b'a' | b'b' | b'l' | b'm') && (t.eq_ignore_ascii_case("area") || t.eq_ignore_ascii_case("base") || t.eq_ignore_ascii_case("link") || t.eq_ignore_ascii_case("meta")),
+    5 => matches!(t.as_bytes()[0] | 0x20, b'e' | b'i' | b't') && (t.eq_ignore_ascii_case("embed") || t.eq_ignore_ascii_case("input") || t.eq_ignore_ascii_case("track")),
+    6 => t.eq_ignore_ascii_case("source"),
+    _ => false,
+  };
   pub fn is_raw_text_tag(t) = is_ascii_lower!(t, b"style" | b"script" | b"textarea" | b"title" | b"xmp" | b"noembed" | b"noframes" | b"plaintext");
   pub(crate) fn is_rawtext_or_rcdata_tag(t) = is_ascii_lower!(t, b"textarea" | b"style" | b"script" | b"title" | b"xmp" | b"iframe" | b"noembed" | b"noframes" | b"noscript" | b"plaintext");
   pub fn is_url_attr(n) = is_ascii_lower!(n, b"src" | b"href" | b"cite" | b"data" | b"action" | b"poster" | b"formaction" | b"xlink:href" | b"background");

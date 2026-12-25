@@ -9,7 +9,6 @@ pub use mount::MountGuard;
 use crate::{
   BoxFuture, ByteStream, CopyOptions, DirEntryStream, EntryType, FileTimes, FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, FsProvider, FsResult, MkdirOptions, OpContext, PathInput,
   RangeCapability, ReadOptions, ReadResult, ReaddirEntry, RemoveOptions, ResolveAndStatResult, StatOptions, Stats, SupportedOps, WatchOptions, Watcher, WriteOptions, WriteResult, bytes_stream,
-  collect_stream,
   entry::{clamp_range, match_version, validate_atomic_target, validate_write_opts},
   error::{denied, ensure, fserr, inv_path, not_sup},
   path::{
@@ -285,7 +284,7 @@ impl Fs {
     f(self.clone()).await
   }
   fwd_fs_ops! {
-    pub async fn read_bytes(&self, p: impl Into<PathInput>) -> FsResult<Vec<u8>> => collect_stream(self.read_stream(&self.resolve(p)?, None, None)?).await;
+    pub async fn read_bytes(&self, p: impl Into<PathInput>) -> FsResult<Vec<u8>> => self.run_op(p, FsPermissionSet::READ, |o| o.read, "read", true, |p, c, ctx| p.read_bytes(c, ctx)).await;
     pub async fn read_text(&self, p: impl Into<PathInput>) -> FsResult<String> => Ok(decode_utf8_strip_bom(self.read_bytes(p).await?));
     pub async fn write_file(&self, p: impl Into<PathInput>, d: impl Into<WriteSource>) -> FsResult<WriteResult> => self.write_file_with(p, d, WriteOptions::default()).await;
     pub async fn write_file_with(&self, p: impl Into<PathInput>, d: impl Into<WriteSource>, o: WriteOptions) -> FsResult<WriteResult> => self.write_source(&self.resolve(p)?, d.into(), o).await;
@@ -310,17 +309,35 @@ impl Fs {
     })))
   }
   async fn prep_confined(&self, url: &Url, req: FsPermissionSet, chk: fn(SupportedOps) -> bool, name: &str, fl: bool) -> FsResult<(Mount, Url, OpContext)> {
-    let m = self.route_op(url, req, chk, name)?;
+    let m = self.route(url)?;
+    if m.provider.capabilities().local_confinement
+      && let Some(pol) = self.policy.as_deref()
+    {
+      let root = conf_root(Some(pol), url, url, req, name)?;
+      m.require_op(chk, name, url)?;
+      if let Some(root) = root {
+        return Ok((m, url.clone(), OpContext::from_arcs(Some(root), None)));
+      }
+      let (c, ctx) = resolve_target_with(Some(pol), &m, url, req, name, fl).await?;
+      return Ok((m, c, ctx));
+    }
+    self.check_policy(url, req, name)?;
+    m.require_op(chk, name, url)?;
     let (c, ctx) = resolve_target_with(self.policy.as_deref(), &m, url, req, name, fl).await?;
     Ok((m, c, ctx))
+  }
+  async fn run_op_resolved<T>(
+    &self, u: Url, req: FsPermissionSet, chk: fn(SupportedOps) -> bool, op: &str, fl: bool, f: impl for<'a> FnOnce(&'a dyn FsProvider, Url, &'a OpContext) -> BoxFuture<'a, FsResult<T>>,
+  ) -> FsResult<T> {
+    let (m, c, ctx) = self.prep_confined(&u, req, chk, op, fl).await?;
+    f(m.provider.as_ref(), c, &ctx).await.map_err(|e| self.redact_err(e, &u, req, op))
   }
   async fn run_op<T>(
     &self, p: impl Into<PathInput>, req: FsPermissionSet, chk: fn(SupportedOps) -> bool, op: &str, fl: bool,
     f: impl for<'a> FnOnce(&'a dyn FsProvider, Url, &'a OpContext) -> BoxFuture<'a, FsResult<T>>,
   ) -> FsResult<T> {
     let u = self.resolve(p)?;
-    let (m, c, ctx) = self.prep_confined(&u, req, chk, op, fl).await?;
-    f(m.provider.as_ref(), c, &ctx).await.map_err(|e| self.redact_err(e, &u, req, op))
+    self.run_op_resolved(u, req, chk, op, fl, f).await
   }
   pub async fn mkdtemp(&self, prefix: impl Into<PathInput>) -> FsResult<Url> {
     let pu = self.resolve(prefix)?;
@@ -437,7 +454,7 @@ impl Fs {
   pub async fn stat_with(&self, p: impl Into<PathInput>, opts: StatOptions) -> FsResult<Stats> {
     let u = self.resolve(p)?;
     let fl = opts.follow || is_trailing_dir(&u);
-    self.run_op(u, FsPermissionSet::READ, |o| o.stat, "stat", fl, |p, c, ctx| p.stat(c, opts.follow, ctx)).await
+    self.run_op_resolved(u, FsPermissionSet::READ, |o| o.stat, "stat", fl, |p, c, ctx| p.stat(c, opts.follow, ctx)).await
   }
   pub async fn exists(&self, p: impl Into<PathInput>) -> FsResult<bool> {
     match self.stat(p).await {
@@ -446,11 +463,14 @@ impl Fs {
       Err(e) => Err(e),
     }
   }
+  pub(super) async fn readdir_stream_resolved(&self, dir_url: Url) -> FsResult<DirEntryStream> {
+    self.run_op_resolved(dir_url, FsPermissionSet::READ, |o| o.readdir, "readdir", true, |p, c, ctx| p.readdir(c, ctx)).await
+  }
   pub async fn readdir_stream(&self, p: impl Into<PathInput>) -> FsResult<DirEntryStream> {
     let mut dir_url = self.resolve(p)?;
     ensure(is_hierarchical(&dir_url), || inv_path(&dir_url, format!("non-hierarchical {dir_url}")))?;
     ensure_trailing_slash(&mut dir_url);
-    self.run_op(dir_url, FsPermissionSet::READ, |o| o.readdir, "readdir", true, |p, c, ctx| p.readdir(c, ctx)).await
+    self.readdir_stream_resolved(dir_url).await
   }
   pub async fn readdir(&self, p: impl Into<PathInput>) -> FsResult<Vec<ReaddirEntry>> {
     let (mut st, mut out) = (self.readdir_stream(p).await?, Vec::new());
@@ -482,7 +502,7 @@ impl Fs {
     {
       let mut st = write(&self.inner.state);
       let id = st.next_mount_id;
-      st.mounts.insert(Mount { id, prefix: key.clone(), provider }).map_err(|o| FsError::new(FsErrorCode::AlreadyExists, None, format!("mount {key} overlaps {o}")))?;
+      st.mounts.insert(Mount { id, prefix: Arc::from(key.as_str()), provider }).map_err(|o| FsError::new(FsErrorCode::AlreadyExists, None, format!("mount {key} overlaps {o}")))?;
       st.next_mount_id += 1;
     }
     self.reroute_watchers();
@@ -589,9 +609,9 @@ impl Fs {
     ensure(opts.if_match.is_none() || native || has_ver_stat(p), || not_sup(url, "conditional write not supported"))?;
     let if_match = opts.if_match;
     let mut fwd = WriteOptions { atomic: opts.atomic && !staged, if_match: if native { if_match.clone() } else { None }, ..opts };
-    let into_stream = |src: WriteSource| match src {
-      WriteSource::Bytes(b) => bytes_stream(b),
-      WriteSource::Stream(s) => s,
+    let dispatch_write = |dest: Url, src: WriteSource, opts: WriteOptions, ctx: &OpContext| match src {
+      WriteSource::Bytes(b) => p.write_bytes(dest, b, opts, ctx),
+      WriteSource::Stream(s) => p.write(dest, s, opts, ctx),
     };
     if !staged
       && caps.local_confinement
@@ -604,7 +624,7 @@ impl Fs {
         url.clone()
       };
       if let Some(root) = conf_root(Some(pol), &target, url, FsPermissionSet::WRITE, "write")? {
-        return p.write(url.clone(), into_stream(source), fwd, &OpContext::from_arcs(Some(root), None)).await.map_err(redact);
+        return dispatch_write(url.clone(), source, fwd, &OpContext::from_arcs(Some(root), None)).await.map_err(redact);
       }
     }
     let canon = resolve_policy_url_with(self.policy.as_deref(), &mount, url, FsPermissionSet::WRITE, "write", !opts.exclusive).await?;
@@ -614,7 +634,7 @@ impl Fs {
         check_ver(p, &mount.prefix, &canon, if_match.as_deref(), true, &canon_ctx).await.map_err(redact)?;
         ensure(!is_dir_url(&canon), || fserr(FsErrorCode::IsADirectory, url, "expected file"))?;
       }
-      return p.write(canon, into_stream(source), fwd, &canon_ctx).await.map_err(redact);
+      return dispatch_write(canon, source, fwd, &canon_ctx).await.map_err(redact);
     }
     let owns = |loc: &Url| self.match_mount(loc).is_some_and(|m| m.id == mount.id);
     let (dest, stats) = resolve_write_target(&canon, &mount.prefix, p, &owns, staged, opts.exclusive, &canon_ctx)
@@ -628,7 +648,7 @@ impl Fs {
     ensure(!(opts.exclusive && stats.is_some()), || fserr(FsErrorCode::AlreadyExists, &dest, "file exists"))?;
     let dest_ctx = op_ctx(dest_root.clone());
     if !staged {
-      return p.write(dest, into_stream(source), fwd, &dest_ctx).await.map_err(redact);
+      return dispatch_write(dest, source, fwd, &dest_ctx).await.map_err(redact);
     }
     validate_atomic_target(stats.as_ref(), url, &dest, opts.exclusive)?;
     (fwd.exclusive, fwd.mode) = (true, opts.mode.or_else(|| stats.as_ref().and_then(|s| s.mode)));

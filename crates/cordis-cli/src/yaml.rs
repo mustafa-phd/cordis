@@ -46,7 +46,7 @@ pub fn resolve_core_scalar(s: &str) -> ConfigValue {
 }
 enum Frame {
   Seq(Vec<ConfigValue>, usize),
-  Map(Vec<(String, ConfigValue, bool)>, Option<(String, bool)>, usize),
+  Map(ConfigObject, Vec<ConfigValue>, Option<(String, bool)>, usize),
 }
 pub fn parse_yaml(content: &str) -> ParsedDocument {
   let (mut errors, mut stack, mut anchors) = (Vec::new(), Vec::with_capacity(8), HashMap::<usize, (ConfigValue, usize)>::new());
@@ -99,7 +99,7 @@ pub fn parse_yaml(content: &str) -> ParsedDocument {
         };
         if style != ScalarStyle::Plain
           && val.as_str() == Some("<<")
-          && let Some(Frame::Map(_, pk @ None, ..)) = stack.last_mut()
+          && let Some(Frame::Map(_, _, pk @ None, ..)) = stack.last_mut()
         {
           *pk = Some(("<<".to_owned(), false));
           continue;
@@ -120,22 +120,16 @@ pub fn parse_yaml(content: &str) -> ParsedDocument {
         {
           errors.push(YamlError::at(format!("Unresolved tag: {}{}", t.handle, t.suffix), span));
         }
-        stack.push(if matches!(event, Event::SequenceStart(..)) { Frame::Seq(Vec::new(), aid) } else { Frame::Map(Vec::new(), None, aid) });
+        stack.push(if matches!(event, Event::SequenceStart(..)) { Frame::Seq(Vec::new(), aid) } else { Frame::Map(ConfigObject::new(), Vec::new(), None, aid) });
       }
       Event::SequenceEnd | Event::MappingEnd => {
         let Some(frame) = stack.pop() else { continue };
         let (val, aid) = match frame {
           Frame::Seq(items, aid) => (ConfigValue::Array(items), aid),
-          Frame::Map(entries, _, aid) => {
-            let (mut obj, mut merges) = (ConfigObject::new(), Vec::new());
-            for (k, v, m) in entries {
-              if m {
-                merges.push(v);
-              } else {
-                obj.insert(k, v);
-              }
+          Frame::Map(mut obj, merges, _, aid) => {
+            for m in &merges {
+              apply_merge(&mut obj, m);
             }
-            merges.iter().for_each(|m| apply_merge(&mut obj, m));
             (ConfigValue::Object(obj), aid)
           }
         };
@@ -235,7 +229,7 @@ pub fn apply_patches(data: &[ConfigValue], patches: &[PatchOptions]) -> PatchRes
           let start = m.len();
           m.extend(ins.iter().cloned());
           prefix.clear();
-          prefix.extend_from_slice(&path);
+          prefix.extend_from_slice(path.as_slice());
           index_entry_paths(&m[start..], &mut prefix, start, &mut id_index);
         }
       }
@@ -246,7 +240,7 @@ pub fn apply_patches(data: &[ConfigValue], patches: &[PatchOptions]) -> PatchRes
     let old_id = entry.spec_id().map(str::to_owned);
     let touches_group = p.overrides.contains_key("name") || (entry.spec_name() == Some(GROUP_NAME) && p.overrides.contains_key("config"));
     if touches_group && let Some(old_members) = group_members(entry) {
-      remove_subtree_paths(old_members, &path, &mut id_index);
+      remove_subtree_paths(old_members, path.as_slice(), &mut id_index);
     }
     for (k, v) in &p.overrides {
       entry.set_field(k.clone(), v.clone());
@@ -264,7 +258,7 @@ pub fn apply_patches(data: &[ConfigValue], patches: &[PatchOptions]) -> PatchRes
     }
     if touches_group && let Some(new_members) = group_members(entry) {
       prefix.clear();
-      prefix.extend_from_slice(&path);
+      prefix.extend_from_slice(path.as_slice());
       index_entry_paths(new_members, &mut prefix, 0, &mut id_index);
     }
   }
@@ -278,7 +272,7 @@ pub fn dump_json_array(items: &[ConfigValue]) -> String {
   serde_json::to_string_pretty(&wrapped).unwrap_or_default()
 }
 pub fn dump_yaml(value: &ConfigValue) -> String {
-  let mut out = String::new();
+  let mut out = String::with_capacity(256);
   write_yaml(&mut out, value, 0);
   if out.ends_with('\n') {
     out.pop();
@@ -287,31 +281,46 @@ pub fn dump_yaml(value: &ConfigValue) -> String {
 }
 
 pub(crate) fn parse_scalar(s: &str, yaml_extras: bool) -> ConfigValue {
-  match s {
-    "" | "~" | "null" | "Null" | "NULL" => ConfigValue::Null,
-    "true" | "True" | "TRUE" => ConfigValue::Bool(true),
-    "false" | "False" | "FALSE" => ConfigValue::Bool(false),
-    ".inf" | ".Inf" | ".INF" | "+.inf" | "+.Inf" | "+.INF" if yaml_extras => ConfigValue::Float(f64::INFINITY),
-    "-.inf" | "-.Inf" | "-.INF" if yaml_extras => ConfigValue::Float(f64::NEG_INFINITY),
-    ".nan" | ".NaN" | ".NAN" if yaml_extras => ConfigValue::Float(f64::NAN),
-    _ => {
-      let int_val = if yaml_extras {
-        s.strip_prefix("0x").and_then(|h| i64::from_str_radix(h, 16).ok()).or_else(|| s.strip_prefix("0o").and_then(|o| i64::from_str_radix(o, 8).ok())).or_else(|| s.parse().ok())
-      } else {
-        s.parse().ok()
-      };
-      if let Some(v) = int_val {
-        return ConfigValue::Int(v);
-      }
-      if s.contains(['.', 'e', 'E'])
-        && let Ok(v) = s.parse::<f64>()
-        && v.is_finite()
-      {
-        return ConfigValue::Float(v);
-      }
-      ConfigValue::String(s.to_owned())
+  let bytes = s.as_bytes();
+  if bytes.is_empty() {
+    return ConfigValue::Null;
+  }
+  let first = bytes[0];
+  if bytes.len() <= 5 {
+    match s {
+      "~" | "null" | "Null" | "NULL" => return ConfigValue::Null,
+      "true" | "True" | "TRUE" => return ConfigValue::Bool(true),
+      "false" | "False" | "FALSE" => return ConfigValue::Bool(false),
+      ".inf" | ".Inf" | ".INF" | "+.inf" | "+.Inf" | "+.INF" if yaml_extras => return ConfigValue::Float(f64::INFINITY),
+      "-.inf" | "-.Inf" | "-.INF" if yaml_extras => return ConfigValue::Float(f64::NEG_INFINITY),
+      ".nan" | ".NaN" | ".NAN" if yaml_extras => return ConfigValue::Float(f64::NAN),
+      _ => {}
     }
   }
+  if !matches!(first, b'0'..=b'9' | b'+' | b'-' | b'.') {
+    return ConfigValue::String(s.to_owned());
+  }
+  let int_val = if yaml_extras && first == b'0' && bytes.len() > 2 {
+    if bytes[1] == b'x' {
+      i64::from_str_radix(&s[2..], 16).ok()
+    } else if bytes[1] == b'o' {
+      i64::from_str_radix(&s[2..], 8).ok()
+    } else {
+      s.parse().ok()
+    }
+  } else {
+    s.parse().ok()
+  };
+  if let Some(v) = int_val {
+    return ConfigValue::Int(v);
+  }
+  if bytes.iter().any(|&b| matches!(b, b'.' | b'e' | b'E'))
+    && let Ok(v) = s.parse::<f64>()
+    && v.is_finite()
+  {
+    return ConfigValue::Float(v);
+  }
+  ConfigValue::String(s.to_owned())
 }
 
 fn scalar_key(val: &ConfigValue) -> String {
@@ -342,8 +351,14 @@ fn apply_merge(target: &mut ConfigObject, val: &ConfigValue) {
 fn push_val(val: ConfigValue, stack: &mut [Frame], root: &mut Option<ConfigValue>) {
   match stack.last_mut() {
     Some(Frame::Seq(items, ..)) => items.push(val),
-    Some(Frame::Map(entries, pk, ..)) => match pk.take() {
-      Some((k, m)) => entries.push((k, val, m)),
+    Some(Frame::Map(obj, merges, pk, ..)) => match pk.take() {
+      Some((k, m)) => {
+        if m {
+          merges.push(val);
+        } else {
+          obj.insert(k, val);
+        }
+      }
       None => *pk = Some((scalar_key(&val), val.as_str() == Some("<<"))),
     },
     None => *root = Some(val),
@@ -418,11 +433,28 @@ fn index_entries<'a>(list: &'a [ConfigValue], index: &mut HashMap<&'a str, Cow<'
   }
 }
 
-fn index_entry_paths(list: &[ConfigValue], prefix: &mut Vec<usize>, start_offset: usize, index: &mut HashMap<String, Vec<usize>>) {
+#[derive(Clone, PartialEq, Eq)]
+enum EntryPath {
+  Top(usize),
+  Nested(Vec<usize>),
+}
+impl EntryPath {
+  fn from_slice(s: &[usize]) -> Self {
+    if s.len() == 1 { Self::Top(s[0]) } else { Self::Nested(s.to_vec()) }
+  }
+  fn as_slice(&self) -> &[usize] {
+    match self {
+      Self::Top(i) => std::slice::from_ref(i),
+      Self::Nested(v) => v.as_slice(),
+    }
+  }
+}
+
+fn index_entry_paths(list: &[ConfigValue], prefix: &mut Vec<usize>, start_offset: usize, index: &mut HashMap<String, EntryPath>) {
   for (i, item) in list.iter().enumerate() {
     prefix.push(start_offset + i);
     if let Some(id) = item.spec_id() {
-      index.entry(id.to_owned()).or_insert_with(|| prefix.clone());
+      index.entry(id.to_owned()).or_insert_with(|| EntryPath::from_slice(prefix));
     }
     if let Some(members) = group_members(item) {
       index_entry_paths(members, prefix, 0, index);
@@ -431,12 +463,15 @@ fn index_entry_paths(list: &[ConfigValue], prefix: &mut Vec<usize>, start_offset
   }
 }
 
-fn remove_subtree_paths(list: &[ConfigValue], group_path: &[usize], index: &mut HashMap<String, Vec<usize>>) {
+fn remove_subtree_paths(list: &[ConfigValue], group_path: &[usize], index: &mut HashMap<String, EntryPath>) {
   let mut stack: Vec<&[ConfigValue]> = vec![list];
   while let Some(items) = stack.pop() {
     for item in items {
       if let Some(id) = item.spec_id()
-        && index.get(id).is_some_and(|p| p.len() > group_path.len() && p.starts_with(group_path))
+        && index.get(id).is_some_and(|p| {
+          let s = p.as_slice();
+          s.len() > group_path.len() && s.starts_with(group_path)
+        })
       {
         index.remove(id);
       }
@@ -457,13 +492,13 @@ fn entry_by_path_mut<'a>(list: &'a mut [ConfigValue], path: &[usize]) -> Option<
 }
 
 fn resolve_patch_target<'a>(
-  out: &'a mut [ConfigValue], id_index: &HashMap<String, Vec<usize>>, id: &str, exp: Option<&str>, missing_fmt: &str, warnings: &mut Vec<DiagnosticWarning>,
-) -> Option<(Vec<usize>, &'a mut ConfigValue)> {
+  out: &'a mut [ConfigValue], id_index: &HashMap<String, EntryPath>, id: &str, exp: Option<&str>, missing_fmt: &str, warnings: &mut Vec<DiagnosticWarning>,
+) -> Option<(EntryPath, &'a mut ConfigValue)> {
   let Some(path) = id_index.get(id).cloned() else {
     warnings.push(DiagnosticWarning::new(missing_fmt, vec![id.to_owned()]));
     return None;
   };
-  let Some(entry) = entry_by_path_mut(out, &path) else {
+  let Some(entry) = entry_by_path_mut(out, path.as_slice()) else {
     warnings.push(DiagnosticWarning::new(missing_fmt, vec![id.to_owned()]));
     return None;
   };
@@ -476,36 +511,118 @@ fn resolve_patch_target<'a>(
   Some((path, entry))
 }
 
-fn yaml_str(s: &str) -> String {
-  let plain = !s.is_empty()
-    && s.trim() == s
-    && matches!(parse_scalar(s, true), ConfigValue::String(_))
-    && !s.starts_with(['-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`'])
-    && !s.starts_with("0x")
-    && !s.starts_with("0o")
-    && s.parse::<f64>().is_err()
-    && !s.ends_with(':')
-    && !s.contains(": ")
-    && !s.contains(" #")
-    && !s.chars().any(|c| c.is_control() || matches!(c, ',' | '[' | ']' | '{' | '}'));
-  if plain { s.to_owned() } else { serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\"")) }
+const SPACES: &str = "                                                                ";
+
+#[inline]
+fn push_indent(out: &mut String, mut n: usize) {
+  while n > 0 {
+    let chunk = n.min(SPACES.len());
+    out.push_str(&SPACES[..chunk]);
+    n -= chunk;
+  }
 }
 
-fn yaml_inline(v: &ConfigValue) -> Option<String> {
+#[inline]
+fn is_plain_yaml_str(s: &str) -> bool {
+  let bytes = s.as_bytes();
+  if bytes.is_empty() {
+    return false;
+  }
+  let first = bytes[0];
+  let last = bytes[bytes.len() - 1];
+  if first.is_ascii_whitespace() || last.is_ascii_whitespace() || last == b':' {
+    return false;
+  }
+  if s.trim() != s {
+    return false;
+  }
+  if matches!(first, b'-' | b'?' | b':' | b',' | b'[' | b']' | b'{' | b'}' | b'#' | b'&' | b'*' | b'!' | b'|' | b'>' | b'\'' | b'"' | b'%' | b'@' | b'`') {
+    return false;
+  }
+  if bytes.len() <= 5
+    && matches!(
+      s,
+      "~"
+        | "null"
+        | "Null"
+        | "NULL"
+        | "true"
+        | "True"
+        | "TRUE"
+        | "false"
+        | "False"
+        | "FALSE"
+        | ".inf"
+        | ".Inf"
+        | ".INF"
+        | "+.inf"
+        | "+.Inf"
+        | "+.INF"
+        | "-.inf"
+        | "-.Inf"
+        | "-.INF"
+        | ".nan"
+        | ".NaN"
+        | ".NAN"
+    )
+  {
+    return false;
+  }
+  if first == b'0' && bytes.len() >= 2 && matches!(bytes[1], b'x' | b'o') {
+    return false;
+  }
+  if matches!(first, b'0'..=b'9' | b'+' | b'.') && s.parse::<f64>().is_ok() {
+    return false;
+  }
+  if s.contains(": ") || s.contains(" #") {
+    return false;
+  }
+  !s.chars().any(|c| c.is_control() || matches!(c, ',' | '[' | ']' | '{' | '}'))
+}
+
+#[inline]
+fn write_yaml_str(out: &mut String, s: &str) {
+  if is_plain_yaml_str(s) {
+    out.push_str(s);
+  } else if let Ok(quoted) = serde_json::to_string(s) {
+    out.push_str(&quoted);
+  } else {
+    out.push('"');
+    out.push_str(s);
+    out.push('"');
+  }
+}
+
+#[inline]
+fn is_yaml_inline(v: &ConfigValue) -> bool {
   match v {
-    ConfigValue::Null => Some("null".into()),
-    ConfigValue::Bool(b) => Some(b.to_string()),
-    ConfigValue::Int(i) => Some(i.to_string()),
-    ConfigValue::Float(f) if f.is_nan() => Some(".nan".into()),
-    ConfigValue::Float(f) if f.is_infinite() => Some(if f.is_sign_positive() { ".inf" } else { "-.inf" }.into()),
-    ConfigValue::Float(f) => {
-      let s = f.to_string();
-      Some(if s.contains(['.', 'e', 'E']) { s } else { format!("{s}.0") })
+    ConfigValue::Null | ConfigValue::Bool(_) | ConfigValue::Int(_) | ConfigValue::Float(_) | ConfigValue::String(_) => true,
+    ConfigValue::Array(a) => a.is_empty(),
+    ConfigValue::Object(m) => m.is_empty(),
+  }
+}
+
+#[inline]
+fn write_yaml_inline(out: &mut String, v: &ConfigValue) {
+  match v {
+    ConfigValue::Null => out.push_str("null"),
+    ConfigValue::Bool(true) => out.push_str("true"),
+    ConfigValue::Bool(false) => out.push_str("false"),
+    ConfigValue::Int(i) => {
+      let _ = write!(out, "{i}");
     }
-    ConfigValue::String(s) => Some(yaml_str(s)),
-    ConfigValue::Array(a) if a.is_empty() => Some("[]".into()),
-    ConfigValue::Object(m) if m.is_empty() => Some("{}".into()),
-    _ => None,
+    ConfigValue::Float(f) if f.is_nan() => out.push_str(".nan"),
+    ConfigValue::Float(f) if f.is_infinite() => out.push_str(if f.is_sign_positive() { ".inf" } else { "-.inf" }),
+    ConfigValue::Float(f) => {
+      let start = out.len();
+      let _ = write!(out, "{f}");
+      if !out.as_bytes()[start..].iter().any(|&b| matches!(b, b'.' | b'e' | b'E')) {
+        out.push_str(".0");
+      }
+    }
+    ConfigValue::String(s) => write_yaml_str(out, s),
+    ConfigValue::Array(_) => out.push_str("[]"),
+    ConfigValue::Object(_) => out.push_str("{}"),
   }
 }
 
@@ -515,35 +632,59 @@ fn write_yaml(out: &mut String, val: &ConfigValue, indent: usize) {
 
 fn write_yaml_depth(out: &mut String, val: &ConfigValue, indent: usize, depth: usize) {
   if depth > crate::MAX_EVAL_DEPTH {
-    let _ = writeln!(out, "{:indent$}null", "");
+    push_indent(out, indent);
+    out.push_str("null\n");
     return;
   }
-  if let Some(s) = yaml_inline(val) {
-    let _ = writeln!(out, "{:indent$}{s}", "");
+  if is_yaml_inline(val) {
+    push_indent(out, indent);
+    write_yaml_inline(out, val);
+    out.push('\n');
     return;
   }
-  let write_kv = |out: &mut String, pfx: &str, k: &str, v: &ConfigValue, next_ind: usize| match yaml_inline(v) {
-    Some(s) => {
-      let _ = writeln!(out, "{pfx}{}: {s}", yaml_str(k));
-    }
-    None => {
-      let _ = writeln!(out, "{pfx}{}:", yaml_str(k));
-      write_yaml_depth(out, v, next_ind, depth + 1);
-    }
-  };
   match val {
-    ConfigValue::Object(es) => es.iter().for_each(|(k, v)| write_kv(out, &format!("{:indent$}", ""), k, v, indent + 2)),
+    ConfigValue::Object(es) => {
+      for (k, v) in es {
+        push_indent(out, indent);
+        write_yaml_str(out, k);
+        if is_yaml_inline(v) {
+          out.push_str(": ");
+          write_yaml_inline(out, v);
+          out.push('\n');
+        } else {
+          out.push_str(":\n");
+          write_yaml_depth(out, v, indent + 2, depth + 1);
+        }
+      }
+    }
     ConfigValue::Array(xs) => {
       for item in xs {
-        if let Some(s) = yaml_inline(item) {
-          let _ = writeln!(out, "{:indent$}- {s}", "");
+        if is_yaml_inline(item) {
+          push_indent(out, indent);
+          out.push_str("- ");
+          write_yaml_inline(out, item);
+          out.push('\n');
         } else if let ConfigValue::Object(es) = item {
           for (i, (k, v)) in es.iter().enumerate() {
-            let pfx = if i == 0 { format!("{:indent$}- ", "") } else { format!("{:pad$}", "", pad = indent + 2) };
-            write_kv(out, &pfx, k, v, indent + 4);
+            if i == 0 {
+              push_indent(out, indent);
+              out.push_str("- ");
+            } else {
+              push_indent(out, indent + 2);
+            }
+            write_yaml_str(out, k);
+            if is_yaml_inline(v) {
+              out.push_str(": ");
+              write_yaml_inline(out, v);
+              out.push('\n');
+            } else {
+              out.push_str(":\n");
+              write_yaml_depth(out, v, indent + 4, depth + 1);
+            }
           }
         } else {
-          let _ = writeln!(out, "{:indent$}-", "");
+          push_indent(out, indent);
+          out.push_str("-\n");
           write_yaml_depth(out, item, indent + 2, depth + 1);
         }
       }

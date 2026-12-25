@@ -116,15 +116,27 @@ pub(crate) enum ParamVals {
 #[cfg(not(target_arch = "wasm32"))]
 impl ParamVals {
   #[inline]
+  pub(crate) fn from_iter_exact(len: usize, mut iter: impl Iterator<Item = ParamVal>) -> Self {
+    if len <= 4 {
+      let mut buf = [ParamVal::Empty, ParamVal::Empty, ParamVal::Empty, ParamVal::Empty];
+      let mut n = 0u8;
+      for v in iter.by_ref().take(4) {
+        buf[n as usize] = v;
+        n += 1;
+      }
+      Self::Inline { buf, len: n }
+    } else {
+      let mut v = Vec::with_capacity(len);
+      v.extend(iter);
+      Self::Heap(v)
+    }
+  }
+  #[inline]
   fn as_slice(&self) -> &[ParamVal] {
     match self {
       Self::Inline { buf, len } => &buf[..*len as usize],
       Self::Heap(v) => v.as_slice(),
     }
-  }
-  #[inline]
-  fn get(&self, idx: usize) -> Option<&ParamVal> {
-    self.as_slice().get(idx)
   }
 }
 
@@ -144,16 +156,18 @@ impl MatchedParams {
     {
       return Some(w.as_str(path));
     }
-    self.names.iter().enumerate().rev().find(|(_, n)| n.as_ref() == key).and_then(|(i, _)| self.vals.get(i).map(|v| v.as_str(path)))
+    let vals = self.vals.as_slice();
+    self.names.iter().enumerate().rev().find(|(_, n)| n.as_ref() == key).and_then(|(i, _)| vals.get(i).map(|v| v.as_str(path)))
   }
   fn for_each_named<'a>(&'a self, path: &'a str, mut f: impl FnMut(&'a str, &'a str)) {
     let wn = self.wildcard_name.as_deref();
+    let vals = self.vals.as_slice();
     for (i, name) in self.names.iter().enumerate() {
       let k = name.as_ref();
       if (wn == Some(k) && self.wildcard.is_some()) || self.names[i + 1..].iter().any(|later| later.as_ref() == k) {
         continue;
       }
-      if let Some(v) = self.vals.get(i) {
+      if let Some(v) = vals.get(i) {
         f(k, v.as_str(path));
       }
     }
@@ -257,9 +271,24 @@ impl Request {
   }
   pub fn has_valid_target(&self) -> bool {
     let (m, t) = (self.method(), self.url());
-    if t.is_empty() || t.bytes().any(|c| c <= 0x20 || c >= 0x7f || matches!(c, b'#' | b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}')) || cordis_http::decode_percent_strict(t).is_err()
-    {
+    let bytes = t.as_bytes();
+    if bytes.is_empty() {
       return false;
+    }
+    let mut has_pct = false;
+    for &c in bytes {
+      if c <= 0x20 || c >= 0x7f || matches!(c, b'#' | b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}') {
+        return false;
+      }
+      if c == b'%' {
+        has_pct = true;
+      }
+    }
+    if has_pct && cordis_http::decode_percent_strict(t).is_err() {
+      return false;
+    }
+    if bytes[0] == b'/' && !m.eq_ignore_ascii_case("CONNECT") {
+      return true;
     }
     if t == "*" {
       return m.eq_ignore_ascii_case("OPTIONS");
@@ -267,7 +296,7 @@ impl Request {
     if m.eq_ignore_ascii_case("CONNECT") {
       return !t.contains(['/', '?', '@']) && t.rsplit_once(':').is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok());
     }
-    t.starts_with('/') || url::Url::parse(t).is_ok_and(|u| u.has_host() && !u.authority().contains('@'))
+    url::Url::parse(t).is_ok_and(|u| u.has_host() && !u.authority().contains('@'))
   }
   impl_delegators! {
     pub fn method(&self) -> &str => &self.inner.method;

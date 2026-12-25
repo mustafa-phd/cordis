@@ -56,33 +56,115 @@ pub(crate) type BindingsArc = Arc<BTreeMap<String, LogValue>>;
 pub struct Bindings {
   parent: BindingsArc,
   overlay: Vec<(String, LogValue)>,
+  #[cfg(feature = "json")]
+  parent_clean_floats: bool,
 }
 impl Bindings {
   pub fn from_parent(parent: BindingsArc) -> Self {
-    Self { parent, overlay: Vec::new() }
+    Self {
+      parent,
+      overlay: Vec::new(),
+      #[cfg(feature = "json")]
+      parent_clean_floats: false,
+    }
   }
-  pub(crate) fn with_overlay<K: Into<String>>(parent: BindingsArc, extra: impl IntoIterator<Item = (K, LogValue)>) -> Self {
+  pub(crate) fn from_parent_hint(parent: BindingsArc, parent_clean_floats: bool) -> Self {
+    #[cfg(not(feature = "json"))]
+    let _ = parent_clean_floats;
+    Self {
+      parent,
+      overlay: Vec::new(),
+      #[cfg(feature = "json")]
+      parent_clean_floats,
+    }
+  }
+  pub(crate) fn with_overlay_hint<K: Into<String>>(parent: BindingsArc, parent_clean_floats: bool, extra: impl IntoIterator<Item = (K, LogValue)>) -> Self {
     let mut items: Vec<(String, LogValue)> = extra.into_iter().map(|(k, v)| (k.into(), v)).collect();
-    if items.is_empty() {
-      return Self::from_parent(parent);
-    }
-    if items.len() > 1 {
-      items.sort_by(|a, b| a.0.cmp(&b.0));
-      items.dedup_by(|later, earlier| {
-        let eq = later.0 == earlier.0;
-        if eq {
-          std::mem::swap(earlier, later);
+    match items.len() {
+      0 => return Self::from_parent_hint(parent, parent_clean_floats),
+      1 => {}
+      2 => match items[0].0.cmp(&items[1].0) {
+        std::cmp::Ordering::Less => {}
+        std::cmp::Ordering::Greater => items.swap(0, 1),
+        std::cmp::Ordering::Equal => {
+          items.swap_remove(0);
         }
-        eq
-      });
+      },
+      _ => {
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        items.dedup_by(|later, earlier| {
+          let eq = later.0 == earlier.0;
+          if eq {
+            std::mem::swap(earlier, later);
+          }
+          eq
+        });
+      }
     }
-    Self { parent, overlay: items }
+    #[cfg(not(feature = "json"))]
+    let _ = parent_clean_floats;
+    Self {
+      parent,
+      overlay: items,
+      #[cfg(feature = "json")]
+      parent_clean_floats,
+    }
+  }
+  pub(crate) fn for_each_entry(&self, mut f: impl FnMut(&str, &LogValue)) {
+    if self.overlay.is_empty() {
+      for (k, v) in self.parent.iter() {
+        f(k.as_str(), v);
+      }
+      return;
+    }
+    if self.parent.is_empty() {
+      for (k, v) in &self.overlay {
+        f(k.as_str(), v);
+      }
+      return;
+    }
+    let mut p_iter = self.parent.iter();
+    let mut o_iter = self.overlay.iter();
+    let mut p_cur = p_iter.next();
+    let mut o_cur = o_iter.next();
+    while let (Some((pk, pv)), Some((ok, ov))) = (p_cur, o_cur) {
+      match pk.as_str().cmp(ok.as_str()) {
+        std::cmp::Ordering::Less => {
+          f(pk.as_str(), pv);
+          p_cur = p_iter.next();
+        }
+        std::cmp::Ordering::Greater => {
+          f(ok.as_str(), ov);
+          o_cur = o_iter.next();
+        }
+        std::cmp::Ordering::Equal => {
+          f(ok.as_str(), ov);
+          p_cur = p_iter.next();
+          o_cur = o_iter.next();
+        }
+      }
+    }
+    if let Some((pk, pv)) = p_cur {
+      f(pk.as_str(), pv);
+      for (k, v) in p_iter {
+        f(k.as_str(), v);
+      }
+    }
+    if let Some((ok, ov)) = o_cur {
+      f(ok.as_str(), ov);
+      for (k, v) in o_iter {
+        f(k.as_str(), v);
+      }
+    }
   }
   #[cfg(feature = "json")]
   pub(crate) fn has_non_finite_float(&self) -> bool {
     let is_bad = |v: &LogValue| matches!(v, LogValue::Float(f) if !f.is_finite());
     if self.overlay.iter().any(|(_, v)| is_bad(v)) {
       return true;
+    }
+    if self.parent_clean_floats || self.parent.is_empty() {
+      return false;
     }
     if self.overlay.is_empty() {
       return self.parent.values().any(is_bad);
@@ -114,22 +196,6 @@ impl Bindings {
   }
   pub fn iter(&self) -> BindingsIter<'_> {
     BindingsIter { parent: self.parent.iter().peekable(), overlay: self.overlay.iter().peekable() }
-  }
-  #[inline]
-  pub(crate) fn for_each(&self, mut f: impl FnMut(&str, &LogValue)) {
-    if self.overlay.is_empty() {
-      for (k, v) in self.parent.iter() {
-        f(k.as_str(), v);
-      }
-    } else if self.parent.is_empty() {
-      for (k, v) in &self.overlay {
-        f(k.as_str(), v);
-      }
-    } else {
-      for (k, v) in self.iter() {
-        f(k, v);
-      }
-    }
   }
 }
 
@@ -172,7 +238,11 @@ impl PartialEq for Bindings {
 }
 impl From<BTreeMap<String, LogValue>> for Bindings {
   fn from(map: BTreeMap<String, LogValue>) -> Self {
-    Self::from_parent(Arc::new(map))
+    #[cfg(feature = "json")]
+    let clean = !map.values().any(|v| matches!(v, LogValue::Float(f) if !f.is_finite()));
+    #[cfg(not(feature = "json"))]
+    let clean = true;
+    Self::from_parent_hint(Arc::new(map), clean)
   }
 }
 impl From<BindingsArc> for Bindings {

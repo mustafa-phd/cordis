@@ -1,26 +1,27 @@
 use crate::{
   error::SsrError,
-  escape::{write_attr, write_escaped_attr, write_escaped_text},
-  head::{HeadCollector, HeadKey, collect_link_headers_from_nodes},
+  escape::{escape_text, write_attr, write_escaped_attr, write_escaped_text},
+  head::{HeadCollector, HeadKeySet, collect_link_headers_from_nodes},
   html::{Attrs, ClientDirective, Html, raw},
-  response::{ErrorFallback, ErrorMode, NoncePolicy, RenderOptions, ResponseMeta, StreamingMode, await_timeout, require_script_nonce},
+  response::{DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_SUSPENSE_BOUNDARIES, ErrorFallback, ErrorMode, NoncePolicy, RenderOptions, ResponseMeta, StreamingMode, TimeoutFuture, require_script_nonce},
   sanitize::{AttrKind, classify_attr, classify_tag, has_ascii_prefix, is_blocked_fragment_id, is_rawtext_or_rcdata_tag, lower_ascii, sanitize_url_slice, visit_sanitized_srcset_attr},
-  scan::find_raw_tag_close,
+  scan::find_head_close,
   template_scan::TemplateScanState,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use futures_util::{
-  FutureExt,
   future::BoxFuture,
-  stream::{FuturesUnordered, Stream, StreamExt, unfold},
+  stream::{FuturesUnordered, Stream, StreamExt},
 };
 use std::{
   borrow::Cow,
-  collections::{BTreeSet, HashMap, HashSet, VecDeque},
+  collections::{HashSet, VecDeque},
   fmt::{self, Write as _},
+  future::Future,
   pin::Pin,
   prelude::v1::*,
+  task::{Context, Poll},
   time::Duration,
 };
 
@@ -37,7 +38,81 @@ type To = (Option<Duration>, Deadline);
 type SuspFut = BoxFuture<'static, Result<Html, SsrError>>;
 type PendItem = (u64, Option<Html>, SuspFut);
 type Pend = (Vec<PendItem>, u64);
-type InFlight = FuturesUnordered<BoxFuture<'static, (u64, Result<Html, SsrError>)>>;
+
+struct PendingBoundary {
+  id: u64,
+  fut: TimeoutFuture<SuspFut>,
+}
+
+impl Future for PendingBoundary {
+  type Output = (u64, Result<Html, SsrError>);
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    Pin::new(&mut self.fut).poll(cx).map(|res| (self.id, res))
+  }
+}
+
+const IN_FLIGHT_SMALL_CAP: usize = 16;
+
+enum InFlight {
+  Small(Vec<PendingBoundary>),
+  Large(FuturesUnordered<PendingBoundary>),
+}
+
+impl Default for InFlight {
+  fn default() -> Self {
+    Self::Small(Vec::new())
+  }
+}
+
+impl InFlight {
+  fn new() -> Self {
+    Self::default()
+  }
+  fn is_empty(&self) -> bool {
+    match self {
+      Self::Small(v) => v.is_empty(),
+      Self::Large(f) => f.is_empty(),
+    }
+  }
+  fn push(&mut self, item: PendingBoundary) {
+    match self {
+      Self::Small(v) if v.len() < IN_FLIGHT_SMALL_CAP => v.push(item),
+      Self::Small(v) => {
+        let f = FuturesUnordered::new();
+        for b in v.drain(..) {
+          f.push(b);
+        }
+        f.push(item);
+        *self = Self::Large(f);
+      }
+      Self::Large(f) => f.push(item),
+    }
+  }
+  fn poll_next_item(&mut self, cx: &mut Context<'_>) -> Poll<Option<(u64, Result<Html, SsrError>)>> {
+    match self {
+      Self::Small(v) => {
+        if v.is_empty() {
+          return Poll::Ready(None);
+        }
+        for i in 0..v.len() {
+          if let Poll::Ready(res) = Pin::new(&mut v[i]).poll(cx) {
+            v.swap_remove(i);
+            return Poll::Ready(Some(res));
+          }
+        }
+        Poll::Pending
+      }
+      Self::Large(f) => Pin::new(f).poll_next(cx),
+    }
+  }
+}
+
+impl Stream for InFlight {
+  type Item = (u64, Result<Html, SsrError>);
+  fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    self.get_mut().poll_next_item(cx)
+  }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn remaining(to: To) -> Option<Duration> {
@@ -177,7 +252,7 @@ where
   I::IntoIter: DoubleEndedIterator + ExactSizeIterator,
 {
   let it = v.into_iter();
-  let mut st = Vec::with_capacity(it.len());
+  let mut st = Vec::with_capacity(it.len().max(16));
   st.extend(it.rev().map(Frame::Node));
   walk(&mut st, o, h, t, Mode::Ooo(p), has_island, budget);
 }
@@ -240,6 +315,7 @@ fn emit_suspense_placeholder(tmpl: &mut Option<&mut TemplateScanState>, out: &mu
 }
 
 fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>, mut tmpl: Option<&mut TemplateScanState>, mut mode: Mode<'_>, has_island: &mut bool, budget: &mut WalkBudget) {
+  let track_rawtext = matches!(mode, Mode::Ooo(Some(_)));
   let (mut rawtext_depth, mut scratch) = (0usize, String::new());
   while let Some(f) = st.pop() {
     if !budget.check_bytes(out.len()) {
@@ -247,7 +323,7 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
     }
     match f {
       Frame::Close(t) => {
-        if is_rawtext_or_rcdata_tag(t) {
+        if track_rawtext && is_rawtext_or_rcdata_tag(t) {
           rawtext_depth = rawtext_depth.saturating_sub(1);
         }
         emit_tpl(&mut tmpl, out, &mut scratch, |s| !is_template_scan_special_tag(t) && s.is_root_html_data(), |o| o.extend(["</", t, ">"]));
@@ -318,7 +394,7 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
               }
             } else {
               if !skip_close {
-                if flags.is_rawtext_or_rcdata() {
+                if track_rawtext && flags.is_rawtext_or_rcdata() {
                   rawtext_depth += 1;
                 }
                 st.push(Frame::Close(tag));
@@ -384,25 +460,38 @@ fn assemble_head(pre: Option<String>, close_tag: Option<&'static str>, mut head:
     Some(mut p) => {
       let close_len = close_tag.map_or(0, |t| t.len() + 3);
       let prefix_len = p.len() + head.len() + close_len;
-      if prefix_len <= 512 && post.capacity() >= prefix_len + post.len() + extra {
-        let mut buf = [0u8; 512];
-        let mut n = 0;
-        buf[n..n + p.len()].copy_from_slice(p.as_bytes());
-        n += p.len();
-        buf[n..n + head.len()].copy_from_slice(head.as_bytes());
-        n += head.len();
-        if let Some(tag) = close_tag {
-          buf[n..n + 2].copy_from_slice(b"</");
-          n += 2;
-          buf[n..n + tag.len()].copy_from_slice(tag.as_bytes());
-          n += tag.len();
-          buf[n] = b'>';
-          n += 1;
-        }
-        if let Ok(prefix) = std::str::from_utf8(&buf[..n]) {
-          post.insert_str(0, prefix);
+      if post.capacity() >= prefix_len + post.len() + extra {
+        if head.is_empty() && close_tag.is_none() {
+          post.insert_str(0, &p);
           return post;
         }
+        if prefix_len <= 1024 {
+          let mut buf = [0u8; 1024];
+          let mut n = 0;
+          buf[n..n + p.len()].copy_from_slice(p.as_bytes());
+          n += p.len();
+          buf[n..n + head.len()].copy_from_slice(head.as_bytes());
+          n += head.len();
+          if let Some(tag) = close_tag {
+            buf[n..n + 2].copy_from_slice(b"</");
+            n += 2;
+            buf[n..n + tag.len()].copy_from_slice(tag.as_bytes());
+            n += tag.len();
+            buf[n] = b'>';
+            n += 1;
+          }
+          if let Ok(prefix) = std::str::from_utf8(&buf[..n]) {
+            post.insert_str(0, prefix);
+            return post;
+          }
+        }
+        p.reserve(head.len() + close_len);
+        p.push_str(&head);
+        if let Some(tag) = close_tag {
+          p.extend(["</", tag, ">"]);
+        }
+        post.insert_str(0, &p);
+        return post;
       }
       p.reserve_exact(head.len() + close_len + post.len() + extra);
       p.push_str(&head);
@@ -416,16 +505,26 @@ fn assemble_head(pre: Option<String>, close_tag: Option<&'static str>, mut head:
       post.reserve(extra);
       post
     }
-    None => match find_raw_tag_close(&post, "head").map_or(0, |(p, _)| p) {
-      0 => {
-        head.reserve_exact(post.len() + extra);
-        head.push_str(&post);
-        head
+    None => match find_head_close(&post) {
+      None | Some(0) => {
+        if post.capacity() >= post.len() + head.len() + extra {
+          post.insert_str(0, &head);
+          post
+        } else {
+          head.reserve_exact(post.len() + extra);
+          head.push_str(&post);
+          head
+        }
       }
-      s => {
-        let mut o = String::with_capacity(post.len() + head.len() + extra);
-        o.extend([&post[..s], &head, &post[s..]]);
-        o
+      Some(s) => {
+        if post.capacity() >= post.len() + head.len() + extra {
+          post.insert_str(s, &head);
+          post
+        } else {
+          let mut o = String::with_capacity(post.len() + head.len() + extra);
+          o.extend([&post[..s], &head, &post[s..]]);
+          o
+        }
       }
     },
   }
@@ -487,10 +586,10 @@ where
 struct StreamCore {
   nid: u64,
   inf: InFlight,
-  err_fbs: HashMap<u64, Html>,
-  em: HashSet<HeadKey>,
-  head_keys: HashSet<HeadKey>,
-  head_slots: HashSet<u64>,
+  err_fbs: Vec<(u64, Html)>,
+  em: HeadKeySet,
+  head_keys: HeadKeySet,
+  head_slots: Vec<u64>,
   emitted_links: HashSet<String>,
   link_headers: Vec<String>,
   island_emitted: bool,
@@ -535,7 +634,7 @@ impl StreamCore {
     self.check_total(self.emitted_bytes)
   }
   fn synthesize_links(&mut self, nodes: &[Html]) {
-    if !self.emit_link_headers {
+    if !self.emit_link_headers || nodes.is_empty() {
       return;
     }
     collect_link_headers_from_nodes(nodes, &mut self.emitted_links, |hdr| {
@@ -544,23 +643,38 @@ impl StreamCore {
       }
     });
   }
-  fn spawn(&mut self, ps: Vec<PendItem>, mut act: Option<&mut BTreeSet<u64>>) {
+  fn spawn(&mut self, ps: Vec<PendItem>, mut act: Option<&mut Vec<u64>>) {
+    if ps.is_empty() {
+      return;
+    }
     let to = self.to;
+    let rem = remaining(to);
     for (id, err_fb, content) in ps {
       if let Some(a) = act.as_deref_mut() {
-        a.insert(id);
+        a.push(id);
       }
       if let Some(efb) = err_fb {
-        self.err_fbs.insert(id, efb);
+        self.err_fbs.push((id, efb));
       }
-      self.inf.push(async move { (id, await_timeout(content, to.0, remaining(to), "boundary", id).await) }.boxed());
+      self.inf.push(PendingBoundary { id, fut: TimeoutFuture::new(content, to.0, rem, "boundary", id) });
     }
+  }
+  fn take_err_fb(&mut self, id: u64) -> Option<Html> {
+    self.err_fbs.iter().position(|(k, _)| *k == id).map(|i| self.err_fbs.swap_remove(i).1)
   }
   fn mark_head_slots(&mut self, items: &[PendItem]) {
     self.head_slots.extend(items.iter().map(|&(id, _, _)| id));
   }
+  fn remove_head_slot(&mut self, id: u64) -> bool {
+    if let Some(i) = self.head_slots.iter().position(|&k| k == id) {
+      self.head_slots.swap_remove(i);
+      true
+    } else {
+      false
+    }
+  }
   fn filter_head_slot(&mut self, id: u64, mut body: Html) -> (Html, bool) {
-    let is_head = self.head_slots.remove(&id);
+    let is_head = self.remove_head_slot(id);
     if is_head {
       body = HeadCollector::filter_resolved(body, &mut self.head_keys, &mut self.em);
     }
@@ -575,7 +689,16 @@ struct OooMode {
   queued: Option<Result<String, SsrError>>,
   tail: Option<String>,
   open: String,
-  act: BTreeSet<u64>,
+  act: Vec<u64>,
+}
+
+struct HeadFlushPending {
+  hq: VecDeque<Seg>,
+  head_html: String,
+  pre: Option<String>,
+  close_tag: Option<&'static str>,
+  is_final: bool,
+  deferred_strict: Option<(u64, SsrError)>,
 }
 
 #[derive(Default)]
@@ -586,15 +709,31 @@ struct InOrderMode {
   flushed: bool,
   next_head_id: u64,
   has_island: bool,
-  head_tmpl: Option<Box<TemplateScanState>>,
-  ready: HashMap<u64, Result<Vec<Seg>, SsrError>>,
+  head_tmpl: Option<TemplateScanState>,
+  ready: Vec<(u64, Result<Vec<Seg>, SsrError>)>,
   buffered_bytes: usize,
   limit_err: Option<SsrError>,
+  head_flush: Option<HeadFlushPending>,
 }
+
+impl InOrderMode {
+  fn take_ready(&mut self, id: u64) -> Option<Result<Vec<Seg>, SsrError>> {
+    self.ready.iter().position(|(k, _)| *k == id).map(|i| self.ready.swap_remove(i).1)
+  }
+  fn insert_ready(&mut self, id: u64, entry: Result<Vec<Seg>, SsrError>) {
+    if let Some(slot) = self.ready.iter_mut().find(|(k, _)| *k == id) {
+      slot.1 = entry;
+    } else {
+      self.ready.push((id, entry));
+    }
+  }
+}
+
+type HeadFlushResult = Result<(Option<String>, bool, Option<(u64, SsrError)>), SsrError>;
 
 enum EngineMode {
   Ooo(OooMode),
-  InOrder(InOrderMode),
+  InOrder(Box<InOrderMode>),
   Done,
 }
 
@@ -630,11 +769,11 @@ impl StreamEngine {
   }
 
   fn init_ooo(mut html: Html, opts: &RenderOptions, start_id: u64, to: To) -> Self {
-    let fail = |e| Self { core: StreamCore::default(), mode: EngineMode::Ooo(OooMode { queued: Some(Err(e)), tail: None, open: String::new(), act: BTreeSet::new() }) };
+    let fail = |e| Self { core: StreamCore::default(), mode: EngineMode::Ooo(OooMode { queued: Some(Err(e)), tail: None, open: String::new(), act: Vec::new() }) };
     if let Html::Raw(ref mut s) = html {
       let mut core = StreamCore::new(opts, start_id, false, to);
       return match core.account_bytes(s.len()) {
-        Ok(()) => Self { core, mode: EngineMode::Ooo(OooMode { queued: (!s.is_empty()).then(|| Ok(std::mem::take(s).into_owned())), tail: None, open: String::new(), act: BTreeSet::new() }) },
+        Ok(()) => Self { core, mode: EngineMode::Ooo(OooMode { queued: (!s.is_empty()).then(|| Ok(std::mem::take(s).into_owned())), tail: None, open: String::new(), act: Vec::new() }) },
         Err(e) => fail(e),
       };
     }
@@ -661,7 +800,7 @@ impl StreamEngine {
     if pending.is_empty() {
       let mut init = assemble_head(hs.pre, None, head_html, shell, 0);
       return match maybe_append_island_runtime(&mut init, has_island, opts.nonce.as_deref(), opts.nonce_policy).and_then(|()| check_max_bytes(init.len(), opts.max_output_bytes)) {
-        Ok(()) => Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), tail: None, open: String::new(), act: BTreeSet::new() }) },
+        Ok(()) => Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), tail: None, open: String::new(), act: Vec::new() }) },
         Err(e) => fail(e),
       };
     }
@@ -681,14 +820,14 @@ impl StreamEngine {
     if let Err(e) = core.account_bytes(init.len()) {
       return fail(e);
     }
-    let mut act = BTreeSet::new();
+    let mut act = Vec::with_capacity(pending.len());
     core.spawn(pending, Some(&mut act));
     Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), tail, open, act }) }
   }
 
   fn init_in_order(html: Html, opts: &RenderOptions, start_id: u64, to: To) -> Self {
     let cap = initial_capacity(&html);
-    let mut engine = Self { core: StreamCore::new(opts, start_id, false, to), mode: EngineMode::InOrder(InOrderMode::default()) };
+    let mut engine = Self { core: StreamCore::new(opts, start_id, false, to), mode: EngineMode::InOrder(Box::default()) };
     match engine.walk_in_order(html, 0, false, cap) {
       Ok(segs) => {
         if engine.core.emit_link_headers {
@@ -737,12 +876,12 @@ impl StreamEngine {
     let _ = write!(out, "{open}$cordisRC({id})</script>");
   }
 
-  fn abort(mut self, e: SsrError) -> Option<(Result<String, SsrError>, Self)> {
+  fn abort_in_place(&mut self, e: SsrError) -> Poll<Option<Result<String, SsrError>>> {
     self.core.inf = InFlight::new();
     self.core.err_fbs.clear();
     self.core.head_slots.clear();
     self.mode = EngineMode::Done;
-    Some((Err(e), self))
+    Poll::Ready(Some(Err(e)))
   }
 
   fn walk_in_order(&mut self, html: Html, extra_base: usize, is_head: bool, cap: usize) -> Result<Vec<Seg>, SsrError> {
@@ -813,7 +952,7 @@ impl StreamEngine {
               let hid = io.next_head_id;
               io.next_head_id += 1;
               let _ = write!(out, "<template id=\"cordis-head-{hid}\">");
-              io.head_tmpl = Some(Box::new(TemplateScanState::default()));
+              io.head_tmpl = Some(TemplateScanState::default());
               Some(Seg::CloseHeadTemplate(hid))
             };
             if let Err(e) = self.enqueue_walk(q, nodes, out.len(), hoist_head, extra) {
@@ -852,20 +991,20 @@ impl StreamEngine {
             return DrainStop::FatalErr(e);
           }
         }
-        Seg::Slot(id) => match self.io_mut().ready.remove(&id) {
+        Seg::Slot(id) => match self.io_mut().take_ready(id) {
           Some(Err(e @ SsrError::Limit(_))) => return DrainStop::FatalErr(e),
           Some(Err(e)) if self.core.mode == ErrorMode::Strict => return DrainStop::StrictErr(id, e),
           Some(Err(e)) => {
-            if let Some(node) = self.core.err_fbs.remove(&id) {
+            if let Some(node) = self.core.take_err_fb(id) {
               let (node, _) = self.core.filter_head_slot(id, node);
               let mut budget = self.core.budget(self.io().buffered_bytes.saturating_add(self.io().hs.pre_len()));
               let EngineMode::InOrder(io) = &mut self.mode else { unreachable!() };
-              walk_v([node], out, None, io.head_tmpl.as_deref_mut(), None, &mut io.has_island, &mut budget);
+              walk_v([node], out, None, io.head_tmpl.as_mut(), None, &mut io.has_island, &mut budget);
               if let Some(le) = budget.err.take() {
                 return DrainStop::FatalErr(le);
               }
             } else {
-              self.core.head_slots.remove(&id);
+              self.core.remove_head_slot(id);
               let fb = self.core.fallback_html(&e);
               if let Some(tmpl) = self.io_mut().head_tmpl.as_mut() {
                 tmpl.push_raw(&fb, out);
@@ -875,7 +1014,7 @@ impl StreamEngine {
             }
           }
           Some(Ok(segs)) => {
-            self.core.err_fbs.remove(&id);
+            self.core.take_err_fb(id);
             prepend(q, segs);
           }
           None => {
@@ -888,8 +1027,7 @@ impl StreamEngine {
     self.check_in_order_limit(out.len()).map_or(DrainStop::Done, DrainStop::FatalErr)
   }
 
-  async fn poll_in_order(&mut self) -> Result<bool, SsrError> {
-    let Some((id, res)) = self.core.inf.next().await else { return Ok(false) };
+  fn record_resolved_in_order(&mut self, id: u64, res: Result<Html, SsrError>) -> Result<(), SsrError> {
     let out_len = self.io().out.len();
     let entry = match res {
       Ok(node) => {
@@ -906,7 +1044,13 @@ impl StreamEngine {
       }
       Err(e) => Err(e),
     };
-    self.io_mut().ready.insert(id, entry);
+    self.io_mut().insert_ready(id, entry);
+    Ok(())
+  }
+
+  async fn poll_in_order(&mut self) -> Result<bool, SsrError> {
+    let Some((id, res)) = self.core.inf.next().await else { return Ok(false) };
+    self.record_resolved_in_order(id, res)?;
     Ok(true)
   }
 
@@ -921,36 +1065,7 @@ impl StreamEngine {
     }
   }
 
-  async fn flush_head(&mut self, is_final: bool) -> Result<Option<String>, SsrError> {
-    let (nodes, pre, close_tag, out_len) = {
-      let EngineMode::InOrder(io) = &mut self.mode else { unreachable!() };
-      (std::mem::take(&mut io.hs.hoisted).drain_keys(&mut self.core.em, &mut self.core.head_keys), io.hs.pre.take(), io.hs.close_tag.take(), io.out.len())
-    };
-    let pre_len = pre.as_ref().map_or(0, String::len).saturating_add(close_tag.map_or(0, |t| t.len() + 3));
-    self.core.synthesize_links(&nodes);
-    let mut head_html = String::new();
-    if !nodes.is_empty() {
-      if !nodes.iter().any(tree_has_async) {
-        let base = self.io().buffered_bytes.saturating_add(pre_len).saturating_add(out_len);
-        let mut budget = self.core.budget(base);
-        let EngineMode::InOrder(io) = &mut self.mode else { unreachable!() };
-        walk_v(nodes, &mut head_html, None, None, None, &mut io.has_island, &mut budget);
-        if let Some(e) = budget.err.take() {
-          return Err(e);
-        }
-      } else {
-        let mut segs = self.walk_in_order(Html::Fragment(nodes), pre_len.saturating_add(out_len), true, 0)?;
-        if segs.len() == 1 && matches!(segs.first(), Some(Seg::Html(_))) {
-          if let Some(Seg::Html(h)) = segs.pop() {
-            head_html = h;
-          }
-        } else {
-          self.io_mut().buffered_bytes = self.io().buffered_bytes.saturating_add(segs_bytes(&segs));
-          let mut hq = VecDeque::from(segs);
-          self.drain_to_completion(&mut hq, &mut head_html, false).await?;
-        }
-      }
-    }
+  fn finish_head_chunk(&mut self, pre: Option<String>, close_tag: Option<&'static str>, head_html: String, is_final: bool) -> Result<Option<String>, SsrError> {
     let (has_island, out) = {
       let io = self.io_mut();
       (io.has_island, std::mem::take(&mut io.out))
@@ -968,6 +1083,29 @@ impl StreamEngine {
     Ok(chunk)
   }
 
+  async fn flush_head(&mut self, is_final: bool) -> Result<Option<String>, SsrError> {
+    let (nodes, pre, close_tag, out_len) = {
+      let EngineMode::InOrder(io) = &mut self.mode else { unreachable!() };
+      (std::mem::take(&mut io.hs.hoisted).drain_keys(&mut self.core.em, &mut self.core.head_keys), io.hs.pre.take(), io.hs.close_tag.take(), io.out.len())
+    };
+    let pre_len = pre.as_ref().map_or(0, String::len).saturating_add(close_tag.map_or(0, |t| t.len() + 3));
+    self.core.synthesize_links(&nodes);
+    let mut head_html = String::new();
+    if !nodes.is_empty() {
+      let mut segs = self.walk_in_order(Html::Fragment(nodes), pre_len.saturating_add(out_len), true, 0)?;
+      if segs.len() == 1 && matches!(segs.first(), Some(Seg::Html(_))) {
+        if let Some(Seg::Html(h)) = segs.pop() {
+          head_html = h;
+        }
+      } else {
+        self.io_mut().buffered_bytes = self.io().buffered_bytes.saturating_add(segs_bytes(&segs));
+        let mut hq = VecDeque::from(segs);
+        self.drain_to_completion(&mut hq, &mut head_html, false).await?;
+      }
+    }
+    self.finish_head_chunk(pre, close_tag, head_html, is_final)
+  }
+
   async fn render_buffered(mut self) -> Result<String, SsrError> {
     let io = self.io_mut();
     if let Some(e) = io.limit_err.take() {
@@ -979,102 +1117,235 @@ impl StreamEngine {
     Ok(self.flush_head(true).await?.unwrap_or_default())
   }
 
-  async fn next_chunk(mut self) -> Option<(Result<String, SsrError>, Self)> {
-    match &mut self.mode {
-      EngineMode::Done => None,
-      EngineMode::Ooo(ooo) => {
-        if let Some(r) = ooo.queued.take() {
-          return Some((r, self));
+  fn poll_head_flush(&mut self, cx: &mut Context<'_>) -> Poll<HeadFlushResult> {
+    loop {
+      let mut hf = self.io_mut().head_flush.take().unwrap();
+      let stop = self.drain_queue(&mut hf.hq, &mut hf.head_html, false);
+      match stop {
+        DrainStop::Done => {
+          let chunk = self.finish_head_chunk(hf.pre, hf.close_tag, hf.head_html, hf.is_final)?;
+          return Poll::Ready(Ok((chunk, hf.is_final, hf.deferred_strict)));
         }
-        let Some((id, res)) = self.core.inf.next().await else {
-          let t = ooo.tail.take()?;
-          return Some((self.core.account_bytes(t.len()).map(|()| t), self));
-        };
-        let slot_fb = self.core.err_fbs.remove(&id);
-        let node = match res {
-          Err(e) if self.core.mode == ErrorMode::Strict => {
-            (self.core.inf, ooo.queued) = (InFlight::new(), Some(Err(e)));
-            self.core.err_fbs.clear();
-            let (mut c, mut budget) = (String::new(), self.core.budget(0));
-            for rid in std::mem::take(&mut ooo.act) {
-              Self::write_ooo_slot(&mut self.core, &ooo.open, rid, raw(FALLBACK), &mut c, None, &mut budget);
-              if let Some(le) = budget.err.take() {
-                return self.abort(le);
-              }
-            }
-            c.push_str(ooo.tail.take().as_deref().unwrap_or(""));
-            if let Err(le) = self.core.account_bytes(c.len()) {
-              return self.abort(le);
-            }
-            return Some((Ok(c), self));
+        DrainStop::StrictErr(_, e) | DrainStop::FatalErr(e) => return Poll::Ready(Err(e)),
+        DrainStop::Blocked => match self.core.inf.poll_next_item(cx) {
+          Poll::Pending => {
+            self.io_mut().head_flush = Some(hf);
+            return Poll::Pending;
           }
-          r => {
-            ooo.act.remove(&id);
-            r.unwrap_or_else(|e| slot_fb.unwrap_or_else(|| raw(self.core.fallback_html(&e))))
+          Poll::Ready(Some((id, res))) => {
+            self.io_mut().head_flush = Some(hf);
+            self.record_resolved_in_order(id, res)?;
           }
-        };
-        let (mut chunk, mut pend, mut budget) = (String::with_capacity(256), (Vec::new(), self.core.nid), self.core.budget(0));
-        Self::write_ooo_slot(&mut self.core, &ooo.open, id, node, &mut chunk, Some(&mut pend), &mut budget);
-        if let Some(e) = budget.err.take() {
-          return self.abort(e);
-        }
-        self.core.nid = pend.1;
-        self.core.spawn(pend.0, Some(&mut ooo.act));
-        if self.core.inf.is_empty() {
-          chunk.push_str(ooo.tail.take().as_deref().unwrap_or(""));
-        }
-        if let Err(e) = self.core.account_bytes(chunk.len()) {
-          return self.abort(e);
-        }
-        Some((Ok(chunk), self))
-      }
-      EngineMode::InOrder(_) => {
-        if let Some(e) = self.io_mut().limit_err.take() {
-          return self.abort(e);
-        }
-        loop {
-          let (mut q, mut out) = (std::mem::take(&mut self.io_mut().q), std::mem::take(&mut self.io_mut().out));
-          let stop = self.drain_queue(&mut q, &mut out, true);
-          (self.io_mut().q, self.io_mut().out) = (q, out);
-          if let DrainStop::FatalErr(e) = stop {
-            return self.abort(e);
+          Poll::Ready(None) => {
+            let chunk = self.finish_head_chunk(hf.pre, hf.close_tag, hf.head_html, hf.is_final)?;
+            return Poll::Ready(Ok((chunk, hf.is_final, hf.deferred_strict)));
           }
-          if !matches!(stop, DrainStop::Done) {
-            match self.flush_head(false).await {
-              Ok(Some(b)) => {
-                let io = self.io_mut();
-                io.flushed = true;
-                if let DrainStop::StrictErr(id, e) = stop {
-                  io.ready.insert(id, Err(e));
-                  io.q.push_front(Seg::Slot(id));
-                }
-                return Some((Ok(b), self));
-              }
-              Ok(None) => {}
-              Err(e) => return self.abort(e),
-            }
-          }
-          match stop {
-            DrainStop::StrictErr(_, e) | DrainStop::FatalErr(e) => return self.abort(e),
-            DrainStop::Blocked => match self.poll_in_order().await {
-              Ok(true) => continue,
-              Ok(false) => {}
-              Err(e) => return self.abort(e),
-            },
-            DrainStop::Done => {}
-          }
-          return match self.flush_head(true).await {
-            Ok(Some(b)) => Some((Ok(b), self)),
-            Ok(None) => None,
-            Err(e) => self.abort(e),
-          };
-        }
+        },
       }
     }
   }
 
+  fn begin_head_flush(&mut self, is_final: bool, deferred_strict: &mut Option<(u64, SsrError)>) -> Result<Option<String>, SsrError> {
+    let (nodes, pre, close_tag, out_len) = {
+      let EngineMode::InOrder(io) = &mut self.mode else { unreachable!() };
+      (std::mem::take(&mut io.hs.hoisted).drain_keys(&mut self.core.em, &mut self.core.head_keys), io.hs.pre.take(), io.hs.close_tag.take(), io.out.len())
+    };
+    let pre_len = pre.as_ref().map_or(0, String::len).saturating_add(close_tag.map_or(0, |t| t.len() + 3));
+    self.core.synthesize_links(&nodes);
+    if nodes.is_empty() {
+      return self.finish_head_chunk(pre, close_tag, String::new(), is_final);
+    }
+    let mut segs = self.walk_in_order(Html::Fragment(nodes), pre_len.saturating_add(out_len), true, 0)?;
+    if segs.len() == 1 && matches!(segs.first(), Some(Seg::Html(_))) {
+      let head_html = match segs.pop() {
+        Some(Seg::Html(h)) => h,
+        _ => String::new(),
+      };
+      return self.finish_head_chunk(pre, close_tag, head_html, is_final);
+    }
+    self.io_mut().buffered_bytes = self.io().buffered_bytes.saturating_add(segs_bytes(&segs));
+    self.io_mut().head_flush = Some(HeadFlushPending { hq: VecDeque::from(segs), head_html: String::new(), pre, close_tag, is_final, deferred_strict: deferred_strict.take() });
+    Ok(None)
+  }
+
   fn into_stream(self) -> HtmlStream {
-    Box::pin(unfold(self, Self::next_chunk))
+    Box::pin(self)
+  }
+}
+
+impl Stream for StreamEngine {
+  type Item = Result<String, SsrError>;
+
+  fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    let this = self.get_mut();
+    match &mut this.mode {
+      EngineMode::Done => Poll::Ready(None),
+      EngineMode::Ooo(ooo) => {
+        if let Some(r) = ooo.queued.take() {
+          return Poll::Ready(Some(r));
+        }
+        let (id, res) = match this.core.inf.poll_next_item(cx) {
+          Poll::Pending => return Poll::Pending,
+          Poll::Ready(None) => {
+            let Some(t) = ooo.tail.take() else { return Poll::Ready(None) };
+            return Poll::Ready(Some(this.core.account_bytes(t.len()).map(|()| t)));
+          }
+          Poll::Ready(Some(item)) => item,
+        };
+        let slot_fb = this.core.take_err_fb(id);
+        let node = match res {
+          Err(e) if this.core.mode == ErrorMode::Strict => {
+            (this.core.inf, ooo.queued) = (InFlight::new(), Some(Err(e)));
+            this.core.err_fbs.clear();
+            let (mut c, mut budget) = (String::new(), this.core.budget(0));
+            for rid in std::mem::take(&mut ooo.act) {
+              Self::write_ooo_slot(&mut this.core, &ooo.open, rid, raw(FALLBACK), &mut c, None, &mut budget);
+              if let Some(le) = budget.err.take() {
+                return this.abort_in_place(le);
+              }
+            }
+            c.push_str(ooo.tail.take().as_deref().unwrap_or(""));
+            if let Err(le) = this.core.account_bytes(c.len()) {
+              return this.abort_in_place(le);
+            }
+            return Poll::Ready(Some(Ok(c)));
+          }
+          r => {
+            if let Some(pos) = ooo.act.iter().position(|&x| x == id) {
+              ooo.act.remove(pos);
+            }
+            r.unwrap_or_else(|e| slot_fb.unwrap_or_else(|| raw(this.core.fallback_html(&e))))
+          }
+        };
+        let (mut chunk, mut pend, mut budget) = (String::with_capacity(256), (Vec::new(), this.core.nid), this.core.budget(0));
+        Self::write_ooo_slot(&mut this.core, &ooo.open, id, node, &mut chunk, Some(&mut pend), &mut budget);
+        if let Some(e) = budget.err.take() {
+          return this.abort_in_place(e);
+        }
+        this.core.nid = pend.1;
+        this.core.spawn(pend.0, Some(&mut ooo.act));
+        if this.core.inf.is_empty() {
+          chunk.push_str(ooo.tail.take().as_deref().unwrap_or(""));
+        }
+        if let Err(e) = this.core.account_bytes(chunk.len()) {
+          return this.abort_in_place(e);
+        }
+        Poll::Ready(Some(Ok(chunk)))
+      }
+      EngineMode::InOrder(_) => {
+        if let Some(e) = this.io_mut().limit_err.take() {
+          return this.abort_in_place(e);
+        }
+        loop {
+          if this.io().head_flush.is_some() {
+            match this.poll_head_flush(cx) {
+              Poll::Pending => return Poll::Pending,
+              Poll::Ready(Err(e)) => return this.abort_in_place(e),
+              Poll::Ready(Ok((chunk, is_final, deferred_strict))) => {
+                if let Some(b) = chunk {
+                  if !is_final {
+                    let io = this.io_mut();
+                    io.flushed = true;
+                    if let Some((id, e)) = deferred_strict {
+                      io.insert_ready(id, Err(e));
+                      io.q.push_front(Seg::Slot(id));
+                    }
+                  }
+                  return Poll::Ready(Some(Ok(b)));
+                }
+                if is_final {
+                  return Poll::Ready(None);
+                }
+                if let Some((_, e)) = deferred_strict {
+                  return this.abort_in_place(e);
+                }
+                continue;
+              }
+            }
+          }
+          let (mut q, mut out) = (std::mem::take(&mut this.io_mut().q), std::mem::take(&mut this.io_mut().out));
+          let stop = this.drain_queue(&mut q, &mut out, true);
+          (this.io_mut().q, this.io_mut().out) = (q, out);
+          if let DrainStop::FatalErr(e) = stop {
+            return this.abort_in_place(e);
+          }
+          let mut stop = stop;
+          if !matches!(stop, DrainStop::Done) {
+            if this.io().flushed {
+              if !this.io().out.is_empty() {
+                let b = std::mem::take(&mut this.io_mut().out);
+                if let Err(e) = this.core.account_bytes(b.len()) {
+                  return this.abort_in_place(e);
+                }
+                if let DrainStop::StrictErr(id, e) = stop {
+                  let io = this.io_mut();
+                  io.insert_ready(id, Err(e));
+                  io.q.push_front(Seg::Slot(id));
+                }
+                return Poll::Ready(Some(Ok(b)));
+              }
+            } else {
+              let mut deferred_strict = match stop {
+                DrainStop::StrictErr(id, e) => {
+                  stop = DrainStop::Done;
+                  Some((id, e))
+                }
+                _ => None,
+              };
+              match this.begin_head_flush(false, &mut deferred_strict) {
+                Ok(Some(b)) => {
+                  let io = this.io_mut();
+                  io.flushed = true;
+                  if let Some((id, e)) = deferred_strict {
+                    io.insert_ready(id, Err(e));
+                    io.q.push_front(Seg::Slot(id));
+                  }
+                  return Poll::Ready(Some(Ok(b)));
+                }
+                Ok(None) if this.io().head_flush.is_some() => continue,
+                Ok(None) => {
+                  if let Some((id, e)) = deferred_strict {
+                    stop = DrainStop::StrictErr(id, e);
+                  }
+                }
+                Err(e) => return this.abort_in_place(e),
+              }
+            }
+          }
+          match stop {
+            DrainStop::StrictErr(_, e) | DrainStop::FatalErr(e) => return this.abort_in_place(e),
+            DrainStop::Blocked => match this.core.inf.poll_next_item(cx) {
+              Poll::Pending => return Poll::Pending,
+              Poll::Ready(Some((id, res))) => {
+                if let Err(e) = this.record_resolved_in_order(id, res) {
+                  return this.abort_in_place(e);
+                }
+                continue;
+              }
+              Poll::Ready(None) => {}
+            },
+            DrainStop::Done => {}
+          }
+          if this.io().flushed && !(this.io().has_island && !this.core.island_emitted) {
+            if this.io().out.is_empty() {
+              return Poll::Ready(None);
+            }
+            let b = std::mem::take(&mut this.io_mut().out);
+            return match this.core.account_bytes(b.len()) {
+              Ok(()) => Poll::Ready(Some(Ok(b))),
+              Err(e) => this.abort_in_place(e),
+            };
+          }
+          let mut no_strict = None;
+          match this.begin_head_flush(true, &mut no_strict) {
+            Ok(Some(b)) => return Poll::Ready(Some(Ok(b))),
+            Ok(None) if this.io().head_flush.is_some() => continue,
+            Ok(None) => return Poll::Ready(None),
+            Err(e) => return this.abort_in_place(e),
+          }
+        }
+      }
+    }
   }
 }
 
@@ -1140,10 +1411,11 @@ async fn resolve_blocking_tree(mut root: Html, opts: &RenderOptions, to: To) -> 
     let wave_len = pending.len();
     let wave_start = total_boundaries - wave_len as u64;
     let mut err_fbs: Vec<Option<Html>> = Vec::with_capacity(wave_len);
-    let mut inf: InFlight = FuturesUnordered::new();
+    let mut inf = InFlight::new();
+    let rem = remaining(to);
     for (id, efb, fut) in pending {
       err_fbs.push(efb);
-      inf.push(async move { (id, await_timeout(fut, to.0, remaining(to), "blocking", id).await) }.boxed());
+      inf.push(PendingBoundary { id, fut: TimeoutFuture::new(fut, to.0, rem, "blocking", id) });
     }
     let mut resolved: Vec<Option<Html>> = (0..wave_len).map(|_| None).collect();
     while let Some((id, res)) = inf.next().await {
@@ -1167,74 +1439,91 @@ async fn resolve_blocking_tree(mut root: Html, opts: &RenderOptions, to: To) -> 
   Ok((root, total_boundaries))
 }
 
-fn tree_has_async(html: &Html) -> bool {
-  let mut stack = Vec::new();
-  let mut cur = html;
-  loop {
-    match cur {
-      Html::Suspense(..) | Html::Blocking(..) => return true,
-      Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) => {
-        if let Some((first, rest)) = ch.split_first() {
-          for child in rest {
-            stack.push(child);
-          }
-          cur = first;
-          continue;
-        }
+fn has_async_boundary_rec(node: &Html, depth: usize) -> bool {
+  if depth == 0 {
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+      match n {
+        Html::Suspense(..) | Html::Blocking(..) => return true,
+        Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) => stack.extend(ch.iter()),
+        Html::Island(_, _, _, ch) => stack.push(ch.as_ref()),
+        Html::Text(_) | Html::Raw(_) | Html::Empty => {}
       }
-      Html::Island(_, _, _, ch) => {
-        cur = ch;
-        continue;
-      }
-      Html::Text(_) | Html::Raw(_) | Html::Empty => {}
     }
-    let Some(next) = stack.pop() else {
-      return false;
-    };
-    cur = next;
+    return false;
+  }
+  match node {
+    Html::Suspense(..) | Html::Blocking(..) => true,
+    Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) => ch.iter().any(|c| has_async_boundary_rec(c, depth - 1)),
+    Html::Island(_, _, _, ch) => has_async_boundary_rec(ch, depth - 1),
+    Html::Text(_) | Html::Raw(_) | Html::Empty => false,
   }
 }
 
-fn render_sync_to_string(mut html: Html, opts: &RenderOptions) -> Result<String, SsrError> {
-  if let Html::Raw(ref mut s) = html {
-    check_max_bytes(s.len(), opts.max_output_bytes)?;
-    return Ok(std::mem::take(s).into_owned());
+fn has_async_boundary(root: &Html) -> bool {
+  has_async_boundary_rec(root, 32)
+}
+
+fn render_sync_inner(
+  mut html: Html, nonce: Option<&str>, nonce_policy: NoncePolicy, max_output_bytes: Option<usize>, max_suspense_boundaries: Option<usize>, link_target: Option<&ResponseMeta>,
+) -> Result<String, SsrError> {
+  match &mut html {
+    Html::Empty => return Ok(String::new()),
+    Html::Raw(s) => {
+      check_max_bytes(s.len(), max_output_bytes)?;
+      return Ok(std::mem::take(s).into_owned());
+    }
+    Html::Text(s) => {
+      check_max_bytes(s.len(), max_output_bytes)?;
+      let out = match escape_text(s) {
+        Cow::Borrowed(_) => std::mem::take(s).into_owned(),
+        Cow::Owned(esc) => esc,
+      };
+      check_max_bytes(out.len(), max_output_bytes)?;
+      return Ok(out);
+    }
+    _ => {}
   }
-  let (mut shell, mut hs, mut has_island) = (String::with_capacity(initial_capacity(&html)), HeadState::default(), false);
-  let mut budget = WalkBudget::new(0, opts.max_output_bytes, opts.max_suspense_boundaries);
-  walk_v([html], &mut shell, Some(&mut hs), None, None, &mut has_island, &mut budget);
+  let (mut out, mut hs, mut has_island) = (String::with_capacity(initial_capacity(&html)), HeadState::default(), false);
+  let mut budget = WalkBudget::new(0, max_output_bytes, max_suspense_boundaries);
+  walk_v([html], &mut out, Some(&mut hs), None, None, &mut has_island, &mut budget);
   if let Some(e) = budget.err.take() {
     return Err(e);
   }
+  let hoisted_nodes = hs.hoisted.0;
+  if let Some(response) = link_target
+    && !hoisted_nodes.is_empty()
+  {
+    let mut seen = HashSet::new();
+    collect_link_headers_from_nodes(&hoisted_nodes, &mut seen, |hdr| {
+      response.append_header("link", hdr);
+    });
+  }
   let mut head_html = String::new();
-  if !hs.hoisted.0.is_empty() {
-    let (mut em, mut head_keys) = (HashSet::new(), HashSet::new());
-    let hoisted_nodes = hs.hoisted.drain_keys(&mut em, &mut head_keys);
-    if opts.emit_link_headers {
-      let mut emitted_links = HashSet::new();
-      collect_link_headers_from_nodes(&hoisted_nodes, &mut emitted_links, |hdr| {
-        let _ = opts.response.append_header("link", hdr);
-      });
-    }
-    budget.base_bytes = hs.pre.as_ref().map_or(0, String::len).saturating_add(shell.len());
+  if !hoisted_nodes.is_empty() {
+    budget.base_bytes = hs.pre.as_ref().map_or(0, String::len).saturating_add(out.len());
     walk_v(hoisted_nodes, &mut head_html, None, None, None, &mut has_island, &mut budget);
     if let Some(e) = budget.err.take() {
       return Err(e);
     }
   }
-  let mut out = assemble_head(hs.pre, None, head_html, shell, 0);
-  maybe_append_island_runtime(&mut out, has_island, opts.nonce.as_deref(), opts.nonce_policy)?;
-  check_max_bytes(out.len(), opts.max_output_bytes)?;
-  Ok(out)
+  let island_extra = if has_island { ISLAND_RUNTIME_BODY.len() + 26 + nonce.map_or(0, str::len) } else { 0 };
+  let mut res = assemble_head(hs.pre, None, head_html, out, island_extra);
+  maybe_append_island_runtime(&mut res, has_island, nonce, nonce_policy)?;
+  check_max_bytes(res.len(), max_output_bytes)?;
+  Ok(res)
 }
 
 pub async fn render_to_string(html: Html) -> String {
+  if !has_async_boundary(&html) {
+    return render_sync_inner(html, None, NoncePolicy::Disabled, Some(DEFAULT_MAX_OUTPUT_BYTES), Some(DEFAULT_MAX_SUSPENSE_BOUNDARIES), None).unwrap_or_default();
+  }
   render_to_string_with_options(html, &RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled)).await.unwrap_or_default()
 }
 
 pub async fn render_to_string_with_options(html: Html, opts: &RenderOptions) -> Result<String, SsrError> {
-  if !tree_has_async(&html) {
-    return render_sync_to_string(html, opts);
+  if !has_async_boundary(&html) {
+    return render_sync_inner(html, opts.nonce.as_deref(), opts.nonce_policy, opts.max_output_bytes, opts.max_suspense_boundaries, opts.emit_link_headers.then_some(&opts.response));
   }
   StreamEngine::new(html, opts, StreamingMode::InOrder, 0, make_to(opts)).render_buffered().await
 }

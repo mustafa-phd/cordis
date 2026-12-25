@@ -120,6 +120,7 @@ impl LoggerService {
     self.inner.max_level.store(max_lvl, Ordering::Release);
     Some(out)
   }
+  #[inline]
   fn maybe_enabled(&self, level: u8, level_override: Option<u8>) -> bool {
     let ceiling = self.inner.max_level.load(Ordering::Acquire);
     ceiling != u8::MAX && level_allows(level_override.map_or(ceiling, |ov| max_non_off(ceiling, ov)), level)
@@ -167,7 +168,9 @@ impl LoggerService {
   pub fn logger(&self, name: impl Into<String>) -> Logger {
     let name = name.into();
     let shared_name = Arc::from(name.as_str());
-    Logger { name, level: None, bindings: Arc::clone(&self.inner.empty_bindings), shared_name, service: self.clone() }
+    let bindings = Arc::clone(&self.inner.empty_bindings);
+    let parent_meta = (Arc::as_ptr(&bindings) as usize, true);
+    Logger { name, level: None, bindings, shared_name, service: self.clone(), parent_meta }
   }
   pub fn is_enabled(&self, level: u8, name: &str, level_override: Option<u8>) -> bool {
     if !self.maybe_enabled(level, level_override) {
@@ -177,7 +180,7 @@ impl LoggerService {
     let mut fb_cache = None;
     snap.exporters.iter().any(|e| snap.entry_allows(e, name, level, level_override, &mut fb_cache))
   }
-  fn dispatch(&self, meta: (LoggerType, u8, bool), name: &str, shared_name: &Arc<str>, level_override: Option<u8>, args: Vec<LogValue>, make_bindings: &mut dyn FnMut() -> Bindings) {
+  fn dispatch<F: FnOnce() -> Bindings>(&self, meta: (LoggerType, u8, bool), name: &str, shared_name: &Arc<str>, level_override: Option<u8>, args: Vec<LogValue>, make_bindings: F) {
     let (kind, level, is_report) = meta;
     if !self.maybe_enabled(level, level_override) {
       return;
@@ -186,11 +189,12 @@ impl LoggerService {
     if snap.exporters.is_empty() {
       return;
     }
-    let (mut fb_cache, mut args, mut msg, mut failures) = (None, Some(args), None::<Arc<Message>>, Vec::new());
+    let (mut fb_cache, mut args, mut make_bindings, mut msg, mut failures) = (None, Some(args), Some(make_bindings), None::<Arc<Message>>, Vec::new());
     let mut mk = || {
       let msg_name = if shared_name.as_ref() == name { Arc::clone(shared_name) } else { Arc::from(name) };
       let sn = self.inner.seq.fetch_add(1, Ordering::Relaxed) + 1;
-      Arc::new(Message { sn, ts: cordis_core::now_epoch_ms(), name: msg_name, kind, level, args: args.take().unwrap_or_default(), bindings: make_bindings() })
+      let bindings = make_bindings.take().map_or_else(|| Bindings::from_parent_hint(Arc::clone(&self.inner.empty_bindings), true), |f| f());
+      Arc::new(Message { sn, ts: cordis_core::now_epoch_ms(), name: msg_name, kind, level, args: args.take().unwrap_or_default(), bindings })
     };
     for entry in snap.exporters.iter().filter(|e| snap.entry_allows(e, name, level, level_override, &mut fb_cache)) {
       let (_, exp, cfg, _, st) = entry;
@@ -215,10 +219,15 @@ impl LoggerService {
       }
     }
     drop(snap);
+    if !failures.is_empty() {
+      self.report_failures(failures);
+    }
+  }
+  #[cold]
+  fn report_failures(&self, failures: Vec<String>) {
     for err in failures {
-      self.dispatch((LoggerType::Error, 0, true), &self.inner.logger_name, &self.inner.logger_name, None, vec![LogValue::String(err)], &mut || {
-        Bindings::from_parent(Arc::clone(&self.inner.empty_bindings))
-      });
+      let empty = Arc::clone(&self.inner.empty_bindings);
+      self.dispatch((LoggerType::Error, 0, true), &self.inner.logger_name, &self.inner.logger_name, None, vec![LogValue::String(err)], move || Bindings::from_parent_hint(empty, true));
     }
   }
 }
@@ -227,13 +236,20 @@ impl cordis_core::Service for LoggerService {
   type Metadata = ();
 }
 
-fn merge_bindings<K: Into<String>>(base: &BindingsArc, extra: impl IntoIterator<Item = (K, LogValue)>) -> BindingsArc {
+fn merge_bindings<K: Into<String>>(base: &BindingsArc, parent_clean: bool, extra: impl IntoIterator<Item = (K, LogValue)>) -> (BindingsArc, bool) {
   let mut iter = extra.into_iter();
-  let Some((k, v)) = iter.next() else { return Arc::clone(base) };
+  let Some((k, v)) = iter.next() else { return (Arc::clone(base), parent_clean) };
   let mut map = (**base).clone();
+  let mut extra_clean = !matches!(v, LogValue::Float(f) if !f.is_finite());
   map.insert(k.into(), v);
-  map.extend(iter.map(|(k, v)| (k.into(), v)));
-  Arc::new(map)
+  for (k, v) in iter {
+    if matches!(v, LogValue::Float(f) if !f.is_finite()) {
+      extra_clean = false;
+    }
+    map.insert(k.into(), v);
+  }
+  let clean = if parent_clean { extra_clean } else { !map.values().any(|v| matches!(v, LogValue::Float(f) if !f.is_finite())) };
+  (Arc::new(map), clean)
 }
 
 #[derive(Clone)]
@@ -243,18 +259,27 @@ pub struct Logger {
   pub bindings: BindingsArc,
   shared_name: Arc<str>,
   service: LoggerService,
+  parent_meta: (usize, bool),
 }
 macro_rules! impl_logger_levels {
   ($($m:ident, $mf:ident => $kind:ident, $lvl:expr);+ $(;)?) => {
     $(
+      #[inline]
       pub fn $m(&self, args: Vec<LogValue>) { self.log(LoggerType::$kind, $lvl, args); }
+      #[inline]
       pub fn $mf<K: Into<String>>(&self, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) { self.log_with_fields(LoggerType::$kind, $lvl, args, fields); }
     )+
   };
 }
 impl Logger {
+  #[inline]
+  fn parent_clean_floats(&self) -> bool {
+    self.parent_meta.1 && Arc::as_ptr(&self.bindings) as usize == self.parent_meta.0
+  }
   pub fn child<K: Into<String>>(&self, extra: impl IntoIterator<Item = (K, LogValue)>) -> Self {
-    Self { name: self.name.clone(), level: self.level, bindings: merge_bindings(&self.bindings, extra), shared_name: Arc::clone(&self.shared_name), service: self.service.clone() }
+    let (bindings, clean) = merge_bindings(&self.bindings, self.parent_clean_floats(), extra);
+    let parent_meta = (Arc::as_ptr(&bindings) as usize, clean);
+    Self { name: self.name.clone(), level: self.level, bindings, shared_name: Arc::clone(&self.shared_name), service: self.service.clone(), parent_meta }
   }
   pub fn is_enabled(&self, level: u8) -> bool {
     self.service.is_enabled(level, &self.name, self.level)
@@ -262,12 +287,21 @@ impl Logger {
   pub fn flush(&self) {
     self.service.flush();
   }
+  #[inline]
   pub fn log(&self, kind: LoggerType, level: u8, args: Vec<LogValue>) {
-    self.service.dispatch((kind, level, false), &self.name, &self.shared_name, self.level, args, &mut || Bindings::from_parent(Arc::clone(&self.bindings)));
+    if !self.service.maybe_enabled(level, self.level) {
+      return;
+    }
+    let clean = self.parent_clean_floats();
+    self.service.dispatch((kind, level, false), &self.name, &self.shared_name, self.level, args, || Bindings::from_parent_hint(Arc::clone(&self.bindings), clean));
   }
+  #[inline]
   pub fn log_with_fields<K: Into<String>>(&self, kind: LoggerType, level: u8, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
-    let mut fields = Some(fields);
-    self.service.dispatch((kind, level, false), &self.name, &self.shared_name, self.level, args, &mut || Bindings::with_overlay(Arc::clone(&self.bindings), fields.take().into_iter().flatten()));
+    if !self.service.maybe_enabled(level, self.level) {
+      return;
+    }
+    let clean = self.parent_clean_floats();
+    self.service.dispatch((kind, level, false), &self.name, &self.shared_name, self.level, args, || Bindings::with_overlay_hint(Arc::clone(&self.bindings), clean, fields));
   }
   impl_logger_levels!(error, error_fields => Error, 0; warn, warn_fields => Warn, 1; info, info_fields => Info, 2; debug, debug_fields => Debug, 3; trace, trace_fields => Trace, 4);
 }

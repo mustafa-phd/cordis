@@ -722,12 +722,10 @@ impl<T: Eq + Hash> WatchDebouncer<T> {
   }
   pub fn push(&mut self, item: T, now: Instant) {
     let first = *self.first_event_at.get_or_insert(now);
-    if !self.pending.contains(&item) {
-      if self.pending.len() >= self.max_pending {
-        self.overflowed = true;
-      } else {
-        self.pending.insert(item);
-      }
+    if self.pending.len() < self.max_pending {
+      self.pending.insert(item);
+    } else if !self.pending.contains(&item) {
+      self.overflowed = true;
     }
     self.deadline = Some((now + self.window).min(first + self.max_wait));
   }

@@ -11,7 +11,7 @@ use url::Url;
 #[derive(Clone)]
 pub(super) struct Mount {
   pub(super) id: u64,
-  pub(super) prefix: String,
+  pub(super) prefix: Arc<str>,
   pub(super) provider: Arc<dyn FsProvider>,
 }
 impl Mount {
@@ -23,8 +23,8 @@ impl Mount {
 pub(super) struct MountTable(UrlPrefixTrie<Mount>);
 impl MountTable {
   pub(super) fn insert(&mut self, m: Mount) -> Result<(), String> {
-    let p = m.prefix.clone();
-    self.0.insert_unique(&p, m).map_err(|e| e.map_or(p, |old| old.prefix.clone()))
+    let p = m.prefix.to_string();
+    self.0.insert_unique(&p, m).map_err(|e| e.map_or(p, |old| old.prefix.to_string()))
   }
   pub(super) fn remove(&mut self, prefix: &str) {
     self.0.remove(prefix);
