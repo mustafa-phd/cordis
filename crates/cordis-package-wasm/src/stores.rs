@@ -41,6 +41,7 @@ struct KvEntry {
 struct StoreBucket {
   entries: HashMap<Arc<str>, KvEntry>,
   sorted_keys: BTreeSet<Arc<str>>,
+  sorted_keys_built: bool,
   bytes: usize,
   live_ttl_entries: usize,
   expiry_heap: BinaryHeap<Reverse<(Instant, u64, Arc<str>)>>,
@@ -72,9 +73,19 @@ impl StoreBucket {
     }
   }
 
+  fn ensure_sorted_keys(&mut self) {
+    if !self.sorted_keys_built {
+      self.sorted_keys.clear();
+      self.sorted_keys.extend(self.entries.keys().cloned());
+      self.sorted_keys_built = true;
+    }
+  }
+
   fn remove_entry(&mut self, key: &str, compact_heap: bool) -> Option<(usize, KvEntry)> {
     let removed = self.entries.remove(key)?;
-    self.sorted_keys.remove(key);
+    if self.sorted_keys_built {
+      self.sorted_keys.remove(key);
+    }
     let entry_bytes = key.len().saturating_add(removed.value.len());
     self.bytes = self.bytes.saturating_sub(entry_bytes);
     if removed.expires_at.is_some() {
@@ -105,7 +116,9 @@ impl StoreBucket {
       Some((k, had_ttl)) => (k, had_ttl),
       None => {
         let k: Arc<str> = Arc::from(key);
-        self.sorted_keys.insert(Arc::clone(&k));
+        if self.sorted_keys_built {
+          self.sorted_keys.insert(Arc::clone(&k));
+        }
         (k, false)
       }
     };
@@ -152,8 +165,67 @@ impl StoreBucket {
   }
 }
 
+const SMALL_STORE_DIR_CAP: usize = 16;
+
+enum StoreDir {
+  Small(Vec<(String, Arc<RwLock<StoreBucket>>)>),
+  Large(HashMap<String, Arc<RwLock<StoreBucket>>>),
+}
+
+impl Default for StoreDir {
+  fn default() -> Self {
+    Self::Small(Vec::new())
+  }
+}
+
+impl StoreDir {
+  #[inline]
+  fn get(&self, store: &str) -> Option<&Arc<RwLock<StoreBucket>>> {
+    match self {
+      Self::Small(v) => v.iter().find(|(k, _)| k.len() == store.len() && k == store).map(|(_, b)| b),
+      Self::Large(m) => m.get(store),
+    }
+  }
+
+  fn get_or_insert(&mut self, store: &str) -> Arc<RwLock<StoreBucket>> {
+    let should_spill = match self {
+      Self::Small(v) => v.len() >= SMALL_STORE_DIR_CAP && !v.iter().any(|(k, _)| k.len() == store.len() && k == store),
+      Self::Large(_) => false,
+    };
+    if should_spill {
+      let entries = match self {
+        Self::Small(v) => std::mem::take(v),
+        Self::Large(_) => Vec::new(),
+      };
+      let mut map = HashMap::with_capacity(entries.len() + 1);
+      for (k, b) in entries {
+        map.insert(k, b);
+      }
+      *self = Self::Large(map);
+    }
+    match self {
+      Self::Small(v) => {
+        if let Some((_, b)) = v.iter().find(|(k, _)| k.len() == store.len() && k == store) {
+          return Arc::clone(b);
+        }
+        let b = Arc::new(RwLock::new(StoreBucket::default()));
+        v.push((store.to_owned(), Arc::clone(&b)));
+        b
+      }
+      Self::Large(m) => Arc::clone(m.entry(store.to_owned()).or_default()),
+    }
+  }
+
+  fn snapshot(&self) -> Vec<Arc<RwLock<StoreBucket>>> {
+    match self {
+      Self::Small(v) => v.iter().map(|(_, b)| Arc::clone(b)).collect(),
+      Self::Large(m) => m.values().cloned().collect(),
+    }
+  }
+}
+
 struct KvInner {
-  stores: RwLock<HashMap<String, Arc<RwLock<StoreBucket>>>>,
+  stores: RwLock<StoreDir>,
   total_keys: AtomicUsize,
   total_bytes: AtomicUsize,
   max_keys_per_store: AtomicUsize,
@@ -167,7 +239,7 @@ struct KvInner {
 impl Default for KvInner {
   fn default() -> Self {
     Self {
-      stores: RwLock::new(HashMap::new()),
+      stores: RwLock::new(StoreDir::default()),
       total_keys: AtomicUsize::new(0),
       total_bytes: AtomicUsize::new(0),
       max_keys_per_store: AtomicUsize::new(DEFAULT_MAX_KEYS_PER_STORE),
@@ -236,12 +308,11 @@ impl KvInner {
     if let Some(b) = read(&self.stores).get(store).cloned() {
       return b;
     }
-    let mut dir = write(&self.stores);
-    Arc::clone(dir.entry(store.to_owned()).or_default())
+    write(&self.stores).get_or_insert(store)
   }
 
   fn snapshot_buckets(&self) -> Vec<Arc<RwLock<StoreBucket>>> {
-    read(&self.stores).values().cloned().collect()
+    read(&self.stores).snapshot()
   }
 
   fn purge_all_expired(&self, now: Instant) {
@@ -407,11 +478,6 @@ impl KvInner {
       }
     }
   }
-
-  fn retry_in_bucket<T>(&self, bucket: &RwLock<StoreBucket>, now: Instant, op: impl FnMut(&mut StoreBucket) -> Result<T, Result<GlobalReserveErr, String>>) -> Result<T, String> {
-    let mut opt = Some(now);
-    self.retry_in_bucket_lazy(bucket, &mut opt, op)
-  }
 }
 
 #[derive(Clone, Default)]
@@ -474,19 +540,36 @@ impl KvStore {
     self.inner.snapshot_buckets().iter().map(|b| read(b).expiry_heap.len()).sum()
   }
 
-  pub fn get_shared(&self, store: &str, key: &str) -> Option<Arc<[u8]>> {
-    let bucket = self.inner.get_bucket(store)?;
+  #[inline]
+  pub(crate) fn with_value<R>(&self, store: &str, key: &str, f: impl FnOnce(Option<&[u8]>) -> R) -> R {
+    let dir = read(&self.inner.stores);
+    let Some(bucket) = dir.get(store) else {
+      return f(None);
+    };
+    let g = read(bucket);
     let mut now = None;
-    read(&bucket).get_live_lazy(key, &mut now, || self.inner.now()).map(|e| Arc::clone(&e.value))
+    let val = g.get_live_lazy(key, &mut now, || self.inner.now()).map(|e| e.value.as_ref());
+    f(val)
+  }
+
+  pub fn get_shared(&self, store: &str, key: &str) -> Option<Arc<[u8]>> {
+    let dir = read(&self.inner.stores);
+    let bucket = dir.get(store)?;
+    let mut now = None;
+    read(bucket).get_live_lazy(key, &mut now, || self.inner.now()).map(|e| Arc::clone(&e.value))
   }
 
   pub fn get(&self, store: &str, key: &str) -> Option<Vec<u8>> {
-    self.get_shared(store, key).map(|v| v.to_vec())
+    self.with_value(store, key, |v| v.map(<[u8]>::to_vec))
   }
 
   pub fn exists(&self, store: &str, key: &str) -> bool {
+    let dir = read(&self.inner.stores);
+    let Some(bucket) = dir.get(store) else {
+      return false;
+    };
     let mut now = None;
-    self.inner.get_bucket(store).is_some_and(|b| read(&b).get_live_lazy(key, &mut now, || self.inner.now()).is_some())
+    read(bucket).get_live_lazy(key, &mut now, || self.inner.now()).is_some()
   }
 
   fn parse_i64_entry(entry: Option<&KvEntry>) -> Result<(i64, Option<Instant>), String> {
@@ -529,25 +612,34 @@ impl KvStore {
   }
 
   pub fn increment(&self, store: String, key: String, delta: i64, ttl_ms: Option<u64>) -> Result<i64, String> {
-    let now = self.inner.now();
+    let mut now = None;
     if ttl_ms == Some(0) {
       let Some(bucket) = self.inner.get_bucket(&store) else {
         return 0i64.checked_add(delta).ok_or_else(|| "kv increment overflow".to_owned());
       };
       let mut g = write(&bucket);
-      let (rk, rb) = g.purge_expired(now);
-      self.inner.apply_purged(rk, rb);
-      let (current, _) = Self::parse_i64_entry(g.get_live(key.as_str(), now))?;
+      if !g.expiry_heap.is_empty() {
+        let cur = *now.get_or_insert_with(|| self.inner.now());
+        let (rk, rb) = g.purge_expired(cur);
+        self.inner.apply_purged(rk, rb);
+      }
+      let (current, _) = Self::parse_i64_entry(g.get_live_lazy(key.as_str(), &mut now, || self.inner.now()))?;
       let next = current.checked_add(delta).ok_or_else(|| "kv increment overflow".to_owned())?;
       let removed = g.remove_entry(key.as_str(), true);
       drop(g);
       self.inner.finish_removed(0, 0, removed);
       return Ok(next);
     }
-    let explicit_exp = self.inner.resolve_expires_at(now, ttl_ms)?;
+    let explicit_exp = if ttl_ms.is_some() {
+      let cur = *now.get_or_insert_with(|| self.inner.now());
+      self.inner.resolve_expires_at(cur, ttl_ms)?
+    } else {
+      None
+    };
     let bucket = self.inner.get_or_create_bucket(&store);
-    let (next, old) = self.inner.retry_in_bucket(&bucket, now, |g| {
-      let (current, existing_exp) = Self::parse_i64_entry(g.get_live(key.as_str(), now)).map_err(Err)?;
+    let (next, old) = self.inner.retry_in_bucket_lazy(&bucket, &mut now, |g| {
+      let mut inner_now = None;
+      let (current, existing_exp) = Self::parse_i64_entry(g.get_live_lazy(key.as_str(), &mut inner_now, || self.inner.now())).map_err(Err)?;
       let next = current.checked_add(delta).ok_or_else(|| Err("kv increment overflow".to_owned()))?;
       let expires_at = explicit_exp.or(existing_exp);
       self.inner.put_into_bucket(&store, g, &key, next.to_string().into_bytes(), expires_at).map(|old| (next, old)).map_err(|e| e.map(|(ge, _)| ge))
@@ -557,14 +649,16 @@ impl KvStore {
   }
 
   pub fn delete(&self, store: &str, key: &str) -> bool {
-    let now = self.inner.now();
-    let Some(bucket) = self.inner.get_bucket(store) else {
-      return false;
+    let (rk, rb, removed) = {
+      let dir = read(&self.inner.stores);
+      let Some(bucket) = dir.get(store) else {
+        return false;
+      };
+      let mut g = write(bucket);
+      let (rk, rb) = if !g.expiry_heap.is_empty() { g.purge_expired(self.inner.now()) } else { (0, 0) };
+      let removed = g.remove_entry(key, true);
+      (rk, rb, removed)
     };
-    let mut g = write(&bucket);
-    let (rk, rb) = g.purge_expired(now);
-    let removed = g.remove_entry(key, true);
-    drop(g);
     self.inner.finish_removed(rk, rb, removed)
   }
 
@@ -586,7 +680,12 @@ impl KvStore {
       return Ok(KvListKeysPageResponse { keys: Vec::new(), next_cursor: None });
     };
     let mut now = None;
-    let g = self.inner.read_bucket_purged_lazy(&bucket, &mut now);
+    let mut g = self.inner.read_bucket_purged_lazy(&bucket, &mut now);
+    if !g.sorted_keys_built {
+      drop(g);
+      write(&bucket).ensure_sorted_keys();
+      g = read(&bucket);
+    }
     let all_live = if g.expiry_heap.is_empty() {
       true
     } else {
@@ -667,9 +766,10 @@ impl KvStore {
   }
 
   pub fn get_versioned_shared(&self, store: &str, key: &str) -> Option<(Arc<[u8]>, u64)> {
-    let now = self.inner.now();
-    let bucket = self.inner.get_bucket(store)?;
-    read(&bucket).get_live(key, now).map(|e| (Arc::clone(&e.value), e.version))
+    let dir = read(&self.inner.stores);
+    let bucket = dir.get(store)?;
+    let mut now = None;
+    read(bucket).get_live_lazy(key, &mut now, || self.inner.now()).map(|e| (Arc::clone(&e.value), e.version))
   }
 
   pub fn get_versioned(&self, store: &str, key: &str) -> Option<KvVersionedValue> {
@@ -677,14 +777,19 @@ impl KvStore {
   }
 
   pub fn compare_and_swap(&self, store: String, key: String, expected_version: Option<u64>, value: Vec<u8>, ttl_ms: Option<u64>) -> Result<KvCasResult, String> {
-    let now = self.inner.now();
+    let mut now = None;
     if ttl_ms == Some(0) {
       let Some(bucket) = self.inner.get_bucket(&store) else {
         return if expected_version.is_none() { Ok(KvCasResult::Swapped { version: 1 }) } else { Ok(KvCasResult::Conflict { current_version: None }) };
       };
       let mut g = write(&bucket);
-      let (rk, rb) = g.purge_expired(now);
-      let current_version = g.get_live(key.as_str(), now).map(|e| e.version);
+      let (rk, rb) = if !g.expiry_heap.is_empty() {
+        let cur = *now.get_or_insert_with(|| self.inner.now());
+        g.purge_expired(cur)
+      } else {
+        (0, 0)
+      };
+      let current_version = g.get_live_lazy(key.as_str(), &mut now, || self.inner.now()).map(|e| e.version);
       if current_version != expected_version {
         drop(g);
         self.inner.apply_purged(rk, rb);
@@ -697,7 +802,12 @@ impl KvStore {
       self.inner.finish_removed(rk, rb, removed);
       return Ok(KvCasResult::Swapped { version });
     }
-    let expires_at = self.inner.resolve_expires_at(now, ttl_ms)?;
+    let expires_at = if ttl_ms.is_some() {
+      let cur = *now.get_or_insert_with(|| self.inner.now());
+      self.inner.resolve_expires_at(cur, ttl_ms)?
+    } else {
+      None
+    };
     let bucket = if expected_version.is_some() {
       let Some(existing) = self.inner.get_bucket(&store) else {
         return Ok(KvCasResult::Conflict { current_version: None });
@@ -707,8 +817,9 @@ impl KvStore {
       self.inner.get_or_create_bucket(&store)
     };
     let mut slot = Some(value);
-    let (result, old) = self.inner.retry_in_bucket(&bucket, now, |g| {
-      let current_version = g.get_live(key.as_str(), now).map(|e| e.version);
+    let (result, old) = self.inner.retry_in_bucket_lazy(&bucket, &mut now, |g| {
+      let mut inner_now = None;
+      let current_version = g.get_live_lazy(key.as_str(), &mut inner_now, || self.inner.now()).map(|e| e.version);
       if current_version != expected_version {
         return Ok((KvCasResult::Conflict { current_version }, None));
       }
@@ -893,12 +1004,11 @@ impl KvStore {
     if keys.is_empty() {
       return Ok(0);
     }
-    let now = self.inner.now();
     let Some(bucket) = self.inner.get_bucket(store) else {
       return Ok(0);
     };
     let mut g = write(&bucket);
-    let (rk, rb) = g.purge_expired(now);
+    let (rk, rb) = if !g.expiry_heap.is_empty() { g.purge_expired(self.inner.now()) } else { (0, 0) };
     let (mut deleted_count, mut deleted_bytes) = (0usize, 0usize);
     let mut displaced = Vec::new();
     let mut touched_ttl = false;
@@ -959,14 +1069,35 @@ impl VariablesStore {
   }
 
   pub fn list_keys(&self, caller: &WasmRpcCallerContext) -> Vec<String> {
-    let mut keys: BTreeSet<String> = read(&self.values).keys().filter(|k| caller.is_variable_allowed(k)).cloned().collect();
-    if let Some(allowed) = caller.allowed_variables() {
-      for k in allowed {
-        if !keys.contains(k) && self.provider.as_ref().is_some_and(|p| p(caller, k).is_some()) {
-          keys.insert(k.clone());
+    let values = read(&self.values);
+    let mut keys: Vec<String> = match caller.allowed_variables() {
+      Some(allowed) if allowed.len() <= values.len() => {
+        let mut out = Vec::with_capacity(allowed.len());
+        for k in allowed {
+          if values.contains_key(k) {
+            out.push(k.clone());
+          } else if let Some(provider) = &self.provider
+            && provider(caller, k).is_some()
+          {
+            out.push(k.clone());
+          }
         }
+        out
       }
-    }
-    keys.into_iter().collect()
+      Some(allowed) => {
+        let mut out: Vec<String> = values.keys().filter(|k| allowed.contains(*k)).cloned().collect();
+        if let Some(provider) = &self.provider {
+          for k in allowed {
+            if !values.contains_key(k) && provider(caller, k).is_some() {
+              out.push(k.clone());
+            }
+          }
+        }
+        out
+      }
+      None => values.keys().filter(|k| caller.is_variable_allowed(k)).cloned().collect(),
+    };
+    keys.sort_unstable();
+    keys
   }
 }

@@ -228,26 +228,28 @@ impl WasmWasiPolicy {
     if self.args.iter().any(|a| a.contains('\0')) {
       return Err(inv("wasi.args entry cannot contain NUL"));
     }
-    let mut seen_guests = HashSet::new();
-    for dir in &self.preopened_dirs {
-      if dir.host_path.trim().is_empty() {
-        return Err(inv("wasi.preopened_dirs host_path cannot be empty"));
-      }
-      if dir.guest_path.trim().is_empty() {
-        return Err(inv("wasi.preopened_dirs guest_path cannot be empty"));
-      }
-      if dir.host_path.contains('\0') || dir.guest_path.contains('\0') {
-        return Err(inv("wasi.preopened_dirs path cannot contain NUL"));
-      }
-      if dir.host_path.split(['/', '\\']).any(|seg| seg == "..") {
-        return Err(inv(format!("wasi.preopened_dirs host_path {:?} cannot contain '..' segments", dir.host_path)));
-      }
-      if dir.guest_path.split(['/', '\\']).any(|seg| seg == "..") {
-        return Err(inv(format!("wasi.preopened_dirs guest_path {:?} cannot contain '..' segments", dir.guest_path)));
-      }
-      let norm_guest = normalize_guest_preopen_path(&dir.guest_path);
-      if !seen_guests.insert(norm_guest) {
-        return Err(inv(format!("wasi.preopened_dirs contains duplicate guest_path {:?}", dir.guest_path)));
+    if !self.preopened_dirs.is_empty() {
+      let mut seen_guests = HashSet::with_capacity(self.preopened_dirs.len());
+      for dir in &self.preopened_dirs {
+        if dir.host_path.trim().is_empty() {
+          return Err(inv("wasi.preopened_dirs host_path cannot be empty"));
+        }
+        if dir.guest_path.trim().is_empty() {
+          return Err(inv("wasi.preopened_dirs guest_path cannot be empty"));
+        }
+        if dir.host_path.contains('\0') || dir.guest_path.contains('\0') {
+          return Err(inv("wasi.preopened_dirs path cannot contain NUL"));
+        }
+        if dir.host_path.split(['/', '\\']).any(|seg| seg == "..") {
+          return Err(inv(format!("wasi.preopened_dirs host_path {:?} cannot contain '..' segments", dir.host_path)));
+        }
+        if dir.guest_path.split(['/', '\\']).any(|seg| seg == "..") {
+          return Err(inv(format!("wasi.preopened_dirs guest_path {:?} cannot contain '..' segments", dir.guest_path)));
+        }
+        let norm_guest = normalize_guest_preopen_path(&dir.guest_path);
+        if !seen_guests.insert(norm_guest) {
+          return Err(inv(format!("wasi.preopened_dirs contains duplicate guest_path {:?}", dir.guest_path)));
+        }
       }
     }
     Ok(())

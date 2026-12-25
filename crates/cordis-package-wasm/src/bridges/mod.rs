@@ -74,10 +74,17 @@ use table::{
   remove_owned_entry, send_bounded_stream_chunk,
 };
 
+#[inline]
 pub fn encode_rpc_bounded<T: serde::Serialize + ?Sized>(val: &T, max_bytes: usize) -> Result<Vec<u8>, String> {
   crate::wire::codec::encode_bounded(val, max_bytes).map_err(|e| e.to_string())
 }
 
+#[inline]
 pub fn decode_rpc_bounded<T: serde::de::DeserializeOwned>(bytes: &[u8], max_bytes: usize) -> Result<T, String> {
   crate::wire::codec::decode_bounded(bytes, max_bytes).map_err(|e| e.to_string())
+}
+
+#[inline]
+pub(crate) fn decode_rpc_borrowed<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8], max_bytes: usize) -> Result<T, String> {
+  crate::wire::codec::decode_bounded_borrowed(bytes, max_bytes).map_err(|e| e.to_string())
 }

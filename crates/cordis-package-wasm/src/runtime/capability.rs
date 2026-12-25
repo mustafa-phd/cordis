@@ -37,6 +37,10 @@ pub fn format_capability_denial_with_source(plugin: Option<&str>, kind: &str, ta
   }
 }
 
+const SCHEME_HTTP: u8 = 0b01;
+const SCHEME_HTTPS: u8 = 0b10;
+const SCHEME_ANY: u8 = SCHEME_HTTP | SCHEME_HTTPS;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum SchemeFilter {
   Any,
@@ -45,6 +49,7 @@ pub(super) enum SchemeFilter {
 }
 
 impl SchemeFilter {
+  #[inline]
   pub(super) fn from_str(s: &str) -> Option<Self> {
     match s {
       "http" => Some(Self::Http),
@@ -52,36 +57,219 @@ impl SchemeFilter {
       _ => None,
     }
   }
+
+  #[inline]
+  const fn mask(self) -> u8 {
+    match self {
+      Self::Any => SCHEME_ANY,
+      Self::Http => SCHEME_HTTP,
+      Self::Https => SCHEME_HTTPS,
+    }
+  }
 }
 
-pub(super) type SchemePortRule = (SchemeFilter, Option<u16>);
-
-pub(super) fn rule_set_matches(rules: &HashSet<SchemePortRule>, scheme: SchemeFilter, port: Option<u16>) -> bool {
-  rules.contains(&(SchemeFilter::Any, None)) || rules.contains(&(scheme, None)) || port.is_some_and(|p| rules.contains(&(SchemeFilter::Any, Some(p))) || rules.contains(&(scheme, Some(p))))
+#[derive(Debug, Default, Clone)]
+pub(super) struct SchemePortRules {
+  any_port_mask: u8,
+  ports: Vec<(u16, u8)>,
 }
 
-pub(super) fn intersect_rule_sets(a: &HashSet<SchemePortRule>, b: &HashSet<SchemePortRule>, dst: &mut HashSet<SchemePortRule>) -> usize {
-  let mut added = 0;
-  let mut emit_if_covered = |src: &HashSet<SchemePortRule>, other: &HashSet<SchemePortRule>| {
-    for &(s, p) in src {
-      let covered = match s {
-        SchemeFilter::Any => other.contains(&(SchemeFilter::Any, None)) || p.is_some_and(|port| other.contains(&(SchemeFilter::Any, Some(port)))),
-        specific => rule_set_matches(other, specific, p),
-      };
-      if covered && dst.insert((s, p)) {
-        added += 1;
-      } else if s == SchemeFilter::Any {
-        for specific in [SchemeFilter::Http, SchemeFilter::Https] {
-          if rule_set_matches(other, specific, p) && dst.insert((specific, p)) {
-            added += 1;
-          }
+impl SchemePortRules {
+  #[inline]
+  fn is_empty(&self) -> bool {
+    self.any_port_mask == 0 && self.ports.is_empty()
+  }
+
+  #[inline]
+  fn insert(&mut self, scheme: SchemeFilter, port: Option<u16>) -> bool {
+    let bits = scheme.mask();
+    match port {
+      None => {
+        let prev = self.any_port_mask;
+        self.any_port_mask |= bits;
+        self.any_port_mask != prev
+      }
+      Some(p) => {
+        if let Some((_, m)) = self.ports.iter_mut().find(|(rp, _)| *rp == p) {
+          let prev = *m;
+          *m |= bits;
+          *m != prev
+        } else {
+          self.ports.push((p, bits));
+          true
         }
       }
     }
-  };
-  emit_if_covered(a, b);
-  emit_if_covered(b, a);
-  added
+  }
+
+  #[inline]
+  fn port_mask(&self, port: u16) -> u8 {
+    for &(rp, m) in &self.ports {
+      if rp == port {
+        return m;
+      }
+    }
+    0
+  }
+
+  #[inline]
+  fn matches(&self, scheme_bit: u8, port: Option<u16>) -> bool {
+    if (self.any_port_mask & scheme_bit) != 0 {
+      return true;
+    }
+    if let Some(p) = port {
+      for &(rp, m) in &self.ports {
+        if rp == p && (m & scheme_bit) != 0 {
+          return true;
+        }
+      }
+    }
+    false
+  }
+
+  fn merge_from(&mut self, other: &Self) -> usize {
+    let mut added = 0;
+    let new_any = other.any_port_mask & !self.any_port_mask;
+    if new_any != 0 {
+      self.any_port_mask |= new_any;
+      added += 1;
+    }
+    for &(p, bits) in &other.ports {
+      if let Some((_, m)) = self.ports.iter_mut().find(|(rp, _)| *rp == p) {
+        let prev = *m;
+        *m |= bits;
+        if *m != prev {
+          added += 1;
+        }
+      } else {
+        self.ports.push((p, bits));
+        added += 1;
+      }
+    }
+    added
+  }
+
+  fn intersect(a: &Self, b: &Self) -> Self {
+    let any_port_mask = a.any_port_mask & b.any_port_mask;
+    let mut ports = Vec::new();
+    for &(p, am) in &a.ports {
+      let eff = (a.any_port_mask | am) & (b.any_port_mask | b.port_mask(p));
+      let extra = eff & !any_port_mask;
+      if extra != 0 {
+        ports.push((p, extra));
+      }
+    }
+    for &(p, bm) in &b.ports {
+      if ports.iter().any(|&(rp, _)| rp == p) {
+        continue;
+      }
+      let eff = (a.any_port_mask | a.port_mask(p)) & (b.any_port_mask | bm);
+      let extra = eff & !any_port_mask;
+      if extra != 0 {
+        ports.push((p, extra));
+      }
+    }
+    Self { any_port_mask, ports }
+  }
+}
+
+const SMALL_HOST_TABLE_CAP: usize = 16;
+
+#[derive(Debug, Clone)]
+pub(super) enum HostRuleTable {
+  Small(Vec<(String, SchemePortRules)>),
+  Large(HashMap<String, SchemePortRules>),
+}
+
+impl Default for HostRuleTable {
+  fn default() -> Self {
+    Self::Small(Vec::new())
+  }
+}
+
+impl HostRuleTable {
+  #[inline]
+  fn is_empty(&self) -> bool {
+    match self {
+      Self::Small(v) => v.is_empty(),
+      Self::Large(m) => m.is_empty(),
+    }
+  }
+
+  #[inline]
+  fn len(&self) -> usize {
+    match self {
+      Self::Small(v) => v.len(),
+      Self::Large(m) => m.len(),
+    }
+  }
+
+  #[inline]
+  fn get(&self, key: &str) -> Option<&SchemePortRules> {
+    match self {
+      Self::Small(v) => v.iter().find(|(k, _)| k.len() == key.len() && k == key).map(|(_, r)| r),
+      Self::Large(m) => m.get(key),
+    }
+  }
+
+  fn get_or_insert_mut(&mut self, key: String) -> &mut SchemePortRules {
+    let should_spill = match self {
+      Self::Small(v) => v.len() >= SMALL_HOST_TABLE_CAP && !v.iter().any(|(k, _)| k.len() == key.len() && *k == key),
+      Self::Large(_) => false,
+    };
+    if should_spill {
+      let entries = match self {
+        Self::Small(v) => std::mem::take(v),
+        Self::Large(_) => Vec::new(),
+      };
+      let mut map = HashMap::with_capacity(entries.len() + 1);
+      for (k, r) in entries {
+        map.insert(k, r);
+      }
+      *self = Self::Large(map);
+    }
+    match self {
+      Self::Small(v) => {
+        if let Some(pos) = v.iter().position(|(k, _)| k.len() == key.len() && *k == key) {
+          return &mut v[pos].1;
+        }
+        let idx = v.len();
+        v.push((key, SchemePortRules::default()));
+        &mut v[idx].1
+      }
+      Self::Large(m) => m.entry(key).or_default(),
+    }
+  }
+
+  fn for_each(&self, mut f: impl FnMut(&str, &SchemePortRules)) {
+    match self {
+      Self::Small(v) => {
+        for (k, r) in v {
+          f(k, r);
+        }
+      }
+      Self::Large(m) => {
+        for (k, r) in m {
+          f(k, r);
+        }
+      }
+    }
+  }
+
+  fn merge_into(self, dst: &mut Self, count: &mut usize) {
+    match self {
+      Self::Small(v) => {
+        for (host, rules) in v {
+          *count += dst.get_or_insert_mut(host).merge_from(&rules);
+        }
+      }
+      Self::Large(m) => {
+        for (host, rules) in m {
+          *count += dst.get_or_insert_mut(host).merge_from(&rules);
+        }
+      }
+    }
+  }
 }
 
 pub(super) fn dot_suffixes(host: &str) -> impl Iterator<Item = &str> {
@@ -90,13 +278,76 @@ pub(super) fn dot_suffixes(host: &str) -> impl Iterator<Item = &str> {
 
 #[derive(Debug, Default, Clone)]
 pub struct OutboundHostMatcher {
-  pub(super) exact: HashMap<String, HashSet<SchemePortRule>>,
-  pub(super) wildcards: HashMap<String, HashSet<SchemePortRule>>,
+  pub(super) exact: HostRuleTable,
+  pub(super) wildcards: HostRuleTable,
   pub(super) rule_count: usize,
 }
 
 pub(super) fn bad_host_pattern(raw: &str, detail: &str) -> WasmHostError {
   WasmHostError::InvalidManifest(format!("invalid allowed_outbound_hosts pattern {raw:?}: {detail}"))
+}
+
+fn try_fast_parse_pattern(trimmed: &str) -> Option<(SchemeFilter, &str, bool, Option<u16>)> {
+  let (scheme, rest, default_port) = if let Some(r) = trimmed.strip_prefix("https://") {
+    (SchemeFilter::Https, r, Some(443u16))
+  } else if let Some(r) = trimmed.strip_prefix("http://") {
+    (SchemeFilter::Http, r, Some(80u16))
+  } else if trimmed.contains("://") {
+    return None;
+  } else {
+    (SchemeFilter::Any, trimmed, None)
+  };
+  let rest = rest.strip_suffix('/').unwrap_or(rest);
+  if rest.is_empty() {
+    return None;
+  }
+  let (host_raw, port) = if let Some(colon) = rest.find(':') {
+    let port_str = &rest[colon + 1..];
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+      return None;
+    }
+    let p = port_str.parse::<u16>().ok()?;
+    (&rest[..colon], Some(p))
+  } else {
+    (rest, default_port)
+  };
+  let (is_wildcard, domain) = match host_raw.strip_prefix("*.") {
+    Some(s) => (true, s),
+    None => (false, host_raw),
+  };
+  let domain = domain.trim_end_matches('.');
+  if domain.is_empty() {
+    return None;
+  }
+  let mut last_label_has_alpha = false;
+  let mut label_len = 0usize;
+  let bytes = domain.as_bytes();
+  let mut i = 0;
+  while i < bytes.len() {
+    let b = bytes[i];
+    if b == b'.' {
+      if label_len == 0 {
+        return None;
+      }
+      label_len = 0;
+      last_label_has_alpha = false;
+    } else if b.is_ascii_alphabetic() {
+      if label_len == 0 && bytes.len() - i >= 4 && bytes[i..i + 4].eq_ignore_ascii_case(b"xn--") {
+        return None;
+      }
+      label_len += 1;
+      last_label_has_alpha = true;
+    } else if b.is_ascii_digit() || b == b'-' {
+      label_len += 1;
+    } else {
+      return None;
+    }
+    i += 1;
+  }
+  if label_len == 0 || !last_label_has_alpha {
+    return None;
+  }
+  Some((scheme, domain, is_wildcard, port))
 }
 
 impl OutboundHostMatcher {
@@ -120,6 +371,12 @@ impl OutboundHostMatcher {
     if trimmed.contains('@') {
       return Err(bad_host_pattern(raw, "userinfo is not allowed"));
     }
+    if let Some((scheme, domain, is_wildcard, port)) = try_fast_parse_pattern(trimmed) {
+      let key = if domain.bytes().any(|b| b.is_ascii_uppercase()) { domain.to_ascii_lowercase() } else { domain.to_owned() };
+      let table = if is_wildcard { &mut self.wildcards } else { &mut self.exact };
+      self.rule_count += usize::from(table.get_or_insert_mut(key).insert(scheme, port));
+      return Ok(());
+    }
     let has_scheme = trimmed.contains("://");
     let (parsed, port) = if has_scheme {
       let url = Url::parse(trimmed).map_err(|e| bad_host_pattern(raw, &format!("invalid URL: {e}")))?;
@@ -127,7 +384,7 @@ impl OutboundHostMatcher {
       (url, port)
     } else {
       let url = Url::parse(&format!("http://{trimmed}")).map_err(|e| bad_host_pattern(raw, &format!("invalid host/port: {e}")))?;
-      let port = url.port().or_else(|| Url::parse(&format!("https://{trimmed}")).ok().and_then(|u| u.port()).filter(|&p| p == 80));
+      let port = url.port().or_else(|| if trimmed.contains(":80") { Url::parse(&format!("https://{trimmed}")).ok().and_then(|u| u.port()).filter(|&p| p == 80) } else { None });
       (url, port)
     };
     let scheme = if has_scheme {
@@ -153,12 +410,12 @@ impl OutboundHostMatcher {
       if suffix.split('.').any(str::is_empty) {
         return Err(WasmHostError::InvalidManifest(format!("invalid allowed_outbound_hosts wildcard pattern {raw:?}: empty DNS label")));
       }
-      self.rule_count += usize::from(self.wildcards.entry(suffix.to_owned()).or_default().insert((scheme, port)));
+      self.rule_count += usize::from(self.wildcards.get_or_insert_mut(suffix.to_owned()).insert(scheme, port));
     } else {
       if host_lower.contains('*') {
         return Err(bad_host_pattern(raw, "wildcard only allowed as leading '*.'"));
       }
-      self.rule_count += usize::from(self.exact.entry(host_lower).or_default().insert((scheme, port)));
+      self.rule_count += usize::from(self.exact.get_or_insert_mut(host_lower).insert(scheme, port));
     }
     Ok(())
   }
@@ -167,23 +424,18 @@ impl OutboundHostMatcher {
     self.rule_count == 0
   }
 
-  pub(super) fn insert_intersected(dst_map: &mut HashMap<String, HashSet<SchemePortRule>>, count: &mut usize, key: &str, a: &HashSet<SchemePortRule>, b: &HashSet<SchemePortRule>) {
-    let mut matched = HashSet::new();
-    if intersect_rule_sets(a, b, &mut matched) > 0 {
-      let entry = dst_map.entry(key.to_owned()).or_default();
-      for r in matched {
-        *count += usize::from(entry.insert(r));
-      }
+  pub(super) fn insert_intersected(dst_map: &mut HostRuleTable, count: &mut usize, key: &str, a: &SchemePortRules, b: &SchemePortRules) {
+    let matched = SchemePortRules::intersect(a, b);
+    if !matched.is_empty() {
+      *count += dst_map.get_or_insert_mut(key.to_owned()).merge_from(&matched);
     }
   }
 
-  pub(super) fn intersect_against_wildcards(
-    src: &HashMap<String, HashSet<SchemePortRule>>, wild: &HashMap<String, HashSet<SchemePortRule>>, dst: &mut HashMap<String, HashSet<SchemePortRule>>, count: &mut usize, include_self: bool,
-  ) {
+  pub(super) fn intersect_against_wildcards(src: &HostRuleTable, wild: &HostRuleTable, dst: &mut HostRuleTable, count: &mut usize, include_self: bool) {
     if src.is_empty() || wild.is_empty() {
       return;
     }
-    for (host, rules) in src {
+    src.for_each(|host, rules| {
       if include_self && let Some(w_rules) = wild.get(host) {
         Self::insert_intersected(dst, count, host, rules, w_rules);
       }
@@ -192,7 +444,7 @@ impl OutboundHostMatcher {
           Self::insert_intersected(dst, count, host, rules, w_rules);
         }
       }
-    }
+    });
   }
 
   pub fn clamp_to(&self, ceiling: &Self) -> Self {
@@ -201,11 +453,11 @@ impl OutboundHostMatcher {
     }
     let mut out = Self::empty();
     let (small, large) = if self.exact.len() <= ceiling.exact.len() { (&self.exact, &ceiling.exact) } else { (&ceiling.exact, &self.exact) };
-    for (host, s_rules) in small {
+    small.for_each(|host, s_rules| {
       if let Some(l_rules) = large.get(host) {
         Self::insert_intersected(&mut out.exact, &mut out.rule_count, host, s_rules, l_rules);
       }
-    }
+    });
     Self::intersect_against_wildcards(&self.exact, &ceiling.wildcards, &mut out.exact, &mut out.rule_count, false);
     Self::intersect_against_wildcards(&ceiling.exact, &self.wildcards, &mut out.exact, &mut out.rule_count, false);
     Self::intersect_against_wildcards(&self.wildcards, &ceiling.wildcards, &mut out.wildcards, &mut out.rule_count, true);
@@ -217,26 +469,34 @@ impl OutboundHostMatcher {
     if other.rule_count == 0 {
       return;
     }
-    for (src, dst) in [(other.exact, &mut self.exact), (other.wildcards, &mut self.wildcards)] {
-      for (host, rules) in src {
-        let entry = dst.entry(host).or_default();
-        for rule in rules {
-          self.rule_count += usize::from(entry.insert(rule));
-        }
+    other.exact.merge_into(&mut self.exact, &mut self.rule_count);
+    other.wildcards.merge_into(&mut self.wildcards, &mut self.rule_count);
+  }
+
+  #[inline]
+  pub(super) fn matches_local(&self, scheme: &str, host: &str, port: Option<u16>) -> bool {
+    let scheme_bit = match scheme {
+      "http" => SCHEME_HTTP,
+      "https" => SCHEME_HTTPS,
+      _ => return false,
+    };
+    if self.exact.get(host).is_some_and(|r| r.matches(scheme_bit, port)) {
+      return true;
+    }
+    match &self.wildcards {
+      HostRuleTable::Small(v) => {
+        v.iter().any(|(suffix, r)| host.len() > suffix.len() && host.as_bytes()[host.len() - suffix.len() - 1] == b'.' && host.ends_with(suffix.as_str()) && r.matches(scheme_bit, port))
       }
+      HostRuleTable::Large(m) => !m.is_empty() && dot_suffixes(host).any(|suffix| m.get(suffix).is_some_and(|r| r.matches(scheme_bit, port))),
     }
   }
 
-  pub(super) fn matches_local(&self, scheme: &str, host: &str, port: Option<u16>) -> bool {
-    let Some(sf) = SchemeFilter::from_str(scheme) else { return false };
-    self.exact.get(host).is_some_and(|r| rule_set_matches(r, sf, port))
-      || (!self.wildcards.is_empty() && dot_suffixes(host).any(|suffix| self.wildcards.get(suffix).is_some_and(|r| rule_set_matches(r, sf, port))))
-  }
-
+  #[inline]
   pub(super) fn is_allowed_parts(&self, scheme: &str, host: &str, port: Option<u16>) -> bool {
     self.rule_count > 0 && self.matches_local(scheme, host, port)
   }
 
+  #[inline]
   pub fn is_allowed(&self, url: &Url) -> bool {
     if self.is_empty() {
       return false;

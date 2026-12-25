@@ -6,7 +6,7 @@ use cordis_core::{Context, CoreError, Disposable, EventKey, EventOptions, SyncMo
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::LocalKey;
 use tokio::sync::mpsc;
@@ -81,7 +81,7 @@ pub(super) struct TopicSubscriber {
 
 #[derive(Default)]
 pub(super) struct TopicBucket {
-  pub(super) subscribers: HashMap<u64, TopicSubscriber>,
+  pub(super) subscribers: Vec<(u64, TopicSubscriber)>,
 }
 
 #[derive(Default)]
@@ -98,6 +98,7 @@ pub(super) struct OwnedService {
 /// O(1) binary `postcard` byte-bus connecting WASM plugins and host services on a `Context`.
 pub struct Wire {
   pub(super) topics: RwLock<TopicsState>,
+  pub(super) topic_count: AtomicUsize,
   pub(super) services: RwLock<HashMap<String, OwnedService>>,
   pub(super) service_epoch: AtomicU64,
 }
@@ -112,7 +113,7 @@ impl Wire {
     if let Some(existing) = root.get_named::<Self>(WASM_WIRE_SERVICE) {
       return Ok(existing.into_inner());
     }
-    let wire = Arc::new(Self { topics: RwLock::new(TopicsState::default()), services: RwLock::new(HashMap::new()), service_epoch: AtomicU64::new(0) });
+    let wire = Arc::new(Self { topics: RwLock::new(TopicsState::default()), topic_count: AtomicUsize::new(0), services: RwLock::new(HashMap::new()), service_epoch: AtomicU64::new(0) });
     let _ = root.provide_named(WASM_WIRE_SERVICE, Arc::clone(&wire)).map_err(|e| e.to_string())?;
     Ok(wire)
   }
@@ -143,7 +144,7 @@ impl Wire {
     let mut reached = 0u32;
     let mut dropped = Vec::new();
     let mut remaining = bucket.subscribers.len();
-    for sub in bucket.subscribers.values() {
+    for (_, sub) in &bucket.subscribers {
       remaining -= 1;
       let ev = if remaining == 0 {
         match shared.take() {
@@ -169,6 +170,9 @@ impl Wire {
   }
 
   pub(super) fn dispatch_to_topic(&self, topic: &str, payload: Arc<[u8]>, hops: u8) -> u32 {
+    if self.topic_count.load(Ordering::Acquire) == 0 {
+      return 0;
+    }
     let (reached, dropped_info) = {
       let topics = read(&self.topics);
       let Some((k, bucket)) = topics.map.get_key_value(topic) else {
@@ -195,12 +199,13 @@ impl Wire {
         Some(b) => b,
         None => topics.map.entry(Arc::from(topic)).or_default(),
       };
-      match bucket.subscribers.get_mut(&fiber_id) {
-        Some(entry) => entry.ref_count += 1,
+      match bucket.subscribers.iter_mut().find(|(id, _)| *id == fiber_id) {
+        Some((_, entry)) => entry.ref_count += 1,
         None => {
-          bucket.subscribers.insert(fiber_id, TopicSubscriber { ref_count: 1, event_tx, observer });
+          bucket.subscribers.push((fiber_id, TopicSubscriber { ref_count: 1, event_tx, observer }));
         }
       }
+      self.topic_count.store(topics.map.len(), Ordering::Release);
       topics.shared_listener.is_none()
     };
     if needs_shared {
@@ -232,10 +237,10 @@ impl Wire {
     let shared = {
       let mut topics = write(&self.topics);
       let empty = if let Some(bucket) = topics.map.get_mut(topic) {
-        if let Some(sub) = bucket.subscribers.get_mut(&fiber_id) {
-          sub.ref_count = sub.ref_count.saturating_sub(1);
-          if sub.ref_count == 0 {
-            bucket.subscribers.remove(&fiber_id);
+        if let Some(pos) = bucket.subscribers.iter().position(|(id, _)| *id == fiber_id) {
+          bucket.subscribers[pos].1.ref_count = bucket.subscribers[pos].1.ref_count.saturating_sub(1);
+          if bucket.subscribers[pos].1.ref_count == 0 {
+            bucket.subscribers.swap_remove(pos);
           }
         }
         bucket.subscribers.is_empty()
@@ -245,6 +250,7 @@ impl Wire {
       if empty {
         topics.map.remove(topic);
       }
+      self.topic_count.store(topics.map.len(), Ordering::Release);
       topics.map.is_empty().then(|| topics.shared_listener.take().map(ActiveListener::deactivate)).flatten()
     };
     if let Some(d) = shared {
@@ -261,7 +267,17 @@ impl Wire {
   }
 
   pub(super) fn publish_shared(&self, root: &Context, topic: &str, into_shared: impl FnOnce() -> Arc<[u8]>, hops: u8) -> Result<u32, String> {
-    let (reached, dropped_info, ext_wasm, shared) = {
+    if self.topic_count.load(Ordering::Acquire) == 0 {
+      if root.listener_count_of::<WasmEvent>() == 0 {
+        return Ok(0);
+      }
+      let shared = into_shared();
+      let _hops_guard = TlsGuard::enter(&ACTIVE_WASM_EMIT_HOPS, Some(hops));
+      let env = WasmEventEnvelope { event_name: topic.to_owned(), payload: shared, hops };
+      root.emit::<WasmEvent>(&env).map_err(|e| e.to_string())?;
+      return Ok(0);
+    }
+    let (reached, dropped_info, ext_shared) = {
       let topics = read(&self.topics);
       let own_shared = usize::from(topics.shared_listener.is_some());
       let entry = topics.map.get_key_value(topic);
@@ -272,11 +288,12 @@ impl Wire {
       }
       let shared = into_shared();
       if let Some((k, bucket)) = entry.filter(|(_, b)| !b.subscribers.is_empty()) {
-        let (reached, dropped) = Self::dispatch_bucket(k, bucket, Arc::clone(&shared), hops);
+        let ext_payload = ext_wasm.then(|| Arc::clone(&shared));
+        let (reached, dropped) = Self::dispatch_bucket(k, bucket, shared, hops);
         let dropped_info = (!dropped.is_empty()).then(|| (Arc::clone(k), dropped));
-        (reached, dropped_info, ext_wasm, shared)
+        (reached, dropped_info, ext_payload)
       } else {
-        (0, None, ext_wasm, shared)
+        (0, None, Some(shared))
       }
     };
     if let Some((topic_key, dropped)) = dropped_info {
@@ -284,7 +301,7 @@ impl Wire {
         obs.record_dropped_event(&topic_key);
       }
     }
-    if ext_wasm {
+    if let Some(shared) = ext_shared {
       let _hops_guard = TlsGuard::enter(&ACTIVE_WASM_EMIT_HOPS, Some(hops));
       let env = WasmEventEnvelope { event_name: topic.to_owned(), payload: shared, hops };
       root.emit::<WasmEvent>(&env).map_err(|e| e.to_string())?;
@@ -324,7 +341,7 @@ impl Wire {
   }
 
   pub fn topic_count(&self) -> usize {
-    read(&self.topics).map.len()
+    self.topic_count.load(Ordering::Acquire)
   }
 
   pub fn service_count(&self) -> usize {
@@ -337,6 +354,7 @@ impl Drop for Wire {
     let shared = {
       let mut topics = write(&self.topics);
       topics.map.clear();
+      self.topic_count.store(0, Ordering::Release);
       topics.shared_listener.take().map(ActiveListener::deactivate)
     };
     if let Some(d) = shared {

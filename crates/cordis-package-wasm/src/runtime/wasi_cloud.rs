@@ -2,7 +2,6 @@ use super::store::{WasmStoreState, charge_host_call};
 use crate::abi::WasmLogLevel;
 use crate::stores::KvStore;
 use crate::wire::services::kv::{KvCasResult, KvSetEntry};
-use std::collections::HashMap;
 use std::sync::Arc;
 use wasmtime::component::{Linker, Resource, ResourceType};
 use wasmtime_wasi::ResourceTable;
@@ -38,24 +37,34 @@ enum TrackedCloudResource {
 
 #[derive(Default)]
 pub(super) struct WasiCloudResourceTracker {
-  resources: HashMap<u32, TrackedCloudResource>,
+  resources: Vec<(u32, TrackedCloudResource)>,
 }
 
 impl WasiCloudResourceTracker {
+  fn upsert(&mut self, rep: u32, kind: TrackedCloudResource) {
+    if let Some((_, existing)) = self.resources.iter_mut().rev().find(|(r, _)| *r == rep) {
+      *existing = kind;
+    } else {
+      self.resources.push((rep, kind));
+    }
+  }
+
   fn push_bucket(&mut self, table: &mut ResourceTable, val: WasiKvBucket) -> Result<Resource<WasiKvBucket>, wasmtime_wasi::ResourceTableError> {
     let res = table.push(val)?;
-    self.resources.insert(res.rep(), TrackedCloudResource::Bucket);
+    self.upsert(res.rep(), TrackedCloudResource::Bucket);
     Ok(res)
   }
 
   fn push_cas(&mut self, table: &mut ResourceTable, val: WasiKvCas) -> Result<Resource<WasiKvCas>, wasmtime_wasi::ResourceTableError> {
     let res = table.push(val)?;
-    self.resources.insert(res.rep(), TrackedCloudResource::Cas);
+    self.upsert(res.rep(), TrackedCloudResource::Cas);
     Ok(res)
   }
 
   fn untrack(&mut self, rep: u32) {
-    self.resources.remove(&rep);
+    if let Some(pos) = self.resources.iter().rposition(|(r, _)| *r == rep) {
+      self.resources.swap_remove(pos);
+    }
   }
 
   /// Deletes only transient per-call `wasi:keyvalue` resources from `table`,
@@ -64,7 +73,7 @@ impl WasiCloudResourceTracker {
     if self.resources.is_empty() {
       return;
     }
-    for (rep, kind) in self.resources.drain() {
+    for (rep, kind) in self.resources.drain(..) {
       match kind {
         TrackedCloudResource::Bucket => {
           let _ = table.delete(Resource::<WasiKvBucket>::new_own(rep));
@@ -109,15 +118,22 @@ fn check_keys_payload(state: &WasmStoreState, keys: &[String]) -> Result<(), Str
   Ok(())
 }
 
-fn resolve_kv_bucket(state: &WasmStoreState, bucket: &Resource<WasiKvBucket>) -> wasmtime::Result<Result<(String, KvStore), KvErr>> {
-  let store_name = state.wasi_table.get(bucket)?.store_name.clone();
-  if state.caller_context.check_kv_store(&store_name).is_err() {
+fn resolve_kv_bucket_ref<'a>(state: &'a WasmStoreState, bucket: &Resource<WasiKvBucket>) -> wasmtime::Result<Result<(&'a str, &'a KvStore), KvErr>> {
+  let store_name = state.wasi_table.get(bucket)?.store_name.as_str();
+  if state.caller_context.check_kv_store(store_name).is_err() {
     return Ok(Err(KvErr::AccessDenied));
   }
-  let Some(kv) = state.kv_store.clone() else {
+  let Some(kv) = state.kv_store.as_ref() else {
     return Ok(Err(KvErr::NoSuchStore));
   };
   Ok(Ok((store_name, kv)))
+}
+
+fn resolve_kv_bucket(state: &WasmStoreState, bucket: &Resource<WasiKvBucket>) -> wasmtime::Result<Result<(String, KvStore), KvErr>> {
+  match resolve_kv_bucket_ref(state, bucket)? {
+    Ok((store_name, kv)) => Ok(Ok((store_name.to_owned(), kv.clone()))),
+    Err(err) => Ok(Err(err)),
+  }
 }
 
 fn config_get(state: &WasmStoreState, key: String) -> Result<Option<String>, String> {
@@ -171,11 +187,11 @@ fn kv_bucket_get(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, key: St
   if let Err(err) = check_payload_len(state, "kv key", key.len()) {
     return Ok(Err(KvErr::Other(err)));
   }
-  let (store_name, kv) = match resolve_kv_bucket(state, self_)? {
+  let (store_name, kv) = match resolve_kv_bucket_ref(state, self_)? {
     Ok(pair) => pair,
     Err(err) => return Ok(Err(err)),
   };
-  let value = kv.get(&store_name, &key);
+  let value = kv.get(store_name, &key);
   if let Some(ref v) = value
     && let Err(err) = check_payload_len(state, "kv value", v.len())
   {
@@ -202,11 +218,11 @@ fn kv_bucket_delete(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, key:
   if let Err(err) = check_payload_len(state, "kv key", key.len()) {
     return Ok(Err(KvErr::Other(err)));
   }
-  let (store_name, kv) = match resolve_kv_bucket(state, self_)? {
+  let (store_name, kv) = match resolve_kv_bucket_ref(state, self_)? {
     Ok(pair) => pair,
     Err(err) => return Ok(Err(err)),
   };
-  let _ = kv.delete(&store_name, &key);
+  let _ = kv.delete(store_name, &key);
   Ok(Ok(()))
 }
 
@@ -214,11 +230,11 @@ fn kv_bucket_exists(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, key:
   if let Err(err) = check_payload_len(state, "kv key", key.len()) {
     return Ok(Err(KvErr::Other(err)));
   }
-  let (store_name, kv) = match resolve_kv_bucket(state, self_)? {
+  let (store_name, kv) = match resolve_kv_bucket_ref(state, self_)? {
     Ok(pair) => pair,
     Err(err) => return Ok(Err(err)),
   };
-  Ok(Ok(kv.exists(&store_name, &key)))
+  Ok(Ok(kv.exists(store_name, &key)))
 }
 
 type KvKeyPage = (Vec<String>, Option<String>);
@@ -230,12 +246,12 @@ fn kv_bucket_list_keys(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, c
   {
     return Ok(Err(KvErr::Other(err)));
   }
-  let (store_name, kv) = match resolve_kv_bucket(state, self_)? {
+  let (store_name, kv) = match resolve_kv_bucket_ref(state, self_)? {
     Ok(pair) => pair,
     Err(err) => return Ok(Err(err)),
   };
   let max_bytes = state.caller_context.max_payload_bytes();
-  Ok(kv.list_keys_page(&store_name, None, cursor.as_deref(), None, max_bytes).map(|p| (p.keys, p.next_cursor)).map_err(KvErr::Other))
+  Ok(kv.list_keys_page(store_name, None, cursor.as_deref(), None, max_bytes).map(|p| (p.keys, p.next_cursor)).map_err(KvErr::Other))
 }
 
 fn kv_atomics_increment(state: &WasmStoreState, bucket: &Resource<WasiKvBucket>, key: String, delta: i64) -> wasmtime::Result<Result<i64, KvErr>> {
