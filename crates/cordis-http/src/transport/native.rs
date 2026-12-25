@@ -584,50 +584,65 @@ impl ClientPoolKey {
     ClientPoolKeyRef { base: self.base, target: self.target.as_ref(), isolation: self.isolation }
   }
 }
-trait ClientPoolLookup {
-  fn as_pool_ref(&self) -> ClientPoolKeyRef<'_>;
+macro_rules! impl_key_lookup {
+  ($trait:ident, $method:ident, $owned:ty, $ref:ty, eq: |$a:ident, $b:ident| $eq:expr, hash: |$r:ident, $st:ident| $hash:block) => {
+    trait $trait {
+      fn $method(&self) -> $ref;
+    }
+    impl $trait for $owned {
+      fn $method(&self) -> $ref {
+        self.as_ref()
+      }
+    }
+    impl $trait for $ref {
+      fn $method(&self) -> $ref {
+        *self
+      }
+    }
+    impl<'a> Borrow<dyn $trait + 'a> for $owned {
+      fn borrow(&self) -> &(dyn $trait + 'a) {
+        self
+      }
+    }
+    impl PartialEq for dyn $trait + '_ {
+      fn eq(&self, other: &Self) -> bool {
+        let ($a, $b) = (self.$method(), other.$method());
+        $eq
+      }
+    }
+    impl Eq for dyn $trait + '_ {}
+    impl Hash for dyn $trait + '_ {
+      fn hash<H: Hasher>(&self, $st: &mut H) {
+        let $r = self.$method();
+        $hash
+      }
+    }
+    impl PartialEq for $owned {
+      fn eq(&self, other: &Self) -> bool {
+        (self as &dyn $trait) == (other as &dyn $trait)
+      }
+    }
+    impl Eq for $owned {}
+    impl Hash for $owned {
+      fn hash<H: Hasher>(&self, state: &mut H) {
+        (self as &dyn $trait).hash(state);
+      }
+    }
+  };
 }
-impl ClientPoolLookup for ClientPoolKey {
-  fn as_pool_ref(&self) -> ClientPoolKeyRef<'_> {
-    self.as_ref()
-  }
-}
-impl ClientPoolLookup for ClientPoolKeyRef<'_> {
-  fn as_pool_ref(&self) -> ClientPoolKeyRef<'_> {
-    *self
-  }
-}
-impl<'a> Borrow<dyn ClientPoolLookup + 'a> for ClientPoolKey {
-  fn borrow(&self) -> &(dyn ClientPoolLookup + 'a) {
-    self
-  }
-}
-impl PartialEq for dyn ClientPoolLookup + '_ {
-  fn eq(&self, other: &Self) -> bool {
-    let (a, b) = (self.as_pool_ref(), other.as_pool_ref());
-    a.base == b.base && a.isolation == b.isolation && a.target == b.target
-  }
-}
-impl Eq for dyn ClientPoolLookup + '_ {}
-impl Hash for dyn ClientPoolLookup + '_ {
-  fn hash<H: Hasher>(&self, state: &mut H) {
-    let r = self.as_pool_ref();
+
+impl_key_lookup!(
+  ClientPoolLookup,
+  as_pool_ref,
+  ClientPoolKey,
+  ClientPoolKeyRef<'_>,
+  eq: |a, b| a.base == b.base && a.isolation == b.isolation && a.target == b.target,
+  hash: |r, state| {
     r.base.hash(state);
     r.target.hash(state);
     r.isolation.hash(state);
   }
-}
-impl PartialEq for ClientPoolKey {
-  fn eq(&self, other: &Self) -> bool {
-    (self as &dyn ClientPoolLookup) == (other as &dyn ClientPoolLookup)
-  }
-}
-impl Eq for ClientPoolKey {}
-impl Hash for ClientPoolKey {
-  fn hash<H: Hasher>(&self, state: &mut H) {
-    (self as &dyn ClientPoolLookup).hash(state);
-  }
-}
+);
 
 #[derive(Debug, Clone, Copy)]
 struct AuthorityKeyRef<'a> {
@@ -653,34 +668,13 @@ impl AuthorityKey {
     AuthorityKeyRef { pool: self.pool.as_ref(), is_https: self.is_https, host: self.host.as_str(), port: self.port }
   }
 }
-trait AuthorityLookup {
-  fn as_auth_ref(&self) -> AuthorityKeyRef<'_>;
-}
-impl AuthorityLookup for AuthorityKey {
-  fn as_auth_ref(&self) -> AuthorityKeyRef<'_> {
-    self.as_ref()
-  }
-}
-impl AuthorityLookup for AuthorityKeyRef<'_> {
-  fn as_auth_ref(&self) -> AuthorityKeyRef<'_> {
-    *self
-  }
-}
-impl<'a> Borrow<dyn AuthorityLookup + 'a> for AuthorityKey {
-  fn borrow(&self) -> &(dyn AuthorityLookup + 'a) {
-    self
-  }
-}
-impl PartialEq for dyn AuthorityLookup + '_ {
-  fn eq(&self, other: &Self) -> bool {
-    let (a, b) = (self.as_auth_ref(), other.as_auth_ref());
-    a.is_https == b.is_https && a.port == b.port && a.pool.base == b.pool.base && a.pool.isolation == b.pool.isolation && a.pool.target == b.pool.target && a.host.eq_ignore_ascii_case(b.host)
-  }
-}
-impl Eq for dyn AuthorityLookup + '_ {}
-impl Hash for dyn AuthorityLookup + '_ {
-  fn hash<H: Hasher>(&self, state: &mut H) {
-    let r = self.as_auth_ref();
+impl_key_lookup!(
+  AuthorityLookup,
+  as_auth_ref,
+  AuthorityKey,
+  AuthorityKeyRef<'_>,
+  eq: |a, b| a.is_https == b.is_https && a.port == b.port && a.pool.base == b.pool.base && a.pool.isolation == b.pool.isolation && a.pool.target == b.pool.target && a.host.eq_ignore_ascii_case(b.host),
+  hash: |r, state| {
     r.pool.base.hash(state);
     r.pool.target.hash(state);
     r.pool.isolation.hash(state);
@@ -688,18 +682,7 @@ impl Hash for dyn AuthorityLookup + '_ {
     hash_ascii_lower(r.host, state);
     r.port.hash(state);
   }
-}
-impl PartialEq for AuthorityKey {
-  fn eq(&self, other: &Self) -> bool {
-    (self as &dyn AuthorityLookup) == (other as &dyn AuthorityLookup)
-  }
-}
-impl Eq for AuthorityKey {}
-impl Hash for AuthorityKey {
-  fn hash<H: Hasher>(&self, state: &mut H) {
-    (self as &dyn AuthorityLookup).hash(state);
-  }
-}
+);
 
 struct AuthorityEntry {
   addr: Option<SocketAddr>,

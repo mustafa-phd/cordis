@@ -13,7 +13,7 @@ use crate::body::{HttpRequestMeta, HttpResponse, RequestBody, maybe_decompress_r
 use crate::error::{ConfigValidationError, HttpError, HttpErrorCode};
 use crate::headers::{HeaderPatch, HeaderPatchOp, HttpHeaders, is_valid_http_field_value, is_valid_http_token};
 use crate::proxy::{CompiledProxy, ProxyConfig};
-use crate::retry::{ResolvedRetryPolicy, RetryConfig, compute_backoff_delay, parse_retry_after, resolve_retry_policy};
+use crate::retry::{ResolvedRetryPolicy, RetryBudget, RetryBudgetConfig, RetryConfig, compute_backoff_delay, parse_retry_after, resolve_retry_policy};
 use crate::security::{HttpTlsConfig, SSRF_BLOCKED_PREFIX};
 use crate::settings::{AUTO_ACCEPT_ENCODING, DEFAULT_MAX_REDIRECTS, HttpConfig, RedirectHook, RedirectHop, RedirectMode, RequestConfig, validate_http_config_non_tls, validate_tls};
 use crate::transport::{FetchInit, HttpTransport, default_transport};
@@ -71,8 +71,35 @@ impl CompiledConfig {
   }
 }
 
+const RETRY_BUDGET_CACHE_CAP: usize = 256;
+
 struct HttpShared {
   transport: Arc<dyn HttpTransport>,
+  retry_budgets: Mutex<cordis_core::LruCache<String, RetryBudget>>,
+}
+impl HttpShared {
+  fn new(transport: Arc<dyn HttpTransport>) -> Self {
+    Self { transport, retry_budgets: Mutex::new(cordis_core::LruCache::with_capacity(RETRY_BUDGET_CACHE_CAP)) }
+  }
+  fn budget_key(url: &Url) -> String {
+    let host = url.host_str().unwrap_or("");
+    match url.port_or_known_default() {
+      Some(p) => format!("{}:{p}", host.to_ascii_lowercase()),
+      None => host.to_ascii_lowercase(),
+    }
+  }
+  fn with_budget<R>(&self, key: &str, cfg: RetryBudgetConfig, f: impl FnOnce(&mut RetryBudget) -> R) -> Option<R> {
+    let mut guard = self.retry_budgets.lock().ok()?;
+    if let Some(b) = guard.get_mut(key)
+      && b.config() == cfg
+    {
+      return Some(f(b));
+    }
+    let mut b = RetryBudget::new(cfg);
+    let out = f(&mut b);
+    guard.insert(key.to_owned(), b);
+    Some(out)
+  }
 }
 
 #[derive(Clone)]
@@ -129,7 +156,7 @@ impl Http {
     out
   }
   fn register_inner(ctx: &Context, config: HttpConfig, transport: Arc<dyn HttpTransport>) -> Result<Self, CoreError> {
-    let shared = Arc::new(HttpShared { transport: Arc::clone(&transport) });
+    let shared = Arc::new(HttpShared::new(Arc::clone(&transport)));
     let svc = Self::compile_with(ctx.clone(), config, shared);
     if let Err(e) = &svc.compiled {
       return Err(CoreError::custom(e.to_string()));
@@ -275,6 +302,12 @@ impl Http {
     let active_sig: Option<&AbortSignal> = req_cfg.signal.as_ref();
     #[cfg(not(target_arch = "wasm32"))]
     let deadline = eff_timeout.filter(|&ms| ms > 0).map(|ms| (tokio::time::Instant::now() + Duration::from_millis(ms), ms));
+    #[cfg(not(target_arch = "wasm32"))]
+    let req_method = deadline.is_some().then(|| method.clone());
+    let budget_spec = base_compiled.retry_policy.as_ref().and_then(|p| p.budget).map(|cfg| (HttpShared::budget_key(&target), cfg));
+    if let Some((key, cfg)) = &budget_spec {
+      self.shared.with_budget(key, *cfg, RetryBudget::deposit);
+    }
     let mut base_init = Some(FetchInit {
       method,
       headers: base_headers,
@@ -311,14 +344,21 @@ impl Http {
           self.fetch_single_attempt(&target, init, eff_base, &hop_ctx, has_fetch_hooks).await
         };
         let Some(p) = base_compiled.retry_policy.as_ref().filter(|_| !is_last) else { return res };
+        if !p.should_retry(&res) {
+          return res;
+        }
+        if let Some((key, cfg)) = &budget_spec
+          && !self.shared.with_budget(key, *cfg, RetryBudget::withdraw).unwrap_or(true)
+        {
+          return res;
+        }
         let wait = match &res {
-          Ok(resp) if p.allows_status(resp.status) => {
+          Ok(resp) => {
             let ra = resp.headers.get("retry-after").and_then(parse_retry_after).map(|d| d.min(p.max_delay));
             resp.cancel();
             ra.unwrap_or_else(|| compute_backoff_delay(p, attempt))
           }
-          Err(e) if e.is_retryable() => compute_backoff_delay(p, attempt),
-          _ => return res,
+          Err(_) => compute_backoff_delay(p, attempt),
         };
         check_abort(active_sig)?;
         sleep_with_abort(wait, active_sig).await?;
@@ -328,11 +368,11 @@ impl Http {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some((dl, ms)) = deadline {
       let resp = tokio::time::timeout_at(dl, run_attempts).await.map_err(|_| {
-        let m = base_init.as_ref().map_or("GET", |i| i.method.as_str());
+        let m = req_method.as_deref().unwrap_or("GET");
         HttpError::timeout(m, target.as_str(), ms)
       })??;
       if resp.body.is_streaming() {
-        let m = base_init.as_ref().map_or_else(|| "GET".to_owned(), |i| i.method.clone());
+        let m = req_method.unwrap_or_else(|| "GET".to_owned());
         resp.body.wrap_deadline(dl, ms, m, sanitize_parsed_url_owned(target));
       }
       return Ok(resp);
@@ -345,102 +385,23 @@ impl Http {
     let max_redirects = base_init.max_redirects.unwrap_or(p.max_redirects);
     let max_body = base_init.max_body_bytes;
     check_abort(base_init.signal.as_ref())?;
-    if base_init.block_private_ips && !matches!(initial_url.scheme(), "http" | "https") {
-      return Err(HttpError::config_error(format!("{SSRF_BLOCKED_PREFIX} disallowed scheme '{}'", initial_url.scheme())));
-    }
-    if !matches!(initial_url.scheme(), "http" | "https") {
-      return Err(HttpError::config_error(format!("unsupported URL scheme '{}'", initial_url.scheme())));
-    }
-    let follow = redirect_mode == RedirectMode::Follow;
-    let can_follow = follow && max_redirects > 0;
+    validate_url_scheme(initial_url, base_init.block_private_ips)?;
+    let can_follow = redirect_mode == RedirectMode::Follow && max_redirects > 0;
     let body_backup = if can_follow { body.try_clone_replayable() } else { None };
     let mut hop_init = FetchInit { body, ..base_init.clone() };
     if hop_init.proxy.is_none() {
       hop_init.proxy = hop_ctx.proxy.as_deref().and_then(|pr| pr.resolve_for(initial_url));
     }
     let resp = self.shared.transport.fetch(initial_url.clone(), hop_init).await?;
-    if matches!(resp.status, 301 | 302 | 303 | 307 | 308) && resp.headers.contains("location") {
-      return self.handle_redirect_from_first_hop(initial_url.clone(), base_init.clone(), body_backup, resp, hop_ctx).await;
-    }
-    let mut resp = resp.with_meta(HttpRequestMeta { method: base_init.method.clone(), url: sanitize_parsed_url(initial_url) });
-    resp.body.set_max_body_bytes(max_body);
-    if p.auto_dec { maybe_decompress_response(resp, max_body, p.max_ratio) } else { Ok(resp) }
-  }
-  async fn handle_redirect_from_first_hop(&self, cur_url: Url, mut init: FetchInit, body_backup: Option<RequestBody>, resp: HttpResponse, hop_ctx: &HopCtx) -> Result<HttpResponse, HttpError> {
-    let p = hop_ctx.policy;
-    let hop_sig = init.signal.take();
-    let custom_proxy = init.proxy.take();
-    let redirect_mode = init.redirect;
-    let max_redirects = init.max_redirects.unwrap_or(p.max_redirects);
-    let max_body = init.max_body_bytes;
-    let mut previous = Vec::new();
-    if redirect_mode == RedirectMode::Error {
-      let (st, loc) = (resp.status, sanitize_url(resp.headers.get("location").unwrap_or_default()));
-      resp.cancel();
-      return Err(HttpError::redirect_error(&init.method, cur_url.as_str(), format!("redirect blocked (status {st}, location {loc})")));
-    }
-    if redirect_mode == RedirectMode::Follow {
-      let rerr = |m: String| HttpError::redirect_error(&init.method, cur_url.as_str(), m);
-      if max_redirects == 0 {
-        resp.cancel();
-        return Err(rerr(format!("exceeded maximum redirects ({max_redirects})")));
-      }
-      let raw_loc = resp.headers.get("location").unwrap_or_default();
-      let next_url = cur_url.join(raw_loc).map_err(|e| {
-        resp.cancel();
-        rerr(format!("invalid Location '{}': {e}", sanitize_url(raw_loc)))
-      })?;
-      let same_host = match (cur_url.host_str(), next_url.host_str()) {
-        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-        (None, None) => true,
-        _ => false,
+    if is_redirect_response(&resp) {
+      let mut init = base_init.clone();
+      let mut previous = Vec::new();
+      return match resolve_redirect_hop(initial_url, &mut init, (redirect_mode, max_redirects, 0), body_backup, resp, hop_ctx, &mut previous).await? {
+        RedirectStep::Follow(next_url) => self.run_fetch_hops_from(next_url, init, hop_ctx, 1, previous).await,
+        RedirectStep::Return(resp) => finalize_response(resp, init.method, sanitize_parsed_url(initial_url), max_body, p),
       };
-      if !same_host || cur_url.port_or_known_default() != next_url.port_or_known_default() || !cur_url.scheme().eq_ignore_ascii_case(next_url.scheme()) {
-        init.pinned_addrs = None;
-        for h in ["authorization", "proxy-authorization", "cookie", "host"] {
-          init.headers.remove_discard(h);
-        }
-      }
-      let mut stop = false;
-      if let Some(hook) = hop_ctx.on_redirect.as_ref() {
-        previous.push(cur_url.clone());
-        match hook(RedirectHop { status: resp.status, hop: 1, from: cur_url.clone(), to: next_url.clone(), previous: previous.clone(), headers: resp.headers.clone() }).await {
-          Ok(action) if action.stop => stop = true,
-          Ok(action) if action.pinned_addrs.is_some() => init.pinned_addrs = action.pinned_addrs,
-          Ok(_) => {}
-          Err(e) => {
-            resp.cancel();
-            return Err(e);
-          }
-        }
-      }
-      if !stop {
-        if let Err(e) = check_redirect_scheme(&init.method, cur_url.as_str(), &next_url) {
-          resp.cancel();
-          return Err(e);
-        }
-        let downgrade = (resp.status == 303 && init.method != "HEAD") || (matches!(resp.status, 301 | 302) && init.method == "POST");
-        let strip_body = downgrade || resp.status == 303;
-        resp.cancel();
-        if strip_body {
-          if downgrade {
-            init.method = "GET".into();
-          }
-          init.body = RequestBody::Empty;
-          for h in ["content-length", "content-type", "transfer-encoding"] {
-            init.headers.remove_discard(h);
-          }
-        } else {
-          init.body = body_backup.ok_or_else(|| rerr("cannot replay streaming body across redirect".into()))?;
-        }
-        init.signal = hop_sig;
-        init.proxy = custom_proxy;
-        return self.run_fetch_hops_from(next_url, init, hop_ctx, 1, previous).await;
-      }
     }
-    let mut resp = resp.with_meta(HttpRequestMeta { method: init.method, url: sanitize_parsed_url_owned(cur_url) });
-    resp.body.set_max_body_bytes(max_body);
-    if p.auto_dec { maybe_decompress_response(resp, max_body, p.max_ratio) } else { Ok(resp) }
+    finalize_response(resp, base_init.method.clone(), sanitize_parsed_url(initial_url), max_body, p)
   }
   async fn fetch_single_attempt(&self, initial_url: &Url, base_init: FetchInit, eff: &HttpConfig, hop_ctx: &HopCtx, has_fetch_hooks: bool) -> Result<HttpResponse, HttpError> {
     if !has_fetch_hooks {
@@ -466,92 +427,119 @@ impl Http {
     let max_body = init.max_body_bytes;
     loop {
       check_abort(hop_sig.as_ref())?;
-      let follow = redirect_mode == RedirectMode::Follow;
-      let can_follow = follow && hops < max_redirects;
+      let can_follow = redirect_mode == RedirectMode::Follow && hops < max_redirects;
       let body_backup = if can_follow { init.body.try_clone_replayable() } else { None };
-      if init.block_private_ips && !matches!(cur_url.scheme(), "http" | "https") {
-        return Err(HttpError::config_error(format!("{SSRF_BLOCKED_PREFIX} disallowed scheme '{}'", cur_url.scheme())));
-      }
-      if !matches!(cur_url.scheme(), "http" | "https") {
-        return Err(HttpError::config_error(format!("unsupported URL scheme '{}'", cur_url.scheme())));
-      }
+      validate_url_scheme(&cur_url, init.block_private_ips)?;
       let saved_method = if can_follow { String::new() } else { init.method.clone() };
       let mut hop_init = if can_follow { FetchInit { body: std::mem::take(&mut init.body), ..init.clone() } } else { std::mem::take(&mut init) };
+      if !can_follow {
+        init.method = saved_method;
+      }
       hop_init.signal = hop_sig.clone();
       hop_init.proxy = custom_proxy.clone().or_else(|| hop_ctx.proxy.as_deref().and_then(|pr| pr.resolve_for(&cur_url)));
       let resp = self.shared.transport.fetch(cur_url.clone(), hop_init).await?;
-      if matches!(resp.status, 301 | 302 | 303 | 307 | 308) && resp.headers.contains("location") {
-        if redirect_mode == RedirectMode::Error {
-          let (st, loc) = (resp.status, sanitize_url(resp.headers.get("location").unwrap_or_default()));
-          resp.cancel();
-          return Err(HttpError::redirect_error(&saved_method, cur_url.as_str(), format!("redirect blocked (status {st}, location {loc})")));
-        }
-        if follow {
-          let method_ref = if can_follow { init.method.as_str() } else { saved_method.as_str() };
-          let rerr = |m: String| HttpError::redirect_error(method_ref, cur_url.as_str(), m);
-          if hops >= max_redirects {
-            resp.cancel();
-            return Err(rerr(format!("exceeded maximum redirects ({max_redirects})")));
-          }
-          let raw_loc = resp.headers.get("location").unwrap_or_default();
-          let next_url = cur_url.join(raw_loc).map_err(|e| {
-            resp.cancel();
-            rerr(format!("invalid Location '{}': {e}", sanitize_url(raw_loc)))
-          })?;
-          let same_host = match (cur_url.host_str(), next_url.host_str()) {
-            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-            (None, None) => true,
-            _ => false,
-          };
-          if !same_host || cur_url.port_or_known_default() != next_url.port_or_known_default() || !cur_url.scheme().eq_ignore_ascii_case(next_url.scheme()) {
-            init.pinned_addrs = None;
-            for h in ["authorization", "proxy-authorization", "cookie", "host"] {
-              init.headers.remove_discard(h);
-            }
-          }
-          let mut stop = false;
-          if let Some(hook) = hop_ctx.on_redirect.as_ref() {
-            previous.push(cur_url.clone());
-            match hook(RedirectHop { status: resp.status, hop: hops + 1, from: cur_url.clone(), to: next_url.clone(), previous: previous.clone(), headers: resp.headers.clone() }).await {
-              Ok(action) if action.stop => stop = true,
-              Ok(action) if action.pinned_addrs.is_some() => init.pinned_addrs = action.pinned_addrs,
-              Ok(_) => {}
-              Err(e) => {
-                resp.cancel();
-                return Err(e);
-              }
-            }
-          }
-          if !stop {
-            if let Err(e) = check_redirect_scheme(&init.method, cur_url.as_str(), &next_url) {
-              resp.cancel();
-              return Err(e);
-            }
-            let downgrade = (resp.status == 303 && init.method != "HEAD") || (matches!(resp.status, 301 | 302) && init.method == "POST");
-            let strip_body = downgrade || resp.status == 303;
-            resp.cancel();
-            if strip_body {
-              if downgrade {
-                init.method = "GET".into();
-              }
-              init.body = RequestBody::Empty;
-              for h in ["content-length", "content-type", "transfer-encoding"] {
-                init.headers.remove_discard(h);
-              }
-            } else {
-              init.body = body_backup.ok_or_else(|| rerr("cannot replay streaming body across redirect".into()))?;
-            }
+      if is_redirect_response(&resp) {
+        match resolve_redirect_hop(&cur_url, &mut init, (redirect_mode, max_redirects, hops), body_backup, resp, hop_ctx, &mut previous).await? {
+          RedirectStep::Follow(next_url) => {
             (cur_url, hops) = (next_url, hops + 1);
             continue;
           }
+          RedirectStep::Return(resp) => return finalize_response(resp, init.method, sanitize_parsed_url_owned(cur_url), max_body, p),
         }
       }
-      let mut resp = resp.with_meta(HttpRequestMeta { method: if can_follow { init.method } else { saved_method }, url: sanitize_parsed_url_owned(cur_url) });
-      resp.body.set_max_body_bytes(max_body);
-      return if p.auto_dec { maybe_decompress_response(resp, max_body, p.max_ratio) } else { Ok(resp) };
+      return finalize_response(resp, init.method, sanitize_parsed_url_owned(cur_url), max_body, p);
     }
   }
   http_verbs!(get => "GET", delete => "DELETE", post => "POST", put => "PUT", patch => "PATCH", head => "HEAD");
+}
+
+enum RedirectStep {
+  Follow(Url),
+  Return(HttpResponse),
+}
+
+fn validate_url_scheme(url: &Url, block_private_ips: bool) -> Result<(), HttpError> {
+  if !matches!(url.scheme(), "http" | "https") {
+    return Err(HttpError::config_error(if block_private_ips { format!("{SSRF_BLOCKED_PREFIX} disallowed scheme '{}'", url.scheme()) } else { format!("unsupported URL scheme '{}'", url.scheme()) }));
+  }
+  Ok(())
+}
+
+#[inline]
+fn is_redirect_response(resp: &HttpResponse) -> bool {
+  matches!(resp.status, 301 | 302 | 303 | 307 | 308) && resp.headers.contains("location")
+}
+
+fn finalize_response(resp: HttpResponse, method: String, url: String, max_body: Option<usize>, policy: HopPolicy) -> Result<HttpResponse, HttpError> {
+  let mut resp = resp.with_meta(HttpRequestMeta { method, url });
+  resp.body.set_max_body_bytes(max_body);
+  if policy.auto_dec { maybe_decompress_response(resp, max_body, policy.max_ratio) } else { Ok(resp) }
+}
+
+async fn resolve_redirect_hop(
+  cur_url: &Url, init: &mut FetchInit, (redirect_mode, max_redirects, hops): (RedirectMode, usize, usize), body_backup: Option<RequestBody>, resp: HttpResponse, hop_ctx: &HopCtx,
+  previous: &mut Vec<Url>,
+) -> Result<RedirectStep, HttpError> {
+  if redirect_mode == RedirectMode::Error {
+    let (st, loc) = (resp.status, sanitize_url(resp.headers.get("location").unwrap_or_default()));
+    resp.cancel();
+    return Err(HttpError::redirect_error(&init.method, cur_url.as_str(), format!("redirect blocked (status {st}, location {loc})")));
+  }
+  if redirect_mode != RedirectMode::Follow {
+    return Ok(RedirectStep::Return(resp));
+  }
+  let rerr = |m: String| HttpError::redirect_error(&init.method, cur_url.as_str(), m);
+  if hops >= max_redirects {
+    resp.cancel();
+    return Err(rerr(format!("exceeded maximum redirects ({max_redirects})")));
+  }
+  let raw_loc = resp.headers.get("location").unwrap_or_default();
+  let next_url = cur_url.join(raw_loc).map_err(|e| {
+    resp.cancel();
+    rerr(format!("invalid Location '{}': {e}", sanitize_url(raw_loc)))
+  })?;
+  let same_host = match (cur_url.host_str(), next_url.host_str()) {
+    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+    (None, None) => true,
+    _ => false,
+  };
+  if !same_host || cur_url.port_or_known_default() != next_url.port_or_known_default() || !cur_url.scheme().eq_ignore_ascii_case(next_url.scheme()) {
+    init.pinned_addrs = None;
+    for h in ["authorization", "proxy-authorization", "cookie", "host"] {
+      init.headers.remove_discard(h);
+    }
+  }
+  if let Some(hook) = hop_ctx.on_redirect.as_ref() {
+    previous.push(cur_url.clone());
+    match hook(RedirectHop { status: resp.status, hop: hops + 1, from: cur_url.clone(), to: next_url.clone(), previous: previous.clone(), headers: resp.headers.clone() }).await {
+      Ok(action) if action.stop => return Ok(RedirectStep::Return(resp)),
+      Ok(action) if action.pinned_addrs.is_some() => init.pinned_addrs = action.pinned_addrs,
+      Ok(_) => {}
+      Err(e) => {
+        resp.cancel();
+        return Err(e);
+      }
+    }
+  }
+  if let Err(e) = check_redirect_scheme(&init.method, cur_url.as_str(), &next_url) {
+    resp.cancel();
+    return Err(e);
+  }
+  let downgrade = (resp.status == 303 && init.method != "HEAD") || (matches!(resp.status, 301 | 302) && init.method == "POST");
+  let strip_body = downgrade || resp.status == 303;
+  resp.cancel();
+  if strip_body {
+    if downgrade {
+      init.method = "GET".into();
+    }
+    init.body = RequestBody::Empty;
+    for h in ["content-length", "content-type", "transfer-encoding"] {
+      init.headers.remove_discard(h);
+    }
+  } else {
+    init.body = body_backup.ok_or_else(|| rerr("cannot replay streaming body across redirect".into()))?;
+  }
+  Ok(RedirectStep::Follow(next_url))
 }
 
 fn check_abort(sig: Option<&AbortSignal>) -> Result<(), HttpError> {

@@ -199,30 +199,9 @@ impl HttpConfig {
     if self.is_empty() {
       return ov.clone();
     }
-    Self {
-      base_url: ov.base_url.as_ref().or(self.base_url.as_ref()).cloned(),
-      headers: self.headers.merged(&ov.headers),
-      timeout: ov.timeout.or(self.timeout),
-      connect_timeout: ov.connect_timeout.or(self.connect_timeout),
-      headers_timeout: ov.headers_timeout.or(self.headers_timeout),
-      body_timeout: ov.body_timeout.or(self.body_timeout),
-      redirect: ov.redirect.or(self.redirect),
-      max_redirects: ov.max_redirects.or(self.max_redirects),
-      max_body_bytes: ov.max_body_bytes.or(self.max_body_bytes),
-      auto_decompress: ov.auto_decompress.or(self.auto_decompress),
-      max_decompression_ratio: ov.max_decompression_ratio.or(self.max_decompression_ratio),
-      keep_alive: ov.keep_alive.or(self.keep_alive),
-      retry: match (&self.retry, &ov.retry) {
-        (Some(b), Some(o)) => Some(b.merge(o)),
-        (None, Some(o)) => Some(o.clone()),
-        (Some(b), None) => Some(b.clone()),
-        (None, None) => None,
-      },
-      tls: ov.tls.as_ref().or(self.tls.as_ref()).cloned(),
-      proxy: ov.proxy.as_ref().or(self.proxy.as_ref()).cloned(),
-      block_private_ips: ov.block_private_ips.or(self.block_private_ips),
-      allow_loopback: ov.allow_loopback.or(self.allow_loopback),
-    }
+    let mut out = self.clone();
+    out.merge_in_place(ov);
+    out
   }
 }
 
