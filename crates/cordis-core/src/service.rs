@@ -199,69 +199,21 @@ fn prune_weak_bucket(map: &mut WeakFiberBuckets, name: &str, realm: RealmId, rem
 const SVC_SHARDS: usize = 128;
 const SVC_TLS_SIZE: usize = 16;
 
-struct VersionedShard<T> {
-  version: AtomicU64,
-  swap: ArcSwap<T>,
-}
-impl<T: Default> Default for VersionedShard<T> {
-  fn default() -> Self {
-    Self { version: AtomicU64::new(2), swap: ArcSwap::from_pointee(T::default()) }
-  }
-}
-impl<T> VersionedShard<T> {
-  #[inline]
-  fn version(&self) -> u64 {
-    self.version.load(Ordering::Acquire)
-  }
-  #[inline]
-  fn load(&self) -> arc_swap::Guard<Arc<T>> {
-    self.swap.load()
-  }
-  #[inline]
-  fn load_versioned(&self) -> (arc_swap::Guard<Arc<T>>, u64) {
-    let v1 = self.version.load(Ordering::Acquire);
-    let g = self.swap.load();
-    let v2 = self.version.load(Ordering::Acquire);
-    (g, if (v1 & 1) == 0 && v1 == v2 { v1 } else { 0 })
-  }
-  #[inline]
-  fn swap_versioned(&self, next: Arc<T>) -> Arc<T> {
-    let v = self.version.load(Ordering::Relaxed);
-    self.version.store(v.wrapping_add(1), Ordering::Release);
-    let old = self.swap.swap(next);
-    self.version.store(v.wrapping_add(2), Ordering::Release);
-    old
-  }
-}
-
+#[derive(Clone, Copy)]
 struct SvcTlsSlot {
   reg_id: u64,
   iso_id: u64,
   tid: TypeId,
   shard_idx: u16,
   adm_need_active: bool,
-  shard_ver: u64,
   realm: RealmId,
   adm_fiber_id: u64,
   adm_struct_ep: u64,
   adm_svc_ep: u64,
-  entry: Option<Arc<SlotEntry>>,
 }
 impl SvcTlsSlot {
   const fn empty() -> Self {
-    Self {
-      reg_id: 0,
-      iso_id: 0,
-      tid: TypeId::of::<()>(),
-      shard_idx: 0,
-      adm_need_active: false,
-      shard_ver: 0,
-      realm: RealmId::SHARED,
-      adm_fiber_id: u64::MAX,
-      adm_struct_ep: 0,
-      adm_svc_ep: 0,
-      entry: None,
-    }
+    Self { reg_id: 0, iso_id: 0, tid: TypeId::of::<()>(), shard_idx: 0, adm_need_active: false, realm: RealmId::SHARED, adm_fiber_id: u64::MAX, adm_struct_ep: 0, adm_svc_ep: 0 }
   }
 }
 thread_local! {
@@ -271,29 +223,6 @@ thread_local! {
 const fn svc_tls_idx(reg_id: u64, name_hash: u64, iso_id: u64) -> usize {
   let h = reg_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ name_hash ^ iso_id.wrapping_mul(0x517c_c1b7_2722_0a95);
   ((h ^ (h >> 32)) as usize) & (SVC_TLS_SIZE - 1)
-}
-#[inline]
-fn invalidate_svc_tls_by_type(reg_id: u64, tid: TypeId, realm: RealmId) {
-  let _ = SVC_TLS_CACHE.try_with(|c| {
-    if let Ok(mut slots) = c.try_borrow_mut() {
-      for slot in slots.iter_mut() {
-        if slot.reg_id == reg_id && slot.tid == tid && slot.realm == realm {
-          *slot = SvcTlsSlot::empty();
-        }
-      }
-    }
-  });
-}
-fn clear_svc_tls_reg(reg_id: u64) {
-  let _ = SVC_TLS_CACHE.try_with(|c| {
-    if let Ok(mut slots) = c.try_borrow_mut() {
-      for slot in slots.iter_mut() {
-        if slot.reg_id == reg_id {
-          *slot = SvcTlsSlot::empty();
-        }
-      }
-    }
-  });
 }
 
 #[derive(Clone, Default)]
@@ -399,17 +328,12 @@ pub(super) struct ServiceRegistryInner {
   id: u64,
   seed: u64,
   write_mu: CachePadded<Mutex<()>>,
-  by_name: [CachePadded<VersionedShard<NamedShard>>; SVC_SHARDS],
-  by_type: [CachePadded<VersionedShard<TypedShard>>; SVC_SHARDS],
+  by_name: [CachePadded<ArcSwap<NamedShard>>; SVC_SHARDS],
+  by_type: [CachePadded<ArcSwap<TypedShard>>; SVC_SHARDS],
   watcher_count: AtomicUsize,
   watchers: RwLock<WeakFiberBuckets>,
   contender_count: AtomicUsize,
   contenders: Mutex<WeakFiberBuckets>,
-}
-impl Drop for ServiceRegistryInner {
-  fn drop(&mut self) {
-    clear_svc_tls_reg(self.id);
-  }
 }
 impl Default for ServiceRegistryInner {
   fn default() -> Self {
@@ -417,8 +341,8 @@ impl Default for ServiceRegistryInner {
       id: NEXT_REG_ID.fetch_add(1, Ordering::Relaxed),
       seed: hash_seed(),
       write_mu: CachePadded(Mutex::new(())),
-      by_name: std::array::from_fn(|_| CachePadded(VersionedShard::default())),
-      by_type: std::array::from_fn(|_| CachePadded(VersionedShard::default())),
+      by_name: std::array::from_fn(|_| CachePadded(ArcSwap::from_pointee(NamedShard::default()))),
+      by_type: std::array::from_fn(|_| CachePadded(ArcSwap::from_pointee(TypedShard::default()))),
       watcher_count: AtomicUsize::new(0),
       watchers: RwLock::new(RealmMap::default()),
       contender_count: AtomicUsize::new(0),
@@ -462,29 +386,24 @@ impl ServiceRegistryInner {
     let (realm, iso_id) = scope;
     if let Some(tid) = typed {
       let (_, shard_idx) = self.type_hash_and_shard(name_hash, realm);
-      let shard = &self.by_type[shard_idx];
-      let (guard, ver) = shard.load_versioned();
+      let guard = self.by_type[shard_idx].load();
       if let Some(entry) = guard.get(tid, realm) {
-        if (ver & 1) == 0 && ver != 0 {
-          let tls_idx = svc_tls_idx(self.id, name_hash, iso_id);
-          let _ = SVC_TLS_CACHE.try_with(|c| {
-            if let Ok(mut slots) = c.try_borrow_mut() {
-              slots[tls_idx] = SvcTlsSlot {
-                reg_id: self.id,
-                iso_id,
-                tid,
-                shard_idx: shard_idx as u16,
-                adm_need_active: adm_cache.3,
-                shard_ver: ver,
-                realm,
-                adm_fiber_id: adm_cache.0,
-                adm_struct_ep: adm_cache.1,
-                adm_svc_ep: adm_cache.2,
-                entry: Some(Arc::clone(entry)),
-              };
-            }
-          });
-        }
+        let tls_idx = svc_tls_idx(self.id, name_hash, iso_id);
+        let _ = SVC_TLS_CACHE.try_with(|c| {
+          if let Ok(mut slots) = c.try_borrow_mut() {
+            slots[tls_idx] = SvcTlsSlot {
+              reg_id: self.id,
+              iso_id,
+              tid,
+              shard_idx: shard_idx as u16,
+              adm_need_active: adm_cache.3,
+              realm,
+              adm_fiber_id: adm_cache.0,
+              adm_struct_ep: adm_cache.1,
+              adm_svc_ep: adm_cache.2,
+            };
+          }
+        });
         return Some(f(entry));
       }
     }
@@ -495,44 +414,40 @@ impl ServiceRegistryInner {
     let name_hash = const { hash_str_const(S::NAME) };
     let tid = TypeId::of::<S>();
     let iso_id = ctx.isolate_id();
-    let tls_idx = svc_tls_idx(self.id, name_hash, iso_id);
-    if ctx.is_root() {
-      SVC_TLS_CACHE.with(|c| {
-        let slots = c.borrow();
-        let slot = &slots[tls_idx];
-        if slot.reg_id == self.id
-          && slot.iso_id == iso_id
-          && slot.tid == tid
-          && self.by_type[slot.shard_idx as usize].version() == slot.shard_ver
-          && let Some(entry) = slot.entry.as_ref()
-          && entry.visible_to(ctx)
-        {
-          return f(entry);
-        }
-        None
-      })
+    let (shard_idx, realm) = if ctx.is_root() {
+      if iso_id == 0 {
+        (self.type_hash_and_shard(name_hash, RealmId::SHARED).1, RealmId::SHARED)
+      } else {
+        let tls_idx = svc_tls_idx(self.id, name_hash, iso_id);
+        SVC_TLS_CACHE.with(|c| {
+          let slots = c.borrow();
+          let slot = &slots[tls_idx];
+          (slot.reg_id == self.id && slot.iso_id == iso_id && slot.tid == tid).then_some((slot.shard_idx as usize, slot.realm))
+        })?
+      }
     } else {
       let fiber = ctx.fiber();
       let (struct_ep, svc_ep) = ctx.inner.root.adm_epoch_hashed(name_hash);
+      let tls_idx = svc_tls_idx(self.id, name_hash, iso_id);
       SVC_TLS_CACHE.with(|c| {
         let slots = c.borrow();
         let slot = &slots[tls_idx];
-        if slot.reg_id == self.id
+        (slot.reg_id == self.id
           && slot.iso_id == iso_id
           && slot.tid == tid
           && slot.adm_fiber_id == fiber.id()
           && slot.adm_struct_ep == struct_ep
           && slot.adm_svc_ep == svc_ep
-          && (!slot.adm_need_active || fiber.is_active_or_unloading())
-          && self.by_type[slot.shard_idx as usize].version() == slot.shard_ver
-          && let Some(entry) = slot.entry.as_ref()
-          && entry.visible_to(ctx)
-        {
-          return f(entry);
-        }
-        None
-      })
+          && (!slot.adm_need_active || fiber.is_active_or_unloading()))
+        .then_some((slot.shard_idx as usize, slot.realm))
+      })?
+    };
+    let guard = self.by_type[shard_idx].load();
+    let entry = guard.get(tid, realm)?;
+    if entry.visible_to(ctx) {
+      return f(entry);
     }
+    None
   }
   getters! { |s|
     fn get_named_binding(&self, name: &str, realm: RealmId) -> Option<Arc<ServiceBinding>> => s.by_name[s.name_shard(name, realm)].load().get(name, realm).map(|e| Arc::clone(&e.binding));
@@ -701,9 +616,7 @@ impl ServiceRegistryInner {
     cur.get(tid, realm).is_some_and(|e| e.binding.id == binding_id).then(|| {
       let mut next = (**cur).clone();
       next.remove(tid, realm);
-      let old = slot.swap_versioned(Arc::new(next));
-      invalidate_svc_tls_by_type(self.id, tid, realm);
-      old
+      slot.swap(Arc::new(next))
     })
   }
   fn write_slot(
@@ -714,16 +627,14 @@ impl ServiceRegistryInner {
     let n_slot = &self.by_name[self.name_shard_hashed(name_hash, realm)];
     let mut next_name = (**n_slot.load()).clone();
     next_name.insert(Arc::clone(name), realm, Arc::clone(&entry));
-    let old_name = n_slot.swap_versioned(Arc::new(next_name));
+    let old_name = n_slot.swap(Arc::new(next_name));
     let removed_old = old_tid.filter(|&t| Some(t) != typed_key).and_then(|t| self.remove_type_slot(name_hash, t, realm, binding_id));
     let old_typed = typed_key.map(|tid| {
       let (_, idx) = self.type_hash_and_shard(name_hash, realm);
       let t_slot = &self.by_type[idx];
       let mut next_typed = (**t_slot.load()).clone();
       next_typed.insert(tid, realm, entry);
-      let old = t_slot.swap_versioned(Arc::new(next_typed));
-      invalidate_svc_tls_by_type(self.id, tid, realm);
-      old
+      t_slot.swap(Arc::new(next_typed))
     });
     (old_name, removed_old, old_typed)
   }
@@ -737,7 +648,7 @@ impl ServiceRegistryInner {
         let old_typed = read(&binding.val).typed_key.and_then(|t| self.remove_type_slot(name_hash, t, binding.realm, binding.id));
         let mut next = (**cur).clone();
         next.remove(&binding.name, binding.realm);
-        (true, Some((n_slot.swap_versioned(Arc::new(next)), old_typed)))
+        (true, Some((n_slot.swap(Arc::new(next)), old_typed)))
       } else {
         (false, None)
       }

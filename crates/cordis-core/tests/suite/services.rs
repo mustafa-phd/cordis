@@ -523,3 +523,271 @@ async fn concurrent_admission_seqlock_stress_and_alternating_two_service_promoti
   }
   Ok(())
 }
+
+struct DropCounter(Arc<AtomicUsize>);
+impl Drop for DropCounter {
+  fn drop(&mut self) {
+    self.0.fetch_add(1, Ordering::SeqCst);
+  }
+}
+
+struct CyclicSvc {
+  _ctx: Context,
+  _drop: DropCounter,
+}
+impl Service for CyclicSvc {
+  const NAME: &'static str = "cyclic.svc";
+  type Metadata = ();
+}
+
+#[tokio::test]
+async fn cross_thread_service_lookup_and_context_cycle_drop_immediately() {
+  let svc_drops = Arc::new(AtomicUsize::new(0));
+  let ctx_drops = Arc::new(AtomicUsize::new(0));
+  let root = Context::new();
+  let cd = DropCounter(Arc::clone(&ctx_drops));
+  let d_sentinel = root
+    .effect(
+      move || {
+        Ok(cordis_core::EffectOutput::sync(move || {
+          let _ = &cd;
+          Ok(())
+        }))
+      },
+      None,
+    )
+    .unwrap();
+  let d_svc = root.provide(Arc::new(CyclicSvc { _ctx: root.clone(), _drop: DropCounter(Arc::clone(&svc_drops)) })).unwrap();
+
+  let after_lookup = Arc::new(std::sync::Barrier::new(2));
+  let allow_exit = Arc::new(std::sync::Barrier::new(2));
+  let worker = {
+    let ctx = root.clone();
+    let b1 = Arc::clone(&after_lookup);
+    let b2 = Arc::clone(&allow_exit);
+    std::thread::spawn(move || {
+      ctx.with_service::<CyclicSvc, _>(|_| ()).unwrap();
+      let scoped = ctx.service::<CyclicSvc>().unwrap();
+      drop(scoped);
+      drop(ctx);
+      b1.wait();
+      b2.wait();
+    })
+  };
+
+  after_lookup.wait();
+  d_svc.dispose().await.unwrap();
+  assert_eq!(svc_drops.load(Ordering::SeqCst), 1);
+
+  drop(d_sentinel);
+  drop(root);
+  // Worker thread is STILL alive waiting on allow_exit; Context must already be dropped.
+  assert_eq!(ctx_drops.load(Ordering::SeqCst), 1);
+
+  allow_exit.wait();
+  worker.join().unwrap();
+}
+
+struct Svc24Bytes(u32);
+impl Service for Svc24Bytes {
+  const NAME: &'static str = "123456789012345678901234"; // exactly 24 bytes (pack_short_name = Some)
+  type Metadata = ();
+}
+
+struct Svc25Bytes(u32);
+impl Service for Svc25Bytes {
+  const NAME: &'static str = "1234567890123456789012345"; // 25 bytes (pack_short_name = None)
+  type Metadata = ();
+}
+
+#[tokio::test]
+async fn pack_short_name_24_vs_25_byte_boundary() -> Result<(), CoreError> {
+  assert_eq!(Svc24Bytes::NAME.len(), 24);
+  assert_eq!(Svc25Bytes::NAME.len(), 25);
+
+  let root = Context::new();
+  // Table-driven named lengths spanning <= 24 (FastAdmSlot) and > 24 (FiberAdmCache fallback),
+  // including shared-prefix 24-byte vs 25-byte names.
+  let cases: Vec<(String, u32)> = [1usize, 8, 16, 23, 24, 25, 32].into_iter().map(|len| ("a".repeat(len), len as u32)).collect();
+  let cases_prov = cases.clone();
+  let provider = root.use_component(cordis_core::Component::new(move |ctx| {
+    let _ = ctx.provide(Arc::new(Svc24Bytes(24)))?;
+    let _ = ctx.provide(Arc::new(Svc25Bytes(25)))?;
+    for (name, val) in &cases_prov {
+      let _ = ctx.provide_named(name.clone(), Arc::new(*val))?;
+    }
+    Ok(cordis_core::EffectOutput::None)
+  }))?;
+  provider.await_active().await?;
+
+  let mut inject = Inject::empty().require::<Svc24Bytes>().require::<Svc25Bytes>();
+  for (name, _) in &cases {
+    inject = inject.with_name(name.clone());
+  }
+  let admitted = root.use_component(cordis_core::Component::new(|_| Ok(cordis_core::EffectOutput::None)).with_inject(inject))?;
+  let denied = root.use_component(cordis_core::Component::new(|_| Ok(cordis_core::EffectOutput::None)))?;
+  admitted.await_active().await?;
+  denied.await_active().await?;
+
+  // Typed 24B vs 25B resolution on root, admitted child, and denied child.
+  for ctx in [&root, &admitted.ctx()] {
+    assert_eq!(ctx.with_service::<Svc24Bytes, _>(|s| s.0)?, 24);
+    assert_eq!(ctx.with_service::<Svc25Bytes, _>(|s| s.0)?, 25);
+    assert_eq!(ctx.service::<Svc24Bytes>()?.0, 24);
+    assert_eq!(ctx.service::<Svc25Bytes>()?.0, 25);
+  }
+  assert!(matches!(denied.ctx().service::<Svc24Bytes>(), Err(CoreError::NotInjected(_))));
+  assert!(matches!(denied.ctx().service::<Svc25Bytes>(), Err(CoreError::NotInjected(_))));
+
+  // Named table-driven verification (repeated twice to exercise warm cache on both FastAdmSlot and FiberAdmCache).
+  for _ in 0..2 {
+    for (name, expected) in &cases {
+      assert_eq!(root.with_service_named::<u32, _>(name, |v| *v)?, *expected);
+      assert_eq!(admitted.ctx().with_service_named::<u32, _>(name, |v| *v)?, *expected);
+      assert_eq!(*admitted.ctx().service_named::<u32>(name)?, *expected);
+      assert!(matches!(denied.ctx().with_service_named::<u32, _>(name, |v| *v), Err(CoreError::NotInjected(_))));
+    }
+  }
+
+  admitted.dispose().await?;
+  denied.dispose().await?;
+  provider.dispose().await?;
+  Ok(())
+}
+
+#[tokio::test]
+async fn fast_adm_slot_concurrent_epoch_invalidation() -> Result<(), CoreError> {
+  const SVC_NAME: &str = "fast.adm.epoch.24b"; // 18 bytes <= 24 -> FastAdmSlot
+  const READERS: usize = 4;
+  const ROUNDS: u32 = 32;
+
+  let root = Context::new();
+  let child_fiber = root.use_component(cordis_core::Component::new(|_| Ok(cordis_core::EffectOutput::None)))?;
+  child_fiber.await_active().await?;
+  let child = child_fiber.ctx();
+
+  let b_after_provide = Arc::new(std::sync::Barrier::new(READERS + 1));
+  let b_before_dispose = Arc::new(std::sync::Barrier::new(READERS + 1));
+  let b_after_dispose = Arc::new(std::sync::Barrier::new(READERS + 1));
+  let b_round_done = Arc::new(std::sync::Barrier::new(READERS + 1));
+
+  let mut handles = Vec::with_capacity(READERS);
+  for _ in 0..READERS {
+    let c = child.clone();
+    let bp = Arc::clone(&b_after_provide);
+    let bbd = Arc::clone(&b_before_dispose);
+    let bad = Arc::clone(&b_after_dispose);
+    let brd = Arc::clone(&b_round_done);
+    handles.push(std::thread::spawn(move || {
+      for round in 0..ROUNDS {
+        bp.wait();
+        // Warm FastAdmSlot and assert admitted value matches this round.
+        for _ in 0..8 {
+          assert_eq!(c.with_service_named::<u32, _>(SVC_NAME, |v| *v).unwrap(), round);
+        }
+        bbd.wait();
+        bad.wait();
+        // Immediately after disposal bumps svc_ep, FastAdmSlot must NEVER return a stale admission hit.
+        for _ in 0..8 {
+          assert!(matches!(c.with_service_named::<u32, _>(SVC_NAME, |v| *v), Err(CoreError::NotInjected(_))));
+        }
+        brd.wait();
+      }
+    }));
+  }
+
+  for round in 0..ROUNDS {
+    let d = child.provide_named(SVC_NAME, Arc::new(round))?;
+    b_after_provide.wait();
+    b_before_dispose.wait();
+    d.dispose().await?;
+    b_after_dispose.wait();
+    b_round_done.wait();
+  }
+
+  for h in handles {
+    h.join().unwrap();
+  }
+
+  child_fiber.dispose().await?;
+  Ok(())
+}
+
+#[tokio::test]
+async fn named_shard_single_map_empty_transitions() -> Result<(), CoreError> {
+  // SVC_SHARDS == 128; registering 200 distinct names guarantees multiple Empty -> Single -> Map transitions.
+  const N: usize = 200;
+  let root = Context::new();
+  let mut disps = Vec::with_capacity(N);
+  for i in 0..N {
+    disps.push((format!("shard.svc.{i}"), root.provide_named(format!("shard.svc.{i}"), Arc::new(i))?));
+  }
+
+  // Exercise in-place replacement (Single -> Single and Map -> Map) via set_named.
+  for i in 0..N {
+    root.set_named(format!("shard.svc.{i}"), Arc::new(i + 1000))?;
+  }
+  for i in 0..N {
+    assert_eq!(root.with_service_named::<usize, _>(&format!("shard.svc.{i}"), |v| *v)?, i + 1000);
+  }
+
+  // Dispose first half: remaining half must stay intact.
+  for (name, d) in disps.drain(..N / 2) {
+    d.dispose().await?;
+    assert!(root.get_named::<usize>(&name).is_none());
+  }
+  for i in (N / 2)..N {
+    assert_eq!(root.with_service_named::<usize, _>(&format!("shard.svc.{i}"), |v| *v)?, i + 1000);
+  }
+
+  // Dispose second half: all shards transition Map -> Empty / Single -> Empty.
+  for (name, d) in disps {
+    d.dispose().await?;
+    assert!(root.get_named::<usize>(&name).is_none());
+  }
+
+  // Re-register after Empty to verify clean Empty -> Single transition.
+  let d_re = root.provide_named("shard.svc.0", Arc::new(999usize))?;
+  assert_eq!(root.with_service_named::<usize, _>("shard.svc.0", |v| *v)?, 999);
+  d_re.dispose().await?;
+  assert!(root.get_named::<usize>("shard.svc.0").is_none());
+  Ok(())
+}
+
+#[tokio::test]
+async fn realm_slot_one_many_remove_transitions() -> Result<(), CoreError> {
+  const NAME: &str = "realm.slot.svc";
+  let root = Context::new();
+  let realms = [RealmId::SHARED, RealmId::new(), RealmId::new(), RealmId::new()];
+  let ctxs: Vec<Context> = realms.iter().map(|&r| if r.is_shared() { root.clone() } else { root.isolate_named(NAME, Some(r)) }).collect();
+
+  // Transition RealmSlot: One (SHARED) -> Many (SHARED, r1, r2, r3) on the same root fiber.
+  let mut disps = Vec::with_capacity(ctxs.len());
+  for (idx, ctx) in ctxs.iter().enumerate() {
+    disps.push(ctx.provide_named(NAME, Arc::new(idx))?);
+  }
+  for (idx, ctx) in ctxs.iter().enumerate() {
+    assert_eq!(ctx.with_service_named::<usize, _>(NAME, |v| *v)?, idx);
+  }
+
+  // Update in Many state.
+  ctxs[1].set_named(NAME, Arc::new(101usize))?;
+  assert_eq!(ctxs[1].with_service_named::<usize, _>(NAME, |v| *v)?, 101);
+
+  // Remove realms one by one (Many -> remove until empty), asserting remaining realms stay visible.
+  for (idx, d) in disps.into_iter().enumerate() {
+    d.dispose().await?;
+    assert!(ctxs[idx].get_named::<usize>(NAME).is_none());
+    for (rem_idx, rem_ctx) in ctxs.iter().enumerate().skip(idx + 1) {
+      let expected = if rem_idx == 1 { 101 } else { rem_idx };
+      assert_eq!(rem_ctx.with_service_named::<usize, _>(NAME, |v| *v)?, expected);
+    }
+  }
+
+  // Exercise direct One -> remove transition and clean re-insertion.
+  let d_one = ctxs[2].provide_named(NAME, Arc::new(202usize))?;
+  assert_eq!(ctxs[2].with_service_named::<usize, _>(NAME, |v| *v)?, 202);
+  d_one.dispose().await?;
+  assert!(ctxs[2].get_named::<usize>(NAME).is_none());
+  Ok(())
+}
