@@ -614,7 +614,7 @@ fn checkpoint_signing_payload_with_merkle_root_boundaries() {
   let head = blake3_hash(b"head");
   let root = blake3_hash(b"root");
   let key_id = blake3_hash(b"kid");
-  for len in [1usize, 63, 64, 65, 255, 256, 257] {
+  for len in [0usize, 1, 63, 64, 65, 255, 256, 257] {
     let origin = deterministic_ascii_kind(len);
     let actual = LedgerCheckpoint::signing_payload_with_merkle_root(1, &origin, 42, &head, &root, &key_id);
     let mut h = Blake3Hasher::new();
@@ -627,4 +627,50 @@ fn checkpoint_signing_payload_with_merkle_root_boundaries() {
       .update_len_prefixed(origin.as_bytes());
     assert_eq!(actual, h.finalize(), "signing_payload_with_merkle_root mismatch at origin len {len}");
   }
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn pqc_public_key_wrapper_macro_parity() {
+  use cordis_integrity::codec::{decode_postcard, encode_postcard};
+  use cordis_integrity::{IntegrityError, ML_DSA_65_PUBLIC_KEY_LEN, ML_KEM_768_PUBLIC_KEY_LEN, MlDsa65Keypair, MlDsa65PublicKey, MlKem768Keypair, MlKem768PublicKey};
+
+  // ML-DSA-65 public key wrapper parity
+  let dsa_a = MlDsa65Keypair::from_seed(&[0x11; 32]);
+  let dsa_b = MlDsa65Keypair::from_seed(&[0x22; 32]);
+  let dsa_pk = dsa_a.public_key();
+  assert_eq!(dsa_pk.to_bytes(), *dsa_pk.as_bytes());
+  assert_eq!(dsa_pk.key_id(), blake3_hash(dsa_pk.as_bytes()));
+  assert_eq!(format!("{dsa_pk:?}"), format!("MlDsa65PublicKey {{ key_id: {:?} }}", dsa_pk.key_id()));
+  assert_eq!(dsa_pk.clone(), *dsa_pk);
+  let dsa_parsed = MlDsa65PublicKey::try_from_slice(dsa_pk.as_bytes()).unwrap();
+  assert_eq!(dsa_parsed, *dsa_pk);
+  assert_ne!(dsa_parsed, *dsa_b.public_key());
+  assert_eq!(decode_postcard::<MlDsa65PublicKey>(&encode_postcard(dsa_pk).unwrap()).unwrap(), *dsa_pk);
+  assert_eq!(serde_json::from_str::<MlDsa65PublicKey>(&serde_json::to_string(dsa_pk).unwrap()).unwrap(), *dsa_pk);
+  assert_eq!(MlDsa65PublicKey::try_from_slice(&[0u8; 8]), Err(IntegrityError::InvalidLength { kind: "ML-DSA-65 public key", expected: ML_DSA_65_PUBLIC_KEY_LEN, actual: 8 }));
+
+  // Lazy OnceLock verification cache works across cold parse, warm reuse, and cloned handle
+  let sig = dsa_a.secret_key().sign_deterministic(b"wrapper-msg", b"wrapper-ctx").unwrap();
+  let dsa_clone = dsa_parsed.clone();
+  assert!(dsa_parsed.verify(b"wrapper-msg", &sig, b"wrapper-ctx"));
+  assert!(dsa_parsed.verify_strict(b"wrapper-msg", &sig, b"wrapper-ctx").is_ok());
+  assert!(dsa_clone.verify_strict(b"wrapper-msg", &sig, b"wrapper-ctx").is_ok());
+  assert!(!dsa_clone.verify(b"tampered", &sig, b"wrapper-ctx"));
+
+  // ML-KEM-768 public key wrapper parity
+  let kem_a = MlKem768Keypair::from_seed(&[0x33; 32], &[0x44; 32]);
+  let kem_b = MlKem768Keypair::from_seed(&[0x55; 32], &[0x66; 32]);
+  let kem_pk = kem_a.public_key();
+  assert_eq!(kem_pk.to_bytes(), *kem_pk.as_bytes());
+  assert_eq!(kem_pk.key_id(), blake3_hash(kem_pk.as_bytes()));
+  assert_eq!(format!("{kem_pk:?}"), format!("MlKem768PublicKey {{ key_id: {:?} }}", kem_pk.key_id()));
+  assert_eq!(kem_pk.clone(), *kem_pk);
+  let kem_parsed = MlKem768PublicKey::try_from_slice(kem_pk.as_bytes()).unwrap();
+  assert_eq!(kem_parsed, *kem_pk);
+  assert_ne!(kem_parsed, *kem_b.public_key());
+  assert_eq!(decode_postcard::<MlKem768PublicKey>(&encode_postcard(kem_pk).unwrap()).unwrap(), *kem_pk);
+  assert_eq!(serde_json::from_str::<MlKem768PublicKey>(&serde_json::to_string(kem_pk).unwrap()).unwrap(), *kem_pk);
+  assert_eq!(MlKem768PublicKey::try_from_slice(&[0u8; 8]), Err(IntegrityError::InvalidLength { kind: "ML-KEM-768 public key", expected: ML_KEM_768_PUBLIC_KEY_LEN, actual: 8 }));
+  assert!(matches!(MlKem768PublicKey::try_from_slice(&[0xFFu8; ML_KEM_768_PUBLIC_KEY_LEN]), Err(IntegrityError::InvalidKey(_))));
 }
