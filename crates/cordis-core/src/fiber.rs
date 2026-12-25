@@ -1,7 +1,7 @@
 use crate::{
   component::{ComponentExecutor, ComponentRuntime},
   context::{Context, RootState},
-  events::{AsyncNext, build_cascade},
+  events::{AsyncNext, run_cascade},
   reflect::{FastAdmSlot, FiberAdmCache, Inject, RealmId},
   service::{ServiceBinding, ServiceRegistryInner},
   utils::{
@@ -15,6 +15,7 @@ use arc_swap::ArcSwapOption;
 use futures_util::future::{BoxFuture, ready};
 use serde::{Deserialize, Serialize};
 use std::{
+  borrow::Cow,
   collections::HashSet,
   fmt,
   future::Future,
@@ -85,21 +86,7 @@ impl InternalDisposer {
   }
 }
 
-pub(super) enum EffectLabel {
-  Static(&'static str),
-  Shared(Arc<str>),
-  Owned(String),
-}
-impl fmt::Debug for EffectLabel {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    let s: &str = match self {
-      Self::Static(s) => s,
-      Self::Shared(s) => s,
-      Self::Owned(s) => s,
-    };
-    fmt::Debug::fmt(s, f)
-  }
-}
+type EffectLabel = Cow<'static, str>;
 
 #[derive(Default)]
 struct EffectState {
@@ -395,6 +382,20 @@ struct PendingUpdate {
   config: AnyArc,
   reply: oneshot::Sender<Result<(), CoreError>>,
 }
+enum ApplyOutcome {
+  Done,
+  DisposeEntry(Arc<EffectEntry>),
+  Fail { err: CoreError, needs_cleanup: bool },
+}
+struct DisposedCleanup {
+  base: Option<Context>,
+  declared: Vec<String>,
+  rt_id: Option<u64>,
+  old_inject: Option<Arc<Inject>>,
+  pending_update: Option<PendingUpdate>,
+  has_prov: bool,
+  contender_keys: Vec<(Arc<str>, RealmId)>,
+}
 
 #[derive(Default)]
 pub(super) struct FiberData {
@@ -580,6 +581,20 @@ impl Fiber {
       },
     )
   }
+  fn reuse_or_make_ctx(&self, d: &mut FiberData, gen_id: u64) -> Context {
+    if let Some(existing) = d.ctx.as_mut() {
+      if existing.generation() == gen_id {
+        return existing.clone();
+      }
+      if let Some(inner) = Arc::get_mut(&mut existing.inner) {
+        inner.generation = gen_id;
+        return existing.clone();
+      }
+    }
+    let ctx = self.make_ctx(gen_id);
+    d.ctx = Some(ctx.clone());
+    ctx
+  }
   fn timeout_err(&self, phase: &str, d: Duration) -> CoreError {
     CoreError::Timeout { component: Some(self.name()), phase: phase.to_owned(), timeout_ms: Some(u64::try_from(d.as_millis()).unwrap_or(u64::MAX)) }
   }
@@ -592,6 +607,93 @@ impl Fiber {
   fn post_update_outcome(&self) -> Result<(), CoreError> {
     let d = read(&self.inner.data);
     if d.disposed { Err(CoreError::Disposed) } else { d.failure.clone().map_or(Ok(()), Err) }
+  }
+  fn spawn_driver_or_rollback<F: Future<Output = ()> + Send + 'static>(&self, fut: F) -> bool {
+    if self.inner.root.runtime.spawn_driver(fut) {
+      true
+    } else {
+      if std::mem::replace(&mut write(&self.inner.data).driver_active, false) {
+        self.inner.root.runtime.exit_work();
+      }
+      false
+    }
+  }
+  fn cleanup_provisions_sync(&self, provisions: &RealmMap<Arc<ServiceBinding>>, notify: bool) {
+    if !provisions.is_empty() {
+      provisions.values().for_each(|b| self.inner.root.bump_adm_service(&b.name));
+      if !self.is_root() {
+        let mut idx = write(&self.inner.root.components.providers);
+        provisions.values().for_each(|b| idx.remove(self.id(), &b.name));
+      }
+      provisions.values().for_each(|b| _ = self.inner.root.services.unregister_binding(b, notify));
+      provisions.values().for_each(|b| self.inner.root.services.wake_contenders(&b.name, b.realm));
+    }
+  }
+  fn cleanup_sync_fallback(&self) {
+    let (signal, tasks_cancel, mut disposables, provisions, deps) = {
+      let mut d = write(&self.inner.data);
+      d.live = false;
+      d.optional_ids.clear();
+      (d.signal.take(), d.tasks_cancel.take(), std::mem::take(&mut d.disposables), std::mem::take(&mut d.provisions), std::mem::take(&mut d.dependencies))
+    };
+    self.cleanup_provisions_sync(&provisions, false);
+    signal.into_iter().for_each(|s| s.trigger(None));
+    tasks_cancel.into_iter().for_each(|c| c.trigger(None));
+    while let Some(entry) = disposables.pop_back() {
+      if !entry.has_async_disposer() {
+        self.report_if_err(entry.dispose_sync_only());
+      }
+    }
+    deps.into_values().for_each(|dep| dep.remove_dependent(self.id()));
+  }
+  fn commit_apply_result(&self, run_gen: u64, rt: &ComponentRuntime, res: Result<EffectOutput, CoreError>) -> ApplyOutcome {
+    match res {
+      Ok(output) => {
+        if !matches!(output, EffectOutput::None) {
+          let entry = EffectEntry::from_output(output, Some(Cow::Borrowed("component")), Some(Arc::downgrade(&self.inner)));
+          if !self.attach_disposable_locked(&mut write(&self.inner.data), run_gen, &entry) {
+            return ApplyOutcome::DisposeEntry(entry);
+          }
+        }
+        let missing_provs: Vec<String> = if rt.provide.is_empty() {
+          Vec::new()
+        } else {
+          let d = read(&self.inner.data);
+          if d.disposed {
+            return ApplyOutcome::Done;
+          }
+          rt.provide.iter().filter(|p| !d.provisions.contains_name(p)).cloned().collect()
+        };
+        if !missing_provs.is_empty() {
+          return ApplyOutcome::Fail { err: CoreError::custom(format!("component `{}` did not provide declared service(s): {}", self.name(), missing_provs.join(", "))), needs_cleanup: true };
+        }
+        let notify = {
+          let mut d = write(&self.inner.data);
+          !d.disposed && !d.needs_restart && {
+            d.contender_retry = false;
+            self.set_state_locked(&mut d, FiberState::Active)
+          }
+        };
+        self.notify_provisions_if(notify);
+        ApplyOutcome::Done
+      }
+      Err(err) => {
+        let (disposed, needs_cleanup) = {
+          let mut d = write(&self.inner.data);
+          let cleanup = !d.disposables.is_empty()
+            || d.signal.is_some()
+            || d.tasks_cancel.is_some()
+            || !d.provisions.is_empty()
+            || !d.dependencies.is_empty()
+            || self.inner.active_tasks.load(Ordering::Acquire) > 0;
+          if !d.disposed && !cleanup {
+            d.live = false;
+          }
+          (d.disposed, cleanup)
+        };
+        if disposed { ApplyOutcome::Done } else { ApplyOutcome::Fail { err, needs_cleanup } }
+      }
+    }
   }
   pub(super) fn finish_mount(&self, parent_disposer: Disposable) {
     let sync_setup = {
@@ -607,16 +709,7 @@ impl Fiber {
         d.live = true;
         let gen_id = d.generation;
         self.inner.generation.store(gen_id, Ordering::Release);
-        let run_ctx = if let Some(existing) = d.ctx.as_mut()
-          && let Some(inner) = Arc::get_mut(&mut existing.inner)
-        {
-          inner.generation = gen_id;
-          existing.clone()
-        } else {
-          let ctx = self.make_ctx(gen_id);
-          d.ctx = Some(ctx.clone());
-          ctx
-        };
+        let run_ctx = self.reuse_or_make_ctx(&mut d, gen_id);
         (d.signal, d.failure) = (None, None);
         self.set_state_locked(&mut d, FiberState::Loading);
         Some((run_ctx, d.config.clone().unwrap_or_else(unit_arc), rt))
@@ -638,87 +731,46 @@ impl Fiber {
       let _g = DropGuard(Some(|| LOCAL_APPLY_STACK.with(|s| drop(s.borrow_mut().pop()))));
       catch_sync("component apply", || f(run_ctx.clone(), config))
     };
-    let mut async_fallback: Option<Arc<EffectEntry>> = None;
-    let mut async_err: Option<CoreError> = None;
-    let mut notify_provs = false;
-    match res {
-      Ok(output) => {
-        if !matches!(output, EffectOutput::None) {
-          let entry = EffectEntry::from_output(output, Some(EffectLabel::Static("component")), Some(Arc::downgrade(&self.inner)));
-          if !self.attach_disposable_locked(&mut write(&self.inner.data), run_ctx.generation(), &entry) {
-            async_fallback = Some(entry);
-          }
+    match self.commit_apply_result(run_ctx.generation(), &rt, res) {
+      ApplyOutcome::DisposeEntry(entry) => {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+          let fiber = self.clone();
+          self.inner.root.runtime.enter_work();
+          handle.spawn(async move {
+            if let Some(err) = fiber.dispose_effect_entry(entry, || fiber.deadline(false)).await {
+              fiber.ctx().report_error(err);
+            }
+            fiber.drive().await;
+          });
+          return;
         }
-        if async_fallback.is_none() {
-          let missing_provs: Vec<String> = if rt.provide.is_empty() {
-            Vec::new()
-          } else {
-            let d = read(&self.inner.data);
-            if d.disposed { Vec::new() } else { rt.provide.iter().filter(|p| !d.provisions.contains_name(p)).cloned().collect() }
-          };
-          if !missing_provs.is_empty() {
-            async_err = Some(CoreError::custom(format!("component `{}` did not provide declared service(s): {}", self.name(), missing_provs.join(", "))));
-          } else {
-            let mut d = write(&self.inner.data);
-            notify_provs = !d.disposed && !d.needs_restart && {
-              d.contender_retry = false;
-              self.set_state_locked(&mut d, FiberState::Active)
-            };
-          }
+        if !entry.has_async_disposer() {
+          self.report_if_err(entry.dispose_sync_only());
         }
       }
-      Err(err) => {
-        let (disposed, has_disposables) = {
-          let mut d = write(&self.inner.data);
-          let has_disp = !d.disposables.is_empty() || d.signal.is_some();
-          if !d.disposed && !has_disp {
-            d.live = false;
-          }
-          (d.disposed, has_disp)
-        };
-        if !disposed {
-          if has_disposables {
-            async_err = Some(err);
-          } else {
-            self.record_failure(err);
-          }
+      ApplyOutcome::Fail { err, needs_cleanup } => {
+        if !needs_cleanup {
+          self.record_failure(err);
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+          let fiber = self.clone();
+          self.inner.root.runtime.enter_work();
+          handle.spawn(async move {
+            let _ = fiber.cleanup_effects_and_deps(false).await;
+            fiber.record_failure(err);
+            fiber.drive().await;
+          });
+          return;
+        } else {
+          self.cleanup_sync_fallback();
+          self.record_failure(err);
         }
       }
-    }
-    if notify_provs {
-      self.notify_provisions_if(true);
-    }
-    if let Some(entry) = async_fallback {
-      let fiber = self.clone();
-      self.inner.root.runtime.enter_work();
-      if !self.inner.root.runtime.spawn_driver(async move {
-        if let Some(err) = fiber.dispose_effect_entry(entry, || fiber.deadline(false)).await {
-          fiber.ctx().report_error(err);
-        }
-        fiber.drive().await;
-      }) && std::mem::replace(&mut write(&self.inner.data).driver_active, false)
-      {
-        self.inner.root.runtime.exit_work();
-      }
-      return;
-    }
-    if let Some(err) = async_err {
-      let fiber = self.clone();
-      self.inner.root.runtime.enter_work();
-      if !self.inner.root.runtime.spawn_driver(async move {
-        let _ = fiber.cleanup_effects_and_deps(false).await;
-        fiber.record_failure(err);
-        fiber.drive().await;
-      }) && std::mem::replace(&mut write(&self.inner.data).driver_active, false)
-      {
-        self.inner.root.runtime.exit_work();
-      }
-      return;
+      ApplyOutcome::Done => {}
     }
     let need_drive = {
       let mut d = write(&self.inner.data);
       let has_work = d.needs_restart || d.needs_reeval || d.pending_update.is_some() || (d.disposed && d.state != FiberState::Disposed);
-      if has_work {
+      if has_work && tokio::runtime::Handle::try_current().is_ok() {
         self.inner.root.runtime.enter_work();
         true
       } else {
@@ -729,9 +781,7 @@ impl Fiber {
     };
     if need_drive {
       let fiber = self.clone();
-      if !self.inner.root.runtime.spawn_driver(async move { fiber.drive().await }) && std::mem::replace(&mut write(&self.inner.data).driver_active, false) {
-        self.inner.root.runtime.exit_work();
-      }
+      let _ = self.spawn_driver_or_rollback(async move { fiber.drive().await });
     } else {
       self.inner.settle_notify.notify_waiters();
     }
@@ -747,7 +797,7 @@ impl Fiber {
     }
   }
   pub(super) fn effect_in_context<F: FnOnce() -> Result<EffectOutput, CoreError>>(&self, ctx: &Context, setup: F, label: Option<&str>) -> Result<Disposable, CoreError> {
-    self.effect_with_entry(ctx, || Ok(EffectEntry::from_output(catch_sync(label.unwrap_or("effect"), setup)?, label.map(|s| EffectLabel::Owned(s.to_owned())), Some(Arc::downgrade(&self.inner)))))
+    self.effect_with_entry(ctx, || Ok(EffectEntry::from_output(catch_sync(label.unwrap_or("effect"), setup)?, label.map(|s| Cow::Owned(s.to_owned())), Some(Arc::downgrade(&self.inner)))))
   }
   fn notify_provisions_if(&self, notify: bool) {
     if notify {
@@ -882,9 +932,7 @@ impl Fiber {
     };
     if spawn {
       let fiber = self.clone();
-      if !self.inner.root.runtime.spawn_driver(async move { fiber.drive().await }) && std::mem::replace(&mut write(&self.inner.data).driver_active, false) {
-        self.inner.root.runtime.exit_work();
-      }
+      let _ = self.spawn_driver_or_rollback(async move { fiber.drive().await });
     }
   }
   pub fn restart(&self) -> Result<(), CoreError> {
@@ -1002,23 +1050,29 @@ impl Fiber {
     }
     Ok(Disposable { entry })
   }
-  pub fn dispose(&self) -> BoxFuture<'static, Result<(), CoreError>> {
+  pub fn dispose(&self) -> impl Future<Output = Result<(), CoreError>> + Send + 'static {
     let fiber = self.clone();
+    async move {
+      if !fiber.is_root() && fiber.try_dispose_sync(true) {
+        return Ok(());
+      }
+      fiber.dispose_async_slow().await
+    }
+  }
+  #[cold]
+  fn dispose_async_slow(self) -> BoxFuture<'static, Result<(), CoreError>> {
     Box::pin(async move {
-      if fiber.is_root() {
-        fiber.restart()?;
-        if !in_active_apply(&fiber) {
-          fiber.settle().await;
+      if self.is_root() {
+        self.restart()?;
+        if !in_active_apply(&self) {
+          self.settle().await;
         }
         return Ok(());
       }
-      if fiber.try_dispose_sync(true) {
-        return Ok(());
-      }
-      let _ = write(&fiber.inner.data).parent_disposer.take().map(|d| d.entry.detach_from_owner());
-      fiber.mark_disposed_and_cleanup().await;
-      if fiber.state() != FiberState::Disposed && !in_active_apply(&fiber) {
-        fiber.inner.root.runtime.wait_until(&fiber.inner.settle_notify, || fiber.state() == FiberState::Disposed).await;
+      let _ = write(&self.inner.data).parent_disposer.take().map(|d| d.entry.detach_from_owner());
+      self.mark_disposed_and_cleanup().await;
+      if self.state() != FiberState::Disposed && !in_active_apply(&self) {
+        self.inner.root.runtime.wait_until(&self.inner.settle_notify, || self.state() == FiberState::Disposed).await;
       }
       Ok(())
     })
@@ -1040,41 +1094,44 @@ impl Fiber {
     let _ = superseded.map(|prev| prev.reply.send(Err(CoreError::custom("update superseded before it was accepted"))));
     Box::pin(async move { rx.await.unwrap_or(Err(CoreError::Disposed)) })
   }
-  fn complete_disposed(&self, clear_driver: bool) {
-    let (base, declared, rt_id, old_inject, pending_update, has_prov, contender_keys) = {
-      let mut d = write(&self.inner.data);
-      self.set_state_locked(&mut d, FiberState::Disposed);
-      (d.live, d.needs_reeval, d.needs_restart, d.observed) = (false, false, false, d.requested);
-      if clear_driver {
-        d.driver_active = false;
-      }
-      let (has_prov, pu, contender_keys) = (std::mem::take(&mut d.has_provider_entry), d.pending_update.take(), std::mem::take(&mut d.contender_keys));
-      let (base, declared, rt_id, old_inject) = if self.is_root() {
-        (None, Vec::new(), None, None)
-      } else {
-        let (declared, old_inject) = (d.runtime.as_ref().map(|r| r.provide.clone()).unwrap_or_default(), std::mem::take(&mut d.inject));
-        let base = (!old_inject.is_empty()).then(|| d.ctx.take().unwrap_or_else(|| self.make_ctx(d.generation)));
-        (d.config, d.ctx, d.failure) = (None, None, None);
-        let rt_id = d.runtime.take().and_then(|r| r.remove_fiber(self.id()).then_some(r.id));
-        (base, declared, rt_id, (!old_inject.is_empty()).then_some(old_inject))
-      };
-      (base, declared, rt_id, old_inject, pu, has_prov, contender_keys)
+  fn extract_disposed_locked(&self, d: &mut FiberData, clear_driver: bool) -> DisposedCleanup {
+    self.set_state_locked(d, FiberState::Disposed);
+    (d.live, d.needs_reeval, d.needs_restart, d.observed) = (false, false, false, d.requested);
+    if clear_driver {
+      d.driver_active = false;
+    }
+    let (has_prov, pending_update, contender_keys) = (std::mem::take(&mut d.has_provider_entry), d.pending_update.take(), std::mem::take(&mut d.contender_keys));
+    let (base, declared, rt_id, old_inject) = if self.is_root() {
+      (None, Vec::new(), None, None)
+    } else {
+      let (declared, old_inject) = (d.runtime.as_ref().map(|r| r.provide.clone()).unwrap_or_default(), std::mem::take(&mut d.inject));
+      let base = (!old_inject.is_empty()).then(|| d.ctx.take().unwrap_or_else(|| self.make_ctx(d.generation)));
+      (d.config, d.ctx, d.failure) = (None, None, None);
+      let rt_id = d.runtime.take().and_then(|r| r.remove_fiber(self.id()).then_some(r.id));
+      (base, declared, rt_id, (!old_inject.is_empty()).then_some(old_inject))
     };
-    if old_inject.is_some() || has_prov {
+    DisposedCleanup { base, declared, rt_id, old_inject, pending_update, has_prov, contender_keys }
+  }
+  fn finish_disposed_cleanup(&self, c: DisposedCleanup) {
+    if c.old_inject.is_some() || c.has_prov {
       self.inner.root.bump_adm_structural();
     }
     self.inner.settle_notify.notify_waiters();
-    drop(pending_update);
-    if !contender_keys.is_empty() {
-      self.inner.root.services.remove_contender(self.id(), &contender_keys);
+    drop(c.pending_update);
+    if !c.contender_keys.is_empty() {
+      self.inner.root.services.remove_contender(self.id(), &c.contender_keys);
     }
-    if let Some(id) = rt_id {
+    if let Some(id) = c.rt_id {
       self.inner.root.components.prune_runtime_if_empty(id, None);
     }
-    self.unregister_providers_and_watchers(&declared, has_prov, base.as_ref(), old_inject.as_deref());
+    self.unregister_providers_and_watchers(&c.declared, c.has_prov, c.base.as_ref(), c.old_inject.as_deref());
+  }
+  fn complete_disposed(&self, clear_driver: bool) {
+    let cleanup = self.extract_disposed_locked(&mut write(&self.inner.data), clear_driver);
+    self.finish_disposed_cleanup(cleanup);
   }
   fn try_dispose_sync(&self, detach_parent: bool) -> bool {
-    let (parent_disp, signal, tasks_cancel, mut disposables, deps) = {
+    let (parent_disp, signal, tasks_cancel, mut disposables, deps, fast_cleanup) = {
       let mut d = write(&self.inner.data);
       if d.state == FiberState::Disposed {
         return true;
@@ -1082,20 +1139,32 @@ impl Fiber {
       if d.driver_active || d.disposed || self.inner.active_tasks.load(Ordering::Acquire) > 0 || !d.provisions.is_empty() || d.disposables.iter().any(|(_, e)| e.has_async_disposer()) {
         return false;
       }
-      (d.disposed, d.driver_active, d.needs_restart, d.needs_reeval, d.live) = (true, true, false, false, false);
+      (d.disposed, d.needs_restart, d.needs_reeval, d.live) = (true, false, false, false);
       d.requested += 1;
       d.optional_ids.clear();
-      self.set_state_locked(&mut d, FiberState::Unloading);
-      (if detach_parent { d.parent_disposer.take() } else { None }, d.signal.take(), d.tasks_cancel.take(), std::mem::take(&mut d.disposables), std::mem::take(&mut d.dependencies))
+      let parent_disp = if detach_parent { d.parent_disposer.take() } else { None };
+      let (signal, tasks_cancel, disposables, deps) = (d.signal.take(), d.tasks_cancel.take(), std::mem::take(&mut d.disposables), std::mem::take(&mut d.dependencies));
+      if disposables.is_empty() && signal.is_none() {
+        let cleanup = self.extract_disposed_locked(&mut d, true);
+        (parent_disp, None, tasks_cancel, disposables, deps, Some(cleanup))
+      } else {
+        d.driver_active = true;
+        self.set_state_locked(&mut d, FiberState::Unloading);
+        (parent_disp, signal, tasks_cancel, disposables, deps, None)
+      }
     };
     let _ = parent_disp.map(|pd| pd.entry.detach_from_owner());
-    signal.into_iter().for_each(|s| s.trigger(None));
-    while let Some(entry) = disposables.pop_back() {
-      self.report_if_err(entry.dispose_sync_only());
-    }
     drop(tasks_cancel);
     if !deps.is_empty() {
       deps.into_values().for_each(|dep| dep.remove_dependent(self.id()));
+    }
+    if let Some(cleanup) = fast_cleanup {
+      self.finish_disposed_cleanup(cleanup);
+      return true;
+    }
+    signal.into_iter().for_each(|s| s.trigger(None));
+    while let Some(entry) = disposables.pop_back() {
+      self.report_if_err(entry.dispose_sync_only());
     }
     self.complete_disposed(true);
     true
@@ -1333,9 +1402,10 @@ impl Fiber {
           EvalAction::Done
         } else {
           (d.generation, d.live) = (d.generation + 1, true);
-          self.inner.generation.store(d.generation, Ordering::Release);
-          let run_ctx = self.make_ctx(d.generation);
-          (d.ctx, d.signal, d.failure) = (Some(run_ctx.clone()), None, None);
+          let gen_id = d.generation;
+          self.inner.generation.store(gen_id, Ordering::Release);
+          let run_ctx = self.reuse_or_make_ctx(&mut d, gen_id);
+          (d.signal, d.failure) = (None, None);
           d.optional_ids.clear();
           self.set_state_locked(&mut d, FiberState::Loading);
           d.dependencies.clear();
@@ -1415,9 +1485,10 @@ impl Fiber {
       let mut d = write(&self.inner.data);
       (!d.disposed).then(|| {
         (d.generation, d.live) = (d.generation + 1, true);
-        self.inner.generation.store(d.generation, Ordering::Release);
-        let run_ctx = self.make_ctx(d.generation);
-        (d.ctx, d.signal, d.failure, d.optional_ids) = (Some(run_ctx.clone()), None, None, opt_ids);
+        let gen_id = d.generation;
+        self.inner.generation.store(gen_id, Ordering::Release);
+        let run_ctx = self.reuse_or_make_ctx(&mut d, gen_id);
+        (d.signal, d.failure, d.optional_ids) = (None, None, opt_ids);
         self.set_state_locked(&mut d, FiberState::Loading);
         d.dependencies.clear();
         for dep in resolved {
@@ -1448,44 +1519,19 @@ impl Fiber {
         scope_active_apply(self, run_before(self.deadline(true), catch_async_res("component apply", || exec(run_ctx.clone(), config)))).await.unwrap_or_else(|d| Err(self.timeout_err("apply", d)))
       }
     };
-    match res {
-      Ok(output) => {
-        if !matches!(output, EffectOutput::None) {
-          let entry = EffectEntry::from_output(output, Some(EffectLabel::Static("component")), Some(Arc::downgrade(&self.inner)));
-          if !self.attach_disposable_locked(&mut write(&self.inner.data), run_gen, &entry) {
-            if let Some(err) = self.dispose_effect_entry(entry, || self.deadline(false)).await {
-              self.ctx().report_error(err);
-            }
-            return;
-          }
+    match self.commit_apply_result(run_gen, &rt, res) {
+      ApplyOutcome::DisposeEntry(entry) => {
+        if let Some(err) = self.dispose_effect_entry(entry, || self.deadline(false)).await {
+          self.ctx().report_error(err);
         }
-        let missing_provs: Vec<String> = if rt.provide.is_empty() {
-          Vec::new()
-        } else {
-          let d = read(&self.inner.data);
-          if d.disposed {
-            return;
-          }
-          rt.provide.iter().filter(|p| !d.provisions.contains_name(p)).cloned().collect()
-        };
-        if !missing_provs.is_empty() {
-          let _ = self.cleanup_effects_and_deps(false).await;
-          return self.record_failure(CoreError::custom(format!("component `{}` did not provide declared service(s): {}", self.name(), missing_provs.join(", "))));
-        }
-        let notify = {
-          let mut d = write(&self.inner.data);
-          !d.disposed && !d.needs_restart && {
-            d.contender_retry = false;
-            self.set_state_locked(&mut d, FiberState::Active)
-          }
-        };
-        self.notify_provisions_if(notify);
       }
-      Err(err) if !read(&self.inner.data).disposed => {
-        let _ = self.cleanup_effects_and_deps(false).await;
+      ApplyOutcome::Fail { err, needs_cleanup } => {
+        if needs_cleanup {
+          let _ = self.cleanup_effects_and_deps(false).await;
+        }
         self.record_failure(err);
       }
-      Err(_) => {}
+      ApplyOutcome::Done => {}
     }
   }
   async fn run_update(&self, to_commit: AnyArc) -> Result<(), CoreError> {
@@ -1503,26 +1549,25 @@ impl Fiber {
     self.set_state(FiberState::Updating);
     let (f_in, cfg_in, restarted, cfg_run) = (self.clone(), Arc::clone(&to_commit), Arc::new(AtomicBool::new(false)), Arc::clone(&to_commit));
     let r_in = Arc::clone(&restarted);
-    let cascade = build_cascade(
-      0,
-      Arc::new(hooks),
+    let cascade = run_cascade(
+      Arc::from(hooks),
       "update",
-      Arc::new(move |entry: &Arc<UpdateHookEntry>, next| {
+      move |entry: &Arc<UpdateHookEntry>, next| {
         entry.alive.load(Ordering::Acquire).then(|| {
           let (entry, cfg) = (Arc::clone(entry), Arc::clone(&cfg_run));
           catch_async_call("update", move || (entry.handler)(cfg, next))
         })
-      }),
-      Arc::new(Mutex::new(Some(move || {
+      },
+      move || {
         let (f_in, cfg_in, r_in) = (f_in.clone(), Arc::clone(&cfg_in), Arc::clone(&r_in));
         Box::pin(async move {
           r_in.store(true, Ordering::SeqCst);
           write(&f_in.inner.data).config = Some(cfg_in);
           f_in.execute_update_restart().await
         }) as BoxFuture<'static, Result<(), CoreError>>
-      }))),
+      },
     );
-    let res = scope_active_apply(self, cascade()).await;
+    let res = scope_active_apply(self, cascade).await;
     if !restarted.load(Ordering::SeqCst) {
       let mut d = write(&self.inner.data);
       if res.is_ok() {

@@ -2,7 +2,7 @@ use crate::{
   context::Context,
   fiber::{Disposable, EffectEntry, EffectOutput, Fiber},
   utils::{
-    AbortSignal, AggregateError, AnyArc, CachePadded, CoreError, FastBuildHasher, FastMap, append_u64, catch_async_call, catch_async_res, catch_sync,
+    AbortSignal, AggregateError, AnyArc, CachePadded, CoreError, FastBuildHasher, FastMap, SingleOrMap, append_u64, catch_async_call, catch_async_res, catch_async_unit, catch_sync,
     chain::{Chain, Key},
     finish_agg, hash_str_const,
     lock::lock,
@@ -42,6 +42,7 @@ pub type AsyncNext<O> = Arc<dyn Fn() -> BoxFuture<'static, Result<O, CoreError>>
 type TypedSync<P, O> = Arc<dyn Fn(&P) -> Result<O, CoreError> + Send + Sync>;
 type TypedSyncEmit<P> = Arc<dyn Fn(&P) -> Option<Box<ErrMsg>> + Send + Sync>;
 type TypedAsync<P, O> = Arc<dyn Fn(Arc<P>) -> BoxFuture<'static, Result<O, CoreError>> + Send + Sync>;
+type TypedAsyncEmit<P> = Arc<dyn Fn(Arc<P>) -> BoxFuture<'static, Result<(), CoreError>> + Send + Sync>;
 type TypedAsyncCascade<P, O> = Arc<dyn Fn(Arc<P>, AsyncNext<O>) -> BoxFuture<'static, Result<O, CoreError>> + Send + Sync>;
 type TypedMutSync<P> = Arc<dyn Fn(&mut P, &mut EventControl) -> Option<Box<ErrMsg>> + Send + Sync>;
 type TypedAsyncMut<P> = Arc<dyn Fn(P, EventControl) -> BoxFuture<'static, Result<(P, EventControl), CoreError>> + Send + Sync>;
@@ -51,7 +52,9 @@ enum FastSlice<F> {
 }
 type FastSync<P> = FastSlice<TypedSyncEmit<P>>;
 type FastMutSync<P> = FastSlice<TypedMutSync<P>>;
+type FastAsync<P> = FastSlice<TypedAsyncEmit<P>>;
 type FastMutAsync<P> = Arc<[(Arc<HookEntry>, TypedAsyncMut<P>)]>;
+type FastCascade<P, O> = Arc<[(Arc<HookEntry>, TypedAsyncCascade<P, O>)]>;
 type WildcardFn = Box<dyn Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync>;
 type AsyncWildcardFn = Box<dyn Fn(AsyncWildcardEvent) -> BoxFuture<'static, Result<(), CoreError>> + Send + Sync>;
 type ErasedSyncBox = Box<dyn Fn(&dyn Any) -> Result<(), CoreError> + Send + Sync>;
@@ -413,8 +416,8 @@ enum WildcardKind {
 
 enum HookHandler {
   Sync { emit: ErasedSyncBox, typed: AnyArc, pack: fn(&[Arc<HookEntry>]) -> Option<AnyArc>, bail: Option<Box<dyn Any + Send + Sync>> },
-  Async { emit: ErasedAsyncBox, bail: Option<Box<dyn Any + Send + Sync>> },
-  Cascade(Box<dyn Any + Send + Sync>),
+  Async { emit: ErasedAsyncBox, typed: AnyArc, pack: fn(&[Arc<HookEntry>]) -> Option<AnyArc>, bail: Option<Box<dyn Any + Send + Sync>> },
+  Cascade { typed: AnyArc, pack: fn(&[Arc<HookEntry>]) -> Option<AnyArc> },
   SyncMut { erased: ErasedSyncMutBox, typed: AnyArc, pack: fn(&[Arc<HookEntry>]) -> Option<AnyArc> },
   AsyncMut { typed: AnyArc, pack: fn(&[Arc<HookEntry>]) -> Option<AnyArc> },
   Wildcard(WildcardFn),
@@ -425,7 +428,7 @@ impl HookHandler {
     match self {
       Self::Sync { .. } => EventListenerKind::Sync,
       Self::Async { .. } => EventListenerKind::Async,
-      Self::Cascade(_) => EventListenerKind::Cascade,
+      Self::Cascade { .. } => EventListenerKind::Cascade,
       Self::SyncMut { .. } => EventListenerKind::MutSync,
       Self::AsyncMut { .. } => EventListenerKind::MutAsync,
       Self::Wildcard(_) => EventListenerKind::Wildcard,
@@ -581,12 +584,26 @@ fn pack_fast_mut_sync<P: Send + Sync + 'static>(entries: &[Arc<HookEntry>]) -> O
     _ => None,
   })
 }
+fn pack_fast_async<P: Send + Sync + 'static>(entries: &[Arc<HookEntry>]) -> Option<AnyArc> {
+  pack_fast_slice::<TypedAsyncEmit<P>>(entries, |h| match h {
+    HookHandler::Async { typed, .. } => Some(typed),
+    _ => None,
+  })
+}
 fn pack_fast_mut_async<P: Send + Sync + 'static>(entries: &[Arc<HookEntry>]) -> Option<AnyArc> {
   let packed = pack_fast_vec::<TypedAsyncMut<P>>(entries, |h| match h {
     HookHandler::AsyncMut { typed, .. } => Some(typed),
     _ => None,
   })?;
   let slice: FastMutAsync<P> = Arc::from(packed);
+  Some(Arc::new(slice))
+}
+fn pack_fast_cascade<P: Send + Sync + 'static, O: Send + Sync + 'static>(entries: &[Arc<HookEntry>]) -> Option<AnyArc> {
+  let packed = pack_fast_vec::<TypedAsyncCascade<P, O>>(entries, |h| match h {
+    HookHandler::Cascade { typed, .. } => Some(typed),
+    _ => None,
+  })?;
+  let slice: FastCascade<P, O> = Arc::from(packed);
   Some(Arc::new(slice))
 }
 
@@ -618,35 +635,63 @@ fn merge_by_priority(exact: &[Arc<HookEntry>], wild: &[Arc<HookEntry>]) -> Vec<A
   merged.extend(wild[j..].iter().cloned());
   merged
 }
-pub(super) fn build_cascade<
+struct CascadeState<L, O, R, F> {
+  layers: Arc<[L]>,
+  name: &'static str,
+  run: R,
+  inner: Mutex<Option<F>>,
+  called: Box<[AtomicBool]>,
+  _marker: std::marker::PhantomData<fn() -> O>,
+}
+fn cascade_step<
   L: Send + Sync + 'static,
   O: Send + 'static,
   R: Fn(&L, AsyncNext<O>) -> Option<BoxFuture<'static, Result<O, CoreError>>> + Send + Sync + 'static,
   F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static,
 >(
-  idx: usize, layers: Arc<Vec<L>>, name: &'static str, run: Arc<R>, inner: Arc<Mutex<Option<F>>>,
-) -> AsyncNext<O> {
-  let called = Arc::new(AtomicBool::new(false));
-  Arc::new(move || {
-    let (layers, run, inner, called) = (Arc::clone(&layers), Arc::clone(&run), Arc::clone(&inner), Arc::clone(&called));
-    Box::pin(async move {
-      if called.swap(true, Ordering::AcqRel) {
-        return Err(CoreError::custom(format!("{name} next() called multiple times")));
+  state: Arc<CascadeState<L, O, R, F>>, idx: usize,
+) -> BoxFuture<'static, Result<O, CoreError>> {
+  Box::pin(async move {
+    if state.called[idx].swap(true, Ordering::AcqRel) {
+      return Err(CoreError::custom(format!("{} next() called multiple times", state.name)));
+    }
+    for (off, layer) in state.layers[idx..].iter().enumerate() {
+      let next_idx = idx + off + 1;
+      let st = Arc::clone(&state);
+      let next: AsyncNext<O> = Arc::new(move || cascade_step(Arc::clone(&st), next_idx));
+      if let Some(fut) = (state.run)(layer, next) {
+        return fut.await;
       }
-      for (off, layer) in layers[idx..].iter().enumerate() {
-        let next = build_cascade(idx + off + 1, Arc::clone(&layers), name, Arc::clone(&run), Arc::clone(&inner));
-        if let Some(fut) = run(layer, next) {
-          return fut.await;
-        }
-      }
-      let f = lock(&inner).take().ok_or_else(|| CoreError::custom(format!("{name} inner already consumed")))?;
-      catch_async_res(name, f).await
-    })
+    }
+    let f = lock(&state.inner).take().ok_or_else(|| CoreError::custom(format!("{} inner already consumed", state.name)))?;
+    catch_async_res(state.name, f).await
   })
+}
+pub(super) fn run_cascade<
+  L: Send + Sync + 'static,
+  O: Send + 'static,
+  R: Fn(&L, AsyncNext<O>) -> Option<BoxFuture<'static, Result<O, CoreError>>> + Send + Sync + 'static,
+  F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static,
+>(
+  layers: Arc<[L]>, name: &'static str, run: R, inner: F,
+) -> BoxFuture<'static, Result<O, CoreError>> {
+  let called = (0..=layers.len()).map(|_| AtomicBool::new(false)).collect();
+  let state = Arc::new(CascadeState { layers, name, run, inner: Mutex::new(Some(inner)), called, _marker: std::marker::PhantomData });
+  cascade_step(state, 0)
 }
 
 type TopicBuckets = BTreeMap<i32, Chain<Arc<HookEntry>>>;
 type BatchItem<K> = (K, i32, Key, Arc<HookEntry>);
+
+struct WildCache {
+  epoch: u64,
+  merged: Option<Arc<[Arc<HookEntry>]>>,
+}
+static EMPTY_WILD_CACHE: OnceLock<Arc<WildCache>> = OnceLock::new();
+#[inline]
+fn empty_wild_cache() -> Arc<WildCache> {
+  Arc::clone(EMPTY_WILD_CACHE.get_or_init(|| Arc::new(WildCache { epoch: 0, merged: None })))
+}
 
 struct HookSnap {
   entries: Arc<[Arc<HookEntry>]>,
@@ -654,11 +699,66 @@ struct HookSnap {
   dispose_epoch: u64,
   fast_sync: Option<AnyArc>,
   fast_mut_sync: Option<AnyArc>,
+  fast_async: Option<AnyArc>,
   fast_mut_async: Option<AnyArc>,
-  sync_wild_epoch: u64,
-  merged_sync: Option<Arc<[Arc<HookEntry>]>>,
-  wild_epoch: u64,
-  merged: Option<Arc<[Arc<HookEntry>]>>,
+  fast_cascade: Option<AnyArc>,
+  sync_wild: ArcSwap<WildCache>,
+  all_wild: ArcSwap<WildCache>,
+}
+impl HookSnap {
+  fn merge_matched(entries: &[Arc<HookEntry>], matched: &[Arc<HookEntry>], sync_only: bool) -> Option<Arc<[Arc<HookEntry>]>> {
+    if !sync_only || matched.iter().all(|h| h.is_sync_wildcard()) {
+      Some(Arc::from(merge_by_priority(entries, matched)))
+    } else {
+      let sync_wilds: Vec<Arc<HookEntry>> = matched.iter().filter(|h| h.is_sync_wildcard()).cloned().collect();
+      (!sync_wilds.is_empty()).then(|| Arc::from(merge_by_priority(entries, &sync_wilds)))
+    }
+  }
+  #[cold]
+  fn refresh_wild(&self, name: &str, wildcards: &WildcardRegistry, sync_only: bool) -> Arc<WildCache> {
+    let cur_epoch = if sync_only { wildcards.sync_epoch() } else { wildcards.epoch() };
+    let slot = if sync_only { &self.sync_wild } else { &self.all_wild };
+    let cur = slot.load_full();
+    if cur.epoch == cur_epoch {
+      return cur;
+    }
+    let merged = if cur_epoch == 0 {
+      None
+    } else {
+      let idx = wildcards.load_index();
+      match idx.matching_entries(name) {
+        WildMatch::Empty => None,
+        WildMatch::Borrowed(w) => Self::merge_matched(&self.entries, w, sync_only),
+        WildMatch::Owned(w) => Self::merge_matched(&self.entries, &w, sync_only),
+      }
+    };
+    let next = Arc::new(WildCache { epoch: cur_epoch, merged });
+    let now_epoch = if sync_only { wildcards.sync_epoch() } else { wildcards.epoch() };
+    if now_epoch == cur_epoch {
+      slot.store(Arc::clone(&next));
+      std::sync::atomic::fence(Ordering::SeqCst);
+      let after_epoch = if sync_only { wildcards.sync_epoch() } else { wildcards.epoch() };
+      if after_epoch != cur_epoch {
+        slot.store(empty_wild_cache());
+      }
+    }
+    next
+  }
+  #[inline]
+  fn load_wild_merged(&self, name: &str, wildcards: &WildcardRegistry, sync_only: bool) -> Option<Arc<[Arc<HookEntry>]>> {
+    let cur_epoch = if sync_only { wildcards.sync_epoch() } else { wildcards.epoch() };
+    if cur_epoch == 0 {
+      return None;
+    }
+    let slot = if sync_only { &self.sync_wild } else { &self.all_wild };
+    let cached = slot.load();
+    if cached.epoch == cur_epoch {
+      cached.merged.clone()
+    } else {
+      drop(cached);
+      self.refresh_wild(name, wildcards, sync_only).merged.clone()
+    }
+  }
 }
 
 fn flatten_buckets(by_prio: &TopicBuckets) -> Vec<Arc<HookEntry>> {
@@ -672,17 +772,36 @@ fn build_hook_snap(by_prio: &TopicBuckets, bus_dispose_epoch: &AtomicU64) -> Hoo
   let v = flatten_buckets(by_prio);
   let dispose_epoch = if v.iter().all(|h| h.is_alive()) { disp_ep } else { u64::MAX };
   let has_once = v.iter().any(|h| h.once);
-  let (mut fast_sync, mut fast_mut_sync, mut fast_mut_async) = (None, None, None);
-  if !v.is_empty() && !has_once && v.iter().all(|h| h.global || h.scope.is_root()) {
+  let (mut fast_sync, mut fast_mut_sync, mut fast_async, mut fast_mut_async, mut fast_cascade) = (None, None, None, None, None);
+  if !v.is_empty() {
     let ty = v[0].payload_ty;
-    match &v[0].handler {
-      HookHandler::Sync { pack, .. } => fast_sync = v.iter().all(|h| matches!(h.handler, HookHandler::Sync { .. }) && h.payload_ty == ty).then(|| pack(&v)).flatten(),
-      HookHandler::SyncMut { pack, .. } => fast_mut_sync = v.iter().all(|h| matches!(h.handler, HookHandler::SyncMut { .. }) && h.payload_ty == ty).then(|| pack(&v)).flatten(),
-      HookHandler::AsyncMut { pack, .. } => fast_mut_async = v.iter().all(|h| matches!(h.handler, HookHandler::AsyncMut { .. }) && h.payload_ty == ty).then(|| pack(&v)).flatten(),
-      _ => {}
+    if let HookHandler::Cascade { pack, .. } = &v[0].handler
+      && v.iter().all(|h| matches!(h.handler, HookHandler::Cascade { .. }) && h.payload_ty == ty)
+    {
+      fast_cascade = pack(&v);
+    } else if !has_once && v.iter().all(|h| h.global || h.scope.is_root()) {
+      match &v[0].handler {
+        HookHandler::Sync { pack, .. } => fast_sync = v.iter().all(|h| matches!(h.handler, HookHandler::Sync { .. }) && h.payload_ty == ty).then(|| pack(&v)).flatten(),
+        HookHandler::SyncMut { pack, .. } => fast_mut_sync = v.iter().all(|h| matches!(h.handler, HookHandler::SyncMut { .. }) && h.payload_ty == ty).then(|| pack(&v)).flatten(),
+        HookHandler::Async { pack, .. } => fast_async = v.iter().all(|h| matches!(h.handler, HookHandler::Async { .. }) && h.payload_ty == ty).then(|| pack(&v)).flatten(),
+        HookHandler::AsyncMut { pack, .. } => fast_mut_async = v.iter().all(|h| matches!(h.handler, HookHandler::AsyncMut { .. }) && h.payload_ty == ty).then(|| pack(&v)).flatten(),
+        _ => {}
+      }
     }
   }
-  HookSnap { entries: v.into(), has_once, dispose_epoch, fast_sync, fast_mut_sync, fast_mut_async, sync_wild_epoch: 0, merged_sync: None, wild_epoch: 0, merged: None }
+  let empty = empty_wild_cache();
+  HookSnap {
+    entries: v.into(),
+    has_once,
+    dispose_epoch,
+    fast_sync,
+    fast_mut_sync,
+    fast_async,
+    fast_mut_async,
+    fast_cascade,
+    sync_wild: ArcSwap::new(Arc::clone(&empty)),
+    all_wild: ArcSwap::new(empty),
+  }
 }
 
 fn remove_from_buckets(by_prio: &mut TopicBuckets, priority: i32, key: Key, entry: &HookEntry) -> Option<Arc<HookEntry>> {
@@ -748,8 +867,11 @@ impl<K: Eq + Hash + Clone, S: Default, H: BuildHasher + Clone> BucketStore<K, S,
     };
     drop(old);
   }
-  fn insert(&self, key: K, priority: i32, entry: Arc<HookEntry>, prepend: bool, track_dirty: bool, mk_slot: impl FnOnce(&K, Key) -> HookSlot) -> Key {
+  fn insert_with(
+    &self, make_key: impl FnOnce(&HashMap<K, TopicBuckets, H>) -> K, priority: i32, entry: Arc<HookEntry>, prepend: bool, track_dirty: bool, mk_slot: impl FnOnce(&K, Key) -> HookSlot,
+  ) -> Key {
     let mut st = lock(&self.state);
+    let key = make_key(&st.buckets);
     let c = st.buckets.entry(key.clone()).or_default().entry(priority).or_default();
     let ekey = if prepend { c.push_front(Arc::clone(&entry)) } else { c.push_back(Arc::clone(&entry)) };
     let _ = entry.slot.set(mk_slot(&key, ekey));
@@ -800,44 +922,7 @@ impl<K: Eq + Hash + Clone, S: Default, H: BuildHasher + Clone> BucketStore<K, S,
   }
 }
 
-#[derive(Clone, Default)]
-enum ShardSnap {
-  #[default]
-  Empty,
-  Single(Arc<str>, Arc<HookSnap>),
-  Map(FastMap<Arc<str>, Arc<HookSnap>>),
-}
-impl ShardSnap {
-  #[inline(always)]
-  fn get(&self, name: &str) -> Option<&Arc<HookSnap>> {
-    match self {
-      Self::Empty => None,
-      Self::Single(k, v) => (k.as_ref() == name).then_some(v),
-      Self::Map(m) => Self::get_map(m, name),
-    }
-  }
-  #[inline(never)]
-  fn get_map<'a>(m: &'a FastMap<Arc<str>, Arc<HookSnap>>, name: &str) -> Option<&'a Arc<HookSnap>> {
-    m.get(name)
-  }
-  fn for_each_live(&self, mut f: impl FnMut(&Arc<str>, &Arc<HookSnap>)) {
-    match self {
-      Self::Empty => {}
-      Self::Single(k, s) => {
-        if s.entries.iter().any(|h| h.is_alive()) {
-          f(k, s);
-        }
-      }
-      Self::Map(m) => {
-        for (k, s) in m {
-          if s.entries.iter().any(|h| h.is_alive()) {
-            f(k, s);
-          }
-        }
-      }
-    }
-  }
-}
+type ShardSnap = SingleOrMap<Arc<str>, Arc<HookSnap>>;
 
 #[repr(align(64))]
 struct EventShard {
@@ -886,127 +971,29 @@ impl EventShard {
     self.store.remove_batch(items, true, |st, cur| self.apply_dirty(st, cur, dispose_epoch))
   }
   fn clear_merged_wildcards(&self) {
-    let has_merged = match self.store.snap.load().as_ref() {
-      ShardSnap::Empty => false,
-      ShardSnap::Single(_, s) => s.merged.is_some() || s.merged_sync.is_some(),
-      ShardSnap::Map(m) => m.values().any(|s| s.merged.is_some() || s.merged_sync.is_some()),
-    };
-    if !has_merged {
+    let snap = self.store.snap.load();
+    if matches!(**snap, ShardSnap::Empty) {
       return;
     }
-    let old = {
-      let _st = lock(&self.store.state);
-      let cur = self.store.snap.load();
-      let strip = |s: &Arc<HookSnap>| -> Arc<HookSnap> {
-        if s.merged.is_none() && s.merged_sync.is_none() {
-          return Arc::clone(s);
-        }
-        Arc::new(HookSnap {
-          entries: Arc::clone(&s.entries),
-          has_once: s.has_once,
-          dispose_epoch: s.dispose_epoch,
-          fast_sync: s.fast_sync.clone(),
-          fast_mut_sync: s.fast_mut_sync.clone(),
-          fast_mut_async: s.fast_mut_async.clone(),
-          sync_wild_epoch: 0,
-          merged_sync: None,
-          wild_epoch: 0,
-          merged: None,
-        })
-      };
-      let next = match cur.as_ref() {
-        ShardSnap::Empty => return,
-        ShardSnap::Single(k, s) if s.merged.is_some() || s.merged_sync.is_some() => ShardSnap::Single(Arc::clone(k), strip(s)),
-        ShardSnap::Single(..) => return,
-        ShardSnap::Map(m) if m.values().any(|s| s.merged.is_some() || s.merged_sync.is_some()) => ShardSnap::Map(m.iter().map(|(k, s)| (Arc::clone(k), strip(s))).collect()),
-        ShardSnap::Map(..) => return,
-      };
-      self.store.snap.swap(Arc::new(next))
-    };
-    drop(old);
-  }
-  #[cold]
-  fn refresh_wild(&self, name: &str, wildcards: &WildcardRegistry, dispose_epoch: &AtomicU64) -> Option<Arc<HookSnap>> {
-    let (cur_wild_epoch, cur_sync_epoch) = (wildcards.epoch(), wildcards.sync_epoch());
-    let idx = (cur_wild_epoch != 0 || cur_sync_epoch != 0).then(|| wildcards.load_index());
-    let (res, old_a, old_b) = {
-      let mut st = lock(&self.store.state);
-      let mut cur_snap = self.store.snap.load_full();
-      let mut old_dirty = None;
-      if self.store.dirty.load(Ordering::Acquire) {
-        let built = Arc::new(self.apply_dirty(&mut st, &cur_snap, dispose_epoch));
-        old_dirty = Some(self.store.snap.swap(Arc::clone(&built)));
-        self.store.dirty.store(false, Ordering::Release);
-        cur_snap = built;
+    let empty = empty_wild_cache();
+    snap.for_each(|_, s| {
+      if s.sync_wild.load().merged.is_some() {
+        s.sync_wild.store(Arc::clone(&empty));
       }
-      let existing = cur_snap.get(name)?;
-      let (need_wild, need_sync) = (existing.wild_epoch < cur_wild_epoch, existing.sync_wild_epoch < cur_sync_epoch);
-      if !need_wild && !need_sync {
-        return Some(Arc::clone(existing));
+      if s.all_wild.load().merged.is_some() {
+        s.all_wild.store(Arc::clone(&empty));
       }
-      let matched = idx.as_ref().map(|i| i.matching_entries(name));
-      let merged = if need_wild {
-        matched.as_ref().and_then(|m| match m {
-          WildMatch::Empty => None,
-          WildMatch::Borrowed(w) => Some(Arc::from(merge_by_priority(&existing.entries, w))),
-          WildMatch::Owned(w) => Some(Arc::from(merge_by_priority(&existing.entries, w))),
-        })
-      } else {
-        existing.merged.clone()
-      };
-      let merged_sync = if need_sync {
-        matched.as_ref().and_then(|m| {
-          let slice: &[Arc<HookEntry>] = match m {
-            WildMatch::Empty => return None,
-            WildMatch::Borrowed(w) => w,
-            WildMatch::Owned(w) => w,
-          };
-          if slice.iter().all(|h| h.is_sync_wildcard()) {
-            if need_wild { merged.clone() } else { Some(Arc::from(merge_by_priority(&existing.entries, slice))) }
-          } else {
-            let sync_wilds: Vec<Arc<HookEntry>> = slice.iter().filter(|h| h.is_sync_wildcard()).cloned().collect();
-            (!sync_wilds.is_empty()).then(|| Arc::from(merge_by_priority(&existing.entries, &sync_wilds)))
-          }
-        })
-      } else {
-        existing.merged_sync.clone()
-      };
-      let updated = Arc::new(HookSnap {
-        entries: Arc::clone(&existing.entries),
-        has_once: existing.has_once,
-        dispose_epoch: existing.dispose_epoch,
-        fast_sync: existing.fast_sync.clone(),
-        fast_mut_sync: existing.fast_mut_sync.clone(),
-        fast_mut_async: existing.fast_mut_async.clone(),
-        sync_wild_epoch: if need_sync { cur_sync_epoch } else { existing.sync_wild_epoch },
-        merged_sync,
-        wild_epoch: if need_wild { cur_wild_epoch } else { existing.wild_epoch },
-        merged,
-      });
-      let old_swap = if wildcards.epoch() == cur_wild_epoch && wildcards.sync_epoch() == cur_sync_epoch {
-        let next = match cur_snap.as_ref() {
-          ShardSnap::Empty => return None,
-          ShardSnap::Single(k, _) => ShardSnap::Single(Arc::clone(k), Arc::clone(&updated)),
-          ShardSnap::Map(m) => {
-            let mut next_m = m.clone();
-            if let Some(slot) = next_m.get_mut(name) {
-              *slot = Arc::clone(&updated);
-            }
-            ShardSnap::Map(next_m)
-          }
-        };
-        Some(self.store.snap.swap(Arc::new(next)))
-      } else {
-        None
-      };
-      (Some(updated), old_dirty, old_swap)
-    };
-    drop((old_a, old_b));
-    res
+    });
   }
   fn insert(&self, name: &str, priority: i32, entry: Arc<HookEntry>, prepend: bool) -> Key {
-    let k = lock(&self.store.state).buckets.get_key_value(name).map_or_else(|| Arc::from(name), |(k, _)| Arc::clone(k));
-    self.store.insert(k, priority, entry, prepend, true, |k, ek| HookSlot::Exact(Arc::clone(k), priority, ek))
+    self.store.insert_with(
+      |buckets| buckets.get_key_value(name).map_or_else(|| Arc::from(name), |(k, _)| Arc::clone(k)),
+      priority,
+      entry,
+      prepend,
+      true,
+      |k, ek| HookSlot::Exact(Arc::clone(k), priority, ek),
+    )
   }
 }
 
@@ -1020,6 +1007,8 @@ enum WildMatch<'a> {
 struct WildcardIndex {
   catch_all: Arc<[Arc<HookEntry>]>,
   prefixes: FastMap<Arc<str>, Arc<[Arc<HookEntry>]>>,
+  min_prefix_len: usize,
+  max_prefix_len: usize,
 }
 impl WildcardIndex {
   #[inline]
@@ -1033,8 +1022,9 @@ impl WildcardIndex {
     if !self.catch_all.is_empty() && f(&self.catch_all) {
       return;
     }
-    if !self.prefixes.is_empty() {
-      for (i, &b) in name.as_bytes().iter().enumerate() {
+    if !self.prefixes.is_empty() && name.len() >= self.min_prefix_len {
+      let limit = name.len().min(self.max_prefix_len);
+      for (i, &b) in name.as_bytes()[..limit].iter().enumerate() {
         if matches!(b, b'.' | b'/' | b':')
           && let Some(es) = self.prefixes.get(&name[..=i])
           && f(es)
@@ -1045,31 +1035,25 @@ impl WildcardIndex {
     }
   }
   fn matching_entries<'a>(&'a self, name: &str) -> WildMatch<'a> {
-    let mut first: Option<&'a [Arc<HookEntry>]> = None;
+    let mut first: Option<&'a [Arc<HookEntry>]> = (!self.catch_all.is_empty()).then_some(&self.catch_all);
     let mut owned: Option<Vec<Arc<HookEntry>>> = None;
-    if !self.catch_all.is_empty() {
-      first = Some(&self.catch_all);
-    }
-    if !self.prefixes.is_empty() {
-      for (i, &b) in name.as_bytes().iter().enumerate() {
+    if !self.prefixes.is_empty() && name.len() >= self.min_prefix_len {
+      let limit = name.len().min(self.max_prefix_len);
+      for (i, &b) in name.as_bytes()[..limit].iter().enumerate() {
         if matches!(b, b'.' | b'/' | b':')
           && let Some(es) = self.prefixes.get(&name[..=i])
         {
-          if let Some(v) = owned.as_mut() {
-            v.extend(es.iter().cloned());
+          if let Some(prev) = owned.as_ref() {
+            owned = Some(merge_by_priority(prev, es));
           } else if let Some(prev) = first {
-            let mut v = Vec::with_capacity(prev.len() + es.len());
-            v.extend(prev.iter().cloned());
-            v.extend(es.iter().cloned());
-            owned = Some(v);
+            owned = Some(merge_by_priority(prev, es));
           } else {
             first = Some(es);
           }
         }
       }
     }
-    if let Some(mut v) = owned {
-      v.sort_by_key(|h| h.priority);
+    if let Some(v) = owned {
       WildMatch::Owned(v)
     } else if let Some(s) = first {
       WildMatch::Borrowed(s)
@@ -1150,6 +1134,7 @@ impl WildcardRegistry {
   }
   fn build_index(st: &mut DirtyBuckets<WildcardKey, FastBuildHasher>, _: &WildcardIndex) -> WildcardIndex {
     let (mut catch_all, mut prefixes): (Arc<[Arc<HookEntry>]>, FastMap<_, _>) = (Arc::from([]), FastMap::default());
+    let (mut min_prefix_len, mut max_prefix_len) = (usize::MAX, 0usize);
     for (wk, by_prio) in &st.buckets {
       if by_prio.is_empty() {
         continue;
@@ -1157,51 +1142,48 @@ impl WildcardRegistry {
       let slice: Arc<[Arc<HookEntry>]> = flatten_buckets(by_prio).into();
       match wk {
         WildcardKey::CatchAll => catch_all = slice,
-        WildcardKey::Prefix(p) => _ = prefixes.insert(Arc::clone(p), slice),
+        WildcardKey::Prefix(p) => {
+          min_prefix_len = min_prefix_len.min(p.len());
+          max_prefix_len = max_prefix_len.max(p.len());
+          let _ = prefixes.insert(Arc::clone(p), slice);
+        }
       }
     }
-    WildcardIndex { catch_all, prefixes }
+    WildcardIndex { catch_all, prefixes, min_prefix_len, max_prefix_len }
   }
   #[inline]
   fn load_index(&self) -> arc_swap::Guard<Arc<WildcardIndex>> {
     self.store.load_snap(Self::build_index)
   }
+  fn bump_epochs(&self, has_sync: bool) {
+    if has_sync {
+      self.sync_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+    self.epoch.fetch_add(1, Ordering::SeqCst);
+  }
   fn insert(&self, wk: WildcardKey, priority: i32, entry: Arc<HookEntry>, prepend: bool) -> Key {
     let is_sync = entry.is_sync_wildcard();
-    let key = self.store.insert(wk, priority, entry, prepend, false, |wk, ek| HookSlot::Wildcard(wk.clone(), priority, ek));
-    if is_sync {
-      self.sync_epoch.fetch_add(1, Ordering::Release);
-    }
-    self.epoch.fetch_add(1, Ordering::Release);
+    let key = self.store.insert_with(|_| wk, priority, entry, prepend, false, |wk, ek| HookSlot::Wildcard(wk.clone(), priority, ek));
+    self.bump_epochs(is_sync);
     key
   }
   fn remove(&self, wk: &WildcardKey, priority: i32, ekey: Key, entry: &HookEntry) -> bool {
-    if self.store.remove(wk, priority, ekey, entry, false, Self::build_index) {
-      if entry.is_sync_wildcard() {
-        self.sync_epoch.fetch_add(1, Ordering::Release);
-      }
-      self.epoch.fetch_add(1, Ordering::Release);
+    self.store.remove(wk, priority, ekey, entry, false, Self::build_index) && {
+      self.bump_epochs(entry.is_sync_wildcard());
       true
-    } else {
-      false
     }
   }
   fn remove_batch(&self, items: &[BatchItem<WildcardKey>]) -> bool {
-    if self.store.remove_batch(items, false, Self::build_index) {
-      if items.iter().any(|(_, _, _, entry)| entry.is_sync_wildcard()) {
-        self.sync_epoch.fetch_add(1, Ordering::Release);
-      }
-      self.epoch.fetch_add(1, Ordering::Release);
+    self.store.remove_batch(items, false, Self::build_index) && {
+      self.bump_epochs(items.iter().any(|(_, _, _, entry)| entry.is_sync_wildcard()));
       true
-    } else {
-      false
     }
   }
 }
 
 enum MergedEntries {
   Exact(Arc<HookSnap>),
-  Merged(Arc<HookSnap>),
+  Merged(Arc<[Arc<HookEntry>]>),
   Owned(Vec<Arc<HookEntry>>),
 }
 impl Deref for MergedEntries {
@@ -1209,7 +1191,7 @@ impl Deref for MergedEntries {
   fn deref(&self) -> &Self::Target {
     match self {
       Self::Exact(s) => &s.entries,
-      Self::Merged(s) => s.merged.as_deref().unwrap_or(&s.entries),
+      Self::Merged(s) => s,
       Self::Owned(v) => v,
     }
   }
@@ -1238,7 +1220,7 @@ trait SyncEmitter {
   type Arg<'a>;
   type Out;
   const EMPTY: Self::Out;
-  fn run_snap(bus: &EventBus, snap: &HookSnap, scope: &Scope, arg: &mut Self::Arg<'_>) -> Result<Self::Out, AggregateError>;
+  fn run_snap(bus: &EventBus, snap: &HookSnap, merged: Option<&[Arc<HookEntry>]>, scope: &Scope, arg: &mut Self::Arg<'_>) -> Result<Self::Out, AggregateError>;
   fn run_slice(bus: &EventBus, entries: &[Arc<HookEntry>], scope: &Scope, arg: &mut Self::Arg<'_>) -> Result<Self::Out, AggregateError>;
 }
 struct SyncDispatch<E>(std::marker::PhantomData<E>);
@@ -1248,13 +1230,13 @@ impl<E: EventKey<Mode = SyncMode>> SyncEmitter for SyncDispatch<E> {
   type Out = usize;
   const EMPTY: usize = 0;
   #[inline(always)]
-  fn run_snap(bus: &EventBus, snap: &HookSnap, scope: &Scope, arg: &mut &E::Payload) -> Result<usize, AggregateError> {
-    if snap.merged_sync.is_none()
+  fn run_snap(bus: &EventBus, snap: &HookSnap, merged: Option<&[Arc<HookEntry>]>, scope: &Scope, arg: &mut &E::Payload) -> Result<usize, AggregateError> {
+    if merged.is_none()
       && let Some(fast) = snap.fast_sync.as_ref().and_then(|a| a.downcast_ref::<FastSync<E::Payload>>())
     {
       return EventBus::run_fast_sync(E::NAME, fast, arg, &bus.dispose_epoch.0, snap.dispose_epoch);
     }
-    bus.dispatch_sync_slice::<E>(snap.merged_sync.as_deref().unwrap_or(&snap.entries), scope, arg)
+    bus.dispatch_sync_slice::<E>(merged.unwrap_or(&snap.entries), scope, arg)
   }
   #[inline]
   fn run_slice(bus: &EventBus, entries: &[Arc<HookEntry>], scope: &Scope, arg: &mut &E::Payload) -> Result<usize, AggregateError> {
@@ -1268,13 +1250,13 @@ impl<E: EventKey<Mode = MutSyncMode>> SyncEmitter for MutSyncDispatch<E> {
   type Out = bool;
   const EMPTY: bool = false;
   #[inline(always)]
-  fn run_snap(bus: &EventBus, snap: &HookSnap, scope: &Scope, arg: &mut &mut E::Payload) -> Result<bool, AggregateError> {
-    if snap.merged_sync.is_none()
+  fn run_snap(bus: &EventBus, snap: &HookSnap, merged: Option<&[Arc<HookEntry>]>, scope: &Scope, arg: &mut &mut E::Payload) -> Result<bool, AggregateError> {
+    if merged.is_none()
       && let Some(fast) = snap.fast_mut_sync.as_ref().and_then(|a| a.downcast_ref::<FastMutSync<E::Payload>>())
     {
       return EventBus::run_fast_mut_sync(E::NAME, fast, arg, &bus.dispose_epoch.0, snap.dispose_epoch);
     }
-    bus.dispatch_mut_sync_slice::<E>(snap.merged_sync.as_deref().unwrap_or(&snap.entries), scope, arg)
+    bus.dispatch_mut_sync_slice::<E>(merged.unwrap_or(&snap.entries), scope, arg)
   }
   #[inline]
   fn run_slice(bus: &EventBus, entries: &[Arc<HookEntry>], scope: &Scope, arg: &mut &mut E::Payload) -> Result<bool, AggregateError> {
@@ -1408,12 +1390,13 @@ impl EventBus {
     if self.wildcards.count() == 0 { Vec::new() } else { self.wildcards.load_index().collect_matching(name) }
   }
   fn merged_entries(&self, name: &str) -> Option<MergedEntries> {
-    let cur_epoch = self.wildcards.epoch();
     let shard = self.shard(name);
     let snap = shard.load_snap(&self.dispose_epoch.0).get(name).cloned();
     if let Some(s) = snap {
-      let s = if s.wild_epoch == cur_epoch { s } else { shard.refresh_wild(name, &self.wildcards, &self.dispose_epoch.0)? };
-      return if s.merged.is_some() { Some(MergedEntries::Merged(s)) } else { (!s.entries.is_empty()).then_some(MergedEntries::Exact(s)) };
+      if let Some(merged) = s.load_wild_merged(name, &self.wildcards, false) {
+        return Some(MergedEntries::Merged(merged));
+      }
+      return (!s.entries.is_empty()).then_some(MergedEntries::Exact(s));
     }
     let wild = self.matching_wildcards(name);
     (!wild.is_empty()).then_some(MergedEntries::Owned(wild))
@@ -1446,7 +1429,11 @@ impl EventBus {
   fn event_names(&self) -> Vec<String> {
     let mut names = Vec::new();
     for shard in &self.shards {
-      shard.load_snap(&self.dispose_epoch.0).for_each_live(|k, _| names.push(k.as_ref().to_owned()));
+      shard.load_snap(&self.dispose_epoch.0).for_each(|k, s| {
+        if s.entries.iter().any(|h| h.is_alive()) {
+          names.push(k.as_ref().to_owned());
+        }
+      });
     }
     if self.wildcards.count() > 0 {
       let idx = self.wildcards.load_index();
@@ -1673,24 +1660,24 @@ impl EventBus {
     let cur_epoch = self.wildcards.sync_epoch();
     let guard = self.shard_hashed(name_hash).load_snap(&self.dispose_epoch.0);
     if let Some(snap) = guard.get(D::Key::NAME) {
-      if snap.sync_wild_epoch == cur_epoch {
-        return D::run_snap(self, snap, scope, &mut arg);
+      if cur_epoch == 0 {
+        return D::run_snap(self, snap, None, scope, &mut arg);
       }
+      let cached = snap.sync_wild.load();
+      if cached.epoch == cur_epoch {
+        return D::run_snap(self, snap, cached.merged.as_deref(), scope, &mut arg);
+      }
+      let snap = Arc::clone(snap);
+      drop(cached);
       drop(guard);
-      return self.emit_sync_refresh::<D>(scope, &mut arg);
+      let wild = snap.refresh_wild(D::Key::NAME, &self.wildcards, true);
+      return D::run_snap(self, &snap, wild.merged.as_deref(), scope, &mut arg);
     }
     drop(guard);
     if self.wildcards.sync_count() == 0 {
       return Ok(D::EMPTY);
     }
     self.emit_sync_wild_only::<D>(scope, &mut arg)
-  }
-  #[cold]
-  fn emit_sync_refresh<D: SyncEmitter>(&self, scope: &Scope, arg: &mut D::Arg<'_>) -> Result<D::Out, AggregateError> {
-    let Some(snap) = self.shard_hashed(const { hash_str_const(D::Key::NAME) }).refresh_wild(D::Key::NAME, &self.wildcards, &self.dispose_epoch.0) else {
-      return if self.wildcards.sync_count() == 0 { Ok(D::EMPTY) } else { self.emit_sync_wild_only::<D>(scope, arg) };
-    };
-    D::run_snap(self, &snap, scope, arg)
   }
   #[cold]
   fn emit_sync_wild_only<D: SyncEmitter>(&self, scope: &Scope, arg: &mut D::Arg<'_>) -> Result<D::Out, AggregateError> {
@@ -1752,50 +1739,28 @@ impl EventBus {
     drop(guard);
     finish_agg(E::NAME, control.is_propagation_stopped(), errors)
   }
-  async fn emit_mut_async_in_scope<E: EventKey<Mode = MutAsyncMode>>(&self, scope: &Scope, payload: E::Payload) -> Result<(E::Payload, bool), CoreError> {
-    enum MutAsyncPlan<P> {
-      Empty,
-      Fast(FastMutAsync<P>),
-      Snap(Arc<HookSnap>),
-      WildOnly(Vec<Arc<HookEntry>>),
-    }
-    let plan = {
-      let cur_epoch = self.wildcards.sync_epoch();
-      let shard = self.shard_hashed(const { hash_str_const(E::NAME) });
-      let guard = shard.load_snap(&self.dispose_epoch.0);
-      let snap = match guard.get(E::NAME) {
-        Some(snap) if snap.sync_wild_epoch == cur_epoch => {
-          if snap.merged_sync.is_none()
-            && let Some(fast) = snap.fast_mut_async.as_ref().and_then(|a| a.downcast_ref::<FastMutAsync<E::Payload>>())
-          {
-            Some(MutAsyncPlan::Fast(Arc::clone(fast)))
-          } else {
-            Some(MutAsyncPlan::Snap(Arc::clone(snap)))
-          }
-        }
-        Some(_) => {
-          drop(guard);
-          shard.refresh_wild(E::NAME, &self.wildcards, &self.dispose_epoch.0).map(|snap| {
-            if snap.merged_sync.is_none()
-              && let Some(fast) = snap.fast_mut_async.as_ref().and_then(|a| a.downcast_ref::<FastMutAsync<E::Payload>>())
-            {
-              MutAsyncPlan::Fast(Arc::clone(fast))
-            } else {
-              MutAsyncPlan::Snap(snap)
-            }
-          })
-        }
-        None => None,
-      };
-      match snap {
-        Some(p) => p,
-        None if self.wildcards.sync_count() == 0 => MutAsyncPlan::Empty,
-        None => MutAsyncPlan::WildOnly(self.matching_wildcards(E::NAME)),
+  fn plan_async<F>(&self, name: &str, name_hash: u64, sync_only: bool, extract_fast: impl FnOnce(&HookSnap) -> Option<F>) -> Result<F, Option<MergedEntries>> {
+    let guard = self.shard_hashed(name_hash).load_snap(&self.dispose_epoch.0);
+    if let Some(snap) = guard.get(name) {
+      let merged = snap.load_wild_merged(name, &self.wildcards, sync_only);
+      if merged.is_none()
+        && let Some(fast) = extract_fast(snap)
+      {
+        return Ok(fast);
       }
-    };
-    let entries_storage = match plan {
-      MutAsyncPlan::Empty => return Ok((payload, false)),
-      MutAsyncPlan::Fast(slice) => {
+      return Err(if let Some(m) = merged { Some(MergedEntries::Merged(m)) } else { (!snap.entries.is_empty()).then(|| MergedEntries::Exact(Arc::clone(snap))) });
+    }
+    drop(guard);
+    let has_wild = if sync_only { self.wildcards.sync_count() > 0 } else { self.wildcards.count() > 0 };
+    if !has_wild {
+      return Err(None);
+    }
+    let wild = self.matching_wildcards(name);
+    Err((!wild.is_empty()).then_some(MergedEntries::Owned(wild)))
+  }
+  async fn emit_mut_async_in_scope<E: EventKey<Mode = MutAsyncMode>>(&self, scope: &Scope, payload: E::Payload) -> Result<(E::Payload, bool), CoreError> {
+    let entries = match self.plan_async(E::NAME, const { hash_str_const(E::NAME) }, true, |s| s.fast_mut_async.as_ref().and_then(|a| a.downcast_ref::<FastMutAsync<E::Payload>>()).cloned()) {
+      Ok(slice) => {
         let (mut cur, mut control) = (payload, EventControl::default());
         for (entry, f) in slice.iter() {
           if control.is_propagation_stopped() {
@@ -1808,21 +1773,11 @@ impl EventBus {
         }
         return Ok((cur, control.is_propagation_stopped()));
       }
-      MutAsyncPlan::Snap(snap) => MergedEntries::Exact(snap),
-      MutAsyncPlan::WildOnly(wild) => {
-        if wild.is_empty() {
-          return Ok((payload, false));
-        }
-        MergedEntries::Owned(wild)
-      }
-    };
-    let entries: &[Arc<HookEntry>] = match &entries_storage {
-      MergedEntries::Exact(s) => s.merged_sync.as_deref().unwrap_or(&s.entries),
-      MergedEntries::Owned(v) => v,
-      MergedEntries::Merged(s) => s.merged.as_deref().unwrap_or(&s.entries),
+      Err(Some(entries)) => entries,
+      Err(None) => return Ok((payload, false)),
     };
     let (mut cur, mut control, mut guard) = (payload, EventControl::default(), self.once_guard());
-    for h in entries {
+    for h in entries.iter() {
       if control.is_propagation_stopped() {
         break;
       }
@@ -1851,7 +1806,38 @@ impl EventBus {
     Ok((cur, control.is_propagation_stopped()))
   }
   async fn emit_async_in_scope<E: EventKey<Mode = AsyncMode>>(&self, scope: &Scope, payload: Arc<E::Payload>) -> Result<(), AggregateError> {
-    let Some(entries) = self.merged_entries(E::NAME) else { return Ok(()) };
+    let entries = match self.plan_async(E::NAME, const { hash_str_const(E::NAME) }, false, |s| s.fast_async.as_ref().and_then(|a| Arc::clone(a).downcast::<FastAsync<E::Payload>>().ok())) {
+      Ok(fast) => {
+        return match fast.as_ref() {
+          FastSlice::One(e, f) => {
+            if !e.is_alive() {
+              return Ok(());
+            }
+            match f(payload).await {
+              Ok(()) => Ok(()),
+              Err(err) => Err(Self::agg_one(E::NAME, ErrMsg(err.to_string()))),
+            }
+          }
+          FastSlice::Many(slice) => {
+            let mut errors: Option<Box<ErrList>> = None;
+            for (e, f) in slice.iter() {
+              if !e.is_alive() {
+                continue;
+              }
+              if let Err(err) = f(Arc::clone(&payload)).await {
+                Self::push_err(&mut errors, err.to_string());
+              }
+            }
+            match errors {
+              None => Ok(()),
+              Some(errs) => Err(Self::agg_many(E::NAME, *errs)),
+            }
+          }
+        };
+      }
+      Err(Some(entries)) => entries,
+      Err(None) => return Ok(()),
+    };
     let (payload_any, mut errors, mut guard): (AnyArc, Vec<String>, _) = (Arc::clone(&payload) as AnyArc, Vec::new(), self.once_guard());
     for h in entries.iter() {
       if h.check_eligible(scope).is_err() {
@@ -2169,7 +2155,8 @@ impl Context {
   fn reg_cascade<E: EventKey<Mode = AsyncCascadeMode>, F: Fn(Arc<E::Payload>, AsyncNext<E::Output>) -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + Sync + 'static>(
     &self, l: F, o: EventOptions,
   ) -> Result<Disposable, CoreError> {
-    self.register::<E>(HookHandler::Cascade(Box::new(Arc::new(move |p, next| catch_async_call(E::NAME, || l(p, next))) as TypedAsyncCascade<E::Payload, E::Output>)), o, false)
+    let typed: TypedAsyncCascade<E::Payload, E::Output> = Arc::new(move |p, next| catch_async_call(E::NAME, || l(p, next)));
+    self.register::<E>(HookHandler::Cascade { typed: Arc::new(typed), pack: pack_fast_cascade::<E::Payload, E::Output> }, o, false)
   }
   fn reg_sync<E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static>(&self, l: F, once: bool, o: EventOptions) -> Result<Disposable, CoreError> {
     let (raw_emit, bail): (TypedSyncEmit<E::Payload>, Option<Box<dyn Any + Send + Sync>>) = if TypeId::of::<E::Output>() == TypeId::of::<()>() {
@@ -2202,18 +2189,20 @@ impl Context {
   fn reg_async<E: EventKey<Mode = AsyncMode>, F: Fn(Arc<E::Payload>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<E::Output, CoreError>> + Send + 'static>(
     &self, l: F, once: bool, o: EventOptions,
   ) -> Result<Disposable, CoreError> {
-    let l = Arc::new(l);
-    let l_emit = Arc::clone(&l);
+    let (typed, bail): (TypedAsyncEmit<E::Payload>, Option<Box<dyn Any + Send + Sync>>) = if TypeId::of::<E::Output>() == TypeId::of::<()>() {
+      (Arc::new(move |p| catch_async_unit(E::NAME, || l(p))), None)
+    } else {
+      let l = Arc::new(l);
+      let l_emit = Arc::clone(&l);
+      let bail_fn: TypedAsync<E::Payload, E::Output> = Arc::new(move |p| catch_async_call(E::NAME, || l(p)));
+      (Arc::new(move |p| catch_async_unit(E::NAME, || l_emit(p))), Some(Box::new(bail_fn)))
+    };
+    let t_erased = Arc::clone(&typed);
     let emit: ErasedAsyncBox = Box::new(move |p| match p.downcast::<E::Payload>() {
-      Ok(p) => catch_async_call(E::NAME, || {
-        let fut = l_emit(p);
-        async move { fut.await.map(|_| ()) }
-      }),
+      Ok(p) => t_erased(p),
       Err(_) => Box::pin(ready(Err(payload_mismatch::<E>()))),
     });
-    let bail =
-      (TypeId::of::<E::Output>() != TypeId::of::<()>()).then(|| Box::new(Arc::new(move |p| catch_async_call(E::NAME, || l(p))) as TypedAsync<E::Payload, E::Output>) as Box<dyn Any + Send + Sync>);
-    self.register::<E>(HookHandler::Async { emit, bail }, o, once)
+    self.register::<E>(HookHandler::Async { emit, typed: Arc::new(typed), pack: pack_fast_async::<E::Payload>, bail }, o, once)
   }
   fn reg_pattern<F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static>(&self, pat: &str, l: F, once: bool, o: EventOptions) -> Result<Disposable, CoreError> {
     self.reg_wildcard(pat, parse_wildcard_pattern(pat)?, l, once, o)
@@ -2336,25 +2325,28 @@ impl Context {
   ) -> Result<E::Output, CoreError> {
     let Some(snap) = self.inner.root.events.snapshot(E::NAME) else { return catch_async_res(E::NAME, inner).await };
     let scope = self.inner.scope.clone();
-    let layers: Vec<_> = snap
-      .entries
-      .iter()
-      .filter(|h| h.matches(&scope) && h.is_alive())
-      .map(|h| match &h.handler {
-        HookHandler::Cascade(c) => {
-          c.downcast_ref::<TypedAsyncCascade<E::Payload, E::Output>>().map(|f| (Arc::clone(h), Arc::clone(f))).ok_or_else(|| mismatch_err::<E>(h, EventListenerKind::Cascade, "cascade output"))
+    let layers: FastCascade<E::Payload, E::Output> = if let Some(fast) = snap.fast_cascade.as_ref().and_then(|a| a.downcast_ref::<FastCascade<E::Payload, E::Output>>()) {
+      Arc::clone(fast)
+    } else {
+      let mut v = Vec::with_capacity(snap.entries.len());
+      for h in snap.entries.iter() {
+        if !h.matches(&scope) || !h.is_alive() {
+          continue;
         }
-        _ => Err(mismatch_err::<E>(h, EventListenerKind::Cascade, "cascade output")),
-      })
-      .collect::<Result<_, _>>()?;
-    build_cascade(
-      0,
-      Arc::new(layers),
-      E::NAME,
-      Arc::new(move |(e, f): &(Arc<HookEntry>, TypedAsyncCascade<E::Payload, E::Output>), next| (e.matches(&scope) && e.is_alive()).then(|| f(Arc::clone(&payload), next))),
-      Arc::new(Mutex::new(Some(inner))),
-    )()
-    .await
+        let HookHandler::Cascade { typed, .. } = &h.handler else {
+          return Err(mismatch_err::<E>(h, EventListenerKind::Cascade, "cascade output"));
+        };
+        let Some(f) = typed.downcast_ref::<TypedAsyncCascade<E::Payload, E::Output>>() else {
+          return Err(mismatch_err::<E>(h, EventListenerKind::Cascade, "cascade output"));
+        };
+        v.push((Arc::clone(h), Arc::clone(f)));
+      }
+      Arc::from(v)
+    };
+    if layers.is_empty() {
+      return catch_async_res(E::NAME, inner).await;
+    }
+    run_cascade(layers, E::NAME, move |(e, f), next| (e.matches(&scope) && e.is_alive()).then(|| f(Arc::clone(&payload), next)), inner).await
   }
   fn register<E: EventKey>(&self, handler: HookHandler, options: EventOptions, once: bool) -> Result<Disposable, CoreError> {
     self.register_entry(E::NAME, Some(E::NAME), None, TypeId::of::<E::Payload>(), type_name::<E::Payload>(), type_name::<E::Output>(), handler, options, once)

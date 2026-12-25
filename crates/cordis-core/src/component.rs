@@ -1,6 +1,6 @@
 use crate::{
   context::Context,
-  fiber::{EffectEntry, EffectLabel, EffectOutput, Fiber, FiberInner, FiberOptions, InternalDisposer},
+  fiber::{EffectEntry, EffectOutput, Fiber, FiberInner, FiberOptions, InternalDisposer},
   reflect::{Inject, RealmId, declared_provisions, downcast_cfg, empty_inject},
   service::Service,
   utils::{
@@ -14,6 +14,7 @@ use crate::{
 use futures_util::future::{BoxFuture, ready};
 use std::{
   any::Any,
+  borrow::Cow,
   collections::{HashMap, HashSet},
   future::Future,
   sync::{
@@ -480,15 +481,13 @@ impl Context {
     let inject = if component.inject.is_empty() { empty_inject() } else { Arc::new(component.inject) };
     let fiber = Fiber::new_child(Arc::clone(&owner.inner.root), owner.clone(), options, config, Arc::clone(&inject), Arc::clone(&runtime));
     let fiber_ctx = owner.map_inner(|i| {
-      (i.fiber, i.generation, i.is_root) = (fiber.clone(), 0, false);
+      (i.fiber, i.generation, i.is_root) = (fiber.clone(), 1, false);
     });
     write(&fiber.inner.data).ctx = Some(fiber_ctx.clone());
     runtime.add_fiber(fiber.clone());
     let (f_disp, owner_weak) = (fiber.clone(), Arc::downgrade(&owner.fiber().inner));
-    let parent_disp = owner
-      .fiber()
-      .effect_with_entry(&owner, move || Ok(EffectEntry::from_internal(InternalDisposer::ChildFiber(f_disp), Some(EffectLabel::Static("fiber")), Some(owner_weak))))
-      .inspect_err(|_| {
+    let parent_disp =
+      owner.fiber().effect_with_entry(&owner, move || Ok(EffectEntry::from_internal(InternalDisposer::ChildFiber(f_disp), Some(Cow::Borrowed("fiber")), Some(owner_weak)))).inspect_err(|_| {
         if runtime.remove_fiber(fiber.id()) {
           comps.remove_if_drained(&runtime);
         }
@@ -501,6 +500,7 @@ impl Context {
     if !inject.is_empty() {
       self.inner.root.services.update_watchers(&fiber, &fiber_ctx, &Inject::empty(), &inject);
     }
+    drop(fiber_ctx);
     fiber.finish_mount(parent_disp);
     Ok(fiber)
   }

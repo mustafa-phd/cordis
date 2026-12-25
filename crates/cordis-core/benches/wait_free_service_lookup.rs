@@ -3,7 +3,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Instant;
 
-use cordis_core::{Component, Context, EffectOutput, EventKey, EventOptions, MutAsyncMode, MutSyncMode, RealmId, Service, SyncMode};
+use cordis_core::{AsyncCascadeMode, AsyncMode, Component, Context, EffectOutput, EventKey, EventOptions, MutAsyncMode, MutSyncMode, RealmId, Service, SyncMode};
 
 struct BenchEvent;
 impl EventKey for BenchEvent {
@@ -11,6 +11,22 @@ impl EventKey for BenchEvent {
   type Mode = SyncMode;
   type Payload = u64;
   type Output = ();
+}
+
+struct BenchAsyncEvent;
+impl EventKey for BenchAsyncEvent {
+  const NAME: &'static str = "bench/async-hot";
+  type Mode = AsyncMode;
+  type Payload = u64;
+  type Output = ();
+}
+
+struct BenchCascadeEvent;
+impl EventKey for BenchCascadeEvent {
+  const NAME: &'static str = "bench/cascade-hot";
+  type Mode = AsyncCascadeMode;
+  type Payload = u64;
+  type Output = u64;
 }
 
 struct BenchMutSyncEvent;
@@ -507,8 +523,86 @@ fn main() {
     t_fib.elapsed().as_secs_f64() * 1e3
   });
 
+  // emit_async (2 listeners)
+  let ev_root = Context::new();
+  let _da1 = ev_root
+    .on_async_default::<BenchAsyncEvent, _, _>(|v| async move {
+      black_box(*v);
+      Ok(())
+    })
+    .unwrap();
+  let _da2 = ev_root
+    .on_async_default::<BenchAsyncEvent, _, _>(|v| async move {
+      black_box(*v);
+      Ok(())
+    })
+    .unwrap();
+  let emit_async_ns = rt.block_on(async {
+    let payload = Arc::new(42u64);
+    let t = Instant::now();
+    for _ in 0..MUT_ASYNC_ITERS {
+      ev_root.emit_async::<BenchAsyncEvent>(Arc::clone(&payload)).await.unwrap();
+    }
+    t.elapsed().as_nanos() as f64 / MUT_ASYNC_ITERS as f64
+  });
+  let emit_async_mops = 1e3 / emit_async_ns;
+
+  // cascade_async (3 layers)
+  for _ in 0..3 {
+    let _ = ev_root
+      .on_cascade_async_default::<BenchCascadeEvent, _>(|v, next| {
+        Box::pin(async move {
+          let r = next().await?;
+          Ok(r.wrapping_add(*v))
+        })
+      })
+      .unwrap();
+  }
+  let cascade_async_ns = rt.block_on(async {
+    let payload = Arc::new(1u64);
+    let t = Instant::now();
+    let mut sum = 0u64;
+    for _ in 0..MUT_ASYNC_ITERS {
+      let r = ev_root.cascade_async::<BenchCascadeEvent, _>(Arc::clone(&payload), || Box::pin(std::future::ready(Ok(1u64)))).await.unwrap();
+      sum = sum.wrapping_add(r);
+    }
+    black_box(sum);
+    t.elapsed().as_nanos() as f64 / MUT_ASYNC_ITERS as f64
+  });
+  let cascade_async_mops = 1e3 / cascade_async_ns;
+
+  // Wildcard refresh across 200 topics in shard map (1k churn rounds)
+  let wild_root = Context::new();
+  let mut _dw_topics = Vec::with_capacity(200);
+  for i in 0..200u32 {
+    _dw_topics.push(wild_root.on_pattern_default(format!("other-{i}/*"), |_| Ok(())).unwrap());
+  }
+  let _dw_hot = wild_root
+    .on_default::<BenchEvent, _>(|v| {
+      black_box(*v);
+      Ok(())
+    })
+    .unwrap();
+  let t_wild_ref = Instant::now();
+  for i in 0..1_000u64 {
+    let dw = wild_root.on_pattern_default("bench/*", |_| Ok(())).unwrap();
+    wild_root.emit::<BenchEvent>(&i).unwrap();
+    dw.dispose_sync().unwrap();
+    wild_root.emit::<BenchEvent>(&i).unwrap();
+  }
+  let wild_refresh_ms = t_wild_ref.elapsed().as_secs_f64() * 1e3;
+
+  // Listener registration + dispose (10k rounds)
+  let reg_root = Context::new();
+  let t_reg = Instant::now();
+  for _ in 0..10_000u32 {
+    let d = reg_root.on_default::<BenchEvent, _>(|_| Ok(())).unwrap();
+    d.dispose_sync().unwrap();
+  }
+  let reg_10k_ms = t_reg.elapsed().as_secs_f64() * 1e3;
+
   eprintln!(
-    "wait-free lookup benchmark:\n  1T root (owned):         {st_root_ns:.2} ns/call ({:.2} Mops/s)\n  1T depth-64 iso (owned): {st_iso64_ns:.2} ns/call ({:.2} Mops/s) [100k: {st_iso64_100k_ms:.3} ms]\n  1T child (owned):        {st_child_ns:.2} ns/call ({:.2} Mops/s)\n  1T iso child (owned):    {st_iso_child_ns:.2} ns/call ({:.2} Mops/s)\n  8T root (owned):         {mt_root_ns:.2} ns/call ({mt_root_mops:.2} Mops/s)\n  8T child (owned):        {mt_child_ns:.2} ns/call ({mt_child_mops:.2} Mops/s)\n  1T root (borrowed):      {st_b_root_ns:.2} ns/call ({st_b_root_mops:.2} Mops/s)\n  1T depth-64 iso (borr):  {st_b_iso64_ns:.2} ns/call ({st_b_iso64_mops:.2} Mops/s)\n  1T child (borrowed):     {st_b_child_ns:.2} ns/call ({st_b_child_mops:.2} Mops/s)\n  1T iso child (borrowed): {st_b_iso_child_ns:.2} ns/call ({:.2} Mops/s)\n  8T root (borrowed):      {mt_b_root_ns:.2} ns/call ({mt_b_root_mops:.2} Mops/s) [{:.2}x]\n  8T depth-64 iso (borr):  {mt_b_iso64_ns:.2} ns/call ({mt_b_iso64_mops:.2} Mops/s) [{:.2}x]\n  8T child (borrowed):     {mt_b_child_ns:.2} ns/call ({mt_b_child_mops:.2} Mops/s) [{:.2}x]\n  1T emit (1-listener):    {st_emit_ns:.2} ns/call ({st_emit_mops:.2} Mops/s) [100k: {:.3} ms]\n  8T emit (1-listener):    {mt_emit_ns:.2} ns/call ({mt_emit_mops:.2} Mops/s) [{:.2}x]\n  1T emit (50-listener):   {emit_50_10k_ms:.3} ms / 10k emits\n  1T emit_mut (2-list):    {emit_mut_ns:.2} ns/call ({emit_mut_mops:.2} Mops/s)\n  1T emit_mut_async (2-l): {emit_mut_async_ns:.2} ns/call ({emit_mut_async_mops:.2} Mops/s)\n  1T emit_mut_async (pw):  {emit_mut_async_post_wild_ns:.2} ns/call ({emit_mut_async_post_wild_mops:.2} Mops/s)\n  4T emit w/ topic churn:  {churn_emit_ms:.3} ms / 1M emits\n  1024-svc bulk lifecycle: {bulk_ms:.3} ms\n  500-fibers lifecycle:    {fibers_500_ms:.3} ms\n  8T child w/ svc writes:  {mt_sw_mops:.2} Mops/s",
+    "wait-free lookup benchmark:\n  1T root (owned):         {st_root_ns:.2} ns/call ({:.2} Mops/s)\n  1T depth-64 iso (owned): {st_iso64_ns:.2} ns/call ({:.2} Mops/s) [100k: {st_iso64_100k_ms:.3} ms]\n  1T child (owned):        {st_child_ns:.2} ns/call ({:.2} Mops/s)\n  1T iso child (owned):    {st_iso_child_ns:.2} ns/call ({:.2} Mops/s)\n  8T root (owned):         {mt_root_ns:.2} ns/call ({mt_root_mops:.2} Mops/s)\n  8T child (owned):        {mt_child_ns:.2} ns/call ({mt_child_mops:.2} Mops/s)\n  1T root (borrowed):      {st_b_root_ns:.2} ns/call ({st_b_root_mops:.2} Mops/s)\n  1T depth-64 iso (borr):  {st_b_iso64_ns:.2} ns/call ({st_b_iso64_mops:.2} Mops/s)\n  1T child (borrowed):     {st_b_child_ns:.2} ns/call ({st_b_child_mops:.2} Mops/s)\n  1T iso child (borrowed): {st_b_iso_child_ns:.2} ns/call ({:.2} Mops/s)\n  8T root (borrowed):      {mt_b_root_ns:.2} ns/call ({mt_b_root_mops:.2} Mops/s) [{:.2}x]\n  8T depth-64 iso (borr):  {mt_b_iso64_ns:.2} ns/call ({mt_b_iso64_mops:.2} Mops/s) [{:.2}x]\n  8T child (borrowed):     {mt_b_child_ns:.2} ns/call ({mt_b_child_mops:.2} Mops/s) [{:.2}x]\n  1T emit (1-listener):    {st_emit_ns:.2} ns/call ({st_emit_mops:.2} Mops/s) [100k: {:.3} ms]\n  8T emit (1-listener):    {mt_emit_ns:.2} ns/call ({mt_emit_mops:.2} Mops/s) [{:.2}x]\n  1T emit (50-listener):   {emit_50_10k_ms:.3} ms / 10k emits\n  1T emit_mut (2-list):    {emit_mut_ns:.2} ns/call ({emit_mut_mops:.2} Mops/s)\n  1T emit_mut_async (2-l): {emit_mut_async_ns:.2} ns/call ({emit_mut_async_mops:.2} Mops/s)\n  1T emit_mut_async (pw):  {emit_mut_async_post_wild_ns:.2} ns/call ({emit_mut_async_post_wild_mops:.2} Mops/s)\n  1T emit_async (2-list):  {emit_async_ns:.2} ns/call ({emit_async_mops:.2} Mops/s)\n  1T cascade_async (3-l):  {cascade_async_ns:.2} ns/call ({cascade_async_mops:.2} Mops/s)\n  1k wild refresh churn:   {wild_refresh_ms:.3} ms\n  10k listener reg+disp:   {reg_10k_ms:.3} ms\n  4T emit w/ topic churn:  {churn_emit_ms:.3} ms / 1M emits\n  1024-svc bulk lifecycle: {bulk_ms:.3} ms\n  500-fibers lifecycle:    {fibers_500_ms:.3} ms\n  8T child w/ svc writes:  {mt_sw_mops:.2} Mops/s",
     1e3 / st_root_ns,
     1e3 / st_iso64_ns,
     1e3 / st_child_ns,

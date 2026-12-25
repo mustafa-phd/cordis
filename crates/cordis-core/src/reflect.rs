@@ -139,13 +139,46 @@ impl_from! { &str => Inject: |n| Self::empty().with_name(n); String => Inject: |
 const ADM_CACHE_CAP: usize = 512;
 const ADM_SMALL_CAP: usize = 8;
 
-#[derive(Clone)]
-enum AdmTarget {
-  None,
-  SelfFiber,
-  Ancestor(Weak<FiberInner>),
+#[derive(Clone, Copy)]
+pub(super) enum AdmHit {
+  Denied,
+  None(bool),
+  SelfFiber(bool),
 }
-type AdmVal = Option<(AdmTarget, bool)>;
+impl AdmHit {
+  #[inline]
+  const fn encode_meta(self, len: u8, iso_ver: u64) -> u64 {
+    let (kind, opt): (u64, u64) = match self {
+      Self::Denied => (0, 0),
+      Self::None(o) => (1, o as u64),
+      Self::SelfFiber(o) => (2, o as u64),
+    };
+    iso_ver | ((len as u64) << 56) | (kind << 61) | (opt << 63)
+  }
+  #[inline]
+  const fn decode_meta(meta: u64) -> Self {
+    let opt = (meta >> 63) != 0;
+    match (meta >> 61) & 3 {
+      1 => Self::None(opt),
+      2 => Self::SelfFiber(opt),
+      _ => Self::Denied,
+    }
+  }
+}
+
+#[derive(Clone)]
+enum AdmCached {
+  Hit(AdmHit),
+  Ancestor(Weak<FiberInner>, bool),
+}
+impl AdmCached {
+  fn to_resolution(&self) -> Option<AdmResolution> {
+    match self {
+      Self::Hit(h) => Some(AdmResolution::Hit(*h)),
+      Self::Ancestor(w, opt) => w.upgrade().map(|inner| AdmResolution::Ancestor(Fiber { inner }, *opt)),
+    }
+  }
+}
 
 #[derive(Clone)]
 struct AdmEntry {
@@ -153,10 +186,10 @@ struct AdmEntry {
   realm: RealmId,
   iso_ver: u64,
   svc_epoch: u64,
-  val: AdmVal,
+  val: AdmCached,
 }
 
-type AdmMap = FastMap<Arc<str>, FastMap<(RealmId, u64), (u64, AdmVal)>>;
+type AdmMap = FastMap<Arc<str>, FastMap<(RealmId, u64), (u64, AdmCached)>>;
 
 #[derive(Clone)]
 enum AdmEntries {
@@ -180,7 +213,7 @@ impl FiberAdmCache {
     }
   }
   #[inline]
-  fn get(&self, struct_ep: u64, svc_ep: u64, name: &str, realm: RealmId, iso_ver: u64) -> Option<&AdmVal> {
+  fn get(&self, struct_ep: u64, svc_ep: u64, name: &str, realm: RealmId, iso_ver: u64) -> Option<&AdmCached> {
     if self.struct_epoch != struct_ep {
       return None;
     }
@@ -189,7 +222,7 @@ impl FiberAdmCache {
       AdmEntries::Map(m, _) => m.get(name)?.get(&(realm, iso_ver)).and_then(|(ep, v)| (*ep == svc_ep).then_some(v)),
     }
   }
-  fn insert(&mut self, name: &str, realm: RealmId, iso_ver: u64, svc_epoch: u64, val: AdmVal) {
+  fn insert(&mut self, name: &str, realm: RealmId, iso_ver: u64, svc_epoch: u64, val: AdmCached) {
     if let AdmEntries::Small(v) = &mut self.entries {
       if let Some(e) = v.iter_mut().find(|e| e.realm == realm && e.iso_ver == iso_ver && e.name.as_ref() == name) {
         (e.svc_epoch, e.val) = (svc_epoch, val);
@@ -199,20 +232,15 @@ impl FiberAdmCache {
         v.push(AdmEntry { name: Arc::from(name), realm, iso_ver, svc_epoch, val });
         return;
       }
-      let mut m = AdmMap::default();
-      let mut len = 0;
+      let (mut m, mut len) = (AdmMap::default(), 0);
       for e in v.drain(..) {
-        if m.entry(e.name).or_default().insert((e.realm, e.iso_ver), (e.svc_epoch, e.val)).is_none() {
-          len += 1;
-        }
+        len += usize::from(m.entry(e.name).or_default().insert((e.realm, e.iso_ver), (e.svc_epoch, e.val)).is_none());
       }
       self.entries = AdmEntries::Map(m, len);
     }
     if let AdmEntries::Map(m, len) = &mut self.entries {
       let inner = if let Some(inner) = m.get_mut(name) { inner } else { m.entry(Arc::from(name)).or_default() };
-      if inner.insert((realm, iso_ver), (svc_epoch, val)).is_none() {
-        *len += 1;
-      }
+      *len += usize::from(inner.insert((realm, iso_ver), (svc_epoch, val)).is_none());
     }
   }
 }
@@ -222,33 +250,6 @@ pub(super) fn downcast_cfg<C: Any + Send + Sync + 'static>(name: &str, cfg: AnyA
 }
 pub(super) fn declared_provisions(ctx: &Context, provide: &[String]) -> Vec<(String, RealmId)> {
   provide.iter().map(|n| (n.clone(), ctx.realm_id(n))).collect()
-}
-#[derive(Clone, Copy)]
-enum FastAdmHit {
-  Denied,
-  None(bool),
-  SelfFiber(bool),
-}
-impl FastAdmHit {
-  #[inline]
-  const fn encode_meta(self, len: u8, iso_ver: u64) -> u64 {
-    let (kind, opt): (u64, u64) = match self {
-      Self::Denied => (0, 0),
-      Self::None(o) => (1, o as u64),
-      Self::SelfFiber(o) => (2, o as u64),
-    };
-    iso_ver | ((len as u64) << 56) | (kind << 61) | (opt << 63)
-  }
-  #[inline]
-  const fn decode_meta(meta: u64) -> Self {
-    let kind = (meta >> 61) & 3;
-    let opt = (meta >> 63) != 0;
-    match kind {
-      1 => Self::None(opt),
-      2 => Self::SelfFiber(opt),
-      _ => Self::Denied,
-    }
-  }
 }
 
 const FAST_ADM_ISO_LIMIT: u64 = 1u64 << 56;
@@ -279,7 +280,7 @@ impl FastAdmSlot {
     }
   }
   #[inline]
-  fn try_get(&self, struct_ep: u64, svc_ep: u64, packed: (u8, [u64; 3]), realm: RealmId, iso_ver: u64) -> Option<FastAdmHit> {
+  fn try_get(&self, struct_ep: u64, svc_ep: u64, packed: (u8, [u64; 3]), realm: RealmId, iso_ver: u64) -> Option<AdmHit> {
     if iso_ver >= FAST_ADM_ISO_LIMIT {
       return None;
     }
@@ -287,6 +288,7 @@ impl FastAdmSlot {
     if s1 == 0 || (s1 & 1) != 0 {
       return None;
     }
+    let expected_key = iso_ver | ((packed.0 as u64) << 56);
     let se = self.struct_ep.load(Ordering::Relaxed);
     let ve = self.svc_ep.load(Ordering::Relaxed);
     let r = self.realm.load(Ordering::Relaxed);
@@ -294,18 +296,13 @@ impl FastAdmSlot {
     let w0 = self.w0.load(Ordering::Relaxed);
     let w1 = self.w1.load(Ordering::Relaxed);
     let w2 = self.w2.load(Ordering::Relaxed);
-    std::sync::atomic::fence(Ordering::Acquire);
-    if self.seq.load(Ordering::Relaxed) != s1 {
+    if se != struct_ep || ve != svc_ep || r != realm.raw() || (im & FAST_ADM_KEY_MASK) != expected_key || w0 != packed.1[0] || w1 != packed.1[1] || w2 != packed.1[2] {
       return None;
     }
-    let expected_key = iso_ver | ((packed.0 as u64) << 56);
-    if se == struct_ep && ve == svc_ep && r == realm.raw() && (im & FAST_ADM_KEY_MASK) == expected_key && w0 == packed.1[0] && w1 == packed.1[1] && w2 == packed.1[2] {
-      Some(FastAdmHit::decode_meta(im))
-    } else {
-      None
-    }
+    std::sync::atomic::fence(Ordering::Acquire);
+    (self.seq.load(Ordering::Relaxed) == s1).then(|| AdmHit::decode_meta(im))
   }
-  fn store(&self, struct_ep: u64, svc_ep: u64, packed: (u8, [u64; 3]), realm: RealmId, iso_ver: u64, hit: FastAdmHit) {
+  fn store(&self, struct_ep: u64, svc_ep: u64, packed: (u8, [u64; 3]), realm: RealmId, iso_ver: u64, hit: AdmHit) {
     if iso_ver >= FAST_ADM_ISO_LIMIT {
       return;
     }
@@ -326,19 +323,25 @@ impl FastAdmSlot {
 }
 
 pub(super) enum AdmResolution {
-  Denied,
-  None(bool),
-  SelfFiber(bool),
+  Hit(AdmHit),
   Ancestor(Fiber, bool),
 }
 impl AdmResolution {
   #[inline]
   pub(super) fn as_ref<'a>(&'a self, self_fiber: &'a Fiber) -> Option<(Option<&'a Fiber>, bool)> {
     match self {
-      Self::Denied => None,
-      Self::None(opt) => Some((None, *opt)),
-      Self::SelfFiber(opt) => Some((Some(self_fiber), *opt)),
+      Self::Hit(AdmHit::Denied) => None,
+      Self::Hit(AdmHit::None(opt)) => Some((None, *opt)),
+      Self::Hit(AdmHit::SelfFiber(opt)) => Some((Some(self_fiber), *opt)),
       Self::Ancestor(f, opt) => Some((Some(f), *opt)),
+    }
+  }
+  #[inline]
+  pub(super) fn tls_cache_meta(&self, fiber_id: u64, struct_ep: u64, svc_ep: u64) -> (u64, u64, u64, bool) {
+    match self {
+      Self::Hit(AdmHit::None(_)) => (fiber_id, struct_ep, svc_ep, false),
+      Self::Hit(AdmHit::SelfFiber(opt)) => (fiber_id, struct_ep, svc_ep, !*opt),
+      _ => (u64::MAX, 0, 0, false),
     }
   }
 }
@@ -346,58 +349,27 @@ impl AdmResolution {
 #[inline]
 pub(super) fn resolve_admission_hashed(ctx: &Context, name: &str, name_hash: u64, packed: Option<(u8, [u64; 3])>, realm: RealmId, iso_ver: u64) -> AdmResolution {
   if ctx.is_root() {
-    return AdmResolution::None(false);
+    return AdmResolution::Hit(AdmHit::None(false));
   }
   let fiber = ctx.fiber();
   let (struct_ep, svc_ep) = ctx.inner.root.adm_epoch_hashed(name_hash);
   if let Some(packed) = packed
     && let Some(hit) = fiber.inner.fast_adm.try_get(struct_ep, svc_ep, packed, realm, iso_ver)
   {
-    return match hit {
-      FastAdmHit::Denied => AdmResolution::Denied,
-      FastAdmHit::None(opt) => AdmResolution::None(opt),
-      FastAdmHit::SelfFiber(opt) => AdmResolution::SelfFiber(opt),
-    };
+    return AdmResolution::Hit(hit);
   }
   resolve_admission_slow(ctx, fiber, name, packed, realm, iso_ver, struct_ep, svc_ep)
 }
 #[cold]
 #[allow(clippy::too_many_arguments)]
 fn resolve_admission_slow(ctx: &Context, fiber: &Fiber, name: &str, packed: Option<(u8, [u64; 3])>, realm: RealmId, iso_ver: u64, struct_ep: u64, svc_ep: u64) -> AdmResolution {
-  let cached = {
-    let guard = fiber.inner.adm_cache.load();
-    guard.as_ref().and_then(|cache| cache.get(struct_ep, svc_ep, name, realm, iso_ver)).and_then(|val| match val {
-      None => Some(AdmResolution::Denied),
-      Some((AdmTarget::None, opt)) => Some(AdmResolution::None(*opt)),
-      Some((AdmTarget::SelfFiber, opt)) => Some(AdmResolution::SelfFiber(*opt)),
-      Some((AdmTarget::Ancestor(w), opt)) => w.upgrade().map(|inner| AdmResolution::Ancestor(Fiber { inner }, *opt)),
-    })
-  };
-  if let Some(hit) = cached {
-    if let Some(packed) = packed {
-      let fast_hit = match &hit {
-        AdmResolution::Denied => Some(FastAdmHit::Denied),
-        AdmResolution::None(opt) => Some(FastAdmHit::None(*opt)),
-        AdmResolution::SelfFiber(opt) => Some(FastAdmHit::SelfFiber(*opt)),
-        AdmResolution::Ancestor(_, _) => None,
-      };
-      if let Some(fast_hit) = fast_hit {
-        fiber.inner.fast_adm.store(struct_ep, svc_ep, packed, realm, iso_ver, fast_hit);
-      }
+  if let Some(hit) = fiber.inner.adm_cache.load().as_ref().and_then(|c| c.get(struct_ep, svc_ep, name, realm, iso_ver)).and_then(AdmCached::to_resolution) {
+    if let (Some(packed), AdmResolution::Hit(fast)) = (packed, &hit) {
+      fiber.inner.fast_adm.store(struct_ep, svc_ep, packed, realm, iso_ver, *fast);
     }
     return hit;
   }
-  match compute_and_cache_admission(ctx, fiber, name, packed, realm, iso_ver, struct_ep, svc_ep) {
-    None => AdmResolution::Denied,
-    Some((None, opt)) => AdmResolution::None(opt),
-    Some((Some(af), opt)) if af.id() == fiber.id() => AdmResolution::SelfFiber(opt),
-    Some((Some(af), opt)) => AdmResolution::Ancestor(af, opt),
-  }
-}
-#[cold]
-#[allow(clippy::too_many_arguments)]
-fn compute_and_cache_admission(ctx: &Context, fiber: &Fiber, name: &str, packed: Option<(u8, [u64; 3])>, realm: RealmId, iso_ver: u64, struct_ep: u64, svc_ep: u64) -> Option<(Option<Fiber>, bool)> {
-  let (prefix, mut cur, mut res) = (name.split_once('.').map(|(p, _)| p), Some(ctx), None);
+  let (prefix, mut cur, mut res) = (name.split_once('.').map(|(p, _)| p), Some(ctx), AdmResolution::Hit(AdmHit::Denied));
   while let Some(cur_ctx) = cur {
     if cur_ctx.realm_and_version(name).1 != iso_ver {
       break;
@@ -406,35 +378,25 @@ fn compute_and_cache_admission(ctx: &Context, fiber: &Fiber, name: &str, packed:
     let check_inject = !f.is_root() && f.inner.parent.as_ref().map_or(0, |p| p.realm_and_version(name).1) == iso_ver;
     let d = read(&f.inner.data);
     if d.provisions.contains(name, realm) {
-      res = Some((Some(f.clone()), false));
+      res = if f.id() == fiber.id() { AdmResolution::Hit(AdmHit::SelfFiber(false)) } else { AdmResolution::Ancestor(f.clone(), false) };
       break;
     }
     if check_inject && let Some(req) = d.inject.requirement(name).or_else(|| prefix.and_then(|p| d.inject.requirement(p))) {
-      res = Some((Some(f.clone()), !req));
+      res = if f.id() == fiber.id() { AdmResolution::Hit(AdmHit::SelfFiber(!req)) } else { AdmResolution::Ancestor(f.clone(), !req) };
       break;
     }
     drop(d);
     cur = (!f.is_root() && check_inject).then(|| f.inner.parent.as_ref()).flatten();
   }
-  let stored: AdmVal = res.as_ref().map(|(af, opt)| {
-    let target = match af {
-      None => AdmTarget::None,
-      Some(af) if af.id() == fiber.id() => AdmTarget::SelfFiber,
-      Some(af) => AdmTarget::Ancestor(Arc::downgrade(&af.inner)),
-    };
-    (target, *opt)
-  });
-  if let Some(packed) = packed {
-    let fast_hit = match &stored {
-      None => Some(FastAdmHit::Denied),
-      Some((AdmTarget::None, opt)) => Some(FastAdmHit::None(*opt)),
-      Some((AdmTarget::SelfFiber, opt)) => Some(FastAdmHit::SelfFiber(*opt)),
-      Some((AdmTarget::Ancestor(_), _)) => None,
-    };
-    if let Some(hit) = fast_hit {
-      fiber.inner.fast_adm.store(struct_ep, svc_ep, packed, realm, iso_ver, hit);
+  let stored = match &res {
+    AdmResolution::Hit(h) => {
+      if let Some(packed) = packed {
+        fiber.inner.fast_adm.store(struct_ep, svc_ep, packed, realm, iso_ver, *h);
+      }
+      AdmCached::Hit(*h)
     }
-  }
+    AdmResolution::Ancestor(af, opt) => AdmCached::Ancestor(Arc::downgrade(&af.inner), *opt),
+  };
   fiber.inner.adm_cache.rcu(|cur| {
     let mut next = match cur.as_deref() {
       Some(c) if c.struct_epoch == struct_ep && c.len() < ADM_CACHE_CAP => c.clone(),

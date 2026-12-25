@@ -791,3 +791,44 @@ async fn realm_slot_one_many_remove_transitions() -> Result<(), CoreError> {
   assert!(ctxs[2].get_named::<usize>(NAME).is_none());
   Ok(())
 }
+
+#[tokio::test]
+async fn service_has_check_gating_and_borrowed_set_named() -> Result<(), CoreError> {
+  struct GatedSvc {
+    allow: Arc<std::sync::atomic::AtomicBool>,
+    val: u32,
+  }
+  impl Service for GatedSvc {
+    const NAME: &'static str = "gated.check.svc";
+    const HAS_CHECK: bool = true;
+    type Metadata = ();
+    fn check(&self, _dependent_ctx: &Context) -> bool {
+      self.allow.load(Ordering::SeqCst)
+    }
+  }
+
+  let root = Context::new();
+  let allow = Arc::new(std::sync::atomic::AtomicBool::new(true));
+  let _d = root.provide(Arc::new(GatedSvc { allow: Arc::clone(&allow), val: 99 }))?;
+
+  // Warm TLS fast path while allowed.
+  assert_eq!(root.with_service::<GatedSvc, _>(|s| s.val)?, 99);
+  assert_eq!(root.service::<GatedSvc>()?.val, 99);
+
+  // Flip check to false: both borrowed and owned fast paths must reject with NotProvided.
+  allow.store(false, Ordering::SeqCst);
+  assert!(matches!(root.with_service::<GatedSvc, _>(|s| s.val), Err(CoreError::NotProvided(_))));
+  assert!(matches!(root.service::<GatedSvc>(), Err(CoreError::NotProvided(_))));
+
+  // Flip back to true: immediately visible again.
+  allow.store(true, Ordering::SeqCst);
+  assert_eq!(root.with_service::<GatedSvc, _>(|s| s.val)?, 99);
+
+  // set_named accepts borrowed &str directly.
+  let name: &str = "borrowed.set.named";
+  root.set_named(name, Arc::new(1u32))?;
+  assert_eq!(root.with_service_named::<u32, _>(name, |v| *v)?, 1);
+  root.set_named(name, Arc::new(2u32))?;
+  assert_eq!(root.with_service_named::<u32, _>(name, |v| *v)?, 2);
+  Ok(())
+}

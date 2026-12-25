@@ -4254,3 +4254,78 @@ async fn context_capturing_exact_and_wildcard_listeners_drop_immediately() {
   }
   assert_eq!(wild_ctx_drops.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn fast_async_and_fast_cascade_paths_handle_errors_disposal_and_double_next() {
+  let root = Context::new();
+  let seen = Arc::new(Mutex::new(Vec::<i32>::new()));
+
+  // FastSlice::One for emit_async
+  let s1 = Arc::clone(&seen);
+  let d1 = root
+    .on_async_default::<AsyncEv, _, _>(move |v| {
+      let s = Arc::clone(&s1);
+      async move {
+        s.lock().unwrap().push(*v);
+        Ok(())
+      }
+    })
+    .unwrap();
+  root.emit_async::<AsyncEv>(Arc::new(10)).await.unwrap();
+  assert_eq!(*seen.lock().unwrap(), vec![10]);
+
+  // FastSlice::Many for emit_async with error + panic isolation
+  let s2 = Arc::clone(&seen);
+  let d2 = root
+    .on_async_default::<AsyncEv, _, _>(move |v| {
+      let s = Arc::clone(&s2);
+      async move {
+        s.lock().unwrap().push(*v + 1);
+        Err(CoreError::custom("async-err"))
+      }
+    })
+    .unwrap();
+  let d3 = root
+    .on_async_default::<AsyncEv, _, _>(|_v| async move {
+      panic!("async-panic");
+    })
+    .unwrap();
+  let agg = root.emit_async::<AsyncEv>(Arc::new(20)).await.unwrap_err();
+  assert_eq!(agg.errors.len(), 2);
+  assert!(agg.errors[0].contains("async-err"));
+  assert!(agg.errors[1].contains("async-panic"));
+  assert_eq!(*seen.lock().unwrap(), vec![10, 20, 21]);
+  d1.dispose_sync().unwrap();
+  d2.dispose_sync().unwrap();
+  d3.dispose_sync().unwrap();
+
+  // FastCascade path + double next() detection + scope filtering
+  struct FastCascEv;
+  impl cordis_core::EventKey for FastCascEv {
+    const NAME: &'static str = "test/fast-cascade";
+    type Mode = cordis_core::AsyncCascadeMode;
+    type Payload = i32;
+    type Output = i32;
+  }
+  let child = root.with_child_scope();
+  let _c1 = root.on_cascade_async_default::<FastCascEv, _>(|v, next| Box::pin(async move { Ok(next().await? + *v) })).unwrap();
+  let _c_child = child.on_cascade_async_default::<FastCascEv, _>(|_, next| Box::pin(async move { Ok(next().await? * 10) })).unwrap();
+  // Root emit skips child-scoped layer
+  let res_root = root.cascade_async::<FastCascEv, _>(Arc::new(5), || Box::pin(std::future::ready(Ok(1)))).await.unwrap();
+  assert_eq!(res_root, 6);
+  // Child emit runs both layers: (1 * 10) + 5 = 15
+  let res_child = child.cascade_async::<FastCascEv, _>(Arc::new(5), || Box::pin(std::future::ready(Ok(1)))).await.unwrap();
+  assert_eq!(res_child, 15);
+
+  // Calling next() twice must return an error
+  let _c_dup = root
+    .on_cascade_async_default::<FastCascEv, _>(|_, next| {
+      Box::pin(async move {
+        let _ = next().await?;
+        next().await
+      })
+    })
+    .unwrap();
+  let err = root.cascade_async::<FastCascEv, _>(Arc::new(1), || Box::pin(std::future::ready(Ok(1)))).await.unwrap_err();
+  assert!(err.to_string().contains("called multiple times"));
+}
