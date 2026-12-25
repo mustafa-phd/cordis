@@ -1513,82 +1513,105 @@ mod runtime_tests {
   }
 
   #[tokio::test(start_paused = true)]
-  async fn oneshot_inflight_visibility_pause_rejection_and_exit_eviction() {
+  async fn oneshot_in_flight_visibility_completion_and_pause_rejection() {
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let baseline = metrics.num_alive_tasks();
+    let root = Context::new();
+    let timer = TimerService;
+
+    let child_ctx_slot = Arc::new(Mutex::new(None::<Context>));
+    let slot = Arc::clone(&child_ctx_slot);
+    let child = root
+      .inject(cordis_core::Inject::default(), move |ctx| {
+        *slot.lock().unwrap() = Some(ctx);
+        Ok(EffectOutput::None)
+      })
+      .unwrap();
+    child.await_active().await.unwrap();
+    let child_ctx = child_ctx_slot.lock().unwrap().clone().unwrap();
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (e_cl, r_cl) = (Arc::clone(&entered), Arc::clone(&release));
+    let handle = timer.after_in(&child_ctx, Duration::from_millis(20), async move {
+      e_cl.notify_one();
+      r_cl.notified().await;
+    });
+
+    tokio::time::advance(Duration::from_millis(20)).await;
+    entered.notified().await;
+
+    // While the async callback is running, the one-shot job must remain visible across all service APIs.
+    assert!(handle.is_active());
+    assert!(handle.is_running());
+    assert!(!handle.is_cancelled());
+    assert_eq!(timer.active_count(), 1);
+    assert!(timer.job(handle.id()).is_some_and(|h| h.id() == handle.id() && h.is_running()));
+    assert_eq!(timer.jobs().into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![handle.id()]);
+    assert_eq!(timer.jobs_in(&child_ctx).into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![handle.id()]);
+    assert!(timer.jobs_in(&root).is_empty());
+
+    // Pausing or re-triggering a running one-shot timer must be rejected.
+    assert!(!handle.pause(), "pause() must return false on a running one-shot timer");
+    assert!(!handle.is_paused());
+    assert!(!handle.trigger(), "trigger() must return false on a running one-shot timer");
+
+    // Normal completion evicts the job and wakes the idle driver to exit cleanly.
+    release.notify_one();
+    while handle.is_running() {
+      tokio::task::yield_now().await;
+    }
+
+    assert!(!handle.is_active());
+    assert!(!handle.is_running());
+    assert!(!handle.is_cancelled());
+    assert_eq!(handle.runs(), 1);
+    assert_eq!(timer.active_count(), 0);
+    assert!(timer.job(handle.id()).is_none());
+    assert!(timer.jobs().is_empty());
+    assert!(timer.jobs_in(&child_ctx).is_empty());
+    wait_for_alive_tasks(&metrics, baseline, "driver exit after oneshot normal completion").await;
+
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn oneshot_in_flight_panic_and_cancellation_evict_and_wake_driver() {
     let metrics = tokio::runtime::Handle::current().metrics();
     let baseline = metrics.num_alive_tasks();
     let root = Context::new();
     let timer = TimerService;
 
     let (err_tx, mut err_rx) = mpsc::unbounded_channel();
-    let _err_sub = root.events().on::<ErrorEvent, _>(
-      move |ev| {
-        let _ = err_tx.send(ev.error.to_string());
+    let _err_sub = root
+      .on_error(move |rep| {
+        let _ = err_tx.send(rep.error.to_string());
         Ok(())
-      },
-      cordis_core::EventOptions::default(),
-    );
+      })
+      .unwrap();
 
-    // 1. Normal completion: visible while in flight, pause() rejected, evicted on exit.
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let (e_cl, r_cl) = (Arc::clone(&entered), Arc::clone(&release));
-    let h_ok = timer.after_in(&root, Duration::from_millis(10), async move {
-      e_cl.notify_one();
-      r_cl.notified().await;
-    });
-
-    tokio::time::advance(Duration::from_millis(10)).await;
-    entered.notified().await;
-
-    assert!(h_ok.is_active());
-    assert!(h_ok.is_running());
-    assert!(!h_ok.is_cancelled());
-    assert_eq!(timer.active_count(), 1);
-    assert_eq!(timer.job(h_ok.id()).map(|j| j.id()), Some(h_ok.id()));
-    assert_eq!(timer.jobs().into_iter().map(|j| j.id()).collect::<Vec<_>>(), vec![h_ok.id()]);
-    assert_eq!(timer.jobs_in(&root).into_iter().map(|j| j.id()).collect::<Vec<_>>(), vec![h_ok.id()]);
-    assert!(!h_ok.pause(), "pause() must reject a running one-shot timer");
-    assert!(!h_ok.is_paused());
-
-    release.notify_one();
-    while h_ok.is_running() {
-      tokio::task::yield_now().await;
-    }
-
-    assert!(!h_ok.is_active());
-    assert!(!h_ok.is_running());
-    assert!(!h_ok.is_cancelled());
-    assert_eq!(timer.active_count(), 0);
-    assert!(timer.job(h_ok.id()).is_none());
-    assert!(timer.jobs().is_empty());
-    assert!(timer.jobs_in(&root).is_empty());
-    wait_for_alive_tasks(&metrics, baseline, "driver exit after normal oneshot completion").await;
-
-    // 2. Panic while in flight: visible until panic, pause() rejected, evicted on panic.
+    // 1. Panicking one-shot callback stays visible while in-flight, then evicts and wakes the driver on panic.
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let (e_cl, r_cl) = (Arc::clone(&entered), Arc::clone(&release));
     let h_panic = timer.after_in(&root, Duration::from_millis(10), async move {
       e_cl.notify_one();
       r_cl.notified().await;
-      panic!("inflight oneshot boom");
+      panic!("oneshot in-flight boom");
     });
 
     tokio::time::advance(Duration::from_millis(10)).await;
     entered.notified().await;
-
-    assert!(h_panic.is_active());
-    assert!(h_panic.is_running());
+    assert!(h_panic.is_active() && h_panic.is_running());
     assert_eq!(timer.active_count(), 1);
-    assert_eq!(timer.job(h_panic.id()).map(|j| j.id()), Some(h_panic.id()));
-    assert_eq!(timer.jobs().into_iter().map(|j| j.id()).collect::<Vec<_>>(), vec![h_panic.id()]);
-    assert_eq!(timer.jobs_in(&root).into_iter().map(|j| j.id()).collect::<Vec<_>>(), vec![h_panic.id()]);
-    assert!(!h_panic.pause(), "pause() must reject a running one-shot timer before panic");
-    assert!(!h_panic.is_paused());
+    assert!(timer.job(h_panic.id()).is_some());
+    assert_eq!(timer.jobs().into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![h_panic.id()]);
+    assert_eq!(timer.jobs_in(&root).into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![h_panic.id()]);
+    assert!(!h_panic.pause());
 
     release.notify_one();
-    let err_msg = recv_tick(&mut err_rx, "inflight oneshot panic report").await;
-    assert!(err_msg.contains("inflight oneshot boom"), "unexpected panic error: {err_msg}");
+    let msg = recv_tick(&mut err_rx, "oneshot panic error event").await;
+    assert!(msg.contains("oneshot in-flight boom"), "unexpected panic message: {msg}");
     while h_panic.is_running() {
       tokio::task::yield_now().await;
     }
@@ -1600,40 +1623,43 @@ mod runtime_tests {
     assert!(timer.job(h_panic.id()).is_none());
     assert!(timer.jobs().is_empty());
     assert!(timer.jobs_in(&root).is_empty());
-    wait_for_alive_tasks(&metrics, baseline, "driver exit after panicking oneshot").await;
+    wait_for_alive_tasks(&metrics, baseline, "driver exit after oneshot panic").await;
 
-    // 3. Cancellation while in flight: visible before cancel, evicted once and idempotently on guard drop.
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let (e_cl, r_cl) = (Arc::clone(&entered), Arc::clone(&release));
+    // 2. Cancelling an in-flight one-shot timer decrements active_count exactly once and preserves sibling jobs.
+    let sentinel = timer.after_in(&root, Duration::from_secs(3600), async {});
+    let entered_cancel = Arc::new(tokio::sync::Notify::new());
+    let ec = Arc::clone(&entered_cancel);
     let h_cancel = timer.after_in(&root, Duration::from_millis(10), async move {
-      e_cl.notify_one();
-      r_cl.notified().await;
+      ec.notify_one();
+      std::future::pending::<()>().await;
     });
 
     tokio::time::advance(Duration::from_millis(10)).await;
-    entered.notified().await;
-
-    assert!(h_cancel.is_active());
-    assert!(h_cancel.is_running());
-    assert_eq!(timer.active_count(), 1);
-    assert_eq!(timer.job(h_cancel.id()).map(|j| j.id()), Some(h_cancel.id()));
-    assert_eq!(timer.jobs().into_iter().map(|j| j.id()).collect::<Vec<_>>(), vec![h_cancel.id()]);
-    assert_eq!(timer.jobs_in(&root).into_iter().map(|j| j.id()).collect::<Vec<_>>(), vec![h_cancel.id()]);
+    entered_cancel.notified().await;
+    assert!(h_cancel.is_active() && h_cancel.is_running());
+    assert_eq!(timer.active_count(), 2);
+    assert!(timer.job(h_cancel.id()).is_some());
+    assert_eq!(timer.jobs_in(&root).into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![sentinel.id(), h_cancel.id()]);
+    assert!(!h_cancel.pause());
 
     h_cancel.cancel();
-    assert!(h_cancel.is_cancelled());
-    assert!(!h_cancel.is_active());
-    assert_eq!(timer.active_count(), 0);
+    assert!(h_cancel.is_cancelled() && !h_cancel.is_active());
+    assert_eq!(timer.active_count(), 1);
     assert!(timer.job(h_cancel.id()).is_none());
-    assert!(timer.jobs().is_empty());
-    assert!(timer.jobs_in(&root).is_empty());
 
     while h_cancel.is_running() {
       tokio::task::yield_now().await;
     }
-    assert_eq!(timer.active_count(), 0, "CallbackExitGuard::drop must not double-decrement active_count");
-    wait_for_alive_tasks(&metrics, baseline, "driver exit after cancelling inflight oneshot").await;
+
+    // CallbackExitGuard::drop after cancel must not double-decrement active_count.
+    assert_eq!(timer.active_count(), 1);
+    assert_eq!(timer.jobs().into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![sentinel.id()]);
+    assert!(timer.job(sentinel.id()).is_some());
+
+    sentinel.cancel();
+    assert_eq!(timer.active_count(), 0);
+    assert!(timer.jobs().is_empty());
+    wait_for_alive_tasks(&metrics, baseline, "driver exit after oneshot cancellation").await;
 
     root.fiber().dispose().await.unwrap();
   }

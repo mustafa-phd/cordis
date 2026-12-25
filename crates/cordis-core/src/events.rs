@@ -252,6 +252,7 @@ pub enum SkipReason {
   OutOfScope,
   PropagationStopped,
   AlreadyFiredOrDisposed,
+  PriorError,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -859,7 +860,7 @@ impl EventShard {
         cur_snap = built;
       }
       let existing = cur_snap.get(name)?;
-      if existing.wild_epoch == cur_epoch {
+      if existing.wild_epoch >= cur_epoch {
         return Some(Arc::clone(existing));
       }
       let merged = idx.as_ref().and_then(|i| match i.matching_entries(name) {
@@ -908,7 +909,7 @@ impl EventShard {
         cur_snap = built;
       }
       let existing = cur_snap.get(name)?;
-      if existing.sync_wild_epoch == cur_epoch {
+      if existing.sync_wild_epoch >= cur_epoch {
         return Some(Arc::clone(existing));
       }
       let merged_sync = idx.as_ref().and_then(|i| {
@@ -1736,6 +1737,10 @@ impl EventBus {
         if h.is_async_wildcard() {
           continue;
         }
+        if cur.is_none() {
+          skipped.push(h.to_skipped(h.check_eligible(scope).err().unwrap_or(SkipReason::PriorError)));
+          continue;
+        }
         if control.is_propagation_stopped() {
           skipped.push(h.to_skipped(h.stopped_skip_reason(scope)));
           continue;
@@ -1771,7 +1776,6 @@ impl EventBus {
             }
             Err(err) => {
               called.push(h.to_trace(t.elapsed(), false, Some(err.to_string())));
-              break;
             }
           }
         } else {
@@ -2069,14 +2073,26 @@ impl Context {
       let (disp_cb, matched_cb) = (Arc::clone(&disp_slot), Arc::clone(&matched));
       let d = self.on::<E, _>(
         move |p| {
-          if !matched_cb.load(Ordering::Acquire)
-            && predicate(p)
-            && let Some(sender) = lock(&tx).take()
-          {
-            matched_cb.store(true, Ordering::SeqCst);
-            let _ = sender.send(p.clone());
-            if let Some(e) = disp_cb.get().and_then(Weak::upgrade) {
-              let _ = e.dispose_sync_only();
+          if !matched_cb.load(Ordering::Acquire) {
+            match catch_sync(E::NAME, || Ok(predicate(p))) {
+              Ok(true) => {
+                if let Some(sender) = lock(&tx).take() {
+                  matched_cb.store(true, Ordering::SeqCst);
+                  let _ = sender.send(p.clone());
+                  if let Some(e) = disp_cb.get().and_then(Weak::upgrade) {
+                    let _ = e.dispose_sync_only();
+                  }
+                }
+              }
+              Ok(false) => {}
+              Err(err) => {
+                matched_cb.store(true, Ordering::SeqCst);
+                drop(lock(&tx).take());
+                if let Some(e) = disp_cb.get().and_then(Weak::upgrade) {
+                  let _ = e.dispose_sync_only();
+                }
+                return Err(err);
+              }
             }
           }
           Ok(E::Output::default())
@@ -2103,14 +2119,26 @@ impl Context {
       let (disp_cb, matched_cb) = (Arc::clone(&disp_slot), Arc::clone(&matched));
       let d = self.on_async::<E, _, _>(
         move |p| {
-          if !matched_cb.load(Ordering::Acquire)
-            && predicate(&p)
-            && let Some(sender) = lock(&tx).take()
-          {
-            matched_cb.store(true, Ordering::SeqCst);
-            let _ = sender.send(p);
-            if let Some(e) = disp_cb.get().and_then(Weak::upgrade) {
-              let _ = e.dispose_sync_only();
+          if !matched_cb.load(Ordering::Acquire) {
+            match catch_sync(E::NAME, || Ok(predicate(&p))) {
+              Ok(true) => {
+                if let Some(sender) = lock(&tx).take() {
+                  matched_cb.store(true, Ordering::SeqCst);
+                  let _ = sender.send(p);
+                  if let Some(e) = disp_cb.get().and_then(Weak::upgrade) {
+                    let _ = e.dispose_sync_only();
+                  }
+                }
+              }
+              Ok(false) => {}
+              Err(err) => {
+                matched_cb.store(true, Ordering::SeqCst);
+                drop(lock(&tx).take());
+                if let Some(e) = disp_cb.get().and_then(Weak::upgrade) {
+                  let _ = e.dispose_sync_only();
+                }
+                return ready(Err(err));
+              }
             }
           }
           ready(Ok(E::Output::default()))

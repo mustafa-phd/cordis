@@ -538,7 +538,7 @@ impl Scheduler {
     let now = Instant::now();
     {
       let mut inner = lock(&self.inner);
-      let Some(job) = inner.jobs.get_mut(&job_id).filter(|j| j.state.is_active() && !j.state.is_paused() && !(j.state.is_running() && matches!(j.state.meta, TimerMeta::After))) else {
+      let Some(job) = inner.jobs.get_mut(&job_id).filter(|j| j.state.is_active() && !j.state.is_paused() && !(matches!(j.state.meta, TimerMeta::After) && j.state.is_running())) else {
         return false;
       };
       job.state.flags.fetch_or(FLAG_PAUSED, Ordering::AcqRel);
