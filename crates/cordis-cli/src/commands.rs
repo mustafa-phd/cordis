@@ -403,7 +403,8 @@ fn execute_doctor_fix(fix: PlannedDoctorFix, base: &Path, penv: &BTreeMap<String
       Err(message) => DoctorFixAction { check, status: DoctorFixStatus::Failed, command, message },
     },
     PlannedDoctorFix::SignPlugin { check, wasm_path, sign_key_path, plugin_name, command } => {
-      let opts = SignWasmOptions { wasm_path: wasm_path.to_string_lossy().into_owned(), secret_key_path: sign_key_path.to_string_lossy().into_owned(), out_path: None, plugin_name };
+      let opts =
+        SignWasmOptions { wasm_path: wasm_path.to_string_lossy().into_owned(), secret_key_path: sign_key_path.to_string_lossy().into_owned(), out_path: None, plugin_name, manifest_path: None };
       match run_sign_wasm(&opts) {
         Ok(out) => DoctorFixAction { check, status: DoctorFixStatus::Applied, command, message: format!("signed {} -> {}", out.wasm_path.display(), out.signature_path.display()) },
         Err(message) => DoctorFixAction { check, status: DoctorFixStatus::Failed, command, message },
@@ -434,13 +435,13 @@ fn run_doctor_pass(o: &DoctorOptions, penv: &BTreeMap<String, String>, base: &Pa
   };
   let mut checks = vec![build_env_doctor_check(env_res.as_ref()), features_check];
   let mut planned = Vec::new();
-  let mut wasm_paths = extra.to_vec();
+  let mut wasm_paths: Vec<(Option<String>, String)> = extra.iter().cloned().map(|p| (None, p)).collect();
   let mut resolved_value: Option<ConfigValue> = None;
   match run_check_or_doctor_load(cfg_path, &cs, env_res.as_ref(), env_opts.env_prefix.as_deref(), cli_overrides) {
     Ok((_, None, errs)) if !errs.is_empty() => checks.push(dcheck("config", Fail, crate::yaml::format_yaml_errors(&cs, &errs))),
     Ok((val, mode_opt, _)) => {
       checks.push(dcheck("config", Pass, mode_opt.map_or_else(|| format!("parsed {cs}"), |m| format!("resolved {cs} (mode={m})"))));
-      wasm_paths.extend(config_wasm_paths_from_value(&val));
+      wasm_paths.extend(config_wasm_entries_from_value(&val));
       resolved_value = Some(val);
     }
     Err((missing_file, e)) => {
@@ -474,7 +475,7 @@ fn run_doctor_pass(o: &DoctorOptions, penv: &BTreeMap<String, String>, base: &Pa
   let store = (!keys.is_empty())
     .then(|| load_trust_store_from_paths_with_fallback(keys, primary_trust_base, Some(base_dir(cfg_path))))
     .and_then(|r| r.map_err(|e| checks.push(dcheck("trust-store", Fail, e))).ok());
-  for raw in wasm_paths {
+  for (decl_id, raw) in wasm_paths {
     let lbl = format!("plugin:{raw}");
     if let Err(e) = validate_wasm_plugin_path(&raw) {
       checks.push(dcheck(&lbl, Fail, e.to_string()));
@@ -562,7 +563,9 @@ fn run_doctor_pass(o: &DoctorOptions, penv: &BTreeMap<String, String>, base: &Pa
           continue;
         }
       };
-      match verify_wasm_envelope(st, &bytes, &env, None, sidecar.as_ref().map(|(_, m)| m)) {
+      let explicit_id = decl_id.as_deref().or_else(|| matched_build.and_then(|b| b.id.as_deref()));
+      let expected_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&p, None, sidecar.as_ref().map(|(_, m)| m), explicit_id);
+      match verify_wasm_envelope(st, &bytes, &env, expected_name.as_deref(), sidecar.as_ref().map(|(_, m)| m)) {
         Ok(_) => checks.push(dcheck(&lbl, Pass, "valid WASM component and signature")),
         Err(e) => checks.push(dcheck_with_fix(
           &lbl,
@@ -764,9 +767,13 @@ fn build_env_doctor_check(result: Result<&CliEnvResult, &EnvError>) -> DoctorChe
 }
 
 fn config_wasm_paths_from_value(v: &ConfigValue) -> Vec<String> {
+  config_wasm_entries_from_value(v).into_iter().map(|(_, n)| n).collect()
+}
+
+fn config_wasm_entries_from_value(v: &ConfigValue) -> Vec<(Option<String>, String)> {
   let mut es = Vec::new();
   collect_plugins(v, &mut es);
-  es.into_iter().filter(|(_, _, _, disabled)| !disabled).map(|(_, n, _, _)| n).filter(|n| is_wasm_path(n)).map(String::from).collect()
+  es.into_iter().filter(|(_, _, _, disabled)| !disabled).filter(|(_, n, _, _)| is_wasm_path(n)).map(|(id, n, _, _)| (id.map(String::from), String::from(n))).collect()
 }
 
 fn collect_leaves_for_key<'a>(v: &'a ConfigValue, key: Option<&str>) -> Option<Vec<DiffLeafRef<'a>>> {

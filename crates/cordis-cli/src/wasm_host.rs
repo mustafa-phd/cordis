@@ -1057,7 +1057,8 @@ fn load_verified_sidecar(
   }
   let anchor = cordis_fs::open_dir_nofollow(canon_dir).ok()?;
   let wasm_bytes = cordis_package_wasm::read_regular_file_relative_bounded_io(&anchor, &rel_wasm, &wp, max_wasm_bytes).ok()?;
-  cordis_package_wasm::verify_wasm_envelope(store, &wasm_bytes, sig, None, Some(&sidecar)).ok()?;
+  let expected_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&wp, None, Some(&sidecar), None);
+  cordis_package_wasm::verify_wasm_envelope(store, &wasm_bytes, sig, expected_name.as_deref(), Some(&sidecar)).ok()?;
   let canon_wasm = std::fs::canonicalize(canon_dir.join(&rel_wasm)).unwrap_or_else(|_| canon_dir.join(&rel_wasm));
   Some((canon_wasm, sidecar, Arc::new(wasm_bytes)))
 }

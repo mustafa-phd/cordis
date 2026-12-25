@@ -144,7 +144,11 @@ fn doctor_graph_verify_toolchain_cli_banners_and_security_boundaries() {
   let broken = dir.path().join("broken_graph.yml");
   std::fs::write(&broken, "plugins: [broken\n").unwrap();
   assert!(build_dependency_graph(&broken, &cordis_cli::EnvLoadOptions::default(), None, &[]).is_err());
-  assert!(run_verify_wasm(&VerifyWasmOptions { wasm_path: wasm_path.to_string_lossy().into(), sig_path: None, trust_keys: vec![], plugin_name: None }).unwrap_err().contains("--trust-key <path>"));
+  assert!(
+    run_verify_wasm(&VerifyWasmOptions { wasm_path: wasm_path.to_string_lossy().into(), sig_path: None, trust_keys: vec![], plugin_name: None, manifest_path: None })
+      .unwrap_err()
+      .contains("--trust-key <path>")
+  );
 
   // 2. Unknown toolchain fails without custom build and succeeds with custom build
   let tdir = TestProject::new("toolchain-presets");
@@ -201,7 +205,7 @@ fn doctor_graph_verify_toolchain_cli_banners_and_security_boundaries() {
     use std::os::unix::fs::PermissionsExt;
     let sdir = TestProject::new("sign-hardening");
     let (sk, pk, wp, lp) = (sdir.path().join("dev.sk"), sdir.path().join("dev.pk"), sdir.path().join("plug.wasm"), sdir.path().join("ledger.bin"));
-    run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), force: true }).unwrap();
+    run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), role: Default::default(), out_trust_store: None, force: true }).unwrap();
     std::fs::write(&wp, VALID_COMPONENT_WASM).unwrap();
     let mut ledger = IntegrityLedger::new();
     ledger.append("plugin:init", blake3_hash(b"hello")).unwrap();
@@ -209,7 +213,7 @@ fn doctor_graph_verify_toolchain_cli_banners_and_security_boundaries() {
 
     std::fs::set_permissions(&sk, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(
-      run_sign_wasm(&SignWasmOptions { wasm_path: wp.to_string_lossy().into(), secret_key_path: sk.to_string_lossy().into(), out_path: None, plugin_name: Some("plug".into()) })
+      run_sign_wasm(&SignWasmOptions { wasm_path: wp.to_string_lossy().into(), secret_key_path: sk.to_string_lossy().into(), out_path: None, plugin_name: Some("plug".into()), manifest_path: None })
         .unwrap_err()
         .contains("0644")
     );
@@ -225,7 +229,8 @@ fn doctor_graph_verify_toolchain_cli_banners_and_security_boundaries() {
         wasm_path: wp.to_string_lossy().into(),
         secret_key_path: sk.to_string_lossy().into(),
         out_path: Some(wl.to_string_lossy().into()),
-        plugin_name: Some("plug".into())
+        plugin_name: Some("plug".into()),
+        manifest_path: None,
       })
       .unwrap_err()
       .contains("symlink")
@@ -237,7 +242,7 @@ fn doctor_graph_verify_toolchain_cli_banners_and_security_boundaries() {
     );
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
     assert!(
-      run_sign_wasm(&SignWasmOptions { wasm_path: wp.to_string_lossy().into(), secret_key_path: sk.to_string_lossy().into(), out_path: None, plugin_name: Some("plug".into()) })
+      run_sign_wasm(&SignWasmOptions { wasm_path: wp.to_string_lossy().into(), secret_key_path: sk.to_string_lossy().into(), out_path: None, plugin_name: Some("plug".into()), manifest_path: None })
         .unwrap()
         .signature_path
         .is_file()
@@ -2204,7 +2209,7 @@ async fn hardening_target_validation_key_loader_env_scrubbing_and_build_trust_fl
   {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let (sk, pk) = (dir.path().join("k.sk"), dir.path().join("k.pk"));
-    run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), force: true }).unwrap();
+    run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), role: Default::default(), out_trust_store: None, force: true }).unwrap();
     let link = dir.path().join("k-link.sk");
     symlink(&sk, &link).unwrap();
     assert!(validate_secret_key_permissions(&link).is_err(), "symlink secret key must be rejected");
@@ -2314,7 +2319,7 @@ async fn hardening_target_validation_key_loader_env_scrubbing_and_build_trust_fl
 async fn dev_auto_trusts_explicit_sign_key_under_strict_policy() {
   let dir = TestProject::new("dev-sign-key-autotrust");
   let (sk, pk) = (dir.path().join("dev.sk"), dir.path().join("dev.pk"));
-  run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), force: true }).unwrap();
+  run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), role: Default::default(), out_trust_store: None, force: true }).unwrap();
   let src_dir = dir.path().join("plug-src");
   std::fs::create_dir_all(&src_dir).unwrap();
   let stub = dir.path().join("stub.wasm");

@@ -175,13 +175,20 @@ pub const CMD_SPECS: &[CmdSpec] = cmd_table! {
     TG, WS, TK, TS, UW, MD, EF, NE, EP, NEP, CF, JS, H
   ];
   "keygen" [] "cordis keygen [options]" => "Generate ML-DSA-65 signing keypair" : &[
-    opt!(v "out-secret", Some('s'), "path", "Secret key output"), opt!(v "out-public", Some('p'), "path", "Public key output"), opt!(b "force", Some('f'), "Overwrite existing keys"), H
+    opt!(v "out-secret", Some('s'), "path", "Secret key output"),
+    opt!(v "out-public", Some('p'), "path", "Public key output"),
+    opt!(v "role", None, "role", "Authorized key role", ["wasm-plugin", "checkpoint", "root", "operational"]),
+    opt!(v "out-trust-store", None, "path", "Role-scoped postcard trust store output"),
+    opt!(b "force", Some('f'), "Overwrite existing keys"),
+    H
   ];
-  "sign-wasm" [] "cordis sign-wasm <wasm> --key <sk>" => "Sign a WASM component" : &[KEY, OUT, opt!(v "plugin-name", None, "name", "Plugin name override"), H];
+  "sign-wasm" [] "cordis sign-wasm <wasm> --key <sk>" => "Sign a WASM component" : &[
+    KEY, OUT, opt!(v "plugin-name", None, "name", "Plugin name override"), opt!(v "manifest", None, "path", "Explicit manifest path"), H
+  ];
   "sign-ledger" [] "cordis sign-ledger <ledger> --key <sk>" => "Sign an integrity ledger" : &[KEY, OUT, H];
   "verify-ledger" [] "cordis verify-ledger <ledger> [options]" => "Verify integrity ledger & checkpoint" : &[opt!(v "sig", None, "path", "Detached checkpoint signature path"), TK, TS, H];
   "verify-wasm" [] "cordis verify-wasm <wasm> [options]" => "Verify WASM signature" : &[
-    opt!(v "sig", None, "path", "Detached signature path"), TK, TS, opt!(v "plugin-name", None, "name", "Expected plugin name"), H
+    opt!(v "sig", None, "path", "Detached signature path"), TK, TS, opt!(v "plugin-name", None, "name", "Expected plugin name"), opt!(v "manifest", None, "path", "Explicit manifest path"), H
   ];
   "wit" [] ("export") "cordis wit [export] [options]" => "Export plugin WIT contract" : &[opt!(v "version", Some('v'), "ver", "WIT contract version"), WD, OUT, H];
   "schema" [] "cordis schema [options]" => "Export config JSON Schema" : &[
@@ -545,6 +552,19 @@ str_enum! { #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum GraphFormat { 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 str_enum! { #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)] pub enum ConfigFormat { #[default] Yaml => "yaml" | "yml", Json => "json", Postcard => "postcard" } err: "unsupported config format" }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+str_enum! {
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+  #[serde(rename_all = "kebab-case")]
+  pub enum KeygenRole {
+    #[default]
+    Operational => "operational",
+    WasmPlugin => "wasm-plugin",
+    Checkpoint => "checkpoint",
+    Root => "root",
+  }
+  err: "unsupported key role"
+}
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 macro_rules! define_opts {
   ($($(#[$meta:meta])* pub struct $name:ident { $($f:ident : $t:ty),* $(,)? })*) => {
     $($(#[$meta])* #[derive(Debug, Clone, PartialEq)] pub struct $name { $(pub $f: $t),* })*
@@ -559,11 +579,11 @@ define_opts! {
   #[derive(Eq)] pub struct CheckOptions { path: String, extra_plugins: Vec<String>, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool, graph: Option<GraphFormat> }
   #[derive(Eq)] pub struct ConfigOptions { path: String, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, format: ConfigFormat, key: Option<String>, origins: bool, diff: Option<String>, reveal: bool }
   #[derive(Eq)] pub struct DoctorOptions { path: String, target: Option<String>, extra_plugins: Vec<String>, trust_keys: Vec<String>, allow_unsigned_wasm: bool, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool, fix: bool, dry_run: bool }
-  #[derive(Eq)] pub struct KeygenOptions { out_secret: String, out_public: String, force: bool }
-  #[derive(Eq)] pub struct SignWasmOptions { wasm_path: String, secret_key_path: String, out_path: Option<String>, plugin_name: Option<String> }
+  #[derive(Eq)] pub struct KeygenOptions { out_secret: String, out_public: String, role: KeygenRole, out_trust_store: Option<String>, force: bool }
+  #[derive(Eq)] pub struct SignWasmOptions { wasm_path: String, secret_key_path: String, out_path: Option<String>, plugin_name: Option<String>, manifest_path: Option<String> }
   #[derive(Eq)] pub struct SignLedgerOptions { ledger_path: String, secret_key_path: String, out_path: Option<String> }
   #[derive(Eq)] pub struct VerifyLedgerOptions { ledger_path: String, sig_path: Option<String>, trust_keys: Vec<String> }
-  #[derive(Eq)] pub struct VerifyWasmOptions { wasm_path: String, sig_path: Option<String>, trust_keys: Vec<String>, plugin_name: Option<String> }
+  #[derive(Eq)] pub struct VerifyWasmOptions { wasm_path: String, sig_path: Option<String>, trust_keys: Vec<String>, plugin_name: Option<String>, manifest_path: Option<String> }
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -752,14 +772,23 @@ pub fn parse_args(args: &[String], base: WorkerConfig) -> Result<CliAction, CliE
         dry_run,
       }))
     }
-    "keygen" => Ok(CliAction::Keygen(KeygenOptions {
-      out_secret: p.opt("out-secret").unwrap_or(DEFAULT_SECRET_KEY_PATH).into(),
-      out_public: p.opt("out-public").unwrap_or(DEFAULT_PUBLIC_KEY_PATH).into(),
-      force: p.fl("force"),
-    })),
-    "sign-wasm" => {
-      Ok(CliAction::SignWasm(SignWasmOptions { wasm_path: p.req(c, 0, "missing required <wasm> path")?, secret_key_path: req_key()?, out_path: p.sopt("out"), plugin_name: p.sopt("plugin-name") }))
+    "keygen" => {
+      let role = p.opt("role").map(|r| KeygenRole::parse(r).map_err(|e| syn(c, e))).transpose()?.unwrap_or_default();
+      Ok(CliAction::Keygen(KeygenOptions {
+        out_secret: p.opt("out-secret").unwrap_or(DEFAULT_SECRET_KEY_PATH).into(),
+        out_public: p.opt("out-public").unwrap_or(DEFAULT_PUBLIC_KEY_PATH).into(),
+        role,
+        out_trust_store: p.sopt("out-trust-store"),
+        force: p.fl("force"),
+      }))
     }
+    "sign-wasm" => Ok(CliAction::SignWasm(SignWasmOptions {
+      wasm_path: p.req(c, 0, "missing required <wasm> path")?,
+      secret_key_path: req_key()?,
+      out_path: p.sopt("out"),
+      plugin_name: p.sopt("plugin-name"),
+      manifest_path: p.sopt("manifest"),
+    })),
     "sign-ledger" => Ok(CliAction::SignLedger(SignLedgerOptions { ledger_path: p.req(c, 0, "missing required <ledger> path")?, secret_key_path: req_key()?, out_path: p.sopt("out") })),
     "verify-ledger" => {
       let mut trust_keys = p.list("trust-key");
@@ -769,7 +798,13 @@ pub fn parse_args(args: &[String], base: WorkerConfig) -> Result<CliAction, CliE
     "verify-wasm" => {
       let mut trust_keys = p.list("trust-key");
       trust_keys.extend(p.list("trust-store"));
-      Ok(CliAction::VerifyWasm(VerifyWasmOptions { wasm_path: p.req(c, 0, "missing required <wasm> path")?, sig_path: p.sopt("sig"), trust_keys, plugin_name: p.sopt("plugin-name") }))
+      Ok(CliAction::VerifyWasm(VerifyWasmOptions {
+        wasm_path: p.req(c, 0, "missing required <wasm> path")?,
+        sig_path: p.sopt("sig"),
+        trust_keys,
+        plugin_name: p.sopt("plugin-name"),
+        manifest_path: p.sopt("manifest"),
+      }))
     }
     "wit" => {
       if let Some(sub) = p.pos.first()
