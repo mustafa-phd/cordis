@@ -142,6 +142,50 @@ pub enum IrOp {
   ComponentCall { name: String, props: Vec<(String, PropArg)>, slots: BTreeMap<String, Vec<IrOp>> },
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct InlineSummary {
+  pub(crate) has_host_call: bool,
+  pub(crate) has_loop: bool,
+  pub(crate) op_count: usize,
+  pub(crate) component_calls: Vec<String>,
+}
+
+pub(crate) fn compute_inline_summary(exprs: &[ExprNode], ops: &[IrOp]) -> InlineSummary {
+  let has_host_call = exprs.iter().any(|n| matches!(n, ExprNode::Call { .. }));
+  let mut has_loop = false;
+  let mut op_count = 0usize;
+  let mut component_calls = Vec::new();
+  let mut stack: Vec<&[IrOp]> = vec![ops];
+  while let Some(slice) = stack.pop() {
+    for op in slice {
+      op_count = op_count.saturating_add(1);
+      match op {
+        IrOp::StaticHtml(_) | IrOp::TextExpr { .. } | IrOp::RawExpr { .. } => {}
+        IrOp::SanitizedAttr { parts, .. } | IrOp::GuardedAttr { parts, .. } => stack.push(parts),
+        IrOp::Conditional { branches, else_ops } => {
+          for (_, _, bops) in branches {
+            stack.push(bops);
+          }
+          stack.push(else_ops);
+        }
+        IrOp::Loop { body, else_ops, .. } => {
+          has_loop = true;
+          stack.push(body);
+          stack.push(else_ops);
+        }
+        IrOp::SlotOutlet { fallback, .. } => stack.push(fallback),
+        IrOp::ComponentCall { name, slots, .. } => {
+          component_calls.push(name.clone());
+          for sops in slots.values() {
+            stack.push(sops);
+          }
+        }
+      }
+    }
+  }
+  InlineSummary { has_host_call, has_loop, op_count, component_calls }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompiledTemplate {
   pub hash: Blake3Hash,
@@ -152,6 +196,8 @@ pub struct CompiledTemplate {
   pub fm_slots: u32,
   pub ops: Vec<IrOp>,
   pub estimated_size: usize,
+  #[serde(skip)]
+  pub(crate) inline_summary: InlineSummary,
 }
 impl CompiledTemplate {
   pub fn to_postcard(&self) -> Result<Vec<u8>, TemplateError> {
@@ -170,7 +216,7 @@ impl CompiledTemplate {
     tpl.estimated_size = tpl.estimated_size.min(limits.max_allocations);
     Ok(tpl)
   }
-  fn validate_decoded(&self, max_depth: usize) -> Result<(), TemplateError> {
+  fn validate_decoded(&mut self, max_depth: usize) -> Result<(), TemplateError> {
     let len = self.exprs.len();
     let check_id = |id: ExprId| -> Result<usize, TemplateError> {
       let idx = id.0 as usize;
@@ -189,10 +235,12 @@ impl CompiledTemplate {
       }
     }
     // Validate expr arena DAG acyclicity, child bounds, and max_depth via iterative 3-color DFS
+    let mut has_host_call = false;
     let mut state = vec![0u8; len];
     let mut depths = vec![0usize; len];
     let mut stack: Vec<(usize, bool)> = Vec::new();
     for root in 0..len {
+      has_host_call |= matches!(self.exprs[root], ExprNode::Call { .. });
       if state[root] != 0 {
         continue;
       }
@@ -236,13 +284,17 @@ impl CompiledTemplate {
         }
       }
     }
-    // Validate all ExprIds referenced in ops and op nesting depth
+    // Validate all ExprIds referenced in ops, op nesting depth, and compute inline summary
+    let mut has_loop = false;
+    let mut op_count = 0usize;
+    let mut component_calls = Vec::new();
     let mut op_stack: Vec<(&[IrOp], usize)> = vec![(&self.ops, 0)];
     while let Some((ops, depth)) = op_stack.pop() {
       if depth > max_depth {
         return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: max_depth }, SourceSpan::default()));
       }
       for op in ops {
+        op_count = op_count.saturating_add(1);
         match op {
           IrOp::StaticHtml(_) => {}
           IrOp::TextExpr { expr, .. } | IrOp::RawExpr { expr, .. } => {
@@ -257,12 +309,14 @@ impl CompiledTemplate {
             op_stack.push((else_ops, depth + 1));
           }
           IrOp::Loop { iterable, body, else_ops, .. } => {
+            has_loop = true;
             check_id(*iterable)?;
             op_stack.push((body, depth + 1));
             op_stack.push((else_ops, depth + 1));
           }
           IrOp::SlotOutlet { fallback, .. } => op_stack.push((fallback, depth + 1)),
-          IrOp::ComponentCall { props, slots, .. } => {
+          IrOp::ComponentCall { name, props, slots } => {
+            component_calls.push(name.clone());
             for (_, arg) in props {
               if let PropArg::Expr { expr, .. } = arg {
                 check_id(*expr)?;
@@ -275,6 +329,7 @@ impl CompiledTemplate {
         }
       }
     }
+    self.inline_summary = InlineSummary { has_host_call, has_loop, op_count, component_calls };
     Ok(())
   }
 }

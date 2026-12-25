@@ -198,19 +198,39 @@ async fn template_service_nested_components_scoping_monotonic_intercepts_and_cac
   // Scoped namespace confinement, cross-namespace traversal, transitive import blocking, & nested monotonic intercepts
   let (child_a, scoped_a) = scoped_service(&app, "tenant_a");
   assert_eq!(call_path(&scoped_a, "card.cordis").unwrap().html, "<article><em>ok</em></article>");
-  for bad in ["../tenant_b/secret.cordis", "/tenant_b/secret.cordis", "a\\b.cordis", "a\0b.cordis", ".", ""] {
-    assert!(call_path(&scoped_a, bad).is_err(), "expected confinement error for `{bad}`");
+  for (bad, expected_reason) in [
+    ("../tenant_b/secret.cordis", "escapes namespace `tenant_a`"),
+    ("/tenant_b/secret.cordis", "is not allowed within namespace `tenant_a`"),
+    ("a\\b.cordis", "is not allowed within namespace `tenant_a`"),
+    ("a\0b.cordis", "is not allowed within namespace `tenant_a`"),
+    (".", "is empty within namespace `tenant_a`"),
+    ("", "is empty within namespace `tenant_a`"),
+  ] {
+    let err = call_path(&scoped_a, bad);
+    assert!(matches!(&err, Err(TemplateError::Cache(msg)) if msg.contains(expected_reason)), "expected TemplateError::Cache containing `{expected_reason}` for `{bad}`, got {err:?}");
   }
-  assert!(call_path(&scoped_a, "escape.cordis").is_err(), "transitive cross-namespace import must fail");
+  let escape_err = call_path(&scoped_a, "escape.cordis");
+  assert!(
+    matches!(&escape_err, Err(TemplateError::Cache(msg)) if msg.contains("escapes namespace `tenant_a`")),
+    "transitive cross-namespace import must fail with namespace escape error, got {escape_err:?}"
+  );
 
   // Nested monotonic fail-closed confinement
   let (sub_shared, scoped_shared) = scoped_service(&child_a, "tenant_a/shared");
   assert_eq!(call_path(&scoped_shared, "badge.cordis").unwrap().html, "<em></em>");
   let (_widened, scoped_widened) = scoped_service(&sub_shared, "tenant_a");
   assert_eq!(call_path(&scoped_widened, "badge.cordis").unwrap().html, "<em></em>");
-  assert!(call_path(&scoped_widened, "card.cordis").is_err(), "nested intercept must not widen namespace");
+  let widened_err = call_path(&scoped_widened, "card.cordis");
+  assert!(
+    matches!(&widened_err, Err(TemplateError::Cache(msg)) if msg.contains("tenant_a/shared/card.cordis") && msg.contains("not found in cache")),
+    "nested intercept must remain confined to `tenant_a/shared`, got {widened_err:?}"
+  );
   let (_disjoint, scoped_disjoint) = scoped_service(&child_a, "tenant_b");
-  assert!(call_path(&scoped_disjoint, "secret.cordis").is_err(), "disjoint nested intercept must fail closed");
+  let disjoint_err = call_path(&scoped_disjoint, "secret.cordis");
+  assert!(
+    matches!(&disjoint_err, Err(TemplateError::Cache(msg)) if msg.contains("invalid template namespace")),
+    "disjoint nested intercept must fail closed with invalid namespace error, got {disjoint_err:?}"
+  );
 
   // Bounded per-shard scoped resolved cache under high namespace cardinality
   let (app2, svc2) = start_template_service_with_config(TemplateConfig { max_scoped_per_shard: 4, ..Default::default() }).await;
@@ -1436,4 +1456,132 @@ async fn call_with_permit_and_cancel_enforces_single_permit_and_cancellation() {
   assert!(svc.try_acquire_render_permit().is_ok(), "permit must be released after mid-render cancellation");
 
   app.fiber().dispose().await.unwrap();
+}
+
+#[test]
+fn resolved_cache_per_shard_isolation_and_delta_all_patching() {
+  let svc = TemplateService::new();
+  register_templates(
+    &svc,
+    &[
+      ("graph_a/leaf.cordis", "<em>A</em>"),
+      ("graph_a/page.cordis", "---\nimport LeafA from './leaf.cordis';\n---\n<main><LeafA /></main>"),
+      ("graph_b/leaf.cordis", "<span>B0</span>"),
+      ("graph_b/page.cordis", "---\nimport LeafB from './leaf.cordis';\n---\n<section><LeafB /></section>"),
+      ("graph_b/solo.cordis", "<p>solo0</p>"),
+    ],
+  );
+
+  // Warm Graph A and `all` caches
+  let a_before = svc.render_context_for("graph_a/page.cordis").unwrap();
+  let all_before = svc.render_context().unwrap();
+
+  // Churning an import-free template on Graph B keeps Graph A's entry AND reuses `all.components` Arc
+  for i in 1..=8 {
+    svc.register_template("graph_b/solo.cordis", &format!("<p>solo{i}</p>")).unwrap();
+  }
+  let a_after_solo = svc.render_context_for("graph_a/page.cordis").unwrap();
+  let all_after_solo = svc.render_context().unwrap();
+  assert!(Arc::ptr_eq(&a_before.components, &a_after_solo.components), "unrelated Graph B churn must not evict Graph A resolved entry");
+  assert!(Arc::ptr_eq(&all_before.components, &all_after_solo.components), "import-free single-path delta patch must preserve all.components Arc");
+
+  // Churning Graph B leaf delta-patches `all` so `LeafB` updates while Graph A stays warm
+  svc.register_template("graph_b/leaf.cordis", "<span>B1</span>").unwrap();
+  let a_after_leaf = svc.render_context_for("graph_a/page.cordis").unwrap();
+  assert!(Arc::ptr_eq(&a_before.components, &a_after_leaf.components), "Graph B dependency churn must not evict Graph A resolved entry");
+  let all_after_leaf = svc.render_context().unwrap();
+  let b_page_tpl = svc.get_by_path("graph_b/page.cordis").unwrap();
+  assert_eq!(cordis_template::render_to_string(&b_page_tpl, &HashMap::new(), &all_after_leaf).unwrap(), "<section><span>B1</span></section>");
+
+  // Removing an import from Graph B falls back cleanly to full rebuild without stale `LeafB`
+  svc.register_template("graph_b/page.cordis", "<section>no-import</section>").unwrap();
+  let all_after_drop = svc.render_context().unwrap();
+  assert!(!all_after_drop.components.contains_key("LeafB"), "removed import must be dropped from rebuilt all graph");
+  assert!(all_after_drop.components.contains_key("LeafA"), "unrelated Graph A component must remain in rebuilt all graph");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn resolved_cache_singleflight_coalesces_16_threads_and_recovers_from_errors() {
+  let (app, svc_scoped) = start_template_service().await;
+  let svc = Arc::new(TemplateService::new());
+  register_templates(&svc, &[("sf/leaf.cordis", "<b>ok</b>"), ("sf/root.cordis", "---\nimport Leaf from './leaf.cordis';\n---\n<div><Leaf /></div>")]);
+
+  // 16-thread cold-miss barrier on `resolve_for_render_cached` shares one resolved Arc
+  let threads = 16usize;
+  let barrier = Arc::new(std::sync::Barrier::new(threads));
+  let mut handles = Vec::with_capacity(threads);
+  for _ in 0..threads {
+    let (s, b) = (Arc::clone(&svc), Arc::clone(&barrier));
+    handles.push(std::thread::spawn(move || {
+      b.wait();
+      s.render_context_for("sf/root.cordis").unwrap()
+    }));
+  }
+  let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+  for rc in &results[1..] {
+    assert!(Arc::ptr_eq(&results[0].components, &rc.components), "all 16 cold-miss threads must coalesce onto a single resolved Arc");
+  }
+
+  // 16-thread cold-miss barrier on `resolve_all_components_cached` shares one `all` Arc
+  let barrier_all = Arc::new(std::sync::Barrier::new(threads));
+  let mut handles_all = Vec::with_capacity(threads);
+  for _ in 0..threads {
+    let (s, b) = (Arc::clone(&svc), Arc::clone(&barrier_all));
+    handles_all.push(std::thread::spawn(move || {
+      b.wait();
+      s.render_context().unwrap()
+    }));
+  }
+  let all_results: Vec<_> = handles_all.into_iter().map(|h| h.join().unwrap()).collect();
+  for rc in &all_results[1..] {
+    assert!(Arc::ptr_eq(&all_results[0].components, &rc.components), "all 16 cold-miss threads on `all` must coalesce onto a single Arc");
+  }
+
+  // 16-thread cold-miss barrier on leader error wakes all followers cleanly and allows subsequent retry
+  let barrier_err = Arc::new(std::sync::Barrier::new(threads));
+  let mut handles_err = Vec::with_capacity(threads);
+  for _ in 0..threads {
+    let (s, b) = (Arc::clone(&svc), Arc::clone(&barrier_err));
+    handles_err.push(std::thread::spawn(move || {
+      b.wait();
+      s.render("sf/missing.cordis", &HashMap::new())
+    }));
+  }
+  for h in handles_err {
+    let err = h.join().unwrap();
+    assert!(matches!(err, Err(TemplateError::Cache(ref msg)) if msg.contains("not found in cache")), "expected cache miss error, got {err:?}");
+  }
+  svc.register_template("sf/missing.cordis", "<p>recovered</p>").unwrap();
+  assert_eq!(svc.render("sf/missing.cordis", &HashMap::new()).unwrap().html, "<p>recovered</p>");
+
+  // 16-thread cold-miss barrier on scoped `(path, namespace)` confinement error & valid render
+  register_templates(&svc_scoped, &[("ns_sf/ok.cordis", "<p>scoped</p>"), ("ns_sf/escape.cordis", "---\nimport S from '../other/s.cordis';\n---\n<S />"), ("other/s.cordis", "<p>secret</p>")]);
+  let (_child, scoped) = scoped_service(&app, "ns_sf");
+  let barrier_sc = Arc::new(std::sync::Barrier::new(threads));
+  let mut handles_sc = Vec::with_capacity(threads);
+  for _ in 0..threads {
+    let (sc, b) = (scoped.clone(), Arc::clone(&barrier_sc));
+    handles_sc.push(std::thread::spawn(move || {
+      b.wait();
+      (call_path(&sc, "ok.cordis"), call_path(&sc, "escape.cordis"))
+    }));
+  }
+  for h in handles_sc {
+    let (ok_res, esc_res) = h.join().unwrap();
+    assert_eq!(ok_res.unwrap().html, "<p>scoped</p>");
+    assert!(matches!(esc_res, Err(TemplateError::Cache(ref msg)) if msg.contains("escapes namespace `ns_sf`")));
+  }
+
+  app.fiber().dispose().await.unwrap();
+}
+
+#[test]
+fn compiled_template_postcard_roundtrip_preserves_summary_and_equality() {
+  for src in ["<p>static</p>", "<p>{host_fn()}</p>", "{#each items as x}<li>{x}</li>{/each}", "---\nimport Card from './card.cordis';\n---\n<Card><p>{name}</p></Card>"] {
+    let tpl = compile(src);
+    let bytes = tpl.to_postcard().unwrap();
+    let decoded = cordis_template::CompiledTemplate::from_postcard(&bytes).unwrap();
+    assert_eq!(decoded, tpl, "postcard round-trip must preserve compiled template and inline summary for `{src}`");
+  }
 }

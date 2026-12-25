@@ -10,7 +10,8 @@ use cordis_ssr::{
 use crate::error::{SourceSpan, TemplateError};
 use crate::expr::{compile_expression, compile_frontmatter_with_base, trim_with_lead};
 use crate::ir::{
-  CompiledTemplate, DEFAULT_MAX_SOURCE_BYTES, DEFAULT_SLOT, EscapeContext, Expr, ExprId, ExprNode, Frontmatter, IrOp, PropArg, PropSchema, SanitizedAttrKind, VmLimits, compute_template_hash,
+  CompiledTemplate, DEFAULT_MAX_SOURCE_BYTES, DEFAULT_SLOT, EscapeContext, Expr, ExprId, ExprNode, Frontmatter, IrOp, PropArg, PropSchema, SanitizedAttrKind, VmLimits, compute_inline_summary,
+  compute_template_hash,
 };
 use crate::render::{AttrPolicy, classify_html_attr, write_sanitized_attr_value};
 
@@ -89,7 +90,8 @@ impl TemplateCompiler {
       Scanner { src: source, line_starts: &line_starts, i: body_offset, end: source.len(), depth: 0, max_depth: self.limits.max_depth, limits: &self.limits, eof_no_gt: false, lower: &mut lower };
     let ops = sc.scan_body(None, &[], EscapeContext::Text, None)?;
     let estimated_size = ops.iter().map(|o| if let IrOp::StaticHtml(s) = o { s.len() } else { 32 }).sum::<usize>().max(64);
-    Ok(CompiledTemplate { hash, frontmatter, prop_schema, imports, exprs: lower.exprs, fm_slots, ops, estimated_size })
+    let inline_summary = compute_inline_summary(&lower.exprs, &ops);
+    Ok(CompiledTemplate { hash, frontmatter, prop_schema, imports, exprs: lower.exprs, fm_slots, ops, estimated_size, inline_summary })
   }
 }
 

@@ -305,92 +305,90 @@ fn seg_buf_item(sb: &SegBuf, idx: usize) -> SegItem<'_> {
   }
 }
 
-fn copy_seg_range(src: Option<&SegBuf>, start: SegPos, end: SegPos, dst: &mut SegBuf, budget: &mut VmBudget, allow_async: bool) -> Result<(), TemplateError> {
-  if start == end {
-    return Ok(());
+#[inline]
+fn seg_range_bounds(start: SegPos, end: SegPos) -> Option<(usize, usize)> {
+  (start != end).then(|| (start.0, if end.1 > 0 { end.0 } else { end.0.saturating_sub(1) }))
+}
+
+fn clone_shared_or_pending(seg: &Seg) -> Seg {
+  match seg {
+    Seg::Shared(a) => Seg::Shared(Arc::clone(a)),
+    Seg::Pending(fb, prod) => Seg::Pending(fb.as_ref().map(Arc::clone), Arc::clone(prod)),
+    Seg::Ready(_) => unreachable!(),
   }
-  let last = if end.1 > 0 { end.0 } else { end.0.saturating_sub(1) };
-  for idx in start.0..=last {
-    match src.map_or_else(|| seg_buf_item(dst, idx), |s| seg_buf_item(s, idx)) {
-      SegItem::Str(s) => {
-        let (lo, hi) = (if idx == start.0 { start.1 } else { 0 }, if idx == end.0 { end.1 } else { s.len() });
-        if hi > lo {
-          budget.charge_alloc(hi - lo, SourceSpan::default())?;
-          if let Some(sb) = src {
-            if let SegItem::Str(t) = seg_buf_item(sb, idx) {
-              dst.buf.push_str(&t[lo..hi]);
-            }
-          } else {
-            let shared: Arc<str> = Arc::from(&s[lo..hi]);
-            dst.push_seg(Seg::Shared(shared));
-          }
-        }
+}
+
+fn take_seg_item(sb: &SegBuf, idx: usize, start: SegPos, end: SegPos, budget: &mut VmBudget, allow_async: bool) -> Result<Option<Seg>, TemplateError> {
+  match seg_buf_item(sb, idx) {
+    SegItem::Str(s) => {
+      let (lo, hi) = (if idx == start.0 { start.1 } else { 0 }, if idx == end.0 { end.1 } else { s.len() });
+      if hi <= lo {
+        return Ok(None);
       }
-      SegItem::Shared(a) => {
-        budget.charge_alloc(a.len(), SourceSpan::default())?;
-        dst.push_seg(Seg::Shared(Arc::clone(a)));
+      budget.charge_alloc(hi - lo, SourceSpan::default())?;
+      Ok(Some(Seg::Shared(Arc::from(&s[lo..hi]))))
+    }
+    SegItem::Shared(a) => {
+      budget.charge_alloc(a.len(), SourceSpan::default())?;
+      Ok(Some(Seg::Shared(Arc::clone(a))))
+    }
+    SegItem::Pending(fb, prod) => {
+      if !allow_async {
+        return Err(TemplateError::Render("template contains async slots; use render_to_string_async or render_stream".into()));
       }
-      SegItem::Pending(fb, prod) => push_pending(dst, budget, allow_async, fb.as_ref().map(Arc::clone), Arc::clone(prod))?,
+      budget.charge_alloc(1usize.saturating_add(fb.as_deref().map_or(0, str::len)), SourceSpan::default())?;
+      Ok(Some(Seg::Pending(fb.as_ref().map(Arc::clone), Arc::clone(prod))))
+    }
+  }
+}
+
+fn copy_seg_range(src: Option<&SegBuf>, start: SegPos, end: SegPos, dst: &mut SegBuf, budget: &mut VmBudget, allow_async: bool) -> Result<(), TemplateError> {
+  let Some((first, last)) = seg_range_bounds(start, end) else {
+    return Ok(());
+  };
+  for idx in first..=last {
+    if let Some(sb) = src
+      && let SegItem::Str(s) = seg_buf_item(sb, idx)
+    {
+      let (lo, hi) = (if idx == start.0 { start.1 } else { 0 }, if idx == end.0 { end.1 } else { s.len() });
+      if hi > lo {
+        budget.charge_alloc(hi - lo, SourceSpan::default())?;
+        dst.buf.push_str(&s[lo..hi]);
+      }
+      continue;
+    }
+    if let Some(seg) = take_seg_item(src.unwrap_or(dst), idx, start, end, budget, allow_async)? {
+      dst.push_seg(seg);
     }
   }
   Ok(())
 }
 
 fn promote_in_main(src: Option<&SegBuf>, start: SegPos, end: SegPos, dst: &mut SegBuf, budget: &mut VmBudget, allow_async: bool) -> Result<SlotState, TemplateError> {
-  if start == end {
+  let Some((first, last)) = seg_range_bounds(start, end) else {
     return Ok(SlotState::Empty);
-  }
-  let last = if end.1 > 0 { end.0 } else { end.0.saturating_sub(1) };
-  if start.0 == last {
-    let single = match src.map_or_else(|| seg_buf_item(dst, start.0), |s| seg_buf_item(s, start.0)) {
-      SegItem::Str(s) => {
-        let (lo, hi) = (start.1, if last == end.0 { end.1 } else { s.len() });
-        if hi <= lo {
-          return Ok(SlotState::Empty);
-        }
-        budget.charge_alloc(hi - lo, SourceSpan::default())?;
-        Some(Arc::<str>::from(&s[lo..hi]))
+  };
+  if first == last {
+    return match take_seg_item(src.unwrap_or(dst), first, start, end, budget, allow_async)? {
+      None => Ok(SlotState::Empty),
+      Some(Seg::Shared(shared)) => {
+        dst.push_seg(Seg::Shared(Arc::clone(&shared)));
+        Ok(SlotState::Shared(shared))
       }
-      SegItem::Shared(a) => {
-        budget.charge_alloc(a.len(), SourceSpan::default())?;
-        Some(Arc::clone(a))
+      Some(seg) => {
+        dst.push_seg(clone_shared_or_pending(&seg));
+        Ok(SlotState::Buffered(Box::new(SegBuf { buf: String::new(), segs: vec![seg] })))
       }
-      SegItem::Pending(..) => None,
     };
-    if let Some(shared) = single {
-      dst.push_seg(Seg::Shared(Arc::clone(&shared)));
-      return Ok(SlotState::Shared(shared));
-    }
   }
-  let mut buf = Vec::with_capacity(last - start.0 + 1);
-  for idx in start.0..=last {
-    match src.map_or_else(|| seg_buf_item(dst, idx), |s| seg_buf_item(s, idx)) {
-      SegItem::Str(s) => {
-        let (lo, hi) = (if idx == start.0 { start.1 } else { 0 }, if idx == end.0 { end.1 } else { s.len() });
-        if hi > lo {
-          budget.charge_alloc(hi - lo, SourceSpan::default())?;
-          buf.push(Seg::Shared(Arc::from(&s[lo..hi])));
-        }
-      }
-      SegItem::Shared(a) => {
-        budget.charge_alloc(a.len(), SourceSpan::default())?;
-        buf.push(Seg::Shared(Arc::clone(a)));
-      }
-      SegItem::Pending(fb, prod) => {
-        if !allow_async {
-          return Err(TemplateError::Render("template contains async slots; use render_to_string_async or render_stream".into()));
-        }
-        budget.charge_alloc(1usize.saturating_add(fb.as_deref().map_or(0, str::len)), SourceSpan::default())?;
-        buf.push(Seg::Pending(fb.as_ref().map(Arc::clone), Arc::clone(prod)));
-      }
+  let mut buf = Vec::with_capacity(last - first + 1);
+  for idx in first..=last {
+    if let Some(seg) = take_seg_item(src.unwrap_or(dst), idx, start, end, budget, allow_async)? {
+      buf.push(seg);
     }
   }
   for seg in &buf {
-    match seg {
-      Seg::Shared(a) => dst.push_seg(Seg::Shared(Arc::clone(a))),
-      Seg::Pending(fb, prod) => dst.push_seg(Seg::Pending(fb.as_ref().map(Arc::clone), Arc::clone(prod))),
-      Seg::Ready(_) => unreachable!(),
-    }
+    dst.push_seg(clone_shared_or_pending(seg));
   }
   Ok(SlotState::Buffered(Box::new(SegBuf { buf: String::new(), segs: buf })))
 }
