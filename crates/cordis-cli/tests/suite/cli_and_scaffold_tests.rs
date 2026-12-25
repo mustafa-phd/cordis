@@ -419,7 +419,7 @@ mod cli_and_cwd {
 
     for spec in CMD_SPECS.iter().skip(1) {
       assert!(cli_md.contains(&format!("`{}`", spec.name)), "docs/guide/essentials/cli.md missing command `{}`", spec.name);
-      for opt in spec.options.iter().filter(|o| !matches!(o.long, "help" | "port" | "host" | "listen" | "run" | "trust-store")) {
+      for opt in spec.options.iter().filter(|o| !matches!(o.long, "help" | "port" | "host" | "listen" | "run" | "trust-store" | "fix")) {
         assert!(cli_md.contains(&format!("--{}", opt.long)), "cli.md missing `--{}` (from `{}`)", opt.long, spec.name);
       }
     }
@@ -843,7 +843,12 @@ mod scaffold {
       // 2. Interactive template picker: numeric 1 & 2, invalid retry, empty Enter default
       let r_rust = run_cli(&["rust-demo"], Some("1\n"));
       assert!(
-        r_rust.code == 0 && r_rust.stdout.contains("[1-2 or name]") && r_rust.stdout.contains("rust-app") && r_rust.stdout.contains("wasm-plugin") && r_rust.cwd.join("rust-demo/src/main.rs").exists()
+        r_rust.code == 0
+          && r_rust.stdout.contains("[1-3 or name]")
+          && r_rust.stdout.contains("rust-app")
+          && r_rust.stdout.contains("wasm-plugin")
+          && r_rust.stdout.contains("wasi-http")
+          && r_rust.cwd.join("rust-demo/src/main.rs").exists()
       );
 
       let r_wasm = run_cli(&["demo"], Some("2\n"));
@@ -1002,9 +1007,11 @@ mod scaffold {
 
     #[test]
     fn template_lookup_sanitization_path_safety_postcard_and_typo_suggestions() {
-      assert_eq!(BUILTIN_TEMPLATES.len(), 2);
+      assert_eq!(BUILTIN_TEMPLATES.len(), 3);
       assert_eq!(BuiltinTemplate::from_name("rust-app"), Some(BuiltinTemplate::RustApp));
       assert_eq!(BuiltinTemplate::from_name("wasm-plugin"), Some(BuiltinTemplate::WasmPlugin));
+      assert_eq!(BuiltinTemplate::from_name("wasi-http"), Some(BuiltinTemplate::WasiHttp));
+      assert_eq!(BuiltinTemplate::from_name("wasi-http-plugin"), Some(BuiltinTemplate::WasiHttp));
       for bad in ["wasm-plugin-c", "wasm-plugin-cpp", "wasm-plugin-go", "wasm-plugin-python", "wasm-plugin-js", "wasm-plugin-ts", "@cordisjs/boilerplate", "ts-app", ""] {
         assert_eq!(BuiltinTemplate::from_name(bad), None);
       }
@@ -1400,6 +1407,87 @@ mod scaffold {
       assert!(show_command_help("manifest bogus").is_none());
       assert!(show_command_help("run extra").is_none());
       assert!(show_command_help("manifest compile extra").is_none());
+    }
+
+    #[test]
+    fn wasi_http_scaffold_wit_export_help_and_completions_integration() {
+      use crate::common::sv;
+      use cordis_cli::{
+        BuiltinTemplate, CANONICAL_WASI_HTTP_PROXY_WIT, CliAction, CreateArgs, DeclarativeWasiHttpRoute, ScaffoldOptions, Shell, WorkerConfig, extract_plugin_builds, generate_completions, parse_args,
+        parse_decl_wasi_http_routes, parse_yaml, run_scaffold_with_args_reader, run_wit_for_world, show_command_help,
+      };
+      use std::io::Cursor;
+
+      // 1. Template discovery, alias, help text, and shell completions.
+      assert_eq!(BuiltinTemplate::from_name("wasi-http"), Some(BuiltinTemplate::WasiHttp));
+      assert_eq!(BuiltinTemplate::from_name("WASI-HTTP-PLUGIN"), Some(BuiltinTemplate::WasiHttp));
+      for cmd in ["init", "new"] {
+        let help = show_command_help(cmd).unwrap();
+        assert!(help.contains("wasi-http"), "{cmd} help missing wasi-http:\n{help}");
+      }
+      for query in ["wit", "wit export"] {
+        let help = show_command_help(query).unwrap();
+        assert!(help.contains("--world <world>") && help.contains("wasi-http"), "{query} help missing --world wasi-http:\n{help}");
+      }
+      let doc_help = show_command_help("doctor").unwrap();
+      assert!(doc_help.contains("--fix") && doc_help.contains("--dry-run"), "doctor help missing --fix/--dry-run:\n{doc_help}");
+      for sh in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
+        let comp = generate_completions(sh);
+        for tok in ["wasi-http", "fix", "dry-run"] {
+          assert!(comp.contains(tok), "{sh} completions missing `{tok}`");
+        }
+      }
+
+      // 2. CLI parsing for `init --template wasi-http`, `new --template wasi-http-plugin`, and `wit export --world wasi-http`.
+      assert!(matches!(parse_args(&sv(&["init", "my-proxy", "--template", "wasi-http", "-y"]), WorkerConfig::default()).unwrap(), CliAction::Init(a) if a.template.as_deref() == Some("wasi-http")));
+      assert!(
+        matches!(parse_args(&sv(&["new", "my-proxy", "--template", "wasi-http-plugin", "-y"]), WorkerConfig::default()).unwrap(), CliAction::New(a) if a.template.as_deref() == Some("wasi-http-plugin"))
+      );
+
+      let dir = TempDir::new("wasi-http-scaffold-and-wit");
+      let wit_out = dir.path().join("exported/proxy.wit");
+      let wit_out_str = wit_out.to_string_lossy().into_owned();
+      let parsed_export = parse_args(&sv(&["wit", "export", "--world", "wasi-http", "--out", &wit_out_str]), WorkerConfig::default()).unwrap();
+      assert_eq!(parsed_export, CliAction::Wit { version: "0.2.0".into(), world: "wasi-http".into(), out_path: Some(wit_out_str.clone()) });
+      let summary = run_wit_for_world("0.2.0", "wasi-http", Some(&wit_out_str)).expect("export wasi-http WIT");
+      assert!(summary.contains("wasi:http@0.2.0"), "unexpected wit summary: {summary}");
+      let exported_wit = std::fs::read_to_string(&wit_out).expect("read exported WIT");
+      assert_eq!(exported_wit, CANONICAL_WASI_HTTP_PROXY_WIT);
+      assert!(exported_wit.contains("world proxy") && exported_wit.contains("export incoming-handler;"));
+
+      // 3. Real scaffold of a `wasi-http` project and verification of generated files, WIT parity, and declarative HTTP routes.
+      let mut reader = Cursor::new(Vec::<u8>::new());
+      let code = run_scaffold_with_args_reader(
+        ScaffoldOptions::default(),
+        CreateArgs { project: Some("edge-proxy".into()), template: Some("wasi-http".into()), yes: true, ..Default::default() },
+        dir.path(),
+        &mut reader,
+      );
+      assert_eq!(code, 0, "wasi-http scaffold should succeed");
+
+      let proj = dir.path().join("edge-proxy");
+      for rel in ["rust-toolchain.toml", "Cargo.toml", "cordis.yml", "src/lib.rs", "tests/http_tests.rs", "wit/proxy.wit", ".gitignore", "README.md"] {
+        assert!(proj.join(rel).is_file(), "missing scaffolded file {rel}");
+      }
+      assert_eq!(std::fs::read_to_string(proj.join("wit/proxy.wit")).unwrap(), CANONICAL_WASI_HTTP_PROXY_WIT);
+      let cargo_toml = std::fs::read_to_string(proj.join("Cargo.toml")).unwrap();
+      assert!(cargo_toml.contains("name = \"edge-proxy\"") && cargo_toml.contains("cdylib"));
+
+      let cordis_yml = std::fs::read_to_string(proj.join("cordis.yml")).unwrap();
+      let doc = parse_yaml(&cordis_yml);
+      assert!(doc.errors.is_empty(), "scaffolded cordis.yml has YAML errors: {:?}", doc.errors);
+      let builds = extract_plugin_builds(&doc.value).expect("extract plugin builds from wasi-http cordis.yml");
+      assert_eq!(builds.len(), 1);
+      assert_eq!(builds[0].world.as_deref(), Some("wasi-http"));
+      assert!(builds[0].output.ends_with("edge_proxy.wasm"), "unexpected output: {}", builds[0].output);
+
+      let items = doc.value.as_array().expect("cordis.yml top-level list");
+      let plugin_decl = items.iter().find(|it| it.get("id").and_then(|v| v.as_str()) == Some("edge-proxy")).expect("plugin entry in cordis.yml");
+      let routes = parse_decl_wasi_http_routes(plugin_decl).expect("parse declarative HTTP routes");
+      assert_eq!(
+        routes,
+        vec![DeclarativeWasiHttpRoute { method: "GET".into(), path: "/".into(), max_body_bytes: 0 }, DeclarativeWasiHttpRoute { method: "GET".into(), path: "/health".into(), max_body_bytes: 0 },]
+      );
     }
   }
 }

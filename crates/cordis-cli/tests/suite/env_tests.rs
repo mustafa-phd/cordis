@@ -1377,6 +1377,8 @@ mod polyglot_security {
         env: EnvLoadOptions::default().clone(),
         config_overrides: Vec::new(),
         json: false,
+        fix: false,
+        dry_run: false,
       },
       Some(&BTreeMap::new()),
       Some(dir.path()),

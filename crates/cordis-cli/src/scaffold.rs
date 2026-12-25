@@ -1,5 +1,5 @@
 use crate::cli::find_closest_match;
-use crate::{CANONICAL_CORDIS_PLUGIN_WIT, DEFAULT_PUBLIC_KEY_PATH, DEFAULT_SECRET_KEY_PATH, SUPPORTED_TEMPLATE_NAMES, ensure};
+use crate::{CANONICAL_CORDIS_PLUGIN_WIT, CANONICAL_WASI_HTTP_PROXY_WIT, DEFAULT_PUBLIC_KEY_PATH, DEFAULT_SECRET_KEY_PATH, SUPPORTED_TEMPLATE_NAMES, ensure};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Write as _};
 use std::path::{Component, Path, PathBuf};
@@ -16,18 +16,21 @@ macro_rules! f {
   (wit) => {
     tf("wit/cordis-plugin.wit", CANONICAL_CORDIS_PLUGIN_WIT)
   };
+  (wasi_http_wit) => {
+    tf("wit/proxy.wit", CANONICAL_WASI_HTTP_PROXY_WIT)
+  };
   ($p:literal => $s:literal) => {
     tf($p, include_str!(concat!("../templates/", $s)))
   };
 }
 macro_rules! define_templates {
-  ($( $v:ident, $n:literal, $d:expr, [ $($files:expr),+ ] );+ $(;)?) => {
+  ($( $v:ident, $n:literal $(| $al:literal)*, $d:expr, [ $($files:expr),+ ] );+ $(;)?) => {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     pub enum BuiltinTemplate { $($v),+ }
     pub const BUILTIN_TEMPLATES: &[BuiltinTemplate] = &[$(BuiltinTemplate::$v),+];
     const META: &[(&str, &str, &[TemplateFile])] = &[$(($n, $d, &[$($files),+])),+];
     impl BuiltinTemplate {
-      pub fn from_name(n: &str) -> Option<Self> { match n.trim().to_ascii_lowercase().as_str() { $($n => Some(Self::$v),)+ _ => None } }
+      pub fn from_name(n: &str) -> Option<Self> { match n.trim().to_ascii_lowercase().as_str() { $($n $(| $al)* => Some(Self::$v),)+ _ => None } }
       pub const fn name(self) -> &'static str { META[self as usize].0 }
       pub const fn description(self) -> &'static str { META[self as usize].1 }
       pub const fn files(self) -> &'static [TemplateFile] { META[self as usize].2 }
@@ -46,6 +49,12 @@ define_templates! {
     f!("cordis.yml" => "wasm-plugin/cordis.yml"), f!("src/lib.rs" => "wasm-plugin/src/lib.rs"),
     f!("tests/plugin_tests.rs" => "wasm-plugin/tests/plugin_tests.rs"), f!(wit),
     f!(".gitignore" => "wasm-plugin/gitignore.tmpl"), f!("README.md" => "wasm-plugin/README.md")
+  ];
+  WasiHttp, "wasi-http" | "wasi-http-plugin", "Cordis Rust WASI HTTP proxy plugin (wasi:http/proxy, wasm32-wasip2, declarative HTTP routes)", [
+    f!("rust-toolchain.toml" => "wasi-http/rust-toolchain.toml"), f!("Cargo.toml" => "wasi-http/Cargo.toml.tmpl"),
+    f!("cordis.yml" => "wasi-http/cordis.yml"), f!("src/lib.rs" => "wasi-http/src/lib.rs"),
+    f!("tests/http_tests.rs" => "wasi-http/tests/http_tests.rs"), f!(wasi_http_wit),
+    f!(".gitignore" => "wasi-http/gitignore.tmpl"), f!("README.md" => "wasi-http/README.md")
   ];
 }
 pub fn to_valid_cargo_name(name: &str) -> String {
@@ -287,6 +296,9 @@ fn scaffold_run_inner<R: BufRead>(o: ScaffoldOptions, a: CreateArgs, cwd: &Path,
     RustApp => print!("  You can build and run it with:\n\n{cd}  cargo check\n  cargo test\n  cargo run\n  cordis check\n  cordis doctor\n  cordis run\n\n"),
     WasmPlugin => print!(
       "  Next steps:\n\n{cd}  cargo test\n  cordis dev\n  cordis check\n  cordis doctor\n  cordis keygen\n  cordis build --release --sign-key {sk}\n  cordis run --trust-key {pk}\n  cordis run --wasm ./target/wasm32-wasip2/release/{id}.wasm --trust-key {pk}\n\n"
+    ),
+    WasiHttp => print!(
+      "  Next steps:\n\n{cd}  cargo test\n  cordis dev\n  cordis check\n  cordis doctor\n  cordis wit export --world wasi-http --out ./wit/proxy.wit\n  cordis keygen\n  cordis build --release --world wasi-http --sign-key {sk}\n  cordis run --trust-key {pk}\n\n"
     ),
   }
   Ok(())

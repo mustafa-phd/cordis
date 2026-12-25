@@ -42,7 +42,7 @@ mod dev;
 pub const CORDIS_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CANONICAL_CORDIS_PLUGIN_WIT: &str = include_str!("../../cordis-package-wasm/wit/plugin.wit");
 pub const CANONICAL_WASI_HTTP_PROXY_WIT: &str = include_str!("../../cordis-package-wasm/wit/wasi-http/proxy.wit");
-pub const SUPPORTED_TEMPLATE_NAMES: &str = "rust-app, wasm-plugin";
+pub const SUPPORTED_TEMPLATE_NAMES: &str = "rust-app, wasm-plugin, wasi-http";
 pub const MAX_CONFIG_FILE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_MANIFEST_FILE_BYTES: usize = 1024 * 1024;
 pub const MAX_KEY_FILE_BYTES: usize = 64 * 1024;

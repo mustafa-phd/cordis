@@ -1,0 +1,26 @@
+# Cordis configuration for {{project_name}} (wasi:http/proxy)
+# Develop with live reload using `cordis dev` (ephemeral ML-DSA-65 dev signing).
+# Export or refresh the WIT contract with:
+#   cordis wit export --world wasi-http --out ./wit/proxy.wit
+# For signed production builds:
+#   cordis keygen
+#   cordis build --release --world wasi-http --sign-key ./cordis.ml-dsa-65.sk
+#   cordis run --trust-key ./cordis.ml-dsa-65.pk
+# Validate with `cordis check`, diagnose with `cordis doctor`, and run tests with `cargo test`.
+- id: server
+  name: "@cordisjs/server"
+  config:
+    host: 127.0.0.1
+    port: 5140
+
+- id: {{project_name}}
+  name: ./target/wasm32-wasip2/release/{{crate_name}}.wasm
+  source: .
+  toolchain: rust
+  world: wasi-http
+  profile: standard
+  routes:
+    - method: GET
+      path: /
+    - method: GET
+      path: /health

@@ -343,7 +343,9 @@ pub async fn run_build(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl 
   Ok(0)
 }
 
-pub(crate) fn check_plugin_build_toolchains(cfg_val: &ConfigValue, base: &Path, penv: &BTreeMap<String, String>, target: Option<&str>, checks: &mut Vec<DoctorCheck>) {
+pub(crate) fn check_plugin_build_toolchains(
+  cfg_val: &ConfigValue, base: &Path, penv: &BTreeMap<String, String>, target: Option<&str>, checks: &mut Vec<DoctorCheck>, missing_targets: &mut Vec<(String, PathBuf, String)>,
+) {
   use CheckStatus::*;
   let builds = match extract_plugin_builds(cfg_val) {
     Ok(b) => b,
@@ -361,11 +363,18 @@ pub(crate) fn check_plugin_build_toolchains(cfg_val: &ConfigValue, base: &Path, 
     let src = resolve_rel(base, &build.source);
     if let Some(prog) = build.build.first() {
       let ok = find_executable(prog, &src, penv).is_some();
-      checks.push(crate::commands::dcheck(
-        &name,
-        if ok { Pass } else { Fail },
-        if ok { format!("custom build command ready ({prog})") } else { format!("missing custom build binary `{prog}` in PATH") },
-      ));
+      checks.push(if ok {
+        crate::commands::dcheck(&name, Pass, format!("custom build command ready ({prog})"))
+      } else {
+        crate::commands::dcheck_with_fix(
+          &name,
+          Fail,
+          format!("missing custom build binary `{prog}` in PATH"),
+          Some(format!("Install `{prog}` or update the `build` command in cordis.yml")),
+          None,
+          false,
+        )
+      });
       continue;
     }
     let tc = match resolve_plugin_toolchain(build.toolchain, &src) {
@@ -378,11 +387,39 @@ pub(crate) fn check_plugin_build_toolchains(cfg_val: &ConfigValue, base: &Path, 
     let req = preset_required_binaries(tc);
     let missing: Vec<&str> = req.iter().filter(|p| find_executable(p, &src, penv).is_none()).map(String::as_str).collect();
     if !missing.is_empty() {
-      checks.push(crate::commands::dcheck(&name, Fail, format!("toolchain={tc} missing required tool(s): {}", missing.join(", "))));
+      checks.push(crate::commands::dcheck_with_fix(
+        &name,
+        Fail,
+        format!("toolchain={tc} missing required tool(s): {}", missing.join(", ")),
+        Some(format!("Install the missing build tool(s) ({}) and ensure they are on PATH", missing.join(", "))),
+        None,
+        false,
+      ));
     } else if tc == PluginToolchain::Rust {
       match check_rust_wasm_target(&src, penv, target_triple) {
         Ok(_) => checks.push(crate::commands::dcheck(&name, Pass, format!("toolchain={tc} ready ({}, target={target_triple})", req.join(", ")))),
-        Err(msg) => checks.push(crate::commands::dcheck(&name, Fail, format!("toolchain={tc} {msg}"))),
+        Err((missing_target, msg)) => {
+          if missing_target {
+            missing_targets.push((name.clone(), src, target_triple.to_owned()));
+            checks.push(crate::commands::dcheck_with_fix(
+              &name,
+              Fail,
+              format!("toolchain={tc} {msg}"),
+              Some(format!("Install Rust target `{target_triple}` via rustup")),
+              Some(format!("rustup target add {target_triple}")),
+              true,
+            ));
+          } else {
+            checks.push(crate::commands::dcheck_with_fix(
+              &name,
+              Fail,
+              format!("toolchain={tc} {msg}"),
+              Some(format!("Ensure `rustc` is installed and target `{target_triple}` is available")),
+              Some(format!("rustup target add {target_triple}")),
+              false,
+            ));
+          }
+        }
       }
     } else {
       checks.push(crate::commands::dcheck(&name, Pass, format!("toolchain={tc} ready ({})", req.join(", "))));
@@ -390,30 +427,80 @@ pub(crate) fn check_plugin_build_toolchains(cfg_val: &ConfigValue, base: &Path, 
   }
 }
 
-fn check_rust_wasm_target(src: &Path, penv: &BTreeMap<String, String>, target: &str) -> Result<String, String> {
-  let rustc_bin = find_executable("rustc", src, penv).ok_or_else(|| format!("missing required tool `rustc` in PATH to verify target `{target}`"))?;
+pub(crate) fn install_rust_wasm_target(src: &Path, penv: &BTreeMap<String, String>, target: &str) -> Result<String, String> {
+  let valid = validate_wasm_build_target(target)?;
+  let rustup_bin = find_executable("rustup", src, penv).ok_or_else(|| format!("missing required tool `rustup` in PATH to install target `{valid}`"))?;
+  let safe_env = penv.iter().filter(|(k, _)| k.eq_ignore_ascii_case("PATH") || k.eq_ignore_ascii_case("TMPDIR") || !is_dangerous_env_key(k));
+  let out = std::process::Command::new(&rustup_bin)
+    .args(["target", "add", valid])
+    .env_clear()
+    .envs(safe_env)
+    .output()
+    .map_err(|e| format!("failed to execute `{}` target add {valid}: {e}", rustup_bin.display()))?;
+  if out.status.success() {
+    Ok(format!("installed Rust target `{valid}`"))
+  } else {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let detail = stderr.trim();
+    Err(if detail.is_empty() { format!("`rustup target add {valid}` exited with {}", out.status) } else { format!("`rustup target add {valid}` failed: {detail}") })
+  }
+}
+
+pub(crate) fn build_plugin_for_doctor(base: &Path, cfg: &PluginBuildConfig, target: Option<&str>, env_map: &BTreeMap<String, String>) -> Result<String, String> {
+  let opts = BuildRunOptions { target: target.unwrap_or(DEFAULT_WASM_BUILD_TARGET).to_owned(), ..Default::default() };
+  let specs = resolve_plugin_builds(base, std::slice::from_ref(cfg), &opts).map_err(|e| e.to_string())?;
+  let Some(spec) = specs.into_iter().next() else {
+    return Err("no plugin build spec resolved".to_owned());
+  };
+  let step_env = (!spec.uses_preset_build).then(|| env_map.clone());
+  let run = move || -> Result<PluginBuildSuccess, String> {
+    tokio::runtime::Builder::new_current_thread()
+      .enable_all()
+      .build()
+      .map_err(|e| format!("tokio runtime: {e}"))?
+      .block_on(build_single_plugin_with_signing_and_env(&spec, None, step_env.as_ref()))
+      .map_err(|e| e.to_string())
+  };
+  let ok = if tokio::runtime::Handle::try_current().is_ok() {
+    std::thread::Builder::new()
+      .name("cordis-doctor-fix-build".into())
+      .spawn(run)
+      .map_err(|e| format!("spawn doctor build thread: {e}"))?
+      .join()
+      .map_err(|_| "doctor build thread panicked".to_owned())??
+  } else {
+    run()?
+  };
+  Ok(format!("built {} -> {} ({} bytes{})", ok.id, ok.output_path.display(), ok.bytes, if ok.signed { ", signed" } else { "" }))
+}
+
+fn check_rust_wasm_target(src: &Path, penv: &BTreeMap<String, String>, target: &str) -> Result<String, (bool, String)> {
+  let rustc_bin = find_executable("rustc", src, penv).ok_or_else(|| (false, format!("missing required tool `rustc` in PATH to verify target `{target}`")))?;
   let safe_env = penv.iter().filter(|(k, _)| k.eq_ignore_ascii_case("PATH") || k.eq_ignore_ascii_case("TMPDIR") || !is_dangerous_env_key(k));
   let out = std::process::Command::new(&rustc_bin)
     .args(["--print", "sysroot"])
     .env_clear()
     .envs(safe_env)
     .output()
-    .map_err(|e| format!("failed to execute `{}` --print sysroot: {e} (ensure `{target}` is installed via `rustup target add {target}`)", rustc_bin.display()))?;
+    .map_err(|e| (false, format!("failed to execute `{}` --print sysroot: {e} (ensure `{target}` is installed via `rustup target add {target}`)", rustc_bin.display())))?;
   if !out.status.success() {
     let detail = String::from_utf8_lossy(&out.stderr);
     let d = detail.trim();
-    return Err(format!(
-      "`rustc --print sysroot` exited with {}{}; ensure target `{target}` is installed (`rustup target add {target}`)",
-      out.status,
-      if d.is_empty() { String::new() } else { format!(": {d}") }
+    return Err((
+      false,
+      format!(
+        "`rustc --print sysroot` exited with {}{}; ensure target `{target}` is installed (`rustup target add {target}`)",
+        out.status,
+        if d.is_empty() { String::new() } else { format!(": {d}") }
+      ),
     ));
   }
   let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-  ensure(!(sysroot.is_empty()), || format!("`rustc --print sysroot` returned empty output; ensure target `{target}` is installed (`rustup target add {target}`)"))?;
+  ensure(!(sysroot.is_empty()), || (false, format!("`rustc --print sysroot` returned empty output; ensure target `{target}` is installed (`rustup target add {target}`)")))?;
   if Path::new(&sysroot).join("lib").join("rustlib").join(target).is_dir() {
     Ok(sysroot)
   } else {
-    Err(format!("missing Rust target `{target}` in sysroot `{sysroot}`; run `rustup target add {target}`"))
+    Err((true, format!("missing Rust target `{target}` in sysroot `{sysroot}`; run `rustup target add {target}`")))
   }
 }
 
