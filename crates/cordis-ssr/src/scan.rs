@@ -398,6 +398,23 @@ pub enum AttrScanError {
   UnbalancedBrace(usize),
 }
 
+const ATTR_NAME_STOP: [bool; 256] = {
+  let mut t = [false; 256];
+  t[b' ' as usize] = true;
+  t[b'\t' as usize] = true;
+  t[b'\n' as usize] = true;
+  t[b'\r' as usize] = true;
+  t[0x0C] = true;
+  t[b'=' as usize] = true;
+  t[b'>' as usize] = true;
+  t[b'/' as usize] = true;
+  t[b'"' as usize] = true;
+  t[b'\'' as usize] = true;
+  t[b'{' as usize] = true;
+  t[b'}' as usize] = true;
+  t
+};
+
 /// Scans one HTML attribute starting at `start` within `src[..end]`.
 ///
 /// When `{` is encountered inside an attribute value, `on_brace(&src[p..end], is_quoted)` is called:
@@ -406,23 +423,28 @@ pub enum AttrScanError {
 /// - `Err(())` reports [`AttrScanError::UnbalancedBrace`].
 pub fn scan_html_attr_with<'a>(src: &'a str, start: usize, end: usize, mut on_brace: impl FnMut(&str, bool) -> Result<Option<usize>, ()>) -> Result<Option<HtmlAttr<'a>>, AttrScanError> {
   let (bytes, mut p) = (src.as_bytes(), start);
-  while p < end && !bytes[p].is_ascii_whitespace() && !matches!(bytes[p], b'=' | b'>' | b'/' | b'"' | b'\'' | b'{' | b'}') {
+  let slice = &bytes[..end];
+  while p < slice.len() && !ATTR_NAME_STOP[slice[p] as usize] {
     p += 1;
   }
   if p == start {
     return Ok(None);
   }
   let (name, after_name) = (&src[start..p], p);
-  let skip_ws = |i: usize| i + bytes[i..end].iter().take_while(|b| b.is_ascii_whitespace()).count();
-  p = skip_ws(p);
-  if p >= end || bytes[p] != b'=' {
+  while p < slice.len() && slice[p].is_ascii_whitespace() {
+    p += 1;
+  }
+  if p >= slice.len() || slice[p] != b'=' {
     return Ok(Some(HtmlAttr { name, after_name, val: None, next: after_name }));
   }
-  p = skip_ws(p + 1);
-  if p >= end {
+  p += 1;
+  while p < slice.len() && slice[p].is_ascii_whitespace() {
+    p += 1;
+  }
+  if p >= slice.len() {
     return Err(AttrScanError::MissingValue(p));
   }
-  let (val_start, qb) = (p, bytes[p]);
+  let (val_start, qb) = (p, slice[p]);
   let quote = matches!(qb, b'"' | b'\'').then_some(qb);
   let mut cur = val_start + usize::from(quote.is_some());
   if let Some(q) = quote {

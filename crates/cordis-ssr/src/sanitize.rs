@@ -199,6 +199,22 @@ fn find_css_comment_end(bytes: &[u8]) -> Option<usize> {
   None
 }
 
+const CSS_BYTE_CLASS: [u8; 256] = {
+  let mut t = [0u8; 256];
+  let mut i = 0usize;
+  while i < 256 {
+    let c = i as u8;
+    if matches!(c, b'/' | b'\\' | b'"' | b'\'' | b'@') {
+      t[i] = 3;
+    } else if c.is_ascii_alphanumeric() || c == b'-' {
+      let low = c.to_ascii_lowercase();
+      t[i] = if matches!(low, b'-' | b'b' | b'c' | b'd' | b'e' | b'i' | b'j' | b'u' | b'v') { 2 } else { 1 };
+    }
+    i += 1;
+  }
+  t
+};
+
 pub(crate) fn is_safe_head_style(css: &str) -> bool {
   let b = css.as_bytes();
   if memchr(0, b).is_some() {
@@ -206,6 +222,32 @@ pub(crate) fn is_safe_head_style(css: &str) -> bool {
   }
   let (mut spaced, mut stripped, mut has_comment, mut quote, mut i) = (CssTokenMatcher::new(), CssTokenMatcher::new(), false, 0u8, 0usize);
   while i < b.len() {
+    if quote == 0 && !has_comment && spaced.is_idle() {
+      loop {
+        if i >= b.len() {
+          return true;
+        }
+        match CSS_BYTE_CLASS[b[i] as usize] {
+          0 => i += 1,
+          1 => {
+            i += 1;
+            while i < b.len() && matches!(CSS_BYTE_CLASS[b[i] as usize], 1 | 2) {
+              i += 1;
+            }
+            if i < b.len() {
+              if CSS_BYTE_CLASS[b[i] as usize] == 0 {
+                i += 1;
+                continue;
+              }
+              spaced.ident_len = u8::MAX;
+              break;
+            }
+            return true;
+          }
+          _ => break,
+        }
+      }
+    }
     let c = b[i];
     if quote == 0 && c == b'/' && b.get(i + 1) == Some(&b'*') {
       if !has_comment {
@@ -316,7 +358,14 @@ macro_rules! preds { ($($v:vis fn $f:ident($a:ident) = $e:expr;)*) => {$( $v fn 
 preds!(
   fn is_allowed_fragment_attr(n) = is_ascii_lower!(n, b"alt" | b"class" | b"href" | b"id" | b"rel" | b"role" | b"src" | b"srcset" | b"target" | b"title");
   fn is_safe_url_scheme(s) = is_ascii_lower!(s, b"http" | b"https" | b"mailto" | b"tel");
-  pub fn is_void_tag(t) = is_ascii_lower!(t, b"area" | b"base" | b"br" | b"col" | b"embed" | b"hr" | b"img" | b"input" | b"link" | b"meta" | b"source" | b"track" | b"wbr");
+  pub fn is_void_tag(t) = match t.len() {
+    2 => t.eq_ignore_ascii_case("br") || t.eq_ignore_ascii_case("hr"),
+    3 => matches!(t.as_bytes()[0] | 0x20, b'c' | b'i' | b'w') && (t.eq_ignore_ascii_case("col") || t.eq_ignore_ascii_case("img") || t.eq_ignore_ascii_case("wbr")),
+    4 => matches!(t.as_bytes()[0] | 0x20, b'a' | b'b' | b'l' | b'm') && (t.eq_ignore_ascii_case("area") || t.eq_ignore_ascii_case("base") || t.eq_ignore_ascii_case("link") || t.eq_ignore_ascii_case("meta")),
+    5 => matches!(t.as_bytes()[0] | 0x20, b'e' | b'i' | b't') && (t.eq_ignore_ascii_case("embed") || t.eq_ignore_ascii_case("input") || t.eq_ignore_ascii_case("track")),
+    6 => t.eq_ignore_ascii_case("source"),
+    _ => false,
+  };
   pub fn is_raw_text_tag(t) = is_ascii_lower!(t, b"style" | b"script" | b"textarea" | b"title" | b"xmp" | b"noembed" | b"noframes" | b"plaintext");
   pub(crate) fn is_rawtext_or_rcdata_tag(t) = is_ascii_lower!(t, b"textarea" | b"style" | b"script" | b"title" | b"xmp" | b"iframe" | b"noembed" | b"noframes" | b"noscript" | b"plaintext");
   pub fn is_url_attr(n) = is_ascii_lower!(n, b"src" | b"href" | b"cite" | b"data" | b"action" | b"poster" | b"formaction" | b"xlink:href" | b"background");

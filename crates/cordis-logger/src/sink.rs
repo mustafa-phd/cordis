@@ -183,18 +183,20 @@ mod backend {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod backend {
+  use std::collections::VecDeque;
   use std::io::{self, BufWriter, Write};
   use std::sync::atomic::AtomicU64;
-  use std::sync::{OnceLock, mpsc as std_mpsc};
+  use std::sync::{Condvar, OnceLock, mpsc as std_mpsc};
   use std::thread;
   use std::time::{Duration, Instant};
 
   use super::*;
   use crate::level::LoggerType;
 
-  const WORKER_BUF_INIT_CAP: usize = 256;
+  const WORKER_BUF_INIT_CAP: usize = 512;
   const WORKER_BUF_MAX_RETAIN: usize = 64 * 1024;
   const WORKER_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+  const WORKER_TIMER_CHECK_MASK: u32 = 63;
 
   enum WorkerCmd<P = ()> {
     Write { msg: Arc<Message>, opts: FormatOptions, extra: P },
@@ -202,8 +204,19 @@ mod backend {
     FlushAsync,
     Shutdown,
   }
+  struct QueueState<P> {
+    queue: VecDeque<WorkerCmd<P>>,
+    closed: bool,
+    waiters_full: usize,
+  }
+  struct SharedQueue<P> {
+    cap: usize,
+    state: Mutex<QueueState<P>>,
+    not_empty: Condvar,
+    not_full: Condvar,
+  }
   struct WorkerHandle<P = ()> {
-    tx: std_mpsc::SyncSender<WorkerCmd<P>>,
+    q: Arc<SharedQueue<P>>,
     join: Mutex<Option<thread::JoinHandle<()>>>,
   }
   impl<P: Send + 'static> WorkerHandle<P> {
@@ -211,41 +224,65 @@ mod backend {
       name: &str, cap: usize, mut state: S, mut on_write: impl FnMut(&mut S, Arc<Message>, FormatOptions, P, &mut EncodeScratch) + Send + 'static,
       mut on_flush: impl FnMut(&mut S, bool) + Send + 'static,
     ) -> Result<Self, String> {
-      let (tx, rx) = std_mpsc::sync_channel(cap.max(1));
+      let cap = cap.max(1);
+      let q = Arc::new(SharedQueue {
+        cap,
+        state: Mutex::new(QueueState { queue: VecDeque::with_capacity(cap.min(1024)), closed: false, waiters_full: 0 }),
+        not_empty: Condvar::new(),
+        not_full: Condvar::new(),
+      });
+      let worker_q = Arc::clone(&q);
       let handle = thread::Builder::new()
         .name(name.to_owned())
         .spawn(move || {
           let mut scratch = EncodeScratch::new(WORKER_BUF_INIT_CAP);
+          let mut local: VecDeque<WorkerCmd<P>> = VecDeque::with_capacity(cap.min(1024));
           let mut dirty_since: Option<Instant> = None;
           let mut flush_now = |state: &mut S, dirty: &mut Option<Instant>, explicit: bool| {
             on_flush(state, explicit);
             *dirty = None;
           };
           'worker: loop {
-            let first = if let Some(since) = dirty_since {
-              let rem = WORKER_FLUSH_INTERVAL.saturating_sub(since.elapsed());
-              if rem.is_zero() {
-                flush_now(&mut state, &mut dirty_since, false);
-                continue;
-              }
-              match rx.recv_timeout(rem) {
-                Ok(cmd) => cmd,
-                Err(std_mpsc::RecvTimeoutError::Timeout) => {
-                  flush_now(&mut state, &mut dirty_since, false);
-                  continue;
+            {
+              let mut g = lock(&worker_q.state);
+              while g.queue.is_empty() && !g.closed {
+                if let Some(since) = dirty_since {
+                  let rem = WORKER_FLUSH_INTERVAL.saturating_sub(since.elapsed());
+                  if rem.is_zero() {
+                    drop(g);
+                    flush_now(&mut state, &mut dirty_since, false);
+                    g = lock(&worker_q.state);
+                    continue;
+                  }
+                  let (next_g, timeout_res) = worker_q.not_empty.wait_timeout(g, rem).unwrap_or_else(|e| e.into_inner());
+                  g = next_g;
+                  if timeout_res.timed_out() && g.queue.is_empty() && !g.closed {
+                    drop(g);
+                    flush_now(&mut state, &mut dirty_since, false);
+                    g = lock(&worker_q.state);
+                  }
+                } else {
+                  g = worker_q.not_empty.wait(g).unwrap_or_else(|e| e.into_inner());
                 }
-                Err(std_mpsc::RecvTimeoutError::Disconnected) => break 'worker,
               }
-            } else {
-              let Ok(cmd) = rx.recv() else { break 'worker };
-              cmd
-            };
-            for cmd in std::iter::once(first).chain(rx.try_iter()) {
+              if g.queue.is_empty() && g.closed {
+                break 'worker;
+              }
+              std::mem::swap(&mut g.queue, &mut local);
+              if g.waiters_full > 0 {
+                worker_q.not_full.notify_all();
+              }
+            }
+            let mut batch_writes: u32 = 0;
+            while let Some(cmd) = local.pop_front() {
               match cmd {
                 WorkerCmd::Write { msg, opts, extra } => {
                   on_write(&mut state, msg, opts, extra, &mut scratch);
                   scratch.maybe_shrink(WORKER_BUF_MAX_RETAIN);
-                  if dirty_since.get_or_insert_with(Instant::now).elapsed() >= WORKER_FLUSH_INTERVAL {
+                  batch_writes = batch_writes.wrapping_add(1);
+                  if dirty_since.is_none() {
+                    dirty_since = Some(Instant::now());
+                  } else if (batch_writes & WORKER_TIMER_CHECK_MASK) == 0 && dirty_since.is_some_and(|s| s.elapsed() >= WORKER_FLUSH_INTERVAL) {
                     flush_now(&mut state, &mut dirty_since, false);
                   }
                 }
@@ -256,32 +293,68 @@ mod backend {
                 WorkerCmd::FlushAsync => flush_now(&mut state, &mut dirty_since, false),
                 WorkerCmd::Shutdown => {
                   flush_now(&mut state, &mut dirty_since, true);
+                  let mut g = lock(&worker_q.state);
+                  g.closed = true;
+                  if g.waiters_full > 0 {
+                    worker_q.not_full.notify_all();
+                  }
                   break 'worker;
                 }
               }
+            }
+            if batch_writes > 0 && dirty_since.is_some_and(|s| s.elapsed() >= WORKER_FLUSH_INTERVAL) {
+              flush_now(&mut state, &mut dirty_since, false);
             }
           }
           if dirty_since.is_some() {
             on_flush(&mut state, true);
           }
+          let mut g = lock(&worker_q.state);
+          g.closed = true;
+          if g.waiters_full > 0 {
+            worker_q.not_full.notify_all();
+          }
         })
         .map_err(|e| format!("failed to spawn {name} worker: {e}"))?;
-      Ok(Self { tx, join: Mutex::new(Some(handle)) })
+      Ok(Self { q, join: Mutex::new(Some(handle)) })
     }
     fn send(&self, cmd: WorkerCmd<P>, mode: BackpressureMode, dropped: &AtomicU64, last_error: &ErrorSlot, label: &str) -> Result<(), String> {
-      let suffix = match mode {
-        BackpressureMode::Lossy => match self.tx.try_send(cmd) {
-          Ok(()) => return Ok(()),
-          Err(std_mpsc::TrySendError::Full(_)) => {
-            dropped.fetch_add(1, Ordering::Relaxed);
-            "queue full; record dropped"
+      let suffix = {
+        let mut g = lock(&self.q.state);
+        match mode {
+          BackpressureMode::Lossy => {
+            if g.closed {
+              "worker disconnected"
+            } else if g.queue.len() >= self.q.cap {
+              dropped.fetch_add(1, Ordering::Relaxed);
+              "queue full; record dropped"
+            } else {
+              let was_empty = g.queue.is_empty();
+              g.queue.push_back(cmd);
+              if was_empty {
+                self.q.not_empty.notify_one();
+              }
+              return Ok(());
+            }
           }
-          Err(std_mpsc::TrySendError::Disconnected(_)) => "worker disconnected",
-        },
-        BackpressureMode::Block => match self.tx.send(cmd) {
-          Ok(()) => return Ok(()),
-          Err(std_mpsc::SendError(_)) => "worker disconnected",
-        },
+          BackpressureMode::Block => {
+            while g.queue.len() >= self.q.cap && !g.closed {
+              g.waiters_full += 1;
+              g = self.q.not_full.wait(g).unwrap_or_else(|e| e.into_inner());
+              g.waiters_full -= 1;
+            }
+            if g.closed {
+              "worker disconnected"
+            } else {
+              let was_empty = g.queue.is_empty();
+              g.queue.push_back(cmd);
+              if was_empty {
+                self.q.not_empty.notify_one();
+              }
+              return Ok(());
+            }
+          }
+        }
       };
       let err = format!("{label} {suffix}");
       last_error.set(Some(err.clone()));
@@ -289,15 +362,44 @@ mod backend {
     }
     fn flush_blocking(&self) {
       let (ack_tx, ack_rx) = std_mpsc::sync_channel(1);
-      if self.tx.send(WorkerCmd::Flush(ack_tx)).is_ok() {
+      let pushed = {
+        let mut g = lock(&self.q.state);
+        if g.closed {
+          false
+        } else {
+          let was_empty = g.queue.is_empty();
+          g.queue.push_back(WorkerCmd::Flush(ack_tx));
+          if was_empty {
+            self.q.not_empty.notify_one();
+          }
+          true
+        }
+      };
+      if pushed {
         let _ = ack_rx.recv();
       }
     }
     fn flush_nonblocking(&self) {
-      let _ = self.tx.try_send(WorkerCmd::FlushAsync);
+      let mut g = lock(&self.q.state);
+      if !g.closed && g.queue.len() < self.q.cap {
+        let was_empty = g.queue.is_empty();
+        g.queue.push_back(WorkerCmd::FlushAsync);
+        if was_empty {
+          self.q.not_empty.notify_one();
+        }
+      }
     }
     fn shutdown_blocking(&self) {
-      let _ = self.tx.send(WorkerCmd::Shutdown);
+      {
+        let mut g = lock(&self.q.state);
+        if !g.closed {
+          let was_empty = g.queue.is_empty();
+          g.queue.push_back(WorkerCmd::Shutdown);
+          if was_empty {
+            self.q.not_empty.notify_one();
+          }
+        }
+      }
       if let Some(handle) = lock(&self.join).take() {
         let _ = handle.join();
       }
@@ -330,7 +432,7 @@ mod backend {
   }
   impl ConsoleSink {
     fn stdio() -> Self {
-      Self { out: BufWriter::new(io::stdout()), err: BufWriter::new(io::stderr()), out_slots: Vec::new(), err_slots: Vec::new() }
+      Self { out: BufWriter::with_capacity(64 * 1024, io::stdout()), err: BufWriter::with_capacity(64 * 1024, io::stderr()), out_slots: Vec::new(), err_slots: Vec::new() }
     }
     fn write_buf(&mut self, buf: &[u8], stderr: bool, slot: Arc<ErrorSlot>) {
       let (res, pending) = if stderr { (self.err.write_all(buf), &mut self.err_slots) } else { (self.out.write_all(buf), &mut self.out_slots) };

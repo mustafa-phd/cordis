@@ -171,7 +171,7 @@ mod file {
       let meta = file.metadata()?;
       let size = meta.len();
       let mtime_day = (size > 0).then(|| meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() / DAY_SECS)).flatten();
-      (self.file, self.size, self.day) = (Some(BufWriter::new(file)), size, override_day.or(self.day).or(mtime_day));
+      (self.file, self.size, self.day) = (Some(BufWriter::with_capacity(64 * 1024, file)), size, override_day.or(self.day).or(mtime_day));
       Ok(())
     }
     fn day_crossed(&mut self, msg_day: u64) -> bool {
@@ -292,13 +292,22 @@ mod file {
         &self.last_error,
         move |state, dirty, msg, bytes| {
           (|| -> io::Result<()> {
-            let (rec_len, cur_size, d) = (bytes.len() as u64, state.size, msg.ts / DAY_MS);
+            let (rec_len, cur_size) = (bytes.len() as u64, state.size);
             let over_size = |l| cur_size > 0 && cur_size.saturating_add(rec_len) > l;
-            let rotate = match rotation {
-              RotationPolicy::None => false,
-              RotationPolicy::Daily => state.day_crossed(d),
-              RotationPolicy::Size(l) => over_size(l),
-              RotationPolicy::DailyOrSize(l) => state.day_crossed(d) || over_size(l),
+            let (rotate, d) = match rotation {
+              RotationPolicy::None => (false, 0),
+              RotationPolicy::Daily => {
+                let d = msg.ts / DAY_MS;
+                (state.day_crossed(d), d)
+              }
+              RotationPolicy::Size(l) => {
+                let rot = over_size(l);
+                (rot, if rot { msg.ts / DAY_MS } else { 0 })
+              }
+              RotationPolicy::DailyOrSize(l) => {
+                let d = msg.ts / DAY_MS;
+                (state.day_crossed(d) || over_size(l), d)
+              }
             };
             if rotate {
               state.rotate(state.day.unwrap_or(d), d)?;
