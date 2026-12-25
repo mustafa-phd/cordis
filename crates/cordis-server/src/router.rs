@@ -832,7 +832,6 @@ pub(crate) enum RouteLookup<'a, E> {
 #[derive(Clone)]
 pub(crate) struct RouteTable<E> {
   exact: RouteMap<String, ExactPathEntry<E>>,
-  exact_len_mask: u64,
   dynamic_root: DynamicRadixNode<E>,
   dynamic_count: usize,
   all_methods: MaskCounts,
@@ -843,7 +842,6 @@ impl<E> Default for RouteTable<E> {
   fn default() -> Self {
     Self {
       exact: RouteMap::with_hasher(FastBuildHasher::default()),
-      exact_len_mask: 0,
       dynamic_root: DynamicRadixNode::default(),
       dynamic_count: 0,
       all_methods: MaskCounts::default(),
@@ -892,7 +890,6 @@ impl<E: Clone> RouteTable<E> {
         })
         .collect::<Vec<_>>()
         .join("/");
-      self.exact_len_mask |= 1u64 << key.len().min(63);
       let slot = self.exact.entry(key.clone()).or_insert_with(|| ExactPathEntry { bits: MaskCounts::default(), routes: Vec::new() });
       slot.bits.update(method_mask, true);
       insert_sorted(&mut slot.routes, compiled);
@@ -966,7 +963,6 @@ impl<E: Clone> RouteTable<E> {
       let protocol::RouteKind::Http { ref method } = desc.kind;
       self.all_methods.update(method_bit(method), false);
     }
-    let mut exact_emptied = false;
     for loc in locs {
       match loc {
         RouteLocation::Exact(key) => {
@@ -976,7 +972,6 @@ impl<E: Clone> RouteTable<E> {
             }
             if slot.routes.is_empty() {
               self.exact.remove(&key);
-              exact_emptied = true;
             }
           }
         }
@@ -986,9 +981,6 @@ impl<E: Clone> RouteTable<E> {
           }
         }
       }
-    }
-    if exact_emptied {
-      self.exact_len_mask = self.exact.keys().fold(0u64, |m, k| m | (1u64 << k.len().min(63)));
     }
     true
   }
