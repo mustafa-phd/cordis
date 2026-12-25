@@ -1,7 +1,6 @@
 use alloc::string::String;
 #[cfg(any(feature = "ledger", feature = "pqc"))]
 use alloc::string::ToString;
-#[cfg(any(feature = "ledger", feature = "pqc"))]
 use core::fmt;
 
 use crate::hash::Blake3Hash;
@@ -135,7 +134,6 @@ pub(crate) fn check_version(actual: u16, expected: u16, label: &str) -> Result<(
   (actual == expected).then_some(()).ok_or_else(|| version_err(actual, expected, label))
 }
 
-#[cfg(any(feature = "ledger", feature = "pqc"))]
 pub(crate) fn de_bounded_seq<'de, T: serde::Deserialize<'de>, D: serde::Deserializer<'de>>(d: D, max: usize, kind: &'static str) -> Result<alloc::vec::Vec<T>, D::Error> {
   struct SeqVisitor<T>(usize, &'static str, core::marker::PhantomData<T>);
   impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for SeqVisitor<T> {

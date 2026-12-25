@@ -8,7 +8,11 @@ use crate::hash::{BLAKE3_HASH_LEN, Blake3Hash, blake3_hash};
 
 const MERKLE_LEAF_PREFIX: u8 = 0x00;
 const MERKLE_NODE_PREFIX: u8 = 0x01;
-const MAX_MERKLE_PROOF_LEN: usize = 64;
+pub(crate) const MAX_MERKLE_PROOF_LEN: usize = 64;
+
+fn de_bounded_proof_hashes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Blake3Hash>, D::Error> {
+  crate::error::de_bounded_seq(d, MAX_MERKLE_PROOF_LEN, "merkle proof hashes")
+}
 
 const MERKLE_EMPTY_ROOT: Blake3Hash = Blake3Hash::from_bytes([
   0xaf, 0x13, 0x49, 0xb9, 0xf5, 0xf9, 0xa1, 0xa6, 0xa0, 0x40, 0x4d, 0xea, 0x36, 0xdc, 0xc9, 0x49, 0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7, 0xcc, 0x9a, 0x93, 0xca, 0xe4, 0x1f, 0x32, 0x62,
@@ -56,6 +60,15 @@ pub struct MerkleFrontier {
 impl MerkleFrontier {
   pub const fn new() -> Self {
     Self { size: 0, peaks: Vec::new() }
+  }
+
+  #[cfg(feature = "ledger")]
+  pub(crate) fn from_parts(size: u64, peaks: Vec<Blake3Hash>) -> Result<Self, IntegrityError> {
+    let expected = size.count_ones() as usize;
+    if peaks.len() != expected {
+      return Err(IntegrityError::Serialization(alloc::format!("merkle frontier peak count mismatch: expected {expected} for size {size}, got {}", peaks.len())));
+    }
+    Ok(Self { size, peaks })
   }
 
   #[inline]
@@ -132,6 +145,7 @@ impl MerkleFrontier {
 pub struct MerkleInclusionProof {
   pub leaf_index: u64,
   pub tree_size: u64,
+  #[serde(deserialize_with = "de_bounded_proof_hashes")]
   pub hashes: Vec<Blake3Hash>,
 }
 
@@ -183,6 +197,7 @@ pub fn verify_inclusion(proof: &MerkleInclusionProof, entry_hash: &Blake3Hash, r
 pub struct MerkleConsistencyProof {
   pub old_size: u64,
   pub new_size: u64,
+  #[serde(deserialize_with = "de_bounded_proof_hashes")]
   pub hashes: Vec<Blake3Hash>,
 }
 
