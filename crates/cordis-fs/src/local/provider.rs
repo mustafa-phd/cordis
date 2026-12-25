@@ -4,7 +4,7 @@ use super::{
   io_util::{Op, assert_file, denied, io_err, ms_to_system_time, not_dir, to_entry_owned, to_path, to_version},
   ops::{
     CHUNK, READ_BATCH_CHUNKS, READDIR_BATCH, batched_stream, copy_sync, ensure_dir_stats, hard_link_sync, mkdir_sync, open_for_write, open_local, read_chunk_std, read_dir_batch, read_link_sync,
-    rename_sync, resolve_and_stat_with_root, spawn_fs, stat_sync, stream_write_chunks, symlink_sync, unlink_if_inode,
+    read_to_eof_std, rename_sync, resolve_and_stat_with_root, spawn_fs, stat_sync, stream_write_chunks, symlink_sync, unlink_if_inode,
   },
   safe_open::SafeOpenOptions,
   watcher::watch_path,
@@ -116,11 +116,7 @@ impl FsProvider for LocalFs {
         assert_file(t, &url)?;
         let e = super::io_util::to_entry(&p);
         let (mut sf, meta) = open_local(&e, ctx.primary_root(), Some(&roots), &url, Op::Read, SafeOpenOptions::read_only(), None)?;
-        let len = usize::try_from(meta.len()).unwrap_or(0);
-        if len == 0 {
-          return Ok(Vec::new());
-        }
-        read_chunk_std(&mut sf, len, &url)
+        read_to_eof_std(&mut sf, meta.len(), &url)
       })
       .await
     })
@@ -133,38 +129,39 @@ impl FsProvider for LocalFs {
       let (start, end, im) = (opts.start.unwrap_or(0).max(0) as u64, opts.end.map(|e| e.max(0) as u64), opts.if_match);
       let (ver, first, cont, url) = spawn_fs(move || {
         let (mut sf, meta) = open_local(&p, ctx.primary_root(), Some(&roots), &url, Op::Read, SafeOpenOptions::read_only(), im.as_deref())?;
-        let (ver, rem) = (Some(to_version(&meta)), end.map_or(meta.len(), |e| e.min(meta.len())).saturating_sub(start));
-        if rem == 0 {
+        let (ver, rem) = (Some(to_version(&meta)), end.map(|e| e.saturating_sub(start)));
+        if rem == Some(0) {
           return Ok((ver, Vec::new(), None, url));
         }
         if start > 0 {
           sf.seek(SeekFrom::Start(start)).map_err(|e| io_err(e, &url, Op::Read))?;
         }
-        let to_read = rem.min(CHUNK as u64) as usize;
+        let to_read = rem.map_or(CHUNK, |r| r.min(CHUNK as u64) as usize);
         let buf = read_chunk_std(&mut sf, to_read, &url)?;
-        let (n, rem_after) = (buf.len(), rem.saturating_sub(buf.len() as u64));
-        Ok((ver, buf, (rem_after > 0 && n == to_read).then_some((sf, rem_after)), url))
+        let (n, rem_after) = (buf.len(), rem.map(|r| r.saturating_sub(buf.len() as u64)));
+        Ok((ver, buf, (n == to_read && rem_after != Some(0)).then_some((sf, rem_after)), url))
       })
       .await?;
       let Some((sf, rem)) = cont else { return Ok(ReadResult { stream: crate::bytes_stream(first), version: ver }) };
       let rest = batched_stream((sf, rem), VecDeque::from([Ok(first)]), url, |(mut sf, mut rem), u| {
         let (mut batch, mut eof) = (VecDeque::with_capacity(READ_BATCH_CHUNKS), false);
         for _ in 0..READ_BATCH_CHUNKS {
-          let to_read = rem.min(CHUNK as u64) as usize;
+          let to_read = rem.map_or(CHUNK, |r| r.min(CHUNK as u64) as usize);
           if to_read == 0 {
             break;
           }
           let buf = read_chunk_std(&mut sf, to_read, u)?;
           let n = buf.len();
           if n > 0 {
-            (rem, _) = (rem.saturating_sub(n as u64), batch.push_back(Ok(buf)));
+            rem = rem.map(|r| r.saturating_sub(n as u64));
+            batch.push_back(Ok(buf));
           }
           if n < to_read {
             eof = true;
             break;
           }
         }
-        Ok((batch, (!eof && rem > 0).then_some((sf, rem))))
+        Ok((batch, (!eof && rem != Some(0)).then_some((sf, rem))))
       });
       Ok(ReadResult { stream: rest, version: ver })
     })

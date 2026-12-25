@@ -327,6 +327,16 @@ pub(super) fn read_dir_batch(iter: &mut cap_std::fs::ReadDir, is_conf: bool, url
   (out, false)
 }
 
+pub(super) fn read_to_eof_std(sf: &mut std::fs::File, size_hint: u64, url: &Url) -> FsResult<Vec<u8>> {
+  let cap = usize::try_from(size_hint).ok().and_then(|n| n.checked_add(1)).ok_or_else(|| fserr(FsErrorCode::Unknown, url, format!("file size {size_hint} exceeds addressable memory")))?;
+  let mut buf = Vec::new();
+  if size_hint > 0 {
+    buf.try_reserve(cap).map_err(|e| fserr(FsErrorCode::Unknown, url, format!("failed to allocate read buffer: {e}")))?;
+  }
+  sf.read_to_end(&mut buf).map_err(|e| io_err(e, url, Op::Read))?;
+  Ok(buf)
+}
+
 pub(super) fn read_chunk_std(sf: &mut std::fs::File, to_read: usize, url: &Url) -> FsResult<Vec<u8>> {
   let mut buf = vec![0u8; to_read];
   let mut filled = 0;

@@ -537,7 +537,7 @@ impl Fs {
     let mut out = Vec::with_capacity(urls.len());
     for (m, root, start, end) in runs {
       let slice = &urls[start..end];
-      if self.policy.is_some() && m.provider.supported_ops().realpath && root.is_none() {
+      if self.policy.is_some() && m.provider.supported_ops().realpath && (root.is_none() || !m.provider.capabilities().local_confinement) {
         let (mut pre, mut dispatch) = (Vec::with_capacity(slice.len()), Vec::with_capacity(slice.len()));
         for u in slice {
           pre.push(resolve_policy_url_with(self.policy.as_deref(), &m, u, FsPermissionSet::READ, "resolve_and_stat_batch", opts.follow || is_trailing_dir(u)).await.map(|c| dispatch.push(c)));
