@@ -1,0 +1,263 @@
+use std::hint::black_box;
+use std::time::{Duration, Instant};
+
+use cordis_spec::schema::SchemaType;
+use cordis_spec::value::{ConfigObject, ConfigValue, deep_equal};
+
+fn bench(name: &str, iters: u32, mut f: impl FnMut()) {
+  // Warmup
+  for _ in 0..(iters / 10).max(1) {
+    f();
+  }
+  const SAMPLES: usize = 7;
+  let mut times = [Duration::ZERO; SAMPLES];
+  for slot in &mut times {
+    let start = Instant::now();
+    for _ in 0..iters {
+      f();
+    }
+    *slot = start.elapsed();
+  }
+  times.sort_unstable();
+  let median = times[SAMPLES / 2];
+  let ns_per_op = median.as_secs_f64() * 1e9 / f64::from(iters);
+  println!("{name:<36} {ns_per_op:>10.1} ns/op  (median of {SAMPLES} x {iters})");
+}
+
+fn make_rich_schema() -> SchemaType {
+  let item = SchemaType::object()
+    .required_field("id", SchemaType::String { min_len: Some(1), max_len: Some(64), one_of: None })
+    .required_field("kind", SchemaType::one_of((0..32).map(|i| format!("kind_{i:02}"))))
+    .required_field("port", SchemaType::integer_range(Some(1), Some(65535)))
+    .required_field("ratio", SchemaType::number_range(Some(0.0), Some(1.0)))
+    .required_field("enabled", SchemaType::boolean())
+    .optional_field("tag", SchemaType::string())
+    .field_with_default("retries", SchemaType::integer_range(Some(0), Some(10)), ConfigValue::Int(3))
+    .field_with_default("mode", SchemaType::one_of(["fast", "safe", "strict"]), ConfigValue::String("safe".into()))
+    .build();
+
+  let variants: Vec<SchemaType> = (0..16)
+    .map(|i| {
+      SchemaType::object()
+        .required_field("type", SchemaType::one_of([format!("variant_{i:02}")]))
+        .required_field("payload", SchemaType::integer_range(Some(0), Some(100_000)))
+        .field_with_default("priority", SchemaType::integer_range(Some(0), Some(10)), ConfigValue::Int(1))
+        .build()
+    })
+    .collect();
+
+  SchemaType::object()
+    .required_field("name", SchemaType::String { min_len: Some(1), max_len: Some(128), one_of: None })
+    .required_field("items", SchemaType::array(item).max_items(500).build())
+    .required_field("event", SchemaType::Union { variants })
+    .optional_field("labels", SchemaType::map(SchemaType::string()))
+    .field_with_default("version", SchemaType::integer_range(Some(1), Some(99)), ConfigValue::Int(1))
+    .build()
+}
+
+fn make_obj_schema(n: usize, with_defaults: bool) -> SchemaType {
+  let mut b = SchemaType::object();
+  for i in 0..n {
+    let k = format!("field_{i:03}");
+    if with_defaults && i % 2 == 1 {
+      b = b.field_with_default(&k, SchemaType::integer_range(Some(0), Some(100_000)), ConfigValue::Int(i as i64));
+    } else if i % 3 == 0 {
+      b = b.required_field(&k, SchemaType::String { min_len: Some(1), max_len: Some(64), one_of: None });
+    } else if i % 3 == 1 {
+      b = b.required_field(&k, SchemaType::integer_range(Some(0), Some(100_000)));
+    } else {
+      b = b.required_field(&k, SchemaType::boolean());
+    }
+  }
+  b.build()
+}
+
+fn make_obj_val(n: usize, skip_odd: bool) -> ConfigValue {
+  let mut entries = Vec::with_capacity(n);
+  for i in 0..n {
+    if skip_odd && i % 2 == 1 {
+      continue;
+    }
+    let k = format!("field_{i:03}");
+    let v = if i % 3 == 0 {
+      ConfigValue::String(format!("value_{i:03}"))
+    } else if i % 3 == 1 {
+      ConfigValue::Int(i as i64 * 7)
+    } else {
+      ConfigValue::Bool(i % 2 == 0)
+    };
+    entries.push((k, v));
+  }
+  ConfigValue::object(entries)
+}
+
+fn make_json_schema_with_refs() -> ConfigValue {
+  let mut defs = Vec::new();
+  for i in 0..16 {
+    let mut props = Vec::new();
+    props.push(("id".into(), ConfigValue::object(vec![("type".into(), ConfigValue::String("string".into())), ("minLength".into(), ConfigValue::Int(1))])));
+    props.push(("count".into(), ConfigValue::object(vec![("type".into(), ConfigValue::String("integer".into())), ("minimum".into(), ConfigValue::Int(0))])));
+    if i > 0 {
+      props.push(("prev".into(), ConfigValue::object(vec![("$ref".into(), ConfigValue::String(format!("#/$defs/Node{}", i - 1)))])));
+    }
+    let def = ConfigValue::object(vec![
+      ("type".into(), ConfigValue::String("object".into())),
+      ("properties".into(), ConfigValue::object(props)),
+      ("required".into(), ConfigValue::Array(vec![ConfigValue::String("id".into()), ConfigValue::String("count".into())])),
+      ("additionalProperties".into(), ConfigValue::Bool(false)),
+    ]);
+    defs.push((format!("Node{i}"), def));
+  }
+  let mut root_props = Vec::new();
+  for i in 0..16 {
+    root_props.push((format!("n{i}"), ConfigValue::object(vec![("$ref".into(), ConfigValue::String(format!("#/$defs/Node{i}")))])));
+  }
+  ConfigValue::object(vec![
+    ("$schema".into(), ConfigValue::String("https://json-schema.org/draft/2020-12/schema".into())),
+    ("type".into(), ConfigValue::String("object".into())),
+    ("$defs".into(), ConfigValue::object(defs)),
+    ("properties".into(), ConfigValue::object(root_props)),
+    ("additionalProperties".into(), ConfigValue::Bool(false)),
+  ])
+}
+
+#[test]
+#[ignore]
+fn run_perf_benchmarks() {
+  // 1-3: ConfigObject operations
+  let small_entries: Vec<(String, ConfigValue)> = (0..5).map(|i| (format!("k{i}"), ConfigValue::Int(i))).collect();
+  let small_obj = ConfigObject::from_entries(small_entries);
+  bench("value_object_lookup_small", 500_000, || {
+    black_box(small_obj.get(black_box("k3")));
+    black_box(small_obj.get(black_box("missing")));
+  });
+
+  let large_entries: Vec<(String, ConfigValue)> = (0..64).map(|i| (format!("field_{i:03}"), ConfigValue::Int(i))).collect();
+  let large_obj = ConfigObject::from_entries(large_entries.clone());
+  let lookup_keys: Vec<String> = (0..16).map(|i| format!("field_{:03}", i * 4)).collect();
+  bench("value_object_lookup_large_16", 100_000, || {
+    for k in &lookup_keys {
+      black_box(large_obj.get(black_box(k.as_str())));
+    }
+    black_box(large_obj.get(black_box("not_present")));
+  });
+
+  bench("value_object_from_entries_64", 10_000, || {
+    black_box(ConfigObject::from_entries(black_box(large_entries.clone())));
+  });
+
+  // 4-5: deep_equal
+  let eq_a = ConfigValue::object((0..32).map(|i| (format!("k_{i:02}"), make_obj_val(8, false))).collect::<Vec<_>>());
+  let eq_b = eq_a.clone();
+  let mut rev_entries: Vec<(String, ConfigValue)> = eq_a.as_object().unwrap().to_vec();
+  rev_entries.reverse();
+  let eq_rev = ConfigValue::object(rev_entries);
+
+  bench("value_deep_equal_same_order", 20_000, || {
+    black_box(deep_equal(black_box(&eq_a), black_box(&eq_b)));
+  });
+  bench("value_deep_equal_rev_order", 20_000, || {
+    black_box(deep_equal(black_box(&eq_a), black_box(&eq_rev)));
+  });
+
+  // 6: postcard roundtrip
+  let serde_val = make_obj_val(32, false);
+  bench("value_postcard_roundtrip_32", 10_000, || {
+    let bytes = postcard::to_allocvec(black_box(&serde_val)).unwrap();
+    let decoded: ConfigValue = postcard::from_bytes(black_box(&bytes)).unwrap();
+    black_box(decoded);
+  });
+
+  // 7: SchemaType::compile
+  let rich_schema = make_rich_schema();
+  bench("schema_compile_rich", 5_000, || {
+    black_box(black_box(&rich_schema).compile());
+  });
+
+  // 8-9: CompiledSchema::validate object (16 and 96 fields)
+  let obj16_schema = make_obj_schema(16, false);
+  let obj16_compiled = obj16_schema.compile();
+  let obj16_val = make_obj_val(16, false);
+  bench("compiled_validate_obj_16", 100_000, || {
+    black_box(obj16_compiled.validate(black_box(&obj16_val))).unwrap();
+  });
+
+  let obj96_schema = make_obj_schema(96, false);
+  let obj96_compiled = obj96_schema.compile();
+  let obj96_val = make_obj_val(96, false);
+  bench("compiled_validate_obj_96", 20_000, || {
+    black_box(obj96_compiled.validate(black_box(&obj96_val))).unwrap();
+  });
+
+  // 10: CompiledSchema::validate array of 1000 ints
+  let arr_int_schema = SchemaType::array(SchemaType::integer_range(Some(0), Some(10_000))).max_items(2000).build();
+  let arr_int_compiled = arr_int_schema.compile();
+  let arr_int_val = ConfigValue::Array((0..1000).map(ConfigValue::Int).collect());
+  bench("compiled_validate_arr_1000_ints", 10_000, || {
+    black_box(arr_int_compiled.validate(black_box(&arr_int_val))).unwrap();
+  });
+
+  // 11: CompiledSchema::validate array of 200 objects (8 fields each)
+  let arr_obj_schema = SchemaType::array(make_obj_schema(8, false)).build();
+  let arr_obj_compiled = arr_obj_schema.compile();
+  let arr_obj_val = ConfigValue::Array((0..200).map(|_| make_obj_val(8, false)).collect());
+  bench("compiled_validate_arr_200_objs", 2_000, || {
+    black_box(arr_obj_compiled.validate(black_box(&arr_obj_val))).unwrap();
+  });
+
+  // 12: CompiledSchema::validate 64-variant tagged union
+  let tagged_variants: Vec<SchemaType> =
+    (0..64).map(|i| SchemaType::object().required_field("kind", SchemaType::one_of([format!("v{i:02}")])).required_field("val", SchemaType::integer_range(Some(0), Some(1000))).build()).collect();
+  let tagged_compiled = SchemaType::Union { variants: tagged_variants }.compile();
+  let tagged_val = ConfigValue::object(vec![("kind".into(), ConfigValue::String("v57".into())), ("val".into(), ConfigValue::Int(42))]);
+  bench("compiled_validate_tagged_union_64", 200_000, || {
+    black_box(tagged_compiled.validate(black_box(&tagged_val))).unwrap();
+  });
+
+  // 13: CompiledSchema::validate untagged 5-variant OneOf
+  let untagged_compiled = SchemaType::OneOf {
+    variants: vec![SchemaType::boolean(), SchemaType::integer_range(Some(0), Some(1000)), SchemaType::string(), SchemaType::array(SchemaType::integer()).build(), make_obj_schema(4, false)],
+  }
+  .compile();
+  let untagged_val = ConfigValue::Int(500);
+  bench("compiled_validate_untagged_oneof", 200_000, || {
+    black_box(untagged_compiled.validate(black_box(&untagged_val))).unwrap();
+  });
+
+  // 14: CompiledSchema::validate 32-value string one_of
+  let enum_compiled = SchemaType::one_of((0..32).map(|i| format!("option_{i:02}"))).compile();
+  let enum_val = ConfigValue::String("option_27".into());
+  bench("compiled_validate_str_enum_32", 500_000, || {
+    black_box(enum_compiled.validate(black_box(&enum_val))).unwrap();
+  });
+
+  // 15: CompiledSchema::resolve with defaults
+  let def_schema = make_obj_schema(16, true);
+  let def_compiled = def_schema.compile();
+  let def_input = make_obj_val(16, true);
+  bench("compiled_resolve_obj_16_defs", 50_000, || {
+    black_box(def_compiled.resolve(black_box(&def_input))).unwrap();
+  });
+
+  // 16: CompiledSchema::resolve with NO defaults (200 objects)
+  bench("compiled_resolve_arr_200_no_defs", 2_000, || {
+    black_box(arr_obj_compiled.resolve(black_box(&arr_obj_val))).unwrap();
+  });
+
+  // 17-18: Uncompiled SchemaType::validate & resolve
+  bench("uncompiled_validate_arr_200_objs", 1_000, || {
+    black_box(arr_obj_schema.validate(black_box(&arr_obj_val))).unwrap();
+  });
+  bench("uncompiled_resolve_obj_16_defs", 20_000, || {
+    black_box(def_schema.resolve(black_box(&def_input))).unwrap();
+  });
+
+  // 19-20: JSON Schema import & emission
+  let json_schema_doc = make_json_schema_with_refs();
+  bench("schema_from_json_schema_refs", 5_000, || {
+    black_box(SchemaType::from_json_schema(black_box(&json_schema_doc))).unwrap();
+  });
+  bench("schema_to_json_schema_rich", 5_000, || {
+    black_box(rich_schema.to_json_schema(Some("Rich"), Some("Benchmark schema")));
+  });
+}
