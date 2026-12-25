@@ -201,8 +201,7 @@ impl TemplateService {
   pub(crate) fn request_render_options(&self) -> Result<RenderOptions, TemplateError> {
     self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))
   }
-  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-  pub(crate) fn render_entry_inline(&self, entry: &ResolvedEntry, props: &HashMap<String, TemplateValue>) -> Result<String, TemplateError> {
+  fn eval_entry(&self, entry: &ResolvedEntry, props: &HashMap<String, TemplateValue>, cancel: Option<&Arc<AtomicBool>>) -> Result<String, TemplateError> {
     let hosts = self.hosts.load();
     let ctx = EvalCtx {
       components: &entry.graph.components,
@@ -211,9 +210,13 @@ impl TemplateService {
       max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH,
       async_slots: None,
       scoped_components: Some(&entry.graph.scoped),
-      cancel: None,
+      cancel,
     };
     eval_to_string(&entry.tpl, props, ctx)
+  }
+  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+  pub(crate) fn render_entry_inline(&self, entry: &ResolvedEntry, props: &HashMap<String, TemplateValue>) -> Result<String, TemplateError> {
+    self.eval_entry(entry, props, None)
   }
   pub(crate) fn build_render_context(&self, resolved: &ResolvedGraph) -> Result<RenderContext, TemplateError> {
     let opts = self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))?;
@@ -227,17 +230,7 @@ impl TemplateService {
       return Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()));
     }
     let entry = self.resolve_for_render(path, namespace)?;
-    let hosts = self.hosts.load();
-    let ctx = EvalCtx {
-      components: &entry.graph.components,
-      hosts: &hosts,
-      limits: self.limits,
-      max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH,
-      async_slots: None,
-      scoped_components: Some(&entry.graph.scoped),
-      cancel,
-    };
-    Ok(TemplateResponse { digest: entry.tpl.hash, html: eval_to_string(&entry.tpl, props, ctx)? })
+    Ok(TemplateResponse { digest: entry.tpl.hash, html: self.eval_entry(&entry, props, cancel)? })
   }
   #[cfg(not(target_arch = "wasm32"))]
   fn render_buffered_with_permit(

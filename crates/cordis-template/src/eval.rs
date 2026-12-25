@@ -524,51 +524,23 @@ where
           let pre = la.alloc_weight_capped(rem).saturating_add(ra.alloc_weight_capped(rem));
           budget.charge_alloc(pre, sp)?;
           let s = match (l, r) {
-            (EvalVal::Owned(TemplateValue::String(mut a)), EvalVal::Owned(TemplateValue::String(b))) => {
-              a.push_str(&b);
-              a
-            }
-            (EvalVal::Owned(TemplateValue::String(mut a)), EvalVal::Borrowed(TemplateValue::String(b))) => {
-              a.push_str(b);
-              a
-            }
-            (EvalVal::Borrowed(TemplateValue::String(a)), EvalVal::Borrowed(TemplateValue::String(b))) => {
-              let mut s = String::with_capacity(a.len() + b.len());
-              s.push_str(a);
-              s.push_str(b);
-              s
-            }
-            (EvalVal::Borrowed(TemplateValue::String(a)), EvalVal::Owned(TemplateValue::String(b))) => {
-              let mut s = String::with_capacity(a.len() + b.len());
-              s.push_str(a);
-              s.push_str(&b);
-              s
-            }
             (EvalVal::Owned(TemplateValue::String(mut a)), r) => {
               push_template_val(&mut a, r.as_ref());
               a
             }
-            (l, r) => match (l.as_ref(), r.as_ref()) {
-              (TemplateValue::String(a), TemplateValue::String(b)) => {
-                let mut s = String::with_capacity(a.len() + b.len());
-                s.push_str(a);
-                s.push_str(b);
-                s
-              }
-              (TemplateValue::String(a), rv) => {
-                let mut s = String::with_capacity(a.len() + 20);
-                s.push_str(a);
-                push_template_val(&mut s, rv);
-                s
-              }
-              (lv, TemplateValue::String(b)) => {
-                let mut s = String::with_capacity(b.len() + 20);
-                push_template_val(&mut s, lv);
-                s.push_str(b);
-                s
-              }
-              _ => unreachable!(),
-            },
+            (l, r) => {
+              let (lv, rv) = (l.as_ref(), r.as_ref());
+              let cap = match (lv, rv) {
+                (TemplateValue::String(a), TemplateValue::String(b)) => a.len() + b.len(),
+                (TemplateValue::String(a), _) => a.len() + 20,
+                (_, TemplateValue::String(b)) => b.len() + 20,
+                _ => unreachable!(),
+              };
+              let mut s = String::with_capacity(cap);
+              push_template_val(&mut s, lv);
+              push_template_val(&mut s, rv);
+              s
+            }
           };
           charge_extra(budget, s.len(), pre, sp)?;
           TemplateValue::String(s)

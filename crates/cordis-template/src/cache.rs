@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component as PathComp, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use arc_swap::ArcSwapOption;
 use cordis_core::chain::{Chain, Key as ChainKey};
@@ -12,43 +12,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::compiler::TemplateCompiler;
 use crate::error::TemplateError;
-use crate::ir::{CompiledTemplate, ComponentLibrary, PropSchema, compute_template_hash};
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-use crate::ir::{DEFAULT_MAX_COMPONENT_DEPTH, ExprNode, IrOp};
+use crate::ir::DEFAULT_MAX_COMPONENT_DEPTH;
+use crate::ir::{CompiledTemplate, ComponentLibrary, PropSchema, compute_template_hash};
 use crate::render::{ScopedByPath, ScopedComponents};
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 const INLINE_RENDER_MAX_BYTES: usize = 16 * 1024;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 const INLINE_RENDER_MAX_OPS: usize = 256;
-
-#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-fn tpl_has_loop_or_call(tpl: &CompiledTemplate) -> bool {
-  if tpl.exprs.iter().any(|n| matches!(n, ExprNode::Call { .. })) {
-    return true;
-  }
-  let mut stack: Vec<&IrOp> = tpl.ops.iter().collect();
-  while let Some(op) = stack.pop() {
-    match op {
-      IrOp::Loop { .. } => return true,
-      IrOp::SanitizedAttr { parts, .. } | IrOp::GuardedAttr { parts, .. } => stack.extend(parts.iter()),
-      IrOp::Conditional { branches, else_ops } => {
-        for (_, _, bops) in branches {
-          stack.extend(bops.iter());
-        }
-        stack.extend(else_ops.iter());
-      }
-      IrOp::SlotOutlet { fallback, .. } => stack.extend(fallback.iter()),
-      IrOp::ComponentCall { slots, .. } => {
-        for sops in slots.values() {
-          stack.extend(sops.iter());
-        }
-      }
-      IrOp::StaticHtml(_) | IrOp::TextExpr { .. } | IrOp::RawExpr { .. } => {}
-    }
-  }
-  false
-}
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 fn resolve_component<'a>(graph: &'a ResolvedGraph, cur_path: Option<&Path>, name: &str) -> Option<(Option<&'a Path>, &'a CompiledTemplate)> {
@@ -81,48 +53,30 @@ impl<'a> InlineAnalyzer<'a> {
     if self.active_stack.len() > DEFAULT_MAX_COMPONENT_DEPTH || self.active_stack.contains(&ptr) {
       return false;
     }
+    let summary = &tpl.inline_summary;
+    if summary.has_host_call || summary.has_loop {
+      return false;
+    }
     self.total_bytes = self.total_bytes.saturating_add(tpl.estimated_size);
-    if self.total_bytes > INLINE_RENDER_MAX_BYTES || tpl.exprs.iter().any(|n| matches!(n, ExprNode::Call { .. })) {
+    self.total_ops = self.total_ops.saturating_add(summary.op_count);
+    if self.total_bytes > INLINE_RENDER_MAX_BYTES || self.total_ops > INLINE_RENDER_MAX_OPS {
       return false;
     }
     self.checked.insert(ptr);
     self.active_stack.push(ptr);
-    let ok = self.visit_ops(cur_path, &tpl.ops);
-    self.active_stack.pop();
-    ok
-  }
-  fn visit_ops(&mut self, cur_path: Option<&'a Path>, ops: &'a [IrOp]) -> bool {
-    let mut stack: Vec<&'a IrOp> = ops.iter().rev().collect();
-    while let Some(op) = stack.pop() {
-      self.total_ops = self.total_ops.saturating_add(1);
-      if self.total_ops > INLINE_RENDER_MAX_OPS {
-        return false;
-      }
-      match op {
-        IrOp::Loop { .. } => return false,
-        IrOp::SanitizedAttr { parts, .. } | IrOp::GuardedAttr { parts, .. } => stack.extend(parts.iter().rev()),
-        IrOp::Conditional { branches, else_ops } => {
-          stack.extend(else_ops.iter().rev());
-          for (_, _, bops) in branches.iter().rev() {
-            stack.extend(bops.iter().rev());
-          }
-        }
-        IrOp::SlotOutlet { fallback, .. } => stack.extend(fallback.iter().rev()),
-        IrOp::ComponentCall { name, slots, .. } => {
-          for sops in slots.values() {
-            stack.extend(sops.iter().rev());
-          }
-          let Some((child_path, child_tpl)) = resolve_component(self.graph, cur_path, name) else {
-            return false;
-          };
-          if !self.visit_tpl(child_path, child_tpl) {
-            return false;
-          }
-        }
-        IrOp::StaticHtml(_) | IrOp::TextExpr { .. } | IrOp::RawExpr { .. } => {}
+    let mut ok = true;
+    for name in &summary.component_calls {
+      let Some((child_path, child_tpl)) = resolve_component(self.graph, cur_path, name) else {
+        ok = false;
+        break;
+      };
+      if !self.visit_tpl(child_path, child_tpl) {
+        ok = false;
+        break;
       }
     }
-    true
+    self.active_stack.pop();
+    ok
   }
 }
 
@@ -133,13 +87,13 @@ fn is_inline_safe(tpl: &CompiledTemplate, graph: &ResolvedGraph) -> bool {
     return false;
   }
   for comp in graph.components.values() {
-    if analyzer.checked.insert(std::ptr::from_ref(comp.as_ref())) && tpl_has_loop_or_call(comp) {
+    if analyzer.checked.insert(std::ptr::from_ref(comp.as_ref())) && (comp.inline_summary.has_host_call || comp.inline_summary.has_loop) {
       return false;
     }
   }
   for scope in graph.scoped.by_path.values() {
     for (_, comp) in scope.values() {
-      if analyzer.checked.insert(std::ptr::from_ref(comp.as_ref())) && tpl_has_loop_or_call(comp) {
+      if analyzer.checked.insert(std::ptr::from_ref(comp.as_ref())) && (comp.inline_summary.has_host_call || comp.inline_summary.has_loop) {
         return false;
       }
     }
@@ -264,6 +218,92 @@ impl ResolvedShard {
   }
 }
 
+type FlightKey = (Arc<Path>, Option<Arc<Path>>);
+type EntryFlightTable = FlightTable<FlightKey, Result<Arc<ResolvedEntry>, TemplateError>>;
+
+enum FlightOutcome<V> {
+  Done(V),
+  Panicked,
+}
+
+struct FlightCall<V> {
+  state: Mutex<Option<FlightOutcome<V>>>,
+  cvar: Condvar,
+}
+
+struct FlightTable<K, V> {
+  in_flight: Mutex<HashMap<K, Arc<FlightCall<V>>>>,
+}
+impl<K, V> Default for FlightTable<K, V> {
+  fn default() -> Self {
+    Self { in_flight: Mutex::new(HashMap::new()) }
+  }
+}
+impl<K: Eq + std::hash::Hash + Clone, V: Clone> FlightTable<K, V> {
+  fn run(&self, key: K, mut compute: impl FnMut() -> V) -> V {
+    struct LeaderGuard<'a, K: Eq + std::hash::Hash, V> {
+      table: &'a FlightTable<K, V>,
+      key: Option<K>,
+      call: Arc<FlightCall<V>>,
+      completed: bool,
+    }
+    impl<K: Eq + std::hash::Hash, V> Drop for LeaderGuard<'_, K, V> {
+      fn drop(&mut self) {
+        if !self.completed {
+          if let Some(k) = self.key.take() {
+            let mut map = lock::lock(&self.table.in_flight);
+            if map.get(&k).is_some_and(|c| Arc::ptr_eq(c, &self.call)) {
+              map.remove(&k);
+            }
+          }
+          {
+            let mut st = lock::lock(&self.call.state);
+            *st = Some(FlightOutcome::Panicked);
+          }
+          self.call.cvar.notify_all();
+        }
+      }
+    }
+    loop {
+      let (call, is_leader) = {
+        let mut map = lock::lock(&self.in_flight);
+        if let Some(existing) = map.get(&key) {
+          (Arc::clone(existing), false)
+        } else {
+          let call = Arc::new(FlightCall { state: Mutex::new(None), cvar: Condvar::new() });
+          map.insert(key.clone(), Arc::clone(&call));
+          (call, true)
+        }
+      };
+      if is_leader {
+        let mut guard = LeaderGuard { table: self, key: Some(key.clone()), call: Arc::clone(&call), completed: false };
+        let result = compute();
+        if let Some(k) = guard.key.take() {
+          let mut map = lock::lock(&self.in_flight);
+          if map.get(&k).is_some_and(|c| Arc::ptr_eq(c, &call)) {
+            map.remove(&k);
+          }
+        }
+        {
+          let mut st = lock::lock(&call.state);
+          *st = Some(FlightOutcome::Done(result.clone()));
+        }
+        call.cvar.notify_all();
+        guard.completed = true;
+        return result;
+      }
+      let mut st = lock::lock(&call.state);
+      loop {
+        match &*st {
+          Some(FlightOutcome::Done(v)) => return v.clone(),
+          Some(FlightOutcome::Panicked) => break,
+          None => st = call.cvar.wait(st).unwrap_or_else(|e| e.into_inner()),
+        }
+      }
+    }
+  }
+}
+
 pub(crate) struct ResolvedCache {
   all_version: AtomicU64,
   shard_versions: Box<[AtomicU64]>,
@@ -271,12 +311,15 @@ pub(crate) struct ResolvedCache {
   max_scoped: AtomicUsize,
   all: ArcSwapOption<ResolvedGraph>,
   all_writer: Mutex<()>,
+  all_flight: FlightTable<(), Arc<ResolvedGraph>>,
   shards: Box<[RwLock<ResolvedShard>]>,
+  shard_flights: Box<[EntryFlightTable]>,
 }
 impl Default for ResolvedCache {
   fn default() -> Self {
     let shards = (0..RESOLVED_SHARDS).map(|_| RwLock::new(ResolvedShard::default())).collect::<Vec<_>>().into_boxed_slice();
     let shard_versions = (0..RESOLVED_SHARDS).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice();
+    let shard_flights = (0..RESOLVED_SHARDS).map(|_| FlightTable::default()).collect::<Vec<_>>().into_boxed_slice();
     Self {
       all_version: AtomicU64::new(0),
       shard_versions,
@@ -284,7 +327,9 @@ impl Default for ResolvedCache {
       max_scoped: AtomicUsize::new(DEFAULT_MAX_SCOPED_PER_SHARD),
       all: ArcSwapOption::empty(),
       all_writer: Mutex::new(()),
+      all_flight: FlightTable::default(),
       shards,
+      shard_flights,
     }
   }
 }
@@ -304,14 +349,24 @@ impl ResolvedCache {
     self.shards.iter().map(|s| lock::read(s).scoped_order.len()).max().unwrap_or(0)
   }
   fn get_all(&self) -> Option<Arc<ResolvedGraph>> {
-    let ver = self.all_version.load(AtomicOrdering::Acquire);
-    self.all.load_full().filter(|g| g.cache_version == ver)
+    self.all.load_full()
   }
   fn store_all(&self, graph: Arc<ResolvedGraph>) {
     let _g = lock::lock(&self.all_writer);
     if self.all_version.load(AtomicOrdering::Acquire) == graph.cache_version {
       self.all.store(Some(graph));
     }
+  }
+  fn clear_all(&self) {
+    let _g = lock::lock(&self.all_writer);
+    self.all_version.fetch_add(1, AtomicOrdering::AcqRel);
+    self.all.store(None);
+  }
+  fn patch_all(&self, patch_fn: impl FnOnce(&ResolvedGraph, u64) -> Option<ResolvedGraph>) {
+    let _g = lock::lock(&self.all_writer);
+    let next_ver = self.all_version.fetch_add(1, AtomicOrdering::AcqRel) + 1;
+    let next = self.all.load_full().and_then(|prev| patch_fn(&prev, next_ver)).map(Arc::new);
+    self.all.store(next);
   }
   pub(crate) fn get(&self, norm_path: &Path, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
     let entry = {
@@ -351,21 +406,31 @@ impl ResolvedCache {
       }
     }
   }
-  fn invalidate_paths<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) {
-    let mut it = paths.into_iter().peekable();
-    if it.peek().is_none() {
-      return;
+  fn invalidate_shards<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) -> bool {
+    let mut buckets: [Vec<&Path>; RESOLVED_SHARDS] = [const { Vec::new() }; RESOLVED_SHARDS];
+    let mut any = false;
+    for path in paths {
+      buckets[shard_index(path)].push(path);
+      any = true;
     }
-    self.all_version.fetch_add(1, AtomicOrdering::AcqRel);
-    {
-      let _g = lock::lock(&self.all_writer);
-      self.all.store(None);
+    if !any {
+      return false;
     }
-    for path in it {
-      let idx = shard_index(path);
+    for (idx, bucket) in buckets.iter().enumerate() {
+      if bucket.is_empty() {
+        continue;
+      }
       let mut shard = lock::write(&self.shards[idx]);
       self.shard_versions[idx].fetch_add(1, AtomicOrdering::AcqRel);
-      shard.remove_path(path);
+      for &path in bucket {
+        shard.remove_path(path);
+      }
+    }
+    true
+  }
+  fn invalidate_paths<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) {
+    if self.invalidate_shards(paths) {
+      self.clear_all();
     }
   }
 }
@@ -656,12 +721,96 @@ impl TemplateCache {
     let compiler = self.compiler;
     Self::compile_and_commit_with(self, &compiler, path.as_ref(), source, |this, n, h| this.lookup_for_compile(n, h), |this, n, h, tpl| this.commit_compiled(n, h, tpl))
   }
-  fn invalidate_resolved(&self, ids: &[TemplateId]) {
-    self.resolved.invalidate_paths(ids.iter().filter_map(|id| self.entries.get(id).map(|e| e.path.as_ref())));
+  fn update_hash_path_entry(&self, hash_to_path: &mut HashMap<Blake3Hash, Option<Arc<Path>>>, hash: Blake3Hash) {
+    match self.artifacts.get(&hash) {
+      Some(a) if a.ids.len() == 1 => {
+        if let Some(path) = a.ids.iter().next().and_then(|id| self.entries.get(id)).map(|e| Arc::clone(&e.path)) {
+          hash_to_path.insert(hash, Some(path));
+        } else {
+          hash_to_path.remove(&hash);
+        }
+      }
+      Some(a) if !a.ids.is_empty() => {
+        hash_to_path.insert(hash, None);
+      }
+      _ => {
+        hash_to_path.remove(&hash);
+      }
+    }
+  }
+  fn patch_all_for_ids(&self, affected: &[TemplateId], old_hashes: &[Blake3Hash]) {
+    if affected.is_empty() {
+      return;
+    }
+    self.resolved.patch_all(|prev, next_ver| {
+      if affected.len() > 16 {
+        return None;
+      }
+      let mut updates = Vec::with_capacity(affected.len());
+      let mut has_any_imports = false;
+      for &id in affected {
+        let e = self.entries.get(&id)?;
+        let mut new_local: HashMap<Arc<str>, (Arc<Path>, Arc<CompiledTemplate>)> = HashMap::new();
+        if let Some(tpl) = e.hash.and_then(|h| self.artifacts.get(&h)).map(|a| &a.tpl) {
+          for imp in &tpl.imports {
+            let Ok(Some(dep_pb)) = resolve_import_path(&e.path, &imp.path, None) else { continue };
+            let Some((_, dep_path, _, dep_tpl)) = self.lookup_node(&dep_pb, true) else { continue };
+            new_local.insert(Arc::from(imp.name.as_str()), (dep_path, dep_tpl));
+          }
+        }
+        if let Some(prev_local) = prev.scoped.by_path.get(&e.path)
+          && prev_local.keys().any(|k| !new_local.contains_key(k))
+        {
+          return None;
+        }
+        has_any_imports |= !new_local.is_empty();
+        updates.push((Arc::clone(&e.path), e.hash, new_local));
+      }
+      let components = if has_any_imports {
+        let mut flat = (*prev.components).clone();
+        for (_, _, local) in &updates {
+          for (name, (_, dep_tpl)) in local {
+            flat.insert(name.to_string(), Arc::clone(dep_tpl));
+          }
+        }
+        Arc::new(flat)
+      } else {
+        Arc::clone(&prev.components)
+      };
+      let mut scoped = (*prev.scoped).clone();
+      for &old_h in old_hashes {
+        self.update_hash_path_entry(&mut scoped.hash_to_path, old_h);
+      }
+      for (path, hash_opt, local) in updates {
+        if let Some(h) = hash_opt {
+          self.update_hash_path_entry(&mut scoped.hash_to_path, h);
+        }
+        if !local.is_empty() {
+          for (name, (dep_path, dep_tpl)) in &local {
+            scoped.flat_paths.insert(Arc::clone(name), (dep_tpl.hash, Arc::clone(dep_path)));
+          }
+          scoped.by_path.insert(path, local);
+        } else {
+          scoped.by_path.remove(&path);
+        }
+      }
+      Some(ResolvedGraph {
+        components,
+        scoped: Arc::new(scoped),
+        touch_flags: Arc::from([]),
+        touched_epoch: AtomicU64::new(self.resolved.eviction_epoch.load(AtomicOrdering::Acquire)),
+        cache_version: next_ver,
+      })
+    });
+  }
+  fn invalidate_resolved_patched(&self, ids: &[TemplateId], old_hashes: &[Blake3Hash]) {
+    if self.resolved.invalidate_shards(ids.iter().filter_map(|id| self.entries.get(id).map(|e| e.path.as_ref()))) {
+      self.patch_all_for_ids(ids, old_hashes);
+    }
   }
   fn invalidate_reverse(&self, roots: impl IntoIterator<Item = TemplateId>) {
     let affected = self.reverse_dependents_many(roots);
-    self.invalidate_resolved(&affected);
+    self.invalidate_resolved_patched(&affected, &[]);
   }
   fn link_dep(&mut self, parent: TemplateId, dep: TemplateId) {
     if let Some(p) = self.entries.get_mut(&parent) {
@@ -766,7 +915,7 @@ impl TemplateCache {
       self.artifacts.remove(&hash);
     }
   }
-  fn bind(&mut self, id: TemplateId, path: &Path, hash: Blake3Hash, tpl: &Arc<CompiledTemplate>) {
+  fn bind(&mut self, id: TemplateId, path: &Path, hash: Blake3Hash, tpl: &Arc<CompiledTemplate>, detached_prev_hash: Option<Blake3Hash>) {
     let mut prev = None;
     if let Some(e) = self.entries.get_mut(&id) {
       e.referenced.store(false, AtomicOrdering::Release);
@@ -811,7 +960,9 @@ impl TemplateCache {
         self.link_dep(parent_id, id);
       }
     }
-    self.invalidate_reverse([id]);
+    let old_hashes: Vec<Blake3Hash> = detached_prev_hash.into_iter().chain(prev).collect();
+    let affected = self.reverse_dependents_many([id]);
+    self.invalidate_resolved_patched(&affected, &old_hashes);
   }
   fn reverse_dependents_many(&self, roots: impl IntoIterator<Item = TemplateId>) -> Vec<TemplateId> {
     let (mut seen, mut q, mut out) = (HashSet::new(), VecDeque::new(), Vec::new());
@@ -897,14 +1048,16 @@ impl TemplateCache {
     Some(h)
   }
   fn evict_ids(&mut self, evicted: &[TemplateId]) {
+    let mut old_hashes = Vec::new();
     for &id in evicted {
       let prev = self.detach_bound(id, None, true);
       if let Some(h) = prev {
         self.release_ref(id, h);
+        old_hashes.push(h);
       }
       let _ = self.ledger.append("template.invalidate", prev.unwrap_or(Blake3Hash::ZERO));
     }
-    self.invalidate_resolved(evicted);
+    self.invalidate_resolved_patched(evicted, &old_hashes);
     evicted.iter().for_each(|&id| self.set_dependencies_inner(id, HashSet::new()));
     self.finish_unbound_many(evicted.iter().copied());
   }
@@ -930,15 +1083,17 @@ impl TemplateCache {
       Some(a) => (Arc::clone(&a.tpl), true),
       None => (compiled, false),
     };
+    let mut prev_hash = None;
     if let Some(&existing_id) = self.path_to_id.get(norm)
-      && let Some(prev_hash) = self.detach_bound(existing_id, Some(hash), false)
+      && let Some(h) = self.detach_bound(existing_id, Some(hash), false)
     {
-      self.release_ref(existing_id, prev_hash);
+      self.release_ref(existing_id, h);
+      prev_hash = Some(h);
     }
     self.compile_count += u64::from(!dedup);
     self.evict_paths_to(self.max_artifacts.saturating_sub(1));
     let id = self.intern_path_raw(norm.to_path_buf());
-    self.bind(id, norm, hash, &template);
+    self.bind(id, norm, hash, &template, prev_hash);
     let _ = self.ledger.append(if dedup { "template.deduplicate" } else { "template.compile" }, hash);
     CacheUpdateOutcome { status: if dedup { CacheStatus::Deduplicated } else { CacheStatus::Compiled }, id, hash, template }
   }
@@ -1020,40 +1175,51 @@ impl TemplateCache {
       return Ok(hit);
     }
     let shard_idx = shard_index(norm.as_ref());
-    let not_found = || TemplateError::Cache(format!("template `{}` not found in cache", path.display()));
-    let (ver, entry_path, tpl, graph) = {
-      let guard = lock::read(cache);
-      let ver = resolved.shard_version(shard_idx);
-      let (id, entry_path, entry_ref, tpl) = guard.lookup_node(norm.as_ref(), true).ok_or_else(not_found)?;
-      let graph = guard.resolve_graph_locked(resolved, Some((id, Arc::clone(&entry_path), entry_ref, Arc::clone(&tpl))), namespace, ver)?;
-      (ver, entry_path, tpl, graph)
-    };
-    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-    let inline_safe = is_inline_safe(&tpl, &graph);
-    let entry = Arc::new(ResolvedEntry {
-      tpl,
-      graph,
+    let key: FlightKey = (Arc::from(norm.as_ref()), namespace.map(Arc::from));
+    resolved.shard_flights[shard_idx].run(key, || {
+      if let Some(hit) = resolved.get(&norm, namespace) {
+        return Ok(hit);
+      }
+      let not_found = || TemplateError::Cache(format!("template `{}` not found in cache", path.display()));
+      let (ver, entry_path, tpl, graph) = {
+        let guard = lock::read(cache);
+        let ver = resolved.shard_version(shard_idx);
+        let (id, entry_path, entry_ref, tpl) = guard.lookup_node(norm.as_ref(), true).ok_or_else(not_found)?;
+        let graph = guard.resolve_graph_locked(resolved, Some((id, Arc::clone(&entry_path), entry_ref, Arc::clone(&tpl))), namespace, ver)?;
+        (ver, entry_path, tpl, graph)
+      };
       #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-      inline_safe,
-    });
-    resolved.insert_if_version(shard_idx, entry_path, namespace, Arc::clone(&entry), ver);
-    Ok(entry)
+      let inline_safe = is_inline_safe(&tpl, &graph);
+      let entry = Arc::new(ResolvedEntry {
+        tpl,
+        graph,
+        #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+        inline_safe,
+      });
+      resolved.insert_if_version(shard_idx, entry_path, namespace, Arc::clone(&entry), ver);
+      Ok(entry)
+    })
   }
   pub(crate) fn resolve_all_components_cached(cache: &RwLock<Self>, resolved: &ResolvedCache) -> Arc<ResolvedGraph> {
     if let Some(hit) = resolved.get_all() {
       return hit;
     }
-    let (ver, graph) = {
-      let guard = lock::read(cache);
-      let ver = resolved.all_version.load(AtomicOrdering::Acquire);
-      let graph = guard.resolve_graph_locked(resolved, None, None, ver).unwrap_or_default();
-      (ver, graph)
-    };
-    let graph = Arc::new(graph);
-    if resolved.all_version.load(AtomicOrdering::Acquire) == ver {
-      resolved.store_all(Arc::clone(&graph));
-    }
-    graph
+    resolved.all_flight.run((), || {
+      if let Some(hit) = resolved.get_all() {
+        return hit;
+      }
+      let (ver, graph) = {
+        let guard = lock::read(cache);
+        let ver = resolved.all_version.load(AtomicOrdering::Acquire);
+        let graph = guard.resolve_graph_locked(resolved, None, None, ver).unwrap_or_default();
+        (ver, graph)
+      };
+      let graph = Arc::new(graph);
+      if resolved.all_version.load(AtomicOrdering::Acquire) == ver {
+        resolved.store_all(Arc::clone(&graph));
+      }
+      graph
+    })
   }
 }
 
