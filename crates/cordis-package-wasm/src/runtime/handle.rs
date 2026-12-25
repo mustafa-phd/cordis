@@ -307,7 +307,8 @@ impl WasmPluginHandle {
         if let Some(dur) = timeout {
           deadline.get_or_insert_with(|| tokio::time::Instant::now().checked_add(dur));
         }
-        let inst_fut: Pin<Box<dyn Future<Output = Result<LivePluginInstance, WasmHostError>> + Send + '_>> = Box::pin(with_active_plugin_fiber(fiber_id, self.host.factory.instantiate_and_apply()));
+        let inst_fut: Pin<Box<dyn Future<Output = Result<LivePluginInstance, WasmHostError>> + Send + '_>> =
+          Box::pin(with_active_plugin_fiber(fiber_id, self.host.factory.instantiate_and_apply(true)));
         match race_disposed_inner(&self.host.disposing, &self.host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), inst_fut).await {
           None => return Err(disposed()),
           Some(Ok(res)) => res?,

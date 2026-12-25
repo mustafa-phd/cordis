@@ -292,6 +292,7 @@ impl WasmStoreState {
       limits,
       trusted,
       active_event_hops: Arc::new(AtomicU8::new(0)),
+      is_reapply: Arc::new(AtomicBool::new(false)),
     });
     let root_ctx = ctx.root();
     let wire = Wire::for_context(&root_ctx).ok();
@@ -335,6 +336,10 @@ impl WasmStoreState {
 
   pub(super) fn set_active_event_hops(&mut self, h: u8) {
     self.caller_context.set_active_event_hops(h);
+  }
+
+  pub(super) fn set_reapply(&mut self, reapply: bool) {
+    self.caller_context.set_reapply(reapply);
   }
 
   pub(super) fn reset_host_call_budget(&mut self, fuel_budget: Option<u64>) {

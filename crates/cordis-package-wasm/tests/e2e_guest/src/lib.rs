@@ -43,6 +43,7 @@ pub struct EmitRequest {
 
 thread_local! {
   static RECEIVED_EVENTS: RefCell<Vec<(String, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
+  static REAPPLY_IDS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 
 pub struct E2eGuestPlugin;
@@ -64,6 +65,25 @@ impl CordisPlugin for E2eGuestPlugin {
 
     let svc_name = if config.service_name.is_empty() { "e2e".to_owned() } else { config.service_name };
     let greeting = if config.greeting.is_empty() { "hello".to_owned() } else { config.greeting };
+
+    if greeting == "reapply_stateful_bridges" {
+      use cordis_package_sdk::ssr::SlotProviderSource;
+      use cordis_package_sdk::timer::{ConflictPolicy, NamedTimerKind, ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest};
+
+      let route_id = rpc::server::register_route("GET", "/reapply-probe", "ev.reapply.route")?;
+      let head_id = rpc::ssr::register_head_hook("ev.reapply.head", 10)?;
+      let slot_id = rpc::ssr::register_slot_provider("reapply-slot", SlotProviderSource::Text("ok".into()), 10)?;
+      let anon_id = rpc::timer::schedule(&ScheduleTimerRequest { delay_ms: 60_000, event_name: "reapply:anon".into(), payload: b"a".to_vec(), repeat: true })?;
+      let cron_id = rpc::timer::schedule_cron(&ScheduleCronRequest { expression: "0 * * * *".into(), utc_offset_secs: 0, event_name: "reapply:cron".into(), payload: b"c".to_vec() })?;
+      let named_id = rpc::timer::schedule_named(&ScheduleNamedTimerRequest {
+        name: "reapply-named".into(),
+        kind: NamedTimerKind::Interval { delay_ms: 60_000 },
+        policy: ConflictPolicy::Reject,
+        event_name: "reapply:named".into(),
+        payload: b"n".to_vec(),
+      })?;
+      REAPPLY_IDS.with(|slot| *slot.borrow_mut() = vec![route_id, head_id, slot_id, anon_id, cron_id, named_id]);
+    }
 
     provide(&svc_name, move |method, payload| match method {
       "echo" => {
@@ -215,6 +235,29 @@ impl CordisPlugin for E2eGuestPlugin {
           Ok(HttpStreamRouteResponse { status: 200, status_text: String::new(), headers: Vec::new(), stream_id, initial_chunk: Vec::new(), eof: false })
         })?;
         encode(&vec![upload_id, duplex_id]).map_err(|e| e.to_string())
+      }
+      "reapply_ids" => {
+        let ids = REAPPLY_IDS.with(|slot| slot.borrow().clone());
+        encode(&ids).map_err(|e| e.to_string())
+      }
+      "reapply_hold_and_ids" => {
+        let _ = call_raw("reapply_gate", "hold", &[])?;
+        let ids = REAPPLY_IDS.with(|slot| slot.borrow().clone());
+        encode(&ids).map_err(|e| e.to_string())
+      }
+      "trap_now" => {
+        panic!("intentional guest trap for recovery test")
+      }
+      "schedule_named_reject" => {
+        use cordis_package_sdk::timer::{ConflictPolicy, NamedTimerKind, ScheduleNamedTimerRequest};
+        let id = rpc::timer::schedule_named(&ScheduleNamedTimerRequest {
+          name: "reapply-named".into(),
+          kind: NamedTimerKind::Interval { delay_ms: 60_000 },
+          policy: ConflictPolicy::Reject,
+          event_name: "reapply:named".into(),
+          payload: b"n".to_vec(),
+        })?;
+        encode(&id).map_err(|e| e.to_string())
       }
       other => Err(format!("unknown method: {other}")),
     })?;

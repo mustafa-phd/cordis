@@ -136,10 +136,15 @@ type SlotProviderSnap = (StoredSlotSource, Option<WasmPluginHandleSlot>);
 type HeadSnapshot = Arc<[HeadHookSnap]>;
 type SlotSnapshotMap = HashMap<Arc<str>, Arc<[SlotProviderSnap]>>;
 
+type HeadHookDedupKey = (Option<u64>, i32, Arc<str>);
+type SlotProviderDedupKey = (Option<u64>, i32, Arc<str>, StoredSlotSource);
+
 struct SsrInner {
   head_hooks: super::OwnedBridgeTable<HeadHookEntry>,
+  head_hook_dedup: HashMap<HeadHookDedupKey, u64>,
   head_order: BTreeSet<(i32, u64)>,
   slot_providers: super::OwnedBridgeTable<SlotProviderEntry>,
+  slot_provider_dedup: HashMap<SlotProviderDedupKey, u64>,
   slots_by_name: HashMap<Arc<str>, BTreeSet<(i32, u64)>>,
   max_global_head_hooks: usize,
   max_global_slot_providers: usize,
@@ -152,8 +157,10 @@ impl SsrInner {
   fn new(head_snapshot: Arc<RwLock<HeadSnapshot>>, head_dirty: Arc<AtomicBool>, slots_snapshot: Arc<RwLock<SlotSnapshotMap>>) -> Self {
     Self {
       head_hooks: super::OwnedBridgeTable::default(),
+      head_hook_dedup: HashMap::new(),
       head_order: BTreeSet::new(),
       slot_providers: super::OwnedBridgeTable::default(),
+      slot_provider_dedup: HashMap::new(),
       slots_by_name: HashMap::new(),
       max_global_head_hooks: MAX_GLOBAL_HEAD_HOOKS,
       max_global_slot_providers: MAX_GLOBAL_SLOT_PROVIDERS,
@@ -194,6 +201,7 @@ impl SsrInner {
   }
 
   fn insert_head_hook(&mut self, id: u64, owner: Option<u64>, entry: HeadHookEntry) {
+    self.head_hook_dedup.entry((owner, entry.priority, Arc::clone(&entry.event_name))).or_insert(id);
     self.head_order.insert((entry.priority, id));
     self.head_hooks.insert(id, owner, entry);
     self.head_dirty.store(true, Ordering::Release);
@@ -201,6 +209,10 @@ impl SsrInner {
 
   fn remove_head_hook(&mut self, id: u64) -> Option<super::OwnedBridgeEntry<HeadHookEntry>> {
     let entry = self.head_hooks.remove(id)?;
+    let key = (entry.owner, entry.value.priority, Arc::clone(&entry.value.event_name));
+    if self.head_hook_dedup.get(&key) == Some(&id) {
+      self.head_hook_dedup.remove(&key);
+    }
     self.head_order.remove(&(entry.value.priority, id));
     self.head_dirty.store(true, Ordering::Release);
     Some(entry)
@@ -208,6 +220,7 @@ impl SsrInner {
 
   fn insert_slot_provider(&mut self, id: u64, owner: Option<u64>, entry: SlotProviderEntry) {
     let slot_name = Arc::clone(&entry.slot_name);
+    self.slot_provider_dedup.entry((owner, entry.priority, Arc::clone(&slot_name), entry.source.clone())).or_insert(id);
     self.slots_by_name.entry(Arc::clone(&slot_name)).or_default().insert((entry.priority, id));
     self.slot_providers.insert(id, owner, entry);
     self.update_slot_snapshot(&slot_name);
@@ -215,6 +228,10 @@ impl SsrInner {
 
   fn remove_slot_provider(&mut self, id: u64) -> Option<super::OwnedBridgeEntry<SlotProviderEntry>> {
     let entry = self.slot_providers.remove(id)?;
+    let key = (entry.owner, entry.value.priority, Arc::clone(&entry.value.slot_name), entry.value.source.clone());
+    if self.slot_provider_dedup.get(&key) == Some(&id) {
+      self.slot_provider_dedup.remove(&key);
+    }
     if let Some(set) = self.slots_by_name.get_mut(&entry.value.slot_name) {
       set.remove(&(entry.value.priority, id));
       if set.is_empty() {
@@ -425,6 +442,13 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
           let event_name: Arc<str> = Arc::from(req.event_name);
           let id = {
             let mut g = lock(&bridge.inner);
+            if caller.is_reapply() {
+              let key = (caller.owner_id(), req.priority, Arc::clone(&event_name));
+              if let Some(&existing_id) = g.head_hook_dedup.get(&key) {
+                drop(g);
+                return encode_rpc_bounded(&RegisterHeadHookResponse { hook_id: existing_id }, max_bytes);
+              }
+            }
             let global_max = g.max_global_head_hooks;
             check_ssr_quota(&g.head_hooks, caller.owner_id(), global_max, caller.max_head_hooks_per_plugin(), "head hook")?;
             let id = bridge.next_id.fetch_add(1, Ordering::Relaxed);
@@ -449,6 +473,13 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
           let source = StoredSlotSource::from(req.source);
           let id = {
             let mut g = lock(&bridge.inner);
+            if caller.is_reapply() {
+              let key = (caller.owner_id(), req.priority, Arc::clone(&slot_name), source.clone());
+              if let Some(&existing_id) = g.slot_provider_dedup.get(&key) {
+                drop(g);
+                return encode_rpc_bounded(&RegisterSlotProviderResponse { slot_id: existing_id }, max_bytes);
+              }
+            }
             let global_max = g.max_global_slot_providers;
             check_ssr_quota(&g.slot_providers, caller.owner_id(), global_max, caller.max_head_hooks_per_plugin(), "slot provider")?;
             let id = bridge.next_id.fetch_add(1, Ordering::Relaxed);

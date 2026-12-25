@@ -488,7 +488,7 @@ pub(super) fn validate_manifest_config_bytes(schema: &WasmConfigSchema, plugin_n
 }
 
 impl InstanceFactory {
-  pub(super) async fn instantiate_and_apply(&self) -> Result<LivePluginInstance, WasmHostError> {
+  pub(super) async fn instantiate_and_apply(&self, is_reapply: bool) -> Result<LivePluginInstance, WasmHostError> {
     let spec = &self.spec;
     let needs_blocking = !spec.wasi_policy.preopened_dirs.is_empty();
     let (s, ctx, event_tx, handle_slot, resources) = (Arc::clone(spec), self.ctx.clone(), self.event_tx.clone(), self.handle_slot.clone(), Arc::clone(&self.resources));
@@ -538,6 +538,7 @@ impl InstanceFactory {
     store.data_mut().reset_host_call_budget(spec.limits.effective_init_fuel());
     match bindings {
       LiveBindings::CordisPlugin(ref plugin_bindings) => {
+        store.data_mut().set_reapply(is_reapply);
         let apply_outcome = match (spec.limits.max_call_duration, init_started) {
           (Some(total), Some(started)) => {
             let remaining = total.saturating_sub(started.elapsed());
@@ -553,6 +554,7 @@ impl InstanceFactory {
         };
         match apply_outcome {
           Ok(Ok(Ok(()))) => {
+            store.data_mut().set_reapply(false);
             store.data_mut().flush_stdio();
             #[cfg(feature = "wasi-http")]
             store.data_mut().reset_wasi_http_state();
