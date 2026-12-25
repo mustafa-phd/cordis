@@ -612,3 +612,271 @@ fn silent_union_probing_no_default_or_error_leakage_and_reason_cap() {
   assert!(!cv_err.message.contains("below the minimum 108"), "ninth reason should be capped: {cv_err}");
   assert!(cv_err.message.ends_with("; ... and 4 more)"), "missing cap suffix: {cv_err}");
 }
+
+#[test]
+fn json_schema_round_trip_all_variants_and_validate_resolve_parity() {
+  let complex = SchemaType::object()
+    .required_field("flag", SchemaType::boolean())
+    .with_description("Feature toggle")
+    .optional_field("ratio", SchemaType::number_range(Some(-1.5), Some(99.5)))
+    .with_default(ConfigValue::Float(0.5))
+    .required_field("port", SchemaType::integer_range(Some(1), Some(65535)))
+    .optional_field("name", SchemaType::String { min_len: Some(2), max_len: Some(16), one_of: None })
+    .optional_field("mode", SchemaType::one_of(["fast", "balanced", "strict"]))
+    .with_default(s("balanced"))
+    .with_description("Execution mode")
+    .optional_field("tags", SchemaType::array(SchemaType::string()).max_items(4).build())
+    .optional_field("labels", SchemaType::map(SchemaType::integer_range(Some(0), Some(100))))
+    .optional_field("nickname", SchemaType::string().optional())
+    .optional_field("target", SchemaType::union([SchemaType::string(), SchemaType::integer_range(Some(0), None)]))
+    .optional_field("extra_bag", SchemaType::object().optional_field("k", SchemaType::boolean()).lenient().build())
+    .build();
+
+  // Exact structural round-trip for every variant.
+  let exported = complex.to_json_schema(Some("Complex"), Some("Round-trip test"));
+  let imported = SchemaType::from_json_schema(&exported).unwrap();
+  assert_eq!(imported, complex);
+
+  // Validate and resolve produce identical results before and after round-trip.
+  let valid_input = obj([
+    ("flag", ConfigValue::Bool(true)),
+    ("port", ConfigValue::Int(8080)),
+    ("name", s("cordis")),
+    ("tags", ConfigValue::Array(vec![s("a"), s("b")])),
+    ("labels", obj([("cpu", ConfigValue::Int(50))])),
+    ("nickname", ConfigValue::Null),
+    ("target", ConfigValue::Int(42)),
+    ("extra_bag", obj([("k", ConfigValue::Bool(false)), ("unknown", s("kept"))])),
+  ]);
+  assert!(complex.validate(&valid_input).is_ok());
+  assert!(imported.validate(&valid_input).is_ok());
+  assert_eq!(imported.resolve(&valid_input).unwrap(), complex.resolve(&valid_input).unwrap());
+
+  // Invalid inputs fail with identical SchemaError.
+  let bad_inputs = [
+    obj([("flag", ConfigValue::Bool(true)), ("port", ConfigValue::Int(0))]),
+    obj([("flag", ConfigValue::Bool(true)), ("port", ConfigValue::Int(80)), ("unknown_top", ConfigValue::Int(1))]),
+    obj([("flag", ConfigValue::Bool(true)), ("port", ConfigValue::Int(80)), ("name", s("x"))]),
+    obj([("flag", ConfigValue::Bool(true)), ("port", ConfigValue::Int(80)), ("labels", obj([("cpu", ConfigValue::Int(101))]))]),
+  ];
+  for bad in &bad_inputs {
+    assert_eq!(imported.validate(bad), complex.validate(bad));
+  }
+
+  // Standalone primitive/container variants including Number { integer: true } -> Integer parity.
+  let num_int = SchemaType::Number { min: Some(0.0), max: Some(10.0), integer: true };
+  let num_int_rt = SchemaType::from_json_schema(&num_int.to_json_schema(None, None)).unwrap();
+  assert_eq!(num_int_rt, SchemaType::Integer { min: Some(0), max: Some(10) });
+  assert!(num_int_rt.validate(&ConfigValue::Int(5)).is_ok());
+  assert!(num_int_rt.validate(&ConfigValue::Float(5.0)).is_ok());
+  assert!(num_int_rt.validate(&ConfigValue::Float(5.5)).is_err());
+
+  for standalone in [
+    SchemaType::Boolean,
+    SchemaType::number(),
+    SchemaType::integer(),
+    SchemaType::string(),
+    SchemaType::array(SchemaType::boolean()).build(),
+    SchemaType::map(SchemaType::string().optional()),
+    SchemaType::boolean().optional(),
+    SchemaType::union([SchemaType::boolean(), SchemaType::string()]),
+    SchemaType::object().build(),
+    SchemaType::object().lenient().build(),
+  ] {
+    let rt = SchemaType::from_json_schema(&standalone.to_json_schema(None, None)).unwrap();
+    assert_eq!(rt, standalone);
+  }
+}
+
+#[test]
+fn json_schema_import_schemars_defs_ref_oneof_const_and_nullables() {
+  // Representative schemars Draft 2020-12 schema with $defs, $ref (including DAG reuse & RFC 6901 escapes),
+  // oneOf + const discriminated union, nullable type arrays, 2-branch anyOf/oneOf nullables, and defaults.
+  let doc = obj([
+    ("$schema", s(DRAFT_2020_12)),
+    ("type", s("object")),
+    ("additionalProperties", ConfigValue::Bool(false)),
+    (
+      "$defs",
+      obj([
+        (
+          "a/b~c",
+          obj([
+            ("type", s("object")),
+            ("additionalProperties", ConfigValue::Bool(false)),
+            (
+              "properties",
+              obj([
+                ("host", obj([("type", s("string")), ("minLength", ConfigValue::Int(1))])),
+                ("port", obj([("type", s("integer")), ("minimum", ConfigValue::Int(1)), ("default", ConfigValue::Int(443))])),
+              ]),
+            ),
+            ("required", ConfigValue::Array(vec![s("host")])),
+          ]),
+        ),
+        (
+          "Transport",
+          obj([(
+            "oneOf",
+            ConfigValue::Array(vec![
+              obj([
+                ("type", s("object")),
+                ("additionalProperties", ConfigValue::Bool(false)),
+                ("properties", obj([("kind", obj([("const", s("tcp"))])), ("endpoint", obj([("$ref", s("#/$defs/a~1b~0c"))]))])),
+                ("required", ConfigValue::Array(vec![s("kind"), s("endpoint")])),
+              ]),
+              obj([
+                ("type", s("object")),
+                ("additionalProperties", ConfigValue::Bool(false)),
+                ("properties", obj([("kind", obj([("type", s("string")), ("const", s("unix"))])), ("socket", obj([("type", s("string"))]))])),
+                ("required", ConfigValue::Array(vec![s("kind"), s("socket")])),
+              ]),
+            ]),
+          )]),
+        ),
+      ]),
+    ),
+    (
+      "properties",
+      obj([
+        ("primary", obj([("$ref", s("#/$defs/a~1b~0c")), ("description", s("Primary endpoint"))])),
+        ("fallback", obj([("oneOf", ConfigValue::Array(vec![obj([("type", s("null"))]), obj([("$ref", s("#/$defs/a~1b~0c"))])]))])),
+        ("transport", obj([("$ref", s("#/$defs/Transport"))])),
+        ("note", obj([("type", ConfigValue::Array(vec![s("string"), s("null")])), ("default", ConfigValue::Null)])),
+        ("retries", obj([("type", ConfigValue::Array(vec![s("null"), s("integer")])), ("minimum", ConfigValue::Int(0))])),
+        ("headers", obj([("type", s("object")), ("additionalProperties", obj([("type", s("string"))]))])),
+        ("level", obj([("enum", ConfigValue::Array(vec![s("info"), s("warn"), s("error")])), ("default", s("info"))])),
+      ]),
+    ),
+    ("required", ConfigValue::Array(vec![s("primary"), s("transport")])),
+  ]);
+
+  let schema = SchemaType::from_json_schema(&doc).unwrap();
+
+  // Verify Field description on $ref property and const -> single-element one_of for O(1) tag dispatch.
+  let SchemaType::Object { fields, strict } = &schema else { panic!("expected Object") };
+  assert!(*strict);
+  assert_eq!(fields["primary"].description.as_deref(), Some("Primary endpoint"));
+  let SchemaType::Union { variants } = &fields["transport"].schema else { panic!("expected Union") };
+  let SchemaType::Object { fields: tcp_fields, .. } = &variants[0] else { panic!("expected Object") };
+  assert_eq!(tcp_fields["kind"].schema, SchemaType::one_of(["tcp"]));
+  assert!(tcp_fields["kind"].required);
+  assert_eq!(tcp_fields["kind"].default, None);
+
+  // Validate and resolve with nested defaults, DAG-reused $ref, nullable fields, and map.
+  let input = obj([
+    ("primary", obj([("host", s("api.example.com"))])),
+    ("fallback", ConfigValue::Null),
+    ("transport", obj([("kind", s("tcp")), ("endpoint", obj([("host", s("127.0.0.1"))]))])),
+    ("retries", ConfigValue::Int(3)),
+    ("headers", obj([("x-env", s("prod"))])),
+  ]);
+  assert!(schema.validate(&input).is_ok());
+  let resolved = schema.resolve(&input).unwrap();
+  assert_eq!(resolved.get("primary").unwrap().get("port"), Some(&ConfigValue::Int(443)));
+  assert_eq!(resolved.get("transport").unwrap().get("endpoint").unwrap().get("port"), Some(&ConfigValue::Int(443)));
+  assert_eq!(resolved.get("note"), Some(&ConfigValue::Null));
+  assert_eq!(resolved.get("level"), Some(&s("info")));
+
+  // Discriminated union rejects unknown tag cleanly.
+  let bad_tag = obj([("primary", obj([("host", s("a"))])), ("transport", obj([("kind", s("quic"))]))]);
+  let err = schema.validate(&bad_tag).unwrap_err();
+  assert_eq!(err.path, "$.transport");
+  assert!(err.message.contains("value must be one of"), "unexpected error: {err}");
+
+  // Draft-07 style `definitions` + lenient `additionalProperties: true` + `const: null` nullable.
+  let draft07 = obj([
+    ("type", s("object")),
+    ("additionalProperties", ConfigValue::Bool(true)),
+    ("definitions", obj([("Port", obj([("type", s("integer")), ("minimum", ConfigValue::Int(1)), ("maximum", ConfigValue::Int(65535))]))])),
+    ("properties", obj([("port", obj([("anyOf", ConfigValue::Array(vec![obj([("$ref", s("#/definitions/Port"))]), obj([("const", ConfigValue::Null)])]))]))])),
+  ]);
+  let d07_schema = SchemaType::from_json_schema(&draft07).unwrap();
+  assert!(d07_schema.validate(&obj([("port", ConfigValue::Null), ("extra", s("ok"))])).is_ok());
+  assert!(d07_schema.validate(&obj([("port", ConfigValue::Int(8080))])).is_ok());
+  assert!(d07_schema.validate(&obj([("port", ConfigValue::Int(70000))])).is_err());
+
+  // RFC 6901 `~01` must unescape to `~1` (not `/`).
+  let tilde01 = obj([("$defs", obj([("a~1b", obj([("type", s("boolean"))]))])), ("$ref", s("#/$defs/a~01b"))]);
+  assert_eq!(SchemaType::from_json_schema(&tilde01).unwrap(), SchemaType::Boolean);
+}
+
+#[test]
+fn json_schema_import_security_cycles_depth_and_error_paths() {
+  let assert_import_err = |doc: &ConfigValue, expected_path: &str, needle: &str| {
+    let err = SchemaType::from_json_schema(doc).expect_err("expected import error");
+    assert_eq!(err.path, expected_path, "unexpected error path in: {err}");
+    assert!(err.message.contains(needle), "expected {needle:?} in: {err}");
+  };
+
+  // Non-object roots.
+  for bad_root in [ConfigValue::Null, ConfigValue::Bool(true), ConfigValue::Int(1), s("string"), ConfigValue::Array(vec![])] {
+    assert_import_err(&bad_root, "$", "expected schema object");
+  }
+
+  // Direct, indirect, and root `$ref` cycles.
+  let direct_cycle = obj([("$defs", obj([("A", obj([("$ref", s("#/$defs/A"))]))])), ("$ref", s("#/$defs/A"))]);
+  assert_import_err(&direct_cycle, "$.$ref", "circular $ref");
+
+  let indirect_cycle =
+    obj([("$defs", obj([("A", obj([("type", s("object")), ("properties", obj([("b", obj([("$ref", s("#/$defs/B"))]))]))])), ("B", obj([("$ref", s("#/$defs/A"))]))])), ("$ref", s("#/$defs/A"))]);
+  assert_import_err(&indirect_cycle, "$.properties.b.$ref", "circular $ref");
+
+  let root_cycle = obj([("type", s("object")), ("properties", obj([("self", obj([("$ref", s("#"))]))]))]);
+  assert_import_err(&root_cycle, "$.properties.self.$ref", "circular $ref");
+
+  // Remote $ref URIs, unsupported anchors, unresolvable pointers, invalid RFC 6901 escapes.
+  assert_import_err(&obj([("$ref", s("https://example.com/schema.json"))]), "$.$ref", "remote $ref URI");
+  assert_import_err(&obj([("$ref", s("other.json#/$defs/Foo"))]), "$.$ref", "remote $ref URI");
+  assert_import_err(&obj([("$ref", s("#anchor"))]), "$.$ref", "unsupported local $ref");
+  assert_import_err(&obj([("$ref", s("#/properties/foo"))]), "$.$ref", "must target #/$defs/... or #/definitions/...");
+  assert_import_err(&obj([("$ref", s("#/$defs/Missing"))]), "$.$ref", "unresolvable $ref");
+  assert_import_err(&obj([("$defs", obj([])), ("$ref", s("#/$defs"))]), "$.$ref", "missing definition name");
+  assert_import_err(&obj([("$defs", obj([])), ("$ref", s("#/$defs/bad~2esc"))]), "$.$ref", "invalid JSON Pointer");
+  assert_import_err(&obj([("$defs", obj([])), ("$ref", s("#/$defs/trailing~"))]), "$.$ref", "invalid JSON Pointer");
+
+  // Invalid numeric bounds.
+  assert_import_err(&obj([("type", s("number")), ("minimum", ConfigValue::Float(f64::NAN))]), "$.minimum", "finite");
+  assert_import_err(&obj([("type", s("number")), ("maximum", ConfigValue::Float(f64::INFINITY))]), "$.maximum", "finite");
+  assert_import_err(&obj([("type", s("number")), ("minimum", s("10"))]), "$.minimum", "expected number");
+  assert_import_err(&obj([("type", s("number")), ("minimum", ConfigValue::Float(10.0)), ("maximum", ConfigValue::Float(5.0))]), "$", "exceeds maximum");
+  assert_import_err(&obj([("type", s("integer")), ("minimum", ConfigValue::Float(1.5))]), "$.minimum", "invalid integer bound");
+  assert_import_err(&obj([("type", s("integer")), ("minimum", ConfigValue::Int(10)), ("maximum", ConfigValue::Int(5))]), "$", "exceeds maximum");
+  assert_import_err(&obj([("type", s("string")), ("minLength", ConfigValue::Int(-1))]), "$.minLength", "non-negative");
+  assert_import_err(&obj([("type", s("string")), ("minLength", ConfigValue::Int(5)), ("maxLength", ConfigValue::Int(2))]), "$", "exceeds maxLength");
+  assert_import_err(&obj([("type", s("array")), ("items", obj([("type", s("boolean"))])), ("maxItems", ConfigValue::Int(-2))]), "$.maxItems", "non-negative");
+
+  // Non-string enum entries & invalid const / keywords.
+  assert_import_err(&obj([("type", s("string")), ("enum", ConfigValue::Array(vec![s("ok"), ConfigValue::Int(42)]))]), "$.enum[1]", "non-string \"enum\" entry");
+  assert_import_err(&obj([("const", ConfigValue::Int(7))]), "$.const", "non-string \"const\"");
+  assert_import_err(&obj([("type", s("integer")), ("const", ConfigValue::Int(7))]), "$.const", "unsupported \"const\"");
+  assert_import_err(&obj([("type", s("null"))]), "$.type", "standalone \"null\"");
+  assert_import_err(&obj([("type", ConfigValue::Array(vec![s("null")]))]), "$.type", "standalone \"null\"");
+  assert_import_err(&obj([("anyOf", ConfigValue::Array(vec![]))]), "$.anyOf", "must not be empty");
+  assert_import_err(&obj([("type", s("array"))]), "$", "requires \"items\"");
+  assert_import_err(&obj([("type", s("object")), ("properties", obj([])), ("additionalProperties", obj([("type", s("string"))]))]), "$.additionalProperties", "cannot combine");
+  assert_import_err(&obj([("type", s("object")), ("properties", obj([])), ("required", ConfigValue::Array(vec![s("ghost")]))]), "$.required[0]", "not defined in \"properties\"");
+
+  // Depth limit: structural nesting (MAX_SCHEMA_DEPTH - 1 passes, MAX_SCHEMA_DEPTH fails).
+  let mut ok_arr = obj([("type", s("boolean"))]);
+  for _ in 0..(MAX_SCHEMA_DEPTH - 1) {
+    ok_arr = obj([("type", s("array")), ("items", ok_arr)]);
+  }
+  assert!(SchemaType::from_json_schema(&ok_arr).is_ok());
+  let deep_arr = obj([("type", s("array")), ("items", ok_arr)]);
+  let arr_err = SchemaType::from_json_schema(&deep_arr).unwrap_err();
+  assert!(arr_err.path.starts_with("$.items"), "unexpected path: {arr_err}");
+  assert!(arr_err.message.contains("depth exceeded"), "unexpected error: {arr_err}");
+
+  // Depth limit: acyclic $ref chain (MAX_SCHEMA_DEPTH - 1 hops passes, MAX_SCHEMA_DEPTH hops fails).
+  let build_ref_chain = |hops: usize| {
+    let mut defs = Vec::with_capacity(hops);
+    for i in 0..hops {
+      let target = if i + 1 == hops { obj([("type", s("boolean"))]) } else { obj([("$ref", s(&format!("#/$defs/d{}", i + 1)))]) };
+      defs.push((format!("d{i}"), target));
+    }
+    obj([("$defs", ConfigValue::object(defs)), ("$ref", s("#/$defs/d0"))])
+  };
+  assert_eq!(SchemaType::from_json_schema(&build_ref_chain(MAX_SCHEMA_DEPTH - 1)).unwrap(), SchemaType::Boolean);
+  assert_import_err(&build_ref_chain(MAX_SCHEMA_DEPTH), "$", "depth exceeded");
+}
