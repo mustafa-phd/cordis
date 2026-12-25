@@ -166,7 +166,7 @@ fn blake3_hasher_update_postcard_and_flavor_match_allocvec() {
   assert_eq!(h_method.finalize(), expected);
 
   let mut h_flavor = Blake3Hasher::new();
-  postcard::serialize_with_flavor(&payload, Blake3HashFlavor(&mut h_flavor)).unwrap();
+  postcard::serialize_with_flavor(&payload, Blake3HashFlavor::new(&mut h_flavor)).unwrap();
   assert_eq!(h_flavor.finalize(), expected);
 
   // Unsized values (&str) work directly through update_postcard.
@@ -200,7 +200,7 @@ fn blake3_hasher_update_postcard_and_flavor_match_allocvec() {
   }
   let mut h_err = Blake3Hasher::new();
   assert!(h_err.update_postcard(&FailingSerialize).is_err());
-  assert!(postcard::serialize_with_flavor(&FailingSerialize, Blake3HashFlavor(&mut h_err)).is_err());
+  assert!(postcard::serialize_with_flavor(&FailingSerialize, Blake3HashFlavor::new(&mut h_err)).is_err());
 }
 
 #[cfg(feature = "ledger")]

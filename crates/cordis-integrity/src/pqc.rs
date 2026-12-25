@@ -1,6 +1,7 @@
 //! Post-quantum signing (FIPS 204 ML-DSA-65) and revocation-aware [`TrustStore`].
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use fips204::ml_dsa_65;
@@ -93,13 +94,13 @@ const VERIFY_CACHE_SHARDS: usize = 16;
 const VERIFY_CACHE_SLOTS: usize = 32;
 const VERIFY_CACHE_DOMAIN: &[u8] = b"cordis:integrity:mldsa65-verify-cache:v1\0";
 
-struct VerifyCacheShard {
+struct VerifyCacheShardInner {
   entries: [Blake3Hash; VERIFY_CACHE_SLOTS],
   occupied: u32,
   cursor: usize,
 }
 
-impl VerifyCacheShard {
+impl VerifyCacheShardInner {
   const fn new() -> Self {
     Self { entries: [Blake3Hash::ZERO; VERIFY_CACHE_SLOTS], occupied: 0, cursor: 0 }
   }
@@ -114,43 +115,90 @@ impl VerifyCacheShard {
     }
     false
   }
-  fn insert(&mut self, key: Blake3Hash) {
+  fn insert(&mut self, key: Blake3Hash) -> Option<usize> {
     if self.contains(&key) {
-      return;
+      return None;
     }
     let idx = self.cursor;
     self.entries[idx] = key;
     self.occupied |= 1u32 << idx;
     self.cursor = (idx + 1) & (VERIFY_CACHE_SLOTS - 1);
+    Some(idx)
   }
 }
 
-static VERIFY_CACHE: OnceLock<[Mutex<VerifyCacheShard>; VERIFY_CACHE_SHARDS]> = OnceLock::new();
+struct VerifyCacheShard {
+  tags: [AtomicU64; VERIFY_CACHE_SLOTS],
+  inner: Mutex<VerifyCacheShardInner>,
+}
+
+impl VerifyCacheShard {
+  fn new() -> Self {
+    Self { tags: std::array::from_fn(|_| AtomicU64::new(0)), inner: Mutex::new(VerifyCacheShardInner::new()) }
+  }
+  #[inline]
+  fn may_contain(&self, tag: u64) -> bool {
+    self.tags.iter().any(|slot| slot.load(Ordering::Relaxed) == tag)
+  }
+}
+
+static VERIFY_CACHE: OnceLock<[VerifyCacheShard; VERIFY_CACHE_SHARDS]> = OnceLock::new();
 
 #[inline]
-fn verify_cache_shards() -> &'static [Mutex<VerifyCacheShard>; VERIFY_CACHE_SHARDS] {
-  VERIFY_CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::new(VerifyCacheShard::new())))
+fn verify_cache_shards() -> &'static [VerifyCacheShard; VERIFY_CACHE_SHARDS] {
+  VERIFY_CACHE.get_or_init(|| std::array::from_fn(|_| VerifyCacheShard::new()))
 }
 
 #[inline]
-fn verify_cache_key(key_id: &Blake3Hash, msg: &[u8], sig_digest: &Blake3Hash, ctx: &[u8]) -> Blake3Hash {
+fn verify_input_key(key_id: &Blake3Hash, msg: &[u8], ctx: &[u8]) -> Blake3Hash {
+  const D_LEN: usize = VERIFY_CACHE_DOMAIN.len();
+  const FAST_MAX: usize = 384;
+  let total = D_LEN + 32 + 8 + ctx.len() + 8 + msg.len();
+  if total <= FAST_MAX {
+    let mut buf = [0u8; FAST_MAX];
+    buf[..D_LEN].copy_from_slice(VERIFY_CACHE_DOMAIN);
+    let mut off = D_LEN;
+    buf[off..off + 32].copy_from_slice(key_id.as_bytes());
+    off += 32;
+    buf[off..off + 8].copy_from_slice(&(ctx.len() as u64).to_le_bytes());
+    off += 8;
+    buf[off..off + ctx.len()].copy_from_slice(ctx);
+    off += ctx.len();
+    buf[off..off + 8].copy_from_slice(&(msg.len() as u64).to_le_bytes());
+    off += 8;
+    buf[off..off + msg.len()].copy_from_slice(msg);
+    return blake3_hash(&buf[..total]);
+  }
   let mut h = Blake3Hasher::new();
-  h.update(VERIFY_CACHE_DOMAIN).update(key_id.as_bytes()).update(sig_digest.as_bytes()).update_len_prefixed(ctx).update_len_prefixed(msg);
+  h.update(VERIFY_CACHE_DOMAIN).update(key_id.as_bytes()).update_len_prefixed(ctx).update_len_prefixed(msg);
   h.finalize()
+}
+
+#[inline]
+fn verify_cache_key(key_id: &Blake3Hash, msg: &[u8], sig: &[u8; ML_DSA_65_SIGNATURE_LEN], ctx: &[u8]) -> Blake3Hash {
+  let mut h = Blake3Hasher::new();
+  h.update(sig).update(VERIFY_CACHE_DOMAIN).update(key_id.as_bytes()).update_len_prefixed(ctx).update_len_prefixed(msg);
+  h.finalize()
+}
+
+#[inline]
+fn cache_key_tag(key: &Blake3Hash) -> u64 {
+  let b = key.as_bytes();
+  u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) | 1
 }
 
 pub struct MlDsa65Signature {
   bytes: Box<[u8; ML_DSA_65_SIGNATURE_LEN]>,
-  digest: OnceLock<Blake3Hash>,
+  verified_input: OnceLock<Blake3Hash>,
 }
 
 impl Clone for MlDsa65Signature {
   fn clone(&self) -> Self {
-    let digest = OnceLock::new();
-    if let Some(&d) = self.digest.get() {
-      let _ = digest.set(d);
+    let verified_input = OnceLock::new();
+    if let Some(&v) = self.verified_input.get() {
+      let _ = verified_input.set(v);
     }
-    Self { bytes: self.bytes.clone(), digest }
+    Self { bytes: self.bytes.clone(), verified_input }
   }
 }
 
@@ -164,7 +212,7 @@ impl Eq for MlDsa65Signature {}
 
 impl MlDsa65Signature {
   pub fn from_bytes(b: [u8; ML_DSA_65_SIGNATURE_LEN]) -> Self {
-    Self { bytes: Box::new(b), digest: OnceLock::new() }
+    Self { bytes: Box::new(b), verified_input: OnceLock::new() }
   }
   pub fn try_from_slice(s: &[u8]) -> Result<Self, IntegrityError> {
     to_arr(s, "ML-DSA-65 signature").map(Self::from_bytes)
@@ -175,14 +223,10 @@ impl MlDsa65Signature {
   pub fn as_slice(&self) -> &[u8] {
     self.bytes.as_slice()
   }
-  #[inline]
-  fn cached_digest(&self) -> Blake3Hash {
-    *self.digest.get_or_init(|| blake3_hash(self.as_slice()))
-  }
 }
 impl fmt::Debug for MlDsa65Signature {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("MlDsa65Signature").field("len", &ML_DSA_65_SIGNATURE_LEN).field("digest", &self.cached_digest()).finish()
+    f.debug_struct("MlDsa65Signature").field("len", &ML_DSA_65_SIGNATURE_LEN).field("digest", &blake3_hash(self.as_slice())).finish()
   }
 }
 
@@ -225,18 +269,28 @@ impl MlDsa65PublicKey {
     if ctx.len() > ML_DSA_65_MAX_CONTEXT_LEN {
       return false;
     }
-    let sig_digest = sig.cached_digest();
-    let cache_key = verify_cache_key(&self.inner.key_id, msg, &sig_digest, ctx);
-    let shard_idx = (cache_key.as_bytes()[0] as usize) & (VERIFY_CACHE_SHARDS - 1);
-    let shard = &verify_cache_shards()[shard_idx];
-    if let Ok(guard) = shard.lock()
-      && guard.contains(&cache_key)
+    if let Some(verified) = sig.verified_input.get()
+      && *verified == verify_input_key(&self.inner.key_id, msg, ctx)
     {
       return true;
     }
+    let cache_key = verify_cache_key(&self.inner.key_id, msg, sig.as_bytes(), ctx);
+    let tag = cache_key_tag(&cache_key);
+    let shard_idx = (cache_key.as_bytes()[0] as usize) & (VERIFY_CACHE_SHARDS - 1);
+    let shard = &verify_cache_shards()[shard_idx];
+    if shard.may_contain(tag)
+      && let Ok(guard) = shard.inner.lock()
+      && guard.contains(&cache_key)
+    {
+      let _ = sig.verified_input.set(verify_input_key(&self.inner.key_id, msg, ctx));
+      return true;
+    }
     let valid = self.inner.key.verify(msg, sig.as_bytes(), ctx);
-    if valid && let Ok(mut guard) = shard.lock() {
-      guard.insert(cache_key);
+    if valid
+      && let Ok(mut guard) = shard.inner.lock()
+      && let Some(idx) = guard.insert(cache_key)
+    {
+      shard.tags[idx].store(tag, Ordering::Release);
     }
     valid
   }
