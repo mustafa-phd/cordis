@@ -897,6 +897,377 @@ crate::common::mt_test!(dev_watch_reloads_edited_dotenv_keys_and_preserves_proce
   assert!(reloaded_v3, "expected dev rebuild to pick up edited .env key without spec changes; log:\n{}", std::fs::read_to_string(&build_log).unwrap_or_default());
 });
 
+#[cfg(unix)]
+async fn poll_until(timeout: Duration, step_ms: u64, mut check: impl FnMut() -> bool, mut nudge: impl FnMut(u32)) -> bool {
+  let mut seq = 0u32;
+  tokio::time::timeout(timeout, async {
+    let mut tick = tokio::time::interval(Duration::from_millis(step_ms));
+    loop {
+      tick.tick().await;
+      if check() {
+        return true;
+      }
+      seq += 1;
+      nudge(seq);
+    }
+  })
+  .await
+  .unwrap_or(false)
+}
+
+#[cfg(unix)]
+crate::common::mt_test!(build_watch_recovers_from_dotenv_deletion_invalid_utf8_and_malformed_config, async {
+  let dir = TestProject::new("build-watch-env-recovery");
+  let (cfg_path, env_path, src_dir, stub, build_log) =
+    (dir.path().join("cordis.yml"), dir.path().join(".env"), dir.create_dir("plug-src"), dir.write_file("stub.wasm", VALID_COMPONENT_WASM), dir.path().join("build.log"));
+  let src_file = src_dir.join("main.rs");
+  std::fs::write(&src_file, "init").unwrap();
+  std::fs::write(&env_path, "OUT_WASM=v1.wasm\nBUILD_FLAG=v1\n").unwrap();
+
+  let cfg_body = format!(
+    "builds:\n  - id: rec-plug\n    source: \"{}\"\n    output: \"./dist/${{OUT_WASM:-fallback.wasm}}\"\n    build:\n      - sh\n      - -c\n      - |\n        mkdir -p '{}'\n        out=\"${{OUT_WASM:-fallback.wasm}}\"\n        cp '{}' \"{}/$out\"\n        printf 'SRC=%s|OUT=%s|FLAG=%s\\n' \"$(cat '{}')\" \"$out\" \"${{BUILD_FLAG:-unset}}\" >> '{}'\n",
+    src_dir.display(),
+    dir.path().join("dist").display(),
+    stub.display(),
+    dir.path().join("dist").display(),
+    src_file.display(),
+    build_log.display(),
+  );
+  std::fs::write(&cfg_path, &cfg_body).unwrap();
+
+  let (sh_tx, sh_rx) = tokio::sync::oneshot::channel::<()>();
+  let opts = BuildOptions {
+    path: cfg_path.to_string_lossy().into_owned(),
+    build: BuildRunOptions::default(),
+    env: EnvLoadOptions::default(),
+    config_overrides: vec![],
+    plugins: vec![],
+    trust_keys: vec![],
+    allow_unsigned_wasm: true,
+    json: false,
+    watch: true,
+    run: false,
+  };
+  let penv = BTreeMap::new();
+  let task = tokio::spawn(async move {
+    run_build(&opts, cordis_cli::BuildExec { process_env: Some(&penv), ..Default::default() }, async move {
+      let _ = sh_rx.await;
+    })
+    .await
+  });
+
+  let log_has = |needle: &str| std::fs::read_to_string(&build_log).is_ok_and(|c| c.contains(needle));
+  assert!(poll_until(Duration::from_secs(6), 25, || log_has("SRC=init|OUT=v1.wasm|FLAG=v1"), |_| {}).await, "initial build failed");
+
+  // 1. Delete .env during active watch loop: loop survives and reloads fallback, then picks up restored .env.
+  std::fs::remove_file(&env_path).unwrap();
+  assert!(
+    poll_until(
+      Duration::from_secs(6),
+      120,
+      || dir.path().join("dist/fallback.wasm").is_file() && log_has("OUT=fallback.wasm|FLAG=unset"),
+      |s| {
+        std::fs::write(&cfg_path, format!("{cfg_body}# del-{s}\n")).unwrap();
+      }
+    )
+    .await,
+    "build --watch must survive .env deletion; log:\n{}",
+    std::fs::read_to_string(&build_log).unwrap_or_default()
+  );
+
+  std::fs::write(&env_path, "OUT_WASM=v2.wasm\nBUILD_FLAG=restored\n").unwrap();
+  assert!(
+    poll_until(
+      Duration::from_secs(6),
+      120,
+      || dir.path().join("dist/v2.wasm").is_file() && log_has("OUT=v2.wasm|FLAG=restored"),
+      |s| {
+        std::fs::write(&cfg_path, format!("{cfg_body}# restore-{s}\n")).unwrap();
+      }
+    )
+    .await,
+    "build --watch must recover restored .env; log:\n{}",
+    std::fs::read_to_string(&build_log).unwrap_or_default()
+  );
+
+  // 2. Write invalid UTF-8 to .env: reload_and_rewatch_specs preserves prior state on source rebuilds.
+  std::fs::write(&env_path, [0xff, 0xfe, b'\n']).unwrap();
+  assert!(
+    poll_until(
+      Duration::from_secs(6),
+      120,
+      || log_has("SRC=bad-utf8|OUT=v2.wasm|FLAG=restored"),
+      |s| {
+        std::fs::write(&cfg_path, format!("{cfg_body}# bad-utf8-{s}\n")).unwrap();
+        std::fs::write(&src_file, "bad-utf8").unwrap();
+      }
+    )
+    .await,
+    "invalid UTF-8 .env must preserve prior build state; log:\n{}",
+    std::fs::read_to_string(&build_log).unwrap_or_default()
+  );
+
+  // 3. Write malformed YAML to cordis.yml: preserves prior state until valid files return.
+  std::fs::write(&cfg_path, "builds:\n  - [unterminated\n").unwrap();
+  assert!(
+    poll_until(
+      Duration::from_secs(6),
+      120,
+      || log_has("SRC=bad-yaml|OUT=v2.wasm|FLAG=restored"),
+      |s| {
+        std::fs::write(&cfg_path, format!("builds:\n  - [unterminated # {s}\n")).unwrap();
+        std::fs::write(&src_file, "bad-yaml").unwrap();
+      }
+    )
+    .await,
+    "malformed cordis.yml must preserve prior build state; log:\n{}",
+    std::fs::read_to_string(&build_log).unwrap_or_default()
+  );
+
+  // 4. Restore valid .env and valid cordis.yml: full recovery.
+  std::fs::write(&env_path, "OUT_WASM=v3.wasm\nBUILD_FLAG=recovered\n").unwrap();
+  assert!(
+    poll_until(
+      Duration::from_secs(6),
+      120,
+      || dir.path().join("dist/v3.wasm").is_file() && log_has("OUT=v3.wasm|FLAG=recovered"),
+      |s| {
+        std::fs::write(&cfg_path, format!("{cfg_body}# ok-{s}\n")).unwrap();
+      }
+    )
+    .await,
+    "build --watch must recover after valid files return; log:\n{}",
+    std::fs::read_to_string(&build_log).unwrap_or_default()
+  );
+
+  let _ = sh_tx.send(());
+  assert_eq!(tokio::time::timeout(Duration::from_secs(5), task).await.expect("build watch shutdown").unwrap().expect("build watch ok"), 0);
+});
+
+#[cfg(unix)]
+crate::common::mt_test!(dev_watch_recovers_from_dotenv_deletion_invalid_utf8_and_malformed_config, async {
+  let dir = TestProject::new("dev-watch-env-recovery");
+  let (cfg_path, env_path, src_dir, stub, build_log) = (
+    dir.path().join("cordis.yml"),
+    dir.path().join(".env"),
+    dir.create_dir("plug-src"),
+    dir.write_file("stub.wasm", crate::common::build_static_plugin_wasm(b"ok", b"ev")),
+    dir.path().join("build.log"),
+  );
+  let src_file = src_dir.join("main.rs");
+  std::fs::write(&src_file, "init").unwrap();
+  std::fs::write(&env_path, "OUT_WASM=dev_v1.wasm\nBUILD_FLAG=v1\n").unwrap();
+
+  let cfg_body = format!(
+    "- id: dev-rec-plug\n  name: \"./dist/${{OUT_WASM:-dev_fallback.wasm}}\"\n  source: \"{}\"\n  build:\n    - sh\n    - -c\n    - |\n      mkdir -p '{}'\n      out=\"${{OUT_WASM:-dev_fallback.wasm}}\"\n      cp '{}' \"{}/$out\"\n      printf 'SRC=%s|OUT=%s|FLAG=%s\\n' \"$(cat '{}')\" \"$out\" \"${{BUILD_FLAG:-unset}}\" >> '{}'\n",
+    src_dir.display(),
+    dir.path().join("dist").display(),
+    stub.display(),
+    dir.path().join("dist").display(),
+    src_file.display(),
+    build_log.display(),
+  );
+  std::fs::write(&cfg_path, &cfg_body).unwrap();
+
+  let penv = BTreeMap::new();
+  let env_res = load_cli_env_for_config(&cfg_path.to_string_lossy(), &EnvLoadOptions::default(), Some(&penv)).unwrap();
+  let ((ready_tx, ready_rx), (sh_tx, sh_rx)) = (tokio::sync::oneshot::channel::<()>(), tokio::sync::oneshot::channel::<()>());
+  let opts = DevOptions {
+    config: WorkerConfig {
+      path: cfg_path.to_string_lossy().into_owned(),
+      base_url: Some(dir.path().to_string_lossy().into_owned()),
+      allow_unsigned_wasm: true,
+      watch: true,
+      env: EnvLoadOptions::default(),
+      ..Default::default()
+    },
+    build: BuildRunOptions::default(),
+    plugins: vec![],
+    skip_build: false,
+    debounce_ms: 40,
+    hmr_port: 0,
+    hmr_port_explicit: false,
+    no_hmr: true,
+    env: EnvLoadOptions::default(),
+  };
+  let dev_task = tokio::spawn(async move {
+    run_dev(opts, cordis_cli::DevExec { cli_env: Some(&env_res), output: CliOutputOptions::default(), ready: Some(ready_tx), ..Default::default() }, async move {
+      let _ = sh_rx.await;
+    })
+    .await
+  });
+
+  tokio::time::timeout(Duration::from_secs(5), ready_rx).await.expect("dev ready timeout").expect("dev ready");
+  let log_has = |needle: &str| std::fs::read_to_string(&build_log).is_ok_and(|c| c.contains(needle));
+  assert!(log_has("SRC=init|OUT=dev_v1.wasm|FLAG=v1"));
+
+  // 1. Delete .env and verify watch loop survives and picks up restored .env.
+  std::fs::remove_file(&env_path).unwrap();
+  assert!(
+    poll_until(
+      Duration::from_secs(6),
+      120,
+      || dir.path().join("dist/dev_fallback.wasm").is_file() && log_has("OUT=dev_fallback.wasm|FLAG=unset"),
+      |s| {
+        std::fs::write(&cfg_path, format!("{cfg_body}# del-{s}\n")).unwrap();
+      }
+    )
+    .await,
+    "run_dev must survive .env deletion; log:\n{}",
+    std::fs::read_to_string(&build_log).unwrap_or_default()
+  );
+
+  std::fs::write(&env_path, "OUT_WASM=dev_v2.wasm\nBUILD_FLAG=restored\n").unwrap();
+  assert!(
+    poll_until(
+      Duration::from_secs(6),
+      120,
+      || dir.path().join("dist/dev_v2.wasm").is_file() && log_has("OUT=dev_v2.wasm|FLAG=restored"),
+      |s| {
+        std::fs::write(&cfg_path, format!("{cfg_body}# restore-{s}\n")).unwrap();
+      }
+    )
+    .await,
+    "run_dev must recover restored .env; log:\n{}",
+    std::fs::read_to_string(&build_log).unwrap_or_default()
+  );
+
+  // 2. Write invalid UTF-8 to .env: prior state preserved during error.
+  std::fs::write(&env_path, [0xff, 0xfe, b'\n']).unwrap();
+  assert!(
+    poll_until(
+      Duration::from_secs(6),
+      120,
+      || log_has("SRC=bad-utf8|OUT=dev_v2.wasm|FLAG=restored"),
+      |s| {
+        std::fs::write(&cfg_path, format!("{cfg_body}# bad-utf8-{s}\n")).unwrap();
+        std::fs::write(&src_file, "bad-utf8").unwrap();
+      }
+    )
+    .await,
+    "run_dev must preserve prior state on invalid UTF-8 .env; log:\n{}",
+    std::fs::read_to_string(&build_log).unwrap_or_default()
+  );
+
+  // 3. Write malformed YAML to cordis.yml: prior state preserved until valid files return.
+  std::fs::write(&cfg_path, "- [unterminated\n").unwrap();
+  assert!(
+    poll_until(
+      Duration::from_secs(6),
+      120,
+      || log_has("SRC=bad-yaml|OUT=dev_v2.wasm|FLAG=restored"),
+      |s| {
+        std::fs::write(&cfg_path, format!("- [unterminated # {s}\n")).unwrap();
+        std::fs::write(&src_file, "bad-yaml").unwrap();
+      }
+    )
+    .await,
+    "run_dev must preserve prior state on malformed cordis.yml; log:\n{}",
+    std::fs::read_to_string(&build_log).unwrap_or_default()
+  );
+
+  // 4. Restore valid .env and cordis.yml: full recovery.
+  std::fs::write(&env_path, "OUT_WASM=dev_v3.wasm\nBUILD_FLAG=recovered\n").unwrap();
+  assert!(
+    poll_until(
+      Duration::from_secs(6),
+      120,
+      || dir.path().join("dist/dev_v3.wasm").is_file() && log_has("OUT=dev_v3.wasm|FLAG=recovered"),
+      |s| {
+        std::fs::write(&cfg_path, format!("{cfg_body}# ok-{s}\n")).unwrap();
+      }
+    )
+    .await,
+    "run_dev must recover after valid files return; log:\n{}",
+    std::fs::read_to_string(&build_log).unwrap_or_default()
+  );
+
+  let _ = sh_tx.send(());
+  assert_eq!(tokio::time::timeout(Duration::from_secs(5), dev_task).await.expect("dev shutdown").unwrap().expect("dev run ok"), 0);
+});
+
+#[cfg(unix)]
+crate::common::mt_test!(dev_preboot_failure_recovers_when_dotenv_is_restored, async {
+  let dir = TestProject::new("dev-preboot-dotenv-recovery");
+  let (cfg_path, env_path, src_dir, stub, build_log) = (
+    dir.path().join("cordis.yml"),
+    dir.path().join(".env"),
+    dir.create_dir("plug-src"),
+    dir.write_file("stub.wasm", crate::common::build_static_plugin_wasm(b"ok", b"ev")),
+    dir.path().join("build.log"),
+  );
+  let out_wasm = dir.path().join("dist/boot.wasm");
+  let cfg_body = format!(
+    "- id: preboot-plug\n  name: ./dist/boot.wasm\n  source: \"{}\"\n  build:\n    - sh\n    - -c\n    - |\n      if [ \"${{BOOT_TOKEN:-}}\" != \"ready\" ]; then\n        printf 'PREBOOT_FAIL\\n' >> '{}'\n        exit 1\n      fi\n      mkdir -p '{}'\n      cp '{}' '{}'\n      printf 'BOOT_OK=%s\\n' \"$BOOT_TOKEN\" >> '{}'\n",
+    src_dir.display(),
+    build_log.display(),
+    dir.path().join("dist").display(),
+    stub.display(),
+    out_wasm.display(),
+    build_log.display(),
+  );
+  std::fs::write(&cfg_path, &cfg_body).unwrap();
+
+  let penv = BTreeMap::new();
+  let ((ready_tx, mut ready_rx), (sh_tx, sh_rx)) = (tokio::sync::oneshot::channel::<()>(), tokio::sync::oneshot::channel::<()>());
+  let opts = DevOptions {
+    config: WorkerConfig {
+      path: cfg_path.to_string_lossy().into_owned(),
+      base_url: Some(dir.path().to_string_lossy().into_owned()),
+      allow_unsigned_wasm: true,
+      watch: true,
+      env: EnvLoadOptions::default(),
+      ..Default::default()
+    },
+    build: BuildRunOptions::default(),
+    plugins: vec![],
+    skip_build: false,
+    debounce_ms: 40,
+    hmr_port: 0,
+    hmr_port_explicit: false,
+    no_hmr: true,
+    env: EnvLoadOptions::default(),
+  };
+  let dev_task = tokio::spawn(async move {
+    run_dev(opts, cordis_cli::DevExec { process_env: Some(&penv), output: CliOutputOptions::default(), ready: Some(ready_tx), ..Default::default() }, async move {
+      let _ = sh_rx.await;
+    })
+    .await
+  });
+
+  // Initial build fails because .env is absent and BOOT_TOKEN is unset; runtime must not boot yet.
+  assert!(poll_until(Duration::from_secs(6), 25, || std::fs::read_to_string(&build_log).is_ok_and(|c| c.contains("PREBOOT_FAIL")), |_| {}).await, "expected initial pre-boot build failure");
+  assert!(ready_rx.try_recv().is_err(), "run_dev must not signal ready while initial build is failing");
+
+  // Invalid UTF-8 .env during pre-boot recovery must not terminate run_dev.
+  std::fs::write(&env_path, [0xff, 0xfe, b'\n']).unwrap();
+  std::fs::write(&cfg_path, format!("{cfg_body}# bad-utf8\n")).unwrap();
+
+  // Restore valid .env and nudge config reload until run_dev retries, succeeds, and boots.
+  std::fs::write(&env_path, "BOOT_TOKEN=ready\n").unwrap();
+  let mut seq = 0u32;
+  let booted = tokio::time::timeout(Duration::from_secs(6), async {
+    let mut tick = tokio::time::interval(Duration::from_millis(120));
+    loop {
+      tokio::select! {
+        res = &mut ready_rx => return res.is_ok(),
+        _ = tick.tick() => {
+          seq += 1;
+          std::fs::write(&cfg_path, format!("{cfg_body}# recover-{seq}\n")).unwrap();
+        }
+      }
+    }
+  })
+  .await
+  .unwrap_or(false);
+  assert!(booted, "run_dev must recover from pre-boot failure when .env is restored; log:\n{}", std::fs::read_to_string(&build_log).unwrap_or_default());
+  assert!(out_wasm.is_file());
+  assert!(std::fs::read_to_string(&build_log).unwrap().contains("BOOT_OK=ready"));
+
+  let _ = sh_tx.send(());
+  assert_eq!(tokio::time::timeout(Duration::from_secs(5), dev_task).await.expect("dev shutdown").unwrap().expect("dev run ok"), 0);
+});
+
 const VALID_COMPONENT_WASM_A: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00];
 const VALID_COMPONENT_WASM_B: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00, 0x00, 0x02, 0x00];
 

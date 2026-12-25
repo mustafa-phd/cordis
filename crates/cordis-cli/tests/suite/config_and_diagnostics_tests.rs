@@ -2874,3 +2874,113 @@ fn doctor_structured_fix_hints_dry_run_and_real_auto_fix() {
     assert_eq!(fixed_target.fixes[0].status, DoctorFixStatus::Applied);
   }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn doctor_auto_fix_failure_branches_and_mixed_report() {
+  const VALID_COMPONENT_WASM_A: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+
+  let dir = TestProject::new("doctor-autofix-failures");
+  let keys_dir = dir.create_dir("keys");
+  let sk_path = keys_dir.join("dev.ml-dsa-65.sk");
+  let pk_path = keys_dir.join("dev.ml-dsa-65.pk");
+  run_keygen(&KeygenOptions { out_secret: sk_path.to_string_lossy().into_owned(), out_public: pk_path.to_string_lossy().into_owned(), force: true }).expect("keygen");
+
+  let base_opts = |path: &std::path::Path, trust_keys: Vec<String>, allow_unsigned_wasm: bool| DoctorOptions {
+    path: path.to_string_lossy().into_owned(),
+    target: None,
+    extra_plugins: vec![],
+    trust_keys,
+    allow_unsigned_wasm,
+    env: no_env_opts(),
+    config_overrides: vec![],
+    json: false,
+    fix: true,
+    dry_run: false,
+  };
+  let host_path = BTreeMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap_or_default())]);
+
+  // 1. Mixed auto-fix: one SignPlugin succeeds (Applied) while a second SignPlugin fails (missing signing key -> Failed).
+  dir.create_dir("good_src");
+  dir.create_dir("bad_src");
+  dir.write_file("good_sign.wasm", VALID_COMPONENT_WASM_A);
+  dir.write_file("bad_sign.wasm", VALID_COMPONENT_WASM_A);
+  let mixed_cfg = dir.write_file(
+    "mixed.yml",
+    concat!(
+      "- id: good-plug\n", "  name: ./good_sign.wasm\n", "  source: ./good_src\n", "  build: [sh, -c, \"true\"]\n", "  sign_key: ./keys/dev.ml-dsa-65.sk\n", "- id: bad-sign-plug\n",
+      "  name: ./bad_sign.wasm\n", "  source: ./bad_src\n", "  build: [sh, -c, \"true\"]\n", "  sign_key: ./keys/missing.sk\n",
+    ),
+  );
+
+  let mixed = run_doctor(&base_opts(&mixed_cfg, vec!["./keys/dev.ml-dsa-65.pk".into()], false), Some(&host_path), Some(dir.path()));
+  assert!(mixed.has_failures());
+  assert_eq!(mixed.fixes.len(), 2);
+  let good_fix = mixed.fixes.iter().find(|f| f.check == "plugin:./good_sign.wasm").expect("good_sign fix action");
+  let bad_fix = mixed.fixes.iter().find(|f| f.check == "plugin:./bad_sign.wasm").expect("bad_sign fix action");
+  assert_eq!(good_fix.status, DoctorFixStatus::Applied);
+  assert_eq!(bad_fix.status, DoctorFixStatus::Failed);
+  assert!(!bad_fix.message.is_empty());
+
+  // Post-fix diagnostic refresh: fixed check becomes Pass, failed check stays Fail.
+  assert_eq!(mixed.checks.iter().find(|c| c.name == "plugin:./good_sign.wasm").unwrap().status, CheckStatus::Pass);
+  assert_eq!(mixed.checks.iter().find(|c| c.name == "plugin:./bad_sign.wasm").unwrap().status, CheckStatus::Fail);
+  assert!(dir.path().join("good_sign.wasm.sig").is_file());
+  assert!(!dir.path().join("bad_sign.wasm.sig").exists());
+
+  // Text report uses `Fixes:` heading (not dry-run) with both `[FIXED]` and `[FAILED]` tags.
+  let text = format_doctor_report(&mixed);
+  assert!(text.contains("Fixes:\n"), "expected Fixes: heading in report:\n{text}");
+  assert!(!text.contains("Planned fixes (dry-run):"), "non-dry-run report must not emit dry-run heading:\n{text}");
+  assert!(text.contains("[FIXED] plugin:./good_sign.wasm:"), "expected [FIXED] tag:\n{text}");
+  assert!(text.contains("[FAILED] plugin:./bad_sign.wasm:"), "expected [FAILED] tag:\n{text}");
+
+  // JSON report serializes both `"applied"` and `"failed"` in `fixes`.
+  let json: serde_json::Value = serde_json::from_str(&format_report_json(&mixed).unwrap()).unwrap();
+  let fixes_arr = json["fixes"].as_array().expect("fixes array in JSON");
+  assert_eq!(fixes_arr.len(), 2);
+  assert!(fixes_arr.iter().any(|f| f["check"] == "plugin:./good_sign.wasm" && f["status"] == "applied"));
+  assert!(fixes_arr.iter().any(|f| f["check"] == "plugin:./bad_sign.wasm" && f["status"] == "failed"));
+
+  // 2. BuildPlugin and InstallRustTarget failure branches (unix shims + builder feature).
+  #[cfg(all(unix, feature = "builder"))]
+  {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 2a. BuildPlugin failure (failing custom build command).
+    dir.create_dir("fail_build_src");
+    let fail_build_cfg = dir.write_file("fail_build.yml", "- id: fail-plug\n  name: ./dist/fail_built.wasm\n  source: ./fail_build_src\n  build: [sh, -c, \"echo build-fix-boom >&2; exit 1\"]\n");
+    let build_rep = run_doctor(&base_opts(&fail_build_cfg, vec![], true), Some(&host_path), Some(dir.path()));
+    assert!(build_rep.has_failures());
+    assert_eq!(build_rep.fixes.len(), 1);
+    assert_eq!(build_rep.fixes[0].status, DoctorFixStatus::Failed);
+    assert!(build_rep.fixes[0].message.contains("build-fix-boom") || !build_rep.fixes[0].message.is_empty());
+    assert_eq!(build_rep.checks.iter().find(|c| c.name == "plugin:./dist/fail_built.wasm").unwrap().status, CheckStatus::Fail);
+    assert!(format_doctor_report(&build_rep).contains("[FAILED] plugin:./dist/fail_built.wasm:"));
+
+    // 2b. InstallRustTarget failure (isolated failing rustup shim on PATH).
+    let bin_dir = dir.create_dir("fake_fail_bin");
+    let sysroot_dir = dir.create_dir("fake_fail_sysroot");
+    std::fs::create_dir_all(sysroot_dir.join("lib/rustlib")).unwrap();
+    let write_sh = |name: &str, body: &str| {
+      let p = bin_dir.join(name);
+      std::fs::write(&p, body).unwrap();
+      std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_sh("cargo", "#!/bin/sh\nexit 0\n");
+    write_sh("rustc", &format!("#!/bin/sh\necho '{}'\n", sysroot_dir.display()));
+    write_sh("rustup", "#!/bin/sh\necho 'rustup-fix-boom' >&2\nexit 1\n");
+
+    dir.write_file("rust_fail_plug/Cargo.toml", "[package]\nname = \"tp\"\nversion = \"0.1.0\"\n");
+    let target_cfg = dir.write_file("fail_target.yml", "builds:\n  - id: tp\n    source: ./rust_fail_plug\n    output: ./dist/tp.wasm\n");
+    let fake_env = BTreeMap::from([("PATH".to_owned(), format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default()))]);
+
+    let target_rep = run_doctor(&base_opts(&target_cfg, vec![], true), Some(&fake_env), Some(dir.path()));
+    assert!(target_rep.has_failures());
+    assert_eq!(target_rep.fixes.len(), 1);
+    assert_eq!(target_rep.fixes[0].status, DoctorFixStatus::Failed);
+    assert!(target_rep.fixes[0].message.contains("rustup-fix-boom"), "unexpected message: {}", target_rep.fixes[0].message);
+    assert_eq!(target_rep.checks.iter().find(|c| c.name == "toolchain:tp").unwrap().status, CheckStatus::Fail);
+    assert!(format_doctor_report(&target_rep).contains("[FAILED] toolchain:tp:"));
+  }
+}
