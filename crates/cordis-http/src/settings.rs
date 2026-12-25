@@ -138,12 +138,62 @@ impl HttpConfig {
     pub fn base_url(mut self, v: impl Into<String>) -> Self { self.base_url = Some(v.into()); self }
     pub fn with_tls(self, tls: HttpTlsConfig) -> Self { self.tls(tls) }
     pub fn with_proxy(self, proxy: ProxyConfig) -> Self { self.proxy(proxy) }
-    pub fn is_empty(&self) -> bool { *self == Self::default() }
-    pub fn merge_all<'a>(configs: impl IntoIterator<Item = &'a Self>) -> Self { configs.into_iter().fold(Self::default(), |a, c| a.merge(c)) }
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+      self.base_url.is_none()
+        && self.headers.is_empty()
+        && self.timeout.is_none()
+        && self.connect_timeout.is_none()
+        && self.headers_timeout.is_none()
+        && self.body_timeout.is_none()
+        && self.redirect.is_none()
+        && self.max_redirects.is_none()
+        && self.max_body_bytes.is_none()
+        && self.auto_decompress.is_none()
+        && self.max_decompression_ratio.is_none()
+        && self.keep_alive.is_none()
+        && self.retry.is_none()
+        && self.tls.is_none()
+        && self.proxy.is_none()
+        && self.block_private_ips.is_none()
+        && self.allow_loopback.is_none()
+    }
+    pub fn merge_all<'a>(configs: impl IntoIterator<Item = &'a Self>) -> Self {
+      let mut acc = Self::default();
+      for c in configs {
+        acc.merge_in_place(c);
+      }
+      acc
+    }
     pub fn effective_keep_alive(&self) -> bool { self.keep_alive.unwrap_or(true) }
     pub fn effective_auto_decompress(&self) -> bool { self.auto_decompress.unwrap_or(true) }
     pub fn effective_max_body_bytes(&self) -> Option<usize> { self.max_body_bytes.map_or(Some(DEFAULT_MAX_BODY_BYTES), |n| (n > 0).then_some(n)) }
     pub fn effective_max_decompression_ratio(&self) -> Option<usize> { self.max_decompression_ratio.map_or(Some(DEFAULT_MAX_DECOMPRESSION_RATIO), |n| (n > 0).then_some(n)) }
+  }
+  pub(crate) fn merge_in_place(&mut self, ov: &Self) {
+    if ov.is_empty() {
+      return;
+    }
+    if let Some(ref b) = ov.base_url {
+      self.base_url = Some(b.clone());
+    }
+    if !ov.headers.is_empty() {
+      self.headers.extend_from(&ov.headers);
+    }
+    macro_rules! ov_copy { ($($f:ident),*) => { $(if let Some(v) = ov.$f { self.$f = Some(v); })* }; }
+    ov_copy!(timeout, connect_timeout, headers_timeout, body_timeout, redirect, max_redirects, max_body_bytes, auto_decompress, max_decompression_ratio, keep_alive, block_private_ips, allow_loopback);
+    if let Some(ref o) = ov.retry {
+      self.retry = Some(match self.retry.as_ref() {
+        Some(b) => b.merge(o),
+        None => o.clone(),
+      });
+    }
+    if let Some(ref t) = ov.tls {
+      self.tls = Some(t.clone());
+    }
+    if let Some(ref p) = ov.proxy {
+      self.proxy = Some(p.clone());
+    }
   }
   pub fn merge(&self, ov: &Self) -> Self {
     macro_rules! pick { ($($f:ident),*) => { ($(ov.$f.or(self.$f)),*) }; }

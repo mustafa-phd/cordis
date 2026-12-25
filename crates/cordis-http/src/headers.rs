@@ -4,17 +4,70 @@ use std::sync::{Arc, LazyLock};
 
 use serde::{Deserialize, Serialize};
 
+const TCHAR_LUT: [bool; 256] = {
+  let mut t = [false; 256];
+  let mut b = 0usize;
+  while b < 256 {
+    t[b] = matches!(
+      b as u8,
+      b'0'..=b'9'
+        | b'A'..=b'Z'
+        | b'a'..=b'z'
+        | b'!'
+        | b'#'
+        | b'$'
+        | b'%'
+        | b'&'
+        | b'\''
+        | b'*'
+        | b'+'
+        | b'-'
+        | b'.'
+        | b'^'
+        | b'_'
+        | b'`'
+        | b'|'
+        | b'~'
+    );
+    b += 1;
+  }
+  t
+};
+
+const FIELD_VAL_LUT: [bool; 256] = {
+  let mut t = [false; 256];
+  let mut b = 0usize;
+  while b < 256 {
+    t[b] = b == b'\t' as usize || (b >= 0x20 && b <= 0x7E) || b >= 0x80;
+    b += 1;
+  }
+  t
+};
+
 fwd_methods! {
   /// Returns `true` if `s` is a valid non-empty RFC 9110 HTTP token (`1*tchar`).
   #[inline]
-  pub fn is_valid_http_token(s: &str) -> bool { !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')) }
+  pub fn is_valid_http_token(s: &str) -> bool { !s.is_empty() && s.bytes().all(|b| TCHAR_LUT[b as usize]) }
   /// Returns `true` if `value` is a valid RFC 9110 HTTP field value (`*( HTAB / SP / VCHAR / obs-text )`).
   #[inline]
-  pub fn is_valid_http_field_value(value: &str) -> bool { value.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80) }
+  pub fn is_valid_http_field_value(value: &str) -> bool { value.bytes().all(|b| FIELD_VAL_LUT[b as usize]) }
   /// Returns `true` if `s` is a valid RFC 9110 HTTP header value.
   #[inline]
   pub fn is_valid_http_header_value(s: &str) -> bool { is_valid_http_field_value(s) }
-  pub fn sanitize_header_value(v: &str) -> Cow<'_, str> { if is_valid_http_field_value(v) { Cow::Borrowed(v) } else { Cow::Owned(v.chars().filter(|&c| !matches!(c, '\x00'..='\x08' | '\x0A'..='\x1F' | '\x7F')).collect()) } }
+  #[inline]
+  pub fn sanitize_header_value(v: &str) -> Cow<'_, str> {
+    if is_valid_http_field_value(v) {
+      Cow::Borrowed(v)
+    } else {
+      let mut out = String::with_capacity(v.len());
+      for c in v.chars() {
+        if !matches!(c, '\x00'..='\x08' | '\x0A'..='\x1F' | '\x7F') {
+          out.push(c);
+        }
+      }
+      Cow::Owned(out)
+    }
+  }
   fn into_lower(mut s: String) -> String { if s.bytes().any(|b| b.is_ascii_uppercase()) { s.make_ascii_lowercase(); } s }
 }
 /// Validates all `(name, value)` HTTP headers in O(n) with zero heap allocations,
@@ -119,11 +172,19 @@ impl HttpHeaders {
     }
     let map = Arc::make_mut(&mut self.map);
     #[cfg(not(target_arch = "wasm32"))]
-    other.map.iter().for_each(|(k, v)| {
-      map.append(k.clone(), v.clone());
-    });
+    {
+      map.reserve(other.map.len());
+      for (k, v) in other.map.iter() {
+        map.append(k.clone(), v.clone());
+      }
+    }
     #[cfg(target_arch = "wasm32")]
-    other.map.iter().for_each(|(k, vs)| map.entry(k.clone()).or_default().extend(vs.iter().cloned()));
+    {
+      map.reserve(other.map.len());
+      for (k, vs) in other.map.iter() {
+        map.entry(k.clone()).or_default().extend(vs.iter().cloned());
+      }
+    }
   }
   pub fn override_from(&mut self, other: &Self) {
     if other.is_empty() {
@@ -136,17 +197,20 @@ impl HttpHeaders {
     let map = Arc::make_mut(&mut self.map);
     #[cfg(not(target_arch = "wasm32"))]
     {
-      for k in other.map.keys() {
-        if k != ntex::http::header::SET_COOKIE {
-          map.remove(k);
-        }
-      }
+      map.reserve(other.map.len());
+      let mut prev_key: Option<&ntex::http::header::HeaderName> = None;
       for (k, v) in other.map.iter() {
-        map.append(k.clone(), v.clone());
+        if k == ntex::http::header::SET_COOKIE || prev_key == Some(k) {
+          map.append(k.clone(), v.clone());
+        } else {
+          map.insert(k.clone(), v.clone());
+          prev_key = Some(k);
+        }
       }
     }
     #[cfg(target_arch = "wasm32")]
     {
+      map.reserve(other.map.len());
       for (k, vs) in other.map.iter() {
         if k == "set-cookie" {
           map.entry(k.clone()).or_default().extend(vs.iter().cloned());
@@ -185,8 +249,31 @@ impl HttpHeaders {
     pub fn get(&self, k: &str) -> Option<&str> { self.map.get(k).and_then(|v| v.to_str().ok()) }
     pub fn get_all_iter<'a>(&'a self, k: &str) -> impl Iterator<Item = &'a str> { self.map.get_all(k).filter_map(|v| v.to_str().ok()) }
     pub fn set_ntex_header(&mut self, name: ntex::http::header::HeaderName, value: ntex::http::header::HeaderValue) { Arc::make_mut(&mut self.map).insert(name, value); }
+    pub fn append_ntex_header(&mut self, name: ntex::http::header::HeaderName, value: ntex::http::header::HeaderValue) { Arc::make_mut(&mut self.map).append(name, value); }
     pub fn set_ntex_if_absent(&mut self, name: &ntex::http::header::HeaderName, value: &ntex::http::header::HeaderValue) { if !self.map.contains_key(name) { Arc::make_mut(&mut self.map).insert(name.clone(), value.clone()); } }
+    pub fn contains_ntex(&self, name: &ntex::http::header::HeaderName) -> bool { self.map.contains_key(name) }
+    pub fn remove_ntex(&mut self, name: &ntex::http::header::HeaderName) { if self.map.contains_key(name) { Arc::make_mut(&mut self.map).remove(name); } }
+    pub fn get_ntex_first(&self, name: &ntex::http::header::HeaderName) -> Option<&str> { self.map.get(name).and_then(|v| v.to_str().ok()) }
     pub fn get_ntex_joined(&self, name: &ntex::http::header::HeaderName) -> Option<Cow<'_, str>> { join_header_vals(self.map.get_all(name).filter_map(|v| v.to_str().ok())) }
+    pub fn set_ntex_if_absent_batch(&mut self, extra: Option<(&ntex::http::header::HeaderName, &ntex::http::header::HeaderValue)>, pairs: &[(ntex::http::header::HeaderName, ntex::http::header::HeaderValue)]) {
+      let need_extra = extra.is_some_and(|(k, _)| !self.map.contains_key(k));
+      let missing_pairs = pairs.iter().filter(|(k, _)| !self.map.contains_key(k)).count();
+      if !need_extra && missing_pairs == 0 {
+        return;
+      }
+      let map = Arc::make_mut(&mut self.map);
+      map.reserve(usize::from(need_extra) + missing_pairs);
+      if let Some((k, v)) = extra
+        && !map.contains_key(k)
+      {
+        map.insert(k.clone(), v.clone());
+      }
+      for (k, v) in pairs {
+        if !map.contains_key(k) {
+          map.insert(k.clone(), v.clone());
+        }
+      }
+    }
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> { self.map.iter().filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str(), s))) }
     pub fn from_ntex(map: &ntex::http::HeaderMap) -> Self { if map.is_empty() { Self::new() } else { Self { map: Arc::new(map.clone()) } } }
     pub fn from_ntex_owned(map: ntex::http::HeaderMap) -> Self { if map.is_empty() { Self::new() } else { Self { map: Arc::new(map) } } }
@@ -277,11 +364,43 @@ impl HeaderPatch {
     pub fn omit(mut self, k: impl Into<String>) -> Self { self.push_omit(k); self }
   }
   pub fn apply_to(&self, target: &mut HttpHeaders) {
-    for (k, op) in &self.ops {
-      match op {
-        HeaderPatchOp::Set(v) => target.set_str(k, v),
-        HeaderPatchOp::Append(v) => target.append_str(k, v),
-        HeaderPatchOp::Omit => target.remove_discard(k),
+    if self.ops.is_empty() {
+      return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      let map = Arc::make_mut(&mut target.map);
+      map.reserve(self.ops.len());
+      for (k, op) in &self.ops {
+        match op {
+          HeaderPatchOp::Set(v) => {
+            if let Ok(n) = ntex::http::header::HeaderName::from_bytes(k.as_bytes())
+              && let Ok(hv) = ntex::http::header::HeaderValue::from_bytes(v.as_bytes())
+            {
+              map.insert(n, hv);
+            }
+          }
+          HeaderPatchOp::Append(v) => {
+            if let Ok(n) = ntex::http::header::HeaderName::from_bytes(k.as_bytes())
+              && let Ok(hv) = ntex::http::header::HeaderValue::from_bytes(v.as_bytes())
+            {
+              map.append(n, hv);
+            }
+          }
+          HeaderPatchOp::Omit => {
+            map.remove(k.as_str());
+          }
+        }
+      }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      for (k, op) in &self.ops {
+        match op {
+          HeaderPatchOp::Set(v) => target.set_str(k, v),
+          HeaderPatchOp::Append(v) => target.append_str(k, v),
+          HeaderPatchOp::Omit => target.remove_discard(k),
+        }
       }
     }
   }

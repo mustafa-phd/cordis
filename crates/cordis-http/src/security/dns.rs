@@ -1,4 +1,3 @@
-use std::collections::{HashMap, hash_map::RandomState};
 use std::hash::BuildHasher;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,6 +8,7 @@ use cordis_core::LruCache;
 use tokio::sync::{Semaphore, watch};
 
 use super::ssrf::{SsrfError, is_blocked_hostname_norm, is_blocked_ip, normalize_hostname_cow};
+use crate::fxhash::{FxBuildHasher, FxHashMap};
 
 pub const DEFAULT_DNS_CACHE_CAPACITY: usize = 512;
 pub const DEFAULT_DNS_CACHE_TTL_MS: u64 = 30_000;
@@ -32,7 +32,7 @@ pub type DnsResolverFn = Arc<dyn Fn(&str, u16) -> Result<Vec<IpAddr>, String> + 
 
 struct DnsState {
   cache: LruCache<Arc<str>, (Arc<[IpAddr]>, Instant)>,
-  in_flight: HashMap<Arc<str>, watch::Receiver<Option<DnsResult>>>,
+  in_flight: FxHashMap<Arc<str>, watch::Receiver<Option<DnsResult>>>,
 }
 
 struct CleanupGuard(Arc<[Mutex<DnsState>; DNS_SHARDS]>, usize, Arc<str>, bool);
@@ -49,7 +49,7 @@ impl Drop for CleanupGuard {
 #[derive(Clone)]
 pub struct SsrfDnsCache {
   shards: Arc<[Mutex<DnsState>; DNS_SHARDS]>,
-  hasher: RandomState,
+  hasher: FxBuildHasher,
   generation: Arc<AtomicU64>,
   ttl: Duration,
   lookup_timeout: Duration,
@@ -66,11 +66,11 @@ impl SsrfDnsCache {
     let cap = cfg.capacity.max(1);
     let shards = Arc::new(std::array::from_fn(|i| {
       let shard_cap = (cap / DNS_SHARDS + usize::from(i < cap % DNS_SHARDS)).max(1);
-      Mutex::new(DnsState { cache: LruCache::with_capacity(shard_cap), in_flight: HashMap::new() })
+      Mutex::new(DnsState { cache: LruCache::with_capacity(shard_cap), in_flight: FxHashMap::default() })
     }));
     Self {
       shards,
-      hasher: RandomState::new(),
+      hasher: FxBuildHasher,
       generation: Arc::new(AtomicU64::new(0)),
       ttl: cfg.ttl,
       lookup_timeout: Duration::from_millis(DEFAULT_DNS_LOOKUP_TIMEOUT_MS),

@@ -38,10 +38,29 @@ impl SseEvent {
     self.buf.freeze()
   }
   impl_delegators! {
-    pub fn new() -> Self => Self::default();
+    pub fn new() -> Self => Self { buf: SseBytesMut::with_capacity(64) };
     pub fn event(self, name: impl AsRef<str>) -> Res<Self> => self.field(b"event: ", name.as_ref(), false);
     pub fn id(self, id: impl AsRef<str>) -> Res<Self> => self.field(b"id: ", id.as_ref(), true);
-    pub fn retry(mut self, duration: Duration) -> Self => { use std::fmt::Write; let _ = writeln!(self.buf, "retry: {}", duration.as_millis()); self };
+    pub fn retry(mut self, duration: Duration) -> Self => {
+      let mut tmp = [0u8; 40];
+      let mut idx = tmp.len();
+      let mut v = duration.as_millis();
+      if v == 0 {
+        idx -= 1;
+        tmp[idx] = b'0';
+      } else {
+        while v > 0 {
+          idx -= 1;
+          tmp[idx] = b'0' + (v % 10) as u8;
+          v /= 10;
+        }
+      }
+      self.buf.reserve(7 + (tmp.len() - idx) + 1);
+      self.buf.extend_from_slice(b"retry: ");
+      self.buf.extend_from_slice(&tmp[idx..]);
+      self.buf.extend_from_slice(b"\n");
+      self
+    };
     pub fn comment(self, text: impl AsRef<str>) -> Res<Self> => self.field(b":", text.as_ref(), false);
     pub fn into_bytes(self) -> Bytes => {
       #[cfg(not(target_arch = "wasm32"))]
@@ -68,8 +87,22 @@ impl SseEvent {
     }
   }
   pub fn json_data<T: serde::Serialize>(self, data: T) -> Res<Self> {
-    let json = serde_json::to_string(&data).map_err(|e| ServerError::internal(format!("SSE JSON error: {e}")))?;
-    Ok(self.data(json))
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      let mut this = self;
+      this.buf.reserve(72);
+      this.buf.extend_from_slice(b"data: ");
+      let mut w = cordis_http::NativeBytesWriter(this.buf);
+      serde_json::to_writer(&mut w, &data).map_err(|e| ServerError::internal(format!("SSE JSON error: {e}")))?;
+      this.buf = w.0;
+      this.buf.extend_from_slice(b"\n");
+      Ok(this)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      let json = serde_json::to_string(&data).map_err(|e| ServerError::internal(format!("SSE JSON error: {e}")))?;
+      Ok(self.data(json))
+    }
   }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]

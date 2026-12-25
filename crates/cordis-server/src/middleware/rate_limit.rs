@@ -1,8 +1,8 @@
 use super::forwarded::TrustProxyConfig;
+use crate::fxhash::{FxBuildHasher, FxHashMap};
 use cordis_core::lock::lock;
 use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
-use std::collections::{HashMap, hash_map::RandomState};
 use std::hash::{BuildHasher, Hash};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -99,7 +99,7 @@ impl RateLimitLookup<IpAddr> for &IpAddr {
 
 struct Shard<K> {
   cap: usize,
-  entries: HashMap<K, u32>,
+  entries: FxHashMap<K, u32>,
   slots: Vec<Slot<K>>,
   free_head: u32,
   active: List,
@@ -108,7 +108,7 @@ struct Shard<K> {
 }
 impl<K: Eq + Hash + Clone> Shard<K> {
   fn new(cap: usize) -> Self {
-    Self { cap: cap.min((u32::MAX - 1) as usize), entries: HashMap::new(), slots: Vec::new(), free_head: NONE, active: List::EMPTY, throttled: List::EMPTY, by_exp: List::EMPTY }
+    Self { cap: cap.min((u32::MAX - 1) as usize), entries: FxHashMap::default(), slots: Vec::new(), free_head: NONE, active: List::EMPTY, throttled: List::EMPTY, by_exp: List::EMPTY }
   }
   fn entry_mut(&mut self, idx: u32) -> &mut Entry<K> {
     match &mut self.slots[idx as usize] {
@@ -318,14 +318,14 @@ pub struct RateLimitResult {
 pub struct RateLimitStore<K = Arc<str>> {
   max: u64,
   window: Duration,
-  hasher: RandomState,
+  hasher: FxBuildHasher,
   shards: [Mutex<Shard<K>>; SHARDS],
 }
 impl<K: Eq + Hash + Clone> RateLimitStore<K> {
   pub fn new(cfg: &RateLimitConfig) -> Self {
     let t = cfg.max_keys.max(1);
     let shards = std::array::from_fn(|i| Mutex::new(Shard::new((t / SHARDS + usize::from(i < t % SHARDS)).max(1))));
-    Self { max: cfg.max, window: Duration::from_millis(cfg.window_ms.max(1)), hasher: RandomState::new(), shards }
+    Self { max: cfg.max, window: Duration::from_millis(cfg.window_ms.max(1)), hasher: FxBuildHasher, shards }
   }
   pub fn check_at<L>(&self, key: L, now: Instant) -> RateLimitResult
   where

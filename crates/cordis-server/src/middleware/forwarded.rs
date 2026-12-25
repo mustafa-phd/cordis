@@ -5,13 +5,23 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub fn parse_ip(raw: &str) -> Option<IpAddr> {
   let s = raw.trim().trim_matches('"');
-  if s.starts_with('[') {
+  let bytes = s.as_bytes();
+  if bytes.is_empty() {
+    return None;
+  }
+  if bytes[0] == b'[' {
     return parse_bracketed_ipv6(s).map(|(v, _)| normalize_ip(IpAddr::V6(v)));
   }
-  if let Ok(ip) = s.parse::<IpAddr>() {
-    return Some(normalize_ip(ip));
+  match bytes.iter().position(|&b| b == b':') {
+    None => s.parse::<Ipv4Addr>().ok().map(IpAddr::V4),
+    Some(first_colon) => {
+      if bytes[first_colon + 1..].contains(&b':') {
+        s.parse::<Ipv6Addr>().ok().map(|v| normalize_ip(IpAddr::V6(v)))
+      } else {
+        split_host_port(s)?.0.parse::<Ipv4Addr>().ok().map(IpAddr::V4)
+      }
+    }
   }
-  split_host_port(s)?.0.parse::<Ipv4Addr>().ok().map(IpAddr::V4)
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

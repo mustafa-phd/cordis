@@ -34,11 +34,11 @@ pub type HttpMiddleware = Arc<dyn Fn(Request, Response, RouteNext) -> RouteOut +
 
 impl_delegators! {
   /// Wraps a plain async `(Request, Response) -> Result<(), ServerError>` function or closure into an `HttpMiddleware`.
-  pub fn async_handler[F, Fut](f: F) -> HttpMiddleware where [F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static] => { let f = Arc::new(f); Arc::new(move |req, res, _| { let f = Arc::clone(&f); Box::pin(async move { f(req, res).await.map(|()| None) }) }) };
+  pub fn async_handler[F, Fut](f: F) -> HttpMiddleware where [F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static] => Arc::new(move |req, res, _| { let fut = f(req, res); Box::pin(async move { fut.await.map(|()| None) }) });
   /// Wraps a typed async `(Request) -> R` handler where `R: IntoResponse` into an `HttpMiddleware`.
-  pub fn typed_handler[F, Fut, R](f: F) -> HttpMiddleware where [F: Fn(Request) -> Fut + Send + Sync + 'static, Fut: Future<Output = R> + Send + 'static, R: IntoResponse] => { let f = Arc::new(f); Arc::new(move |req, res, _| { let f = Arc::clone(&f); Box::pin(async move { f(req).await.into_response(&res)?; Ok(None) }) }) };
+  pub fn typed_handler[F, Fut, R](f: F) -> HttpMiddleware where [F: Fn(Request) -> Fut + Send + Sync + 'static, Fut: Future<Output = R> + Send + 'static, R: IntoResponse] => Arc::new(move |req, res, _| { let fut = f(req); Box::pin(async move { fut.await.into_response(&res)?; Ok(None) }) });
   /// Wraps an async `(Request, Response, RouteNext) -> Result<Option<HttpResponseData>, ServerError>` function or closure into an `HttpMiddleware`.
-  pub fn async_middleware[F, Fut](f: F) -> HttpMiddleware where [F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static] => { let f = Arc::new(f); Arc::new(move |req, res, next| { let f = Arc::clone(&f); Box::pin(async move { f(req, res, next).await }) }) };
+  pub fn async_middleware[F, Fut](f: F) -> HttpMiddleware where [F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static] => Arc::new(move |req, res, next| Box::pin(f(req, res, next)));
   pub(super) fn run_mw_chain[F](mws: Arc<[HttpMiddleware]>, req: Request, res: Response, terminal: F) -> RouteOut where [F: Fn(Request, Response) -> RouteOut + Send + Sync + 'static] => run_mw_step(Arc::new(MwChain { mws, req, res, terminal }), 0);
 }
 
@@ -107,7 +107,14 @@ struct DispatchMutable {
   fallbacks_dirty: bool,
 }
 
+static NEXT_SERVER_STATE_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+  static DISPATCH_CACHE: std::cell::RefCell<(u64, u64, std::sync::Weak<DispatchSnapshot>)> = const { std::cell::RefCell::new((0, 0, std::sync::Weak::new())) };
+}
+
 pub(super) struct ServerState {
+  state_id: u64,
   pub(super) ctx: Context,
   pub(super) config: ServerConfig,
   pub(super) request_id_header: Option<::ntex::http::header::HeaderName>,
@@ -155,12 +162,20 @@ impl ServerState {
         *write(&self.dispatch_pub) = Arc::clone(&snap);
         let ver = self.dispatch_ver.fetch_add(1, Ordering::Release) + 1;
         self.dispatch_dirty.store(false, Ordering::Release);
+        DISPATCH_CACHE.with(|c| *c.borrow_mut() = (self.state_id, ver, Arc::downgrade(&snap)));
         return (ver, snap);
       }
       self.dispatch_dirty.store(false, Ordering::Release);
     }
     let ver = self.dispatch_ver.load(Ordering::Acquire);
+    if let Some(snap) = DISPATCH_CACHE.with(|c| {
+      let b = c.borrow();
+      (b.0 == self.state_id && b.1 == ver).then(|| b.2.upgrade()).flatten()
+    }) {
+      return (ver, snap);
+    }
     let snap = Arc::clone(&read(&self.dispatch_pub));
+    DISPATCH_CACHE.with(|c| *c.borrow_mut() = (self.state_id, ver, Arc::downgrade(&snap)));
     (ver, snap)
   }
   pub(super) fn load_dispatch(&self) -> Arc<DispatchSnapshot> {
@@ -349,6 +364,7 @@ impl Server {
       }
     }
     let state = Arc::new(ServerState {
+      state_id: NEXT_SERVER_STATE_ID.fetch_add(1, Ordering::Relaxed),
       ctx: ctx.clone(),
       config,
       request_id_header,
@@ -504,7 +520,7 @@ impl Server {
     if !req.has_valid_target() {
       return dispatch::early_response(400, b"Bad Request", true);
     }
-    let hbytes = req.headers().iter().fold(0usize, |acc, (k, v)| acc.saturating_add(k.len() + v.len() + 4));
+    let hbytes = if self.state.config.max_header_bytes == 0 || req.headers().is_empty() { 0 } else { req.headers().iter().fold(0usize, |acc, (k, v)| acc.saturating_add(k.len() + v.len() + 4)) };
     dispatch::execute_http_pipeline(Arc::clone(&self.state), req, hbytes).await
   }
   pub async fn close(&self) {

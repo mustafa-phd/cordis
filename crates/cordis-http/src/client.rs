@@ -10,13 +10,15 @@ use url::Url;
 
 use crate::body::{HttpRequestMeta, HttpResponse, RequestBody, maybe_decompress_response};
 use crate::error::{ConfigValidationError, HttpError, HttpErrorCode};
-use crate::headers::{HeaderPatch, HttpHeaders, is_valid_http_field_value};
+use crate::headers::{HeaderPatch, HeaderPatchOp, HttpHeaders, is_valid_http_field_value, is_valid_http_token};
 use crate::proxy::{CompiledProxy, ProxyConfig};
 use crate::retry::{ResolvedRetryPolicy, RetryConfig, compute_backoff_delay, parse_retry_after, resolve_retry_policy};
 use crate::security::{HttpTlsConfig, SSRF_BLOCKED_PREFIX};
 use crate::settings::{AUTO_ACCEPT_ENCODING, DEFAULT_MAX_REDIRECTS, HttpConfig, RedirectHook, RedirectHop, RedirectMode, RequestConfig, validate_http_config_non_tls, validate_tls};
 use crate::transport::{FetchInit, HttpTransport, default_transport};
-use crate::url::{check_redirect_scheme, normalize_method, resolve_url_with_base, sanitize_parsed_url, sanitize_url};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::url::sanitize_parsed_url;
+use crate::url::{check_redirect_scheme, normalize_method, resolve_url_with_base, sanitize_parsed_url_owned, sanitize_url};
 
 pub struct HttpFetchPayload {
   pub url: Url,
@@ -41,6 +43,7 @@ impl EventKey for HttpFetchEvent {
 struct CompiledConfig {
   config: HttpConfig,
   parsed_base_url: Option<Url>,
+  headers_raw: HttpHeaders,
   headers_auto_dec: HttpHeaders,
   auto_dec: bool,
   retry_policy: Option<Arc<ResolvedRetryPolicy>>,
@@ -53,15 +56,16 @@ impl CompiledConfig {
     if let Some(t) = config.tls.as_ref() {
       validate_tls(t)?;
     }
-    let mut headers_auto_dec = HttpHeaders::new();
-    config.headers.apply_to(&mut headers_auto_dec);
+    let mut headers_raw = HttpHeaders::new();
+    config.headers.apply_to(&mut headers_raw);
+    let mut headers_auto_dec = headers_raw.clone();
     let auto_dec = config.effective_auto_decompress() && !headers_auto_dec.contains("accept-encoding") && !headers_auto_dec.contains("range");
     if auto_dec {
       headers_auto_dec.set_str("accept-encoding", AUTO_ACCEPT_ENCODING);
     }
     let retry_policy = config.retry.as_ref().filter(|r| r.max_retries.unwrap_or(0) > 0).map(|r| Arc::new(resolve_retry_policy(r)));
     let tls = config.tls.clone().map(Arc::new);
-    Ok(Self { config, parsed_base_url, headers_auto_dec, auto_dec, retry_policy, tls, proxy })
+    Ok(Self { config, parsed_base_url, headers_raw, headers_auto_dec, auto_dec, retry_policy, tls, proxy })
   }
   fn compile(config: HttpConfig) -> Result<Arc<Self>, ConfigValidationError> {
     Self::compile_raw(config).map(Arc::new)
@@ -147,6 +151,32 @@ impl Http {
     )?;
     Ok(svc)
   }
+  fn resolve_fast_overlay(base: &Arc<CompiledConfig>, ov: &HttpConfig) -> Result<Option<(HttpHeaders, bool)>, HttpError> {
+    if ov.base_url.is_some() || ov.proxy.is_some() || ov.tls.is_some() || ov.retry.is_some() {
+      return Ok(None);
+    }
+    for (name, op) in ov.headers.entries() {
+      if !is_valid_http_token(name) {
+        return Err(HttpError::config_error(format!("headers.{name}: invalid HTTP header name")));
+      }
+      if let HeaderPatchOp::Set(v) | HeaderPatchOp::Append(v) = op
+        && !is_valid_http_field_value(v)
+      {
+        return Err(HttpError::config_error(format!("headers.{name}: invalid HTTP header value")));
+      }
+    }
+    let eff_auto_dec = ov.auto_decompress.unwrap_or_else(|| base.config.effective_auto_decompress());
+    if ov.headers.is_empty() && eff_auto_dec == base.config.effective_auto_decompress() {
+      return Ok(Some((base.headers_auto_dec.clone(), base.auto_dec)));
+    }
+    let mut hdrs = base.headers_raw.clone();
+    ov.headers.apply_to(&mut hdrs);
+    let auto_dec = eff_auto_dec && !hdrs.contains("accept-encoding") && !hdrs.contains("range");
+    if auto_dec {
+      hdrs.set_str("accept-encoding", AUTO_ACCEPT_ENCODING);
+    }
+    Ok(Some((hdrs, auto_dec)))
+  }
   fn resolve_compiled(&self, ov: HttpConfig) -> Result<Arc<CompiledConfig>, HttpError> {
     match &self.compiled {
       Ok(base) if ov.is_empty() => Ok(Arc::clone(base)),
@@ -170,10 +200,21 @@ impl Http {
     if req_cfg.allow_loopback && req_cfg.config.allow_loopback.is_none() {
       req_cfg.config.allow_loopback = Some(true);
     }
-    let compiled = self.resolve_compiled(req_cfg.config)?;
-    let eff = &compiled.config;
-    let mut base_headers = compiled.headers_auto_dec.clone();
-    let target = resolve_url_with_base(url, compiled.parsed_base_url.as_ref(), &req_cfg.params)?;
+    let has_fetch_hooks = self.ctx.has_hooks_of::<HttpFetchEvent>();
+    let (base_compiled, fast_ov) = if !has_fetch_hooks
+      && let Ok(base) = &self.compiled
+      && !req_cfg.config.is_empty()
+      && let Some(ov_res) = Self::resolve_fast_overlay(base, &req_cfg.config)?
+    {
+      (Arc::clone(base), Some((req_cfg.config, ov_res.0, ov_res.1)))
+    } else {
+      (self.resolve_compiled(req_cfg.config)?, None)
+    };
+    let (eff_base, ov_ref, mut base_headers, auto_dec) = match &fast_ov {
+      Some((ov, hdrs, ad)) => (&base_compiled.config, Some(ov), hdrs.clone(), *ad),
+      None => (&base_compiled.config, None, base_compiled.headers_auto_dec.clone(), base_compiled.auto_dec),
+    };
+    let target = resolve_url_with_base(url, base_compiled.parsed_base_url.as_ref(), &req_cfg.params)?;
     check_abort(req_cfg.signal.as_ref())?;
     if let Some(ct) = body.default_content_type()
       && !base_headers.contains("content-type")
@@ -186,36 +227,41 @@ impl Http {
     {
       base_headers.set("content-length", len.to_string());
     }
-    let policy = HopPolicy {
-      redirect_mode: eff.redirect.unwrap_or(RedirectMode::Follow),
-      max_redirects: eff.max_redirects.unwrap_or(DEFAULT_MAX_REDIRECTS),
-      max_body: eff.effective_max_body_bytes(),
-      max_ratio: eff.effective_max_decompression_ratio(),
-      auto_dec: compiled.auto_dec,
-    };
-    let max_retries = compiled.retry_policy.as_ref().filter(|p| p.allows_method(&method) && body.is_replayable()).map_or(0, |p| p.max_retries);
+    let eff_timeout = ov_ref.and_then(|o| o.timeout).or(eff_base.timeout);
+    let eff_connect_timeout = ov_ref.and_then(|o| o.connect_timeout).or(eff_base.connect_timeout).or(eff_timeout);
+    let eff_headers_timeout = ov_ref.and_then(|o| o.headers_timeout).or(eff_base.headers_timeout).or(eff_timeout);
+    let eff_body_timeout = ov_ref.and_then(|o| o.body_timeout).or(eff_base.body_timeout).or(eff_timeout);
+    let eff_redirect = ov_ref.and_then(|o| o.redirect).or(eff_base.redirect).unwrap_or(RedirectMode::Follow);
+    let eff_max_redirects = ov_ref.and_then(|o| o.max_redirects).or(eff_base.max_redirects).unwrap_or(DEFAULT_MAX_REDIRECTS);
+    let eff_max_body = ov_ref.and_then(|o| o.max_body_bytes).or(eff_base.max_body_bytes).map_or(Some(crate::settings::DEFAULT_MAX_BODY_BYTES), |n| (n > 0).then_some(n));
+    let eff_max_ratio = ov_ref.and_then(|o| o.max_decompression_ratio).or(eff_base.max_decompression_ratio).map_or(Some(crate::settings::DEFAULT_MAX_DECOMPRESSION_RATIO), |n| (n > 0).then_some(n));
+    let eff_keep_alive = ov_ref.and_then(|o| o.keep_alive).or(eff_base.keep_alive).unwrap_or(true);
+    let eff_block_private = ov_ref.and_then(|o| o.block_private_ips).or(eff_base.block_private_ips).unwrap_or(false);
+    let eff_allow_loopback = ov_ref.and_then(|o| o.allow_loopback).or(eff_base.allow_loopback).unwrap_or(false);
+    let policy = HopPolicy { redirect_mode: eff_redirect, max_redirects: eff_max_redirects, max_body: eff_max_body, max_ratio: eff_max_ratio, auto_dec };
+    let max_retries = base_compiled.retry_policy.as_ref().filter(|p| p.allows_method(&method) && body.is_replayable()).map_or(0, |p| p.max_retries);
     let active_sig: Option<&AbortSignal> = req_cfg.signal.as_ref();
     #[cfg(not(target_arch = "wasm32"))]
-    let deadline = eff.timeout.filter(|&ms| ms > 0).map(|ms| (tokio::time::Instant::now() + Duration::from_millis(ms), ms));
+    let deadline = eff_timeout.filter(|&ms| ms > 0).map(|ms| (tokio::time::Instant::now() + Duration::from_millis(ms), ms));
     let mut base_init = Some(FetchInit {
       method: method.clone(),
       headers: base_headers,
       body: RequestBody::Empty,
-      keep_alive: Some(eff.effective_keep_alive()),
+      keep_alive: Some(eff_keep_alive),
       redirect: policy.redirect_mode,
       max_redirects: Some(policy.max_redirects),
-      connect_timeout: eff.connect_timeout.or(eff.timeout),
-      headers_timeout: eff.headers_timeout.or(eff.timeout),
-      body_timeout: eff.body_timeout.or(eff.timeout),
+      connect_timeout: eff_connect_timeout,
+      headers_timeout: eff_headers_timeout,
+      body_timeout: eff_body_timeout,
       max_body_bytes: policy.max_body,
       signal: active_sig.cloned(),
       pinned_addrs: req_cfg.pinned_addrs.take(),
-      block_private_ips: eff.block_private_ips.unwrap_or(false),
-      allow_loopback: eff.allow_loopback.unwrap_or(false),
-      tls: compiled.tls.clone(),
+      block_private_ips: eff_block_private,
+      allow_loopback: eff_allow_loopback,
+      tls: base_compiled.tls.clone(),
       proxy: None,
     });
-    let hop_ctx = Arc::new(HopCtx { proxy: compiled.proxy.clone(), on_redirect: req_cfg.on_redirect.take(), policy });
+    let hop_ctx = HopCtx { proxy: base_compiled.proxy.clone(), on_redirect: req_cfg.on_redirect.take(), policy };
     let run_attempts = async {
       let mut attempt = 0u32;
       loop {
@@ -224,8 +270,8 @@ impl Http {
         let attempt_body = if is_last { std::mem::take(&mut body) } else { body.try_clone_replayable().ok_or_else(|| HttpError::config_error("cannot replay non-buffered body on retry"))? };
         let mut init = if is_last { base_init.take() } else { base_init.clone() }.ok_or_else(|| HttpError::config_error("request state exhausted"))?;
         init.body = attempt_body;
-        let res = self.fetch_single_attempt(&target, init, eff, &hop_ctx).await;
-        let Some(p) = compiled.retry_policy.as_ref().filter(|_| !is_last) else { return res };
+        let res = self.fetch_single_attempt(&target, init, eff_base, &hop_ctx, has_fetch_hooks).await;
+        let Some(p) = base_compiled.retry_policy.as_ref().filter(|_| !is_last) else { return res };
         let wait = match &res {
           Ok(resp) if p.allows_status(resp.status) => {
             let ra = resp.headers.get("retry-after").and_then(parse_retry_after).map(|d| d.min(p.max_delay));
@@ -248,19 +294,19 @@ impl Http {
     }
     run_attempts.await
   }
-  async fn fetch_single_attempt(&self, initial_url: &Url, base_init: FetchInit, eff: &HttpConfig, hop_ctx: &Arc<HopCtx>) -> Result<HttpResponse, HttpError> {
-    if !self.ctx.has_hooks_of::<HttpFetchEvent>() {
-      return self.run_fetch_hops(initial_url.clone(), base_init, Arc::clone(hop_ctx)).await;
+  async fn fetch_single_attempt(&self, initial_url: &Url, base_init: FetchInit, eff: &HttpConfig, hop_ctx: &HopCtx, has_fetch_hooks: bool) -> Result<HttpResponse, HttpError> {
+    if !has_fetch_hooks {
+      return self.run_fetch_hops(initial_url.clone(), base_init, hop_ctx).await;
     }
     let payload = Arc::new(HttpFetchPayload { url: initial_url.clone(), init: Mutex::new(base_init), config: eff.clone() });
-    let (p_in, http, ctx_c) = (Arc::clone(&payload), self.clone(), Arc::clone(hop_ctx));
+    let (p_in, http, ctx_c) = (Arc::clone(&payload), self.clone(), Arc::new(HopCtx { proxy: hop_ctx.proxy.clone(), on_redirect: hop_ctx.on_redirect.clone(), policy: hop_ctx.policy }));
     self
       .ctx
-      .cascade_async::<HttpFetchEvent, _>(payload, move || Box::pin(async move { Ok(http.run_fetch_hops(p_in.url.clone(), p_in.take_init(), ctx_c).await) }))
+      .cascade_async::<HttpFetchEvent, _>(payload, move || Box::pin(async move { Ok(http.run_fetch_hops(p_in.url.clone(), p_in.take_init(), &ctx_c).await) }))
       .await
       .map_err(|e| HttpError::simple(HttpErrorCode::NetworkError, e.to_string()))?
   }
-  async fn run_fetch_hops(&self, mut cur_url: Url, mut init: FetchInit, hop_ctx: Arc<HopCtx>) -> Result<HttpResponse, HttpError> {
+  async fn run_fetch_hops(&self, mut cur_url: Url, mut init: FetchInit, hop_ctx: &HopCtx) -> Result<HttpResponse, HttpError> {
     let p = hop_ctx.policy;
     let hop_sig = init.signal.take();
     let custom_proxy = init.proxy.take();
@@ -351,7 +397,7 @@ impl Http {
           }
         }
       }
-      let mut resp = resp.with_meta(HttpRequestMeta { method: if can_follow { init.method } else { saved_method }, url: sanitize_parsed_url(&cur_url) });
+      let mut resp = resp.with_meta(HttpRequestMeta { method: if can_follow { init.method } else { saved_method }, url: sanitize_parsed_url_owned(cur_url) });
       resp.body.set_max_body_bytes(max_body);
       return if p.auto_dec { maybe_decompress_response(resp, max_body, p.max_ratio) } else { Ok(resp) };
     }

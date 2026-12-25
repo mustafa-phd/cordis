@@ -14,6 +14,7 @@ mod client;
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 pub mod codec;
 mod error;
+mod fxhash;
 mod headers;
 mod proxy;
 mod retry;

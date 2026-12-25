@@ -1,5 +1,6 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -10,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::error::HttpError;
+use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::security::{normalize_hostname, normalize_hostname_cow, normalize_ip};
 use crate::url::{decode_percent_strict, sanitize_parsed_url, sanitize_url};
 
@@ -116,60 +118,110 @@ pub fn split_host_port(s: &str) -> Option<(&str, Option<u16>)> {
   }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PortMatcher {
+  Any,
+  Single(u16),
+  Many(Vec<u16>),
+}
+impl PortMatcher {
+  #[inline]
+  fn matches(&self, port: Option<u16>) -> bool {
+    match self {
+      Self::Any => true,
+      Self::Single(p) => port == Some(*p),
+      Self::Many(ps) => port.is_some_and(|p| ps.contains(&p)),
+    }
+  }
+  fn add(&mut self, port: Option<u16>) {
+    match (self, port) {
+      (s, None) => *s = Self::Any,
+      (Self::Any, Some(_)) => {}
+      (Self::Single(existing), Some(p)) if *existing == p => {}
+      (s @ Self::Single(_), Some(p)) => {
+        if let Self::Single(existing) = *s {
+          *s = Self::Many(vec![existing, p]);
+        }
+      }
+      (Self::Many(ps), Some(p)) => {
+        if !ps.contains(&p) {
+          ps.push(p);
+        }
+      }
+    }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CidrBucket<T: Copy + Eq + std::hash::Hash> {
+  Small(Vec<T>),
+  Large(FxHashSet<T>),
+}
+impl<T: Copy + Eq + std::hash::Hash> CidrBucket<T> {
+  fn from_set(set: FxHashSet<T>) -> Self {
+    if set.len() <= 8 { Self::Small(set.into_iter().collect()) } else { Self::Large(set) }
+  }
+  #[inline]
+  fn contains(&self, v: T) -> bool {
+    match self {
+      Self::Small(list) => list.contains(&v),
+      Self::Large(set) => set.contains(&v),
+    }
+  }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostPatternSet {
   wildcard: bool,
-  ips: HashMap<IpAddr, Option<Vec<u16>>>,
-  exact: HashMap<String, Option<Vec<u16>>>,
-  suffixes: HashMap<String, Option<Vec<u16>>>,
+  ips: FxHashMap<IpAddr, PortMatcher>,
+  exact: FxHashMap<String, PortMatcher>,
+  suffixes: FxHashMap<String, PortMatcher>,
   any_v4: bool,
   any_v6: bool,
-  v4_cidrs: Vec<(u32, HashSet<u32>)>,
-  v6_cidrs: Vec<(u128, HashSet<u128>)>,
+  v4_cidrs: Vec<(u32, CidrBucket<u32>)>,
+  v6_cidrs: Vec<(u128, CidrBucket<u128>)>,
 }
 enum ParsedHost<'a> {
   Ip(IpAddr, Option<u16>),
   Domain(Cow<'a, str>, Option<u16>),
 }
 impl HostPatternSet {
-  fn insert_port<K: Eq + std::hash::Hash>(map: &mut HashMap<K, Option<Vec<u16>>>, key: K, port: Option<u16>) {
-    match (map.entry(key), port) {
-      (std::collections::hash_map::Entry::Occupied(mut e), None) => *e.get_mut() = None,
-      (std::collections::hash_map::Entry::Occupied(mut e), Some(p)) => {
-        if let Some(ps) = e.get_mut()
-          && !ps.contains(&p)
-        {
-          ps.push(p);
-        }
-      }
-      (std::collections::hash_map::Entry::Vacant(e), port) => {
-        e.insert(port.map(|p| vec![p]));
+  fn insert_port<K: Eq + std::hash::Hash>(map: &mut FxHashMap<K, PortMatcher>, key: K, port: Option<u16>) {
+    match map.entry(key) {
+      std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().add(port),
+      std::collections::hash_map::Entry::Vacant(e) => {
+        e.insert(match port {
+          None => PortMatcher::Any,
+          Some(p) => PortMatcher::Single(p),
+        });
       }
     }
-  }
-  fn port_ok(pm: &Option<Vec<u16>>, port: Option<u16>) -> bool {
-    pm.as_ref().is_none_or(|ps| port.is_some_and(|p| ps.contains(&p)))
   }
   fn parse_host_token(raw: &str) -> Option<ParsedHost<'_>> {
     let s = raw.trim();
-    if s.is_empty() || s.bytes().any(|b| b == b',' || b.is_ascii_whitespace() || b.is_ascii_control()) {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.iter().any(|&b| b == b',' || b.is_ascii_whitespace() || b.is_ascii_control()) {
       return None;
     }
-    if s.starts_with('[') {
+    if bytes[0] == b'[' {
       return parse_bracketed_ipv6(s).map(|(ip, port)| ParsedHost::Ip(normalize_ip(IpAddr::V6(ip)), port));
     }
-    if let Ok(ip) = s.parse::<Ipv6Addr>() {
+    if memchr::memchr(b':', bytes).is_some()
+      && let Ok(ip) = s.parse::<Ipv6Addr>()
+    {
       return Some(ParsedHost::Ip(normalize_ip(IpAddr::V6(ip)), None));
     }
     let (h, port) = split_host_port(s)?;
-    if let Ok(ip) = h.parse::<Ipv4Addr>() {
+    if h.as_bytes().first().is_some_and(u8::is_ascii_digit)
+      && let Ok(ip) = h.parse::<Ipv4Addr>()
+    {
       return Some(ParsedHost::Ip(IpAddr::V4(ip), port));
     }
     let norm = normalize_hostname_cow(h);
     (!norm.is_empty()).then_some(ParsedHost::Domain(norm, port))
   }
   fn compile_cidrs(&mut self, ranges: impl IntoIterator<Item = IpRange>) {
-    let (mut m4, mut m6): (BTreeMap<u8, HashSet<u32>>, BTreeMap<u8, HashSet<u128>>) = Default::default();
+    let (mut m4, mut m6): (BTreeMap<u8, FxHashSet<u32>>, BTreeMap<u8, FxHashSet<u128>>) = Default::default();
     for range in ranges {
       match range.0 {
         IpNet::V4(n) if n.prefix_len() == 0 => self.any_v4 = true,
@@ -183,29 +235,61 @@ impl HostPatternSet {
       }
     }
     if !self.any_v4 {
-      self.v4_cidrs = m4.into_iter().rev().map(|(p, s)| (u32::from(Ipv4Net::new_assert(Ipv4Addr::UNSPECIFIED, p).netmask()), s)).collect();
+      self.v4_cidrs = m4.into_iter().rev().map(|(p, s)| (u32::from(Ipv4Net::new_assert(Ipv4Addr::UNSPECIFIED, p).netmask()), CidrBucket::from_set(s))).collect();
     }
     if !self.any_v6 {
-      self.v6_cidrs = m6.into_iter().rev().map(|(p, s)| (u128::from(Ipv6Net::new_assert(Ipv6Addr::UNSPECIFIED, p).netmask()), s)).collect();
+      self.v6_cidrs = m6.into_iter().rev().map(|(p, s)| (u128::from(Ipv6Net::new_assert(Ipv6Addr::UNSPECIFIED, p).netmask()), CidrBucket::from_set(s))).collect();
     }
   }
   crate::fwd_methods! {
     pub fn from_ip_ranges(ranges: impl IntoIterator<Item = IpRange>) -> Self { let mut out = Self::default(); out.compile_cidrs(ranges); out }
     pub fn is_empty(&self) -> bool { !self.wildcard && self.ips.is_empty() && self.exact.is_empty() && self.suffixes.is_empty() && !self.any_v4 && !self.any_v6 && self.v4_cidrs.is_empty() && self.v6_cidrs.is_empty() }
-    fn matches_cidr(&self, ip: IpAddr) -> bool { match normalize_ip(ip) { IpAddr::V4(a) => self.any_v4 || self.v4_cidrs.iter().any(|(m, s)| s.contains(&(u32::from(a) & m))), IpAddr::V6(a) => self.any_v6 || self.v6_cidrs.iter().any(|(m, s)| s.contains(&(u128::from(a) & m))) } }
-    fn matches_ip(&self, ip: IpAddr, port: Option<u16>) -> bool { let ip = normalize_ip(ip); self.ips.get(&ip).is_some_and(|pm| Self::port_ok(pm, port)) || self.matches_cidr(ip) }
+    #[inline]
+    fn matches_cidr(&self, ip: IpAddr) -> bool {
+      match ip {
+        IpAddr::V4(a) => {
+          if self.any_v4 {
+            return true;
+          }
+          if self.v4_cidrs.is_empty() {
+            return false;
+          }
+          let bits = u32::from(a);
+          self.v4_cidrs.iter().any(|(m, s)| s.contains(bits & *m))
+        }
+        IpAddr::V6(a) => {
+          if self.any_v6 {
+            return true;
+          }
+          if self.v6_cidrs.is_empty() {
+            return false;
+          }
+          let bits = u128::from(a);
+          self.v6_cidrs.iter().any(|(m, s)| s.contains(bits & *m))
+        }
+      }
+    }
+    #[inline]
+    fn matches_ip(&self, ip: IpAddr, port: Option<u16>) -> bool {
+      let ip = normalize_ip(ip);
+      (!self.ips.is_empty() && self.ips.get(&ip).is_some_and(|pm| pm.matches(port))) || self.matches_cidr(ip)
+    }
+    #[inline]
     pub fn matches_ip_addr(&self, ip: IpAddr) -> bool { self.wildcard || self.matches_ip(ip, None) }
     pub fn from_acl_patterns(patterns: &[String]) -> Self { let (mut out, mut cidrs) = (Self::default(), Vec::new()); for raw in patterns { let _ = out.insert_entry(raw.trim(), false, &mut cidrs); } out }
   }
+  #[inline]
   fn matches_domain(&self, norm: &str, port: Option<u16>) -> bool {
-    if self.exact.get(norm).is_some_and(|pm| Self::port_ok(pm, port)) {
+    if !self.exact.is_empty() && self.exact.get(norm).is_some_and(|pm| pm.matches(port)) {
       return true;
     }
+    if self.suffixes.is_empty() {
+      return false;
+    }
     let mut rest = norm;
-    while !self.suffixes.is_empty()
-      && let Some((_, suffix)) = rest.split_once('.')
-    {
-      if self.suffixes.get(suffix).is_some_and(|pm| Self::port_ok(pm, port)) {
+    while let Some(dot) = memchr::memchr(b'.', rest.as_bytes()) {
+      let suffix = &rest[dot + 1..];
+      if self.suffixes.get(suffix).is_some_and(|pm| pm.matches(port)) {
         return true;
       }
       rest = suffix;
@@ -278,15 +362,23 @@ impl HostPatternSet {
 }
 
 pub(crate) fn parse_no_proxy_matcher(rules: &str) -> Result<Option<Arc<HostPatternSet>>, String> {
+  thread_local! {
+    static TLS_CACHE: RefCell<Option<(String, Arc<HostPatternSet>)>> = const { RefCell::new(None) };
+  }
   static CACHE: LazyLock<Mutex<cordis_core::LruCache<String, Arc<HostPatternSet>>>> = LazyLock::new(|| Mutex::new(cordis_core::LruCache::with_capacity(64)));
   let trimmed = rules.trim();
   if trimmed.is_empty() {
     return Ok(None);
   }
+  if let Some(hit) = TLS_CACHE.with(|c| c.borrow().as_ref().filter(|(k, _)| k.as_str() == trimmed).map(|(_, v)| Arc::clone(v))) {
+    return Ok(Some(hit));
+  }
   if let Ok(mut guard) = CACHE.lock()
     && let Some(hit) = guard.get(trimmed)
   {
-    return Ok(Some(Arc::clone(hit)));
+    let arc = Arc::clone(hit);
+    TLS_CACHE.with(|c| *c.borrow_mut() = Some((trimmed.to_owned(), Arc::clone(&arc))));
+    return Ok(Some(arc));
   }
   let (mut set, mut cidrs) = (HostPatternSet::default(), Vec::new());
   for entry in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -300,7 +392,31 @@ pub(crate) fn parse_no_proxy_matcher(rules: &str) -> Result<Option<Arc<HostPatte
   if let Ok(mut guard) = CACHE.lock() {
     guard.insert(trimmed.to_owned(), Arc::clone(&arc));
   }
+  TLS_CACHE.with(|c| *c.borrow_mut() = Some((trimmed.to_owned(), Arc::clone(&arc))));
   Ok(Some(arc))
+}
+
+fn cached_resolved_proxy(raw: &str) -> Result<ResolvedProxy, HttpError> {
+  thread_local! {
+    static TLS_PROXY: RefCell<[(String, Option<ResolvedProxy>); 4]> = RefCell::new(std::array::from_fn(|_| (String::new(), None)));
+    static TLS_PROXY_IDX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+  }
+  if let Some(hit) = TLS_PROXY.with(|c| {
+    let slots = c.borrow();
+    slots.iter().find_map(|(k, v)| (k.as_str() == raw).then(|| v.clone()).flatten())
+  }) {
+    return Ok(hit);
+  }
+  let resolved = ResolvedProxy::from_url(raw)?;
+  TLS_PROXY.with(|c| {
+    let idx = TLS_PROXY_IDX.with(|i| {
+      let cur = i.get();
+      i.set((cur + 1) & 3);
+      cur
+    });
+    c.borrow_mut()[idx] = (raw.to_owned(), Some(resolved.clone()));
+  });
+  Ok(resolved)
 }
 
 pub(crate) struct CompiledProxy {
@@ -364,6 +480,6 @@ impl ProxyConfig {
       "https" => self.https_proxy.as_deref().or(self.all_proxy.as_deref()),
       _ => None,
     };
-    sel.map(ResolvedProxy::from_url).transpose()
+    sel.map(cached_resolved_proxy).transpose()
   }
 }

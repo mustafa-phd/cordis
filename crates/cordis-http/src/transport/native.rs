@@ -1,6 +1,5 @@
 use std::cell::RefCell;
-use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::io;
@@ -35,6 +34,7 @@ use super::proxy_wire::{HttpProxyConnector, ProxyBase, ProxyConnectConnector, Tl
 use super::{FetchFuture, FetchInit, HttpTransport};
 use crate::body::{HttpResponse, RequestBody, bytes_to_native, native_to_bytes};
 use crate::error::HttpError;
+use crate::fxhash::{FxHashMap, FxHasher};
 use crate::headers::HttpHeaders;
 use crate::security::{DEFAULT_DNS_CACHE_TTL_MS, DnsCacheConfig, HttpTlsConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_blocked_ip};
 #[cfg(feature = "tls")]
@@ -61,7 +61,7 @@ type ConnectDeadlineQueue = VecDeque<(u64, Option<ConnectDeadline>)>;
 #[derive(Default)]
 struct ConnectDeadlines {
   next_id: u64,
-  entries: HashMap<ConnectDeadlineKey, ConnectDeadlineQueue>,
+  entries: FxHashMap<ConnectDeadlineKey, ConnectDeadlineQueue>,
 }
 impl ConnectDeadlines {
   fn register(deadlines: &Rc<RefCell<Self>>, key: ConnectDeadlineKey, deadline: Option<ConnectDeadline>) -> ConnectDeadlineGuard {
@@ -76,6 +76,9 @@ impl ConnectDeadlines {
     ConnectDeadlineGuard { deadlines: Rc::clone(deadlines), key, id }
   }
   fn pop(&mut self, uri: &str, addr: Option<SocketAddr>) -> Option<ConnectDeadline> {
+    if self.entries.is_empty() {
+      return None;
+    }
     let key = (uri.to_owned(), addr);
     let q = self.entries.get_mut(&key)?;
     let (_, deadline) = q.pop_front()?;
@@ -322,7 +325,7 @@ impl NtexHttpTransport {
     if init.proxy.is_none() && url.host_str().is_none() {
       return self.next_worker.fetch_add(1, Ordering::Relaxed) % n;
     }
-    let mut h = DefaultHasher::new();
+    let mut h = FxHasher::default();
     if let Some(p) = &init.proxy {
       p.is_https.hash(&mut h);
       hash_ascii_lower(&p.host, &mut h);
@@ -458,13 +461,13 @@ struct AuthorityEntry {
 }
 
 struct AuthorityTargets {
-  entries: HashMap<AuthorityKey, AuthorityEntry>,
+  entries: FxHashMap<AuthorityKey, AuthorityEntry>,
   chains: [Chain<AuthorityKey>; 2],
   cap: usize,
 }
 impl AuthorityTargets {
   fn with_capacity(cap: usize) -> Self {
-    Self { entries: HashMap::new(), chains: [Chain::new(), Chain::new()], cap }
+    Self { entries: FxHashMap::default(), chains: [Chain::new(), Chain::new()], cap }
   }
   fn clear(&mut self) {
     self.entries.clear();
@@ -745,7 +748,7 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
         req.headers_mut().append(CONNECTION, HeaderValue::from_static("close"));
       }
       let attempt_deadline = connect_timeout.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)).map(|dl| (dl, ms)));
-      let deadline_guard = ConnectDeadlines::register(&pooled.deadlines, (req.get_uri().as_str().to_owned(), addr), attempt_deadline);
+      let deadline_guard = attempt_deadline.map(|dl| ConnectDeadlines::register(&pooled.deadlines, (req.get_uri().as_str().to_owned(), addr), Some(dl)));
       async move {
         let _deadline_guard = deadline_guard;
         match body {
