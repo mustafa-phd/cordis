@@ -67,16 +67,18 @@ use tokio::sync::{Notify, mpsc};
 #[cfg(feature = "static-files")]
 use url::Url;
 
+#[cfg(feature = "json")]
+use crate::common::FailingSerialize;
 #[cfg(any(feature = "compression", feature = "ssr"))]
 use crate::common::assert_stream_err;
 #[cfg(any(feature = "ssr", feature = "static-files"))]
 use crate::common::no_comp_cfg;
 #[cfg(any(feature = "compression", feature = "tls", feature = "static-files"))]
 use crate::common::text_route;
+#[cfg(any(feature = "json", feature = "ssr"))]
+use crate::common::typed_get;
 #[cfg(feature = "compression")]
 use crate::common::{ALL_ENCS, assert_compressed_get, assert_stream_roundtrip, decompress_all, inject_compressed_bytes, inject_compressed_stream, make_repeated_chunks, yielding_stream};
-#[cfg(feature = "json")]
-use crate::common::{FailingSerialize, typed_get};
 #[cfg(feature = "static-files")]
 use crate::common::{
   HookedLocalFs, StaticApp, TempDirGuard, connect_loopback, mount_static, mount_static_no_comp, read_keep_alive_response, root_text_fallback, send_get_hdr, start_server, write_files,
