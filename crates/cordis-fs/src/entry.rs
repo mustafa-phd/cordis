@@ -13,6 +13,8 @@ pub struct Stats {
   pub entry_type: EntryType,
   pub size: u64,
   pub mtime_ms: i64,
+  pub atime_ms: Option<i64>,
+  pub birthtime_ms: Option<i64>,
   pub mode: Option<u32>,
   pub ino: Option<u64>,
   pub dev: Option<u64>,
