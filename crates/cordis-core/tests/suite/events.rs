@@ -2545,3 +2545,469 @@ fn wildcard_epoch_hook_snap_caching_priority_tiebreak_once_scope_panic_and_churn
   d_hot.dispose_sync().unwrap();
   d_mut.dispose_sync().unwrap();
 }
+
+cordis_core::event_key!(OrderCreatedAsync => "order.created", AsyncMode, (u64, String));
+cordis_core::event_key!(JobDoneSync => "job.done.sync", SyncMode, (u64, String));
+cordis_core::event_key!(JobDoneAsync => "job.done.async", AsyncMode, (u64, String));
+
+#[tokio::test]
+async fn async_wildcard_priority_ordering_once_error_panic_and_subscriptions() {
+  use cordis_core::prelude::{AsyncWildcardEvent, EventListenerKind, EventSubscriber, EventSubscriptions};
+
+  // Verify Debug, Clone, downcast_payload, and into_payload on AsyncWildcardEvent.
+  let sample = AsyncWildcardEvent { name: OrderCreatedAsync::NAME, payload: Arc::new((7_u64, "ok".to_owned())) };
+  assert!(format!("{sample:?}").contains("order.created"));
+  assert_eq!(sample.downcast_payload::<(u64, String)>(), Some(&(7_u64, "ok".to_owned())));
+  assert!(sample.downcast_payload::<i32>().is_none());
+  let cloned = sample.clone();
+  assert!(cloned.into_payload::<i32>().is_none());
+  assert_eq!(sample.into_payload::<(u64, String)>().as_deref(), Some(&(7_u64, "ok".to_owned())));
+
+  let root = Context::new();
+  let child = root.with_child_scope();
+
+  // Invalid pattern returns an error.
+  assert!(root.on_pattern_async("order", |_| async { Ok(()) }, EventOptions::default()).is_err());
+  assert!(root.once_pattern_async("order.*.done", |_| async { Ok(()) }, EventOptions::default()).is_err());
+
+  // 1. Lower-number-first priority ordering across exact, sync wildcard, and async wildcard.
+  let order = Arc::new(Mutex::new(Vec::<String>::new()));
+
+  let o = Arc::clone(&order);
+  let _d_once_pat = root
+    .once_pattern_async(
+      "order.*",
+      move |ev| {
+        let o = Arc::clone(&o);
+        async move {
+          tokio::task::yield_now().await;
+          let (id, tag) = ev.downcast_payload::<(u64, String)>().expect("payload type");
+          o.lock().unwrap().push(format!("async-wild-once:-10:{}:{id}:{tag}", ev.name));
+          Ok(())
+        }
+      },
+      EventOptions::priority(-10).with_label("aw-once"),
+    )
+    .unwrap();
+
+  let o = Arc::clone(&order);
+  let d_exact0 = root
+    .on_async::<OrderCreatedAsync, _, _>(
+      move |p| {
+        let o = Arc::clone(&o);
+        async move {
+          o.lock().unwrap().push(format!("exact:0:{}", p.0));
+          Ok(())
+        }
+      },
+      EventOptions::priority(0).with_label("exact-0"),
+    )
+    .unwrap();
+
+  let o = Arc::clone(&order);
+  let d_sync_w0 = root
+    .on_pattern(
+      "order.*",
+      move |ev| {
+        let (id, _) = ev.downcast_payload::<(u64, String)>().expect("payload type");
+        o.lock().unwrap().push(format!("sync-wild:0:{id}"));
+        Ok(())
+      },
+      EventOptions::priority(0).with_label("sw-0"),
+    )
+    .unwrap();
+
+  let o = Arc::clone(&order);
+  let d_async_w0 = root
+    .on_pattern_async(
+      "order.*",
+      move |ev| {
+        let o = Arc::clone(&o);
+        async move {
+          tokio::task::yield_now().await;
+          let p = ev.into_payload::<(u64, String)>().expect("payload arc");
+          o.lock().unwrap().push(format!("async-wild:0:{}", p.0));
+          Ok(())
+        }
+      },
+      EventOptions::priority(0).with_label("aw-0"),
+    )
+    .unwrap();
+
+  let o = Arc::clone(&order);
+  let d_child_aw = child
+    .on_any_async(
+      move |ev| {
+        let o = Arc::clone(&o);
+        async move {
+          o.lock().unwrap().push(format!("child-any:5:{}", ev.name));
+          Ok(())
+        }
+      },
+      EventOptions::priority(5).with_label("child-aw"),
+    )
+    .unwrap();
+
+  let o = Arc::clone(&order);
+  let _d_once_any = root
+    .once_any_async(
+      move |ev| {
+        let o = Arc::clone(&o);
+        async move {
+          tokio::task::yield_now().await;
+          o.lock().unwrap().push(format!("any-once:10:{}", ev.name));
+          Ok(())
+        }
+      },
+      EventOptions::priority(10).with_label("any-once"),
+    )
+    .unwrap();
+
+  // Introspection metadata & serde roundtrip for EventListenerKind::AsyncWildcard.
+  let kind_bytes = postcard::to_allocvec(&EventListenerKind::AsyncWildcard).unwrap();
+  assert_eq!(postcard::from_bytes::<EventListenerKind>(&kind_bytes).unwrap(), EventListenerKind::AsyncWildcard);
+  assert_eq!(root.listener_priority("order.*", &d_async_w0), Some(0));
+  assert_eq!(root.listener_priority(OrderCreatedAsync::NAME, &d_async_w0), Some(0));
+  assert!(root.event_names().contains(&"order.*".to_owned()));
+  assert!(root.event_names().contains(&"*".to_owned()));
+  let infos = root.listeners_of::<OrderCreatedAsync>();
+  assert_eq!(infos.len(), 6);
+  assert_eq!(infos[0].kind, EventListenerKind::AsyncWildcard);
+  assert_eq!(infos[0].payload_type, "AsyncWildcardEvent");
+  assert_eq!(infos[0].output_type, "()");
+  assert_eq!(infos[0].priority, -10);
+
+  // emit_async awaits async wildcards in priority order and disposes once listeners.
+  root.emit_async::<OrderCreatedAsync>(Arc::new((1, "first".into()))).await.unwrap();
+  assert_eq!(*order.lock().unwrap(), vec!["async-wild-once:-10:order.created:1:first", "exact:0:1", "sync-wild:0:1", "async-wild:0:1", "any-once:10:order.created"]);
+  // Both once async wildcards are disposed now.
+  assert_eq!(root.listener_count_of::<OrderCreatedAsync>(), 4);
+
+  // emit_async_parallel (concurrency 1) preserves priority order; child scope includes child async wildcard.
+  order.lock().unwrap().clear();
+  child.emit_async_parallel::<OrderCreatedAsync>(Arc::new((2, "par".into())), 1).await.unwrap();
+  assert_eq!(*order.lock().unwrap(), vec!["exact:0:2", "sync-wild:0:2", "async-wild:0:2", "child-any:5:order.created"]);
+
+  // emit_async_traced records AsyncWildcard traces and skipped out-of-scope AsyncWildcard.
+  order.lock().unwrap().clear();
+  let rep = root.emit_async_traced::<OrderCreatedAsync>(Arc::new((3, "traced".into()))).await;
+  assert!(!rep.has_errors());
+  assert_eq!(rep.called.len(), 3);
+  assert_eq!(rep.called[0].kind, EventListenerKind::Async);
+  assert!(!rep.called[0].wildcard);
+  assert_eq!(rep.called[1].kind, EventListenerKind::Wildcard);
+  assert!(rep.called[1].wildcard);
+  assert_eq!(rep.called[2].kind, EventListenerKind::AsyncWildcard);
+  assert!(rep.called[2].wildcard);
+  assert_eq!(rep.skipped.len(), 1);
+  assert_eq!(rep.skipped[0].kind, EventListenerKind::AsyncWildcard);
+  assert!(rep.skipped[0].wildcard);
+  assert_eq!(rep.skipped[0].reason, cordis_core::SkipReason::OutOfScope);
+
+  for d in [d_exact0, d_sync_w0, d_async_w0, d_child_aw] {
+    d.dispose_sync().unwrap();
+  }
+  assert_eq!(root.listener_count_of::<OrderCreatedAsync>(), 0);
+
+  // 2. Error, sync panic, and async panic capture without aborting sibling listeners.
+  let survived = Arc::new(AtomicUsize::new(0));
+  let _d_err = root.on_pattern_async("order.*", |_| async { Err(CoreError::custom("aw-err")) }, EventOptions::priority(-3)).unwrap();
+  let _d_sync_panic = root.on_pattern_async("order.*", |_| -> std::future::Ready<Result<(), CoreError>> { panic!("aw-sync-panic") }, EventOptions::priority(-2)).unwrap();
+  let _d_async_panic = root
+    .on_any_async(
+      |_| async {
+        tokio::task::yield_now().await;
+        panic!("aw-async-panic");
+      },
+      EventOptions::priority(-1),
+    )
+    .unwrap();
+  let s_clone = Arc::clone(&survived);
+  let _d_tail = root
+    .on_async::<OrderCreatedAsync, _, _>(
+      move |_| {
+        let s = Arc::clone(&s_clone);
+        async move {
+          s.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        }
+      },
+      EventOptions::priority(10),
+    )
+    .unwrap();
+
+  let agg = root.emit_async::<OrderCreatedAsync>(Arc::new((9, "err".into()))).await.unwrap_err();
+  assert_eq!(agg.errors.len(), 3);
+  assert!(agg.errors[0].contains("aw-err"));
+  assert!(agg.errors[1].contains("aw-sync-panic"));
+  assert!(agg.errors[2].contains("aw-async-panic"));
+  assert_eq!(survived.load(Ordering::SeqCst), 1);
+
+  let par_agg = root.emit_async_parallel::<OrderCreatedAsync>(Arc::new((10, "par-err".into())), 4).await.unwrap_err();
+  assert_eq!(par_agg.errors.len(), 3);
+  assert_eq!(survived.load(Ordering::SeqCst), 2);
+
+  let traced = root.emit_async_traced::<OrderCreatedAsync>(Arc::new((11, "traced-err".into()))).await;
+  assert!(traced.has_errors());
+  assert_eq!(traced.called.len(), 4);
+  assert!(traced.called[0].error.as_deref().is_some_and(|e| e.contains("aw-err")));
+  assert!(traced.called[1].error.as_deref().is_some_and(|e| e.contains("aw-sync-panic")));
+  assert!(traced.called[2].error.as_deref().is_some_and(|e| e.contains("aw-async-panic")));
+  assert!(traced.called[3].error.is_none());
+  assert_eq!(survived.load(Ordering::SeqCst), 3);
+
+  // 3. EventSubscriptions / EventSubscriber methods for async wildcards.
+  struct AsyncWildSub(Arc<AtomicUsize>);
+  impl EventSubscriber for AsyncWildSub {
+    fn subscribe(self, reg: &mut EventSubscriptions<'_>) -> Result<(), CoreError> {
+      let c1 = Arc::clone(&self.0);
+      let c2 = Arc::clone(&self.0);
+      let c3 = Arc::clone(&self.0);
+      let c4 = Arc::clone(&self.0);
+      reg
+        .on_any_async_default(move |_| {
+          let c = Arc::clone(&c1);
+          async move {
+            c.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+          }
+        })?
+        .once_any_async_default(move |_| {
+          let c = Arc::clone(&c2);
+          async move {
+            c.fetch_add(10, Ordering::SeqCst);
+            Ok(())
+          }
+        })?
+        .on_pattern_async_default("order.*", move |_| {
+          let c = Arc::clone(&c3);
+          async move {
+            c.fetch_add(100, Ordering::SeqCst);
+            Ok(())
+          }
+        })?
+        .once_pattern_async_default("order.*", move |_| {
+          let c = Arc::clone(&c4);
+          async move {
+            c.fetch_add(1000, Ordering::SeqCst);
+            Ok(())
+          }
+        })?;
+      Ok(())
+    }
+  }
+
+  let sub_root = Context::new();
+  let sub_hits = Arc::new(AtomicUsize::new(0));
+  let d_sub = sub_root.subscribe(AsyncWildSub(Arc::clone(&sub_hits))).unwrap();
+  sub_root.emit_async::<OrderCreatedAsync>(Arc::new((1, "s1".into()))).await.unwrap();
+  assert_eq!(sub_hits.load(Ordering::SeqCst), 1111);
+  sub_root.emit_async::<OrderCreatedAsync>(Arc::new((2, "s2".into()))).await.unwrap();
+  assert_eq!(sub_hits.load(Ordering::SeqCst), 1212);
+  d_sub.dispose_sync().unwrap();
+  assert_eq!(sub_root.listener_count_of::<OrderCreatedAsync>(), 0);
+}
+
+#[tokio::test]
+async fn async_wildcard_non_interference_with_sync_mut_sync_and_mut_async() {
+  let root = Context::new();
+  let async_wild_hits = Arc::new(AtomicUsize::new(0));
+  let once_wild_hits = Arc::new(AtomicUsize::new(0));
+
+  let aw1 = Arc::clone(&async_wild_hits);
+  let d_any = root
+    .on_any_async_default(move |_| {
+      let aw = Arc::clone(&aw1);
+      async move {
+        aw.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      }
+    })
+    .unwrap();
+  let aw2 = Arc::clone(&async_wild_hits);
+  let d_pat = root
+    .on_pattern_async_default("test/*", move |_| {
+      let aw = Arc::clone(&aw2);
+      async move {
+        aw.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      }
+    })
+    .unwrap();
+  let ow1 = Arc::clone(&once_wild_hits);
+  let _d_once_any = root
+    .once_any_async_default(move |_| {
+      let ow = Arc::clone(&ow1);
+      async move {
+        ow.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      }
+    })
+    .unwrap();
+  let ow2 = Arc::clone(&once_wild_hits);
+  let _d_once_pat = root
+    .once_pattern_async_default("test/*", move |_| {
+      let ow = Arc::clone(&ow2);
+      async move {
+        ow.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  // Wildcard-only SyncMode / MutSyncMode / MutAsyncMode emits succeed cleanly without errors.
+  root.emit::<Ping>(&1).unwrap();
+  let sync_rep = root.emit_traced::<Ping>(&1);
+  assert!(!sync_rep.has_errors());
+  assert!(sync_rep.called.is_empty());
+
+  let mut v = Vec::new();
+  assert!(!root.emit_mut::<MutSyncEv>(&mut v).unwrap());
+  let mut_rep = root.emit_mut_traced::<MutSyncEv>(&mut v);
+  assert!(!mut_rep.has_errors());
+  assert!(mut_rep.called.is_empty());
+
+  // emit_mut_with and emit_mut_async_with skip payload construction when only async wildcards exist.
+  assert_eq!(root.emit_mut_with::<MutSyncEv>(|| panic!("should not construct payload")).unwrap(), None);
+  assert_eq!(root.emit_mut_async_with::<MutAsyncEv>(|| panic!("should not construct payload")).await.unwrap(), None);
+
+  let (out, stopped) = root.emit_mut_async::<MutAsyncEv>(vec!["init".into()]).await.unwrap();
+  assert!(!stopped);
+  assert_eq!(out, vec!["init"]);
+  let (out_traced, ma_rep) = root.emit_mut_async_traced::<MutAsyncEv>(vec!["t".into()]).await;
+  assert_eq!(out_traced, Some(vec!["t".into()]));
+  assert!(!ma_rep.has_errors());
+  assert!(ma_rep.called.is_empty());
+
+  // Now register exact SyncMode, MutSyncMode, and MutAsyncMode listeners and verify clean dispatch.
+  let sync_hits = Arc::new(AtomicUsize::new(0));
+  let sh = Arc::clone(&sync_hits);
+  let d_sync = root
+    .on_default::<Ping, _>(move |x| {
+      sh.fetch_add(*x as usize, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  let d_mut = root
+    .on_mut_default::<MutSyncEv, _>(|vec, _| {
+      vec.push("mut".into());
+      Ok(())
+    })
+    .unwrap();
+  let d_mut_async = root
+    .on_mut_async_default::<MutAsyncEv, _, _>(|mut vec, ctrl| async move {
+      vec.push("mut-async".into());
+      Ok((vec, ctrl))
+    })
+    .unwrap();
+
+  root.emit::<Ping>(&7).unwrap();
+  assert_eq!(sync_hits.load(Ordering::SeqCst), 7);
+  let mut mv = Vec::new();
+  assert!(!root.emit_mut::<MutSyncEv>(&mut mv).unwrap());
+  assert_eq!(mv, vec!["mut"]);
+  let (mav, _) = root.emit_mut_async::<MutAsyncEv>(Vec::new()).await.unwrap();
+  assert_eq!(mav, vec!["mut-async"]);
+
+  // Async wildcards were never invoked and once async wildcards are still armed!
+  assert_eq!(async_wild_hits.load(Ordering::SeqCst), 0);
+  assert_eq!(once_wild_hits.load(Ordering::SeqCst), 0);
+
+  // Emitting an AsyncMode event now invokes all 4 async wildcards and disposes both once hooks.
+  root.emit_async::<AsyncEv>(Arc::new(42)).await.unwrap();
+  assert_eq!(async_wild_hits.load(Ordering::SeqCst), 2);
+  assert_eq!(once_wild_hits.load(Ordering::SeqCst), 2);
+
+  root.emit_async::<AsyncEv>(Arc::new(43)).await.unwrap();
+  assert_eq!(async_wild_hits.load(Ordering::SeqCst), 4);
+  assert_eq!(once_wild_hits.load(Ordering::SeqCst), 2);
+
+  for d in [d_any, d_pat, d_sync, d_mut, d_mut_async] {
+    d.dispose_sync().unwrap();
+  }
+}
+
+#[tokio::test]
+async fn wait_for_when_and_wait_for_async_when_filtering_disposal_abort_drop_and_concurrency() {
+  let root = Context::new();
+
+  // 1. Sync wait_for_when ignores non-matching payloads and disposes immediately on first match.
+  let waiter = root.wait_for_when::<JobDoneSync, _>(|p| p.0 == 42, EventOptions::default(), None);
+  assert_eq!(root.listener_count_of::<JobDoneSync>(), 1);
+  root.emit::<JobDoneSync>(&(1, "skip".into())).unwrap();
+  root.emit::<JobDoneSync>(&(2, "skip".into())).unwrap();
+  assert_eq!(root.listener_count_of::<JobDoneSync>(), 1);
+  root.emit::<JobDoneSync>(&(42, "hit".into())).unwrap();
+  // Hook is disposed immediately on match, even before awaiting `waiter`.
+  assert_eq!(root.listener_count_of::<JobDoneSync>(), 0);
+  root.emit::<JobDoneSync>(&(42, "second".into())).unwrap();
+  assert_eq!(waiter.await.unwrap(), (42, "hit".into()));
+
+  // 2. Async wait_for_async_when ignores non-matching payloads and disposes immediately on match.
+  let async_waiter = root.wait_for_async_when::<JobDoneAsync, _>(|p| p.0 == 99, EventOptions::default(), None);
+  assert_eq!(root.listener_count_of::<JobDoneAsync>(), 1);
+  root.emit_async::<JobDoneAsync>(Arc::new((10, "no".into()))).await.unwrap();
+  assert_eq!(root.listener_count_of::<JobDoneAsync>(), 1);
+  root.emit_async::<JobDoneAsync>(Arc::new((99, "yes".into()))).await.unwrap();
+  assert_eq!(root.listener_count_of::<JobDoneAsync>(), 0);
+  assert_eq!(*async_waiter.await.unwrap(), (99, "yes".into()));
+
+  // 3. AbortSignal (pre-aborted and mid-wait) and future drop cleanup.
+  let pre_ac = AbortController::new();
+  pre_ac.abort_with_reason("pre-cancelled");
+  let pre_res = root.wait_for_when::<JobDoneSync, _>(|_| true, EventOptions::default(), Some(pre_ac.signal())).await;
+  assert_eq!(pre_res, Err(CoreError::custom("pre-cancelled")));
+  assert_eq!(root.listener_count_of::<JobDoneSync>(), 0);
+
+  let ac = AbortController::new();
+  let aborted_sync = root.wait_for_when::<JobDoneSync, _>(|p| p.0 == 123, EventOptions::default(), Some(ac.signal()));
+  let aborted_async = root.wait_for_async_when::<JobDoneAsync, _>(|p| p.0 == 123, EventOptions::default(), Some(ac.signal()));
+  assert_eq!(root.listener_count_of::<JobDoneSync>(), 1);
+  assert_eq!(root.listener_count_of::<JobDoneAsync>(), 1);
+  ac.abort();
+  assert_eq!(aborted_sync.await, Err(CoreError::Aborted));
+  assert_eq!(aborted_async.await, Err(CoreError::Aborted));
+  assert_eq!(root.listener_count_of::<JobDoneSync>(), 0);
+  assert_eq!(root.listener_count_of::<JobDoneAsync>(), 0);
+
+  let dropped_sync = root.wait_for_when::<JobDoneSync, _>(|_| false, EventOptions::default(), None);
+  let dropped_async = root.wait_for_async_when::<JobDoneAsync, _>(|_| false, EventOptions::default(), None);
+  assert_eq!(root.listener_count_of::<JobDoneSync>(), 1);
+  assert_eq!(root.listener_count_of::<JobDoneAsync>(), 1);
+  drop(dropped_sync);
+  drop(dropped_async);
+  assert_eq!(root.listener_count_of::<JobDoneSync>(), 0);
+  assert_eq!(root.listener_count_of::<JobDoneAsync>(), 0);
+
+  // 4. Concurrent filtered waiting under interleaved traffic (both sync and async).
+  const N: u64 = 16;
+  let mut sync_waiters = Vec::with_capacity(N as usize);
+  let mut async_waiters = Vec::with_capacity(N as usize);
+  for id in 0..N {
+    sync_waiters.push((id, tokio::spawn(root.wait_for_when::<JobDoneSync, _>(move |p| p.0 == id, EventOptions::default(), None))));
+    async_waiters.push((id, tokio::spawn(root.wait_for_async_when::<JobDoneAsync, _>(move |p| p.0 == id, EventOptions::default(), None))));
+  }
+  assert_eq!(root.listener_count_of::<JobDoneSync>(), N as usize);
+  assert_eq!(root.listener_count_of::<JobDoneAsync>(), N as usize);
+
+  // Emit in reverse/interleaved order concurrently.
+  let mut emitters = Vec::new();
+  for id in (0..N).rev() {
+    let ctx = root.clone();
+    emitters.push(tokio::spawn(async move {
+      ctx.emit::<JobDoneSync>(&(id, format!("sync-{id}"))).unwrap();
+      ctx.emit_async::<JobDoneAsync>(Arc::new((id, format!("async-{id}")))).await.unwrap();
+    }));
+  }
+  for e in emitters {
+    e.await.unwrap();
+  }
+  for (id, w) in sync_waiters {
+    assert_eq!(w.await.unwrap().unwrap(), (id, format!("sync-{id}")));
+  }
+  for (id, w) in async_waiters {
+    assert_eq!(*w.await.unwrap().unwrap(), (id, format!("async-{id}")));
+  }
+  assert_eq!(root.listener_count_of::<JobDoneSync>(), 0);
+  assert_eq!(root.listener_count_of::<JobDoneAsync>(), 0);
+}
