@@ -86,7 +86,7 @@ async fn enforces_inject_capability_scoping_on_compiled_guest() {
   let component = loader.into_component(compiled, ComponentOptions { inject: Inject::empty(), manifest: None, observer: Some(observer.clone()) }).unwrap();
 
   let plugin_config = build_demo_config("Hello");
-  let fiber = ctx.components().use_component_with(component, Arc::new(plugin_config), FiberOptions::default()).unwrap();
+  let fiber = ctx.use_component_with(component, Arc::new(plugin_config), FiberOptions::default()).unwrap();
 
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
   let handle = observer.latest_handle().expect("plugin handle");
@@ -108,7 +108,7 @@ async fn denies_service_provide_without_allowed_provides() {
   let component = loader.into_component(compiled, ComponentOptions::default()).unwrap();
 
   let plugin_config = build_demo_config("Hello");
-  let fiber = ctx.components().use_component_with(component, Arc::new(plugin_config), FiberOptions::default()).unwrap();
+  let fiber = ctx.use_component_with(component, Arc::new(plugin_config), FiberOptions::default()).unwrap();
 
   match fiber.settle().await {
     FiberSnapshot::Failed { reason } => {

@@ -1031,7 +1031,7 @@ mod wasm_http_streaming {
       *cap_clone.lock().unwrap() = Some(ctx);
       Ok(EffectOutput::None)
     });
-    let fiber = root_ctx.components().use_component_with(child_comp, Arc::new(()), FiberOptions::default()).expect("mount child fiber");
+    let fiber = root_ctx.use_component_with(child_comp, Arc::new(()), FiberOptions::default()).expect("mount child fiber");
     assert_eq!(fiber.settle().await, FiberSnapshot::Active);
     let fiber_ctx = captured_ctx.lock().unwrap().clone().expect("captured fiber ctx");
 
@@ -1191,7 +1191,7 @@ mod wasm_http_streaming {
       .map(|o| o.unwrap())
       .expect("compile wasm");
     let comp = loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: Inject::from_names([SERVICE_SERVER]), ..cordis_package_wasm::ComponentOptions::default() }).unwrap();
-    let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount plugin");
+    let fiber = ctx.use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount plugin");
     assert_eq!(fiber.settle().await, FiberSnapshot::Active);
 
     let http = Http::register(&ctx, HttpConfig::default()).expect("register Http");
@@ -1480,7 +1480,7 @@ mod wasm_http_streaming {
       let component = loader
         .into_component(compiled, cordis_package_wasm::ComponentOptions { inject: cordis_core::Inject::from([SERVICE_SERVER, "probe"]), ..cordis_package_wasm::ComponentOptions::default() })
         .unwrap();
-      let fiber = ctx.components().use_component_with(component, Arc::new(WasmPluginConfig::default()), cordis_core::FiberOptions::default()).unwrap();
+      let fiber = ctx.use_component_with(component, Arc::new(WasmPluginConfig::default()), cordis_core::FiberOptions::default()).unwrap();
       fiber.settle().await;
 
       let closed_wait = closed_notify.notified();
@@ -1593,7 +1593,7 @@ mod wasm_http_streaming {
         .unwrap();
       let component =
         loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: cordis_core::Inject::from([SERVICE_SERVER]), ..cordis_package_wasm::ComponentOptions::default() }).unwrap();
-      let fiber = ctx.components().use_component_with(component, Arc::new(WasmPluginConfig::default()), cordis_core::FiberOptions::default()).unwrap();
+      let fiber = ctx.use_component_with(component, Arc::new(WasmPluginConfig::default()), cordis_core::FiberOptions::default()).unwrap();
       fiber.settle().await;
 
       let raw = crate::common::send_raw_http_request(port, &format!("GET /cookies HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")).await;
@@ -1901,7 +1901,6 @@ mod wasm_bridges_hardening {
     let tick_notify = Arc::new(Notify::new());
     let tick_notify_c = Arc::clone(&tick_notify);
     let _tick_sub = ctx
-      .events()
       .on::<WasmEvent, _>(
         move |_| {
           tick_notify_c.notify_one();
@@ -2729,7 +2728,7 @@ mod wasm_bridges_hardening {
       .expect("compile");
     let comp: Component =
       loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: Inject::from_names([SERVICE_SERVER]), ..cordis_package_wasm::ComponentOptions::default() }).unwrap();
-    let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount");
+    let fiber = ctx.use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount");
     assert_eq!(fiber.settle().await, FiberSnapshot::Active);
     assert_eq!(live_reg.route_count(), 1);
 
@@ -2818,7 +2817,6 @@ mod wasm_bridges_hardening {
     let sentinel_notify = Arc::new(Notify::new());
     let sentinel_notify_c = Arc::clone(&sentinel_notify);
     let _sub = root
-      .events()
       .on::<WasmEvent, _>(
         move |ev| {
           if ev.event_name == "app/sentinel" {
@@ -2959,7 +2957,6 @@ mod wasm_bridges_hardening {
     let fired_notify = Arc::new(Notify::new());
     let fired_notify_c = Arc::clone(&fired_notify);
     let _sub = root
-      .events()
       .on::<WasmEvent, _>(
         move |_| {
           fired_notify_c.notify_one();
@@ -3298,9 +3295,9 @@ mod wasm_bridges_hardening {
       )
       .unwrap();
 
-    let f_outer = ctx.components().use_component_with(outer_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount outer");
-    let f_leaf = ctx.components().use_component_with(leaf_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount leaf");
-    let f_head = ctx.components().use_component_with(head_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount head");
+    let f_outer = ctx.use_component_with(outer_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount outer");
+    let f_leaf = ctx.use_component_with(leaf_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount leaf");
+    let f_head = ctx.use_component_with(head_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount head");
     assert_eq!(f_outer.settle().await, FiberSnapshot::Active);
     assert_eq!(f_leaf.settle().await, FiberSnapshot::Active);
     assert_eq!(f_head.settle().await, FiberSnapshot::Active);
@@ -3428,7 +3425,7 @@ mod wasm_bridges_hardening {
       .map(|o| o.unwrap())
       .expect("compile");
     let comp: Component = loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(man.clone()), observer: None }).expect("component");
-    let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount");
+    let fiber = ctx.use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount");
     assert_eq!(fiber.settle().await, FiberSnapshot::Active, "secondary prewarm apply must deduplicate instead of hitting per-plugin quotas");
 
     assert_eq!(ssr_bridge.head_hook_count(), 1, "head hook must not be duplicated by secondary apply");

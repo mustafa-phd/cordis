@@ -53,7 +53,7 @@ pub async fn mount_routes(
         Ok(EffectOutput::None)
     });
 
-    let fiber = ctx.components().use_component(routes)?;
+    let fiber = ctx.use_component(routes)?;
     let snapshot = fiber.settle().await;
     if snapshot != FiberSnapshot::Active {
         return Err(format!("route fiber failed to activate: {snapshot:?}").into());

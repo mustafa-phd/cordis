@@ -352,7 +352,7 @@ mod runtime_tests {
     let errors = Arc::new(Mutex::new(Vec::<String>::new()));
     let (err_tx, mut err_rx) = mpsc::unbounded_channel();
     let ec = Arc::clone(&errors);
-    let _sub = root.events().on::<ErrorEvent, _>(
+    let _sub = root.on::<ErrorEvent, _>(
       move |rep| {
         let msg = rep.error.to_string();
         ec.lock().unwrap().push(msg.clone());

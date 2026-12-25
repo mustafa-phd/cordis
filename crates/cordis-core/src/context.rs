@@ -102,16 +102,11 @@ impl Context {
   }
   getters! { |s|
     pub(super) fn realm_and_version(&self, name: &str) -> (RealmId, u64) => s.inner.isolate_named.as_ref().and_then(|m| m.get(name).copied()).unwrap_or((RealmId::SHARED, 0));
-    pub(super) fn realm_id(&self, name: &str) -> RealmId => s.realm_and_version(name).0;
+    pub fn realm_id(&self, name: &str) -> RealmId => s.realm_and_version(name).0;
     pub fn root(&self) -> Context => Self::root_with_fiber(Arc::clone(&s.inner.root), s.inner.root.root_fiber.get().and_then(Weak::upgrade).map_or_else(|| s.inner.root_fiber.clone(), |inner| Fiber { inner }));
     pub fn fiber(&self) -> &Fiber => &s.inner.fiber;
     pub fn generation(&self) -> u64 => s.inner.generation;
     pub fn with_child_scope(&self) -> Context => s.map_inner(|i| i.scope = i.scope.child());
-    #[doc(hidden)] pub fn events(&self) -> &Self => s;
-    #[doc(hidden)] pub fn services(&self) -> &Self => s;
-    #[doc(hidden)] pub fn components(&self) -> &Self => s;
-    #[doc(hidden)] pub fn use_site(&self) -> Context => s.clone();
-    pub fn realm_of(&self, name: &str) -> Option<RealmId> => Some(s.realm_id(name));
     pub fn ptr_eq(&self, other: &Context) -> bool => Arc::ptr_eq(&s.inner, &other.inner);
     pub fn spawn(&self, fut: BoxFuture<'static, ()>) -> () => s.inner.fiber.spawn(fut);
     pub fn extend(&self) -> Context => s.map_inner(|_| {});

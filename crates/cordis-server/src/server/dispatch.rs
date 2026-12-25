@@ -42,7 +42,7 @@ impl_delegators! {
   fn single_content_length(headers: &Headers) -> Option<u64> => { let mut it = headers.get_all_iter("content-length"); it.next().filter(|_| it.next().is_none())?.parse::<u64>().ok() };
   fn req_timeout_err() -> ServerError => HttpError::new(408, Some("Request Timeout")).into();
   fn noop_next() -> RouteNext => { static NOOP: LazyLock<RouteNext> = LazyLock::new(|| Arc::new(|| Box::pin(async { Ok(None) }))); Arc::clone(&NOOP) };
-  fn route_bailed(state: &ServerState, req: Request, route: &Arc<RouteDescriptor>) -> bool => state.ctx.events().bail::<ServerRouteCheckEvent, bool>(&ServerRouteCheckPayload { req, route: Arc::clone(route) }).ok() == Some(Some(true));
+  fn route_bailed(state: &ServerState, req: Request, route: &Arc<RouteDescriptor>) -> bool => state.ctx.bail::<ServerRouteCheckEvent, bool>(&ServerRouteCheckPayload { req, route: Arc::clone(route) }).ok() == Some(Some(true));
   fn lowercase_method(m: &str) -> Cow<'static, str> => ["get", "post", "put", "delete", "head", "options", "patch", "connect", "trace"].into_iter().find(|&k| k.eq_ignore_ascii_case(m)).map_or_else(|| Cow::Owned(m.to_ascii_lowercase()), Cow::Borrowed);
 }
 
@@ -293,7 +293,7 @@ async fn invoke_route_entry(state: &Arc<ServerState>, entry: &Arc<RouteEntry>, r
     let (h, rc, rsc) = (Arc::clone(&entry.1), req.clone(), res.clone());
     let p = Arc::new(ServerRouteRequestPayload { req, res: res.clone(), route: Arc::clone(&entry.0) });
     let cb = move || Box::pin(async move { Ok(h(rc, rsc, next).await) }) as BoxFuture<'static, _>;
-    state.ctx.events().cascade_async::<ServerRouteRequestEvent, _>(p, cb).await.map_err(ServerError::from)?
+    state.ctx.cascade_async::<ServerRouteRequestEvent, _>(p, cb).await.map_err(ServerError::from)?
   })
   .await
 }
@@ -344,7 +344,7 @@ async fn dispatch_http_request(state: &Arc<ServerState>, snap: &Arc<DispatchSnap
   let dl = RequestDeadline::from_ms(state.config.request_timeout_ms, has_global);
   if state.ctx.has_hooks_of::<ServerRequestEvent>() {
     let payload = Arc::new(ServerRequestPayload { req: req.clone(), res: res.clone() });
-    with_deadline(dl.effective(), async { state.ctx.events().cascade_async::<ServerRequestEvent, _>(payload, || Box::pin(async { Ok(Ok(())) })).await.map_err(ServerError::from)? }).await?;
+    with_deadline(dl.effective(), async { state.ctx.cascade_async::<ServerRequestEvent, _>(payload, || Box::pin(async { Ok(Ok(())) })).await.map_err(ServerError::from)? }).await?;
     if res.is_finalized() {
       if has_global {
         *on_send_ran = true;
@@ -417,7 +417,7 @@ async fn handle_error(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &R
   if state.ctx.has_hooks_of::<ServerErrorEvent>() {
     let p = Arc::new(ServerErrorPayload { error: err.clone(), req: req.clone(), res: res.clone() });
     let _ = with_deadline(deadline, async {
-      let _ = AssertUnwindSafe(state.ctx.events().cascade_async::<ServerErrorEvent, _>(p, || Box::pin(async { Ok(Ok(())) }))).catch_unwind().await;
+      let _ = AssertUnwindSafe(state.ctx.cascade_async::<ServerErrorEvent, _>(p, || Box::pin(async { Ok(Ok(())) }))).catch_unwind().await;
       Ok(())
     })
     .await;

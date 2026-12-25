@@ -23,7 +23,7 @@ async fn load_guest_handle(loader: &WasmPluginLoader, name: &str, wasm: Vec<u8>)
   let obs = WasmPluginObserver::default();
   let comp = loader.load_bytes(name, wasm, ComponentOptions::new().with_observer(obs.clone())).await?;
   let ctx = Context::new();
-  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).map_err(|e| WasmHostError::GuestError(e.to_string()))?;
+  let fiber = ctx.use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).map_err(|e| WasmHostError::GuestError(e.to_string()))?;
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
   let handle = obs.latest_handle().expect("WasmPluginHandle registered");
   Ok((ctx, fiber, handle))

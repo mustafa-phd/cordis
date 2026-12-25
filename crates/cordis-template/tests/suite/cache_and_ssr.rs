@@ -436,7 +436,6 @@ async fn server_routes_buffered_streaming_redaction_csp_scoping_semaphore_and_tc
   let (ctx, server, svc) = start_server_with_templates(None).await;
   let custom_csp = "default-src 'self'; script-src 'strict-dynamic'";
   ctx
-    .events()
     .on_cascade_async::<ServerRequestEvent, _>(
       move |p, next| {
         Box::pin(async move {
@@ -1306,7 +1305,6 @@ async fn streaming_route_applies_prepared_stream_headers_and_preserves_custom_cs
   let (ctx, server, svc) = start_server_with_templates(None).await;
   let custom_csp = "default-src 'self'; script-src 'strict-dynamic'";
   ctx
-    .events()
     .on_cascade_async::<ServerRequestEvent, _>(
       move |p, next| {
         Box::pin(async move {

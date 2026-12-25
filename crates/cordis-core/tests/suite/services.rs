@@ -73,8 +73,8 @@ async fn realm_isolation_service_filter_and_contender_lifecycle() {
 
   let c1 = root.isolate::<Db>(Some(r1));
   let c2 = root.isolate_named_batch([("db", Some(r2))]);
-  assert_eq!(c1.realm_of("db"), Some(r1));
-  assert_eq!(c2.realm_of("db"), Some(r2));
+  assert_eq!(c1.realm_id("db"), r1);
+  assert_eq!(c2.realm_id("db"), r2);
 
   let _d_shared = root.provide(Arc::new(Db { url: "shared".into() })).unwrap();
   let d_r1 = c1.provide(Arc::new(Db { url: "r1".into() })).unwrap();
@@ -128,12 +128,6 @@ fn persistent_context_sharding_deep_derivation_and_inject_builder() {
   assert_eq!(ctx.meta::<u32>("k0").as_deref(), Some(&0));
   assert_eq!(ctx.meta::<u32>("k63").as_deref(), Some(&63));
   assert!(root.meta::<u32>("k0").is_none());
-
-  // Shimmed accessors return &Self without breaking call sites.
-  assert!(ctx.events().ptr_eq(&ctx));
-  assert!(ctx.services().ptr_eq(&ctx));
-  assert!(ctx.components().ptr_eq(&ctx));
-  assert!(ctx.use_site().ptr_eq(&ctx));
 
   // Inject builder API.
   let inj = Inject::empty().require::<Db>().optional::<Calc>().with_name("extra").optional_name("opt_extra").with_named_meta("meta_dep", 99_u32);

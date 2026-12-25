@@ -143,7 +143,6 @@ fn host_matchers_capabilities_limits_wire_and_config_units() {
   let seen = Arc::new(Mutex::new(Vec::new()));
   let sc = Arc::clone(&seen);
   let disp = ctx
-    .events()
     .on::<WasmEvent, _>(
       move |e| {
         sc.lock().unwrap().push((e.event_name.clone(), e.payload.len(), e.payload[0], *e.payload.last().unwrap(), e.hops));
@@ -158,7 +157,7 @@ fn host_matchers_capabilities_limits_wire_and_config_units() {
   assert_eq!(wire.publish(&ctx, "wasm-only:topic", large, 3).unwrap(), 0);
   assert_eq!(*seen.lock().unwrap(), vec![("wasm-only:topic".to_owned(), 64 * 1024, 0x11, 0x99, 3)]);
   disp.dispose_sync().unwrap();
-  assert_eq!(ctx.events().listener_count_of::<WasmEvent>(), 0);
+  assert_eq!(ctx.listener_count_of::<WasmEvent>(), 0);
 
   // Capabilities, caller context defaults, and source-aware denial hints.
   let url = Url::parse("https://api.example.com/v1").unwrap();
@@ -296,7 +295,7 @@ async fn wire_direct_hybrid_recursive_and_concurrent_event_routing() {
   let loader = default_loader().with_allowed_events(["t:direct", "t:inner"]);
   let (fa, _, _) = mount_active(&ctx, &loader, "da", build_event_pubsub_plugin_wasm("t:direct", "ra"), Inject::from_names(["ra"]), None).await;
   let (fb, _, _) = mount_active(&ctx, &loader, "db", build_event_pubsub_plugin_wasm("t:direct", "rb"), Inject::from_names(["rb"]), None).await;
-  assert_eq!((ctx.events().listener_count_of::<WasmEvent>(), wire.topic_count(), wire.publish(&ctx, "unsub", vec![0xBB; 16], 0).unwrap()), (1, 1, 0));
+  assert_eq!((ctx.listener_count_of::<WasmEvent>(), wire.topic_count(), wire.publish(&ctx, "unsub", vec![0xBB; 16], 0).unwrap()), (1, 1, 0));
 
   for size in [64usize, 4 * 1024, 16 * 1024] {
     let mut payload = vec![0x21u8; size];
@@ -324,7 +323,6 @@ async fn wire_direct_hybrid_recursive_and_concurrent_event_routing() {
   let (arcs1, arcs2, inner_cnt) = (Arc::new(Mutex::new(Vec::<Arc<[u8]>>::new())), Arc::new(Mutex::new(Vec::<Arc<[u8]>>::new())), Arc::new(Mutex::new(None::<u32>)));
   let (a1, a2, ic, wc, cc) = (Arc::clone(&arcs1), Arc::clone(&arcs2), Arc::clone(&inner_cnt), Arc::clone(&wire), ctx.clone());
   let d1 = ctx
-    .events()
     .on::<WasmEvent, _>(
       move |e| {
         if e.event_name == "t:direct" {
@@ -337,7 +335,6 @@ async fn wire_direct_hybrid_recursive_and_concurrent_event_routing() {
     )
     .unwrap();
   let d2 = ctx
-    .events()
     .on::<WasmEvent, _>(
       move |e| {
         if e.event_name == "t:direct" {
@@ -357,14 +354,14 @@ async fn wire_direct_hybrid_recursive_and_concurrent_event_routing() {
   tokio::task::yield_now().await;
   assert!(rx_a.try_recv().is_err());
   // Direct host emit::<WasmEvent> still reaches WASM subscribers.
-  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "t:inner".into(), payload: Arc::from(b"host".as_slice()), hops: 0 }).unwrap();
+  ctx.emit::<WasmEvent>(&WasmEventEnvelope { event_name: "t:inner".into(), payload: Arc::from(b"host".as_slice()), hops: 0 }).unwrap();
   assert_eq!(tokio::time::timeout(Duration::from_secs(2), rx_in.recv()).await.unwrap().unwrap(), b"host");
   d1.dispose_sync().unwrap();
   d2.dispose_sync().unwrap();
   fa.dispose().await.unwrap();
   fb.dispose().await.unwrap();
   fin.dispose().await.unwrap();
-  assert_eq!((wire.topic_count(), ctx.events().listener_count_of::<WasmEvent>()), (0, 0));
+  assert_eq!((wire.topic_count(), ctx.listener_count_of::<WasmEvent>()), (0, 0));
 
   // Concurrent subscribe/unsubscribe/publish race with external listener + surviving subscriber probe.
   let (rtx, mut rrx) = mpsc::unbounded_channel::<(String, Vec<u8>)>();
@@ -380,7 +377,6 @@ async fn wire_direct_hybrid_recursive_and_concurrent_event_routing() {
   let ext_hits = Arc::new(AtomicUsize::new(0));
   let eh = Arc::clone(&ext_hits);
   let ext_d = ctx
-    .events()
     .on::<WasmEvent, _>(
       move |_| {
         eh.fetch_add(1, Ordering::Relaxed);
@@ -412,7 +408,7 @@ async fn wire_direct_hybrid_recursive_and_concurrent_event_routing() {
       tokio::task::yield_now().await;
     }
   });
-  let mut active_f = ctx.components().use_component(rloader.into_component(ca.clone(), ComponentOptions { inject: inj.clone(), ..Default::default() }).unwrap()).unwrap();
+  let mut active_f = ctx.use_component(rloader.into_component(ca.clone(), ComponentOptions { inject: inj.clone(), ..Default::default() }).unwrap()).unwrap();
   assert_eq!(active_f.settle().await, FiberSnapshot::Active);
   let mut active_t = "r:a";
   for iter in 0..12u32 {
@@ -423,7 +419,7 @@ async fn wire_direct_hybrid_recursive_and_concurrent_event_routing() {
     let (dr, mr) = tokio::join!(
       tokio::spawn(async move { old.dispose().await.unwrap() }),
       tokio::spawn(async move {
-        let f = cm.components().use_component(comp).unwrap();
+        let f = cm.use_component(comp).unwrap();
         assert_eq!(f.settle().await, FiberSnapshot::Active);
         f
       })
@@ -433,7 +429,7 @@ async fn wire_direct_hybrid_recursive_and_concurrent_event_routing() {
     active_t = nt;
     let _ = pause_tx.send(true);
     tokio::time::timeout(Duration::from_secs(2), paused_rx.wait_for(|&p| p)).await.unwrap().unwrap();
-    assert_eq!((wire.topic_count(), ctx.events().listener_count_of::<WasmEvent>()), (1, 2));
+    assert_eq!((wire.topic_count(), ctx.listener_count_of::<WasmEvent>()), (1, 2));
     let marker = format!("probe-{iter}").into_bytes();
     assert!(wire.publish(&ctx, active_t, marker.clone(), 0).unwrap() >= 1);
     pub_total.fetch_add(1, Ordering::Relaxed);
@@ -453,7 +449,7 @@ async fn wire_direct_hybrid_recursive_and_concurrent_event_routing() {
   active_f.dispose().await.unwrap();
   assert_eq!(ext_hits.load(Ordering::Relaxed), pub_total.load(Ordering::Relaxed));
   ext_d.dispose_sync().unwrap();
-  assert_eq!((wire.topic_count(), ctx.events().listener_count_of::<WasmEvent>()), (0, 0));
+  assert_eq!((wire.topic_count(), ctx.listener_count_of::<WasmEvent>()), (0, 0));
 }
 
 // ── 3. Plugin RPC, events, capability scoping, bidirectional bridge, inline FIFO ──
@@ -497,7 +493,7 @@ async fn plugin_rpc_events_capability_scoping_and_bidirectional_bridge() {
   let compiled = compile_file(&loader, &wpath, CompileOptions::default()).await.unwrap();
   let obs = WasmPluginObserver::new();
   let comp = loader.into_component(compiled, ComponentOptions { inject: Inject::from(["echo"]), manifest: None, observer: Some(obs.clone()) }).unwrap();
-  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::from_value(&PluginCfg { greeting: "cordis".into(), repeat: 21 }).unwrap()), FiberOptions::default()).unwrap();
+  let fiber = ctx.use_component_with(comp, Arc::new(WasmPluginConfig::from_value(&PluginCfg { greeting: "cordis".into(), repeat: 21 }).unwrap()), FiberOptions::default()).unwrap();
   assert_eq!((fiber.settle().await, fiber.state()), (FiberSnapshot::Active, FiberState::Active));
   assert_eq!(*seen.lock().unwrap(), vec![EchoResp { reply: "hello cordis".into(), count: 42 }]);
   let handle = obs.latest_handle().unwrap();
@@ -508,7 +504,7 @@ async fn plugin_rpc_events_capability_scoping_and_bidirectional_bridge() {
   // Inject capability denial + native addon rejection.
   ctx.provide_named("secret", Arc::new(WasmRpcService::new_sync("secret", |_, _| Ok(vec![])))).unwrap();
   let unauth = compile_bytes(&loader, "unauth", build_service_calling_plugin_wasm("secret", "steal", None)).await.unwrap();
-  let uf = ctx.components().use_component_with(loader.into_component(unauth, ComponentOptions::default()).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  let uf = ctx.use_component_with(loader.into_component(unauth, ComponentOptions::default()).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert!(matches!(uf.settle().await, FiberSnapshot::Failed { reason } if reason.contains("capability denied")));
   for ext in ["node", "so", "dylib", "dll"] {
     assert!(matches!(compile_file(&loader, format!("/tmp/forbidden.{ext}"), CompileOptions::default()).await.err().unwrap(), WasmHostError::NativeAddonForbidden { .. }));
@@ -529,11 +525,11 @@ async fn plugin_rpc_events_capability_scoping_and_bidirectional_bridge() {
   let ev_l = permissive_loader(WasmResourceLimits { max_concurrent_instances: Some(1), max_payload_bytes: 512, ..Default::default() }).with_allowed_events(["t:alpha", "t:beta"]);
   let (f1, h1, _) = mount_active(&ctx, &ev_l, "sub1", build_event_pubsub_plugin_wasm("t:alpha", "rec"), Inject::from(["rec"]), None).await;
   let (f2, _, _) = mount_active(&ctx, &ev_l, "sub2", build_event_pubsub_plugin_wasm("t:beta", "rec"), Inject::from(["rec"]), None).await;
-  assert_eq!(ctx.events().listener_count(WasmEvent::NAME), 1);
+  assert_eq!(ctx.listener_count(WasmEvent::NAME), 1);
 
-  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "t:other".into(), payload: Arc::from(b"x".as_slice()), hops: 0 }).unwrap();
+  ctx.emit::<WasmEvent>(&WasmEventEnvelope { event_name: "t:other".into(), payload: Arc::from(b"x".as_slice()), hops: 0 }).unwrap();
   for seq in 0u8..4 {
-    ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "t:alpha".into(), payload: Arc::from([seq]), hops: 0 }).unwrap();
+    ctx.emit::<WasmEvent>(&WasmEventEnvelope { event_name: "t:alpha".into(), payload: Arc::from([seq]), hops: 0 }).unwrap();
   }
   let mut got = Vec::new();
   for _ in 0..4 {
@@ -548,13 +544,12 @@ async fn plugin_rpc_events_capability_scoping_and_bidirectional_bridge() {
   assert_eq!(tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap(), ("t:alpha".into(), b"direct".to_vec()));
   f1.dispose().await.unwrap();
   f2.dispose().await.unwrap();
-  assert_eq!(ctx.events().listener_count(WasmEvent::NAME), 0);
+  assert_eq!(ctx.listener_count(WasmEvent::NAME), 0);
 
   // Bidirectional native <-> WASM bridge + unauthorized emitter blocked.
   let native_seen = Arc::new(Mutex::new(Vec::<EchoResp>::new()));
   let ns = Arc::clone(&native_seen);
   let _nd = ctx
-    .events()
     .on::<WasmEvent, _>(
       move |e| {
         if e.event_name == "b:to-native" {
@@ -644,7 +639,7 @@ async fn subscribed_event_delivery_concurrency_serialization_errors_and_panics()
   let l1 = permissive_loader(WasmResourceLimits { max_concurrent_instances: Some(1), ..Default::default() }).with_allowed_events(["fifo"]);
   let (f_ser, _, _) = mount_active(&ctx, &l1, "ser-sub", build_event_pubsub_plugin_wasm("fifo", "serial"), Inject::from_names(["serial"]), None).await;
   for i in 0u8..4 {
-    ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "fifo".into(), payload: Arc::from([i]), hops: 0 }).unwrap();
+    ctx.emit::<WasmEvent>(&WasmEventEnvelope { event_name: "fifo".into(), payload: Arc::from([i]), hops: 0 }).unwrap();
   }
   tokio::time::timeout(Duration::from_secs(5), s_done.notified()).await.unwrap();
   assert_eq!((s_peak.load(Ordering::Acquire), s_ord.lock().unwrap().clone()), (1, vec![0, 1, 2, 3]));
@@ -661,7 +656,6 @@ async fn subscribed_event_delivery_concurrency_serialization_errors_and_panics()
   });
   let c_err = compile_bytes(&l4, "err-sub", build_event_pubsub_plugin_wasm("err.ev", "fail_svc")).await.unwrap();
   let f_err = ctx
-    .components()
     .use_component_with(
       l4.into_component(c_err, ComponentOptions { inject: Inject::from_names(["fail_svc"]), manifest: None, observer: Some(err_obs.clone()) }).unwrap(),
       Arc::new(()),
@@ -670,7 +664,7 @@ async fn subscribed_event_delivery_concurrency_serialization_errors_and_panics()
     .unwrap();
   assert_eq!(f_err.settle().await, FiberSnapshot::Active);
   for i in 0u8..4 {
-    ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "err.ev".into(), payload: Arc::from([i]), hops: 0 }).unwrap();
+    ctx.emit::<WasmEvent>(&WasmEventEnvelope { event_name: "err.ev".into(), payload: Arc::from([i]), hops: 0 }).unwrap();
   }
   tokio::time::timeout(Duration::from_secs(5), err_n.notified()).await.unwrap();
   assert_eq!(err_obs.error_count(), 4);
@@ -694,7 +688,7 @@ async fn subscribed_event_delivery_concurrency_serialization_errors_and_panics()
     .unwrap();
   let (f_hang, _, _) = mount_active(&ctx, &l4, "hang-sub", build_event_pubsub_plugin_wasm("hang.ev", "hang_svc"), Inject::from_names(["hang_svc"]), None).await;
   for i in 0u8..4 {
-    ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "hang.ev".into(), payload: Arc::from([i]), hops: 0 }).unwrap();
+    ctx.emit::<WasmEvent>(&WasmEventEnvelope { event_name: "hang.ev".into(), payload: Arc::from([i]), hops: 0 }).unwrap();
   }
   tokio::time::timeout(Duration::from_secs(5), all_in.notified()).await.unwrap();
   tokio::time::timeout(Duration::from_secs(5), f_hang.dispose()).await.unwrap().unwrap();
@@ -705,8 +699,6 @@ async fn subscribed_event_delivery_concurrency_serialization_errors_and_panics()
   let (ctx_errs, obs_errs, pn) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())), Arc::new(Notify::new()));
   let (ce, pnc_e) = (Arc::clone(&ctx_errs), Arc::clone(&pn));
   let _ed = pctx
-    .components()
-    .events()
     .on::<ErrorEvent, _>(
       move |r| {
         ce.lock().unwrap().push(r.error.to_string());
@@ -725,7 +717,6 @@ async fn subscribed_event_delivery_concurrency_serialization_errors_and_panics()
   let pm = WasmPluginManifest::new("panic-p").with_inject(["panic_rpc"]).with_allowed_events(["p:ev"]);
   let pc = compile_bytes_opts(&pl, "panic-p", build_event_pubsub_plugin_wasm("p:ev", "panic_rpc"), opts_manifest(pm.clone())).await.unwrap();
   let pf = pctx
-    .components()
     .use_component_with(
       pl.into_component(pc, ComponentOptions { manifest: Some(pm), observer: Some(pobs.clone()), ..Default::default() }).unwrap(),
       Arc::new(WasmPluginConfig::empty()),
@@ -733,7 +724,7 @@ async fn subscribed_event_delivery_concurrency_serialization_errors_and_panics()
     )
     .unwrap();
   assert_eq!(pf.settle().await, FiberSnapshot::Active);
-  pctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "p:ev".into(), payload: Arc::from(b"x".as_slice()), hops: 0 }).unwrap();
+  pctx.emit::<WasmEvent>(&WasmEventEnvelope { event_name: "p:ev".into(), payload: Arc::from(b"x".as_slice()), hops: 0 }).unwrap();
   wait_until(&pn, Duration::from_secs(3), "panic err", || pobs.error_count() > 0 && !ctx_errs.lock().unwrap().is_empty()).await;
   assert!(obs_errs.lock().unwrap().iter().any(|m| m.contains("task join error") && m.contains("panic-p")));
   assert!(ctx_errs.lock().unwrap().iter().any(|m| m.contains("task join error") && m.contains("panic-p")));
@@ -827,8 +818,6 @@ async fn pool_parallelism_lifo_reuse_concurrent_disposal_and_metrics() {
     let errs = Arc::new(Mutex::new(Vec::<String>::new()));
     let ec = Arc::clone(&errs);
     let _el = pctx
-      .components()
-      .events()
       .on::<ErrorEvent, _>(
         move |r| {
           ec.lock().unwrap().push(r.error.to_string());
@@ -906,7 +895,7 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
   );
   let el = permissive_loader(WasmResourceLimits { max_payload_bytes: 8, ..Default::default() }).with_allowed_events(["ev:ok"]).with_log_sink(sink);
   let ec = compile_bytes(&el, "big-emit", emit_w).await.unwrap();
-  let ef = ctx.components().use_component_with(el.into_component(ec, ComponentOptions::default()).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  let ef = ctx.use_component_with(el.into_component(ec, ComponentOptions::default()).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert!(matches!(ef.settle().await, FiberSnapshot::Failed { reason } if reason.contains("16") && reason.contains("8") && reason.contains("payload")));
   assert!(logs.lock().unwrap().iter().any(|(_, l, m)| *l == WasmLogLevel::Warn && m.contains("payload")));
   ef.dispose().await.unwrap();
@@ -1025,7 +1014,7 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
   });
   let sc = compile_bytes(&sl, "spin-start", spin_start).await.unwrap();
   let t0 = Instant::now();
-  let sf = ctx.components().use_component_with(sl.into_component(sc, ComponentOptions::default()).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  let sf = ctx.use_component_with(sl.into_component(sc, ComponentOptions::default()).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert!(matches!(sf.settle().await, FiberSnapshot::Failed { reason } if reason.contains("instantiate") && reason.contains("wall-clock call timeout exceeded")));
   assert!(t0.elapsed() < Duration::from_secs(2));
 
@@ -1055,7 +1044,6 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
   });
   let hc2 = compile_bytes(&hl, "ah", build_prewarm_and_fault_probe_plugin_wasm("app_hang", "wnoop")).await.unwrap();
   let hf2 = ctx
-    .components()
     .use_component_with(
       hl.into_component(hc2, ComponentOptions { inject: Inject::from_names(["app_hang", "wnoop"]), ..Default::default() }).unwrap(),
       Arc::new(WasmPluginConfig::empty()),
@@ -1087,7 +1075,6 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
   });
   let zc = compile_bytes(&zl, "zr", burn_start).await.unwrap();
   let zf = ctx
-    .components()
     .use_component_with(
       zl.into_component(zc, ComponentOptions { inject: Inject::from_names(["app_never"]), ..Default::default() }).unwrap(),
       Arc::new(WasmPluginConfig::empty()),
@@ -1175,8 +1162,6 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
     let errs = Arc::new(Mutex::new(Vec::<String>::new()));
     let ec = Arc::clone(&errs);
     let _el = dctx
-      .components()
-      .events()
       .on::<ErrorEvent, _>(
         move |r| {
           ec.lock().unwrap().push(r.error.to_string());
@@ -1222,7 +1207,6 @@ async fn prewarm_secondary_apply_replenishment_and_reentrancy_stack() {
   let lj = permissive_loader(WasmResourceLimits { max_concurrent_instances: Some(2), ..Default::default() }).with_allowed_events(["s:js"]);
   let cj = compile_bytes(&lj, "sjs", build_event_pubsub_plugin_wasm("s:js", "re_ev")).await.unwrap();
   let fj = ctx
-    .components()
     .use_component_with(
       lj.into_component(cj, ComponentOptions { inject: Inject::from_names(["re_ev"]), manifest: None, observer: Some(obs_j.clone()) }).unwrap(),
       Arc::new(WasmPluginConfig::empty()),
@@ -1254,7 +1238,6 @@ async fn prewarm_secondary_apply_replenishment_and_reentrancy_stack() {
   let lo = permissive_loader(WasmResourceLimits::default());
   let co = compile_bytes(&lo, "ord", build_prewarm_and_fault_probe_plugin_wasm("ord_p", "ord_w")).await.unwrap();
   let f_fail = ctx
-    .components()
     .use_component_with(
       lo.into_component(co.clone(), ComponentOptions { inject: Inject::from_names(["ord_p", "ord_w"]), ..Default::default() }).unwrap(),
       Arc::new(WasmPluginConfig::empty()),
@@ -1266,7 +1249,6 @@ async fn prewarm_secondary_apply_replenishment_and_reentrancy_stack() {
   applies.store(0, Ordering::SeqCst);
   let oo = WasmPluginObserver::new();
   let f_ok = ctx
-    .components()
     .use_component_with(
       lo.into_component(co, ComponentOptions { inject: Inject::from_names(["ord_p", "ord_w"]), manifest: None, observer: Some(oo.clone()) }).unwrap(),
       Arc::new(WasmPluginConfig::empty()),
@@ -1290,13 +1272,12 @@ async fn prewarm_secondary_apply_replenishment_and_reentrancy_stack() {
     let pctx = Context::new();
     let po = WasmPluginObserver::new();
     let fp = pctx
-      .components()
       .use_component_with(lp.into_component(cp.clone(), ComponentOptions { observer: Some(po.clone()), ..Default::default() }).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default())
       .unwrap();
     assert_eq!(fp.settle().await, FiberSnapshot::Active);
     assert_eq!(pctx.get_named::<WasmRpcService>("pw_svc").unwrap().call("e", b"ok".to_vec()).await.unwrap(), b"ok");
     if run == 0 {
-      let fp2 = pctx.components().use_component_with(lp.into_component(cp.clone(), ComponentOptions::default()).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+      let fp2 = pctx.use_component_with(lp.into_component(cp.clone(), ComponentOptions::default()).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
       assert_ne!(fp2.settle().await, FiberSnapshot::Active);
     }
     fp.dispose().await.unwrap();
@@ -1421,7 +1402,6 @@ async fn pooled_calls_contention_disposal_reentrancy_and_affinity() {
     let lr = permissive_loader(WasmResourceLimits::default());
     let cr = compile_bytes(&lr, svc_n, build_service_dispatch_plugin_wasm(svc_n)).await.unwrap();
     let fr = ctx
-      .components()
       .use_component_with(lr.into_component(cr, ComponentOptions { inject: Inject::from_names([svc_n]), manifest: None, observer: Some(obs.clone()) }).unwrap(), Arc::new(()), FiberOptions::default())
       .unwrap();
     assert_eq!(fr.settle().await, FiberSnapshot::Active);
@@ -1883,7 +1863,7 @@ async fn epoch_ticker_jit_offload_and_wasi_filesystem_preopen() {
 
   let bl = default_loader().with_wasi_policy(WasmWasiPolicy::new().with_read_only_dir(tmp.path().join("nope").to_string_lossy().into_owned(), "/data"));
   let bc = compile_bytes(&bl, "wasi-fs-bad", wasi_fs_w).await.unwrap();
-  let bf = ctx.components().use_component_with(bl.into_component(bc, ComponentOptions::default()).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  let bf = ctx.use_component_with(bl.into_component(bc, ComponentOptions::default()).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_ne!(bf.settle().await, FiberSnapshot::Active);
   let _ = bf.dispose().await;
 }
@@ -2183,7 +2163,7 @@ async fn loader_load_bytes_and_load_file_helpers() {
   let ctx = Context::new();
   let obs1 = WasmPluginObserver::new();
   let comp1 = loader.load_bytes("dx-bytes", wasm.clone(), ComponentOptions::new().with_observer(obs1.clone())).await.unwrap();
-  let f1 = ctx.components().use_component_with(comp1, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  let f1 = ctx.use_component_with(comp1, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(f1.settle().await, FiberSnapshot::Active);
   let h1 = obs1.latest_handle().unwrap();
   assert_eq!(h1.call_service_bytes("svc", "echo", b"from-bytes").await.unwrap(), b"from-bytes");
@@ -2195,7 +2175,7 @@ async fn loader_load_bytes_and_load_file_helpers() {
   std::fs::write(&wasm_path, &wasm).unwrap();
   let obs2 = WasmPluginObserver::new();
   let comp2 = loader.load_file(&wasm_path, ComponentOptions::new().with_manifest(WasmPluginManifest::new("dx-file")).with_observer(obs2.clone())).await.unwrap();
-  let f2 = ctx.components().use_component_with(comp2, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  let f2 = ctx.use_component_with(comp2, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(f2.settle().await, FiberSnapshot::Active);
   let h2 = obs2.latest_handle().unwrap();
   assert_eq!(h2.call_service_bytes("svc", "echo", b"from-file").await.unwrap(), b"from-file");

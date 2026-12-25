@@ -223,7 +223,6 @@ pub fn observe_server_errors(ctx: &cordis_core::Context) -> Arc<std::sync::Mutex
   let observed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
   let hook = Arc::clone(&observed);
   ctx
-    .events()
     .on_cascade_async::<cordis_server::ServerErrorEvent, _>(
       move |p, next| {
         let hook = Arc::clone(&hook);

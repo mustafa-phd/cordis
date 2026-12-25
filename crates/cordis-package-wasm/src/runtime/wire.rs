@@ -122,7 +122,6 @@ impl Wire {
     let active = Arc::new(AtomicBool::new(false));
     let active_cb = Arc::clone(&active);
     let disposable = root
-      .events()
       .on::<WasmEvent, _>(
         move |env| {
           if active_cb.load(Ordering::Acquire)
@@ -262,13 +261,12 @@ impl Wire {
   }
 
   pub(super) fn publish_shared(&self, root: &Context, topic: &str, into_shared: impl FnOnce() -> Arc<[u8]>, hops: u8) -> Result<u32, String> {
-    let events = root.events();
     let (reached, dropped_info, ext_wasm, shared) = {
       let topics = read(&self.topics);
       let own_shared = usize::from(topics.shared_listener.is_some());
       let entry = topics.map.get_key_value(topic);
       let has_local_subs = entry.is_some_and(|(_, bucket)| !bucket.subscribers.is_empty());
-      let ext_wasm = events.listener_count_of::<WasmEvent>() > own_shared;
+      let ext_wasm = root.listener_count_of::<WasmEvent>() > own_shared;
       if !has_local_subs && !ext_wasm {
         return Ok(0);
       }
@@ -289,7 +287,7 @@ impl Wire {
     if ext_wasm {
       let _hops_guard = TlsGuard::enter(&ACTIVE_WASM_EMIT_HOPS, Some(hops));
       let env = WasmEventEnvelope { event_name: topic.to_owned(), payload: shared, hops };
-      events.emit::<WasmEvent>(&env).map_err(|e| e.to_string())?;
+      root.emit::<WasmEvent>(&env).map_err(|e| e.to_string())?;
     }
     Ok(reached)
   }

@@ -251,7 +251,7 @@ pub async fn run_plugin_demo_with_config(profile: WasmResourceProfile, plugin_co
   let component = loader.into_component(compiled, ComponentOptions { inject: Inject::from(["greeter"]), manifest: None, observer: Some(observer.clone()) })?;
 
   // 3. Pass binary `postcard` configuration and activate the plugin fiber.
-  let fiber = ctx.components().use_component_with(component, Arc::new(plugin_config), FiberOptions::default())?;
+  let fiber = ctx.use_component_with(component, Arc::new(plugin_config), FiberOptions::default())?;
 
   let snapshot = fiber.settle().await;
   if snapshot != FiberSnapshot::Active || fiber.state() != FiberState::Active {

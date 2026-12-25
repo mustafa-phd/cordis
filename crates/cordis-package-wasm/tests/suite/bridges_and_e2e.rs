@@ -587,7 +587,7 @@ async fn byte_bus_service_ownership_reserved_names_caps_and_wire_cache() {
   }
   let att_comp = attacker_loader.into_component(compile_bytes(&attacker_loader, "attacker", wasm.to_vec(), CompileOptions::default()).await.unwrap(), ComponentOptions::default()).unwrap();
   let att_cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: SERVICE_KV.into(), subscribe_topic: String::new(), greeting: "HIJACK".into() }).unwrap();
-  let att_fiber = ctx.components().use_component_with(att_comp, Arc::new(att_cfg), FiberOptions::default()).unwrap();
+  let att_fiber = ctx.use_component_with(att_comp, Arc::new(att_cfg), FiberOptions::default()).unwrap();
   match att_fiber.settle().await {
     FiberSnapshot::Failed { reason } => assert!(reason.contains("capability denied") && reason.contains("allowed_provides"), "got: {reason}"),
     other => panic!("expected attacker failure, got: {other:?}"),
@@ -709,7 +709,6 @@ async fn byte_bus_reentrancy_dispose_cancellation_and_emit_fail_closed() {
     )
     .unwrap();
   let fa = ctx
-    .components()
     .use_component_with(
       comp_a,
       Arc::new(WasmPluginConfig::from_value(&E2eConfig { service_name: "cycle_a".into(), subscribe_topic: String::new(), greeting: "a".into() }).unwrap()),
@@ -1153,7 +1152,6 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
   let disposed_events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
   let disp_sink = Arc::clone(&disposed_events);
   let _ev_disp = ctx
-    .events()
     .on::<WasmEvent, _>(
       move |ev| {
         if ev.event_name == "e2e:disposed" {
@@ -1700,7 +1698,6 @@ async fn timer_bridge_native_pause_resume_trigger_and_introspection() {
   let ev_notify = Arc::new(Notify::new());
   let (ev_c, en_c) = (Arc::clone(&events), Arc::clone(&ev_notify));
   let _sub = root
-    .events()
     .on::<WasmEvent, _>(
       move |env| {
         ev_c.lock().unwrap().push((env.event_name.clone(), env.payload.to_vec()));

@@ -111,10 +111,9 @@ pub(super) fn record_wasm_ledger_event(ledger: &Mutex<IntegrityLedger>, kind: &s
 
 pub(super) fn report_delivery_error(ctx: &Context, err: &WasmHostError) {
   let report = FiberErrorReport { fiber: ctx.fiber().clone(), error: CoreError::custom(err.to_string()) };
-  let events = ctx.components().events();
-  if !events.has_hooks(ErrorEvent::NAME) {
+  if !ctx.has_hooks(ErrorEvent::NAME) {
     eprintln!("[cordis-package-wasm] unhandled event delivery error on fiber #{}: {err}", ctx.fiber().id());
-  } else if let Err(le) = events.emit::<ErrorEvent>(&report) {
+  } else if let Err(le) = ctx.emit::<ErrorEvent>(&report) {
     eprintln!("[cordis-package-wasm] error listener failed while reporting fiber #{} error ({err}): {le}", ctx.fiber().id());
   }
 }
