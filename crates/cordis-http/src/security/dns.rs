@@ -29,6 +29,7 @@ impl Default for DnsCacheConfig {
 
 type DnsResult = Result<Arc<[IpAddr]>, String>;
 pub type DnsResolverFn = Arc<dyn Fn(&str, u16) -> Result<Vec<IpAddr>, String> + Send + Sync>;
+type DnsClockFn = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 struct DnsState {
   cache: LruCache<Arc<str>, (Arc<[IpAddr]>, Instant)>,
@@ -55,6 +56,7 @@ pub struct SsrfDnsCache {
   lookup_timeout: Duration,
   semaphore: Arc<Semaphore>,
   resolver: Option<DnsResolverFn>,
+  clock: Option<DnsClockFn>,
 }
 impl Default for SsrfDnsCache {
   fn default() -> Self {
@@ -76,6 +78,7 @@ impl SsrfDnsCache {
       lookup_timeout: Duration::from_millis(DEFAULT_DNS_LOOKUP_TIMEOUT_MS),
       semaphore: Arc::new(Semaphore::new(DEFAULT_DNS_MAX_CONCURRENT_LOOKUPS)),
       resolver,
+      clock: None,
     }
   }
   crate::fwd_methods! {
@@ -92,6 +95,13 @@ impl SsrfDnsCache {
   }
   pub fn with_config_and_resolver<F: Fn(&str, u16) -> Result<Vec<IpAddr>, String> + Send + Sync + 'static>(cfg: DnsCacheConfig, r: F) -> Self {
     Self::build(cfg, Some(Arc::new(r)))
+  }
+  pub fn with_clock<F: Fn() -> Instant + Send + Sync + 'static>(mut self, clock: F) -> Self {
+    self.clock = Some(Arc::new(clock));
+    self
+  }
+  fn now(&self) -> Instant {
+    self.clock.as_ref().map_or_else(Instant::now, |c| c())
   }
   pub async fn resolve_url(&self, url: &url::Url) -> Result<Vec<SocketAddr>, SsrfError> {
     self.resolve_url_with_loopback(url, false).await
@@ -121,7 +131,7 @@ impl SsrfDnsCache {
     let (cached, rx_and_lead) = {
       let mut g = self.shards[sidx].lock().map_err(|_| dns_err("DNS cache lock poisoned".into()))?;
       if let Some((addrs, exp)) = g.cache.get(norm.as_ref())
-        && *exp > Instant::now()
+        && *exp > self.now()
       {
         (Some(Arc::clone(addrs)), None)
       } else if let Some(rx) = g.in_flight.get(norm.as_ref()) {
@@ -140,7 +150,8 @@ impl SsrfDnsCache {
       return Err(dns_err("DNS lookup state missing".into()));
     };
     if let Some((key, tx)) = lead {
-      let (shards, custom, ttl, sem, lookup_to) = (Arc::clone(&self.shards), self.resolver.as_ref().map(Arc::clone), self.ttl, Arc::clone(&self.semaphore), self.lookup_timeout);
+      let (shards, custom, clock, ttl, sem, lookup_to) =
+        (Arc::clone(&self.shards), self.resolver.as_ref().map(Arc::clone), self.clock.as_ref().map(Arc::clone), self.ttl, Arc::clone(&self.semaphore), self.lookup_timeout);
       drop(tokio::spawn(async move {
         let mut guard = CleanupGuard(Arc::clone(&shards), sidx, Arc::clone(&key), true);
         let permit = match tokio::time::timeout(lookup_to, sem.acquire_owned()).await {
@@ -171,7 +182,8 @@ impl SsrfDnsCache {
           if let Ok(addrs) = &result
             && !addrs.iter().any(|&ip| is_blocked_ip(ip, lb))
           {
-            g.cache.insert(Arc::clone(&key), (Arc::clone(addrs), Instant::now() + ttl));
+            let now = clock.as_ref().map_or_else(Instant::now, |c| c());
+            g.cache.insert(Arc::clone(&key), (Arc::clone(addrs), now + ttl));
           }
         }
         let _ = tx.send(Some(result));
