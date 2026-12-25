@@ -4,7 +4,9 @@ use crate::{
   head::{HeadCollector, HeadKeySet, SmallStringSet, collect_link_headers_from_nodes},
   html::{Attrs, ClientDirective, Html, raw},
   response::{DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_SUSPENSE_BOUNDARIES, ErrorFallback, ErrorMode, NoncePolicy, RenderOptions, ResponseMeta, StreamingMode, TimeoutFuture, require_script_nonce},
-  sanitize::{AttrKind, classify_attr, classify_tag, has_ascii_prefix, is_blocked_fragment_id, is_rawtext_or_rcdata_tag, lower_ascii, sanitize_url_slice, visit_sanitized_srcset_attr},
+  sanitize::{
+    AttrKind, classify_attr, classify_tag, has_ascii_prefix, is_blocked_fragment_id, is_rawtext_or_rcdata_tag, lower_ascii, sanitize_island_module_url, sanitize_url_slice, visit_sanitized_srcset_attr,
+  },
   scan::find_head_close,
   template_scan::TemplateScanState,
 };
@@ -28,7 +30,7 @@ use std::{
 pub const FALLBACK: &str = "<section role=\"alert\"><p>This section is temporarily unavailable.</p></section>";
 const CLOSING_TAIL: &str = "</body></html>";
 const SWAP_RUNTIME_BODY: &str = "window.$cordisRC=(function(){var dp=typeof Document==='function'&&Document.prototype,ge=dp&&dp.getElementById,ce=dp&&dp.createElement;function pg(p){var d=dp&&Object.getOwnPropertyDescriptor(dp,p);return d&&d.get?function(){return d.get.call(document);}:function(){return document[p];};}var gH=pg('head'),gB=pg('body'),gA=pg('activeElement'),gCS=pg('currentScript');function byId(id){return ge?ge.call(document,id):document.getElementById(id);}function mkEl(t){return ce?ce.call(document,t):document.createElement(t);}var hk;function k(e){var n=e.tagName;if(n==='TITLE')return 't';if(n==='META'){if(e.hasAttribute('charset'))return 'mc';var a=e.getAttribute('name');if(a!==null)return 'mn:'+a.toLowerCase();a=e.getAttribute('property');if(a!==null)return 'mp:'+a.toLowerCase();a=e.getAttribute('http-equiv');if(a!==null)return 'mh:'+a.toLowerCase();}if(n==='LINK'){var r=(e.getAttribute('rel')||'').toLowerCase();if(r==='canonical')return 'lc';var u=e.getAttribute('href');if(u!==null){if(r==='stylesheet')return 'e:s:'+u;if(r==='modulepreload')return 'e:m:'+u;if(r==='preload'){var t=e.getAttribute('as');return 'e:p:'+(t===null?'0':'1'+t.toLowerCase())+'\\x00'+u;}}}return '';}function mh(h){var hd=gH();if(!hd)return;if(!hk){hk=Object.create(null);for(var c=hd.firstElementChild;c;c=c.nextElementSibling){var y=k(c);if(y)hk[y]=c;}}while(h.content.firstChild){var n=h.content.firstChild;if(n.nodeType===1){var y=k(n);if(y){if(y.slice(0,2)==='e:'&&hk[y]){n.remove();continue;}var ex=hk[y];if(ex&&ex.parentNode){ex.replaceWith(n);hk[y]=n;continue;}hk[y]=n;}}hd.appendChild(n);}h.remove();}var s0=gCS();if(s0)s0.remove();return function(i){var h=byId('cordis-head-'+i);if(h)mh(h);var t=byId('cordis-c-'+i),s=byId('cordis-s-'+i);if(t&&s){var end='/cordis-s-'+i,a=gA(),f=false,n=s.nextSibling;while(n){if(n.nodeType===8&&n.nodeValue===end){n.remove();break;}if(a&&(n===a||(n.contains&&n.contains(a))))f=true;var nx=n.nextSibling;n.remove();n=nx;}var al=!!t.content.querySelector('[role=\"alert\"]'),e=null,fb=false;if(f){e=t.content.querySelector('a[href],button:not([disabled]),input:not([disabled]):not([type=\"hidden\"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex=\"-1\"])');if(!e){e=t.content.firstElementChild;fb=true;}}s.replaceWith(t.content);t.remove();if(e){if(fb)e.setAttribute('tabindex','-1');if(e.focus)e.focus({preventScroll:true});}var bd=gB();if(!al&&bd){var lr=byId('cordis-live');if(!lr){lr=mkEl('div');lr.id='cordis-live';lr.setAttribute('role','status');lr.setAttribute('aria-live','polite');lr.setAttribute('aria-atomic','true');lr.style.cssText='position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap';bd.appendChild(lr);}lr.textContent='';setTimeout(function(){lr.textContent='Content updated';},0);}}var cs=gCS();if(cs)cs.remove();};})();";
-const ISLAND_RUNTIME_BODY: &str = "if(!customElements.get('cordis-island')){(function(){var dp=typeof Document==='function'&&Document.prototype,ep=typeof EventTarget==='function'&&EventTarget.prototype,rsd=dp&&Object.getOwnPropertyDescriptor(dp,'readyState'),rs=rsd&&rsd.get?rsd.get.call(document):document.readyState,ael=ep&&ep.addEventListener,q=Object.create(null);function ev(e,t,d){try{e.dispatchEvent(new CustomEvent(t,{bubbles:true,detail:d}));}catch(_){}}function enq(n,e){var s=q[n];if(!s)q[n]=s=new Set();s.add(e);e._p=n;}function deq(e){var n=e._p;if(n){var s=q[n];if(s){s.delete(e);if(!s.size)delete q[n];}e._p=null;}}function fl(n){var s=q[n];if(!s)return;delete q[n];s.forEach(function(e){e._p=null;if(e.isConnected)e._y();});}function wrap(r){return typeof Proxy==='function'?new Proxy(r,{set:function(t,k,v){t[k]=v;if(typeof v==='function')fl(k);return true;}}):r;}var b0=window.$cordisIslands;window.$cordisIslands=wrap(b0&&typeof b0==='object'?b0:Object.create(null));window.$cordisRegisterIsland=function(n,fn){var r=window.$cordisIslands;if(!r||typeof r!=='object')r=window.$cordisIslands=wrap(Object.create(null));r[n]=fn;if(typeof fn==='function')fl(n);};if(rs==='loading')(ael||document.addEventListener).call(document,'DOMContentLoaded',function(){var r=window.$cordisIslands;if(!r)return;var ks=Object.keys(q);for(var i=0;i<ks.length;i++){var k=ks[i];if(Object.prototype.hasOwnProperty.call(r,k)&&typeof r[k]==='function')fl(k);}},{once:true});customElements.define('cordis-island',class extends HTMLElement{connectedCallback(){if(this._h)return;this._x();deq(this);var t=this,c=t.getAttribute('data-cordis-client')||'load';if(c==='idle'){if(window.requestIdleCallback){var i=requestIdleCallback(function(){t._y();});t._c=function(){cancelIdleCallback(i);};}else{var i=setTimeout(function(){t._y();},1);t._c=function(){clearTimeout(i);};}}else if(c==='visible'){if(window.IntersectionObserver){var mg=t.getAttribute('data-cordis-margin');var o=new IntersectionObserver(function(es){for(var i=0;i<es.length;i++)if(es[i].isIntersecting){t._y();break;}},mg?{rootMargin:mg}:undefined);o.observe(t);t._c=function(){o.disconnect();};}else t._y();}else if(c==='media'){var mq=t.getAttribute('data-cordis-media');if(mq&&window.matchMedia){var m=matchMedia(mq);if(m.matches)t._y();else{var f=function(e){if(e.matches)t._y();};m.addEventListener('change',f);t._c=function(){m.removeEventListener('change',f);};}}else t._y();}else t._y();}disconnectedCallback(){this._x();deq(this);}_x(){if(this._c){this._c();this._c=null;}}_y(){if(this._h)return;this._x();var e=this,n=e.getAttribute('data-cordis-island'),r=window.$cordisIslands,fn=n&&r&&Object.prototype.hasOwnProperty.call(r,n)&&r[n];if(typeof fn==='function'){deq(e);if(!e.isConnected)return;e._h=1;try{var p=e.getAttribute('data-cordis-props'),b;if(p){var s=atob(p);b=new Uint8Array(s.length);for(var i=0;i<s.length;i++)b[i]=s.charCodeAt(i);}else b=new Uint8Array(0);var res=fn(e,b,{client:e.getAttribute('data-cordis-client'),media:e.getAttribute('data-cordis-media'),only:e.getAttribute('data-cordis-only'),margin:e.getAttribute('data-cordis-margin')});if(res&&typeof res.then==='function')res.then(function(){ev(e,'cordis:hydrate',{name:n});},function(err){ev(e,'cordis:hydrate-error',{name:n,error:err});});else ev(e,'cordis:hydrate',{name:n});}catch(err){ev(e,'cordis:hydrate-error',{name:n,error:err});}}else if(n&&e.isConnected)enq(n,e);}});})();}(function(){var dp=typeof Document==='function'&&Document.prototype,d=dp&&Object.getOwnPropertyDescriptor(dp,'currentScript'),cs=d&&d.get?d.get.call(document):document.currentScript;if(cs)cs.remove();})();";
+const ISLAND_RUNTIME_BODY: &str = "if(!customElements.get('cordis-island')){(function(){var dp=typeof Document==='function'&&Document.prototype,ep=typeof EventTarget==='function'&&EventTarget.prototype,rsd=dp&&Object.getOwnPropertyDescriptor(dp,'readyState'),rs=rsd&&rsd.get?rsd.get.call(document):document.readyState,ael=ep&&ep.addEventListener,q=Object.create(null),im=Object.create(null);function ev(e,t,d){try{e.dispatchEvent(new CustomEvent(t,{bubbles:true,detail:d}));}catch(_){}}function enq(n,e){var s=q[n];if(!s)q[n]=s=new Set();s.add(e);e._p=n;}function deq(e){var n=e._p;if(n){var s=q[n];if(s){s.delete(e);if(!s.size)delete q[n];}e._p=null;}}function fl(n){var s=q[n];if(!s)return;delete q[n];s.forEach(function(e){e._p=null;if(e.isConnected)e._y();});}function wrap(r){return typeof Proxy==='function'?new Proxy(r,{set:function(t,k,v){t[k]=v;if(typeof v==='function')fl(k);return true;}}):r;}var b0=window.$cordisIslands;window.$cordisIslands=wrap(b0&&typeof b0==='object'?b0:Object.create(null));window.$cordisRegisterIsland=function(n,fn){var r=window.$cordisIslands;if(!r||typeof r!=='object')r=window.$cordisIslands=wrap(Object.create(null));r[n]=fn;if(typeof fn==='function')fl(n);};if(rs==='loading')(ael||document.addEventListener).call(document,'DOMContentLoaded',function(){var r=window.$cordisIslands;if(!r)return;var ks=Object.keys(q);for(var i=0;i<ks.length;i++){var k=ks[i];if(Object.prototype.hasOwnProperty.call(r,k)&&typeof r[k]==='function')fl(k);}},{once:true});customElements.define('cordis-island',class extends HTMLElement{connectedCallback(){if(this._h)return;this._x();deq(this);var t=this,c=t.getAttribute('data-cordis-client')||'load';if(c==='idle'){var to=Number(t.getAttribute('data-cordis-timeout'));if(window.requestIdleCallback){var i=requestIdleCallback(function(){t._y();},to>0&&isFinite(to)?{timeout:to}:undefined);t._c=function(){cancelIdleCallback(i);};}else{var i=setTimeout(function(){t._y();},1);t._c=function(){clearTimeout(i);};}}else if(c==='visible'){if(window.IntersectionObserver){var mg=t.getAttribute('data-cordis-margin');var o=new IntersectionObserver(function(es){for(var i=0;i<es.length;i++)if(es[i].isIntersecting){t._y();break;}},mg?{rootMargin:mg}:undefined);o.observe(t);t._c=function(){o.disconnect();};}else t._y();}else if(c==='media'){var mq=t.getAttribute('data-cordis-media');if(mq&&window.matchMedia){var m=matchMedia(mq);if(m.matches)t._y();else{var f=function(e){if(e.matches)t._y();};m.addEventListener('change',f);t._c=function(){m.removeEventListener('change',f);};}}else t._y();}else t._y();}disconnectedCallback(){this._x();deq(this);this._l=null;}_x(){if(this._c){this._c();this._c=null;}}_y(){if(this._h)return;this._x();var e=this,n=e.getAttribute('data-cordis-island'),r=window.$cordisIslands,fn=n&&r&&Object.prototype.hasOwnProperty.call(r,n)&&r[n];if(typeof fn==='function'){deq(e);if(!e.isConnected)return;e._h=1;try{var p=e.getAttribute('data-cordis-props'),b;if(p){var s=atob(p);b=new Uint8Array(s.length);for(var i=0;i<s.length;i++)b[i]=s.charCodeAt(i);}else b=new Uint8Array(0);var res=fn(e,b,{client:e.getAttribute('data-cordis-client'),media:e.getAttribute('data-cordis-media'),only:e.getAttribute('data-cordis-only'),margin:e.getAttribute('data-cordis-margin')});if(res&&typeof res.then==='function')res.then(function(){ev(e,'cordis:hydrate',{name:n});},function(err){ev(e,'cordis:hydrate-error',{name:n,error:err});});else ev(e,'cordis:hydrate',{name:n});}catch(err){ev(e,'cordis:hydrate-error',{name:n,error:err});}}else if(n&&e.isConnected){enq(n,e);var u=e.getAttribute('data-cordis-url');if(u&&e._l!==u){e._l=u;var pr=im[u];if(!pr)pr=im[u]=import(u).catch(function(err){delete im[u];throw err;});pr.then(function(m){e._l=null;if(e._h||!e.isConnected)return;var h=m&&(Object.prototype.hasOwnProperty.call(m,n)&&typeof m[n]==='function'?m[n]:typeof m.default==='function'?m.default:null);if(h){window.$cordisRegisterIsland(n,h);if(!e._h&&e.isConnected)e._y();}else{deq(e);ev(e,'cordis:hydrate-error',{name:n,error:new Error('Missing island handler: '+n)});}},function(err){e._l=null;if(e._h||!e.isConnected)return;deq(e);ev(e,'cordis:hydrate-error',{name:n,error:err});});}}}});})();}(function(){var dp=typeof Document==='function'&&Document.prototype,d=dp&&Object.getOwnPropertyDescriptor(dp,'currentScript'),cs=d&&d.get?d.get.call(document):document.currentScript;if(cs)cs.remove();})();";
 
 #[cfg(not(target_arch = "wasm32"))]
 type Deadline = Option<tokio::time::Instant>;
@@ -144,17 +146,23 @@ impl HeadState {
   }
 }
 
-fn write_island_open_prefix(n: &str, d: Option<&ClientDirective>, o: &mut String) {
+fn write_island_open_prefix(n: &str, d: Option<&ClientDirective>, url: Option<&str>, o: &mut String) {
   o.push_str("<cordis-island");
   write_attr(o, "data-cordis-island", n);
   if let Some(d) = d {
     write_attr(o, "data-cordis-client", d.as_str());
     match d {
+      ClientDirective::Idle(Some(ms)) if *ms > 0 => {
+        let _ = write!(o, " data-cordis-timeout=\"{ms}\"");
+      }
       ClientDirective::Visible(Some(m)) if !m.is_empty() => write_attr(o, "data-cordis-margin", m),
       ClientDirective::Media(q) => write_attr(o, "data-cordis-media", q),
       ClientDirective::Only(Some(h)) => write_attr(o, "data-cordis-only", h),
       _ => {}
     }
+  }
+  if let Some(u) = url.and_then(sanitize_island_module_url) {
+    write_attr(o, "data-cordis-url", u);
   }
 }
 
@@ -364,16 +372,18 @@ fn walk_ooo_rec(mut node: Html, out: &mut String, head: &mut Option<&mut HeadSta
         }
       }
     }
-    Html::Island(name, props, dir, ch) => {
+    Html::Island(island) => {
       *has_island = true;
-      write_island_open_prefix(name, dir.as_ref(), out);
+      write_island_open_prefix(&island.name, island.directive.as_ref(), island.module_url.as_deref(), out);
       out.push_str(" data-cordis-props=\"");
-      STANDARD.encode_string(props, out);
+      STANDARD.encode_string(&island.props, out);
       out.push_str("\">");
-      let child = std::mem::replace(ch.as_mut(), Html::Empty);
-      walk_ooo_rec(child, out, head, pend, has_island, budget, depth - 1);
-      if budget.err.is_some() {
-        return;
+      let child = if matches!(island.directive, Some(ClientDirective::Only(_))) { island.fallback.take().unwrap_or(Html::Empty) } else { std::mem::replace(&mut island.child, Html::Empty) };
+      if !matches!(child, Html::Empty) {
+        walk_ooo_rec(child, out, head, pend, has_island, budget, depth - 1);
+        if budget.err.is_some() {
+          return;
+        }
       }
       out.push_str("</cordis-island>");
     }
@@ -472,16 +482,18 @@ fn walk_in_order_rec(mut node: Html, out: &mut String, segs: &mut Vec<Seg>, pend
         }
       }
     }
-    Html::Island(name, props, dir, ch) => {
+    Html::Island(island) => {
       *has_island = true;
-      write_island_open_prefix(name, dir.as_ref(), out);
+      write_island_open_prefix(&island.name, island.directive.as_ref(), island.module_url.as_deref(), out);
       out.push_str(" data-cordis-props=\"");
-      STANDARD.encode_string(props, out);
+      STANDARD.encode_string(&island.props, out);
       out.push_str("\">");
-      let child = std::mem::replace(ch.as_mut(), Html::Empty);
-      walk_in_order_rec(child, out, segs, pend, has_island, budget, depth - 1);
-      if budget.err.is_some() {
-        return;
+      let child = if matches!(island.directive, Some(ClientDirective::Only(_))) { island.fallback.take().unwrap_or(Html::Empty) } else { std::mem::replace(&mut island.child, Html::Empty) };
+      if !matches!(child, Html::Empty) {
+        walk_in_order_rec(child, out, segs, pend, has_island, budget, depth - 1);
+        if budget.err.is_some() {
+          return;
+        }
       }
       out.push_str("</cordis-island>");
     }
@@ -661,16 +673,19 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
             }
           }
         }
-        Html::Island(name, props, dir, ch) => {
+        Html::Island(island) => {
           *has_island = true;
           emit_tpl(&mut tmpl, out, &mut scratch, TemplateScanState::is_root_html_data, |o| {
-            write_island_open_prefix(name, dir.as_ref(), o);
+            write_island_open_prefix(&island.name, island.directive.as_ref(), island.module_url.as_deref(), o);
             o.push_str(" data-cordis-props=\"");
-            STANDARD.encode_string(props, o);
+            STANDARD.encode_string(&island.props, o);
             o.push_str("\">");
           });
-          let child = std::mem::replace(ch.as_mut(), Html::Empty);
-          st.extend([Frame::Close("cordis-island"), Frame::Node(child)]);
+          let child = if matches!(island.directive, Some(ClientDirective::Only(_))) { island.fallback.take().unwrap_or(Html::Empty) } else { std::mem::replace(&mut island.child, Html::Empty) };
+          st.push(Frame::Close("cordis-island"));
+          if !matches!(child, Html::Empty) {
+            st.push(Frame::Node(child));
+          }
         }
         Html::Suspense(..) | Html::Blocking(..) => {
           let (fb_node, err_fb, content) = match &mut node {
@@ -1676,7 +1691,15 @@ async fn resolve_blocking_tree(mut root: Html, opts: &RenderOptions, to: To) -> 
           targets.push(node);
         }
         Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) => frontier.extend(ch.iter_mut().rev()),
-        Html::Island(_, _, _, ch) => frontier.push(ch.as_mut()),
+        Html::Island(island) => {
+          if matches!(island.directive, Some(ClientDirective::Only(_))) {
+            if let Some(fb) = island.fallback.as_mut() {
+              frontier.push(fb);
+            }
+          } else {
+            frontier.push(&mut island.child);
+          }
+        }
         Html::Suspense(..) | Html::Text(_) | Html::Raw(_) | Html::Empty => {}
       }
     }
@@ -1721,7 +1744,15 @@ fn has_async_boundary_rec(node: &Html, depth: usize) -> bool {
       match n {
         Html::Suspense(..) | Html::Blocking(..) => return true,
         Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) => stack.extend(ch.iter()),
-        Html::Island(_, _, _, ch) => stack.push(ch.as_ref()),
+        Html::Island(island) => {
+          if matches!(island.directive, Some(ClientDirective::Only(_))) {
+            if let Some(fb) = island.fallback.as_ref() {
+              stack.push(fb);
+            }
+          } else {
+            stack.push(&island.child);
+          }
+        }
         Html::Text(_) | Html::Raw(_) | Html::Empty => {}
       }
     }
@@ -1730,7 +1761,13 @@ fn has_async_boundary_rec(node: &Html, depth: usize) -> bool {
   match node {
     Html::Suspense(..) | Html::Blocking(..) => true,
     Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) => ch.iter().any(|c| has_async_boundary_rec(c, depth - 1)),
-    Html::Island(_, _, _, ch) => has_async_boundary_rec(ch, depth - 1),
+    Html::Island(island) => {
+      if matches!(island.directive, Some(ClientDirective::Only(_))) {
+        island.fallback.as_ref().is_some_and(|fb| has_async_boundary_rec(fb, depth - 1))
+      } else {
+        has_async_boundary_rec(&island.child, depth - 1)
+      }
+    }
     Html::Text(_) | Html::Raw(_) | Html::Empty => false,
   }
 }

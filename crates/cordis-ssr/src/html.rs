@@ -6,7 +6,7 @@ use std::{borrow::Cow, future::Future, prelude::v1::*};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientDirective {
   Load,
-  Idle,
+  Idle(Option<u32>),
   Visible(Option<Cow<'static, str>>),
   Media(Cow<'static, str>),
   Only(Option<Cow<'static, str>>),
@@ -16,7 +16,7 @@ impl ClientDirective {
   pub const fn as_str(&self) -> &'static str {
     match self {
       Self::Load => "load",
-      Self::Idle => "idle",
+      Self::Idle(_) => "idle",
       Self::Visible(_) => "visible",
       Self::Media(_) => "media",
       Self::Only(_) => "only",
@@ -26,6 +26,15 @@ impl ClientDirective {
 
 pub(crate) type Attrs = Vec<(Cow<'static, str>, Cow<'static, str>)>;
 
+pub struct Island {
+  pub name: Cow<'static, str>,
+  pub props: Vec<u8>,
+  pub directive: Option<ClientDirective>,
+  pub module_url: Option<Cow<'static, str>>,
+  pub child: Html,
+  pub fallback: Option<Html>,
+}
+
 pub enum Html {
   Element(&'static str, Attrs, Vec<Html>),
   Text(Cow<'static, str>),
@@ -34,7 +43,7 @@ pub enum Html {
   Head(Vec<Html>),
   Suspense(Box<Html>, Option<Box<Html>>, BoxFuture<'static, Result<Html, SsrError>>),
   Blocking(Option<Box<Html>>, BoxFuture<'static, Result<Html, SsrError>>),
-  Island(Cow<'static, str>, Vec<u8>, Option<ClientDirective>, Box<Html>),
+  Island(Box<Island>),
   Empty,
 }
 
@@ -51,7 +60,12 @@ impl Html {
     fn take_children(node: &mut Html, stack: &mut Vec<Html>) {
       match node {
         Html::Element(_, _, v) | Html::Fragment(v) | Html::Head(v) if !v.is_empty() => stack.extend(std::mem::take(v)),
-        Html::Island(_, _, _, c) => push_non_empty(c, stack),
+        Html::Island(island) => {
+          push_non_empty(&mut island.child, stack);
+          if let Some(fb) = island.fallback.as_mut() {
+            push_non_empty(fb, stack);
+          }
+        }
         Html::Suspense(fb, efb, _) => {
           push_non_empty(fb, stack);
           if let Some(e) = efb.as_mut() {
@@ -145,6 +159,10 @@ pub fn try_blocking_with_fallback<E: Into<SsrError>>(error_fallback: Option<Html
   Html::Blocking(error_fallback.map(Box::new), Box::pin(async move { c.await.map_err(Into::into) }))
 }
 
+pub fn island(name: impl Into<Cow<'static, str>>, props: Vec<u8>, directive: Option<ClientDirective>, child: impl Into<Html>) -> Html {
+  Html::Island(Box::new(Island { name: name.into(), props, directive, module_url: None, child: child.into(), fallback: None }))
+}
+
 pub fn document(lang: &'static str, head: Html, body: Html) -> Html {
   fragment([raw("<!doctype html>"), h("html").attr("lang", lang).child(head).child(body)])
 }
@@ -183,6 +201,18 @@ impl Html {
   }
   pub fn text(self, s: impl Into<Cow<'static, str>>) -> Self {
     self.child(Html::Text(s.into()))
+  }
+  pub fn module_url(mut self, url: impl Into<Cow<'static, str>>) -> Self {
+    if let Html::Island(island) = &mut self {
+      island.module_url = Some(url.into());
+    }
+    self
+  }
+  pub fn fallback(mut self, fb: impl Into<Html>) -> Self {
+    if let Html::Island(island) = &mut self {
+      island.fallback = Some(fb.into());
+    }
+    self
   }
 }
 
