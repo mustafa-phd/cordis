@@ -377,16 +377,17 @@ mod file {
       if matches!(config.rotation, RotationPolicy::Size(0) | RotationPolicy::DailyOrSize(0) | RotationPolicy::HourlyOrSize(0) | RotationPolicy::MinutelyOrSize(0))
         || config.max_files == Some(0)
         || config.exporter.queue_capacity == 0
+        || config.exporter.queue_max_bytes == 0
       {
-        return Err(invalid("rotation size, max_files, and queue_capacity must be greater than 0"));
+        return Err(invalid("rotation size, max_files, queue_capacity, and queue_max_bytes must be greater than 0"));
       }
       let state = FileState::open_new(&config.path, Cadence::from_policy(config.rotation))?;
-      let (queue_capacity, backpressure) = (config.exporter.queue_capacity, config.exporter.backpressure);
+      let (queue_capacity, queue_max_bytes, backpressure) = (config.exporter.queue_capacity, config.exporter.queue_max_bytes, config.exporter.backpressure);
       Ok(Self {
         config: config.exporter,
         rotation: config.rotation,
         max_files: config.max_files,
-        worker: LazyWorker::new("cordis-file", "file exporter", queue_capacity, backpressure, config.rotation == RotationPolicy::None, state),
+        worker: LazyWorker::new("cordis-file", "file exporter", queue_capacity, queue_max_bytes, backpressure, config.rotation == RotationPolicy::None, state),
         last_error: Arc::default(),
       })
     }

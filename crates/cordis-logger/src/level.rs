@@ -148,6 +148,8 @@ impl PrefixMap {
         } else {
           self.has_non_ascii = true;
         }
+      } else {
+        self.first_lo |= 1u64 << b':';
       }
       let off = arena.len() as u32;
       arena.extend_from_slice(kb);
@@ -271,6 +273,9 @@ impl PrefixMap {
       while cut > 0 && nb[cut] != b':' {
         cut -= 1;
       }
+      if cut == 0 && nb[0] != b':' {
+        return None;
+      }
       while cut > 0 && nb[cut - 1] == b':' {
         cut -= 1;
       }
@@ -286,11 +291,11 @@ impl PrefixMap {
       while p > 0 && nb[p - 1] != b':' {
         p -= 1;
       }
-      while p > 0 && nb[p - 1] == b':' {
-        p -= 1;
-      }
       if p == 0 {
         break;
+      }
+      while p > 0 && nb[p - 1] == b':' {
+        p -= 1;
       }
       end = p;
     }
