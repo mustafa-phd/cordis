@@ -3979,3 +3979,98 @@ http_test!(concurrent_connect_timeout_and_no_timeout_requests_do_not_steal_deadl
   assert_eq!(srv.accepted_conns(), 2);
   ctx.fiber().dispose().await.unwrap();
 });
+
+http_test!(native_request_body_variants_retries_and_native_stream_uploads, {
+  // Verify constructors produce RequestBody::NativeBytes and RequestBody::NativeStream.
+  let raw = ntex::util::Bytes::from_static(b"native-payload");
+  let b_from = RequestBody::from(raw.clone());
+  assert!(matches!(b_from, RequestBody::NativeBytes { .. }));
+  assert!(b_from.is_replayable());
+  assert_eq!(b_from.as_bytes(), Some(b"native-payload".as_slice()));
+  assert_eq!(b_from.content_length(), Some(14));
+  assert_eq!(b_from.default_content_type(), None);
+  assert!(format!("{b_from:?}").contains("RequestBody::NativeBytes(14B"));
+
+  let b_ct = RequestBody::native_bytes_with_content_type(raw.clone(), "application/octet-stream");
+  assert!(matches!(b_ct, RequestBody::NativeBytes { .. }));
+  assert_eq!(b_ct.default_content_type(), Some("application/octet-stream"));
+
+  let b_json = RequestBody::json(&serde_json::json!({ "ok": true })).unwrap();
+  assert!(matches!(b_json, RequestBody::NativeBytes { .. }));
+  assert_eq!(b_json.default_content_type(), Some("application/json"));
+  assert!(b_json.is_replayable());
+
+  let b_pc = RequestBody::postcard(&("cordis", 42u32)).unwrap();
+  assert!(matches!(b_pc, RequestBody::NativeBytes { .. }));
+  assert_eq!(b_pc.default_content_type(), Some("application/x-postcard"));
+  assert!(b_pc.is_replayable());
+
+  let b_form = RequestBody::form(&[("k", "v")]).unwrap();
+  assert!(matches!(b_form, RequestBody::NativeBytes { .. }));
+  assert_eq!(b_form.default_content_type(), Some("application/x-www-form-urlencoded"));
+  assert_eq!(b_form.as_bytes(), Some(b"k=v".as_slice()));
+
+  let b_pairs = RequestBody::form_pairs([("a", "1"), ("b", "2")]);
+  assert!(matches!(b_pairs, RequestBody::NativeBytes { .. }));
+  assert_eq!(b_pairs.default_content_type(), Some("application/x-www-form-urlencoded"));
+  assert_eq!(b_pairs.as_bytes(), Some(b"a=1&b=2".as_slice()));
+
+  let ns_check = RequestBody::native_stream_with_length(stream::iter([Ok(ntex::util::Bytes::from_static(b"hi"))]), Some("text/plain".into()), Some(2));
+  assert!(matches!(ns_check, RequestBody::NativeStream { .. }));
+  assert!(!ns_check.is_replayable());
+  assert_eq!(ns_check.as_bytes(), None);
+  assert_eq!(ns_check.content_length(), Some(2));
+  assert_eq!(ns_check.default_content_type(), Some("text/plain"));
+  assert!(format!("{ns_check:?}").contains("RequestBody::NativeStream"));
+
+  // Real loopback server verifying NativeBytes retries, empty NativeBytes, and NativeStream uploads.
+  let retry_hits = Arc::new(AtomicUsize::new(0));
+  let retry_hits_s = Arc::clone(&retry_hits);
+  let server = spawn_http_sync(move |req| match req.path.as_str() {
+    "/retry-native" => {
+      let attempt = retry_hits_s.fetch_add(1, Ordering::SeqCst);
+      if attempt < 2 { (503, vec![("Content-Type".into(), "text/plain".into())], b"try-again".to_vec()) } else { (200, vec![("Content-Type".into(), "application/octet-stream".into())], req.body) }
+    }
+    "/echo" => {
+      let cl = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.first().cloned()).unwrap_or_default();
+      let ct = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).and_then(|(_, v)| v.first().cloned()).unwrap_or_default();
+      (200, vec![("X-Seen-CL".into(), cl), ("X-Seen-CT".into(), ct)], req.body)
+    }
+    _ => status_resp(404, Vec::new()),
+  })
+  .await;
+
+  let (ctx, http) = http_with_base(server.url());
+
+  // 1. Retried POST with RequestBody::NativeBytes replays payload identically across 3 attempts.
+  let retry_cfg = RetryConfig::new().max_retries(2).delay(0).max_delay(0).backoff_factor(1.0).jitter(false).methods(["POST"]);
+  let retried = http.post("/retry-native").body(RequestBody::native_bytes(raw.clone())).retry(retry_cfg).send().await.unwrap();
+  assert_eq!((retried.status, retry_hits.load(Ordering::SeqCst)), (200, 3));
+  assert_eq!(retried.bytes().await.unwrap().as_ref(), b"native-payload");
+
+  // 2. Empty NativeBytes payload sends cleanly.
+  let empty_resp = http.post("/echo").body(RequestBody::native_bytes(ntex::util::Bytes::new())).send().await.unwrap();
+  assert_eq!(empty_resp.status, 200);
+  assert!(empty_resp.bytes().await.unwrap().is_empty());
+
+  // 3. Chunked NativeStream upload.
+  let chunked = RequestBody::native_stream(
+    stream::iter([Ok(ntex::util::Bytes::from_static(b"native-")), Ok(ntex::util::Bytes::from_static(b"stream-")), Ok(ntex::util::Bytes::from_static(b"body"))]),
+    Some("text/plain".into()),
+  );
+  let r_chunked = http.post("/echo").body(chunked).send().await.unwrap();
+  assert_eq!(r_chunked.status, 200);
+  assert_eq!(r_chunked.headers.get("x-seen-ct"), Some("text/plain"));
+  assert_eq!(r_chunked.text().await.unwrap(), "native-stream-body");
+
+  // 4. Sized NativeStream upload sets Content-Length.
+  let sized =
+    RequestBody::native_stream_with_length(stream::iter([Ok(ntex::util::Bytes::from_static(b"abc")), Ok(ntex::util::Bytes::from_static(b"defg"))]), Some("application/octet-stream".into()), Some(7));
+  let r_sized = http.post("/echo").body(sized).send().await.unwrap();
+  assert_eq!(r_sized.status, 200);
+  assert_eq!(r_sized.headers.get("x-seen-cl"), Some("7"));
+  assert_eq!(r_sized.headers.get("x-seen-ct"), Some("application/octet-stream"));
+  assert_eq!(r_sized.bytes().await.unwrap().as_ref(), b"abcdefg");
+
+  ctx.fiber().dispose().await.unwrap();
+});

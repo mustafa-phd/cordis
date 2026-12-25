@@ -2749,3 +2749,90 @@ async fn static_slice_shared_bytes_sse_native_body_and_single_chunk_inline_stati
 
   app.dispose().await;
 }
+
+#[tokio::test]
+async fn native_bytes_into_response_and_native_compression_paths() {
+  let (ctx, server) = start_with(|c| {
+    c.compression = CompressionConfig { enabled: true, threshold: 32, ..CompressionConfig::default() };
+  })
+  .await;
+
+  let payload_text = "native-bytes-compression-payload-0123456789abcdef\n".repeat(400);
+  let payload_native = NativeBytes::from(payload_text.clone());
+  let payload_bytes = Bytes::from(payload_text.clone());
+
+  // 1. Typed handler returning NativeBytes directly (IntoResponse for NativeBytes)
+  let pn1 = payload_native.clone();
+  server
+    .handle(&ctx, "GET", "/into-native", move |_| {
+      let b = pn1.clone();
+      async move {
+        let mut h = cordis_server::Headers::new();
+        h.set_str("content-type", "text/plain; charset=utf-8");
+        (h, b)
+      }
+    })
+    .unwrap();
+
+  // 2. Empty NativeBytes (200, 204, 304) emits no spurious body chunks
+  server.handle(&ctx, "GET", "/into-native-empty", |_| async { NativeBytes::new() }).unwrap();
+  server.handle(&ctx, "GET", "/into-native-204", |_| async { (204u16, NativeBytes::new()) }).unwrap();
+  server.handle(&ctx, "GET", "/into-native-304", |_| async { (304u16, NativeBytes::new()) }).unwrap();
+
+  // 3. FinalizedBody::Bytes compressed response
+  let pb1 = payload_bytes.clone();
+  get_sync(&server, &ctx, "/finalized-bytes", move |_, res| {
+    res.set_header("content-type", "text/plain; charset=utf-8").bytes(pb1.clone());
+    Ok(())
+  });
+
+  // 4. NativeBody::Stream compressed response
+  let pn_stream = payload_native.clone();
+  get_sync(&server, &ctx, "/native-stream", move |_, res| {
+    let half = pn_stream.len() / 2;
+    let c1 = pn_stream.slice(..half);
+    let c2 = pn_stream.slice(half..);
+    let s: BoxNativeByteStream = Box::pin(stream::iter([Ok(c1), Ok(c2)]));
+    res.set_header("content-type", "text/plain; charset=utf-8").native_stream(s);
+    Ok(())
+  });
+
+  // 5. FinalizedBody::Stream compressed response
+  let pb_stream = payload_bytes.clone();
+  get_sync(&server, &ctx, "/finalized-stream", move |_, res| {
+    let half = pb_stream.len() / 2;
+    let c1 = pb_stream.slice(..half);
+    let c2 = pb_stream.slice(half..);
+    res.set_header("content-type", "text/plain; charset=utf-8").stream(Box::pin(stream::iter([Ok(c1), Ok(c2)])));
+    Ok(())
+  });
+
+  // Uncompressed GET and HEAD on IntoResponse for NativeBytes
+  let r_plain = send_get(&server, "/into-native").await;
+  assert_eq!((r_plain.status, r_plain.body.as_slice()), (200, payload_text.as_bytes()));
+  let r_head = send(&server, TestRequest::head("/into-native")).await;
+  assert_eq!((r_head.status, r_head.header("content-length").as_deref(), r_head.body.is_empty()), (200, Some(payload_text.len().to_string().as_str()), true));
+
+  // Empty 200, 204, 304 NativeBytes responses
+  let r_empty = send_get(&server, "/into-native-empty").await;
+  assert_eq!((r_empty.status, r_empty.body.is_empty()), (200, true));
+  let r_204 = send_get(&server, "/into-native-204").await;
+  assert_eq!((r_204.status, r_204.body.is_empty()), (204, true));
+  let r_304 = send_get(&server, "/into-native-304").await;
+  assert_eq!((r_304.status, r_304.body.is_empty()), (304, true));
+
+  // Compressed buffered & streaming responses across all encodings
+  #[cfg(feature = "compression")]
+  for enc in ALL_ENCS {
+    let ae = enc.as_str();
+    for path in ["/into-native", "/finalized-bytes", "/native-stream", "/finalized-stream"] {
+      let r = send_ae(&server, path, ae).await;
+      assert_eq!(r.status, 200, "path={path} enc={ae}");
+      assert_eq!(r.header("content-encoding").as_deref(), Some(ae), "path={path} enc={ae}");
+      let decompressed = decompress_all(enc, &r.body);
+      assert_eq!(decompressed.as_slice(), payload_text.as_bytes(), "path={path} enc={ae}");
+    }
+  }
+
+  dispose(&ctx).await;
+}

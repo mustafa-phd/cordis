@@ -4,7 +4,7 @@ use std::pin::Pin;
 use bytes::Bytes;
 use futures_util::stream::{self, Stream, StreamExt};
 
-use crate::body::{CompressionEncoding, HttpResponse, ResponseBody};
+use crate::body::{CompressionEncoding, HttpResponse, NativeBytesWriter, ResponseBody, native_to_bytes};
 use crate::error::HttpError;
 
 const DECOMPRESS_OFFLOAD_THRESHOLD: usize = 8 * 1024;
@@ -425,23 +425,23 @@ pub(crate) fn wrap_response(mut resp: HttpResponse, encs: &[CompressionEncoding]
 }
 
 enum StreamEncoder {
-  Gzip(flate2::write::GzEncoder<Vec<u8>>),
-  Deflate(flate2::write::ZlibEncoder<Vec<u8>>),
-  Br(Box<brotli::CompressorWriter<Vec<u8>>>),
+  Gzip(flate2::write::GzEncoder<NativeBytesWriter>),
+  Deflate(flate2::write::ZlibEncoder<NativeBytesWriter>),
+  Br(Box<brotli::CompressorWriter<NativeBytesWriter>>),
 }
 impl StreamEncoder {
   fn new(enc: CompressionEncoding) -> Self {
     match enc {
-      CompressionEncoding::Gzip => Self::Gzip(flate2::write::GzEncoder::new(Vec::new(), Default::default())),
-      CompressionEncoding::Deflate => Self::Deflate(flate2::write::ZlibEncoder::new(Vec::new(), Default::default())),
-      CompressionEncoding::Br => Self::Br(Box::new(brotli::CompressorWriter::new(Vec::new(), 4096, 4, 18))),
+      CompressionEncoding::Gzip => Self::Gzip(flate2::write::GzEncoder::new(NativeBytesWriter::default(), Default::default())),
+      CompressionEncoding::Deflate => Self::Deflate(flate2::write::ZlibEncoder::new(NativeBytesWriter::default(), Default::default())),
+      CompressionEncoding::Br => Self::Br(Box::new(brotli::CompressorWriter::new(NativeBytesWriter::default(), 4096, 4, 18))),
     }
   }
-  fn push(&mut self, d: &[u8]) -> io::Result<Bytes> {
+  fn push_native(&mut self, d: &[u8]) -> io::Result<ntex::util::Bytes> {
     macro_rules! step {
       ($x:expr) => {{
         $x.write_all(d)?;
-        Ok(Bytes::from(std::mem::take($x.get_mut())))
+        Ok($x.get_mut().0.take())
       }};
     }
     match self {
@@ -450,13 +450,13 @@ impl StreamEncoder {
       Self::Br(x) => step!(x),
     }
   }
-  fn finish(self, tail: &[u8]) -> io::Result<Vec<u8>> {
+  fn finish_native(self, tail: &[u8]) -> io::Result<ntex::util::Bytes> {
     macro_rules! fin {
       ($x:ident, $end:expr) => {{
         if !tail.is_empty() {
           $x.write_all(tail)?;
         }
-        $end
+        $end.map(|w| w.0.freeze())
       }};
     }
     match self {
@@ -469,20 +469,22 @@ impl StreamEncoder {
 
 crate::fwd_methods! {
   async fn maybe_offload<T: Send + 'static>(offload: bool, f: impl FnOnce() -> T + Send + 'static) -> io::Result<T> { if offload && let Ok(h) = tokio::runtime::Handle::try_current() { return h.spawn_blocking(f).await.map_err(io::Error::other); } Ok(f()) }
-  pub fn compress_bytes(enc: CompressionEncoding, input: &[u8]) -> io::Result<Vec<u8>> { StreamEncoder::new(enc).finish(input) }
-  pub async fn compress_bytes_offload(enc: CompressionEncoding, input: Bytes, offload_threshold: usize) -> io::Result<Bytes> { maybe_offload(input.len() >= offload_threshold, move || compress_bytes(enc, &input).map(Bytes::from)).await? }
+  pub fn compress_bytes_native(enc: CompressionEncoding, input: &[u8]) -> io::Result<ntex::util::Bytes> { StreamEncoder::new(enc).finish_native(input) }
+  pub fn compress_bytes(enc: CompressionEncoding, input: &[u8]) -> io::Result<Vec<u8>> { compress_bytes_native(enc, input).map(|b| b.to_vec()) }
+  pub async fn compress_bytes_offload_native<B: AsRef<[u8]> + Send + 'static>(enc: CompressionEncoding, input: B, offload_threshold: usize) -> io::Result<ntex::util::Bytes> { maybe_offload(input.as_ref().len() >= offload_threshold, move || compress_bytes_native(enc, input.as_ref())).await? }
+  pub async fn compress_bytes_offload(enc: CompressionEncoding, input: Bytes, offload_threshold: usize) -> io::Result<Bytes> { compress_bytes_offload_native(enc, input, offload_threshold).await.map(native_to_bytes) }
 }
 
-enum ChunkBatch {
+enum ChunkBatch<B> {
   Empty,
-  Single(Bytes),
+  Single(B),
   Multi(Vec<u8>),
 }
-impl ChunkBatch {
+impl<B: AsRef<[u8]>> ChunkBatch<B> {
   fn len(&self) -> usize {
     match self {
       Self::Empty => 0,
-      Self::Single(b) => b.len(),
+      Self::Single(b) => b.as_ref().len(),
       Self::Multi(v) => v.len(),
     }
   }
@@ -493,34 +495,36 @@ impl ChunkBatch {
       Self::Multi(v) => v.as_slice(),
     }
   }
-  fn push(&mut self, chunk: Bytes) {
-    if chunk.is_empty() {
+  fn push(&mut self, chunk: B) {
+    if chunk.as_ref().is_empty() {
       return;
     }
     match self {
       Self::Empty => *self = Self::Single(chunk),
       Self::Single(first) => {
-        let mut v = Vec::with_capacity(first.len().saturating_add(chunk.len()));
-        v.extend_from_slice(first);
-        v.extend_from_slice(&chunk);
+        let (f, c) = (first.as_ref(), chunk.as_ref());
+        let mut v = Vec::with_capacity(f.len().saturating_add(c.len()));
+        v.extend_from_slice(f);
+        v.extend_from_slice(c);
         *self = Self::Multi(v);
       }
-      Self::Multi(v) => v.extend_from_slice(&chunk),
+      Self::Multi(v) => v.extend_from_slice(chunk.as_ref()),
     }
   }
 }
 
-pub fn compress_stream<E, S>(enc: CompressionEncoding, inp: S, offload_threshold: usize, map_err: fn(io::Error) -> E) -> Pin<Box<dyn Stream<Item = Result<Bytes, E>> + Send>>
+pub fn compress_stream_native<B, E, S>(enc: CompressionEncoding, inp: S, offload_threshold: usize, map_err: fn(io::Error) -> E) -> Pin<Box<dyn Stream<Item = Result<ntex::util::Bytes, E>> + Send>>
 where
+  B: AsRef<[u8]> + Send + 'static,
   E: Send + 'static,
-  S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+  S: Stream<Item = Result<B, E>> + Send + Unpin + 'static,
 {
   Box::pin(stream::unfold(Some((inp, None::<StreamEncoder>, 0usize)), move |st| async move {
     let (mut inp, mut enc_state, mut total_in) = st?;
     loop {
       let (mut batch, mut eof) = (ChunkBatch::Empty, false);
       match inp.next().await {
-        Some(Ok(c)) if c.is_empty() => continue,
+        Some(Ok(c)) if c.as_ref().is_empty() => continue,
         Some(Ok(c)) => {
           batch.push(c);
           while batch.len() < offload_threshold {
@@ -544,11 +548,11 @@ where
         let data = batch.as_slice();
         let mut e = enc_state.unwrap_or_else(|| StreamEncoder::new(enc));
         if eof {
-          (None, e.finish(data).map(Bytes::from))
+          (None, e.finish_native(data))
         } else if data.is_empty() {
-          (Some(e), Ok(Bytes::new()))
+          (Some(e), Ok(ntex::util::Bytes::new()))
         } else {
-          match e.push(data) {
+          match e.push_native(data) {
             Ok(v) => (Some(e), Ok(v)),
             Err(err) => (None, Err(err)),
           }
@@ -568,4 +572,12 @@ where
       }
     }
   }))
+}
+
+pub fn compress_stream<E, S>(enc: CompressionEncoding, inp: S, offload_threshold: usize, map_err: fn(io::Error) -> E) -> Pin<Box<dyn Stream<Item = Result<Bytes, E>> + Send>>
+where
+  E: Send + 'static,
+  S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+{
+  Box::pin(compress_stream_native(enc, inp, offload_threshold, map_err).map(|r| r.map(native_to_bytes)))
 }

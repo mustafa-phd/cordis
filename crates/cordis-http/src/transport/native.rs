@@ -1009,9 +1009,14 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
         match body {
           RequestBody::Empty => req.send().await,
           RequestBody::Bytes { data, .. } => req.send_body(bytes_to_native(data)).await,
+          RequestBody::NativeBytes { data, .. } => req.send_body(data).await,
           RequestBody::Stream { .. } => {
             let s = body.take_stream().ok_or(ClientError::Timeout)?;
             req.send_stream(s.map(|r| r.map(bytes_to_native).map_err(|e| io::Error::other(e.to_string())))).await
+          }
+          RequestBody::NativeStream { .. } => {
+            let s = body.take_native_stream().ok_or(ClientError::Timeout)?;
+            req.send_stream(s.map(|r| r.map_err(|e| io::Error::other(e.to_string())))).await
           }
         }
       }

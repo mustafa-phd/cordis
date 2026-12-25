@@ -425,6 +425,7 @@ impl_into_resp! {
     Ok(())
   };
   impl[] Bytes => |self, r| { r.bytes(self); Ok(()) };
+  #[cfg(not(target_arch = "wasm32"))] impl[] NativeBytes => |self, r| { r.native_bytes(self); Ok(()) };
   impl[] Vec<u8> => |self, r| { lock(&r.inner).set_vec(self); Ok(()) };
   impl[] &'static [u8] => |self, r| {
     #[cfg(not(target_arch = "wasm32"))]
