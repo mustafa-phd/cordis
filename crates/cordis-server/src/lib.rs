@@ -101,9 +101,9 @@ pub use wasm::{WasmHttpHandler, WasmPluginHandler};
 pub fn config_schema() -> &'static cordis_spec::SchemaType {
   use cordis_spec::{SchemaType, value::ConfigValue};
   static SCHEMA: std::sync::LazyLock<SchemaType> = std::sync::LazyLock::new(|| {
-    let s = || SchemaType::String { min_len: None, max_len: None, one_of: None };
-    let u0 = || SchemaType::Integer { min: Some(0), max: None };
-    let port = || SchemaType::Integer { min: Some(0), max: Some(65535) };
+    let s = SchemaType::string;
+    let u0 = || SchemaType::integer_range(Some(0), None);
+    let port = || SchemaType::integer_range(Some(0), Some(65535));
     let any = || SchemaType::object().lenient().build();
     let mut b = SchemaType::object()
       .lenient()
@@ -121,7 +121,7 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       .with_description("Force-close connections on shutdown")
       .field("return_503_on_closing", SchemaType::Boolean, false)
       .with_description("Return HTTP 503 while shutting down")
-      .field("workers", SchemaType::Integer { min: Some(1), max: None }, false)
+      .field("workers", SchemaType::integer_range(Some(1), None), false)
       .with_description("HTTP worker thread count")
       .field("compression", any(), false)
       .with_description("Response compression settings")
@@ -132,7 +132,7 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       .field("tls", any(), false)
       .with_description("TLS certificate and key configuration")
       .field("request_id_header", s(), false)
-      .field("error_format", SchemaType::String { min_len: None, max_len: None, one_of: Some(vec!["json".into(), "text".into(), "html".into()]) }, false);
+      .field("error_format", SchemaType::one_of(["json", "text", "html"]), false);
     for k in
       ["close_timeout_ms", "max_payload", "heartbeat_interval_ms", "heartbeat_timeout_ms", "keep_alive_ms", "client_request_timeout_ms", "request_timeout_ms", "max_connections", "max_header_bytes"]
     {
