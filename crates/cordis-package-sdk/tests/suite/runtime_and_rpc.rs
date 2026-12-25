@@ -1497,3 +1497,295 @@ fn scratch_buf_nested_spills_and_run_disposers_clearing() {
   // Subsequent nested calls after run_disposers() start with fresh scratch buffers cleanly.
   assert!(nested_call(7, 24).unwrap().ends_with(">leaf"));
 }
+
+#[test]
+fn stack_to_scratch_encoder_wire_parity_and_custom_service_pair_map() {
+  let _guard = ResetGuard::new();
+
+  #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+  struct UnitStruct;
+  #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+  struct NewtypeStruct(u64);
+  #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+  struct TupleStruct(i16, char);
+  #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+  enum ComplexEnum {
+    Unit,
+    Newtype(i128),
+    Tuple(u128, bool),
+    Struct { a: f32, b: f64 },
+  }
+  #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+  struct AllTypes {
+    b: bool,
+    i8v: i8,
+    i16v: i16,
+    i32v: i32,
+    i64v: i64,
+    i128v: i128,
+    u8v: u8,
+    u16v: u16,
+    u32v: u32,
+    u64v: u64,
+    u128v: u128,
+    f32v: f32,
+    f64v: f64,
+    ch: char,
+    opt_none: Option<u32>,
+    opt_some: Option<String>,
+    unit: UnitStruct,
+    newtype: NewtypeStruct,
+    tuple_s: TupleStruct,
+    enums: Vec<ComplexEnum>,
+    map: BTreeMap<String, i32>,
+    pad: String,
+  }
+
+  let base = AllTypes {
+    b: true,
+    i8v: i8::MIN,
+    i16v: i16::MIN,
+    i32v: i32::MAX,
+    i64v: i64::MIN,
+    i128v: i128::MIN + 1,
+    u8v: 255,
+    u16v: 128,
+    u32v: u32::MAX,
+    u64v: u64::MAX,
+    u128v: u128::MAX,
+    f32v: 1.5,
+    f64v: -2.25,
+    ch: '🦀',
+    opt_none: None,
+    opt_some: Some("hi".into()),
+    unit: UnitStruct,
+    newtype: NewtypeStruct(127),
+    tuple_s: TupleStruct(-42, 'z'),
+    enums: vec![ComplexEnum::Unit, ComplexEnum::Newtype(-999_999_999_999), ComplexEnum::Tuple(u128::MAX - 7, false), ComplexEnum::Struct { a: 0.25, b: 3.5 }],
+    map: BTreeMap::from([("alpha".into(), -1), ("beta".into(), 128)]),
+    pad: String::new(),
+  };
+
+  // Verify exact byte-for-byte parity against postcard across stack (<128B), boundary (127..=129B), and spilled (>512B) sizes.
+  let captured = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+  let captured_c = Arc::clone(&captured);
+  with_host_call_handler(
+    move |_, _, payload| {
+      captured_c.lock().unwrap().push(payload.to_vec());
+      encode(&()).map_err(|e| e.to_string())
+    },
+    || {
+      for pad_len in [0usize, 10, 40, 60, 128, 512, 4096] {
+        let mut val = base.clone();
+        val.pad = "p".repeat(pad_len);
+        let expected = postcard::to_allocvec(&val).unwrap();
+        call::<AllTypes, ()>("parity.svc", "check", &val).unwrap();
+        let got = captured.lock().unwrap().pop().unwrap();
+        assert_eq!(got, expected, "with_encoded mismatch for pad_len={pad_len}");
+      }
+      // Verify exact parity for 127/128/129-byte raw string payloads right across STACK_ENCODE_CAP.
+      for s_len in [0usize, 125, 126, 127, 128, 129, 256] {
+        let s = "x".repeat(s_len);
+        call::<String, ()>("parity.svc", "str", &s).unwrap();
+        assert_eq!(captured.lock().unwrap().pop().unwrap(), postcard::to_allocvec(&s).unwrap(), "str len={s_len}");
+      }
+    },
+  );
+
+  // Verify encode_to_vec parity via register_callback on custom services (exercises PairMap).
+  for i in 0..96u32 {
+    let svc = format!("custom.svc.{}", i % 8);
+    let method = format!("op_{i}");
+    let val = AllTypes { pad: "q".repeat((i as usize) * 4), ..base.clone() };
+    register_callback::<(), AllTypes, _>(&svc, &method, move |()| Ok(val.clone()));
+  }
+  for i in [0u32, 7, 33, 64, 95] {
+    let svc = format!("custom.svc.{}", i % 8);
+    let method = format!("op_{i}");
+    let expected = AllTypes { pad: "q".repeat((i as usize) * 4), ..base.clone() };
+    let bytes = dispatch_call(&svc, &method, &[]).unwrap();
+    assert_eq!(bytes, postcard::to_allocvec(&expected).unwrap());
+  }
+  assert!(unregister_callback("custom.svc.0", "op_0"));
+  assert!(!unregister_callback("custom.svc.0", "op_0"));
+  assert!(dispatch_call("custom.svc.0", "op_0", &[]).is_err());
+}
+
+#[test]
+#[ignore = "run explicitly with --release -- --ignored --nocapture"]
+fn perf_benchmark_hot_paths() {
+  use std::hint::black_box;
+  use std::time::Instant;
+
+  let _guard = ResetGuard::new();
+
+  fn bench(name: &str, iters: usize, mut f: impl FnMut(usize)) {
+    // Warmup
+    for i in 0..(iters / 10).max(16) {
+      f(i);
+    }
+    let start = Instant::now();
+    for i in 0..iters {
+      f(i);
+    }
+    let elapsed = start.elapsed();
+    let ns_per_op = elapsed.as_nanos() as f64 / iters as f64;
+    let mops = (iters as f64) / elapsed.as_secs_f64() / 1_000_000.0;
+    println!("{name:<42} | {ns_per_op:>8.2} ns/op | {mops:>7.2} M ops/s ({iters} iters, {elapsed:?})");
+  }
+
+  println!("\n=== cordis-package-sdk hot-path benchmarks ===");
+
+  // 1. Local callback dispatch_call (raw, 1 route)
+  register_callback_raw(SERVICE_SERVER, "route:health", |p| Ok(p.to_vec()));
+  bench("dispatch_call_raw_1_route", 500_000, |_| {
+    black_box(dispatch_call(black_box(SERVICE_SERVER), black_box("route:health"), black_box(b"ok")).unwrap());
+  });
+
+  // 2. Local callback dispatch_call (typed, 256 routes across services)
+  for i in 0..256u32 {
+    let svc = if i % 2 == 0 { SERVICE_SERVER } else { SERVICE_SSR };
+    register_callback::<u32, u32, _>(svc, &format!("route:{i}"), move |x| Ok(x.wrapping_add(i)));
+  }
+  let route_keys: Vec<(&str, String)> = (0..256u32).map(|i| (if i % 2 == 0 { SERVICE_SERVER } else { SERVICE_SSR }, format!("route:{i}"))).collect();
+  let encoded_u32 = encode(&42u32).unwrap();
+  bench("dispatch_call_typed_256_routes", 300_000, |i| {
+    let (svc, ref method) = route_keys[i & 255];
+    black_box(dispatch_call(black_box(svc), black_box(method.as_str()), black_box(&encoded_u32)).unwrap());
+  });
+
+  // 3. Local callback dispatch_call (typed unit response)
+  register_callback::<u32, (), _>(SERVICE_SERVER, "route:unit", |_| Ok(()));
+  bench("dispatch_call_typed_unit_resp", 300_000, |_| {
+    black_box(dispatch_call(black_box(SERVICE_SERVER), black_box("route:unit"), black_box(&encoded_u32)).unwrap());
+  });
+
+  // 4. Local callback dispatch_call miss
+  bench("dispatch_call_miss", 300_000, |_| {
+    let _ = black_box(dispatch_call(black_box(SERVICE_SERVER), black_box("route:missing"), black_box(b"")));
+  });
+
+  // 5. register_callback + unregister_callback churn
+  bench("callback_register_unregister_churn", 100_000, |i| {
+    let key = &route_keys[i & 63].1;
+    register_callback_raw("churn.svc", key, |p| Ok(p.to_vec()));
+    black_box(unregister_callback("churn.svc", key));
+  });
+
+  // 6. ServiceRouter::dispatch (64 methods)
+  let mut router = ServiceRouter::new();
+  let method_names: Vec<String> = (0..64u32).map(|i| format!("op_{i}")).collect();
+  for i in 0..64u32 {
+    router = router.method::<u32, u32, _>(format!("op_{i}"), move |x| Ok(x.wrapping_add(i)));
+  }
+  bench("service_router_dispatch_64_methods", 300_000, |i| {
+    let m = &method_names[i & 63];
+    black_box(router.dispatch(black_box(m.as_str()), black_box(&encoded_u32)).unwrap());
+  });
+
+  // 7. RPC clients via native host call handler (zero-overhead echo/empty response)
+  let empty_resp = encode(&()).unwrap();
+  let kv_get_resp = encode(&KvGetResponse { value: Some(b"hello-world".to_vec()) }).unwrap();
+  let timer_resp = encode(&ScheduleTimerResponse { timer_id: 99 }).unwrap();
+  let http_resp = encode(&HttpResponse { status: 200, headers: Vec::new(), body: b"ok".to_vec() }).unwrap();
+  let fs_write_resp = encode(&()).unwrap();
+
+  let kv_get_resp_c = kv_get_resp.clone();
+  let timer_resp_c = timer_resp.clone();
+  let http_resp_c = http_resp.clone();
+  let fs_write_resp_c = fs_write_resp.clone();
+  let empty_resp_c = empty_resp.clone();
+
+  with_host_call_handler(
+    move |svc, method, payload| {
+      black_box(payload);
+      match (svc, method) {
+        (SERVICE_KV, "get") => Ok(kv_get_resp_c.clone()),
+        (SERVICE_KV, "set") => Ok(empty_resp_c.clone()),
+        (SERVICE_LOGGER, "log") => Ok(empty_resp_c.clone()),
+        (SERVICE_TIMER, "schedule") => Ok(timer_resp_c.clone()),
+        (SERVICE_HTTP, "request") => Ok(http_resp_c.clone()),
+        (SERVICE_FS, "write_file") => Ok(fs_write_resp_c.clone()),
+        ("bench.svc", "echo") => Ok(encoded_u32.clone()),
+        _ => Ok(empty_resp_c.clone()),
+      }
+    },
+    || {
+      let kv = KvStore::open("bench_store");
+      bench("rpc_kv_get", 300_000, |_| {
+        black_box(kv.get(black_box("session:user:42")).unwrap());
+      });
+
+      bench("rpc_kv_set_small_32b", 300_000, |_| {
+        kv.set(black_box("session:user:42"), black_box(&[0xABu8; 32])).unwrap();
+      });
+
+      let payload_struct = PluginConfig { greeting: String::from("hello-cordis-sdk") };
+      bench("rpc_kv_set_postcard_nested", 300_000, |_| {
+        kv.set_postcard(black_box("cfg:main"), black_box(&payload_struct)).unwrap();
+      });
+
+      let logger = Logger::new("auth.service").with_field("env", "prod").with_field("region", "us-east");
+      bench("rpc_logger_info_defaults", 300_000, |_| {
+        logger.info(black_box("user authenticated successfully")).unwrap();
+      });
+
+      bench("rpc_logger_info_with_extra_fields", 300_000, |_| {
+        logger.info_with(black_box("request handled"), [("req_id", "r-12345"), ("status", "200")]).unwrap();
+      });
+
+      let buf_4k = vec![0x5Au8; 4096];
+      let buf_64k = vec![0x5Au8; 65536];
+      bench("rpc_fs_write_file_4k", 100_000, |_| {
+        rpc::fs::write_file(black_box("/data/blob.bin"), black_box(&buf_4k)).unwrap();
+      });
+
+      bench("rpc_fs_write_file_64k", 20_000, |_| {
+        rpc::fs::write_file(black_box("/data/large.bin"), black_box(&buf_64k)).unwrap();
+      });
+
+      bench("rpc_http_post_bytes_4k", 100_000, |_| {
+        black_box(rpc::http::post_bytes(black_box("https://api.example.test/upload"), black_box(&buf_4k)).unwrap());
+      });
+
+      bench("rpc_http_post_postcard_nested", 200_000, |_| {
+        black_box(rpc::http::post_postcard(black_box("https://api.example.test/rpc"), black_box(&payload_struct)).unwrap());
+      });
+
+      bench("rpc_timer_after_typed_nested", 200_000, |_| {
+        black_box(rpc::timer::after_typed(500, black_box("job.tick"), black_box(&payload_struct)).unwrap());
+      });
+
+      bench("runtime_call_typed_u32", 300_000, |_| {
+        black_box(call::<u32, u32>(black_box("bench.svc"), black_box("echo"), black_box(&42u32)).unwrap());
+      });
+    },
+  );
+
+  // 8. WireConfigValue deserialization (config::decode_wire_config)
+  #[derive(Deserialize)]
+  #[allow(dead_code)]
+  struct BenchConfig {
+    name: String,
+    port: u16,
+    enabled: bool,
+    timeout_ms: u64,
+    ratio: f64,
+    tags: Vec<String>,
+    labels: BTreeMap<String, String>,
+    optional_note: Option<String>,
+  }
+  let wire_cfg = cfg_val!({
+    "name" => "edge-gateway",
+    "port" => 8080i64,
+    "enabled" => true,
+    "timeout_ms" => 5000i64,
+    "ratio" => 0.75f64,
+    "tags" => ["prod", "edge", "wasm", "cordis"],
+    "labels" => { "team" => "core", "tier" => "1", "region" => "iad" },
+    "optional_note" => "benchmark"
+  });
+  bench("config_decode_wire_config", 200_000, |_| {
+    black_box(cordis_package_sdk::config::decode_wire_config::<BenchConfig>(black_box(&wire_cfg)).unwrap());
+  });
+}

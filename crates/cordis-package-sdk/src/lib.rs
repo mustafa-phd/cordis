@@ -24,13 +24,15 @@ pub mod wit {
 }
 
 #[cfg(feature = "runtime")]
+#[inline]
 pub(crate) fn decode_str<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
   decode(bytes).map_err(|e| e.to_string())
 }
 
 #[cfg(feature = "runtime")]
+#[inline]
 pub(crate) fn encode_str<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, String> {
-  encode(value).map_err(|e| e.to_string())
+  runtime::encode_to_vec(value).map_err(|e| e.to_string())
 }
 
 pub use alloc::collections::BTreeMap;

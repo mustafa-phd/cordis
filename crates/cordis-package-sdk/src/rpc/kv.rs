@@ -20,15 +20,6 @@ impl<K: AsRef<str>> Serialize for BorrowedStrSlice<'_, K> {
   }
 }
 
-struct BorrowedBytes<'a>(&'a [u8]);
-
-impl Serialize for BorrowedBytes<'_> {
-  #[inline]
-  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_bytes(self.0)
-  }
-}
-
 rpc_fns! { SERVICE_KV;
   get(store: impl AsRef<str>, key: impl AsRef<str>) => "get", &(store.as_ref(), key.as_ref()) => KvGetResponse : value -> Option<Vec<u8>>;
   set(store: impl AsRef<str>, key: impl AsRef<str>, value: impl AsRef<[u8]>) => "set", &(store.as_ref(), key.as_ref(), BorrowedBytes(value.as_ref())) => ();

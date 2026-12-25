@@ -21,18 +21,18 @@ mod imp {
 mod imp {
   use crate::{HostLogLevel, String, Vec};
   use alloc::boxed::Box;
-  use core::cell::RefCell;
+  use core::cell::Cell;
 
   type HostCallHandler = Box<dyn FnMut(&str, &str, &[u8]) -> Result<Vec<u8>, String>>;
 
   std::thread_local! {
-    static HOST_CALL_HANDLER: RefCell<Option<HostCallHandler>> = RefCell::new(None);
+    static HOST_CALL_HANDLER: Cell<Option<HostCallHandler>> = const { Cell::new(None) };
   }
 
   struct RestoreHostCallHandler(Option<HostCallHandler>);
   impl Drop for RestoreHostCallHandler {
     fn drop(&mut self) {
-      HOST_CALL_HANDLER.with(|cell| *cell.borrow_mut() = self.0.take());
+      HOST_CALL_HANDLER.with(|cell| cell.set(self.0.take()));
     }
   }
 
@@ -41,7 +41,7 @@ mod imp {
   where
     F: FnMut(&str, &str, &[u8]) -> Result<Vec<u8>, String> + 'static,
   {
-    let prev = HOST_CALL_HANDLER.with(|cell| cell.borrow_mut().replace(Box::new(handler)));
+    let prev = HOST_CALL_HANDLER.with(|cell| cell.replace(Some(Box::new(handler))));
     let _guard = RestoreHostCallHandler(prev);
     f()
   }
@@ -60,15 +60,15 @@ mod imp {
   pub(crate) fn provide(_service: &str) -> Result<(), String> {
     unsupported()
   }
+  #[inline]
   pub(crate) fn call(service: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
-    let Some(mut handler) = HOST_CALL_HANDLER.with(|cell| cell.borrow_mut().take()) else {
+    let Some(mut handler) = HOST_CALL_HANDLER.with(Cell::take) else {
       return unsupported();
     };
     let res = handler(service, method, payload);
     HOST_CALL_HANDLER.with(|cell| {
-      let mut slot = cell.borrow_mut();
-      if slot.is_none() {
-        *slot = Some(handler);
+      if let Some(existing) = cell.replace(Some(handler)) {
+        cell.set(Some(existing));
       }
     });
     res

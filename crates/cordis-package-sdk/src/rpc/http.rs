@@ -16,12 +16,12 @@ rpc_fns! { SERVICE_HTTP;
   stream_read(stream_id: u64, max_bytes: Option<u32>) => "stream_read", &HttpStreamReadRequest { stream_id, max_bytes } => HttpStreamReadResponse;
   stream_close(stream_id: u64) => "stream_close", &HttpStreamCloseRequest { stream_id } => HttpStreamCloseResponse : closed -> bool;
   stream_request_open(req: &HttpStreamRequestOpenRequest) => "stream_request_open", req => HttpStreamRequestOpenResponse : stream_id -> u64;
-  stream_write(stream_id: u64, chunk: impl AsRef<[u8]>) => "stream_write", &(stream_id, chunk.as_ref()) => HttpStreamWriteResponse : written -> u32;
+  stream_write(stream_id: u64, chunk: impl AsRef<[u8]>) => "stream_write", &(stream_id, BorrowedBytes(chunk.as_ref())) => HttpStreamWriteResponse : written -> u32;
   stream_finish(stream_id: u64) => "stream_finish", &HttpStreamFinishRequest { stream_id } => HttpStreamOpenResponse;
 }
 
 fn send_request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<HttpResponse, String> {
-  rpc(SERVICE_HTTP, "request", &(method, url, headers, body, None::<u64>))
+  rpc(SERVICE_HTTP, "request", &(method, url, headers, BorrowedBytes(body), None::<u64>))
 }
 
 pub fn get(url: impl AsRef<str>) -> Result<HttpResponse, String> {
@@ -50,13 +50,23 @@ pub fn post_postcard<T: Serialize + ?Sized>(url: impl AsRef<str>, value: &T) -> 
   with_encoded_str(value, |body| send_request("POST", url.as_ref(), &[("content-type", POSTCARD_CONTENT_TYPE)], body))
 }
 
-fn contains_ascii_ci_any(haystack: &str, needles: &[&[u8]]) -> bool {
-  let bytes = haystack.as_bytes();
-  needles.iter().any(|n| bytes.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n)))
+#[inline]
+fn starts_ci(tail: &[u8], needle: &[u8]) -> bool {
+  tail.get(..needle.len()).is_some_and(|w| w.eq_ignore_ascii_case(needle))
 }
 
 fn is_host_closed_stream_error(err: &str) -> bool {
-  contains_ascii_ci_any(err, &[b"closed", b"not found", b"timed out", b"not in readable download state"])
+  let bytes = err.as_bytes();
+  for i in 0..bytes.len() {
+    let tail = &bytes[i..];
+    match bytes[i].to_ascii_lowercase() {
+      b'c' if starts_ci(tail, b"closed") => return true,
+      b't' if starts_ci(tail, b"timed out") => return true,
+      b'n' if starts_ci(tail, b"not found") || starts_ci(tail, b"not in readable download state") => return true,
+      _ => {}
+    }
+  }
+  false
 }
 
 #[derive(Debug)]
