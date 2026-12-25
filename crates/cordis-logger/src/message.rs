@@ -115,6 +115,22 @@ impl Bindings {
   pub fn iter(&self) -> BindingsIter<'_> {
     BindingsIter { parent: self.parent.iter().peekable(), overlay: self.overlay.iter().peekable() }
   }
+  #[inline]
+  pub(crate) fn for_each(&self, mut f: impl FnMut(&str, &LogValue)) {
+    if self.overlay.is_empty() {
+      for (k, v) in self.parent.iter() {
+        f(k.as_str(), v);
+      }
+    } else if self.parent.is_empty() {
+      for (k, v) in &self.overlay {
+        f(k.as_str(), v);
+      }
+    } else {
+      for (k, v) in self.iter() {
+        f(k, v);
+      }
+    }
+  }
 }
 
 pub struct BindingsIter<'a> {

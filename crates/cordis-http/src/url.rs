@@ -38,8 +38,10 @@ pub fn mime_type_for_path(path: &str) -> &'static str {
 }
 
 crate::fwd_methods! {
-  pub fn decode_percent_lenient(input: &str) -> Cow<'_, str> { percent_encoding::percent_decode_str(input).decode_utf8_lossy() }
+  #[inline]
+  pub fn decode_percent_lenient(input: &str) -> Cow<'_, str> { if memchr::memchr(b'%', input.as_bytes()).is_none() { Cow::Borrowed(input) } else { percent_encoding::percent_decode_str(input).decode_utf8_lossy() } }
   pub fn sanitize_parsed_url(url: &Url) -> String { if url.username().is_empty() && url.password().is_none() { return url.as_str().to_owned(); } let mut c = url.clone(); let _ = (c.set_username(""), c.set_password(None)); c.into() }
+  pub(crate) fn sanitize_parsed_url_owned(mut url: Url) -> String { if url.username().is_empty() && url.password().is_none() { return url.into(); } let _ = (url.set_username(""), url.set_password(None)); url.into() }
   pub fn to_postcard_bytes<T: Serialize + ?Sized>(v: &T) -> Result<Vec<u8>, HttpError> { cordis_integrity::codec::encode_postcard(v).map_err(|e| HttpError::decode_error(format!("postcard serialize: {e}"))) }
   pub fn from_postcard_bytes<T: DeserializeOwned>(b: &[u8]) -> Result<T, HttpError> { cordis_integrity::codec::decode_postcard(b).map_err(|e| HttpError::decode_error(format!("postcard deserialize: {e}"))) }
   pub fn resolve_url(raw: &str, base_url: Option<&str>, params: &[(String, String)]) -> Result<Url, HttpError> { let parsed_base = base_url.filter(|_| Url::parse(raw).is_err()).map(|b| Url::parse(b).map_err(|e| HttpError::invalid_url(format!("invalid base_url: {e}")))).transpose()?; resolve_url_with_base(raw, parsed_base.as_ref(), params) }
@@ -48,13 +50,18 @@ crate::fwd_methods! {
 
 pub fn decode_percent_strict(input: &str) -> Result<String, &'static str> {
   let b = input.as_bytes();
-  let mut i = 0usize;
-  while let Some(rel) = memchr::memchr(b'%', &b[i..]) {
-    let p = i + rel;
+  let Some(mut p) = memchr::memchr(b'%', b) else {
+    return Ok(input.to_owned());
+  };
+  loop {
     if !b.get(p + 1).is_some_and(u8::is_ascii_hexdigit) || !b.get(p + 2).is_some_and(u8::is_ascii_hexdigit) {
       return Err("malformed percent-encoding");
     }
-    i = p + 3;
+    let next = p + 3;
+    let Some(rel) = memchr::memchr(b'%', &b[next..]) else {
+      break;
+    };
+    p = next + rel;
   }
   percent_encoding::percent_decode_str(input).decode_utf8().map(Cow::into_owned).map_err(|_| "invalid UTF-8")
 }

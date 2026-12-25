@@ -22,10 +22,6 @@ pub(crate) fn has_ascii_prefix(s: &str, prefix: &[u8]) -> bool {
   s.as_bytes().get(..prefix.len()).is_some_and(|h| h.eq_ignore_ascii_case(prefix))
 }
 
-fn name_len(s: &str) -> usize {
-  s.bytes().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':')).count()
-}
-
 #[inline]
 pub(crate) fn is_boundary_byte(c: u8) -> bool {
   c.is_ascii_whitespace() || matches!(c, b'/' | b'>')
@@ -199,6 +195,41 @@ fn find_css_comment_end(bytes: &[u8]) -> Option<usize> {
   None
 }
 
+const CSS_IDLE_STOP: [u8; 256] = {
+  // 0 = safe punctuation/whitespace (no state change when idle)
+  // 1 = non-dangerous ident char [a-zA-Z0-9] (skip entire ident)
+  // 2 = dangerous ident start / special byte (@, /, \, ", ', -, b, c, d, e, i, j, u, v case-insensitive)
+  let mut t = [0u8; 256];
+  let mut i = 0usize;
+  while i < 256 {
+    let b = i as u8;
+    if b.is_ascii_alphanumeric() {
+      t[i] = 1;
+    }
+    i += 1;
+  }
+  let specials = b"@/\\\"'-bcdeijuvBCDEIJUV";
+  let mut j = 0;
+  while j < specials.len() {
+    t[specials[j] as usize] = 2;
+    j += 1;
+  }
+  t
+};
+
+const CSS_IDENT_CONT: [u8; 256] = {
+  let mut t = [0u8; 256];
+  let mut i = 0usize;
+  while i < 256 {
+    let b = i as u8;
+    if b.is_ascii_alphanumeric() || b == b'-' {
+      t[i] = 1;
+    }
+    i += 1;
+  }
+  t
+};
+
 pub(crate) fn is_safe_head_style(css: &str) -> bool {
   let b = css.as_bytes();
   if memchr(0, b).is_some() {
@@ -206,6 +237,42 @@ pub(crate) fn is_safe_head_style(css: &str) -> bool {
   }
   let (mut spaced, mut stripped, mut has_comment, mut quote, mut i) = (CssTokenMatcher::new(), CssTokenMatcher::new(), false, 0u8, 0usize);
   while i < b.len() {
+    if quote == 0 && !has_comment {
+      if spaced.ident_len == u8::MAX {
+        while i < b.len() && CSS_IDENT_CONT[b[i] as usize] != 0 {
+          i += 1;
+        }
+        if i >= b.len() {
+          break;
+        }
+        let next = b[i];
+        if next != b'\\' && next != b'/' {
+          spaced.ident_len = 0;
+        }
+      }
+      if spaced.is_idle() {
+        while i < b.len() {
+          let cls = CSS_IDLE_STOP[b[i] as usize];
+          if cls == 0 {
+            i += 1;
+          } else if cls == 1 {
+            i += 1;
+            while i < b.len() && CSS_IDENT_CONT[b[i] as usize] != 0 {
+              i += 1;
+            }
+            if i < b.len() && (b[i] == b'\\' || b[i] == b'/') {
+              spaced.ident_len = u8::MAX;
+              break;
+            }
+          } else {
+            break;
+          }
+        }
+        if i >= b.len() {
+          break;
+        }
+      }
+    }
     let c = b[i];
     if quote == 0 && c == b'/' && b.get(i + 1) == Some(&b'*') {
       if !has_comment {
@@ -312,6 +379,173 @@ pub(crate) fn is_allowed_fragment_attr_pair(k: &str, v: &str) -> bool {
   is_allowed_fragment_attr(k) || has_ascii_prefix(k, b"data-") || has_ascii_prefix(k, b"aria-")
 }
 
+const NAME_CHAR_LUT: [u8; 256] = {
+  let mut t = [0u8; 256];
+  let mut i = 0usize;
+  while i < 256 {
+    let b = i as u8;
+    if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':') {
+      t[i] = 1;
+    }
+    i += 1;
+  }
+  t
+};
+
+#[inline]
+pub(crate) fn valid_name(n: &str) -> bool {
+  let b = n.as_bytes();
+  !b.is_empty() && b.iter().all(|&c| NAME_CHAR_LUT[c as usize] != 0)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttrKind {
+  Blocked,
+  DomId,
+  Url,
+  Srcset,
+  Normal,
+}
+
+#[inline]
+pub(crate) fn classify_attr(n: &str) -> AttrKind {
+  if !valid_name(n) {
+    return AttrKind::Blocked;
+  }
+  let b = n.as_bytes();
+  if b.len() > 2 && b[..2].eq_ignore_ascii_case(b"on") {
+    return AttrKind::Blocked;
+  }
+  if b.len() >= 11 && b[..11].eq_ignore_ascii_case(b"data-cordis") {
+    return AttrKind::Blocked;
+  }
+  match b.len() {
+    2 if b.eq_ignore_ascii_case(b"id") => AttrKind::DomId,
+    3 if b.eq_ignore_ascii_case(b"src") => AttrKind::Url,
+    4 => {
+      if b.eq_ignore_ascii_case(b"name") {
+        AttrKind::DomId
+      } else if b.eq_ignore_ascii_case(b"href") || b.eq_ignore_ascii_case(b"cite") || b.eq_ignore_ascii_case(b"data") {
+        AttrKind::Url
+      } else {
+        AttrKind::Normal
+      }
+    }
+    6 => {
+      if b.eq_ignore_ascii_case(b"srcdoc") {
+        AttrKind::Blocked
+      } else if b.eq_ignore_ascii_case(b"srcset") {
+        AttrKind::Srcset
+      } else if b.eq_ignore_ascii_case(b"action") || b.eq_ignore_ascii_case(b"poster") {
+        AttrKind::Url
+      } else {
+        AttrKind::Normal
+      }
+    }
+    10 => {
+      if b.eq_ignore_ascii_case(b"formaction") || b.eq_ignore_ascii_case(b"xlink:href") || b.eq_ignore_ascii_case(b"background") {
+        AttrKind::Url
+      } else {
+        AttrKind::Normal
+      }
+    }
+    11 if b.eq_ignore_ascii_case(b"imagesrcset") => AttrKind::Srcset,
+    _ => AttrKind::Normal,
+  }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TagFlags(u8);
+
+impl TagFlags {
+  const VALID: u8 = 1 << 0;
+  const VOID: u8 = 1 << 1;
+  const RAWTEXT_OR_RCDATA: u8 = 1 << 2;
+  const SPECIAL_TMPL: u8 = 1 << 3;
+  const HEAD: u8 = 1 << 4;
+  const PLAINTEXT: u8 = 1 << 5;
+
+  #[inline]
+  pub(crate) const fn is_valid(self) -> bool {
+    (self.0 & Self::VALID) != 0
+  }
+  #[inline]
+  pub(crate) const fn is_void(self) -> bool {
+    (self.0 & Self::VOID) != 0
+  }
+  #[inline]
+  pub(crate) const fn is_rawtext_or_rcdata(self) -> bool {
+    (self.0 & Self::RAWTEXT_OR_RCDATA) != 0
+  }
+  #[inline]
+  pub(crate) const fn is_special_tmpl(self) -> bool {
+    (self.0 & Self::SPECIAL_TMPL) != 0
+  }
+  #[inline]
+  pub(crate) const fn is_head(self) -> bool {
+    (self.0 & Self::HEAD) != 0
+  }
+  #[inline]
+  pub(crate) const fn is_plaintext(self) -> bool {
+    (self.0 & Self::PLAINTEXT) != 0
+  }
+}
+
+#[inline]
+pub(crate) fn classify_tag(tag: &str) -> TagFlags {
+  if !valid_name(tag) {
+    return TagFlags(0);
+  }
+  let b = tag.as_bytes();
+  let mut f = TagFlags::VALID;
+  match b.len() {
+    2 if b.eq_ignore_ascii_case(b"br") || b.eq_ignore_ascii_case(b"hr") => f |= TagFlags::VOID,
+    3 => {
+      if b.eq_ignore_ascii_case(b"img") || b.eq_ignore_ascii_case(b"col") || b.eq_ignore_ascii_case(b"wbr") {
+        f |= TagFlags::VOID;
+      } else if b.eq_ignore_ascii_case(b"svg") {
+        f |= TagFlags::SPECIAL_TMPL;
+      } else if b.eq_ignore_ascii_case(b"xmp") {
+        f |= TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL;
+      }
+    }
+    4 => {
+      if b.eq_ignore_ascii_case(b"head") {
+        f |= TagFlags::HEAD;
+      } else if b.eq_ignore_ascii_case(b"meta") || b.eq_ignore_ascii_case(b"link") || b.eq_ignore_ascii_case(b"area") || b.eq_ignore_ascii_case(b"base") {
+        f |= TagFlags::VOID;
+      } else if b.eq_ignore_ascii_case(b"math") {
+        f |= TagFlags::SPECIAL_TMPL;
+      }
+    }
+    5 => {
+      if b.eq_ignore_ascii_case(b"input") || b.eq_ignore_ascii_case(b"embed") || b.eq_ignore_ascii_case(b"track") {
+        f |= TagFlags::VOID;
+      } else if b.eq_ignore_ascii_case(b"style") || b.eq_ignore_ascii_case(b"title") {
+        f |= TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL;
+      }
+    }
+    6 => {
+      if b.eq_ignore_ascii_case(b"source") {
+        f |= TagFlags::VOID;
+      } else if b.eq_ignore_ascii_case(b"script") || b.eq_ignore_ascii_case(b"iframe") {
+        f |= TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL;
+      }
+    }
+    7 if b.eq_ignore_ascii_case(b"noembed") => f |= TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL,
+    8 => {
+      if b.eq_ignore_ascii_case(b"textarea") || b.eq_ignore_ascii_case(b"noframes") || b.eq_ignore_ascii_case(b"noscript") {
+        f |= TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL;
+      } else if b.eq_ignore_ascii_case(b"template") {
+        f |= TagFlags::SPECIAL_TMPL;
+      }
+    }
+    9 if b.eq_ignore_ascii_case(b"plaintext") => f |= TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL | TagFlags::PLAINTEXT,
+    _ => {}
+  }
+  TagFlags(f)
+}
+
 macro_rules! preds { ($($v:vis fn $f:ident($a:ident) = $e:expr;)*) => {$( $v fn $f($a: &str) -> bool { $e } )*}; }
 preds!(
   fn is_allowed_fragment_attr(n) = is_ascii_lower!(n, b"alt" | b"class" | b"href" | b"id" | b"rel" | b"role" | b"src" | b"srcset" | b"target" | b"title");
@@ -320,7 +554,6 @@ preds!(
   pub fn is_raw_text_tag(t) = is_ascii_lower!(t, b"style" | b"script" | b"textarea" | b"title" | b"xmp" | b"noembed" | b"noframes" | b"plaintext");
   pub(crate) fn is_rawtext_or_rcdata_tag(t) = is_ascii_lower!(t, b"textarea" | b"style" | b"script" | b"title" | b"xmp" | b"iframe" | b"noembed" | b"noframes" | b"noscript" | b"plaintext");
   pub fn is_url_attr(n) = is_ascii_lower!(n, b"src" | b"href" | b"cite" | b"data" | b"action" | b"poster" | b"formaction" | b"xlink:href" | b"background");
-  pub(crate) fn valid_name(n) = !n.is_empty() && name_len(n) == n.len();
   pub fn is_event_handler_attr(n) = n.len() > 2 && n.as_bytes()[..2].eq_ignore_ascii_case(b"on");
   pub fn is_dom_id_attr(n) = n.eq_ignore_ascii_case("id") || n.eq_ignore_ascii_case("name");
   pub fn is_srcdoc_attr(n) = n.eq_ignore_ascii_case("srcdoc");

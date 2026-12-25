@@ -6,7 +6,7 @@ use crate::protocol::*;
 use crate::request::{MatchedParams, Request};
 use crate::response::{FinalizedBody, HttpResponseData, NativeBody, Response};
 use crate::router::RouteLookup;
-use crate::{Headers, NativeBytes, fmt_stack};
+use crate::{Headers, NativeBytes};
 use bytes::Bytes;
 #[cfg(feature = "compression")]
 use cordis_core::lock::into_inner;
@@ -30,10 +30,27 @@ type ChainCtx = Arc<(Arc<ServerState>, Request, Response, Vec<(u64, Arc<RouteEnt
 fn early_response_native(status: u16, body: &'static [u8], close_hdr: bool) -> (HttpResponseData, Option<NativeBody>) {
   let mut r = HttpResponseData::new(status, Bytes::new());
   if close_hdr {
-    r.headers.set_str("connection", "close");
+    r.headers.set_ntex_header(ntex::http::header::CONNECTION, ntex::http::header::HeaderValue::from_static("close"));
   }
   r.force_close = true;
   (r, (!body.is_empty()).then(|| NativeBody::Bytes(NativeBytes::from_static(body))))
+}
+
+#[inline]
+fn format_req_id(id: u64, buf: &mut [u8; 20]) -> &[u8] {
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  buf[0] = b'r';
+  buf[1] = b'e';
+  buf[2] = b'q';
+  buf[3] = b'-';
+  let mut i = 19usize;
+  let mut v = id;
+  while i >= 4 {
+    buf[i] = HEX[(v & 0xf) as usize];
+    v >>= 4;
+    i -= 1;
+  }
+  buf
 }
 
 impl_delegators! {
@@ -43,7 +60,18 @@ impl_delegators! {
   fn req_timeout_err() -> ServerError => HttpError::new(408, Some("Request Timeout")).into();
   fn noop_next() -> RouteNext => { static NOOP: LazyLock<RouteNext> = LazyLock::new(|| Arc::new(|| Box::pin(async { Ok(None) }))); Arc::clone(&NOOP) };
   fn route_bailed(state: &ServerState, req: Request, route: &Arc<RouteDescriptor>) -> bool => state.ctx.bail::<ServerRouteCheckEvent, bool>(&ServerRouteCheckPayload { req, route: Arc::clone(route) }).ok() == Some(Some(true));
-  fn lowercase_method(m: &str) -> Cow<'static, str> => ["get", "post", "put", "delete", "head", "options", "patch", "connect", "trace"].into_iter().find(|&k| k.eq_ignore_ascii_case(m)).map_or_else(|| Cow::Owned(m.to_ascii_lowercase()), Cow::Borrowed);
+  fn lowercase_method(m: &str) -> Cow<'static, str> => match m {
+    "GET" | "get" => Cow::Borrowed("get"),
+    "POST" | "post" => Cow::Borrowed("post"),
+    "PUT" | "put" => Cow::Borrowed("put"),
+    "DELETE" | "delete" => Cow::Borrowed("delete"),
+    "HEAD" | "head" => Cow::Borrowed("head"),
+    "OPTIONS" | "options" => Cow::Borrowed("options"),
+    "PATCH" | "patch" => Cow::Borrowed("patch"),
+    "CONNECT" | "connect" => Cow::Borrowed("connect"),
+    "TRACE" | "trace" => Cow::Borrowed("trace"),
+    _ => ["get", "post", "put", "delete", "head", "options", "patch", "connect", "trace"].into_iter().find(|&k| k.eq_ignore_ascii_case(m)).map_or_else(|| Cow::Owned(m.to_ascii_lowercase()), Cow::Borrowed),
+  };
 }
 
 pub(super) async fn execute_http_pipeline(state: Arc<ServerState>, req: Request, hbytes: usize) -> HttpResponseData {
@@ -70,7 +98,7 @@ pub(super) async fn execute_http_pipeline_native(state: &Arc<ServerState>, snap:
       ntex::http::header::HeaderValue::from_bytes(cordis_http::sanitize_header_value(&existing).as_bytes()).ok()
     } else {
       let mut buf = [0u8; 20];
-      ntex::http::header::HeaderValue::from_bytes(fmt_stack(format_args!("req-{:016x}", state.next_req_id.fetch_add(1, Ordering::Relaxed)), &mut buf)).ok()
+      ntex::http::header::HeaderValue::from_bytes(format_req_id(state.next_req_id.fetch_add(1, Ordering::Relaxed), &mut buf)).ok()
     }
   });
   #[cfg(feature = "compression")]
@@ -204,10 +232,13 @@ async fn with_timeout<T>(ms: u64, fut: impl Future<Output = Res<T>>) -> Res<T> {
 async fn with_deadline<T>(deadline: Option<tokio::time::Instant>, fut: impl Future<Output = Res<T>>) -> Res<T> {
   match deadline {
     None => fut.await,
-    Some(dl) => match dl.checked_duration_since(tokio::time::Instant::now()) {
-      None => Err(req_timeout_err()),
-      Some(rem) => tokio::time::timeout(rem, fut).await.unwrap_or_else(|_| Err(req_timeout_err())),
-    },
+    Some(dl) => {
+      if tokio::time::Instant::now() >= dl {
+        Err(req_timeout_err())
+      } else {
+        tokio::time::timeout_at(dl, fut).await.unwrap_or_else(|_| Err(req_timeout_err()))
+      }
+    }
   }
 }
 async fn with_route_timeout<T>(override_ms: Option<u64>, dl: &RequestDeadline, fut: impl Future<Output = Res<T>>) -> Res<T> {

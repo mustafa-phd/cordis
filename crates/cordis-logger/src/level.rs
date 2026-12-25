@@ -20,6 +20,10 @@ impl LoggerType {
       ["[E] ", "[W] ", "[I] ", "[D] ", "[T] "][self as usize]
     }
   }
+  #[cfg(feature = "json")]
+  pub(crate) const fn as_json_str(self) -> &'static str {
+    ["error", "warn", "info", "debug", "trace"][self as usize]
+  }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

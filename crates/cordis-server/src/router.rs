@@ -1,4 +1,4 @@
-use crate::request::{MatchedParams, ParamVal, RoutePath};
+use crate::request::{MatchedParams, ParamVal, ParamVals, RoutePath};
 use crate::{http, protocol};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -15,7 +15,19 @@ impl_delegators! {
   fn normalize_trimmed(t: &str) -> Cow<'_, str> => if t.contains("//") { Cow::Owned(path_segs(t).join("/")) } else { Cow::Borrowed(t) };
   fn normalize_rel_path(path: &str) -> Cow<'_, str> => normalize_trimmed(path.trim().trim_matches('/'));
   fn decode_wildcard(remaining: &str) -> Cow<'_, str> => match normalize_rel_path(remaining) { Cow::Borrowed(s) => http::decode_percent_lenient(s), Cow::Owned(s) => Cow::Owned(http::decode_percent_lenient(&s).into_owned()) };
-  fn method_bit(m: &str) -> u16 => { const M: [(&str, u16); 11] = [("get", M_GET), ("head", M_HEAD), ("post", 1 << 2), ("put", 1 << 3), ("patch", 1 << 4), ("delete", 1 << 5), ("options", 1 << 6), ("trace", 1 << 7), ("connect", 1 << 8), ("all", M_ALL), ("*", M_ALL)]; M.into_iter().find_map(|(k, b)| (k == m).then_some(b)).unwrap_or(M_CUSTOM) };
+  fn method_bit(m: &str) -> u16 => match m {
+    "get" => M_GET,
+    "head" => M_HEAD,
+    "post" => 1 << 2,
+    "put" => 1 << 3,
+    "patch" => 1 << 4,
+    "delete" => 1 << 5,
+    "options" => 1 << 6,
+    "trace" => 1 << 7,
+    "connect" => 1 << 8,
+    "all" | "*" => M_ALL,
+    _ => M_CUSTOM,
+  };
   fn request_match_mask(m: &str) -> u16 => if m == "head" { M_HEAD | M_GET | M_ALL } else if m == "all" { M_ALL } else { method_bit(m) | M_ALL };
   fn method_matches(em: u16, entry_m: &str, rm: u16, req_m: &str) -> bool => (em & rm) != 0 && (em != M_CUSTOM || entry_m == req_m);
   fn format_allow_header_from_mask(mut mask: u16) -> String => { const ALLOW_METHODS: [(&str, u16); 9] = [("CONNECT", 1 << 8), ("DELETE", 1 << 5), ("GET", 1 << 0), ("HEAD", 1 << 1), ("OPTIONS", 1 << 6), ("PATCH", 1 << 4), ("POST", 1 << 2), ("PUT", 1 << 3), ("TRACE", 1 << 7)]; if (mask & M_GET) != 0 { mask |= M_HEAD; } ALLOW_METHODS.into_iter().filter_map(|(name, bit)| ((mask & bit) != 0).then_some(name)).collect::<Vec<_>>().join(", ") };
@@ -43,7 +55,20 @@ fn build_route_params(full_path: &str, pnames: &Arc<[Arc<str>]>, wname: Option<&
   if pnames.is_empty() && wname.is_none() && wildcard.is_none() {
     return None;
   }
-  let vals = vals.iter().take(pnames.len()).map(|&v| cow_to_param_val(full_path, http::decode_percent_lenient(v))).collect();
+  let count = vals.len().min(pnames.len());
+  let vals = if count <= 4 {
+    let mut buf = [ParamVal::Empty, ParamVal::Empty, ParamVal::Empty, ParamVal::Empty];
+    for (slot, &v) in buf.iter_mut().zip(vals.iter().take(count)) {
+      *slot = cow_to_param_val(full_path, http::decode_percent_lenient(v));
+    }
+    ParamVals::Inline { buf, len: count as u8 }
+  } else {
+    let mut vec = Vec::with_capacity(count);
+    for &v in vals.iter().take(count) {
+      vec.push(cow_to_param_val(full_path, http::decode_percent_lenient(v)));
+    }
+    ParamVals::Heap(vec)
+  };
   Some(Arc::new(MatchedParams { names: Arc::clone(pnames), wildcard_name: wname.cloned(), vals, wildcard, materialized: OnceLock::new() }))
 }
 
@@ -142,7 +167,9 @@ impl<E: Clone> DynamicRadixNode<E> {
       }
       return;
     };
-    if let Some(c) = self.stat.get(h) {
+    if !self.stat.is_empty()
+      && let Some(c) = self.stat.get(h)
+    {
       c.visit(rest, mask, cap, on_route);
     }
     if let Some(ref c) = self.param {
@@ -314,8 +341,13 @@ impl<E: Clone> RouteTable<E> {
   }
   pub(crate) fn lookup(&self, method: &str, path: &str, has_route_check: bool) -> RouteLookup<E> {
     let trimmed = path.trim().trim_matches('/');
-    let (exact_key, req_mask) = (normalize_trimmed(trimmed), request_match_mask(method));
-    let exact_hit = self.exact.get(exact_key.as_ref());
+    let req_mask = request_match_mask(method);
+    let exact_hit = if self.exact.is_empty() {
+      None
+    } else {
+      let exact_key = normalize_trimmed(trimmed);
+      self.exact.get(exact_key.as_ref())
+    };
     let (mut cap, mut first, mut multi) = (ParamCap::new(), None, Vec::new());
     self.visit_matching(
       exact_hit,

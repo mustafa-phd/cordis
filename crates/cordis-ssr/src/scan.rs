@@ -142,44 +142,53 @@ pub fn scan_unquoted_bytes(bytes: &[u8], mut f: impl FnMut(usize, u8) -> bool) -
   None
 }
 
+const BRACE_LUT: [u8; 256] = {
+  let mut t = [0u8; 256];
+  t[b'{' as usize] = 1;
+  t[b'}' as usize] = 2;
+  t[b'"' as usize] = 3;
+  t[b'\'' as usize] = 4;
+  t
+};
+
 /// Finds the matching `}` for an already-opened `{`, skipping nested `{...}` and quoted strings.
 pub fn find_closing_brace(text: &str) -> Option<usize> {
   let bytes = text.as_bytes();
   let mut depth = 0usize;
   let mut i = 0usize;
-  let mut next_quote = memchr2(b'"', b'\'', bytes);
   while i < bytes.len() {
-    let limit = next_quote.unwrap_or(bytes.len());
-    if let Some(off) = memchr2(b'{', b'}', &bytes[i..limit]) {
-      let pos = i + off;
-      if bytes[pos] == b'{' {
+    match BRACE_LUT[bytes[i] as usize] {
+      0 => i += 1,
+      1 => {
         depth += 1;
-      } else if depth == 0 {
-        return Some(pos);
-      } else {
-        depth -= 1;
+        i += 1;
       }
-      i = pos + 1;
-      continue;
-    }
-    let qpos = next_quote?;
-    let q = bytes[qpos];
-    let mut cur = qpos + 1;
-    loop {
-      let off = memchr2(q, b'\\', &bytes[cur..])?;
-      cur += off;
-      if bytes[cur] == b'\\' {
-        cur += 2;
-        if cur > bytes.len() {
-          return None;
+      2 => {
+        if depth == 0 {
+          return Some(i);
         }
-      } else {
-        cur += 1;
-        break;
+        depth -= 1;
+        i += 1;
+      }
+      _ => {
+        let q = bytes[i];
+        i += 1;
+        while i < bytes.len() {
+          let b = bytes[i];
+          if b == b'\\' {
+            i += 2;
+            if i > bytes.len() {
+              return None;
+            }
+          } else if b == q {
+            i += 1;
+            break;
+          } else {
+            i += 1;
+          }
+        }
       }
     }
-    i = cur;
-    next_quote = memchr2(b'"', b'\'', &bytes[i..]).map(|off| i + off);
   }
   None
 }
@@ -398,6 +407,23 @@ pub enum AttrScanError {
   UnbalancedBrace(usize),
 }
 
+const ATTR_NAME_STOP_LUT: [u8; 256] = {
+  let mut t = [0u8; 256];
+  t[b' ' as usize] = 1;
+  t[b'\t' as usize] = 1;
+  t[b'\n' as usize] = 1;
+  t[b'\r' as usize] = 1;
+  t[0x0C] = 1;
+  t[b'=' as usize] = 1;
+  t[b'>' as usize] = 1;
+  t[b'/' as usize] = 1;
+  t[b'"' as usize] = 1;
+  t[b'\'' as usize] = 1;
+  t[b'{' as usize] = 1;
+  t[b'}' as usize] = 1;
+  t
+};
+
 /// Scans one HTML attribute starting at `start` within `src[..end]`.
 ///
 /// When `{` is encountered inside an attribute value, `on_brace(&src[p..end], is_quoted)` is called:
@@ -406,33 +432,36 @@ pub enum AttrScanError {
 /// - `Err(())` reports [`AttrScanError::UnbalancedBrace`].
 pub fn scan_html_attr_with<'a>(src: &'a str, start: usize, end: usize, mut on_brace: impl FnMut(&str, bool) -> Result<Option<usize>, ()>) -> Result<Option<HtmlAttr<'a>>, AttrScanError> {
   let (bytes, mut p) = (src.as_bytes(), start);
-  while p < end && !bytes[p].is_ascii_whitespace() && !matches!(bytes[p], b'=' | b'>' | b'/' | b'"' | b'\'' | b'{' | b'}') {
+  while p < end && ATTR_NAME_STOP_LUT[bytes[p] as usize] == 0 {
     p += 1;
   }
   if p == start {
     return Ok(None);
   }
   let (name, after_name) = (&src[start..p], p);
-  let skip_ws = |i: usize| i + bytes[i..end].iter().take_while(|b| b.is_ascii_whitespace()).count();
-  p = skip_ws(p);
+  while p < end && bytes[p].is_ascii_whitespace() {
+    p += 1;
+  }
   if p >= end || bytes[p] != b'=' {
     return Ok(Some(HtmlAttr { name, after_name, val: None, next: after_name }));
   }
-  p = skip_ws(p + 1);
+  p += 1;
+  while p < end && bytes[p].is_ascii_whitespace() {
+    p += 1;
+  }
   if p >= end {
     return Err(AttrScanError::MissingValue(p));
   }
   let (val_start, qb) = (p, bytes[p]);
-  let quote = matches!(qb, b'"' | b'\'').then_some(qb);
-  let mut cur = val_start + usize::from(quote.is_some());
-  if let Some(q) = quote {
+  if qb == b'"' || qb == b'\'' {
+    let mut cur = val_start + 1;
     while cur < end {
-      let Some(off) = memchr2(q, b'{', &bytes[cur..end]) else {
+      let Some(off) = memchr2(qb, b'{', &bytes[cur..end]) else {
         return Err(AttrScanError::UnclosedQuote(val_start));
       };
       cur += off;
-      if bytes[cur] == q {
-        return Ok(Some(HtmlAttr { name, after_name, val: Some((val_start, Some(q as char), val_start + 1, cur)), next: cur + 1 }));
+      if bytes[cur] == qb {
+        return Ok(Some(HtmlAttr { name, after_name, val: Some((val_start, Some(qb as char), val_start + 1, cur)), next: cur + 1 }));
       }
       match on_brace(&src[cur..end], true) {
         Ok(Some(adv)) => cur += adv,
@@ -442,6 +471,7 @@ pub fn scan_html_attr_with<'a>(src: &'a str, start: usize, end: usize, mut on_br
     }
     return Err(AttrScanError::UnclosedQuote(val_start));
   }
+  let mut cur = val_start;
   while cur < end {
     let b = bytes[cur];
     if b.is_ascii_whitespace() || b == b'>' || (b == b'/' && cur + 1 < end && bytes[cur + 1] == b'>') {

@@ -4,10 +4,7 @@ use crate::{
   head::{HeadCollector, HeadKey, collect_link_headers_from_nodes},
   html::{Attrs, ClientDirective, Html, raw},
   response::{ErrorFallback, ErrorMode, NoncePolicy, RenderOptions, ResponseMeta, StreamingMode, await_timeout, require_script_nonce},
-  sanitize::{
-    has_ascii_prefix, is_blocked_fragment_id, is_dom_id_attr, is_event_handler_attr, is_rawtext_or_rcdata_tag, is_reserved_cordis_attr, is_srcdoc_attr, is_srcset_attr, is_url_attr, is_void_tag,
-    lower_ascii, sanitize_url_slice, valid_name, visit_sanitized_srcset_attr,
-  },
+  sanitize::{AttrKind, classify_attr, classify_tag, has_ascii_prefix, is_blocked_fragment_id, is_rawtext_or_rcdata_tag, lower_ascii, sanitize_url_slice, visit_sanitized_srcset_attr},
   scan::find_raw_tag_close,
   template_scan::TemplateScanState,
 };
@@ -187,20 +184,24 @@ where
 
 fn write_elem_attrs(attrs: &Attrs, out: &mut String) {
   for (n, v) in attrs {
-    if !valid_name(n) || is_event_handler_attr(n) || is_reserved_cordis_attr(n) || is_srcdoc_attr(n) || (is_dom_id_attr(n) && is_blocked_fragment_id(v)) {
-      continue;
-    }
-    if is_url_attr(n) {
-      write_attr(out, n, sanitize_url_slice(v));
-    } else if is_srcset_attr(n) {
-      out.extend([" ", n, "=\""]);
-      let Ok(()) = visit_sanitized_srcset_attr::<std::convert::Infallible>(v, |seg| {
-        write_escaped_attr(seg, out);
-        Ok(())
-      });
-      out.push('"');
-    } else {
-      write_attr(out, n, v);
+    match classify_attr(n) {
+      AttrKind::Blocked => continue,
+      AttrKind::DomId => {
+        if is_blocked_fragment_id(v) {
+          continue;
+        }
+        write_attr(out, n, v);
+      }
+      AttrKind::Url => write_attr(out, n, sanitize_url_slice(v)),
+      AttrKind::Srcset => {
+        out.extend([" ", n, "=\""]);
+        let Ok(()) = visit_sanitized_srcset_attr::<std::convert::Infallible>(v, |seg| {
+          write_escaped_attr(seg, out);
+          Ok(())
+        });
+        out.push('"');
+      }
+      AttrKind::Normal => write_attr(out, n, v),
     }
   }
 }
@@ -280,24 +281,28 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
             }
           }
         }
-        Html::Element(tag, _, ch) if !valid_name(tag) => push_rev(st, std::mem::take(ch)),
         Html::Element(tag, attrs, ch) => {
           let tag = *tag;
-          let skip_close = tmpl.as_deref().is_some_and(|s| tag.eq_ignore_ascii_case("plaintext") && s.is_html_data());
+          let flags = classify_tag(tag);
+          if !flags.is_valid() {
+            push_rev(st, std::mem::take(ch));
+            continue;
+          }
+          let skip_close = flags.is_plaintext() && tmpl.as_deref().is_some_and(TemplateScanState::is_html_data);
           emit_tpl(
             &mut tmpl,
             out,
             &mut scratch,
-            |s| !is_template_scan_special_tag(tag) && s.is_root_html_data(),
+            |s| !flags.is_special_tmpl() && s.is_root_html_data(),
             |o| {
               o.extend(["<", tag]);
               write_elem_attrs(attrs, o);
               o.push('>');
             },
           );
-          if !is_void_tag(tag) {
+          if !flags.is_void() {
             let ch = std::mem::take(ch);
-            if tag.eq_ignore_ascii_case("head") && tmpl.is_none() {
+            if flags.is_head() && tmpl.is_none() {
               if let Mode::InOrder(segs, _) = &mut mode {
                 push_seg(segs, out, Seg::HeadTag(tag, ch), budget);
               } else if let Some(hs) = head.as_deref_mut() {
@@ -313,7 +318,7 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
               }
             } else {
               if !skip_close {
-                if is_rawtext_or_rcdata_tag(tag) {
+                if flags.is_rawtext_or_rcdata() {
                   rawtext_depth += 1;
                 }
                 st.push(Frame::Close(tag));
@@ -925,15 +930,25 @@ impl StreamEngine {
     self.core.synthesize_links(&nodes);
     let mut head_html = String::new();
     if !nodes.is_empty() {
-      let mut segs = self.walk_in_order(Html::Fragment(nodes), pre_len.saturating_add(out_len), true, 0)?;
-      if segs.len() == 1 && matches!(segs.first(), Some(Seg::Html(_))) {
-        if let Some(Seg::Html(h)) = segs.pop() {
-          head_html = h;
+      if !nodes.iter().any(tree_has_async) {
+        let base = self.io().buffered_bytes.saturating_add(pre_len).saturating_add(out_len);
+        let mut budget = self.core.budget(base);
+        let EngineMode::InOrder(io) = &mut self.mode else { unreachable!() };
+        walk_v(nodes, &mut head_html, None, None, None, &mut io.has_island, &mut budget);
+        if let Some(e) = budget.err.take() {
+          return Err(e);
         }
       } else {
-        self.io_mut().buffered_bytes = self.io().buffered_bytes.saturating_add(segs_bytes(&segs));
-        let mut hq = VecDeque::from(segs);
-        self.drain_to_completion(&mut hq, &mut head_html, false).await?;
+        let mut segs = self.walk_in_order(Html::Fragment(nodes), pre_len.saturating_add(out_len), true, 0)?;
+        if segs.len() == 1 && matches!(segs.first(), Some(Seg::Html(_))) {
+          if let Some(Seg::Html(h)) = segs.pop() {
+            head_html = h;
+          }
+        } else {
+          self.io_mut().buffered_bytes = self.io().buffered_bytes.saturating_add(segs_bytes(&segs));
+          let mut hq = VecDeque::from(segs);
+          self.drain_to_completion(&mut hq, &mut head_html, false).await?;
+        }
       }
     }
     let (has_island, out) = {
@@ -1152,11 +1167,75 @@ async fn resolve_blocking_tree(mut root: Html, opts: &RenderOptions, to: To) -> 
   Ok((root, total_boundaries))
 }
 
+fn tree_has_async(html: &Html) -> bool {
+  let mut stack = Vec::new();
+  let mut cur = html;
+  loop {
+    match cur {
+      Html::Suspense(..) | Html::Blocking(..) => return true,
+      Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) => {
+        if let Some((first, rest)) = ch.split_first() {
+          for child in rest {
+            stack.push(child);
+          }
+          cur = first;
+          continue;
+        }
+      }
+      Html::Island(_, _, _, ch) => {
+        cur = ch;
+        continue;
+      }
+      Html::Text(_) | Html::Raw(_) | Html::Empty => {}
+    }
+    let Some(next) = stack.pop() else {
+      return false;
+    };
+    cur = next;
+  }
+}
+
+fn render_sync_to_string(mut html: Html, opts: &RenderOptions) -> Result<String, SsrError> {
+  if let Html::Raw(ref mut s) = html {
+    check_max_bytes(s.len(), opts.max_output_bytes)?;
+    return Ok(std::mem::take(s).into_owned());
+  }
+  let (mut shell, mut hs, mut has_island) = (String::with_capacity(initial_capacity(&html)), HeadState::default(), false);
+  let mut budget = WalkBudget::new(0, opts.max_output_bytes, opts.max_suspense_boundaries);
+  walk_v([html], &mut shell, Some(&mut hs), None, None, &mut has_island, &mut budget);
+  if let Some(e) = budget.err.take() {
+    return Err(e);
+  }
+  let mut head_html = String::new();
+  if !hs.hoisted.0.is_empty() {
+    let (mut em, mut head_keys) = (HashSet::new(), HashSet::new());
+    let hoisted_nodes = hs.hoisted.drain_keys(&mut em, &mut head_keys);
+    if opts.emit_link_headers {
+      let mut emitted_links = HashSet::new();
+      collect_link_headers_from_nodes(&hoisted_nodes, &mut emitted_links, |hdr| {
+        let _ = opts.response.append_header("link", hdr);
+      });
+    }
+    budget.base_bytes = hs.pre.as_ref().map_or(0, String::len).saturating_add(shell.len());
+    walk_v(hoisted_nodes, &mut head_html, None, None, None, &mut has_island, &mut budget);
+    if let Some(e) = budget.err.take() {
+      return Err(e);
+    }
+  }
+  let mut out = assemble_head(hs.pre, None, head_html, shell, 0);
+  maybe_append_island_runtime(&mut out, has_island, opts.nonce.as_deref(), opts.nonce_policy)?;
+  check_max_bytes(out.len(), opts.max_output_bytes)?;
+  Ok(out)
+}
+
 pub async fn render_to_string(html: Html) -> String {
   render_to_string_with_options(html, &RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled)).await.unwrap_or_default()
 }
 
 pub async fn render_to_string_with_options(html: Html, opts: &RenderOptions) -> Result<String, SsrError> {
+  if !tree_has_async(&html) {
+    return render_sync_to_string(html, opts);
+  }
   StreamEngine::new(html, opts, StreamingMode::InOrder, 0, make_to(opts)).render_buffered().await
 }
 

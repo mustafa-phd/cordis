@@ -240,25 +240,35 @@ mod backend {
               let Ok(cmd) = rx.recv() else { break 'worker };
               cmd
             };
+            let mut batch_writes: u32 = 0;
             for cmd in std::iter::once(first).chain(rx.try_iter()) {
               match cmd {
                 WorkerCmd::Write { msg, opts, extra } => {
                   on_write(&mut state, msg, opts, extra, &mut scratch);
                   scratch.maybe_shrink(WORKER_BUF_MAX_RETAIN);
-                  if dirty_since.get_or_insert_with(Instant::now).elapsed() >= WORKER_FLUSH_INTERVAL {
+                  batch_writes = batch_writes.wrapping_add(1);
+                  if (batch_writes & 63) == 0 && dirty_since.get_or_insert_with(Instant::now).elapsed() >= WORKER_FLUSH_INTERVAL {
                     flush_now(&mut state, &mut dirty_since, false);
+                    batch_writes = 0;
                   }
                 }
                 WorkerCmd::Flush(ack) => {
                   flush_now(&mut state, &mut dirty_since, true);
+                  batch_writes = 0;
                   let _ = ack.send(());
                 }
-                WorkerCmd::FlushAsync => flush_now(&mut state, &mut dirty_since, false),
+                WorkerCmd::FlushAsync => {
+                  flush_now(&mut state, &mut dirty_since, false);
+                  batch_writes = 0;
+                }
                 WorkerCmd::Shutdown => {
                   flush_now(&mut state, &mut dirty_since, true);
                   break 'worker;
                 }
               }
+            }
+            if batch_writes > 0 && dirty_since.get_or_insert_with(Instant::now).elapsed() >= WORKER_FLUSH_INTERVAL {
+              flush_now(&mut state, &mut dirty_since, false);
             }
           }
           if dirty_since.is_some() {

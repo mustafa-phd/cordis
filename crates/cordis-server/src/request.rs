@@ -71,7 +71,18 @@ impl NativeChunkAcc {
 struct Extensions(RwLock<Option<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>>);
 
 fn canonical_method(m: &str) -> Cow<'static, str> {
-  ["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH", "CONNECT", "TRACE"].into_iter().find(|&k| k == m).map_or_else(|| Cow::Owned(m.to_ascii_uppercase()), Cow::Borrowed)
+  match m {
+    "GET" => Cow::Borrowed("GET"),
+    "POST" => Cow::Borrowed("POST"),
+    "PUT" => Cow::Borrowed("PUT"),
+    "DELETE" => Cow::Borrowed("DELETE"),
+    "HEAD" => Cow::Borrowed("HEAD"),
+    "OPTIONS" => Cow::Borrowed("OPTIONS"),
+    "PATCH" => Cow::Borrowed("PATCH"),
+    "CONNECT" => Cow::Borrowed("CONNECT"),
+    "TRACE" => Cow::Borrowed("TRACE"),
+    _ => Cow::Owned(m.to_ascii_uppercase()),
+  }
 }
 fn empty_params_ref() -> &'static RouteParams {
   static EMPTY: LazyLock<RouteParams> = LazyLock::new(RouteParams::default);
@@ -98,10 +109,30 @@ impl ParamVal {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) enum ParamVals {
+  Inline { buf: [ParamVal; 4], len: u8 },
+  Heap(Vec<ParamVal>),
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl ParamVals {
+  #[inline]
+  fn as_slice(&self) -> &[ParamVal] {
+    match self {
+      Self::Inline { buf, len } => &buf[..*len as usize],
+      Self::Heap(v) => v.as_slice(),
+    }
+  }
+  #[inline]
+  fn get(&self, idx: usize) -> Option<&ParamVal> {
+    self.as_slice().get(idx)
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct MatchedParams {
   pub(crate) names: Arc<[Arc<str>]>,
   pub(crate) wildcard_name: Option<Arc<str>>,
-  pub(crate) vals: Vec<ParamVal>,
+  pub(crate) vals: ParamVals,
   pub(crate) wildcard: Option<ParamVal>,
   pub(crate) materialized: OnceLock<RouteParams>,
 }
@@ -131,7 +162,7 @@ impl MatchedParams {
     }
   }
   fn to_route_params(&self, path: &str) -> RouteParams {
-    let mut named: BTreeMap<String, String> = self.names.iter().zip(&self.vals).map(|(n, v)| (n.to_string(), v.as_str(path).to_owned())).collect();
+    let mut named: BTreeMap<String, String> = self.names.iter().zip(self.vals.as_slice()).map(|(n, v)| (n.to_string(), v.as_str(path).to_owned())).collect();
     let wildcard = self.wildcard.as_ref().map(|w| w.as_str(path).to_owned());
     if let (Some(wn), Some(wv)) = (&self.wildcard_name, &wildcard) {
       named.insert(wn.to_string(), wv.clone());
