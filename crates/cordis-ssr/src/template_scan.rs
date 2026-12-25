@@ -1,7 +1,7 @@
-use crate::{
-  sanitize::is_boundary_byte,
-  scan::{CdataState, CommentState, FOREIGN_BREAKOUT_TAGS, MATH_INTEGRATION_POINTS, NsFrame, NsStack, SVG_INTEGRATION_POINTS, ScriptEsc, TagScanStop, scan_tag_unquoted_kernel, step_tag_attr_state},
+use super::{
+  CdataState, CommentState, FOREIGN_BREAKOUT_TAGS, MATH_INTEGRATION_POINTS, NsFrame, NsStack, SVG_INTEGRATION_POINTS, ScriptEsc, TagScanStop, scan_tag_unquoted_kernel, step_tag_attr_state,
 };
+use crate::sanitize::is_boundary_byte;
 use memchr::{memchr, memchr2};
 use std::{borrow::Cow, prelude::v1::*};
 
@@ -219,25 +219,54 @@ impl Default for TemplateScanState {
   }
 }
 
-impl TemplateScanState {
-  pub(crate) fn in_foreign(&self) -> bool {
+pub(crate) trait TemplateScanOps {
+  fn in_foreign(&self) -> bool;
+  fn is_html_data(&self) -> bool;
+  fn is_root_html_data(&self) -> bool;
+  fn can_emit_plain_text(&self) -> bool;
+  fn flush(&mut self, out: &mut String);
+  fn finish(&mut self, out: &mut String);
+  fn push_raw(&mut self, s: &str, out: &mut String);
+}
+
+impl TemplateScanOps for TemplateScanState {
+  #[inline]
+  fn in_foreign(&self) -> bool {
     self.ns.in_foreign()
   }
-  pub(crate) fn is_html_data(&self) -> bool {
+  #[inline]
+  fn is_html_data(&self) -> bool {
     self.mode == ScanMode::Data && self.raw_tag.is_none() && !self.in_foreign()
   }
-  pub(crate) fn is_root_html_data(&self) -> bool {
+  #[inline]
+  fn is_root_html_data(&self) -> bool {
     self.mode == ScanMode::Data && self.raw_tag.is_none() && self.ns.is_root()
   }
-  pub(crate) fn can_emit_plain_text(&self) -> bool {
+  #[inline]
+  fn can_emit_plain_text(&self) -> bool {
     self.mode == ScanMode::Data && !self.script_esc.is_active()
   }
+  #[inline]
+  fn flush(&mut self, out: &mut String) {
+    self.flush_inner(out);
+  }
+  #[inline]
+  fn finish(&mut self, out: &mut String) {
+    self.finish_inner(out);
+  }
+  #[inline]
+  fn push_raw(&mut self, s: &str, out: &mut String) {
+    self.push_raw_inner(s, out);
+  }
+}
+
+impl TemplateScanState {
   fn step_script_esc(&mut self, bytes: &[u8]) {
     if self.mode == ScanMode::Data && self.raw_tag == Some("script") && self.script_esc.is_active() {
       self.script_esc.step(bytes);
     }
   }
-  pub(crate) fn flush(&mut self, out: &mut String) {
+  fn flush_inner(&mut self, out: &mut String) {
     let n = self.buf_len as usize;
     if n == 0 {
       return;
@@ -253,7 +282,7 @@ impl TemplateScanState {
       out.push_str(&text);
     }
   }
-  pub(crate) fn finish(&mut self, out: &mut String) {
+  fn finish_inner(&mut self, out: &mut String) {
     self.flush(out);
     match self.mode {
       ScanMode::Data => {}
@@ -493,7 +522,7 @@ impl TemplateScanState {
       self.scan_lt(s, pos, out)
     }
   }
-  pub(crate) fn push_raw(&mut self, s: &str, out: &mut String) {
+  fn push_raw_inner(&mut self, s: &str, out: &mut String) {
     let b = s.as_bytes();
     if b.is_empty() {
       return;

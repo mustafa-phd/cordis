@@ -1,4 +1,4 @@
-use crate::sanitize::is_tag_match;
+use crate::sanitize::StrSanitizeExt;
 use memchr::{memchr, memchr2, memchr3};
 use std::{borrow::Cow, prelude::v1::*};
 
@@ -483,7 +483,7 @@ fn find_template_close(s: &str, mut i: usize) -> Option<usize> {
   let b = s.as_bytes();
   while let Some(rel) = memchr(b'<', &b[i..]) {
     let pos = i + rel;
-    if is_tag_match(&s[pos..], "</", b"template", true) {
+    if s[pos..].is_tag_match("</", b"template", true) {
       return Some(pos);
     }
     i = pos + 1;

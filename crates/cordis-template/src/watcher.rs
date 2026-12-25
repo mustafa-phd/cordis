@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use cordis_core::lock;
 use cordis_fs::{Fs, FsResult, PathInput, WatchEvent, WatchEventKind, WatchOptions, Watcher};
 
-use crate::cache::{TemplateCache, TemplateId, normalize_path};
+use crate::cache::{TemplateCache, TemplateCacheOps, TemplateId, normalize_path};
 
 const DEFAULT_TEMPLATE_DEBOUNCE_MS: u64 = 50;
 

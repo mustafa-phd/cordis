@@ -25,8 +25,6 @@ mod sanitize;
 mod scan;
 #[cfg(feature = "runtime")]
 mod stream;
-#[cfg(feature = "runtime")]
-mod template_scan;
 mod value;
 
 #[cfg(feature = "runtime")]

@@ -1,13 +1,16 @@
 use crate::{
   escape::{first_mask_offset, has_zero_byte},
-  lower_ascii,
-  sanitize::{classify_tag, has_ascii_prefix, is_boundary_byte, is_tag_match},
+  sanitize::{StrSanitizeExt, TagFlags, TagFlagsExt, is_boundary_byte},
 };
 use memchr::{memchr, memchr2, memchr3};
 use std::{borrow::Cow, prelude::v1::*};
 
+#[path = "template_scan.rs"]
+mod template_scan;
+pub(crate) use template_scan::{TemplateScanOps, TemplateScanState};
+
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NsFrame {
+enum NsFrame {
   #[default]
   Svg,
   Math,
@@ -25,16 +28,16 @@ pub(crate) enum NsFrame {
 }
 
 impl NsFrame {
-  pub(crate) const fn is_foreign(self) -> bool {
+  const fn is_foreign(self) -> bool {
     matches!(self, Self::Svg | Self::Math | Self::MathMglyph | Self::MathMalignmark)
   }
-  pub(crate) const fn is_math_text_ip(self) -> bool {
+  const fn is_math_text_ip(self) -> bool {
     matches!(self, Self::MathMi | Self::MathMo | Self::MathMn | Self::MathMs | Self::MathMtext)
   }
-  pub(crate) const fn is_math_ns(self) -> bool {
+  const fn is_math_ns(self) -> bool {
     matches!(self, Self::Math | Self::MathMglyph | Self::MathMalignmark | Self::MathAnnotationXml | Self::MathMi | Self::MathMo | Self::MathMn | Self::MathMs | Self::MathMtext)
   }
-  pub(crate) const fn tag_bytes(self) -> &'static [u8] {
+  const fn tag_bytes(self) -> &'static [u8] {
     match self {
       Self::Svg => b"svg",
       Self::Math => b"math",
@@ -53,15 +56,15 @@ impl NsFrame {
   }
 }
 
-pub(crate) const FOREIGN_BREAKOUT_TAGS: &[&[u8]] = &[
+const FOREIGN_BREAKOUT_TAGS: &[&[u8]] = &[
   b"b", b"big", b"blockquote", b"body", b"br", b"center", b"code", b"dd", b"div", b"dl", b"dt", b"em", b"embed", b"h1", b"h2", b"h3", b"h4", b"h5", b"h6", b"head", b"hr", b"i", b"img", b"li",
   b"listing", b"menu", b"meta", b"nobr", b"ol", b"p", b"pre", b"ruby", b"s", b"small", b"span", b"strike", b"strong", b"sub", b"sup", b"table", b"tt", b"u", b"ul", b"var",
 ];
-pub(crate) const SVG_INTEGRATION_POINTS: &[NsFrame] = &[NsFrame::SvgForeignObject, NsFrame::SvgDesc, NsFrame::SvgTitle];
-pub(crate) const MATH_INTEGRATION_POINTS: &[NsFrame] = &[NsFrame::MathMi, NsFrame::MathMo, NsFrame::MathMn, NsFrame::MathMs, NsFrame::MathMtext];
+const SVG_INTEGRATION_POINTS: &[NsFrame] = &[NsFrame::SvgForeignObject, NsFrame::SvgDesc, NsFrame::SvgTitle];
+const MATH_INTEGRATION_POINTS: &[NsFrame] = &[NsFrame::MathMi, NsFrame::MathMo, NsFrame::MathMn, NsFrame::MathMs, NsFrame::MathMtext];
 const NS_STACK_CAP: usize = 64;
 
-pub(crate) struct NsStack {
+struct NsStack {
   stack: [NsFrame; NS_STACK_CAP],
   len: u8,
   overflow: usize,
@@ -75,31 +78,31 @@ impl Default for NsStack {
 
 impl NsStack {
   #[inline]
-  pub(crate) fn top(&self) -> Option<NsFrame> {
+  fn top(&self) -> Option<NsFrame> {
     self.len.checked_sub(1).map(|i| self.stack[i as usize])
   }
   #[inline]
-  pub(crate) fn in_foreign(&self) -> bool {
+  fn in_foreign(&self) -> bool {
     self.overflow > 0 || self.top().is_some_and(NsFrame::is_foreign)
   }
   #[inline]
-  pub(crate) fn is_root(&self) -> bool {
+  fn is_root(&self) -> bool {
     self.len == 0 && self.overflow == 0
   }
   #[inline]
-  pub(crate) fn has_overflow(&self) -> bool {
+  fn has_overflow(&self) -> bool {
     self.overflow > 0
   }
   #[inline]
-  pub(crate) fn snapshot(&self) -> (u8, usize) {
+  fn snapshot(&self) -> (u8, usize) {
     (self.len, self.overflow)
   }
   #[inline]
-  pub(crate) fn restore(&mut self, (len, overflow): (u8, usize)) {
+  fn restore(&mut self, (len, overflow): (u8, usize)) {
     self.len = self.len.min(len);
     self.overflow = self.overflow.min(overflow);
   }
-  pub(crate) fn push(&mut self, frame: NsFrame) {
+  fn push(&mut self, frame: NsFrame) {
     let len = self.len as usize;
     if self.overflow == 0 && len < NS_STACK_CAP {
       self.stack[len] = frame;
@@ -108,7 +111,7 @@ impl NsStack {
       self.overflow = self.overflow.saturating_add(1);
     }
   }
-  pub(crate) fn pop(&mut self, frame: NsFrame) {
+  fn pop(&mut self, frame: NsFrame) {
     if self.overflow > 0 {
       if frame.is_foreign() {
         self.overflow -= 1;
@@ -134,7 +137,7 @@ impl NsStack {
       }
     }
   }
-  pub(crate) fn pop_foreign(&mut self) {
+  fn pop_foreign(&mut self) {
     self.overflow = 0;
     while self.top().is_some_and(NsFrame::is_foreign) {
       self.len -= 1;
@@ -143,20 +146,20 @@ impl NsStack {
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ScriptEsc(u8);
+struct ScriptEsc(u8);
 
 impl ScriptEsc {
-  pub(crate) const NONE: Self = Self(0);
-  pub(crate) const COMMENT_START: Self = Self(1);
-  pub(crate) const ESCAPED: Self = Self(3);
-  pub(crate) const DOUBLE: Self = Self(6);
-  pub(crate) const fn is_active(self) -> bool {
+  const NONE: Self = Self(0);
+  const COMMENT_START: Self = Self(1);
+  const ESCAPED: Self = Self(3);
+  const DOUBLE: Self = Self(6);
+  const fn is_active(self) -> bool {
     self.0 > 0
   }
-  pub(crate) const fn is_double(self) -> bool {
+  const fn is_double(self) -> bool {
     self.0 >= 6
   }
-  pub(crate) fn step(&mut self, bytes: &[u8]) {
+  fn step(&mut self, bytes: &[u8]) {
     if bytes.len() > 3 {
       self.0 = if self.0 >= 6 { 6 } else { 3 };
     }
@@ -173,7 +176,7 @@ impl ScriptEsc {
       };
     }
   }
-  pub(crate) fn on_gt(&mut self) {
+  fn on_gt(&mut self) {
     self.0 = match self.0 {
       1 | 2 | 5 | 8 => 0,
       6.. => 6,
@@ -183,13 +186,13 @@ impl ScriptEsc {
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CommentState(u8, u8);
+struct CommentState(u8, u8);
 
 impl CommentState {
-  pub(crate) fn reset_body(&mut self) {
+  fn reset_body(&mut self) {
     (self.0, self.1) = (2, 0);
   }
-  pub(crate) fn step(&mut self, bytes: &[u8]) {
+  fn step(&mut self, bytes: &[u8]) {
     if bytes.len() > 3 {
       self.reset_body();
     }
@@ -207,22 +210,22 @@ impl CommentState {
       }
     }
   }
-  pub(crate) fn on_gt(&mut self) -> bool {
+  fn on_gt(&mut self) -> bool {
     self.0 < 2 || self.1 >= 2 || {
       self.reset_body();
       false
     }
   }
-  pub(crate) const fn close_suffix(self) -> &'static str {
+  const fn close_suffix(self) -> &'static str {
     ["-->", "->", ">"][if self.1 >= 2 { 2 } else { self.1 as usize }]
   }
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CdataState(pub(crate) u8);
+struct CdataState(u8);
 
 impl CdataState {
-  pub(crate) fn step(&mut self, bytes: &[u8]) {
+  fn step(&mut self, bytes: &[u8]) {
     if bytes.len() > 2 {
       self.0 = 0;
     }
@@ -230,19 +233,19 @@ impl CdataState {
       self.0 = if c == b']' { (self.0 + 1).min(2) } else { 0 };
     }
   }
-  pub(crate) fn on_gt(&mut self) -> bool {
+  fn on_gt(&mut self) -> bool {
     self.0 >= 2 || {
       self.0 = 0;
       false
     }
   }
-  pub(crate) const fn close_suffix(self) -> &'static str {
+  const fn close_suffix(self) -> &'static str {
     ["]]>", "]>", ">"][if self.0 >= 2 { 2 } else { self.0 as usize }]
   }
 }
 
 #[inline]
-pub(crate) fn step_tag_attr_state(st: u8, c: u8) -> u8 {
+fn step_tag_attr_state(st: u8, c: u8) -> u8 {
   if c.is_ascii_whitespace() {
     match st {
       2 => 3,
@@ -436,7 +439,7 @@ pub fn find_closing_brace(text: &str) -> Option<usize> {
   None
 }
 
-pub(crate) enum TagScanStop {
+enum TagScanStop {
   Gt(usize, bool),
   Quote(usize, u8),
   Lt(usize),
@@ -464,7 +467,7 @@ fn find_tag_delim<const STOP_LT: bool, const STOP_BRACE: bool>(b: &[u8], p: usiz
 }
 
 #[inline(always)]
-pub(crate) fn scan_tag_unquoted_kernel<const STOP_LT: bool, const STOP_BRACE: bool>(b: &[u8], mut p: usize, st: &mut u8) -> TagScanStop {
+fn scan_tag_unquoted_kernel<const STOP_LT: bool, const STOP_BRACE: bool>(b: &[u8], mut p: usize, st: &mut u8) -> TagScanStop {
   while p < b.len() {
     if *st == 4 {
       if b[p].is_ascii_whitespace() {
@@ -877,7 +880,7 @@ impl CloseTagScan {
 
 fn scan_close_tag_inner(src: &str, tag: &str, exact: bool) -> CloseTagScan {
   let Some(rest) = src.strip_prefix("</") else { return CloseTagScan::NoMatch };
-  if !(if exact { rest.starts_with(tag) } else { has_ascii_prefix(rest, tag.as_bytes()) }) {
+  if !(if exact { rest.starts_with(tag) } else { rest.has_ascii_prefix(tag.as_bytes()) }) {
     return CloseTagScan::NoMatch;
   }
   let after = &rest[tag.len()..];
@@ -918,7 +921,7 @@ pub fn find_raw_tag_close(src: &str, tag: &str) -> Option<(usize, usize)> {
     } else if is_script && !esc.is_active() && src[pos..].starts_with("<!--") {
       (esc, i) = (ScriptEsc::COMMENT_START, pos + 4);
     } else if esc.is_double() {
-      if is_tag_match(&src[pos..], "</", b"script", false) {
+      if src[pos..].is_tag_match("</", b"script", false) {
         (esc, i) = (ScriptEsc::ESCAPED, pos + 8);
       } else {
         esc.step(b"<");
@@ -928,7 +931,7 @@ pub fn find_raw_tag_close(src: &str, tag: &str) -> Option<(usize, usize)> {
       match scan_close_tag_inner(&src[pos..], tag, false) {
         CloseTagScan::Matched(len) => return Some((pos, pos + len)),
         CloseTagScan::NoGt => return None,
-        CloseTagScan::NoMatch if is_script && esc.is_active() && is_tag_match(&src[pos..], "<", b"script", false) => (esc, i) = (ScriptEsc::DOUBLE, pos + 7),
+        CloseTagScan::NoMatch if is_script && esc.is_active() && src[pos..].is_tag_match("<", b"script", false) => (esc, i) = (ScriptEsc::DOUBLE, pos + 7),
         CloseTagScan::NoMatch => {
           if esc.is_active() {
             esc.step(b"<");
@@ -971,7 +974,7 @@ fn is_foreign_breakout_start(tag: &str, attrs: &str) -> bool {
     return attrs_match(attrs, |name, _| name.eq_ignore_ascii_case("color") || name.eq_ignore_ascii_case("face") || name.eq_ignore_ascii_case("size"));
   }
   let mut buf = [0; 16];
-  let Some(low) = lower_ascii(tag, &mut buf) else { return false };
+  let Some(low) = tag.lower_ascii(&mut buf) else { return false };
   FOREIGN_BREAKOUT_TAGS.contains(&low)
 }
 
@@ -1109,7 +1112,7 @@ fn scan_html_data<T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize,
         {
           return Some(hit);
         }
-        let flags = classify_tag(tag);
+        let flags = TagFlags::classify(tag);
         if flags.is_special_tmpl() {
           if flags.is_rawtext_or_rcdata() {
             if flags.is_plaintext() {
@@ -1140,56 +1143,63 @@ fn scan_html_data<T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize,
   None
 }
 
-/// Returns the byte offset immediately after a leading `<!DOCTYPE ...>` declaration
-/// (skipping leading UTF-8 BOM, ASCII whitespace, and HTML comments), or `0` if none is found.
-pub(crate) fn find_doctype_end(src: &str) -> usize {
-  let mut i = if src.starts_with('\u{feff}') { 3 } else { 0 };
-  let b = src.as_bytes();
-  loop {
-    while i < b.len() && b[i].is_ascii_whitespace() {
-      i += 1;
+pub(crate) trait HtmlRootScanExt {
+  fn find_doctype_end(&self) -> usize;
+  fn find_head_close(&self) -> Option<usize>;
+  fn find_root_open_tags(&self, want_html: bool, want_body: bool) -> (Option<TagAttrSpan>, Option<TagAttrSpan>);
+}
+impl HtmlRootScanExt for str {
+  /// Returns the byte offset immediately after a leading `<!DOCTYPE ...>` declaration
+  /// (skipping leading UTF-8 BOM, ASCII whitespace, and HTML comments), or `0` if none is found.
+  fn find_doctype_end(&self) -> usize {
+    let mut i = if self.starts_with('\u{feff}') { 3 } else { 0 };
+    let b = self.as_bytes();
+    loop {
+      while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+      }
+      let rest = &self[i..];
+      if rest.starts_with("<!--") {
+        let Some(len) = scan_markup_decl(rest) else { return 0 };
+        i += len;
+      } else if rest.has_ascii_prefix(b"<!doctype") && rest.as_bytes().get(9).is_some_and(|&c| c.is_ascii_whitespace() || c == b'>') {
+        return scan_markup_decl(rest).map_or(0, |len| i + len);
+      } else {
+        return 0;
+      }
     }
-    let rest = &src[i..];
-    if rest.starts_with("<!--") {
-      let Some(len) = scan_markup_decl(rest) else { return 0 };
-      i += len;
-    } else if has_ascii_prefix(rest, b"<!doctype") && rest.as_bytes().get(9).is_some_and(|&c| c.is_ascii_whitespace() || c == b'>') {
-      return scan_markup_decl(rest).map_or(0, |len| i + len);
-    } else {
-      return 0;
-    }
+  }
+
+  /// Finds the first real `</head>` closing tag in HTML data context, skipping HTML comments,
+  /// markup declarations, quoted attribute values, and rawtext/RCDATA elements (`<script>`, `<style>`,
+  /// `<textarea>`, `<title>`, `<xmp>`, `<iframe>`, `<noembed>`, `<noframes>`, `<noscript>`, `<plaintext>`).
+  fn find_head_close(&self) -> Option<usize> {
+    scan_html_data(self, |is_open, tag, pos, _, _| (!is_open && TagFlags::classify(tag).is_head()).then_some(pos))
+  }
+
+  /// Finds the attribute spans `(attr_start, attr_end)` of the first real `<html>` and `<body>`
+  /// opening tags in HTML data context.
+  fn find_root_open_tags(&self, want_html: bool, want_body: bool) -> (Option<TagAttrSpan>, Option<TagAttrSpan>) {
+    let (mut html_span, mut body_span) = (None, None);
+    let _ = scan_html_data(self, |is_open, tag, _, attr_start, attr_end| {
+      if is_open {
+        let flags = TagFlags::classify(tag);
+        if want_html && html_span.is_none() && flags.is_html() {
+          html_span = Some((attr_start, attr_end));
+        } else if want_body && body_span.is_none() && flags.is_body() {
+          body_span = Some((attr_start, attr_end));
+        }
+        if (!want_html || html_span.is_some()) && (!want_body || body_span.is_some()) {
+          return Some(());
+        }
+      }
+      None
+    });
+    (html_span, body_span)
   }
 }
 
-/// Finds the first real `</head>` closing tag in HTML data context, skipping HTML comments,
-/// markup declarations, quoted attribute values, and rawtext/RCDATA elements (`<script>`, `<style>`,
-/// `<textarea>`, `<title>`, `<xmp>`, `<iframe>`, `<noembed>`, `<noframes>`, `<noscript>`, `<plaintext>`).
-pub(crate) fn find_head_close(src: &str) -> Option<usize> {
-  scan_html_data(src, |is_open, tag, pos, _, _| (!is_open && classify_tag(tag).is_head()).then_some(pos))
-}
-
-pub(crate) type TagAttrSpan = (usize, usize);
-
-/// Finds the attribute spans `(attr_start, attr_end)` of the first real `<html>` and `<body>`
-/// opening tags in HTML data context.
-pub(crate) fn find_root_open_tags(src: &str, want_html: bool, want_body: bool) -> (Option<TagAttrSpan>, Option<TagAttrSpan>) {
-  let (mut html_span, mut body_span) = (None, None);
-  let _ = scan_html_data(src, |is_open, tag, _, attr_start, attr_end| {
-    if is_open {
-      let flags = classify_tag(tag);
-      if want_html && html_span.is_none() && flags.is_html() {
-        html_span = Some((attr_start, attr_end));
-      } else if want_body && body_span.is_none() && flags.is_body() {
-        body_span = Some((attr_start, attr_end));
-      }
-      if (!want_html || html_span.is_some()) && (!want_body || body_span.is_some()) {
-        return Some(());
-      }
-    }
-    None
-  });
-  (html_span, body_span)
-}
+type TagAttrSpan = (usize, usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HtmlAttr<'a> {
