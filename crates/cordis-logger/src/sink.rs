@@ -501,8 +501,9 @@ mod backend {
       }
     }
     pub(super) fn shutdown(&self) {
-      if let ConsoleWorker::Shared { wrote, .. } = &self.0 {
-        Self::with_stdio_worker(wrote, WorkerHandle::flush_nonblocking);
+      match &self.0 {
+        ConsoleWorker::Shared { wrote, .. } => Self::with_stdio_worker(wrote, WorkerHandle::flush_nonblocking),
+        ConsoleWorker::Dedicated(worker) => worker.shutdown(),
       }
     }
   }
