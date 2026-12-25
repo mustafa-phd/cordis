@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cordis_integrity::codec::PostcardDecodeError;
 use serde::{Deserialize, Serialize};
@@ -52,16 +53,21 @@ impl<T: Into<LogValue>> From<Option<T>> for LogValue {
 
 pub(crate) type BindingsArc = Arc<BTreeMap<String, LogValue>>;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct Bindings {
   parent: Option<BindingsArc>,
   overlay: Vec<(String, LogValue)>,
-  len: usize,
+  len: AtomicUsize,
+}
+impl Clone for Bindings {
+  fn clone(&self) -> Self {
+    Self { parent: self.parent.clone(), overlay: self.overlay.clone(), len: AtomicUsize::new(self.len.load(Ordering::Relaxed)) }
+  }
 }
 impl Bindings {
   pub fn from_parent(parent: BindingsArc) -> Self {
     let len = parent.len();
-    if len == 0 { Self::default() } else { Self { parent: Some(parent), overlay: Vec::new(), len } }
+    if len == 0 { Self::default() } else { Self { parent: Some(parent), overlay: Vec::new(), len: AtomicUsize::new(len) } }
   }
   pub(crate) fn with_overlay<K: Into<String>>(parent: Option<BindingsArc>, extra: impl IntoIterator<Item = (K, LogValue)>) -> Self {
     let parent = parent.filter(|p| !p.is_empty());
@@ -76,6 +82,34 @@ impl Bindings {
           items.swap_remove(0);
         }
       },
+      n if n <= 16 => {
+        let mut has_dup = false;
+        for i in 1..n {
+          let mut j = i;
+          while j > 0 {
+            match items[j - 1].0.cmp(&items[j].0) {
+              std::cmp::Ordering::Greater => {
+                items.swap(j - 1, j);
+                j -= 1;
+              }
+              std::cmp::Ordering::Equal => {
+                has_dup = true;
+                break;
+              }
+              std::cmp::Ordering::Less => break,
+            }
+          }
+        }
+        if has_dup {
+          items.dedup_by(|later, earlier| {
+            let eq = later.0 == earlier.0;
+            if eq {
+              std::mem::swap(earlier, later);
+            }
+            eq
+          });
+        }
+      }
       _ => {
         items.sort_by(|a, b| a.0.cmp(&b.0));
         items.dedup_by(|later, earlier| {
@@ -87,11 +121,8 @@ impl Bindings {
         });
       }
     }
-    let len = match parent.as_deref() {
-      None => items.len(),
-      Some(p) => p.len() + items.iter().filter(|(k, _)| !p.contains_key(k.as_str())).count(),
-    };
-    Self { parent, overlay: items, len }
+    let len = if parent.is_none() { items.len() } else { usize::MAX };
+    Self { parent, overlay: items, len: AtomicUsize::new(len) }
   }
   pub(crate) fn try_for_each_entry<E>(&self, mut f: impl FnMut(&str, &LogValue) -> Result<(), E>) -> Result<(), E> {
     let Some(parent) = self.parent.as_deref() else {
@@ -155,39 +186,74 @@ impl Bindings {
     }
     self.parent.as_deref().and_then(|p| p.get(key))
   }
+  #[inline]
+  pub(crate) fn len_hint(&self) -> usize {
+    self.parent.as_deref().map_or(0, BTreeMap::len) + self.overlay.len()
+  }
+  #[inline]
   pub fn is_empty(&self) -> bool {
-    self.len == 0
+    self.parent.is_none() && self.overlay.is_empty()
   }
+  #[inline]
   pub fn len(&self) -> usize {
-    self.len
+    let cached = self.len.load(Ordering::Relaxed);
+    if cached != usize::MAX {
+      return cached;
+    }
+    self.compute_len()
   }
+  #[cold]
+  fn compute_len(&self) -> usize {
+    let computed = match self.parent.as_deref() {
+      None => self.overlay.len(),
+      Some(p) => p.len() + self.overlay.iter().filter(|(k, _)| !p.contains_key(k.as_str())).count(),
+    };
+    self.len.store(computed, Ordering::Relaxed);
+    computed
+  }
+  #[inline]
   pub fn iter(&self) -> BindingsIter<'_> {
-    BindingsIter { parent: self.parent.as_deref().map(|p| p.iter().peekable()), overlay: self.overlay.iter().peekable() }
+    let mut parent = self.parent.as_deref().map(BTreeMap::iter);
+    let p_cur = parent.as_mut().and_then(Iterator::next).map(|(k, v)| (k.as_str(), v));
+    BindingsIter { parent, p_cur, overlay: &self.overlay }
   }
 }
 
 pub struct BindingsIter<'a> {
-  parent: Option<std::iter::Peekable<std::collections::btree_map::Iter<'a, String, LogValue>>>,
-  overlay: std::iter::Peekable<std::slice::Iter<'a, (String, LogValue)>>,
+  parent: Option<std::collections::btree_map::Iter<'a, String, LogValue>>,
+  p_cur: Option<(&'a str, &'a LogValue)>,
+  overlay: &'a [(String, LogValue)],
 }
 impl<'a> Iterator for BindingsIter<'a> {
   type Item = (&'a str, &'a LogValue);
+  #[inline]
   fn next(&mut self) -> Option<Self::Item> {
-    let p_peek = self.parent.as_mut().and_then(std::iter::Peekable::peek);
-    match (p_peek, self.overlay.peek()) {
-      (Some(&(pk, _)), Some(&(ok, _))) => match pk.as_str().cmp(ok.as_str()) {
-        std::cmp::Ordering::Less => self.parent.as_mut().and_then(Iterator::next).map(|(k, v)| (k.as_str(), v)),
-        std::cmp::Ordering::Greater => self.overlay.next().map(|(k, v)| (k.as_str(), v)),
-        std::cmp::Ordering::Equal => {
-          if let Some(p) = self.parent.as_mut() {
-            let _ = p.next();
-          }
-          self.overlay.next().map(|(k, v)| (k.as_str(), v))
-        }
-      },
-      (Some(_), None) => self.parent.as_mut().and_then(Iterator::next).map(|(k, v)| (k.as_str(), v)),
-      (None, Some(_)) => self.overlay.next().map(|(k, v)| (k.as_str(), v)),
-      (None, None) => None,
+    if self.overlay.is_empty() {
+      if let Some(p) = self.p_cur.take() {
+        return Some(p);
+      }
+      return self.parent.as_mut()?.next().map(|(k, v)| (k.as_str(), v));
+    }
+    let Some((pk, pv)) = self.p_cur else {
+      let (first, rest) = self.overlay.split_first()?;
+      self.overlay = rest;
+      return Some((first.0.as_str(), &first.1));
+    };
+    let (ok, ov) = (&self.overlay[0].0, &self.overlay[0].1);
+    match pk.cmp(ok.as_str()) {
+      std::cmp::Ordering::Less => {
+        self.p_cur = self.parent.as_mut().and_then(Iterator::next).map(|(k, v)| (k.as_str(), v));
+        Some((pk, pv))
+      }
+      std::cmp::Ordering::Greater => {
+        self.overlay = &self.overlay[1..];
+        Some((ok.as_str(), ov))
+      }
+      std::cmp::Ordering::Equal => {
+        self.p_cur = self.parent.as_mut().and_then(Iterator::next).map(|(k, v)| (k.as_str(), v));
+        self.overlay = &self.overlay[1..];
+        Some((ok.as_str(), ov))
+      }
     }
   }
 }
@@ -200,11 +266,11 @@ impl<'a> IntoIterator for &'a Bindings {
 }
 impl PartialEq for Bindings {
   fn eq(&self, other: &Self) -> bool {
-    if self.len != other.len {
-      return false;
-    }
-    if self.len == 0 {
+    if self.is_empty() && other.is_empty() {
       return true;
+    }
+    if self.len() != other.len() {
+      return false;
     }
     if self.overlay.is_empty() && other.overlay.is_empty() {
       return match (&self.parent, &other.parent) {
@@ -234,7 +300,7 @@ impl<K: Into<String>> FromIterator<(K, LogValue)> for Bindings {
 impl Serialize for Bindings {
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
     use serde::ser::SerializeMap as _;
-    let mut map = serializer.serialize_map(Some(self.len))?;
+    let mut map = serializer.serialize_map(Some(self.len()))?;
     self.try_for_each_entry(|k, v| map.serialize_entry(k, v))?;
     map.end()
   }

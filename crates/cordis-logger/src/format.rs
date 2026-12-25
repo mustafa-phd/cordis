@@ -26,7 +26,36 @@ impl OutputFormat {
 
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
-const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+
+#[inline]
+const fn swar_has_byte(w: u64, b: u8) -> u64 {
+  let x = w ^ (b as u64 * SWAR_LO);
+  x.wrapping_sub(SWAR_LO) & !x & SWAR_HI
+}
+
+#[inline]
+const fn swar_has_pretty_trigger(w: u64) -> bool {
+  let range = w | w.wrapping_sub(0x21 * SWAR_LO) | w.wrapping_add(SWAR_LO);
+  let specials = swar_has_byte(w, b'"') | swar_has_byte(w, b'=') | swar_has_byte(w, b'\\');
+  ((range | specials) & SWAR_HI) != 0
+}
+
+#[inline]
+const fn swar_has_pretty_escape(w: u64) -> bool {
+  let range = w | w.wrapping_sub(0x20 * SWAR_LO) | w.wrapping_add(SWAR_LO);
+  let specials = swar_has_byte(w, b'"') | swar_has_byte(w, b'\\');
+  ((range | specials) & SWAR_HI) != 0
+}
+
+#[cfg(feature = "json")]
+#[inline]
+const fn swar_has_utf8_ctrl_lead(w: u64) -> bool {
+  (swar_has_byte(w, 0xC2) | swar_has_byte(w, 0xD8) | swar_has_byte(w, 0xE2)) != 0
+}
 
 #[inline]
 fn push_u64(buf: &mut Vec<u8>, mut n: u64) {
@@ -152,6 +181,7 @@ const PRETTY_ESCAPE_SCAN: [u8; 256] = {
   t
 };
 
+#[inline]
 fn push_sanitized(out: &mut Vec<u8>, input: &str) {
   if input.is_empty() {
     out.extend_from_slice(b"\"\"");
@@ -159,6 +189,13 @@ fn push_sanitized(out: &mut Vec<u8>, input: &str) {
   }
   let bytes = input.as_bytes();
   let mut idx = 0;
+  let (chunks, _) = bytes.as_chunks::<8>();
+  for chunk in chunks {
+    if swar_has_pretty_trigger(u64::from_ne_bytes(*chunk)) {
+      break;
+    }
+    idx += 8;
+  }
   let first = loop {
     if idx >= bytes.len() {
       out.extend_from_slice(bytes);
@@ -183,6 +220,18 @@ fn push_sanitized(out: &mut Vec<u8>, input: &str) {
   let mut start = 0usize;
   let mut i = first;
   while i < bytes.len() {
+    if bytes.len() - i >= 8 {
+      let (esc_chunks, _) = bytes[i..].as_chunks::<8>();
+      for chunk in esc_chunks {
+        if swar_has_pretty_escape(u64::from_ne_bytes(*chunk)) {
+          break;
+        }
+        i += 8;
+      }
+      if i >= bytes.len() {
+        break;
+      }
+    }
     let b = bytes[i];
     let cls = PRETTY_ESCAPE_SCAN[b as usize];
     if cls == 0 {
@@ -219,6 +268,7 @@ fn push_sanitized(out: &mut Vec<u8>, input: &str) {
   out.push(b'"');
 }
 
+#[inline]
 fn write_val_pretty(out: &mut Vec<u8>, v: &LogValue) {
   match v {
     LogValue::String(s) => push_sanitized(out, s),
@@ -232,36 +282,36 @@ fn write_val_pretty(out: &mut Vec<u8>, v: &LogValue) {
   }
 }
 
-fn write_pretty(out: &mut Vec<u8>, msg: &Message, timestamps: bool, ansi: bool) {
+#[inline]
+fn write_pretty(scratch: &mut EncodeScratch, msg: &Message, timestamps: bool, ansi: bool) {
+  scratch.buf.reserve(64 + msg.name.len() + msg.args.len() * 24 + msg.bindings.len_hint() * 32);
   if timestamps {
-    let day_ms = (msg.ts % 86_400_000) as u32;
-    let (secs, ms) = (day_ms / 1_000, day_ms % 1_000);
-    let (h, m, s) = ((secs / 3_600) as usize, ((secs % 3_600) / 60) as usize, (secs % 60) as usize);
-    let ms_hi = (ms / 100) as u8;
-    let ms_lo = ((ms % 100) as usize) * 2;
-    let ts_bytes = [
-      DEC_DIGITS_LUT[h * 2],
-      DEC_DIGITS_LUT[h * 2 + 1],
-      b':',
-      DEC_DIGITS_LUT[m * 2],
-      DEC_DIGITS_LUT[m * 2 + 1],
-      b':',
-      DEC_DIGITS_LUT[s * 2],
-      DEC_DIGITS_LUT[s * 2 + 1],
-      b'.',
-      b'0' + ms_hi,
-      DEC_DIGITS_LUT[ms_lo],
-      DEC_DIGITS_LUT[ms_lo + 1],
-    ];
-    if ansi {
-      out.extend_from_slice(b"\x1b[2m");
-      out.extend_from_slice(&ts_bytes);
-      out.extend_from_slice(b"\x1b[0m ");
+    let ts = msg.ts;
+    let ms = if ts >= scratch.last_sec_start && ts < scratch.last_sec_end {
+      (ts - scratch.last_sec_start) as u32
     } else {
-      out.extend_from_slice(&ts_bytes);
-      out.push(b' ');
+      let day_ms = (ts % 86_400_000) as u32;
+      let (secs, ms) = (day_ms / 1_000, day_ms % 1_000);
+      let (h, m, s) = ((secs / 3_600) as usize, ((secs % 3_600) / 60) as usize, (secs % 60) as usize);
+      scratch.last_hms = [DEC_DIGITS_LUT[h * 2], DEC_DIGITS_LUT[h * 2 + 1], b':', DEC_DIGITS_LUT[m * 2], DEC_DIGITS_LUT[m * 2 + 1], b':', DEC_DIGITS_LUT[s * 2], DEC_DIGITS_LUT[s * 2 + 1]];
+      let start = ts - u64::from(ms);
+      scratch.last_sec_start = start;
+      scratch.last_sec_end = start.saturating_add(1_000);
+      ms
+    };
+    let hms = scratch.last_hms;
+    let ms_hi = b'0' + (ms / 100) as u8;
+    let ms_lo = ((ms % 100) as usize) * 2;
+    let (m1, m2) = (DEC_DIGITS_LUT[ms_lo], DEC_DIGITS_LUT[ms_lo + 1]);
+    if ansi {
+      let ts_ansi = [b'\x1b', b'[', b'2', b'm', hms[0], hms[1], hms[2], hms[3], hms[4], hms[5], hms[6], hms[7], b'.', ms_hi, m1, m2, b'\x1b', b'[', b'0', b'm', b' '];
+      scratch.buf.extend_from_slice(&ts_ansi);
+    } else {
+      let ts_plain = [hms[0], hms[1], hms[2], hms[3], hms[4], hms[5], hms[6], hms[7], b'.', ms_hi, m1, m2, b' '];
+      scratch.buf.extend_from_slice(&ts_plain);
     }
   }
+  let out = &mut scratch.buf;
   out.extend_from_slice(msg.kind.pretty_badge(ansi).as_bytes());
   push_sanitized(out, &msg.name);
   out.push(b' ');
@@ -283,11 +333,10 @@ fn write_pretty(out: &mut Vec<u8>, msg: &Message, timestamps: bool, ansi: bool) 
 mod json_ser {
   use std::io;
 
-  use serde::ser::{Error as _, SerializeMap as _, SerializeSeq as _, SerializeStruct as _};
-  use serde::{Serialize, Serializer};
+  use serde::Serializer as _;
 
-  use super::{HEX_LOWER, Utf8Control, encode_u_brace, match_utf8_control};
-  use crate::message::{Bindings, LogValue, Message};
+  use super::{HEX_LOWER, Utf8Control, encode_u_brace, match_utf8_control, push_i64, push_u64, swar_has_utf8_ctrl_lead};
+  use crate::message::{LogValue, Message};
 
   struct SanitizingJsonFormatter;
   impl serde_json::ser::Formatter for SanitizingJsonFormatter {
@@ -300,6 +349,18 @@ mod json_ser {
       let mut start = 0usize;
       let mut i = 0usize;
       while i < bytes.len() {
+        if bytes.len() - i >= 8 {
+          let (chunks, _) = bytes[i..].as_chunks::<8>();
+          for chunk in chunks {
+            if swar_has_utf8_ctrl_lead(u64::from_ne_bytes(*chunk)) {
+              break;
+            }
+            i += 8;
+          }
+          if i >= bytes.len() {
+            break;
+          }
+        }
         let b = bytes[i];
         if matches!(b, 0xC2 | 0xD8 | 0xE2) {
           if let Some((ctrl, width)) = match_utf8_control(bytes, i, false) {
@@ -331,72 +392,103 @@ mod json_ser {
     }
   }
 
-  struct JsonLogValue<'a>(&'a LogValue);
-  impl Serialize for JsonLogValue<'_> {
-    #[inline]
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-      match self.0 {
-        LogValue::String(s) => serializer.serialize_str(s),
-        LogValue::Int(n) => serializer.serialize_i64(*n),
-        LogValue::Uint(n) => serializer.serialize_u64(*n),
-        LogValue::Float(f) => {
-          if !f.is_finite() {
-            return Err(S::Error::custom("cannot serialize non-finite float to JSON"));
-          }
-          serializer.serialize_f64(*f)
+  #[inline]
+  fn is_clean_json_ascii(bytes: &[u8]) -> bool {
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+      if super::swar_has_pretty_escape(u64::from_ne_bytes(*chunk)) {
+        return false;
+      }
+    }
+    for &b in rem {
+      if b < 0x20 || b == b'"' || b == b'\\' || b >= 0x7F {
+        return false;
+      }
+    }
+    true
+  }
+
+  #[inline]
+  fn write_json_str(out: &mut Vec<u8>, s: &str) -> Result<(), String> {
+    let bytes = s.as_bytes();
+    if is_clean_json_ascii(bytes) {
+      out.push(b'"');
+      out.extend_from_slice(bytes);
+      out.push(b'"');
+      return Ok(());
+    }
+    let mut ser = serde_json::Serializer::with_formatter(&mut *out, SanitizingJsonFormatter);
+    ser.serialize_str(s).map_err(|e| e.to_string())
+  }
+
+  #[inline]
+  fn write_json_val(out: &mut Vec<u8>, v: &LogValue) -> Result<(), String> {
+    match v {
+      LogValue::String(s) => write_json_str(out, s),
+      LogValue::Int(n) => {
+        push_i64(out, *n);
+        Ok(())
+      }
+      LogValue::Uint(n) => {
+        push_u64(out, *n);
+        Ok(())
+      }
+      LogValue::Float(f) => {
+        if !f.is_finite() {
+          return Err("cannot serialize non-finite float to JSON".into());
         }
-        LogValue::Bool(b) => serializer.serialize_bool(*b),
-        LogValue::Null => serializer.serialize_unit(),
+        let mut ser = serde_json::Serializer::with_formatter(&mut *out, SanitizingJsonFormatter);
+        ser.serialize_f64(*f).map_err(|e| e.to_string())
       }
-    }
-  }
-
-  struct JsonArgs<'a>(&'a [LogValue]);
-  impl Serialize for JsonArgs<'_> {
-    #[inline]
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-      let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-      for v in self.0 {
-        seq.serialize_element(&JsonLogValue(v))?;
+      LogValue::Bool(b) => {
+        out.extend_from_slice(if *b { b"true" } else { b"false" });
+        Ok(())
       }
-      seq.end()
-    }
-  }
-
-  struct JsonBindings<'a>(&'a Bindings);
-  impl Serialize for JsonBindings<'_> {
-    #[inline]
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-      let mut map = serializer.serialize_map(Some(self.0.len()))?;
-      self.0.try_for_each_entry(|k, v| map.serialize_entry(k, &JsonLogValue(v)))?;
-      map.end()
-    }
-  }
-
-  struct JsonMessage<'a>(&'a Message);
-  impl Serialize for JsonMessage<'_> {
-    #[inline]
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-      let mut st = serializer.serialize_struct("Message", 7)?;
-      st.serialize_field("sn", &self.0.sn)?;
-      st.serialize_field("ts", &self.0.ts)?;
-      st.serialize_field("name", self.0.name.as_ref())?;
-      st.serialize_field("type", &self.0.kind)?;
-      st.serialize_field("level", &self.0.level)?;
-      st.serialize_field("args", &JsonArgs(&self.0.args))?;
-      st.serialize_field("bindings", &JsonBindings(&self.0.bindings))?;
-      st.end()
+      LogValue::Null => {
+        out.extend_from_slice(b"null");
+        Ok(())
+      }
     }
   }
 
   pub(super) fn write_json_record(out: &mut Vec<u8>, msg: &Message) -> Result<(), String> {
-    let mut ser = serde_json::Serializer::with_formatter(&mut *out, SanitizingJsonFormatter);
-    if let Err(e) = JsonMessage(msg).serialize(&mut ser) {
+    out.reserve(128 + msg.name.len() + msg.args.len() * 24 + msg.bindings.len_hint() * 32);
+    let res = (|| -> Result<(), String> {
+      out.extend_from_slice(b"{\"sn\":");
+      push_u64(out, msg.sn);
+      out.extend_from_slice(b",\"ts\":");
+      push_u64(out, msg.ts);
+      out.extend_from_slice(b",\"name\":");
+      write_json_str(out, &msg.name)?;
+      out.extend_from_slice(b",\"type\":\"");
+      out.extend_from_slice(msg.kind.as_str().as_bytes());
+      out.extend_from_slice(b"\",\"level\":");
+      push_u64(out, u64::from(msg.level));
+      out.extend_from_slice(b",\"args\":[");
+      for (i, v) in msg.args.iter().enumerate() {
+        if i > 0 {
+          out.push(b',');
+        }
+        write_json_val(out, v)?;
+      }
+      out.extend_from_slice(b"],\"bindings\":{");
+      let mut first = true;
+      msg.bindings.try_for_each_entry(|k, v| {
+        if !first {
+          out.push(b',');
+        }
+        first = false;
+        write_json_str(out, k)?;
+        out.push(b':');
+        write_json_val(out, v)
+      })?;
+      out.extend_from_slice(b"}}\n");
+      Ok(())
+    })();
+    if res.is_err() {
       out.clear();
-      return Err(e.to_string());
     }
-    out.push(b'\n');
-    Ok(())
+    res
   }
 }
 
@@ -422,10 +514,13 @@ impl fmt::Write for Utf8Buf<'_> {
 
 pub(crate) struct EncodeScratch {
   pub(crate) buf: Vec<u8>,
+  last_sec_start: u64,
+  last_sec_end: u64,
+  last_hms: [u8; 8],
 }
 impl EncodeScratch {
   pub(crate) fn new(cap: usize) -> Self {
-    Self { buf: Vec::with_capacity(cap) }
+    Self { buf: Vec::with_capacity(cap), last_sec_start: 0, last_sec_end: 0, last_hms: *b"00:00:00" }
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn maybe_shrink(&mut self, max_retain: usize) {
@@ -437,54 +532,54 @@ impl EncodeScratch {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn with_encoded_json<R>(msg: &Message, f: impl FnOnce(&[u8]) -> Result<R, String>) -> Result<R, String> {
-  #[cfg(feature = "json")]
-  {
-    use std::cell::RefCell;
-    const CALLER_BUF_MAX_RETAIN: usize = 64 * 1024;
-    thread_local! {
-      static JSON_SCRATCH: RefCell<EncodeScratch> = const { RefCell::new(EncodeScratch { buf: Vec::new() }) };
+pub(crate) fn with_encoded_record<R>(opts: FormatOptions, msg: &Message, f: impl FnOnce(&[u8]) -> Result<R, String>) -> Result<R, String> {
+  use std::cell::RefCell;
+  const CALLER_BUF_MAX_RETAIN: usize = 64 * 1024;
+  thread_local! {
+    static ENCODE_SCRATCH: RefCell<EncodeScratch> = const { RefCell::new(EncodeScratch { buf: Vec::new(), last_sec_start: 0, last_sec_end: 0, last_hms: *b"00:00:00" }) };
+  }
+  ENCODE_SCRATCH.with(|cell| {
+    if let Ok(mut scratch) = cell.try_borrow_mut() {
+      encode_record_into(opts, msg, &mut scratch)?;
+      let res = f(&scratch.buf);
+      scratch.maybe_shrink(CALLER_BUF_MAX_RETAIN);
+      res
+    } else {
+      let mut scratch = EncodeScratch::new(256);
+      encode_record_into(opts, msg, &mut scratch)?;
+      f(&scratch.buf)
     }
-    JSON_SCRATCH.with(|cell| {
-      if let Ok(mut scratch) = cell.try_borrow_mut() {
-        scratch.buf.clear();
-        json_ser::write_json_record(&mut scratch.buf, msg)?;
-        let res = f(&scratch.buf);
-        scratch.maybe_shrink(CALLER_BUF_MAX_RETAIN);
-        res
-      } else {
-        let mut buf = Vec::with_capacity(256);
-        json_ser::write_json_record(&mut buf, msg)?;
-        f(&buf)
-      }
-    })
-  }
-  #[cfg(not(feature = "json"))]
-  {
-    let _ = (msg, f);
-    Err("json output format requires the `json` feature".into())
-  }
+  })
 }
 
-pub(crate) fn encode_record_into(opts: FormatOptions, msg: &Message, scratch: &mut EncodeScratch) -> Result<(), String> {
-  scratch.buf.clear();
+pub(crate) fn encode_record_append(opts: FormatOptions, msg: &Message, scratch: &mut EncodeScratch) -> Result<(), String> {
   match opts.format {
     OutputFormat::Pretty => {
-      write_pretty(&mut scratch.buf, msg, opts.timestamps, opts.ansi);
+      write_pretty(scratch, msg, opts.timestamps, opts.ansi);
       scratch.buf.push(b'\n');
     }
     #[cfg(feature = "json")]
     OutputFormat::Json => {
-      json_ser::write_json_record(&mut scratch.buf, msg)?;
+      let base = scratch.buf.len();
+      if let Err(e) = json_ser::write_json_record(&mut scratch.buf, msg) {
+        scratch.buf.truncate(base);
+        return Err(e);
+      }
     }
     #[cfg(not(feature = "json"))]
     OutputFormat::Json => return Err("json output format requires the `json` feature".into()),
     OutputFormat::Postcard => {
+      let base = scratch.buf.len();
       scratch.buf.extend_from_slice(&[0u8; 4]);
       scratch.buf = postcard::to_extend(msg, std::mem::take(&mut scratch.buf)).map_err(|e| e.to_string())?;
-      let len = u32::try_from(scratch.buf.len() - 4).map_err(|_| "postcard frame > u32".to_owned())?;
-      scratch.buf[..4].copy_from_slice(&len.to_be_bytes());
+      let len = u32::try_from(scratch.buf.len() - base - 4).map_err(|_| "postcard frame > u32".to_owned())?;
+      scratch.buf[base..base + 4].copy_from_slice(&len.to_be_bytes());
     }
   }
   Ok(())
+}
+
+pub(crate) fn encode_record_into(opts: FormatOptions, msg: &Message, scratch: &mut EncodeScratch) -> Result<(), String> {
+  scratch.buf.clear();
+  encode_record_append(opts, msg, scratch)
 }
