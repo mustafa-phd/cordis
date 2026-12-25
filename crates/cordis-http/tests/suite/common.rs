@@ -763,10 +763,18 @@ where
   let accepted_conns = Arc::new(AtomicUsize::new(0));
   let (conns_srv, handler) = (Arc::clone(&accepted_conns), Arc::new(handler));
   let handle = tokio::spawn(async move {
+    let mut consecutive_transient_errs = 0usize;
     loop {
       let (socket, _) = match listener.accept().await {
-        Ok(conn) => conn,
+        Ok(conn) => {
+          consecutive_transient_errs = 0;
+          conn
+        }
         Err(err) if is_transient_accept_error(&err) => {
+          consecutive_transient_errs += 1;
+          if consecutive_transient_errs > 64 {
+            break;
+          }
           tokio::task::yield_now().await;
           continue;
         }
