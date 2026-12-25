@@ -977,15 +977,19 @@ pub const WASI_HTTP_TYPES_IMPORT_DECL: &str = r#"
     (export "future-incoming-response" (type $fut-resp (sub resource)))
 
     (export "[constructor]fields" (func (result (own $fields))))
+    (export "[method]fields.has" (func (param "self" (borrow $fields)) (param "name" string) (result bool)))
     (export "[method]fields.append" (func (param "self" (borrow $fields)) (param "name" string) (param "value" (list u8)) (result (result (error $he)))))
+    (export "[method]fields.clone" (func (param "self" (borrow $fields)) (result (own $fields))))
     (export "[constructor]outgoing-response" (func (param "headers" (own $fields)) (result (own $out-resp))))
     (export "[method]outgoing-response.set-status-code" (func (param "self" (borrow $out-resp)) (param "status-code" u16) (result (result))))
+    (export "[method]outgoing-response.headers" (func (param "self" (borrow $out-resp)) (result (own $fields))))
     (export "[method]outgoing-response.body" (func (param "self" (borrow $out-resp)) (result (result (own $out-body)))))
     (export "[method]outgoing-body.write" (func (param "self" (borrow $out-body)) (result (result (own $os)))))
     (export "[static]outgoing-body.finish" (func (param "this" (own $out-body)) (param "trailers" (option (own $fields))) (result (result (error $ec)))))
     (export "[static]response-outparam.set" (func (param "param" (own $resp-out)) (param "response" (result (own $out-resp) (error $ec)))))
     (export "[constructor]outgoing-request" (func (param "headers" (own $fields)) (result (own $out-req))))
     (export "[method]incoming-request.scheme" (func (param "self" (borrow $inc-req)) (result (option $scheme))))
+    (export "[method]incoming-request.headers" (func (param "self" (borrow $inc-req)) (result (own $fields))))
     (export "[method]outgoing-request.set-method" (func (param "self" (borrow $out-req)) (param "method" $method) (result (result))))
     (export "[method]outgoing-request.body" (func (param "self" (borrow $out-req)) (result (result (own $out-body)))))
     (export "[method]outgoing-request.set-scheme" (func (param "self" (borrow $out-req)) (param "scheme" (option $scheme)) (result (result))))
@@ -1079,11 +1083,15 @@ fn wasi_http_binding_spec(name: &str) -> (&'static str, &'static str, &'static s
   // Returns (alias_wat, lower_wat, core_sig) for a named WASI HTTP/IO/clock core import.
   match name {
     "fields-new" => (r#"(alias export $http-types "[constructor]fields" (func $fields-new))"#, "(canon lower (func $fields-new))", "(result i32)"),
+    "fields-drop" => (r#"(alias export $http-types "fields" (type $fields-ty))"#, "(canon resource.drop $fields-ty)", "(param i32)"),
+    "fields-has" => (r#"(alias export $http-types "[method]fields.has" (func $fields-has))"#, "(canon lower (func $fields-has) (memory $memory))", "(param i32 i32 i32) (result i32)"),
+    "fields-clone" => (r#"(alias export $http-types "[method]fields.clone" (func $fields-clone))"#, "(canon lower (func $fields-clone))", "(param i32) (result i32)"),
     "fields-append" => {
       (r#"(alias export $http-types "[method]fields.append" (func $fields-append))"#, "(canon lower (func $fields-append) (memory $memory) (realloc $realloc))", "(param i32 i32 i32 i32 i32 i32)")
     }
     "resp-new" => (r#"(alias export $http-types "[constructor]outgoing-response" (func $resp-new))"#, "(canon lower (func $resp-new))", "(param i32) (result i32)"),
     "resp-set-status" => (r#"(alias export $http-types "[method]outgoing-response.set-status-code" (func $resp-set-status))"#, "(canon lower (func $resp-set-status))", "(param i32 i32) (result i32)"),
+    "resp-headers" => (r#"(alias export $http-types "[method]outgoing-response.headers" (func $resp-headers))"#, "(canon lower (func $resp-headers))", "(param i32) (result i32)"),
     "resp-body" => (r#"(alias export $http-types "[method]outgoing-response.body" (func $resp-body))"#, "(canon lower (func $resp-body) (memory $memory))", "(param i32 i32)"),
     "body-write" => (r#"(alias export $http-types "[method]outgoing-body.write" (func $body-write))"#, "(canon lower (func $body-write) (memory $memory))", "(param i32 i32)"),
     "body-finish" => {
@@ -1099,6 +1107,7 @@ fn wasi_http_binding_spec(name: &str) -> (&'static str, &'static str, &'static s
     ),
     "stream-drop" => ("", "(canon resource.drop $output-stream)", "(param i32)"),
     "req-scheme" => (r#"(alias export $http-types "[method]incoming-request.scheme" (func $req-scheme))"#, "(canon lower (func $req-scheme) (memory $memory) (realloc $realloc))", "(param i32 i32)"),
+    "req-headers" => (r#"(alias export $http-types "[method]incoming-request.headers" (func $req-headers))"#, "(canon lower (func $req-headers))", "(param i32) (result i32)"),
     "out-req-new" => (r#"(alias export $http-types "[constructor]outgoing-request" (func $out-req-new))"#, "(canon lower (func $out-req-new))", "(param i32) (result i32)"),
     "out-req-set-method" => (
       r#"(alias export $http-types "[method]outgoing-request.set-method" (func $out-req-set-method))"#, "(canon lower (func $out-req-set-method) (memory $memory))",
@@ -1121,6 +1130,7 @@ fn wasi_http_binding_spec(name: &str) -> (&'static str, &'static str, &'static s
     "fut-sub" => (r#"(alias export $http-types "[method]future-incoming-response.subscribe" (func $fut-sub))"#, "(canon lower (func $fut-sub))", "(param i32) (result i32)"),
     "fut-drop" => ("", "(canon resource.drop $fut-resp-ty)", "(param i32)"),
     "fut-get" => (r#"(alias export $http-types "[method]future-incoming-response.get" (func $fut-get))"#, "(canon lower (func $fut-get) (memory $memory) (realloc $realloc))", "(param i32 i32)"),
+    "poll-ready" => (r#"(alias export $io-poll "[method]pollable.ready" (func $poll-ready))"#, "(canon lower (func $poll-ready))", "(param i32) (result i32)"),
     "poll-block" => (r#"(alias export $io-poll "[method]pollable.block" (func $poll-block))"#, "(canon lower (func $poll-block))", "(param i32)"),
     "poll-drop" => ("", "(canon resource.drop $pollable)", "(param i32)"),
     "poll-list" => (r#"(alias export $io-poll "poll" (func $poll-list))"#, "(canon lower (func $poll-list) (memory $memory) (realloc $realloc))", "(param i32 i32 i32)"),

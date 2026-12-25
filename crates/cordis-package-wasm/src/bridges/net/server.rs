@@ -166,7 +166,12 @@ async fn handle_wasi_http_server_request_inner(
   let resp = handle.handle_wasi_http_request(incoming).await.map_err(|_| HttpError::new(502, Some("Bad Gateway")).with_code("WASI_HTTP_BAD_GATEWAY"))?;
   res.status(resp.status);
   for (k, v) in resp.headers {
-    res.append_header(k, String::from_utf8_lossy(&v).into_owned());
+    if crate::wire::services::http::is_forbidden_http_header(&k) || !crate::wire::services::http::is_valid_http_token(&k) || !crate::wire::services::http::is_valid_http_field_value_bytes(&v) {
+      continue;
+    }
+    if let Ok(v_str) = std::str::from_utf8(&v) {
+      res.append_header(k, v_str.to_owned());
+    }
   }
   res.bytes(resp.body);
   Ok(())
