@@ -310,19 +310,18 @@ impl Fs {
   }
   async fn prep_confined(&self, url: &Url, req: FsPermissionSet, chk: fn(SupportedOps) -> bool, name: &str, fl: bool) -> FsResult<(Mount, Url, OpContext)> {
     let m = self.route(url)?;
-    if m.provider.capabilities().local_confinement
+    let fast_root = if m.provider.capabilities().local_confinement
       && let Some(pol) = self.policy.as_deref()
     {
-      let root = conf_root(Some(pol), url, url, req, name)?;
-      m.require_op(chk, name, url)?;
-      if let Some(root) = root {
-        return Ok((m, url.clone(), OpContext::from_arcs(Some(root), None)));
-      }
-      let (c, ctx) = resolve_target_with(Some(pol), &m, url, req, name, fl).await?;
-      return Ok((m, c, ctx));
-    }
-    self.check_policy(url, req, name)?;
+      conf_root(Some(pol), url, url, req, name)?
+    } else {
+      self.check_policy(url, req, name)?;
+      None
+    };
     m.require_op(chk, name, url)?;
+    if let Some(root) = fast_root {
+      return Ok((m, url.clone(), op_ctx(Some(root))));
+    }
     let (c, ctx) = resolve_target_with(self.policy.as_deref(), &m, url, req, name, fl).await?;
     Ok((m, c, ctx))
   }
@@ -350,23 +349,20 @@ impl Fs {
     };
     let (m, mut rp, _) = self.prep_confined(&parent, FsPermissionSet::WRITE, |o| o.mkdir, "mkdtemp", true).await?;
     ensure_trailing_slash(&mut rp);
-    retry_temp_alloc_async(
-      || fserr(FsErrorCode::AlreadyExists, &parent, "failed to allocate temporary directory"),
-      || {
-        let (parent, rp, leaf, m) = (&parent, &rp, &leaf, &m);
-        async move {
-          let seg = format!("{leaf}{:012x}", next_temp_id());
-          let cand_req = append_encoded_segments(parent, std::slice::from_ref(&seg), true);
-          self.check_policy(&cand_req, FsPermissionSet::WRITE, "mkdtemp").map_err(|e| (e, false))?;
-          let cand = append_encoded_segments(rp, std::slice::from_ref(&seg), true);
-          let ctx = op_ctx(conf_root(self.policy.as_deref(), &cand, &cand_req, FsPermissionSet::WRITE, "mkdtemp").map_err(|e| (e, false))?);
-          m.provider.mkdir(cand.clone(), false, &ctx).await.map(|()| cand).map_err(|e| {
-            let retry = e.code == FsErrorCode::AlreadyExists;
-            (self.redact_err(e, &cand_req, FsPermissionSet::WRITE, "mkdtemp"), retry)
-          })
-        }
-      },
-    )
+    retry_temp_alloc_async(|| {
+      let (parent, rp, leaf, m) = (&parent, &rp, &leaf, &m);
+      async move {
+        let seg = format!("{leaf}{:012x}", next_temp_id());
+        let cand_req = append_encoded_segments(parent, std::slice::from_ref(&seg), true);
+        self.check_policy(&cand_req, FsPermissionSet::WRITE, "mkdtemp").map_err(|e| (e, false))?;
+        let cand = append_encoded_segments(rp, std::slice::from_ref(&seg), true);
+        let ctx = op_ctx(conf_root(self.policy.as_deref(), &cand, &cand_req, FsPermissionSet::WRITE, "mkdtemp").map_err(|e| (e, false))?);
+        m.provider.mkdir(cand.clone(), false, &ctx).await.map(|()| cand).map_err(|e| {
+          let retry = e.code == FsErrorCode::AlreadyExists;
+          (self.redact_err(e, &cand_req, FsPermissionSet::WRITE, "mkdtemp"), retry)
+        })
+      }
+    })
     .await
   }
   pub async fn remove_with(&self, p: impl Into<PathInput>, opts: RemoveOptions) -> FsResult<()> {
@@ -429,15 +425,10 @@ impl Fs {
       let target_absent = !is_dir && self.target_is_absent(&dm, &to, "rename").await;
       let copy_opts = if existing_empty_dir { CopyOptions { recursive: true, ..CopyOptions::default() } } else { CopyOptions::default() };
       let (copy_res, created_dir) = self.copy_tree_tracked(from.clone(), to.clone(), copy_opts).await;
-      if let Err(err) = copy_res {
-        if created_dir || target_absent {
-          let _ = self.remove_with(&to, RemoveOptions { recursive: is_dir, force: true }).await;
-        } else if existing_empty_dir {
-          self.clear_dir_children(&to).await;
-        }
-        return Err(err);
-      }
-      let res = self.remove_with(&from, RemoveOptions { recursive: is_dir, force: false }).await;
+      let res = match copy_res {
+        Ok(_) => self.remove_with(&from, RemoveOptions { recursive: is_dir, force: false }).await,
+        Err(err) => Err(err),
+      };
       if res.is_err() {
         if created_dir || target_absent {
           let _ = self.remove_with(&to, RemoveOptions { recursive: is_dir, force: true }).await;
@@ -653,38 +644,35 @@ impl Fs {
     validate_atomic_target(stats.as_ref(), url, &dest, opts.exclusive)?;
     (fwd.exclusive, fwd.mode) = (true, opts.mode.or_else(|| stats.as_ref().and_then(|s| s.mode)));
     let mut src_opt = Some(source);
-    let (temp, temp_root) = retry_temp_alloc_async(
-      || fserr(FsErrorCode::AlreadyExists, url, "failed to allocate temporary file"),
-      || {
-        let next_src = match src_opt.take() {
-          Some(WriteSource::Bytes(b)) => {
-            let s = bytes_stream(b.clone());
-            src_opt = Some(WriteSource::Bytes(b));
-            Some((s, true))
-          }
-          Some(WriteSource::Stream(s)) => Some((s, false)),
-          None => None,
-        };
-        let (dest, fwd, owns, redact) = (&dest, &fwd, &owns, &redact);
-        async move {
-          let cand = temporary_url(dest, None).map_err(|e| (e, false))?;
-          ensure(owns(&cand), || not_sup(url, "cannot stage in mount")).map_err(|e| (e, false))?;
-          let tr = conf_root(self.policy.as_deref(), &cand, url, FsPermissionSet::WRITE, "write").map_err(|e| (e, false))?;
-          let tr_ctx = op_ctx(tr.clone());
-          let Some((stream, can_retry)) = next_src else { return Err((fserr(FsErrorCode::AlreadyExists, url, "failed to allocate temporary file"), false)) };
-          match p.write(cand.clone(), stream, fwd.clone(), &tr_ctx).await {
-            Ok(_) => Ok((cand, tr)),
-            Err(e) if e.code == FsErrorCode::AlreadyExists && can_retry => Err((redact(e), true)),
-            Err(e) => {
-              if e.code != FsErrorCode::AlreadyExists {
-                let _ = p.remove(cand, false, &tr_ctx).await;
-              }
-              Err((redact(e), false))
+    let (temp, temp_root) = retry_temp_alloc_async(|| {
+      let next_src = match src_opt.take() {
+        Some(WriteSource::Bytes(b)) => {
+          let s = bytes_stream(b.clone());
+          src_opt = Some(WriteSource::Bytes(b));
+          Some((s, true))
+        }
+        Some(WriteSource::Stream(s)) => Some((s, false)),
+        None => None,
+      };
+      let (dest, fwd, owns, redact) = (&dest, &fwd, &owns, &redact);
+      async move {
+        let cand = temporary_url(dest, None).map_err(|e| (e, false))?;
+        ensure(owns(&cand), || not_sup(url, "cannot stage in mount")).map_err(|e| (e, false))?;
+        let tr = conf_root(self.policy.as_deref(), &cand, url, FsPermissionSet::WRITE, "write").map_err(|e| (e, false))?;
+        let tr_ctx = op_ctx(tr.clone());
+        let Some((stream, can_retry)) = next_src else { return Err((fserr(FsErrorCode::AlreadyExists, url, "failed to allocate temporary file"), false)) };
+        match p.write(cand.clone(), stream, fwd.clone(), &tr_ctx).await {
+          Ok(_) => Ok((cand, tr)),
+          Err(e) if e.code == FsErrorCode::AlreadyExists && can_retry => Err((redact(e), true)),
+          Err(e) => {
+            if e.code != FsErrorCode::AlreadyExists {
+              let _ = p.remove(cand, false, &tr_ctx).await;
             }
+            Err((redact(e), false))
           }
         }
-      },
-    )
+      }
+    })
     .await?;
     let rename_ctx = OpContext::from_arcs(temp_root.clone(), dest_root);
     let commit = retry_on_busy_async(|| {

@@ -9,6 +9,10 @@ const MAX_EXPANDED: usize = 4096;
 fn has_glob_meta(s: &str) -> bool {
   s.as_bytes().iter().any(|&b| matches!(b, b'*' | b'?' | b'[' | b']' | b'{' | b'}' | b'\\'))
 }
+#[inline]
+fn is_plain_suffix(s: &str) -> bool {
+  !s.is_empty() && !s.contains('/') && !has_glob_meta(s)
+}
 
 #[derive(Debug, Clone)]
 pub(super) enum CompiledGlob {
@@ -24,18 +28,10 @@ pub(super) enum CompiledGlob {
 
 impl CompiledGlob {
   pub(super) fn compile(fg: String, pre: Option<usize>) -> Self {
-    if let Some(rest) = fg.strip_prefix("**/*")
-      && !rest.is_empty()
-      && !rest.contains('/')
-      && !has_glob_meta(rest)
-    {
+    if let Some(rest) = fg.strip_prefix("**/*").filter(|r| is_plain_suffix(r)) {
       return Self::AnyDepthSuffix(rest.to_owned());
     }
-    if let Some(rest) = fg.strip_prefix('*')
-      && !rest.is_empty()
-      && !rest.contains('/')
-      && !has_glob_meta(rest)
-    {
+    if let Some(rest) = fg.strip_prefix('*').filter(|r| is_plain_suffix(r)) {
       return Self::RootSuffix(rest.to_owned());
     }
     if let Some(k) = pre
@@ -237,10 +233,6 @@ pub(super) fn scan_glob(s: &str, orig: &str, braces: bool, cost: &mut usize) -> 
         (trim_lead, i) = (false, i + 1);
         fg.push('}');
       }
-      b'{' | b'}' => {
-        (trim_lead, i) = (false, i + 1);
-        emit(true, byte as char);
-      }
       b'*' => {
         let (prev_ok, mut j) = (i == 0 || matches!(b[i - 1], b'/' | b'{' | b','), i);
         (is_lit, trim_lead) = (false, false);
@@ -267,7 +259,7 @@ pub(super) fn scan_glob(s: &str, orig: &str, braces: bool, cost: &mut usize) -> 
       _ => {
         let c = s[i..].chars().next().expect("valid utf8");
         (trim_lead, i) = (false, i + c.len_utf8());
-        emit(false, c);
+        emit(matches!(byte, b'{' | b'}'), c);
       }
     }
   }

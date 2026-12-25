@@ -2,7 +2,10 @@ use crate::error::{FsError, FsResult, ensure, inv_path, not_sup};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use std::{
   borrow::Cow,
-  collections::{HashMap, HashSet, hash_map::RandomState},
+  collections::{
+    HashMap, HashSet,
+    hash_map::{DefaultHasher, RandomState},
+  },
   hash::{BuildHasher, Hasher},
   path::{Path, PathBuf},
   sync::{
@@ -12,46 +15,20 @@ use std::{
 };
 use url::Url;
 
-#[derive(Clone, Copy, Default, Debug)]
-pub(crate) struct FastBuildHasher;
+#[derive(Clone, Default, Debug)]
+pub struct FastBuildHasher(RandomState);
 
-pub(crate) struct FastHasher(u64);
-
-impl Hasher for FastHasher {
-  #[inline]
-  fn finish(&self) -> u64 {
-    self.0 ^ (self.0 >> 33)
-  }
-  #[inline]
-  fn write(&mut self, bytes: &[u8]) {
-    let mut h = self.0 ^ (bytes.len() as u64);
-    let mut i = 0;
-    while i + 8 <= bytes.len() {
-      let chunk = u64::from_ne_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]);
-      h = (h ^ chunk).wrapping_mul(0x9e3779b97f4a7c15);
-      i += 8;
-    }
-    while i < bytes.len() {
-      h = (h ^ u64::from(bytes[i])).wrapping_mul(0x100000001b3);
-      i += 1;
-    }
-    self.0 = h;
-  }
-  #[inline]
-  fn write_u64(&mut self, i: u64) {
-    self.0 = (self.0 ^ i).wrapping_mul(0x9e3779b97f4a7c15);
-  }
-  #[inline]
-  fn write_usize(&mut self, i: usize) {
-    self.write_u64(i as u64);
+impl FastBuildHasher {
+  pub fn new() -> Self {
+    Self(RandomState::new())
   }
 }
 
 impl BuildHasher for FastBuildHasher {
-  type Hasher = FastHasher;
+  type Hasher = DefaultHasher;
   #[inline]
-  fn build_hasher(&self) -> FastHasher {
-    FastHasher(0xcbf29ce484222325)
+  fn build_hasher(&self) -> Self::Hasher {
+    self.0.build_hasher()
   }
 }
 
@@ -99,46 +76,44 @@ pub(crate) fn rename_retry_delay_ms(attempt: usize) -> u64 {
   20 * (attempt as u64 + 1)
 }
 #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
-pub(crate) fn retry_temp_alloc<T, E>(exhausted: impl FnOnce() -> E, mut f: impl FnMut() -> Result<T, (E, bool)>) -> Result<T, E> {
-  for a in 0..ATOMIC_TEMP_ATTEMPTS {
+fn retry_sync<T, E>(attempts: usize, mut f: impl FnMut() -> Result<T, (E, bool)>, mut on_retry: impl FnMut(usize)) -> Result<T, E> {
+  for a in 0..attempts {
     match f() {
       Ok(v) => return Ok(v),
-      Err((_, true)) if a + 1 < ATOMIC_TEMP_ATTEMPTS => {}
+      Err((_, true)) if a + 1 < attempts => on_retry(a),
       Err((e, _)) => return Err(e),
     }
   }
-  Err(exhausted())
+  unreachable!()
+}
+async fn retry_async<T, E, Fut, W, WFut>(attempts: usize, mut f: impl FnMut() -> Fut, mut on_retry: W) -> Result<T, E>
+where
+  Fut: std::future::Future<Output = Result<T, (E, bool)>>,
+  W: FnMut(usize) -> WFut,
+  WFut: std::future::Future<Output = ()>,
+{
+  for a in 0..attempts {
+    match f().await {
+      Ok(v) => return Ok(v),
+      Err((_, true)) if a + 1 < attempts => on_retry(a).await,
+      Err((e, _)) => return Err(e),
+    }
+  }
+  unreachable!()
 }
 #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
-pub(crate) fn retry_on_busy<T, E>(mut f: impl FnMut() -> Result<T, (E, bool)>, mut wait: impl FnMut(u64)) -> Result<T, E> {
-  for r in 0..=ATOMIC_RENAME_RETRIES {
-    match f() {
-      Ok(v) => return Ok(v),
-      Err((_, true)) if r < ATOMIC_RENAME_RETRIES => wait(rename_retry_delay_ms(r)),
-      Err((e, _)) => return Err(e),
-    }
-  }
-  unreachable!()
+pub(crate) fn retry_temp_alloc<T, E>(f: impl FnMut() -> Result<T, (E, bool)>) -> Result<T, E> {
+  retry_sync(ATOMIC_TEMP_ATTEMPTS, f, |_| {})
 }
-pub(crate) async fn retry_temp_alloc_async<T, E, Fut: std::future::Future<Output = Result<T, (E, bool)>>>(exhausted: impl FnOnce() -> E, mut f: impl FnMut() -> Fut) -> Result<T, E> {
-  for a in 0..ATOMIC_TEMP_ATTEMPTS {
-    match f().await {
-      Ok(v) => return Ok(v),
-      Err((_, true)) if a + 1 < ATOMIC_TEMP_ATTEMPTS => {}
-      Err((e, _)) => return Err(e),
-    }
-  }
-  Err(exhausted())
+#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+pub(crate) fn retry_on_busy<T, E>(f: impl FnMut() -> Result<T, (E, bool)>, mut wait: impl FnMut(u64)) -> Result<T, E> {
+  retry_sync(ATOMIC_RENAME_RETRIES + 1, f, |r| wait(rename_retry_delay_ms(r)))
 }
-pub(crate) async fn retry_on_busy_async<T, E, Fut: std::future::Future<Output = Result<T, (E, bool)>>>(mut f: impl FnMut() -> Fut) -> Result<T, E> {
-  for r in 0..=ATOMIC_RENAME_RETRIES {
-    match f().await {
-      Ok(v) => return Ok(v),
-      Err((_, true)) if r < ATOMIC_RENAME_RETRIES => cordis_core::sleep_ms(rename_retry_delay_ms(r)).await,
-      Err((e, _)) => return Err(e),
-    }
-  }
-  unreachable!()
+pub(crate) async fn retry_temp_alloc_async<T, E, Fut: std::future::Future<Output = Result<T, (E, bool)>>>(f: impl FnMut() -> Fut) -> Result<T, E> {
+  retry_async(ATOMIC_TEMP_ATTEMPTS, f, |_| std::future::ready(())).await
+}
+pub(crate) async fn retry_on_busy_async<T, E, Fut: std::future::Future<Output = Result<T, (E, bool)>>>(f: impl FnMut() -> Fut) -> Result<T, E> {
+  retry_async(ATOMIC_RENAME_RETRIES + 1, f, |r| cordis_core::sleep_ms(rename_retry_delay_ms(r))).await
 }
 static TEMP_SEED: OnceLock<u64> = OnceLock::new();
 
@@ -439,43 +414,7 @@ pub fn resolve_path(path: impl Into<PathInput>, base: Option<&Url>) -> FsResult<
     }
   }
 }
-#[inline]
-fn hex_val(b: u8) -> Option<u8> {
-  match b {
-    b'0'..=b'9' => Some(b - b'0'),
-    b'a'..=b'f' => Some(b - b'a' + 10),
-    b'A'..=b'F' => Some(b - b'A' + 10),
-    _ => None,
-  }
-}
 fn check_percent_segment(seg: &str, hierarchical: bool, url: &Url, href: &str) -> FsResult<()> {
-  let bytes = seg.as_bytes();
-  if bytes.len() <= 256 {
-    let mut buf = [0u8; 256];
-    let mut out_len = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-      if bytes[i] == b'%' {
-        let (Some(hi), Some(lo)) = (bytes.get(i + 1).and_then(|&b| hex_val(b)), bytes.get(i + 2).and_then(|&b| hex_val(b))) else {
-          return Err(inv_path(url, format!("invalid percent-encoding in {url}")));
-        };
-        let dec = (hi << 4) | lo;
-        if hierarchical && dec == b'/' {
-          return Err(inv_path(url, format!("encoded '/' disallowed: {href}")));
-        }
-        buf[out_len] = dec;
-        out_len += 1;
-        i += 3;
-      } else {
-        buf[out_len] = bytes[i];
-        out_len += 1;
-        i += 1;
-      }
-    }
-    let decoded = std::str::from_utf8(&buf[..out_len]).map_err(|_| inv_path(url, format!("invalid percent-encoding in {url}")))?;
-    ensure(!matches!(decoded, "." | ".."), || inv_path(url, format!("encoded dot segment disallowed: {href}")))?;
-    return Ok(());
-  }
   let decoded = decode_percent_strict(seg).ok_or_else(|| inv_path(url, format!("invalid percent-encoding in {url}")))?;
   ensure(!(hierarchical && decoded.contains('/')), || inv_path(url, format!("encoded '/' disallowed: {href}")))?;
   ensure(!matches!(decoded.as_str(), "." | ".."), || inv_path(url, format!("encoded dot segment disallowed: {href}")))?;

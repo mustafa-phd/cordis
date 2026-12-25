@@ -1560,3 +1560,175 @@ async fn local_watcher_runtime_directory_churn_and_remove_dir_tracking() {
   assert!(!recorded.iter().any(|u| u.as_str().contains("tracked_after_churn") || u.as_str().contains("renamed_after_churn")), "directory lifecycle events leaked into on_change: {recorded:?}");
   watcher.dispose();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn single_thread_tokio_local_io_offloads_without_stalling_async_tasks() {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  let dir = TestDir::new("single-thread-offload");
+  let fs = confined_local_fs(&dir.url(""), FsPermissionSet::ALL);
+  let file_url = dir.url("offload.bin");
+  let atomic_url = dir.url("offload_atomic.bin");
+  let dir_url = dir.url("");
+
+  // Use an mpsc-driven background task so wakeups enter the normal FIFO run queue
+  // (unlike yield_now, which defers until the run queue drains). If any local I/O op
+  // ran synchronously inline on the current_thread worker, the op would never return
+  // Poll::Pending and `ticks` would remain unchanged across the loop.
+  let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+  let ticks = Arc::new(AtomicUsize::new(0));
+  let t_bg = Arc::clone(&ticks);
+  let ticker = tokio::spawn(async move {
+    while rx.recv().await.is_some() {
+      t_bg.fetch_add(1, Ordering::Relaxed);
+    }
+  });
+
+  // Prime the ticker task once so it is parked on `rx.recv()`.
+  tokio::task::yield_now().await;
+
+  let payload = vec![b'a'; 1024];
+
+  let before = ticks.load(Ordering::Relaxed);
+  for _ in 0..8 {
+    tx.send(()).unwrap();
+    fs.write_file(&file_url, payload.clone()).await.unwrap();
+  }
+  assert!(ticks.load(Ordering::Relaxed) > before, "write_bytes must not run inline on the Tokio worker thread");
+
+  let before = ticks.load(Ordering::Relaxed);
+  for _ in 0..8 {
+    tx.send(()).unwrap();
+    fs.write_file_with(&atomic_url, payload.clone(), WriteOptions { atomic: true, ..Default::default() }).await.unwrap();
+  }
+  assert!(ticks.load(Ordering::Relaxed) > before, "atomic write_bytes must not run inline on the Tokio worker thread");
+
+  let before = ticks.load(Ordering::Relaxed);
+  for _ in 0..8 {
+    tx.send(()).unwrap();
+    let got = fs.read_bytes(&file_url).await.unwrap();
+    assert_eq!(got.len(), payload.len());
+  }
+  assert!(ticks.load(Ordering::Relaxed) > before, "read_bytes must not run inline on the Tokio worker thread");
+
+  let before = ticks.load(Ordering::Relaxed);
+  for _ in 0..8 {
+    tx.send(()).unwrap();
+    let st = fs.stat(&file_url).await.unwrap();
+    assert_eq!(st.size, payload.len() as u64);
+  }
+  assert!(ticks.load(Ordering::Relaxed) > before, "stat must not run inline on the Tokio worker thread");
+
+  let before = ticks.load(Ordering::Relaxed);
+  for _ in 0..8 {
+    tx.send(()).unwrap();
+    let entries = fs.readdir(&dir_url).await.unwrap();
+    assert!(entries.len() >= 2);
+  }
+  assert!(ticks.load(Ordering::Relaxed) > before, "readdir must not run inline on the Tokio worker thread");
+
+  drop(tx);
+  ticker.await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_shorter_non_atomic_write_leaves_zero_stale_tail_bytes() {
+  let dir = TestDir::new("shorter-write-trunc");
+  let fs = confined_local_fs(&dir.url(""), FsPermissionSet::ALL);
+  let target = dir.url("target.bin");
+
+  // 1. Conditional (if_match) shorter write where O_TRUNC is skipped at open time must truncate cleanly.
+  let long_payload = vec![b'L'; 4096];
+  fs.write_file(&target, long_payload.clone()).await.unwrap();
+  let ver = fs.stat(&target).await.unwrap().version.expect("version");
+  let short_payload = b"short-tail-0".to_vec();
+  fs.write_file_with(&target, short_payload.clone(), WriteOptions { if_match: Some(ver), ..Default::default() }).await.unwrap();
+  let got = fs.read_bytes(&target).await.unwrap();
+  assert_eq!(got, short_payload, "if_match shorter write left stale trailing bytes");
+
+  // 2. Concurrent growth racing with shorter non-atomic write_bytes must never leave stale tail bytes
+  //    after the shorter writer completes.
+  let long_buf = vec![b'L'; 8192];
+  let short_buf = vec![b'S'; 16];
+  for _ in 0..32 {
+    fs.write_file(&target, b"init".as_slice()).await.unwrap();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let (fs_long, u_long, b_long, lp) = (fs.clone(), target.clone(), Arc::clone(&barrier), long_buf.clone());
+    let (fs_short, u_short, b_short, sp) = (fs.clone(), target.clone(), Arc::clone(&barrier), short_buf.clone());
+    let t_long = tokio::spawn(async move {
+      b_long.wait().await;
+      fs_long.write_file(&u_long, lp).await.unwrap();
+    });
+    let t_short = tokio::spawn(async move {
+      b_short.wait().await;
+      fs_short.write_file(&u_short, sp).await.unwrap();
+    });
+    t_long.await.unwrap();
+    t_short.await.unwrap();
+
+    // A subsequent shorter non-atomic write must always truncate to exact length with zero 'L' tail bytes.
+    let final_short = b"final-clean-16!!".to_vec();
+    fs.write_file(&target, final_short.clone()).await.unwrap();
+    let after = fs.read_bytes(&target).await.unwrap();
+    assert_eq!(after, final_short, "shorter non-atomic write left stale trailing bytes");
+  }
+}
+
+#[tokio::test]
+async fn concurrent_root_cache_contention_and_rotation_liveness() {
+  let parent = TestDir::new("root-cache-contention");
+  let local = Arc::new(LocalFs::new());
+  let shared = Fs::new();
+  let _guard = shared.mount("file:", local.clone()).unwrap();
+
+  parent.mkdir("hot");
+  for i in 0..4 {
+    parent.write(&format!("hot/f{i}.bin"), vec![b'h'; 4096]);
+  }
+  let hot_fs = shared.with_intercept(FsIntercept::allow(parent.url("hot/").as_str(), FsPermissionSet::ALL)).unwrap();
+  let batch_urls: Vec<_> = (0..4).map(|i| parent.url(&format!("hot/f{i}.bin"))).collect();
+
+  // Also set up a second root that rotates concurrently to test Arc::ptr_eq stale invalidation.
+  parent.write("rot/val.txt", "gen0");
+  let rot_fs = shared.with_intercept(FsIntercept::allow(parent.url("rot/").as_str(), FsPermissionSet::ALL)).unwrap();
+  assert_eq!(rot_fs.read_text(parent.url("rot/val.txt")).await.unwrap(), "gen0");
+
+  let barrier = Arc::new(tokio::sync::Barrier::new(17));
+  let mut tasks = Vec::with_capacity(17);
+  for tid in 0..16usize {
+    let (hfs, urls, bar) = (hot_fs.clone(), batch_urls.clone(), Arc::clone(&barrier));
+    let f0 = urls[tid % 4].clone();
+    tasks.push(tokio::spawn(async move {
+      bar.wait().await;
+      for _ in 0..25 {
+        let st = hfs.stat(&f0).await.unwrap();
+        assert_eq!(st.size, 4096);
+        let bytes = hfs.read_bytes(&f0).await.unwrap();
+        assert_eq!(bytes.len(), 4096);
+        let batch = hfs.resolve_and_stat_batch(&urls, StatOptions::default()).await.unwrap();
+        assert_eq!(batch.len(), 4);
+        assert!(batch.iter().all(Result::is_ok));
+      }
+    }));
+  }
+
+  let (rfs, p_root, p_rot_url, bar) = (rot_fs.clone(), parent.path().to_path_buf(), parent.url("rot/val.txt"), Arc::clone(&barrier));
+  tasks.push(tokio::spawn(async move {
+    bar.wait().await;
+    for generation in 1..=6usize {
+      let staging = p_root.join(format!("rot_stage_{generation}"));
+      let old = p_root.join(format!("rot_old_{generation}"));
+      std::fs::create_dir(&staging).unwrap();
+      let expected = format!("gen{generation}");
+      std::fs::write(staging.join("val.txt"), &expected).unwrap();
+      std::fs::rename(p_root.join("rot"), &old).unwrap();
+      std::fs::rename(&staging, p_root.join("rot")).unwrap();
+      assert_eq!(rfs.read_text(&p_rot_url).await.unwrap(), expected);
+    }
+  }));
+
+  for t in tasks {
+    t.await.unwrap();
+  }
+  assert_eq!(format!("{local:?}"), "LocalFs { cached_roots: 2 }");
+}
