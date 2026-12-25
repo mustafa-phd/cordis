@@ -1,14 +1,33 @@
 use std::collections::HashSet;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cordis_core::{Context, ErrorEvent, EventKey, EventOptions, Fiber, FiberOptions, FiberSnapshot, FiberState, Inject};
+#[cfg(feature = "bridges")]
+use cordis_fs::{Fs, MemoryFs};
 use cordis_integrity::{MlDsa65Keypair, blake3_hash};
+#[cfg(feature = "bridge-ssr")]
+use cordis_package_wasm::bridges::{SsrBridge, ssr_rpc_service};
+#[cfg(feature = "bridges")]
+use cordis_package_wasm::bridges::{WasmFsScope, fs_rpc_service};
 use cordis_package_wasm::error::{WasmHostError, WasmLifecycleStage};
 use cordis_package_wasm::host::{OutboundHostMatcher, WasmRpcService, Wire, format_capability_denial, format_capability_denial_with_source};
-use cordis_package_wasm::signature::{encode_wasm_envelope, sign_wasm_artifact};
+use cordis_package_wasm::signature::encode_wasm_envelope;
+#[cfg(feature = "bridges")]
+use cordis_package_wasm::wire::fs::{
+  ReadFileRangeRequest, ReadFileRangeResponse, WriteStreamAbortRequest, WriteStreamAbortResponse, WriteStreamChunkRequest, WriteStreamChunkResponse, WriteStreamFinishRequest, WriteStreamOpenRequest,
+  WriteStreamOpenResponse,
+};
+#[cfg(feature = "bridge-ssr")]
+use cordis_package_wasm::wire::services::SERVICE_SSR;
+#[cfg(feature = "bridge-ssr")]
+use cordis_package_wasm::wire::services::ssr::{
+  FragmentBody, HeadElement, HtmlNode, RegisterHeadHookRequest, RegisterSlotProviderRequest, RenderFragmentRequest, RenderFragmentResponse, SlotProviderSource,
+};
 use cordis_package_wasm::{
   CapabilitySource, CompileOptions, CompiledWasmPlugin, ComponentOptions, WasmCapabilitySet, WasmEvent, WasmEventEnvelope, WasmLogLevel, WasmLogSink, WasmManifestLimits, WasmPluginConfig,
   WasmPluginHandle, WasmPluginHealth, WasmPluginLoader, WasmPluginManifest, WasmPluginMetricsSnapshot, WasmPluginObserver, WasmResourceLimits, WasmResourceProfile, WasmRpcCallerContext, WasmTrapKind,
@@ -18,10 +37,13 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Barrier, Notify, mpsc};
 use url::Url;
 
+#[cfg(any(feature = "bridges", feature = "bridge-ssr"))]
+use crate::common::rpc_call;
 use crate::common::{
-  self, PluginSpec, TempDir, build_event_emit_plugin_wasm_with_payload, build_event_forwarding_plugin_wasm, build_event_pubsub_plugin_wasm, build_gated_loop_plugin_wasm,
+  self, GUEST_LIFTS_AND_EXPORT_WAT, PluginSpec, TempDir, build_event_emit_plugin_wasm_with_payload, build_event_forwarding_plugin_wasm, build_event_pubsub_plugin_wasm, build_gated_loop_plugin_wasm,
   build_prewarm_and_fault_probe_plugin_wasm, build_service_calling_plugin_wasm, build_service_calling_plugin_wasm_with_payload, build_service_dispatch_plugin_wasm, build_static_plugin_wasm,
-  compile_bytes as compile_bytes_opts, compile_file, compile_plugin, default_loader, escape_wat_bytes, mount_compiled, opts_manifest, permissive_loader, poll_until, wait_until,
+  compile_bytes as compile_bytes_opts, compile_file, compile_plugin, default_loader, escape_wat_bytes, mem_mod_wat, mount_active as common_mount_active, opts_manifest, permissive_loader, poll_until,
+  rpc_dec, rpc_ok, sign_bytes, trusted_loader, wait_until, with_inline_sig, write_sidecar_sig,
 };
 
 // ── Shared helpers ──────────────────────────────────────────────────────────
@@ -31,8 +53,7 @@ async fn compile_bytes(loader: &WasmPluginLoader, name: &str, bytes: Vec<u8>) ->
 }
 
 async fn mount_active(ctx: &Context, loader: &WasmPluginLoader, name: &str, wasm: Vec<u8>, inject: Inject, manifest: Option<WasmPluginManifest>) -> (Fiber, WasmPluginHandle, WasmPluginObserver) {
-  let compiled = compile_bytes_opts(loader, name, wasm, CompileOptions { manifest: manifest.clone(), ..Default::default() }).await.unwrap();
-  mount_compiled(ctx, loader, compiled, inject, manifest, WasmPluginConfig::empty(), None).await
+  common_mount_active(ctx, loader, name, wasm, inject, manifest, None).await
 }
 
 fn minimal_bytes(tag: u8) -> Vec<u8> {
@@ -475,10 +496,10 @@ async fn plugin_rpc_events_capability_scoping_and_bidirectional_bridge() {
       "echo",
       Arc::new(WasmRpcService::new_sync("echo", move |m, p| {
         assert_eq!(m, "greet");
-        let cfg: PluginCfg = decode_postcard(&p).map_err(|e| e.to_string())?;
+        let cfg: PluginCfg = rpc_dec(&p)?;
         let r = EchoResp { reply: format!("hello {}", cfg.greeting), count: cfg.repeat * 2 };
         sc.lock().unwrap().push(r.clone());
-        encode_postcard(&r).map_err(|e| e.to_string())
+        rpc_ok(&r)
       })),
     )
     .unwrap();
@@ -1580,8 +1601,8 @@ async fn loader_cache_singleflight_signatures_confinement_and_metrics() {
   let wb = minimal_bytes(77);
   let dig = blake3_hash(&wb);
   let base_m = WasmPluginManifest::new("signed-p").with_inject(["logger"]).with_allowed_events(["ping"]);
-  let signed_m = base_m.clone().with_signature(sign_wasm_artifact(kp.secret_key(), &wb, None, Some(&base_m)).unwrap());
-  let sig_l = WasmPluginLoader::with_defaults().unwrap().with_trusted_key(kp.public_key().clone());
+  let signed_m = with_inline_sig(&kp, &wb, base_m);
+  let sig_l = trusted_loader(&kp);
   let c_sig = compile_bytes_opts(&sig_l, &signed_m.name, wb.clone(), opts_manifest(signed_m.clone())).await.unwrap();
   assert_eq!((c_sig.digest(), c_sig.signer_key_id()), (dig, Some(kp.public_key().key_id())));
   let tmp = TempDir::new("loader-suite");
@@ -1620,7 +1641,7 @@ async fn loader_cache_singleflight_signatures_confinement_and_metrics() {
   assert!(matches!(compile_file(&sf_l, &cpath, CompileOptions::default()).await.err().unwrap(), WasmHostError::UnsupportedCoreModule { path: Some(_) }));
   let cerr = compile_bytes(&sf_l, "core", core.clone()).await.err().unwrap();
   assert!(cerr.stage() == Some(WasmLifecycleStage::Compile) && cerr.to_string().contains("Component Model"));
-  let cenv = sign_wasm_artifact(kp.secret_key(), &core, Some("core".into()), None).unwrap();
+  let cenv = sign_bytes(&kp, &core, Some("core"));
   assert!(matches!(compile_bytes(&sig_l, "core", core.clone()).await.err().unwrap(), WasmHostError::UnsignedPluginRejected { .. }));
   assert!(compile_bytes_opts(&sig_l, "core", core, CompileOptions { envelope: Some(cenv), ..Default::default() }).await.err().unwrap().to_string().contains("Component Model"));
   for (lbl, bs) in [("empty", b"".as_slice()), ("magic", b"\0asm".as_slice()), ("seven", b"\0asm\x01\x00\x00".as_slice()), ("ver", b"\0asm\x99\x00\x00\x00".as_slice())] {
@@ -1661,17 +1682,16 @@ async fn loader_cache_singleflight_signatures_confinement_and_metrics() {
   compile_file(&dl2, &dp, CompileOptions::default()).await.unwrap();
 
   // Sidecar .wasm.sig confinement & MissingSignature preservation.
-  let sml = WasmPluginLoader::with_defaults().unwrap().with_trusted_key(kp.public_key().clone()).with_module_root(&root);
+  let sml = trusted_loader(&kp).with_module_root(&root);
   let miss_w = root.join("miss.wasm");
   std::fs::write(&miss_w, &wb).unwrap();
   assert!(matches!(compile_file(&sml, &miss_w, CompileOptions::default()).await.err().unwrap(), WasmHostError::MissingSignature { .. }));
   let val_w = root.join("val.wasm");
   std::fs::write(&val_w, &wb).unwrap();
-  std::fs::write(cordis_package_wasm::wasm_signature_sidecar_path(&val_w), encode_wasm_envelope(&sign_wasm_artifact(kp.secret_key(), &wb, Some("val".into()), None).unwrap()).unwrap()).unwrap();
+  write_sidecar_sig(&val_w, &sign_bytes(&kp, &wb, Some("val")));
   compile_file(&sml, &val_w, CompileOptions::default()).await.unwrap();
   #[cfg(unix)]
   {
-    use std::os::unix::fs::symlink;
     let esc_l = root.join("esc-l.wasm");
     symlink(&out_p, &esc_l).unwrap();
     assert!(matches!(compile_file(&ml, &esc_l, CompileOptions::default()).await.err().unwrap(), WasmHostError::CapabilityDenied(_)));
@@ -1683,7 +1703,7 @@ async fn loader_cache_singleflight_signatures_confinement_and_metrics() {
     let es_w = root.join("es.wasm");
     std::fs::write(&es_w, &wb).unwrap();
     let out_s = outside.join("es.wasm.sig");
-    std::fs::write(&out_s, encode_wasm_envelope(&sign_wasm_artifact(kp.secret_key(), &wb, Some("es".into()), None).unwrap()).unwrap()).unwrap();
+    std::fs::write(&out_s, encode_wasm_envelope(&sign_bytes(&kp, &wb, Some("es"))).unwrap()).unwrap();
     symlink(&out_s, cordis_package_wasm::wasm_signature_sidecar_path(&es_w)).unwrap();
     assert!(matches!(compile_file(&sml, &es_w, CompileOptions::default()).await.err().unwrap(), WasmHostError::CapabilityDenied(_)));
   }
@@ -1736,7 +1756,8 @@ async fn epoch_ticker_jit_offload_and_wasi_filesystem_preopen() {
 
   // WASI filesystem component exercises get-directories, open-at, and read under ReadOnly preopen:
   // permits in-sandbox reads, blocks writes, blocks symlink escapes outside the preopened dir, and fails on missing host dir.
-  let wasi_fs_w = wat::parse_str(
+  let mem_mod = mem_mod_wat(2, 4096, "");
+  let wasi_fs_w = wat::parse_str(format!(
     r#"(component
     (import "wasi:filesystem/types@0.2.0" (instance $ft
       (export "descriptor" (type $descriptor (sub resource)))
@@ -1771,24 +1792,13 @@ async fn epoch_ticker_jit_offload_and_wasi_filesystem_preopen() {
     (type $pe (tuple $od string))
     (import "wasi:filesystem/preopens@0.2.0" (instance $fp
       (export "get-directories" (func (result (list $pe))))))
-    (core module $mem_mod
-      (memory (export "memory") 2)
-      (global $b (mut i32) (i32.const 4096))
-      (func (export "realloc") (param i32 i32 i32 i32) (result i32)
-        (local $p i32) (local $mask i32)
-        (local.set $mask (i32.sub (local.get 2) (i32.const 1)))
-        (local.set $p (i32.and (i32.add (global.get $b) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
-        (global.set $b (i32.add (local.get $p) (local.get 3)))
-        (local.get $p)))
-    (core instance $mem_inst (instantiate $mem_mod))
-    (alias core export $mem_inst "memory" (core memory $mem))
-    (alias core export $mem_inst "realloc" (core func $r))
+{mem_mod}
     (alias export $fp "get-directories" (func $get_dirs))
     (alias export $ft "[method]descriptor.open-at" (func $open_at))
     (alias export $ft "[method]descriptor.read" (func $read_desc))
-    (core func $c_get_dirs (canon lower (func $get_dirs) (memory $mem) (realloc $r)))
-    (core func $c_open_at (canon lower (func $open_at) (memory $mem) (realloc $r)))
-    (core func $c_read (canon lower (func $read_desc) (memory $mem) (realloc $r)))
+    (core func $c_get_dirs (canon lower (func $get_dirs) (memory $memory) (realloc $realloc)))
+    (core func $c_open_at (canon lower (func $open_at) (memory $memory) (realloc $realloc)))
+    (core func $c_read (canon lower (func $read_desc) (memory $memory) (realloc $realloc)))
     (core module $m
       (import "env" "memory" (memory 2))
       (import "env" "get_dirs" (func $get_dirs (param i32)))
@@ -1827,16 +1837,11 @@ async fn epoch_ticker_jit_offload_and_wasi_filesystem_preopen() {
         (i32.store (i32.const 264) (i32.load (i32.const 584)))
         (i32.const 256))
       (func (export "dispose")))
-    (core instance $i (instantiate $m (with "env" (instance
-      (export "memory" (memory $mem)) (export "get_dirs" (func $c_get_dirs))
+    (core instance $impl_inst (instantiate $m (with "env" (instance
+      (export "memory" (memory $memory)) (export "get_dirs" (func $c_get_dirs))
       (export "open_at" (func $c_open_at)) (export "read" (func $c_read))))))
-    (func $a (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $r)))
-    (func $e (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $r)))
-    (func $c (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $r)))
-    (func $dp (canon lift (core func $i "dispose")))
-    (instance $g (export "apply" (func $a)) (export "on-event" (func $e)) (export "on-call" (func $c)) (export "dispose" (func $dp)))
-    (export "cordis:plugin/guest@1.0.0" (instance $g)))"#,
-  )
+{GUEST_LIFTS_AND_EXPORT_WAT})"#,
+  ))
   .unwrap();
   let preopen_dir = tmp.path().join("preopen");
   std::fs::create_dir(&preopen_dir).unwrap();
@@ -1873,13 +1878,6 @@ async fn epoch_ticker_jit_offload_and_wasi_filesystem_preopen() {
 #[cfg(feature = "bridges")]
 #[tokio::test]
 async fn fs_rpc_chunked_write_stream_and_read_file_range_above_one_mib() {
-  use cordis_fs::{Fs, MemoryFs};
-  use cordis_package_wasm::bridges::{WasmFsScope, fs_rpc_service};
-  use cordis_package_wasm::wire::fs::{
-    ReadFileRangeRequest, ReadFileRangeResponse, WriteStreamAbortRequest, WriteStreamAbortResponse, WriteStreamChunkRequest, WriteStreamChunkResponse, WriteStreamFinishRequest,
-    WriteStreamOpenRequest, WriteStreamOpenResponse,
-  };
-
   let fs = Fs::new();
   let _m = fs.mount("mem:///", Arc::new(MemoryFs::new())).unwrap();
   fs.mkdir_all(Url::parse("mem:///sandbox/").unwrap()).await.unwrap();
@@ -1887,21 +1885,16 @@ async fn fs_rpc_chunked_write_stream_and_read_file_range_above_one_mib() {
   let caller = WasmRpcCallerContext::host();
 
   let expected: Vec<u8> = (0..(4 * 1024 * 1024usize)).map(|i| (i.wrapping_mul(31) & 0xFF) as u8).collect();
-  let open: WriteStreamOpenResponse =
-    decode_postcard(&svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "large.bin".into() }).unwrap()).await.unwrap()).unwrap();
+  let open: WriteStreamOpenResponse = rpc_call(&svc, &caller, "write_stream_open", &WriteStreamOpenRequest { path: "large.bin".into() }).await.unwrap();
   for chunk in expected.chunks(256 * 1024) {
-    let r: WriteStreamChunkResponse =
-      decode_postcard(&svc.call_with_context(&caller, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: open.stream_id, chunk: chunk.to_vec() }).unwrap()).await.unwrap())
-        .unwrap();
+    let r: WriteStreamChunkResponse = rpc_call(&svc, &caller, "write_stream_chunk", &WriteStreamChunkRequest { stream_id: open.stream_id, chunk: chunk.to_vec() }).await.unwrap();
     assert_eq!(r.written as usize, chunk.len());
   }
   svc.call_with_context(&caller, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: open.stream_id }).unwrap()).await.unwrap();
 
   let (mut actual, mut offset) = (Vec::with_capacity(expected.len()), 0u64);
   loop {
-    let r: ReadFileRangeResponse =
-      decode_postcard(&svc.call_with_context(&caller, "read_file_range", encode_postcard(&ReadFileRangeRequest { path: "large.bin".into(), offset, length: 256 * 1024 }).unwrap()).await.unwrap())
-        .unwrap();
+    let r: ReadFileRangeResponse = rpc_call(&svc, &caller, "read_file_range", &ReadFileRangeRequest { path: "large.bin".into(), offset, length: 256 * 1024 }).await.unwrap();
     offset += r.data.len() as u64;
     actual.extend_from_slice(&r.data);
     if r.eof {
@@ -1911,40 +1904,31 @@ async fn fs_rpc_chunked_write_stream_and_read_file_range_above_one_mib() {
   assert_eq!(actual, expected);
 
   // Abort leaves no partial file; traversal & oversized range rejected; concurrent stream cap (16) enforced.
-  let ab: WriteStreamOpenResponse =
-    decode_postcard(&svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "ab.bin".into() }).unwrap()).await.unwrap()).unwrap();
-  svc.call_with_context(&caller, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: ab.stream_id, chunk: vec![0xAA; 1024] }).unwrap()).await.unwrap();
-  assert!(
-    decode_postcard::<WriteStreamAbortResponse>(&svc.call_with_context(&caller, "write_stream_abort", encode_postcard(&WriteStreamAbortRequest { stream_id: ab.stream_id }).unwrap()).await.unwrap())
-      .unwrap()
-      .aborted
-  );
+  let ab: WriteStreamOpenResponse = rpc_call(&svc, &caller, "write_stream_open", &WriteStreamOpenRequest { path: "ab.bin".into() }).await.unwrap();
+  let _: WriteStreamChunkResponse = rpc_call(&svc, &caller, "write_stream_chunk", &WriteStreamChunkRequest { stream_id: ab.stream_id, chunk: vec![0xAA; 1024] }).await.unwrap();
+  assert!(rpc_call::<_, WriteStreamAbortResponse>(&svc, &caller, "write_stream_abort", &WriteStreamAbortRequest { stream_id: ab.stream_id }).await.unwrap().aborted);
   assert!(fs.stat(Url::parse("mem:///sandbox/ab.bin").unwrap()).await.is_err());
-  assert!(svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "../esc".into() }).unwrap()).await.is_err());
-  assert!(svc.call_with_context(&caller, "read_file_range", encode_postcard(&ReadFileRangeRequest { path: "../esc".into(), offset: 0, length: 64 }).unwrap()).await.is_err());
+  assert!(rpc_call::<_, WriteStreamOpenResponse>(&svc, &caller, "write_stream_open", &WriteStreamOpenRequest { path: "../esc".into() }).await.is_err());
+  assert!(rpc_call::<_, ReadFileRangeResponse>(&svc, &caller, "read_file_range", &ReadFileRangeRequest { path: "../esc".into(), offset: 0, length: 64 }).await.is_err());
   assert!(
-    svc
-      .call_with_context(
-        &caller,
-        "read_file_range",
-        encode_postcard(&ReadFileRangeRequest { path: "large.bin".into(), offset: 0, length: u32::try_from(caller.max_payload_bytes() + 1).unwrap() }).unwrap()
-      )
-      .await
-      .is_err()
+    rpc_call::<_, ReadFileRangeResponse>(
+      &svc,
+      &caller,
+      "read_file_range",
+      &ReadFileRangeRequest { path: "large.bin".into(), offset: 0, length: u32::try_from(caller.max_payload_bytes() + 1).unwrap() }
+    )
+    .await
+    .is_err()
   );
 
   let mut opened = Vec::new();
   for i in 0..16 {
-    opened.push(
-      decode_postcard::<WriteStreamOpenResponse>(&svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: format!("s{i}.bin") }).unwrap()).await.unwrap())
-        .unwrap()
-        .stream_id,
-    );
+    opened.push(rpc_call::<_, WriteStreamOpenResponse>(&svc, &caller, "write_stream_open", &WriteStreamOpenRequest { path: format!("s{i}.bin") }).await.unwrap().stream_id);
   }
-  assert!(svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "s16.bin".into() }).unwrap()).await.is_err());
+  assert!(rpc_call::<_, WriteStreamOpenResponse>(&svc, &caller, "write_stream_open", &WriteStreamOpenRequest { path: "s16.bin".into() }).await.is_err());
   assert!(fs.stat(Url::parse("mem:///sandbox/s16.bin").unwrap()).await.is_err(), "quota-rejected write_stream_open must not create target file");
   for id in opened {
-    let _ = svc.call_with_context(&caller, "write_stream_abort", encode_postcard(&WriteStreamAbortRequest { stream_id: id }).unwrap()).await;
+    let _ = rpc_call::<_, WriteStreamAbortResponse>(&svc, &caller, "write_stream_abort", &WriteStreamAbortRequest { stream_id: id }).await;
   }
 
   // Per-plugin quota enforcement before disk write (must not create or truncate existing file) & cross-plugin stream ownership isolation.
@@ -1955,23 +1939,21 @@ async fn fs_rpc_chunked_write_stream_and_read_file_range_above_one_mib() {
   fs.mkdir_all(Url::parse("mem:///sandbox/plugin_b/").unwrap()).await.unwrap();
   fs.write_file(Url::parse("mem:///sandbox/plugin_a/existing.bin").unwrap(), cordis_fs::WriteSource::Bytes(b"keep-me".to_vec())).await.unwrap();
 
-  let a_open: WriteStreamOpenResponse =
-    decode_postcard(&svc.call_with_context(&plugin_a, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "owned.bin".into() }).unwrap()).await.unwrap()).unwrap();
+  let a_open: WriteStreamOpenResponse = rpc_call(&svc, &plugin_a, "write_stream_open", &WriteStreamOpenRequest { path: "owned.bin".into() }).await.unwrap();
   // Plugin A is at quota (1): second open must fail without touching existing.bin or creating blocked.bin.
-  assert!(svc.call_with_context(&plugin_a, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "existing.bin".into() }).unwrap()).await.unwrap_err().contains("limit exceeded"));
-  assert!(svc.call_with_context(&plugin_a, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "blocked.bin".into() }).unwrap()).await.unwrap_err().contains("limit exceeded"));
+  assert!(rpc_call::<_, WriteStreamOpenResponse>(&svc, &plugin_a, "write_stream_open", &WriteStreamOpenRequest { path: "existing.bin".into() }).await.unwrap_err().contains("limit exceeded"));
+  assert!(rpc_call::<_, WriteStreamOpenResponse>(&svc, &plugin_a, "write_stream_open", &WriteStreamOpenRequest { path: "blocked.bin".into() }).await.unwrap_err().contains("limit exceeded"));
   assert_eq!(fs.read_bytes(Url::parse("mem:///sandbox/plugin_a/existing.bin").unwrap()).await.unwrap(), b"keep-me");
   assert!(fs.stat(Url::parse("mem:///sandbox/plugin_a/blocked.bin").unwrap()).await.is_err());
 
   // Cross-plugin ownership rejection: Plugin B cannot write, finish, or abort Plugin A's stream.
-  assert!(svc.call_with_context(&plugin_b, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: a_open.stream_id, chunk: b"evil".to_vec() }).unwrap()).await.is_err());
+  assert!(rpc_call::<_, WriteStreamChunkResponse>(&svc, &plugin_b, "write_stream_chunk", &WriteStreamChunkRequest { stream_id: a_open.stream_id, chunk: b"evil".to_vec() }).await.is_err());
   assert!(svc.call_with_context(&plugin_b, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: a_open.stream_id }).unwrap()).await.is_err());
-  let b_abort: WriteStreamAbortResponse =
-    decode_postcard(&svc.call_with_context(&plugin_b, "write_stream_abort", encode_postcard(&WriteStreamAbortRequest { stream_id: a_open.stream_id }).unwrap()).await.unwrap()).unwrap();
+  let b_abort: WriteStreamAbortResponse = rpc_call(&svc, &plugin_b, "write_stream_abort", &WriteStreamAbortRequest { stream_id: a_open.stream_id }).await.unwrap();
   assert!(!b_abort.aborted, "cross-plugin abort must not abort another plugin's stream");
 
   // Plugin A's stream remains intact and completes cleanly.
-  svc.call_with_context(&plugin_a, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: a_open.stream_id, chunk: b"ok-from-a".to_vec() }).unwrap()).await.unwrap();
+  let _: WriteStreamChunkResponse = rpc_call(&svc, &plugin_a, "write_stream_chunk", &WriteStreamChunkRequest { stream_id: a_open.stream_id, chunk: b"ok-from-a".to_vec() }).await.unwrap();
   svc.call_with_context(&plugin_a, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: a_open.stream_id }).unwrap()).await.unwrap();
   assert_eq!(fs.read_bytes(Url::parse("mem:///sandbox/plugin_a/owned.bin").unwrap()).await.unwrap(), b"ok-from-a");
 
@@ -1979,19 +1961,17 @@ async fn fs_rpc_chunked_write_stream_and_read_file_range_above_one_mib() {
   let limits_small = WasmResourceLimits { max_payload_bytes: 256, max_open_http_streams: 1, ..WasmResourceLimits::default() };
   fs.mkdir_all(Url::parse("mem:///sandbox/plugin_cap/").unwrap()).await.unwrap();
   let plugin_cap = WasmRpcCallerContext::for_plugin(303, Arc::new(HashSet::new()), &limits_small).with_fs_root(Some("plugin_cap".into()));
-  let cap_open: WriteStreamOpenResponse =
-    decode_postcard(&svc.call_with_context(&plugin_cap, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "capped.bin".into() }).unwrap()).await.unwrap()).unwrap();
+  let cap_open: WriteStreamOpenResponse = rpc_call(&svc, &plugin_cap, "write_stream_open", &WriteStreamOpenRequest { path: "capped.bin".into() }).await.unwrap();
   // Per-chunk payload exceeding max_payload_bytes (256) is rejected while keeping the stream usable.
   let chunk_err =
-    svc.call_with_context(&plugin_cap, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: cap_open.stream_id, chunk: vec![0xBB; 257] }).unwrap()).await.unwrap_err();
+    rpc_call::<_, WriteStreamChunkResponse>(&svc, &plugin_cap, "write_stream_chunk", &WriteStreamChunkRequest { stream_id: cap_open.stream_id, chunk: vec![0xBB; 257] }).await.unwrap_err();
   assert!(chunk_err.contains("exceeds"), "unexpected per-chunk cap error: {chunk_err}");
   // Cumulative write-stream cap (256 * 64 = 16_384 bytes): 81 * 200 = 16_200 succeeds; next 200 (16_400) exceeds cap & cleans up.
   for _ in 0..81 {
-    svc.call_with_context(&plugin_cap, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: cap_open.stream_id, chunk: vec![0xCC; 200] }).unwrap()).await.unwrap();
+    let _: WriteStreamChunkResponse = rpc_call(&svc, &plugin_cap, "write_stream_chunk", &WriteStreamChunkRequest { stream_id: cap_open.stream_id, chunk: vec![0xCC; 200] }).await.unwrap();
   }
   assert!(
-    svc
-      .call_with_context(&plugin_cap, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: cap_open.stream_id, chunk: vec![0xCC; 200] }).unwrap())
+    rpc_call::<_, WriteStreamChunkResponse>(&svc, &plugin_cap, "write_stream_chunk", &WriteStreamChunkRequest { stream_id: cap_open.stream_id, chunk: vec![0xCC; 200] })
       .await
       .unwrap_err()
       .contains("cumulative write size")
@@ -2013,29 +1993,21 @@ async fn fs_rpc_chunked_write_stream_and_read_file_range_above_one_mib() {
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
   let fiber_ctx = captured_ctx.lock().unwrap().take().unwrap();
   let plugin_disp = WasmRpcCallerContext::for_plugin(404, Arc::new(HashSet::new()), &limits_small).with_fs_root(Some("plugin_disp".into())).with_context(fiber_ctx);
-  let disp_open: WriteStreamOpenResponse =
-    decode_postcard(&svc.call_with_context(&plugin_disp, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "abandoned.bin".into() }).unwrap()).await.unwrap()).unwrap();
-  svc.call_with_context(&plugin_disp, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: disp_open.stream_id, chunk: vec![0xDD; 128] }).unwrap()).await.unwrap();
+  let disp_open: WriteStreamOpenResponse = rpc_call(&svc, &plugin_disp, "write_stream_open", &WriteStreamOpenRequest { path: "abandoned.bin".into() }).await.unwrap();
+  let _: WriteStreamChunkResponse = rpc_call(&svc, &plugin_disp, "write_stream_chunk", &WriteStreamChunkRequest { stream_id: disp_open.stream_id, chunk: vec![0xDD; 128] }).await.unwrap();
   fiber.dispose().await.unwrap();
-  assert!(svc.call_with_context(&plugin_disp, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: disp_open.stream_id, chunk: vec![0xEE; 16] }).unwrap()).await.is_err());
+  assert!(rpc_call::<_, WriteStreamChunkResponse>(&svc, &plugin_disp, "write_stream_chunk", &WriteStreamChunkRequest { stream_id: disp_open.stream_id, chunk: vec![0xEE; 16] }).await.is_err());
   assert!(svc.call_with_context(&plugin_disp, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: disp_open.stream_id }).unwrap()).await.is_err());
   assert!(fs.stat(Url::parse("mem:///sandbox/plugin_disp/abandoned.bin").unwrap()).await.is_err());
   // Quota slot was released by fiber disposal so a fresh caller for the same owner can open a new stream.
   let plugin_disp_fresh = WasmRpcCallerContext::for_plugin(404, Arc::new(HashSet::new()), &limits_small).with_fs_root(Some("plugin_disp".into()));
-  let reopened: WriteStreamOpenResponse =
-    decode_postcard(&svc.call_with_context(&plugin_disp_fresh, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "after_dispose.bin".into() }).unwrap()).await.unwrap()).unwrap();
-  svc.call_with_context(&plugin_disp_fresh, "write_stream_abort", encode_postcard(&WriteStreamAbortRequest { stream_id: reopened.stream_id }).unwrap()).await.unwrap();
+  let reopened: WriteStreamOpenResponse = rpc_call(&svc, &plugin_disp_fresh, "write_stream_open", &WriteStreamOpenRequest { path: "after_dispose.bin".into() }).await.unwrap();
+  let _: WriteStreamAbortResponse = rpc_call(&svc, &plugin_disp_fresh, "write_stream_abort", &WriteStreamAbortRequest { stream_id: reopened.stream_id }).await.unwrap();
 }
 
 #[cfg(feature = "bridge-ssr")]
 #[tokio::test]
 async fn ssr_head_hooks_fan_out_concurrently_in_priority_order_and_overlap_render_fragment() {
-  use cordis_package_wasm::bridges::{SsrBridge, ssr_rpc_service};
-  use cordis_package_wasm::wire::services::SERVICE_SSR;
-  use cordis_package_wasm::wire::services::ssr::{
-    FragmentBody, HeadElement, HtmlNode, RegisterHeadHookRequest, RegisterSlotProviderRequest, RenderFragmentRequest, RenderFragmentResponse, SlotProviderSource,
-  };
-
   let build_ssr_plugin = |reg_method: &str, reg_bytes: &[u8], gate: &str, resp_bytes: &[u8], label: &str| {
     let defs = format!(
       r#"(data (i32.const 1024) "ssr") (data (i32.const 1040) "{reg_method}") (data (i32.const 1080) "{}") (data (i32.const 1400) "{gate}") (data (i32.const 1420) "go") (data (i32.const 1500) "{}")"#,
@@ -2140,13 +2112,8 @@ async fn ssr_head_hooks_fan_out_concurrently_in_priority_order_and_overlap_rende
     Some(WasmPluginManifest::new("hp").with_inject([SERVICE_SSR, "sg2"])),
   )
   .await;
-  let frag: RenderFragmentResponse = decode_postcard(
-    &ssr_svc
-      .call_with_context(&WasmRpcCallerContext::host(), "render_fragment", encode_postcard(&RenderFragmentRequest { path: "/p".into(), fragment: "hero".into(), props: vec![] }).unwrap())
-      .await
-      .unwrap(),
-  )
-  .unwrap();
+  let frag: RenderFragmentResponse =
+    rpc_call(&ssr_svc, &WasmRpcCallerContext::host(), "render_fragment", &RenderFragmentRequest { path: "/p".into(), fragment: "hero".into(), props: vec![] }).await.unwrap();
   assert_eq!((frag.body, frag.head), (FragmentBody::Nodes(vec![HtmlNode::Text("rendered-hero".into())]), vec![HeadElement::Meta { name: "description".into(), content: "parallel".into() }]));
   fs.dispose().await.unwrap();
   fh.dispose().await.unwrap();
@@ -2186,10 +2153,6 @@ async fn loader_load_bytes_and_load_file_helpers() {
 #[cfg(feature = "bridges")]
 #[tokio::test]
 async fn fs_read_file_range_at_exact_max_payload_bytes_budget() {
-  use cordis_fs::{Fs, MemoryFs};
-  use cordis_package_wasm::bridges::{WasmFsScope, fs_rpc_service};
-  use cordis_package_wasm::wire::fs::{ReadFileRangeRequest, ReadFileRangeResponse};
-
   let fs = Fs::new();
   let _m = fs.mount("mem:///", Arc::new(MemoryFs::new())).unwrap();
   fs.mkdir_all(Url::parse("mem:///sandbox/sub/").unwrap()).await.unwrap();
