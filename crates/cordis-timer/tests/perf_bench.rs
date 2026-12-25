@@ -117,7 +117,9 @@ fn run_perf_benchmarks() {
     }
     rt.block_on(async {
       tokio::time::advance(Duration::from_millis(100)).await;
+      let deadline = Instant::now() + Duration::from_secs(10);
       while fired.load(Ordering::Relaxed) < 500 {
+        assert!(Instant::now() < deadline, "timed out waiting for 500 one-shot timers");
         tokio::task::yield_now().await;
       }
     });
@@ -323,7 +325,7 @@ fn bench_timer_hot_paths() {
           }
         });
       }
-      notify.notified().await;
+      tokio::time::timeout(Duration::from_secs(30), notify.notified()).await.expect("timed out waiting for warmup oneshot burst");
 
       for _ in 0..SAMPLES {
         let done = Arc::new(AtomicUsize::new(0));
@@ -338,7 +340,7 @@ fn bench_timer_hot_paths() {
             }
           });
         }
-        notify.notified().await;
+        tokio::time::timeout(Duration::from_secs(30), notify.notified()).await.expect("timed out waiting for oneshot burst");
         times.push(start.elapsed());
       }
       root.fiber().dispose().await.unwrap();
