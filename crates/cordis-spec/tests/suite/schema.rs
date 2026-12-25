@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use cordis_spec::schema::{Field, MAX_SCHEMA_DEPTH, SchemaType};
+use cordis_spec::schema::{Field, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, SchemaType};
 use cordis_spec::value::ConfigValue;
 
 const DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
@@ -879,4 +879,28 @@ fn json_schema_import_security_cycles_depth_and_error_paths() {
   };
   assert_eq!(SchemaType::from_json_schema(&build_ref_chain(MAX_SCHEMA_DEPTH - 1)).unwrap(), SchemaType::Boolean);
   assert_import_err(&build_ref_chain(MAX_SCHEMA_DEPTH), "$", "depth exceeded");
+
+  // Node budget: 30-level binary $ref DAG stays under MAX_SCHEMA_DEPTH but fails fast on node budget.
+  let dag_levels = 30usize;
+  let mut dag_defs = Vec::with_capacity(dag_levels + 1);
+  for i in 0..dag_levels {
+    let next = format!("#/$defs/d{}", i + 1);
+    let node = obj([("type", s("object")), ("properties", obj([("a", obj([("$ref", s(&next))])), ("b", obj([("$ref", s(&next))]))]))]);
+    dag_defs.push((format!("d{i}"), node));
+  }
+  dag_defs.push((format!("d{dag_levels}"), obj([("type", s("boolean"))])));
+  let ref_dag = obj([("$defs", ConfigValue::object(dag_defs)), ("$ref", s("#/$defs/d0"))]);
+  let dag_err = SchemaType::from_json_schema(&ref_dag).unwrap_err();
+  assert!(dag_err.path.starts_with("$.properties."), "unexpected path: {dag_err}");
+  assert!(dag_err.message.contains("node budget exceeded"), "unexpected error: {dag_err}");
+
+  // Node budget: flat schema at exactly MAX_SCHEMA_NODES passes; MAX_SCHEMA_NODES + 1 fails.
+  let build_flat = |prop_count: usize| {
+    let props = (0..prop_count).map(|i| (format!("f{i}"), obj([("type", s("boolean"))]))).collect::<Vec<_>>();
+    obj([("type", s("object")), ("properties", ConfigValue::object(props))])
+  };
+  assert!(SchemaType::from_json_schema(&build_flat(MAX_SCHEMA_NODES - 1)).is_ok());
+  let flat_err = SchemaType::from_json_schema(&build_flat(MAX_SCHEMA_NODES)).unwrap_err();
+  assert!(flat_err.path.starts_with("$.properties."), "unexpected path: {flat_err}");
+  assert!(flat_err.message.contains("node budget exceeded"), "unexpected error: {flat_err}");
 }
