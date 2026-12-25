@@ -13,6 +13,7 @@ use futures_util::{Stream, StreamExt};
 
 mod cache_and_ssr;
 mod declarative_engine;
+mod perf_bench;
 
 pub fn compile(src: &str) -> CompiledTemplate {
   TemplateCompiler::new().compile(src).unwrap()
