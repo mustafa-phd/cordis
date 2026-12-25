@@ -18,7 +18,7 @@ pub const MAX_HEAD_COLLECT_DEPTH: usize = 64;
 pub const DEFAULT_MAX_HEAD_ELEMENTS: usize = 256;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) enum HeadKey {
+enum HeadKey {
   Title,
   Charset,
   Canonical,
@@ -107,21 +107,23 @@ pub(crate) fn collect_link_headers_from_nodes(nodes: &[Html], seen: &mut HashSet
 
 const HEAD_SMALL_CAP: usize = 16;
 
-pub(crate) enum HeadKeySet {
+enum HeadKeySetInner {
   Small(Vec<HeadKey>),
   Large(HashSet<HeadKey>),
 }
 
+pub(crate) struct HeadKeySet(HeadKeySetInner);
+
 impl Default for HeadKeySet {
   fn default() -> Self {
-    Self::Small(Vec::new())
+    Self(HeadKeySetInner::Small(Vec::new()))
   }
 }
 
 impl HeadKeySet {
-  pub(crate) fn insert(&mut self, k: HeadKey) -> bool {
-    match self {
-      Self::Small(v) => {
+  fn insert(&mut self, k: HeadKey) -> bool {
+    match &mut self.0 {
+      HeadKeySetInner::Small(v) => {
         if v.iter().any(|ek| ek == &k) {
           return false;
         }
@@ -134,10 +136,10 @@ impl HeadKeySet {
           s.insert(ek);
         }
         let inserted = s.insert(k);
-        *self = Self::Large(s);
+        self.0 = HeadKeySetInner::Large(s);
         inserted
       }
-      Self::Large(s) => s.insert(k),
+      HeadKeySetInner::Large(s) => s.insert(k),
     }
   }
 }
