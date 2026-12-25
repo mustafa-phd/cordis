@@ -2,7 +2,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -20,9 +20,6 @@ struct CachePadded<T>(T);
 const OK_SHARDS: usize = 32;
 #[cfg(target_arch = "wasm32")]
 const OK_SHARDS: usize = 1;
-
-#[cfg(not(target_arch = "wasm32"))]
-static SHARD_OVERFLOW: AtomicBool = AtomicBool::new(false);
 
 #[cfg(not(target_arch = "wasm32"))]
 struct LocalPool {
@@ -50,11 +47,7 @@ fn now_epoch_ms() -> u64 {
 #[cold]
 fn init_shard(cell: &Cell<usize>) -> usize {
   static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
-  let raw = NEXT_SHARD.fetch_add(1, Ordering::Relaxed);
-  if raw >= OK_SHARDS {
-    SHARD_OVERFLOW.store(true, Ordering::Release);
-  }
-  let assigned = raw & (OK_SHARDS - 1);
+  let assigned = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) & (OK_SHARDS - 1);
   cell.set(assigned);
   assigned
 }
@@ -116,18 +109,13 @@ impl ExporterStatus {
   fn record_ok_shard(&self, shard_idx: usize, sn: u64) {
     let shard = &self.ok_shards[shard_idx].0;
     #[cfg(not(target_arch = "wasm32"))]
-    if !SHARD_OVERFLOW.load(Ordering::Relaxed) {
-      if shard.load(Ordering::Relaxed) < sn {
-        shard.store(sn, Ordering::Release);
-      }
-      return;
+    if shard.load(Ordering::Relaxed) < sn {
+      shard.fetch_max(sn, Ordering::Release);
     }
     #[cfg(target_arch = "wasm32")]
     if shard.load(Ordering::Relaxed) < sn {
       shard.store(sn, Ordering::Release);
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    shard.fetch_max(sn, Ordering::Release);
   }
   #[cold]
   fn should_report_err(&self, sn: u64) -> bool {

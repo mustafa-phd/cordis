@@ -13,6 +13,7 @@ use crate::level::{LogLevelFilter, LoggerLevel, lookup_prefix_with_default};
 use crate::message::Message;
 
 pub const DEFAULT_QUEUE_CAPACITY: usize = 4_096;
+pub const DEFAULT_QUEUE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum BackpressureMode {
@@ -28,11 +29,20 @@ pub struct ExporterConfig {
   pub timestamps: bool,
   pub ansi: bool,
   pub queue_capacity: usize,
+  pub queue_max_bytes: usize,
   pub backpressure: BackpressureMode,
 }
 impl Default for ExporterConfig {
   fn default() -> Self {
-    Self { levels: None, format: OutputFormat::default(), timestamps: true, ansi: false, queue_capacity: DEFAULT_QUEUE_CAPACITY, backpressure: BackpressureMode::Lossy }
+    Self {
+      levels: None,
+      format: OutputFormat::default(),
+      timestamps: true,
+      ansi: false,
+      queue_capacity: DEFAULT_QUEUE_CAPACITY,
+      queue_max_bytes: DEFAULT_QUEUE_MAX_BYTES,
+      backpressure: BackpressureMode::Lossy,
+    }
   }
 }
 impl ExporterConfig {
@@ -65,6 +75,10 @@ impl ExporterConfig {
   }
   pub fn with_queue_capacity(mut self, capacity: usize) -> Self {
     self.queue_capacity = capacity;
+    self
+  }
+  pub fn with_queue_max_bytes(mut self, max_bytes: usize) -> Self {
+    self.queue_max_bytes = max_bytes;
     self
   }
   pub fn with_backpressure(mut self, mode: BackpressureMode) -> Self {
@@ -203,7 +217,7 @@ mod backend {
     scratch: Mutex<EncodeScratch>,
   }
   impl ConsoleBackend {
-    pub(super) fn stdio(_queue_capacity: usize, _backpressure: BackpressureMode) -> Self {
+    pub(super) fn stdio(_queue_capacity: usize, _queue_max_bytes: usize, _backpressure: BackpressureMode) -> Self {
       Self { scratch: Mutex::new(EncodeScratch::new(256)) }
     }
     pub(super) fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions, _mode: BackpressureMode, last_error: &Arc<ErrorSlot>) -> Result<(), String> {
@@ -243,12 +257,14 @@ mod backend {
   const WORKER_BUF_INIT_CAP: usize = 512;
   const WORKER_BUF_MAX_RETAIN: usize = 64 * 1024;
   const WORKER_BATCH_FLUSH_BYTES: usize = 32 * 1024;
-  const ENCODED_BATCH_MAX_RETAIN: usize = 4 * 1024 * 1024;
+  const INLINE_ENCODE_THRESHOLD: usize = 4 * 1024;
+  const INLINE_ARENA_MAX_CAP: usize = 256 * 1024;
   const WORKER_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 
   enum RecordPayload {
     Message { msg: Arc<Message>, opts: FormatOptions },
     Encoded { start: usize, end: usize, ts: u64, is_stderr: bool },
+    OwnedEncoded { bytes: Box<[u8]>, ts: u64, is_stderr: bool },
     BatchScratch { ts: u64, is_stderr: bool, err: Option<Box<str>> },
   }
   enum WorkerCmd<P = ()> {
@@ -259,6 +275,8 @@ mod backend {
   struct QueueState<P> {
     queue: Vec<WorkerCmd<P>>,
     encoded_bytes: Vec<u8>,
+    queued_bytes: usize,
+    draining_bytes: usize,
     closed: bool,
     worker_waiting: bool,
     waiters_full: usize,
@@ -268,7 +286,9 @@ mod backend {
 
   struct SharedQueue<P> {
     cap: usize,
+    max_bytes: usize,
     queued: AtomicUsize,
+    in_flight_bytes: AtomicUsize,
     urgent: AtomicBool,
     state: CachePadded<Mutex<QueueState<P>>>,
     not_empty: Condvar,
@@ -276,9 +296,11 @@ mod backend {
   }
   impl<P> SharedQueue<P> {
     #[inline]
-    fn push_locked(&self, g: &mut QueueState<P>, cmd: WorkerCmd<P>, is_urgent: bool) -> bool {
+    fn push_locked(&self, g: &mut QueueState<P>, cmd: WorkerCmd<P>, payload_bytes: usize, is_urgent: bool) -> bool {
       g.queue.push(cmd);
+      g.queued_bytes = g.queued_bytes.saturating_add(payload_bytes);
       self.queued.store(g.queue.len(), Ordering::Relaxed);
+      self.in_flight_bytes.store(g.queued_bytes.saturating_add(g.draining_bytes), Ordering::Relaxed);
       if is_urgent {
         self.urgent.store(true, Ordering::Release);
       }
@@ -288,6 +310,11 @@ mod backend {
       } else {
         false
       }
+    }
+    #[inline]
+    fn bytes_full(&self, g: &QueueState<P>, payload_bytes: usize) -> bool {
+      let in_flight = g.queued_bytes.saturating_add(g.draining_bytes);
+      if payload_bytes == 0 { in_flight >= self.max_bytes } else { in_flight.saturating_add(payload_bytes) > self.max_bytes }
     }
   }
   trait CoalesceTarget {
@@ -311,18 +338,30 @@ mod backend {
   }
   impl<P: Send + 'static> WorkerHandle<P> {
     fn spawn_sink<S: Send + 'static>(
-      name: &str, cap: usize, coalesce_encoded: bool, mut state: S, mut on_write: impl FnMut(&mut S, RecordPayload, &[u8], u32, P, &mut EncodeScratch) + Send + 'static,
+      name: &str, cap: usize, max_bytes: usize, coalesce_encoded: bool, mut state: S, mut on_write: impl FnMut(&mut S, RecordPayload, &[u8], u32, P, &mut EncodeScratch) + Send + 'static,
       mut on_flush: impl FnMut(&mut S, bool) + Send + 'static,
     ) -> Result<Self, String>
     where
       P: CoalesceTarget,
     {
       let cap = cap.max(1);
+      let max_bytes = max_bytes.max(1);
+      let arena_cap = max_bytes.min(INLINE_ARENA_MAX_CAP);
       let q = Arc::new(SharedQueue {
         cap,
+        max_bytes,
         queued: AtomicUsize::new(0),
+        in_flight_bytes: AtomicUsize::new(0),
         urgent: AtomicBool::new(false),
-        state: CachePadded(Mutex::new(QueueState { queue: Vec::with_capacity(cap.min(1024)), encoded_bytes: Vec::new(), closed: false, worker_waiting: false, waiters_full: 0 })),
+        state: CachePadded(Mutex::new(QueueState {
+          queue: Vec::with_capacity(cap.min(1024)),
+          encoded_bytes: Vec::with_capacity(arena_cap),
+          queued_bytes: 0,
+          draining_bytes: 0,
+          closed: false,
+          worker_waiting: false,
+          waiters_full: 0,
+        })),
         not_empty: Condvar::new(),
         not_full: Condvar::new(),
       });
@@ -332,7 +371,7 @@ mod backend {
         .spawn(move || {
           let mut scratch = EncodeScratch::new(WORKER_BUF_INIT_CAP);
           let mut local: Vec<WorkerCmd<P>> = Vec::with_capacity(cap.min(1024));
-          let mut local_bytes: Vec<u8> = Vec::new();
+          let mut local_bytes: Vec<u8> = Vec::with_capacity(arena_cap);
           let mut dirty_since: Option<Instant> = None;
           let mut writes_since_check: u32 = 0;
           let mut flush_now = |state: &mut S, dirty: &mut Option<Instant>, count: &mut u32, explicit: bool| {
@@ -341,7 +380,7 @@ mod backend {
             *count = 0;
           };
           'worker: loop {
-            let wake_full = {
+            let (batch_bytes, wake_full) = {
               let mut g = lock(&worker_q.state.0);
               while g.queue.is_empty() && !g.closed {
                 worker_q.queued.store(0, Ordering::Relaxed);
@@ -374,9 +413,12 @@ mod backend {
               }
               std::mem::swap(&mut g.queue, &mut local);
               std::mem::swap(&mut g.encoded_bytes, &mut local_bytes);
+              let batch_bytes = g.queued_bytes;
+              g.queued_bytes = 0;
+              g.draining_bytes = batch_bytes;
               worker_q.queued.store(0, Ordering::Relaxed);
               worker_q.urgent.store(false, Ordering::Relaxed);
-              g.waiters_full > 0
+              (batch_bytes, g.waiters_full > 0 && batch_bytes < worker_q.max_bytes)
             };
             if wake_full {
               worker_q.not_full.notify_all();
@@ -466,8 +508,16 @@ mod backend {
             drop(drain);
             scratch.maybe_shrink(WORKER_BUF_MAX_RETAIN);
             local_bytes.clear();
-            if local_bytes.capacity() > ENCODED_BATCH_MAX_RETAIN {
-              local_bytes.shrink_to(256 * 1024);
+            if batch_bytes > 0 {
+              let wake_full = {
+                let mut g = lock(&worker_q.state.0);
+                g.draining_bytes = 0;
+                worker_q.in_flight_bytes.store(g.queued_bytes, Ordering::Release);
+                g.waiters_full > 0
+              };
+              if wake_full {
+                worker_q.not_full.notify_all();
+              }
             }
             if batch_dirty && dirty_since.is_none() {
               dirty_since = Some(Instant::now());
@@ -494,23 +544,29 @@ mod backend {
       Ok(Self { q, join: Mutex::new(Some(handle)) })
     }
     #[inline]
-    fn send_with(&self, make_cmd: impl FnOnce(&mut Vec<u8>) -> WorkerCmd<P>, mode: BackpressureMode, dropped: &AtomicU64, last_error: &ErrorSlot, label: &str) -> Result<(), String> {
+    fn send_with(
+      &self, payload_bytes: usize, make_cmd: impl FnOnce(&mut Vec<u8>) -> WorkerCmd<P>, mode: BackpressureMode, dropped: &AtomicU64, last_error: &ErrorSlot, label: &str,
+    ) -> Result<(), String> {
       let res = {
         let mut g = lock(&self.q.state.0);
         match mode {
           BackpressureMode::Lossy => {
             if g.closed {
               Err("worker disconnected")
-            } else if g.queue.len() >= self.q.cap {
+            } else if g.queue.len() >= self.q.cap || self.q.bytes_full(&g, payload_bytes) {
               dropped.fetch_add(1, Ordering::Relaxed);
               Err("queue full; record dropped")
             } else {
               let cmd = make_cmd(&mut g.encoded_bytes);
-              Ok(self.q.push_locked(&mut g, cmd, false))
+              Ok(self.q.push_locked(&mut g, cmd, payload_bytes, false))
             }
           }
           BackpressureMode::Block => {
-            while g.queue.len() >= self.q.cap && !g.closed {
+            while !g.closed {
+              let oversized_empty = payload_bytes > self.q.max_bytes && g.queue.is_empty() && g.draining_bytes == 0;
+              if g.queue.len() < self.q.cap && (!self.q.bytes_full(&g, payload_bytes) || oversized_empty) {
+                break;
+              }
               g.waiters_full += 1;
               g = self.q.not_full.wait(g).unwrap_or_else(|e| e.into_inner());
               g.waiters_full -= 1;
@@ -519,7 +575,7 @@ mod backend {
               Err("worker disconnected")
             } else {
               let cmd = make_cmd(&mut g.encoded_bytes);
-              Ok(self.q.push_locked(&mut g, cmd, false))
+              Ok(self.q.push_locked(&mut g, cmd, payload_bytes, false))
             }
           }
         }
@@ -542,7 +598,7 @@ mod backend {
       let (ack_tx, ack_rx) = std_mpsc::sync_channel(1);
       let (pushed, wake) = {
         let mut g = lock(&self.q.state.0);
-        if g.closed { (false, false) } else { (true, self.q.push_locked(&mut g, WorkerCmd::Flush(ack_tx), true)) }
+        if g.closed { (false, false) } else { (true, self.q.push_locked(&mut g, WorkerCmd::Flush(ack_tx), 0, true)) }
       };
       if wake {
         self.q.not_empty.notify_one();
@@ -556,7 +612,7 @@ mod backend {
     fn flush_nonblocking(&self) {
       let wake = {
         let mut g = lock(&self.q.state.0);
-        if !g.closed && g.queue.len() < self.q.cap { self.q.push_locked(&mut g, WorkerCmd::FlushAsync, true) } else { false }
+        if !g.closed && g.queue.len() < self.q.cap { self.q.push_locked(&mut g, WorkerCmd::FlushAsync, 0, true) } else { false }
       };
       if wake {
         self.q.not_empty.notify_one();
@@ -599,11 +655,28 @@ mod backend {
   #[inline]
   fn send_encoded<P: Send + 'static>(w: &WorkerHandle<P>, bytes: &[u8], ts: u64, is_stderr: bool, extra: P, ctx: &SendCtx<'_>) -> Result<(), String> {
     let err_gen = ctx.last_error.epoch_relaxed();
+    let len = bytes.len();
+    if len > INLINE_ENCODE_THRESHOLD {
+      let staged = (ctx.mode == BackpressureMode::Block || len <= w.q.max_bytes).then(|| Box::<[u8]>::from(bytes));
+      return w.send_with(
+        len,
+        |_| WorkerCmd::Write { payload: RecordPayload::OwnedEncoded { bytes: staged.unwrap_or_else(|| Box::from(bytes)), ts, is_stderr }, err_gen, extra },
+        ctx.mode,
+        ctx.dropped,
+        ctx.last_error,
+        ctx.label,
+      );
+    }
     w.send_with(
+      len,
       |buf| {
-        let start = buf.len();
-        buf.extend_from_slice(bytes);
-        WorkerCmd::Write { payload: RecordPayload::Encoded { start, end: buf.len(), ts, is_stderr }, err_gen, extra }
+        if len <= buf.capacity().saturating_sub(buf.len()) {
+          let start = buf.len();
+          buf.extend_from_slice(bytes);
+          WorkerCmd::Write { payload: RecordPayload::Encoded { start, end: buf.len(), ts, is_stderr }, err_gen, extra }
+        } else {
+          WorkerCmd::Write { payload: RecordPayload::OwnedEncoded { bytes: Box::from(bytes), ts, is_stderr }, err_gen, extra }
+        }
       },
       ctx.mode,
       ctx.dropped,
@@ -615,23 +688,17 @@ mod backend {
   fn enqueue_record<'a, P: Send + 'static>(init: impl FnOnce() -> &'a Result<WorkerHandle<P>, String>, msg: &Arc<Message>, opts: FormatOptions, extra: P, ctx: SendCtx<'_>) -> Result<(), String> {
     let ts = msg.ts;
     let is_stderr = matches!(msg.kind, LoggerType::Error | LoggerType::Warn);
-    if opts.format == OutputFormat::Json {
-      return with_encoded_record(opts, msg, |bytes| match init() {
-        Ok(w) => send_encoded(w, bytes, ts, is_stderr, extra, &ctx),
-        Err(err) => Err(err.clone()),
-      })
-      .inspect_err(|err| ctx.last_error.set_err(err.clone()));
-    }
     match init() {
       Ok(w) => {
         let q = w.q.queued.load(Ordering::Relaxed);
-        let has_room = ctx.mode == BackpressureMode::Block || q < w.q.cap;
-        let should_pre_encode = has_room && (ctx.pre_encode || (w.q.cap >= 64 && q >= w.q.cap / 2));
+        let in_flight = w.q.in_flight_bytes.load(Ordering::Relaxed);
+        let has_room = ctx.mode == BackpressureMode::Block || (q < w.q.cap && in_flight < w.q.max_bytes);
+        let should_pre_encode = has_room && (ctx.pre_encode || opts.format == OutputFormat::Json || (w.q.cap >= 64 && q >= w.q.cap / 2));
         if should_pre_encode {
           with_encoded_record(opts, msg, |bytes| send_encoded(w, bytes, ts, is_stderr, extra, &ctx)).inspect_err(|err| ctx.last_error.set_err(err.clone()))
         } else {
           let err_gen = ctx.last_error.epoch_relaxed();
-          w.send_with(|_| WorkerCmd::Write { payload: RecordPayload::Message { msg: Arc::clone(msg), opts }, err_gen, extra }, ctx.mode, ctx.dropped, ctx.last_error, ctx.label)
+          w.send_with(0, |_| WorkerCmd::Write { payload: RecordPayload::Message { msg: Arc::clone(msg), opts }, err_gen, extra }, ctx.mode, ctx.dropped, ctx.last_error, ctx.label)
         }
       }
       Err(err) => {
@@ -645,6 +712,7 @@ mod backend {
   fn dispatch_payload(payload: RecordPayload, encoded_bytes: &[u8], scratch: &mut EncodeScratch, mut write: impl FnMut(u64, bool, &[u8]) -> Result<(), String>) -> Result<(), String> {
     match payload {
       RecordPayload::Encoded { start, end, ts, is_stderr } => write(ts, is_stderr, &encoded_bytes[start..end]),
+      RecordPayload::OwnedEncoded { bytes, ts, is_stderr } => write(ts, is_stderr, &bytes),
       RecordPayload::BatchScratch { ts, is_stderr, err } => {
         if !scratch.buf.is_empty() {
           write(ts, is_stderr, &scratch.buf)?;
@@ -698,6 +766,7 @@ mod backend {
       WorkerHandle::spawn_sink(
         "cordis-console-0",
         DEFAULT_QUEUE_CAPACITY,
+        DEFAULT_QUEUE_MAX_BYTES,
         true,
         ConsoleSink::stdio(),
         |sink, payload, encoded_bytes, err_gen, slot, scratch| match dispatch_payload(payload, encoded_bytes, scratch, |_ts, is_stderr, buf| sink.write_raw(buf, is_stderr, &slot)) {
@@ -713,6 +782,7 @@ mod backend {
     thread_name: &'static str,
     label: &'static str,
     queue_capacity: usize,
+    queue_max_bytes: usize,
     backpressure: BackpressureMode,
     coalesce_encoded: bool,
     dropped: AtomicU64,
@@ -721,8 +791,19 @@ mod backend {
     worker: OnceLock<Result<WorkerHandle<()>, String>>,
   }
   impl<S: Send + 'static> LazyWorker<S> {
-    pub(crate) fn new(thread_name: &'static str, label: &'static str, queue_capacity: usize, backpressure: BackpressureMode, coalesce_encoded: bool, state: S) -> Self {
-      Self { thread_name, label, queue_capacity, backpressure, coalesce_encoded, dropped: AtomicU64::new(0), closed: AtomicBool::new(false), init: Mutex::new(Some(state)), worker: OnceLock::new() }
+    pub(crate) fn new(thread_name: &'static str, label: &'static str, queue_capacity: usize, queue_max_bytes: usize, backpressure: BackpressureMode, coalesce_encoded: bool, state: S) -> Self {
+      Self {
+        thread_name,
+        label,
+        queue_capacity,
+        queue_max_bytes,
+        backpressure,
+        coalesce_encoded,
+        dropped: AtomicU64::new(0),
+        closed: AtomicBool::new(false),
+        init: Mutex::new(Some(state)),
+        worker: OnceLock::new(),
+      }
     }
     pub(crate) fn write_record<W, F>(&self, msg: &Arc<Message>, opts: FormatOptions, last_error: &Arc<ErrorSlot>, mut on_write: W, mut on_flush: F) -> Result<(), String>
     where
@@ -749,6 +830,7 @@ mod backend {
             WorkerHandle::spawn_sink(
               self.thread_name,
               self.queue_capacity,
+              self.queue_max_bytes,
               self.coalesce_encoded,
               (state, false),
               move |(state, dirty), payload, encoded_bytes, err_gen, (), scratch| match dispatch_payload(payload, encoded_bytes, scratch, |ts, is_stderr, buf| {
@@ -800,11 +882,11 @@ mod backend {
   }
   pub(super) struct ConsoleBackend(ConsoleWorker);
   impl ConsoleBackend {
-    pub(super) fn stdio(queue_capacity: usize, backpressure: BackpressureMode) -> Self {
-      Self(if queue_capacity == DEFAULT_QUEUE_CAPACITY {
+    pub(super) fn stdio(queue_capacity: usize, queue_max_bytes: usize, backpressure: BackpressureMode) -> Self {
+      Self(if queue_capacity == DEFAULT_QUEUE_CAPACITY && queue_max_bytes == DEFAULT_QUEUE_MAX_BYTES {
         ConsoleWorker::Shared { wrote: AtomicBool::new(false), dropped: AtomicU64::new(0) }
       } else {
-        ConsoleWorker::Dedicated(Box::new(LazyWorker::new("cordis-console", "console exporter", queue_capacity, backpressure, true, ConsoleSink::stdio())))
+        ConsoleWorker::Dedicated(Box::new(LazyWorker::new("cordis-console", "console exporter", queue_capacity, queue_max_bytes, backpressure, true, ConsoleSink::stdio())))
       })
     }
     pub(super) fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions, mode: BackpressureMode, last_error: &Arc<ErrorSlot>) -> Result<(), String> {
@@ -884,7 +966,10 @@ impl ConsoleExporter {
     if config.queue_capacity == 0 {
       config.queue_capacity = DEFAULT_QUEUE_CAPACITY;
     }
-    let backend = backend::ConsoleBackend::stdio(config.queue_capacity, config.backpressure);
+    if config.queue_max_bytes == 0 {
+      config.queue_max_bytes = DEFAULT_QUEUE_MAX_BYTES;
+    }
+    let backend = backend::ConsoleBackend::stdio(config.queue_capacity, config.queue_max_bytes, config.backpressure);
     Self { config, backend, last_error: Arc::default() }
   }
   pub fn last_error(&self) -> Option<String> {
