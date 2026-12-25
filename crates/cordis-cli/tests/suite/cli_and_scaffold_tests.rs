@@ -1446,3 +1446,58 @@ fn wasi_http_scaffold_wit_export_help_and_completions_integration() {
     vec![DeclarativeWasiHttpRoute { method: "GET".into(), path: "/".into(), max_body_bytes: 0 }, DeclarativeWasiHttpRoute { method: "GET".into(), path: "/health".into(), max_body_bytes: 0 },]
   );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "builder")]
+#[tokio::test]
+async fn reload_dev_specs_on_watch_batch_returns_errors_for_malformed_yaml_and_invalid_dotenv() {
+  let dir = TestProject::new("reload-specs-negative");
+  dir.create_dir("plug-a");
+  let valid_cfg = "plugins:\n  - id: plug-a\n    name: ./dist/plug-a.wasm\n    source: ./plug-a\n    build: [\"sh\", \"-c\", \"true\"]\n";
+  let cfg_path = dir.write_config(valid_cfg);
+  let cfg_s = cfg_path.to_str().unwrap();
+  let (env_opts, env_map, build_opts) = (cordis_cli::EnvLoadOptions::default(), BTreeMap::new(), BuildRunOptions::default());
+
+  // 1. Malformed YAML returns Err without panicking.
+  dir.write_config("plugins:\n  - [unterminated\n");
+  let yaml_err = reload_dev_specs_on_watch_batch(&[DevWatchEvent::ConfigReload], false, cfg_s, &build_opts, &env_opts, &env_map, &[], &[])
+    .await
+    .expect("ConfigReload batch must attempt reload")
+    .expect_err("malformed YAML must return Err");
+  assert!(!yaml_err.to_string().is_empty());
+
+  // 2. Invalid UTF-8 .env returns Err without panicking.
+  dir.write_config(valid_cfg);
+  dir.write_file(".env", [0xff, 0xfe, b'\n']);
+  let utf8_err = reload_dev_specs_on_watch_batch(&[DevWatchEvent::ConfigReload], false, cfg_s, &build_opts, &env_opts, &env_map, &[], &[])
+    .await
+    .expect("ConfigReload batch must attempt reload")
+    .expect_err("invalid UTF-8 .env must return Err");
+  assert!(utf8_err.to_string().contains(".env") || utf8_err.to_string().contains("UTF-8") || !utf8_err.to_string().is_empty());
+
+  // 3. Unreadable .env (directory in place of .env, plus missing explicit env_file) returns Err without panicking.
+  dir.remove_file(".env");
+  dir.create_dir(".env");
+  let unreadable_err = reload_dev_specs_on_watch_batch(&[DevWatchEvent::ConfigReload], false, cfg_s, &build_opts, &env_opts, &env_map, &[], &[])
+    .await
+    .expect("ConfigReload batch must attempt reload")
+    .expect_err("directory .env must return Err");
+  assert!(!unreadable_err.to_string().is_empty());
+  std::fs::remove_dir(dir.path().join(".env")).unwrap();
+
+  let missing_explicit = cordis_cli::EnvLoadOptions { env_files: vec!["missing.env".into()], ..cordis_cli::EnvLoadOptions::default() };
+  let missing_err = reload_dev_specs_on_watch_batch(&[DevWatchEvent::ConfigReload], false, cfg_s, &build_opts, &missing_explicit, &env_map, &[], &[])
+    .await
+    .expect("ConfigReload batch must attempt reload")
+    .expect_err("missing explicit env file must return Err");
+  assert!(missing_err.to_string().contains("missing.env"), "unexpected error: {missing_err}");
+
+  // 4. Subsequent valid .env and cordis.yml reload cleanly.
+  dir.write_file(".env", "OK_KEY=1\n");
+  let ok_specs = reload_dev_specs_on_watch_batch(&[DevWatchEvent::ConfigReload], false, cfg_s, &build_opts, &env_opts, &env_map, &[], &[])
+    .await
+    .expect("ConfigReload batch must attempt reload")
+    .expect("valid files must reload cleanly");
+  assert_eq!(ok_specs.len(), 1);
+  assert_eq!(ok_specs[0].id, "plug-a");
+}
