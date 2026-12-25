@@ -4,7 +4,7 @@ use crate::{
   reflect::{Inject, RealmId, declared_provisions, downcast_cfg},
   service::Service,
   utils::{
-    AnyArc, CoreError, FastSet,
+    AnyArc, CoreError, FastMap, FastSet,
     chain::{Chain, Key},
     into_any_arc,
     lock::{read, write},
@@ -13,6 +13,7 @@ use crate::{
 use futures_util::future::{BoxFuture, ready};
 use std::{
   any::Any,
+  borrow::Cow,
   collections::{HashMap, HashSet},
   future::Future,
   sync::{
@@ -33,8 +34,8 @@ struct OverrideSpec<'a> {
 
 #[derive(Default)]
 pub(super) struct ProviderIndex {
-  by_service: HashMap<String, HashMap<u64, u32>>,
-  pub(super) fibers: HashMap<u64, Weak<FiberInner>>,
+  by_service: FastMap<String, FastMap<u64, u32>>,
+  pub(super) fibers: FastMap<u64, Weak<FiberInner>>,
 }
 impl ProviderIndex {
   pub(super) fn add(&mut self, fiber: &Fiber, service: &str) {
@@ -190,7 +191,7 @@ pub(super) struct ComponentRuntime {
   pub(super) provide: Vec<String>,
   pub(super) provide_set: FastSet<String>,
   pub(super) executor: ExecutorFn,
-  fibers: RwLock<(Chain<Fiber>, HashMap<u64, Key>)>,
+  fibers: RwLock<(Chain<Fiber>, FastMap<u64, Key>)>,
 }
 impl ComponentRuntime {
   fn from_component(c: &Component) -> Arc<Self> {
@@ -200,7 +201,7 @@ impl ComponentRuntime {
       provide_set: c.provide.iter().cloned().collect(),
       provide: c.provide.clone(),
       executor: Arc::clone(&c.executor),
-      fibers: RwLock::new((Chain::new(), HashMap::new())),
+      fibers: RwLock::new((Chain::new(), FastMap::default())),
     })
   }
   fn fibers(&self) -> Vec<Fiber> {
@@ -256,7 +257,7 @@ impl AliasTable {
 
 #[derive(Default)]
 pub(super) struct ComponentRegistryInner {
-  runtimes: RwLock<HashMap<u64, Arc<ComponentRuntime>>>,
+  runtimes: RwLock<FastMap<u64, Arc<ComponentRuntime>>>,
   alias_count: AtomicUsize,
   aliases: RwLock<AliasTable>,
   pub(super) providers: RwLock<ProviderIndex>,
@@ -405,15 +406,18 @@ impl Context {
     let runtime = comps.get_or_insert_runtime(&component);
     let inject = Arc::new(component.inject);
     let fiber = Fiber::new_child(Arc::clone(&owner.inner.root), owner.clone(), options, config, Arc::clone(&inject), Arc::clone(&runtime));
-    let fiber_ctx = owner.map_inner(|i| (i.fiber, i.generation) = (fiber.clone(), 0));
+    let fiber_ctx = owner.map_inner(|i| {
+      (i.fiber, i.generation, i.is_root) = (fiber.clone(), 0, false);
+    });
     write(&fiber.inner.data).ctx = Some(fiber_ctx.clone());
     runtime.add_fiber(fiber.clone());
     let (f_disp, owner_weak) = (fiber.clone(), Arc::downgrade(&owner.fiber().inner));
-    let parent_disp = owner.fiber().effect_with_entry(&owner, move || Ok(EffectEntry::from_internal(InternalDisposer::ChildFiber(f_disp), Some("fiber"), Some(owner_weak)))).inspect_err(|_| {
-      runtime.remove_fiber(fiber.id());
-      comps.remove_if_drained(&runtime);
-      write(&fiber.inner.data).ctx = None;
-    })?;
+    let parent_disp =
+      owner.fiber().effect_with_entry(&owner, move || Ok(EffectEntry::from_internal(InternalDisposer::ChildFiber(f_disp), Some(Cow::Borrowed("fiber")), Some(owner_weak)))).inspect_err(|_| {
+        runtime.remove_fiber(fiber.id());
+        comps.remove_if_drained(&runtime);
+        write(&fiber.inner.data).ctx = None;
+      })?;
     if !runtime.provide.is_empty() {
       let mut idx = write(&comps.providers);
       runtime.provide.iter().for_each(|svc| idx.add(&fiber, svc));
