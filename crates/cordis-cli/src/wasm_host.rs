@@ -645,8 +645,8 @@ fn herr(c: &'static str, m: impl std::fmt::Display) -> (&'static str, String) {
   (c, m.to_string())
 }
 
-pub(crate) fn decl_name(decl: &ConfigValue) -> String {
-  decl.get("name").and_then(ConfigValue::as_str).unwrap_or("").to_owned()
+pub(crate) fn decl_name(decl: &ConfigValue) -> &str {
+  decl.get("name").and_then(ConfigValue::as_str).unwrap_or("")
 }
 
 pub(crate) fn cerr(m: impl std::fmt::Display) -> CoreError {
@@ -710,10 +710,10 @@ fn parse_config_schema(v: &ConfigValue) -> Result<WasmConfigSchema, String> {
 fn resolve_decl_wasm_manifest_with_sidecar(decl: &ConfigValue, sidecar: Option<(PathBuf, WasmPluginManifest)>) -> Result<WasmPluginManifest, CoreError> {
   let spec = decl_name(decl);
   let logical = decl.spec_id().map(str::trim).filter(|s| !s.is_empty()).map(String::from).unwrap_or_else(|| {
-    if is_wasm_path(&spec) {
-      Path::new(strip_query_and_fragment(&spec)).file_stem().and_then(|s| s.to_str()).filter(|s| !s.trim().is_empty()).map(String::from).unwrap_or_else(|| spec.clone())
+    if is_wasm_path(spec) {
+      Path::new(strip_query_and_fragment(spec)).file_stem().and_then(|s| s.to_str()).filter(|s| !s.trim().is_empty()).map(String::from).unwrap_or_else(|| spec.to_owned())
     } else {
-      spec.clone()
+      spec.to_owned()
     }
   });
   let (mut m, signed, sc_path) = match sidecar {
@@ -724,17 +724,17 @@ fn resolve_decl_wasm_manifest_with_sidecar(decl: &ConfigValue, sidecar: Option<(
     None => (WasmPluginManifest::new(logical.clone()), false, None),
   };
   let overlay: DeclManifestOverlay =
-    if matches!(decl, ConfigValue::Object(_)) { crate::config::deserialize_config_value(decl, false, false).map_err(|e| merr(&spec, e.to_string()))? } else { DeclManifestOverlay::default() };
-  let profile = overlay.profile.map(|s| WasmResourceProfile::parse(&s).ok_or_else(|| merr(&spec, format!("unknown profile `{s}`")))).transpose()?;
+    if matches!(decl, ConfigValue::Object(_)) { crate::config::deserialize_config_value(decl, false, false).map_err(|e| merr(spec, e.to_string()))? } else { DeclManifestOverlay::default() };
+  let profile = overlay.profile.map(|s| WasmResourceProfile::parse(&s).ok_or_else(|| merr(spec, format!("unknown profile `{s}`")))).transpose()?;
   let limits: Option<WasmManifestLimits> =
-    decl.get("limits").filter(|v| !matches!(v, ConfigValue::Null)).map(|v| crate::config::deserialize_config_value(v, true, true).map_err(|e| merr(&spec, e.to_string()))).transpose()?;
+    decl.get("limits").filter(|v| !matches!(v, ConfigValue::Null)).map(|v| crate::config::deserialize_config_value(v, true, true).map_err(|e| merr(spec, e.to_string()))).transpose()?;
   let wasi: Option<WasmWasiPolicy> =
-    decl.get("wasi").filter(|v| !matches!(v, ConfigValue::Null)).map(|v| crate::config::deserialize_config_value(v, false, true).map_err(|e| merr(&spec, e.to_string()))).transpose()?;
+    decl.get("wasi").filter(|v| !matches!(v, ConfigValue::Null)).map(|v| crate::config::deserialize_config_value(v, false, true).map_err(|e| merr(spec, e.to_string()))).transpose()?;
   let config_schema =
-    decl.get("config_schema").or_else(|| decl.get("configSchema")).filter(|v| !matches!(v, ConfigValue::Null)).map(|v| parse_config_schema(v).map_err(|e| merr(&spec, e))).transpose()?;
+    decl.get("config_schema").or_else(|| decl.get("configSchema")).filter(|v| !matches!(v, ConfigValue::Null)).map(|v| parse_config_schema(v).map_err(|e| merr(spec, e))).transpose()?;
   let deny = |k: &str| {
     let p = sc_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
-    merr(&spec, format!("inline `{k}` cannot alter signed sidecar {p}"))
+    merr(spec, format!("inline `{k}` cannot alter signed sidecar {p}"))
   };
   let set = |k, v: Option<HashSet<String>>, dst: &mut HashSet<String>| -> Result<(), CoreError> {
     if let Some(v) = v {
@@ -775,13 +775,13 @@ fn resolve_decl_wasm_manifest_with_sidecar(decl: &ConfigValue, sidecar: Option<(
   opt!("config_schema", config_schema => m.config_schema; false);
   opt!("signature", overlay.signature => m.signature; false);
   if let Some(raw) = overlay.blake3 {
-    parse_blake3_hex(&raw).map_err(|e| merr(&spec, e))?;
+    parse_blake3_hex(&raw).map_err(|e| merr(spec, e))?;
     opt!("blake3", Some(raw.trim().to_ascii_lowercase()) => m.expected_blake3; true);
   }
   if m.name.trim().is_empty() {
     m.name = logical;
   }
-  m.validate().map_err(|e| merr(&spec, e))?;
+  m.validate().map_err(|e| merr(spec, e))?;
   Ok(m)
 }
 
@@ -793,8 +793,20 @@ fn convert_config_value(val: &ConfigValue, depth: usize) -> Result<WireConfigVal
     ConfigValue::Int(i) => Ok(WireConfigValue::Int(*i)),
     ConfigValue::Float(f) => Ok(WireConfigValue::Float(*f)),
     ConfigValue::String(s) => Ok(WireConfigValue::String(s.clone())),
-    ConfigValue::Array(items) => Ok(WireConfigValue::Array(items.iter().map(|it| convert_config_value(it, depth + 1)).collect::<Result<_, _>>()?)),
-    ConfigValue::Object(entries) => Ok(WireConfigValue::Object(entries.iter().map(|(k, v)| Ok((k.clone(), convert_config_value(v, depth + 1)?))).collect::<Result<_, CoreError>>()?)),
+    ConfigValue::Array(items) => {
+      let mut out = Vec::with_capacity(items.len());
+      for it in items {
+        out.push(convert_config_value(it, depth + 1)?);
+      }
+      Ok(WireConfigValue::Array(out))
+    }
+    ConfigValue::Object(entries) => {
+      let mut out = Vec::with_capacity(entries.len());
+      for (k, v) in entries {
+        out.push((k.clone(), convert_config_value(v, depth + 1)?));
+      }
+      Ok(WireConfigValue::Object(out))
+    }
   }
 }
 
@@ -897,6 +909,28 @@ fn deny_with_base(base: Option<Url>) -> FsIntercept {
   d
 }
 
+fn canonical_http_method(raw: &str) -> Option<&'static str> {
+  if raw.eq_ignore_ascii_case("GET") {
+    Some("GET")
+  } else if raw.eq_ignore_ascii_case("POST") {
+    Some("POST")
+  } else if raw.eq_ignore_ascii_case("PUT") {
+    Some("PUT")
+  } else if raw.eq_ignore_ascii_case("DELETE") {
+    Some("DELETE")
+  } else if raw.eq_ignore_ascii_case("PATCH") {
+    Some("PATCH")
+  } else if raw.eq_ignore_ascii_case("HEAD") {
+    Some("HEAD")
+  } else if raw.eq_ignore_ascii_case("OPTIONS") {
+    Some("OPTIONS")
+  } else if raw.eq_ignore_ascii_case("ALL") || raw == "*" {
+    Some("ALL")
+  } else {
+    None
+  }
+}
+
 pub fn parse_decl_wasi_http_routes(decl: &ConfigValue) -> Result<Vec<DeclarativeWasiHttpRoute>, CoreError> {
   let Some(raw) = decl
     .get("routes")
@@ -906,10 +940,10 @@ pub fn parse_decl_wasi_http_routes(decl: &ConfigValue) -> Result<Vec<Declarative
   else {
     return Ok(Vec::new());
   };
-  let items: Vec<&ConfigValue> = match raw {
+  let items: &[ConfigValue] = match raw {
     ConfigValue::Null => return Ok(Vec::new()),
-    ConfigValue::Array(xs) => xs.iter().collect(),
-    other => vec![other],
+    ConfigValue::Array(xs) => xs.as_slice(),
+    other => std::slice::from_ref(other),
   };
   let mut out = Vec::with_capacity(items.len());
   for item in items {
@@ -917,13 +951,13 @@ pub fn parse_decl_wasi_http_routes(decl: &ConfigValue) -> Result<Vec<Declarative
       ConfigValue::String(s) => {
         let t = s.trim();
         match t.split_once(char::is_whitespace) {
-          Some((m, p)) => (m.trim().to_owned(), p.trim().to_owned(), 0usize),
-          None => ("GET".to_owned(), t.to_owned(), 0usize),
+          Some((m, p)) => (m.trim(), p.trim(), 0usize),
+          None => ("GET", t, 0usize),
         }
       }
       ConfigValue::Object(obj) => {
-        let path = obj.get("path").and_then(ConfigValue::as_str).map(str::trim).unwrap_or_default().to_owned();
-        let method = obj.get("method").and_then(ConfigValue::as_str).map(str::trim).filter(|m| !m.is_empty()).unwrap_or("GET").to_owned();
+        let path = obj.get("path").and_then(ConfigValue::as_str).map(str::trim).unwrap_or_default();
+        let method = obj.get("method").and_then(ConfigValue::as_str).map(str::trim).filter(|m| !m.is_empty()).unwrap_or("GET");
         let max_body = match obj.get("max_body_bytes").or_else(|| obj.get("maxBodyBytes")) {
           None | Some(ConfigValue::Null) => 0usize,
           Some(ConfigValue::Int(n)) if *n >= 0 => usize::try_from(*n).map_err(|_| cerr("WASI_HTTP_ROUTE_INVALID: max_body_bytes out of range"))?,
@@ -933,13 +967,11 @@ pub fn parse_decl_wasi_http_routes(decl: &ConfigValue) -> Result<Vec<Declarative
       }
       other => return Err(cerr(format!("WASI_HTTP_ROUTE_INVALID: expected route string or object, got {}", other.kind()))),
     };
-    let method = method_raw.to_ascii_uppercase();
-    ensure(matches!(method.as_str(), "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS" | "ALL" | "*"), || {
-      cerr(format!("WASI_HTTP_ROUTE_INVALID: unsupported HTTP method `{method_raw}`"))
-    })?;
-    let method = if method == "*" { "ALL".to_owned() } else { method };
+    let Some(method) = canonical_http_method(method_raw) else {
+      return Err(cerr(format!("WASI_HTTP_ROUTE_INVALID: unsupported HTTP method `{method_raw}`")));
+    };
     ensure(!path_raw.is_empty() && path_raw.starts_with('/') && !path_raw.contains('\0'), || cerr(format!("WASI_HTTP_ROUTE_INVALID: route path `{path_raw}` must start with `/`")))?;
-    out.push(DeclarativeWasiHttpRoute { method, path: path_raw, max_body_bytes });
+    out.push(DeclarativeWasiHttpRoute { method: method.to_owned(), path: path_raw.to_owned(), max_body_bytes });
   }
   Ok(out)
 }

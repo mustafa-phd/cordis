@@ -101,9 +101,10 @@ impl_err!(IpcError, |s, f| match s {
 impl_from_err!(IpcError; std::io::Error => Io);
 pub fn encode_frame(message: &IpcMessage, max: usize) -> Result<Vec<u8>, IpcError> {
   let payload = encode_postcard(message).map_err(|e| IpcError::Encode(e.to_string()))?;
-  check_len(payload.len(), max)?;
-  let n = u32::try_from(payload.len()).map_err(|_| IpcError::FrameTooLarge { len: payload.len(), max })?;
-  let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
+  let len = payload.len();
+  check_len(len, max)?;
+  let n = u32::try_from(len).map_err(|_| IpcError::FrameTooLarge { len, max })?;
+  let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + len);
   frame.extend_from_slice(&n.to_be_bytes());
   frame.extend_from_slice(&payload);
   Ok(frame)

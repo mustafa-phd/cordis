@@ -3,6 +3,7 @@ use crate::config::{
   ConfigValueJson, DiffLeafRef, ResolvedConfig, builtin_service_feature, compiled_features, extract_plugin_builds, lookup_config_key, lookup_config_key_with_paths, resolve_config_sync,
 };
 use crate::env::{CliEnvResult, EnvError, EnvLoadOptions, EnvValueSource, LoadedEnv, is_sensitive_key, load_cli_env_for_config, resolve_effective_mode};
+use crate::macros::{FxHashMap, FxHashSet};
 use crate::runtime::validate_builtin_service_config;
 use crate::signing::{PluginBuildConfig, load_trust_store_from_paths_with_fallback, run_sign_wasm, validate_wasm_plugin_path, write_file_atomic};
 use crate::wasm_host::{builtin_config_schema, load_confined_sidecar_manifest, load_wasm_manifest_file};
@@ -16,7 +17,7 @@ use cordis_package_wasm::{decode_wasm_envelope, is_wasm_path, validate_wasm_comp
 use cordis_spec::SchemaType;
 use cordis_spec::value::ConfigValue;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -139,30 +140,77 @@ pub fn check_yaml_content(content: &str, cfg_path: &str, mode: &str) -> CheckRep
   CheckReport { config_path: cfg_path.into(), mode: mode.into(), diagnostics: diags }
 }
 pub fn format_dependency_graph(s: &DependencyGraphSnapshot, fmt: GraphFormat) -> Result<ConfigOutput, String> {
-  let mut o = String::from(match fmt {
-    GraphFormat::Dot => "digraph cordis {\n",
-    GraphFormat::Mermaid => "graph TD\n",
-    GraphFormat::Postcard => return cordis_integrity::codec::encode_postcard(s).map(ConfigOutput::Binary).map_err(|e| e.to_string()),
-  });
+  if matches!(fmt, GraphFormat::Postcard) {
+    return cordis_integrity::codec::encode_postcard(s).map(ConfigOutput::Binary).map_err(|e| e.to_string());
+  }
+  let mut o = String::with_capacity(64 + s.nodes.len() * 32 + s.edges.len() * 48);
   if matches!(fmt, GraphFormat::Dot) {
-    let esc = |x: &str| x.replace('"', "\\\"");
-    s.nodes.iter().for_each(|n| {
-      let _ = writeln!(o, "  \"{}\";", esc(n));
-    });
-    s.edges.iter().for_each(|(a, b)| {
-      let _ = writeln!(o, "  \"{}\" -> \"{}\";", esc(a), esc(b));
-    });
+    let push_esc = |buf: &mut String, x: &str| {
+      if !x.contains('"') {
+        buf.push_str(x);
+      } else {
+        for (i, part) in x.split('"').enumerate() {
+          if i > 0 {
+            buf.push_str("\\\"");
+          }
+          buf.push_str(part);
+        }
+      }
+    };
+    o.push_str("digraph cordis {\n");
+    for n in &s.nodes {
+      o.push_str("  \"");
+      push_esc(&mut o, n);
+      o.push_str("\";\n");
+    }
+    for (a, b) in &s.edges {
+      o.push_str("  \"");
+      push_esc(&mut o, a);
+      o.push_str("\" -> \"");
+      push_esc(&mut o, b);
+      o.push_str("\";\n");
+    }
     o.push_str("}\n");
   } else {
-    let fmt_node =
-      |id: &str| if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') { id.to_owned() } else { format!("\"{}\"", id.replace('\\', "\\\\").replace('"', "\\\"")) };
-    let connected: std::collections::HashSet<&str> = s.edges.iter().flat_map(|(a, b)| [a.as_str(), b.as_str()]).collect();
-    s.nodes.iter().filter(|n| !connected.contains(n.as_str())).for_each(|n| {
-      let _ = writeln!(o, "  {}", fmt_node(n));
-    });
-    s.edges.iter().for_each(|(a, b)| {
-      let _ = writeln!(o, "  {} --> {}", fmt_node(a), fmt_node(b));
-    });
+    let push_node = |buf: &mut String, id: &str| {
+      if !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        buf.push_str(id);
+      } else {
+        buf.push('"');
+        if !id.bytes().any(|b| b == b'\\' || b == b'"') {
+          buf.push_str(id);
+        } else {
+          for ch in id.chars() {
+            match ch {
+              '\\' => buf.push_str("\\\\"),
+              '"' => buf.push_str("\\\""),
+              c => buf.push(c),
+            }
+          }
+        }
+        buf.push('"');
+      }
+    };
+    o.push_str("graph TD\n");
+    let mut connected: FxHashSet<&str> = FxHashSet::with_capacity_and_hasher(s.edges.len() * 2, Default::default());
+    for (a, b) in &s.edges {
+      connected.insert(a.as_str());
+      connected.insert(b.as_str());
+    }
+    for n in &s.nodes {
+      if !connected.contains(n.as_str()) {
+        o.push_str("  ");
+        push_node(&mut o, n);
+        o.push('\n');
+      }
+    }
+    for (a, b) in &s.edges {
+      o.push_str("  ");
+      push_node(&mut o, a);
+      o.push_str(" --> ");
+      push_node(&mut o, b);
+      o.push('\n');
+    }
   }
   Ok(ConfigOutput::Text(o))
 }
@@ -470,7 +518,7 @@ fn run_doctor_pass(
     let mut missing_targets = Vec::new();
     crate::builder::check_plugin_build_toolchains(cfg_val, base, penv, target, &mut checks, &mut missing_targets);
     if collect_fixes {
-      let mut seen_targets = HashSet::new();
+      let mut seen_targets = FxHashSet::default();
       for (check, src, target_triple) in missing_targets {
         if seen_targets.insert(target_triple.clone()) {
           let command = format!("rustup target add {target_triple}");
@@ -601,9 +649,10 @@ fn run_doctor_pass(
 pub fn build_dependency_graph_from_value(value: &ConfigValue) -> DependencyGraphSnapshot {
   let mut es = Vec::new();
   collect_plugins(value, &mut es);
-  let mut seen = HashSet::with_capacity(es.len() + 1);
+  let mut seen: FxHashSet<&str> = FxHashSet::with_capacity_and_hasher(es.len() + 1, Default::default());
   seen.insert("root");
-  let (mut nodes, mut edges) = (vec!["root".to_owned()], Vec::with_capacity(es.len()));
+  let (mut nodes, mut edges) = (Vec::with_capacity(es.len() + 1), Vec::with_capacity(es.len()));
+  nodes.push("root".to_owned());
   for (id, name, _, disabled) in es {
     if disabled {
       continue;
@@ -699,13 +748,20 @@ fn redact_config_value(v: &ConfigValue, reveal: bool) -> ConfigValue {
   }
   match v {
     ConfigValue::Object(es) => {
-      let m = es.iter().map(|(k, val)| {
+      let mut out = cordis_spec::value::ConfigObject::with_capacity(es.len());
+      for (k, val) in es {
         let rv = if is_sensitive_key(k) { ConfigValue::String(REDACTED_VALUE.into()) } else { redact_config_value(val, false) };
-        (k.clone(), rv)
-      });
-      ConfigValue::object(m.collect::<Vec<_>>())
+        out.insert(k.clone(), rv);
+      }
+      ConfigValue::Object(out)
     }
-    ConfigValue::Array(xs) => ConfigValue::Array(xs.iter().map(|x| redact_config_value(x, false)).collect()),
+    ConfigValue::Array(xs) => {
+      let mut out = Vec::with_capacity(xs.len());
+      for x in xs {
+        out.push(redact_config_value(x, false));
+      }
+      ConfigValue::Array(out)
+    }
     other => other.clone(),
   }
 }
@@ -807,51 +863,63 @@ fn diff_resolved_configs(active: &ResolvedConfig, target: &ResolvedConfig, key: 
   let (red_a, red_b) = (redact_config_value(&active.value, reveal), redact_config_value(&target.value, reveal));
   let leaves_a = collect_leaves_for_key(&red_a, key).unwrap_or_default();
   let leaves_b = collect_leaves_for_key(&red_b, key).unwrap_or_default();
-  let map_a: HashMap<&str, &DiffLeafRef<'_>> = leaves_a.iter().map(|l| (l.path.as_str(), l)).collect();
-  let map_b: HashMap<&str, &DiffLeafRef<'_>> = leaves_b.iter().map(|l| (l.path.as_str(), l)).collect();
+  let mut map_a: FxHashMap<&str, &DiffLeafRef<'_>> = FxHashMap::with_capacity_and_hasher(leaves_a.len(), Default::default());
+  for l in &leaves_a {
+    map_a.insert(l.path.as_str(), l);
+  }
+  let mut map_b: FxHashMap<&str, &DiffLeafRef<'_>> = FxHashMap::with_capacity_and_hasher(leaves_b.len(), Default::default());
+  for l in &leaves_b {
+    map_b.insert(l.path.as_str(), l);
+  }
   let format_side = |res: &ResolvedConfig, leaf: &DiffLeafRef<'_>| {
     if !show_origins {
       return leaf.value.clone();
     }
-    let mut f = vec![("value".into(), leaf.value.clone()), ("origin".into(), ConfigValue::String(res.file_origins.get(&leaf.positional_path).map_or("base", String::as_str).into()))];
+    let mut f = cordis_spec::value::ConfigObject::with_capacity(3);
+    f.insert("value", leaf.value.clone());
+    f.insert("origin", ConfigValue::String(res.file_origins.get(&leaf.positional_path).map_or("base", String::as_str).into()));
     if let Some(e) = res.env_origins.get(&leaf.positional_path) {
-      f.push(("env_origin".into(), ConfigValue::String(e.clone())));
+      f.insert("env_origin", ConfigValue::String(e.clone()));
     }
-    ConfigValue::object(f)
+    ConfigValue::Object(f)
   };
-  let (mut added, mut removed, mut changed) = (Vec::new(), Vec::new(), Vec::new());
+  let (mut added, mut removed, mut changed) = (cordis_spec::value::ConfigObject::new(), cordis_spec::value::ConfigObject::new(), cordis_spec::value::ConfigObject::new());
   for lb in &leaves_b {
     match map_a.get(lb.path.as_str()) {
-      None => added.push((lb.path.clone(), format_side(target, lb))),
+      None => {
+        added.insert(lb.path.clone(), format_side(target, lb));
+      }
       Some(la) if la.value != lb.value => {
-        let mut f = vec![("from".into(), la.value.clone()), ("to".into(), lb.value.clone())];
+        let mut f = cordis_spec::value::ConfigObject::with_capacity(if show_origins { 6 } else { 2 });
+        f.insert("from", la.value.clone());
+        f.insert("to", lb.value.clone());
         if show_origins {
-          f.push(("from_origin".into(), ConfigValue::String(active.file_origins.get(&la.positional_path).map_or("base", String::as_str).into())));
-          f.push(("to_origin".into(), ConfigValue::String(target.file_origins.get(&lb.positional_path).map_or("base", String::as_str).into())));
+          f.insert("from_origin", ConfigValue::String(active.file_origins.get(&la.positional_path).map_or("base", String::as_str).into()));
+          f.insert("to_origin", ConfigValue::String(target.file_origins.get(&lb.positional_path).map_or("base", String::as_str).into()));
           if let Some(ea) = active.env_origins.get(&la.positional_path) {
-            f.push(("from_env_origin".into(), ConfigValue::String(ea.clone())));
+            f.insert("from_env_origin", ConfigValue::String(ea.clone()));
           }
           if let Some(eb) = target.env_origins.get(&lb.positional_path) {
-            f.push(("to_env_origin".into(), ConfigValue::String(eb.clone())));
+            f.insert("to_env_origin", ConfigValue::String(eb.clone()));
           }
         }
-        changed.push((lb.path.clone(), ConfigValue::object(f)));
+        changed.insert(lb.path.clone(), ConfigValue::Object(f));
       }
       Some(_) => {}
     }
   }
   for la in &leaves_a {
     if !map_b.contains_key(la.path.as_str()) {
-      removed.push((la.path.clone(), format_side(active, la)));
+      removed.insert(la.path.clone(), format_side(active, la));
     }
   }
-  ConfigValue::object(vec![
-    ("from_mode".into(), ConfigValue::String(active.mode.clone())),
-    ("to_mode".into(), ConfigValue::String(target.mode.clone())),
-    ("added".into(), ConfigValue::object(added)),
-    ("removed".into(), ConfigValue::object(removed)),
-    ("changed".into(), ConfigValue::object(changed)),
-  ])
+  let mut root = cordis_spec::value::ConfigObject::with_capacity(5);
+  root.insert("from_mode", ConfigValue::String(active.mode.clone()));
+  root.insert("to_mode", ConfigValue::String(target.mode.clone()));
+  root.insert("added", ConfigValue::Object(added));
+  root.insert("removed", ConfigValue::Object(removed));
+  root.insert("changed", ConfigValue::Object(changed));
+  ConfigValue::Object(root)
 }
 
 fn encode_config_output(val: &ConfigValue, fmt: ConfigFormat) -> Result<ConfigOutput, String> {

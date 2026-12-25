@@ -1,9 +1,10 @@
 use crate::ensure;
+use crate::macros::{FxHashMap, FxHashSet};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 use cordis_fs::{CapDir, has_traversal_or_abs, is_symlink_io_error, open_dir_leaf_nofollow, read_bounded_string_display, read_bounded_string_in_dir};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 pub_structs! {
@@ -56,8 +57,8 @@ pub fn push_str_capped(out: &mut String, s: &str, max_bytes: Option<usize>) -> b
   out.push_str(&s[..cut]);
   out.len() >= cap || cut < s.len()
 }
-fn build_brace_map(b: &[u8], start: usize, esc_bs: bool) -> HashMap<usize, usize> {
-  let (mut st, mut map, mut j) = (Vec::new(), HashMap::new(), start);
+fn build_brace_map(b: &[u8], start: usize, esc_bs: bool) -> FxHashMap<usize, usize> {
+  let (mut st, mut map, mut j) = (Vec::new(), FxHashMap::default(), start);
   while j < b.len() {
     match b[j] {
       b'\\' if esc_bs && j + 1 < b.len() => j += 2,
@@ -97,11 +98,12 @@ pub fn expand_template(input: &str, out: &mut String, depth: usize, hooks: &mut 
     return false;
   }
   let (b, cap) = (input.as_bytes(), hooks.max_bytes());
-  if !b.contains(&b'$') {
+  let Some(first_dollar) = b.iter().position(|&c| c == b'$') else {
     return push_str_capped(out, input, cap);
-  }
-  let (esc_bs, esc_dd, unbraced, has_close) = (hooks.escape_backslash_dollar(), hooks.escape_double_dollar_brace(), hooks.expand_unbraced(), b.contains(&b'}'));
-  let (mut bmap, mut i, mut lit) = (None::<HashMap<usize, usize>>, 0, 0);
+  };
+  let (esc_bs, esc_dd, unbraced) = (hooks.escape_backslash_dollar(), hooks.escape_double_dollar_brace(), hooks.expand_unbraced());
+  let (mut bmap, mut lit) = (None::<FxHashMap<usize, usize>>, 0);
+  let mut i = if esc_bs && first_dollar > 0 && b[first_dollar - 1] == b'\\' { first_dollar - 1 } else { first_dollar };
   let flush = |out: &mut String, a: usize, z: usize| a < z && push_str_capped(out, &input[a..z], cap);
   while i < b.len() {
     if esc_bs && b[i] == b'\\' && b.get(i + 1) == Some(&b'$') {
@@ -110,13 +112,18 @@ pub fn expand_template(input: &str, out: &mut String, depth: usize, hooks: &mut 
       }
       (i, lit) = (i + 2, i + 2);
     } else if b[i] != b'$' {
-      i += 1;
+      if let Some(rel) = b[i + 1..].iter().position(|&c| c == b'$') {
+        let next = i + 1 + rel;
+        i = if esc_bs && b[next - 1] == b'\\' { next - 1 } else { next };
+      } else {
+        break;
+      }
     } else if esc_dd && b.get(i + 1..i + 3) == Some(b"${".as_slice()) {
       if flush(out, lit, i) || push_str_capped(out, "${", cap) {
         return true;
       }
       (i, lit) = (i + 3, i + 3);
-    } else if has_close && b.get(i + 1) == Some(&b'{') {
+    } else if b.get(i + 1) == Some(&b'{') {
       let close = if let Some(ref map) = bmap {
         match map.get(&i) {
           Some(&c) => c,
@@ -264,9 +271,30 @@ impl fmt::Debug for EnvMap {
   }
 }
 pub fn is_sensitive_key(key: &str) -> bool {
-  const MARKERS: &[&[u8]] = &[b"SECRET", b"TOKEN", b"PASSWORD", b"PASSWD", b"PRIVATE", b"CREDENTIAL", b"AUTH", b"API_KEY", b"ACCESS_KEY", b"SIGNING_KEY", b"ENCRYPTION_KEY"];
-  let bytes = key.as_bytes();
-  MARKERS.iter().any(|m| bytes.windows(m.len()).any(|w| w.eq_ignore_ascii_case(m)))
+  let b = key.as_bytes();
+  if b.len() < 4 {
+    return false;
+  }
+  for i in 0..=b.len() - 4 {
+    let rest = &b[i..];
+    let matched = match rest[0].to_ascii_uppercase() {
+      b'A' => rest[..4].eq_ignore_ascii_case(b"AUTH") || (rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"API_KEY")) || (rest.len() >= 10 && rest[..10].eq_ignore_ascii_case(b"ACCESS_KEY")),
+      b'C' => rest.len() >= 10 && rest[..10].eq_ignore_ascii_case(b"CREDENTIAL"),
+      b'E' => rest.len() >= 14 && rest[..14].eq_ignore_ascii_case(b"ENCRYPTION_KEY"),
+      b'P' => {
+        (rest.len() >= 6 && rest[..6].eq_ignore_ascii_case(b"PASSWD"))
+          || (rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"PRIVATE"))
+          || (rest.len() >= 8 && rest[..8].eq_ignore_ascii_case(b"PASSWORD"))
+      }
+      b'S' => (rest.len() >= 6 && rest[..6].eq_ignore_ascii_case(b"SECRET")) || (rest.len() >= 11 && rest[..11].eq_ignore_ascii_case(b"SIGNING_KEY")),
+      b'T' => rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"TOKEN"),
+      _ => false,
+    };
+    if matched {
+      return true;
+    }
+  }
+  false
 }
 fn effective_mode_str<'a>(mode: Option<&'a str>, process_env: &'a BTreeMap<String, String>) -> &'a str {
   mode.map(str::trim).filter(|m| !m.is_empty()).or_else(|| process_env.get("CORDIS_ENV").map(|m| m.trim()).filter(|m| !m.is_empty())).unwrap_or("development")
@@ -372,78 +400,121 @@ impl_disp! {
   EnvParseDiagnostic => |self, f| match &self.file { Some(file) => write!(f, "{file}:{} ({}): {}", self.line, self.kind, self.message), None => write!(f, "line {} ({}): {}", self.line, self.kind, self.message) };
 }
 pub fn parse_dotenv_with_diagnostics(src: &str, file: Option<&str>) -> ParsedDotenv {
-  let norm = if src.contains('\r') { Cow::Owned(src.replace("\r\n", "\n").replace('\r', "\n")) } else { Cow::Borrowed(src) };
-  let (mut rest, mut line) = (norm.as_ref(), 1usize);
-  let est = (norm.len() / 32).clamp(8, 1024);
-  let (mut entries, mut by_key, mut diagnostics) = (Vec::<ParsedEnvEntry>::with_capacity(est), HashMap::<&str, usize>::with_capacity(est), Vec::new());
+  let norm = if src.as_bytes().contains(&b'\r') {
+    let mut out = String::with_capacity(src.len());
+    let b = src.as_bytes();
+    let (mut i, mut lit) = (0, 0);
+    while i < b.len() {
+      if b[i] == b'\r' {
+        out.push_str(&src[lit..i]);
+        out.push('\n');
+        i += if b.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
+        lit = i;
+      } else {
+        i += 1;
+      }
+    }
+    out.push_str(&src[lit..]);
+    Cow::Owned(out)
+  } else {
+    Cow::Borrowed(src)
+  };
+  let (s, sb) = (norm.as_ref(), norm.as_bytes());
+  let (mut pos, mut line) = (0usize, 1usize);
+  let est = (sb.len() / 32).clamp(8, 1024);
+  let (mut entries, mut by_key, mut diagnostics) = (Vec::<ParsedEnvEntry>::with_capacity(est), FxHashMap::<&str, usize>::with_capacity_and_hasher(est, Default::default()), Vec::new());
   let mut diag = |line, kind, message| diagnostics.push(EnvParseDiagnostic { file: file.map(str::to_string), line, kind, message });
-  let drop_eol = |s: &mut &str| *s = s.find('\n').map_or("", |n| &s[n..]);
-  while !rest.is_empty() {
-    let trimmed = rest.trim_start_matches([' ', '\t', '\n']);
-    line += rest[..rest.len() - trimmed.len()].bytes().filter(|&b| b == b'\n').count();
-    rest = trimmed;
-    if rest.is_empty() {
+  let skip_to_eol = |p: &mut usize| {
+    if let Some(rel) = sb[*p..].iter().position(|&c| c == b'\n') {
+      *p += rel;
+    } else {
+      *p = sb.len();
+    }
+  };
+  while pos < sb.len() {
+    while pos < sb.len() {
+      match sb[pos] {
+        b' ' | b'\t' => pos += 1,
+        b'\n' => {
+          line += 1;
+          pos += 1;
+        }
+        _ => break,
+      }
+    }
+    if pos >= sb.len() {
       break;
     }
-    if rest.starts_with('#') {
-      drop_eol(&mut rest);
+    if sb[pos] == b'#' {
+      skip_to_eol(&mut pos);
       continue;
     }
     let entry_line = line;
-    if let Some(after) = rest.strip_prefix("export").filter(|s| s.starts_with([' ', '\t'])) {
-      rest = after.trim_start_matches([' ', '\t']);
+    if sb[pos..].starts_with(b"export") && sb.get(pos + 6).is_some_and(|&c| c == b' ' || c == b'\t') {
+      pos += 7;
+      while pos < sb.len() && matches!(sb[pos], b' ' | b'\t') {
+        pos += 1;
+      }
     }
-    let sep = rest.find(['=', ':', '\n']);
-    if sep.is_none_or(|p| rest.as_bytes()[p] == b'\n') {
+    let sep_rel = sb[pos..].iter().position(|&c| matches!(c, b'=' | b':' | b'\n'));
+    let Some(rel) = sep_rel.filter(|&r| sb[pos + r] != b'\n') else {
       diag(entry_line, EnvParseDiagnosticKind::MissingSeparator, "missing '=' or ':' separator".into());
-      drop_eol(&mut rest);
+      skip_to_eol(&mut pos);
       continue;
+    };
+    let key = s[pos..pos + rel].trim();
+    pos += rel + 1;
+    while pos < sb.len() && matches!(sb[pos], b' ' | b'\t') {
+      pos += 1;
     }
-    let sep = sep.unwrap_or(0);
-    let key = rest[..sep].trim();
-    rest = rest[sep + 1..].trim_start_matches([' ', '\t']);
     if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')) {
       diag(entry_line, EnvParseDiagnosticKind::InvalidKey, if key.is_empty() { "empty environment variable key".into() } else { format!("invalid environment variable key '{key}'") });
-      drop_eol(&mut rest);
+      skip_to_eol(&mut pos);
       continue;
     }
-    let value = if rest.is_empty() || rest.starts_with('\n') {
+    let value = if pos >= sb.len() || sb[pos] == b'\n' {
       String::new()
-    } else if matches!(rest.as_bytes()[0], b'"' | b'\'' | b'`') {
-      let quote_byte = rest.as_bytes()[0];
+    } else if matches!(sb[pos], b'"' | b'\'' | b'`') {
+      let quote_byte = sb[pos];
       let quote = quote_byte as char;
-      let inner = &rest[1..];
-      let ib = inner.as_bytes();
+      pos += 1;
+      let inner_start = pos;
       let mut val = String::new();
       let mut closed = false;
-      let mut end = rest.len();
-      let mut pos = 0usize;
-      let mut lit_start = 0usize;
-      while pos < ib.len() {
-        let b = ib[pos];
-        if quote_byte == b'"' && b == b'\\' && pos + 1 < ib.len() {
+      let mut lit_start = pos;
+      let mut has_escapes = false;
+      while pos < sb.len() {
+        let b = sb[pos];
+        if quote_byte == b'"' && b == b'\\' && pos + 1 < sb.len() {
+          has_escapes = true;
           if lit_start < pos {
-            val.push_str(&inner[lit_start..pos]);
+            val.push_str(&s[lit_start..pos]);
           }
-          let next_ch = inner[pos + 1..].chars().next().unwrap();
-          line += usize::from(next_ch == '\n');
-          match next_ch {
-            'n' => val.push('\n'),
-            'r' => val.push('\r'),
-            't' => val.push('\t'),
-            '"' | '\\' => val.push(next_ch),
-            o => {
-              val.push('\\');
-              val.push(o);
+          if let Some(next_ch) = s[pos + 1..].chars().next() {
+            line += usize::from(next_ch == '\n');
+            match next_ch {
+              'n' => val.push('\n'),
+              'r' => val.push('\r'),
+              't' => val.push('\t'),
+              '"' | '\\' => val.push(next_ch),
+              o => {
+                val.push('\\');
+                val.push(o);
+              }
             }
+            pos += 1 + next_ch.len_utf8();
+            lit_start = pos;
+          } else {
+            pos += 1;
           }
-          pos += 1 + next_ch.len_utf8();
-          lit_start = pos;
         } else if b == quote_byte {
-          if lit_start < pos {
-            val.push_str(&inner[lit_start..pos]);
+          if !has_escapes {
+            val = s[inner_start..pos].to_owned();
+          } else if lit_start < pos {
+            val.push_str(&s[lit_start..pos]);
           }
-          (end, closed) = (1 + pos + 1, true);
+          pos += 1;
+          closed = true;
           break;
         } else {
           if b == b'\n' {
@@ -452,20 +523,39 @@ pub fn parse_dotenv_with_diagnostics(src: &str, file: Option<&str>) -> ParsedDot
           pos += 1;
         }
       }
-      if !closed && lit_start < ib.len() {
-        val.push_str(&inner[lit_start..]);
-      }
-      rest = &rest[end..];
       if !closed {
+        if !has_escapes {
+          val = s[inner_start..].to_owned();
+        } else if lit_start < sb.len() {
+          val.push_str(&s[lit_start..]);
+        }
         diag(entry_line, EnvParseDiagnosticKind::UnclosedQuote, format!("unclosed {quote} quote"));
       }
-      drop_eol(&mut rest);
+      skip_to_eol(&mut pos);
       val
     } else {
-      let stop = rest.find(['\n', '#']).unwrap_or(rest.len());
-      let val = rest[..stop].trim().to_string();
-      rest = &rest[stop..];
-      drop_eol(&mut rest);
+      let val_start = pos;
+      let mut stop = sb.len();
+      let mut eol = sb.len();
+      let mut i = pos;
+      while i < sb.len() {
+        match sb[i] {
+          b'\n' => {
+            if stop == sb.len() {
+              stop = i;
+            }
+            eol = i;
+            break;
+          }
+          b'#' if stop == sb.len() => {
+            stop = i;
+          }
+          _ => {}
+        }
+        i += 1;
+      }
+      let val = s[val_start..stop].trim().to_owned();
+      pos = eol;
       val
     };
     if let Some(&idx) = by_key.get(key) {
@@ -482,9 +572,10 @@ pub fn parse_dotenv(src: &str) -> Vec<(String, String)> {
 }
 struct EnvExpander<'a> {
   process_env: &'a BTreeMap<String, String>,
-  raw: HashMap<&'a str, &'a str>,
-  memo: HashMap<&'a str, String>,
-  active: HashSet<&'a str>,
+  raw: FxHashMap<&'a str, &'a str>,
+  memo_idx: FxHashMap<&'a str, usize>,
+  memo_vals: Vec<(&'a str, String)>,
+  active: FxHashSet<&'a str>,
   rem_steps: usize,
   total_rem_steps: usize,
   total_bytes: usize,
@@ -495,14 +586,19 @@ impl<'a> EnvExpander<'a> {
   fn value_cap(&self) -> usize {
     MAX_EXPANDED_VALUE_BYTES.min(MAX_TOTAL_EXPANDED_BYTES.saturating_sub(self.total_bytes))
   }
-  fn memoize(&mut self, key: &'a str, mut val: String) {
+  fn memoize(&mut self, key: &'a str, mut val: String) -> usize {
     let rem = MAX_TOTAL_EXPANDED_BYTES.saturating_sub(self.total_bytes);
     if val.len() > rem {
       val.truncate(val.floor_char_boundary(rem));
     }
     self.total_bytes = self.total_bytes.saturating_add(val.len()).min(MAX_TOTAL_EXPANDED_BYTES);
-    if self.memo.len() < MAX_EXPANDED_ENTRIES {
-      self.memo.insert(key, val);
+    if self.memo_vals.len() < MAX_EXPANDED_ENTRIES {
+      let idx = self.memo_vals.len();
+      self.memo_vals.push((key, val));
+      self.memo_idx.insert(key, idx);
+      idx
+    } else {
+      usize::MAX
     }
   }
   fn eval(&mut self, key: &'a str, raw: &'a str, depth: usize, cap: usize) -> (String, bool) {
@@ -524,8 +620,8 @@ impl<'a> EnvExpander<'a> {
     if let Some(val) = self.process_env.get(name) {
       return Some(Cow::Borrowed(val.as_str()));
     }
-    if self.memo.contains_key(name) {
-      return Some(Cow::Borrowed(self.memo[name].as_str()));
+    if let Some(&idx) = self.memo_idx.get(name) {
+      return Some(Cow::Borrowed(self.memo_vals[idx].1.as_str()));
     }
     if self.active.contains(name) {
       self.tainted = true;
@@ -543,8 +639,8 @@ impl<'a> EnvExpander<'a> {
       self.total_bytes = self.total_bytes.saturating_add(out.len()).min(MAX_TOTAL_EXPANDED_BYTES);
       Some(Cow::Owned(out))
     } else {
-      self.memoize(key_ref, out);
-      Some(Cow::Borrowed(self.memo.get(key_ref).map_or("", String::as_str)))
+      let idx = self.memoize(key_ref, out);
+      Some(Cow::Borrowed(self.memo_vals.get(idx).map_or("", |(_, v)| v.as_str())))
     }
   }
 }
@@ -600,11 +696,17 @@ pub fn expand_env(parsed: &[(String, String)], process_env: &BTreeMap<String, St
   if parsed.is_empty() {
     return process_env.clone();
   }
+  let cap_entries = parsed.len().min(MAX_EXPANDED_ENTRIES);
+  let mut raw_map = FxHashMap::with_capacity_and_hasher(parsed.len(), Default::default());
+  for (k, v) in parsed {
+    raw_map.insert(k.as_str(), v.as_str());
+  }
   let mut exp = EnvExpander {
     process_env,
-    raw: parsed.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect(),
-    memo: HashMap::with_capacity(parsed.len().min(MAX_EXPANDED_ENTRIES)),
-    active: HashSet::new(),
+    raw: raw_map,
+    memo_idx: FxHashMap::with_capacity_and_hasher(cap_entries, Default::default()),
+    memo_vals: Vec::with_capacity(cap_entries),
+    active: FxHashSet::default(),
     rem_steps: MAX_EXPANSION_STEPS,
     total_rem_steps: MAX_TOTAL_EXPANSION_STEPS,
     total_bytes: 0,
@@ -613,10 +715,10 @@ pub fn expand_env(parsed: &[(String, String)], process_env: &BTreeMap<String, St
   };
   for (key, _) in parsed {
     let k = key.as_str();
-    if exp.memo.len() >= MAX_EXPANDED_ENTRIES {
+    if exp.memo_vals.len() >= MAX_EXPANDED_ENTRIES {
       break;
     }
-    if process_env.contains_key(k) || exp.memo.contains_key(k) {
+    if process_env.contains_key(k) || exp.memo_idx.contains_key(k) {
       continue;
     }
     let cap = exp.value_cap();
@@ -624,12 +726,21 @@ pub fn expand_env(parsed: &[(String, String)], process_env: &BTreeMap<String, St
       exp.memoize(k, String::new());
       continue;
     }
+    let raw_v = exp.raw.get(k).copied().unwrap_or("");
+    if !raw_v.as_bytes().contains(&b'$') {
+      let mut out = String::with_capacity(raw_v.len().min(cap));
+      push_str_capped(&mut out, raw_v, Some(cap));
+      exp.memoize(k, out);
+      continue;
+    }
     exp.rem_steps = MAX_EXPANSION_STEPS.min(exp.total_rem_steps);
-    let (out, _) = exp.eval(k, exp.raw[k], 0, cap);
+    let (out, _) = exp.eval(k, raw_v, 0, cap);
     exp.memoize(k, out);
   }
   let mut env = process_env.clone();
-  exp.memo.into_iter().filter(|(k, _)| !process_env.contains_key(*k)).for_each(|(k, v)| _ = env.insert(k.to_string(), v));
+  for (k, v) in exp.memo_vals {
+    env.insert(k.to_string(), v);
+  }
   env
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
@@ -704,34 +815,87 @@ pub fn load_cli_env_for_config(config_path: &str, opts: &EnvLoadOptions, penv: O
   if !opts.env_files.is_empty() { load_cli_env_with_reader(&ExplicitCliEnvReader(base_dir), env, opts) } else { load_cli_env_with_reader(&FsFileReader::new(base_dir), env, opts) }
 }
 #[cfg(feature = "runtime")]
-const DANGEROUS_ENV_PREFIXES: &[&str] = &[
-  "LD_", "DYLD_", "RUSTC", "RUSTDOC", "CARGO_BUILD_", "CARGO_TARGET_", "CARGO_ENV_", "CARGO_REGISTRIES_", "CARGO_HTTP_", "CARGO_NET_", "CARGO_ALIAS_", "CARGO_PROFILE_", "CARGO_UNSTABLE_",
-  "CARGO_CONFIG_", "CARGO_INSTALL_",
-];
-#[cfg(feature = "runtime")]
-const DANGEROUS_ENV_EXACT: &[&str] = &[
-  "PATH", "IFS", "ENV", "BASH_ENV", "ZDOTDIR", "GCONV_PATH", "LOCPATH", "HOSTALIASES", "RESOLV_HOST_CONF", "TMPDIR", "WASI_SDK_PATH", "RUSTFLAGS", "RUSTUP_TOOLCHAIN", "CARGO",
-  "CARGO_ENCODED_RUSTFLAGS", "CARGO_HOME", "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONUSERBASE",
-  "NODE_OPTIONS", "NODE_PATH", "GOFLAGS", "GOENV", "GOPATH", "GOCACHE", "CC", "CXX",
-];
-#[cfg(feature = "runtime")]
-static DANGEROUS_ENV_EXACT_SET: std::sync::LazyLock<std::collections::HashSet<&'static str>> = std::sync::LazyLock::new(|| DANGEROUS_ENV_EXACT.iter().copied().collect());
-#[cfg(feature = "runtime")]
 /// Returns `true` if `key` is an invalid or security-sensitive environment variable name.
 pub fn is_dangerous_env_key(key: &str) -> bool {
-  let t = key.trim();
-  if key.bytes().any(|b| b == b'=' || b == 0) || t.is_empty() || DANGEROUS_ENV_PREFIXES.iter().any(|p| t.len() >= p.len() && t.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes())) {
+  if key.bytes().any(|b| b == b'=' || b == 0) {
     return true;
   }
-  if t.len() <= 32 && t.is_ascii() {
-    let mut buf = [0u8; 32];
-    for (dst, &src) in buf.iter_mut().zip(t.as_bytes()) {
-      *dst = src.to_ascii_uppercase();
-    }
-    std::str::from_utf8(&buf[..t.len()]).is_ok_and(|u| DANGEROUS_ENV_EXACT_SET.contains(u))
-  } else {
-    false
+  let t = key.trim();
+  if t.is_empty() {
+    return true;
   }
+  let tb = t.as_bytes();
+  let mut buf = [0u8; 32];
+  let n = tb.len().min(32);
+  for i in 0..n {
+    buf[i] = tb[i].to_ascii_uppercase();
+  }
+  let up = &buf[..n];
+  let prefix_match = match up[0] {
+    b'L' => up.starts_with(b"LD_"),
+    b'D' => up.starts_with(b"DYLD_"),
+    b'R' => up.starts_with(b"RUSTC") || up.starts_with(b"RUSTDOC"),
+    b'C' => {
+      up.len() >= 10
+        && up.starts_with(b"CARGO_")
+        && matches!(
+          &up[6..],
+          r if r.starts_with(b"BUILD_")
+            || r.starts_with(b"TARGET_")
+            || r.starts_with(b"ENV_")
+            || r.starts_with(b"REGISTRIES_")
+            || r.starts_with(b"HTTP_")
+            || r.starts_with(b"NET_")
+            || r.starts_with(b"ALIAS_")
+            || r.starts_with(b"PROFILE_")
+            || r.starts_with(b"UNSTABLE_")
+            || r.starts_with(b"CONFIG_")
+            || r.starts_with(b"INSTALL_")
+        )
+    }
+    _ => false,
+  };
+  if prefix_match {
+    return true;
+  }
+  if tb.len() > 32 || !t.is_ascii() {
+    return false;
+  }
+  matches!(
+    up,
+    b"PATH"
+      | b"IFS"
+      | b"ENV"
+      | b"BASH_ENV"
+      | b"ZDOTDIR"
+      | b"GCONV_PATH"
+      | b"LOCPATH"
+      | b"HOSTALIASES"
+      | b"RESOLV_HOST_CONF"
+      | b"TMPDIR"
+      | b"WASI_SDK_PATH"
+      | b"RUSTFLAGS"
+      | b"RUSTUP_TOOLCHAIN"
+      | b"CARGO"
+      | b"CARGO_ENCODED_RUSTFLAGS"
+      | b"CARGO_HOME"
+      | b"SSL_CERT_FILE"
+      | b"SSL_CERT_DIR"
+      | b"CURL_CA_BUNDLE"
+      | b"REQUESTS_CA_BUNDLE"
+      | b"NODE_EXTRA_CA_CERTS"
+      | b"PYTHONPATH"
+      | b"PYTHONSTARTUP"
+      | b"PYTHONUSERBASE"
+      | b"NODE_OPTIONS"
+      | b"NODE_PATH"
+      | b"GOFLAGS"
+      | b"GOENV"
+      | b"GOPATH"
+      | b"GOCACHE"
+      | b"CC"
+      | b"CXX"
+  )
 }
 #[cfg(feature = "runtime")]
 pub fn extra_env_pairs(loaded: &LoadedEnv) -> Vec<(String, String)> {
