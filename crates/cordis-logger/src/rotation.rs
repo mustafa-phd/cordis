@@ -62,7 +62,7 @@ mod file {
   use cordis_integrity::safe_open::{CapDir, create_dir_all_nofollow, has_trailing_separator, open_regular_file_in_dir};
 
   use super::RotationPolicy;
-  use crate::format::FormatOptions;
+  use crate::format::{DEC_DIGITS_LUT, FormatOptions};
   use crate::message::Message;
   use crate::sink::{ErrorSlot, ExporterConfig, LazyWorker, impl_sink_exporter};
 
@@ -74,9 +74,14 @@ mod file {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
   }
 
-  fn utc_date(days: u64) -> String {
+  fn utc_date_bytes(days: u64) -> Option<[u8; 10]> {
     let (y, m, d) = cordis_core::civil_from_days(days as i64);
-    format!("{y:04}-{m:02}-{d:02}")
+    if !(0..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+      return None;
+    }
+    let (yh, yl) = (((y / 100) as usize) * 2, ((y % 100) as usize) * 2);
+    let (mi, di) = ((m as usize) * 2, (d as usize) * 2);
+    Some([DEC_DIGITS_LUT[yh], DEC_DIGITS_LUT[yh + 1], DEC_DIGITS_LUT[yl], DEC_DIGITS_LUT[yl + 1], b'-', DEC_DIGITS_LUT[mi], DEC_DIGITS_LUT[mi + 1], b'-', DEC_DIGITS_LUT[di], DEC_DIGITS_LUT[di + 1]])
   }
 
   fn parse_archive_name(base: &str, name: &str) -> Option<([u8; 10], u64)> {
@@ -150,6 +155,7 @@ mod file {
     size: u64,
     day: Option<u64>,
     last_archive_day: Option<u64>,
+    last_date_bytes: [u8; 10],
     seq: u64,
     archives: Option<VecDeque<CachedArchive>>,
   }
@@ -162,7 +168,7 @@ mod file {
       let file_name = path.file_name().ok_or_else(bad)?;
       let file_name_str = file_name.to_str().ok_or_else(bad)?.to_owned();
       let dir = create_dir_all_nofollow(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")), true)?;
-      let mut state = Self { dir, file_name: file_name.to_os_string(), file_name_str, file: None, size: 0, day: None, last_archive_day: None, seq: 0, archives: None };
+      let mut state = Self { dir, file_name: file_name.to_os_string(), file_name_str, file: None, size: 0, day: None, last_archive_day: None, last_date_bytes: [0u8; 10], seq: 0, archives: None };
       state.open_in_dir(None)?;
       Ok(state)
     }
@@ -171,7 +177,7 @@ mod file {
       let meta = file.metadata()?;
       let size = meta.len();
       let mtime_day = (size > 0).then(|| meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() / DAY_SECS)).flatten();
-      (self.file, self.size, self.day) = (Some(BufWriter::with_capacity(64 * 1024, file)), size, override_day.or(self.day).or(mtime_day));
+      (self.file, self.size, self.day) = (Some(BufWriter::with_capacity(128 * 1024, file)), size, override_day.or(self.day).or(mtime_day));
       Ok(())
     }
     fn day_crossed(&mut self, msg_day: u64) -> bool {
@@ -182,15 +188,24 @@ mod file {
       crossed
     }
     fn next_archive_name(&mut self, archive_day: u64) -> io::Result<(String, [u8; 10], u64)> {
-      let date = utc_date(archive_day);
-      let date_bytes: [u8; 10] = date.as_bytes().try_into().map_err(|_| invalid("invalid archive date"))?;
+      let same_day = self.last_archive_day == Some(archive_day);
+      let date_bytes = if same_day { self.last_date_bytes } else { utc_date_bytes(archive_day).ok_or_else(|| invalid("invalid archive date"))? };
+      let date = std::str::from_utf8(&date_bytes).map_err(|_| invalid("invalid archive date"))?;
       let next_seq = |s: u64| s.checked_add(1).ok_or_else(|| invalid("archive sequence overflow"));
-      let (mut seq, mut scanned) = (if self.last_archive_day == Some(archive_day) { next_seq(self.seq)? } else { 1 }, false);
+      let (mut seq, mut scanned) = (if same_day { next_seq(self.seq)? } else { 1 }, false);
+      let mut cand = String::with_capacity(self.file_name_str.len() + 20);
+      cand.push_str(&self.file_name_str);
+      cand.push('.');
+      cand.push_str(date);
+      cand.push('.');
+      let prefix_len = cand.len();
       loop {
-        let cand = format!("{}.{date}.{seq:06}", self.file_name_str);
+        cand.truncate(prefix_len);
+        use std::fmt::Write as _;
+        let _ = write!(cand, "{seq:06}");
         match self.dir.symlink_metadata(&cand) {
           Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            (self.last_archive_day, self.seq) = (Some(archive_day), seq);
+            (self.last_archive_day, self.last_date_bytes, self.seq) = (Some(archive_day), date_bytes, seq);
             return Ok((cand, date_bytes, seq));
           }
           Ok(_) if !scanned => {
@@ -239,9 +254,6 @@ mod file {
         Ok(m) if !m.is_file() => return Err(invalid("log path is not a regular file")),
         Ok(_) => {
           let (target, date_bytes, seq) = self.next_archive_name(archive_day)?;
-          if self.dir.symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err(invalid("symlinked archive target"));
-          }
           self.dir.rename(&self.file_name, &self.dir, &target)?;
           self.record_archive((date_bytes, seq, OsString::from(target)));
         }
@@ -271,7 +283,7 @@ mod file {
         config: config.exporter,
         rotation: config.rotation,
         max_files: config.max_files,
-        worker: LazyWorker::new("cordis-file", "file exporter", queue_capacity, backpressure, state),
+        worker: LazyWorker::new("cordis-file", "file exporter", queue_capacity, backpressure, config.rotation == RotationPolicy::None, state),
         last_error: Arc::default(),
       })
     }
