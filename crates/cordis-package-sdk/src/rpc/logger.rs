@@ -108,7 +108,9 @@ impl Logger {
     self
   }
   pub fn with_fields<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, fields: I) -> Self {
-    for (k, v) in fields {
+    let iter = fields.into_iter();
+    self.fields.reserve(iter.size_hint().0.min(64));
+    for (k, v) in iter {
       self.fields.push((k.into(), v.into()));
     }
     self

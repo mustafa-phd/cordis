@@ -6,8 +6,16 @@ use cordis_package_wasm::wire::codec::GuestError;
 pub use cordis_package_wasm::wire::config::{ConfigFieldSchema, ConfigFieldType, ConfigSchema, MAX_CONFIG_DECODE_DEPTH, WireConfigValue};
 use serde::de::{self, DeserializeOwned, DeserializeSeed, EnumAccess, IntoDeserializer, MapAccess, SeqAccess, VariantAccess, Visitor};
 
+#[cold]
+#[inline(never)]
 fn cfg_err(msg: impl Into<String>) -> GuestError {
   GuestError::ConfigDecode(msg.into())
+}
+
+#[cold]
+#[inline(never)]
+fn int_range_err(i: i64, ty: &'static str) -> GuestError {
+  GuestError::ConfigDecode(format!("integer {i} out of range for {ty}"))
 }
 
 /// Deserializes a [`WireConfigValue`] (wire-compatible with `cordis_spec::ConfigValue`)
@@ -27,6 +35,7 @@ fn check_depth(value: &WireConfigValue, depth: usize) -> Result<(), GuestError> 
   }
 }
 
+#[inline]
 fn next_depth(depth: usize) -> Result<usize, GuestError> {
   if depth >= MAX_CONFIG_DECODE_DEPTH { Err(GuestError::DepthExceeded { max: MAX_CONFIG_DECODE_DEPTH }) } else { Ok(depth + 1) }
 }
@@ -38,9 +47,10 @@ struct ConfigDeserializer<'a> {
 
 macro_rules! checked_int_methods {
   ($($method:ident => $ty:ty, $visit:ident;)*) => {
-    $(fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+    $(#[inline]
+    fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
       match self.value {
-        WireConfigValue::Int(i) => visitor.$visit(<$ty>::try_from(*i).map_err(|_| cfg_err(format!("integer {i} out of range for {}", stringify!($ty))))?),
+        WireConfigValue::Int(i) => visitor.$visit(<$ty>::try_from(*i).map_err(|_| int_range_err(*i, stringify!($ty)))?),
         _ => self.deserialize_any(visitor),
       }
     })*
@@ -73,10 +83,12 @@ impl<'de> de::Deserializer<'de> for ConfigDeserializer<'de> {
     deserialize_u128 => u128, visit_u128;
   }
 
+  #[inline]
   fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
     if matches!(self.value, WireConfigValue::Null) { visitor.visit_none() } else { visitor.visit_some(self) }
   }
 
+  #[inline]
   fn deserialize_newtype_struct<V: Visitor<'de>>(self, _name: &'static str, visitor: V) -> Result<V::Value, GuestError> {
     visitor.visit_newtype_struct(self)
   }
@@ -106,9 +118,11 @@ struct ConfigSeqAccess<'a> {
 
 impl<'de> SeqAccess<'de> for ConfigSeqAccess<'de> {
   type Error = GuestError;
+  #[inline]
   fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, GuestError> {
     self.iter.next().map(|value| seed.deserialize(ConfigDeserializer { value, depth: next_depth(self.depth)? })).transpose()
   }
+  #[inline]
   fn size_hint(&self) -> Option<usize> {
     Some(self.iter.len())
   }
@@ -122,15 +136,25 @@ struct ConfigMapAccess<'a> {
 
 impl<'de> MapAccess<'de> for ConfigMapAccess<'de> {
   type Error = GuestError;
+  #[inline]
   fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, GuestError> {
     let Some((k, v)) = self.iter.next() else { return Ok(None) };
     self.current = Some(v);
     seed.deserialize(IntoDeserializer::<GuestError>::into_deserializer(k.as_str())).map(Some)
   }
+  #[inline]
   fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, GuestError> {
     let value = self.current.take().ok_or_else(|| cfg_err("map value requested before key"))?;
     seed.deserialize(ConfigDeserializer { value, depth: next_depth(self.depth)? })
   }
+  #[inline]
+  fn next_entry_seed<K: DeserializeSeed<'de>, V: DeserializeSeed<'de>>(&mut self, kseed: K, vseed: V) -> Result<Option<(K::Value, V::Value)>, GuestError> {
+    let Some((k, value)) = self.iter.next() else { return Ok(None) };
+    let key = kseed.deserialize(IntoDeserializer::<GuestError>::into_deserializer(k.as_str()))?;
+    let val = vseed.deserialize(ConfigDeserializer { value, depth: next_depth(self.depth)? })?;
+    Ok(Some((key, val)))
+  }
+  #[inline]
   fn size_hint(&self) -> Option<usize> {
     Some(self.iter.len())
   }

@@ -9,14 +9,26 @@ use serde::{Serialize, de::DeserializeOwned};
 use crate::decode_str;
 use crate::runtime::{call_raw, register_callback, unregister_callback, with_encoded};
 
+struct BorrowedBytes<'a>(&'a [u8]);
+
+impl Serialize for BorrowedBytes<'_> {
+  #[inline]
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bytes(self.0)
+  }
+}
+
+#[inline]
 fn with_encoded_str<T: Serialize + ?Sized, R>(value: &T, f: impl FnOnce(&[u8]) -> Result<R, String>) -> Result<R, String> {
   with_encoded(value, f).map_err(|e| e.to_string())?
 }
 
+#[inline]
 fn rpc_raw<Req: Serialize + ?Sized>(service: &str, method: &str, req: &Req) -> Result<Vec<u8>, String> {
   with_encoded_str(req, |payload| call_raw(service, method, payload))
 }
 
+#[inline]
 fn rpc<Req: Serialize + ?Sized, Res: DeserializeOwned>(service: &str, method: &str, req: &Req) -> Result<Res, String> {
   decode_str(&rpc_raw(service, method, req)?)
 }
@@ -100,9 +112,9 @@ pub mod fs {
   rpc_fns! { SERVICE_FS;
     read_file(path: impl AsRef<str>) => "read_file", &(path.as_ref(),) => ReadFileResponse : data -> Vec<u8>;
     read_file_range(path: impl AsRef<str>, offset: u64, length: u32) => "read_file_range", &(path.as_ref(), offset, length) => ReadFileRangeResponse;
-    write_file(path: impl AsRef<str>, data: impl AsRef<[u8]>) => "write_file", &(path.as_ref(), data.as_ref()) => ();
+    write_file(path: impl AsRef<str>, data: impl AsRef<[u8]>) => "write_file", &(path.as_ref(), BorrowedBytes(data.as_ref())) => ();
     write_stream_open(path: impl AsRef<str>) => "write_stream_open", &(path.as_ref(),) => WriteStreamOpenResponse : stream_id -> u64;
-    write_stream_chunk(stream_id: u64, chunk: impl AsRef<[u8]>) => "write_stream_chunk", &(stream_id, chunk.as_ref()) => WriteStreamChunkResponse : written -> u32;
+    write_stream_chunk(stream_id: u64, chunk: impl AsRef<[u8]>) => "write_stream_chunk", &(stream_id, BorrowedBytes(chunk.as_ref())) => WriteStreamChunkResponse : written -> u32;
     write_stream_finish(stream_id: u64) => "write_stream_finish", &WriteStreamFinishRequest { stream_id } => ();
     write_stream_abort(stream_id: u64) => "write_stream_abort", &WriteStreamAbortRequest { stream_id } => WriteStreamAbortResponse : aborted -> bool;
     stat(path: impl AsRef<str>) => "stat", &(path.as_ref(),) => Stats;
@@ -130,7 +142,7 @@ pub mod timer {
     list_named() => "list_named", &() => ListNamedTimersResponse : timers -> Vec<NamedTimerInfo>;
   }
   fn schedule_borrowed(delay_ms: u64, event_name: &str, payload: &[u8], repeat: bool) -> Result<u64, String> {
-    rpc::<_, ScheduleTimerResponse>(SERVICE_TIMER, "schedule", &(delay_ms, event_name, payload, repeat)).map(|r| r.timer_id)
+    rpc::<_, ScheduleTimerResponse>(SERVICE_TIMER, "schedule", &(delay_ms, event_name, BorrowedBytes(payload), repeat)).map(|r| r.timer_id)
   }
   /// Schedules a one-shot timer emitting `event_name` with raw `payload` after `delay_ms`.
   pub fn after(delay_ms: u64, event_name: impl AsRef<str>, payload: impl AsRef<[u8]>) -> Result<u64, String> {
