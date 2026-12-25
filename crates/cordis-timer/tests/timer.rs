@@ -1280,9 +1280,9 @@ mod runtime_tests {
       // Hold a single long-lived sentinel job: strictly one driver task may be alive.
       let sentinel = timer.after_in(&root, Duration::from_secs(3600), async {});
       assert!(sentinel.is_active());
-      assert_eq!(timer.active_count(), 1);
       assert!(timer.job(sentinel.id()).is_some());
       wait_for_alive_tasks(&metrics, baseline + 1, "single driver task with sentinel active").await;
+      assert_eq!(timer.active_count(), 1);
 
       sentinel.cancel();
       assert_eq!(timer.active_count(), 0);
@@ -1510,5 +1510,131 @@ mod runtime_tests {
     handle.cancel();
     root.fiber().dispose().await.unwrap();
     assert_eq!(timer.active_count(), 0);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn oneshot_inflight_visibility_pause_rejection_and_exit_eviction() {
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let baseline = metrics.num_alive_tasks();
+    let root = Context::new();
+    let timer = TimerService;
+
+    let (err_tx, mut err_rx) = mpsc::unbounded_channel();
+    let _err_sub = root.events().on::<ErrorEvent, _>(
+      move |ev| {
+        let _ = err_tx.send(ev.error.to_string());
+        Ok(())
+      },
+      cordis_core::EventOptions::default(),
+    );
+
+    // 1. Normal completion: visible while in flight, pause() rejected, evicted on exit.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (e_cl, r_cl) = (Arc::clone(&entered), Arc::clone(&release));
+    let h_ok = timer.after_in(&root, Duration::from_millis(10), async move {
+      e_cl.notify_one();
+      r_cl.notified().await;
+    });
+
+    tokio::time::advance(Duration::from_millis(10)).await;
+    entered.notified().await;
+
+    assert!(h_ok.is_active());
+    assert!(h_ok.is_running());
+    assert!(!h_ok.is_cancelled());
+    assert_eq!(timer.active_count(), 1);
+    assert_eq!(timer.job(h_ok.id()).map(|j| j.id()), Some(h_ok.id()));
+    assert_eq!(timer.jobs().into_iter().map(|j| j.id()).collect::<Vec<_>>(), vec![h_ok.id()]);
+    assert_eq!(timer.jobs_in(&root).into_iter().map(|j| j.id()).collect::<Vec<_>>(), vec![h_ok.id()]);
+    assert!(!h_ok.pause(), "pause() must reject a running one-shot timer");
+    assert!(!h_ok.is_paused());
+
+    release.notify_one();
+    while h_ok.is_running() {
+      tokio::task::yield_now().await;
+    }
+
+    assert!(!h_ok.is_active());
+    assert!(!h_ok.is_running());
+    assert!(!h_ok.is_cancelled());
+    assert_eq!(timer.active_count(), 0);
+    assert!(timer.job(h_ok.id()).is_none());
+    assert!(timer.jobs().is_empty());
+    assert!(timer.jobs_in(&root).is_empty());
+    wait_for_alive_tasks(&metrics, baseline, "driver exit after normal oneshot completion").await;
+
+    // 2. Panic while in flight: visible until panic, pause() rejected, evicted on panic.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (e_cl, r_cl) = (Arc::clone(&entered), Arc::clone(&release));
+    let h_panic = timer.after_in(&root, Duration::from_millis(10), async move {
+      e_cl.notify_one();
+      r_cl.notified().await;
+      panic!("inflight oneshot boom");
+    });
+
+    tokio::time::advance(Duration::from_millis(10)).await;
+    entered.notified().await;
+
+    assert!(h_panic.is_active());
+    assert!(h_panic.is_running());
+    assert_eq!(timer.active_count(), 1);
+    assert_eq!(timer.job(h_panic.id()).map(|j| j.id()), Some(h_panic.id()));
+    assert_eq!(timer.jobs().into_iter().map(|j| j.id()).collect::<Vec<_>>(), vec![h_panic.id()]);
+    assert_eq!(timer.jobs_in(&root).into_iter().map(|j| j.id()).collect::<Vec<_>>(), vec![h_panic.id()]);
+    assert!(!h_panic.pause(), "pause() must reject a running one-shot timer before panic");
+    assert!(!h_panic.is_paused());
+
+    release.notify_one();
+    let err_msg = recv_tick(&mut err_rx, "inflight oneshot panic report").await;
+    assert!(err_msg.contains("inflight oneshot boom"), "unexpected panic error: {err_msg}");
+    while h_panic.is_running() {
+      tokio::task::yield_now().await;
+    }
+
+    assert!(!h_panic.is_active());
+    assert!(!h_panic.is_running());
+    assert!(h_panic.is_cancelled());
+    assert_eq!(timer.active_count(), 0);
+    assert!(timer.job(h_panic.id()).is_none());
+    assert!(timer.jobs().is_empty());
+    assert!(timer.jobs_in(&root).is_empty());
+    wait_for_alive_tasks(&metrics, baseline, "driver exit after panicking oneshot").await;
+
+    // 3. Cancellation while in flight: visible before cancel, evicted once and idempotently on guard drop.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (e_cl, r_cl) = (Arc::clone(&entered), Arc::clone(&release));
+    let h_cancel = timer.after_in(&root, Duration::from_millis(10), async move {
+      e_cl.notify_one();
+      r_cl.notified().await;
+    });
+
+    tokio::time::advance(Duration::from_millis(10)).await;
+    entered.notified().await;
+
+    assert!(h_cancel.is_active());
+    assert!(h_cancel.is_running());
+    assert_eq!(timer.active_count(), 1);
+    assert_eq!(timer.job(h_cancel.id()).map(|j| j.id()), Some(h_cancel.id()));
+    assert_eq!(timer.jobs().into_iter().map(|j| j.id()).collect::<Vec<_>>(), vec![h_cancel.id()]);
+    assert_eq!(timer.jobs_in(&root).into_iter().map(|j| j.id()).collect::<Vec<_>>(), vec![h_cancel.id()]);
+
+    h_cancel.cancel();
+    assert!(h_cancel.is_cancelled());
+    assert!(!h_cancel.is_active());
+    assert_eq!(timer.active_count(), 0);
+    assert!(timer.job(h_cancel.id()).is_none());
+    assert!(timer.jobs().is_empty());
+    assert!(timer.jobs_in(&root).is_empty());
+
+    while h_cancel.is_running() {
+      tokio::task::yield_now().await;
+    }
+    assert_eq!(timer.active_count(), 0, "CallbackExitGuard::drop must not double-decrement active_count");
+    wait_for_alive_tasks(&metrics, baseline, "driver exit after cancelling inflight oneshot").await;
+
+    root.fiber().dispose().await.unwrap();
   }
 }

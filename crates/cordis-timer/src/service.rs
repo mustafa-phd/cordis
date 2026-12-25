@@ -435,6 +435,9 @@ impl Drop for CallbackExitGuard {
         self.state.mark_cancelled();
       }
       self.state.mark_finished();
+      if let Some(sched) = self.state.scheduler.upgrade() {
+        sched.remove_job(self.state.id, true);
+      }
     }
   }
 }
@@ -535,7 +538,7 @@ impl Scheduler {
     let now = Instant::now();
     {
       let mut inner = lock(&self.inner);
-      let Some(job) = inner.jobs.get_mut(&job_id).filter(|j| j.state.is_active() && !j.state.is_paused()) else {
+      let Some(job) = inner.jobs.get_mut(&job_id).filter(|j| j.state.is_active() && !j.state.is_paused() && !(j.state.is_running() && matches!(j.state.meta, TimerMeta::After))) else {
         return false;
       };
       job.state.flags.fetch_or(FLAG_PAUSED, Ordering::AcqRel);
@@ -739,8 +742,7 @@ fn prepare_dispatch(
 
   let state = Arc::clone(&job.state);
   let ctx = job.ctx.clone();
-  let drop_sub = if matches!(action, DispatchAction::After(_)) { inner.evict_job(job_id) } else { None };
-  (Some(Dispatch { job_id, state, ctx, due_deadline: if is_manual_trigger { None } else { due_deadline }, action }), drop_sub)
+  (Some(Dispatch { job_id, state, ctx, due_deadline: if is_manual_trigger { None } else { due_deadline }, action }), None)
 }
 
 async fn race_cancel<T>(st: &JobState, task_ctx: &Context, fut: impl Future<Output = T>) -> Option<T> {
