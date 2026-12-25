@@ -10,9 +10,9 @@ use cordis_ssr::{
 };
 
 use crate::error::{SourceSpan, TemplateError};
-use crate::expr::{ExprSink, compile_expr_with_sink, compile_frontmatter_into, trim_with_lead};
+use crate::expr::{compile_expr_into, compile_frontmatter_into, trim_with_lead};
 use crate::ir::{
-  BinOp, CompiledTemplate, DEFAULT_MAX_SOURCE_BYTES, DEFAULT_SLOT, EscapeContext, ExecSlot, ExprId, ExprNode, IrOp, PropArg, PropSchema, SanitizedAttrKind, VmLimits, compute_inline_summary,
+  CompiledTemplate, DEFAULT_MAX_SOURCE_BYTES, DEFAULT_SLOT, EscapeContext, ExecSlot, ExprId, ExprNode, IrOp, PropArg, PropSchema, SanitizedAttrKind, VmLimits, compute_inline_summary,
   compute_template_hash,
 };
 use crate::render::{AttrPolicy, classify_html_attr, write_sanitized_attr_value};
@@ -74,17 +74,7 @@ impl TemplateCompiler {
     let mut lower = LowerState::default();
     let frontmatter = fm_src
       .filter(|(fm, _)| !fm.trim().is_empty())
-      .map(|(fm, fm_off)| {
-        compile_frontmatter_into(fm, span_at(&line_starts, source.len(), fm_off), &self.limits, &mut lower, |l, name| match l.scopes.iter().find_map(|(k, s)| (k == name).then_some(*s)) {
-          Some(existing) => existing,
-          None => {
-            let s = l.next_slot;
-            l.next_slot += 1;
-            l.scopes.push((name.to_owned(), s));
-            s
-          }
-        })
-      })
+      .map(|(fm, fm_off)| compile_frontmatter_into(fm, span_at(&line_starts, source.len(), fm_off), &self.limits, &mut lower.exprs, &mut lower.scopes, &mut lower.next_slot))
       .transpose()?;
     let fm_slots = lower.next_slot;
     let imports = frontmatter.as_ref().map_or_else(Vec::new, |fm| fm.imports.clone());
@@ -141,64 +131,6 @@ struct LowerState {
   scopes: Vec<(String, u32)>,
   next_slot: u32,
 }
-impl LowerState {
-  fn lookup_slot(&self, name: &str) -> Option<u32> {
-    self.scopes.iter().rev().find_map(|(k, s)| (k == name).then_some(*s))
-  }
-  #[inline]
-  fn push_node(&mut self, node: ExprNode) -> ExprId {
-    let id = ExprId(self.exprs.len() as u32);
-    self.exprs.push(node);
-    id
-  }
-}
-impl ExprSink for LowerState {
-  type Out = ExprId;
-  fn literal(&mut self, v: TemplateValue) -> ExprId {
-    self.push_node(ExprNode::Literal(v))
-  }
-  fn var(&mut self, name: &str) -> ExprId {
-    let node = match self.lookup_slot(name) {
-      Some(slot) => ExprNode::Local(slot),
-      None if name == "props" => ExprNode::PropsMap,
-      None => ExprNode::Var(name.to_owned()),
-    };
-    self.push_node(node)
-  }
-  fn field(&mut self, base: ExprId, field: &str) -> ExprId {
-    if matches!(self.exprs.get(base.0 as usize), Some(ExprNode::PropsMap)) {
-      if base.0 as usize + 1 == self.exprs.len() {
-        self.exprs.pop();
-      }
-      return self.push_node(ExprNode::PropField(field.to_owned()));
-    }
-    self.push_node(ExprNode::Field(base, field.to_owned()))
-  }
-  fn index(&mut self, base: ExprId, idx: ExprId) -> ExprId {
-    if matches!(self.exprs.get(base.0 as usize), Some(ExprNode::PropsMap)) {
-      return self.push_node(ExprNode::PropIndex(idx));
-    }
-    self.push_node(ExprNode::Index(base, idx))
-  }
-  fn not(&mut self, inner: ExprId) -> ExprId {
-    self.push_node(ExprNode::Not(inner))
-  }
-  fn neg(&mut self, inner: ExprId) -> ExprId {
-    self.push_node(ExprNode::Neg(inner))
-  }
-  fn binary(&mut self, op: BinOp, left: ExprId, right: ExprId) -> ExprId {
-    self.push_node(ExprNode::Binary { op, left, right })
-  }
-  fn ternary(&mut self, cond: ExprId, then_expr: ExprId, else_expr: ExprId) -> ExprId {
-    self.push_node(ExprNode::Ternary { cond, then_expr, else_expr })
-  }
-  fn call(&mut self, name: &str, args: Vec<ExprId>) -> ExprId {
-    self.push_node(ExprNode::Call { name: name.to_owned(), args })
-  }
-  fn list(&mut self, items: Vec<ExprId>) -> ExprId {
-    self.push_node(ExprNode::List(items))
-  }
-}
 
 struct Scanner<'a, 'b> {
   src: &'a str,
@@ -214,7 +146,8 @@ struct Scanner<'a, 'b> {
 }
 impl<'a, 'b> Scanner<'a, 'b> {
   fn compile_lower(&mut self, src: &str, sp: SourceSpan) -> Result<ExprId, TemplateError> {
-    compile_expr_with_sink(src, sp, self.limits, self.lower)
+    let scopes = &self.lower.scopes;
+    compile_expr_into(src, sp, self.limits, &mut self.lower.exprs, &|name| scopes.iter().rev().find_map(|(k, s)| (k == name).then_some(*s)))
   }
   fn rest(&self) -> &'a str {
     &self.src[self.i..self.end]

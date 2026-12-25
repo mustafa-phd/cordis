@@ -1585,3 +1585,30 @@ fn compiled_template_postcard_roundtrip_preserves_summary_and_equality() {
     assert_eq!(decoded, tpl, "postcard round-trip must preserve compiled template and inline summary for `{src}`");
   }
 }
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn streaming_route_prepare_stream_failure_redacts_ssr_error() {
+  for mode in [cordis_ssr::StreamingMode::InOrder, cordis_ssr::StreamingMode::OutOfOrder] {
+    let cfg = TemplateConfig { render_options: cordis_ssr::RenderOptions::default().with_streaming_mode(mode).with_max_output_bytes(Some(4)), ..Default::default() };
+    let (ctx, server, svc) = start_server_with_templates(Some(cfg)).await;
+    let errors = observe_server_errors(&ctx);
+    let secret = "INTERNAL_STREAM_SECRET_98765";
+    svc.register_template("app/oversized.cordis", &format!("<p>{secret}</p>")).unwrap();
+    mount_template_stream_route(&ctx, "/stream-fail", "app/oversized.cordis", |_| HashMap::new()).unwrap();
+
+    let (status, _, body) = inject_bytes(&server, "/stream-fail").await;
+    assert_eq!(status, 500, "prepare_stream_with_options failure must return HTTP 500 for {mode:?}");
+    assert!(!body.contains(secret), "response body must not leak template secret");
+    assert!(!body.contains("output limit") && !body.contains("max_output_bytes"), "response body must not leak internal SSR error details: {body}");
+
+    let observed = errors.lock().unwrap().clone();
+    assert!(!observed.is_empty(), "expected redacted ServerErrorEvent for {mode:?}");
+    for msg in &observed {
+      assert!(msg.contains("template render error"), "expected redacted message in ServerErrorEvent, got: {msg}");
+      assert!(!msg.contains(secret), "ServerErrorEvent must not leak template secret: {msg}");
+      assert!(!msg.contains("limit") && !msg.contains("bytes") && !msg.contains('4'), "ServerErrorEvent must not leak raw SsrError details: {msg}");
+    }
+    ctx.fiber().dispose().await.unwrap();
+  }
+}

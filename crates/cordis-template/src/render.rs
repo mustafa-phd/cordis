@@ -284,36 +284,8 @@ fn write_sanitized_charged(s: &str, kind: SanitizedAttrKind, precharged: usize, 
 #[inline]
 fn write_str_mode(s: &str, budget: &mut VmBudget, sp: SourceSpan, out: &mut SegBuf, mode: WriteMode, precharged: usize) -> Result<(), TemplateError> {
   match mode {
-    WriteMode::Escaped(EscapeContext::Text) => {
-      if s.is_empty() {
-        return Ok(());
-      }
-      if s.len() > precharged && s.len() - precharged > budget.remaining_alloc() {
-        return budget.charge_alloc(s.len() - precharged, sp);
-      }
-      let before = out.buf.len();
-      write_escaped_text(s, &mut out.buf);
-      if let Err(e) = charge_extra(budget, out.buf.len() - before, precharged, sp) {
-        out.buf.truncate(before);
-        return Err(e);
-      }
-      Ok(())
-    }
-    WriteMode::Escaped(EscapeContext::AttrQuoted) => {
-      if s.is_empty() {
-        return Ok(());
-      }
-      if s.len() > precharged && s.len() - precharged > budget.remaining_alloc() {
-        return budget.charge_alloc(s.len() - precharged, sp);
-      }
-      let before = out.buf.len();
-      write_escaped_attr(s, &mut out.buf);
-      if let Err(e) = charge_extra(budget, out.buf.len() - before, precharged, sp) {
-        out.buf.truncate(before);
-        return Err(e);
-      }
-      Ok(())
-    }
+    WriteMode::Escaped(EscapeContext::Text) => write_charged(s.len(), precharged, false, budget, sp, out, |buf| write_escaped_text(s, buf)),
+    WriteMode::Escaped(EscapeContext::AttrQuoted) => write_charged(s.len(), precharged, false, budget, sp, out, |buf| write_escaped_attr(s, buf)),
     WriteMode::Escaped(EscapeContext::AttrUnquoted) => write_charged(s.len().saturating_add(2), precharged, true, budget, sp, out, |buf| {
       if !s.is_empty() {
         write_escaped_attr(s, buf);
@@ -353,6 +325,65 @@ fn write_i64(n: i64, budget: &mut VmBudget, sp: SourceSpan, out: &mut SegBuf, mo
   })
 }
 
+fn format_compound_value(root: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan) -> Result<String, TemplateError> {
+  enum Frame<'a> {
+    Val(&'a TemplateValue, usize),
+    Sep(&'static str),
+    Key(&'a str),
+  }
+  let mut out = String::new();
+  let mut stack = vec![Frame::Val(root, 0)];
+  while let Some(item) = stack.pop() {
+    budget.charge_fuel(1, sp)?;
+    let before = out.len();
+    match item {
+      Frame::Sep(s) => out.push_str(s),
+      Frame::Key(k) => {
+        out.push_str(k);
+        out.push_str(": ");
+      }
+      Frame::Val(v, depth) => match v {
+        TemplateValue::Null => out.push_str("null"),
+        TemplateValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        TemplateValue::Int(n) => push_i64_str(&mut out, *n),
+        TemplateValue::Float(f) if f.is_finite() => {
+          let _ = write!(out, "{f}");
+        }
+        TemplateValue::Float(_) => out.push_str("null"),
+        TemplateValue::String(s) => out.push_str(s),
+        TemplateValue::List(xs) => {
+          budget.check_depth(depth + 1, sp)?;
+          out.push('[');
+          stack.push(Frame::Sep("]"));
+          for (i, x) in xs.iter().enumerate().rev() {
+            stack.push(Frame::Val(x, depth + 1));
+            if i > 0 {
+              stack.push(Frame::Sep(", "));
+            }
+          }
+        }
+        TemplateValue::Map(m) => {
+          budget.check_depth(depth + 1, sp)?;
+          out.push('{');
+          stack.push(Frame::Sep("}"));
+          for (i, (k, val)) in m.iter().enumerate().rev() {
+            stack.push(Frame::Val(val, depth + 1));
+            stack.push(Frame::Key(k));
+            if i > 0 {
+              stack.push(Frame::Sep(", "));
+            }
+          }
+        }
+      },
+    }
+    let delta = out.len() - before;
+    if delta > 0 {
+      budget.charge_alloc(delta, sp)?;
+    }
+  }
+  Ok(out)
+}
+
 #[inline]
 fn write_val(v: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan, out: &mut SegBuf, mode: WriteMode) -> Result<(), TemplateError> {
   let quote = mode == WriteMode::Escaped(EscapeContext::AttrUnquoted);
@@ -365,9 +396,9 @@ fn write_val(v: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan, out: &mut
     }),
     TemplateValue::String(s) => write_str_mode(s, budget, sp, out, mode, 0),
     other => {
-      let pre = other.alloc_weight_capped(budget.remaining_alloc());
-      budget.charge_alloc(pre, sp)?;
-      write_str_mode(&other.to_json_string(), budget, sp, out, mode, pre)
+      let formatted = format_compound_value(other, budget, sp)?;
+      let pre = formatted.len();
+      write_str_mode(&formatted, budget, sp, out, mode, pre)
     }
   }
 }
@@ -1073,7 +1104,7 @@ impl Stream for TemplateStream {
   }
 }
 
-fn map_ssr_err_with_slot(e: SsrError, slot_errors: Option<&SlotErrorStore>) -> TemplateError {
+pub(crate) fn map_ssr_err_with_slot(e: SsrError, slot_errors: Option<&SlotErrorStore>) -> TemplateError {
   match e {
     SsrError::Deferred(m) => slot_errors.and_then(|s| s.take_matching(&m)).unwrap_or(TemplateError::Render(m)),
     SsrError::Timeout(m) => TemplateError::Render(m),

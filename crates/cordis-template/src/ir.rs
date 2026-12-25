@@ -66,19 +66,7 @@ pub enum BinOp {
   Mod,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum Expr {
-  Literal(TemplateValue),
-  Var(String),
-  Field(Box<Expr>, String),
-  Index(Box<Expr>, Box<Expr>),
-  Not(Box<Expr>),
-  Neg(Box<Expr>),
-  Binary { op: BinOp, left: Box<Expr>, right: Box<Expr> },
-  Ternary { cond: Box<Expr>, then_expr: Box<Expr>, else_expr: Box<Expr> },
-  Call { name: String, args: Vec<Expr> },
-  List(Vec<Expr>),
-}
+pub type Expr = ExprNode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(transparent)]
@@ -150,40 +138,56 @@ pub(crate) struct InlineSummary {
   pub(crate) component_calls: Vec<String>,
 }
 
-pub(crate) fn compute_inline_summary(exprs: &[ExprNode], ops: &[IrOp]) -> InlineSummary {
-  let has_host_call = exprs.iter().any(|n| matches!(n, ExprNode::Call { .. }));
-  let mut has_loop = false;
-  let mut op_count = 0usize;
-  let mut component_calls = Vec::new();
-  let mut stack: Vec<&[IrOp]> = vec![ops];
-  while let Some(slice) = stack.pop() {
+fn walk_ops_summary(ops: &[IrOp], max_depth: Option<usize>, mut check_expr: impl FnMut(ExprId) -> Result<(), TemplateError>) -> Result<InlineSummary, TemplateError> {
+  let (mut has_loop, mut op_count, mut component_calls) = (false, 0usize, Vec::new());
+  let mut stack: Vec<(&[IrOp], usize)> = vec![(ops, 0)];
+  while let Some((slice, depth)) = stack.pop() {
+    if let Some(limit) = max_depth
+      && depth > limit
+    {
+      return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit }, SourceSpan::default()));
+    }
     for op in slice {
       op_count = op_count.saturating_add(1);
       match op {
-        IrOp::StaticHtml(_) | IrOp::TextExpr { .. } | IrOp::RawExpr { .. } => {}
-        IrOp::SanitizedAttr { parts, .. } | IrOp::GuardedAttr { parts, .. } => stack.push(parts),
+        IrOp::StaticHtml(_) => {}
+        IrOp::TextExpr { expr, .. } | IrOp::RawExpr { expr, .. } => check_expr(*expr)?,
+        IrOp::SanitizedAttr { parts, .. } | IrOp::GuardedAttr { parts, .. } => stack.push((parts, depth + 1)),
         IrOp::Conditional { branches, else_ops } => {
-          for (_, _, bops) in branches {
-            stack.push(bops);
+          for (cond, _, bops) in branches {
+            check_expr(*cond)?;
+            stack.push((bops, depth + 1));
           }
-          stack.push(else_ops);
+          stack.push((else_ops, depth + 1));
         }
-        IrOp::Loop { body, else_ops, .. } => {
+        IrOp::Loop { iterable, body, else_ops, .. } => {
           has_loop = true;
-          stack.push(body);
-          stack.push(else_ops);
+          check_expr(*iterable)?;
+          stack.push((body, depth + 1));
+          stack.push((else_ops, depth + 1));
         }
-        IrOp::SlotOutlet { fallback, .. } => stack.push(fallback),
-        IrOp::ComponentCall { name, slots, .. } => {
+        IrOp::SlotOutlet { fallback, .. } => stack.push((fallback, depth + 1)),
+        IrOp::ComponentCall { name, props, slots } => {
           component_calls.push(name.clone());
+          for (_, arg) in props {
+            if let PropArg::Expr { expr, .. } = arg {
+              check_expr(*expr)?;
+            }
+          }
           for sops in slots.values() {
-            stack.push(sops);
+            stack.push((sops, depth + 1));
           }
         }
       }
     }
   }
-  InlineSummary { has_host_call, has_loop, op_count, component_calls }
+  Ok(InlineSummary { has_host_call: false, has_loop, op_count, component_calls })
+}
+
+pub(crate) fn compute_inline_summary(exprs: &[ExprNode], ops: &[IrOp]) -> InlineSummary {
+  let mut summary = walk_ops_summary(ops, None, |_| Ok(())).unwrap_or_default();
+  summary.has_host_call = exprs.iter().any(|n| matches!(n, ExprNode::Call { .. }));
+  summary
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,7 +323,7 @@ impl ExecProgram {
   pub(crate) fn span(&self, idx: u32) -> SourceSpan {
     self.spans.get(idx as usize).copied().unwrap_or_default()
   }
-  pub(crate) fn build(exprs: &[ExprNode], root_ops: &[IrOp], fm_slots: u32, est_pool: usize, est_ops: usize) -> Self {
+  fn build(exprs: &[ExprNode], root_ops: &[IrOp], fm_slots: u32, est_pool: usize, est_ops: usize) -> Self {
     let mut prog = Self { pool: String::with_capacity(est_pool), spans: vec![SourceSpan::default()], ops: Vec::with_capacity(est_ops), max_slots: fm_slots, ..Self::default() };
     let (root_start, root_end, _) = prog.emit_block(exprs, root_ops);
     prog.root_start = root_start;
@@ -638,52 +642,9 @@ impl CompiledTemplate {
         }
       }
     }
-    // Validate all ExprIds referenced in ops, op nesting depth, and compute inline summary
-    let mut has_loop = false;
-    let mut op_count = 0usize;
-    let mut component_calls = Vec::new();
-    let mut op_stack: Vec<(&[IrOp], usize)> = vec![(&self.ops, 0)];
-    while let Some((ops, depth)) = op_stack.pop() {
-      if depth > max_depth {
-        return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: max_depth }, SourceSpan::default()));
-      }
-      for op in ops {
-        op_count = op_count.saturating_add(1);
-        match op {
-          IrOp::StaticHtml(_) => {}
-          IrOp::TextExpr { expr, .. } | IrOp::RawExpr { expr, .. } => {
-            check_id(*expr)?;
-          }
-          IrOp::SanitizedAttr { parts, .. } | IrOp::GuardedAttr { parts, .. } => op_stack.push((parts, depth + 1)),
-          IrOp::Conditional { branches, else_ops } => {
-            for (cond, _, bops) in branches {
-              check_id(*cond)?;
-              op_stack.push((bops, depth + 1));
-            }
-            op_stack.push((else_ops, depth + 1));
-          }
-          IrOp::Loop { iterable, body, else_ops, .. } => {
-            has_loop = true;
-            check_id(*iterable)?;
-            op_stack.push((body, depth + 1));
-            op_stack.push((else_ops, depth + 1));
-          }
-          IrOp::SlotOutlet { fallback, .. } => op_stack.push((fallback, depth + 1)),
-          IrOp::ComponentCall { name, props, slots } => {
-            component_calls.push(name.clone());
-            for (_, arg) in props {
-              if let PropArg::Expr { expr, .. } = arg {
-                check_id(*expr)?;
-              }
-            }
-            for sops in slots.values() {
-              op_stack.push((sops, depth + 1));
-            }
-          }
-        }
-      }
-    }
-    self.inline_summary = InlineSummary { has_host_call, has_loop, op_count, component_calls };
+    let mut summary = walk_ops_summary(&self.ops, Some(max_depth), |id| check_id(id).map(|_| ()))?;
+    summary.has_host_call = has_host_call;
+    self.inline_summary = summary;
     self.exec = ExecSlot::default();
     Ok(())
   }
