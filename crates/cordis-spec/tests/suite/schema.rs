@@ -909,7 +909,7 @@ fn compiled_schema_is_send_sync_and_matches_schema_type_parity() {
   assert_compiled_parity(&strict_obj, &obj_cases);
   assert_compiled_parity(&lenient_obj, &obj_cases);
 
-  // 3. Wide object (> 64 fields) exercising FieldMask::Heap bitset path.
+  // 3. Wide object (65..=256 fields) exercising InlineBits256 FieldBitSet path (WideBits handles > 256).
   let mut wide_builder = SchemaType::object();
   let mut wide_entries = Vec::new();
   for i in 0..96_i64 {
@@ -2187,4 +2187,95 @@ fn direct_ast_evaluator_all_variants_union_allof_depth_and_unique_parity() {
     nested_val = cfg_val!([nested_val]);
   }
   assert_compiled_parity(&nested_union, &[nested_val]);
+}
+
+#[test]
+fn wide_bits_260_field_schema_validation_and_resolution() {
+  // 260 fields span 5 u64 words in WideBits (> 256 fields): words 0..4 cover 0..256, word 4 covers 256..260.
+  let mut fields = BTreeMap::new();
+  let mut all_required_entries = Vec::new();
+  for i in 0..260_i64 {
+    let name = format!("f{i:03}");
+    if i % 2 == 0 {
+      // Required without default (includes word-boundary indices 0, 64, 128, 192, 256, 258).
+      fields.insert(name.clone(), Field::new(SchemaType::integer(), true));
+      all_required_entries.push((name, cfg_val!(i)));
+    } else if i == 1 || i == 257 {
+      // Required with default across word 0 and word 4 (validate rejects missing; resolve injects default).
+      fields.insert(name.clone(), Field::new(SchemaType::integer(), true).with_default(cfg_val!(i * 10)));
+      all_required_entries.push((name, cfg_val!(i)));
+    } else {
+      // Optional with default (includes 63, 127, 191, 255, 259).
+      fields.insert(name, Field::new(SchemaType::integer(), false).with_default(cfg_val!(i * 10)));
+    }
+  }
+  let strict_schema = SchemaType::Object { fields: fields.clone(), strict: true };
+  let lenient_schema = SchemaType::Object { fields, strict: false };
+  let strict_compiled = strict_schema.compile();
+  let lenient_compiled = lenient_schema.compile();
+
+  // 1. All required fields present, optional defaults omitted -> validate succeeds, resolve fills defaults < 256 and >= 256.
+  let valid = ConfigValue::object(all_required_entries.clone());
+  assert_eq!(strict_compiled.validate(&valid), Ok(()));
+  let resolved = strict_compiled.resolve(&valid).unwrap();
+  assert_eq!(resolved.as_object().unwrap().len(), 260);
+  assert_eq!(resolved.get("f000"), Some(&cfg_val!(0)));
+  assert_eq!(resolved.get("f003"), Some(&cfg_val!(30)));
+  assert_eq!(resolved.get("f255"), Some(&cfg_val!(2550)));
+  assert_eq!(resolved.get("f256"), Some(&cfg_val!(256)));
+  assert_eq!(resolved.get("f257"), Some(&cfg_val!(257)));
+  assert_eq!(resolved.get("f259"), Some(&cfg_val!(2590)));
+
+  // 2. Omitting required-with-default above 256 (f257 in word 4): validate fails, resolve injects default.
+  let missing_req_def_hi = ConfigValue::object(all_required_entries.iter().filter(|(k, _)| k != "f257").cloned().collect::<Vec<_>>());
+  let err_hi_def = strict_compiled.validate(&missing_req_def_hi).unwrap_err();
+  assert_eq!(err_hi_def.path, "$");
+  assert!(err_hi_def.message.contains("missing required field \"f257\""), "unexpected err: {err_hi_def}");
+  let resolved_hi_def = strict_compiled.resolve(&missing_req_def_hi).unwrap();
+  assert_eq!(resolved_hi_def.get("f257"), Some(&cfg_val!(2570)));
+  assert_eq!(resolved_hi_def.get("f259"), Some(&cfg_val!(2590)));
+
+  // 3. Explicit overrides for defaults above 256 (f257, f259) are preserved by resolve.
+  let mut overridden_entries = all_required_entries.clone();
+  overridden_entries.iter_mut().find(|(k, _)| k == "f257").unwrap().1 = cfg_val!(9257);
+  overridden_entries.push(("f259".into(), cfg_val!(9259)));
+  let overridden = ConfigValue::object(overridden_entries);
+  let resolved_overridden = strict_compiled.resolve(&overridden).unwrap();
+  assert_eq!(resolved_overridden.get("f257"), Some(&cfg_val!(9257)));
+  assert_eq!(resolved_overridden.get("f259"), Some(&cfg_val!(9259)));
+
+  // 4. Missing required field below 256 (f064 in word 1) and above 256 (f258 in word 4).
+  let missing_below_256 = ConfigValue::object(all_required_entries.iter().filter(|(k, _)| k != "f064").cloned().collect::<Vec<_>>());
+  let missing_above_256 = ConfigValue::object(all_required_entries.iter().filter(|(k, _)| k != "f258").cloned().collect::<Vec<_>>());
+  assert!(strict_compiled.validate(&missing_below_256).unwrap_err().message.contains("missing required field \"f064\""));
+  assert!(strict_compiled.resolve(&missing_below_256).unwrap_err().message.contains("missing required field \"f064\""));
+  assert!(strict_compiled.validate(&missing_above_256).unwrap_err().message.contains("missing required field \"f258\""));
+  assert!(strict_compiled.resolve(&missing_above_256).unwrap_err().message.contains("missing required field \"f258\""));
+
+  // 5. Invalid field value above 256 (f258) reports exact path.
+  let mut bad_above_256_entries = all_required_entries.clone();
+  bad_above_256_entries.iter_mut().find(|(k, _)| k == "f258").unwrap().1 = cfg_val!("not-an-int");
+  let bad_above_256 = ConfigValue::object(bad_above_256_entries);
+  assert_eq!(strict_compiled.validate(&bad_above_256).unwrap_err().path, "$.f258");
+  assert_eq!(strict_compiled.resolve(&bad_above_256).unwrap_err().path, "$.f258");
+
+  // 6. Unknown field handling: strict rejects, lenient accepts and preserves.
+  let mut unknown_entries = all_required_entries.clone();
+  unknown_entries.push(("extra_260".into(), cfg_val!("kept")));
+  let with_unknown = ConfigValue::object(unknown_entries);
+  assert!(strict_compiled.validate(&with_unknown).unwrap_err().message.contains("unknown field \"extra_260\""));
+  assert!(strict_compiled.resolve(&with_unknown).unwrap_err().message.contains("unknown field \"extra_260\""));
+  assert_eq!(lenient_compiled.validate(&with_unknown), Ok(()));
+  let lenient_resolved = lenient_compiled.resolve(&with_unknown).unwrap();
+  assert_eq!(lenient_resolved.get("extra_260"), Some(&cfg_val!("kept")));
+  assert_eq!(lenient_resolved.get("f259"), Some(&cfg_val!(2590)));
+
+  // 7. Reversed key order exercises hash lookup + WideBits::set across all 5 words.
+  let mut reversed_entries = all_required_entries;
+  reversed_entries.reverse();
+  let reversed = ConfigValue::object(reversed_entries);
+
+  let cases = [valid, missing_req_def_hi, overridden, missing_below_256, missing_above_256, bad_above_256, with_unknown, reversed];
+  assert_compiled_parity(&strict_schema, &cases);
+  assert_compiled_parity(&lenient_schema, &cases);
 }
