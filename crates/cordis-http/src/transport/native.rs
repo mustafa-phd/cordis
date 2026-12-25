@@ -772,12 +772,26 @@ fn run_worker(mut rx: mpsc::UnboundedReceiver<WorkerCmd>, max_pool: usize, dns: 
   });
 }
 
+const INVALID_HOST_BYTE: [bool; 256] = {
+  let mut t = [false; 256];
+  let mut i = 0usize;
+  while i <= 0x20 {
+    t[i] = true;
+    i += 1;
+  }
+  t[b'/' as usize] = true;
+  t[b'?' as usize] = true;
+  t[b'#' as usize] = true;
+  t[b'@' as usize] = true;
+  t
+};
+
 fn validate_request_headers(headers: &HttpHeaders) -> Result<(), HttpError> {
   if headers.is_empty() {
     return Ok(());
   }
   let map = headers.as_ntex();
-  if map.get_all(&HOST).any(|v| v.is_empty() || v.as_bytes().iter().any(|&b| b <= 0x20 || b"/?#@".contains(&b))) {
+  if map.get_all(&HOST).any(|v| v.is_empty() || v.as_bytes().iter().any(|&b| INVALID_HOST_BYTE[b as usize])) {
     return Err(HttpError::config_error("invalid HTTP header 'host'"));
   }
   let (mut te_count, mut cl_count) = (0usize, 0usize);

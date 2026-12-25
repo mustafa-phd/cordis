@@ -5,7 +5,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use cordis_core::AbortSignal;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -13,7 +12,7 @@ use url::Url;
 use crate::body::RequestBody;
 use crate::error::{ConfigValidationError, HttpError};
 use crate::headers::{HeaderPatch, HeaderPatchOp, HttpHeaders, is_valid_http_field_value, is_valid_http_token};
-use crate::proxy::{CompiledProxy, ProxyConfig, ResolvedProxy, parse_no_proxy_matcher};
+use crate::proxy::{CompiledProxy, ProxyConfig, ResolvedProxy, encode_basic_auth, parse_no_proxy_matcher};
 use crate::retry::{RetryConfig, validate_retry_config};
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 use crate::security::cached_http_rustls_client_config;
@@ -81,7 +80,7 @@ macro_rules! header_patch_builders {
     pub fn user_agent(self, v: impl Into<String>) -> Self { self.header("user-agent", v) }
     pub fn bearer_auth(self, tok: impl AsRef<str>) -> Self { self.header("authorization", format!("Bearer {}", tok.as_ref())) }
     pub fn basic_auth<U: AsRef<str>, P: AsRef<str>>(self, u: U, p: Option<P>) -> Self {
-      self.header("authorization", format!("Basic {}", BASE64_STANDARD.encode(format!("{}:{}", u.as_ref(), p.as_ref().map_or("", AsRef::as_ref)).as_bytes())))
+      self.header("authorization", encode_basic_auth(u.as_ref(), p.as_ref().map_or("", AsRef::as_ref)))
     }
     pub fn timeout_duration(self, d: Duration) -> Self { self.timeout(duration_to_ms(d)) }
     pub fn connect_timeout_duration(self, d: Duration) -> Self { self.connect_timeout(duration_to_ms(d)) }
