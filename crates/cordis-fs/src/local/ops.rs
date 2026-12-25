@@ -1,8 +1,8 @@
 use super::{
-  confinement::{CapHandle, ConfinedRoot, RootCache, Target, clean_rel, get_or_open_root, resolve_realpath_sync, resolve_rel_in_dir},
+  confinement::{CapDir, CapHandle, ConfinedRoot, RootCache, Target, clean_rel, clean_rel_cow, get_or_open_root, resolve_realpath_sync, resolve_rel_in_dir},
   io_util::{
     Op, cap_meta, cap_to_stats, decode_os, denied, dev_ino_of, entry_type_of, err_for, inv, io_err, is_dir_err, is_escape_err, map_open_err, mismatch, not_dir, path_to_url, to_entry, to_path,
-    to_version,
+    to_path_cow, to_version,
   },
   safe_open::{SafeOpenOptions, open_dir_nofollow},
 };
@@ -90,7 +90,23 @@ pub(super) fn open_local(path: &Path, root: Option<&Path>, cache: Option<&RootCa
   Ok((file, meta))
 }
 pub(super) fn stat_sync(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, follow: bool, trail: bool, url: &Url) -> FsResult<Stats> {
-  let (mut target, fl) = (Target::open(path, root, cache, url, Op::Other, false, false)?, follow || trail);
+  let fl = follow || trail;
+  if let Some(rp) = root
+    && let Ok(rel) = clean_rel_cow(rp, path, url)
+    && !rel.as_os_str().is_empty()
+    && let Some(c) = cache
+    && let Ok(vd) = get_or_open_root(Some(c), rp, url, Op::Other)
+  {
+    match cap_meta(&vd.dir, &rel, fl) {
+      Ok(m) => {
+        let st = cap_to_stats(&m);
+        return ensure_dir_stats(&st, trail, url).map(|()| st);
+      }
+      Err(e) if !is_escape_err(&e) => return Err(err_for(true, e, url, Op::Other)),
+      Err(_) => {}
+    }
+  }
+  let mut target = Target::open(path, root, cache, url, Op::Other, false, false)?;
   let st = target.run_io(fl, trail, url, Op::Other, false, |t| t.stat_raw(fl))?;
   ensure_dir_stats(&st, trail, url).map(|()| st)
 }
@@ -370,7 +386,7 @@ pub(super) async fn stream_write_chunks<F: Send + 'static>(
   }
   Ok((file, pending))
 }
-pub(super) fn open_for_write(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, opts: &WriteOptions) -> FsResult<(std::fs::File, Option<(u64, u64)>)> {
+pub(super) fn open_for_write(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, opts: &WriteOptions, truncate_on_open: bool) -> FsResult<(std::fs::File, Option<(u64, u64)>)> {
   let no_im = opts.if_match.is_none();
   let spec = SafeOpenOptions {
     read: false,
@@ -378,7 +394,7 @@ pub(super) fn open_for_write(path: &Path, root: Option<&Path>, cache: Option<&Ro
     append: opts.append,
     create: no_im && !opts.exclusive,
     create_new: no_im && opts.exclusive,
-    truncate: no_im && !opts.append && !opts.exclusive,
+    truncate: truncate_on_open && no_im && !opts.append && !opts.exclusive,
     mode: no_im.then_some(opts.mode).flatten(),
   };
   let (sf, meta) = open_local(path, root, cache, url, Op::Mut, spec, opts.if_match.as_deref())?;
@@ -401,8 +417,10 @@ pub(super) fn open_for_write(path: &Path, root: Option<&Path>, cache: Option<&Ro
   Ok((sf, created))
 }
 
-pub(super) fn resolve_and_stat_with_root(url: &Url, opened: Option<(&Path, Result<&ConfinedRoot, &FsError>)>, follow: bool) -> FsResult<ResolveAndStatResult> {
-  let (p, t) = to_path(url)?;
+pub(super) fn resolve_and_stat_with_root(
+  url: &Url, opened: Option<(&Path, Result<&ConfinedRoot, &FsError>)>, follow: bool, mut batch_parent: Option<&mut Option<(PathBuf, CapDir)>>,
+) -> FsResult<ResolveAndStatResult> {
+  let (p, t) = to_path_cow(url)?;
   let (e, fl) = (to_entry(&p), follow || t);
   let Some((rp, res)) = opened else {
     let canonical = if !fl && let (Some(par), Some(leaf)) = (e.parent(), e.file_name()) {
@@ -412,9 +430,9 @@ pub(super) fn resolve_and_stat_with_root(url: &Url, opened: Option<(&Path, Resul
     } else {
       resolve_realpath_sync(&p, fl && t, None, None, url, false)?
     };
-    return Ok(ResolveAndStatResult { stats: stat_sync(&to_entry(&to_path(&canonical)?.0), None, None, fl, t, &canonical)?, url: canonical });
+    return Ok(ResolveAndStatResult { stats: stat_sync(&to_entry(&to_path_cow(&canonical)?.0), None, None, fl, t, &canonical)?, url: canonical });
   };
-  let rel = clean_rel(rp, &e, url)?;
+  let rel = clean_rel_cow(rp, &e, url)?;
   match res {
     Err(err) => Err(fserr(err.code, url, err.message.clone())),
     Ok(ConfinedRoot::File { identity, dir, name }) => {
@@ -424,12 +442,39 @@ pub(super) fn resolve_and_stat_with_root(url: &Url, opened: Option<(&Path, Resul
       Ok(ResolveAndStatResult { stats: cap_to_stats(&m), url: canonical })
     }
     Ok(ConfinedRoot::Dir(vd)) => {
+      if fl
+        && !t
+        && let Some(ref mut cache_slot) = batch_parent
+        && let (Some(par), Some(leaf)) = (rel.parent(), rel.file_name())
+        && !par.as_os_str().is_empty()
+        && let Some((cached_par, cached_dir)) = cache_slot.as_ref()
+        && cached_par == par
+        && let Ok(m) = cached_dir.symlink_metadata(leaf)
+        && !m.file_type().is_symlink()
+      {
+        let canonical = vd.join_canon_url(&rel, false, url)?;
+        let stats = cap_to_stats(&m);
+        return Ok(ResolveAndStatResult { stats, url: canonical });
+      }
       let (target_rel, canonical, leaf_meta) = if !fl && !rel.as_os_str().is_empty() {
         let rpar = vd.resolve_parent_leaf(&rel, url, true, true)?;
-        (rpar.clone(), path_to_url(&vd.canon_root.join(&rpar), false, url)?, None)
+        let canonical = vd.join_canon_url(&rpar, false, url)?;
+        (rpar, canonical, None)
+      } else if let Some(ref mut cache_slot) = batch_parent {
+        let (rr, tu, lm, par_dir) = vd.resolve_rel_with_parent(&rel, fl && t, url, false)?;
+        if let Some(pd) = par_dir
+          && let Some(par) = rr.parent()
+          && !par.as_os_str().is_empty()
+          && rel.parent() == Some(par)
+        {
+          **cache_slot = Some((par.to_path_buf(), pd));
+        }
+        let canonical = vd.join_canon_url(&rr, tu, url)?;
+        (rr, canonical, lm)
       } else {
         let (rr, tu, lm) = vd.resolve_rel(&rel, fl && t, url, false)?;
-        (rr.clone(), path_to_url(&vd.canon_root.join(&rr), tu, url)?, lm)
+        let canonical = vd.join_canon_url(&rr, tu, url)?;
+        (rr, canonical, lm)
       };
       let m = match leaf_meta {
         Some(m) if fl && !target_rel.as_os_str().is_empty() => m,

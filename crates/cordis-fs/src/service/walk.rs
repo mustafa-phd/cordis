@@ -8,7 +8,7 @@ use futures_util::{
   StreamExt,
   stream::{self, BoxStream},
 };
-use std::{borrow::Cow, sync::Arc};
+use std::sync::Arc;
 use url::Url;
 
 struct WalkFrame {
@@ -26,6 +26,7 @@ struct WalkState {
   frame_dirs: Vec<WalkFrame>,
   cur: Option<WalkFrame>,
   pending: Vec<(String, EntryType)>,
+  rel_buf: String,
   visited: FastHashSet<Url>,
   yielded: usize,
   init_root: Option<Url>,
@@ -90,13 +91,21 @@ impl WalkState {
       if let Some((name, raw_type)) = self.pending.pop()
         && let Some(f) = self.cur.as_ref()
       {
-        let rel: Cow<'_, str> = if f.rel.is_empty() { Cow::Borrowed(&name) } else { Cow::Owned(format!("{}/{name}", f.rel)) };
         let (is_dir, is_sym, depth) = (raw_type == EntryType::Directory, raw_type == EntryType::Symlink && self.opts.follow_symlinks, f.depth);
-        if self.is_excluded(&rel, is_dir) {
+        let rel_is_name = f.rel.is_empty();
+        if !rel_is_name {
+          self.rel_buf.clear();
+          self.rel_buf.reserve(f.rel.len() + 1 + name.len());
+          self.rel_buf.push_str(&f.rel);
+          self.rel_buf.push('/');
+          self.rel_buf.push_str(&name);
+        }
+        let rel_str: &str = if rel_is_name { &name } else { &self.rel_buf };
+        if self.is_excluded(rel_str, is_dir) {
           continue;
         }
         let descend = (is_dir || is_sym) && self.can_descend(depth);
-        let can_yield = self.matches_entry(&rel, depth, is_dir);
+        let can_yield = self.matches_entry(rel_str, depth, is_dir);
         if !descend && !can_yield && !(is_dir && self.opts.follow_symlinks) {
           continue;
         }
@@ -108,7 +117,7 @@ impl WalkState {
         if !self.permits_read(&url) {
           continue;
         }
-        let rel = rel.into_owned();
+        let rel = if rel_is_name { name.clone() } else { self.rel_buf.clone() };
         let item = if is_dir {
           let canon_child = match f_canon.filter(|_| self.opts.follow_symlinks) {
             Some(bc) => match join_child_url(&bc, &name) {
@@ -174,7 +183,7 @@ impl WalkState {
           Err(e) => return Some(Err(e)),
         }
       }
-      self.pending.sort_by(|a, b| b.0.cmp(&a.0));
+      self.pending.sort_unstable_by(|a, b| b.0.cmp(&a.0));
       self.cur = Some(frame);
     }
   }
@@ -203,6 +212,7 @@ impl Fs {
         frame_dirs: Vec::new(),
         cur: None,
         pending: Vec::new(),
+        rel_buf: String::new(),
         visited: FastHashSet::default(),
         yielded: 0,
         init_root: Some(root_url),

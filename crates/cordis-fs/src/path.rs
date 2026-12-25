@@ -1,7 +1,6 @@
 use crate::error::{FsError, FsResult, ensure, inv_path, not_sup};
-use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use std::{
-  borrow::Cow,
   collections::{
     HashMap, HashSet,
     hash_map::{DefaultHasher, RandomState},
@@ -128,13 +127,33 @@ pub(crate) fn next_temp_id() -> u64 {
   z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
   (z ^ (z >> 31)) & ((1u64 << 48) - 1)
 }
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+#[inline]
+fn hex_val(b: u8) -> Option<u8> {
+  match b {
+    b'0'..=b'9' => Some(b - b'0'),
+    b'a'..=b'f' => Some(b - b'a' + 10),
+    b'A'..=b'F' => Some(b - b'A' + 10),
+    _ => None,
+  }
+}
+
 pub(crate) fn next_temp_name(avoid_leaf: &str) -> String {
-  let avoid = avoid_leaf.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+  let avoid = avoid_leaf.trim_end_matches(['.', ' ']);
+  let check_avoid = avoid.len() == 24;
   let mut id = next_temp_id();
+  let mut buf = *b".cordis-000000000000.tmp";
   loop {
-    let name = format!(".cordis-{id:012x}.tmp");
-    if name != avoid {
-      return name;
+    let mut v = id;
+    for slot in buf[8..20].iter_mut().rev() {
+      *slot = HEX_LOWER[(v & 0xf) as usize];
+      v >>= 4;
+    }
+    if let Ok(name) = std::str::from_utf8(&buf)
+      && (!check_avoid || !name.eq_ignore_ascii_case(avoid))
+    {
+      return name.to_owned();
     }
     id = (id + 1) & ((1u64 << 48) - 1);
   }
@@ -232,28 +251,19 @@ pub(crate) fn join_child_url(dir: &Url, name: &str) -> FsResult<Url> {
   if dir.scheme() == "file" && b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b'|' {
     return resolve_path([name], Some(dir));
   }
-  let base_path = dir.path().trim_end_matches('/');
   if b.iter().all(|&c| !needs_name_encode(c)) {
-    let total = base_path.len() + 1 + name.len();
-    if total <= 256 {
-      let mut buf = [0u8; 256];
-      buf[..base_path.len()].copy_from_slice(base_path.as_bytes());
-      buf[base_path.len()] = b'/';
-      buf[base_path.len() + 1..total].copy_from_slice(b);
-      if let Ok(p) = std::str::from_utf8(&buf[..total]) {
-        let mut out = dir.clone();
-        out.set_path(p);
-        return Ok(out);
-      }
-    }
-    let mut p = String::with_capacity(total);
-    p.push_str(base_path);
-    p.push('/');
-    p.push_str(name);
     let mut out = dir.clone();
-    out.set_path(&p);
-    return Ok(out);
+    let ok = if let Ok(mut segs) = out.path_segments_mut() {
+      segs.pop_if_empty().push(name);
+      true
+    } else {
+      false
+    };
+    if ok {
+      return Ok(out);
+    }
   }
+  let base_path = dir.path().trim_end_matches('/');
   let mut p = String::with_capacity(base_path.len() + 1 + name.len());
   p.push_str(base_path);
   p.push('/');
@@ -276,21 +286,52 @@ pub(crate) fn normalize_prefix(prefix: &str, check_hier: bool, kind: &str) -> Fs
 pub(crate) fn path_prefix_match(pre: &str, path: &str) -> bool {
   pre.is_empty() || path == pre || (path.len() > pre.len() && path.starts_with(pre) && path.as_bytes()[pre.len()] == b'/')
 }
-pub fn decode_percent_strict(input: &str) -> Option<String> {
-  let b = input.as_bytes();
-  let Some(mut i) = b.iter().position(|&c| c == b'%') else {
-    return Some(input.to_owned());
-  };
-  loop {
-    if !b.get(i + 1).is_some_and(u8::is_ascii_hexdigit) || !b.get(i + 2).is_some_and(u8::is_ascii_hexdigit) {
-      return None;
-    }
-    match b[i + 3..].iter().position(|&c| c == b'%') {
-      Some(rel) => i += 3 + rel,
-      None => break,
+#[inline]
+fn has_byte_swar(word: u64, byte: u8) -> bool {
+  let mask = u64::from_ne_bytes([byte; 8]);
+  let x = word ^ mask;
+  (x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080) != 0
+}
+
+#[cold]
+fn decode_percent_slow(b: &[u8], start: usize) -> Option<String> {
+  let first = start + b[start..].iter().position(|&c| c == b'%')?;
+  let mut out = Vec::with_capacity(b.len());
+  out.extend_from_slice(&b[..first]);
+  let mut i = first;
+  while i < b.len() {
+    if b[i] == b'%' {
+      let hi = hex_val(*b.get(i + 1)?)?;
+      let lo = hex_val(*b.get(i + 2)?)?;
+      out.push((hi << 4) | lo);
+      i += 3;
+    } else {
+      out.push(b[i]);
+      i += 1;
     }
   }
-  percent_decode_str(input).decode_utf8().ok().map(Cow::into_owned)
+  String::from_utf8(out).ok()
+}
+
+#[inline]
+pub fn decode_percent_strict(input: &str) -> Option<String> {
+  let b = input.as_bytes();
+  let mut i = 0;
+  while i + 8 <= b.len() {
+    if let Ok(arr) = <[u8; 8]>::try_from(&b[i..i + 8])
+      && has_byte_swar(u64::from_ne_bytes(arr), b'%')
+    {
+      return decode_percent_slow(b, i);
+    }
+    i += 8;
+  }
+  while i < b.len() {
+    if b[i] == b'%' {
+      return decode_percent_slow(b, i);
+    }
+    i += 1;
+  }
+  Some(input.to_owned())
 }
 fn write_segments<'a>(names: impl IntoIterator<Item = &'a str>, base: &Url, out: &mut String) -> bool {
   let (mut count, mut last_was_dotdot) = (0usize, false);
@@ -358,34 +399,52 @@ pub fn resolve_path(path: impl Into<PathInput>, base: Option<&Url>) -> FsResult<
     PathInput::Path(s) if is_url(s) => Url::parse(s).map_err(|e| FsError::invalid_path(None, format!("invalid URL {s:?}")).with_cause(e)),
     _ => {
       let base = base.ok_or_else(|| bad("missing base URL", &input))?;
-      if let PathInput::Segments(ns) = &input {
-        ensure(!ns.iter().any(|n| n.is_empty() || n == "." || n == ".." || n.contains('/')), || bad("invalid segment", &input))?;
-      }
       ensure(is_hierarchical(base), || inv_path(base, format!("non-hierarchical {base}")))?;
       if let PathInput::Path(s) = &input
         && is_simple_rel_path(s, base)
       {
-        let bs = if base.path().ends_with('/') { base.as_str().strip_suffix('/').unwrap_or(base.as_str()) } else { base.as_str() };
-        let total = bs.len() + 1 + s.len();
-        if total <= 512 {
-          let mut buf = [0u8; 512];
-          buf[..bs.len()].copy_from_slice(bs.as_bytes());
-          buf[bs.len()] = b'/';
-          buf[bs.len() + 1..total].copy_from_slice(s.as_bytes());
-          if let Ok(full) = std::str::from_utf8(&buf[..total])
-            && let Ok(parsed) = Url::parse(full)
-          {
-            return Ok(parsed);
+        let mut out = base.clone();
+        let ok = if let Ok(mut segs) = out.path_segments_mut() {
+          segs.pop_if_empty().extend(s.split('/'));
+          true
+        } else {
+          false
+        };
+        if ok {
+          return Ok(out);
+        }
+      }
+      if let PathInput::Segments(ns) = &input {
+        let mut all_simple = !ns.is_empty() && base.query().is_none() && base.fragment().is_none();
+        for (idx, seg) in ns.iter().enumerate() {
+          let sb = seg.as_bytes();
+          if sb.is_empty() || sb == b"." || sb == b".." {
+            return Err(bad("invalid segment", &input));
+          }
+          if idx == 0 && base.scheme() == "file" && sb.len() == 2 && sb[0].is_ascii_alphabetic() && sb[1] == b'|' {
+            all_simple = false;
+          }
+          for &c in sb {
+            if c == b'/' {
+              return Err(bad("invalid segment", &input));
+            }
+            if needs_name_encode(c) {
+              all_simple = false;
+            }
           }
         }
-        let bp = base.path().strip_suffix('/').unwrap_or(base.path());
-        let mut p = String::with_capacity(bp.len() + 1 + s.len());
-        p.push_str(bp);
-        p.push('/');
-        p.push_str(s);
-        let mut out = base.clone();
-        out.set_path(&p);
-        return Ok(out);
+        if all_simple {
+          let mut out = base.clone();
+          let ok = if let Ok(mut segs) = out.path_segments_mut() {
+            segs.pop_if_empty().extend(ns.iter().map(String::as_str));
+            true
+          } else {
+            false
+          };
+          if ok {
+            return Ok(out);
+          }
+        }
       }
       let mut dir = base.clone();
       strip_to_dir(&mut dir);
@@ -425,6 +484,35 @@ pub fn resolve_path(path: impl Into<PathInput>, base: Option<&Url>) -> FsResult<
   }
 }
 fn check_percent_segment(seg: &str, hierarchical: bool, url: &Url, href: &str) -> FsResult<()> {
+  let b = seg.as_bytes();
+  if b.len() <= 256 {
+    let mut buf = [0u8; 256];
+    let (mut i, mut len, mut has_non_ascii) = (0usize, 0usize, false);
+    while i < b.len() {
+      let byte = if b[i] == b'%' {
+        let hi = b.get(i + 1).copied().and_then(hex_val).ok_or_else(|| inv_path(url, format!("invalid percent-encoding in {url}")))?;
+        let lo = b.get(i + 2).copied().and_then(hex_val).ok_or_else(|| inv_path(url, format!("invalid percent-encoding in {url}")))?;
+        i += 3;
+        (hi << 4) | lo
+      } else {
+        let v = b[i];
+        i += 1;
+        v
+      };
+      if hierarchical && byte == b'/' {
+        return Err(inv_path(url, format!("encoded '/' disallowed: {href}")));
+      }
+      has_non_ascii |= byte >= 0x80;
+      buf[len] = byte;
+      len += 1;
+    }
+    let decoded = &buf[..len];
+    if has_non_ascii && std::str::from_utf8(decoded).is_err() {
+      return Err(inv_path(url, format!("invalid percent-encoding in {url}")));
+    }
+    ensure(decoded != b"." && decoded != b"..", || inv_path(url, format!("encoded dot segment disallowed: {href}")))?;
+    return Ok(());
+  }
   let decoded = decode_percent_strict(seg).ok_or_else(|| inv_path(url, format!("invalid percent-encoding in {url}")))?;
   ensure(!(hierarchical && decoded.contains('/')), || inv_path(url, format!("encoded '/' disallowed: {href}")))?;
   ensure(!matches!(decoded.as_str(), "." | ".."), || inv_path(url, format!("encoded dot segment disallowed: {href}")))?;
@@ -440,6 +528,16 @@ pub fn assert_location(url: &Url) -> FsResult<()> {
   }
   let bytes = path.as_bytes();
   let mut i = 0usize;
+  while i + 8 <= bytes.len() {
+    if let Ok(arr) = <[u8; 8]>::try_from(&bytes[i..i + 8]) {
+      let w = u64::from_ne_bytes(arr);
+      if !has_byte_swar(w, b'%') && !has_byte_swar(w, b'.') {
+        i += 8;
+        continue;
+      }
+    }
+    break;
+  }
   while i < bytes.len() {
     match bytes[i] {
       b'%' => {
@@ -472,10 +570,50 @@ pub(crate) fn decoded_leaf(url: &Url, trim_slash: bool) -> String {
   let raw = path.rsplit('/').next().unwrap_or(if trim_slash { "" } else { path });
   percent_decode_segment(raw, url).unwrap_or_else(|_| raw.to_owned())
 }
+pub(crate) fn sibling_probe_url(url: &Url) -> FsResult<Url> {
+  let name = if url.path().ends_with("/.cordis-000000000000.tmp") { ".cordis-000000000001.tmp" } else { ".cordis-000000000000.tmp" };
+  if is_hierarchical(url)
+    && url.query().is_none()
+    && url.fragment().is_none()
+    && let Some(pos) = url.as_str().rfind('/')
+  {
+    let par = &url.as_str()[..=pos];
+    let total = par.len() + name.len();
+    if total <= 512 {
+      let mut buf = [0u8; 512];
+      buf[..par.len()].copy_from_slice(par.as_bytes());
+      buf[par.len()..total].copy_from_slice(name.as_bytes());
+      if let Ok(full) = std::str::from_utf8(&buf[..total])
+        && let Ok(u) = Url::parse(full)
+      {
+        return Ok(u);
+      }
+    }
+  }
+  url.join(name).map_err(|e| not_sup(url, format!("cannot stage beside {url}")).with_cause(e))
+}
+
 pub(crate) fn temporary_url(url: &Url, occupied: Option<&Url>) -> FsResult<Url> {
   let leaf = decoded_leaf(url, false);
+  let fast_par = (is_hierarchical(url) && url.query().is_none() && url.fragment().is_none()).then(|| url.as_str().rfind('/').map(|pos| &url.as_str()[..=pos])).flatten();
   loop {
-    let cand = url.join(&next_temp_name(&leaf)).map_err(|e| not_sup(url, format!("cannot stage beside {url}")).with_cause(e))?;
+    let name = next_temp_name(&leaf);
+    let cand = if let Some(par) = fast_par
+      && par.len() + name.len() <= 512
+    {
+      let mut buf = [0u8; 512];
+      buf[..par.len()].copy_from_slice(par.as_bytes());
+      buf[par.len()..par.len() + name.len()].copy_from_slice(name.as_bytes());
+      if let Ok(full) = std::str::from_utf8(&buf[..par.len() + name.len()])
+        && let Ok(u) = Url::parse(full)
+      {
+        u
+      } else {
+        url.join(&name).map_err(|e| not_sup(url, format!("cannot stage beside {url}")).with_cause(e))?
+      }
+    } else {
+      url.join(&name).map_err(|e| not_sup(url, format!("cannot stage beside {url}")).with_cause(e))?
+    };
     if occupied.is_none_or(|o| o.as_str() != cand.as_str()) {
       return Ok(cand);
     }

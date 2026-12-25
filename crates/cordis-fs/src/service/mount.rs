@@ -35,7 +35,7 @@ impl MountTable {
       best = Some(m);
       false
     });
-    best.or_else(|| self.0.schemes.get(sc)).or(self.0.catch_all.as_ref())
+    best.or_else(|| self.0.get_scheme(sc)).or(self.0.catch_all.as_ref())
   }
   pub(super) fn match_url(&self, url: &Url) -> Option<Mount> {
     self.match_url_ref(url).cloned()

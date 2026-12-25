@@ -1,5 +1,5 @@
 use super::{
-  confinement::{CapHandle, ConfinedDir, ConfinedRoot, FileRootIdentity, RootCache, clean_rel, resolve_realpath_sync},
+  confinement::{CapHandle, ConfinedDir, ConfinedRoot, FileRootIdentity, RootCache, clean_rel_cow, resolve_realpath_sync},
   io_util::{Op, cap_to_stats, classify_io, denied, err_for, io_err, is_dir_err, mismatch, not_dir, to_path},
   ops::resolve_symlink_parent,
   safe_open::SafeOpenOptions,
@@ -81,7 +81,7 @@ pub(super) fn open_atomic_temp(path: &Path, root: Option<&Path>, cache: Option<&
   };
   let mut pre_existing: Option<Option<Stats>> = None;
   let (parent_handle, leaf, conf_root) = if let Some(rp) = root {
-    let rel = clean_rel(rp, path, url)?;
+    let rel = clean_rel_cow(rp, path, url)?;
     match ConfinedRoot::open(rp, cache, url, Op::Mut, rel.as_os_str().is_empty()).map_err(&map_miss)? {
       ConfinedRoot::File { identity, dir, name } => {
         ensure(rel.as_os_str().is_empty(), || not_dir(url))?;
@@ -93,18 +93,44 @@ pub(super) fn open_atomic_temp(path: &Path, root: Option<&Path>, cache: Option<&
           let (h, leaf, _, _) = resolve_symlink_parent(CapHandle::Cached(Arc::clone(&vd)), &vd.root, &rel, false, url, Op::Mut).map_err(&map_miss)?;
           (h, leaf)
         } else {
-          let (rr, _, leaf_meta, par_dir) = vd.resolve_rel_with_parent(&rel, false, url, false).map_err(&map_miss)?;
-          let leaf = rr.file_name().ok_or_else(|| is_dir_err(url))?.to_os_string();
-          let pr = rr.parent().unwrap_or_else(|| Path::new(""));
-          let h = if let Some(d) = par_dir {
-            CapHandle::Owned(d)
-          } else if pr.as_os_str().is_empty() {
-            CapHandle::Cached(Arc::clone(&vd))
-          } else {
-            CapHandle::Owned(vd.dir.open_dir(pr).map_err(|e| map_miss(err_for(true, e, url, Op::Mut)))?)
+          let fast = match (rel.parent(), rel.file_name()) {
+            (None, Some(lf)) => match vd.dir.symlink_metadata(lf) {
+              Ok(m) if !m.file_type().is_symlink() => Some((CapHandle::Cached(Arc::clone(&vd)), lf.to_os_string(), Some(cap_to_stats(&m)))),
+              Err(e) if e.kind() == ErrorKind::NotFound => Some((CapHandle::Cached(Arc::clone(&vd)), lf.to_os_string(), None)),
+              _ => None,
+            },
+            (Some(par), Some(lf)) if par.as_os_str().is_empty() => match vd.dir.symlink_metadata(lf) {
+              Ok(m) if !m.file_type().is_symlink() => Some((CapHandle::Cached(Arc::clone(&vd)), lf.to_os_string(), Some(cap_to_stats(&m)))),
+              Err(e) if e.kind() == ErrorKind::NotFound => Some((CapHandle::Cached(Arc::clone(&vd)), lf.to_os_string(), None)),
+              _ => None,
+            },
+            (Some(par), Some(lf)) => match vd.dir.open_dir(par) {
+              Ok(pdir) => match pdir.symlink_metadata(lf) {
+                Ok(m) if !m.file_type().is_symlink() => Some((CapHandle::Owned(pdir), lf.to_os_string(), Some(cap_to_stats(&m)))),
+                Err(e) if e.kind() == ErrorKind::NotFound => Some((CapHandle::Owned(pdir), lf.to_os_string(), None)),
+                _ => None,
+              },
+              Err(_) => None,
+            },
+            _ => None,
           };
-          pre_existing = Some(leaf_meta.as_ref().map(cap_to_stats));
-          (h, leaf)
+          if let Some((h, leaf, st)) = fast {
+            pre_existing = Some(st);
+            (h, leaf)
+          } else {
+            let (rr, _, leaf_meta, par_dir) = vd.resolve_rel_with_parent(&rel, false, url, false).map_err(&map_miss)?;
+            let leaf = rr.file_name().ok_or_else(|| is_dir_err(url))?.to_os_string();
+            let pr = rr.parent().unwrap_or_else(|| Path::new(""));
+            let h = if let Some(d) = par_dir {
+              CapHandle::Owned(d)
+            } else if pr.as_os_str().is_empty() {
+              CapHandle::Cached(Arc::clone(&vd))
+            } else {
+              CapHandle::Owned(vd.dir.open_dir(pr).map_err(|e| map_miss(err_for(true, e, url, Op::Mut)))?)
+            };
+            pre_existing = Some(leaf_meta.as_ref().map(cap_to_stats));
+            (h, leaf)
+          }
         };
         (h, leaf, Some(AtomicRoot::Dir(vd)))
       }

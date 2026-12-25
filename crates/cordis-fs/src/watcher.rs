@@ -1,10 +1,7 @@
 use super::{FsError, FsPermissionSet, FsPolicy, WatchFilter, is_temporary_file};
 use cordis_core::lock::{read, write};
 use serde::{Deserialize, Serialize};
-use std::{
-  collections::HashMap,
-  sync::{Arc, RwLock},
-};
+use std::sync::{Arc, RwLock};
 use url::Url;
 pub type ChangeListener = Arc<dyn Fn(Url) + Send + Sync>;
 pub type EventListener = Arc<dyn Fn(WatchEvent) + Send + Sync>;
@@ -53,13 +50,33 @@ enum Hook {
   Error(ErrorListener),
 }
 #[derive(Default)]
+struct ListenerSnapshot {
+  events: Vec<EventListener>,
+  changes: Vec<ChangeListener>,
+}
+#[derive(Default)]
 struct State {
   next_id: u64,
-  hooks: HashMap<u64, Hook>,
+  hooks: Vec<(u64, Hook)>,
+  snapshot: Arc<ListenerSnapshot>,
   ready: bool,
   closed: bool,
   disposer: Option<WatchDisposer>,
   unregister: Option<WatchDisposer>,
+}
+impl State {
+  fn rebuild_snapshot(&mut self) {
+    let mut events = Vec::new();
+    let mut changes = Vec::new();
+    for (_, h) in &self.hooks {
+      match h {
+        Hook::Event(f) => events.push(Arc::clone(f)),
+        Hook::Change(f) => changes.push(Arc::clone(f)),
+        _ => {}
+      }
+    }
+    self.snapshot = Arc::new(ListenerSnapshot { events, changes });
+  }
 }
 pub struct Watcher {
   url: Url,
@@ -123,11 +140,28 @@ impl Watcher {
       }
       s.next_id += 1;
       let id = s.next_id;
-      s.hooks.insert(id, hook);
+      let affects_snap = matches!(hook, Hook::Event(_) | Hook::Change(_));
+      s.hooks.push((id, hook));
+      if affects_snap {
+        s.rebuild_snapshot();
+      }
       (id, s.ready)
     };
     let weak = Arc::downgrade(self);
-    (Box::new(move || weak.upgrade().into_iter().for_each(|w| _ = write(&w.state).hooks.remove(&id))), ready)
+    (
+      Box::new(move || {
+        if let Some(w) = weak.upgrade() {
+          let mut s = write(&w.state);
+          if let Some(pos) = s.hooks.iter().position(|(k, _)| *k == id) {
+            let (_, removed) = s.hooks.swap_remove(pos);
+            if matches!(removed, Hook::Event(_) | Hook::Change(_)) {
+              s.rebuild_snapshot();
+            }
+          }
+        }
+      }),
+      ready,
+    )
   }
   fn dispatch<T: Clone>(ls: &[Arc<dyn Fn(T) + Send + Sync>], val: T) {
     if let Some((last, rest)) = ls.split_last() {
@@ -140,26 +174,20 @@ impl Watcher {
     {
       return;
     }
-    let (evs, chs) = {
+    let snap = {
       let s = read(&self.state);
-      if s.closed || s.hooks.is_empty() {
+      if s.closed || (s.snapshot.events.is_empty() && s.snapshot.changes.is_empty()) {
         return;
       }
-      let (mut e, mut c) = (Vec::new(), Vec::new());
-      for h in s.hooks.values() {
-        match h {
-          Hook::Event(f) => e.push(Arc::clone(f)),
-          Hook::Change(f) if ev.is_file() => c.push(Arc::clone(f)),
-          _ => {}
-        }
-      }
-      (e, c)
+      Arc::clone(&s.snapshot)
     };
-    if chs.is_empty() {
-      Self::dispatch(&evs, ev);
+    if !ev.is_file() || snap.changes.is_empty() {
+      Self::dispatch(&snap.events, ev);
+    } else if snap.events.is_empty() {
+      Self::dispatch(&snap.changes, ev.url);
     } else {
-      Self::dispatch(&evs, ev.clone());
-      Self::dispatch(&chs, ev.url);
+      Self::dispatch(&snap.events, ev.clone());
+      Self::dispatch(&snap.changes, ev.url);
     }
   }
   pub fn emit_ready(&self) {
@@ -169,7 +197,7 @@ impl Watcher {
         return;
       }
       s.ready = true;
-      s.hooks.values().filter_map(|h| if let Hook::Ready(f) = h { Some(Arc::clone(f)) } else { None }).collect()
+      s.hooks.iter().filter_map(|(_, h)| if let Hook::Ready(f) = h { Some(Arc::clone(f)) } else { None }).collect()
     };
     ls.into_iter().for_each(|l| l());
   }
@@ -179,7 +207,7 @@ impl Watcher {
       if s.closed {
         return;
       }
-      s.hooks.values().filter_map(|h| if let Hook::Error(f) = h { Some(Arc::clone(f)) } else { None }).collect()
+      s.hooks.iter().filter_map(|(_, h)| if let Hook::Error(f) = h { Some(Arc::clone(f)) } else { None }).collect()
     };
     Self::dispatch(&ls, err);
   }
@@ -191,6 +219,7 @@ impl Watcher {
       }
       s.closed = true;
       s.hooks.clear();
+      s.snapshot = Arc::new(ListenerSnapshot::default());
       (s.disposer.take(), s.unregister.take())
     };
     [d, u].into_iter().flatten().for_each(|f| f());
