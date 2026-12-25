@@ -1,4 +1,4 @@
-use super::Fs;
+use super::{Fs, conf_root, op_ctx};
 use crate::{
   DirEntry, EntryType, FsErrorCode, FsPermissionSet, FsResult, GlobMatcher, PathInput, WalkEntry, WalkOptions,
   error::{ensure, inv_path},
@@ -43,7 +43,7 @@ impl WalkState {
     self.opts.max_depth.is_none_or(|m| depth < m)
   }
   fn matches_entry(&self, rel: &str, depth: usize, is_dir: bool) -> bool {
-    depth >= self.opts.min_depth && (!is_dir || self.opts.include_dirs) && self.matcher.as_ref().is_none_or(|m| m.is_match(rel))
+    depth >= self.opts.min_depth && (!is_dir || self.opts.include_dirs) && self.matcher.as_ref().is_none_or(|m| if is_dir { m.is_match_dir(rel) } else { m.is_match(rel) })
   }
   fn visit_canon(&mut self, mut canon: Url) -> Option<Url> {
     ensure_trailing_slash(&mut canon);
@@ -112,7 +112,8 @@ impl WalkState {
         }
         let descend = (is_dir || is_sym) && self.can_descend(depth) && (!is_dir || self.matcher.as_ref().is_none_or(|m| m.may_match_descendant(rel_str)));
         let can_yield = self.matches_entry(rel_str, depth, is_dir);
-        if !descend && !can_yield && !(is_dir && self.opts.follow_symlinks) {
+        let can_yield_dir = is_sym && self.matches_entry(rel_str, depth, true);
+        if !descend && !can_yield && !can_yield_dir && !(is_dir && self.opts.follow_symlinks) {
           continue;
         }
         let url = match join_child_url(&f.url, &name) {
@@ -161,7 +162,7 @@ impl WalkState {
           };
           if et == EntryType::Directory {
             let Some(c) = (!self.is_excluded(&rel, true)).then(|| self.visit_canon(canon)).flatten() else { continue };
-            self.finish_dir(url, Some(c), rel, depth, descend, can_yield && self.opts.include_dirs)
+            self.finish_dir(url, Some(c), rel, depth, descend, can_yield_dir)
           } else {
             can_yield.then_some(WalkEntry { url, relative_path: rel, entry_type: et, depth })
           }
@@ -205,19 +206,31 @@ impl WalkState {
 
 impl Fs {
   fn walk_stream(&self, root: PathInput, matcher: Option<GlobMatcher>, empty_glob: bool, mut opts: WalkOptions) -> BoxStream<'static, FsResult<WalkEntry>> {
-    let build = || -> FsResult<Option<WalkState>> {
+    let build = || -> FsResult<BoxStream<'static, FsResult<WalkEntry>>> {
       let mut root_url = self.resolve(root)?;
       ensure(is_hierarchical(&root_url), || inv_path(&root_url, format!("non-hierarchical {root_url}")))?;
       ensure_trailing_slash(&mut root_url);
       let exclude = (!opts.exclude.is_empty()).then(|| GlobMatcher::try_new(&opts.exclude)).transpose()?;
       if empty_glob {
         self.check_policy(&root_url, FsPermissionSet::READ, "glob")?;
-        return Ok(None);
+        return Ok(Box::pin(stream::empty()));
       }
       if let Some(md) = matcher.as_ref().and_then(GlobMatcher::max_depth) {
         opts.max_depth = Some(opts.max_depth.map_or(md, |o| o.min(md)));
       }
-      Ok(Some(WalkState {
+      if !self.has_submounts(&root_url)
+        && let Ok(m) = self.route(&root_url)
+        && m.provider.supported_ops().readdir
+      {
+        let root_conf = conf_root(self.policy.as_deref(), &root_url, &root_url, FsPermissionSet::READ, "walk")?;
+        if self.policy.is_none() || root_conf.is_none() || m.provider.capabilities().local_confinement {
+          let ctx = op_ctx(root_conf);
+          if let Some(stream) = m.provider.walk(root_url.clone(), opts.clone(), exclude.clone(), matcher.clone(), self.policy.clone(), &ctx) {
+            return Ok(stream);
+          }
+        }
+      }
+      let state = WalkState {
         fs: self.clone(),
         opts,
         exclude,
@@ -231,11 +244,11 @@ impl Fs {
         yielded: 0,
         init_root: Some(root_url),
         done: false,
-      }))
+      };
+      Ok(Box::pin(stream::unfold(state, |mut st| async move { st.next_item().await.map(|item| (item, st)) })))
     };
     match build() {
-      Ok(Some(state)) => Box::pin(stream::unfold(state, |mut st| async move { st.next_item().await.map(|item| (item, st)) })),
-      Ok(None) => Box::pin(stream::empty()),
+      Ok(stream) => stream,
       Err(e) => Box::pin(stream::once(async move { Err(e) })),
     }
   }

@@ -181,16 +181,18 @@ fn encode_ntex_response(mut resp: HttpResponseData, native: Option<NativeBody>) 
   {
     b.reason(reason);
   }
-  let close = resp.force_close || resp.headers.get_all_iter("connection").any(|v| v.eq_ignore_ascii_case("close"));
-  let (native_stream_cl, keep_zero_cl) = {
+  let close = resp.force_close || (resp.headers.contains_ntex(&ntex::http::header::CONNECTION) && resp.headers.get_all_iter("connection").any(|v| v.eq_ignore_ascii_case("close")));
+  let (native_stream_cl, keep_zero_cl) = if resp.headers.contains_ntex(&ntex::http::header::CONTENT_LENGTH) {
     let mut vals = resp.headers.get_all_iter("content-length");
     let single = vals.next().filter(|_| vals.next().is_none());
     let stream_cl = matches!(native, Some(NativeBody::Stream(_))).then(|| single.and_then(|s| s.parse::<u64>().ok())).flatten();
     let keep_zero = native.is_none() && matches!(resp.body, FinalizedBody::Empty) && single == Some("0");
     (stream_cl, keep_zero)
+  } else {
+    (None, false)
   };
   if !keep_zero_cl {
-    resp.headers.delete("content-length");
+    resp.headers.remove_ntex(&ntex::http::header::CONTENT_LENGTH);
   }
   let mut r = match native {
     Some(NativeBody::Bytes(nb)) => b.body(nb),
@@ -203,7 +205,11 @@ fn encode_ntex_response(mut resp: HttpResponseData, native: Option<NativeBody>) 
       FinalizedBody::Stream { stream, content_length } => encode_ntex_stream(b, into_inner(stream).map(|x| x.map(bytes_to_native)), content_length),
     },
   };
-  resp.headers.write_to_ntex(r.headers_mut());
+  if r.headers().is_empty() {
+    *r.headers_mut() = resp.headers.into_ntex();
+  } else {
+    resp.headers.write_to_ntex(r.headers_mut());
+  }
   if close {
     r.head_mut().set_connection_type(ConnectionType::Close);
   }

@@ -51,6 +51,9 @@ impl MountTable {
   pub(super) fn match_url(&self, url: &Url) -> Option<Mount> {
     self.match_url_ref(url).cloned()
   }
+  pub(super) fn has_submounts(&self, url: &Url) -> bool {
+    self.0.has_descendant(url)
+  }
 }
 pub struct MountGuard {
   pub(super) fs: Option<Fs>,

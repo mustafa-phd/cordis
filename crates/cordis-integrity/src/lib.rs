@@ -42,6 +42,8 @@ pub mod ledger;
 #[cfg(feature = "hash")]
 pub mod merkle;
 #[cfg(feature = "pqc")]
+mod mldsa65_verify;
+#[cfg(feature = "pqc")]
 pub mod pqc;
 #[cfg(feature = "pqc")]
 mod trust_store;

@@ -1,11 +1,46 @@
 pub use cordis_http::IpRange;
-use cordis_http::{normalize_ip, parse_bracketed_ipv6};
+use cordis_http::normalize_ip;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+const HEX_VAL: [u8; 256] = {
+  let mut t = [0xffu8; 256];
+  let mut i = 0u8;
+  while i < 10 {
+    t[(b'0' + i) as usize] = i;
+    i += 1;
+  }
+  let mut j = 0u8;
+  while j < 6 {
+    t[(b'a' + j) as usize] = 10 + j;
+    t[(b'A' + j) as usize] = 10 + j;
+    j += 1;
+  }
+  t
+};
+
+#[inline]
+fn parse_port_bytes(bytes: &[u8]) -> Option<u16> {
+  if bytes.is_empty() || bytes.len() > 5 {
+    return None;
+  }
+  let mut port = 0u32;
+  for &b in bytes {
+    let d = b.wrapping_sub(b'0');
+    if d > 9 {
+      return None;
+    }
+    port = port * 10 + d as u32;
+  }
+  u16::try_from(port).ok()
+}
 
 #[inline]
 fn parse_ipv4_opt_port(bytes: &[u8]) -> Option<Ipv4Addr> {
   let len = bytes.len();
+  if len < 7 {
+    return None;
+  }
   let mut i = 0usize;
   let mut octets = [0u8; 4];
   let mut part = 0usize;
@@ -52,34 +87,122 @@ fn parse_ipv4_opt_port(bytes: &[u8]) -> Option<Ipv4Addr> {
   if i == len {
     return Some(Ipv4Addr::from(octets));
   }
-  if bytes[i] != b':' {
-    return None;
-  }
-  i += 1;
-  if i == len || len - i > 5 {
-    return None;
-  }
-  let mut port = 0u32;
-  while i < len {
-    let d = bytes[i].wrapping_sub(b'0');
-    if d > 9 {
-      return None;
-    }
-    port = port * 10 + d as u32;
-    i += 1;
-  }
-  (port <= u16::MAX as u32).then(|| Ipv4Addr::from(octets))
+  (bytes[i] == b':' && parse_port_bytes(&bytes[i + 1..]).is_some()).then(|| Ipv4Addr::from(octets))
 }
 
 #[inline]
-pub fn parse_ip(raw: &str) -> Option<IpAddr> {
-  let s = crate::http::trim_http_ows(raw).trim_matches('"');
-  let bytes = s.as_bytes();
+fn parse_ipv6_bytes(bytes: &[u8]) -> Option<Ipv6Addr> {
+  let len = bytes.len();
+  if len < 2 {
+    return None;
+  }
+  let mut segs = [0u16; 8];
+  let (mut count, mut dd_pos) = (0usize, None::<usize>);
+  let mut i = 0usize;
+  if bytes[0] == b':' {
+    if bytes[1] != b':' {
+      return None;
+    }
+    dd_pos = Some(0);
+    i = 2;
+    if i == len {
+      return Some(Ipv6Addr::UNSPECIFIED);
+    }
+  }
+  while i < len {
+    let mut val = 0u16;
+    let mut digits = 0usize;
+    while i < len {
+      let b = bytes[i];
+      let hv = HEX_VAL[b as usize];
+      if hv == 0xff {
+        if b == b'.' {
+          return std::str::from_utf8(bytes).ok()?.parse::<Ipv6Addr>().ok();
+        }
+        break;
+      }
+      if digits == 4 {
+        return None;
+      }
+      val = (val << 4) | hv as u16;
+      digits += 1;
+      i += 1;
+    }
+    if digits == 0 || count >= 8 {
+      return None;
+    }
+    segs[count] = val;
+    count += 1;
+    if i == len {
+      break;
+    }
+    if bytes[i] != b':' {
+      return None;
+    }
+    i += 1;
+    if i == len {
+      return None;
+    }
+    if bytes[i] == b':' {
+      if dd_pos.is_some() {
+        return None;
+      }
+      dd_pos = Some(count);
+      i += 1;
+      if i == len {
+        break;
+      }
+    }
+  }
+  if let Some(dd) = dd_pos {
+    if count >= 8 {
+      return None;
+    }
+    let tail_len = count - dd;
+    if tail_len > 0 {
+      segs.copy_within(dd..count, 8 - tail_len);
+      segs[dd..8 - tail_len].fill(0);
+    }
+    Some(Ipv6Addr::from(segs))
+  } else if count == 8 {
+    Some(Ipv6Addr::from(segs))
+  } else {
+    None
+  }
+}
+
+#[inline]
+fn parse_ip_bytes(mut bytes: &[u8]) -> Option<IpAddr> {
+  while let Some(&b) = bytes.first() {
+    if b == b' ' || b == b'\t' {
+      bytes = &bytes[1..];
+    } else {
+      break;
+    }
+  }
+  while let Some(&b) = bytes.last() {
+    if b == b' ' || b == b'\t' {
+      bytes = &bytes[..bytes.len() - 1];
+    } else {
+      break;
+    }
+  }
+  while bytes.first() == Some(&b'"') {
+    bytes = &bytes[1..];
+  }
+  while bytes.last() == Some(&b'"') {
+    bytes = &bytes[..bytes.len() - 1];
+  }
   if bytes.is_empty() {
     return None;
   }
   if bytes[0] == b'[' {
-    return parse_bracketed_ipv6(s).map(|(v, _)| normalize_ip(IpAddr::V6(v)));
+    let close = bytes[1..].iter().position(|&b| b == b']')? + 1;
+    let rest = &bytes[close + 1..];
+    if !rest.is_empty() && (rest[0] != b':' || parse_port_bytes(&rest[1..]).is_none()) {
+      return None;
+    }
+    return parse_ipv6_bytes(&bytes[1..close]).map(|v| normalize_ip(IpAddr::V6(v)));
   }
   if let Some(v4) = parse_ipv4_opt_port(bytes) {
     return Some(IpAddr::V4(v4));
@@ -87,9 +210,14 @@ pub fn parse_ip(raw: &str) -> Option<IpAddr> {
   if let Some(first_colon) = bytes.iter().position(|&b| b == b':')
     && bytes[first_colon + 1..].contains(&b':')
   {
-    return s.parse::<Ipv6Addr>().ok().map(|v| normalize_ip(IpAddr::V6(v)));
+    return parse_ipv6_bytes(bytes).map(|v| normalize_ip(IpAddr::V6(v)));
   }
   None
+}
+
+#[inline]
+pub fn parse_ip(raw: &str) -> Option<IpAddr> {
+  parse_ip_bytes(raw.as_bytes())
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -186,12 +314,21 @@ impl TrustProxyMatcher {
     if self.is_trusted(client, 0)
       && let Some(xff) = xff
     {
-      for (i, token) in xff.rsplit(',').enumerate() {
-        let Some(ip) = parse_ip(token) else { break };
+      let bytes = xff.as_bytes();
+      let mut end = bytes.len();
+      let mut hop = 1usize;
+      loop {
+        let mut start = end;
+        while start > 0 && bytes[start - 1] != b',' {
+          start -= 1;
+        }
+        let Some(ip) = parse_ip_bytes(&bytes[start..end]) else { break };
         client = ip;
-        if !self.is_trusted(ip, i + 1) {
+        if !self.is_trusted(ip, hop) || start == 0 {
           break;
         }
+        end = start - 1;
+        hop += 1;
       }
     }
     client

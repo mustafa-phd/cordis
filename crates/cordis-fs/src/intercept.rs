@@ -281,6 +281,16 @@ impl<T> UrlPrefixTrie<T> {
       self.prefixes.swap_remove(i);
     }
   }
+  pub(crate) fn has_descendant(&self, url: &Url) -> bool {
+    let Some((_, first_node)) = self.prefixes.iter().find(|(k, _)| k.as_str() == url.scheme()) else { return false };
+    let mut node = first_node;
+    let Some((_, root_seg, tail)) = url_segments(url.as_str()) else { return false };
+    for seg in trie_segs(root_seg, tail) {
+      let Some(next) = node.get_child(seg) else { return false };
+      node = next;
+    }
+    !node.children.is_empty()
+  }
   #[inline]
   pub(crate) fn walk_prefixes<'a>(&'a self, sc: &str, url: &str, mut visit: impl FnMut(&'a T) -> bool) {
     let Some((_, first_node)) = self.prefixes.iter().find(|(k, _)| k.as_str() == sc) else { return };

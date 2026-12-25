@@ -14,11 +14,19 @@ fwd_methods! {
     if is_valid_http_field_value(v) {
       Cow::Borrowed(v)
     } else {
-      let mut out = String::with_capacity(v.len());
-      for c in v.chars() {
-        if !matches!(c, '\x00'..='\x08' | '\x0A'..='\x1F' | '\x7F') {
-          out.push(c);
+      let bytes = v.as_bytes();
+      let mut out = String::with_capacity(bytes.len());
+      let mut seg_start = 0usize;
+      for (i, &b) in bytes.iter().enumerate() {
+        if b <= 0x08 || (0x0A..=0x1F).contains(&b) || b == 0x7F {
+          if seg_start < i {
+            out.push_str(&v[seg_start..i]);
+          }
+          seg_start = i + 1;
         }
+      }
+      if seg_start < bytes.len() {
+        out.push_str(&v[seg_start..]);
       }
       Cow::Owned(out)
     }
@@ -300,11 +308,44 @@ enum CompiledPatchOp {
   Omit(ntex::http::header::HeaderName),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn compile_single_op(k: &str, op: &HeaderPatchOp) -> (Option<CompiledPatchOp>, Option<&'static str>, bool) {
+  let touches = k.eq_ignore_ascii_case("accept-encoding") || k.eq_ignore_ascii_case("range");
+  if !is_valid_http_token(k) {
+    return (None, Some("invalid HTTP header name"), touches);
+  }
+  if let HeaderPatchOp::Set(v) | HeaderPatchOp::Append(v) = op
+    && !is_valid_http_field_value(v)
+  {
+    return (None, Some("invalid HTTP header value"), touches);
+  }
+  let Ok(n) = ntex::http::header::HeaderName::from_bytes(k.as_bytes()) else {
+    return (None, None, touches);
+  };
+  let compiled = match op {
+    HeaderPatchOp::Set(v) => ntex::http::header::HeaderValue::from_bytes(v.as_bytes()).ok().map(|hv| CompiledPatchOp::Set(n, hv)),
+    HeaderPatchOp::Append(v) => ntex::http::header::HeaderValue::from_bytes(v.as_bytes()).ok().map(|hv| CompiledPatchOp::Append(n, hv)),
+    HeaderPatchOp::Omit => Some(CompiledPatchOp::Omit(n)),
+  };
+  (compiled, None, touches)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct CompiledPatch {
+  ops: Vec<CompiledPatchOp>,
+  validation_err: Option<(String, &'static str)>,
+  touches_ae_or_range: bool,
+  write_count: usize,
+  prebaked: Option<Arc<HeaderMapInner>>,
+  omitted_keys: Vec<ntex::http::header::HeaderName>,
+}
+
 #[derive(Debug)]
 struct HeaderPatchInner {
   ops: Vec<(String, HeaderPatchOp)>,
   #[cfg(not(target_arch = "wasm32"))]
-  compiled: OnceLock<Vec<CompiledPatchOp>>,
+  compiled: OnceLock<CompiledPatch>,
 }
 impl Clone for HeaderPatchInner {
   fn clone(&self) -> Self {
@@ -324,29 +365,80 @@ impl HeaderPatchInner {
     }
   }
   #[cfg(not(target_arch = "wasm32"))]
-  fn compiled_ops(&self) -> &[CompiledPatchOp] {
+  fn compiled_patch(&self) -> &CompiledPatch {
     self.compiled.get_or_init(|| {
       let mut out = Vec::with_capacity(self.ops.len());
+      let mut validation_err = None;
+      let mut touches_ae_or_range = false;
+      let mut write_count = 0usize;
+      let mut has_append = false;
       for (k, op) in &self.ops {
-        let Ok(n) = ntex::http::header::HeaderName::from_bytes(k.as_bytes()) else {
-          continue;
-        };
-        match op {
-          HeaderPatchOp::Set(v) => {
-            if let Ok(hv) = ntex::http::header::HeaderValue::from_bytes(v.as_bytes()) {
-              out.push(CompiledPatchOp::Set(n, hv));
+        let (compiled, err, touches) = compile_single_op(k, op);
+        touches_ae_or_range |= touches;
+        if validation_err.is_none()
+          && let Some(msg) = err
+        {
+          validation_err = Some((k.clone(), msg));
+        }
+        if let Some(c) = compiled {
+          match &c {
+            CompiledPatchOp::Set(_, _) => write_count += 1,
+            CompiledPatchOp::Append(_, _) => {
+              write_count += 1;
+              has_append = true;
             }
+            CompiledPatchOp::Omit(_) => {}
           }
-          HeaderPatchOp::Append(v) => {
-            if let Ok(hv) = ntex::http::header::HeaderValue::from_bytes(v.as_bytes()) {
-              out.push(CompiledPatchOp::Append(n, hv));
-            }
-          }
-          HeaderPatchOp::Omit => out.push(CompiledPatchOp::Omit(n)),
+          out.push(c);
         }
       }
-      out
+      let (prebaked, omitted_keys) = if !has_append && write_count >= 2 {
+        let mut pre = HeaderMapInner::with_capacity(write_count);
+        let mut omitted = Vec::new();
+        for op in &out {
+          match op {
+            CompiledPatchOp::Set(n, hv) => {
+              pre.insert(n.clone(), hv.clone());
+              omitted.retain(|o| o != n);
+            }
+            CompiledPatchOp::Omit(n) => {
+              pre.remove(n);
+              if !omitted.iter().any(|o| o == n) {
+                omitted.push(n.clone());
+              }
+            }
+            CompiledPatchOp::Append(_, _) => {}
+          }
+        }
+        (Some(Arc::new(pre)), omitted)
+      } else {
+        (None, Vec::new())
+      };
+      CompiledPatch { ops: out, validation_err, touches_ae_or_range, write_count, prebaked, omitted_keys }
     })
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct SinglePatch {
+  entry: (String, HeaderPatchOp),
+  compiled: OnceLock<(Option<CompiledPatchOp>, Option<&'static str>, bool)>,
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl Clone for SinglePatch {
+  fn clone(&self) -> Self {
+    Self { entry: self.entry.clone(), compiled: OnceLock::new() }
+  }
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl SinglePatch {
+  fn new(k: String, op: HeaderPatchOp) -> Self {
+    Self { entry: (k, op), compiled: OnceLock::new() }
+  }
+  #[inline]
+  fn compiled(&self) -> &(Option<CompiledPatchOp>, Option<&'static str>, bool) {
+    self.compiled.get_or_init(|| compile_single_op(&self.entry.0, &self.entry.1))
   }
 }
 
@@ -354,6 +446,9 @@ impl HeaderPatchInner {
 enum PatchRepr {
   #[default]
   Empty,
+  #[cfg(not(target_arch = "wasm32"))]
+  One(SinglePatch),
+  #[cfg(target_arch = "wasm32")]
   One((String, HeaderPatchOp)),
   Many(Arc<HeaderPatchInner>),
 }
@@ -395,7 +490,17 @@ impl<'de> Deserialize<'de> for HeaderPatch {
     }
     let repr = match w.ops.len() {
       0 => PatchRepr::Empty,
-      1 => PatchRepr::One(w.ops.pop().unwrap_or_else(|| (String::new(), HeaderPatchOp::Omit))),
+      1 => {
+        let (k, op) = w.ops.pop().unwrap_or_else(|| (String::new(), HeaderPatchOp::Omit));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+          PatchRepr::One(SinglePatch::new(k, op))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+          PatchRepr::One((k, op))
+        }
+      }
       _ => PatchRepr::Many(Arc::new(HeaderPatchInner::new(w.ops))),
     };
     Ok(Self { repr })
@@ -404,10 +509,26 @@ impl<'de> Deserialize<'de> for HeaderPatch {
 impl HeaderPatch {
   fn push_op(&mut self, k: String, op: HeaderPatchOp) {
     match &mut self.repr {
-      PatchRepr::Empty => self.repr = PatchRepr::One((k, op)),
+      PatchRepr::Empty => {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+          self.repr = PatchRepr::One(SinglePatch::new(k, op));
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+          self.repr = PatchRepr::One((k, op));
+        }
+      }
       PatchRepr::One(_) => {
         if let PatchRepr::One(first) = std::mem::replace(&mut self.repr, PatchRepr::Empty) {
-          self.repr = PatchRepr::Many(Arc::new(HeaderPatchInner::new(vec![first, (k, op)])));
+          #[cfg(not(target_arch = "wasm32"))]
+          let first_entry = first.entry;
+          #[cfg(target_arch = "wasm32")]
+          let first_entry = first;
+          let mut ops = Vec::with_capacity(4);
+          ops.push(first_entry);
+          ops.push((k, op));
+          self.repr = PatchRepr::Many(Arc::new(HeaderPatchInner::new(ops)));
         }
       }
       PatchRepr::Many(arc) => {
@@ -420,6 +541,142 @@ impl HeaderPatch {
       }
     }
   }
+  #[inline]
+  pub(crate) fn validate_for_overlay(&self) -> Result<bool, (String, &'static str)> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      match &self.repr {
+        PatchRepr::Empty => Ok(false),
+        PatchRepr::One(s) => {
+          if let Some((_, err, touches)) = s.compiled.get() {
+            return match err {
+              Some(msg) => Err((s.entry.0.clone(), *msg)),
+              None => Ok(*touches),
+            };
+          }
+          let (k, op) = &s.entry;
+          if !is_valid_http_token(k) {
+            return Err((k.clone(), "invalid HTTP header name"));
+          }
+          if let HeaderPatchOp::Set(v) | HeaderPatchOp::Append(v) = op
+            && !is_valid_http_field_value(v)
+          {
+            return Err((k.clone(), "invalid HTTP header value"));
+          }
+          Ok(k.eq_ignore_ascii_case("accept-encoding") || k.eq_ignore_ascii_case("range"))
+        }
+        PatchRepr::Many(inner) => {
+          if let Some(compiled) = inner.compiled.get() {
+            return match &compiled.validation_err {
+              Some((k, msg)) => Err((k.clone(), *msg)),
+              None => Ok(compiled.touches_ae_or_range),
+            };
+          }
+          let mut touches = false;
+          for (name, op) in &inner.ops {
+            if !is_valid_http_token(name) {
+              return Err((name.clone(), "invalid HTTP header name"));
+            }
+            if let HeaderPatchOp::Set(v) | HeaderPatchOp::Append(v) = op
+              && !is_valid_http_field_value(v)
+            {
+              return Err((name.clone(), "invalid HTTP header value"));
+            }
+            if name.eq_ignore_ascii_case("accept-encoding") || name.eq_ignore_ascii_case("range") {
+              touches = true;
+            }
+          }
+          Ok(touches)
+        }
+      }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      let mut touches = false;
+      for (name, op) in self.entries() {
+        if !is_valid_http_token(name) {
+          return Err((name.clone(), "invalid HTTP header name"));
+        }
+        if let HeaderPatchOp::Set(v) | HeaderPatchOp::Append(v) = op
+          && !is_valid_http_field_value(v)
+        {
+          return Err((name.clone(), "invalid HTTP header value"));
+        }
+        if name.eq_ignore_ascii_case("accept-encoding") || name.eq_ignore_ascii_case("range") {
+          touches = true;
+        }
+      }
+      Ok(touches)
+    }
+  }
+  pub(crate) fn apply_one_shot_to(&self, target: &mut HttpHeaders) {
+    #[cfg(not(target_arch = "wasm32"))]
+    match &self.repr {
+      PatchRepr::Empty => {}
+      PatchRepr::One(single) => {
+        if single.compiled.get().is_some() {
+          self.apply_to(target);
+          return;
+        }
+        let (k, op) = &single.entry;
+        match op {
+          HeaderPatchOp::Set(v) => {
+            if let Ok(n) = ntex::http::header::HeaderName::from_bytes(k.as_bytes())
+              && let Ok(hv) = ntex::http::header::HeaderValue::from_bytes(v.as_bytes())
+            {
+              Arc::make_mut(&mut target.map).insert(n, hv);
+            }
+          }
+          HeaderPatchOp::Append(v) => {
+            if let Ok(n) = ntex::http::header::HeaderName::from_bytes(k.as_bytes())
+              && let Ok(hv) = ntex::http::header::HeaderValue::from_bytes(v.as_bytes())
+            {
+              Arc::make_mut(&mut target.map).append(n, hv);
+            }
+          }
+          HeaderPatchOp::Omit => {
+            if target.map.contains_key(k.as_str()) {
+              Arc::make_mut(&mut target.map).remove(k.as_str());
+            }
+          }
+        }
+      }
+      PatchRepr::Many(inner) => {
+        if inner.compiled.get().is_some() || Arc::strong_count(inner) > 1 {
+          self.apply_to(target);
+          return;
+        }
+        if inner.ops.is_empty() {
+          return;
+        }
+        let map = Arc::make_mut(&mut target.map);
+        map.reserve(inner.ops.len());
+        for (k, op) in &inner.ops {
+          match op {
+            HeaderPatchOp::Set(v) => {
+              if let Ok(n) = ntex::http::header::HeaderName::from_bytes(k.as_bytes())
+                && let Ok(hv) = ntex::http::header::HeaderValue::from_bytes(v.as_bytes())
+              {
+                map.insert(n, hv);
+              }
+            }
+            HeaderPatchOp::Append(v) => {
+              if let Ok(n) = ntex::http::header::HeaderName::from_bytes(k.as_bytes())
+                && let Ok(hv) = ntex::http::header::HeaderValue::from_bytes(v.as_bytes())
+              {
+                map.append(n, hv);
+              }
+            }
+            HeaderPatchOp::Omit => {
+              map.remove(k.as_str());
+            }
+          }
+        }
+      }
+    }
+    #[cfg(target_arch = "wasm32")]
+    self.apply_to(target);
+  }
   fwd_methods! {
     pub fn new() -> Self { Self::default() }
     #[inline]
@@ -428,6 +685,9 @@ impl HeaderPatch {
     pub fn entries(&self) -> &[(String, HeaderPatchOp)] {
       match &self.repr {
         PatchRepr::Empty => &[],
+        #[cfg(not(target_arch = "wasm32"))]
+        PatchRepr::One(e) => std::slice::from_ref(&e.entry),
+        #[cfg(target_arch = "wasm32")]
         PatchRepr::One(e) => std::slice::from_ref(e),
         PatchRepr::Many(i) => i.ops.as_slice(),
       }
@@ -445,8 +705,12 @@ impl HeaderPatch {
         PatchRepr::Empty => self.repr = other.repr.clone(),
         PatchRepr::One(_) => {
           if let PatchRepr::One(first) = std::mem::replace(&mut self.repr, PatchRepr::Empty) {
-            let mut ops = Vec::with_capacity(1 + extra.len());
-            ops.push(first);
+            #[cfg(not(target_arch = "wasm32"))]
+            let first_entry = first.entry;
+            #[cfg(target_arch = "wasm32")]
+            let first_entry = first;
+            let mut ops = Vec::with_capacity((1 + extra.len()).max(4));
+            ops.push(first_entry);
             ops.extend_from_slice(extra);
             self.repr = PatchRepr::Many(Arc::new(HeaderPatchInner::new(ops)));
           }
@@ -471,50 +735,66 @@ impl HeaderPatch {
   pub fn apply_to(&self, target: &mut HttpHeaders) {
     match &self.repr {
       PatchRepr::Empty => {}
-      PatchRepr::One((k, op)) => {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
+      #[cfg(not(target_arch = "wasm32"))]
+      PatchRepr::One(single) => {
+        if let Some(op) = &single.compiled().0 {
           match op {
-            HeaderPatchOp::Set(v) => {
-              if let Ok(n) = ntex::http::header::HeaderName::from_bytes(k.as_bytes())
-                && let Ok(hv) = ntex::http::header::HeaderValue::from_bytes(v.as_bytes())
-              {
-                Arc::make_mut(&mut target.map).insert(n, hv);
+            CompiledPatchOp::Set(n, hv) => {
+              Arc::make_mut(&mut target.map).insert(n.clone(), hv.clone());
+            }
+            CompiledPatchOp::Append(n, hv) => {
+              Arc::make_mut(&mut target.map).append(n.clone(), hv.clone());
+            }
+            CompiledPatchOp::Omit(n) => {
+              if target.map.contains_key(n) {
+                Arc::make_mut(&mut target.map).remove(n);
               }
             }
-            HeaderPatchOp::Append(v) => {
-              if let Ok(n) = ntex::http::header::HeaderName::from_bytes(k.as_bytes())
-                && let Ok(hv) = ntex::http::header::HeaderValue::from_bytes(v.as_bytes())
-              {
-                Arc::make_mut(&mut target.map).append(n, hv);
-              }
-            }
-            HeaderPatchOp::Omit => {
-              if target.map.contains_key(k.as_str()) {
-                Arc::make_mut(&mut target.map).remove(k.as_str());
-              }
-            }
-          }
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-          match op {
-            HeaderPatchOp::Set(v) => target.set_str(k, v),
-            HeaderPatchOp::Append(v) => target.append_str(k, v),
-            HeaderPatchOp::Omit => target.remove_discard(k),
           }
         }
       }
+      #[cfg(target_arch = "wasm32")]
+      PatchRepr::One((k, op)) => match op {
+        HeaderPatchOp::Set(v) => target.set_str(k, v),
+        HeaderPatchOp::Append(v) => target.append_str(k, v),
+        HeaderPatchOp::Omit => target.remove_discard(k),
+      },
       PatchRepr::Many(inner) => {
         #[cfg(not(target_arch = "wasm32"))]
         {
-          let compiled = inner.compiled_ops();
-          if compiled.is_empty() {
+          let compiled = inner.compiled_patch();
+          if compiled.ops.is_empty() {
+            return;
+          }
+          if let Some(pre) = &compiled.prebaked {
+            if target.map.is_empty() {
+              target.map = Arc::clone(pre);
+              return;
+            }
+            if target.map.len() < pre.len() {
+              let mut out = (**pre).clone();
+              for (k, v) in target.map.iter() {
+                if !pre.contains_key(k) && !compiled.omitted_keys.iter().any(|o| o == k) {
+                  out.append(k.clone(), v.clone());
+                }
+              }
+              target.map = Arc::new(out);
+              return;
+            }
+          }
+          if compiled.write_count == 0
+            && !compiled.ops.iter().any(|op| match op {
+              CompiledPatchOp::Omit(n) => target.map.contains_key(n),
+              _ => false,
+            })
+          {
             return;
           }
           let map = Arc::make_mut(&mut target.map);
-          map.reserve(compiled.len());
-          for op in compiled {
+          if compiled.write_count > 0 {
+            map.reserve(compiled.write_count);
+          }
+          for op in &compiled.ops {
             match op {
               CompiledPatchOp::Set(n, hv) => {
                 map.insert(n.clone(), hv.clone());

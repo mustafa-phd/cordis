@@ -273,6 +273,40 @@ fn set_clean_rel_path(base: &Url, extra_len: usize, write_extra: impl FnOnce(&mu
   }
   None
 }
+#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+pub(crate) fn join_rel_url(root: &Url, rel: &str) -> FsResult<Url> {
+  if rel.is_empty() {
+    return Ok(root.clone());
+  }
+  let b = rel.as_bytes();
+  if b.iter().all(|&c| !needs_name_encode(c) && (root.scheme() != "file" || c != b'|')) {
+    let base_path = root.path().trim_end_matches('/');
+    let total = base_path.len() + 1 + b.len();
+    if total <= 512 {
+      let mut buf = [0u8; 512];
+      buf[..base_path.len()].copy_from_slice(base_path.as_bytes());
+      buf[base_path.len()] = b'/';
+      buf[base_path.len() + 1..total].copy_from_slice(b);
+      if let Ok(p) = std::str::from_utf8(&buf[..total]) {
+        let mut out = root.clone();
+        out.set_path(p);
+        return Ok(out);
+      }
+    }
+    let mut p = String::with_capacity(total);
+    p.push_str(base_path);
+    p.push('/');
+    p.push_str(rel);
+    let mut out = root.clone();
+    out.set_path(&p);
+    return Ok(out);
+  }
+  let mut cur = root.clone();
+  for seg in rel.split('/') {
+    cur = join_child_url(&cur, seg)?;
+  }
+  Ok(cur)
+}
 pub(crate) fn join_child_url(dir: &Url, name: &str) -> FsResult<Url> {
   let b = name.as_bytes();
   ensure(!b.is_empty() && b != b"." && b != b"..", || inv_path(dir, format!("invalid segment: {name:?}")))?;
