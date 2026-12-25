@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use cordis_core::lock::lock;
 
-use crate::format::{EncodeScratch, FormatOptions, OutputFormat, encode_validated_record_into, validate_record_format};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::format::with_encoded_json;
+use crate::format::{EncodeScratch, FormatOptions, OutputFormat, encode_record_into};
 use crate::level::{LogLevelFilter, LoggerLevel, lookup_prefix};
 use crate::message::Message;
 
@@ -159,12 +161,12 @@ mod backend {
       Self { scratch: Mutex::new(EncodeScratch::new(256)) }
     }
     pub(super) fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions, _mode: BackpressureMode, last_error: &Arc<ErrorSlot>) -> Result<(), String> {
-      let res = validate_record_format(opts.format, msg).and_then(|()| {
+      let res = (|| {
         let mut scratch = lock(&self.scratch);
-        encode_validated_record_into(opts, msg, &mut scratch)?;
+        encode_record_into(opts, msg, &mut scratch)?;
         let wr = if matches!(msg.kind, LoggerType::Error | LoggerType::Warn) { io::stderr().write_all(&scratch.buf) } else { io::stdout().write_all(&scratch.buf) };
         wr.map_err(|e| e.to_string())
-      });
+      })();
       last_error.set(res.as_ref().err().cloned());
       res
     }
@@ -185,7 +187,7 @@ mod backend {
 mod backend {
   use std::collections::VecDeque;
   use std::io::{self, BufWriter, Write};
-  use std::sync::atomic::AtomicU64;
+  use std::sync::atomic::{AtomicU64, AtomicUsize};
   use std::sync::{Condvar, OnceLock, mpsc as std_mpsc};
   use std::thread;
   use std::time::{Duration, Instant};
@@ -195,24 +197,47 @@ mod backend {
 
   const WORKER_BUF_INIT_CAP: usize = 512;
   const WORKER_BUF_MAX_RETAIN: usize = 64 * 1024;
+  const ENCODED_BATCH_MAX_RETAIN: usize = 4 * 1024 * 1024;
   const WORKER_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
-  const WORKER_TIMER_CHECK_MASK: u32 = 63;
+  const WORKER_TIMER_CHECK_MASK: u32 = 255;
 
+  enum RecordPayload {
+    Message { msg: Arc<Message>, opts: FormatOptions },
+    Encoded { start: usize, end: usize, ts: u64, is_stderr: bool },
+  }
   enum WorkerCmd<P = ()> {
-    Write { msg: Arc<Message>, opts: FormatOptions, extra: P },
+    Write { payload: RecordPayload, extra: P },
     Flush(std_mpsc::SyncSender<()>),
     FlushAsync,
   }
   struct QueueState<P> {
     queue: VecDeque<WorkerCmd<P>>,
+    encoded_bytes: Vec<u8>,
     closed: bool,
+    worker_waiting: bool,
     waiters_full: usize,
   }
   struct SharedQueue<P> {
     cap: usize,
+    queued: AtomicUsize,
+    urgent: AtomicBool,
     state: Mutex<QueueState<P>>,
     not_empty: Condvar,
     not_full: Condvar,
+  }
+  impl<P> SharedQueue<P> {
+    #[inline]
+    fn push_locked(&self, g: &mut QueueState<P>, cmd: WorkerCmd<P>, is_urgent: bool) {
+      g.queue.push_back(cmd);
+      self.queued.store(g.queue.len(), Ordering::Release);
+      if is_urgent {
+        self.urgent.store(true, Ordering::Release);
+      }
+      if g.worker_waiting {
+        g.worker_waiting = false;
+        self.not_empty.notify_one();
+      }
+    }
   }
   struct WorkerHandle<P = ()> {
     q: Arc<SharedQueue<P>>,
@@ -220,13 +245,14 @@ mod backend {
   }
   impl<P: Send + 'static> WorkerHandle<P> {
     fn spawn_sink<S: Send + 'static>(
-      name: &str, cap: usize, mut state: S, mut on_write: impl FnMut(&mut S, Arc<Message>, FormatOptions, P, &mut EncodeScratch) + Send + 'static,
-      mut on_flush: impl FnMut(&mut S, bool) + Send + 'static,
+      name: &str, cap: usize, mut state: S, mut on_write: impl FnMut(&mut S, RecordPayload, &[u8], P, &mut EncodeScratch) + Send + 'static, mut on_flush: impl FnMut(&mut S, bool) + Send + 'static,
     ) -> Result<Self, String> {
       let cap = cap.max(1);
       let q = Arc::new(SharedQueue {
         cap,
-        state: Mutex::new(QueueState { queue: VecDeque::with_capacity(cap.min(1024)), closed: false, waiters_full: 0 }),
+        queued: AtomicUsize::new(0),
+        urgent: AtomicBool::new(false),
+        state: Mutex::new(QueueState { queue: VecDeque::with_capacity(cap.min(1024)), encoded_bytes: Vec::new(), closed: false, worker_waiting: false, waiters_full: 0 }),
         not_empty: Condvar::new(),
         not_full: Condvar::new(),
       });
@@ -236,66 +262,98 @@ mod backend {
         .spawn(move || {
           let mut scratch = EncodeScratch::new(WORKER_BUF_INIT_CAP);
           let mut local: VecDeque<WorkerCmd<P>> = VecDeque::with_capacity(cap.min(1024));
+          let mut local_bytes: Vec<u8> = Vec::new();
           let mut dirty_since: Option<Instant> = None;
-          let mut flush_now = |state: &mut S, dirty: &mut Option<Instant>, explicit: bool| {
+          let mut writes_since_check: u32 = 0;
+          let mut flush_now = |state: &mut S, dirty: &mut Option<Instant>, count: &mut u32, explicit: bool| {
             on_flush(state, explicit);
             *dirty = None;
+            *count = 0;
           };
           'worker: loop {
             {
               let mut g = lock(&worker_q.state);
               while g.queue.is_empty() && !g.closed {
+                worker_q.queued.store(0, Ordering::Relaxed);
+                worker_q.urgent.store(false, Ordering::Relaxed);
                 if let Some(since) = dirty_since {
                   let rem = WORKER_FLUSH_INTERVAL.saturating_sub(since.elapsed());
                   if rem.is_zero() {
                     drop(g);
-                    flush_now(&mut state, &mut dirty_since, false);
+                    flush_now(&mut state, &mut dirty_since, &mut writes_since_check, false);
                     g = lock(&worker_q.state);
                     continue;
                   }
+                  g.worker_waiting = true;
                   let (next_g, timeout_res) = worker_q.not_empty.wait_timeout(g, rem).unwrap_or_else(|e| e.into_inner());
                   g = next_g;
+                  g.worker_waiting = false;
                   if timeout_res.timed_out() && g.queue.is_empty() && !g.closed {
                     drop(g);
-                    flush_now(&mut state, &mut dirty_since, false);
+                    flush_now(&mut state, &mut dirty_since, &mut writes_since_check, false);
                     g = lock(&worker_q.state);
                   }
                 } else {
+                  g.worker_waiting = true;
                   g = worker_q.not_empty.wait(g).unwrap_or_else(|e| e.into_inner());
+                  g.worker_waiting = false;
                 }
               }
               if g.queue.is_empty() && g.closed {
                 break 'worker;
               }
               std::mem::swap(&mut g.queue, &mut local);
+              std::mem::swap(&mut g.encoded_bytes, &mut local_bytes);
+              worker_q.queued.store(0, Ordering::Relaxed);
+              worker_q.urgent.store(false, Ordering::Relaxed);
               if g.waiters_full > 0 {
                 worker_q.not_full.notify_all();
               }
             }
-            let mut batch_writes: u32 = 0;
+            let mut batch_dirty = false;
             while let Some(cmd) = local.pop_front() {
               match cmd {
-                WorkerCmd::Write { msg, opts, extra } => {
-                  on_write(&mut state, msg, opts, extra, &mut scratch);
+                WorkerCmd::Write { payload, extra } => {
+                  on_write(&mut state, payload, &local_bytes, extra, &mut scratch);
                   scratch.maybe_shrink(WORKER_BUF_MAX_RETAIN);
-                  batch_writes = batch_writes.wrapping_add(1);
-                  if dirty_since.is_none() {
-                    dirty_since = Some(Instant::now());
-                  } else if (batch_writes & WORKER_TIMER_CHECK_MASK) == 0 && dirty_since.is_some_and(|s| s.elapsed() >= WORKER_FLUSH_INTERVAL) {
-                    flush_now(&mut state, &mut dirty_since, false);
-                    batch_writes = 0;
+                  batch_dirty = true;
+                  writes_since_check = writes_since_check.wrapping_add(1);
+                  if (writes_since_check & WORKER_TIMER_CHECK_MASK) == 0 {
+                    let now = Instant::now();
+                    match dirty_since {
+                      Some(since) if now.saturating_duration_since(since) >= WORKER_FLUSH_INTERVAL => {
+                        flush_now(&mut state, &mut dirty_since, &mut writes_since_check, false);
+                        batch_dirty = false;
+                      }
+                      None => dirty_since = Some(now),
+                      Some(_) => {}
+                    }
                   }
                 }
                 WorkerCmd::Flush(ack) => {
-                  flush_now(&mut state, &mut dirty_since, true);
-                  batch_writes = 0;
+                  flush_now(&mut state, &mut dirty_since, &mut writes_since_check, true);
+                  batch_dirty = false;
                   let _ = ack.send(());
                 }
-                WorkerCmd::FlushAsync => flush_now(&mut state, &mut dirty_since, false),
+                WorkerCmd::FlushAsync => {
+                  flush_now(&mut state, &mut dirty_since, &mut writes_since_check, false);
+                  batch_dirty = false;
+                }
               }
             }
-            if batch_writes > 0 && dirty_since.is_some_and(|s| s.elapsed() >= WORKER_FLUSH_INTERVAL) {
-              flush_now(&mut state, &mut dirty_since, false);
+            local_bytes.clear();
+            if local_bytes.capacity() > ENCODED_BATCH_MAX_RETAIN {
+              local_bytes.shrink_to(256 * 1024);
+            }
+            if batch_dirty && dirty_since.is_none() {
+              dirty_since = Some(Instant::now());
+            }
+            let target = worker_q.cap.min(64);
+            for _ in 0..256 {
+              if worker_q.urgent.load(Ordering::Acquire) || worker_q.queued.load(Ordering::Acquire) >= target {
+                break;
+              }
+              std::hint::spin_loop();
             }
           }
           on_flush(&mut state, true);
@@ -308,7 +366,7 @@ mod backend {
         .map_err(|e| format!("failed to spawn {name} worker: {e}"))?;
       Ok(Self { q, join: Mutex::new(Some(handle)) })
     }
-    fn send(&self, cmd: WorkerCmd<P>, mode: BackpressureMode, dropped: &AtomicU64, last_error: &ErrorSlot, label: &str) -> Result<(), String> {
+    fn send_with(&self, make_cmd: impl FnOnce(&mut Vec<u8>) -> WorkerCmd<P>, mode: BackpressureMode, dropped: &AtomicU64, last_error: &ErrorSlot, label: &str) -> Result<(), String> {
       let suffix = {
         let mut g = lock(&self.q.state);
         match mode {
@@ -319,11 +377,8 @@ mod backend {
               dropped.fetch_add(1, Ordering::Relaxed);
               "queue full; record dropped"
             } else {
-              let was_empty = g.queue.is_empty();
-              g.queue.push_back(cmd);
-              if was_empty {
-                self.q.not_empty.notify_one();
-              }
+              let cmd = make_cmd(&mut g.encoded_bytes);
+              self.q.push_locked(&mut g, cmd, false);
               return Ok(());
             }
           }
@@ -336,11 +391,8 @@ mod backend {
             if g.closed {
               "worker disconnected"
             } else {
-              let was_empty = g.queue.is_empty();
-              g.queue.push_back(cmd);
-              if was_empty {
-                self.q.not_empty.notify_one();
-              }
+              let cmd = make_cmd(&mut g.encoded_bytes);
+              self.q.push_locked(&mut g, cmd, false);
               return Ok(());
             }
           }
@@ -357,11 +409,7 @@ mod backend {
         if g.closed {
           false
         } else {
-          let was_empty = g.queue.is_empty();
-          g.queue.push_back(WorkerCmd::Flush(ack_tx));
-          if was_empty {
-            self.q.not_empty.notify_one();
-          }
+          self.q.push_locked(&mut g, WorkerCmd::Flush(ack_tx), true);
           true
         }
       };
@@ -374,11 +422,7 @@ mod backend {
     fn flush_nonblocking(&self) {
       let mut g = lock(&self.q.state);
       if !g.closed && g.queue.len() < self.q.cap {
-        let was_empty = g.queue.is_empty();
-        g.queue.push_back(WorkerCmd::FlushAsync);
-        if was_empty {
-          self.q.not_empty.notify_one();
-        }
+        self.q.push_locked(&mut g, WorkerCmd::FlushAsync, true);
       }
     }
     fn shutdown_blocking(&self) {
@@ -386,7 +430,11 @@ mod backend {
         let mut g = lock(&self.q.state);
         if !g.closed {
           g.closed = true;
-          self.q.not_empty.notify_one();
+          self.q.urgent.store(true, Ordering::Release);
+          if g.worker_waiting {
+            g.worker_waiting = false;
+            self.q.not_empty.notify_one();
+          }
           if g.waiters_full > 0 {
             self.q.not_full.notify_all();
           }
@@ -407,9 +455,30 @@ mod backend {
   }
 
   fn enqueue_record<'a, P: Send + 'static>(init: impl FnOnce() -> &'a Result<WorkerHandle<P>, String>, msg: &Arc<Message>, opts: FormatOptions, extra: P, ctx: SendCtx<'_>) -> Result<(), String> {
-    validate_record_format(opts.format, msg).inspect_err(|err| ctx.last_error.set(Some(err.clone())))?;
+    if opts.format == OutputFormat::Json {
+      let ts = msg.ts;
+      let is_stderr = matches!(msg.kind, LoggerType::Error | LoggerType::Warn);
+      return with_encoded_json(msg, |bytes| match init() {
+        Ok(w) => w.send_with(
+          |buf| {
+            let start = buf.len();
+            buf.extend_from_slice(bytes);
+            WorkerCmd::Write { payload: RecordPayload::Encoded { start, end: buf.len(), ts, is_stderr }, extra }
+          },
+          ctx.mode,
+          ctx.dropped,
+          ctx.last_error,
+          ctx.label,
+        ),
+        Err(err) => {
+          ctx.last_error.set(Some(err.clone()));
+          Err(err.clone())
+        }
+      })
+      .inspect_err(|err| ctx.last_error.set(Some(err.clone())));
+    }
     match init() {
-      Ok(w) => w.send(WorkerCmd::Write { msg: Arc::clone(msg), opts, extra }, ctx.mode, ctx.dropped, ctx.last_error, ctx.label),
+      Ok(w) => w.send_with(|_| WorkerCmd::Write { payload: RecordPayload::Message { msg: Arc::clone(msg), opts }, extra }, ctx.mode, ctx.dropped, ctx.last_error, ctx.label),
       Err(err) => {
         ctx.last_error.set(Some(err.clone()));
         Err(err.clone())
@@ -462,9 +531,12 @@ mod backend {
         "cordis-console-0",
         DEFAULT_QUEUE_CAPACITY,
         ConsoleSink::stdio(),
-        |sink, msg, opts, slot, scratch| match encode_validated_record_into(opts, &msg, scratch) {
-          Ok(()) => sink.write_buf(&scratch.buf, matches!(msg.kind, LoggerType::Error | LoggerType::Warn), slot),
-          Err(e) => slot.set(Some(e)),
+        |sink, payload, encoded_bytes, slot, scratch| match payload {
+          RecordPayload::Encoded { start, end, is_stderr, .. } => sink.write_buf(&encoded_bytes[start..end], is_stderr, slot),
+          RecordPayload::Message { msg, opts } => match encode_record_into(opts, &msg, scratch) {
+            Ok(()) => sink.write_buf(&scratch.buf, matches!(msg.kind, LoggerType::Error | LoggerType::Warn), slot),
+            Err(e) => slot.set(Some(e)),
+          },
         },
         |sink, _| sink.flush_dirty(),
       )
@@ -487,7 +559,7 @@ mod backend {
     }
     pub(crate) fn write_record<W, F>(&self, msg: &Arc<Message>, opts: FormatOptions, last_error: &Arc<ErrorSlot>, mut on_write: W, mut on_flush: F) -> Result<(), String>
     where
-      W: FnMut(&mut S, &mut bool, &Arc<Message>, &[u8]) -> Result<(), String> + Send + 'static,
+      W: FnMut(&mut S, &mut bool, u64, bool, &[u8]) -> Result<(), String> + Send + 'static,
       F: FnMut(&mut S) -> io::Result<()> + Send + 'static,
     {
       if self.closed.load(Ordering::Acquire) {
@@ -511,8 +583,13 @@ mod backend {
               self.thread_name,
               self.queue_capacity,
               (state, false),
-              move |(state, dirty), msg, opts, (), scratch| {
-                let res = encode_validated_record_into(opts, &msg, scratch).and_then(|()| on_write(state, dirty, &msg, &scratch.buf));
+              move |(state, dirty), payload, encoded_bytes, (), scratch| {
+                let res = match payload {
+                  RecordPayload::Encoded { start, end, ts, is_stderr } => on_write(state, dirty, ts, is_stderr, &encoded_bytes[start..end]),
+                  RecordPayload::Message { msg, opts } => {
+                    encode_record_into(opts, &msg, scratch).and_then(|()| on_write(state, dirty, msg.ts, matches!(msg.kind, LoggerType::Error | LoggerType::Warn), &scratch.buf))
+                  }
+                };
                 w_slot.set(res.err());
               },
               move |(state, dirty), explicit| {
@@ -581,8 +658,8 @@ mod backend {
           msg,
           opts,
           last_error,
-          |sink, dirty, msg, bytes| {
-            let res = if matches!(msg.kind, LoggerType::Error | LoggerType::Warn) { sink.err.write_all(bytes) } else { sink.out.write_all(bytes) };
+          |sink, dirty, _ts, is_stderr, bytes| {
+            let res = if is_stderr { sink.err.write_all(bytes) } else { sink.out.write_all(bytes) };
             res.map(|()| *dirty = true).map_err(|e| e.to_string())
           },
           |sink| {
