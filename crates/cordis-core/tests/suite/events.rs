@@ -1211,7 +1211,7 @@ async fn traced_mut_async_errors_and_post_stop_skip_attribution() {
       EventOptions::priority(-10).with_label("ma-ok"),
     )
     .unwrap();
-  let _ma_wild_err = root.on_pattern("test/*", |_| Err(CoreError::custom("wild-boom")), EventOptions::priority(-5).with_label("wild-err")).unwrap();
+  let d_wild_err = root.on_pattern("test/*", |_| Err(CoreError::custom("wild-boom")), EventOptions::priority(-5).with_label("wild-err")).unwrap();
   let _ma_fail_once = root.once_mut_async::<MutAsyncEv, _, _>(|_, _| async move { Err(CoreError::custom("ma-fail")) }, EventOptions::priority(0).with_label("ma-fail-once")).unwrap();
   let lor = Arc::clone(&later_once_ran);
   let _ma_later_once = root
@@ -1231,19 +1231,29 @@ async fn traced_mut_async_errors_and_post_stop_skip_attribution() {
   let (out, rep) = root.emit_mut_async_traced::<MutAsyncEv>(Vec::new()).await;
   assert_eq!(out, None);
   assert!(rep.has_errors());
-  assert_eq!(rep.called.len(), 3);
+  assert_eq!(rep.called.len(), 2);
   assert_eq!(rep.called[0].label.as_deref(), Some("ma-ok"));
   assert!(rep.called[0].error.is_none());
   assert_eq!(rep.called[1].label.as_deref(), Some("wild-err"));
   assert!(rep.called[1].error.as_deref().is_some_and(|e| e.contains("wild-boom")));
-  assert_eq!(rep.called[2].label.as_deref(), Some("ma-fail-once"));
-  assert!(rep.called[2].error.as_deref().is_some_and(|e| e.contains("ma-fail")));
+  assert_eq!(rep.skipped.iter().map(|s| (s.label.as_deref(), s.reason)).collect::<Vec<_>>(), vec![(Some("ma-fail-once"), SkipReason::PriorError), (Some("ma-later-once"), SkipReason::PriorError)]);
   assert_eq!(later_once_ran.load(Ordering::SeqCst), 0);
-  // Second emit: ma-fail-once was cleaned up; wild-err still errors without dropping payload; ma-later-once runs now.
+
+  // Dispose wild-err: second emit reaches ma-fail-once, cleans it up, and skips ma-later-once with PriorError.
+  d_wild_err.dispose_sync().unwrap();
   let (out2, rep2) = root.emit_mut_async_traced::<MutAsyncEv>(Vec::new()).await;
-  assert_eq!(out2, Some(vec!["ok".to_string(), "later-once".to_string()]));
+  assert_eq!(out2, None);
   assert!(rep2.has_errors());
-  assert_eq!(rep2.called.iter().map(|c| c.label.as_deref()).collect::<Vec<_>>(), vec![Some("ma-ok"), Some("wild-err"), Some("ma-later-once")]);
+  assert_eq!(rep2.called.iter().map(|c| c.label.as_deref()).collect::<Vec<_>>(), vec![Some("ma-ok"), Some("ma-fail-once")]);
+  assert!(rep2.called[1].error.as_deref().is_some_and(|e| e.contains("ma-fail")));
+  assert_eq!(rep2.skipped.iter().map(|s| (s.label.as_deref(), s.reason)).collect::<Vec<_>>(), vec![(Some("ma-later-once"), SkipReason::PriorError)]);
+  assert_eq!(later_once_ran.load(Ordering::SeqCst), 0);
+
+  // Third emit: ma-fail-once was cleaned up; ma-later-once runs now.
+  let (out3, rep3) = root.emit_mut_async_traced::<MutAsyncEv>(Vec::new()).await;
+  assert_eq!(out3, Some(vec!["ok".to_string(), "later-once".to_string()]));
+  assert!(!rep3.has_errors());
+  assert_eq!(rep3.called.iter().map(|c| c.label.as_deref()).collect::<Vec<_>>(), vec![Some("ma-ok"), Some("ma-later-once")]);
   assert_eq!(later_once_ran.load(Ordering::SeqCst), 1);
 
   // 2. Post-stop skip attribution in emit_mut_traced: OutOfScope, AlreadyFiredOrDisposed, PropagationStopped, and unconsumed once hooks.
@@ -3875,4 +3885,372 @@ async fn mut_async_sync_wildcard_priority_and_fast_path_recovery() {
 
   d_stop.dispose_sync().unwrap();
   d_w_async.dispose_sync().unwrap();
+}
+
+#[tokio::test]
+async fn traced_mut_async_sync_wildcard_error_matches_untraced_parity() {
+  let root = Context::new();
+  let child = root.with_child_scope();
+  let should_fail = Arc::new(AtomicBool::new(true));
+  let once_hits = Arc::new(AtomicUsize::new(0));
+  let regular_hits = Arc::new(AtomicUsize::new(0));
+  let lower_wild_hits = Arc::new(AtomicUsize::new(0));
+  let once_any_hits = Arc::new(AtomicUsize::new(0));
+  let async_wild_hits = Arc::new(AtomicUsize::new(0));
+
+  let sf = Arc::clone(&should_fail);
+  let _wild_fail = root
+    .on_pattern(
+      "test/*",
+      move |_| {
+        if sf.load(Ordering::SeqCst) { Err(CoreError::custom("wild-boom")) } else { Ok(()) }
+      },
+      EventOptions::priority(-10).with_label("wild-fail"),
+    )
+    .unwrap();
+
+  let _oos = child.on_mut_async::<MutAsyncEv, _, _>(|p, c| async move { Ok((p, c)) }, EventOptions::priority(0).with_label("oos-after")).unwrap();
+
+  let disp_target: Arc<Mutex<Option<cordis_core::Disposable>>> = Arc::new(Mutex::new(None));
+  let d_dead = root.on_mut_async::<MutAsyncEv, _, _>(|p, c| async move { Ok((p, c)) }, EventOptions::priority(2).with_label("dead-after")).unwrap();
+  *disp_target.lock().unwrap() = Some(d_dead);
+  // Dispose dead-after synchronously during wild-fail? No, test already-disposed listener inside same emit:
+  // Re-register with a pre-hook that disposes dead-after so it stays in the snapshot as AlreadyFiredOrDisposed.
+  let dt = Arc::clone(&disp_target);
+  let _pre_dispose = root
+    .on_mut_async::<MutAsyncEv, _, _>(
+      move |mut p, c| {
+        let dt = Arc::clone(&dt);
+        async move {
+          if let Some(d) = dt.lock().unwrap().take() {
+            d.dispose_sync().unwrap();
+          }
+          p.push("pre".into());
+          Ok((p, c))
+        }
+      },
+      EventOptions::priority(-20).with_label("pre-ok"),
+    )
+    .unwrap();
+
+  let awh = Arc::clone(&async_wild_hits);
+  let _async_wild = root
+    .on_pattern_async(
+      "test/*",
+      move |_| {
+        let awh = Arc::clone(&awh);
+        async move {
+          awh.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        }
+      },
+      EventOptions::priority(4).with_label("async-wild-after"),
+    )
+    .unwrap();
+
+  let oh = Arc::clone(&once_hits);
+  let _once = root
+    .once_mut_async::<MutAsyncEv, _, _>(
+      move |mut p, c| {
+        let oh = Arc::clone(&oh);
+        async move {
+          oh.fetch_add(1, Ordering::SeqCst);
+          p.push("once-ran".into());
+          Ok((p, c))
+        }
+      },
+      EventOptions::priority(5).with_label("once-after"),
+    )
+    .unwrap();
+
+  let rh = Arc::clone(&regular_hits);
+  let _regular = root
+    .on_mut_async::<MutAsyncEv, _, _>(
+      move |mut p, c| {
+        let rh = Arc::clone(&rh);
+        async move {
+          rh.fetch_add(1, Ordering::SeqCst);
+          p.push("regular-ran".into());
+          Ok((p, c))
+        }
+      },
+      EventOptions::priority(10).with_label("regular-after"),
+    )
+    .unwrap();
+
+  let lwh = Arc::clone(&lower_wild_hits);
+  let _lower_wild = root
+    .on_pattern(
+      "test/*",
+      move |_| {
+        lwh.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      },
+      EventOptions::priority(15).with_label("wild-after"),
+    )
+    .unwrap();
+
+  let oah = Arc::clone(&once_any_hits);
+  let _once_any = root
+    .once_any(
+      move |_| {
+        oah.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      },
+      EventOptions::priority(16).with_label("once-any-after"),
+    )
+    .unwrap();
+
+  // Traced dispatch: dead-after is disposed during pre-ok, then wild-fail errors -> abort downstream with PriorError.
+  let (out_traced, rep) = root.emit_mut_async_traced::<MutAsyncEv>(Vec::new()).await;
+  assert_eq!(out_traced, None);
+  assert!(rep.has_errors());
+  assert_eq!(rep.stopped_by, None);
+  assert_eq!(rep.called.iter().map(|c| c.label.as_deref()).collect::<Vec<_>>(), vec![Some("pre-ok"), Some("wild-fail")]);
+  assert!(rep.called[0].error.is_none());
+  assert!(rep.called[1].error.as_deref().is_some_and(|e| e.contains("wild-boom")));
+  assert_eq!(
+    rep.skipped.iter().map(|s| (s.label.as_deref(), s.reason)).collect::<Vec<_>>(),
+    vec![
+      (Some("oos-after"), SkipReason::OutOfScope),
+      (Some("dead-after"), SkipReason::AlreadyFiredOrDisposed),
+      (Some("once-after"), SkipReason::PriorError),
+      (Some("regular-after"), SkipReason::PriorError),
+      (Some("wild-after"), SkipReason::PriorError),
+      (Some("once-any-after"), SkipReason::PriorError),
+    ]
+  );
+  assert_eq!(once_hits.load(Ordering::SeqCst), 0);
+  assert_eq!(regular_hits.load(Ordering::SeqCst), 0);
+  assert_eq!(lower_wild_hits.load(Ordering::SeqCst), 0);
+  assert_eq!(once_any_hits.load(Ordering::SeqCst), 0);
+  assert_eq!(async_wild_hits.load(Ordering::SeqCst), 0);
+
+  // Untraced dispatch parity: also returns Err and runs 0 downstream listeners.
+  let err_untraced = root.emit_mut_async::<MutAsyncEv>(Vec::new()).await.unwrap_err();
+  assert!(err_untraced.to_string().contains("wild-boom"));
+  assert_eq!(once_hits.load(Ordering::SeqCst), 0);
+  assert_eq!(regular_hits.load(Ordering::SeqCst), 0);
+  assert_eq!(lower_wild_hits.load(Ordering::SeqCst), 0);
+  assert_eq!(once_any_hits.load(Ordering::SeqCst), 0);
+
+  // Subsequent successful emit: unconsumed once_mut_async and once_any MUST still fire.
+  should_fail.store(false, Ordering::SeqCst);
+  let (out2, rep2) = root.emit_mut_async_traced::<MutAsyncEv>(Vec::new()).await;
+  assert_eq!(out2, Some(vec!["pre".to_string(), "once-ran".to_string(), "regular-ran".to_string()]));
+  assert!(!rep2.has_errors());
+  assert_eq!(
+    rep2.called.iter().map(|c| c.label.as_deref()).collect::<Vec<_>>(),
+    vec![Some("pre-ok"), Some("wild-fail"), Some("once-after"), Some("regular-after"), Some("wild-after"), Some("once-any-after")]
+  );
+  assert_eq!(rep2.skipped.iter().map(|s| (s.label.as_deref(), s.reason)).collect::<Vec<_>>(), vec![(Some("oos-after"), SkipReason::OutOfScope)]);
+  assert_eq!(once_hits.load(Ordering::SeqCst), 1);
+  assert_eq!(regular_hits.load(Ordering::SeqCst), 1);
+  assert_eq!(lower_wild_hits.load(Ordering::SeqCst), 1);
+  assert_eq!(once_any_hits.load(Ordering::SeqCst), 1);
+  assert_eq!(async_wild_hits.load(Ordering::SeqCst), 0);
+}
+
+struct DropCounter(Arc<AtomicUsize>);
+impl Drop for DropCounter {
+  fn drop(&mut self) {
+    self.0.fetch_add(1, Ordering::SeqCst);
+  }
+}
+
+#[test]
+fn cross_thread_emit_and_dispose_drops_listeners_before_worker_exit() {
+  let root = Context::new();
+  let sync_drops = Arc::new(AtomicUsize::new(0));
+  let mut_drops = Arc::new(AtomicUsize::new(0));
+
+  let sd = DropCounter(Arc::clone(&sync_drops));
+  let d_sync = root
+    .on::<Ping, _>(
+      move |_| {
+        let _ = &sd;
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let md = DropCounter(Arc::clone(&mut_drops));
+  let d_mut = root
+    .on_mut::<MutSyncEv, _>(
+      move |p, _| {
+        let _ = &md;
+        p.push("m".into());
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let after_emit = Arc::new(std::sync::Barrier::new(2));
+  let allow_exit = Arc::new(std::sync::Barrier::new(2));
+  let worker = {
+    let ctx = root.clone();
+    let b1 = Arc::clone(&after_emit);
+    let b2 = Arc::clone(&allow_exit);
+    std::thread::spawn(move || {
+      ctx.emit::<Ping>(&1).unwrap();
+      let mut v = Vec::new();
+      ctx.emit_mut::<MutSyncEv>(&mut v).unwrap();
+      drop(ctx);
+      b1.wait();
+      b2.wait();
+    })
+  };
+
+  after_emit.wait();
+  d_sync.dispose_sync().unwrap();
+  d_mut.dispose_sync().unwrap();
+  drop(root);
+
+  // Worker thread is STILL alive waiting on allow_exit; both listeners must already be dropped.
+  assert_eq!(sync_drops.load(Ordering::SeqCst), 1);
+  assert_eq!(mut_drops.load(Ordering::SeqCst), 1);
+
+  allow_exit.wait();
+  worker.join().unwrap();
+}
+
+#[test]
+fn reentrant_self_dispose_inside_emit_and_emit_mut_drops_immediately() {
+  let root = Context::new();
+
+  let sync_drops = Arc::new(AtomicUsize::new(0));
+  let sync_disp: Arc<Mutex<Option<cordis_core::Disposable>>> = Arc::new(Mutex::new(None));
+  let sd_slot = Arc::clone(&sync_disp);
+  let sd_drop = DropCounter(Arc::clone(&sync_drops));
+  let d_sync = root
+    .on::<Ping, _>(
+      move |_| {
+        let _ = &sd_drop;
+        if let Some(d) = sd_slot.lock().unwrap().take() {
+          d.dispose_sync().unwrap();
+        }
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  *sync_disp.lock().unwrap() = Some(d_sync);
+  root.emit::<Ping>(&42).unwrap();
+  assert_eq!(sync_drops.load(Ordering::SeqCst), 1);
+
+  let mut_drops = Arc::new(AtomicUsize::new(0));
+  let mut_disp: Arc<Mutex<Option<cordis_core::Disposable>>> = Arc::new(Mutex::new(None));
+  let md_slot = Arc::clone(&mut_disp);
+  let md_drop = DropCounter(Arc::clone(&mut_drops));
+  let d_mut = root
+    .on_mut::<MutSyncEv, _>(
+      move |p, _| {
+        let _ = &md_drop;
+        p.push("self".into());
+        if let Some(d) = md_slot.lock().unwrap().take() {
+          d.dispose_sync().unwrap();
+        }
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  *mut_disp.lock().unwrap() = Some(d_mut);
+  let mut payload = Vec::new();
+  root.emit_mut::<MutSyncEv>(&mut payload).unwrap();
+  assert_eq!(payload, vec!["self"]);
+  assert_eq!(mut_drops.load(Ordering::SeqCst), 1);
+
+  // root stayed alive the entire time.
+  assert!(!root.has_any_hooks());
+}
+
+#[tokio::test]
+async fn context_capturing_exact_and_wildcard_listeners_drop_immediately() {
+  // 1. Exact topic listener capturing cloned Context.
+  let exact_listener_drops = Arc::new(AtomicUsize::new(0));
+  let exact_ctx_drops = Arc::new(AtomicUsize::new(0));
+  {
+    let root = Context::new();
+    let cd = DropCounter(Arc::clone(&exact_ctx_drops));
+    let _sentinel = root
+      .effect(
+        move || {
+          Ok(cordis_core::EffectOutput::sync(move || {
+            let _ = &cd;
+            Ok(())
+          }))
+        },
+        None,
+      )
+      .unwrap();
+    let captured_ctx = root.clone();
+    let ld = DropCounter(Arc::clone(&exact_listener_drops));
+    let d = root
+      .on::<Ping, _>(
+        move |_| {
+          let _ = (&captured_ctx, &ld);
+          Ok(())
+        },
+        EventOptions::default(),
+      )
+      .unwrap();
+    // Populate shard snapshot before disposal.
+    root.emit::<Ping>(&1).unwrap();
+    d.dispose_sync().unwrap();
+    assert_eq!(exact_listener_drops.load(Ordering::SeqCst), 1);
+    drop(_sentinel);
+    drop(root);
+  }
+  assert_eq!(exact_ctx_drops.load(Ordering::SeqCst), 1);
+
+  // 2. Wildcard listener (both merged_sync and merged) capturing cloned Context.
+  let wild_listener_drops = Arc::new(AtomicUsize::new(0));
+  let wild_ctx_drops = Arc::new(AtomicUsize::new(0));
+  {
+    let root = Context::new();
+    let cd = DropCounter(Arc::clone(&wild_ctx_drops));
+    let _sentinel = root
+      .effect(
+        move || {
+          Ok(cordis_core::EffectOutput::sync(move || {
+            let _ = &cd;
+            Ok(())
+          }))
+        },
+        None,
+      )
+      .unwrap();
+    let d_exact_sync = root.on::<Ping, _>(|_| Ok(()), EventOptions::default()).unwrap();
+    let d_exact_async = root.on_async::<AsyncEv, _, _>(|_| async { Ok(()) }, EventOptions::default()).unwrap();
+
+    let captured_ctx = root.clone();
+    let wd = DropCounter(Arc::clone(&wild_listener_drops));
+    let d_wild = root
+      .on_pattern(
+        "*",
+        move |_| {
+          let _ = (&captured_ctx, &wd);
+          Ok(())
+        },
+        EventOptions::default(),
+      )
+      .unwrap();
+
+    // Populate both merged_sync (via emit) and merged (via emit_async) in exact shard snapshots.
+    root.emit::<Ping>(&7).unwrap();
+    root.emit_async::<AsyncEv>(Arc::new(7)).await.unwrap();
+
+    // Disposing the wildcard must eagerly prune WildcardIndex AND exact shard merged/merged_sync caches.
+    d_wild.dispose_sync().unwrap();
+    assert_eq!(wild_listener_drops.load(Ordering::SeqCst), 1);
+
+    d_exact_sync.dispose_sync().unwrap();
+    d_exact_async.dispose_sync().unwrap();
+    drop(_sentinel);
+    drop(root);
+  }
+  assert_eq!(wild_ctx_drops.load(Ordering::SeqCst), 1);
 }
