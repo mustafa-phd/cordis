@@ -736,8 +736,8 @@ pub fn visit_sanitized_url_attr<E>(url: &str, mut emit: impl FnMut(&str) -> Resu
   Ok(())
 }
 
-fn srcset_descriptor_end(t: &str) -> usize {
-  let (b, mut i) = (t.as_bytes(), 0);
+#[inline]
+fn srcset_descriptor_end_bytes(b: &[u8], mut i: usize) -> usize {
   while let Some(rel) = memchr2(b',', b'(', &b[i..]) {
     i += rel;
     if b[i] == b',' {
@@ -749,21 +749,42 @@ fn srcset_descriptor_end(t: &str) -> usize {
   b.len()
 }
 
-pub fn visit_sanitized_srcset_attr<E>(mut r: &str, mut emit: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
-  let mut send = |s: &str| if s.is_empty() { Ok(()) } else { emit(s) };
-  while !r.is_empty() {
-    let (w, rest) = r.split_at(r.find(|c: char| !c.is_ascii_whitespace() && c != ',').unwrap_or(r.len()));
-    send(w)?;
-    if rest.is_empty() {
+pub fn visit_sanitized_srcset_attr<E>(src: &str, mut emit: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
+  let b = src.as_bytes();
+  let mut i = 0usize;
+  let mut clean_start = 0usize;
+  while i < b.len() {
+    while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b',') {
+      i += 1;
+    }
+    if i >= b.len() {
       break;
     }
-    let (u, t) = rest.split_at(rest.find(|c: char| c.is_ascii_whitespace()).unwrap_or(rest.len()));
-    let trimmed = u.trim_end_matches(',');
-    send(sanitize_url_slice(trimmed))?;
-    send(&u[trimmed.len()..])?;
-    let end = if trimmed.len() < u.len() { 0 } else { srcset_descriptor_end(t) };
-    send(&t[..end])?;
-    r = &t[end..];
+    let url_start = i;
+    while i < b.len() && !b[i].is_ascii_whitespace() {
+      i += 1;
+    }
+    let mut trimmed_end = i;
+    while trimmed_end > url_start && b[trimmed_end - 1] == b',' {
+      trimmed_end -= 1;
+    }
+    let trimmed = &src[url_start..trimmed_end];
+    let sanitized = sanitize_url_slice(trimmed);
+    if sanitized.as_ptr() != trimmed.as_ptr() || sanitized.len() != trimmed.len() {
+      if clean_start < url_start {
+        emit(&src[clean_start..url_start])?;
+      }
+      if !sanitized.is_empty() {
+        emit(sanitized)?;
+      }
+      clean_start = trimmed_end;
+    }
+    if trimmed_end == i {
+      i = srcset_descriptor_end_bytes(b, i);
+    }
+  }
+  if clean_start < b.len() {
+    emit(&src[clean_start..])?;
   }
   Ok(())
 }

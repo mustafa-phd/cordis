@@ -579,7 +579,7 @@ pub fn find_raw_tag_close(src: &str, tag: &str) -> Option<(usize, usize)> {
 
 fn scan_html_data<T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize, usize) -> Option<T>) -> Option<T> {
   let b = src.as_bytes();
-  let mut i = 0usize;
+  let (mut i, mut template_depth, mut foreign_depth) = (0usize, 0usize, 0usize);
   while let Some(rel) = memchr(b'<', &b[i..]) {
     let pos = i + rel;
     match b.get(pos + 1).copied() {
@@ -587,21 +587,21 @@ fn scan_html_data<T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize,
         if b.get(pos + 2).is_some_and(u8::is_ascii_alphabetic) {
           let name_len = html_tag_name_len(&src[pos + 2..]);
           let tag = &src[pos + 2..pos + 2 + name_len];
-          if classify_tag(tag).is_head() {
-            match scan_close_tag_inner(&src[pos..], "head", false) {
-              CloseTagScan::Matched(len) => {
-                if let Some(hit) = on_tag(false, tag, pos, pos + 2 + name_len, pos + len - 1) {
-                  return Some(hit);
-                }
-                i = pos + len;
-                continue;
-              }
-              CloseTagScan::NoGt => return None,
-              CloseTagScan::NoMatch => {}
+          let attr_start = pos + 2 + name_len;
+          let gt = memchr(b'>', &b[attr_start..])?;
+          let attr_end = attr_start + gt;
+          if foreign_depth > 0 {
+            if tag.eq_ignore_ascii_case("svg") || tag.eq_ignore_ascii_case("math") {
+              foreign_depth -= 1;
             }
+          } else if tag.eq_ignore_ascii_case("template") {
+            template_depth = template_depth.saturating_sub(1);
+          } else if template_depth == 0
+            && let Some(hit) = on_tag(false, tag, pos, attr_start, attr_end)
+          {
+            return Some(hit);
           }
-          let (_, rest, _) = scan_tag_open_with(&src[pos + 2..], None).ok()?;
-          i = src.len() - rest.len();
+          i = attr_end + 1;
         } else {
           let gt = memchr(b'>', &b[pos + 2..])?;
           i = pos + 2 + gt + 1;
@@ -615,27 +615,67 @@ fn scan_html_data<T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize,
         let name_len = html_tag_name_len(&src[pos + 1..]);
         let tag = &src[pos + 1..pos + 1 + name_len];
         let attr_start = pos + 1 + name_len;
-        let (attrs, rest, _) = scan_tag_open_with(&src[attr_start..], None).ok()?;
+        let (attrs, rest, self_closing) = scan_tag_open_with(&src[attr_start..], None).ok()?;
         let attr_end = attr_start + attrs.len();
-        if let Some(hit) = on_tag(true, tag, pos, attr_start, attr_end) {
-          return Some(hit);
-        }
         let after_open = src.len() - rest.len();
-        let flags = classify_tag(tag);
-        if flags.is_rawtext_or_rcdata() {
-          if flags.is_plaintext() {
-            return None;
+        if foreign_depth > 0 {
+          if !self_closing && (tag.eq_ignore_ascii_case("svg") || tag.eq_ignore_ascii_case("math")) {
+            foreign_depth += 1;
           }
-          let (_, close_end) = find_raw_tag_close(&src[after_open..], tag)?;
-          i = after_open + close_end;
-        } else {
           i = after_open;
+        } else {
+          if template_depth == 0
+            && let Some(hit) = on_tag(true, tag, pos, attr_start, attr_end)
+          {
+            return Some(hit);
+          }
+          let flags = classify_tag(tag);
+          if flags.is_special_tmpl() {
+            if flags.is_rawtext_or_rcdata() {
+              if flags.is_plaintext() {
+                return None;
+              }
+              let (_, close_end) = find_raw_tag_close(&src[after_open..], tag)?;
+              i = after_open + close_end;
+            } else if tag.eq_ignore_ascii_case("template") {
+              template_depth += 1;
+              i = after_open;
+            } else if !self_closing {
+              foreign_depth += 1;
+              i = after_open;
+            } else {
+              i = after_open;
+            }
+          } else {
+            i = after_open;
+          }
         }
       }
       _ => i = pos + 1,
     }
   }
   None
+}
+
+/// Returns the byte offset immediately after a leading `<!DOCTYPE ...>` declaration
+/// (skipping leading UTF-8 BOM, ASCII whitespace, and HTML comments), or `0` if none is found.
+pub(crate) fn find_doctype_end(src: &str) -> usize {
+  let mut i = if src.starts_with('\u{feff}') { 3 } else { 0 };
+  let b = src.as_bytes();
+  loop {
+    while i < b.len() && b[i].is_ascii_whitespace() {
+      i += 1;
+    }
+    let rest = &src[i..];
+    if rest.starts_with("<!--") {
+      let Some(len) = scan_markup_decl(rest) else { return 0 };
+      i += len;
+    } else if has_ascii_prefix(rest, b"<!doctype") && rest.as_bytes().get(9).is_some_and(|&c| c.is_ascii_whitespace() || c == b'>') {
+      return scan_markup_decl(rest).map_or(0, |len| i + len);
+    } else {
+      return 0;
+    }
+  }
 }
 
 /// Finds the first real `</head>` closing tag in HTML data context, skipping HTML comments,

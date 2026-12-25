@@ -300,7 +300,12 @@ pub fn try_generate_csp_nonce() -> Result<String, SsrError> {
 
 #[inline]
 fn is_valid_csp_nonce(nonce: &str) -> bool {
-  !nonce.is_empty() && nonce.bytes().all(|b| !b.is_ascii_control() && !b.is_ascii_whitespace() && b != b'\'' && b != b';')
+  let bytes = nonce.as_bytes();
+  let pad = bytes.iter().rev().take_while(|&&b| b == b'=').count();
+  if pad > 2 || pad == bytes.len() {
+    return false;
+  }
+  bytes[..bytes.len() - pad].iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_'))
 }
 
 pub(crate) fn require_script_nonce(nonce: Option<&str>, policy: NoncePolicy) -> Result<Option<&str>, SsrError> {
@@ -400,7 +405,7 @@ impl RenderOptions {
     self.response.seal();
     if !has_header("content-security-policy") {
       if let Some(nonce) = self.nonce.as_deref().filter(|n| is_valid_csp_nonce(n)) {
-        set_header("content-security-policy", &format!("script-src 'nonce-{nonce}'"));
+        set_header("content-security-policy", &format!("script-src 'nonce-{nonce}' 'strict-dynamic'"));
       } else if self.nonce_policy == NoncePolicy::PerRequest {
         set_header("content-security-policy", "script-src 'none'");
       }
