@@ -8,7 +8,7 @@ use cordis_integrity::{MlDsa65Keypair, MlDsa65Signature};
 fn run_case(label: &str, kp: &MlDsa65Keypair, msg_len: usize, st_count: usize, mt_count: usize, threads: usize) {
   let pk = kp.public_key().clone();
   let ctx = b"cordis:bench:mldsa65:v1";
-  let warmup_count = 64usize;
+  let warmup_count = st_count.min(64);
   let total = warmup_count + st_count + mt_count;
 
   let mut msgs: Vec<Vec<u8>> = Vec::with_capacity(total);
@@ -72,6 +72,10 @@ fn run_case(label: &str, kp: &MlDsa65Keypair, msg_len: usize, st_count: usize, m
 
 fn main() {
   let kp = MlDsa65Keypair::from_seed(&[0x42; 32]);
+  if cfg!(debug_assertions) && !std::env::args().any(|arg| arg == "--bench") {
+    run_case("256B", &kp, 256, 4, 4, 2);
+    return;
+  }
   run_case("256B", &kp, 256, 2000, 2000, 4);
   run_case("16KB", &kp, 16 * 1024, 2000, 2000, 4);
 }
