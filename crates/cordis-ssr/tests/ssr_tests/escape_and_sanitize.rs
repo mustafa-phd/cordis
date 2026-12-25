@@ -658,10 +658,10 @@ fn attr_classifiers_and_url_srcset_sanitizers() {
   let mut seen = Vec::new();
   let err = visit_sanitized_srcset_attr(&large, |seg| {
     seen.push(seg.to_owned());
-    if seen.len() == 4 { Err(42usize) } else { Ok(()) }
+    if seen.len() == 2 { Err(42usize) } else { Ok(()) }
   });
   assert_eq!(err, Err(42));
-  assert_eq!(seen, vec!["https://example.com/first.png", " 1x,", " ", "about:blank"]);
+  assert_eq!(seen, vec!["https://example.com/first.png 1x, ", "about:blank"]);
 }
 
 #[test]
@@ -1810,4 +1810,37 @@ async fn late_suspense_root_attr_templates_block_xss_and_clobbering() {
   }
   assert!(deferred.contains(r#"<template id="cordis-ha-0"><i dir="rtl"></i></template>"#), "missing sanitized late html template: {deferred}");
   assert!(deferred.contains(r#"<template id="cordis-ba-0"><i data-quote="&quot; onload=&quot;x" class="ok"></i></template>"#), "missing sanitized late body template: {deferred}");
+}
+
+#[test]
+fn srcset_sanitization_coalesces_clean_slices_and_handles_edge_cases() {
+  let collect_segs = |input: &str| {
+    let mut segs = Vec::new();
+    let res: Result<(), ()> = visit_sanitized_srcset_attr(input, |seg| {
+      assert!(!seg.is_empty(), "must never emit empty segment");
+      segs.push(seg.to_owned());
+      Ok(())
+    });
+    assert!(res.is_ok());
+    segs
+  };
+
+  // Clean multi-candidate srcset emits in a single contiguous slice (1 emit call)
+  let clean = "https://cdn.example.com/a.jpg 320w, https://cdn.example.com/b.jpg 640w, /img/café.png 1024w, /img/日本語.webp 2x";
+  assert_eq!(collect_segs(clean), vec![clean]);
+
+  // Empty string emits 0 segments
+  assert!(collect_segs("").is_empty());
+
+  // Whitespace/commas-only emits 1 segment
+  assert_eq!(collect_segs("  ,,,  "), vec!["  ,,,  "]);
+
+  // Mixed safe/unsafe candidates coalesce surrounding clean slices instead of splitting per candidate
+  let mixed = "/a.png 1x, https://cdn.example.com/b.png 2x, javascript:alert(1) 3x, /c.png 4x, /d.png 5x";
+  assert_eq!(collect_segs(mixed), vec!["/a.png 1x, https://cdn.example.com/b.png 2x, ", "about:blank", " 3x, /c.png 4x, /d.png 5x"]);
+
+  // Trailing commas, parenthesized descriptors, and control chars preserve exact output with minimal splits
+  assert_eq!(collect_segs("javascript:alert(1),,, /ok.png (1,2/3), /café.png 2x"), vec!["about:blank", ",,, /ok.png (1,2/3), /café.png 2x"]);
+  assert_eq!(collect_segs("  \x01/ok.png 1x, /next.png 2x"), vec!["  ", "/ok.png", " 1x, /next.png 2x"]);
+  assert_eq!(collect_segs("  \x00"), vec!["  "]);
 }

@@ -5,7 +5,7 @@ use crate::{
   html::{Attrs, ClientDirective, Html, Island, raw},
   response::{DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_SUSPENSE_BOUNDARIES, ErrorFallback, ErrorMode, NoncePolicy, RenderOptions, ResponseMeta, StreamingMode, TimeoutFuture, require_script_nonce},
   sanitize::{AttrKind, classify_attr, classify_tag, has_ascii_prefix, is_blocked_fragment_id, sanitize_island_module_url, sanitize_url_slice, visit_sanitized_srcset_attr},
-  scan::{decode_entities, find_head_close, find_root_open_tags, scan_html_attr_with},
+  scan::{decode_entities, find_doctype_end, find_head_close, find_root_open_tags, scan_html_attr_with},
   template_scan::TemplateScanState,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -835,8 +835,8 @@ fn assemble_head(pre: Option<String>, close_tag: Option<&'static str>, mut head:
       post.reserve(extra);
       post
     }
-    None => match find_head_close(&post) {
-      None | Some(0) => {
+    None => match find_head_close(&post).unwrap_or_else(|| find_doctype_end(&post)) {
+      0 => {
         if post.capacity() >= post.len() + head.len() + extra {
           post.insert_str(0, &head);
           post
@@ -846,7 +846,7 @@ fn assemble_head(pre: Option<String>, close_tag: Option<&'static str>, mut head:
           head
         }
       }
-      Some(s) => {
+      s => {
         if post.capacity() >= post.len() + head.len() + extra {
           post.insert_str(s, &head);
           post

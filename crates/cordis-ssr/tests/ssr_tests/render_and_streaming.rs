@@ -729,8 +729,8 @@ fn island_props_round_trip_and_attr_escaping() {
 async fn island_runtime_streaming_dedupe_and_escaped_csp_nonce() {
   let make_page = || doc([h("title").text("Nonce")], [make_island("First", Some(ClientDirective::Load)), make_island("Second", Some(ClientDirective::Visible(None)))]);
   let make_async = || doc([h("title").text("Async")], [make_island("First", Some(ClientDirective::Load)), suspense("loading", async { make_island("Second", Some(ClientDirective::Idle(None))) })]);
-  let nonce = "n\"1<2>&3";
-  let expected_open = "<script nonce=\"n&quot;1&lt;2&gt;&amp;3\">if(!customElements.get('cordis-island'))";
+  let nonce = "n1_2-3+4/5==";
+  let expected_open = "<script nonce=\"n1_2-3+4/5==\">if(!customElements.get('cordis-island'))";
 
   let sync_html = render_to_string_with_options(make_page(), &RenderOptions::new().with_nonce(nonce)).await.unwrap();
   assert_eq!(sync_html.matches(ISLAND_RUNTIME_MARKER).count(), 1);
@@ -873,9 +873,9 @@ async fn suspense_buffered_ordering_strict_errors_and_depth_40() {
 #[tokio::test]
 async fn csp_nonce_html5_markers_byte_stream_and_64_wave_stress() {
   // CSP nonce on swap scripts, BoxByteStream, static omits runtime
-  let nonce_chunks = collect_stream(h("div").child(suspense("wait", async { h("p").text("done") })), Some(RenderOptions::new().with_nonce("abc\"123"))).await;
+  let nonce_chunks = collect_stream(h("div").child(suspense("wait", async { h("p").text("done") })), Some(RenderOptions::new().with_nonce("abc123+/="))).await;
   assert_eq!(nonce_chunks.len(), 2);
-  assert!(nonce_chunks[0].contains("<script nonce=\"abc&quot;123\">window.$cordisRC=") && nonce_chunks[1].contains("<script nonce=\"abc&quot;123\">$cordisRC(0)</script>"));
+  assert!(nonce_chunks[0].contains("<script nonce=\"abc123+/=\">window.$cordisRC=") && nonce_chunks[1].contains("<script nonce=\"abc123+/=\">$cordisRC(0)</script>"));
   let byte_html = collect_bytes(h("div").child(suspense("wait", async { h("em").text("hi") })), no_nonce_opts()).await;
   assert!(byte_html.contains("<template id=\"cordis-s-0\" data-cordis-s=\"0\"></template>wait<!--/cordis-s-0-->") && byte_html.contains("<em>hi</em>"));
   assert_eq!(collect_stream(h("p").text("static only"), None).await, vec!["<p>static only</p>"]);
@@ -1568,8 +1568,8 @@ async fn streaming_template_scan_blocks_empty_comment_script_esc_split_prefix_an
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn in_order_streaming_defers_island_runtime_until_final_chunk() {
-  let nonce = "io\"n<1>&2";
-  let expected_open = "<script nonce=\"io&quot;n&lt;1&gt;&amp;2\">if(!customElements.get('cordis-island'))";
+  let nonce = "io_n1-2+3/4=";
+  let expected_open = "<script nonce=\"io_n1-2+3/4=\">if(!customElements.get('cordis-island'))";
 
   // Multi-chunk InOrder: chunk 1 has an island, chunk 2 resolves another island with children.
   // Runtime must NOT appear in chunk 1; it must appear once in the final chunk before </body></html>.
@@ -2704,7 +2704,7 @@ fn ergonomic_island_head_attr_and_render_options_builders_and_response_headers()
     ("x-custom", "yes"),
     ("set-cookie", "a=1"),
     ("set-cookie", "b=2"),
-    ("content-security-policy", "script-src 'nonce-nonceABC_123'"),
+    ("content-security-policy", "script-src 'nonce-nonceABC_123' 'strict-dynamic'"),
     ("content-type", "text/html; charset=utf-8"),
     ("x-content-type-options", "nosniff"),
     ("cache-control", "no-store"),
@@ -2950,7 +2950,7 @@ async fn strict_csp_nonce_rejects_empty_nonces_and_apply_headers_fails_closed() 
     (RenderOptions::new().with_nonce(""), Some("script-src 'none'")),
     (RenderOptions::new().with_nonce("bad'nonce"), Some("script-src 'none'")),
     (RenderOptions::new().with_nonce("bad;nonce"), Some("script-src 'none'")),
-    (RenderOptions::new().with_nonce("goodNonce_123"), Some("script-src 'nonce-goodNonce_123'")),
+    (RenderOptions::new().with_nonce("goodNonce_123"), Some("script-src 'nonce-goodNonce_123' 'strict-dynamic'")),
     (no_nonce_opts(), None),
   ] {
     assert_eq!(collect_csp(&ropts).as_deref(), expected);
@@ -3021,7 +3021,7 @@ async fn prepare_stream_synthesizes_link_preload_headers_and_partially_blocked_s
   assert_eq!(committed_status, 201);
   assert!(prepared.response().is_sealed());
   assert!(committed_headers.contains(&("x-critical".into(), "resolved".into())));
-  assert!(committed_headers.contains(&("content-security-policy".into(), format!("script-src 'nonce-{expected_nonce}'"))));
+  assert!(committed_headers.contains(&("content-security-policy".into(), format!("script-src 'nonce-{expected_nonce}' 'strict-dynamic'"))));
   for expected_link in &expected_links {
     assert!(committed_headers.contains(&("link".into(), expected_link.clone())), "missing Link header {expected_link}");
   }
@@ -3285,7 +3285,7 @@ async fn malformed_csp_nonces_rejected_under_both_policies_across_render_paths()
   for policy in [NoncePolicy::PerRequest, NoncePolicy::Disabled] {
     let opts = RenderOptions::new().with_nonce_policy(policy).with_nonce(valid);
     let (_, hdrs) = collect_headers_via(|st, has, set, app| opts.apply_response_headers(st, has, set, app));
-    assert!(hdrs.contains(&("content-security-policy".into(), "script-src 'nonce-valid_Nonce-123'".into())));
+    assert!(hdrs.contains(&("content-security-policy".into(), "script-src 'nonce-valid_Nonce-123' 'strict-dynamic'".into())));
     let html = render_to_string_with_options(doc([h("title").text("Ok")], [make_island("App", Some(ClientDirective::Load))]), &opts).await.unwrap();
     assert!(html.contains("<script nonce=\"valid_Nonce-123\">"));
   }
@@ -3732,4 +3732,95 @@ assert.equal(bodyEl.getAttribute('id'), null);
   let budget_doc = body_doc([html_attrs().attr("data-big", "x".repeat(256)), h("p").text("ok")]);
   let budget_err = render_to_string_with_options(budget_doc, &no_nonce_opts().with_max_output_bytes(Some(128))).await;
   assert!(matches!(budget_err, Err(SsrError::Limit(_))), "root attr splicing must enforce max_output_bytes: {budget_err:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn default_csp_includes_strict_dynamic_for_lazy_island_hydration() {
+  let opts = RenderOptions::new().for_request();
+  let nonce = opts.nonce.clone().expect("generated nonce");
+  let page = doc([h("title").text("Lazy Island")], [island("Chart", vec![7], Some(ClientDirective::Visible(None)), h("div").text("loading")).module_url("/static/chart.js")]);
+  let html = render_to_string_with_options(page, &opts).await.expect("render lazy island");
+  assert!(html.contains("data-cordis-url=\"/static/chart.js\""), "missing lazy island module url: {html}");
+  assert!(html.contains(&format!("<script nonce=\"{nonce}\">")), "missing nonced island runtime script: {html}");
+
+  let (_, hdrs) = collect_headers_via(|st, has, set, app| opts.apply_response_headers(st, has, set, app));
+  let csp = hdrs.iter().find(|(k, _)| k == "content-security-policy").map(|(_, v)| v.as_str());
+  assert_eq!(csp, Some(format!("script-src 'nonce-{nonce}' 'strict-dynamic'").as_str()));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn strict_csp3_base64_value_nonce_validation() {
+  let collect_csp = |ropts: &RenderOptions| {
+    let (_, hdrs) = collect_headers_via(|st, has, set, app| ropts.apply_response_headers(st, has, set, app));
+    hdrs.into_iter().find(|(k, _)| k == "content-security-policy").map(|(_, v)| v)
+  };
+
+  for valid in ["a", "abc123", "ABCxyz0129+/_-", "YWJjZA=", "YWJj==", "url_safe-09="] {
+    let opts = RenderOptions::new().with_nonce(valid);
+    assert_eq!(collect_csp(&opts).as_deref(), Some(format!("script-src 'nonce-{valid}' 'strict-dynamic'").as_str()), "valid nonce rejected: {valid:?}");
+    let gen_ok = RenderOptions::new().try_for_request_with(|| Ok(valid.to_owned()));
+    assert_eq!(gen_ok.expect("valid custom nonce").nonce.as_deref(), Some(valid), "try_for_request_with rejected valid nonce: {valid:?}");
+    let html = render_to_string_with_options(doc([h("title").text("Ok")], [make_island("App", Some(ClientDirective::Load))]), &opts).await;
+    assert!(html.is_ok(), "render rejected valid nonce {valid:?}: {html:?}");
+  }
+
+  let invalid_nonces = [
+    "", "=", "==", "===", "abc===", "a=b", "a==b", "=abc", "abc,def", "abc,script-src", "abc;def", "abc'def", "abc\"def", "abc def", "abc\tdef", "abc\ndef", "abc\rdef", "abc\0def", "abc\x7fdef",
+    "abcédef", "🚀", "abc.def", "abc:def", "abc!def", "abc*def", "abc<script>",
+  ];
+  for bad in invalid_nonces {
+    let opts = RenderOptions::new().with_nonce(bad);
+    assert_eq!(collect_csp(&opts).as_deref(), Some("script-src 'none'"), "invalid nonce must fail closed in CSP header: {bad:?}");
+    let gen_err = RenderOptions::new().try_for_request_with(|| Ok(bad.to_owned()));
+    assert!(matches!(gen_err, Err(SsrError::Deferred(_))), "try_for_request_with must reject invalid nonce {bad:?}, got {gen_err:?}");
+    let render_err = render_to_string_with_options(doc([h("title").text("Bad")], [make_island("App", Some(ClientDirective::Load))]), &opts).await;
+    assert!(matches!(render_err, Err(SsrError::Deferred(_))), "render must reject invalid nonce {bad:?}, got {render_err:?}");
+  }
+}
+
+#[test]
+fn head_hoisting_html5_template_foreign_self_closing_end_tag_quotes_and_doctype_fallback() {
+  let hoisted = || Html::Head(vec![meta("description", "seo-ok"), stylesheet("/app.css")]);
+  let tag = "<meta name=\"description\" content=\"seo-ok\"><link rel=\"stylesheet\" href=\"/app.css\">";
+
+  for (label, prefix, suffix) in [
+    ("template containing </head>", "<!DOCTYPE html><html><head><template><head></head></template>", "</head><body>ok</body></html>"),
+    ("nested templates containing </head>", "<!DOCTYPE html><html><head><template><template></head></template></head></template>", "</head><body>ok</body></html>"),
+    ("template with rawtext script containing </template>", "<!DOCTYPE html><html><head><template><script>\"</template>\"</script></head></template>", "</head><body>ok</body></html>"),
+    ("self-closing svg", "<!DOCTYPE html><html><head><svg/>", "</head><body>ok</body></html>"),
+    ("self-closing svg with attrs", "<!DOCTYPE html><html><head><svg viewBox=\"0 0 1 1\"/>", "</head><body>ok</body></html>"),
+    ("self-closing math", "<!DOCTYPE html><html><head><math/>", "</head><body>ok</body></html>"),
+    ("self-closing math with attrs", "<!DOCTYPE html><html><head><math display=\"block\"/>", "</head><body>ok</body></html>"),
+    ("self-closing svg inside template", "<!DOCTYPE html><html><head><template><svg viewBox=\"0 0 1 1\"/></template>", "</head><body>ok</body></html>"),
+    ("svg containing decoy </head> and self-closing title", "<!DOCTYPE html><html><head><svg><title/><g></head></g></svg>", "</head><body>ok</body></html>"),
+    ("end tag with unpaired double quote", "<!DOCTYPE html><html><head></div data-x=\"unclosed>", "</head><body>ok</body></html>"),
+    ("end tag with unpaired single quote", "<!DOCTYPE html><html><head></span title='unclosed>", "</head><body>ok</body></html>"),
+    ("template end tag with unpaired quote", "<!DOCTYPE html><html><head><template></head></template data-x=\">", "</head><body>ok</body></html>"),
+  ] {
+    let out = render_sync(fragment([raw(format!("{prefix}{suffix}")), hoisted()]));
+    assert_eq!(out, format!("{prefix}{tag}{suffix}"), "wrong head hoisting for case: {label}");
+  }
+
+  // Root attribute hoisting must also ignore <html>/<body> inside inert <template> and handle <svg/>
+  let tpl_root = "<!DOCTYPE html><template><html class=\"fake\"><body class=\"fake\"></body></html></template><svg viewBox=\"0 0 1 1\"/><html lang=\"en\"><head></head><body>ok</body></html>";
+  let tpl_root_out = render_sync(fragment([raw(tpl_root), html_attrs().attr("dir", "rtl"), body_attrs().attr("data-ok", "1")]));
+  assert_eq!(
+    tpl_root_out,
+    "<!DOCTYPE html><template><html class=\"fake\"><body class=\"fake\"></body></html></template><svg viewBox=\"0 0 1 1\"/><html lang=\"en\" dir=\"rtl\"><head></head><body data-ok=\"1\">ok</body></html>"
+  );
+
+  // Fallback when no </head> is found must never prepend hoisted tags before <!DOCTYPE ...>
+  for (label, doctype_prefix, body_rest) in [
+    ("standard doctype", "<!DOCTYPE html>", "<html><body>ok</body></html>"),
+    ("lowercase doctype", "<!doctype html>", "<html><head><title>no close</title><body>ok</body></html>"),
+    ("leading whitespace before doctype", "  \n<!DOCTYPE html>", "<html><body>ok</body></html>"),
+    ("bom before doctype", "\u{feff}<!DOCTYPE html>", "<html><body>ok</body></html>"),
+    ("comment before doctype", "<!-- banner --><!DOCTYPE html>", "<html><body>ok</body></html>"),
+    ("unclosed script after doctype", "<!DOCTYPE html>", "<html><head><script>\"</head>\""),
+  ] {
+    let out = render_sync(fragment([raw(format!("{doctype_prefix}{body_rest}")), hoisted()]));
+    assert_eq!(out, format!("{doctype_prefix}{tag}{body_rest}"), "doctype fallback prepended before DOCTYPE for case: {label}");
+  }
 }
