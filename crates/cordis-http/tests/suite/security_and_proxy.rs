@@ -110,6 +110,180 @@ mod ssrf_and_security {
     transport.close();
   });
 
+  http_test!(pinned_vs_unpinned_isolation_same_host_and_port, {
+    let srv_a = spawn_raw_server_at("127.0.0.1:0", |mut sock| async move {
+      let mut leftover = Vec::new();
+      while read_http_request(&mut sock, &mut leftover).await.is_some() {
+        if write_http_ok(&mut sock, b"unpinned-a", true).await.is_err() {
+          break;
+        }
+      }
+    })
+    .await
+    .unwrap();
+    let port = srv_a.port();
+    let srv_b = spawn_raw_server_at(&format!("127.0.0.2:{port}"), |mut sock| async move {
+      let mut leftover = Vec::new();
+      while read_http_request(&mut sock, &mut leftover).await.is_some() {
+        if write_http_ok(&mut sock, b"pinned-b", true).await.is_err() {
+          break;
+        }
+      }
+    })
+    .await
+    .unwrap();
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/probe")).unwrap();
+
+    // Direction 1: unpinned first, then pinned to 127.0.0.2, then unpinned again.
+    let t1 = single_worker_transport();
+    assert_eq!(fetch_text(&t1, url.clone(), direct_fetch_init(None, false, false, Some(true))).await, "unpinned-a");
+    assert_eq!(fetch_text(&t1, url.clone(), direct_fetch_init(Some(vec![srv_b.addr()]), false, false, Some(true))).await, "pinned-b");
+    assert_eq!(fetch_text(&t1, url.clone(), direct_fetch_init(None, false, false, Some(true))).await, "unpinned-a");
+    assert_eq!(fetch_text(&t1, url.clone(), direct_fetch_init(Some(vec![srv_b.addr()]), false, false, Some(true))).await, "pinned-b");
+    assert_eq!((srv_a.accepted_conns(), srv_b.accepted_conns()), (1, 1));
+    t1.close();
+
+    // Direction 2: pinned to 127.0.0.2 first, then unpinned (127.0.0.1).
+    let t2 = single_worker_transport();
+    assert_eq!(fetch_text(&t2, url.clone(), direct_fetch_init(Some(vec![srv_b.addr()]), false, false, Some(true))).await, "pinned-b");
+    assert_eq!(fetch_text(&t2, url.clone(), direct_fetch_init(None, false, false, Some(true))).await, "unpinned-a");
+    assert_eq!(fetch_text(&t2, url, direct_fetch_init(Some(vec![srv_b.addr()]), false, false, Some(true))).await, "pinned-b");
+    assert_eq!((srv_a.accepted_conns(), srv_b.accepted_conns()), (2, 2));
+    t2.close();
+  });
+
+  #[cfg(feature = "tls")]
+  http_test!(pinned_https_direct_isolates_same_host_and_port, {
+    use crate::common::tls_pki::{spawn_tls_keep_alive_server, test_tls_config};
+    let (srv_a, srv_b) = (spawn_tls_keep_alive_server("https-pin-a").await, spawn_tls_keep_alive_server("https-pin-b").await);
+    let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).tls(test_tls_config())).unwrap();
+    let url = Url::parse(&format!("https://localhost:{}/probe", srv_a.port())).unwrap();
+    for _ in 0..2 {
+      assert_eq!(fetch_text(&transport, url.clone(), direct_fetch_init(Some(vec![srv_a.addr()]), false, false, Some(true))).await, "https-pin-a");
+    }
+    for _ in 0..2 {
+      assert_eq!(fetch_text(&transport, url.clone(), direct_fetch_init(Some(vec![srv_b.addr()]), false, false, Some(true))).await, "https-pin-b");
+    }
+    assert_eq!(fetch_text(&transport, url, direct_fetch_init(Some(vec![srv_a.addr()]), false, false, Some(true))).await, "https-pin-a");
+    assert_eq!((srv_a.accepted_conns(), srv_b.accepted_conns()), (1, 1));
+    transport.close();
+  });
+
+  http_test!(pinned_forward_http_proxy_isolates_proxy_origin_prefix, {
+    use cordis_http::ProxyConfig;
+    let proxy = spawn_forward_proxy(true).await;
+    let (srv_a, srv_b) = (spawn_keep_alive_server("proxy-pin-a").await, spawn_keep_alive_server("proxy-pin-b").await);
+    let transport = single_worker_transport();
+    let url = Url::parse(&format!("http://same-proxy-host.cordis.invalid:{}/probe", srv_a.addr().port())).unwrap();
+    let proxy_cfg = ProxyConfig::http(format!("http://127.0.0.1:{}", proxy.server.port())).resolve_for(&url).unwrap().unwrap();
+    let mk = |addr: SocketAddr| {
+      let mut init = direct_fetch_init(Some(vec![addr]), false, false, Some(true));
+      init.proxy = Some(proxy_cfg.clone());
+      init
+    };
+    assert_eq!(fetch_text(&transport, url.clone(), mk(srv_a.addr())).await, "proxy-pin-a");
+    assert_eq!(fetch_text(&transport, url.clone(), mk(srv_a.addr())).await, "proxy-pin-a");
+    assert_eq!(fetch_text(&transport, url.clone(), mk(srv_b.addr())).await, "proxy-pin-b");
+    assert_eq!(fetch_text(&transport, url.clone(), mk(srv_b.addr())).await, "proxy-pin-b");
+    assert_eq!(fetch_text(&transport, url, mk(srv_a.addr())).await, "proxy-pin-a");
+    let lines = proxy.req_lines.lock().unwrap().clone();
+    assert_eq!(lines.len(), 5);
+    assert!(lines[0].contains(&srv_a.addr().to_string()) && lines[1].contains(&srv_a.addr().to_string()));
+    assert!(lines[2].contains(&srv_b.addr().to_string()) && lines[3].contains(&srv_b.addr().to_string()));
+    assert!(lines[4].contains(&srv_a.addr().to_string()));
+    transport.close();
+  });
+
+  #[cfg(feature = "tls")]
+  http_test!(pinned_https_connect_proxy_isolates_same_host_and_port, {
+    use crate::common::tls_pki::{spawn_tls_keep_alive_server, test_tls_config};
+    use cordis_http::ProxyConfig;
+    let (proxy_srv, seen_connects) = spawn_connect_proxy(None).await;
+    let (tls_a, tls_b) = (spawn_tls_keep_alive_server("connect-pin-a").await, spawn_tls_keep_alive_server("connect-pin-b").await);
+    let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).tls(test_tls_config())).unwrap();
+    let url = Url::parse(&format!("https://localhost:{}/probe", tls_a.port())).unwrap();
+    let proxy_cfg = ProxyConfig::all(format!("http://127.0.0.1:{}", proxy_srv.port())).resolve_for(&url).unwrap().unwrap();
+    let mk = |addr: SocketAddr| {
+      let mut init = direct_fetch_init(Some(vec![addr]), false, false, Some(true));
+      init.proxy = Some(proxy_cfg.clone());
+      init
+    };
+    assert_eq!(fetch_text(&transport, url.clone(), mk(tls_a.addr())).await, "connect-pin-a");
+    assert_eq!(fetch_text(&transport, url.clone(), mk(tls_a.addr())).await, "connect-pin-a");
+    assert_eq!(fetch_text(&transport, url.clone(), mk(tls_b.addr())).await, "connect-pin-b");
+    assert_eq!(fetch_text(&transport, url.clone(), mk(tls_b.addr())).await, "connect-pin-b");
+    assert_eq!(fetch_text(&transport, url, mk(tls_a.addr())).await, "connect-pin-a");
+    assert_eq!((tls_a.accepted_conns(), tls_b.accepted_conns()), (1, 1));
+    let connects = seen_connects.lock().unwrap().clone();
+    assert_eq!(connects.len(), 2, "expected distinct CONNECT tunnels for tls_a and tls_b: {connects:?}");
+    assert!(connects.iter().any(|l| l.contains(&tls_a.addr().to_string())));
+    assert!(connects.iter().any(|l| l.contains(&tls_b.addr().to_string())));
+    transport.close();
+  });
+
+  http_test!(ssrf_dns_ttl_rotation_failover_isolates_new_ip_immediately, {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+    let hits_a = Arc::new(AtomicUsize::new(0));
+    let hits_b = Arc::new(AtomicUsize::new(0));
+    let (ha, hb) = (Arc::clone(&hits_a), Arc::clone(&hits_b));
+    let srv_a = spawn_raw_server_at("127.0.0.1:0", move |mut sock| {
+      let ha = Arc::clone(&ha);
+      async move {
+        let mut leftover = Vec::new();
+        while read_http_request(&mut sock, &mut leftover).await.is_some() {
+          ha.fetch_add(1, Ordering::SeqCst);
+          if write_http_ok(&mut sock, b"ssrf-rot-a", true).await.is_err() {
+            break;
+          }
+        }
+      }
+    })
+    .await
+    .unwrap();
+    let port = srv_a.port();
+    let srv_b = spawn_raw_server_at(&format!("127.0.0.2:{port}"), move |mut sock| {
+      let hb = Arc::clone(&hb);
+      async move {
+        let mut leftover = Vec::new();
+        while read_http_request(&mut sock, &mut leftover).await.is_some() {
+          hb.fetch_add(1, Ordering::SeqCst);
+          if write_http_ok(&mut sock, b"ssrf-rot-b", true).await.is_err() {
+            break;
+          }
+        }
+      }
+    })
+    .await
+    .unwrap();
+    let use_b = Arc::new(AtomicBool::new(false));
+    let use_b_r = Arc::clone(&use_b);
+    let dns_cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig { capacity: 16, ttl: Duration::from_millis(2) }, move |host, _| {
+      if host == "rotate.cordis.test" {
+        Ok(vec![if use_b_r.load(Ordering::SeqCst) { IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)) } else { IpAddr::V4(Ipv4Addr::LOCALHOST) }])
+      } else {
+        Err(format!("unexpected host: {host}"))
+      }
+    });
+    let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).dns_cache(dns_cache)).unwrap();
+    let url = Url::parse(&format!("http://rotate.cordis.test:{port}/ping")).unwrap();
+    assert_eq!(fetch_text(&transport, url.clone(), direct_fetch_init(None, true, true, Some(true))).await, "ssrf-rot-a");
+    assert_eq!(fetch_text(&transport, url.clone(), direct_fetch_init(None, true, true, Some(true))).await, "ssrf-rot-a");
+    assert_eq!((srv_a.accepted_conns(), hits_a.load(Ordering::SeqCst)), (1, 2));
+
+    use_b.store(true, Ordering::SeqCst);
+    let wait_until = Instant::now() + Duration::from_millis(10);
+    while Instant::now() < wait_until {
+      tokio::task::yield_now().await;
+    }
+
+    assert_eq!(fetch_text(&transport, url.clone(), direct_fetch_init(None, true, true, Some(true))).await, "ssrf-rot-b");
+    assert_eq!(fetch_text(&transport, url, direct_fetch_init(None, true, true, Some(true))).await, "ssrf-rot-b");
+    assert_eq!((srv_a.accepted_conns(), hits_a.load(Ordering::SeqCst)), (1, 2), "warm socket on IP A must not be reused after DNS TTL rotation");
+    assert_eq!((srv_b.accepted_conns(), hits_b.load(Ordering::SeqCst)), (1, 2), "rotated IP B must dial immediately and reuse its isolated keep-alive socket");
+    transport.close();
+  });
+
   http_test!(upgrade_101_and_connection_upgrade_do_not_evict_other_hosts_in_shared_pool, {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let healthy_srv = spawn_keep_alive_server("healthy-ok").await;
@@ -220,102 +394,6 @@ mod ssrf_and_security {
         format!("GET http://{}/probe HTTP/1.1", srv_pb.addr()),
       ]
     );
-    ctx.fiber().dispose().await.unwrap();
-  });
-
-  http_test!(pinned_vs_unpinned_and_ssrf_dns_ttl_failover_isolate_targets, {
-    // 1. Mixing pinned and unpinned requests to the same host:port never reuses sockets across modes.
-    let (srv_a, srv_b) = (spawn_keep_alive_server("mode-a").await, spawn_keep_alive_server("mode-b").await);
-    let url = Url::parse(&format!("http://127.0.0.1:{}/probe", srv_a.addr().port())).unwrap();
-    let t1 = single_worker_transport();
-    assert_eq!(fetch_text(&t1, url.clone(), direct_fetch_init(None, false, false, Some(true))).await, "mode-a");
-    assert_eq!(fetch_text(&t1, url.clone(), direct_fetch_init(Some(vec![srv_b.addr()]), false, false, Some(true))).await, "mode-b");
-    assert_eq!(fetch_text(&t1, url.clone(), direct_fetch_init(None, false, false, Some(true))).await, "mode-a");
-    assert_eq!(fetch_text(&t1, url.clone(), direct_fetch_init(Some(vec![srv_b.addr()]), false, false, Some(true))).await, "mode-b");
-    assert_eq!((srv_a.accepted_conns(), srv_a.total_reqs.load(Ordering::SeqCst)), (1, 2));
-    assert_eq!((srv_b.accepted_conns(), srv_b.total_reqs.load(Ordering::SeqCst)), (1, 2));
-    t1.close();
-
-    // Reverse order: pinned first, then unpinned.
-    let (srv_c, srv_d) = (spawn_keep_alive_server("rev-c").await, spawn_keep_alive_server("rev-d").await);
-    let url_rev = Url::parse(&format!("http://127.0.0.1:{}/probe", srv_c.addr().port())).unwrap();
-    let t2 = single_worker_transport();
-    assert_eq!(fetch_text(&t2, url_rev.clone(), direct_fetch_init(Some(vec![srv_d.addr()]), false, false, Some(true))).await, "rev-d");
-    assert_eq!(fetch_text(&t2, url_rev.clone(), direct_fetch_init(None, false, false, Some(true))).await, "rev-c");
-    assert_eq!(fetch_text(&t2, url_rev.clone(), direct_fetch_init(Some(vec![srv_d.addr()]), false, false, Some(true))).await, "rev-d");
-    assert_eq!(fetch_text(&t2, url_rev, direct_fetch_init(None, false, false, Some(true))).await, "rev-c");
-    assert_eq!((srv_c.accepted_conns(), srv_c.total_reqs.load(Ordering::SeqCst)), (1, 2));
-    assert_eq!((srv_d.accepted_conns(), srv_d.total_reqs.load(Ordering::SeqCst)), (1, 2));
-    t2.close();
-
-    // 2. SSRF DNS TTL failover: warm keep-alive socket to IP A must not be reused when DNS rotates to IP B.
-    let dns_srv_a = spawn_raw_server_at("127.0.0.1:0", |mut sock| async move {
-      let mut leftover = Vec::new();
-      while read_http_request(&mut sock, &mut leftover).await.is_some() {
-        if write_http_ok(&mut sock, b"ssrf-ip-a", true).await.is_err() {
-          break;
-        }
-      }
-    })
-    .await
-    .unwrap();
-    let shared_port = dns_srv_a.port();
-    let dns_srv_b = spawn_raw_server_at(&format!("127.0.0.2:{shared_port}"), |mut sock| async move {
-      let mut leftover = Vec::new();
-      while read_http_request(&mut sock, &mut leftover).await.is_some() {
-        if write_http_ok(&mut sock, b"ssrf-ip-b", true).await.is_err() {
-          break;
-        }
-      }
-    })
-    .await
-    .unwrap();
-    let phase = Arc::new(AtomicUsize::new(0));
-    let phase_r = Arc::clone(&phase);
-    let dns_cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig { capacity: 16, ttl: Duration::from_nanos(1) }, move |_host, _port| {
-      if phase_r.load(Ordering::SeqCst) == 0 { Ok(vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]) } else { Ok(vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))]) }
-    });
-    let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).pin_ttl(Duration::from_secs(60)).dns_cache(dns_cache)).unwrap();
-    let ssrf_url = Url::parse(&format!("http://failover.cordis.test:{shared_port}/probe")).unwrap();
-    assert_eq!(fetch_text(&transport, ssrf_url.clone(), direct_fetch_init(None, true, true, Some(true))).await, "ssrf-ip-a");
-    assert_eq!(dns_srv_a.accepted_conns(), 1);
-    assert_eq!(dns_srv_b.accepted_conns(), 0);
-    // Rotate DNS to 127.0.0.2 after TTL expiry while 127.0.0.1 still has a warm keep-alive socket.
-    phase.store(1, Ordering::SeqCst);
-    assert_eq!(fetch_text(&transport, ssrf_url.clone(), direct_fetch_init(None, true, true, Some(true))).await, "ssrf-ip-b");
-    assert_eq!(fetch_text(&transport, ssrf_url, direct_fetch_init(None, true, true, Some(true))).await, "ssrf-ip-b");
-    assert_eq!(dns_srv_a.accepted_conns(), 1);
-    assert_eq!(dns_srv_b.accepted_conns(), 1, "rotated IP B must dial a fresh isolated connection and reuse it");
-    transport.close();
-  });
-
-  #[cfg(feature = "tls")]
-  http_test!(pinned_direct_https_and_connect_proxy_isolate_distinct_targets, {
-    use crate::common::tls_pki::{spawn_tls_keep_alive_server, test_tls_config};
-    use cordis_http::ProxyConfig;
-
-    let (tls_a, tls_b) = (spawn_tls_keep_alive_server("tls-backend-a").await, spawn_tls_keep_alive_server("tls-backend-b").await);
-    let url = format!("https://localhost:{}/probe", tls_a.port());
-    // 1. Direct HTTPS pinned-IP isolation.
-    let (ctx, http) = http_with_ntex(HttpConfig::default().with_tls(test_tls_config()), NtexTransportConfig::new().workers(1).tls(test_tls_config()));
-    for (addr, expected) in [(tls_a.addr(), "tls-backend-a"), (tls_b.addr(), "tls-backend-b"), (tls_a.addr(), "tls-backend-a"), (tls_b.addr(), "tls-backend-b")] {
-      assert_eq!(http.get(&url).pinned_addrs(vec![addr]).send().await.unwrap().text().await.unwrap(), expected);
-    }
-    assert_eq!(tls_a.accepted_conns(), 1, "direct HTTPS backend A must reuse its keep-alive socket");
-    assert_eq!(tls_b.accepted_conns(), 1, "direct HTTPS backend B must use an isolated keep-alive socket");
-    ctx.fiber().dispose().await.unwrap();
-
-    // 2. HTTPS CONNECT proxy pinned-IP isolation.
-    let (tls_pa, tls_pb) = (spawn_tls_keep_alive_server("connect-a").await, spawn_tls_keep_alive_server("connect-b").await);
-    let (proxy, connect_targets) = spawn_connect_proxy(None).await;
-    let (ctx, http) = http_with_ntex(HttpConfig::default().with_proxy(ProxyConfig::https(proxy.url())).with_tls(test_tls_config()), NtexTransportConfig::new().workers(1).tls(test_tls_config()));
-    let proxy_url = format!("https://localhost:{}/probe", tls_pa.port());
-    for (addr, expected) in [(tls_pa.addr(), "connect-a"), (tls_pb.addr(), "connect-b"), (tls_pa.addr(), "connect-a"), (tls_pb.addr(), "connect-b")] {
-      assert_eq!(http.get(&proxy_url).pinned_addrs(vec![addr]).send().await.unwrap().text().await.unwrap(), expected);
-    }
-    assert_eq!(tls_pa.accepted_conns(), 1);
-    assert_eq!(tls_pb.accepted_conns(), 1);
-    assert_eq!(*connect_targets.lock().unwrap(), vec![format!("CONNECT {} HTTP/1.1", tls_pa.addr()), format!("CONNECT {} HTTP/1.1", tls_pb.addr())]);
     ctx.fiber().dispose().await.unwrap();
   });
 

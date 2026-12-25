@@ -4370,17 +4370,12 @@ mod middleware_and_security {
   }
 
   #[tokio::test]
-  async fn outer_headers_tuple_overrides_typed_responses_and_short_circuits_on_inner_error() {
-    use cordis_server::http::sse::SseEvent;
-    use cordis_server::{Headers, IntoResponse, Json, Postcard, Redirect, Response, RouteOptions, Sse, StatusCode, typed_handler};
-    use serde::Serialize;
+  async fn outer_headers_tuple_overrides_inner_response_headers_and_short_circuits_on_error() {
+    use cordis_server::sse::SseEvent;
+    use cordis_server::{Headers, IntoResponse, Json, Postcard, Redirect, Response, Sse, typed_handler};
 
-    #[derive(Serialize)]
-    struct Payload {
-      ok: bool,
-    }
     struct FailingSerialize;
-    impl Serialize for FailingSerialize {
+    impl serde::Serialize for FailingSerialize {
       fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
         Err(serde::ser::Error::custom("forced serialization failure"))
       }
@@ -4392,8 +4387,12 @@ mod middleware_and_security {
         &ctx,
         "/json",
         typed_handler(|_| async {
-          let h = crate::common::hdrs(&[("content-type", "application/problem+json"), ("x-outer", "1")]);
-          (h, Json(Payload { ok: true }))
+          let mut h = Headers::new();
+          h.set("content-type", "application/problem+json");
+          h.append("vary", "Accept-Encoding");
+          h.append("vary", "Origin");
+          h.append("set-cookie", "outer=1; Path=/");
+          (h, Json(serde_json::json!({ "ok": true })))
         }),
         RouteOptions::new(),
       )
@@ -4403,8 +4402,8 @@ mod middleware_and_security {
         &ctx,
         "/postcard",
         typed_handler(|_| async {
-          let h = crate::common::hdrs(&[("content-type", "application/vnd.custom+postcard")]);
-          (h, Postcard(Payload { ok: true }))
+          let h = Headers::new().with("content-type", "application/vnd.cordis.custom+postcard");
+          (h, Postcard(42u32))
         }),
         RouteOptions::new(),
       )
@@ -4414,8 +4413,8 @@ mod middleware_and_security {
         &ctx,
         "/redirect",
         typed_handler(|_| async {
-          let h = crate::common::hdrs(&[("location", "/outer-dest"), ("cache-control", "no-store")]);
-          (h, Redirect::to("/inner-dest"))
+          let h = Headers::new().with("location", "/outer-target").with("x-redir", "1");
+          (h, Redirect::to("/inner-target"))
         }),
         RouteOptions::new(),
       )
@@ -4425,9 +4424,9 @@ mod middleware_and_security {
         &ctx,
         "/sse",
         typed_handler(|_| async {
-          let h = crate::common::hdrs(&[("cache-control", "no-store"), ("content-type", "text/event-stream; charset=utf-8")]);
-          let stream = futures_util::stream::iter(vec![Ok::<SseEvent, ServerError>(SseEvent::new().data("hi"))]);
-          (h, Sse::new(stream))
+          let h = Headers::new().with("cache-control", "no-store, max-age=0").with("content-type", "text/event-stream; charset=utf-8");
+          let ev = SseEvent::new().data("hello");
+          (h, Sse::new(futures_util::stream::iter([Ok::<_, ServerError>(ev)])))
         }),
         RouteOptions::new(),
       )
@@ -4437,51 +4436,64 @@ mod middleware_and_security {
         &ctx,
         "/nested",
         typed_handler(|_| async {
-          let mut inner_h = Headers::new().with("x-layer", "inner").with("x-keep", "inner-only");
-          inner_h.append("set-cookie", "a=1; Path=/");
-          let mut outer_h = Headers::new().with("x-layer", "outer").with("content-type", "application/vnd.nested+json");
-          outer_h.append("set-cookie", "b=2; Path=/");
-          (StatusCode::CREATED, (outer_h, (inner_h, Json(Payload { ok: true }))))
+          let mut outer = Headers::new();
+          outer.set("content-type", "application/vnd.outer+json");
+          outer.set("x-layer", "outer");
+          outer.append("set-cookie", "c=outer");
+          let mut inner = Headers::new();
+          inner.set("content-type", "application/vnd.inner+json");
+          inner.set("x-layer", "inner");
+          inner.set("x-inner-only", "kept");
+          inner.append("set-cookie", "c=inner");
+          (201u16, (outer, (inner, Json(serde_json::json!({ "nested": 1 })))))
         }),
         RouteOptions::new(),
       )
       .unwrap();
 
     let r_json = srv.inject(Request::get("/json")).await;
+    assert_eq!(r_json.status, 200);
     assert_eq!(r_json.headers.get_all("content-type"), vec!["application/problem+json"]);
-    assert_eq!(r_json.headers.get("x-outer"), Some("1"));
+    assert_eq!(r_json.headers.get_all("vary"), vec!["Accept-Encoding", "Origin"]);
+    assert_eq!(r_json.headers.get_all("set-cookie"), vec!["outer=1; Path=/"]);
+    assert_eq!(r_json.into_text().await.unwrap(), r#"{"ok":true}"#);
 
     let r_pc = srv.inject(Request::get("/postcard")).await;
-    assert_eq!(r_pc.headers.get_all("content-type"), vec!["application/vnd.custom+postcard"]);
+    assert_eq!(r_pc.status, 200);
+    assert_eq!(r_pc.headers.get_all("content-type"), vec!["application/vnd.cordis.custom+postcard"]);
 
     let r_redir = srv.inject(Request::get("/redirect")).await;
     assert_eq!(r_redir.status, 303);
-    assert_eq!(r_redir.headers.get_all("location"), vec!["/outer-dest"]);
-    assert_eq!(r_redir.headers.get("cache-control"), Some("no-store"));
+    assert_eq!(r_redir.headers.get_all("location"), vec!["/outer-target"]);
+    assert_eq!(r_redir.headers.get("x-redir"), Some("1"));
 
     let r_sse = srv.inject(Request::get("/sse")).await;
+    assert_eq!(r_sse.status, 200);
+    assert_eq!(r_sse.headers.get_all("cache-control"), vec!["no-store, max-age=0"]);
     assert_eq!(r_sse.headers.get_all("content-type"), vec!["text/event-stream; charset=utf-8"]);
-    assert_eq!(r_sse.headers.get_all("cache-control"), vec!["no-store"]);
-    assert_eq!(r_sse.into_text().await.unwrap(), "data: hi\n\n");
+    assert_eq!(r_sse.into_text().await.unwrap(), "data: hello\n\n");
 
     let r_nested = srv.inject(Request::get("/nested")).await;
     assert_eq!(r_nested.status, 201);
-    assert_eq!(r_nested.headers.get_all("content-type"), vec!["application/vnd.nested+json"]);
+    assert_eq!(r_nested.headers.get_all("content-type"), vec!["application/vnd.outer+json"]);
     assert_eq!(r_nested.headers.get_all("x-layer"), vec!["outer"]);
-    assert_eq!(r_nested.headers.get("x-keep"), Some("inner-only"));
-    assert_eq!(r_nested.headers.get_all("set-cookie"), vec!["a=1; Path=/", "b=2; Path=/"]);
+    assert_eq!(r_nested.headers.get("x-inner-only"), Some("kept"));
+    assert_eq!(r_nested.headers.get_all("set-cookie"), vec!["c=inner", "c=outer"]);
 
-    // Inner IntoResponse error must short-circuit without mutating Response headers.
-    let res_err = Response::new();
-    let outer = crate::common::hdrs(&[("x-should-not-apply", "1"), ("content-type", "application/problem+json")]);
-    assert!((outer, Json(FailingSerialize)).into_response(&res_err).is_err());
-    assert!(!res_err.has_header("x-should-not-apply"));
-    assert!(!res_err.has_header("content-type"));
-    assert!(!res_err.is_finalized());
+    // Inner error must short-circuit without mutating pre-existing Response headers.
+    let res_json_err = Response::new();
+    res_json_err.set_header("x-existing", "untouched");
+    let outer_err = Headers::new().with("x-existing", "clobbered").with("x-leaked", "bad");
+    assert!((outer_err.clone(), Json(FailingSerialize)).into_response(&res_json_err).is_err());
+    assert_eq!(res_json_err.header("x-existing").as_deref(), Some("untouched"));
+    assert!(!res_json_err.has_header("x-leaked"));
+    assert!(!res_json_err.is_finalized());
 
     let res_redir_err = Response::new();
-    assert!((crate::common::hdrs(&[("x-should-not-apply", "1")]), Redirect::to("")).into_response(&res_redir_err).is_err());
-    assert!(!res_redir_err.has_header("x-should-not-apply"));
+    res_redir_err.set_header("x-existing", "untouched");
+    assert!((outer_err, Redirect::with_status(200, "/invalid")).into_response(&res_redir_err).is_err());
+    assert_eq!(res_redir_err.header("x-existing").as_deref(), Some("untouched"));
+    assert!(!res_redir_err.has_header("x-leaked"));
     assert!(!res_redir_err.is_finalized());
   }
 

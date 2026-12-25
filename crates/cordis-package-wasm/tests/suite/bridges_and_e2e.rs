@@ -475,7 +475,7 @@ async fn byte_bus_kv_rpc_concurrent_pool_and_payload_overflow() {
   let wasm = guest_wasm_bytes();
   let sig = sign_wasm_artifact(kp.secret_key(), wasm, Some("kv-guest".into()), None).unwrap();
   let mut limits = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
-  limits.max_concurrent_instances = 4;
+  limits.max_concurrent_instances = Some(4);
   let loader = WasmPluginLoader::new(limits).unwrap().with_trusted_key(kp.public_key().clone()).with_allowed_inject([SERVICE_KV]).with_allowed_provides(["kv_client"]);
   let manifest = with_inline_sig(&kp, wasm, WasmPluginManifest::new("kv-guest").with_inject([SERVICE_KV]).with_allowed_provides(["kv_client"]));
   let (fiber, handle, _) =
@@ -745,7 +745,7 @@ async fn byte_bus_reentrancy_dispose_cancellation_and_emit_fail_closed() {
     )
     .unwrap();
   let mut lim = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
-  lim.max_concurrent_instances = 1;
+  lim.max_concurrent_instances = Some(1);
   lim.max_call_duration = None;
   let l_disp = WasmPluginLoader::new(lim).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["dispose_svc"]);
   let (f_disp, h_disp, _) = mount_e2e(
@@ -1554,7 +1554,7 @@ async fn byte_bus_kv_pagination_cas_and_batch_e2e() {
   let wasm = guest_wasm_bytes();
   let sig = sign_wasm_artifact(kp.secret_key(), wasm, Some("kv-e2e".into()), None).unwrap();
   let mut limits = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
-  limits.max_concurrent_instances = 4;
+  limits.max_concurrent_instances = Some(4);
   let loader = WasmPluginLoader::new(limits).unwrap().with_trusted_key(kp.public_key().clone()).with_allowed_inject([SERVICE_KV]).with_allowed_provides(["kv_e2e"]).with_allowed_kv_stores(["app"]);
   let manifest = with_inline_sig(&kp, wasm, WasmPluginManifest::new("kv-e2e").with_inject([SERVICE_KV]).with_allowed_provides(["kv_e2e"]).with_allowed_kv_stores(["app"]));
   let (fiber, handle, _) =

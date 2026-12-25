@@ -633,7 +633,7 @@ async fn enforces_event_hop_payload_subscription_caps_queue_overflow_and_trap_re
       })),
     )
     .unwrap();
-  let p_loader = WasmPluginLoader::new(WasmResourceLimits { max_concurrent_instances: 2, max_subscriptions: 1, ..Default::default() })
+  let p_loader = WasmPluginLoader::new(WasmResourceLimits { max_concurrent_instances: Some(2), max_subscriptions: 1, ..Default::default() })
     .unwrap()
     .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
     .with_allowed_events(["topic:resilient"]);
@@ -729,7 +729,7 @@ async fn wasi_stdio_forwarding_trap_excerpts_caps_env_args_clocks_and_linker_iso
   f_fl.dispose().await.unwrap();
 
   let pool_sink = TestLogSink::default();
-  let pool_loader = WasmPluginLoader::new(WasmResourceLimits { max_stdio_bytes: 16 * 1024, max_concurrent_instances: 1, wasi_allow_stdout: true, wasi_allow_stderr: true, ..Default::default() })
+  let pool_loader = WasmPluginLoader::new(WasmResourceLimits { max_stdio_bytes: 16 * 1024, max_concurrent_instances: Some(1), wasi_allow_stdout: true, wasi_allow_stderr: true, ..Default::default() })
     .unwrap()
     .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
     .with_log_sink(pool_sink.sink());
@@ -751,7 +751,7 @@ async fn wasi_stdio_forwarding_trap_excerpts_caps_env_args_clocks_and_linker_iso
   f_ps.dispose().await.unwrap();
 
   let zero_sink = TestLogSink::default();
-  let zero_loader = WasmPluginLoader::new(WasmResourceLimits { max_stdio_bytes: 0, max_concurrent_instances: 1, wasi_allow_stdout: true, wasi_allow_stderr: true, ..Default::default() })
+  let zero_loader = WasmPluginLoader::new(WasmResourceLimits { max_stdio_bytes: 0, max_concurrent_instances: Some(1), wasi_allow_stdout: true, wasi_allow_stderr: true, ..Default::default() })
     .unwrap()
     .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
     .with_log_sink(zero_sink.sink());

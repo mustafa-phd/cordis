@@ -141,16 +141,18 @@ impl HttpHeaders {
           map.remove(k);
         }
       }
-      other.map.iter().for_each(|(k, v)| {
+      for (k, v) in other.map.iter() {
         map.append(k.clone(), v.clone());
-      });
+      }
     }
     #[cfg(target_arch = "wasm32")]
-    for (k, vs) in other.map.iter() {
-      if k == "set-cookie" {
-        map.entry(k.clone()).or_default().extend(vs.iter().cloned());
-      } else {
-        map.insert(k.clone(), vs.clone());
+    {
+      for (k, vs) in other.map.iter() {
+        if k == "set-cookie" {
+          map.entry(k.clone()).or_default().extend(vs.iter().cloned());
+        } else {
+          map.insert(k.clone(), vs.clone());
+        }
       }
     }
   }

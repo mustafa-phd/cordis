@@ -1,7 +1,7 @@
 use crate::cli::{BuildOptions, CliOutputOptions, validate_wasm_build_target};
 use crate::commands::{CheckStatus, DoctorCheck};
 use crate::config::{WorkerConfig, extract_plugin_builds, resolve_config_sync};
-use crate::env::{CliEnvResult, EnvLoadOptions, is_dangerous_env_key, load_cli_env_for_config};
+use crate::env::{CliEnvResult, EnvLoadOptions, is_dangerous_env_key, load_cli_env_for_config, resolve_base_process_env};
 use crate::runtime::{WatchDebouncer, next_debounced_batch};
 use crate::signing::{
   BuildRunOptions, PluginBuildConfig, PluginPolicyError, PluginToolchain, load_secret_key, load_trust_store_from_paths_with_fallback, resolve_wasm_signing_plugin_name,
@@ -267,16 +267,13 @@ pub struct BuildExec<'a> {
   pub output: CliOutputOptions,
 }
 pub async fn run_build(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl std::future::Future<Output = ()>) -> BuildResult<i32> {
-  let owned_env;
-  let env = match exec.cli_env {
-    Some(e) => e,
-    None => {
-      owned_env = load_env_async(&opts.path, &opts.env, exec.process_env).await?;
-      &owned_env
-    }
+  let base_process_env = resolve_base_process_env(exec.process_env, exec.cli_env);
+  let mut current_env = match exec.cli_env {
+    Some(e) => e.clone(),
+    None => load_env_async(&opts.path, &opts.env, Some(&base_process_env)).await?,
   };
   let (env_prefix, config_overrides, output) = (opts.env.env_prefix.as_deref(), opts.config_overrides.as_slice(), exec.output);
-  let (mut specs, key) = prepare_builds_async(&opts.path, &opts.build, env, env_prefix, config_overrides).await?;
+  let (mut specs, key) = prepare_builds_async(&opts.path, &opts.build, &current_env, env_prefix, config_overrides).await?;
   if !opts.plugins.is_empty() {
     let selected = select_plugin_ids(&specs, &opts.plugins, &opts.path)?;
     specs.retain(|s| selected.contains(s.id.as_str()));
@@ -297,7 +294,7 @@ pub async fn run_build(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl 
     }
     Ok(())
   };
-  let sum = build_all_plugins_with_signing_and_env(&specs, opts.build.jobs, key.clone(), Some(env.loaded.env.as_map())).await;
+  let sum = build_all_plugins_with_signing_and_env(&specs, opts.build.jobs, key.clone(), Some(current_env.loaded.env.as_map())).await;
   emit(&sum)?;
   if !opts.watch {
     return Ok(i32::from(!sum.all_succeeded()));
@@ -313,30 +310,21 @@ pub async fn run_build(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl 
     };
     let overflowed = batch.overflowed || wctx.overflow.swap(false, Ordering::AcqRel);
     let mut dirty = Vec::new();
-    if let Some((new_specs, new_ws, changed)) = crate::dev::reload_and_rewatch_specs(
-      &batch.items,
-      overflowed,
-      &opts.path,
-      &opts.build,
-      &opts.env,
-      env.loaded.env.as_map(),
-      config_overrides,
-      &opts.plugins,
-      &wctx.fs,
-      wctx.fs_debounce_ms,
-      &wctx.tx,
-      &wctx.overflow,
-      &specs,
+    if let Some(reloaded) = crate::dev::reload_and_rewatch_specs(
+      &batch.items, overflowed, &opts.path, &opts.build, &opts.env, &base_process_env, config_overrides, &opts.plugins, &wctx.fs, wctx.fs_debounce_ms, &wctx.tx, &wctx.overflow, &specs,
       "cordis build --watch",
     )
     .await
     {
-      (specs, wctx.plugin_ws) = (new_specs, new_ws);
-      dirty.extend(changed);
+      current_env = reloaded.env;
+      if let Some((new_specs, new_ws, changed)) = reloaded.specs {
+        (specs, wctx.plugin_ws) = (new_specs, new_ws);
+        dirty.extend(changed);
+      }
     }
     crate::dev::collect_dirty_specs(&specs, &batch.items, overflowed, &mut dirty);
     if !dirty.is_empty() {
-      emit(&build_all_plugins_with_signing_and_env(&dirty, opts.build.jobs, key.clone(), Some(env.loaded.env.as_map())).await)?;
+      emit(&build_all_plugins_with_signing_and_env(&dirty, opts.build.jobs, key.clone(), Some(current_env.loaded.env.as_map())).await)?;
     }
   }
   drop(wctx);

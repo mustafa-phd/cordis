@@ -437,6 +437,49 @@ mod unit {
     use cordis_http::config::{from_postcard_bytes, to_postcard_bytes};
 
     #[test]
+    fn override_from_replaces_keys_preserves_multi_value_and_set_cookie_and_handles_empty() {
+      // Empty fast paths
+      let mut empty = HttpHeaders::new();
+      let mut src = HttpHeaders::new();
+      src.set("content-type", "application/problem+json");
+      src.append("vary", "Accept-Encoding");
+      src.append("vary", "Origin");
+      src.append("set-cookie", "a=1; Path=/");
+      empty.override_from(&HttpHeaders::new());
+      assert!(empty.is_empty());
+      empty.override_from(&src);
+      assert_eq!(empty.get("content-type"), Some("application/problem+json"));
+      assert_eq!(empty.get_all("vary"), vec!["Accept-Encoding", "Origin"]);
+      assert_eq!(empty.get_all("set-cookie"), vec!["a=1; Path=/"]);
+
+      // Non-empty base overridden by non-empty other
+      let mut base = HttpHeaders::new();
+      base.set("content-type", "application/json");
+      base.set("x-keep", "stay");
+      base.append("vary", "User-Agent");
+      base.append("vary", "Accept-Language");
+      base.append("set-cookie", "inner=1; Path=/");
+
+      let mut outer = HttpHeaders::new();
+      outer.set("Content-Type", "application/vnd.custom+json");
+      outer.set("x-added", "new");
+      outer.append("Vary", "Accept-Encoding");
+      outer.append("Vary", "Origin");
+      outer.append("Set-Cookie", "outer1=2; Path=/");
+      outer.append("Set-Cookie", "outer2=3; Path=/");
+
+      base.override_from(&HttpHeaders::new());
+      assert_eq!(base.get("content-type"), Some("application/json"));
+
+      base.override_from(&outer);
+      assert_eq!(base.get_all("content-type"), vec!["application/vnd.custom+json"]);
+      assert_eq!(base.get("x-keep"), Some("stay"));
+      assert_eq!(base.get("x-added"), Some("new"));
+      assert_eq!(base.get_all("vary"), vec!["Accept-Encoding", "Origin"]);
+      assert_eq!(base.get_all("set-cookie"), vec!["inner=1; Path=/", "outer1=2; Path=/", "outer2=3; Path=/"]);
+    }
+
+    #[test]
     fn shared_arc_delta_overlay_set_append_remove_eq_and_serde() {
       let mut base = HttpHeaders::new();
       for (k, v) in [("X-Base", "v1"), ("X-Remove", "gone"), ("X-Keep", "stay")] {
@@ -1204,41 +1247,6 @@ mod client_and_requests {
       .await;
       (srv, rx)
     }
-
-    http_test!(headers_override_from_replaces_keys_preserves_multi_values_set_cookie_and_fast_paths, {
-      // 1. Empty other is a no-op.
-      let mut base = HttpHeaders::new().with("content-type", "application/json");
-      base.override_from(&HttpHeaders::new());
-      assert_eq!(base.get_all("content-type"), vec!["application/json"]);
-
-      // 2. Empty self takes other via fast path.
-      let mut empty = HttpHeaders::new();
-      let mut incoming = HttpHeaders::new().with("content-type", "application/problem+json");
-      incoming.append("vary", "origin");
-      incoming.append("vary", "accept-encoding");
-      incoming.append("set-cookie", "outer=1; Path=/");
-      empty.override_from(&incoming);
-      assert_eq!(empty.get_all("content-type"), vec!["application/problem+json"]);
-      assert_eq!(empty.get_all("vary"), vec!["origin", "accept-encoding"]);
-      assert_eq!(empty.get_all("set-cookie"), vec!["outer=1; Path=/"]);
-
-      // 3. Non-empty self: colliding non-set-cookie keys are replaced (preserving multi-values in other),
-      //    set-cookie is preserved & appended, and non-colliding keys in self are preserved.
-      let mut dst = HttpHeaders::new().with("content-type", "application/json").with("x-keep", "yes");
-      dst.append("vary", "accept");
-      dst.append("set-cookie", "inner=1; Path=/");
-      let mut src = HttpHeaders::new().with("Content-Type", "application/problem+json");
-      src.append("Vary", "origin");
-      src.append("Vary", "accept-encoding");
-      src.append("Set-Cookie", "outer=2; Path=/");
-      src.append("Set-Cookie", "outer=3; Path=/");
-      dst.override_from(&src);
-
-      assert_eq!(dst.get_all("content-type"), vec!["application/problem+json"]);
-      assert_eq!(dst.get_all("vary"), vec!["origin", "accept-encoding"]);
-      assert_eq!(dst.get_all("set-cookie"), vec!["inner=1; Path=/", "outer=2; Path=/", "outer=3; Path=/"]);
-      assert_eq!(dst.get_all("x-keep"), vec!["yes"]);
-    });
 
     http_test!(multi_value_headers_patch_merge_postcard_and_transport, {
       // 1. HeaderPatch::append / set / omit & HttpHeaders multi-value operations + postcard round-trip

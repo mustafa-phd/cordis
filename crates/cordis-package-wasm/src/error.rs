@@ -1,5 +1,5 @@
 use cordis_core::CoreError;
-use cordis_integrity::Blake3Hash;
+use cordis_integrity::{Blake3Hash, KeyRoles};
 use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -108,6 +108,7 @@ define_wasm_host_error! {
   InvalidSignatureEnvelope { reason: String } => Self::InvalidSignatureEnvelope { reason } => write!(f, "invalid ML-DSA-65 signature envelope: {reason}");
   RevokedKey { key_id: Blake3Hash } => Self::RevokedKey { key_id } => write!(f, "revoked ML-DSA-65 signing key: {key_id}");
   UntrustedKey { key_id: Blake3Hash } => Self::UntrustedKey { key_id } => write!(f, "untrusted ML-DSA-65 signing key: {key_id}");
+  UnauthorizedKeyRole { key_id: Blake3Hash, required: KeyRoles, actual: KeyRoles } => Self::UnauthorizedKeyRole { key_id, required, actual } => write!(f, "ML-DSA-65 signing key {key_id} lacks required role {required} (has {actual})");
   SignatureNotYetValid { key_id: Blake3Hash, not_before: u64, now: u64 } => Self::SignatureNotYetValid { key_id, not_before, now } => write!(f, "ML-DSA-65 signature for key {key_id} is not yet valid: not_before {not_before}, now {now}");
   SignatureExpired { key_id: Blake3Hash, expires_at: u64, now: u64 } => Self::SignatureExpired { key_id, expires_at, now } => write!(f, "ML-DSA-65 signature for key {key_id} is expired: expires_at {expires_at}, now {now}");
   DigestMismatch { expected: Blake3Hash, actual: Blake3Hash } => Self::DigestMismatch { expected, actual } => write!(f, "BLAKE3 artifact digest mismatch: expected {expected}, got {actual}");

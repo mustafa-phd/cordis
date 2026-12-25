@@ -444,6 +444,7 @@ struct StreamingBodyInner {
 impl Drop for StreamingBodyInner {
   fn drop(&mut self) {
     self.cancel_body.cancel();
+    let _ = lock(&self._permit).take();
   }
 }
 
@@ -475,6 +476,7 @@ impl Pollable for StreamingWasiInputStream {
             let Some(next) = self.bytes_read.checked_add(chunk.len()).filter(|&n| n <= self.inner.max_bytes) else {
               self.failed = true;
               self.inner.cancel_body.cancel();
+              let _ = lock(&self.inner._permit).take();
               return;
             };
             self.bytes_read = next;
@@ -483,11 +485,13 @@ impl Pollable for StreamingWasiInputStream {
           }
           Ok(None) => {
             self.eof = true;
+            let _ = lock(&self.inner._permit).take();
             return;
           }
           Ok(Some(Err(_))) | Err(_) => {
             self.failed = true;
             self.inner.cancel_body.cancel();
+            let _ = lock(&self.inner._permit).take();
             return;
           }
         }
@@ -714,15 +718,17 @@ pub struct WasiHttpFutureIncomingResponse {
   rx: Option<oneshot::Receiver<Result<IncomingResponseData, ErrorCode>>>,
   ready_result: Option<Result<IncomingResponseData, ErrorCode>>,
   abort_handle: Option<tokio::task::AbortHandle>,
+  permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
   taken: bool,
 }
 
 impl Drop for WasiHttpFutureIncomingResponse {
   fn drop(&mut self) {
-    if !self.taken
-      && let Some(handle) = self.abort_handle.take()
-    {
-      handle.abort();
+    if !self.taken {
+      if let Some(handle) = self.abort_handle.take() {
+        handle.abort();
+      }
+      let _ = lock(&self.permit).take();
     }
   }
 }
@@ -742,7 +748,10 @@ impl Pollable for WasiHttpFutureIncomingResponse {
       if let Some(rx) = self.rx.as_mut() {
         let res = match rx.await {
           Ok(res) => res,
-          Err(_) => Err(ErrorCode::HttpResponseIncomplete),
+          Err(_) => {
+            let _ = lock(&self.permit).take();
+            Err(ErrorCode::HttpResponseIncomplete)
+          }
         };
         self.rx = None;
         self.abort_handle = None;
@@ -1286,6 +1295,7 @@ impl wasi::http::types::HostFutureIncomingResponse for WasmStoreState {
           }
           Err(oneshot::error::TryRecvError::Empty) => return Ok(None),
           Err(oneshot::error::TryRecvError::Closed) => {
+            let _ = lock(&fut.permit).take();
             fut.ready_result = Some(Err(ErrorCode::HttpResponseIncomplete));
             fut.rx = None;
             fut.abort_handle = None;
@@ -1480,9 +1490,10 @@ impl wasi::http::outgoing_handler::Host for WasmStoreState {
         tx.send(Ok(IncomingResponseData { status, headers, body: StreamingBodyInner { stream: body_stream, cancel_body, max_bytes: max_resp_bytes, between_bytes_timeout, _permit: task_permit } }));
     });
     let abort_handle = join.abort_handle();
+    let future_permit = Arc::clone(&shared_permit);
     self.wasi_http_tasks.register(abort_handle.clone(), shared_permit);
 
-    let fut = WasiHttpFutureIncomingResponse { rx: Some(rx), ready_result: None, abort_handle: Some(abort_handle), taken: false };
+    let fut = WasiHttpFutureIncomingResponse { rx: Some(rx), ready_result: None, abort_handle: Some(abort_handle), permit: future_permit, taken: false };
     Ok(Ok(self.push_http(fut)?))
   }
 }
