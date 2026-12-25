@@ -1,9 +1,10 @@
 mod dispatch;
 mod ntex;
 
+use crate::extract::Handler;
 use crate::protocol::*;
 use crate::request::{AppStateMap, Request, RoutePath};
-use crate::response::{HttpResponseData, IntoResponse, Response};
+use crate::response::{HttpResponseData, Response};
 use crate::router::{PrefixIndex, RouteTable, prefix_from_path};
 #[cfg(feature = "tls")]
 use crate::tls::build_ntex_tls_server_config;
@@ -35,11 +36,11 @@ pub type HttpMiddleware = Arc<dyn Fn(Request, Response, RouteNext) -> RouteOut +
 impl_delegators! {
   /// Wraps a plain async `(Request, Response) -> Result<(), ServerError>` function or closure into an `HttpMiddleware`.
   pub fn async_handler[F, Fut](f: F) -> HttpMiddleware where [F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static] => Arc::new(move |req, res, _| { let fut = f(req, res); Box::pin(async move { fut.await.map(|()| None) }) });
-  /// Wraps a typed async `(Request) -> R` handler where `R: IntoResponse` into an `HttpMiddleware`.
-  pub fn typed_handler[F, Fut, R](f: F) -> HttpMiddleware where [F: Fn(Request) -> Fut + Send + Sync + 'static, Fut: Future<Output = R> + Send + 'static, R: IntoResponse] => Arc::new(move |req, res, _| { let fut = f(req); Box::pin(async move { fut.await.into_response(&res)?; Ok(None) }) });
+  /// Wraps a typed async handler implementing [`Handler`] into an `HttpMiddleware`.
+  pub fn typed_handler[H, T](h: H) -> HttpMiddleware where [H: Handler<T>] => { let h = Arc::new(h); Arc::new(move |req, res, _| Arc::clone(&h).call(req, res)) };
   /// Wraps an async `(Request, Response, RouteNext) -> Result<Option<HttpResponseData>, ServerError>` function or closure into an `HttpMiddleware`.
   pub fn async_middleware[F, Fut](f: F) -> HttpMiddleware where [F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static] => Arc::new(move |req, res, next| Box::pin(f(req, res, next)));
-  fn run_mw_chain[F](mws: Arc<[HttpMiddleware]>, req: Request, res: Response, terminal: F) -> RouteOut where [F: Fn(Request, Response) -> RouteOut + Send + Sync + 'static] => run_mw_step(Arc::new(MwChain { mws, req, res, terminal }), 0);
+  pub(super) fn run_mw_chain[F](mws: Arc<[HttpMiddleware]>, req: Request, res: Response, terminal: F) -> RouteOut where [F: Fn(Request, Response) -> RouteOut + Send + Sync + 'static] => run_mw_step(Arc::new(MwChain { mws, req, res, terminal }), 0);
 }
 
 struct MwChain<F> {
@@ -277,12 +278,12 @@ macro_rules! impl_route_methods {
     where F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static {
       self.$regh($($cp,)? m, p, async_handler(h), o, hooks)
     }
-    pub fn handle<F, Fut, R>(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, h: F) -> RouteRes
-    where F: Fn(Request) -> Fut + Send + Sync + 'static, Fut: Future<Output = R> + Send + 'static, R: IntoResponse {
+    pub fn handle<H, T>(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, h: H) -> RouteRes
+    where H: Handler<T> {
       self.handle_with_options($($cp,)? m, p, RouteOptions::new(), h)
     }
-    pub fn handle_with_options<F, Fut, R>(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, o: RouteOptions, h: F) -> RouteRes
-    where F: Fn(Request) -> Fut + Send + Sync + 'static, Fut: Future<Output = R> + Send + 'static, R: IntoResponse {
+    pub fn handle_with_options<H, T>(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, o: RouteOptions, h: H) -> RouteRes
+    where H: Handler<T> {
       self.$reg($($cp,)? m, p, typed_handler(h), o)
     }
     impl_route_methods!(@verbs ($($ca: $ct,)?) ($($cp,)?) $reg:

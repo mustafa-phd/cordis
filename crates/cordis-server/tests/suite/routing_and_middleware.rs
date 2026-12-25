@@ -4171,17 +4171,17 @@ async fn typed_into_response_wrappers_axum_style_ergonomics() {
   }
 
   let (ctx, srv) = in_mem(ServerConfig::default());
-  srv.handle(&ctx, "GET", "/text", |_| async { Text("hello-text") }).unwrap();
-  srv.handle(&ctx, "GET", "/html", |_| async { Html("<h1>hi</h1>") }).unwrap();
+  srv.handle(&ctx, "GET", "/text", |_: Request| async { Text("hello-text") }).unwrap();
+  srv.handle(&ctx, "GET", "/html", |_: Request| async { Html("<h1>hi</h1>") }).unwrap();
   #[cfg(feature = "json")]
   srv
-    .handle(&ctx, "GET", "/json/:id", |req| async move {
+    .handle(&ctx, "GET", "/json/:id", |req: Request| async move {
       let id: u32 = req.param_as("id")?;
       Ok::<_, ServerError>((StatusCode::CREATED, Json(Item { id, name: "widget".into() })))
     })
     .unwrap();
   typed_get(&srv, &ctx, "/nocontent", |_| async { StatusCode::NO_CONTENT });
-  srv.group(&ctx, "/api").handle("GET", "/hdr", |_| async { (hdrs(&[("x-custom", "yes")]), (202u16, Text("accepted"))) }).unwrap();
+  srv.group(&ctx, "/api").handle("GET", "/hdr", |_: Request| async { (hdrs(&[("x-custom", "yes")]), (202u16, Text("accepted"))) }).unwrap();
   #[cfg(feature = "json")]
   srv
     .on(&ctx, "GET", "/res-send", |_, res| async move {
@@ -4228,16 +4228,16 @@ async fn typed_postcard_and_redirect_into_response_wrappers_and_validation() {
   }
 
   let (ctx, srv) = start_no_comp().await;
-  srv.handle(&ctx, "GET", "/postcard", |_| async { Postcard(WireItem { id: 42, label: "wire".into() }) }).unwrap();
-  srv.handle(&ctx, "GET", "/postcard-created", |_| async { (StatusCode::CREATED, Postcard(WireItem { id: 7, label: "created".into() })) }).unwrap();
+  srv.handle(&ctx, "GET", "/postcard", |_: Request| async { Postcard(WireItem { id: 42, label: "wire".into() }) }).unwrap();
+  srv.handle(&ctx, "GET", "/postcard-created", |_: Request| async { (StatusCode::CREATED, Postcard(WireItem { id: 7, label: "created".into() })) }).unwrap();
   typed_get(&srv, &ctx, "/postcard-err", |_| async { Postcard(FailingSerialize("postcard serialize boom")) });
-  srv.handle(&ctx, "GET", "/redir-to", |_| async { Redirect::to("/dest") }).unwrap();
-  srv.handle(&ctx, "GET", "/redir-temp", |_| async { Redirect::temporary("/temp") }).unwrap();
-  srv.handle(&ctx, "GET", "/redir-perm", |_| async { Redirect::permanent("/perm") }).unwrap();
-  srv.handle(&ctx, "GET", "/redir-found", |_| async { Redirect::with_status(302, "/found") }).unwrap();
-  srv.handle(&ctx, "GET", "/redir-hdr", |_| async { (hdrs(&[("x-redir", "1")]), Redirect::to("/with-hdr")) }).unwrap();
-  srv.handle(&ctx, "GET", "/redir-bad-status", |_| async { Redirect::with_status(200, "/nope") }).unwrap();
-  srv.handle(&ctx, "GET", "/redir-bad-loc", |_| async { Redirect::to("/bad\r\nX-Evil: 1") }).unwrap();
+  srv.handle(&ctx, "GET", "/redir-to", |_: Request| async { Redirect::to("/dest") }).unwrap();
+  srv.handle(&ctx, "GET", "/redir-temp", |_: Request| async { Redirect::temporary("/temp") }).unwrap();
+  srv.handle(&ctx, "GET", "/redir-perm", |_: Request| async { Redirect::permanent("/perm") }).unwrap();
+  srv.handle(&ctx, "GET", "/redir-found", |_: Request| async { Redirect::with_status(302, "/found") }).unwrap();
+  srv.handle(&ctx, "GET", "/redir-hdr", |_: Request| async { (hdrs(&[("x-redir", "1")]), Redirect::to("/with-hdr")) }).unwrap();
+  srv.handle(&ctx, "GET", "/redir-bad-status", |_: Request| async { Redirect::with_status(200, "/nope") }).unwrap();
+  srv.handle(&ctx, "GET", "/redir-bad-loc", |_: Request| async { Redirect::to("/bad\r\nX-Evil: 1") }).unwrap();
 
   for (path, status, expected) in [("/postcard", 200u16, WireItem { id: 42, label: "wire".into() }), ("/postcard-created", 201, WireItem { id: 7, label: "created".into() })] {
     let pc = send_get(&srv, path).await;
@@ -4498,9 +4498,9 @@ async fn force_close_response_and_server_shutdown_close_keep_alive_connections()
     c.force_close_connections = ForceCloseConnections::Force;
   })
   .await;
-  srv.handle(&ctx, "GET", "/stay", |_| async { HttpResponseData::text(200, "stay") }).unwrap();
+  srv.handle(&ctx, "GET", "/stay", |_: Request| async { HttpResponseData::text(200, "stay") }).unwrap();
   srv
-    .handle(&ctx, "GET", "/force-close", |_| async {
+    .handle(&ctx, "GET", "/force-close", |_: Request| async {
       let mut r = HttpResponseData::text(200, "bye");
       r.force_close = true;
       r

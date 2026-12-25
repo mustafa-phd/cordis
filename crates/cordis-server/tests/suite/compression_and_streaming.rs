@@ -259,7 +259,7 @@ async fn sse_wrapper_and_json_data_over_typed_handlers() {
 
   let (ctx, server) = start_no_comp().await;
   server
-    .handle(&ctx, "GET", "/typed-sse", |_| async {
+    .handle(&ctx, "GET", "/typed-sse", |_: cordis_server::Request| async {
       let ev1 = SseEvent::new().event("tick")?.id("1")?.json_data(Tick { seq: 1, msg: "alpha".into() })?;
       let ev2 = SseEvent::new().event("tick")?.id("2")?.json_data(Tick { seq: 2, msg: "beta".into() })?;
       Ok::<_, ServerError>(Sse::new(stream::iter([Ok::<_, ServerError>(ev1), Ok(ev2)])))
@@ -2697,23 +2697,23 @@ async fn static_slice_shared_bytes_sse_native_body_and_single_chunk_inline_stati
   // Register typed IntoResponse routes exercising &'static [u8], &'static str, Vec<u8>, shared Bytes, NativeBytes, and SSE NativeBody.
   let shared = Bytes::from_static(b"shared-bytes-refcount-gt-1");
   let shared_clone = shared.clone();
-  app.server.handle(&app.ctx, "GET", "/static-bytes", |_| async { &b"static-slice-payload"[..] }).unwrap();
-  app.server.handle(&app.ctx, "GET", "/static-bytes-empty", |_| async { &b""[..] }).unwrap();
-  app.server.handle(&app.ctx, "GET", "/static-str", |_| async { "static-str-payload" }).unwrap();
-  app.server.handle(&app.ctx, "GET", "/static-str-empty", |_| async { "" }).unwrap();
+  app.server.handle(&app.ctx, "GET", "/static-bytes", |_: cordis_server::Request| async { &b"static-slice-payload"[..] }).unwrap();
+  app.server.handle(&app.ctx, "GET", "/static-bytes-empty", |_: cordis_server::Request| async { &b""[..] }).unwrap();
+  app.server.handle(&app.ctx, "GET", "/static-str", |_: cordis_server::Request| async { "static-str-payload" }).unwrap();
+  app.server.handle(&app.ctx, "GET", "/static-str-empty", |_: cordis_server::Request| async { "" }).unwrap();
   app
     .server
-    .handle(&app.ctx, "GET", "/static-str-custom-ct", |_| async {
+    .handle(&app.ctx, "GET", "/static-str-custom-ct", |_: cordis_server::Request| async {
       let mut h = Headers::new();
       h.set_str("content-type", "text/csv; charset=utf-8");
       (h, "a,b\n1,2\n")
     })
     .unwrap();
-  app.server.handle(&app.ctx, "GET", "/vec-bytes", |_| async { b"vec-owned-payload".to_vec() }).unwrap();
-  app.server.handle(&app.ctx, "GET", "/vec-empty", |_| async { Vec::<u8>::new() }).unwrap();
+  app.server.handle(&app.ctx, "GET", "/vec-bytes", |_: cordis_server::Request| async { b"vec-owned-payload".to_vec() }).unwrap();
+  app.server.handle(&app.ctx, "GET", "/vec-empty", |_: cordis_server::Request| async { Vec::<u8>::new() }).unwrap();
   app
     .server
-    .handle(&app.ctx, "GET", "/shared-bytes", move |_| {
+    .handle(&app.ctx, "GET", "/shared-bytes", move |_: cordis_server::Request| {
       let b = shared_clone.clone();
       async move { b }
     })
@@ -2779,7 +2779,7 @@ async fn native_bytes_into_response_and_native_compression_paths() {
   // 1. Typed handler returning NativeBytes directly (IntoResponse for NativeBytes)
   let pn1 = payload_native.clone();
   server
-    .handle(&ctx, "GET", "/into-native", move |_| {
+    .handle(&ctx, "GET", "/into-native", move |_: cordis_server::Request| {
       let b = pn1.clone();
       async move {
         let mut h = cordis_server::Headers::new();
@@ -2790,9 +2790,9 @@ async fn native_bytes_into_response_and_native_compression_paths() {
     .unwrap();
 
   // 2. Empty NativeBytes (200, 204, 304) emits no spurious body chunks
-  server.handle(&ctx, "GET", "/into-native-empty", |_| async { NativeBytes::new() }).unwrap();
-  server.handle(&ctx, "GET", "/into-native-204", |_| async { (204u16, NativeBytes::new()) }).unwrap();
-  server.handle(&ctx, "GET", "/into-native-304", |_| async { (304u16, NativeBytes::new()) }).unwrap();
+  server.handle(&ctx, "GET", "/into-native-empty", |_: cordis_server::Request| async { NativeBytes::new() }).unwrap();
+  server.handle(&ctx, "GET", "/into-native-204", |_: cordis_server::Request| async { (204u16, NativeBytes::new()) }).unwrap();
+  server.handle(&ctx, "GET", "/into-native-304", |_: cordis_server::Request| async { (304u16, NativeBytes::new()) }).unwrap();
 
   // 3. FinalizedBody::Bytes compressed response
   let pb1 = payload_bytes.clone();

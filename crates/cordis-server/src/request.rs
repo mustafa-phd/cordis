@@ -73,7 +73,7 @@ impl NativeChunkAcc {
 struct Extensions(RwLock<Option<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>>);
 
 macro_rules! define_method_normalizers {
-  ($(($up:literal, $lo:literal)),* $(,)?) => {
+  ($($up:literal),* $(,)?) => {
     #[inline]
     fn canonical_method(m: &str) -> Cow<'static, str> {
       match m {
@@ -83,17 +83,7 @@ macro_rules! define_method_normalizers {
     }
   };
 }
-define_method_normalizers!(
-  ("GET", "get"),
-  ("POST", "post"),
-  ("PUT", "put"),
-  ("DELETE", "delete"),
-  ("HEAD", "head"),
-  ("OPTIONS", "options"),
-  ("PATCH", "patch"),
-  ("CONNECT", "connect"),
-  ("TRACE", "trace"),
-);
+define_method_normalizers!("GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH", "CONNECT", "TRACE");
 fn empty_params_ref() -> &'static RouteParams {
   static EMPTY: LazyLock<RouteParams> = LazyLock::new(RouteParams::default);
   &EMPTY
@@ -171,95 +161,78 @@ pub(crate) enum MatchedVals {
   General(Box<(ParamVals, Option<ParamVal>)>),
 }
 #[cfg(not(target_arch = "wasm32"))]
+impl MatchedVals {
+  #[inline]
+  fn len(&self) -> usize {
+    match self {
+      Self::Slices { len, .. } => *len as usize,
+      Self::General(g) => g.0.as_slice().len(),
+    }
+  }
+  #[inline]
+  fn get_val<'a>(&'a self, idx: usize, path: &'a str) -> Option<&'a str> {
+    match self {
+      Self::Slices { vals, len, .. } => (idx < *len as usize).then(|| {
+        let (s, e) = vals[idx];
+        &path[s as usize..e as usize]
+      }),
+      Self::General(g) => g.0.as_slice().get(idx).map(|v| v.as_str(path)),
+    }
+  }
+  #[inline]
+  fn wildcard<'a>(&'a self, path: &'a str) -> Option<&'a str> {
+    match self {
+      Self::Slices { wildcard, .. } => (*wildcard != NO_WILDCARD).then(|| &path[wildcard.0 as usize..wildcard.1 as usize]),
+      Self::General(g) => g.1.as_ref().map(|w| w.as_str(path)),
+    }
+  }
+}
+#[cfg(not(target_arch = "wasm32"))]
 impl MatchedParams {
   #[inline]
   fn get<'a>(&'a self, key: &str, path: &'a str) -> Option<&'a str> {
     let schema = &*self.schema;
-    match &self.vals {
-      MatchedVals::Slices { vals, len, wildcard } => {
-        if schema.wildcard_name.as_deref() == Some(key) && *wildcard != NO_WILDCARD {
-          return Some(&path[wildcard.0 as usize..wildcard.1 as usize]);
-        }
-        let n = (*len as usize).min(schema.names.len());
-        for i in (0..n).rev() {
-          if schema.names[i].as_ref() == key {
-            let (s, e) = vals[i];
-            return Some(&path[s as usize..e as usize]);
-          }
-        }
-        None
-      }
-      MatchedVals::General(g) => {
-        let (vals, wildcard) = &**g;
-        if schema.wildcard_name.as_deref() == Some(key)
-          && let Some(w) = wildcard
-        {
-          return Some(w.as_str(path));
-        }
-        let vals = vals.as_slice();
-        schema.names.iter().enumerate().rev().find(|(_, n)| n.as_ref() == key).and_then(|(i, _)| vals.get(i).map(|v| v.as_str(path)))
+    if schema.wildcard_name.as_deref() == Some(key)
+      && let Some(w) = self.vals.wildcard(path)
+    {
+      return Some(w);
+    }
+    let n = self.vals.len().min(schema.names.len());
+    for i in (0..n).rev() {
+      if schema.names[i].as_ref() == key {
+        return self.vals.get_val(i, path);
       }
     }
+    None
   }
   fn for_each_named<'a>(&'a self, path: &'a str, mut f: impl FnMut(&'a str, &'a str)) {
     let schema = &*self.schema;
     let wn = schema.wildcard_name.as_deref();
-    match &self.vals {
-      MatchedVals::Slices { vals, len, wildcard } => {
-        let has_wc = *wildcard != NO_WILDCARD;
-        let n = (*len as usize).min(schema.names.len());
-        for i in 0..n {
-          let k = schema.names[i].as_ref();
-          if (wn == Some(k) && has_wc) || schema.names[i + 1..n].iter().any(|later| later.as_ref() == k) {
-            continue;
-          }
-          let (s, e) = vals[i];
-          f(k, &path[s as usize..e as usize]);
-        }
-        if let Some(k) = wn
-          && has_wc
-        {
-          f(k, &path[wildcard.0 as usize..wildcard.1 as usize]);
-        }
+    let wc = self.vals.wildcard(path);
+    let n = self.vals.len().min(schema.names.len());
+    for i in 0..n {
+      let k = schema.names[i].as_ref();
+      if (wn == Some(k) && wc.is_some()) || schema.names[i + 1..n].iter().any(|later| later.as_ref() == k) {
+        continue;
       }
-      MatchedVals::General(g) => {
-        let (vals, wildcard) = &**g;
-        let vals = vals.as_slice();
-        for (i, name) in schema.names.iter().enumerate() {
-          let k = name.as_ref();
-          if (wn == Some(k) && wildcard.is_some()) || schema.names[i + 1..].iter().any(|later| later.as_ref() == k) {
-            continue;
-          }
-          if let Some(v) = vals.get(i) {
-            f(k, v.as_str(path));
-          }
-        }
-        if let (Some(k), Some(w)) = (wn, wildcard) {
-          f(k, w.as_str(path));
-        }
+      if let Some(v) = self.vals.get_val(i, path) {
+        f(k, v);
       }
+    }
+    if let (Some(k), Some(w)) = (wn, wc) {
+      f(k, w);
     }
   }
   fn to_route_params(&self, path: &str) -> Box<RouteParams> {
     let schema = &*self.schema;
     let mut named = BTreeMap::new();
-    let wildcard = match &self.vals {
-      MatchedVals::Slices { vals, len, wildcard } => {
-        let n = (*len as usize).min(schema.names.len());
-        for i in 0..n {
-          let (s, e) = vals[i];
-          named.insert(schema.names[i].to_string(), path[s as usize..e as usize].to_owned());
-        }
-        (*wildcard != NO_WILDCARD).then(|| path[wildcard.0 as usize..wildcard.1 as usize].to_owned())
+    let n = self.vals.len().min(schema.names.len());
+    for i in 0..n {
+      if let Some(v) = self.vals.get_val(i, path) {
+        named.insert(schema.names[i].to_string(), v.to_owned());
       }
-      MatchedVals::General(g) => {
-        let (vals, wildcard) = &**g;
-        for (n, v) in schema.names.iter().zip(vals.as_slice()) {
-          named.insert(n.to_string(), v.as_str(path).to_owned());
-        }
-        wildcard.as_ref().map(|w| w.as_str(path).to_owned())
-      }
-    };
+    }
+    let wildcard = self.vals.wildcard(path).map(str::to_owned);
     if let (Some(wn), Some(wv)) = (&schema.wildcard_name, &wildcard) {
       named.insert(wn.to_string(), wv.clone());
     }
