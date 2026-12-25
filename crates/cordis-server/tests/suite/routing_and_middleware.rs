@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 #[cfg(any(feature = "forwarded", feature = "rate-limit"))]
 use std::net::Ipv6Addr;
+#[cfg(any(feature = "forwarded", feature = "rate-limit", feature = "json"))]
 use std::net::{IpAddr, Ipv4Addr};
 #[cfg(feature = "rate-limit")]
 use std::sync::Barrier;
