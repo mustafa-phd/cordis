@@ -48,24 +48,38 @@ pub(super) enum CompiledGlob {
   General { fg: String, pre: Option<usize>, lit_prefix: String, lit_suffix: String },
 }
 
+fn check_cost(cost: usize, orig: &str) -> FsResult<()> {
+  if cost > MAX_EXPANDED { Err(FsError::invalid_path(None, format!("glob {orig:?} exceeds cap {MAX_EXPANDED}"))) } else { Ok(()) }
+}
+fn charge_cost(cost: &mut usize, delta: usize, orig: &str) -> FsResult<()> {
+  *cost = cost.saturating_add(delta);
+  check_cost(*cost, orig)
+}
+
 impl CompiledGlob {
-  pub(super) fn compile_validated(fg: String, pre: Option<usize>) -> Option<Self> {
-    if let Some(rest) = fg.strip_prefix("**/*").filter(|r| is_plain_suffix(r)) {
+  fn classify_fast(pat: &str, pre: Option<usize>) -> Option<Self> {
+    if let Some(rest) = pat.strip_prefix("**/*").filter(|r| is_plain_suffix(r)) {
       return Some(Self::AnyDepthSuffix(rest.to_owned()));
     }
-    if let Some(rest) = fg.strip_prefix('*').filter(|r| is_plain_suffix(r)) {
+    if let Some(rest) = pat.strip_prefix('*').filter(|r| is_plain_suffix(r)) {
       return Some(Self::RootSuffix(rest.to_owned()));
     }
     if let Some(k) = pre
       && k > 0
     {
-      let head = &fg[..k];
+      let head = &pat[..k];
       if !has_glob_meta(head) {
         return Some(Self::PrefixTree(head.to_owned()));
       }
       if let Some(dir) = head.strip_prefix("**/").filter(|d| is_plain_suffix(d)) {
         return Some(Self::AnyDepthDir(dir.to_owned()));
       }
+    }
+    None
+  }
+  pub(super) fn compile_validated(fg: String, pre: Option<usize>) -> Option<Self> {
+    if let Some(fast) = Self::classify_fast(&fg, pre) {
+      return Some(fast);
     }
     if pre.is_none() {
       if let Some((p, s)) = fg.split_once("/**/*")
@@ -250,48 +264,24 @@ impl GlobMatcher {
     if t.is_empty() {
       return Ok(());
     }
-    if let Some(rest) = t.strip_prefix("**/*")
-      && is_plain_suffix(rest)
-    {
-      self.cost = self.cost.saturating_add(t.len());
-      if self.cost > MAX_EXPANDED {
-        return Err(FsError::invalid_path(None, format!("glob {raw:?} exceeds cap {MAX_EXPANDED}")));
-      }
-      self.unbounded_depth = true;
-      self.push_any_depth_suffix(rest.to_owned());
-      return Ok(());
-    }
-    if let Some(head) = t.strip_suffix("/**")
-      && !head.is_empty()
-    {
-      if !has_glob_meta(head) {
-        self.cost = self.cost.saturating_add(t.len());
-        if self.cost > MAX_EXPANDED {
-          return Err(FsError::invalid_path(None, format!("glob {raw:?} exceeds cap {MAX_EXPANDED}")));
+    let pre = t.strip_suffix("/**").filter(|h| !h.is_empty()).map(str::len);
+    if let Some(fast) = CompiledGlob::classify_fast(t, pre) {
+      charge_cost(&mut self.cost, t.len(), raw)?;
+      match fast {
+        CompiledGlob::AnyDepthSuffix(suf) => {
+          self.unbounded_depth = true;
+          self.push_any_depth_suffix(suf);
         }
-        self.unbounded_depth = true;
-        self.patterns.push((CompiledGlob::PrefixTree(head.to_owned()), false));
-        return Ok(());
-      }
-      if let Some(dir) = head.strip_prefix("**/").filter(|d| is_plain_suffix(d)) {
-        self.cost = self.cost.saturating_add(t.len());
-        if self.cost > MAX_EXPANDED {
-          return Err(FsError::invalid_path(None, format!("glob {raw:?} exceeds cap {MAX_EXPANDED}")));
+        CompiledGlob::RootSuffix(_) => {
+          self.max_pat_depth = self.max_pat_depth.max(1);
+          self.patterns.push((fast, false));
         }
-        self.unbounded_depth = true;
-        self.patterns.push((CompiledGlob::AnyDepthDir(dir.to_owned()), false));
-        return Ok(());
+        CompiledGlob::PrefixTree(_) | CompiledGlob::AnyDepthDir(_) => {
+          self.unbounded_depth = true;
+          self.patterns.push((fast, false));
+        }
+        _ => unreachable!(),
       }
-    }
-    if let Some(rest) = t.strip_prefix('*')
-      && is_plain_suffix(rest)
-    {
-      self.cost = self.cost.saturating_add(t.len());
-      if self.cost > MAX_EXPANDED {
-        return Err(FsError::invalid_path(None, format!("glob {raw:?} exceeds cap {MAX_EXPANDED}")));
-      }
-      self.max_pat_depth = self.max_pat_depth.max(1);
-      self.patterns.push((CompiledGlob::RootSuffix(rest.to_owned()), false));
       return Ok(());
     }
     match scan_glob(t, raw, true, &mut self.cost)? {
@@ -444,9 +434,7 @@ pub(super) fn scan_glob(s: &str, orig: &str, braces: bool, cost: &mut usize) -> 
   if is_lit {
     return Ok(ScannedGlob::Literal(lit));
   }
-  if *cost > MAX_EXPANDED {
-    return Err(FsError::invalid_path(None, format!("glob {orig:?} exceeds cap {MAX_EXPANDED}")));
-  }
+  check_cost(*cost, orig)?;
   if dangling {
     return Ok(ScannedGlob::Invalid);
   }

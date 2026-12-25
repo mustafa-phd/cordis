@@ -93,27 +93,17 @@ pub(super) fn open_atomic_temp(path: &Path, root: Option<&Path>, cache: Option<&
           let (h, leaf, _, _) = resolve_symlink_parent(CapHandle::Cached(Arc::clone(&vd)), &vd.root, &rel, false, url, Op::Mut).map_err(&map_miss)?;
           (h, leaf)
         } else {
-          let fast = match (rel.parent(), rel.file_name()) {
-            (None, Some(lf)) => match vd.dir.symlink_metadata(lf) {
-              Ok(m) if !m.file_type().is_symlink() => Some((CapHandle::Cached(Arc::clone(&vd)), lf.to_os_string(), Some(cap_to_stats(&m)))),
-              Err(e) if e.kind() == ErrorKind::NotFound => Some((CapHandle::Cached(Arc::clone(&vd)), lf.to_os_string(), None)),
+          let fast = rel.file_name().and_then(|lf| {
+            let handle = match rel.parent() {
+              Some(par) if !par.as_os_str().is_empty() => CapHandle::Owned(vd.dir.open_dir(par).ok()?),
+              _ => CapHandle::Cached(Arc::clone(&vd)),
+            };
+            match handle.symlink_metadata(lf) {
+              Ok(m) if !m.file_type().is_symlink() => Some((handle, lf.to_os_string(), Some(cap_to_stats(&m)))),
+              Err(e) if e.kind() == ErrorKind::NotFound => Some((handle, lf.to_os_string(), None)),
               _ => None,
-            },
-            (Some(par), Some(lf)) if par.as_os_str().is_empty() => match vd.dir.symlink_metadata(lf) {
-              Ok(m) if !m.file_type().is_symlink() => Some((CapHandle::Cached(Arc::clone(&vd)), lf.to_os_string(), Some(cap_to_stats(&m)))),
-              Err(e) if e.kind() == ErrorKind::NotFound => Some((CapHandle::Cached(Arc::clone(&vd)), lf.to_os_string(), None)),
-              _ => None,
-            },
-            (Some(par), Some(lf)) => match vd.dir.open_dir(par) {
-              Ok(pdir) => match pdir.symlink_metadata(lf) {
-                Ok(m) if !m.file_type().is_symlink() => Some((CapHandle::Owned(pdir), lf.to_os_string(), Some(cap_to_stats(&m)))),
-                Err(e) if e.kind() == ErrorKind::NotFound => Some((CapHandle::Owned(pdir), lf.to_os_string(), None)),
-                _ => None,
-              },
-              Err(_) => None,
-            },
-            _ => None,
-          };
+            }
+          });
           if let Some((h, leaf, st)) = fast {
             pre_existing = Some(st);
             (h, leaf)

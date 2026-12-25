@@ -11,10 +11,10 @@ use cordis_fs::local::safe_open::{
 };
 use cordis_fs::local::watcher::{classify_event_kind, map_event_kind, merge_event_kind};
 use cordis_fs::{
-  CopyOptions, EntryType, FileTimes, Fs, FsErrorCode, FsIntercept, FsPermissionSet, LocalFs, RemoveOptions, StatOptions, WatchEvent, WatchEventKind, WatchFilter, WatchOptions, WriteOptions,
-  is_temporary_file,
+  CopyOptions, EntryType, FileTimes, Fs, FsErrorCode, FsIntercept, FsPermissionSet, LocalFs, RemoveOptions, StatOptions, WalkOptions, WatchEvent, WatchEventKind, WatchFilter, WatchOptions,
+  WriteOptions, is_temporary_file,
 };
-use futures_util::{StreamExt, stream};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use notify::event::{CreateKind, DataChange, EventKind, ModifyKind, RemoveKind, RenameMode};
 use std::path::Path;
 use std::sync::Arc;
@@ -1941,5 +1941,128 @@ fn safe_open_primitives_reject_traversal_symlinks_and_fifos() {
     assert_eq!(open_regular_file_in_dir(&cap_dir, OsStr::new("pipe.fifo"), true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     assert_eq!(open_path_nofollow(&fifo).err().unwrap().kind(), io::ErrorKind::InvalidData);
     assert!(create_dir_all_nofollow_temp(&fifo, true).is_err());
+  }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cached_root_ancestor_symlink_replacement_fails_closed() {
+  use std::os::unix::fs::symlink;
+
+  let dir = TestDir::new("cached-root-ancestor-symlink");
+
+  // 1. Immediate parent directory of the confinement root replaced with a symlink to a relocated copy
+  //    (same filesystem, so the root directory retains identical (dev, ino)).
+  dir.write("parent/child/root/secret.txt", "top-secret");
+  let root_url = dir.url("parent/child/root/");
+  let secret_url = dir.url("parent/child/root/secret.txt");
+  let confined = confined_local_fs(&root_url, FsPermissionSet::ALL);
+
+  // Populate RootCache via a hot read.
+  assert_eq!(confined.read_text(&secret_url).await.unwrap(), "top-secret");
+
+  // Relocate `parent/child` and replace it with a symlink pointing to the relocated tree.
+  let relocated = dir.join("relocated_child");
+  std::fs::rename(dir.join("parent/child"), &relocated).unwrap();
+  symlink(&relocated, dir.join("parent/child")).unwrap();
+
+  // Subsequent cached operations must fail closed identically to cold opens.
+  assert_eq!(confined.read_bytes(&secret_url).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(confined.stat(&secret_url).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(confined.readdir(&root_url).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(confined.write_file(&secret_url, "tampered").await.unwrap_err().code, FsErrorCode::InterceptDenied);
+
+  // 2. Higher ancestor directory (`top`) replaced with a symlink after cache population.
+  dir.write("top/mid/root2/data.txt", "nested-ok");
+  let root2_url = dir.url("top/mid/root2/");
+  let data_url = dir.url("top/mid/root2/data.txt");
+  let confined2 = confined_local_fs(&root2_url, FsPermissionSet::ALL);
+
+  assert_eq!(confined2.read_text(&data_url).await.unwrap(), "nested-ok");
+
+  let relocated_top = dir.join("relocated_top");
+  std::fs::rename(dir.join("top"), &relocated_top).unwrap();
+  symlink(&relocated_top, dir.join("top")).unwrap();
+
+  assert_eq!(confined2.read_bytes(&data_url).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(confined2.stat(&data_url).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+
+  // 3. File confinement root where an ancestor directory is replaced with a symlink.
+  dir.write("fparent/fchild/single.txt", "one");
+  let single_url = dir.url("fparent/fchild/single.txt");
+  let confined_file = confined_local_fs(&single_url, FsPermissionSet::ALL);
+
+  assert_eq!(confined_file.read_text(&single_url).await.unwrap(), "one");
+
+  let relocated_fchild = dir.join("relocated_fchild");
+  std::fs::rename(dir.join("fparent/fchild"), &relocated_fchild).unwrap();
+  symlink(&relocated_fchild, dir.join("fparent/fchild")).unwrap();
+
+  assert_eq!(confined_file.read_bytes(&single_url).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(confined_file.write_file_with(&single_url, b"two".to_vec(), WriteOptions { atomic: true, ..Default::default() }).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+}
+
+#[tokio::test]
+async fn local_walk_contents_first_and_follow_symlinks() {
+  let dir = TestDir::new("local-walk-contents-first");
+  dir.write("tree/a/sub/deep.txt", "deep");
+  dir.write("tree/a/1.txt", "1");
+  dir.write("tree/b.txt", "b");
+  dir.write("tree/c/2.txt", "2");
+  dir.mkdir("tree/empty");
+  dir.write("tree/skip/secret.txt", "s");
+
+  let fs = local_fs();
+  let tree_url = dir.url("tree/");
+
+  let cf = fs.walk_with(&tree_url, WalkOptions { contents_first: true, exclude: vec!["skip/**".into()], ..Default::default() }).try_collect::<Vec<_>>().await.unwrap();
+  let rels: Vec<&str> = cf.iter().map(|e| e.relative_path.as_str()).collect();
+  let pos = |name: &str| rels.iter().position(|&p| p == name).unwrap_or_else(|| panic!("missing {name} in {rels:?}"));
+  assert!(pos("a/sub/deep.txt") < pos("a/sub"));
+  assert!(pos("a/sub") < pos("a"));
+  assert!(pos("a/1.txt") < pos("a"));
+  assert!(pos("c/2.txt") < pos("c"));
+  assert!(rels.contains(&"empty"));
+  assert!(!rels.iter().any(|p| p.starts_with("skip")));
+
+  // max_depth = 1 yields leaf directories without descending.
+  let max1: Vec<String> = fs
+    .walk_with(&tree_url, WalkOptions { contents_first: true, max_depth: Some(1), exclude: vec!["skip/**".into()], ..Default::default() })
+    .try_collect::<Vec<_>>()
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|e| e.relative_path)
+    .collect();
+  assert_eq!(max1, vec!["a", "b.txt", "c", "empty"]);
+
+  // max_entries stops strictly without trailing Leave entries.
+  let capped = fs.walk_with(&tree_url, WalkOptions { contents_first: true, max_entries: Some(3), exclude: vec!["skip/**".into()], ..Default::default() }).try_collect::<Vec<_>>().await.unwrap();
+  assert_eq!(capped.len(), 3);
+
+  // glob_with + contents_first on LocalFs.
+  let globbed: Vec<String> =
+    fs.glob_with(&tree_url, ["a/**"], WalkOptions { contents_first: true, ..Default::default() }).try_collect::<Vec<_>>().await.unwrap().into_iter().map(|e| e.relative_path).collect();
+  let gpos = |name: &str| globbed.iter().position(|p| p == name).unwrap_or_else(|| panic!("missing {name} in {globbed:?}"));
+  assert!(gpos("a/sub/deep.txt") < gpos("a/sub"));
+  assert!(gpos("a/sub") < gpos("a"));
+
+  #[cfg(unix)]
+  {
+    dir.write("ext/inner/file.txt", "x");
+    dir.symlink(dir.join("ext"), "tree/ext_link");
+    dir.symlink(dir.join("tree"), "ext/inner/loop_dir");
+
+    let followed: Vec<String> = fs
+      .walk_with(&tree_url, WalkOptions { contents_first: true, follow_symlinks: true, exclude: vec!["skip/**".into()], ..Default::default() })
+      .try_collect::<Vec<_>>()
+      .await
+      .unwrap()
+      .into_iter()
+      .map(|e| e.relative_path)
+      .collect();
+    let fpos = |name: &str| followed.iter().position(|p| p == name).unwrap_or_else(|| panic!("missing {name} in {followed:?}"));
+    assert!(fpos("ext_link/inner/file.txt") < fpos("ext_link/inner"));
+    assert!(fpos("ext_link/inner") < fpos("ext_link"));
   }
 }

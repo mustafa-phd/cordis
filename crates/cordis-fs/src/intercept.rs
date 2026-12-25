@@ -329,6 +329,28 @@ struct PolicyEntry {
   #[cfg(not(target_arch = "wasm32"))]
   prefix_path: Option<std::sync::Arc<std::path::Path>>,
 }
+impl PolicyEntry {
+  fn set_prefix_key(&mut self, trimmed: &str) {
+    self.prefix_url = Url::parse(trimmed).ok();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      self.prefix_path = self.prefix_url.as_ref().filter(|u| u.scheme() == "file").and_then(|u| u.to_file_path().ok()).map(|p| std::sync::Arc::from(p.into_boxed_path()));
+    }
+  }
+  fn from_prefix(trimmed: &str, perms: FsPermissionSet) -> Self {
+    let mut entry = Self { perms, ..Self::default() };
+    entry.set_prefix_key(trimmed);
+    entry
+  }
+  #[inline]
+  fn grants(&self, acc: &mut FsPermissionSet, req: FsPermissionSet) -> bool {
+    if !self.perms.is_empty() && self.prefix_url.is_some() {
+      *acc |= self.perms;
+      return acc.contains(req);
+    }
+    false
+  }
+}
 #[derive(Debug, Clone, Default)]
 enum PolicyFastPath {
   #[default]
@@ -350,12 +372,7 @@ impl PolicyIndex {
     if let Some(entry) = self.trie.get_or_insert_with(prefix, PolicyEntry::default) {
       entry.perms |= perms;
       if is_prefix && store_key && entry.prefix_url.is_none() {
-        let trimmed = trim_prefix_key(prefix);
-        entry.prefix_url = Url::parse(trimmed).ok();
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-          entry.prefix_path = entry.prefix_url.as_ref().filter(|u| u.scheme() == "file").and_then(|u| u.to_file_path().ok()).map(|p| std::sync::Arc::from(p.into_boxed_path()));
-        }
+        entry.set_prefix_key(trim_prefix_key(prefix));
       }
     }
   }
@@ -368,19 +385,7 @@ impl PolicyIndex {
       }
       all_slash &= r.prefix.ends_with('/');
       let trimmed = trim_prefix_key(&r.prefix);
-      let prefix_url = Url::parse(trimmed).ok();
-      #[cfg(not(target_arch = "wasm32"))]
-      let prefix_path = prefix_url.as_ref().filter(|u| u.scheme() == "file").and_then(|u| u.to_file_path().ok()).map(|p| std::sync::Arc::from(p.into_boxed_path()));
-      entries.push((
-        r.prefix.clone(),
-        trimmed.to_owned(),
-        PolicyEntry {
-          perms: r.permissions,
-          prefix_url,
-          #[cfg(not(target_arch = "wasm32"))]
-          prefix_path,
-        },
-      ));
+      entries.push((r.prefix.clone(), trimmed.to_owned(), PolicyEntry::from_prefix(trimmed, r.permissions)));
     }
     if entries.len() <= 8 {
       entries.sort_by_key(|(_, trimmed, _)| trimmed.len());
@@ -426,11 +431,8 @@ impl PolicyIndex {
       PolicyFastPath::Flat(flat) => {
         let s = url.as_str();
         for (pre, e) in flat {
-          if flat_prefix_matches(pre, s) && !e.perms.is_empty() && e.prefix_url.is_some() {
-            g |= e.perms;
-            if g.contains(req) {
-              return Some(e);
-            }
+          if flat_prefix_matches(pre, s) && e.grants(&mut g, req) {
+            return Some(e);
           }
         }
         return None;
@@ -440,11 +442,8 @@ impl PolicyIndex {
         let idx = sorted.partition_point(|(p, _)| cmp_prefix_with_url(p, s) != std::cmp::Ordering::Greater);
         if idx > 0 {
           let (pre, e) = &sorted[idx - 1];
-          if (s.starts_with(pre.as_str()) || (s.len() + 1 == pre.len() && pre.starts_with(s))) && !e.perms.is_empty() && e.prefix_url.is_some() {
-            g |= e.perms;
-            if g.contains(req) {
-              return Some(e);
-            }
+          if (s.starts_with(pre.as_str()) || (s.len() + 1 == pre.len() && pre.starts_with(s))) && e.grants(&mut g, req) {
+            return Some(e);
           }
         }
         return None;
@@ -453,12 +452,9 @@ impl PolicyIndex {
     }
     let mut hit = None;
     self.trie.walk_prefixes(url.scheme(), url.as_str(), |e| {
-      if !e.perms.is_empty() && e.prefix_url.is_some() {
-        g |= e.perms;
-        if g.contains(req) {
-          hit = Some(e);
-          return true;
-        }
+      if e.grants(&mut g, req) {
+        hit = Some(e);
+        return true;
       }
       false
     });
