@@ -1,3 +1,4 @@
+use crate::macros::FxHashMap;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 use crate::{
   BuildRunOptions, CreateArgs, DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_DEV_HMR_PORT, DEFAULT_ENV_PREFIX, DEFAULT_PUBLIC_KEY_PATH, DEFAULT_SECRET_KEY_PATH, DEFAULT_WASI_CLOUD_WIT_VERSION,
@@ -10,7 +11,6 @@ use cordis_logger::OutputFormat;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 use cordis_package_wasm::WasmResourceProfile;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 use std::path::PathBuf;
 use std::sync::LazyLock;
@@ -213,8 +213,8 @@ pub fn validate_wasm_build_target(raw: &str) -> Result<&str, String> {
   Ok(raw)
 }
 pub fn find_command(name: &str) -> Option<&'static CmdSpec> {
-  static CMD_INDEX: LazyLock<HashMap<&'static str, &'static CmdSpec>> = LazyLock::new(|| {
-    let mut map = HashMap::with_capacity(CMD_SPECS.len() * 2);
+  static CMD_INDEX: LazyLock<FxHashMap<&'static str, &'static CmdSpec>> = LazyLock::new(|| {
+    let mut map = FxHashMap::with_capacity_and_hasher(CMD_SPECS.len() * 2, Default::default());
     for spec in CMD_SPECS {
       map.entry(spec.name).or_insert(spec);
       for &alias in spec.aliases.iter().filter(|a| !a.is_empty()) {
@@ -239,24 +239,24 @@ pub fn discover_config_path(start_dir: &std::path::Path) -> String {
   "./cordis.yml".to_owned()
 }
 struct CmdOptIndex {
-  by_long: HashMap<&'static str, &'static OptSpec>,
-  by_short: HashMap<char, &'static OptSpec>,
+  by_long: FxHashMap<&'static str, &'static OptSpec>,
+  by_short: FxHashMap<char, &'static OptSpec>,
 }
 fn opt_index_for(spec: &'static CmdSpec) -> &'static CmdOptIndex {
-  static OPT_INDICES: LazyLock<HashMap<&'static str, CmdOptIndex>> = LazyLock::new(|| {
-    CMD_SPECS
-      .iter()
-      .map(|s| {
-        let (mut by_long, mut by_short) = (HashMap::with_capacity(s.options.len()), HashMap::with_capacity(s.options.len()));
-        for o in s.options {
-          by_long.entry(o.long).or_insert(o);
-          for ch in o.all_shorts() {
-            by_short.entry(ch).or_insert(o);
-          }
+  static OPT_INDICES: LazyLock<FxHashMap<&'static str, CmdOptIndex>> = LazyLock::new(|| {
+    let mut indices = FxHashMap::with_capacity_and_hasher(CMD_SPECS.len(), Default::default());
+    for s in CMD_SPECS {
+      let mut by_long = FxHashMap::with_capacity_and_hasher(s.options.len(), Default::default());
+      let mut by_short = FxHashMap::with_capacity_and_hasher(s.options.len(), Default::default());
+      for o in s.options {
+        by_long.entry(o.long).or_insert(o);
+        for ch in o.all_shorts() {
+          by_short.entry(ch).or_insert(o);
         }
-        (s.name, CmdOptIndex { by_long, by_short })
-      })
-      .collect()
+      }
+      indices.insert(s.name, CmdOptIndex { by_long, by_short });
+    }
+    indices
   });
   &OPT_INDICES[spec.name]
 }
@@ -269,10 +269,12 @@ fn format_invalid_opt_value(lbl: &str, raw: &str, valid: &[&str]) -> String {
   format!("invalid value `{raw}` for `{lbl}` (expected one of: {}).{hint}", valid.join(", "))
 }
 fn parse_bool_val(cmd: &str, lbl: &str, raw: &str) -> Result<bool, CliError> {
-  match raw.to_ascii_lowercase().as_str() {
-    "true" | "1" | "yes" => Ok(true),
-    "false" | "0" | "no" => Ok(false),
-    _ => Err(syn(cmd, format!("invalid boolean `{raw}` for `{lbl}` (expected one of: true, false)"))),
+  if raw.eq_ignore_ascii_case("true") || raw == "1" || raw.eq_ignore_ascii_case("yes") {
+    Ok(true)
+  } else if raw.eq_ignore_ascii_case("false") || raw == "0" || raw.eq_ignore_ascii_case("no") {
+    Ok(false)
+  } else {
+    Err(syn(cmd, format!("invalid boolean `{raw}` for `{lbl}` (expected one of: true, false)")))
   }
 }
 fn apply_cwd(cwd: &mut Option<PathBuf>, raw: &str) -> Result<(), CliError> {
@@ -384,6 +386,28 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
   Ok((globals, out))
 }
 fn edit_distance(a: &str, b: &str) -> usize {
+  if a.is_ascii() && b.is_ascii() {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    if ab.is_empty() || bb.is_empty() {
+      return ab.len().max(bb.len());
+    }
+    if bb.len() <= 64 {
+      let n = bb.len();
+      let mut prev = [0usize; 65];
+      let mut curr = [0usize; 65];
+      for (j, slot) in prev.iter_mut().enumerate().take(n + 1) {
+        *slot = j;
+      }
+      for (i, &ca) in ab.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in bb.iter().enumerate() {
+          curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + usize::from(ca != cb));
+        }
+        std::mem::swap(&mut prev, &mut curr);
+      }
+      return prev[n];
+    }
+  }
   let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
   if a.is_empty() || b.is_empty() {
     return a.len().max(b.len());
@@ -400,38 +424,74 @@ fn edit_distance(a: &str, b: &str) -> usize {
 }
 pub fn find_closest_match<'a>(input: &str, cands: &[&'a str]) -> Option<&'a str> {
   let max_d = (input.len() / 2).clamp(1, 3);
-  cands
-    .iter()
-    .filter_map(|&c| {
-      let d = edit_distance(input, c);
-      (d <= max_d).then_some((d, c))
-    })
-    .min_by_key(|&(d, _)| d)
-    .map(|(_, c)| c)
-}
-fn fmt_opt(o: &OptSpec) -> String {
-  let sh = match (o.short, o.short_aliases) {
-    (Some(c), []) => format!("-{c}, "),
-    (Some(c), aliases) => {
-      let mut s = format!("-{c}, ");
-      for &a in aliases {
-        let _ = write!(s, "-{a}, ");
-      }
-      s
+  let input_ascii = input.is_ascii();
+  let mut best: Option<(usize, &'a str)> = None;
+  for &c in cands {
+    if input_ascii && c.is_ascii() && input.len().abs_diff(c.len()) > max_d {
+      continue;
     }
-    (None, _) => "    ".into(),
-  };
-  let meta = match o.kind {
-    OptKind::Bool => String::new(),
-    OptKind::Value(m) | OptKind::Multi(m) => format!(" <{m}>"),
-  };
-  let vals = if o.values.is_empty() { String::new() } else { format!(" [possible values: {}]", o.values.join(", ")) };
-  format!("  {:<28} {}{vals}\n", format!("{sh}--{}{meta}", o.long), o.desc)
+    let d = edit_distance(input, c);
+    if d <= max_d && best.is_none_or(|(bd, _)| d < bd) {
+      best = Some((d, c));
+    }
+  }
+  best.map(|(_, c)| c)
+}
+fn fmt_opt_into(buf: &mut String, o: &OptSpec) {
+  buf.push_str("  ");
+  let col_start = buf.len();
+  match (o.short, o.short_aliases) {
+    (Some(c), aliases) => {
+      buf.push('-');
+      buf.push(c);
+      buf.push_str(", ");
+      for &a in aliases {
+        buf.push('-');
+        buf.push(a);
+        buf.push_str(", ");
+      }
+    }
+    (None, _) => buf.push_str("    "),
+  }
+  buf.push_str("--");
+  buf.push_str(o.long);
+  match o.kind {
+    OptKind::Bool => {}
+    OptKind::Value(m) | OptKind::Multi(m) => {
+      buf.push_str(" <");
+      buf.push_str(m);
+      buf.push('>');
+    }
+  }
+  let col_len = buf.len() - col_start;
+  for _ in col_len..28 {
+    buf.push(' ');
+  }
+  buf.push(' ');
+  buf.push_str(o.desc);
+  if !o.values.is_empty() {
+    buf.push_str(" [possible values: ");
+    for (i, v) in o.values.iter().enumerate() {
+      if i > 0 {
+        buf.push_str(", ");
+      }
+      buf.push_str(v);
+    }
+    buf.push(']');
+  }
+  buf.push('\n');
 }
 pub fn show_command_list() -> String {
-  let opts: String = ROOT_O.iter().map(fmt_opt).collect();
-  let cmds: String = CMD_SPECS[1..].iter().map(|s| format!("  {:<14} {}\n", s.name, s.desc)).collect();
-  format!("Cordis CLI v{CORDIS_VERSION}\n\nUsage:\n  {}\n\nGlobal options:\n{opts}\nCommands:\n{cmds}", CMD_SPECS[0].usage)
+  let mut out = String::with_capacity(1536);
+  let _ = write!(out, "Cordis CLI v{CORDIS_VERSION}\n\nUsage:\n  {}\n\nGlobal options:\n", CMD_SPECS[0].usage);
+  for o in ROOT_O {
+    fmt_opt_into(&mut out, o);
+  }
+  out.push_str("\nCommands:\n");
+  for s in &CMD_SPECS[1..] {
+    let _ = writeln!(out, "  {:<14} {}", s.name, s.desc);
+  }
+  out
 }
 pub(crate) const SUBCMD_GLOBAL_O: &[OptSpec] = &[ROOT_O[1], ROOT_O[2], ROOT_O[3]];
 fn resolve_subcommand_help(spec: &CmdSpec, sub: &str) -> Option<(&'static str, String)> {
@@ -454,26 +514,42 @@ pub fn show_command_help(name: &str) -> Option<String> {
   if parts.next().is_some() {
     return None;
   }
-  let (desc, usage, al, subs) = if let Some(sub) = sub {
+  let mut out = String::with_capacity(256 + s.options.len() * 64);
+  if let Some(sub) = sub {
     let (d, u) = resolve_subcommand_help(s, sub)?;
-    (d, u, String::new(), String::new())
+    let _ = write!(out, "{d}\n\nUsage:\n  {u}\n");
   } else {
-    let al = if s.aliases.is_empty() { String::new() } else { format!("\nAliases: {}\n", s.aliases.join(", ")) };
-    let subs = if s.subcommands.is_empty() {
-      String::new()
-    } else {
-      let mut out = String::from("\nSubcommands:\n");
-      for &sub in s.subcommands {
-        let _ = writeln!(out, "  {sub}");
+    let _ = write!(out, "{}\n\nUsage:\n  {}\n", s.desc, s.usage);
+    if !s.aliases.is_empty() {
+      out.push_str("\nAliases: ");
+      for (i, a) in s.aliases.iter().enumerate() {
+        if i > 0 {
+          out.push_str(", ");
+        }
+        out.push_str(a);
       }
-      out
-    };
-    (s.desc, s.usage.to_owned(), al, subs)
-  };
-  let opts: String = s.options.iter().map(fmt_opt).collect();
-  let op = if opts.is_empty() { String::new() } else { format!("\nOptions:\n{opts}") };
-  let gopts: String = SUBCMD_GLOBAL_O.iter().map(fmt_opt).collect();
-  Some(format!("{desc}\n\nUsage:\n  {usage}\n{al}{subs}{op}\nGlobal options:\n{gopts}"))
+      out.push('\n');
+    }
+    if !s.subcommands.is_empty() {
+      out.push_str("\nSubcommands:\n");
+      for &sc in s.subcommands {
+        out.push_str("  ");
+        out.push_str(sc);
+        out.push('\n');
+      }
+    }
+  }
+  if !s.options.is_empty() {
+    out.push_str("\nOptions:\n");
+    for o in s.options {
+      fmt_opt_into(&mut out, o);
+    }
+  }
+  out.push_str("\nGlobal options:\n");
+  for o in SUBCMD_GLOBAL_O {
+    fmt_opt_into(&mut out, o);
+  }
+  Some(out)
 }
 pub fn format_error_with_color(cmd: &str, msg: &str, use_color: bool) -> String {
   let p = if cmd.is_empty() { String::new() } else { format!(" {cmd}") };
@@ -481,21 +557,38 @@ pub fn format_error_with_color(cmd: &str, msg: &str, use_color: bool) -> String 
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 priv_structs! {
-  #[derive(Debug, Default)] struct Parsed { pos: Vec<String>, flags: HashMap<&'static str, bool>, vals: HashMap<&'static str, Vec<String>> }
+  #[derive(Debug, Default)] struct Parsed { pos: Vec<String>, flags: Vec<(&'static str, bool)>, vals: Vec<(&'static str, Vec<String>)> }
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 impl Parsed {
+  fn set_flag(&mut self, k: &'static str, v: bool) {
+    if let Some((_, slot)) = self.flags.iter_mut().find(|(name, _)| *name == k) {
+      *slot = v;
+    } else {
+      self.flags.push((k, v));
+    }
+  }
+  fn push_val(&mut self, k: &'static str, v: String) {
+    if let Some((_, list)) = self.vals.iter_mut().find(|(name, _)| *name == k) {
+      list.push(v);
+    } else {
+      self.vals.push((k, vec![v]));
+    }
+  }
+  fn vals_slice(&self, k: &str) -> &[String] {
+    self.vals.iter().find(|(name, _)| *name == k).map_or(&[], |(_, v)| v.as_slice())
+  }
   fn fl(&self, k: &str) -> bool {
-    self.flags.get(k).copied().unwrap_or(false)
+    self.flags.iter().find(|(name, _)| *name == k).is_some_and(|(_, v)| *v)
   }
   fn opt(&self, k: &str) -> Option<&str> {
-    self.vals.get(k).and_then(|v| v.last()).map(String::as_str)
+    self.vals_slice(k).last().map(String::as_str)
   }
   fn sopt(&self, k: &str) -> Option<String> {
     self.opt(k).map(ToString::to_string)
   }
   fn list(&self, k: &str) -> Vec<String> {
-    self.vals.get(k).cloned().unwrap_or_default()
+    self.vals_slice(k).to_vec()
   }
   fn pos0(&self, def: &str) -> String {
     self.pos.first().cloned().unwrap_or_else(|| def.into())
@@ -517,10 +610,8 @@ impl Parsed {
   }
   fn config_overrides(&self, c: &str) -> Result<Vec<(String, String)>, CliError> {
     self
-      .vals
-      .get("config")
-      .into_iter()
-      .flatten()
+      .vals_slice("config")
+      .iter()
       .map(|raw| {
         let (k, v) = raw.split_once('=').ok_or_else(|| syn(c, format!("invalid `--config` override `{raw}`: expected `KEY=VALUE`")))?;
         let key = k.trim();
@@ -540,7 +631,7 @@ impl Parsed {
     })
   }
   fn wasm(&self, c: &str, mut base: Vec<String>) -> Result<Vec<String>, CliError> {
-    for w in self.vals.get("wasm").into_iter().flatten() {
+    for w in self.vals_slice("wasm") {
       validate_wasm_plugin_path(w).map_err(|e| syn(c, e.to_string()))?;
       base.push(w.clone());
     }
@@ -865,6 +956,20 @@ fn unknown_short_opt_msg(spec: &CmdSpec, ch: char) -> String {
 }
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+enum OptLbl<'a> {
+  Long(&'a str),
+  Short(char),
+}
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+impl OptLbl<'_> {
+  fn format(&self) -> String {
+    match *self {
+      Self::Long(n) => format!("--{n}"),
+      Self::Short(c) => format!("-{c}"),
+    }
+  }
+}
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 fn parse_for_spec(spec: &'static CmdSpec, args: &[String]) -> Result<Parsed, CliError> {
   let idx = opt_index_for(spec);
   let (mut p, mut i, mut end) = (Parsed::default(), 0, false);
@@ -886,18 +991,18 @@ fn parse_for_spec(spec: &'static CmdSpec, args: &[String]) -> Result<Parsed, Cli
         let valid: Vec<String> = ns.iter().map(|n| format!("--{n}")).collect();
         return Err(syn(spec.name, format!("unknown option `--{name}`{h} (valid options: {})", valid.join(", "))));
       };
-      (o, inl, format!("--{name}"))
+      (o, inl, OptLbl::Long(name))
     } else {
       let body = &tok[1..];
-      let mut found_val: Option<(&'static OptSpec, Option<&str>, String)> = None;
+      let mut found_val: Option<(&'static OptSpec, Option<&str>, OptLbl<'_>)> = None;
       for (byte_pos, ch) in body.char_indices() {
         let &o = idx.by_short.get(&ch).ok_or_else(|| syn(spec.name, unknown_short_opt_msg(spec, ch)))?;
         if matches!(o.kind, OptKind::Bool) {
-          p.flags.insert(o.long, true);
+          p.set_flag(o.long, true);
         } else {
           let rem = &body[byte_pos + ch.len_utf8()..];
           let inl = rem.strip_prefix('=').or_else(|| (!rem.is_empty()).then_some(rem));
-          found_val = Some((o, inl, format!("-{ch}")));
+          found_val = Some((o, inl, OptLbl::Short(ch)));
           break;
         }
       }
@@ -908,14 +1013,18 @@ fn parse_for_spec(spec: &'static CmdSpec, args: &[String]) -> Result<Parsed, Cli
       val_opt
     };
     if matches!(opt.kind, OptKind::Bool) {
-      p.flags.insert(opt.long, inline.map_or(Ok(true), |raw| parse_bool_val(spec.name, &lbl, raw))?);
+      let v = match inline {
+        None => true,
+        Some(raw) => parse_bool_val(spec.name, &lbl.format(), raw)?,
+      };
+      p.set_flag(opt.long, v);
       i += 1;
     } else {
-      let v = take_opt_val(args, &mut i, inline, spec.name, || format!("option `{lbl}` requires a value"))?;
+      let v = take_opt_val(args, &mut i, inline, spec.name, || format!("option `{}` requires a value", lbl.format()))?;
       if !opt.values.is_empty() && !opt.values.iter().chain(opt.value_aliases.iter()).any(|&allowed| allowed.eq_ignore_ascii_case(v)) {
-        return Err(syn(spec.name, format_invalid_opt_value(&lbl, v, opt.values)));
+        return Err(syn(spec.name, format_invalid_opt_value(&lbl.format(), v, opt.values)));
       }
-      p.vals.entry(opt.long).or_default().push(v.to_owned());
+      p.push_val(opt.long, v.to_owned());
     }
   }
   Ok(p)

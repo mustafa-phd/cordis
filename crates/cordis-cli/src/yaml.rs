@@ -1,5 +1,6 @@
 use crate::config::{ConfigValueJson, merge_objects_tracked};
 use crate::include::{DiagnosticWarning, group_members};
+use crate::macros::{FxHashMap, push_i64};
 use crate::{GROUP_NAME, MAX_EVAL_DEPTH, MAX_EVAL_NODES};
 use cordis_spec::ConfigObject;
 use cordis_spec::value::ConfigValue;
@@ -49,7 +50,7 @@ enum Frame {
   Map(ConfigObject, Vec<ConfigValue>, Option<(String, bool)>, usize),
 }
 pub fn parse_yaml(content: &str) -> ParsedDocument {
-  let (mut errors, mut stack, mut anchors) = (Vec::new(), Vec::with_capacity(8), HashMap::<usize, (ConfigValue, usize)>::new());
+  let (mut errors, mut stack, mut anchors) = (Vec::new(), Vec::with_capacity(8), FxHashMap::<usize, (ConfigValue, usize)>::default());
   let (mut root, mut root_pos, mut budget) = (None, None, MAX_EVAL_NODES);
   let lim_err = |span| YamlError::at(format!("YAML node limit exceeded (max {MAX_EVAL_NODES})"), span);
   for item in Parser::new_from_str(content) {
@@ -87,6 +88,26 @@ pub fn parse_yaml(content: &str) -> ParsedDocument {
         }
         budget -= 1;
         let raw = text.as_ref();
+        if aid == 0
+          && tag.is_none()
+          && let Some(Frame::Map(_, _, pk @ None, ..)) = stack.last_mut()
+        {
+          if style != ScalarStyle::Plain {
+            *pk = Some((raw.to_owned(), false));
+            continue;
+          }
+          if raw == "<<" {
+            *pk = Some(("<<".to_owned(), true));
+            continue;
+          }
+          let fb = raw.as_bytes().first().copied();
+          if fb.is_some_and(|b| !matches!(b, b'0'..=b'9' | b'+' | b'-' | b'.' | b'~'))
+            && (raw.len() > 5 || !matches!(raw, "null" | "Null" | "NULL" | "true" | "True" | "TRUE" | "false" | "False" | "FALSE"))
+          {
+            *pk = Some((raw.to_owned(), false));
+            continue;
+          }
+        }
         let val = match (tag.as_deref(), tag_sfx(tag.as_deref())) {
           (None, _) | (_, Some("raw")) if style == ScalarStyle::Plain => resolve_core_scalar(raw),
           (None, _) | (_, Some("raw" | "str")) => ConfigValue::String(raw.to_owned()),
@@ -171,7 +192,7 @@ pub fn parse_overlay_yaml(filename: &str, content: &str) -> Result<Vec<ConfigVal
   parse_top_level_array(filename, content)
 }
 pub fn overlay_layers_to_patches(base_data: &[ConfigValue], layers: &[&[ConfigValue]]) -> Vec<PatchOptions> {
-  let mut known: HashMap<&str, Cow<'_, ConfigValue>> = HashMap::with_capacity(base_data.len());
+  let mut known: FxHashMap<&str, Cow<'_, ConfigValue>> = FxHashMap::with_capacity_and_hasher(base_data.len(), Default::default());
   index_entries(base_data, &mut known);
   let (mut patches, mut empty_path) = (Vec::new(), Vec::new());
   for &layer in layers {
@@ -209,7 +230,7 @@ pub fn apply_patches(data: &[ConfigValue], patches: &[PatchOptions]) -> PatchRes
   if patches.is_empty() {
     return PatchResult { data: data.to_vec(), warnings: Vec::new() };
   }
-  let (mut out, mut warnings, mut id_index, mut prefix) = (data.to_vec(), Vec::new(), HashMap::with_capacity(data.len()), Vec::new());
+  let (mut out, mut warnings, mut id_index, mut prefix) = (data.to_vec(), Vec::new(), FxHashMap::with_capacity_and_hasher(data.len(), Default::default()), Vec::new());
   index_entry_paths(&out, &mut prefix, 0, &mut id_index);
   for p in patches {
     if let Some(ref ins) = p.insert {
@@ -272,7 +293,12 @@ pub fn dump_json_array(items: &[ConfigValue]) -> String {
   serde_json::to_string_pretty(&wrapped).unwrap_or_default()
 }
 pub fn dump_yaml(value: &ConfigValue) -> String {
-  let mut out = String::with_capacity(256);
+  let est = match value {
+    ConfigValue::Array(xs) => (xs.len() * 128).clamp(256, 65_536),
+    ConfigValue::Object(es) => (es.len() * 64).clamp(256, 65_536),
+    _ => 64,
+  };
+  let mut out = String::with_capacity(est);
   write_yaml(&mut out, value, 0);
   if out.ends_with('\n') {
     out.pop();
@@ -323,13 +349,21 @@ pub(crate) fn parse_scalar(s: &str, yaml_extras: bool) -> ConfigValue {
   ConfigValue::String(s.to_owned())
 }
 
-fn scalar_key(val: &ConfigValue) -> String {
+fn scalar_key(val: ConfigValue) -> (String, bool) {
   match val {
-    ConfigValue::String(s) => s.clone(),
-    ConfigValue::Int(i) => i.to_string(),
-    ConfigValue::Float(f) => f.to_string(),
-    ConfigValue::Bool(b) => b.to_string(),
-    _ => String::new(),
+    ConfigValue::String(s) => {
+      let is_merge = s == "<<";
+      (s, is_merge)
+    }
+    ConfigValue::Int(i) => {
+      let mut s = String::with_capacity(20);
+      push_i64(&mut s, i);
+      (s, false)
+    }
+    ConfigValue::Float(f) => (f.to_string(), false),
+    ConfigValue::Bool(true) => ("true".to_owned(), false),
+    ConfigValue::Bool(false) => ("false".to_owned(), false),
+    _ => (String::new(), false),
   }
 }
 
@@ -359,7 +393,7 @@ fn push_val(val: ConfigValue, stack: &mut [Frame], root: &mut Option<ConfigValue
           obj.insert(k, val);
         }
       }
-      None => *pk = Some((scalar_key(&val), val.as_str() == Some("<<"))),
+      None => *pk = Some(scalar_key(val)),
     },
     None => *root = Some(val),
   }
@@ -422,7 +456,7 @@ pub(crate) fn format_yaml_errors(file: &str, errs: &[YamlError]) -> String {
   errs.iter().map(|e| format!("{file}:{}:{}: {}", e.line, e.column, e.message)).collect::<Vec<_>>().join("; ")
 }
 
-fn index_entries<'a>(list: &'a [ConfigValue], index: &mut HashMap<&'a str, Cow<'a, ConfigValue>>) {
+fn index_entries<'a>(list: &'a [ConfigValue], index: &mut FxHashMap<&'a str, Cow<'a, ConfigValue>>) {
   for entry in list {
     if let Some(id) = entry.spec_id() {
       index.insert(id, Cow::Borrowed(entry));
@@ -450,7 +484,7 @@ impl EntryPath {
   }
 }
 
-fn index_entry_paths(list: &[ConfigValue], prefix: &mut Vec<usize>, start_offset: usize, index: &mut HashMap<String, EntryPath>) {
+fn index_entry_paths(list: &[ConfigValue], prefix: &mut Vec<usize>, start_offset: usize, index: &mut FxHashMap<String, EntryPath>) {
   for (i, item) in list.iter().enumerate() {
     prefix.push(start_offset + i);
     if let Some(id) = item.spec_id() {
@@ -463,7 +497,7 @@ fn index_entry_paths(list: &[ConfigValue], prefix: &mut Vec<usize>, start_offset
   }
 }
 
-fn remove_subtree_paths(list: &[ConfigValue], group_path: &[usize], index: &mut HashMap<String, EntryPath>) {
+fn remove_subtree_paths(list: &[ConfigValue], group_path: &[usize], index: &mut FxHashMap<String, EntryPath>) {
   let mut stack: Vec<&[ConfigValue]> = vec![list];
   while let Some(items) = stack.pop() {
     for item in items {
@@ -492,7 +526,7 @@ fn entry_by_path_mut<'a>(list: &'a mut [ConfigValue], path: &[usize]) -> Option<
 }
 
 fn resolve_patch_target<'a>(
-  out: &'a mut [ConfigValue], id_index: &HashMap<String, EntryPath>, id: &str, exp: Option<&str>, missing_fmt: &str, warnings: &mut Vec<DiagnosticWarning>,
+  out: &'a mut [ConfigValue], id_index: &FxHashMap<String, EntryPath>, id: &str, exp: Option<&str>, missing_fmt: &str, warnings: &mut Vec<DiagnosticWarning>,
 ) -> Option<(EntryPath, &'a mut ConfigValue)> {
   let Some(path) = id_index.get(id).cloned() else {
     warnings.push(DiagnosticWarning::new(missing_fmt, vec![id.to_owned()]));
@@ -533,9 +567,6 @@ fn is_plain_yaml_str(s: &str) -> bool {
   if first.is_ascii_whitespace() || last.is_ascii_whitespace() || last == b':' {
     return false;
   }
-  if s.trim() != s {
-    return false;
-  }
   if matches!(first, b'-' | b'?' | b':' | b',' | b'[' | b']' | b'{' | b'}' | b'#' | b'&' | b'*' | b'!' | b'|' | b'>' | b'\'' | b'"' | b'%' | b'@' | b'`') {
     return false;
   }
@@ -574,22 +605,66 @@ fn is_plain_yaml_str(s: &str) -> bool {
   if matches!(first, b'0'..=b'9' | b'+' | b'.') && s.parse::<f64>().is_ok() {
     return false;
   }
-  if s.contains(": ") || s.contains(" #") {
-    return false;
+  let mut has_non_ascii = false;
+  let mut prev = 0u8;
+  for &b in bytes {
+    if b < 0x20 || b == 0x7f || matches!(b, b',' | b'[' | b']' | b'{' | b'}') {
+      return false;
+    }
+    if (prev == b':' && b == b' ') || (prev == b' ' && b == b'#') {
+      return false;
+    }
+    if b >= 0x80 {
+      has_non_ascii = true;
+    }
+    prev = b;
   }
-  !s.chars().any(|c| c.is_control() || matches!(c, ',' | '[' | ']' | '{' | '}'))
+  !(has_non_ascii && (s.trim() != s || s.chars().any(char::is_control)))
+}
+
+#[inline]
+fn write_yaml_quoted(out: &mut String, s: &str) {
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  out.push('"');
+  let b = s.as_bytes();
+  let mut lit = 0usize;
+  for (i, &c) in b.iter().enumerate() {
+    let esc = match c {
+      b'"' => Some("\\\""),
+      b'\\' => Some("\\\\"),
+      0x08 => Some("\\b"),
+      0x0c => Some("\\f"),
+      b'\n' => Some("\\n"),
+      b'\r' => Some("\\r"),
+      b'\t' => Some("\\t"),
+      0x00..=0x1f => None,
+      _ => continue,
+    };
+    if lit < i {
+      out.push_str(&s[lit..i]);
+    }
+    if let Some(e) = esc {
+      out.push_str(e);
+    } else {
+      let buf = [b'\\', b'u', b'0', b'0', HEX[(c >> 4) as usize], HEX[(c & 0xf) as usize]];
+      if let Ok(u) = std::str::from_utf8(&buf) {
+        out.push_str(u);
+      }
+    }
+    lit = i + 1;
+  }
+  if lit < b.len() {
+    out.push_str(&s[lit..]);
+  }
+  out.push('"');
 }
 
 #[inline]
 fn write_yaml_str(out: &mut String, s: &str) {
   if is_plain_yaml_str(s) {
     out.push_str(s);
-  } else if let Ok(quoted) = serde_json::to_string(s) {
-    out.push_str(&quoted);
   } else {
-    out.push('"');
-    out.push_str(s);
-    out.push('"');
+    write_yaml_quoted(out, s);
   }
 }
 
@@ -608,9 +683,7 @@ fn write_yaml_inline(out: &mut String, v: &ConfigValue) {
     ConfigValue::Null => out.push_str("null"),
     ConfigValue::Bool(true) => out.push_str("true"),
     ConfigValue::Bool(false) => out.push_str("false"),
-    ConfigValue::Int(i) => {
-      let _ = write!(out, "{i}");
-    }
+    ConfigValue::Int(i) => push_i64(out, *i),
     ConfigValue::Float(f) if f.is_nan() => out.push_str(".nan"),
     ConfigValue::Float(f) if f.is_infinite() => out.push_str(if f.is_sign_positive() { ".inf" } else { "-.inf" }),
     ConfigValue::Float(f) => {

@@ -60,3 +60,101 @@ macro_rules! ref_getters {
 pub(crate) fn ensure<E>(ok: bool, err: impl FnOnce() -> E) -> Result<(), E> {
   ok.then_some(()).ok_or_else(err)
 }
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct FxBuildHasher;
+
+#[derive(Default)]
+pub(crate) struct FxHasher(u64);
+
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+impl FxHasher {
+  #[inline]
+  fn mix(&mut self, word: u64) {
+    self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(FX_K);
+  }
+}
+
+impl std::hash::Hasher for FxHasher {
+  #[inline]
+  fn write(&mut self, bytes: &[u8]) {
+    let (chunks, mut rem) = bytes.as_chunks::<8>();
+    for c in chunks {
+      self.mix(u64::from_ne_bytes(*c));
+    }
+    if rem.len() >= 4 {
+      self.mix(u64::from(u32::from_ne_bytes([rem[0], rem[1], rem[2], rem[3]])));
+      rem = &rem[4..];
+    }
+    if rem.len() >= 2 {
+      self.mix(u64::from(u16::from_ne_bytes([rem[0], rem[1]])));
+      rem = &rem[2..];
+    }
+    if let Some(&last) = rem.first() {
+      self.mix(u64::from(last));
+    }
+  }
+  #[inline]
+  fn write_u8(&mut self, i: u8) {
+    self.mix(u64::from(i));
+  }
+  #[inline]
+  fn write_u16(&mut self, i: u16) {
+    self.mix(u64::from(i));
+  }
+  #[inline]
+  fn write_u32(&mut self, i: u32) {
+    self.mix(u64::from(i));
+  }
+  #[inline]
+  fn write_u64(&mut self, i: u64) {
+    self.mix(i);
+  }
+  #[inline]
+  fn write_usize(&mut self, i: usize) {
+    self.mix(i as u64);
+  }
+  #[inline]
+  fn finish(&self) -> u64 {
+    self.0
+  }
+}
+
+impl std::hash::BuildHasher for FxBuildHasher {
+  type Hasher = FxHasher;
+  #[inline]
+  fn build_hasher(&self) -> FxHasher {
+    FxHasher(0)
+  }
+}
+
+pub(crate) type FxHashMap<K, V> = std::collections::HashMap<K, V, FxBuildHasher>;
+pub(crate) type FxHashSet<K> = std::collections::HashSet<K, FxBuildHasher>;
+
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn push_u64(out: &mut String, mut n: u64) {
+  let mut buf = [0u8; 20];
+  let mut i = 20;
+  loop {
+    i -= 1;
+    buf[i] = b'0' + (n % 10) as u8;
+    n /= 10;
+    if n == 0 {
+      break;
+    }
+  }
+  if let Ok(s) = std::str::from_utf8(&buf[i..]) {
+    out.push_str(s);
+  }
+}
+
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn push_i64(out: &mut String, n: i64) {
+  if n < 0 {
+    out.push('-');
+  }
+  push_u64(out, n.unsigned_abs());
+}

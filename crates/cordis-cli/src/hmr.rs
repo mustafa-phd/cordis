@@ -1,4 +1,5 @@
 use crate::include::merge_component_inject;
+use crate::macros::push_u64;
 #[cfg(feature = "template")]
 use crate::runtime::{TemplateServiceEvent, TemplateServiceRegistry};
 use crate::runtime::{WatchDebouncer, run_debounced_channel_loop};
@@ -303,7 +304,7 @@ impl WasmHmr {
   }
   fn watch_dir_options(&self) -> WatchOptions {
     let filter = WatchFilter::Predicate(Arc::new(|rel: &str, is_dir: bool| {
-      let norm = rel.replace('\\', "/");
+      let norm: std::borrow::Cow<'_, str> = if rel.contains('\\') { std::borrow::Cow::Owned(rel.replace('\\', "/")) } else { std::borrow::Cow::Borrowed(rel) };
       let t = norm.trim_start_matches("./").trim_start_matches('/');
       if t.split('/').any(crate::runtime::is_default_ignored_watch_dir) {
         return false;
@@ -911,7 +912,14 @@ impl HmrHttpControl {
   fn is_valid_loopback_request(req: &Request) -> bool {
     if !Self::single_hdr(req, "host", 128).is_some_and(|h| {
       let h = h.trim();
-      !h.is_empty() && !h.contains(['/', '?', '#', '@', '\\']) && Self::is_loopback(&format!("http://{h}"), false)
+      if h.is_empty() || h.contains(['/', '?', '#', '@', '\\']) {
+        return false;
+      }
+      let mut buf = [0u8; 7 + 128];
+      buf[..7].copy_from_slice(b"http://");
+      let end = 7 + h.len();
+      buf[7..end].copy_from_slice(h.as_bytes());
+      std::str::from_utf8(&buf[..end]).is_ok_and(|url| Self::is_loopback(url, false))
     }) {
       return false;
     }
@@ -922,10 +930,13 @@ impl HmrHttpControl {
       if sfs_count > 1 || t.len() > 32 {
         return false;
       }
-      match t.trim().to_ascii_lowercase().as_str() {
-        "same-origin" | "none" => {}
-        "same-site" if allow_ss => saw_ss = true,
-        _ => return false,
+      let trimmed = t.trim();
+      if trimmed.eq_ignore_ascii_case("same-origin") || trimmed.eq_ignore_ascii_case("none") {
+        // allowed
+      } else if allow_ss && trimmed.eq_ignore_ascii_case("same-site") {
+        saw_ss = true;
+      } else {
+        return false;
       }
     }
     [("origin", 128, false), ("referer", 2048, true)].into_iter().all(|(n, max, ap)| req.headers().get_all(n).into_iter().all(|s| s.len() <= max && Self::is_loopback(s.trim(), ap)))
@@ -1013,7 +1024,9 @@ impl HmrHttpControl {
     }
     let data = serde_json::to_string(&SsePayload { seq: env.seq, timestamp_ms: env.timestamp_ms, event_type: env.event.event_type(), event: EventPayload(&env.event) })
       .map_err(|e| ServerError::Internal(e.to_string()))?;
-    Ok(SseEvent::new().id(env.seq.to_string())?.event(env.event.event_type())?.data(data))
+    let mut id_buf = String::with_capacity(20);
+    push_u64(&mut id_buf, env.seq);
+    Ok(SseEvent::new().id(id_buf)?.event(env.event.event_type())?.data(data))
   }
 }
 impl HmrServerHandle {

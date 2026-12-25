@@ -4,8 +4,7 @@ use crate::env::{CliEnvResult, EnvConfig, EnvLoadOptions, FsFileReader, load_cli
 use crate::hmr::{HmrConfig, WasmHmr};
 use crate::include::{ComponentMap, Include, IncludeConfig};
 use crate::ipc::{ExitPayload, HeartbeatPayload, IpcError, IpcMessage, ShutdownSignals, StartPayload, read_frame, write_frame};
-#[cfg(any(feature = "hmr", feature = "builder"))]
-use crate::signing::DEFAULT_IGNORED_WATCH_DIRS;
+use crate::macros::FxHashSet;
 use crate::signing::{load_trust_store_from_paths_with_fallback, write_file_atomic};
 use crate::wasm_host::resolve_worker_wasm_capabilities;
 use crate::yaml::PatchOptions;
@@ -708,7 +707,7 @@ pub struct WatchDebouncer<T: Eq + Hash> {
   window: Duration,
   max_wait: Duration,
   max_pending: usize,
-  pending: HashSet<T>,
+  pending: FxHashSet<T>,
   first_event_at: Option<Instant>,
   deadline: Option<Instant>,
   overflowed: bool,
@@ -718,7 +717,7 @@ impl<T: Eq + Hash> WatchDebouncer<T> {
     Self::with_limits(window, window.saturating_mul(4), DEFAULT_WATCH_MAX_PENDING)
   }
   pub fn with_limits(window: Duration, max_wait: Duration, max_pending: usize) -> Self {
-    Self { window, max_wait: max_wait.max(window), max_pending, pending: HashSet::new(), first_event_at: None, deadline: None, overflowed: false }
+    Self { window, max_wait: max_wait.max(window), max_pending, pending: FxHashSet::default(), first_event_at: None, deadline: None, overflowed: false }
   }
   pub fn push(&mut self, item: T, now: Instant) {
     let first = *self.first_event_at.get_or_insert(now);
@@ -876,8 +875,7 @@ impl TemplateServiceRegistry {
 
 #[cfg(any(feature = "hmr", feature = "builder"))]
 pub(crate) fn is_default_ignored_watch_dir(seg: &str) -> bool {
-  static SET: std::sync::LazyLock<std::collections::HashSet<&'static str>> = std::sync::LazyLock::new(|| DEFAULT_IGNORED_WATCH_DIRS.iter().copied().collect());
-  SET.contains(seg)
+  matches!(seg, "target" | ".git" | ".hg" | ".svn" | "dist" | "build" | "out" | "gen" | "node_modules" | "__pycache__" | ".venv" | "venv" | ".mypy_cache" | ".pytest_cache" | ".ruff_cache")
 }
 
 fn reg_async<F, Fut>(map: &ComponentMap, name: &'static str, f: F)

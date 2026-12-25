@@ -1,4 +1,5 @@
 use crate::config::{InterpolationIssue, SourceLocation, builtin_service_feature};
+use crate::macros::{FxHashMap, FxHashSet};
 #[cfg(feature = "template")]
 use crate::wasm_host::parse_template_intercept;
 use crate::wasm_host::{WasmPluginTable, WasmSpawnerState, parse_fs_intercept};
@@ -15,7 +16,7 @@ use cordis_template::TEMPLATE_SERVICE_NAME;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -121,7 +122,7 @@ priv_structs! {
   pub(crate) struct PreloadedInclude { digest: Blake3Hash, pub(crate) effective_tree: Vec<ConfigValue> }
   #[derive(Clone)] pub struct Include { state: Arc<IncludeState> }
   #[derive(Default)]
-  struct GroupState { config: Vec<ConfigValue>, config_index: HashMap<String, usize>, children: HashMap<String, Fiber>, disposed: bool }
+  struct GroupState { config: Vec<ConfigValue>, config_index: FxHashMap<String, usize>, children: FxHashMap<String, Fiber>, disposed: bool }
   struct WatchGuard { watcher: Arc<Watcher>, unsub: Option<Box<dyn FnOnce() + Send>>, task: Option<tokio::task::JoinHandle<()>> }
   struct IncludeInner {
     group: Group, components: ComponentMap, wasm: WasmSpawnerState, effective_tree: Vec<ConfigValue>,
@@ -203,7 +204,13 @@ impl Group {
   }
   pub fn reconcile(&self, next: Vec<ConfigValue>) -> Result<Vec<GroupAction>, CoreError> {
     ensure_valid(&next)?;
-    let actions = diff_group(&lock(&self.state).config, &next);
+    let actions = {
+      let st = lock(&self.state);
+      if st.disposed || st.config == next {
+        return Ok(Vec::new());
+      }
+      diff_group(&st.config, &next)
+    };
     self.apply_actions(&actions, Some(next))?;
     Ok(actions)
   }
@@ -723,19 +730,45 @@ fn fmt_path(path: &[PathSegment]) -> String {
 }
 
 fn diff_group(prev: &[ConfigValue], next: &[ConfigValue]) -> Vec<GroupAction> {
-  let prev_map: HashMap<&str, &ConfigValue> = prev.iter().filter_map(|d| d.spec_id().map(|id| (id, d))).collect();
-  let mut actions = Vec::new();
-  let mut next_ids = HashSet::with_capacity(next.len());
-  for d in next {
-    let Some(id) = d.spec_id() else { continue };
-    next_ids.insert(id);
-    match prev_map.get(id) {
-      None => actions.push(GroupAction::Create { id: id.to_owned(), config: d.clone() }),
-      Some(o) if *o != d => actions.push(GroupAction::Update { id: id.to_owned(), config: d.clone() }),
-      Some(_) => {}
+  if prev.is_empty() {
+    let mut actions = Vec::with_capacity(next.len());
+    for d in next {
+      if let Some(id) = d.spec_id() {
+        actions.push(GroupAction::Create { id: id.to_owned(), config: d.clone() });
+      }
+    }
+    return actions;
+  }
+  if prev == next {
+    return Vec::new();
+  }
+  let mut prev_map: FxHashMap<&str, (usize, &ConfigValue)> = FxHashMap::with_capacity_and_hasher(prev.len(), Default::default());
+  for (idx, d) in prev.iter().enumerate() {
+    if let Some(id) = d.spec_id() {
+      prev_map.insert(id, (idx, d));
     }
   }
-  actions.extend(prev.iter().filter_map(ConfigValue::spec_id).filter(|id| !next_ids.contains(id)).map(|id| GroupAction::Remove { id: id.to_owned() }));
+  let mut matched = vec![false; prev.len()];
+  let mut actions = Vec::new();
+  for d in next {
+    let Some(id) = d.spec_id() else { continue };
+    match prev_map.get(id) {
+      None => actions.push(GroupAction::Create { id: id.to_owned(), config: d.clone() }),
+      Some(&(slot, o)) => {
+        matched[slot] = true;
+        if o != d {
+          actions.push(GroupAction::Update { id: id.to_owned(), config: d.clone() });
+        }
+      }
+    }
+  }
+  for (idx, d) in prev.iter().enumerate() {
+    if !matched[idx]
+      && let Some(id) = d.spec_id()
+    {
+      actions.push(GroupAction::Remove { id: id.to_owned() });
+    }
+  }
   actions
 }
 
@@ -744,13 +777,32 @@ fn decl_id(decl: &ConfigValue) -> Option<&str> {
 }
 
 fn ensure_valid(decls: &[ConfigValue]) -> Result<(), CoreError> {
-  let mut counts: HashMap<&str, usize> = HashMap::with_capacity(decls.len());
+  let mut seen: FxHashSet<&str> = FxHashSet::with_capacity_and_hasher(decls.len(), Default::default());
+  let mut valid = true;
+  for d in decls {
+    let Some(obj) = d.as_object_ref() else {
+      valid = false;
+      break;
+    };
+    let Some(id) = obj.get("id").and_then(ConfigValue::as_str).filter(|s| !s.is_empty()) else {
+      valid = false;
+      break;
+    };
+    if !seen.insert(id) {
+      valid = false;
+      break;
+    }
+  }
+  if valid {
+    return Ok(());
+  }
+  let mut counts: FxHashMap<&str, usize> = FxHashMap::with_capacity_and_hasher(decls.len(), Default::default());
   for id in decls.iter().filter_map(decl_id).filter(|s| !s.is_empty()) {
     *counts.entry(id).or_default() += 1;
   }
   let mut issues = Vec::new();
   for (i, d) in decls.iter().enumerate() {
-    if d.as_object().is_none() {
+    if d.as_object_ref().is_none() {
       issues.push(format!("declaration must be an object (at {i})"));
     } else if let Some(msg) = match decl_id(d) {
       None | Some("") => Some(format!("id is required (at {i}.id)")),
@@ -760,7 +812,7 @@ fn ensure_valid(decls: &[ConfigValue]) -> Result<(), CoreError> {
       issues.push(msg);
     }
   }
-  if issues.is_empty() { Ok(()) } else { Err(CoreError::custom(format!("invalid group config: {}", issues.join("; ")))) }
+  Err(CoreError::custom(format!("invalid group config: {}", issues.join("; "))))
 }
 
 fn is_decl_disabled(d: &ConfigValue) -> bool {
@@ -873,7 +925,7 @@ fn apply_decl_intercepts(ctx: &Context, decl: &ConfigValue) -> Result<Context, C
 
 fn validate_decl_target(decl: &ConfigValue, components: &ComponentMap, anc_dis: bool) -> Result<(), HostError> {
   let name = crate::wasm_host::decl_name(decl);
-  ensure(!(cordis_package_wasm::wasm_policy::is_forbidden_native_extension(&name)), || HostError::new("NATIVE_MODULE_REJECTED", format!("native dynamic library `{name}` is forbidden")))?;
+  ensure(!(cordis_package_wasm::wasm_policy::is_forbidden_native_extension(name)), || HostError::new("NATIVE_MODULE_REJECTED", format!("native dynamic library `{name}` is forbidden")))?;
   let dis = anc_dis || is_decl_disabled(decl);
   if name == GROUP_NAME {
     for item in extract_group_items_slice(decl) {
@@ -881,13 +933,13 @@ fn validate_decl_target(decl: &ConfigValue, components: &ComponentMap, anc_dis: 
     }
     return Ok(());
   }
-  if dis || components.contains(&name) {
+  if dis || components.contains(name) {
     return Ok(());
   }
-  if is_wasm_path(&name) {
+  if is_wasm_path(name) {
     return Ok(());
   }
-  if let Some(cap) = builtin_service_feature(&name)
+  if let Some(cap) = builtin_service_feature(name)
     && !cap.enabled
   {
     return Err(HostError::new("FEATURE_DISABLED", format!("built-in service `{name}` is not enabled in this build; rebuild with `--features {}` or `--features full-services`", cap.feature)));
@@ -906,11 +958,11 @@ fn spawn_inner(ctx: &Context, decl: &ConfigValue, env: &SpecRuntimeEnv) -> Resul
   let (comp, cfg): (CoreComponent, Arc<dyn Any + Send + Sync>) = if name == GROUP_NAME {
     let items = extract_group_items_slice(decl).to_vec();
     (Group::component(build_spec_spawner_from_env(env.clone())), Arc::new(items))
-  } else if let Some(comp) = env.components.get(&name) {
+  } else if let Some(comp) = env.components.get(name) {
     (comp, Arc::new(decl.get("config").cloned().unwrap_or(ConfigValue::Null)))
   } else {
-    if is_wasm_path(&name) {
-      return crate::wasm_host::spawn_wasm_inner_fiber(&inner_ctx, decl, &name, decl_inject, &env.wasm);
+    if is_wasm_path(name) {
+      return crate::wasm_host::spawn_wasm_inner_fiber(&inner_ctx, decl, name, decl_inject, &env.wasm);
     }
     return Err(crate::wasm_host::cerr(format!("MODULE_NOT_FOUND: component `{name}` not registered")));
   };
@@ -932,7 +984,7 @@ fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &SpecRuntimeEn
   let env = env.clone();
   let spec_name = crate::wasm_host::decl_name(&decl);
   #[cfg(feature = "server")]
-  let needs_wasi_http_bridge = is_wasm_path(&spec_name) && !crate::wasm_host::parse_decl_wasi_http_routes(&decl)?.is_empty();
+  let needs_wasi_http_bridge = is_wasm_path(spec_name) && !crate::wasm_host::parse_decl_wasi_http_routes(&decl)?.is_empty();
   let controller = CoreComponent::with_config_async::<ConfigValue, _>(move |ctx, initial_cfg| {
     let env = env.clone();
     Box::pin(async move {
@@ -1010,9 +1062,9 @@ fn resolve_effective_tree(
   };
   combined.extend_from_slice(programmatic_patches);
   let candidate = if combined.is_empty() { base_items.to_vec() } else { apply_patches(base_items, &combined).data };
-  let env_btree: BTreeMap<String, String> = env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
   let (resolved, _) =
-    crate::config::apply_env_and_overrides_to_value(&ConfigValue::Array(candidate), &env_btree, None, env_prefix, env_separator, cli_overrides, None).map_err(LoadReconcileError::EnvInterpolation)?;
+    crate::config::apply_env_and_overrides_generic(&ConfigValue::Array(candidate), env, env.iter().map(|(k, v)| (k.as_str(), v.as_str())), None, env_prefix, env_separator, cli_overrides, None)
+      .map_err(LoadReconcileError::EnvInterpolation)?;
   Ok(match resolved {
     ConfigValue::Array(items) => items,
     _ => Vec::new(),
@@ -1047,7 +1099,7 @@ fn composite_digest(base: Blake3Hash, overlays: &[Option<Blake3Hash>; 3]) -> Bla
 fn actions_have_wasm(actions: &[GroupAction], components: &ComponentMap) -> bool {
   fn has_wasm(decl: &ConfigValue, components: &ComponentMap, anc_dis: bool) -> bool {
     let (dis, name) = (anc_dis || is_decl_disabled(decl), crate::wasm_host::decl_name(decl));
-    if name == GROUP_NAME { extract_group_items_slice(decl).iter().any(|item| has_wasm(item, components, dis)) } else { !dis && !components.contains(&name) && is_wasm_path(&name) }
+    if name == GROUP_NAME { extract_group_items_slice(decl).iter().any(|item| has_wasm(item, components, dis)) } else { !dis && !components.contains(name) && is_wasm_path(name) }
   }
   actions.iter().any(|a| matches!(a, GroupAction::Create { config, .. } | GroupAction::Update { config, .. } if has_wasm(config, components, false)))
 }
@@ -1076,9 +1128,9 @@ fn validate_wasm_actions_sync(
       for item in extract_group_items_slice(decl) {
         walk(item, ctx, dis, out)?;
       }
-    } else if !dis && !ctx.2.contains(&name) && is_wasm_path(&name) {
-      let prepared = crate::wasm_host::prepare_wasm_decl_with_verified(decl, &name, ctx.0, ctx.1, ctx.3, ctx.4).map_err(|(c, m)| HostError::new(c, m))?;
-      out.insert((decl.spec_id().map(str::to_owned), name), prepared);
+    } else if !dis && !ctx.2.contains(name) && is_wasm_path(name) {
+      let prepared = crate::wasm_host::prepare_wasm_decl_with_verified(decl, name, ctx.0, ctx.1, ctx.3, ctx.4).map_err(|(c, m)| HostError::new(c, m))?;
+      out.insert((decl.spec_id().map(str::to_owned), name.to_owned()), prepared);
     }
     Ok(())
   }
