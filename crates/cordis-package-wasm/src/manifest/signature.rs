@@ -97,24 +97,41 @@ impl Serialize for CanonicalSchemaFields<'_> {
   }
 }
 
+struct SortedSet<'a>(&'a HashSet<String>);
+
+impl Serialize for SortedSet<'_> {
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    let len = self.0.len();
+    if len == 0 {
+      return serializer.collect_seq(std::iter::empty::<&str>());
+    }
+    if len == 1 {
+      return serializer.collect_seq(self.0.iter().map(String::as_str));
+    }
+    const STACK_CAP: usize = 16;
+    if len <= STACK_CAP {
+      let mut arr = [""; STACK_CAP];
+      for (slot, s) in arr.iter_mut().zip(self.0.iter()) {
+        *slot = s.as_str();
+      }
+      arr[..len].sort_unstable();
+      return serializer.collect_seq(&arr[..len]);
+    }
+    let mut out: Vec<&str> = self.0.iter().map(String::as_str).collect();
+    out.sort_unstable();
+    serializer.collect_seq(out)
+  }
+}
+
 #[derive(Serialize)]
 struct CanonicalManifest<'a> {
   name: &'a str,
-  sets: [Vec<&'a str>; 7],
+  sets: [SortedSet<'a>; 7],
   fs_root: Option<&'a str>,
   profile: Option<&'a str>,
   limits: Option<&'a WasmManifestLimits>,
   wasi: Option<&'a WasmWasiPolicy>,
   config_schema: Option<(bool, CanonicalSchemaFields<'a>)>,
-}
-
-fn sorted_set(set: &HashSet<String>) -> Vec<&str> {
-  if set.is_empty() {
-    return Vec::new();
-  }
-  let mut out: Vec<&str> = set.iter().map(String::as_str).collect();
-  out.sort_unstable();
-  out
 }
 
 /// Computes a deterministic canonical BLAKE3 digest of all policy-bearing fields in `m`
@@ -123,13 +140,13 @@ pub fn manifest_canonical_digest(m: &WasmPluginManifest) -> Blake3Hash {
   let canonical = CanonicalManifest {
     name: &m.name,
     sets: [
-      sorted_set(&m.inject),
-      sorted_set(&m.allowed_events),
-      sorted_set(&m.allowed_outbound_hosts),
-      sorted_set(&m.allowed_env),
-      sorted_set(&m.allowed_kv_stores),
-      sorted_set(&m.allowed_variables),
-      sorted_set(&m.allowed_provides),
+      SortedSet(&m.inject),
+      SortedSet(&m.allowed_events),
+      SortedSet(&m.allowed_outbound_hosts),
+      SortedSet(&m.allowed_env),
+      SortedSet(&m.allowed_kv_stores),
+      SortedSet(&m.allowed_variables),
+      SortedSet(&m.allowed_provides),
     ],
     fs_root: m.fs_root.as_deref(),
     profile: m.profile.map(|p| p.as_str()),
