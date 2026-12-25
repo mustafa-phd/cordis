@@ -5,16 +5,38 @@ use url::Url;
 
 use crate::error::HttpError;
 
+const HEX_LUT: [u8; 256] = {
+  let mut t = [0xFFu8; 256];
+  let mut i = 0usize;
+  while i < 10 {
+    t[(b'0' as usize) + i] = i as u8;
+    i += 1;
+  }
+  let mut j = 0usize;
+  while j < 6 {
+    t[(b'a' as usize) + j] = (10 + j) as u8;
+    t[(b'A' as usize) + j] = (10 + j) as u8;
+    j += 1;
+  }
+  t
+};
+
 pub fn mime_type_for_path(path: &str) -> &'static str {
-  let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
-  let Some((stem, ext)) = file.rsplit_once('.') else {
+  let bytes = path.as_bytes();
+  let file_start = memchr::memrchr2(b'/', b'\\', bytes).map_or(0, |i| i + 1);
+  let file = &bytes[file_start..];
+  let Some(dot) = memchr::memrchr(b'.', file) else {
     return "application/octet-stream";
   };
-  if stem.is_empty() || ext.is_empty() || ext.len() > 5 || !ext.is_ascii() {
+  let ext = &file[dot + 1..];
+  if dot == 0 || ext.is_empty() || ext.len() > 5 {
     return "application/octet-stream";
   }
   let mut buf = [0u8; 5];
-  for (dst, &b) in buf.iter_mut().zip(ext.as_bytes()) {
+  for (dst, &b) in buf.iter_mut().zip(ext) {
+    if !b.is_ascii() {
+      return "application/octet-stream";
+    }
     *dst = b.to_ascii_lowercase();
   }
   match &buf[..ext.len()] {
@@ -40,12 +62,60 @@ pub fn mime_type_for_path(path: &str) -> &'static str {
 crate::fwd_methods! {
   #[inline]
   pub fn decode_percent_lenient(input: &str) -> Cow<'_, str> {
-    if memchr::memchr(b'%', input.as_bytes()).is_none() {
+    let b = input.as_bytes();
+    let Some(first) = memchr::memchr(b'%', b) else {
       return Cow::Borrowed(input);
+    };
+    let mut out = Vec::with_capacity(b.len());
+    let mut pos = 0usize;
+    let mut pct = first;
+    loop {
+      out.extend_from_slice(&b[pos..pct]);
+      if pct + 2 < b.len() {
+        let hi = HEX_LUT[b[pct + 1] as usize];
+        let lo = HEX_LUT[b[pct + 2] as usize];
+        if (hi | lo) < 0x10 {
+          out.push((hi << 4) | lo);
+          pos = pct + 3;
+        } else {
+          out.push(b'%');
+          pos = pct + 1;
+        }
+      } else {
+        out.extend_from_slice(&b[pct..]);
+        pos = b.len();
+        break;
+      }
+      match memchr::memchr(b'%', &b[pos..]) {
+        Some(rel) => pct = pos + rel,
+        None => break,
+      }
     }
-    percent_encoding::percent_decode_str(input).decode_utf8_lossy()
+    if pos < b.len() {
+      out.extend_from_slice(&b[pos..]);
+    }
+    match String::from_utf8(out) {
+      Ok(s) => Cow::Owned(s),
+      Err(e) => Cow::Owned(String::from_utf8_lossy(e.as_bytes()).into_owned()),
+    }
   }
-  pub fn sanitize_parsed_url(url: &Url) -> String { if url.username().is_empty() && url.password().is_none() { return url.as_str().to_owned(); } let mut c = url.clone(); let _ = (c.set_username(""), c.set_password(None)); c.into() }
+  pub fn sanitize_parsed_url(url: &Url) -> String {
+    if url.username().is_empty() && url.password().is_none() {
+      return url.as_str().to_owned();
+    }
+    let s = url.as_str();
+    let after_scheme = url.scheme().len() + 3;
+    let userinfo_len = url.username().len() + url.password().map_or(0, |p| 1 + p.len());
+    if s.as_bytes().get(url.scheme().len()..after_scheme) == Some(b"://") && s.as_bytes().get(after_scheme + userinfo_len) == Some(&b'@') {
+      let mut out = String::with_capacity(s.len() - userinfo_len - 1);
+      out.push_str(&s[..after_scheme]);
+      out.push_str(&s[after_scheme + userinfo_len + 1..]);
+      return out;
+    }
+    let mut c = url.clone();
+    let _ = (c.set_username(""), c.set_password(None));
+    c.into()
+  }
   pub(crate) fn sanitize_parsed_url_owned(mut url: Url) -> String {
     if !url.username().is_empty() || url.password().is_some() {
       let _ = (url.set_username(""), url.set_password(None));
@@ -88,23 +158,92 @@ pub fn decode_percent_strict(input: &str) -> Result<String, &'static str> {
   let Some(first) = memchr::memchr(b'%', b) else {
     return Ok(input.to_owned());
   };
-  let mut i = first;
+  let mut out = Vec::with_capacity(b.len().saturating_sub(2));
+  let mut pos = 0usize;
+  let mut pct = first;
   loop {
-    if !b.get(i + 1).is_some_and(u8::is_ascii_hexdigit) || !b.get(i + 2).is_some_and(u8::is_ascii_hexdigit) {
+    if pct + 2 >= b.len() {
       return Err("malformed percent-encoding");
     }
-    i += 3;
-    match memchr::memchr(b'%', &b[i..]) {
-      Some(rel) => i += rel,
+    let hi = HEX_LUT[b[pct + 1] as usize];
+    let lo = HEX_LUT[b[pct + 2] as usize];
+    if (hi | lo) >= 0x10 {
+      return Err("malformed percent-encoding");
+    }
+    out.extend_from_slice(&b[pos..pct]);
+    out.push((hi << 4) | lo);
+    pos = pct + 3;
+    match memchr::memchr(b'%', &b[pos..]) {
+      Some(rel) => pct = pos + rel,
       None => break,
     }
   }
-  percent_encoding::percent_decode_str(input).decode_utf8().map(Cow::into_owned).map_err(|_| "invalid UTF-8")
+  if pos < b.len() {
+    out.extend_from_slice(&b[pos..]);
+  }
+  String::from_utf8(out).map_err(|_| "invalid UTF-8")
+}
+
+fn try_fast_sanitize_http_url(raw: &str) -> Option<String> {
+  let (prefix_len, default_port) = if raw.starts_with("https://") {
+    (8usize, b"443".as_slice())
+  } else if raw.starts_with("http://") {
+    (7usize, b"80".as_slice())
+  } else {
+    return None;
+  };
+  let bytes = raw.as_bytes();
+  if !bytes.iter().all(|&b| b > 0x20 && b < 0x7F && b != b'\\' && b != b'<' && b != b'>' && b != b'"' && b != b'`' && b != b'{' && b != b'}') {
+    return None;
+  }
+  let rest = &bytes[prefix_len..];
+  let auth_end = memchr::memchr3(b'/', b'?', b'#', rest).unwrap_or(rest.len());
+  if rest.get(auth_end) != Some(&b'/') {
+    return None;
+  }
+  let auth = &rest[..auth_end];
+  let at = memchr::memrchr(b'@', auth)?;
+  let hostport = &auth[at + 1..];
+  if hostport.is_empty() {
+    return None;
+  }
+  let (host, port) = match memchr::memchr(b':', hostport) {
+    Some(colon) => (&hostport[..colon], Some(&hostport[colon + 1..])),
+    None => (hostport, None),
+  };
+  if host.is_empty() || !host.iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.') {
+    return None;
+  }
+  if host.first().is_some_and(u8::is_ascii_digit) {
+    return None;
+  }
+  if let Some(p) = port {
+    if p.is_empty() || p.len() > 5 || p == default_port || p[0] == b'0' || !p.iter().all(u8::is_ascii_digit) {
+      return None;
+    }
+    let val: u32 = p.iter().fold(0u32, |acc, &d| acc * 10 + u32::from(d - b'0'));
+    if val == 0 || val > u32::from(u16::MAX) {
+      return None;
+    }
+  }
+  let after_auth = &rest[auth_end..];
+  let path_end = memchr::memchr2(b'?', b'#', after_auth).unwrap_or(after_auth.len());
+  let path = &after_auth[..path_end];
+  if path.windows(2).any(|w| w == b"/." || w == b"..") {
+    return None;
+  }
+  let mut out = String::with_capacity(raw.len() - (at + 1));
+  out.push_str(&raw[..prefix_len]);
+  out.push_str(&raw[prefix_len + at + 1..]);
+  Some(out)
 }
 
 pub fn sanitize_url(raw: &str) -> String {
   if memchr::memchr(b'@', raw.as_bytes()).is_none() {
     return raw.to_owned();
+  }
+  if let Some(fast) = try_fast_sanitize_http_url(raw) {
+    return fast;
   }
   Url::parse(raw).map_or_else(
     |_| {

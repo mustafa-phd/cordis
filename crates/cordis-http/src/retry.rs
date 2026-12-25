@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -49,29 +50,99 @@ pub struct ResolvedRetryPolicy {
   pub methods: HashSet<String>,
   pub status_codes: HashSet<u16>,
 }
+static DEFAULT_RETRY_METHODS: LazyLock<HashSet<String>> = LazyLock::new(|| ["GET", "HEAD", "OPTIONS", "PUT", "DELETE"].into_iter().map(str::to_owned).collect());
+static DEFAULT_RETRY_STATUSES: LazyLock<HashSet<u16>> = LazyLock::new(|| [408, 429, 500, 502, 503, 504].into_iter().collect());
+
 impl ResolvedRetryPolicy {
-  crate::fwd_methods! {
-    pub fn allows_method(&self, m: &str) -> bool { if !m.bytes().any(|b| b.is_ascii_lowercase()) { self.methods.contains(m) } else { self.methods.iter().any(|a| a.eq_ignore_ascii_case(m)) } }
-    pub fn allows_status(&self, s: u16) -> bool { self.status_codes.contains(&s) }
+  #[inline]
+  pub fn allows_method(&self, m: &str) -> bool {
+    if !m.bytes().any(|b| b.is_ascii_lowercase()) {
+      return self.methods.contains(m);
+    }
+    let bytes = m.as_bytes();
+    if bytes.len() <= 16 && m.is_ascii() {
+      let mut buf = [0u8; 16];
+      for (dst, &b) in buf.iter_mut().zip(bytes) {
+        *dst = b.to_ascii_uppercase();
+      }
+      if let Ok(upper) = std::str::from_utf8(&buf[..bytes.len()]) {
+        return self.methods.contains(upper);
+      }
+    }
+    self.methods.iter().any(|a| a.eq_ignore_ascii_case(m))
+  }
+  #[inline]
+  pub fn allows_status(&self, s: u16) -> bool {
+    self.status_codes.contains(&s)
   }
 }
 
 pub fn resolve_retry_policy(cfg: &RetryConfig) -> ResolvedRetryPolicy {
+  let methods = match cfg.methods.as_ref() {
+    None => DEFAULT_RETRY_METHODS.clone(),
+    Some(m) => {
+      let mut set = HashSet::with_capacity(m.len());
+      for s in m {
+        set.insert(if s.bytes().any(|b| b.is_ascii_lowercase()) { s.to_ascii_uppercase() } else { s.clone() });
+      }
+      set
+    }
+  };
+  let status_codes = match cfg.status_codes.as_ref() {
+    None => DEFAULT_RETRY_STATUSES.clone(),
+    Some(s) => {
+      let mut set = HashSet::with_capacity(s.len());
+      set.extend(s.iter().copied());
+      set
+    }
+  };
   ResolvedRetryPolicy {
     max_retries: cfg.max_retries.unwrap_or(0),
     delay: Duration::from_millis(cfg.delay.unwrap_or(500)),
     max_delay: Duration::from_millis(cfg.max_delay.unwrap_or(30_000)),
     backoff_factor: cfg.backoff_factor.unwrap_or(2.0).max(1.0),
     jitter: cfg.jitter.unwrap_or(true),
-    methods: cfg.methods.as_ref().map_or_else(|| ["GET", "HEAD", "OPTIONS", "PUT", "DELETE"].into_iter().map(str::to_owned).collect(), |m| m.iter().map(|s| s.to_ascii_uppercase()).collect()),
-    status_codes: cfg.status_codes.as_ref().map_or_else(|| [408, 429, 500, 502, 503, 504].into_iter().collect(), |s| s.iter().copied().collect()),
+    methods,
+    status_codes,
   }
 }
 
 crate::fwd_methods! {
-  pub fn parse_retry_after(value: &str) -> Option<Duration> { value.trim().parse::<u64>().ok().map(Duration::from_secs) }
   #[inline]
-  pub fn compute_backoff_delay_with_random(p: &ResolvedRetryPolicy, attempt: u32, rand: f64) -> Duration { let raw = (p.delay.as_millis() as f64 * p.backoff_factor.powi(attempt.min(30) as i32)).min(p.max_delay.as_millis() as f64); Duration::from_millis((if p.jitter { raw * (0.5 + 0.5 * rand.clamp(0.0, 1.0)) } else { raw }).max(0.0) as u64) }
+  pub fn parse_retry_after(value: &str) -> Option<Duration> {
+    let mut b = value.as_bytes();
+    if b.is_empty() {
+      return None;
+    }
+    if b[0].is_ascii() && b[b.len() - 1].is_ascii() {
+      while let Some((&first, rest)) = b.split_first() {
+        if first.is_ascii_whitespace() { b = rest; } else { break; }
+      }
+      while let Some((&last, rest)) = b.split_last() {
+        if last.is_ascii_whitespace() { b = rest; } else { break; }
+      }
+      if b.is_empty() {
+        return None;
+      }
+      let mut acc = 0u64;
+      for &c in b {
+        let d = c.wrapping_sub(b'0');
+        if d > 9 {
+          return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(u64::from(d))?;
+      }
+      return Some(Duration::from_secs(acc));
+    }
+    value.trim().parse::<u64>().ok().map(Duration::from_secs)
+  }
+  #[inline]
+  pub fn compute_backoff_delay_with_random(p: &ResolvedRetryPolicy, attempt: u32, rand: f64) -> Duration {
+    let exp = attempt.min(30);
+    let scale = if p.backoff_factor == 2.0 { (1u64 << exp) as f64 } else { p.backoff_factor.powi(exp as i32) };
+    let raw = (p.delay.as_millis() as f64 * scale).min(p.max_delay.as_millis() as f64);
+    Duration::from_millis((if p.jitter { raw * (0.5 + 0.5 * rand.clamp(0.0, 1.0)) } else { raw }).max(0.0) as u64)
+  }
   #[inline]
   pub fn compute_backoff_delay(p: &ResolvedRetryPolicy, attempt: u32) -> Duration {
     if !p.jitter {
