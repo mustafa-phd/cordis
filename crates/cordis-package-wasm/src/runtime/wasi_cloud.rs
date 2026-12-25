@@ -2,8 +2,10 @@ use super::store::{WasmStoreState, charge_host_call};
 use crate::abi::WasmLogLevel;
 use crate::stores::KvStore;
 use crate::wire::services::kv::{KvCasResult, KvSetEntry};
+use std::collections::HashMap;
 use std::sync::Arc;
 use wasmtime::component::{Linker, Resource, ResourceType};
+use wasmtime_wasi::ResourceTable;
 
 wasmtime::component::bindgen!({
   path: "wit/wasi-cloud",
@@ -25,7 +27,51 @@ pub struct WasiKvCas {
   store_name: String,
   key: String,
   expected_version: Option<u64>,
-  current_value: Option<Vec<u8>>,
+  current_value: Option<Arc<[u8]>>,
+}
+
+#[derive(Clone, Copy)]
+enum TrackedCloudResource {
+  Bucket,
+  Cas,
+}
+
+#[derive(Default)]
+pub(super) struct WasiCloudResourceTracker {
+  resources: HashMap<u32, TrackedCloudResource>,
+}
+
+impl WasiCloudResourceTracker {
+  fn push_bucket(&mut self, table: &mut ResourceTable, val: WasiKvBucket) -> Result<Resource<WasiKvBucket>, wasmtime_wasi::ResourceTableError> {
+    let res = table.push(val)?;
+    self.resources.insert(res.rep(), TrackedCloudResource::Bucket);
+    Ok(res)
+  }
+
+  fn push_cas(&mut self, table: &mut ResourceTable, val: WasiKvCas) -> Result<Resource<WasiKvCas>, wasmtime_wasi::ResourceTableError> {
+    let res = table.push(val)?;
+    self.resources.insert(res.rep(), TrackedCloudResource::Cas);
+    Ok(res)
+  }
+
+  fn untrack(&mut self, rep: u32) {
+    self.resources.remove(&rep);
+  }
+
+  /// Deletes only transient per-call `wasi:keyvalue` resources from `table`,
+  /// preserving persistent WASI stdio and preopen handles.
+  pub(super) fn reset(&mut self, table: &mut ResourceTable) {
+    for (rep, kind) in self.resources.drain() {
+      match kind {
+        TrackedCloudResource::Bucket => {
+          let _ = table.delete(Resource::<WasiKvBucket>::new_own(rep));
+        }
+        TrackedCloudResource::Cas => {
+          let _ = table.delete(Resource::<WasiKvCas>::new_own(rep));
+        }
+      }
+    }
+  }
 }
 
 enum KvErr {
@@ -115,7 +161,7 @@ fn kv_open(state: &mut WasmStoreState, identifier: String) -> Result<Resource<Wa
   if state.kv_store.is_none() {
     return Err(KvErr::NoSuchStore);
   }
-  state.wasi_table.push(WasiKvBucket { store_name: identifier }).map_err(|err| KvErr::Other(format!("WASI resource table limit exceeded: {err}")))
+  state.wasi_cloud_resources.push_bucket(&mut state.wasi_table, WasiKvBucket { store_name: identifier }).map_err(|err| KvErr::Other(format!("WASI resource table limit exceeded: {err}")))
 }
 
 fn kv_bucket_get(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, key: String) -> wasmtime::Result<Result<Option<Vec<u8>>, KvErr>> {
@@ -208,24 +254,29 @@ fn kv_cas_new(state: &mut WasmStoreState, bucket: &Resource<WasiKvBucket>, key: 
     Ok(pair) => pair,
     Err(err) => return Ok(Err(err)),
   };
-  let entry = kv.get_versioned(&store_name, &key);
-  if let Some(ref e) = entry
-    && let Err(err) = check_payload_len(state, "kv value", e.value.len())
+  let entry = kv.get_versioned_shared(&store_name, &key);
+  if let Some((ref value, _)) = entry
+    && let Err(err) = check_payload_len(state, "kv value", value.len())
   {
     return Ok(Err(KvErr::Other(err)));
   }
-  let cas = WasiKvCas { store_name, key, expected_version: entry.as_ref().map(|e| e.version), current_value: entry.map(|e| e.value) };
-  match state.wasi_table.push(cas) {
+  let (current_value, expected_version) = match entry {
+    Some((value, version)) => (Some(value), Some(version)),
+    None => (None, None),
+  };
+  let cas = WasiKvCas { store_name, key, expected_version, current_value };
+  match state.wasi_cloud_resources.push_cas(&mut state.wasi_table, cas) {
     Ok(res) => Ok(Ok(res)),
     Err(err) => Ok(Err(KvErr::Other(format!("WASI resource table limit exceeded: {err}")))),
   }
 }
 
 fn kv_cas_current(state: &WasmStoreState, self_: &Resource<WasiKvCas>) -> wasmtime::Result<Result<Option<Vec<u8>>, KvErr>> {
-  Ok(Ok(state.wasi_table.get(self_)?.current_value.clone()))
+  Ok(Ok(state.wasi_table.get(self_)?.current_value.as_deref().map(<[u8]>::to_vec)))
 }
 
 fn kv_cas_swap(state: &mut WasmStoreState, cas_res: Resource<WasiKvCas>, value: Vec<u8>) -> wasmtime::Result<CasOutcome> {
+  state.wasi_cloud_resources.untrack(cas_res.rep());
   let cas = state.wasi_table.delete(cas_res)?;
   if let Err(err) = check_payload_len(state, "kv value", value.len()) {
     return Ok(CasOutcome::StoreError(KvErr::Other(err)));
@@ -239,14 +290,18 @@ fn kv_cas_swap(state: &mut WasmStoreState, cas_res: Resource<WasiKvCas>, value: 
   match kv.compare_and_swap(cas.store_name.clone(), cas.key.clone(), cas.expected_version, value, None) {
     Ok(KvCasResult::Swapped { .. }) => Ok(CasOutcome::Swapped),
     Ok(KvCasResult::Conflict { .. }) => {
-      let latest = kv.get_versioned(&cas.store_name, &cas.key);
-      if let Some(ref e) = latest
-        && let Err(err) = check_payload_len(state, "kv value", e.value.len())
+      let latest = kv.get_versioned_shared(&cas.store_name, &cas.key);
+      if let Some((ref value, _)) = latest
+        && let Err(err) = check_payload_len(state, "kv value", value.len())
       {
         return Ok(CasOutcome::StoreError(KvErr::Other(err)));
       }
-      let next_cas = WasiKvCas { store_name: cas.store_name, key: cas.key, expected_version: latest.as_ref().map(|e| e.version), current_value: latest.map(|e| e.value) };
-      match state.wasi_table.push(next_cas) {
+      let (current_value, expected_version) = match latest {
+        Some((value, version)) => (Some(value), Some(version)),
+        None => (None, None),
+      };
+      let next_cas = WasiKvCas { store_name: cas.store_name, key: cas.key, expected_version, current_value };
+      match state.wasi_cloud_resources.push_cas(&mut state.wasi_table, next_cas) {
         Ok(res) => Ok(CasOutcome::Failed(res)),
         Err(err) => Ok(CasOutcome::StoreError(KvErr::Other(format!("WASI resource table limit exceeded: {err}")))),
       }
@@ -365,6 +420,7 @@ macro_rules! impl_keyvalue_core {
       }
 
       fn drop(&mut self, rep: Resource<WasiKvBucket>) -> wasmtime::Result<()> {
+        self.wasi_cloud_resources.untrack(rep.rep());
         let _ = self.wasi_table.delete(rep)?;
         Ok(())
       }
@@ -394,6 +450,7 @@ macro_rules! impl_keyvalue_core {
       }
 
       fn drop(&mut self, rep: Resource<WasiKvCas>) -> wasmtime::Result<()> {
+        self.wasi_cloud_resources.untrack(rep.rep());
         let _ = self.wasi_table.delete(rep)?;
         Ok(())
       }
@@ -539,7 +596,9 @@ macro_rules! link_keyvalue_pkg {
       })?;
       inst.func_wrap("swap", |mut store, (cas, val): (Resource<WasiKvCas>, Vec<u8>)| {
         if let Err(err) = charge_host_call(&mut store, concat!("wasi:keyvalue/atomics@", $ver, ".swap"))? {
-          let _ = store.data_mut().wasi_table.delete(cas);
+          let data = store.data_mut();
+          data.wasi_cloud_resources.untrack(cas.rep());
+          let _ = data.wasi_table.delete(cas);
           return Ok((Err(CasError::StoreError(Error::Other(err))),));
         }
         Ok((<WasmStoreState as Host>::swap(store.data_mut(), cas, val)?,))

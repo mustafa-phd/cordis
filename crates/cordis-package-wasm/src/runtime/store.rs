@@ -2,6 +2,8 @@ use super::bindings;
 use super::capability::{CapabilitySource, MAX_HOST_IDENT_BYTES, WasmCapabilitySet};
 use super::handle::{WasmPluginHandleSlot, WasmPluginObserver, active_plugin_fiber_depth, with_active_plugin_fiber};
 use super::rpc::{PluginResourceRegistry, UNCACHED_SERVICE_EPOCH, WasmRpcCallerContext, WasmRpcOutput, WasmRpcService};
+#[cfg(feature = "wasi-cloud")]
+use super::wasi_cloud;
 #[cfg(feature = "wasi-http")]
 use super::wasi_http;
 use super::wire::{SharedWasmEvent, Wire};
@@ -196,6 +198,8 @@ pub struct WasmStoreState {
   #[cfg(feature = "wasi-http")]
   pub(super) wasi_http_tasks: wasi_http::WasiHttpTaskTracker,
   #[cfg(feature = "wasi-cloud")]
+  pub(super) wasi_cloud_resources: wasi_cloud::WasiCloudResourceTracker,
+  #[cfg(feature = "wasi-cloud")]
   pub(super) kv_store: Option<crate::stores::KvStore>,
   #[cfg(feature = "wasi-cloud")]
   pub(super) variables_store: Option<crate::stores::VariablesStore>,
@@ -306,6 +310,8 @@ impl WasmStoreState {
       #[cfg(feature = "wasi-http")]
       wasi_http_tasks: wasi_http::WasiHttpTaskTracker::default(),
       #[cfg(feature = "wasi-cloud")]
+      wasi_cloud_resources: wasi_cloud::WasiCloudResourceTracker::default(),
+      #[cfg(feature = "wasi-cloud")]
       kv_store,
       #[cfg(feature = "wasi-cloud")]
       variables_store,
@@ -350,6 +356,11 @@ impl WasmStoreState {
   #[cfg(feature = "wasi-http")]
   pub(super) fn reset_wasi_http_state(&mut self) {
     self.wasi_http_tasks.reset(&mut self.wasi_table);
+  }
+
+  #[cfg(feature = "wasi-cloud")]
+  pub(super) fn reset_wasi_cloud_state(&mut self) {
+    self.wasi_cloud_resources.reset(&mut self.wasi_table);
   }
 
   pub fn ctx(&self) -> &Context {

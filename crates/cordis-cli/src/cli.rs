@@ -1,8 +1,8 @@
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 use crate::{
-  BuildRunOptions, CreateArgs, DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_DEV_HMR_PORT, DEFAULT_ENV_PREFIX, DEFAULT_PUBLIC_KEY_PATH, DEFAULT_SECRET_KEY_PATH, DEFAULT_WASI_HTTP_WIT_VERSION,
-  DEFAULT_WASM_BUILD_TARGET, DEFAULT_WIT_VERSION, DEFAULT_WIT_WORLD, EnvLoadOptions, WorkerConfig, resolve_wit_contract_for_world, validate_log_rotate_spec, validate_wasm_plugin_path,
-  validate_wit_world,
+  BuildRunOptions, CreateArgs, DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_DEV_HMR_PORT, DEFAULT_ENV_PREFIX, DEFAULT_PUBLIC_KEY_PATH, DEFAULT_SECRET_KEY_PATH, DEFAULT_WASI_CLOUD_WIT_VERSION,
+  DEFAULT_WASI_HTTP_WIT_VERSION, DEFAULT_WASM_BUILD_TARGET, DEFAULT_WIT_VERSION, DEFAULT_WIT_WORLD, EnvLoadOptions, WorkerConfig, resolve_wit_contract_for_world, validate_log_rotate_spec,
+  validate_wasm_plugin_path, validate_wit_world,
 };
 use crate::{CORDIS_VERSION, ensure};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
@@ -114,7 +114,7 @@ const TS: OptSpec = opt!(m "trust-store", None, "path", "Trusted ML-DSA-65 trust
 const UW: OptSpec = opt!(b "allow-unsigned-wasm", None, "Allow unsigned WASM");
 const LH: OptSpec = opt!(b "allow-loopback-http", None, "Allow loopback HTTP");
 const TG: OptSpec = opt!(v "target", None, "target", "WASM build target");
-const WD: OptSpec = opt!(v "world", None, "world", "WIT world", ["plugin", "wasi-http"]);
+const WD: OptSpec = opt!(v "world", None, "world", "WIT world", ["plugin", "wasi-http", "wasi-cloud"]);
 const RL: OptSpec = opt!(b "release", None, "Release build");
 const JB: OptSpec = opt!(v "jobs", Some('j'), "n", "Max parallel builds");
 const PL: OptSpec = opt!(m "plugin", Some('p'), "id", "Build only the specified plugin ID");
@@ -813,7 +813,11 @@ pub fn parse_args(args: &[String], base: WorkerConfig) -> Result<CliAction, CliE
         return Err(syn(c, format_invalid_choice("unknown wit subcommand", sub, spec.subcommands, "")));
       }
       let world = p.opt("world").map(|w| validate_wit_world(w).map_err(|e| syn(c, e))).transpose()?.unwrap_or(DEFAULT_WIT_WORLD);
-      let default_ver = if world == "wasi-http" { DEFAULT_WASI_HTTP_WIT_VERSION } else { DEFAULT_WIT_VERSION };
+      let default_ver = match world {
+        "wasi-http" => DEFAULT_WASI_HTTP_WIT_VERSION,
+        "wasi-cloud" => DEFAULT_WASI_CLOUD_WIT_VERSION,
+        _ => DEFAULT_WIT_VERSION,
+      };
       let version = resolve_wit_contract_for_world(p.opt("version").unwrap_or(default_ver), world).map_err(|e| syn(c, e))?.0.into();
       Ok(CliAction::Wit { version, world: world.into(), out_path: p.sopt("out") })
     }

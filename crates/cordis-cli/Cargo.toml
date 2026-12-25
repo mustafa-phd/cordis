@@ -19,6 +19,7 @@ runtime = [
   "dep:cordis-package-wasm",
   "cordis-package-wasm/host",
   "cordis-package-wasm/wasi-http",
+  "cordis-package-wasm/wasi-cloud",
   "cordis-package-wasm/bridges",
   "dep:futures-util",
   "dep:getrandom",

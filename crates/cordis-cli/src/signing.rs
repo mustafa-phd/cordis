@@ -97,6 +97,7 @@ pub fn validate_wit_world(raw: &str) -> Result<&'static str, String> {
   match raw.trim() {
     "plugin" => Ok("plugin"),
     "wasi-http" => Ok("wasi-http"),
+    "wasi-cloud" => Ok("wasi-cloud"),
     o => Err(format!("unsupported WIT world \"{o}\" (expected: {})", SUPPORTED_WIT_WORLDS.join(", "))),
   }
 }

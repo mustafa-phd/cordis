@@ -8,8 +8,8 @@ use crate::signing::{PluginBuildConfig, load_trust_store_from_paths_with_fallbac
 use crate::wasm_host::{builtin_config_schema, load_confined_sidecar_manifest, load_wasm_manifest_file};
 use crate::yaml::{YamlError, dump_json, dump_yaml, parse_yaml, validate_mode_name};
 use crate::{
-  CANONICAL_WASI_HTTP_PROXY_WIT, CORDIS_PLUGIN_WIT_V1_0_0, CORDIS_VERSION, DEFAULT_SECRET_KEY_PATH, GROUP_NAME, MAX_CONFIG_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, REDACTED_VALUE,
-  WASM_POLICY_STATUS, encode_postcard, read_bounded_bytes, read_bounded_string,
+  CANONICAL_WASI_CLOUD_WIT_FILES, CANONICAL_WASI_CLOUD_WORLD_WIT, CANONICAL_WASI_HTTP_PROXY_WIT, CORDIS_PLUGIN_WIT_V1_0_0, CORDIS_VERSION, DEFAULT_SECRET_KEY_PATH, GROUP_NAME, MAX_CONFIG_FILE_BYTES,
+  MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, REDACTED_VALUE, SUPPORTED_WIT_WORLDS, WASM_POLICY_STATUS, encode_postcard, read_bounded_bytes, read_bounded_string,
 };
 use cordis_fs::{parent_dir_or_dot as base_dir, resolve_relative_path as resolve_rel};
 use cordis_package_wasm::{decode_wasm_envelope, is_wasm_path, validate_wasm_component_header, verify_wasm_envelope, wasm_signature_sidecar_path};
@@ -68,7 +68,14 @@ pub fn resolve_wit_contract_for_world(version: &str, world: &str) -> Result<(&'s
         o => Err(format!("unsupported wasi-http WIT version {o:?} (supported: 0.2.0)")),
       }
     }
-    o => Err(format!("unsupported WIT world {o:?} (expected: plugin, wasi-http)")),
+    "wasi-cloud" => {
+      let t = version.trim();
+      match t.strip_prefix(['v', 'V']).unwrap_or(t) {
+        "0.1.0" | "0.1" => Ok(("0.1.0", CANONICAL_WASI_CLOUD_WORLD_WIT)),
+        o => Err(format!("unsupported wasi-cloud WIT version {o:?} (supported: 0.1.0)")),
+      }
+    }
+    o => Err(format!("unsupported WIT world {o:?} (expected: {})", SUPPORTED_WIT_WORLDS.join(", "))),
   }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -619,8 +626,18 @@ pub fn run_wit(version: &str, out_path: Option<&str>) -> Result<String, String> 
 pub fn run_wit_for_world(version: &str, world: &str, out_path: Option<&str>) -> Result<String, String> {
   let (v, content) = resolve_wit_contract_for_world(version, world)?;
   let Some(p) = out_path else { return Ok(content.to_string()) };
+  let w = world.trim();
+  if w == "wasi-cloud" {
+    let dir = Path::new(p);
+    let mut total_bytes = 0usize;
+    for (rel, body) in CANONICAL_WASI_CLOUD_WIT_FILES {
+      write_file_atomic(&dir.join(rel), body.as_bytes(), "WIT")?;
+      total_bytes = total_bytes.saturating_add(body.len());
+    }
+    return Ok(format!("Wrote cordis:wasi-cloud@{v} WIT contract tree to {p} ({} files, {total_bytes} bytes)", CANONICAL_WASI_CLOUD_WIT_FILES.len()));
+  }
   write_file_atomic(Path::new(p), content.as_bytes(), "WIT")?;
-  let pkg = if world.trim() == "wasi-http" { "wasi:http" } else { "cordis:plugin" };
+  let pkg = if w == "wasi-http" { "wasi:http" } else { "cordis:plugin" };
   Ok(format!("Wrote {pkg}@{v} WIT contract to {p} ({} bytes)", content.len()))
 }
 pub fn run_schema(service: Option<&str>, out_path: Option<&str>) -> Result<String, String> {

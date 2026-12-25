@@ -4677,3 +4677,186 @@ async fn declarative_wasi_http_wildcard_route_matches_all_methods() {
   rt.shutdown().await;
   log_svc.flush();
 }
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn native_runtime_wires_wasi_cloud_with_shared_kv_env_allowlist_and_logging() {
+  let wat = r#"(component
+  (import "wasi:config/store@0.2.0-rc.1" (instance $cfg
+    (type $cfg-err-def (variant (case "upstream" string) (case "io" string)))
+    (export "error" (type $cfg-err (eq $cfg-err-def)))
+    (export "get" (func (param "key" string) (result (result (option string) (error $cfg-err)))))
+  ))
+  (import "wasi:keyvalue/store@0.2.0-draft2" (instance $kv
+    (type $kv-err-def (variant (case "no-such-store") (case "access-denied") (case "other" string)))
+    (export "error" (type $kv-err (eq $kv-err-def)))
+    (export "bucket" (type $bucket (sub resource)))
+    (export "open" (func (param "identifier" string) (result (result (own $bucket) (error $kv-err)))))
+    (export "[method]bucket.set" (func (param "self" (borrow $bucket)) (param "key" string) (param "value" (list u8)) (result (result (error $kv-err)))))
+  ))
+  (import "wasi:logging/logging@0.1.0-draft" (instance $log
+    (type $lvl (enum "trace" "debug" "info" "warn" "error" "critical"))
+    (export "level" (type $lvl-t (eq $lvl)))
+    (export "log" (func (param "level" $lvl-t) (param "context" string) (param "message" string)))
+  ))
+
+  (alias export $cfg "get" (func $cfg-get))
+  (alias export $kv "bucket" (type $bucket-t))
+  (alias export $kv "open" (func $kv-open))
+  (alias export $kv "[method]bucket.set" (func $kv-set))
+  (alias export $log "log" (func $wasi-log))
+
+  (core module $mem
+    (memory (export "memory") 2)
+    (global $hp (mut i32) (i32.const 16384))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $p i32)
+      (local.set $p (global.get $hp))
+      (global.set $hp (i32.add (local.get $p) (i32.and (i32.add (local.get 3) (i32.const 7)) (i32.const -8))))
+      (local.get $p)
+    )
+    (data (i32.const 4096) "wasi-cloud-cli")
+    (data (i32.const 4128) "boot-ok")
+    (data (i32.const 4160) "ALLOWED_VAR")
+    (data (i32.const 4192) "DENIED_VAR")
+    (data (i32.const 4224) "app")
+    (data (i32.const 4256) "allowed_val")
+    (data (i32.const 4288) "denied_check")
+    (data (i32.const 4320) "denied")
+    (data (i32.const 4352) "unexpected")
+  )
+  (core instance $mi (instantiate $mem))
+  (alias core export $mi "memory" (core memory $memory))
+  (alias core export $mi "realloc" (core func $realloc))
+
+  (core func $c-cfg-get (canon lower (func $cfg-get) (memory $memory) (realloc $realloc)))
+  (core func $c-kv-open (canon lower (func $kv-open) (memory $memory) (realloc $realloc)))
+  (core func $c-kv-set (canon lower (func $kv-set) (memory $memory) (realloc $realloc)))
+  (core func $c-bdrop (canon resource.drop $bucket-t))
+  (core func $c-log (canon lower (func $wasi-log) (memory $memory)))
+
+  (core module $impl
+    (import "env" "memory" (memory 2))
+    (import "env" "cfg-get" (func $cfg-get (param i32 i32 i32)))
+    (import "env" "kv-open" (func $kv-open (param i32 i32 i32)))
+    (import "env" "kv-set" (func $kv-set (param i32 i32 i32 i32 i32 i32)))
+    (import "env" "bdrop" (func $bdrop (param i32)))
+    (import "env" "wasi-log" (func $wasi-log (param i32 i32 i32 i32 i32)))
+
+    (func (export "apply") (param i32 i32) (result i32)
+      (local $b i32)
+      ;; 1. Log via wasi:logging/logging
+      (call $wasi-log (i32.const 2) (i32.const 4096) (i32.const 14) (i32.const 4128) (i32.const 7))
+
+      ;; 2. Open KV bucket "app"
+      (call $kv-open (i32.const 4224) (i32.const 3) (i32.const 512))
+      (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0))
+        (then (unreachable))
+      )
+      (local.set $b (i32.load (i32.const 516)))
+
+      ;; 3. Read ALLOWED_VAR via wasi:config/store and store into KV "app"/"allowed_val"
+      (call $cfg-get (i32.const 4160) (i32.const 11) (i32.const 512))
+      (if (i32.or (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (i32.ne (i32.load8_u (i32.const 516)) (i32.const 1)))
+        (then (unreachable))
+      )
+      (call $kv-set (local.get $b) (i32.const 4256) (i32.const 11) (i32.load (i32.const 520)) (i32.load (i32.const 524)) (i32.const 640))
+      (if (i32.ne (i32.load8_u (i32.const 640)) (i32.const 0))
+        (then (unreachable))
+      )
+
+      ;; 4. Attempt DENIED_VAR via wasi:config/store and record whether it was denied
+      (call $cfg-get (i32.const 4192) (i32.const 10) (i32.const 512))
+      (if (i32.eq (i32.load8_u (i32.const 512)) (i32.const 1))
+        (then (call $kv-set (local.get $b) (i32.const 4288) (i32.const 12) (i32.const 4320) (i32.const 6) (i32.const 640)))
+        (else (call $kv-set (local.get $b) (i32.const 4288) (i32.const 12) (i32.const 4352) (i32.const 10) (i32.const 640)))
+      )
+
+      (call $bdrop (local.get $b))
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "dispose"))
+  )
+
+  (core instance $impl_inst (instantiate $impl (with "env" (instance
+    (export "memory" (memory $memory))
+    (export "cfg-get" (func $c-cfg-get))
+    (export "kv-open" (func $c-kv-open))
+    (export "kv-set" (func $c-kv-set))
+    (export "bdrop" (func $c-bdrop))
+    (export "wasi-log" (func $c-log))
+  ))))
+
+  (alias core export $impl_inst "apply" (core func $c_apply))
+  (alias core export $impl_inst "on-event" (core func $c_on_event))
+  (alias core export $impl_inst "on-call" (core func $c_on_call))
+  (alias core export $impl_inst "dispose" (core func $c_dispose))
+
+  (func $f_apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $c_apply) (memory $memory) (realloc $realloc)))
+  (func $f_on_event (param "name" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $c_on_event) (memory $memory) (realloc $realloc)))
+  (func $f_on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $c_on_call) (memory $memory) (realloc $realloc)))
+  (func $f_dispose (canon lift (core func $c_dispose)))
+
+  (instance $guest_inst
+    (export "apply" (func $f_apply))
+    (export "on-event" (func $f_on_event))
+    (export "on-call" (func $f_on_call))
+    (export "dispose" (func $f_dispose))
+  )
+  (export "cordis:plugin/guest@1.0.0" (instance $guest_inst))
+)"#;
+  let wasm_bytes = wat::parse_str(wat).expect("parse WASI Cloud plugin component WAT");
+
+  let dir = TestProject::new("native-runtime-wasi-cloud");
+  let wasm_path = dir.path().join("cloud_plugin.wasm");
+  std::fs::write(&wasm_path, &wasm_bytes).unwrap();
+  let cfg_path = dir.path().join("cordis.yml");
+  std::fs::write(&cfg_path, "- id: cloud-plug\n  name: ./cloud_plugin.wasm\n  allowed_kv_stores: [app]\n  allowed_variables: [ALLOWED_VAR]\n").unwrap();
+  let log_path = dir.path().join("runtime.log");
+
+  let mut penv = BTreeMap::new();
+  penv.insert("ALLOWED_VAR".into(), "from-cli-env".into());
+  penv.insert("DENIED_VAR".into(), "top-secret".into());
+
+  let cfg = WorkerConfig {
+    path: cfg_path.to_string_lossy().into(),
+    env: crate::common::no_env_opts(),
+    env_allow: vec!["ALLOWED_VAR".into()],
+    allow_unsigned_wasm: true,
+    log_file: Some(log_path.to_string_lossy().into()),
+    ..WorkerConfig::default()
+  };
+  let log_svc = build_logger(&cfg).expect("build logger");
+  let rt =
+    NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&penv), ..Default::default() }).await.expect("boot NativeRuntime with WASI Cloud plugin");
+
+  // Verify the byte-bus std:kv RPC bridge shares state with the WASI Cloud plugin.
+  let kv_rpc = rt.ctx().get_named::<WasmRpcService>(cordis_package_wasm::wire::services::SERVICE_KV).expect("SERVICE_KV registered");
+  let limits = WasmResourceLimits::default();
+  let caller = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &limits).with_allowed_kv_stores(Arc::new(["app".to_owned()].into_iter().collect()));
+
+  let allowed_raw = kv_rpc.call_with_context(&caller, "get", encode_postcard(&KvGetRequest { store: "app".into(), key: "allowed_val".into() }).unwrap()).await.expect("kv rpc get allowed_val");
+  let allowed_resp: KvGetResponse = decode_postcard(&allowed_raw).expect("decode KvGetResponse");
+  assert_eq!(allowed_resp.value.as_deref(), Some(b"from-cli-env".as_slice()), "WASI Cloud plugin should write ALLOWED_VAR into shared KvStore");
+
+  let denied_raw = kv_rpc.call_with_context(&caller, "get", encode_postcard(&KvGetRequest { store: "app".into(), key: "denied_check".into() }).unwrap()).await.expect("kv rpc get denied_check");
+  let denied_resp: KvGetResponse = decode_postcard(&denied_raw).expect("decode KvGetResponse");
+  assert_eq!(denied_resp.value.as_deref(), Some(b"denied".as_slice()), "WASI Cloud config store must enforce allowed_variables allowlist");
+
+  rt.shutdown().await;
+  log_svc.flush();
+
+  let log_text = std::fs::read_to_string(&log_path).expect("read runtime log file");
+  assert!(log_text.contains("[wasi-cloud-cli] boot-ok"), "expected WASI logging output in runtime log, got:\n{log_text}");
+}

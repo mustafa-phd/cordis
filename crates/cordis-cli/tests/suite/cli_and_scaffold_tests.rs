@@ -73,7 +73,7 @@ fn help_and_completions_cover_commands_aliases_globals_paths_and_enums() {
     assert!(run_help.contains(tok), "run help missing {tok}:\n{run_help}");
   }
   let build_help = show_command_help("build").unwrap();
-  for tok in ["--plugin", "--json", "[possible values: plugin, wasi-http]"] {
+  for tok in ["--plugin", "--json", "[possible values: plugin, wasi-http, wasi-cloud]"] {
     assert!(build_help.contains(tok), "build help missing {tok}:\n{build_help}");
   }
   assert!(!build_help.contains("plugin-v2"));
@@ -1502,4 +1502,33 @@ async fn reload_dev_specs_on_watch_batch_returns_errors_for_malformed_yaml_and_i
     .expect("valid files must reload cleanly");
   assert_eq!(ok_specs.len(), 1);
   assert_eq!(ok_specs[0].id, "plug-a");
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+#[test]
+fn wit_export_wasi_cloud_writes_world_and_all_deps_matching_canonical_tree() {
+  let dir = TestProject::new("wit-export-wasi-cloud");
+  let out_dir = dir.path().join("exported-wasi-cloud");
+  let out_str = out_dir.to_string_lossy().into_owned();
+
+  let parsed = parse_args(&sv(&["wit", "export", "--world", "wasi-cloud", "--out", &out_str]), WorkerConfig::default()).expect("parse wit export --world wasi-cloud");
+  assert_eq!(parsed, CliAction::Wit { version: "0.1.0".into(), world: "wasi-cloud".into(), out_path: Some(out_str.clone()) });
+
+  let canonical_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../cordis-package-wasm/wit/wasi-cloud");
+  let stdout_wit = run_wit_for_world("0.1.0", "wasi-cloud", None).expect("stdout wit export for wasi-cloud");
+  let canonical_world = std::fs::read_to_string(canonical_root.join("world.wit")).expect("read canonical world.wit");
+  assert_eq!(stdout_wit, canonical_world);
+
+  let summary = run_wit_for_world("0.1.0", "wasi-cloud", Some(&out_str)).expect("export wasi-cloud WIT tree");
+  assert!(summary.contains("cordis:wasi-cloud@0.1.0"), "unexpected wit summary: {summary}");
+
+  let expected_files =
+    ["world.wit", "deps/config-draft/store.wit", "deps/config-rc1/store.wit", "deps/keyvalue-draft/keyvalue.wit", "deps/keyvalue-draft2/keyvalue.wit", "deps/logging-draft/logging.wit"];
+  for rel in expected_files {
+    let exported = std::fs::read_to_string(out_dir.join(rel)).unwrap_or_else(|e| panic!("missing exported {rel}: {e}"));
+    let canonical = std::fs::read_to_string(canonical_root.join(rel)).unwrap_or_else(|e| panic!("missing canonical {rel}: {e}"));
+    assert_eq!(exported, canonical, "exported {rel} drifted from canonical crates/cordis-package-wasm/wit/wasi-cloud/{rel}");
+  }
+
+  assert!(run_wit_for_world("9.9.9", "wasi-cloud", None).is_err(), "invalid wasi-cloud version must fail");
 }

@@ -1533,10 +1533,90 @@ async fn wasi_keyvalue_atomics_cas_boundaries_and_handle_cleanup() {
   assert_eq!(kv_x(&h, 12, 0, b'c', 2, 4).await, vec![1, 0, 0, 0]);
   assert_eq!(kv.get("app", "cc").as_deref(), Some(&b"vvvv"[..]));
 
-  // Concurrent oversized overwrite: cas_save -> host overwrites with 64B -> swap => CasError::StoreError(Other)
-  assert_eq!(kv_x(&h, 10, 0, b'c', 2, 0).await, vec![0]);
-  kv.set("app".to_owned(), "cc".to_owned(), vec![b'x'; 64], None).unwrap();
-  assert_eq!(kv_x(&h, 11, 0, 0, 0, 4).await, vec![2, 3]);
+  // Concurrent oversized overwrite: cas.new -> host overwrites with 64B during same invocation -> swap => CasError::StoreError(Other)
+  let kv_hook = kv.clone();
+  let overwrite_wat = format!(
+    r#"(component
+  (import "wasi:keyvalue/store@0.2.0-draft2" (instance $store
+    (type $err-def (variant (case "no-such-store") (case "access-denied") (case "other" string)))
+    (export "error" (type $err (eq $err-def)))
+    (export "bucket" (type $bucket (sub resource)))
+    (export "open" (func (param "identifier" string) (result (result (own $bucket) (error $err)))))
+  ))
+  (alias export $store "error" (type $store-err))
+  (alias export $store "bucket" (type $bucket-t))
+  (import "wasi:keyvalue/atomics@0.2.0-draft2" (instance $atomics
+    (export "error" (type $a-err (eq $store-err)))
+    (export "bucket" (type $a-bucket (eq $bucket-t)))
+    (export "cas" (type $cas (sub resource)))
+    (type $cas-err-def (variant (case "store-error" $a-err) (case "cas-failed" (own $cas))))
+    (export "cas-error" (type $cas-err (eq $cas-err-def)))
+    (export "[static]cas.new" (func (param "bucket" (borrow $a-bucket)) (param "key" string) (result (result (own $cas) (error $a-err)))))
+    (export "swap" (func (param "cas" (own $cas)) (param "value" (list u8)) (result (result (error $cas-err)))))
+  ))
+  (import "wasi:logging/logging@0.1.0-draft" (instance $log
+    (type $lvl (enum "trace" "debug" "info" "warn" "error" "critical"))
+    (export "level" (type $lvl-t (eq $lvl)))
+    (export "log" (func (param "level" $lvl-t) (param "context" string) (param "message" string)))
+  ))
+  (alias export $store "open" (func $open))
+  (alias export $atomics "[static]cas.new" (func $cas-new))
+  (alias export $atomics "swap" (func $swap))
+  (alias export $log "log" (func $wasi-log))
+  {}
+  (core func $c-open (canon lower (func $open) (memory $memory) (realloc $realloc)))
+  (core func $c-cas-new (canon lower (func $cas-new) (memory $memory) (realloc $realloc)))
+  (core func $c-swap (canon lower (func $swap) (memory $memory) (realloc $realloc)))
+  (core func $c-bdrop (canon resource.drop $bucket-t))
+  (core func $c-log (canon lower (func $wasi-log) (memory $memory)))
+  (core module $impl
+    (import "env" "memory" (memory 2))
+    (import "env" "open" (func $open (param i32 i32 i32)))
+    (import "env" "cas-new" (func $cas-new (param i32 i32 i32 i32)))
+    (import "env" "swap" (func $swap (param i32 i32 i32 i32)))
+    (import "env" "bdrop" (func $bdrop (param i32)))
+    (import "env" "wasi-log" (func $wasi-log (param i32 i32 i32 i32 i32)))
+    (func (export "apply") (param i32 i32) (result i32) {OK_UNIT_WAT})
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32) {OK_UNIT_WAT})
+    (func (export "dispose"))
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+      (local $b i32)
+      (local $c i32)
+      (call $open (i32.const 4096) (i32.const 3) (i32.const 512))
+      (local.set $b (i32.load (i32.const 516)))
+      (call $cas-new (local.get $b) (i32.const 4128) (i32.const 2) (i32.const 512))
+      (local.set $c (i32.load (i32.const 516)))
+      ;; Trigger host overwrite with 64B value during this invocation
+      (call $wasi-log (i32.const 2) (i32.const 4096) (i32.const 3) (i32.const 4128) (i32.const 2))
+      (call $swap (local.get $c) (i32.const 4160) (i32.const 4) (i32.const 512))
+      (call $bdrop (local.get $b))
+      (i32.store8 (i32.const 2048) (i32.add (i32.load8_u (i32.const 512)) (i32.const 1)))
+      (i32.store8 (i32.const 2049) (i32.add (i32.load8_u (i32.const 520)) (i32.const 1)))
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 2048))
+      (i32.store (i32.const 264) (i32.const 2))
+      (i32.const 256)
+    )
+  )
+  (core instance $impl_inst (instantiate $impl (with "env" (instance
+    (export "memory" (memory $memory))
+    (export "open" (func $c-open))
+    (export "cas-new" (func $c-cas-new))
+    (export "swap" (func $c-swap))
+    (export "bdrop" (func $c-bdrop))
+    (export "wasi-log" (func $c-log))
+  ))))
+  {GUEST_LIFTS_AND_EXPORT_WAT}
+)"#,
+    mem_mod_wat(2, 16384, r#"(data (i32.const 4096) "app") (data (i32.const 4128) "cc") (data (i32.const 4160) "vvvv")"#),
+  );
+  let loader_overwrite = permissive_loader(WasmResourceLimits { max_payload_bytes: 16, ..WasmResourceLimits::default() }).with_kv_store(kv.clone()).with_allowed_kv_stores(["app"]).with_log_sink(
+    Arc::new(move |_, _, _| {
+      kv_hook.set("app".to_owned(), "cc".to_owned(), vec![b'x'; 64], None).unwrap();
+    }),
+  );
+  let (_co, _fo, ho) = load_guest_handle(&loader_overwrite, "kv-cas-overwrite", wat::parse_str(&overwrite_wat).unwrap()).await.unwrap();
+  assert_eq!(ho.call_service("s", "run", Vec::new()).await.unwrap(), vec![2, 3]);
 
   // 2. cas.new max_wasi_resources exhaustion (1 bucket + 2 cas = 3, 3rd cas fails with Error::Other)
   let limits_res = WasmResourceLimits { max_wasi_resources: 3, ..WasmResourceLimits::default() };
@@ -1680,5 +1760,161 @@ async fn wasi_logging_missing_sink_zero_bounds_tighter_bound_and_utf8_truncation
     let payload = if with_ctx { vec![1] } else { Vec::new() };
     h.call_service("s", "utf8", payload).await.unwrap();
     assert_eq!(*logs.lock().unwrap(), vec![expected.to_owned()], "max_bytes={max_bytes} with_ctx={with_ctx}");
+  }
+}
+
+#[tokio::test]
+async fn wasi_cloud_pooled_checkin_reclaims_leaked_bucket_and_cas_handles_without_table_exhaustion() {
+  let mem = mem_mod_wat(
+    2, 16384, r#"
+    (data (i32.const 4096) "app")
+    (data (i32.const 4128) "k")
+    (data (i32.const 4160) "bumped")
+    (data (i32.const 4192) "stale")
+    "#,
+  );
+  let wat = format!(
+    r#"(component
+  (import "wasi:keyvalue/store@0.2.0-draft2" (instance $store
+    (type $err-def (variant (case "no-such-store") (case "access-denied") (case "other" string)))
+    (export "error" (type $err (eq $err-def)))
+    (export "bucket" (type $bucket (sub resource)))
+    (export "open" (func (param "identifier" string) (result (result (own $bucket) (error $err)))))
+    (export "[method]bucket.set" (func (param "self" (borrow $bucket)) (param "key" string) (param "value" (list u8)) (result (result (error $err)))))
+  ))
+  (alias export $store "error" (type $store-err))
+  (alias export $store "bucket" (type $bucket-t))
+  (import "wasi:keyvalue/atomics@0.2.0-draft2" (instance $atomics
+    (export "error" (type $a-err (eq $store-err)))
+    (export "bucket" (type $a-bucket (eq $bucket-t)))
+    (export "cas" (type $cas (sub resource)))
+    (type $cas-err-def (variant (case "store-error" $a-err) (case "cas-failed" (own $cas))))
+    (export "cas-error" (type $cas-err (eq $cas-err-def)))
+    (export "[static]cas.new" (func (param "bucket" (borrow $a-bucket)) (param "key" string) (result (result (own $cas) (error $a-err)))))
+    (export "[method]cas.current" (func (param "self" (borrow $cas)) (result (result (option (list u8)) (error $a-err)))))
+    (export "swap" (func (param "cas" (own $cas)) (param "value" (list u8)) (result (result (error $cas-err)))))
+  ))
+
+  (alias export $store "open" (func $kv-open))
+  (alias export $store "[method]bucket.set" (func $kv-set))
+  (alias export $atomics "[static]cas.new" (func $cas-new))
+  (alias export $atomics "[method]cas.current" (func $cas-current))
+  (alias export $atomics "swap" (func $cas-swap))
+
+  {mem}
+
+  (core func $c-open (canon lower (func $kv-open) (memory $memory) (realloc $realloc)))
+  (core func $c-set (canon lower (func $kv-set) (memory $memory) (realloc $realloc)))
+  (core func $c-cas-new (canon lower (func $cas-new) (memory $memory) (realloc $realloc)))
+  (core func $c-cas-current (canon lower (func $cas-current) (memory $memory) (realloc $realloc)))
+  (core func $c-cas-swap (canon lower (func $cas-swap) (memory $memory) (realloc $realloc)))
+
+  (core module $impl
+    (import "env" "memory" (memory 2))
+    (import "env" "open" (func $open (param i32 i32 i32)))
+    (import "env" "set" (func $set (param i32 i32 i32 i32 i32 i32)))
+    (import "env" "cas-new" (func $cas-new (param i32 i32 i32 i32)))
+    (import "env" "cas-current" (func $cas-current (param i32 i32)))
+    (import "env" "cas-swap" (func $cas-swap (param i32 i32 i32 i32)))
+
+    (func (export "apply") (param i32 i32) (result i32) {OK_UNIT_WAT})
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32) {OK_UNIT_WAT})
+    (func (export "dispose"))
+
+    (func $ret (param $p i32) (param $l i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (local.get $p))
+      (i32.store (i32.const 264) (local.get $l))
+      (i32.const 256)
+    )
+
+    ;; Deliberately leaks bucket and CAS handles (never calls resource.drop).
+    ;; method "leak": open("app") + cas.new("k") + cas.current() -> returns [0, current_bytes...]
+    ;; method "conflict": open("app") + cas.new("k") + set("k", "bumped") + swap(cas, "stale") -> CasFailed(cas2) + cas.current(cas2)
+    (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param $pp i32) (param $pl i32) (result i32)
+      (local $b i32)
+      (local $c i32)
+      (local $vp i32)
+      (local $vl i32)
+      (call $open (i32.const 4096) (i32.const 3) (i32.const 512))
+      (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0))
+        (then
+          (i32.store8 (i32.const 2048) (i32.const 1))
+          (return (call $ret (i32.const 2048) (i32.const 1)))
+        )
+      )
+      (local.set $b (i32.load (i32.const 516)))
+      (call $cas-new (local.get $b) (i32.const 4128) (i32.const 1) (i32.const 512))
+      (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0))
+        (then
+          (i32.store8 (i32.const 2048) (i32.const 2))
+          (return (call $ret (i32.const 2048) (i32.const 1)))
+        )
+      )
+      (local.set $c (i32.load (i32.const 516)))
+
+      ;; If method starts with 'c' (conflict), force a CAS conflict and inspect the returned CAS handle without dropping it.
+      (if (i32.eq (i32.load8_u (local.get $mp)) (i32.const 99))
+        (then
+          (call $set (local.get $b) (i32.const 4128) (i32.const 1) (i32.const 4160) (i32.const 6) (i32.const 512))
+          (call $cas-swap (local.get $c) (i32.const 4192) (i32.const 5) (i32.const 512))
+          (if (i32.or (i32.ne (i32.load8_u (i32.const 512)) (i32.const 1)) (i32.ne (i32.load8_u (i32.const 516)) (i32.const 1)))
+            (then
+              (i32.store8 (i32.const 2048) (i32.const 3))
+              (return (call $ret (i32.const 2048) (i32.const 1)))
+            )
+          )
+          (local.set $c (i32.load (i32.const 520)))
+        )
+      )
+
+      (call $cas-current (local.get $c) (i32.const 512))
+      (if (i32.or (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (i32.ne (i32.load8_u (i32.const 516)) (i32.const 1)))
+        (then
+          (i32.store8 (i32.const 2048) (i32.const 4))
+          (return (call $ret (i32.const 2048) (i32.const 1)))
+        )
+      )
+      (local.set $vp (i32.load (i32.const 520)))
+      (local.set $vl (i32.load (i32.const 524)))
+      (i32.store8 (i32.const 2048) (i32.const 0))
+      (memory.copy (i32.const 2049) (local.get $vp) (local.get $vl))
+      (call $ret (i32.const 2048) (i32.add (local.get $vl) (i32.const 1)))
+    )
+  )
+
+  (core instance $impl_inst (instantiate $impl (with "env" (instance
+    (export "memory" (memory $memory))
+    (export "open" (func $c-open))
+    (export "set" (func $c-set))
+    (export "cas-new" (func $c-cas-new))
+    (export "cas-current" (func $c-cas-current))
+    (export "cas-swap" (func $c-cas-swap))
+  ))))
+  {GUEST_LIFTS_AND_EXPORT_WAT}
+)"#
+  );
+  let wasm = wat::parse_str(&wat).expect("parse leaking WASI KV component WAT");
+
+  let kv = KvStore::new();
+  kv.set("app".to_owned(), "k".to_owned(), b"snapshot-v1".to_vec(), None).unwrap();
+
+  let max_wasi_resources = 8usize;
+  let limits = WasmResourceLimits { max_wasi_resources, max_concurrent_instances: Some(1), max_invocations_per_instance: Some(100), ..WasmResourceLimits::default() };
+  let loader = permissive_loader(limits).with_kv_store(kv).with_allowed_kv_stores(["app"]);
+  let (_ctx, _fiber, handle) = load_guest_handle(&loader, "kv-leak-pool", wasm).await.unwrap();
+
+  // Run far more than max_wasi_resources invocations that each leak 1 bucket + 1 CAS handle.
+  for i in 0..(max_wasi_resources * 3) {
+    let res = handle.call_service("s", "leak", Vec::new()).await.unwrap();
+    assert_eq!(res[0], 0, "invocation {i} failed with tag {} (table exhaustion)", res[0]);
+    assert_eq!(&res[1..], b"snapshot-v1", "invocation {i} returned wrong CAS snapshot");
+  }
+
+  // Also run > max_wasi_resources conflict invocations that leak both bucket and conflict-returned CAS handles.
+  for i in 0..(max_wasi_resources * 2) {
+    let res = handle.call_service("s", "conflict", Vec::new()).await.unwrap();
+    assert_eq!(res[0], 0, "conflict invocation {i} failed with tag {} (table exhaustion)", res[0]);
+    assert_eq!(&res[1..], b"bumped", "conflict invocation {i} returned wrong conflict CAS snapshot");
   }
 }

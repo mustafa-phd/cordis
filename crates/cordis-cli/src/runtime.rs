@@ -42,6 +42,8 @@ priv_structs! {
   pub struct RegisteredWasmBridges {
     pub live_env: LiveEnvMap,
     pub route_registry: wasm_bridges::ServerRouteRegistry,
+    pub kv_store: wasm_bridges::KvStore,
+    pub variables_store: wasm_bridges::VariablesStore,
     #[cfg(feature = "http")]
     pub http_bridge: LateBindingHttpBridge,
     #[cfg(feature = "http")]
@@ -493,10 +495,14 @@ impl NativeRuntime {
     });
     let allow_loopback_http = config.allow_loopback_http;
     let allow_unsigned_wasm = config.allow_unsigned_wasm;
+    let kv_store = bridges.kv_store.clone();
+    let variables_store = bridges.variables_store.clone();
     let loader = tokio::task::spawn_blocking(move || -> Result<WasmPluginLoader, StartupError> {
       let mut loader = WasmPluginLoader::new(WasmResourceLimits::from_profile(effective_profile))
         .map_err(StartupError::boot)?
         .with_log_sink(log_sink)
+        .with_kv_store(kv_store)
+        .with_variables_store(variables_store)
         .with_capability_ceiling(capabilities)
         .with_allow_loopback_http(allow_loopback_http)
         .with_trust_policy(if allow_unsigned_wasm { WasmTrustPolicy::AllowUnsigned } else { WasmTrustPolicy::Strict });
@@ -957,8 +963,8 @@ fn register_wasm_rpc_bridges(
   let er = Arc::clone(&live_env);
   let env_svc = wasm_bridges::env_rpc_service_with_keys(allow, move |k| read(&er).get(k).cloned());
   pn(ctx, cordis_package_wasm::wire::services::SERVICE_ENV, env_svc)?;
-  pn(ctx, cordis_package_wasm::wire::services::SERVICE_KV, wasm_bridges::kv_rpc_service(kv))?;
-  pn(ctx, cordis_package_wasm::wire::services::SERVICE_VARIABLES, wasm_bridges::variables_rpc_service(variables))?;
+  pn(ctx, cordis_package_wasm::wire::services::SERVICE_KV, wasm_bridges::kv_rpc_service(kv.clone()))?;
+  pn(ctx, cordis_package_wasm::wire::services::SERVICE_VARIABLES, wasm_bridges::variables_rpc_service(variables.clone()))?;
   #[cfg(feature = "server")]
   pn(ctx, cordis_package_wasm::wire::services::SERVICE_SERVER, wasm_bridges::server_rpc_service(route_registry.clone()))?;
   #[cfg(feature = "timer")]
@@ -985,6 +991,8 @@ fn register_wasm_rpc_bridges(
   Ok(RegisteredWasmBridges {
     live_env,
     route_registry,
+    kv_store: kv,
+    variables_store: variables,
     #[cfg(feature = "http")]
     http_bridge,
     #[cfg(feature = "http")]
