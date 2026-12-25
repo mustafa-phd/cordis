@@ -216,15 +216,15 @@ fn ledger_append_eviction_verify_tamper_and_postcard_limits() {
   assert!(rt.is_verified());
 
   // Tampering detection on raw deserialized wire.
-  let (ev, anchor, mut entries): (u64, Blake3Hash, Vec<LedgerEntry>) = decode_postcard(&bytes).unwrap();
+  let (ev, anchor, peaks, mut entries): (u64, Blake3Hash, Vec<Blake3Hash>, Vec<LedgerEntry>) = decode_postcard(&bytes).unwrap();
   entries[1].kind = "tampered".into();
-  let tampered = encode_postcard(&(ev, anchor, &entries)).unwrap();
+  let tampered = encode_postcard(&(ev, anchor, &peaks, &entries)).unwrap();
   assert!(matches!(IntegrityLedger::from_postcard_verified(&tampered), Err(IntegrityError::EntryHashMismatch { index: 1, .. })));
 
   // Broken anchor when evicted_count == 0, and non-zero evicted with empty entries.
-  let bad_anchor = encode_postcard(&(0u64, blake3_hash(b"x"), Vec::<LedgerEntry>::new())).unwrap();
+  let bad_anchor = encode_postcard(&(0u64, blake3_hash(b"x"), Vec::<Blake3Hash>::new(), Vec::<LedgerEntry>::new())).unwrap();
   assert!(matches!(IntegrityLedger::from_postcard_verified(&bad_anchor), Err(IntegrityError::BrokenLink { index: 0, .. })));
-  let bad_empty = encode_postcard(&(1u64, blake3_hash(b"x"), Vec::<LedgerEntry>::new())).unwrap();
+  let bad_empty = encode_postcard(&(1u64, blake3_hash(b"x"), vec![blake3_hash(b"p0")], Vec::<LedgerEntry>::new())).unwrap();
   assert!(matches!(IntegrityLedger::from_postcard_verified(&bad_empty), Err(IntegrityError::SequenceMismatch { index: 0, .. })));
 
   // Sequence overflow near u64::MAX rejected.
@@ -232,7 +232,7 @@ fn ledger_append_eviction_verify_tamper_and_postcard_limits() {
   ovf_ledger.append("a", blake3_hash(b"1")).unwrap();
   let mut ovf_entry = ovf_ledger.get(0).unwrap().clone();
   ovf_entry.seq = u64::MAX;
-  let ovf_wire = encode_postcard(&(u64::MAX, ovf_entry.prev_hash, vec![ovf_entry])).unwrap();
+  let ovf_wire = encode_postcard(&(u64::MAX, ovf_entry.prev_hash, vec![Blake3Hash::ZERO; 64], vec![ovf_entry])).unwrap();
   assert_eq!(IntegrityLedger::from_postcard_verified(&ovf_wire), Err(IntegrityError::SequenceMismatch { index: 1, expected: u64::MAX, actual: u64::MAX }));
 
   // Custom limits enforced on append, to_postcard, and from_postcard_verified_with_limits.
@@ -270,6 +270,7 @@ fn ledger_streaming_decode_bounds_and_serde_json() {
   let mut stream = Vec::new();
   stream.push(0x00);
   stream.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+  stream.push(0x00); // evicted_peaks len = 0
   stream.push(0x02);
   stream.push(0x00);
   stream.extend_from_slice(Blake3Hash::ZERO.as_bytes());
@@ -372,7 +373,7 @@ fn ledger_append_rejects_oversized_kind_and_u64_max_overflow_without_mutating() 
   let mut h = Blake3Hasher::new();
   h.update(b"cordis:integrity:ledger:v1\0").update(&evicted.to_le_bytes()).update(anchor.as_bytes()).update(payload_hash.as_bytes()).update_len_prefixed(kind.as_bytes());
   let last_entry = LedgerEntry { seq: evicted, prev_hash: anchor, payload_hash, kind, entry_hash: h.finalize() };
-  let wire = encode_postcard(&(evicted, anchor, vec![last_entry.clone()])).unwrap();
+  let wire = encode_postcard(&(evicted, anchor, vec![Blake3Hash::ZERO; 63], vec![last_entry.clone()])).unwrap();
 
   let mut at_max = IntegrityLedger::from_postcard_verified(&wire).unwrap();
   assert_eq!(at_max.total_count(), u64::MAX);
@@ -417,6 +418,7 @@ fn ledger_direct_postcard_codec_matches_serde_wire_and_rejects_malformed_inputs(
   let mut bad_utf8 = Vec::new();
   bad_utf8.push(0x00); // evicted = 0
   bad_utf8.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+  bad_utf8.push(0x00); // evicted_peaks len = 0
   bad_utf8.push(0x01); // count = 1
   bad_utf8.push(0x00); // seq = 0
   bad_utf8.extend_from_slice(Blake3Hash::ZERO.as_bytes());
@@ -1451,16 +1453,17 @@ fn ledger_checkpoint_sign_verify_trust_store_and_tamper() {
   ledger.append("next", blake3_hash(b"v2")).unwrap();
   assert!(matches!(ledger.verify_checkpoint(&rt, &pk_policy), Err(IntegrityError::SequenceMismatch { .. })));
 
-  // Verify fixed-buffer signing_payload matches streaming Blake3Hasher byte-for-byte.
+  // Verify fixed-buffer signing_payload_with_merkle_root matches streaming Blake3Hasher byte-for-byte.
   assert_eq!(cp.origin, cordis_integrity::DEFAULT_LEDGER_ORIGIN);
   let mut h = cordis_integrity::Blake3Hasher::new();
   h.update(b"cordis:integrity:ledger-checkpoint:v1\0")
     .update(&cp.version.to_le_bytes())
     .update(&cp.entry_count.to_le_bytes())
     .update(cp.head_hash.as_bytes())
+    .update(cp.merkle_root.as_bytes())
     .update(cp.key_id.as_bytes())
     .update_len_prefixed(cp.origin.as_bytes());
-  assert_eq!(LedgerCheckpoint::signing_payload(cp.version, cp.entry_count, &cp.head_hash, &cp.key_id), h.finalize());
+  assert_eq!(LedgerCheckpoint::signing_payload_with_merkle_root(cp.version, &cp.origin, cp.entry_count, &cp.head_hash, &cp.merkle_root, &cp.key_id), h.finalize());
 }
 
 #[cfg(all(feature = "ledger", feature = "pqc"))]
@@ -1534,15 +1537,16 @@ fn ledger_checkpoint_explicit_origin_prevents_cross_log_replay() {
   let empty_wire = encode_postcard(&(cp_a1.version, cp_a1.key_id, ("", cp_a1.entry_count, cp_a1.head_hash), &cp_a1.signature)).unwrap();
   assert!(matches!(LedgerCheckpoint::from_postcard(&empty_wire), Err(IntegrityError::Serialization(_))));
 
-  // Verify streaming fallback (> MAX_LEDGER_ORIGIN_BYTES) in signing_payload_for_origin matches Blake3Hasher.
+  // Verify streaming fallback (> MAX_LEDGER_ORIGIN_BYTES) in signing_payload_with_merkle_root matches Blake3Hasher.
   let mut h = cordis_integrity::Blake3Hasher::new();
   h.update(b"cordis:integrity:ledger-checkpoint:v1\0")
     .update(&cp_a1.version.to_le_bytes())
     .update(&cp_a1.entry_count.to_le_bytes())
     .update(cp_a1.head_hash.as_bytes())
+    .update(cp_a1.merkle_root.as_bytes())
     .update(cp_a1.key_id.as_bytes())
     .update_len_prefixed(too_long.as_bytes());
-  assert_eq!(LedgerCheckpoint::signing_payload_for_origin(cp_a1.version, &too_long, cp_a1.entry_count, &cp_a1.head_hash, &cp_a1.key_id), h.finalize());
+  assert_eq!(LedgerCheckpoint::signing_payload_with_merkle_root(cp_a1.version, &too_long, cp_a1.entry_count, &cp_a1.head_hash, &cp_a1.merkle_root, &cp_a1.key_id), h.finalize());
 }
 
 #[cfg(all(feature = "ledger", feature = "pqc"))]
@@ -1680,12 +1684,14 @@ fn ledger_rejects_overlong_non_canonical_varints() {
   // 1. Overlong evicted_count ([0x80, 0x00] for 0) on an otherwise valid empty ledger.
   let mut overlong_evicted = vec![0x80, 0x00];
   overlong_evicted.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+  overlong_evicted.push(0x00); // evicted_peaks len = 0
   overlong_evicted.push(0x00); // count = 0
   assert!(matches!(IntegrityLedger::from_postcard_verified(&overlong_evicted), Err(IntegrityError::Serialization(_))));
 
   // 2. Overlong entry count ([0x80, 0x00] for 0) on an otherwise valid empty ledger.
   let mut overlong_count = vec![0x00];
   overlong_count.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+  overlong_count.push(0x00); // evicted_peaks len = 0
   overlong_count.extend_from_slice(&[0x80, 0x00]); // count = 0 (overlong)
   assert!(matches!(IntegrityLedger::from_postcard_verified(&overlong_count), Err(IntegrityError::Serialization(_))));
 
@@ -1697,6 +1703,7 @@ fn ledger_rejects_overlong_non_canonical_varints() {
   // 3. Overlong entry seq ([0x80, 0x00] for 0).
   let mut overlong_seq = vec![0x00];
   overlong_seq.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+  overlong_seq.push(0x00); // evicted_peaks len = 0
   overlong_seq.push(0x01); // count = 1
   overlong_seq.extend_from_slice(&[0x80, 0x00]); // seq = 0 (overlong)
   overlong_seq.extend_from_slice(entry.prev_hash.as_bytes());
@@ -1709,6 +1716,7 @@ fn ledger_rejects_overlong_non_canonical_varints() {
   // 4. Overlong entry kind length ([0x81, 0x00] for 1).
   let mut overlong_kind_len = vec![0x00];
   overlong_kind_len.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+  overlong_kind_len.push(0x00); // evicted_peaks len = 0
   overlong_kind_len.push(0x01); // count = 1
   overlong_kind_len.push(0x00); // seq = 0
   overlong_kind_len.extend_from_slice(entry.prev_hash.as_bytes());
@@ -1727,17 +1735,18 @@ fn ledger_evicted_u64_max_with_entries_returns_sequence_mismatch_without_overflo
   entry.seq = u64::MAX;
 
   // 1. Wire with evicted_count == u64::MAX and 1 entry fails with SequenceMismatch.
-  let wire = encode_postcard(&(u64::MAX, blake3_hash(b"anchor"), vec![entry.clone()])).unwrap();
+  let wire = encode_postcard(&(u64::MAX, blake3_hash(b"anchor"), vec![Blake3Hash::ZERO; 64], vec![entry.clone()])).unwrap();
   assert!(matches!(IntegrityLedger::from_postcard_verified(&wire), Err(IntegrityError::SequenceMismatch { index: 1, expected: u64::MAX, actual: u64::MAX })));
 
   // 2. Wire with evicted_count == u64::MAX and large declared count (no entry bytes) fails immediately at anchor check without allocating entries.
   let mut header_only = encode_postcard(&u64::MAX).unwrap();
   header_only.extend_from_slice(blake3_hash(b"anchor").as_bytes());
+  header_only.extend_from_slice(&encode_postcard(&vec![Blake3Hash::ZERO; 64]).unwrap());
   header_only.extend_from_slice(&encode_postcard(&(DEFAULT_LEDGER_MAX_ENTRIES as u64)).unwrap());
   assert!(matches!(IntegrityLedger::from_postcard_verified(&header_only), Err(IntegrityError::SequenceMismatch { expected: u64::MAX, actual: u64::MAX, .. })));
 
   // 3. Direct IntegrityLedger::verify on unverified JSON-deserialized ledger with evicted_count == u64::MAX fails cleanly without wrapping/panicking.
-  let json = serde_json::to_string(&(u64::MAX, blake3_hash(b"anchor"), vec![entry])).unwrap();
+  let json = serde_json::to_string(&(u64::MAX, blake3_hash(b"anchor"), vec![Blake3Hash::ZERO; 64], vec![entry])).unwrap();
   let deserialized: IntegrityLedger = serde_json::from_str(&json).unwrap();
   assert!(matches!(deserialized.verify(), Err(IntegrityError::SequenceMismatch { index: 1, expected: u64::MAX, actual: u64::MAX })));
 }
@@ -1753,6 +1762,7 @@ fn ledger_corrupt_first_entry_or_anchor_with_large_count_fails_fast_without_allo
 
   let mut wire = vec![0x00]; // evicted_count = 0
   wire.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+  wire.push(0x00); // evicted_peaks len = 0
   wire.extend_from_slice(&encode_postcard(&(DEFAULT_LEDGER_MAX_ENTRIES as u64)).unwrap());
   wire.extend_from_slice(&encode_postcard(&corrupt).unwrap());
   assert!(matches!(IntegrityLedger::from_postcard_verified(&wire), Err(IntegrityError::EntryHashMismatch { index: 0, .. })));
@@ -1760,6 +1770,7 @@ fn ledger_corrupt_first_entry_or_anchor_with_large_count_fails_fast_without_allo
   // 2. Invalid anchor (evicted_count == 0 with non-zero anchor) and declared count == DEFAULT_LEDGER_MAX_ENTRIES with NO entry bytes at all.
   let mut bad_anchor_wire = vec![0x00];
   bad_anchor_wire.extend_from_slice(blake3_hash(b"non-zero-anchor").as_bytes());
+  bad_anchor_wire.push(0x00); // evicted_peaks len = 0
   bad_anchor_wire.extend_from_slice(&encode_postcard(&(DEFAULT_LEDGER_MAX_ENTRIES as u64)).unwrap());
   assert!(matches!(IntegrityLedger::from_postcard_verified(&bad_anchor_wire), Err(IntegrityError::BrokenLink { index: 0, .. })));
 }
@@ -2677,7 +2688,7 @@ fn merkle_consistency_proofs_cover_eviction_checkpoints_and_tampering() {
 
   let mut bad_hash = proof_5_16.clone();
   bad_hash.hashes[0] = blake3_hash(b"bad-node");
-  assert!(bad_hash.verify_consistency(&roots[5], &roots[16]).is_err());
+  assert!(matches!(bad_hash.verify_consistency(&roots[5], &roots[16]), Err(IntegrityError::DigestMismatch { .. })));
 
   let mut bad_rollback = proof_5_16.clone();
   bad_rollback.old_size = 17;
@@ -2685,11 +2696,168 @@ fn merkle_consistency_proofs_cover_eviction_checkpoints_and_tampering() {
 
   let mut bad_size = proof_5_16.clone();
   bad_size.new_size = 15;
-  assert!(bad_size.verify_consistency(&roots[5], &roots[15]).is_err());
+  assert!(matches!(bad_size.verify_consistency(&roots[5], &roots[15]), Err(IntegrityError::DigestMismatch { .. })));
 
   // Forging merkle_root on a signed LedgerCheckpoint breaks ML-DSA-65 verification.
   let mut forged_cp = checkpoints[16].clone();
   forged_cp.merkle_root = blake3_hash(b"forged-merkle-root");
   assert_eq!(forged_cp.verify(&pol), Err(IntegrityError::VerificationFailed));
   assert!(matches!(full.verify_checkpoint(&forged_cp, &pol), Err(IntegrityError::DigestMismatch { .. })));
+}
+
+#[cfg(all(feature = "ledger", feature = "pqc"))]
+#[test]
+fn ledger_evicted_frontier_persists_across_roundtrips_checkpoints_and_proofs() {
+  let kp = MlDsa65Keypair::from_seed(&[88; 32]);
+  let pol = VerifyPolicy::with_public_key(kp.public_key());
+
+  let mut full = IntegrityLedger::new();
+  let mut bounded = IntegrityLedger::with_max_entries(4);
+  let mut roots = vec![merkle_empty_root()];
+  let mut checkpoints = vec![bounded.sign_checkpoint_deterministic(kp.secret_key()).unwrap()];
+
+  // Step through zero (0..=4), single (5), and multiple (6..=11) evictions.
+  for i in 0..11u64 {
+    let payload = blake3_hash(&i.to_le_bytes());
+    full.append(format!("ev-{i}"), payload).unwrap();
+    bounded.append(format!("ev-{i}"), payload).unwrap();
+    assert_eq!(bounded.merkle_root(), full.merkle_root());
+    roots.push(bounded.merkle_root());
+    checkpoints.push(bounded.sign_checkpoint_deterministic(kp.secret_key()).unwrap());
+
+    let wire = bounded.to_postcard().unwrap();
+    let rt = IntegrityLedger::from_postcard_verified(&wire).unwrap();
+    assert_eq!(rt, bounded);
+    assert_eq!(rt.merkle_root(), bounded.merkle_root());
+    assert_eq!(rt.merkle_root_at(0), Some(merkle_empty_root()));
+    assert_eq!(rt.merkle_root_at(rt.total_count()), Some(rt.merkle_root()));
+    assert_eq!(rt.merkle_root_at(rt.total_count() + 1), None);
+
+    // JSON serde round-trip also preserves evicted_frontier and merkle_root().
+    let json_rt: IntegrityLedger = serde_json::from_str(&serde_json::to_string(&bounded).unwrap()).unwrap();
+    assert_eq!(json_rt, bounded);
+    assert_eq!(json_rt.merkle_root(), bounded.merkle_root());
+
+    // Pre-persistence checkpoint verifies against reloaded ledger.
+    let current_cp = checkpoints.last().unwrap();
+    assert!(rt.verify_checkpoint(current_cp, &pol).is_ok());
+
+    // Retained prefix roots, extensions, continuity, inclusion, and consistency proofs all pass post-reload.
+    let evicted = rt.evicted_count();
+    for k in evicted..=rt.total_count() {
+      assert_eq!(rt.merkle_root_at(k), Some(roots[k as usize]));
+      assert!(rt.verify_extends_checkpoint(&checkpoints[k as usize], &pol).is_ok());
+      assert!(rt.verify_checkpoint_continuity(&checkpoints[k as usize], current_cp, &pol).is_ok());
+      let cproof = rt.merkle_consistency_proof(k).unwrap();
+      assert!(current_cp.verify_consistency_from(&checkpoints[k as usize], &cproof).is_ok());
+    }
+    for seq in evicted..rt.total_count() {
+      let iproof = rt.merkle_inclusion_proof(seq).unwrap();
+      let entry_hash = rt.get(seq).unwrap().entry_hash;
+      assert!(iproof.verify_inclusion(&entry_hash, &rt.merkle_root()).is_ok());
+      assert!(current_cp.verify_inclusion(&iproof, &entry_hash).is_ok());
+    }
+  }
+
+  // PartialEq distinguishes ledgers with identical retained entries but different evicted_frontier peaks.
+  let wire = bounded.to_postcard().unwrap();
+  let (ev, anchor, mut peaks, entries): (u64, Blake3Hash, Vec<Blake3Hash>, Vec<LedgerEntry>) = decode_postcard(&wire).unwrap();
+  assert!(!peaks.is_empty());
+  peaks[0] = blake3_hash(b"mutated-peak");
+  let altered_wire = encode_postcard(&(ev, anchor, &peaks, &entries)).unwrap();
+  let altered = IntegrityLedger::from_postcard_verified(&altered_wire).unwrap();
+  assert_ne!(altered, bounded);
+  assert_ne!(altered.merkle_root(), bounded.merkle_root());
+  assert!(matches!(altered.verify_checkpoint(checkpoints.last().unwrap(), &pol), Err(IntegrityError::DigestMismatch { .. })));
+}
+
+#[cfg(feature = "ledger")]
+#[test]
+fn ledger_rejects_mismatched_evicted_peaks_and_oversized_proof_hashes() {
+  let mut ledger = IntegrityLedger::with_max_entries(2);
+  for i in 0..5u64 {
+    ledger.append(format!("k-{i}"), blake3_hash(&i.to_le_bytes())).unwrap();
+  }
+  assert_eq!(ledger.evicted_count(), 3); // popcount(3) == 2
+  let wire = ledger.to_postcard().unwrap();
+  let (ev, anchor, peaks, entries): (u64, Blake3Hash, Vec<Blake3Hash>, Vec<LedgerEntry>) = decode_postcard(&wire).unwrap();
+  assert_eq!(peaks.len(), 2);
+
+  // 1. Non-empty peaks when evicted_count == 0 rejected by both verified and serde decoders.
+  let empty_bad_peaks = encode_postcard(&(0u64, Blake3Hash::ZERO, vec![blake3_hash(b"extra")], Vec::<LedgerEntry>::new())).unwrap();
+  assert!(matches!(IntegrityLedger::from_postcard_verified(&empty_bad_peaks), Err(IntegrityError::Serialization(_))));
+  assert!(decode_postcard::<IntegrityLedger>(&empty_bad_peaks).is_err());
+
+  // 2. Mismatched peak counts (0, 1, 3 for evicted_count == 3) rejected by both verified and serde decoders.
+  for wrong_len in [0usize, 1, 3] {
+    let wrong_peaks = vec![blake3_hash(b"p"); wrong_len];
+    let bad_wire = encode_postcard(&(ev, anchor, &wrong_peaks, &entries)).unwrap();
+    assert!(matches!(IntegrityLedger::from_postcard_verified(&bad_wire), Err(IntegrityError::Serialization(_))));
+    assert!(decode_postcard::<IntegrityLedger>(&bad_wire).is_err());
+    let bad_json = serde_json::to_string(&(ev, anchor, &wrong_peaks, &entries)).unwrap();
+    assert!(serde_json::from_str::<IntegrityLedger>(&bad_json).is_err());
+  }
+
+  // 3. Peak count exceeding MAX_MERKLE_PROOF_LEN (64) rejected fail-fast with LimitExceeded.
+  let too_many_peaks = vec![Blake3Hash::ZERO; 65];
+  let oversized_peaks_wire = encode_postcard(&(ev, anchor, &too_many_peaks, &entries)).unwrap();
+  assert_eq!(IntegrityLedger::from_postcard_verified(&oversized_peaks_wire), Err(IntegrityError::LimitExceeded { kind: "ledger evicted frontier peaks", limit: 64, actual: 65 }));
+  assert!(decode_postcard::<IntegrityLedger>(&oversized_peaks_wire).is_err());
+
+  // 4. Oversized MerkleInclusionProof and MerkleConsistencyProof hash vectors (> 64) rejected during deserialization.
+  let oversized_hashes = vec![Blake3Hash::ZERO; 65];
+  let inc_wire = encode_postcard(&(0u64, 100u64, &oversized_hashes)).unwrap();
+  assert!(decode_postcard::<cordis_integrity::MerkleInclusionProof>(&inc_wire).is_err());
+  let con_wire = encode_postcard(&(10u64, 100u64, &oversized_hashes)).unwrap();
+  assert!(decode_postcard::<cordis_integrity::MerkleConsistencyProof>(&con_wire).is_err());
+}
+
+#[cfg(all(feature = "ledger", feature = "pqc"))]
+#[test]
+fn ledger_continuity_rejects_tampered_prefix_merkle_root() {
+  let kp = MlDsa65Keypair::from_seed(&[89; 32]);
+  let pol = VerifyPolicy::with_public_key(kp.public_key());
+
+  let mut ledger = IntegrityLedger::with_max_entries(4);
+  for i in 0..3u64 {
+    ledger.append(format!("a-{i}"), blake3_hash(&i.to_le_bytes())).unwrap();
+  }
+  let cp_early = ledger.sign_checkpoint_deterministic(kp.secret_key()).unwrap();
+  for i in 3..6u64 {
+    ledger.append(format!("a-{i}"), blake3_hash(&i.to_le_bytes())).unwrap();
+  }
+  let cp_mid = ledger.sign_checkpoint_deterministic(kp.secret_key()).unwrap();
+  ledger.append("a-6", blake3_hash(&6u64.to_le_bytes())).unwrap();
+  let cp_late = ledger.sign_checkpoint_deterministic(kp.secret_key()).unwrap();
+
+  // Baseline valid continuity checks pass.
+  assert!(ledger.verify_extends_checkpoint(&cp_early, &pol).is_ok());
+  assert!(ledger.verify_checkpoint_continuity(&cp_early, &cp_mid, &pol).is_ok());
+  assert!(ledger.verify_checkpoint_continuity(&cp_mid, &cp_late, &pol).is_ok());
+
+  // Craft a validly signed checkpoint with matching entry_count and head_hash, but a forged merkle_root.
+  let resign_with_root = |base: &LedgerCheckpoint, bad_root: Blake3Hash| -> LedgerCheckpoint {
+    let mut forged = base.clone();
+    forged.merkle_root = bad_root;
+    let payload = LedgerCheckpoint::signing_payload_with_merkle_root(forged.version, &forged.origin, forged.entry_count, &forged.head_hash, &forged.merkle_root, &forged.key_id);
+    forged.signature = kp.secret_key().sign_deterministic(payload.as_bytes(), b"cordis:integrity:ledger-checkpoint:v1").unwrap();
+    forged
+  };
+
+  let forged_early = resign_with_root(&cp_early, blake3_hash(b"forged-early-root"));
+  let forged_mid = resign_with_root(&cp_mid, blake3_hash(b"forged-mid-root"));
+  let forged_late = resign_with_root(&cp_late, blake3_hash(b"forged-late-root"));
+
+  // Standalone signature verification passes because the forged checkpoint was validly signed,
+  // proving that DigestMismatch comes from ledger prefix Merkle root re-verification.
+  assert!(forged_early.verify(&pol).is_ok());
+  assert!(forged_mid.verify(&pol).is_ok());
+  assert!(forged_late.verify(&pol).is_ok());
+
+  assert!(matches!(ledger.verify_extends_checkpoint(&forged_early, &pol), Err(IntegrityError::DigestMismatch { .. })));
+  assert!(matches!(ledger.verify_extends_checkpoint(&forged_late, &pol), Err(IntegrityError::DigestMismatch { .. })));
+  assert!(matches!(ledger.verify_checkpoint_continuity(&forged_early, &cp_late, &pol), Err(IntegrityError::DigestMismatch { .. })));
+  assert!(matches!(ledger.verify_checkpoint_continuity(&cp_early, &forged_mid, &pol), Err(IntegrityError::DigestMismatch { .. })));
+  assert!(matches!(ledger.verify_checkpoint_continuity(&cp_early, &forged_late, &pol), Err(IntegrityError::DigestMismatch { .. })));
+  assert!(matches!(ledger.verify_checkpoint_continuity(&forged_mid, &forged_mid, &pol), Err(IntegrityError::DigestMismatch { .. })));
 }

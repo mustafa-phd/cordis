@@ -12,7 +12,7 @@ pub use crate::checkpoint::*;
 use crate::codec::{PostcardDecodeError, WireReader, encode_postcard_bounded, encoded_postcard_len};
 use crate::error::{IntegrityError, de_bounded_seq, ser_err};
 use crate::hash::{Blake3Hash, Blake3Hasher, blake3_hash, blake3_hash_postcard};
-use crate::merkle::{MerkleConsistencyProof, MerkleFrontier, MerkleInclusionProof, largest_power_of_two_less_than, merkle_leaf_hash, merkle_node_hash};
+use crate::merkle::{MAX_MERKLE_PROOF_LEN, MerkleConsistencyProof, MerkleFrontier, MerkleInclusionProof, largest_power_of_two_less_than, merkle_empty_root, merkle_leaf_hash, merkle_node_hash};
 
 pub const DEFAULT_LEDGER_MAX_ENTRIES: usize = 65_536;
 pub const DEFAULT_LEDGER_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -51,6 +51,10 @@ fn de_bounded_kind<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::
     }
   }
   d.deserialize_str(KindVisitor)
+}
+
+fn de_bounded_peaks<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Blake3Hash>, D::Error> {
+  de_bounded_seq::<Blake3Hash, D>(d, MAX_MERKLE_PROOF_LEN, "ledger evicted frontier peaks")
 }
 
 fn de_bounded_entries<'de, D: serde::Deserializer<'de>>(d: D) -> Result<VecDeque<LedgerEntry>, D::Error> {
@@ -135,7 +139,7 @@ impl LedgerEntry {
 }
 
 #[derive(Deserialize)]
-struct LedgerWire(u64, Blake3Hash, #[serde(deserialize_with = "de_bounded_entries")] VecDeque<LedgerEntry>);
+struct LedgerWire(u64, Blake3Hash, #[serde(deserialize_with = "de_bounded_peaks")] Vec<Blake3Hash>, #[serde(deserialize_with = "de_bounded_entries")] VecDeque<LedgerEntry>);
 
 pub struct IntegrityLedger {
   entries: VecDeque<LedgerEntry>,
@@ -167,7 +171,7 @@ impl Clone for IntegrityLedger {
 }
 impl PartialEq for IntegrityLedger {
   fn eq(&self, o: &Self) -> bool {
-    self.evicted_count == o.evicted_count && self.anchor_prev_hash == o.anchor_prev_hash && self.entries == o.entries
+    self.evicted_count == o.evicted_count && self.anchor_prev_hash == o.anchor_prev_hash && self.evicted_frontier == o.evicted_frontier && self.frontier == o.frontier && self.entries == o.entries
   }
 }
 impl Eq for IntegrityLedger {}
@@ -183,13 +187,13 @@ impl fmt::Debug for IntegrityLedger {
 }
 impl Serialize for IntegrityLedger {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    (&self.evicted_count, &self.anchor_prev_hash, &self.entries).serialize(s)
+    (&self.evicted_count, &self.anchor_prev_hash, self.evicted_frontier.peaks(), &self.entries).serialize(s)
   }
 }
 impl<'de> Deserialize<'de> for IntegrityLedger {
   fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    let LedgerWire(evicted, anchor, entries) = LedgerWire::deserialize(d)?;
-    Ok(Self::from_wire(evicted, anchor, entries, LedgerLimits::default()))
+    let LedgerWire(evicted, anchor, evicted_peaks, entries) = LedgerWire::deserialize(d)?;
+    Self::from_wire(evicted, anchor, evicted_peaks, entries, LedgerLimits::default()).map_err(de::Error::custom)
   }
 }
 
@@ -211,12 +215,15 @@ impl IntegrityLedger {
       verified: AtomicBool::new(true),
     }
   }
-  fn from_wire(evicted_count: u64, anchor_prev_hash: Blake3Hash, entries: VecDeque<LedgerEntry>, limits: LedgerLimits) -> Self {
-    let mut frontier = MerkleFrontier::new();
-    for e in &entries {
-      frontier.push(&e.entry_hash);
+  fn from_wire(evicted_count: u64, anchor_prev_hash: Blake3Hash, evicted_peaks: Vec<Blake3Hash>, entries: VecDeque<LedgerEntry>, limits: LedgerLimits) -> Result<Self, IntegrityError> {
+    let evicted_frontier = MerkleFrontier::from_parts(evicted_count, evicted_peaks)?;
+    let mut frontier = evicted_frontier.clone();
+    if evicted_count.checked_add(entries.len() as u64).is_some() {
+      for e in &entries {
+        frontier.push(&e.entry_hash);
+      }
     }
-    Self { entries, limits: limits.normalized(), evicted_count, anchor_prev_hash, frontier, evicted_frontier: MerkleFrontier::new(), verified: AtomicBool::new(false) }
+    Ok(Self { entries, limits: limits.normalized(), evicted_count, anchor_prev_hash, frontier, evicted_frontier, verified: AtomicBool::new(false) })
   }
   pub fn limits(&self) -> LedgerLimits {
     self.limits
@@ -239,6 +246,17 @@ impl IntegrityLedger {
   /// Returns the RFC-9162 BLAKE3 Merkle tree root over the ledger frontier.
   pub fn merkle_root(&self) -> Blake3Hash {
     self.frontier.root()
+  }
+  /// Returns the RFC-9162 BLAKE3 Merkle tree root at `entry_count`, or `None` if `entry_count`
+  /// exceeds `total_count()` or cannot be reconstructed from the retained entries and evicted frontier.
+  pub fn merkle_root_at(&self, entry_count: u64) -> Option<Blake3Hash> {
+    if entry_count == 0 {
+      return Some(merkle_empty_root());
+    }
+    if entry_count == self.total_count() {
+      return Some(self.merkle_root());
+    }
+    self.subtree_hash(0, entry_count)
   }
   /// Returns the ledger head hash at `entry_count`, or `None` if `entry_count` was evicted
   /// (`< evicted_count()`) or exceeds `total_count()`.
@@ -313,6 +331,19 @@ impl IntegrityLedger {
     if evicted_count == 0 && anchor_prev_hash != Blake3Hash::ZERO {
       return Err(IntegrityError::BrokenLink { index: 0, expected: Blake3Hash::ZERO, actual: anchor_prev_hash });
     }
+    let peaks_len = r.read_usize()?;
+    if peaks_len > MAX_MERKLE_PROOF_LEN {
+      return Err(IntegrityError::LimitExceeded { kind: "ledger evicted frontier peaks", limit: MAX_MERKLE_PROOF_LEN, actual: peaks_len });
+    }
+    let expected_peaks = evicted_count.count_ones() as usize;
+    if peaks_len != expected_peaks {
+      return Err(IntegrityError::Serialization(format!("merkle frontier peak count mismatch: expected {expected_peaks} for size {evicted_count}, got {peaks_len}")));
+    }
+    let mut evicted_peaks = Vec::with_capacity(peaks_len);
+    for _ in 0..peaks_len {
+      evicted_peaks.push(r.read_hash()?);
+    }
+    let evicted_frontier = MerkleFrontier::from_parts(evicted_count, evicted_peaks)?;
     let count = r.read_usize()?;
     if count > limits.max_entries {
       return Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: limits.max_entries, actual: count });
@@ -320,7 +351,7 @@ impl IntegrityLedger {
     check_anchor(evicted_count, anchor_prev_hash, count)?;
     let max_possible = r.remaining().len() / MIN_ENTRY_WIRE_BYTES;
     let mut entries = VecDeque::new();
-    let mut frontier = MerkleFrontier::new();
+    let mut frontier = evicted_frontier.clone();
     let mut prev = anchor_prev_hash;
     for index in 0..count {
       let seq = r.read_varint_u64()?;
@@ -343,7 +374,7 @@ impl IntegrityLedger {
       entries.push_back(LedgerEntry { seq, prev_hash, payload_hash, kind: kind_str.to_owned(), entry_hash });
     }
     r.finish()?;
-    Ok(Self { entries, limits, evicted_count, anchor_prev_hash, frontier, evicted_frontier: MerkleFrontier::new(), verified: AtomicBool::new(true) })
+    Ok(Self { entries, limits, evicted_count, anchor_prev_hash, frontier, evicted_frontier, verified: AtomicBool::new(true) })
   }
 
   pub fn try_append(&mut self, kind: impl Into<String>, payload_hash: Blake3Hash) -> Result<&LedgerEntry, IntegrityError> {

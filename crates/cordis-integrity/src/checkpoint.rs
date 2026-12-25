@@ -134,43 +134,6 @@ impl<'de> Deserialize<'de> for LedgerCheckpoint {
 }
 
 impl LedgerCheckpoint {
-  pub fn signing_payload(v: u16, n: u64, head: &Blake3Hash, key_id: &Blake3Hash) -> Blake3Hash {
-    Self::signing_payload_for_origin(v, DEFAULT_LEDGER_ORIGIN, n, head, key_id)
-  }
-  pub fn signing_payload_for_origin(v: u16, origin: &str, n: u64, head: &Blake3Hash, key_id: &Blake3Hash) -> Blake3Hash {
-    const TINY_MAX: usize = 64;
-    const D_LEN: usize = LEDGER_CHECKPOINT_DOMAIN.len();
-    const OFF_V: usize = D_LEN;
-    const OFF_N: usize = OFF_V + 2;
-    const OFF_HEAD: usize = OFF_N + 8;
-    const OFF_KID: usize = OFF_HEAD + 32;
-    const OFF_OLEN: usize = OFF_KID + 32;
-    const PREFIX: usize = OFF_OLEN + 8;
-
-    #[inline]
-    fn hash_with_buf<const N: usize>(v: u16, n: u64, head: &Blake3Hash, key_id: &Blake3Hash, ob: &[u8]) -> Blake3Hash {
-      let mut buf = [0u8; N];
-      buf[..D_LEN].copy_from_slice(LEDGER_CHECKPOINT_DOMAIN);
-      buf[OFF_V..OFF_N].copy_from_slice(&v.to_le_bytes());
-      buf[OFF_N..OFF_HEAD].copy_from_slice(&n.to_le_bytes());
-      buf[OFF_HEAD..OFF_KID].copy_from_slice(head.as_bytes());
-      buf[OFF_KID..OFF_OLEN].copy_from_slice(key_id.as_bytes());
-      buf[OFF_OLEN..PREFIX].copy_from_slice(&(ob.len() as u64).to_le_bytes());
-      buf[PREFIX..PREFIX + ob.len()].copy_from_slice(ob);
-      blake3_hash(&buf[..PREFIX + ob.len()])
-    }
-
-    let ob = origin.as_bytes();
-    if ob.len() <= TINY_MAX {
-      return hash_with_buf::<{ PREFIX + TINY_MAX }>(v, n, head, key_id, ob);
-    }
-    if ob.len() <= MAX_LEDGER_ORIGIN_BYTES {
-      return hash_with_buf::<{ PREFIX + MAX_LEDGER_ORIGIN_BYTES }>(v, n, head, key_id, ob);
-    }
-    let mut h = Blake3Hasher::new();
-    h.update(LEDGER_CHECKPOINT_DOMAIN).update(&v.to_le_bytes()).update(&n.to_le_bytes()).update(head.as_bytes()).update(key_id.as_bytes()).update_len_prefixed(ob);
-    h.finalize()
-  }
   pub fn signing_payload_with_merkle_root(v: u16, origin: &str, n: u64, head: &Blake3Hash, merkle_root: &Blake3Hash, key_id: &Blake3Hash) -> Blake3Hash {
     const TINY_MAX: usize = 64;
     const D_LEN: usize = LEDGER_CHECKPOINT_DOMAIN.len();
@@ -350,12 +313,20 @@ impl IntegrityLedger {
     self.ensure_verified()?;
     cp.verify_with_resolved(pk)
   }
+  fn verify_prefix_merkle_root(&self, entry_count: u64, expected_root: &Blake3Hash) -> Result<(), IntegrityError> {
+    let actual_root = self.merkle_root_at(entry_count).ok_or(IntegrityError::SequenceMismatch { index: 0, expected: entry_count, actual: self.evicted_count() })?;
+    if actual_root != *expected_root {
+      return Err(IntegrityError::DigestMismatch { label: "ledger checkpoint merkle root".into(), expected: *expected_root, actual: actual_root });
+    }
+    Ok(())
+  }
   /// Verifies that this ledger is an append-only extension of `earlier` under `policy`.
   pub fn verify_extends_checkpoint(&self, earlier: &LedgerCheckpoint, policy: &VerifyPolicy<'_>) -> Result<(), IntegrityError> {
     check_version(earlier.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
     earlier.check_origin(policy.origin)?;
     let pk = policy.resolve_key(&earlier.key_id)?;
     self.verify_prefix(earlier.entry_count, &earlier.head_hash)?;
+    self.verify_prefix_merkle_root(earlier.entry_count, &earlier.merkle_root)?;
     earlier.verify_with_resolved(pk)
   }
   /// Verifies monotonic continuity from `earlier` to `newer` against this ledger under `policy`.
@@ -373,7 +344,9 @@ impl IntegrityLedger {
       return Err(IntegrityError::DigestMismatch { label: "ledger checkpoint continuity".into(), expected: earlier.head_hash, actual: newer.head_hash });
     }
     self.verify_prefix(earlier.entry_count, &earlier.head_hash)?;
+    self.verify_prefix_merkle_root(earlier.entry_count, &earlier.merkle_root)?;
     self.verify_prefix(newer.entry_count, &newer.head_hash)?;
+    self.verify_prefix_merkle_root(newer.entry_count, &newer.merkle_root)?;
     earlier.verify_with_resolved(earlier_pk)?;
     newer.verify_with_resolved(newer_pk)
   }

@@ -102,12 +102,12 @@ fn compute_entry_hash_boundary_lengths_64_65_and_256_257() {
   //    is caught by from_postcard_verified with EntryHashMismatch at the exact entry index.
   for target_idx in [2usize, 3, 5, 6] {
     assert!(matches!(boundary_lens[target_idx], 64 | 65 | 256 | 257));
-    let (ev, anchor, mut entries): (u64, Blake3Hash, Vec<LedgerEntry>) = cordis_integrity::codec::decode_postcard(&wire).unwrap();
+    let (ev, anchor, peaks, mut entries): (u64, Blake3Hash, Vec<Blake3Hash>, Vec<LedgerEntry>) = cordis_integrity::codec::decode_postcard(&wire).unwrap();
     let mut kb = entries[target_idx].kind.as_bytes().to_vec();
     let last = kb.len() - 1;
     kb[last] = if kb[last] == b'Q' { b'R' } else { b'Q' };
     entries[target_idx].kind = String::from_utf8(kb).unwrap();
-    let tampered_wire = encode_postcard(&(ev, anchor, &entries)).unwrap();
+    let tampered_wire = encode_postcard(&(ev, anchor, &peaks, &entries)).unwrap();
     assert!(
       matches!(IntegrityLedger::from_postcard_verified(&tampered_wire), Err(IntegrityError::EntryHashMismatch { index, .. }) if index == target_idx),
       "tampering final byte of {}-byte kind at index {target_idx} must fail verification",
@@ -317,6 +317,8 @@ fn ledger_from_postcard_verified_with_limits_10_byte_varint_boundaries() {
     let mut w = Vec::new();
     w.extend_from_slice(&U64_MAX_MINUS_1_VARINT); // evicted_count = u64::MAX - 1
     w.extend_from_slice(anchor.as_bytes());
+    w.push(63); // evicted_peaks len = (u64::MAX - 1).count_ones() = 63
+    w.extend_from_slice(&[0u8; 63 * 32]);
     w.push(0x01); // count = 1
     w.extend_from_slice(&U64_MAX_MINUS_1_VARINT); // seq = u64::MAX - 1
     w.extend_from_slice(anchor.as_bytes());
@@ -340,6 +342,8 @@ fn ledger_from_postcard_verified_with_limits_10_byte_varint_boundaries() {
   let mut max_evicted_empty = Vec::new();
   max_evicted_empty.extend_from_slice(&U64_MAX_VARINT);
   max_evicted_empty.extend_from_slice(anchor.as_bytes());
+  max_evicted_empty.push(64); // evicted_peaks len = u64::MAX.count_ones() = 64
+  max_evicted_empty.extend_from_slice(&[0u8; 64 * 32]);
   max_evicted_empty.push(0x00); // count = 0
   assert_eq!(IntegrityLedger::from_postcard_verified_with_limits(&max_evicted_empty, limits), Err(IntegrityError::SequenceMismatch { index: 0, expected: u64::MAX, actual: 0 }));
 
@@ -347,6 +351,7 @@ fn ledger_from_postcard_verified_with_limits_10_byte_varint_boundaries() {
   let mut max_entry_count = Vec::new();
   max_entry_count.push(0x00); // evicted_count = 0
   max_entry_count.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+  max_entry_count.push(0x00); // evicted_peaks len = 0
   max_entry_count.extend_from_slice(&U64_MAX_VARINT);
   assert!(matches!(IntegrityLedger::from_postcard_verified_with_limits(&max_entry_count, limits), Err(IntegrityError::LimitExceeded { .. } | IntegrityError::Serialization(_))));
 
@@ -354,6 +359,7 @@ fn ledger_from_postcard_verified_with_limits_10_byte_varint_boundaries() {
   let mut max_entry_seq = Vec::new();
   max_entry_seq.push(0x00); // evicted_count = 0
   max_entry_seq.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+  max_entry_seq.push(0x00); // evicted_peaks len = 0
   max_entry_seq.push(0x01); // count = 1
   max_entry_seq.extend_from_slice(&U64_MAX_VARINT); // seq = u64::MAX
   max_entry_seq.extend_from_slice(Blake3Hash::ZERO.as_bytes());
@@ -370,10 +376,11 @@ fn ledger_from_postcard_verified_with_limits_10_byte_varint_boundaries() {
   let seq0_k_hash = reference_entry_hash(0, &Blake3Hash::ZERO, &payload_hash, "k");
 
   for &bad in overflow_and_11b {
-    // 3a. In evicted_count position (with trailing valid anchor + count = 0 so failure is not EOF).
+    // 3a. In evicted_count position (with trailing valid anchor + peaks=0 + count=0 so failure is not EOF).
     let mut w_evicted = Vec::new();
     w_evicted.extend_from_slice(bad);
     w_evicted.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+    w_evicted.push(0x00);
     w_evicted.push(0x00);
     assert!(
       matches!(IntegrityLedger::from_postcard_verified_with_limits(&w_evicted, limits), Err(IntegrityError::Serialization(_))),
@@ -384,6 +391,7 @@ fn ledger_from_postcard_verified_with_limits_10_byte_varint_boundaries() {
     let mut w_count = Vec::new();
     w_count.push(0x00);
     w_count.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+    w_count.push(0x00); // evicted_peaks len = 0
     w_count.extend_from_slice(bad);
     w_count.extend_from_slice(&[0u8; 32]);
     assert!(
@@ -395,6 +403,7 @@ fn ledger_from_postcard_verified_with_limits_10_byte_varint_boundaries() {
     let mut w_seq = Vec::new();
     w_seq.push(0x00);
     w_seq.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+    w_seq.push(0x00); // evicted_peaks len = 0
     w_seq.push(0x01); // count = 1
     w_seq.extend_from_slice(bad);
     w_seq.extend_from_slice(Blake3Hash::ZERO.as_bytes());
@@ -408,6 +417,7 @@ fn ledger_from_postcard_verified_with_limits_10_byte_varint_boundaries() {
     let mut w_klen = Vec::new();
     w_klen.push(0x00);
     w_klen.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+    w_klen.push(0x00); // evicted_peaks len = 0
     w_klen.push(0x01); // count = 1
     w_klen.push(0x00); // seq = 0
     w_klen.extend_from_slice(Blake3Hash::ZERO.as_bytes());
@@ -428,12 +438,14 @@ fn ledger_from_postcard_verified_with_limits_10_byte_varint_boundaries() {
       w.extend_from_slice(&NON_CANONICAL_10B_ZERO);
       w.extend_from_slice(Blake3Hash::ZERO.as_bytes());
       w.push(0x00);
+      w.push(0x00);
       w
     },
     // entry_count = 0 (10-byte non-canonical)
     {
       let mut w = vec![0x00];
       w.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+      w.push(0x00);
       w.extend_from_slice(&NON_CANONICAL_10B_ZERO);
       w
     },
@@ -441,6 +453,7 @@ fn ledger_from_postcard_verified_with_limits_10_byte_varint_boundaries() {
     {
       let mut w = vec![0x00];
       w.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+      w.push(0x00);
       w.push(0x01);
       w.extend_from_slice(&NON_CANONICAL_10B_ZERO);
       w.extend_from_slice(Blake3Hash::ZERO.as_bytes());
@@ -454,6 +467,7 @@ fn ledger_from_postcard_verified_with_limits_10_byte_varint_boundaries() {
     {
       let mut w = vec![0x00];
       w.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+      w.push(0x00);
       w.push(0x01);
       w.push(0x00);
       w.extend_from_slice(Blake3Hash::ZERO.as_bytes());
