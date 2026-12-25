@@ -1,4 +1,7 @@
-use super::{FsResult, path::normalize_prefix};
+use super::{
+  FsResult,
+  path::{FastHashMap, normalize_prefix},
+};
 use serde::{Deserialize, Serialize};
 use std::{
   collections::HashMap,
@@ -164,11 +167,11 @@ pub(super) fn trie_segs<'a>(root_seg: &'a str, tail: &'a str) -> impl Iterator<I
 #[derive(Debug, Clone)]
 struct TrieNode<T> {
   value: Option<T>,
-  children: HashMap<String, TrieNode<T>>,
+  children: FastHashMap<String, TrieNode<T>>,
 }
 impl<T> Default for TrieNode<T> {
   fn default() -> Self {
-    Self { value: None, children: HashMap::new() }
+    Self { value: None, children: FastHashMap::default() }
   }
 }
 impl<T> TrieNode<T> {
@@ -189,12 +192,12 @@ impl<T> TrieNode<T> {
 #[derive(Debug, Clone)]
 pub(crate) struct UrlPrefixTrie<T> {
   pub(crate) catch_all: Option<T>,
-  pub(crate) schemes: HashMap<String, T>,
-  prefixes: HashMap<String, TrieNode<T>>,
+  pub(crate) schemes: FastHashMap<String, T>,
+  prefixes: FastHashMap<String, TrieNode<T>>,
 }
 impl<T> Default for UrlPrefixTrie<T> {
   fn default() -> Self {
-    Self { catch_all: None, schemes: HashMap::new(), prefixes: HashMap::new() }
+    Self { catch_all: None, schemes: FastHashMap::default(), prefixes: FastHashMap::default() }
   }
 }
 impl<T> UrlPrefixTrie<T> {

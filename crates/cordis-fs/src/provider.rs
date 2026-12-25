@@ -161,6 +161,13 @@ pub trait FsProvider: Send + Sync {
   fn copy_with(&self, src: Url, dest: Url, opts: CopyOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<u64>> {
     if opts.force { self.copy(src, dest, ctx) } else { unsup(src, "copy_with") }
   }
+  fn write_bytes(&self, url: Url, data: Vec<u8>, opts: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
+    self.write(url, bytes_stream(data), opts, ctx)
+  }
+  fn read_bytes(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<Vec<u8>>> {
+    let fut = self.read(url, ReadOptions::default(), ctx);
+    Box::pin(async move { collect_stream(fut.await?.stream).await })
+  }
   fn resolve_and_stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
     let ctx = ctx.clone();
     Box::pin(async move {
