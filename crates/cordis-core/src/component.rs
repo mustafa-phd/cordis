@@ -198,40 +198,99 @@ impl Component {
   fwd_inject!(name: require_name => with_name, optional_name => optional_name);
 }
 
+#[derive(Default)]
+enum FiberSet {
+  #[default]
+  Empty,
+  One(Fiber),
+  Many(Chain<Fiber>, FastMap<u64, Key>),
+}
+impl FiberSet {
+  #[inline]
+  fn is_empty(&self) -> bool {
+    match self {
+      Self::Empty => true,
+      Self::One(_) => false,
+      Self::Many(c, _) => c.is_empty(),
+    }
+  }
+  fn to_vec(&self) -> Vec<Fiber> {
+    match self {
+      Self::Empty => Vec::new(),
+      Self::One(f) => vec![f.clone()],
+      Self::Many(c, _) => c.iter().map(|(_, f)| f.clone()).collect(),
+    }
+  }
+  fn add(&mut self, fiber: Fiber) {
+    match self {
+      Self::Empty => *self = Self::One(fiber),
+      Self::One(existing) if existing.id() == fiber.id() => {}
+      Self::One(_) => {
+        let Self::One(existing) = std::mem::replace(self, Self::Empty) else { unreachable!() };
+        let (mut c, mut m) = (Chain::new(), FastMap::default());
+        let k0 = c.push_back(existing.clone());
+        m.insert(existing.id(), k0);
+        let k1 = c.push_back(fiber.clone());
+        m.insert(fiber.id(), k1);
+        *self = Self::Many(c, m);
+      }
+      Self::Many(c, m) => {
+        if let std::collections::hash_map::Entry::Vacant(s) = m.entry(fiber.id()) {
+          s.insert(c.push_back(fiber));
+        }
+      }
+    }
+  }
+  fn remove(&mut self, fiber_id: u64) -> bool {
+    match self {
+      Self::Empty => true,
+      Self::One(existing) if existing.id() == fiber_id => {
+        *self = Self::Empty;
+        true
+      }
+      Self::One(_) => false,
+      Self::Many(c, m) => {
+        if let Some(k) = m.remove(&fiber_id) {
+          c.remove(k);
+        }
+        if c.is_empty() {
+          *self = Self::Empty;
+          true
+        } else {
+          false
+        }
+      }
+    }
+  }
+}
+
 pub(super) struct ComponentRuntime {
   pub(super) id: u64,
   pub(super) name: Option<String>,
   pub(super) provide: Vec<String>,
   pub(super) provide_set: FastSet<String>,
   pub(super) executor: ComponentExecutor,
-  fibers: RwLock<(Chain<Fiber>, FastMap<u64, Key>)>,
+  fibers: RwLock<FiberSet>,
 }
 impl ComponentRuntime {
   fn from_component(c: &Component) -> Arc<Self> {
     Arc::new(Self {
       id: c.id,
       name: c.name.clone(),
-      provide_set: c.provide.iter().cloned().collect(),
+      provide_set: if c.provide.is_empty() { FastSet::default() } else { c.provide.iter().cloned().collect() },
       provide: c.provide.clone(),
       executor: c.executor.clone(),
-      fibers: RwLock::new((Chain::new(), FastMap::default())),
+      fibers: RwLock::new(FiberSet::Empty),
     })
   }
   fn fibers(&self) -> Vec<Fiber> {
-    read(&self.fibers).0.iter().map(|(_, f)| f.clone()).collect()
+    read(&self.fibers).to_vec()
   }
   pub(super) fn add_fiber(&self, fiber: Fiber) {
-    let (c, m) = &mut *write(&self.fibers);
-    if let std::collections::hash_map::Entry::Vacant(s) = m.entry(fiber.id()) {
-      s.insert(c.push_back(fiber));
-    }
+    write(&self.fibers).add(fiber);
   }
   pub(super) fn remove_fiber(&self, fiber_id: u64) -> bool {
-    let (c, m) = &mut *write(&self.fibers);
-    if let Some(k) = m.remove(&fiber_id) {
-      c.remove(k);
-    }
-    m.is_empty()
+    write(&self.fibers).remove(fiber_id)
   }
 }
 
@@ -296,7 +355,7 @@ impl ComponentRegistryInner {
     if self.alias_count.load(Ordering::Acquire) == 0 { id } else { read(&self.aliases).ids.get(&id).copied().unwrap_or(id) }
   }
   pub(super) fn remove_if_drained(&self, rt: &Arc<ComponentRuntime>) {
-    if read(&rt.fibers).0.is_empty() {
+    if read(&rt.fibers).is_empty() {
       self.prune_runtime_if_empty(rt.id, Some(rt));
     }
   }
@@ -323,7 +382,7 @@ impl ComponentRegistryInner {
   pub(super) fn prune_runtime_if_empty(&self, id: u64, expected: Option<&Arc<ComponentRuntime>>) {
     let dropped = {
       let mut rts = write(&self.runtimes);
-      if !rts.get(&id).is_some_and(|cur| expected.is_none_or(|e| Arc::ptr_eq(cur, e)) && read(&cur.fibers).0.is_empty()) {
+      if !rts.get(&id).is_some_and(|cur| expected.is_none_or(|e| Arc::ptr_eq(cur, e)) && read(&cur.fibers).is_empty()) {
         return;
       }
       let old_rt = rts.remove(&id);
