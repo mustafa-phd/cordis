@@ -270,7 +270,6 @@ mod backend {
   enum WorkerCmd<P = ()> {
     Write { payload: RecordPayload, err_gen: u32, extra: P },
     Flush(std_mpsc::SyncSender<()>),
-    FlushAsync,
   }
   struct QueueState<P> {
     queue: Vec<WorkerCmd<P>>,
@@ -499,10 +498,6 @@ mod backend {
                   batch_dirty = false;
                   let _ = ack.send(());
                 }
-                WorkerCmd::FlushAsync => {
-                  flush_now(&mut state, &mut dirty_since, &mut writes_since_check, false);
-                  batch_dirty = false;
-                }
               }
             }
             drop(drain);
@@ -607,15 +602,6 @@ mod backend {
         let _ = ack_rx.recv();
       } else {
         drop(lock(&self.join));
-      }
-    }
-    fn flush_nonblocking(&self) {
-      let wake = {
-        let mut g = lock(&self.q.state.0);
-        if !g.closed && g.queue.len() < self.q.cap { self.q.push_locked(&mut g, WorkerCmd::FlushAsync, 0, true) } else { false }
-      };
-      if wake {
-        self.q.not_empty.notify_one();
       }
     }
     fn shutdown_blocking(&self) {
@@ -938,7 +924,7 @@ mod backend {
     }
     pub(super) fn shutdown(&self) {
       match &self.0 {
-        ConsoleWorker::Shared { wrote, .. } => Self::with_stdio_worker(wrote, WorkerHandle::flush_nonblocking),
+        ConsoleWorker::Shared { wrote, .. } => Self::with_stdio_worker(wrote, WorkerHandle::flush_blocking),
         ConsoleWorker::Dedicated(worker) => worker.shutdown(),
       }
     }
