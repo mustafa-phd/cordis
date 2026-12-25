@@ -3034,7 +3034,9 @@ async fn wait_for_when_and_wait_for_async_when_predicate_panic_cleanup() {
   assert_eq!(root.listener_count_of::<JobDoneSync>(), 1);
   // Panicking payload returns error to emitter and disposes waiter immediately.
   let err = root.emit::<JobDoneSync>(&(2, "boom".into())).unwrap_err();
-  assert!(err.errors.iter().any(|m| m.contains("sync-pred-boom")), "unexpected error: {err:?}");
+  assert_eq!(err.errors.len(), 1);
+  assert!(err.errors[0].contains("sync-pred-boom"), "unexpected error: {err:?}");
+  // Listener is disposed immediately even before awaiting the waiter future.
   assert_eq!(root.listener_count_of::<JobDoneSync>(), 0);
   assert_eq!(sync_waiter.await, Err(CoreError::Disposed));
   // Subsequent emits succeed cleanly and new waiters work normally.
@@ -3057,7 +3059,8 @@ async fn wait_for_when_and_wait_for_async_when_predicate_panic_cleanup() {
   root.emit_async::<JobDoneAsync>(Arc::new((10, "skip".into()))).await.unwrap();
   assert_eq!(root.listener_count_of::<JobDoneAsync>(), 1);
   let aerr = root.emit_async::<JobDoneAsync>(Arc::new((20, "boom".into()))).await.unwrap_err();
-  assert!(aerr.errors.iter().any(|m| m.contains("async-pred-boom")), "unexpected error: {aerr:?}");
+  assert_eq!(aerr.errors.len(), 1);
+  assert!(aerr.errors[0].contains("async-pred-boom"), "unexpected error: {aerr:?}");
   assert_eq!(root.listener_count_of::<JobDoneAsync>(), 0);
   assert_eq!(async_waiter.await, Err(CoreError::Disposed));
   // Subsequent async emits succeed cleanly and new waiters work normally.
@@ -3098,7 +3101,7 @@ async fn wait_for_when_and_wait_for_async_when_predicate_panic_cleanup() {
 }
 
 #[tokio::test]
-async fn emit_mut_async_traced_error_skip_attribution() {
+async fn traced_mut_async_error_skip_attribution_and_prior_error_serde() {
   use cordis_core::prelude::SkipReason;
   use std::sync::atomic::AtomicBool;
 
@@ -3230,6 +3233,8 @@ async fn emit_mut_async_traced_error_skip_attribution() {
   assert_eq!(out2, Some(vec!["before".to_string(), "failing-recovered".to_string(), "once-ran".to_string(), "regular-ran".to_string()]));
   assert!(!rep2.has_errors());
   assert_eq!(rep2.stopped_by, None);
+  assert_eq!(rep2.called.iter().map(|c| c.label.as_deref()).collect::<Vec<_>>(), vec![Some("before-ok"), Some("failing"), Some("wild-after"), Some("once-after"), Some("regular-after")]);
+  assert_eq!(rep2.skipped.iter().map(|s| (s.label.as_deref(), s.reason)).collect::<Vec<_>>(), vec![(Some("oos-after"), SkipReason::OutOfScope)]);
   assert_eq!(wild_hits.load(Ordering::SeqCst), 1);
   assert_eq!(async_wild_hits.load(Ordering::SeqCst), 0);
   assert_eq!(once_hits.load(Ordering::SeqCst), 1);
@@ -3239,107 +3244,90 @@ async fn emit_mut_async_traced_error_skip_attribution() {
 async fn concurrent_wildcard_epoch_monotonicity() {
   use std::sync::Barrier;
 
-  let root = Context::new();
-  let exact_sync_hits = Arc::new(AtomicUsize::new(0));
-  let exact_async_hits = Arc::new(AtomicUsize::new(0));
+  for round in 0..16 {
+    let root = Context::new();
+    let _exact_sync = root.on::<Ping, _>(|_| Ok(()), EventOptions::default()).unwrap();
+    let _exact_mut = root.on_mut::<MutSyncEv, _>(|_, _| Ok(()), EventOptions::default()).unwrap();
+    let _exact_async = root.on_async::<AsyncEv, _, _>(|_| async { Ok(()) }, EventOptions::default()).unwrap();
 
-  let esh = Arc::clone(&exact_sync_hits);
-  let _d_sync = root
-    .on::<Ping, _>(
-      move |_| {
-        esh.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-  let eah = Arc::clone(&exact_async_hits);
-  let _d_async = root
-    .on_async::<AsyncEv, _, _>(
-      move |_| {
-        let eah = Arc::clone(&eah);
-        async move {
-          eah.fetch_add(1, Ordering::Relaxed);
-          Ok(())
-        }
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-
-  // Repeatedly race wildcard registrations (advancing both sync and async wildcard epochs)
-  // against concurrent emitters refreshing cached HookSnap merged slices.
-  for round in 0..32 {
+    let sentinel_sync = Arc::new(AtomicUsize::new(0));
+    let sentinel_async = Arc::new(AtomicUsize::new(0));
     let barrier = Arc::new(Barrier::new(5));
+
     let mut handles = Vec::with_capacity(4);
     for _ in 0..4 {
       let ctx = root.clone();
       let b = Arc::clone(&barrier);
       handles.push(std::thread::spawn(move || {
         b.wait();
-        for i in 0..32 {
+        for i in 0..48 {
           ctx.emit::<Ping>(&i).unwrap();
+          let mut buf = Vec::new();
+          ctx.emit_mut::<MutSyncEv>(&mut buf).unwrap();
           let _ = ctx.emit_traced::<Ping>(&i);
         }
       }));
     }
 
-    barrier.wait();
-    let mut temp_disps = Vec::new();
-    for _ in 0..4 {
-      temp_disps.push(root.on_pattern("test/*", |_| Ok(()), EventOptions::default()).unwrap());
-      temp_disps.push(root.on_pattern_async("test/*", |_| async { Ok(()) }, EventOptions::default()).unwrap());
-    }
-    let sentinel_sync = Arc::new(AtomicUsize::new(0));
+    let ctx_w = root.clone();
+    let b_w = Arc::clone(&barrier);
     let ss = Arc::clone(&sentinel_sync);
-    let d_sent_sync = root
-      .on_pattern(
-        "test/*",
-        move |_| {
-          ss.fetch_add(1, Ordering::SeqCst);
-          Ok(())
-        },
-        EventOptions::default(),
-      )
-      .unwrap();
-    let sentinel_async = Arc::new(AtomicUsize::new(0));
     let sa = Arc::clone(&sentinel_async);
-    let d_sent_async = root
-      .on_pattern_async(
-        "test/*",
-        move |_| {
-          let sa = Arc::clone(&sa);
-          async move {
-            sa.fetch_add(1, Ordering::SeqCst);
+    let writer = std::thread::spawn(move || {
+      b_w.wait();
+      for _ in 0..16 {
+        let d_sync = ctx_w.on_pattern("test/*", |_| Ok(()), EventOptions::default()).unwrap();
+        let d_async = ctx_w.on_pattern_async("test/*", |_| async { Ok(()) }, EventOptions::default()).unwrap();
+        d_sync.dispose_sync().unwrap();
+        d_async.dispose_sync().unwrap();
+      }
+      let d_sent_sync = ctx_w
+        .on_pattern(
+          "test/*",
+          move |_| {
+            ss.fetch_add(1, Ordering::SeqCst);
             Ok(())
-          }
-        },
-        EventOptions::default(),
-      )
-      .unwrap();
+          },
+          EventOptions::default().with_label("sentinel"),
+        )
+        .unwrap();
+      let d_sent_async = ctx_w
+        .on_pattern_async(
+          "test/*",
+          move |_| {
+            let sa = Arc::clone(&sa);
+            async move {
+              sa.fetch_add(1, Ordering::SeqCst);
+              Ok(())
+            }
+          },
+          EventOptions::default().with_label("sentinel-async"),
+        )
+        .unwrap();
+      (d_sent_sync, d_sent_async)
+    });
 
     for h in handles {
       h.join().unwrap();
     }
+    let (_d_sent_sync, _d_sent_async) = writer.join().unwrap();
 
-    // After all concurrent refreshes finish, the cached HookSnap MUST reflect the newest epoch
-    // and never have been overwritten by a stale refresh.
-    let before_sync = sentinel_sync.load(Ordering::SeqCst);
+    // After all concurrent refreshes and wildcard mutations settle, the cached
+    // shard snapshots must never have regressed to a stale epoch.
+    sentinel_sync.store(0, Ordering::SeqCst);
     root.emit::<Ping>(&round).unwrap();
-    assert_eq!(sentinel_sync.load(Ordering::SeqCst), before_sync + 1, "sync wildcard lost after round {round}");
+    assert_eq!(sentinel_sync.load(Ordering::SeqCst), 1, "emit missed sentinel wildcard (stale sync_wild_epoch) in round {round}");
+
+    let mut buf = Vec::new();
+    root.emit_mut::<MutSyncEv>(&mut buf).unwrap();
+    assert_eq!(sentinel_sync.load(Ordering::SeqCst), 2, "emit_mut missed sentinel wildcard (stale sync_wild_epoch) in round {round}");
 
     let rep = root.emit_traced::<Ping>(&round);
-    assert_eq!(sentinel_sync.load(Ordering::SeqCst), before_sync + 2, "traced sync wildcard lost after round {round}");
-    assert!(rep.called.len() >= 2);
+    assert!(rep.called.iter().any(|c| c.label.as_deref() == Some("sentinel")), "emit_traced missed sentinel wildcard (stale wild_epoch) in round {round}");
+    assert_eq!(sentinel_sync.load(Ordering::SeqCst), 3);
 
-    let before_async = sentinel_async.load(Ordering::SeqCst);
+    sentinel_async.store(0, Ordering::SeqCst);
     root.emit_async::<AsyncEv>(Arc::new(round)).await.unwrap();
-    assert_eq!(sentinel_async.load(Ordering::SeqCst), before_async + 1, "async wildcard lost after round {round}");
-
-    d_sent_sync.dispose_sync().unwrap();
-    d_sent_async.dispose_sync().unwrap();
-    for d in temp_disps {
-      d.dispose_sync().unwrap();
-    }
+    assert_eq!(sentinel_async.load(Ordering::SeqCst), 1, "emit_async missed sentinel wildcard (stale wild_epoch) in round {round}");
   }
 }
