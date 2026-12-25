@@ -4,26 +4,10 @@ use std::borrow::Cow;
 const MAX_ACCEPT_RANGES: usize = 64;
 const MAX_MEDIA_PARAMS: usize = 16;
 
-// Matches mime::Mime restricted name characters plus '*' for wildcards.
-const MIME_CHAR_LUT: [bool; 256] = {
-  let mut t = [false; 256];
-  let mut b = 0usize;
-  while b < 256 {
-    t[b] = matches!(b as u8, b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-' | b'*');
-    b += 1;
-  }
-  t
-};
-
-#[inline]
-fn is_valid_mime_part(s: &str) -> bool {
-  !s.is_empty() && s.bytes().all(|b| MIME_CHAR_LUT[b as usize])
-}
-
 #[inline]
 fn parse_type_subtype(s: &str, allow_wc: bool) -> Option<(&str, &str)> {
   let (ty, sub) = s.split_once('/')?;
-  if !is_valid_mime_part(ty) || !is_valid_mime_part(sub) {
+  if !cordis_http::is_valid_http_token(ty) || !cordis_http::is_valid_http_token(sub) {
     return None;
   }
   if allow_wc {
