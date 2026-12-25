@@ -11,7 +11,7 @@ use std::time::Duration;
 use cordis_core::{Context, EffectOutput, ErrorEvent, Service as _};
 use cordis_timer::{CronError, CronSchedule, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGMENTS, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
 #[cfg(not(target_arch = "wasm32"))]
-use cordis_timer::{TimerHandle, TimerKind, TimerService};
+use cordis_timer::{JobOptions, ScheduleError, TimerHandle, TimerKind, TimerSchedule, TimerService};
 #[cfg(not(target_arch = "wasm32"))]
 use tokio::sync::{mpsc, oneshot};
 
@@ -2160,5 +2160,399 @@ async fn restarted_fiber_overlapping_old_generation_abort_preserves_live_timers(
   assert!(final_after.is_cancelled() && final_every.is_cancelled());
   assert!(timer.jobs_in(&final_ctx).is_empty());
   assert_eq!(timer.active_count(), 0);
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn schedule_in_validates_window_and_runtime_availability() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  let bad_window = JobOptions::new().with_name("bad-win").with_start_at_ms(2_000).with_end_at_ms(1_000);
+  let err = timer.schedule_in(&root, TimerSchedule::Every(Duration::from_millis(50)), bad_window, || async {}).unwrap_err();
+  assert_eq!(err, ScheduleError::InvalidWindow);
+  assert!(!err.to_string().is_empty());
+
+  let err = timer.schedule_in(&root, TimerSchedule::After(Duration::from_millis(10)), JobOptions::new().with_name("no-rt"), || async {}).unwrap_err();
+  assert_eq!(err, ScheduleError::RuntimeUnavailable);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn named_timers_lookup_duplicate_rejection_cancel_completion_and_fiber_disposal() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  // 1. Register named job, verify O(1) lookup and atomic duplicate rejection.
+  let ticks = Arc::new(AtomicUsize::new(0));
+  let t1 = Arc::clone(&ticks);
+  let h1 = timer
+    .schedule_in(&root, TimerSchedule::Every(Duration::from_millis(50)), JobOptions::new().with_name("sync-job"), move || {
+      let t = Arc::clone(&t1);
+      async move {
+        t.fetch_add(1, Ordering::SeqCst);
+      }
+    })
+    .unwrap();
+  assert_eq!(h1.name(), Some("sync-job"));
+  assert!(timer.has_job("sync-job"));
+  assert_eq!(timer.job_by_name("sync-job").unwrap().id(), h1.id());
+  assert!(!timer.has_job("missing"));
+  assert!(timer.job_by_name("missing").is_none());
+
+  let dup_err = timer.schedule_in(&root, TimerSchedule::Every(Duration::from_millis(10)), JobOptions::new().with_name("sync-job"), || async {}).unwrap_err();
+  assert_eq!(dup_err, ScheduleError::DuplicateName);
+  assert!(h1.is_active());
+  assert_eq!(timer.job_by_name("sync-job").unwrap().id(), h1.id());
+
+  // 2. cancel_by_name evicts name immediately and allows reuse.
+  assert!(timer.cancel_by_name("sync-job"));
+  assert!(!timer.cancel_by_name("sync-job"));
+  assert!(h1.is_cancelled() && !h1.is_active());
+  assert!(!timer.has_job("sync-job"));
+  assert!(timer.job_by_name("sync-job").is_none());
+
+  let (done_tx, mut done_rx) = mpsc::unbounded_channel();
+  let h2 = timer
+    .schedule_in(&root, TimerSchedule::After(Duration::from_millis(25)), JobOptions::new().with_name("sync-job"), move || {
+      let tx = done_tx.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    })
+    .unwrap();
+  assert_ne!(h2.id(), h1.id());
+  assert!(timer.has_job("sync-job"));
+
+  // 3. Natural completion of one-shot evicts name so it can be reused.
+  tokio::time::advance(Duration::from_millis(25)).await;
+  recv_tick(&mut done_rx, "named after_in completion").await;
+  yield_until(|| !h2.is_active() && !timer.has_job("sync-job"), "named oneshot eviction").await;
+  assert!(!h2.is_cancelled());
+
+  // 4. Child fiber disposal evicts all named jobs owned by that fiber.
+  let child_ctx = Arc::new(Mutex::new(None::<Context>));
+  let cc = Arc::clone(&child_ctx);
+  let child = root
+    .inject(cordis_core::Inject::default(), move |ctx| {
+      *cc.lock().unwrap() = Some(ctx);
+      Ok(EffectOutput::None)
+    })
+    .unwrap();
+  child.await_active().await.unwrap();
+  let cctx = child_ctx.lock().unwrap().clone().unwrap();
+
+  let h_child = timer.schedule_in(&cctx, TimerSchedule::Every(Duration::from_secs(10)), JobOptions::new().with_name("child-job"), || async {}).unwrap();
+  assert!(timer.has_job("child-job"));
+
+  child.dispose().await.unwrap();
+  assert!(h_child.is_cancelled());
+  assert!(!timer.has_job("child-job"));
+
+  // Disposed context returns InactiveContext; name can now be reused on root.
+  let stale_err = timer.schedule_in(&cctx, TimerSchedule::After(Duration::from_millis(10)), JobOptions::new().with_name("child-job"), || async {}).unwrap_err();
+  assert_eq!(stale_err, ScheduleError::InactiveContext);
+
+  let h_reused = timer.schedule_in(&root, TimerSchedule::Every(Duration::from_secs(10)), JobOptions::new().with_name("child-job"), || async {}).unwrap();
+  assert!(timer.has_job("child-job"));
+  h_reused.cancel();
+  assert!(!timer.has_job("child-job"));
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn execution_bounds_max_runs_start_at_end_at_and_next_runs() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  // 1. max_runs == 0 finishes immediately and evicts name.
+  let zero_fired = Arc::new(AtomicUsize::new(0));
+  let zf = Arc::clone(&zero_fired);
+  let h_zero = timer
+    .schedule_in(&root, TimerSchedule::Every(Duration::from_millis(10)), JobOptions::new().with_name("zero-runs").with_max_runs(0), move || {
+      let zf = Arc::clone(&zf);
+      async move {
+        zf.fetch_add(1, Ordering::SeqCst);
+      }
+    })
+    .unwrap();
+  assert!(!h_zero.is_active() && !h_zero.is_cancelled());
+  assert_eq!(h_zero.max_runs(), Some(0));
+  assert_eq!(h_zero.next_run(), None);
+  assert!(h_zero.next_runs(5).is_empty());
+  assert!(!timer.has_job("zero-runs"));
+  tokio::time::advance(Duration::from_millis(50)).await;
+  assert_eq!(zero_fired.load(Ordering::SeqCst), 0);
+
+  // 2. max_runs == 3 caps executions, updates next_runs, auto-finishes, and evicts name.
+  let (tx, mut rx) = mpsc::unbounded_channel();
+  let h_cap = timer
+    .schedule_in(&root, TimerSchedule::Every(Duration::from_millis(20)), JobOptions::new().with_name("capped").with_max_runs(3), move || {
+      let tx = tx.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    })
+    .unwrap();
+  assert_eq!(h_cap.max_runs(), Some(3));
+  assert_eq!(h_cap.next_runs(10).len(), 3);
+
+  for expected in 1..=3u64 {
+    tokio::time::advance(Duration::from_millis(20)).await;
+    recv_tick(&mut rx, "capped every tick").await;
+    assert_eq!(h_cap.runs(), expected);
+    if expected < 3 {
+      yield_until(|| !h_cap.is_running(), "capped callback settle").await;
+      assert_eq!(h_cap.next_runs(10).len(), (3 - expected) as usize);
+    }
+  }
+  yield_until(|| !h_cap.is_active() && !timer.has_job("capped"), "capped auto-finish and eviction").await;
+  assert!(!h_cap.is_cancelled());
+  assert_eq!(h_cap.next_run(), None);
+  assert!(h_cap.next_runs(5).is_empty());
+  assert!(!h_cap.trigger());
+  tokio::time::advance(Duration::from_millis(100)).await;
+  assert!(rx.try_recv().is_err());
+
+  // 3. start_at_ms + end_at_ms window on Every.
+  let probe = timer.after_in(&root, Duration::from_millis(0), async {});
+  let base_ms = probe.next_run().unwrap_or_else(|| cordis_core::now_epoch_ms() as i64);
+  probe.cancel();
+  let start_ms = base_ms + 200;
+  let end_ms = base_ms + 300;
+  let (w_tx, mut w_rx) = mpsc::unbounded_channel();
+  let h_win = timer
+    .schedule_in(&root, TimerSchedule::Every(Duration::from_millis(50)), JobOptions::new().with_name("windowed").with_start_at_ms(start_ms).with_end_at_ms(end_ms), move || {
+      let tx = w_tx.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    })
+    .unwrap();
+  assert_eq!(h_win.start_at(), Some(start_ms));
+  assert_eq!(h_win.end_at(), Some(end_ms));
+  assert_eq!(h_win.next_run(), Some(start_ms));
+  assert_eq!(h_win.next_runs(10), vec![start_ms, start_ms + 50, start_ms + 100]);
+
+  // Does not fire before start_at_ms.
+  tokio::time::advance(Duration::from_millis(199)).await;
+  assert!(w_rx.try_recv().is_err());
+  assert_eq!(h_win.runs(), 0);
+
+  // Fires at start_ms, start_ms + 50, start_ms + 100 (= end_ms).
+  tokio::time::advance(Duration::from_millis(1)).await;
+  recv_tick(&mut w_rx, "windowed first tick at start_at").await;
+  tokio::time::advance(Duration::from_millis(50)).await;
+  recv_tick(&mut w_rx, "windowed second tick").await;
+  tokio::time::advance(Duration::from_millis(50)).await;
+  recv_tick(&mut w_rx, "windowed third tick at end_at").await;
+
+  yield_until(|| !h_win.is_active() && !timer.has_job("windowed"), "windowed auto-stop after end_at").await;
+  assert_eq!(h_win.runs(), 3);
+  assert_eq!(h_win.next_run(), None);
+  assert!(h_win.next_runs(5).is_empty());
+  tokio::time::advance(Duration::from_millis(200)).await;
+  assert!(w_rx.try_recv().is_err());
+
+  // 4. Cron with start_at_ms, end_at_ms, and max_runs.
+  let cron_probe = timer.after_in(&root, Duration::from_millis(0), async {});
+  let now_ms = cron_probe.next_run().unwrap_or_else(|| cordis_core::now_epoch_ms() as i64);
+  cron_probe.cancel();
+  let aligned_start = ((now_ms / 1_000) + 5) * 1_000;
+  let aligned_end = aligned_start + 3_000;
+  let (c_tx, mut c_rx) = mpsc::unbounded_channel();
+  let h_cron = timer
+    .schedule_in(
+      &root,
+      TimerSchedule::Cron(CronSchedule::parse("* * * * * *").unwrap()),
+      JobOptions::new().with_name("bounded-cron").with_start_at_ms(aligned_start).with_end_at_ms(aligned_end).with_max_runs(2),
+      move || {
+        let tx = c_tx.clone();
+        async move {
+          let _ = tx.send(());
+        }
+      },
+    )
+    .unwrap();
+  assert_eq!(h_cron.next_runs(10), vec![aligned_start, aligned_start + 1_000]);
+
+  let wait_ms = (aligned_start - now_ms).max(1) as u64;
+  if wait_ms > 1 {
+    tokio::time::advance(Duration::from_millis(wait_ms - 1)).await;
+    assert!(c_rx.try_recv().is_err());
+  }
+  tokio::time::advance(Duration::from_millis(1)).await;
+  recv_tick(&mut c_rx, "bounded cron tick 1").await;
+  tokio::time::advance(Duration::from_secs(1)).await;
+  recv_tick(&mut c_rx, "bounded cron tick 2").await;
+  yield_until(|| !h_cron.is_active() && !timer.has_job("bounded-cron"), "bounded cron auto-finish").await;
+  assert_eq!(h_cron.runs(), 2);
+  assert_eq!(h_cron.next_run(), None);
+
+  // 5. After with end_at_ms before target finishes immediately without firing.
+  let h_past = timer.schedule_in(&root, TimerSchedule::After(Duration::from_secs(10)), JobOptions::new().with_name("past-after").with_end_at_ms(now_ms + 1_000), || async {}).unwrap();
+  assert!(!h_past.is_active() && !h_past.is_cancelled());
+  assert_eq!(h_past.next_run(), None);
+  assert!(!timer.has_job("past-after"));
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn reschedule_in_place_idle_paused_running_and_unsupported() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  // 1. Idle Every(500ms) rescheduled to Every(25ms): preserves id, name, runs, and wakes driver early.
+  let (tx, mut rx) = mpsc::unbounded_channel();
+  let h = timer
+    .schedule_in(&root, TimerSchedule::Every(Duration::from_millis(500)), JobOptions::new().with_name("adaptive"), move || {
+      let tx = tx.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    })
+    .unwrap();
+  let orig_id = h.id();
+
+  tokio::time::advance(Duration::from_millis(10)).await;
+  assert!(rx.try_recv().is_err());
+
+  h.reschedule(TimerSchedule::Every(Duration::from_millis(25))).unwrap();
+  assert_eq!(h.id(), orig_id);
+  assert_eq!(h.name(), Some("adaptive"));
+  assert_eq!(h.runs(), 0);
+  assert_eq!(h.kind(), Some(TimerKind::Every));
+
+  tokio::time::advance(Duration::from_millis(24)).await;
+  assert!(rx.try_recv().is_err());
+  tokio::time::advance(Duration::from_millis(1)).await;
+  recv_tick(&mut rx, "rescheduled faster every tick 1").await;
+  assert_eq!(h.runs(), 1);
+
+  // 2. reschedule_by_name transitions Every -> Cron -> Every while preserving ID, name, and runs.
+  assert_eq!(timer.reschedule_by_name("nonexistent", TimerSchedule::Every(Duration::from_millis(10))), Ok(false));
+  assert_eq!(timer.reschedule_by_name("adaptive", TimerSchedule::Cron(CronSchedule::parse("* * * * * *").unwrap())), Ok(true));
+  assert_eq!(h.id(), orig_id);
+  assert_eq!(h.name(), Some("adaptive"));
+  assert_eq!(h.runs(), 1);
+  assert_eq!(h.kind(), Some(TimerKind::Cron));
+  assert!(h.next_run().is_some());
+
+  tokio::time::advance(Duration::from_secs(1)).await;
+  recv_tick(&mut rx, "rescheduled cron tick").await;
+  assert_eq!(h.runs(), 2);
+
+  // 3. Rescheduling while paused keeps job paused and applies new cadence on resume.
+  assert!(h.pause());
+  assert!(h.is_paused());
+  h.reschedule(TimerSchedule::Every(Duration::from_millis(40))).unwrap();
+  assert!(h.is_paused());
+  assert_eq!(h.kind(), Some(TimerKind::Every));
+  assert_eq!(h.next_run(), None);
+
+  tokio::time::advance(Duration::from_millis(200)).await;
+  assert!(rx.try_recv().is_err());
+  assert_eq!(h.runs(), 2);
+
+  assert!(h.resume());
+  tokio::time::advance(Duration::from_millis(39)).await;
+  assert!(rx.try_recv().is_err());
+  tokio::time::advance(Duration::from_millis(1)).await;
+  recv_tick(&mut rx, "resumed rescheduled every tick").await;
+  assert_eq!(h.runs(), 3);
+  h.cancel();
+
+  // 4. Rescheduling while callback is currently running preserves non-overlapping execution.
+  let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+  let (release_tx, release_rx) = oneshot::channel::<()>();
+  let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+  let in_flight = Arc::new(AtomicUsize::new(0));
+  let max_in_flight = Arc::new(AtomicUsize::new(0));
+  let (inf_c, max_c) = (Arc::clone(&in_flight), Arc::clone(&max_in_flight));
+  let h_run = timer
+    .schedule_in(&root, TimerSchedule::Every(Duration::from_millis(500)), JobOptions::new().with_name("in-flight-resched"), move || {
+      let started_tx = started_tx.clone();
+      let release_rx = Arc::clone(&release_rx);
+      let (inf_c, max_c) = (Arc::clone(&inf_c), Arc::clone(&max_c));
+      async move {
+        let cur = inf_c.fetch_add(1, Ordering::SeqCst) + 1;
+        max_c.fetch_max(cur, Ordering::SeqCst);
+        let _ = started_tx.send(());
+        let gate = release_rx.lock().unwrap().take();
+        if let Some(rx) = gate {
+          let _ = rx.await;
+        }
+        inf_c.fetch_sub(1, Ordering::SeqCst);
+      }
+    })
+    .unwrap();
+  let run_id = h_run.id();
+
+  tokio::time::advance(Duration::from_millis(500)).await;
+  recv_tick(&mut started_rx, "first running callback start").await;
+  assert!(h_run.is_running());
+  assert_eq!(h_run.runs(), 1);
+
+  // Reschedule to 30ms while the first callback is still blocked.
+  h_run.reschedule(TimerSchedule::Every(Duration::from_millis(30))).unwrap();
+  assert_eq!(h_run.id(), run_id);
+  assert_eq!(h_run.runs(), 1);
+
+  // Even after advancing 100ms while blocked, callback must not overlap.
+  tokio::time::advance(Duration::from_millis(100)).await;
+  assert!(started_rx.try_recv().is_err());
+  assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+
+  // Release first callback; next tick must fire 30ms after completion.
+  let _ = release_tx.send(());
+  yield_until(|| !h_run.is_running(), "first callback completion after release").await;
+  tokio::time::advance(Duration::from_millis(29)).await;
+  assert!(started_rx.try_recv().is_err());
+  tokio::time::advance(Duration::from_millis(1)).await;
+  recv_tick(&mut started_rx, "post-completion rescheduled tick").await;
+  assert_eq!(h_run.runs(), 2);
+  assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+
+  // Repeating job cannot be rescheduled to one-shot After.
+  assert_eq!(h_run.reschedule(TimerSchedule::After(Duration::from_millis(10))), Err(ScheduleError::UnsupportedReschedule));
+  h_run.cancel();
+  assert_eq!(h_run.reschedule(TimerSchedule::Every(Duration::from_millis(10))), Err(ScheduleError::UnsupportedReschedule));
+
+  // 5. Completed or consumed one-shot After returns UnsupportedReschedule.
+  let (aft_start_tx, mut aft_start_rx) = mpsc::unbounded_channel();
+  let (aft_rel_tx, aft_rel_rx) = oneshot::channel::<()>();
+  let aft_rel_rx = Arc::new(Mutex::new(Some(aft_rel_rx)));
+  let h_after = timer
+    .schedule_in(&root, TimerSchedule::After(Duration::from_millis(20)), JobOptions::new().with_name("oneshot-resched"), move || {
+      let tx = aft_start_tx.clone();
+      let rx = Arc::clone(&aft_rel_rx);
+      async move {
+        let _ = tx.send(());
+        let gate = rx.lock().unwrap().take();
+        if let Some(rx) = gate {
+          let _ = rx.await;
+        }
+      }
+    })
+    .unwrap();
+  // Incompatible After -> Every rejected.
+  assert_eq!(h_after.reschedule(TimerSchedule::Every(Duration::from_millis(10))), Err(ScheduleError::UnsupportedReschedule));
+
+  tokio::time::advance(Duration::from_millis(20)).await;
+  recv_tick(&mut aft_start_rx, "oneshot running start").await;
+  assert!(h_after.is_running());
+  // Consumed (in-flight) After rejected.
+  assert_eq!(h_after.reschedule(TimerSchedule::After(Duration::from_millis(50))), Err(ScheduleError::UnsupportedReschedule));
+
+  let _ = aft_rel_tx.send(());
+  yield_until(|| !h_after.is_active(), "oneshot completion").await;
+  // Completed After rejected.
+  assert_eq!(h_after.reschedule(TimerSchedule::After(Duration::from_millis(50))), Err(ScheduleError::UnsupportedReschedule));
+
   root.fiber().dispose().await.unwrap();
 }
