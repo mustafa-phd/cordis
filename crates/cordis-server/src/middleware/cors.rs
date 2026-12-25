@@ -34,10 +34,17 @@ impl Default for CorsConfig {
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
+enum CompiledOrigin {
+  Any,
+  Reflect,
+  Exact(Box<str>, Option<ntex::http::header::HeaderValue>),
+  SmallList(Box<[(Box<str>, ntex::http::header::HeaderValue)]>),
+  MapList(std::collections::HashMap<Box<str>, ntex::http::header::HeaderValue>),
+}
+#[cfg(not(target_arch = "wasm32"))]
 struct CompiledCors {
-  origin: OriginPolicy,
-  origin_set: Option<std::collections::HashMap<String, ntex::http::header::HeaderValue>>,
-  exact_origin_val: Option<ntex::http::header::HeaderValue>,
+  origin: CompiledOrigin,
+  varies: bool,
   methods_val: Option<ntex::http::header::HeaderValue>,
   allowed_headers_val: Option<ntex::http::header::HeaderValue>,
   has_allowed_headers: bool,
@@ -53,27 +60,36 @@ impl CompiledCors {
     ntex::http::header::HeaderValue::from_bytes(cordis_http::sanitize_header_value(s).as_bytes()).ok()
   }
   fn new(cfg: CorsConfig) -> Self {
-    let origin_set = if let OriginPolicy::List(ref l) = cfg.origin {
-      let mut m = std::collections::HashMap::with_capacity(l.len());
-      for o in l {
-        if let Some(hv) = Self::to_hv(o) {
-          m.insert(o.clone(), hv);
-        }
+    let varies = !matches!(cfg.origin, OriginPolicy::Any);
+    let origin = match cfg.origin {
+      OriginPolicy::Any => CompiledOrigin::Any,
+      OriginPolicy::Reflect => CompiledOrigin::Reflect,
+      OriginPolicy::Exact(e) => {
+        let hv = Self::to_hv(&e);
+        CompiledOrigin::Exact(e.into_boxed_str(), hv)
       }
-      Some(m)
-    } else {
-      None
+      OriginPolicy::List(l) if l.len() <= 8 => {
+        let v: Vec<(Box<str>, ntex::http::header::HeaderValue)> = l.into_iter().filter_map(|o| Self::to_hv(&o).map(|hv| (o.into_boxed_str(), hv))).collect();
+        CompiledOrigin::SmallList(v.into_boxed_slice())
+      }
+      OriginPolicy::List(l) => {
+        let mut m = std::collections::HashMap::with_capacity(l.len());
+        for o in l {
+          if let Some(hv) = Self::to_hv(&o) {
+            m.insert(o.into_boxed_str(), hv);
+          }
+        }
+        CompiledOrigin::MapList(m)
+      }
     };
-    let exact_origin_val = if let OriginPolicy::Exact(ref e) = cfg.origin { Self::to_hv(e) } else { None };
     let methods_str = cfg.methods.join(", ");
     let has_allowed_headers = cfg.allowed_headers.is_some();
     let allowed_headers_val = cfg.allowed_headers.as_ref().and_then(|a| Self::to_hv(&a.join(", ")));
     let exposed_headers_val = (!cfg.exposed_headers.is_empty()).then(|| cfg.exposed_headers.join(", ")).and_then(|s| Self::to_hv(&s));
     let max_age_val = cfg.max_age.and_then(|m| Self::to_hv(&m.to_string()));
     Self {
-      origin: cfg.origin,
-      origin_set,
-      exact_origin_val,
+      origin,
+      varies,
       methods_val: Self::to_hv(&methods_str),
       allowed_headers_val,
       has_allowed_headers,
@@ -84,12 +100,14 @@ impl CompiledCors {
       options_success_status: cfg.options_success_status,
     }
   }
+  #[inline]
   fn match_origin_hv(&self, origin: &str) -> Option<ntex::http::header::HeaderValue> {
     match &self.origin {
-      OriginPolicy::Any => Some(ntex::http::header::HeaderValue::from_static("*")),
-      OriginPolicy::Exact(e) => (e == origin).then(|| self.exact_origin_val.clone()).flatten(),
-      OriginPolicy::List(_) => self.origin_set.as_ref().and_then(|s| s.get(origin).cloned()),
-      OriginPolicy::Reflect => {
+      CompiledOrigin::Any => Some(ntex::http::header::HeaderValue::from_static("*")),
+      CompiledOrigin::Exact(e, hv) => (e.as_ref() == origin).then(|| hv.clone()).flatten(),
+      CompiledOrigin::SmallList(l) => l.iter().find_map(|(k, hv)| (k.as_ref() == origin).then(|| hv.clone())),
+      CompiledOrigin::MapList(m) => m.get(origin).cloned(),
+      CompiledOrigin::Reflect => {
         let ok = !origin.is_empty()
           && !origin.bytes().any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b',' | b'\\' | b'@' | b'?' | b'#'))
           && origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://")).is_some_and(|a| !a.is_empty() && !a.contains('/'))
@@ -115,10 +133,10 @@ pub fn register(ctx: &cordis_core::Context, cfg: CorsConfig) -> Result<cordis_co
   }
   let cfg = CompiledCors::new(cfg);
   on_request!(ctx, move |p, next| {
-    let varies = !matches!(cfg.origin, OriginPolicy::Any);
+    let varies = cfg.varies;
     let origin = p.req.headers().get_ntex_joined(&ORIGIN);
     let matched = origin.as_deref().and_then(|o| cfg.match_origin_hv(o));
-    let is_preflight = matched.is_some() && p.req.method() == "OPTIONS" && p.req.headers().get_ntex_first(&ACCESS_CONTROL_REQUEST_METHOD).is_some();
+    let is_preflight = p.req.method().as_bytes() == b"OPTIONS" && matched.is_some() && p.req.headers().get_ntex_first(&ACCESS_CONTROL_REQUEST_METHOD).is_some();
     let req_hdrs = (is_preflight && !cfg.has_allowed_headers).then(|| p.req.headers().get_ntex_joined(&ACCESS_CONTROL_REQUEST_HEADERS)).flatten();
     if let Some(ref h) = req_hdrs
       && (!cordis_http::is_valid_http_field_value(h) || !h.is_ascii() || h.contains('\t'))

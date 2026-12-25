@@ -5,13 +5,44 @@ use std::borrow::Cow;
 const MAX_ACCEPT_RANGES: usize = 64;
 const MAX_MEDIA_PARAMS: usize = 16;
 
+// 0 = invalid, 1 = tchar (non-wildcard), 2 = '*'
+const TCHAR_WC_LUT: [u8; 256] = {
+  let mut t = [0u8; 256];
+  let mut i = 0usize;
+  while i < 256 {
+    let b = i as u8;
+    if b == b'*' {
+      t[i] = 2;
+    } else if b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~') {
+      t[i] = 1;
+    }
+    i += 1;
+  }
+  t
+};
+
+#[inline]
+fn validate_token_and_wc(s: &str) -> Option<bool> {
+  let bytes = s.as_bytes();
+  if bytes.is_empty() {
+    return None;
+  }
+  let mut has_wc = false;
+  for &b in bytes {
+    match TCHAR_WC_LUT[b as usize] {
+      1 => {}
+      2 => has_wc = true,
+      _ => return None,
+    }
+  }
+  Some(has_wc)
+}
+
 #[inline]
 fn parse_type_subtype(s: &str, allow_wc: bool) -> Option<(&str, &str)> {
   let (ty, sub) = s.split_once('/')?;
-  if !cordis_http::is_valid_http_token(ty) || !cordis_http::is_valid_http_token(sub) {
-    return None;
-  }
-  let (ty_has_wc, sub_has_wc) = (ty.as_bytes().contains(&b'*'), sub.as_bytes().contains(&b'*'));
+  let ty_has_wc = validate_token_and_wc(ty)?;
+  let sub_has_wc = validate_token_and_wc(sub)?;
   if (ty_has_wc || sub_has_wc) && (!allow_wc || (ty_has_wc && (ty != "*" || sub != "*")) || (sub_has_wc && sub != "*")) {
     return None;
   }
@@ -61,11 +92,13 @@ fn unquote_param(v: &str) -> Option<Cow<'_, str>> {
   None
 }
 
+type MediaParam<'a> = (Cow<'a, str>, Cow<'a, str>);
+
 struct MediaRange<'a> {
   ty: &'a str,
   sub: &'a str,
-  params: Vec<(Cow<'a, str>, Cow<'a, str>)>,
-  q: f32,
+  params: Option<Box<[MediaParam<'a>]>>,
+  q: u16,
 }
 
 #[inline]
@@ -73,21 +106,17 @@ fn lower_ascii_cow(s: &str) -> Cow<'_, str> {
   if s.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(s.to_ascii_lowercase()) } else { Cow::Borrowed(s) }
 }
 
-fn parse_media_type(item: &str, allow_wc: bool) -> Option<MediaRange<'_>> {
-  if !item.as_bytes().contains(&b';') {
-    let (ty, sub) = parse_type_subtype(trim_http_ows(item), allow_wc)?;
-    return Some(MediaRange { ty, sub, params: Vec::new(), q: 1.0 });
-  }
+fn parse_media_type_full(item: &str, allow_wc: bool) -> Option<MediaRange<'_>> {
   let mut parts = split_unquoted(item, b';');
   let (ty, sub) = parse_type_subtype(trim_http_ows(parts.next()?), allow_wc)?;
-  let (mut params, mut q) = (Vec::<(Cow<'_, str>, Cow<'_, str>)>::new(), 1.0f32);
+  let (mut params, mut q) = (Vec::<(Cow<'_, str>, Cow<'_, str>)>::new(), 1000u16);
   for part in parts.map(trim_http_ows).filter(|p| !p.is_empty()) {
     let (pk, pv) = part.split_once('=')?;
     let (pk, pv) = (trim_http_ows(pk), trim_http_ows(pv));
     if pk.is_empty() || pv.is_empty() || !cordis_http::is_valid_http_token(pk) {
       return None;
     }
-    if allow_wc && pk.eq_ignore_ascii_case("q") {
+    if allow_wc && pk.len() == 1 && pk.as_bytes()[0].eq_ignore_ascii_case(&b'q') {
       q = parse_qvalue(pv)?;
       break;
     }
@@ -100,10 +129,35 @@ fn parse_media_type(item: &str, allow_wc: bool) -> Option<MediaRange<'_>> {
       return None;
     }
   }
-  if params.len() > 1 {
-    params.sort_unstable_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
-  }
+  let params = if params.is_empty() {
+    None
+  } else {
+    if params.len() > 1 {
+      params.sort_unstable_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
+    }
+    Some(params.into_boxed_slice())
+  };
   Some(MediaRange { ty, sub, params, q })
+}
+
+#[inline]
+fn parse_media_type(item: &str, allow_wc: bool) -> Option<MediaRange<'_>> {
+  let Some((head, rest)) = item.split_once(';') else {
+    let (ty, sub) = parse_type_subtype(trim_http_ows(item), allow_wc)?;
+    return Some(MediaRange { ty, sub, params: None, q: 1000 });
+  };
+  if allow_wc && !rest.as_bytes().contains(&b';') {
+    let r = trim_http_ows(rest);
+    if let Some((pk, pv)) = r.split_once('=') {
+      let pk = trim_http_ows(pk);
+      if pk.len() == 1 && pk.as_bytes()[0].eq_ignore_ascii_case(&b'q') {
+        let (ty, sub) = parse_type_subtype(trim_http_ows(head), true)?;
+        let q = parse_qvalue(trim_http_ows(pv))?;
+        return Some(MediaRange { ty, sub, params: None, q });
+      }
+    }
+  }
+  parse_media_type_full(item, allow_wc)
 }
 
 fn params_subset_sorted(need: &[(Cow<'_, str>, Cow<'_, str>)], have: &[(Cow<'_, str>, Cow<'_, str>)]) -> bool {
@@ -124,47 +178,63 @@ pub fn negotiate_media_type<'a>(header: Option<&str>, offered: &'a [&'a str]) ->
   let first = *offered.first()?;
   let Some(raw) = header else { return Some(first) };
   let (mut saw_non_empty, mut stack_ranges, mut stack_len, mut heap_ranges) = (false, [const { None::<MediaRange<'_>> }; 8], 0usize, Vec::<MediaRange<'_>>::new());
-  for t in split_unquoted(raw, b',').map(trim_http_ows).filter(|t| !t.is_empty()) {
-    saw_non_empty = true;
-    let total = stack_len + heap_ranges.len();
+  #[inline(always)]
+  fn push_media_range<'h>(t: &'h str, saw_non_empty: &mut bool, stack_ranges: &mut [Option<MediaRange<'h>>; 8], stack_len: &mut usize, heap_ranges: &mut Vec<MediaRange<'h>>) {
+    let t = trim_http_ows(t);
+    if t.is_empty() {
+      return;
+    }
+    *saw_non_empty = true;
+    let total = *stack_len + heap_ranges.len();
     if total < MAX_ACCEPT_RANGES
       && let Some(r) = parse_media_type(t, true)
     {
-      if stack_len < stack_ranges.len() {
-        stack_ranges[stack_len] = Some(r);
-        stack_len += 1;
+      if *stack_len < stack_ranges.len() {
+        stack_ranges[*stack_len] = Some(r);
+        *stack_len += 1;
       } else {
         heap_ranges.push(r);
       }
     }
   }
+  if !raw.as_bytes().contains(&b'"') {
+    for t in raw.split(',') {
+      push_media_range(t, &mut saw_non_empty, &mut stack_ranges, &mut stack_len, &mut heap_ranges);
+    }
+  } else {
+    for t in split_unquoted(raw, b',') {
+      push_media_range(t, &mut saw_non_empty, &mut stack_ranges, &mut stack_len, &mut heap_ranges);
+    }
+  }
   if !saw_non_empty {
     return Some(first);
   }
-  let mut best: Option<(&'a str, f32, (u8, usize))> = None;
+  let mut best: Option<(&'a str, u16, (u8, usize))> = None;
   for &cand in offered {
     let Some(c) = parse_media_type(cand, false) else { continue };
-    let mut matched: Option<((u8, usize), f32)> = None;
+    let c_params = c.params.as_deref().unwrap_or(&[]);
+    let mut matched: Option<((u8, usize), u16)> = None;
     for r in stack_ranges[..stack_len].iter().flatten().chain(heap_ranges.iter()) {
       let base = if r.ty == "*" {
         0u8
       } else if r.sub == "*" && r.ty.eq_ignore_ascii_case(c.ty) {
         1u8
-      } else if r.ty.eq_ignore_ascii_case(c.ty) && r.sub.eq_ignore_ascii_case(c.sub) {
+      } else if r.ty.len() == c.ty.len() && r.sub.len() == c.sub.len() && r.ty.eq_ignore_ascii_case(c.ty) && r.sub.eq_ignore_ascii_case(c.sub) {
         2u8
       } else {
         continue;
       };
-      if matched.is_some_and(|((ms, _), _)| ms > base) || (!r.params.is_empty() && !params_subset_sorted(&r.params, &c.params)) {
+      let r_params = r.params.as_deref().unwrap_or(&[]);
+      if matched.is_some_and(|((ms, _), _)| ms > base) || (!r_params.is_empty() && !params_subset_sorted(r_params, c_params)) {
         continue;
       }
-      let spec = (base, r.params.len());
+      let spec = (base, r_params.len());
       if matched.is_none_or(|(ms, mq)| spec > ms || (spec == ms && r.q > mq)) {
         matched = Some((spec, r.q));
       }
     }
     if let Some((spec, q)) = matched
-      && q > 0.0
+      && q > 0
       && best.is_none_or(|(_, bq, bs)| q > bq || (q == bq && spec > bs))
     {
       best = Some((cand, q, spec));
@@ -174,58 +244,103 @@ pub fn negotiate_media_type<'a>(header: Option<&str>, offered: &'a [&'a str]) ->
 }
 
 #[inline]
-fn parse_qvalue(s: &str) -> Option<f32> {
+fn parse_qvalue(s: &str) -> Option<u16> {
   match s.as_bytes() {
-    b"0" => Some(0.0),
-    b"1" => Some(1.0),
-    [b'0', b'.', rest @ ..] if rest.len() <= 3 => {
-      let mut n = 0u32;
-      let mut scale = 1.0f32;
-      for &b in rest {
-        if !b.is_ascii_digit() {
-          return None;
-        }
-        n = n * 10 + (b - b'0') as u32;
-        scale *= 0.1;
-      }
-      Some(n as f32 * scale)
-    }
-    [b'1', b'.', rest @ ..] if rest.len() <= 3 && rest.iter().all(|&b| b == b'0') => Some(1.0),
+    b"0" | b"0." => Some(0),
+    b"1" | b"1." => Some(1000),
+    [b'0', b'.', a] if a.is_ascii_digit() => Some((a - b'0') as u16 * 100),
+    [b'0', b'.', a, b] if a.is_ascii_digit() && b.is_ascii_digit() => Some((a - b'0') as u16 * 100 + (b - b'0') as u16 * 10),
+    [b'0', b'.', a, b, c] if a.is_ascii_digit() && b.is_ascii_digit() && c.is_ascii_digit() => Some((a - b'0') as u16 * 100 + (b - b'0') as u16 * 10 + (c - b'0') as u16),
+    [b'1', b'.', rest @ ..] if rest.len() <= 3 && rest.iter().all(|&b| b == b'0') => Some(1000),
     _ => None,
   }
 }
 
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "compression", feature = "static-files")))]
-fn score_encodings(header: &str, targets: &[&str], scores: &mut [Option<f32>]) -> f32 {
+#[inline]
+fn parse_encoding_q(r: &str) -> Option<u16> {
+  if r.is_empty() {
+    return Some(1000);
+  }
+  if !r.contains(';') {
+    let (pk, pv) = match trim_http_ows(r).split_once('=') {
+      Some(kv) => kv,
+      None => return Some(1000),
+    };
+    let pk = trim_http_ows(pk);
+    return if pk.len() == 1 && pk.as_bytes()[0].eq_ignore_ascii_case(&b'q') { parse_qvalue(trim_http_ows(pv)) } else { Some(1000) };
+  }
+  match r.split(';').find_map(|p| {
+    let (pk, pv) = trim_http_ows(p).split_once('=')?;
+    let pk = trim_http_ows(pk);
+    (pk.len() == 1 && pk.as_bytes()[0].eq_ignore_ascii_case(&b'q')).then(|| parse_qvalue(trim_http_ows(pv)))
+  }) {
+    Some(Some(v)) => Some(v),
+    Some(None) => None,
+    None => Some(1000),
+  }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+pub(super) fn negotiate_compression_encoding(header: Option<&str>, offered: &[crate::protocol::CompressionEncoding]) -> Option<crate::protocol::CompressionEncoding> {
+  use crate::protocol::CompressionEncoding;
+  let raw = header.filter(|_| !offered.is_empty())?;
+  let (mut scores, mut wc) = ([None::<u16>; 3], 0u16);
+  for item in raw.split(',') {
+    let (k, r) = item.split_once(';').unwrap_or((item, ""));
+    let k = trim_http_ows(k);
+    if k.is_empty() {
+      continue;
+    }
+    let Some(q) = parse_encoding_q(r) else { continue };
+    let idx = match k.len() {
+      1 if k == "*" => {
+        wc = wc.max(q);
+        continue;
+      }
+      2 if k.eq_ignore_ascii_case("br") => 0,
+      4 if k.eq_ignore_ascii_case("gzip") => 1,
+      6 if k.eq_ignore_ascii_case("x-gzip") => 1,
+      7 if k.eq_ignore_ascii_case("deflate") => 2,
+      _ => continue,
+    };
+    scores[idx] = Some(scores[idx].map_or(q, |m| m.max(q)));
+  }
+  let mut best: Option<(CompressionEncoding, u16)> = None;
+  for &enc in offered {
+    let idx = match enc {
+      CompressionEncoding::Br => 0,
+      CompressionEncoding::Gzip => 1,
+      CompressionEncoding::Deflate => 2,
+    };
+    let q = scores[idx].unwrap_or(wc);
+    if q > 0 && best.is_none_or(|(_, bq)| q > bq) {
+      best = Some((enc, q));
+    }
+  }
+  best.map(|x| x.0)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
+fn score_encodings(header: &str, targets: &[&str], scores: &mut [Option<u16>]) -> u16 {
   #[inline]
   fn norm(e: &str) -> &str {
-    if e.eq_ignore_ascii_case("x-gzip") { "gzip" } else { e }
+    if e.len() == 6 && e.eq_ignore_ascii_case("x-gzip") { "gzip" } else { e }
   }
-  let mut wc = 0.0f32;
+  let mut wc = 0u16;
   for item in header.split(',') {
     let (k, r) = item.split_once(';').unwrap_or((item, ""));
     let k = trim_http_ows(k);
     if k.is_empty() {
       continue;
     }
-    let q = if r.is_empty() {
-      1.0
-    } else {
-      match r.split(';').find_map(|p| {
-        let (pk, pv) = trim_http_ows(p).split_once('=')?;
-        trim_http_ows(pk).eq_ignore_ascii_case("q").then(|| parse_qvalue(trim_http_ows(pv)))
-      }) {
-        Some(Some(v)) => v,
-        Some(None) => continue,
-        None => 1.0,
-      }
-    };
+    let Some(q) = parse_encoding_q(r) else { continue };
     let k = norm(k);
     if k == "*" {
       wc = wc.max(q);
     } else {
       for (slot, &t) in scores.iter_mut().zip(targets) {
-        if k.eq_ignore_ascii_case(norm(t)) {
+        if k.len() == t.len() && k.eq_ignore_ascii_case(t) {
           *slot = Some(slot.map_or(q, |m| m.max(q)));
         }
       }
@@ -234,30 +349,8 @@ fn score_encodings(header: &str, targets: &[&str], scores: &mut [Option<f32>]) -
   wc
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-pub(super) fn negotiate_encodings<'a>(header: Option<&str>, encodings: &'a [&'a str]) -> Option<&'a str> {
-  let raw = header.filter(|_| !encodings.is_empty())?;
-  let mut stack_scores = [None::<f32>; 8];
-  let mut heap_scores;
-  let scores: &mut [Option<f32>] = if encodings.len() <= stack_scores.len() {
-    &mut stack_scores[..encodings.len()]
-  } else {
-    heap_scores = vec![None::<f32>; encodings.len()];
-    &mut heap_scores
-  };
-  let wc = score_encodings(raw, encodings, scores);
-  let mut best: Option<(&'a str, f32)> = None;
-  for (&c, &m) in encodings.iter().zip(scores.iter()) {
-    let q = m.unwrap_or(wc);
-    if q > 0.0 && best.is_none_or(|(_, bq)| q > bq) {
-      best = Some((c, q));
-    }
-  }
-  best.map(|x| x.0)
-}
-
 #[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
-pub(crate) fn encoding_q_pair(header: &str, a: &str, b: &str) -> (f32, f32) {
+pub(crate) fn encoding_q_pair(header: &str, a: &str, b: &str) -> (u16, u16) {
   let mut scores = [None; 2];
   let wc = score_encodings(header, &[a, b], &mut scores);
   (scores[0].unwrap_or(wc), scores[1].unwrap_or(wc))

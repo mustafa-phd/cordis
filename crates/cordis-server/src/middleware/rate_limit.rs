@@ -2,7 +2,7 @@ use super::forwarded::TrustProxyConfig;
 use cordis_core::lock::lock;
 use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
-use std::collections::{HashMap, hash_map::RandomState};
+use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -27,11 +27,12 @@ impl List {
 }
 
 struct Entry<K> {
-  key: K,
+  hash: u64,
   count: u64,
   exp: Instant,
   throttled: bool,
   links: [(u32, u32); 2],
+  key: K,
 }
 
 enum Slot<K> {
@@ -64,50 +65,144 @@ impl_rate_limit_lookup! {
 
 struct Shard<K> {
   cap: usize,
-  entries: HashMap<K, u32>,
+  len: usize,
+  table: Vec<u32>,
   slots: Vec<Slot<K>>,
   free_head: u32,
   lists: [List; 3],
 }
 impl<K: Eq + Hash + Clone> Shard<K> {
   fn new(cap: usize) -> Self {
-    Self { cap: cap.min((u32::MAX - 1) as usize), entries: HashMap::new(), slots: Vec::new(), free_head: NONE, lists: [List::EMPTY; 3] }
+    Self { cap: cap.min((u32::MAX - 1) as usize), len: 0, table: Vec::new(), slots: Vec::new(), free_head: NONE, lists: [List::EMPTY; 3] }
   }
-  fn entry_mut(&mut self, idx: u32) -> &mut Entry<K> {
-    match &mut self.slots[idx as usize] {
-      Slot::Occupied(e) => e,
-      Slot::Free { .. } => unreachable!("rate limit slab index points to free slot"),
+  #[inline]
+  fn entry_mut(&mut self, idx: u32) -> Option<&mut Entry<K>> {
+    match self.slots.get_mut(idx as usize)? {
+      Slot::Occupied(e) => Some(e),
+      Slot::Free { .. } => None,
+    }
+  }
+  fn grow_table(&mut self) {
+    let new_cap = if self.table.is_empty() { 16 } else { self.table.len() * 2 };
+    let mask = new_cap - 1;
+    let mut new_table = vec![NONE; new_cap];
+    for (idx, slot) in self.slots.iter().enumerate() {
+      if let Slot::Occupied(e) = slot {
+        let mut pos = ((e.hash >> 4) as usize) & mask;
+        while new_table[pos] != NONE {
+          pos = (pos + 1) & mask;
+        }
+        new_table[pos] = idx as u32;
+      }
+    }
+    self.table = new_table;
+  }
+  #[inline]
+  fn table_find<Q: Eq + ?Sized>(&self, hash: u64, key: &Q) -> Option<u32>
+  where
+    K: Borrow<Q>,
+  {
+    let tlen = self.table.len();
+    if tlen == 0 {
+      return None;
+    }
+    let mask = tlen - 1;
+    let mut pos = ((hash >> 4) as usize) & mask;
+    loop {
+      let slot_idx = self.table[pos];
+      if slot_idx == NONE {
+        return None;
+      }
+      if let Some(Slot::Occupied(e)) = self.slots.get(slot_idx as usize)
+        && e.hash == hash
+        && e.key.borrow() == key
+      {
+        return Some(slot_idx);
+      }
+      pos = (pos + 1) & mask;
+    }
+  }
+  #[inline]
+  fn table_insert(&mut self, hash: u64, slot_idx: u32) {
+    if self.table.is_empty() || (self.len + 1) * 10 >= self.table.len() * 7 {
+      self.grow_table();
+      return;
+    }
+    let mask = self.table.len() - 1;
+    let mut pos = ((hash >> 4) as usize) & mask;
+    while self.table[pos] != NONE {
+      pos = (pos + 1) & mask;
+    }
+    self.table[pos] = slot_idx;
+  }
+  fn table_remove(&mut self, hash: u64, slot_idx: u32) {
+    let tlen = self.table.len();
+    if tlen == 0 {
+      return;
+    }
+    let mask = tlen - 1;
+    let mut pos = ((hash >> 4) as usize) & mask;
+    while self.table[pos] != NONE {
+      if self.table[pos] == slot_idx {
+        let mut hole = pos;
+        let mut cur = (pos + 1) & mask;
+        while self.table[cur] != NONE {
+          let cur_slot = self.table[cur];
+          let Some(Slot::Occupied(e)) = self.slots.get(cur_slot as usize) else { break };
+          let home = ((e.hash >> 4) as usize) & mask;
+          if (hole.wrapping_sub(home) & mask) < (cur.wrapping_sub(home) & mask) {
+            self.table[hole] = cur_slot;
+            hole = cur;
+          }
+          cur = (cur + 1) & mask;
+        }
+        self.table[hole] = NONE;
+        return;
+      }
+      pos = (pos + 1) & mask;
     }
   }
   fn push_list(&mut self, list_idx: usize, link: usize, idx: u32) {
     let tail = self.lists[list_idx].tail;
-    self.entry_mut(idx).links[link] = (tail, NONE);
+    if let Some(e) = self.entry_mut(idx) {
+      e.links[link] = (tail, NONE);
+    }
     if tail != NONE {
-      self.entry_mut(tail).links[link].1 = idx;
+      if let Some(te) = self.entry_mut(tail) {
+        te.links[link].1 = idx;
+      }
     } else {
       self.lists[list_idx].head = idx;
     }
     self.lists[list_idx].tail = idx;
   }
   fn unlink_list(&mut self, list_idx: usize, link: usize, idx: u32) {
-    let (prev, next) = std::mem::replace(&mut self.entry_mut(idx).links[link], (NONE, NONE));
+    let Some(e) = self.entry_mut(idx) else { return };
+    let (prev, next) = std::mem::replace(&mut e.links[link], (NONE, NONE));
     if prev != NONE {
-      self.entry_mut(prev).links[link].1 = next;
+      if let Some(pe) = self.entry_mut(prev) {
+        pe.links[link].1 = next;
+      }
     } else {
       self.lists[list_idx].head = next;
     }
     if next != NONE {
-      self.entry_mut(next).links[link].0 = prev;
+      if let Some(ne) = self.entry_mut(next) {
+        ne.links[link].0 = prev;
+      }
     } else {
       self.lists[list_idx].tail = prev;
     }
   }
   fn push_state(&mut self, idx: u32, throttled: bool) {
-    self.entry_mut(idx).throttled = throttled;
+    if let Some(e) = self.entry_mut(idx) {
+      e.throttled = throttled;
+    }
     self.push_list(usize::from(throttled), LINK_STATE, idx);
   }
   fn unlink_state(&mut self, idx: u32) {
-    let list_idx = usize::from(self.entry_mut(idx).throttled);
+    let Some(e) = self.entry_mut(idx) else { return };
+    let list_idx = usize::from(e.throttled);
     self.unlink_list(list_idx, LINK_STATE, idx);
   }
   fn push_exp(&mut self, idx: u32) {
@@ -122,9 +217,11 @@ impl<K: Eq + Hash + Clone> Shard<K> {
     let old = std::mem::replace(&mut self.slots[idx as usize], Slot::Free { next: self.free_head });
     self.free_head = idx;
     if let Slot::Occupied(entry) = old {
-      self.entries.remove(&entry.key);
+      self.table_remove(entry.hash, idx);
+      self.len = self.len.saturating_sub(1);
     }
   }
+  #[inline]
   fn pop_expired(&mut self, now: Instant, limit: usize) -> usize {
     let mut popped = 0;
     while popped < limit {
@@ -132,7 +229,7 @@ impl<K: Eq + Hash + Clone> Shard<K> {
       if idx == NONE {
         break;
       }
-      let Slot::Occupied(ref e) = self.slots[idx as usize] else { break };
+      let Some(Slot::Occupied(e)) = self.slots.get(idx as usize) else { break };
       if now < e.exp {
         break;
       }
@@ -147,8 +244,7 @@ impl<K: Eq + Hash + Clone> Shard<K> {
     let (exp, allowed) = (now + win, max > 0);
     let cnt = u64::from(allowed);
     let throttled = cnt >= max;
-    {
-      let e = self.entry_mut(idx);
+    if let Some(e) = self.entry_mut(idx) {
       e.count = cnt;
       e.exp = exp;
     }
@@ -156,11 +252,11 @@ impl<K: Eq + Hash + Clone> Shard<K> {
     self.push_exp(idx);
     RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(cnt), reset_secs: exp.saturating_duration_since(now).as_secs().max(1) }
   }
-  fn insert_new(&mut self, key: K, now: Instant, max: u64, win: Duration) -> RateLimitResult {
+  fn insert_new(&mut self, hash: u64, key: K, now: Instant, max: u64, win: Duration) -> RateLimitResult {
     let (exp, allowed) = (now + win, max > 0);
     let cnt = u64::from(allowed);
     let throttled = cnt >= max;
-    let entry = Entry { key: key.clone(), count: cnt, exp, throttled, links: [(NONE, NONE); 2] };
+    let entry = Entry { hash, count: cnt, exp, throttled, links: [(NONE, NONE); 2], key };
     let idx = if self.free_head != NONE {
       let idx = self.free_head;
       if let Slot::Free { next } = self.slots[idx as usize] {
@@ -173,47 +269,43 @@ impl<K: Eq + Hash + Clone> Shard<K> {
       self.slots.push(Slot::Occupied(entry));
       idx
     };
-    self.entries.insert(key, idx);
+    self.table_insert(hash, idx);
+    self.len += 1;
     self.push_state(idx, throttled);
     self.push_exp(idx);
     RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(cnt), reset_secs: exp.saturating_duration_since(now).as_secs().max(1) }
   }
-  fn check<L>(&mut self, lookup: L, now: Instant, max: u64, win: Duration) -> RateLimitResult
+  #[inline]
+  fn check<L>(&mut self, hash: u64, lookup: L, now: Instant, max: u64, win: Duration) -> RateLimitResult
   where
     L: RateLimitLookup<K>,
     K: Borrow<L::Key>,
   {
     self.pop_expired(now, MAX_EXPIRED_POPS_PER_CHECK);
-    if let Some(&idx) = self.entries.get(lookup.as_lookup()) {
-      let (expired, res, became_throttled) = {
-        let e = self.entry_mut(idx);
-        if now >= e.exp {
-          (true, RateLimitResult { allowed: false, limit: max, remaining: 0, reset_secs: 1 }, false)
-        } else {
-          let allowed = e.count < max;
-          e.count += u64::from(allowed);
-          let became = allowed && e.count == max && !e.throttled;
-          let res = RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(e.count), reset_secs: e.exp.saturating_duration_since(now).as_secs().max(1) };
-          (false, res, became)
-        }
-      };
-      if expired {
+    if let Some(idx) = self.table_find(hash, lookup.as_lookup())
+      && let Some(e) = self.entry_mut(idx)
+    {
+      if now >= e.exp {
         return self.reset_slot(idx, now, max, win);
       }
+      let allowed = e.count < max;
+      e.count += u64::from(allowed);
+      let became_throttled = allowed && e.count == max && !e.throttled;
+      let res = RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(e.count), reset_secs: e.exp.saturating_duration_since(now).as_secs().max(1) };
       if became_throttled {
         self.unlink_state(idx);
         self.push_state(idx, true);
       }
       return res;
     }
-    if self.entries.len() >= self.cap && self.pop_expired(now, 1) == 0 {
+    if self.len >= self.cap && self.pop_expired(now, 1) == 0 {
       if self.lists[LIST_ACTIVE].head != NONE {
         self.remove_slot(self.lists[LIST_ACTIVE].head);
       } else if self.lists[LIST_THROTTLED].head != NONE {
         self.remove_slot(self.lists[LIST_THROTTLED].head);
       }
     }
-    self.insert_new(lookup.into_owned_key(), now, max, win)
+    self.insert_new(hash, lookup.into_owned_key(), now, max, win)
   }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,6 +342,7 @@ impl<K: Eq + Hash + Clone> RateLimitStore<K> {
     let shards = std::array::from_fn(|i| Mutex::new(Shard::new((t / SHARDS + usize::from(i < t % SHARDS)).max(1))));
     Self { max: cfg.max, window: Duration::from_millis(cfg.window_ms.max(1)), hasher: RandomState::new(), shards }
   }
+  #[inline]
   pub fn check_at<L>(&self, key: L, now: Instant) -> RateLimitResult
   where
     L: RateLimitLookup<K>,
@@ -258,9 +351,11 @@ impl<K: Eq + Hash + Clone> RateLimitStore<K> {
     if self.max == 0 {
       return RateLimitResult { allowed: false, limit: 0, remaining: 0, reset_secs: self.window.as_secs().max(1) };
     }
-    let i = (self.hasher.hash_one(key.as_lookup()) as usize) & (SHARDS - 1);
-    lock(&self.shards[i]).check(key, now, self.max, self.window)
+    let hash = self.hasher.hash_one(key.as_lookup());
+    let i = (hash as usize) & (SHARDS - 1);
+    lock(&self.shards[i]).check(hash, key, now, self.max, self.window)
   }
+  #[inline]
   pub fn check<L>(&self, key: L) -> RateLimitResult
   where
     L: RateLimitLookup<K>,
@@ -286,8 +381,8 @@ pub fn register(ctx: &cordis_core::Context, cfg: RateLimitConfig) -> Result<cord
     if r.allowed {
       if st.2.add_headers {
         let (mut rem_buf, mut rst_buf) = ([0u8; 20], [0u8; 20]);
-        let rem_val = HeaderValue::from_bytes(crate::fmt_stack(r.remaining, &mut rem_buf)).unwrap_or_else(|_| HeaderValue::from_static("0"));
-        let rst_val = HeaderValue::from_bytes(crate::fmt_stack(r.reset_secs, &mut rst_buf)).unwrap_or_else(|_| HeaderValue::from_static("1"));
+        let rem_val = HeaderValue::from_bytes(crate::fmt_u64(r.remaining, &mut rem_buf)).unwrap_or_else(|_| HeaderValue::from_static("0"));
+        let rst_val = HeaderValue::from_bytes(crate::fmt_u64(r.reset_secs, &mut rst_buf)).unwrap_or_else(|_| HeaderValue::from_static("1"));
         p.res.with_headers(|h| {
           h.set_ntex_header(st.3.clone(), st.6.clone());
           h.set_ntex_header(st.4.clone(), rem_val);

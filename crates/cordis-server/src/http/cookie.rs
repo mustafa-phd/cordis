@@ -34,6 +34,10 @@ impl CookieOptions {
   }
 }
 pub fn parse_cookie_header_into(header: &str, out: &mut HashMap<String, String>) {
+  if out.is_empty() && !header.is_empty() {
+    let approx = header.as_bytes().iter().filter(|&&b| b == b';').count() + 1;
+    out.reserve(approx);
+  }
   for (k, v) in header.split(';').filter_map(|p| p.split_once('=')) {
     let n = super::trim_http_ows(k);
     if !n.is_empty() && !out.contains_key(n) {
@@ -57,14 +61,15 @@ pub fn format_set_cookie(name: &str, value: &str, opt: &CookieOptions) -> Res<St
   if !cordis_http::is_valid_http_token(name) || !ok_v || (opt.same_site == Some(SameSite::None) && !opt.secure) {
     return Err(crate::ServerError::internal("invalid cookie"));
   }
-  let mut out = String::with_capacity(name.len() + value.len() + 64);
+  let extra = opt.domain.as_ref().map_or(0, |d| 9 + d.len()) + opt.path.as_ref().map_or(0, |p| 7 + p.len()) + 56;
+  let mut out = String::with_capacity(name.len() + 1 + value.len() + extra);
   out.push_str(name);
   out.push('=');
   out.push_str(value);
   if let Some(ma) = opt.max_age {
     out.push_str("; Max-Age=");
-    let mut buf = [0u8; 24];
-    if let Ok(s) = std::str::from_utf8(crate::fmt_stack(ma, &mut buf)) {
+    let mut buf = [0u8; 21];
+    if let Ok(s) = std::str::from_utf8(crate::fmt_i64(ma, &mut buf)) {
       out.push_str(s);
     }
   }

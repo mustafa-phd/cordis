@@ -56,22 +56,50 @@ impl StaticConfig {
     Self { root: root.into(), ..Self::default() }
   }
 }
+#[inline]
+fn parse_ascii_u64(s: &str) -> Option<u64> {
+  let bytes = s.as_bytes();
+  let len = bytes.len();
+  if len == 0 || len > 20 {
+    return None;
+  }
+  let mut acc = 0u64;
+  if len <= 19 {
+    for &b in bytes {
+      let d = b.wrapping_sub(b'0');
+      if d > 9 {
+        return None;
+      }
+      acc = acc * 10 + d as u64;
+    }
+    return Some(acc);
+  }
+  for &b in bytes {
+    let d = b.wrapping_sub(b'0');
+    if d > 9 {
+      return None;
+    }
+    acc = acc.checked_mul(10)?.checked_add(d as u64)?;
+  }
+  Some(acc)
+}
+
 pub fn parse_single_byte_range(hdr: &str, total: u64) -> Result<Option<(u64, u64)>, &'static str> {
   let trimmed = crate::http::trim_http_ows(hdr);
   if !trimmed.as_bytes().get(..6).is_some_and(|p| p.eq_ignore_ascii_case(b"bytes=")) {
     return Ok(None);
   }
   let spec = &trimmed[6..];
-  if spec.contains(',') {
+  if spec.as_bytes().contains(&b',') {
     return Ok(None);
   }
   let (s, e) = spec.split_once('-').filter(|_| total > 0).ok_or("range")?;
   let (s, e) = (crate::http::trim_http_ows(s), crate::http::trim_http_ows(e));
   let (a, b) = if s.is_empty() {
-    (total.saturating_sub(e.parse::<u64>().ok().filter(|&n| n > 0).ok_or("range")?), total - 1)
+    (total.saturating_sub(parse_ascii_u64(e).filter(|&n| n > 0).ok_or("range")?), total - 1)
   } else {
-    let a = s.parse::<u64>().map_err(|_| "range")?;
-    let b = if e.is_empty() { total - 1 } else { e.parse::<u64>().map_err(|_| "range")?.min(total - 1) };
+    let a = parse_ascii_u64(s).ok_or("range")?;
+    let b = if e.is_empty() { total - 1 } else { parse_ascii_u64(e).ok_or("range")?.min(total - 1) };
     (a, b)
   };
   (a < total && b >= a).then_some(Some((a, b))).ok_or("range")
@@ -94,7 +122,7 @@ mod native {
   const INLINE_STATIC_LIMIT: u64 = 64 * 1024;
 
   impl_delegators! {
-    fn negotiate_precompressed(header: &str) -> &'static [(&'static str, &'static str)] => { let (br, gz) = crate::http::accept::encoding_q_pair(header, "br", "gzip"); match (br > 0.0, gz > 0.0) { (true, true) if gz > br => &[("gzip", ".gz"), ("br", ".br")], (true, true) => &[("br", ".br"), ("gzip", ".gz")], (true, false) => &[("br", ".br")], (false, true) => &[("gzip", ".gz")], _ => &[] } };
+    fn negotiate_precompressed(header: &str) -> &'static [(&'static str, &'static str)] => { let (br, gz) = crate::http::accept::encoding_q_pair(header, "br", "gzip"); match (br > 0, gz > 0) { (true, true) if gz > br => &[("gzip", ".gz"), ("br", ".br")], (true, true) => &[("br", ".br"), ("gzip", ".gz")], (true, false) => &[("br", ".br")], (false, true) => &[("gzip", ".gz")], _ => &[] } };
     fn push_segments(base: &Url, segs: &[&str]) -> Result<Url, FsError> => { let mut u = base.clone(); if !segs.is_empty() { let mut ps = u.path_segments_mut().map_err(|()| FsError::new(FsErrorCode::InvalidPath, None, "cannot modify URL path"))?; ps.pop_if_empty(); for &seg in segs { if !seg.is_empty() { ps.push(seg); } } } Ok(u) };
     fn append_ext(url: &Url, ext: &str) -> Option<Url> => { let mut u = url.clone(); let last = u.path_segments()?.next_back()?.to_owned(); if last.is_empty() { return None; } let dec = cordis_fs::decode_percent_strict(&last)?; { let mut ps = u.path_segments_mut().ok()?; ps.pop(); ps.push(&format!("{dec}{ext}")); } Some(u) };
     fn apply_common_headers(h: &mut crate::Headers, st: &State, etag: Option<&str>, last_mod: Option<&str>, pre: Option<&'static str>) => { for (k, v) in [("etag", etag), ("last-modified", last_mod), ("cache-control", st.cache_control_val.as_deref()), ("content-encoding", pre)] { if let Some(val) = v { h.set_str(k, val); } } for (k, v) in &st.cfg.headers { h.set_sanitized(k, v); } if st.cfg.precompressed { crate::http::append_vary_accept_encoding(h); } };
@@ -336,7 +364,7 @@ mod native {
     let etag = etag_len.and_then(|n| std::str::from_utf8(&etag_buf[..n]).ok());
     let expected_len = range.map_or(s.size, |(a, b)| b - a + 1);
     let (mut cl_buf, mut cr_buf) = ([0u8; 20], [0u8; 72]);
-    let cl_str = std::str::from_utf8(crate::fmt_stack(expected_len, &mut cl_buf)).unwrap_or("0");
+    let cl_str = std::str::from_utf8(crate::fmt_u64(expected_len, &mut cl_buf)).unwrap_or("0");
     let body = match opened {
       OpenedStatic::Empty => None,
       OpenedStatic::Inline(b) if b.is_empty() => None,

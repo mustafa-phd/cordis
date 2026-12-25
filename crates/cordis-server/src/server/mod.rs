@@ -131,6 +131,7 @@ struct ServerState {
   has_global_hooks: AtomicBool,
   has_error_hooks: AtomicBool,
   has_fallbacks: AtomicBool,
+  has_route_timeout_override: AtomicBool,
   dispatch_dirty: AtomicBool,
   dispatch_ver: AtomicU64,
   dispatch_pub: RwLock<Arc<DispatchSnapshot>>,
@@ -378,6 +379,7 @@ impl Server {
       has_global_hooks: AtomicBool::new(false),
       has_error_hooks: AtomicBool::new(false),
       has_fallbacks: AtomicBool::new(false),
+      has_route_timeout_override: AtomicBool::new(false),
       dispatch_dirty: AtomicBool::new(false),
       dispatch_ver: AtomicU64::new(1),
       dispatch_pub: RwLock::new(Arc::new(DispatchSnapshot::default())),
@@ -491,17 +493,22 @@ impl Server {
     (full, desc)
   }
   pub fn register_route(&self, ctx: &Context, m: &str, p: impl Into<RoutePath>, h: HttpMiddleware, options: RouteOptions) -> RouteRes {
+    let has_timeout_override = options.timeout_ms.is_some();
     let (id, method) = (self.state.next_route_id.fetch_add(1, Ordering::Relaxed), m.to_ascii_lowercase());
     let (full, desc) = self.make_descriptor(ctx, id, method.clone(), p, options);
     let handle = HttpRoute::register(ctx, "server.http_route", id, &self.state)?;
     let mut m = lock(&self.state.dispatch_write);
     m.routes.insert(id, method, &full, Arc::clone(&desc), Arc::new((desc, h)));
     m.routes_dirty = true;
+    if has_timeout_override {
+      self.state.has_route_timeout_override.store(true, Ordering::Release);
+    }
     self.state.dispatch_dirty.store(true, Ordering::Release);
     Ok(handle)
   }
   impl_route_methods!(server);
   pub fn prefix_fallback(&self, ctx: &Context, prefix: impl Into<RoutePath>, h: HttpMiddleware, options: RouteOptions) -> Res<Arc<FallbackHandle>> {
+    let has_timeout_override = options.timeout_ms.is_some();
     let id = self.state.next_fallback_id.fetch_add(1, Ordering::Relaxed);
     let (full_prefix, desc) = self.make_descriptor(ctx, id, "all".into(), prefix, options);
     let handle = FallbackHandle::register(ctx, "server.fallback", id, &self.state)?;
@@ -510,6 +517,9 @@ impl Server {
     m.fallbacks.index.insert(id, &full_prefix);
     m.fallbacks_dirty = true;
     self.state.has_fallbacks.store(true, Ordering::Release);
+    if has_timeout_override {
+      self.state.has_route_timeout_override.store(true, Ordering::Release);
+    }
     self.state.dispatch_dirty.store(true, Ordering::Release);
     Ok(handle)
   }
@@ -518,7 +528,7 @@ impl Server {
       return dispatch::early_response(400, b"Bad Request", true);
     }
     let hbytes = if self.state.config.max_header_bytes == 0 || req.headers().is_empty() { 0 } else { req.headers().iter().fold(0usize, |acc, (k, v)| acc.saturating_add(k.len() + v.len() + 4)) };
-    dispatch::execute_http_pipeline(Arc::clone(&self.state), req, hbytes).await
+    dispatch::execute_http_pipeline(&self.state, req, hbytes).await
   }
   pub async fn close(&self) {
     if self.state.closing.swap(true, Ordering::AcqRel) {

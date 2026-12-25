@@ -1,9 +1,9 @@
-use super::{ActiveGuard, DispatchSnapshot, Res, RouteEntry, RouteNext, RouteOut, ServerState, run_mw_chain, run_on_send_hooks, run_pre_handlers};
+use super::{ActiveGuard, DispatchSnapshot, Res, RouteEntry, RouteNext, RouteOut, ServerState, run_on_send_hooks, run_pre_handlers};
 use crate::events::*;
 #[cfg(feature = "compression")]
 use crate::http::compression::{apply_compression_headers, compress_bytes_inner, compress_stream_inner, select_compression};
 use crate::protocol::*;
-use crate::request::{MatchedParams, Request, lowercase_method};
+use crate::request::{MatchedParams, Request};
 use crate::response::{FinalizedBody, HttpResponseData, NativeBody, Response};
 use crate::router::RouteLookup;
 use crate::{Headers, NativeBytes};
@@ -62,9 +62,9 @@ impl_delegators! {
   fn route_bailed(state: &ServerState, req: Request, route: &Arc<RouteDescriptor>) -> bool => state.ctx.bail::<ServerRouteCheckEvent, bool>(&ServerRouteCheckPayload { req, route: Arc::clone(route) }).ok() == Some(Some(true));
 }
 
-pub(super) async fn execute_http_pipeline(state: Arc<ServerState>, req: Request, hbytes: usize) -> HttpResponseData {
+pub(super) async fn execute_http_pipeline(state: &Arc<ServerState>, req: Request, hbytes: usize) -> HttpResponseData {
   let snap = state.load_dispatch();
-  let (mut data, native) = execute_http_pipeline_native(&state, &snap, req, hbytes).await;
+  let (mut data, native) = execute_http_pipeline_native(state, &snap, req, hbytes).await;
   if let Some(nb) = native {
     let cl = matches!(nb, NativeBody::Stream(_)).then(|| single_content_length(&data.headers)).flatten();
     data.body = nb.into_finalized(cl);
@@ -82,7 +82,9 @@ pub(super) async fn execute_http_pipeline_native(state: &Arc<ServerState>, snap:
     req.attach_app_state(Arc::clone(&snap.app_state));
   }
   let req_id_val: Option<ntex::http::header::HeaderValue> = state.request_id_header.as_ref().and_then(|h| {
-    if let Some(existing) = req.headers().get_ntex_joined(h) {
+    if !req.headers().is_empty()
+      && let Some(existing) = req.headers().get_ntex_joined(h)
+    {
       ntex::http::header::HeaderValue::from_bytes(cordis_http::sanitize_header_value(&existing).as_bytes()).ok()
     } else {
       let mut buf = [0u8; 20];
@@ -91,7 +93,7 @@ pub(super) async fn execute_http_pipeline_native(state: &Arc<ServerState>, snap:
   });
   #[cfg(feature = "compression")]
   let ae = if state.config.compression.enabled && !req.headers().is_empty() { req.headers().get_ntex_joined(&ntex::http::header::ACCEPT_ENCODING) } else { None };
-  let (is_head, res, mut on_send_ran) = (req.method().eq_ignore_ascii_case("HEAD"), Response::new(), false);
+  let (is_head, res, mut on_send_ran) = (req.method().as_bytes() == b"HEAD", Response::new(), false);
   let err = match AssertUnwindSafe(dispatch_http_request(state, snap, &req, &res, &mut on_send_ran)).catch_unwind().await {
     Ok(Ok(())) => None,
     Ok(Err(e)) => Some(e),
@@ -210,23 +212,26 @@ struct DeadlineState {
 }
 #[derive(Clone, Default)]
 struct RequestDeadline {
+  timeout_ms: u64,
   base: Option<tokio::time::Instant>,
   state: Option<Arc<DeadlineState>>,
 }
 impl RequestDeadline {
   impl_delegators! {
+    fn lazy(ms: u64) -> Self => Self { timeout_ms: ms, base: None, state: None };
     fn from_ms(ms: u64, pausable: bool) -> Self => if ms == 0 {
       Self::default()
     } else {
-      Self { base: Some(tokio::time::Instant::now() + Duration::from_millis(ms)), state: pausable.then(|| Arc::new(DeadlineState::default())) }
+      Self { timeout_ms: ms, base: Some(tokio::time::Instant::now() + Duration::from_millis(ms)), state: pausable.then(|| Arc::new(DeadlineState::default())) }
     };
-    fn to_pausable(&self) -> Self => if self.base.is_some() && self.state.is_none() {
-      Self { base: self.base, state: Some(Arc::new(DeadlineState::default())) }
+    fn to_pausable(&self) -> Self => if self.timeout_ms > 0 && self.state.is_none() {
+      let base = self.base.or_else(|| Some(tokio::time::Instant::now() + Duration::from_millis(self.timeout_ms)));
+      Self { timeout_ms: self.timeout_ms, base, state: Some(Arc::new(DeadlineState::default())) }
     } else {
       self.clone()
     };
     fn effective(&self) -> Option<tokio::time::Instant> => {
-      let base = self.base?;
+      let base = self.base.or_else(|| (self.timeout_ms > 0).then(|| tokio::time::Instant::now() + Duration::from_millis(self.timeout_ms)))?;
       let extra = self.state.as_ref().map_or(0, |s| s.extra_ns.load(Ordering::Acquire));
       Some(if extra == 0 { base } else { base + Duration::from_nanos(extra) })
     };
@@ -249,6 +254,33 @@ async fn with_lazy_sleep<T>(fut: impl Future<Output = Res<T>>, make_sleep: impl 
   })
   .await
 }
+async fn with_lazy_deadline<T>(timeout_ms: u64, base: &mut Option<tokio::time::Instant>, fut: impl Future<Output = Res<T>>) -> Res<T> {
+  if timeout_ms == 0 {
+    return fut.await;
+  }
+  futures_util::pin_mut!(fut);
+  let mut sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+  std::future::poll_fn(|cx| {
+    if let std::task::Poll::Ready(res) = fut.as_mut().poll(cx) {
+      return std::task::Poll::Ready(res);
+    }
+    let sl = sleep.get_or_insert_with(|| {
+      let dl = *base.get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_millis(timeout_ms));
+      Box::pin(tokio::time::sleep_until(dl))
+    });
+    if sl.as_mut().poll(cx).is_ready() {
+      return std::task::Poll::Ready(Err(req_timeout_err()));
+    }
+    std::task::Poll::Pending
+  })
+  .await
+}
+async fn with_dl<T>(dl: &mut RequestDeadline, fut: impl Future<Output = Res<T>>) -> Res<T> {
+  if dl.timeout_ms == 0 {
+    return fut.await;
+  }
+  if dl.state.is_none() { with_lazy_deadline(dl.timeout_ms, &mut dl.base, fut).await } else { with_deadline(dl.effective(), fut).await }
+}
 async fn with_timeout<T>(ms: u64, fut: impl Future<Output = Res<T>>) -> Res<T> {
   if ms == 0 { fut.await } else { with_lazy_sleep(fut, || tokio::time::sleep(Duration::from_millis(ms))).await }
 }
@@ -261,7 +293,10 @@ async fn with_deadline<T>(deadline: Option<tokio::time::Instant>, fut: impl Futu
 async fn with_route_timeout<T>(override_ms: Option<u64>, dl: &RequestDeadline, fut: impl Future<Output = Res<T>>) -> Res<T> {
   let Some(ms) = override_ms else {
     if dl.state.is_none() {
-      return with_deadline(dl.base, fut).await;
+      return match dl.base {
+        Some(base) => with_deadline(Some(base), fut).await,
+        None => with_timeout(dl.timeout_ms, fut).await,
+      };
     }
     return if dl.is_paused() { fut.await } else { with_pausable_deadline(dl, fut).await };
   };
@@ -350,12 +385,14 @@ async fn invoke_route_entry(state: &Arc<ServerState>, entry: &Arc<RouteEntry>, r
 }
 
 async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &Request, res: &Response, dl: &RequestDeadline) -> Res<Option<HttpResponseData>> {
-  let method = lowercase_method(req.method());
   let has_route_check = state.ctx.has_hooks_of::<ServerRouteCheckEvent>();
-  let lookup = snap.routes.lookup(&method, req.path(), has_route_check);
+  let lookup = snap.routes.lookup(req.method(), req.path(), has_route_check);
   let out = match lookup {
     RouteLookup::Single(entry, params) => {
-      let req = params.map_or_else(|| req.clone(), |p| req.with_params_arc(p));
+      let req = match params {
+        None => req.clone(),
+        Some(p) => req.with_params_arc(Arc::new(p)),
+      };
       req.set_body_limit(entry.0.options.body_limit.unwrap_or(state.config.body_limit));
       if has_route_check && route_bailed(state, req.clone(), &entry.0) { None } else { invoke_route_entry(state, entry, req, res, noop_next(), dl).await? }
     }
@@ -395,14 +432,16 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchS
 
 async fn dispatch_http_request(state: &Arc<ServerState>, snap: &Arc<DispatchSnapshot>, req: &Request, res: &Response, on_send_ran: &mut bool) -> Res {
   let has_global = state.has_global_hooks.load(Ordering::Acquire);
-  let dl = RequestDeadline::from_ms(state.config.request_timeout_ms, has_global);
-  if state.ctx.has_hooks_of::<ServerRequestEvent>() {
+  let has_req_event = state.ctx.has_hooks_of::<ServerRequestEvent>();
+  let pausable = has_global && state.has_route_timeout_override.load(Ordering::Acquire);
+  let mut dl = if pausable { RequestDeadline::from_ms(state.config.request_timeout_ms, true) } else { RequestDeadline::lazy(state.config.request_timeout_ms) };
+  if has_req_event {
     let payload = Arc::new(ServerRequestPayload { req: req.clone(), res: res.clone() });
-    with_deadline(dl.effective(), async { state.ctx.cascade_async::<ServerRequestEvent, _>(payload, || Box::pin(async { Ok(Ok(())) })).await.map_err(ServerError::from)? }).await?;
+    with_dl(&mut dl, async { state.ctx.cascade_async::<ServerRequestEvent, _>(payload, || Box::pin(async { Ok(Ok(())) })).await.map_err(ServerError::from)? }).await?;
     if res.is_finalized() {
-      if has_global {
+      if has_global && !snap.global_hooks.on_send.is_empty() {
         *on_send_ran = true;
-        with_deadline(dl.effective(), run_on_send_hooks(&snap.global_hooks.on_send, req, res)).await?;
+        with_dl(&mut dl, run_on_send_hooks(&snap.global_hooks.on_send, req, res)).await?;
       }
       return Ok(());
     }
@@ -414,25 +453,44 @@ async fn dispatch_http_request(state: &Arc<ServerState>, snap: &Arc<DispatchSnap
     return Ok(());
   }
   let hooks = &snap.global_hooks;
-  with_deadline(dl.effective(), run_pre_handlers(&hooks.pre_handlers, req, res)).await?;
+  if !hooks.pre_handlers.is_empty() {
+    with_dl(&mut dl, run_pre_handlers(&hooks.pre_handlers, req, res)).await?;
+  }
   if !res.is_finalized() {
     let out = if hooks.middlewares.is_empty() {
       dispatch_route_and_fallbacks(state, snap, req, res, &dl).await?
     } else {
-      let (st, sn, mw_dl) = (Arc::clone(state), Arc::clone(snap), dl.clone());
-      let chain = run_mw_chain(Arc::clone(&hooks.middlewares), req.clone(), res.clone(), move |r, rs| {
-        let (st, sn, mw_dl) = (Arc::clone(&st), Arc::clone(&sn), mw_dl.clone());
-        Box::pin(async move { dispatch_route_and_fallbacks(&st, &sn, &r, &rs, &mw_dl).await }) as RouteOut
-      });
-      with_pausable_deadline(&dl, chain).await?
+      let chain = run_global_mw_chain(Arc::clone(state), Arc::clone(snap), req.clone(), res.clone(), dl.clone());
+      if dl.state.is_none() { with_lazy_deadline(dl.timeout_ms, &mut dl.base, chain).await? } else { with_pausable_deadline(&dl, chain).await? }
     };
     if let Some(data) = out {
       res.apply_data(data);
     }
   }
-  *on_send_ran = true;
-  with_deadline(dl.effective(), run_on_send_hooks(&hooks.on_send, req, res)).await?;
+  if !hooks.on_send.is_empty() {
+    *on_send_ran = true;
+    with_dl(&mut dl, run_on_send_hooks(&hooks.on_send, req, res)).await?;
+  }
   Ok(())
+}
+
+struct GlobalMwChain {
+  state: Arc<ServerState>,
+  snap: Arc<DispatchSnapshot>,
+  req: Request,
+  res: Response,
+  dl: RequestDeadline,
+}
+fn run_global_mw_step(ctx: Arc<GlobalMwChain>, idx: usize) -> RouteOut {
+  if let Some(mw) = ctx.snap.global_hooks.middlewares.get(idx) {
+    let next_ctx = Arc::clone(&ctx);
+    mw(ctx.req.clone(), ctx.res.clone(), Arc::new(move || run_global_mw_step(Arc::clone(&next_ctx), idx + 1)))
+  } else {
+    Box::pin(async move { dispatch_route_and_fallbacks(&ctx.state, &ctx.snap, &ctx.req, &ctx.res, &ctx.dl).await })
+  }
+}
+fn run_global_mw_chain(state: Arc<ServerState>, snap: Arc<DispatchSnapshot>, req: Request, res: Response, dl: RequestDeadline) -> RouteOut {
+  run_global_mw_step(Arc::new(GlobalMwChain { state, snap, req, res, dl }), 0)
 }
 
 fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {

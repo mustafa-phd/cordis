@@ -40,20 +40,38 @@ fn mtime_to_system_time(mtime_ms: Option<i64>) -> Option<std::time::SystemTime> 
   mtime_ms.filter(|&m| m >= 0).and_then(|m| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs((m / 1000) as u64)))
 }
 pub fn is_fresh(h: &Headers, etag: Option<&str>, mtime_ms: Option<i64>) -> bool {
+  #[inline]
   fn strip(s: &str) -> &str {
     let t = trim_http_ows(s);
     t.strip_prefix("W/").unwrap_or(t)
   }
-  if let Some(inm) = h.get_joined("if-none-match") {
+  #[cfg(not(target_arch = "wasm32"))]
+  let inm = h.get_ntex_joined(&ntex::http::header::IF_NONE_MATCH);
+  #[cfg(target_arch = "wasm32")]
+  let inm = h.get_joined("if-none-match");
+  if let Some(inm) = inm {
     let t = trim_http_ows(&inm);
-    return t == "*" || etag.is_some_and(|e| t.split(',').any(|x| strip(x) == strip(e)));
+    if t == "*" {
+      return true;
+    }
+    let Some(e) = etag else { return false };
+    let target = strip(e);
+    return t.split(',').any(|x| strip(x) == target);
   }
-  let (Some(ims), Some(res_time)) = (h.get_joined("if-modified-since"), mtime_to_system_time(mtime_ms)) else { return false };
+  #[cfg(not(target_arch = "wasm32"))]
+  let ims = h.get_ntex_joined(&ntex::http::header::IF_MODIFIED_SINCE);
+  #[cfg(target_arch = "wasm32")]
+  let ims = h.get_joined("if-modified-since");
+  let (Some(ims), Some(res_time)) = (ims, mtime_to_system_time(mtime_ms)) else { return false };
   httpdate::parse_http_date(trim_http_ows(&ims)).is_ok_and(|ims_time| res_time <= ims_time)
 }
 /// Evaluates an `If-Range` precondition per RFC 9110 §13.1.5.
 pub fn if_range_matches(h: &Headers, etag: Option<&str>, mtime_ms: Option<i64>) -> bool {
-  let Some(ir) = h.get_joined("if-range") else { return true };
+  #[cfg(not(target_arch = "wasm32"))]
+  let ir = h.get_ntex_joined(&ntex::http::header::IF_RANGE);
+  #[cfg(target_arch = "wasm32")]
+  let ir = h.get_joined("if-range");
+  let Some(ir) = ir else { return true };
   let val = trim_http_ows(&ir);
   if val.is_empty() || val.starts_with("W/") || val.starts_with("w/") {
     return false;
