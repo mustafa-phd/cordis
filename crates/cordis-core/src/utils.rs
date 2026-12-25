@@ -306,12 +306,12 @@ impl_from! { AggregateError => CoreError: |v| Self::Aggregate(v); String => Core
 
 pub struct LruCache<K, V> {
   cap: usize,
-  map: HashMap<K, Key>,
+  map: FastMap<K, Key>,
   order: Chain<(K, V)>,
 }
 impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
   pub fn with_capacity(cap: usize) -> Self {
-    Self { cap, map: HashMap::with_capacity(cap.min(64)), order: Chain::new() }
+    Self { cap, map: HashMap::with_capacity_and_hasher(cap.min(64), FastBuildHasher::default()), order: Chain::new() }
   }
   getters! { |s|
     pub fn len(&self) -> usize => s.map.len();
@@ -441,7 +441,10 @@ pub(super) fn into_any_arc<C: Any + Send + Sync + 'static>(config: C) -> AnyArc 
   {
     return arc;
   }
-  Arc::new(opt.expect("config present"))
+  match opt {
+    Some(c) => Arc::new(c),
+    None => unit_arc(),
+  }
 }
 
 static HASH_SEED: OnceLock<u64> = OnceLock::new();
@@ -564,6 +567,133 @@ pub(super) const fn pack_short_name(s: &str) -> Option<(u8, [u64; 3])> {
   Some((b.len() as u8, words))
 }
 
+#[derive(Clone)]
+pub(super) enum EffectLabel {
+  Borrowed(&'static str),
+  Shared(Arc<str>),
+  Owned(String),
+}
+impl EffectLabel {
+  #[inline]
+  pub(super) fn as_str(&self) -> &str {
+    match self {
+      Self::Borrowed(s) => s,
+      Self::Shared(s) => s,
+      Self::Owned(s) => s,
+    }
+  }
+}
+impl fmt::Debug for EffectLabel {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    self.as_str().fmt(f)
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum IdPath {
+  Inline { len: u8, ids: [u64; 4] },
+  Deep(Arc<[u64]>),
+}
+impl Default for IdPath {
+  #[inline]
+  fn default() -> Self {
+    Self::Inline { len: 0, ids: [0; 4] }
+  }
+}
+impl IdPath {
+  #[inline]
+  pub(super) fn single(id: u64) -> Self {
+    Self::Inline { len: 1, ids: [id, 0, 0, 0] }
+  }
+  #[inline]
+  pub(super) fn is_empty(&self) -> bool {
+    matches!(self, Self::Inline { len: 0, .. })
+  }
+  #[inline]
+  pub(super) fn as_slice(&self) -> &[u64] {
+    match self {
+      Self::Inline { len, ids } => &ids[..usize::from(*len)],
+      Self::Deep(s) => s,
+    }
+  }
+  #[inline]
+  pub(super) fn push(&self, id: u64) -> Self {
+    match self {
+      Self::Inline { len, ids } if (*len as usize) < 4 => {
+        let mut next = *ids;
+        next[usize::from(*len)] = id;
+        Self::Inline { len: *len + 1, ids: next }
+      }
+      _ => Self::Deep(append_u64(self.as_slice(), id)),
+    }
+  }
+}
+
+#[derive(Clone, Default)]
+pub(super) enum HashedMap<V> {
+  #[default]
+  Empty,
+  Single(u64, Arc<str>, V),
+  Map(FastMap<Arc<str>, V>),
+}
+impl<V> HashedMap<V> {
+  #[inline(always)]
+  pub(super) fn get_hashed(&self, hash: u64, key: &str) -> Option<&V> {
+    match self {
+      Self::Single(h, k, v) => (*h == hash && k.as_ref() == key).then_some(v),
+      Self::Empty => None,
+      Self::Map(m) => Self::get_map(m, key),
+    }
+  }
+  #[inline(never)]
+  fn get_map<'a>(m: &'a FastMap<Arc<str>, V>, key: &str) -> Option<&'a V> {
+    m.get(key)
+  }
+  #[inline]
+  pub(super) fn get_mut_hashed(&mut self, hash: u64, key: &str) -> Option<&mut V> {
+    match self {
+      Self::Single(h, k, v) => (*h == hash && k.as_ref() == key).then_some(v),
+      Self::Empty => None,
+      Self::Map(m) => m.get_mut(key),
+    }
+  }
+  pub(super) fn insert_hashed(&mut self, hash: u64, key: Arc<str>, val: V) {
+    match self {
+      Self::Empty => *self = Self::Single(hash, key, val),
+      Self::Single(h, k, v) if *h == hash && k.as_ref() == key.as_ref() => *v = val,
+      Self::Single(..) => {
+        if let Self::Single(_, k0, v0) = std::mem::replace(self, Self::Empty) {
+          let mut m = FastMap::with_capacity_and_hasher(4, FastBuildHasher::default());
+          m.insert(k0, v0);
+          m.insert(key, val);
+          *self = Self::Map(m);
+        }
+      }
+      Self::Map(m) => _ = m.insert(key, val),
+    }
+  }
+  pub(super) fn remove_hashed(&mut self, hash: u64, key: &str) {
+    match self {
+      Self::Empty => {}
+      Self::Single(h, k, _) if *h == hash && k.as_ref() == key => *self = Self::Empty,
+      Self::Single(..) => {}
+      Self::Map(m) => {
+        m.remove(key);
+        if m.is_empty() {
+          *self = Self::Empty;
+        }
+      }
+    }
+  }
+  pub(super) fn for_each(&self, mut f: impl FnMut(&Arc<str>, &V)) {
+    match self {
+      Self::Empty => {}
+      Self::Single(_, k, v) => f(k, v),
+      Self::Map(m) => m.iter().for_each(|(k, v)| f(k, v)),
+    }
+  }
+}
+
 #[derive(Clone, Default)]
 pub(super) enum SingleOrMap<K, V> {
   #[default]
@@ -578,8 +708,8 @@ impl<K: Eq + Hash, V> SingleOrMap<K, V> {
     K: Borrow<Q>,
   {
     match self {
-      Self::Empty => None,
       Self::Single(k, v) => (k.borrow() == key).then_some(v),
+      Self::Empty => None,
       Self::Map(m) => Self::get_map(m, key),
     }
   }
@@ -590,27 +720,17 @@ impl<K: Eq + Hash, V> SingleOrMap<K, V> {
   {
     m.get(key)
   }
-  pub(super) fn get_mut<Q: ?Sized + Eq + Hash>(&mut self, key: &Q) -> Option<&mut V>
-  where
-    K: Borrow<Q>,
-  {
-    match self {
-      Self::Empty => None,
-      Self::Single(k, v) => (<K as Borrow<Q>>::borrow(k) == key).then_some(v),
-      Self::Map(m) => m.get_mut(key),
-    }
-  }
   pub(super) fn insert(&mut self, key: K, val: V) {
     match self {
       Self::Empty => *self = Self::Single(key, val),
       Self::Single(k, v) if *k == key => *v = val,
       Self::Single(..) => {
-        let mut m = FastMap::with_capacity_and_hasher(2, FastBuildHasher::default());
         if let Self::Single(k0, v0) = std::mem::replace(self, Self::Empty) {
+          let mut m = FastMap::with_capacity_and_hasher(4, FastBuildHasher::default());
           m.insert(k0, v0);
+          m.insert(key, val);
+          *self = Self::Map(m);
         }
-        m.insert(key, val);
-        *self = Self::Map(m);
       }
       Self::Map(m) => _ = m.insert(key, val),
     }
@@ -843,11 +963,11 @@ pub(super) fn wait_with<T: Send + 'static>(
 pub(super) struct AbortInner {
   aborted: AtomicBool,
   tx: watch::Sender<Option<Option<String>>>,
-  listeners: Mutex<HashMap<u64, AbortListener>>,
+  listeners: Mutex<FastMap<u64, AbortListener>>,
 }
 impl AbortInner {
   pub(super) fn new(aborted: bool) -> Arc<Self> {
-    Arc::new(Self { aborted: AtomicBool::new(aborted), tx: watch::channel(aborted.then_some(None)).0, listeners: Mutex::new(HashMap::new()) })
+    Arc::new(Self { aborted: AtomicBool::new(aborted), tx: watch::channel(aborted.then_some(None)).0, listeners: Mutex::new(FastMap::default()) })
   }
   fn resolved_reason(&self) -> String {
     self.tx.borrow().as_ref().and_then(Clone::clone).unwrap_or_else(|| "aborted".to_owned())

@@ -2,13 +2,12 @@ use crate::{
   context::Context,
   fiber::{Fiber, FiberInner},
   service::Service,
-  utils::{AnyArc, CoreError, FastMap, hash_str_const, lock::read, pack_short_name},
+  utils::{AnyArc, CoreError, FastMap, SingleOrMap, hash_str_const, lock::read, pack_short_name},
 };
 use serde::{Deserialize, Serialize};
 use std::{
   any::{Any, type_name},
   borrow::Cow,
-  collections::HashMap,
   sync::{
     Arc, Weak,
     atomic::{AtomicU64, Ordering},
@@ -17,7 +16,7 @@ use std::{
 
 static NEXT_REALM_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) static NEXT_ISOLATE_VER: AtomicU64 = AtomicU64::new(1);
-pub(super) type IsolateMap = FastMap<Cow<'static, str>, (RealmId, u64)>;
+pub(super) type IsolateMap = SingleOrMap<Cow<'static, str>, (RealmId, u64)>;
 
 static EMPTY_INJECT: std::sync::OnceLock<Arc<Inject>> = std::sync::OnceLock::new();
 #[inline]
@@ -64,16 +63,10 @@ struct InjectEntry {
   metadata: Option<AnyArc>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Inject {
-  entries: HashMap<String, InjectEntry>,
-  pub(super) required: Arc<[String]>,
-  pub(super) optional: Arc<[String]>,
-}
-impl Default for Inject {
-  fn default() -> Self {
-    Self { entries: HashMap::new(), required: Arc::from([]), optional: Arc::from([]) }
-  }
+  entries: Vec<(Cow<'static, str>, InjectEntry)>,
+  required_count: usize,
 }
 impl<const N: usize> From<[&str; N]> for Inject {
   fn from(n: [&str; N]) -> Self {
@@ -83,55 +76,75 @@ impl<const N: usize> From<[&str; N]> for Inject {
 macro_rules! inject_builders {
   ($($svc:ident, $meta:ident, $name:ident, $nmeta:ident => $req:expr;)+) => {
     $(
-      pub fn $svc<S: Service>(self) -> Self { self.insert(S::NAME.to_owned(), $req, None) }
-      pub fn $meta<S: Service>(self, metadata: S::Metadata) -> Self { self.$nmeta(S::NAME, metadata) }
-      pub fn $name(self, name: impl Into<String>) -> Self { self.insert(name.into(), $req, None) }
-      pub fn $nmeta<M: Any + Send + Sync + 'static>(self, name: impl Into<String>, metadata: M) -> Self { self.insert(name.into(), $req, Some(Arc::new(metadata))) }
+      pub fn $svc<S: Service>(self) -> Self { self.insert(Cow::Borrowed(S::NAME), $req, None) }
+      pub fn $meta<S: Service>(self, metadata: S::Metadata) -> Self { self.insert(Cow::Borrowed(S::NAME), $req, Some(Arc::new(metadata))) }
+      pub fn $name(self, name: impl Into<String>) -> Self { self.insert(Cow::Owned(name.into()), $req, None) }
+      pub fn $nmeta<M: Any + Send + Sync + 'static>(self, name: impl Into<String>, metadata: M) -> Self { self.insert(Cow::Owned(name.into()), $req, Some(Arc::new(metadata))) }
     )+
   };
 }
 impl Inject {
-  fn rebuild_slices(&mut self) {
-    let (mut req, mut opt): (Vec<String>, Vec<String>) =
-      (self.entries.iter().filter(|(_, e)| e.required).map(|(k, _)| k.clone()).collect(), self.entries.iter().filter(|(_, e)| !e.required).map(|(k, _)| k.clone()).collect());
-    req.sort();
-    opt.sort();
-    (self.required, self.optional) = (Arc::from(req), Arc::from(opt));
-  }
   pub fn empty() -> Self {
     Self::default()
   }
   pub fn of<S: Service>() -> Self {
-    Self::empty().require::<S>()
+    Self { entries: vec![(Cow::Borrowed(S::NAME), InjectEntry { required: true, metadata: None })], required_count: 1 }
   }
   pub fn from_names<I: IntoIterator<Item = S>, S: Into<String>>(names: I) -> Self {
-    let mut inj = Self { entries: names.into_iter().map(|n| (n.into(), InjectEntry { required: true, metadata: None })).collect(), ..Self::default() };
-    inj.rebuild_slices();
-    inj
+    let mut entries: Vec<(Cow<'static, str>, InjectEntry)> = names.into_iter().map(|n| (Cow::Owned(n.into()), InjectEntry { required: true, metadata: None })).collect();
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    entries.dedup_by(|a, b| a.0 == b.0);
+    let required_count = entries.len();
+    Self { entries, required_count }
   }
-  fn insert(mut self, name: String, required: bool, metadata: Option<AnyArc>) -> Self {
-    self.entries.insert(name, InjectEntry { required, metadata });
-    self.rebuild_slices();
+  fn insert(mut self, name: Cow<'static, str>, required: bool, metadata: Option<AnyArc>) -> Self {
+    match self.entries.binary_search_by(|(k, _)| k.as_ref().cmp(name.as_ref())) {
+      Ok(idx) => {
+        let was_req = self.entries[idx].1.required;
+        self.entries[idx].1 = InjectEntry { required, metadata };
+        if was_req != required {
+          if required {
+            self.required_count += 1;
+          } else {
+            self.required_count -= 1;
+          }
+        }
+      }
+      Err(idx) => {
+        if required {
+          self.required_count += 1;
+        }
+        self.entries.insert(idx, (name, InjectEntry { required, metadata }));
+      }
+    }
     self
   }
   inject_builders! {
     require, require_meta, with_name, with_named_meta => true;
     optional, optional_meta, optional_name, optional_named_meta => false;
   }
+  #[inline]
+  fn find_entry(&self, name: &str) -> Option<&InjectEntry> {
+    if self.entries.len() <= 8 {
+      self.entries.iter().find(|(k, _)| k.as_ref() == name).map(|(_, e)| e)
+    } else {
+      self.entries.binary_search_by(|(k, _)| k.as_ref().cmp(name)).ok().map(|i| &self.entries[i].1)
+    }
+  }
   getters! { |s|
-    pub fn contains(&self, name: &str) -> bool => s.entries.contains_key(name);
+    pub fn contains(&self, name: &str) -> bool => s.find_entry(name).is_some();
     pub(super) fn is_empty(&self) -> bool => s.entries.is_empty();
-    pub(super) fn has_required(&self) -> bool => !s.required.is_empty();
-    pub(super) fn requirement(&self, name: &str) -> Option<bool> => s.entries.get(name).map(|e| e.required);
-    pub(super) fn keys(&self) -> impl Iterator<Item = &str> => s.entries.keys().map(String::as_str);
+    pub(super) fn has_required(&self) -> bool => s.required_count > 0;
+    pub(super) fn requirement(&self, name: &str) -> Option<bool> => s.find_entry(name).map(|e| e.required);
+    pub(super) fn keys(&self) -> impl Iterator<Item = &str> => s.entries.iter().map(|(k, _)| k.as_ref());
+    pub(super) fn required_names(&self) -> impl Iterator<Item = &str> => s.entries.iter().filter(|(_, e)| e.required).map(|(k, _)| k.as_ref());
+    pub(super) fn optional_names(&self) -> impl Iterator<Item = &str> => s.entries.iter().filter(|(_, e)| !e.required).map(|(k, _)| k.as_ref());
   }
   pub fn names(&self) -> Vec<String> {
-    let mut v: Vec<_> = self.entries.keys().cloned().collect();
-    v.sort();
-    v
+    self.entries.iter().map(|(k, _)| k.as_ref().to_owned()).collect()
   }
   pub(super) fn get_metadata<M: Clone + Send + Sync + 'static>(&self, name: &str) -> Option<M> {
-    self.entries.get(name)?.metadata.as_ref()?.downcast_ref::<M>().cloned()
+    self.find_entry(name)?.metadata.as_ref()?.downcast_ref::<M>().cloned()
   }
 }
 impl_from! { &str => Inject: |n| Self::empty().with_name(n); String => Inject: |n| Self::empty().with_name(n); Vec<String> => Inject: |n| Self::from_names(n); Vec<&str> => Inject: |n| Self::from_names(n); &[&str] => Inject: |n| Self::from_names(n.iter().copied()); }
@@ -352,7 +365,7 @@ pub(super) fn resolve_admission_hashed(ctx: &Context, name: &str, name_hash: u64
     return AdmResolution::Hit(AdmHit::None(false));
   }
   let fiber = ctx.fiber();
-  let (struct_ep, svc_ep) = ctx.inner.root.adm_epoch_hashed(name_hash);
+  let (struct_ep, svc_ep) = ctx.inner.root.adm_epochs(name_hash);
   if let Some(packed) = packed
     && let Some(hit) = fiber.inner.fast_adm.try_get(struct_ep, svc_ep, packed, realm, iso_ver)
   {
