@@ -161,12 +161,12 @@ impl FsProvider for LocalFs {
           let (gf, target) = open_atomic_temp(&p, ctx.primary_root(), Some(&roots), &url, &opts)?;
           return commit_atomic_temp(gf, &data, target, &url, &opts);
         }
-        let (mut file, created) = open_for_write(&p, ctx.primary_root(), Some(&roots), &url, &opts, false)?;
+        let (mut file, created, orig_len) = open_for_write(&p, ctx.primary_root(), Some(&roots), &url, &opts, false)?;
         let res = (|| -> std::io::Result<()> {
           if !data.is_empty() {
             file.write_all(&data)?;
           }
-          if !opts.append {
+          if !opts.append && (data.len() as u64) < orig_len {
             file.set_len(data.len() as u64)?;
           }
           if opts.sync {
@@ -205,7 +205,7 @@ impl FsProvider for LocalFs {
         return Ok(WriteResult::default());
       }
       let (op_p, op_u, o_ctx, o_rs, o_opts) = (p.clone(), Arc::clone(&u_arc), ctx.clone(), Arc::clone(&roots), opts.clone());
-      let (sf, created) = spawn_fs(move || open_for_write(&op_p, o_ctx.primary_root(), Some(&o_rs), &op_u, &o_opts, true)).await?;
+      let (sf, created, _) = spawn_fs(move || open_for_write(&op_p, o_ctx.primary_root(), Some(&o_rs), &op_u, &o_opts, true)).await?;
       let res = match stream_write_chunks(sf, body, &u_arc, false, opts.exclusive, |f, b| f.write_all(b)).await {
         Ok((mut f, pending)) => {
           let (u, sync) = (Arc::clone(&u_arc), opts.sync);

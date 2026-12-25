@@ -47,6 +47,30 @@ fn check_preopen_type(is_file: bool, is_dir: bool, url: &Url, im: Option<&str>) 
   }
 }
 pub(super) fn open_local(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, op: Op, s: SafeOpenOptions, im: Option<&str>) -> FsResult<(std::fs::File, Metadata)> {
+  #[cfg(unix)]
+  if let Some(rp) = root
+    && let Some(c) = cache
+    && let Ok(rel) = clean_rel_cow(rp, path, url)
+    && !rel.as_os_str().is_empty()
+    && let Ok(vd) = get_or_open_root(Some(c), rp, url, op)
+  {
+    match vd.dir.open_with(&*rel, &s.to_cap_options(false)) {
+      Ok(f) => {
+        let file = f.into_std();
+        let meta = file.metadata().map_err(|e| io_err(e, url, op))?;
+        check_preopen_type(meta.is_file(), meta.is_dir(), url, im)?;
+        if let Some(exp) = im {
+          let ver = to_version(&meta);
+          ensure(ver == exp, || mismatch(url, exp, &format!("version {ver:?}")))?;
+        }
+        return Ok((file, meta));
+      }
+      Err(e) if !is_escape_err(&e) && e.raw_os_error() != Some(libc::ENXIO) && !(s.create_new && e.kind() == ErrorKind::AlreadyExists) => {
+        return Err(map_open_err(e, url, op, im, true));
+      }
+      Err(_) => {}
+    }
+  }
   let mut target = Target::open(path, root, cache, url, op, false, s.create || s.create_new).map_err(|e| match im {
     Some(exp) if e.code == FsErrorCode::NotFound => mismatch(url, exp, "no entry"),
     _ => e,
@@ -312,7 +336,7 @@ pub(super) fn read_link_sync(path: &Path, root: Option<&Path>, cache: Option<&Ro
   }
 }
 pub(super) fn read_dir_batch(iter: &mut cap_std::fs::ReadDir, is_conf: bool, url: &Url, limit: usize) -> (VecDeque<FsResult<DirEntry>>, bool) {
-  let mut out = VecDeque::with_capacity(limit.min(32));
+  let mut out = VecDeque::with_capacity(limit.min(64));
   for _ in 0..limit {
     let Some(raw) = iter.next() else { return (out, true) };
     let item = raw
@@ -450,7 +474,8 @@ pub(super) async fn stream_write_chunks<F: Send + 'static>(
   }
   Ok((file, pending))
 }
-pub(super) fn open_for_write(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, opts: &WriteOptions, truncate_on_open: bool) -> FsResult<(std::fs::File, Option<(u64, u64)>)> {
+pub(super) type OpenWriteResult = (std::fs::File, Option<(u64, u64)>, u64);
+pub(super) fn open_for_write(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, opts: &WriteOptions, truncate_on_open: bool) -> FsResult<OpenWriteResult> {
   let no_im = opts.if_match.is_none();
   let spec = SafeOpenOptions {
     read: false,
@@ -463,7 +488,7 @@ pub(super) fn open_for_write(path: &Path, root: Option<&Path>, cache: Option<&Ro
     ..Default::default()
   };
   let (sf, meta) = open_local(path, root, cache, url, Op::Mut, spec, opts.if_match.as_deref())?;
-  let (created, me) = (opts.exclusive.then(|| dev_ino_of(&meta)), |e| io_err(e, url, Op::Mut));
+  let (orig_len, created, me) = (meta.len(), opts.exclusive.then(|| dev_ino_of(&meta)), |e| io_err(e, url, Op::Mut));
   let prep = (|| -> FsResult<()> {
     #[cfg(unix)]
     if let Some(m) = opts.mode {
@@ -479,7 +504,7 @@ pub(super) fn open_for_write(path: &Path, root: Option<&Path>, cache: Option<&Ro
     created.into_iter().for_each(|di| unlink_if_inode(path, root, cache, di, url));
     return Err(err);
   }
-  Ok((sf, created))
+  Ok((sf, created, orig_len))
 }
 
 pub(super) fn resolve_and_stat_with_root(
@@ -509,17 +534,25 @@ pub(super) fn resolve_and_stat_with_root(
     Ok(ConfinedRoot::Dir(vd)) => {
       if fl
         && !t
-        && let Some(ref mut cache_slot) = batch_parent
         && let (Some(par), Some(leaf)) = (rel.parent(), rel.file_name())
-        && !par.as_os_str().is_empty()
-        && let Some((cached_par, cached_dir)) = cache_slot.as_ref()
-        && cached_par == par
-        && let Ok(m) = cached_dir.symlink_metadata(leaf)
-        && !m.file_type().is_symlink()
       {
-        let canonical = vd.join_canon_url(&rel, false, url)?;
-        let stats = cap_to_stats(&m);
-        return Ok(ResolveAndStatResult { stats, url: canonical });
+        if par.as_os_str().is_empty() {
+          if let Ok(m) = vd.dir.symlink_metadata(leaf)
+            && !m.file_type().is_symlink()
+          {
+            let canonical = vd.join_canon_url(&rel, false, url)?;
+            return Ok(ResolveAndStatResult { stats: cap_to_stats(&m), url: canonical });
+          }
+        } else if let Some(ref mut cache_slot) = batch_parent
+          && let Some((cached_par, cached_dir)) = cache_slot.as_ref()
+          && cached_par == par
+          && let Ok(m) = cached_dir.symlink_metadata(leaf)
+          && !m.file_type().is_symlink()
+        {
+          let canonical = vd.join_canon_url(&rel, false, url)?;
+          let stats = cap_to_stats(&m);
+          return Ok(ResolveAndStatResult { stats, url: canonical });
+        }
       }
       let (target_rel, canonical, leaf_meta) = if !fl && !rel.as_os_str().is_empty() {
         let rpar = vd.resolve_parent_leaf(&rel, url, true, true)?;
@@ -889,7 +922,7 @@ impl LocalWalkState {
         if self.is_excluded(rel_str, is_dir) {
           continue;
         }
-        let descend = (is_dir || is_sym) && self.can_descend(depth);
+        let descend = (is_dir || is_sym) && self.can_descend(depth) && (!is_dir || self.matcher.as_ref().is_none_or(|m| m.may_match_descendant(rel_str)));
         let can_yield = self.matches_entry(rel_str, depth, is_dir);
         let can_yield_dir = is_sym && self.matches_entry(rel_str, depth, true);
         if !descend && !can_yield && !can_yield_dir && !(is_dir && self.opts.follow_symlinks) {

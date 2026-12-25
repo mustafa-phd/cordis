@@ -1,0 +1,216 @@
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::hint::black_box;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use cordis_fs::{
+  CompiledWatchFilter, Fs, FsIntercept, FsPermissionSet, FsPolicy, GlobMatcher, MemoryFs, MemoryTree, StatOptions, WalkOptions, WatchFilter, assert_location, decode_percent_strict, is_url,
+  resolve_path,
+};
+use futures_util::StreamExt;
+use url::Url;
+
+fn bench(name: &str, iters: u32, mut f: impl FnMut()) {
+  for _ in 0..(iters / 10).max(1) {
+    f();
+  }
+  const SAMPLES: usize = 7;
+  let mut times = [Duration::ZERO; SAMPLES];
+  for slot in &mut times {
+    let start = Instant::now();
+    for _ in 0..iters {
+      f();
+    }
+    *slot = start.elapsed();
+  }
+  times.sort_unstable();
+  let median = times[SAMPLES / 2];
+  let ns_per_op = median.as_secs_f64() * 1e9 / f64::from(iters);
+  println!("{name:<42} {ns_per_op:>10.1} ns/op  (median of {SAMPLES} x {iters})");
+}
+
+fn build_memory_tree(pkgs: usize, files_per_pkg: usize) -> BTreeMap<String, MemoryTree> {
+  let mut root = BTreeMap::new();
+  for p in 0..pkgs {
+    let mut pkg = BTreeMap::new();
+    let mut src = BTreeMap::new();
+    for f in 0..files_per_pkg {
+      let ext = if f % 2 == 0 { "rs" } else { "md" };
+      src.insert(format!("mod_{f:02}.{ext}"), MemoryTree::bytes(vec![b'x'; 256]));
+    }
+    pkg.insert("src".to_owned(), MemoryTree::Dir(src));
+    root.insert(format!("pkg_{p:02}"), MemoryTree::Dir(pkg));
+  }
+  root
+}
+
+#[test]
+#[ignore]
+fn perf_bench_round3() {
+  let base = Url::parse("memory:///workspace/project/").expect("base url");
+  let clean_url = Url::parse("memory:///workspace/project/src/components/button/index.tsx").expect("clean url");
+
+  // 1-5: Path normalization & validation
+  bench("path_resolve_simple_rel", 200_000, || {
+    black_box(resolve_path(black_box("src/components/button/index.tsx"), Some(&base))).expect("ok");
+  });
+  bench("path_resolve_segments", 200_000, || {
+    black_box(resolve_path(black_box(["src", "components", "button", "index.tsx"]), Some(&base))).expect("ok");
+  });
+  bench("path_assert_location_clean", 500_000, || {
+    assert_location(black_box(&clean_url)).expect("ok");
+  });
+  bench("path_decode_percent_clean", 500_000, || {
+    black_box(decode_percent_strict(black_box("src/components/button/index.tsx"))).expect("ok");
+  });
+  bench("path_is_url_relative", 1_000_000, || {
+    black_box(is_url(black_box("src/components/button/index.tsx")));
+  });
+
+  // 6-8: Policy evaluation
+  let pol_single = FsPolicy::compile(FsIntercept::allow("file:///workspace/project", FsPermissionSet::ALL)).expect("pol");
+  let file_target = Url::parse("file:///workspace/project/src/components/button/index.tsx").expect("file target");
+  bench("policy_permits_single", 1_000_000, || {
+    black_box(pol_single.permits(black_box(&file_target), FsPermissionSet::READ));
+  });
+
+  let mut flat_ic = FsIntercept::deny_all();
+  for i in 0..6 {
+    flat_ic = flat_ic.with_rule(format!("file:///workspace/pkg_{i:02}"), FsPermissionSet::ALL);
+  }
+  let pol_flat = FsPolicy::compile(flat_ic).expect("pol_flat");
+  let flat_target = Url::parse("file:///workspace/pkg_05/src/lib.rs").expect("flat target");
+  bench("policy_permits_flat_6", 1_000_000, || {
+    black_box(pol_flat.permits(black_box(&flat_target), FsPermissionSet::READ));
+  });
+
+  let mut disj_ic = FsIntercept::deny_all();
+  for i in 0..32 {
+    disj_ic = disj_ic.with_rule(format!("file:///workspace/pkg_{i:02}/"), FsPermissionSet::ALL);
+  }
+  let pol_disj = FsPolicy::compile(disj_ic).expect("pol_disj");
+  let disj_target = Url::parse("file:///workspace/pkg_27/src/lib.rs").expect("disj target");
+  bench("policy_permits_disjoint_32", 500_000, || {
+    black_box(pol_disj.permits(black_box(&disj_target), FsPermissionSet::READ));
+  });
+
+  // 9-11: Glob & WatchFilter matching
+  let glob_ext = GlobMatcher::try_new(["**/*.rs", "**/*.ts", "**/*.tsx", "**/*.toml", "**/*.json", "**/*.md", "**/*.css", "**/*.html"]).expect("glob_ext");
+  bench("glob_match_ext_miss", 500_000, || {
+    black_box(glob_ext.is_match(black_box("crates/cordis-fs/src/local/confinement.txt")));
+  });
+
+  let glob_excl = GlobMatcher::try_new(["**/node_modules/**", "**/.git/**", "**/target/**", "**/dist/**", "**/build/**", "**/.cache/**", "**/vendor/**", "**/coverage/**"]).expect("glob_excl");
+  bench("glob_match_exclude_dirs", 500_000, || {
+    black_box(glob_excl.is_match(black_box("crates/cordis-fs/src/local/confinement.rs")));
+  });
+
+  let wf = CompiledWatchFilter::compile(&WatchFilter::Patterns(vec!["**/*.rs".into(), "**/*.ts".into(), "!**/target/**".into(), "!**/node_modules/**".into()])).expect("wf");
+  bench("filter_watch_patterns", 500_000, || {
+    black_box(wf.matches(black_box("crates/cordis-fs/src/local/confinement.txt"), false));
+  });
+
+  // 12-18: MemoryFs async operations
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+  let mem = Arc::new(MemoryFs::new());
+  mem.populate("memory:///", &build_memory_tree(10, 20)).expect("populate");
+  let fs = Fs::new();
+  let _guard = fs.mount("memory:", mem).expect("mount");
+
+  let mem_file = Url::parse("memory:///pkg_05/src/mod_10.rs").expect("mem_file");
+  bench("memory_read_bytes", 100_000, || {
+    let b = rt.block_on(fs.read_bytes(&mem_file)).expect("read");
+    black_box(b);
+  });
+
+  let payload = vec![b'a'; 256];
+  bench("memory_write_bytes_overwrite", 50_000, || {
+    let r = rt.block_on(fs.write_file(&mem_file, payload.clone())).expect("write");
+    black_box(r);
+  });
+
+  bench("memory_stat", 100_000, || {
+    let s = rt.block_on(fs.stat(&mem_file)).expect("stat");
+    black_box(s);
+  });
+
+  let tmp_dir = Url::parse("memory:///pkg_05/src/tmp_bench_dir").expect("tmp_dir");
+  bench("memory_mkdir_remove_cycle", 50_000, || {
+    rt.block_on(fs.mkdir(&tmp_dir)).expect("mkdir");
+    rt.block_on(fs.remove(&tmp_dir)).expect("remove");
+  });
+
+  let batch_urls: Vec<Url> = (0..64).map(|i| Url::parse(&format!("memory:///pkg_{:02}/src/mod_{:02}.{}", i / 20, i % 20, if (i % 20) % 2 == 0 { "rs" } else { "md" })).expect("u")).collect();
+  bench("memory_resolve_and_stat_batch_64", 2_000, || {
+    let res = rt.block_on(fs.resolve_and_stat_batch(&batch_urls, StatOptions::default())).expect("batch");
+    black_box(res);
+  });
+
+  let mem_root = Url::parse("memory:///").expect("mem_root");
+  bench("memory_walk_tree_200", 500, || {
+    let count = rt.block_on(async {
+      let mut st = fs.walk(&mem_root);
+      let mut n = 0usize;
+      while let Some(item) = st.next().await {
+        black_box(item.expect("entry"));
+        n += 1;
+      }
+      n
+    });
+    assert!(count >= 200);
+  });
+
+  bench("memory_glob_subtree_pruned", 1_000, || {
+    let count = rt.block_on(async {
+      let mut st = fs.glob_with(&mem_root, ["pkg_00/**/*.rs"], WalkOptions::default());
+      let mut n = 0usize;
+      while let Some(item) = st.next().await {
+        black_box(item.expect("entry"));
+        n += 1;
+      }
+      n
+    });
+    assert_eq!(count, 10);
+  });
+
+  // 19-22: LocalFs confined operations
+  #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+  {
+    let tmp = std::env::temp_dir().join(format!("cordis-fs-r3-bench-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+    let data_4k = vec![b'z'; 4096];
+    let mut local_urls = Vec::with_capacity(32);
+    for i in 0..32 {
+      let fp = tmp.join(format!("file_{i:02}.bin"));
+      std::fs::write(&fp, &data_4k).expect("seed file");
+      local_urls.push(Url::from_file_path(&fp).expect("file url"));
+    }
+    let root_url = Url::from_directory_path(&tmp).expect("root url");
+    let base_fs = Fs::new();
+    let _lg = base_fs.mount("file:", Arc::new(cordis_fs::LocalFs::new())).expect("mount local");
+    let confined = base_fs.with_intercept(FsIntercept::allow(root_url.as_str(), FsPermissionSet::ALL)).expect("intercept");
+    let f0 = &local_urls[0];
+
+    bench("local_confined_stat", 5_000, || {
+      let s = rt.block_on(confined.stat(f0)).expect("stat");
+      black_box(s);
+    });
+    bench("local_confined_read_bytes_4k", 5_000, || {
+      let b = rt.block_on(confined.read_bytes(f0)).expect("read");
+      black_box(b);
+    });
+    bench("local_confined_write_bytes_4k", 2_000, || {
+      let r = rt.block_on(confined.write_file(f0, data_4k.clone())).expect("write");
+      black_box(r);
+    });
+    bench("local_confined_resolve_and_stat_batch_32", 1_000, || {
+      let res = rt.block_on(confined.resolve_and_stat_batch(&local_urls, StatOptions::default())).expect("batch");
+      black_box(res);
+    });
+
+    let _ = std::fs::remove_dir_all(&tmp);
+  }
+}

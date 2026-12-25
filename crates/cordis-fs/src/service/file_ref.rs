@@ -61,7 +61,7 @@ impl FileRef {
   }
   pub async fn write_with(&self, data: impl Into<WriteSource>, opts: WriteOptions) -> FsResult<WriteResult> {
     self.reject_slice("write")?;
-    self.fs.write_source(&self.url, data.into(), opts).await
+    self.fs.write_source(self.url.clone(), data.into(), opts).await
   }
 }
 impl fmt::Debug for FileRef {
