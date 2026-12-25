@@ -1,4 +1,4 @@
-use crate::sanitize::{has_ascii_prefix, is_boundary_byte, is_tag_match, lower_ascii};
+use crate::sanitize::{has_ascii_prefix, is_boundary_byte, is_rawtext_or_rcdata_tag, is_tag_match, lower_ascii};
 use memchr::{memchr, memchr2};
 use std::{borrow::Cow, prelude::v1::*};
 
@@ -142,44 +142,53 @@ pub fn scan_unquoted_bytes(bytes: &[u8], mut f: impl FnMut(usize, u8) -> bool) -
   None
 }
 
+const BRACE_LUT: [u8; 256] = {
+  let mut t = [0u8; 256];
+  t[b'{' as usize] = 1;
+  t[b'}' as usize] = 2;
+  t[b'"' as usize] = 3;
+  t[b'\'' as usize] = 4;
+  t
+};
+
 /// Finds the matching `}` for an already-opened `{`, skipping nested `{...}` and quoted strings.
 pub fn find_closing_brace(text: &str) -> Option<usize> {
   let bytes = text.as_bytes();
   let mut depth = 0usize;
   let mut i = 0usize;
-  let mut next_quote = memchr2(b'"', b'\'', bytes);
   while i < bytes.len() {
-    let limit = next_quote.unwrap_or(bytes.len());
-    if let Some(off) = memchr2(b'{', b'}', &bytes[i..limit]) {
-      let pos = i + off;
-      if bytes[pos] == b'{' {
+    match BRACE_LUT[bytes[i] as usize] {
+      0 => i += 1,
+      1 => {
         depth += 1;
-      } else if depth == 0 {
-        return Some(pos);
-      } else {
-        depth -= 1;
+        i += 1;
       }
-      i = pos + 1;
-      continue;
-    }
-    let qpos = next_quote?;
-    let q = bytes[qpos];
-    let mut cur = qpos + 1;
-    loop {
-      let off = memchr2(q, b'\\', &bytes[cur..])?;
-      cur += off;
-      if bytes[cur] == b'\\' {
-        cur += 2;
-        if cur > bytes.len() {
-          return None;
+      2 => {
+        if depth == 0 {
+          return Some(i);
         }
-      } else {
-        cur += 1;
-        break;
+        depth -= 1;
+        i += 1;
+      }
+      _ => {
+        let q = bytes[i];
+        i += 1;
+        while i < bytes.len() {
+          let b = bytes[i];
+          if b == b'\\' {
+            i += 2;
+            if i > bytes.len() {
+              return None;
+            }
+          } else if b == q {
+            i += 1;
+            break;
+          } else {
+            i += 1;
+          }
+        }
       }
     }
-    i = cur;
-    next_quote = memchr2(b'"', b'\'', &bytes[i..]).map(|off| i + off);
   }
   None
 }
@@ -377,6 +386,53 @@ pub fn find_raw_tag_close(src: &str, tag: &str) -> Option<(usize, usize)> {
           i = pos + 1;
         }
       }
+    }
+  }
+  None
+}
+
+/// Finds the first real `</head>` closing tag in HTML data context, skipping HTML comments,
+/// markup declarations, quoted attribute values, and rawtext/RCDATA elements (`<script>`, `<style>`,
+/// `<textarea>`, `<title>`, `<xmp>`, `<iframe>`, `<noembed>`, `<noframes>`, `<noscript>`, `<plaintext>`).
+pub(crate) fn find_head_close(src: &str) -> Option<usize> {
+  let b = src.as_bytes();
+  let mut i = 0usize;
+  while let Some(rel) = memchr(b'<', &b[i..]) {
+    let pos = i + rel;
+    match b.get(pos + 1).copied() {
+      Some(b'/') => match scan_close_tag_inner(&src[pos..], "head", false) {
+        CloseTagScan::Matched(_) => return Some(pos),
+        CloseTagScan::NoGt => return None,
+        CloseTagScan::NoMatch => {
+          if b.get(pos + 2).is_some_and(u8::is_ascii_alphabetic) {
+            let (_, rest, _) = scan_tag_open_with(&src[pos + 2..], None).ok()?;
+            i = src.len() - rest.len();
+          } else {
+            let gt = memchr(b'>', &b[pos + 2..])?;
+            i = pos + 2 + gt + 1;
+          }
+        }
+      },
+      Some(b'!' | b'?') => {
+        let len = scan_markup_decl(&src[pos..])?;
+        i = pos + len;
+      }
+      Some(c) if c.is_ascii_alphabetic() => {
+        let name_len = html_tag_name_len(&src[pos + 1..]);
+        let tag = &src[pos + 1..pos + 1 + name_len];
+        let (_, rest, _) = scan_tag_open_with(&src[pos + 1..], None).ok()?;
+        let after_open = src.len() - rest.len();
+        if is_rawtext_or_rcdata_tag(tag) {
+          if tag.eq_ignore_ascii_case("plaintext") {
+            return None;
+          }
+          let (_, close_end) = find_raw_tag_close(&src[after_open..], tag)?;
+          i = after_open + close_end;
+        } else {
+          i = after_open;
+        }
+      }
+      _ => i = pos + 1,
     }
   }
   None

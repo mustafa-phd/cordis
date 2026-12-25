@@ -30,12 +30,11 @@ pub(crate) fn write_attr(o: &mut String, name: &str, val: &str) {
   o.push('"');
 }
 
-const LO: u64 = 0x0101_0101_0101_0101;
-const HI: u64 = 0x8080_8080_8080_8080;
+const MASK_7F: u64 = 0x7F7F_7F7F_7F7F_7F7F;
 
 #[inline(always)]
 const fn has_zero_byte(x: u64) -> u64 {
-  x.wrapping_sub(LO) & !x & HI
+  !(((x & MASK_7F) + MASK_7F) | x | MASK_7F)
 }
 
 #[inline(always)]
@@ -72,6 +71,19 @@ const fn first_mask_offset(mask: u64) -> usize {
   #[cfg(target_endian = "big")]
   {
     (mask.leading_zeros() >> 3) as usize
+  }
+}
+
+#[inline(always)]
+const fn clear_first_mask_bit(mask: u64, off: usize) -> u64 {
+  #[cfg(target_endian = "little")]
+  {
+    let _ = off;
+    mask & (mask - 1)
+  }
+  #[cfg(target_endian = "big")]
+  {
+    mask & !(0x80u64 << (56 - (off << 3)))
   }
 }
 
@@ -116,33 +128,31 @@ fn find_attr_swar(b: &[u8], start: usize) -> Option<usize> {
 }
 
 #[inline]
-fn find_script_json_swar(b: &[u8], mut start: usize) -> Option<usize> {
-  while start < b.len() {
-    let slice = &b[start..];
-    let (chunks, rem) = slice.as_chunks::<8>();
-    let mut off = 0usize;
-    let mut hit = None;
-    for chunk in chunks {
-      let m = swar_script_json_mask(u64::from_ne_bytes(*chunk));
-      if m != 0 {
-        hit = Some(start + off + first_mask_offset(m));
-        break;
+fn is_ls_or_ps(b: &[u8], pos: usize) -> bool {
+  b.get(pos + 1) == Some(&0x80) && matches!(b.get(pos + 2), Some(0xA8 | 0xA9))
+}
+
+#[inline]
+fn find_script_json_swar(b: &[u8], start: usize) -> Option<usize> {
+  let slice = &b[start..];
+  let (chunks, rem) = slice.as_chunks::<8>();
+  let mut base = start;
+  for chunk in chunks {
+    let mut m = swar_script_json_mask(u64::from_ne_bytes(*chunk));
+    while m != 0 {
+      let off = first_mask_offset(m);
+      let pos = base + off;
+      if b[pos] != 0xE2 || is_ls_or_ps(b, pos) {
+        return Some(pos);
       }
-      off += 8;
+      m = clear_first_mask_bit(m, off);
     }
-    if hit.is_none() {
-      for (j, &c) in rem.iter().enumerate() {
-        if matches!(c, b'&' | b'<' | b'>' | 0xE2) {
-          hit = Some(start + off + j);
-          break;
-        }
-      }
+    base += 8;
+  }
+  for (j, &c) in rem.iter().enumerate() {
+    if matches!(c, b'&' | b'<' | b'>') || (c == 0xE2 && is_ls_or_ps(b, base + j)) {
+      return Some(base + j);
     }
-    let pos = hit?;
-    if b[pos] != 0xE2 || (b.get(pos + 1) == Some(&0x80) && matches!(b.get(pos + 2), Some(0xA8 | 0xA9))) {
-      return Some(pos);
-    }
-    start = pos + 1;
   }
   None
 }
@@ -159,18 +169,39 @@ fn esc_html_byte(c: u8) -> &'static str {
 }
 
 #[inline]
-fn write_escaped_text_from(s: &str, mut p: usize, o: &mut String) {
+fn write_escaped_text_from(s: &str, p: usize, o: &mut String) {
   let b = s.as_bytes();
   o.reserve(b.len().saturating_add(16));
-  let mut last = 0usize;
-  loop {
-    if last < p {
-      o.push_str(&s[last..p]);
+  if p > 0 {
+    o.push_str(&s[..p]);
+  }
+  o.push_str(esc_html_byte(b[p]));
+  let mut last = p + 1;
+  let (chunks, rem) = b[last..].as_chunks::<8>();
+  let mut base = last;
+  for chunk in chunks {
+    let mut m = swar_text_mask(u64::from_ne_bytes(*chunk));
+    while m != 0 {
+      let off = first_mask_offset(m);
+      let pos = base + off;
+      if last < pos {
+        o.push_str(&s[last..pos]);
+      }
+      o.push_str(esc_html_byte(b[pos]));
+      last = pos + 1;
+      m = clear_first_mask_bit(m, off);
     }
-    o.push_str(esc_html_byte(b[p]));
-    last = p + 1;
-    let Some(next) = find_text_swar(b, last) else { break };
-    p = next;
+    base += 8;
+  }
+  for (j, &c) in rem.iter().enumerate() {
+    if matches!(c, b'&' | b'<' | b'>') {
+      let pos = base + j;
+      if last < pos {
+        o.push_str(&s[last..pos]);
+      }
+      o.push_str(esc_html_byte(c));
+      last = pos + 1;
+    }
   }
   if last < b.len() {
     o.push_str(&s[last..]);
@@ -178,18 +209,39 @@ fn write_escaped_text_from(s: &str, mut p: usize, o: &mut String) {
 }
 
 #[inline]
-fn write_escaped_attr_from(s: &str, mut p: usize, o: &mut String) {
+fn write_escaped_attr_from(s: &str, p: usize, o: &mut String) {
   let b = s.as_bytes();
   o.reserve(b.len().saturating_add(16));
-  let mut last = 0usize;
-  loop {
-    if last < p {
-      o.push_str(&s[last..p]);
+  if p > 0 {
+    o.push_str(&s[..p]);
+  }
+  o.push_str(esc_html_byte(b[p]));
+  let mut last = p + 1;
+  let (chunks, rem) = b[last..].as_chunks::<8>();
+  let mut base = last;
+  for chunk in chunks {
+    let mut m = swar_attr_mask(u64::from_ne_bytes(*chunk));
+    while m != 0 {
+      let off = first_mask_offset(m);
+      let pos = base + off;
+      if last < pos {
+        o.push_str(&s[last..pos]);
+      }
+      o.push_str(esc_html_byte(b[pos]));
+      last = pos + 1;
+      m = clear_first_mask_bit(m, off);
     }
-    o.push_str(esc_html_byte(b[p]));
-    last = p + 1;
-    let Some(next) = find_attr_swar(b, last) else { break };
-    p = next;
+    base += 8;
+  }
+  for (j, &c) in rem.iter().enumerate() {
+    if matches!(c, b'&' | b'<' | b'>' | b'"' | b'\'') {
+      let pos = base + j;
+      if last < pos {
+        o.push_str(&s[last..pos]);
+      }
+      o.push_str(esc_html_byte(c));
+      last = pos + 1;
+    }
   }
   if last < b.len() {
     o.push_str(&s[last..]);
@@ -229,27 +281,60 @@ pub fn write_escaped_attr(s: &str, o: &mut String) {
   }
 }
 
+#[inline]
+fn script_json_rep(b: &[u8], pos: usize) -> Option<(&'static str, usize)> {
+  match b[pos] {
+    b'<' => Some((r"\u003c", 1)),
+    b'>' => Some((r"\u003e", 1)),
+    b'&' => Some((r"\u0026", 1)),
+    0xE2 if is_ls_or_ps(b, pos) => Some((if b[pos + 2] == 0xA8 { r"\u2028" } else { r"\u2029" }, 3)),
+    _ => None,
+  }
+}
+
 pub fn escape_script_json(s: &str) -> Cow<'_, str> {
   let b = s.as_bytes();
-  let Some(mut p) = find_script_json_swar(b, 0) else {
+  let Some(p) = find_script_json_swar(b, 0) else {
     return Cow::Borrowed(s);
   };
   let mut o = String::with_capacity(b.len().saturating_add(16));
-  let mut last = 0usize;
-  loop {
-    if last < p {
-      o.push_str(&s[last..p]);
+  if p > 0 {
+    o.push_str(&s[..p]);
+  }
+  let Some((rep, len)) = script_json_rep(b, p) else {
+    return Cow::Borrowed(s);
+  };
+  o.push_str(rep);
+  let mut last = p + len;
+  let (chunks, rem) = b[last..].as_chunks::<8>();
+  let mut base = last;
+  for chunk in chunks {
+    let mut m = swar_script_json_mask(u64::from_ne_bytes(*chunk));
+    while m != 0 {
+      let off = first_mask_offset(m);
+      let pos = base + off;
+      m = clear_first_mask_bit(m, off);
+      if let Some((rep, len)) = script_json_rep(b, pos) {
+        if last < pos {
+          o.push_str(&s[last..pos]);
+        }
+        o.push_str(rep);
+        last = pos + len;
+      }
     }
-    let (rep, len) = match b[p] {
-      b'<' => (r"\u003c", 1),
-      b'>' => (r"\u003e", 1),
-      b'&' => (r"\u0026", 1),
-      _ => (if b.get(p + 2) == Some(&0xA8) { r"\u2028" } else { r"\u2029" }, 3),
-    };
-    o.push_str(rep);
-    last = p + len;
-    let Some(next) = find_script_json_swar(b, last) else { break };
-    p = next;
+    base += 8;
+  }
+  for (j, &c) in rem.iter().enumerate() {
+    if matches!(c, b'&' | b'<' | b'>' | 0xE2)
+      && let Some((rep, len)) = script_json_rep(b, base + j)
+    {
+      let pos = base + j;
+      if last < pos {
+        o.push_str(&s[last..pos]);
+      }
+      o.push_str(rep);
+      last = pos + len;
+    }
   }
   if last < b.len() {
     o.push_str(&s[last..]);

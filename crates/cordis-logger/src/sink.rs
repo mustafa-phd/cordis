@@ -202,7 +202,6 @@ mod backend {
     Write { msg: Arc<Message>, opts: FormatOptions, extra: P },
     Flush(std_mpsc::SyncSender<()>),
     FlushAsync,
-    Shutdown,
   }
   struct QueueState<P> {
     queue: VecDeque<WorkerCmd<P>>,
@@ -284,31 +283,22 @@ mod backend {
                     dirty_since = Some(Instant::now());
                   } else if (batch_writes & WORKER_TIMER_CHECK_MASK) == 0 && dirty_since.is_some_and(|s| s.elapsed() >= WORKER_FLUSH_INTERVAL) {
                     flush_now(&mut state, &mut dirty_since, false);
+                    batch_writes = 0;
                   }
                 }
                 WorkerCmd::Flush(ack) => {
                   flush_now(&mut state, &mut dirty_since, true);
+                  batch_writes = 0;
                   let _ = ack.send(());
                 }
                 WorkerCmd::FlushAsync => flush_now(&mut state, &mut dirty_since, false),
-                WorkerCmd::Shutdown => {
-                  flush_now(&mut state, &mut dirty_since, true);
-                  let mut g = lock(&worker_q.state);
-                  g.closed = true;
-                  if g.waiters_full > 0 {
-                    worker_q.not_full.notify_all();
-                  }
-                  break 'worker;
-                }
               }
             }
             if batch_writes > 0 && dirty_since.is_some_and(|s| s.elapsed() >= WORKER_FLUSH_INTERVAL) {
               flush_now(&mut state, &mut dirty_since, false);
             }
           }
-          if dirty_since.is_some() {
-            on_flush(&mut state, true);
-          }
+          on_flush(&mut state, true);
           let mut g = lock(&worker_q.state);
           g.closed = true;
           if g.waiters_full > 0 {
@@ -377,6 +367,8 @@ mod backend {
       };
       if pushed {
         let _ = ack_rx.recv();
+      } else {
+        drop(lock(&self.join));
       }
     }
     fn flush_nonblocking(&self) {
@@ -393,14 +385,15 @@ mod backend {
       {
         let mut g = lock(&self.q.state);
         if !g.closed {
-          let was_empty = g.queue.is_empty();
-          g.queue.push_back(WorkerCmd::Shutdown);
-          if was_empty {
-            self.q.not_empty.notify_one();
+          g.closed = true;
+          self.q.not_empty.notify_one();
+          if g.waiters_full > 0 {
+            self.q.not_full.notify_all();
           }
         }
       }
-      if let Some(handle) = lock(&self.join).take() {
+      let mut join = lock(&self.join);
+      if let Some(handle) = join.take() {
         let _ = handle.join();
       }
     }
@@ -484,22 +477,35 @@ mod backend {
     queue_capacity: usize,
     backpressure: BackpressureMode,
     dropped: AtomicU64,
+    closed: AtomicBool,
     init: Mutex<Option<S>>,
     worker: OnceLock<Result<WorkerHandle<()>, String>>,
   }
   impl<S: Send + 'static> LazyWorker<S> {
     pub(crate) fn new(thread_name: &'static str, label: &'static str, queue_capacity: usize, backpressure: BackpressureMode, state: S) -> Self {
-      Self { thread_name, label, queue_capacity, backpressure, dropped: AtomicU64::new(0), init: Mutex::new(Some(state)), worker: OnceLock::new() }
+      Self { thread_name, label, queue_capacity, backpressure, dropped: AtomicU64::new(0), closed: AtomicBool::new(false), init: Mutex::new(Some(state)), worker: OnceLock::new() }
     }
     pub(crate) fn write_record<W, F>(&self, msg: &Arc<Message>, opts: FormatOptions, last_error: &Arc<ErrorSlot>, mut on_write: W, mut on_flush: F) -> Result<(), String>
     where
       W: FnMut(&mut S, &mut bool, &Arc<Message>, &[u8]) -> Result<(), String> + Send + 'static,
       F: FnMut(&mut S) -> io::Result<()> + Send + 'static,
     {
+      if self.closed.load(Ordering::Acquire) {
+        let err = format!("{} worker disconnected", self.label);
+        last_error.set(Some(err.clone()));
+        return Err(err);
+      }
       enqueue_record(
         || {
           self.worker.get_or_init(|| {
-            let state = lock(&self.init).take().ok_or_else(|| format!("{} state unavailable", self.label))?;
+            let state = {
+              let mut init = lock(&self.init);
+              if self.closed.load(Ordering::Acquire) {
+                let _ = init.take();
+                return Err(format!("{} worker disconnected", self.label));
+              }
+              init.take().ok_or_else(|| format!("{} worker disconnected", self.label))?
+            };
             let (w_slot, f_slot) = (Arc::clone(last_error), Arc::clone(last_error));
             WorkerHandle::spawn_sink(
               self.thread_name,
@@ -538,7 +544,11 @@ mod backend {
       self.with_worker(WorkerHandle::flush_blocking);
     }
     pub(crate) fn shutdown(&self) {
-      self.with_worker(WorkerHandle::shutdown_blocking);
+      self.closed.store(true, Ordering::Release);
+      let _ = lock(&self.init).take();
+      if let Ok(w) = self.worker.get_or_init(|| Err(format!("{} worker disconnected", self.label))) {
+        w.shutdown_blocking();
+      }
     }
   }
 

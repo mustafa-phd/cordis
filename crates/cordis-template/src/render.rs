@@ -18,7 +18,7 @@ use cordis_ssr::{
 use futures_util::{future::BoxFuture, stream::Stream};
 
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
-use crate::eval::{EvalEnv, InlineMap, LoopFrame, Props, STR_CMP_CHUNK, VmBudget, charge_extra, eval_expr, run_frontmatter};
+use crate::eval::{EvalEnv, InlineMap, LoopFrame, Props, STR_CMP_CHUNK, VmBudget, charge_extra, eval_expr, push_i64_str, run_frontmatter};
 use crate::ir::{AsyncSlotProducer, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, DEFAULT_SLOT, EscapeContext, HostRegistry, IrOp, PropArg, SanitizedAttrKind, VmLimits};
 
 type ScopeMap = HashMap<Arc<str>, (Arc<Path>, Arc<CompiledTemplate>)>;
@@ -145,29 +145,6 @@ enum WriteMode {
 }
 
 #[inline]
-fn write_i64(n: i64, out: &mut String) {
-  let mut buf = [0u8; 20];
-  let mut i = buf.len();
-  let neg = n < 0;
-  let mut v = n.unsigned_abs();
-  loop {
-    i -= 1;
-    buf[i] = b'0' + (v % 10) as u8;
-    v /= 10;
-    if v == 0 {
-      break;
-    }
-  }
-  if neg {
-    i -= 1;
-    buf[i] = b'-';
-  }
-  if let Ok(s) = std::str::from_utf8(&buf[i..]) {
-    out.push_str(s);
-  }
-}
-
-#[inline]
 fn write_charged(min_len: usize, precharged: usize, quote: bool, budget: &mut VmBudget, sp: SourceSpan, out: &mut SegBuf, write_fn: impl FnOnce(&mut String)) -> Result<(), TemplateError> {
   if min_len == 0 {
     return Ok(());
@@ -290,7 +267,9 @@ fn write_val(v: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan, out: &mut
     }
     TemplateValue::Null => Ok(()),
     TemplateValue::Bool(b) => write_str_mode(if *b { "true" } else { "false" }, budget, sp, out, mode, 0),
-    TemplateValue::Int(n) => write_charged(if quote { 3 } else { 1 }, 0, quote, budget, sp, out, |buf| write_i64(*n, buf)),
+    TemplateValue::Int(n) => write_charged(if quote { 3 } else { 1 }, 0, quote, budget, sp, out, |buf| {
+      push_i64_str(buf, *n);
+    }),
     TemplateValue::Float(_) => write_charged(if quote { 3 } else { 1 }, 0, quote, budget, sp, out, |buf| {
       let _ = write!(buf, "{v}");
     }),

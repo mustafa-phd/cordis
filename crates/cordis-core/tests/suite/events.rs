@@ -3702,3 +3702,177 @@ async fn lazy_emit_with_filters_by_caller_scope() {
   assert_eq!(take_builds(), 1);
   d_awild_sib.dispose_sync().unwrap();
 }
+
+#[tokio::test]
+async fn mut_async_sync_wildcard_priority_and_fast_path_recovery() {
+  let root = Context::new();
+  let child = root.with_child_scope();
+  let log = Arc::new(Mutex::new(Vec::<String>::new()));
+
+  // Exact MutAsyncMode listeners at priorities -10 and +10.
+  let l1 = Arc::clone(&log);
+  let _d_first = root
+    .on_mut_async::<MutAsyncEv, _, _>(
+      move |mut p, c| {
+        let l1 = Arc::clone(&l1);
+        async move {
+          l1.lock().unwrap().push("exact:-10".into());
+          p.push("exact:-10".into());
+          Ok((p, c))
+        }
+      },
+      EventOptions::priority(-10),
+    )
+    .unwrap();
+  let l2 = Arc::clone(&log);
+  let _d_last = root
+    .on_mut_async::<MutAsyncEv, _, _>(
+      move |mut p, c| {
+        let l2 = Arc::clone(&l2);
+        async move {
+          l2.lock().unwrap().push("exact:+10".into());
+          p.push("exact:+10".into());
+          Ok((p, c))
+        }
+      },
+      EventOptions::priority(10),
+    )
+    .unwrap();
+
+  // Baseline emit (fast_mut_async path).
+  let (out0, stopped0) = root.emit_mut_async::<MutAsyncEv>(Vec::new()).await.unwrap();
+  assert!(!stopped0);
+  assert_eq!(out0, vec!["exact:-10", "exact:+10"]);
+
+  // Register active sync wildcards at priorities -20 (before all), 0 (between exact), +20 (after all),
+  // plus an out-of-scope child wildcard at -30 and an async wildcard that must NOT fire for MutAsyncMode.
+  let lw_pre = Arc::clone(&log);
+  let d_w_pre = root
+    .on_pattern(
+      "test/*",
+      move |ev| {
+        let seen = ev.downcast_payload::<Vec<String>>().unwrap().clone();
+        lw_pre.lock().unwrap().push(format!("wild:-20:{}", seen.len()));
+        Ok(())
+      },
+      EventOptions::priority(-20),
+    )
+    .unwrap();
+  let lw_mid = Arc::clone(&log);
+  let d_w_mid = root
+    .on_any(
+      move |ev| {
+        let seen = ev.downcast_payload::<Vec<String>>().unwrap().clone();
+        lw_mid.lock().unwrap().push(format!("wild:0:{}", seen.join(",")));
+        Ok(())
+      },
+      EventOptions::priority(0),
+    )
+    .unwrap();
+  let lw_post = Arc::clone(&log);
+  let d_w_post = root
+    .on_pattern(
+      "test/*",
+      move |ev| {
+        let seen = ev.downcast_payload::<Vec<String>>().unwrap().clone();
+        lw_post.lock().unwrap().push(format!("wild:+20:{}", seen.len()));
+        Ok(())
+      },
+      EventOptions::priority(20),
+    )
+    .unwrap();
+  let lw_child = Arc::clone(&log);
+  let _d_w_child = child
+    .on_pattern(
+      "test/*",
+      move |_| {
+        lw_child.lock().unwrap().push("child-wild:-30".into());
+        Ok(())
+      },
+      EventOptions::priority(-30),
+    )
+    .unwrap();
+  let lw_async = Arc::clone(&log);
+  let d_w_async = root
+    .on_pattern_async(
+      "test/*",
+      move |_| {
+        let lw_async = Arc::clone(&lw_async);
+        async move {
+          lw_async.lock().unwrap().push("async-wild".into());
+          Ok(())
+        }
+      },
+      EventOptions::priority(-50),
+    )
+    .unwrap();
+
+  // Active sync wildcards interleave in strict lower-number-first priority order and observe mutated payload.
+  log.lock().unwrap().clear();
+  let (out1, stopped1) = root.emit_mut_async::<MutAsyncEv>(Vec::new()).await.unwrap();
+  assert!(!stopped1);
+  assert_eq!(out1, vec!["exact:-10", "exact:+10"]);
+  assert_eq!(*log.lock().unwrap(), vec!["wild:-20:0", "exact:-10", "wild:0:exact:-10", "exact:+10", "wild:+20:2"]);
+
+  // Child scope emit also fires child-wild:-30 first.
+  log.lock().unwrap().clear();
+  let (out_child, _) = child.emit_mut_async::<MutAsyncEv>(Vec::new()).await.unwrap();
+  assert_eq!(out_child, vec!["exact:-10", "exact:+10"]);
+  assert_eq!(*log.lock().unwrap(), vec!["child-wild:-30", "wild:-20:0", "exact:-10", "wild:0:exact:-10", "exact:+10", "wild:+20:2"]);
+
+  // Remove all sync wildcards (leaving async wildcard active): emit_mut_async must refresh sync_wild_epoch
+  // and recover fast_mut_async dispatch cleanly across repeated emissions.
+  for d in [d_w_pre, d_w_mid, d_w_post] {
+    d.dispose_sync().unwrap();
+  }
+  _d_w_child.dispose_sync().unwrap();
+
+  for _ in 0..8 {
+    log.lock().unwrap().clear();
+    let (out_rec, stopped_rec) = root.emit_mut_async::<MutAsyncEv>(Vec::new()).await.unwrap();
+    assert!(!stopped_rec);
+    assert_eq!(out_rec, vec!["exact:-10", "exact:+10"]);
+    assert_eq!(*log.lock().unwrap(), vec!["exact:-10", "exact:+10"]);
+  }
+
+  // Mid-emit disposal + stop_propagation on recovered fast_mut_async path.
+  let disp_slot: Arc<Mutex<Option<cordis_core::Disposable>>> = Arc::new(Mutex::new(None));
+  let ds = Arc::clone(&disp_slot);
+  let d_stop = root
+    .on_mut_async::<MutAsyncEv, _, _>(
+      move |mut p, mut c| {
+        let ds = Arc::clone(&ds);
+        async move {
+          p.push("stopper:0".into());
+          if let Some(d) = ds.lock().unwrap().take() {
+            d.dispose_sync().unwrap();
+          }
+          c.stop_propagation();
+          Ok((p, c))
+        }
+      },
+      EventOptions::priority(0),
+    )
+    .unwrap();
+  let d_extra = root
+    .on_mut_async::<MutAsyncEv, _, _>(
+      |mut p, c| async move {
+        p.push("extra:5".into());
+        Ok((p, c))
+      },
+      EventOptions::priority(5),
+    )
+    .unwrap();
+  *disp_slot.lock().unwrap() = Some(d_extra);
+
+  // Churn a transient sync wildcard again, then verify fast path still respects stop_propagation.
+  let d_transient = root.on_pattern_default("test/*", |_| Ok(())).unwrap();
+  d_transient.dispose_sync().unwrap();
+
+  let (out_stop, stopped_stop) = root.emit_mut_async::<MutAsyncEv>(Vec::new()).await.unwrap();
+  assert!(stopped_stop);
+  assert_eq!(out_stop, vec!["exact:-10", "stopper:0"]);
+
+  d_stop.dispose_sync().unwrap();
+  d_w_async.dispose_sync().unwrap();
+}

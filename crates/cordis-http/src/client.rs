@@ -16,8 +16,6 @@ use crate::retry::{ResolvedRetryPolicy, RetryConfig, compute_backoff_delay, pars
 use crate::security::{HttpTlsConfig, SSRF_BLOCKED_PREFIX};
 use crate::settings::{AUTO_ACCEPT_ENCODING, DEFAULT_MAX_REDIRECTS, HttpConfig, RedirectHook, RedirectHop, RedirectMode, RequestConfig, validate_http_config_non_tls, validate_tls};
 use crate::transport::{FetchInit, HttpTransport, default_transport};
-#[cfg(not(target_arch = "wasm32"))]
-use crate::url::sanitize_parsed_url;
 use crate::url::{check_redirect_scheme, normalize_method, resolve_url_with_base, sanitize_parsed_url_owned, sanitize_url};
 
 pub struct HttpFetchPayload {
@@ -289,7 +287,7 @@ impl Http {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some((dl, ms)) = deadline {
       let resp = tokio::time::timeout_at(dl, run_attempts).await.map_err(|_| HttpError::timeout(&method, target.as_str(), ms))??;
-      resp.body.wrap_deadline(dl, ms, method, sanitize_parsed_url(&target));
+      resp.body.wrap_deadline(dl, ms, method, sanitize_parsed_url_owned(target));
       return Ok(resp);
     }
     run_attempts.await

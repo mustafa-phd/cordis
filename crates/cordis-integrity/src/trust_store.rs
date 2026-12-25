@@ -1,6 +1,6 @@
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::hash_map::{Entry, RandomState};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::hash::{BuildHasher, Hasher};
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 
 use serde::de;
@@ -9,41 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, decode_postcard};
 
-#[derive(Default)]
-struct Blake3IdentityHasher(u64);
-
-impl Hasher for Blake3IdentityHasher {
-  #[inline]
-  fn write(&mut self, bytes: &[u8]) {
-    if bytes.len() >= 8 {
-      self.0 = u64::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]);
-    } else {
-      let mut h = self.0;
-      for &b in bytes {
-        h = h.rotate_left(8) ^ u64::from(b);
-      }
-      self.0 = h;
-    }
-  }
-  #[inline]
-  fn finish(&self) -> u64 {
-    self.0
-  }
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-struct Blake3IdentityBuildHasher;
-
-impl BuildHasher for Blake3IdentityBuildHasher {
-  type Hasher = Blake3IdentityHasher;
-  #[inline]
-  fn build_hasher(&self) -> Self::Hasher {
-    Blake3IdentityHasher(0)
-  }
-}
-
-type Blake3Map<V> = HashMap<Blake3Hash, V, Blake3IdentityBuildHasher>;
-type Blake3Set = HashSet<Blake3Hash, Blake3IdentityBuildHasher>;
+type Blake3Map<V> = HashMap<Blake3Hash, V, RandomState>;
+type Blake3Set = HashSet<Blake3Hash, RandomState>;
 use crate::envelope::SignedEnvelope;
 use crate::error::{DecodeGuard, IntegrityError, check_version, de_bounded_seq, ser_err};
 use crate::hash::{Blake3Hash, Blake3Hasher};
@@ -477,7 +444,7 @@ impl TrustStore {
       None => None,
     };
     let revoked: Blake3Set = wire_revoked.into_iter().collect();
-    let mut keys: Blake3Map<TrustStoreEntry> = HashMap::with_capacity_and_hasher(wire_keys.len(), Blake3IdentityBuildHasher);
+    let mut keys: Blake3Map<TrustStoreEntry> = HashMap::with_capacity(wire_keys.len());
     for (idx, key) in wire_keys.into_iter().enumerate() {
       let (not_before, expires_at) = windows.as_ref().map_or((None, None), |w| w[idx]);
       let key_roles = match roles.as_ref() {
@@ -541,14 +508,7 @@ impl TrustStore {
       return Self::decode_single_key_or_err(bytes, guard.take_err());
     };
     let mut rem = de.finalize().map_err(ser_err)?;
-    let windows = (!rem.is_empty())
-      .then(|| {
-        let mut de = postcard::Deserializer::from_bytes(rem);
-        let w = de_trust_windows(&mut de).map_err(|e| guard.take_err().unwrap_or_else(|| ser_err(e)))?;
-        rem = de.finalize().map_err(ser_err)?;
-        Ok::<_, IntegrityError>(w)
-      })
-      .transpose()?;
+    let windows = de_optional_seq(&mut rem, &guard, Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store keys")?;
     let version = if rem.is_empty() {
       0
     } else {
@@ -556,14 +516,7 @@ impl TrustStore {
       rem = tail;
       v
     };
-    let roles = (!rem.is_empty())
-      .then(|| {
-        let mut de = postcard::Deserializer::from_bytes(rem);
-        let r = de_trust_roles(&mut de).map_err(|e| guard.take_err().unwrap_or_else(|| ser_err(e)))?;
-        rem = de.finalize().map_err(ser_err)?;
-        Ok::<_, IntegrityError>(r)
-      })
-      .transpose()?;
+    let roles = de_optional_seq(&mut rem, &guard, Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store key roles")?;
     if !rem.is_empty() {
       return Err(IntegrityError::Serialization(format!("failed to decode trust store (unexpected {} trailing byte(s))", rem.len())));
     }
@@ -688,6 +641,16 @@ fn de_trust_roles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::
   de_bounded_seq(d, TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store key roles")
 }
 
+fn de_optional_seq<'de, T: Deserialize<'de>>(rem: &mut &'de [u8], guard: &DecodeGuard, max: usize, kind: &'static str) -> Result<Option<Vec<T>>, IntegrityError> {
+  if rem.is_empty() {
+    return Ok(None);
+  }
+  let mut de = postcard::Deserializer::from_bytes(rem);
+  let out = de_bounded_seq(&mut de, max, kind).map_err(|e| guard.take_err().unwrap_or_else(|| ser_err(e)))?;
+  *rem = de.finalize().map_err(ser_err)?;
+  Ok(Some(out))
+}
+
 #[derive(Deserialize)]
 struct TrustStoreWire(
   #[serde(deserialize_with = "de_trust_keys")] Vec<MlDsa65PublicKey>,
@@ -697,34 +660,12 @@ struct TrustStoreWire(
   #[serde(deserialize_with = "de_trust_roles")] Vec<u8>,
 );
 
-struct KeySeq<'a>(&'a [&'a TrustStoreEntry]);
-impl Serialize for KeySeq<'_> {
+struct MappedSeq<'a, T>(&'a [&'a TrustStoreEntry], fn(&'a TrustStoreEntry) -> T);
+impl<'a, T: Serialize> Serialize for MappedSeq<'a, T> {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
     let mut seq = s.serialize_seq(Some(self.0.len()))?;
-    for e in self.0 {
-      seq.serialize_element(&e.key)?;
-    }
-    seq.end()
-  }
-}
-
-struct WindowSeq<'a>(&'a [&'a TrustStoreEntry]);
-impl Serialize for WindowSeq<'_> {
-  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    let mut seq = s.serialize_seq(Some(self.0.len()))?;
-    for e in self.0 {
-      seq.serialize_element(&(e.not_before, e.expires_at))?;
-    }
-    seq.end()
-  }
-}
-
-struct RoleSeq<'a>(&'a [&'a TrustStoreEntry]);
-impl Serialize for RoleSeq<'_> {
-  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    let mut seq = s.serialize_seq(Some(self.0.len()))?;
-    for e in self.0 {
-      seq.serialize_element(&e.roles.bits())?;
+    for &e in self.0 {
+      seq.serialize_element(&(self.1)(e))?;
     }
     seq.end()
   }
@@ -736,7 +677,7 @@ impl Serialize for TrustStore {
     entries.sort_unstable_by_key(|e| e.key.key_id());
     let mut revoked: Vec<Blake3Hash> = self.revoked.iter().copied().collect();
     revoked.sort_unstable();
-    (KeySeq(&entries), &revoked, WindowSeq(&entries), self.version, RoleSeq(&entries)).serialize(s)
+    (MappedSeq(&entries, |e| &e.key), &revoked, MappedSeq(&entries, |e| (e.not_before, e.expires_at)), self.version, MappedSeq(&entries, |e| e.roles.bits())).serialize(s)
   }
 }
 impl<'de> Deserialize<'de> for TrustStore {

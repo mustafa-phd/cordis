@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 
 const K: u64 = 0x517cc1b727220a95;
@@ -76,5 +76,3 @@ impl BuildHasher for FxBuildHasher {
 
 #[allow(dead_code)]
 pub(crate) type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
-#[allow(dead_code)]
-pub(crate) type FxHashSet<K> = HashSet<K, FxBuildHasher>;

@@ -1313,3 +1313,40 @@ fn single_pass_style_sanitizer_handles_all_forbidden_tokens_comments_escapes_and
     assert!(is_safe_head_element(&he_style(safe)), "must allow safe CSS: {safe:?}");
   }
 }
+
+#[test]
+fn large_payload_linear_escaping_attr_and_script_json_under_16mib_limit() {
+  // Large quote-heavy HTML attribute payload (~512 KiB input -> ~2.6 MiB output, well under 16 MiB default cap)
+  let attr_unit = "\"'\"'\"'\"'a";
+  let attr_reps = (512 * 1024) / attr_unit.len();
+  let large_attr = attr_unit.repeat(attr_reps);
+  let mut attr_out = String::new();
+  write_escaped_attr(&large_attr, &mut attr_out);
+  let expected_unit = "&quot;&#39;&quot;&#39;&quot;&#39;&quot;&#39;a";
+  assert_eq!(attr_out.len(), expected_unit.len() * attr_reps);
+  assert!(attr_out.len() < DEFAULT_MAX_OUTPUT_BYTES);
+  assert!(attr_out.starts_with(expected_unit) && attr_out.ends_with(expected_unit));
+  assert!(!attr_out.contains('"') && !attr_out.contains('\''));
+
+  let rendered = render_sync(h("div").attr("data-payload", large_attr));
+  assert_eq!(rendered.len(), "<div data-payload=\"".len() + attr_out.len() + "\"></div>".len());
+  assert!(rendered.starts_with(&format!("<div data-payload=\"{expected_unit}")));
+
+  // Large U+2028/U+2029 + non-separator 0xE2 + HTML-special script JSON payload (~512 KiB input, < 16 MiB output)
+  let json_unit = "{\"t\":\"\u{2028}\u{2029}—…€→</>&\"},";
+  let json_reps = (512 * 1024) / json_unit.len();
+  let large_json = json_unit.repeat(json_reps);
+  let escaped_json = escape_script_json(&large_json);
+  let expected_json_unit = r#"{"t":"\u2028\u2029—…€→\u003c/\u003e\u0026"},"#;
+  assert!(matches!(escaped_json, Cow::Owned(_)));
+  assert_eq!(escaped_json.len(), expected_json_unit.len() * json_reps);
+  assert!(escaped_json.len() < DEFAULT_MAX_OUTPUT_BYTES);
+  assert!(escaped_json.starts_with(expected_json_unit) && escaped_json.ends_with(expected_json_unit));
+  for forbidden in ['<', '>', '&', '\u{2028}', '\u{2029}'] {
+    assert!(!escaped_json.contains(forbidden));
+  }
+
+  // Large clean non-LS/PS 0xE2-heavy payload must stay zero-alloc (Cow::Borrowed)
+  let clean_e2 = "—…€→".repeat(32 * 1024);
+  assert_borrowed_eq(escape_script_json(&clean_e2), &clean_e2, "large non-LS/PS 0xE2");
+}

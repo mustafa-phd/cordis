@@ -399,3 +399,127 @@ async fn sharded_isolated_lookups_contended_conflicts_and_striped_invalidation()
   provider_fiber.dispose().await?;
   Ok(())
 }
+
+#[tokio::test]
+async fn concurrent_admission_seqlock_stress_and_alternating_two_service_promotion() -> Result<(), CoreError> {
+  struct SvcAlpha(u64);
+  impl Service for SvcAlpha {
+    const NAME: &'static str = "adm.alpha";
+    type Metadata = ();
+  }
+  struct SvcBeta(u64);
+  impl Service for SvcBeta {
+    const NAME: &'static str = "adm.beta";
+    type Metadata = ();
+  }
+  struct SvcLongName(u64);
+  impl Service for SvcLongName {
+    const NAME: &'static str = "adm.service.name.exceeding.twenty.four.bytes";
+    type Metadata = ();
+  }
+
+  let root = Context::new();
+  let f_prov_root = root.use_component(cordis_core::Component::new(|ctx| {
+    ctx.provide(Arc::new(SvcAlpha(101)))?;
+    ctx.provide(Arc::new(SvcBeta(202)))?;
+    ctx.provide(Arc::new(SvcLongName(303)))?;
+    Ok(cordis_core::EffectOutput::None)
+  }))?;
+
+  let realm_a = RealmId::new();
+  let realm_b = RealmId::new();
+  let iso_a = root.isolate::<SvcAlpha>(Some(realm_a)).isolate::<SvcBeta>(Some(realm_a));
+  let iso_b = root.isolate::<SvcAlpha>(Some(realm_b)).isolate::<SvcBeta>(Some(realm_b));
+  let f_prov_a = iso_a.use_component(cordis_core::Component::new(|ctx| {
+    ctx.provide(Arc::new(SvcAlpha(1001)))?;
+    ctx.provide(Arc::new(SvcBeta(1002)))?;
+    Ok(cordis_core::EffectOutput::None)
+  }))?;
+  let f_prov_b = iso_b.use_component(cordis_core::Component::new(|ctx| {
+    ctx.provide(Arc::new(SvcAlpha(2001)))?;
+    ctx.provide(Arc::new(SvcBeta(2002)))?;
+    Ok(cordis_core::EffectOutput::None)
+  }))?;
+  for f in [&f_prov_root, &f_prov_a, &f_prov_b] {
+    f.await_active().await?;
+  }
+
+  // Child fiber with SelfFiber admission for SvcAlpha, SvcBeta, and SvcLongName (not injected for "adm.denied").
+  let make_worker = || cordis_core::Component::new(|_| Ok(cordis_core::EffectOutput::None)).with_inject([SvcAlpha::NAME, SvcBeta::NAME, SvcLongName::NAME]);
+  let f_root = root.use_component(make_worker())?;
+  let f_iso_a = iso_a.use_component(make_worker())?;
+  let f_iso_b = iso_b.use_component(make_worker())?;
+  // Grandchild fiber that inherits SvcAlpha via ancestor injection (AdmTarget::Ancestor, stays in adm_cache).
+  let f_parent = root.use_component(cordis_core::Component::new(|_| Ok(cordis_core::EffectOutput::None)).with_inject(Inject::of::<SvcAlpha>()))?;
+  f_parent.await_active().await?;
+  let f_grandchild = f_parent.ctx().use_component(cordis_core::Component::new(|_| Ok(cordis_core::EffectOutput::None)))?;
+  for f in [&f_root, &f_iso_a, &f_iso_b, &f_grandchild] {
+    f.await_active().await?;
+  }
+
+  // 1. Alternating two-service lookups exercise fast_adm eviction + adm_cache -> fast_adm promotion,
+  // plus >24-byte name (packed == None), Denied, and Ancestor cases.
+  let ctx_root = f_root.ctx();
+  let ctx_grand = f_grandchild.ctx();
+  for _ in 0..64 {
+    assert_eq!(ctx_root.with_service::<SvcAlpha, _>(|s| s.0)?, 101);
+    assert_eq!(ctx_root.with_service::<SvcBeta, _>(|s| s.0)?, 202);
+    assert_eq!(ctx_root.with_service::<SvcLongName, _>(|s| s.0)?, 303);
+    assert!(matches!(ctx_root.service_named::<u64>("adm.denied"), Err(CoreError::NotInjected(_))));
+    assert_eq!(ctx_grand.with_service::<SvcAlpha, _>(|s| s.0)?, 101);
+    assert!(matches!(ctx_grand.service::<SvcBeta>(), Err(CoreError::NotInjected(_))));
+  }
+
+  // 2. Multi-threaded stress test: concurrent alternating lookups across shared fiber and isolated realms
+  // while another thread churns an unrelated service to exercise FastAdmSlot seqlock reads/writes.
+  let contexts = [f_root.ctx(), f_iso_a.ctx(), f_iso_b.ctx()];
+  let expected = [(101u64, 202u64), (1001u64, 1002u64), (2001u64, 2002u64)];
+  let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let barrier = Arc::new(std::sync::Barrier::new(7));
+  std::thread::scope(|s| {
+    let stop_w = Arc::clone(&stop);
+    let b_w = Arc::clone(&barrier);
+    let root_w = root.clone();
+    let writer = s.spawn(move || {
+      b_w.wait();
+      let mut i = 0u64;
+      while !stop_w.load(std::sync::atomic::Ordering::Relaxed) {
+        let _ = root_w.set_named("adm.unrelated.churn", Arc::new(i));
+        i = i.wrapping_add(1);
+      }
+    });
+
+    let mut readers = Vec::with_capacity(6);
+    for tid in 0..6usize {
+      let c = contexts[tid % contexts.len()].clone();
+      let (exp_a, exp_b) = expected[tid % expected.len()];
+      let b = Arc::clone(&barrier);
+      readers.push(s.spawn(move || {
+        b.wait();
+        for iter in 0..2_000usize {
+          if (iter + tid).is_multiple_of(2) {
+            assert_eq!(c.with_service::<SvcAlpha, _>(|s| s.0).unwrap(), exp_a);
+            assert_eq!(c.with_service::<SvcBeta, _>(|s| s.0).unwrap(), exp_b);
+          } else {
+            assert_eq!(c.with_service::<SvcBeta, _>(|s| s.0).unwrap(), exp_b);
+            assert_eq!(c.with_service::<SvcAlpha, _>(|s| s.0).unwrap(), exp_a);
+          }
+          if iter.is_multiple_of(16) {
+            assert_eq!(c.with_service::<SvcLongName, _>(|s| s.0).unwrap(), 303);
+            assert!(matches!(c.service_named::<u64>("adm.denied"), Err(CoreError::NotInjected(_))));
+          }
+        }
+      }));
+    }
+    for r in readers {
+      r.join().unwrap();
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    writer.join().unwrap();
+  });
+
+  for f in [f_grandchild, f_parent, f_iso_b, f_iso_a, f_root, f_prov_b, f_prov_a, f_prov_root] {
+    f.dispose().await?;
+  }
+  Ok(())
+}
