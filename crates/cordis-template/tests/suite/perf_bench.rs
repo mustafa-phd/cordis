@@ -226,6 +226,39 @@ import C2 from "../components/c2.cordis"
     });
   }
 
+  // 8b. cache_cold_warmup_1024 & cache_hmr_reload_1024: 1024-template cold warmup and single-file HMR invalidation
+  {
+    let paths: Vec<String> = (0..1024).map(|i| format!("pages/p{i}.cordis")).collect();
+    let sources: Vec<String> = (0..1024).map(|i| format!("<section><h1>Page {i}</h1><p>{{title}}</p></section>")).collect();
+    let p = props([("title", TemplateValue::String("Hello".into()))]);
+
+    bench_sync("cache_cold_warmup_1024", 1, 5, || {
+      let svc = TemplateService::new();
+      for (path, src) in paths.iter().zip(&sources) {
+        svc.register_template(path, src).unwrap();
+      }
+      let mut total = 0usize;
+      for path in &paths {
+        total += svc.render(path, &p).unwrap().html.len();
+      }
+      total
+    });
+
+    let svc = TemplateService::new();
+    for (path, src) in paths.iter().zip(&sources) {
+      svc.register_template(path, src).unwrap();
+      let _ = svc.render(path, &p).unwrap();
+    }
+    let _ = svc.render_context().unwrap();
+    let mut toggle = false;
+    bench_sync("cache_hmr_reload_1024", 20, 500, || {
+      toggle = !toggle;
+      let src = if toggle { "<section><h1>Page 0a</h1><p>{title}</p></section>" } else { "<section><h1>Page 0b</h1><p>{title}</p></section>" };
+      svc.register_template("pages/p0.cordis", src).unwrap();
+      svc.render("pages/p0.cordis", &p).unwrap().html.len()
+    });
+  }
+
   // 9. postcard_roundtrip: to_postcard + from_postcard validation
   {
     let tpl = TemplateCompiler::new().compile(complex_template_source()).unwrap();

@@ -5,9 +5,11 @@ use std::fmt::Debug;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+use cordis_template::template_component;
 use cordis_template::{
   CompiledTemplate, ComponentLibrary, RenderContext, TemplateCache, TemplateCompiler, TemplateError, TemplateInterceptMeta, TemplateRequest, TemplateResponse, TemplateService, TemplateValue,
-  render_stream, render_to_string, render_to_string_async, template_component,
+  render_stream, render_to_string, render_to_string_async,
 };
 use futures_util::{Stream, StreamExt};
 
