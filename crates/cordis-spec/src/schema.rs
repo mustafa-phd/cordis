@@ -1023,7 +1023,9 @@ impl<'a> ImportCtx<'a> {
     if props_opt.is_none()
       && let Some(ap_val @ ConfigValue::Object(_)) = ap_opt
     {
-      self.reject_disallowed_keywords(obj, seen, KW_TYPE | KW_ADDL_PROPS, "map schema")?;
+      if (seen & KW_TYPE) == 0 {
+        self.reject_disallowed_keywords(obj, seen, KW_ADDL_PROPS, "map schema")?;
+      }
       let values = self.with_seg(ImportSeg::Field("additionalProperties"), |c| c.parse_value(ap_val, depth + 1))?;
       return Ok(SchemaType::Map { values: Box::new(values) });
     }

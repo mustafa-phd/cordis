@@ -563,7 +563,8 @@ struct CompiledField {
 struct CompiledDefault {
   node: u32,
   value: ConfigValue,
-  resolved_depth: Option<u8>,
+  depth: u8,
+  pre_resolved: bool,
 }
 #[derive(Debug, Clone)]
 struct CompiledObject {
@@ -725,9 +726,10 @@ impl CompiledSchema {
             wide.as_mut().map_or_else(|| req_inline |= 1u64 << i, |w| w.0[i >> 6] |= 1u64 << (i & 63));
           }
           let default_idx = f.default.as_ref().map_or(NO_UNIQUE, |dval| {
+            const _: () = assert!(MAX_SCHEMA_DEPTH <= u8::MAX as usize);
             any_def = true;
             wide.as_mut().map_or_else(|| def_inline |= 1u64 << i, |w| w.1[i >> 6] |= 1u64 << (i & 63));
-            self.defaults.push(CompiledDefault { node: 0, value: dval.clone(), resolved_depth: None });
+            self.defaults.push(CompiledDefault { node: 0, value: dval.clone(), depth: (depth + 1) as u8, pre_resolved: false });
             self.defaults.len() as u32 - 1
           });
           let name = self.push_str(k);
@@ -775,15 +777,13 @@ impl CompiledSchema {
     ((start as u32, len as u32), any_def)
   }
   fn pre_resolve_defaults(&mut self) {
-    for di in 0..self.defaults.len() {
-      if let Ok(resolved) = self.resolve_node::<Silent, true>(self.defaults[di].node, &self.defaults[di].value, 0)
-        && let max_d = value_nesting_depth(resolved.as_ref())
-        && max_d < MAX_SCHEMA_DEPTH
-      {
+    for di in (0..self.defaults.len()).rev() {
+      let (node, start_d) = (self.defaults[di].node, usize::from(self.defaults[di].depth));
+      if let Ok(resolved) = self.resolve_node::<Silent, true>(node, &self.defaults[di].value, start_d) {
         if let Cow::Owned(v) = resolved {
           self.defaults[di].value = v;
         }
-        self.defaults[di].resolved_depth = Some(max_d as u8);
+        self.defaults[di].pre_resolved = true;
       }
     }
   }
@@ -982,11 +982,7 @@ impl CompiledSchema {
 
   fn resolve_field_default<'a, M: EvalMode<'a>, const BUILD: bool>(&'a self, f: CompiledField, out_vec: Option<&mut Vec<(String, ConfigValue)>>, d: usize) -> Result<(), M::Err> {
     let (cd, fname) = (&self.defaults[f.default_idx as usize], slice_str(&self.strings, f.name));
-    let resolved = if cd.resolved_depth.is_some_and(|rd| d + 1 + usize::from(rd) < MAX_SCHEMA_DEPTH) {
-      Cow::Borrowed(&cd.value)
-    } else {
-      self.resolve_node::<M, BUILD>(f.node, &cd.value, d + 1).map_err(|e| M::push_seg(e, Seg::Field(fname)))?
-    };
+    let resolved = if cd.pre_resolved { Cow::Borrowed(&cd.value) } else { self.resolve_node::<M, BUILD>(f.node, &cd.value, d + 1).map_err(|e| M::push_seg(e, Seg::Field(fname)))? };
     if let Some(vec) = out_vec {
       vec.push((fname.to_owned(), resolved.into_owned()));
     }
@@ -1121,14 +1117,6 @@ impl CompiledSchema {
       return self.validate(value).map(|()| value.clone());
     }
     self.resolve_node::<Detailed, true>(0, value, 0).map(Cow::into_owned).map_err(|e| e.into_schema_error())
-  }
-}
-
-fn value_nesting_depth(val: &ConfigValue) -> usize {
-  match val {
-    ConfigValue::Array(a) => 1 + a.iter().map(value_nesting_depth).max().unwrap_or(0),
-    ConfigValue::Object(o) => 1 + o.iter().map(|(_, v)| value_nesting_depth(v)).max().unwrap_or(0),
-    _ => 0,
   }
 }
 
