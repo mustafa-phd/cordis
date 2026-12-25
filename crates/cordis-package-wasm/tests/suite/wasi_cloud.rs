@@ -63,9 +63,16 @@ fn build_wasi_config_component(ver: &str) -> Vec<u8> {
       (local $kl i32)
       (local $vp i32)
       (local $vl i32)
-      ;; method len == 3 => "get", else "get_all"
-      (if (i32.eq (local.get $ml) (i32.const 3))
+      ;; method len == 3 => "get", len == 5 => "get_n" (fill payload[0] 'k' bytes), len == 4 => "get2" (get then get-all), else "get_all"
+      (if (i32.or (i32.eq (local.get $ml) (i32.const 3)) (i32.eq (local.get $ml) (i32.const 5)))
         (then
+          (if (i32.eq (local.get $ml) (i32.const 5))
+            (then
+              (local.set $pl (i32.load8_u (local.get $pp)))
+              (local.set $pp (i32.const 4096))
+              (memory.fill (local.get $pp) (i32.const 107) (local.get $pl))
+            )
+          )
           ;; result<option<string>, error>:
           ;; offset 0: result disc (0=Ok, 1=Err)
           ;; if Ok: offset 4: option disc (0=None, 1=Some), offset 8: ptr, offset 12: len
@@ -97,6 +104,28 @@ fn build_wasi_config_component(ver: &str) -> Vec<u8> {
               (return (call $ret-bytes (local.get $out) (i32.add (local.get $l) (i32.const 1))))
             )
           )
+        )
+      )
+      (if (i32.eq (local.get $ml) (i32.const 4))
+        (then
+          (call $cfg-get (local.get $pp) (local.get $pl) (i32.const 512))
+          (local.set $i (i32.load8_u (i32.const 512)))
+          (call $cfg-get-all (i32.const 512))
+          (local.set $n (i32.load8_u (i32.const 512)))
+          (if (i32.ne (local.get $n) (i32.const 0))
+            (then
+              (local.set $p (i32.load (i32.const 520)))
+              (local.set $l (i32.load (i32.const 524)))
+              (local.set $out (call $realloc (i32.const 0) (i32.const 0) (i32.const 1) (i32.add (local.get $l) (i32.const 2))))
+              (i32.store8 (local.get $out) (local.get $i))
+              (i32.store8 (i32.add (local.get $out) (i32.const 1)) (local.get $n))
+              (memory.copy (i32.add (local.get $out) (i32.const 2)) (local.get $p) (local.get $l))
+              (return (call $ret-bytes (local.get $out) (i32.add (local.get $l) (i32.const 2))))
+            )
+          )
+          (i32.store8 (i32.const 1024) (local.get $i))
+          (i32.store8 (i32.const 1025) (local.get $n))
+          (return (call $ret-bytes (i32.const 1024) (i32.const 2)))
         )
       )
       ;; get-all:
@@ -263,7 +292,8 @@ fn build_wasi_kv_component(ver: &str, is_draft2: bool) -> Vec<u8> {
     (data (i32.const 1096) "1")
     (data (i32.const 1104) "b")
     (data (i32.const 1112) "2")
-    (data (i32.const 1120) "missing")"#,
+    (data (i32.const 1120) "missing")
+    (data (i32.const 1136) "other")"#,
   );
   let wat = format!(
     r#"(component
@@ -359,6 +389,8 @@ fn build_wasi_kv_component(ver: &str, is_draft2: bool) -> Vec<u8> {
     (import "env" "set-many" (func $set-many (param i32 i32 i32 i32)))
     (import "env" "del-many" (func $del-many (param i32 i32 i32 i32)))
 
+    (global $saved_cas (mut i32) (i32.const -1))
+
     (func (export "apply") (param i32 i32) (result i32) {OK_UNIT_WAT})
     (func (export "on-event") (param i32 i32 i32 i32) (result i32) {OK_UNIT_WAT})
     (func (export "dispose"))
@@ -380,6 +412,43 @@ fn build_wasi_kv_component(ver: &str, is_draft2: bool) -> Vec<u8> {
       (i32.const -1)
     )
 
+    ;; Opens store 0="app" or 1="other"; returns bucket handle or -1
+    (func $open-store (param $s i32) (result i32)
+      (if (i32.eqz (local.get $s))
+        (then (call $open (i32.const 1024) (i32.const 3) (i32.const 512)))
+        (else (call $open (i32.const 1136) (i32.const 5) (i32.const 512)))
+      )
+      (if (i32.eqz (i32.load8_u (i32.const 512)))
+        (then (return (i32.load (i32.const 516))))
+      )
+      (i32.const -1)
+    )
+
+    ;; Returns 0 on Ok, or err_disc+1 (1=no-such-store, 2=access-denied, 3=other)
+    (func $res-tag (param $err_off i32) (result i32)
+      (if (i32.eqz (i32.load8_u (i32.const 512)))
+        (then (return (i32.const 0)))
+      )
+      (i32.add (i32.load8_u (local.get $err_off)) (i32.const 1))
+    )
+
+    ;; Builds `count` distinct keys (char 97+i repeated `kl` times) at 4096+i*256, descriptors at 3200
+    (func $prep-keys (param $count i32) (param $kl i32)
+      (local $i i32)
+      (local $p i32)
+      (block $d
+        (loop $l
+          (br_if $d (i32.ge_u (local.get $i) (local.get $count)))
+          (local.set $p (i32.add (i32.const 4096) (i32.mul (local.get $i) (i32.const 256))))
+          (memory.fill (local.get $p) (i32.add (i32.const 97) (local.get $i)) (local.get $kl))
+          (i32.store (i32.add (i32.const 3200) (i32.mul (local.get $i) (i32.const 8))) (local.get $p))
+          (i32.store (i32.add (i32.const 3204) (i32.mul (local.get $i) (i32.const 8))) (local.get $kl))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)
+        )
+      )
+    )
+
     (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param $pp i32) (param $pl i32) (result i32)
       (local $b i32)
       (local $c1 i32)
@@ -398,6 +467,311 @@ fn build_wasi_kv_component(ver: &str, is_draft2: bool) -> Vec<u8> {
       (local $hits i32)
       (local $m0 i32)
       (local.set $m0 (i32.load8_u (local.get $mp)))
+
+      ;; "x" (m0 == 'x' = 120): compact boundary/quota dispatcher
+      ;; payload: [op, store_id, ch_or_count, kl, vl]
+      (if (i32.eq (local.get $m0) (i32.const 120))
+        (then
+          (local.set $e1 (i32.load8_u (local.get $pp))) ;; op
+          (local.set $e2 (i32.load8_u (i32.add (local.get $pp) (i32.const 1)))) ;; store_id
+          (local.set $n (i32.load8_u (i32.add (local.get $pp) (i32.const 2)))) ;; ch or count
+          (local.set $cl (i32.load8_u (i32.add (local.get $pp) (i32.const 3)))) ;; kl
+          (local.set $vl (i32.load8_u (i32.add (local.get $pp) (i32.const 4)))) ;; vl
+
+          ;; op 1: open(fill(ch, kl))
+          (if (i32.eq (local.get $e1) (i32.const 1))
+            (then
+              (memory.fill (i32.const 4096) (local.get $n) (local.get $cl))
+              (call $open (i32.const 4096) (local.get $cl) (i32.const 512))
+              (if (i32.eqz (i32.load8_u (i32.const 512)))
+                (then (call $bdrop (i32.load (i32.const 516))))
+              )
+              (i32.store8 (i32.const 2048) (call $res-tag (i32.const 516)))
+              (return (call $ret (i32.const 2048) (i32.const 1)))
+            )
+          )
+
+          ;; op 11: swap($saved_cas, fill('v', vl)) -> [0] | [1] | [2, err_tag]
+          (if (i32.eq (local.get $e1) (i32.const 11))
+            (then
+              (memory.fill (i32.const 4352) (i32.const 118) (local.get $vl))
+              (call $swap (global.get $saved_cas) (i32.const 4352) (local.get $vl) (i32.const 512))
+              (global.set $saved_cas (i32.const -1))
+              (if (i32.eqz (i32.load8_u (i32.const 512)))
+                (then
+                  (i32.store8 (i32.const 2048) (i32.const 0))
+                  (return (call $ret (i32.const 2048) (i32.const 1)))
+                )
+              )
+              (if (i32.eq (i32.load8_u (i32.const 516)) (i32.const 1))
+                (then
+                  (call $cdrop (i32.load (i32.const 520)))
+                  (i32.store8 (i32.const 2048) (i32.const 1))
+                  (return (call $ret (i32.const 2048) (i32.const 1)))
+                )
+              )
+              (i32.store8 (i32.const 2048) (i32.const 2))
+              (i32.store8 (i32.const 2049) (i32.add (i32.load8_u (i32.const 520)) (i32.const 1)))
+              (return (call $ret (i32.const 2048) (i32.const 2)))
+            )
+          )
+
+          (local.set $b (call $open-store (local.get $e2)))
+          (memory.fill (i32.const 4096) (local.get $n) (local.get $cl))
+          (memory.fill (i32.const 4352) (i32.const 118) (local.get $vl))
+
+          ;; op 2: bucket.get
+          (if (i32.eq (local.get $e1) (i32.const 2))
+            (then
+              (call $get (local.get $b) (i32.const 4096) (local.get $cl) (i32.const 512))
+              (call $bdrop (local.get $b))
+              (i32.store8 (i32.const 2048) (call $res-tag (i32.const 516)))
+              (return (call $ret (i32.const 2048) (i32.const 1)))
+            )
+          )
+          ;; op 3: bucket.set
+          (if (i32.eq (local.get $e1) (i32.const 3))
+            (then
+              (call $set (local.get $b) (i32.const 4096) (local.get $cl) (i32.const 4352) (local.get $vl) (i32.const 512))
+              (call $bdrop (local.get $b))
+              (i32.store8 (i32.const 2048) (call $res-tag (i32.const 516)))
+              (return (call $ret (i32.const 2048) (i32.const 1)))
+            )
+          )
+          ;; op 4: bucket.delete
+          (if (i32.eq (local.get $e1) (i32.const 4))
+            (then
+              (call $del (local.get $b) (i32.const 4096) (local.get $cl) (i32.const 512))
+              (call $bdrop (local.get $b))
+              (i32.store8 (i32.const 2048) (call $res-tag (i32.const 516)))
+              (return (call $ret (i32.const 2048) (i32.const 1)))
+            )
+          )
+          ;; op 5: bucket.exists -> [tag, exists_bool]
+          (if (i32.eq (local.get $e1) (i32.const 5))
+            (then
+              (call $exists (local.get $b) (i32.const 4096) (local.get $cl) (i32.const 512))
+              (call $bdrop (local.get $b))
+              (i32.store8 (i32.const 2048) (call $res-tag (i32.const 516)))
+              (i32.store8 (i32.const 2049) (i32.load8_u (i32.const 516)))
+              (return (call $ret (i32.const 2048) (i32.const 2)))
+            )
+          )
+          ;; op 6: bucket.list-keys(opt_cursor) -> [tag, count, has_next]
+          (if (i32.eq (local.get $e1) (i32.const 6))
+            (then
+              (call $list (local.get $b) (i32.ne (local.get $cl) (i32.const 0)) (i32.const 4096) (local.get $cl) (i32.const 512))
+              (call $bdrop (local.get $b))
+              (i32.store8 (i32.const 2048) (call $res-tag (i32.const 516)))
+              (i32.store8 (i32.const 2049) (i32.load (i32.const 520)))
+              (i32.store8 (i32.const 2050) (i32.load8_u (i32.const 524)))
+              (return (call $ret (i32.const 2048) (i32.const 3)))
+            )
+          )
+          ;; op 7: atomics.increment(key, +1) -> [tag] (err_disc at 520 due to i64 align)
+          (if (i32.eq (local.get $e1) (i32.const 7))
+            (then
+              (call $incr (local.get $b) (i32.const 4096) (local.get $cl) (i64.const 1) (i32.const 512))
+              (call $bdrop (local.get $b))
+              (i32.store8 (i32.const 2048) (call $res-tag (i32.const 520)))
+              (return (call $ret (i32.const 2048) (i32.const 1)))
+            )
+          )
+          ;; op 8: cas.new(key) + drop
+          (if (i32.eq (local.get $e1) (i32.const 8))
+            (then
+              (call $cas-new (local.get $b) (i32.const 4096) (local.get $cl) (i32.const 512))
+              (if (i32.eqz (i32.load8_u (i32.const 512)))
+                (then (call $cdrop (i32.load (i32.const 516))))
+              )
+              (call $bdrop (local.get $b))
+              (i32.store8 (i32.const 2048) (call $res-tag (i32.const 516)))
+              (return (call $ret (i32.const 2048) (i32.const 1)))
+            )
+          )
+          ;; op 9: cas.new(key) + swap(cas, val) -> [0] | [1] | [2, err_tag] | [3, err_tag]
+          (if (i32.eq (local.get $e1) (i32.const 9))
+            (then
+              (call $cas-new (local.get $b) (i32.const 4096) (local.get $cl) (i32.const 512))
+              (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0))
+                (then
+                  (call $bdrop (local.get $b))
+                  (i32.store8 (i32.const 2048) (i32.const 3))
+                  (i32.store8 (i32.const 2049) (call $res-tag (i32.const 516)))
+                  (return (call $ret (i32.const 2048) (i32.const 2)))
+                )
+              )
+              (local.set $c1 (i32.load (i32.const 516)))
+              (call $swap (local.get $c1) (i32.const 4352) (local.get $vl) (i32.const 512))
+              (call $bdrop (local.get $b))
+              (if (i32.eqz (i32.load8_u (i32.const 512)))
+                (then
+                  (i32.store8 (i32.const 2048) (i32.const 0))
+                  (return (call $ret (i32.const 2048) (i32.const 1)))
+                )
+              )
+              (if (i32.eq (i32.load8_u (i32.const 516)) (i32.const 1))
+                (then
+                  (call $cdrop (i32.load (i32.const 520)))
+                  (i32.store8 (i32.const 2048) (i32.const 1))
+                  (return (call $ret (i32.const 2048) (i32.const 1)))
+                )
+              )
+              (i32.store8 (i32.const 2048) (i32.const 2))
+              (i32.store8 (i32.const 2049) (i32.add (i32.load8_u (i32.const 520)) (i32.const 1)))
+              (return (call $ret (i32.const 2048) (i32.const 2)))
+            )
+          )
+          ;; op 10: cas_save -> saves cas handle in $saved_cas
+          (if (i32.eq (local.get $e1) (i32.const 10))
+            (then
+              (call $cas-new (local.get $b) (i32.const 4096) (local.get $cl) (i32.const 512))
+              (if (i32.eqz (i32.load8_u (i32.const 512)))
+                (then (global.set $saved_cas (i32.load (i32.const 516))))
+              )
+              (call $bdrop (local.get $b))
+              (i32.store8 (i32.const 2048) (call $res-tag (i32.const 516)))
+              (return (call $ret (i32.const 2048) (i32.const 1)))
+            )
+          )
+          ;; op 12: cas_delete_race -> cas.new, delete, swap -> CasFailed, current() == Ok(None), retry swap Ok
+          (if (i32.eq (local.get $e1) (i32.const 12))
+            (then
+              (call $cas-new (local.get $b) (i32.const 4096) (local.get $cl) (i32.const 512))
+              (local.set $c1 (i32.load (i32.const 516)))
+              (call $del (local.get $b) (i32.const 4096) (local.get $cl) (i32.const 512))
+              (call $swap (local.get $c1) (i32.const 4352) (local.get $vl) (i32.const 512))
+              (local.set $pages (i32.load8_u (i32.const 516))) ;; 1 = CasFailed
+              (local.set $c2 (i32.load (i32.const 520)))
+              (call $cas-cur (local.get $c2) (i32.const 512))
+              (local.set $total (i32.load8_u (i32.const 512))) ;; 0 = Ok
+              (local.set $has_cur (i32.load8_u (i32.const 516))) ;; 0 = None
+              (call $swap (local.get $c2) (i32.const 4352) (local.get $vl) (i32.const 512))
+              (local.set $hits (i32.load8_u (i32.const 512))) ;; 0 = Ok
+              (call $bdrop (local.get $b))
+              (i32.store8 (i32.const 2048) (local.get $pages))
+              (i32.store8 (i32.const 2049) (local.get $total))
+              (i32.store8 (i32.const 2050) (local.get $has_cur))
+              (i32.store8 (i32.const 2051) (local.get $hits))
+              (return (call $ret (i32.const 2048) (i32.const 4)))
+            )
+          )
+          ;; op 13: leak_cas(count=n) -> [opened_count, last_err_tag]
+          (if (i32.eq (local.get $e1) (i32.const 13))
+            (then
+              (local.set $i (i32.const 0))
+              (local.set $hits (i32.const 0))
+              (block $lcd
+                (loop $lcl
+                  (br_if $lcd (i32.ge_u (local.get $i) (local.get $n)))
+                  (call $cas-new (local.get $b) (i32.const 1056) (i32.const 2) (i32.const 512))
+                  (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0))
+                    (then
+                      (local.set $hits (call $res-tag (i32.const 516)))
+                      (br $lcd)
+                    )
+                  )
+                  (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                  (br $lcl)
+                )
+              )
+              (call $bdrop (local.get $b))
+              (i32.store8 (i32.const 2048) (local.get $i))
+              (i32.store8 (i32.const 2049) (local.get $hits))
+              (return (call $ret (i32.const 2048) (i32.const 2)))
+            )
+          )
+          ;; op 14: batch.get-many(count=n, key_len=cl) -> [tag, hits]
+          (if (i32.eq (local.get $e1) (i32.const 14))
+            (then
+              (call $prep-keys (local.get $n) (local.get $cl))
+              (call $get-many (local.get $b) (i32.const 3200) (local.get $n) (i32.const 512))
+              (call $bdrop (local.get $b))
+              (local.set $pages (call $res-tag (i32.const 516)))
+              (local.set $hits (i32.const 0))
+              (if (i32.eqz (local.get $pages))
+                (then
+                  (local.set $vp (i32.load (i32.const 516)))
+                  (local.set $total (i32.load (i32.const 520)))
+                  (local.set $i (i32.const 0))
+                  (block $gmd
+                    (loop $gml
+                      (br_if $gmd (i32.ge_u (local.get $i) (local.get $total)))
+                      (if (i32.ne (i32.load8_u (i32.add (local.get $vp) (i32.add (i32.mul (local.get $i) (i32.const 20)) (i32.const {hit_check_offset})))) (i32.const 0))
+                        (then (local.set $hits (i32.add (local.get $hits) (i32.const 1))))
+                      )
+                      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                      (br $gml)
+                    )
+                  )
+                )
+              )
+              (i32.store8 (i32.const 2048) (local.get $pages))
+              (i32.store8 (i32.const 2049) (local.get $hits))
+              (return (call $ret (i32.const 2048) (i32.const 2)))
+            )
+          )
+          ;; op 15: batch.set-many(count=n, key_len=cl, val_len=vl) -> [tag]
+          (if (i32.eq (local.get $e1) (i32.const 15))
+            (then
+              (local.set $i (i32.const 0))
+              (block $smd
+                (loop $sml
+                  (br_if $smd (i32.ge_u (local.get $i) (local.get $n)))
+                  (local.set $cp (i32.add (i32.const 4096) (i32.mul (local.get $i) (i32.const 256))))
+                  (local.set $vp (i32.add (i32.const 6144) (i32.mul (local.get $i) (i32.const 256))))
+                  (memory.fill (local.get $cp) (i32.add (i32.const 97) (local.get $i)) (local.get $cl))
+                  (memory.fill (local.get $vp) (i32.add (i32.const 48) (local.get $i)) (local.get $vl))
+                  (i32.store (i32.add (i32.const 3072) (i32.mul (local.get $i) (i32.const 16))) (local.get $cp))
+                  (i32.store (i32.add (i32.const 3076) (i32.mul (local.get $i) (i32.const 16))) (local.get $cl))
+                  (i32.store (i32.add (i32.const 3080) (i32.mul (local.get $i) (i32.const 16))) (local.get $vp))
+                  (i32.store (i32.add (i32.const 3084) (i32.mul (local.get $i) (i32.const 16))) (local.get $vl))
+                  (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                  (br $sml)
+                )
+              )
+              (call $set-many (local.get $b) (i32.const 3072) (local.get $n) (i32.const 512))
+              (call $bdrop (local.get $b))
+              (i32.store8 (i32.const 2048) (call $res-tag (i32.const 516)))
+              (return (call $ret (i32.const 2048) (i32.const 1)))
+            )
+          )
+          ;; op 16: batch.delete-many(count=n, key_len=cl) -> [tag]
+          (if (i32.eq (local.get $e1) (i32.const 16))
+            (then
+              (call $prep-keys (local.get $n) (local.get $cl))
+              (call $del-many (local.get $b) (i32.const 3200) (local.get $n) (i32.const 512))
+              (call $bdrop (local.get $b))
+              (i32.store8 (i32.const 2048) (call $res-tag (i32.const 516)))
+              (return (call $ret (i32.const 2048) (i32.const 1)))
+            )
+          )
+          ;; op 17: meter_kv -> open (done), set("k1","v1"), get("k1") -> [set_tag, get_tag]
+          (if (i32.eq (local.get $e1) (i32.const 17))
+            (then
+              (call $set (local.get $b) (i32.const 1032) (i32.const 2) (i32.const 1040) (i32.const 2) (i32.const 512))
+              (local.set $pages (call $res-tag (i32.const 516)))
+              (call $get (local.get $b) (i32.const 1032) (i32.const 2) (i32.const 512))
+              (local.set $total (call $res-tag (i32.const 516)))
+              (call $bdrop (local.get $b))
+              (i32.store8 (i32.const 2048) (local.get $pages))
+              (i32.store8 (i32.const 2049) (local.get $total))
+              (return (call $ret (i32.const 2048) (i32.const 2)))
+            )
+          )
+          ;; op 18: swap_meter -> open (call 1), cas.new (call 2), swap (call 3) -> [cas_tag, swap_res, ce_disc, store_err_tag]
+          (call $cas-new (local.get $b) (i32.const 1056) (i32.const 2) (i32.const 512))
+          (local.set $pages (call $res-tag (i32.const 516)))
+          (local.set $c1 (i32.load (i32.const 516)))
+          (call $swap (local.get $c1) (i32.const 1064) (i32.const 2) (i32.const 512))
+          (call $bdrop (local.get $b))
+          (i32.store8 (i32.const 2048) (local.get $pages))
+          (i32.store8 (i32.const 2049) (i32.load8_u (i32.const 512)))
+          (i32.store8 (i32.const 2050) (i32.load8_u (i32.const 516)))
+          (i32.store8 (i32.const 2051) (i32.add (i32.load8_u (i32.const 520)) (i32.const 1)))
+          (return (call $ret (i32.const 2048) (i32.const 4)))
+        )
+      )
 
       ;; "open" (m0 == 'o' = 111)
       (if (i32.eq (local.get $m0) (i32.const 111))
@@ -745,7 +1119,13 @@ async fn wasi_keyvalue_capability_denial_missing_store_payload_and_resource_limi
 ///   - method `"spin"` (payload = count byte): calls `log` `count` times
 fn build_wasi_logging_component() -> Vec<u8> {
   let long_msg = "L".repeat(200);
-  let mem = mem_mod_wat(2, 16384, &format!(r#"(data (i32.const 1024) "ctx") (data (i32.const 1032) "hello") (data (i32.const 1040) "{long_msg}")"#));
+  let emojis = escape_wat_bytes("🚀🎉🔥".as_bytes());
+  let accents = escape_wat_bytes("éé".as_bytes());
+  let mem = mem_mod_wat(
+    2,
+    16384,
+    &format!(r#"(data (i32.const 1024) "ctx") (data (i32.const 1032) "hello") (data (i32.const 1040) "{long_msg}") (data (i32.const 1248) "{emojis}") (data (i32.const 1264) "{accents}")"#),
+  );
   let wat = format!(
     r#"(component
   (import "wasi:logging/logging@0.1.0-draft" (instance $wlog
@@ -786,6 +1166,15 @@ fn build_wasi_logging_component() -> Vec<u8> {
       (if (i32.eq (local.get $m0) (i32.const 108))
         (then
           (call $log (i32.const 2) (i32.const 0) (i32.const 0) (i32.const 1040) (i32.const 200))
+        )
+      )
+      ;; "utf8" ('u' = 117): pl==0 => empty ctx + "🚀🎉🔥" (12B); else => "🚀🎉🔥" ctx + "éé" (4B)
+      (if (i32.eq (local.get $m0) (i32.const 117))
+        (then
+          (if (i32.eqz (local.get $pl))
+            (then (call $log (i32.const 2) (i32.const 0) (i32.const 0) (i32.const 1248) (i32.const 12)))
+            (else (call $log (i32.const 2) (i32.const 1248) (i32.const 12) (i32.const 1264) (i32.const 4)))
+          )
         )
       )
       ;; "spin" ('s' = 115)
@@ -978,4 +1367,318 @@ async fn portable_wasi_http_component_with_config_kv_and_logging() {
   assert_eq!(resp.body, b"hello-wasi-cloud");
   assert_eq!(kv.get("app", "last").as_deref(), Some(&b"hello-wasi-cloud"[..]));
   assert_eq!(*logs.lock().unwrap(), vec![(WasmLogLevel::Info, "[http] hello-wasi-cloud".to_owned())]);
+}
+
+async fn kv_x(handle: &WasmPluginHandle, op: u8, store: u8, a: u8, b: u8, c: u8) -> Vec<u8> {
+  handle.call_service("s", "x", vec![op, store, a, b, c]).await.unwrap()
+}
+
+#[tokio::test]
+async fn wasi_keyvalue_quotas_enforced_and_rolled_back() {
+  // 1. Per-store key limit (max_keys_per_store = 1)
+  let kv = KvStore::new().with_max_keys_per_store(1);
+  let loader = default_loader().with_kv_store(kv.clone()).with_allowed_kv_stores(["app"]);
+  let (_c, _f, h) = load_guest_handle(&loader, "kv-q-kps", build_wasi_kv_component("0.2.0-draft2", true)).await.unwrap();
+  assert_eq!(kv_x(&h, 3, 0, b'a', 2, 2).await, vec![0]); // "aa" -> "vv" (at-limit: 1 key, 4 bytes)
+  assert_eq!((kv.total_keys(), kv.total_bytes()), (1, 4));
+  assert_eq!(kv_x(&h, 3, 0, b'b', 2, 2).await, vec![3]); // bucket.set rejected -> KvErr::Other
+  assert_eq!(kv_x(&h, 7, 0, b'c', 2, 0).await, vec![3]); // atomics.increment rejected -> KvErr::Other
+  assert_eq!(kv_x(&h, 9, 0, b'd', 2, 2).await, vec![2, 3]); // atomics.swap rejected -> CasError::StoreError(Other)
+  assert_eq!(kv_x(&h, 15, 0, 2, 1, 1).await, vec![3]); // batch.set-many rejected -> KvErr::Other
+  assert_eq!((kv.total_keys(), kv.total_bytes()), (1, 4));
+
+  // 2. Global key limit (max_total_keys = 2) across two stores
+  let kv = KvStore::new().with_max_total_keys(2);
+  let loader = default_loader().with_kv_store(kv.clone()).with_allowed_kv_stores(["app", "other"]);
+  let (_c, _f, h) = load_guest_handle(&loader, "kv-q-tk", build_wasi_kv_component("0.2.0-draft2", true)).await.unwrap();
+  assert_eq!(kv_x(&h, 3, 0, b'a', 2, 2).await, vec![0]);
+  assert_eq!(kv_x(&h, 3, 1, b'a', 2, 2).await, vec![0]); // at-limit: 2 keys, 8 bytes
+  assert_eq!((kv.total_keys(), kv.total_bytes()), (2, 8));
+  assert_eq!(kv_x(&h, 3, 0, b'b', 2, 2).await, vec![3]);
+  assert_eq!(kv_x(&h, 7, 0, b'c', 2, 0).await, vec![3]);
+  assert_eq!(kv_x(&h, 9, 0, b'd', 2, 2).await, vec![2, 3]);
+  assert_eq!(kv_x(&h, 15, 0, 2, 1, 1).await, vec![3]);
+  assert_eq!((kv.total_keys(), kv.total_bytes()), (2, 8));
+
+  // 3. Per-store byte limit (max_bytes_per_store = 6)
+  let kv = KvStore::new().with_max_bytes_per_store(6);
+  let loader = default_loader().with_kv_store(kv.clone()).with_allowed_kv_stores(["app"]);
+  let (_c, _f, h) = load_guest_handle(&loader, "kv-q-bps", build_wasi_kv_component("0.2.0-draft2", true)).await.unwrap();
+  assert_eq!(kv_x(&h, 3, 0, b'a', 2, 4).await, vec![0]); // "aa" -> 4B (at-limit: 6 bytes)
+  assert_eq!((kv.total_keys(), kv.total_bytes()), (1, 6));
+  assert_eq!(kv_x(&h, 3, 0, b'a', 2, 5).await, vec![3]); // 7B > 6B
+  assert_eq!(kv_x(&h, 9, 0, b'a', 2, 5).await, vec![2, 3]); // CAS 7B > 6B
+  assert_eq!(kv_x(&h, 15, 0, 1, 2, 5).await, vec![3]); // batch.set-many 7B > 6B
+  kv.set("app".to_owned(), "aa".to_owned(), b"9999".to_vec(), None).unwrap();
+  assert_eq!(kv_x(&h, 7, 0, b'a', 2, 0).await, vec![3]); // increment 9999 -> 10000 (7B > 6B)
+  assert_eq!((kv.total_keys(), kv.total_bytes()), (1, 6));
+  assert_eq!(kv.get("app", "aa").as_deref(), Some(&b"9999"[..]));
+
+  // 4. Global byte limit (max_total_bytes = 10) across two stores
+  let kv = KvStore::new().with_max_total_bytes(10);
+  kv.set("other".to_owned(), "o1".to_owned(), b"1234".to_vec(), None).unwrap(); // 6 bytes
+  let loader = default_loader().with_kv_store(kv.clone()).with_allowed_kv_stores(["app", "other"]);
+  let (_c, _f, h) = load_guest_handle(&loader, "kv-q-tb", build_wasi_kv_component("0.2.0-draft2", true)).await.unwrap();
+  assert_eq!(kv_x(&h, 3, 0, b'a', 2, 2).await, vec![0]); // +4B = 10B (at-limit)
+  assert_eq!((kv.total_keys(), kv.total_bytes()), (2, 10));
+  assert_eq!(kv_x(&h, 3, 0, b'a', 2, 3).await, vec![3]); // 11B > 10B
+  assert_eq!(kv_x(&h, 9, 0, b'a', 2, 3).await, vec![2, 3]);
+  assert_eq!(kv_x(&h, 15, 0, 1, 2, 3).await, vec![3]);
+  kv.set("app".to_owned(), "aa".to_owned(), b"99".to_vec(), None).unwrap();
+  assert_eq!(kv_x(&h, 7, 0, b'a', 2, 0).await, vec![3]); // 99 -> 100 (11B > 10B)
+  assert_eq!((kv.total_keys(), kv.total_bytes()), (2, 10));
+  assert_eq!(kv.get("app", "aa").as_deref(), Some(&b"99"[..]));
+
+  // 5. Batch item limit (max_batch_items = 2)
+  let kv = KvStore::new().with_max_batch_items(2);
+  let loader = default_loader().with_kv_store(kv.clone()).with_allowed_kv_stores(["app"]);
+  let (_c, _f, h) = load_guest_handle(&loader, "kv-q-bi", build_wasi_kv_component("0.2.0-draft2", true)).await.unwrap();
+  assert_eq!(kv_x(&h, 15, 0, 2, 1, 1).await, vec![0]); // at-limit: 2 items
+  assert_eq!((kv.total_keys(), kv.total_bytes()), (2, 4));
+  assert_eq!(kv_x(&h, 15, 0, 3, 1, 1).await, vec![3]); // 3 > 2 rejected, store unchanged
+  assert_eq!((kv.total_keys(), kv.total_bytes()), (2, 4));
+  assert_eq!(kv_x(&h, 14, 0, 2, 1, 0).await, vec![0, 2]); // get-many 2 items Ok
+  assert_eq!(kv_x(&h, 14, 0, 3, 1, 0).await[0], 3); // get-many 3 items Err
+  assert_eq!(kv_x(&h, 16, 0, 3, 1, 0).await, vec![3]); // delete-many 3 items Err, store unchanged
+  assert_eq!((kv.total_keys(), kv.total_bytes()), (2, 4));
+  assert_eq!(kv_x(&h, 16, 0, 2, 1, 0).await, vec![0]); // delete-many 2 items Ok
+  assert_eq!(kv.total_keys(), 0);
+}
+
+#[tokio::test]
+async fn wasi_keyvalue_batch_and_cursor_boundaries_draft_and_draft2() {
+  for (ver, is_draft2) in [("0.2.0-draft", false), ("0.2.0-draft2", true)] {
+    // 1. Payload caps with max_payload_bytes = 12
+    let kv = KvStore::new().with_max_batch_items(2);
+    let limits = WasmResourceLimits { max_payload_bytes: 12, ..WasmResourceLimits::default() };
+    let loader = permissive_loader(limits).with_kv_store(kv.clone()).with_allowed_kv_stores(["app"]);
+    let (_c, _f, h) = load_guest_handle(&loader, "kv-batch-cap", build_wasi_kv_component(ver, is_draft2)).await.unwrap();
+
+    // list-keys cursor: at-limit (12B) succeeds, oversized (13B) -> KvErr::Other
+    assert_eq!(kv_x(&h, 6, 0, b'k', 12, 0).await[0], 0, "{ver} at-limit cursor");
+    assert_eq!(kv_x(&h, 6, 0, b'k', 13, 0).await[0], 3, "{ver} oversized cursor");
+
+    // list_keys_page single-key: 9B key => 1 + (1+9) + 1 = 12B (at-limit Ok); 10B key => 13B > 12B (Err)
+    kv.set("app".to_owned(), "a".repeat(9), b"x".to_vec(), None).unwrap();
+    assert_eq!(kv_x(&h, 6, 0, 0, 0, 0).await, vec![0, 1, 0], "{ver} single key at-limit");
+    kv.delete("app", &"a".repeat(9));
+    kv.set("app".to_owned(), "a".repeat(10), b"x".to_vec(), None).unwrap();
+    assert_eq!(kv_x(&h, 6, 0, 0, 0, 0).await[0], 3, "{ver} single key overflow");
+    kv.delete("app", &"a".repeat(10));
+
+    // list_keys_page key+cursor overflow: "aaaaaaaa" (8B) fits alone (11B<=12B), but with second key "b" cursor fails (20B>12B)
+    kv.set("app".to_owned(), "a".repeat(8), b"x".to_vec(), None).unwrap();
+    kv.set("app".to_owned(), "b".to_owned(), b"x".to_vec(), None).unwrap();
+    assert_eq!(kv_x(&h, 6, 0, 0, 0, 0).await[0], 3, "{ver} key+cursor overflow");
+    kv.delete("app", &"a".repeat(8));
+    kv.delete("app", "b");
+
+    // check_keys_payload on get-many & delete-many: single key > 12B, cumulative 2*7=14B > 12B, at-limit 2*6=12B Ok
+    assert_eq!(kv_x(&h, 14, 0, 1, 13, 0).await[0], 3, "{ver} get-many single key");
+    assert_eq!(kv_x(&h, 14, 0, 2, 7, 0).await[0], 3, "{ver} get-many cumulative keys");
+    assert_eq!(kv_x(&h, 14, 0, 2, 6, 0).await, vec![0, 0], "{ver} get-many cumulative at-limit");
+    assert_eq!(kv_x(&h, 16, 0, 1, 13, 0).await, vec![3], "{ver} delete-many single key");
+    assert_eq!(kv_x(&h, 16, 0, 2, 7, 0).await, vec![3], "{ver} delete-many cumulative keys");
+    assert_eq!(kv_x(&h, 16, 0, 2, 6, 0).await, vec![0], "{ver} delete-many cumulative at-limit");
+
+    // get_many_bounded output cap: ["a","b"] -> 1 + (2+4) + (2+3) = 12B (Ok); 1 + (2+5) + (2+5) = 15B > 12B (Err)
+    kv.set("app".to_owned(), "a".to_owned(), b"1234".to_vec(), None).unwrap();
+    kv.set("app".to_owned(), "b".to_owned(), b"567".to_vec(), None).unwrap();
+    assert_eq!(kv_x(&h, 14, 0, 2, 1, 0).await, vec![0, 2], "{ver} get-many output at-limit");
+    kv.set("app".to_owned(), "a".to_owned(), b"12345".to_vec(), None).unwrap();
+    kv.set("app".to_owned(), "b".to_owned(), b"67890".to_vec(), None).unwrap();
+    assert_eq!(kv_x(&h, 14, 0, 2, 1, 0).await[0], 3, "{ver} get-many output overflow");
+    kv.delete("app", "a");
+    kv.delete("app", "b");
+
+    // set-many: single key > 12, single val > 12, cumulative 2*(3+4)=14 > 12 (store unchanged), at-limit 2*(3+3)=12 Ok
+    assert_eq!(kv_x(&h, 15, 0, 1, 13, 1).await, vec![3], "{ver} set-many single key");
+    assert_eq!(kv_x(&h, 15, 0, 1, 1, 13).await, vec![3], "{ver} set-many single val");
+    assert_eq!(kv_x(&h, 15, 0, 2, 3, 4).await, vec![3], "{ver} set-many cumulative overflow");
+    assert_eq!(kv.total_keys(), 0);
+    assert_eq!(kv_x(&h, 15, 0, 2, 3, 3).await, vec![0], "{ver} set-many cumulative at-limit");
+    assert_eq!(kv.total_keys(), 2);
+
+    // max_batch_items = 2 cap on both draft and draft2
+    assert_eq!(kv_x(&h, 14, 0, 3, 1, 0).await[0], 3, "{ver} get-many item cap");
+    assert_eq!(kv_x(&h, 15, 0, 3, 1, 1).await, vec![3], "{ver} set-many item cap");
+    assert_eq!(kv_x(&h, 16, 0, 3, 1, 0).await, vec![3], "{ver} delete-many item cap");
+    assert_eq!(kv.total_keys(), 2);
+  }
+}
+
+#[tokio::test]
+async fn wasi_keyvalue_atomics_cas_boundaries_and_handle_cleanup() {
+  // 1. Payload limits on cas.new (key & existing value), swap (replacement value), and concurrent oversized overwrite
+  let kv = KvStore::new();
+  let limits = WasmResourceLimits { max_payload_bytes: 16, ..WasmResourceLimits::default() };
+  let loader = permissive_loader(limits).with_kv_store(kv.clone()).with_allowed_kv_stores(["app"]);
+  let (_c, _f, h) = load_guest_handle(&loader, "kv-cas-cap", build_wasi_kv_component("0.2.0-draft2", true)).await.unwrap();
+
+  // cas.new oversized key (17 > 16) vs at-limit (16)
+  assert_eq!(kv_x(&h, 8, 0, b'k', 17, 0).await, vec![3]);
+  assert_eq!(kv_x(&h, 8, 0, b'k', 16, 0).await, vec![0]);
+
+  // cas.new oversized existing value (64 > 16)
+  assert_eq!(kv_x(&h, 8, 0, b'b', 1, 0).await, vec![0]); // sanity: "b" missing -> Ok
+  kv.set("app".to_owned(), "bb".to_owned(), vec![b'z'; 64], None).unwrap();
+  assert_eq!(kv_x(&h, 8, 0, b'b', 2, 0).await, vec![3]);
+
+  // swap oversized replacement value (17 > 16) -> CasError::StoreError(Other), store unchanged
+  kv.set("app".to_owned(), "cc".to_owned(), b"v1".to_vec(), None).unwrap();
+  assert_eq!(kv_x(&h, 9, 0, b'c', 2, 17).await, vec![2, 3]);
+  assert_eq!(kv.get("app", "cc").as_deref(), Some(&b"v1"[..]));
+
+  // Concurrent delete race: cas.new -> delete -> swap => CasFailed, current() == Ok(None), retry swap => Ok
+  assert_eq!(kv_x(&h, 12, 0, b'c', 2, 4).await, vec![1, 0, 0, 0]);
+  assert_eq!(kv.get("app", "cc").as_deref(), Some(&b"vvvv"[..]));
+
+  // Concurrent oversized overwrite: cas_save -> host overwrites with 64B -> swap => CasError::StoreError(Other)
+  assert_eq!(kv_x(&h, 10, 0, b'c', 2, 0).await, vec![0]);
+  kv.set("app".to_owned(), "cc".to_owned(), vec![b'x'; 64], None).unwrap();
+  assert_eq!(kv_x(&h, 11, 0, 0, 0, 4).await, vec![2, 3]);
+
+  // 2. cas.new max_wasi_resources exhaustion (1 bucket + 2 cas = 3, 3rd cas fails with Error::Other)
+  let limits_res = WasmResourceLimits { max_wasi_resources: 3, ..WasmResourceLimits::default() };
+  let loader_res = permissive_loader(limits_res).with_kv_store(KvStore::new()).with_allowed_kv_stores(["app"]);
+  let (_c2, _f2, h2) = load_guest_handle(&loader_res, "kv-cas-res", build_wasi_kv_component("0.2.0-draft2", true)).await.unwrap();
+  assert_eq!(kv_x(&h2, 13, 0, 5, 0, 0).await, vec![2, 3]);
+
+  // 3. atomics.swap handle cleanup under max_host_calls (max_wasi_resources = 2, max_host_calls = Some(2))
+  let limits_meter = WasmResourceLimits { max_wasi_resources: 2, max_host_calls: Some(2), ..WasmResourceLimits::default() };
+  let loader_meter = permissive_loader(limits_meter).with_kv_store(KvStore::new()).with_allowed_kv_stores(["app"]);
+  let (_c3, _f3, h3) = load_guest_handle(&loader_meter, "kv-cas-meter", build_wasi_kv_component("0.2.0-draft2", true)).await.unwrap();
+  // open (call 1) + cas.new (call 2) Ok; swap (call 3) fails with StoreError(Other) and deletes cas from wasi_table
+  assert_eq!(kv_x(&h3, 18, 0, 0, 0, 0).await, vec![0, 1, 0, 3]);
+  // Subsequent invocation can still open (res 1/2) + cas.new (res 2/2), proving the failed swap did not leak the cas handle
+  assert_eq!(kv_x(&h3, 8, 0, b'c', 2, 0).await, vec![0]);
+}
+
+#[tokio::test]
+async fn wasi_config_and_keyvalue_input_limits_increment_errors_and_metering() {
+  // 1. wasi:config oversized get key, multi-entry cumulative get-all overflow, and max_host_calls
+  let key_ok = "k".repeat(96);
+  let vars = VariablesStore::new();
+  vars.set(key_ok.clone(), "ok");
+  let limits_cfg = WasmResourceLimits { max_payload_bytes: 96, ..WasmResourceLimits::default() };
+  let loader_cfg = permissive_loader(limits_cfg).with_variables_store(vars).with_allowed_variables([key_ok.clone()]);
+  let (_c, _f, h_cfg) = load_guest_handle(&loader_cfg, "cfg-key-lim", build_wasi_config_component("0.2.0-rc.1")).await.unwrap();
+  assert_eq!(h_cfg.call_service("s", "get_n", vec![96]).await.unwrap(), b"\x01ok");
+  let over_key = h_cfg.call_service("s", "get_n", vec![97]).await.unwrap();
+  assert_eq!(over_key[0], 2);
+  assert!(String::from_utf8_lossy(&over_key[1..]).contains("config key (97 bytes) exceeds maximum allowed"));
+
+  // Multi-entry cumulative get-all: "a1" (52B) + "a2" (52B) = 104B; fails at 96B (each get succeeds), passes at 104B (at-limit)
+  let vars_sum = VariablesStore::new();
+  vars_sum.set("a1", "a".repeat(50)); // 52B <= 96B
+  vars_sum.set("a2", "b".repeat(50)); // 52B <= 96B; sum = 104B > 96B
+  let loader_sum_err = permissive_loader(WasmResourceLimits { max_payload_bytes: 96, ..WasmResourceLimits::default() }).with_variables_store(vars_sum.clone()).with_allowed_variables(["a1", "a2"]);
+  let (_c2, _f2, h_sum_err) = load_guest_handle(&loader_sum_err, "cfg-sum-err", build_wasi_config_component("0.2.0-rc.1")).await.unwrap();
+  assert_eq!(h_sum_err.call_service("s", "get", b"a1".to_vec()).await.unwrap()[0], 1);
+  assert_eq!(h_sum_err.call_service("s", "get", b"a2".to_vec()).await.unwrap()[0], 1);
+  let sum_err = h_sum_err.call_service("s", "get_all", Vec::new()).await.unwrap();
+  assert_eq!(sum_err[0], 2);
+  assert!(String::from_utf8_lossy(&sum_err[1..]).contains("config get-all payload (104 bytes) exceeds maximum allowed (96 bytes)"));
+
+  let loader_sum_ok = permissive_loader(WasmResourceLimits { max_payload_bytes: 128, ..WasmResourceLimits::default() }).with_variables_store(vars_sum.clone()).with_allowed_variables(["a1", "a2"]);
+  let (_c3, _f3, h_sum_ok) = load_guest_handle(&loader_sum_ok, "cfg-sum-ok", build_wasi_config_component("0.2.0-rc.1")).await.unwrap();
+  let sum_ok = h_sum_ok.call_service("s", "get_all", Vec::new()).await.unwrap();
+  assert_eq!((sum_ok[0], sum_ok[1]), (1, 2));
+
+  // wasi:config max_host_calls: get succeeds on 1st call, get-all fails on 2nd call; max_host_calls=0 rejects get
+  let loader_cfg_cap = permissive_loader(WasmResourceLimits { max_host_calls: Some(1), ..WasmResourceLimits::default() }).with_variables_store(vars_sum.clone()).with_allowed_variables(["a1", "a2"]);
+  let (_c4, _f4, h_cfg_cap) = load_guest_handle(&loader_cfg_cap, "cfg-calls", build_wasi_config_component("0.2.0-rc.1")).await.unwrap();
+  let metered = h_cfg_cap.call_service("s", "get2", b"a1".to_vec()).await.unwrap();
+  assert_eq!((metered[0], metered[1]), (0, 1));
+  assert!(String::from_utf8_lossy(&metered[2..]).contains("host call limit exceeded"));
+
+  let loader_cfg_zero = permissive_loader(WasmResourceLimits { max_host_calls: Some(0), ..WasmResourceLimits::default() }).with_variables_store(vars_sum).with_allowed_variables(["a1"]);
+  let (_c4b, _f4b, h_cfg_zero) = load_guest_handle(&loader_cfg_zero, "cfg-calls0", build_wasi_config_component("0.2.0-rc.1")).await.unwrap();
+  let metered0 = h_cfg_zero.call_service("s", "get", b"a1".to_vec()).await.unwrap();
+  assert_eq!(metered0[0], 2);
+  assert!(String::from_utf8_lossy(&metered0[1..]).contains("host call limit exceeded"));
+
+  // 2. wasi:keyvalue oversized open identifier and oversized keys across bucket.{get,set,delete,exists} & atomics.increment
+  let kv = KvStore::new();
+  let id_ok = "s".repeat(16);
+  let loader_kv = permissive_loader(WasmResourceLimits { max_payload_bytes: 16, ..WasmResourceLimits::default() }).with_kv_store(kv.clone()).with_allowed_kv_stores(["app", id_ok.as_str()]);
+  let (_c5, _f5, h_kv) = load_guest_handle(&loader_kv, "kv-in-lim", build_wasi_kv_component("0.2.0-draft2", true)).await.unwrap();
+  assert_eq!(kv_x(&h_kv, 1, 0, b's', 16, 0).await, vec![0]); // open at-limit
+  assert_eq!(kv_x(&h_kv, 1, 0, b's', 17, 0).await, vec![3]); // open oversized
+  for op in [2u8, 3, 4, 5, 7] {
+    assert_eq!(kv_x(&h_kv, op, 0, b'k', 16, 1).await[0], 0, "op {op} at-limit key should succeed");
+    assert_eq!(kv_x(&h_kv, op, 0, b'k', 17, 1).await[0], 3, "op {op} oversized key should fail");
+  }
+
+  // 3. atomics.increment i64 overflow & non-integer (invalid UTF-8 and non-numeric) errors
+  let kv_inc = KvStore::new();
+  kv_inc.set("app".to_owned(), "mm".to_owned(), i64::MAX.to_string().into_bytes(), None).unwrap();
+  kv_inc.set("app".to_owned(), "uu".to_owned(), vec![0xff, 0xfe], None).unwrap();
+  kv_inc.set("app".to_owned(), "nn".to_owned(), b"not-an-int".to_vec(), None).unwrap();
+  let loader_inc = default_loader().with_kv_store(kv_inc.clone()).with_allowed_kv_stores(["app"]);
+  let (_c6, _f6, h_inc) = load_guest_handle(&loader_inc, "kv-inc-err", build_wasi_kv_component("0.2.0-draft2", true)).await.unwrap();
+  assert_eq!(kv_x(&h_inc, 7, 0, b'm', 2, 0).await, vec![3]); // i64::MAX + 1 overflow
+  assert_eq!(kv_x(&h_inc, 7, 0, b'u', 2, 0).await, vec![3]); // invalid UTF-8
+  assert_eq!(kv_x(&h_inc, 7, 0, b'n', 2, 0).await, vec![3]); // non-numeric UTF-8
+  assert_eq!(kv_inc.get("app", "mm").as_deref(), Some(i64::MAX.to_string().as_bytes()));
+
+  // 4. wasi:keyvalue max_host_calls = Some(2): open (1) + set (2) succeed, get (3) fails with Error::Other
+  let loader_kv_cap = permissive_loader(WasmResourceLimits { max_host_calls: Some(2), ..WasmResourceLimits::default() }).with_kv_store(KvStore::new()).with_allowed_kv_stores(["app"]);
+  let (_c7, _f7, h_kv_cap) = load_guest_handle(&loader_kv_cap, "kv-calls", build_wasi_kv_component("0.2.0-draft2", true)).await.unwrap();
+  assert_eq!(kv_x(&h_kv_cap, 17, 0, 0, 0, 0).await, vec![0, 3]);
+}
+
+#[tokio::test]
+async fn wasi_logging_missing_sink_zero_bounds_tighter_bound_and_utf8_truncation() {
+  let wasm = build_wasi_logging_component();
+
+  // 1. Missing log_sink completes as a clean no-op
+  let (_c0, _f0, h_none) = load_guest_handle(&default_loader(), "log-none", wasm.clone()).await.unwrap();
+  h_none.call_service("s", "all", Vec::new()).await.unwrap();
+  h_none.call_service("s", "long", Vec::new()).await.unwrap();
+
+  // 2. max_bytes == 0 via zero max_stdio_line_bytes or zero max_payload_bytes
+  for limits in [
+    WasmResourceLimits { max_stdio_line_bytes: 0, max_payload_bytes: 64, ..WasmResourceLimits::default() },
+    WasmResourceLimits { max_stdio_line_bytes: 64, max_payload_bytes: 0, ..WasmResourceLimits::default() },
+  ] {
+    let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap = Arc::clone(&logs);
+    let loader = permissive_loader(limits).with_log_sink(Arc::new(move |_, _, m| cap.lock().unwrap().push(m.to_owned())));
+    let (_c, _f, h) = load_guest_handle(&loader, "log-zero", wasm.clone()).await.unwrap();
+    h.call_service("s", "all", Vec::new()).await.unwrap();
+    assert!(logs.lock().unwrap().is_empty(), "zero max_bytes must drop all log entries");
+  }
+
+  // 3. Tighter-bound selection: min(max_stdio_line_bytes, max_payload_bytes) in both directions
+  for (stdio, payload) in [(10usize, 32usize), (32usize, 10usize)] {
+    let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap = Arc::clone(&logs);
+    let limits = WasmResourceLimits { max_stdio_line_bytes: stdio, max_payload_bytes: payload, ..WasmResourceLimits::default() };
+    let loader = permissive_loader(limits).with_log_sink(Arc::new(move |_, _, m| cap.lock().unwrap().push(m.to_owned())));
+    let (_c, _f, h) = load_guest_handle(&loader, "log-min", wasm.clone()).await.unwrap();
+    h.call_service("s", "long", Vec::new()).await.unwrap();
+    let captured = logs.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].len(), 10, "expected min({stdio}, {payload}) == 10");
+  }
+
+  // 4. Multi-byte UTF-8 floor_char_boundary truncation for empty-context and oversized-context logs
+  for (max_bytes, with_ctx, expected) in [
+    (5usize, false, "🚀"),        // "🚀🎉🔥" (12B) sliced at 5 -> 4B
+    (8usize, false, "🚀🎉"),      // at-limit 8B
+    (4usize, true, "["),          // "[🚀] éé" sliced at 4 -> 1B (mid-emoji)
+    (6usize, true, "[🚀]"),       // "[🚀] éé" sliced at 6 -> 6B
+    (8usize, true, "[🚀"),        // "[🚀🎉] éé" sliced at 8 -> 5B (mid-emoji)
+    (16usize, true, "[🚀🎉🔥] "), // "[🚀🎉🔥] éé" sliced at 16 -> 15B (mid-accent)
+  ] {
+    let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap = Arc::clone(&logs);
+    let limits = WasmResourceLimits { max_stdio_line_bytes: max_bytes, max_payload_bytes: 64, ..WasmResourceLimits::default() };
+    let loader = permissive_loader(limits).with_log_sink(Arc::new(move |_, _, m| cap.lock().unwrap().push(m.to_owned())));
+    let (_c, _f, h) = load_guest_handle(&loader, "log-utf8", wasm.clone()).await.unwrap();
+    let payload = if with_ctx { vec![1] } else { Vec::new() };
+    h.call_service("s", "utf8", payload).await.unwrap();
+    assert_eq!(*logs.lock().unwrap(), vec![expected.to_owned()], "max_bytes={max_bytes} with_ctx={with_ctx}");
+  }
 }
