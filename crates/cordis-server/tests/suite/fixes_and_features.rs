@@ -72,24 +72,27 @@ fn server_config_schema_matches_serde_and_rejects_invalid_and_phantom_fields() {
   ]);
   assert!(schema.validate(&valid_unlimited).is_ok(), "valid Unlimited config must pass: {:?}", schema.validate(&valid_unlimited));
 
-  // Invalid / lowercase / phantom fields must fail validation
+  // Invalid / lowercase / phantom fields must fail validation with field- and constraint-specific errors
   let invalid_cases = [
-    ("lowercase error_format json", cfg_obj(vec![("error_format", ConfigValue::String("json".into()))])),
-    ("lowercase error_format legacy", cfg_obj(vec![("error_format", ConfigValue::String("legacy".into()))])),
-    ("old error_format html", cfg_obj(vec![("error_format", ConfigValue::String("html".into()))])),
-    ("bool force_close_connections", cfg_obj(vec![("force_close_connections", ConfigValue::Bool(true))])),
-    ("lowercase force_close_connections", cfg_obj(vec![("force_close_connections", ConfigValue::String("idle".into()))])),
-    ("bare integer body_limit", cfg_obj(vec![("body_limit", ConfigValue::Int(1024))])),
-    ("lowercase Unlimited body_limit", cfg_obj(vec![("body_limit", ConfigValue::String("unlimited".into()))])),
-    ("negative Bytes body_limit", cfg_obj(vec![("body_limit", cfg_obj(vec![("Bytes", ConfigValue::Int(-1))]))])),
-    ("phantom health", cfg_obj(vec![("health", cfg_obj(vec![]))])),
-    ("phantom max_payload", cfg_obj(vec![("max_payload", ConfigValue::Int(1024))])),
-    ("phantom heartbeat_interval_ms", cfg_obj(vec![("heartbeat_interval_ms", ConfigValue::Int(1000))])),
-    ("phantom heartbeat_timeout_ms", cfg_obj(vec![("heartbeat_timeout_ms", ConfigValue::Int(1000))])),
-    ("non-bool expose_internal_errors", cfg_obj(vec![("expose_internal_errors", ConfigValue::String("yes".into()))])),
+    ("lowercase error_format json", cfg_obj(vec![("error_format", ConfigValue::String("json".into()))]), "error_format", "Legacy"),
+    ("lowercase error_format legacy", cfg_obj(vec![("error_format", ConfigValue::String("legacy".into()))]), "error_format", "Legacy"),
+    ("old error_format html", cfg_obj(vec![("error_format", ConfigValue::String("html".into()))]), "error_format", "ProblemDetails"),
+    ("bool force_close_connections", cfg_obj(vec![("force_close_connections", ConfigValue::Bool(true))]), "force_close_connections", "expected"),
+    ("lowercase force_close_connections", cfg_obj(vec![("force_close_connections", ConfigValue::String("idle".into()))]), "force_close_connections", "Idle"),
+    ("bare integer body_limit", cfg_obj(vec![("body_limit", ConfigValue::Int(1024))]), "body_limit", "expected"),
+    ("lowercase Unlimited body_limit", cfg_obj(vec![("body_limit", ConfigValue::String("unlimited".into()))]), "body_limit", "Unlimited"),
+    ("negative Bytes body_limit", cfg_obj(vec![("body_limit", cfg_obj(vec![("Bytes", ConfigValue::Int(-1))]))]), "body_limit", "Bytes"),
+    ("phantom health", cfg_obj(vec![("health", cfg_obj(vec![]))]), "health", "unknown"),
+    ("phantom max_payload", cfg_obj(vec![("max_payload", ConfigValue::Int(1024))]), "max_payload", "unknown"),
+    ("phantom heartbeat_interval_ms", cfg_obj(vec![("heartbeat_interval_ms", ConfigValue::Int(1000))]), "heartbeat_interval_ms", "unknown"),
+    ("phantom heartbeat_timeout_ms", cfg_obj(vec![("heartbeat_timeout_ms", ConfigValue::Int(1000))]), "heartbeat_timeout_ms", "unknown"),
+    ("non-bool expose_internal_errors", cfg_obj(vec![("expose_internal_errors", ConfigValue::String("yes".into()))]), "expose_internal_errors", "boolean"),
   ];
-  for (label, bad) in invalid_cases {
-    assert!(schema.validate(&bad).is_err(), "expected schema validation failure for {label}");
+  for (label, bad, expected_field, expected_constraint) in invalid_cases {
+    let err = schema.validate(&bad).expect_err(&format!("expected schema validation failure for {label}"));
+    let rendered = err.to_string();
+    assert!(err.path.contains(expected_field) || rendered.contains(expected_field), "expected error for {label} to mention field {expected_field:?}, got: {rendered:?}");
+    assert!(rendered.to_ascii_lowercase().contains(&expected_constraint.to_ascii_lowercase()), "expected error for {label} to mention constraint {expected_constraint:?}, got: {rendered:?}");
   }
 
   // Postcard wire round-trip of ServerConfig::default()
@@ -472,6 +475,48 @@ async fn request_decompression_codecs_extractors_stacked_overrides_and_security_
   let r_dis = send(&srv2, TestRequest::post("/only-gz").header("content-encoding", "br").body(br_body)).await;
   assert_eq!((r_dis.status, r_dis.header("accept-encoding").as_deref()), (415, Some("gzip")));
   dispose(&ctx2).await;
+}
+
+#[cfg(feature = "compression")]
+#[tokio::test]
+async fn request_decompression_rejects_forged_zstd_frame_content_size_without_oom() {
+  let (ctx, srv) = start_with(|c| {
+    c.compression = cordis_server::CompressionConfig::disabled();
+    c.body_limit = BodyLimit::Bytes(64 * 1024);
+  })
+  .await;
+
+  srv.handle(&ctx, "POST", "/bounded", |body: Bytes| async move { body }).unwrap();
+  srv
+    .on_with_options(&ctx, "POST", "/tiny", RouteOptions::new().with_body_limit(BodyLimit::Bytes(128)), |req, res| async move {
+      let data = req.body_bytes().await?;
+      res.bytes(data);
+      Ok(())
+    })
+    .unwrap();
+
+  // Crafted 14-byte Zstd frame (RFC 8878):
+  //   [0..4]   magic = 0xFD2FB528 (LE)
+  //   [4]      FHD = 0xA0 (Single_Segment_Flag=1, Frame_Content_Size_Flag=2 => 4-byte FCS)
+  //   [5..9]   forged Frame_Content_Size = 1 GiB (0x4000_0000 LE)
+  //   [9..12]  Block_Header = Last_Block=1, Raw_Block=0, Block_Size=2 (0x000011 LE)
+  //   [12..14] 2-byte raw block payload
+  let mut forged_zstd = Vec::with_capacity(14);
+  forged_zstd.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
+  forged_zstd.push(0xA0);
+  forged_zstd.extend_from_slice(&(1u32 << 30).to_le_bytes());
+  forged_zstd.extend_from_slice(&[0x11, 0x00, 0x00]);
+  forged_zstd.extend_from_slice(b"hi");
+  assert_eq!(forged_zstd.len(), 14);
+
+  for path in ["/bounded", "/tiny"] {
+    let r = send(&srv, TestRequest::post(path).header("content-encoding", "zstd").body(forged_zstd.clone())).await;
+    assert!(matches!(r.status, 400 | 413), "expected 413 or 400 for forged zstd Frame_Content_Size on {path}, got {} ({})", r.status, r.text());
+    let body = r.text();
+    assert!(body.contains("PAYLOAD_TOO_LARGE") || body.contains("INVALID_CONTENT_ENCODING"), "unexpected error body on {path}: {body}");
+  }
+
+  dispose(&ctx).await;
 }
 
 // ============================================================================
