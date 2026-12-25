@@ -39,7 +39,7 @@ async fn mount_settle(ctx: &Context, loader: &WasmPluginLoader, name: &str, wasm
   let c_opts = manifest.clone().map(opts_manifest).unwrap_or_default();
   let compiled = compile_bytes(loader, name, wasm, c_opts).await.unwrap();
   let comp = loader.into_component(compiled, ComponentOptions { inject, manifest, observer: None }).unwrap();
-  let fiber = ctx.components().use_component_with(comp, Arc::new(cfg), FiberOptions::default()).unwrap();
+  let fiber = ctx.use_component_with(comp, Arc::new(cfg), FiberOptions::default()).unwrap();
   let snap = fiber.settle().await;
   (fiber, snap)
 }
@@ -280,7 +280,6 @@ async fn isolates_traps_fuel_memory_stack_and_epoch_timeouts_while_sibling_runs(
   let error_events = Arc::new(AtomicUsize::new(0));
   let ee = Arc::clone(&error_events);
   let _sub = ctx
-    .components()
     .on_error(move |_| {
       ee.fetch_add(1, Ordering::SeqCst);
       Ok(())
@@ -321,7 +320,7 @@ async fn isolates_traps_fuel_memory_stack_and_epoch_timeouts_while_sibling_runs(
   let loop_comp = epoch_loader
     .into_component(compile_bytes(&epoch_loader, "epoch-timeout-loop", common::build_infinite_loop_plugin_wasm(), CompileOptions::default()).await.unwrap(), ComponentOptions::default())
     .unwrap();
-  let ep_fiber = ctx.components().use_component_with(loop_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  let ep_fiber = ctx.use_component_with(loop_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   let ep_snap = tokio::time::timeout(Duration::from_secs(5), ep_fiber.settle()).await.expect("epoch ticker timeout");
   assert_failed_contains(ep_snap, &["epoch-timeout-loop", "apply", "epoch interrupted", "3 ticks"]);
 
@@ -333,7 +332,7 @@ async fn isolates_traps_fuel_memory_stack_and_epoch_timeouts_while_sibling_runs(
   let def_comp = def_epoch_loader
     .into_component(compile_bytes(&def_epoch_loader, "default-epoch-loop", common::build_infinite_loop_plugin_wasm(), CompileOptions::default()).await.unwrap(), ComponentOptions::default())
     .unwrap();
-  let def_fiber = ctx.components().use_component_with(def_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  let def_fiber = ctx.use_component_with(def_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_failed_contains(tokio::time::timeout(Duration::from_secs(3), def_fiber.settle()).await.unwrap(), &["epoch"]);
 
   // Healthy sibling stayed Active and responsive throughout all faults.
@@ -441,7 +440,7 @@ async fn cooperative_yields_allow_sibling_progress_in_epoch_and_fuel_modes() {
         yield_to_run_queue().await;
       }
     });
-    let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+    let fiber = ctx.use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
     let snap = tokio::time::timeout(Duration::from_secs(5), fiber.settle()).await.unwrap();
     done.store(true, Ordering::Release);
     sibling.await.unwrap();
@@ -484,7 +483,7 @@ async fn enforces_event_hop_payload_subscription_caps_queue_overflow_and_trap_re
   let hop_warned = hop_warn_n.notified();
   tokio::pin!(hop_warned);
   hop_warned.as_mut().enable();
-  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:bounce".into(), payload: Arc::from([1u8, 2, 3]), hops: 0 }).unwrap();
+  ctx.emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:bounce".into(), payload: Arc::from([1u8, 2, 3]), hops: 0 }).unwrap();
   common::wait_until(&bounce_n, Duration::from_secs(2), "4 bounce deliveries", || bounces.load(Ordering::SeqCst) >= 4).await;
   tokio::time::timeout(Duration::from_secs(2), hop_warned).await.expect("hop limit warning after 4th bounce");
   assert_eq!(bounces.load(Ordering::SeqCst), 4);
@@ -563,10 +562,10 @@ async fn enforces_event_hop_payload_subscription_caps_queue_overflow_and_trap_re
   let q_loader =
     WasmPluginLoader::new(WasmResourceLimits { event_queue_capacity: 2, ..Default::default() }).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_events(["topic:burst"]);
   let (f_q, _) = mount_active(&ctx, &q_loader, "burst-sub", common::build_event_pubsub_plugin_wasm("topic:burst", "blocker"), Inject::from(["blocker"]), None, Some(q_obs.clone())).await;
-  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:burst".into(), payload: Arc::from([0u8]), hops: 0 }).unwrap();
+  ctx.emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:burst".into(), payload: Arc::from([0u8]), hops: 0 }).unwrap();
   tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.unwrap();
   for i in 1..=8u8 {
-    ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:burst".into(), payload: Arc::from([i]), hops: 0 }).unwrap();
+    ctx.emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:burst".into(), payload: Arc::from([i]), hops: 0 }).unwrap();
   }
   assert!(q_obs.dropped_event_count() >= 6 && dropped.lock().unwrap().len() as u64 == q_obs.dropped_event_count());
   let _ = rel_tx.send(true);
@@ -589,7 +588,6 @@ async fn enforces_event_hop_payload_subscription_caps_queue_overflow_and_trap_re
     )
     .unwrap();
   let _err_sub = ctx
-    .components()
     .on_error(move |r| {
       he.lock().unwrap().push(r.error.to_string());
       Ok(())
@@ -605,7 +603,7 @@ async fn enforces_event_hop_payload_subscription_caps_queue_overflow_and_trap_re
     mount_active(&ctx, &d_loader, "faulty-delivery", common::build_subscribed_conditional_trap_plugin_wasm("topic:test", "delivery_rec"), Inject::from(["delivery_rec"]), None, Some(d_obs.clone()))
       .await;
   for byte in [3u8, 1, 2, 0] {
-    ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:test".into(), payload: Arc::from([byte]), hops: 0 }).unwrap();
+    ctx.emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:test".into(), payload: Arc::from([byte]), hops: 0 }).unwrap();
   }
   common::wait_until(&del_n, Duration::from_secs(3), "3 errors + 1 ok", || d_obs.error_count() >= 3 && ok_del.load(Ordering::SeqCst) >= 1).await;
   let errs = obs_errs.lock().unwrap().clone();
@@ -640,19 +638,19 @@ async fn enforces_event_hop_payload_subscription_caps_queue_overflow_and_trap_re
   let (f_pool, h_pool) =
     mount_active(&ctx, &p_loader, "resilient-pool", common::build_subscribed_conditional_trap_plugin_wasm("topic:resilient", "pool_rec"), Inject::from_names(["pool_rec"]), None, None).await;
   assert!(h_pool.call_event_bytes("topic:resilient", &[1]).await.unwrap_err().is_wasmtime());
-  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:resilient".into(), payload: Arc::from([9u8, 42]), hops: 1 }).unwrap();
+  ctx.emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:resilient".into(), payload: Arc::from([9u8, 42]), hops: 1 }).unwrap();
   common::wait_until(&rec_n, Duration::from_secs(2), "survival after trap", || !rec_v.lock().unwrap().is_empty()).await;
   assert_eq!(*rec_v.lock().unwrap(), vec![vec![9, 42]]);
   let (r1, r2) = tokio::join!(h_pool.call_event_bytes("topic:resilient", &[9, 1]), h_pool.call_event_bytes("topic:resilient", &[9, 2]));
   r1.unwrap();
   r2.unwrap();
   rec_v.lock().unwrap().clear();
-  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:resilient".into(), payload: Arc::from([9u8, 99]), hops: 1 }).unwrap();
-  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:resilient".into(), payload: Arc::from([9u8, 100]), hops: 1 }).unwrap();
+  ctx.emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:resilient".into(), payload: Arc::from([9u8, 99]), hops: 1 }).unwrap();
+  ctx.emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:resilient".into(), payload: Arc::from([9u8, 100]), hops: 1 }).unwrap();
   common::wait_until(&rec_n, Duration::from_secs(2), "dedup delivery + FIFO sentinel", || rec_v.lock().unwrap().iter().any(|p| p == &[9, 100])).await;
   assert_eq!(*rec_v.lock().unwrap(), vec![vec![9, 99], vec![9, 100]]);
   f_pool.dispose().await.unwrap();
-  assert_eq!(ctx.events().listener_count(<WasmEvent as EventKey>::NAME), 0);
+  assert_eq!(ctx.listener_count(<WasmEvent as EventKey>::NAME), 0);
 }
 
 #[tokio::test]
@@ -698,8 +696,6 @@ async fn wasi_stdio_forwarding_trap_excerpts_caps_env_args_clocks_and_linker_iso
   let disp_errs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
   let de = Arc::clone(&disp_errs);
   let _unsub = ctx
-    .components()
-    .events()
     .on::<ErrorEvent, _>(
       move |r| {
         de.lock().unwrap().push(r.error.to_string());
@@ -894,7 +890,6 @@ async fn strict_manifest_trust_revocation_blake3_and_oversized_compile_bounds() 
   let ctx = Context::new();
   let before = loader.ledger_len();
   let f = ctx
-    .components()
     .use_component_with(loader.into_component(c_orig, ComponentOptions { manifest: Some(signed_m), ..Default::default() }).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default())
     .unwrap();
   assert_eq!(f.settle().await, FiberSnapshot::Active);
@@ -936,7 +931,7 @@ async fn strict_manifest_trust_revocation_blake3_and_oversized_compile_bounds() 
     }
     for ok_hex in [hex.clone(), hex.to_uppercase(), format!("blake3:{hex}")] {
       let comp = allow_loader.into_component(c.clone(), ComponentOptions { manifest: Some(WasmPluginManifest::new("blake3-plugin").with_expected_blake3(ok_hex)), ..Default::default() }).unwrap();
-      let f = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+      let f = ctx.use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
       assert_eq!(f.settle().await, FiberSnapshot::Active);
       f.dispose().await.unwrap();
     }
@@ -1320,7 +1315,6 @@ async fn capability_clamping_allowlist_passthrough_and_per_plugin_ceilings() {
   // Anti-spoofing: attacker-plugin with manifest naming "plugin-a" must NOT inherit plugin-a's ceiling.
   let c_att = compile_bytes(&pp_loader, "attacker-plugin", wa.clone(), CompileOptions::default()).await.unwrap();
   let f_spoof = ctx
-    .components()
     .use_component_with(
       pp_loader.into_component(c_att, ComponentOptions { manifest: Some(WasmPluginManifest::new("plugin-a").with_inject(["svc_a"])), ..Default::default() }).unwrap(),
       Arc::new(WasmPluginConfig::empty()),
@@ -1331,7 +1325,6 @@ async fn capability_clamping_allowlist_passthrough_and_per_plugin_ceilings() {
   // Empty manifest name resolves via compiled plugin ID ("plugin-a").
   let c_id = compile_bytes(&pp_loader, "plugin-a", wa.clone(), CompileOptions::default()).await.unwrap();
   let f_id = ctx
-    .components()
     .use_component_with(
       pp_loader.into_component(c_id, ComponentOptions { manifest: Some(WasmPluginManifest::new("").with_inject(["svc_a"])), ..Default::default() }).unwrap(),
       Arc::new(WasmPluginConfig::empty()),
@@ -1439,7 +1432,6 @@ async fn runtime_payload_string_config_schema_dispose_and_wire_hardening() {
   let c_static = compile_bytes(&def_l, "schema-test", static_w, CompileOptions::default()).await.unwrap();
   let bad_raw = vec![0xffu8; 8];
   let f_bad = ctx
-    .components()
     .use_component_with(
       def_l.into_component(c_static.clone(), ComponentOptions { manifest: Some(schema_m.clone()), ..Default::default() }).unwrap(),
       Arc::new(WasmPluginConfig::from_raw(bad_raw.clone())),
@@ -1448,7 +1440,6 @@ async fn runtime_payload_string_config_schema_dispose_and_wire_hardening() {
     .unwrap();
   assert_ne!(f_bad.settle().await, FiberSnapshot::Active);
   let f_ns = ctx
-    .components()
     .use_component_with(
       def_l.into_component(c_static.clone(), ComponentOptions { manifest: Some(WasmPluginManifest::new("no-schema")), ..Default::default() }).unwrap(),
       Arc::new(WasmPluginConfig::from_raw(bad_raw)),
@@ -1463,7 +1454,6 @@ async fn runtime_payload_string_config_schema_dispose_and_wire_hardening() {
     WasmPluginConfig::empty(),
   ] {
     let f = ctx
-      .components()
       .use_component_with(def_l.into_component(c_static.clone(), ComponentOptions { manifest: Some(schema_m.clone()), ..Default::default() }).unwrap(), Arc::new(ok_cfg), FiberOptions::default())
       .unwrap();
     assert_eq!(f.settle().await, FiberSnapshot::Active);
@@ -1471,7 +1461,6 @@ async fn runtime_payload_string_config_schema_dispose_and_wire_hardening() {
   }
   for bad_val in [WireConfigValue::Object(vec![("extra".into(), WireConfigValue::Bool(true))]), WireConfigValue::Object(vec![("retries".into(), WireConfigValue::String("bad".into()))])] {
     let f = ctx
-      .components()
       .use_component_with(
         def_l.into_component(c_static.clone(), ComponentOptions { manifest: Some(schema_m.clone()), ..Default::default() }).unwrap(),
         Arc::new(WasmPluginConfig::from_value(&bad_val).unwrap()),
@@ -1519,7 +1508,6 @@ async fn runtime_payload_string_config_schema_dispose_and_wire_hardening() {
   let p_obs = WasmPluginObserver::new();
   let c_pp = compile_bytes(&pp_l, "pooled-schema", pp_w, opts_manifest(req_m.clone())).await.unwrap();
   let f_pp = ctx
-    .components()
     .use_component_with(
       pp_l.into_component(c_pp, ComponentOptions { manifest: Some(req_m), observer: Some(p_obs.clone()), ..Default::default() }).unwrap(),
       Arc::new(WasmPluginConfig::from_value(&WireConfigValue::Object(vec![("token".into(), WireConfigValue::String("s".into()))])).unwrap()),

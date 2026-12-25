@@ -49,7 +49,6 @@ impl PluginResourceRegistry {
     let service_epoch = Arc::new(AtomicU64::new(0));
     let ep = Arc::clone(&service_epoch);
     let listener = ctx
-      .services()
       .on_service(move |_| {
         let _ = ep.try_update(Ordering::Release, Ordering::Acquire, |c| {
           if c == UNCACHED_SERVICE_EPOCH {

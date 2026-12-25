@@ -631,7 +631,6 @@ mod config_formats_and_overlay {
       let svc_notify_c = Arc::clone(&svc_notify);
       let _svc_sub = rt
         .ctx()
-        .events()
         .on::<cordis_core::ServiceEvent, _>(
           move |_| {
             svc_notify_c.notify_one();
@@ -1063,7 +1062,7 @@ mod include {
     comps.register(
       "probe",
       Component::new(move |c| {
-        r_c.lock().unwrap().push(c.realm_of("svc"));
+        r_c.lock().unwrap().push(c.realm_id("svc"));
         Ok(EffectOutput::None)
       }),
     );
@@ -1074,7 +1073,7 @@ mod include {
 
     let recorded = realms.lock().unwrap().clone();
     assert_eq!(recorded.len(), 3);
-    let root_realm = ctx.root().realm_of("svc");
+    let root_realm = ctx.root().realm_id("svc");
     assert_ne!(recorded[0], root_realm);
     assert_eq!(recorded[1], recorded[2]);
     assert_ne!(recorded[0], recorded[1]);
@@ -2801,7 +2800,6 @@ mod diagnostics {
       let (notify_c, hits_c) = (Arc::clone(&reload_notify), Arc::clone(&reload_hits));
       let _sub = rt
         .ctx()
-        .events()
         .on::<cordis_core::ServiceEvent, _>(
           move |_| {
             hits_c.fetch_add(1, Ordering::SeqCst);

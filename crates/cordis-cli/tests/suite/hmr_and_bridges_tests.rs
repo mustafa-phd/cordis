@@ -44,7 +44,7 @@ mod hmr_integration {
   }
 
   async fn mount_comp(ctx: &Context, comp: Component) {
-    let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount component");
+    let fiber = ctx.use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount component");
     assert_eq!(fiber.settle().await, FiberSnapshot::Active);
   }
 
@@ -1567,7 +1567,7 @@ mod hmr_integration {
       .unwrap();
     let direct_comp =
       loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(direct_man.clone()), observer: None }).unwrap().with_inject(["std:custom"]);
-    let direct_fiber = ctx.components().use_component_with(direct_comp.clone(), Arc::new(WasmPluginConfig::default()), FiberOptions::default()).unwrap();
+    let direct_fiber = ctx.use_component_with(direct_comp.clone(), Arc::new(WasmPluginConfig::default()), FiberOptions::default()).unwrap();
     direct_fiber.settle().await;
     hmr.register(&direct_path, direct_comp, direct_man, None).unwrap();
     std::fs::write(&direct_path, build_static_plugin_wasm(b"d2", b"ev1")).unwrap();
@@ -2354,7 +2354,7 @@ mod cli_diagnostics_bridges_hmr {
         cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(man_many.clone()), observer: Some(obs_many.clone()) },
       )
       .unwrap();
-    let f_many = ctx.components().use_component_with(comp_many, Arc::new(cordis_package_wasm::WasmPluginConfig::empty()), cordis_core::FiberOptions::default()).unwrap();
+    let f_many = ctx.use_component_with(comp_many, Arc::new(cordis_package_wasm::WasmPluginConfig::empty()), cordis_core::FiberOptions::default()).unwrap();
     assert_eq!(f_many.settle().await, cordis_core::FiberSnapshot::Active);
     let handle_many = obs_many.latest_handle().unwrap();
 
@@ -2386,7 +2386,7 @@ mod cli_diagnostics_bridges_hmr {
         cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(man_big.clone()), observer: Some(obs_big.clone()) },
       )
       .unwrap();
-    let f_big = ctx.components().use_component_with(comp_big, Arc::new(cordis_package_wasm::WasmPluginConfig::empty()), cordis_core::FiberOptions::default()).unwrap();
+    let f_big = ctx.use_component_with(comp_big, Arc::new(cordis_package_wasm::WasmPluginConfig::empty()), cordis_core::FiberOptions::default()).unwrap();
     assert_eq!(f_big.settle().await, cordis_core::FiberSnapshot::Active);
     let handle_big = obs_big.latest_handle().unwrap();
 
@@ -2564,7 +2564,7 @@ mod cli_diagnostics_bridges_hmr {
       .unwrap();
     let comp = loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(m1.clone()), observer: Some(obs.clone()) }).unwrap();
     hmr.register(&wasm_path, comp.clone(), m1.clone(), Some(obs)).unwrap();
-    let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+    let fiber = ctx.use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
     assert_eq!(fiber.settle().await, FiberSnapshot::Active);
 
     let fs = setup_local_fs();

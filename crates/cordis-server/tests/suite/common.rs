@@ -562,7 +562,7 @@ where
   F: Fn(Arc<E::Payload>, AsyncNext<E::Output>) -> Fut + Send + Sync + 'static,
   Fut: std::future::Future<Output = Result<E::Output, CoreError>> + Send + 'static,
 {
-  ctx.events().on_cascade_async::<E, _>(move |p, next| Box::pin(f(p, next)), Default::default()).unwrap()
+  ctx.on_cascade_async::<E, _>(move |p, next| Box::pin(f(p, next)), Default::default()).unwrap()
 }
 
 pub fn observe_errors(ctx: &Context) -> (Arc<Mutex<Vec<String>>>, Disposable) {
@@ -579,7 +579,7 @@ pub fn observe_errors(ctx: &Context) -> (Arc<Mutex<Vec<String>>>, Disposable) {
 }
 
 pub fn on_route_check(ctx: &Context, f: impl Fn(&ServerRouteCheckPayload) -> Result<Option<bool>, CoreError> + Send + Sync + 'static) -> Disposable {
-  ctx.events().on::<ServerRouteCheckEvent, _>(f, Default::default()).unwrap()
+  ctx.on::<ServerRouteCheckEvent, _>(f, Default::default()).unwrap()
 }
 
 #[derive(Clone, Default)]

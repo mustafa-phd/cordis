@@ -3,7 +3,7 @@
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "acl", feature = "cors", feature = "rate-limit")))]
 macro_rules! on_request {
   ($ctx:expr, $f:expr) => {
-    $ctx.events().on_cascade_async::<crate::ServerRequestEvent, _>($f, Default::default())
+    $ctx.on_cascade_async::<crate::ServerRequestEvent, _>($f, Default::default())
   };
 }
 

@@ -330,7 +330,6 @@ pub(crate) fn subscribe_service_notify(rt: &cordis_cli::NativeRuntime) -> (std::
   let notify_c = std::sync::Arc::clone(&notify);
   let sub = rt
     .ctx()
-    .events()
     .on::<cordis_core::ServiceEvent, _>(
       move |_| {
         notify_c.notify_one();

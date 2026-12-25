@@ -115,7 +115,7 @@ impl Http {
     pub fn register(ctx: &Context, config: HttpConfig) -> Result<Self, CoreError> { Self::register_with_transport(ctx, config, default_transport()) }
     pub fn register_with_transport(ctx: &Context, config: HttpConfig, transport: Arc<dyn HttpTransport>) -> Result<Self, CoreError> { Self::register_inner(ctx, config, transport) }
     pub fn config(&self) -> &HttpConfig { &self.config }
-    pub fn for_context(&self, ctx: &Context) -> Self { Self::compile_with(ctx.use_site(), self.config.clone(), Arc::clone(&self.shared)) }
+    pub fn for_context(&self, ctx: &Context) -> Self { Self::compile_with(ctx.clone(), self.config.clone(), Arc::clone(&self.shared)) }
     pub fn extend(&self, overrides: HttpConfig) -> Self { Self::compile_with(self.ctx.clone(), self.config.merge(&overrides), Arc::clone(&self.shared)) }
     pub fn resolve_config(&self, ov: Option<&HttpConfig>) -> HttpConfig { let m = cordis_core::Service::resolve_intercept(self, &self.ctx); ov.map_or(m.clone(), |o| m.merge(o)) }
     pub fn request_builder(&self, method: impl Into<String>, url: impl Into<String>) -> RequestBuilder<'_> { RequestBuilder { http: self, method: normalize_method(method.into()), url: url.into(), req: RequestConfig::default(), build_err: None } }
@@ -127,7 +127,7 @@ impl Http {
   }
   fn register_inner(ctx: &Context, config: HttpConfig, transport: Arc<dyn HttpTransport>) -> Result<Self, CoreError> {
     let shared = Arc::new(HttpShared { transport: Arc::clone(&transport) });
-    let svc = Self::compile_with(ctx.use_site(), config, shared);
+    let svc = Self::compile_with(ctx.clone(), config, shared);
     if let Err(e) = &svc.compiled {
       return Err(CoreError::custom(e.to_string()));
     }
@@ -256,7 +256,6 @@ impl Http {
     let (p_in, http, ctx_c) = (Arc::clone(&payload), self.clone(), Arc::clone(hop_ctx));
     self
       .ctx
-      .events()
       .cascade_async::<HttpFetchEvent, _>(payload, move || Box::pin(async move { Ok(http.run_fetch_hops(p_in.url.clone(), p_in.take_init(), ctx_c).await) }))
       .await
       .map_err(|e| HttpError::simple(HttpErrorCode::NetworkError, e.to_string()))?

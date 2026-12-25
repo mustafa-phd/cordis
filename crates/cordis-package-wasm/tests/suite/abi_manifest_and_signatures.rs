@@ -359,7 +359,7 @@ mod host_abi_manifest_and_profiles {
     assert!(matches!(compile_bytes(&dev_loader, "pinned", build_plugin(2), opts_manifest(pin)).await, Err(WasmHostError::DigestMismatch { .. })));
     let ctx = Context::new();
     let comp = dev_loader.into_component(compiled_v1, ComponentOptions::default()).unwrap();
-    let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+    let fiber = ctx.use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
     assert_eq!(fiber.settle().await, FiberSnapshot::Active);
     let _ = fiber.dispose().await;
     let kinds: HashSet<String> = dev_loader.ledger_snapshot().iter().map(|e| e.kind.clone()).collect();
@@ -1118,7 +1118,7 @@ mod host_abi_manifest_and_profiles {
         ComponentOptions { inject: Inject::empty(), manifest: None, observer: Some(obs.clone()) },
       )
       .unwrap();
-    let f = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+    let f = ctx.use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
     assert_eq!(f.settle().await, FiberSnapshot::Active);
     let ev_err = obs.latest_handle().unwrap().call_event_bytes("ping", &[]).await.unwrap_err();
     assert_eq!(ev_err.trap_kind(), Some(&WasmTrapKind::OutOfFuel { budget: Some(5_000) }));
@@ -1167,7 +1167,6 @@ mod host_abi_manifest_and_profiles {
       let obs = WasmPluginObserver::new();
       let c = compile_bytes(&tl, "tbl", tbl_wasm.clone(), CompileOptions::default()).await.unwrap();
       let f = ctx
-        .components()
         .use_component_with(
           tl.into_component(c, ComponentOptions { inject: Inject::empty(), manifest: None, observer: Some(obs.clone()) }).unwrap(),
           Arc::new(WasmPluginConfig::empty()),
@@ -1184,7 +1183,7 @@ mod host_abi_manifest_and_profiles {
       match compile_bytes(&tight, "mi-tight", multi_wasm.clone(), CompileOptions::default()).await {
         Err(e) => assert!(pooling && e.is_wasmtime() && e.to_string().contains("instance")),
         Ok(c) => {
-          let f = ctx.components().use_component_with(tight.into_component(c, ComponentOptions::default()).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+          let f = ctx.use_component_with(tight.into_component(c, ComponentOptions::default()).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
           assert!(matches!(f.settle().await, FiberSnapshot::Failed { ref reason } if reason.contains("instance") || reason.contains("limit")));
         }
       }
@@ -1192,7 +1191,6 @@ mod host_abi_manifest_and_profiles {
       let obs_w = WasmPluginObserver::new();
       let c_w = compile_bytes(&wide, "mi-wide", multi_wasm.clone(), CompileOptions::default()).await.unwrap();
       let f_w = ctx
-        .components()
         .use_component_with(
           wide.into_component(c_w, ComponentOptions { inject: Inject::empty(), manifest: None, observer: Some(obs_w.clone()) }).unwrap(),
           Arc::new(WasmPluginConfig::empty()),

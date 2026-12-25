@@ -1367,7 +1367,6 @@ mod client_and_requests {
         let _hook = with_cascade.then(|| {
           let hits = Arc::clone(&cascade_hits);
           ctx
-            .events()
             .on_cascade_async::<HttpFetchEvent, _>(
               move |_payload, next| {
                 let hits = Arc::clone(&hits);
@@ -1833,7 +1832,6 @@ mod client_and_requests {
       fn attach_tls_swap_hook(ctx: &Context, tls: HttpTlsConfig) -> cordis_core::Disposable {
         let replacement = Arc::new(tls);
         ctx
-          .events()
           .on_cascade_async::<HttpFetchEvent, _>(
             move |payload, next| {
               let replacement = Arc::clone(&replacement);
@@ -2324,7 +2322,6 @@ mod client_and_requests {
       let seen_timeout = Arc::new(Mutex::new(None));
       let seen_timeout_cb = Arc::clone(&seen_timeout);
       let _disp = ctx
-        .events()
         .on_cascade_async::<HttpFetchEvent, _>(
           move |payload, next| {
             let seen = Arc::clone(&seen_timeout_cb);

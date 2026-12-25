@@ -306,7 +306,7 @@ fn register_timer_cleanup(ctx: Option<&Context>, state: &Arc<Mutex<TimerBridgeSt
 }
 
 fn emit_wasm_event(root: &Context, ev: &str, data: &Arc<[u8]>, hops: u8) {
-  let _ = root.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: ev.to_owned(), payload: Arc::clone(data), hops });
+  let _ = root.emit::<WasmEvent>(&WasmEventEnvelope { event_name: ev.to_owned(), payload: Arc::clone(data), hops });
 }
 
 pub const MAX_NAMED_TIMER_NAME_BYTES: usize = 256;

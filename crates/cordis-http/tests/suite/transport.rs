@@ -219,7 +219,6 @@ mod streaming_and_lifecycle {
       let hook_calls = Arc::new(AtomicUsize::new(0));
       let hook_calls_inner = Arc::clone(&hook_calls);
       let guard = ctx
-        .events()
         .on_cascade_async::<HttpFetchEvent, _>(
           move |payload, next| {
             let calls = Arc::clone(&hook_calls_inner);
@@ -638,7 +637,6 @@ mod streaming_and_lifecycle {
       let fetch_attempts = Arc::new(AtomicUsize::new(0));
       let attempts_clone = Arc::clone(&fetch_attempts);
       let _hook = ctx
-        .events()
         .on_cascade_async::<HttpFetchEvent, _>(
           move |_payload, next| {
             let attempts = Arc::clone(&attempts_clone);
@@ -956,7 +954,6 @@ mod streaming_and_lifecycle {
       let cascade_hits = Arc::new(AtomicUsize::new(0));
       let cascade_hits_clone = Arc::clone(&cascade_hits);
       let _hook = ctx
-        .events()
         .on_cascade_async::<HttpFetchEvent, _>(
           move |_payload, next| {
             let hits = Arc::clone(&cascade_hits_clone);
@@ -1009,7 +1006,6 @@ mod streaming_and_lifecycle {
         assert!(err.message().contains("unsupported URL scheme"), "expected unsupported scheme error for {raw}, got: {}", err.message());
       }
       let _fetch_guard = ctx
-        .events()
         .on_cascade_async::<HttpFetchEvent, _>(
           |_payload, _next| Box::pin(async move { Ok(Ok(HttpResponse::new(200, "OK", b"21".as_slice()).with_header("content-type", "text/plain"))) }),
           EventOptions::prepend(),
@@ -1159,7 +1155,6 @@ mod streaming_and_lifecycle {
       // 1. Hook mutates redirect mode (Follow -> Manual, Follow -> Error) and max_redirects (0 -> 2, 5 -> 0).
       let (ctx, http) = http_with_base(origin.url());
       let g_manual = ctx
-        .events()
         .on_cascade_async::<HttpFetchEvent, _>(
           |p, next| {
             p.init.lock().unwrap().redirect = RedirectMode::Manual;
@@ -1173,7 +1168,6 @@ mod streaming_and_lifecycle {
       assert_eq!(manual_resp.headers.get("location"), Some("/hop2"));
       g_manual.dispose().await.unwrap();
       let g_err = ctx
-        .events()
         .on_cascade_async::<HttpFetchEvent, _>(
           |p, next| {
             p.init.lock().unwrap().redirect = RedirectMode::Error;
@@ -1186,7 +1180,6 @@ mod streaming_and_lifecycle {
       assert_err_code(&redir_err, HttpErrorCode::RedirectError);
       g_err.dispose().await.unwrap();
       let g_max_zero = ctx
-        .events()
         .on_cascade_async::<HttpFetchEvent, _>(
           |p, next| {
             p.init.lock().unwrap().max_redirects = Some(0);
@@ -1199,7 +1192,6 @@ mod streaming_and_lifecycle {
       assert_err_code(&max0_err, HttpErrorCode::RedirectError);
       g_max_zero.dispose().await.unwrap();
       let g_max_two = ctx
-        .events()
         .on_cascade_async::<HttpFetchEvent, _>(
           |p, next| {
             p.init.lock().unwrap().max_redirects = Some(2);
@@ -1213,7 +1205,6 @@ mod streaming_and_lifecycle {
       g_max_two.dispose().await.unwrap();
       // 2. Hook mutates max_body_bytes (tighten and loosen on HTTP, tighten on data: URL).
       let g_tight = ctx
-        .events()
         .on_cascade_async::<HttpFetchEvent, _>(
           |p, next| {
             p.init.lock().unwrap().max_body_bytes = Some(4);
@@ -1230,7 +1221,6 @@ mod streaming_and_lifecycle {
       assert_err_code(&tight_http_err, HttpErrorCode::DecodeError);
       g_tight.dispose().await.unwrap();
       let g_loose = ctx
-        .events()
         .on_cascade_async::<HttpFetchEvent, _>(
           |p, next| {
             p.init.lock().unwrap().max_body_bytes = Some(16);
@@ -1245,7 +1235,6 @@ mod streaming_and_lifecycle {
       // 3. Hook injects a custom proxy.
       let custom_proxy = ResolvedProxy::from_url(&proxy.url()).unwrap();
       let g_proxy = ctx
-        .events()
         .on_cascade_async::<HttpFetchEvent, _>(
           move |p, next| {
             p.init.lock().unwrap().proxy = Some(custom_proxy.clone());
@@ -1262,7 +1251,6 @@ mod streaming_and_lifecycle {
       ctrl.abort_with_reason("hook-cancelled");
       let hook_sig = ctrl.signal();
       let g_sig = ctx
-        .events()
         .on_cascade_async::<HttpFetchEvent, _>(
           move |p, next| {
             p.init.lock().unwrap().signal = Some(hook_sig.clone());

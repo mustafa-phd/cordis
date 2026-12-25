@@ -700,7 +700,7 @@ pub async fn mount_compiled(
 ) -> (cordis_core::Fiber, cordis_package_wasm::WasmPluginHandle, cordis_package_wasm::WasmPluginObserver) {
   let obs = observer.unwrap_or_default();
   let comp = loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject, manifest, observer: Some(obs.clone()) }).unwrap();
-  let fiber = ctx.components().use_component_with(comp, std::sync::Arc::new(cfg), cordis_core::FiberOptions::default()).unwrap();
+  let fiber = ctx.use_component_with(comp, std::sync::Arc::new(cfg), cordis_core::FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, cordis_core::FiberSnapshot::Active);
   let handle = obs.latest_handle().expect("handle recorded");
   (fiber, handle, obs)
@@ -719,7 +719,7 @@ pub async fn mount_with_manifest(
   cfg: cordis_package_wasm::WasmPluginConfig, observer: Option<cordis_package_wasm::WasmPluginObserver>,
 ) -> (cordis_core::Fiber, cordis_core::FiberSnapshot) {
   let comp = loader.into_component(compiled, comp_opts_manifest(manifest, observer)).unwrap();
-  let fiber = ctx.components().use_component_with(comp, std::sync::Arc::new(cfg), cordis_core::FiberOptions::default()).unwrap();
+  let fiber = ctx.use_component_with(comp, std::sync::Arc::new(cfg), cordis_core::FiberOptions::default()).unwrap();
   let snap = fiber.settle().await;
   (fiber, snap)
 }
