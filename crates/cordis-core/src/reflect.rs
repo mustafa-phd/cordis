@@ -2,7 +2,7 @@ use crate::{
   context::Context,
   fiber::{Fiber, FiberInner},
   service::Service,
-  utils::{AnyArc, CoreError, FastMap, SingleOrMap, hash_str_const, lock::read, pack_short_name},
+  utils::{AnyArc, CoreError, FastMap, hash_str_const, lock::read, pack_short_name},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -16,7 +16,6 @@ use std::{
 
 static NEXT_REALM_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) static NEXT_ISOLATE_VER: AtomicU64 = AtomicU64::new(1);
-pub(super) type IsolateMap = SingleOrMap<Cow<'static, str>, (RealmId, u64)>;
 
 static EMPTY_INJECT: std::sync::LazyLock<Arc<Inject>> = std::sync::LazyLock::new(|| Arc::new(Inject::default()));
 #[inline]
@@ -58,14 +57,88 @@ impl Drop for InterceptLink {
 }
 
 #[derive(Clone)]
+enum SmallName {
+  Borrowed(&'static str),
+  Inline(crate::utils::InlineStr),
+}
+impl SmallName {
+  #[inline]
+  fn from_str(s: &str) -> Self {
+    Self::Inline(crate::utils::InlineStr::from_str(s))
+  }
+  #[inline]
+  fn as_str(&self) -> &str {
+    match self {
+      Self::Borrowed(s) => s,
+      Self::Inline(s) => s.as_str(),
+    }
+  }
+}
+
+#[derive(Clone)]
 struct InjectEntry {
   required: bool,
   metadata: Option<AnyArc>,
 }
 
+#[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
+enum InjectEntries {
+  Inline { len: u8, items: [Option<(SmallName, InjectEntry)>; 4] },
+  Many(Vec<(SmallName, InjectEntry)>),
+}
+impl Default for InjectEntries {
+  #[inline]
+  fn default() -> Self {
+    Self::Inline { len: 0, items: [const { None }; 4] }
+  }
+}
+impl InjectEntries {
+  #[inline]
+  fn is_empty(&self) -> bool {
+    match self {
+      Self::Inline { len, .. } => *len == 0,
+      Self::Many(v) => v.is_empty(),
+    }
+  }
+  #[inline]
+  fn find(&self, name: &str) -> Option<&InjectEntry> {
+    match self {
+      Self::Inline { len, items } => items[..usize::from(*len)].iter().flatten().find(|(k, _)| k.as_str() == name).map(|(_, e)| e),
+      Self::Many(v) => {
+        if v.len() <= 8 {
+          v.iter().find(|(k, _)| k.as_str() == name).map(|(_, e)| e)
+        } else {
+          v.binary_search_by(|(k, _)| k.as_str().cmp(name)).ok().map(|i| &v[i].1)
+        }
+      }
+    }
+  }
+  fn iter(&self) -> InjectIter<'_> {
+    match self {
+      Self::Inline { len, items } => InjectIter::Inline(items[..usize::from(*len)].iter()),
+      Self::Many(v) => InjectIter::Many(v.iter()),
+    }
+  }
+}
+enum InjectIter<'a> {
+  Inline(std::slice::Iter<'a, Option<(SmallName, InjectEntry)>>),
+  Many(std::slice::Iter<'a, (SmallName, InjectEntry)>),
+}
+impl<'a> Iterator for InjectIter<'a> {
+  type Item = (&'a str, &'a InjectEntry);
+  #[inline]
+  fn next(&mut self) -> Option<Self::Item> {
+    match self {
+      Self::Inline(it) => it.find_map(|o| o.as_ref().map(|(k, e)| (k.as_str(), e))),
+      Self::Many(it) => it.next().map(|(k, e)| (k.as_str(), e)),
+    }
+  }
+}
+
 #[derive(Clone, Default)]
 pub struct Inject {
-  entries: Vec<(Cow<'static, str>, InjectEntry)>,
+  entries: InjectEntries,
   required_count: usize,
 }
 impl<const N: usize> From<[&str; N]> for Inject {
@@ -76,46 +149,94 @@ impl<const N: usize> From<[&str; N]> for Inject {
 macro_rules! inject_builders {
   ($($svc:ident, $meta:ident, $name:ident, $nmeta:ident => $req:expr;)+) => {
     $(
-      pub fn $svc<S: Service>(self) -> Self { self.insert(Cow::Borrowed(S::NAME), $req, None) }
-      pub fn $meta<S: Service>(self, metadata: S::Metadata) -> Self { self.insert(Cow::Borrowed(S::NAME), $req, Some(Arc::new(metadata))) }
-      pub fn $name(self, name: impl Into<String>) -> Self { self.insert(Cow::Owned(name.into()), $req, None) }
-      pub fn $nmeta<M: Any + Send + Sync + 'static>(self, name: impl Into<String>, metadata: M) -> Self { self.insert(Cow::Owned(name.into()), $req, Some(Arc::new(metadata))) }
+      #[inline]
+      pub fn $svc<S: Service>(self) -> Self { self.insert(SmallName::Borrowed(S::NAME), $req, None) }
+      #[inline]
+      pub fn $meta<S: Service>(self, metadata: S::Metadata) -> Self { self.insert(SmallName::Borrowed(S::NAME), $req, Some(Arc::new(metadata))) }
+      #[inline]
+      pub fn $name(self, name: impl AsRef<str>) -> Self { self.insert(SmallName::from_str(name.as_ref()), $req, None) }
+      #[inline]
+      pub fn $nmeta<M: Any + Send + Sync + 'static>(self, name: impl AsRef<str>, metadata: M) -> Self { self.insert(SmallName::from_str(name.as_ref()), $req, Some(Arc::new(metadata))) }
     )+
   };
 }
 impl Inject {
+  #[inline]
   pub fn empty() -> Self {
     Self::default()
   }
+  #[inline]
   pub fn of<S: Service>() -> Self {
-    Self { entries: vec![(Cow::Borrowed(S::NAME), InjectEntry { required: true, metadata: None })], required_count: 1 }
+    Self { entries: InjectEntries::Inline { len: 1, items: [Some((SmallName::Borrowed(S::NAME), InjectEntry { required: true, metadata: None })), None, None, None] }, required_count: 1 }
   }
   pub fn from_names<I: IntoIterator<Item = S>, S: Into<String>>(names: I) -> Self {
-    let mut entries: Vec<(Cow<'static, str>, InjectEntry)> = names.into_iter().map(|n| (Cow::Owned(n.into()), InjectEntry { required: true, metadata: None })).collect();
-    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    entries.dedup_by(|a, b| a.0 == b.0);
-    let required_count = entries.len();
-    Self { entries, required_count }
+    let mut inj = Self::empty();
+    for n in names {
+      let s = n.into();
+      inj = inj.insert(SmallName::from_str(&s), true, None);
+    }
+    inj
   }
-  fn insert(mut self, name: Cow<'static, str>, required: bool, metadata: Option<AnyArc>) -> Self {
-    match self.entries.binary_search_by(|(k, _)| k.as_ref().cmp(name.as_ref())) {
-      Ok(idx) => {
-        let was_req = self.entries[idx].1.required;
-        self.entries[idx].1 = InjectEntry { required, metadata };
-        if was_req != required {
-          if required {
-            self.required_count += 1;
-          } else {
-            self.required_count -= 1;
+  #[inline]
+  fn insert(mut self, name: SmallName, required: bool, metadata: Option<AnyArc>) -> Self {
+    match &mut self.entries {
+      InjectEntries::Inline { len, items } => {
+        let n = usize::from(*len);
+        let key = name.as_str();
+        for slot in items[..n].iter_mut().flatten() {
+          if slot.0.as_str() == key {
+            let was_req = slot.1.required;
+            slot.1 = InjectEntry { required, metadata };
+            if was_req != required {
+              if required {
+                self.required_count += 1;
+              } else {
+                self.required_count -= 1;
+              }
+            }
+            return self;
           }
         }
-      }
-      Err(idx) => {
+        if n < 4 {
+          items[n] = Some((name, InjectEntry { required, metadata }));
+          *len += 1;
+          if required {
+            self.required_count += 1;
+          }
+          return self;
+        }
+        let mut v = Vec::with_capacity(8);
+        for slot in items.iter_mut() {
+          if let Some(item) = slot.take() {
+            v.push(item);
+          }
+        }
+        v.push((name, InjectEntry { required, metadata }));
+        v.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
         if required {
           self.required_count += 1;
         }
-        self.entries.insert(idx, (name, InjectEntry { required, metadata }));
+        self.entries = InjectEntries::Many(v);
       }
+      InjectEntries::Many(v) => match v.binary_search_by(|(k, _)| k.as_str().cmp(name.as_str())) {
+        Ok(idx) => {
+          let was_req = v[idx].1.required;
+          v[idx].1 = InjectEntry { required, metadata };
+          if was_req != required {
+            if required {
+              self.required_count += 1;
+            } else {
+              self.required_count -= 1;
+            }
+          }
+        }
+        Err(idx) => {
+          if required {
+            self.required_count += 1;
+          }
+          v.insert(idx, (name, InjectEntry { required, metadata }));
+        }
+      },
     }
     self
   }
@@ -125,23 +246,23 @@ impl Inject {
   }
   #[inline]
   fn find_entry(&self, name: &str) -> Option<&InjectEntry> {
-    if self.entries.len() <= 8 {
-      self.entries.iter().find(|(k, _)| k.as_ref() == name).map(|(_, e)| e)
-    } else {
-      self.entries.binary_search_by(|(k, _)| k.as_ref().cmp(name)).ok().map(|i| &self.entries[i].1)
-    }
+    self.entries.find(name)
   }
   getters! { |s|
     pub fn contains(&self, name: &str) -> bool => s.find_entry(name).is_some();
     pub(super) fn is_empty(&self) -> bool => s.entries.is_empty();
     pub(super) fn has_required(&self) -> bool => s.required_count > 0;
     pub(super) fn requirement(&self, name: &str) -> Option<bool> => s.find_entry(name).map(|e| e.required);
-    pub(super) fn keys(&self) -> impl Iterator<Item = &str> => s.entries.iter().map(|(k, _)| k.as_ref());
-    pub(super) fn required_names(&self) -> impl Iterator<Item = &str> => s.entries.iter().filter(|(_, e)| e.required).map(|(k, _)| k.as_ref());
-    pub(super) fn optional_names(&self) -> impl Iterator<Item = &str> => s.entries.iter().filter(|(_, e)| !e.required).map(|(k, _)| k.as_ref());
+    pub(super) fn keys(&self) -> impl Iterator<Item = &str> => s.entries.iter().map(|(k, _)| k);
+    pub(super) fn required_names(&self) -> impl Iterator<Item = &str> => s.entries.iter().filter(|(_, e)| e.required).map(|(k, _)| k);
+    pub(super) fn optional_names(&self) -> impl Iterator<Item = &str> => s.entries.iter().filter(|(_, e)| !e.required).map(|(k, _)| k);
   }
   pub fn names(&self) -> Vec<String> {
-    self.entries.iter().map(|(k, _)| k.as_ref().to_owned()).collect()
+    let mut out: Vec<String> = self.entries.iter().map(|(k, _)| k.to_owned()).collect();
+    if matches!(self.entries, InjectEntries::Inline { .. }) {
+      out.sort_unstable();
+    }
+    out
   }
   pub(super) fn get_metadata<M: Clone + Send + Sync + 'static>(&self, name: &str) -> Option<M> {
     self.find_entry(name)?.metadata.as_ref()?.downcast_ref::<M>().cloned()

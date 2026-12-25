@@ -20,7 +20,6 @@ use std::{
 };
 use tokio::sync::{oneshot, watch};
 
-use chain::{Chain, Key};
 use lock::lock;
 
 macro_rules! impl_default_new { ($($ty:ty),+ $(,)?) => { $(impl Default for $ty { fn default() -> Self { Self::new() } })+ }; }
@@ -102,6 +101,11 @@ pub mod chain {
       self.pop_end(self.tail)
     }
     pub fn push_back(&mut self, value: T) -> Key {
+      self.push_end(value, true)
+    }
+    pub fn push_back_with(&mut self, f: impl FnOnce(Key) -> T) -> Key {
+      let key = if self.free != NIL { Key { index: self.free, version: self.nodes[self.free as usize].version } } else { Key { index: u32::try_from(self.nodes.len()).unwrap_or(NIL), version: 0 } };
+      let value = f(key);
       self.push_end(value, true)
     }
     pub fn push_front(&mut self, value: T) -> Key {
@@ -316,72 +320,246 @@ impl fmt::Display for CoreError {
 impl std::error::Error for CoreError {}
 impl_from! { AggregateError => CoreError: |v| Self::Aggregate(v); String => CoreError: |v| Self::Custom(v); &str => CoreError: |v| Self::Custom(v.to_owned()); }
 
+const LRU_NIL: u32 = u32::MAX;
+const LRU_TOMBSTONE: u32 = u32::MAX - 1;
+
+struct LruNode<K, V> {
+  hash: u64,
+  prev: u32,
+  next: u32,
+  key: Option<K>,
+  val: Option<V>,
+}
+
 pub struct LruCache<K, V> {
   cap: usize,
-  map: FastMap<K, Key>,
-  order: Chain<(K, V)>,
+  hasher: FastBuildHasher,
+  slots: Vec<u32>,
+  nodes: Vec<LruNode<K, V>>,
+  head: u32,
+  tail: u32,
+  free: u32,
+  len: usize,
+  tombstones: usize,
 }
 impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
   pub fn with_capacity(cap: usize) -> Self {
-    Self { cap, map: HashMap::with_capacity_and_hasher(cap.min(64), FastBuildHasher::default()), order: Chain::new() }
+    let slot_cap = if cap == 0 { 0 } else { (cap.min(64) * 2).next_power_of_two().max(8) };
+    Self { cap, hasher: FastBuildHasher::default(), slots: vec![LRU_NIL; slot_cap], nodes: Vec::with_capacity(cap.min(64)), head: LRU_NIL, tail: LRU_NIL, free: LRU_NIL, len: 0, tombstones: 0 }
   }
   getters! { |s|
-    pub fn len(&self) -> usize => s.map.len();
-    pub fn is_empty(&self) -> bool => s.map.is_empty();
-    #[doc(hidden)] pub fn slab_len(&self) -> usize => s.order.slot_count();
+    pub fn len(&self) -> usize => s.len;
+    pub fn is_empty(&self) -> bool => s.len == 0;
+    #[doc(hidden)] pub fn slab_len(&self) -> usize => s.nodes.len();
   }
-  pub fn clear(&mut self) {
-    let _ = self.drain_all();
+  #[inline]
+  fn hash_key<Q: ?Sized + Hash>(&self, k: &Q) -> u64 {
+    self.hasher.hash_one(k)
   }
-  pub fn drain_all(&mut self) -> Vec<V> {
-    self.map.clear();
-    self.order.drain_values().into_iter().map(|(_, v)| v).collect()
+  #[inline]
+  fn link_back(&mut self, idx: u32) {
+    let prev = self.tail;
+    let n = &mut self.nodes[idx as usize];
+    n.prev = prev;
+    n.next = LRU_NIL;
+    self.tail = idx;
+    if prev == LRU_NIL {
+      self.head = idx;
+    } else {
+      self.nodes[prev as usize].next = idx;
+    }
   }
-  fn touch<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<Key>
+  #[inline]
+  fn unlink(&mut self, idx: u32) {
+    let (p, n) = (self.nodes[idx as usize].prev, self.nodes[idx as usize].next);
+    if p == LRU_NIL {
+      self.head = n;
+    } else {
+      self.nodes[p as usize].next = n;
+    }
+    if n == LRU_NIL {
+      self.tail = p;
+    } else {
+      self.nodes[n as usize].prev = p;
+    }
+  }
+  #[inline]
+  fn move_to_back(&mut self, idx: u32) {
+    if self.tail != idx {
+      self.unlink(idx);
+      self.link_back(idx);
+    }
+  }
+  #[inline]
+  fn find_slot<Q: ?Sized + Eq + Hash>(&self, k: &Q, hash: u64) -> Option<(usize, u32)>
   where
     K: Borrow<Q>,
   {
-    let key = *self.map.get(k)?;
-    self.order.move_to_back(key);
-    Some(key)
+    let mask = self.slots.len().checked_sub(1)?;
+    let mut pos = (hash as usize) & mask;
+    loop {
+      let idx = self.slots[pos];
+      if idx == LRU_NIL {
+        return None;
+      }
+      if idx != LRU_TOMBSTONE {
+        let node = &self.nodes[idx as usize];
+        if node.hash == hash && node.key.as_ref().is_some_and(|nk| nk.borrow() == k) {
+          return Some((pos, idx));
+        }
+      }
+      pos = (pos + 1) & mask;
+    }
   }
+  fn rehash(&mut self, new_cap: usize) {
+    let new_cap = new_cap.next_power_of_two().max(8);
+    let mask = new_cap - 1;
+    let mut slots = vec![LRU_NIL; new_cap];
+    let mut cur = self.head;
+    while cur != LRU_NIL {
+      let node = &self.nodes[cur as usize];
+      let mut pos = (node.hash as usize) & mask;
+      while slots[pos] != LRU_NIL {
+        pos = (pos + 1) & mask;
+      }
+      slots[pos] = cur;
+      cur = node.next;
+    }
+    self.slots = slots;
+    self.tombstones = 0;
+  }
+  #[inline]
+  fn ensure_slot_capacity(&mut self) {
+    if self.slots.is_empty() {
+      self.rehash((self.cap.min(64) * 2).max(8));
+    } else if (self.len + self.tombstones + 1) * 4 >= self.slots.len() * 3 {
+      let target = if (self.len + 1) * 2 >= self.slots.len() { self.slots.len() * 2 } else { self.slots.len() };
+      self.rehash(target);
+    }
+  }
+  #[inline]
+  fn remove_slot_by_idx(&mut self, idx: u32, hash: u64) {
+    let mask = self.slots.len() - 1;
+    let mut pos = (hash as usize) & mask;
+    loop {
+      let s = self.slots[pos];
+      if s == idx {
+        self.slots[pos] = LRU_TOMBSTONE;
+        self.tombstones += 1;
+        return;
+      }
+      if s == LRU_NIL {
+        return;
+      }
+      pos = (pos + 1) & mask;
+    }
+  }
+  #[inline]
+  fn insert_slot(&mut self, idx: u32, hash: u64) {
+    let mask = self.slots.len() - 1;
+    let mut pos = (hash as usize) & mask;
+    loop {
+      let s = self.slots[pos];
+      if s == LRU_NIL {
+        self.slots[pos] = idx;
+        return;
+      }
+      if s == LRU_TOMBSTONE {
+        self.slots[pos] = idx;
+        self.tombstones -= 1;
+        return;
+      }
+      pos = (pos + 1) & mask;
+    }
+  }
+  pub fn clear(&mut self) {
+    self.slots.fill(LRU_NIL);
+    self.nodes.clear();
+    (self.head, self.tail, self.free, self.len, self.tombstones) = (LRU_NIL, LRU_NIL, LRU_NIL, 0, 0);
+  }
+  pub fn drain_all(&mut self) -> Vec<V> {
+    self.slots.fill(LRU_NIL);
+    (self.head, self.tail, self.free, self.len, self.tombstones) = (LRU_NIL, LRU_NIL, LRU_NIL, 0, 0);
+    self.nodes.drain(..).filter_map(|n| n.val).collect()
+  }
+  #[inline]
   pub fn get<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<&V>
   where
     K: Borrow<Q>,
   {
-    let key = self.touch(k)?;
-    self.order.get(key).map(|(_, v)| v)
+    let hash = self.hash_key(k);
+    let (_, idx) = self.find_slot(k, hash)?;
+    self.move_to_back(idx);
+    self.nodes[idx as usize].val.as_ref()
   }
+  #[inline]
   pub fn get_mut<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<&mut V>
   where
     K: Borrow<Q>,
   {
-    let key = self.touch(k)?;
-    self.order.get_mut(key).map(|(_, v)| v)
+    let hash = self.hash_key(k);
+    let (_, idx) = self.find_slot(k, hash)?;
+    self.move_to_back(idx);
+    self.nodes[idx as usize].val.as_mut()
   }
   pub fn remove<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<V>
   where
     K: Borrow<Q>,
   {
-    self.map.remove(k).and_then(|key| self.order.remove(key)).map(|(_, v)| v)
+    let hash = self.hash_key(k);
+    let (pos, idx) = self.find_slot(k, hash)?;
+    self.slots[pos] = LRU_TOMBSTONE;
+    self.tombstones += 1;
+    self.unlink(idx);
+    let node = &mut self.nodes[idx as usize];
+    node.key = None;
+    let val = node.val.take();
+    node.prev = LRU_NIL;
+    node.next = self.free;
+    self.free = idx;
+    self.len -= 1;
+    val
   }
   pub fn insert(&mut self, k: K, v: V) -> Option<V> {
     if self.cap == 0 {
       return None;
     }
-    if let Some(key) = self.touch(&k) {
-      return self.order.get_mut(key).map(|(_, old)| std::mem::replace(old, v));
+    let hash = self.hash_key(&k);
+    if let Some((_, idx)) = self.find_slot(&k, hash) {
+      self.move_to_back(idx);
+      return self.nodes[idx as usize].val.replace(v);
     }
-    let mut evicted = None;
-    while self.map.len() >= self.cap
-      && let Some((ek, ev)) = self.order.pop_front()
-    {
-      self.map.remove(&ek);
-      evicted = Some(ev);
+    if self.len >= self.cap && self.head != LRU_NIL {
+      let idx = self.head;
+      let old_hash = self.nodes[idx as usize].hash;
+      self.remove_slot_by_idx(idx, old_hash);
+      let node = &mut self.nodes[idx as usize];
+      node.hash = hash;
+      node.key = Some(k);
+      let evicted = node.val.replace(v);
+      self.move_to_back(idx);
+      self.ensure_slot_capacity();
+      self.insert_slot(idx, hash);
+      return evicted;
     }
-    let key = self.order.push_back((k.clone(), v));
-    self.map.insert(k, key);
-    evicted
+    self.ensure_slot_capacity();
+    let idx = if self.free != LRU_NIL {
+      let idx = self.free;
+      let node = &mut self.nodes[idx as usize];
+      self.free = node.next;
+      node.hash = hash;
+      node.key = Some(k);
+      node.val = Some(v);
+      idx
+    } else {
+      let idx = u32::try_from(self.nodes.len()).unwrap_or(LRU_NIL);
+      self.nodes.push(LruNode { hash, prev: LRU_NIL, next: LRU_NIL, key: Some(k), val: Some(v) });
+      idx
+    };
+    self.len += 1;
+    self.link_back(idx);
+    self.insert_slot(idx, hash);
+    None
   }
 }
 
@@ -622,21 +800,72 @@ impl fmt::Debug for EffectLabel {
   }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) enum IdPath {
-  Inline { len: u8, ids: [u64; 4] },
-  Deep(Arc<[u64]>),
+#[derive(Clone)]
+pub(super) enum InlineStr {
+  Inline { len: u8, buf: [u8; 23] },
+  Shared(Arc<str>),
 }
-impl Default for IdPath {
+impl InlineStr {
   #[inline]
-  fn default() -> Self {
-    Self::Inline { len: 0, ids: [0; 4] }
+  pub(super) fn from_str(s: &str) -> Self {
+    let b = s.as_bytes();
+    if b.len() <= 23 {
+      let mut buf = [0u8; 23];
+      buf[..b.len()].copy_from_slice(b);
+      Self::Inline { len: b.len() as u8, buf }
+    } else {
+      Self::Shared(Arc::from(s))
+    }
+  }
+  #[inline]
+  pub(super) fn as_str(&self) -> &str {
+    match self {
+      Self::Inline { len, buf } => std::str::from_utf8(&buf[..usize::from(*len)]).unwrap_or(""),
+      Self::Shared(s) => s,
+    }
   }
 }
-impl IdPath {
+impl Borrow<str> for InlineStr {
+  #[inline]
+  fn borrow(&self) -> &str {
+    self.as_str()
+  }
+}
+impl PartialEq for InlineStr {
+  #[inline]
+  fn eq(&self, other: &Self) -> bool {
+    self.as_str() == other.as_str()
+  }
+}
+impl Eq for InlineStr {}
+impl Hash for InlineStr {
+  #[inline]
+  fn hash<H: Hasher>(&self, state: &mut H) {
+    self.as_str().hash(state);
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum IdPath<const N: usize = 4> {
+  Inline { len: u8, ids: [u64; N] },
+  Deep(Arc<[u64]>),
+}
+impl<const N: usize> Default for IdPath<N> {
+  #[inline]
+  fn default() -> Self {
+    Self::Inline { len: 0, ids: [0; N] }
+  }
+}
+impl<const N: usize> IdPath<N> {
   #[inline]
   pub(super) fn single(id: u64) -> Self {
-    Self::Inline { len: 1, ids: [id, 0, 0, 0] }
+    let mut ids = [0u64; N];
+    if N > 0 {
+      ids[0] = id;
+      Self::Inline { len: 1, ids }
+    } else {
+      Self::Deep(Arc::from([id]))
+    }
   }
   #[inline]
   pub(super) fn is_empty(&self) -> bool {
@@ -652,7 +881,7 @@ impl IdPath {
   #[inline]
   pub(super) fn push(&self, id: u64) -> Self {
     match self {
-      Self::Inline { len, ids } if (*len as usize) < 4 => {
+      Self::Inline { len, ids } if usize::from(*len) < N => {
         let mut next = *ids;
         next[usize::from(*len)] = id;
         Self::Inline { len: *len + 1, ids: next }
@@ -670,6 +899,10 @@ pub(super) enum SingleOrMap<K, V> {
   Map(FastMap<K, V>),
 }
 impl<K: Eq + Hash, V> SingleOrMap<K, V> {
+  #[inline]
+  pub(super) fn is_empty(&self) -> bool {
+    matches!(self, Self::Empty)
+  }
   #[inline(always)]
   pub(super) fn get<Q: ?Sized + Eq + Hash>(&self, key: &Q) -> Option<&V>
   where
@@ -699,6 +932,17 @@ impl<K: Eq + Hash, V> SingleOrMap<K, V> {
       Self::Map(m) => m.get_mut(key),
     }
   }
+  #[inline]
+  pub(super) fn get_key_value<Q: ?Sized + Eq + Hash>(&self, key: &Q) -> Option<(&K, &V)>
+  where
+    K: Borrow<Q>,
+  {
+    match self {
+      Self::Single(k, v) => (k.borrow() == key).then_some((k, v)),
+      Self::Empty => None,
+      Self::Map(m) => m.get_key_value(key),
+    }
+  }
   pub(super) fn insert(&mut self, key: K, val: V) {
     match self {
       Self::Empty => *self = Self::Single(key, val),
@@ -714,19 +958,45 @@ impl<K: Eq + Hash, V> SingleOrMap<K, V> {
       Self::Map(m) => _ = m.insert(key, val),
     }
   }
-  pub(super) fn remove<Q: ?Sized + Eq + Hash>(&mut self, key: &Q)
+  pub(super) fn entry_or_default(&mut self, key: K) -> &mut V
+  where
+    V: Default,
+  {
+    if let Self::Empty = self {
+      *self = Self::Single(key, V::default());
+      let Self::Single(_, v) = self else { unreachable!() };
+      return v;
+    }
+    if let Self::Single(k, _) = self {
+      if *k == key {
+        let Self::Single(_, v) = self else { unreachable!() };
+        return v;
+      }
+      let Self::Single(k0, v0) = std::mem::replace(self, Self::Empty) else { unreachable!() };
+      let mut m = FastMap::with_capacity_and_hasher(4, FastBuildHasher::default());
+      m.insert(k0, v0);
+      *self = Self::Map(m);
+    }
+    let Self::Map(m) = self else { unreachable!() };
+    m.entry(key).or_default()
+  }
+  pub(super) fn remove<Q: ?Sized + Eq + Hash>(&mut self, key: &Q) -> Option<V>
   where
     K: Borrow<Q>,
   {
     match self {
-      Self::Empty => {}
-      Self::Single(k, _) if <K as Borrow<Q>>::borrow(k) == key => *self = Self::Empty,
-      Self::Single(..) => {}
+      Self::Empty => None,
+      Self::Single(k, _) if <K as Borrow<Q>>::borrow(k) == key => {
+        let Self::Single(_, v) = std::mem::replace(self, Self::Empty) else { unreachable!() };
+        Some(v)
+      }
+      Self::Single(..) => None,
       Self::Map(m) => {
-        m.remove(key);
+        let val = m.remove(key);
         if m.is_empty() {
           *self = Self::Empty;
         }
+        val
       }
     }
   }
@@ -735,6 +1005,54 @@ impl<K: Eq + Hash, V> SingleOrMap<K, V> {
       Self::Empty => {}
       Self::Single(k, v) => f(k, v),
       Self::Map(m) => m.iter().for_each(|(k, v)| f(k, v)),
+    }
+  }
+}
+
+#[derive(Default)]
+pub(super) enum DirtyKeys<K> {
+  #[default]
+  Empty,
+  One(K),
+  Many(FastSet<K>),
+}
+impl<K: Eq + Hash> DirtyKeys<K> {
+  #[inline]
+  pub(super) fn insert(&mut self, key: K) {
+    match self {
+      Self::Empty => *self = Self::One(key),
+      Self::One(k) if *k == key => {}
+      Self::One(_) => {
+        if let Self::One(k0) = std::mem::replace(self, Self::Empty) {
+          let mut set = FastSet::with_capacity_and_hasher(4, FastBuildHasher::default());
+          set.insert(k0);
+          set.insert(key);
+          *self = Self::Many(set);
+        }
+      }
+      Self::Many(s) => {
+        s.insert(key);
+      }
+    }
+  }
+  #[inline]
+  pub(super) fn clear(&mut self) {
+    match self {
+      Self::Many(s) => s.clear(),
+      _ => *self = Self::Empty,
+    }
+  }
+  #[inline]
+  pub(super) fn drain_each(&mut self, mut f: impl FnMut(K)) {
+    match std::mem::replace(self, Self::Empty) {
+      Self::Empty => {}
+      Self::One(k) => f(k),
+      Self::Many(mut s) => {
+        for k in s.drain() {
+          f(k);
+        }
+        *self = Self::Many(s);
+      }
     }
   }
 }
