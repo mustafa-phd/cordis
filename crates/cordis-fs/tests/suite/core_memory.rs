@@ -273,10 +273,11 @@ async fn policy_enforces_and_redacts_on_memory_fs() {
 #[test]
 fn copy_options_defaults_and_serde() {
   let def = CopyOptions::default();
-  assert_eq!(def, CopyOptions { recursive: false, force: true, error_on_exist: false });
+  assert_eq!(def, CopyOptions { recursive: false, force: true, error_on_exist: false, dereference: false, preserve_timestamps: false });
   assert_eq!(serde_json::from_str::<CopyOptions>("{}").unwrap(), def);
-  assert_eq!(serde_json::from_str::<CopyOptions>(r#"{"recursive":true}"#).unwrap(), CopyOptions { recursive: true, force: true, error_on_exist: false });
-  assert_eq!(serde_json::from_str::<CopyOptions>(r#"{"force":false,"error_on_exist":true}"#).unwrap(), CopyOptions { recursive: false, force: false, error_on_exist: true });
+  assert_eq!(serde_json::from_str::<CopyOptions>(r#"{"recursive":true}"#).unwrap(), CopyOptions { recursive: true, ..def });
+  assert_eq!(serde_json::from_str::<CopyOptions>(r#"{"force":false,"error_on_exist":true}"#).unwrap(), CopyOptions { force: false, error_on_exist: true, ..def });
+  assert_eq!(serde_json::from_str::<CopyOptions>(r#"{"dereference":true,"preserve_timestamps":true}"#).unwrap(), CopyOptions { dereference: true, preserve_timestamps: true, ..def });
 }
 
 #[cfg(feature = "memory")]
@@ -288,9 +289,9 @@ async fn memory_and_cross_mount_copy_policies_and_recursive_merge() {
   // Single-file copy conflict controls on MemoryFs.
   fs.write_file("memory:///src.txt", "new-data").await.unwrap();
   fs.write_file("memory:///dst.txt", "old").await.unwrap();
-  assert_eq!(fs.copy_with("memory:///src.txt", "memory:///dst.txt", CopyOptions { recursive: false, force: false, error_on_exist: false }).await.unwrap(), 0);
+  assert_eq!(fs.copy_with("memory:///src.txt", "memory:///dst.txt", CopyOptions { force: false, ..Default::default() }).await.unwrap(), 0);
   assert_eq!(fs.read_text("memory:///dst.txt").await.unwrap(), "old");
-  let err = fs.copy_with("memory:///src.txt", "memory:///dst.txt", CopyOptions { recursive: false, force: false, error_on_exist: true }).await.unwrap_err();
+  let err = fs.copy_with("memory:///src.txt", "memory:///dst.txt", CopyOptions { force: false, error_on_exist: true, ..Default::default() }).await.unwrap_err();
   assert_eq!(err.code, FsErrorCode::AlreadyExists);
   assert_eq!(fs.read_text("memory:///dst.txt").await.unwrap(), "old");
   assert_eq!(fs.copy_with("memory:///src.txt", "memory:///dst.txt", CopyOptions::default()).await.unwrap(), 8);
@@ -298,9 +299,9 @@ async fn memory_and_cross_mount_copy_policies_and_recursive_merge() {
 
   // Cross-mount single-file copy conflict controls.
   fs.write_file("mem2:///dst.txt", "keep").await.unwrap();
-  assert_eq!(fs.copy_with("memory:///src.txt", "mem2:///dst.txt", CopyOptions { recursive: false, force: false, error_on_exist: false }).await.unwrap(), 0);
+  assert_eq!(fs.copy_with("memory:///src.txt", "mem2:///dst.txt", CopyOptions { force: false, ..Default::default() }).await.unwrap(), 0);
   assert_eq!(fs.read_text("mem2:///dst.txt").await.unwrap(), "keep");
-  assert_eq!(fs.copy_with("memory:///src.txt", "mem2:///dst.txt", CopyOptions { recursive: false, force: false, error_on_exist: true }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(fs.copy_with("memory:///src.txt", "mem2:///dst.txt", CopyOptions { force: false, error_on_exist: true, ..Default::default() }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
   assert_eq!(fs.copy_with("memory:///src.txt", "mem2:///dst.txt", CopyOptions::default()).await.unwrap(), 8);
   assert_eq!(fs.read_text("mem2:///dst.txt").await.unwrap(), "new-data");
 
@@ -316,7 +317,7 @@ async fn memory_and_cross_mount_copy_policies_and_recursive_merge() {
   fs.symlink("existing.txt", "memory:///dst_dir/link.txt").await.unwrap();
 
   // Skip conflicts while merging new files and preserving pre-existing ones.
-  let copied = fs.copy_with("memory:///src_dir", "memory:///dst_dir", CopyOptions { recursive: true, force: false, error_on_exist: false }).await.unwrap();
+  let copied = fs.copy_with("memory:///src_dir", "memory:///dst_dir", CopyOptions { recursive: true, force: false, ..Default::default() }).await.unwrap();
   assert_eq!(copied, 5);
   assert_eq!(fs.read_text("memory:///dst_dir/existing.txt").await.unwrap(), "untouched");
   assert_eq!(fs.read_text("memory:///dst_dir/shared.txt").await.unwrap(), "from-dst");
@@ -324,12 +325,12 @@ async fn memory_and_cross_mount_copy_policies_and_recursive_merge() {
   assert_eq!(fs.read_link("memory:///dst_dir/link.txt").await.unwrap(), "existing.txt");
 
   // error_on_exist fails on conflicting file during merge.
-  let merr = fs.copy_with("memory:///src_dir", "memory:///dst_dir", CopyOptions { recursive: true, force: false, error_on_exist: true }).await.unwrap_err();
+  let merr = fs.copy_with("memory:///src_dir", "memory:///dst_dir", CopyOptions { recursive: true, force: false, error_on_exist: true, ..Default::default() }).await.unwrap_err();
   assert_eq!(merr.code, FsErrorCode::AlreadyExists);
   assert_eq!(fs.read_text("memory:///dst_dir/shared.txt").await.unwrap(), "from-dst");
 
   // force: true overwrites conflicting files and symlinks while preserving untouched files.
-  let overwritten = fs.copy_with("memory:///src_dir", "memory:///dst_dir", CopyOptions { recursive: true, force: true, error_on_exist: false }).await.unwrap();
+  let overwritten = fs.copy_with("memory:///src_dir", "memory:///dst_dir", CopyOptions { recursive: true, ..Default::default() }).await.unwrap();
   assert_eq!(overwritten, 13);
   assert_eq!(fs.read_text("memory:///dst_dir/existing.txt").await.unwrap(), "untouched");
   assert_eq!(fs.read_text("memory:///dst_dir/shared.txt").await.unwrap(), "from-src");
@@ -339,7 +340,7 @@ async fn memory_and_cross_mount_copy_policies_and_recursive_merge() {
   fs.mkdir_all("mem2:///merged").await.unwrap();
   fs.write_file("mem2:///merged/shared.txt", "m2-orig").await.unwrap();
   fs.write_file("mem2:///merged/pre.txt", "stay").await.unwrap();
-  let xcopied = fs.copy_with("memory:///src_dir", "mem2:///merged", CopyOptions { recursive: true, force: false, error_on_exist: false }).await.unwrap();
+  let xcopied = fs.copy_with("memory:///src_dir", "mem2:///merged", CopyOptions { recursive: true, force: false, ..Default::default() }).await.unwrap();
   assert_eq!(xcopied, 5);
   assert_eq!(fs.read_text("mem2:///merged/pre.txt").await.unwrap(), "stay");
   assert_eq!(fs.read_text("mem2:///merged/shared.txt").await.unwrap(), "m2-orig");
@@ -347,9 +348,9 @@ async fn memory_and_cross_mount_copy_policies_and_recursive_merge() {
 
   // Directory-over-file and file-over-directory collisions fail cleanly.
   fs.write_file("memory:///collide_file", "not-a-dir").await.unwrap();
-  assert_eq!(fs.copy_with("memory:///src_dir", "memory:///collide_file", CopyOptions { recursive: true, force: true, error_on_exist: false }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(fs.copy_with("memory:///src_dir", "memory:///collide_file", CopyOptions { recursive: true, ..Default::default() }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
   assert_eq!(fs.read_text("memory:///collide_file").await.unwrap(), "not-a-dir");
-  assert_eq!(fs.copy_with("memory:///src.txt", "memory:///dst_dir", CopyOptions { recursive: false, force: false, error_on_exist: false }).await.unwrap_err().code, FsErrorCode::IsADirectory);
+  assert_eq!(fs.copy_with("memory:///src.txt", "memory:///dst_dir", CopyOptions { force: false, ..Default::default() }).await.unwrap_err().code, FsErrorCode::IsADirectory);
 }
 
 #[cfg(feature = "memory")]
@@ -1057,4 +1058,106 @@ async fn memory_fs_prefix_scoped_watcher_fanout_and_dead_pruning() {
   for (w, _) in unrelated {
     w.dispose();
   }
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn memory_and_cross_mount_copy_preserve_timestamps_and_dereference() {
+  let fs = mounted_mem();
+  let _m2 = fs.mount("mem2:", Arc::new(MemoryFs::new())).unwrap();
+
+  let t_root = 1_650_000_000_000i64;
+  let t_sub = 1_660_000_000_000i64;
+  let t_file_a = 1_670_000_000_000i64;
+  let t_file_b = 1_680_000_000_000i64;
+
+  // Build source tree with distinct historical timestamps.
+  fs.mkdir_all("memory:///src/sub").await.unwrap();
+  fs.write_file("memory:///src/a.txt", "alpha").await.unwrap();
+  fs.write_file("memory:///src/sub/b.txt", "bravo").await.unwrap();
+  fs.set_times("memory:///src/a.txt", FileTimes { accessed_ms: None, modified_ms: Some(t_file_a) }).await.unwrap();
+  fs.set_times("memory:///src/sub/b.txt", FileTimes { accessed_ms: None, modified_ms: Some(t_file_b) }).await.unwrap();
+  fs.set_times("memory:///src/sub", FileTimes { accessed_ms: None, modified_ms: Some(t_sub) }).await.unwrap();
+  fs.set_times("memory:///src", FileTimes { accessed_ms: None, modified_ms: Some(t_root) }).await.unwrap();
+
+  // Single-file MemoryFs copy: preserve_timestamps=false uses current time; true preserves source mtime.
+  fs.copy_with("memory:///src/a.txt", "memory:///no_ts.txt", CopyOptions::default()).await.unwrap();
+  assert!(fs.stat("memory:///no_ts.txt").await.unwrap().mtime_ms > t_file_a);
+  fs.copy_with("memory:///src/a.txt", "memory:///with_ts.txt", CopyOptions { preserve_timestamps: true, ..Default::default() }).await.unwrap();
+  assert_eq!(fs.stat("memory:///with_ts.txt").await.unwrap().mtime_ms, t_file_a);
+
+  // Cross-mount single-file copy preserves timestamps when requested and does not touch skipped files.
+  fs.copy_with("memory:///src/a.txt", "mem2:///with_ts.txt", CopyOptions { preserve_timestamps: true, ..Default::default() }).await.unwrap();
+  assert_eq!(fs.stat("mem2:///with_ts.txt").await.unwrap().mtime_ms, t_file_a);
+  let t_keep = 1_690_000_000_000i64;
+  fs.write_file("mem2:///keep.txt", "keep").await.unwrap();
+  fs.set_times("mem2:///keep.txt", FileTimes { accessed_ms: None, modified_ms: Some(t_keep) }).await.unwrap();
+  assert_eq!(fs.copy_with("memory:///src/a.txt", "mem2:///keep.txt", CopyOptions { force: false, preserve_timestamps: true, ..Default::default() }).await.unwrap(), 0);
+  assert_eq!(fs.stat("mem2:///keep.txt").await.unwrap().mtime_ms, t_keep);
+
+  // Recursive same-mount and cross-mount copies preserve both file and directory timestamps (post-order).
+  for dst_root in ["memory:///dst_tree", "mem2:///dst_tree"] {
+    fs.copy_with("memory:///src", dst_root, CopyOptions { recursive: true, preserve_timestamps: true, ..Default::default() }).await.unwrap();
+    assert_eq!(fs.stat(format!("{dst_root}/a.txt")).await.unwrap().mtime_ms, t_file_a);
+    assert_eq!(fs.stat(format!("{dst_root}/sub/b.txt")).await.unwrap().mtime_ms, t_file_b);
+    assert_eq!(fs.stat(format!("{dst_root}/sub")).await.unwrap().mtime_ms, t_sub);
+    assert_eq!(fs.stat(dst_root).await.unwrap().mtime_ms, t_root);
+  }
+
+  // Symlink dereferencing (file symlink, directory symlink, and non-cyclic sibling symlinks).
+  fs.mkdir_all("memory:///shared_dir").await.unwrap();
+  fs.write_file("memory:///shared_dir/item.txt", "shared").await.unwrap();
+  fs.set_times("memory:///shared_dir/item.txt", FileTimes { accessed_ms: None, modified_ms: Some(t_file_b) }).await.unwrap();
+  fs.set_times("memory:///shared_dir", FileTimes { accessed_ms: None, modified_ms: Some(t_sub) }).await.unwrap();
+
+  fs.mkdir_all("memory:///sym_tree").await.unwrap();
+  fs.symlink("../src/a.txt", "memory:///sym_tree/file_link").await.unwrap();
+  fs.symlink("../shared_dir", "memory:///sym_tree/dir_link_1").await.unwrap();
+  fs.symlink("../shared_dir", "memory:///sym_tree/dir_link_2").await.unwrap();
+
+  // Default (dereference: false) preserves symlinks.
+  fs.copy_with("memory:///sym_tree", "memory:///copied_links", CopyOptions { recursive: true, ..Default::default() }).await.unwrap();
+  assert_eq!(fs.lstat("memory:///copied_links/file_link").await.unwrap().entry_type, EntryType::Symlink);
+  assert_eq!(fs.lstat("memory:///copied_links/dir_link_1").await.unwrap().entry_type, EntryType::Symlink);
+
+  // dereference: true materializes symlink targets as real files/dirs and preserves target timestamps.
+  fs.copy_with("memory:///sym_tree", "memory:///copied_deref", CopyOptions { recursive: true, dereference: true, preserve_timestamps: true, ..Default::default() }).await.unwrap();
+  assert_eq!(fs.lstat("memory:///copied_deref/file_link").await.unwrap().entry_type, EntryType::File);
+  assert_eq!(fs.read_text("memory:///copied_deref/file_link").await.unwrap(), "alpha");
+  assert_eq!(fs.stat("memory:///copied_deref/file_link").await.unwrap().mtime_ms, t_file_a);
+  for d in ["dir_link_1", "dir_link_2"] {
+    assert_eq!(fs.lstat(format!("memory:///copied_deref/{d}")).await.unwrap().entry_type, EntryType::Directory);
+    assert_eq!(fs.read_text(format!("memory:///copied_deref/{d}/item.txt")).await.unwrap(), "shared");
+    assert_eq!(fs.stat(format!("memory:///copied_deref/{d}/item.txt")).await.unwrap().mtime_ms, t_file_b);
+    assert_eq!(fs.stat(format!("memory:///copied_deref/{d}")).await.unwrap().mtime_ms, t_sub);
+  }
+
+  // Broken symlink fails with NotFound under dereference: true.
+  fs.mkdir_all("memory:///broken_tree").await.unwrap();
+  fs.symlink("missing_target.txt", "memory:///broken_tree/dangling").await.unwrap();
+  assert_eq!(fs.copy_with("memory:///broken_tree", "memory:///broken_dst", CopyOptions { recursive: true, dereference: true, ..Default::default() }).await.unwrap_err().code, FsErrorCode::NotFound);
+
+  // Symlink cycle (ancestor back-link) fails with InvalidPath under dereference: true.
+  fs.mkdir_all("memory:///cycle_tree/sub").await.unwrap();
+  fs.symlink("..", "memory:///cycle_tree/sub/back").await.unwrap();
+  assert_eq!(fs.copy_with("memory:///cycle_tree", "memory:///cycle_dst", CopyOptions { recursive: true, dereference: true, ..Default::default() }).await.unwrap_err().code, FsErrorCode::InvalidPath);
+
+  // Mutual directory symlink 2-cycle fails with InvalidPath under dereference: true.
+  fs.mkdir_all("memory:///mutual/a").await.unwrap();
+  fs.mkdir_all("memory:///mutual/b").await.unwrap();
+  fs.symlink("../b", "memory:///mutual/a/to_b").await.unwrap();
+  fs.symlink("../a", "memory:///mutual/b/to_a").await.unwrap();
+  assert_eq!(fs.copy_with("memory:///mutual", "memory:///mutual_dst", CopyOptions { recursive: true, dereference: true, ..Default::default() }).await.unwrap_err().code, FsErrorCode::InvalidPath);
+
+  // Policy escape rejection under dereference: true fails with InterceptDenied.
+  fs.mkdir_all("memory:///secret").await.unwrap();
+  fs.write_file("memory:///secret/token.txt", "top-secret").await.unwrap();
+  fs.mkdir_all("memory:///allowed/in").await.unwrap();
+  fs.symlink("../../secret/token.txt", "memory:///allowed/in/escape").await.unwrap();
+  let scoped = fs.with_intercept(FsIntercept::allow("memory:///allowed/", FsPermissionSet::ALL)).unwrap();
+  assert_eq!(
+    scoped.copy_with("memory:///allowed/in", "memory:///allowed/out", CopyOptions { recursive: true, dereference: true, ..Default::default() }).await.unwrap_err().code,
+    FsErrorCode::InterceptDenied
+  );
+  assert!(!fs.exists("memory:///allowed/out/escape").await.unwrap());
 }
