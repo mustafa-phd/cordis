@@ -269,6 +269,7 @@ impl Http {
     let max_redirects = init.max_redirects.unwrap_or(p.max_redirects);
     let max_body = init.max_body_bytes;
     let mut hops = 0usize;
+    let mut previous = Vec::new();
     loop {
       check_abort(hop_sig.as_ref())?;
       let follow = redirect_mode == RedirectMode::Follow;
@@ -318,8 +319,11 @@ impl Http {
               init.headers.remove_discard(h);
             }
           }
+          let mut stop = false;
           if let Some(hook) = hop_ctx.on_redirect.as_ref() {
-            match hook(RedirectHop { status: resp.status, hop: hops + 1, from: cur_url.clone(), to: next_url.clone() }).await {
+            previous.push(cur_url.clone());
+            match hook(RedirectHop { status: resp.status, hop: hops + 1, from: cur_url.clone(), to: next_url.clone(), previous: previous.clone(), headers: resp.headers.clone() }).await {
+              Ok(action) if action.stop => stop = true,
               Ok(action) if action.pinned_addrs.is_some() => init.pinned_addrs = action.pinned_addrs,
               Ok(_) => {}
               Err(e) => {
@@ -328,22 +332,24 @@ impl Http {
               }
             }
           }
-          let downgrade = (resp.status == 303 && init.method != "HEAD") || (matches!(resp.status, 301 | 302) && init.method == "POST");
-          let strip_body = downgrade || resp.status == 303;
-          resp.cancel();
-          if strip_body {
-            if downgrade {
-              init.method = "GET".into();
+          if !stop {
+            let downgrade = (resp.status == 303 && init.method != "HEAD") || (matches!(resp.status, 301 | 302) && init.method == "POST");
+            let strip_body = downgrade || resp.status == 303;
+            resp.cancel();
+            if strip_body {
+              if downgrade {
+                init.method = "GET".into();
+              }
+              init.body = RequestBody::Empty;
+              for h in ["content-length", "content-type", "transfer-encoding"] {
+                init.headers.remove_discard(h);
+              }
+            } else {
+              init.body = body_backup.ok_or_else(|| rerr("cannot replay streaming body across redirect".into()))?;
             }
-            init.body = RequestBody::Empty;
-            for h in ["content-length", "content-type", "transfer-encoding"] {
-              init.headers.remove_discard(h);
-            }
-          } else {
-            init.body = body_backup.ok_or_else(|| rerr("cannot replay streaming body across redirect".into()))?;
+            (cur_url, hops) = (next_url, hops + 1);
+            continue;
           }
-          (cur_url, hops) = (next_url, hops + 1);
-          continue;
         }
       }
       let mut resp = resp.with_meta(HttpRequestMeta { method: if can_follow { init.method } else { saved_method }, url: sanitize_parsed_url(&cur_url) });

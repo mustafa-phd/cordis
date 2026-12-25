@@ -12,7 +12,7 @@ use url::Url;
 
 use crate::body::RequestBody;
 use crate::error::{ConfigValidationError, HttpError};
-use crate::headers::{HeaderPatch, HeaderPatchOp, is_valid_http_field_value, is_valid_http_token};
+use crate::headers::{HeaderPatch, HeaderPatchOp, HttpHeaders, is_valid_http_field_value, is_valid_http_token};
 use crate::proxy::{CompiledProxy, ProxyConfig, ResolvedProxy, parse_no_proxy_matcher};
 use crate::retry::{RetryConfig, validate_retry_config};
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
@@ -46,11 +46,28 @@ pub struct RedirectHop {
   pub hop: usize,
   pub from: Url,
   pub to: Url,
+  pub previous: Vec<Url>,
+  pub headers: HttpHeaders,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct RedirectAction {
   pub pinned_addrs: Option<Vec<SocketAddr>>,
+  pub stop: bool,
+}
+
+impl RedirectAction {
+  pub fn follow() -> Self {
+    Self::default()
+  }
+
+  pub fn follow_pinned(addrs: Vec<SocketAddr>) -> Self {
+    Self { pinned_addrs: Some(addrs), stop: false }
+  }
+
+  pub fn stop() -> Self {
+    Self { pinned_addrs: None, stop: true }
+  }
 }
 
 pub type RedirectHook = Arc<dyn Fn(RedirectHop) -> Pin<Box<dyn Future<Output = Result<RedirectAction, HttpError>> + Send>> + Send + Sync>;
