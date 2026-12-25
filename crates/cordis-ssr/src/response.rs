@@ -26,20 +26,63 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
   m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub(crate) async fn await_timeout<T, F: Future<Output = Result<T, SsrError>>>(fut: F, boundary: Option<Duration>, rem: Option<Duration>, label: &str, id: u64) -> Result<T, SsrError> {
+pub(crate) struct TimeoutFuture<F> {
+  fut: F,
   #[cfg(not(target_arch = "wasm32"))]
-  if tokio::runtime::Handle::try_current().is_ok()
-    && let Some(dur) = boundary.into_iter().chain(rem).min()
-  {
-    let err = || SsrError::Timeout(format!("{label} {id} timeout ({}ms)", dur.as_millis()));
-    if dur.is_zero() && rem == Some(Duration::ZERO) {
-      return Err(err());
+  dur: Option<Duration>,
+  #[cfg(not(target_arch = "wasm32"))]
+  expired_zero: bool,
+  #[cfg(not(target_arch = "wasm32"))]
+  sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+  #[cfg(not(target_arch = "wasm32"))]
+  label: &'static str,
+  #[cfg(not(target_arch = "wasm32"))]
+  id: u64,
+}
+
+impl<F: Unpin> Unpin for TimeoutFuture<F> {}
+
+impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> TimeoutFuture<F> {
+  pub(crate) fn new(fut: F, boundary: Option<Duration>, rem: Option<Duration>, label: &'static str, id: u64) -> Self {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      let dur = if boundary.is_some() || rem.is_some() { if tokio::runtime::Handle::try_current().is_ok() { boundary.into_iter().chain(rem).min() } else { None } } else { None };
+      let expired_zero = dur == Some(Duration::ZERO) && rem == Some(Duration::ZERO);
+      Self { fut, dur, expired_zero, sleep: None, label, id }
     }
-    return tokio::time::timeout(dur, fut).await.unwrap_or_else(|_| Err(err()));
+    #[cfg(target_arch = "wasm32")]
+    {
+      let _ = (boundary, rem, label, id);
+      Self { fut }
+    }
   }
-  #[cfg(target_arch = "wasm32")]
-  let _ = (boundary, rem, label, id);
-  fut.await
+}
+
+impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> Future for TimeoutFuture<F> {
+  type Output = Result<T, SsrError>;
+  fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if self.expired_zero {
+      let dur = self.dur.unwrap_or(Duration::ZERO);
+      return std::task::Poll::Ready(Err(SsrError::Timeout(format!("{} {} timeout ({}ms)", self.label, self.id, dur.as_millis()))));
+    }
+    if let std::task::Poll::Ready(v) = std::pin::Pin::new(&mut self.fut).poll(cx) {
+      return std::task::Poll::Ready(v);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(dur) = self.dur {
+      let sleep = self.sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep(dur)));
+      if sleep.as_mut().poll(cx).is_ready() {
+        return std::task::Poll::Ready(Err(SsrError::Timeout(format!("{} {} timeout ({}ms)", self.label, self.id, dur.as_millis()))));
+      }
+    }
+    std::task::Poll::Pending
+  }
+}
+
+pub(crate) async fn await_timeout<T, F: Future<Output = Result<T, SsrError>>>(fut: F, boundary: Option<Duration>, rem: Option<Duration>, label: &'static str, id: u64) -> Result<T, SsrError> {
+  let fut = std::pin::pin!(fut);
+  TimeoutFuture::new(fut, boundary, rem, label, id).await
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

@@ -8,6 +8,7 @@ use crate::{
 use futures_util::future::{BoxFuture, join_all};
 use serde::{Deserialize, Serialize};
 use std::{
+  borrow::Cow,
   collections::{HashMap, HashSet},
   future::Future,
   prelude::v1::*,
@@ -21,12 +22,12 @@ pub(crate) enum HeadKey {
   Title,
   Charset,
   Canonical,
-  MetaName(String),
-  MetaProp(String),
-  MetaHttpEquiv(String),
-  Stylesheet(String),
-  ModulePreload(String),
-  Preload(Option<String>, String),
+  MetaName(Cow<'static, str>),
+  MetaProp(Cow<'static, str>),
+  MetaHttpEquiv(Cow<'static, str>),
+  Stylesheet(Cow<'static, str>),
+  ModulePreload(Cow<'static, str>),
+  Preload(Option<Cow<'static, str>>, Cow<'static, str>),
 }
 
 impl HeadKey {
@@ -35,25 +36,34 @@ impl HeadKey {
   }
 }
 
-fn find_attr<'a>(attrs: &'a [(std::borrow::Cow<'static, str>, std::borrow::Cow<'static, str>)], name: &str) -> Option<&'a str> {
-  attrs.iter().find_map(|(k, v)| k.eq_ignore_ascii_case(name).then_some(v.as_ref()))
+#[inline]
+fn cow_lower(c: Cow<'static, str>) -> Cow<'static, str> {
+  if c.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(c.to_ascii_lowercase()) } else { c }
+}
+
+fn find_attr_cow<'a>(attrs: &'a [(Cow<'static, str>, Cow<'static, str>)], name: &str) -> Option<&'a Cow<'static, str>> {
+  attrs.iter().find_map(|(k, v)| k.eq_ignore_ascii_case(name).then_some(v))
+}
+
+fn find_attr<'a>(attrs: &'a [(Cow<'static, str>, Cow<'static, str>)], name: &str) -> Option<&'a str> {
+  find_attr_cow(attrs, name).map(Cow::as_ref)
 }
 
 fn head_key(node: &Html) -> Option<HeadKey> {
   let Html::Element(tag, attrs, _) = node else { return None };
-  let attr = |t| find_attr(attrs, t);
+  let attr = |t| find_attr_cow(attrs, t);
   match lower_ascii(tag, &mut [0; 16])? {
     b"title" => Some(HeadKey::Title),
     b"meta" if attr("charset").is_some() => Some(HeadKey::Charset),
     b"meta" => attr("name")
-      .map(|n| HeadKey::MetaName(n.to_ascii_lowercase()))
-      .or_else(|| attr("property").map(|p| HeadKey::MetaProp(p.to_ascii_lowercase())))
-      .or_else(|| attr("http-equiv").map(|h| HeadKey::MetaHttpEquiv(h.to_ascii_lowercase()))),
-    b"link" => match lower_ascii(attr("rel")?, &mut [0; 16])? {
+      .map(|n| HeadKey::MetaName(cow_lower(n.clone())))
+      .or_else(|| attr("property").map(|p| HeadKey::MetaProp(cow_lower(p.clone()))))
+      .or_else(|| attr("http-equiv").map(|h| HeadKey::MetaHttpEquiv(cow_lower(h.clone())))),
+    b"link" => match lower_ascii(attr("rel")?.as_ref(), &mut [0; 16])? {
       b"canonical" => Some(HeadKey::Canonical),
-      b"stylesheet" => Some(HeadKey::Stylesheet(attr("href")?.to_owned())),
-      b"modulepreload" => Some(HeadKey::ModulePreload(attr("href")?.to_owned())),
-      b"preload" => Some(HeadKey::Preload(attr("as").map(str::to_ascii_lowercase), attr("href")?.to_owned())),
+      b"stylesheet" => Some(HeadKey::Stylesheet(attr("href")?.clone())),
+      b"modulepreload" => Some(HeadKey::ModulePreload(attr("href")?.clone())),
+      b"preload" => Some(HeadKey::Preload(attr("as").map(|a| cow_lower(a.clone())), attr("href")?.clone())),
       _ => None,
     },
     _ => None,
@@ -66,12 +76,26 @@ fn html_node_to_link_header(node: &Html) -> Option<String> {
 }
 
 pub(crate) fn collect_link_headers_from_nodes(nodes: &[Html], seen: &mut HashSet<String>, mut on_header: impl FnMut(String)) {
-  let mut stack: Vec<(usize, &Html)> = nodes.iter().rev().map(|n| (0, n)).collect();
-  while let Some((depth, node)) = stack.pop() {
-    match node {
-      Html::Fragment(v) | Html::Head(v) if depth < MAX_HEAD_COLLECT_DEPTH => stack.extend(v.iter().rev().map(|c| (depth + 1, c))),
+  let mut stack: Vec<(usize, &Html)> = Vec::new();
+  for root in nodes {
+    match root {
+      Html::Fragment(v) | Html::Head(v) => {
+        stack.extend(v.iter().rev().map(|c| (1usize, c)));
+        while let Some((depth, node)) = stack.pop() {
+          match node {
+            Html::Fragment(v) | Html::Head(v) if depth < MAX_HEAD_COLLECT_DEPTH => stack.extend(v.iter().rev().map(|c| (depth + 1, c))),
+            _ => {
+              if let Some(hdr) = html_node_to_link_header(node)
+                && seen.insert(hdr.clone())
+              {
+                on_header(hdr);
+              }
+            }
+          }
+        }
+      }
       _ => {
-        if let Some(hdr) = html_node_to_link_header(node)
+        if let Some(hdr) = html_node_to_link_header(root)
           && seen.insert(hdr.clone())
         {
           on_header(hdr);
@@ -81,33 +105,118 @@ pub(crate) fn collect_link_headers_from_nodes(nodes: &[Html], seen: &mut HashSet
   }
 }
 
-#[derive(Default)]
-pub(crate) struct HeadCollector(pub(crate) Vec<Html>, HashMap<HeadKey, usize>);
+const HEAD_SMALL_CAP: usize = 16;
 
-impl HeadCollector {
-  pub(crate) fn extend(&mut self, items: impl IntoIterator<Item = Html>) {
-    let mut stack = Vec::new();
-    for root in items {
-      stack.push((0usize, root));
-      while let Some((depth, mut n)) = stack.pop() {
-        match &mut n {
-          Html::Empty => {}
-          Html::Fragment(v) | Html::Head(v) if depth < MAX_HEAD_COLLECT_DEPTH => stack.extend(std::mem::take(v).into_iter().rev().map(|c| (depth + 1, c))),
-          Html::Fragment(_) | Html::Head(_) => {}
-          _ if self.0.len() >= DEFAULT_MAX_HEAD_ELEMENTS => {}
-          _ => match head_key(&n) {
-            None => self.0.push(n),
-            Some(k) if !self.1.contains_key(&k) => {
-              self.1.insert(k, self.0.len());
-              self.0.push(n);
-            }
-            Some(_) => {}
-          },
+pub(crate) enum HeadKeySet {
+  Small(Vec<HeadKey>),
+  Large(HashSet<HeadKey>),
+}
+
+impl Default for HeadKeySet {
+  fn default() -> Self {
+    Self::Small(Vec::new())
+  }
+}
+
+impl HeadKeySet {
+  pub(crate) fn insert(&mut self, k: HeadKey) -> bool {
+    match self {
+      Self::Small(v) => {
+        if v.iter().any(|ek| ek == &k) {
+          return false;
         }
+        if v.len() < HEAD_SMALL_CAP {
+          v.push(k);
+          return true;
+        }
+        let mut s = HashSet::with_capacity(v.len() * 2);
+        for ek in v.drain(..) {
+          s.insert(ek);
+        }
+        let inserted = s.insert(k);
+        *self = Self::Large(s);
+        inserted
+      }
+      Self::Large(s) => s.insert(k),
+    }
+  }
+}
+
+enum HeadIndex {
+  Small(Vec<(HeadKey, usize)>),
+  Large(HashMap<HeadKey, usize>),
+}
+
+impl Default for HeadIndex {
+  fn default() -> Self {
+    Self::Small(Vec::new())
+  }
+}
+
+impl HeadIndex {
+  fn contains_key(&self, k: &HeadKey) -> bool {
+    match self {
+      Self::Small(v) => v.iter().any(|(ek, _)| ek == k),
+      Self::Large(m) => m.contains_key(k),
+    }
+  }
+  fn insert(&mut self, k: HeadKey, idx: usize) {
+    match self {
+      Self::Small(v) if v.len() < HEAD_SMALL_CAP => v.push((k, idx)),
+      Self::Small(v) => {
+        let mut m = HashMap::with_capacity(v.len() * 2);
+        for (ek, ei) in v.drain(..) {
+          m.insert(ek, ei);
+        }
+        m.insert(k, idx);
+        *self = Self::Large(m);
+      }
+      Self::Large(m) => {
+        m.insert(k, idx);
       }
     }
   }
-  fn retain_new(self, seen: &mut HashSet<HeadKey>, em: &mut HashSet<HeadKey>) -> Vec<Html> {
+}
+
+#[derive(Default)]
+pub(crate) struct HeadCollector(pub(crate) Vec<Html>, HeadIndex);
+
+impl HeadCollector {
+  #[inline]
+  fn push_leaf(&mut self, n: Html) {
+    if self.0.len() >= DEFAULT_MAX_HEAD_ELEMENTS {
+      return;
+    }
+    match head_key(&n) {
+      None => self.0.push(n),
+      Some(k) if !self.1.contains_key(&k) => {
+        self.1.insert(k, self.0.len());
+        self.0.push(n);
+      }
+      Some(_) => {}
+    }
+  }
+  pub(crate) fn extend(&mut self, items: impl IntoIterator<Item = Html>) {
+    let mut stack: Vec<(usize, Html)> = Vec::new();
+    for mut root in items {
+      match &mut root {
+        Html::Empty => {}
+        Html::Fragment(v) | Html::Head(v) => {
+          stack.extend(std::mem::take(v).into_iter().rev().map(|c| (1usize, c)));
+          while let Some((depth, mut n)) = stack.pop() {
+            match &mut n {
+              Html::Empty => {}
+              Html::Fragment(v) | Html::Head(v) if depth < MAX_HEAD_COLLECT_DEPTH => stack.extend(std::mem::take(v).into_iter().rev().map(|c| (depth + 1, c))),
+              Html::Fragment(_) | Html::Head(_) => {}
+              _ => self.push_leaf(n),
+            }
+          }
+        }
+        _ => self.push_leaf(root),
+      }
+    }
+  }
+  fn retain_new(self, seen: &mut HeadKeySet, em: &mut HeadKeySet) -> Vec<Html> {
     self.retain_by(|k| {
       if !seen.insert(k.clone()) {
         return false;
@@ -118,14 +227,26 @@ impl HeadCollector {
       true
     })
   }
-  pub(crate) fn drain_keys(self, em: &mut HashSet<HeadKey>, keys: &mut HashSet<HeadKey>) -> Vec<Html> {
+  pub(crate) fn drain_keys(self, em: &mut HeadKeySet, keys: &mut HeadKeySet) -> Vec<Html> {
     self.retain_new(keys, em)
   }
   fn retain_by(mut self, mut keep: impl FnMut(HeadKey) -> bool) -> Vec<Html> {
     let mut drop_idx: Option<Vec<bool>> = None;
-    for (k, i) in self.1 {
+    let mut check = |k: HeadKey, i: usize| {
       if !keep(k) {
         drop_idx.get_or_insert_with(|| vec![false; self.0.len()])[i] = true;
+      }
+    };
+    match self.1 {
+      HeadIndex::Small(v) => {
+        for (k, i) in v {
+          check(k, i);
+        }
+      }
+      HeadIndex::Large(m) => {
+        for (k, i) in m {
+          check(k, i);
+        }
       }
     }
     if let Some(drop_idx) = drop_idx {
@@ -134,10 +255,10 @@ impl HeadCollector {
     }
     self.0
   }
-  pub(crate) fn filter_emit_once(self, em: &mut HashSet<HeadKey>) -> Vec<Html> {
+  pub(crate) fn filter_emit_once(self, em: &mut HeadKeySet) -> Vec<Html> {
     self.retain_by(|k| !k.emit_once() || em.insert(k))
   }
-  pub(crate) fn filter_resolved(node: Html, seen: &mut HashSet<HeadKey>, em: &mut HashSet<HeadKey>) -> Html {
+  pub(crate) fn filter_resolved(node: Html, seen: &mut HeadKeySet, em: &mut HeadKeySet) -> Html {
     let mut hc = Self::default();
     hc.extend([node]);
     let mut kept = hc.retain_new(seen, em);
