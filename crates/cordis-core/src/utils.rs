@@ -402,6 +402,14 @@ pub(super) fn catch_async_call<O: Send + 'static, Fut: Future<Output = Result<O,
     Err(e) => Box::pin(ready(Err(e))),
   }
 }
+pub(super) fn catch_async_unit<O: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static>(
+  name: &'static str, f: impl FnOnce() -> Fut,
+) -> BoxFuture<'static, Result<(), CoreError>> {
+  match catch_sync(name, || Ok(f())) {
+    Ok(fut) => Box::pin(async move { AssertUnwindSafe(fut).catch_unwind().await.unwrap_or_else(|p| Err(CoreError::from_panic(p, name))).map(|_| ()) }),
+    Err(e) => Box::pin(ready(Err(e))),
+  }
+}
 pub(super) fn append_u64(base: &[u64], id: u64) -> Arc<[u64]> {
   base.iter().copied().chain([id]).collect()
 }
@@ -450,6 +458,12 @@ impl Default for FastBuildHasher {
     Self(hash_seed())
   }
 }
+const FAST_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
+#[inline]
+const fn hash_mix(h: u64, v: u64) -> u64 {
+  (h.rotate_left(5) ^ v).wrapping_mul(FAST_HASH_K)
+}
+
 pub(super) struct FastHasher(u64);
 impl Hasher for FastHasher {
   #[inline]
@@ -458,23 +472,22 @@ impl Hasher for FastHasher {
   }
   #[inline]
   fn write(&mut self, bytes: &[u8]) {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
     let (mut h, (chunks, rem)) = (self.0, bytes.as_chunks::<8>());
     for &c in chunks {
-      h = (h.rotate_left(5) ^ u64::from_ne_bytes(c)).wrapping_mul(K);
+      h = hash_mix(h, u64::from_ne_bytes(c));
     }
     for &b in rem {
-      h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+      h = hash_mix(h, u64::from(b));
     }
     self.0 = h;
   }
   #[inline]
   fn write_u8(&mut self, i: u8) {
-    self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    self.0 = hash_mix(self.0, u64::from(i));
   }
   #[inline]
   fn write_u64(&mut self, i: u64) {
-    self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    self.0 = hash_mix(self.0, i);
   }
   #[inline]
   fn write_u128(&mut self, i: u128) {
@@ -515,13 +528,12 @@ impl<T> std::ops::DerefMut for CachePadded<T> {
 
 #[inline]
 pub(super) const fn hash_str_const(s: &str) -> u64 {
-  const K: u64 = 0x517c_c1b7_2722_0a95;
   let b = s.as_bytes();
   let mut h: u64 = 0xcbf2_9ce4_8422_2325;
   let mut i = 0;
   while i + 8 <= b.len() {
     let w = u64::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3], b[i + 4], b[i + 5], b[i + 6], b[i + 7]]);
-    h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+    h = hash_mix(h, w);
     i += 8;
   }
   let mut tail: u64 = 0;
@@ -532,9 +544,9 @@ pub(super) const fn hash_str_const(s: &str) -> u64 {
     i += 1;
   }
   if shift > 0 {
-    h = (h.rotate_left(5) ^ tail).wrapping_mul(K);
+    h = hash_mix(h, tail);
   }
-  (h.rotate_left(5) ^ (b.len() as u64)).wrapping_mul(K)
+  hash_mix(h, b.len() as u64)
 }
 
 #[inline]
@@ -552,55 +564,117 @@ pub(super) const fn pack_short_name(s: &str) -> Option<(u8, [u64; 3])> {
   Some((b.len() as u8, words))
 }
 
-#[derive(Clone)]
-enum RealmSlot<V> {
-  One(RealmId, V),
-  Many(FastMap<RealmId, V>),
+#[derive(Clone, Default)]
+pub(super) enum SingleOrMap<K, V> {
+  #[default]
+  Empty,
+  Single(K, V),
+  Map(FastMap<K, V>),
 }
-enum RealmSlotIter<'a, V> {
-  One(std::option::IntoIter<&'a V>),
-  Many(std::collections::hash_map::Values<'a, RealmId, V>),
-}
-impl<'a, V> Iterator for RealmSlotIter<'a, V> {
-  type Item = &'a V;
-  #[inline]
-  fn next(&mut self) -> Option<Self::Item> {
+impl<K: Eq + Hash, V> SingleOrMap<K, V> {
+  #[inline(always)]
+  pub(super) fn get<Q: ?Sized + Eq + Hash>(&self, key: &Q) -> Option<&V>
+  where
+    K: Borrow<Q>,
+  {
     match self {
-      Self::One(it) => it.next(),
-      Self::Many(it) => it.next(),
+      Self::Empty => None,
+      Self::Single(k, v) => (k.borrow() == key).then_some(v),
+      Self::Map(m) => Self::get_map(m, key),
+    }
+  }
+  #[inline(never)]
+  fn get_map<'a, Q: ?Sized + Eq + Hash>(m: &'a FastMap<K, V>, key: &Q) -> Option<&'a V>
+  where
+    K: Borrow<Q>,
+  {
+    m.get(key)
+  }
+  pub(super) fn get_mut<Q: ?Sized + Eq + Hash>(&mut self, key: &Q) -> Option<&mut V>
+  where
+    K: Borrow<Q>,
+  {
+    match self {
+      Self::Empty => None,
+      Self::Single(k, v) => (<K as Borrow<Q>>::borrow(k) == key).then_some(v),
+      Self::Map(m) => m.get_mut(key),
+    }
+  }
+  pub(super) fn insert(&mut self, key: K, val: V) {
+    match self {
+      Self::Empty => *self = Self::Single(key, val),
+      Self::Single(k, v) if *k == key => *v = val,
+      Self::Single(..) => {
+        let mut m = FastMap::with_capacity_and_hasher(2, FastBuildHasher::default());
+        if let Self::Single(k0, v0) = std::mem::replace(self, Self::Empty) {
+          m.insert(k0, v0);
+        }
+        m.insert(key, val);
+        *self = Self::Map(m);
+      }
+      Self::Map(m) => _ = m.insert(key, val),
+    }
+  }
+  pub(super) fn remove<Q: ?Sized + Eq + Hash>(&mut self, key: &Q)
+  where
+    K: Borrow<Q>,
+  {
+    match self {
+      Self::Empty => {}
+      Self::Single(k, _) if <K as Borrow<Q>>::borrow(k) == key => *self = Self::Empty,
+      Self::Single(..) => {}
+      Self::Map(m) => {
+        m.remove(key);
+        if m.is_empty() {
+          *self = Self::Empty;
+        }
+      }
+    }
+  }
+  pub(super) fn for_each(&self, mut f: impl FnMut(&K, &V)) {
+    match self {
+      Self::Empty => {}
+      Self::Single(k, v) => f(k, v),
+      Self::Map(m) => m.iter().for_each(|(k, v)| f(k, v)),
     }
   }
 }
-enum RealmSlotIntoIter<V> {
-  One(std::option::IntoIter<V>),
-  Many(std::collections::hash_map::IntoValues<RealmId, V>),
+
+#[derive(Clone)]
+pub(super) enum RealmSlot<V> {
+  One(RealmId, V),
+  Many(FastMap<RealmId, V>),
 }
-impl<V> Iterator for RealmSlotIntoIter<V> {
-  type Item = V;
+enum OneOrManyIter<T, I> {
+  One(Option<T>),
+  Many(I),
+}
+impl<T, I: Iterator<Item = T>> Iterator for OneOrManyIter<T, I> {
+  type Item = T;
   #[inline]
   fn next(&mut self) -> Option<Self::Item> {
     match self {
-      Self::One(it) => it.next(),
+      Self::One(v) => v.take(),
       Self::Many(it) => it.next(),
     }
   }
 }
 impl<V> RealmSlot<V> {
   #[inline]
-  fn get(&self, realm: RealmId) -> Option<&V> {
+  pub(super) fn get(&self, realm: RealmId) -> Option<&V> {
     match self {
       Self::One(r, v) => (*r == realm).then_some(v),
       Self::Many(m) => m.get(&realm),
     }
   }
   #[inline]
-  fn get_mut(&mut self, realm: RealmId) -> Option<&mut V> {
+  pub(super) fn get_mut(&mut self, realm: RealmId) -> Option<&mut V> {
     match self {
       Self::One(r, v) => (*r == realm).then_some(v),
       Self::Many(m) => m.get_mut(&realm),
     }
   }
-  fn insert(&mut self, realm: RealmId, value: V) -> Option<V> {
+  pub(super) fn insert(&mut self, realm: RealmId, value: V) -> Option<V> {
     match self {
       Self::One(r, v) if *r == realm => Some(std::mem::replace(v, value)),
       Self::One(..) => {
@@ -641,7 +715,7 @@ impl<V> RealmSlot<V> {
       Self::Many(m) => m.entry(realm).or_default(),
     }
   }
-  fn remove(&mut self, realm: RealmId) -> (Option<V>, bool) {
+  pub(super) fn remove(&mut self, realm: RealmId) -> (Option<V>, bool) {
     match self {
       Self::One(r, _) if *r == realm => {
         let prev = std::mem::replace(self, Self::Many(FastMap::default()));
@@ -704,14 +778,14 @@ impl<V> RealmMap<V> {
   }
   pub(super) fn values(&self) -> impl Iterator<Item = &V> {
     self.0.values().flat_map(|s| match s {
-      RealmSlot::One(_, v) => RealmSlotIter::One(Some(v).into_iter()),
-      RealmSlot::Many(m) => RealmSlotIter::Many(m.values()),
+      RealmSlot::One(_, v) => OneOrManyIter::One(Some(v)),
+      RealmSlot::Many(m) => OneOrManyIter::Many(m.values()),
     })
   }
   pub(super) fn into_values(self) -> impl Iterator<Item = V> {
     self.0.into_values().flat_map(|s| match s {
-      RealmSlot::One(_, v) => RealmSlotIntoIter::One(Some(v).into_iter()),
-      RealmSlot::Many(m) => RealmSlotIntoIter::Many(m.into_values()),
+      RealmSlot::One(_, v) => OneOrManyIter::One(Some(v)),
+      RealmSlot::Many(m) => OneOrManyIter::Many(m.into_values()),
     })
   }
   pub(super) fn retain(&mut self, mut f: impl FnMut(&V) -> bool) {

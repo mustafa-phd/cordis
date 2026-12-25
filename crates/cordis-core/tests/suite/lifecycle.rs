@@ -301,3 +301,152 @@ fn component_id_is_unique_and_preserved_across_clone() {
   assert_ne!(c1.id(), c2.id());
   assert_eq!(c1.id(), c1.clone().id());
 }
+
+#[tokio::test(start_paused = true)]
+async fn sync_mount_error_after_spawning_task_cancels_task_and_fails() {
+  struct OnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+  impl Drop for OnDrop {
+    fn drop(&mut self) {
+      if let Some(tx) = self.0.take() {
+        let _ = tx.send(());
+      }
+    }
+  }
+  let root = Context::new();
+  let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel::<()>();
+  let cancelled_tx = Arc::new(std::sync::Mutex::new(Some(cancelled_tx)));
+
+  let fiber = root
+    .use_component_with(
+      Component::new(move |ctx| {
+        let guard = OnDrop(cancelled_tx.lock().unwrap().take());
+        ctx.spawn(Box::pin(async move {
+          let _guard = guard;
+          std::future::pending::<()>().await;
+        }));
+        Err(CoreError::custom("sync mount failed after spawn"))
+      })
+      .with_name("sync-err-task"),
+      Arc::new(()),
+      FiberOptions { apply_timeout: None, dispose_timeout: Some(Duration::from_millis(50)) },
+    )
+    .unwrap();
+
+  tokio::task::yield_now().await;
+  tokio::time::advance(Duration::from_millis(60)).await;
+  cancelled_rx.await.expect("spawned task must be cancelled on sync mount error");
+  root.flush().await;
+  assert_eq!(fiber.state(), FiberState::Failed);
+  assert!(matches!(fiber.snapshot(), FiberSnapshot::Failed { ref reason } if reason.contains("sync mount failed after spawn")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn sync_mount_panic_after_spawning_task_cancels_task_and_fails() {
+  struct OnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+  impl Drop for OnDrop {
+    fn drop(&mut self) {
+      if let Some(tx) = self.0.take() {
+        let _ = tx.send(());
+      }
+    }
+  }
+  let root = Context::new();
+  let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel::<()>();
+  let cancelled_tx = Arc::new(std::sync::Mutex::new(Some(cancelled_tx)));
+
+  let fiber = root
+    .use_component_with(
+      Component::new(move |ctx| {
+        let guard = OnDrop(cancelled_tx.lock().unwrap().take());
+        ctx.spawn(Box::pin(async move {
+          let _guard = guard;
+          std::future::pending::<()>().await;
+        }));
+        panic!("sync mount panic after spawn");
+      })
+      .with_name("sync-panic-task"),
+      Arc::new(()),
+      FiberOptions { apply_timeout: None, dispose_timeout: Some(Duration::from_millis(50)) },
+    )
+    .unwrap();
+
+  tokio::task::yield_now().await;
+  tokio::time::advance(Duration::from_millis(60)).await;
+  cancelled_rx.await.expect("spawned task must be cancelled on sync mount panic");
+  root.flush().await;
+  assert_eq!(fiber.state(), FiberState::Failed);
+  assert!(matches!(fiber.snapshot(), FiberSnapshot::Failed { ref reason } if reason.contains("sync mount panic after spawn")));
+}
+
+#[tokio::test]
+async fn sync_mount_error_after_providing_service_unregisters_service_and_fails() {
+  let root = Context::new();
+  let fiber = root
+    .use_component(
+      Component::new(|ctx| {
+        let _d = ctx.provide_named("ephemeral-sync-svc", Arc::new(42u32))?;
+        Err(CoreError::custom("boom after provide"))
+      })
+      .with_name("sync-err-provide"),
+    )
+    .unwrap();
+
+  root.flush().await;
+  assert_eq!(fiber.state(), FiberState::Failed);
+  assert!(root.get_named::<u32>("ephemeral-sync-svc").is_none(), "service provided before sync mount error must be unregistered");
+}
+
+#[test]
+fn sync_mount_failure_outside_tokio_runtime_cleans_up_and_transitions_to_failed() {
+  let root = Context::new();
+  let cleaned = Arc::new(AtomicUsize::new(0));
+  let c1 = Arc::clone(&cleaned);
+  let f_err = root
+    .use_component(
+      Component::new(move |ctx| {
+        let c = Arc::clone(&c1);
+        let _e = ctx.effect(
+          move || {
+            Ok(EffectOutput::sync(move || {
+              c.fetch_add(1, Ordering::SeqCst);
+              Ok(())
+            }))
+          },
+          Some("sync-cleanup"),
+        )?;
+        let _p = ctx.provide_named("no-tokio-svc", Arc::new(7u32))?;
+        Err(CoreError::custom("outside tokio err"))
+      })
+      .with_name("no-tokio-err"),
+    )
+    .unwrap();
+
+  assert_eq!(f_err.state(), FiberState::Failed);
+  assert!(matches!(f_err.snapshot(), FiberSnapshot::Failed { ref reason } if reason.contains("outside tokio err")));
+  assert_eq!(cleaned.load(Ordering::SeqCst), 1);
+  assert!(root.get_named::<u32>("no-tokio-svc").is_none());
+
+  let c2 = Arc::clone(&cleaned);
+  let f_panic = root
+    .use_component(
+      Component::new(move |ctx| {
+        let c = Arc::clone(&c2);
+        let _e = ctx.effect(
+          move || {
+            Ok(EffectOutput::sync(move || {
+              c.fetch_add(1, Ordering::SeqCst);
+              Ok(())
+            }))
+          },
+          Some("sync-panic-cleanup"),
+        )?;
+        panic!("outside tokio panic");
+      })
+      .with_name("no-tokio-panic"),
+    )
+    .unwrap();
+
+  assert_eq!(f_panic.state(), FiberState::Failed);
+  assert!(matches!(f_panic.snapshot(), FiberSnapshot::Failed { ref reason } if reason.contains("outside tokio panic")));
+  assert_eq!(cleaned.load(Ordering::SeqCst), 2);
+}
