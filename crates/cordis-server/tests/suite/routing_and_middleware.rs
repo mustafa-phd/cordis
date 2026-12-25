@@ -2638,13 +2638,46 @@ async fn tls_config_validation_and_live_mtls_matrix() {
   let good_cli = generate_leaf(vec!["client.cordis.test".into()], "trusted-client", ExtendedKeyUsagePurpose::ClientAuth, &trusted_issuer);
   let bad_cli = generate_leaf(vec!["rogue.cordis.test".into()], "untrusted-client", ExtendedKeyUsagePurpose::ClientAuth, &rogue_issuer);
 
-  let send_tls = |port: u16, tls_cfg: HttpTlsConfig| async move {
-    run_tls_client(tls_cfg, vec![b"h2".to_vec(), b"http/1.1".to_vec()], "mtls-test-client", move |client| async move {
-      let resp = client.request(Method::GET, format!("https://localhost:{port}/whoami")).send().await.map_err(|e| e.to_string())?;
-      Ok::<_, String>((resp.status().as_u16(), String::from_utf8_lossy(&resp.body().await.map_err(|e| e.to_string())?).into_owned()))
-    })
-    .await?
+  #[derive(Debug)]
+  enum TlsProbeErr {
+    ConnectIo { kind: std::io::ErrorKind, msg: String },
+    SendIo { kind: std::io::ErrorKind, msg: String },
+    Unexpected(String),
+  }
+
+  let assert_mtls_rejected = |err: TlsProbeErr, expected_alerts: &[&str], label: &str| match err {
+    TlsProbeErr::ConnectIo { kind, msg } | TlsProbeErr::SendIo { kind, msg } => {
+      assert!(!matches!(kind, std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::TimedOut), "{label}: unrelated transport error ({kind:?}): {msg}");
+      let lower = msg.to_ascii_lowercase();
+      assert!(
+        matches!(kind, std::io::ErrorKind::InvalidData | std::io::ErrorKind::Other) && lower.contains("received fatal alert") && expected_alerts.iter().any(|a| lower.contains(a)),
+        "{label}: expected rustls TLS fatal alert ({expected_alerts:?}) with InvalidData/Other, got kind={kind:?}, msg={msg}"
+      );
+    }
+    TlsProbeErr::Unexpected(msg) => panic!("{label}: expected TLS handshake/certificate rejection, got unrelated error: {msg}"),
   };
+
+  let send_tls = |port: u16, tls_cfg: HttpTlsConfig, alpn: Vec<Vec<u8>>| async move {
+    run_tls_client(tls_cfg, alpn, "mtls-test-client", move |client| async move {
+      let resp = match client.request(Method::GET, format!("https://localhost:{port}/whoami")).send().await {
+        Ok(r) => r,
+        Err(err) => {
+          return Err(match &*err {
+            ntex::client::error::ClientError::Connect(ntex::client::error::ConnectError::Disconnected(Some(io))) => TlsProbeErr::ConnectIo { kind: io.kind(), msg: io.to_string() },
+            ntex::client::error::ClientError::Send(io) => TlsProbeErr::SendIo { kind: io.kind(), msg: io.to_string() },
+            other => TlsProbeErr::Unexpected(format!("{other:?}: {other}")),
+          });
+        }
+      };
+      let body = resp.body().await.map_err(|e| TlsProbeErr::Unexpected(format!("body error: {e}")))?;
+      Ok::<_, TlsProbeErr>((resp.status().as_u16(), String::from_utf8_lossy(&body).into_owned()))
+    })
+    .await
+    .expect("tls client task setup")
+  };
+
+  let alpn_both = || vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+  let alpn_h1 = || vec![b"http/1.1".to_vec()];
 
   for (use_der_ca, require_client_cert) in [(false, true), (true, true), (false, false), (true, false)] {
     let ctx = Context::new();
@@ -2663,16 +2696,25 @@ async fn tls_config_validation_and_live_mtls_matrix() {
     });
 
     let base = || HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(ca.cert_pem.clone());
-    let (st, body) = send_tls(port, base().with_client_identity_pem(good_cli.cert_pem.clone(), good_cli.key_pem.clone())).await.expect("valid PEM client");
+    let (st, body) = send_tls(port, base().with_client_identity_pem(good_cli.cert_pem.clone(), good_cli.key_pem.clone()), alpn_both()).await.expect("valid PEM client");
     assert!(st == 200 && (body == "peer=127.0.0.1" || body == "peer=::1"));
-    assert_eq!(send_tls(port, base().with_client_identity_der(vec![good_cli.cert_der.clone()], good_cli.key_der.clone())).await.expect("valid DER client").0, 200);
-    let no_cert = send_tls(port, base()).await;
+    assert_eq!(send_tls(port, base().with_client_identity_der(vec![good_cli.cert_der.clone()], good_cli.key_der.clone()), alpn_both()).await.expect("valid DER client").0, 200);
+    let no_cert = send_tls(port, base(), alpn_h1()).await;
     if require_client_cert {
-      assert!(no_cert.is_err());
+      assert_mtls_rejected(
+        no_cert.expect_err("missing client cert must be rejected when require_client_cert=true"),
+        &["certificaterequired", "certificate_required"],
+        &format!("no_cert (der_ca={use_der_ca})"),
+      );
     } else {
       assert_eq!(no_cert.unwrap().0, 200);
     }
-    assert!(send_tls(port, base().with_client_identity_pem(bad_cli.cert_pem.clone(), bad_cli.key_pem.clone())).await.is_err());
+    let bad_cert = send_tls(port, base().with_client_identity_pem(bad_cli.cert_pem.clone(), bad_cli.key_pem.clone()), alpn_h1()).await;
+    assert_mtls_rejected(
+      bad_cert.expect_err("untrusted client cert must be rejected"),
+      &["unknownca", "unknown_ca", "badcertificate", "bad_certificate", "certificateunknown"],
+      &format!("bad_cli (der_ca={use_der_ca}, require={require_client_cert})"),
+    );
     dispose(&ctx).await;
   }
 }
@@ -4886,7 +4928,19 @@ async fn dispose_and_close_immediately_drop_captured_state_on_idle_live_ntex_ser
 async fn wildcard_star_method_matches_all_http_methods() {
   let (ctx, server) = start_default().await;
 
-  text_route(&server, &ctx, "*", "/star-exact", "star-exact");
+  server
+    .register_route(
+      &ctx,
+      "*",
+      "/star-exact",
+      async_handler(|req, res| async move {
+        let method = req.method().to_owned();
+        res.set_header("x-seen-method", &method).text("star-exact");
+        Ok(())
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
   server
     .register_route(
       &ctx,
@@ -4895,21 +4949,54 @@ async fn wildcard_star_method_matches_all_http_methods() {
       async_handler(|req, res| async move {
         let method = req.method().to_owned();
         let id = req.param("id").unwrap_or_default().to_owned();
-        res.text(format!("{method}:{id}"));
+        res.set_header("x-seen-method", &method).text(format!("{method}:{id}"));
+        Ok(())
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+  server
+    .register_route(
+      &ctx,
+      "*",
+      "/star-wild/*rest",
+      async_handler(|req, res| async move {
+        let method = req.method().to_owned();
+        let rest = req.params().wildcard.as_deref().unwrap_or_default().to_owned();
+        res.set_header("x-seen-method", &method).text(format!("{method}:{rest}"));
         Ok(())
       }),
       RouteOptions::new(),
     )
     .unwrap();
 
-  for method in ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"] {
+  for method in ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "PROPFIND", "PURGE", "MKCOL"] {
     let r = send(&server, TestRequest::new(method, "/star-exact")).await;
-    assert_eq!((r.status, r.text().as_str()), (200, "star-exact"), "exact * route failed for {method}");
+    assert_eq!((r.status, r.header("x-seen-method").as_deref(), r.text().as_str()), (200, Some(method), "star-exact"), "exact * route failed for {method}");
     let d = send(&server, TestRequest::new(method, "/star-dyn/42")).await;
-    assert_eq!((d.status, d.text().as_str()), (200, format!("{method}:42").as_str()), "dynamic * route failed for {method}");
+    assert_eq!((d.status, d.header("x-seen-method").as_deref(), d.text().as_str()), (200, Some(method), format!("{method}:42").as_str()), "dynamic * route failed for {method}");
+    let w = send(&server, TestRequest::new(method, "/star-wild/a/b/c")).await;
+    assert_eq!((w.status, w.header("x-seen-method").as_deref(), w.text().as_str()), (200, Some(method), format!("{method}:a/b/c").as_str()), "wildcard path * route failed for {method}");
   }
-  let head = send(&server, TestRequest::head("/star-exact")).await;
-  assert_eq!((head.status, head.body.is_empty()), (200, true));
+
+  for (path, expected_len) in [("/star-exact", "star-exact".len()), ("/star-dyn/42", "HEAD:42".len()), ("/star-wild/a/b/c", "HEAD:a/b/c".len())] {
+    let head = send(&server, TestRequest::head(path)).await;
+    assert_eq!(
+      (head.status, head.body.is_empty(), head.header("x-seen-method").as_deref(), head.header("content-length").as_deref()),
+      (200, true, Some("HEAD"), Some(expected_len.to_string().as_str())),
+      "HEAD semantics failed for {path}"
+    );
+  }
+
+  for method in ["GET", "HEAD", "PROPFIND", "PURGE"] {
+    for path in ["/unmatched", "/star-dyn/42/extra", "/star-exact/child"] {
+      let miss = send(&server, TestRequest::new(method, path)).await;
+      assert_eq!(miss.status, 404, "non-matching path {path} must return 404 for {method}");
+      if method == "HEAD" {
+        assert!(miss.body.is_empty(), "HEAD 404 body must be empty for {path}");
+      }
+    }
+  }
 
   dispose(&ctx).await;
 }

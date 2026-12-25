@@ -1478,6 +1478,257 @@ async fn prepared_stream_blocking_metadata_link_headers_streaming_suspense_and_s
   dispose(&ctx).await;
 }
 
+#[cfg(feature = "ssr")]
+#[tokio::test]
+async fn nonce_policy_disabled_boundary_behavior() {
+  let (ctx, server) = start_no_comp().await;
+  let mk_page = |body: &'static str| document("en", h("head").child(h("title").text("NonceBoundary")), h("body").child(suspense(h("p").text("loading"), async move { h("p").text(body) })));
+
+  // 1. NoncePolicy::Disabled + nonce: None across buffered, streaming, and prepared paths.
+  get_sync(&server, &ctx, "/disabled-none-buf", |_, res| {
+    res.set_html_with_options("<p>buf-none</p>", &RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled));
+    Ok(())
+  });
+  get_sync(&server, &ctx, "/disabled-none-stream", move |_, res| {
+    res.set_html_stream_with_options(mk_page("stream-none"), RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled));
+    Ok(())
+  });
+  server
+    .get_async(&ctx, "/disabled-none-prepared", move |_, res| async move {
+      res.set_html_stream_prepared(mk_page("prepared-none"), RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled)).await?;
+      Ok(())
+    })
+    .unwrap();
+
+  // 2. NoncePolicy::Disabled + valid explicit nonce across buffered, streaming, and prepared paths.
+  get_sync(&server, &ctx, "/disabled-valid-buf", |_, res| {
+    res.set_html_with_options("<p>buf-valid</p>", &RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_nonce("disabled-explicit-nonce_1"));
+    Ok(())
+  });
+  get_sync(&server, &ctx, "/disabled-valid-stream", move |_, res| {
+    res.set_html_stream_with_options(mk_page("stream-valid"), RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_nonce("disabled-explicit-nonce_2"));
+    Ok(())
+  });
+  server
+    .get_async(&ctx, "/disabled-valid-prepared", move |_, res| async move {
+      res.set_html_stream_prepared(mk_page("prepared-valid"), RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_nonce("disabled-explicit-nonce_3")).await?;
+      Ok(())
+    })
+    .unwrap();
+
+  // 3. NoncePolicy::Disabled + for_request() clears any template-level nonce to None.
+  let template_opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_nonce("cleared-by-for-request");
+  get_sync(&server, &ctx, "/disabled-for-request", move |_, res| {
+    let req_opts = template_opts.for_request();
+    assert!(req_opts.nonce.is_none());
+    res.set_html_stream_with_options(mk_page("for-request-cleared"), req_opts);
+    Ok(())
+  });
+
+  // 4. NoncePolicy::Disabled + invalid nonce omits CSP on buffered path and fails strict script-nonce validation on prepared path.
+  get_sync(&server, &ctx, "/disabled-invalid-buf", |_, res| {
+    res.set_html_with_options("<p>invalid-buf</p>", &RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_nonce("bad;nonce"));
+    Ok(())
+  });
+  server
+    .get_async(&ctx, "/disabled-invalid-prepared", move |_, res| async move {
+      res.set_html_stream_prepared(mk_page("invalid-prepared"), RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_nonce("bad;nonce")).await?;
+      Ok(())
+    })
+    .unwrap();
+
+  for (path, needle, has_script) in [("/disabled-none-buf", "buf-none", false), ("/disabled-none-stream", "stream-none", true), ("/disabled-none-prepared", "prepared-none", true)] {
+    let r = send_get(&server, path).await;
+    assert_eq!(
+      (r.status(), r.header("content-security-policy"), r.header("content-type").as_deref(), r.header("x-content-type-options").as_deref(), r.header("cache-control").as_deref()),
+      (200, None, Some("text/html; charset=utf-8"), Some("nosniff"), Some("no-store")),
+      "NoncePolicy::Disabled + None failed for {path}"
+    );
+    let html = r.text();
+    assert!(html.contains(needle) && !html.contains("nonce="), "{path}: {html}");
+    if has_script {
+      assert!(html.contains("<script>"), "{path} must emit un-nonced <script>: {html}");
+    }
+  }
+
+  for (path, needle, nonce, has_script) in [
+    ("/disabled-valid-buf", "buf-valid", "disabled-explicit-nonce_1", false),
+    ("/disabled-valid-stream", "stream-valid", "disabled-explicit-nonce_2", true),
+    ("/disabled-valid-prepared", "prepared-valid", "disabled-explicit-nonce_3", true),
+  ] {
+    let r = send_get(&server, path).await;
+    let expected_csp = format!("script-src 'nonce-{nonce}'");
+    assert_eq!((r.status(), r.header("content-security-policy").as_deref()), (200, Some(expected_csp.as_str())), "NoncePolicy::Disabled + valid nonce failed for {path}");
+    let html = r.text();
+    assert!(html.contains(needle), "{path}: {html}");
+    if has_script {
+      let tag = format!("<script nonce=\"{nonce}\">");
+      let count = html.matches("<script").count();
+      assert!(count >= 2 && html.matches(&tag).count() == count, "{path}: all scripts must carry explicit nonce: {html}");
+    }
+  }
+
+  let fr = send_get(&server, "/disabled-for-request").await;
+  assert_eq!((fr.status(), fr.header("content-security-policy")), (200, None));
+  let fr_html = fr.text();
+  assert!(fr_html.contains("for-request-cleared") && fr_html.contains("<script>") && !fr_html.contains("nonce="));
+
+  let inv_buf = send_get(&server, "/disabled-invalid-buf").await;
+  assert_eq!((inv_buf.status(), inv_buf.header("content-security-policy")), (200, None));
+  assert_eq!(inv_buf.text(), "<p>invalid-buf</p>");
+
+  let inv_prep = send_get(&server, "/disabled-invalid-prepared").await;
+  assert_eq!(inv_prep.status(), 500);
+
+  dispose(&ctx).await;
+}
+
+#[cfg(feature = "ssr")]
+#[tokio::test]
+async fn set_prepared_stream_boundary_behavior() {
+  let (ctx, server) = start_no_comp().await;
+
+  // 1. Empty prepared stream (empty fragment).
+  server
+    .get_async(&ctx, "/ps-empty", |_, res| async move {
+      let prepared =
+        prepare_stream_with_options(fragment(Vec::<Html>::new()), RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled)).await.map_err(|e| ServerError::internal(e.to_string()))?;
+      res.set_prepared_stream(prepared);
+      Ok(())
+    })
+    .unwrap();
+
+  // 2. Multi-chunk stream with blocking shell + multiple suspense boundaries.
+  server
+    .get_async(&ctx, "/ps-multi", |_, res| async move {
+      let meta = ResponseMeta::new();
+      let bm = meta.clone();
+      let page = document(
+        "en",
+        h("head").child(h("title").text("Multi")),
+        h("body")
+          .child(blocking(async move {
+            assert!(bm.set_status(201));
+            assert!(bm.insert_header("x-ps-multi", "yes"));
+            h("h1").text("shell-ready")
+          }))
+          .child(suspense(h("p").text("wait-1"), async { h("p").text("chunk-one") }))
+          .child(suspense(h("p").text("wait-2"), async { h("p").text("chunk-two") })),
+      );
+      let prepared = prepare_stream_with_options(page, RenderOptions::new().with_nonce("multi-nonce").with_response_meta(meta)).await.map_err(|e| ServerError::internal(e.to_string()))?;
+      res.set_prepared_stream(prepared);
+      Ok(())
+    })
+    .unwrap();
+
+  // 3. Preserves pre-existing status & headers when ResponseMeta does not override them.
+  server
+    .get_async(&ctx, "/ps-preserve", |_, res| async move {
+      res.status(201).set_header("cache-control", "public, max-age=60").set_header("content-security-policy", "default-src 'self'").set_header("x-pre-existing", "keep");
+      let prepared = prepare_stream_with_options(h("p").text("preserved"), RenderOptions::new().with_nonce("ignored-because-csp-exists")).await.map_err(|e| ServerError::internal(e.to_string()))?;
+      res.set_prepared_stream(prepared);
+      Ok(())
+    })
+    .unwrap();
+
+  // 4. ResponseMeta status & headers override pre-existing Response values.
+  server
+    .get_async(&ctx, "/ps-meta-override", |_, res| async move {
+      res.status(201).set_header("x-override", "before").set_header("x-kept", "still-here");
+      let meta = ResponseMeta::new();
+      let bm = meta.clone();
+      let page = blocking(async move {
+        assert!(bm.set_status(202));
+        assert!(bm.insert_header("x-override", "from-meta"));
+        h("p").text("overridden")
+      });
+      let prepared =
+        prepare_stream_with_options(page, RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_response_meta(meta)).await.map_err(|e| ServerError::internal(e.to_string()))?;
+      res.set_prepared_stream(prepared);
+      Ok(())
+    })
+    .unwrap();
+
+  // 5. Overwrite/replacement: buffered body replaced by prepared stream, and first prepared stream replaced by second.
+  server
+    .get_async(&ctx, "/ps-replace-buffered", |_, res| async move {
+      res.text("stale-buffered-body");
+      let prepared =
+        prepare_stream_with_options(h("p").text("fresh-prepared"), RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled)).await.map_err(|e| ServerError::internal(e.to_string()))?;
+      res.set_prepared_stream(prepared);
+      Ok(())
+    })
+    .unwrap();
+  server
+    .get_async(&ctx, "/ps-replace-stream", |_, res| async move {
+      let first = prepare_stream_with_options(h("p").text("first-stream"), RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled)).await.map_err(|e| ServerError::internal(e.to_string()))?;
+      let second = prepare_stream_with_options(h("p").text("second-stream"), RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled)).await.map_err(|e| ServerError::internal(e.to_string()))?;
+      res.set_prepared_stream(first);
+      res.set_prepared_stream(second);
+      Ok(())
+    })
+    .unwrap();
+
+  // 6. Error & limit boundaries: suspense fallback error handling and max_output_bytes limit.
+  server
+    .get_async(&ctx, "/ps-suspense-fallback", |_, res| async move {
+      let page =
+        document("en", h("head").child(h("title").text("Fallback")), h("body").child(try_suspense(h("p").text("loading"), async { Err::<Html, SsrError>(SsrError::Deferred("boom".into())) })));
+      let opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_error_mode(ErrorMode::Fallback).with_error_fallback(|e| format!("<div class=\"err\">handled:{e}</div>"));
+      let prepared = prepare_stream_with_options(page, opts).await.map_err(|e| ServerError::internal(e.to_string()))?;
+      res.set_prepared_stream(prepared);
+      Ok(())
+    })
+    .unwrap();
+  server
+    .get_async(&ctx, "/ps-limit-exceeded", |_, res| async move {
+      let big = h("p").text("x".repeat(256));
+      let opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_max_output_bytes(Some(32));
+      let prepared = prepare_stream_with_options(big, opts).await.map_err(|e| ServerError::internal(e.to_string()))?;
+      res.set_prepared_stream(prepared);
+      Ok(())
+    })
+    .unwrap();
+
+  let empty = send_get(&server, "/ps-empty").await;
+  assert_eq!(
+    (empty.status(), empty.body(), empty.header("content-type").as_deref(), empty.header("x-content-type-options").as_deref(), empty.header("cache-control").as_deref()),
+    (200, b"".as_slice(), Some("text/html; charset=utf-8"), Some("nosniff"), Some("no-store"))
+  );
+
+  let multi = send_get(&server, "/ps-multi").await;
+  assert_eq!((multi.status(), multi.header("x-ps-multi").as_deref(), multi.header("content-security-policy").as_deref()), (201, Some("yes"), Some("script-src 'nonce-multi-nonce'")));
+  let multi_html = multi.text();
+  assert!(multi_html.contains("shell-ready") && multi_html.contains("chunk-one") && multi_html.contains("chunk-two") && multi_html.contains("<script nonce=\"multi-nonce\">"));
+
+  let pres = send_get(&server, "/ps-preserve").await;
+  assert_eq!(
+    (pres.status(), pres.header("cache-control").as_deref(), pres.header("content-security-policy").as_deref(), pres.header("x-pre-existing").as_deref()),
+    (201, Some("public, max-age=60"), Some("default-src 'self'"), Some("keep"))
+  );
+  assert_eq!(pres.text(), "<p>preserved</p>");
+
+  let ov = send_get(&server, "/ps-meta-override").await;
+  assert_eq!((ov.status(), ov.header("x-override").as_deref(), ov.header("x-kept").as_deref()), (202, Some("from-meta"), Some("still-here")));
+  assert_eq!(ov.text(), "<p>overridden</p>");
+
+  let rb = send_get(&server, "/ps-replace-buffered").await;
+  assert_eq!((rb.status(), rb.text().as_str()), (200, "<p>fresh-prepared</p>"));
+
+  let rs = send_get(&server, "/ps-replace-stream").await;
+  assert_eq!((rs.status(), rs.text().as_str()), (200, "<p>second-stream</p>"));
+
+  let fb = send_get(&server, "/ps-suspense-fallback").await;
+  assert_eq!(fb.status(), 200);
+  let fb_html = fb.text();
+  assert!(fb_html.contains("handled:") && fb_html.contains("boom"), "expected fallback markup: {fb_html}");
+
+  let lim = send_get(&server, "/ps-limit-exceeded").await;
+  assert_eq!(lim.status(), 500);
+
+  dispose(&ctx).await;
+}
+
 // ---------------------------------------------------------------------------
 // Static file serving (feature = "static-files")
 // ---------------------------------------------------------------------------
