@@ -1539,8 +1539,8 @@ http_test!(cross_origin_redirect_strips_caller_host_on_direct_and_cascade_paths,
     assert_eq!(resp.status, 200);
     let _ = resp.text().await.unwrap();
     assert_eq!(cascade_hits.load(Ordering::SeqCst), usize::from(with_cascade));
-    assert_eq!(origin_rx.recv().await.unwrap().as_deref(), Some("spoofed.direct.test"));
-    assert_eq!(target_rx.recv().await.unwrap().as_deref(), Some(target_host.as_str()));
+    assert_eq!(timed(origin_rx.recv(), "origin server must record Host header").await.unwrap().as_deref(), Some("spoofed.direct.test"));
+    assert_eq!(timed(target_rx.recv(), "target server must record Host header").await.unwrap().as_deref(), Some(target_host.as_str()));
     ctx.fiber().dispose().await.unwrap();
   }
 });
@@ -1558,9 +1558,9 @@ http_test!(multi_hop_cross_origin_redirect_chain_does_not_reintroduce_original_h
   let resp = http.request(&hop1_server.url_for("/hop1"), req().header("hOsT", "initial.multihop.test")).await.unwrap();
   assert_eq!(resp.status, 200);
   assert_eq!(resp.text().await.unwrap(), "ok");
-  assert_eq!(hop1_rx.recv().await.unwrap().as_deref(), Some("initial.multihop.test"));
-  assert_eq!(hop2_rx.recv().await.unwrap().as_deref(), Some(format!("127.0.0.1:{hop2_port}").as_str()));
-  assert_eq!(hop3_rx.recv().await.unwrap().as_deref(), Some(format!("127.0.0.1:{hop3_port}").as_str()));
+  assert_eq!(timed(hop1_rx.recv(), "hop1 server must record Host header").await.unwrap().as_deref(), Some("initial.multihop.test"));
+  assert_eq!(timed(hop2_rx.recv(), "hop2 server must record Host header").await.unwrap().as_deref(), Some(format!("127.0.0.1:{hop2_port}").as_str()));
+  assert_eq!(timed(hop3_rx.recv(), "hop3 server must record Host header").await.unwrap().as_deref(), Some(format!("127.0.0.1:{hop3_port}").as_str()));
   ctx.fiber().dispose().await.unwrap();
 });
 
@@ -1584,9 +1584,9 @@ http_test!(same_origin_redirect_and_manual_mode_preserve_caller_host, {
   let manual_resp = http.request(&server.url_for("/manual"), req().header("Host", "vhost.manual.test").redirect(RedirectMode::Manual)).await.unwrap();
   assert_eq!(manual_resp.status, 302);
   manual_resp.cancel();
-  assert_eq!(host_rx.recv().await.unwrap().as_deref(), Some("vhost.same-origin.test"));
-  assert_eq!(host_rx.recv().await.unwrap().as_deref(), Some("vhost.same-origin.test"));
-  assert_eq!(host_rx.recv().await.unwrap().as_deref(), Some("vhost.manual.test"));
+  assert_eq!(timed(host_rx.recv(), "server must record first Host header").await.unwrap().as_deref(), Some("vhost.same-origin.test"));
+  assert_eq!(timed(host_rx.recv(), "server must record redirected Host header").await.unwrap().as_deref(), Some("vhost.same-origin.test"));
+  assert_eq!(timed(host_rx.recv(), "server must record manual Host header").await.unwrap().as_deref(), Some("vhost.manual.test"));
   ctx.fiber().dispose().await.unwrap();
 });
 
@@ -3275,3 +3275,117 @@ http_test!(codec_multiframe_limits_tls_error_reset_and_stacked_budget, {
 
   ctx.fiber().dispose().await.unwrap();
 });
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+#[test]
+fn zstd_forged_frame_content_size_rejected_without_abort_and_large_valid_frames_decode() {
+  use cordis_http::{CompressionEncoding, codec};
+  // Build a forged single-segment Zstd frame with an 8-byte Frame_Content_Size (FHD = 0xE0):
+  // 4-byte magic + 1-byte FHD + 8-byte FCS + 3-byte empty last raw block = 16 bytes (plus 14-byte truncated variant).
+  let make_forged_frame = |claimed_size: u64, truncated: bool| -> Vec<u8> {
+    let mut frame = Vec::with_capacity(16);
+    frame.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD, 0xE0]);
+    frame.extend_from_slice(&claimed_size.to_le_bytes());
+    if truncated {
+      frame.push(0x01);
+    } else {
+      frame.extend_from_slice(&[0x01, 0x00, 0x00]);
+    }
+    frame
+  };
+
+  for claimed in [u64::MAX, usize::MAX as u64, isize::MAX as u64, 1u64 << 30] {
+    for truncated in [false, true] {
+      let frame = make_forged_frame(claimed, truncated);
+      assert_eq!(frame.len(), if truncated { 14 } else { 16 });
+      // Unbounded configuration must fall back safely and return DecodeError without panicking/aborting.
+      let err_unbounded = codec::decompress_bytes(CompressionEncoding::Zstd, &frame, None, None).unwrap_err();
+      assert_eq!(err_unbounded.code(), Some(HttpErrorCode::DecodeError));
+      // Bounded by max_body or max_ratio must also reject with DecodeError.
+      let err_body = codec::decompress_bytes(CompressionEncoding::Zstd, &frame, Some(1024), None).unwrap_err();
+      assert_eq!(err_body.code(), Some(HttpErrorCode::DecodeError));
+      let err_ratio = codec::decompress_bytes(CompressionEncoding::Zstd, &frame, None, Some(10)).unwrap_err();
+      assert_eq!(err_ratio.code(), Some(HttpErrorCode::DecodeError));
+    }
+  }
+
+  // Valid single-frame Zstd payloads both <= 256 KiB (fast path) and > 256 KiB (streaming fallback) decode accurately.
+  for size in [16 * 1024usize, 256 * 1024usize, 300 * 1024usize] {
+    let payload: Vec<u8> = (0..size).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+    let compressed = codec::compress_bytes(CompressionEncoding::Zstd, &payload).unwrap();
+    assert_eq!(codec::decompress_bytes(CompressionEncoding::Zstd, &compressed, None, None).unwrap(), payload);
+    assert_eq!(codec::decompress_bytes(CompressionEncoding::Zstd, &compressed, Some(size), None).unwrap(), payload);
+    let over = codec::decompress_bytes(CompressionEncoding::Zstd, &compressed, Some(size - 1), None).unwrap_err();
+    assert_eq!(over.code(), Some(HttpErrorCode::DecodeError));
+  }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+#[test]
+fn deflate_exact_limit_with_trailing_empty_blocks_succeeds_and_rejects_overflow_or_truncation() {
+  use cordis_http::{CompressionEncoding, codec};
+  let deflate_with_trailing_empty_blocks = |payload: &[u8], zlib_header: bool, empty_blocks: usize, finish: bool| -> Vec<u8> {
+    let mut comp = flate2::Compress::new(flate2::Compression::default(), zlib_header);
+    let mut out = Vec::new();
+    let mut step = |inp: &[u8], flush: flate2::FlushCompress| {
+      let mut in_pos = 0usize;
+      loop {
+        if out.len() == out.capacity() {
+          out.reserve(out.capacity().max(256));
+        }
+        let before_in = comp.total_in();
+        let st = comp.compress_vec(&inp[in_pos..], &mut out, flush).unwrap();
+        in_pos += (comp.total_in() - before_in) as usize;
+        if flush == flate2::FlushCompress::Finish {
+          if st == flate2::Status::StreamEnd {
+            break;
+          }
+        } else if in_pos >= inp.len() && out.len() < out.capacity() {
+          break;
+        }
+      }
+    };
+    step(payload, flate2::FlushCompress::Sync);
+    for _ in 0..empty_blocks {
+      step(&[], flate2::FlushCompress::Sync);
+    }
+    if finish {
+      step(&[], flate2::FlushCompress::Finish);
+    }
+    out
+  };
+
+  const LIMIT: usize = 4096;
+  let payload: Vec<u8> = (0..LIMIT).map(|i| ((i * 17 + 3) % 251) as u8).collect();
+  let mut payload_plus_one = payload.clone();
+  payload_plus_one.push(b'X');
+
+  for zlib_header in [false, true] {
+    // 1. Valid exact-limit stream with multiple trailing empty blocks succeeds.
+    let exact = deflate_with_trailing_empty_blocks(&payload, zlib_header, 4, true);
+    assert_eq!(codec::decompress_bytes(CompressionEncoding::Deflate, &exact, Some(LIMIT), None).unwrap(), payload);
+
+    // 2. Limit + 1 stream with trailing empty blocks fails with budget DecodeError.
+    let over = deflate_with_trailing_empty_blocks(&payload_plus_one, zlib_header, 4, true);
+    let over_err = codec::decompress_bytes(CompressionEncoding::Deflate, &over, Some(LIMIT), None).unwrap_err();
+    assert_eq!(over_err.code(), Some(HttpErrorCode::DecodeError));
+    assert!(over_err.message().contains("max_body_bytes"), "unexpected error: {over_err}");
+
+    // 3. Truncated exact-limit stream (missing final block / Adler-32) fails cleanly without hanging.
+    let truncated = deflate_with_trailing_empty_blocks(&payload, zlib_header, 4, false);
+    let trunc_err = codec::decompress_bytes(CompressionEncoding::Deflate, &truncated, Some(LIMIT), None).unwrap_err();
+    assert_eq!(trunc_err.code(), Some(HttpErrorCode::DecodeError));
+  }
+
+  // 4. Gzip exact-limit stream with trailing empty deflate blocks also succeeds and rejects truncation.
+  let raw_body = deflate_with_trailing_empty_blocks(&payload, false, 4, true);
+  let mut crc = flate2::Crc::new();
+  crc.update(&payload);
+  let mut gz = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
+  gz.extend_from_slice(&raw_body);
+  gz.extend_from_slice(&crc.sum().to_le_bytes());
+  gz.extend_from_slice(&crc.amount().to_le_bytes());
+  assert_eq!(codec::decompress_bytes(CompressionEncoding::Gzip, &gz, Some(LIMIT), None).unwrap(), payload);
+  let gz_trunc = &gz[..gz.len() - 9];
+  assert_eq!(codec::decompress_bytes(CompressionEncoding::Gzip, gz_trunc, Some(LIMIT), None).unwrap_err().code(), Some(HttpErrorCode::DecodeError));
+}

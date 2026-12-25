@@ -9,6 +9,7 @@ use crate::error::HttpError;
 
 const DECOMPRESS_OFFLOAD_THRESHOLD: usize = 8 * 1024;
 const INLINE_DECOMPRESS_BUDGET_LIMIT: usize = 64 * 1024;
+const MAX_DECOMPRESS_PREALLOC: usize = 256 * 1024;
 const ZSTD_WINDOW_LOG_MAX: u32 = 23;
 const MAX_DECOMPRESS_FRAMES: usize = 64;
 const MAX_EMPTY_DECOMPRESS_FRAMES: usize = 8;
@@ -586,7 +587,7 @@ fn decompress_hint(enc: CompressionEncoding, data: &[u8], b: Budget) -> usize {
   } else {
     data.len().saturating_mul(4)
   };
-  raw_hint.min(b.rem.unwrap_or(usize::MAX)).min(256 * 1024)
+  raw_hint.min(b.rem.unwrap_or(usize::MAX)).min(MAX_DECOMPRESS_PREALLOC)
 }
 
 fn inflate_with_tls(input: &[u8], zlib_header: bool, b: Budget, out: &mut Vec<u8>) -> Result<usize, HttpError> {
@@ -608,19 +609,24 @@ fn inflate_with_tls(input: &[u8], zlib_header: bool, b: Budget, out: &mut Vec<u8
       if out.len() == out.capacity() {
         let next_cap = if let Some(limit) = cap_limit {
           if out.len() >= limit {
-            // Probe with 1 extra byte to detect whether the stream still has output bytes (bomb) or is at stream end.
+            // Probe with 1 extra byte to detect whether the stream still has output bytes (bomb) or finishes cleanly across trailing empty blocks / trailers.
             let mut probe = [0u8; 1];
-            let before_in = dec.total_in();
-            let before_out = dec.total_out();
-            let status = dec.decompress(&input[in_pos..], &mut probe, flate2::FlushDecompress::Finish).map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
-            in_pos += (dec.total_in() - before_in) as usize;
-            if dec.total_out() > before_out {
-              return Err(HttpError::decode_error(b.reason));
+            loop {
+              let before_in = dec.total_in();
+              let before_out = dec.total_out();
+              let status = dec.decompress(&input[in_pos..], &mut probe, flate2::FlushDecompress::Finish).map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
+              let consumed = (dec.total_in() - before_in) as usize;
+              in_pos += consumed;
+              if dec.total_out() > before_out {
+                return Err(HttpError::decode_error(b.reason));
+              }
+              if status == flate2::Status::StreamEnd {
+                return Ok(in_pos);
+              }
+              if consumed == 0 {
+                return Err(HttpError::decode_error("decompress: truncated stream"));
+              }
             }
-            if status == flate2::Status::StreamEnd {
-              return Ok(in_pos);
-            }
-            return Err(HttpError::decode_error("decompress: truncated stream"));
           }
           (out.capacity().max(256).saturating_mul(2)).min(limit)
         } else {
@@ -736,6 +742,9 @@ fn decompress_zstd_tls_single(data: &[u8], b: Budget) -> Option<Result<Vec<u8>, 
     return Some(Err(HttpError::decode_error(b.reason)));
   }
   let target_len = usize::try_from(content_size).ok()?;
+  if target_len > MAX_DECOMPRESS_PREALLOC {
+    return None;
+  }
   thread_local! {
     static TLS_ZSTD_DEC: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> = const { std::cell::RefCell::new(None) };
   }
@@ -749,7 +758,8 @@ fn decompress_zstd_tls_single(data: &[u8], b: Budget) -> Option<Result<Vec<u8>, 
         slot.insert(d)
       }
     };
-    let mut out = Vec::with_capacity(target_len);
+    let mut out = Vec::new();
+    out.try_reserve_exact(target_len).map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
     dec.decompress_to_buffer(data, &mut out).map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
     Ok(out)
   }))

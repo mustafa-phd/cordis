@@ -2751,7 +2751,8 @@ http_test!(https_egress_proxy_and_request_builder_tls_override, {
         }
         let mut c2u = [0u8; 4096];
         let mut u2c = [0u8; 4096];
-        loop {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
           let mut progressed = false;
           match stream.read(&mut c2u) {
             Ok(0) => break,

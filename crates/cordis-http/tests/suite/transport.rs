@@ -715,7 +715,7 @@ http_test!(headers_timeout_and_connect_timeout_enforce_independently, {
   tokio::pin!(req_fut);
   tokio::select! {
     res = &mut req_fut => panic!("request finished before server released headers: {res:?}"),
-    () = slow_headers_received.notified() => {}
+    () = timed(slow_headers_received.notified(), "server must receive /slow-headers") => {}
   }
   let canary_err = tokio::select! {
     res = &mut req_fut => panic!("connect_timeout prematurely aborted pending response headers: {res:?}"),
@@ -731,7 +731,7 @@ http_test!(headers_timeout_and_connect_timeout_enforce_independently, {
   tokio::pin!(req_no_hdr_to);
   tokio::select! {
     res = &mut req_no_hdr_to => panic!("request finished before server released headers: {res:?}"),
-    () = slow_headers_received.notified() => {}
+    () = timed(slow_headers_received.notified(), "server must receive /slow-headers (no headers_timeout)") => {}
   }
   let canary_err_no_hdr = tokio::select! {
     res = &mut req_no_hdr_to => panic!("connect_timeout alone prematurely aborted pending response headers: {res:?}"),
@@ -2997,7 +2997,7 @@ impl TestTlsServer {
         });
       })
       .expect("spawn test TLS server thread");
-    let (server, system) = rx.recv().expect("receive server handle");
+    let (server, system) = rx.recv_timeout(Duration::from_secs(10)).expect("receive server handle within 10s");
     Self { port, state, server, system, thread: Some(thread) }
   }
 
@@ -3041,7 +3041,7 @@ async fn handle_request(state: Arc<ServerState>, req: HttpRequest, body: NtexByt
     "/barrier" => {
       let cur = state.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
       state.peak_in_flight.fetch_max(cur, Ordering::SeqCst);
-      state.barrier.wait().await;
+      tokio::time::timeout(Duration::from_secs(10), state.barrier.wait()).await.expect("TestTlsServer /barrier timed out waiting for peers");
       let peak = state.peak_in_flight.load(Ordering::SeqCst);
       state.in_flight.fetch_sub(1, Ordering::SeqCst);
       let query = req.query_string();
@@ -3052,7 +3052,7 @@ async fn handle_request(state: Arc<ServerState>, req: HttpRequest, body: NtexByt
       release.as_mut().enable();
       state.slow_started.notify_one();
       if !state.slow_released.load(Ordering::Acquire) {
-        let _ = tokio::time::timeout(Duration::from_secs(10), release).await;
+        tokio::time::timeout(Duration::from_secs(10), release).await.expect("TestTlsServer /slow handler was not released within 10s");
       }
       NtexHttpResponse::Ok().header("x-proto", proto).body("slow-done")
     }
@@ -3514,7 +3514,7 @@ http_test!(dynamic_connect_timeout_enforces_exact_cold_timeout_preserves_warm_sl
   tokio::pin!(slow_fut);
   tokio::select! {
     res = &mut slow_fut => panic!("slow request completed before server received it: {res:?}"),
-    () = slow_received.notified() => {}
+    () = timed(slow_received.notified(), "server must receive /slow") => {}
   }
   let canary_err = tokio::select! {
     res = &mut slow_fut => panic!("connect_timeout prematurely aborted warm slow headers: {res:?}"),
@@ -3616,7 +3616,7 @@ http_test!(concurrent_warm_and_cold_connect_deadlines_are_isolated_per_request, 
   tokio::pin!(warm_fut);
   tokio::select! {
     res = &mut warm_fut => panic!("warm slow request completed before release: {res:?}"),
-    () = slow_received.notified() => {}
+    () = timed(slow_received.notified(), "server must receive /slow-warm") => {}
   }
 
   // 3. While the warm request is active on the same worker and host, send a cold request
@@ -3681,7 +3681,7 @@ http_test!(concurrent_stalled_connect_deadlines_do_not_serialize_or_steal_across
   tokio::pin!(long_fut);
   tokio::select! {
     res = &mut long_fut => panic!("long stalled TLS connect completed unexpectedly: {res:?}"),
-    () = first_accepted.notified() => {}
+    () = timed(first_accepted.notified(), "stalled TLS server must accept first connection") => {}
   }
 
   // 2. While stall_a is stalled for 5s on the single worker, a concurrent request to fast_srv
@@ -3715,7 +3715,7 @@ http_test!(concurrent_stalled_connect_deadlines_do_not_serialize_or_steal_across
   tokio::pin!(cancelled_fut);
   tokio::select! {
     res = &mut cancelled_fut => panic!("cancelled stalled TLS connect completed unexpectedly: {res:?}"),
-    () = cleanup_accepted.notified() => {}
+    () = timed(cleanup_accepted.notified(), "stalled TLS server must accept cleanup connection") => {}
   }
   assert_eq!(stalled_tls_c.accepted_conns(), 1, "cancelled request must register deadline and reach accept barrier before abort");
   cancel_ctrl.abort_with_reason("cancel-cleanup-probe");
@@ -3963,7 +3963,7 @@ http_test!(same_uri_warm_keep_alive_does_not_let_concurrent_cold_request_steal_d
   tokio::pin!(warm_fut);
   tokio::select! {
     res = &mut warm_fut => panic!("warm keep-alive request completed before release: {res:?}"),
-    () = warm_in_flight.notified() => {}
+    () = timed(warm_in_flight.notified(), "warm keep-alive request must reach server") => {}
   }
 
   // 3. Issue a concurrent short-timeout cold request to the exact same URI; it must enforce its 60ms connect_timeout
@@ -4036,7 +4036,7 @@ http_test!(concurrent_connect_timeout_and_no_timeout_requests_do_not_steal_deadl
   tokio::pin!(no_to_fut);
   tokio::select! {
     res = &mut no_to_fut => panic!("no-timeout request completed before release: {res:?}"),
-    () = no_to_ready.notified() => {}
+    () = timed(no_to_ready.notified(), "no-timeout request must reach TLS accept") => {}
   }
 
   // 2. Concurrently issue a short connect_timeout request to the exact same URI;
