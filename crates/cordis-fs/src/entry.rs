@@ -24,7 +24,7 @@ pub struct RemoveOptions {
   pub recursive: bool,
   pub force: bool,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CopyOptions {
   pub recursive: bool,
@@ -32,10 +32,11 @@ pub struct CopyOptions {
   pub error_on_exist: bool,
   pub dereference: bool,
   pub preserve_timestamps: bool,
+  pub exclude: Vec<String>,
 }
 impl Default for CopyOptions {
   fn default() -> Self {
-    Self { recursive: false, force: true, error_on_exist: false, dereference: false, preserve_timestamps: false }
+    Self { recursive: false, force: true, error_on_exist: false, dereference: false, preserve_timestamps: false, exclude: Vec::new() }
   }
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
