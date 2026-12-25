@@ -9,12 +9,12 @@ use cordis_core::lock;
 use cordis_integrity::{Blake3Hash, IntegrityLedger};
 use serde::{Deserialize, Serialize};
 
-use crate::compiler::TemplateCompiler;
+use crate::compiler::{TemplateCompiler, TemplateCompilerOps};
 use crate::error::TemplateError;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 use crate::ir::DEFAULT_MAX_COMPONENT_DEPTH;
-use crate::ir::{CompiledTemplate, ComponentLibrary, PropSchema, compute_template_hash};
-use crate::render::{FlatPaths, HashPathMap, HashPathTable, ResolvedChildSlot, ScopedByPath, ScopedComponents};
+use crate::ir::{CompiledTemplate, CompiledTemplateOps, ComponentLibrary, ExecProgAccess, PropSchema, compute_template_hash};
+use crate::render::{ResolvedChildSlot, ScopedComponents, ScopedComponentsOps};
 
 pub const DEFAULT_MAX_ARTIFACTS: usize = 1024;
 pub const DEFAULT_MAX_SCOPED_PER_SHARD: usize = 256;
@@ -42,45 +42,84 @@ pub struct CacheUpdateOutcome {
 
 #[derive(Default)]
 pub(crate) struct ResolvedGraph {
-  pub(crate) components: Arc<ComponentLibrary>,
-  pub(crate) scoped: Arc<ScopedComponents>,
+  components: Arc<ComponentLibrary>,
+  scoped: Arc<ScopedComponents>,
+}
+pub(crate) trait ResolvedGraphOps {
+  fn components(&self) -> &Arc<ComponentLibrary>;
+  fn scoped(&self) -> &Arc<ScopedComponents>;
+}
+impl ResolvedGraphOps for ResolvedGraph {
+  #[inline]
+  fn components(&self) -> &Arc<ComponentLibrary> {
+    &self.components
+  }
+  #[inline]
+  fn scoped(&self) -> &Arc<ScopedComponents> {
+    &self.scoped
+  }
 }
 
 pub(crate) struct ResolvedEntry {
-  pub(crate) tpl: Arc<CompiledTemplate>,
-  pub(crate) graph: ResolvedGraph,
-  pub(crate) root_children: Vec<ResolvedChildSlot>,
-  pub(crate) has_host_call: bool,
+  tpl: Arc<CompiledTemplate>,
+  graph: ResolvedGraph,
+  root_children: Vec<ResolvedChildSlot>,
+  has_host_call: bool,
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-  pub(crate) inline_safe: bool,
+  inline_safe: bool,
+}
+pub(crate) trait ResolvedEntryOps {
+  fn tpl(&self) -> &Arc<CompiledTemplate>;
+  fn graph(&self) -> &ResolvedGraph;
+  fn root_children(&self) -> &[ResolvedChildSlot];
+  fn has_host_call(&self) -> bool;
+  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+  fn inline_safe(&self) -> bool;
+}
+impl ResolvedEntryOps for ResolvedEntry {
+  #[inline]
+  fn tpl(&self) -> &Arc<CompiledTemplate> {
+    &self.tpl
+  }
+  #[inline]
+  fn graph(&self) -> &ResolvedGraph {
+    &self.graph
+  }
+  #[inline]
+  fn root_children(&self) -> &[ResolvedChildSlot] {
+    &self.root_children
+  }
+  #[inline]
+  fn has_host_call(&self) -> bool {
+    self.has_host_call
+  }
+  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+  #[inline]
+  fn inline_safe(&self) -> bool {
+    self.inline_safe
+  }
 }
 
 fn build_root_children(tpl: &CompiledTemplate, graph: &ResolvedGraph) -> Vec<ResolvedChildSlot> {
-  if !tpl.inline_summary.has_component_call {
+  if !tpl.summary_flags().2 {
     return Vec::new();
   }
   let prog = tpl.exec_program();
-  let root_path = graph.scoped.root.as_deref();
-  let scope_map = (!tpl.imports.is_empty()).then(|| root_path.and_then(|p| graph.scoped.by_path.get(p))).flatten();
-  prog
-    .components
-    .iter()
-    .map(|cc| {
-      let name = prog.pool_str(cc.name_off, cc.name_len);
-      scope_map.and_then(|m| m.get(name)).map(|(dp, dt)| (Some(Arc::clone(dp)), Arc::clone(dt))).or_else(|| {
-        graph.components.get(name).map(|dt| {
-          let p = graph.scoped.flat_paths.get(name).filter(|(h, _)| h == &dt.hash).map(|(_, p)| Arc::clone(p)).or_else(|| graph.scoped.hash_to_path.get_arc_path(&dt.hash));
-          (p, Arc::clone(dt))
-        })
-      })
+  let root_path = graph.scoped.root();
+  let scope_map = (!tpl.imports.is_empty()).then(|| root_path.and_then(|p| graph.scoped.scope_map(p))).flatten();
+  (0..prog.component_count())
+    .map(|idx| {
+      let (name, _, _) = prog.component(idx as u32);
+      scope_map
+        .and_then(|m| m.get(name))
+        .map(|(dp, dt)| (Some(Arc::clone(dp)), Arc::clone(dt)))
+        .or_else(|| graph.components.get(name).map(|dt| (graph.scoped.resolve_fallback_arc_path(name, &dt.hash), Arc::clone(dt))))
     })
     .collect()
 }
 
 fn graph_has_host_call(tpl: &CompiledTemplate, graph: &ResolvedGraph) -> bool {
-  tpl.inline_summary.has_host_call
-    || graph.components.values().any(|c| c.inline_summary.has_host_call)
-    || graph.scoped.by_path.values().any(|m| m.values().any(|(_, c)| c.inline_summary.has_host_call))
+  tpl.summary_flags().0 || graph.components.values().any(|c| c.summary_flags().0) || graph.scoped.any_scoped_component(|c| c.summary_flags().0)
 }
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
@@ -118,25 +157,23 @@ fn is_inline_safe(tpl: &CompiledTemplate, g: &ResolvedGraph) -> bool {
   fn visit<'a>(
     g: &'a ResolvedGraph, p: Option<&'a Path>, t: &'a CompiledTemplate, act: &mut Vec<*const CompiledTemplate>, seen: &mut HashSet<*const CompiledTemplate>, ops: &mut usize, bytes: &mut usize,
   ) -> bool {
-    let (ptr, s) = (std::ptr::from_ref(t), &t.inline_summary);
+    let (ptr, (has_host_call, has_loop, has_component_call, op_count)) = (std::ptr::from_ref(t), t.summary_flags());
     *bytes = bytes.saturating_add(t.estimated_size);
-    *ops = ops.saturating_add(s.op_count);
-    if act.len() > DEFAULT_MAX_COMPONENT_DEPTH || act.contains(&ptr) || s.has_host_call || s.has_loop || *bytes > 16 * 1024 || *ops > 256 {
+    *ops = ops.saturating_add(op_count);
+    if act.len() > DEFAULT_MAX_COMPONENT_DEPTH || act.contains(&ptr) || has_host_call || has_loop || *bytes > 16 * 1024 || *ops > 256 {
       return false;
     }
     seen.insert(ptr);
     act.push(ptr);
-    let ok = if !s.has_component_call {
+    let ok = if !has_component_call {
       true
     } else {
       for_each_component_name(&t.ops, |name| {
-        let hit = p.and_then(|cp| g.scoped.by_path.get(cp)).and_then(|m| m.get(name)).map(|(dp, dt)| (Some(dp.as_ref()), dt.as_ref())).or_else(|| {
-          (p.is_none() || g.scoped.root.as_deref() == p)
-            .then(|| {
-              g.components.get(name).map(|dt| (g.scoped.flat_paths.get(name).filter(|(h, _)| h == &dt.hash).map(|(_, q)| q.as_ref()).or_else(|| g.scoped.hash_to_path.get_path(&dt.hash)), dt.as_ref()))
-            })
-            .flatten()
-        });
+        let hit = p
+          .and_then(|cp| g.scoped.scope_map(cp))
+          .and_then(|m| m.get(name))
+          .map(|(dp, dt)| (Some(dp.as_ref()), dt.as_ref()))
+          .or_else(|| (p.is_none() || g.scoped.root() == p).then(|| g.components.get(name).map(|dt| (g.scoped.resolve_fallback_path(name, &dt.hash), dt.as_ref()))).flatten());
         hit.is_some_and(|(cp, ct)| visit(g, cp, ct, act, seen, ops, bytes))
       })
     };
@@ -144,12 +181,15 @@ fn is_inline_safe(tpl: &CompiledTemplate, g: &ResolvedGraph) -> bool {
     ok
   }
   let (mut act, mut seen, mut ops, mut bytes) = (Vec::new(), HashSet::new(), 0, 0);
-  visit(g, g.scoped.root.as_deref(), tpl, &mut act, &mut seen, &mut ops, &mut bytes)
-    && g
-      .components
-      .values()
-      .chain(g.scoped.by_path.values().flat_map(|m| m.values().map(|(_, c)| c)))
-      .all(|c| !seen.insert(std::ptr::from_ref(c.as_ref())) || (!c.inline_summary.has_host_call && !c.inline_summary.has_loop))
+  let check_unvisited = |c: &CompiledTemplate, seen: &mut HashSet<*const CompiledTemplate>| {
+    !seen.insert(std::ptr::from_ref(c)) || {
+      let (has_host_call, has_loop, _, _) = c.summary_flags();
+      !has_host_call && !has_loop
+    }
+  };
+  visit(g, g.scoped.root(), tpl, &mut act, &mut seen, &mut ops, &mut bytes)
+    && g.components.values().all(|c| check_unvisited(c.as_ref(), &mut seen))
+    && g.scoped.all_scoped_components(|c| check_unvisited(c, &mut seen))
 }
 
 #[inline]
@@ -239,8 +279,13 @@ impl Default for ResolvedCache {
     }
   }
 }
-impl ResolvedCache {
-  pub(crate) fn set_max_scoped(&self, cap: usize) {
+pub(crate) trait ResolvedCacheOps {
+  fn set_max_scoped(&self, cap: usize);
+  fn with_cached<R>(&self, norm_path: &Path, namespace: Option<&Path>, f: impl FnOnce(&ResolvedEntry) -> R) -> Option<R>;
+  fn get(&self, norm_path: &Path, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>>;
+}
+impl ResolvedCacheOps for ResolvedCache {
+  fn set_max_scoped(&self, cap: usize) {
     let cap = cap.max(1);
     self.max_scoped.store(cap, AtomicOrdering::Release);
     for slot in self.shards.iter() {
@@ -250,11 +295,8 @@ impl ResolvedCache {
       }
     }
   }
-  pub(crate) fn max_scoped_shard_len(&self) -> usize {
-    self.shards.iter().map(|s| lock::read(&s.data).scoped_count).max().unwrap_or(0)
-  }
   #[inline]
-  pub(crate) fn with_cached<R>(&self, norm_path: &Path, namespace: Option<&Path>, f: impl FnOnce(&ResolvedEntry) -> R) -> Option<R> {
+  fn with_cached<R>(&self, norm_path: &Path, namespace: Option<&Path>, f: impl FnOnce(&ResolvedEntry) -> R) -> Option<R> {
     if namespace.is_none() {
       let ver = self.version.load(AtomicOrdering::Acquire);
       let guard = self.last.load();
@@ -275,7 +317,7 @@ impl ResolvedCache {
     Some(f(&entry))
   }
   #[inline]
-  pub(crate) fn get(&self, norm_path: &Path, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
+  fn get(&self, norm_path: &Path, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
     if namespace.is_none() {
       let ver = self.version.load(AtomicOrdering::Acquire);
       if let Some(last) = self.last.load().as_deref()
@@ -290,6 +332,11 @@ impl ResolvedCache {
       None => shard.unscoped.get(norm_path).cloned(),
       Some(ns) => shard.scoped.get(norm_path)?.get(ns).map(|(_, e)| Arc::clone(e)),
     }
+  }
+}
+impl ResolvedCache {
+  fn max_scoped_shard_len(&self) -> usize {
+    self.shards.iter().map(|s| lock::read(&s.data).scoped_count).max().unwrap_or(0)
   }
   fn insert_if_version(&self, norm_path: Arc<Path>, namespace: Option<&Path>, entry: Arc<ResolvedEntry>, expected_ver: u64) {
     let idx = path_shard_idx(&norm_path);
@@ -469,9 +516,9 @@ pub struct TemplateCache {
   waiting_deps: WaitingDeps,
   bound_paths: usize,
   max_artifacts: usize,
-  pub(crate) resolved: Arc<ResolvedCache>,
+  resolved: Arc<ResolvedCache>,
   ledger: IntegrityLedger,
-  pub(crate) compiler: TemplateCompiler,
+  compiler: TemplateCompiler,
   next_seq: u64,
   compile_count: u64,
   skip_count: AtomicU64,
@@ -539,22 +586,6 @@ impl TemplateCache {
   }
   pub fn get_by_path(&self, p: impl AsRef<Path>) -> Option<Arc<CompiledTemplate>> {
     self.get_by_id(*self.path_to_id.get(normalize_path_cow(p.as_ref()).as_ref())?)
-  }
-  pub(crate) fn compile_and_commit_with<Ctx>(
-    ctx: &mut Ctx, compiler: &TemplateCompiler, path: &Path, source: &str, lookup: impl FnOnce(&mut Ctx, &Path, Blake3Hash) -> Result<Option<Arc<CompiledTemplate>>, CacheUpdateOutcome>,
-    commit: impl FnOnce(&mut Ctx, &Path, Blake3Hash, Arc<CompiledTemplate>) -> CacheUpdateOutcome,
-  ) -> Result<CacheUpdateOutcome, TemplateError> {
-    compiler.check_source_size(source)?;
-    let (norm, hash) = (normalize_path_cow(path), compute_template_hash(source, &PropSchema::new()));
-    let tpl = match lookup(ctx, norm.as_ref(), hash) {
-      Err(unchanged) => return Ok(unchanged),
-      Ok(Some(existing)) => existing,
-      Ok(None) => Arc::new(compiler.compile_with_props_and_hash(source, PropSchema::new(), hash)?),
-    };
-    Ok(commit(ctx, norm.as_ref(), hash, tpl))
-  }
-  pub(crate) fn lookup_for_compile(&self, norm: &Path, hash: Blake3Hash) -> Result<Option<Arc<CompiledTemplate>>, CacheUpdateOutcome> {
-    self.lookup_unchanged(norm, hash).map_or_else(|| Ok(self.artifacts.get(&hash).map(|a| Arc::clone(&a.tpl))), Err)
   }
   pub fn compile_and_insert(&mut self, path: impl AsRef<Path>, source: &str) -> Result<CacheUpdateOutcome, TemplateError> {
     let compiler = self.compiler;
@@ -772,9 +803,7 @@ impl TemplateCache {
     }
     self.resolved.patch_all(|prev| {
       let can_preserve = ids.len() <= 16
-        && ids
-          .iter()
-          .all(|id| self.entries.get(id).is_some_and(|e| !prev.scoped.by_path.contains_key(&e.path) && e.hash.and_then(|h| self.artifacts.get(&h)).is_none_or(|a| a.tpl.imports.is_empty())));
+        && ids.iter().all(|id| self.entries.get(id).is_some_and(|e| !prev.scoped.contains_scope(&e.path) && e.hash.and_then(|h| self.artifacts.get(&h)).is_none_or(|a| a.tpl.imports.is_empty())));
       if !can_preserve {
         return None;
       }
@@ -786,12 +815,7 @@ impl TemplateCache {
         };
         (h, val)
       });
-      let scoped = ScopedComponents {
-        root: prev.scoped.root.clone(),
-        by_path: Arc::clone(&prev.scoped.by_path),
-        hash_to_path: prev.scoped.hash_to_path.with_patched(updates),
-        flat_paths: Arc::clone(&prev.scoped.flat_paths),
-      };
+      let scoped = prev.scoped.with_patched_hash_paths(updates);
       Some(ResolvedGraph { components: Arc::clone(&prev.components), scoped: Arc::new(scoped) })
     });
   }
@@ -850,29 +874,6 @@ impl TemplateCache {
   pub fn remove_path(&mut self, path: impl AsRef<Path>) -> Vec<TemplateId> {
     self.evict_paths(&[Some(path.as_ref())])
   }
-  pub(crate) fn evict_paths(&mut self, paths: &[Option<&Path>]) -> Vec<TemplateId> {
-    let (mut targets, mut waiting) = (Vec::new(), Vec::new());
-    for p in paths.iter().flatten() {
-      let norm = normalize_path_cow(p);
-      if let Some(&id) = self.path_to_id.get(norm.as_ref())
-        && !targets.contains(&id)
-      {
-        targets.push(id);
-      }
-      waiting.extend(self.waiting_deps.take_for_path(norm.as_ref()));
-    }
-    self.evict_targets(targets, waiting)
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn has_dir_prefixes(&self, prefixes: &[Option<&Path>]) -> bool {
-    self.entries.values().any(|e| path_matches_prefixes(&e.path, prefixes, false)) || self.waiting_deps.has_dir_prefixes(prefixes)
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn evict_dir_prefixes(&mut self, prefixes: &[Option<&Path>], include_relative: bool) -> Vec<TemplateId> {
-    let targets: Vec<_> = self.entries.iter().filter(|(_, e)| path_matches_prefixes(&e.path, prefixes, include_relative)).map(|(&id, _)| id).collect();
-    let waiting = self.waiting_deps.take_dir_prefixes(prefixes, include_relative);
-    self.evict_targets(targets, waiting)
-  }
   fn lookup_unchanged(&self, norm: &Path, hash: Blake3Hash) -> Option<CacheUpdateOutcome> {
     let id = *self.path_to_id.get(norm)?;
     let entry = self.entries.get(&id).filter(|e| e.hash == Some(hash))?;
@@ -881,7 +882,7 @@ impl TemplateCache {
     self.skip_count.fetch_add(1, AtomicOrdering::Relaxed);
     Some(CacheUpdateOutcome { status: CacheStatus::Unchanged, id, hash, template: Arc::clone(&a.tpl) })
   }
-  pub(crate) fn commit_compiled(&mut self, norm: &Path, hash: Blake3Hash, compiled: Arc<CompiledTemplate>) -> CacheUpdateOutcome {
+  fn commit_compiled_inner(&mut self, norm: &Path, hash: Blake3Hash, compiled: Arc<CompiledTemplate>) -> CacheUpdateOutcome {
     if let Some(outcome) = self.lookup_unchanged(norm, hash) {
       return outcome;
     }
@@ -922,18 +923,15 @@ impl TemplateCache {
   fn resolve_graph_locked(&self, root: Option<ResolvedNode>, namespace: Option<&Path>) -> Result<ResolvedGraph, TemplateError> {
     if let Some((rid, rpath, rtpl)) = root {
       if rtpl.imports.is_empty() {
-        let mut hash_to_path = HashPathTable::with_capacity(1);
+        let mut hash_to_path = HashMap::with_capacity(1);
         hash_to_path.insert(rtpl.hash, Some(Arc::clone(&rpath)));
-        return Ok(ResolvedGraph {
-          components: Arc::new(ComponentLibrary::new()),
-          scoped: Arc::new(ScopedComponents { root: Some(rpath), by_path: Arc::new(ScopedByPath::new()), hash_to_path: HashPathMap::from_map(hash_to_path), flat_paths: Arc::new(FlatPaths::new()) }),
-        });
+        return Ok(ResolvedGraph { components: Arc::new(ComponentLibrary::new()), scoped: Arc::new(ScopedComponents::from_parts(Some(rpath), HashMap::new(), hash_to_path, HashMap::new())) });
       }
       let n = rtpl.imports.len();
-      let mut by_path = ScopedByPath::with_capacity(1);
-      let mut hash_to_path = HashPathTable::with_capacity(n + 1);
+      let mut by_path = HashMap::with_capacity(1);
+      let mut hash_to_path = HashMap::with_capacity(n + 1);
       let mut flat = ComponentLibrary::with_capacity(n);
-      let mut flat_paths = FlatPaths::with_capacity(n);
+      let mut flat_paths = HashMap::with_capacity(n);
       record_hash_path(&mut hash_to_path, rtpl.hash, &rpath);
       let mut local = HashMap::with_capacity(n);
       let mut sub_queue = None;
@@ -975,12 +973,9 @@ impl TemplateCache {
           }
         }
       }
-      return Ok(ResolvedGraph {
-        components: Arc::new(flat),
-        scoped: Arc::new(ScopedComponents { root: Some(rpath), by_path: Arc::new(by_path), hash_to_path: HashPathMap::from_map(hash_to_path), flat_paths: Arc::new(flat_paths) }),
-      });
+      return Ok(ResolvedGraph { components: Arc::new(flat), scoped: Arc::new(ScopedComponents::from_parts(Some(rpath), by_path, hash_to_path, flat_paths)) });
     }
-    let (mut by_path, mut hash_to_path, mut flat, mut flat_paths) = (ScopedByPath::new(), HashPathTable::new(), ComponentLibrary::new(), FlatPaths::new());
+    let (mut by_path, mut hash_to_path, mut flat, mut flat_paths) = (HashMap::new(), HashMap::new(), ComponentLibrary::new(), HashMap::new());
     let (mut seen, mut queue) = (HashSet::new(), VecDeque::new());
     for (&id, e) in &self.entries {
       if let Some(tpl) = e.hash.and_then(|h| self.artifacts.get(&h)).map(|a| Arc::clone(&a.tpl)) {
@@ -1007,12 +1002,77 @@ impl TemplateCache {
         by_path.insert(cur_path, local);
       }
     }
-    Ok(ResolvedGraph {
-      components: Arc::new(flat),
-      scoped: Arc::new(ScopedComponents { root: None, by_path: Arc::new(by_path), hash_to_path: HashPathMap::from_map(hash_to_path), flat_paths: Arc::new(flat_paths) }),
-    })
+    Ok(ResolvedGraph { components: Arc::new(flat), scoped: Arc::new(ScopedComponents::from_parts(None, by_path, hash_to_path, flat_paths)) })
   }
-  pub(crate) fn resolve_for_render_cached(cache: &RwLock<Self>, resolved: &ResolvedCache, path: &Path, namespace: Option<&Path>) -> Result<Arc<ResolvedEntry>, TemplateError> {
+}
+
+pub(crate) trait TemplateCacheOps: Sized {
+  fn resolved_cache(&self) -> Arc<ResolvedCache>;
+  fn set_compiler(&mut self, compiler: TemplateCompiler);
+  fn compile_and_commit_with<Ctx>(
+    ctx: &mut Ctx, compiler: &TemplateCompiler, path: &Path, source: &str, lookup: impl FnOnce(&mut Ctx, &Path, Blake3Hash) -> Result<Option<Arc<CompiledTemplate>>, CacheUpdateOutcome>,
+    commit: impl FnOnce(&mut Ctx, &Path, Blake3Hash, Arc<CompiledTemplate>) -> CacheUpdateOutcome,
+  ) -> Result<CacheUpdateOutcome, TemplateError>;
+  fn lookup_for_compile(&self, norm: &Path, hash: Blake3Hash) -> Result<Option<Arc<CompiledTemplate>>, CacheUpdateOutcome>;
+  fn evict_paths(&mut self, paths: &[Option<&Path>]) -> Vec<TemplateId>;
+  #[cfg(not(target_arch = "wasm32"))]
+  fn has_dir_prefixes(&self, prefixes: &[Option<&Path>]) -> bool;
+  #[cfg(not(target_arch = "wasm32"))]
+  fn evict_dir_prefixes(&mut self, prefixes: &[Option<&Path>], include_relative: bool) -> Vec<TemplateId>;
+  fn commit_compiled(&mut self, norm: &Path, hash: Blake3Hash, compiled: Arc<CompiledTemplate>) -> CacheUpdateOutcome;
+  fn resolve_for_render_cached(cache: &RwLock<Self>, resolved: &ResolvedCache, path: &Path, namespace: Option<&Path>) -> Result<Arc<ResolvedEntry>, TemplateError>;
+  fn resolve_all_components_cached(cache: &RwLock<Self>, resolved: &ResolvedCache) -> Arc<ResolvedGraph>;
+}
+impl TemplateCacheOps for TemplateCache {
+  fn resolved_cache(&self) -> Arc<ResolvedCache> {
+    Arc::clone(&self.resolved)
+  }
+  fn set_compiler(&mut self, compiler: TemplateCompiler) {
+    self.compiler = compiler;
+  }
+  fn compile_and_commit_with<Ctx>(
+    ctx: &mut Ctx, compiler: &TemplateCompiler, path: &Path, source: &str, lookup: impl FnOnce(&mut Ctx, &Path, Blake3Hash) -> Result<Option<Arc<CompiledTemplate>>, CacheUpdateOutcome>,
+    commit: impl FnOnce(&mut Ctx, &Path, Blake3Hash, Arc<CompiledTemplate>) -> CacheUpdateOutcome,
+  ) -> Result<CacheUpdateOutcome, TemplateError> {
+    compiler.check_source_size(source)?;
+    let (norm, hash) = (normalize_path_cow(path), compute_template_hash(source, &PropSchema::new()));
+    let tpl = match lookup(ctx, norm.as_ref(), hash) {
+      Err(unchanged) => return Ok(unchanged),
+      Ok(Some(existing)) => existing,
+      Ok(None) => Arc::new(compiler.compile_with_props_and_hash(source, PropSchema::new(), hash)?),
+    };
+    Ok(commit(ctx, norm.as_ref(), hash, tpl))
+  }
+  fn lookup_for_compile(&self, norm: &Path, hash: Blake3Hash) -> Result<Option<Arc<CompiledTemplate>>, CacheUpdateOutcome> {
+    self.lookup_unchanged(norm, hash).map_or_else(|| Ok(self.artifacts.get(&hash).map(|a| Arc::clone(&a.tpl))), Err)
+  }
+  fn evict_paths(&mut self, paths: &[Option<&Path>]) -> Vec<TemplateId> {
+    let (mut targets, mut waiting) = (Vec::new(), Vec::new());
+    for p in paths.iter().flatten() {
+      let norm = normalize_path_cow(p);
+      if let Some(&id) = self.path_to_id.get(norm.as_ref())
+        && !targets.contains(&id)
+      {
+        targets.push(id);
+      }
+      waiting.extend(self.waiting_deps.take_for_path(norm.as_ref()));
+    }
+    self.evict_targets(targets, waiting)
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  fn has_dir_prefixes(&self, prefixes: &[Option<&Path>]) -> bool {
+    self.entries.values().any(|e| path_matches_prefixes(&e.path, prefixes, false)) || self.waiting_deps.has_dir_prefixes(prefixes)
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  fn evict_dir_prefixes(&mut self, prefixes: &[Option<&Path>], include_relative: bool) -> Vec<TemplateId> {
+    let targets: Vec<_> = self.entries.iter().filter(|(_, e)| path_matches_prefixes(&e.path, prefixes, include_relative)).map(|(&id, _)| id).collect();
+    let waiting = self.waiting_deps.take_dir_prefixes(prefixes, include_relative);
+    self.evict_targets(targets, waiting)
+  }
+  fn commit_compiled(&mut self, norm: &Path, hash: Blake3Hash, compiled: Arc<CompiledTemplate>) -> CacheUpdateOutcome {
+    self.commit_compiled_inner(norm, hash, compiled)
+  }
+  fn resolve_for_render_cached(cache: &RwLock<Self>, resolved: &ResolvedCache, path: &Path, namespace: Option<&Path>) -> Result<Arc<ResolvedEntry>, TemplateError> {
     let norm = normalize_path_cow(path);
     if let Some(hit) = resolved.get(&norm, namespace) {
       return Ok(hit);
@@ -1043,7 +1103,7 @@ impl TemplateCache {
     resolved.insert_if_version(entry_path, namespace, Arc::clone(&entry), ver);
     Ok(entry)
   }
-  pub(crate) fn resolve_all_components_cached(cache: &RwLock<Self>, resolved: &ResolvedCache) -> Arc<ResolvedGraph> {
+  fn resolve_all_components_cached(cache: &RwLock<Self>, resolved: &ResolvedCache) -> Arc<ResolvedGraph> {
     if let Some(hit) = resolved.all.load_full() {
       return hit;
     }

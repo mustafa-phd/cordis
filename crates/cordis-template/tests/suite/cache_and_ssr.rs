@@ -760,12 +760,13 @@ async fn template_service_acquire_render_permit_timeout_and_release() {
       svc.acquire_render_permit().await
     }
   });
-  started.notified().await;
+  tokio::time::timeout(Duration::from_secs(5), started.notified()).await.expect("waiter task should start");
   tokio::time::advance(Duration::from_millis(10)).await;
   assert!(!waiter.is_finished(), "waiter must remain queued while permit is held");
 
   drop(held);
-  let acquired = waiter.await.expect("waiter task must not panic").expect("waiter must acquire permit once released");
+  let acquired =
+    tokio::time::timeout(Duration::from_secs(5), waiter).await.expect("waiter task must finish promptly").expect("waiter task must not panic").expect("waiter must acquire permit once released");
   drop(acquired);
 }
 
@@ -907,7 +908,7 @@ async fn mounted_routes_honor_configured_render_timeout() {
   let (short_tx, short_rx) = std::sync::mpsc::channel::<()>();
   let short_rx = Arc::new(Mutex::new(short_rx));
   ssvc.register_host_fn("block_short", move |_| {
-    let _ = short_rx.lock().unwrap().recv();
+    let _ = short_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
     Ok(TemplateValue::String("never".into()))
   });
   ssvc.register_template("slow.cordis", "<p>{block_short()}</p>").unwrap();
@@ -931,7 +932,7 @@ async fn mounted_routes_honor_configured_render_timeout() {
     }
     // Crossing custom_timeout (26ms < 5s default fallback): must cancel deterministically with 500.
     tokio::time::advance(Duration::from_millis(2)).await;
-    let (st, _, _) = fut.await;
+    let (st, _, _) = tokio::time::timeout(Duration::from_secs(5), fut).await.expect("timed-out route future must resolve promptly");
     assert_eq!(st, 500, "expected 500 timeout for {path}");
   }
   tokio::time::resume();

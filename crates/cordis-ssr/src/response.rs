@@ -43,7 +43,7 @@ pub(crate) struct TimeoutFuture<F> {
 impl<F: Unpin> Unpin for TimeoutFuture<F> {}
 
 impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> TimeoutFuture<F> {
-  pub(crate) fn new(fut: F, boundary: Option<Duration>, rem: Option<Duration>, label: &'static str, id: u64) -> Self {
+  fn new(fut: F, boundary: Option<Duration>, rem: Option<Duration>, label: &'static str, id: u64) -> Self {
     #[cfg(not(target_arch = "wasm32"))]
     let has_rt = (boundary.is_some() || rem.is_some()) && tokio::runtime::Handle::try_current().is_ok();
     #[cfg(target_arch = "wasm32")]

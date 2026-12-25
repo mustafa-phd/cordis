@@ -124,11 +124,7 @@ mod runtime_ext {
     error::SsrError,
     escape::{write_attr, write_escaped_style},
     html::{Attrs, Html, IntoHtml, fragment, style},
-    http::{allowlisted_crossorigin, allowlisted_preload_as, is_same_origin_path},
-    sanitize::{
-      allowlisted_charset, allowlisted_fragment_tag, allowlisted_http_equiv, allowlisted_link_rel, allowlisted_meta_name, allowlisted_meta_property, is_allowed_fragment_attr_pair, is_safe_head_style,
-      is_void_tag, sanitize_head_link_url,
-    },
+    sanitize::{StrSanitizeExt, is_void_tag, visit_safe_head_element},
   };
   use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_with_limits};
   use serde::de::DeserializeOwned;
@@ -140,53 +136,7 @@ mod runtime_ext {
 
   impl HeadElement {
     fn visit<T>(&self, out: &mut T, on_void: impl FnOnce(&mut T, &'static str, &[(&'static str, &str)]), on_style: impl FnOnce(&mut T, &str)) {
-      match self {
-        Self::Meta { name, content } => {
-          if let Some(n) = allowlisted_meta_name(name) {
-            on_void(out, "meta", &[("name", n), ("content", content)]);
-          }
-        }
-        Self::PropertyMeta { property, content } => {
-          if let Some(p) = allowlisted_meta_property(property) {
-            on_void(out, "meta", &[("property", p), ("content", content)]);
-          }
-        }
-        Self::Charset(charset) => {
-          if let Some(c) = allowlisted_charset(charset.trim()) {
-            on_void(out, "meta", &[("charset", c)]);
-          }
-        }
-        Self::HttpEquiv { http_equiv, content } => {
-          if let Some(c) = allowlisted_http_equiv(http_equiv.trim()) {
-            on_void(out, "meta", &[("http-equiv", c), ("content", content)]);
-          }
-        }
-        Self::Link { rel, href } => {
-          if let Some(r) = allowlisted_link_rel(rel.trim())
-            && let Some(h) = sanitize_head_link_url(r, href)
-          {
-            on_void(out, "link", &[("rel", r), ("href", h)]);
-          }
-        }
-        Self::Style(css) if is_safe_head_style(css) => on_style(out, css),
-        Self::Preload { href, as_type, crossorigin } => {
-          let trimmed = href.trim();
-          let Some(as_val) = allowlisted_preload_as(as_type.trim()).filter(|_| is_same_origin_path(trimmed)) else { return };
-          let mut attrs = [("rel", "preload"), ("href", trimmed), ("as", as_val), ("crossorigin", "")];
-          let len = match crossorigin.as_deref() {
-            None => 3,
-            Some(co) => match allowlisted_crossorigin(co.trim()) {
-              Some(c) => {
-                attrs[3].1 = c;
-                4
-              }
-              None => return,
-            },
-          };
-          on_void(out, "link", &attrs[..len]);
-        }
-        Self::Style(_) => {}
-      }
+      visit_safe_head_element(self, out, on_void, on_style);
     }
   }
 
@@ -224,7 +174,7 @@ mod runtime_ext {
         ConvFrame::Enter(mut node) => match &mut node {
           HtmlNode::Text(s) => out.push(Html::Text(std::mem::take(s).into())),
           HtmlNode::Element { tag, attrs, children } => {
-            let Some(canonical_tag) = allowlisted_fragment_tag(tag) else {
+            let Some(canonical_tag) = tag.allowlisted_fragment_tag() else {
               out.push(Html::Empty);
               continue;
             };
@@ -254,7 +204,7 @@ mod runtime_ext {
     }
     let mut out = Vec::with_capacity(attrs.len());
     for (k, v) in attrs {
-      if is_allowed_fragment_attr_pair(&k, &v) {
+      if k.is_allowed_fragment_attr_pair(&v) {
         let key = if k.bytes().any(|b| b.is_ascii_uppercase()) { k.to_ascii_lowercase() } else { k };
         out.push((Cow::Owned(key), Cow::Owned(v)));
       }
@@ -269,7 +219,7 @@ mod runtime_ext {
     match &mut node {
       HtmlNode::Text(s) => Html::Text(std::mem::take(s).into()),
       HtmlNode::Element { tag, attrs, children } => {
-        let Some(canonical_tag) = allowlisted_fragment_tag(tag) else {
+        let Some(canonical_tag) = tag.allowlisted_fragment_tag() else {
           return Html::Empty;
         };
         let clean_attrs = clean_fragment_attrs(std::mem::take(attrs));

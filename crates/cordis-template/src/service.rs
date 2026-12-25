@@ -11,12 +11,15 @@ use cordis_ssr::{RenderOptions, TemplateValue};
 use serde::{Deserialize, Serialize};
 
 use crate::cache::{
-  CacheUpdateOutcome, DEFAULT_MAX_ARTIFACTS, DEFAULT_MAX_SCOPED_PER_SHARD, ResolvedCache, ResolvedEntry, ResolvedGraph, TemplateCache, check_confined_rel, normalize_path, normalize_path_cow,
+  CacheUpdateOutcome, DEFAULT_MAX_ARTIFACTS, DEFAULT_MAX_SCOPED_PER_SHARD, ResolvedCache, ResolvedCacheOps, ResolvedEntry, ResolvedEntryOps, ResolvedGraph, ResolvedGraphOps, TemplateCache,
+  TemplateCacheOps, check_confined_rel, normalize_path, normalize_path_cow,
 };
 use crate::compiler::TemplateCompiler;
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
 use crate::ir::{CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, DEFAULT_MAX_SOURCE_BYTES, HostEntry, HostRegistry, VmLimits};
-use crate::render::{EvalCtx, RenderContext, ScopedComponents, TemplateStream, eval_to_string, render_stream};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::render::TemplateStreamOps;
+use crate::render::{EvalCtx, RenderContext, ScopedComponents, ScopedComponentsOps, TemplateStream, eval_to_string, render_stream};
 
 pub const TEMPLATE_SERVICE_NAME: &str = "std:template";
 pub const DEFAULT_MAX_CONCURRENT_RENDERS: usize = 32;
@@ -241,9 +244,9 @@ impl TemplateService {
     let compiler = TemplateCompiler { limits: cfg.limits, max_source_bytes: cfg.max_source_bytes };
     let mut cache = TemplateCache::new();
     cache.set_max_artifacts(cfg.max_artifacts);
-    cache.resolved.set_max_scoped(cfg.max_scoped_per_shard);
-    cache.compiler = compiler;
-    let resolved = Arc::clone(&cache.resolved);
+    cache.set_max_scoped(cfg.max_scoped_per_shard);
+    cache.set_compiler(compiler);
+    let resolved = cache.resolved_cache();
     let max_concurrent_renders = cfg.max_concurrent_renders.max(1);
     Self {
       cache: Arc::new(RwLock::new(cache)),
@@ -309,80 +312,35 @@ impl TemplateService {
     self.insert_host_entry(name.into(), HostEntry::Ref(Arc::new(f)));
   }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-  pub(crate) fn get_cached_for_render(&self, path: &Path, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
-    let norm = normalize_path_cow(path);
-    self.resolved.get(&norm, namespace)
-  }
-  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
   pub fn is_cached_inline_safe(&self, path: impl AsRef<Path>) -> Option<bool> {
-    self.get_cached_for_render(path.as_ref(), None).map(|entry| entry.inline_safe)
-  }
-  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-  pub(crate) fn request_render_options(&self) -> Result<RenderOptions, TemplateError> {
-    self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))
+    self.get_cached_for_render(path.as_ref(), None).map(|entry| entry.inline_safe())
   }
   fn eval_entry_with_limits(&self, entry: &ResolvedEntry, props: &HashMap<String, TemplateValue>, limits: VmLimits, cancel: Option<&Arc<AtomicBool>>) -> Result<String, TemplateError> {
     static EMPTY_HOSTS: std::sync::LazyLock<HostRegistry> = std::sync::LazyLock::new(HostRegistry::new);
-    let root_children = (!entry.root_children.is_empty()).then_some(entry.root_children.as_slice());
-    if entry.has_host_call {
+    let root_children = (!entry.root_children().is_empty()).then_some(entry.root_children());
+    let graph = entry.graph();
+    if entry.has_host_call() {
       let hosts = self.hosts.load();
-      let ctx = EvalCtx {
-        components: &entry.graph.components,
-        hosts: &hosts,
-        limits,
-        max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH,
-        async_slots: None,
-        scoped_components: Some(&entry.graph.scoped),
-        root_children,
-        cancel,
-      };
-      eval_to_string(&entry.tpl, props, ctx)
+      let ctx = EvalCtx::new(graph.components(), &hosts, limits, DEFAULT_MAX_COMPONENT_DEPTH, Some(graph.scoped()), root_children, cancel);
+      eval_to_string(entry.tpl(), props, ctx)
     } else {
-      let ctx = EvalCtx {
-        components: &entry.graph.components,
-        hosts: &EMPTY_HOSTS,
-        limits,
-        max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH,
-        async_slots: None,
-        scoped_components: Some(&entry.graph.scoped),
-        root_children,
-        cancel,
-      };
-      eval_to_string(&entry.tpl, props, ctx)
+      let ctx = EvalCtx::new(graph.components(), &EMPTY_HOSTS, limits, DEFAULT_MAX_COMPONENT_DEPTH, Some(graph.scoped()), root_children, cancel);
+      eval_to_string(entry.tpl(), props, ctx)
     }
   }
   fn eval_entry(&self, entry: &ResolvedEntry, props: &HashMap<String, TemplateValue>, cancel: Option<&Arc<AtomicBool>>) -> Result<String, TemplateError> {
     self.eval_entry_with_limits(entry, props, self.limits, cancel)
-  }
-  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-  pub(crate) fn render_entry_inline(&self, entry: &ResolvedEntry, props: &HashMap<String, TemplateValue>) -> Result<Option<String>, TemplateError> {
-    const INLINE_RENDER_MAX_FUEL: u64 = 1024;
-    const INLINE_RENDER_MAX_ALLOC: usize = 32 * 1024;
-    let inline_limits = VmLimits { max_fuel: self.limits.max_fuel.min(INLINE_RENDER_MAX_FUEL), max_allocations: self.limits.max_allocations.min(INLINE_RENDER_MAX_ALLOC), ..self.limits };
-    match self.eval_entry_with_limits(entry, props, inline_limits, None) {
-      Ok(html) => Ok(Some(html)),
-      Err(TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit }, .. }) if limit < self.limits.max_fuel => Ok(None),
-      Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit }, .. }) if limit < self.limits.max_allocations => Ok(None),
-      Err(e) => Err(e),
-    }
-  }
-  pub(crate) fn build_render_context(&self, resolved: &ResolvedGraph) -> Result<RenderContext, TemplateError> {
-    let opts = self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))?;
-    Ok(RenderContext::from_parts(Arc::clone(&resolved.components), self.hosts.load_full(), self.limits, opts, Some(Arc::clone(&resolved.scoped))))
-  }
-  pub(crate) fn resolve_for_render(&self, path: &Path, namespace: Option<&Path>) -> Result<Arc<ResolvedEntry>, TemplateError> {
-    TemplateCache::resolve_for_render_cached(&self.cache, &self.resolved, path, namespace)
   }
   fn render_buffered_inner(&self, path: &Path, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>, cancel: Option<&Arc<AtomicBool>>) -> Result<TemplateResponse, TemplateError> {
     if cancel.is_some_and(|f| f.load(AtomicOrdering::Relaxed)) {
       return Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()));
     }
     let norm = normalize_path_cow(path);
-    if let Some(res) = self.resolved.with_cached(&norm, namespace, |entry| Ok(TemplateResponse { digest: entry.tpl.hash, html: self.eval_entry(entry, props, cancel)? })) {
+    if let Some(res) = self.resolved.with_cached(&norm, namespace, |entry| Ok(TemplateResponse { digest: entry.tpl().hash, html: self.eval_entry(entry, props, cancel)? })) {
       return res;
     }
     let entry = self.resolve_for_render(&norm, namespace)?;
-    Ok(TemplateResponse { digest: entry.tpl.hash, html: self.eval_entry(&entry, props, cancel)? })
+    Ok(TemplateResponse { digest: entry.tpl().hash, html: self.eval_entry(&entry, props, cancel)? })
   }
   #[cfg(not(target_arch = "wasm32"))]
   fn render_buffered_with_permit(
@@ -405,16 +363,10 @@ impl TemplateService {
   pub fn render_context_for(&self, path: impl AsRef<Path>) -> Result<RenderContext, TemplateError> {
     let norm = normalize_path_cow(path.as_ref());
     if let Ok(entry) = self.resolve_for_render(&norm, None) {
-      return self.build_render_context(&entry.graph);
+      return self.build_render_context(entry.graph());
     }
     let opts = self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))?;
-    Ok(RenderContext::from_parts(
-      Arc::new(ComponentLibrary::new()),
-      self.hosts.load_full(),
-      self.limits,
-      opts,
-      Some(Arc::new(ScopedComponents { root: Some(Arc::from(norm.into_owned())), ..Default::default() })),
-    ))
+    Ok(RenderContext::from_parts(Arc::new(ComponentLibrary::new()), self.hosts.load_full(), self.limits, opts, Some(Arc::new(ScopedComponents::with_root(Some(Arc::from(norm.into_owned())))))))
   }
   pub fn render(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateResponse, TemplateError> {
     self.render_buffered(path.as_ref(), None, props, None)
@@ -440,11 +392,52 @@ impl TemplateService {
     #[cfg(not(target_arch = "wasm32"))]
     let permit = self.try_acquire_render_permit()?;
     let entry = self.resolve_for_render(path.as_ref(), None)?;
-    let rc = self.build_render_context(&entry.graph)?;
-    let stream = render_stream(&entry.tpl, props, &rc)?;
+    let rc = self.build_render_context(entry.graph())?;
+    let stream = render_stream(entry.tpl(), props, &rc)?;
     #[cfg(not(target_arch = "wasm32"))]
     let stream = stream.with_permit(permit);
     Ok(stream)
+  }
+}
+
+pub(crate) trait TemplateServiceOps {
+  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+  fn get_cached_for_render(&self, path: &Path, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>>;
+  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+  fn request_render_options(&self) -> Result<RenderOptions, TemplateError>;
+  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+  fn render_entry_inline(&self, entry: &ResolvedEntry, props: &HashMap<String, TemplateValue>) -> Result<Option<String>, TemplateError>;
+  fn build_render_context(&self, resolved: &ResolvedGraph) -> Result<RenderContext, TemplateError>;
+  fn resolve_for_render(&self, path: &Path, namespace: Option<&Path>) -> Result<Arc<ResolvedEntry>, TemplateError>;
+}
+impl TemplateServiceOps for TemplateService {
+  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+  fn get_cached_for_render(&self, path: &Path, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
+    let norm = normalize_path_cow(path);
+    self.resolved.get(&norm, namespace)
+  }
+  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+  fn request_render_options(&self) -> Result<RenderOptions, TemplateError> {
+    self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))
+  }
+  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+  fn render_entry_inline(&self, entry: &ResolvedEntry, props: &HashMap<String, TemplateValue>) -> Result<Option<String>, TemplateError> {
+    const INLINE_RENDER_MAX_FUEL: u64 = 1024;
+    const INLINE_RENDER_MAX_ALLOC: usize = 32 * 1024;
+    let inline_limits = VmLimits { max_fuel: self.limits.max_fuel.min(INLINE_RENDER_MAX_FUEL), max_allocations: self.limits.max_allocations.min(INLINE_RENDER_MAX_ALLOC), ..self.limits };
+    match self.eval_entry_with_limits(entry, props, inline_limits, None) {
+      Ok(html) => Ok(Some(html)),
+      Err(TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit }, .. }) if limit < self.limits.max_fuel => Ok(None),
+      Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit }, .. }) if limit < self.limits.max_allocations => Ok(None),
+      Err(e) => Err(e),
+    }
+  }
+  fn build_render_context(&self, resolved: &ResolvedGraph) -> Result<RenderContext, TemplateError> {
+    let opts = self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))?;
+    Ok(RenderContext::from_parts(Arc::clone(resolved.components()), self.hosts.load_full(), self.limits, opts, Some(Arc::clone(resolved.scoped()))))
+  }
+  fn resolve_for_render(&self, path: &Path, namespace: Option<&Path>) -> Result<Arc<ResolvedEntry>, TemplateError> {
+    TemplateCache::resolve_for_render_cached(&self.cache, &self.resolved, path, namespace)
   }
 }
 

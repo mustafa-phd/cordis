@@ -1852,3 +1852,30 @@ fn srcset_sanitization_coalesces_clean_slices_and_handles_edge_cases() {
   assert_eq!(collect_segs("  \x01/ok.png 1x, /next.png 2x"), vec!["  ", "/ok.png", " 1x, /next.png 2x"]);
   assert_eq!(collect_segs("  \x00"), vec!["  "]);
 }
+
+#[test]
+fn unicode_whitespace_fragment_ids_and_sanitize_url_slice() {
+  for blocked in [
+    "", "   ", "\u{00A0}", "\u{2003}", "\u{3000}", "\u{00A0}location\u{00A0}", "\u{2003}window", "document\u{3000}", "\u{00A0}cordis-slot\u{2003}", "\u{3000}$cordis_rt", "\u{00A0}__proto__\u{3000}",
+    "LOCATION",
+  ] {
+    assert!(is_blocked_fragment_id(blocked), "expected blocked fragment id for {blocked:?}");
+  }
+  for allowed in ["card-1", "section_main", "user\u{00A0}profile", "my-location", "item-42"] {
+    assert!(!is_blocked_fragment_id(allowed), "expected allowed fragment id for {allowed:?}");
+  }
+
+  assert_eq!(sanitize_url_slice("https://example.com/a?b=1"), "https://example.com/a?b=1");
+  assert_eq!(sanitize_url_slice("http://example.com/a"), "http://example.com/a");
+  assert_eq!(sanitize_url_slice("/relative/path"), "/relative/path");
+  assert_eq!(sanitize_url_slice("#anchor"), "#anchor");
+  assert_eq!(sanitize_url_slice("mailto:user@example.com"), "mailto:user@example.com");
+  assert_eq!(sanitize_url_slice(""), "");
+  assert_eq!(sanitize_url_slice("   \t\n"), "");
+  assert_eq!(sanitize_url_slice("javascript:alert(1)"), "about:blank");
+  assert_eq!(sanitize_url_slice("  \tJaVaScRiPt:alert(1)"), "about:blank");
+  assert_eq!(sanitize_url_slice("vbscript:msgbox(1)"), "about:blank");
+  assert_eq!(sanitize_url_slice("data:text/html,<script>1</script>"), "about:blank");
+  assert_eq!(sanitize_url_slice("//evil.example/x"), "about:blank");
+  assert_eq!(sanitize_url_slice("/\\evil.example/x"), "about:blank");
+}

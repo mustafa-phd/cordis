@@ -1,15 +1,14 @@
 use crate::{
   error::SsrError,
   escape::{escape_text, write_attr, write_escaped_attr, write_escaped_text},
-  head::{AttrCollector, HeadCollector, HeadKeySet, SmallStringSet, collect_link_headers_from_nodes},
+  head::{AttrCollector, AttrCollectorOps, HeadCollector, HeadCollectorOps, HeadKeySet, SmallStringSet, collect_link_headers_from_nodes},
   html::{Attrs, ClientDirective, Html, Island, raw},
   response::{
     DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_SUSPENSE_BOUNDARIES, ErrorFallback, ErrorMode, NoncePolicy, RenderOptions, ResponseMeta, StreamingMode, TimeoutFuture, is_valid_csp_nonce,
     require_script_nonce,
   },
-  sanitize::{AttrKind, classify_attr, classify_tag, has_ascii_prefix, is_blocked_fragment_id, sanitize_island_module_url, sanitize_url_slice, visit_sanitized_srcset_attr},
-  scan::{decode_entities, find_doctype_end, find_head_close, find_root_open_tags, scan_html_attr_with},
-  template_scan::TemplateScanState,
+  sanitize::{AttrKind, StrSanitizeExt, TagFlags, TagFlagsExt, is_blocked_fragment_id, sanitize_url_slice, visit_sanitized_srcset_attr},
+  scan::{HtmlRootScanExt, TemplateScanOps, TemplateScanState, decode_entities, scan_html_attr_with},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
@@ -402,7 +401,7 @@ impl WalkBudget {
 fn initial_capacity(html: &Html) -> usize {
   match html {
     Html::Text(s) | Html::Raw(s) => s.len(),
-    Html::Fragment(v) if matches!(v.first(), Some(Html::Raw(r)) if has_ascii_prefix(r, b"<!doctype html>")) => 4096,
+    Html::Fragment(v) if matches!(v.first(), Some(Html::Raw(r)) if r.has_ascii_prefix(b"<!doctype html>")) => 4096,
     Html::Element(tag, _, _) if tag.eq_ignore_ascii_case("html") => 4096,
     _ => 0,
   }
@@ -471,7 +470,7 @@ fn island_open_min_bytes(island: &Island, mod_url: Option<&str>) -> usize {
 #[inline]
 fn write_elem_attrs(attrs: &[(Cow<'static, str>, Cow<'static, str>)], out: &mut String, prefix_len: usize, budget: &mut WalkBudget) -> bool {
   for (n, v) in attrs {
-    let val = match classify_attr(n) {
+    let val = match n.classify_attr() {
       AttrKind::Blocked => continue,
       AttrKind::DomId if is_blocked_fragment_id(v) => continue,
       AttrKind::Url => sanitize_url_slice(v),
@@ -629,16 +628,16 @@ impl WalkMode for OooWalk<'_, '_> {
     } else {
       let mut hc = HeadCollector::default();
       hc.extend(v);
-      Some(hc.nodes)
+      Some(hc.into_nodes())
     }
   }
   #[inline]
   fn on_root_attrs(&mut self, is_body: bool, attrs: Attrs, _out: &mut String, _budget: &mut WalkBudget) {
     if let Some(hs) = self.head.as_deref_mut() {
       if is_body {
-        hs.hoisted.body_attrs.extend(attrs);
+        hs.hoisted.extend_body_attrs(attrs);
       } else {
-        hs.hoisted.html_attrs.extend(attrs);
+        hs.hoisted.extend_html_attrs(attrs);
       }
     }
   }
@@ -737,7 +736,7 @@ impl WalkMode for SyncOrAsyncWalk {
     } else {
       let mut hc = HeadCollector::default();
       hc.extend(v);
-      Some(hc.nodes)
+      Some(hc.into_nodes())
     }
   }
   #[inline]
@@ -746,9 +745,9 @@ impl WalkMode for SyncOrAsyncWalk {
       push_seg(&mut self.segs, out, if is_body { Seg::BodyAttrs(attrs) } else { Seg::HtmlAttrs(attrs) }, budget);
     } else if self.hoist_head {
       if is_body {
-        self.hs.hoisted.body_attrs.extend(attrs);
+        self.hs.hoisted.extend_body_attrs(attrs);
       } else {
-        self.hs.hoisted.html_attrs.extend(attrs);
+        self.hs.hoisted.extend_html_attrs(attrs);
       }
     }
   }
@@ -904,7 +903,7 @@ impl<M: WalkMode, T: TmplSink> WalkCtx<'_, M, T> {
       }
       Html::Element(tag, attrs, ch) => {
         let tag = *tag;
-        let flags = classify_tag(tag);
+        let flags = TagFlags::classify(tag);
         if !flags.is_valid() {
           self.walk_list(std::mem::take(ch), depth);
           return;
@@ -976,7 +975,7 @@ impl<M: WalkMode, T: TmplSink> WalkCtx<'_, M, T> {
       }
       Html::Island(island) => {
         *self.has_island = true;
-        let mod_url = island.module_url.as_deref().and_then(sanitize_island_module_url);
+        let mod_url = island.module_url.as_deref().and_then(StrSanitizeExt::sanitize_island_module_url);
         let min_bytes = island_open_min_bytes(island, mod_url);
         if self.budget.max_bytes.is_some() && !self.budget.check_bytes(self.out.len().saturating_add(min_bytes)) {
           return;
@@ -993,7 +992,7 @@ impl<M: WalkMode, T: TmplSink> WalkCtx<'_, M, T> {
           return;
         }
         let child = if matches!(island.directive, Some(ClientDirective::Only(_))) { island.fallback.take().unwrap_or(Html::Empty) } else { std::mem::replace(&mut island.child, Html::Empty) };
-        let island_flags = classify_tag("cordis-island");
+        let island_flags = TagFlags::classify("cordis-island");
         if depth == 0 {
           self.stack.push(Frame::Close("cordis-island", island_flags));
           if !matches!(child, Html::Empty) {
@@ -1116,7 +1115,7 @@ fn splice_root_attrs(html: &mut String, html_attrs: &AttrCollector, body_attrs: 
   if html_attrs.is_empty() && body_attrs.is_empty() {
     return Ok(());
   }
-  let (html_span, body_span) = find_root_open_tags(html, !html_attrs.is_empty(), !body_attrs.is_empty());
+  let (html_span, body_span) = html.find_root_open_tags(!html_attrs.is_empty(), !body_attrs.is_empty());
   match (html_span, body_span) {
     (Some(hs), Some(bs)) if bs.0 >= hs.0 => {
       splice_one_root_tag(html, bs, body_attrs, max_output_bytes)?;
@@ -1201,7 +1200,7 @@ fn assemble_head(pre: Option<String>, close_tag: Option<&'static str>, mut head:
       post.reserve(extra);
       post
     }
-    None => match find_head_close(&post).unwrap_or_else(|| find_doctype_end(&post)) {
+    None => match post.find_head_close().unwrap_or_else(|| post.find_doctype_end()) {
       0 => {
         if post.capacity() >= post.len() + head.len() + extra {
           post.insert_str(0, &head);
@@ -1735,24 +1734,24 @@ impl StreamEngine {
             out.push_str(&h);
           }
         }
-        Seg::HtmlAttrs(a) if hoist_head && !self.io().flushed => self.io_mut().hs.hoisted.html_attrs.extend(a),
-        Seg::BodyAttrs(a) if hoist_head && !self.io().flushed => self.io_mut().hs.hoisted.body_attrs.extend(a),
+        Seg::HtmlAttrs(a) if hoist_head && !self.io().flushed => self.io_mut().hs.hoisted.extend_html_attrs(a),
+        Seg::BodyAttrs(a) if hoist_head && !self.io().flushed => self.io_mut().hs.hoisted.extend_body_attrs(a),
         Seg::HtmlAttrs(a) if !hoist_head => {
           if let Some((ha, _)) = &mut root_attrs {
-            ha.extend(a);
+            ha.extend_attrs(a);
           }
         }
         Seg::BodyAttrs(a) if !hoist_head => {
           if let Some((_, ba)) = &mut root_attrs {
-            ba.extend(a);
+            ba.extend_attrs(a);
           }
         }
         Seg::HtmlAttrs(a) => {
           if self.io().head_tmpl.is_some() {
-            self.io_mut().pending_late_html_attrs.extend(a);
+            self.io_mut().pending_late_html_attrs.extend_attrs(a);
           } else {
             let mut ac = AttrCollector::default();
-            ac.extend(a);
+            ac.extend_attrs(a);
             if let Err(e) = self.emit_late_root_attrs(out, &ac, &AttrCollector::default()) {
               return DrainStop::FatalErr(e);
             }
@@ -1760,10 +1759,10 @@ impl StreamEngine {
         }
         Seg::BodyAttrs(a) => {
           if self.io().head_tmpl.is_some() {
-            self.io_mut().pending_late_body_attrs.extend(a);
+            self.io_mut().pending_late_body_attrs.extend_attrs(a);
           } else {
             let mut ac = AttrCollector::default();
-            ac.extend(a);
+            ac.extend_attrs(a);
             if let Err(e) = self.emit_late_root_attrs(out, &AttrCollector::default(), &ac) {
               return DrainStop::FatalErr(e);
             }
@@ -1777,18 +1776,18 @@ impl StreamEngine {
           if !html_attrs.is_empty() || !body_attrs.is_empty() {
             if !hoist_head {
               if let Some((ha, ba)) = &mut root_attrs {
-                ha.extend(html_attrs.into_attrs());
-                ba.extend(body_attrs.into_attrs());
+                ha.extend_attrs(html_attrs.into_attrs());
+                ba.extend_attrs(body_attrs.into_attrs());
               }
             } else if self.io().head_tmpl.is_some() {
               let io = self.io_mut();
-              io.pending_late_html_attrs.extend(html_attrs.into_attrs());
-              io.pending_late_body_attrs.extend(body_attrs.into_attrs());
+              io.pending_late_html_attrs.extend_attrs(html_attrs.into_attrs());
+              io.pending_late_body_attrs.extend_attrs(body_attrs.into_attrs());
             } else if let Err(e) = self.emit_late_root_attrs(out, &html_attrs, &body_attrs) {
               return DrainStop::FatalErr(e);
             }
           }
-          let nodes = if hoist_head { hc.filter_emit_once(&mut self.core.em) } else { hc.nodes };
+          let nodes = if hoist_head { hc.filter_emit_once(&mut self.core.em) } else { hc.into_nodes() };
           if !nodes.is_empty() {
             let extra = if !hoist_head || self.io().head_tmpl.is_some() {
               None
@@ -2406,7 +2405,7 @@ async fn render_to_string_inner(mut html: Html, opts: Option<&RenderOptions>) ->
   if !mode.in_order {
     let pre_len = mode.hs.pre_len();
     let (mut html_attrs, mut body_attrs) = mode.hs.hoisted.take_root_attrs();
-    let hoisted_nodes = std::mem::take(&mut mode.hs.hoisted.nodes);
+    let hoisted_nodes = mode.hs.hoisted.take_nodes();
     if let Some(response) = link_target
       && !hoisted_nodes.is_empty()
     {

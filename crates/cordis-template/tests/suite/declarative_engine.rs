@@ -455,7 +455,7 @@ async fn streaming_async_slots_cancellation_drop_signals_and_structured_errors()
   assert!(first.contains("<div>head</div>") && first.contains("loading"));
   let mut poll_cx = Context::from_waker(Waker::noop());
   assert!(matches!(std::pin::Pin::new(&mut stream).poll_next(&mut poll_cx), Poll::Pending));
-  started.notified().await;
+  tokio::time::timeout(std::time::Duration::from_secs(5), started.notified()).await.expect("slow slot producer should start");
   cancel.store(true, Ordering::Release);
   let err = stream.next().await.unwrap().unwrap_err();
   assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }));
@@ -1083,4 +1083,120 @@ fn guarded_attr_single_expr_and_multipart_parity_for_null_missing_empty_and_valu
       }
     }
   }
+}
+
+#[tokio::test]
+async fn unicode_whitespace_guarded_fragment_id_parity_across_sync_async_and_stream() {
+  use futures_util::TryStreamExt as _;
+  let ctx = RenderContext::new();
+  let tpls = [
+    compile(r#"<div id={v} name={v}>ok</div>"#),
+    compile(r#"<div id="{v}" name="{v}">ok</div>"#),
+    compile(r#"<div id="{""}{v}" name="{""}{v}">ok</div>"#),
+    compile(r#"{#each items as it}<div id={it.v} name={it.v}>ok</div>{/each}"#),
+  ];
+
+  let blocked_cases = ["\u{00A0}location\u{00A0}", "\u{2003}window", "document\u{3000}", "\u{3000}", "\u{00A0}cordis-x\u{2003}", "\u{2003}$cordis_rt"];
+  for val in blocked_cases {
+    let p_direct = props([("v", TemplateValue::String(val.into()))]);
+    let p_loop = props([("items", TemplateValue::List(vec![TemplateValue::Map(map([("v", TemplateValue::String(val.into()))]))]))]);
+    for (idx, tpl) in tpls.iter().enumerate() {
+      let p = if idx == 3 { &p_loop } else { &p_direct };
+      let sync_out = render_to_string(tpl, p, &ctx).unwrap();
+      let async_out = render_to_string_async(tpl, p, &ctx).await.unwrap();
+      let stream_out: String = render_stream(tpl, p, &ctx).unwrap().try_collect().await.unwrap();
+      assert_eq!(sync_out, "<div>ok</div>", "sync leaked Unicode-padded blocked id {val:?} in tpl {idx}");
+      assert_eq!(async_out, sync_out, "async mismatch for {val:?} in tpl {idx}");
+      assert_eq!(stream_out, sync_out, "stream mismatch for {val:?} in tpl {idx}");
+    }
+  }
+
+  let safe_p = props([("v", TemplateValue::String("card-1".into()))]);
+  let safe_sync = render_to_string(&tpls[0], &safe_p, &ctx).unwrap();
+  let safe_async = render_to_string_async(&tpls[0], &safe_p, &ctx).await.unwrap();
+  let safe_stream: String = render_stream(&tpls[0], &safe_p, &ctx).unwrap().try_collect().await.unwrap();
+  assert_eq!(safe_sync, r#"<div id="card-1" name="card-1">ok</div>"#);
+  assert_eq!(safe_async, safe_sync);
+  assert_eq!(safe_stream, safe_sync);
+}
+
+#[tokio::test]
+async fn bytecode_vm_full_expr_parity_apostrophe_props_index_call_list_and_budgets() {
+  use futures_util::TryStreamExt as _;
+  // 1. Apostrophe escaping (`&#39;`) parity in quoted & unquoted attributes across sync, async, streaming
+  let ctx = RenderContext::new();
+  let apos_tpl = compile(r#"<a title="{v}" data-u={v} data-p="{""}{v}">{v}</a>"#);
+  let apos_props = props([("v", TemplateValue::String("it's <ok> & \"fine\"".into()))]);
+  let apos_sync = render_to_string(&apos_tpl, &apos_props, &ctx).unwrap();
+  let apos_async = render_to_string_async(&apos_tpl, &apos_props, &ctx).await.unwrap();
+  let apos_stream: String = render_stream(&apos_tpl, &apos_props, &ctx).unwrap().try_collect().await.unwrap();
+  assert_eq!(
+    apos_sync,
+    r#"<a title="it&#39;s &lt;ok&gt; &amp; &quot;fine&quot;" data-u="it&#39;s &lt;ok&gt; &amp; &quot;fine&quot;" data-p="it&#39;s &lt;ok&gt; &amp; &quot;fine&quot;">it's &lt;ok&gt; &amp; "fine"</a>"#
+  );
+  assert_eq!(apos_async, apos_sync);
+  assert_eq!(apos_stream, apos_sync);
+
+  // 2. PropsMap, PropIndex, Index (list & map, negative/OOB), List (inline & >32 spill)
+  let expr_tpl = compile(
+    r#"---
+const pmap = props;
+const big = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34];
+---
+<p>{pmap["k"]}|{props["k"]}|{props[dynKey]}|{arr[1]}|{arr[99]}|{arr[-1]}|{big.length}|{big[34]}|{#each [10, 20, 30] as n}{n},{/each}</p>"#,
+  );
+  let expr_props = props([
+    ("k", TemplateValue::String("val".into())),
+    ("dynKey", TemplateValue::String("k".into())),
+    ("arr", TemplateValue::List(vec![TemplateValue::String("a".into()), TemplateValue::String("b".into())])),
+  ]);
+  assert_eq!(render_to_string(&expr_tpl, &expr_props, &ctx).unwrap(), "<p>val|val|val|b|||35|34|10,20,30,</p>");
+
+  // 3. Call (Slice & Ref host functions, >8 args spill, unknown host error, cancellation)
+  let mut hosts = HostRegistry::new();
+  hosts.insert(
+    "sum_slice".into(),
+    HostEntry::Slice(Arc::new(|args| {
+      let total: i64 = args
+        .iter()
+        .filter_map(|v| match v {
+          TemplateValue::Int(n) => Some(*n),
+          _ => None,
+        })
+        .sum();
+      Ok(TemplateValue::Int(total))
+    })),
+  );
+  hosts.insert(
+    "sum_ref".into(),
+    HostEntry::Ref(Arc::new(|args| {
+      let total: i64 = args
+        .iter()
+        .filter_map(|v| match v {
+          TemplateValue::Int(n) => Some(*n),
+          _ => None,
+        })
+        .sum();
+      Ok(TemplateValue::Int(total))
+    })),
+  );
+  let mut host_ctx = RenderContext::new();
+  host_ctx.hosts = Arc::new(hosts);
+  let call_tpl = compile("<p>{sum_slice(1,2,3,4,5,6,7,8,9,10)}|{sum_ref(1,2,3,4,5,6,7,8,9,10)}</p>");
+  assert_eq!(render_to_string(&call_tpl, &HashMap::new(), &host_ctx).unwrap(), "<p>55|55</p>");
+
+  let unknown_tpl = compile("<p>{no_such_host(1)}</p>");
+  assert!(matches!(render_to_string(&unknown_tpl, &HashMap::new(), &host_ctx), Err(TemplateError::Vm { kind: VmErrorKind::UnknownHostFunction { .. }, .. })));
+
+  // 4. Guarded fragment IDs and List/PropsMap under tight fuel & allocation budgets
+  let mut tight_fuel_ctx = RenderContext::new();
+  tight_fuel_ctx.limits.max_fuel = 3;
+  let guarded_tpl = compile(r#"<div id={v}>x</div>"#);
+  let long_id = props([("v", TemplateValue::String("a".repeat(256)))]);
+  assert!(matches!(render_to_string(&guarded_tpl, &long_id, &tight_fuel_ctx), Err(TemplateError::Vm { kind: VmErrorKind::FuelExhausted { .. }, .. })));
+
+  let mut tight_alloc_ctx = RenderContext::new();
+  tight_alloc_ctx.limits.max_allocations = 32;
+  assert!(matches!(render_to_string(&guarded_tpl, &long_id, &tight_alloc_ctx), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { .. }, .. })));
+  assert!(matches!(render_to_string(&expr_tpl, &expr_props, &tight_alloc_ctx), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { .. }, .. })));
 }
