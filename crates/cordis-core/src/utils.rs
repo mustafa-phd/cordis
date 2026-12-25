@@ -40,6 +40,18 @@ pub mod chain {
     index: u32,
     version: u32,
   }
+  impl Key {
+    pub const NONE_RAW: u64 = u64::MAX;
+    #[inline]
+    pub const fn to_u64(self) -> u64 {
+      ((self.version as u64) << 32) | (self.index as u64)
+    }
+    #[inline]
+    pub const fn from_u64(raw: u64) -> Option<Self> {
+      let index = raw as u32;
+      if index == NIL { None } else { Some(Self { index, version: (raw >> 32) as u32 }) }
+    }
+  }
   struct Node<T> {
     version: u32,
     prev: u32,

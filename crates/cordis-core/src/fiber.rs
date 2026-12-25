@@ -1711,9 +1711,9 @@ impl Fiber {
     let cascade = run_cascade(
       Arc::from(hooks),
       "update",
-      move |entry: &Arc<UpdateHookEntry>, next| {
+      move |entry: &Arc<UpdateHookEntry>, make_next| {
         entry.alive.load(Ordering::Acquire).then(|| {
-          let (entry, cfg) = (Arc::clone(entry), Arc::clone(&cfg_run));
+          let (entry, cfg, next) = (Arc::clone(entry), Arc::clone(&cfg_run), make_next());
           catch_async_call("update", move || (entry.handler)(cfg, next))
         })
       },
