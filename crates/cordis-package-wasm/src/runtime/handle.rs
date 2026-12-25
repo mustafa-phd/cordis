@@ -359,6 +359,10 @@ impl WasmPluginHandle {
           self.host.wasi_http_peak_tracked.fetch_max(live.store.data().wasi_http_tasks.peak_tracked(), Ordering::Relaxed);
           live.store.data_mut().reset_wasi_http_state();
         }
+        #[cfg(feature = "wasi-cloud")]
+        {
+          live.store.data_mut().reset_wasi_cloud_state();
+        }
         live.invocations = live.invocations.saturating_add(1);
         if live.limits.idle_ttl.is_some() {
           live.last_used_at = tokio::time::Instant::now();

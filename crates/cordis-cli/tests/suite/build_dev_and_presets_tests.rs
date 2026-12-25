@@ -1889,9 +1889,10 @@ fn cli_templates_and_examples_match_canonical_wit_1_0_0_with_no_0_2_0_symbols() 
 
 #[test]
 fn wit_world_validation_removes_plugin_with_schema_and_rust_preset_works() {
-  assert_eq!(SUPPORTED_WIT_WORLDS, &["plugin", "wasi-http"]);
+  assert_eq!(SUPPORTED_WIT_WORLDS, &["plugin", "wasi-http", "wasi-cloud"]);
   assert_eq!(validate_wit_world("plugin"), Ok("plugin"));
   assert_eq!(validate_wit_world("wasi-http"), Ok("wasi-http"));
+  assert_eq!(validate_wit_world("wasi-cloud"), Ok("wasi-cloud"));
   assert!(validate_wit_world("plugin-with-schema").is_err());
 
   let dir = TestProject::new("rust-preset");

@@ -42,6 +42,15 @@ mod dev;
 pub const CORDIS_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CANONICAL_CORDIS_PLUGIN_WIT: &str = include_str!("../../cordis-package-wasm/wit/plugin.wit");
 pub const CANONICAL_WASI_HTTP_PROXY_WIT: &str = include_str!("../../cordis-package-wasm/wit/wasi-http/proxy.wit");
+pub const CANONICAL_WASI_CLOUD_WORLD_WIT: &str = include_str!("../../cordis-package-wasm/wit/wasi-cloud/world.wit");
+pub const CANONICAL_WASI_CLOUD_WIT_FILES: &[(&str, &str)] = &[
+  ("world.wit", CANONICAL_WASI_CLOUD_WORLD_WIT),
+  ("deps/config-draft/store.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/config-draft/store.wit")),
+  ("deps/config-rc1/store.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/config-rc1/store.wit")),
+  ("deps/keyvalue-draft/keyvalue.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/keyvalue-draft/keyvalue.wit")),
+  ("deps/keyvalue-draft2/keyvalue.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/keyvalue-draft2/keyvalue.wit")),
+  ("deps/logging-draft/logging.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/logging-draft/logging.wit")),
+];
 pub const SUPPORTED_TEMPLATE_NAMES: &str = "rust-app, wasm-plugin, wasi-http";
 pub const MAX_CONFIG_FILE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_MANIFEST_FILE_BYTES: usize = 1024 * 1024;
@@ -66,6 +75,7 @@ pub const WASM_POLICY_STATUS: &str = "WASM-only (native .node/.so/.dylib/.dll fo
 pub const REDACTED_VALUE: &str = "[REDACTED]";
 pub const DEFAULT_WIT_VERSION: &str = "1.0.0";
 pub const DEFAULT_WASI_HTTP_WIT_VERSION: &str = "0.2.0";
+pub const DEFAULT_WASI_CLOUD_WIT_VERSION: &str = "0.1.0";
 pub const CORDIS_PLUGIN_WIT_V1_0_0: &str = CANONICAL_CORDIS_PLUGIN_WIT;
 pub const DEFAULT_MAX_FRAME_SIZE: usize = 1024 * 1024;
 pub const FRAME_HEADER_LEN: usize = 4;
@@ -73,7 +83,7 @@ pub const WORKER_IPC_FLAG: &str = "--worker-ipc";
 pub const DEFAULT_WATCH_MAX_PENDING: usize = 256;
 pub const DEFAULT_WASM_BUILD_TARGET: &str = "wasm32-wasip2";
 pub const DEFAULT_WIT_WORLD: &str = "plugin";
-pub const SUPPORTED_WIT_WORLDS: &[&str] = &["plugin", "wasi-http"];
+pub const SUPPORTED_WIT_WORLDS: &[&str] = &["plugin", "wasi-http", "wasi-cloud"];
 pub const SECRET_KEY_FILE_VERSION: u16 = 1;
 pub const DEFAULT_MAX_PENDING: usize = 256;
 pub const DEFAULT_CHANNEL_CAPACITY: usize = 256;

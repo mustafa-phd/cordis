@@ -572,7 +572,7 @@ fn builtin_schemas() -> &'static [SchemaType; 5] {
         ("source!:Plugin source directory\nsign_key:ML-DSA-65 signing secret key path\noutput!:Output .wasm artifact path\nartifact:Intermediate built .wasm artifact path", F::Str),
         ("id", F::Str),
         ("toolchain", F::Enum(&["auto", "rust"])),
-        ("world", F::Enum(&["plugin", "wasi-http"])),
+        ("world", F::Enum(&["plugin", "wasi-http", "wasi-cloud"])),
         ("watch watch_ignore ignore_dirs watch_extensions build", F::StrOrArr),
       ],
     )
