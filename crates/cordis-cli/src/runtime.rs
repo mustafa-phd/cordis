@@ -912,12 +912,12 @@ impl<T: Eq + Hash> WatchDebouncer<T> {
 pub async fn next_debounced_batch<T: Eq + Hash>(rx: &mut tokio::sync::mpsc::Receiver<T>, overflow: &AtomicBool, deb: &mut WatchDebouncer<T>) -> Option<WatchBatch<T>> {
   loop {
     if overflow.swap(false, Ordering::AcqRel) {
-      deb.mark_overflow(Instant::now());
+      deb.mark_overflow(tokio::time::Instant::now().into_std());
     }
     tokio::select! {
       biased;
       _ = async { if let Some(dl) = deb.deadline() { tokio::time::sleep_until(dl.into()).await; } else { std::future::pending::<()>().await; } } => {
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         if overflow.swap(false, Ordering::AcqRel) { deb.mark_overflow(now); }
         if let Some(mut batch) = deb.drain_ready(now) {
           batch.overflowed |= overflow.swap(false, Ordering::AcqRel);
@@ -926,7 +926,7 @@ pub async fn next_debounced_batch<T: Eq + Hash>(rx: &mut tokio::sync::mpsc::Rece
       }
       maybe_item = rx.recv() => match maybe_item {
         Some(item) => {
-          let now = Instant::now();
+          let now = tokio::time::Instant::now().into_std();
           deb.push(item, now);
           if overflow.swap(false, Ordering::AcqRel) { deb.mark_overflow(now); }
         }

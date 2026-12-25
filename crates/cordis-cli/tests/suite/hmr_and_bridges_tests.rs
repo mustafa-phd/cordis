@@ -1,87 +1,56 @@
+#![allow(unused_imports)]
+
+#[cfg(feature = "builder")]
+use crate::common::dev_opts;
 #[cfg(feature = "hmr")]
 use crate::common::{
-  HmrTestClient, PluginVersion, SseBodyStream, allow_unsigned_wasm_loader as test_loader, extract_body_bytes, next_hmr_event, next_sse_chunk, strict_wasm_loader, write_signed_wasm,
+  HmrTestClient, PluginVersion, SseBodyStream, allow_unsigned_wasm_loader as test_loader, build_trapping_init_plugin_wasm, extract_body_bytes, next_hmr_event, next_sse_chunk, setup_local_fs,
+  strict_wasm_loader, wait_watcher_ready, write_signed_wasm,
 };
-use crate::common::{TestProject, build_static_plugin_wasm, cfg_val};
-#[cfg(any(feature = "hmr", all(feature = "hmr", feature = "builder")))]
-use crate::common::{build_trapping_init_plugin_wasm, setup_local_fs, wait_watcher_ready};
-#[cfg(all(feature = "hmr", feature = "template"))]
+use crate::common::{TestProject, build_static_plugin_wasm, cfg_val, doctor_opts, no_env_opts};
+#[cfg(all(feature = "hmr", feature = "builder"))]
+use cordis_cli::sync_hmr_wasm_plugins;
+#[cfg(feature = "server")]
 use cordis_cli::wasm_bridges::ServerRouteRegistry;
 #[cfg(feature = "ssr")]
 use cordis_cli::wasm_bridges::ssr::{MAX_COLLECTED_HEAD_BYTES, MAX_COLLECTED_HEAD_ELEMENTS, MAX_GLOBAL_HEAD_HOOKS, MAX_GLOBAL_SLOT_PROVIDERS};
 #[cfg(feature = "ssr")]
 use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
-#[cfg(unix)]
 use cordis_cli::wasm_bridges::{WasmFsScope, fs_rpc_service};
-#[cfg(all(feature = "hmr", feature = "builder"))]
-use cordis_cli::{BuildRunOptions, DevOptions, run_dev, sync_hmr_wasm_plugins};
-use cordis_cli::{CheckStatus, WorkerConfig, build_dependency_graph_from_value, parse_fs_intercept, parse_yaml, run_check, run_doctor};
-#[cfg(any(feature = "hmr", all(feature = "hmr", feature = "builder")))]
-use cordis_cli::{ComponentMap, Include, IncludeConfig, ReloadErrorPhase};
+#[cfg(feature = "builder")]
+use cordis_cli::{BuildRunOptions, DevOptions, run_dev};
+use cordis_cli::{CheckStatus, ComponentMap, DoctorOptions, Include, IncludeConfig, WorkerConfig, build_dependency_graph_from_value, parse_fs_intercept, parse_yaml, run_check, run_doctor};
 #[cfg(feature = "hmr")]
 use cordis_cli::{
-  HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_RELOAD_ROUTE, HMR_SESSION_COOKIE_NAME, HmrError, HmrHttpControl, HmrReloadRequest, HmrReloadResponse, JS_CONTENT_TYPE, POSTCARD_CONTENT_TYPE, ReloadError,
-  SSE_CONTENT_TYPE, decode_postcard, is_css_path, is_forbidden_native_extension, is_wasm_path, loopback_bind_addr,
+  HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_RELOAD_ROUTE, HMR_SESSION_COOKIE_NAME, HmrConfig, HmrError, HmrHttpControl, HmrReloadRequest, HmrReloadResponse, JS_CONTENT_TYPE, POSTCARD_CONTENT_TYPE,
+  ReloadError, ReloadErrorPhase, ReloadEvent, SSE_CONTENT_TYPE, WasmHmr, decode_postcard, is_css_path, is_forbidden_native_extension, is_wasm_path, loopback_bind_addr,
 };
-#[cfg(feature = "hmr")]
-use cordis_cli::{HmrConfig, ReloadEvent, WasmHmr};
-#[cfg(all(feature = "hmr", feature = "template"))]
+#[cfg(feature = "template")]
 use cordis_cli::{TemplateServiceRegistry, register_builtin_components_with_wasm_loader};
-#[cfg(feature = "hmr")]
-use cordis_core::Component;
-#[cfg(feature = "hmr")]
-use cordis_core::Context;
-#[cfg(all(feature = "hmr", feature = "template"))]
-use cordis_core::EffectOutput;
-#[cfg(any(feature = "hmr", all(feature = "hmr", feature = "builder")))]
-use cordis_core::{FiberOptions, FiberSnapshot};
-use cordis_fs::FsPermissionSet;
-#[cfg(any(unix, feature = "builder", feature = "hmr", feature = "template"))]
-use cordis_fs::{Fs, LocalFs};
-#[cfg(feature = "hmr")]
-use cordis_fs::{FsProvider, MemoryFs};
-#[cfg(all(feature = "hmr", feature = "template"))]
-use cordis_integrity::IntegrityLedger;
-#[cfg(any(feature = "hmr", all(feature = "hmr", feature = "builder")))]
-use cordis_integrity::MlDsa65Keypair;
-#[cfg(feature = "hmr")]
-use cordis_integrity::{TrustStore, blake3_hash};
-#[cfg(all(feature = "hmr", feature = "template"))]
+use cordis_core::{Component, Context, EffectOutput, FiberOptions, FiberSnapshot};
+use cordis_fs::{Fs, FsPermissionSet, FsProvider, LocalFs, MemoryFs};
+use cordis_integrity::{IntegrityLedger, MlDsa65Keypair, TrustStore, blake3_hash};
 use cordis_logger::LoggerService;
-#[cfg(unix)]
 use cordis_package_sdk::fs::{RemoveRequest as FsRemoveRequest, RenameRequest as FsRenameRequest};
-#[cfg(feature = "ssr")]
 use cordis_package_sdk::services::ssr::{
   FragmentBody as SsrFragmentBody, HeadElement as SsrHeadElement, HtmlNode as SsrHtmlNode, RegisterHeadHookRequest, RegisterSlotProviderRequest, RenderFragmentRequest, RenderFragmentResponse,
   SlotProviderSource, UnregisterSlotProviderRequest,
 };
-#[cfg(feature = "ssr")]
-use cordis_package_wasm::WasmPluginHandleSlot;
-#[cfg(feature = "hmr")]
-use cordis_package_wasm::{WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmWasiPolicy, encode_wasm_envelope};
-#[cfg(any(feature = "hmr", all(feature = "hmr", feature = "builder")))]
-use cordis_package_wasm::{WasmPluginConfig, WasmPluginObserver, sign_wasm_artifact};
-#[cfg(feature = "hmr")]
-use cordis_package_wasm::{WasmPluginLoader, WasmTrustPolicy};
-use cordis_package_wasm::{WasmPluginManifest, WasmResourceLimits, WasmRpcCallerContext, encode_postcard};
+use cordis_package_wasm::{
+  WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmPluginConfig, WasmPluginHandleSlot, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceLimits,
+  WasmRpcCallerContext, WasmTrustPolicy, WasmWasiPolicy, encode_postcard, encode_wasm_envelope, sign_wasm_artifact,
+};
 use cordis_spec::ConfigValue;
-#[cfg(all(feature = "hmr", feature = "template"))]
+#[cfg(feature = "template")]
 use cordis_template::{TEMPLATE_SERVICE_NAME, TemplateConfig, TemplateService};
-#[cfg(any(feature = "hmr", feature = "template", all(feature = "hmr", feature = "builder")))]
-use std::collections::HashMap;
-use std::collections::{BTreeMap, HashSet};
-#[cfg(feature = "hmr")]
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
-#[cfg(any(feature = "hmr", feature = "builder"))]
 use std::path::Path;
 use std::sync::Arc;
-#[cfg(feature = "hmr")]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(feature = "hmr")]
 use std::time::Duration;
-#[cfg(any(unix, feature = "builder", feature = "hmr", feature = "template"))]
 use url::Url;
 
 #[cfg(feature = "hmr")]
@@ -312,8 +281,8 @@ crate::common::mt_test!(watch_dir_debounces_wasm_digest_skip_and_css_updates, as
   assert!(matches!(ev3, ReloadEvent::CssUpdated { ref href, .. } if href == "/styles/app.css"));
 
   // Custom event validation and broadcast.
-  assert!(hmr.publish_custom_event("", "x").is_err());
-  assert!(hmr.publish_custom_event("bad event!", "x").is_err());
+  crate::common::assert_err_contains(hmr.publish_custom_event("", "x"), "invalid custom event");
+  crate::common::assert_err_contains(hmr.publish_custom_event("bad event!", "x"), "invalid custom event");
   let custom = hmr.publish_custom_event("app:ready", "ok").unwrap();
   assert!(matches!(custom.event, ReloadEvent::Custom { ref event, ref payload } if event == "app:ready" && payload == "ok"));
   hmr.dispose();
@@ -737,9 +706,9 @@ crate::common::mt_test!(watcher_non_file_skip_custom_event_limits_concurrency_an
   let max_payload = "p".repeat(64 * 1024);
   let over_payload = "p".repeat(64 * 1024 + 1);
   assert!(hmr.publish_custom_event(max_name, "ok").is_ok());
-  assert!(hmr.publish_custom_event(over_name, "ok").is_err());
+  crate::common::assert_err_contains(hmr.publish_custom_event(over_name, "ok"), "invalid custom event");
   assert!(hmr.publish_custom_event("app:max", max_payload).is_ok());
-  assert!(hmr.publish_custom_event("app:over", over_payload).is_err());
+  crate::common::assert_err_contains(hmr.publish_custom_event("app:over", over_payload), "invalid custom event");
 
   // 2. Non-file:// watcher emits Skipped("non-file:// URL").
   let mem_fs = Fs::new();
@@ -1810,15 +1779,11 @@ fn doctor_toolchain_probes_pass_fail_custom_auto_and_no_builds() {
   let empty_report = run_doctor(
     &cordis_cli::DoctorOptions {
       path: cfg_empty.to_string_lossy().into_owned(),
-      target: None,
       extra_plugins: [].to_vec(),
       trust_keys: [].to_vec(),
       allow_unsigned_wasm: true,
       env: env_opts.clone(),
-      config_overrides: Vec::new(),
-      json: false,
-      fix: false,
-      dry_run: false,
+      ..Default::default()
     },
     Some(&BTreeMap::new()),
     Some(dir.path()),
@@ -1859,15 +1824,11 @@ fn doctor_toolchain_probes_pass_fail_custom_auto_and_no_builds() {
   let fail_report = run_doctor(
     &cordis_cli::DoctorOptions {
       path: cfg_builds.to_string_lossy().into_owned(),
-      target: None,
       extra_plugins: [].to_vec(),
       trust_keys: [].to_vec(),
       allow_unsigned_wasm: true,
       env: env_opts.clone(),
-      config_overrides: Vec::new(),
-      json: false,
-      fix: false,
-      dry_run: false,
+      ..Default::default()
     },
     Some(&empty_path_env),
     Some(dir.path()),
@@ -1901,15 +1862,11 @@ fn doctor_toolchain_probes_pass_fail_custom_auto_and_no_builds() {
   let missing_target_report = run_doctor(
     &cordis_cli::DoctorOptions {
       path: cfg_builds.to_string_lossy().into_owned(),
-      target: None,
       extra_plugins: [].to_vec(),
       trust_keys: [].to_vec(),
       allow_unsigned_wasm: true,
       env: env_opts.clone(),
-      config_overrides: Vec::new(),
-      json: false,
-      fix: false,
-      dry_run: false,
+      ..Default::default()
     },
     Some(&pass_env),
     Some(dir.path()),
@@ -1925,15 +1882,11 @@ fn doctor_toolchain_probes_pass_fail_custom_auto_and_no_builds() {
   let pass_report = run_doctor(
     &cordis_cli::DoctorOptions {
       path: cfg_builds.to_string_lossy().into_owned(),
-      target: None,
       extra_plugins: [].to_vec(),
       trust_keys: [].to_vec(),
       allow_unsigned_wasm: true,
       env: env_opts.clone(),
-      config_overrides: Vec::new(),
-      json: false,
-      fix: false,
-      dry_run: false,
+      ..Default::default()
     },
     Some(&pass_env),
     Some(dir.path()),
@@ -1953,9 +1906,7 @@ fn doctor_toolchain_probes_pass_fail_custom_auto_and_no_builds() {
       allow_unsigned_wasm: true,
       env: env_opts.clone(),
       config_overrides: [].to_vec(),
-      json: false,
-      fix: false,
-      dry_run: false,
+      ..Default::default()
     },
     Some(&pass_env),
     Some(dir.path()),
@@ -1972,9 +1923,7 @@ fn doctor_toolchain_probes_pass_fail_custom_auto_and_no_builds() {
       allow_unsigned_wasm: true,
       env: env_opts.clone(),
       config_overrides: [].to_vec(),
-      json: false,
-      fix: false,
-      dry_run: false,
+      ..Default::default()
     },
     Some(&pass_env),
     Some(dir.path()),
@@ -2072,15 +2021,11 @@ fn diagnostics_skip_disabled_plugins_and_groups_while_rejecting_native() {
   let doc_rep = run_doctor(
     &cordis_cli::DoctorOptions {
       path: cfg_ok.to_string_lossy().into_owned(),
-      target: None,
       extra_plugins: [].to_vec(),
       trust_keys: [].to_vec(),
       allow_unsigned_wasm: true,
       env: env_opts.clone(),
-      config_overrides: Vec::new(),
-      json: false,
-      fix: false,
-      dry_run: false,
+      ..Default::default()
     },
     Some(&penv),
     Some(dir.path()),
@@ -2284,7 +2229,7 @@ crate::common::mt_test!(fs_bridge_remove_and_rename_preserve_leaf_symlinks_and_f
   std::fs::write(&outside_secret, b"secret").unwrap();
   symlink(&outside, sub.join("escape_dir")).unwrap();
   let esc_err = rpc.call_with_context(&plugin, "remove", encode_postcard(&FsRemoveRequest { path: "escape_dir/secret.txt".into(), recursive: false, force: true }).unwrap()).await;
-  assert!(esc_err.is_err(), "escaping parent symlink must fail closed even with force=true");
+  crate::common::assert_err_contains(esc_err, "escap");
   assert!(outside_secret.is_file(), "outside file must not be deleted");
 });
 
@@ -2625,14 +2570,12 @@ crate::common::mt_test!(dev_no_hmr_skips_hmr_server_and_rebuilds_cleanly, async 
       allow_unsigned_wasm: true,
       ..Default::default()
     },
-    build: BuildRunOptions::default(),
-    plugins: Vec::new(),
-    skip_build: false,
     env: env_opts,
     debounce_ms: 40,
     hmr_port,
     hmr_port_explicit: true,
     no_hmr: true,
+    ..Default::default()
   };
   let env_res = cordis_cli::load_cli_env_for_config(&dev_opts.config.path, &dev_opts.config.env, Some(&BTreeMap::new())).unwrap();
 
@@ -2804,7 +2747,7 @@ fn parse_fs_intercept_standalone_restrictions_fail_closed() {
 
   // Unknown key in fs intercept object must fail closed.
   let bad_key = ConfigValue::object(vec![("root".into(), cfg_val!("data")), ("typo".into(), cfg_val!(true))]);
-  assert!(parse_fs_intercept(&bad_key).is_err(), "unknown key in fs intercept must fail closed");
+  crate::common::assert_err_contains(parse_fs_intercept(&bad_key), "invalid intercept.fs");
 }
 
 #[cfg(all(feature = "hmr", feature = "builder"))]
@@ -3137,7 +3080,7 @@ fn template_schema_validates_dir_root_routes_and_render_options() {
   assert!(schema.validate(&valid_list).is_ok(), "list routes must validate: {:?}", schema.validate(&valid_list));
 
   let invalid_unknown = cfg_val!({ "dir": "pages", "bogus_field": 1 });
-  assert!(schema.validate(&invalid_unknown).is_err(), "unknown top-level key must be rejected");
+  crate::common::assert_err_contains(schema.validate(&invalid_unknown), "bogus_field");
 }
 
 #[cfg(all(feature = "hmr", feature = "template", feature = "server"))]
@@ -3216,13 +3159,13 @@ async fn template_hmr_reloads_reverse_dependents_and_enforces_root_dir_eviction_
   std::fs::write(&outside, "<p>Outside v2</p>").unwrap();
   let _ = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
   let tpl_svcs = rt.template_services().active_services();
-  assert!(tpl_svcs[0].render("outside.cordis", &HashMap::new()).is_err(), "out-of-root template must not leak into pages cache");
+  crate::common::assert_err_contains(tpl_svcs[0].render("outside.cordis", &HashMap::new()), "outside.cordis");
 
   // 3. Deleting `pages/extra.cordis` evicts it from the cache.
   assert!(tpl_svcs[0].render("extra.cordis", &HashMap::new()).is_ok(), "extra.cordis must be preloaded before deletion");
   std::fs::remove_file(&extra).unwrap();
   let _ = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
-  assert!(tpl_svcs[0].render("extra.cordis", &HashMap::new()).is_err(), "deleted template must be evicted from cache");
+  crate::common::assert_err_contains(tpl_svcs[0].render("extra.cordis", &HashMap::new()), "extra.cordis");
 
   watcher.dispose();
   hmr.dispose();
