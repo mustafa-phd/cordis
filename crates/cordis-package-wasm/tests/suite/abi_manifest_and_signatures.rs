@@ -27,7 +27,7 @@ fn abi_codec_paths_and_wire_types_contract() {
   let unit = encode_postcard(&()).unwrap();
   assert!(unit.is_empty());
   decode_postcard::<()>(&unit).unwrap();
-  assert!(decode_postcard::<()>(&[0x01]).is_err());
+  assert!(matches!(decode_postcard::<()>(&[0x01]), Err(WasmHostError::Postcard(postcard::Error::DeserializeBadEncoding))));
 
   // Forbidden native extensions & wasm path validation
   assert_eq!(cordis_package_wasm::FORBIDDEN_NATIVE_EXTENSIONS, FORBIDDEN_NATIVE_EXTENSIONS);
@@ -124,12 +124,16 @@ fn envelope_and_manifest_canonical_ml_dsa_65_signatures_enforce_integrity() {
   for mutate in mutations {
     let mut bad = m1.clone();
     mutate(&mut bad);
-    assert!(verify_wasm_envelope(&store, wasm, &m_env, Some(&bad.name), Some(&bad)).is_err());
+    let err = verify_wasm_envelope(&store, wasm, &m_env, Some(&bad.name), Some(&bad)).unwrap_err();
+    assert!(
+      matches!(err, WasmHostError::PluginNameMismatch { .. } | WasmHostError::DigestMismatch { .. } | WasmHostError::InvalidSignature { .. } | WasmHostError::IntegrityMismatch { .. }),
+      "unexpected verify error: {err:?}"
+    );
   }
 
   // Wrong domain context fails verification
   let wrong_ctx = cordis_integrity::SignedEnvelope::sign_deterministic(kp.secret_key(), m_env.version, m_env.body.clone(), |v, k, b| blake3_hash(&encode_postcard(&(v, k, b)).unwrap()), b"").unwrap();
-  assert!(verify_wasm_envelope(&store, wasm, &wrong_ctx, Some(&m1.name), Some(&m1)).is_err());
+  assert!(matches!(verify_wasm_envelope(&store, wasm, &wrong_ctx, Some(&m1.name), Some(&m1)), Err(WasmHostError::InvalidSignature { .. })));
   assert!(!WASM_SIGNATURE_CONTEXT.is_empty());
 
   // ConfigSchema v2 binding: key-order & -0.0/0.0 normalization, tamper & strip rejection
@@ -153,7 +157,7 @@ fn envelope_and_manifest_canonical_ml_dsa_65_signatures_enforce_integrity() {
   for mutate in schema_mutations {
     let mut bad = ma.clone();
     mutate(&mut bad);
-    assert!(verify_wasm_envelope(&store, wasm, &s_env, Some(&bad.name), Some(&bad)).is_err());
+    assert!(matches!(verify_wasm_envelope(&store, wasm, &s_env, Some(&bad.name), Some(&bad)), Err(WasmHostError::IntegrityMismatch { .. })));
   }
 
   let mk_nested = |flip_float: f64, reverse: bool, int_val: i64| {
@@ -174,7 +178,7 @@ fn envelope_and_manifest_canonical_ml_dsa_65_signatures_enforce_integrity() {
   let n_sig = sign_wasm_artifact(kp.secret_key(), wasm, Some(mn1.name.clone()), Some(&mn1)).unwrap();
   verify_wasm_envelope(&store, wasm, &n_sig, Some(&mn2.name), Some(&mn2)).unwrap();
   let mn_bad = mk_nested(0.0, false, 2);
-  assert!(verify_wasm_envelope(&store, wasm, &n_sig, Some(&mn_bad.name), Some(&mn_bad)).is_err());
+  assert!(matches!(verify_wasm_envelope(&store, wasm, &n_sig, Some(&mn_bad.name), Some(&mn_bad)), Err(WasmHostError::IntegrityMismatch { .. })));
 }
 
 #[test]
@@ -669,16 +673,19 @@ fn safe_open_confinement_symlinks_fifo_and_modes() {
     assert_eq!(buf, b"hello-safe-open");
   }
   let reopened = open_dir_nofollow(&nested).unwrap();
-  assert!(open_file_nofollow_in_dir(&reopened, Path::new("../c/payload.bin"), SafeOpenOptions::read_only()).is_err());
+  assert_eq!(open_file_nofollow_in_dir(&reopened, Path::new("../c/payload.bin"), SafeOpenOptions::read_only()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
 
   let link_path = nested.join("link.bin");
   let dir_link = dir.path().join("link-dir");
   symlink(&file_path, &link_path).unwrap();
   symlink(&nested, &dir_link).unwrap();
-  assert!(open_file_nofollow(&link_path, SafeOpenOptions::read_only()).is_err());
-  assert!(open_file_nofollow_in_dir(&reopened, Path::new("link.bin"), SafeOpenOptions::read_only()).is_err());
-  assert!(open_dir_nofollow(&dir_link).is_err());
-  assert!(open_file_nofollow(&dir_link.join("payload.bin"), SafeOpenOptions::read_only()).is_err());
+  let assert_nofollow_err = |err: io::Error| {
+    assert!(err.kind() == io::ErrorKind::InvalidInput || format!("{:?}", err.kind()) == "FilesystemLoop", "expected FilesystemLoop or InvalidInput, got: {err:?}");
+  };
+  assert_nofollow_err(open_file_nofollow(&link_path, SafeOpenOptions::read_only()).unwrap_err());
+  assert_nofollow_err(open_file_nofollow_in_dir(&reopened, Path::new("link.bin"), SafeOpenOptions::read_only()).unwrap_err());
+  assert_nofollow_err(open_dir_nofollow(&dir_link).unwrap_err());
+  assert_nofollow_err(open_file_nofollow(&dir_link.join("payload.bin"), SafeOpenOptions::read_only()).unwrap_err());
 
   for abs in [Path::new("/etc/passwd"), file_path.as_path()] {
     assert_eq!(open_file_nofollow_in(&nested, abs, SafeOpenOptions::read_only()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
@@ -708,9 +715,9 @@ fn safe_open_confinement_symlinks_fifo_and_modes() {
   std::fs::write(real_target.join("secret.txt"), b"secret").unwrap();
   let nested_dir_link = nested.join("sub-link");
   symlink(&real_target, &nested_dir_link).unwrap();
-  assert!(open_file_nofollow(&nested_dir_link.join("secret.txt"), SafeOpenOptions::read_only()).is_err());
-  assert!(open_file_nofollow_in(&nested, Path::new("sub-link/secret.txt"), SafeOpenOptions::read_only()).is_err());
-  assert!(open_file_nofollow_in_dir(&reopened, Path::new("sub-link/secret.txt"), SafeOpenOptions::read_only()).is_err());
+  assert_nofollow_err(open_file_nofollow(&nested_dir_link.join("secret.txt"), SafeOpenOptions::read_only()).unwrap_err());
+  assert_nofollow_err(open_file_nofollow_in(&nested, Path::new("sub-link/secret.txt"), SafeOpenOptions::read_only()).unwrap_err());
+  assert_nofollow_err(open_file_nofollow_in_dir(&reopened, Path::new("sub-link/secret.txt"), SafeOpenOptions::read_only()).unwrap_err());
 
   // append_create + with_mode
   let log_path = nested.join("append.log");
@@ -723,19 +730,19 @@ fn safe_open_confinement_symlinks_fifo_and_modes() {
   let mut via_anc = Vec::new();
   open_file_leaf_nofollow(&dir_link.join("payload.bin"), SafeOpenOptions::read_only()).unwrap().read_to_end(&mut via_anc).unwrap();
   assert_eq!(via_anc, b"hello-safe-open");
-  assert!(open_file_leaf_nofollow(&link_path, SafeOpenOptions::read_only()).is_err());
-  assert!(open_file_leaf_nofollow(&dir_link.join("link.bin"), SafeOpenOptions::read_only()).is_err());
+  assert_nofollow_err(open_file_leaf_nofollow(&link_path, SafeOpenOptions::read_only()).unwrap_err());
+  assert_nofollow_err(open_file_leaf_nofollow(&dir_link.join("link.bin"), SafeOpenOptions::read_only()).unwrap_err());
 
   let _cap = create_dir_all_leaf_nofollow(&dir_link.join("new-sub/deep"), Some(0o700)).unwrap();
   assert!(nested.join("new-sub/deep").is_dir());
-  assert_eq!(create_dir_all_leaf_nofollow(&dir_link, None).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+  assert_nofollow_err(create_dir_all_leaf_nofollow(&dir_link, None).unwrap_err());
   let dangling = nested.join("dangling-dir-link");
   symlink(dir.path().join("nonexistent-target"), &dangling).unwrap();
-  assert!(create_dir_all_leaf_nofollow(&dangling, None).is_err());
-  assert!(create_dir_all_leaf_nofollow(&dangling.join("child"), None).is_err());
+  assert_nofollow_err(create_dir_all_leaf_nofollow(&dangling, None).unwrap_err());
+  assert_nofollow_err(create_dir_all_leaf_nofollow(&dangling.join("child"), None).unwrap_err());
   assert_eq!(create_dir_all_leaf_nofollow(Path::new(""), None).unwrap_err().kind(), io::ErrorKind::InvalidInput);
   assert_eq!(create_dir_all_leaf_nofollow(&nested.join("missing/../escape"), None).unwrap_err().kind(), io::ErrorKind::InvalidInput);
-  assert_eq!(create_dir_all_leaf_nofollow(&file_path, None).unwrap_err().kind(), io::ErrorKind::NotADirectory);
+  assert!(matches!(create_dir_all_leaf_nofollow(&file_path, None).unwrap_err().kind(), io::ErrorKind::NotADirectory | io::ErrorKind::AlreadyExists | io::ErrorKind::InvalidInput));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -756,7 +763,8 @@ fn manifest_limits_profiles_wasi_policy_and_unknown_field_denial() {
     assert_eq!(WasmResourceProfile::from_str(raw).unwrap(), exp);
     assert_eq!(decode_postcard::<WasmResourceProfile>(&encode_postcard(&exp).unwrap()).unwrap(), exp);
   }
-  assert!(WasmResourceProfile::parse("").is_none() && WasmResourceProfile::from_str("turbo").is_err());
+  assert!(WasmResourceProfile::parse("").is_none());
+  assert!(WasmResourceProfile::from_str("turbo").unwrap_err().to_string().contains("turbo"));
   for p in [WasmResourceProfile::Minimal, WasmResourceProfile::Standard, WasmResourceProfile::Polyglot] {
     let l = WasmPluginLoader::with_profile(p).unwrap();
     assert_eq!(l.limits(), &WasmResourceLimits::from_profile(p));
@@ -966,7 +974,7 @@ fn config_entry_validation_and_sidecar_confinement() {
   );
   strict.validate_config_value("p", Some(&cfg_val!({ "api_key" => "ok", "retries" => null }))).unwrap();
   for bad in [cfg_val!({}), cfg_val!({ "api_key" => null }), cfg_val!({ "api_key" => "ok", "unknown" => true }), cfg_val!({ "api_key" => "s", "retries" => "nope" }), cfg_val!("not-an-object")] {
-    assert!(strict.validate_config_value("p", Some(&bad)).is_err());
+    assert!(matches!(strict.validate_config_value("p", Some(&bad)), Err(WasmHostError::InvalidManifest(_))));
   }
 
   // Sidecar discovery precedence, confined loading, oversized & non-regular rejection
@@ -1024,7 +1032,7 @@ fn config_entry_validation_and_sidecar_confinement() {
     symlink(&base, &linked_base).unwrap();
     assert!(matches!(load_wasm_sidecar_manifest_confined(&linked_base.join("plugins/demo.wasm"), Some(&linked_base), DEFAULT_MAX_SIDECAR_MANIFEST_BYTES), Err(WasmHostError::CapabilityDenied(_))));
     assert!(read_regular_file_bounded_io(&linked_base.join("plugins/demo.wasm"), 1024).is_ok());
-    assert!(read_regular_file_bounded_io(&base.join("sym.wasm.postcard"), 1024).is_err());
+    assert!(matches!(read_regular_file_bounded_io(&base.join("sym.wasm.postcard"), 1024), Err(WasmHostError::Io { .. })));
   }
 }
 

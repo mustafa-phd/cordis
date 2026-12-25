@@ -143,7 +143,7 @@ fn host_matchers_capabilities_limits_wire_and_config_units() {
     "https://example.com:notaport", "*.example.com:99999", "[::1", "::1]", "[]", "[::1]extra", "[::1]:abc", "[::1]:99999", "[::1]:", "[[::1]]", "foo]bar", "foo[bar", "*.a..b", "*.*.example.com",
     "a.*.example.com", "https://example.com//",
   ] {
-    assert!(OutboundHostMatcher::compile([bad]).is_err(), "expected bad pattern rejected: {bad:?}");
+    assert!(matches!(OutboundHostMatcher::compile([bad]), Err(WasmHostError::InvalidManifest(_))), "expected InvalidManifest for bad pattern: {bad:?}");
   }
 
   // Wire O(1) service registration, owner-checked unserve, and epoch monotonicity.
@@ -235,14 +235,14 @@ fn host_matchers_capabilities_limits_wire_and_config_units() {
     WasmResourceLimits { max_idle_memory_bytes: Some(0), ..Default::default() },
     WasmResourceLimits { idle_ttl: Some(Duration::ZERO), ..Default::default() },
   ] {
-    assert!(bad.validate().is_err());
+    assert!(matches!(bad.validate(), Err(WasmHostError::InvalidManifest(_))));
   }
   for bad_m in [
     WasmManifestLimits { max_invocations_per_instance: Some(0), ..Default::default() },
     WasmManifestLimits { max_idle_memory_bytes: Some(0), ..Default::default() },
     WasmManifestLimits { idle_ttl_ms: Some(0), ..Default::default() },
   ] {
-    assert!(bad_m.validate().is_err());
+    assert!(matches!(bad_m.validate(), Err(WasmHostError::InvalidManifest(_))));
   }
   let rhost = WasmResourceLimits { max_invocations_per_instance: Some(10), max_idle_memory_bytes: Some(8 * 1024 * 1024), idle_ttl: Some(Duration::from_secs(30)), ..Default::default() };
   let rloosen = rhost
@@ -281,7 +281,7 @@ fn host_matchers_capabilities_limits_wire_and_config_units() {
     WasmWasiPolicy::new().with_read_only_dir("/tmp", "/data/../etc"),
     WasmWasiPolicy::new().with_read_only_dir("/tmp/a", "/data").with_read_only_dir("/tmp/b", "data/"),
   ] {
-    assert!(bad.validate().is_err());
+    assert!(matches!(bad.validate(), Err(WasmHostError::InvalidManifest(_))));
   }
   let pdir = TempDir::new("wasi-clamp");
   let hstr = pdir.path().to_string_lossy().into_owned();
@@ -1024,7 +1024,7 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
   ft.dispose().await.unwrap();
 
   // Blocking (start) timeout + remaining budget handoff into call_apply + zero-remaining abort.
-  let spin_start = wat::parse_str(r#"(component (core module $m (memory (export "memory") 1) (func $s (loop $l (br $l))) (start $s) (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024)) (func (export "apply") (param i32 i32) (result i32) (i32.const 0)) (func (export "on_event") (param i32 i32 i32 i32) (result i32) (i32.const 0)) (func (export "on_call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0)) (func (export "dispose"))) (core instance $i (instantiate $m)) (alias core export $i "memory" (core memory $mem)) (alias core export $i "realloc" (core func $r)) (func $a (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $r))) (func $e (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on_event") (memory $mem) (realloc $r))) (func $c (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on_call") (memory $mem) (realloc $r))) (func $d (canon lift (core func $i "dispose"))) (instance $g (export "apply" (func $a)) (export "on-event" (func $e)) (export "on-call" (func $c)) (export "dispose" (func $d))) (export "cordis:plugin/guest@1.0.0" (instance $g)))"#).unwrap();
+  let spin_start = compile_plugin("spin-start", PluginSpec { defs: "(func $s (loop $l (br $l))) (start $s)", ..Default::default() });
   let sl = permissive_loader(WasmResourceLimits {
     init_fuel: None,
     initial_fuel: None,
@@ -1074,7 +1074,15 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
   assert!(matches!(hf2.settle().await, FiberSnapshot::Failed { reason } if reason.contains("apply") && reason.contains("wall-clock call timeout exceeded")));
   assert_eq!(app_ent.load(Ordering::SeqCst), 1);
 
-  let burn_start = wat::parse_str(r#"(component (import "cordis:plugin/host@1.0.0" (instance $h (export "call" (func (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))))))) (core module $mm (memory (export "memory") 1) (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))) (core instance $mi (instantiate $mm)) (alias core export $mi "memory" (core memory $mem)) (alias core export $mi "realloc" (core func $r)) (alias export $h "call" (func $hc)) (core func $chc (canon lower (func $hc) (memory $mem) (realloc $r))) (core module $m (import "env" "host_call" (func $hc (param i32 i32 i32 i32 i32 i32 i32))) (memory (export "memory") 1) (data (i32.const 16) "app_never") (data (i32.const 48) "init") (func $b (local $i i32) (loop $l (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $l (i32.lt_u (local.get $i) (i32.const 200000))))) (start $b) (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024)) (func (export "apply") (param i32 i32) (result i32) (call $hc (i32.const 16) (i32.const 9) (i32.const 48) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 256)) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)) (func (export "on_event") (param i32 i32 i32 i32) (result i32) (i32.const 0)) (func (export "on_call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0)) (func (export "dispose"))) (core instance $env (export "host_call" (func $chc))) (core instance $i (instantiate $m (with "env" (instance $env)))) (alias core export $i "memory" (core memory $im)) (alias core export $i "realloc" (core func $ir)) (func $a (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $im) (realloc $ir))) (func $e (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on_event") (memory $im) (realloc $ir))) (func $c (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on_call") (memory $im) (realloc $ir))) (func $d (canon lift (core func $i "dispose"))) (instance $g (export "apply" (func $a)) (export "on-event" (func $e)) (export "on-call" (func $c)) (export "dispose" (func $d))) (export "cordis:plugin/guest@1.0.0" (instance $g)))"#).unwrap();
+  let burn_start = compile_plugin(
+    "burn-start",
+    PluginSpec {
+      host_call: true,
+      defs: r#"(data (i32.const 16) "app_never") (data (i32.const 48) "init") (func $b (local $i i32) (loop $l (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $l (i32.lt_u (local.get $i) (i32.const 200000))))) (start $b)"#,
+      apply: "(call $host_call (i32.const 16) (i32.const 9) (i32.const 48) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 256)) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)",
+      ..Default::default()
+    },
+  );
   let never_c = Arc::new(AtomicUsize::new(0));
   let nc = Arc::clone(&never_c);
   ctx
@@ -1168,7 +1176,8 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
   assert_eq!((dfin.load(Ordering::Acquire), hpd.health()), (0, WasmPluginHealth::Disposed));
   assert!(hpd.call_service("s", "after", vec![]).await.unwrap_err().to_string().contains("disposed"));
   let _ = rtx.send(());
-  assert!(hung.await.unwrap().is_err());
+  let hung_err = hung.await.unwrap().unwrap_err();
+  assert!(matches!(hung_err, WasmHostError::Plugin { .. }) || hung_err.to_string().contains("disposed"), "unexpected hung error: {hung_err}");
 
   // Idle dispose still enforces dispose_fuel and epoch_deadline.
   let inf_d = compile_plugin("inf-disp", PluginSpec { dispose: "(loop $s (br $s))", ..Default::default() });
@@ -1594,7 +1603,10 @@ async fn loader_cache_singleflight_signatures_confinement_and_metrics() {
   assert!(res[1..].iter().all(|x| res[0].same_pre(x) && res[0].digest() == x.digest()));
   let bad = b"\0asm\x0d\x00\x01\x00invalid".to_vec();
   let (r1, r2) = tokio::join!(compile_bytes(&sf_l, "b1", bad.clone()), compile_bytes(&sf_l, "b2", bad));
-  assert!(r1.is_err() && r2.is_err() && sf_l.in_flight_len() == 0);
+  for err in [r1.err().expect("r1 err"), r2.err().expect("r2 err")] {
+    assert!(matches!(&err, WasmHostError::Plugin { source, .. } if matches!(source.as_ref(), WasmHostError::Wasmtime(_) | WasmHostError::InvalidArtifact { .. })), "unexpected compile error: {err:?}");
+  }
+  assert_eq!(sf_l.in_flight_len(), 0);
 
   // Inline ML-DSA-65 manifest verification, tamper/replay/escalation/untrusted rejection, and BLAKE3 pinning.
   let kp = MlDsa65Keypair::generate().unwrap();
@@ -1851,13 +1863,13 @@ async fn epoch_ticker_jit_offload_and_wasi_filesystem_preopen() {
   // Read inside ReadOnly preopen succeeds and returns exact file bytes.
   assert_eq!(hw.call_service_bytes("fs", "read", b"hello.txt").await.unwrap(), b"wasi-readonly-ok");
   // Write/create inside ReadOnly preopen is blocked and does not create or modify files.
-  assert!(hw.call_service_bytes("fs", "write", b"evil.txt").await.is_err());
+  assert!(hw.call_service_bytes("fs", "write", b"evil.txt").await.unwrap_err().to_string().contains("open-denied"));
   assert!(!preopen_dir.join("evil.txt").exists());
-  assert!(hw.call_service_bytes("fs", "write", b"hello.txt").await.is_err());
+  assert!(hw.call_service_bytes("fs", "write", b"hello.txt").await.unwrap_err().to_string().contains("open-denied"));
   // Path traversal and symlink escapes outside the preopened directory are blocked.
-  assert!(hw.call_service_bytes("fs", "read", b"../outside-secret.txt").await.is_err());
+  assert!(hw.call_service_bytes("fs", "read", b"../outside-secret.txt").await.unwrap_err().to_string().contains("open-denied"));
   #[cfg(unix)]
-  assert!(hw.call_service_bytes("fs", "read", b"escape-link").await.is_err());
+  assert!(hw.call_service_bytes("fs", "read", b"escape-link").await.unwrap_err().to_string().contains("open-denied"));
   fw.dispose().await.unwrap();
 
   let bl = default_loader().with_wasi_policy(WasmWasiPolicy::new().with_read_only_dir(tmp.path().join("nope").to_string_lossy().into_owned(), "/data"));
@@ -1902,8 +1914,8 @@ async fn fs_rpc_chunked_write_stream_and_read_file_range_above_one_mib() {
   let _: WriteStreamChunkResponse = rpc_call(&svc, &caller, "write_stream_chunk", &WriteStreamChunkRequest { stream_id: ab.stream_id, chunk: vec![0xAA; 1024] }).await.unwrap();
   assert!(rpc_call::<_, WriteStreamAbortResponse>(&svc, &caller, "write_stream_abort", &WriteStreamAbortRequest { stream_id: ab.stream_id }).await.unwrap().aborted);
   assert!(fs.stat(Url::parse("mem:///sandbox/ab.bin").unwrap()).await.is_err());
-  assert!(rpc_call::<_, WriteStreamOpenResponse>(&svc, &caller, "write_stream_open", &WriteStreamOpenRequest { path: "../esc".into() }).await.is_err());
-  assert!(rpc_call::<_, ReadFileRangeResponse>(&svc, &caller, "read_file_range", &ReadFileRangeRequest { path: "../esc".into(), offset: 0, length: 64 }).await.is_err());
+  assert!(rpc_call::<_, WriteStreamOpenResponse>(&svc, &caller, "write_stream_open", &WriteStreamOpenRequest { path: "../esc".into() }).await.unwrap_err().contains("escapes"));
+  assert!(rpc_call::<_, ReadFileRangeResponse>(&svc, &caller, "read_file_range", &ReadFileRangeRequest { path: "../esc".into(), offset: 0, length: 64 }).await.unwrap_err().contains("escapes"));
   assert!(
     rpc_call::<_, ReadFileRangeResponse>(
       &svc,
@@ -1912,14 +1924,15 @@ async fn fs_rpc_chunked_write_stream_and_read_file_range_above_one_mib() {
       &ReadFileRangeRequest { path: "large.bin".into(), offset: 0, length: u32::try_from(caller.max_payload_bytes() + 1).unwrap() }
     )
     .await
-    .is_err()
+    .unwrap_err()
+    .contains("exceeds")
   );
 
   let mut opened = Vec::new();
   for i in 0..16 {
     opened.push(rpc_call::<_, WriteStreamOpenResponse>(&svc, &caller, "write_stream_open", &WriteStreamOpenRequest { path: format!("s{i}.bin") }).await.unwrap().stream_id);
   }
-  assert!(rpc_call::<_, WriteStreamOpenResponse>(&svc, &caller, "write_stream_open", &WriteStreamOpenRequest { path: "s16.bin".into() }).await.is_err());
+  assert!(rpc_call::<_, WriteStreamOpenResponse>(&svc, &caller, "write_stream_open", &WriteStreamOpenRequest { path: "s16.bin".into() }).await.unwrap_err().contains("limit"));
   assert!(fs.stat(Url::parse("mem:///sandbox/s16.bin").unwrap()).await.is_err(), "quota-rejected write_stream_open must not create target file");
   for id in opened {
     let _ = rpc_call::<_, WriteStreamAbortResponse>(&svc, &caller, "write_stream_abort", &WriteStreamAbortRequest { stream_id: id }).await;
@@ -1941,8 +1954,13 @@ async fn fs_rpc_chunked_write_stream_and_read_file_range_above_one_mib() {
   assert!(fs.stat(Url::parse("mem:///sandbox/plugin_a/blocked.bin").unwrap()).await.is_err());
 
   // Cross-plugin ownership rejection: Plugin B cannot write, finish, or abort Plugin A's stream.
-  assert!(rpc_call::<_, WriteStreamChunkResponse>(&svc, &plugin_b, "write_stream_chunk", &WriteStreamChunkRequest { stream_id: a_open.stream_id, chunk: b"evil".to_vec() }).await.is_err());
-  assert!(svc.call_with_context(&plugin_b, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: a_open.stream_id }).unwrap()).await.is_err());
+  assert!(
+    rpc_call::<_, WriteStreamChunkResponse>(&svc, &plugin_b, "write_stream_chunk", &WriteStreamChunkRequest { stream_id: a_open.stream_id, chunk: b"evil".to_vec() })
+      .await
+      .unwrap_err()
+      .contains("does not belong to caller")
+  );
+  assert!(svc.call_with_context(&plugin_b, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: a_open.stream_id }).unwrap()).await.unwrap_err().contains("not found"));
   let b_abort: WriteStreamAbortResponse = rpc_call(&svc, &plugin_b, "write_stream_abort", &WriteStreamAbortRequest { stream_id: a_open.stream_id }).await.unwrap();
   assert!(!b_abort.aborted, "cross-plugin abort must not abort another plugin's stream");
 
@@ -1970,7 +1988,7 @@ async fn fs_rpc_chunked_write_stream_and_read_file_range_above_one_mib() {
       .unwrap_err()
       .contains("cumulative write size")
   );
-  assert!(svc.call_with_context(&plugin_cap, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: cap_open.stream_id }).unwrap()).await.is_err());
+  assert!(svc.call_with_context(&plugin_cap, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: cap_open.stream_id }).unwrap()).await.unwrap_err().contains("not found"));
   assert!(fs.stat(Url::parse("mem:///sandbox/plugin_cap/capped.bin").unwrap()).await.is_err());
 
   // Fiber-disposal cleanup: disposing the owning plugin fiber aborts in-flight write streams, frees quota, and leaves no partial file.
@@ -1990,8 +2008,13 @@ async fn fs_rpc_chunked_write_stream_and_read_file_range_above_one_mib() {
   let disp_open: WriteStreamOpenResponse = rpc_call(&svc, &plugin_disp, "write_stream_open", &WriteStreamOpenRequest { path: "abandoned.bin".into() }).await.unwrap();
   let _: WriteStreamChunkResponse = rpc_call(&svc, &plugin_disp, "write_stream_chunk", &WriteStreamChunkRequest { stream_id: disp_open.stream_id, chunk: vec![0xDD; 128] }).await.unwrap();
   fiber.dispose().await.unwrap();
-  assert!(rpc_call::<_, WriteStreamChunkResponse>(&svc, &plugin_disp, "write_stream_chunk", &WriteStreamChunkRequest { stream_id: disp_open.stream_id, chunk: vec![0xEE; 16] }).await.is_err());
-  assert!(svc.call_with_context(&plugin_disp, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: disp_open.stream_id }).unwrap()).await.is_err());
+  assert!(
+    rpc_call::<_, WriteStreamChunkResponse>(&svc, &plugin_disp, "write_stream_chunk", &WriteStreamChunkRequest { stream_id: disp_open.stream_id, chunk: vec![0xEE; 16] })
+      .await
+      .unwrap_err()
+      .contains("not found")
+  );
+  assert!(svc.call_with_context(&plugin_disp, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: disp_open.stream_id }).unwrap()).await.unwrap_err().contains("not found"));
   assert!(fs.stat(Url::parse("mem:///sandbox/plugin_disp/abandoned.bin").unwrap()).await.is_err());
   // Quota slot was released by fiber disposal so a fresh caller for the same owner can open a new stream.
   let plugin_disp_fresh = WasmRpcCallerContext::for_plugin(404, Arc::new(HashSet::new()), &limits_small).with_fs_root(Some("plugin_disp".into()));
@@ -2173,7 +2196,9 @@ async fn fs_read_file_range_at_exact_max_payload_bytes_budget() {
   assert_eq!(actual, expected);
 
   // Requesting length == max_payload_bytes + 1 must still be rejected.
-  assert!(svc.call_with_context(&caller, "read_file_range", encode_postcard(&ReadFileRangeRequest { path: "exact.bin".into(), offset: 0, length: 4097 }).unwrap()).await.is_err());
+  assert!(
+    svc.call_with_context(&caller, "read_file_range", encode_postcard(&ReadFileRangeRequest { path: "exact.bin".into(), offset: 0, length: 4097 }).unwrap()).await.unwrap_err().contains("exceeds")
+  );
 }
 
 #[tokio::test(start_paused = true)]
@@ -2723,6 +2748,9 @@ async fn strict_trust_rejects_stripped_or_missing_manifest_after_signed_compile(
   let signed_inline_manifest = with_inline_sig(&kp, &wasm, signed_manifest);
   let compiled_re = compile_bytes_opts(&loader, "strict-signed-manifest", wasm, CompileOptions::default().with_envelope(env).with_manifest(signed_inline_manifest.clone())).await.expect("recompile");
   assert!(matches!(loader.into_component(compiled_re.clone(), ComponentOptions::default()), Err(WasmHostError::UnsignedPluginRejected { .. })));
-  assert!(loader.into_component(compiled_re.clone(), ComponentOptions::new().with_manifest(stripped)).is_err());
+  assert!(matches!(
+    loader.into_component(compiled_re.clone(), ComponentOptions::new().with_manifest(stripped)),
+    Err(WasmHostError::DigestMismatch { .. } | WasmHostError::UnsignedPluginRejected { .. })
+  ));
   loader.into_component(compiled_re, ComponentOptions::new().with_manifest(signed_inline_manifest)).expect("original signed manifest with inline sig must succeed");
 }

@@ -473,10 +473,10 @@ pub fn parse_blake3_hex(hex: &str) -> Result<cordis_integrity::Blake3Hash, WasmH
 pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
   use cordis_spec::{ObjectBuilder, SchemaType};
   static SCHEMA: std::sync::LazyLock<SchemaType> = std::sync::LazyLock::new(|| {
-    let s = || SchemaType::String { min_len: None, max_len: None, one_of: None };
-    let sa = || SchemaType::Array { items: Box::new(s()), max_items: None };
+    let s = || SchemaType::String { min_len: None, max_len: None, one_of: None, format: None };
+    let sa = || SchemaType::Array { items: Box::new(s()), max_items: None, min_items: None, unique_items: false };
     let str_or_arr = || SchemaType::Union { variants: vec![s(), sa()] };
-    let u = || SchemaType::Number { min: Some(0.0), max: None, integer: true };
+    let u = || SchemaType::Number { min: Some(0.0), max: None, integer: true, exclusive_min: None, exclusive_max: None };
     let opt = |t| SchemaType::Optional { inner: Box::new(t) };
     let add_opt = |mut b: ObjectBuilder, keys: &str, ty: &dyn Fn() -> SchemaType| -> ObjectBuilder {
       for k in keys.split_whitespace() {
@@ -485,7 +485,7 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
       b
     };
     let limits = add_opt(
-      SchemaType::object().field("max_event_hops", opt(SchemaType::Number { min: Some(0.0), max: Some(255.0), integer: true }), false),
+      SchemaType::object().field("max_event_hops", opt(SchemaType::Number { min: Some(0.0), max: Some(255.0), integer: true, exclusive_min: None, exclusive_max: None }), false),
       concat!(
         "max_memory_bytes max_payload_bytes max_stdio_line_bytes max_stdio_buffer_bytes max_subscriptions ",
         "max_provided_services maxProvidedServices max_routes_per_plugin max_head_hooks_per_plugin max_active_timers ",
@@ -497,7 +497,7 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
     let wasi = add_opt(
       add_opt(
         SchemaType::object()
-          .field("stdio_mode", opt(SchemaType::String { min_len: None, max_len: None, one_of: Some(vec!["drop".into(), "bounded_logger".into()]) }), false)
+          .field("stdio_mode", opt(SchemaType::String { min_len: None, max_len: None, one_of: Some(vec!["drop".into(), "bounded_logger".into()]), format: None }), false)
           .field("env", opt(SchemaType::Map { values: Box::new(s()) }), false)
           .field("args", opt(sa()), false),
         "allow_stdout allow_stderr allow_wall_clock allow_monotonic_clock",
@@ -519,7 +519,7 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
     let b = add_opt(b, "fs_root fsRoot profile blake3 expected_blake3", &s);
     let route_obj = SchemaType::object().field("method", opt(s()), false).field("path", s(), true).field("max_body_bytes", opt(u()), false).field("maxBodyBytes", opt(u()), false).build();
     let route_item = SchemaType::Union { variants: vec![s(), route_obj] };
-    let route_field = SchemaType::Union { variants: vec![route_item.clone(), SchemaType::Array { items: Box::new(route_item), max_items: None }] };
+    let route_field = SchemaType::Union { variants: vec![route_item.clone(), SchemaType::Array { items: Box::new(route_item), max_items: None, min_items: None, unique_items: false }] };
     let b = add_opt(b, "routes http_routes httpRoutes", &|| route_field.clone());
     add_opt(b, "config_schema configSchema", &|| SchemaType::object().lenient().build()).build()
   });

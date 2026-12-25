@@ -148,7 +148,7 @@ fn http_builders_envelopes_headers_and_bounds() {
 
   let resp_503 = HttpResponse { status: 503, headers: Vec::new(), body: vec![0xFF, 0xFE] };
   assert!((resp_503.is_success(), resp_503.is_client_error(), resp_503.is_server_error()) == (false, false, true));
-  assert!(resp_503.text().is_err());
+  assert_eq!(resp_503.text().unwrap_err().valid_up_to(), 0);
 
   let mut trailing_body = encoded.clone();
   trailing_body.push(0x99);
@@ -176,7 +176,7 @@ fn http_builders_envelopes_headers_and_bounds() {
   assert_eq!(env_req.postcard::<SamplePayload>().unwrap(), payload);
   assert!(matches!(HttpRequestEnvelope { body: trailing_body, ..env_req.clone() }.postcard::<SamplePayload>().map_err(GuestError::from), Err(GuestError::TrailingBytes { remaining: 1 })));
   assert_eq!(HttpRequestEnvelope { body: b"utf8".to_vec(), ..env_req.clone() }.text().unwrap(), "utf8");
-  assert!(HttpRequestEnvelope { body: vec![0xFF, 0xFE], ..env_req.clone() }.text().is_err());
+  assert_eq!(HttpRequestEnvelope { body: vec![0xFF, 0xFE], ..env_req.clone() }.text().unwrap_err().valid_up_to(), 0);
 
   // HttpResponseEnvelope status constructors & header mutation.
   for (env, status, body) in [
@@ -227,13 +227,13 @@ fn http_builders_envelopes_headers_and_bounds() {
   let s_req = HttpStreamRequestOpenRequest::post("https://s.test/up").header("x-one", "1").headers([("x-two", "2")]).timeout_ms(2500);
   assert_eq!((s_req.headers.len(), s_req.timeout_ms), (2, Some(2500)));
   assert!(s_req.validate_headers().is_ok());
-  assert!(HttpStreamRequestOpenRequest::get("https://s.test").header("x-bad\r\n", "1").validate_headers().is_err());
+  assert!(HttpStreamRequestOpenRequest::get("https://s.test").header("x-bad\r\n", "1").validate_headers().unwrap_err().contains("header"));
 
   let sse = HttpStreamRouteResponse::sse(7).header("x-stream", "yes").initial_chunk(b"data: hi\n\n".to_vec()).eof(false);
   assert_eq!((sse.status, sse.stream_id, sse.eof), (200, 7, false));
   assert!(sse.validate_headers().is_ok());
   assert_eq!(HttpStreamRouteResponse::new(206, 9).status(202).eof(true).status, 202);
-  assert!(HttpStreamRouteResponse::ok(1).header("x-bad", "val\r\ninjected").validate_headers().is_err());
+  assert!(HttpStreamRouteResponse::ok(1).header("x-bad", "val\r\ninjected").validate_headers().unwrap_err().contains("header"));
 
   #[cfg(feature = "runtime")]
   {
@@ -306,7 +306,7 @@ fn wire_dtos_log_levels_and_ssr_head_elements_round_trip() {
     assert_eq!(encode(&level).unwrap(), vec![byte]);
     assert_eq!(decode::<LogLevel>(&[byte]).unwrap(), level);
   }
-  assert!(decode::<LogLevel>(&[5]).is_err());
+  assert!(matches!(decode::<LogLevel>(&[5]), Err(GuestError::Postcard(postcard::Error::DeserializeBadEnum | postcard::Error::SerdeDeCustom))));
   for lvl in [HostLogLevel::Trace, HostLogLevel::Debug, HostLogLevel::Info, HostLogLevel::Warn, HostLogLevel::Error] {
     assert_rt(&lvl);
   }
@@ -408,24 +408,34 @@ fn http_token_and_header_validation_matches_rfc9110() {
   for injected in ["bad\rval", "bad\nval", "bad\0val", "v\r\nX-Evil: 1", "v\x7f1"] {
     let mut bad_req_v = valid_req.clone();
     bad_req_v.headers.push(("x-test".into(), injected.into()));
-    assert!(bad_req_v.validate_headers().is_err() && bad_req_v.to_postcard().is_err() && HttpRequestEnvelope::from_postcard(&encode(&bad_req_v).unwrap()).is_err());
+    assert!(bad_req_v.validate_headers().unwrap_err().contains("header"));
+    assert_eq!(bad_req_v.to_postcard(), Err(postcard::Error::SerdeSerCustom));
+    assert_eq!(HttpRequestEnvelope::from_postcard(&encode(&bad_req_v).unwrap()), Err(postcard::Error::DeserializeBadEncoding));
 
     let mut bad_req_n = valid_req.clone();
     bad_req_n.headers.push((injected.into(), "ok".into()));
-    assert!(bad_req_n.validate_headers().is_err() && bad_req_n.to_postcard().is_err() && HttpRequestEnvelope::from_postcard(&encode(&bad_req_n).unwrap()).is_err());
+    assert!(bad_req_n.validate_headers().unwrap_err().contains("header"));
+    assert_eq!(bad_req_n.to_postcard(), Err(postcard::Error::SerdeSerCustom));
+    assert_eq!(HttpRequestEnvelope::from_postcard(&encode(&bad_req_n).unwrap()), Err(postcard::Error::DeserializeBadEncoding));
 
     let bad_resp_v = HttpResponseEnvelope::text("ok").header("x-test", injected);
-    assert!(bad_resp_v.validate_headers().is_err() && bad_resp_v.to_postcard().is_err() && HttpResponseEnvelope::from_postcard(&encode(&bad_resp_v).unwrap()).is_err());
+    assert!(bad_resp_v.validate_headers().unwrap_err().contains("header"));
+    assert_eq!(bad_resp_v.to_postcard(), Err(postcard::Error::SerdeSerCustom));
+    assert_eq!(HttpResponseEnvelope::from_postcard(&encode(&bad_resp_v).unwrap()), Err(postcard::Error::DeserializeBadEncoding));
 
     let bad_resp_n = HttpResponseEnvelope::text("ok").header(injected, "ok");
-    assert!(bad_resp_n.validate_headers().is_err() && bad_resp_n.to_postcard().is_err() && HttpResponseEnvelope::from_postcard(&encode(&bad_resp_n).unwrap()).is_err());
+    assert!(bad_resp_n.validate_headers().unwrap_err().contains("header"));
+    assert_eq!(bad_resp_n.to_postcard(), Err(postcard::Error::SerdeSerCustom));
+    assert_eq!(HttpResponseEnvelope::from_postcard(&encode(&bad_resp_n).unwrap()), Err(postcard::Error::DeserializeBadEncoding));
 
     let mut bad_status = valid_resp.clone();
     bad_status.status_text = injected.into();
-    assert!(bad_status.validate_headers().is_err() && bad_status.to_postcard().is_err() && HttpResponseEnvelope::from_postcard(&encode(&bad_status).unwrap()).is_err());
+    assert!(bad_status.validate_headers().unwrap_err().contains("status text"));
+    assert_eq!(bad_status.to_postcard(), Err(postcard::Error::SerdeSerCustom));
+    assert_eq!(HttpResponseEnvelope::from_postcard(&encode(&bad_status).unwrap()), Err(postcard::Error::DeserializeBadEncoding));
 
-    assert!(HttpRequest::get("https://example.test/").header("x-test", injected).validate_headers().is_err());
-    assert!(HttpResponse { status: 200, headers: vec![("x-test".into(), injected.into())], body: Vec::new() }.validate_headers().is_err());
+    assert!(HttpRequest::get("https://example.test/").header("x-test", injected).validate_headers().unwrap_err().contains("header"));
+    assert!(HttpResponse { status: 200, headers: vec![("x-test".into(), injected.into())], body: Vec::new() }.validate_headers().unwrap_err().contains("header"));
   }
 }
 

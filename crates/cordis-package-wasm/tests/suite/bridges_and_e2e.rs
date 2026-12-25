@@ -37,10 +37,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(any(feature = "bridges", feature = "bridge-timer", feature = "bridge-server"))]
 use std::collections::HashSet;
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
 
@@ -76,23 +74,8 @@ struct EmitRequest {
   payload: Vec<u8>,
 }
 
-static GUEST_WASM: OnceLock<Vec<u8>> = OnceLock::new();
-
 fn guest_wasm_bytes() -> &'static [u8] {
-  GUEST_WASM.get_or_init(|| {
-    let guest_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/e2e_guest");
-    let target_dir = guest_dir.join("target");
-    let wasm_path: PathBuf = target_dir.join("wasm32-wasip2/debug/cordis_wasm_e2e_guest.wasm");
-    let status = Command::new("cargo")
-      .args(["build", "--manifest-path"])
-      .arg(guest_dir.join("Cargo.toml"))
-      .args(["--target", "wasm32-wasip2", "--target-dir"])
-      .arg(&target_dir)
-      .status()
-      .expect("spawn cargo build for e2e_guest");
-    assert!(status.success(), "failed to build e2e_guest: {status}");
-    std::fs::read(&wasm_path).expect("read compiled e2e_guest wasm")
-  })
+  common::e2e_guest_wasm_bytes()
 }
 
 async fn mount_plugin(ctx: &Context, loader: &WasmPluginLoader, compiled: CompiledWasmPlugin, manifest: Option<WasmPluginManifest>, inject: Inject) -> (Fiber, WasmPluginHandle, WasmPluginObserver) {
@@ -1266,9 +1249,11 @@ async fn kv_bridge_store_pagination_cas_batch_ttl_and_zero_arg_guards() {
   assert_eq!(pg.list_keys_page("paged", Some("item:"), Some("item:37"), Some(2), 1024).unwrap(), KvListKeysPageResponse { keys: vec!["item:38".into(), "item:39".into()], next_cursor: None });
   assert_eq!(pg.list_keys_page("paged", Some("item:"), Some("z"), Some(5), 1024).unwrap(), KvListKeysPageResponse { keys: Vec::new(), next_cursor: None });
   pg.set("big".into(), "k".repeat(40), b"v".to_vec(), None).unwrap();
-  assert!(pg.list_keys_page("big", None, None, None, 20).is_err());
+  let big_err1 = pg.list_keys_page("big", None, None, None, 20).unwrap_err();
+  assert!(big_err1.contains("exceeds") || big_err1.contains("limit") || big_err1.contains("maximum"), "unexpected page budget error: {big_err1}");
   pg.set("big".into(), "z".into(), b"v".to_vec(), None).unwrap();
-  assert!(pg.list_keys_page("big", None, None, Some(1), 50).is_err());
+  let big_err2 = pg.list_keys_page("big", None, None, Some(1), 50).unwrap_err();
+  assert!(big_err2.contains("exceeds") || big_err2.contains("limit") || big_err2.contains("maximum"), "unexpected page budget error: {big_err2}");
 
   let purge_store = KvStore::new();
   for i in 0..64 {
@@ -1282,7 +1267,8 @@ async fn kv_bridge_store_pagination_cas_batch_ttl_and_zero_arg_guards() {
   let denied = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &WasmResourceLimits::default());
   let pg_svc = kv_rpc_service(pg);
   let pg_req = KvListKeysPageRequest { store: "paged".into(), prefix: Some("item:".into()), cursor: None, limit: Some(3) };
-  assert!(rpc_call::<_, KvListKeysPageResponse>(&pg_svc, &denied, "list_keys_page", &pg_req).await.is_err());
+  let pg_denied = rpc_call::<_, KvListKeysPageResponse>(&pg_svc, &denied, "list_keys_page", &pg_req).await.unwrap_err();
+  assert!(pg_denied.contains("not allowed") || pg_denied.contains("denied"), "unexpected store auth error: {pg_denied}");
   assert_eq!(rpc_call::<_, KvListKeysPageResponse>(&pg_svc, &host, "list_keys_page", &pg_req).await.unwrap().keys, vec!["item:00", "item:01", "item:02"]);
 
   // 3. Versioned CAS, concurrent 16-worker contention, zero-TTL phantom-bucket guard, TTL overflow.
@@ -1330,35 +1316,38 @@ async fn kv_bridge_store_pagination_cas_batch_ttl_and_zero_arg_guards() {
   // TTL overflow rejected across all write methods (including with clock_offset_ms).
   const MAX_TTL_MS: u64 = 100 * 365 * 24 * 60 * 60 * 1_000;
   for bad_ttl in [MAX_TTL_MS + 1, u64::MAX - 500, u64::MAX] {
-    assert!(cas.set("s".into(), "k".into(), b"v".to_vec(), Some(bad_ttl)).is_err());
-    assert!(cas.increment("s".into(), "c".into(), 1, Some(bad_ttl)).is_err());
-    assert!(cas.compare_and_swap("s".into(), "k".into(), None, b"v".to_vec(), Some(bad_ttl)).is_err());
-    assert!(cas.set_many("s".into(), vec![KvSetEntry { key: "k".into(), value: b"v".to_vec(), ttl_ms: Some(bad_ttl) }], None).is_err());
+    for err in [
+      cas.set("s".into(), "k".into(), b"v".to_vec(), Some(bad_ttl)).unwrap_err(),
+      cas.increment("s".into(), "c".into(), 1, Some(bad_ttl)).unwrap_err(),
+      cas.compare_and_swap("s".into(), "k".into(), None, b"v".to_vec(), Some(bad_ttl)).unwrap_err(),
+      cas.set_many("s".into(), vec![KvSetEntry { key: "k".into(), value: b"v".to_vec(), ttl_ms: Some(bad_ttl) }], None).unwrap_err(),
+    ] {
+      assert!(err.contains("TTL") || err.contains("ttl") || err.contains("maximum"), "unexpected TTL overflow error for {bad_ttl}: {err}");
+    }
   }
 
   let cas_svc = kv_rpc_service(cas);
   let tiny_allowed = WasmRpcCallerContext::for_plugin(2, Arc::new(HashSet::from(["cas".into()])), &WasmResourceLimits { max_payload_bytes: 24, ..Default::default() });
-  assert!(rpc_call::<_, KvGetVersionedResponse>(&cas_svc, &denied, "get_versioned", &KvGetVersionedRequest { store: "cas".into(), key: "rpc".into() }).await.is_err());
-  assert!(
-    rpc_call::<_, KvCompareAndSwapResponse>(
-      &cas_svc,
-      &denied,
-      "compare_and_swap",
-      &KvCompareAndSwapRequest { store: "cas".into(), key: "rpc".into(), expected_version: None, value: b"x".to_vec(), ttl_ms: None }
-    )
-    .await
-    .is_err()
-  );
-  assert!(
-    rpc_call::<_, KvCompareAndSwapResponse>(
-      &cas_svc,
-      &tiny_allowed,
-      "compare_and_swap",
-      &KvCompareAndSwapRequest { store: "cas".into(), key: "k".into(), expected_version: None, value: vec![b'z'; 64], ttl_ms: None }
-    )
-    .await
-    .is_err()
-  );
+  let err = rpc_call::<_, KvGetVersionedResponse>(&cas_svc, &denied, "get_versioned", &KvGetVersionedRequest { store: "cas".into(), key: "rpc".into() }).await.unwrap_err();
+  assert!(err.contains("not allowed") || err.contains("denied"), "unexpected get_versioned auth error: {err}");
+  let err = rpc_call::<_, KvCompareAndSwapResponse>(
+    &cas_svc,
+    &denied,
+    "compare_and_swap",
+    &KvCompareAndSwapRequest { store: "cas".into(), key: "rpc".into(), expected_version: None, value: b"x".to_vec(), ttl_ms: None },
+  )
+  .await
+  .unwrap_err();
+  assert!(err.contains("not allowed") || err.contains("denied"), "unexpected compare_and_swap auth error: {err}");
+  let err = rpc_call::<_, KvCompareAndSwapResponse>(
+    &cas_svc,
+    &tiny_allowed,
+    "compare_and_swap",
+    &KvCompareAndSwapRequest { store: "cas".into(), key: "k".into(), expected_version: None, value: vec![b'z'; 64], ttl_ms: None },
+  )
+  .await
+  .unwrap_err();
+  assert!(err.contains("exceeds") || err.contains("maximum") || err.contains("payload"), "unexpected compare_and_swap payload limit error: {err}");
   assert!(matches!(
     rpc_call::<_, KvCompareAndSwapResponse>(
       &cas_svc,
@@ -1371,16 +1360,15 @@ async fn kv_bridge_store_pagination_cas_batch_ttl_and_zero_arg_guards() {
     .result,
     KvCasResult::Swapped { .. }
   ));
-  assert!(
-    rpc_call::<_, KvCompareAndSwapResponse>(
-      &cas_svc,
-      &host,
-      "compare_and_swap",
-      &KvCompareAndSwapRequest { store: "cas".into(), key: "rpc".into(), expected_version: None, value: b"x".to_vec(), ttl_ms: Some(u64::MAX) }
-    )
-    .await
-    .is_err()
-  );
+  let err = rpc_call::<_, KvCompareAndSwapResponse>(
+    &cas_svc,
+    &host,
+    "compare_and_swap",
+    &KvCompareAndSwapRequest { store: "cas".into(), key: "rpc".into(), expected_version: None, value: b"x".to_vec(), ttl_ms: Some(u64::MAX) },
+  )
+  .await
+  .unwrap_err();
+  assert!(err.contains("TTL") || err.contains("ttl") || err.contains("maximum"), "unexpected compare_and_swap TTL error: {err}");
   assert!(matches!(
     rpc_call::<_, KvCompareAndSwapResponse>(
       &cas_svc,
@@ -1414,12 +1402,14 @@ async fn kv_bridge_store_pagination_cas_batch_ttl_and_zero_arg_guards() {
   );
   bs.set("other".into(), "o1".into(), vec![b'x'; 20], None).unwrap();
   assert!(bs.set_many("b".into(), vec![KvSetEntry { key: "k3".into(), value: vec![b'y'; 20], ttl_ms: None }], Some(1024)).unwrap_err().contains("global byte limit exceeded"));
-  assert!(bs.set_many("b".into(), vec![KvSetEntry { key: "m1".into(), value: b"ok".to_vec(), ttl_ms: None }, KvSetEntry { key: "m2".into(), value: vec![b'z'; 16], ttl_ms: None }], Some(8)).is_err());
+  let val_err =
+    bs.set_many("b".into(), vec![KvSetEntry { key: "m1".into(), value: b"ok".to_vec(), ttl_ms: None }, KvSetEntry { key: "m2".into(), value: vec![b'z'; 16], ttl_ms: None }], Some(8)).unwrap_err();
+  assert!(val_err.contains("exceeds") || val_err.contains("limit") || val_err.contains("maximum"), "unexpected value size error: {val_err}");
   assert!(bs.get("b", "m1").is_none());
-  assert!(
-    bs.set_many("b".into(), vec![KvSetEntry { key: "m1".into(), value: b"ok".to_vec(), ttl_ms: None }, KvSetEntry { key: "m2".into(), value: b"v".to_vec(), ttl_ms: Some(u64::MAX) }], Some(1024))
-      .is_err()
-  );
+  let ttl_err = bs
+    .set_many("b".into(), vec![KvSetEntry { key: "m1".into(), value: b"ok".to_vec(), ttl_ms: None }, KvSetEntry { key: "m2".into(), value: b"v".to_vec(), ttl_ms: Some(u64::MAX) }], Some(1024))
+    .unwrap_err();
+  assert!(ttl_err.contains("TTL") || ttl_err.contains("ttl") || ttl_err.contains("maximum"), "unexpected batch TTL error: {ttl_err}");
   assert!(bs.get("b", "m1").is_none());
   let five: Vec<String> = (0..5).map(|i| format!("k{i}")).collect();
   assert!(bs.get_many("b", &five).unwrap_err().contains("batch size"));
@@ -1935,24 +1925,17 @@ async fn outbound_http_stream_download_cap_and_close_race() {
     HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteRequest,
   };
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
-  use tokio::net::TcpListener;
 
   // 1. Cumulative download byte cap (700B ok, 3000B > 1500B rejected and stream closed).
-  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let addr = listener.local_addr().unwrap();
-  let server_task = tokio::spawn(async move {
-    for _ in 0..2 {
-      let Ok((mut s, _)) = listener.accept().await else { break };
-      tokio::spawn(async move {
-        let mut buf = [0u8; 1024];
-        let n = s.read(&mut buf).await.unwrap_or(0);
-        let body = if String::from_utf8_lossy(&buf[..n]).starts_with("GET /small ") { vec![b's'; 700] } else { vec![b'L'; 3000] };
-        let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await;
-        let _ = s.write_all(&body).await;
-        let _ = s.shutdown().await;
-      });
-    }
-  });
+  let (addr, server_task) = common::spawn_tcp_server_concurrent(2, |_, mut s| async move {
+    let mut buf = [0u8; 1024];
+    let n = s.read(&mut buf).await.unwrap_or(0);
+    let body = if String::from_utf8_lossy(&buf[..n]).starts_with("GET /small ") { vec![b's'; 700] } else { vec![b'L'; 3000] };
+    let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await;
+    let _ = s.write_all(&body).await;
+    let _ = s.shutdown().await;
+  })
+  .await;
   let ctx = Context::new();
   let http = Arc::new(Http::register(&ctx, HttpConfig::default()).unwrap());
   let policy = WasmHttpPolicy::default().with_allow_loopback(true).with_block_private_ips(false);
@@ -1998,19 +1981,20 @@ async fn outbound_http_stream_download_cap_and_close_race() {
   server_task.abort();
 
   // 2. stream_finish racing with stream_close must not leak a download handle.
-  let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let addr2 = listener2.local_addr().unwrap();
   let (req_rx, rel_tx) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
   let (rn, rln) = (Arc::clone(&req_rx), Arc::clone(&rel_tx));
-  let t2 = tokio::spawn(async move {
-    let (mut s, _) = listener2.accept().await.unwrap();
-    let mut buf = vec![0u8; 4096];
-    let _ = s.read(&mut buf).await;
-    rn.notify_one();
-    let _ = tokio::time::timeout(Duration::from_secs(5), rln.notified()).await;
-    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone").await;
-    let _ = s.shutdown().await;
-  });
+  let (addr2, t2) = common::spawn_tcp_server(1, move |_, mut s| {
+    let (rn, rln) = (Arc::clone(&rn), Arc::clone(&rln));
+    async move {
+      let mut buf = vec![0u8; 4096];
+      let _ = s.read(&mut buf).await;
+      rn.notify_one();
+      let _ = tokio::time::timeout(Duration::from_secs(5), rln.notified()).await;
+      let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone").await;
+      let _ = s.shutdown().await;
+    }
+  })
+  .await;
   let svc2 = http_client_rpc_service_with_policy(http, policy);
   let open2: HttpStreamRequestOpenResponse =
     rpc_call(&svc2, &host, "stream_request_open", &HttpStreamRequestOpenRequest { method: "POST".into(), url: format!("http://{addr2}/upload"), headers: vec![], timeout_ms: Some(5_000) })
@@ -2022,8 +2006,10 @@ async fn outbound_http_stream_download_cap_and_close_race() {
   tokio::time::timeout(Duration::from_secs(5), req_rx.notified()).await.expect("upload request reached test server");
   assert!(rpc_call::<_, HttpStreamCloseResponse>(&svc2, &host, "stream_close", &HttpStreamCloseRequest { stream_id: sid }).await.unwrap().closed);
   rel_tx.notify_one();
-  assert!(finish_task.await.unwrap().is_err());
-  assert!(rpc_call::<_, HttpStreamReadResponse>(&svc2, &host, "stream_read", &HttpStreamReadRequest { stream_id: sid, max_bytes: Some(64) }).await.is_err());
+  let finish_err = finish_task.await.unwrap().unwrap_err();
+  assert!(finish_err.contains("closed") || finish_err.contains("not found") || finish_err.contains("cancelled"), "unexpected stream_finish error after close: {finish_err}");
+  let read_err = rpc_call::<_, HttpStreamReadResponse>(&svc2, &host, "stream_read", &HttpStreamReadRequest { stream_id: sid, max_bytes: Some(64) }).await.unwrap_err();
+  assert!(read_err.contains("not found") || read_err.contains("closed"), "unexpected stream_read error after close: {read_err}");
   let _ = t2.await;
 }
 
@@ -2040,9 +2026,10 @@ async fn server_bridge_route_validation_and_pooled_streaming_affinity() {
     "/hmr", "/hmr/", "/hmr/events", "//hmr", "///hmr/ws", "/HMR/events", " /hmr", "/hmr ", "/hmr\t/ws", "/./hmr", "/foo/../hmr", "/%2e/hmr", "/%2E%2E/hmr", "/%2fhmr", "/%5chmr", "/*", "/*rest",
     "/:any", "/:any/events", "/admin/internal", "/admin/:section", "/admin/*rest",
   ] {
+    let err = rpc_call::<_, RegisterRouteResponse>(&val_svc, &caller, "register_route", &RegisterRouteRequest { method: "GET".into(), path: bad.into(), event_name: "h".into() }).await.unwrap_err();
     assert!(
-      rpc_call::<_, RegisterRouteResponse>(&val_svc, &caller, "register_route", &RegisterRouteRequest { method: "GET".into(), path: bad.into(), event_name: "h".into() }).await.is_err(),
-      "bad={bad:?}"
+      err.contains("reserved") || err.contains("invalid") || err.contains("route") || err.contains("path") || err.contains("wildcard") || err.contains("whitespace") || err.contains("encoded"),
+      "bad={bad:?}, err={err}"
     );
   }
   for ok in ["/", "/api/hello", "/api/:id", "/api/*rest", "/hmr-status", "/admin/public"] {
@@ -2460,8 +2447,8 @@ async fn wasm_reapply_deduplicates_stateful_bridges_across_pool_lifecycle() {
     assert_counts(&reg, &ssr, &timer_svc, "after pool scale-up").await;
 
     // Trigger trap recovery: trap both pooled instances, then call again to force re-instantiation.
-    assert!(handle.call_service_typed::<(), Vec<u8>>("reapply_e2e", "trap_now", &()).await.is_err());
-    assert!(handle.call_service_typed::<(), Vec<u8>>("reapply_e2e", "trap_now", &()).await.is_err());
+    assert!(handle.call_service_typed::<(), Vec<u8>>("reapply_e2e", "trap_now", &()).await.unwrap_err().trap_kind().is_some());
+    assert!(handle.call_service_typed::<(), Vec<u8>>("reapply_e2e", "trap_now", &()).await.unwrap_err().trap_kind().is_some());
     let recovered_ids: Vec<u64> = handle.call_service_typed("reapply_e2e", "reapply_ids", &()).await.unwrap();
     assert_eq!(recovered_ids, initial_ids, "trap recovery re-apply must return original bridge IDs");
     assert_counts(&reg, &ssr, &timer_svc, "after trap recovery").await;
@@ -2526,28 +2513,21 @@ async fn http_stream_open_oversized_headers_fails_without_leaking_stream_or_quot
   use cordis_package_wasm::bridges::{WasmHttpPolicy, http_client_rpc_service_with_policy};
   use cordis_package_wasm::wire::services::http::{HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamOpenRequest, HttpStreamOpenResponse, HttpStreamReadRequest, HttpStreamReadResponse};
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
-  use tokio::net::TcpListener;
 
-  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let addr = listener.local_addr().unwrap();
-  let server_task = tokio::spawn(async move {
-    for _ in 0..2 {
-      let Ok((mut s, _)) = listener.accept().await else { break };
-      tokio::spawn(async move {
-        let mut buf = [0u8; 1024];
-        let n = s.read(&mut buf).await.unwrap_or(0);
-        let req_line = String::from_utf8_lossy(&buf[..n]);
-        if req_line.starts_with("GET /oversized ") {
-          let huge_val = "x".repeat(4096);
-          let resp = format!("HTTP/1.1 200 OK\r\nX-Huge: {huge_val}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi");
-          let _ = s.write_all(resp.as_bytes()).await;
-        } else {
-          let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
-        }
-        let _ = s.shutdown().await;
-      });
+  let (addr, server_task) = common::spawn_tcp_server_concurrent(2, |_, mut s| async move {
+    let mut buf = [0u8; 1024];
+    let n = s.read(&mut buf).await.unwrap_or(0);
+    let req_line = String::from_utf8_lossy(&buf[..n]);
+    if req_line.starts_with("GET /oversized ") {
+      let huge_val = "x".repeat(4096);
+      let resp = format!("HTTP/1.1 200 OK\r\nX-Huge: {huge_val}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi");
+      let _ = s.write_all(resp.as_bytes()).await;
+    } else {
+      let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
     }
-  });
+    let _ = s.shutdown().await;
+  })
+  .await;
 
   let ctx = Context::new();
   let http = Arc::new(Http::register(&ctx, HttpConfig::default()).unwrap());
@@ -2692,17 +2672,18 @@ async fn ssr_render_template_owned_permit_contention_and_custom_render_timeout()
     async move { svc.call_with_context(&c, "render_template", p).await }
   });
   tokio::time::timeout(Duration::from_secs(5), entered_rx).await.expect("first render entered").expect("entered signal");
-  let t2 = tokio::spawn({
-    let (svc, c, p) = (Arc::clone(&ssr_svc), caller.clone(), req_bytes);
-    async move { svc.call_with_context(&c, "render_template", p).await }
-  });
-  for _ in 0..16 {
-    tokio::task::yield_now().await;
-  }
+  let mut t2 = std::pin::pin!(ssr_svc.call_with_context(&caller, "render_template", req_bytes));
+  assert!(common::poll_once(&mut t2).await.is_none(), "second render must wait for owned permit");
   assert_eq!(in_flight.load(Ordering::SeqCst), 1, "second render must wait for owned permit");
   let _ = release_tx.send(());
-  let r1: RenderTemplateResponse = decode_postcard(&t1.await.unwrap().unwrap()).unwrap();
-  let r2: RenderTemplateResponse = decode_postcard(&t2.await.unwrap().unwrap()).unwrap();
+  let (r1_raw, r2_raw) = tokio::time::timeout(Duration::from_secs(5), async {
+    let (r1, r2) = tokio::join!(t1, t2);
+    (r1.unwrap().unwrap(), r2.unwrap())
+  })
+  .await
+  .expect("both renders complete after permit release");
+  let r1: RenderTemplateResponse = decode_postcard(&r1_raw).unwrap();
+  let r2: RenderTemplateResponse = decode_postcard(&r2_raw).unwrap();
   assert_eq!((r1.html.as_str(), r2.html.as_str(), max_in_flight.load(Ordering::SeqCst)), ("<div>ok</div>", "<div>ok</div>", 1));
   tpl_fiber.dispose().await.unwrap();
 
@@ -2753,6 +2734,10 @@ async fn stateful_bridges_encode_failure_leaves_zero_leaked_resources() {
   let root = Context::new();
   let allowed_events = Arc::new(HashSet::from(["tick".to_owned()]));
 
+  let assert_payload_limit = |err: String, ctx: &str| {
+    assert!(err.contains("exceeds") || err.contains("maximum") || err.contains("payload"), "{ctx}: expected payload limit error, got: {err}");
+  };
+
   // 1. FS bridge: write_stream_open encode failure must not leak stream table entry or quota slot.
   let fs = cordis_fs::Fs::new();
   let _m = fs.mount("mem:///", Arc::new(cordis_fs::MemoryFs::new())).unwrap();
@@ -2761,7 +2746,7 @@ async fn stateful_bridges_encode_failure_leaves_zero_leaked_resources() {
   let fs_caller_fail = WasmRpcCallerContext::for_plugin(101, Arc::new(HashSet::new()), &zero_limits).with_fs_root(Some("sub".into()));
   let fs_caller_ok = WasmRpcCallerContext::for_plugin(101, Arc::new(HashSet::new()), &ok_limits).with_fs_root(Some("sub".into()));
   let fs_req = WriteStreamOpenRequest { path: "a.txt".into() };
-  assert!(rpc_call::<_, WriteStreamOpenResponse>(&fs_svc, &fs_caller_fail, "write_stream_open", &fs_req).await.is_err());
+  assert_payload_limit(rpc_call::<_, WriteStreamOpenResponse>(&fs_svc, &fs_caller_fail, "write_stream_open", &fs_req).await.unwrap_err(), "fs write_stream_open");
   let opened: WriteStreamOpenResponse = rpc_call(&fs_svc, &fs_caller_ok, "write_stream_open", &fs_req).await.expect("quota slot must not be leaked by encode failure");
   assert!(opened.stream_id > 0);
 
@@ -2772,7 +2757,7 @@ async fn stateful_bridges_encode_failure_leaves_zero_leaked_resources() {
   let srv_svc = server_rpc_service(reg.clone());
   let srv_caller_fail = WasmRpcCallerContext::for_plugin(102, Arc::new(HashSet::new()), &zero_limits).with_context(root.clone());
   let route_req = RegisterRouteRequest { method: "GET".into(), path: "/encode-fail".into(), event_name: "handle".into() };
-  assert!(rpc_call::<_, RegisterRouteResponse>(&srv_svc, &srv_caller_fail, "register_route", &route_req).await.is_err());
+  assert_payload_limit(rpc_call::<_, RegisterRouteResponse>(&srv_svc, &srv_caller_fail, "register_route", &route_req).await.unwrap_err(), "server register_route");
   assert_eq!(reg.route_count(), 0, "failed register_route must not leak route entry");
   assert_eq!(server.inject(Request::new("GET", "/encode-fail", Headers::new(), None, BodyLimit::default())).await.status, 404, "failed register_route must not mount route");
 
@@ -2780,28 +2765,33 @@ async fn stateful_bridges_encode_failure_leaves_zero_leaked_resources() {
   let timer_svc = timer_rpc_service(root.clone());
   let t_caller_fail = WasmRpcCallerContext::for_plugin(103, Arc::clone(&allowed_events), &zero_limits).with_context(root.clone());
   let t_caller_ok = WasmRpcCallerContext::for_plugin(103, Arc::clone(&allowed_events), &ok_limits).with_context(root.clone());
-  assert!(
-    rpc_call::<_, ScheduleTimerResponse>(&timer_svc, &t_caller_fail, "schedule", &ScheduleTimerRequest { delay_ms: 100, event_name: "tick".into(), payload: Vec::new(), repeat: false }).await.is_err()
+  assert_payload_limit(
+    rpc_call::<_, ScheduleTimerResponse>(&timer_svc, &t_caller_fail, "schedule", &ScheduleTimerRequest { delay_ms: 100, event_name: "tick".into(), payload: Vec::new(), repeat: false })
+      .await
+      .unwrap_err(),
+    "timer schedule",
   );
-  assert!(
+  assert_payload_limit(
     rpc_call::<_, ScheduleTimerResponse>(
       &timer_svc,
       &t_caller_fail,
       "schedule_cron",
-      &ScheduleCronRequest { expression: "0 * * * * *".into(), utc_offset_secs: 0, event_name: "tick".into(), payload: Vec::new() }
+      &ScheduleCronRequest { expression: "0 * * * * *".into(), utc_offset_secs: 0, event_name: "tick".into(), payload: Vec::new() },
     )
     .await
-    .is_err()
+    .unwrap_err(),
+    "timer schedule_cron",
   );
-  assert!(
+  assert_payload_limit(
     rpc_call::<_, ScheduleTimerResponse>(
       &timer_svc,
       &t_caller_fail,
       "schedule_named",
-      &ScheduleNamedTimerRequest { name: "job".into(), kind: NamedTimerKind::Timeout { delay_ms: 100 }, event_name: "tick".into(), payload: Vec::new(), policy: ConflictPolicy::Reject }
+      &ScheduleNamedTimerRequest { name: "job".into(), kind: NamedTimerKind::Timeout { delay_ms: 100 }, event_name: "tick".into(), payload: Vec::new(), policy: ConflictPolicy::Reject },
     )
     .await
-    .is_err()
+    .unwrap_err(),
+    "timer schedule_named",
   );
   let active: ActiveTimerCountResponse = rpc_call(&timer_svc, &t_caller_ok, "active_count", &()).await.unwrap();
   assert_eq!(active.count, 0, "failed timer schedules must leave 0 active timers");
@@ -2814,16 +2804,20 @@ async fn stateful_bridges_encode_failure_leaves_zero_leaked_resources() {
   let ssr = SsrBridge::new();
   let ssr_svc = ssr_rpc_service(ssr.clone());
   let ssr_caller_fail = WasmRpcCallerContext::for_plugin(104, Arc::new(HashSet::new()), &zero_limits).with_context(root.clone());
-  assert!(rpc_call::<_, RegisterHeadHookResponse>(&ssr_svc, &ssr_caller_fail, "register_head_hook", &RegisterHeadHookRequest { event_name: "head_hook".into(), priority: 0 }).await.is_err());
-  assert!(
+  assert_payload_limit(
+    rpc_call::<_, RegisterHeadHookResponse>(&ssr_svc, &ssr_caller_fail, "register_head_hook", &RegisterHeadHookRequest { event_name: "head_hook".into(), priority: 0 }).await.unwrap_err(),
+    "ssr register_head_hook",
+  );
+  assert_payload_limit(
     rpc_call::<_, RegisterSlotProviderResponse>(
       &ssr_svc,
       &ssr_caller_fail,
       "register_slot_provider",
-      &RegisterSlotProviderRequest { slot_name: "hero".into(), source: SlotProviderSource::Text("hi".into()), priority: 0 }
+      &RegisterSlotProviderRequest { slot_name: "hero".into(), source: SlotProviderSource::Text("hi".into()), priority: 0 },
     )
     .await
-    .is_err()
+    .unwrap_err(),
+    "ssr register_slot_provider",
   );
   assert_eq!((ssr.head_hook_count(), ssr.slot_provider_count()), (0, 0), "failed SSR registrations must not leak hooks or slot providers");
 
