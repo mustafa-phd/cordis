@@ -261,10 +261,10 @@ fn wasi_http_streaming_request_and_response_incremental_chunks() {
 #[test]
 fn wasi_cloud_native_unsupported_and_types() {
   // Outside wasm32+wasi-cloud, kv & config return errors and logging is a safe no-op
-  assert!(kv::Store::open_default().is_err());
-  assert!(kv::Store::open("app").is_err());
-  assert!(config::get("k").is_err());
-  assert!(config::get_all().is_err());
+  assert!(matches!(kv::Store::open_default(), Err(kv::KvError::Other(ref m)) if m.contains("wasm32")));
+  assert!(matches!(kv::Store::open("app"), Err(kv::KvError::Other(ref m)) if m.contains("wasm32")));
+  assert!(matches!(config::get("k"), Err(config::ConfigError::Other(ref m)) if m.contains("wasm32")));
+  assert!(matches!(config::get_all(), Err(config::ConfigError::Other(ref m)) if m.contains("wasm32")));
   logging::trace("ctx", "t");
   logging::debug("ctx", "d");
   logging::info("boot", "no-op on native");

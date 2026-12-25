@@ -1,10 +1,12 @@
 use cordis_package_wasm::encode_postcard;
 use serde::{Deserialize, Serialize};
-use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+#[path = "../../../../tests/common_temp_dir.rs"]
+mod common_temp_dir;
+pub use common_temp_dir::TempDir;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevTag {
@@ -13,90 +15,6 @@ pub struct RevTag {
 
 pub fn build_plugin(rev: u32) -> Vec<u8> {
   build_static_plugin_wasm(&encode_postcard(&RevTag { rev }).unwrap(), &[])
-}
-
-static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(unix)]
-fn restore_writable_permissions_recursively(root: &Path) {
-  use std::os::unix::fs::PermissionsExt;
-  let mut stack = vec![root.to_path_buf()];
-  while let Some(path) = stack.pop() {
-    let Ok(meta) = std::fs::symlink_metadata(&path) else {
-      continue;
-    };
-    if meta.file_type().is_symlink() {
-      continue;
-    }
-    if meta.is_dir() {
-      let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
-      if let Ok(entries) = std::fs::read_dir(&path) {
-        for entry in entries.flatten() {
-          stack.push(entry.path());
-        }
-      }
-    }
-  }
-}
-
-/// Minimal RAII temporary directory guard combining PID + monotonic `AtomicU64`
-/// counter with restrictive `0o700` permissions on Unix and automatic
-/// `std::fs::remove_dir_all` cleanup on `Drop` (including on panic).
-#[derive(Debug)]
-pub struct TempDir(PathBuf);
-
-impl TempDir {
-  pub fn new(label: &str) -> Self {
-    let id = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("cordis-wasm-{label}-{}-{id}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-      use std::os::unix::fs::DirBuilderExt;
-      builder.mode(0o700);
-    }
-    builder.create(&dir).expect("create temp test directory");
-    #[cfg(unix)]
-    {
-      use std::os::unix::fs::PermissionsExt;
-      std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("set temp test directory permissions");
-    }
-    Self(dir)
-  }
-
-  pub fn path(&self) -> &Path {
-    &self.0
-  }
-}
-
-impl Deref for TempDir {
-  type Target = Path;
-
-  fn deref(&self) -> &Self::Target {
-    &self.0
-  }
-}
-
-impl AsRef<Path> for TempDir {
-  fn as_ref(&self) -> &Path {
-    &self.0
-  }
-}
-
-impl AsRef<std::ffi::OsStr> for TempDir {
-  fn as_ref(&self) -> &std::ffi::OsStr {
-    self.0.as_os_str()
-  }
-}
-
-impl Drop for TempDir {
-  fn drop(&mut self) {
-    #[cfg(unix)]
-    restore_writable_permissions_recursively(&self.0);
-    let _ = std::fs::remove_dir_all(&self.0);
-  }
 }
 
 pub fn escape_wat_bytes(bytes: &[u8]) -> String {
@@ -571,6 +489,7 @@ pub fn build_trapping_event_plugin_wasm() -> Vec<u8> {
 static E2E_BUILD_LOCK: Mutex<()> = Mutex::new(());
 static HAS_WASM32_WASIP2: OnceLock<bool> = OnceLock::new();
 static E2E_WASM_PATH: OnceLock<PathBuf> = OnceLock::new();
+static E2E_WASM_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
 
 pub fn has_wasm32_wasip2_target() -> bool {
   *HAS_WASM32_WASIP2.get_or_init(|| {
@@ -618,6 +537,81 @@ pub fn compiled_e2e_guest_wasm() -> PathBuf {
 
   let _ = E2E_WASM_PATH.set(wasm_path.clone());
   wasm_path
+}
+
+#[allow(dead_code)]
+pub fn e2e_guest_wasm_bytes() -> &'static [u8] {
+  E2E_WASM_BYTES.get_or_init(|| std::fs::read(compiled_e2e_guest_wasm()).expect("read compiled e2e_guest wasm"))
+}
+
+// ---------------------------------------------------------------------------
+// Shared TCP mock HTTP server helpers
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+pub async fn spawn_tcp_server<F, Fut>(max_conns: usize, mut handler: F) -> (String, tokio::task::JoinHandle<()>)
+where
+  F: FnMut(usize, tokio::net::TcpStream) -> Fut + Send + 'static,
+  Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+  let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind loopback tcp server");
+  let authority = listener.local_addr().expect("tcp server local_addr").to_string();
+  let task = tokio::spawn(async move {
+    for idx in 0..max_conns {
+      let Ok((sock, _)) = listener.accept().await else { break };
+      handler(idx, sock).await;
+    }
+  });
+  (authority, task)
+}
+
+#[allow(dead_code)]
+pub async fn spawn_tcp_server_concurrent<F, Fut>(max_conns: usize, mut handler: F) -> (String, tokio::task::JoinHandle<()>)
+where
+  F: FnMut(usize, tokio::net::TcpStream) -> Fut + Send + 'static,
+  Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+  let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind loopback tcp server");
+  let authority = listener.local_addr().expect("tcp server local_addr").to_string();
+  let task = tokio::spawn(async move {
+    let mut conns = Vec::with_capacity(max_conns);
+    for idx in 0..max_conns {
+      let Ok((sock, _)) = listener.accept().await else { break };
+      conns.push(tokio::spawn(handler(idx, sock)));
+    }
+    for conn in conns {
+      let _ = conn.await;
+    }
+  });
+  (authority, task)
+}
+
+#[allow(dead_code)]
+pub async fn spawn_static_http_server(max_conns: usize, response: &'static [u8]) -> (String, tokio::task::JoinHandle<()>) {
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  spawn_tcp_server(max_conns, move |_, mut sock| async move {
+    let mut buf = [0u8; 1024];
+    let _ = sock.read(&mut buf).await;
+    let _ = sock.write_all(response).await;
+    let _ = sock.shutdown().await;
+  })
+  .await
+}
+
+#[allow(dead_code)]
+pub async fn read_http_headers(sock: &mut tokio::net::TcpStream) -> (Vec<u8>, usize) {
+  use tokio::io::AsyncReadExt;
+  let mut raw = Vec::new();
+  let mut buf = [0u8; 4096];
+  let header_end = loop {
+    let n = sock.read(&mut buf).await.expect("read headers");
+    assert!(n > 0, "unexpected eof reading headers");
+    raw.extend_from_slice(&buf[..n]);
+    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+      break pos + 4;
+    }
+  };
+  (raw, header_end)
 }
 
 /// Deterministically polls `fut` once on the current task, returning `Some(output)` if ready

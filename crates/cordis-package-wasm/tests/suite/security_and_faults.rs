@@ -387,7 +387,8 @@ async fn isolates_epoch_abort_between_concurrent_plugins_and_runs_dispose() {
 
   tokio::time::timeout(Duration::from_secs(3), spin_fiber.dispose()).await.unwrap().unwrap();
   tokio::time::timeout(Duration::from_secs(2), spin_task).await.unwrap().unwrap();
-  assert!(spin_slot.lock().await.take().unwrap().is_err());
+  let spin_err = spin_slot.lock().await.take().unwrap().unwrap_err();
+  assert!(matches!(spin_err, WasmHostError::Plugin { .. }) || spin_err.to_string().contains("epoch") || spin_err.to_string().contains("disposed"), "unexpected spin error: {spin_err}");
 
   sibling_release.notify_one();
   let decoded: String = decode_postcard(&tokio::time::timeout(Duration::from_secs(2), sib_task).await.unwrap().unwrap().unwrap()).unwrap();
@@ -770,7 +771,11 @@ async fn wasi_stdio_forwarding_trap_excerpts_caps_env_args_clocks_and_linker_iso
       r#"(component (import "wasi:sockets/network@0.2.0" (instance $t (export "network" (type $n (sub resource))))) (alias export $t "network" (type $nt)) (import "wasi:sockets/instance-network@0.2.0" (instance $p (export "network" (type $na (eq $nt))) (export "instance-network" (func (result (own $na)))))))"#,
     ),
   ] {
-    assert!(compile_bytes(&loader, name, wat::parse_str(wat).unwrap(), CompileOptions::default()).await.is_err());
+    let err = compile_bytes(&loader, name, wat::parse_str(wat).unwrap(), CompileOptions::default()).await.err().expect("expected selective linker rejection");
+    assert!(
+      matches!(&err, WasmHostError::Plugin { source, .. } if matches!(source.as_ref(), WasmHostError::Wasmtime(_) | WasmHostError::InvalidArtifact { .. })),
+      "unexpected linker error for {name}: {err:?}"
+    );
   }
 }
 
@@ -914,7 +919,7 @@ async fn confinement_symlinks_trust_store_and_fs_root_validation() {
 
   let loader = default_loader().with_module_root(&dir);
   compile_file(&loader, real_wasm.clone(), CompileOptions::default()).await.unwrap();
-  assert!(compile_file(&loader, dir_fake, CompileOptions::default()).await.is_err());
+  assert!(matches!(compile_file(&loader, dir_fake, CompileOptions::default()).await, Err(WasmHostError::Io { .. } | WasmHostError::CapabilityDenied(_))));
 
   // TrustStore::load_from_path bounds & read_regular_file_bounded_io.
   let oversized_len = TrustStore::DEFAULT_MAX_TRUST_STORE_FILE_BYTES + 1;
@@ -946,7 +951,7 @@ async fn confinement_symlinks_trust_store_and_fs_root_validation() {
   {
     let sym_wasm = dir.join("symlink.wasm");
     symlink(&real_wasm, &sym_wasm).unwrap();
-    assert!(compile_file(&loader, sym_wasm, CompileOptions::default()).await.is_err());
+    assert!(matches!(compile_file(&loader, sym_wasm, CompileOptions::default()).await, Err(WasmHostError::CapabilityDenied(_))));
     let sym_small = dir.join("small.link");
     symlink(&small, &sym_small).unwrap();
     assert!(matches!(read_regular_file_bounded_io(&sym_small, 64), Err(WasmHostError::Io { .. })));
@@ -982,7 +987,7 @@ async fn confinement_symlinks_trust_store_and_fs_root_validation() {
     symlink(&other_sig, wasm_signature_sidecar_path(&siglink_wasm)).unwrap();
     assert!(matches!(compile_file(&conf, sym_root.join("plugins/siglink.wasm"), CompileOptions::default()).await.err().unwrap(), WasmHostError::CapabilityDenied(_)));
     let unconf_signed = trusted_loader(&kp);
-    assert!(compile_file(&unconf_signed, siglink_wasm, CompileOptions::default()).await.is_err());
+    assert!(matches!(compile_file(&unconf_signed, siglink_wasm, CompileOptions::default()).await, Err(WasmHostError::Io { .. } | WasmHostError::CapabilityDenied(_))));
 
     let sym_sub = real_root.join("sym-plugins");
     symlink(&real_sub, &sym_sub).unwrap();
@@ -999,11 +1004,11 @@ async fn confinement_symlinks_trust_store_and_fs_root_validation() {
     compile_file(&unconf, via_dotdot.clone(), CompileOptions::default()).await.unwrap();
     assert_eq!(load_wasm_sidecar_manifest(&via_sym).unwrap().unwrap().1.name, "sidecar-plugin");
     assert_eq!(load_wasm_sidecar_manifest(&via_dotdot).unwrap().unwrap().1.name, "sidecar-plugin");
-    assert!(compile_file(&unconf, in_link, CompileOptions::default()).await.is_err());
+    assert!(matches!(compile_file(&unconf, in_link, CompileOptions::default()).await, Err(WasmHostError::Io { .. } | WasmHostError::CapabilityDenied(_))));
     let sym_sc_wasm = real_sub.join("sym-sc.wasm");
     std::fs::write(&sym_sc_wasm, &wasm).unwrap();
     symlink(&sidecar_path, real_sub.join("sym-sc.wasm.postcard")).unwrap();
-    assert!(load_wasm_sidecar_manifest(&sym_sc_wasm).is_err());
+    assert!(matches!(load_wasm_sidecar_manifest(&sym_sc_wasm), Err(WasmHostError::InvalidManifest(_))));
 
     // TrustStore rejects symlinked ancestors, symlinked dirs (with/without trailing slash), and symlinked keys.
     let key_bytes = TrustStore::new().with_key(kp.public_key().clone()).to_postcard().unwrap();
@@ -1038,7 +1043,7 @@ async fn confinement_symlinks_trust_store_and_fs_root_validation() {
 
   let no_root = default_loader().with_allowed_inject(["fs_probe"]);
   assert_eq!(no_root.resolve_manifest_fs_root(&WasmPluginManifest::new("p").with_fs_root("data/sub")).unwrap(), None);
-  assert!(no_root.resolve_manifest_fs_root(&WasmPluginManifest::new("p").with_fs_root("../escape")).is_err());
+  assert!(matches!(no_root.resolve_manifest_fs_root(&WasmPluginManifest::new("p").with_fs_root("../escape")), Err(WasmHostError::CapabilityDenied(_))));
   let data_l = default_loader().with_allowed_inject(["fs_probe"]).with_fs_root("./data/").unwrap();
   assert_eq!(data_l.resolve_manifest_fs_root(&WasmPluginManifest::new("p")).unwrap(), None);
   assert_eq!(data_l.resolve_manifest_fs_root(&WasmPluginManifest::new("p").with_fs_root("data//sub/.")).unwrap().as_deref(), Some("data/sub"));
@@ -1118,8 +1123,8 @@ async fn capability_clamping_allowlist_passthrough_and_per_plugin_ceilings() {
   // Invalid loader WASI policy rejected in into_component (manifest & manifest-less).
   let bad_wasi_l = default_loader().with_wasi_policy(WasmWasiPolicy::default().with_env("", "bad"));
   let c_bad_wasi = compile_bytes(&bad_wasi_l, "wasi-bad", build_plugin(1), CompileOptions::default()).await.unwrap();
-  assert!(bad_wasi_l.into_component(c_bad_wasi.clone(), ComponentOptions::default()).is_err());
-  assert!(bad_wasi_l.into_component(c_bad_wasi, ComponentOptions { manifest: Some(WasmPluginManifest::new("wasi-bad")), ..Default::default() }).is_err());
+  assert!(matches!(bad_wasi_l.into_component(c_bad_wasi.clone(), ComponentOptions::default()), Err(WasmHostError::InvalidManifest(_))));
+  assert!(matches!(bad_wasi_l.into_component(c_bad_wasi, ComponentOptions { manifest: Some(WasmPluginManifest::new("wasi-bad")), ..Default::default() }), Err(WasmHostError::InvalidManifest(_))));
 
   // 2. All 7 capability dimensions clamped under Allowlist, untrusted/trusted TrustGatedPassthrough, & runtime enforcement.
   let full_m = WasmPluginManifest::new("all-seven")
@@ -1162,15 +1167,22 @@ async fn capability_clamping_allowlist_passthrough_and_per_plugin_ceilings() {
     .provide_named(
       "cap_probe",
       Arc::new(WasmRpcService::new_sync_with_context("cap_probe", move |c, _, _| {
-        assert!(c.check_event_capability("evt:shared").is_ok() && c.check_event_capability("evt:escalated").is_err() && c.check_event_capability("evt:loader_only").is_err());
-        assert!(c.check_env_key("ENV_SHARED").is_ok() && c.check_env_key("ENV_ESC").is_err());
-        assert!(c.check_kv_store("kv_shared").is_ok() && c.check_kv_store("kv_esc").is_err());
-        assert!(c.check_variable("var_shared").is_ok() && c.check_variable("var_esc").is_err());
-        assert!(
-          c.check_outbound_host(&Url::parse("https://api.example.com/ok").unwrap()).is_ok()
-            && c.check_outbound_host(&Url::parse("http://api.example.com/no").unwrap()).is_err()
-            && c.check_outbound_host(&Url::parse("https://evil.org/").unwrap()).is_err()
-        );
+        assert!(c.check_event_capability("evt:shared").is_ok());
+        for err in [
+          c.check_event_capability("evt:escalated").unwrap_err(),
+          c.check_event_capability("evt:loader_only").unwrap_err(),
+          c.check_env_key("ENV_ESC").unwrap_err(),
+          c.check_kv_store("kv_esc").unwrap_err(),
+          c.check_variable("var_esc").unwrap_err(),
+          c.check_outbound_host(&Url::parse("http://api.example.com/no").unwrap()).unwrap_err(),
+          c.check_outbound_host(&Url::parse("https://evil.org/").unwrap()).unwrap_err(),
+        ] {
+          assert!(err.contains("not allowed") || err.contains("denied") || err.contains("allowlist") || err.contains("permitted"), "unexpected capability error: {err}");
+        }
+        assert!(c.check_env_key("ENV_SHARED").is_ok());
+        assert!(c.check_kv_store("kv_shared").is_ok());
+        assert!(c.check_variable("var_shared").is_ok());
+        assert!(c.check_outbound_host(&Url::parse("https://api.example.com/ok").unwrap()).is_ok());
         pcb.store(true, Ordering::SeqCst);
         Ok(Vec::new())
       })),
@@ -1214,10 +1226,12 @@ async fn capability_clamping_allowlist_passthrough_and_per_plugin_ceilings() {
   assert!(!pass_l.resolve_manifest_inject(&untrusted_m).contains("svc_denied"));
   assert!(!pass_l.resolve_manifest_inject(&revoked_m).contains("svc_denied"));
   let c_uns = compile_bytes(&pass_l, "all-seven", wasm.clone(), CompileOptions::default()).await.unwrap();
-  for bad_m in [&untrusted_m, &forged_m, &revoked_m] {
-    assert!(compile_bytes(&pass_l, &bad_m.name, wasm.clone(), opts_manifest(bad_m.clone())).await.is_err());
-    assert!(pass_l.into_component(c_uns.clone(), ComponentOptions { manifest: Some(bad_m.clone()), ..Default::default() }).is_err());
-  }
+  assert!(matches!(compile_bytes(&pass_l, &untrusted_m.name, wasm.clone(), opts_manifest(untrusted_m.clone())).await, Err(WasmHostError::UntrustedKey { .. })));
+  assert!(matches!(pass_l.into_component(c_uns.clone(), ComponentOptions { manifest: Some(untrusted_m), ..Default::default() }), Err(WasmHostError::UntrustedKey { .. })));
+  assert!(matches!(compile_bytes(&pass_l, &forged_m.name, wasm.clone(), opts_manifest(forged_m.clone())).await, Err(WasmHostError::InvalidSignature { .. })));
+  assert!(matches!(pass_l.into_component(c_uns.clone(), ComponentOptions { manifest: Some(forged_m), ..Default::default() }), Err(WasmHostError::InvalidSignature { .. })));
+  assert!(matches!(compile_bytes(&pass_l, &revoked_m.name, wasm.clone(), opts_manifest(revoked_m.clone())).await, Err(WasmHostError::RevokedKey { .. })));
+  assert!(matches!(pass_l.into_component(c_uns.clone(), ComponentOptions { manifest: Some(revoked_m), ..Default::default() }), Err(WasmHostError::RevokedKey { .. })));
   let c_tr = compile_bytes(&pass_l, &trusted_m.name, wasm, opts_manifest(trusted_m.clone())).await.unwrap();
   assert!(pass_l.into_component(c_tr, ComponentOptions { manifest: Some(trusted_m), ..Default::default() }).is_ok());
 

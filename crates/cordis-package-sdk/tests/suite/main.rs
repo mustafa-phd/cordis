@@ -117,8 +117,8 @@ pub(crate) mod common {
     dispatch_typed(SERVICE_SERVER, rpc::server::METHOD_STREAM_CLOSE, &HttpStreamRouteCloseRequest { stream_id })
   }
 
-  pub(crate) fn assert_unsupported<T: std::fmt::Debug>(res: Result<T, String>) {
-    assert_eq!(res.unwrap_err(), UNSUPPORTED_HOST_MSG);
+  pub(crate) fn assert_unsupported<T: std::fmt::Debug, E: std::fmt::Display>(res: Result<T, E>) {
+    assert_eq!(res.unwrap_err().to_string(), UNSUPPORTED_HOST_MSG);
   }
 }
 

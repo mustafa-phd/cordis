@@ -23,8 +23,8 @@ fn local_callbacks_o1_routing_reentrancy_and_disposers() {
   let _guard = ResetGuard::new();
 
   // Default CordisPlugin::on_call dispatches local callbacks without host::provide.
-  assert!(provide(SERVICE_SERVER, |_, _| Ok(Vec::new())).is_err());
-  assert!(provide(SERVICE_SSR, |_, _| Ok(Vec::new())).is_err());
+  assert_unsupported(provide(SERVICE_SERVER, |_, _| Ok(Vec::new())));
+  assert_unsupported(provide(SERVICE_SSR, |_, _| Ok(Vec::new())));
 
   struct DefaultCallPlugin;
   impl CordisPlugin for DefaultCallPlugin {
@@ -58,7 +58,8 @@ fn local_callbacks_o1_routing_reentrancy_and_disposers() {
   assert_eq!(dispatch_typed::<u32, u32>(SERVICE_SERVER, "outer", &5).unwrap(), 12);
 
   // Bad payload, error propagation, self-unregister, and self-replacement.
-  assert!(dispatch_call(SERVICE_SERVER, "route_0", &[0xFF; 6]).is_err());
+  let bad_payload_err = dispatch_call(SERVICE_SERVER, "route_0", &[0xFF; 6]).unwrap_err();
+  assert!(bad_payload_err.contains("postcard") || bad_payload_err.contains("deserialize") || bad_payload_err.contains("varint"), "unexpected decode error: {bad_payload_err}");
   register_callback(SERVICE_SERVER, "fail", |_: ()| -> Result<(), String> { Err("boom".into()) });
   assert_eq!(dispatch_typed::<(), ()>(SERVICE_SERVER, "fail", &()).unwrap_err(), "boom");
 
@@ -67,7 +68,7 @@ fn local_callbacks_o1_routing_reentrancy_and_disposers() {
     Ok(7u32)
   });
   assert_eq!(dispatch_typed::<(), u32>(SERVICE_SERVER, "once", &()).unwrap(), 7);
-  assert!(dispatch_typed::<(), u32>(SERVICE_SERVER, "once", &()).is_err());
+  assert!(dispatch_typed::<(), u32>(SERVICE_SERVER, "once", &()).unwrap_err().contains("once"));
 
   register_callback(SERVICE_SERVER, "swap", |_: ()| {
     register_callback(SERVICE_SERVER, "swap", |_: ()| Ok(2u32));
@@ -86,8 +87,8 @@ fn local_callbacks_o1_routing_reentrancy_and_disposers() {
   }
   DefaultCallPlugin::dispose();
   assert_eq!(*order.lock().unwrap(), vec![2, 1]);
-  assert!(dispatch_call(SERVICE_SERVER, "route_0", &encode(&1u32).unwrap()).is_err());
-  assert!(dispatch_call(SERVICE_SSR, "route_1", &encode(&1u32).unwrap()).is_err());
+  assert!(dispatch_call(SERVICE_SERVER, "route_0", &encode(&1u32).unwrap()).unwrap_err().contains("route_0"));
+  assert!(dispatch_call(SERVICE_SSR, "route_1", &encode(&1u32).unwrap()).unwrap_err().contains("route_1"));
   run_disposers();
   assert_eq!(*order.lock().unwrap(), vec![2, 1]);
 }
@@ -114,8 +115,8 @@ fn typed_server_and_ssr_callbacks_streaming_and_cleanup() {
   assert_eq!(dispatch_http("route:echo", &fail_req).unwrap_err(), "simulated failure");
   let mut trailing = encode(&req).unwrap();
   trailing.push(0xFF);
-  assert!(dispatch_call(SERVICE_SERVER, "route:echo", &trailing).is_err());
-  assert!(rpc::server::off_route("route:echo") && !rpc::server::off_route("route:echo") && dispatch_http("route:echo", &req).is_err());
+  assert!(dispatch_call(SERVICE_SERVER, "route:echo", &trailing).unwrap_err().contains("trailing"));
+  assert!(rpc::server::off_route("route:echo") && !rpc::server::off_route("route:echo") && dispatch_http("route:echo", &req).unwrap_err().contains("route:echo"));
 
   // Manual streaming route + chunk pull + close callbacks.
   let streams: Arc<Mutex<BTreeMap<u64, Vec<Vec<u8>>>>> = Arc::new(Mutex::new(BTreeMap::new()));
@@ -147,7 +148,7 @@ fn typed_server_and_ssr_callbacks_streaming_and_cleanup() {
   assert_eq!((p2.chunk.as_slice(), p2.eof), (b"chunk-2".as_slice(), true));
   assert!(close_stream(77).unwrap().closed);
   assert_eq!(*closed.lock().unwrap(), vec![77]);
-  assert!(rpc::server::off_stream_chunk() && !rpc::server::off_stream_chunk() && pull_chunk(77, None).is_err());
+  assert!(rpc::server::off_stream_chunk() && !rpc::server::off_stream_chunk() && pull_chunk(77, None).unwrap_err().contains(rpc::server::METHOD_STREAM_CHUNK));
   assert!(!close_stream(77).unwrap().closed);
   assert!(rpc::server::off_stream_close() && rpc::server::off_route("route:stream"));
 
@@ -440,7 +441,7 @@ fn cordis_plugin_macros_and_service_router_contract() {
   assert_eq!(resp.body, b"hello, /world");
   TraitPlugin::on_event("noop", b"").unwrap();
   TraitPlugin::dispose();
-  assert!(TraitPlugin::on_call(SERVICE_SERVER, "greet", &encode(&make_http_request("GET", "/world")).unwrap()).is_err());
+  assert!(TraitPlugin::on_call(SERVICE_SERVER, "greet", &encode(&make_http_request("GET", "/world")).unwrap()).unwrap_err().contains("greet"));
 
   // Custom overrides + unit config + plugin! macro (success & failure).
   struct CustomPlugin;
@@ -473,7 +474,7 @@ fn cordis_plugin_macros_and_service_router_contract() {
       let payload = encode(&("hero", b"".as_slice())).unwrap();
       assert_eq!(decode::<String>(&__CordisFnPlugin::on_call(SERVICE_SSR, "fn.slot", &payload).unwrap()).unwrap(), "hi:hero");
       __CordisFnPlugin::dispose();
-      assert!(__CordisFnPlugin::on_call(SERVICE_SSR, "fn.slot", &payload).is_err());
+      assert!(__CordisFnPlugin::on_call(SERVICE_SSR, "fn.slot", &payload).unwrap_err().contains("fn.slot"));
     }
   }
   mod fn_plugin_err {
@@ -507,7 +508,8 @@ fn cordis_plugin_macros_and_service_router_contract() {
   assert_eq!(router.dispatch("echo", b"cordis").unwrap(), b"sidroc");
   assert_eq!(decode::<u32>(&router.dispatch("rep", &encode(&4u32).unwrap()).unwrap()).unwrap(), 40);
   assert!(router.dispatch("missing_op", b"").unwrap_err().contains("missing_op"));
-  assert!(router.dispatch("add", &[0xFF; 6]).is_err());
+  let bad_router_err = router.dispatch("add", &[0xFF; 6]).unwrap_err();
+  assert!(bad_router_err.contains("postcard") || bad_router_err.contains("deserialize") || bad_router_err.contains("varint"), "unexpected decode error: {bad_router_err}");
   assert_eq!(ServiceRouter::new().method("ping", |_: ()| Ok(1u8)).register("math.svc").unwrap_err(), GuestError::Host(UNSUPPORTED_HOST_MSG.into()));
 }
 
