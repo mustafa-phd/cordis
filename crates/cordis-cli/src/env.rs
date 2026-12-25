@@ -604,6 +604,19 @@ impl FileReader for ExplicitCliEnvReader {
     read_bounded_regular_file(&full, &full, DEFAULT_MAX_ENV_FILE_BYTES)
   }
 }
+pub fn extract_process_env(loaded: &LoadedEnv) -> BTreeMap<String, String> {
+  loaded.env.as_map().iter().filter(|(k, _)| loaded.sources.get(*k) == Some(&EnvValueSource::ProcessEnv)).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub fn resolve_base_process_env(process_env: Option<&BTreeMap<String, String>>, cli_env: Option<&CliEnvResult>) -> BTreeMap<String, String> {
+  if let Some(penv) = process_env {
+    penv.clone()
+  } else if let Some(env) = cli_env {
+    extract_process_env(&env.loaded)
+  } else {
+    std::env::vars().collect()
+  }
+}
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub fn load_cli_env_for_config(config_path: &str, opts: &EnvLoadOptions, penv: Option<&BTreeMap<String, String>>) -> Result<CliEnvResult, EnvError> {
   let owned;
