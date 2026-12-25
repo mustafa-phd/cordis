@@ -34,7 +34,7 @@ pub_structs! {
   pub struct ResolvedConfig { value: ConfigValue, mode: String, file_origins: OriginMap, env_origins: OriginMap }
 }
 priv_structs! {
-  struct DeclPosIndex { exact: HashMap<String, Vec<PathSegment>>, lower: HashMap<String, Vec<PathSegment>>, server_pos: Option<Vec<PathSegment>> }
+  struct DeclPosIndex { positions: Vec<Vec<PathSegment>>, exact: HashMap<String, usize>, lower: HashMap<String, usize>, server_pos: Option<usize> }
 }
 pub fn normalize_config_keys(v: &ConfigValue) -> ConfigValue {
   match v {
@@ -281,38 +281,59 @@ pub fn coerce_env_scalar(raw: &str) -> ConfigValue {
 }
 impl DeclPosIndex {
   fn build(items: &[ConfigValue], prefix: &[PathSegment]) -> Self {
-    let mut idx = Self { exact: HashMap::with_capacity(items.len()), lower: HashMap::with_capacity(items.len()), server_pos: None };
-    idx.visit(items, prefix);
+    let mut idx = Self { positions: Vec::with_capacity(items.len()), exact: HashMap::with_capacity(items.len()), lower: HashMap::new(), server_pos: None };
+    let mut cur = Vec::with_capacity(prefix.len() + 4);
+    cur.extend_from_slice(prefix);
+    idx.visit(items, &mut cur);
     idx
   }
-  fn visit(&mut self, items: &[ConfigValue], prefix: &[PathSegment]) {
+  fn visit(&mut self, items: &[ConfigValue], cur: &mut Vec<PathSegment>) {
     for (i, item) in items.iter().enumerate() {
-      let mut cur = Vec::with_capacity(prefix.len() + 2);
-      cur.extend_from_slice(prefix);
       cur.push(PathSegment::Index(i));
+      let mut slot: Option<usize> = None;
+      let mut ensure_slot = |positions: &mut Vec<Vec<PathSegment>>, cur: &Vec<PathSegment>| -> usize {
+        *slot.get_or_insert_with(|| {
+          let idx = positions.len();
+          positions.push(cur.clone());
+          idx
+        })
+      };
       if self.server_pos.is_none() && item.spec_name() == Some("@cordisjs/server") {
-        self.server_pos = Some(cur.clone());
+        self.server_pos = Some(ensure_slot(&mut self.positions, cur));
       }
-      if let Some(id) = item.spec_id() {
-        self.exact.entry(id.to_owned()).or_insert_with(|| cur.clone());
-        self.lower.entry(id.to_ascii_lowercase()).or_insert_with(|| cur.clone());
+      if let Some(id) = item.spec_id()
+        && !self.exact.contains_key(id)
+      {
+        let pos_idx = ensure_slot(&mut self.positions, cur);
+        self.exact.insert(id.to_owned(), pos_idx);
+        if id.bytes().any(|b| b.is_ascii_uppercase()) {
+          self.lower.entry(id.to_ascii_lowercase()).or_insert(pos_idx);
+        }
       }
       if let Some(members) = group_members(item) {
         cur.push(PathSegment::Key("config".to_owned()));
-        self.visit(members, &cur);
+        self.visit(members, cur);
+        cur.pop();
       }
+      cur.pop();
     }
   }
   fn get_exact(&self, id: &str) -> Option<&[PathSegment]> {
-    self.exact.get(id).map(Vec::as_slice)
+    self.exact.get(id).map(|&i| self.positions[i].as_slice())
   }
   fn get_ci(&self, id: &str) -> Option<&[PathSegment]> {
-    self
-      .exact
-      .get(id)
-      .or_else(|| self.lower.get(&id.to_ascii_lowercase()))
-      .or_else(|| (id.eq_ignore_ascii_case("server") || id.eq_ignore_ascii_case("@cordisjs/server")).then_some(self.server_pos.as_ref()).flatten())
-      .map(Vec::as_slice)
+    if let Some(&i) = self.exact.get(id) {
+      return Some(self.positions[i].as_slice());
+    }
+    if id.bytes().any(|b| b.is_ascii_uppercase()) {
+      let low = id.to_ascii_lowercase();
+      if let Some(&i) = self.exact.get(&low).or_else(|| self.lower.get(&low)) {
+        return Some(self.positions[i].as_slice());
+      }
+    } else if let Some(&i) = self.lower.get(id) {
+      return Some(self.positions[i].as_slice());
+    }
+    (id.eq_ignore_ascii_case("server") || id.eq_ignore_ascii_case("@cordisjs/server")).then_some(self.server_pos).flatten().map(|i| self.positions[i].as_slice())
   }
 }
 pub struct OriginTrack<'a> {
@@ -324,17 +345,23 @@ pub struct OriginTrack<'a> {
 /// Scans `env` in a single linear pass (no regex) for variables matching `prefix`
 /// and binds coerced scalar values into matching declarations in `items`.
 pub fn bind_prefixed_env(items: &mut [ConfigValue], env: &HashMap<String, String>, prefix: &str, separator: &str) -> Vec<(String, String)> {
-  if prefix.is_empty() || env.is_empty() || items.is_empty() {
+  if env.is_empty() {
+    return Vec::new();
+  }
+  bind_prefixed_env_iter(items, env.iter().map(|(k, v)| (k.as_str(), v.as_str())), prefix, separator)
+}
+
+fn bind_prefixed_env_iter<'a>(items: &mut [ConfigValue], env: impl Iterator<Item = (&'a str, &'a str)>, prefix: &str, separator: &str) -> Vec<(String, String)> {
+  if prefix.is_empty() || items.is_empty() {
     return Vec::new();
   }
   let sep = if separator.is_empty() { DEFAULT_ENV_SEPARATOR } else { separator };
   let prefix_has_sep = prefix.ends_with(sep);
   let mut matches: Vec<(&str, &str, &str)> = env
-    .iter()
     .filter_map(|(k, v)| {
       let after = k.strip_prefix(prefix)?;
       let rest = if prefix_has_sep { after } else { after.strip_prefix(sep)? };
-      (!rest.is_empty() && !rest.contains('\0')).then_some((k.as_str(), rest, v.as_str()))
+      (!rest.is_empty() && !rest.contains('\0')).then_some((k, rest, v))
     })
     .collect();
   matches.sort_unstable_by_key(|(k, _, _)| *k);
@@ -343,8 +370,10 @@ pub fn bind_prefixed_env(items: &mut [ConfigValue], env: &HashMap<String, String
   }
   let index = DeclPosIndex::build(items, &[]);
   let mut applied = Vec::with_capacity(matches.len());
+  let mut segs: Vec<&str> = Vec::with_capacity(6);
   for (env_var, rest, raw_val) in matches {
-    let segs: Vec<&str> = rest.split(sep).collect();
+    segs.clear();
+    segs.extend(rest.split(sep));
     if segs.len() < 2 || segs.iter().any(|s| s.is_empty()) || segs[1].eq_ignore_ascii_case("id") {
       continue;
     }
@@ -519,32 +548,28 @@ fn interpolate_walk<E: EnvLookup>(
       }
       ConfigValue::String(resolved)
     }
-    ConfigValue::Array(items) => ConfigValue::Array(
-      items
-        .iter()
-        .enumerate()
-        .map(|(idx, item)| {
-          path.push(PathSegment::Index(idx));
-          let val = interpolate_walk(item, env, path, issues, pos_vars.as_deref_mut(), depth + 1);
-          path.pop();
-          val
-        })
-        .collect(),
-    ),
-    ConfigValue::Object(entries) => ConfigValue::object(
-      entries
-        .iter()
-        .map(|(k, v)| {
-          path.push(PathSegment::Key(k.clone()));
-          let val = interpolate_walk(v, env, path, issues, pos_vars.as_deref_mut(), depth + 1);
-          let key = match path.pop() {
-            Some(PathSegment::Key(k)) => k,
-            _ => k.clone(),
-          };
-          (key, val)
-        })
-        .collect::<Vec<_>>(),
-    ),
+    ConfigValue::Array(items) => {
+      let mut out = Vec::with_capacity(items.len());
+      for (idx, item) in items.iter().enumerate() {
+        path.push(PathSegment::Index(idx));
+        out.push(interpolate_walk(item, env, path, issues, pos_vars.as_deref_mut(), depth + 1));
+        path.pop();
+      }
+      ConfigValue::Array(out)
+    }
+    ConfigValue::Object(entries) => {
+      let mut obj = ConfigObject::new();
+      for (k, v) in entries {
+        path.push(PathSegment::Key(k.clone()));
+        let val = interpolate_walk(v, env, path, issues, pos_vars.as_deref_mut(), depth + 1);
+        let key = match path.pop() {
+          Some(PathSegment::Key(k)) => k,
+          _ => k.clone(),
+        };
+        obj.insert(key, val);
+      }
+      ConfigValue::Object(obj)
+    }
     _ => v.clone(),
   }
 }
@@ -754,24 +779,42 @@ fn find_array_element<'a>(xs: &'a [ConfigValue], seg: &str) -> Option<(usize, &'
 }
 
 pub(crate) fn collect_diff_leaf_refs<'a>(v: &'a ConfigValue, prefix: &str, pos: &mut Vec<PathSegment>, out: &mut Vec<DiffLeafRef<'a>>) {
-  let next_p = |seg: &str| if prefix.is_empty() { seg.to_owned() } else { format!("{prefix}.{seg}") };
+  let mut buf = String::with_capacity(prefix.len() + 64);
+  buf.push_str(prefix);
+  collect_diff_leaf_refs_buf(v, &mut buf, pos, out);
+}
+
+fn collect_diff_leaf_refs_buf<'a>(v: &'a ConfigValue, prefix: &mut String, pos: &mut Vec<PathSegment>, out: &mut Vec<DiffLeafRef<'a>>) {
   match v {
     ConfigValue::Object(es) if !es.is_empty() => {
+      let saved = prefix.len();
       for (k, val) in es {
+        if saved > 0 {
+          prefix.push('.');
+        }
+        prefix.push_str(k);
         pos.push(PathSegment::Key(k.clone()));
-        collect_diff_leaf_refs(val, &next_p(k), pos, out);
+        collect_diff_leaf_refs_buf(val, prefix, pos, out);
         pos.pop();
+        prefix.truncate(saved);
       }
     }
     ConfigValue::Array(xs) if !xs.is_empty() => {
       let counts = array_spec_id_counts(xs);
+      let saved = prefix.len();
       for (i, val) in xs.iter().enumerate() {
+        if saved > 0 {
+          prefix.push('.');
+        }
+        let seg = array_semantic_segment(val, i, xs.len(), &counts);
+        prefix.push_str(&seg);
         pos.push(PathSegment::Index(i));
-        collect_diff_leaf_refs(val, &next_p(&array_semantic_segment(val, i, xs.len(), &counts)), pos, out);
+        collect_diff_leaf_refs_buf(val, prefix, pos, out);
         pos.pop();
+        prefix.truncate(saved);
       }
     }
-    other if !prefix.is_empty() => out.push(DiffLeafRef { path: prefix.to_owned(), positional_path: pos.clone(), value: other }),
+    other if !prefix.is_empty() => out.push(DiffLeafRef { path: prefix.clone(), positional_path: pos.clone(), value: other }),
     _ => {}
   }
 }
@@ -800,9 +843,9 @@ fn format_env_source(src: &EnvValueSource) -> String {
 }
 
 fn apply_prefixed_env_to_items(
-  items: &mut [ConfigValue], env_map: &HashMap<String, String>, prefix: &str, sources: &BTreeMap<String, EnvValueSource>, root_prefix: &[PathSegment], env_origins: &mut OriginMap,
+  items: &mut [ConfigValue], env_map: &BTreeMap<String, String>, prefix: &str, sources: &BTreeMap<String, EnvValueSource>, root_prefix: &[PathSegment], env_origins: &mut OriginMap,
 ) {
-  let bound = bind_prefixed_env(items, env_map, prefix, DEFAULT_ENV_SEPARATOR);
+  let bound = bind_prefixed_env_iter(items, env_map.iter().map(|(k, v)| (k.as_str(), v.as_str())), prefix, DEFAULT_ENV_SEPARATOR);
   if bound.is_empty() {
     return;
   }
@@ -852,11 +895,10 @@ pub(crate) fn apply_env_and_overrides_to_value(
       _ => None,
     };
     if let Some((items, root_seg)) = target {
-      let env_hash: HashMap<String, String> = env_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
       if let Some(sources) = env_sources {
-        apply_prefixed_env_to_items(items, &env_hash, prefix, sources, root_seg.as_slice(), &mut env_origins);
+        apply_prefixed_env_to_items(items, env_map, prefix, sources, root_seg.as_slice(), &mut env_origins);
       } else {
-        let _ = bind_prefixed_env(items, &env_hash, prefix, env_separator);
+        let _ = bind_prefixed_env_iter(items, env_map.iter().map(|(k, v)| (k.as_str(), v.as_str())), prefix, env_separator);
       }
     }
   }

@@ -14,11 +14,34 @@ const MAX_CRON_ERROR_BYTES: usize = 4096;
 const DOM_WILD: u8 = 1;
 const DOW_WILD: u8 = 2;
 const DOM_LW: u8 = 4;
-const MONTHS: [[u8; 3]; 12] = [*b"JAN", *b"FEB", *b"MAR", *b"APR", *b"MAY", *b"JUN", *b"JUL", *b"AUG", *b"SEP", *b"OCT", *b"NOV", *b"DEC"];
-const DAYS: [[u8; 3]; 7] = [*b"SUN", *b"MON", *b"TUE", *b"WED", *b"THU", *b"FRI", *b"SAT"];
+const ALL_DAYS_WILD: u8 = DOM_WILD | DOW_WILD;
+const ALL_MONTHS_MASK: u16 = 0x1FFE; // bits 1..=12
 const MAX_D: [u8; 12] = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 const PRESETS: [(&str, &str); 7] =
   [("yearly", "0 0 0 1 1 *"), ("annually", "0 0 0 1 1 *"), ("monthly", "0 0 0 1 * *"), ("weekly", "0 0 0 * * 0"), ("daily", "0 0 0 * * *"), ("midnight", "0 0 0 * * *"), ("hourly", "0 0 * * * *")];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldKind {
+  Second,
+  Minute,
+  Hour,
+  Dom,
+  Month,
+  Dow,
+}
+
+impl FieldKind {
+  const fn name(self) -> &'static str {
+    match self {
+      Self::Second => "second",
+      Self::Minute => "minute",
+      Self::Hour => "hour",
+      Self::Dom => "day-of-month",
+      Self::Month => "month",
+      Self::Dow => "day-of-week",
+    }
+  }
+}
 
 fn de_bounded_string<'de, const MAX: usize, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
   let s = String::deserialize(d)?;
@@ -58,6 +81,9 @@ pub struct CronSchedule {
   month: u16,
   dow: [u8; 2], // [exact, last]
   flags: u8,
+  first_sec: u8,
+  first_min: u8,
+  first_hour: u8,
 }
 
 impl CronSchedule {
@@ -77,9 +103,12 @@ impl CronSchedule {
       [Some(s), Some(m), Some(h), Some(d), Some(mo), Some(dw), None] => [s, m, h, d, mo, dw],
       _ => return Err(CronError(format!("expected 5 or 6 cron fields, found {}", expanded.split_whitespace().count()))),
     };
-    let (second, minute) = (parse_mask(s, "second", 0, 59)?, parse_mask(m, "minute", 0, 59)?);
-    let (hour, month) = (parse_mask(h, "hour", 0, 23)? as u32, parse_mask(mo, "month", 1, 12)? as u16);
-    let ((dom, dom_flags), (dow, dow_nth, dow_flags)) = (parse_dom(d)?, parse_dow(dw)?);
+    let second = parse_mask(s, FieldKind::Second, 0, 59)?;
+    let minute = parse_mask(m, FieldKind::Minute, 0, 59)?;
+    let hour = parse_mask(h, FieldKind::Hour, 0, 23)? as u32;
+    let month = parse_mask(mo, FieldKind::Month, 1, 12)? as u16;
+    let (dom, dom_flags) = parse_dom(d)?;
+    let (dow, dow_nth, dow_flags) = parse_dow(dw)?;
     let flags = dom_flags | dow_flags;
     if flags & DOM_WILD == 0
       && flags & DOW_WILD != 0
@@ -87,7 +116,21 @@ impl CronSchedule {
     {
       return Err(CronError("cron month and day-of-month combination can never occur".into()));
     }
-    Ok(Self { expression: trimmed.to_owned(), second, minute, dow_nth, hour, dom, utc_offset_secs: 0, month, dow, flags })
+    Ok(Self {
+      expression: trimmed.to_owned(),
+      second,
+      minute,
+      dow_nth,
+      hour,
+      dom,
+      utc_offset_secs: 0,
+      month,
+      dow,
+      flags,
+      first_sec: second.trailing_zeros() as u8,
+      first_min: minute.trailing_zeros() as u8,
+      first_hour: hour.trailing_zeros() as u8,
+    })
   }
   pub fn parse_with_offset(expr: &str, utc_offset_secs: i32) -> Result<Self, CronError> {
     let mut schedule = Self::parse(expr)?;
@@ -107,38 +150,56 @@ impl CronSchedule {
   pub fn next_utc_millis_after(&self, after_unix_millis: i64) -> Option<i64> {
     self.next_utc_secs_after(after_unix_millis.div_euclid(1_000))?.checked_mul(1_000)
   }
+  #[inline]
+  fn next_hms_same_day(&self, h: u8, m: u8, s: u8) -> Option<(u8, u8, u8)> {
+    let h_ok = (self.hour & (1u32 << h)) != 0;
+    if h_ok {
+      if (self.minute & (1u64 << m)) != 0
+        && let Some(ns) = next_bit(self.second, s)
+      {
+        return Some((h, m, ns));
+      }
+      if let Some(nm) = next_bit(self.minute, m + 1) {
+        return Some((h, nm, self.first_sec));
+      }
+    }
+    next_bit(u64::from(self.hour), h + 1).map(|nh| (nh, self.first_min, self.first_sec))
+  }
   fn next_local_secs_at_or_after(&self, local_secs: i64) -> Option<i64> {
     let (days, h, m, s) = split_local(local_secs);
-    let (fs, fm, fh) = (next_bit(self.second, 0)?, next_bit(self.minute, 0)?, next_bit(self.hour.into(), 0)?);
+    let (fs, fm, fh) = (self.first_sec, self.first_min, self.first_hour);
+    // O(1) calendar-free fast path when all months and all days match.
+    if self.month == ALL_MONTHS_MASK && (self.flags & ALL_DAYS_WILD) == ALL_DAYS_WILD {
+      return if let Some((nh, nm, ns)) = self.next_hms_same_day(h, m, s) { compose_secs(days, nh, nm, ns) } else { compose_secs(days.checked_add(1)?, fh, fm, fs) };
+    }
     let (y0, mon, dom) = civil_from_days(days);
+    let month_start_days = days - i64::from(dom - 1);
     let (sy, sm, sd, cached_dm) = if (self.month & (1 << mon)) != 0 {
-      let dm = self.day_mask(y0, mon);
+      let dm = self.day_mask_with_start(y0, mon, Some(month_start_days));
       if (dm & (1 << dom)) != 0 {
-        let h_ok = (self.hour & (1 << h)) != 0;
-        if let Some((nh, nm, ns)) = (h_ok && (self.minute & (1 << m)) != 0)
-          .then(|| next_bit(self.second, s).map(|ns| (h, m, ns)))
-          .flatten()
-          .or_else(|| h_ok.then(|| next_bit(self.minute, m + 1).map(|nm| (h, nm, fs))).flatten())
-          .or_else(|| next_bit(self.hour.into(), h + 1).map(|nh| (nh, fm, fs)))
-        {
+        if let Some((nh, nm, ns)) = self.next_hms_same_day(h, m, s) {
           return compose_secs(days, nh, nm, ns);
         }
-        if let Some(d) = next_bit(dm.into(), dom + 1) {
-          return compose_secs(days_from_civil(y0, mon, d), fh, fm, fs);
+        if let Some(d) = next_bit(u64::from(dm), dom + 1) {
+          return compose_secs(month_start_days + i64::from(d - 1), fh, fm, fs);
         }
         let (ny, nm) = if mon < 12 { (y0, mon + 1) } else { (y0.checked_add(1)?, 1) };
         (ny, nm, 1, None)
       } else {
-        (y0, mon, dom, Some(dm))
+        if let Some(d) = next_bit(u64::from(dm), dom) {
+          return compose_secs(month_start_days + i64::from(d - 1), fh, fm, fs);
+        }
+        let (ny, nm) = if mon < 12 { (y0, mon + 1) } else { (y0.checked_add(1)?, 1) };
+        (ny, nm, 1, None)
       }
     } else {
       (y0, mon, dom, None)
     };
     for y in sy..=sy.saturating_add(40) {
       let mut mc = if y == sy { sm } else { 1 };
-      while let Some(mo) = next_bit(self.month.into(), mc) {
-        let dm = if y == sy && mo == sm { cached_dm.unwrap_or_else(|| self.day_mask(y, mo)) } else { self.day_mask(y, mo) };
-        if let Some(d) = next_bit(dm.into(), if y == sy && mo == sm { sd } else { 1 }) {
+      while let Some(mo) = next_bit(u64::from(self.month), mc) {
+        let dm = if y == sy && mo == sm { cached_dm.unwrap_or_else(|| self.day_mask_with_start(y, mo, None)) } else { self.day_mask_with_start(y, mo, None) };
+        if let Some(d) = next_bit(u64::from(dm), if y == sy && mo == sm { sd } else { 1 }) {
           return compose_secs(days_from_civil(y, mo, d), fh, fm, fs);
         }
         mc = mo + 1;
@@ -146,13 +207,18 @@ impl CronSchedule {
     }
     None
   }
-  fn day_mask(&self, y: i64, m: u8) -> u32 {
+  fn day_mask_with_start(&self, y: i64, m: u8, known_first_days: Option<i64>) -> u32 {
     let dim = days_in_month(y, m);
     let (valid, dom_w, dow_w) = (valid_days(dim), self.flags & DOM_WILD != 0, self.flags & DOW_WILD != 0);
     if dim == 0 || (dom_w && dow_w) {
       return valid;
     }
-    let first = if !dow_w || self.flags & DOM_LW != 0 || self.dom[2] != 0 { ((days_from_civil(y, m, 1) + 4).rem_euclid(7)) as u8 } else { 0 };
+    let first = if !dow_w || self.flags & DOM_LW != 0 || self.dom[2] != 0 {
+      let d1 = known_first_days.unwrap_or_else(|| days_from_civil(y, m, 1));
+      ((d1 + 4).rem_euclid(7)) as u8
+    } else {
+      0
+    };
     let dom = if dom_w {
       0
     } else {
@@ -208,13 +274,20 @@ impl<'de> Deserialize<'de> for CronSchedule {
   }
 }
 
-fn for_each_item(raw: &str, field: &str, mut f: impl FnMut(&str) -> Result<(), CronError>) -> Result<(), CronError> {
+#[inline]
+fn for_each_item(raw: &str, field: FieldKind, mut f: impl FnMut(&str) -> Result<(), CronError>) -> Result<(), CronError> {
+  if !raw.as_bytes().contains(&b',') {
+    if raw.is_empty() {
+      return Err(CronError(format!("empty segment in {} field", field.name())));
+    }
+    return f(raw);
+  }
   for (idx, item) in raw.split(',').enumerate() {
     if idx >= MAX_CRON_FIELD_SEGMENTS {
-      return Err(CronError(format!("too many segments in {field} field (max {MAX_CRON_FIELD_SEGMENTS})")));
+      return Err(CronError(format!("too many segments in {} field (max {MAX_CRON_FIELD_SEGMENTS})", field.name())));
     }
     if item.is_empty() {
-      return Err(CronError(format!("empty segment in {field} field")));
+      return Err(CronError(format!("empty segment in {} field", field.name())));
     }
     f(item)?;
   }
@@ -225,13 +298,13 @@ fn parse_dom(raw: &str) -> Result<([u32; 3], u8), CronError> {
     return Ok(([0; 3], DOM_WILD));
   }
   let (mut dom, mut flags) = ([0u32; 3], 0u8);
-  for_each_item(raw, "day-of-month", |item| {
+  for_each_item(raw, FieldKind::Dom, |item| {
     match item.as_bytes() {
       [b'L' | b'l'] => dom[1] |= 1,
       [b'L' | b'l', b'W' | b'w'] => flags |= DOM_LW,
-      [b'L' | b'l', b'-', _, ..] => dom[1] |= 1u32 << parse_range(&item[2..], "day-of-month", item, 1, 30, "day-of-month L offset")?,
-      [.., b'W' | b'w'] => dom[2] |= 1u32 << parse_range(&item[..item.len() - 1], "day-of-month", item, 1, 31, "day-of-month")?,
-      _ => dom[0] |= parse_mask_item(item, "day-of-month", 1, 31)? as u32,
+      [b'L' | b'l', b'-', _, ..] => dom[1] |= 1u32 << parse_range(&item[2..], FieldKind::Dom, item, 1, 30, "day-of-month L offset")?,
+      [.., b'W' | b'w'] => dom[2] |= 1u32 << parse_range(&item[..item.len() - 1], FieldKind::Dom, item, 1, 31, "day-of-month")?,
+      _ => dom[0] |= parse_mask_item(item, FieldKind::Dom, 1, 31)? as u32,
     }
     Ok(())
   })?;
@@ -242,23 +315,27 @@ fn parse_dow(raw: &str) -> Result<([u8; 2], u64, u8), CronError> {
     return Ok(([0; 2], 0, DOW_WILD));
   }
   let (mut dow, mut nth) = ([0u8; 2], 0u64);
-  for_each_item(raw, "day-of-week", |item| {
+  for_each_item(raw, FieldKind::Dow, |item| {
     if let Some((l, r)) = item.split_once('#') {
       if l.is_empty() || r.is_empty() || r.contains('#') {
         return Err(CronError(format!("invalid token '{item}' in day-of-week field")));
       }
-      let w = parse_val(l, "day-of-week", 0, 7)? % 7;
-      nth |= 1u64 << ((parse_range(r, "day-of-week", item, 1, 5, "day-of-week # occurrence")? - 1) * 7 + w);
+      let w = parse_val(l, FieldKind::Dow, 0, 7)? % 7;
+      nth |= 1u64 << ((parse_range(r, FieldKind::Dow, item, 1, 5, "day-of-week # occurrence")? - 1) * 7 + w);
     } else if matches!(item.as_bytes(), [_, .., b'L' | b'l']) {
-      dow[1] |= 1u8 << (parse_val(&item[..item.len() - 1], "day-of-week", 0, 7)? % 7);
+      dow[1] |= 1u8 << (parse_val(&item[..item.len() - 1], FieldKind::Dow, 0, 7)? % 7);
     } else {
-      dow[0] |= parse_mask_item(item, "day-of-week", 0, 7)? as u8;
+      dow[0] |= parse_mask_item(item, FieldKind::Dow, 0, 7)? as u8;
     }
     Ok(())
   })?;
   Ok((dow, nth, 0))
 }
-fn parse_mask(raw: &str, field: &str, min: u32, max: u32) -> Result<u64, CronError> {
+#[inline]
+fn parse_mask(raw: &str, field: FieldKind, min: u32, max: u32) -> Result<u64, CronError> {
+  if raw == "*" {
+    return Ok(((1u64 << (max - min + 1)) - 1) << min);
+  }
   let mut mask = 0u64;
   for_each_item(raw, field, |it| {
     mask |= parse_mask_item(it, field, min, max)?;
@@ -266,53 +343,124 @@ fn parse_mask(raw: &str, field: &str, min: u32, max: u32) -> Result<u64, CronErr
   })?;
   Ok(mask)
 }
-fn parse_mask_item(item: &str, field: &str, min: u32, max: u32) -> Result<u64, CronError> {
-  let (is_dow, cmax) = (field == "day-of-week", if field == "day-of-week" { 6 } else { max });
-  let bad = || CronError(format!("invalid token '{item}' in {field} field"));
+fn parse_mask_item(item: &str, field: FieldKind, min: u32, max: u32) -> Result<u64, CronError> {
+  let is_dow = field == FieldKind::Dow;
+  let cmax = if is_dow { 6 } else { max };
   let (base, step) = match item.split_once('/') {
     Some((l, r)) if !l.is_empty() && !r.is_empty() && !r.contains('/') => match parse_u32(r, field, item)? {
-      0 => return Err(CronError(format!("step value must be > 0 in {field} field"))),
+      0 => return Err(CronError(format!("step value must be > 0 in {} field", field.name()))),
       s => (l, Some(s)),
     },
-    Some(_) => return Err(bad()),
+    Some(_) => return Err(CronError(format!("invalid token '{item}' in {} field", field.name()))),
     None => (item, None),
   };
   let (start, end) = match base.split_once('-') {
     None if base == "*" => (min, cmax),
     Some((a, b)) if !a.is_empty() && !b.is_empty() && !b.contains('-') => (parse_val(a, field, min, max)?, parse_val(b, field, min, max)?),
-    Some(_) => return Err(bad()),
+    Some(_) => return Err(CronError(format!("invalid token '{item}' in {} field", field.name()))),
     None => {
       let a = parse_val(base, field, min, max)?;
       (a, if step.is_none() || (is_dow && a == 7) { a } else { cmax })
     }
   };
-  let step = step.unwrap_or(1) as usize;
+  let step = step.unwrap_or(1);
   if step == 1 && start <= end {
     return Ok(if is_dow && end == 7 { (if start < 7 { ((1u64 << (7 - start)) - 1) << start } else { 0 }) | 1 } else { ((1u64 << (end - start + 1)) - 1) << start });
   }
-  let fold = |m, v| m | (1u64 << if is_dow { v % 7 } else { v });
-  Ok(if start <= end { (start..=end).step_by(step).fold(0u64, fold) } else { (start..=cmax).chain(min..=end).step_by(step).fold(0u64, fold) })
-}
-fn parse_val(tok: &str, field: &str, min: u32, max: u32) -> Result<u32, CronError> {
-  if let [a, b, c] = tok.as_bytes() {
-    let up = [a.to_ascii_uppercase(), b.to_ascii_uppercase(), c.to_ascii_uppercase()];
-    let (list, off): (&[[u8; 3]], u32) = match field {
-      "month" => (&MONTHS, 1),
-      "day-of-week" => (&DAYS, 0),
-      _ => (&[], 0),
-    };
-    if let Some(i) = list.iter().position(|x| x == &up) {
-      return Ok(i as u32 + off);
+  let mut mask = 0u64;
+  if start <= end {
+    let mut v = start;
+    while v <= end {
+      mask |= 1u64 << if is_dow { v % 7 } else { v };
+      v = match v.checked_add(step) {
+        Some(n) => n,
+        None => break,
+      };
+    }
+  } else {
+    let first_len = cmax.saturating_add(1).saturating_sub(start);
+    let total = first_len + (end - min + 1);
+    let mut off = 0u32;
+    while off < total {
+      let v = if off < first_len { start + off } else { min + (off - first_len) };
+      mask |= 1u64 << if is_dow { v % 7 } else { v };
+      off = match off.checked_add(step) {
+        Some(n) => n,
+        None => break,
+      };
     }
   }
-  parse_range(tok, field, tok, min, max, field)
+  Ok(mask)
 }
-fn parse_range(s: &str, field: &str, full: &str, min: u32, max: u32, label: &str) -> Result<u32, CronError> {
+#[inline]
+fn parse_val(tok: &str, field: FieldKind, min: u32, max: u32) -> Result<u32, CronError> {
+  if let [a, b, c] = tok.as_bytes() {
+    match field {
+      FieldKind::Month => {
+        let up = [a.to_ascii_uppercase(), b.to_ascii_uppercase(), c.to_ascii_uppercase()];
+        let m = match &up {
+          b"JAN" => 1,
+          b"FEB" => 2,
+          b"MAR" => 3,
+          b"APR" => 4,
+          b"MAY" => 5,
+          b"JUN" => 6,
+          b"JUL" => 7,
+          b"AUG" => 8,
+          b"SEP" => 9,
+          b"OCT" => 10,
+          b"NOV" => 11,
+          b"DEC" => 12,
+          _ => 0,
+        };
+        if m != 0 {
+          return Ok(m);
+        }
+      }
+      FieldKind::Dow => {
+        let up = [a.to_ascii_uppercase(), b.to_ascii_uppercase(), c.to_ascii_uppercase()];
+        let d = match &up {
+          b"SUN" => 0,
+          b"MON" => 1,
+          b"TUE" => 2,
+          b"WED" => 3,
+          b"THU" => 4,
+          b"FRI" => 5,
+          b"SAT" => 6,
+          _ => 8,
+        };
+        if d < 7 {
+          return Ok(d);
+        }
+      }
+      _ => {}
+    }
+  }
+  parse_range(tok, field, tok, min, max, field.name())
+}
+#[inline]
+fn parse_range(s: &str, field: FieldKind, full: &str, min: u32, max: u32, label: &str) -> Result<u32, CronError> {
   let v = parse_u32(s, field, full)?;
-  (min..=max).contains(&v).then_some(v).ok_or_else(|| CronError(format!("value {v} out of range for {label} ({min}..={max})")))
+  if v >= min && v <= max { Ok(v) } else { Err(CronError(format!("value {v} out of range for {label} ({min}..={max})"))) }
 }
-fn parse_u32(s: &str, field: &str, full: &str) -> Result<u32, CronError> {
-  (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<u32>().ok()).flatten().ok_or_else(|| CronError(format!("invalid token '{full}' in {field} field")))
+#[inline]
+fn parse_u32(s: &str, field: FieldKind, full: &str) -> Result<u32, CronError> {
+  let bytes = s.as_bytes();
+  if bytes.is_empty() {
+    return Err(CronError(format!("invalid token '{full}' in {} field", field.name())));
+  }
+  let mut val = 0u32;
+  for &b in bytes {
+    let d = b.wrapping_sub(b'0');
+    if d > 9 {
+      return Err(CronError(format!("invalid token '{full}' in {} field", field.name())));
+    }
+    val = match val.checked_mul(10).and_then(|v| v.checked_add(u32::from(d))) {
+      Some(v) => v,
+      None => return Err(CronError(format!("invalid token '{full}' in {} field", field.name()))),
+    };
+  }
+  Ok(val)
 }
 
 const fn valid_days(dim: u8) -> u32 {

@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Serialize};
 
-use crate::codec::encode_postcard;
 use crate::envelope::{SignedEnvelope, SignedEnvelopeRef};
 use crate::error::{IntegrityError, check_version, record_decode_err, ser_err};
 use crate::hash::{Blake3Hash, Blake3Hasher};
@@ -127,7 +126,8 @@ impl LedgerCheckpoint {
   }
   pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
     validate_origin(&self.origin)?;
-    encode_postcard(&self.as_wire()).map_err(ser_err)
+    let buf = Vec::with_capacity(crate::pqc::ML_DSA_65_SIGNATURE_LEN + self.origin.len() + 96);
+    postcard::to_extend(&self.as_wire(), buf).map_err(ser_err)
   }
   pub fn sidecar_path_for(p: &Path) -> PathBuf {
     crate::sidecar_path_for(p, "sig")
