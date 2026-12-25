@@ -524,3 +524,331 @@ async fn build_run_collects_and_deduplicates_per_plugin_sign_key_trust_keys() {
   assert!(key_ids.contains(&kg_cli.key_id));
   assert!(key_ids.contains(&kg_plug.key_id));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn detached_wasm_sig_rejects_conflicting_inline_overlays_and_preserves_identical_overlays_in_strict_and_permissive_modes() {
+  use cordis_cli::{BootOptions, NativeRuntime, build_logger};
+  use cordis_package_wasm::{WasmManifestLimits, WasmResourceProfile, encode_wasm_envelope};
+
+  let dir = TestProject::new("detached-sig-inline-overlays");
+  let kp = MlDsa65Keypair::generate().expect("keygen");
+  let wasm_bytes = crate::common::build_static_plugin_wasm(&[], &[]);
+  let wasm_path = dir.write_file("demo.wasm", &wasm_bytes);
+
+  // Sidecar manifest has NO embedded signature; signature lives in sibling `demo.wasm.sig`.
+  let mut sidecar = WasmPluginManifest::new("demo-plug").with_profile(WasmResourceProfile::Standard).with_limits(WasmManifestLimits {
+    max_memory_bytes: Some(4 * 1024 * 1024),
+    max_provided_services: Some(2),
+    ..WasmManifestLimits::default()
+  });
+  sidecar.allowed_events.insert("safe:event".into());
+  sidecar.allowed_provides.insert("custom:safe".into());
+  assert!(sidecar.signature.is_none());
+  dir.write_file("demo.wasm.postcard", encode_postcard(&sidecar).unwrap());
+
+  let env = sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some("demo-plug".into()), Some(&sidecar)).expect("sign detached");
+  dir.write_file("demo.wasm.sig", encode_wasm_envelope(&env).unwrap());
+
+  let cfg_path = dir.path().join("cordis.yml");
+  let bad_cases = [
+    ("limits", "- id: demo-plug\n  name: ./demo.wasm\n  limits:\n    max_memory_bytes: 8388608\n"),
+    ("events", "- id: demo-plug\n  name: ./demo.wasm\n  events:\n    - evil:event\n"),
+    ("inject", "- id: demo-plug\n  name: ./demo.wasm\n  inject:\n    - std:http\n"),
+    ("profile", "- id: demo-plug\n  name: ./demo.wasm\n  profile: polyglot\n"),
+    ("allowed_provides", "- id: demo-plug\n  name: ./demo.wasm\n  allowed_provides:\n    - custom:evil\n"),
+    ("max_provided_services", "- id: demo-plug\n  name: ./demo.wasm\n  max_provided_services: 9\n"),
+    ("intercept.template", "- id: demo-plug\n  name: ./demo.wasm\n  intercept:\n    template: tenant_a\n"),
+  ];
+
+  for allow_unsigned_wasm in [false, true] {
+    for (label, yml) in bad_cases {
+      std::fs::write(&cfg_path, yml).unwrap();
+      let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), allow_unsigned_wasm, env: no_env_opts(), ..WorkerConfig::default() };
+      let log_svc = build_logger(&cfg).expect("logger");
+      let err = NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), BootOptions { base_process_env: Some(&BTreeMap::new()), extra_trust_keys: &[kp.public_key().clone()], ..Default::default() })
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("allow_unsigned={allow_unsigned_wasm} case `{label}` must fail closed"))
+        .to_string();
+      assert!(err.contains("signed sidecar") && err.contains("detached signature"), "allow_unsigned={allow_unsigned_wasm} case `{label}` must name signed sidecar and detached signature, got: {err}");
+    }
+
+    // Identical inline overlay + blake3 fill must succeed in both strict and permissive modes.
+    let digest = blake3_hash(&wasm_bytes).to_hex();
+    let matching_yml = format!(
+      "- id: demo-plug\n  name: ./demo.wasm\n  profile: standard\n  events:\n    - safe:event\n  allowed_provides:\n    - custom:safe\n  limits:\n    max_memory_bytes: 4194304\n    max_provided_services: 2\n  blake3: {digest}\n"
+    );
+    std::fs::write(&cfg_path, matching_yml).unwrap();
+    let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), allow_unsigned_wasm, env: no_env_opts(), ..WorkerConfig::default() };
+    let log_svc = build_logger(&cfg).expect("logger");
+    let rt = NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), BootOptions { base_process_env: Some(&BTreeMap::new()), extra_trust_keys: &[kp.public_key().clone()], ..Default::default() })
+      .await
+      .unwrap_or_else(|e| panic!("allow_unsigned={allow_unsigned_wasm} matching inline overlay must succeed: {e}"));
+    let active = rt.include().wasm_plugins().all();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].signer_key_id, Some(kp.public_key().key_id()));
+    assert_eq!(active[0].manifest.limits.as_ref().and_then(|l| l.max_memory_bytes), Some(4 * 1024 * 1024));
+    rt.shutdown().await;
+  }
+
+  // When the detached-signed sidecar already declares `std:template` in `inject`, `intercept.template` matches and succeeds.
+  let mut tpl_sidecar = sidecar.clone();
+  tpl_sidecar.inject.insert("std:template".into());
+  dir.write_file("demo.wasm.postcard", encode_postcard(&tpl_sidecar).unwrap());
+  let tpl_env = sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some("demo-plug".into()), Some(&tpl_sidecar)).expect("sign tpl");
+  dir.write_file("demo.wasm.sig", encode_wasm_envelope(&tpl_env).unwrap());
+  let _ = wasm_path;
+  std::fs::write(&cfg_path, "- id: demo-plug\n  name: ./demo.wasm\n  intercept:\n    template: tenant_a\n").unwrap();
+  let ctx = cordis_core::Context::new();
+  #[cfg(feature = "template")]
+  let _tpl_guard = ctx.provide(std::sync::Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig::default()))).unwrap();
+  let loader = cordis_package_wasm::WasmPluginLoader::with_profile(WasmResourceProfile::Standard).expect("loader").with_trusted_key(kp.public_key().clone()).with_module_root(dir.path());
+  let (fs, _mount) = dir.local_fs();
+  let inc = cordis_cli::Include::start_with_wasm_loader(ctx, fs, cordis_cli::IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, cordis_cli::ComponentMap::new(), loader)
+    .await
+    .expect("matching intercept.template on detached-signed sidecar with std:template must succeed");
+  inc.settle().await.expect("settle matching intercept.template");
+  inc.dispose().await.expect("dispose");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn detached_wasm_sig_rejects_cli_manifest_override_and_wasm_inject_and_protects_capabilities() {
+  use cordis_cli::{BootOptions, NativeRuntime, build_logger, resolve_worker_wasm_capabilities};
+  use cordis_package_wasm::encode_wasm_envelope;
+
+  let dir = TestProject::new("detached-sig-cli-flags");
+  let kp = MlDsa65Keypair::generate().expect("keygen");
+  let wasm_bytes = crate::common::build_static_plugin_wasm(&[], &[]);
+  dir.write_file("cli_plug.wasm", &wasm_bytes);
+
+  let mut sidecar = WasmPluginManifest::new("cli-plug");
+  sidecar.allowed_events.insert("safe:event".into());
+  dir.write_file("cli_plug.wasm.postcard", encode_postcard(&sidecar).unwrap());
+  let env = sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some("cli-plug".into()), Some(&sidecar)).expect("sign detached");
+  dir.write_file("cli_plug.wasm.sig", encode_wasm_envelope(&env).unwrap());
+
+  let cfg_path = dir.write_file("cordis.yml", "- id: cli-plug\n  name: ./cli_plug.wasm\n");
+  let empty_cfg = dir.write_file("empty.yml", "[]\n");
+
+  let mut bad_manifest = sidecar.clone();
+  bad_manifest.allowed_events.insert("evil:event".into());
+  let bad_man_path = dir.write_file("bad.manifest.json", serde_json::to_vec(&bad_manifest).unwrap());
+  let same_man_path = dir.write_file("same.manifest.json", serde_json::to_vec(&sidecar).unwrap());
+
+  for allow_unsigned_wasm in [false, true] {
+    // 1. Conflicting `--wasm-manifest` override against detached-signed sidecar fails closed.
+    let cfg_bad_man = WorkerConfig {
+      base_url: Some(dir.path().to_string_lossy().into()),
+      path: cfg_path.to_string_lossy().into(),
+      wasm_manifests: vec![bad_man_path.to_string_lossy().into()],
+      allow_unsigned_wasm,
+      env: no_env_opts(),
+      ..WorkerConfig::default()
+    };
+    let log_svc = build_logger(&cfg_bad_man).expect("logger");
+    let err =
+      NativeRuntime::boot(&cfg_bad_man, &log_svc.logger("cordis"), BootOptions { base_process_env: Some(&BTreeMap::new()), extra_trust_keys: &[kp.public_key().clone()], ..Default::default() })
+        .await
+        .err()
+        .expect("conflicting --wasm-manifest must fail closed")
+        .to_string();
+    assert!(err.contains("signed sidecar") && err.contains("detached signature"), "allow_unsigned={allow_unsigned_wasm} got: {err}");
+
+    // 2. Identical `--wasm-manifest` succeeds.
+    let cfg_same_man = WorkerConfig {
+      base_url: Some(dir.path().to_string_lossy().into()),
+      path: cfg_path.to_string_lossy().into(),
+      wasm_manifests: vec![same_man_path.to_string_lossy().into()],
+      allow_unsigned_wasm,
+      env: no_env_opts(),
+      ..WorkerConfig::default()
+    };
+    let log_svc = build_logger(&cfg_same_man).expect("logger");
+    let rt =
+      NativeRuntime::boot(&cfg_same_man, &log_svc.logger("cordis"), BootOptions { base_process_env: Some(&BTreeMap::new()), extra_trust_keys: &[kp.public_key().clone()], ..Default::default() })
+        .await
+        .expect("identical --wasm-manifest must succeed");
+    rt.shutdown().await;
+
+    // 3. `--wasm ./cli_plug.wasm --wasm-inject std:http` fails closed (both with and without `--wasm-manifest`).
+    for extra_manifests in [vec![], vec![same_man_path.to_string_lossy().into_owned()]] {
+      let cfg_inj = WorkerConfig {
+        base_url: Some(dir.path().to_string_lossy().into()),
+        path: empty_cfg.to_string_lossy().into(),
+        wasm_plugins: vec!["./cli_plug.wasm".into()],
+        wasm_manifests: extra_manifests,
+        wasm_inject: vec!["std:http".into()],
+        allow_unsigned_wasm,
+        env: no_env_opts(),
+        ..WorkerConfig::default()
+      };
+      let log_svc = build_logger(&cfg_inj).expect("logger");
+      let err = NativeRuntime::boot(&cfg_inj, &log_svc.logger("cordis"), BootOptions { base_process_env: Some(&BTreeMap::new()), extra_trust_keys: &[kp.public_key().clone()], ..Default::default() })
+        .await
+        .err()
+        .expect("--wasm-inject against detached-signed plugin must fail closed")
+        .to_string();
+      assert!(err.contains("signed sidecar") && err.contains("detached signature"), "allow_unsigned={allow_unsigned_wasm} got: {err}");
+    }
+  }
+
+  // 4. resolve_worker_wasm_capabilities never merges inline overlays or CLI --wasm-inject into verified detached-signed sidecars.
+  let tree = vec![crate::common::cfg_val!({ "plugins": [{ "id": "cli-plug", "name": "./cli_plug.wasm", "events": ["escalated:event"], "inject": ["std:http"] }] })];
+  let policy =
+    resolve_worker_wasm_capabilities(&["cli-injected-svc".to_owned()], &[], &tree, &std::collections::HashMap::new(), &[(Some("cli-plug".to_owned()), sidecar.clone())]).expect("resolve capabilities");
+  let caps = policy.per_plugin_ceilings().expect("per-plugin").get("cli-plug").expect("cli-plug ceiling");
+  assert!(caps.allowed_events().contains("safe:event"));
+  assert!(!caps.allowed_events().contains("escalated:event"), "inline events must not escalate verified detached-signed sidecar");
+  assert!(!caps.allowed_inject().contains("std:http"), "inline inject must not escalate verified detached-signed sidecar");
+  assert!(!caps.allowed_inject().contains("cli-injected-svc"), "CLI --wasm-inject must not escalate verified detached-signed sidecar");
+
+  // 5. Symlinked detached `.wasm.sig` fails closed.
+  #[cfg(unix)]
+  {
+    let sym_dir = TestProject::new("detached-sig-symlink");
+    sym_dir.write_file("plug.wasm", &wasm_bytes);
+    sym_dir.write_file("plug.wasm.postcard", encode_postcard(&sidecar).unwrap());
+    let outside_sig = sym_dir.write_file("outside.sig", encode_wasm_envelope(&env).unwrap());
+    std::os::unix::fs::symlink(&outside_sig, sym_dir.path().join("plug.wasm.sig")).unwrap();
+    let sym_cfg = sym_dir.write_file("cordis.yml", "- id: cli-plug\n  name: ./plug.wasm\n");
+    let cfg = WorkerConfig { path: sym_cfg.to_string_lossy().into(), allow_unsigned_wasm: true, env: no_env_opts(), ..WorkerConfig::default() };
+    let log_svc = build_logger(&cfg).expect("logger");
+    let err = NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() })
+      .await
+      .err()
+      .expect("symlinked detached .wasm.sig must fail closed")
+      .to_string();
+    assert!(err.contains("symlink rejected"), "got: {err}");
+  }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "hmr"))]
+#[tokio::test]
+async fn detached_wasm_sig_hmr_reload_enforces_overlay_immutability_in_strict_and_permissive_modes() {
+  use cordis_cli::{BootOptions, NativeRuntime, ReloadEvent, WasmDeclReloadContext, WasmHmr, build_logger};
+  use cordis_package_wasm::encode_wasm_envelope;
+
+  let dir = TestProject::new("detached-sig-hmr");
+  let kp = MlDsa65Keypair::generate().expect("keygen");
+  let wasm_bytes = crate::common::build_static_plugin_wasm(&[], &[]);
+  let wasm_path = dir.write_file("hmr_plug.wasm", &wasm_bytes);
+
+  let mut sidecar = WasmPluginManifest::new("hmr-plug");
+  sidecar.allowed_events.insert("safe:event".into());
+  dir.write_file("hmr_plug.wasm.postcard", encode_postcard(&sidecar).unwrap());
+  let env = sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some("hmr-plug".into()), Some(&sidecar)).expect("sign detached");
+  dir.write_file("hmr_plug.wasm.sig", encode_wasm_envelope(&env).unwrap());
+
+  let cfg_path = dir.write_file("cordis.yml", "- id: hmr-plug\n  name: ./hmr_plug.wasm\n  events:\n    - safe:event\n");
+
+  for allow_unsigned_wasm in [false, true] {
+    let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), allow_unsigned_wasm, env: no_env_opts(), ..WorkerConfig::default() };
+    let log_svc = build_logger(&cfg).expect("logger");
+    let rt = NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), BootOptions { base_process_env: Some(&BTreeMap::new()), extra_trust_keys: &[kp.public_key().clone()], ..Default::default() })
+      .await
+      .expect("boot detached-signed plugin for HMR");
+    let active = rt.include().wasm_plugins().all().into_iter().next().expect("active plugin");
+    let hmr = WasmHmr::with_defaults(rt.ctx().clone(), rt.wasm_loader().clone());
+
+    // Register with a conflicting reload context overlay (simulating an attempted config overlay mutation).
+    let mut bad_rc = active.reload_context.clone().expect("reload_context");
+    bad_rc.decl = crate::common::cfg_val!({ "id": "hmr-plug", "name": "./hmr_plug.wasm", "events": ["evil:event"] });
+    hmr.register_with_reload_context(&wasm_path, active.component.clone(), (*active.manifest).clone(), Some(active.observer.clone()), Some(bad_rc)).expect("register bad reload ctx");
+
+    match hmr.reload_path(&wasm_path).await {
+      ReloadEvent::Failed { error, .. } => {
+        assert!(
+          error.message.contains("signed sidecar") && error.message.contains("detached signature"),
+          "allow_unsigned={allow_unsigned_wasm} HMR reload must name signed sidecar and detached signature, got: {}",
+          error.message
+        );
+      }
+      other => panic!("allow_unsigned={allow_unsigned_wasm} expected HMR reload to fail closed, got: {other:?}"),
+    }
+
+    // Matching reload context succeeds cleanly.
+    let good_rc: WasmDeclReloadContext = active.reload_context.clone().expect("reload_context");
+    hmr.register_with_reload_context(&wasm_path, active.component.clone(), (*active.manifest).clone(), Some(active.observer.clone()), Some(good_rc)).expect("register good reload ctx");
+    match hmr.reload_path(&wasm_path).await {
+      ReloadEvent::Reloaded { plugin_name, .. } => assert_eq!(plugin_name, "hmr-plug"),
+      other => panic!("allow_unsigned={allow_unsigned_wasm} expected HMR reload with matching overlay to succeed, got: {other:?}"),
+    }
+
+    hmr.dispose();
+    rt.shutdown().await;
+  }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "hmr"))]
+#[tokio::test]
+async fn unsigned_plugin_overlays_and_hmr_reload_continue_working_without_regressions() {
+  use cordis_cli::{BootOptions, NativeRuntime, ReloadEvent, WasmHmr, build_logger};
+  use cordis_package_wasm::WasmManifestLimits;
+
+  let dir = TestProject::new("unsigned-overlays-regression");
+  let wasm_bytes = crate::common::build_static_plugin_wasm(&[], &[]);
+  let wasm_path = dir.write_file("unsigned.wasm", &wasm_bytes);
+
+  let mut sidecar = WasmPluginManifest::new("unsigned-plug").with_limits(WasmManifestLimits { max_memory_bytes: Some(2 * 1024 * 1024), ..WasmManifestLimits::default() });
+  sidecar.allowed_events.insert("base:event".into());
+  dir.write_file("unsigned.wasm.postcard", encode_postcard(&sidecar).unwrap());
+
+  // 1. Inline overlay (events + limits) mutates unsigned sidecar cleanly.
+  let cfg_path = dir.write_file("cordis.yml", "- id: unsigned-plug\n  name: ./unsigned.wasm\n  events:\n    - override:event\n  limits:\n    max_memory_bytes: 4194304\n");
+  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), allow_unsigned_wasm: true, env: no_env_opts(), ..WorkerConfig::default() };
+  let log_svc = build_logger(&cfg).expect("logger");
+  let rt =
+    NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() }).await.expect("unsigned plugin with inline overlays must boot");
+  let active = rt.include().wasm_plugins().all().into_iter().next().expect("active unsigned plugin");
+  assert!(active.manifest.allowed_events.contains("override:event"));
+  assert_eq!(active.manifest.limits.as_ref().and_then(|l| l.max_memory_bytes), Some(4 * 1024 * 1024));
+
+  // 1b. Unsigned plugin with `intercept.template` still auto-injects `std:template`.
+  #[cfg(feature = "template")]
+  {
+    let tpl_cfg = dir.write_file("tpl.yml", "- id: unsigned-plug\n  name: ./unsigned.wasm\n  intercept:\n    template: tenant_a\n");
+    let _ = tpl_cfg;
+    let ctx = cordis_core::Context::new();
+    let _tpl_guard = ctx.provide(std::sync::Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig::default()))).unwrap();
+    let loader = crate::common::allow_unsigned_wasm_loader().with_module_root(dir.path()).with_allowed_inject(["std:template"]);
+    let (fs, _mount) = dir.local_fs();
+    let inc = cordis_cli::Include::start_with_wasm_loader(ctx, fs, cordis_cli::IncludeConfig { path: "tpl.yml".into(), ..Default::default() }, cordis_cli::ComponentMap::new(), loader)
+      .await
+      .expect("unsigned plugin with intercept.template must start");
+    inc.settle().await.expect("settle unsigned intercept.template");
+    let tpl_active = inc.wasm_plugins().all().into_iter().next().expect("active tpl unsigned");
+    assert!(tpl_active.manifest.inject.contains("std:template"));
+    inc.dispose().await.expect("dispose");
+  }
+
+  // 2. HMR reload of unsigned plugin with inline overlay succeeds cleanly.
+  let hmr = WasmHmr::with_defaults(rt.ctx().clone(), rt.wasm_loader().clone());
+  hmr.register_with_reload_context(&wasm_path, active.component.clone(), (*active.manifest).clone(), Some(active.observer.clone()), active.reload_context.clone()).expect("register unsigned hmr");
+  match hmr.reload_path(&wasm_path).await {
+    ReloadEvent::Reloaded { plugin_name, .. } => assert_eq!(plugin_name, "unsigned-plug"),
+    other => panic!("expected unsigned HMR reload to succeed, got: {other:?}"),
+  }
+  hmr.dispose();
+  rt.shutdown().await;
+
+  // 3. --wasm + --wasm-inject works on unsigned plugin without regressions.
+  let empty_cfg = dir.write_file("empty.yml", "[]\n");
+  let cfg_cli = WorkerConfig {
+    base_url: Some(dir.path().to_string_lossy().into()),
+    path: empty_cfg.to_string_lossy().into(),
+    wasm_plugins: vec!["./unsigned.wasm".into()],
+    wasm_inject: vec!["std:logger".into()],
+    allow_unsigned_wasm: true,
+    env: no_env_opts(),
+    ..WorkerConfig::default()
+  };
+  let log_svc = build_logger(&cfg_cli).expect("logger");
+  let rt_cli = NativeRuntime::boot(&cfg_cli, &log_svc.logger("cordis"), BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() })
+    .await
+    .expect("unsigned plugin with --wasm-inject must boot");
+  let active_cli = rt_cli.include().wasm_plugins().all().into_iter().next().expect("active cli unsigned");
+  assert!(active_cli.manifest.inject.contains("std:logger"));
+  rt_cli.shutdown().await;
+}

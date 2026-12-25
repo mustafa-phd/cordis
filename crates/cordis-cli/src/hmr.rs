@@ -556,7 +556,8 @@ impl WasmHmr {
           .map_err(|er| format!("{}: {}", er.0, er.1))
       } else {
         match load_confined_sidecar_manifest(&prep_key, sidecar_base) {
-          Ok(Some((_, loaded))) => crate::wasm_host::validate_manifest_policy(&prep_loader, &loaded).map(|_| Arc::new(loaded)).map_err(|er| er.to_string()),
+          Ok(Some((_, loaded))) => crate::wasm_host::detect_sidecar_signature(&prep_key, sidecar_base, &loaded)
+            .and_then(|_| crate::wasm_host::validate_manifest_policy(&prep_loader, &loaded).map(|_| Arc::new(loaded)).map_err(|er| er.to_string())),
           Ok(None) => Ok(prep_manifest),
           Err(er) => Err(er),
         }
@@ -572,8 +573,15 @@ impl WasmHmr {
     let effective_manifest = match resolved_manifest {
       Ok(m) => m,
       Err(message) => {
-        if !manifest_unchanged && let Some(slot) = lock(&self.inner.plugins).get_mut(&key) {
-          slot.manifest_digest = Some(Blake3Hash::ZERO);
+        if (!sig_unchanged || !manifest_unchanged)
+          && let Some(slot) = lock(&self.inner.plugins).get_mut(&key)
+        {
+          if !sig_unchanged {
+            slot.sig_digest = Some(Blake3Hash::ZERO);
+          }
+          if !manifest_unchanged {
+            slot.manifest_digest = Some(Blake3Hash::ZERO);
+          }
         }
         return mk_err(&fallback_name, ReloadErrorPhase::Compile, message, vec![]);
       }
