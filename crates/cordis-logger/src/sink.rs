@@ -10,16 +10,25 @@ use crate::message::Message;
 
 pub const DEFAULT_QUEUE_CAPACITY: usize = 4_096;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum BackpressureMode {
+  #[default]
+  Lossy,
+  Block,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExporterConfig {
   pub levels: Option<HashMap<String, u8>>,
   pub format: OutputFormat,
   pub timestamps: bool,
   pub ansi: bool,
+  pub queue_capacity: usize,
+  pub backpressure: BackpressureMode,
 }
 impl Default for ExporterConfig {
   fn default() -> Self {
-    Self { levels: None, format: OutputFormat::default(), timestamps: true, ansi: false }
+    Self { levels: None, format: OutputFormat::default(), timestamps: true, ansi: false, queue_capacity: DEFAULT_QUEUE_CAPACITY, backpressure: BackpressureMode::Lossy }
   }
 }
 impl ExporterConfig {
@@ -50,6 +59,14 @@ impl ExporterConfig {
     self.ansi = enabled;
     self
   }
+  pub fn with_queue_capacity(mut self, capacity: usize) -> Self {
+    self.queue_capacity = capacity;
+    self
+  }
+  pub fn with_backpressure(mut self, mode: BackpressureMode) -> Self {
+    self.backpressure = mode;
+    self
+  }
   pub fn effective_level(&self, name: &str, fallback: Option<u8>) -> u8 {
     let lvl = self.levels.as_ref().filter(|m| !m.is_empty()).and_then(|m| {
       if m.len() == 1
@@ -75,6 +92,9 @@ pub trait Exporter: Send + Sync {
     self.export_shared(message)
   }
   fn flush(&self) {}
+  fn dropped_count(&self) -> u64 {
+    0
+  }
 }
 
 #[derive(Default)]
@@ -110,6 +130,9 @@ macro_rules! impl_sink_exporter {
       fn flush(&self) {
         self.flush_sink();
       }
+      fn dropped_count(&self) -> u64 {
+        Self::dropped_count(self)
+      }
     }
     impl Drop for $ty {
       fn drop(&mut self) {
@@ -132,10 +155,10 @@ mod backend {
     scratch: Mutex<EncodeScratch>,
   }
   impl ConsoleBackend {
-    pub(super) fn stdio() -> Self {
+    pub(super) fn stdio(_queue_capacity: usize, _backpressure: BackpressureMode) -> Self {
       Self { scratch: Mutex::new(EncodeScratch::new(256)) }
     }
-    pub(super) fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions, last_error: &Arc<ErrorSlot>) -> Result<(), String> {
+    pub(super) fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions, _mode: BackpressureMode, last_error: &Arc<ErrorSlot>) -> Result<(), String> {
       let res = validate_record_format(opts.format, msg).and_then(|()| {
         let mut scratch = lock(&self.scratch);
         encode_validated_record_into(opts, msg, &mut scratch)?;
@@ -144,6 +167,9 @@ mod backend {
       });
       last_error.set(res.as_ref().err().cloned());
       res
+    }
+    pub(super) fn dropped_count(&self) -> u64 {
+      0
     }
     pub(super) fn flush(&self) {
       let _ = io::stdout().flush();
@@ -158,6 +184,7 @@ mod backend {
 #[cfg(not(target_arch = "wasm32"))]
 mod backend {
   use std::io::{self, BufWriter, Write};
+  use std::sync::atomic::AtomicU64;
   use std::sync::{OnceLock, mpsc as std_mpsc};
   use std::thread;
   use std::time::{Duration, Instant};
@@ -239,16 +266,24 @@ mod backend {
         .map_err(|e| format!("failed to spawn {name} worker: {e}"))?;
       Ok(Self { tx, join: Mutex::new(Some(handle)) })
     }
-    fn try_send(&self, cmd: WorkerCmd<P>, last_error: &ErrorSlot, label: &str) -> Result<(), String> {
-      self.tx.try_send(cmd).map_err(|e| {
-        let suffix = match e {
-          std_mpsc::TrySendError::Full(_) => "queue full; record dropped",
-          std_mpsc::TrySendError::Disconnected(_) => "worker disconnected",
-        };
-        let err = format!("{label} {suffix}");
-        last_error.set(Some(err.clone()));
-        err
-      })
+    fn send(&self, cmd: WorkerCmd<P>, mode: BackpressureMode, dropped: &AtomicU64, last_error: &ErrorSlot, label: &str) -> Result<(), String> {
+      let suffix = match mode {
+        BackpressureMode::Lossy => match self.tx.try_send(cmd) {
+          Ok(()) => return Ok(()),
+          Err(std_mpsc::TrySendError::Full(_)) => {
+            dropped.fetch_add(1, Ordering::Relaxed);
+            "queue full; record dropped"
+          }
+          Err(std_mpsc::TrySendError::Disconnected(_)) => "worker disconnected",
+        },
+        BackpressureMode::Block => match self.tx.send(cmd) {
+          Ok(()) => return Ok(()),
+          Err(std_mpsc::SendError(_)) => "worker disconnected",
+        },
+      };
+      let err = format!("{label} {suffix}");
+      last_error.set(Some(err.clone()));
+      Err(err)
     }
     fn flush_blocking(&self) {
       let (ack_tx, ack_rx) = std_mpsc::sync_channel(1);
@@ -267,14 +302,19 @@ mod backend {
     }
   }
 
-  fn enqueue_record<'a, P: Send + 'static>(
-    init: impl FnOnce() -> &'a Result<WorkerHandle<P>, String>, msg: &Arc<Message>, opts: FormatOptions, extra: P, last_error: &ErrorSlot, label: &str,
-  ) -> Result<(), String> {
-    validate_record_format(opts.format, msg).inspect_err(|err| last_error.set(Some(err.clone())))?;
+  struct SendCtx<'a> {
+    mode: BackpressureMode,
+    dropped: &'a AtomicU64,
+    last_error: &'a ErrorSlot,
+    label: &'a str,
+  }
+
+  fn enqueue_record<'a, P: Send + 'static>(init: impl FnOnce() -> &'a Result<WorkerHandle<P>, String>, msg: &Arc<Message>, opts: FormatOptions, extra: P, ctx: SendCtx<'_>) -> Result<(), String> {
+    validate_record_format(opts.format, msg).inspect_err(|err| ctx.last_error.set(Some(err.clone())))?;
     match init() {
-      Ok(w) => w.try_send(WorkerCmd::Write { msg: Arc::clone(msg), opts, extra }, last_error, label),
+      Ok(w) => w.send(WorkerCmd::Write { msg: Arc::clone(msg), opts, extra }, ctx.mode, ctx.dropped, ctx.last_error, ctx.label),
       Err(err) => {
-        last_error.set(Some(err.clone()));
+        ctx.last_error.set(Some(err.clone()));
         Err(err.clone())
       }
     }
@@ -337,12 +377,15 @@ mod backend {
   pub(crate) struct LazyWorker<S> {
     thread_name: &'static str,
     label: &'static str,
+    queue_capacity: usize,
+    backpressure: BackpressureMode,
+    dropped: AtomicU64,
     init: Mutex<Option<S>>,
     worker: OnceLock<Result<WorkerHandle<()>, String>>,
   }
   impl<S: Send + 'static> LazyWorker<S> {
-    pub(crate) fn new(thread_name: &'static str, label: &'static str, state: S) -> Self {
-      Self { thread_name, label, init: Mutex::new(Some(state)), worker: OnceLock::new() }
+    pub(crate) fn new(thread_name: &'static str, label: &'static str, queue_capacity: usize, backpressure: BackpressureMode, state: S) -> Self {
+      Self { thread_name, label, queue_capacity, backpressure, dropped: AtomicU64::new(0), init: Mutex::new(Some(state)), worker: OnceLock::new() }
     }
     pub(crate) fn write_record<W, F>(&self, msg: &Arc<Message>, opts: FormatOptions, last_error: &Arc<ErrorSlot>, mut on_write: W, mut on_flush: F) -> Result<(), String>
     where
@@ -356,7 +399,7 @@ mod backend {
             let (w_slot, f_slot) = (Arc::clone(last_error), Arc::clone(last_error));
             WorkerHandle::spawn_sink(
               self.thread_name,
-              DEFAULT_QUEUE_CAPACITY,
+              self.queue_capacity,
               (state, false),
               move |(state, dirty), msg, opts, (), scratch| {
                 let res = encode_validated_record_into(opts, &msg, scratch).and_then(|()| on_write(state, dirty, &msg, &scratch.buf));
@@ -376,9 +419,11 @@ mod backend {
         msg,
         opts,
         (),
-        last_error,
-        self.label,
+        SendCtx { mode: self.backpressure, dropped: &self.dropped, last_error, label: self.label },
       )
+    }
+    pub(crate) fn dropped_count(&self) -> u64 {
+      self.dropped.load(Ordering::Relaxed)
     }
     fn with_worker(&self, f: impl FnOnce(&WorkerHandle<()>)) {
       if let Some(Ok(w)) = self.worker.get() {
@@ -393,38 +438,70 @@ mod backend {
     }
   }
 
-  pub(super) struct ConsoleBackend {
-    wrote: AtomicBool,
+  enum ConsoleWorker {
+    Shared { wrote: AtomicBool, dropped: AtomicU64 },
+    Dedicated(Box<LazyWorker<ConsoleSink>>),
   }
+  pub(super) struct ConsoleBackend(ConsoleWorker);
   impl ConsoleBackend {
-    pub(super) fn stdio() -> Self {
-      Self { wrote: AtomicBool::new(false) }
+    pub(super) fn stdio(queue_capacity: usize, backpressure: BackpressureMode) -> Self {
+      Self(if queue_capacity == DEFAULT_QUEUE_CAPACITY {
+        ConsoleWorker::Shared { wrote: AtomicBool::new(false), dropped: AtomicU64::new(0) }
+      } else {
+        ConsoleWorker::Dedicated(Box::new(LazyWorker::new("cordis-console", "console exporter", queue_capacity, backpressure, ConsoleSink::stdio())))
+      })
     }
-    pub(super) fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions, last_error: &Arc<ErrorSlot>) -> Result<(), String> {
-      enqueue_record(
-        || {
-          self.wrote.store(true, Ordering::Release);
-          stdio_worker()
-        },
-        msg,
-        opts,
-        Arc::clone(last_error),
-        last_error,
-        "console exporter",
-      )
+    pub(super) fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions, mode: BackpressureMode, last_error: &Arc<ErrorSlot>) -> Result<(), String> {
+      match &self.0 {
+        ConsoleWorker::Shared { wrote, dropped } => enqueue_record(
+          || {
+            wrote.store(true, Ordering::Release);
+            stdio_worker()
+          },
+          msg,
+          opts,
+          Arc::clone(last_error),
+          SendCtx { mode, dropped, last_error, label: "console exporter" },
+        ),
+        ConsoleWorker::Dedicated(worker) => worker.write_record(
+          msg,
+          opts,
+          last_error,
+          |sink, dirty, msg, bytes| {
+            let res = if matches!(msg.kind, LoggerType::Error | LoggerType::Warn) { sink.err.write_all(bytes) } else { sink.out.write_all(bytes) };
+            res.map(|()| *dirty = true).map_err(|e| e.to_string())
+          },
+          |sink| {
+            let r1 = sink.out.flush();
+            let r2 = sink.err.flush();
+            r1.and(r2)
+          },
+        ),
+      }
     }
-    fn with_stdio_worker(&self, f: impl FnOnce(&WorkerHandle<Arc<ErrorSlot>>)) {
-      if self.wrote.load(Ordering::Acquire)
+    pub(super) fn dropped_count(&self) -> u64 {
+      match &self.0 {
+        ConsoleWorker::Shared { dropped, .. } => dropped.load(Ordering::Relaxed),
+        ConsoleWorker::Dedicated(worker) => worker.dropped_count(),
+      }
+    }
+    fn with_stdio_worker(wrote: &AtomicBool, f: impl FnOnce(&WorkerHandle<Arc<ErrorSlot>>)) {
+      if wrote.load(Ordering::Acquire)
         && let Some(Ok(w)) = STDIO_WORKER.get()
       {
         f(w);
       }
     }
     pub(super) fn flush(&self) {
-      self.with_stdio_worker(WorkerHandle::flush_blocking);
+      match &self.0 {
+        ConsoleWorker::Shared { wrote, .. } => Self::with_stdio_worker(wrote, WorkerHandle::flush_blocking),
+        ConsoleWorker::Dedicated(worker) => worker.flush(),
+      }
     }
     pub(super) fn shutdown(&self) {
-      self.with_stdio_worker(WorkerHandle::flush_nonblocking);
+      if let ConsoleWorker::Shared { wrote, .. } = &self.0 {
+        Self::with_stdio_worker(wrote, WorkerHandle::flush_nonblocking);
+      }
     }
   }
 }
@@ -447,13 +524,17 @@ impl ConsoleExporter {
     Self::default()
   }
   pub fn with_config(config: ExporterConfig) -> Self {
-    Self { config, backend: backend::ConsoleBackend::stdio(), last_error: Arc::default() }
+    let backend = backend::ConsoleBackend::stdio(config.queue_capacity, config.backpressure);
+    Self { config, backend, last_error: Arc::default() }
   }
   pub fn last_error(&self) -> Option<String> {
     self.last_error.get()
   }
+  pub fn dropped_count(&self) -> u64 {
+    self.backend.dropped_count()
+  }
   fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions) -> Result<(), String> {
-    self.backend.write_record(msg, opts, &self.last_error)
+    self.backend.write_record(msg, opts, self.config.backpressure, &self.last_error)
   }
   fn flush_sink(&self) {
     self.backend.flush();

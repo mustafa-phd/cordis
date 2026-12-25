@@ -262,14 +262,24 @@ mod file {
   }
   impl FileExporter {
     pub fn new(config: FileExporterConfig) -> io::Result<Self> {
-      if matches!(config.rotation, RotationPolicy::Size(0) | RotationPolicy::DailyOrSize(0)) || config.max_files == Some(0) {
-        return Err(invalid("rotation size and max_files must be greater than 0"));
+      if matches!(config.rotation, RotationPolicy::Size(0) | RotationPolicy::DailyOrSize(0)) || config.max_files == Some(0) || config.exporter.queue_capacity == 0 {
+        return Err(invalid("rotation size, max_files, and queue_capacity must be greater than 0"));
       }
       let state = FileState::open_new(&config.path)?;
-      Ok(Self { config: config.exporter, rotation: config.rotation, max_files: config.max_files, worker: LazyWorker::new("cordis-file", "file exporter", state), last_error: Arc::default() })
+      let (queue_capacity, backpressure) = (config.exporter.queue_capacity, config.exporter.backpressure);
+      Ok(Self {
+        config: config.exporter,
+        rotation: config.rotation,
+        max_files: config.max_files,
+        worker: LazyWorker::new("cordis-file", "file exporter", queue_capacity, backpressure, state),
+        last_error: Arc::default(),
+      })
     }
     pub fn last_error(&self) -> Option<String> {
       self.last_error.get()
+    }
+    pub fn dropped_count(&self) -> u64 {
+      self.worker.dropped_count()
     }
     pub fn shutdown(&self) {
       self.worker.shutdown();

@@ -16,4 +16,4 @@ pub use rotation::RotationPolicy;
 #[cfg(not(target_arch = "wasm32"))]
 pub use rotation::{FileExporter, FileExporterConfig};
 pub use service::{Logger, LoggerService};
-pub use sink::{ConsoleExporter, DEFAULT_QUEUE_CAPACITY, Exporter, ExporterConfig};
+pub use sink::{BackpressureMode, ConsoleExporter, DEFAULT_QUEUE_CAPACITY, Exporter, ExporterConfig};

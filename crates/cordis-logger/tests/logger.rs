@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cordis_logger::{
-  Bindings, ConsoleExporter, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, Exporter, ExporterConfig, LogLevelFilter, LogValue, LoggerLevel, LoggerService, LoggerType, Message, OutputFormat,
-  PostcardDecodeError, RotationPolicy,
+  BackpressureMode, Bindings, ConsoleExporter, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, DEFAULT_QUEUE_CAPACITY, Exporter, ExporterConfig, LogLevelFilter, LogValue, LoggerLevel,
+  LoggerService, LoggerType, Message, OutputFormat, PostcardDecodeError, RotationPolicy,
 };
 
 struct RecordingExporter {
@@ -850,5 +850,160 @@ mod native {
 
     root_log.flush();
     assert_eq!(flushes.load(Ordering::Acquire), 2);
+  }
+
+  #[test]
+  fn backpressure_config_defaults_and_zero_queue_capacity_rejected() {
+    assert_eq!(BackpressureMode::default(), BackpressureMode::Lossy);
+    let default_cfg = ExporterConfig::default();
+    assert_eq!(default_cfg.queue_capacity, DEFAULT_QUEUE_CAPACITY);
+    assert_eq!(default_cfg.backpressure, BackpressureMode::Lossy);
+
+    let custom_cfg = ExporterConfig::new().with_queue_capacity(16).with_backpressure(BackpressureMode::Block);
+    assert_eq!(custom_cfg.queue_capacity, 16);
+    assert_eq!(custom_cfg.backpressure, BackpressureMode::Block);
+
+    // Default Exporter::dropped_count() returns 0 through trait object.
+    let dyn_rec: Arc<dyn Exporter> = rec(LoggerLevel::Info);
+    assert_eq!(dyn_rec.dropped_count(), 0);
+    let dyn_console: Arc<dyn Exporter> = Arc::new(ConsoleExporter::new());
+    assert_eq!(dyn_console.dropped_count(), 0);
+
+    let dir = TempDir::new("zero-qcap");
+    let path = dir.path().join("zero.log");
+    let err = FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(ExporterConfig::new().with_queue_capacity(0))).err().expect("queue_capacity == 0 must be rejected");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+  }
+
+  #[test]
+  fn file_exporter_lossy_burst_reports_exact_dropped_count() {
+    use std::sync::atomic::AtomicU64;
+
+    let dir = TempDir::new("lossy-file");
+    let path = dir.path().join("burst.log");
+    let cfg = ExporterConfig::new().with_queue_capacity(1).with_backpressure(BackpressureMode::Lossy);
+    let exp = Arc::new(FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(cfg)).unwrap());
+
+    const THREADS: usize = 4;
+    const PER_THREAD: usize = 1_000;
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let oks = Arc::new(AtomicU64::new(0));
+    let errs = Arc::new(AtomicU64::new(0));
+    let payload = "X".repeat(256);
+
+    let handles: Vec<_> = (0..THREADS)
+      .map(|t| {
+        let (exp, b, oks, errs, payload) = (Arc::clone(&exp), Arc::clone(&barrier), Arc::clone(&oks), Arc::clone(&errs), payload.clone());
+        std::thread::spawn(move || {
+          b.wait();
+          for i in 0..PER_THREAD {
+            let msg = make_msg((t * PER_THREAD + i + 1) as u64, 1_700_000_000_000 + i as u64, "burst", LoggerType::Info, &payload);
+            match exp.export(&msg) {
+              Ok(()) => {
+                oks.fetch_add(1, Ordering::Relaxed);
+              }
+              Err(e) => {
+                assert!(e.contains("queue full; record dropped"), "unexpected error: {e}");
+                errs.fetch_add(1, Ordering::Relaxed);
+              }
+            }
+          }
+        })
+      })
+      .collect();
+    for h in handles {
+      h.join().unwrap();
+    }
+    exp.flush();
+    exp.shutdown();
+
+    let total_ok = oks.load(Ordering::Relaxed);
+    let total_err = errs.load(Ordering::Relaxed);
+    assert!(total_err > 0, "expected burst load with queue_capacity=1 to trigger drops");
+    assert_eq!(exp.dropped_count(), total_err);
+    let dyn_exp: Arc<dyn Exporter> = exp.clone();
+    assert_eq!(dyn_exp.dropped_count(), total_err);
+    let written_lines = std::fs::read_to_string(&path).unwrap().lines().count() as u64;
+    assert_eq!(written_lines, total_ok);
+    assert_eq!(written_lines + exp.dropped_count(), (THREADS * PER_THREAD) as u64);
+  }
+
+  #[test]
+  fn console_exporter_lossy_burst_reports_exact_dropped_count() {
+    use std::sync::atomic::AtomicU64;
+
+    let cfg = ExporterConfig::new().with_queue_capacity(1).with_backpressure(BackpressureMode::Lossy);
+    let exp = Arc::new(ConsoleExporter::with_config(cfg));
+
+    const THREADS: usize = 4;
+    const MAX_PER_THREAD: usize = 1_000;
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let errs = Arc::new(AtomicU64::new(0));
+
+    let handles: Vec<_> = (0..THREADS)
+      .map(|t| {
+        let (exp, b, errs) = (Arc::clone(&exp), Arc::clone(&barrier), Arc::clone(&errs));
+        std::thread::spawn(move || {
+          b.wait();
+          for i in 0..MAX_PER_THREAD {
+            if errs.load(Ordering::Relaxed) >= 25 {
+              break;
+            }
+            let msg = make_msg((t * MAX_PER_THREAD + i + 1) as u64, 1_700_000_000_000 + i as u64, "c", LoggerType::Info, "b");
+            if let Err(e) = exp.export(&msg) {
+              assert!(e.contains("queue full; record dropped"), "unexpected error: {e}");
+              errs.fetch_add(1, Ordering::Relaxed);
+            }
+          }
+        })
+      })
+      .collect();
+    for h in handles {
+      h.join().unwrap();
+    }
+    exp.flush();
+
+    let total_err = errs.load(Ordering::Relaxed);
+    assert!(total_err > 0, "expected console burst load with queue_capacity=1 to trigger drops");
+    assert_eq!(exp.dropped_count(), total_err);
+    let dyn_exp: Arc<dyn Exporter> = exp.clone();
+    assert_eq!(dyn_exp.dropped_count(), total_err);
+  }
+
+  #[test]
+  fn file_exporter_block_mode_delivers_all_records_losslessly() {
+    let dir = TempDir::new("block-file");
+    let path = dir.path().join("lossless.log");
+    let cfg = ExporterConfig::new().with_queue_capacity(2).with_backpressure(BackpressureMode::Block);
+    let exp = Arc::new(FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(cfg)).unwrap());
+
+    const THREADS: usize = 4;
+    const PER_THREAD: usize = 250;
+    let barrier = Arc::new(Barrier::new(THREADS));
+
+    let handles: Vec<_> = (0..THREADS)
+      .map(|t| {
+        let (exp, b) = (Arc::clone(&exp), Arc::clone(&barrier));
+        std::thread::spawn(move || {
+          b.wait();
+          for i in 0..PER_THREAD {
+            let msg = make_msg((t * PER_THREAD + i + 1) as u64, 1_700_000_000_000 + i as u64, "audit", LoggerType::Info, &format!("rec-{t}-{i}"));
+            exp.export(&msg).expect("Block mode must not drop records");
+          }
+        })
+      })
+      .collect();
+    for h in handles {
+      h.join().unwrap();
+    }
+    exp.flush();
+    exp.shutdown();
+
+    assert_eq!(exp.dropped_count(), 0);
+    let dyn_exp: Arc<dyn Exporter> = exp.clone();
+    assert_eq!(dyn_exp.dropped_count(), 0);
+    assert_eq!(exp.last_error(), None);
+    let written_lines = std::fs::read_to_string(&path).unwrap().lines().count();
+    assert_eq!(written_lines, THREADS * PER_THREAD);
   }
 }
