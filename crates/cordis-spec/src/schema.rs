@@ -2,6 +2,7 @@ pub use crate::eval::SchemaError;
 use crate::value::{ConfigObject, ConfigValue, I64_MIN_F64, de_guarded, de_guarded_seq, ser_guarded};
 use serde::{Deserialize, Serialize};
 use std::{
+  borrow::Cow,
   collections::{BTreeMap, HashSet},
   fmt::Write as _,
 };
@@ -265,7 +266,7 @@ impl SchemaType {
     }
     let (int_len, obj) = (|n: usize| V::Int(i64::try_from(n).unwrap_or(i64::MAX)), |e| V::Object(ConfigObject::from_unique_entries(e)));
     let node = |s: &Self| {
-      let mut e = Vec::new();
+      let mut e = Vec::with_capacity(4);
       s.write_json_schema(depth + 1, &mut e);
       obj(e)
     };
@@ -298,7 +299,7 @@ impl SchemaType {
       Self::Object { fields, strict } => {
         let (mut props, mut req) = (Vec::with_capacity(fields.len()), Vec::new());
         for (name, field) in fields {
-          let mut prop = Vec::new();
+          let mut prop = Vec::with_capacity(6);
           field.schema.write_json_schema(depth + 1, &mut prop);
           push_opt(&mut prop, "description", field.description.clone().map(V::String));
           push_opt(&mut prop, "default", field.default.clone());
@@ -320,7 +321,7 @@ impl SchemaType {
     let Some(root) = value.as_object_ref() else {
       return Err(SchemaError { path: "$".into(), message: format!("expected schema object, got {}", value.kind()) });
     };
-    let mut ctx = ImportCtx { root, active_refs: HashSet::from(["#"]), segs: Vec::new(), nodes: 0 };
+    let mut ctx = ImportCtx { root, active_refs: vec!["#"], segs: Vec::with_capacity(16), nodes: 0 };
     ctx.parse_object_node(root, 0)
   }
 }
@@ -332,7 +333,7 @@ enum ImportSeg<'a> {
 }
 struct ImportCtx<'a> {
   root: &'a ConfigObject,
-  active_refs: HashSet<&'a str>,
+  active_refs: Vec<&'a str>,
   segs: Vec<ImportSeg<'a>>,
   nodes: usize,
 }
@@ -443,11 +444,12 @@ impl<'a> ImportCtx<'a> {
     if !saw_segment {
       return Err(self.err_at(ImportSeg::Field("$ref"), format!("unresolvable $ref \"{ptr}\": missing definition name")));
     }
-    if !self.active_refs.insert(ptr) {
+    if self.active_refs.contains(&ptr) {
       return Err(self.err_at(ImportSeg::Field("$ref"), format!("circular $ref \"{ptr}\"")));
     }
+    self.active_refs.push(ptr);
     let res = self.parse_value(cur, depth + 1);
-    self.active_refs.remove(ptr);
+    self.active_refs.pop();
     res
   }
   fn parse_union_keyword(&mut self, val: &'a ConfigValue, depth: usize) -> Result<SchemaType, SchemaError> {
@@ -680,9 +682,9 @@ fn is_null_schema(val: &ConfigValue) -> bool {
   let Some(obj) = val.as_object_ref() else { return false };
   obj.get("type").and_then(ConfigValue::as_str) == Some("null") || obj.get("const").is_some_and(ConfigValue::is_null)
 }
-fn unescape_pointer_segment(seg: &str) -> Result<String, &'static str> {
-  if !seg.contains('~') {
-    return Ok(seg.to_owned());
+fn unescape_pointer_segment(seg: &str) -> Result<Cow<'_, str>, &'static str> {
+  if !seg.as_bytes().contains(&b'~') {
+    return Ok(Cow::Borrowed(seg));
   }
   let mut out = String::with_capacity(seg.len());
   let mut chars = seg.chars();
@@ -697,7 +699,7 @@ fn unescape_pointer_segment(seg: &str) -> Result<String, &'static str> {
       out.push(ch);
     }
   }
-  Ok(out)
+  Ok(Cow::Owned(out))
 }
 fn parse_pointer_array_index(seg: &str) -> Option<usize> {
   let bytes = seg.as_bytes();

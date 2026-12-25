@@ -293,7 +293,7 @@ pub(super) fn read_link_sync(path: &Path, root: Option<&Path>, cache: Option<&Ro
   }
 }
 pub(super) fn read_dir_batch(iter: &mut cap_std::fs::ReadDir, is_conf: bool, url: &Url, limit: usize) -> (VecDeque<FsResult<DirEntry>>, bool) {
-  let mut out = VecDeque::new();
+  let mut out = VecDeque::with_capacity(limit.min(32));
   for _ in 0..limit {
     let Some(raw) = iter.next() else { return (out, true) };
     let item = raw
@@ -313,8 +313,17 @@ pub(super) fn read_dir_batch(iter: &mut cap_std::fs::ReadDir, is_conf: bool, url
 }
 
 pub(super) fn read_chunk_std(sf: &mut std::fs::File, to_read: usize, url: &Url) -> FsResult<Vec<u8>> {
-  let mut buf = Vec::with_capacity(to_read);
-  Read::by_ref(sf).take(to_read as u64).read_to_end(&mut buf).map_err(|e| io_err(e, url, Op::Read))?;
+  let mut buf = vec![0u8; to_read];
+  let mut filled = 0;
+  while filled < to_read {
+    match sf.read(&mut buf[filled..]) {
+      Ok(0) => break,
+      Ok(n) => filled += n,
+      Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+      Err(e) => return Err(io_err(e, url, Op::Read)),
+    }
+  }
+  buf.truncate(filled);
   Ok(buf)
 }
 pub(super) type BatchFn<S, T> = fn(S, &Url) -> FsResult<(VecDeque<FsResult<T>>, Option<S>)>;
@@ -362,7 +371,19 @@ pub(super) async fn stream_write_chunks<F: Send + 'static>(
   }
   Ok((file, pending))
 }
+pub(super) struct OpenedWrite {
+  pub(super) file: std::fs::File,
+  pub(super) created: Option<(u64, u64)>,
+  pub(super) existing_len: u64,
+}
 pub(super) fn open_for_write(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, opts: &WriteOptions) -> FsResult<(std::fs::File, Option<(u64, u64)>)> {
+  let opened = open_for_write_inner(path, root, cache, url, opts, true)?;
+  Ok((opened.file, opened.created))
+}
+pub(super) fn open_for_write_sized(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, opts: &WriteOptions, data_len: usize) -> FsResult<OpenedWrite> {
+  open_for_write_inner(path, root, cache, url, opts, data_len == 0)
+}
+fn open_for_write_inner(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, opts: &WriteOptions, eager_truncate: bool) -> FsResult<OpenedWrite> {
   let no_im = opts.if_match.is_none();
   let spec = SafeOpenOptions {
     read: false,
@@ -370,17 +391,18 @@ pub(super) fn open_for_write(path: &Path, root: Option<&Path>, cache: Option<&Ro
     append: opts.append,
     create: no_im && !opts.exclusive,
     create_new: no_im && opts.exclusive,
-    truncate: no_im && !opts.append && !opts.exclusive,
+    truncate: eager_truncate && no_im && !opts.append && !opts.exclusive,
     mode: no_im.then_some(opts.mode).flatten(),
   };
   let (sf, meta) = open_local(path, root, cache, url, Op::Mut, spec, opts.if_match.as_deref())?;
+  let existing_len = meta.len();
   let (created, me) = (opts.exclusive.then(|| dev_ino_of(&meta)), |e| io_err(e, url, Op::Mut));
   let prep = (|| -> FsResult<()> {
     #[cfg(unix)]
     if let Some(m) = opts.mode {
       sf.set_permissions(std::fs::Permissions::from_mode(m & 0o7777)).map_err(me)?;
     }
-    if opts.if_match.is_some() && !opts.append {
+    if eager_truncate && opts.if_match.is_some() && !opts.append {
       sf.set_len(0).map_err(me)?;
     }
     Ok(())
@@ -390,7 +412,7 @@ pub(super) fn open_for_write(path: &Path, root: Option<&Path>, cache: Option<&Ro
     created.into_iter().for_each(|di| unlink_if_inode(path, root, cache, di, url));
     return Err(err);
   }
-  Ok((sf, created))
+  Ok(OpenedWrite { file: sf, created, existing_len })
 }
 
 pub(super) fn resolve_and_stat_with_root(url: &Url, opened: Option<(&Path, Result<&ConfinedRoot, &FsError>)>, follow: bool) -> FsResult<ResolveAndStatResult> {

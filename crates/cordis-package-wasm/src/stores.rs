@@ -70,13 +70,27 @@ impl StoreBucket {
   }
 
   fn insert_entry_with_version(&mut self, key: &str, value: Arc<[u8]>, expires_at: Option<Instant>, version: u64, compact_heap: bool) -> (Option<KvEntry>, bool) {
-    let old_had_ttl = self.entries.get(key).is_some_and(|e| e.expires_at.is_some());
-    let shared_key: Arc<str> = if let Some(existing_key) = self.sorted_keys.get(key) {
-      Arc::clone(existing_key)
-    } else {
-      let k: Arc<str> = Arc::from(key);
-      self.sorted_keys.insert(Arc::clone(&k));
-      k
+    if expires_at.is_none()
+      && let Some(existing) = self.entries.get_mut(key)
+    {
+      let old_had_ttl = existing.expires_at.is_some();
+      let displaced = std::mem::replace(existing, KvEntry { value, expires_at: None, version });
+      if old_had_ttl {
+        self.live_ttl_entries = self.live_ttl_entries.saturating_sub(1);
+        if compact_heap {
+          self.maybe_compact_expiry_heap();
+        }
+      }
+      return (Some(displaced), old_had_ttl);
+    }
+    let existing_kv = self.entries.get_key_value(key).map(|(k, e)| (Arc::clone(k), e.expires_at.is_some()));
+    let (shared_key, old_had_ttl) = match existing_kv {
+      Some((k, had_ttl)) => (k, had_ttl),
+      None => {
+        let k: Arc<str> = Arc::from(key);
+        self.sorted_keys.insert(Arc::clone(&k));
+        (k, false)
+      }
     };
     if let Some(exp) = expires_at {
       self.expiry_heap.push(Reverse((exp, version, Arc::clone(&shared_key))));
@@ -509,6 +523,7 @@ impl KvStore {
       return Ok(KvListKeysPageResponse { keys: Vec::new(), next_cursor: None });
     };
     let g = self.inner.read_bucket_purged(&bucket, now);
+    let all_live = g.expiry_heap.peek().is_none_or(|Reverse((exp, _, _))| *exp > now);
     let pfx = prefix.filter(|p| !p.is_empty());
     let start_bound = match (cursor, pfx) {
       (Some(c), Some(p)) if c >= p => Bound::Excluded(c),
@@ -518,7 +533,8 @@ impl KvStore {
       (None, None) => Bound::Unbounded,
     };
     let max_items = limit.map(|l| l as usize);
-    let mut keys: Vec<String> = Vec::new();
+    let initial_cap = max_items.map_or(0, |l| l.min(g.sorted_keys.len()).min(1024));
+    let mut keys: Vec<String> = Vec::with_capacity(initial_cap);
     let mut keys_encoded_bytes = 0usize;
     let mut last_key_frame = 0usize;
     let mut has_more = false;
@@ -528,7 +544,7 @@ impl KvStore {
       {
         break;
       }
-      if g.get_live(k, now).is_none() {
+      if !all_live && g.get_live(k, now).is_none() {
         continue;
       }
       if let Some(cap) = max_bytes {
@@ -688,29 +704,29 @@ impl KvStore {
     if entries.is_empty() {
       return Ok(());
     }
-    let mut resolved_expiries = Vec::with_capacity(entries.len());
-    for entry in &entries {
+    let mut resolved: Vec<(KvSetEntry, Option<Instant>)> = Vec::with_capacity(entries.len());
+    for entry in entries {
       if let Some(max) = max_value_bytes {
         check_kv_val_len(entry.value.len(), max)?;
       }
       let exp = if entry.ttl_ms != Some(0) { self.inner.resolve_expires_at(now, entry.ttl_ms)? } else { None };
       entry.key.len().checked_add(entry.value.len()).ok_or_else(|| "kv entry byte size overflow".to_owned())?;
-      resolved_expiries.push(exp);
+      resolved.push((entry, exp));
     }
-    let effective: Vec<(KvSetEntry, Option<Instant>)> = if entries.len() <= 1 {
-      entries.into_iter().zip(resolved_expiries).collect()
+    let effective: Vec<(KvSetEntry, Option<Instant>)> = if resolved.len() <= 1 {
+      resolved
     } else {
-      let mut last_idx: HashMap<&str, usize> = HashMap::with_capacity(entries.len());
-      for (idx, entry) in entries.iter().enumerate() {
+      let mut last_idx: HashMap<&str, usize> = HashMap::with_capacity(resolved.len());
+      for (idx, (entry, _)) in resolved.iter().enumerate() {
         last_idx.insert(entry.key.as_str(), idx);
       }
-      if last_idx.len() == entries.len() {
-        entries.into_iter().zip(resolved_expiries).collect()
+      if last_idx.len() == resolved.len() {
+        resolved
       } else {
         let mut effective_indices: Vec<usize> = last_idx.into_values().collect();
         effective_indices.sort_unstable();
         let mut out = Vec::with_capacity(effective_indices.len());
-        let mut iter = entries.into_iter().zip(resolved_expiries).enumerate();
+        let mut iter = resolved.into_iter().enumerate();
         for target in effective_indices {
           for (idx, item) in iter.by_ref() {
             if idx == target {

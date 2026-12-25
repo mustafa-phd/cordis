@@ -378,6 +378,27 @@ fn assemble_head(pre: Option<String>, close_tag: Option<&'static str>, mut head:
   match pre {
     Some(mut p) => {
       let close_len = close_tag.map_or(0, |t| t.len() + 3);
+      let prefix_len = p.len() + head.len() + close_len;
+      if prefix_len <= 512 && post.capacity() >= prefix_len + post.len() + extra {
+        let mut buf = [0u8; 512];
+        let mut n = 0;
+        buf[n..n + p.len()].copy_from_slice(p.as_bytes());
+        n += p.len();
+        buf[n..n + head.len()].copy_from_slice(head.as_bytes());
+        n += head.len();
+        if let Some(tag) = close_tag {
+          buf[n..n + 2].copy_from_slice(b"</");
+          n += 2;
+          buf[n..n + tag.len()].copy_from_slice(tag.as_bytes());
+          n += tag.len();
+          buf[n] = b'>';
+          n += 1;
+        }
+        if let Ok(prefix) = std::str::from_utf8(&buf[..n]) {
+          post.insert_str(0, prefix);
+          return post;
+        }
+      }
       p.reserve_exact(head.len() + close_len + post.len() + extra);
       p.push_str(&head);
       if let Some(tag) = close_tag {
@@ -904,10 +925,16 @@ impl StreamEngine {
     self.core.synthesize_links(&nodes);
     let mut head_html = String::new();
     if !nodes.is_empty() {
-      let segs = self.walk_in_order(Html::Fragment(nodes), pre_len.saturating_add(out_len), true, 0)?;
-      self.io_mut().buffered_bytes = self.io().buffered_bytes.saturating_add(segs_bytes(&segs));
-      let mut hq = VecDeque::from(segs);
-      self.drain_to_completion(&mut hq, &mut head_html, false).await?;
+      let mut segs = self.walk_in_order(Html::Fragment(nodes), pre_len.saturating_add(out_len), true, 0)?;
+      if segs.len() == 1 && matches!(segs.first(), Some(Seg::Html(_))) {
+        if let Some(Seg::Html(h)) = segs.pop() {
+          head_html = h;
+        }
+      } else {
+        self.io_mut().buffered_bytes = self.io().buffered_bytes.saturating_add(segs_bytes(&segs));
+        let mut hq = VecDeque::from(segs);
+        self.drain_to_completion(&mut hq, &mut head_html, false).await?;
+      }
     }
     let (has_island, out) = {
       let io = self.io_mut();

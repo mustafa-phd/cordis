@@ -2,17 +2,13 @@ use super::Fs;
 use crate::{
   EntryType, FsErrorCode, FsPermissionSet, FsResult, GlobMatcher, PathInput, WalkEntry, WalkOptions,
   error::{ensure, inv_path},
-  path::{ensure_trailing_slash, is_hierarchical, join_child_url},
+  path::{FastHashSet, ensure_trailing_slash, is_hierarchical, join_child_url},
 };
 use futures_util::{
   StreamExt,
   stream::{self, BoxStream},
 };
-use std::{
-  borrow::Cow,
-  collections::{HashSet, VecDeque},
-  sync::Arc,
-};
+use std::{borrow::Cow, sync::Arc};
 use url::Url;
 
 struct WalkFrame {
@@ -29,8 +25,8 @@ struct WalkState {
   stack: Vec<WalkFrame>,
   frame_dirs: Vec<WalkFrame>,
   cur: Option<WalkFrame>,
-  pending: VecDeque<(String, EntryType)>,
-  visited: HashSet<Url>,
+  pending: Vec<(String, EntryType)>,
+  visited: FastHashSet<Url>,
   yielded: usize,
   init_root: Option<Url>,
   done: bool,
@@ -54,9 +50,16 @@ impl WalkState {
   }
   fn finish_dir(&mut self, url: Url, canon: Option<Url>, rel: String, depth: usize, descend: bool, yield_dir: bool) -> Option<WalkEntry> {
     if descend {
-      let mut du = url.clone();
+      if yield_dir {
+        let mut du = url.clone();
+        ensure_trailing_slash(&mut du);
+        self.frame_dirs.push(WalkFrame { url: Arc::new(du), canon: canon.map(Arc::new), rel: rel.clone(), depth: depth + 1 });
+        return Some(WalkEntry { url, relative_path: rel, entry_type: EntryType::Directory, depth });
+      }
+      let mut du = url;
       ensure_trailing_slash(&mut du);
-      self.frame_dirs.push(WalkFrame { url: Arc::new(du), canon: canon.map(Arc::new), rel: rel.clone(), depth: depth + 1 });
+      self.frame_dirs.push(WalkFrame { url: Arc::new(du), canon: canon.map(Arc::new), rel, depth: depth + 1 });
+      return None;
     }
     yield_dir.then_some(WalkEntry { url, relative_path: rel, entry_type: EntryType::Directory, depth })
   }
@@ -84,7 +87,7 @@ impl WalkState {
       }
     }
     loop {
-      if let Some((name, raw_type)) = self.pending.pop_front()
+      if let Some((name, raw_type)) = self.pending.pop()
         && let Some(f) = self.cur.as_ref()
       {
         let rel: Cow<'_, str> = if f.rel.is_empty() { Cow::Borrowed(&name) } else { Cow::Owned(format!("{}/{name}", f.rel)) };
@@ -159,20 +162,20 @@ impl WalkState {
       if !self.permits_read(&frame.url) {
         continue;
       }
-      let mut stream = match self.fs.readdir_stream(frame.url.as_ref()).await {
+      let mut stream = match self.fs.readdir_stream_resolved((*frame.url).clone()).await {
         Ok(s) => s,
         Err(e) if e.code == FsErrorCode::InterceptDenied => continue,
         Err(e) => return Some(Err(e)),
       };
-      let mut entries = Vec::new();
+      self.pending.clear();
       while let Some(item) = stream.next().await {
         match item {
-          Ok(e) => entries.push((e.name, e.entry_type)),
+          Ok(e) => self.pending.push((e.name, e.entry_type)),
           Err(e) => return Some(Err(e)),
         }
       }
-      entries.sort_by(|a, b| a.0.cmp(&b.0));
-      (self.pending, self.cur) = (VecDeque::from(entries), Some(frame));
+      self.pending.sort_by(|a, b| b.0.cmp(&a.0));
+      self.cur = Some(frame);
     }
   }
 }
@@ -199,8 +202,8 @@ impl Fs {
         stack: Vec::new(),
         frame_dirs: Vec::new(),
         cur: None,
-        pending: VecDeque::new(),
-        visited: HashSet::new(),
+        pending: Vec::new(),
+        visited: FastHashSet::default(),
         yielded: 0,
         init_root: Some(root_url),
         done: false,

@@ -128,16 +128,17 @@ impl<E: Clone> DynamicRadixNode<E> {
     }
     removed
   }
-  fn visit<'a>(&self, path: &'a str, mask: u16, cap: &mut Vec<&'a str>, on_route: &mut impl FnMut(&CompiledRoute<E>, &[&'a str], Option<&'a str>)) {
+  fn visit<'a>(&self, path: &'a str, mask: u16, cap: &mut ParamCap<'a>, on_route: &mut impl FnMut(&CompiledRoute<E>, &[&'a str], Option<&'a str>)) {
     if (self.bits.mask & mask) == 0 {
       return;
     }
     let Some((h, rest)) = next_seg(path) else {
+      let slice = cap.as_slice();
       for r in self.ids.values() {
-        on_route(r, cap, None);
+        on_route(r, slice, None);
       }
       for r in self.wc.values() {
-        on_route(r, cap, Some(""));
+        on_route(r, slice, Some(""));
       }
       return;
     };
@@ -150,9 +151,61 @@ impl<E: Clone> DynamicRadixNode<E> {
       cap.pop();
     }
     if !self.wc.is_empty() {
+      let slice = cap.as_slice();
       for r in self.wc.values() {
-        on_route(r, cap, Some(path));
+        on_route(r, slice, Some(path));
       }
+    }
+  }
+}
+
+enum ParamCap<'a> {
+  Inline { buf: [&'a str; 8], len: usize },
+  Heap(Vec<&'a str>),
+}
+
+impl<'a> ParamCap<'a> {
+  #[inline]
+  const fn new() -> Self {
+    Self::Inline { buf: [""; 8], len: 0 }
+  }
+  #[inline]
+  fn clear(&mut self) {
+    match self {
+      Self::Inline { len, .. } => *len = 0,
+      Self::Heap(v) => v.clear(),
+    }
+  }
+  #[inline]
+  fn push(&mut self, seg: &'a str) {
+    match self {
+      Self::Inline { buf, len } if *len < buf.len() => {
+        buf[*len] = seg;
+        *len += 1;
+      }
+      Self::Inline { buf, len } => {
+        let mut v = Vec::with_capacity(*len + 4);
+        v.extend_from_slice(&buf[..*len]);
+        v.push(seg);
+        *self = Self::Heap(v);
+      }
+      Self::Heap(v) => v.push(seg),
+    }
+  }
+  #[inline]
+  fn pop(&mut self) {
+    match self {
+      Self::Inline { len, .. } => *len = len.saturating_sub(1),
+      Self::Heap(v) => {
+        let _ = v.pop();
+      }
+    }
+  }
+  #[inline]
+  fn as_slice(&self) -> &[&'a str] {
+    match self {
+      Self::Inline { buf, len } => &buf[..*len],
+      Self::Heap(v) => v.as_slice(),
     }
   }
 }
@@ -239,7 +292,7 @@ impl<E: Clone> RouteTable<E> {
     self.descriptors.values().map(|d| (**d).clone()).collect()
   }
   fn visit_matching<'a>(
-    &self, exact_hit: Option<&ExactPathEntry<E>>, paths: (&'a str, &'a str), mask: u16, cap: &mut Vec<&'a str>, pred: impl Fn(&CompiledRoute<E>) -> bool,
+    &self, exact_hit: Option<&ExactPathEntry<E>>, paths: (&'a str, &'a str), mask: u16, cap: &mut ParamCap<'a>, pred: impl Fn(&CompiledRoute<E>) -> bool,
     mut on_hit: impl FnMut(u64, E, Option<Arc<MatchedParams>>),
   ) {
     let (full_path, trimmed) = paths;
@@ -263,7 +316,7 @@ impl<E: Clone> RouteTable<E> {
     let trimmed = path.trim().trim_matches('/');
     let (exact_key, req_mask) = (normalize_trimmed(trimmed), request_match_mask(method));
     let exact_hit = self.exact.get(exact_key.as_ref());
-    let (mut cap, mut first, mut multi) = (Vec::new(), None, Vec::new());
+    let (mut cap, mut first, mut multi) = (ParamCap::new(), None, Vec::new());
     self.visit_matching(
       exact_hit,
       (path, trimmed),

@@ -659,15 +659,19 @@ impl Eval<'_> {
             .or_else(|| allow_flat.then(|| self.ctx.components.get(name).map(|dt| (self.ctx.scoped_components.and_then(|s| s.resolve_fallback_path(name, &dt.hash)), dt.as_ref()))).flatten())
             .ok_or_else(|| TemplateError::Render(format!("component `<{name}>` is not registered")))?;
           let slot_scope = (!cs.is_empty()).then(|| SlotScope::new(cs, frame));
-          let mut cp = InlineMap::new();
-          for (k, v) in props {
-            let val = match v {
-              PropArg::Static(s) => Cow::Borrowed(s),
-              PropArg::Expr { expr, span } => eval_expr(expr, env, frames, self.ctx.hosts, self.budget, *span)?,
-            };
-            cp.insert(k.as_str(), val);
+          if props.is_empty() {
+            self.eval_child(child, child_path, Props::Empty, slot_scope.as_ref(), out)?;
+          } else {
+            let mut cp = InlineMap::new();
+            for (k, v) in props {
+              let val = match v {
+                PropArg::Static(s) => Cow::Borrowed(s),
+                PropArg::Expr { expr, span } => eval_expr(expr, env, frames, self.ctx.hosts, self.budget, *span)?,
+              };
+              cp.insert(k.as_str(), val);
+            }
+            self.eval_child(child, child_path, cp.as_props(), slot_scope.as_ref(), out)?;
           }
-          self.eval_child(child, child_path, if props.is_empty() { Props::Empty } else { cp.as_props() }, slot_scope.as_ref(), out)?;
         }
       }
     }

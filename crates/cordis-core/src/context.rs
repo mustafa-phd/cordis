@@ -2,9 +2,9 @@ use crate::{
   component::ComponentRegistryInner,
   events::{EventBus, Scope},
   fiber::{Disposable, EffectOutput, Fiber, FiberInner, RuntimeTracker},
-  reflect::{InterceptLink, IsolateTable, NEXT_ISOLATE_VER, RealmId},
+  reflect::{InterceptLink, IsolateMap, NEXT_ISOLATE_VER, RealmId},
   service::{Service, ServiceRegistryInner},
-  utils::{AnyArc, CachePadded, CoreError, hash_str_const},
+  utils::{AnyArc, CachePadded, CoreError, FastMap, hash_str_const},
 };
 use futures_util::future::BoxFuture;
 use std::{
@@ -69,7 +69,8 @@ pub(super) struct ContextInner {
   pub(super) is_root: bool,
   pub(super) generation: u64,
   pub(super) scope: Scope,
-  isolate_named: Option<Arc<IsolateTable>>,
+  isolate_id: u64,
+  isolate_named: Option<Arc<IsolateMap>>,
   intercept: Option<Arc<InterceptLink>>,
   meta: Option<Arc<HashMap<Arc<str>, AnyArc>>>,
 }
@@ -90,7 +91,7 @@ impl Context {
   }
   pub(super) fn root_with_fiber(root: Arc<RootState>, fiber: Fiber) -> Self {
     let is_root = fiber.is_root();
-    Self { inner: Arc::new(ContextInner { root, root_fiber: fiber.clone(), fiber, is_root, generation: 1, scope: Scope::root(), isolate_named: None, intercept: None, meta: None }) }
+    Self { inner: Arc::new(ContextInner { root, root_fiber: fiber.clone(), fiber, is_root, generation: 1, scope: Scope::root(), isolate_id: 0, isolate_named: None, intercept: None, meta: None }) }
   }
   pub(super) fn map_inner(&self, f: impl FnOnce(&mut ContextInner)) -> Self {
     let mut i = (*self.inner).clone();
@@ -99,13 +100,15 @@ impl Context {
   }
   fn isolate_cow(&self, name: Cow<'static, str>, realm: Option<RealmId>) -> Context {
     self.map_inner(|i| {
-      Arc::make_mut(i.isolate_named.get_or_insert_with(|| Arc::new(IsolateTable::default()))).insert(name, (realm.unwrap_or_default(), NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed)))
+      let ver = NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed);
+      i.isolate_id = ver;
+      let _ = Arc::make_mut(i.isolate_named.get_or_insert_with(|| Arc::new(FastMap::default()))).insert(name, (realm.unwrap_or_default(), ver));
     })
   }
   getters! { |s|
     pub(super) fn is_root(&self) -> bool => s.inner.is_root;
-    pub(super) fn realm_and_version_hashed(&self, name: &str, name_hash: u64) -> (RealmId, u64) => s.inner.isolate_named.as_ref().and_then(|m| m.get_hashed(name, name_hash)).unwrap_or((RealmId::SHARED, 0));
-    pub(super) fn realm_and_version(&self, name: &str) -> (RealmId, u64) => s.inner.isolate_named.as_ref().and_then(|m| m.get(name)).unwrap_or((RealmId::SHARED, 0));
+    pub(super) fn isolate_id(&self) -> u64 => s.inner.isolate_id;
+    pub(super) fn realm_and_version(&self, name: &str) -> (RealmId, u64) => s.inner.isolate_named.as_ref().and_then(|m| m.get(name).copied()).unwrap_or((RealmId::SHARED, 0));
     pub fn realm_id(&self, name: &str) -> RealmId => s.realm_and_version(name).0;
     pub fn root(&self) -> Context => Self::root_with_fiber(Arc::clone(&s.inner.root), s.inner.root.root_fiber.get().and_then(Weak::upgrade).map_or_else(|| s.inner.root_fiber.clone(), |inner| Fiber { inner }));
     pub fn fiber(&self) -> &Fiber => &s.inner.fiber;
@@ -160,8 +163,14 @@ impl Context {
       return self.clone();
     }
     self.map_inner(|i| {
-      let m = Arc::make_mut(i.isolate_named.get_or_insert_with(|| Arc::new(IsolateTable::default())));
-      it.for_each(|(n, r)| m.insert(Cow::Owned(n.into()), (r.unwrap_or_default(), NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed))));
+      let m = Arc::make_mut(i.isolate_named.get_or_insert_with(|| Arc::new(FastMap::default())));
+      let mut last_ver = i.isolate_id;
+      it.for_each(|(n, r)| {
+        let ver = NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed);
+        last_ver = ver;
+        let _ = m.insert(Cow::Owned(n.into()), (r.unwrap_or_default(), ver));
+      });
+      i.isolate_id = last_ver;
     })
   }
   pub fn intercept_named_batch<I: IntoIterator<Item = (N, AnyArc)>, N: Into<String>>(&self, entries: I) -> Context {

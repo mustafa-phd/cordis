@@ -389,6 +389,26 @@ where
           let pre = la.alloc_weight_capped(rem).saturating_add(ra.alloc_weight_capped(rem));
           budget.charge_alloc(pre, sp)?;
           let s = match (l, r) {
+            (EvalVal::Owned(TemplateValue::String(mut a)), EvalVal::Owned(TemplateValue::String(b))) => {
+              a.push_str(&b);
+              a
+            }
+            (EvalVal::Owned(TemplateValue::String(mut a)), EvalVal::Borrowed(TemplateValue::String(b))) => {
+              a.push_str(b);
+              a
+            }
+            (EvalVal::Borrowed(TemplateValue::String(a)), EvalVal::Borrowed(TemplateValue::String(b))) => {
+              let mut s = String::with_capacity(a.len() + b.len());
+              s.push_str(a);
+              s.push_str(b);
+              s
+            }
+            (EvalVal::Borrowed(TemplateValue::String(a)), EvalVal::Owned(TemplateValue::String(b))) => {
+              let mut s = String::with_capacity(a.len() + b.len());
+              s.push_str(a);
+              s.push_str(&b);
+              s
+            }
             (EvalVal::Owned(TemplateValue::String(mut a)), r) => {
               let _ = write!(a, "{}", r.as_ref());
               a

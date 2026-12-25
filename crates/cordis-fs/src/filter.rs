@@ -1,6 +1,6 @@
 use super::{
   FsError, FsResult,
-  glob::{ScannedGlob, fg_globstar_prefix, scan_glob},
+  glob::{CompiledGlob, ScannedGlob, fg_globstar_prefix, scan_glob},
   path::path_prefix_match,
 };
 use std::sync::Arc;
@@ -49,7 +49,7 @@ impl CompiledWatchFilter {
         };
         Some(fg.map(|fg| {
           let pre = fg_globstar_prefix(&fg);
-          (fg, pre)
+          CompiledGlob::compile(fg, pre)
         }))
       } else {
         None
@@ -62,7 +62,7 @@ impl CompiledWatchFilter {
           && match pat {
             None => true,
             Some(None) => false,
-            Some(Some((fg, pre))) => matches_upward(fg, *pre, path, base.len()),
+            Some(Some(compiled)) => matches_upward(compiled, path, base.len()),
           }
       });
       if best.is_some_and(|(_, (neg, _, _))| !*neg) {
@@ -100,11 +100,15 @@ fn norm_rel(raw: &str) -> Option<Vec<&str>> {
     Some(segs)
   })
 }
-fn matches_upward(fg: &str, pre: Option<usize>, path: &str, min_len: usize) -> bool {
+fn matches_upward(compiled: &CompiledGlob, path: &str, min_len: usize) -> bool {
+  let trimmed = path.trim_start_matches('/');
+  if matches!(compiled, CompiledGlob::PrefixTree(_)) {
+    return compiled.is_match(trimmed);
+  }
   let mut end = path.len();
   while end >= min_len {
     let slice = path[..end].trim_start_matches('/');
-    if fast_glob::glob_match(fg, slice) || pre.is_some_and(|k| fast_glob::glob_match(&fg[..k], slice)) {
+    if compiled.is_match(slice) {
       return true;
     }
     match path[..end].rfind('/') {

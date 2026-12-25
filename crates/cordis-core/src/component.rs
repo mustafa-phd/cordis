@@ -1,23 +1,23 @@
 use crate::{
   context::Context,
-  fiber::{EffectEntry, EffectOutput, Fiber, FiberInner, FiberOptions, InternalDisposer},
-  reflect::{Inject, RealmId, declared_provisions, downcast_cfg},
+  fiber::{EffectEntry, EffectLabel, EffectOutput, Fiber, FiberInner, FiberOptions, InternalDisposer},
+  reflect::{Inject, RealmId, declared_provisions, downcast_cfg, empty_inject},
   service::Service,
   utils::{
     AnyArc, CoreError, FastMap, FastSet,
     chain::{Chain, Key},
     into_any_arc,
     lock::{read, write},
+    unit_arc,
   },
 };
 use futures_util::future::{BoxFuture, ready};
 use std::{
   any::Any,
-  borrow::Cow,
   collections::{HashMap, HashSet},
   future::Future,
   sync::{
-    Arc, OnceLock, RwLock, Weak,
+    Arc, RwLock, Weak,
     atomic::{AtomicU64, AtomicUsize, Ordering},
   },
 };
@@ -30,17 +30,7 @@ pub(super) enum ComponentExecutor {
   Sync(SyncExecutorFn),
   Async(ExecutorFn),
 }
-
 static NEXT_COMPONENT_ID: AtomicU64 = AtomicU64::new(1);
-
-fn unit_any_arc() -> AnyArc {
-  static UNIT: OnceLock<AnyArc> = OnceLock::new();
-  Arc::clone(UNIT.get_or_init(|| Arc::new(())))
-}
-fn empty_inject_arc() -> Arc<Inject> {
-  static EMPTY: OnceLock<Arc<Inject>> = OnceLock::new();
-  Arc::clone(EMPTY.get_or_init(|| Arc::new(Inject::empty())))
-}
 
 struct OverrideSpec<'a> {
   name: String,
@@ -149,21 +139,24 @@ macro_rules! fwd_inject {
   (name: $($m:ident => $im:ident),+ $(,)?) => { $(pub fn $m(mut self, name: impl Into<String>) -> Self { self.inject = self.inject.$im(name); self })+ };
 }
 impl Component {
-  fn from_component_executor(executor: ComponentExecutor) -> Self {
+  fn from_comp_executor(executor: ComponentExecutor) -> Self {
     Self { id: NEXT_COMPONENT_ID.fetch_add(1, Ordering::Relaxed), name: None, inject: Inject::empty(), provide: Vec::new(), executor }
   }
   pub fn from_executor(executor: ExecutorFn) -> Self {
-    Self::from_component_executor(ComponentExecutor::Async(executor))
+    Self::from_comp_executor(ComponentExecutor::Async(executor))
   }
   pub fn new<F: Fn(Context) -> Result<EffectOutput, CoreError> + Send + Sync + 'static>(f: F) -> Self {
-    Self::from_component_executor(ComponentExecutor::Sync(Arc::new(move |ctx, _| f(ctx))))
+    Self::from_comp_executor(ComponentExecutor::Sync(Arc::new(move |ctx, _| f(ctx))))
   }
   pub fn new_async<F: Fn(Context) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<EffectOutput, CoreError>> + Send + 'static>(f: F) -> Self {
     let f = Arc::new(f);
     Self::from_executor(Arc::new(move |ctx, _| Box::pin(f(ctx))))
   }
   pub fn with_config<C: Any + Send + Sync + 'static, F: Fn(Context, Arc<C>) -> Result<EffectOutput, CoreError> + Send + Sync + 'static>(f: F) -> Self {
-    Self::from_component_executor(ComponentExecutor::Sync(Arc::new(move |ctx, cfg| f(ctx.clone(), downcast_cfg::<C>(&ctx.fiber().name(), cfg)?))))
+    Self::from_comp_executor(ComponentExecutor::Sync(Arc::new(move |ctx, cfg| {
+      let typed = downcast_cfg::<C>(&ctx.fiber().name(), cfg)?;
+      f(ctx, typed)
+    })))
   }
   pub fn with_config_async<C: Any + Send + Sync + 'static, F: Fn(Context, Arc<C>) -> BoxFuture<'static, Result<EffectOutput, CoreError>> + Send + Sync + 'static>(f: F) -> Self {
     let f = Arc::new(f);
@@ -248,17 +241,23 @@ impl FiberSet {
       }
     }
   }
-  fn remove(&mut self, fiber_id: u64) {
+  fn remove(&mut self, fiber_id: u64) -> bool {
     match self {
-      Self::Empty => {}
-      Self::One(existing) if existing.id() == fiber_id => *self = Self::Empty,
-      Self::One(_) => {}
+      Self::Empty => true,
+      Self::One(existing) if existing.id() == fiber_id => {
+        *self = Self::Empty;
+        true
+      }
+      Self::One(_) => false,
       Self::Many(c, m) => {
         if let Some(k) = m.remove(&fiber_id) {
           c.remove(k);
         }
         if c.is_empty() {
           *self = Self::Empty;
+          true
+        } else {
+          false
         }
       }
     }
@@ -290,8 +289,8 @@ impl ComponentRuntime {
   pub(super) fn add_fiber(&self, fiber: Fiber) {
     write(&self.fibers).add(fiber);
   }
-  pub(super) fn remove_fiber(&self, fiber_id: u64) {
-    write(&self.fibers).remove(fiber_id);
+  pub(super) fn remove_fiber(&self, fiber_id: u64) -> bool {
+    write(&self.fibers).remove(fiber_id)
   }
 }
 
@@ -404,7 +403,7 @@ impl ComponentRegistryInner {
 
 impl Context {
   getters! { |s|
-    pub fn use_component(&self, component: Component) -> Result<Fiber, CoreError> => s.use_component_with(component, unit_any_arc(), FiberOptions::default());
+    pub fn use_component(&self, component: Component) -> Result<Fiber, CoreError> => s.use_component_with(component, unit_arc(), FiberOptions::default());
     pub fn replace(&self, old: &Component, new_comp: Component) -> Vec<Fiber> => s.try_replace(old, new_comp).unwrap_or_default();
   }
   pub fn plugin<P: Plugin>(&self, plugin: P) -> Result<Fiber, CoreError>
@@ -478,27 +477,29 @@ impl Context {
       comps.detect_cycle_for(0, &name, &owner, &component.inject, &declared_provisions(&owner, &component.provide))?;
     }
     let runtime = comps.get_or_insert_runtime(&component);
-    let inject = if component.inject.is_empty() { empty_inject_arc() } else { Arc::new(component.inject) };
+    let inject = if component.inject.is_empty() { empty_inject() } else { Arc::new(component.inject) };
     let fiber = Fiber::new_child(Arc::clone(&owner.inner.root), owner.clone(), options, config, Arc::clone(&inject), Arc::clone(&runtime));
     let fiber_ctx = owner.map_inner(|i| {
       (i.fiber, i.generation, i.is_root) = (fiber.clone(), 0, false);
     });
-    let watcher_ctx = (!inject.is_empty()).then(|| fiber_ctx.clone());
-    write(&fiber.inner.data).ctx = Some(fiber_ctx);
+    write(&fiber.inner.data).ctx = Some(fiber_ctx.clone());
     runtime.add_fiber(fiber.clone());
     let (f_disp, owner_weak) = (fiber.clone(), Arc::downgrade(&owner.fiber().inner));
-    let parent_disp =
-      owner.fiber().effect_with_entry(&owner, move || Ok(EffectEntry::from_internal(InternalDisposer::ChildFiber(f_disp), Some(Cow::Borrowed("fiber")), Some(owner_weak)))).inspect_err(|_| {
-        runtime.remove_fiber(fiber.id());
-        comps.remove_if_drained(&runtime);
+    let parent_disp = owner
+      .fiber()
+      .effect_with_entry(&owner, move || Ok(EffectEntry::from_internal(InternalDisposer::ChildFiber(f_disp), Some(EffectLabel::Static("fiber")), Some(owner_weak))))
+      .inspect_err(|_| {
+        if runtime.remove_fiber(fiber.id()) {
+          comps.remove_if_drained(&runtime);
+        }
         write(&fiber.inner.data).ctx = None;
       })?;
     if !runtime.provide.is_empty() {
       let mut idx = write(&comps.providers);
       runtime.provide.iter().for_each(|svc| idx.add(&fiber, svc));
     }
-    if let Some(w_ctx) = watcher_ctx {
-      self.inner.root.services.update_watchers(&fiber, &w_ctx, &Inject::empty(), &inject);
+    if !inject.is_empty() {
+      self.inner.root.services.update_watchers(&fiber, &fiber_ctx, &Inject::empty(), &inject);
     }
     fiber.finish_mount(parent_disp);
     Ok(fiber)
