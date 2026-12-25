@@ -9,7 +9,7 @@ use crate::{WasmEvent, WasmEventEnvelope, WasmRpcCallerContext, WasmRpcService};
 use cordis_core::Context;
 use cordis_core::lock::lock;
 use cordis_timer::{CronSchedule, TimerHandle, TimerKind, TimerService};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -197,8 +197,24 @@ impl NamedEntry {
   }
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum TimerScheduleParams {
+  DelayMs(u64),
+  Cron { expression: String, utc_offset_secs: i32 },
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct AnonTimerDedupKey {
+  owner_id: Option<u64>,
+  kind: WireTimerKind,
+  schedule: TimerScheduleParams,
+  event_name: String,
+  payload: Arc<[u8]>,
+}
+
 struct TimerEntry {
   name: Option<String>,
+  dedup_key: Option<AnonTimerDedupKey>,
   event_name: String,
   kind: WireTimerKind,
   ctrl: TimerControl,
@@ -248,6 +264,7 @@ impl TimerEntry {
 struct TimerBridgeState {
   handles: super::OwnedBridgeTable<TimerEntry>,
   named: BTreeMap<String, NamedEntry>,
+  anon_dedup: HashMap<AnonTimerDedupKey, u64>,
 }
 
 impl TimerBridgeState {
@@ -265,11 +282,19 @@ impl TimerBridgeState {
   }
 
   fn insert_handle(&mut self, id: u64, owner: Option<u64>, entry: TimerEntry) {
+    if let Some(ref key) = entry.dedup_key {
+      self.anon_dedup.entry(key.clone()).or_insert(id);
+    }
     self.handles.insert(id, owner, entry);
   }
 
   fn remove_handle(&mut self, id: u64) -> Option<super::OwnedBridgeEntry<TimerEntry>> {
     let entry = self.handles.remove(id)?;
+    if let Some(ref key) = entry.value.dedup_key
+      && self.anon_dedup.get(key) == Some(&id)
+    {
+      self.anon_dedup.remove(key);
+    }
     if let Some(ref name) = entry.value.name
       && self.named.get(name).is_some_and(|n| n.timer_id == id)
     {
@@ -324,12 +349,13 @@ fn validate_timer_name(name: &str) -> Result<(), String> {
 #[allow(clippy::too_many_arguments)]
 fn commit_timer_handle(
   mut g: std::sync::MutexGuard<'_, TimerBridgeState>, state: &Arc<Mutex<TimerBridgeState>>, caller: &WasmRpcCallerContext, id: u64, event_name: String, kind: WireTimerKind,
-  named: Option<(String, NamedEntry)>, ctrl: TimerControl, timeout_phase: Option<Arc<AtomicU8>>, old_removed: Option<super::OwnedBridgeEntry<TimerEntry>>, max_bytes: usize,
+  dedup_key: Option<AnonTimerDedupKey>, named: Option<(String, NamedEntry)>, ctrl: TimerControl, timeout_phase: Option<Arc<AtomicU8>>, old_removed: Option<super::OwnedBridgeEntry<TimerEntry>>,
+  max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
   let inserted = try_commit_timeout_phase(timeout_phase.as_ref());
   if inserted {
     let name = named.as_ref().map(|(n, _)| n.clone());
-    g.insert_handle(id, caller.owner_id(), TimerEntry { name, event_name, kind, ctrl, timeout_phase, last_triggered: None });
+    g.insert_handle(id, caller.owner_id(), TimerEntry { name, dedup_key, event_name, kind, ctrl, timeout_phase, last_triggered: None });
     if let Some((n, entry)) = named {
       g.named.insert(n, entry);
     }
@@ -357,20 +383,26 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
         caller.check_event_capability(&req.event_name)?;
         let hops = caller.next_event_hops(&req.event_name)?;
         let delay = validate_delay_ms(req.delay_ms, caller.min_timer_interval_ms())?;
+        let kind = if req.repeat { WireTimerKind::Every } else { WireTimerKind::After };
+        let data = Arc::<[u8]>::from(req.payload);
+        let dedup_key = AnonTimerDedupKey { owner_id: caller.owner_id(), kind, schedule: TimerScheduleParams::DelayMs(req.delay_ms), event_name: req.event_name.clone(), payload: Arc::clone(&data) };
         let g = lock(&state);
+        if caller.is_reapply()
+          && let Some(&existing_id) = g.anon_dedup.get(&dedup_key)
+        {
+          drop(g);
+          return encode_rpc_bounded(&ScheduleTimerResponse { timer_id: existing_id }, max_bytes);
+        }
         check_timer_quota(&g, caller)?;
-        let (id, root, owner_ctx, data) = (next_id.fetch_add(1, Ordering::Relaxed), root_ctx.root(), caller.ctx().unwrap_or(&root_ctx), Arc::<[u8]>::from(req.payload));
+        let (id, root, owner_ctx) = (next_id.fetch_add(1, Ordering::Relaxed), root_ctx.root(), caller.ctx().unwrap_or(&root_ctx));
         let trigger_hops = Arc::new(AtomicU8::new(0));
         let event_name = req.event_name.clone();
-        let (kind, (handle, timeout_phase)) = if req.repeat {
-          (WireTimerKind::Every, (svc.every_in(owner_ctx, delay, make_event_emitter(root, req.event_name, data, hops, Arc::clone(&trigger_hops))), None))
+        let (handle, timeout_phase) = if req.repeat {
+          (svc.every_in(owner_ctx, delay, make_event_emitter(root, req.event_name, data, hops, Arc::clone(&trigger_hops))), None)
         } else {
-          (
-            WireTimerKind::After,
-            schedule_oneshot_timeout(&svc, owner_ctx, delay, &state, id, TimerEvent { root, ev: req.event_name, data, hops, trigger_hops: Arc::clone(&trigger_hops) }, None),
-          )
+          schedule_oneshot_timeout(&svc, owner_ctx, delay, &state, id, TimerEvent { root, ev: req.event_name, data, hops, trigger_hops: Arc::clone(&trigger_hops) }, None)
         };
-        commit_timer_handle(g, &state, caller, id, event_name, kind, None, TimerControl { handle, oneshot_gate: None, base_hops: hops, trigger_hops }, timeout_phase, None, max_bytes)
+        commit_timer_handle(g, &state, caller, id, event_name, kind, Some(dedup_key), None, TimerControl { handle, oneshot_gate: None, base_hops: hops, trigger_hops }, timeout_phase, None, max_bytes)
       },
       "cancel" (req: CancelTimerRequest) -> {
         let cancelled = super::remove_owned_entry(&state, req.timer_id, caller, |g| &g.handles, TimerBridgeState::remove_handle, |v| v.ctrl.handle.dispose());
@@ -417,13 +449,40 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
         let hops = caller.next_event_hops(&req.event_name)?;
         let sched = CronSchedule::parse_with_offset(&req.expression, req.utc_offset_secs).map_err(|e| e.to_string())?;
         validate_cron_min_interval(&sched, caller.min_timer_interval_ms())?;
+        let data = Arc::<[u8]>::from(req.payload);
+        let dedup_key = AnonTimerDedupKey {
+          owner_id: caller.owner_id(),
+          kind: WireTimerKind::Cron,
+          schedule: TimerScheduleParams::Cron { expression: req.expression, utc_offset_secs: req.utc_offset_secs },
+          event_name: req.event_name.clone(),
+          payload: Arc::clone(&data),
+        };
         let g = lock(&state);
+        if caller.is_reapply()
+          && let Some(&existing_id) = g.anon_dedup.get(&dedup_key)
+        {
+          drop(g);
+          return encode_rpc_bounded(&ScheduleTimerResponse { timer_id: existing_id }, max_bytes);
+        }
         check_timer_quota(&g, caller)?;
-        let (id, root, owner_ctx, data) = (next_id.fetch_add(1, Ordering::Relaxed), root_ctx.root(), caller.ctx().unwrap_or(&root_ctx), Arc::<[u8]>::from(req.payload));
+        let (id, root, owner_ctx) = (next_id.fetch_add(1, Ordering::Relaxed), root_ctx.root(), caller.ctx().unwrap_or(&root_ctx));
         let trigger_hops = Arc::new(AtomicU8::new(0));
         let event_name = req.event_name.clone();
         let handle = svc.cron_in(owner_ctx, sched, make_event_emitter(root, req.event_name, data, hops, Arc::clone(&trigger_hops)));
-        commit_timer_handle(g, &state, caller, id, event_name, WireTimerKind::Cron, None, TimerControl { handle, oneshot_gate: None, base_hops: hops, trigger_hops }, None, None, max_bytes)
+        commit_timer_handle(
+          g,
+          &state,
+          caller,
+          id,
+          event_name,
+          WireTimerKind::Cron,
+          Some(dedup_key),
+          None,
+          TimerControl { handle, oneshot_gate: None, base_hops: hops, trigger_hops },
+          None,
+          None,
+          max_bytes,
+        )
       },
       "schedule_named" (req: ScheduleNamedTimerRequest) => {
         caller.check_event_capability(&req.event_name)?;
@@ -443,9 +502,13 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
         };
         let mut g = lock(&state);
         let existing = g.named.get(&req.name).map(|e| (e.owner, e.timer_id));
-        if let Some((existing_owner, _)) = existing {
+        if let Some((existing_owner, existing_id)) = existing {
           if !is_owned_by_caller(caller, existing_owner) {
             return Err(format!("access denied: named timer {:?} is owned by another caller", req.name));
+          }
+          if caller.is_reapply() {
+            drop(g);
+            return encode_rpc_bounded(&ScheduleTimerResponse { timer_id: existing_id }, max_bytes);
           }
           if matches!(req.policy, ConflictPolicy::Reject) {
             return Err(format!("named timer '{}' already exists", req.name));
@@ -476,7 +539,7 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
         let old_removed = existing.and_then(|(_, old_id)| g.remove_handle(old_id));
         let ctrl = TimerControl { handle, oneshot_gate, base_hops: hops, trigger_hops };
         let named = Some((name, NamedEntry { timer_id: id, owner: caller.owner_id(), kind: req.kind, ctrl: ctrl.clone() }));
-        commit_timer_handle(g, &state, caller, id, event_name, wire_kind, named, ctrl, timeout_phase, old_removed, max_bytes)
+        commit_timer_handle(g, &state, caller, id, event_name, wire_kind, None, named, ctrl, timeout_phase, old_removed, max_bytes)
       },
       "cancel_named" | "pause_named" | "resume_named" | "trigger_named" | "get_named" (req: NamedTimerRequest) => {
         validate_timer_name(&req.name)?;

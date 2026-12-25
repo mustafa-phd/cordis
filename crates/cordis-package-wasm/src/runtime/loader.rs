@@ -808,7 +808,7 @@ impl WasmPluginLoader {
         let handle_slot = WasmPluginHandleSlot::new();
         let resources = PluginResourceRegistry::new(&ctx, spec.limits.max_subscriptions, spec.limits.max_provided_services);
         let factory = InstanceFactory { spec: Arc::clone(&spec), ctx: ctx.clone(), event_tx, handle_slot: handle_slot.clone(), resources: Arc::clone(&resources), aborted, config_bytes };
-        let initial = factory.instantiate_and_apply().await?;
+        let initial = factory.instantiate_and_apply(false).await?;
         #[cfg(feature = "wasi-http")]
         let default_concurrent = match spec.plugin_pre.world() {
           super::WasmComponentWorld::WasiHttpProxy => crate::limits::DEFAULT_WASI_HTTP_MAX_CONCURRENT_INSTANCES,

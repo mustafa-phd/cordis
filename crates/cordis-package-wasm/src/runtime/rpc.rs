@@ -7,7 +7,7 @@ use cordis_core::lock::lock;
 use cordis_core::{Context, Disposable};
 use futures_util::future::BoxFuture;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::mpsc;
 use url::Url;
@@ -212,6 +212,7 @@ pub struct WasmRpcCallerContext {
   pub(super) limits: Arc<WasmResourceLimits>,
   pub(super) trusted: bool,
   pub(super) active_event_hops: Arc<AtomicU8>,
+  pub(super) is_reapply: Arc<AtomicBool>,
 }
 
 impl WasmRpcCallerContext {
@@ -227,6 +228,7 @@ impl WasmRpcCallerContext {
       limits: Arc::new(WasmResourceLimits::default()),
       trusted: true,
       active_event_hops: Arc::new(AtomicU8::new(0)),
+      is_reapply: Arc::new(AtomicBool::new(false)),
     }
   }
 
@@ -244,6 +246,9 @@ impl WasmRpcCallerContext {
   }
   pub(super) fn set_active_event_hops(&self, h: u8) {
     self.active_event_hops.store(h, Ordering::Release);
+  }
+  pub(super) fn set_reapply(&self, reapply: bool) {
+    self.is_reapply.store(reapply, Ordering::Release);
   }
 
   pub fn owner_id(&self) -> Option<u64> {
@@ -272,6 +277,9 @@ impl WasmRpcCallerContext {
   }
   pub fn active_event_hops(&self) -> u8 {
     self.active_event_hops.load(Ordering::Acquire)
+  }
+  pub fn is_reapply(&self) -> bool {
+    self.is_reapply.load(Ordering::Acquire)
   }
   pub fn allowed_variables(&self) -> Option<&HashSet<String>> {
     self.capabilities.as_ref().map(|c| c.allowed_variables())

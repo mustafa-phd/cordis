@@ -180,14 +180,12 @@ fn acquire_http_stream(registry: &Arc<Mutex<HttpStreamRegistry>>, owner: Option<
 }
 
 fn commit_http_stream(
-  reservation: HttpQuotaReservation, next_id: &AtomicU64, caller: &WasmRpcCallerContext, timeout_ms: u64, deadline: Instant, cancel: CancelHandle, state: StreamState,
-) -> Result<u64, String> {
+  reservation: HttpQuotaReservation, stream_id: u64, caller: &WasmRpcCallerContext, timeout_ms: u64, deadline: Instant, cancel: CancelHandle, state: StreamState,
+) -> Result<(), String> {
   let registry = Arc::clone(reservation.registry());
-  let stream_id = next_id.fetch_add(1, Ordering::Relaxed);
   let handle = Arc::new(HttpStreamHandle { timeout_ms, deadline, cancel: Mutex::new(Some(cancel)), state: AsyncMutex::new(state) });
   reservation.commit(stream_id, handle);
-  register_stream_cleanup(caller.ctx(), &registry, stream_id)?;
-  Ok(stream_id)
+  register_stream_cleanup(caller.ctx(), &registry, stream_id)
 }
 
 fn register_stream_cleanup(ctx: Option<&Context>, registry: &Arc<Mutex<HttpStreamRegistry>>, id: u64) -> Result<(), String> {
@@ -277,17 +275,27 @@ pub fn http_client_rpc_service_with_limits(http: Arc<Http>, policy: WasmHttpPoli
           let deadline = Instant::now() + Duration::from_millis(timeout_ms);
           let resp = tokio::time::timeout_at(deadline, http.request(&req.url, cfg)).await.map_err(|_| format!("HTTP stream open timed out after {timeout_ms}ms"))?.map_err(|e| e.to_string())?;
           let (status, headers, cancel_body, stream) = (resp.status, extract_response_headers(&resp), resp.body.clone(), resp.stream());
+          let stream_id = next_id.fetch_add(1, Ordering::Relaxed);
+          let encoded = match encode_rpc_bounded(&HttpStreamOpenResponse { stream_id, status, headers }, caller_max_bytes) {
+            Ok(encoded) => encoded,
+            Err(err) => {
+              cancel_body.cancel();
+              drop(stream);
+              drop(reservation);
+              return Err(err);
+            }
+          };
           let max_download_bytes = caller_max_bytes.saturating_mul(MAX_DOWNLOAD_PAYLOAD_MULTIPLIER).min(max_download_bytes_cap);
-          let stream_id = commit_http_stream(
+          commit_http_stream(
             reservation,
-            &next_id,
+            stream_id,
             &caller,
             timeout_ms,
             deadline,
             CancelHandle::Download(cancel_body),
             StreamState::Download { stream, pending: Vec::new(), pending_offset: 0, bytes_read: 0, max_download_bytes },
           )?;
-          encode_rpc_bounded(&HttpStreamOpenResponse { stream_id, status, headers }, caller_max_bytes)
+          Ok(encoded)
         },
         "stream_read" (req: HttpStreamReadRequest) => {
           let handle = lock(&registry).get_owned(req.stream_id, &caller)?;
@@ -328,16 +336,27 @@ pub fn http_client_rpc_service_with_limits(http: Arc<Http>, policy: WasmHttpPoli
             tokio::time::timeout_at(deadline, http.request(&url, cfg)).await.map_err(|_| format!("HTTP upload stream timed out after {timeout_ms}ms"))?.map_err(|e| e.to_string())
           });
           let abort_handle = response_task.abort_handle();
-          let stream_id = commit_http_stream(
+          let stream_id = next_id.fetch_add(1, Ordering::Relaxed);
+          let encoded = match encode_rpc_bounded(&HttpStreamRequestOpenResponse { stream_id }, caller_max_bytes) {
+            Ok(encoded) => encoded,
+            Err(err) => {
+              abort_handle.abort();
+              drop(response_task);
+              drop(tx);
+              drop(reservation);
+              return Err(err);
+            }
+          };
+          commit_http_stream(
             reservation,
-            &next_id,
+            stream_id,
             &caller,
             timeout_ms,
             deadline,
             CancelHandle::Upload(abort_handle),
             StreamState::Upload { tx: Some(tx), response_task: Some(response_task), bytes_written: 0, max_upload_bytes },
           )?;
-          encode_rpc_bounded(&HttpStreamRequestOpenResponse { stream_id }, caller_max_bytes)
+          Ok(encoded)
         },
         "stream_write" (req: HttpStreamWriteRequest) => {
           if req.chunk.len() > caller_max_bytes {

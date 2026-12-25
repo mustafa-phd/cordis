@@ -9,6 +9,7 @@ use cordis_core::lock::lock;
 use cordis_core::{Context, FiberState};
 use cordis_server::{BodyLimit, BoxByteStream, HttpError, HttpMiddleware, HttpRoute, RouteOptions, Server, ServerError};
 use futures_util::stream;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -358,9 +359,23 @@ fn dispose_live_route(rec: RouteRecord) {
   }
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct RouteDedupKey {
+  owner_id: Option<u64>,
+  method: String,
+  path: String,
+  event_name: String,
+  mode: RouteMode,
+}
+
+fn route_dedup_key(owner_id: Option<u64>, spec: &RouteMountSpec) -> RouteDedupKey {
+  RouteDedupKey { owner_id, method: spec.method.clone(), path: spec.path.clone(), event_name: spec.event_name.clone(), mode: spec.mode }
+}
+
 struct RegistryInner {
   bridge: Option<(u64, WasmHttpBridge)>,
   routes: super::super::OwnedBridgeTable<RouteRecord>,
+  route_dedup: HashMap<RouteDedupKey, u64>,
   inbound_streams: super::super::OwnedBridgeTable<Arc<InboundRequestStreamHandle>>,
   max_global_routes: usize,
   max_inbound_stream_bytes: usize,
@@ -373,6 +388,7 @@ impl Default for RegistryInner {
     Self {
       bridge: None,
       routes: super::super::OwnedBridgeTable::default(),
+      route_dedup: HashMap::new(),
       inbound_streams: super::super::OwnedBridgeTable::default(),
       max_global_routes: DEFAULT_MAX_GLOBAL_ROUTES,
       max_inbound_stream_bytes: DEFAULT_MAX_INBOUND_STREAM_BYTES,
@@ -384,11 +400,17 @@ impl Default for RegistryInner {
 
 impl RegistryInner {
   fn insert_route(&mut self, id: u64, owner: Option<u64>, rec: RouteRecord) {
+    self.route_dedup.entry(route_dedup_key(owner, &rec.spec)).or_insert(id);
     self.routes.insert(id, owner, rec);
   }
 
   fn remove_route(&mut self, id: u64) -> Option<super::super::OwnedBridgeEntry<RouteRecord>> {
-    self.routes.remove(id)
+    let entry = self.routes.remove(id)?;
+    let key = route_dedup_key(entry.owner, &entry.value.spec);
+    if self.route_dedup.get(&key) == Some(&id) {
+      self.route_dedup.remove(&key);
+    }
+    Some(entry)
   }
 
   fn get_owned_inbound_stream(&self, id: u64, caller: &WasmRpcCallerContext) -> Result<Arc<InboundRequestStreamHandle>, String> {
@@ -660,6 +682,13 @@ pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
             let mut g = lock(&registry.inner);
             if !caller.is_host() {
               validate_plugin_route_path(&req.path, &g.reserved_prefixes, &g.allowed_prefixes)?;
+            }
+            if caller.is_reapply() {
+              let key = RouteDedupKey { owner_id: caller.owner_id(), method: req.method.clone(), path: req.path.clone(), event_name: req.event_name.clone(), mode };
+              if let Some(&existing_id) = g.route_dedup.get(&key) {
+                drop(g);
+                return encode_rpc_bounded(&RegisterRouteResponse { route_id: existing_id }, max_bytes);
+              }
             }
             if g.routes.len() >= g.max_global_routes {
               return Err(format!("global route limit exceeded (max {} routes)", g.max_global_routes));

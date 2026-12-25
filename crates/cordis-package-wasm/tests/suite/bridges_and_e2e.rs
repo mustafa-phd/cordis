@@ -2367,3 +2367,212 @@ async fn ssr_rpc_service_shares_template_service_render_permit_pool_with_http() 
 
   tpl_fiber.dispose().await.unwrap();
 }
+
+#[cfg(all(feature = "bridge-server", feature = "bridge-ssr", feature = "bridge-timer"))]
+#[tokio::test(start_paused = true)]
+async fn wasm_reapply_deduplicates_stateful_bridges_across_pool_lifecycle() {
+  use cordis_package_wasm::wire::services::timer::ActiveTimerCountResponse;
+  use cordis_package_wasm::wire::services::{SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER};
+
+  async fn mount_stateful_plugin(ctx: &Context, limits: WasmResourceLimits) -> (cordis_core::Fiber, WasmPluginHandle, ServerRouteRegistry, SsrBridge, Arc<WasmRpcService>) {
+    let server = Server::new_in_memory(ctx, ServerConfig::default()).unwrap();
+    let reg = ServerRouteRegistry::new();
+    reg.attach_http_bridge(WasmHttpBridge::new(server)).unwrap();
+    let ssr = SsrBridge::new();
+    let timer_svc = Arc::new(timer_rpc_service(ctx.clone()));
+    let _ds = ctx.provide_named(SERVICE_SERVER, Arc::new(server_rpc_service(reg.clone()))).unwrap();
+    let _dr = ctx.provide_named(SERVICE_SSR, Arc::new(ssr_rpc_service(ssr.clone()))).unwrap();
+    let _dt = ctx.provide_named(SERVICE_TIMER, Arc::clone(&timer_svc)).unwrap();
+
+    let loader = permissive_loader(limits).with_allowed_provides(["reapply_e2e", SERVICE_SERVER, SERVICE_SSR]).with_allowed_events(["e2e:disposed", "reapply:anon", "reapply:cron", "reapply:named"]);
+    let (fiber, handle, _) = mount_e2e(
+      ctx,
+      &loader,
+      "reapply-stateful-e2e",
+      CompileOptions::default(),
+      Inject::from_names([SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, "reapply_gate"]),
+      None,
+      E2eConfig { service_name: "reapply_e2e".into(), subscribe_topic: String::new(), greeting: "reapply_stateful_bridges".into() },
+    )
+    .await;
+    (fiber, handle, reg, ssr, timer_svc)
+  }
+
+  async fn assert_counts(reg: &ServerRouteRegistry, ssr: &SsrBridge, timer_svc: &Arc<WasmRpcService>, label: &str) {
+    assert_eq!(reg.route_count(), 1, "{label}: route count must stay 1");
+    assert_eq!(ssr.head_hook_count(), 1, "{label}: SSR head hook count must stay 1");
+    assert_eq!(ssr.slot_provider_count(), 1, "{label}: SSR slot provider count must stay 1");
+    let host = WasmRpcCallerContext::host();
+    let active: ActiveTimerCountResponse = rpc_call(timer_svc, &host, "active_count", &()).await.unwrap();
+    assert_eq!(active.count, 3, "{label}: active timer count (1 anon + 1 cron + 1 named) must stay 3");
+  }
+
+  // 1. Pool scale-up (concurrent calls with max_concurrent_instances = 2) + trap recovery + ConflictPolicy::Reject outside re-apply.
+  {
+    let ctx = Context::new();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (en, rel) = (Arc::clone(&entered), Arc::clone(&release));
+    let _dg = ctx
+      .provide_named(
+        "reapply_gate",
+        Arc::new(WasmRpcService::new("reapply_gate", move |_, _| {
+          let (en, rel) = (Arc::clone(&en), Arc::clone(&rel));
+          Box::pin(async move {
+            en.notify_one();
+            rel.notified().await;
+            Ok(Vec::new())
+          })
+        })),
+      )
+      .unwrap();
+
+    let mut limits = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
+    limits.max_concurrent_instances = Some(2);
+    limits.max_routes_per_plugin = 1;
+    limits.max_head_hooks_per_plugin = 1;
+    limits.max_active_timers = 3;
+
+    let (fiber, handle, reg, ssr, timer_svc) = mount_stateful_plugin(&ctx, limits).await;
+    let initial_ids: Vec<u64> = handle.call_service_typed("reapply_e2e", "reapply_ids", &()).await.unwrap();
+    assert_eq!(initial_ids.len(), 6);
+    assert_counts(&reg, &ssr, &timer_svc, "initial apply").await;
+
+    // Trigger pool scale-up: hold instance 1 in reapply_gate while a second concurrent call instantiates instance 2.
+    let h1 = handle.clone();
+    let first_call = tokio::spawn(async move { h1.call_service_typed::<(), Vec<u64>>("reapply_e2e", "reapply_hold_and_ids", &()).await });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified()).await.expect("first call entered gate");
+    let scaleup_ids: Vec<u64> = handle.call_service_typed("reapply_e2e", "reapply_ids", &()).await.unwrap();
+    release.notify_one();
+    let held_ids = first_call.await.unwrap().unwrap();
+    assert_eq!(scaleup_ids, initial_ids, "scale-up re-apply must return original bridge IDs");
+    assert_eq!(held_ids, initial_ids);
+    assert_counts(&reg, &ssr, &timer_svc, "after pool scale-up").await;
+
+    // Trigger trap recovery: trap both pooled instances, then call again to force re-instantiation.
+    assert!(handle.call_service_typed::<(), Vec<u8>>("reapply_e2e", "trap_now", &()).await.is_err());
+    assert!(handle.call_service_typed::<(), Vec<u8>>("reapply_e2e", "trap_now", &()).await.is_err());
+    let recovered_ids: Vec<u64> = handle.call_service_typed("reapply_e2e", "reapply_ids", &()).await.unwrap();
+    assert_eq!(recovered_ids, initial_ids, "trap recovery re-apply must return original bridge IDs");
+    assert_counts(&reg, &ssr, &timer_svc, "after trap recovery").await;
+
+    // Outside re-apply, schedule_named with ConflictPolicy::Reject must still fail.
+    let err = handle.call_service_typed::<(), u64>("reapply_e2e", "schedule_named_reject", &()).await.unwrap_err().to_string();
+    assert!(err.contains("already exists"), "expected ConflictPolicy::Reject error outside re-apply, got: {err}");
+    assert_counts(&reg, &ssr, &timer_svc, "after runtime reject").await;
+
+    fiber.dispose().await.unwrap();
+    assert_eq!(reg.route_count(), 0);
+    assert_eq!(ssr.head_hook_count(), 0);
+    assert_eq!(ssr.slot_provider_count(), 0);
+  }
+
+  // 2. Instance recycling via max_invocations_per_instance = 1.
+  {
+    let ctx = Context::new();
+    let _dg = ctx.provide_named("reapply_gate", Arc::new(WasmRpcService::new_sync("reapply_gate", |_, _| Ok(Vec::new())))).unwrap();
+    let mut limits = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
+    limits.max_concurrent_instances = Some(1);
+    limits.max_invocations_per_instance = Some(1);
+    limits.max_routes_per_plugin = 1;
+    limits.max_head_hooks_per_plugin = 1;
+    limits.max_active_timers = 3;
+
+    let (fiber, handle, reg, ssr, timer_svc) = mount_stateful_plugin(&ctx, limits).await;
+    let id1: Vec<u64> = handle.call_service_typed("reapply_e2e", "reapply_ids", &()).await.unwrap();
+    let id2: Vec<u64> = handle.call_service_typed("reapply_e2e", "reapply_ids", &()).await.unwrap();
+    let id3: Vec<u64> = handle.call_service_typed("reapply_e2e", "reapply_ids", &()).await.unwrap();
+    assert_eq!(id2, id1, "first recycle re-apply must return original bridge IDs");
+    assert_eq!(id3, id1, "second recycle re-apply must return original bridge IDs");
+    assert_counts(&reg, &ssr, &timer_svc, "after max_invocations_per_instance recycle").await;
+    fiber.dispose().await.unwrap();
+  }
+
+  // 3. Idle expiry via idle_ttl (using paused tokio clock, zero wall-clock sleep).
+  {
+    let ctx = Context::new();
+    let _dg = ctx.provide_named("reapply_gate", Arc::new(WasmRpcService::new_sync("reapply_gate", |_, _| Ok(Vec::new())))).unwrap();
+    let mut limits = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
+    limits.max_concurrent_instances = Some(1);
+    limits.idle_ttl = Some(Duration::from_secs(10));
+    limits.max_routes_per_plugin = 1;
+    limits.max_head_hooks_per_plugin = 1;
+    limits.max_active_timers = 3;
+
+    let (fiber, handle, reg, ssr, timer_svc) = mount_stateful_plugin(&ctx, limits).await;
+    let id1: Vec<u64> = handle.call_service_typed("reapply_e2e", "reapply_ids", &()).await.unwrap();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    let id2: Vec<u64> = handle.call_service_typed("reapply_e2e", "reapply_ids", &()).await.unwrap();
+    assert_eq!(id2, id1, "idle_ttl expiry re-apply must return original bridge IDs");
+    assert_counts(&reg, &ssr, &timer_svc, "after idle_ttl expiry").await;
+    fiber.dispose().await.unwrap();
+  }
+}
+
+#[cfg(feature = "bridge-http")]
+#[tokio::test]
+async fn http_stream_open_oversized_headers_fails_without_leaking_stream_or_quota() {
+  use cordis_http::{Http, HttpConfig};
+  use cordis_package_wasm::bridges::{WasmHttpPolicy, http_client_rpc_service_with_policy};
+  use cordis_package_wasm::wire::services::http::{HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamOpenRequest, HttpStreamOpenResponse, HttpStreamReadRequest, HttpStreamReadResponse};
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpListener;
+
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr = listener.local_addr().unwrap();
+  let server_task = tokio::spawn(async move {
+    for _ in 0..2 {
+      let Ok((mut s, _)) = listener.accept().await else { break };
+      tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        let n = s.read(&mut buf).await.unwrap_or(0);
+        let req_line = String::from_utf8_lossy(&buf[..n]);
+        if req_line.starts_with("GET /oversized ") {
+          let huge_val = "x".repeat(4096);
+          let resp = format!("HTTP/1.1 200 OK\r\nX-Huge: {huge_val}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi");
+          let _ = s.write_all(resp.as_bytes()).await;
+        } else {
+          let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+        }
+        let _ = s.shutdown().await;
+      });
+    }
+  });
+
+  let ctx = Context::new();
+  let http = Arc::new(Http::register(&ctx, HttpConfig::default()).unwrap());
+  let policy = WasmHttpPolicy::default().with_allow_loopback(true).with_block_private_ips(false);
+  let svc = http_client_rpc_service_with_policy(http, policy);
+
+  let limits = WasmResourceLimits { max_payload_bytes: 512, max_open_http_streams: 1, ..Default::default() };
+  let origin = format!("http://{addr}");
+  let outbound = Arc::new(cordis_package_wasm::OutboundHostMatcher::compile([origin.as_str()]).unwrap());
+  let caller = WasmRpcCallerContext::for_plugin(42, Arc::new(HashSet::new()), &limits).with_context(ctx.clone()).with_allowed_outbound_hosts(outbound);
+
+  // 1. Oversized upstream headers exceed caller_max_bytes (512) -> must return an error.
+  let err = rpc_call::<_, HttpStreamOpenResponse>(
+    &svc,
+    &caller,
+    "stream_open",
+    &HttpStreamOpenRequest { url: format!("http://{addr}/oversized"), method: "GET".into(), headers: vec![], body: Vec::new(), timeout_ms: Some(5_000) },
+  )
+  .await
+  .unwrap_err();
+  assert!(err.contains("exceeds maximum") || err.contains("too large") || err.contains("512"), "expected bounded encode error, got: {err}");
+
+  // 2. Active open stream count must be 0: stream_id 1 must not be registered.
+  let close_res: HttpStreamCloseResponse = rpc_call(&svc, &caller, "stream_close", &HttpStreamCloseRequest { stream_id: 1 }).await.unwrap();
+  assert!(!close_res.closed, "failed stream_open must not leave stream_id 1 in HttpStreamRegistry");
+
+  // 3. Subsequent valid stream_open must succeed under max_open_http_streams = 1 (proving zero leaked quota slots).
+  let ok_open: HttpStreamOpenResponse =
+    rpc_call(&svc, &caller, "stream_open", &HttpStreamOpenRequest { url: format!("http://{addr}/ok"), method: "GET".into(), headers: vec![], body: Vec::new(), timeout_ms: Some(5_000) })
+      .await
+      .unwrap();
+  assert_eq!(ok_open.status, 200);
+  let chunk: HttpStreamReadResponse = rpc_call(&svc, &caller, "stream_read", &HttpStreamReadRequest { stream_id: ok_open.stream_id, max_bytes: Some(64) }).await.unwrap();
+  assert_eq!(chunk.chunk, b"ok");
+  let eof: HttpStreamReadResponse = rpc_call(&svc, &caller, "stream_read", &HttpStreamReadRequest { stream_id: ok_open.stream_id, max_bytes: Some(64) }).await.unwrap();
+  assert!(eof.eof);
+  server_task.abort();
+}
