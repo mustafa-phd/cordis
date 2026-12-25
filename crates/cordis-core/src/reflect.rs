@@ -17,7 +17,82 @@ use std::{
 
 static NEXT_REALM_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) static NEXT_ISOLATE_VER: AtomicU64 = AtomicU64::new(1);
-pub(super) type IsolateMap = FastMap<Cow<'static, str>, (RealmId, u64)>;
+
+#[derive(Clone)]
+struct IsolateEntry {
+  hash: u64,
+  name: Cow<'static, str>,
+  realm: RealmId,
+  ver: u64,
+}
+
+#[derive(Clone)]
+pub(super) struct IsolateTable {
+  mask: usize,
+  len: usize,
+  slots: Vec<Option<IsolateEntry>>,
+}
+impl Default for IsolateTable {
+  fn default() -> Self {
+    Self { mask: 3, len: 0, slots: vec![None; 4] }
+  }
+}
+impl IsolateTable {
+  #[inline(always)]
+  fn slot_idx(hash: u64, mask: usize) -> usize {
+    ((hash ^ (hash >> 32)) as usize) & mask
+  }
+  #[inline(always)]
+  pub(super) fn get_hashed(&self, name: &str, name_hash: u64) -> Option<(RealmId, u64)> {
+    let mut idx = Self::slot_idx(name_hash, self.mask);
+    loop {
+      match &self.slots[idx] {
+        Some(e) if e.hash == name_hash && e.name.as_ref() == name => return Some((e.realm, e.ver)),
+        Some(_) => idx = (idx + 1) & self.mask,
+        None => return None,
+      }
+    }
+  }
+  #[inline]
+  pub(super) fn get(&self, name: &str) -> Option<(RealmId, u64)> {
+    self.get_hashed(name, hash_str_const(name))
+  }
+  fn grow(&mut self) {
+    let new_cap = self.slots.len() * 2;
+    let new_mask = new_cap - 1;
+    let mut new_slots = vec![None; new_cap];
+    for entry in self.slots.drain(..).flatten() {
+      let mut idx = Self::slot_idx(entry.hash, new_mask);
+      while new_slots[idx].is_some() {
+        idx = (idx + 1) & new_mask;
+      }
+      new_slots[idx] = Some(entry);
+    }
+    self.mask = new_mask;
+    self.slots = new_slots;
+  }
+  pub(super) fn insert(&mut self, name: Cow<'static, str>, val: (RealmId, u64)) {
+    let hash = hash_str_const(name.as_ref());
+    if (self.len + 1) * 2 > self.slots.len() {
+      self.grow();
+    }
+    let mut idx = Self::slot_idx(hash, self.mask);
+    loop {
+      match &mut self.slots[idx] {
+        Some(e) if e.hash == hash && e.name.as_ref() == name.as_ref() => {
+          (e.realm, e.ver) = val;
+          return;
+        }
+        Some(_) => idx = (idx + 1) & self.mask,
+        slot @ None => {
+          *slot = Some(IsolateEntry { hash, name, realm: val.0, ver: val.1 });
+          self.len += 1;
+          return;
+        }
+      }
+    }
+  }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct RealmId(u64);
@@ -64,9 +139,14 @@ pub struct Inject {
   pub(super) required: Arc<[String]>,
   pub(super) optional: Arc<[String]>,
 }
+fn empty_str_slice() -> Arc<[String]> {
+  static EMPTY: std::sync::OnceLock<Arc<[String]>> = std::sync::OnceLock::new();
+  Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
+}
+
 impl Default for Inject {
   fn default() -> Self {
-    Self { entries: HashMap::new(), required: Arc::from([]), optional: Arc::from([]) }
+    Self { entries: HashMap::new(), required: empty_str_slice(), optional: empty_str_slice() }
   }
 }
 impl<const N: usize> From<[&str; N]> for Inject {

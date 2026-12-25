@@ -2,9 +2,9 @@ use crate::{
   component::ComponentRegistryInner,
   events::{EventBus, Scope},
   fiber::{Disposable, EffectOutput, Fiber, FiberInner, RuntimeTracker},
-  reflect::{InterceptLink, IsolateMap, NEXT_ISOLATE_VER, RealmId},
+  reflect::{InterceptLink, IsolateTable, NEXT_ISOLATE_VER, RealmId},
   service::{Service, ServiceRegistryInner},
-  utils::{AnyArc, CachePadded, CoreError, FastMap, hash_str_const},
+  utils::{AnyArc, CachePadded, CoreError, hash_str_const},
 };
 use futures_util::future::BoxFuture;
 use std::{
@@ -69,7 +69,7 @@ pub(super) struct ContextInner {
   pub(super) is_root: bool,
   pub(super) generation: u64,
   pub(super) scope: Scope,
-  isolate_named: Option<Arc<IsolateMap>>,
+  isolate_named: Option<Arc<IsolateTable>>,
   intercept: Option<Arc<InterceptLink>>,
   meta: Option<Arc<HashMap<Arc<str>, AnyArc>>>,
 }
@@ -98,12 +98,14 @@ impl Context {
     Self { inner: Arc::new(i) }
   }
   fn isolate_cow(&self, name: Cow<'static, str>, realm: Option<RealmId>) -> Context {
-    self
-      .map_inner(|i| _ = Arc::make_mut(i.isolate_named.get_or_insert_with(|| Arc::new(FastMap::default()))).insert(name, (realm.unwrap_or_default(), NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed))))
+    self.map_inner(|i| {
+      Arc::make_mut(i.isolate_named.get_or_insert_with(|| Arc::new(IsolateTable::default()))).insert(name, (realm.unwrap_or_default(), NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed)))
+    })
   }
   getters! { |s|
     pub(super) fn is_root(&self) -> bool => s.inner.is_root;
-    pub(super) fn realm_and_version(&self, name: &str) -> (RealmId, u64) => s.inner.isolate_named.as_ref().and_then(|m| m.get(name).copied()).unwrap_or((RealmId::SHARED, 0));
+    pub(super) fn realm_and_version_hashed(&self, name: &str, name_hash: u64) -> (RealmId, u64) => s.inner.isolate_named.as_ref().and_then(|m| m.get_hashed(name, name_hash)).unwrap_or((RealmId::SHARED, 0));
+    pub(super) fn realm_and_version(&self, name: &str) -> (RealmId, u64) => s.inner.isolate_named.as_ref().and_then(|m| m.get(name)).unwrap_or((RealmId::SHARED, 0));
     pub fn realm_id(&self, name: &str) -> RealmId => s.realm_and_version(name).0;
     pub fn root(&self) -> Context => Self::root_with_fiber(Arc::clone(&s.inner.root), s.inner.root.root_fiber.get().and_then(Weak::upgrade).map_or_else(|| s.inner.root_fiber.clone(), |inner| Fiber { inner }));
     pub fn fiber(&self) -> &Fiber => &s.inner.fiber;
@@ -158,8 +160,8 @@ impl Context {
       return self.clone();
     }
     self.map_inner(|i| {
-      let m = Arc::make_mut(i.isolate_named.get_or_insert_with(|| Arc::new(FastMap::default())));
-      it.for_each(|(n, r)| _ = m.insert(Cow::Owned(n.into()), (r.unwrap_or_default(), NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed))));
+      let m = Arc::make_mut(i.isolate_named.get_or_insert_with(|| Arc::new(IsolateTable::default())));
+      it.for_each(|(n, r)| m.insert(Cow::Owned(n.into()), (r.unwrap_or_default(), NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed))));
     })
   }
   pub fn intercept_named_batch<I: IntoIterator<Item = (N, AnyArc)>, N: Into<String>>(&self, entries: I) -> Context {
