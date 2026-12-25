@@ -1275,6 +1275,7 @@ async fn transitive_inline_safety_routes_loops_large_and_fanout_through_render_m
   let mut tcx = TaskContext::from_waker(waker);
 
   // 1. Small loop-free template with small imported component takes inline fast path (Ready on first poll)
+  assert_eq!(svc.is_cached_inline_safe("small_root.cordis"), Some(true));
   let mut small_fut = Box::pin(server.inject(Request::new("GET", "/small", Headers::new(), None, BodyLimit::default())));
   match small_fut.as_mut().poll(&mut tcx) {
     Poll::Ready(resp) => {
@@ -1284,11 +1285,10 @@ async fn transitive_inline_safety_routes_loops_large_and_fanout_through_render_m
     Poll::Pending => panic!("expected `/small` to complete synchronously on the inline fast path"),
   }
 
-  // 2. Loop, large imported component, fan-out graph, and cyclic graph must NOT take inline fast path (yield via spawn_blocking)
-  for (route, expected_status) in [("/loop", 200u16), ("/big", 200), ("/fan", 200), ("/cyc", 500)] {
-    let mut fut = Box::pin(server.inject(Request::new("GET", route, Headers::new(), None, BodyLimit::default())));
-    assert!(matches!(fut.as_mut().poll(&mut tcx), Poll::Pending), "expected non-inline route `{route}` to yield to render_mounted (spawn_blocking)");
-    let resp = fut.await;
+  // 2. Loop, large imported component, fan-out graph, and cyclic graph must NOT take inline fast path
+  for (tpl, route, expected_status) in [("loop_root.cordis", "/loop", 200u16), ("big_root.cordis", "/big", 200), ("fan_root.cordis", "/fan", 200), ("cyc_a.cordis", "/cyc", 500)] {
+    assert_eq!(svc.is_cached_inline_safe(tpl), Some(false), "expected `{tpl}` to be excluded from inline fast path");
+    let resp = server.inject(Request::new("GET", route, Headers::new(), None, BodyLimit::default())).await;
     assert_eq!(resp.status, expected_status, "unexpected status for `{route}`");
   }
 

@@ -142,8 +142,8 @@ impl TryFrom<TemplateConfigRaw> for TemplateConfig {
 pub fn config_schema() -> &'static cordis_spec::SchemaType {
   use cordis_spec::SchemaType;
   static SCHEMA: std::sync::LazyLock<SchemaType> = std::sync::LazyLock::new(|| {
-    let u1 = || SchemaType::Integer { min: Some(1), max: None };
-    let u0 = SchemaType::Integer { min: Some(0), max: None };
+    let u1 = || SchemaType::Integer { min: Some(1), max: None, exclusive_min: None, exclusive_max: None };
+    let u0 = SchemaType::Integer { min: Some(0), max: None, exclusive_min: None, exclusive_max: None };
     let mut b = SchemaType::object();
     for (k, d) in [
       ("max_fuel", "Maximum VM execution fuel per render"),
@@ -312,6 +312,10 @@ impl TemplateService {
   pub(crate) fn get_cached_for_render(&self, path: &Path, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
     let norm = normalize_path_cow(path);
     self.resolved.get(&norm, namespace)
+  }
+  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+  pub fn is_cached_inline_safe(&self, path: impl AsRef<Path>) -> Option<bool> {
+    self.get_cached_for_render(path.as_ref(), None).map(|entry| entry.inline_safe)
   }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
   pub(crate) fn request_render_options(&self) -> Result<RenderOptions, TemplateError> {
