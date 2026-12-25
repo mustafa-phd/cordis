@@ -23,11 +23,28 @@ const FLAG_ALL_WILD: u8 = 8;
 const FLAG_DOW_ONLY: u8 = 16;
 const FLAG_DOM_SIMPLE: u8 = 32;
 const FLAG_EVERY_SEC: u8 = 64;
+const FLAG_SINGLE_TOD: u8 = 128;
 const ALL_MONTHS_MASK: u16 = 0x1FFE; // bits 1..=12
+const MONTHS_31_MASK: u16 = 0x15AA; // Jan, Mar, May, Jul, Aug, Oct, Dec
 const ALL_60_MASK: u64 = (1u64 << 60) - 1;
 const ALL_24_MASK: u32 = (1u32 << 24) - 1;
 const MAX_D: [u8; 12] = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 const CUM_DAYS: [[u16; 12]; 2] = [[0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334], [0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335]];
+const STEP_60_MASKS: [u64; 61] = {
+  let mut tbl = [0u64; 61];
+  let mut step = 1usize;
+  while step <= 60 {
+    let mut m = 0u64;
+    let mut v = 0usize;
+    while v < 60 {
+      m |= 1u64 << v;
+      v += step;
+    }
+    tbl[step] = m;
+    step += 1;
+  }
+  tbl
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FieldKind {
@@ -173,25 +190,28 @@ impl DstTransition {
   }
 
   #[inline]
-  fn utc_secs_in_year(self, year: i64, before_offset_secs: i32) -> Option<i64> {
+  const fn time_secs(self) -> i32 {
+    match self {
+      Self::MonthWeekDay { time_secs, .. } | Self::Julian1 { time_secs, .. } | Self::Julian0 { time_secs, .. } => time_secs,
+    }
+  }
+
+  #[inline]
+  fn utc_secs_in_year_with_start(self, year_start: i64, leap: bool, before_offset_secs: i32) -> Option<i64> {
     let (days, time_secs) = match self {
       Self::MonthWeekDay { month, week, weekday, time_secs } => {
-        let month_start = days_from_civil(year, month, 1);
-        let dim = days_in_month(year, month);
+        let month_start = year_start.checked_add(i64::from(CUM_DAYS[usize::from(leap)][usize::from(month - 1)]))?;
+        let dim = days_in_month_leap(leap, month);
         let first_dow = dow_from_days(month_start);
         let first_occ = 1 + (weekday + 7 - first_dow) % 7;
         let day = if week == 5 { first_occ + ((dim - first_occ) / 7) * 7 } else { first_occ + (week - 1) * 7 };
         (month_start.checked_add(i64::from(day - 1))?, time_secs)
       }
       Self::Julian1 { day, time_secs } => {
-        let y_start = days_from_civil(year, 1, 1);
-        let leap_adj = i64::from(is_leap_year(year) && day >= 60);
-        (y_start.checked_add(i64::from(day - 1) + leap_adj)?, time_secs)
+        let leap_adj = i64::from(leap && day >= 60);
+        (year_start.checked_add(i64::from(day - 1) + leap_adj)?, time_secs)
       }
-      Self::Julian0 { day, time_secs } => {
-        let y_start = days_from_civil(year, 1, 1);
-        (y_start.checked_add(i64::from(day))?, time_secs)
-      }
+      Self::Julian0 { day, time_secs } => (year_start.checked_add(i64::from(day))?, time_secs),
     };
     days.checked_mul(SECS_PER_DAY)?.checked_add(i64::from(time_secs))?.checked_sub(i64::from(before_offset_secs))
   }
@@ -278,17 +298,64 @@ impl DstRule {
   #[inline]
   fn segment_at_utc(self, utc_secs: i64) -> Option<OffsetSegment> {
     let days = if utc_secs >= 0 { (utc_secs as u64 / SECS_PER_DAY as u64) as i64 } else { utc_secs.div_euclid(SECS_PER_DAY) };
-    let (year, _, _) = civil_from_days(days);
+    let (year, mon, day) = civil_from_days(days);
+    let leap = is_leap_year(year);
+    let year_start = days - i64::from(CUM_DAYS[usize::from(leap)][usize::from(mon - 1)]) - i64::from(day - 1);
+    let s0 = self.start.utc_secs_in_year_with_start(year_start, leap, self.std_offset_secs)?;
+    let e0 = self.end.utc_secs_in_year_with_start(year_start, leap, self.dst_offset_secs)?;
+    let normal_times = (0..SECS_PER_DAY as i32).contains(&self.start.time_secs()) && (0..SECS_PER_DAY as i32).contains(&self.end.time_secs());
+    if normal_times
+      && s0 != e0
+      && let Some(year_start_secs) = year_start.checked_mul(SECS_PER_DAY)
+      && let Some(year_end_secs) = year_start.checked_add(365 + i64::from(leap)).and_then(|d| d.checked_mul(SECS_PER_DAY))
+    {
+      let (t_early, off_before, off_mid, t_late, off_after, early_is_start) =
+        if s0 < e0 { (s0, self.std_offset_secs, self.dst_offset_secs, e0, self.std_offset_secs, true) } else { (e0, self.dst_offset_secs, self.std_offset_secs, s0, self.dst_offset_secs, false) };
+      if t_early >= year_start_secs.saturating_add(2 * SECS_PER_DAY) && t_late <= year_end_secs.saturating_sub(2 * SECS_PER_DAY) {
+        if utc_secs >= t_early && utc_secs < t_late {
+          return Some(OffsetSegment { start_utc: t_early, end_utc: t_late, offset: off_mid, prev_offset: off_before, next_offset: off_after });
+        }
+        if utc_secs < t_early {
+          let y_prev = year.checked_sub(1)?;
+          let leap_prev = is_leap_year(y_prev);
+          let y_prev_start = year_start.checked_sub(365 + i64::from(leap_prev))?;
+          let prev_t = if early_is_start {
+            self.end.utc_secs_in_year_with_start(y_prev_start, leap_prev, self.dst_offset_secs)?
+          } else {
+            self.start.utc_secs_in_year_with_start(y_prev_start, leap_prev, self.std_offset_secs)?
+          };
+          return Some(OffsetSegment { start_utc: prev_t, end_utc: t_early, offset: off_before, prev_offset: off_mid, next_offset: off_mid });
+        }
+        let y_next = year.checked_add(1)?;
+        let leap_next = is_leap_year(y_next);
+        let y_next_start = year_start.checked_add(365 + i64::from(leap))?;
+        let next_t = if early_is_start {
+          self.start.utc_secs_in_year_with_start(y_next_start, leap_next, self.std_offset_secs)?
+        } else {
+          self.end.utc_secs_in_year_with_start(y_next_start, leap_next, self.dst_offset_secs)?
+        };
+        return Some(OffsetSegment { start_utc: t_late, end_utc: next_t, offset: off_after, prev_offset: off_mid, next_offset: off_mid });
+      }
+    }
+    self.segment_at_utc_slow(year, year_start, leap, s0, e0, utc_secs)
+  }
+
+  #[cold]
+  fn segment_at_utc_slow(self, year: i64, year_start: i64, leap: bool, s0: i64, e0: i64, utc_secs: i64) -> Option<OffsetSegment> {
     let y_prev = year.checked_sub(1)?;
     let y_next = year.checked_add(1)?;
+    let leap_prev = is_leap_year(y_prev);
+    let leap_next = is_leap_year(y_next);
+    let y_prev_start = year_start.checked_sub(365 + i64::from(leap_prev))?;
+    let y_next_start = year_start.checked_add(365 + i64::from(leap))?;
     // Each entry: (transition_utc, offset_before, offset_after)
     let mut tr = [
-      (self.start.utc_secs_in_year(y_prev, self.std_offset_secs)?, self.std_offset_secs, self.dst_offset_secs),
-      (self.end.utc_secs_in_year(y_prev, self.dst_offset_secs)?, self.dst_offset_secs, self.std_offset_secs),
-      (self.start.utc_secs_in_year(year, self.std_offset_secs)?, self.std_offset_secs, self.dst_offset_secs),
-      (self.end.utc_secs_in_year(year, self.dst_offset_secs)?, self.dst_offset_secs, self.std_offset_secs),
-      (self.start.utc_secs_in_year(y_next, self.std_offset_secs)?, self.std_offset_secs, self.dst_offset_secs),
-      (self.end.utc_secs_in_year(y_next, self.dst_offset_secs)?, self.dst_offset_secs, self.std_offset_secs),
+      (self.start.utc_secs_in_year_with_start(y_prev_start, leap_prev, self.std_offset_secs)?, self.std_offset_secs, self.dst_offset_secs),
+      (self.end.utc_secs_in_year_with_start(y_prev_start, leap_prev, self.dst_offset_secs)?, self.dst_offset_secs, self.std_offset_secs),
+      (s0, self.std_offset_secs, self.dst_offset_secs),
+      (e0, self.dst_offset_secs, self.std_offset_secs),
+      (self.start.utc_secs_in_year_with_start(y_next_start, leap_next, self.std_offset_secs)?, self.std_offset_secs, self.dst_offset_secs),
+      (self.end.utc_secs_in_year_with_start(y_next_start, leap_next, self.dst_offset_secs)?, self.dst_offset_secs, self.std_offset_secs),
     ];
     tr.sort_unstable_by_key(|&(t, _, _)| t);
     for i in 0..tr.len() - 1 {
@@ -615,16 +682,61 @@ pub struct CronSchedule {
   second: u64,
   minute: u64,
   dow_nth: u64,
+  uniform_recip: u64,
   hour: u32,
   dom: [u32; 3], // [exact, last_offsets, nearest_weekday]
   timezone: CronTimeZone,
   dst_policy: DstPolicy,
   first_sod: u32,
   first_ms: u32,
+  uniform_period: u32,
   month: u16,
   dow: [u8; 2], // [exact, last]
   flags: u8,
   first_sec: u8,
+}
+
+#[inline]
+const fn uniform_field_step(mask: u64, span: u32) -> Option<u32> {
+  let count = mask.count_ones();
+  if count == 0 || !span.is_multiple_of(count) {
+    return None;
+  }
+  if count == 1 {
+    return Some(span);
+  }
+  let step = span / count;
+  let first = mask.trailing_zeros();
+  if first >= step {
+    return None;
+  }
+  let full = (1u64 << span) - 1;
+  if (((mask << step) & full) | (1u64 << first)) == mask { Some(step) } else { None }
+}
+
+#[inline]
+const fn compute_uniform_period(second: u64, minute: u64, hour: u32) -> u32 {
+  if hour == ALL_24_MASK && minute == ALL_60_MASK {
+    if let Some(s) = uniform_field_step(second, 60) {
+      return s;
+    }
+  } else if hour == ALL_24_MASK && second.count_ones() == 1 {
+    if let Some(m) = uniform_field_step(minute, 60) {
+      return m * 60;
+    }
+  } else if second.count_ones() == 1
+    && minute.count_ones() == 1
+    && let Some(h) = uniform_field_step(hour as u64, 24)
+  {
+    return h * 3600;
+  }
+  0
+}
+
+#[inline(always)]
+const fn fastmod_u32(n: u32, d: u32, recip: u64) -> u32 {
+  let lowbits = recip.wrapping_mul(n as u64);
+  (((lowbits as u128) * (d as u128)) >> 64) as u32
 }
 
 #[inline]
@@ -703,15 +815,18 @@ impl CronSchedule {
     let mut flags = dom_flags | dow_flags;
     if flags & DOM_WILD == 0
       && flags & DOW_WILD != 0
+      && (month & MONTHS_31_MASK) == 0
       && !MAX_D.iter().enumerate().any(|(i, &md)| (month & (1 << (i + 1))) != 0 && (flags & DOM_LW != 0 || ((dom[0] | dom[2]) & valid_days(md)) != 0 || (dom[1] & ((1u32 << md) - 1)) != 0))
     {
       return Err(CronError("cron month and day-of-month combination can never occur".into()));
     }
+    let mut uniform_period = compute_uniform_period(second, minute, hour);
     if month == ALL_MONTHS_MASK {
       if (flags & ALL_DAYS_WILD) == ALL_DAYS_WILD {
         flags |= FLAG_ALL_WILD;
         if second == ALL_60_MASK && minute == ALL_60_MASK && hour == ALL_24_MASK {
           flags |= FLAG_EVERY_SEC;
+          uniform_period = 1;
         }
       } else if (flags & DOM_WILD) != 0 && (flags & DOW_WILD) == 0 && dow_nth == 0 && dow[1] == 0 && (dow[0] & 0x7F) != 0 {
         flags |= FLAG_DOW_ONLY;
@@ -720,12 +835,33 @@ impl CronSchedule {
     if (flags & DOM_WILD) == 0 && (flags & DOW_WILD) != 0 && (flags & DOM_LW) == 0 && dom[1] == 0 && dom[2] == 0 {
       flags |= FLAG_DOM_SIMPLE;
     }
+    if second.count_ones() == 1 && minute.count_ones() == 1 && hour.count_ones() == 1 {
+      flags |= FLAG_SINGLE_TOD;
+    }
+    let uniform_recip = if uniform_period > 1 && uniform_period < SECS_PER_DAY as u32 { (u64::MAX / u64::from(uniform_period)).wrapping_add(1) } else { 0 };
     let first_sec = second.trailing_zeros() as u8;
     let first_min = minute.trailing_zeros() as u8;
     let first_hour = hour.trailing_zeros() as u8;
     let first_ms = u32::from(first_min) * 60 + u32::from(first_sec);
     let first_sod = u32::from(first_hour) * 3600 + first_ms;
-    Ok(Self { expression: trimmed.to_owned(), second, minute, dow_nth, hour, dom, timezone: CronTimeZone::Utc, dst_policy: DstPolicy::default(), first_sod, first_ms, month, dow, flags, first_sec })
+    Ok(Self {
+      expression: trimmed.to_owned(),
+      second,
+      minute,
+      dow_nth,
+      uniform_recip,
+      hour,
+      dom,
+      timezone: CronTimeZone::Utc,
+      dst_policy: DstPolicy::default(),
+      first_sod,
+      first_ms,
+      uniform_period,
+      month,
+      dow,
+      flags,
+      first_sec,
+    })
   }
   pub fn parse_with_offset(expr: &str, utc_offset_secs: i32) -> Result<Self, CronError> {
     let mut schedule = Self::parse(expr)?;
@@ -866,6 +1002,26 @@ impl CronSchedule {
     }
     next_bit(u64::from(self.hour), h + 1).map(|nh| u32::from(nh) * 3600 + self.first_ms - sod)
   }
+  #[inline(always)]
+  fn next_sod_delta(&self, sod: u32) -> Option<u32> {
+    if (self.flags & FLAG_SINGLE_TOD) != 0 {
+      return (sod <= self.first_sod).then(|| self.first_sod - sod);
+    }
+    let p = self.uniform_period;
+    if p != 0 && p < SECS_PER_DAY as u32 {
+      if sod <= self.first_sod {
+        return Some(self.first_sod - sod);
+      }
+      let rem = fastmod_u32(sod - self.first_sod, p, self.uniform_recip);
+      let delta = if rem == 0 { 0 } else { p - rem };
+      return (sod + delta < SECS_PER_DAY as u32).then_some(delta);
+    }
+    let h = (sod / 3600) as u8;
+    let rem = sod - u32::from(h) * 3600;
+    let m = (rem / 60) as u8;
+    let s = (rem - u32::from(m) * 60) as u8;
+    self.next_hms_delta(sod, rem, h, m, s)
+  }
   #[inline]
   fn next_local_secs_at_or_after(&self, local_secs: i64) -> Option<i64> {
     // O(1) calendar-free fast path when all months and all days match.
@@ -874,23 +1030,35 @@ impl CronSchedule {
         return Some(local_secs);
       }
       let sod = if local_secs >= 0 { (local_secs as u64 % SECS_PER_DAY as u64) as u32 } else { local_secs.rem_euclid(SECS_PER_DAY) as u32 };
-      let h = (sod / 3600) as u8;
-      let rem = sod - u32::from(h) * 3600;
-      let m = (rem / 60) as u8;
-      let s = (rem - u32::from(m) * 60) as u8;
-      let delta = self.next_hms_delta(sod, rem, h, m, s).unwrap_or(SECS_PER_DAY as u32 + self.first_sod - sod);
+      let p = self.uniform_period;
+      if p != 0 {
+        let delta = if p == SECS_PER_DAY as u32 {
+          if sod <= self.first_sod { self.first_sod - sod } else { SECS_PER_DAY as u32 + self.first_sod - sod }
+        } else {
+          let n = if sod >= self.first_sod { sod - self.first_sod } else { sod + (SECS_PER_DAY as u32 - self.first_sod) };
+          let rem = fastmod_u32(n, p, self.uniform_recip);
+          if rem == 0 { 0 } else { p - rem }
+        };
+        return local_secs.checked_add(i64::from(delta));
+      }
+      let delta = self.next_sod_delta(sod).unwrap_or(SECS_PER_DAY as u32 + self.first_sod - sod);
       return local_secs.checked_add(i64::from(delta));
     }
     self.next_local_secs_calendar(local_secs)
   }
   fn next_local_secs_calendar(&self, local_secs: i64) -> Option<i64> {
-    let (days, sod, rem, h, m, s) = split_local(local_secs);
+    let (days, sod) = if local_secs >= 0 {
+      let u = local_secs as u64;
+      ((u / SECS_PER_DAY as u64) as i64, (u % SECS_PER_DAY as u64) as u32)
+    } else {
+      (local_secs.div_euclid(SECS_PER_DAY), local_secs.rem_euclid(SECS_PER_DAY) as u32)
+    };
     // O(1) calendar-free fast path for pure weekday schedules across all months (e.g. MON-FRI, @weekly).
     if (self.flags & FLAG_DOW_ONLY) != 0 {
       let dow = dow_from_days(days);
       let dow_mask = self.dow[0] & 0x7F;
       if (dow_mask & (1u8 << dow)) != 0
-        && let Some(delta) = self.next_hms_delta(sod, rem, h, m, s)
+        && let Some(delta) = self.next_sod_delta(sod)
       {
         return local_secs.checked_add(i64::from(delta));
       }
@@ -900,22 +1068,33 @@ impl CronSchedule {
     }
     let (y0, mon, dom) = civil_from_days(days);
     let month_start_days = days - i64::from(dom - 1);
+    if (self.month & (1 << mon)) != 0 {
+      if (self.flags & FLAG_DOM_SIMPLE) != 0 {
+        if (self.dom[0] & (1 << dom)) != 0
+          && let Some(delta) = self.next_sod_delta(sod)
+        {
+          return local_secs.checked_add(i64::from(delta));
+        }
+        let dm = self.dom[0] & valid_days(days_in_month(y0, mon));
+        if let Some(d) = next_bit(u64::from(dm), dom + 1) {
+          return compose_secs_sod(month_start_days + i64::from(d - 1), self.first_sod);
+        }
+      } else {
+        let dm = self.day_mask_with_start(y0, mon, month_start_days);
+        if (dm & (1 << dom)) != 0
+          && let Some(delta) = self.next_sod_delta(sod)
+        {
+          return local_secs.checked_add(i64::from(delta));
+        }
+        if let Some(d) = next_bit(u64::from(dm), dom + 1) {
+          return compose_secs_sod(month_start_days + i64::from(d - 1), self.first_sod);
+        }
+      }
+    }
     let leap0 = is_leap_year(y0);
     let y0_start = month_start_days - i64::from(CUM_DAYS[usize::from(leap0)][usize::from(mon - 1)]);
-    let (sy, sm, mut year_start) = if (self.month & (1 << mon)) != 0 {
-      let dm = self.day_mask_with_start(y0, mon, month_start_days);
-      if (dm & (1 << dom)) != 0
-        && let Some(delta) = self.next_hms_delta(sod, rem, h, m, s)
-      {
-        return local_secs.checked_add(i64::from(delta));
-      }
-      if let Some(d) = next_bit(u64::from(dm), dom + 1) {
-        return compose_secs_sod(month_start_days + i64::from(d - 1), self.first_sod);
-      }
-      if mon < 12 { (y0, mon + 1, y0_start) } else { (y0.checked_add(1)?, 1, y0_start.checked_add(365 + i64::from(leap0))?) }
-    } else {
-      (y0, mon, y0_start)
-    };
+    let (sy, sm, mut year_start) =
+      if (self.month & (1 << mon)) != 0 { if mon < 12 { (y0, mon + 1, y0_start) } else { (y0.checked_add(1)?, 1, y0_start.checked_add(365 + i64::from(leap0))?) } } else { (y0, mon, y0_start) };
     let end_year = sy.saturating_add(40);
     for y in sy..=end_year {
       let leap = is_leap_year(y);
@@ -1032,6 +1211,35 @@ fn for_each_item(raw: &str, field: FieldKind, mut f: impl FnMut(&str) -> Result<
 }
 
 #[inline]
+fn try_parse_small_range(bytes: &[u8], min: u32, max: u32) -> Option<(u32, u32)> {
+  let dash = bytes.iter().position(|&b| b == b'-')?;
+  let a = try_parse_small_uint(&bytes[..dash])?;
+  let b = try_parse_small_uint(&bytes[dash + 1..])?;
+  (a >= min && b >= min && a <= max && b <= max && a <= b).then_some((a, b))
+}
+
+#[inline]
+fn try_parse_dow_abbr(bytes: &[u8]) -> Option<u32> {
+  if let &[a, b, c] = bytes
+    && a.is_ascii_alphabetic()
+    && b.is_ascii_alphabetic()
+    && c.is_ascii_alphabetic()
+  {
+    return match &[a | 0x20, b | 0x20, c | 0x20] {
+      b"sun" => Some(0),
+      b"mon" => Some(1),
+      b"tue" => Some(2),
+      b"wed" => Some(3),
+      b"thu" => Some(4),
+      b"fri" => Some(5),
+      b"sat" => Some(6),
+      _ => None,
+    };
+  }
+  None
+}
+
+#[inline]
 fn parse_dom(raw: &str) -> Result<([u32; 3], u8), CronError> {
   let bytes = raw.as_bytes();
   if matches!(bytes, b"*" | b"?") {
@@ -1041,6 +1249,14 @@ fn parse_dom(raw: &str) -> Result<([u32; 3], u8), CronError> {
     && (1..=31).contains(&v)
   {
     return Ok(([1u32 << v, 0, 0], 0));
+  }
+  if let Some(comma) = bytes.iter().position(|&b| b == b',')
+    && let Some(a) = try_parse_small_uint(&bytes[..comma])
+    && let Some(b) = try_parse_small_uint(&bytes[comma + 1..])
+    && (1..=31).contains(&a)
+    && (1..=31).contains(&b)
+  {
+    return Ok(([(1u32 << a) | (1u32 << b), 0, 0], 0));
   }
   let (mut dom, mut flags) = ([0u32; 3], 0u8);
   for_each_item(raw, FieldKind::Dom, |item| {
@@ -1066,6 +1282,20 @@ fn parse_dow(raw: &str) -> Result<([u8; 2], u64, u8), CronError> {
     && v <= 7
   {
     return Ok(([1u8 << (v % 7), 0], 0, 0));
+  }
+  if let [a @ b'0'..=b'6', b'-', b @ b'0'..=b'6'] = bytes
+    && a <= b
+  {
+    let (sa, sb) = (a - b'0', b - b'0');
+    return Ok(([(((1u16 << (sb - sa + 1)) - 1) << sa) as u8, 0], 0, 0));
+  }
+  if bytes.len() == 7
+    && bytes[3] == b'-'
+    && let Some(sa) = try_parse_dow_abbr(&bytes[..3])
+    && let Some(sb) = try_parse_dow_abbr(&bytes[4..])
+    && sa <= sb
+  {
+    return Ok(([(((1u16 << (sb - sa + 1)) - 1) << sa) as u8, 0], 0, 0));
   }
   let (mut dow, mut nth) = ([0u8; 2], 0u64);
   for_each_item(raw, FieldKind::Dow, |item| {
@@ -1097,10 +1327,17 @@ fn parse_mask(raw: &str, field: FieldKind, min: u32, max: u32) -> Result<u64, Cr
   {
     return Ok(1u64 << v);
   }
+  if let Some((a, b)) = try_parse_small_range(bytes, min, max) {
+    return Ok(((1u64 << (b - a + 1)) - 1) << a);
+  }
   if let [b'*', b'/', rest @ ..] = bytes
     && let Some(step) = try_parse_small_uint(rest)
     && step > 0
   {
+    if min == 0 && step <= 60 {
+      let full = (1u64 << (max + 1)) - 1;
+      return Ok(STEP_60_MASKS[step as usize] & full);
+    }
     let mut mask = 0u64;
     let mut v = min;
     while v <= max {
@@ -1248,36 +1485,12 @@ const fn is_leap_year(y: i64) -> bool {
   (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
 }
 #[inline]
-const fn days_from_civil(year: i64, month: u8, day: u8) -> i64 {
-  let y = year - (month <= 2) as i64;
-  let era = if y >= 0 { y } else { y - 399 } / 400;
-  let yoe = (y - era * 400) as u64;
-  let m = month as u64;
-  let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day as u64 - 1;
-  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-  era * 146_097 + doe as i64 - 719_468
-}
-#[inline]
 const fn valid_days(dim: u8) -> u32 {
   ((1u64 << (dim as u32 + 1)) - 2) as u32
 }
 #[inline]
 fn dow_from_days(days: i64) -> u8 {
   if days >= -4 { (((days + 4) as u64) % 7) as u8 } else { (days + 4).rem_euclid(7) as u8 }
-}
-#[inline]
-fn split_local(local: i64) -> (i64, u32, u32, u8, u8, u8) {
-  let (days, sod) = if local >= 0 {
-    let u = local as u64;
-    ((u / SECS_PER_DAY as u64) as i64, (u % SECS_PER_DAY as u64) as u32)
-  } else {
-    (local.div_euclid(SECS_PER_DAY), local.rem_euclid(SECS_PER_DAY) as u32)
-  };
-  let h = sod / 3600;
-  let rem = sod - h * 3600;
-  let m = rem / 60;
-  let s = rem - m * 60;
-  (days, sod, rem, h as u8, m as u8, s as u8)
 }
 #[inline]
 fn rot7(dw: u8, first: u8) -> u32 {
@@ -1298,10 +1511,14 @@ fn compose_secs_sod(days: i64, sod: u32) -> Option<i64> {
   days.checked_mul(SECS_PER_DAY)?.checked_add(i64::from(sod))
 }
 #[inline]
-const fn days_in_month(y: i64, m: u8) -> u8 {
+const fn days_in_month_leap(leap: bool, m: u8) -> u8 {
   match m {
-    2 => 28 + is_leap_year(y) as u8,
+    2 => 28 + leap as u8,
     1..=12 => MAX_D[(m - 1) as usize],
     _ => 0,
   }
+}
+#[inline]
+const fn days_in_month(y: i64, m: u8) -> u8 {
+  days_in_month_leap(is_leap_year(y), m)
 }
