@@ -286,6 +286,13 @@ fn native_stubs_rpc_clients_logger_kv_and_stream_guards() {
   assert_unsupported(rpc::http::post_postcard("https://example.test/rpc", &true));
   assert_unsupported(rpc::timer::schedule(&timer::ScheduleTimerRequest { delay_ms: 10, event_name: "t".into(), payload: Vec::new(), repeat: false }));
   assert_unsupported(rpc::timer::cancel(1));
+  assert_unsupported(rpc::timer::pause(1));
+  assert_unsupported(rpc::timer::resume(1));
+  assert_unsupported(rpc::timer::trigger(1));
+  assert_unsupported(rpc::timer::get(1));
+  assert_unsupported(rpc::timer::list());
+  assert_unsupported(rpc::timer::active_count());
+  assert_unsupported(rpc::timer::next_runs(1, 5));
   assert_unsupported(rpc::timer::schedule_cron(&timer::ScheduleCronRequest { expression: "* * * * *".into(), utc_offset_secs: 0, event_name: "t".into(), payload: Vec::new() }));
   assert_unsupported(rpc::timer::schedule_named(&timer::ScheduleNamedTimerRequest {
     name: "job".into(),
@@ -297,6 +304,7 @@ fn native_stubs_rpc_clients_logger_kv_and_stream_guards() {
   assert_unsupported(rpc::timer::cancel_named("job"));
   assert_unsupported(rpc::timer::pause_named("job"));
   assert_unsupported(rpc::timer::resume_named("job"));
+  assert_unsupported(rpc::timer::trigger_named("job"));
   assert_unsupported(rpc::timer::get_named("job"));
   assert_unsupported(rpc::timer::list_named());
   assert_unsupported(rpc::logger::log(&logger::LogEntry::info("sdk", "hi")));

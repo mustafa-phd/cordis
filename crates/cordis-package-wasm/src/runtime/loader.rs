@@ -733,7 +733,7 @@ impl WasmPluginLoader {
   /// Wraps a [`CompiledWasmPlugin`] into a Cordis [`Component`] with optional manifest policy clamping and lifecycle observer.
   pub fn into_component(&self, mut compiled: CompiledWasmPlugin, options: ComponentOptions) -> Result<Component, WasmHostError> {
     let Some(ref m) = options.manifest else {
-      if self.trust_policy == WasmTrustPolicy::Strict && compiled.signer_key_id().is_none() {
+      if self.trust_policy == WasmTrustPolicy::Strict && (compiled.signer_key_id().is_none() || compiled.verified_manifest_digest().is_some()) {
         let plugin_name = compiled.name().to_owned();
         self.record_ledger_event("wasm.rejected", &plugin_name, compiled.digest(), None);
         return Err(WasmHostError::UnsignedPluginRejected { plugin_name });
@@ -748,7 +748,10 @@ impl WasmPluginLoader {
     compiled.signer_key_id = v.signer_key_id;
     let manifest_sig_verified = m.signature.is_some() || (compiled.signer_key_id.is_some() && compiled.verified_manifest_digest.is_some_and(|d| d == manifest_canonical_digest(m)));
     if self.trust_policy == WasmTrustPolicy::Strict
-      && (compiled.signer_key_id().is_none() || (m.has_policy_overrides() && !manifest_sig_verified) || (!manifest_sig_verified && !m.name.trim().is_empty() && m.name != compiled.name()))
+      && (compiled.signer_key_id().is_none()
+        || (compiled.verified_manifest_digest().is_some() && !manifest_sig_verified)
+        || (m.has_policy_overrides() && !manifest_sig_verified)
+        || (!manifest_sig_verified && !m.name.trim().is_empty() && m.name != compiled.name()))
     {
       self.record_ledger_event("wasm.rejected", &plugin_name, digest, None);
       return Err(WasmHostError::UnsignedPluginRejected { plugin_name });

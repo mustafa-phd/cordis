@@ -133,11 +133,19 @@ pub mod timer {
   rpc_fns! { SERVICE_TIMER;
     schedule(req: &ScheduleTimerRequest) => "schedule", req => ScheduleTimerResponse : timer_id -> u64;
     cancel(timer_id: u64) => "cancel", &CancelTimerRequest { timer_id } => CancelTimerResponse : cancelled -> bool;
+    pause(timer_id: u64) => "pause", &TimerIdRequest { timer_id } => PauseTimerResponse : paused -> bool;
+    resume(timer_id: u64) => "resume", &TimerIdRequest { timer_id } => ResumeTimerResponse : resumed -> bool;
+    trigger(timer_id: u64) => "trigger", &TimerIdRequest { timer_id } => TriggerTimerResponse : triggered -> bool;
+    get(timer_id: u64) => "get", &TimerIdRequest { timer_id } => GetTimerResponse : info -> Option<TimerInfo>;
+    list() => "list", &() => ListTimersResponse : timers -> Vec<TimerInfo>;
+    active_count() => "active_count", &() => ActiveTimerCountResponse : count -> u64;
+    next_runs(timer_id: u64, count: u32) => "next_runs", &NextRunsRequest { timer_id, count } => NextRunsResponse : timestamps_utc_ms -> Vec<i64>;
     schedule_cron(req: &ScheduleCronRequest) => "schedule_cron", req => ScheduleTimerResponse : timer_id -> u64;
     schedule_named(req: &ScheduleNamedTimerRequest) => "schedule_named", req => ScheduleTimerResponse : timer_id -> u64;
     cancel_named(name: impl AsRef<str>) => "cancel_named", &(name.as_ref(),) => CancelTimerResponse : cancelled -> bool;
     pause_named(name: impl AsRef<str>) => "pause_named", &(name.as_ref(),) => PauseNamedTimerResponse : paused -> bool;
     resume_named(name: impl AsRef<str>) => "resume_named", &(name.as_ref(),) => ResumeNamedTimerResponse : resumed -> bool;
+    trigger_named(name: impl AsRef<str>) => "trigger_named", &(name.as_ref(),) => TriggerTimerResponse : triggered -> bool;
     get_named(name: impl AsRef<str>) => "get_named", &(name.as_ref(),) => GetNamedTimerResponse : info -> Option<NamedTimerInfo>;
     list_named() => "list_named", &() => ListNamedTimersResponse : timers -> Vec<NamedTimerInfo>;
   }

@@ -1,9 +1,8 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use cordis_integrity::codec::{PostcardDecodeError, decode_postcard_with_limits};
+use cordis_integrity::codec::{PostcardDecodeError, decode_postcard_with_limits, encode_postcard_bounded};
 use core::fmt;
-use postcard::ser_flavors::Flavor;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -69,60 +68,13 @@ impl From<GuestError> for String {
 #[doc(hidden)]
 pub const INITIAL_ENCODE_CAPACITY: usize = 256;
 
-struct BoundedMutVec<'a> {
-  buf: &'a mut Vec<u8>,
-  limit: usize,
-  overflow_size: &'a mut Option<usize>,
-}
-
-impl Flavor for BoundedMutVec<'_> {
-  type Output = ();
-
-  #[inline]
-  fn try_push(&mut self, data: u8) -> Result<(), postcard::Error> {
-    let next_len = self.buf.len().saturating_add(1);
-    if next_len > self.limit {
-      *self.overflow_size = Some(next_len);
-      return Err(postcard::Error::SerializeBufferFull);
-    }
-    self.buf.push(data);
-    Ok(())
-  }
-
-  #[inline]
-  fn try_extend(&mut self, data: &[u8]) -> Result<(), postcard::Error> {
-    let next_len = self.buf.len().saturating_add(data.len());
-    if next_len > self.limit {
-      *self.overflow_size = Some(next_len);
-      return Err(postcard::Error::SerializeBufferFull);
-    }
-    self.buf.extend_from_slice(data);
-    Ok(())
-  }
-
-  #[inline]
-  fn finalize(self) -> Result<Self::Output, postcard::Error> {
-    Ok(())
-  }
-}
-
 #[doc(hidden)]
 #[inline]
 pub fn encode_into_bounded<T: Serialize + ?Sized>(value: &T, buf: &mut Vec<u8>, max_bytes: usize) -> Result<(), GuestError> {
   buf.clear();
-  let mut overflow_size = None;
-  let flavor = BoundedMutVec { buf, limit: max_bytes, overflow_size: &mut overflow_size };
-  match postcard::serialize_with_flavor(value, flavor) {
-    Ok(()) => Ok(()),
-    Err(postcard::Error::SerializeBufferFull) => {
-      buf.clear();
-      if let Some(size) = overflow_size { Err(GuestError::PayloadTooLarge { size, limit: max_bytes }) } else { Err(GuestError::Postcard(postcard::Error::SerializeBufferFull)) }
-    }
-    Err(err) => {
-      buf.clear();
-      Err(GuestError::Postcard(err))
-    }
-  }
+  let encoded = encode_postcard_bounded(value, max_bytes)?;
+  buf.extend_from_slice(&encoded);
+  Ok(())
 }
 
 /// Encodes `value` into a `postcard` binary frame bounded by `max_bytes`.
@@ -140,9 +92,7 @@ pub fn encode_into_bounded<T: Serialize + ?Sized>(value: &T, buf: &mut Vec<u8>, 
 /// ```
 #[inline]
 pub fn encode_bounded<T: Serialize + ?Sized>(value: &T, max_bytes: usize) -> Result<Vec<u8>, GuestError> {
-  let mut buf = Vec::with_capacity(INITIAL_ENCODE_CAPACITY.min(max_bytes));
-  encode_into_bounded(value, &mut buf, max_bytes)?;
-  Ok(buf)
+  encode_postcard_bounded(value, max_bytes).map_err(GuestError::from)
 }
 
 /// Zero-copy bounded decoder for flat (non-recursive) postcard structs.

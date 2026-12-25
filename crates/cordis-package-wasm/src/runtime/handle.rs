@@ -698,13 +698,13 @@ impl WasmPluginHandle {
       let err_ctx = || WasmErrorContext::new(&*plugin_name, stage).with_event(label_str);
       match outcome {
         None => {
-          drop(live);
           let _ = bg_done_tx.send(Err(WasmHostError::GuestError(format!("plugin \"{plugin_name}\" has been disposed")).with_context(err_ctx())));
+          drop(live);
         }
         Some(Err(dur)) => {
           Self::record_timeout_invocation(&host, &live, started, initial_fuel);
-          drop(live);
           let _ = bg_done_tx.send(Err(WasmHostError::CallTimedOut { timeout: dur }.with_context(err_ctx().with_trap(WasmTrapKind::CallTimedOut { timeout: dur }))));
+          drop(live);
         }
         Some(Ok(Ok(()))) => {
           Self::checkin_instance(&host, &plugin_name, live, permit, 0, started, initial_fuel, timeout, &mut deadline, &mut dispose_rx).await;
@@ -712,13 +712,13 @@ impl WasmPluginHandle {
         }
         Some(Ok(Err(err))) => {
           let ex = live.store.data_mut().flush_stdio_and_take_stderr_excerpt();
-          drop(live);
           let mapped = if bg_overflow.load(Ordering::Acquire) {
             WasmHostError::PayloadTooLarge { actual_bytes: effective_max_body.saturating_add(1), max_bytes: effective_max_body }.with_context(err_ctx())
           } else {
             contextualize_wasmtime_error(&plugin_name, stage, Some(label_str), &host.factory.spec.limits, err, ex)
           };
           let _ = bg_done_tx.send(Err(mapped));
+          drop(live);
         }
       }
     });
@@ -727,6 +727,11 @@ impl WasmPluginHandle {
       Either::Left((Ok(Ok(captured)), _)) => wasi_http::into_streaming_response(captured, client_cancel).map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(err_ctx())),
       Either::Left((Ok(Err(code)), _)) => {
         client_cancel.disarm();
+        if matches!(code, wasi_http::ErrorCode::HttpResponseIncomplete)
+          && let Ok(Err(err)) = bg_done_rx.await
+        {
+          return Err(err);
+        }
         if inbound_overflowed.load(Ordering::Acquire) {
           return Err(WasmHostError::PayloadTooLarge { actual_bytes: effective_max_body.saturating_add(1), max_bytes: effective_max_body }.with_context(err_ctx()));
         }

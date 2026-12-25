@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-#![cfg(all(feature = "host", not(target_arch = "wasm32")))]
+#![cfg(all(feature = "host", feature = "wasi-http", any(feature = "bridges", feature = "wasi-cloud"), not(target_arch = "wasm32")))]
 
 #[allow(dead_code, unused_macros, unused_imports)]
 #[path = "suite/common.rs"]

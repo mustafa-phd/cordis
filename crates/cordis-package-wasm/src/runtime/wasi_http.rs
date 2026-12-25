@@ -90,6 +90,14 @@ pub struct WasiHttpStreamingOutgoingResponse {
   pub status: u16,
   pub headers: Vec<(String, Vec<u8>)>,
   pub body: BoxByteStream,
+  channel: Arc<Mutex<BodyChannel>>,
+}
+
+impl WasiHttpStreamingOutgoingResponse {
+  /// Returns any sanitized HTTP trailers delivered when the streaming response body finished.
+  pub fn trailers(&self) -> Option<Vec<(String, Vec<u8>)>> {
+    lock(&self.channel).trailers.clone()
+  }
 }
 
 type IsolatedHttpClientFast = Arc<std::sync::OnceLock<(cordis_core::Context, Arc<Http>)>>;
@@ -336,8 +344,12 @@ impl WasiHttpTaskTracker {
         let _ = delete_typed_resource::<DynPollable>(table, rep);
       }
     }
-    for entry in deferred {
-      let _ = entry.delete_from(table);
+    while !deferred.is_empty() {
+      let prev = deferred.len();
+      deferred.retain(|entry| entry.delete_from(table));
+      if deferred.len() == prev {
+        break;
+      }
     }
   }
 }
@@ -620,17 +632,19 @@ enum BodyChannelKind {
 pub(super) struct BodyChannel {
   kind: BodyChannelKind,
   tx: Option<mpsc::Sender<Result<Bytes, HttpError>>>,
+  pending_permit: Option<mpsc::OwnedPermit<Result<Bytes, HttpError>>>,
   bytes_written: usize,
   max_bytes: Option<usize>,
   finished: bool,
   aborted: bool,
   overflowed: bool,
+  trailers: Option<Vec<(String, Vec<u8>)>>,
 }
 
 impl BodyChannel {
   fn new(kind: BodyChannelKind, max_bytes: Option<usize>, capacity: usize) -> (Arc<Mutex<Self>>, mpsc::Receiver<Result<Bytes, HttpError>>) {
     let (tx, rx) = mpsc::channel(capacity);
-    let chan = Arc::new(Mutex::new(Self { kind, tx: Some(tx), bytes_written: 0, max_bytes, finished: false, aborted: false, overflowed: false }));
+    let chan = Arc::new(Mutex::new(Self { kind, tx: Some(tx), pending_permit: None, bytes_written: 0, max_bytes, finished: false, aborted: false, overflowed: false, trailers: None }));
     (chan, rx)
   }
 }
@@ -803,7 +817,6 @@ fn check_body_sink_advance(current: usize, add: usize, max_bytes: usize, overflo
 
 struct BoundedWasiOutputStream {
   sink: OutgoingBodySink,
-  pending_permit: Option<mpsc::OwnedPermit<Result<Bytes, HttpError>>>,
   _token: Arc<()>,
 }
 
@@ -829,15 +842,12 @@ impl Pollable for BoundedWasiOutputStream {
     Self: 'async_trait,
   {
     Box::pin(async move {
-      if self.pending_permit.is_some() {
-        return;
-      }
       let OutgoingBodySink::Channel(ref chan) = self.sink else {
         return;
       };
       let tx = {
         let g = lock(chan);
-        if g.finished || g.aborted || g.overflowed {
+        if g.pending_permit.is_some() || g.finished || g.aborted || g.overflowed {
           return;
         }
         g.tx.clone()
@@ -845,7 +855,10 @@ impl Pollable for BoundedWasiOutputStream {
       if let Some(tx) = tx
         && let Ok(permit) = tx.reserve_owned().await
       {
-        self.pending_permit = Some(permit);
+        let mut g = lock(chan);
+        if !g.finished && !g.aborted && !g.overflowed && g.tx.is_some() {
+          g.pending_permit = Some(permit);
+        }
       }
     })
   }
@@ -853,6 +866,12 @@ impl Pollable for BoundedWasiOutputStream {
 
 impl OutputStream for BoundedWasiOutputStream {
   fn write(&mut self, bytes: Bytes) -> StreamResult<()> {
+    if bytes.len() > WASI_HTTP_WRITE_CHUNK_LIMIT {
+      if let OutgoingBodySink::Channel(chan) = &self.sink {
+        lock(chan).pending_permit = None;
+      }
+      return Err(StreamError::Trap(wasmtime::Error::msg(format!("write chunk ({} bytes) exceeds per-chunk limit ({WASI_HTTP_WRITE_CHUNK_LIMIT} bytes)", bytes.len()))));
+    }
     match &self.sink {
       OutgoingBodySink::Response(buf) => {
         let mut g = lock(buf);
@@ -865,7 +884,7 @@ impl OutputStream for BoundedWasiOutputStream {
       OutgoingBodySink::Channel(chan) => {
         let mut g = lock(chan);
         if let Err(err) = check_body_sink_open(g.finished, g.aborted, g.overflowed) {
-          self.pending_permit = None;
+          g.pending_permit = None;
           return Err(err);
         }
         let next = if let Some(max) = g.max_bytes {
@@ -873,7 +892,7 @@ impl OutputStream for BoundedWasiOutputStream {
           match check_body_sink_advance(cur, bytes.len(), max, &mut g.overflowed) {
             Ok(next) => next,
             Err(err) => {
-              self.pending_permit = None;
+              g.pending_permit = None;
               if let Some(tx) = g.tx.take() {
                 let kind = match g.kind {
                   BodyChannelKind::Request => "request",
@@ -888,7 +907,7 @@ impl OutputStream for BoundedWasiOutputStream {
           g.bytes_written.saturating_add(bytes.len())
         };
         if !bytes.is_empty() {
-          if let Some(permit) = self.pending_permit.take() {
+          if let Some(permit) = g.pending_permit.take() {
             permit.send(Ok(bytes));
           } else if let Some(ref tx) = g.tx {
             match tx.try_send(Ok(bytes)) {
@@ -916,22 +935,24 @@ impl OutputStream for BoundedWasiOutputStream {
 
   fn check_write(&mut self) -> StreamResult<usize> {
     if let Err(err) = self.check_open() {
-      self.pending_permit = None;
+      if let OutgoingBodySink::Channel(chan) = &self.sink {
+        lock(chan).pending_permit = None;
+      }
       return Err(err);
     }
     match &self.sink {
       OutgoingBodySink::Response(_) => Ok(WASI_HTTP_WRITE_CHUNK_LIMIT),
       OutgoingBodySink::Channel(chan) => {
-        if self.pending_permit.is_some() {
+        let mut g = lock(chan);
+        if g.pending_permit.is_some() {
           return Ok(WASI_HTTP_WRITE_CHUNK_LIMIT);
         }
-        let g = lock(chan);
         let Some(tx) = g.tx.as_ref() else {
           return Err(StreamError::Closed);
         };
         match tx.clone().try_reserve_owned() {
           Ok(permit) => {
-            self.pending_permit = Some(permit);
+            g.pending_permit = Some(permit);
             Ok(WASI_HTTP_WRITE_CHUNK_LIMIT)
           }
           Err(mpsc::error::TrySendError::Full(_)) => Ok(0),
@@ -981,6 +1002,7 @@ impl Drop for WasiHttpOutgoingBody {
         let mut g = lock(chan);
         if !g.finished {
           g.aborted = true;
+          g.pending_permit = None;
           let kind = match g.kind {
             BodyChannelKind::Request => "request",
             BodyChannelKind::Response => "response",
@@ -1044,9 +1066,9 @@ pub struct WasiHttpResponseOutparam {
 
 impl Drop for WasiHttpResponseOutparam {
   fn drop(&mut self) {
-    if let Some(tx) = self.tx.take() {
-      let _ = tx.send(Err(ErrorCode::HttpResponseIncomplete));
-    }
+    // Drop `tx` without fabricating `HttpResponseIncomplete` so the receiver sees a closed channel
+    // and can inspect the background task channel for the real failure (trap, timeout, OOM, disposal).
+    let _ = self.tx.take();
   }
 }
 
@@ -1395,8 +1417,8 @@ pub(super) fn into_streaming_response(captured: CapturedOutgoingResponse, cancel
   let Some(rx) = rx else {
     return Err("internal error: streaming response body receiver already consumed".to_owned());
   };
-  let body: BoxByteStream = Box::pin(body_channel_stream(rx, channel, "response", Some(cancel_guard)));
-  Ok(WasiHttpStreamingOutgoingResponse { status, headers, body })
+  let body: BoxByteStream = Box::pin(body_channel_stream(rx, Arc::clone(&channel), "response", Some(cancel_guard)));
+  Ok(WasiHttpStreamingOutgoingResponse { status, headers, body, channel })
 }
 
 macro_rules! wasi_http_resources {
@@ -1778,9 +1800,10 @@ impl wasi::http::types::HostOutgoingBody for WasmStoreState {
       return Ok(Err(()));
     }
     body.stream_taken = true;
+    let sink = body.sink.clone();
     let token = Arc::new(());
-    let stream: DynOutputStream = Box::new(BoundedWasiOutputStream { sink: body.sink.clone(), pending_permit: None, _token: Arc::clone(&token) });
-    let res = self.wasi_table.push(stream)?;
+    let stream: DynOutputStream = Box::new(BoundedWasiOutputStream { sink, _token: Arc::clone(&token) });
+    let res = self.wasi_table.push_child(stream, &self_)?;
     self.wasi_http_tasks.track_output_stream(res.rep(), &token);
     Ok(Ok(res))
   }
@@ -1803,6 +1826,8 @@ impl wasi::http::types::HostOutgoingBody for WasmStoreState {
       OutgoingBodySink::Channel(chan) => {
         let mut g = lock(chan);
         g.finished = true;
+        g.pending_permit = None;
+        g.trailers = trailer_entries;
         if let Some(tx) = g.tx.take()
           && g.overflowed
         {

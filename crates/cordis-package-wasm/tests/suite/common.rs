@@ -447,7 +447,7 @@ pub fn build_event_bounce_plugin_wasm(topic: &str, recorder_service: &str) -> Ve
   compile_plugin("build_event_bounce_plugin_wasm", PluginSpec { pages: 2, host_call: true, host_emit: true, host_sub: true, defs: &defs, apply: &apply, on_event: &on_event, ..Default::default() })
 }
 
-#[cfg(any(feature = "bridges", feature = "bridge-timer"))]
+#[cfg(feature = "bridge-timer")]
 pub fn build_timer_loop_plugin_wasm(topic: &str, recorder_service: &str, schedule_payload: &[u8]) -> Vec<u8> {
   let defs = format!(
     r#"(data (i32.const 64) "{}") (data (i32.const 128) "{}") (data (i32.const 192) "bounce") (data (i32.const 208) "timer") (data (i32.const 224) "schedule") (data (i32.const 512) "{}")"#,
@@ -572,7 +572,7 @@ static E2E_BUILD_LOCK: Mutex<()> = Mutex::new(());
 static HAS_WASM32_WASIP2: OnceLock<bool> = OnceLock::new();
 static E2E_WASM_PATH: OnceLock<PathBuf> = OnceLock::new();
 
-fn has_wasm32_wasip2_target() -> bool {
+pub fn has_wasm32_wasip2_target() -> bool {
   *HAS_WASM32_WASIP2.get_or_init(|| {
     if let Ok(output) = Command::new("rustc").args(["--print", "sysroot"]).output()
       && output.status.success()
