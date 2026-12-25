@@ -875,54 +875,58 @@ pub(crate) fn wrap_response(mut resp: HttpResponse, encs: &[CompressionEncoding]
     return Ok(resp);
   }
   let raw = resp.body.into_stream();
-  let layers: Vec<StreamDecoder> = encs.iter().rev().copied().map(StreamDecoder::new).collect::<Result<_, _>>()?;
-  let budget = Budget::compute(max_body, max_ratio, 0, 0)?;
-  let decoded = stream::unfold(Some((raw, layers, budget)), move |state| async move {
-    let (mut raw, mut layers, mut budget) = state?;
+  let layers: Vec<(StreamDecoder, Budget)> = encs.iter().rev().copied().map(|enc| Ok((StreamDecoder::new(enc)?, Budget::compute(max_body, max_ratio, 0, 0)?))).collect::<Result<_, HttpError>>()?;
+  let decoded = stream::unfold(Some((raw, layers, 0usize)), move |state| async move {
+    let (mut raw, mut layers, mut comp_in) = state?;
     loop {
       let (chunk, eof) = match raw.next().await {
         Some(Ok(c)) if c.is_empty() => continue,
         Some(Ok(c)) => {
-          if let Err(e) = budget.add_input(c.len()) {
-            return Some((Err(e), None));
+          comp_in = comp_in.saturating_add(c.len());
+          for (_, b) in &mut layers {
+            if let Err(e) = b.add_input(c.len()) {
+              return Some((Err(e), None));
+            }
           }
           (c, false)
         }
         Some(Err(e)) => return Some((Err(e), None)),
         None => (Bytes::new(), true),
       };
-      if eof && budget.comp_in == 0 {
+      if eof && comp_in == 0 {
         return None;
       }
       let has_more_input = !chunk.is_empty();
-      let multi_frame = layers.iter().any(|d| d.is_multi_frame(has_more_input));
-      let offload =
-        layers.len() > 1 || chunk.len() >= DECOMPRESS_OFFLOAD_THRESHOLD || budget.dec_out >= INLINE_DECOMPRESS_BUDGET_LIMIT || (eof && budget.comp_in >= DECOMPRESS_OFFLOAD_THRESHOLD) || multi_frame;
+      let multi_frame = layers.iter().any(|(d, _)| d.is_multi_frame(has_more_input));
+      let offload = layers.len() > 1
+        || chunk.len() >= DECOMPRESS_OFFLOAD_THRESHOLD
+        || layers.iter().any(|(_, b)| b.dec_out >= INLINE_DECOMPRESS_BUDGET_LIMIT)
+        || (eof && comp_in >= DECOMPRESS_OFFLOAD_THRESHOLD)
+        || multi_frame;
       let step = maybe_offload(offload, move || {
         if eof {
-          let r = layers.into_iter().enumerate().try_fold(Vec::new(), |acc, (i, dec)| dec.push_and_finish(if i == 0 { chunk.as_ref() } else { acc.as_slice() }, &mut budget));
-          (Vec::new(), budget, r)
+          let r = layers.into_iter().enumerate().try_fold(Vec::new(), |acc, (i, (dec, mut b))| dec.push_and_finish(if i == 0 { chunk.as_ref() } else { acc.as_slice() }, &mut b));
+          (Vec::new(), r)
         } else {
-          let r = layers.iter_mut().enumerate().try_fold(Vec::new(), |acc, (i, dec)| dec.push(if i == 0 { chunk.as_ref() } else { acc.as_slice() }, &mut budget, true));
-          (layers, budget, r)
+          let r = layers.iter_mut().enumerate().try_fold(Vec::new(), |acc, (i, (dec, b))| dec.push(if i == 0 { chunk.as_ref() } else { acc.as_slice() }, b, true));
+          (layers, r)
         }
       })
       .await
       .map_err(|e| HttpError::decode_error(format!("decompress task failed: {e}")))
-      .and_then(|(ls, b, r)| r.map(|out| (ls, b, out)));
-      let (next_ls, next_b, cur) = match step {
+      .and_then(|(ls, r)| r.map(|out| (ls, out)));
+      let (next_ls, cur) = match step {
         Ok(v) => v,
         Err(e) => return Some((Err(e), None)),
       };
       layers = next_ls;
-      budget = next_b;
       if cur.is_empty() {
         if eof {
           return None;
         }
         continue;
       }
-      return Some((Ok(Bytes::from(cur)), (!eof).then_some((raw, layers, budget))));
+      return Some((Ok(Bytes::from(cur)), (!eof).then_some((raw, layers, comp_in))));
     }
   });
   resp.body = ResponseBody::from_stream(decoded).with_max_body_bytes(max_body);
