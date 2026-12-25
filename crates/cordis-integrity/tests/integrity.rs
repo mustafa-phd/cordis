@@ -2473,23 +2473,53 @@ fn signed_envelope_rejects_non_canonical_overlong_varints_and_trailing_bytes() {
   };
   assert_eq!(build_env(&[0x01], &sig_len_canonical, &[]), wire);
 
-  // Overlong varints in envelope version and signature length must be rejected.
-  for bad in [
-    build_env(&[0x81, 0x00], &sig_len_canonical, &[]),
-    build_env(&[0x01], &sig_len_overlong, &[]),
-    build_env(&[0x80, 0x80, 0x04], &sig_len_canonical, &[]), // u16 overflow (65536)
-  ] {
+  // Overlong varints in envelope version and signature length must be rejected with non-canonical varint error.
+  for bad in [build_env(&[0x81, 0x00], &sig_len_canonical, &[]), build_env(&[0x01], &sig_len_overlong, &[])] {
     assert!(
-      matches!(SignedEnvelope::<String>::from_postcard_with_max_bytes(&bad, DEFAULT_MAX_POSTCARD_BYTES, 1, "env"), Err(IntegrityError::Serialization(_))),
-      "non-canonical or overflowing varint in SignedEnvelope must be rejected"
+      matches!(SignedEnvelope::<String>::from_postcard(&bad, 1, "env"), Err(IntegrityError::Serialization(ref msg)) if msg.contains("non-canonical varint")),
+      "non-canonical varint in SignedEnvelope must fail with non-canonical varint error"
     );
   }
+  // Overlong version varint is rejected before decoding/allocating body (even if remaining bytes are truncated).
+  assert!(matches!(
+    SignedEnvelope::<String>::from_postcard(&[0x81, 0x00], 1, "env"),
+    Err(IntegrityError::Serialization(ref msg)) if msg.contains("non-canonical varint")
+  ));
+  // Overflowing u16 version varint (65536) must be rejected.
+  let overflow_ver = build_env(&[0x80, 0x80, 0x04], &sig_len_canonical, &[]);
+  assert!(matches!(SignedEnvelope::<String>::from_postcard_with_max_bytes(&overflow_ver, DEFAULT_MAX_POSTCARD_BYTES, 1, "env"), Err(IntegrityError::Serialization(_))));
 
   // Trailing bytes must be rejected.
   let with_trailing = build_env(&[0x01], &sig_len_canonical, &[0x00]);
   assert!(matches!(
     SignedEnvelope::<String>::from_postcard_with_max_bytes(&with_trailing, DEFAULT_MAX_POSTCARD_BYTES, 1, "env"),
     Err(IntegrityError::Serialization(ref msg)) if msg.contains("trailing byte")
+  ));
+
+  // Symmetric output bounds: to_postcard_with_max_bytes succeeds at exact wire length and rejects exact - 1.
+  assert_eq!(env.to_postcard_with_max_bytes(wire.len()).unwrap(), wire);
+  assert!(matches!(
+    env.to_postcard_with_max_bytes(wire.len() - 1),
+    Err(IntegrityError::LimitExceeded { kind: "postcard bytes", limit, actual }) if limit == wire.len() - 1 && actual > limit
+  ));
+
+  // Symmetric 4 MiB default bound: to_postcard rejects oversized payloads (> DEFAULT_MAX_POSTCARD_BYTES).
+  let oversized_body = vec![0xA5u8; DEFAULT_MAX_POSTCARD_BYTES];
+  let oversized_env = SignedEnvelope::sign_deterministic(
+    kp.secret_key(),
+    1,
+    oversized_body,
+    |v, k, body| {
+      let mut h = cordis_integrity::Blake3Hasher::new();
+      h.update(&v.to_le_bytes()).update(k.as_bytes()).update(&(body.len() as u64).to_le_bytes());
+      h.finalize()
+    },
+    b"env",
+  )
+  .unwrap();
+  assert!(matches!(
+    oversized_env.to_postcard(),
+    Err(IntegrityError::LimitExceeded { kind: "postcard bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, actual }) if actual > DEFAULT_MAX_POSTCARD_BYTES
   ));
 }
 
