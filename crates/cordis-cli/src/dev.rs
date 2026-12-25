@@ -135,6 +135,15 @@ pub async fn reload_dev_specs_on_watch_batch(
 pub fn format_dev_readiness_banner(mode: &str, config_path: &str, hmr_status: &str, watched_plugins: usize) -> String {
   format!("cordis dev ready (mode={mode}, config={config_path}, hmr={hmr_status}, watched_plugins={watched_plugins})")
 }
+async fn refresh_dev_trust_keys(
+  allow_unsigned_wasm: bool, key: Option<Arc<cordis_integrity::MlDsa65SecretKey>>, specs: Vec<ResolvedPluginBuild>,
+) -> crate::builder::BuildResult<Vec<cordis_integrity::MlDsa65PublicKey>> {
+  if allow_unsigned_wasm {
+    return Ok(Vec::new());
+  }
+  tokio::task::spawn_blocking(move || crate::builder::collect_build_trust_keys(key.as_deref(), &specs)).await.map_err(|e| crate::builder::bctx("load plugin signing public keys task failed", e))?
+}
+
 pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std::future::Future<Output = ()>) -> crate::builder::BuildResult<i32> {
   let base_process_env = resolve_base_process_env(exec.process_env, exec.cli_env);
   let mut current_env = match exec.cli_env {
@@ -163,20 +172,14 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
     }
     specs.retain(|s| selected.contains(s.id.as_str()));
   }
-  let mut extra_trust_keys = Vec::new();
-  if !opts.config.allow_unsigned_wasm {
-    if key.is_none() {
-      let kp = tokio::task::spawn_blocking(MlDsa65Keypair::generate)
-        .await
-        .map_err(|e| crate::builder::bctx("generate ephemeral dev signing key task failed", e))?
-        .map_err(|e| crate::builder::bctx("generate ephemeral dev signing key", e))?;
-      key = Some(Arc::new(kp.secret_key().clone()));
-    }
-    let (key_clone, specs_clone) = (key.clone(), specs.clone());
-    extra_trust_keys = tokio::task::spawn_blocking(move || crate::builder::collect_build_trust_keys(key_clone.as_deref(), &specs_clone))
+  if !opts.config.allow_unsigned_wasm && key.is_none() {
+    let kp = tokio::task::spawn_blocking(MlDsa65Keypair::generate)
       .await
-      .map_err(|e| crate::builder::bctx("load plugin signing public keys task failed", e))??;
+      .map_err(|e| crate::builder::bctx("generate ephemeral dev signing key task failed", e))?
+      .map_err(|e| crate::builder::bctx("generate ephemeral dev signing key", e))?;
+    key = Some(Arc::new(kp.secret_key().clone()));
   }
+  let mut extra_trust_keys = refresh_dev_trust_keys(opts.config.allow_unsigned_wasm, key.clone(), specs.clone()).await?;
   let win = Duration::from_millis(opts.debounce_ms.max(10));
   let max_wait = win.saturating_mul(4);
   let DevWatchContext { fs, _fs_mount, tx, mut rx, overflow, fs_debounce_ms, mut plugin_ws, config_ws } = start_watch_context(&specs, &opts.config.path, opts.debounce_ms).await?;
@@ -210,6 +213,13 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
           current_env = reloaded.env;
           if let Some((new_specs, new_ws, _)) = reloaded.specs {
             (specs, plugin_ws, reloaded_cfg) = (new_specs, new_ws, true);
+            match refresh_dev_trust_keys(opts.config.allow_unsigned_wasm, key.clone(), specs.clone()).await {
+              Ok(refreshed) => extra_trust_keys = refreshed,
+              Err(e) => {
+                extra_trust_keys.clear();
+                eprintln!("cordis dev: failed to refresh dev trust keys after config reload: {e}");
+              }
+            }
             failed = specs.iter().map(|sp| sp.id.clone()).collect();
             if specs.is_empty() {
               break;

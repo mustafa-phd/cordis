@@ -5,6 +5,8 @@ use crate::common::{TestProject, cfg_val};
 use common::{base_worker_config, build_static_plugin_wasm, subscribe_service_notify, wait_notified};
 #[cfg(feature = "hmr")]
 use cordis_cli::WasmHmr;
+#[cfg(feature = "json")]
+use cordis_cli::export_config_json_schema;
 #[cfg(feature = "runtime")]
 use cordis_cli::resolve_worker_wasm_capabilities;
 #[cfg(all(unix, feature = "builder"))]
@@ -18,9 +20,8 @@ use cordis_cli::{
 };
 use cordis_cli::{
   BuiltinTemplate, ComponentMap, CreateArgs, DEFAULT_MAX_FRAME_SIZE, DaemonConfig, EXIT_CODE_FATAL, EXIT_CODE_RELOAD, EnvLoadOptions, ExitDecision, FRAME_HEADER_LEN, HeartbeatPayload, Include,
-  IncludeConfig, IpcError, IpcMessage, KeygenOptions, ScaffoldOptions, SignalKind, SupervisorPolicy, WatchBatch, WatchDebouncer, WorkerExitStatus, decode_frame, encode_frame,
-  export_config_json_schema, load_cli_env_for_config, load_secret_key, lookup_config_key, read_frame, resolve_config_sync, run_debounced_channel_loop, run_keygen, run_scaffold_with_args,
-  validate_log_rotate_spec, write_frame,
+  IncludeConfig, IpcError, IpcMessage, KeygenOptions, ScaffoldOptions, SignalKind, SupervisorPolicy, WatchBatch, WatchDebouncer, WorkerExitStatus, decode_frame, encode_frame, load_cli_env_for_config,
+  load_secret_key, lookup_config_key, read_frame, resolve_config_sync, run_debounced_channel_loop, run_keygen, run_scaffold_with_args, validate_log_rotate_spec, write_frame,
 };
 #[cfg(unix)]
 use cordis_cli::{ConfigBootstrap, ExitPayload, SharedState, StartPayload, Supervisor, WorkerConfig, WorkerLaunchSpec, bind_unix_listener, create_private_socket_dir, run_supervised_worker};
@@ -2071,23 +2072,33 @@ fn validate_log_rotate_spec_delegates_to_rotation_policy() {
     ("  NONE ", "none"),
     ("daily", "daily"),
     ("DAILY", "daily"),
+    ("hourly", "hourly"),
+    ("HOURLY", "hourly"),
+    ("minutely", "minutely"),
+    ("MINUTELY", "minutely"),
     ("size:1", "size:1b"),
     ("size:10b", "size:10b"),
     ("size:10kb", "size:10kb"),
     ("SIZE:50 MB", "size:50mb"),
     ("size:2gb", "size:2gb"),
     ("daily-or-size:100mb", "daily-or-size:100mb"),
+    ("hourly-or-size:50mb", "hourly-or-size:50mb"),
+    ("minutely-or-size:10kb", "minutely-or-size:10kb"),
   ] {
     let parsed = validate_log_rotate_spec(raw).unwrap_or_else(|e| panic!("expected valid spec `{raw}`: {e}"));
     assert_eq!(parsed, expected);
     assert_eq!(parsed, raw.parse::<cordis_logger::RotationPolicy>().unwrap().to_string());
   }
-  for invalid in ["", "hourly", "weekly", "size:", "size:0", "size:0mb", "daily-or-size:0", "size:abc", "size:10k", "size:10x", "size:18446744073709551615kb", "daily-or-size:20000000000gb"] {
+  for invalid in [
+    "", "weekly", "secondly", "size:", "size:0", "size:0mb", "daily-or-size:0", "hourly-or-size:0", "minutely-or-size:0", "size:abc", "size:10k", "size:10x", "size:18446744073709551615kb",
+    "daily-or-size:20000000000gb",
+  ] {
     assert!(validate_log_rotate_spec(invalid).is_err(), "expected invalid spec `{invalid}`");
     assert!(invalid.parse::<cordis_logger::RotationPolicy>().is_err(), "RotationPolicy must also reject `{invalid}`");
   }
 }
 
+#[cfg(feature = "json")]
 #[test]
 fn export_config_json_schema_preserves_all_service_schemas() {
   let root: serde_json::Value = serde_json::from_str(&export_config_json_schema(None).expect("root schema")).expect("valid json");

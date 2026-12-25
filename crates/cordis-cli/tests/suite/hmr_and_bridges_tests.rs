@@ -61,13 +61,13 @@ use cordis_package_wasm::WasmPluginHandleSlot;
 use cordis_package_wasm::{WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmWasiPolicy, encode_wasm_envelope};
 #[cfg(any(feature = "hmr", all(feature = "hmr", feature = "builder")))]
 use cordis_package_wasm::{WasmPluginConfig, WasmPluginObserver, sign_wasm_artifact};
-#[cfg(any(feature = "hmr", feature = "ssr"))]
+#[cfg(feature = "hmr")]
 use cordis_package_wasm::{WasmPluginLoader, WasmTrustPolicy};
 use cordis_package_wasm::{WasmPluginManifest, WasmResourceLimits, WasmRpcCallerContext, encode_postcard};
 use cordis_spec::ConfigValue;
 #[cfg(all(feature = "hmr", feature = "template"))]
 use cordis_template::{TEMPLATE_SERVICE_NAME, TemplateConfig, TemplateService};
-#[cfg(any(feature = "hmr", all(feature = "hmr", feature = "builder")))]
+#[cfg(any(feature = "hmr", feature = "template", all(feature = "hmr", feature = "builder")))]
 use std::collections::HashMap;
 use std::collections::{BTreeMap, HashSet};
 #[cfg(feature = "hmr")]
@@ -2121,6 +2121,7 @@ fn diagnostics_skip_disabled_plugins_and_groups_while_rejecting_native() {
   assert!(native_rep.diagnostics.iter().any(|d| d.kind == "plugin_policy" && d.path.as_deref() == Some("addon.node")));
 }
 
+#[cfg(feature = "json")]
 crate::common::mt_test!(cli_wasm_manifest_name_first_partial_duplicate_unmatched_and_signed, async {
   let dir = crate::common::TestProject::new("cli-wasm-manifests").with_empty_config();
   let cfg_path = dir.cfg_path().to_path_buf();
@@ -2681,6 +2682,7 @@ crate::common::mt_test!(dev_no_hmr_skips_hmr_server_and_rebuilds_cleanly, async 
   assert_eq!(code, 0);
 });
 
+#[cfg(feature = "json")]
 crate::common::mt_test!(cli_wasm_manifest_applies_to_cordis_yml_plugins_and_rejects_unnamed, async {
   let dir = TestProject::new("cli-wasm-manifest-yml");
   let wasm_a = dir.path().join("alpha.wasm");
@@ -2744,14 +2746,17 @@ async fn wasm_hmr_respects_configured_channel_capacity_and_clamps_zero() {
 
 #[tokio::test]
 async fn template_config_schema_and_parser_validate_all_seven_limits_and_reject_unknown_keys() {
-  let schema_str = cordis_cli::export_config_json_schema(Some("@cordisjs/template")).expect("export @cordisjs/template schema");
-  let schema: serde_json::Value = serde_json::from_str(&schema_str).expect("valid JSON schema");
-  let props = schema["properties"].as_object().expect("template schema properties");
-  for key in ["max_fuel", "max_depth", "max_loop_iterations", "max_allocations", "max_artifacts", "max_source_bytes", "max_scoped_per_shard"] {
-    assert!(props.contains_key(key), "template schema missing property `{key}`: {props:?}");
-    assert_eq!(props[key]["minimum"].as_u64(), Some(1), "template schema `{key}` must require minimum 1");
+  #[cfg(feature = "json")]
+  {
+    let schema_str = cordis_cli::export_config_json_schema(Some("@cordisjs/template")).expect("export @cordisjs/template schema");
+    let schema: serde_json::Value = serde_json::from_str(&schema_str).expect("valid JSON schema");
+    let props = schema["properties"].as_object().expect("template schema properties");
+    for key in ["max_fuel", "max_depth", "max_loop_iterations", "max_allocations", "max_artifacts", "max_source_bytes", "max_scoped_per_shard"] {
+      assert!(props.contains_key(key), "template schema missing property `{key}`: {props:?}");
+      assert_eq!(props[key]["minimum"].as_u64(), Some(1), "template schema `{key}` must require minimum 1");
+    }
+    assert_eq!(schema["additionalProperties"].as_bool(), Some(false), "template schema must reject unknown keys");
   }
-  assert_eq!(schema["additionalProperties"].as_bool(), Some(false), "template schema must reject unknown keys");
 
   #[cfg(feature = "template")]
   {
@@ -3099,6 +3104,186 @@ async fn template_routes_render_over_http_and_update_after_hmr_edit() {
   let resp2 = http_get_raw(port, "/").await;
   assert!(resp2.starts_with("HTTP/1.1 200"), "expected 200 after HMR edit, got: {resp2:?}");
   assert!(resp2.contains("<h1>Hello v2</h1>"), "expected updated HTML after HMR edit, got: {resp2:?}");
+
+  watcher.dispose();
+  hmr.dispose();
+  rt.shutdown().await;
+}
+
+#[test]
+fn template_schema_validates_dir_root_routes_and_render_options() {
+  let (schema, _, _) = cordis_cli::builtin_config_schema(Some("@cordisjs/template")).expect("@cordisjs/template schema");
+  let valid_map = cfg_val!({
+    "dir": "pages",
+    "root": "pages",
+    "routes": { "/": "index.cordis", "/stream": { "template": "stream.cordis", "stream": true } },
+    "render_options": {
+      "nonce_policy": "disabled",
+      "error_mode": "strict",
+      "streaming_mode": "in_order",
+      "boundary_timeout_ms": 1000,
+      "render_timeout_ms": 0,
+      "max_output_bytes": 65536,
+      "max_suspense_boundaries": 8,
+      "emit_link_headers": false
+    }
+  });
+  assert!(schema.validate(&valid_map).is_ok(), "map routes + dir/root/render_options must validate: {:?}", schema.validate(&valid_map));
+
+  let valid_list = cfg_val!({
+    "dir": "pages",
+    "routes": [{ "path": "/", "template": "index.cordis", "stream": false }]
+  });
+  assert!(schema.validate(&valid_list).is_ok(), "list routes must validate: {:?}", schema.validate(&valid_list));
+
+  let invalid_unknown = cfg_val!({ "dir": "pages", "bogus_field": 1 });
+  assert!(schema.validate(&invalid_unknown).is_err(), "unknown top-level key must be rejected");
+}
+
+#[cfg(all(feature = "hmr", feature = "template", feature = "server"))]
+async fn http_get_raw_local(port: u16, path: &str) -> String {
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.expect("connect to server");
+  let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+  s.write_all(req.as_bytes()).await.expect("write HTTP request");
+  let mut buf = Vec::new();
+  s.read_to_end(&mut buf).await.expect("read HTTP response");
+  String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[cfg(all(feature = "hmr", feature = "template", feature = "server"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn template_hmr_reloads_reverse_dependents_and_enforces_root_dir_eviction_and_isolation() {
+  let dir = TestProject::new("template-hmr-rev-deps-and-root");
+  let pages = dir.create_dir("pages");
+  let badge = pages.join("badge.cordis");
+  let index = pages.join("index.cordis");
+  let extra = pages.join("extra.cordis");
+  let outside = dir.path().join("outside.cordis");
+  std::fs::write(&badge, "<span>Badge v1</span>").unwrap();
+  std::fs::write(&index, "---\nimport Badge from './badge.cordis';\n---\n<main><Badge /></main>").unwrap();
+  std::fs::write(&extra, "<p>Extra</p>").unwrap();
+  std::fs::write(&outside, "<p>Outside v1</p>").unwrap();
+
+  dir.write_file(
+    "cordis.yml",
+    r#"
+- id: srv
+  name: "@cordisjs/server"
+  config:
+    host: "127.0.0.1"
+    port: 0
+- id: tpl
+  name: "@cordisjs/template"
+  config:
+    dir: "pages"
+    render_options:
+      nonce_policy: "disabled"
+      emit_link_headers: false
+    routes:
+      "/": "index.cordis"
+"#,
+  );
+
+  let cfg = WorkerConfig {
+    path: dir.cfg_path().to_string_lossy().into_owned(),
+    base_url: Some(dir.path().to_string_lossy().into_owned()),
+    watch: false,
+    env: crate::common::no_env_opts(),
+    ..Default::default()
+  };
+  let rt = crate::common::try_boot_runtime_with_env(&cfg, None).await.expect("boot runtime");
+  let server = rt.ctx().get_service::<cordis_server::Server>().expect("Server registered");
+  let port = server.port();
+
+  let resp1 = http_get_raw_local(port, "/").await;
+  assert!(resp1.starts_with("HTTP/1.1 200") && resp1.contains("Badge v1"), "initial render: {resp1:?}");
+
+  let hmr = WasmHmr::new(rt.ctx().clone(), rt.wasm_loader().clone(), HmrConfig { debounce: Duration::from_millis(40), max_wait: Duration::from_millis(120), ..Default::default() });
+  hmr.bind_template_registry(rt.template_services());
+  let fs = setup_local_fs();
+  let watcher = hmr.watch_dir(&fs, url::Url::from_directory_path(dir.path()).unwrap()).unwrap();
+  wait_watcher_ready(&watcher).await;
+  let mut rx = hmr.subscribe();
+
+  // 1. Editing imported component `pages/badge.cordis` reloads reverse dependent `pages/index.cordis` (never 404).
+  std::fs::write(&badge, "<span>Badge v2</span>").unwrap();
+  let _ = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
+  let resp2 = http_get_raw_local(port, "/").await;
+  assert!(resp2.starts_with("HTTP/1.1 200") && resp2.contains("Badge v2"), "reverse dependent must render v2: {resp2:?}");
+
+  // 2. Editing out-of-root `outside.cordis` must NOT leak into the `pages`-scoped template cache.
+  std::fs::write(&outside, "<p>Outside v2</p>").unwrap();
+  let _ = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
+  let tpl_svcs = rt.template_services().active_services();
+  assert!(tpl_svcs[0].render("outside.cordis", &HashMap::new()).is_err(), "out-of-root template must not leak into pages cache");
+
+  // 3. Deleting `pages/extra.cordis` evicts it from the cache.
+  assert!(tpl_svcs[0].render("extra.cordis", &HashMap::new()).is_ok(), "extra.cordis must be preloaded before deletion");
+  std::fs::remove_file(&extra).unwrap();
+  let _ = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
+  assert!(tpl_svcs[0].render("extra.cordis", &HashMap::new()).is_err(), "deleted template must be evicted from cache");
+
+  watcher.dispose();
+  hmr.dispose();
+  rt.shutdown().await;
+}
+
+#[cfg(all(feature = "hmr", feature = "template", feature = "server"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn template_hmr_overflow_rescans_and_reloads_template_cache() {
+  let dir = TestProject::new("template-hmr-overflow-rescan");
+  let pages = dir.create_dir("pages");
+  let index = pages.join("index.cordis");
+  let other = pages.join("other.cordis");
+  std::fs::write(&index, "<h1>Overflow v1</h1>").unwrap();
+  std::fs::write(&other, "<p>Other v1</p>").unwrap();
+
+  dir.write_file(
+    "cordis.yml",
+    r#"
+- id: srv
+  name: "@cordisjs/server"
+  config:
+    host: "127.0.0.1"
+    port: 0
+- id: tpl
+  name: "@cordisjs/template"
+  config:
+    dir: "pages"
+    render_options:
+      nonce_policy: "disabled"
+      emit_link_headers: false
+    routes:
+      "/": "index.cordis"
+"#,
+  );
+
+  let cfg = WorkerConfig {
+    path: dir.cfg_path().to_string_lossy().into_owned(),
+    base_url: Some(dir.path().to_string_lossy().into_owned()),
+    watch: false,
+    env: crate::common::no_env_opts(),
+    ..Default::default()
+  };
+  let rt = crate::common::try_boot_runtime_with_env(&cfg, None).await.expect("boot runtime");
+  let server = rt.ctx().get_service::<cordis_server::Server>().expect("Server registered");
+  let port = server.port();
+
+  // max_pending: 1 forces watch queue overflow when 2 files change in the same debounce window.
+  let hmr = WasmHmr::new(rt.ctx().clone(), rt.wasm_loader().clone(), HmrConfig { debounce: Duration::from_millis(60), max_wait: Duration::from_millis(200), max_pending: 1, ..Default::default() });
+  hmr.bind_template_registry(rt.template_services());
+  let fs = setup_local_fs();
+  let watcher = hmr.watch_dir(&fs, url::Url::from_directory_path(dir.path()).unwrap()).unwrap();
+  wait_watcher_ready(&watcher).await;
+  let mut rx = hmr.subscribe();
+
+  std::fs::write(&index, "<h1>Overflow v2</h1>").unwrap();
+  std::fs::write(&other, "<p>Other v2</p>").unwrap();
+  let _ = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { reason } if reason.contains("overflow"))).await;
+
+  let resp = http_get_raw_local(port, "/").await;
+  assert!(resp.starts_with("HTTP/1.1 200") && resp.contains("Overflow v2"), "overflow rescan must reload templates: {resp:?}");
 
   watcher.dispose();
   hmr.dispose();

@@ -159,6 +159,11 @@ pub fn atomic_write_wasm(dest: &Path, bytes: &[u8]) -> BuildResult<()> {
   validate_wasm_component_header(Some(dest), bytes).map_err(|e| bctx("invalid WASM component", e))?;
   write_file_atomic(dest, bytes, "wasm artifact").map_err(bmsg)
 }
+fn resolve_cli_sign_key_path(p: &str) -> PathBuf {
+  let path = Path::new(p);
+  if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| resolve_relative_path(&cwd, p)) }
+}
+
 pub fn resolve_plugin_builds(base: &Path, cfgs: &[PluginBuildConfig], opts: &BuildRunOptions) -> BuildResult<Vec<ResolvedPluginBuild>> {
   let target = validate_wasm_build_target(&opts.target).map_err(bmsg)?;
   let join = |p: &str| resolve_relative_path(base, p);
@@ -188,7 +193,7 @@ pub fn resolve_plugin_builds(base: &Path, cfgs: &[PluginBuildConfig], opts: &Bui
         source_dir,
         toolchain: tc,
         world,
-        sign_key_path: c.sign_key.as_deref().or(opts.sign_key.as_deref()).map(join),
+        sign_key_path: c.sign_key.as_deref().map(join).or_else(|| opts.sign_key.as_deref().map(resolve_cli_sign_key_path)),
         watch_ignore: c.watch_ignore.clone(),
         ignore_dirs: c.ignore_dirs.clone(),
         watch_extensions: c.watch_extensions.clone(),

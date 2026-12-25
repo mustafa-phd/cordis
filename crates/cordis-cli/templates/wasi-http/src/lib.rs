@@ -43,46 +43,33 @@ pub fn handle_http_request(req: &HttpRequest) -> HttpResponse {
 #[cfg(target_arch = "wasm32")]
 mod guest {
     use crate::{HttpRequest, handle_http_request};
-    use wasi::http::types::{
-        Fields, IncomingRequest, Method, OutgoingBody, OutgoingResponse, ResponseOutparam,
-    };
+    use cordis_package_sdk::wasi_http::{HttpHandler, Request, Response, __handle_wasi_incoming, wit};
 
-    struct Component;
+    struct Handler;
 
-    impl wasi::exports::http::incoming_handler::Guest for Component {
-        fn handle(request: IncomingRequest, response_out: ResponseOutparam) {
-            let method = match request.method() {
-                Method::Get => "GET".to_string(),
-                Method::Head => "HEAD".to_string(),
-                Method::Post => "POST".to_string(),
-                Method::Put => "PUT".to_string(),
-                Method::Delete => "DELETE".to_string(),
-                Method::Connect => "CONNECT".to_string(),
-                Method::Options => "OPTIONS".to_string(),
-                Method::Trace => "TRACE".to_string(),
-                Method::Patch => "PATCH".to_string(),
-                Method::Other(other) => other,
-            };
-            let path = request
-                .path_with_query()
-                .unwrap_or_else(|| "/".to_string());
-            let reply = handle_http_request(&HttpRequest { method, path });
-            let headers = Fields::new();
-            let _ = headers.set(
-                &"content-type".to_string(),
-                &[reply.content_type.as_bytes().to_vec()],
-            );
-            let response = OutgoingResponse::new(headers);
-            let _ = response.set_status_code(reply.status);
-            if let Ok(body) = response.body() {
-                if let Ok(stream) = body.write() {
-                    let _ = stream.blocking_write_and_flush(reply.body.as_bytes());
-                }
-                let _ = OutgoingBody::finish(body, None);
-            }
-            ResponseOutparam::set(response_out, Ok(response));
+    impl HttpHandler for Handler {
+        type Response = Response;
+
+        fn handle(request: Request) -> Self::Response {
+            let reply = handle_http_request(&HttpRequest {
+                method: request.method().as_str().to_string(),
+                path: request.path_with_query().to_string(),
+            });
+            Response::new(reply.status, reply.body.into_bytes())
+                .set_header("content-type", reply.content_type)
         }
     }
 
-    wasi::http::proxy::export!(Component with_types_in wasi);
+    struct Component;
+
+    impl wit::exports::wasi::http::incoming_handler::Guest for Component {
+        fn handle(
+            request: wit::wasi::http::types::IncomingRequest,
+            response_out: wit::wasi::http::types::ResponseOutparam,
+        ) {
+            __handle_wasi_incoming::<Handler>(request, response_out);
+        }
+    }
+
+    wit::export_wasi_http_proxy!(Component with_types_in wit);
 }

@@ -1,11 +1,17 @@
 use crate::common::{TestProject, no_env_opts, sv};
+#[cfg(feature = "json")]
+use cordis_cli::{CheckStatus, DoctorOptions, run_doctor};
 use cordis_cli::{
-  CheckStatus, CliAction, DoctorOptions, KeygenOptions, KeygenRole, SignLedgerOptions, SignWasmOptions, VerifyLedgerOptions, VerifyWasmOptions, WorkerConfig, build_runtime_trust_store, parse_args,
-  run_doctor, run_keygen, run_sign_ledger, run_sign_wasm, run_verify_ledger, run_verify_wasm,
+  CliAction, KeygenOptions, KeygenRole, SignLedgerOptions, SignWasmOptions, VerifyLedgerOptions, VerifyWasmOptions, WorkerConfig, build_runtime_trust_store, parse_args, run_keygen, run_sign_ledger,
+  run_sign_wasm, run_verify_ledger, run_verify_wasm,
 };
 use cordis_integrity::{IntegrityError, IntegrityLedger, KeyRoles, MlDsa65Keypair, TrustStore, TrustStoreUpdate, blake3_hash};
-use cordis_package_wasm::{WasmPluginManifest, decode_wasm_envelope, encode_postcard, manifest_canonical_digest, sign_wasm_artifact, verify_wasm_envelope, wasm_signature_sidecar_path};
-use std::collections::{BTreeMap, HashSet};
+use cordis_package_wasm::{WasmPluginManifest, encode_postcard, sign_wasm_artifact, verify_wasm_envelope};
+#[cfg(feature = "json")]
+use cordis_package_wasm::{decode_wasm_envelope, manifest_canonical_digest, wasm_signature_sidecar_path};
+use std::collections::BTreeMap;
+#[cfg(feature = "json")]
+use std::collections::HashSet;
 
 const VALID_COMPONENT_WASM: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
 
@@ -127,6 +133,7 @@ fn keygen_role_scoped_trust_bundles_enforce_separation_of_duties() {
   }
 }
 
+#[cfg(feature = "json")]
 #[test]
 fn sign_verify_and_doctor_bind_sidecar_manifests_and_reject_tamper_or_rename() {
   let dir = TestProject::new("sidecar-manifest-binding");
@@ -612,7 +619,7 @@ async fn detached_wasm_sig_rejects_conflicting_inline_overlays_and_preserves_ide
   inc.dispose().await.expect("dispose");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
 #[tokio::test]
 async fn detached_wasm_sig_rejects_cli_manifest_override_and_wasm_inject_and_protects_capabilities() {
   use cordis_cli::{BootOptions, NativeRuntime, build_logger, resolve_worker_wasm_capabilities};
