@@ -337,7 +337,9 @@ mod file {
     fn flush_sink(&self) {
       self.worker.flush();
     }
-    fn shutdown_sink(&self) {}
+    fn shutdown_sink(&self) {
+      self.worker.shutdown();
+    }
   }
   impl_sink_exporter!(FileExporter);
 }
