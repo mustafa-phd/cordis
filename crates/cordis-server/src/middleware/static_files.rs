@@ -122,7 +122,20 @@ mod native {
   const INLINE_STATIC_LIMIT: u64 = 64 * 1024;
 
   impl_delegators! {
-    fn negotiate_precompressed(header: &str) -> &'static [(&'static str, &'static str)] => { let (br, gz) = crate::http::accept::encoding_q_pair(header, "br", "gzip"); match (br > 0, gz > 0) { (true, true) if gz > br => &[("gzip", ".gz"), ("br", ".br")], (true, true) => &[("br", ".br"), ("gzip", ".gz")], (true, false) => &[("br", ".br")], (false, true) => &[("gzip", ".gz")], _ => &[] } };
+    fn negotiate_precompressed(header: &str) -> ([(&'static str, &'static str); 3], usize) => {
+      let (zstd, br, gz) = crate::http::accept::encoding_q_triple(header, "zstd", "br", "gzip");
+      let mut items = [(zstd, 0u8, ("zstd", ".zst")), (br, 1u8, ("br", ".br")), (gz, 2u8, ("gzip", ".gz"))];
+      items.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+      let mut out = [("", ""); 3];
+      let mut len = 0usize;
+      for (q, _, pair) in items {
+        if q > 0 {
+          out[len] = pair;
+          len += 1;
+        }
+      }
+      (out, len)
+    };
     fn push_segments(base: &Url, segs: &[&str]) -> Result<Url, FsError> => { let mut u = base.clone(); if !segs.is_empty() { let mut ps = u.path_segments_mut().map_err(|()| FsError::new(FsErrorCode::InvalidPath, None, "cannot modify URL path"))?; ps.pop_if_empty(); for &seg in segs { if !seg.is_empty() { ps.push(seg); } } } Ok(u) };
     fn append_ext(url: &Url, ext: &str) -> Option<Url> => { let mut u = url.clone(); let last = u.path_segments()?.next_back()?.to_owned(); if last.is_empty() { return None; } let dec = cordis_fs::decode_percent_strict(&last)?; { let mut ps = u.path_segments_mut().ok()?; ps.pop(); ps.push(&format!("{dec}{ext}")); } Some(u) };
     fn apply_common_headers(h: &mut crate::Headers, st: &State, etag: Option<&str>, last_mod: Option<&str>, pre: Option<&'static str>) => { for (k, v) in [("etag", etag), ("last-modified", last_mod), ("cache-control", st.cache_control_val.as_deref()), ("content-encoding", pre)] { if let Some(val) = v { h.set_str(k, val); } } for (k, v) in &st.cfg.headers { h.set_sanitized(k, v); } if st.cfg.precompressed { crate::http::append_vary_accept_encoding(h); } };
@@ -297,13 +310,14 @@ mod native {
       return if e.code == FsErrorCode::PermissionDenied { empty(403) } else { reject(404, next).await };
     }
     let Ok(cached) = cached_root(st).await else { return empty(500) };
-    let pre_encs = if st.cfg.precompressed
+    let (pre_buf, pre_len) = if st.cfg.precompressed
       && let Some(ae) = req.headers().get_joined("accept-encoding")
     {
       negotiate_precompressed(&ae)
     } else {
-      &[]
+      ([("", ""); 3], 0)
     };
+    let pre_encs = &pre_buf[..pre_len];
     let rctx = ResolveCtx { st, cached, pre_encs };
     let mut attempt = 0u8;
     let mut etag_buf = [0u8; 64];

@@ -121,6 +121,7 @@ enum Change {
 #[cfg(all(not(target_arch = "wasm32"), feature = "hmr", feature = "template"))]
 struct TrackedTemplateCache {
   cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>,
+  root_dir: Option<PathBuf>,
   registry_refs: usize,
   watchers: HashMap<usize, cordis_template::TemplateWatcher>,
 }
@@ -448,18 +449,21 @@ impl WasmHmr {
     self.attach_template_watchers(caches.into_iter().map(|(k, c)| (k, Arc::clone(watcher), c)));
   }
   #[cfg(feature = "template")]
-  fn on_template_cache_added(&self, cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>) {
+  fn on_template_cache_added(&self, cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>, root_dir: Option<PathBuf>) {
     let ckey = Arc::as_ptr(&cache) as usize;
     let needs_attach = {
       let mut map = lock(&self.inner.template_caches);
       match map.get_mut(&ckey) {
         Some(e) => {
+          if e.root_dir.is_none() {
+            e.root_dir = root_dir;
+          }
           let z = e.registry_refs == 0;
           e.registry_refs = e.registry_refs.saturating_add(1);
           z
         }
         None => {
-          map.insert(ckey, TrackedTemplateCache { cache: Arc::clone(&cache), registry_refs: 1, watchers: HashMap::new() });
+          map.insert(ckey, TrackedTemplateCache { cache: Arc::clone(&cache), root_dir, registry_refs: 1, watchers: HashMap::new() });
           true
         }
       }
@@ -494,11 +498,16 @@ impl WasmHmr {
       return;
     }
     let weak = Arc::downgrade(&self.inner);
+    let reg_cb = registry.clone();
     let (initial, unsub) = registry.subscribe(move |ev| {
       let Some(inner) = weak.upgrade() else { return };
       let hmr = WasmHmr { inner };
       match ev {
-        TemplateServiceEvent::Added(svc) => hmr.on_template_cache_added(svc.cache()),
+        TemplateServiceEvent::Added(svc) => {
+          let cache = svc.cache();
+          let root = reg_cb.root_for_cache(&cache);
+          hmr.on_template_cache_added(cache, root);
+        }
         TemplateServiceEvent::Removed(svc) => hmr.on_template_cache_removed(svc.cache()),
       }
     });
@@ -514,7 +523,11 @@ impl WasmHmr {
     if let Some(unsub) = dup {
       return unsub();
     }
-    initial.into_iter().for_each(|svc| self.on_template_cache_added(svc.cache()));
+    initial.into_iter().for_each(|svc| {
+      let cache = svc.cache();
+      let root = registry.root_for_cache(&cache);
+      self.on_template_cache_added(cache, root);
+    });
   }
   #[cfg(feature = "template")]
   pub fn attach_template_watcher(&self, watcher: Arc<Watcher>, cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>) {
@@ -523,7 +536,7 @@ impl WasmHmr {
       return;
     }
     let tw = cordis_template::TemplateWatcher::attach(Arc::clone(&watcher), Arc::clone(&cache), Some(self.template_invalidation_listener(&watcher)));
-    let prev = lock(&self.inner.template_caches).entry(ckey).or_insert_with(|| TrackedTemplateCache { cache, registry_refs: 0, watchers: HashMap::new() }).watchers.insert(wkey, tw);
+    let prev = lock(&self.inner.template_caches).entry(ckey).or_insert_with(|| TrackedTemplateCache { cache, root_dir: None, registry_refs: 0, watchers: HashMap::new() }).watchers.insert(wkey, tw);
     if let Some(old) = prev {
       old.dispose();
     }
@@ -723,7 +736,8 @@ impl WasmHmr {
   #[cfg(feature = "template")]
   async fn reload_template_paths(&self, paths: &[PathBuf]) {
     let roots: Vec<(PathBuf, PathBuf)> = lock(&self.inner.watches).iter().map(|(w, cached, _)| Self::watcher_roots(w, cached.as_deref())).collect();
-    let caches: Vec<Arc<std::sync::RwLock<cordis_template::TemplateCache>>> = lock(&self.inner.template_caches).values().map(|e| Arc::clone(&e.cache)).collect();
+    let caches: Vec<(Arc<std::sync::RwLock<cordis_template::TemplateCache>>, Option<PathBuf>)> =
+      lock(&self.inner.template_caches).values().map(|e| (Arc::clone(&e.cache), e.root_dir.clone())).collect();
     if caches.is_empty() {
       return;
     }
@@ -735,8 +749,8 @@ impl WasmHmr {
         let Ok(source) = cordis_fs::read_bounded_string(path, crate::MAX_CONFIG_FILE_BYTES) else {
           continue;
         };
-        let key = rel.as_deref().unwrap_or(norm_path.as_path());
-        for cache in &caches {
+        for (cache, root_dir) in &caches {
+          let key = root_dir.as_deref().and_then(|r| norm_path.strip_prefix(r).ok().filter(|p| !p.as_os_str().is_empty())).or(rel.as_deref()).unwrap_or(norm_path.as_path());
           let _ = cordis_core::lock::write(cache).reload_source(key, &source);
         }
       }

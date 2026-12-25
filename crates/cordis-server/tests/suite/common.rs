@@ -150,7 +150,7 @@ impl FsProvider for HookedLocalFs {
 }
 
 #[cfg(feature = "compression")]
-pub const ALL_ENCS: [CompressionEncoding; 3] = [CompressionEncoding::Br, CompressionEncoding::Gzip, CompressionEncoding::Deflate];
+pub const ALL_ENCS: [CompressionEncoding; 4] = [CompressionEncoding::Zstd, CompressionEncoding::Br, CompressionEncoding::Gzip, CompressionEncoding::Deflate];
 
 #[cfg(feature = "compression")]
 pub fn decompress_all(enc: CompressionEncoding, data: &[u8]) -> Vec<u8> {

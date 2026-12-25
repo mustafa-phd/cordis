@@ -53,7 +53,7 @@ use tokio::sync::{Notify, oneshot};
 use url::Url;
 
 #[cfg(feature = "compression")]
-use crate::common::compression::{brotli_bytes, gzip_bytes, raw_deflate_bytes, zlib_bytes};
+use crate::common::compression::{brotli_bytes, gzip_bytes, raw_deflate_bytes, zlib_bytes, zstd_bytes};
 #[cfg(feature = "tls")]
 use crate::common::tls_pki::{TEST_CA_CERT_PEM, TEST_SERVER_CERT_PEM, TEST_SERVER_KEY_PEM, pem_certs, pem_key, spawn_tls_raw_server, test_tls_config};
 use crate::common::*;
@@ -1636,14 +1636,21 @@ http_test!(direct_transport_decompresses_gzip_deflate_br_and_stacked, {
     let mk = |ct: &str, ce: &str, body: Vec<u8>| (200, vec![("Content-Type".to_owned(), ct.to_owned()), ("Content-Encoding".to_owned(), ce.to_owned())], body);
     match path {
       "/gzip" => {
-        assert_eq!(req.header("accept-encoding").unwrap_or_default(), "gzip, deflate, br");
+        assert_eq!(req.header("accept-encoding").unwrap_or_default(), "gzip, deflate, br, zstd");
         mk("application/json", "gzip", gzip_bytes(br#"{"codec":"gzip","ok":true}"#))
       }
       "/x-gzip" => mk("text/plain", "x-gzip", gzip_bytes(b"hello x-gzip")),
       "/deflate-zlib" => mk("application/json", "deflate", zlib_bytes(br#"{"codec":"deflate-zlib","ok":true}"#)),
       "/deflate-raw" => mk("application/json", "deflate", raw_deflate_bytes(br#"{"codec":"deflate-raw","ok":true}"#)),
       "/br" => mk("application/json", "br", brotli_bytes(br#"{"codec":"br","ok":true}"#)),
+      "/zstd" => mk("application/json", "zstd", zstd_bytes(br#"{"codec":"zstd","ok":true}"#)),
+      "/zstd-multiframe" => {
+        let mut combined = zstd_bytes(b"frame-one:");
+        combined.extend_from_slice(&zstd_bytes(b"frame-two"));
+        mk("text/plain", "zstd", combined)
+      }
       "/stacked" => mk("application/json", "gzip, br", brotli_bytes(&gzip_bytes(br#"{"codec":"gzip+br","ok":true}"#))),
+      "/stacked-zstd" => mk("application/json", "gzip, zstd", zstd_bytes(&gzip_bytes(br#"{"codec":"gzip+zstd","ok":true}"#))),
       "/too-deep" => (200, vec![("Content-Encoding".to_owned(), "gzip, deflate, br, gzip, br".to_owned())], gzip_bytes(b"deep")),
       "/multi-stacked" => (
         200,
@@ -1657,7 +1664,7 @@ http_test!(direct_transport_decompresses_gzip_deflate_br_and_stacked, {
       ),
       "/multi-trailing-unknown" => (
         200,
-        vec![("Content-Type".to_owned(), "application/octet-stream".to_owned()), ("Content-Encoding".to_owned(), "gzip".to_owned()), ("Content-Encoding".to_owned(), "zstd".to_owned())],
+        vec![("Content-Type".to_owned(), "application/octet-stream".to_owned()), ("Content-Encoding".to_owned(), "gzip".to_owned()), ("Content-Encoding".to_owned(), "lz4".to_owned())],
         b"raw-unknown-body".to_vec(),
       ),
       "/multi-too-deep" => (
@@ -1695,6 +1702,12 @@ http_test!(direct_transport_decompresses_gzip_deflate_br_and_stacked, {
   assert_eq!(collected, br#"{"codec":"br","ok":true}"#);
   let resp = http.request(&server.url_for("/stacked"), req()).await.unwrap();
   assert!(!resp.headers.contains("content-encoding") && resp.bytes().await.unwrap().as_ref() == br#"{"codec":"gzip+br","ok":true}"#);
+  let resp = http.request(&server.url_for("/zstd"), req()).await.unwrap();
+  assert!(!resp.headers.contains("content-encoding") && resp.json::<Payload>().await.unwrap() == Payload { codec: "zstd".to_owned(), ok: true });
+  let resp = http.request(&server.url_for("/zstd-multiframe"), req()).await.unwrap();
+  assert!(!resp.headers.contains("content-encoding") && resp.text().await.unwrap() == "frame-one:frame-two");
+  let resp = http.request(&server.url_for("/stacked-zstd"), req()).await.unwrap();
+  assert!(!resp.headers.contains("content-encoding") && resp.json::<Payload>().await.unwrap() == Payload { codec: "gzip+zstd".to_owned(), ok: true });
   expect_err_code(http.request(&server.url_for("/too-deep"), req()).await, HttpErrorCode::DecodeError);
   // Repeated Content-Encoding header lines (RFC 9110 section 5.3).
   let resp = http.request(&server.url_for("/multi-stacked"), req()).await.unwrap();
@@ -1702,9 +1715,40 @@ http_test!(direct_transport_decompresses_gzip_deflate_br_and_stacked, {
   let resp = http.request(&server.url_for("/multi-identity-gzip"), req()).await.unwrap();
   assert!(!resp.headers.contains("content-encoding") && resp.text().await.unwrap() == "identity-then-gzip");
   let resp = http.request(&server.url_for("/multi-trailing-unknown"), req()).await.unwrap();
-  assert_eq!(resp.headers.get_joined("content-encoding").as_deref(), Some("gzip, zstd"));
+  assert_eq!(resp.headers.get_joined("content-encoding").as_deref(), Some("gzip, lz4"));
   assert_eq!(resp.bytes().await.unwrap().as_ref(), b"raw-unknown-body");
   expect_err_code(http.request(&server.url_for("/multi-too-deep"), req()).await, HttpErrorCode::DecodeError);
+});
+
+#[cfg(feature = "compression")]
+http_test!(zstd_decompression_bomb_and_truncated_frame_rejected, {
+  let bomb_plain = vec![b'A'; 512 * 1024];
+  let bomb_zstd = zstd_bytes(&bomb_plain);
+  assert!(bomb_zstd.len() < 4096, "zstd bomb should compress tightly");
+  let truncated_zstd = bomb_zstd[..bomb_zstd.len() / 2].to_vec();
+
+  // Direct codec checks for max_body_bytes, max_decompression_ratio, and truncated frames.
+  let err_max = cordis_http::codec::decompress_bytes(cordis_http::CompressionEncoding::Zstd, &bomb_zstd, Some(16 * 1024), None).unwrap_err();
+  assert_eq!(err_max.code(), Some(HttpErrorCode::DecodeError));
+  let err_ratio = cordis_http::codec::decompress_bytes(cordis_http::CompressionEncoding::Zstd, &bomb_zstd, None, Some(10)).unwrap_err();
+  assert_eq!(err_ratio.code(), Some(HttpErrorCode::DecodeError));
+  let err_trunc = cordis_http::codec::decompress_bytes(cordis_http::CompressionEncoding::Zstd, &truncated_zstd, None, None).unwrap_err();
+  assert_eq!(err_trunc.code(), Some(HttpErrorCode::DecodeError));
+
+  // Live HTTP transport checks for zstd bomb and truncated frame.
+  let bomb_srv = bomb_zstd.clone();
+  let trunc_srv = truncated_zstd.clone();
+  let server = spawn_http_sync(move |req| match req.path.as_str() {
+    "/bomb" => (200, vec![("Content-Encoding".to_owned(), "zstd".to_owned())], bomb_srv.clone()),
+    "/trunc" => (200, vec![("Content-Encoding".to_owned(), "zstd".to_owned())], trunc_srv.clone()),
+    _ => status_resp(404, Vec::new()),
+  })
+  .await;
+  let (_ctx, http) = http_client(HttpConfig { max_body_bytes: Some(128 * 1024), max_decompression_ratio: Some(10), ..HttpConfig::default() });
+  let resp = http.get(server.url_for("/bomb")).send().await.unwrap();
+  expect_err_code(resp.bytes().await, HttpErrorCode::DecodeError);
+  let resp_t = http.get(server.url_for("/trunc")).send().await.unwrap();
+  expect_err_code(resp_t.bytes().await, HttpErrorCode::DecodeError);
 });
 
 #[cfg(feature = "compression")]

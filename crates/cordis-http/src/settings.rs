@@ -23,7 +23,7 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_DECOMPRESSION_RATIO: usize = 100;
 pub(crate) const DEFAULT_MAX_REDIRECTS: usize = 20;
 #[cfg(feature = "compression")]
-pub(crate) const AUTO_ACCEPT_ENCODING: &str = "gzip, deflate, br";
+pub(crate) const AUTO_ACCEPT_ENCODING: &str = "gzip, deflate, br, zstd";
 #[cfg(not(feature = "compression"))]
 pub(crate) const AUTO_ACCEPT_ENCODING: &str = "identity";
 

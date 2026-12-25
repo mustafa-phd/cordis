@@ -74,10 +74,18 @@ enum StreamDecoder {
   Zlib(flate2::write::ZlibDecoder<LimWriter>),
   Raw(flate2::write::DeflateDecoder<LimWriter>),
   Br(Box<brotli::DecompressorWriter<LimWriter>>),
+  Zstd(Box<zstd::stream::write::Decoder<'static, LimWriter>>),
 }
 impl StreamDecoder {
   crate::fwd_methods! {
-    fn new(enc: CompressionEncoding) -> Self { match enc { CompressionEncoding::Gzip => Self::Gz(flate2::write::GzDecoder::new(LimWriter::default())), CompressionEncoding::Deflate => Self::DeflateInit(None), CompressionEncoding::Br => Self::Br(Box::new(brotli::DecompressorWriter::new(LimWriter::default(), 4096))) } }
+    fn new(enc: CompressionEncoding) -> Result<Self, HttpError> {
+      Ok(match enc {
+        CompressionEncoding::Gzip => Self::Gz(flate2::write::GzDecoder::new(LimWriter::default())),
+        CompressionEncoding::Deflate => Self::DeflateInit(None),
+        CompressionEncoding::Br => Self::Br(Box::new(brotli::DecompressorWriter::new(LimWriter::default(), 4096))),
+        CompressionEncoding::Zstd => Self::Zstd(Box::new(zstd::stream::write::Decoder::new(LimWriter::default()).map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?)),
+      })
+    }
     fn map_fin(e: io::Error, b: Budget) -> HttpError { if e.kind() == io::ErrorKind::Other && !b.1.is_empty() && e.to_string() == b.1 { HttpError::decode_error(b.1) } else { HttpError::decode_error(format!("decompress: {e}")) } }
     fn write_flush<W: Write>(w: &mut W, first: Option<u8>, input: &[u8], b: Budget, inner: fn(&mut W) -> &mut LimWriter, flush: bool) -> Result<Vec<u8>, HttpError> { inner(w).set(b); first.map_or(Ok(()), |byte| w.write_all(&[byte])).and_then(|()| w.write_all(input)).and_then(|()| if flush { w.flush() } else { Ok(()) }).map_err(|e| inner(w).map_err(e))?; Ok(std::mem::take(&mut inner(w).buf)) }
   }
@@ -127,6 +135,26 @@ impl StreamDecoder {
       Self::Zlib(d) => Self::write_flush(d, None, input, b, flate2::write::ZlibDecoder::get_mut, flush),
       Self::Raw(d) => Self::write_flush(d, None, input, b, flate2::write::DeflateDecoder::get_mut, flush),
       Self::Br(d) => Self::write_flush(d.as_mut(), None, input, b, brotli::DecompressorWriter::get_mut, flush),
+      Self::Zstd(dec) => {
+        dec.get_mut().set(b);
+        while !input.is_empty() {
+          let mut n = dec.write(input).map_err(|e| dec.get_ref().map_err(e))?;
+          if n == 0 {
+            let fresh = zstd::stream::write::Decoder::new(LimWriter::default()).map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
+            let w = std::mem::replace(dec.as_mut(), fresh).finish().map_err(|e| Self::map_fin(e, b))?;
+            *dec.as_mut() = zstd::stream::write::Decoder::new(w).map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
+            n = dec.write(input).map_err(|e| dec.get_ref().map_err(e))?;
+            if n == 0 {
+              return Err(HttpError::decode_error("decompress: stalled zstd stream"));
+            }
+          }
+          input = &input[n..];
+        }
+        if flush {
+          dec.flush().map_err(|e| dec.get_ref().map_err(e))?;
+        }
+        Ok(std::mem::take(&mut dec.get_mut().buf))
+      }
     }
   }
   fn finish(self, b: Budget) -> Result<Vec<u8>, HttpError> {
@@ -156,6 +184,7 @@ impl StreamDecoder {
         d.get_mut().set(b);
         d.into_inner().map(|w| w.buf).map_err(|w| HttpError::decode_error(w.exceeded.unwrap_or("decompress: brotli truncated")))
       }
+      Self::Zstd(mut d) => fin!(d),
     }
   }
   fn push_and_finish(mut self, inp: &[u8], b: Budget) -> Result<Vec<u8>, HttpError> {
@@ -354,6 +383,7 @@ pub fn decompress_bytes(enc: CompressionEncoding, data: &[u8], max_body: Option<
       d.write_all(data).map_err(|e| d.get_ref().map_err(e))?;
       d.into_inner().map(|w| w.buf).map_err(|w| HttpError::decode_error(w.exceeded.unwrap_or("decompress: brotli truncated")))?
     }
+    CompressionEncoding::Zstd => StreamDecoder::new(CompressionEncoding::Zstd)?.push_and_finish(data, b)?,
   };
   Budget::compute(max_body, max_ratio, data.len(), out.len())?;
   Ok(out)
@@ -364,7 +394,7 @@ pub(crate) fn wrap_response(mut resp: HttpResponse, encs: &[CompressionEncoding]
     return Err(HttpError::decode_error("too many stacked content-encoding layers"));
   }
   let raw = resp.body.into_stream();
-  let layers: Vec<StreamDecoder> = encs.iter().rev().copied().map(StreamDecoder::new).collect();
+  let layers: Vec<StreamDecoder> = encs.iter().rev().copied().map(StreamDecoder::new).collect::<Result<_, _>>()?;
   let decoded = stream::unfold(Some((raw, layers, 0usize, 0usize)), move |state| async move {
     let (mut raw, mut layers, mut comp_in, mut dec_out) = state?;
     loop {
@@ -428,14 +458,16 @@ enum StreamEncoder {
   Gzip(flate2::write::GzEncoder<NativeBytesWriter>),
   Deflate(flate2::write::ZlibEncoder<NativeBytesWriter>),
   Br(Box<brotli::CompressorWriter<NativeBytesWriter>>),
+  Zstd(Box<zstd::stream::write::Encoder<'static, NativeBytesWriter>>),
 }
 impl StreamEncoder {
-  fn new(enc: CompressionEncoding) -> Self {
-    match enc {
+  fn new(enc: CompressionEncoding) -> io::Result<Self> {
+    Ok(match enc {
       CompressionEncoding::Gzip => Self::Gzip(flate2::write::GzEncoder::new(NativeBytesWriter::default(), Default::default())),
       CompressionEncoding::Deflate => Self::Deflate(flate2::write::ZlibEncoder::new(NativeBytesWriter::default(), Default::default())),
       CompressionEncoding::Br => Self::Br(Box::new(brotli::CompressorWriter::new(NativeBytesWriter::default(), 4096, 4, 18))),
-    }
+      CompressionEncoding::Zstd => Self::Zstd(Box::new(zstd::stream::write::Encoder::new(NativeBytesWriter::default(), zstd::DEFAULT_COMPRESSION_LEVEL)?)),
+    })
   }
   fn push_native(&mut self, d: &[u8]) -> io::Result<ntex::util::Bytes> {
     macro_rules! step {
@@ -448,6 +480,7 @@ impl StreamEncoder {
       Self::Gzip(x) => step!(x),
       Self::Deflate(x) => step!(x),
       Self::Br(x) => step!(x),
+      Self::Zstd(x) => step!(x),
     }
   }
   fn finish_native(self, tail: &[u8]) -> io::Result<ntex::util::Bytes> {
@@ -463,13 +496,14 @@ impl StreamEncoder {
       Self::Gzip(mut x) => fin!(x, x.finish()),
       Self::Deflate(mut x) => fin!(x, x.finish()),
       Self::Br(mut x) => fin!(x, Ok(x.into_inner())),
+      Self::Zstd(mut x) => fin!(x, x.finish()),
     }
   }
 }
 
 crate::fwd_methods! {
   async fn maybe_offload<T: Send + 'static>(offload: bool, f: impl FnOnce() -> T + Send + 'static) -> io::Result<T> { if offload && let Ok(h) = tokio::runtime::Handle::try_current() { return h.spawn_blocking(f).await.map_err(io::Error::other); } Ok(f()) }
-  pub fn compress_bytes_native(enc: CompressionEncoding, input: &[u8]) -> io::Result<ntex::util::Bytes> { StreamEncoder::new(enc).finish_native(input) }
+  pub fn compress_bytes_native(enc: CompressionEncoding, input: &[u8]) -> io::Result<ntex::util::Bytes> { StreamEncoder::new(enc)?.finish_native(input) }
   pub fn compress_bytes(enc: CompressionEncoding, input: &[u8]) -> io::Result<Vec<u8>> { compress_bytes_native(enc, input).map(|b| b.to_vec()) }
   pub async fn compress_bytes_offload_native<B: AsRef<[u8]> + Send + 'static>(enc: CompressionEncoding, input: B, offload_threshold: usize) -> io::Result<ntex::util::Bytes> { maybe_offload(input.as_ref().len() >= offload_threshold, move || compress_bytes_native(enc, input.as_ref())).await? }
   pub async fn compress_bytes_offload(enc: CompressionEncoding, input: Bytes, offload_threshold: usize) -> io::Result<Bytes> { compress_bytes_offload_native(enc, input, offload_threshold).await.map(native_to_bytes) }
@@ -546,7 +580,13 @@ where
       let offload = batch.len() >= offload_threshold || (eof && total_in >= offload_threshold);
       let step = maybe_offload(offload, move || {
         let data = batch.as_slice();
-        let mut e = enc_state.unwrap_or_else(|| StreamEncoder::new(enc));
+        let mut e = match enc_state {
+          Some(e) => e,
+          None => match StreamEncoder::new(enc) {
+            Ok(e) => e,
+            Err(err) => return (None, Err(err)),
+          },
+        };
         if eof {
           (None, e.finish_native(data))
         } else if data.is_empty() {

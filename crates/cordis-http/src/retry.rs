@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -107,34 +107,68 @@ pub fn resolve_retry_policy(cfg: &RetryConfig) -> ResolvedRetryPolicy {
   }
 }
 
-crate::fwd_methods! {
-  #[inline]
-  pub fn parse_retry_after(value: &str) -> Option<Duration> {
-    let mut b = value.as_bytes();
+#[inline]
+fn parse_retry_after_seconds(value: &str) -> Option<Duration> {
+  let mut b = value.as_bytes();
+  if b.is_empty() {
+    return None;
+  }
+  if b[0].is_ascii() && b[b.len() - 1].is_ascii() {
+    while let Some((&first, rest)) = b.split_first() {
+      if first.is_ascii_whitespace() {
+        b = rest;
+      } else {
+        break;
+      }
+    }
+    while let Some((&last, rest)) = b.split_last() {
+      if last.is_ascii_whitespace() {
+        b = rest;
+      } else {
+        break;
+      }
+    }
     if b.is_empty() {
       return None;
     }
-    if b[0].is_ascii() && b[b.len() - 1].is_ascii() {
-      while let Some((&first, rest)) = b.split_first() {
-        if first.is_ascii_whitespace() { b = rest; } else { break; }
-      }
-      while let Some((&last, rest)) = b.split_last() {
-        if last.is_ascii_whitespace() { b = rest; } else { break; }
-      }
-      if b.is_empty() {
+    let mut acc = 0u64;
+    for &c in b {
+      let d = c.wrapping_sub(b'0');
+      if d > 9 {
         return None;
       }
-      let mut acc = 0u64;
-      for &c in b {
-        let d = c.wrapping_sub(b'0');
-        if d > 9 {
-          return None;
-        }
-        acc = acc.checked_mul(10)?.checked_add(u64::from(d))?;
-      }
-      return Some(Duration::from_secs(acc));
+      acc = acc.checked_mul(10)?.checked_add(u64::from(d))?;
     }
-    value.trim().parse::<u64>().ok().map(Duration::from_secs)
+    return Some(Duration::from_secs(acc));
+  }
+  value.trim().parse::<u64>().ok().map(Duration::from_secs)
+}
+
+crate::fwd_methods! {
+  #[inline]
+  pub fn parse_retry_after_at(value: &str, now: SystemTime) -> Option<Duration> {
+    if let Some(secs) = parse_retry_after_seconds(value) {
+      return Some(secs);
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+      return None;
+    }
+    httpdate::parse_http_date(trimmed).ok().map(|target| target.duration_since(now).unwrap_or(Duration::ZERO))
+  }
+  #[inline]
+  pub fn parse_retry_after(value: &str) -> Option<Duration> {
+    if let Some(secs) = parse_retry_after_seconds(value) {
+      return Some(secs);
+    }
+    #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+    {
+      parse_retry_after_at(value, SystemTime::now())
+    }
+    #[cfg(not(any(not(target_arch = "wasm32"), target_os = "wasi")))]
+    {
+      None
+    }
   }
   #[inline]
   pub fn compute_backoff_delay_with_random(p: &ResolvedRetryPolicy, attempt: u32, rand: f64) -> Duration {

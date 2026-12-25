@@ -1310,6 +1310,64 @@ http_test!(retry_policy_backoff_retry_after_and_live_retries, {
 });
 
 #[cfg(not(target_arch = "wasm32"))]
+http_test!(retry_after_http_date_parsing_and_live_max_delay_clamping, {
+  use cordis_http::parse_retry_after_at;
+  use std::time::{SystemTime, UNIX_EPOCH};
+
+  // Sun, 06 Nov 1994 08:49:37 GMT == 784111777 seconds since UNIX_EPOCH.
+  let target_epoch = 784_111_777u64;
+  let now_before = UNIX_EPOCH + Duration::from_secs(target_epoch - 45);
+  let now_equal = UNIX_EPOCH + Duration::from_secs(target_epoch);
+  let now_after = UNIX_EPOCH + Duration::from_secs(target_epoch + 120);
+
+  // IMF-fixdate, RFC 850, and asctime formats.
+  assert_eq!(parse_retry_after_at("Sun, 06 Nov 1994 08:49:37 GMT", now_before), Some(Duration::from_secs(45)));
+  assert_eq!(parse_retry_after_at("  Sun, 06 Nov 1994 08:49:37 GMT  ", now_before), Some(Duration::from_secs(45)));
+  assert_eq!(parse_retry_after_at("Sunday, 06-Nov-94 08:49:37 GMT", now_before), Some(Duration::from_secs(45)));
+  assert_eq!(parse_retry_after_at("Sun Nov  6 08:49:37 1994", now_before), Some(Duration::from_secs(45)));
+
+  // Equal and past dates return Some(Duration::ZERO).
+  assert_eq!(parse_retry_after_at("Sun, 06 Nov 1994 08:49:37 GMT", now_equal), Some(Duration::ZERO));
+  assert_eq!(parse_retry_after_at("Sun, 06 Nov 1994 08:49:37 GMT", now_after), Some(Duration::ZERO));
+
+  // Integer seconds fast path and invalid values.
+  assert_eq!(parse_retry_after_at("  30 ", now_before), Some(Duration::from_secs(30)));
+  assert_eq!(parse_retry_after_at("0", now_before), Some(Duration::ZERO));
+  assert_eq!(parse_retry_after_at("-1", now_before), None);
+  assert_eq!(parse_retry_after_at("", now_before), None);
+  assert_eq!(parse_retry_after_at("   ", now_before), None);
+  assert_eq!(parse_retry_after_at("not-a-valid-date", now_before), None);
+  assert_eq!(parse_retry_after_at("99999999999999999999999999999", now_before), None);
+
+  // parse_retry_after returns Some(Duration::ZERO) for past HTTP-date and Some(>0) for far-future HTTP-date.
+  assert_eq!(parse_retry_after("Sun, 06 Nov 1994 08:49:37 GMT"), Some(Duration::ZERO));
+  let future_d = parse_retry_after("Wed, 21 Oct 2099 07:28:00 GMT").expect("future HTTP-date must parse");
+  assert!(future_d > Duration::from_secs(60));
+  let _ = SystemTime::now();
+
+  // Live HTTP retry test: server returns 503 with far-future HTTP-date Retry-After; client clamps to max_delay (10ms) and succeeds on 2nd attempt.
+  let attempts = Arc::new(AtomicUsize::new(0));
+  let attempts_srv = Arc::clone(&attempts);
+  let server = spawn_http_sync(move |_req| {
+    let n = attempts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+    if n == 1 {
+      return (503, vec![("Retry-After".into(), "Wed, 21 Oct 2099 07:28:00 GMT".into())], b"try later".to_vec());
+    }
+    ok_text(format!("recovered:{n}").into_bytes())
+  })
+  .await;
+  let (_ctx, http) = http_client(HttpConfig {
+    retry: Some(RetryConfig { max_retries: Some(2), delay: Some(5), backoff_factor: Some(1.0), max_delay: Some(10), jitter: Some(false), status_codes: None, methods: None }),
+    ..HttpConfig::default()
+  });
+  let started = std::time::Instant::now();
+  let body = get_text(&http, &server.url_for("/http-date-retry")).await;
+  assert_eq!(body, "recovered:2");
+  assert_eq!(attempts.load(Ordering::SeqCst), 2);
+  assert!(started.elapsed() < Duration::from_secs(5), "HTTP-date Retry-After must be clamped to max_delay");
+});
+
+#[cfg(not(target_arch = "wasm32"))]
 async fn spawn_host_capture_server(resp_fn: impl Fn(&str) -> String + Send + Sync + 'static) -> (TestServer, mpsc::UnboundedReceiver<Option<String>>) {
   let (tx, rx) = mpsc::unbounded_channel();
   let srv = RouteServer::new()
@@ -2386,6 +2444,9 @@ fn decompress_all(enc: cordis_http::CompressionEncoding, data: &[u8]) -> Vec<u8>
     }
     cordis_http::CompressionEncoding::Br => {
       brotli::Decompressor::new(data, 4096).read_to_end(&mut out).unwrap();
+    }
+    cordis_http::CompressionEncoding::Zstd => {
+      zstd::stream::read::Decoder::new(data).unwrap().read_to_end(&mut out).unwrap();
     }
   }
   out

@@ -1758,6 +1758,7 @@ async fn static_files_etag_range_precompressed_qval_spa_security_and_last_modifi
       ("hello.txt.gz", b"fake-gz"),
       (".env", b"SECRET=1"),
       ("app.js", b"RAW_JS"),
+      ("app.js.zst", b"ZST_JS"),
       ("app.js.br", b"BR_JS"),
       ("app.js.gz", b"GZ_JS"),
       ("only_br.js", b"RAW_ONLY_BR"),
@@ -1782,13 +1783,18 @@ async fn static_files_etag_range_precompressed_qval_spa_security_and_last_modifi
 
   for (path, ae, enc, body) in [
     ("/hello.txt", "gzip", Some("gzip"), &b"fake-gz"[..]),
+    ("/app.js", "zstd, br, gzip", Some("zstd"), b"ZST_JS"),
+    ("/app.js", "zstd;q=0.5, br;q=0.9, gzip;q=0.1", Some("br"), b"BR_JS"),
+    ("/app.js", "zstd;q=0.9, br;q=0.5", Some("zstd"), b"ZST_JS"),
+    ("/app.js", "zstd;q=0, br;q=0, gzip;q=1", Some("gzip"), b"GZ_JS"),
     ("/app.js", "br;q=0, gzip;q=1", Some("gzip"), b"GZ_JS"),
     ("/app.js", "br;q=0, gzip;q=0", None, b"RAW_JS"),
     ("/app.js", "br;q=0.5, gzip;q=1", Some("gzip"), b"GZ_JS"),
-    ("/only_br.js", "br;q=0.5, gzip;q=1", Some("br"), b"BR_ONLY"),
+    ("/only_br.js", "zstd, br;q=0.5, gzip;q=1", Some("br"), b"BR_ONLY"),
   ] {
     let resp = send_ae(&app.server, path, ae).await;
     assert_eq!((resp.status, resp.header("content-encoding").as_deref(), resp.body()), (200, enc, body), "path={path} ae={ae}");
+    assert!(resp.header("vary").unwrap_or_default().to_ascii_lowercase().contains("accept-encoding"));
   }
 
   let spa = send_get(&app.server, "/app/route").await;

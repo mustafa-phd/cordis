@@ -49,7 +49,7 @@ priv_structs! {
   pub struct NativeRuntime {
     ctx: Context, include: Include, loader: WasmPluginLoader, bridges: RegisteredWasmBridges, env_reload: EnvReloadRegistry,
     #[cfg(feature = "template")] template_services: TemplateServiceRegistry,
-    logger: Logger, ledger_out: Option<PathBuf>, _fs_mount: MountGuard, watched_env_paths: Vec<PathBuf>,
+    logger: Logger, ledger_out: Option<PathBuf>, kv_store_path: Option<PathBuf>, _fs_mount: MountGuard, watched_env_paths: Vec<PathBuf>,
     env_watches: EnvWatchGuard, env_watch_task: Option<JoinHandle<()>>,
   }
   struct EnvWatchCtx { cfg_str: String, env_opts: EnvLoadOptions, penv: Arc<BTreeMap<String, String>>, include: Include, live_env: LiveEnvMap, env_reload: EnvReloadRegistry, logger: Logger }
@@ -101,7 +101,57 @@ pub fn parse_env_config_value(v: &ConfigValue) -> Result<EnvConfig, String> {
   decode_cv(v)
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32"), feature = "template"))]
-pub fn parse_template_config_value(v: &ConfigValue) -> Result<cordis_template::TemplateConfig, String> {
+struct TemplateRouteEntry {
+  path: String,
+  template: String,
+  stream: bool,
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32"), feature = "template"))]
+struct ParsedTemplatePluginConfig {
+  config: cordis_template::TemplateConfig,
+  dir: Option<String>,
+  routes: Vec<TemplateRouteEntry>,
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32"), feature = "template"))]
+fn parse_template_plugin_config(v: &ConfigValue) -> Result<ParsedTemplatePluginConfig, String> {
+  #[derive(Deserialize)]
+  #[serde(untagged)]
+  enum RouteTargetDto {
+    Path(String),
+    Detailed {
+      template: String,
+      #[serde(default)]
+      stream: bool,
+    },
+  }
+  #[derive(Deserialize)]
+  #[serde(deny_unknown_fields)]
+  struct RouteListItemDto {
+    path: String,
+    template: String,
+    #[serde(default)]
+    stream: bool,
+  }
+  #[derive(Deserialize)]
+  #[serde(untagged)]
+  enum RoutesDto {
+    Map(BTreeMap<String, RouteTargetDto>),
+    List(Vec<RouteListItemDto>),
+  }
+  #[derive(Default, Deserialize)]
+  #[serde(default, deny_unknown_fields)]
+  struct RenderOptionsDto {
+    nonce_policy: Option<String>,
+    error_mode: Option<String>,
+    streaming_mode: Option<String>,
+    boundary_timeout_ms: Option<u64>,
+    render_timeout_ms: Option<u64>,
+    max_output_bytes: Option<usize>,
+    max_suspense_boundaries: Option<usize>,
+    emit_link_headers: Option<bool>,
+  }
   #[derive(Default, Deserialize)]
   #[serde(default, deny_unknown_fields)]
   struct Dto {
@@ -114,6 +164,10 @@ pub fn parse_template_config_value(v: &ConfigValue) -> Result<cordis_template::T
     max_scoped_per_shard: Option<usize>,
     max_concurrent_renders: Option<usize>,
     render_permit_timeout_ms: Option<u64>,
+    #[serde(alias = "root")]
+    dir: Option<String>,
+    routes: Option<RoutesDto>,
+    render_options: Option<RenderOptionsDto>,
   }
   fn pos<T: PartialEq + From<u8>>(name: &str, val: Option<T>, default: T) -> Result<T, String> {
     match val {
@@ -136,7 +190,87 @@ pub fn parse_template_config_value(v: &ConfigValue) -> Result<cordis_template::T
   if let Some(ms) = d.render_permit_timeout_ms {
     cfg.render_permit_timeout = std::time::Duration::from_millis(ms);
   }
-  Ok(cfg)
+  if let Some(ro) = d.render_options {
+    if let Some(np) = ro.nonce_policy.as_deref() {
+      cfg.render_options.nonce_policy = match np.trim().to_ascii_lowercase().as_str() {
+        "per_request" | "per-request" | "perrequest" => cordis_ssr::NoncePolicy::PerRequest,
+        "disabled" | "none" => cordis_ssr::NoncePolicy::Disabled,
+        other => return Err(format!("invalid `render_options.nonce_policy` `{other}` (expected `per_request` or `disabled`)")),
+      };
+    }
+    if let Some(em) = ro.error_mode.as_deref() {
+      cfg.render_options.error_mode = match em.trim().to_ascii_lowercase().as_str() {
+        "fallback" => cordis_ssr::ErrorMode::Fallback,
+        "strict" => cordis_ssr::ErrorMode::Strict,
+        other => return Err(format!("invalid `render_options.error_mode` `{other}` (expected `fallback` or `strict`)")),
+      };
+    }
+    if let Some(sm) = ro.streaming_mode.as_deref() {
+      cfg.render_options.streaming_mode = match sm.trim().to_ascii_lowercase().as_str() {
+        "out_of_order" | "out-of-order" | "outoforder" => cordis_ssr::StreamingMode::OutOfOrder,
+        "in_order" | "in-order" | "inorder" => cordis_ssr::StreamingMode::InOrder,
+        other => return Err(format!("invalid `render_options.streaming_mode` `{other}` (expected `out_of_order` or `in_order`)")),
+      };
+    }
+    if let Some(ms) = ro.boundary_timeout_ms {
+      cfg.render_options.boundary_timeout = (ms > 0).then(|| Duration::from_millis(ms));
+    }
+    if let Some(ms) = ro.render_timeout_ms {
+      cfg.render_options.render_timeout = (ms > 0).then(|| Duration::from_millis(ms));
+    }
+    if let Some(max_out) = ro.max_output_bytes {
+      cfg.render_options.max_output_bytes = Some(pos("render_options.max_output_bytes", Some(max_out), max_out)?);
+    }
+    if let Some(max_susp) = ro.max_suspense_boundaries {
+      cfg.render_options.max_suspense_boundaries = Some(pos("render_options.max_suspense_boundaries", Some(max_susp), max_susp)?);
+    }
+    if let Some(emit) = ro.emit_link_headers {
+      cfg.render_options.emit_link_headers = emit;
+    }
+  }
+  let dir = match d.dir {
+    Some(raw) => {
+      let trimmed = raw.trim();
+      if trimmed.is_empty() {
+        return Err("`dir` must be a non-empty relative path".into());
+      }
+      if trimmed.as_bytes().contains(&0) || has_traversal_or_abs(Path::new(trimmed)) {
+        return Err(format!("`dir` `{trimmed}` must be a relative path confined to the project directory"));
+      }
+      Some(trimmed.to_owned())
+    }
+    None => None,
+  };
+  let mut routes = Vec::new();
+  if let Some(rs) = d.routes {
+    let items: Vec<TemplateRouteEntry> = match rs {
+      RoutesDto::Map(map) => map
+        .into_iter()
+        .map(|(path, target)| match target {
+          RouteTargetDto::Path(template) => TemplateRouteEntry { path, template, stream: false },
+          RouteTargetDto::Detailed { template, stream } => TemplateRouteEntry { path, template, stream },
+        })
+        .collect(),
+      RoutesDto::List(list) => list.into_iter().map(|i| TemplateRouteEntry { path: i.path, template: i.template, stream: i.stream }).collect(),
+    };
+    for item in items {
+      let path = item.path.trim();
+      let template = item.template.trim();
+      if path.is_empty() || !path.starts_with('/') {
+        return Err(format!("template route path `{}` must start with `/`", item.path));
+      }
+      if template.is_empty() {
+        return Err(format!("template route `{path}` requires a non-empty template path"));
+      }
+      routes.push(TemplateRouteEntry { path: path.to_owned(), template: template.to_owned(), stream: item.stream });
+    }
+  }
+  Ok(ParsedTemplatePluginConfig { config: cfg, dir, routes })
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32"), feature = "template"))]
+pub fn parse_template_config_value(v: &ConfigValue) -> Result<cordis_template::TemplateConfig, String> {
+  parse_template_plugin_config(v).map(|p| p.config)
 }
 pub fn validate_builtin_service_config(name: &str, cfg: &ConfigValue) -> Result<(), String> {
   if let Some(cap) = builtin_service_feature(name)
@@ -284,18 +418,62 @@ pub fn register_builtin_components_with_wasm_loader(
   reg_async(map, "@cordisjs/template", move |ctx, decl| {
     let (template_registry, tpl_base_dir) = (template_registry.clone(), tpl_base_dir.clone());
     async move {
-      let cfg = parse_template_config_value(&decl).map_err(|e| ce("@cordisjs/template config", e))?;
-      let (max_src, max_art) = (cfg.max_source_bytes, cfg.max_artifacts);
-      let svc = Arc::new(cordis_template::TemplateService::with_config(cfg));
-      if let Some(dir) = tpl_base_dir {
+      let parsed = parse_template_plugin_config(&decl).map_err(|e| ce("@cordisjs/template config", e))?;
+      let (max_src, max_art) = (parsed.config.max_source_bytes, parsed.config.max_artifacts);
+      let svc = Arc::new(cordis_template::TemplateService::with_config(parsed.config));
+      let preload_dir = match (tpl_base_dir, parsed.dir) {
+        (Some(base), Some(sub)) => {
+          let base_b = base.clone();
+          let sub_b = sub.clone();
+          let resolved = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+            let canon_base = std::fs::canonicalize(&base_b).map_err(|e| format!("template base dir `{}`: {e}", base_b.display()))?;
+            let joined = base_b.join(&sub_b);
+            canonicalize_under_canon_root(&canon_base, &joined, false).map_err(|e| format!("template dir `{sub_b}`: {e:?}"))
+          })
+          .await
+          .map_err(|e| ce("@cordisjs/template dir task", e))?
+          .map_err(|e| ce("@cordisjs/template dir", e))?;
+          Some(resolved)
+        }
+        (Some(base), None) => Some(base),
+        (None, Some(sub)) => Some(PathBuf::from(sub)),
+        (None, None) => None,
+      };
+      if let Some(ref dir) = preload_dir {
         let svc_b = Arc::clone(&svc);
-        let _ = tokio::task::spawn_blocking(move || preload_templates_from_dir(&svc_b, &dir, max_src, max_art)).await;
+        let dir_b = dir.clone();
+        let _ = tokio::task::spawn_blocking(move || preload_templates_from_dir(&svc_b, &dir_b, max_src, max_art)).await;
       }
       #[cfg(feature = "ssr")]
       provide_ssr_bridge(&ctx)?;
       ctx.provide(Arc::clone(&svc))?;
+      #[cfg(feature = "server")]
+      if !parsed.routes.is_empty() {
+        let routes = parsed.routes;
+        ctx.inject(["std:server"], move |sub_ctx| {
+          for route in &routes {
+            let props_fn = |req: &cordis_server::Request| {
+              let mut props = HashMap::new();
+              for (k, v) in &req.params().named {
+                props.insert(k.clone(), cordis_template::TemplateValue::String(v.clone()));
+              }
+              props
+            };
+            if route.stream {
+              cordis_template::mount_template_stream_route(&sub_ctx, route.path.clone(), route.template.clone(), props_fn).map_err(|e| ce("@cordisjs/template route", e))?;
+            } else {
+              cordis_template::mount_template_route(&sub_ctx, route.path.clone(), route.template.clone(), props_fn).map_err(|e| ce("@cordisjs/template route", e))?;
+            }
+          }
+          Ok(EffectOutput::None)
+        })?;
+      }
+      #[cfg(not(feature = "server"))]
+      if !parsed.routes.is_empty() {
+        return Err(ce("@cordisjs/template route", "template routes require the `server` feature"));
+      }
       template_registry.as_ref().map_or(Ok(EffectOutput::None), |reg| {
-        let (id, reg_c) = (reg.register(svc), reg.clone());
+        let (id, reg_c) = (reg.register_with_root(svc, preload_dir), reg.clone());
         sync_disposer(move || reg_c.unregister(id))
       })
     }
@@ -534,6 +712,23 @@ impl NativeRuntime {
       found
     });
     let bridges = register_wasm_rpc_bridges(&ctx, logger, &config.env_allow, &config.variables, Some(Arc::clone(&env_map)), config.allow_loopback_http, !has_http_decl).map_err(StartupError::boot)?;
+    let kv_store_path = resolve_kv_store_path(config.kv_store.as_deref(), &base_dir, &cfg_dir);
+    if let Some(kv_path) = kv_store_path.clone() {
+      let kv_store = bridges.kv_store.clone();
+      tokio::task::spawn_blocking(move || -> Result<(), StartupError> {
+        let max_bytes = cordis_package_wasm::bridges::kv::DEFAULT_MAX_TOTAL_BYTES.saturating_mul(2).max(16 * 1024 * 1024);
+        match cordis_fs::read_bounded_bytes(&kv_path, max_bytes) {
+          Ok(bytes) => {
+            kv_store.import_snapshot(&bytes).map_err(|e| StartupError::boot(format!("failed to load kv store snapshot `{}`: {e}", kv_path.display())))?;
+            Ok(())
+          }
+          Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+          Err(e) => Err(StartupError::boot(format!("failed to read kv store snapshot `{}`: {e}", kv_path.display()))),
+        }
+      })
+      .await
+      .map_err(|e| StartupError::boot(format!("kv store snapshot load task failed: {e}")))??;
+    }
     let sink_logger = logger.clone();
     let log_sink: cordis_package_wasm::WasmLogSink = Arc::new(move |plugin, level, msg| {
       use cordis_package_wasm::WasmLogLevel::*;
@@ -628,6 +823,7 @@ impl NativeRuntime {
       template_services,
       logger: logger.clone(),
       ledger_out,
+      kv_store_path,
       _fs_mount,
       watched_env_paths,
       env_watches,
@@ -646,6 +842,20 @@ impl NativeRuntime {
     #[cfg(feature = "http")]
     if let Some(iso_ctx) = self.bridges.http_bridge_ctx.take() {
       let _ = iso_ctx.fiber().dispose().await;
+    }
+    if let Some(kv_path) = self.kv_store_path.clone()
+      && !self.bridges.kv_store.is_empty()
+    {
+      let res = match self.bridges.kv_store.export_snapshot() {
+        Ok(bytes) => {
+          let p = kv_path.clone();
+          tokio::task::spawn_blocking(move || write_file_atomic(&p, &bytes, "kv store snapshot")).await.unwrap_or_else(|e| Err(format!("kv store snapshot write task failed: {e}")))
+        }
+        Err(e) => Err(e),
+      };
+      if let Err(err) = res {
+        self.logger.error(vec![format!("failed to persist kv store snapshot to `{}`: {err}", kv_path.display()).into()]);
+      }
     }
     if let Some(out_path) = self.ledger_out.clone() {
       let res = match self.build_unified_ledger(template_ledger).to_postcard().map_err(|e| format!("encode integrity ledger: {e}")) {
@@ -845,7 +1055,7 @@ pub enum TemplateServiceEvent {
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32"), feature = "template"))]
 priv_structs! {
-  #[derive(Default)] struct State { entries: HashMap<u64, Arc<cordis_template::TemplateService>>, listeners: HashMap<u64, Arc<dyn Fn(TemplateServiceEvent) + Send + Sync>>, archived_ledger: cordis_integrity::IntegrityLedger }
+  #[derive(Default)] struct State { entries: HashMap<u64, Arc<cordis_template::TemplateService>>, roots: HashMap<u64, PathBuf>, listeners: HashMap<u64, Arc<dyn Fn(TemplateServiceEvent) + Send + Sync>>, archived_ledger: cordis_integrity::IntegrityLedger }
   #[derive(Clone, Default)] pub struct TemplateServiceRegistry { state: Arc<Mutex<State>>, next_id: Arc<AtomicU64> }
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32"), feature = "template"))]
@@ -861,10 +1071,16 @@ impl TemplateServiceRegistry {
     lock(&self.state).entries.values().cloned().collect()
   }
   pub fn register(&self, svc: Arc<cordis_template::TemplateService>) -> u64 {
+    self.register_with_root(svc, None)
+  }
+  pub(crate) fn register_with_root(&self, svc: Arc<cordis_template::TemplateService>, root: Option<PathBuf>) -> u64 {
     let id = self.next_id.fetch_add(1, Ordering::Relaxed);
     let listeners: Vec<_> = {
       let mut st = lock(&self.state);
       st.entries.insert(id, Arc::clone(&svc));
+      if let Some(r) = root {
+        st.roots.insert(id, std::fs::canonicalize(&r).unwrap_or(r));
+      }
       st.listeners.values().cloned().collect()
     };
     for cb in listeners {
@@ -872,8 +1088,19 @@ impl TemplateServiceRegistry {
     }
     id
   }
+  #[cfg(feature = "hmr")]
+  pub(crate) fn root_for_cache(&self, cache: &Arc<std::sync::RwLock<cordis_template::TemplateCache>>) -> Option<PathBuf> {
+    let st = lock(&self.state);
+    st.entries.iter().find_map(|(id, svc)| Arc::ptr_eq(&svc.cache(), cache).then(|| st.roots.get(id).cloned()).flatten())
+  }
   pub fn unregister(&self, id: u64) {
-    let Some(svc) = lock(&self.state).entries.remove(&id) else { return };
+    let Some(svc) = ({
+      let mut st = lock(&self.state);
+      st.roots.remove(&id);
+      st.entries.remove(&id)
+    }) else {
+      return;
+    };
     let archived: Vec<_> = read(&svc.cache()).ledger().iter().cloned().collect();
     let listeners: Vec<_> = {
       let mut st = lock(&self.state);
@@ -987,6 +1214,14 @@ fn sync_disposer<R>(f: impl FnOnce() -> R + Send + 'static) -> Result<EffectOutp
     let _ = f();
     Ok(())
   }))
+}
+
+fn resolve_kv_store_path(kv_store: Option<&str>, base_dir: &Path, cfg_dir: &Path) -> Option<PathBuf> {
+  match kv_store.map(str::trim).filter(|s| !s.is_empty()) {
+    Some(raw) if raw.eq_ignore_ascii_case("memory") => None,
+    Some(raw) => Some(resolve_relative_path(base_dir, raw)),
+    None => Some(cfg_dir.join(".cordis").join("kv.postcard")),
+  }
 }
 
 fn register_wasm_rpc_bridges(

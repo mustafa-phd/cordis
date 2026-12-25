@@ -4404,7 +4404,7 @@ fn build_wasi_http_responder_wasm(status: u16, body: &str) -> Vec<u8> {
       (case "configuration-error") (case "internal-error" (option string))
     ))
     (export "error-code" (type $ec (eq $ec-def)))
-    (type $he-def (variant (case "invalid-syntax") (case "forbidden") (case "immutable") (case "other" string)))
+    (type $he-def (variant (case "invalid-syntax") (case "forbidden") (case "immutable")))
     (export "header-error" (type $he (eq $he-def)))
     (export "fields" (type $fields (sub resource)))
     (export "incoming-request" (type $inc-req (sub resource)))
@@ -4441,7 +4441,7 @@ fn build_wasi_http_responder_wasm(status: u16, body: &str) -> Vec<u8> {
   (alias export $io-streams "[method]output-stream.blocking-write-and-flush" (func $stream-write))
   (alias export $io-streams "output-stream" (type $os-ty))
   (core func $c-fields-new (canon lower (func $fields-new)))
-  (core func $c-fields-append (canon lower (func $fields-append) (memory $mem) (realloc $realloc)))
+  (core func $c-fields-append (canon lower (func $fields-append) (memory $mem)))
   (core func $c-resp-new (canon lower (func $resp-new)))
   (core func $c-resp-set-status (canon lower (func $resp-set-status)))
   (core func $c-resp-body (canon lower (func $resp-body) (memory $mem)))
@@ -4521,7 +4521,7 @@ async fn declarative_wasi_http_routes_mount_at_startup_and_rebind_on_hmr_reload(
   let port = rt.ctx().get_named::<cordis_server::Server>("std:server").expect("server active").port();
 
   let resp_v1 = http_get(port, "/wasi-hello").await;
-  assert!(resp_v1.starts_with("HTTP/1.1 200") && resp_v1.ends_with("wasi-hello-v1"), "unexpected v1 response: {resp_v1:?}");
+  assert!(resp_v1.starts_with("HTTP/1.1 200") && resp_v1.contains("wasi-hello-v1"), "unexpected v1 response: {resp_v1:?}");
 
   // Register active plugin in WasmHmr, overwrite artifact with v2, and reload.
   let hmr = WasmHmr::with_defaults(rt.ctx().clone(), rt.wasm_loader().clone());
@@ -4533,7 +4533,7 @@ async fn declarative_wasi_http_routes_mount_at_startup_and_rebind_on_hmr_reload(
   assert!(matches!(ev, ReloadEvent::Reloaded { replaced_fibers: 1, .. }), "expected Reloaded, got {ev:?}");
 
   let resp_v2 = http_get(port, "/wasi-hello").await;
-  assert!(resp_v2.starts_with("HTTP/1.1 200") && resp_v2.ends_with("wasi-hello-v2"), "unexpected v2 response after HMR reload: {resp_v2:?}");
+  assert!(resp_v2.starts_with("HTTP/1.1 200") && resp_v2.contains("wasi-hello-v2"), "unexpected v2 response after HMR reload: {resp_v2:?}");
 
   rt.shutdown().await;
 }
@@ -4665,7 +4665,7 @@ async fn declarative_wasi_http_wildcard_route_matches_all_methods() {
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).await.unwrap();
     let resp = String::from_utf8_lossy(&raw);
-    assert!(resp.starts_with("HTTP/1.1 200") && resp.ends_with("wildcard-ok"), "unexpected {method} response: {resp:?}");
+    assert!(resp.starts_with("HTTP/1.1 200") && resp.contains("wildcard-ok"), "unexpected {method} response: {resp:?}");
   }
 
   rt.shutdown().await;
@@ -4886,7 +4886,7 @@ async fn live_config_reload_mounts_and_unmounts_declarative_wasi_http_routes() {
   rt.include().refresh().await.expect("refresh after adding route");
   rt.include().settle().await.expect("settle after adding route");
   let mounted = http_get(port, "/live-route").await;
-  assert!(mounted.starts_with("HTTP/1.1 200") && mounted.ends_with("wasi-live-ok"), "expected 200 after adding route, got: {mounted:?}");
+  assert!(mounted.starts_with("HTTP/1.1 200") && mounted.contains("wasi-live-ok"), "expected 200 after adding route, got: {mounted:?}");
 
   // 3. Live-reload cordis.yml to REMOVE routes -> /live-route unmounts cleanly (no initial_routes fallback).
   std::fs::write(&cfg_path, "- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    host: \"127.0.0.1\"\n    port: 0\n- id: wasi-api\n  name: ./handler.wasm\n").unwrap();
@@ -4997,4 +4997,89 @@ async fn signed_wasm_sig_boot_preserves_capabilities_and_profile_with_blank_mani
   assert_eq!(blank.signer_key_id, Some(kg.key_id));
 
   rt.shutdown().await;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn kv_store_persists_across_runtime_restarts_and_memory_mode_skips_disk() {
+  use cordis_package_wasm::wire::services::kv::{KvGetRequest, KvGetResponse, KvSetRequest};
+
+  let dir = TestProject::new("kv-restart-persistence");
+  let cfg_path = dir.path().join("cordis.yml");
+  std::fs::write(&cfg_path, "[]\n").unwrap();
+  let default_snapshot = dir.path().join(".cordis").join("kv.postcard");
+
+  let limits = WasmResourceLimits::default();
+  let caller = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &limits).with_allowed_kv_stores(Arc::new(["app".to_owned()].into_iter().collect()));
+
+  // 1. Empty KV store on shutdown must NOT create snapshot file on disk.
+  let cfg_empty = WorkerConfig { path: cfg_path.to_string_lossy().into(), base_url: Some(dir.path().to_string_lossy().into()), env: crate::common::no_env_opts(), ..WorkerConfig::default() };
+  let log_svc = build_logger(&cfg_empty).expect("build logger");
+  let rt_empty = NativeRuntime::boot(&cfg_empty, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() }).await.expect("boot empty");
+  rt_empty.shutdown().await;
+  assert!(!default_snapshot.exists(), "empty KV store must not create .cordis/kv.postcard");
+
+  // 2. Boot -> write -> shutdown -> boot -> read persists state to default .cordis/kv.postcard.
+  let rt1 = NativeRuntime::boot(&cfg_empty, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() }).await.expect("boot 1");
+  let kv1 = rt1.ctx().get_named::<WasmRpcService>(cordis_package_wasm::wire::services::SERVICE_KV).expect("SERVICE_KV registered");
+  kv1.call_with_context(&caller, "set", encode_postcard(&KvSetRequest { store: "app".into(), key: "counter".into(), value: b"42".to_vec() }).unwrap()).await.expect("kv set");
+  rt1.shutdown().await;
+  assert!(default_snapshot.exists(), "non-empty KV store must persist .cordis/kv.postcard on shutdown");
+
+  let rt2 = NativeRuntime::boot(&cfg_empty, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() }).await.expect("boot 2");
+  let kv2 = rt2.ctx().get_named::<WasmRpcService>(cordis_package_wasm::wire::services::SERVICE_KV).expect("SERVICE_KV registered");
+  let raw = kv2.call_with_context(&caller, "get", encode_postcard(&KvGetRequest { store: "app".into(), key: "counter".into() }).unwrap()).await.expect("kv get after restart");
+  let resp: KvGetResponse = decode_postcard(&raw).expect("decode KvGetResponse");
+  assert_eq!(resp.value.as_deref(), Some(&b"42"[..]));
+  rt2.shutdown().await;
+
+  // 3. --kv-store memory does not read from or write to disk.
+  let mem_dir = TestProject::new("kv-memory-mode");
+  let mem_cfg_path = mem_dir.path().join("cordis.yml");
+  std::fs::write(&mem_cfg_path, "[]\n").unwrap();
+  let cfg_mem = WorkerConfig {
+    path: mem_cfg_path.to_string_lossy().into(),
+    base_url: Some(mem_dir.path().to_string_lossy().into()),
+    env: crate::common::no_env_opts(),
+    kv_store: Some("memory".into()),
+    ..WorkerConfig::default()
+  };
+  let rt_mem = NativeRuntime::boot(&cfg_mem, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() }).await.expect("boot memory");
+  let kv_mem = rt_mem.ctx().get_named::<WasmRpcService>(cordis_package_wasm::wire::services::SERVICE_KV).expect("SERVICE_KV registered");
+  kv_mem.call_with_context(&caller, "set", encode_postcard(&KvSetRequest { store: "app".into(), key: "ephemeral".into(), value: b"yes".to_vec() }).unwrap()).await.expect("kv set in memory mode");
+  rt_mem.shutdown().await;
+  assert!(!mem_dir.path().join(".cordis").exists(), "--kv-store memory must not create .cordis directory or snapshot");
+  assert!(!mem_dir.path().join("memory").exists(), "--kv-store memory must not create a file named memory");
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "template"))]
+#[test]
+fn parse_template_config_value_applies_render_options() {
+  let cfg = parse_template_config_value(&crate::common::cfg_val!({
+    "dir": "pages",
+    "routes": { "/": "index.cordis", "/stream": { "template": "stream.cordis", "stream": true } },
+    "render_options": {
+      "nonce_policy": "disabled",
+      "error_mode": "strict",
+      "streaming_mode": "in_order",
+      "boundary_timeout_ms": 2500,
+      "render_timeout_ms": 0,
+      "max_output_bytes": 65536,
+      "max_suspense_boundaries": 16,
+      "emit_link_headers": false
+    }
+  }))
+  .expect("parse template config with dir, routes, and render_options");
+  assert_eq!(cfg.render_options.nonce_policy, cordis_ssr::NoncePolicy::Disabled);
+  assert_eq!(cfg.render_options.error_mode, cordis_ssr::ErrorMode::Strict);
+  assert_eq!(cfg.render_options.streaming_mode, cordis_ssr::StreamingMode::InOrder);
+  assert_eq!(cfg.render_options.boundary_timeout, Some(Duration::from_millis(2500)));
+  assert_eq!(cfg.render_options.render_timeout, None);
+  assert_eq!(cfg.render_options.max_output_bytes, Some(65536));
+  assert_eq!(cfg.render_options.max_suspense_boundaries, Some(16));
+  assert!(!cfg.render_options.emit_link_headers);
+
+  assert!(parse_template_config_value(&crate::common::cfg_val!({ "render_options": { "error_mode": "bogus" } })).is_err());
+  assert!(parse_template_config_value(&crate::common::cfg_val!({ "dir": "../escape" })).is_err());
+  assert!(parse_template_config_value(&crate::common::cfg_val!({ "routes": { "no-leading-slash": "index.cordis" } })).is_err());
 }

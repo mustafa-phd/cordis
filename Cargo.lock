@@ -492,6 +492,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "httparse",
+ "httpdate",
  "ipnet",
  "memchr",
  "ntex",
@@ -503,6 +504,7 @@ dependencies = [
  "tokio",
  "url",
  "webpki-roots",
+ "zstd",
 ]
 
 [[package]]
@@ -580,7 +582,6 @@ dependencies = [
  "cordis-ssr",
  "futures-util",
  "httpdate",
- "mime",
  "ntex",
  "rcgen",
  "serde",
