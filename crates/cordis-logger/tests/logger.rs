@@ -3169,3 +3169,264 @@ fn timestamp_formats_iso8601_time_only_epoch_ms_and_disabled_toggle() {
     assert_eq!(omitted["args"], serde_json::json!(["ok"]));
   }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn shared_console_exporter_shutdown_rejects_post_shutdown_writes_while_sibling_works() {
+  const CHILD_ENV: &str = "CORDIS_TEST_SHARED_CONSOLE_SHUTDOWN_REJECT_CHILD";
+
+  if std::env::var_os(CHILD_ENV).is_some() {
+    // 1. Unused default ConsoleExporter::shutdown() marks it closed without spawning STDIO_WORKER.
+    let unused = ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false));
+    unused.shutdown();
+    let unused_err = unused.export(&make_msg(0, 0, "shcls", LoggerType::Info, "unused-after-shutdown")).unwrap_err();
+    assert_eq!(unused_err, "console exporter worker disconnected");
+    assert_eq!(unused.last_error().as_deref(), Some("console exporter worker disconnected"));
+    assert_eq!(unused.dropped_count(), 0);
+    #[cfg(target_os = "linux")]
+    assert!(!has_worker_thread(|name| name == "cordis-console-0" || name == "cordis-console-"), "shutting down unused default ConsoleExporter must not spawn STDIO_WORKER");
+
+    println!();
+    let exp_a = Arc::new(ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false)));
+    let exp_b = Arc::new(ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false)));
+
+    exp_a.export(&make_msg(1, 1, "shcls", LoggerType::Info, "a-out-before")).unwrap();
+    exp_a.export(&make_msg(2, 2, "shcls", LoggerType::Error, "a-err-before")).unwrap();
+    exp_b.export(&make_msg(3, 3, "shcls", LoggerType::Info, "b-out-before")).unwrap();
+    exp_b.export(&make_msg(4, 4, "shcls", LoggerType::Warn, "b-err-before")).unwrap();
+
+    // Explicit ConsoleExporter::shutdown() must flush exp_a and mark only exp_a closed.
+    exp_a.shutdown();
+    // Idempotent second shutdown must not panic or affect sibling.
+    exp_a.shutdown();
+
+    let err_out = exp_a.export(&make_msg(5, 5, "shcls", LoggerType::Info, "a-out-rejected")).unwrap_err();
+    assert_eq!(err_out, "console exporter worker disconnected");
+    assert_eq!(exp_a.last_error().as_deref(), Some("console exporter worker disconnected"));
+    assert_eq!(exp_a.dropped_count(), 0);
+
+    let err_err = exp_a.export_shared(&Arc::new(make_msg(6, 6, "shcls", LoggerType::Error, "a-err-rejected"))).unwrap_err();
+    assert_eq!(err_err, "console exporter worker disconnected");
+    assert_eq!(exp_a.last_error().as_deref(), Some("console exporter worker disconnected"));
+    assert_eq!(exp_a.dropped_count(), 0);
+
+    // Sibling sharing STDIO_WORKER continues working normally.
+    exp_b.export(&make_msg(7, 7, "shcls", LoggerType::Info, "b-out-after")).unwrap();
+    exp_b.export(&make_msg(8, 8, "shcls", LoggerType::Warn, "b-err-after")).unwrap();
+    exp_b.shutdown();
+    assert_eq!(exp_b.dropped_count(), 0);
+    assert_eq!(exp_b.last_error(), None);
+
+    let err_b = exp_b.export(&make_msg(9, 9, "shcls", LoggerType::Info, "b-out-rejected")).unwrap_err();
+    assert_eq!(err_b, "console exporter worker disconnected");
+    assert_eq!(exp_b.last_error().as_deref(), Some("console exporter worker disconnected"));
+
+    std::process::exit(0);
+  }
+
+  let output = run_child_test("shared_console_exporter_shutdown_rejects_post_shutdown_writes_while_sibling_works", CHILD_ENV);
+  let stdout_lines: Vec<&str> = std::str::from_utf8(&output.stdout).unwrap().lines().filter(|l| l.contains(" shcls ")).collect();
+  let stderr_lines: Vec<&str> = std::str::from_utf8(&output.stderr).unwrap().lines().filter(|l| l.contains(" shcls ")).collect();
+  assert_eq!(stdout_lines, vec!["[I] shcls a-out-before", "[I] shcls b-out-before", "[I] shcls b-out-after"]);
+  assert_eq!(stderr_lines, vec!["[E] shcls a-err-before", "[W] shcls b-err-before", "[W] shcls b-err-after"]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn shared_console_exporter_full_queue_explicit_shutdown_drains_and_rejects_afterward() {
+  const CHILD_ENV: &str = "CORDIS_TEST_SHARED_CONSOLE_FULL_SHUTDOWN_CHILD";
+  const COUNTS_ENV: &str = "CORDIS_TEST_SHARED_CONSOLE_FULL_SHUTDOWN_COUNTS";
+
+  if std::env::var_os(CHILD_ENV).is_some() {
+    let counts_path = std::env::var_os(COUNTS_ENV).expect("counts path env");
+    let exp = Arc::new(ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false)));
+    exp.export(&make_msg(0, 0, "warm", LoggerType::Info, "init")).unwrap();
+    exp.flush();
+
+    const THREADS: usize = 6;
+    const PER_THREAD: usize = 2_000;
+    let accepted_out = Arc::new(AtomicUsize::new(0));
+    let accepted_err = Arc::new(AtomicUsize::new(0));
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let pad = "Q".repeat(512);
+    let handles: Vec<_> = (0..THREADS)
+      .map(|t| {
+        let (exp, b, out_c, err_c, pad) = (Arc::clone(&exp), Arc::clone(&barrier), Arc::clone(&accepted_out), Arc::clone(&accepted_err), pad.clone());
+        std::thread::spawn(move || {
+          b.wait();
+          for i in 0..PER_THREAD {
+            let sn = (t * PER_THREAD + i + 1) as u64;
+            let is_err = i % 4 == 0;
+            let kind = if is_err { LoggerType::Error } else { LoggerType::Info };
+            if exp.export(&make_msg(sn, sn, "shsd", kind, &format!("t{t}-i{i:04}-{pad}"))).is_ok() {
+              if is_err {
+                err_c.fetch_add(1, Ordering::Relaxed);
+              } else {
+                out_c.fetch_add(1, Ordering::Relaxed);
+              }
+            }
+          }
+        })
+      })
+      .collect();
+    for h in handles {
+      h.join().unwrap();
+    }
+
+    // Explicit shutdown() under saturated shared queue must drain all accepted logs and reject subsequent writes.
+    exp.shutdown();
+    let post_err = exp.export(&make_msg(999_999, 999_999, "shsd", LoggerType::Info, "after-shutdown")).unwrap_err();
+    assert_eq!(post_err, "console exporter worker disconnected");
+    assert_eq!(exp.last_error().as_deref(), Some("console exporter worker disconnected"));
+
+    let summary = format!("{}\n{}\n", accepted_out.load(Ordering::Acquire), accepted_err.load(Ordering::Acquire));
+    std::fs::write(counts_path, summary).unwrap();
+    std::process::exit(0);
+  }
+
+  let dir = TempDir::new("shared-console-full-sd");
+  let counts_path = dir.path().join("counts.txt");
+  let output =
+    run_child_test_with_env("shared_console_exporter_full_queue_explicit_shutdown_drains_and_rejects_afterward", CHILD_ENV, &[(COUNTS_ENV, counts_path.as_os_str())], Duration::from_secs(20));
+
+  let raw_counts = std::fs::read_to_string(&counts_path).unwrap();
+  let mut lines = raw_counts.lines();
+  let expected_out: usize = lines.next().unwrap().parse().unwrap();
+  let expected_err: usize = lines.next().unwrap().parse().unwrap();
+  assert!(expected_out > 0 && expected_err > 0, "expected accepted stdout/stderr records");
+
+  let stdout_str = std::str::from_utf8(&output.stdout).unwrap();
+  let stderr_str = std::str::from_utf8(&output.stderr).unwrap();
+  assert!(!stdout_str.contains("after-shutdown"), "post-shutdown record must never be written");
+  let actual_out = stdout_str.lines().filter(|l| l.starts_with("[I] shsd ")).count();
+  let actual_err = stderr_str.lines().filter(|l| l.starts_with("[E] shsd ")).count();
+  assert_eq!(actual_out, expected_out, "all accepted stdout records must flush before shutdown returns");
+  assert_eq!(actual_err, expected_err, "all accepted stderr records must flush before shutdown returns");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn lossy_concurrent_oversized_payloads_never_bypass_queue_max_bytes() {
+  let dir = TempDir::new("lossy-oversized-race");
+  const MAX_BYTES: usize = 512;
+
+  // 1. FileExporter: concurrent fillers saturate/drain byte budget while oversized threads try to race through relaxed-load -> lock transition.
+  let path = dir.path().join("strict-bytes.log");
+  let cfg = ExporterConfig::new().with_timestamps(false).with_queue_capacity(4_096).with_queue_max_bytes(MAX_BYTES).with_backpressure(BackpressureMode::Lossy);
+  let exp = Arc::new(FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(cfg)).unwrap());
+  exp.export(&make_msg(0, 1, "race", LoggerType::Info, "warmup")).unwrap();
+  exp.flush();
+
+  const FILLERS: usize = 4;
+  const OVERSIZED: usize = 4;
+  const WAVES: usize = 40;
+  const ITERS: usize = 64;
+  let barrier = Arc::new(Barrier::new(FILLERS + OVERSIZED));
+  let accepted_small = Arc::new(AtomicU64::new(1)); // warmup
+  let dropped_small = Arc::new(AtomicU64::new(0));
+  let accepted_oversized = Arc::new(AtomicU64::new(0));
+  let dropped_oversized = Arc::new(AtomicU64::new(0));
+
+  // "[I] f " (6) + 249 + "\n" (1) == 256 bytes (2 records saturate MAX_BYTES == 512).
+  let small_payload = "S".repeat(249);
+  // Strictly larger than MAX_BYTES (both <= INLINE_ENCODE_THRESHOLD and > INLINE_ENCODE_THRESHOLD).
+  let big_2k = "B".repeat(2_048);
+  let big_8k = "X".repeat(8_192);
+
+  let mut handles = Vec::new();
+  for t in 0..FILLERS {
+    let (exp, b, ok_c, drop_c, payload) = (Arc::clone(&exp), Arc::clone(&barrier), Arc::clone(&accepted_small), Arc::clone(&dropped_small), small_payload.clone());
+    handles.push(std::thread::spawn(move || {
+      for wave in 0..WAVES {
+        b.wait();
+        for i in 0..ITERS {
+          let sn = ((wave * FILLERS + t) * ITERS + i + 1) as u64;
+          match exp.export(&make_msg(sn, sn, "f", LoggerType::Info, &payload)) {
+            Ok(()) => {
+              ok_c.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(e) => {
+              assert_eq!(e, "file exporter queue full; record dropped");
+              drop_c.fetch_add(1, Ordering::Relaxed);
+            }
+          }
+        }
+      }
+    }));
+  }
+  for t in 0..OVERSIZED {
+    let (exp, b, ok_c, drop_c, p2k, p8k) = (Arc::clone(&exp), Arc::clone(&barrier), Arc::clone(&accepted_oversized), Arc::clone(&dropped_oversized), big_2k.clone(), big_8k.clone());
+    handles.push(std::thread::spawn(move || {
+      for wave in 0..WAVES {
+        b.wait();
+        for i in 0..ITERS {
+          let sn = (1_000_000 + (wave * OVERSIZED + t) * ITERS + i) as u64;
+          let payload = if (t + i) % 2 == 0 { &p2k } else { &p8k };
+          match exp.export(&make_msg(sn, sn, "huge", LoggerType::Info, payload)) {
+            Ok(()) => {
+              ok_c.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(e) => {
+              assert_eq!(e, "file exporter queue full; record dropped");
+              drop_c.fetch_add(1, Ordering::Relaxed);
+            }
+          }
+        }
+      }
+    }));
+  }
+  for h in handles {
+    h.join().unwrap();
+  }
+  exp.shutdown();
+
+  assert_eq!(accepted_oversized.load(Ordering::Acquire), 0, "oversized payload must NEVER bypass queue_max_bytes under Lossy contention");
+  assert_eq!(dropped_oversized.load(Ordering::Acquire), (OVERSIZED * WAVES * ITERS) as u64);
+  assert_eq!(exp.dropped_count(), dropped_small.load(Ordering::Acquire) + dropped_oversized.load(Ordering::Acquire));
+
+  let content = std::fs::read_to_string(&path).unwrap();
+  let lines: Vec<&str> = content.lines().collect();
+  assert_eq!(lines.len() as u64, accepted_small.load(Ordering::Acquire), "written lines must equal accepted small records");
+  assert!(lines.iter().all(|l| !l.contains(" huge ") && l.len() <= MAX_BYTES), "no oversized record may appear in output");
+
+  // 2. Dedicated ConsoleExporter with Lossy queue_max_bytes: oversized records must also never bypass under contention.
+  let ccfg = ExporterConfig::new().with_timestamps(false).with_queue_capacity(4_096).with_queue_max_bytes(MAX_BYTES).with_backpressure(BackpressureMode::Lossy);
+  let cexp = Arc::new(ConsoleExporter::with_config(ccfg));
+  let cbarrier = Arc::new(Barrier::new(4));
+  let c_oversized_ok = Arc::new(AtomicU64::new(0));
+  let c_dropped = Arc::new(AtomicU64::new(0));
+  let mut chandles = Vec::new();
+  for t in 0..4usize {
+    let (cexp, b, ok_c, drop_c, small, big) = (Arc::clone(&cexp), Arc::clone(&cbarrier), Arc::clone(&c_oversized_ok), Arc::clone(&c_dropped), small_payload.clone(), big_2k.clone());
+    chandles.push(std::thread::spawn(move || {
+      for wave in 0..16usize {
+        b.wait();
+        for i in 0..32usize {
+          let sn = ((wave * 4 + t) * 32 + i + 1) as u64;
+          if t % 2 == 0 {
+            if let Err(e) = cexp.export(&make_msg(sn, sn, "cf", LoggerType::Info, &small)) {
+              assert_eq!(e, "console exporter queue full; record dropped");
+              drop_c.fetch_add(1, Ordering::Relaxed);
+            }
+          } else {
+            match cexp.export(&make_msg(sn, sn, "chuge", LoggerType::Info, &big)) {
+              Ok(()) => {
+                ok_c.fetch_add(1, Ordering::Relaxed);
+              }
+              Err(e) => {
+                assert_eq!(e, "console exporter queue full; record dropped");
+                drop_c.fetch_add(1, Ordering::Relaxed);
+              }
+            }
+          }
+        }
+      }
+    }));
+  }
+  for h in chandles {
+    h.join().unwrap();
+  }
+  cexp.shutdown();
+  assert_eq!(c_oversized_ok.load(Ordering::Acquire), 0, "console oversized payload must never bypass queue_max_bytes");
+  assert_eq!(cexp.dropped_count(), c_dropped.load(Ordering::Acquire));
+}
