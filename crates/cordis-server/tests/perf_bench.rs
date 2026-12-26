@@ -82,6 +82,13 @@ fn build_bench_server() -> (Context, Server) {
     })
     .unwrap();
   srv.handle(&ctx, "GET", "/api/v1/typed/orgs/:org/repos/:repo/issues/:id", |Path(p): Path<IssueParams>| async move { p.org }).unwrap();
+  srv
+    .get_async(&ctx, "/coords/:lat-:lng", |req, res| async move {
+      let lat = req.param("lat").unwrap_or("");
+      res.text(lat);
+      Ok(())
+    })
+    .unwrap();
   (ctx, srv)
 }
 
@@ -90,7 +97,7 @@ fn build_bench_server() -> (Context, Server) {
 fn run_perf_benchmarks() {
   let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
 
-  // 1-4: HTTP dispatch & routing benchmarks
+  // 1-5: HTTP dispatch & routing benchmarks
   let (_ctx, srv) = build_bench_server();
   let req_static = Request::get("/api/v1/health");
   bench("inject_static_route_mixed_50", 20_000, || {
@@ -101,6 +108,12 @@ fn run_perf_benchmarks() {
   let req_dyn = Request::get("/api/v1/orgs/acme/repos/cordis/issues/42");
   bench("inject_dynamic_deep_params", 20_000, || {
     let resp = rt.block_on(srv.inject(black_box(req_dyn.clone())));
+    black_box(resp.status);
+  });
+
+  let req_inline = Request::get("/coords/37.77--122.41");
+  bench("inject_inline_params", 20_000, || {
+    let resp = rt.block_on(srv.inject(black_box(req_inline.clone())));
     black_box(resp.status);
   });
 
