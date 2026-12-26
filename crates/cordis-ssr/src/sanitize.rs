@@ -456,7 +456,7 @@ pub(crate) fn visit_safe_head_element<T>(el: &HeadElement, out: &mut T, on_void:
     HeadElement::Style(css) if is_safe_css(css) => on_style(out, css),
     HeadElement::Preload { href, as_type, crossorigin } => {
       let trimmed = href.trim();
-      let Some(as_val) = allowlisted_preload_as(as_type.trim()).filter(|_| is_same_origin_path(trimmed)) else { return };
+      let Some(as_val) = allowlisted_preload_as(as_type.trim()).filter(|&a| a != "script" && is_same_origin_path(trimmed)) else { return };
       let mut attrs = [("rel", "preload"), ("href", trimmed), ("as", as_val), ("crossorigin", "")];
       let len = match crossorigin.as_deref() {
         None => 3,

@@ -23,7 +23,7 @@ pub(crate) fn is_same_origin_path(s: &str) -> bool {
 
 #[inline]
 pub(crate) fn allowlisted_preload_as(s: &str) -> Option<&'static str> {
-  lookup_sorted(s, &["audio", "fetch", "font", "image", "style", "track", "video"])
+  lookup_sorted(s, &["audio", "fetch", "font", "image", "script", "style", "track", "video"])
 }
 
 #[inline]
