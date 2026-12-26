@@ -671,12 +671,16 @@ impl RouteServer {
                 let _ = (sock.write_all(&prefix).await, sock.flush().await);
               }
               let mut buf = [0u8; 64];
-              while let Ok(Ok(n)) = tokio::time::timeout(std::time::Duration::from_secs(3), sock.read(&mut buf)).await {
-                if n == 0 {
-                  break;
+              loop {
+                match tokio::time::timeout(std::time::Duration::from_secs(3), sock.read(&mut buf)).await {
+                  Ok(Ok(0)) | Ok(Err(_)) => {
+                    notify.notify_one();
+                    break;
+                  }
+                  Ok(Ok(_)) => {}
+                  Err(_) => break,
                 }
               }
-              notify.notify_one();
               break;
             }
             RouteAction::Close => break,
@@ -858,7 +862,7 @@ impl KeepAliveServer {
   }
   pub async fn wait_for_eof(&self, min_eofs: usize) {
     let mut rx = self.eof_rx.clone();
-    let _ = rx.wait_for(|&count| count >= min_eofs).await;
+    timed(rx.wait_for(|&count| count >= min_eofs), "keep-alive server must observe EOF").await.expect("keep-alive EOF watch channel closed unexpectedly");
   }
 }
 

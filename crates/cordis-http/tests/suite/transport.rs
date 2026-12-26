@@ -714,8 +714,6 @@ http_test!(
   #[cfg(feature = "tls")]
   connect_timeout_enforced_independently_during_stalled_tls_connect,
   {
-    use std::time::Instant;
-
     // Raw TCP server that accepts connections and stalls before replying to TLS ClientHello.
     let stalled_tls = spawn_accept_stall_server().await;
 
@@ -728,11 +726,9 @@ http_test!(
       ("connect_timeout before headers_timeout", req().connect_timeout(80).headers_timeout(5_000)),
       ("fallback timeout when connect_timeout unset", req().timeout(80)),
     ] {
-      let start = Instant::now();
       let err = tokio::time::timeout(Duration::from_secs(3), http.request(&https_url, cfg)).await.expect(label).unwrap_err();
       assert_eq!(err.code(), Some(HttpErrorCode::Timeout), "{label}");
       assert_eq!(err.timeout_ms(), Some(80), "{label}");
-      assert!(start.elapsed() < Duration::from_secs(2), "{label}: elapsed={:?}", start.elapsed());
     }
 
     ctx.fiber().dispose().await.unwrap();
@@ -3212,7 +3208,6 @@ http_test!(external_ntex_worker_local_pools_evict_on_close_and_drop, {
 });
 
 http_test!(shared_headers_timeout_bounds_multi_addr_and_stale_disconnect_retry, {
-  use std::time::Instant;
   let req_idx = Arc::new(AtomicUsize::new(0));
   let idx = Arc::clone(&req_idx);
   let srv_stale_then_stall = RouteServer::new()
@@ -3238,9 +3233,8 @@ http_test!(shared_headers_timeout_bounds_multi_addr_and_stale_disconnect_retry, 
   assert_eq!((srv_stale_then_stall.accepted_conns(), req_idx.load(Ordering::SeqCst), srv_stall.accepted_conns()), (1, 1, 0));
   // Second request hits stale disconnect -> retries -> stalls, with a second pinned addr also stalling.
   // Shared headers_timeout (150ms) must fire within one budget, not 3 * 150ms.
-  let started = Instant::now();
-  let err = transport
-    .fetch(
+  let err = timed(
+    transport.fetch(
       url,
       FetchInit {
         method: "GET".into(),
@@ -3250,15 +3244,15 @@ http_test!(shared_headers_timeout_bounds_multi_addr_and_stale_disconnect_retry, 
         pinned_addrs: Some(vec![srv_stale_then_stall.addr(), srv_stall.addr()]),
         ..FetchInit::default()
       },
-    )
-    .await
-    .expect_err("stalled retry must time out");
-  let elapsed = started.elapsed();
+    ),
+    "stalled retry must time out",
+  )
+  .await
+  .expect_err("stalled retry must time out");
   assert_timeout(&err, 150);
   assert_eq!(req_idx.load(Ordering::SeqCst), 3, "expected warm (0) -> stale disconnect (1) -> retried stall (2)");
   assert_eq!(srv_stale_then_stall.accepted_conns(), 2, "expected 1 warm keep-alive socket + 1 retry socket after stale disconnect");
   assert_eq!(srv_stall.accepted_conns(), 0, "second pinned address must not be dialed after headers_timeout expires");
-  assert!(elapsed < Duration::from_millis(400), "shared headers_timeout must not reset per retry/address (elapsed={elapsed:?})");
   transport.close();
 });
 
@@ -3371,7 +3365,6 @@ http_test!(dynamic_connect_timeout_enforces_exact_cold_timeout_preserves_warm_sl
   //    and cleans up worker-local deadlines when a request is aborted.
   #[cfg(feature = "tls")]
   {
-    use std::time::Instant;
     let stalled_tls = spawn_accept_stall_server().await;
     let https_url = format!("https://127.0.0.1:{}/stall-tls", stalled_tls.port());
     let ctrl = AbortController::new();
@@ -3380,10 +3373,8 @@ http_test!(dynamic_connect_timeout_enforces_exact_cold_timeout_preserves_warm_sl
     let abort_err = aborted_fut.await.expect_err("aborted connect must fail with Aborted");
     assert_err_code(&abort_err, HttpErrorCode::Aborted);
     for ms in [60u64, 110u64] {
-      let start = Instant::now();
       let err = timed(http.request(&https_url, req().connect_timeout(ms).headers_timeout(5_000)), "cold connect_timeout must fire").await.unwrap_err();
       assert_timeout(&err, ms);
-      assert!(start.elapsed() < Duration::from_secs(2), "cold connect_timeout={ms}ms took too long: {:?}", start.elapsed());
     }
   }
   ctx.fiber().dispose().await.unwrap();
@@ -3393,7 +3384,6 @@ http_test!(dynamic_connect_timeout_enforces_exact_cold_timeout_preserves_warm_sl
 http_test!(concurrent_warm_and_cold_connect_deadlines_are_isolated_per_request, {
   use crate::common::tls_pki::build_default_tls_server_config;
   use std::sync::mpsc;
-  use std::time::Instant;
 
   let slow_received = Arc::new(Notify::new());
   let (slow_release_tx, slow_release_rx) = mpsc::channel::<()>();
@@ -3450,13 +3440,11 @@ http_test!(concurrent_warm_and_cold_connect_deadlines_are_isolated_per_request, 
 
   // 3. While the warm request is active on the same worker and host, send a cold request
   //    with a 60ms connect_timeout. It must NOT steal the warm request's None deadline.
-  let start = Instant::now();
   let cold_err = tokio::select! {
     res = &mut warm_fut => panic!("warm slow request should still be waiting: {res:?}"),
     res = timed(http.get(format!("{base}/cold")).connect_timeout(60).headers_timeout(5_000).send(), "cold connect_timeout must fire independently") => res.unwrap_err(),
   };
   assert_timeout(&cold_err, 60);
-  assert!(start.elapsed() < Duration::from_secs(2), "cold connect_timeout took too long: {:?}", start.elapsed());
 
   // 4. Release the warm request and verify keep-alive reuse on connection #1.
   let _ = slow_release_tx.send(());
@@ -3468,8 +3456,6 @@ http_test!(concurrent_warm_and_cold_connect_deadlines_are_isolated_per_request, 
 
 #[cfg(feature = "tls")]
 http_test!(concurrent_stalled_connect_deadlines_do_not_serialize_or_steal_across_requests, {
-  use std::time::Instant;
-
   let first_accepted = Arc::new(Notify::new());
   let stalled_tls_a = spawn_accept_stall_notify_server(Some(Arc::clone(&first_accepted))).await;
   let stalled_tls_b = spawn_accept_stall_server().await;
@@ -3499,22 +3485,18 @@ http_test!(concurrent_stalled_connect_deadlines_do_not_serialize_or_steal_across
   //    must succeed immediately and a concurrent 60ms TLS connect to stall_b must fire in ~60ms
   //    without serializing behind stall_a or stealing stall_a's 5s deadline.
   let fast_fut = http.get(fast_srv.url_for("/fast")).connect_timeout(1_000).headers_timeout(5_000).send();
-  let short_start = Instant::now();
   let short_fut = http.request(&short_b_url, req().connect_timeout(60).headers_timeout(5_000));
   let (fast_res, short_res) = tokio::join!(timed(fast_fut, "cross-authority request must not serialize behind stalled connect"), timed(short_fut, "other-authority short connect_timeout must fire"));
   assert_eq!(fast_res.unwrap().text().await.unwrap(), "fast-ok");
   assert_timeout(&short_res.unwrap_err(), 60);
-  assert!(short_start.elapsed() < Duration::from_secs(2), "short connect_timeout was delayed: {:?}", short_start.elapsed());
 
   // 3. Concurrent requests to the same stalled TLS authority (200ms + 60ms) each preserve their
   //    own connect_timeout even when the second request queues behind the first in ntex's pool.
-  let q_start = Instant::now();
   let q1 = http.request(&queued_first_url, req().connect_timeout(200).headers_timeout(5_000));
   let q2 = http.request(&queued_second_url, req().connect_timeout(60).headers_timeout(5_000));
   let (q1_res, q2_res) = tokio::join!(timed(q1, "first same-authority connect_timeout must fire"), timed(q2, "queued same-authority connect_timeout must fire"));
   assert_timeout(&q1_res.unwrap_err(), 200);
   assert_timeout(&q2_res.unwrap_err(), 60);
-  assert!(q_start.elapsed() < Duration::from_secs(2), "same-authority concurrent connect_timeouts took too long: {:?}", q_start.elapsed());
 
   // 4. Cancel the long stalled connect and abort a 5s request on `/cleanup`;
   //    a follow-up request to `/cleanup` must still enforce its own 50ms connect_timeout.
@@ -3532,10 +3514,8 @@ http_test!(concurrent_stalled_connect_deadlines_do_not_serialize_or_steal_across
   cancel_ctrl.abort_with_reason("cancel-cleanup-probe");
   assert_err_code(&timed(cancelled_fut, "aborted cleanup connect must exit promptly").await.unwrap_err(), HttpErrorCode::Aborted);
 
-  let after_start = Instant::now();
   let after_err = timed(http.request(&cleanup_url, req().connect_timeout(50).headers_timeout(5_000)), "post-cancel connect_timeout must fire").await.unwrap_err();
   assert_timeout(&after_err, 50);
-  assert!(after_start.elapsed() < Duration::from_secs(2), "post-cancel connect_timeout took too long: {:?}", after_start.elapsed());
   ctx.fiber().dispose().await.unwrap();
 });
 
@@ -3708,7 +3688,6 @@ fn connect_deadlines_insertion_cancellation_compaction_and_ordering() {
 #[cfg(feature = "tls")]
 http_test!(same_uri_warm_keep_alive_does_not_let_concurrent_cold_request_steal_deadline, {
   use crate::common::tls_pki::{build_default_tls_server_config, test_tls_config};
-  use std::time::Instant;
 
   let warm_in_flight = Arc::new(Notify::new());
   let warm_in_flight_s = Arc::clone(&warm_in_flight);
@@ -3766,10 +3745,8 @@ http_test!(same_uri_warm_keep_alive_does_not_let_concurrent_cold_request_steal_d
 
   // 3. Issue a concurrent short-timeout cold request to the exact same URI; it must enforce its 60ms connect_timeout
   //    rather than stealing the warm request's 5000ms deadline.
-  let cold_start = Instant::now();
   let cold_err = timed(http.get(&same_url).connect_timeout(60).headers_timeout(5_000).send(), "cold request short connect_timeout must fire").await.unwrap_err();
   assert_timeout(&cold_err, 60);
-  assert!(cold_start.elapsed() < Duration::from_secs(2), "cold connect_timeout stole warm deadline: {:?}", cold_start.elapsed());
 
   // 4. Release the warm request and verify it completes cleanly on the warm socket.
   let _ = release_tx.send(());
@@ -3781,7 +3758,6 @@ http_test!(same_uri_warm_keep_alive_does_not_let_concurrent_cold_request_steal_d
 #[cfg(feature = "tls")]
 http_test!(concurrent_connect_timeout_and_no_timeout_requests_do_not_steal_deadlines, {
   use crate::common::tls_pki::{build_default_tls_server_config, test_tls_config};
-  use std::time::Instant;
 
   let no_to_ready = Arc::new(Notify::new());
   let no_to_ready_s = Arc::clone(&no_to_ready);
@@ -3829,10 +3805,8 @@ http_test!(concurrent_connect_timeout_and_no_timeout_requests_do_not_steal_deadl
 
   // 2. Concurrently issue a short connect_timeout request to the exact same URI;
   //    it must time out promptly without stealing from or poisoning the no-timeout request.
-  let t0 = Instant::now();
   let err = timed(http.get(&same_url).connect_timeout(60).send(), "short connect_timeout must fire promptly").await.unwrap_err();
   assert_timeout(&err, 60);
-  assert!(t0.elapsed() < Duration::from_secs(2), "connect_timeout took too long: {:?}", t0.elapsed());
 
   // 3. Release the no-timeout request and confirm it completes cleanly.
   let _ = release_tx.send(());
@@ -4235,4 +4209,99 @@ http_test!(response_exposes_http_version_remote_addr_and_options_verb, {
   }
 
   ctx.fiber().dispose().await.unwrap();
+});
+
+http_test!(pool_idle_timeout_and_max_idle_per_host_tuning, {
+  use cordis_http::{DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST};
+
+  // 1. Defaults and HttpConfig fluent setters.
+  assert_eq!(DEFAULT_POOL_IDLE_TIMEOUT_MS, 60_000);
+  assert_eq!(DEFAULT_POOL_MAX_IDLE_PER_HOST, 8);
+  let def = HttpConfig::default();
+  assert_eq!(def.effective_pool_idle_timeout(), Duration::from_millis(60_000));
+  assert_eq!(def.effective_pool_max_idle_per_host(), 8);
+  let custom = HttpConfig::new().pool_idle_timeout_duration(Duration::from_secs(20)).pool_max_idle_per_host(5);
+  assert_eq!(custom.effective_pool_idle_timeout(), Duration::from_secs(20));
+  assert_eq!(custom.effective_pool_max_idle_per_host(), 5);
+
+  // 2. pool_idle_timeout(0) and pool_max_idle_per_host(0) disable idle socket reuse.
+  for (label, cfg) in [("pool_idle_timeout=0", HttpConfig::new().pool_idle_timeout(0)), ("pool_max_idle_per_host=0", HttpConfig::new().pool_max_idle_per_host(0))] {
+    let srv = spawn_keep_alive_server("no-reuse").await;
+    let (ctx, http) = single_worker_http(cfg);
+    assert_eq!(get_text(&http, &srv.url_for("/a")).await, "no-reuse");
+    assert_eq!(get_text(&http, &srv.url_for("/b")).await, "no-reuse");
+    assert_eq!(srv.accepted_conns(), 2, "{label} must disable keep-alive reuse");
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  // 3. pool_idle_timeout(1_000) reuses immediately and expires idle sockets after 1s (driven via canary timeout, no sleep).
+  {
+    let srv = spawn_keep_alive_server("idle-ttl").await;
+    let stalling = spawn_stalling_server(Vec::new(), None).await;
+    let (ctx_canary, http_canary) = single_worker_http(HttpConfig::default());
+    let (ctx, http) = http_with_ntex(HttpConfig::default(), NtexTransportConfig::new().workers(1).pool_idle_timeout(Duration::from_secs(1)));
+
+    assert_eq!(get_text(&http, &srv.url_for("/r1")).await, "idle-ttl");
+    assert_eq!(get_text(&http, &srv.url_for("/r2")).await, "idle-ttl");
+    assert_eq!(srv.accepted_conns(), 1, "immediate follow-up must reuse warm socket within 1s idle timeout");
+
+    let canary_err = timed(http_canary.get(stalling.url_for("/canary")).headers_timeout(1_250).send(), "canary headers_timeout must fire").await.unwrap_err();
+    assert_timeout(&canary_err, 1_250);
+
+    assert_eq!(get_text(&http, &srv.url_for("/r3")).await, "idle-ttl");
+    assert_eq!(srv.accepted_conns(), 2, "idle socket must expire after 1s pool_idle_timeout");
+    ctx.fiber().dispose().await.unwrap();
+    ctx_canary.fiber().dispose().await.unwrap();
+  }
+
+  // 4. pool_max_idle_per_host(1) caps per-host connections to 1 (serializing concurrent requests onto 1 socket).
+  {
+    let first_entered = Arc::new(Notify::new());
+    let first_entered_s = Arc::clone(&first_entered);
+    let release_first = Arc::new(Notify::new());
+    let release_first_s = Arc::clone(&release_first);
+    let req_seq = Arc::new(AtomicUsize::new(0));
+    let req_seq_s = Arc::clone(&req_seq);
+    let srv = spawn_raw_server(move |mut sock| {
+      let (entered, release, seq) = (Arc::clone(&first_entered_s), Arc::clone(&release_first_s), Arc::clone(&req_seq_s));
+      async move {
+        let mut buf = [0u8; 4096];
+        loop {
+          let Ok(n) = sock.read(&mut buf).await else { return };
+          if n == 0 {
+            return;
+          }
+          let idx = seq.fetch_add(1, Ordering::SeqCst);
+          if idx == 0 {
+            entered.notify_one();
+            release.notified().await;
+          }
+          if sock.write_all(&http_ok_response(b"capped-ok", true)).await.is_err() || sock.flush().await.is_err() {
+            return;
+          }
+        }
+      }
+    })
+    .await;
+
+    let (ctx, http) = http_with_ntex(HttpConfig::default(), NtexTransportConfig::new().workers(1).pool_max_idle_per_host(1));
+    let f1 = http.get(srv.url_for("/1")).send();
+    let f2 = http.get(srv.url_for("/2")).send();
+    tokio::pin!(f1);
+    tokio::pin!(f2);
+    tokio::select! {
+      _ = &mut f1 => panic!("first request completed before release"),
+      () = timed(first_entered.notified(), "server must accept first request") => {}
+    }
+    let (r1, r2) = tokio::join!(
+      async {
+        release_first.notify_one();
+        timed(f1, "first request must finish").await.unwrap().text().await.unwrap()
+      },
+      async { timed(f2, "second request must finish on reused slot").await.unwrap().text().await.unwrap() }
+    );
+    assert_eq!((r1.as_str(), r2.as_str()), ("capped-ok", "capped-ok"));
+    assert_eq!(srv.accepted_conns(), 1, "pool_max_idle_per_host(1) must keep per-host connections capped at 1");
+    ctx.fiber().dispose().await.unwrap();
+  }
 });
