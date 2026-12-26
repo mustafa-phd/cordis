@@ -218,7 +218,7 @@ fn postcard_roundtrip_strict_decode_and_corruption_guards() {
 
   // Postcard Field roundtrip with default & description.
   let fields = BTreeMap::from([("f".to_owned(), Field::new(SchemaType::Boolean, false).with_default(cfg_val!(false)))]);
-  let obj_schema = SchemaType::Object { fields, additional: ObjectAdditional::Closed };
+  let obj_schema = SchemaType::Object { fields, additional: ObjectAdditional::Closed, min_properties: None, max_properties: None };
   assert_eq!(decode_strict::<SchemaType>(&postcard::to_allocvec(&obj_schema).unwrap()).unwrap(), obj_schema);
 }
 
@@ -430,7 +430,13 @@ fn human_readable_serializer_omits_none_field_metadata() {
       vec![
         (
           "schema",
-          SerNode::Variant("Integer", Box::new(SerNode::Struct("Integer", vec![("min", SerNode::I64(0)), ("max", SerNode::Null), ("exclusive_min", SerNode::Null), ("exclusive_max", SerNode::Null)])),),
+          SerNode::Variant(
+            "Integer",
+            Box::new(SerNode::Struct(
+              "Integer",
+              vec![("min", SerNode::I64(0)), ("max", SerNode::Null), ("exclusive_min", SerNode::Null), ("exclusive_max", SerNode::Null), ("multiple_of", SerNode::Null)]
+            )),
+          ),
         ),
         ("required", SerNode::Bool(true)),
         ("default", SerNode::Variant("Int", Box::new(SerNode::I64(5)))),
