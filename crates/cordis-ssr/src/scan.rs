@@ -567,21 +567,18 @@ enum TagScanStop {
 #[inline(always)]
 fn swar_or_memchr(b: &[u8], start: usize, mask_fn: impl Fn(u64) -> u64, fallback: impl FnOnce(&[u8]) -> Option<usize>) -> Option<usize> {
   let rest = &b[start..];
-  if rest.len() >= 8 {
+  if rest.len() >= 16 {
     let w0 = u64::from_le_bytes([rest[0], rest[1], rest[2], rest[3], rest[4], rest[5], rest[6], rest[7]]);
     let m0 = mask_fn(w0);
     if m0 != 0 {
       return Some(start + first_mask_offset(m0));
     }
-    if rest.len() >= 16 {
-      let w1 = u64::from_le_bytes([rest[8], rest[9], rest[10], rest[11], rest[12], rest[13], rest[14], rest[15]]);
-      let m1 = mask_fn(w1);
-      if m1 != 0 {
-        return Some(start + 8 + first_mask_offset(m1));
-      }
-      return fallback(&rest[16..]).map(|r| start + 16 + r);
+    let w1 = u64::from_le_bytes([rest[8], rest[9], rest[10], rest[11], rest[12], rest[13], rest[14], rest[15]]);
+    let m1 = mask_fn(w1);
+    if m1 != 0 {
+      return Some(start + 8 + first_mask_offset(m1));
     }
-    return fallback(&rest[8..]).map(|r| start + 8 + r);
+    return fallback(&rest[16..]).map(|r| start + 16 + r);
   }
   fallback(rest).map(|r| start + r)
 }

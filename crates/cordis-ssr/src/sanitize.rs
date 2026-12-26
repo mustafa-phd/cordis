@@ -567,12 +567,12 @@ pub fn classify_attr(n: &str) -> AttrKind {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct TagFlags(u16);
+pub(crate) struct TagFlags(u8);
 
 macro_rules! tag_flag_bits {
   ($($c:ident = $bit:expr => $f:ident;)*) => {
     impl TagFlags {
-      $(const $c: u16 = 1 << $bit;)*
+      $(const $c: u8 = 1 << $bit;)*
       $(#[inline] pub(crate) fn $f(self) -> bool { (self.0 & Self::$c) != 0 })*
       #[inline] pub(crate) fn classify(tag: &str) -> Self { classify_tag(tag) }
     }
@@ -588,7 +588,6 @@ tag_flag_bits!(
   PLAINTEXT = 5 => is_plaintext;
   HTML = 6 => is_html;
   BODY = 7 => is_body;
-  SCRIPT_OR_STYLE = 8 => is_script_or_style;
 );
 
 impl TagFlags {
@@ -603,7 +602,7 @@ fn classify_tag(tag: &str) -> TagFlags {
   if !valid_name(tag) {
     return TagFlags(0);
   }
-  const RAW_TMPL: u16 = TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL;
+  const RAW_TMPL: u8 = TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL;
   let b = tag.as_bytes();
   let extra = match (b.len(), b[0] | 0x20) {
     (2, b'b' | b'h') if (b[1] | 0x20) == b'r' => TagFlags::VOID,
@@ -616,11 +615,9 @@ fn classify_tag(tag: &str) -> TagFlags {
     (4, b'm') if b.eq_ignore_ascii_case(b"math") => TagFlags::SPECIAL_TMPL,
     (4, b'm' | b'l' | b'a' | b'b') if b.eq_ignore_ascii_case(b"meta") || b.eq_ignore_ascii_case(b"link") || b.eq_ignore_ascii_case(b"area") || b.eq_ignore_ascii_case(b"base") => TagFlags::VOID,
     (5, b'i' | b'e' | b't') if b.eq_ignore_ascii_case(b"input") || b.eq_ignore_ascii_case(b"embed") || b.eq_ignore_ascii_case(b"track") => TagFlags::VOID,
-    (5, b's') if b.eq_ignore_ascii_case(b"style") => RAW_TMPL | TagFlags::SCRIPT_OR_STYLE,
-    (5, b't') if b.eq_ignore_ascii_case(b"title") => RAW_TMPL,
+    (5, b't' | b's') if b.eq_ignore_ascii_case(b"title") || b.eq_ignore_ascii_case(b"style") => RAW_TMPL,
     (6, b's') if b.eq_ignore_ascii_case(b"source") => TagFlags::VOID,
-    (6, b's') if b.eq_ignore_ascii_case(b"script") => RAW_TMPL | TagFlags::SCRIPT_OR_STYLE,
-    (6, b'i') if b.eq_ignore_ascii_case(b"iframe") => RAW_TMPL,
+    (6, b's' | b'i') if b.eq_ignore_ascii_case(b"script") || b.eq_ignore_ascii_case(b"iframe") => RAW_TMPL,
     (7, b'n') if b.eq_ignore_ascii_case(b"noembed") => RAW_TMPL,
     (8, b't') if b.eq_ignore_ascii_case(b"template") => TagFlags::SPECIAL_TMPL,
     (8, b't' | b'n') if b.eq_ignore_ascii_case(b"textarea") || b.eq_ignore_ascii_case(b"noframes") || b.eq_ignore_ascii_case(b"noscript") => RAW_TMPL,

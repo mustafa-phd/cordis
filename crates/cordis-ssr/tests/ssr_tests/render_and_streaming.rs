@@ -4654,30 +4654,41 @@ async fn abort_signal_cancels_in_flight_suspense_blocking_and_head_and_invokes_o
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test(start_paused = true)]
 async fn on_error_observer_fires_uniformly_in_fallback_and_strict_modes() {
-  let make_obs = |mode, err_mode| {
-    let obs = Arc::new(Mutex::new(Vec::<SsrError>::new()));
-    let c = Arc::clone(&obs);
-    let opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_streaming_mode(mode).with_error_mode(err_mode).with_on_error(move |e| c.lock().expect("obs lock").push(e.clone()));
-    (obs, opts)
-  };
+  // 1. ErrorMode::Fallback invokes on_error for both default fallback and per-boundary error_fallback across OOO, InOrder, and buffered rendering.
   for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
-    let (observed, opts) = make_obs(mode, ErrorMode::Fallback);
+    let observed = Arc::new(Mutex::new(Vec::<SsrError>::new()));
+    let obs_clone = Arc::clone(&observed);
+    let opts = RenderOptions::new()
+      .with_nonce_policy(NoncePolicy::Disabled)
+      .with_streaming_mode(mode)
+      .with_error_mode(ErrorMode::Fallback)
+      .with_on_error(move |e| obs_clone.lock().expect("obs lock").push(e.clone()));
+
     let page = body_doc([
       try_suspense("load-a", async { Err::<Html, SsrError>(SsrError::Deferred("err-default-fb".into())) }),
       try_suspense_with_fallback("load-b", Some(h("span").text("custom-fb")), async { Err::<Html, SsrError>(SsrError::Deferred("err-custom-fb".into())) }),
       try_blocking_with_fallback(Some(h("em").text("blk-fb")), async { Err::<Html, SsrError>(SsrError::Deferred("err-blocking-fb".into())) }),
     ]);
-    let html = drain_to_string(prepare_stream_with_options(page, opts).await.expect("prepare fallback").into_stream()).await;
+    let prepared = prepare_stream_with_options(page, opts).await.expect("prepare fallback");
+    let html = drain_to_string(prepared.into_stream()).await;
     assert_contains_all(&html, &[FALLBACK, "<span>custom-fb</span>", "<em>blk-fb</em>"]);
-    {
-      let errs = observed.lock().expect("obs lock");
-      assert_eq!(errs.len(), 3, "expected 3 observed errors in {mode:?}: {errs:?}");
-      for m in ["err-default-fb", "err-custom-fb", "err-blocking-fb"] {
-        assert!(errs.contains(&SsrError::Deferred(m.into())));
-      }
-    }
+    let errs = observed.lock().expect("obs lock");
+    assert_eq!(errs.len(), 3, "expected 3 observed errors in {mode:?}: {errs:?}");
+    assert!(errs.contains(&SsrError::Deferred("err-default-fb".into())));
+    assert!(errs.contains(&SsrError::Deferred("err-custom-fb".into())));
+    assert!(errs.contains(&SsrError::Deferred("err-blocking-fb".into())));
+  }
 
-    let (observed, opts) = make_obs(mode, ErrorMode::Strict);
+  // 2. ErrorMode::Strict invokes on_error exactly once when a boundary fails in OOO, InOrder, and render_to_string.
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let observed = Arc::new(Mutex::new(Vec::<SsrError>::new()));
+    let obs_clone = Arc::clone(&observed);
+    let opts = RenderOptions::new()
+      .with_nonce_policy(NoncePolicy::Disabled)
+      .with_streaming_mode(mode)
+      .with_error_mode(ErrorMode::Strict)
+      .with_on_error(move |e| obs_clone.lock().expect("obs lock").push(e.clone()));
+
     let mut stream = render_stream_with_options(body_doc([try_suspense("load", async { Err::<Html, SsrError>(SsrError::Deferred("strict-boom".into())) })]), opts);
     let mut got_err = None;
     while let Some(item) = stream.next().await {
@@ -4689,23 +4700,41 @@ async fn on_error_observer_fires_uniformly_in_fallback_and_strict_modes() {
     assert_eq!(*observed.lock().expect("obs lock"), vec![SsrError::Deferred("strict-boom".into())]);
   }
 
-  let (fb_obs, fb_opts) = make_obs(StreamingMode::OutOfOrder, ErrorMode::Fallback);
-  let out = render_to_string_with_options(body_doc([try_suspense("load", async { Err::<Html, SsrError>(SsrError::Deferred("buf-fb".into())) })]), &fb_opts).await.expect("buffered fallback ok");
-  assert!(out.contains(FALLBACK) && *fb_obs.lock().expect("obs lock") == vec![SsrError::Deferred("buf-fb".into())]);
+  // 3. Buffered render_to_string_with_options invokes on_error in both Fallback and Strict modes.
+  {
+    let fb_obs = Arc::new(Mutex::new(Vec::<SsrError>::new()));
+    let fb_clone = Arc::clone(&fb_obs);
+    let fb_opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_error_mode(ErrorMode::Fallback).with_on_error(move |e| fb_clone.lock().expect("obs lock").push(e.clone()));
+    let out = render_to_string_with_options(body_doc([try_suspense("load", async { Err::<Html, SsrError>(SsrError::Deferred("buf-fb".into())) })]), &fb_opts).await.expect("buffered fallback ok");
+    assert!(out.contains(FALLBACK));
+    assert_eq!(*fb_obs.lock().expect("obs lock"), vec![SsrError::Deferred("buf-fb".into())]);
 
-  let (st_obs, st_opts) = make_obs(StreamingMode::OutOfOrder, ErrorMode::Strict);
-  let err = render_to_string_with_options(body_doc([try_suspense("load", async { Err::<Html, SsrError>(SsrError::Deferred("buf-strict".into())) })]), &st_opts).await.expect_err("buffered strict err");
-  assert_eq!(err, SsrError::Deferred("buf-strict".into()));
-  assert_eq!(*st_obs.lock().expect("obs lock"), vec![SsrError::Deferred("buf-strict".into())]);
+    let st_obs = Arc::new(Mutex::new(Vec::<SsrError>::new()));
+    let st_clone = Arc::clone(&st_obs);
+    let st_opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_error_mode(ErrorMode::Strict).with_on_error(move |e| st_clone.lock().expect("obs lock").push(e.clone()));
+    let err =
+      render_to_string_with_options(body_doc([try_suspense("load", async { Err::<Html, SsrError>(SsrError::Deferred("buf-strict".into())) })]), &st_opts).await.expect_err("buffered strict err");
+    assert_eq!(err, SsrError::Deferred("buf-strict".into()));
+    assert_eq!(*st_obs.lock().expect("obs lock"), vec![SsrError::Deferred("buf-strict".into())]);
+  }
 
-  let (observed, opts) = make_obs(StreamingMode::OutOfOrder, ErrorMode::Fallback);
-  let opts = opts.with_boundary_timeout(Some(Duration::from_millis(5)));
-  let mut rh = RenderHead::new();
-  rh.register_async_fn(|_| async { std::future::pending::<Vec<Html>>().await });
-  assert!(rh.collect_async_with_options(&PageInfo::new("/", "T"), &opts).await.expect("fallback head ok").is_empty());
-  let errs = observed.lock().expect("obs lock");
-  assert_eq!(errs.len(), 1);
-  assert!(matches!(errs[0], SsrError::Timeout(_)));
+  // 4. Async RenderHead hook timeout invokes on_error even in ErrorMode::Fallback.
+  {
+    let observed = Arc::new(Mutex::new(Vec::<SsrError>::new()));
+    let obs_clone = Arc::clone(&observed);
+    let opts = RenderOptions::new()
+      .with_nonce_policy(NoncePolicy::Disabled)
+      .with_error_mode(ErrorMode::Fallback)
+      .with_boundary_timeout(Some(Duration::from_millis(5)))
+      .with_on_error(move |e| obs_clone.lock().expect("obs lock").push(e.clone()));
+    let mut rh = RenderHead::new();
+    rh.register_async_fn(|_| async { std::future::pending::<Vec<Html>>().await });
+    let nodes = rh.collect_async_with_options(&PageInfo::new("/", "T"), &opts).await.expect("fallback head ok");
+    assert!(nodes.is_empty());
+    let errs = observed.lock().expect("obs lock");
+    assert_eq!(errs.len(), 1);
+    assert!(matches!(errs[0], SsrError::Timeout(_)));
+  }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -4736,55 +4765,75 @@ fn abort_signal_deregisters_wakers_on_drop_repoll_and_stream_completion() {
       self.woken.fetch_add(1, Ordering::SeqCst);
     }
   }
-  let poll_fut = |fut: &mut std::pin::Pin<Box<dyn Future<Output = ()> + '_>>, w: Arc<TrackedWake>| {
-    let waker = Waker::from(w);
-    fut.as_mut().poll(&mut Context::from_waker(&waker))
-  };
-  let drain_stream_with = |stream: &mut HtmlStream, w: Arc<TrackedWake>, expect_end: bool| {
-    let waker = Waker::from(w);
-    let mut cx = Context::from_waker(&waker);
-    loop {
-      match stream.as_mut().poll_next(&mut cx) {
-        Poll::Ready(Some(Ok(_))) => continue,
-        Poll::Pending if !expect_end => break,
-        Poll::Ready(None) if expect_end => break,
-        other => panic!("unexpected poll result (expect_end={expect_end}): {other:?}"),
-      }
-    }
-  };
 
-  let (controller, live) = (AbortController::new(), Arc::new(AtomicUsize::new(0)));
+  let controller = AbortController::new();
   let signal = controller.signal();
+  let live = Arc::new(AtomicUsize::new(0));
 
+  // 1. Repeated cancelled() polls & drops must not leak wakers on a long-lived signal.
   for _ in 0..2_000 {
-    let mut fut: std::pin::Pin<Box<dyn Future<Output = ()> + '_>> = Box::pin(signal.cancelled());
-    assert!(matches!(poll_fut(&mut fut, TrackedWake::new(&live)), Poll::Pending));
-    assert_eq!(live.load(Ordering::SeqCst), 1);
+    let mut fut = Box::pin(signal.cancelled());
+    {
+      let w = TrackedWake::new(&live);
+      let waker = Waker::from(w);
+      let mut cx = Context::from_waker(&waker);
+      assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+    }
+    assert_eq!(live.load(Ordering::SeqCst), 1, "waker should be held while future is alive");
     drop(fut);
-    assert_eq!(live.load(Ordering::SeqCst), 0);
+    assert_eq!(live.load(Ordering::SeqCst), 0, "waker must be deregistered immediately on future drop");
   }
 
+  // 2. Re-polling the same cancelled() future with a new waker replaces and drops the old waker.
   {
-    let mut fut: std::pin::Pin<Box<dyn Future<Output = ()> + '_>> = Box::pin(signal.cancelled());
-    let (w1, w2) = (TrackedWake::new(&live), TrackedWake::new(&live));
-    assert!(matches!(poll_fut(&mut fut, Arc::clone(&w1)), Poll::Pending));
+    let mut fut = Box::pin(signal.cancelled());
+    let w1 = TrackedWake::new(&live);
+    {
+      let waker1 = Waker::from(Arc::clone(&w1));
+      let mut cx1 = Context::from_waker(&waker1);
+      assert!(matches!(fut.as_mut().poll(&mut cx1), Poll::Pending));
+    }
     assert_eq!(Arc::strong_count(&w1), 2);
-    assert!(matches!(poll_fut(&mut fut, Arc::clone(&w2)), Poll::Pending));
-    assert_eq!((Arc::strong_count(&w1), Arc::strong_count(&w2)), (1, 2));
+
+    let w2 = TrackedWake::new(&live);
+    {
+      let waker2 = Waker::from(Arc::clone(&w2));
+      let mut cx2 = Context::from_waker(&waker2);
+      assert!(matches!(fut.as_mut().poll(&mut cx2), Poll::Pending));
+    }
+    assert_eq!(Arc::strong_count(&w1), 1, "replaced waker must be dropped immediately");
+    assert_eq!(Arc::strong_count(&w2), 2);
     drop(fut);
-    assert_eq!(Arc::strong_count(&w2), 1);
+    assert_eq!(Arc::strong_count(&w2), 1, "active waker must be dropped on future drop");
   }
   assert_eq!(live.load(Ordering::SeqCst), 0);
 
+  // 3. Dropped pending streams (OOO & InOrder) must deregister both stream and boundary wakers.
   for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
     for _ in 0..64 {
       let opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_streaming_mode(mode).with_abort_signal(signal.clone());
-      let mut stream = render_stream_with_options(body_doc([suspense("loading", std::future::pending::<Html>())]), opts);
-      drain_stream_with(&mut stream, TrackedWake::new(&live), false);
+      let page = body_doc([suspense("loading", std::future::pending::<Html>())]);
+      let mut stream = render_stream_with_options(page, opts);
+      {
+        let w = TrackedWake::new(&live);
+        let waker = Waker::from(w);
+        let mut cx = Context::from_waker(&waker);
+        loop {
+          match stream.as_mut().poll_next(&mut cx) {
+            Poll::Ready(Some(Ok(_))) => continue,
+            Poll::Pending => break,
+            other => panic!("unexpected poll result in {mode:?}: {other:?}"),
+          }
+        }
+      }
       assert_eq!(live.load(Ordering::SeqCst), 1);
       drop(stream);
-      assert_eq!(live.load(Ordering::SeqCst), 0);
+      assert_eq!(live.load(Ordering::SeqCst), 0, "dropping pending {mode:?} stream must release all abort wakers");
     }
+  }
+
+  // 4. Completed streams must deregister wakers when returning Poll::Ready(None), even before drop.
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
     let (release, gate_fut) = make_gate();
     let opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_streaming_mode(mode).with_abort_signal(signal.clone());
     let mut stream = render_stream_with_options(
@@ -4794,21 +4843,55 @@ fn abort_signal_deregisters_wakers_on_drop_repoll_and_stream_completion() {
       })]),
       opts,
     );
-    drain_stream_with(&mut stream, TrackedWake::new(&live), false);
+    {
+      let w = TrackedWake::new(&live);
+      let waker = Waker::from(w);
+      let mut cx = Context::from_waker(&waker);
+      loop {
+        match stream.as_mut().poll_next(&mut cx) {
+          Poll::Ready(Some(Ok(_))) => continue,
+          Poll::Pending => break,
+          other => panic!("unexpected poll result before gate open: {other:?}"),
+        }
+      }
+    }
     assert_eq!(live.load(Ordering::SeqCst), 1);
     release();
-    drain_stream_with(&mut stream, TrackedWake::new(&live), true);
-    assert_eq!(live.load(Ordering::SeqCst), 0);
+    {
+      let w = TrackedWake::new(&live);
+      let waker = Waker::from(w);
+      let mut cx = Context::from_waker(&waker);
+      loop {
+        match stream.as_mut().poll_next(&mut cx) {
+          Poll::Ready(Some(Ok(_))) => continue,
+          Poll::Ready(None) => break,
+          other => panic!("unexpected poll result after gate open: {other:?}"),
+        }
+      }
+    }
+    assert_eq!(live.load(Ordering::SeqCst), 0, "exhausted {mode:?} stream must deregister abort wakers before drop");
+    drop(stream);
   }
 
-  let mut live_fut: std::pin::Pin<Box<dyn Future<Output = ()> + '_>> = Box::pin(signal.cancelled());
+  // 5. Aborting wakes still-live registered futures once and releases their wakers.
+  let mut live_fut = Box::pin(signal.cancelled());
   let w_live = TrackedWake::new(&live);
-  assert!(matches!(poll_fut(&mut live_fut, Arc::clone(&w_live)), Poll::Pending));
+  {
+    let waker = Waker::from(Arc::clone(&w_live));
+    let mut cx = Context::from_waker(&waker);
+    assert!(matches!(live_fut.as_mut().poll(&mut cx), Poll::Pending));
+  }
   assert_eq!(Arc::strong_count(&w_live), 2);
   controller.abort();
-  assert_eq!((w_live.woken.load(Ordering::SeqCst), Arc::strong_count(&w_live)), (1, 1));
-  assert!(matches!(poll_fut(&mut live_fut, Arc::clone(&w_live)), Poll::Ready(())));
-  drop((live_fut, w_live));
+  assert_eq!(w_live.woken.load(Ordering::SeqCst), 1);
+  assert_eq!(Arc::strong_count(&w_live), 1);
+  {
+    let waker = Waker::from(Arc::clone(&w_live));
+    let mut cx = Context::from_waker(&waker);
+    assert!(matches!(live_fut.as_mut().poll(&mut cx), Poll::Ready(())));
+  }
+  drop(live_fut);
+  drop(w_live);
   assert_eq!(live.load(Ordering::SeqCst), 0);
 }
 
