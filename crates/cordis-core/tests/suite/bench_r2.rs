@@ -7,55 +7,14 @@ use std::{
   time::Instant,
 };
 
-use cordis_core::{AsyncCascadeMode, AsyncMode, Component, Context, CoreError, EffectOutput, EventKey, EventOptions, Inject, LruCache, MutAsyncMode, MutSyncMode, Plugin, RealmId, Service, SyncMode};
+use cordis_core::{AsyncCascadeMode, AsyncMode, Component, Context, CoreError, EffectOutput, EventOptions, Inject, LruCache, MutAsyncMode, MutSyncMode, Plugin, RealmId, Service, SyncMode};
 
-struct BenchSyncEv;
-impl EventKey for BenchSyncEv {
-  const NAME: &'static str = "r2/sync";
-  type Mode = SyncMode;
-  type Payload = u64;
-  type Output = ();
-}
-
-struct BenchBailEv;
-impl EventKey for BenchBailEv {
-  const NAME: &'static str = "r2/bail";
-  type Mode = SyncMode;
-  type Payload = u64;
-  type Output = Option<u64>;
-}
-
-struct BenchMutSyncEv;
-impl EventKey for BenchMutSyncEv {
-  const NAME: &'static str = "r2/mut-sync";
-  type Mode = MutSyncMode;
-  type Payload = u64;
-  type Output = ();
-}
-
-struct BenchAsyncEv;
-impl EventKey for BenchAsyncEv {
-  const NAME: &'static str = "r2/async";
-  type Mode = AsyncMode;
-  type Payload = u64;
-  type Output = ();
-}
-
-struct BenchMutAsyncEv;
-impl EventKey for BenchMutAsyncEv {
-  const NAME: &'static str = "r2/mut-async";
-  type Mode = MutAsyncMode;
-  type Payload = u64;
-  type Output = ();
-}
-
-struct BenchCascadeEv;
-impl EventKey for BenchCascadeEv {
-  const NAME: &'static str = "r2/cascade";
-  type Mode = AsyncCascadeMode;
-  type Payload = u64;
-  type Output = u64;
-}
+cordis_core::event_key!(BenchSyncEv => "r2/sync", u64);
+cordis_core::event_key!(BenchBailEv => "r2/bail", SyncMode, u64, Option<u64>);
+cordis_core::event_key!(BenchMutSyncEv => "r2/mut-sync", MutSyncMode, u64);
+cordis_core::event_key!(BenchAsyncEv => "r2/async", AsyncMode, u64);
+cordis_core::event_key!(BenchMutAsyncEv => "r2/mut-async", MutAsyncMode, u64);
+cordis_core::event_key!(BenchCascadeEv => "r2/cascade", AsyncCascadeMode, u64, u64);
 
 struct BenchSvc {
   v: u64,
@@ -737,21 +696,8 @@ fn bench_r2_comprehensive() {
   }
 }
 
-struct BenchWildExactEv;
-impl EventKey for BenchWildExactEv {
-  const NAME: &'static str = "app/click";
-  type Mode = SyncMode;
-  type Payload = u64;
-  type Output = ();
-}
-
-struct BenchWildOnlyEv;
-impl EventKey for BenchWildOnlyEv {
-  const NAME: &'static str = "app/hover";
-  type Mode = SyncMode;
-  type Payload = u64;
-  type Output = ();
-}
+cordis_core::event_key!(BenchWildExactEv => "app/click", u64);
+cordis_core::event_key!(BenchWildOnlyEv => "app/hover", u64);
 
 #[test]
 #[ignore = "wildcard dispatch and O(1) disposal release benchmark harness"]
