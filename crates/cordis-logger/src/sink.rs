@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use cordis_core::lock::lock;
 
-use crate::format::{EncodeScratch, FormatOptions, OutputFormat, encode_record_into};
+use crate::format::{EncodeScratch, FormatOptions, OutputFormat, TimestampFormat, encode_record_into};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::format::{encode_record_append, with_encoded_record};
 use crate::level::{LogLevelFilter, LoggerLevel, lookup_prefix_with_default};
@@ -27,6 +27,7 @@ pub struct ExporterConfig {
   pub levels: Option<HashMap<String, u8>>,
   pub format: OutputFormat,
   pub timestamps: bool,
+  pub timestamp_format: TimestampFormat,
   pub ansi: bool,
   pub queue_capacity: usize,
   pub queue_max_bytes: usize,
@@ -38,6 +39,7 @@ impl Default for ExporterConfig {
       levels: None,
       format: OutputFormat::default(),
       timestamps: true,
+      timestamp_format: TimestampFormat::default(),
       ansi: false,
       queue_capacity: DEFAULT_QUEUE_CAPACITY,
       queue_max_bytes: DEFAULT_QUEUE_MAX_BYTES,
@@ -67,6 +69,10 @@ impl ExporterConfig {
   }
   pub fn with_timestamps(mut self, enabled: bool) -> Self {
     self.timestamps = enabled;
+    self
+  }
+  pub fn with_timestamp_format(mut self, timestamp_format: TimestampFormat) -> Self {
+    self.timestamp_format = timestamp_format;
     self
   }
   pub fn with_ansi(mut self, enabled: bool) -> Self {

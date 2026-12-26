@@ -24,6 +24,16 @@ impl OutputFormat {
   }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[repr(u8)]
+pub enum TimestampFormat {
+  #[default]
+  Iso8601,
+  TimeOnly,
+  EpochMs,
+}
+
 use cordis_integrity::ascii::{DEC_DIGITS_LUT, fmt_i64, fmt_u64};
 
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
@@ -117,78 +127,65 @@ impl<'a> StackBuf<'a> {
   }
 }
 
+trait ByteSink {
+  fn push_byte(&mut self, b: u8);
+  fn extend_bytes(&mut self, s: &[u8]);
+}
+impl ByteSink for Vec<u8> {
+  #[inline(always)]
+  fn push_byte(&mut self, b: u8) {
+    self.push(b);
+  }
+  #[inline(always)]
+  fn extend_bytes(&mut self, s: &[u8]) {
+    self.extend_from_slice(s);
+  }
+}
+impl ByteSink for StackBuf<'_> {
+  #[inline(always)]
+  fn push_byte(&mut self, b: u8) {
+    self.push(b);
+  }
+  #[inline(always)]
+  fn extend_bytes(&mut self, s: &[u8]) {
+    self.extend_from_slice(s);
+  }
+}
+
 #[inline]
-fn push_u64_vec(buf: &mut Vec<u8>, n: u64) {
+fn push_u64<S: ByteSink>(buf: &mut S, n: u64) {
   if n < 10 {
-    buf.push(b'0' + n as u8);
+    buf.push_byte(b'0' + n as u8);
     return;
   }
   if n < 100 {
     let idx = (n as usize) * 2;
-    buf.extend_from_slice(&DEC_DIGITS_LUT[idx..idx + 2]);
+    buf.extend_bytes(&DEC_DIGITS_LUT[idx..idx + 2]);
     return;
   }
   if n < 10_000 {
     let hi = (n / 100) as usize;
     let lo = ((n % 100) as usize) * 2;
     if hi < 10 {
-      buf.extend_from_slice(&[b'0' + hi as u8, DEC_DIGITS_LUT[lo], DEC_DIGITS_LUT[lo + 1]]);
+      buf.extend_bytes(&[b'0' + hi as u8, DEC_DIGITS_LUT[lo], DEC_DIGITS_LUT[lo + 1]]);
     } else {
       let h = hi * 2;
-      buf.extend_from_slice(&[DEC_DIGITS_LUT[h], DEC_DIGITS_LUT[h + 1], DEC_DIGITS_LUT[lo], DEC_DIGITS_LUT[lo + 1]]);
+      buf.extend_bytes(&[DEC_DIGITS_LUT[h], DEC_DIGITS_LUT[h + 1], DEC_DIGITS_LUT[lo], DEC_DIGITS_LUT[lo + 1]]);
     }
     return;
   }
   let mut tmp = [0u8; 20];
-  buf.extend_from_slice(fmt_u64(n, &mut tmp));
+  buf.extend_bytes(fmt_u64(n, &mut tmp));
 }
 
 #[inline]
-fn push_i64_vec(buf: &mut Vec<u8>, n: i64) {
-  if n >= 0 {
-    push_u64_vec(buf, n as u64);
-    return;
-  }
-  let mut tmp = [0u8; 21];
-  buf.extend_from_slice(fmt_i64(n, &mut tmp));
-}
-
-#[cfg(feature = "json")]
-#[inline]
-fn push_u64(buf: &mut StackBuf<'_>, n: u64) {
-  if n < 10 {
-    buf.push(b'0' + n as u8);
-    return;
-  }
-  if n < 100 {
-    let idx = (n as usize) * 2;
-    buf.extend_from_slice(&DEC_DIGITS_LUT[idx..idx + 2]);
-    return;
-  }
-  if n < 10_000 {
-    let hi = (n / 100) as usize;
-    let lo = ((n % 100) as usize) * 2;
-    if hi < 10 {
-      buf.extend_from_slice(&[b'0' + hi as u8, DEC_DIGITS_LUT[lo], DEC_DIGITS_LUT[lo + 1]]);
-    } else {
-      let h = hi * 2;
-      buf.extend_from_slice(&[DEC_DIGITS_LUT[h], DEC_DIGITS_LUT[h + 1], DEC_DIGITS_LUT[lo], DEC_DIGITS_LUT[lo + 1]]);
-    }
-    return;
-  }
-  let mut tmp = [0u8; 20];
-  buf.extend_from_slice(fmt_u64(n, &mut tmp));
-}
-
-#[cfg(feature = "json")]
-#[inline]
-fn push_i64(buf: &mut StackBuf<'_>, n: i64) {
+fn push_i64<S: ByteSink>(buf: &mut S, n: i64) {
   if n >= 0 {
     push_u64(buf, n as u64);
     return;
   }
   let mut tmp = [0u8; 21];
-  buf.extend_from_slice(fmt_i64(n, &mut tmp));
+  buf.extend_bytes(fmt_i64(n, &mut tmp));
 }
 
 #[inline]
@@ -379,8 +376,8 @@ fn push_sanitized_slow(out: &mut Vec<u8>, input: &str, bytes: &[u8], idx: usize,
 fn write_val_pretty(out: &mut Vec<u8>, v: &LogValue) {
   match v {
     LogValue::String(s) => push_sanitized(out, s),
-    LogValue::Int(n) => push_i64_vec(out, *n),
-    LogValue::Uint(n) => push_u64_vec(out, *n),
+    LogValue::Int(n) => push_i64(out, *n),
+    LogValue::Uint(n) => push_u64(out, *n),
     LogValue::Float(f) => {
       let _ = write!(Utf8Buf(out), "{f}");
     }
@@ -390,35 +387,40 @@ fn write_val_pretty(out: &mut Vec<u8>, v: &LogValue) {
 }
 
 #[inline]
-fn write_pretty(scratch: &mut EncodeScratch, msg: &Message, timestamps: bool, ansi: bool) {
+fn write_pretty(scratch: &mut EncodeScratch, msg: &Message, timestamps: bool, timestamp_format: TimestampFormat, ansi: bool) {
   scratch.buf.reserve(64 + msg.name.len() + msg.args.len() * 24 + msg.bindings.len_hint() * 32);
   if timestamps {
     let ts = msg.ts;
-    if !scratch.has_ts || ts != scratch.last_ts {
-      let ms = if scratch.has_ts && ts.wrapping_sub(scratch.last_sec_start) < 1_000 {
-        (ts - scratch.last_sec_start) as u32
-      } else {
-        let day_ms = (ts % 86_400_000) as u32;
-        let (secs, ms) = (day_ms / 1_000, day_ms % 1_000);
-        let (h, m, s) = ((secs / 3_600) as usize, ((secs % 3_600) / 60) as usize, (secs % 60) as usize);
-        let hms = [DEC_DIGITS_LUT[h * 2], DEC_DIGITS_LUT[h * 2 + 1], b':', DEC_DIGITS_LUT[m * 2], DEC_DIGITS_LUT[m * 2 + 1], b':', DEC_DIGITS_LUT[s * 2], DEC_DIGITS_LUT[s * 2 + 1]];
-        scratch.last_ts_plain[..8].copy_from_slice(&hms);
-        scratch.last_ts_ansi[4..12].copy_from_slice(&hms);
-        scratch.last_sec_start = ts - u64::from(ms);
-        scratch.has_ts = true;
-        ms
-      };
-      let ms_hi = b'0' + (ms / 100) as u8;
-      let ms_lo = ((ms % 100) as usize) * 2;
-      let ms_bytes = [ms_hi, DEC_DIGITS_LUT[ms_lo], DEC_DIGITS_LUT[ms_lo + 1]];
-      scratch.last_ts_plain[9..12].copy_from_slice(&ms_bytes);
-      scratch.last_ts_ansi[13..16].copy_from_slice(&ms_bytes);
-      scratch.last_ts = ts;
-    }
-    if ansi {
-      scratch.buf.extend_from_slice(&scratch.last_ts_ansi);
-    } else {
-      scratch.buf.extend_from_slice(&scratch.last_ts_plain);
+    match timestamp_format {
+      TimestampFormat::Iso8601 if scratch.update_civil_ts(ts) => {
+        if ansi {
+          scratch.buf.extend_from_slice(&scratch.last_iso_ansi);
+        } else {
+          scratch.buf.extend_from_slice(&scratch.last_iso_plain);
+        }
+      }
+      TimestampFormat::TimeOnly => {
+        scratch.update_civil_ts(ts);
+        if ansi {
+          scratch.buf.extend_from_slice(b"\x1b[2m");
+          scratch.buf.extend_from_slice(&scratch.last_iso_plain[11..23]);
+          scratch.buf.extend_from_slice(b"\x1b[0m ");
+        } else {
+          scratch.buf.extend_from_slice(&scratch.last_iso_plain[11..23]);
+          scratch.buf.push(b' ');
+        }
+      }
+      TimestampFormat::Iso8601 | TimestampFormat::EpochMs => {
+        let len = scratch.update_epoch_ts(ts);
+        if ansi {
+          scratch.buf.extend_from_slice(b"\x1b[2m");
+          scratch.buf.extend_from_slice(&scratch.last_epoch_ts_buf[..len]);
+          scratch.buf.extend_from_slice(b"\x1b[0m ");
+        } else {
+          scratch.buf.extend_from_slice(&scratch.last_epoch_ts_buf[..len]);
+          scratch.buf.push(b' ');
+        }
+      }
     }
   }
   let out = &mut scratch.buf;
@@ -444,7 +446,7 @@ fn write_pretty(scratch: &mut EncodeScratch, msg: &Message, timestamps: bool, an
 mod json_ser {
   use serde::Serializer as _;
 
-  use super::{HEX_LOWER, StackBuf, Utf8Control, encode_u_brace, match_utf8_control, push_i64, push_u64, swar_json_escape_mask};
+  use super::{HEX_LOWER, StackBuf, TimestampFormat, Utf8Control, encode_u_brace, match_utf8_control, push_i64, push_u64, swar_json_escape_mask};
   use crate::message::{LogValue, Message};
 
   const JSON_ESCAPE_LUT: [u8; 256] = {
@@ -593,22 +595,46 @@ mod json_ser {
     Ok(())
   }
 
-  pub(super) fn write_json_record(scratch: &mut super::EncodeScratch, msg: &Message) -> Result<(), String> {
-    let ts = msg.ts;
-    if !scratch.has_json_ts || ts != scratch.last_json_ts {
-      let mut tmp = [0u8; 20];
-      let slice = super::fmt_u64(ts, &mut tmp);
-      scratch.last_json_ts_buf[..slice.len()].copy_from_slice(slice);
-      scratch.last_json_ts_len = slice.len() as u8;
-      scratch.last_json_ts = ts;
-      scratch.has_json_ts = true;
+  pub(super) fn write_json_record(scratch: &mut super::EncodeScratch, msg: &Message, timestamps: bool, timestamp_format: TimestampFormat) -> Result<(), String> {
+    enum JsonTs {
+      None,
+      Iso,
+      Time,
+      Epoch(usize),
     }
+    let ts_kind = if !timestamps {
+      JsonTs::None
+    } else {
+      match timestamp_format {
+        TimestampFormat::Iso8601 if scratch.update_civil_ts(msg.ts) => JsonTs::Iso,
+        TimestampFormat::TimeOnly => {
+          scratch.update_civil_ts(msg.ts);
+          JsonTs::Time
+        }
+        TimestampFormat::Iso8601 | TimestampFormat::EpochMs => JsonTs::Epoch(scratch.update_epoch_ts(msg.ts)),
+      }
+    };
     let base = scratch.buf.len();
     let mut sb = StackBuf::new(&mut scratch.buf);
     sb.extend_from_slice(b"{\"sn\":");
     push_u64(&mut sb, msg.sn);
-    sb.extend_from_slice(b",\"ts\":");
-    sb.extend_from_slice(&scratch.last_json_ts_buf[..scratch.last_json_ts_len as usize]);
+    match ts_kind {
+      JsonTs::None => {}
+      JsonTs::Iso => {
+        sb.extend_from_slice(b",\"ts\":\"");
+        sb.extend_from_slice(&scratch.last_iso_plain[..24]);
+        sb.push(b'"');
+      }
+      JsonTs::Time => {
+        sb.extend_from_slice(b",\"ts\":\"");
+        sb.extend_from_slice(&scratch.last_iso_plain[11..23]);
+        sb.push(b'"');
+      }
+      JsonTs::Epoch(len) => {
+        sb.extend_from_slice(b",\"ts\":");
+        sb.extend_from_slice(&scratch.last_epoch_ts_buf[..len]);
+      }
+    }
     sb.extend_from_slice(b",\"name\":");
     write_json_str(&mut sb, &msg.name);
     sb.extend_from_slice(b",\"type\":\"");
@@ -732,11 +758,12 @@ fn write_postcard_record(out: &mut Vec<u8>, msg: &Message) -> Result<(), String>
 pub struct FormatOptions {
   pub format: OutputFormat,
   pub timestamps: bool,
+  pub timestamp_format: TimestampFormat,
   pub ansi: bool,
 }
 impl FormatOptions {
   pub const fn from_config(cfg: &ExporterConfig) -> Self {
-    Self { format: cfg.format, timestamps: cfg.timestamps, ansi: cfg.ansi }
+    Self { format: cfg.format, timestamps: cfg.timestamps, timestamp_format: cfg.timestamp_format, ansi: cfg.ansi }
   }
 }
 
@@ -750,19 +777,17 @@ impl fmt::Write for Utf8Buf<'_> {
 
 pub struct EncodeScratch {
   pub(crate) buf: Vec<u8>,
+  last_day: u64,
+  last_day_valid: bool,
   last_sec_start: u64,
   last_ts: u64,
   has_ts: bool,
-  last_ts_plain: [u8; 13],
-  last_ts_ansi: [u8; 21],
-  #[cfg(feature = "json")]
-  last_json_ts: u64,
-  #[cfg(feature = "json")]
-  has_json_ts: bool,
-  #[cfg(feature = "json")]
-  last_json_ts_len: u8,
-  #[cfg(feature = "json")]
-  last_json_ts_buf: [u8; 20],
+  last_iso_plain: [u8; 25],
+  last_iso_ansi: [u8; 33],
+  last_epoch_ts: u64,
+  has_epoch_ts: bool,
+  last_epoch_ts_len: u8,
+  last_epoch_ts_buf: [u8; 20],
 }
 impl Default for EncodeScratch {
   fn default() -> Self {
@@ -773,20 +798,81 @@ impl EncodeScratch {
   const fn new_const() -> Self {
     Self {
       buf: Vec::new(),
+      last_day: u64::MAX,
+      last_day_valid: false,
       last_sec_start: 0,
       last_ts: 0,
       has_ts: false,
-      last_ts_plain: *b"00:00:00.000 ",
-      last_ts_ansi: *b"\x1b[2m00:00:00.000\x1b[0m ",
-      #[cfg(feature = "json")]
-      last_json_ts: 0,
-      #[cfg(feature = "json")]
-      has_json_ts: false,
-      #[cfg(feature = "json")]
-      last_json_ts_len: 0,
-      #[cfg(feature = "json")]
-      last_json_ts_buf: [0u8; 20],
+      last_iso_plain: *b"1970-01-01T00:00:00.000Z ",
+      last_iso_ansi: *b"\x1b[2m1970-01-01T00:00:00.000Z\x1b[0m ",
+      last_epoch_ts: 0,
+      has_epoch_ts: false,
+      last_epoch_ts_len: 0,
+      last_epoch_ts_buf: [0u8; 20],
     }
+  }
+  #[inline]
+  fn update_civil_ts(&mut self, ts: u64) -> bool {
+    if !self.has_ts || ts != self.last_ts {
+      let ms = if self.has_ts && ts.wrapping_sub(self.last_sec_start) < 1_000 {
+        (ts - self.last_sec_start) as u32
+      } else {
+        let day = ts / 86_400_000;
+        if day != self.last_day {
+          let (y, mo, d) = cordis_core::civil_from_days(day as i64);
+          self.last_day = day;
+          if (0..=9999).contains(&y) && (1..=12).contains(&mo) && (1..=31).contains(&d) {
+            let (yh, yl) = (((y / 100) as usize) * 2, ((y % 100) as usize) * 2);
+            let (mi, di) = ((mo as usize) * 2, (d as usize) * 2);
+            let ymd = [
+              DEC_DIGITS_LUT[yh],
+              DEC_DIGITS_LUT[yh + 1],
+              DEC_DIGITS_LUT[yl],
+              DEC_DIGITS_LUT[yl + 1],
+              b'-',
+              DEC_DIGITS_LUT[mi],
+              DEC_DIGITS_LUT[mi + 1],
+              b'-',
+              DEC_DIGITS_LUT[di],
+              DEC_DIGITS_LUT[di + 1],
+            ];
+            self.last_iso_plain[..10].copy_from_slice(&ymd);
+            self.last_iso_ansi[4..14].copy_from_slice(&ymd);
+            self.last_day_valid = true;
+          } else {
+            self.last_day_valid = false;
+          }
+        }
+        let day_ms = (ts % 86_400_000) as u32;
+        let (secs, ms) = (day_ms / 1_000, day_ms % 1_000);
+        let (h, m, s) = ((secs / 3_600) as usize, ((secs % 3_600) / 60) as usize, (secs % 60) as usize);
+        let hms = [DEC_DIGITS_LUT[h * 2], DEC_DIGITS_LUT[h * 2 + 1], b':', DEC_DIGITS_LUT[m * 2], DEC_DIGITS_LUT[m * 2 + 1], b':', DEC_DIGITS_LUT[s * 2], DEC_DIGITS_LUT[s * 2 + 1]];
+        self.last_iso_plain[11..19].copy_from_slice(&hms);
+        self.last_iso_ansi[15..23].copy_from_slice(&hms);
+        self.last_sec_start = ts - u64::from(ms);
+        self.has_ts = true;
+        ms
+      };
+      let ms_hi = b'0' + (ms / 100) as u8;
+      let ms_lo = ((ms % 100) as usize) * 2;
+      let ms_bytes = [ms_hi, DEC_DIGITS_LUT[ms_lo], DEC_DIGITS_LUT[ms_lo + 1]];
+      self.last_iso_plain[20..23].copy_from_slice(&ms_bytes);
+      self.last_iso_ansi[24..27].copy_from_slice(&ms_bytes);
+      self.last_ts = ts;
+    }
+    self.last_day_valid
+  }
+  #[inline]
+  fn update_epoch_ts(&mut self, ts: u64) -> usize {
+    if !self.has_epoch_ts || ts != self.last_epoch_ts {
+      let mut tmp = [0u8; 20];
+      let slice = fmt_u64(ts, &mut tmp);
+      self.last_epoch_ts_buf[..slice.len()].copy_from_slice(slice);
+      self.last_epoch_ts_len = slice.len() as u8;
+      self.last_epoch_ts = ts;
+      self.has_epoch_ts = true;
+    }
+    self.last_epoch_ts_len as usize
   }
   pub fn new(cap: usize) -> Self {
     Self { buf: Vec::with_capacity(cap), ..Self::new_const() }
@@ -827,11 +913,11 @@ pub(crate) fn with_encoded_record<R>(opts: FormatOptions, msg: &Message, f: impl
 pub(crate) fn encode_record_append(opts: FormatOptions, msg: &Message, scratch: &mut EncodeScratch) -> Result<(), String> {
   match opts.format {
     OutputFormat::Pretty => {
-      write_pretty(scratch, msg, opts.timestamps, opts.ansi);
+      write_pretty(scratch, msg, opts.timestamps, opts.timestamp_format, opts.ansi);
     }
     #[cfg(feature = "json")]
     OutputFormat::Json => {
-      json_ser::write_json_record(scratch, msg)?;
+      json_ser::write_json_record(scratch, msg, opts.timestamps, opts.timestamp_format)?;
     }
     #[cfg(not(feature = "json"))]
     OutputFormat::Json => return Err("json output format requires the `json` feature".into()),

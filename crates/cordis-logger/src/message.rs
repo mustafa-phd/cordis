@@ -245,7 +245,7 @@ impl Bindings {
           }
           return Ok(());
         }
-        Self::merge_slices(slice, &self.overlay, f)
+        Self::merge_sorted_iters(slice.iter().map(|(k, v)| (k.as_str(), v)), self.overlay.iter().map(|(k, v)| (k.as_str(), v)), f)
       }
       BindingsParent::Map(map) => {
         if self.overlay.is_empty() {
@@ -254,71 +254,43 @@ impl Bindings {
           }
           return Ok(());
         }
-        Self::merge_map_slice(map, &self.overlay, f)
+        Self::merge_sorted_iters(map.iter().map(|(k, v)| (k.as_str(), v)), self.overlay.iter().map(|(k, v)| (k.as_str(), v)), f)
       }
     }
   }
-  fn merge_slices<E>(parent: &[(String, LogValue)], overlay: &[(String, LogValue)], mut f: impl FnMut(&str, &LogValue) -> Result<(), E>) -> Result<(), E> {
-    let (mut pi, mut oi) = (0usize, 0usize);
-    while pi < parent.len() && oi < overlay.len() {
-      let (pk, pv) = (&parent[pi].0, &parent[pi].1);
-      let (ok, ov) = (&overlay[oi].0, &overlay[oi].1);
-      match pk.as_str().cmp(ok.as_str()) {
-        std::cmp::Ordering::Less => {
-          f(pk.as_str(), pv)?;
-          pi += 1;
-        }
-        std::cmp::Ordering::Greater => {
-          f(ok.as_str(), ov)?;
-          oi += 1;
-        }
-        std::cmp::Ordering::Equal => {
-          f(ok.as_str(), ov)?;
-          pi += 1;
-          oi += 1;
-        }
-      }
-    }
-    for (k, v) in &parent[pi..] {
-      f(k.as_str(), v)?;
-    }
-    for (k, v) in &overlay[oi..] {
-      f(k.as_str(), v)?;
-    }
-    Ok(())
-  }
-  fn merge_map_slice<E>(parent: &BTreeMap<String, LogValue>, overlay: &[(String, LogValue)], mut f: impl FnMut(&str, &LogValue) -> Result<(), E>) -> Result<(), E> {
-    let mut p_iter = parent.iter();
-    let mut o_iter = overlay.iter();
+  #[inline]
+  fn merge_sorted_iters<'a, E>(
+    mut p_iter: impl Iterator<Item = (&'a str, &'a LogValue)>, mut o_iter: impl Iterator<Item = (&'a str, &'a LogValue)>, mut f: impl FnMut(&str, &LogValue) -> Result<(), E>,
+  ) -> Result<(), E> {
     let mut p_cur = p_iter.next();
     let mut o_cur = o_iter.next();
     while let (Some((pk, pv)), Some((ok, ov))) = (p_cur, o_cur) {
-      match pk.as_str().cmp(ok.as_str()) {
+      match pk.cmp(ok) {
         std::cmp::Ordering::Less => {
-          f(pk.as_str(), pv)?;
+          f(pk, pv)?;
           p_cur = p_iter.next();
         }
         std::cmp::Ordering::Greater => {
-          f(ok.as_str(), ov)?;
+          f(ok, ov)?;
           o_cur = o_iter.next();
         }
         std::cmp::Ordering::Equal => {
-          f(ok.as_str(), ov)?;
+          f(ok, ov)?;
           p_cur = p_iter.next();
           o_cur = o_iter.next();
         }
       }
     }
     if let Some((pk, pv)) = p_cur {
-      f(pk.as_str(), pv)?;
+      f(pk, pv)?;
       for (k, v) in p_iter {
-        f(k.as_str(), v)?;
+        f(k, v)?;
       }
     }
     if let Some((ok, ov)) = o_cur {
-      f(ok.as_str(), ov)?;
+      f(ok, ov)?;
       for (k, v) in o_iter {
-        f(k.as_str(), v)?;
+        f(k, v)?;
       }
     }
     Ok(())
