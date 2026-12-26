@@ -58,9 +58,8 @@ async fn render_mounted<T: Send + 'static>(
   let render_timeout = t.render_timeout().unwrap_or(TEMPLATE_RENDER_TIMEOUT);
   let cancel_bg = Arc::clone(cancel);
   let task = tokio::task::spawn_blocking(move || {
-    let entry = t.resolve_for_render(&resolved.0, resolved.1.as_deref())?;
-    let rc = t.build_render_context_for_entry(&entry)?.with_cancel_flag(cancel_bg);
-    Ok((render(&entry.tpl, &rc)?, rc.options, permit))
+    let (tpl, rc) = t.resolve_with_context(&resolved.0, resolved.1.as_deref(), cancel_bg)?;
+    Ok((render(&tpl, &rc)?, rc.options, permit))
   });
   match tokio::time::timeout(render_timeout, task).await {
     Ok(Ok(Ok(v))) => Ok(v),
@@ -87,12 +86,7 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
       let permit = t.acquire_render_permit().await.map_err(|err| HttpError::new(503, Some("Service Unavailable")).with_code(err.redacted_message()).with_header("retry-after", "1"))?;
       let props = f(&req);
       let internal = |e: TemplateError| ServerError::internal(e.redacted_message());
-      if !stream
-        && let Some(entry) = t.get_cached_for_render(&resolved.0, resolved.1.as_deref())
-        && entry.is_inline_safe()
-        && let Some(html) = t.render_entry_inline(&entry, &props).map_err(internal)?
-      {
-        let opts = t.request_render_options().map_err(internal)?;
+      if !stream && let Some((html, opts)) = t.try_render_inline(&resolved.0, resolved.1.as_deref(), &props).map_err(internal)? {
         drop(permit);
         res.set_html_with_options(html, &opts);
         return Ok(None);

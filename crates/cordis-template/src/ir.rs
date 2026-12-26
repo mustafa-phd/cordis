@@ -301,16 +301,22 @@ pub(crate) enum ExprInstr {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct BlockBatch {
-  pub(crate) static_fuel: u32,
-  pub(crate) static_bytes: u32,
-  pub(crate) max_depth: u16,
-  pub(crate) straight_line: bool,
+  static_fuel: u32,
+  static_bytes: u32,
+  max_depth: u16,
+  straight_line: bool,
+}
+impl BlockBatch {
+  #[inline]
+  pub fn parts(self) -> (u32, u32, u16, bool) {
+    (self.static_fuel, self.static_bytes, self.max_depth, self.straight_line)
+  }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct BatchSeg {
-  pub(crate) range: OpRange,
-  pub(crate) batch: BlockBatch,
+struct BatchSeg {
+  range: OpRange,
+  batch: BlockBatch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,51 +362,51 @@ pub(crate) enum ExecOp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TernaryFieldExec {
-  pub(crate) slot: u32,
-  pub(crate) field: StrSpan,
-  pub(crate) then_prog: u32,
-  pub(crate) else_prog: u32,
-  pub(crate) then_str: StrSpan,
-  pub(crate) else_str: StrSpan,
-  pub(crate) has_pre_rendered: bool,
-  pub(crate) ctx: WriteCtx,
-  pub(crate) span: u32,
+struct TernaryFieldExec {
+  slot: u32,
+  field: StrSpan,
+  then_prog: u32,
+  else_prog: u32,
+  then_str: StrSpan,
+  else_str: StrSpan,
+  has_pre_rendered: bool,
+  ctx: WriteCtx,
+  span: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CondExec {
-  pub(crate) branches: Vec<(u32, u32, OpRange)>,
-  pub(crate) else_range: OpRange,
-  pub(crate) default_span: u32,
+struct CondExec {
+  branches: Vec<(u32, u32, OpRange)>,
+  else_range: OpRange,
+  default_span: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LoopExec {
-  pub(crate) iterable_prog: u32,
-  pub(crate) item_slot: u32,
-  pub(crate) index_slot: u32,
-  pub(crate) has_index: bool,
-  pub(crate) span: u32,
-  pub(crate) body: OpRange,
-  pub(crate) else_range: OpRange,
-  pub(crate) est_body_bytes: u32,
-  pub(crate) batch: BlockBatch,
+struct LoopExec {
+  iterable_prog: u32,
+  item_slot: u32,
+  index_slot: u32,
+  has_index: bool,
+  span: u32,
+  body: OpRange,
+  else_range: OpRange,
+  est_body_bytes: u32,
+  batch: BlockBatch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SanitizedExec {
-  pub(crate) kind: SanitizedAttrKind,
-  pub(crate) parts: OpRange,
-  pub(crate) span: u32,
+struct SanitizedExec {
+  kind: SanitizedAttrKind,
+  parts: OpRange,
+  span: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct GuardedExec {
-  pub(crate) prefix: StrSpan,
-  pub(crate) quote: char,
-  pub(crate) parts: OpRange,
-  pub(crate) span: u32,
+struct GuardedExec {
+  prefix: StrSpan,
+  quote: char,
+  parts: OpRange,
+  span: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -410,18 +416,24 @@ pub(crate) enum GuardedTarget {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct GuardedExprExec {
-  pub(crate) prefix_quote: StrSpan,
-  pub(crate) quote: char,
-  pub(crate) target: GuardedTarget,
-  pub(crate) span: u32,
+struct GuardedExprExec {
+  prefix_quote: StrSpan,
+  quote: char,
+  target: GuardedTarget,
+  span: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SlotExec {
-  pub(crate) name: StrSpan,
-  pub(crate) has_name: bool,
-  pub(crate) fallback: OpRange,
+struct SlotExec {
+  name: StrSpan,
+  has_name: bool,
+  fallback: OpRange,
+}
+impl SlotExec {
+  #[inline]
+  fn parts(self) -> (Option<StrSpan>, OpRange) {
+    (self.has_name.then_some(self.name), self.fallback)
+  }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -433,67 +445,143 @@ pub(crate) enum FastPropArg {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ComponentSlot {
-  pub(crate) name: StrSpan,
-  pub(crate) range: OpRange,
-  pub(crate) batch: BlockBatch,
+  name: StrSpan,
+  range: OpRange,
+  batch: BlockBatch,
+}
+impl ComponentSlot {
+  #[inline]
+  pub fn parts(self) -> (StrSpan, OpRange, BlockBatch) {
+    (self.name, self.range, self.batch)
+  }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ComponentExec {
-  pub(crate) name: StrSpan,
-  pub(crate) props: Vec<(StrSpan, FastPropArg)>,
-  pub(crate) slots: Vec<ComponentSlot>,
-  pub(crate) has_dup_props: bool,
-  pub(crate) has_props_key: bool,
+  name: StrSpan,
+  props: Vec<(StrSpan, FastPropArg)>,
+  slots: Vec<ComponentSlot>,
+  has_dup_props: bool,
+  has_props_key: bool,
+}
+impl ComponentExec {
+  #[inline]
+  #[allow(clippy::type_complexity)]
+  pub fn parts(&self) -> (StrSpan, &[(StrSpan, FastPropArg)], &[ComponentSlot], bool, bool) {
+    (self.name, &self.props, &self.slots, self.has_dup_props, self.has_props_key)
+  }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct ExecProgram {
   pool: String,
-  pub(crate) prop_names: Vec<StrSpan>,
+  prop_names: Vec<StrSpan>,
   prop_index: Option<HashMap<String, u32>>,
-  pub(crate) consts: Vec<TemplateValue>,
+  consts: Vec<TemplateValue>,
   spans: Vec<SourceSpan>,
   ops: Vec<ExecOp>,
   expr_instrs: Vec<ExprInstr>,
   expr_progs: Vec<ExprProg>,
-  pub(crate) fm_bindings: Vec<(u32, u32, u32)>,
-  pub(crate) root_range: OpRange,
-  pub(crate) root_batch: BlockBatch,
-  pub(crate) max_slots: u32,
-  pub(crate) single_use_slots: bool,
-  pub(crate) batches: Vec<BatchSeg>,
-  pub(crate) ternaries: Vec<TernaryFieldExec>,
-  pub(crate) conds: Vec<CondExec>,
-  pub(crate) loops: Vec<LoopExec>,
-  pub(crate) sanitized: Vec<SanitizedExec>,
-  pub(crate) guarded: Vec<GuardedExec>,
-  pub(crate) guarded_exprs: Vec<GuardedExprExec>,
-  pub(crate) slots: Vec<SlotExec>,
-  pub(crate) components: Vec<ComponentExec>,
+  fm_bindings: Vec<(u32, u32, u32)>,
+  root_range: OpRange,
+  root_batch: BlockBatch,
+  max_slots: u32,
+  single_use_slots: bool,
+  batches: Vec<BatchSeg>,
+  ternaries: Vec<TernaryFieldExec>,
+  conds: Vec<CondExec>,
+  loops: Vec<LoopExec>,
+  sanitized: Vec<SanitizedExec>,
+  guarded: Vec<GuardedExec>,
+  guarded_exprs: Vec<GuardedExprExec>,
+  slots: Vec<SlotExec>,
+  components: Vec<ComponentExec>,
 }
 
 impl ExecProgram {
   #[inline]
-  pub(crate) fn pool_str(&self, (off, len): StrSpan) -> &str {
+  pub fn pool_str(&self, (off, len): StrSpan) -> &str {
     &self.pool[off as usize..off as usize + len as usize]
   }
   #[inline]
-  pub(crate) fn prop_name(&self, prop_id: u32) -> &str {
+  pub fn prop_name(&self, prop_id: u32) -> &str {
     self.pool_str(self.prop_names[prop_id as usize])
   }
   #[inline]
-  pub(crate) fn span(&self, idx: u32) -> SourceSpan {
+  pub fn prop_names(&self) -> &[StrSpan] {
+    &self.prop_names
+  }
+  #[inline]
+  pub fn const_val(&self, idx: u32) -> &TemplateValue {
+    &self.consts[idx as usize]
+  }
+  #[inline]
+  pub fn fm_bindings(&self) -> &[(u32, u32, u32)] {
+    &self.fm_bindings
+  }
+  #[inline]
+  pub fn root(&self) -> (OpRange, BlockBatch, u32, bool) {
+    (self.root_range, self.root_batch, self.max_slots, self.single_use_slots)
+  }
+  #[inline]
+  pub fn span(&self, idx: u32) -> SourceSpan {
     self.spans.get(idx as usize).copied().unwrap_or_default()
   }
   #[inline]
-  pub(crate) fn ops_slice(&self, (start, end): OpRange) -> &[ExecOp] {
+  pub fn ops_slice(&self, (start, end): OpRange) -> &[ExecOp] {
     &self.ops[start as usize..end as usize]
   }
   #[inline]
-  pub(crate) fn expr_prog(&self, idx: u32) -> (&[ExprInstr], u32, u16, u16) {
+  pub fn expr_prog(&self, idx: u32) -> (&[ExprInstr], u32, u16, u16) {
     let ep = self.expr_progs[idx as usize];
     (&self.expr_instrs[ep.range.0 as usize..ep.range.1 as usize], ep.static_fuel, ep.max_depth, ep.max_stack)
+  }
+  #[inline]
+  pub fn batch(&self, idx: u32) -> (OpRange, BlockBatch) {
+    let s = self.batches[idx as usize];
+    (s.range, s.batch)
+  }
+  #[inline]
+  pub fn ternary(&self, idx: u32) -> (u32, StrSpan, u32, u32, StrSpan, StrSpan, bool, WriteCtx, u32) {
+    let t = self.ternaries[idx as usize];
+    (t.slot, t.field, t.then_prog, t.else_prog, t.then_str, t.else_str, t.has_pre_rendered, t.ctx, t.span)
+  }
+  #[inline]
+  pub fn cond(&self, idx: u32) -> (&[(u32, u32, OpRange)], OpRange, u32) {
+    let c = &self.conds[idx as usize];
+    (&c.branches, c.else_range, c.default_span)
+  }
+  #[inline]
+  pub fn loop_exec(&self, idx: u32) -> (u32, u32, Option<u32>, u32, OpRange, OpRange, u32, BlockBatch) {
+    let lp = self.loops[idx as usize];
+    (lp.iterable_prog, lp.item_slot, lp.has_index.then_some(lp.index_slot), lp.span, lp.body, lp.else_range, lp.est_body_bytes, lp.batch)
+  }
+  #[inline]
+  pub fn sanitized(&self, idx: u32) -> (SanitizedAttrKind, OpRange, u32) {
+    let s = self.sanitized[idx as usize];
+    (s.kind, s.parts, s.span)
+  }
+  #[inline]
+  pub fn guarded(&self, idx: u32) -> (StrSpan, char, OpRange, u32) {
+    let g = self.guarded[idx as usize];
+    (g.prefix, g.quote, g.parts, g.span)
+  }
+  #[inline]
+  pub fn guarded_expr(&self, idx: u32) -> (StrSpan, char, GuardedTarget, u32) {
+    let g = self.guarded_exprs[idx as usize];
+    (g.prefix_quote, g.quote, g.target, g.span)
+  }
+  #[inline]
+  pub fn slot(&self, idx: u32) -> (Option<StrSpan>, OpRange) {
+    self.slots[idx as usize].parts()
+  }
+  #[inline]
+  pub fn slot_count(&self) -> usize {
+    self.slots.len()
+  }
+  #[inline]
+  pub fn components(&self) -> &[ComponentExec] {
+    &self.components
   }
   fn build(frontmatter: Option<&Frontmatter>, exprs: &[ExprNode], root_ops: &[IrOp], fm_slots: u32, est_pool: usize, est_ops: usize) -> Result<Self, TemplateError> {
     let mut prog = Self { pool: String::with_capacity(est_pool), spans: vec![SourceSpan::default()], ops: Vec::with_capacity(est_ops), max_slots: fm_slots, ..Self::default() };

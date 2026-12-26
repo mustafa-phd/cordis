@@ -1286,3 +1286,112 @@ async fn zero_and_single_slot_fast_paths_honor_abort_signal_and_on_error() {
     assert_eq!(*seen.lock().unwrap(), vec![true]);
   }
 }
+
+#[tokio::test]
+async fn differential_sanitization_matches_cordis_ssr_on_blocked_invalid_and_style_lt() {
+  use cordis_ssr::{AttrKind, classify_attr, h, render_to_string as ssr_render_to_string, sanitize_style_attr};
+
+  // 1. Blocked prefixes (on*, srcdoc, data-cordis*) are stripped identically in both crates.
+  for attr in ["onclick", "ONERROR", "srcdoc", "SRCDOC", "data-cordis", "data-cordis-id", "DATA-CORDIS-ISLAND"] {
+    assert_eq!(classify_attr(attr), AttrKind::Blocked);
+    let ssr_html = ssr_render_to_string(h("div").attr(attr, "x")).await;
+    let tpl_static = render_to_string(&compile(&format!("<div {attr}=\"x\"></div>")), &HashMap::new(), &RenderContext::new()).unwrap();
+    let mut props = HashMap::new();
+    props.insert("v".into(), TemplateValue::String("x".into()));
+    let tpl_dynamic = render_to_string(&compile(&format!("<div {attr}={{v}}></div>")), &props, &RenderContext::new()).unwrap();
+    assert_eq!(ssr_html, "<div></div>");
+    assert_eq!(tpl_static, ssr_html, "static blocked attr {attr:?} diverged from cordis-ssr");
+    assert_eq!(tpl_dynamic, ssr_html, "dynamic blocked attr {attr:?} diverged from cordis-ssr");
+  }
+
+  // 2. Style values containing `<` are rejected identically in cordis-ssr and cordis-template (static & dynamic).
+  for bad_style in ["color:red;<", "color:red; content:'<'", "color:blue;</style><script>alert(1)</script>", "<"] {
+    assert_eq!(sanitize_style_attr(bad_style), None);
+    let ssr_html = ssr_render_to_string(h("div").attr("style", bad_style)).await;
+    assert_eq!(ssr_html, "<div></div>");
+    let mut props = HashMap::new();
+    props.insert("s".into(), TemplateValue::String(bad_style.into()));
+    let tpl_dyn = render_to_string(&compile("<div style={s}></div>"), &props, &RenderContext::new()).unwrap();
+    assert_eq!(tpl_dyn, "<div style=\"\"></div>", "dynamic style with `<` must sanitize to empty: {bad_style:?}");
+    let tpl_static = render_to_string(&compile(&format!("<div style=\"{bad_style}\"></div>")), &HashMap::new(), &RenderContext::new()).unwrap();
+    assert_eq!(tpl_static, "<div style=\"\"></div>", "static style with `<` must sanitize to empty: {bad_style:?}");
+  }
+
+  // 3. Invalid attribute names are classified as Blocked by cordis-ssr and never emitted as valid attributes.
+  for bad_name in ["", "bad name", "bad=name", "bad>name", "bad\"name", "bad'name", "bad/name"] {
+    assert_eq!(classify_attr(bad_name), AttrKind::Blocked);
+    assert_eq!(ssr_render_to_string(h("div").attr(bad_name, "x")).await, "<div></div>");
+  }
+}
+
+#[tokio::test]
+async fn single_slot_boundary_timeout_and_stream_options_regression() {
+  use cordis_ssr::{AbortController, ErrorMode, RenderOptions, SsrError};
+  use futures_util::StreamExt as _;
+  use std::sync::{Arc, Mutex};
+
+  // 1. 1-slot render_to_string_async: boundary_timeout(0) on a pending slot invokes on_error in both Fallback and Strict modes.
+  for mode in [ErrorMode::Fallback, ErrorMode::Strict] {
+    let seen = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let seen_cb = Arc::clone(&seen);
+    let ctx = RenderContext::new()
+      .with_options(
+        RenderOptions::new()
+          .with_error_mode(mode)
+          .with_boundary_timeout(Some(std::time::Duration::ZERO))
+          .with_render_timeout(None)
+          .with_on_error(move |e| seen_cb.lock().unwrap().push(matches!(e, SsrError::Timeout(_)))),
+      )
+      .with_async_slot("main", || async { std::future::pending::<Result<String, TemplateError>>().await });
+    let res = render_to_string_async(&compile("<div><slot name=\"main\">fb</slot></div>"), &HashMap::new(), &ctx).await;
+    if mode == ErrorMode::Fallback {
+      assert_eq!(res.unwrap(), "<div>fb</div>");
+    } else {
+      assert!(matches!(res, Err(TemplateError::Render(ref m)) if m.contains("timed out")), "got {res:?}");
+    }
+    assert_eq!(*seen.lock().unwrap(), vec![true]);
+  }
+
+  // 2. 1-slot render_stream: AbortSignal and boundary_timeout(0) honor on_error identically to cordis-ssr.
+  {
+    let ac = AbortController::new();
+    ac.abort();
+    let seen = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let seen_cb = Arc::clone(&seen);
+    let ctx = RenderContext::new()
+      .with_options(RenderOptions::new().with_abort_signal(ac.signal()).with_on_error(move |e| seen_cb.lock().unwrap().push(matches!(e, SsrError::Aborted))))
+      .with_async_slot("main", || async { Ok("<p>ok</p>".to_owned()) });
+    let mut stream = render_stream(&compile("<div><slot name=\"main\">fb</slot></div>"), &HashMap::new(), &ctx).unwrap();
+    let mut saw_abort = false;
+    while let Some(item) = stream.next().await {
+      if matches!(item, Err(TemplateError::Render(ref m)) if m.contains("abort")) {
+        saw_abort = true;
+        break;
+      }
+    }
+    assert!(saw_abort);
+    assert_eq!(*seen.lock().unwrap(), vec![true]);
+  }
+
+  {
+    let seen = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let seen_cb = Arc::clone(&seen);
+    let ctx = RenderContext::new()
+      .with_options(
+        RenderOptions::new()
+          .with_nonce_policy(cordis_ssr::NoncePolicy::Disabled)
+          .with_error_mode(ErrorMode::Strict)
+          .with_boundary_timeout(Some(std::time::Duration::ZERO))
+          .with_render_timeout(None)
+          .with_on_error(move |e| seen_cb.lock().unwrap().push(matches!(e, SsrError::Timeout(_)))),
+      )
+      .with_async_slot("main", || async { std::future::pending::<Result<String, TemplateError>>().await });
+    let mut stream = render_stream(&compile("<div><slot name=\"main\">fb</slot></div>"), &HashMap::new(), &ctx).unwrap();
+    let mut items = Vec::new();
+    while let Some(item) = stream.next().await {
+      items.push(item);
+    }
+    assert!(items.iter().any(|item| matches!(item, Err(TemplateError::Render(m)) if m.contains("timed out") || m.contains("timeout"))), "expected timeout error, got {items:?}");
+    assert_eq!(*seen.lock().unwrap(), vec![true]);
+  }
+}

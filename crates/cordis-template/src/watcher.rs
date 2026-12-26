@@ -135,7 +135,7 @@ impl TemplateWatcher {
       let alt_canon = canon_ref.zip(rel_path.as_deref()).filter(|(c, _)| !path.starts_with(c)).map(|(c, rp)| normalize_path(&c.join(rp)));
       let keys = [Some(path.as_path()), alt_raw.as_deref(), alt_canon.as_deref(), rel_path.as_deref()];
       let evict_if_dir = |non_empty: bool| {
-        let has = lock::read(&cache).has_dir_prefixes(&keys);
+        let has = lock::read(&cache).has_dir_prefixes(&keys, false);
         has.then(|| lock::write(&cache).evict_dir_prefixes(&keys, false)).filter(|e| !non_empty || !e.is_empty())
       };
       let is_tpl = is_template_path(&path);
@@ -155,7 +155,7 @@ impl TemplateWatcher {
         WatchEventKind::Any if is_tpl => Some(if evict_on_modify {
           let mut c = lock::write(&cache);
           let mut evicted = c.evict_paths(&keys);
-          if c.has_strict_dir_prefixes(&keys) {
+          if c.has_dir_prefixes(&keys, true) {
             evicted.extend(c.evict_dir_prefixes(&keys, false));
           }
           evicted
@@ -168,7 +168,7 @@ impl TemplateWatcher {
           if evict_on_modify {
             evict_if_dir(true)
           } else {
-            lock::read(&cache).has_dir_prefixes(&keys).then(Vec::new)
+            lock::read(&cache).has_dir_prefixes(&keys, false).then(Vec::new)
           }
         }
         _ => None,

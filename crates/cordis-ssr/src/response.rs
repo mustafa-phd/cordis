@@ -607,10 +607,14 @@ impl RenderOptions {
     self
   }
   #[inline]
-  pub(crate) fn notify_error(&self, err: &SsrError) {
+  pub fn notify_error(&self, err: &SsrError) {
     if let Some(cb) = &self.on_error {
       cb(err);
     }
+  }
+  /// Awaits a single boundary future honoring `boundary_timeout`, `render_timeout`, and `abort_signal`.
+  pub async fn await_boundary<T, F: Future<Output = Result<T, SsrError>>>(&self, fut: F) -> Result<T, SsrError> {
+    await_timeout(fut, self.boundary_timeout, self.render_timeout, "boundary", 0, self.abort_signal.clone()).await
   }
   /// Switches `streaming_mode` to [`StreamingMode::InOrder`] when `user_agent` identifies
   /// an HTML-limited search crawler or social/link-preview bot, preserving the configured

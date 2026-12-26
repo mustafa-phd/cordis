@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 
 use cordis_integrity::Blake3Hash;
 use cordis_ssr::{
-  AttrScanError, CloseTagScan, HtmlAttr, TagOpenError, TemplateValue, decode_entities, find_byte, find_byte2, find_byte3, find_closing_brace, find_raw_tag_close, html_tag_name_len,
-  is_blocked_fragment_id, is_raw_text_tag, is_void_tag, scan_close_tag, scan_close_tag_exact, scan_close_tag_exact_status, scan_close_tag_status, scan_html_attr_with, scan_markup_decl,
-  scan_tag_open_with, scan_unquoted_bytes, write_escaped_attr,
+  AttrKind, AttrScanError, CloseTagScan, HtmlAttr, TagOpenError, TemplateValue, classify_attr, decode_entities, find_byte, find_byte2, find_byte3, find_closing_brace, find_raw_tag_close,
+  html_tag_name_len, is_blocked_fragment_id, is_raw_text_tag, is_void_tag, scan_close_tag, scan_close_tag_exact, scan_close_tag_exact_status, scan_close_tag_status, scan_html_attr_with,
+  scan_markup_decl, scan_tag_open_with, scan_unquoted_bytes, visit_sanitized_srcset_attr, visit_sanitized_style_attr, visit_sanitized_url_attr, write_escaped_attr,
 };
 
 use crate::error::{SourceSpan, TemplateError};
@@ -14,7 +14,6 @@ use crate::expr::{ScopeTable, compile_expr_into, compile_frontmatter_into, trim_
 use crate::ir::{
   CompiledTemplate, DEFAULT_MAX_SOURCE_BYTES, DEFAULT_SLOT, EscapeContext, ExprId, ExprNode, IrOp, MAX_EXEC_BUILD_DEPTH, PropArg, PropSchema, SanitizedAttrKind, VmLimits, compute_template_hash,
 };
-use crate::render::{AttrPolicy, classify_html_attr, write_sanitized_attr_value};
 
 #[allow(clippy::type_complexity)]
 fn split_frontmatter_with_offset(src: &str) -> Result<(Option<(&str, usize)>, &str, usize), TemplateError> {
@@ -567,32 +566,34 @@ impl<'a> Scanner<'a, '_> {
         _ => unreachable!(),
       })
     };
-    match classify_html_attr(attr.name) {
-      AttrPolicy::Strip => {
+    let emit_quoted = |out: &mut String, val_start: usize, q: char, write_val: &mut dyn FnMut(&mut String)| {
+      push_raw(out, val_start);
+      out.push(q);
+      write_val(out);
+      out.push(q);
+    };
+    match classify_attr(attr.name) {
+      AttrKind::Blocked => {
         if has_braces && let Some((_, _, rs, re)) = attr.val {
           let _ = self.scan_sub_range(rs, re, EscapeContext::AttrQuoted)?;
         }
         Ok(true)
       }
-      AttrPolicy::DomId => {
+      AttrKind::DomId => {
         let Some((val_start, quoted, rs, re)) = attr.val else { return Ok(true) };
+        let q = quoted.unwrap_or('"');
         if !has_braces {
           let Some(decoded) = decode_dom_id_attr(&src[rs..re]) else { return Ok(true) };
           if is_blocked_fragment_id(&decoded) {
             return Ok(true);
           }
           if matches!(decoded, Cow::Owned(_)) {
-            let q = quoted.unwrap_or('"');
-            push_raw(lit, val_start);
-            lit.push(q);
-            write_escaped_attr(&decoded, lit);
-            lit.push(q);
+            emit_quoted(lit, val_start, q, &mut |out| write_escaped_attr(&decoded, out));
           } else {
             push_raw(lit, self.i);
           }
           return Ok(false);
         }
-        let q = quoted.unwrap_or('"');
         let parts = if let Some((expr, span)) = self.try_single_attr_expr(rs, re)? {
           vec![IrOp::TextExpr { expr, span, context: EscapeContext::AttrQuoted }]
         } else {
@@ -601,10 +602,7 @@ impl<'a> Scanner<'a, '_> {
             if is_blocked_fragment_id(&combined) {
               return Ok(true);
             }
-            push_raw(lit, val_start);
-            lit.push(q);
-            write_escaped_attr(&combined, lit);
-            lit.push(q);
+            emit_quoted(lit, val_start, q, &mut |out| write_escaped_attr(&combined, out));
             return Ok(false);
           }
           decode_static(&mut parts);
@@ -616,64 +614,63 @@ impl<'a> Scanner<'a, '_> {
         ops.push(IrOp::GuardedAttr { prefix, quote: q, parts, span: self.sp(rs) });
         Ok(true)
       }
-      AttrPolicy::Sanitize(kind) => {
+      kind @ (AttrKind::Url | AttrKind::Srcset | AttrKind::Style) => {
         let Some((val_start, quoted, rs, re)) = attr.val else {
           push_raw(lit, self.i);
           return Ok(false);
+        };
+        let (skind, ctx) = match kind {
+          AttrKind::Url => (SanitizedAttrKind::Url, EscapeContext::UrlAttr),
+          AttrKind::Srcset => (SanitizedAttrKind::Srcset, EscapeContext::SrcsetAttr),
+          _ => (SanitizedAttrKind::Style, EscapeContext::StyleAttr),
         };
         let q = quoted.unwrap_or('"');
         push_raw(lit, val_start);
         lit.push(q);
         if !has_braces {
-          write_sanitized_attr_value(&decode_entities(&src[rs..re]), kind, lit);
+          write_sanitized_attr(&decode_entities(&src[rs..re]), skind, lit);
+        } else if let Some((expr, span)) = self.try_single_attr_expr(rs, re)? {
+          Self::flush_lit(ops, lit);
+          ops.push(IrOp::TextExpr { expr, span, context: ctx });
         } else {
-          let ctx = match kind {
-            SanitizedAttrKind::Url => EscapeContext::UrlAttr,
-            SanitizedAttrKind::Srcset => EscapeContext::SrcsetAttr,
-            SanitizedAttrKind::Style => EscapeContext::StyleAttr,
-          };
-          if let Some((expr, span)) = self.try_single_attr_expr(rs, re)? {
-            Self::flush_lit(ops, lit);
-            ops.push(IrOp::TextExpr { expr, span, context: ctx });
+          let mut parts = self.scan_sub_range(rs, re, ctx)?;
+          if let Some(combined) = take_all_static(&mut parts) {
+            write_sanitized_attr(&combined, skind, lit);
           } else {
-            let mut parts = self.scan_sub_range(rs, re, ctx)?;
-            if let Some(combined) = take_all_static(&mut parts) {
-              write_sanitized_attr_value(&combined, kind, lit);
+            Self::flush_lit(ops, lit);
+            if let Some((expr, span)) = single_expr(&mut parts) {
+              ops.push(IrOp::TextExpr { expr, span, context: ctx });
             } else {
-              Self::flush_lit(ops, lit);
-              if let Some((expr, span)) = single_expr(&mut parts) {
-                ops.push(IrOp::TextExpr { expr, span, context: ctx });
-              } else {
-                decode_static(&mut parts);
-                ops.push(IrOp::SanitizedAttr { kind, parts, span: self.sp(rs) });
-              }
+              decode_static(&mut parts);
+              ops.push(IrOp::SanitizedAttr { kind: skind, parts, span: self.sp(rs) });
             }
           }
         }
         lit.push(q);
         Ok(false)
       }
-      AttrPolicy::Normal => {
+      AttrKind::Normal => {
         if !has_braces {
           push_raw(lit, self.i);
           return Ok(false);
         }
         let Some((val_start, quoted, rs, re)) = attr.val else { return Ok(false) };
-        if quoted.is_none()
-          && let Some((expr, span)) = self.try_single_attr_expr(rs, re)?
-        {
+        let emit_unquoted = |ops: &mut Vec<IrOp>, lit: &mut String, expr, span| {
           push_raw(lit, val_start);
           Self::flush_lit(ops, lit);
           ops.push(IrOp::TextExpr { expr, span, context: EscapeContext::AttrUnquoted });
+        };
+        if quoted.is_none()
+          && let Some((expr, span)) = self.try_single_attr_expr(rs, re)?
+        {
+          emit_unquoted(ops, lit, expr, span);
           return Ok(false);
         }
         let mut parts = self.scan_sub_range(rs, re, EscapeContext::AttrQuoted)?;
         if quoted.is_none()
           && let Some((expr, span)) = single_expr(&mut parts)
         {
-          push_raw(lit, val_start);
-          Self::flush_lit(ops, lit);
-          ops.push(IrOp::TextExpr { expr, span, context: EscapeContext::AttrUnquoted });
+          emit_unquoted(ops, lit, expr, span);
           return Ok(false);
         }
         let q = quoted.unwrap_or('"');
@@ -842,6 +839,18 @@ impl<'a> Scanner<'a, '_> {
     };
     Ok(Some((op, routed_slot)))
   }
+}
+
+fn write_sanitized_attr(val: &str, kind: SanitizedAttrKind, out: &mut String) {
+  let mut emit = |seg: &str| -> Result<(), std::convert::Infallible> {
+    write_escaped_attr(seg, out);
+    Ok(())
+  };
+  let _ = match kind {
+    SanitizedAttrKind::Url => visit_sanitized_url_attr(val, &mut emit),
+    SanitizedAttrKind::Srcset => visit_sanitized_srcset_attr(val, &mut emit),
+    SanitizedAttrKind::Style => visit_sanitized_style_attr(val, &mut emit),
+  };
 }
 
 #[derive(Clone, Copy)]
