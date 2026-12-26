@@ -133,6 +133,8 @@ pub enum SchemaType {
     #[serde(default)]
     unique_items: bool,
   },
+  Const(ConfigValue),
+  Enum(#[serde(with = "crate::value::guarded_val_seq")] Vec<ConfigValue>),
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -254,6 +256,8 @@ impl SchemaType {
     object() -> ObjectBuilder => ObjectBuilder { fields: BTreeMap::new(), additional: ObjectAdditional::Closed, min_properties: None, max_properties: None, last: None };
     tuple(prefix_items: impl Into<Vec<SchemaType>>) -> TupleBuilder => TupleBuilder { prefix_items: prefix_items.into(), rest: TupleRest::Closed, min_items: None, max_items: None, unique_items: false };
     one_of(values: impl IntoIterator<Item = impl Into<String>>) -> Self => Self::String { min_len: None, max_len: None, one_of: Some(values.into_iter().map(Into::into).collect()), format: None };
+    literal(value: impl Into<ConfigValue>) -> Self => Self::Const(value.into());
+    enum_values(values: impl IntoIterator<Item = impl Into<ConfigValue>>) -> Self => Self::Enum(values.into_iter().map(Into::into).collect());
     union(variants: impl Into<Vec<SchemaType>>) -> Self => Self::Union { variants: variants.into() };
     all_of(variants: impl Into<Vec<SchemaType>>) -> Self => Self::AllOf { variants: variants.into() };
     optional(self: Self) -> Self => Self::Optional { inner: Box::new(self) };
@@ -317,6 +321,8 @@ impl SchemaType {
       Self::AllOf { .. } => "allOf",
       Self::Optional { .. } => "optional",
       Self::Map { .. } => "map",
+      Self::Const(_) => "const",
+      Self::Enum(_) => "enum",
     }
   }
   pub fn to_json_schema(&self, title: Option<&str>, description: Option<&str>) -> ConfigValue {
@@ -340,6 +346,8 @@ impl SchemaType {
         Self::Integer { min: None, max: None, exclusive_min: None, exclusive_max: None, multiple_of: None } => return ty_only("integer"),
         Self::Number { min: None, max: None, integer, exclusive_min: None, exclusive_max: None, multiple_of: None } => return ty_only(if *integer { "integer" } else { "number" }),
         Self::Optional { inner } => return V::Object(ConfigObject::from_small_array([("anyOf".into(), V::Array(vec![inner.build_json_schema_node(depth + 1, None, None), ty_only("null")]))])),
+        Self::Const(v) => return V::Object(ConfigObject::from_small_array([("const".into(), v.clone())])),
+        Self::Enum(vals) => return V::Object(ConfigObject::from_small_array([("enum".into(), V::Array(vals.clone()))])),
         _ => {}
       }
     }
@@ -356,7 +364,7 @@ impl SchemaType {
     }
     let int_len = |n: usize| V::Int(i64::try_from(n).unwrap_or(i64::MAX));
     let ty = match self {
-      Self::Union { .. } | Self::OneOf { .. } | Self::AllOf { .. } | Self::Optional { .. } => None,
+      Self::Union { .. } | Self::OneOf { .. } | Self::AllOf { .. } | Self::Optional { .. } | Self::Const(_) | Self::Enum(_) => None,
       Self::Number { integer: true, .. } | Self::Integer { .. } => Some("integer"),
       Self::Map { .. } => Some("object"),
       _ => Some(self.name()),
@@ -431,6 +439,8 @@ impl SchemaType {
         out.push(("additionalProperties".into(), values.build_json_schema_node(depth + 1, None, None)));
         push_props(out, *min_properties, *max_properties);
       }
+      Self::Const(v) => out.push(("const".into(), v.clone())),
+      Self::Enum(vals) => out.push(("enum".into(), V::Array(vals.clone()))),
     }
   }
   opt_setters!(fns #[cfg(feature = "json-schema-import")] pub fn from_json_schema(value: &ConfigValue) -> Result<Self, SchemaError> { import::from_json_schema(value) });
@@ -485,14 +495,28 @@ mod import {
   }
   fn allowed_keywords_for_type(ty: &str, seen: u32, vals: &[Option<&ConfigValue>; KW_SLOTS]) -> Option<u32> {
     Some(match ty {
-      "boolean" => KW_TYPE,
-      "number" | "integer" => KW_TYPE | KW_MINIMUM | KW_MAXIMUM | KW_EXCL_MIN | KW_EXCL_MAX | KW_MULTIPLE_OF,
+      "boolean" => KW_TYPE | KW_CONST | KW_ENUM,
+      "number" | "integer" => KW_TYPE | KW_MINIMUM | KW_MAXIMUM | KW_EXCL_MIN | KW_EXCL_MAX | KW_MULTIPLE_OF | KW_CONST | KW_ENUM,
       "string" => KW_TYPE | KW_MIN_LEN | KW_MAX_LEN | KW_FORMAT | KW_CONST | KW_ENUM,
-      "array" => KW_TYPE | KW_ITEMS | KW_PREFIX_ITEMS | KW_MIN_ITEMS | KW_MAX_ITEMS | KW_UNIQUE_ITEMS,
-      "object" if is_map_object(seen, vals) => KW_TYPE | KW_ADDL_PROPS | KW_MIN_PROPS | KW_MAX_PROPS,
-      "object" => KW_TYPE | KW_PROPERTIES | KW_REQUIRED | KW_ADDL_PROPS | KW_MIN_PROPS | KW_MAX_PROPS,
+      "array" => KW_TYPE | KW_ITEMS | KW_PREFIX_ITEMS | KW_MIN_ITEMS | KW_MAX_ITEMS | KW_UNIQUE_ITEMS | KW_CONST | KW_ENUM,
+      "object" if is_map_object(seen, vals) => KW_TYPE | KW_ADDL_PROPS | KW_MIN_PROPS | KW_MAX_PROPS | KW_CONST | KW_ENUM,
+      "object" => KW_TYPE | KW_PROPERTIES | KW_REQUIRED | KW_ADDL_PROPS | KW_MIN_PROPS | KW_MAX_PROPS | KW_CONST | KW_ENUM,
+      "null" if (seen & (KW_CONST | KW_ENUM)) != 0 => KW_TYPE | KW_CONST | KW_ENUM,
       _ => return None,
     })
+  }
+  fn value_matches_json_type(v: &ConfigValue, ty: &str) -> bool {
+    match (ty, v) {
+      ("null", ConfigValue::Null)
+      | ("boolean", ConfigValue::Bool(_))
+      | ("string", ConfigValue::String(_))
+      | ("array", ConfigValue::Array(_))
+      | ("object", ConfigValue::Object(_))
+      | ("integer" | "number", ConfigValue::Int(_)) => true,
+      ("number", ConfigValue::Float(f)) => f.is_finite(),
+      ("integer", ConfigValue::Float(f)) => f64_as_exact_i64(*f).is_some(),
+      _ => false,
+    }
   }
 
   struct ImportCtx<'a> {
@@ -583,8 +607,13 @@ mod import {
       } else if let Some(tv) = vals[ID_TYPE] {
         self.parse_typed(obj, tv, seen, &vals, depth)?
       } else if (seen & (KW_CONST | KW_ENUM)) != 0 {
-        self.reject_disallowed(obj, seen, KW_MIN_LEN | KW_MAX_LEN | KW_FORMAT | KW_CONST | KW_ENUM, "string schema")?;
-        self.parse_string(&vals)?
+        if (seen & (KW_MIN_LEN | KW_MAX_LEN | KW_FORMAT)) != 0 {
+          self.reject_disallowed(obj, seen, KW_MIN_LEN | KW_MAX_LEN | KW_FORMAT | KW_CONST | KW_ENUM, "string schema")?;
+          self.parse_string(&vals)?
+        } else {
+          self.reject_disallowed(obj, seen, KW_CONST | KW_ENUM, "const/enum schema")?;
+          self.parse_literal(&vals)?
+        }
       } else if (seen & (KW_PROPERTIES | KW_ADDL_PROPS)) != 0 {
         self.parse_object(obj, seen, &vals, depth)?
       } else if (seen & (KW_ITEMS | KW_PREFIX_ITEMS)) != 0 {
@@ -685,7 +714,9 @@ mod import {
             }
           }
           let inner = match non_null.as_slice() {
+            [] if (seen & (KW_CONST | KW_ENUM)) != 0 => return self.parse_null_type_literal(obj, seen, vals),
             [] => return Err(self.err_kw("type", "standalone \"null\" type is not supported")),
+            [only] if has_null && (seen & (KW_CONST | KW_ENUM)) != 0 => return self.parse_nullable_type_literal(obj, only, seen, vals, depth),
             [only] => self.parse_single_type(obj, only, seen, vals, true, depth)?,
             many => {
               let mut allowed = KW_TYPE;
@@ -701,9 +732,47 @@ mod import {
         _ => Err(self.err_kw("type", format!("\"type\" must be a string or array of strings, got {}", type_val.kind()))),
       }
     }
+    #[cold]
+    #[inline(never)]
+    fn parse_null_type_literal(&mut self, obj: &'a ConfigObject, seen: u32, vals: &[Option<&'a ConfigValue>; KW_SLOTS]) -> Result<SchemaType, SchemaError> {
+      self.reject_disallowed(obj, seen, KW_TYPE | KW_CONST | KW_ENUM, "null")?;
+      self.parse_typed_literal(vals, &["null"])
+    }
+    #[cold]
+    #[inline(never)]
+    fn parse_nullable_type_literal(&mut self, obj: &'a ConfigObject, only: &str, seen: u32, vals: &[Option<&'a ConfigValue>; KW_SLOTS], depth: usize) -> Result<SchemaType, SchemaError> {
+      let allowed = allowed_keywords_for_type(only, seen, vals).ok_or_else(|| self.err_kw("type", format!("unsupported schema type \"{only}\"")))?;
+      self.reject_disallowed(obj, seen, allowed, only)?;
+      let lit = self.parse_typed_literal(vals, &[only, "null"])?;
+      if (seen & !(KW_TYPE | KW_CONST | KW_ENUM)) == 0 {
+        return Ok(lit);
+      }
+      let mut base_vals = *vals;
+      (base_vals[ID_CONST], base_vals[ID_ENUM]) = (None, None);
+      let base = self.parse_single_type(obj, only, seen & !(KW_CONST | KW_ENUM), &base_vals, false, depth)?;
+      Ok(SchemaType::AllOf { variants: vec![SchemaType::Optional { inner: Box::new(base) }, lit] })
+    }
+    #[cold]
+    #[inline(never)]
+    fn parse_single_type_with_literal(&mut self, obj: &'a ConfigObject, ty: &str, seen: u32, vals: &[Option<&'a ConfigValue>; KW_SLOTS], depth: usize) -> Result<SchemaType, SchemaError> {
+      if !matches!(ty, "null" | "boolean" | "number" | "integer" | "array" | "object") {
+        return Err(self.err_kw("type", format!("unsupported schema type \"{ty}\"")));
+      }
+      let lit = self.parse_typed_literal(vals, &[ty])?;
+      if (seen & !(KW_TYPE | KW_CONST | KW_ENUM)) == 0 {
+        return Ok(lit);
+      }
+      let mut base_vals = *vals;
+      (base_vals[ID_CONST], base_vals[ID_ENUM]) = (None, None);
+      let base = self.parse_single_type(obj, ty, seen & !(KW_CONST | KW_ENUM), &base_vals, false, depth)?;
+      Ok(SchemaType::AllOf { variants: vec![base, lit] })
+    }
     fn parse_single_type(&mut self, obj: &'a ConfigObject, ty: &str, seen: u32, vals: &[Option<&'a ConfigValue>; KW_SLOTS], check_keywords: bool, depth: usize) -> Result<SchemaType, SchemaError> {
       if check_keywords && let Some(allowed) = allowed_keywords_for_type(ty, seen, vals) {
         self.reject_disallowed(obj, seen, allowed, if ty == "object" && is_map_object(seen, vals) { "map schema" } else { ty })?;
+      }
+      if ty != "string" && (seen & (KW_CONST | KW_ENUM)) != 0 {
+        return self.parse_single_type_with_literal(obj, ty, seen, vals, depth);
       }
       match ty {
         "boolean" => Ok(SchemaType::Boolean),
@@ -714,6 +783,42 @@ mod import {
         "object" => self.parse_object(obj, seen, vals, depth),
         "null" => Err(self.err_kw("type", "standalone \"null\" type is not supported")),
         other => Err(self.err_kw("type", format!("unsupported schema type \"{other}\""))),
+      }
+    }
+    fn parse_literal(&mut self, vals: &[Option<&'a ConfigValue>; KW_SLOTS]) -> Result<SchemaType, SchemaError> {
+      match (vals[ID_CONST], vals[ID_ENUM]) {
+        (Some(_), Some(_)) => Err(self.err_kw("enum", "cannot combine \"const\" and \"enum\"")),
+        (Some(ConfigValue::String(s)), None) => Ok(SchemaType::String { min_len: None, max_len: None, one_of: Some(vec![s.clone()]), format: None }),
+        (Some(cv), None) => Ok(SchemaType::Const(cv.clone())),
+        (None, Some(ev)) => {
+          let arr = ev.as_array().ok_or_else(|| self.err_kw("enum", format!("\"enum\" must be an array, got {}", ev.kind())))?;
+          if !arr.is_empty() && arr.iter().all(|v| matches!(v, ConfigValue::String(_))) {
+            Ok(SchemaType::String { min_len: None, max_len: None, one_of: Some(arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()), format: None })
+          } else {
+            Ok(SchemaType::Enum(arr.to_vec()))
+          }
+        }
+        (None, None) => Err(self.err("expected \"const\" or \"enum\"")),
+      }
+    }
+    fn parse_typed_literal(&mut self, vals: &[Option<&'a ConfigValue>; KW_SLOTS], types: &[&str]) -> Result<SchemaType, SchemaError> {
+      let matches_any = |v: &ConfigValue| types.iter().any(|&t| value_matches_json_type(v, t));
+      match (vals[ID_CONST], vals[ID_ENUM]) {
+        (Some(_), Some(_)) => Err(self.err_kw("enum", "cannot combine \"const\" and \"enum\"")),
+        (Some(cv), None) => {
+          self.ensure_kw(matches_any(cv), "const", || format!("\"const\" value of type {} does not match declared type", cv.kind()))?;
+          Ok(SchemaType::Const(cv.clone()))
+        }
+        (None, Some(ev)) => {
+          let arr = ev.as_array().ok_or_else(|| self.err_kw("enum", format!("\"enum\" must be an array, got {}", ev.kind())))?;
+          for (i, it) in arr.iter().enumerate() {
+            if !matches_any(it) {
+              return Err(self.err_kw_idx("enum", i, format!("\"enum\" entry of type {} does not match declared type", it.kind())));
+            }
+          }
+          Ok(SchemaType::Enum(arr.to_vec()))
+        }
+        (None, None) => Err(self.err("expected \"const\" or \"enum\"")),
       }
     }
     fn parse_number(&mut self, vals: &[Option<&'a ConfigValue>; KW_SLOTS]) -> Result<SchemaType, SchemaError> {

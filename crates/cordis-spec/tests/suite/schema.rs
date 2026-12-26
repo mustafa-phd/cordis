@@ -597,8 +597,8 @@ fn json_schema_import_security_cycles_depth_and_error_paths() {
     (cfg_val!({ "type" => "string", "minLength" => 5, "maxLength" => 2 }), "$", "exceeds maxLength"),
     (cfg_val!({ "type" => "array", "items" => { "type" => "boolean" }, "maxItems" => -2 }), "$.maxItems", "non-negative"),
     (cfg_val!({ "type" => "string", "enum" => ["ok", 42] }), "$.enum[1]", "non-string \"enum\" entry"),
-    (cfg_val!({ "const" => 7 }), "$.const", "non-string \"const\""),
-    (cfg_val!({ "type" => "integer", "const" => 7 }), "$.const", "unsupported \"const\""),
+    (cfg_val!({ "type" => "integer", "const" => "not-int" }), "$.const", "does not match declared type"),
+    (cfg_val!({ "type" => "integer", "const" => 1.5 }), "$.const", "does not match declared type"),
     (cfg_val!({ "type" => "null" }), "$.type", "standalone \"null\""),
     (cfg_val!({ "type" => ["null"] }), "$.type", "standalone \"null\""),
     (cfg_val!({ "anyOf" => [] }), "$.anyOf", "must not be empty"),
@@ -869,7 +869,7 @@ fn json_schema_import_fails_closed_on_unsupported_sibling_and_mismatched_constra
     (cfg_val!({ "type" => "object", "items" => { "type" => "string" } }), "$.items", "items"),
     (cfg_val!({ "type" => "array", "items" => { "type" => "string" }, "properties" => {} }), "$.properties", "properties"),
     (cfg_val!({ "type" => "boolean", "minimum" => 0 }), "$.minimum", "minimum"),
-    (cfg_val!({ "type" => "boolean", "enum" => ["true"] }), "$.enum", "enum"),
+    (cfg_val!({ "type" => "boolean", "enum" => ["true"] }), "$.enum[0]", "enum"),
     (cfg_val!({ "type" => ["string", "integer"], "items" => { "type" => "boolean" } }), "$.items", "items"),
     (cfg_val!({ "const" => "ok", "minimum" => 1 }), "$.minimum", "minimum"),
     (cfg_val!({ "items" => { "type" => "string" }, "minLength" => 1 }), "$.minLength", "minLength"),
@@ -2055,4 +2055,200 @@ fn ast_fast_paths_nested_arrays_unions_enums_defaults_and_mutation_soundness() {
     variants[6] = SchemaType::object().required_field("tag", SchemaType::one_of(["t05"])).required_field("x", s_int()).build();
   }
   assert_err_contains(mut_o.validate(&cfg_val!({ "tag" => "t05", "x" => 1 })), "more than one oneOf variant");
+}
+
+#[test]
+fn resolve_enforces_max_and_min_properties_after_default_injection() {
+  // Open object where raw input fits within maxProperties=2, but injected defaults push count to 3.
+  let open_max = SchemaType::object().field_with_default("a", s_int(), cfg_val!(1)).field_with_default("b", s_int(), cfg_val!(2)).lenient().max_properties(2).build();
+  let compiled_max = open_max.compile();
+  let cases_max = [
+    cfg_val!({}),
+    cfg_val!({ "a" => 10 }),
+    cfg_val!({ "extra" => 99 }),
+    cfg_val!({ "extra1" => 1, "extra2" => 2 }),
+    cfg_val!({ "a" => 10, "extra" => 99 }),
+    cfg_val!({ "a" => 1, "b" => 2, "extra" => 3 }),
+  ];
+  assert_compiled_parity(&open_max, &cases_max);
+
+  // {} -> injects a,b -> 2 props (ok)
+  let r_empty = open_max.resolve(&cases_max[0]).unwrap();
+  assert!(open_max.validate(&r_empty).is_ok() && compiled_max.validate(&r_empty).is_ok());
+  assert_eq!(r_empty.as_object_ref().unwrap().len(), 2);
+
+  // {"extra": 99} -> injects a,b -> 3 props > maxProperties(2) (must fail!)
+  assert_err_contains(open_max.resolve(&cases_max[2]), "more than 2 properties");
+  assert_err_contains(compiled_max.resolve(&cases_max[2]), "more than 2 properties");
+
+  // {"a": 10, "extra": 99} -> injects b -> 3 props > maxProperties(2) (must fail!)
+  assert_err_contains(open_max.resolve(&cases_max[4]), "more than 2 properties");
+  assert_err_contains(compiled_max.resolve(&cases_max[4]), "more than 2 properties");
+
+  // Closed/catchall object with minProperties=2 where defaults bring count from 0/1 up to 2.
+  let min_max_def = SchemaType::object().field_with_default("a", s_int(), cfg_val!(1)).optional_field("b", s_int()).catchall(s_int()).min_properties(2).max_properties(3).build();
+  let compiled_mm = min_max_def.compile();
+  let cases_mm =
+    [cfg_val!({}), cfg_val!({ "b" => 2 }), cfg_val!({ "a" => 1 }), cfg_val!({ "x" => 10, "y" => 20 }), cfg_val!({ "x" => 10, "y" => 20, "z" => 30 }), cfg_val!({ "a" => 1, "x" => 10, "y" => 20 })];
+  assert_compiled_parity(&min_max_def, &cases_mm);
+  // {} -> injects a -> 1 prop < minProperties(2)
+  assert_err_contains(min_max_def.resolve(&cases_mm[0]), "fewer than 2 properties");
+  assert_err_contains(compiled_mm.resolve(&cases_mm[0]), "fewer than 2 properties");
+  // {"b": 2} -> injects a -> 2 props (satisfies minProperties=2 and validate(resolve(x)))
+  let r_b = min_max_def.resolve(&cases_mm[1]).unwrap();
+  assert!(min_max_def.validate(&r_b).is_ok() && compiled_mm.validate(&r_b).is_ok());
+  assert_eq!((r_b.get("a"), r_b.get("b")), (Some(&cfg_val!(1)), Some(&cfg_val!(2))));
+  // {"x": 10, "y": 20, "z": 30} -> injects a -> 4 props > maxProperties(3)
+  assert_err_contains(min_max_def.resolve(&cases_mm[4]), "more than 3 properties");
+  assert_err_contains(compiled_mm.resolve(&cases_mm[4]), "more than 3 properties");
+
+  // Invariant: for every case where resolve succeeds, validate(resolved) MUST succeed.
+  for s in [&open_max, &min_max_def] {
+    let cs = s.compile();
+    for v in cases_max.iter().chain(&cases_mm) {
+      if let Ok(resolved) = s.resolve(v) {
+        assert!(s.validate(&resolved).is_ok(), "AST validate(resolve({v:?})) failed");
+        assert!(cs.validate(&resolved).is_ok(), "compiled validate(resolve({v:?})) failed");
+      }
+    }
+  }
+
+  // Union fallback when first variant's defaults push it over maxProperties.
+  let union_s = SchemaType::union([open_max, SchemaType::object().field_with_default("fallback", SchemaType::boolean(), cfg_val!(true)).lenient().max_properties(4).build()]);
+  let u_cases = [cfg_val!({ "extra" => 99 }), cfg_val!({})];
+  assert_compiled_parity(&union_s, &u_cases);
+  let ur = union_s.resolve(&u_cases[0]).unwrap();
+  assert_eq!((ur.get("extra"), ur.get("fallback")), (Some(&cfg_val!(99)), Some(&cfg_val!(true))));
+  assert!(union_s.validate(&ur).is_ok());
+}
+
+#[test]
+fn non_string_const_and_enum_validation_resolution_parity_and_roundtrips() {
+  let c_int = SchemaType::literal(42_i64);
+  let c_float = SchemaType::literal(3.5_f64);
+  let c_bool = SchemaType::literal(true);
+  let c_null = SchemaType::literal(ConfigValue::Null);
+  let c_arr = SchemaType::literal(cfg_val!([1, "two", false]));
+  let c_obj = SchemaType::literal(cfg_val!({ "a" => 1, "b" => true }));
+  let c_str = SchemaType::literal("hello");
+
+  assert_eq!(c_int.name(), "const");
+  assert_compiled_parity(&c_int, &[cfg_val!(42), cfg_val!(42.0), cfg_val!(41), cfg_val!("42"), cfg_val!(null), cfg_val!([42]), cfg_val!({ "a" => 42 })]);
+  assert!(c_int.validate(&cfg_val!(42)).is_ok() && c_int.validate(&cfg_val!(42.0)).is_ok());
+  assert_err_contains(c_int.validate(&cfg_val!(41)), "value must equal");
+
+  assert_compiled_parity(&c_float, &[cfg_val!(3.5), cfg_val!(3.25), cfg_val!(3), cfg_val!("3.5")]);
+  assert!(c_float.validate(&cfg_val!(3.5)).is_ok());
+
+  assert_compiled_parity(&c_bool, &[cfg_val!(true), cfg_val!(false), cfg_val!(1), cfg_val!("true")]);
+  assert!(c_bool.validate(&cfg_val!(true)).is_ok() && c_bool.validate(&cfg_val!(false)).is_err());
+
+  assert_compiled_parity(&c_null, &[cfg_val!(null), cfg_val!(false), cfg_val!(0), cfg_val!("")]);
+  assert!(c_null.validate(&cfg_val!(null)).is_ok() && c_null.validate(&cfg_val!(false)).is_err());
+
+  assert_compiled_parity(&c_arr, &[cfg_val!([1, "two", false]), cfg_val!([1.0, "two", false]), cfg_val!([1, "two"]), cfg_val!(1)]);
+  assert!(c_arr.validate(&cfg_val!([1.0, "two", false])).is_ok());
+  assert_err_contains(c_arr.validate(&cfg_val!([1, "two"])), "value must equal");
+
+  // Object const uses deep_equal (key-order independent, 1 == 1.0).
+  assert_compiled_parity(&c_obj, &[cfg_val!({ "b" => true, "a" => 1.0 }), cfg_val!({ "a" => 1, "b" => false }), cfg_val!({})]);
+  assert!(c_obj.validate(&cfg_val!({ "b" => true, "a" => 1.0 })).is_ok());
+  assert_err_contains(c_obj.validate(&cfg_val!({ "a" => 1, "b" => false })), "value must equal");
+
+  assert_compiled_parity(&c_str, &[cfg_val!("hello"), cfg_val!("world"), cfg_val!(1)]);
+
+  // Mixed enum, numeric enum, boolean enum, empty enum, and large enum (>= 8 items -> SlotTable O(1) lookup).
+  let e_mixed = SchemaType::enum_values([cfg_val!(0), cfg_val!(1.5), cfg_val!(true), cfg_val!(null), cfg_val!("auto"), cfg_val!([1, 2]), cfg_val!({ "k" => "v" })]);
+  assert_eq!(e_mixed.name(), "enum");
+  assert_compiled_parity(
+    &e_mixed,
+    &[
+      cfg_val!(0),
+      cfg_val!(-0.0),
+      cfg_val!(1.5),
+      cfg_val!(true),
+      cfg_val!(false),
+      cfg_val!(null),
+      cfg_val!("auto"),
+      cfg_val!("manual"),
+      cfg_val!([1.0, 2]),
+      cfg_val!({ "k" => "v" }),
+      cfg_val!({ "k" => "x" }),
+    ],
+  );
+  assert!(e_mixed.validate(&cfg_val!(-0.0)).is_ok() && e_mixed.validate(&cfg_val!([1.0, 2])).is_ok() && e_mixed.validate(&cfg_val!(null)).is_ok());
+  assert_err_contains(e_mixed.validate(&cfg_val!(false)), "value must be one of");
+
+  let e_empty = SchemaType::Enum(Vec::new());
+  assert_compiled_parity(&e_empty, &[cfg_val!(null), cfg_val!(0), cfg_val!("a"), cfg_val!([])]);
+  assert_err_contains(e_empty.validate(&cfg_val!(null)), "value must be one of []");
+
+  let mut large_enum = SchemaType::enum_values((0..48_i64).map(ConfigValue::Int).chain([cfg_val!(true), cfg_val!(null), cfg_val!({ "x" => 1 })]));
+  assert_compiled_parity(&large_enum, &[cfg_val!(0), cfg_val!(47), cfg_val!(47.0), cfg_val!(48), cfg_val!(true), cfg_val!(false), cfg_val!(null), cfg_val!({ "x" => 1.0 })]);
+  assert!(large_enum.validate(&cfg_val!(47.0)).is_ok() && large_enum.validate(&cfg_val!(48)).is_err());
+  // Verify AST_ENUM_CACHE mutation soundness.
+  if let SchemaType::Enum(ref mut vals) = large_enum {
+    vals[10] = cfg_val!(999);
+  }
+  assert!(large_enum.validate(&cfg_val!(10)).is_err() && large_enum.validate(&cfg_val!(999)).is_ok());
+
+  // Object with Const/Enum fields and defaults + tagged union using SchemaType::literal.
+  let obj_with_lits = SchemaType::object()
+    .required_field("version", SchemaType::literal(2_i64))
+    .field_with_default("level", SchemaType::enum_values([cfg_val!(0), cfg_val!(1), cfg_val!(2)]), cfg_val!(1))
+    .field_with_default("enabled", SchemaType::literal(true), cfg_val!(true))
+    .build();
+  assert_compiled_parity(&obj_with_lits, &[cfg_val!({ "version" => 2 }), cfg_val!({ "version" => 2.0, "level" => 2 }), cfg_val!({ "version" => 3 })]);
+  let resolved = obj_with_lits.resolve(&cfg_val!({ "version" => 2 })).unwrap();
+  assert_eq!((resolved.get("version"), resolved.get("level"), resolved.get("enabled")), (Some(&cfg_val!(2)), Some(&cfg_val!(1)), Some(&cfg_val!(true))));
+
+  let tagged_const_union = SchemaType::union([
+    SchemaType::object().required_field("kind", SchemaType::literal("a")).required_field("x", s_int()).build(),
+    SchemaType::object().required_field("kind", SchemaType::literal("b")).required_field("y", SchemaType::boolean()).build(),
+  ]);
+  assert_compiled_parity(&tagged_const_union, &[cfg_val!({ "kind" => "a", "x" => 1 }), cfg_val!({ "kind" => "b", "y" => true }), cfg_val!({ "kind" => "c" })]);
+
+  // Postcard round-trips for all Const/Enum schemas.
+  for s in [&c_int, &c_float, &c_bool, &c_null, &c_arr, &c_obj, &c_str, &e_mixed, &e_empty, &large_enum, &obj_with_lits] {
+    assert_postcard_rt(s);
+  }
+
+  // JSON Schema Draft 2020-12 export & import round-trips.
+  #[cfg(feature = "json-schema-import")]
+  {
+    for s in [&c_int, &c_float, &c_bool, &c_null, &c_arr, &c_obj, &e_mixed, &e_empty, &large_enum, &obj_with_lits] {
+      assert_js_rt(s);
+    }
+    // Export check: no redundant "type" keyword on Const/Enum.
+    let js_c = c_int.to_json_schema(None, None);
+    assert_eq!((js_c.get("const"), js_c.get("type")), (Some(&cfg_val!(42)), None));
+    let js_e = e_mixed.to_json_schema(None, None);
+    assert_eq!(js_e.get("type"), None);
+    assert_eq!(js_e.get("enum").unwrap().as_array().unwrap().len(), 7);
+
+    // Typed const & enum import (Draft 2020-12).
+    assert_eq!(SchemaType::from_json_schema(&cfg_val!({ "type" => "integer", "const" => 7 })).unwrap(), SchemaType::literal(7_i64));
+    assert_eq!(SchemaType::from_json_schema(&cfg_val!({ "type" => "number", "enum" => [1, 2.5, 3] })).unwrap(), SchemaType::enum_values([cfg_val!(1), cfg_val!(2.5), cfg_val!(3)]));
+    assert_eq!(SchemaType::from_json_schema(&cfg_val!({ "type" => "boolean", "const" => false })).unwrap(), SchemaType::literal(false));
+    assert_eq!(SchemaType::from_json_schema(&cfg_val!({ "type" => "null", "const" => null })).unwrap(), SchemaType::literal(ConfigValue::Null));
+    assert_eq!(SchemaType::from_json_schema(&cfg_val!({ "type" => ["integer", "null"], "enum" => [1, 2, null] })).unwrap(), SchemaType::enum_values([cfg_val!(1), cfg_val!(2), cfg_val!(null)]));
+    assert_eq!(SchemaType::from_json_schema(&cfg_val!({ "type" => "array", "const" => [1, 2] })).unwrap(), SchemaType::literal(cfg_val!([1, 2])));
+    assert_eq!(SchemaType::from_json_schema(&cfg_val!({ "type" => "object", "const" => { "a" => 1 } })).unwrap(), SchemaType::literal(cfg_val!({ "a" => 1 })));
+
+    // Typed enum combined with numeric bounds -> AllOf enforces both.
+    let bounded_enum = SchemaType::from_json_schema(&cfg_val!({ "type" => "integer", "minimum" => 2, "enum" => [1, 2, 3] })).unwrap();
+    assert_compiled_parity(&bounded_enum, &[cfg_val!(1), cfg_val!(2), cfg_val!(3), cfg_val!(4)]);
+    assert!(bounded_enum.validate(&cfg_val!(1)).is_err() && bounded_enum.validate(&cfg_val!(2)).is_ok());
+
+    // Error cases for typed const/enum mismatches.
+    for (doc, path, needle) in [
+      (cfg_val!({ "type" => "boolean", "const" => 1 }), "$.const", "does not match declared type"),
+      (cfg_val!({ "type" => "integer", "enum" => [1, 2.5] }), "$.enum[1]", "does not match declared type"),
+      (cfg_val!({ "type" => "null", "const" => false }), "$.const", "does not match declared type"),
+      (cfg_val!({ "const" => 1, "enum" => [1, 2] }), "$.enum", "cannot combine"),
+      (cfg_val!({ "enum" => 42 }), "$.enum", "must be an array"),
+    ] {
+      assert_import_err(&doc, path, needle);
+    }
+  }
 }

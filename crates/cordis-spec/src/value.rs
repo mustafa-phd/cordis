@@ -234,7 +234,7 @@ pub(super) fn de_guarded_seq<'de, T: Deserialize<'de>, D: serde::Deserializer<'d
   let _g = DepthGuard::enter(kind, serde::de::Error::custom)?;
   d.deserialize_seq(V(std::marker::PhantomData))
 }
-mod guarded_val_seq {
+pub(super) mod guarded_val_seq {
   use super::*;
   pub fn serialize<S: serde::Serializer>(v: &[ConfigValue], s: S) -> Result<S::Ok, S::Error> {
     ser_guarded("config value", v, s)
