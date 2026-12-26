@@ -3,7 +3,7 @@ use crate::common_temp_dir::TempDir;
 #[cfg(feature = "local")]
 use cordis_fs::LocalFs;
 #[cfg(any(feature = "memory", feature = "local"))]
-use cordis_fs::{Fs, FsErrorCode, FsIntercept, FsPermissionSet, OpenOptions};
+use cordis_fs::{Fs, FsErrorCode, FsIntercept, FsPermissionSet, FsProvider, MAX_READ_AT_LEN, OpContext, OpenOptions};
 use cordis_fs::{WatchEvent, Watcher};
 #[cfg(feature = "local")]
 use std::path::{Path, PathBuf};
@@ -233,4 +233,111 @@ pub async fn assert_file_handle_conformance(fs: &Fs, dir_url: &Url) {
   assert_eq!(wo_fs.open(&file_url, OpenOptions::new().read(true).write(true)).await.unwrap_err().code, FsErrorCode::InterceptDenied);
   let wo_pol_h = wo_fs.open(&file_url, OpenOptions::new().write(true)).await.unwrap();
   wo_pol_h.close().await.unwrap();
+
+  // Oversized read_at on a small file returns only existing bytes without OOM/panic.
+  let small_url = dir_url.join("small_oversized.bin").expect("small url");
+  let sh = fs.open(&small_url, OpenOptions::new().read(true).write(true).create(true)).await.unwrap();
+  assert_eq!(sh.write_at(0, b"x").await.unwrap(), 1);
+  assert_eq!(sh.read_at(0, usize::MAX).await.unwrap(), b"x");
+  assert_eq!(sh.read_at(0, 1 << 30).await.unwrap(), b"x");
+  assert!(sh.read_at(1, usize::MAX).await.unwrap().is_empty());
+  assert!(sh.read_at(0, 0).await.unwrap().is_empty());
+  sh.close().await.unwrap();
+
+  // Unified OpenOptions::append + write_at semantics: always appends at EOF regardless of offset.
+  let app_url = dir_url.join("append_handle.bin").expect("append url");
+  fs.write_file(&app_url, "base").await.unwrap();
+  let ah = fs.open(&app_url, OpenOptions::new().append(true)).await.unwrap();
+  assert_eq!(ah.read_at(0, 4).await.unwrap_err().code, FsErrorCode::PermissionDenied);
+  assert_eq!(ah.write_at(0, b"-one").await.unwrap(), 4);
+  assert_eq!(ah.write_at(999, b"-two").await.unwrap(), 4);
+  ah.close().await.unwrap();
+  assert_eq!(fs.read_bytes(&app_url).await.unwrap(), b"base-one-two");
+
+  let rah = fs.open(&app_url, OpenOptions::new().read(true).append(true)).await.unwrap();
+  assert_eq!(rah.read_at(0, 4).await.unwrap(), b"base");
+  assert_eq!(rah.write_at(0, b"-three").await.unwrap(), 6);
+  assert_eq!(rah.read_at(0, 32).await.unwrap(), b"base-one-two-three");
+  rah.close().await.unwrap();
+}
+
+#[cfg(any(feature = "memory", feature = "local"))]
+pub async fn assert_direct_provider_handle_invariants(provider: &dyn FsProvider, dir_url: &Url, ctx: &OpContext) {
+  let target = dir_url.join("direct_invariants.bin").expect("target url");
+
+  // OpenOptions validation directly on provider::open.
+  for invalid in [
+    OpenOptions::new(),
+    OpenOptions::new().create(true),
+    OpenOptions::new().read(true).create(true),
+    OpenOptions::new().read(true).create_new(true),
+    OpenOptions::new().read(true).truncate(true),
+    OpenOptions::new().write(true).create_new(true).if_match("v1"),
+  ] {
+    assert_eq!(provider.open(target.clone(), invalid.clone(), ctx).await.err().expect("expected InvalidPath").code, FsErrorCode::InvalidPath, "opts={invalid:?}");
+  }
+
+  // Create 1-byte file and verify oversized read_at bounds.
+  let rw = provider.open(target.clone(), OpenOptions::new().read(true).write(true).create(true), ctx).await.unwrap();
+  assert_eq!(rw.write_at(0, b"a".to_vec()).await.unwrap(), 1);
+  assert_eq!(rw.read_at(0, usize::MAX).await.unwrap(), b"a");
+  assert_eq!(rw.read_at(0, 1 << 30).await.unwrap(), b"a");
+  assert!(rw.read_at(1, usize::MAX).await.unwrap().is_empty());
+  assert!(rw.read_at(u64::MAX, usize::MAX).await.unwrap().is_empty());
+  assert!(rw.read_at(0, 0).await.unwrap().is_empty());
+  assert_eq!(rw.write_at(0, Vec::new()).await.unwrap(), 0);
+  rw.close().await.unwrap();
+
+  // Direct read-only handle rejects write_at (including 0-length) and truncate with PermissionDenied.
+  let ro = provider.open(target.clone(), OpenOptions::new().read(true), ctx).await.unwrap();
+  assert_eq!(ro.read_at(0, 1).await.unwrap(), b"a");
+  assert!(ro.read_at(0, 0).await.unwrap().is_empty());
+  assert_eq!(ro.write_at(0, b"b".to_vec()).await.unwrap_err().code, FsErrorCode::PermissionDenied);
+  assert_eq!(ro.write_at(0, Vec::new()).await.unwrap_err().code, FsErrorCode::PermissionDenied);
+  assert_eq!(ro.truncate(0).await.unwrap_err().code, FsErrorCode::PermissionDenied);
+  ro.close().await.unwrap();
+  assert_eq!(ro.read_at(0, 0).await.unwrap_err().code, FsErrorCode::InvalidPath);
+  assert_eq!(ro.write_at(0, Vec::new()).await.unwrap_err().code, FsErrorCode::InvalidPath);
+  assert_eq!(ro.truncate(0).await.unwrap_err().code, FsErrorCode::InvalidPath);
+
+  // Direct write-only handle rejects read_at (including 0-length) with PermissionDenied.
+  let wo = provider.open(target.clone(), OpenOptions::new().write(true), ctx).await.unwrap();
+  assert_eq!(wo.read_at(0, 1).await.unwrap_err().code, FsErrorCode::PermissionDenied);
+  assert_eq!(wo.read_at(0, 0).await.unwrap_err().code, FsErrorCode::PermissionDenied);
+  assert_eq!(wo.write_at(0, b"ab".to_vec()).await.unwrap(), 2);
+  assert_eq!(wo.write_at(0, Vec::new()).await.unwrap(), 0);
+  wo.truncate(1).await.unwrap();
+  wo.close().await.unwrap();
+
+  // Direct append-only handle rejects read_at and appends at EOF regardless of offset.
+  let ap = provider.open(target.clone(), OpenOptions::new().append(true), ctx).await.unwrap();
+  assert_eq!(ap.read_at(0, 1).await.unwrap_err().code, FsErrorCode::PermissionDenied);
+  assert_eq!(ap.read_at(0, 0).await.unwrap_err().code, FsErrorCode::PermissionDenied);
+  assert_eq!(ap.write_at(0, b"cd".to_vec()).await.unwrap(), 2);
+  assert_eq!(ap.write_at(100, b"ef".to_vec()).await.unwrap(), 2);
+  assert_eq!(ap.write_at(0, Vec::new()).await.unwrap(), 0);
+  ap.close().await.unwrap();
+
+  // Direct read+append handle reads at offset and appends at EOF.
+  let rap = provider.open(target.clone(), OpenOptions::new().read(true).append(true), ctx).await.unwrap();
+  assert_eq!(rap.read_at(0, 16).await.unwrap(), b"acdef");
+  assert_eq!(rap.write_at(0, b"gh".to_vec()).await.unwrap(), 2);
+  assert_eq!(rap.read_at(0, 16).await.unwrap(), b"acdefgh");
+  rap.close().await.unwrap();
+
+  // Hard read cap (MAX_READ_AT_LEN) enforced consistently on files larger than the cap.
+  let large_url = dir_url.join("direct_large_cap.bin").expect("large url");
+  let mut payload = vec![b'a'; MAX_READ_AT_LEN + 17];
+  *payload.last_mut().unwrap() = b'z';
+  let lh = provider.open(large_url, OpenOptions::new().read(true).write(true).create(true), ctx).await.unwrap();
+  assert_eq!(lh.write_at(0, payload).await.unwrap(), MAX_READ_AT_LEN + 17);
+  let capped = lh.read_at(0, MAX_READ_AT_LEN + 1024).await.unwrap();
+  assert_eq!(capped.len(), MAX_READ_AT_LEN);
+  assert!(capped.iter().all(|&b| b == b'a'));
+  let capped_max = lh.read_at(0, usize::MAX).await.unwrap();
+  assert_eq!(capped_max.len(), MAX_READ_AT_LEN);
+  let tail = lh.read_at(MAX_READ_AT_LEN as u64, 1024).await.unwrap();
+  assert_eq!(tail.len(), 17);
+  assert_eq!(tail.last(), Some(&b'z'));
+  lh.close().await.unwrap();
 }

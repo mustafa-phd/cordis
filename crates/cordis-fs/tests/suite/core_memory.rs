@@ -1815,6 +1815,12 @@ async fn memory_file_handle_conformance_quota_and_watcher() {
   fs.mkdir_all(&root).await.unwrap();
   crate::common::assert_file_handle_conformance(&fs, &root).await;
 
+  // Direct MemoryFs::open invariants (bypassing Fs/OpenedFile).
+  let direct_mem = MemoryFs::new();
+  let direct_root = Url::parse("memory:///direct_handles/").unwrap();
+  direct_mem.mkdir(direct_root.clone(), true, &OpContext::unconfined()).await.unwrap();
+  crate::common::assert_direct_provider_handle_invariants(&direct_mem, &direct_root, &OpContext::unconfined()).await;
+
   // Quota enforcement on write_at and truncate.
   let capped_fs = Fs::new();
   let _g = capped_fs.mount("capped:", Arc::new(MemoryFs::with_max_file_bytes(16))).unwrap();

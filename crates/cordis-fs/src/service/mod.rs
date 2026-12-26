@@ -12,7 +12,7 @@ use crate::{
   BoxFuture, ByteStream, CopyOptions, DirEntryStream, EntryType, FileTimes, FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, FsProvider, FsResult, MkdirOptions, OpContext, OpenOptions,
   PathInput, RangeCapability, ReadOptions, ReadResult, ReaddirEntry, RemoveOptions, ResolveAndOpenResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps, WatchOptions, Watcher, WriteOptions,
   WriteResult, bytes_stream,
-  entry::{clamp_range, match_version, validate_atomic_target, validate_write_opts},
+  entry::{clamp_range, match_version, validate_atomic_target, validate_open_opts, validate_write_opts},
   error::{denied, ensure, fserr, inv_path, not_sup},
   path::{
     append_encoded_segments, assert_location, ensure_trailing_slash, is_dir_url, is_hierarchical, is_trailing_dir, next_temp_id, normalize_prefix, resolve_path, retry_on_busy_async,
@@ -297,8 +297,7 @@ impl Fs {
     }
     ensure(!req.is_empty(), || inv_path(&url, "open requires at least one of read, write, or append"))?;
     let (m, c, ctx) = self.prep_confined(&url, req, |o| o.open, "open", !opts.create_new).await?;
-    ensure(!(opts.create_new && opts.if_match.is_some()), || inv_path(&url, "cannot combine create_new and if_match"))?;
-    ensure(!((opts.create || opts.create_new || opts.truncate) && !(opts.write || opts.append)), || inv_path(&url, "create/truncate requires write or append"))?;
+    validate_open_opts(&opts, &url)?;
     let can_read = opts.read;
     let can_write = opts.write || opts.append;
     let handle = m.provider.open(c, opts, &ctx).await.map_err(|e| self.redact_err(e, &url, req, "open"))?;
