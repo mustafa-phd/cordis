@@ -4,7 +4,7 @@ use crate::{
   DEFAULT_WASM_BUILD_TARGET, MAX_KEY_FILE_BYTES, MAX_LEDGER_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, SECRET_KEY_FILE_VERSION, SUPPORTED_WIT_WORLDS, decode_postcard, encode_postcard,
   ensure, read_bounded_bytes,
 };
-use cordis_fs::{SafeOpenOptions, ensure_parent, non_empty_parent, open_file_leaf_nofollow, parent_dir_or_dot};
+use cordis_fs::{SafeOpenOptions, open_file_leaf_nofollow, parent_dir_or_dot};
 use cordis_integrity::{Blake3Hash, IntegrityLedger, KeyRoles, LedgerCheckpoint, ML_DSA_65_SECRET_KEY_LEN, MlDsa65Keypair, MlDsa65SecretKey, PostcardCodec as _, TrustStore, Zeroizing};
 use cordis_package_wasm::{
   WasmPluginManifest, decode_wasm_envelope, encode_wasm_envelope, find_forbidden_native_extension, is_wasm_path, sign_wasm_artifact, validate_wasm_component_header, verify_wasm_envelope,
@@ -364,43 +364,60 @@ fn decode_secret_key(b: &Zeroizing<Vec<u8>>, p: &Path) -> Result<MlDsa65SecretKe
   MlDsa65SecretKey::try_from_slice(&env.secret_key_bytes).map_err(|e| format!("invalid secret key: {e}"))
 }
 
-fn random_temp_sibling(p: &Path) -> std::result::Result<PathBuf, String> {
-  let mut r = [0u8; 16];
-  getrandom::fill(&mut r).map_err(|e| format!("CSPRNG failed: {e}"))?;
-  let hex = cordis_integrity::codec::encode_hex_lower(&r);
-  let name = format!(".{}.tmp.{hex}", p.file_name().and_then(|n| n.to_str()).unwrap_or("key"));
-  Ok(non_empty_parent(p).map_or_else(|| PathBuf::from(&name), |d| d.join(&name)))
+struct TempFileGuard<'a> {
+  parent: &'a cordis_fs::CapDir,
+  name: String,
+  committed: bool,
 }
-
-fn create_and_write_file(p: &Path, b: &[u8], mode: u32, lbl: &str) -> std::result::Result<(), String> {
-  use std::io::Write;
-  let parent = parent_dir_or_dot(p);
-  let canon_parent = std::fs::canonicalize(parent).map_err(|e| format!("create {lbl}: {e}"))?;
-  let name = p.file_name().ok_or_else(|| format!("create {lbl}: path {} has no file name", p.display()))?;
-  let mut f = cordis_fs::open_file_nofollow_in(&canon_parent, Path::new(name), cordis_fs::SafeOpenOptions::write_create_new().with_mode(mode)).map_err(|e| format!("create {lbl}: {e}"))?;
-  if let Err(e) = f.write_all(b).and_then(|()| f.flush()).and_then(|()| f.sync_all()) {
-    drop(f);
-    let _ = std::fs::remove_file(p);
-    return Err(format!("write {lbl}: {e}"));
+impl Drop for TempFileGuard<'_> {
+  fn drop(&mut self) {
+    if !self.committed {
+      let _ = self.parent.remove_file(&self.name);
+    }
   }
-  Ok(())
 }
 
 fn write_file_atomic_with_mode(p: &Path, b: &[u8], mode: u32, lbl: &str, force: bool) -> std::result::Result<(), String> {
-  use std::io::ErrorKind;
-  ensure_parent(p)?;
-  match std::fs::symlink_metadata(p) {
-    Ok(m) if m.file_type().is_symlink() => return Err(format!("refusing to overwrite symlink {lbl} {}", p.display())),
-    Ok(m) if m.is_dir() => return Err(format!("refusing to overwrite directory {lbl} {}", p.display())),
-    Ok(_) if !force => return Err(format!("refusing to overwrite existing {lbl} {} without --force", p.display())),
-    Ok(_) => {}
-    Err(e) if e.kind() == ErrorKind::NotFound => {}
-    Err(e) => return Err(format!("inspect {lbl}: {e}")),
+  use std::io::{ErrorKind, Write};
+  let leaf = p.file_name().ok_or_else(|| format!("create {lbl}: path {} has no file name", p.display()))?;
+  let parent_dir = cordis_fs::create_dir_all_leaf_nofollow(parent_dir_or_dot(p), None).map_err(|e| format!("create parent dir for {lbl}: {e}"))?;
+  let check_target = |dir: &cordis_fs::CapDir| -> std::result::Result<(), String> {
+    match dir.symlink_metadata(leaf) {
+      Ok(m) if m.file_type().is_symlink() => Err(format!("refusing to overwrite symlink {lbl} {}", p.display())),
+      Ok(m) if m.is_dir() => Err(format!("refusing to overwrite directory {lbl} {}", p.display())),
+      Ok(_) if !force => Err(format!("refusing to overwrite existing {lbl} {} without --force", p.display())),
+      Ok(_) => Ok(()),
+      Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+      Err(e) => Err(format!("inspect {lbl}: {e}")),
+    }
+  };
+  check_target(&parent_dir)?;
+  let mut r = [0u8; 16];
+  getrandom::fill(&mut r).map_err(|e| format!("CSPRNG failed: {e}"))?;
+  let tmp_name = format!(".{}.tmp.{}", leaf.to_str().unwrap_or("key"), cordis_integrity::codec::encode_hex_lower(&r));
+  let mut f = cordis_fs::open_file_nofollow_in_dir(&parent_dir, Path::new(&tmp_name), cordis_fs::SafeOpenOptions::write_create_new().with_mode(mode)).map_err(|e| format!("create temp key: {e}"))?;
+  let mut guard = TempFileGuard { parent: &parent_dir, name: tmp_name, committed: false };
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    f.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777)).map_err(|e| format!("set permissions for {lbl}: {e}"))?;
   }
-  let tmp = random_temp_sibling(p)?;
-  create_and_write_file(&tmp, b, mode, "temp key")?;
-  std::fs::rename(&tmp, p).map_err(|e| {
-    let _ = std::fs::remove_file(&tmp);
-    format!("replace {lbl}: {e}")
-  })
+  f.write_all(b).and_then(|()| f.flush()).and_then(|()| f.sync_all()).map_err(|e| format!("write {lbl}: {e}"))?;
+  drop(f);
+  if !force {
+    match parent_dir.hard_link(&guard.name, &parent_dir, leaf) {
+      Ok(()) => {
+        let _ = parent_dir.remove_file(&guard.name);
+        guard.committed = true;
+        return Ok(());
+      }
+      Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(format!("refusing to overwrite existing {lbl} {} without --force", p.display())),
+      Err(e) if e.kind() != ErrorKind::Unsupported => return Err(format!("replace {lbl}: {e}")),
+      Err(_) => {}
+    }
+  }
+  check_target(&parent_dir)?;
+  parent_dir.rename(&guard.name, &parent_dir, leaf).map_err(|e| format!("replace {lbl}: {e}"))?;
+  guard.committed = true;
+  Ok(())
 }

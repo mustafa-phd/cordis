@@ -627,7 +627,7 @@ fn is_plain_yaml_str(s: &str) -> bool {
 }
 
 #[inline]
-pub(crate) fn write_yaml_quoted(out: &mut String, s: &str) {
+fn write_yaml_quoted(out: &mut String, s: &str) {
   const HEX: &[u8; 16] = b"0123456789abcdef";
   let (b, mut lit) = (s.as_bytes(), 0usize);
   out.reserve(b.len() + 2);
