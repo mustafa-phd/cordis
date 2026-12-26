@@ -145,9 +145,8 @@ impl FsProvider for LocalFs {
         .transpose()?
         .flatten();
       let root = match (&self.confined_root, root) {
-        (Some(fixed), Some(cr)) if cr.strip_prefix(fixed.as_ref()).is_ok_and(|rel| !rel.components().any(|c| matches!(c, std::path::Component::ParentDir))) => Some(cr),
-        (Some(fixed), _) => Some(fixed.to_path_buf()),
-        (None, cr) => cr,
+        (Some(fixed), cr) => Some(Self::merge_root(cr.map(|p| Arc::from(p.into_boxed_path())).as_ref(), fixed)),
+        (None, cr) => cr.map(|p| Arc::from(p.into_boxed_path())),
       };
       resolve_realpath_sync(&p, t, root.as_deref(), Some(&self.roots), url, true)
     })())

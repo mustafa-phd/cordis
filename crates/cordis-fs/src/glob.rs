@@ -51,9 +51,16 @@ fn any_ancestor_match(path: &str, min_len: usize, mut f: impl FnMut(&str) -> boo
   }
   false
 }
+#[inline(always)]
+fn bloom_bit(s: &str) -> u64 {
+  let b = s.as_bytes();
+  let h = (b[0] as usize) ^ (b[b.len() - 1] as usize).wrapping_mul(7) ^ b.len().wrapping_mul(13);
+  1u64 << (h & 63)
+}
 #[inline]
-fn insert_masked(set: &mut Option<FastHashSet<String>>, mask: &mut u64, val: String) {
-  *mask |= 1u64 << val.len().min(63);
+fn insert_masked(set: &mut Option<FastHashSet<String>>, len_mask: &mut u64, bloom: &mut u64, val: String) {
+  *len_mask |= 1u64 << val.len().min(63);
+  *bloom |= bloom_bit(&val);
   set.get_or_insert_with(FastHashSet::default).insert(val);
 }
 
@@ -117,6 +124,7 @@ pub struct GlobMatcher {
   dir_literals: Option<FastHashSet<String>>,
   ext_set: Option<FastHashSet<String>>,
   ext_len_mask: u64,
+  ext_bloom: u64,
   any_depth_dirs: Option<FastHashSet<String>>,
   any_depth_dir_len_mask: u64,
   patterns: Vec<GlobPattern>,
@@ -170,6 +178,9 @@ impl GlobMatcher {
   }
   #[inline(always)]
   fn matches_any_depth_dir(&self, n: &str) -> bool {
+    if self.any_depth_dir_len_mask == 0 {
+      return false;
+    }
     let Some(ref dirs) = self.any_depth_dirs else { return false };
     let nb = n.as_bytes();
     let mut seg_start = 0usize;
@@ -187,7 +198,7 @@ impl GlobMatcher {
   }
   #[inline(always)]
   fn has_ext(&self, ext: &str) -> bool {
-    (self.ext_len_mask & (1u64 << ext.len().min(63))) != 0 && self.ext_set.as_ref().is_some_and(|s| s.contains(ext))
+    (self.ext_len_mask & (1u64 << ext.len().min(63))) != 0 && (self.ext_bloom & bloom_bit(ext)) != 0 && self.ext_set.as_ref().is_some_and(|s| s.contains(ext))
   }
   #[inline(always)]
   fn matches_ext(&self, n: &str) -> bool {
@@ -263,27 +274,28 @@ impl GlobMatcher {
     let lit_max = self.literals.as_ref().and_then(|l| l.iter().map(|s| s.trim_end_matches('/').bytes().filter(|&b| b == b'/').count() + 1).max()).unwrap_or(0);
     Some(lit_max.max(self.max_pat_depth))
   }
+  fn charge_unbounded(&mut self, raw: &str) -> FsResult<()> {
+    self.cost = self.cost.saturating_add(raw.len());
+    check_cost(self.cost, raw)?;
+    self.unbounded_depth = true;
+    self.record_prune_prefix(None);
+    Ok(())
+  }
   fn push_raw(&mut self, raw: &str, braces: bool) -> FsResult<()> {
     let t = raw.trim_start_matches('/');
     if t.is_empty() {
       self.cost = self.cost.saturating_add(raw.len().max(1));
-      check_cost(self.cost, raw)?;
-      return Ok(());
+      return check_cost(self.cost, raw);
     }
     if let Some(suf) = t.strip_prefix("**/*").filter(|r| is_simple_ext(r)) {
-      self.cost = self.cost.saturating_add(raw.len());
-      check_cost(self.cost, raw)?;
-      self.unbounded_depth = true;
-      self.record_prune_prefix(None);
-      insert_masked(&mut self.ext_set, &mut self.ext_len_mask, suf.to_owned());
+      self.charge_unbounded(raw)?;
+      insert_masked(&mut self.ext_set, &mut self.ext_len_mask, &mut self.ext_bloom, suf.to_owned());
       return Ok(());
     }
     if let Some(dir) = t.strip_prefix("**/").and_then(|r| r.strip_suffix("/**")).filter(|d| is_plain_segment(d)) {
-      self.cost = self.cost.saturating_add(raw.len());
-      check_cost(self.cost, raw)?;
-      self.unbounded_depth = true;
-      self.record_prune_prefix(None);
-      insert_masked(&mut self.any_depth_dirs, &mut self.any_depth_dir_len_mask, dir.to_owned());
+      self.charge_unbounded(raw)?;
+      self.any_depth_dir_len_mask |= 1u64 << dir.len().min(63);
+      self.any_depth_dirs.get_or_insert_with(FastHashSet::default).insert(dir.to_owned());
       return Ok(());
     }
     let lead_slashes = raw.len() - t.len();
@@ -311,7 +323,7 @@ impl GlobMatcher {
         {
           self.unbounded_depth = true;
           self.record_prune_prefix(None);
-          expanded.into_iter().for_each(|suf| insert_masked(&mut self.ext_set, &mut self.ext_len_mask, suf));
+          expanded.into_iter().for_each(|suf| insert_masked(&mut self.ext_set, &mut self.ext_len_mask, &mut self.ext_bloom, suf));
           return Ok(());
         }
         let Some(pat) = GlobPattern::compile(fg, pre, trail) else {

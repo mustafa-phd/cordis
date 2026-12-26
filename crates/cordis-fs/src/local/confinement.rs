@@ -1,6 +1,8 @@
 #[cfg(unix)]
 pub use super::safe_open_prim::CapMetadataExt;
-use super::safe_open_prim::{BoundedReadError, open_ambient_dir, open_ambient_nofollow, open_dir_step, open_leaf_nofollow_in_dir, read_bounded_file_into, split_anchor_comps, walk_dirs_nofollow};
+use super::safe_open_prim::{
+  BoundedReadError, open_ambient_dir, open_ambient_nofollow, open_dir_step, open_leaf_nofollow_in_dir, read_bounded_file_into, split_anchor_comps, walk_dirs_nofollow, walk_dirs_nofollow_ref,
+};
 pub use super::safe_open_prim::{CapDir, SafeOpenOptions};
 use super::{
   io_util::{Op, cap_meta, cap_to_stats, decode_os, denied, err_for, has_trailing_sep, inv, io_err, is_escape_err, join_rel_to_url, not_dir, path_to_url, to_entry, to_entry_owned, to_path},
@@ -162,9 +164,9 @@ fn require_file_path(path: &Path, rel_only: bool) -> io::Result<()> {
 }
 fn open_leaf_from(anchor: &CapDir, comps: &[&OsStr], path: &Path, opts: SafeOpenOptions) -> io::Result<File> {
   let (&leaf, parents) = comps.split_last().ok_or_else(|| inv_io(format!("path {} has no file name", path.display())))?;
-  match parents.split_first() {
+  match walk_dirs_nofollow_ref(anchor, parents, None)? {
     None => open_leaf_nofollow_in_dir(anchor, leaf, opts),
-    Some((&first, rest)) => open_leaf_nofollow_in_dir(&walk_dirs_nofollow(open_dir_step(anchor, first, false)?, rest, None)?, leaf, opts),
+    Some(dir) => open_leaf_nofollow_in_dir(&dir, leaf, opts),
   }
 }
 pub fn open_dir_nofollow(path: &Path) -> io::Result<CapDir> {
@@ -212,15 +214,18 @@ pub fn create_dir_all_leaf_nofollow(path: &Path, mode: Option<u32>) -> io::Resul
   if !matches!(norm.components().next_back(), Some(Component::Normal(_))) {
     return open_ambient_dir(&norm);
   }
+  fn cur_dir_path(p: &Path) -> &Path {
+    if p.as_os_str().is_empty() { Path::new(".") } else { p }
+  }
   let (mut cur, mut missing) = (norm.as_path(), Vec::new());
   let dir = loop {
     match cur.components().next_back() {
       Some(Component::Normal(name)) => (missing.push(name), cur = cur.parent().unwrap_or_else(|| Path::new(""))).0,
       Some(Component::CurDir) => cur = cur.parent().unwrap_or_else(|| Path::new("")),
       Some(Component::ParentDir) => return Err(inv_io(format!("parent traversal ('..') disallowed: {}", path.display()))),
-      None | Some(Component::RootDir | Component::Prefix(_)) => break open_ambient_dir(if cur.as_os_str().is_empty() { Path::new(".") } else { cur })?,
+      None | Some(Component::RootDir | Component::Prefix(_)) => break open_ambient_dir(cur_dir_path(cur))?,
     }
-    match open_ambient_dir(if cur.as_os_str().is_empty() { Path::new(".") } else { cur }) {
+    match open_ambient_dir(cur_dir_path(cur)) {
       Ok(d) => break d,
       Err(e) if e.kind() == ErrorKind::NotFound => continue,
       Err(e) => return Err(e),
@@ -405,18 +410,17 @@ impl RootCache {
     guard.index.insert(key, slot_idx);
   }
   pub(super) fn invalidate_if_same(&self, root: &Path, stale: &Arc<ConfinedDir>) {
-    let mut guard = write(&self.inner);
-    if let Some(&idx) = guard.index.get(root)
-      && guard.slots[idx].as_ref().is_some_and(|s| Arc::ptr_eq(&s.dir, stale))
-    {
-      guard.index.remove(root);
-      guard.slots[idx] = None;
-      guard.free.push(idx);
-    }
+    self.evict_if(root, |s| Arc::ptr_eq(&s.dir, stale));
   }
   pub(super) fn remove(&self, root: &Path) {
+    self.evict_if(root, |_| true);
+  }
+  fn evict_if(&self, root: &Path, pred: impl FnOnce(&RootSlot) -> bool) {
     let mut guard = write(&self.inner);
-    if let Some(idx) = guard.index.remove(root) {
+    if let Some(&idx) = guard.index.get(root)
+      && guard.slots[idx].as_ref().is_some_and(pred)
+    {
+      guard.index.remove(root);
       guard.slots[idx] = None;
       guard.free.push(idx);
     }
@@ -928,14 +932,8 @@ fn push_target_front(queue: &mut VecDeque<OsString>, target: &Path, url: &Url) -
 }
 fn reopen_rel_dir(root_dir: &CapDir, rel: &Path) -> io::Result<CapDir> {
   let mut comps = rel.components().filter_map(|c| if let Component::Normal(s) = c { Some(s) } else { None });
-  let Some(first) = comps.next() else {
-    return Err(io::Error::new(ErrorKind::InvalidInput, "empty relative path"));
-  };
-  let mut cur = open_dir_step(root_dir, first, true)?;
-  for seg in comps {
-    cur = open_dir_step(&cur, seg, true)?;
-  }
-  Ok(cur)
+  let first = comps.next().ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "empty relative path"))?;
+  comps.try_fold(open_dir_step(root_dir, first, true)?, |cur, seg| open_dir_step(&cur, seg, true))
 }
 pub(super) fn resolve_rel_in_dir(
   root_dir: &CapDir, root: &Path, canon_root: &Path, rel: &Path, trailing: bool, url: &Url, deep_missing: bool,
@@ -966,24 +964,16 @@ pub(super) fn resolve_rel_in_dir(
     }
     let is_last = queue.as_ref().is_none_or(VecDeque::is_empty) && comps.peek().is_none();
     let (base, seg_path) = (cur_dir.as_ref().unwrap_or(root_dir), Path::new(seg_os));
-    let drain_missing = |cur_rel: &mut PathBuf,
-                         seg: &OsStr,
-                         q: Option<VecDeque<OsString>>,
-                         rem_comps: &mut dyn Iterator<Item = &OsStr>,
-                         df: bool,
-                         e: io::Error|
-     -> FsResult<(PathBuf, bool, Option<CapMetadata>, Option<CapDir>)> {
+    let drain_missing = |cur_rel: &mut PathBuf, q: Option<VecDeque<OsString>>, rem_comps: &mut dyn Iterator<Item = &OsStr>, e: io::Error| {
       ensure(deep_missing, || err_for(true, e, url, Op::Other))?;
-      cur_rel.push(seg);
-      if let Some(q) = q {
-        for rem in q {
-          if rem == OsStr::new("..") { ensure(cur_rel.pop(), || denied(url, "escapes confinement"))? } else { cur_rel.push(decode_os(&rem, url)?) }
-        }
+      cur_rel.push(seg_os);
+      for rem in q.into_iter().flatten() {
+        if rem == OsStr::new("..") { ensure(cur_rel.pop(), || denied(url, "escapes confinement"))? } else { cur_rel.push(decode_os(&rem, url)?) }
       }
       for rem in rem_comps {
         cur_rel.push(decode_os(rem, url)?);
       }
-      Ok((std::mem::take(cur_rel), df, None, None))
+      Ok((std::mem::take(cur_rel), dir_flag, None, None))
     };
     let meta = if !is_last {
       match open_dir_step(base, seg_os, true) {
@@ -992,12 +982,12 @@ pub(super) fn resolve_rel_in_dir(
           cur_dir = Some(next_dir);
           continue;
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => return drain_missing(&mut cur_rel, seg_os, queue, &mut comps, dir_flag, e),
+        Err(e) if e.kind() == ErrorKind::NotFound => return drain_missing(&mut cur_rel, queue, &mut comps, e),
         Err(hop_err) => match base.symlink_metadata(seg_path) {
           Ok(m) if m.file_type().is_symlink() => m,
           Ok(m) if !m.is_dir() => return Err(not_dir(url)),
           Ok(_) => return Err(err_for(true, hop_err, url, Op::Other)),
-          Err(e) if e.kind() == ErrorKind::NotFound => return drain_missing(&mut cur_rel, seg_os, queue, &mut comps, dir_flag, e),
+          Err(e) if e.kind() == ErrorKind::NotFound => return drain_missing(&mut cur_rel, queue, &mut comps, e),
           Err(e) => return Err(err_for(true, e, url, Op::Other)),
         },
       }

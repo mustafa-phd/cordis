@@ -280,16 +280,6 @@ pub(crate) fn push_encoded_path(out: &mut String, s: &str) {
     utf8_percent_encode(s, NAME_ENCODE_SET).for_each(|c| out.push_str(c));
   }
 }
-#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
-pub(crate) fn join_rel_url(root: &Url, rel: &str) -> FsResult<Url> {
-  if rel.is_empty() {
-    return Ok(root.clone());
-  }
-  if rel.as_bytes().iter().all(|&c| !needs_name_encode(c) && (root.scheme() != "file" || c != b'|')) {
-    return Ok(clone_url_with_path(root, &[root.path().trim_end_matches('/'), "/", rel]));
-  }
-  rel.split('/').try_fold(root.clone(), |cur, seg| join_child_url(&cur, seg))
-}
 #[inline]
 fn check_segment(seg: &str, is_file_first: bool) -> Result<bool, ()> {
   let b = seg.as_bytes();
