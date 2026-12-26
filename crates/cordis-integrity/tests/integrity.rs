@@ -2236,8 +2236,21 @@ fn ledger_checkpoint_c2sp_signed_note_rejects_malformed_and_oversized_inputs() {
 #[cfg(all(feature = "ledger", feature = "pqc"))]
 #[test]
 fn ledger_checkpoint_c2sp_security_extension_malleability_and_signature_shadowing() {
-  use base64::Engine as _;
-  use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+  const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let b64_encode = |bytes: &[u8]| -> String {
+    let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
+    let (chunks, rem) = bytes.as_chunks::<3>();
+    for &[a, b, c] in chunks {
+      let n = (u32::from(a) << 16) | (u32::from(b) << 8) | u32::from(c);
+      out.extend_from_slice(&[B64[((n >> 18) & 63) as usize], B64[((n >> 12) & 63) as usize], B64[((n >> 6) & 63) as usize], B64[(n & 63) as usize]]);
+    }
+    match rem {
+      [a] => out.extend_from_slice(&[B64[(a >> 2) as usize], B64[((a & 3) << 4) as usize], b'=', b'=']),
+      [a, b] => out.extend_from_slice(&[B64[(a >> 2) as usize], B64[(((a & 3) << 4) | (b >> 4)) as usize], B64[((b & 15) << 2) as usize], b'=']),
+      _ => {}
+    }
+    String::from_utf8(out).unwrap()
+  };
 
   let k = kp(143);
   let mut ledger = IntegrityLedger::new();
@@ -2266,7 +2279,7 @@ fn ledger_checkpoint_c2sp_security_extension_malleability_and_signature_shadowin
     let mut raw = Vec::with_capacity(4 + sig_bytes.len());
     raw.extend_from_slice(key_hash);
     raw.extend_from_slice(sig_bytes);
-    BASE64_STANDARD.encode(&raw)
+    b64_encode(&raw)
   };
 
   // (b1) Prepending a colliding truncated/witness signature does NOT prevent decoding or verification

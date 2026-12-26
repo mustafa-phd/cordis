@@ -127,6 +127,49 @@ pub(crate) fn check_version(actual: u16, expected: u16, label: &str) -> Result<(
   (actual == expected).then_some(()).ok_or_else(|| IntegrityError::Serialization(alloc::format!("unsupported {label} version {actual} (expected {expected})")))
 }
 
+#[inline]
+pub(crate) fn check_digest(label: &str, expected: Blake3Hash, actual: Blake3Hash) -> Result<(), IntegrityError> {
+  (expected == actual).then_some(()).ok_or_else(|| IntegrityError::DigestMismatch { label: label.into(), expected, actual })
+}
+
+#[cfg(feature = "ledger")]
+pub(crate) fn de_bounded_str<'de, D: serde::Deserializer<'de>>(d: D, max: usize, kind: &'static str, empty_err: Option<&'static str>) -> Result<String, D::Error> {
+  struct BoundedStrVisitor {
+    max: usize,
+    kind: &'static str,
+    empty_err: Option<&'static str>,
+  }
+  impl serde::de::Visitor<'_> for BoundedStrVisitor {
+    type Value = String;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      if self.empty_err.is_some() { write!(f, "non-empty {} (max {} bytes)", self.kind, self.max) } else { write!(f, "{} (max {} bytes)", self.kind, self.max) }
+    }
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<String, E> {
+      if v.is_empty()
+        && let Some(msg) = self.empty_err
+      {
+        return Err(E::custom(IntegrityError::Serialization(msg.into())));
+      }
+      if v.len() > self.max {
+        return Err(E::custom(IntegrityError::LimitExceeded { kind: self.kind, limit: self.max, actual: v.len() }));
+      }
+      Ok(alloc::borrow::ToOwned::to_owned(v))
+    }
+    fn visit_string<E: serde::de::Error>(self, v: String) -> Result<String, E> {
+      if v.is_empty()
+        && let Some(msg) = self.empty_err
+      {
+        return Err(E::custom(IntegrityError::Serialization(msg.into())));
+      }
+      if v.len() > self.max {
+        return Err(E::custom(IntegrityError::LimitExceeded { kind: self.kind, limit: self.max, actual: v.len() }));
+      }
+      Ok(v)
+    }
+  }
+  d.deserialize_str(BoundedStrVisitor { max, kind, empty_err })
+}
+
 pub(crate) fn de_bounded_seq<'de, T: serde::Deserialize<'de>, D: serde::Deserializer<'de>>(d: D, max: usize, kind: &'static str) -> Result<alloc::vec::Vec<T>, D::Error> {
   struct SeqVisitor<T>(usize, &'static str, core::marker::PhantomData<T>);
   impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for SeqVisitor<T> {

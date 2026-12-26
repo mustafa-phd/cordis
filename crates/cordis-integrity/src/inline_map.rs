@@ -430,57 +430,75 @@ impl<K, V, const N: usize> InlineMap<K, V, N> {
   }
 }
 
-enum IterInner<'a, K, V> {
-  Inline(core::slice::Iter<'a, Option<(K, V)>>),
-  Heap(core::slice::Iter<'a, Option<Slot<K, V>>>),
+macro_rules! define_inline_map_iter {
+  (
+    $(#[$enum_attr:meta])*
+    enum $inner:ident < $($lt:lifetime,)? K, V $(, const $n:ident: usize)? > {
+      Inline($inline_ty:ty),
+      Heap($heap_ty:ty),
+    }
+    $(#[$struct_attr:meta])*
+    pub struct $name:ident < $($slt:lifetime,)? K, V $(, const $sn:ident: usize = $sdef:literal)? >;
+    type Item = $item:ty;
+    inline = |$is:ident| $inline_map:expr;
+    heap = |$hs:ident| $heap_map:expr;
+  ) => {
+    $(#[$enum_attr])*
+    enum $inner<$($lt,)? K, V $(, const $n: usize)?> {
+      Inline($inline_ty),
+      Heap($heap_ty),
+    }
+    $(#[$struct_attr])*
+    pub struct $name<$($slt,)? K, V $(, const $sn: usize = $sdef)?>($inner<$($slt,)? K, V $(, $sn)?>);
+    impl<$($lt,)? K, V $(, const $n: usize)?> Iterator for $name<$($lt,)? K, V $(, $n)?> {
+      type Item = $item;
+      #[inline]
+      fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.0 {
+          $inner::Inline(it) => it.find_map(|$is| $inline_map),
+          $inner::Heap(it) => it.find_map(|$hs| $heap_map),
+        }
+      }
+    }
+  };
 }
-/// Borrowing iterator over entries of an [`InlineMap`].
-pub struct Iter<'a, K, V>(IterInner<'a, K, V>);
-impl<'a, K, V> Iterator for Iter<'a, K, V> {
+
+define_inline_map_iter!(
+  enum IterInner<'a, K, V> {
+    Inline(core::slice::Iter<'a, Option<(K, V)>>),
+    Heap(core::slice::Iter<'a, Option<Slot<K, V>>>),
+  }
+  /// Borrowing iterator over entries of an [`InlineMap`].
+  pub struct Iter<'a, K, V>;
   type Item = (&'a K, &'a V);
-  #[inline]
-  fn next(&mut self) -> Option<Self::Item> {
-    match &mut self.0 {
-      IterInner::Inline(it) => it.find_map(|s| s.as_ref().map(|(k, v)| (k, v))),
-      IterInner::Heap(it) => it.find_map(|s| s.as_ref().map(|s| (&s.key, &s.val))),
-    }
-  }
-}
+  inline = |s| s.as_ref().map(|(k, v)| (k, v));
+  heap = |s| s.as_ref().map(|s| (&s.key, &s.val));
+);
 
-enum IterMutInner<'a, K, V> {
-  Inline(core::slice::IterMut<'a, Option<(K, V)>>),
-  Heap(core::slice::IterMut<'a, Option<Slot<K, V>>>),
-}
-/// Mutably borrowing iterator over entries of an [`InlineMap`].
-pub struct IterMut<'a, K, V>(IterMutInner<'a, K, V>);
-impl<'a, K, V> Iterator for IterMut<'a, K, V> {
+define_inline_map_iter!(
+  enum IterMutInner<'a, K, V> {
+    Inline(core::slice::IterMut<'a, Option<(K, V)>>),
+    Heap(core::slice::IterMut<'a, Option<Slot<K, V>>>),
+  }
+  /// Mutably borrowing iterator over entries of an [`InlineMap`].
+  pub struct IterMut<'a, K, V>;
   type Item = (&'a K, &'a mut V);
-  #[inline]
-  fn next(&mut self) -> Option<Self::Item> {
-    match &mut self.0 {
-      IterMutInner::Inline(it) => it.find_map(|s| s.as_mut().map(|(k, v)| (&*k, v))),
-      IterMutInner::Heap(it) => it.find_map(|s| s.as_mut().map(|s| (&s.key, &mut s.val))),
-    }
-  }
-}
+  inline = |s| s.as_mut().map(|(k, v)| (&*k, v));
+  heap = |s| s.as_mut().map(|s| (&s.key, &mut s.val));
+);
 
-#[allow(clippy::large_enum_variant)]
-enum IntoIterInner<K, V, const N: usize> {
-  Inline(core::array::IntoIter<Option<(K, V)>, N>),
-  Heap(alloc::vec::IntoIter<Option<Slot<K, V>>>),
-}
-/// Owning iterator over entries of an [`InlineMap`].
-pub struct IntoIter<K, V, const N: usize = 8>(IntoIterInner<K, V, N>);
-impl<K, V, const N: usize> Iterator for IntoIter<K, V, N> {
-  type Item = (K, V);
-  #[inline]
-  fn next(&mut self) -> Option<Self::Item> {
-    match &mut self.0 {
-      IntoIterInner::Inline(it) => it.find_map(|s| s),
-      IntoIterInner::Heap(it) => it.find_map(|s| s.map(|s| (s.key, s.val))),
-    }
+define_inline_map_iter!(
+  #[allow(clippy::large_enum_variant)]
+  enum IntoIterInner<K, V, const N: usize> {
+    Inline(core::array::IntoIter<Option<(K, V)>, N>),
+    Heap(alloc::vec::IntoIter<Option<Slot<K, V>>>),
   }
-}
+  /// Owning iterator over entries of an [`InlineMap`].
+  pub struct IntoIter<K, V, const N: usize = 8>;
+  type Item = (K, V);
+  inline = |s| s;
+  heap = |s| s.map(|s| (s.key, s.val));
+);
 
 impl<K, V, const N: usize> IntoIterator for InlineMap<K, V, N> {
   type Item = (K, V);

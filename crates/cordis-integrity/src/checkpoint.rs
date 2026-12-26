@@ -1,14 +1,10 @@
-use std::fmt;
 use std::path::{Path, PathBuf};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use serde::de::{self, Visitor};
 use serde::{Deserialize, Serialize};
 
 use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, encode_postcard_bounded};
 use crate::envelope::{SignedEnvelope, SignedEnvelopeRef, decode_signed_envelope_wire};
-use crate::error::{IntegrityError, check_version, map_decode_err, ser_err};
+use crate::error::{IntegrityError, check_digest, check_version, de_bounded_str, map_decode_err, ser_err};
 use crate::hash::{Blake3Hash, StackBlake3Hasher};
 use crate::ledger::IntegrityLedger;
 use crate::merkle::{MerkleConsistencyProof, MerkleInclusionProof};
@@ -25,6 +21,84 @@ const C2SP_SIG_PREFIX: &str = "\u{2014} ";
 const C2SP_EXT_PREFIX: &str = "cordis ";
 const C2SP_KEY_HASH_LEN: usize = 4;
 const MAX_C2SP_CANDIDATE_SIGNATURES: usize = 16;
+const B64_ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const B64_DEC: [u8; 256] = {
+  let mut t = [0xFFu8; 256];
+  let mut i = 0u8;
+  while i < 64 {
+    t[B64_ENC[i as usize] as usize] = i;
+    i += 1;
+  }
+  t
+};
+
+fn encode_base64_standard(bytes: &[u8]) -> String {
+  let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
+  let (chunks, rem) = bytes.as_chunks::<3>();
+  for &[a, b, c] in chunks {
+    let n = (u32::from(a) << 16) | (u32::from(b) << 8) | u32::from(c);
+    out.extend_from_slice(&[B64_ENC[((n >> 18) & 63) as usize], B64_ENC[((n >> 12) & 63) as usize], B64_ENC[((n >> 6) & 63) as usize], B64_ENC[(n & 63) as usize]]);
+  }
+  match rem {
+    [a] => {
+      let n = u32::from(*a) << 16;
+      out.extend_from_slice(&[B64_ENC[((n >> 18) & 63) as usize], B64_ENC[((n >> 12) & 63) as usize], b'=', b'=']);
+    }
+    [a, b] => {
+      let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
+      out.extend_from_slice(&[B64_ENC[((n >> 18) & 63) as usize], B64_ENC[((n >> 12) & 63) as usize], B64_ENC[((n >> 6) & 63) as usize], b'=']);
+    }
+    _ => {}
+  }
+  String::from_utf8(out).unwrap_or_default()
+}
+
+fn decode_base64_standard(s: &str) -> Result<Vec<u8>, &'static str> {
+  let b = s.as_bytes();
+  if !b.len().is_multiple_of(4) {
+    return Err("invalid base64 length");
+  }
+  let mut out = Vec::with_capacity((b.len() / 4) * 3);
+  let (chunks, _) = b.as_chunks::<4>();
+  for (idx, &[c0, c1, c2, c3]) in chunks.iter().enumerate() {
+    let is_last = idx + 1 == chunks.len();
+    let (v0, v1) = (B64_DEC[c0 as usize], B64_DEC[c1 as usize]);
+    if (v0 | v1) >= 64 {
+      return Err("invalid base64 byte");
+    }
+    if c2 == b'=' {
+      if !is_last || c3 != b'=' {
+        return Err("invalid base64 padding");
+      }
+      if (v1 & 0x0F) != 0 {
+        return Err("non-canonical base64 trailing bits");
+      }
+      out.push((v0 << 2) | (v1 >> 4));
+    } else if c3 == b'=' {
+      if !is_last {
+        return Err("invalid base64 padding");
+      }
+      let v2 = B64_DEC[c2 as usize];
+      if v2 >= 64 {
+        return Err("invalid base64 byte");
+      }
+      if (v2 & 0x03) != 0 {
+        return Err("non-canonical base64 trailing bits");
+      }
+      out.push((v0 << 2) | (v1 >> 4));
+      out.push((v1 << 4) | (v2 >> 2));
+    } else {
+      let (v2, v3) = (B64_DEC[c2 as usize], B64_DEC[c3 as usize]);
+      if (v2 | v3) >= 64 {
+        return Err("invalid base64 byte");
+      }
+      out.push((v0 << 2) | (v1 >> 4));
+      out.push((v1 << 4) | (v2 >> 2));
+      out.push((v2 << 6) | v3);
+    }
+  }
+  Ok(out)
+}
 
 /// Verification key source for [`VerifyPolicy`].
 #[derive(Debug, Clone, Copy)]
@@ -125,18 +199,7 @@ fn parse_c2sp_ext_line(rest: &str) -> Result<(u16, Blake3Hash, Blake3Hash), Inte
 }
 
 fn de_bounded_origin<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-  struct OriginVisitor;
-  impl Visitor<'_> for OriginVisitor {
-    type Value = String;
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      write!(f, "non-empty ledger checkpoint origin (max {MAX_LEDGER_ORIGIN_BYTES} bytes)")
-    }
-    fn visit_str<E: de::Error>(self, v: &str) -> Result<String, E> {
-      validate_origin_len(v.len()).map_err(de::Error::custom)?;
-      Ok(v.to_owned())
-    }
-  }
-  d.deserialize_str(OriginVisitor)
+  de_bounded_str(d, MAX_LEDGER_ORIGIN_BYTES, "ledger checkpoint origin bytes", Some("ledger checkpoint origin cannot be empty"))
 }
 
 #[derive(Serialize)]
@@ -181,11 +244,6 @@ impl<'de> Deserialize<'de> for LedgerCheckpoint {
   fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
     SignedEnvelope::<CheckpointBody>::deserialize(d).map(Self::from_envelope)
   }
-}
-
-#[inline]
-fn check_digest(label: &str, expected: Blake3Hash, actual: Blake3Hash) -> Result<(), IntegrityError> {
-  (expected == actual).then_some(()).ok_or_else(|| IntegrityError::DigestMismatch { label: label.into(), expected, actual })
 }
 
 impl LedgerCheckpoint {
@@ -238,7 +296,7 @@ impl LedgerCheckpoint {
   pub fn to_c2sp_body(&self) -> Result<String, IntegrityError> {
     validate_c2sp_origin(&self.origin)?;
     check_version(self.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
-    let root_b64 = BASE64_STANDARD.encode(self.merkle_root.as_bytes());
+    let root_b64 = encode_base64_standard(self.merkle_root.as_bytes());
     Ok(format!("{}\n{}\n{}\n{}v={} head={} key={}\n", self.origin, self.entry_count, root_b64, C2SP_EXT_PREFIX, self.version, self.head_hash.to_hex(), self.key_id.to_hex()))
   }
   pub fn to_c2sp_note(&self, signer_name: &str) -> Result<String, IntegrityError> {
@@ -248,7 +306,7 @@ impl LedgerCheckpoint {
     let mut raw_sig = Vec::with_capacity(C2SP_KEY_HASH_LEN + sig_bytes.len());
     raw_sig.extend_from_slice(&self.key_id.as_bytes()[..C2SP_KEY_HASH_LEN]);
     raw_sig.extend_from_slice(sig_bytes);
-    let sig_b64 = BASE64_STANDARD.encode(&raw_sig);
+    let sig_b64 = encode_base64_standard(&raw_sig);
     let mut note = String::with_capacity(body.len() + 1 + C2SP_SIG_PREFIX.len() + signer_name.len() + 1 + sig_b64.len() + 1);
     note.push_str(&body);
     note.push('\n');
@@ -276,7 +334,7 @@ impl LedgerCheckpoint {
     let count_str = lines.next().ok_or_else(|| ser_err("C2SP checkpoint missing tree size line"))?;
     let entry_count = parse_canonical_u64(count_str, "tree size")?;
     let root_b64 = lines.next().ok_or_else(|| ser_err("C2SP checkpoint missing root hash line"))?;
-    let root_bytes = BASE64_STANDARD.decode(root_b64).map_err(|e| ser_err(format!("invalid C2SP root hash base64: {e}")))?;
+    let root_bytes = decode_base64_standard(root_b64).map_err(|e| ser_err(format!("invalid C2SP root hash base64: {e}")))?;
     let merkle_root = Blake3Hash::try_from_slice(&root_bytes)?;
 
     let mut ext: Option<(u16, Blake3Hash, Blake3Hash)> = None;
@@ -309,7 +367,7 @@ impl LedgerCheckpoint {
       if sig_b64.is_empty() {
         return Err(ser_err("C2SP signature line missing base64 payload"));
       }
-      let decoded = BASE64_STANDARD.decode(sig_b64).map_err(|e| ser_err(format!("invalid C2SP signature base64: {e}")))?;
+      let decoded = decode_base64_standard(sig_b64).map_err(|e| ser_err(format!("invalid C2SP signature base64: {e}")))?;
       if decoded.len() < C2SP_KEY_HASH_LEN {
         return Err(ser_err("C2SP signature payload truncated before 4-byte key hash"));
       }
