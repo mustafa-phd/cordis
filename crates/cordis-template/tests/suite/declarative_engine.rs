@@ -1776,6 +1776,54 @@ async fn render_to_string_async_single_slot_failure_and_timeout_emit_default_fal
   assert_eq!(render_to_string_async(&inline_fb_tpl, &HashMap::new(), &timeout_ctx).await.unwrap(), "<main><em>local</em></main>");
 }
 
+#[test]
+fn srcset_and_url_fast_path_fallback_matches_visit_sanitized() {
+  let srcset_tpl = compile("<img srcset={s} />");
+  let url_tpl = compile("<a href={u}>x</a>");
+  let ctx = RenderContext::new();
+
+  let ref_srcset = |val: &str| {
+    let mut out = String::new();
+    let _ = cordis_ssr::visit_sanitized_srcset_attr::<std::convert::Infallible>(val, |seg| {
+      cordis_ssr::write_escaped_attr(seg, &mut out);
+      Ok(())
+    });
+    format!(r#"<img srcset="{out}" />"#)
+  };
+  let ref_url = |val: &str| {
+    let mut out = String::new();
+    let _ = cordis_ssr::visit_sanitized_url_attr::<std::convert::Infallible>(val, |seg| {
+      cordis_ssr::write_escaped_attr(seg, &mut out);
+      Ok(())
+    });
+    format!(r#"<a href="{out}">x</a>"#)
+  };
+
+  // Comma immediately after an https:// URL must fall back to visit_sanitized so subsequent unsafe candidates are sanitized.
+  for payload in [
+    "https://a.com/1.png, javascript:evil", "https://a.com/1.png, javascript:alert(1)", "https://a.com/1.png, //evil.com/x.png", "https://a.com/1.png, data:text/html,x",
+    "https://a.com/1.png,,, javascript:evil", "https://a.com/1.png\x7f 1x, javascript:evil 2x", "https://a.com/1.png\x00 1x, javascript:evil 2x",
+    "https://res.cloudinary.com/demo/w_300,c_scale/a.jpg 300w, data:text/html,<svg/> 600w",
+  ] {
+    let rendered = render_to_string(&srcset_tpl, &props([("s", payload.into())]), &ctx).unwrap();
+    assert!(!rendered.contains("javascript:"), "srcset leaked javascript: for {payload:?}: {rendered}");
+    assert!(!rendered.contains("data:text/html"), "srcset leaked data: for {payload:?}: {rendered}");
+    assert!(!rendered.contains("//evil.com"), "srcset leaked protocol-relative URL for {payload:?}: {rendered}");
+    assert_eq!(rendered, ref_srcset(payload), "srcset mismatch vs visit_sanitized for {payload:?}");
+  }
+
+  // Comma-containing URLs without whitespace (WHATWG single-URL candidate) and control-char URLs must match visit_sanitized identically.
+  for payload in ["https://a.com/1.png,javascript:alert(1)", "https://a.com/1.png 1x, https://a.com/2.png 2x", "http://a.com/1.png?a=1&b=2 1x, https://a.com/2.png'x 2x"] {
+    let rendered = render_to_string(&srcset_tpl, &props([("s", payload.into())]), &ctx).unwrap();
+    assert_eq!(rendered, ref_srcset(payload), "srcset parity mismatch for {payload:?}");
+  }
+
+  for url in ["https://a.com/ok", "http://a.com/ok?a=1&b='2'", "https://a.com/trail ", "https://a.com/ctrl\x00\x0b\x7f", " \x00https://a.com/lead", " \x00javascript:alert(1)", "javascript:alert(1)"] {
+    let rendered = render_to_string(&url_tpl, &props([("u", url.into())]), &ctx).unwrap();
+    assert_eq!(rendered, ref_url(url), "url parity mismatch for {url:?}");
+  }
+}
+
 #[tokio::test]
 async fn sanitized_attr_fast_path_parity_and_srcset_bypass_regression() {
   let ctx = RenderContext::new();
