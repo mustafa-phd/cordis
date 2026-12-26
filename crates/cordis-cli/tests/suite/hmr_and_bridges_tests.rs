@@ -3250,3 +3250,77 @@ async fn hmr_reload_preserves_cli_inject_for_unsigned_plugin_and_ignores_for_sig
   hmr.dispose();
   rt.shutdown().await;
 }
+
+#[cfg(all(unix, feature = "hmr", feature = "template"))]
+#[tokio::test]
+async fn template_hmr_evicts_deleted_nested_files_and_dirs_under_symlinked_root() {
+  let dir = TestProject::new("template-hmr-symlink-eviction");
+  let real_root = dir.path().join("real_pages");
+  let symlink_root = dir.path().join("linked_pages");
+  let outside_dir = dir.path().join("outside");
+  std::fs::create_dir_all(real_root.join("sub")).unwrap();
+  std::fs::create_dir_all(real_root.join("nested/deep")).unwrap();
+  std::fs::create_dir_all(&outside_dir).unwrap();
+  std::fs::write(real_root.join("sub/page.cordis"), "<p>page</p>").unwrap();
+  std::fs::write(real_root.join("nested/deep/leaf.cordis"), "<p>leaf</p>").unwrap();
+  std::fs::write(real_root.join("keep.cordis"), "<p>keep</p>").unwrap();
+  let outside_file = outside_dir.join("other.cordis");
+  std::fs::write(&outside_file, "<p>outside</p>").unwrap();
+  symlink(&real_root, &symlink_root).unwrap();
+
+  let svc = Arc::new(TemplateService::with_config(TemplateConfig::default()));
+  svc.register_template("sub/page.cordis", "<p>page</p>").unwrap();
+  svc.register_template("nested/deep/leaf.cordis", "<p>leaf</p>").unwrap();
+  svc.register_template("keep.cordis", "<p>keep</p>").unwrap();
+
+  let registry = TemplateServiceRegistry::new();
+  registry.register_with_root(Arc::clone(&svc), Some(symlink_root.clone()));
+
+  let (_ctx, _loader, hmr) = crate::common::hmr_unsigned_harness();
+  hmr.bind_template_registry(&registry);
+
+  let sym_page = symlink_root.join("sub/page.cordis");
+  let sym_leaf = symlink_root.join("nested/deep/leaf.cordis");
+  let sym_keep = symlink_root.join("keep.cordis");
+  assert!(
+    hmr
+      .reload_template_paths_for_test(&[
+        (sym_page.clone(), cordis_fs::WatchEventKind::Modify),
+        (sym_leaf.clone(), cordis_fs::WatchEventKind::Modify),
+        (sym_keep.clone(), cordis_fs::WatchEventKind::Modify),
+      ])
+      .await
+  );
+  let cache = svc.cache();
+  let known = hmr.tracked_template_known_paths(&cache).expect("tracked cache");
+  assert!(known.contains(Path::new("sub/page.cordis")));
+  assert!(known.contains(Path::new("nested/deep/leaf.cordis")));
+  assert!(known.contains(Path::new("keep.cordis")));
+
+  // 1. Delete a nested template file through the symlink path -> evicted from TemplateCache and known_paths.
+  std::fs::remove_file(&sym_page).unwrap();
+  assert!(hmr.reload_template_paths_for_test(&[(sym_page, cordis_fs::WatchEventKind::Remove)]).await);
+  assert!(svc.get_by_path("sub/page.cordis").is_none(), "deleted nested template under symlink must be evicted from TemplateCache");
+  let known_after_file = hmr.tracked_template_known_paths(&cache).expect("tracked cache");
+  assert!(!known_after_file.contains(Path::new("sub/page.cordis")), "deleted nested template under symlink must be removed from known_paths");
+  assert!(svc.get_by_path("nested/deep/leaf.cordis").is_some());
+  assert!(known_after_file.contains(Path::new("nested/deep/leaf.cordis")));
+
+  // 2. Delete an entire nested directory through the symlink path -> path_in_root & multi-level ancestor canonicalization evict cleanly.
+  let sym_nested_dir = symlink_root.join("nested");
+  std::fs::remove_dir_all(&sym_nested_dir).unwrap();
+  assert!(hmr.reload_template_paths_for_test(&[(sym_nested_dir, cordis_fs::WatchEventKind::RemoveDir)]).await, "RemoveDir under symlinked root must match path_in_root");
+  assert!(hmr.reload_template_paths_for_test(&[(sym_leaf, cordis_fs::WatchEventKind::Remove)]).await);
+  assert!(svc.get_by_path("nested/deep/leaf.cordis").is_none(), "deleted template in removed nested dir under symlink must be evicted from TemplateCache");
+  let known_after_dir = hmr.tracked_template_known_paths(&cache).expect("tracked cache");
+  assert!(!known_after_dir.contains(Path::new("nested/deep/leaf.cordis")), "deleted template in removed nested dir under symlink must be removed from known_paths");
+  assert!(svc.get_by_path("keep.cordis").is_some());
+  assert!(known_after_dir.contains(Path::new("keep.cordis")));
+
+  // 3. Deleting an out-of-root template must not touch the symlink-rooted cache.
+  std::fs::remove_file(&outside_file).unwrap();
+  assert!(!hmr.reload_template_paths_for_test(&[(outside_file, cordis_fs::WatchEventKind::Remove)]).await);
+  assert!(svc.get_by_path("keep.cordis").is_some());
+
+  hmr.dispose();
+}

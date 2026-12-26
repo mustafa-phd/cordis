@@ -173,6 +173,29 @@ impl WasmHmr {
   fn normalize_watch_path(path: &Path) -> PathBuf {
     path.components().filter(|c| !matches!(c, std::path::Component::CurDir)).collect()
   }
+  #[cfg(feature = "template")]
+  fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+      return Some(Self::normalize_watch_path(&canon));
+    }
+    let normalized = Self::normalize_watch_path(path);
+    let mut missing = Vec::new();
+    let mut cur = normalized.as_path();
+    while let Some(parent) = cur.parent() {
+      if parent == cur || parent.as_os_str().is_empty() {
+        break;
+      }
+      missing.push(cur.file_name()?);
+      if let Ok(mut canon) = std::fs::canonicalize(parent) {
+        for comp in missing.into_iter().rev() {
+          canon.push(comp);
+        }
+        return Some(Self::normalize_watch_path(&canon));
+      }
+      cur = parent;
+    }
+    None
+  }
   pub fn new(ctx: Context, loader: WasmPluginLoader, config: HmrConfig) -> Self {
     let (events_tx, _) = broadcast::channel(config.channel_capacity.max(1));
     Self {
@@ -855,7 +878,7 @@ impl WasmHmr {
         let root_ref = root_pair.as_ref().map(|(nr, cr)| (nr.as_path(), cr.as_deref()));
         for (path, kind) in &events_owned {
           let norm_path = Self::normalize_watch_path(path);
-          let canon_path = std::fs::canonicalize(path).ok().map(|p| Self::normalize_watch_path(&p));
+          let canon_path = Self::canonicalize_best_effort(path);
           let is_dir_or_any = matches!(kind, cordis_fs::WatchEventKind::CreateDir | cordis_fs::WatchEventKind::RemoveDir | cordis_fs::WatchEventKind::Any);
           if is_dir_or_any && Self::path_in_root(&norm_path, canon_path.as_deref(), root_ref) {
             needs_dir_recovery = true;
@@ -918,6 +941,17 @@ impl WasmHmr {
       }
     }
     outcome
+  }
+  #[cfg(feature = "template")]
+  #[doc(hidden)]
+  pub async fn reload_template_paths_for_test(&self, events: &[(PathBuf, cordis_fs::WatchEventKind)]) -> bool {
+    self.reload_template_paths(events).await.touched
+  }
+  #[cfg(feature = "template")]
+  #[doc(hidden)]
+  pub fn tracked_template_known_paths(&self, cache: &Arc<std::sync::RwLock<cordis_template::TemplateCache>>) -> Option<HashSet<PathBuf>> {
+    let ckey = Arc::as_ptr(cache) as usize;
+    lock(&self.inner.template_caches).get(&ckey).map(|e| e.known_paths.clone())
   }
   #[cfg(feature = "template")]
   async fn rescan_all_template_caches(&self) {
