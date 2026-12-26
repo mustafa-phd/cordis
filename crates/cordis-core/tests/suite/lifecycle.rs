@@ -770,3 +770,279 @@ async fn dispose_async_is_cancellation_safe_and_handles_self_disposing_task() {
 
   root.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn deferred_child_disposal_keeps_parent_unloading_until_children_finish() {
+  let root = Context::new();
+  let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+  let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+  let child_slot: Arc<Mutex<Option<Fiber>>> = Arc::new(Mutex::new(None));
+  let grandchild_slot: Arc<Mutex<Option<Fiber>>> = Arc::new(Mutex::new(None));
+  let child_disposed = Arc::new(AtomicUsize::new(0));
+  let grandchild_disposed = Arc::new(AtomicUsize::new(0));
+
+  let cs = Arc::clone(&child_slot);
+  let gs = Arc::clone(&grandchild_slot);
+  let cd = Arc::clone(&child_disposed);
+  let gd = Arc::clone(&grandchild_disposed);
+  let rrx = Arc::clone(&release_rx);
+
+  let parent = root
+    .use_component(Component::new(move |ctx| {
+      let gs_inner = Arc::clone(&gs);
+      let cd_inner = Arc::clone(&cd);
+      let gd_inner = Arc::clone(&gd);
+      let child = ctx.use_component(Component::new(move |cctx| {
+        let gd2 = Arc::clone(&gd_inner);
+        let grandchild = cctx.use_component(Component::new(move |_| {
+          let gd3 = Arc::clone(&gd2);
+          Ok(EffectOutput::sync(move || {
+            gd3.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+          }))
+        }))?;
+        *gs_inner.lock().unwrap() = Some(grandchild);
+        let cd2 = Arc::clone(&cd_inner);
+        Ok(EffectOutput::sync(move || {
+          cd2.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        }))
+      }))?;
+      *cs.lock().unwrap() = Some(child);
+      let gs_disp = Arc::clone(&gs);
+      let rrx_disp = Arc::clone(&rrx);
+      // LIFO disposal runs this sync disposer before `child`, making `grandchild` non-sync mid-disposal.
+      Ok(EffectOutput::sync(move || {
+        let gc = gs_disp.lock().unwrap().clone().expect("grandchild mounted");
+        let rx = rrx_disp.lock().unwrap().take().expect("release rx");
+        let task = gc.task(async move {
+          let _ = rx.await;
+        })?;
+        tokio::spawn(task);
+        Ok(())
+      }))
+    }))
+    .unwrap();
+  parent.await_active().await.unwrap();
+
+  let child = child_slot.lock().unwrap().clone().expect("child mounted");
+  let grandchild = grandchild_slot.lock().unwrap().clone().expect("grandchild mounted");
+  child.await_active().await.unwrap();
+  grandchild.await_active().await.unwrap();
+  let gc_sig = grandchild.signal();
+
+  let dispose_fut = parent.dispose();
+  tokio::pin!(dispose_fut);
+  tokio::select! {
+    _ = &mut dispose_fut => panic!("parent.dispose() must stay pending until deferred grandchild finishes"),
+    _ = gc_sig.aborted() => {}
+  }
+
+  assert_eq!(grandchild.state(), FiberState::Unloading);
+  assert_eq!(child.state(), FiberState::Unloading);
+  assert_eq!(parent.state(), FiberState::Unloading);
+  assert!(matches!(poll_once_noop(parent.settle()), Poll::Pending));
+  assert!(matches!(poll_once_noop(child.settle()), Poll::Pending));
+
+  release_tx.send(()).unwrap();
+  tokio::time::timeout(Duration::from_secs(5), dispose_fut).await.expect("parent.dispose() must finish after release").unwrap();
+  root.flush().await;
+
+  assert_eq!(grandchild.state(), FiberState::Disposed);
+  assert_eq!(child.state(), FiberState::Disposed);
+  assert_eq!(parent.state(), FiberState::Disposed);
+  assert_eq!(grandchild_disposed.load(Ordering::SeqCst), 1);
+  assert_eq!(child_disposed.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn deferred_child_disposal_is_cancellation_safe_when_caller_future_dropped() {
+  let root = Context::new();
+  let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+  let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+  let child_slot: Arc<Mutex<Option<Fiber>>> = Arc::new(Mutex::new(None));
+  let grandchild_slot: Arc<Mutex<Option<Fiber>>> = Arc::new(Mutex::new(None));
+  let child_disposed = Arc::new(AtomicUsize::new(0));
+  let grandchild_disposed = Arc::new(AtomicUsize::new(0));
+
+  let cs = Arc::clone(&child_slot);
+  let gs = Arc::clone(&grandchild_slot);
+  let cd = Arc::clone(&child_disposed);
+  let gd = Arc::clone(&grandchild_disposed);
+  let rrx = Arc::clone(&release_rx);
+
+  let parent = root
+    .use_component(Component::new(move |ctx| {
+      let gs_inner = Arc::clone(&gs);
+      let cd_inner = Arc::clone(&cd);
+      let gd_inner = Arc::clone(&gd);
+      let child = ctx.use_component(Component::new(move |cctx| {
+        let gd2 = Arc::clone(&gd_inner);
+        let grandchild = cctx.use_component(Component::new(move |_| {
+          let gd3 = Arc::clone(&gd2);
+          Ok(EffectOutput::sync(move || {
+            gd3.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+          }))
+        }))?;
+        *gs_inner.lock().unwrap() = Some(grandchild);
+        let cd2 = Arc::clone(&cd_inner);
+        Ok(EffectOutput::sync(move || {
+          cd2.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        }))
+      }))?;
+      *cs.lock().unwrap() = Some(child);
+      let gs_disp = Arc::clone(&gs);
+      let rrx_disp = Arc::clone(&rrx);
+      Ok(EffectOutput::sync(move || {
+        let gc = gs_disp.lock().unwrap().clone().expect("grandchild mounted");
+        let rx = rrx_disp.lock().unwrap().take().expect("release rx");
+        let task = gc.task(async move {
+          let _ = rx.await;
+        })?;
+        tokio::spawn(task);
+        Ok(())
+      }))
+    }))
+    .unwrap();
+  parent.await_active().await.unwrap();
+
+  let child = child_slot.lock().unwrap().clone().expect("child mounted");
+  let grandchild = grandchild_slot.lock().unwrap().clone().expect("grandchild mounted");
+  child.await_active().await.unwrap();
+  grandchild.await_active().await.unwrap();
+  let gc_sig = grandchild.signal();
+
+  // Start disposal and drop the caller future once deferred child disposal is in flight.
+  {
+    let dispose_fut = parent.dispose();
+    tokio::pin!(dispose_fut);
+    tokio::select! {
+      _ = &mut dispose_fut => panic!("parent.dispose() must remain pending before release"),
+      _ = gc_sig.aborted() => {}
+    }
+  }
+
+  assert_eq!(parent.state(), FiberState::Unloading);
+  assert_eq!(child.state(), FiberState::Unloading);
+  assert_eq!(grandchild.state(), FiberState::Unloading);
+
+  release_tx.send(()).unwrap();
+  let snap = tokio::time::timeout(Duration::from_secs(5), parent.settle()).await.expect("parent.settle() must complete after dropped dispose()");
+  tokio::time::timeout(Duration::from_secs(5), root.flush()).await.expect("root.flush() must complete");
+
+  assert_eq!(snap, FiberSnapshot::Disposed);
+  assert_eq!(parent.state(), FiberState::Disposed);
+  assert_eq!(child.state(), FiberState::Disposed);
+  assert_eq!(grandchild.state(), FiberState::Disposed);
+  assert_eq!(child_disposed.load(Ordering::SeqCst), 1);
+  assert_eq!(grandchild_disposed.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn deferred_child_disposal_outside_tokio_runtime_runs_sync_fallback() {
+  let root = Context::new();
+  let child_slot: Arc<Mutex<Option<Fiber>>> = Arc::new(Mutex::new(None));
+  let child_disposed = Arc::new(AtomicUsize::new(0));
+  let cs = Arc::clone(&child_slot);
+  let cd = Arc::clone(&child_disposed);
+
+  let parent = root
+    .use_component(Component::new(move |ctx| {
+      let cd_inner = Arc::clone(&cd);
+      let child = ctx.use_component(Component::new(move |_| {
+        let cd2 = Arc::clone(&cd_inner);
+        Ok(EffectOutput::sync(move || {
+          cd2.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        }))
+      }))?;
+      *cs.lock().unwrap() = Some(child.clone());
+      // LIFO disposal runs this sync disposer before `child`, adding a provision to `child`
+      // so `child.try_dispose_sync_into` defers and triggers the non-runtime sync fallback.
+      Ok(EffectOutput::sync(move || {
+        let _p = child.ctx().provide::<SvcA>(Arc::new(SvcA))?;
+        Ok(())
+      }))
+    }))
+    .unwrap();
+  let child = child_slot.lock().unwrap().clone().expect("child mounted");
+  assert_eq!(parent.state(), FiberState::Active);
+  assert_eq!(child.state(), FiberState::Active);
+
+  assert!(matches!(poll_once_noop(parent.dispose()), Poll::Ready(Ok(()))));
+  assert_eq!(parent.state(), FiberState::Disposed);
+  assert_eq!(child.state(), FiberState::Disposed);
+  assert_eq!(child_disposed.load(Ordering::SeqCst), 1);
+  assert!(root.get_service::<SvcA>().is_none());
+}
+
+#[test]
+fn tls_teardown_does_not_panic_on_service_cache_or_apply_stack() {
+  struct TeardownHook(Option<Box<dyn FnOnce()>>);
+  impl Drop for TeardownHook {
+    fn drop(&mut self) {
+      if let Some(f) = self.0.take() {
+        f();
+      }
+    }
+  }
+  thread_local! {
+    static TEARDOWN_HOOK: std::cell::RefCell<Option<TeardownHook>> = const { std::cell::RefCell::new(None) };
+  }
+
+  let completed = Arc::new(AtomicUsize::new(0));
+  let done = Arc::clone(&completed);
+
+  let handle = std::thread::spawn(move || {
+    let root = Context::new();
+    let _prov = root.provide::<SvcA>(Arc::new(SvcA)).unwrap();
+    let iso = root.isolate::<SvcB>(Some(RealmId::new()));
+
+    // Register TEARDOWN_HOOK first so LIFO TLS teardown destroys LOCAL_APPLY_STACK before running it.
+    let root_drop = root.clone();
+    let iso_drop = iso.clone();
+    let done_drop = Arc::clone(&done);
+    TEARDOWN_HOOK.with(|slot| {
+      *slot.borrow_mut() = Some(TeardownHook(Some(Box::new(move || {
+        // Exercise SVC_TLS_CACHE lookup paths during TLS teardown.
+        assert!(iso_drop.get_service::<SvcA>().is_some());
+
+        // Exercise LOCAL_APPLY_STACK push/pop during sync component mount in TLS teardown.
+        let sync_fiber = root_drop
+          .use_component(Component::new(|ctx| {
+            assert!(ctx.get_service::<SvcA>().is_some());
+            Ok(EffectOutput::None)
+          }))
+          .unwrap();
+        assert_eq!(sync_fiber.state(), FiberState::Active);
+
+        // Exercise LOCAL_APPLY_STACK push/pop during async component mount and in_active_apply during dispose.
+        let async_fiber = root_drop
+          .use_component(Component::new_async(|_| async {
+            std::future::pending::<()>().await;
+            Ok(EffectOutput::None)
+          }))
+          .unwrap();
+        let _ = poll_once_noop(async_fiber.dispose());
+        let _ = poll_once_noop(sync_fiber.dispose());
+
+        done_drop.fetch_add(1, Ordering::SeqCst);
+      }))));
+    });
+
+    // Initialize cordis-core TLS entries (LOCAL_APPLY_STACK and SVC_TLS_CACHE) after TEARDOWN_HOOK.
+    let init_fiber = root
+      .use_component(Component::new(|ctx| {
+        assert!(ctx.get_service::<SvcA>().is_some());
+        Ok(EffectOutput::None)
+      }))
+      .unwrap();
+    assert!(iso.get_service::<SvcA>().is_some());
+    assert!(matches!(poll_once_noop(init_fiber.dispose()), Poll::Ready(Ok(()))));
+  });
+
+  handle.join().expect("thread teardown must not panic on TLS access");
+  assert_eq!(completed.load(Ordering::SeqCst), 1);
+}
