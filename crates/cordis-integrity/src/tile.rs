@@ -1,6 +1,10 @@
 //! C2SP `tlog-tiles` height-8 Merkle tile storage (`MemoryTileStore` and `PosixTileStore`).
 
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashSet;
+#[cfg(not(target_arch = "wasm32"))]
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs;
@@ -14,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::IntegrityError;
 use crate::hash::{BLAKE3_HASH_LEN, Blake3Hash};
-use crate::merkle::merkle_node_hash;
+use crate::merkle::{MerkleConsistencyProof, MerkleInclusionProof, largest_power_of_two_less_than, merkle_empty_root, merkle_node_hash};
 
 /// Height of each C2SP `tlog-tiles` Merkle tile (256 hashes per full tile).
 pub const TILE_HEIGHT: u8 = 8;
@@ -28,7 +32,7 @@ pub const FULL_TILE_BYTES: usize = TILE_WIDTH * TILE_HASH_LEN;
 pub const MAX_TILE_LEVEL: u8 = 7;
 
 #[inline]
-pub(crate) fn validate_tile_coords(level: u8, width: usize) -> Result<(), IntegrityError> {
+fn validate_tile_coords(level: u8, width: usize) -> Result<(), IntegrityError> {
   if level > MAX_TILE_LEVEL {
     return Err(IntegrityError::LimitExceeded { kind: "merkle tile level", limit: MAX_TILE_LEVEL as usize, actual: level as usize });
   }
@@ -140,6 +144,40 @@ fn immutability_err(level: u8, index: u64, width: usize, existing_is_full: bool)
   IntegrityError::Io { path: format_tile_path("", level, index, width).unwrap_or_default(), message: message.into() }
 }
 
+fn check_tile_prefix_compatible(level: u8, index: u64, existing: &[Blake3Hash], incoming: &[Blake3Hash]) -> Result<(), IntegrityError> {
+  let cmp = existing.len().min(incoming.len());
+  if existing[..cmp] != incoming[..cmp] {
+    return Err(immutability_err(level, index, incoming.len(), existing.len() == TILE_WIDTH));
+  }
+  Ok(())
+}
+
+fn coalesce_tile_batch<'a>(batch: &[TileWrite<'a>]) -> Result<Vec<TileWrite<'a>>, IntegrityError> {
+  if batch.is_empty() {
+    return Ok(Vec::new());
+  }
+  if batch.len() == 1 {
+    validate_tile_coords(batch[0].level, batch[0].hashes.len())?;
+    return Ok(vec![batch[0]]);
+  }
+  let mut coalesced: Vec<TileWrite<'a>> = Vec::with_capacity(batch.len());
+  let mut seen: HashMap<(u8, u64), usize> = HashMap::with_capacity(batch.len());
+  for &tile in batch {
+    validate_tile_coords(tile.level, tile.hashes.len())?;
+    if let Some(&pos) = seen.get(&(tile.level, tile.index)) {
+      let existing = &mut coalesced[pos];
+      check_tile_prefix_compatible(tile.level, tile.index, existing.hashes, tile.hashes)?;
+      if tile.hashes.len() > existing.hashes.len() {
+        *existing = tile;
+      }
+    } else {
+      seen.insert((tile.level, tile.index), coalesced.len());
+      coalesced.push(tile);
+    }
+  }
+  Ok(coalesced)
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct MemoryLevels {
   levels: [HashMap<u64, Vec<Blake3Hash>>; TILE_LEVEL_COUNT],
@@ -169,36 +207,19 @@ impl MemoryLevels {
     tile.get(..width)
   }
 
-  pub(crate) fn read_tile(&self, level: u8, index: u64, width: usize) -> Result<Option<Vec<Blake3Hash>>, IntegrityError> {
+  fn read_tile(&self, level: u8, index: u64, width: usize) -> Result<Option<Vec<Blake3Hash>>, IntegrityError> {
     validate_tile_coords(level, width)?;
     Ok(self.read_slice(level, index, width).map(<[Blake3Hash]>::to_vec))
   }
 
-  fn validate_write(&self, level: u8, index: u64, hashes: &[Blake3Hash]) -> Result<(), IntegrityError> {
-    validate_tile_coords(level, hashes.len())?;
-    let Some(existing) = self.levels[usize::from(level)].get(&index) else {
-      return Ok(());
-    };
-    let cmp = existing.len().min(hashes.len());
-    if existing[..cmp] != hashes[..cmp] {
-      return Err(immutability_err(level, index, hashes.len(), existing.len() == TILE_WIDTH));
-    }
-    Ok(())
-  }
-
-  pub(crate) fn write_tiles(&mut self, batch: &[TileWrite<'_>]) -> Result<(), IntegrityError> {
-    for (i, tile) in batch.iter().enumerate() {
-      self.validate_write(tile.level, tile.index, tile.hashes)?;
-      for prev in &batch[..i] {
-        if prev.level == tile.level && prev.index == tile.index {
-          let cmp = prev.hashes.len().min(tile.hashes.len());
-          if prev.hashes[..cmp] != tile.hashes[..cmp] {
-            return Err(immutability_err(tile.level, tile.index, tile.hashes.len(), prev.hashes.len() == TILE_WIDTH));
-          }
-        }
+  fn write_tiles(&mut self, batch: &[TileWrite<'_>]) -> Result<(), IntegrityError> {
+    let coalesced = coalesce_tile_batch(batch)?;
+    for tile in &coalesced {
+      if let Some(existing) = self.levels[usize::from(tile.level)].get(&tile.index) {
+        check_tile_prefix_compatible(tile.level, tile.index, existing, tile.hashes)?;
       }
     }
-    for tile in batch {
+    for tile in coalesced {
       let map = &mut self.levels[usize::from(tile.level)];
       match map.get_mut(&tile.index) {
         Some(existing) if tile.hashes.len() <= existing.len() => {}
@@ -213,7 +234,7 @@ impl MemoryLevels {
     Ok(())
   }
 
-  pub(crate) fn write_tile(&mut self, level: u8, index: u64, hashes: &[Blake3Hash]) -> Result<(), IntegrityError> {
+  fn write_tile(&mut self, level: u8, index: u64, hashes: &[Blake3Hash]) -> Result<(), IntegrityError> {
     self.write_tiles(&[TileWrite { level, index, hashes }])
   }
 }
@@ -281,6 +302,49 @@ fn encode_tile_bytes(hashes: &[Blake3Hash]) -> Vec<u8> {
   out
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+static POSIX_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_partial_width(name: &OsStr) -> Option<usize> {
+  let w = name.to_str()?.parse::<usize>().ok()?;
+  (w > 0 && w < TILE_WIDTH).then_some(w)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn for_each_partial_entry(pdir: &Path, mut f: impl FnMut(usize, PathBuf) -> Result<(), IntegrityError>) -> Result<(), IntegrityError> {
+  let entries = match fs::read_dir(pdir) {
+    Ok(it) => it,
+    Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+    Err(e) => return Err(io_err(pdir, e)),
+  };
+  for entry in entries {
+    let entry = match entry {
+      Ok(e) => e,
+      Err(e) if e.kind() == ErrorKind::NotFound => continue,
+      Err(e) => return Err(io_err(pdir, e)),
+    };
+    if let Some(w) = parse_partial_width(&entry.file_name()) {
+      f(w, entry.path())?;
+    }
+  }
+  Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sync_dir(dir: &Path) -> Result<(), IntegrityError> {
+  #[cfg(unix)]
+  {
+    let f = fs::File::open(dir).map_err(|e| io_err(dir, e))?;
+    f.sync_all().map_err(|e| io_err(dir, e))?;
+  }
+  #[cfg(not(unix))]
+  {
+    let _ = dir;
+  }
+  Ok(())
+}
+
 /// Durable POSIX filesystem C2SP `tlog-tiles` store with atomic partial updates,
 /// immutable 8,192-byte full tiles, and automatic pruning of superseded partial tiles.
 #[cfg(not(target_arch = "wasm32"))]
@@ -288,7 +352,6 @@ fn encode_tile_bytes(hashes: &[Blake3Hash]) -> Vec<u8> {
 pub struct PosixTileStore {
   root: PathBuf,
   prefix: String,
-  temp_seq: AtomicU64,
   lock: RwLock<()>,
 }
 
@@ -308,7 +371,7 @@ impl PosixTileStore {
       return Err(IntegrityError::Serialization(format!("invalid tile path prefix: {prefix:?}")));
     }
     fs::create_dir_all(&root).map_err(|e| io_err(&root, e))?;
-    Ok(Self { root, prefix: prefix.trim_end_matches('/').to_owned(), temp_seq: AtomicU64::new(0), lock: RwLock::new(()) })
+    Ok(Self { root, prefix: prefix.trim_end_matches('/').to_owned(), lock: RwLock::new(()) })
   }
 
   pub fn root(&self) -> &Path {
@@ -339,7 +402,7 @@ impl PosixTileStore {
   fn stage_temp_file(&self, target: &Path, bytes: &[u8]) -> Result<PathBuf, IntegrityError> {
     let parent = target.parent().unwrap_or(&self.root);
     fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
-    let seq = self.temp_seq.fetch_add(1, Ordering::Relaxed);
+    let seq = POSIX_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".tmp.{}.{seq}", std::process::id()));
     let write_res = (|| -> std::io::Result<()> {
       let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
@@ -348,7 +411,9 @@ impl PosixTileStore {
       Ok(())
     })();
     if let Err(err) = write_res {
-      let _ = fs::remove_file(&tmp);
+      if err.kind() != ErrorKind::AlreadyExists {
+        let _ = fs::remove_file(&tmp);
+      }
       return Err(io_err(&tmp, err));
     }
     Ok(tmp)
@@ -372,38 +437,25 @@ impl PosixTileStore {
 
     let pdir = self.partial_dir(level, index)?;
     let mut widest_matching = 0usize;
-    match fs::read_dir(&pdir) {
-      Ok(entries) => {
-        for entry in entries {
-          let entry = entry.map_err(|e| io_err(&pdir, e))?;
-          let name = entry.file_name();
-          let Some(s) = name.to_str() else { continue };
-          let Ok(w) = s.parse::<usize>() else { continue };
-          if w == 0 || w >= TILE_WIDTH {
-            continue;
-          }
-          let p = entry.path();
-          let existing = match fs::read(&p) {
-            Ok(b) => b,
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            Err(e) => return Err(io_err(&p, e)),
-          };
-          let expected_len = w * TILE_HASH_LEN;
-          if existing.len() != expected_len {
-            return Err(IntegrityError::InvalidLength { kind: "merkle tile bytes", expected: expected_len, actual: existing.len() });
-          }
-          let cmp = existing.len().min(bytes.len());
-          if existing[..cmp] != bytes[..cmp] {
-            return Err(IntegrityError::Io { path: p.display().to_string(), message: "cannot overwrite existing Merkle tile prefix with differing content".into() });
-          }
-          if w >= width {
-            widest_matching = widest_matching.max(w);
-          }
-        }
+    for_each_partial_entry(&pdir, |w, p| {
+      let existing = match fs::read(&p) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io_err(&p, e)),
+      };
+      let expected_len = w * TILE_HASH_LEN;
+      if existing.len() != expected_len {
+        return Err(IntegrityError::InvalidLength { kind: "merkle tile bytes", expected: expected_len, actual: existing.len() });
       }
-      Err(e) if e.kind() == ErrorKind::NotFound => {}
-      Err(e) => return Err(io_err(&pdir, e)),
-    }
+      let cmp = existing.len().min(bytes.len());
+      if existing[..cmp] != bytes[..cmp] {
+        return Err(IntegrityError::Io { path: p.display().to_string(), message: "cannot overwrite existing Merkle tile prefix with differing content".into() });
+      }
+      if w >= width {
+        widest_matching = widest_matching.max(w);
+      }
+      Ok(())
+    })?;
 
     if widest_matching >= width {
       return Ok(PosixWriteAction::NoOp { prune_width: widest_matching });
@@ -411,36 +463,22 @@ impl PosixTileStore {
     Ok(PosixWriteAction::Write { target: self.tile_path(level, index, width)? })
   }
 
-  fn prune_superseded_partials(&self, level: u8, index: u64, width: usize) -> Result<(), IntegrityError> {
-    let pdir = self.partial_dir(level, index)?;
-    if width == TILE_WIDTH {
-      match fs::remove_dir_all(&pdir) {
-        Ok(()) => return Ok(()),
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(io_err(&pdir, e)),
-      }
-    }
-    let entries = match fs::read_dir(&pdir) {
-      Ok(it) => it,
-      Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-      Err(e) => return Err(io_err(&pdir, e)),
+  /// Best-effort pruning of superseded partial tiles after the new tile has been durably committed.
+  /// Errors are intentionally non-fatal so transient cleanup failures never wedge ledger appends.
+  fn prune_superseded_partials(&self, level: u8, index: u64, width: usize) {
+    let Ok(pdir) = self.partial_dir(level, index) else {
+      return;
     };
-    for entry in entries {
-      let entry = entry.map_err(|e| io_err(&pdir, e))?;
-      let name = entry.file_name();
-      if let Some(s) = name.to_str()
-        && let Ok(w) = s.parse::<usize>()
-        && w < width
-      {
-        let p = entry.path();
-        if let Err(e) = fs::remove_file(&p)
-          && e.kind() != ErrorKind::NotFound
-        {
-          return Err(io_err(&p, e));
-        }
-      }
+    if width == TILE_WIDTH {
+      let _ = fs::remove_dir_all(&pdir);
+      return;
     }
-    Ok(())
+    let _ = for_each_partial_entry(&pdir, |w, p| {
+      if w < width {
+        let _ = fs::remove_file(&p);
+      }
+      Ok(())
+    });
   }
 }
 
@@ -484,28 +522,13 @@ impl MerkleTileStore for PosixTileStore {
       let Some(ref pdir) = pdir else {
         return Ok(None);
       };
-      let entries = match fs::read_dir(pdir) {
-        Ok(it) => it,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(io_err(pdir, e)),
-      };
       let mut widest: Option<(usize, PathBuf)> = None;
-      for entry in entries {
-        let entry = match entry {
-          Ok(e) => e,
-          Err(e) if e.kind() == ErrorKind::NotFound => continue,
-          Err(e) => return Err(io_err(pdir, e)),
-        };
-        let name = entry.file_name();
-        if let Some(s) = name.to_str()
-          && let Ok(w) = s.parse::<usize>()
-          && w > width
-          && w < TILE_WIDTH
-          && widest.as_ref().is_none_or(|(best, _)| w > *best)
-        {
-          widest = Some((w, entry.path()));
+      for_each_partial_entry(pdir, |w, p| {
+        if w > width && widest.as_ref().is_none_or(|(best, _)| w > *best) {
+          widest = Some((w, p));
         }
-      }
+        Ok(())
+      })?;
       if let Some((w, wider_path)) = widest {
         match fs::read(&wider_path) {
           Ok(bytes) => {
@@ -531,23 +554,9 @@ impl MerkleTileStore for PosixTileStore {
   }
 
   fn write_tiles(&self, batch: &[TileWrite<'_>]) -> Result<(), IntegrityError> {
-    if batch.is_empty() {
+    let mut coalesced = coalesce_tile_batch(batch)?;
+    if coalesced.is_empty() {
       return Ok(());
-    }
-    let mut coalesced: Vec<TileWrite<'_>> = Vec::with_capacity(batch.len());
-    for &tile in batch {
-      validate_tile_coords(tile.level, tile.hashes.len())?;
-      if let Some(existing) = coalesced.iter_mut().find(|t| t.level == tile.level && t.index == tile.index) {
-        let cmp = existing.hashes.len().min(tile.hashes.len());
-        if existing.hashes[..cmp] != tile.hashes[..cmp] {
-          return Err(immutability_err(tile.level, tile.index, tile.hashes.len(), existing.hashes.len() == TILE_WIDTH));
-        }
-        if tile.hashes.len() > existing.hashes.len() {
-          *existing = tile;
-        }
-      } else {
-        coalesced.push(tile);
-      }
     }
     // Commit parent tiles (higher level) before full child tiles.
     coalesced.sort_by(|a, b| b.level.cmp(&a.level).then_with(|| (a.hashes.len() == TILE_WIDTH).cmp(&(b.hashes.len() == TILE_WIDTH))));
@@ -580,6 +589,7 @@ impl MerkleTileStore for PosixTileStore {
       }
     }
 
+    let mut synced_dirs: HashSet<&Path> = HashSet::with_capacity(staged.len());
     for (idx, (tmp, target)) in staged.iter().enumerate() {
       if let Err(err) = fs::rename(tmp, target) {
         for (rem_tmp, _) in &staged[idx..] {
@@ -587,11 +597,217 @@ impl MerkleTileStore for PosixTileStore {
         }
         return Err(io_err(target, err));
       }
+      if let Some(parent) = target.parent() {
+        synced_dirs.insert(parent);
+      }
+    }
+    for dir in synced_dirs {
+      sync_dir(dir)?;
     }
 
     for (level, index, prune_width) in prunes {
-      self.prune_superseded_partials(level, index, prune_width)?;
+      self.prune_superseded_partials(level, index, prune_width);
     }
     Ok(())
   }
+}
+
+pub(crate) struct ProofTileCache {
+  pub(crate) last: Option<(u8, u64, Vec<Blake3Hash>)>,
+}
+
+impl ProofTileCache {
+  #[inline]
+  pub(crate) const fn new() -> Self {
+    Self { last: None }
+  }
+}
+
+#[inline]
+pub(crate) fn tile_complete_subtree_hash<S: MerkleTileStore + ?Sized>(store: &S, tree_size: u64, lo: u64, height: u32, cache: &mut ProofTileCache) -> Result<Option<Blake3Hash>, IntegrityError> {
+  let level = (height / 8) as u8;
+  if level > MAX_TILE_LEVEL {
+    return Ok(None);
+  }
+  let rem_h = height % 8;
+  let count = 1usize << rem_h;
+  let shift = 8 * u32::from(level);
+  let global_idx = lo >> shift;
+  let tile_idx = global_idx >> 8;
+  let off = (global_idx & 0xFF) as usize;
+  let level_total = tree_size >> shift;
+  let tile_start = tile_idx << 8;
+  if tile_start >= level_total {
+    return Ok(None);
+  }
+  let width = (level_total - tile_start).min(TILE_WIDTH as u64) as usize;
+  if off + count > width {
+    return Ok(None);
+  }
+  if let Some((cl, cidx, ref chashes)) = cache.last
+    && cl == level
+    && cidx == tile_idx
+    && chashes.len() >= off + count
+  {
+    return Ok(Some(merkle_complete_root(&chashes[off..off + count])));
+  }
+  let Some(hashes) = store.read_tile(level, tile_idx, width)? else {
+    return Ok(None);
+  };
+  let Some(slice) = hashes.get(off..off + count) else {
+    return Ok(None);
+  };
+  let root = merkle_complete_root(slice);
+  cache.last = Some((level, tile_idx, hashes));
+  Ok(Some(root))
+}
+
+pub(crate) fn tile_subtree_hash_with<F>(mut pos: u64, hi: u64, mut complete: F) -> Result<Option<Blake3Hash>, IntegrityError>
+where
+  F: FnMut(u64, u32) -> Result<Option<Blake3Hash>, IntegrityError>,
+{
+  let mut peaks = [Blake3Hash::ZERO; 64];
+  let mut count = 0usize;
+  while pos < hi {
+    let rem = hi - pos;
+    let h = 63 - rem.leading_zeros();
+    let span = 1u64 << h;
+    if (pos & (span - 1)) != 0 {
+      return Ok(None);
+    }
+    let Some(peak) = complete(pos, h)? else {
+      return Ok(None);
+    };
+    peaks[count] = peak;
+    count += 1;
+    pos += span;
+  }
+  if count == 0 {
+    return Ok(None);
+  }
+  let mut acc = peaks[count - 1];
+  for i in (0..count - 1).rev() {
+    acc = merkle_node_hash(&peaks[i], &acc);
+  }
+  Ok(Some(acc))
+}
+
+pub(crate) fn build_inclusion_path_with<F>(target: u64, lo: u64, hi: u64, out: &mut Vec<Blake3Hash>, subtree: &mut F) -> Result<Option<()>, IntegrityError>
+where
+  F: FnMut(u64, u64) -> Result<Option<Blake3Hash>, IntegrityError>,
+{
+  let len = hi - lo;
+  if len <= 1 {
+    return Ok(Some(()));
+  }
+  let mid = lo + largest_power_of_two_less_than(len);
+  if target < mid {
+    if build_inclusion_path_with(target, lo, mid, out, subtree)?.is_none() {
+      return Ok(None);
+    }
+    let Some(h) = subtree(mid, hi)? else {
+      return Ok(None);
+    };
+    out.push(h);
+  } else {
+    if build_inclusion_path_with(target, mid, hi, out, subtree)?.is_none() {
+      return Ok(None);
+    }
+    let Some(h) = subtree(lo, mid)? else {
+      return Ok(None);
+    };
+    out.push(h);
+  }
+  Ok(Some(()))
+}
+
+pub(crate) fn build_consistency_subproof_with<F>(m: u64, lo: u64, hi: u64, complete: bool, out: &mut Vec<Blake3Hash>, subtree: &mut F) -> Result<Option<()>, IntegrityError>
+where
+  F: FnMut(u64, u64) -> Result<Option<Blake3Hash>, IntegrityError>,
+{
+  let n = hi - lo;
+  if m == n {
+    if !complete {
+      let Some(h) = subtree(lo, hi)? else {
+        return Ok(None);
+      };
+      out.push(h);
+    }
+    return Ok(Some(()));
+  }
+  let k = largest_power_of_two_less_than(n);
+  let mid = lo + k;
+  if m <= k {
+    if build_consistency_subproof_with(m, lo, mid, complete, out, subtree)?.is_none() {
+      return Ok(None);
+    }
+    let Some(h) = subtree(mid, hi)? else {
+      return Ok(None);
+    };
+    out.push(h);
+  } else {
+    if build_consistency_subproof_with(m - k, mid, hi, false, out, subtree)?.is_none() {
+      return Ok(None);
+    }
+    let Some(h) = subtree(lo, mid)? else {
+      return Ok(None);
+    };
+    out.push(h);
+  }
+  Ok(Some(()))
+}
+
+/// Computes the RFC 9162 BLAKE3 Merkle tree root at `tree_size` directly from a [`MerkleTileStore`]
+/// in O(log N) tile reads without loading an [`IntegrityLedger`](crate::IntegrityLedger).
+///
+/// Propagates underlying tile store I/O errors directly; returns [`IntegrityError::SequenceMismatch`]
+/// if required tiles for `tree_size` are not present.
+pub fn tile_merkle_root<S: MerkleTileStore + ?Sized>(store: &S, tree_size: u64) -> Result<Blake3Hash, IntegrityError> {
+  if tree_size == 0 {
+    return Ok(merkle_empty_root());
+  }
+  let mut cache = ProofTileCache::new();
+  tile_subtree_hash_with(0, tree_size, |lo, h| tile_complete_subtree_hash(store, tree_size, lo, h, &mut cache))?.ok_or(IntegrityError::SequenceMismatch { index: 0, expected: tree_size, actual: 0 })
+}
+
+/// Generates an O(log N) RFC 9162 Merkle inclusion proof for `leaf_index` in a tree of `tree_size`
+/// directly from a [`MerkleTileStore`] without loading an [`IntegrityLedger`](crate::IntegrityLedger).
+///
+/// Propagates underlying tile store I/O errors directly; returns [`IntegrityError::SequenceMismatch`]
+/// if `leaf_index >= tree_size` or required tiles are not present.
+pub fn tile_inclusion_proof<S: MerkleTileStore + ?Sized>(store: &S, tree_size: u64, leaf_index: u64) -> Result<MerkleInclusionProof, IntegrityError> {
+  if tree_size == 0 || leaf_index >= tree_size {
+    return Err(IntegrityError::SequenceMismatch { index: 0, expected: tree_size, actual: leaf_index });
+  }
+  let mut cache = ProofTileCache::new();
+  if tile_complete_subtree_hash(store, tree_size, leaf_index, 0, &mut cache)?.is_none() {
+    return Err(IntegrityError::SequenceMismatch { index: 0, expected: leaf_index, actual: 0 });
+  }
+  let mut hashes = Vec::new();
+  let mut subtree = |lo: u64, hi: u64| tile_subtree_hash_with(lo, hi, |p, h| tile_complete_subtree_hash(store, tree_size, p, h, &mut cache));
+  if build_inclusion_path_with(leaf_index, 0, tree_size, &mut hashes, &mut subtree)?.is_none() {
+    return Err(IntegrityError::SequenceMismatch { index: 0, expected: leaf_index, actual: 0 });
+  }
+  Ok(MerkleInclusionProof { leaf_index, tree_size, hashes })
+}
+
+/// Generates an O(log N) RFC 9162 Merkle consistency proof from `old_size` to `new_size` directly
+/// from a [`MerkleTileStore`] without loading an [`IntegrityLedger`](crate::IntegrityLedger).
+///
+/// Propagates underlying tile store I/O errors directly; returns [`IntegrityError::SequenceMismatch`]
+/// if `old_size > new_size` or required tiles are not present.
+pub fn tile_consistency_proof<S: MerkleTileStore + ?Sized>(store: &S, old_size: u64, new_size: u64) -> Result<MerkleConsistencyProof, IntegrityError> {
+  if old_size > new_size {
+    return Err(IntegrityError::SequenceMismatch { index: 0, expected: old_size, actual: new_size });
+  }
+  if old_size == 0 || old_size == new_size {
+    return Ok(MerkleConsistencyProof { old_size, new_size, hashes: Vec::new() });
+  }
+  let mut cache = ProofTileCache::new();
+  let mut hashes = Vec::new();
+  let mut subtree = |lo: u64, hi: u64| tile_subtree_hash_with(lo, hi, |p, h| tile_complete_subtree_hash(store, new_size, p, h, &mut cache));
+  if build_consistency_subproof_with(old_size, 0, new_size, true, &mut hashes, &mut subtree)?.is_none() {
+    return Err(IntegrityError::SequenceMismatch { index: 0, expected: old_size, actual: 0 });
+  }
+  Ok(MerkleConsistencyProof { old_size, new_size, hashes })
 }

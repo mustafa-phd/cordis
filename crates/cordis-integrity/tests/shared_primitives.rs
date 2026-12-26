@@ -9,7 +9,7 @@ use cordis_integrity::codec::{
   decode_postcard_with_limits, encode_postcard, encode_postcard_bounded, encode_postcard_into_bounded, read_varint_u64, with_encoded_postcard_bounded, write_varint_u64,
 };
 use cordis_integrity::config_de::{ConfigDecodeError, ConfigDecodeOptions, ConfigNode, ConfigNodeKind, deserialize_config_node};
-use cordis_integrity::fxhash::{FX_K, FxBuildHasher, FxHasher, fx_hash_ascii_lowercase, fx_hash_bytes, fx_hash_one, fx_hash_str, fx_hash_str_pair, fx_mix};
+use cordis_integrity::fxhash::{FX_K, FxBuildHasher, FxHasher, fx_hash_ascii_lowercase, fx_hash_bytes, fx_hash_one, fx_hash_str, fx_hash_str_pair, fx_mix, fx_process_seed};
 use cordis_integrity::inline_map::InlineMap;
 use serde::{Deserialize, Serialize};
 
@@ -31,12 +31,17 @@ fn fxhash_constant_mix_and_determinism() {
 
   let builder = FxBuildHasher::new();
   assert_eq!(builder, FxBuildHasher::default());
-  assert_eq!(builder.seed(), 0);
-  assert_eq!(builder.hash_one("cordis"), fx_hash_one("cordis"));
+  assert_eq!(builder.seed(), fx_process_seed());
+  assert_ne!(builder.seed(), 0);
+  assert_eq!(builder.hash_one("cordis"), builder.hash_one("cordis"));
+
+  let zero_builder = FxBuildHasher::with_seed(0);
+  assert_eq!(zero_builder.seed(), 0);
+  assert_eq!(zero_builder.hash_one("cordis"), fx_hash_one("cordis"));
 
   let seeded_builder = FxBuildHasher::with_seed(42);
   assert_eq!(seeded_builder.seed(), 42);
-  assert_ne!(seeded_builder.hash_one("cordis"), builder.hash_one("cordis"));
+  assert_ne!(seeded_builder.hash_one("cordis"), zero_builder.hash_one("cordis"));
   assert_eq!(seeded_builder.hash_one("cordis"), seeded_builder.hash_one("cordis"));
 }
 
@@ -334,6 +339,86 @@ fn inline_map_iteration_equality_clone_and_collect() {
   assert_eq!(sum, 1 + 10 + 2 + 20);
 }
 
+fn verify_inline_map_iso29119_boundaries<const N: usize>(mut map: InlineMap<usize, usize, N>) {
+  assert!(map.is_empty());
+  assert!(!map.is_spilled());
+
+  if N == 0 {
+    assert_eq!(map.insert(0, 100), None);
+    assert!(map.is_spilled());
+    assert_eq!(map.len(), 1);
+    assert_eq!(map.get(&0), Some(&100));
+    assert_eq!(map.remove(&0), Some(100));
+    assert!(map.is_empty());
+    assert!(map.is_spilled());
+    assert_eq!(map.insert(1, 200), None);
+    assert_eq!(map.get(&1), Some(&200));
+    return;
+  }
+
+  // N - 1 boundary: stays inline.
+  for i in 0..(N - 1) {
+    assert_eq!(map.insert(i, i * 10), None);
+    assert!(!map.is_spilled());
+  }
+  assert_eq!(map.len(), N - 1);
+
+  // Exact N boundary: still inline; overwrite and insert_if_absent on existing key do not spill.
+  assert_eq!(map.insert(N - 1, (N - 1) * 10), None);
+  assert_eq!(map.len(), N);
+  assert!(!map.is_spilled());
+  assert_eq!(map.insert(0, 999), Some(0));
+  assert!(!map.is_spilled());
+  assert!(!map.insert_if_absent(N - 1, 888));
+  assert!(!map.is_spilled());
+  assert_eq!(map.insert(0, 0), Some(999));
+
+  // Removal at N -> N - 1 and re-insert back to N stays inline.
+  assert_eq!(map.remove(&(N - 1)), Some((N - 1) * 10));
+  assert_eq!(map.len(), N - 1);
+  assert!(!map.is_spilled());
+  assert_eq!(map.insert(N - 1, (N - 1) * 10), None);
+  assert_eq!(map.len(), N);
+  assert!(!map.is_spilled());
+
+  // N + 1 boundary: triggers spill to heap; all N + 1 entries survive intact.
+  assert_eq!(map.insert(N, N * 10), None);
+  assert_eq!(map.len(), N + 1);
+  assert!(map.is_spilled());
+  for i in 0..=N {
+    assert_eq!(map.get(&i), Some(&(i * 10)));
+  }
+
+  // Removal back across N + 1 -> N -> N - 1 and re-insertion across boundary preserves integrity.
+  assert_eq!(map.remove(&N), Some(N * 10));
+  assert_eq!(map.len(), N);
+  assert!(map.is_spilled());
+  assert_eq!(map.remove(&(N - 1)), Some((N - 1) * 10));
+  assert_eq!(map.len(), N - 1);
+  assert!(map.is_spilled());
+  assert_eq!(map.insert(N - 1, (N - 1) * 100), None);
+  assert_eq!(map.insert(N, N * 100), None);
+  assert_eq!(map.len(), N + 1);
+  for i in 0..(N - 1) {
+    assert_eq!(map.get(&i), Some(&(i * 10)));
+  }
+  assert_eq!(map.get(&(N - 1)), Some(&((N - 1) * 100)));
+  assert_eq!(map.get(&N), Some(&(N * 100)));
+}
+
+#[test]
+fn inline_map_iso29119_spill_boundaries_and_seeded_constructor() {
+  verify_inline_map_iso29119_boundaries(InlineMap::<usize, usize, 0>::new());
+  verify_inline_map_iso29119_boundaries(InlineMap::<usize, usize, 1>::new());
+  verify_inline_map_iso29119_boundaries(InlineMap::<usize, usize, 4>::new());
+  verify_inline_map_iso29119_boundaries(InlineMap::<usize, usize, 8>::new());
+  verify_inline_map_iso29119_boundaries(InlineMap::<usize, usize, 16>::new());
+
+  // Deterministic seeded constructor behaves identically across all spill boundaries.
+  verify_inline_map_iso29119_boundaries(InlineMap::<usize, usize, 1>::with_seed(0));
+  verify_inline_map_iso29119_boundaries(InlineMap::<usize, usize, 8>::with_seed(0xdead_beef));
+}
+
 // --- DepthWrap / bounded postcard / varint tests ---
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,7 +488,7 @@ fn depth_wrap_and_bounded_postcard_decode_semantics() {
   let mut de_fail = postcard::Deserializer::from_bytes(&deep_bytes);
   let st_fail = DepthState::new(3);
   let err = NestedNode::deserialize(DepthWrap::new(&mut de_fail, &st_fail));
-  assert!(err.is_err());
+  assert_eq!(err, Err(postcard::Error::SerdeDeCustom));
   assert!(st_fail.exceeded());
 
   // DepthWrap::into_inner returns the wrapped value.
