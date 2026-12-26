@@ -497,15 +497,13 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
         "write_stream_abort" (req: FsWriteStreamAbortRequest) -> {
           let mut handle = None;
           super::remove_owned_entry(&write_streams, req.stream_id, &caller, |g| &g.streams, |g, id| g.streams.remove(id), |h| handle = Some(h));
-          let aborted = if let Some(handle) = handle {
-            if let Some(task) = handle.close_and_take_task(false).await {
-              let mut abort_guard = super::TaskAbortGuard::new(task.abort_handle(), || {});
-              when!(tokio::time::timeout_at(handle.deadline, task).await.is_ok() => abort_guard.disarm());
-            }
-            true
-          } else {
-            false
-          };
+          let aborted = handle.is_some();
+          if let Some(handle) = handle
+            && let Some(task) = handle.close_and_take_task(false).await
+          {
+            let mut abort_guard = super::TaskAbortGuard::new(task.abort_handle(), || {});
+            when!(tokio::time::timeout_at(handle.deadline, task).await.is_ok() => abort_guard.disarm());
+          }
           Ok::<_, String>(FsWriteStreamAbortResponse { aborted })
         },
         "stat" (req: FsStatRequest) -> {

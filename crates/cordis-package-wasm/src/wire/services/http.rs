@@ -109,31 +109,9 @@ impl HttpHeaders {
     self.len += 1;
   }
   pub fn set(&mut self, name: impl Into<String>, value: impl Into<String>) {
-    let (name, value) = (name.into(), value.into());
-    match &mut self.storage {
-      HttpHeadersStorage::Inline(entries) => {
-        let before = entries.len();
-        entries.retain(|(k, _)| !k.eq_ignore_ascii_case(&name));
-        let removed = before - entries.len();
-        self.len = self.len.saturating_sub(removed);
-        if entries.len() >= INLINE_HEADER_THRESHOLD {
-          self.promote_if_needed();
-          if let HttpHeadersStorage::Indexed(map) = &mut self.storage {
-            let lower = if name.bytes().any(|b| b.is_ascii_uppercase()) { name.to_ascii_lowercase() } else { name };
-            map.insert(lower, alloc::vec![value]);
-            self.len += 1;
-          }
-        } else {
-          entries.push((name, value));
-          self.len += 1;
-        }
-      }
-      HttpHeadersStorage::Indexed(map) => {
-        let lower = if name.bytes().any(|b| b.is_ascii_uppercase()) { name.to_ascii_lowercase() } else { name };
-        when!(let Some(prev) = map.insert(lower, alloc::vec![value]) => self.len = self.len.saturating_sub(prev.len()));
-        self.len += 1;
-      }
-    }
+    let name = name.into();
+    self.remove(&name);
+    self.append(name, value);
   }
   pub fn remove(&mut self, name: &str) {
     match &mut self.storage {
@@ -354,26 +332,14 @@ wire_dto! {
 pub type HttpStreamOpenRequest = HttpRequest;
 pub type HttpStreamRequestOpenResponse = HttpStreamCloseRequest;
 pub type HttpStreamFinishRequest = HttpStreamCloseRequest;
+macro_rules! http_verb_constructors {
+  ($($fn:ident => $method:literal),+ $(,)?) => {
+    $(pub fn $fn(url: impl Into<String>) -> Self { Self::new($method, url) })+
+  };
+}
 macro_rules! http_request_builders {
   () => {
-    pub fn get(url: impl Into<String>) -> Self {
-      Self::new("GET", url)
-    }
-    pub fn post(url: impl Into<String>) -> Self {
-      Self::new("POST", url)
-    }
-    pub fn put(url: impl Into<String>) -> Self {
-      Self::new("PUT", url)
-    }
-    pub fn patch(url: impl Into<String>) -> Self {
-      Self::new("PATCH", url)
-    }
-    pub fn delete(url: impl Into<String>) -> Self {
-      Self::new("DELETE", url)
-    }
-    pub fn head(url: impl Into<String>) -> Self {
-      Self::new("HEAD", url)
-    }
+    http_verb_constructors!(get => "GET", post => "POST", put => "PUT", patch => "PATCH", delete => "DELETE", head => "HEAD");
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
       push_http_header(&mut self.headers, name, value);
       self

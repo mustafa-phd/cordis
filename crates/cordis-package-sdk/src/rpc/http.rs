@@ -39,22 +39,10 @@ pub fn post_bytes(url: impl AsRef<str>, body: impl AsRef<[u8]>) -> Result<HttpRe
 pub fn post_postcard<T: Serialize + ?Sized>(url: impl AsRef<str>, value: &T) -> Result<HttpResponse, String> {
   with_encoded_str(value, |body| send_request("POST", url.as_ref(), &[("content-type", POSTCARD_CONTENT_TYPE)], body))
 }
-#[inline]
-fn starts_ci(tail: &[u8], needle: &[u8]) -> bool {
-  tail.get(..needle.len()).is_some_and(|w| w.eq_ignore_ascii_case(needle))
-}
 fn is_host_closed_stream_error(err: &str) -> bool {
+  const NEEDLES: &[&[u8]] = &[b"closed", b"timed out", b"not found", b"not in readable download state"];
   let bytes = err.as_bytes();
-  for i in 0..bytes.len() {
-    let tail = &bytes[i..];
-    match bytes[i].to_ascii_lowercase() {
-      b'c' if starts_ci(tail, b"closed") => return true,
-      b't' if starts_ci(tail, b"timed out") => return true,
-      b'n' if starts_ci(tail, b"not found") || starts_ci(tail, b"not in readable download state") => return true,
-      _ => {}
-    }
-  }
-  false
+  (0..bytes.len()).any(|i| NEEDLES.iter().any(|n| bytes[i..].get(..n.len()).is_some_and(|w| w.eq_ignore_ascii_case(n))))
 }
 #[derive(Debug)]
 struct StreamHandle {

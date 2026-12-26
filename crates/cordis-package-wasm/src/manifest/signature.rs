@@ -28,6 +28,19 @@ pub struct VerifiedWasmArtifact {
   pub digest: Blake3Hash,
   pub signer_key_id: Option<Blake3Hash>,
 }
+/// Verified WASM artifact bundle produced by [`verify_confined_wasm_artifact`].
+#[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
+#[derive(Debug, Clone)]
+pub struct VerifiedWasmBundle {
+  pub wasm_path: PathBuf,
+  pub wasm_bytes: Vec<u8>,
+  pub digest: Blake3Hash,
+  pub signer_key_id: Blake3Hash,
+  pub envelope: WasmSignedEnvelope,
+  pub manifest_path: Option<PathBuf>,
+  pub manifest: Option<WasmPluginManifest>,
+  pub manifest_digest: Option<Blake3Hash>,
+}
 def_struct! {
   /// Unified signed envelope body binding the WASM artifact BLAKE3 digest, optional plugin name,
   /// optional canonical manifest digest, and optional `[not_before, expires_at]` UNIX-second validity window.
@@ -202,11 +215,7 @@ fn map_trust_store_err(err: IntegrityError, key_id: Blake3Hash) -> WasmHostError
     other => sig_err(other),
   }
 }
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn revalidate_cached_signer(store: &TrustStore, key_id: Blake3Hash, (not_before, expires_at): (Option<u64>, Option<u64>)) -> Result<(), WasmHostError> {
-  let now_unix_secs = current_unix_secs()?;
-  validate_validity_window(not_before, expires_at)?;
-  store.resolve_key_for_role_at(&key_id, KeyRoles::WASM_PLUGIN, now_unix_secs).map_err(|err| map_trust_store_err(err, key_id))?;
+fn check_validity_window_at(key_id: Blake3Hash, not_before: Option<u64>, expires_at: Option<u64>, now_unix_secs: u64) -> Result<(), WasmHostError> {
   if let Some(nb) = not_before
     && now_unix_secs < nb
   {
@@ -219,6 +228,13 @@ pub(crate) fn revalidate_cached_signer(store: &TrustStore, key_id: Blake3Hash, (
   }
   Ok(())
 }
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn revalidate_cached_signer(store: &TrustStore, key_id: Blake3Hash, (not_before, expires_at): (Option<u64>, Option<u64>)) -> Result<(), WasmHostError> {
+  let now_unix_secs = current_unix_secs()?;
+  validate_validity_window(not_before, expires_at)?;
+  store.resolve_key_for_role_at(&key_id, KeyRoles::WASM_PLUGIN, now_unix_secs).map_err(|err| map_trust_store_err(err, key_id))?;
+  check_validity_window_at(key_id, not_before, expires_at, now_unix_secs)
+}
 fn verify_wasm_envelope_with_precomputed_digest_at(
   store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest_name: Option<&str>, expected_manifest_digest: Option<Blake3Hash>, now_unix_secs: u64,
 ) -> Result<VerifiedWasmArtifact, WasmHostError> {
@@ -228,31 +244,15 @@ fn verify_wasm_envelope_with_precomputed_digest_at(
   env
     .verify_with_trust_store_for_role_at(WASM_SIGNATURE_ENVELOPE_VERSION, store, KeyRoles::WASM_PLUGIN, now_unix_secs, wasm_envelope_signing_payload, WASM_SIGNATURE_CONTEXT, "signature envelope")
     .map_err(|err| map_trust_store_err(err, env.key_id))?;
-  if let Some(not_before) = env.body.not_before
-    && now_unix_secs < not_before
-  {
-    return Err(WasmHostError::SignatureNotYetValid { key_id: env.key_id, not_before, now: now_unix_secs });
-  }
-  if let Some(expires_at) = env.body.expires_at
-    && now_unix_secs > expires_at
-  {
-    return Err(WasmHostError::SignatureExpired { key_id: env.key_id, expires_at, now: now_unix_secs });
-  }
+  check_validity_window_at(env.key_id, env.body.not_before, env.body.expires_at, now_unix_secs)?;
   if let Some(exp) = expected_name
     && env.body.plugin_name.as_deref() != Some(exp)
   {
     return Err(WasmHostError::PluginNameMismatch { expected: exp.to_owned(), actual: env.body.plugin_name.clone() });
   }
   match (env.body.manifest_digest, expected_manifest_digest) {
-    (Some(expected_md), Some(actual_md)) => {
-      if expected_md != actual_md {
-        return Err(WasmHostError::IntegrityMismatch {
-          plugin_name: expected_name.or(expected_manifest_name).unwrap_or("<unknown>").to_owned(),
-          reason: "signature envelope manifest_digest does not match canonical manifest".into(),
-        });
-      }
-    }
-    (None, Some(_)) => {
+    (Some(expected_md), Some(actual_md)) if expected_md == actual_md => {}
+    (Some(_), Some(_)) | (None, Some(_)) => {
       return Err(WasmHostError::IntegrityMismatch {
         plugin_name: expected_name.or(expected_manifest_name).unwrap_or("<unknown>").to_owned(),
         reason: "signature envelope manifest_digest does not match canonical manifest".into(),
@@ -267,6 +267,59 @@ fn verify_wasm_envelope_with_precomputed_digest_at(
     (None, None) => {}
   }
   Ok(VerifiedWasmArtifact { digest: actual, signer_key_id: Some(env.key_id) })
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn reject_unbound_policy_overrides(manifest: Option<&WasmPluginManifest>, env: &WasmSignedEnvelope, plugin_name: &str) -> Result<(), WasmHostError> {
+  bail_if!(manifest.is_some_and(WasmPluginManifest::has_policy_overrides) && env.body.manifest_digest.is_none(), Err(WasmHostError::UnsignedPluginRejected { plugin_name: plugin_name.to_owned() }));
+  Ok(())
+}
+/// Reads a WASM artifact and its sidecars under optional `CapDir` confinement and verifies its
+/// ML-DSA-65 signature against `trust_store`.
+///
+/// Detached `.wasm.sig` envelopes take precedence over an embedded `manifest.signature`.
+/// Any sidecar manifest declaring policy overrides (`has_policy_overrides()`) must be
+/// cryptographically bound by `envelope.body.manifest_digest`.
+#[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
+#[allow(clippy::too_many_arguments)]
+pub fn verify_confined_wasm_artifact(
+  wasm_path: &Path, base_dir: Option<&Path>, trust_store: &TrustStore, expected_name: Option<&str>, max_wasm_bytes: usize, max_sig_bytes: usize, max_manifest_bytes: usize,
+) -> Result<VerifiedWasmBundle, WasmHostError> {
+  let bundle = super::read_confined_wasm_bundle(wasm_path, base_dir, max_wasm_bytes, max_sig_bytes, max_manifest_bytes)?;
+  let digest = blake3_hash(&bundle.wasm_bytes);
+  let manifest = match (&bundle.manifest_path, &bundle.manifest_bytes) {
+    (Some(path), Some(bytes)) => {
+      let m = super::decode_and_validate_sidecar(bytes, path)?;
+      if let Some(ref hex) = m.expected_blake3 {
+        let expected = super::parse_blake3_hex(hex)?;
+        bail_if!(digest != expected, Err(WasmHostError::DigestMismatch { expected, actual: digest }));
+      }
+      Some(m)
+    }
+    _ => None,
+  };
+  let manifest_digest = manifest.as_ref().map(manifest_canonical_digest);
+  let envelope = if let Some(ref sig_bytes) = bundle.sig_bytes {
+    decode_wasm_envelope(sig_bytes)?
+  } else if let Some(env) = manifest.as_ref().and_then(|m| m.signature.clone()) {
+    env
+  } else {
+    return Err(WasmHostError::MissingSignature { path: wasm_signature_sidecar_path(&bundle.wasm_path) });
+  };
+  let fallback_name =
+    expected_name.or_else(|| manifest.as_ref().map(|m| m.name.trim()).filter(|s| !s.is_empty())).or_else(|| bundle.wasm_path.file_stem().and_then(|s| s.to_str())).unwrap_or("<unknown>");
+  reject_unbound_policy_overrides(manifest.as_ref(), &envelope, fallback_name)?;
+  let check_md = manifest_digest.filter(|_| envelope.body.manifest_digest.is_some());
+  let verified = verify_wasm_envelope_with_precomputed_digest(trust_store, digest, &envelope, expected_name, manifest.as_ref().map(|m| m.name.as_str()), check_md)?;
+  Ok(VerifiedWasmBundle {
+    wasm_path: bundle.wasm_path,
+    wasm_bytes: bundle.wasm_bytes,
+    digest,
+    signer_key_id: verified.signer_key_id.unwrap_or(envelope.key_id),
+    envelope,
+    manifest_path: bundle.manifest_path,
+    manifest,
+    manifest_digest,
+  })
 }
 #[cfg(not(target_arch = "wasm32"))]
 fn has_ext_ci(name: &str, exts: &[&str]) -> bool {

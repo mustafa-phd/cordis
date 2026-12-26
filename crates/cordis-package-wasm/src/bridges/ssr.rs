@@ -172,7 +172,6 @@ impl SsrBridge {
   methods! { pub fn with_max_global_slot_providers(self, max: usize) -> Self => { lock(&self.inner).max_global_slot_providers = max; self }; }
   methods! { pub fn with_max_rendered_slot_bytes(self, max: usize) -> Self => { self.max_rendered_slot_bytes.store(max, Ordering::Release); self }; }
   methods! { pub fn with_head_hook_concurrency(self, concurrency: usize) -> Self => { self.head_hook_concurrency.store(concurrency.max(1), Ordering::Release); self }; }
-  getters! {}
   methods! {
     pub fn head_hook_count(&self) -> usize => lock(&self.inner).head_hooks.len();
     pub fn slot_provider_count(&self) -> usize => lock(&self.inner).slot_providers.len();
@@ -247,6 +246,30 @@ fn check_ssr_quota<T>(table: &super::OwnedBridgeTable<T>, owner: Option<u64>, gl
   bail_if!(table.count(owner) >= plugin_max, Err(format!("{kind} limit exceeded (max {plugin_max})")));
   Ok(())
 }
+#[allow(clippy::too_many_arguments)]
+fn register_ssr_entry<T: 'static, Resp: serde::Serialize>(
+  bridge: &SsrBridge, caller: &crate::WasmRpcCallerContext, max_bytes: usize, label: &'static str, kind: &'static str, entry: T, find_dedup: impl FnOnce(&SsrInner, &T) -> Option<u64>,
+  table_ref: impl Fn(&mut SsrInner) -> &mut super::OwnedBridgeTable<T>, global_max: impl FnOnce(&SsrInner) -> usize, insert: fn(&mut SsrInner, u64, Option<u64>, T),
+  remove: fn(&mut SsrInner, u64) -> Option<super::OwnedBridgeEntry<T>>, build_resp: impl Fn(u64) -> Resp,
+) -> Result<Vec<u8>, String> {
+  let (id, encoded) = {
+    let mut g = lock(&bridge.inner);
+    if caller.is_reapply()
+      && let Some(existing_id) = find_dedup(&g, &entry)
+    {
+      drop(g);
+      return encode_rpc_bounded(&build_resp(existing_id), max_bytes);
+    }
+    let gmax = global_max(&g);
+    check_ssr_quota(table_ref(&mut g), caller.owner_id(), gmax, caller.max_head_hooks_per_plugin(), kind)?;
+    let id = bridge.next_id.fetch_add(1, Ordering::Relaxed);
+    let encoded = encode_rpc_bounded(&build_resp(id), max_bytes)?;
+    insert(&mut g, id, caller.owner_id(), entry);
+    (id, encoded)
+  };
+  super::register_bridge_cleanup(super::BridgeCleanupTarget { ctx: caller.ctx(), state: &bridge.inner, id, label, kind }, table_ref, remove, |_| {})?;
+  Ok(encoded)
+}
 #[cfg(feature = "bridge-template")]
 fn redact_props_decode_err(err: cordis_integrity::codec::PostcardDecodeError) -> &'static str {
   use cordis_integrity::codec::PostcardDecodeError;
@@ -265,28 +288,21 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
       rpc_dispatch! {
         "ssr", method.as_str(), payload, max_bytes;
         "register_head_hook" (req: RegisterHeadHookRequest) => {
-          let event_name: Arc<str> = Arc::from(req.event_name);
-          let id = {
-            let mut g = lock(&bridge.inner);
-            if caller.is_reapply() {
-              let key = (caller.owner_id(), req.priority, Arc::clone(&event_name));
-              when!(let Some(&existing_id) = g.head_hook_dedup.get(&key) => { drop(g); return encode_rpc_bounded(&RegisterHeadHookResponse { hook_id: existing_id }, max_bytes); });
-            }
-            let global_max = g.max_global_head_hooks;
-            check_ssr_quota(&g.head_hooks, caller.owner_id(), global_max, caller.max_head_hooks_per_plugin(), "head hook")?;
-            let id = bridge.next_id.fetch_add(1, Ordering::Relaxed);
-            let encoded = encode_rpc_bounded(&RegisterHeadHookResponse { hook_id: id }, max_bytes)?;
-            g.insert_head_hook(id, caller.owner_id(), HeadHookEntry { priority: req.priority, event_name, handle_slot: caller.plugin_handle().cloned(), trusted: caller.is_trusted() });
-            (id, encoded)
-          };
-          let (id, encoded) = id;
-          super::register_bridge_cleanup(
-            super::BridgeCleanupTarget { ctx: caller.ctx(), state: &bridge.inner, id, label: "ssr:head-hook", kind: "head hook" },
+          let entry = HeadHookEntry { priority: req.priority, event_name: Arc::from(req.event_name), handle_slot: caller.plugin_handle().cloned(), trusted: caller.is_trusted() };
+          register_ssr_entry(
+            &bridge,
+            &caller,
+            max_bytes,
+            "ssr:head-hook",
+            "head hook",
+            entry,
+            |g, e| g.head_hook_dedup.get(&(caller.owner_id(), e.priority, Arc::clone(&e.event_name))).copied(),
             |g| &mut g.head_hooks,
+            |g| g.max_global_head_hooks,
+            SsrInner::insert_head_hook,
             SsrInner::remove_head_hook,
-            |_| {}
-          )?;
-          Ok(encoded)
+            |hook_id| RegisterHeadHookResponse { hook_id },
+          )
         },
         "unregister_head_hook" (req: UnregisterHeadHookRequest) -> {
           let removed = super::remove_owned_entry(&bridge.inner, req.hook_id, &caller, |g| &g.head_hooks, SsrInner::remove_head_hook, |_| {});
@@ -299,29 +315,21 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
           {
             return Err(format!("slot provider text payload ({} bytes) exceeds maximum allowed ({max_slot_bytes} bytes)", text.len()));
           }
-          let slot_name: Arc<str> = Arc::from(req.slot_name);
-          let source = StoredSlotSource::from(req.source);
-          let id = {
-            let mut g = lock(&bridge.inner);
-            if caller.is_reapply() {
-              let key = (caller.owner_id(), req.priority, Arc::clone(&slot_name), source.clone());
-              when!(let Some(&existing_id) = g.slot_provider_dedup.get(&key) => { drop(g); return encode_rpc_bounded(&RegisterSlotProviderResponse { slot_id: existing_id }, max_bytes); });
-            }
-            let global_max = g.max_global_slot_providers;
-            check_ssr_quota(&g.slot_providers, caller.owner_id(), global_max, caller.max_head_hooks_per_plugin(), "slot provider")?;
-            let id = bridge.next_id.fetch_add(1, Ordering::Relaxed);
-            let encoded = encode_rpc_bounded(&RegisterSlotProviderResponse { slot_id: id }, max_bytes)?;
-            g.insert_slot_provider(id, caller.owner_id(), SlotProviderEntry { priority: req.priority, slot_name, source, handle_slot: caller.plugin_handle().cloned() });
-            (id, encoded)
-          };
-          let (id, encoded) = id;
-          super::register_bridge_cleanup(
-            super::BridgeCleanupTarget { ctx: caller.ctx(), state: &bridge.inner, id, label: "ssr:slot-provider", kind: "slot provider" },
+          let entry = SlotProviderEntry { priority: req.priority, slot_name: Arc::from(req.slot_name), source: StoredSlotSource::from(req.source), handle_slot: caller.plugin_handle().cloned() };
+          register_ssr_entry(
+            &bridge,
+            &caller,
+            max_bytes,
+            "ssr:slot-provider",
+            "slot provider",
+            entry,
+            |g, e| g.slot_provider_dedup.get(&(caller.owner_id(), e.priority, Arc::clone(&e.slot_name), e.source.clone())).copied(),
             |g| &mut g.slot_providers,
+            |g| g.max_global_slot_providers,
+            SsrInner::insert_slot_provider,
             SsrInner::remove_slot_provider,
-            |_| {}
-          )?;
-          Ok(encoded)
+            |slot_id| RegisterSlotProviderResponse { slot_id },
+          )
         },
         "unregister_slot_provider" (req: UnregisterSlotProviderRequest) -> {
           let removed = super::remove_owned_entry(&bridge.inner, req.slot_id, &caller, |g| &g.slot_providers, SsrInner::remove_slot_provider, |_| {});

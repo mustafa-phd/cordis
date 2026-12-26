@@ -395,6 +395,7 @@ impl ServerRouteRegistry {
             }
           };
         }
+        let make_target = |guard| RouteDispatchTarget { handle, res: &res, event_name: &ev, outbound_streaming: mode.is_outbound_streaming(), max_payload_bytes, guard };
         if mode.is_inbound_streaming() {
           let body_stream = req.stream().await?;
           let (stream_id, stream_handle) = {
@@ -418,20 +419,16 @@ impl ServerRouteRegistry {
             (id, stream_handle)
           };
           let (guard, envelope) = (Some(InboundRequestGuard { registry: Arc::clone(&reg), stream_id }), make_envelope!(stream_id));
-          let map_call_err = |e: crate::WasmHostError| {
+          dispatch_route_envelope(make_target(guard), &envelope, |e| {
             if stream_handle.overflowed.load(Ordering::Acquire) { HttpError::new(413, Some("Payload Too Large")).with_code("PAYLOAD_TOO_LARGE").into() } else { ServerError::internal(e.to_string()) }
-          };
-          dispatch_route_envelope(RouteDispatchTarget { handle, res: &res, event_name: &ev, outbound_streaming: mode.is_outbound_streaming(), max_payload_bytes, guard }, &envelope, map_call_err)
-            .await?;
-          return Ok(None);
+          })
+          .await?;
+        } else {
+          let body = req.bytes().await?;
+          bail_if!(body.len() > max_payload_bytes, Err(HttpError::new(413, Some("Payload Too Large")).with_code("PAYLOAD_TOO_LARGE").into()));
+          let envelope = make_envelope!(body.as_slice());
+          dispatch_route_envelope(make_target(None), &envelope, |e| ServerError::internal(e.to_string())).await?;
         }
-        let body = req.bytes().await?;
-        bail_if!(body.len() > max_payload_bytes, Err(HttpError::new(413, Some("Payload Too Large")).with_code("PAYLOAD_TOO_LARGE").into()));
-        let envelope = make_envelope!(body.as_slice());
-        dispatch_route_envelope(RouteDispatchTarget { handle, res: &res, event_name: &ev, outbound_streaming: mode.is_outbound_streaming(), max_payload_bytes, guard: None }, &envelope, |e| {
-          ServerError::internal(e.to_string())
-        })
-        .await?;
         Ok(None)
       })
     });
