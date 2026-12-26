@@ -451,12 +451,12 @@ opt_setters!(fns fn push_opt(out: &mut Vec<(String, ConfigValue)>, k: &str, v: O
 mod import {
   use super::*;
   use crate::eval::{NUM_EXCL_MAX, NUM_EXCL_MIN, NUM_HAS_MAX, NUM_HAS_MIN, PathPart, fold_f64_bounds, fold_i64_bounds, format_json_path};
-  use crate::value::{SmallStrTable, f64_as_exact_i64, hash_seed};
+  use crate::value::{SlotTable, f64_as_exact_i64, hash_str};
   use std::borrow::Cow;
 
   pub(super) fn from_json_schema(value: &ConfigValue) -> Result<SchemaType, SchemaError> {
     let root = value.as_object_ref().ok_or_else(|| SchemaError { path: "$".into(), message: format!("expected schema object, got {}", value.kind()) })?;
-    ImportCtx { root, active_refs: Vec::new(), segs: Vec::with_capacity(16), nodes: 0, ref_cache: SmallStrTable::new() }.parse_object_node(root, 0).map(|(s, _, _)| s)
+    ImportCtx { root, active_refs: Vec::new(), segs: Vec::with_capacity(16), nodes: 0, ref_entries: Vec::new(), ref_table: None }.parse_object_node(root, 0).map(|(s, _, _)| s)
   }
 
   macro_rules! define_keywords {
@@ -524,7 +524,8 @@ mod import {
     active_refs: Vec<&'a ConfigValue>,
     segs: Vec<PathPart<'a>>,
     nodes: usize,
-    ref_cache: SmallStrTable<'a, &'a ConfigValue>,
+    ref_entries: Vec<(&'a str, &'a ConfigValue)>,
+    ref_table: Option<SlotTable>,
   }
   impl<'a> ImportCtx<'a> {
     opt_setters! { fns
@@ -627,8 +628,11 @@ mod import {
     fn resolve_ref(&mut self, ref_val: &'a ConfigValue, depth: usize) -> Result<SchemaType, SchemaError> {
       let ptr = ref_val.as_str().ok_or_else(|| self.err_kw("$ref", format!("$ref must be a string, got {}", ref_val.kind())))?;
       self.ensure_kw(ptr != "#", "$ref", || "circular $ref \"#\"".into())?;
-      let target = if let Some(&t) = self.ref_cache.get(ptr) {
-        t
+      let h = hash_str(ptr);
+      let target = if let Some(t) = &self.ref_table
+        && let Some(idx) = t.get_hashed(h, |i| self.ref_entries[i].0 == ptr)
+      {
+        self.ref_entries[idx].1
       } else {
         let rest = ptr.strip_prefix("#/").ok_or_else(|| {
           self.err_kw(
@@ -652,7 +656,15 @@ mod import {
           .ok_or_else(|| self.err_kw("$ref", format!("unresolvable $ref \"{ptr}\"")))?;
         }
         self.ensure_kw(saw, "$ref", || format!("unresolvable $ref \"{ptr}\": missing definition name"))?;
-        self.ref_cache.insert_if_absent(ptr, cur);
+        let idx = self.ref_entries.len();
+        self.ref_entries.push((ptr, cur));
+        if self.ref_table.as_ref().is_none_or(|t| t.needs_grow(idx + 1)) {
+          self.ref_table = Some(SlotTable::build(idx + 1, |i| hash_str(self.ref_entries[i].0)));
+        } else if let Some(t) = &mut self.ref_table
+          && let Err(pos) = t.lookup_or_empty(h, |_| false)
+        {
+          t.set_slot(pos, h, idx);
+        }
         cur
       };
       self.ensure_kw(!self.active_refs.iter().any(|&a| std::ptr::eq(a, target)), "$ref", || format!("circular $ref \"{ptr}\""))?;
@@ -894,19 +906,31 @@ mod import {
         return Ok(SchemaType::Map { values: Box::new(values), min_properties, max_properties });
       }
       let additional = self.parse_bool_or_schema(ap_opt, "additionalProperties", depth, ObjectAdditional::Open, ObjectAdditional::Closed, ObjectAdditional::Schema)?;
-      let mut req_set = SmallStrTable::with_capacity_and_seed(vals[ID_REQUIRED].and_then(ConfigValue::as_array).map_or(0, <[_]>::len), hash_seed());
+      let (mut req_vec, mut req_table) = (Vec::<(&'a str, usize)>::new(), None::<SlotTable>);
       if let Some(req_val) = vals[ID_REQUIRED] {
         let arr = req_val.as_array().ok_or_else(|| self.err_kw("required", format!("\"required\" must be an array, got {}", req_val.kind())))?;
+        req_vec.reserve(arr.len());
+        let mut t = (arr.len() > 8).then(|| SlotTable::with_capacity(arr.len()));
         for (i, item) in arr.iter().enumerate() {
-          req_set.insert_if_absent(item.as_str().ok_or_else(|| self.err_kw_idx("required", i, format!("expected string in \"required\", got {}", item.kind())))?, i);
+          let k = item.as_str().ok_or_else(|| self.err_kw_idx("required", i, format!("expected string in \"required\", got {}", item.kind())))?;
+          if let Some(tb) = &mut t {
+            let h = hash_str(k);
+            if let Err(pos) = tb.lookup_or_empty(h, |j| req_vec[j].0 == k) {
+              tb.set_slot(pos, h, req_vec.len());
+              req_vec.push((k, i));
+            }
+          } else if !req_vec.iter().any(|&(ek, _)| ek == k) {
+            req_vec.push((k, i));
+          }
         }
+        req_table = t;
       }
       let (mut fields, mut matched_req) = (BTreeMap::new(), 0usize);
       if let Some(props_val) = props_opt {
         let props_obj = props_val.as_object_ref().ok_or_else(|| self.err_kw("properties", format!("\"properties\" must be an object, got {}", props_val.kind())))?;
         self.with_seg(PathPart::Field("properties"), |c| {
           for (name, prop_val) in props_obj.as_slice() {
-            let required = req_set.get(name.as_str()).is_some();
+            let required = req_table.as_ref().map_or_else(|| req_vec.iter().any(|&(k, _)| k == name.as_str()), |t| t.get_hashed(hash_str(name), |j| req_vec[j].0 == name.as_str()).is_some());
             matched_req += usize::from(required);
             let field = c.with_seg(PathPart::Field(name), |c| {
               let prop_obj = prop_val.as_object_ref().ok_or_else(|| c.err(format!("expected schema object, got {}", prop_val.kind())))?;
@@ -923,8 +947,8 @@ mod import {
           Ok(())
         })?;
       }
-      if matched_req != req_set.entries.len()
-        && let Some(&(k, i)) = req_set.entries.iter().find(|&&(k, _)| !fields.contains_key(k))
+      if matched_req != req_vec.len()
+        && let Some((k, i)) = req_vec.iter().copied().find(|&(k, _)| !fields.contains_key(k))
       {
         return Err(self.err_kw_idx("required", i, format!("required field \"{k}\" is not defined in \"properties\"")));
       }

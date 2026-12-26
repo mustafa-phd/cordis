@@ -16,7 +16,7 @@ macro_rules! value_impls {
 }
 value_impls! {
   #[inline(always)] pub(super) fn f64_as_exact_i64(f: f64) -> Option<i64> { (f.is_finite() && (I64_MIN_F64..-I64_MIN_F64).contains(&f) && (f as i64) as f64 == f).then_some(f as i64) }
-  #[inline(always)] fn wymix(a: u64, b: u64) -> u64 { let r = u128::from(a).wrapping_mul(u128::from(b)); (r as u64) ^ ((r >> 64) as u64) }
+  #[inline(always)] pub(super) fn wymix(a: u64, b: u64) -> u64 { let r = u128::from(a).wrapping_mul(u128::from(b)); (r as u64) ^ ((r >> 64) as u64) }
   #[inline(always)] fn read_u32(b: &[u8]) -> u64 { u64::from(u32::from_ne_bytes([b[0], b[1], b[2], b[3]])) }
   #[inline(always)] fn read_u64(b: &[u8]) -> u64 { u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) }
   #[inline(always)] pub(super) fn hash_str(s: &str) -> u64 { hash_str_with_seed(s, hash_seed()) }
@@ -149,53 +149,6 @@ impl SlotTable {
     if let Some(pos) = self.find_slot_by_idx(hash, old_idx) {
       self.0[pos] = (self.0[pos] & SLOT_TAG_MASK) | (new_idx as u32 & SLOT_IDX_MASK);
     }
-  }
-}
-
-pub(super) struct SmallStrTable<'a, V> {
-  pub(super) entries: Vec<(&'a str, V)>,
-  pub(super) seed: u64,
-  pub(super) table: Option<SlotTable>,
-}
-impl<'a, V> SmallStrTable<'a, V> {
-  pub(super) fn with_capacity_and_seed(cap: usize, seed: u64) -> Self {
-    Self { entries: Vec::with_capacity(cap), seed, table: (cap > OBJECT_INDEX_THRESHOLD).then(|| SlotTable::with_capacity(cap)) }
-  }
-  #[cfg(feature = "json-schema-import")]
-  pub(super) fn new() -> Self {
-    Self { entries: Vec::new(), seed: hash_seed(), table: None }
-  }
-  #[cfg(feature = "json-schema-import")]
-  pub(super) fn get(&self, key: &str) -> Option<&V> {
-    match &self.table {
-      None => self.entries.iter().find_map(|(k, v)| (*k == key).then_some(v)),
-      Some(t) => t.get_hashed(hash_str_with_seed(key, self.seed), |i| self.entries[i].0 == key).map(|i| &self.entries[i].1),
-    }
-  }
-  pub(super) fn insert_if_absent(&mut self, key: &'a str, val: V) -> bool {
-    let (idx, seed) = (self.entries.len(), self.seed);
-    match &mut self.table {
-      Some(t) => {
-        let h = hash_str_with_seed(key, seed);
-        let Err(pos) = t.lookup_or_empty(h, |i| self.entries[i].0 == key) else { return false };
-        self.entries.push((key, val));
-        if t.needs_grow(idx + 1) {
-          *t = SlotTable::build(idx + 1, |i| hash_str_with_seed(self.entries[i].0, seed));
-        } else {
-          t.set_slot(pos, h, idx);
-        }
-      }
-      None => {
-        if self.entries.iter().any(|(k, _)| *k == key) {
-          return false;
-        }
-        self.entries.push((key, val));
-        if idx >= OBJECT_INDEX_THRESHOLD {
-          self.table = Some(SlotTable::build(idx + 1, |i| hash_str_with_seed(self.entries[i].0, seed)));
-        }
-      }
-    }
-    true
   }
 }
 
