@@ -150,7 +150,7 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
       let head = req_ctx.get_named::<RenderHead>("std:ssr").or_else(|| t.bound_render_head());
       let resolver = req_ctx.get_named::<TemplateSlotResolverService>(SERVICE_TEMPLATE_SLOT_RESOLVER).map(|s| (*s).clone()).or_else(|| t.bound_slot_resolver());
       let slots_active = t.has_async_slots() || resolver.as_ref().is_some_and(TemplateSlotResolverService::has_providers);
-      let head_active = head.as_ref().is_some_and(|h| !h.is_empty());
+      let head_active = head.as_deref().is_some_and(RenderHead::has_active_hooks);
       if !stream
         && !slots_active
         && !head_active

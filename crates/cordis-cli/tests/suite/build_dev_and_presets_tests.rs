@@ -1258,19 +1258,13 @@ async fn dev_config_reload_refreshes_live_wasm_trust_store_on_sign_key_rotation(
   let (key_a_id, key_b_id) = (load_secret_key(&sk_a).unwrap().public_key().key_id(), load_secret_key(&sk_b).unwrap().public_key().key_id());
   assert_eq!(cordis_package_wasm::decode_wasm_envelope(&std::fs::read(&sig_path).unwrap()).unwrap().key_id, key_a_id);
   wr(&cfg_path, mk_cfg("./key_b.sk"));
-  let rotated = tokio::time::timeout(Duration::from_secs(10), async {
-    loop {
-      if let Ok(bytes) = std::fs::read(&sig_path)
-        && let Ok(env) = cordis_package_wasm::decode_wasm_envelope(&bytes)
-        && env.key_id == key_b_id
-      {
-        return true;
-      }
-      tokio::task::yield_now().await;
-    }
-  })
-  .await
-  .unwrap_or(false);
+  let rotated = poll_until(
+    Duration::from_secs(10),
+    10,
+    || std::fs::read(&sig_path).ok().and_then(|bytes| cordis_package_wasm::decode_wasm_envelope(&bytes).ok()).is_some_and(|env| env.key_id == key_b_id),
+    |_| {},
+  )
+  .await;
   let _ = shut_tx.send(());
   assert!(rotated && tokio::time::timeout(Duration::from_secs(10), dev_handle).await.unwrap().unwrap().unwrap() == 0);
 }

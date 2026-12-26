@@ -4170,7 +4170,11 @@ async fn truncated_content_length_response_stream_aborts_instead_of_stalling() {
   let mut tcp = connect_loopback(srv.port()).await;
   tcp.write_all(format!("GET /short-stream HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: keep-alive\r\n\r\n", srv.port()).as_bytes()).await.unwrap();
   let mut raw = Vec::new();
-  let _ = tokio::time::timeout(Duration::from_secs(2), tcp.read_to_end(&mut raw)).await.expect("truncated Content-Length stream must close connection instead of stalling");
+  match tokio::time::timeout(Duration::from_secs(2), tcp.read_to_end(&mut raw)).await.expect("truncated Content-Length stream must close connection instead of stalling") {
+    Ok(_) => {}
+    Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe) => {}
+    Err(e) => panic!("unexpected io error on truncated Content-Length stream: {e}"),
+  }
   assert!(raw.ends_with(b"short"));
   dispose(&ctx).await;
 }

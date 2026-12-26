@@ -1724,8 +1724,10 @@ async fn wasi_http_streaming_observer_records_invocations_on_trap_and_client_dis
   assert_eq!(&first[..], b"ping");
   drop(stream_resp);
   tokio::time::timeout(Duration::from_secs(5), async {
+    let mut tick = tokio::time::interval(Duration::from_millis(2));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     while disc_obs.snapshot().invocation_count == 0 {
-      tokio::task::yield_now().await;
+      tick.tick().await;
     }
   })
   .await

@@ -895,7 +895,8 @@ async fn lazy_service_set_replacement_check_gating_realm_and_inject_resolution()
     .with_name("UndeclaredLazy")
     .with_provide(["db"]),
   )?;
-  assert!(undeclared_fiber.await_active().await.is_err());
+  let undeclared_err = undeclared_fiber.await_active().await.unwrap_err().to_string();
+  assert!(undeclared_err.contains("calc") || undeclared_err.contains("provide") || undeclared_err.contains("declare"), "unexpected undeclared lazy error: {undeclared_err}");
 
   let dep_calls = Arc::new(AtomicUsize::new(0));
   let dc = Arc::clone(&dep_calls);

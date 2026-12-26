@@ -3175,6 +3175,45 @@ fn wildcard_backtracking_dos_protection_and_pattern_caps() {
 }
 
 #[test]
+fn wildcard_backtracking_dos_protection() {
+  let (root, hits) = (Context::new(), cnt_new());
+  let h = Arc::clone(&hits);
+  let d = root
+    .on_pattern(
+      "a.**.a.**.a.**.a.**.a.**.a.**.a.**.c",
+      move |_| {
+        h.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  // Repeatedly emit the adversarial 26-segment non-matching event to verify deterministic
+  // O(P * E) DP matching without exponential backtracking or false hits in default `cargo test`.
+  for _ in 0..32 {
+    root.emit::<DosNonMatchingEvent>(&1).unwrap();
+  }
+  assert_eq!(hits.load(Ordering::Relaxed), 0);
+  // Also verify matching multi-wildcard pattern with the same adversarial structure still triggers.
+  let match_hits = cnt_new();
+  let mh = Arc::clone(&match_hits);
+  let dm = root
+    .on_pattern(
+      "a.**.a.**.a.**.a.**.a.**.a.**.a.**.b",
+      move |_| {
+        mh.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  root.emit::<DosNonMatchingEvent>(&1).unwrap();
+  assert_eq!((hits.load(Ordering::Relaxed), match_hits.load(Ordering::Relaxed)), (0, 1));
+  dm.dispose_sync().unwrap();
+  d.dispose_sync().unwrap();
+}
+
+#[test]
 #[ignore]
 fn wildcard_backtracking_dos_protection_latency_bench() {
   let (root, hits) = (Context::new(), cnt_new());
@@ -4417,7 +4456,7 @@ async fn wave7_bail_and_bail_async_prior_error_vs_propagation_stopped() {
 
   let d1 = root.on::<BailEv, _>(|_| Err(CoreError::custom("boom")), opt_p(1)).unwrap();
   let d2 = root.on::<BailEv, _>(|_| Ok(None), opt_p(2)).unwrap();
-  assert!(root.bail::<BailEv, _>(&1).is_err());
+  assert!(root.bail::<BailEv, _>(&1).unwrap_err().to_string().contains("boom"));
   let rep = session.report();
   let d = &rep.dispatches[0];
   assert!(rep.has_errors() && d.stopped_by.is_none() && d.called.len() == 1 && d.called[0].error.is_some() && d.skipped[0].reason == SkipReason::PriorError);
@@ -4426,7 +4465,11 @@ async fn wave7_bail_and_bail_async_prior_error_vs_propagation_stopped() {
 
   let d1 = root.on::<BailMismatch, _>(|_| Ok(Some(99)), opt_p(1)).unwrap();
   let d2 = root.on::<BailEv, _>(|_| Ok(None), opt_p(2)).unwrap();
-  assert!(root.bail::<BailEv, _>(&1).is_err());
+  let mismatch_err = root.bail::<BailEv, _>(&1).unwrap_err();
+  assert!(
+    matches!(mismatch_err, CoreError::TypeMismatch { .. }) || mismatch_err.to_string().contains("mismatch") || mismatch_err.to_string().contains("type"),
+    "unexpected mismatch error: {mismatch_err}"
+  );
   let rep = session.report();
   assert!(rep.has_errors() && rep.dispatches[0].skipped[0].reason == SkipReason::PriorError);
   dispose_all([d1, d2]);
@@ -4442,7 +4485,7 @@ async fn wave7_bail_and_bail_async_prior_error_vs_propagation_stopped() {
 
   let d1 = root.on_async::<AsyncBailEv, _, _>(|_| async { Err(CoreError::custom("aboom")) }, opt_p(1)).unwrap();
   let d2 = root.on_async::<AsyncBailEv, _, _>(|_| async { Ok(None) }, opt_p(2)).unwrap();
-  assert!(root.bail_async::<AsyncBailEv, _>(Arc::new(1)).await.is_err());
+  assert!(root.bail_async::<AsyncBailEv, _>(Arc::new(1)).await.unwrap_err().to_string().contains("aboom"));
   let rep = session.report();
   assert!(rep.has_errors() && rep.dispatches[0].stopped_by.is_none() && rep.dispatches[0].skipped[0].reason == SkipReason::PriorError);
   dispose_all([d1, d2]);

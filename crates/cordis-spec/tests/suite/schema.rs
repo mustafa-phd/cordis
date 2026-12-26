@@ -1358,15 +1358,15 @@ fn dependent_required_and_conditional_draft_2020_12() {
   // 5. merge / pick / omit preserve and prune dependent_required
   let other_dep = SchemaType::object().optional_field("a", s_int()).optional_field("b", s_int()).dependent_required("a", ["b"]).build();
   let merged = dep_obj.clone().merge(other_dep);
-  assert!(merged.validate(&cfg_val!({ "a" => 1 })).is_err());
-  assert!(merged.validate(&cfg_val!({ "credit_card" => "4111" })).is_err());
+  assert_err_contains(merged.validate(&cfg_val!({ "a" => 1 })), "missing required field \"b\" (required by \"a\")");
+  assert_err_contains(merged.validate(&cfg_val!({ "credit_card" => "4111" })), "missing required field \"billing_address\" (required by \"credit_card\")");
   assert!(merged.validate(&cfg_val!({ "a" => 1, "b" => 2 })).is_ok());
   let picked = merged.clone().pick(["credit_card", "billing_address"]);
   assert!(picked.validate(&cfg_val!({ "credit_card" => "4111", "billing_address" => "123" })).is_ok());
-  assert!(picked.validate(&cfg_val!({ "credit_card" => "4111" })).is_err());
+  assert_err_contains(picked.validate(&cfg_val!({ "credit_card" => "4111" })), "missing required field \"billing_address\" (required by \"credit_card\")");
   let omitted = dep_obj.clone().omit(["cvv"]);
   assert!(omitted.validate(&cfg_val!({ "credit_card" => "4111", "billing_address" => "123" })).is_ok());
-  assert!(omitted.validate(&cfg_val!({ "credit_card" => "4111" })).is_err());
+  assert_err_contains(omitted.validate(&cfg_val!({ "credit_card" => "4111" })), "missing required field \"billing_address\" (required by \"credit_card\")");
 
   // 6. Conditional (if / then / else)
   let cond_full = SchemaType::conditional(

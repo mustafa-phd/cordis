@@ -621,11 +621,11 @@ async fn named_routes_url_for_encoding_errors_and_disposal() {
   let err_wild_missing = srv.url_for("files", no_params).unwrap_err();
   assert!(matches!(err_wild_missing, cordis_server::ServerError::Http(ref e) if e.code.as_deref() == Some("MISSING_ROUTE_PARAM")));
   let standalone = cordis_server::Request::get("/");
-  assert!(standalone.url_for("home", no_params).is_err());
+  assert!(matches!(standalone.url_for("home", no_params), Err(cordis_server::ServerError::Http(ref e)) if e.code.as_deref() == Some("UNKNOWN_ROUTE")));
 
   // Disposal cleanup & duplicate-name shadowing restoration.
   h_root.dispose();
-  assert!(srv.url_for("home", no_params).is_err());
+  assert!(matches!(srv.url_for("home", no_params), Err(cordis_server::ServerError::Http(ref e)) if e.code.as_deref() == Some("UNKNOWN_ROUTE")));
 
   let h_shadow = srv
     .on_with_options(&ctx, "GET", "/v2/users/:id/posts/:post_id", RouteOptions::new().name("user_post"), |_, res| async move {
@@ -637,7 +637,7 @@ async fn named_routes_url_for_encoding_errors_and_disposal() {
   h_shadow.dispose();
   assert_eq!(srv.url_for("user_post", [("id", "7"), ("post_id", "9")]).unwrap(), "/users/7/posts/9");
   h_user.dispose();
-  assert!(srv.url_for("user_post", [("id", "7"), ("post_id", "9")]).is_err());
+  assert!(matches!(srv.url_for("user_post", [("id", "7"), ("post_id", "9")]), Err(cordis_server::ServerError::Http(ref e)) if e.code.as_deref() == Some("UNKNOWN_ROUTE")));
 
   dispose(&ctx).await;
 }

@@ -2071,3 +2071,93 @@ async fn mounted_routes_share_single_unified_render_timeout_deadline_across_phas
   assert_eq!(st, 500, "combined phases exceeding 1x render_timeout must fail with 500");
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn conditional_render_head_hooks_toggle_inline_fast_path_and_preserve_native_hooks() {
+  use crate::{inject_bytes, start_server_with_templates};
+  use cordis_server::{FinalizedBody, Request};
+  use cordis_ssr::{RenderHead, h};
+  use cordis_template::mount_template_route;
+  use std::future::Future;
+  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+  use std::task::{Context as TaskContext, Poll, Waker};
+
+  let (ctx, server, svc) = start_server_with_templates(None).await;
+  svc.register_template("frag.cordis", "<section>OK</section>").unwrap();
+  mount_template_route(&ctx, "/frag", "frag.cordis", |_| HashMap::new()).unwrap();
+  // Warm template cache so inline fast path is eligible.
+  assert_eq!(svc.render("frag.cordis", &HashMap::new()).unwrap().html, "<section>OK</section>");
+
+  let cond_active = Arc::new(AtomicBool::new(false));
+  let cond_invocations = Arc::new(AtomicUsize::new(0));
+  let mut head = RenderHead::new();
+  let pred = Arc::clone(&cond_active);
+  let calls = Arc::clone(&cond_invocations);
+  head.register_async_fn_when(
+    move || pred.load(Ordering::Acquire),
+    move |_| {
+      let calls = Arc::clone(&calls);
+      async move {
+        calls.fetch_add(1, Ordering::Relaxed);
+        vec![h("meta").attr("name", "cond").attr("content", "on")]
+      }
+    },
+  );
+  assert!(!head.is_empty() && !head.has_active_hooks());
+  let hp = ctx.provide_named("std:ssr", Arc::new(head)).unwrap();
+
+  // Dormant conditional hook -> O(1) inline fast path resolves in a single poll without invoking hook.
+  let mut tcx = TaskContext::from_waker(Waker::noop());
+  let mut fast_fut = Box::pin(server.inject(Request::get("/frag")));
+  let Poll::Ready(fast_resp) = fast_fut.as_mut().poll(&mut tcx) else {
+    panic!("expected /frag to take O(1) inline fast path when conditional head hook is dormant");
+  };
+  let FinalizedBody::Bytes(fast_bytes) = fast_resp.body else { panic!("expected buffered bytes") };
+  assert_eq!((fast_resp.status, std::str::from_utf8(&fast_bytes).unwrap()), (200, "<section>OK</section>"));
+  assert_eq!(cond_invocations.load(Ordering::Relaxed), 0);
+
+  // Activating conditional hook injects meta tag without wrapping partial fragment.
+  cond_active.store(true, Ordering::Release);
+  let (st_on, _, body_on) = inject_bytes(&server, "/frag").await;
+  assert_eq!(st_on, 200);
+  assert!(!body_on.to_ascii_lowercase().starts_with("<!doctype html>"), "partial must remain unwrapped: {body_on}");
+  assert!(body_on.contains(r#"<meta name="cond" content="on">"#), "expected conditional meta: {body_on}");
+  assert_eq!(cond_invocations.load(Ordering::Relaxed), 1);
+
+  // Deactivating restores O(1) inline fast path immediately.
+  cond_active.store(false, Ordering::Release);
+  let mut restored_fut = Box::pin(server.inject(Request::get("/frag")));
+  let Poll::Ready(restored_resp) = restored_fut.as_mut().poll(&mut tcx) else {
+    panic!("expected /frag to restore O(1) inline fast path once conditional hook becomes dormant");
+  };
+  let FinalizedBody::Bytes(restored_bytes) = restored_resp.body else { panic!("expected buffered bytes") };
+  assert_eq!((restored_resp.status, std::str::from_utf8(&restored_bytes).unwrap()), (200, "<section>OK</section>"));
+  assert_eq!(cond_invocations.load(Ordering::Relaxed), 1);
+  hp.dispose().await.unwrap();
+
+  // Coexistence: native RenderHead hook + dormant conditional hook -> has_active_hooks() is true and only native runs.
+  let mut mixed = RenderHead::new();
+  mixed.register_fn(|_| vec![h("meta").attr("name", "native").attr("content", "yes")]);
+  let pred2 = Arc::clone(&cond_active);
+  let calls2 = Arc::clone(&cond_invocations);
+  mixed.register_async_fn_when(
+    move || pred2.load(Ordering::Acquire),
+    move |_| {
+      let calls2 = Arc::clone(&calls2);
+      async move {
+        calls2.fetch_add(1, Ordering::Relaxed);
+        vec![h("meta").attr("name", "cond").attr("content", "on")]
+      }
+    },
+  );
+  assert!(mixed.has_active_hooks());
+  let _hp2 = ctx.provide_named("std:ssr", Arc::new(mixed)).unwrap();
+  let (st_mix, _, body_mix) = inject_bytes(&server, "/frag").await;
+  assert_eq!(st_mix, 200);
+  assert!(body_mix.contains(r#"<meta name="native" content="yes">"#), "native hook must run: {body_mix}");
+  assert!(!body_mix.contains(r#"name="cond""#), "dormant conditional hook must not run: {body_mix}");
+  assert_eq!(cond_invocations.load(Ordering::Relaxed), 1);
+
+  ctx.fiber().dispose().await.unwrap();
+}

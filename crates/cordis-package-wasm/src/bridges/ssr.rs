@@ -62,10 +62,13 @@ def_struct! {
     head_hooks: super::OwnedBridgeTable<HeadHookEntry>, head_hook_dedup: HashMap<HeadHookDedupKey, u64>, head_order: BTreeSet<(i32, u64)>,
     slot_providers: super::OwnedBridgeTable<SlotProviderEntry>, slot_provider_dedup: HashMap<SlotProviderDedupKey, u64>, slots_by_name: HashMap<Arc<str>, BTreeSet<(i32, u64)>>,
     max_global_head_hooks: usize, max_global_slot_providers: usize, head_snapshot: Arc<RwLock<HeadSnapshot>>, head_dirty: Arc<AtomicBool>, slots_snapshot: Arc<RwLock<SlotSnapshotMap>>,
+    head_hook_count: Arc<AtomicUsize>, slot_provider_count: Arc<AtomicUsize>,
   }
 }
 impl SsrInner {
-  fn new(head_snapshot: Arc<RwLock<HeadSnapshot>>, head_dirty: Arc<AtomicBool>, slots_snapshot: Arc<RwLock<SlotSnapshotMap>>) -> Self {
+  fn new(
+    head_snapshot: Arc<RwLock<HeadSnapshot>>, head_dirty: Arc<AtomicBool>, slots_snapshot: Arc<RwLock<SlotSnapshotMap>>, head_hook_count: Arc<AtomicUsize>, slot_provider_count: Arc<AtomicUsize>,
+  ) -> Self {
     Self {
       head_hooks: super::OwnedBridgeTable::default(),
       head_hook_dedup: HashMap::new(),
@@ -78,6 +81,8 @@ impl SsrInner {
       head_snapshot,
       head_dirty,
       slots_snapshot,
+      head_hook_count,
+      slot_provider_count,
     }
   }
   fn publish_head_snapshot(&self) -> HeadSnapshot {
@@ -112,6 +117,7 @@ impl SsrInner {
     self.head_hook_dedup.entry((owner, entry.priority, Arc::clone(&entry.event_name))).or_insert(id);
     self.head_order.insert((entry.priority, id));
     self.head_hooks.insert(id, owner, entry);
+    self.head_hook_count.store(self.head_hooks.len(), Ordering::Release);
     self.head_dirty.store(true, Ordering::Release);
   }
   fn remove_head_hook(&mut self, id: u64) -> Option<super::OwnedBridgeEntry<HeadHookEntry>> {
@@ -119,6 +125,7 @@ impl SsrInner {
     let key = (entry.owner, entry.value.priority, Arc::clone(&entry.value.event_name));
     when!(self.head_hook_dedup.get(&key) == Some(&id) => self.head_hook_dedup.remove(&key));
     self.head_order.remove(&(entry.value.priority, id));
+    self.head_hook_count.store(self.head_hooks.len(), Ordering::Release);
     self.head_dirty.store(true, Ordering::Release);
     Some(entry)
   }
@@ -127,6 +134,7 @@ impl SsrInner {
     self.slot_provider_dedup.entry((owner, entry.priority, Arc::clone(&slot_name), entry.source.clone())).or_insert(id);
     self.slots_by_name.entry(Arc::clone(&slot_name)).or_default().insert((entry.priority, id));
     self.slot_providers.insert(id, owner, entry);
+    self.slot_provider_count.store(self.slot_providers.len(), Ordering::Release);
     self.update_slot_snapshot(&slot_name);
   }
   fn remove_slot_provider(&mut self, id: u64) -> Option<super::OwnedBridgeEntry<SlotProviderEntry>> {
@@ -137,6 +145,7 @@ impl SsrInner {
       set.remove(&(entry.value.priority, id));
       when!(set.is_empty() => self.slots_by_name.remove(&entry.value.slot_name));
     }
+    self.slot_provider_count.store(self.slot_providers.len(), Ordering::Release);
     self.update_slot_snapshot(&entry.value.slot_name);
     Some(entry)
   }
@@ -144,7 +153,7 @@ impl SsrInner {
 def_struct! {
   #[derive(Clone)] pub struct SsrBridge {
     inner: Arc<Mutex<SsrInner>>, head_snapshot: Arc<RwLock<HeadSnapshot>>, head_dirty: Arc<AtomicBool>, slots_snapshot: Arc<RwLock<SlotSnapshotMap>>, max_rendered_slot_bytes: Arc<AtomicUsize>,
-    head_hook_concurrency: Arc<AtomicUsize>, next_id: Arc<AtomicU64>,
+    head_hook_concurrency: Arc<AtomicUsize>, next_id: Arc<AtomicU64>, head_hook_count: Arc<AtomicUsize>, slot_provider_count: Arc<AtomicUsize>,
   }
 }
 impl_default!(SsrBridge => Self::new());
@@ -153,14 +162,18 @@ impl SsrBridge {
     let head_snapshot: Arc<RwLock<HeadSnapshot>> = Arc::new(RwLock::new(Arc::from([])));
     let head_dirty = Arc::new(AtomicBool::new(false));
     let slots_snapshot: Arc<RwLock<SlotSnapshotMap>> = Arc::new(RwLock::new(HashMap::new()));
+    let head_hook_count = Arc::new(AtomicUsize::new(0));
+    let slot_provider_count = Arc::new(AtomicUsize::new(0));
     Self {
-      inner: Arc::new(Mutex::new(SsrInner::new(Arc::clone(&head_snapshot), Arc::clone(&head_dirty), Arc::clone(&slots_snapshot)))),
+      inner: Arc::new(Mutex::new(SsrInner::new(Arc::clone(&head_snapshot), Arc::clone(&head_dirty), Arc::clone(&slots_snapshot), Arc::clone(&head_hook_count), Arc::clone(&slot_provider_count)))),
       head_snapshot,
       head_dirty,
       slots_snapshot,
       max_rendered_slot_bytes: Arc::new(AtomicUsize::new(MAX_RENDERED_SLOT_BYTES)),
       head_hook_concurrency: Arc::new(AtomicUsize::new(DEFAULT_HEAD_HOOK_CONCURRENCY)),
       next_id: Arc::new(AtomicU64::new(1)),
+      head_hook_count,
+      slot_provider_count,
     }
   }
   fn load_head_snapshot(&self) -> HeadSnapshot {
@@ -173,8 +186,8 @@ impl SsrBridge {
   methods! { pub fn with_max_rendered_slot_bytes(self, max: usize) -> Self => { self.max_rendered_slot_bytes.store(max, Ordering::Release); self }; }
   methods! { pub fn with_head_hook_concurrency(self, concurrency: usize) -> Self => { self.head_hook_concurrency.store(concurrency.max(1), Ordering::Release); self }; }
   methods! {
-    pub fn head_hook_count(&self) -> usize => lock(&self.inner).head_hooks.len();
-    pub fn slot_provider_count(&self) -> usize => lock(&self.inner).slot_providers.len();
+    pub fn head_hook_count(&self) -> usize => self.head_hook_count.load(Ordering::Acquire);
+    pub fn slot_provider_count(&self) -> usize => self.slot_provider_count.load(Ordering::Acquire);
     pub fn has_slot_provider(&self, slot_name: &str) -> bool => read(&self.slots_snapshot).get(slot_name).is_some_and(|providers| !providers.is_empty());
   }
   methods! { pub fn to_ssr_head_element(el: &SsrHeadElement) -> cordis_ssr::HeadElement => el.clone(); }
