@@ -3430,3 +3430,228 @@ fn lossy_concurrent_oversized_payloads_never_bypass_queue_max_bytes() {
   assert_eq!(c_oversized_ok.load(Ordering::Acquire), 0, "console oversized payload must never bypass queue_max_bytes");
   assert_eq!(cexp.dropped_count(), c_dropped.load(Ordering::Acquire));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn unused_default_console_exporter_drops_and_shuts_down_without_spawning_worker() {
+  const CHILD_ENV: &str = "CORDIS_TEST_UNUSED_DEFAULT_CONSOLE_CHILD";
+
+  if std::env::var_os(CHILD_ENV).is_some() {
+    #[cfg(target_os = "linux")]
+    let has_stdio_worker = || has_worker_thread(|name| name == "cordis-console-0");
+
+    #[cfg(target_os = "linux")]
+    assert!(!has_stdio_worker(), "unexpected pre-existing cordis-console-0 worker thread");
+
+    let exp = ConsoleExporter::default();
+    assert_eq!(exp.dropped_count(), 0);
+    assert_eq!(exp.last_error(), None);
+    exp.flush();
+    #[cfg(target_os = "linux")]
+    assert!(!has_stdio_worker(), "flushing unused default ConsoleExporter must not spawn STDIO_WORKER");
+    drop(exp);
+    #[cfg(target_os = "linux")]
+    assert!(!has_stdio_worker(), "dropping unused default ConsoleExporter must not spawn STDIO_WORKER");
+
+    let exp2 = ConsoleExporter::default();
+    exp2.shutdown();
+    assert_eq!(exp2.last_error(), None);
+    #[cfg(target_os = "linux")]
+    assert!(!has_stdio_worker(), "shutting down unused default ConsoleExporter must not spawn STDIO_WORKER");
+
+    let err = exp2.export(&make_msg(1, 1_700_000_000_001, "unused", LoggerType::Info, "after-shutdown")).unwrap_err();
+    assert_eq!(err, "console exporter worker disconnected");
+    assert_eq!(exp2.last_error().as_deref(), Some("console exporter worker disconnected"));
+    #[cfg(target_os = "linux")]
+    assert!(!has_stdio_worker(), "post-shutdown write on default ConsoleExporter must not spawn STDIO_WORKER");
+
+    exp2.flush();
+    exp2.shutdown();
+    drop(exp2);
+    #[cfg(target_os = "linux")]
+    assert!(!has_stdio_worker(), "repeated shutdown/drop on unused default ConsoleExporter must not spawn STDIO_WORKER");
+
+    std::process::exit(0);
+  }
+
+  let _ = run_child_test("unused_default_console_exporter_drops_and_shuts_down_without_spawning_worker", CHILD_ENV);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn default_console_exporter_concurrent_writes_and_shutdown_flushes_all_accepted() {
+  const CHILD_ENV: &str = "CORDIS_TEST_SHARED_CONSOLE_SHUTDOWN_CHILD";
+  const EXPECTED_PATH_ENV: &str = "CORDIS_TEST_SHARED_CONSOLE_EXPECTED_PATH";
+  const ROUNDS: usize = 16;
+  const WRITERS: usize = 4;
+  const SHUTDOWNS: usize = 2;
+  const PER_WRITER: usize = 32;
+
+  if std::env::var_os(CHILD_ENV).is_some() {
+    let expected_path = std::env::var_os(EXPECTED_PATH_ENV).expect("expected path env var must be set");
+    let mut all_accepted = Vec::<String>::new();
+
+    for round in 0..ROUNDS {
+      let exp = Arc::new(ConsoleExporter::default());
+      let accepted = Arc::new(Mutex::new(Vec::<String>::new()));
+
+      // Second half seeds a write before the barrier so both pre-init and active-worker races are covered.
+      if round >= ROUNDS / 2 {
+        let seed = format!("shared-r{round:02}-seed");
+        exp.export(&make_msg(1, 1_700_000_000_000 + round as u64, "sc", LoggerType::Info, &seed)).unwrap();
+        accepted.lock().unwrap().push(format!("out:{seed}"));
+      }
+
+      let barrier = Arc::new(Barrier::new(WRITERS + SHUTDOWNS));
+      let mut handles = Vec::new();
+
+      for t in 0..WRITERS {
+        let (exp_w, b, acc) = (Arc::clone(&exp), Arc::clone(&barrier), Arc::clone(&accepted));
+        handles.push(std::thread::spawn(move || {
+          b.wait();
+          let mut local_ok = Vec::new();
+          for i in 0..PER_WRITER {
+            let is_err = (t + i) % 2 == 1;
+            let kind = if is_err { LoggerType::Error } else { LoggerType::Info };
+            let tag = format!("shared-r{round:02}-t{t}-i{i:02}");
+            match exp_w.export(&make_msg((t * PER_WRITER + i + 2) as u64, 1_700_000_000_001 + i as u64, "sc", kind, &tag)) {
+              Ok(()) => local_ok.push(format!("{}:{tag}", if is_err { "err" } else { "out" })),
+              Err(e) => {
+                assert!(e == "console exporter worker disconnected" || e == "console exporter queue full; record dropped", "unexpected export error: {e}");
+              }
+            }
+          }
+          acc.lock().unwrap().extend(local_ok);
+        }));
+      }
+
+      for _ in 0..SHUTDOWNS {
+        let (exp_s, b) = (Arc::clone(&exp), Arc::clone(&barrier));
+        handles.push(std::thread::spawn(move || {
+          b.wait();
+          exp_s.shutdown();
+        }));
+      }
+
+      for h in handles {
+        h.join().unwrap();
+      }
+
+      let post_err = exp.export(&make_msg(9_999, 1_700_000_009_999, "sc", LoggerType::Info, &format!("post-shutdown-r{round:02}"))).unwrap_err();
+      assert_eq!(post_err, "console exporter worker disconnected");
+      assert_eq!(exp.last_error().as_deref(), Some("console exporter worker disconnected"));
+
+      all_accepted.extend(accepted.lock().unwrap().iter().cloned());
+    }
+
+    std::fs::write(&expected_path, all_accepted.join("\n")).unwrap();
+    // Exit immediately without normal teardown so only records flushed by shutdown() appear in stdout/stderr.
+    std::process::exit(0);
+  }
+
+  let dir = TempDir::new("shared-console-shutdown-race");
+  let expected_path = dir.path().join("expected.txt");
+  let output =
+    run_child_test_with_env("default_console_exporter_concurrent_writes_and_shutdown_flushes_all_accepted", CHILD_ENV, &[(EXPECTED_PATH_ENV, expected_path.as_os_str())], Duration::from_secs(30));
+
+  let stdout = String::from_utf8(output.stdout).unwrap();
+  let stderr = String::from_utf8(output.stderr).unwrap();
+  let expected_raw = std::fs::read_to_string(&expected_path).unwrap();
+  let expected: Vec<&str> = expected_raw.lines().filter(|l| !l.is_empty()).collect();
+  assert!(expected.len() >= ROUNDS / 2, "expected at least {} accepted records, got {}", ROUNDS / 2, expected.len());
+
+  for entry in expected {
+    if let Some(tag) = entry.strip_prefix("out:") {
+      assert!(stdout.contains(tag), "accepted stdout record {tag:?} missing after shutdown");
+    } else if let Some(tag) = entry.strip_prefix("err:") {
+      assert!(stderr.contains(tag), "accepted stderr record {tag:?} missing after shutdown");
+    } else {
+      panic!("malformed expected entry: {entry:?}");
+    }
+  }
+  assert!(!stdout.contains("post-shutdown-r"), "post-shutdown record leaked to stdout");
+  assert!(!stderr.contains("post-shutdown-r"), "post-shutdown record leaked to stderr");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn logging_during_thread_local_destructor_exits_cleanly() {
+  struct CountingExporter {
+    count: AtomicUsize,
+  }
+  impl Exporter for CountingExporter {
+    fn config(&self) -> ExporterConfig {
+      ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8())
+    }
+    fn export(&self, _msg: &Message) -> Result<(), String> {
+      self.count.fetch_add(1, Ordering::Relaxed);
+      Ok(())
+    }
+    fn export_shared(&self, _msg: &Arc<Message>) -> Result<(), String> {
+      self.count.fetch_add(1, Ordering::Relaxed);
+      Ok(())
+    }
+  }
+
+  struct TeardownLogger {
+    svc: Arc<LoggerService>,
+    label: &'static str,
+  }
+  impl Drop for TeardownLogger {
+    fn drop(&mut self) {
+      // Exercises alloc_message/recycle_message (LOCAL) and with_encoded_record (ENCODE_SCRATCH) during TLS teardown.
+      self.svc.logger("teardown").info(vec![self.label.into()]);
+    }
+  }
+
+  thread_local! {
+    static TEARDOWN_LOGGER: std::cell::RefCell<Option<TeardownLogger>> = const { std::cell::RefCell::new(None) };
+  }
+
+  let dir = TempDir::new("tls-teardown-logger");
+  let path = dir.path().join("teardown.log");
+  let file_cfg = ExporterConfig::new().with_timestamps(false).with_backpressure(BackpressureMode::Block).with_default_level(LoggerLevel::Trace.as_u8());
+  let file_exp = Arc::new(FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(file_cfg)).unwrap());
+  let count_exp = Arc::new(CountingExporter { count: AtomicUsize::new(0) });
+
+  let svc = Arc::new(service_clean());
+  svc.register_exporter(count_exp.clone());
+  svc.register_exporter(file_exp.clone());
+
+  // Thread 1: initialize custom TLS before logger TLS (covers LIFO TLS destruction).
+  let svc1 = Arc::clone(&svc);
+  let t1 = std::thread::spawn(move || {
+    TEARDOWN_LOGGER.with(|slot| *slot.borrow_mut() = Some(TeardownLogger { svc: Arc::clone(&svc1), label: "drop-before" }));
+    svc1.logger("teardown").info(vec!["warm-before".into()]);
+  });
+
+  // Thread 2: initialize logger TLS before custom TLS (covers FIFO TLS destruction).
+  let svc2 = Arc::clone(&svc);
+  let t2 = std::thread::spawn(move || {
+    svc2.logger("teardown").info(vec!["warm-after".into()]);
+    TEARDOWN_LOGGER.with(|slot| *slot.borrow_mut() = Some(TeardownLogger { svc: Arc::clone(&svc2), label: "drop-after" }));
+  });
+
+  t1.join().expect("thread with custom TLS initialized before logger TLS must exit cleanly");
+  t2.join().expect("thread with custom TLS initialized after logger TLS must exit cleanly");
+
+  // Also test with only the non-retaining CountingExporter so Arc::get_mut succeeds in recycle_message during TLS teardown.
+  let recycle_svc = Arc::new(service_clean());
+  let recycle_count = Arc::new(CountingExporter { count: AtomicUsize::new(0) });
+  recycle_svc.register_exporter(recycle_count.clone());
+  let rsvc = Arc::clone(&recycle_svc);
+  let t3 = std::thread::spawn(move || {
+    TEARDOWN_LOGGER.with(|slot| *slot.borrow_mut() = Some(TeardownLogger { svc: Arc::clone(&rsvc), label: "recycle-drop" }));
+    rsvc.logger("teardown").info(vec!["recycle-warm".into()]);
+  });
+  t3.join().expect("thread exercising recycle_message during TLS teardown must exit cleanly");
+
+  file_exp.shutdown();
+  assert_eq!(count_exp.count.load(Ordering::Acquire), 4);
+  assert_eq!(recycle_count.count.load(Ordering::Acquire), 2);
+
+  let content = std::fs::read_to_string(&path).unwrap();
+  for expected in ["[I] teardown warm-before", "[I] teardown drop-before", "[I] teardown warm-after", "[I] teardown drop-after"] {
+    assert!(content.lines().any(|line| line == expected), "missing line {expected:?} in:\n{content}");
+  }
+}

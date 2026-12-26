@@ -56,11 +56,13 @@ fn init_shard(cell: &Cell<usize>) -> usize {
 fn alloc_message<F: FnOnce(&mut Bindings)>(meta: (u64, u64, LoggerType, u8), name: &str, shared_name: &Arc<str>, args: Vec<LogValue>, fill_bindings: F) -> (Arc<Message>, usize) {
   let (sn, ts, kind, level) = meta;
   #[cfg(not(target_arch = "wasm32"))]
-  let (pooled, shard) = LOCAL.with(|l| {
-    let idx = l.shard.get();
-    let shard = if idx != usize::MAX { idx } else { init_shard(&l.shard) };
-    (l.msg.take(), shard)
-  });
+  let (pooled, shard) = LOCAL
+    .try_with(|l| {
+      let idx = l.shard.get();
+      let shard = if idx != usize::MAX { idx } else { init_shard(&l.shard) };
+      (l.msg.take(), shard)
+    })
+    .unwrap_or((None, 0));
   #[cfg(target_arch = "wasm32")]
   let shard = 0usize;
   #[cfg(not(target_arch = "wasm32"))]
@@ -90,7 +92,7 @@ fn recycle_message(mut msg: Arc<Message>) {
   if let Some(m) = Arc::get_mut(&mut msg) {
     m.args = Vec::new();
     m.bindings.clear_keep_capacity();
-    let _ = LOCAL.with(|l| l.msg.replace(Some(msg)));
+    let _ = LOCAL.try_with(|l| l.msg.replace(Some(msg)));
   }
 }
 #[cfg(target_arch = "wasm32")]
