@@ -2029,3 +2029,38 @@ fn html5_unquoted_attr_quotes_preserve_trailing_attrs_and_foreign_breakouts() {
   let math_head_close = math_ann_out.find("</head>").expect("head close");
   assert!(robots_pos < math_head_close, "hoisted head must splice before </head> inside <annotation-xml data-x=a'b encoding=text/html>: {math_ann_out}");
 }
+
+#[test]
+fn escape_non_empty_buffers_multibyte_utf8_and_dense_dirty_payloads() {
+  // 1. Non-empty pre-populated buffers of varying sizes (small, <=192, >192)
+  for prefix in ["<p>", "x".repeat(64).as_str(), "y".repeat(256).as_str()] {
+    let dirty_text = "é<&>日本語&<🚀>—&";
+    let mut buf = String::from(prefix);
+    write_escaped_text(dirty_text, &mut buf);
+    assert_eq!(buf, format!("{prefix}é&lt;&amp;&gt;日本語&amp;&lt;🚀&gt;—&amp;"));
+
+    let dirty_attr = "café\"'&<>🚀\"'&";
+    let mut abuf = String::from(prefix);
+    write_escaped_attr(dirty_attr, &mut abuf);
+    assert_eq!(abuf, format!("{prefix}café&quot;&#39;&amp;&lt;&gt;🚀&quot;&#39;&amp;"));
+  }
+
+  // 2. Dense dirty inputs that expand 5x-6x beyond input length
+  let dense_text = "&<>".repeat(80);
+  let esc_t = escape_text(&dense_text);
+  assert_eq!(esc_t.as_ref(), "&amp;&lt;&gt;".repeat(80));
+  let mut tbuf = String::from("pre:");
+  write_escaped_text(&dense_text, &mut tbuf);
+  assert_eq!(tbuf, format!("pre:{}", "&amp;&lt;&gt;".repeat(80)));
+
+  let dense_attr = "\"'&<>".repeat(64);
+  let esc_a = escape_attr(&dense_attr);
+  assert_eq!(esc_a.as_ref(), "&quot;&#39;&amp;&lt;&gt;".repeat(64));
+  let mut abuf = String::from("pre:");
+  write_escaped_attr(&dense_attr, &mut abuf);
+  assert_eq!(abuf, format!("pre:{}", "&quot;&#39;&amp;&lt;&gt;".repeat(64)));
+
+  let dense_json = "<>&\u{2028}\u{2029}é🚀—".repeat(40);
+  let esc_j = escape_script_json(&dense_json);
+  assert_eq!(esc_j.as_ref(), r"\u003c\u003e\u0026\u2028\u2029é🚀—".repeat(40));
+}

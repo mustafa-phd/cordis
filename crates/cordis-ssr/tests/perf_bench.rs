@@ -7,9 +7,9 @@ mod common_bench;
 use std::hint::black_box;
 
 use cordis_ssr::{
-  ClientDirective, FragmentBody, FragmentResponse, HeadElement, Html, HtmlNode, IntoHtml, NoncePolicy, PageInfo, RenderHead, RenderOptions, StreamingMode, body_attrs, charset, decode_entities,
-  document, escape_script_json, escape_style, find_closing_brace, h, head, html_attrs, island, meta, raw, render_head_elements, render_stream_with_options, render_to_string,
-  render_to_string_with_options, scan_tag_open_with, suspense, title, visit_sanitized_srcset_attr, write_escaped_attr, write_escaped_text,
+  ClientDirective, FragmentBody, FragmentResponse, HeadElement, Html, HtmlNode, IntoHtml, NoncePolicy, PageInfo, RenderHead, RenderOptions, StreamingMode, blocking, body_attrs, charset,
+  decode_entities, document, escape_script_json, escape_style, find_closing_brace, fragment, h, head, html_attrs, island, meta, prepare_stream_with_options, raw, render_head_elements,
+  render_stream_with_options, render_to_string, render_to_string_with_options, scan_tag_open_with, suspense, title, visit_sanitized_srcset_attr, write_escaped_attr, write_escaped_text,
 };
 use futures_util::StreamExt;
 
@@ -306,4 +306,128 @@ fn perf_bench_cordis_ssr() {
     let html = resp.into_html().expect("into_html");
     black_box((head_html.len(), matches!(html, Html::Fragment(_))));
   });
+}
+
+fn make_sized_body_nodes(target_kb: usize) -> Vec<Html> {
+  let count = (target_kb * 1024) / 140;
+  (0..count)
+    .map(|i| h("article").attr("class", "card").attr("data-id", format!("{i}")).child(h("p").text("Server-side rendered card content with safe text for full-document throughput benchmarking.")))
+    .collect()
+}
+
+fn make_sized_structured_doc(target_kb: usize) -> Html {
+  document(
+    "en",
+    h("head").child(charset("utf-8")).child(title("Full Doc Bench")).child(h("link").attr("rel", "stylesheet").attr("href", "/app.css")),
+    h("body")
+      .attr("class", "app-shell")
+      .child(html_attrs().attr("dir", "ltr").attr("data-theme", "dark").attr("class", "js"))
+      .child(body_attrs().attr("class", "hydrated").attr("data-route", "/bench"))
+      .child(head([meta("description", "Full-document SSR benchmark"), h("link").attr("rel", "preload").attr("href", "/font.woff2").attr("as", "font").attr("crossorigin", "anonymous")]))
+      .child(h("main").children(make_sized_body_nodes(target_kb))),
+  )
+}
+
+fn make_sized_raw_shell_doc(target_kb: usize) -> Html {
+  let body_str = "<article class=\"card\"><p>Server-side rendered card content with safe text for full-document throughput benchmarking.</p></article>".repeat((target_kb * 1024) / 132);
+  fragment([
+    raw("<!doctype html><html lang=\"en\" class=\"root\"><head><meta charset=\"utf-8\"><title>Raw Shell</title></head><body class=\"app-shell\"><main>"),
+    raw(body_str),
+    html_attrs().attr("dir", "ltr").attr("data-theme", "dark").attr("class", "js"),
+    body_attrs().attr("class", "hydrated").attr("data-route", "/bench"),
+    head([meta("description", "Raw shell SSR benchmark"), h("link").attr("rel", "preload").attr("href", "/font.woff2").attr("as", "font").attr("crossorigin", "anonymous")]),
+    raw("</main></body></html>"),
+  ])
+}
+
+fn make_nested_template_ooo_page(boundaries: usize) -> Html {
+  let slots: Vec<Html> = (0..boundaries)
+    .map(|i| {
+      suspense(h("div").text("loading"), async move {
+        h("section")
+          .attr("data-slot", format!("{i}"))
+          .child(h("template").attr("class", "inner-tpl").child(h("div").attr("class", "tpl-body").text(format!("Nested template content #{i} with <safe> text"))))
+          .child(h("p").text(format!("After nested template #{i}")))
+      })
+    })
+    .collect();
+  document("en", h("head").child(charset("utf-8")).child(title("Nested OOO")), h("body").child(h("main").children(slots)))
+}
+
+fn make_blocking_doc(target_kb: usize, boundaries: usize) -> Html {
+  let mut children = make_sized_body_nodes(target_kb);
+  for i in 0..boundaries {
+    children.push(blocking(async move { h("section").attr("data-blk", format!("{i}")).child(h("p").text(format!("Critical blocking payload #{i}"))) }));
+  }
+  document("en", h("head").child(charset("utf-8")).child(title("Blocking Bench")), h("body").child(h("main").children(children)))
+}
+
+#[test]
+#[ignore]
+fn perf_bench_cordis_ssr_extended() {
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio rt");
+  let no_nonce = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled);
+  let ooo_opts = RenderOptions::new().with_nonce("dGVzdG5vbmNlMTIzNDU2Nzg").with_streaming_mode(StreamingMode::OutOfOrder);
+
+  for (kb, iters) in [(50, 400), (250, 100), (500, 50)] {
+    let label = format!("render_to_string_struct_{kb}kb");
+    bench(&label, iters, || {
+      let page = make_sized_structured_doc(kb);
+      let html = rt.block_on(render_to_string_with_options(page, &no_nonce)).expect("render");
+      black_box(html.len());
+    });
+    let label = format!("render_to_string_raw_{kb}kb");
+    bench(&label, iters, || {
+      let page = make_sized_raw_shell_doc(kb);
+      let html = rt.block_on(render_to_string_with_options(page, &no_nonce)).expect("render");
+      black_box(html.len());
+    });
+    let label = format!("stream_ttfb_raw_{kb}kb");
+    bench(&label, iters, || {
+      let page = make_sized_raw_shell_doc(kb);
+      let opts = ooo_opts.clone();
+      let first = rt.block_on(async move {
+        let mut s = render_stream_with_options(page, opts);
+        s.next().await.expect("first").expect("ok").len()
+      });
+      black_box(first);
+    });
+  }
+
+  for (n, iters) in [(10, 2_000), (30, 1_000), (50, 500)] {
+    let label = format!("ooo_nested_templates_{n}");
+    bench(&label, iters, || {
+      let page = make_nested_template_ooo_page(n);
+      let opts = ooo_opts.clone();
+      let total = rt.block_on(async move {
+        let mut s = render_stream_with_options(page, opts);
+        let mut bytes = 0usize;
+        while let Some(c) = s.next().await {
+          bytes += c.expect("chunk").len();
+        }
+        bytes
+      });
+      black_box(total);
+    });
+  }
+
+  for (kb, iters) in [(50, 300), (250, 80)] {
+    for b in [0, 1, 10] {
+      let label = format!("prepare_stream_blocking_{kb}kb_{b}b");
+      bench(&label, iters, || {
+        let page = make_blocking_doc(kb, b);
+        let opts = ooo_opts.clone();
+        let total = rt.block_on(async move {
+          let prep = prepare_stream_with_options(page, opts).await.expect("prep");
+          let mut s = prep.into_stream();
+          let mut bytes = 0usize;
+          while let Some(c) = s.next().await {
+            bytes += c.expect("chunk").len();
+          }
+          bytes
+        });
+        black_box(total);
+      });
+    }
+  }
 }

@@ -115,81 +115,28 @@ fn find_html_swar<const ATTR: bool>(b: &[u8]) -> Option<usize> {
   None
 }
 
-#[inline(always)]
-fn push_esc_html_byte<const ATTR: bool>(c: u8, o: &mut String) {
-  if ATTR {
-    match c {
-      b'&' => o.push_str("&amp;"),
-      b'<' => o.push_str("&lt;"),
-      b'>' => o.push_str("&gt;"),
-      b'"' => o.push_str("&quot;"),
-      _ => o.push_str("&#39;"),
-    }
-  } else {
-    match c {
-      b'&' => o.push_str("&amp;"),
-      b'<' => o.push_str("&lt;"),
-      _ => o.push_str("&gt;"),
-    }
-  }
-}
-
-#[inline(always)]
-fn write_escaped_html_from_vec<const ATTR: bool>(b: &[u8], p: usize, max_len: usize, v: &mut Vec<u8>) {
-  v.resize(max_len, 0);
-  let dst = v.as_mut_slice();
-  if p > 0 {
-    dst[..p].copy_from_slice(&b[..p]);
-  }
-  let mut out = p;
-  for &c in &b[p..] {
-    match c {
-      b'&' => {
-        dst[out..out + 5].copy_from_slice(b"&amp;");
-        out += 5;
-      }
-      b'<' => {
-        dst[out..out + 4].copy_from_slice(b"&lt;");
-        out += 4;
-      }
-      b'>' => {
-        dst[out..out + 4].copy_from_slice(b"&gt;");
-        out += 4;
-      }
-      b'"' if ATTR => {
-        dst[out..out + 6].copy_from_slice(b"&quot;");
-        out += 6;
-      }
-      b'\'' if ATTR => {
-        dst[out..out + 5].copy_from_slice(b"&#39;");
-        out += 5;
-      }
-      _ => {
-        dst[out] = c;
-        out += 1;
-      }
-    }
-  }
-  v.truncate(out);
-}
+// HTML entities for '"' (2), '&' (6), '\'' (7), '<' (12), '>' (14) indexed by `c & 15`.
+const HTML_ENTITIES: [&str; 16] = {
+  let mut t = [""; 16];
+  t[(b'"' & 15) as usize] = "&quot;";
+  t[(b'&' & 15) as usize] = "&amp;";
+  t[(b'\'' & 15) as usize] = "&#39;";
+  t[(b'<' & 15) as usize] = "&lt;";
+  t[(b'>' & 15) as usize] = "&gt;";
+  t
+};
 
 #[inline(never)]
 fn write_escaped_html_from<const ATTR: bool>(s: &str, p: usize, o: &mut String) {
   let b = s.as_bytes();
-  let max_len = b.len().saturating_mul(if ATTR { 6 } else { 5 });
-  if o.is_empty() && b.len() <= 192 && max_len <= o.capacity() {
-    let mut v = core::mem::take(o).into_bytes();
-    write_escaped_html_from_vec::<ATTR>(b, p, max_len, &mut v);
-    if let Ok(valid) = String::from_utf8(v) {
-      *o = valid;
-      return;
-    }
+  let need = b.len().saturating_add(b.len().max(32));
+  if o.capacity() - o.len() < need {
+    o.reserve(need);
   }
-  o.reserve(b.len().saturating_add((b.len() >> 1).max(32)));
   if p > 0 {
     o.push_str(&s[..p]);
   }
-  push_esc_html_byte::<ATTR>(b[p], o);
+  o.push_str(HTML_ENTITIES[(b[p] & 15) as usize]);
   let mut last = p + 1;
   let (chunks, rem) = b[last..].as_chunks::<8>();
   let mut base = last;
@@ -201,7 +148,7 @@ fn write_escaped_html_from<const ATTR: bool>(s: &str, p: usize, o: &mut String) 
       if last < pos {
         o.push_str(&s[last..pos]);
       }
-      push_esc_html_byte::<ATTR>(b[pos], o);
+      o.push_str(HTML_ENTITIES[(b[pos] & 15) as usize]);
       last = pos + 1;
     }
     base += 8;
@@ -213,7 +160,7 @@ fn write_escaped_html_from<const ATTR: bool>(s: &str, p: usize, o: &mut String) 
       if last < pos {
         o.push_str(&s[last..pos]);
       }
-      push_esc_html_byte::<ATTR>(c, o);
+      o.push_str(HTML_ENTITIES[(c & 15) as usize]);
       last = pos + 1;
     }
   }
@@ -255,7 +202,7 @@ pub fn escape_text(s: &str) -> Cow<'_, str> {
   match find_text_escape(s.as_bytes()) {
     None => Cow::Borrowed(s),
     Some(p) => {
-      let mut o = String::with_capacity(s.len().saturating_add((s.len() >> 1).max(32)));
+      let mut o = String::with_capacity(s.len().saturating_add(s.len().max(32)));
       write_escaped_html_from::<false>(s, p, &mut o);
       Cow::Owned(o)
     }
@@ -277,7 +224,7 @@ pub fn escape_attr(s: &str) -> Cow<'_, str> {
   match find_attr_escape(s.as_bytes()) {
     None => Cow::Borrowed(s),
     Some(p) => {
-      let mut o = String::with_capacity(s.len().saturating_add((s.len() >> 1).max(32)));
+      let mut o = String::with_capacity(s.len().saturating_add(s.len().max(32)));
       write_escaped_html_from::<true>(s, p, &mut o);
       Cow::Owned(o)
     }
@@ -340,12 +287,12 @@ fn find_script_json_first(b: &[u8]) -> Option<usize> {
   None
 }
 
-// Script JSON escapes for '&' (6), '<' (28), '>' (30) indexed by `c & 31`.
-const SCRIPT_JSON_ENTITIES: [&[u8; 6]; 32] = {
-  let mut t = [b"\\u003e"; 32];
-  t[(b'&' & 31) as usize] = b"\\u0026";
-  t[(b'<' & 31) as usize] = b"\\u003c";
-  t[(b'>' & 31) as usize] = b"\\u003e";
+// Script JSON escapes for '&' (6), '<' (12), '>' (14) indexed by `c & 15`.
+const SCRIPT_JSON_ENTITIES: [&str; 16] = {
+  let mut t = ["\\u003e"; 16];
+  t[(b'&' & 15) as usize] = "\\u0026";
+  t[(b'<' & 15) as usize] = "\\u003c";
+  t[(b'>' & 15) as usize] = "\\u003e";
   t
 };
 
@@ -353,15 +300,15 @@ const SCRIPT_JSON_ENTITIES: [&[u8; 6]; 32] = {
 #[inline(never)]
 fn escape_script_json_from(s: &str, p: usize) -> Cow<'_, str> {
   let b = s.as_bytes();
-  let mut o: Vec<u8> = Vec::with_capacity(b.len().saturating_add((b.len() >> 1).max(32)));
+  let mut o = String::with_capacity(b.len().saturating_add(b.len().max(32)));
   if p > 0 {
-    o.extend_from_slice(&b[..p]);
+    o.push_str(&s[..p]);
   }
   let mut last = if b[p] == 0xE2 {
-    o.extend_from_slice(if b[p + 2] == 0xA8 { b"\\u2028" } else { b"\\u2029" });
+    o.push_str(if b[p + 2] == 0xA8 { "\\u2028" } else { "\\u2029" });
     p + 3
   } else {
-    o.extend_from_slice(SCRIPT_JSON_ENTITIES[(b[p] & 31) as usize]);
+    o.push_str(&SCRIPT_JSON_ENTITIES[(b[p] & 15) as usize][..6]);
     p + 1
   };
   let (chunks, rem) = b[last..].as_chunks::<8>();
@@ -374,15 +321,15 @@ fn escape_script_json_from(s: &str, p: usize) -> Cow<'_, str> {
       let c = b[pos];
       if c != 0xE2 {
         if last < pos {
-          o.extend_from_slice(&b[last..pos]);
+          o.push_str(&s[last..pos]);
         }
-        o.extend_from_slice(SCRIPT_JSON_ENTITIES[(c & 31) as usize]);
+        o.push_str(&SCRIPT_JSON_ENTITIES[(c & 15) as usize][..6]);
         last = pos + 1;
       } else if is_ls_or_ps(b, pos) {
         if last < pos {
-          o.extend_from_slice(&b[last..pos]);
+          o.push_str(&s[last..pos]);
         }
-        o.extend_from_slice(if b[pos + 2] == 0xA8 { b"\\u2028" } else { b"\\u2029" });
+        o.push_str(if b[pos + 2] == 0xA8 { "\\u2028" } else { "\\u2029" });
         last = pos + 3;
       }
     }
@@ -392,25 +339,22 @@ fn escape_script_json_from(s: &str, p: usize) -> Cow<'_, str> {
     let pos = base + j;
     if matches!(c, b'&' | b'<' | b'>') {
       if last < pos {
-        o.extend_from_slice(&b[last..pos]);
+        o.push_str(&s[last..pos]);
       }
-      o.extend_from_slice(SCRIPT_JSON_ENTITIES[(c & 31) as usize]);
+      o.push_str(&SCRIPT_JSON_ENTITIES[(c & 15) as usize][..6]);
       last = pos + 1;
     } else if c == 0xE2 && is_ls_or_ps(b, pos) {
       if last < pos {
-        o.extend_from_slice(&b[last..pos]);
+        o.push_str(&s[last..pos]);
       }
-      o.extend_from_slice(if b[pos + 2] == 0xA8 { b"\\u2028" } else { b"\\u2029" });
+      o.push_str(if b[pos + 2] == 0xA8 { "\\u2028" } else { "\\u2029" });
       last = pos + 3;
     }
   }
   if last < b.len() {
-    o.extend_from_slice(&b[last..]);
+    o.push_str(&s[last..]);
   }
-  match String::from_utf8(o) {
-    Ok(valid) => Cow::Owned(valid),
-    Err(_) => Cow::Borrowed(s),
-  }
+  Cow::Owned(o)
 }
 
 pub fn escape_script_json(s: &str) -> Cow<'_, str> {
