@@ -1204,7 +1204,8 @@ fn rfc8288_link_header_formatting_and_injection_rejection() {
       assert_eq!(format_link_header(bad_href, rel, as_type, crossorigin), None, "{rel} must reject {bad_href:?}");
     }
   }
-  for (href, as_type, crossorigin) in [("/ok.js", Some("script"), None), ("/ok.woff2", Some("font"), Some("anonymous; evil=1")), ("/ok.woff2", None, None)] {
+  assert_eq!(format_link_header("/ok.js", "preload", Some("script"), None).as_deref(), Some("</ok.js>; rel=preload; as=script"));
+  for (href, as_type, crossorigin) in [("/ok.html", Some("document"), None), ("/ok.woff2", Some("font"), Some("anonymous; evil=1")), ("/ok.woff2", None, None)] {
     assert_eq!(format_link_header(href, "preload", as_type, crossorigin), None);
   }
 }

@@ -5353,3 +5353,189 @@ async fn lifecycle_hooks_on_shell_ready_on_shell_error_on_all_ready_and_shell_ti
   assert!(err_stream.next().await.is_none());
   assert_eq!(ar.load(Ordering::SeqCst), 0);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn bootstrap_scripts_and_modules_buffered_streaming_and_headers() {
+  let base_opts = || {
+    RenderOptions::new()
+      .with_nonce("bootNonce123")
+      .with_bootstrap_scripts(["/assets/runtime.js", "/assets/app.js", "/assets/app.js"])
+      .with_bootstrap_modules(["/assets/entry.mjs", "/assets/entry.mjs"])
+  };
+  let dbg = format!("{:?}", base_opts());
+  assert!(dbg.contains("bootstrap_scripts") && dbg.contains("bootstrap_modules"));
+
+  let expected_tags = concat!(
+    r#"<script nonce="bootNonce123" src="/assets/runtime.js" async></script>"#, r#"<script nonce="bootNonce123" src="/assets/app.js" async></script>"#,
+    r#"<script nonce="bootNonce123" src="/assets/app.js" async></script>"#, r#"<script nonce="bootNonce123" type="module" src="/assets/entry.mjs" async></script>"#,
+    r#"<script nonce="bootNonce123" type="module" src="/assets/entry.mjs" async></script>"#,
+  );
+
+  // 1. Buffered render_to_string_with_options deduplicates Link headers against hoisted <link> nodes.
+  let sync_page = || doc([link("preload", "/assets/app.js").attr("as", "script"), link("modulepreload", "/assets/entry.mjs"), stylesheet("/assets/app.css")], [h("main").text("hello")]);
+  let buf_opts = base_opts();
+  let buf_html = render_to_string_with_options(sync_page(), &buf_opts).await.expect("buffered render");
+  assert!(buf_html.ends_with(&format!("{expected_tags}</body></html>")), "buf_html: {buf_html}");
+  assert_eq!(
+    buf_opts.response.headers(),
+    vec![
+      ("link".to_owned(), "</assets/app.js>; rel=preload; as=script".to_owned()),
+      ("link".to_owned(), "</assets/entry.mjs>; rel=modulepreload".to_owned()),
+      ("link".to_owned(), "</assets/app.css>; rel=preload; as=style".to_owned()),
+      ("link".to_owned(), "</assets/runtime.js>; rel=preload; as=script".to_owned()),
+    ]
+  );
+
+  // 2. Buffered render_to_string_with_options bypasses early returns for Empty/Raw/Text when bootstrap is configured.
+  for (node, expected_prefix) in [(Html::Empty, ""), (raw("<div>raw</div>"), "<div>raw</div>"), (Html::from("a < b"), "a &lt; b")] {
+    let o = no_nonce_opts().with_bootstrap_scripts(["/early.js"]).with_bootstrap_modules(["/early.mjs"]);
+    let out = render_to_string_with_options(node, &o).await.expect("early-return bypass");
+    assert_eq!(out, format!(r#"{expected_prefix}<script src="/early.js" async></script><script type="module" src="/early.mjs" async></script>"#));
+    assert_eq!(o.response.headers(), vec![("link".to_owned(), "</early.js>; rel=preload; as=script".to_owned()), ("link".to_owned(), "</early.mjs>; rel=modulepreload".to_owned()),]);
+  }
+
+  // 3. Buffered render_to_string_with_options with async Suspense body emits bootstrap scripts and Link headers.
+  let async_buf_opts = base_opts();
+  let async_buf_html =
+    render_to_string_with_options(doc([link("modulepreload", "/assets/entry.mjs")], [suspense("loading", async { h("p").text("resolved") })]), &async_buf_opts).await.expect("async buffered render");
+  assert!(async_buf_html.contains("<p>resolved</p>") && async_buf_html.ends_with(&format!("{expected_tags}</body></html>")));
+  assert_eq!(
+    async_buf_opts.response.headers(),
+    vec![
+      ("link".to_owned(), "</assets/entry.mjs>; rel=modulepreload".to_owned()),
+      ("link".to_owned(), "</assets/runtime.js>; rel=preload; as=script".to_owned()),
+      ("link".to_owned(), "</assets/app.js>; rel=preload; as=script".to_owned()),
+    ]
+  );
+
+  // 4. OutOfOrder streaming emits bootstrap scripts in the initial shell chunk before deferred Suspense chunks and closing tail.
+  let (release_ooo, wait_ooo) = make_gate();
+  let ooo_opts = base_opts().with_streaming_mode(StreamingMode::OutOfOrder);
+  let prepared_ooo = prepare_stream_with_options(
+    doc(
+      [link("preload", "/assets/runtime.js").attr("as", "script")],
+      [suspense("fb-ooo", async move {
+        wait_ooo.await;
+        h("p").text("async-ooo")
+      })],
+    ),
+    ooo_opts,
+  )
+  .await
+  .expect("prepare ooo");
+  assert_eq!(
+    prepared_ooo.link_headers(),
+    &["</assets/runtime.js>; rel=preload; as=script".to_owned(), "</assets/app.js>; rel=preload; as=script".to_owned(), "</assets/entry.mjs>; rel=modulepreload".to_owned(),]
+  );
+  let mut ooo_stream = prepared_ooo.into_stream();
+  let shell_chunk = next_ok(&mut ooo_stream).await;
+  assert!(shell_chunk.contains("fb-ooo") && shell_chunk.contains(expected_tags) && !shell_chunk.contains("</body></html>"), "shell: {shell_chunk}");
+  release_ooo();
+  let mut rest = String::new();
+  while let Some(chunk) = ooo_stream.next().await {
+    rest.push_str(&chunk.expect("ooo chunk"));
+  }
+  assert!(rest.contains("async-ooo") && rest.ends_with("</body></html>") && !rest.contains(expected_tags), "rest: {rest}");
+
+  // 5. InOrder streaming emits Link headers upfront and bootstrap scripts in the final chunk before </body></html>.
+  let (release_io, wait_io) = make_gate();
+  let io_opts = base_opts().with_streaming_mode(StreamingMode::InOrder);
+  let prepared_io = prepare_stream_with_options(
+    doc(
+      [link("modulepreload", "/assets/entry.mjs")],
+      [
+        h("header").text("top"),
+        suspense("fb-io", async move {
+          wait_io.await;
+          h("p").text("async-io")
+        }),
+      ],
+    ),
+    io_opts,
+  )
+  .await
+  .expect("prepare io");
+  assert_eq!(
+    prepared_io.link_headers(),
+    &["</assets/entry.mjs>; rel=modulepreload".to_owned(), "</assets/runtime.js>; rel=preload; as=script".to_owned(), "</assets/app.js>; rel=preload; as=script".to_owned(),]
+  );
+  let mut io_stream = prepared_io.into_stream();
+  let first_io = next_ok(&mut io_stream).await;
+  assert!(first_io.contains("<header>top</header>") && !first_io.contains(expected_tags), "first_io: {first_io}");
+  release_io();
+  let mut tail_io = String::new();
+  while let Some(chunk) = io_stream.next().await {
+    tail_io.push_str(&chunk.expect("io chunk"));
+  }
+  assert!(tail_io.contains("<p>async-io</p>") && tail_io.ends_with(&format!("{expected_tags}</body></html>")), "tail_io: {tail_io}");
+
+  // 6. emit_link_headers(false) suppresses bootstrap Link headers while still emitting script tags.
+  let no_links = no_nonce_opts().with_emit_link_headers(false).with_bootstrap_scripts(["/only-tag.js"]);
+  let html = render_to_string_with_options(body_doc([h("p").text("ok")]), &no_links).await.expect("render");
+  assert!(html.contains(r#"<script src="/only-tag.js" async></script></body></html>"#));
+  assert!(no_links.response.headers().is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn bootstrap_scripts_nonce_policy_security_escaping_and_byte_limits() {
+  // 1. NoncePolicy::PerRequest rejects missing or invalid nonces without writing HTML or Link headers.
+  for bad_opts in [
+    RenderOptions::new().with_bootstrap_scripts(["/app.js"]),
+    RenderOptions::new().with_bootstrap_modules(["/app.mjs"]),
+    RenderOptions::new().with_nonce("bad nonce!").with_bootstrap_scripts(["/app.js"]),
+  ] {
+    let err = render_to_string_with_options(body_doc([h("p").text("x")]), &bad_opts).await.expect_err("must fail without valid nonce");
+    assert!(matches!(err, SsrError::Deferred(_)), "{err:?}");
+    assert!(bad_opts.response.headers().is_empty(), "must not emit Link headers on nonce failure");
+
+    for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+      let o = bad_opts.clone().with_streaming_mode(mode);
+      let resp = o.response.clone();
+      let mut s = render_stream_with_options(body_doc([h("p").text("x")]), o);
+      assert!(matches!(s.next().await, Some(Err(SsrError::Deferred(_)))), "{mode:?} must fail");
+      assert!(resp.headers().is_empty(), "{mode:?} must not emit Link headers on nonce failure");
+    }
+  }
+
+  // 2. Cross-origin, protocol-relative, backslash, header-injection, relative, and whitespace URLs are rejected with SsrError::Deferred.
+  for bad_url in [
+    "https://evil.example/app.js", "http://evil.example/app.js", "//evil.example/app.js", "/\\evil.example/app.js", "/app.js\r\nX-Injected: 1", "/app.js\nSet-Cookie: a=1", "/app.js\x00evil",
+    "/has space.js", "relative.js", "javascript:alert(1)", "",
+  ] {
+    for o in [no_nonce_opts().with_bootstrap_scripts([bad_url]), no_nonce_opts().with_bootstrap_modules([bad_url])] {
+      let err = render_to_string_with_options(doc([stylesheet("/ok.css")], [h("p").text("x")]), &o).await.expect_err("must reject unsafe url");
+      assert!(matches!(err, SsrError::Deferred(_)), "url {bad_url:?}: {err:?}");
+      assert!(o.response.headers().is_empty(), "url {bad_url:?} must not emit Link headers");
+
+      for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+        let so = o.clone().with_streaming_mode(mode);
+        let resp = so.response.clone();
+        let mut s = render_stream_with_options(doc([stylesheet("/ok.css")], [h("p").text("x")]), so);
+        assert!(matches!(s.next().await, Some(Err(SsrError::Deferred(_)))), "{mode:?} url {bad_url:?}");
+        assert!(resp.headers().is_empty(), "{mode:?} url {bad_url:?} must not emit Link headers");
+      }
+    }
+  }
+
+  // 3. Attribute-special characters in same-origin query strings are HTML-escaped and excluded from Link headers.
+  let tricky = r#"/app.js?a=1&b="><script>alert(1)</script>'x"#;
+  let esc_opts = no_nonce_opts().with_bootstrap_scripts([tricky]).with_bootstrap_modules(["/mod.mjs?v=1&k=2"]);
+  let esc_html = render_to_string_with_options(body_doc([h("p").text("ok")]), &esc_opts).await.expect("escaped render");
+  assert!(esc_html.contains(r#"<script src="/app.js?a=1&amp;b=&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;&#39;x" async></script>"#), "esc_html: {esc_html}");
+  assert!(esc_html.contains(r#"<script type="module" src="/mod.mjs?v=1&amp;k=2" async></script>"#), "esc_html: {esc_html}");
+  assert!(!esc_html.contains("<script>alert(1)</script>"));
+  assert_eq!(esc_opts.response.headers(), vec![("link".to_owned(), "</mod.mjs?v=1&k=2>; rel=modulepreload".to_owned())]);
+
+  // 4. max_output_bytes counts emitted bootstrap script bytes across buffered, OOO, and InOrder modes.
+  let doc_without_bootstrap = render_to_string_with_options(body_doc([h("p").text("ok")]), &no_nonce_opts()).await.expect("base");
+  let tight_limit = doc_without_bootstrap.len() + 10;
+  let limit_opts = no_nonce_opts().with_max_output_bytes(Some(tight_limit)).with_bootstrap_scripts(["/assets/bootstrap-bundle.js"]);
+  assert!(matches!(render_to_string_with_options(body_doc([h("p").text("ok")]), &limit_opts).await, Err(SsrError::Limit(_))));
+
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let mut s = render_stream_with_options(body_doc([h("p").text("ok")]), limit_opts.clone().with_streaming_mode(mode));
+    assert!(matches!(s.next().await, Some(Err(SsrError::Limit(_)))), "{mode:?} must enforce max_output_bytes");
+  }
+}

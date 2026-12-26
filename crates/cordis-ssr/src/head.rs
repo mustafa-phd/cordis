@@ -93,7 +93,7 @@ impl<K> Default for InlineSet<K> {
 
 impl<K: Eq + Hash> InlineSet<K> {
   #[inline]
-  fn insert(&mut self, k: K) -> bool {
+  pub(crate) fn insert(&mut self, k: K) -> bool {
     self.0.get_or_insert_with(Default::default).insert_if_absent(k, ())
   }
 }

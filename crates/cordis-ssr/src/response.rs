@@ -550,6 +550,8 @@ pub struct RenderOptions {
   pub abort_signal: Option<AbortSignal>,
   pub response: ResponseMeta,
   pub emit_link_headers: bool,
+  pub bootstrap_scripts: Vec<String>,
+  pub bootstrap_modules: Vec<String>,
 }
 
 impl fmt::Debug for RenderOptions {
@@ -572,6 +574,8 @@ impl fmt::Debug for RenderOptions {
       .field("abort_signal", &self.abort_signal)
       .field("response", &self.response)
       .field("emit_link_headers", &self.emit_link_headers)
+      .field("bootstrap_scripts", &self.bootstrap_scripts)
+      .field("bootstrap_modules", &self.bootstrap_modules)
       .finish()
   }
 }
@@ -596,6 +600,8 @@ impl Default for RenderOptions {
       abort_signal: None,
       response: ResponseMeta::new(),
       emit_link_headers: true,
+      bootstrap_scripts: Vec::new(),
+      bootstrap_modules: Vec::new(),
     }
   }
 }
@@ -623,6 +629,8 @@ impl RenderOptions {
     with_abort_signal(abort_signal: AbortSignal => Some(abort_signal)),
     with_response_meta(response: ResponseMeta => response),
     with_emit_link_headers(emit_link_headers: bool => emit_link_headers),
+    with_bootstrap_scripts(bootstrap_scripts: impl IntoIterator<Item = impl Into<String>> => bootstrap_scripts.into_iter().map(Into::into).collect()),
+    with_bootstrap_modules(bootstrap_modules: impl IntoIterator<Item = impl Into<String>> => bootstrap_modules.into_iter().map(Into::into).collect()),
   );
   pub fn with_error_fallback(mut self, f: impl Fn(&SsrError) -> String + Send + Sync + 'static) -> Self {
     self.error_fallback = Some(Arc::new(f));
