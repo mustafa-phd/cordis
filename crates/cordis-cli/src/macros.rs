@@ -62,11 +62,19 @@ pub(crate) fn ensure<E>(ok: bool, err: impl FnOnce() -> E) -> Result<(), E> {
   ok.then_some(()).ok_or_else(err)
 }
 
+static HASH_SEED: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), 0x9e37_79b9_7f4a_7c15_u64));
+
 #[derive(Default, Clone, Copy)]
 pub(crate) struct FxBuildHasher;
 
-#[derive(Default)]
 pub(crate) struct FxHasher(u64);
+
+impl Default for FxHasher {
+  #[inline]
+  fn default() -> Self {
+    Self(*HASH_SEED)
+  }
+}
 
 const FX_K: u64 = 0x517c_c1b7_2722_0a95;
 
@@ -126,7 +134,7 @@ impl std::hash::BuildHasher for FxBuildHasher {
   type Hasher = FxHasher;
   #[inline]
   fn build_hasher(&self) -> FxHasher {
-    FxHasher(0)
+    FxHasher(*HASH_SEED)
   }
 }
 
