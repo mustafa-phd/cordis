@@ -529,8 +529,8 @@ fn valid_attr_name(n: &str) -> bool {
   })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AttrKind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttrKind {
   Blocked,
   DomId,
   Url,
@@ -539,8 +539,10 @@ pub(crate) enum AttrKind {
   Normal,
 }
 
+/// Classifies an HTML attribute name in a single O(1) pass, returning [`AttrKind::Blocked`]
+/// for invalid attribute names, event handlers (`on*`), `srcdoc`, and reserved `data-cordis*` names.
 #[inline]
-pub(crate) fn classify_attr(n: &str) -> AttrKind {
+pub fn classify_attr(n: &str) -> AttrKind {
   if !valid_attr_name(n) {
     return AttrKind::Blocked;
   }
@@ -639,11 +641,11 @@ preds!(
   pub fn is_style_attr(n) = classify_attr(n) == AttrKind::Style;
 );
 
-/// Validates an inline `style` attribute value with [`is_safe_css`], returning `Some(css)` when safe
-/// or `None` when the value must be dropped.
+/// Validates an inline `style` attribute value with [`is_safe_css`] (and rejects `<`), returning
+/// `Some(css)` when safe or `None` when the value must be dropped.
 #[inline]
 pub fn sanitize_style_attr(css: &str) -> Option<&str> {
-  is_safe_css(css).then_some(css)
+  (memchr(b'<', css.as_bytes()).is_none() && is_safe_css(css)).then_some(css)
 }
 
 /// Visits a sanitized inline `style` attribute value, emitting `css` only if it passes [`is_safe_css`]
@@ -712,18 +714,6 @@ fn scan_srcset_url_end(b: &[u8], mut i: usize) -> usize {
 
 #[inline]
 fn srcset_descriptor_end_bytes(b: &[u8], mut i: usize) -> usize {
-  let fast_end = (i + 16).min(b.len());
-  while i < fast_end {
-    match b[i] {
-      b',' => return i + 1,
-      b'(' => {
-        let Some(close) = memchr(b')', &b[i + 1..]) else { return b.len() };
-        i += close + 2;
-        break;
-      }
-      _ => i += 1,
-    }
-  }
   while let Some(rel) = memchr2(b',', b'(', &b[i..]) {
     i += rel;
     if b[i] == b',' {

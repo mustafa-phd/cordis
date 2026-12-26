@@ -1262,15 +1262,17 @@ fn splice_one_root_tag(html: &mut String, (start, end): (usize, usize), hoisted:
   Ok(())
 }
 
-fn splice_root_attrs(html: &mut String, html_attrs: &AttrCollector, body_attrs: &AttrCollector, max_output_bytes: Option<usize>) -> Result<(bool, bool), SsrError> {
+type RootAttrSplice = Option<(usize, usize, String)>;
+
+fn plan_root_attr_splices(text: &str, html_attrs: &AttrCollector, body_attrs: &AttrCollector, base_len: usize, max_output_bytes: Option<usize>) -> Result<(RootAttrSplice, RootAttrSplice), SsrError> {
   if html_attrs.is_empty() && body_attrs.is_empty() {
-    return Ok((false, false));
+    return Ok((None, None));
   }
-  let (html_span, body_span) = find_root_open_tags(html, !html_attrs.is_empty(), !body_attrs.is_empty());
-  let mut base = html.len();
+  let (html_span, body_span) = find_root_open_tags(text, !html_attrs.is_empty(), !body_attrs.is_empty());
+  let mut base = base_len;
   let html_rep = match html_span {
     Some((s, e)) => {
-      let rep = render_spliced_root_attrs(&html[s..e], html_attrs, base.saturating_sub(e - s), max_output_bytes)?;
+      let rep = render_spliced_root_attrs(&text[s..e], html_attrs, base.saturating_sub(e - s), max_output_bytes)?;
       base = base.saturating_sub(e - s).saturating_add(rep.len());
       Some((s, e, rep))
     }
@@ -1278,25 +1280,26 @@ fn splice_root_attrs(html: &mut String, html_attrs: &AttrCollector, body_attrs: 
   };
   let body_rep = match body_span {
     Some((s, e)) => {
-      let rep = render_spliced_root_attrs(&html[s..e], body_attrs, base.saturating_sub(e - s), max_output_bytes)?;
+      let rep = render_spliced_root_attrs(&text[s..e], body_attrs, base.saturating_sub(e - s), max_output_bytes)?;
       Some((s, e, rep))
     }
     None => None,
   };
+  Ok((html_rep, body_rep))
+}
+
+fn splice_root_attrs(html: &mut String, html_attrs: &AttrCollector, body_attrs: &AttrCollector, max_output_bytes: Option<usize>) -> Result<(bool, bool), SsrError> {
+  let (html_rep, body_rep) = plan_root_attr_splices(html, html_attrs, body_attrs, html.len(), max_output_bytes)?;
   let mut splices = [(0usize, 0usize, ""); 2];
   let mut n = 0;
-  if let Some((s, e, ref rep)) = html_rep {
-    splices[n] = (s, e, rep.as_str());
-    n += 1;
-  }
-  if let Some((s, e, ref rep)) = body_rep {
-    splices[n] = (s, e, rep.as_str());
+  for rep in [&html_rep, &body_rep].into_iter().flatten() {
+    splices[n] = (rep.0, rep.1, rep.2.as_str());
     n += 1;
   }
   if n > 0 {
     *html = apply_splices(html, &mut splices[..n], 0);
   }
-  Ok((html_span.is_some(), body_span.is_some()))
+  Ok((html_rep.is_some(), body_rep.is_some()))
 }
 
 fn merge_unspliced(mut prev: AttrCollector, next: AttrCollector) -> AttrCollector {
@@ -1411,35 +1414,15 @@ fn assemble_with_root_attrs(req: AssembleReq<'_>) -> Result<(String, bool, bool)
       }
     };
     let head_pos = (!head_html.is_empty()).then(|| find_head_close(&post).unwrap_or_else(|| find_doctype_end(&post)));
-    let (html_span, body_span) = if !html_attrs.is_empty() || !body_attrs.is_empty() { find_root_open_tags(&post, !html_attrs.is_empty(), !body_attrs.is_empty()) } else { (None, None) };
-    let mut base = post.len().saturating_add(head_html.len());
-    let html_rep = match html_span {
-      Some((s, e)) => {
-        let rep = render_spliced_root_attrs(&post[s..e], html_attrs, base.saturating_sub(e - s), max_output_bytes)?;
-        base = base.saturating_sub(e - s).saturating_add(rep.len());
-        Some((s, e, rep))
-      }
-      None => None,
-    };
-    let body_rep = match body_span {
-      Some((s, e)) => {
-        let rep = render_spliced_root_attrs(&post[s..e], body_attrs, base.saturating_sub(e - s), max_output_bytes)?;
-        Some((s, e, rep))
-      }
-      None => None,
-    };
+    let (html_rep, body_rep) = plan_root_attr_splices(&post, html_attrs, body_attrs, post.len().saturating_add(head_html.len()), max_output_bytes)?;
     let mut splices = [(0usize, 0usize, ""); 3];
     let mut n = 0;
     if let Some(hp) = head_pos {
       splices[n] = (hp, hp, head_html.as_str());
       n += 1;
     }
-    if let Some((s, e, ref rep)) = html_rep {
-      splices[n] = (s, e, rep.as_str());
-      n += 1;
-    }
-    if let Some((s, e, ref rep)) = body_rep {
-      splices[n] = (s, e, rep.as_str());
+    for rep in [&html_rep, &body_rep].into_iter().flatten() {
+      splices[n] = (rep.0, rep.1, rep.2.as_str());
       n += 1;
     }
     let res = if n == 0 {
@@ -1452,7 +1435,7 @@ fn assemble_with_root_attrs(req: AssembleReq<'_>) -> Result<(String, bool, bool)
     } else {
       apply_splices(&post, &mut splices[..n], extra)
     };
-    return Ok((res, html_span.is_some(), body_span.is_some()));
+    return Ok((res, html_rep.is_some(), body_rep.is_some()));
   }
   let (close_len, body_len) = (close_tag.map_or(0, |t| t.len() + 3), body.len());
   let mut html_spliced = false;

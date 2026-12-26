@@ -235,23 +235,26 @@ impl VmBudget {
     Ok(k)
   }
   #[inline]
-  pub(crate) fn has_batch_headroom(&self, fuel: u64, alloc: usize, max_depth: usize) -> bool {
-    self.cancel_floor != u64::MAX && self.depth.saturating_add(max_depth) <= self.limits.max_depth && self.fuel_remaining.saturating_sub(self.cancel_floor) >= fuel && self.remaining_alloc() >= alloc
-  }
-  #[inline]
-  pub(crate) fn commit_batch_unchecked(&mut self, fuel: u64, alloc: usize) {
-    (self.fuel_remaining, self.allocations) = (self.fuel_remaining - fuel, self.allocations + alloc);
+  pub(crate) fn try_commit_batch(&mut self, fuel: u64, alloc: usize, max_depth: usize) -> bool {
+    let ok = self.cancel_floor != u64::MAX
+      && self.depth.saturating_add(max_depth) <= self.limits.max_depth
+      && self.fuel_remaining.saturating_sub(self.cancel_floor) >= fuel
+      && self.remaining_alloc() >= alloc;
+    if ok {
+      (self.fuel_remaining, self.allocations) = (self.fuel_remaining - fuel, self.allocations + alloc);
+    }
+    ok
   }
 }
 
 #[allow(clippy::large_enum_variant)]
-pub(crate) enum LocalSlots<'a> {
+enum LocalSlots<'a> {
   Empty,
   Inline([Option<Cow<'a, TemplateValue>>; 4], usize),
   Heap(Vec<Option<Cow<'a, TemplateValue>>>),
 }
 impl<'a> LocalSlots<'a> {
-  pub(crate) fn as_slice(&self) -> &[Option<Cow<'a, TemplateValue>>] {
+  fn as_slice(&self) -> &[Option<Cow<'a, TemplateValue>>] {
     match self {
       Self::Empty => &[],
       Self::Inline(s, len) => &s[..*len],
@@ -283,7 +286,7 @@ pub(crate) enum SlotTable<'a> {
 }
 impl<'a> SlotTable<'a> {
   #[inline]
-  pub(crate) fn new_budgeted(len: usize, budget: &mut VmBudget, sp: SourceSpan) -> Result<Self, TemplateError> {
+  fn new_budgeted(len: usize, budget: &mut VmBudget, sp: SourceSpan) -> Result<Self, TemplateError> {
     match len {
       0 => Ok(Self::Empty),
       1..=4 => Ok(Self::Inline4([SlotVal::Empty; 4], len)),
@@ -295,13 +298,16 @@ impl<'a> SlotTable<'a> {
     }
   }
   #[inline]
-  pub(crate) fn from_slice_budgeted(src: &[SlotVal<'a>], budget: &mut VmBudget, sp: SourceSpan) -> Result<Self, TemplateError> {
+  pub fn from_slice_budgeted(src: &[SlotVal<'a>], budget: &mut VmBudget, sp: SourceSpan) -> Result<Self, TemplateError> {
     let mut table = Self::new_budgeted(src.len(), budget, sp)?;
-    table.as_mut_slice().copy_from_slice(src);
+    table.copy_from_slice(src);
     Ok(table)
   }
+}
+impl<'a> std::ops::Deref for SlotTable<'a> {
+  type Target = [SlotVal<'a>];
   #[inline]
-  pub(crate) fn as_slice(&self) -> &[SlotVal<'a>] {
+  fn deref(&self) -> &[SlotVal<'a>] {
     match self {
       Self::Empty => &[],
       Self::Inline4(s, len) => &s[..*len],
@@ -309,8 +315,10 @@ impl<'a> SlotTable<'a> {
       Self::Heap(v) => v,
     }
   }
+}
+impl<'a> std::ops::DerefMut for SlotTable<'a> {
   #[inline]
-  pub(crate) fn as_mut_slice(&mut self) -> &mut [SlotVal<'a>] {
+  fn deref_mut(&mut self) -> &mut [SlotVal<'a>] {
     match self {
       Self::Empty => &mut [],
       Self::Inline4(s, len) => &mut s[..*len],
@@ -338,10 +346,16 @@ fn cmp_i64_f64(i: i64, f: f64) -> Option<Ordering> {
 }
 
 pub(crate) struct MappedProps<'a> {
-  pub(crate) prog: &'a ExecProgram,
-  pub(crate) prop_keys: &'a [(StrSpan, FastPropArg)],
-  pub(crate) vals: &'a [Cow<'a, TemplateValue>],
-  pub(crate) map: &'a [u16],
+  prog: &'a ExecProgram,
+  prop_keys: &'a [(StrSpan, FastPropArg)],
+  vals: &'a [Cow<'a, TemplateValue>],
+  map: &'a [u16],
+}
+impl<'a> MappedProps<'a> {
+  #[inline]
+  pub fn new(prog: &'a ExecProgram, prop_keys: &'a [(StrSpan, FastPropArg)], vals: &'a [Cow<'a, TemplateValue>], map: &'a [u16]) -> Self {
+    Self { prog, prop_keys, vals, map }
+  }
 }
 
 #[derive(Clone, Copy)]
@@ -390,11 +404,11 @@ pub(crate) struct EvalEnv<'a, 'e> {
 }
 impl<'a, 'e> EvalEnv<'a, 'e> {
   #[inline]
-  pub(crate) fn with_table(props: Props<'a>, prop_schema: Option<&'a PropSchema>, slots: &'e [SlotVal<'e>]) -> Self {
+  pub fn with_table(props: Props<'a>, prop_schema: Option<&'a PropSchema>, slots: &'e [SlotVal<'e>]) -> Self {
     Self { props, prop_schema, slots: SlotsView::Table(slots) }
   }
   #[inline]
-  pub(crate) fn rebind_table<'n>(&self, slots: &'n [SlotVal<'n>]) -> EvalEnv<'a, 'n> {
+  pub fn rebind_table<'n>(&self, slots: &'n [SlotVal<'n>]) -> EvalEnv<'a, 'n> {
     EvalEnv { props: self.props, prop_schema: self.prop_schema, slots: SlotsView::Table(slots) }
   }
   #[inline]
@@ -415,7 +429,7 @@ impl<'a, 'e> EvalEnv<'a, 'e> {
     self.get_prop(prog.prop_name(prop_id))
   }
   #[inline]
-  pub(crate) fn get_prop_field(&self, prop_id: u32, prog: &ExecProgram, check_props_key: bool) -> (Option<&'a TemplateValue>, bool) {
+  pub fn get_prop_field(&self, prop_id: u32, prog: &ExecProgram, check_props_key: bool) -> (Option<&'a TemplateValue>, bool) {
     if check_props_key {
       match (self.props, self.prop_schema) {
         (Props::Mapped(mp), None) => return (mp.map.get(prop_id as usize).copied().filter(|&s| s != u16::MAX).and_then(|s| mp.vals.get(s as usize).map(Cow::as_ref)), false),
@@ -430,7 +444,7 @@ impl<'a, 'e> EvalEnv<'a, 'e> {
     (self.get_prop_by_id(prop_id, prog), false)
   }
   #[inline]
-  pub(crate) fn slot_table_slice(&self) -> &'e [SlotVal<'e>] {
+  pub fn slot_table_slice(&self) -> &'e [SlotVal<'e>] {
     match self.slots {
       SlotsView::Table(s) => s,
       SlotsView::Locals(_) => &[],
@@ -445,7 +459,7 @@ impl<'a, 'e> EvalEnv<'a, 'e> {
   }
 }
 
-pub(crate) fn run_frontmatter<'a>(
+fn run_frontmatter<'a>(
   prog: &'a ExecProgram, fm_slots: u32, props: Props<'a>, prop_schema: Option<&'a PropSchema>, hosts: &HostRegistry, budget: &mut VmBudget,
 ) -> Result<LocalSlots<'a>, TemplateError> {
   let len = fm_slots as usize;
@@ -457,7 +471,7 @@ pub(crate) fn run_frontmatter<'a>(
       LocalSlots::Heap(vec![None; len])
     }
   };
-  for &(slot, prog_idx, sp_idx) in &prog.fm_bindings {
+  for &(slot, prog_idx, sp_idx) in prog.fm_bindings() {
     let sp = prog.span(sp_idx);
     let env = EvalEnv { props, prop_schema, slots: SlotsView::Locals(slots.as_slice()) };
     let val = eval_expr_prog(prog, prog_idx, &env, hosts, budget, sp, false)?.into_long_cow(budget, sp)?;
@@ -466,6 +480,46 @@ pub(crate) fn run_frontmatter<'a>(
     }
   }
   Ok(slots)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn with_slot_env<'a, S, R>(
+  state: &mut S, budget_of: impl Fn(&mut S) -> &mut VmBudget, prog: &'a ExecProgram, fm_slots: u32, max_slots: u32, props: Props<'a>, prop_schema: Option<&'a PropSchema>, hosts: &HostRegistry,
+  f: impl FnOnce(&mut S, &EvalEnv<'a, '_>) -> Result<R, TemplateError>,
+) -> Result<R, TemplateError> {
+  if prog.fm_bindings().is_empty() {
+    if max_slots == 0 {
+      return f(state, &EvalEnv::with_table(props, prop_schema, &[]));
+    }
+    let slot_table = SlotTable::new_budgeted(max_slots as usize, budget_of(state), SourceSpan::default())?;
+    return f(state, &EvalEnv::with_table(props, prop_schema, &slot_table));
+  }
+  with_frontmatter_slot_env(state, budget_of, prog, fm_slots, max_slots, props, prop_schema, hosts, f)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn with_frontmatter_slot_env<'a, S, R>(
+  state: &mut S, budget_of: impl Fn(&mut S) -> &mut VmBudget, prog: &'a ExecProgram, fm_slots: u32, max_slots: u32, props: Props<'a>, prop_schema: Option<&'a PropSchema>, hosts: &HostRegistry,
+  f: impl FnOnce(&mut S, &EvalEnv<'a, '_>) -> Result<R, TemplateError>,
+) -> Result<R, TemplateError> {
+  let fm = run_frontmatter(prog, fm_slots, props, prop_schema, hosts, budget_of(state))?;
+  let mut slot_table = SlotTable::new_budgeted(max_slots as usize, budget_of(state), SourceSpan::default())?;
+  for (dst, src) in slot_table.iter_mut().zip(fm.as_slice().iter()) {
+    if let Some(v) = src {
+      *dst = SlotVal::Ref(v.as_ref());
+    }
+  }
+  f(state, &EvalEnv::with_table(props, prop_schema, &slot_table))
+}
+
+#[inline]
+pub(crate) fn eval_slot_field<'e>(sv: SlotVal<'e>, field: &str, sp: SourceSpan) -> Result<FastVal<'static, 'e>, TemplateError> {
+  match sv {
+    SlotVal::Ref(v) => fast_field(FastVal::from_local(v), field, sp),
+    SlotVal::Int(n) => fast_field(FastVal::Int(n), field, sp),
+    SlotVal::Empty => Ok(FastVal::Null),
+  }
 }
 
 #[cold]
@@ -490,7 +544,7 @@ impl<'a, 'e> FastVal<'a, 'e> {
     Self::from_ref(v, Self::Borrowed)
   }
   #[inline]
-  pub(crate) fn from_local(v: &'e TemplateValue) -> Self {
+  fn from_local(v: &'e TemplateValue) -> Self {
     Self::from_ref(v, Self::Local)
   }
   #[inline(always)]
@@ -523,7 +577,7 @@ impl<'a, 'e> FastVal<'a, 'e> {
     }
   }
   #[inline]
-  pub(crate) fn is_truthy(&self) -> bool {
+  pub fn is_truthy(&self) -> bool {
     match self {
       Self::Null => false,
       Self::Bool(b) => *b,
@@ -534,7 +588,7 @@ impl<'a, 'e> FastVal<'a, 'e> {
     }
   }
   #[inline]
-  pub(crate) fn type_name(&self) -> &'static str {
+  pub fn type_name(&self) -> &'static str {
     match self {
       Self::Null => "null",
       Self::Bool(_) => "bool",
@@ -543,10 +597,6 @@ impl<'a, 'e> FastVal<'a, 'e> {
       Self::Str(_) => "string",
       _ => self.as_tv().map_or("null", TemplateValue::type_name),
     }
-  }
-  #[inline]
-  pub(crate) fn field(self, field: &str, sp: SourceSpan) -> Result<Self, TemplateError> {
-    fast_field(self, field, sp)
   }
   #[inline]
   fn as_str(&self) -> Option<&str> {
@@ -579,7 +629,7 @@ impl<'a, 'e> FastVal<'a, 'e> {
     }
   }
   #[inline]
-  pub(crate) fn into_cow_budgeted(self, budget: &mut VmBudget, sp: SourceSpan) -> Result<Cow<'e, TemplateValue>, TemplateError>
+  pub fn into_cow_budgeted(self, budget: &mut VmBudget, sp: SourceSpan) -> Result<Cow<'e, TemplateValue>, TemplateError>
   where
     'a: 'e,
   {
@@ -792,7 +842,7 @@ where
       ExprInstr::PushBool(b) => stack_push(stack, &mut top, FastVal::Bool(b), sp)?,
       ExprInstr::PushNull => stack_push(stack, &mut top, FastVal::Null, sp)?,
       ExprInstr::PushStr(s) => stack_push(stack, &mut top, FastVal::Str(prog.pool_str(s)), sp)?,
-      ExprInstr::PushConst(idx) => stack_push(stack, &mut top, FastVal::from_borrowed(&prog.consts[idx as usize]), sp)?,
+      ExprInstr::PushConst(idx) => stack_push(stack, &mut top, FastVal::from_borrowed(prog.const_val(idx)), sp)?,
       ExprInstr::LoadLocal(slot) => {
         let v = match env.get_slot(slot) {
           SlotVal::Int(n) => FastVal::Int(n),
@@ -923,38 +973,33 @@ where
             }))
           }
           BinOp::Add if l.as_str().is_some() || r.as_str().is_some() => {
-            let s = if is_compound_val(&l) || is_compound_val(&r) {
-              match (l, r) {
-                (FastVal::Owned(TemplateValue::String(mut a)), r) => {
-                  r.push_to_string_budgeted(&mut a, budget, sp)?;
-                  a
-                }
-                (l, r) => {
-                  let mut s = String::new();
-                  l.push_to_string_budgeted(&mut s, budget, sp)?;
-                  r.push_to_string_budgeted(&mut s, budget, sp)?;
-                  s
-                }
-              }
+            let compound = is_compound_val(&l) || is_compound_val(&r);
+            let pre = if compound {
+              0
             } else {
               let rem = budget.remaining_alloc();
-              let pre = l.alloc_weight_capped(rem).saturating_add(r.alloc_weight_capped(rem));
-              budget.charge_alloc(pre, sp)?;
-              let s = match (l, r) {
-                (FastVal::Owned(TemplateValue::String(mut a)), r) => {
-                  r.push_to_string(&mut a);
-                  a
-                }
-                (l, r) => {
-                  let mut s = String::with_capacity(l.as_str().map_or(20, str::len) + r.as_str().map_or(20, str::len));
-                  l.push_to_string(&mut s);
-                  r.push_to_string(&mut s);
-                  s
-                }
-              };
-              budget.charge_extra(s.len(), pre, sp)?;
-              s
+              let p = l.alloc_weight_capped(rem).saturating_add(r.alloc_weight_capped(rem));
+              budget.charge_alloc(p, sp)?;
+              p
             };
+            let mut s = match l {
+              FastVal::Owned(TemplateValue::String(a)) => a,
+              other => {
+                let mut buf = if compound { String::new() } else { String::with_capacity(other.as_str().map_or(20, str::len) + r.as_str().map_or(20, str::len)) };
+                if compound {
+                  other.push_to_string_budgeted(&mut buf, budget, sp)?;
+                } else {
+                  other.push_to_string(&mut buf);
+                }
+                buf
+              }
+            };
+            if compound {
+              r.push_to_string_budgeted(&mut s, budget, sp)?;
+            } else {
+              r.push_to_string(&mut s);
+              budget.charge_extra(s.len(), pre, sp)?;
+            }
             FastVal::Owned(TemplateValue::String(s))
           }
           BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => FastVal::Float(eval_numeric_binop_float(op, &l, &r, sp)?),

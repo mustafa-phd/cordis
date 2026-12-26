@@ -2014,3 +2014,63 @@ async fn template_scan_blocks_malformed_end_tag_breakouts_in_suspense_and_head()
     }
   }
 }
+
+#[tokio::test]
+async fn classify_attr_and_style_lt_rejection() {
+  for (name, expected) in [
+    ("class", AttrKind::Normal),
+    ("data-user", AttrKind::Normal),
+    ("aria-label", AttrKind::Normal),
+    ("id", AttrKind::DomId),
+    ("ID", AttrKind::DomId),
+    ("name", AttrKind::DomId),
+    ("NAME", AttrKind::DomId),
+    ("href", AttrKind::Url),
+    ("HREF", AttrKind::Url),
+    ("src", AttrKind::Url),
+    ("xlink:href", AttrKind::Url),
+    ("formaction", AttrKind::Url),
+    ("srcset", AttrKind::Srcset),
+    ("imagesrcset", AttrKind::Srcset),
+    ("style", AttrKind::Style),
+    ("STYLE", AttrKind::Style),
+    ("onclick", AttrKind::Blocked),
+    ("ONERROR", AttrKind::Blocked),
+    ("srcdoc", AttrKind::Blocked),
+    ("SRCDOC", AttrKind::Blocked),
+    ("data-cordis", AttrKind::Blocked),
+    ("data-cordis-id", AttrKind::Blocked),
+    ("DATA-CORDIS-SLOT", AttrKind::Blocked),
+    ("", AttrKind::Blocked),
+    ("bad name", AttrKind::Blocked),
+    ("bad=name", AttrKind::Blocked),
+    ("bad>name", AttrKind::Blocked),
+    ("bad\"name", AttrKind::Blocked),
+    ("bad'name", AttrKind::Blocked),
+    ("bad/name", AttrKind::Blocked),
+    ("bad\x00name", AttrKind::Blocked),
+  ] {
+    assert_eq!(classify_attr(name), expected, "classify_attr({name:?}) mismatch");
+  }
+
+  for bad_style in ["color:red;<", "color:red; content:'<'", "color:blue;</style><script>alert(1)</script>", "<", "/* < */ color:green"] {
+    assert_eq!(sanitize_style_attr(bad_style), None, "sanitize_style_attr must reject `<`: {bad_style:?}");
+    let mut visited = String::new();
+    let Ok(()) = visit_sanitized_style_attr::<std::convert::Infallible>(bad_style, &mut |seg: &str| {
+      visited.push_str(seg);
+      Ok(())
+    });
+    assert!(visited.is_empty(), "visit_sanitized_style_attr must emit nothing for `<`: {bad_style:?}");
+    let html = render_to_string(h("div").attr("style", bad_style)).await;
+    assert_eq!(html, "<div></div>", "h().attr(style) must omit style containing `<`: {bad_style:?}");
+  }
+
+  let safe = "color: #112233; margin: 4px 8px";
+  assert_eq!(sanitize_style_attr(safe), Some(safe));
+  let mut visited = String::new();
+  let Ok(()) = visit_sanitized_style_attr::<std::convert::Infallible>(safe, &mut |seg: &str| {
+    visited.push_str(seg);
+    Ok(())
+  });
+  assert_eq!(visited, safe);
+}
