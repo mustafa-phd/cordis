@@ -5928,3 +5928,245 @@ async fn unregistered_emit_non_eviction_unmatched_tls_and_early_exit_has_hooks()
     .unwrap();
   assert_eq!(built.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn weak_tls_listener_capturing_context_releases_root_and_bus_without_manual_clear() {
+  cordis_core::event_key!(WeakTlsEv => "weak.tls.exact", u32);
+  cordis_core::event_key!(WeakTlsWildEv => "weak-tls-wild/ping", u32);
+  cordis_core::event_key!(WeakTlsBusSentinel => "weak.tls.sentinel", u32);
+
+  // 1. OS worker thread stays alive & parked while Context + listeners drop.
+  let root = Context::new();
+  let bus_sentinel = Arc::new(111_u64);
+  let weak_bus_sentinel = Arc::downgrade(&bus_sentinel);
+  // Not disposed manually: drops if and only if RootState and EventBus drop cleanly.
+  drop(
+    root
+      .on_default::<WeakTlsBusSentinel, _>(move |_| {
+        let _keep = &bus_sentinel;
+        Ok(())
+      })
+      .unwrap(),
+  );
+
+  let exact_tok = Arc::new(222_u64);
+  let weak_exact_tok = Arc::downgrade(&exact_tok);
+  let captured_exact = root.clone();
+  let disp_exact = root
+    .on_default::<WeakTlsEv, _>(move |_| {
+      let _keep = (&exact_tok, &captured_exact);
+      Ok(())
+    })
+    .unwrap();
+
+  let wild_tok = Arc::new(333_u64);
+  let weak_wild_tok = Arc::downgrade(&wild_tok);
+  let captured_wild = root.clone();
+  let disp_wild = root
+    .on_pattern_default("weak-tls-wild/*", move |_| {
+      let _keep = (&wild_tok, &captured_wild);
+      Ok(())
+    })
+    .unwrap();
+
+  let ((tx_warm, rx_warm), (tx_exit, rx_exit)) = (std::sync::mpsc::channel::<()>(), std::sync::mpsc::channel::<()>());
+  let worker_ctx = root.clone();
+  let worker = std::thread::spawn(move || {
+    for i in 0..8_u32 {
+      worker_ctx.emit::<WeakTlsEv>(&i).unwrap();
+      worker_ctx.emit::<WeakTlsWildEv>(&i).unwrap();
+      worker_ctx.emit::<WeakTlsBusSentinel>(&i).unwrap();
+    }
+    drop(worker_ctx);
+    tx_warm.send(()).unwrap();
+    rx_exit.recv().unwrap();
+  });
+
+  rx_warm.recv().unwrap();
+  disp_exact.dispose_sync().unwrap();
+  disp_wild.dispose_sync().unwrap();
+  drop(root);
+
+  // Worker thread is STILL ALIVE and has not cleared TLS; all Arcs must already be freed.
+  assert_eq!(weak_exact_tok.strong_count(), 0, "exact listener capturing Context must not be retained by worker TLS");
+  assert_eq!(weak_wild_tok.strong_count(), 0, "wildcard listener capturing Context must not be retained by worker TLS");
+  assert_eq!(weak_bus_sentinel.strong_count(), 0, "RootState/EventBus must drop cleanly without waiting for worker thread exit");
+
+  tx_exit.send(()).unwrap();
+  worker.join().unwrap();
+
+  // 2. Tokio runtime: promote on spawned tasks, dispose & drop while runtime stays alive.
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+  rt.block_on(async {
+    let root = Context::new();
+    let rt_sentinel = Arc::new(444_u64);
+    let weak_rt_sentinel = Arc::downgrade(&rt_sentinel);
+    drop(
+      root
+        .on_default::<WeakTlsBusSentinel, _>(move |_| {
+          let _keep = &rt_sentinel;
+          Ok(())
+        })
+        .unwrap(),
+    );
+
+    let rt_tok = Arc::new(555_u64);
+    let weak_rt_tok = Arc::downgrade(&rt_tok);
+    let captured = root.clone();
+    let disp = root
+      .on_default::<WeakTlsEv, _>(move |_| {
+        let _keep = (&rt_tok, &captured);
+        Ok(())
+      })
+      .unwrap();
+
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+      let c = root.clone();
+      handles.push(tokio::spawn(async move {
+        for i in 0..8_u32 {
+          c.emit::<WeakTlsEv>(&i).unwrap();
+          c.emit::<WeakTlsBusSentinel>(&i).unwrap();
+        }
+      }));
+    }
+    for h in handles {
+      h.await.unwrap();
+    }
+
+    disp.dispose_sync().unwrap();
+    drop(root);
+
+    assert_eq!(weak_rt_tok.strong_count(), 0, "Tokio worker TLS must not retain disposed listener capturing Context");
+    assert_eq!(weak_rt_sentinel.strong_count(), 0, "Tokio worker TLS must not retain RootState/EventBus after Context drop");
+  });
+}
+
+#[test]
+fn cross_thread_context_clone_drop_preserves_other_bus_tls_and_no_counter_drift() {
+  cordis_core::event_key!(HotBusEv => "cross.drop.hot", u32);
+  cordis_core::event_key!(TempBusEv => "cross.drop.temp", u32);
+
+  let hot_bus = Context::new();
+  let hot_hits = cnt_new();
+  let _hot_disp = on_cnt!(hot_bus, HotBusEv, hot_hits, EventOptions::default());
+
+  // Create 65 unrelated contexts on main thread so at least one collides on (bus_id & 63) with hot_bus.
+  let mut colliding_ctxs = Vec::with_capacity(65);
+  let mut colliding_weaks = Vec::with_capacity(65);
+  for _ in 0..65 {
+    let c = Context::new();
+    let tok = Arc::new(1_u64);
+    colliding_weaks.push(Arc::downgrade(&tok));
+    let _d = c
+      .on_default::<TempBusEv, _>(move |_| {
+        let _keep = &tok;
+        Ok(())
+      })
+      .unwrap();
+    colliding_ctxs.push((c, _d));
+  }
+
+  let (tx_drop, rx_drop) = std::sync::mpsc::channel::<Context>();
+  let (tx_done, rx_done) = std::sync::mpsc::channel::<()>();
+  let hot_worker = hot_bus.clone();
+  let worker = std::thread::spawn(move || {
+    // Warm hot_bus into this worker's TLS.
+    for i in 0..8_u32 {
+      hot_worker.emit::<HotBusEv>(&i).unwrap();
+    }
+    // Receive and drop clones created on another thread (previously caused 0.saturating_sub(1) == 0 TLS purges).
+    while let Ok(foreign_ctx) = rx_drop.recv() {
+      let _ = foreign_ctx.emit::<TempBusEv>(&1);
+      drop(foreign_ctx);
+    }
+    // Hot bus continues emitting cleanly after all cross-thread drops.
+    for i in 0..8_u32 {
+      hot_worker.emit::<HotBusEv>(&i).unwrap();
+    }
+    drop(hot_worker);
+    tx_done.send(()).unwrap();
+  });
+
+  // Send clones of hot_bus and all 65 colliding contexts to be dropped on worker thread.
+  for _ in 0..16 {
+    tx_drop.send(hot_bus.clone()).unwrap();
+  }
+  for (c, d) in colliding_ctxs {
+    tx_drop.send(c).unwrap();
+    d.dispose_sync().unwrap();
+  }
+  drop(tx_drop);
+  rx_done.recv().unwrap();
+  worker.join().unwrap();
+
+  assert_eq!(hot_hits.load(Ordering::SeqCst), 16);
+  for (idx, w) in colliding_weaks.iter().enumerate() {
+    assert_eq!(w.strong_count(), 0, "unrelated context #{idx} listener must be released after cross-thread drop");
+  }
+}
+
+#[test]
+fn reentrant_sync_emit_mutates_and_disposes_listeners_without_refcell_conflict() {
+  cordis_core::event_key!(ReentEv => "reentrant.tls.ev", u32);
+  cordis_core::event_key!(ReentWildEv => "reentrant-tls-wild/a", u32);
+
+  let root = Context::new();
+  let outer_hits = cnt_new();
+  let inner_hits = cnt_new();
+  let wild_hits = cnt_new();
+
+  let extra_disp: Arc<Mutex<Option<Disposable>>> = Arc::new(Mutex::new(None));
+  let ctx_for_cb = root.clone();
+  let oh = Arc::clone(&outer_hits);
+  let ih = Arc::clone(&inner_hits);
+  let ed = Arc::clone(&extra_disp);
+
+  let _outer = root
+    .on_default::<ReentEv, _>(move |depth| {
+      oh.fetch_add(1, Ordering::SeqCst);
+      if *depth == 1 {
+        let ih2 = Arc::clone(&ih);
+        let d = ctx_for_cb
+          .on_default::<ReentEv, _>(move |_| {
+            ih2.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+          })
+          .unwrap();
+        *ed.lock().unwrap() = Some(d);
+        // Re-entrant emit while inside TLS-warm callback must not conflict with RefCell borrow.
+        ctx_for_cb.emit::<ReentEv>(&0).unwrap();
+        if let Some(d) = ed.lock().unwrap().take() {
+          d.dispose_sync().unwrap();
+        }
+      }
+      Ok(())
+    })
+    .unwrap();
+
+  let ctx_for_wild = root.clone();
+  let wh = Arc::clone(&wild_hits);
+  let _wild = root
+    .on_pattern_default("reentrant-tls-wild/*", move |_| {
+      if wh.fetch_add(1, Ordering::SeqCst) == 5 {
+        let d = ctx_for_wild.on_default::<ReentWildEv, _>(|_| Ok(())).unwrap();
+        ctx_for_wild.emit::<ReentWildEv>(&0).unwrap();
+        d.dispose_sync().unwrap();
+      }
+      Ok(())
+    })
+    .unwrap();
+
+  // Warm both exact and wildcard TLS entries first.
+  for _ in 0..5 {
+    root.emit::<ReentEv>(&0).unwrap();
+    root.emit::<ReentWildEv>(&0).unwrap();
+  }
+  // Trigger re-entrant mutation + nested emit + disposal from TLS-warm fast path.
+  root.emit::<ReentEv>(&1).unwrap();
+  root.emit::<ReentWildEv>(&1).unwrap();
+
+  assert_eq!(outer_hits.load(Ordering::SeqCst), 7);
+  assert_eq!(inner_hits.load(Ordering::SeqCst), 1);
+  assert_eq!(wild_hits.load(Ordering::SeqCst), 7);
+}
