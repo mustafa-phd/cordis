@@ -896,18 +896,26 @@ pub(crate) fn with_encoded_record<R>(opts: FormatOptions, msg: &Message, f: impl
   thread_local! {
     static ENCODE_SCRATCH: RefCell<EncodeScratch> = const { RefCell::new(EncodeScratch::new_const()) };
   }
-  ENCODE_SCRATCH.with(|cell| {
-    if let Ok(mut scratch) = cell.try_borrow_mut() {
-      encode_record_into(opts, msg, &mut scratch)?;
-      let res = f(&scratch.buf);
-      scratch.maybe_shrink(CALLER_BUF_MAX_RETAIN);
-      res
-    } else {
-      let mut scratch = EncodeScratch::new(256);
-      encode_record_into(opts, msg, &mut scratch)?;
-      f(&scratch.buf)
-    }
-  })
+  let mut f = Some(f);
+  if let Ok(Some(res)) = ENCODE_SCRATCH.try_with(|cell| {
+    let Ok(mut scratch) = cell.try_borrow_mut() else {
+      return None;
+    };
+    let res = match encode_record_into(opts, msg, &mut scratch) {
+      Ok(()) => f.take().map(|cb| cb(&scratch.buf)),
+      Err(err) => Some(Err(err)),
+    };
+    scratch.maybe_shrink(CALLER_BUF_MAX_RETAIN);
+    res
+  }) {
+    return res;
+  }
+  let mut scratch = EncodeScratch::new(256);
+  encode_record_into(opts, msg, &mut scratch)?;
+  match f.take() {
+    Some(cb) => cb(&scratch.buf),
+    None => Err("encode callback already consumed".into()),
+  }
 }
 
 pub(crate) fn encode_record_append(opts: FormatOptions, msg: &Message, scratch: &mut EncodeScratch) -> Result<(), String> {

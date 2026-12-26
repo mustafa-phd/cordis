@@ -255,9 +255,11 @@ mod backend {
 mod backend {
   use std::io::{self, BufWriter, Write};
   use std::sync::atomic::{AtomicU64, AtomicUsize};
-  use std::sync::{Condvar, OnceLock, mpsc as std_mpsc};
+  use std::sync::{Condvar, OnceLock, RwLock, mpsc as std_mpsc};
   use std::thread;
   use std::time::{Duration, Instant};
+
+  use cordis_core::lock::{read, write};
 
   use super::*;
   use crate::level::LoggerType;
@@ -831,14 +833,14 @@ mod backend {
   }
 
   enum ConsoleWorker {
-    Shared { wrote: AtomicBool, closed: AtomicBool, dropped: AtomicU64 },
+    Shared { wrote: AtomicBool, closed: RwLock<bool>, dropped: AtomicU64 },
     Dedicated(Box<LazyWorker<ConsoleSink>>),
   }
   pub(super) struct ConsoleBackend(ConsoleWorker);
   impl ConsoleBackend {
     pub(super) fn stdio(queue_capacity: usize, queue_max_bytes: usize, backpressure: BackpressureMode) -> Self {
       Self(if queue_capacity == DEFAULT_QUEUE_CAPACITY && queue_max_bytes == DEFAULT_QUEUE_MAX_BYTES {
-        ConsoleWorker::Shared { wrote: AtomicBool::new(false), closed: AtomicBool::new(false), dropped: AtomicU64::new(0) }
+        ConsoleWorker::Shared { wrote: AtomicBool::new(false), closed: RwLock::new(false), dropped: AtomicU64::new(0) }
       } else {
         ConsoleWorker::Dedicated(Box::new(LazyWorker::new("cordis-console", "console exporter", queue_capacity, queue_max_bytes, backpressure, true, ConsoleSink::stdio())))
       })
@@ -846,7 +848,8 @@ mod backend {
     pub(super) fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions, mode: BackpressureMode, last_error: &Arc<ErrorSlot>) -> Result<(), String> {
       match &self.0 {
         ConsoleWorker::Shared { wrote, closed, dropped } => {
-          if closed.load(Ordering::Acquire) {
+          let closed_guard = read(closed);
+          if *closed_guard {
             let err = "console exporter worker disconnected".to_owned();
             last_error.set_err(err.clone());
             return Err(err);
@@ -900,7 +903,7 @@ mod backend {
     pub(super) fn shutdown(&self) {
       match &self.0 {
         ConsoleWorker::Shared { wrote, closed, .. } => {
-          closed.store(true, Ordering::Release);
+          *write(closed) = true;
           Self::with_stdio_worker(wrote, WorkerHandle::flush_blocking);
         }
         ConsoleWorker::Dedicated(worker) => worker.shutdown(),
