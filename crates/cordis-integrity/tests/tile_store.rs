@@ -9,7 +9,8 @@ use std::time::Instant;
 
 use cordis_integrity::{
   Blake3Hash, DEFAULT_LEDGER_MAX_ENTRIES, FULL_TILE_BYTES, IntegrityError, IntegrityLedger, LedgerLimits, MAX_TILE_LEVEL, MemoryTileStore, MerkleTileStore, PosixTileStore, TILE_HASH_LEN, TILE_HEIGHT,
-  TILE_WIDTH, TileWrite, blake3_hash, format_tile_index, format_tile_path, merkle_empty_root, tile_consistency_proof, tile_inclusion_proof, tile_merkle_root, verify_consistency, verify_inclusion,
+  TILE_WIDTH, TileWrite, blake3_hash, format_tile_index, format_tile_path, merkle_empty_root, merkle_leaf_hash, merkle_node_hash, tile_consistency_proof, tile_inclusion_proof, tile_merkle_root,
+  verify_consistency, verify_inclusion,
 };
 
 #[path = "../../../tests/common_temp_dir.rs"]
@@ -1095,4 +1096,93 @@ fn verify_prefix_with_root_propagates_tile_store_io_error() {
   assert!(matches!(reloaded.try_merkle_root_at(260), Err(IntegrityError::Io { .. })));
   assert!(matches!(reloaded.verify_extends_checkpoint(&cp_260, &pol), Err(IntegrityError::Io { .. })));
   assert!(matches!(reloaded.verify_checkpoint_continuity(&cp_260, &cp_300, &pol), Err(IntegrityError::Io { .. })));
+}
+
+#[test]
+fn synthetic_level2_merkle_tile_boundary_65535_65536_65537() {
+  fn fold_full_tile(hashes: &[Blake3Hash]) -> Blake3Hash {
+    assert_eq!(hashes.len(), TILE_WIDTH);
+    let mut layer = hashes.to_vec();
+    while layer.len() > 1 {
+      let mut next = Vec::with_capacity(layer.len() / 2);
+      for pair in layer.as_chunks::<2>().0 {
+        next.push(merkle_node_hash(&pair[0], &pair[1]));
+      }
+      layer = next;
+    }
+    layer[0]
+  }
+
+  let shared_entry = blake3_hash(b"synthetic-l2-shared");
+  let shared_leaf = merkle_leaf_hash(&shared_entry);
+  let shared_tile = vec![shared_leaf; TILE_WIDTH];
+  let shared_l1 = fold_full_tile(&shared_tile);
+
+  let e_0 = blake3_hash(b"synthetic-leaf-0");
+  let e_255 = blake3_hash(b"synthetic-leaf-255");
+  let mut tile_0 = vec![shared_leaf; TILE_WIDTH];
+  tile_0[0] = merkle_leaf_hash(&e_0);
+  tile_0[255] = merkle_leaf_hash(&e_255);
+  let l1_0 = fold_full_tile(&tile_0);
+
+  let e_65534 = blake3_hash(b"synthetic-leaf-65534");
+  let e_65535 = blake3_hash(b"synthetic-leaf-65535");
+  let mut tile_255 = vec![shared_leaf; TILE_WIDTH];
+  tile_255[254] = merkle_leaf_hash(&e_65534);
+  tile_255[255] = merkle_leaf_hash(&e_65535);
+  let l1_255 = fold_full_tile(&tile_255);
+
+  let e_65536 = blake3_hash(b"synthetic-leaf-65536");
+  let tile_256 = vec![merkle_leaf_hash(&e_65536)];
+
+  let store = CountingTileStore::new();
+  store.write_tile(0, 0, &tile_0).unwrap();
+  for idx in 1..255u64 {
+    store.write_tile(0, idx, &shared_tile).unwrap();
+  }
+  store.write_tile(0, 255, &tile_255[..255]).unwrap();
+  let mut l1_tile_0 = vec![shared_l1; TILE_WIDTH];
+  l1_tile_0[0] = l1_0;
+  l1_tile_0[255] = l1_255;
+  store.write_tile(1, 0, &l1_tile_0[..255]).unwrap();
+
+  // Boundary 1: 65_535 (one leaf short of level-2 rollover).
+  let root_256 = tile_merkle_root(&store, 256).unwrap();
+  assert_eq!(root_256, l1_0);
+  let root_65535 = tile_merkle_root(&store, 65_535).unwrap();
+  for (seq, eh) in [(0u64, e_0), (255, e_255), (256, shared_entry), (65_534, e_65534)] {
+    store.reset_reads();
+    let proof = tile_inclusion_proof(&store, 65_535, seq).unwrap();
+    assert!(store.reads() <= 4, "expected O(log_256 N) tile reads at 65_535 for seq={seq}, got {}", store.reads());
+    verify_inclusion(&proof, &eh, &root_65535).unwrap();
+  }
+  verify_consistency(&tile_consistency_proof(&store, 256, 65_535).unwrap(), &root_256, &root_65535).unwrap();
+
+  // Boundary 2: 65_536 (exact level-2 tile 0 width-1 rollover).
+  let l2_0 = fold_full_tile(&l1_tile_0);
+  store.write_tile(0, 255, &tile_255).unwrap();
+  store.write_tile(1, 0, &l1_tile_0).unwrap();
+  store.write_tile(2, 0, &[l2_0]).unwrap();
+  let root_65536 = tile_merkle_root(&store, 65_536).unwrap();
+  assert_eq!(root_65536, l2_0);
+  for (seq, eh) in [(0u64, e_0), (255, e_255), (65_534, e_65534), (65_535, e_65535)] {
+    store.reset_reads();
+    let proof = tile_inclusion_proof(&store, 65_536, seq).unwrap();
+    assert!(store.reads() <= 4, "expected O(log_256 N) tile reads at 65_536 for seq={seq}, got {}", store.reads());
+    verify_inclusion(&proof, &eh, &root_65536).unwrap();
+  }
+  verify_consistency(&tile_consistency_proof(&store, 65_535, 65_536).unwrap(), &root_65535, &root_65536).unwrap();
+
+  // Boundary 3: 65_537 (first leaf past level-2 rollover, combining level-2 tile 0 with level-0 tile 256).
+  store.write_tile(0, 256, &tile_256).unwrap();
+  let root_65537 = tile_merkle_root(&store, 65_537).unwrap();
+  assert_eq!(root_65537, merkle_node_hash(&l2_0, &tile_256[0]));
+  for (seq, eh) in [(0u64, e_0), (65_535, e_65535), (65_536, e_65536)] {
+    store.reset_reads();
+    let proof = tile_inclusion_proof(&store, 65_537, seq).unwrap();
+    assert!(store.reads() <= 4, "expected O(log_256 N) tile reads at 65_537 for seq={seq}, got {}", store.reads());
+    verify_inclusion(&proof, &eh, &root_65537).unwrap();
+  }
+  verify_consistency(&tile_consistency_proof(&store, 65_535, 65_537).unwrap(), &root_65535, &root_65537).unwrap();
+  verify_consistency(&tile_consistency_proof(&store, 65_536, 65_537).unwrap(), &root_65536, &root_65537).unwrap();
 }

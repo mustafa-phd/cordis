@@ -2245,7 +2245,7 @@ fn ledger_checkpoint_c2sp_signed_note_rejects_malformed_and_oversized_inputs() {
     format!("\n1\n{}\n{}\n\n{sig_block}", body_lines[2], body_lines[3]),
   ];
   for bad in &bad_notes {
-    assert!(LedgerCheckpoint::from_c2sp_note(bad).is_err(), "expected error for malformed note: {bad:?}");
+    assert!(matches!(LedgerCheckpoint::from_c2sp_note(bad), Err(IntegrityError::Serialization(_))), "expected Serialization error for malformed note: {bad:?}");
   }
 
   // Wrong-length root hash (valid base64, 4 bytes instead of 32)
@@ -2336,7 +2336,8 @@ fn ledger_checkpoint_c2sp_security_extension_malleability_and_signature_shadowin
   // Unnormalized checkpoint with unresolved candidates MUST fail closed on serialization
   assert!(matches!(decoded_forged.to_postcard(), Err(IntegrityError::Serialization(_))));
   assert!(matches!(decoded_forged.to_c2sp_note("cordis.example/log"), Err(IntegrityError::Serialization(_))));
-  assert!(serde_json::to_string(&decoded_forged).is_err());
+  let json_err = serde_json::to_string(&decoded_forged).unwrap_err().to_string();
+  assert!(json_err.contains("verify_and_normalize") || json_err.contains("candidate") || json_err.contains("unverified"), "unexpected json serialization error: {json_err}");
 
   // Failed verify_and_normalize leaves checkpoint untouched
   let before_failed_norm = decoded_forged.clone();

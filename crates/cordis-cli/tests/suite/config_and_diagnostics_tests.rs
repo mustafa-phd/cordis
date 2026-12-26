@@ -496,18 +496,7 @@ crate::common::mt_test!(runtime_cli_overrides_beat_prefixed_env_preserve_literal
   wr(&env_path, "CORDIS__ENV_SVC__MODE=from-env-reloaded\nCORDIS__ENV_SVC__ENV_PREFIX=RELOADED_\n");
   assert!(crate::common::wait_notified(&svc_notify, Duration::from_secs(5), || get_f(&rt, "env_prefix") == Some(cfg_val!("RELOADED_"))).await && get_f(&rt, "mode") == Some(cfg_val!("from-cli")));
   wr(&cfg_path, "- id: env_svc\n  name: \"@cordisjs/env\"\n  config:\n    mode: edited-base\n    populate: true\n    env_dir: edited-dir\n");
-  assert!(
-    tokio::time::timeout(Duration::from_secs(5), async {
-      loop {
-        if get_f(&rt, "populate") == Some(cfg_val!(true)) {
-          return true;
-        }
-        tokio::task::yield_now().await;
-      }
-    })
-    .await
-    .unwrap_or(false)
-  );
+  assert!(crate::common::common_async::poll_until_with_nudge(Duration::from_secs(5), Duration::from_millis(10), || get_f(&rt, "populate") == Some(cfg_val!(true)), |_| {}).await);
   assert_eq!((get_f(&rt, "mode"), get_f(&rt, "env_dir")), (Some(cfg_val!("from-cli")), Some(cfg_val!("${UNSET_LITERAL_TOKEN}"))));
   rt.shutdown().await;
   (cfg.watch, cfg.config_overrides) = (false, vec![("env_svc.name".into(), "evil.so".into())]);
@@ -797,7 +786,12 @@ async fn optional_fs_inject_starts_when_absent_confines_when_present_and_fails_c
   let inc2 = Include::start(ctx2.clone(), fs2, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, comps2).await.unwrap();
   inc2.settle().await.unwrap();
   let (inside, outside) = outcomes.lock().unwrap().clone().unwrap();
-  assert!(inside.unwrap() == "inside-sandbox" && outside.is_err());
+  assert_eq!(inside.unwrap(), "inside-sandbox");
+  let outside_err = outside.unwrap_err().to_string();
+  assert!(
+    outside_err.contains("outside") || outside_err.contains("escapes") || outside_err.contains("denied") || outside_err.contains("policy") || outside_err.contains("root"),
+    "expected sandbox confinement error, got: {outside_err}"
+  );
   inc2.dispose().await.unwrap();
   ctx2.fiber().dispose().await.unwrap();
   let ran = Arc::new(AtomicUsize::new(0));

@@ -522,10 +522,10 @@ fn http_host_and_authority_validation_covers_valid_ipv6_and_malformed_cases() {
   assert_eq!(validate_authority_and_host(Some("Example.COM:443"), [b"example.com:443".as_slice()]), Ok(Some("Example.COM:443")));
   assert_eq!(validate_authority_and_host(Some("[::1]:8080"), [b"[::1]:8080".as_slice()]), Ok(Some("[::1]:8080")));
 
-  assert!(validate_authority_and_host(Some("good.example"), [b"evil.example".as_slice()]).is_err());
-  assert!(validate_authority_and_host(Some("example.com:443"), [b"example.com:8443".as_slice()]).is_err());
-  assert!(validate_authority_and_host(None, [b"a.example".as_slice(), b"a.example".as_slice()]).is_err());
-  assert!(validate_authority_and_host(Some("a.example"), [b"a.example".as_slice(), b"b.example".as_slice()]).is_err());
-  assert!(validate_authority_and_host(Some("user@example.com"), core::iter::empty::<&[u8]>()).is_err());
-  assert!(validate_authority_and_host(None, [b"bad/host".as_slice()]).is_err());
+  assert_eq!(validate_authority_and_host(Some("good.example"), [b"evil.example".as_slice()]), Err("conflicting HTTP authority and Host header"));
+  assert_eq!(validate_authority_and_host(Some("example.com:443"), [b"example.com:8443".as_slice()]), Err("conflicting HTTP authority and Host header"));
+  assert_eq!(validate_authority_and_host(None, [b"a.example".as_slice(), b"a.example".as_slice()]), Err("duplicate HTTP Host header"));
+  assert_eq!(validate_authority_and_host(Some("a.example"), [b"a.example".as_slice(), b"b.example".as_slice()]), Err("duplicate HTTP Host header"));
+  assert_eq!(validate_authority_and_host(Some("user@example.com"), core::iter::empty::<&[u8]>()), Err("invalid HTTP authority"));
+  assert_eq!(validate_authority_and_host(None, [b"bad/host".as_slice()]), Err("invalid HTTP Host header"));
 }

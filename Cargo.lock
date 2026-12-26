@@ -596,6 +596,7 @@ dependencies = [
  "serde_urlencoded",
  "tokio",
  "url",
+ "zeroize",
 ]
 
 [[package]]

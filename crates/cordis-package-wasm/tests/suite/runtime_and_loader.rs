@@ -1606,7 +1606,7 @@ async fn fs_rpc_chunked_write_stream_and_read_file_range_above_one_mib() {
   let ab: WriteStreamOpenResponse = rpc_call(&svc, &caller, "write_stream_open", &WriteStreamOpenRequest { path: "ab.bin".into() }).await.unwrap();
   let _: WriteStreamChunkResponse = rpc_call(&svc, &caller, "write_stream_chunk", &WriteStreamChunkRequest { stream_id: ab.stream_id, chunk: vec![0xAA; 1024] }).await.unwrap();
   assert!(rpc_call::<_, WriteStreamAbortResponse>(&svc, &caller, "write_stream_abort", &WriteStreamAbortRequest { stream_id: ab.stream_id }).await.unwrap().aborted);
-  assert!(fs.stat(Url::parse("mem:///sandbox/ab.bin").unwrap()).await.is_err());
+  assert_eq!(fs.stat(Url::parse("mem:///sandbox/ab.bin").unwrap()).await.unwrap_err().code, cordis_fs::FsErrorCode::NotFound);
   assert!(rpc_call::<_, WriteStreamOpenResponse>(&svc, &caller, "write_stream_open", &WriteStreamOpenRequest { path: "../esc".into() }).await.unwrap_err().contains("escapes"));
   assert!(rpc_call::<_, ReadFileRangeResponse>(&svc, &caller, "read_file_range", &ReadFileRangeRequest { path: "../esc".into(), offset: 0, length: 64 }).await.unwrap_err().contains("escapes"));
   assert!(
@@ -1625,7 +1625,7 @@ async fn fs_rpc_chunked_write_stream_and_read_file_range_above_one_mib() {
     opened.push(rpc_call::<_, WriteStreamOpenResponse>(&svc, &caller, "write_stream_open", &WriteStreamOpenRequest { path: format!("s{i}.bin") }).await.unwrap().stream_id);
   }
   assert!(rpc_call::<_, WriteStreamOpenResponse>(&svc, &caller, "write_stream_open", &WriteStreamOpenRequest { path: "s16.bin".into() }).await.unwrap_err().contains("limit"));
-  assert!(fs.stat(Url::parse("mem:///sandbox/s16.bin").unwrap()).await.is_err(), "quota-rejected write_stream_open must not create target file");
+  assert_eq!(fs.stat(Url::parse("mem:///sandbox/s16.bin").unwrap()).await.unwrap_err().code, cordis_fs::FsErrorCode::NotFound, "quota-rejected write_stream_open must not create target file");
   for id in opened {
     let _ = rpc_call::<_, WriteStreamAbortResponse>(&svc, &caller, "write_stream_abort", &WriteStreamAbortRequest { stream_id: id }).await;
   }
@@ -1639,7 +1639,7 @@ async fn fs_rpc_chunked_write_stream_and_read_file_range_above_one_mib() {
   assert!(rpc_call::<_, WriteStreamOpenResponse>(&svc, &plugin_a, "write_stream_open", &WriteStreamOpenRequest { path: "existing.bin".into() }).await.unwrap_err().contains("limit exceeded"));
   assert!(rpc_call::<_, WriteStreamOpenResponse>(&svc, &plugin_a, "write_stream_open", &WriteStreamOpenRequest { path: "blocked.bin".into() }).await.unwrap_err().contains("limit exceeded"));
   assert_eq!(fs.read_bytes(Url::parse("mem:///sandbox/plugin_a/existing.bin").unwrap()).await.unwrap(), b"keep-me");
-  assert!(fs.stat(Url::parse("mem:///sandbox/plugin_a/blocked.bin").unwrap()).await.is_err());
+  assert_eq!(fs.stat(Url::parse("mem:///sandbox/plugin_a/blocked.bin").unwrap()).await.unwrap_err().code, cordis_fs::FsErrorCode::NotFound);
   assert!(
     rpc_call::<_, WriteStreamChunkResponse>(&svc, &plugin_b, "write_stream_chunk", &WriteStreamChunkRequest { stream_id: a_open.stream_id, chunk: b"evil".to_vec() })
       .await
@@ -1669,7 +1669,7 @@ async fn fs_rpc_chunked_write_stream_and_read_file_range_above_one_mib() {
       .contains("cumulative write size")
   );
   assert!(svc.call_with_context(&plugin_cap, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: cap_open.stream_id }).unwrap()).await.unwrap_err().contains("not found"));
-  assert!(fs.stat(Url::parse("mem:///sandbox/plugin_cap/capped.bin").unwrap()).await.is_err());
+  assert_eq!(fs.stat(Url::parse("mem:///sandbox/plugin_cap/capped.bin").unwrap()).await.unwrap_err().code, cordis_fs::FsErrorCode::NotFound);
   fs.mkdir_all(Url::parse("mem:///sandbox/plugin_disp/").unwrap()).await.unwrap();
   let (disp_ctx, captured_ctx) = (Context::new(), Arc::new(Mutex::new(None::<Context>)));
   let cap_slot = Arc::clone(&captured_ctx);
@@ -1692,7 +1692,7 @@ async fn fs_rpc_chunked_write_stream_and_read_file_range_above_one_mib() {
       .contains("not found")
   );
   assert!(svc.call_with_context(&plugin_disp, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: disp_open.stream_id }).unwrap()).await.unwrap_err().contains("not found"));
-  assert!(fs.stat(Url::parse("mem:///sandbox/plugin_disp/abandoned.bin").unwrap()).await.is_err());
+  assert_eq!(fs.stat(Url::parse("mem:///sandbox/plugin_disp/abandoned.bin").unwrap()).await.unwrap_err().code, cordis_fs::FsErrorCode::NotFound);
   let plugin_disp_fresh = WasmRpcCallerContext::for_plugin(404, Arc::new(HashSet::new()), &limits_small).with_fs_root(Some("plugin_disp".into()));
   let reopened: WriteStreamOpenResponse = rpc_call(&svc, &plugin_disp_fresh, "write_stream_open", &WriteStreamOpenRequest { path: "after_dispose.bin".into() }).await.unwrap();
   let _: WriteStreamAbortResponse = rpc_call(&svc, &plugin_disp_fresh, "write_stream_abort", &WriteStreamAbortRequest { stream_id: reopened.stream_id }).await.unwrap();

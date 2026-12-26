@@ -222,11 +222,14 @@ fn provide_ssr_bridge(ctx: &Context) -> Result<(), CoreError> {
     return Ok(());
   }
   let (br, mut head) = (wasm_bridges::SsrBridge::new(), cordis_ssr::RenderHead::new());
-  let hook_br = br.clone();
-  head.register_async_fn(move |info| {
-    let (br, path, title) = (hook_br.clone(), info.path.clone(), info.title.clone());
-    async move { br.collect_head_elements(&path, &title).await.iter().map(|el| cordis_ssr::IntoHtml::into_html(wasm_bridges::ssr::SsrBridge::to_ssr_head_element(el))).collect() }
-  });
+  let (bridge_for_pred, hook_br) = (br.clone(), br.clone());
+  head.register_async_fn_when(
+    move || bridge_for_pred.head_hook_count() > 0,
+    move |info| {
+      let (br, path, title) = (hook_br.clone(), info.path.clone(), info.title.clone());
+      async move { br.collect_head_elements(&path, &title).await.iter().map(|el| cordis_ssr::IntoHtml::into_html(wasm_bridges::ssr::SsrBridge::to_ssr_head_element(el))).collect() }
+    },
+  );
   pn(ctx, "std:ssr", head)?;
   #[cfg(feature = "template")]
   pn(ctx, cordis_template::SERVICE_TEMPLATE_SLOT_RESOLVER, cordis_template::TemplateSlotResolverService::new(Arc::new(SsrBridgeSlotResolver(br.clone()))))?;

@@ -972,7 +972,8 @@ async fn legacy_js_ts_toolchains_are_rejected_and_missing_output_dirs_are_create
   let dir = TestProject::new("sec");
   assert_eq!((PluginToolchain::parse("auto").unwrap(), PluginToolchain::parse("rust").unwrap()), (PluginToolchain::Auto, PluginToolchain::Rust));
   for unknown in ["js", "javascript", "ts", "typescript", "c", "cpp", "go", "python", "node", "deno", "bun", "ruby"] {
-    assert!(PluginToolchain::parse(unknown).is_err());
+    let err = PluginToolchain::parse(unknown).unwrap_err();
+    assert!(err.to_string().contains(unknown) || err.to_string().contains("unsupported") || err.to_string().contains("unknown"), "unexpected toolchain parse error for {unknown}: {err}");
   }
   let rust_dir = dir.path().join("rust-plugin");
   write_minimal_crate(&rust_dir, "p", "");
@@ -983,7 +984,9 @@ async fn legacy_js_ts_toolchains_are_rejected_and_missing_output_dirs_are_create
   dir.write_file("ts-plugin/src/index.ts", "export default {};\n");
   assert_eq!(cordis_cli::detect_plugin_toolchain(&ts_dir), None);
   let nested_out = dir.path().join("missing/nested/out/p.wasm");
-  let _ = build_single_plugin_with_signing_and_env(&rust_spec("rust-dir-test", rust_dir, nested_out.clone(), vec![vec!["cargo".into(), "--version".into()]]), None, None).await;
+  let build_err =
+    build_single_plugin_with_signing_and_env(&rust_spec("rust-dir-test", rust_dir, nested_out.clone(), vec![vec!["cargo".into(), "--version".into()]]), None, None).await.unwrap_err().to_string();
+  assert!(build_err.contains("p.wasm") || build_err.contains("artifact") || build_err.contains("output") || build_err.contains("missing"), "unexpected build error: {build_err}");
   assert!(nested_out.parent().unwrap().is_dir());
 }
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]

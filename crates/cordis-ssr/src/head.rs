@@ -12,6 +12,7 @@ use std::{
   future::Future,
   hash::Hash,
   prelude::v1::*,
+  sync::Arc,
 };
 
 pub const MAX_HEAD_COLLECT_DEPTH: usize = 64;
@@ -332,14 +333,26 @@ impl PageInfo {
 
 type SyncHook = Box<dyn Fn(&PageInfo) -> Vec<Html> + Send + Sync>;
 type AsyncHook = Box<dyn Fn(&PageInfo) -> BoxFuture<'static, Vec<Html>> + Send + Sync>;
+type ActivePredicate = Arc<dyn Fn() -> bool + Send + Sync>;
 
 enum HeadHook {
   Sync(SyncHook),
   Async(AsyncHook),
 }
 
+struct HookEntry {
+  hook: HeadHook,
+  active: Option<ActivePredicate>,
+}
+
+impl HookEntry {
+  fn is_active(&self) -> bool {
+    self.active.as_ref().is_none_or(|pred| pred())
+  }
+}
+
 #[derive(Default)]
-pub struct RenderHead(Vec<HeadHook>);
+pub struct RenderHead(Vec<HookEntry>);
 
 impl RenderHead {
   pub fn new() -> Self {
@@ -348,12 +361,23 @@ impl RenderHead {
   pub fn is_empty(&self) -> bool {
     self.0.is_empty()
   }
+  pub fn has_active_hooks(&self) -> bool {
+    self.0.iter().any(HookEntry::is_active)
+  }
   pub fn register_fn(&mut self, f: impl Fn(&PageInfo) -> Vec<Html> + Send + Sync + 'static) -> &mut Self {
-    self.0.push(HeadHook::Sync(Box::new(f)));
+    self.0.push(HookEntry { hook: HeadHook::Sync(Box::new(f)), active: None });
     self
   }
   pub fn register_async_fn<Fut: Future<Output = Vec<Html>> + Send + 'static>(&mut self, f: impl Fn(&PageInfo) -> Fut + Send + Sync + 'static) -> &mut Self {
-    self.0.push(HeadHook::Async(Box::new(move |info| Box::pin(f(info)))));
+    self.0.push(HookEntry { hook: HeadHook::Async(Box::new(move |info| Box::pin(f(info)))), active: None });
+    self
+  }
+  pub fn register_async_fn_when<P, Fut>(&mut self, active: P, f: impl Fn(&PageInfo) -> Fut + Send + Sync + 'static) -> &mut Self
+  where
+    P: Fn() -> bool + Send + Sync + 'static,
+    Fut: Future<Output = Vec<Html>> + Send + 'static,
+  {
+    self.0.push(HookEntry { hook: HeadHook::Async(Box::new(move |info| Box::pin(f(info)))), active: Some(Arc::new(active)) });
     self
   }
   fn wrap(lang: &'static str, info: &PageInfo, extra: Vec<Html>, mut body: Html) -> Html {
@@ -384,7 +408,9 @@ impl RenderHead {
   pub fn collect(&self, info: &PageInfo) -> Vec<Html> {
     let mut c = HeadCollector::default();
     for e in &self.0 {
-      if let HeadHook::Sync(f) = e {
+      if e.is_active()
+        && let HeadHook::Sync(f) = &e.hook
+      {
         c.extend(f(info));
       }
     }
@@ -401,20 +427,33 @@ impl RenderHead {
       opts.notify_error(&SsrError::Aborted);
       return Err(SsrError::Aborted);
     }
+    let active_mask: Vec<bool> = self.0.iter().map(HookEntry::is_active).collect();
     let futs: Vec<_> = self
       .0
       .iter()
+      .zip(active_mask.iter().copied())
       .enumerate()
-      .filter_map(|(i, e)| match e {
-        HeadHook::Async(h) => {
-          let fut = h(info);
-          Some(await_timeout(async move { Ok(fut.await) }, opts.boundary_timeout, opts.render_timeout, "head hook", i as u64, opts.abort_signal.clone()))
+      .filter_map(|(i, (e, active))| {
+        if !active {
+          return None;
         }
-        HeadHook::Sync(_) => None,
+        match &e.hook {
+          HeadHook::Async(h) => {
+            let fut = h(info);
+            Some(await_timeout(async move { Ok(fut.await) }, opts.boundary_timeout, opts.render_timeout, "head hook", i as u64, opts.abort_signal.clone()))
+          }
+          HeadHook::Sync(_) => None,
+        }
       })
       .collect();
     if futs.is_empty() {
-      return Ok(self.collect(info));
+      let mut c = HeadCollector::default();
+      for (e, active) in self.0.iter().zip(active_mask.iter().copied()) {
+        if active && let HeadHook::Sync(f) = &e.hook {
+          c.extend(f(info));
+        }
+      }
+      return Ok(c.into_nodes_with_root_attrs());
     }
     let results = join_all(futs).await;
     if results.iter().any(|r| matches!(r, Err(SsrError::Aborted))) || opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
@@ -423,8 +462,11 @@ impl RenderHead {
     }
     let mut resolved = results.into_iter();
     let mut c = HeadCollector::default();
-    for e in &self.0 {
-      match e {
+    for (e, active) in self.0.iter().zip(active_mask.iter().copied()) {
+      if !active {
+        continue;
+      }
+      match &e.hook {
         HeadHook::Sync(f) => c.extend(f(info)),
         HeadHook::Async(_) => match resolved.next() {
           Some(Ok(nodes)) => c.extend(nodes),

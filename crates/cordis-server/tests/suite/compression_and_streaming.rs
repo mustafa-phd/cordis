@@ -2265,7 +2265,11 @@ async fn static_files_concurrent_mutations_framing_and_version_reconciliation() 
     let mut tcp = connect_loopback(port).await;
     tcp.write_all(format!("GET /data.txt HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n").as_bytes()).await.unwrap();
     let mut raw = Vec::new();
-    let _ = timed(tcp.read_to_end(&mut raw), "abort").await;
+    match timed(tcp.read_to_end(&mut raw), "abort").await {
+      Ok(_) => {}
+      Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe) => {}
+      Err(e) => panic!("unexpected io error while reading aborted stream: {e}"),
+    }
     assert!(raw[raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4..].len() < initial.len());
   }
   for (init, strip, actions, cl, body, min_r) in [

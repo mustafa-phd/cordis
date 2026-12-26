@@ -352,12 +352,14 @@ async fn byte_bus_rpc_pubsub_capability_denial_and_resource_traps() {
   let delivered: u32 = handle_b.call_service_typed("svc_b", "emit_topic", &EmitRequest { topic: "bus:ping".into(), payload: encode_postcard(&b"hello-bus".to_vec()).unwrap() }).await.unwrap();
   assert_eq!(delivered, 1);
   let received: Vec<(String, Vec<u8>)> = tokio::time::timeout(Duration::from_secs(5), async {
+    let mut tick = tokio::time::interval(Duration::from_millis(2));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
       let batch: Vec<(String, Vec<u8>)> = handle_a.call_service_typed("svc_a", "take_events", &()).await.unwrap();
       if !batch.is_empty() {
         break batch;
       }
-      tokio::task::yield_now().await;
+      tick.tick().await;
     }
   })
   .await
@@ -1030,12 +1032,14 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
   handle.call_service_bytes("sdk_rpc", "subscribe_raw", &encode_postcard("raw:topic").unwrap()).await.unwrap();
   assert_eq!(handle.call_service_typed::<_, u32>("sdk_rpc", "emit_typed", &EmitRequest { topic: "raw:topic".into(), payload: b"raw-hello".to_vec() }).await.unwrap(), 1);
   let received: Vec<(String, Vec<u8>)> = tokio::time::timeout(Duration::from_secs(5), async {
+    let mut tick = tokio::time::interval(Duration::from_millis(2));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
       let batch: Vec<(String, Vec<u8>)> = handle.call_service_typed("sdk_rpc", "take_events", &()).await.unwrap();
       if !batch.is_empty() {
         break batch;
       }
-      tokio::task::yield_now().await;
+      tick.tick().await;
     }
   })
   .await
@@ -1323,13 +1327,29 @@ async fn kv_bridge_store_pagination_cas_batch_ttl_and_zero_arg_guards() {
     &[0x80],                                                       // truncated varint
   ];
   for bad in bad_varints {
-    assert!(env_allow.call_with_context(&host, "get", bad.to_vec()).await.is_err(), "env.get must reject {bad:02x?}");
-    assert!(var_allow.call_with_context(&host, "get", bad.to_vec()).await.is_err(), "variables.get must reject {bad:02x?}");
+    let env_err = env_allow.call_with_context(&host, "get", bad.to_vec()).await.unwrap_err();
+    assert!(
+      env_err.contains("invalid") || env_err.contains("decode") || env_err.contains("varint") || env_err.contains("EOF") || env_err.contains("overlong"),
+      "env.get unexpected error for {bad:02x?}: {env_err}"
+    );
+    let var_err = var_allow.call_with_context(&host, "get", bad.to_vec()).await.unwrap_err();
+    assert!(
+      var_err.contains("invalid") || var_err.contains("decode") || var_err.contains("varint") || var_err.contains("EOF") || var_err.contains("overlong"),
+      "variables.get unexpected error for {bad:02x?}: {var_err}"
+    );
     for method in ["get", "delete", "exists"] {
-      assert!(svc.call_with_context(&host, method, bad.to_vec()).await.is_err(), "kv.{method} must reject bad store varint {bad:02x?}");
+      let store_err = svc.call_with_context(&host, method, bad.to_vec()).await.unwrap_err();
+      assert!(
+        store_err.contains("invalid") || store_err.contains("decode") || store_err.contains("varint") || store_err.contains("EOF") || store_err.contains("overlong"),
+        "kv.{method} unexpected store varint error for {bad:02x?}: {store_err}"
+      );
       let mut bad_key = vec![0x01, b's'];
       bad_key.extend_from_slice(bad);
-      assert!(svc.call_with_context(&host, method, bad_key).await.is_err(), "kv.{method} must reject bad key varint {bad:02x?}");
+      let key_err = svc.call_with_context(&host, method, bad_key).await.unwrap_err();
+      assert!(
+        key_err.contains("invalid") || key_err.contains("decode") || key_err.contains("varint") || key_err.contains("EOF") || key_err.contains("overlong"),
+        "kv.{method} unexpected key varint error for {bad:02x?}: {key_err}"
+      );
     }
   }
 }

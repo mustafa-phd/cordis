@@ -702,7 +702,7 @@ crate::common::mt_test!(http_bridge_enforces_stream_quota_owner_isolation_and_fi
   let scoped_caller = plugin_caller(300, addr, &limits).with_context(captured_ctx.lock().unwrap().clone().unwrap());
   let f1: HttpStreamOpenResponse = rpc_ok(&rpc, &scoped_caller, "stream_open", &open_req).await;
   let _f2: HttpStreamOpenResponse = rpc_ok(&rpc, &scoped_caller, "stream_open", &open_req).await;
-  let _ = rpc_err(&rpc, &scoped_caller, "stream_open", &open_req).await;
+  assert!(rpc_err(&rpc, &scoped_caller, "stream_open", &open_req).await.contains("open HTTP stream limit exceeded"));
   fiber.dispose().await.unwrap();
   let c300 = plugin_caller(300, addr, &limits);
   assert!(rpc_err(&rpc, &c300, "stream_read", &HttpStreamReadRequest { stream_id: f1.stream_id, max_bytes: None }).await.contains("not found or already closed"));
@@ -819,7 +819,8 @@ crate::common::mt_test!(server_bridge_unregister_detaches_disposer_and_reattach_
   }
   assert_eq!(registry.route_count(), 0);
   long_fiber.fiber().dispose().await.unwrap();
-  let _ = rpc_err(&rpc, &pcaller(10, &limits).with_context(long_fiber), "register_route", &RegisterRouteRequest { method: "GET".into(), path: "/dead".into(), event_name: "ev".into() }).await;
+  let dead_err = rpc_err(&rpc, &pcaller(10, &limits).with_context(long_fiber), "register_route", &RegisterRouteRequest { method: "GET".into(), path: "/dead".into(), event_name: "ev".into() }).await;
+  assert!(dead_err.contains("disposed") || dead_err.contains("inactive") || dead_err.contains("cleanup"), "unexpected disposed-fiber route error: {dead_err}");
   assert_eq!(registry.route_count(), 0);
   let server = crate::common::start_loopback_server(&root).await;
   let (fa, fb) = (root.inject(Inject::default(), |_| Ok(EffectOutput::None)).unwrap(), root.inject(Inject::default(), |_| Ok(EffectOutput::None)).unwrap());
@@ -1080,13 +1081,19 @@ async fn timer_bridge_enforces_named_owner_isolation_quotas_and_delay_bounds() {
   let limits = WasmResourceLimits { max_active_timers: 1, min_timer_interval_ms: 10, ..Default::default() };
   let (plugin_a, plugin_b, host) = (WasmRpcCallerContext::for_plugin(1, Arc::clone(&allowed), &limits), WasmRpcCallerContext::for_plugin(2, allowed, &limits), WasmRpcCallerContext::host());
   let named_req = |name: &str, kind: NamedTimerKind, policy: ConflictPolicy| ScheduleNamedTimerRequest { name: name.into(), kind, policy, event_name: "app/tick".into(), payload: vec![] };
-  let _ = rpc_err(&svc, &plugin_a, "schedule", &ScheduleTimerRequest { delay_ms: u64::MAX, repeat: false, event_name: "app/tick".into(), payload: vec![] }).await;
+  let max_delay_err = rpc_err(&svc, &plugin_a, "schedule", &ScheduleTimerRequest { delay_ms: u64::MAX, repeat: false, event_name: "app/tick".into(), payload: vec![] }).await;
+  assert!(max_delay_err.contains("delay") || max_delay_err.contains("exceeds") || max_delay_err.contains("maximum") || max_delay_err.contains("overflow"), "unexpected delay error: {max_delay_err}");
   for req in [
     named_req("bad-to", NamedTimerKind::Timeout { delay_ms: u64::MAX }, ConflictPolicy::Reject),
     named_req("bad-iv", NamedTimerKind::Interval { delay_ms: u64::MAX }, ConflictPolicy::Reject),
     named_req("__anon_cron_99", NamedTimerKind::Interval { delay_ms: 1_000 }, ConflictPolicy::Replace),
   ] {
-    let _ = rpc_err(&svc, &plugin_a, "schedule_named", &req).await;
+    let err = rpc_err(&svc, &plugin_a, "schedule_named", &req).await;
+    assert!(
+      err.contains("delay") || err.contains("reserved") || err.contains("invalid") || err.contains("exceeds") || err.contains("maximum"),
+      "unexpected schedule_named error for {}: {err}",
+      req.name
+    );
   }
   assert!(
     rpc_ok::<_, ScheduleTimerResponse>(&svc, &host, "schedule_cron", &ScheduleCronRequest { expression: "0 * * * * *".into(), utc_offset_secs: 0, event_name: "app/tick".into(), payload: vec![] })
@@ -1096,7 +1103,8 @@ async fn timer_bridge_enforces_named_owner_isolation_quotas_and_delay_bounds() {
   );
   let resp_a: ScheduleTimerResponse = rpc_ok(&svc, &plugin_a, "schedule_named", &named_req("plugin-a-job", NamedTimerKind::Interval { delay_ms: 5_000 }, ConflictPolicy::Reject)).await;
   assert!(resp_a.timer_id > 0);
-  let _ = rpc_err(&svc, &plugin_a, "schedule_named", &named_req("plugin-a-job-2", NamedTimerKind::Interval { delay_ms: 5_000 }, ConflictPolicy::Reject)).await;
+  let quota_err = rpc_err(&svc, &plugin_a, "schedule_named", &named_req("plugin-a-job-2", NamedTimerKind::Interval { delay_ms: 5_000 }, ConflictPolicy::Reject)).await;
+  assert!(quota_err.contains("limit") || quota_err.contains("quota") || quota_err.contains("maximum"), "unexpected timer quota error: {quota_err}");
   let resp_a_rep: ScheduleTimerResponse = rpc_ok(&svc, &plugin_a, "schedule_named", &named_req("plugin-a-job", NamedTimerKind::Interval { delay_ms: 6_000 }, ConflictPolicy::Replace)).await;
   assert_ne!(resp_a_rep.timer_id, resp_a.timer_id);
   assert!(rpc_empty_ok::<ListNamedTimersResponse>(&svc, &plugin_b, "list_named").await.timers.is_empty());
@@ -1104,7 +1112,11 @@ async fn timer_bridge_enforces_named_owner_isolation_quotas_and_delay_bounds() {
   assert!(rpc_ok::<_, GetNamedTimerResponse>(&svc, &plugin_b, "get_named", &lookup_a).await.info.is_none());
   assert!(!rpc_ok::<_, PauseNamedTimerResponse>(&svc, &plugin_b, "pause_named", &lookup_a).await.paused);
   assert!(!rpc_ok::<_, ResumeNamedTimerResponse>(&svc, &plugin_b, "resume_named", &lookup_a).await.resumed);
-  let _ = rpc_err(&svc, &plugin_b, "schedule_named", &named_req("plugin-a-job", NamedTimerKind::Interval { delay_ms: 5_000 }, ConflictPolicy::Replace)).await;
+  let cross_err = rpc_err(&svc, &plugin_b, "schedule_named", &named_req("plugin-a-job", NamedTimerKind::Interval { delay_ms: 5_000 }, ConflictPolicy::Replace)).await;
+  assert!(
+    cross_err.contains("owned") || cross_err.contains("belong") || cross_err.contains("already exists") || cross_err.contains("conflict") || cross_err.contains("duplicate"),
+    "unexpected cross-plugin replace error: {cross_err}"
+  );
   assert!(!rpc_ok::<_, CancelTimerResponse>(&svc, &plugin_b, "cancel_named", &lookup_a).await.cancelled);
   let list_host: ListNamedTimersResponse = rpc_empty_ok(&svc, &host, "list_named").await;
   assert_eq!((list_host.timers.len(), list_host.timers[0].name.as_str()), (1, "plugin-a-job"));
@@ -1118,10 +1130,14 @@ async fn timer_bridge_enforces_named_owner_isolation_quotas_and_delay_bounds() {
   tokio::time::advance(Duration::from_millis(10)).await;
   tokio::time::timeout(Duration::from_secs(2), tick_fired).await.unwrap();
   let drained = tokio::time::timeout(Duration::from_secs(2), async {
-    while !rpc_empty_ok::<ListNamedTimersResponse>(&svc, &plugin_a, "list_named").await.timers.is_empty() {
-      tokio::task::yield_now().await;
+    let mut tick = tokio::time::interval(Duration::from_millis(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+      if rpc_empty_ok::<ListNamedTimersResponse>(&svc, &plugin_a, "list_named").await.timers.is_empty() {
+        return true;
+      }
+      tick.tick().await;
     }
-    true
   })
   .await
   .unwrap_or(false);
@@ -1286,7 +1302,8 @@ async fn timer_bridge_cleans_up_timers_on_plugin_fiber_unload() {
     &ScheduleNamedTimerRequest { name: "unload-job".into(), kind: NamedTimerKind::Interval { delay_ms: 60_000 }, policy: ConflictPolicy::Reject, event_name: "app/tick".into(), payload: vec![] },
   )
   .await;
-  let _ = rpc_err(&svc, &plugin, "schedule", &ScheduleTimerRequest { delay_ms: 60_000, repeat: false, event_name: "app/tick".into(), payload: vec![] }).await;
+  let timer_cap_err = rpc_err(&svc, &plugin, "schedule", &ScheduleTimerRequest { delay_ms: 60_000, repeat: false, event_name: "app/tick".into(), payload: vec![] }).await;
+  assert!(timer_cap_err.contains("limit") || timer_cap_err.contains("quota") || timer_cap_err.contains("maximum"), "unexpected timer limit error: {timer_cap_err}");
   child.fiber().dispose().await.unwrap();
   assert!(rpc_empty_ok::<ListNamedTimersResponse>(&svc, &WasmRpcCallerContext::host(), "list_named").await.timers.is_empty());
   let plugin_fresh = WasmRpcCallerContext::for_plugin(7, allowed, &limits);
@@ -1528,7 +1545,8 @@ async fn timer_bridge_disposal_and_paused_named_timeout_cleanup_deterministic() 
   let (plugin_a, plugin_b) = (WasmRpcCallerContext::for_plugin(20, Arc::clone(&allowed), &tight), WasmRpcCallerContext::for_plugin(21, allowed, &tight));
   rpc_unit(&svc, &plugin_a, "schedule_named", &mk_named("paused-oneshot", NamedTimerKind::Timeout { delay_ms: 40 })).await;
   assert!(rpc_ok::<_, PauseNamedTimerResponse>(&svc, &plugin_a, "pause_named", &NamedTimerRequest { name: "paused-oneshot".into() }).await.paused);
-  let _ = rpc_err(&svc, &plugin_a, "schedule", &mk_sched(1_000, false, "app/tick")).await;
+  let paused_quota_err = rpc_err(&svc, &plugin_a, "schedule", &mk_sched(1_000, false, "app/tick")).await;
+  assert!(paused_quota_err.contains("limit") || paused_quota_err.contains("quota") || paused_quota_err.contains("maximum"), "unexpected paused timer quota error: {paused_quota_err}");
   let s2 = sentinel_notify.notified();
   tokio::pin!(s2);
   s2.as_mut().enable();
@@ -1536,10 +1554,14 @@ async fn timer_bridge_disposal_and_paused_named_timeout_cleanup_deterministic() 
   tokio::time::advance(Duration::from_millis(55)).await;
   tokio::time::timeout(Duration::from_secs(2), s2).await.unwrap();
   let removed = tokio::time::timeout(Duration::from_secs(2), async {
-    while !rpc_empty_ok::<ListNamedTimersResponse>(&svc, &WasmRpcCallerContext::host(), "list_named").await.timers.is_empty() {
-      tokio::task::yield_now().await;
+    let mut tick = tokio::time::interval(Duration::from_millis(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+      if rpc_empty_ok::<ListNamedTimersResponse>(&svc, &WasmRpcCallerContext::host(), "list_named").await.timers.is_empty() {
+        return true;
+      }
+      tick.tick().await;
     }
-    true
   })
   .await
   .unwrap_or(false);
@@ -1921,7 +1943,8 @@ async fn wasm_fs_scope_confines_policy_rejects_symlink_fs_root_and_does_not_cach
   let rpc = fs_rpc_service(base_scope.clone());
   let limits = WasmResourceLimits::default();
   let lazy_caller = pcaller(1, &limits).with_fs_root(Some("swapped_lazy".into()));
-  let _ = rpc_err(&rpc, &lazy_caller, "stat", &cordis_package_sdk::fs::StatRequest { path: "missing.txt".into() }).await;
+  let missing_err = rpc_err(&rpc, &lazy_caller, "stat", &cordis_package_sdk::fs::StatRequest { path: "missing.txt".into() }).await;
+  assert!(missing_err.contains("not found") || missing_err.contains("No such file") || missing_err.contains("missing"), "unexpected missing stat error: {missing_err}");
   symlink(&outside_dir, ws_dir.join("swapped_lazy")).unwrap();
   assert!(rpc_err(&rpc, &lazy_caller, "write_file", &FsWriteFileRequest { path: "pwn.txt".into(), data: b"x".to_vec() }).await.contains("symlink"));
   assert!(!outside_dir.join("pwn.txt").exists());
@@ -2944,9 +2967,10 @@ async fn native_runtime_wasm_fs_service_uses_root_confined_local_fs_and_blocks_s
 
   // Valid leaf symlink, dangling leaf symlink, directory symlink, and recursive/non-recursive mkdir through symlinks are blocked.
   for bad_file in ["sandbox/leaf_escape.txt", "sandbox/dangling_leaf.txt", "sandbox/dir_escape/pwn.txt"] {
+    let wf_err = rpc.call_with_context(&caller, "write_file", encode_postcard(&FsWriteFileRequest { path: bad_file.into(), data: b"PWN".to_vec() }).unwrap()).await.unwrap_err();
     assert!(
-      rpc.call_with_context(&caller, "write_file", encode_postcard(&FsWriteFileRequest { path: bad_file.into(), data: b"PWN".to_vec() }).unwrap()).await.is_err(),
-      "write_file {bad_file} must fail"
+      wf_err.contains("symlink") || wf_err.contains("escapes") || wf_err.contains("outside") || wf_err.contains("denied") || wf_err.contains("loop"),
+      "write_file {bad_file} unexpected error: {wf_err}"
     );
     let stream_res = async {
       let open_raw = rpc.call_with_context(&caller, "write_stream_open", encode_postcard(&cordis_package_sdk::fs::WriteStreamOpenRequest { path: bad_file.into() }).unwrap()).await?;
@@ -2955,13 +2979,18 @@ async fn native_runtime_wasm_fs_service_uses_root_confined_local_fs_and_blocks_s
       rpc.call_with_context(&caller, "write_stream_finish", encode_postcard(&cordis_package_sdk::fs::WriteStreamFinishRequest { stream_id: open.stream_id }).unwrap()).await
     }
     .await;
-    assert!(stream_res.is_err(), "streaming write {bad_file} must fail");
+    let stream_err = stream_res.unwrap_err();
+    assert!(
+      stream_err.contains("symlink") || stream_err.contains("escapes") || stream_err.contains("outside") || stream_err.contains("denied") || stream_err.contains("loop"),
+      "streaming write {bad_file} unexpected error: {stream_err}"
+    );
   }
   for recursive in [false, true] {
     for bad_dir in ["sandbox/dir_escape/nested", "sandbox/dir_escape", "sandbox/dangling_leaf.txt"] {
+      let mkdir_err = rpc.call_with_context(&caller, "mkdir", encode_postcard(&FsMkdirRequest { path: bad_dir.into(), recursive }).unwrap()).await.unwrap_err();
       assert!(
-        rpc.call_with_context(&caller, "mkdir", encode_postcard(&FsMkdirRequest { path: bad_dir.into(), recursive }).unwrap()).await.is_err(),
-        "mkdir(recursive={recursive}) {bad_dir} must fail"
+        mkdir_err.contains("symlink") || mkdir_err.contains("escapes") || mkdir_err.contains("outside") || mkdir_err.contains("denied") || mkdir_err.contains("exists") || mkdir_err.contains("loop"),
+        "mkdir(recursive={recursive}) {bad_dir} unexpected error: {mkdir_err}"
       );
     }
   }
@@ -3082,8 +3111,10 @@ async fn ssr_template_routes_wire_real_wasm_head_hooks_slot_providers_and_restor
   for path in ["/frag", "/frag-stream"] {
     let (st, body) = read_body(&server, path).await;
     assert_eq!(st, 200, "{path}");
-    assert!(body.to_ascii_lowercase().starts_with("<!doctype html>"), "fragment should be wrapped when head hooks return elements ({path}): {body}");
+    assert!(!body.to_ascii_lowercase().starts_with("<!doctype html>"), "partial fragment must remain unwrapped under native Html::Head hoisting ({path}): {body}");
     assert!(body.contains("<meta name=\"description\" content=\"wasm-head &amp; &lt;ok&gt;\">"), "{path}: {body}");
+    assert!(body.contains("<link rel=\"canonical\" href=\"https://example.com/p\">"), "{path}: {body}");
+    assert!(body.contains("href=\"about:blank\"") && !body.contains("javascript:"), "{path}: {body}");
     assert!(body.contains("WASM_BANNER_CONTENT"), "{path}: {body}");
   }
 
