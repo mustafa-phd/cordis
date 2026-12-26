@@ -1,6 +1,6 @@
 use super::{
   FsError, FsResult,
-  path::{FastHashSet, path_prefix_match},
+  path::{FastHashSet, path_prefix_match, with_stack_str},
 };
 
 const MAX_BRACE_DEPTH: usize = 16;
@@ -20,10 +20,7 @@ fn is_simple_ext(suf: &str) -> bool {
 }
 #[inline]
 fn lit_prefix_len(fg: &str) -> usize {
-  if fg.as_bytes().contains(&b'{') {
-    return 0;
-  }
-  fg.as_bytes().iter().position(|&b| matches!(b, b'*' | b'?' | b'[' | b'\\')).unwrap_or(fg.len())
+  if fg.as_bytes().contains(&b'{') { 0 } else { fg.as_bytes().iter().position(|&b| matches!(b, b'*' | b'?' | b'[' | b'\\')).unwrap_or(fg.len()) }
 }
 #[inline]
 fn lit_suffix_start(fg: &str, pre: Option<usize>) -> usize {
@@ -41,7 +38,6 @@ fn static_dir_prefix(fg: &str) -> Option<&str> {
 fn check_cost(cost: usize, orig: &str) -> FsResult<()> {
   if cost > MAX_EXPANDED { Err(FsError::invalid_path(None, format!("glob {orig:?} exceeds cap {MAX_EXPANDED}"))) } else { Ok(()) }
 }
-
 fn any_ancestor_match(path: &str, min_len: usize, mut f: impl FnMut(&str) -> bool) -> bool {
   let mut end = path.len();
   while end >= min_len {
@@ -54,6 +50,11 @@ fn any_ancestor_match(path: &str, min_len: usize, mut f: impl FnMut(&str) -> boo
     }
   }
   false
+}
+#[inline]
+fn insert_masked(set: &mut Option<FastHashSet<String>>, mask: &mut u64, val: String) {
+  *mask |= 1u64 << val.len().min(63);
+  set.get_or_insert_with(FastHashSet::default).insert(val);
 }
 
 #[derive(Debug, Clone)]
@@ -229,22 +230,7 @@ impl GlobMatcher {
     if self.patterns.iter().any(|pat| pat.is_match(n)) {
       return true;
     }
-    if is_dir && self.has_trail_patterns {
-      let nb = n.as_bytes();
-      if nb.len() < 512 {
-        let mut buf = [0u8; 512];
-        buf[..nb.len()].copy_from_slice(nb);
-        buf[nb.len()] = b'/';
-        if let Ok(ws) = std::str::from_utf8(&buf[..nb.len() + 1]) {
-          return self.patterns.iter().any(|pat| pat.trail && pat.is_match(ws));
-        }
-      }
-      let mut ws = String::with_capacity(n.len() + 1);
-      ws.push_str(n);
-      ws.push('/');
-      return self.patterns.iter().any(|pat| pat.trail && pat.is_match(&ws));
-    }
-    false
+    is_dir && self.has_trail_patterns && with_stack_str(&[n, "/"], |ws| self.patterns.iter().any(|pat| pat.trail && pat.is_match(ws)))
   }
   pub(super) fn matches_upward(&self, path: &str) -> bool {
     let n = path.trim_start_matches('/');
@@ -275,16 +261,6 @@ impl GlobMatcher {
     let lit_max = self.literals.as_ref().and_then(|l| l.iter().map(|s| s.trim_end_matches('/').bytes().filter(|&b| b == b'/').count() + 1).max()).unwrap_or(0);
     Some(lit_max.max(self.max_pat_depth))
   }
-  fn push_ext(&mut self, suf: String) {
-    self.record_prune_prefix(None);
-    self.ext_len_mask |= 1u64 << suf.len().min(63);
-    self.ext_set.get_or_insert_with(FastHashSet::default).insert(suf);
-  }
-  fn push_any_depth_dir(&mut self, dir: String) {
-    self.record_prune_prefix(None);
-    self.any_depth_dir_len_mask |= 1u64 << dir.len().min(63);
-    self.any_depth_dirs.get_or_insert_with(FastHashSet::default).insert(dir);
-  }
   fn push_raw(&mut self, raw: &str, braces: bool) -> FsResult<()> {
     let t = raw.trim_start_matches('/');
     if t.is_empty() {
@@ -294,14 +270,16 @@ impl GlobMatcher {
       self.cost = self.cost.saturating_add(t.len());
       check_cost(self.cost, raw)?;
       self.unbounded_depth = true;
-      self.push_ext(suf.to_owned());
+      self.record_prune_prefix(None);
+      insert_masked(&mut self.ext_set, &mut self.ext_len_mask, suf.to_owned());
       return Ok(());
     }
     if let Some(dir) = t.strip_prefix("**/").and_then(|r| r.strip_suffix("/**")).filter(|d| is_plain_segment(d)) {
       self.cost = self.cost.saturating_add(t.len());
       check_cost(self.cost, raw)?;
       self.unbounded_depth = true;
-      self.push_any_depth_dir(dir.to_owned());
+      self.record_prune_prefix(None);
+      insert_masked(&mut self.any_depth_dirs, &mut self.any_depth_dir_len_mask, dir.to_owned());
       return Ok(());
     }
     match scan_glob(t, raw, braces, &mut self.cost)? {
@@ -323,9 +301,8 @@ impl GlobMatcher {
           && let Some(expanded) = try_expand_any_depth_exts(&fg)
         {
           self.unbounded_depth = true;
-          for suf in expanded {
-            self.push_ext(suf);
-          }
+          self.record_prune_prefix(None);
+          expanded.into_iter().for_each(|suf| insert_masked(&mut self.ext_set, &mut self.ext_len_mask, suf));
           return Ok(());
         }
         let Some(pat) = GlobPattern::compile(fg, pre, trail) else {

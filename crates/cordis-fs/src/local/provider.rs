@@ -1,7 +1,7 @@
 use super::{
   atomic::{commit_atomic_temp, flush_file, open_atomic_temp},
-  confinement::{ConfinedRoot, RootCache, Target, new_root_cache, resolve_realpath_sync},
-  io_util::{Op, assert_file, denied, io_err, ms_to_system_time, not_dir, to_entry_owned, to_path, to_version},
+  confinement::{ConfinedRoot, RootCache, Target, clean_rel_cow, get_or_open_root, resolve_realpath_sync},
+  io_util::{Op, assert_file, denied, err_for, io_err, is_escape_err, ms_to_system_time, not_dir, to_entry, to_entry_owned, to_path, to_path_cow, to_version},
   ops::{
     LocalFileHandle, LocalWalkState, READDIR_BATCH, batched_stream, copy_sync, ensure_dir_stats, hard_link_sync, initial_read_len, mkdir_sync, open_for_write, open_local, read_chunk_std,
     read_dir_batch, read_link_sync, read_to_eof_std, rename_sync, resolve_and_open_with_root, resolve_and_stat_with_root, spawn_fs, stat_sync, stream_from_file, stream_write_chunks, symlink_sync,
@@ -37,7 +37,7 @@ impl std::fmt::Debug for LocalFs {
 }
 impl Default for LocalFs {
   fn default() -> Self {
-    Self { roots: Arc::new(new_root_cache()) }
+    Self { roots: Arc::new(RootCache::new()) }
   }
 }
 impl LocalFs {
@@ -134,10 +134,9 @@ impl FsProvider for LocalFs {
   }
   fn read_bytes(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<Vec<u8>>> {
     self.spawn_with(ctx, move |ctx, roots| {
-      let (p, t) = super::io_util::to_path_cow(&url)?;
+      let (p, t) = to_path_cow(&url)?;
       assert_file(t, &url)?;
-      let e = super::io_util::to_entry(&p);
-      let (mut sf, meta) = open_local(&e, ctx.primary_root(), Some(&roots), &url, Op::Read, SafeOpenOptions::read_only(), None)?;
+      let (mut sf, meta) = open_local(&to_entry(&p), ctx.primary_root(), Some(&roots), &url, Op::Read, SafeOpenOptions::read_only(), None)?;
       read_to_eof_std(&mut sf, meta.len(), &url)
     })
   }
@@ -173,7 +172,7 @@ impl FsProvider for LocalFs {
       return Box::pin(std::future::ready(Err(e)));
     }
     self.spawn_with(ctx, move |ctx, roots| {
-      let (p, t) = super::io_util::to_path_cow(&url)?;
+      let (p, t) = to_path_cow(&url)?;
       assert_file(t, &url)?;
       if opts.atomic {
         let (gf, target) = open_atomic_temp(&p, ctx.primary_root(), Some(&roots), &url, &opts)?;
@@ -303,28 +302,26 @@ impl FsProvider for LocalFs {
   }
   fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
     self.spawn_with(ctx, move |ctx, roots| {
-      let (p, t) = super::io_util::to_path_cow(&url)?;
-      let e = super::io_util::to_entry(&p);
-      stat_sync(&e, ctx.primary_root(), Some(&roots), follow, t, &url)
+      let (p, t) = to_path_cow(&url)?;
+      stat_sync(&to_entry(&p), ctx.primary_root(), Some(&roots), follow, t, &url)
     })
   }
   fn readdir(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<DirEntryStream>> {
     let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
     Box::pin(async move {
       let (first, cont, url) = spawn_fs(move || {
-        let (p, _) = super::io_util::to_path_cow(&url)?;
-        let entry = super::io_util::to_entry(&p);
+        let (p, _) = to_path_cow(&url)?;
+        let entry = to_entry(&p);
         if let Some(rp) = ctx.primary_root()
-          && let Ok(rel) = super::confinement::clean_rel_cow(rp, &entry, &url)
-          && let Ok(vd) = super::confinement::get_or_open_root(Some(&roots), rp, &url, Op::Other)
+          && let Ok(rel) = clean_rel_cow(rp, &entry, &url)
+          && let Ok(vd) = get_or_open_root(Some(&roots), rp, &url, Op::Other)
         {
-          let fast = if rel.as_os_str().is_empty() { vd.dir.entries() } else { vd.dir.read_dir(&*rel) };
-          match fast {
+          match if rel.as_os_str().is_empty() { vd.dir.entries() } else { vd.dir.read_dir(&*rel) } {
             Ok(mut iter) => {
               let (first, done) = read_dir_batch(&mut iter, true, &url, READDIR_BATCH);
               return Ok((first, (!done).then_some((iter, true)), url));
             }
-            Err(e) if !super::io_util::is_escape_err(&e) => return Err(super::io_util::err_for(true, e, &url, Op::Other)),
+            Err(e) if !is_escape_err(&e) => return Err(err_for(true, e, &url, Op::Other)),
             Err(_) => {}
           }
         }
@@ -361,9 +358,9 @@ impl FsProvider for LocalFs {
       return Box::pin(std::future::ready(Err(e)));
     }
     self.spawn_with(ctx, move |ctx, roots| {
-      let (p, t) = super::io_util::to_path_cow(&url)?;
+      let (p, t) = to_path_cow(&url)?;
       assert_file(t, &url)?;
-      let e = super::io_util::to_entry(&p);
+      let e = to_entry(&p);
       let op = if opts.wants_write() { Op::Mut } else { Op::Read };
       let no_im = opts.if_match.is_none();
       let spec = SafeOpenOptions {

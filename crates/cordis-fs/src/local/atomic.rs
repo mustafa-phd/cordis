@@ -110,13 +110,10 @@ pub(super) fn open_atomic_temp(path: &Path, root: Option<&Path>, cache: Option<&
           } else {
             let (rr, _, leaf_meta, par_dir) = vd.resolve_rel_with_parent(&rel, false, url, false).map_err(&map_miss)?;
             let leaf = rr.file_name().ok_or_else(|| is_dir_err(url))?.to_os_string();
-            let pr = rr.parent().unwrap_or_else(|| Path::new(""));
-            let h = if let Some(d) = par_dir {
-              CapHandle::Owned(d)
-            } else if pr.as_os_str().is_empty() {
-              CapHandle::Cached(Arc::clone(&vd))
-            } else {
-              CapHandle::Owned(vd.dir.open_dir(pr).map_err(|e| map_miss(err_for(true, e, url, Op::Mut)))?)
+            let h = match (par_dir, rr.parent()) {
+              (Some(d), _) => CapHandle::Owned(d),
+              (None, Some(pr)) if !pr.as_os_str().is_empty() => CapHandle::Owned(vd.dir.open_dir(pr).map_err(|e| map_miss(err_for(true, e, url, Op::Mut)))?),
+              _ => CapHandle::Cached(Arc::clone(&vd)),
             };
             pre_existing = Some(leaf_meta.as_ref().map(cap_to_stats));
             (h, leaf)
@@ -147,13 +144,10 @@ pub(super) fn open_atomic_temp(path: &Path, root: Option<&Path>, cache: Option<&
   let cap_o = SafeOpenOptions { mode: target_mode, ..SafeOpenOptions::write_create_new() }.to_cap_options(false);
   let (temp_name, f) = retry_temp_alloc(|| {
     let name = next_temp_name(&leaf.to_string_lossy());
-    match parent_handle.open_with(&name, &cap_o) {
-      Ok(f) => Ok((name, f.into_std())),
-      Err(e) => {
-        let retry = e.kind() == ErrorKind::AlreadyExists;
-        Err((err_for(is_conf, e, url, Op::Mut), retry))
-      }
-    }
+    parent_handle.open_with(&name, &cap_o).map(|f| (name, f.into_std())).map_err(|e| {
+      let retry = e.kind() == ErrorKind::AlreadyExists;
+      (err_for(is_conf, e, url, Op::Mut), retry)
+    })
   })?;
   let guard = Arc::new(TempFileGuard { parent: parent_handle, temp_name, committed: AtomicBool::new(false) });
   let gf = GuardedFile { file: f, _guard: Arc::clone(&guard) };
@@ -189,15 +183,11 @@ pub(super) fn commit_atomic_temp(mut gf: GuardedFile, tail: &[u8], target: Atomi
     return Ok(());
   }
   retry_on_busy(
-    || match pdir.rename(&target.guard.temp_name, pdir, &target.leaf) {
-      Ok(()) => {
-        target.guard.committed.store(true, Ordering::Release);
-        Ok(())
-      }
-      Err(e) => {
+    || {
+      pdir.rename(&target.guard.temp_name, pdir, &target.leaf).map(|()| target.guard.committed.store(true, Ordering::Release)).map_err(|e| {
         let retry = classify_io(&e, Op::DirMut) == FsErrorCode::Busy;
-        Err((err_for(is_conf, e, url, Op::DirMut), retry))
-      }
+        (err_for(is_conf, e, url, Op::DirMut), retry)
+      })
     },
     |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
   )

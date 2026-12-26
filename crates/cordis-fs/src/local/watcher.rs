@@ -123,8 +123,10 @@ impl KnownDirs {
   fn contains(&self, p: &Path) -> bool {
     self.entries.contains_key(p)
   }
-  fn compact(&mut self) {
-    self.order.retain(|(seq, p)| self.entries.get(p) == Some(seq));
+  fn maybe_compact(&mut self) {
+    if self.order.len() > self.entries.len() * 2 + 256 {
+      self.order.retain(|(seq, p)| self.entries.get(p) == Some(seq));
+    }
   }
   fn insert(&mut self, p: PathBuf) -> bool {
     if self.cap == 0 {
@@ -135,9 +137,7 @@ impl KnownDirs {
     if let Some(cur) = self.entries.get_mut(&p) {
       *cur = seq;
       self.order.push_back((seq, p));
-      if self.order.len() > self.entries.len() * 2 + 256 {
-        self.compact();
-      }
+      self.maybe_compact();
       return false;
     }
     while self.entries.len() >= self.cap {
@@ -148,18 +148,16 @@ impl KnownDirs {
     }
     self.entries.insert(p.clone(), seq);
     self.order.push_back((seq, p));
-    if self.order.len() > self.entries.len() * 2 + 256 {
-      self.compact();
-    }
+    self.maybe_compact();
     true
   }
   fn remove_subtree(&mut self, prefix: &Path) -> Vec<PathBuf> {
     let keys: Vec<PathBuf> = self.entries.range(prefix.to_path_buf()..).take_while(|(k, _)| k.starts_with(prefix)).map(|(k, _)| k.clone()).collect();
-    for k in &keys {
+    keys.iter().for_each(|k| {
       self.entries.remove(k);
-    }
-    if !keys.is_empty() && self.order.len() > self.entries.len() * 2 + 256 {
-      self.compact();
+    });
+    if !keys.is_empty() {
+      self.maybe_compact();
     }
     keys
   }
@@ -193,9 +191,6 @@ impl Worker {
   fn filter_ok(&self, cand: &Path, is_dir: bool) -> bool {
     self.is_file || self.filter.as_ref().is_none_or(|f| self.rel_str(cand).is_some_and(|rel| !rel.is_empty() && f.matches(&rel, is_dir)))
   }
-  fn compact_debounce_queue(&mut self) {
-    self.debounce_queue.retain(|(_, p, seq)| self.pending.get(p).is_some_and(|&(_, cur)| cur == *seq));
-  }
   fn next_debounce_deadline(&mut self) -> Option<Instant> {
     while let Some((due, p, seq)) = self.debounce_queue.front() {
       if self.pending.get(p).is_some_and(|&(_, cur)| cur == *seq) {
@@ -217,20 +212,18 @@ impl Worker {
   }
   fn push(&mut self, w: &Watcher, path: PathBuf, kind: WatchEventKind, now: Instant) {
     if self.debounce.is_zero() || (self.pending.len() >= MAX_DEBOUNCE_PENDING && !self.pending.contains_key(&path)) {
-      emit_one(w, &path, kind);
+      return emit_one(w, &path, kind);
+    }
+    self.next_gen = self.next_gen.wrapping_add(1);
+    let seq = self.next_gen;
+    if let Some((pk, pg)) = self.pending.get_mut(&path) {
+      (*pk, *pg) = (merge_event_kind(*pk, kind), seq);
     } else {
-      self.next_gen = self.next_gen.wrapping_add(1);
-      let seq = self.next_gen;
-      let due = now + self.debounce;
-      if let Some((pk, pg)) = self.pending.get_mut(&path) {
-        (*pk, *pg) = (merge_event_kind(*pk, kind), seq);
-      } else {
-        self.pending.insert(path.clone(), (kind, seq));
-      }
-      self.debounce_queue.push_back((due, path, seq));
-      if self.debounce_queue.len() > self.pending.len() * 2 + 256 {
-        self.compact_debounce_queue();
-      }
+      self.pending.insert(path.clone(), (kind, seq));
+    }
+    self.debounce_queue.push_back((now + self.debounce, path, seq));
+    if self.debounce_queue.len() > self.pending.len() * 2 + 256 {
+      self.debounce_queue.retain(|(_, p, seq)| self.pending.get(p).is_some_and(|&(_, cur)| cur == *seq));
     }
   }
   fn rel_depth(&self, p: &Path) -> usize {

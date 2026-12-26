@@ -80,13 +80,13 @@ pub(crate) fn fserr(code: FsErrorCode, url: &Url, msg: impl Into<String>) -> FsE
   FsError::new(code, Some(url.clone()), msg)
 }
 pub(crate) fn inv_path(url: &Url, msg: impl Into<String>) -> FsError {
-  FsError::invalid_path(Some(url.clone()), msg)
+  fserr(FsErrorCode::InvalidPath, url, msg)
 }
 pub(crate) fn denied(url: &Url, msg: impl Into<String>) -> FsError {
-  FsError::intercept_denied(Some(url.clone()), msg)
+  fserr(FsErrorCode::InterceptDenied, url, msg)
 }
 pub(crate) fn not_sup(url: &Url, msg: impl Into<String>) -> FsError {
-  FsError::not_supported(Some(url.clone()), msg)
+  fserr(FsErrorCode::NotSupported, url, msg)
 }
 pub(crate) fn ensure(ok: bool, err: impl FnOnce() -> FsError) -> FsResult<()> {
   if ok { Ok(()) } else { Err(err()) }

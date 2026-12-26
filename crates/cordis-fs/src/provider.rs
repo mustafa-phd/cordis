@@ -26,10 +26,11 @@ impl OpContext {
     Self { primary: None, secondary: None }
   }
   pub fn confined(root: impl Into<PathBuf>) -> Self {
-    Self { primary: Some(Arc::from(root.into().into_boxed_path())), secondary: None }
+    Self::confined_pair(Some(root.into()), None)
   }
   pub fn confined_pair(primary: impl Into<Option<PathBuf>>, secondary: impl Into<Option<PathBuf>>) -> Self {
-    Self { primary: primary.into().map(|p| Arc::from(p.into_boxed_path())), secondary: secondary.into().map(|p| Arc::from(p.into_boxed_path())) }
+    let arc = |o: Option<PathBuf>| o.map(|p| Arc::from(p.into_boxed_path()));
+    Self { primary: arc(primary.into()), secondary: arc(secondary.into()) }
   }
   pub(super) fn from_arcs(primary: Option<Arc<Path>>, secondary: Option<Arc<Path>>) -> Self {
     Self { primary, secondary }
