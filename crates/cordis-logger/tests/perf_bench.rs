@@ -37,6 +37,9 @@ fn ascii_msg() -> Arc<Message> {
       ("req_id".into(), LogValue::from("req-0192837465")),
       ("status".into(), LogValue::Int(200)),
     ])),
+    trace_id: None,
+    span_id: None,
+    trace_flags: 0,
   })
 }
 
@@ -49,6 +52,9 @@ fn escaped_msg() -> Arc<Message> {
     level: LoggerLevel::Warn.as_u8(),
     args: vec![LogValue::from("line1\r\n\"quoted\" \\path\\ \x1b[31m\u{0085}\u{009B}2J\u{202E}rtl café 日本語"), LogValue::Int(-42)],
     bindings: Bindings::from(BTreeMap::from([("k\u{0080}ey".into(), LogValue::from("v\u{2066}al\n2")), ("plain".into(), LogValue::from("ascii"))])),
+    trace_id: None,
+    span_id: None,
+    trace_flags: 0,
   })
 }
 
