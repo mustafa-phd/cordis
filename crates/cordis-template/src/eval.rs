@@ -26,7 +26,7 @@ fn is_compound_val(v: &FastVal<'_, '_>) -> bool {
   matches!(v.as_tv(), Some(TemplateValue::List(_) | TemplateValue::Map(_)))
 }
 
-pub(crate) fn format_compound_into(root: &TemplateValue, out: &mut String, budget: &mut VmBudget, sp: SourceSpan) -> Result<(), TemplateError> {
+fn format_compound_into(root: &TemplateValue, out: &mut String, budget: &mut VmBudget, sp: SourceSpan) -> Result<(), TemplateError> {
   enum Frame<'a> {
     Val(&'a TemplateValue, usize),
     Sep(&'static str),
@@ -398,16 +398,17 @@ impl<'a, 'e> EvalEnv<'a, 'e> {
     EvalEnv { props: self.props, prop_schema: self.prop_schema, slots: SlotsView::Table(slots) }
   }
   #[inline]
-  pub(crate) fn get_prop(&self, name: &str) -> Option<&'a TemplateValue> {
+  fn get_prop(&self, name: &str) -> Option<&'a TemplateValue> {
     self.props.get(name).or_else(|| self.prop_schema.and_then(|s| s.get(name)?.as_ref()))
   }
   #[inline]
-  pub(crate) fn get_prop_by_id(&self, prop_id: u32, prog: &ExecProgram) -> Option<&'a TemplateValue> {
+  fn get_prop_by_id(&self, prop_id: u32, prog: &ExecProgram) -> Option<&'a TemplateValue> {
     if let Props::Mapped(mp) = self.props {
       if let Some(&src) = mp.map.get(prop_id as usize)
         && src != u16::MAX
+        && let Some(v) = mp.vals.get(src as usize)
       {
-        return Some(mp.vals[src as usize].as_ref());
+        return Some(v.as_ref());
       }
       return self.prop_schema.and_then(|s| s.get(prog.prop_name(prop_id))?.as_ref());
     }
@@ -417,7 +418,7 @@ impl<'a, 'e> EvalEnv<'a, 'e> {
   pub(crate) fn get_prop_field(&self, prop_id: u32, prog: &ExecProgram, check_props_key: bool) -> (Option<&'a TemplateValue>, bool) {
     if check_props_key {
       match (self.props, self.prop_schema) {
-        (Props::Mapped(mp), None) => return (mp.map.get(prop_id as usize).copied().filter(|&s| s != u16::MAX).map(|s| mp.vals[s as usize].as_ref()), false),
+        (Props::Mapped(mp), None) => return (mp.map.get(prop_id as usize).copied().filter(|&s| s != u16::MAX).and_then(|s| mp.vals.get(s as usize).map(Cow::as_ref)), false),
         (Props::Single(k, v), None) if k != "props" => return ((k == prog.prop_name(prop_id)).then_some(v), false),
         _ => {
           if let Some(pv) = self.get_prop("props") {
@@ -485,7 +486,7 @@ pub(crate) enum FastVal<'a, 'e> {
 }
 impl<'a, 'e> FastVal<'a, 'e> {
   #[inline]
-  pub(crate) fn from_borrowed(v: &'a TemplateValue) -> Self {
+  fn from_borrowed(v: &'a TemplateValue) -> Self {
     Self::from_ref(v, Self::Borrowed)
   }
   #[inline]

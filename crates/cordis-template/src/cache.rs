@@ -948,7 +948,7 @@ impl TemplateCache {
     if let Some((rid, rpath, rtpl)) = root {
       let mut has_host_call = rtpl.summary_flags().0;
       if rtpl.imports.is_empty() {
-        return Ok((ResolvedGraph { components: Arc::clone(&EMPTY_COMPONENTS), scoped: Arc::new(ScopedComponents::with_root(Some(rpath))) }, has_host_call));
+        return Ok((ResolvedGraph { components: Arc::clone(&EMPTY_COMPONENTS), scoped: Arc::new(ScopedComponents::with_root(Some(rpath), Some(rtpl.hash))) }, has_host_call));
       }
       let n = rtpl.imports.len();
       let (mut by_path, mut flat, mut local) = (HashMap::with_capacity(1), ComponentLibrary::with_capacity(n), HashMap::with_capacity(n));
@@ -999,7 +999,7 @@ impl TemplateCache {
           }
         }
       }
-      return Ok((ResolvedGraph { components: Arc::new(flat), scoped: Arc::new(ScopedComponents::from_parts(Some(rpath), by_path, hash_to_path, flat_paths)) }, has_host_call));
+      return Ok((ResolvedGraph { components: Arc::new(flat), scoped: Arc::new(ScopedComponents::from_parts(Some(rpath), Some(rtpl.hash), by_path, hash_to_path, flat_paths)) }, has_host_call));
     }
     let (mut by_path, mut hash_to_path, mut flat, mut flat_paths) = (HashMap::new(), HashMap::new(), ComponentLibrary::new(), HashMap::new());
     let (mut seen, mut queue) = (HashSet::new(), VecDeque::new());
@@ -1028,7 +1028,7 @@ impl TemplateCache {
         by_path.insert(cur_path, local);
       }
     }
-    Ok((ResolvedGraph { components: Arc::new(flat), scoped: Arc::new(ScopedComponents::from_parts(None, by_path, hash_to_path, flat_paths)) }, false))
+    Ok((ResolvedGraph { components: Arc::new(flat), scoped: Arc::new(ScopedComponents::from_parts(None, None, by_path, hash_to_path, flat_paths)) }, false))
   }
   pub(crate) fn resolved_cache(&self) -> Arc<ResolvedCache> {
     Arc::clone(&self.resolved)

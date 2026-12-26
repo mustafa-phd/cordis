@@ -11,7 +11,7 @@ use std::task::{Context, Poll};
 use cordis_core::lock;
 use cordis_integrity::Blake3Hash;
 use cordis_ssr::{
-  ErrorMode, FALLBACK, Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, TemplateValue, fragment, h, is_blocked_fragment_id, is_dom_id_attr, is_event_handler_attr,
+  AbortSignal, ErrorMode, FALLBACK, Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, TemplateValue, fragment, h, is_blocked_fragment_id, is_dom_id_attr, is_event_handler_attr,
   is_reserved_cordis_attr, is_safe_css, is_srcdoc_attr, is_srcset_attr, is_url_attr, raw, render_stream_with_options, render_to_string_with_options, try_suspense_with_fallback,
   visit_sanitized_srcset_attr, visit_sanitized_url_attr, write_escaped_attr, write_escaped_text,
 };
@@ -123,24 +123,30 @@ static EMPTY_FLAT_PATHS: LazyLock<Arc<FlatPaths>> = LazyLock::new(|| Arc::new(Ha
 #[derive(Clone, Default)]
 pub(crate) struct ScopedComponents {
   root: Option<Arc<Path>>,
+  root_hash: Option<Blake3Hash>,
   by_path: Arc<ScopedByPath>,
   hash_to_path: HashPathMap,
   flat_paths: Arc<FlatPaths>,
 }
 impl ScopedComponents {
-  pub(crate) fn with_root(root: Option<Arc<Path>>) -> Self {
-    Self { root, by_path: Arc::clone(&EMPTY_BY_PATH), hash_to_path: HashPathMap { base: Arc::clone(&EMPTY_HASH_PATH), delta: None }, flat_paths: Arc::clone(&EMPTY_FLAT_PATHS) }
+  pub(crate) fn with_root(root: Option<Arc<Path>>, root_hash: Option<Blake3Hash>) -> Self {
+    Self { root, root_hash, by_path: Arc::clone(&EMPTY_BY_PATH), hash_to_path: HashPathMap { base: Arc::clone(&EMPTY_HASH_PATH), delta: None }, flat_paths: Arc::clone(&EMPTY_FLAT_PATHS) }
   }
-  pub(crate) fn from_parts(root: Option<Arc<Path>>, by_path: ScopedByPath, hash_to_path: HashPathTable, flat_paths: FlatPaths) -> Self {
+  pub(crate) fn from_parts(root: Option<Arc<Path>>, root_hash: Option<Blake3Hash>, by_path: ScopedByPath, hash_to_path: HashPathTable, flat_paths: FlatPaths) -> Self {
     Self {
       root,
+      root_hash,
       by_path: if by_path.is_empty() { Arc::clone(&EMPTY_BY_PATH) } else { Arc::new(by_path) },
       hash_to_path: HashPathMap { base: if hash_to_path.is_empty() { Arc::clone(&EMPTY_HASH_PATH) } else { Arc::new(hash_to_path) }, delta: None },
       flat_paths: if flat_paths.is_empty() { Arc::clone(&EMPTY_FLAT_PATHS) } else { Arc::new(flat_paths) },
     }
   }
   pub(crate) fn with_patched_hash_paths(&self, updates: impl IntoIterator<Item = (Blake3Hash, Option<Option<Arc<Path>>>)>) -> Self {
-    Self { root: None, by_path: Arc::clone(&self.by_path), hash_to_path: self.hash_to_path.with_patched(updates), flat_paths: Arc::clone(&self.flat_paths) }
+    Self { root: None, root_hash: None, by_path: Arc::clone(&self.by_path), hash_to_path: self.hash_to_path.with_patched(updates), flat_paths: Arc::clone(&self.flat_paths) }
+  }
+  #[inline]
+  fn matches_root(&self, tpl: &CompiledTemplate) -> bool {
+    self.root_hash.is_none_or(|h| h == tpl.hash)
   }
   #[inline]
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
@@ -175,6 +181,7 @@ pub struct RenderContext {
   pub async_slots: HashMap<String, AsyncSlotProducer>,
   scoped_components: Option<Arc<ScopedComponents>>,
   resolved_plan: Option<Arc<ResolvedPlan>>,
+  base_components: Option<Arc<ComponentLibrary>>,
   cancel: Option<Arc<AtomicBool>>,
 }
 impl Default for RenderContext {
@@ -206,11 +213,15 @@ impl RenderContext {
     self
   }
   pub(crate) fn with_resolved_plan(mut self, plan: Option<Arc<ResolvedPlan>>) -> Self {
+    if plan.is_some() && self.base_components.is_none() {
+      self.base_components = Some(Arc::clone(&self.components));
+    }
     self.resolved_plan = plan;
     self
   }
   pub(crate) fn from_parts(components: Arc<ComponentLibrary>, hosts: Arc<HostRegistry>, limits: VmLimits, options: RenderOptions, scoped_components: Option<Arc<ScopedComponents>>) -> Self {
-    Self { components, hosts, limits, options, max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH, async_slots: HashMap::new(), scoped_components, resolved_plan: None, cancel: None }
+    let base_components = scoped_components.as_ref().map(|_| Arc::clone(&components));
+    Self { components, hosts, limits, options, max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH, async_slots: HashMap::new(), scoped_components, resolved_plan: None, base_components, cancel: None }
   }
 }
 
@@ -700,22 +711,36 @@ pub(crate) struct EvalCtx<'a> {
   async_slots: Option<&'a HashMap<String, AsyncSlotProducer>>,
   scoped_components: Option<&'a ScopedComponents>,
   resolved_plan: Option<&'a ResolvedPlan>,
+  components_overridden: bool,
   cancel: Option<&'a Arc<AtomicBool>>,
 }
 impl<'a> EvalCtx<'a> {
   pub(crate) fn new(components: &'a ComponentLibrary, hosts: &'a HostRegistry, limits: VmLimits, max_component_depth: usize, max_output_bytes: Option<usize>, scope: EvalScope<'a>) -> Self {
-    Self { components, hosts, limits, max_component_depth, max_output_bytes, async_slots: None, scoped_components: scope.scoped_components, resolved_plan: scope.resolved_plan, cancel: scope.cancel }
+    Self {
+      components,
+      hosts,
+      limits,
+      max_component_depth,
+      max_output_bytes,
+      async_slots: None,
+      scoped_components: scope.scoped_components,
+      resolved_plan: scope.resolved_plan,
+      components_overridden: false,
+      cancel: scope.cancel,
+    }
   }
   fn from_render_context(ctx: &'a RenderContext) -> Self {
+    let components_overridden = ctx.base_components.as_ref().is_some_and(|base| !Arc::ptr_eq(base, &ctx.components));
     Self {
       async_slots: Some(&ctx.async_slots),
+      components_overridden,
       ..Self::new(
         &ctx.components,
         &ctx.hosts,
         ctx.limits,
         ctx.max_component_depth,
         ctx.options.max_output_bytes,
-        EvalScope { scoped_components: ctx.scoped_components.as_deref(), resolved_plan: ctx.resolved_plan.as_deref(), cancel: ctx.cancel.as_ref() },
+        EvalScope { scoped_components: ctx.scoped_components.as_deref(), resolved_plan: (!components_overridden).then_some(ctx.resolved_plan.as_deref()).flatten(), cancel: ctx.cancel.as_ref() },
       )
     }
   }
@@ -1283,15 +1308,19 @@ impl<'a> Eval<'a> {
     &mut self, prog: &ExecProgram, idx: u32, scope: FrameScope<'_>, allow_flat: bool, name: &str, comp_props: &[(StrSpan, FastPropArg)], has_dup_props: bool, has_props_key: bool,
     inline_map_buf: &mut [u16; 8],
   ) -> Result<(ChildTarget<'a>, u8), TemplateError> {
-    let (child_path, child) = self
-      .ctx
-      .scoped_components
-      .zip(scope.path)
-      .and_then(|(sc, p)| sc.by_path.get(p))
-      .and_then(|m| m.get(name))
-      .map(|(dp, dt)| (Some(dp.as_ref()), dt.as_ref()))
-      .or_else(|| allow_flat.then(|| self.ctx.components.get(name).map(|dt| (self.ctx.scoped_components.and_then(|s| s.resolve_fallback(name, &dt.hash).map(Arc::as_ref)), dt.as_ref()))).flatten())
-      .ok_or_else(|| TemplateError::Render(format!("component `<{name}>` is not registered")))?;
+    let (child_path, child) = if allow_flat && self.ctx.components_overridden {
+      self.ctx.components.get(name).map(|dt| (self.ctx.scoped_components.and_then(|s| s.resolve_fallback(name, &dt.hash).map(Arc::as_ref)), dt.as_ref()))
+    } else {
+      self
+        .ctx
+        .scoped_components
+        .zip(scope.path)
+        .and_then(|(sc, p)| sc.by_path.get(p))
+        .and_then(|m| m.get(name))
+        .map(|(dp, dt)| (Some(dp.as_ref()), dt.as_ref()))
+        .or_else(|| allow_flat.then(|| self.ctx.components.get(name).map(|dt| (self.ctx.scoped_components.and_then(|s| s.resolve_fallback(name, &dt.hash).map(Arc::as_ref)), dt.as_ref()))).flatten())
+    }
+    .ok_or_else(|| TemplateError::Render(format!("component `<{name}>` is not registered")))?;
     let mut prop_map_len = 0u8;
     if !has_dup_props
       && !has_props_key
@@ -1342,7 +1371,6 @@ impl<'a> Eval<'a> {
     }
   }
   #[inline(always)]
-  #[allow(clippy::too_many_arguments)]
   fn exec_mapped_stack<const N: usize>(
     &mut self, eval_ctx: PropEvalCtx<'_, '_>, props: &[(StrSpan, FastPropArg)], target: ChildTarget<'_>, map: &[u16], slot_scope: Option<&SlotScope<'_>>, out: &mut OutputBuf<'_>,
   ) -> Result<(), TemplateError> {
@@ -1353,7 +1381,6 @@ impl<'a> Eval<'a> {
     self.eval_child(target, Props::Mapped(&MappedProps { prog: eval_ctx.prog, prop_keys: props, vals: &vals[..props.len()], map }), slot_scope, out)
   }
   #[inline(always)]
-  #[allow(clippy::too_many_arguments)]
   fn exec_slice_stack<const N: usize>(
     &mut self, eval_ctx: PropEvalCtx<'_, '_>, props: &[(StrSpan, FastPropArg)], target: ChildTarget<'_>, has_dup_props: bool, slot_scope: Option<&SlotScope<'_>>, out: &mut OutputBuf<'_>,
   ) -> Result<(), TemplateError> {
@@ -1533,6 +1560,13 @@ fn map_ssr_err_with_slot(e: SsrError, slot_errors: Option<&SlotErrorStore>) -> T
   }
 }
 
+#[inline]
+fn notify_ssr_error(opts: &RenderOptions, err: &SsrError) {
+  if let Some(cb) = &opts.on_error {
+    cb(err);
+  }
+}
+
 fn check_max_output(len: usize, max_output_bytes: Option<usize>) -> Result<(), TemplateError> {
   if let Some(max) = max_output_bytes
     && len > max
@@ -1542,11 +1576,22 @@ fn check_max_output(len: usize, max_output_bytes: Option<usize>) -> Result<(), T
   Ok(())
 }
 
+fn check_max_output_with_opts(len: usize, opts: &RenderOptions) -> Result<(), TemplateError> {
+  if let Some(max) = opts.max_output_bytes
+    && len > max
+  {
+    let err = SsrError::Limit(format!("output exceeded max_output_bytes ({max})"));
+    notify_ssr_error(opts, &err);
+    return Err(TemplateError::Render(err.to_string()));
+  }
+  Ok(())
+}
+
 fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: EvalCtx<'_>, allow_async: bool) -> Result<SegBuf, TemplateError> {
   let cap = tpl.estimated_size.min(ctx.limits.max_allocations).min(ctx.max_output_bytes.unwrap_or(usize::MAX));
   let (mut seg_buf, mut budget) = (SegBuf::with_capacity(cap), VmBudget::new(ctx.limits).with_cancel_flag(ctx.cancel.map(Arc::clone)));
-  let root_path = ctx.scoped_components.and_then(|sc| sc.root.as_deref().or_else(|| sc.hash_to_path.get_entry(&tpl.hash).map(Arc::as_ref)));
-  let root_plan = ctx.resolved_plan.filter(|p| !p.nodes.is_empty()).map(|_| 0u32);
+  let root_path = ctx.scoped_components.and_then(|sc| sc.root.as_deref().filter(|_| sc.matches_root(tpl)).or_else(|| sc.hash_to_path.get_entry(&tpl.hash).map(Arc::as_ref)));
+  let root_plan = ctx.resolved_plan.filter(|p| p.nodes.first().is_some_and(|root| std::ptr::eq(Arc::as_ptr(&root.tpl), tpl))).map(|_| 0u32);
   let mut out = OutputBuf { out: &mut seg_buf, main_ref: None };
   Eval { budget: &mut budget, ctx, root_path, depth: 0, op_depth: 0, allow_async, raw_attr_mode: false, scratch: SegBuf::new(), comp_cache: [None; 4] }.eval_tpl(
     tpl,
@@ -1571,7 +1616,7 @@ pub fn render_to_string(tpl: &CompiledTemplate, props: &HashMap<String, Template
 
 pub fn render_stream(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<TemplateStream, TemplateError> {
   let seg_buf = eval_root(tpl, props, EvalCtx::from_render_context(ctx), true)?;
-  if seg_buf.segs.is_empty() && ctx.options.max_output_bytes.is_none_or(|max| seg_buf.buf.len() <= max) {
+  if seg_buf.segs.is_empty() && ctx.options.abort_signal.is_none() && ctx.options.max_output_bytes.is_none_or(|max| seg_buf.buf.len() <= max) {
     check_not_cancelled(ctx.cancel.as_ref())?;
     return Ok(TemplateStream::ready(seg_buf.buf, ctx.cancel.clone()));
   }
@@ -1590,21 +1635,41 @@ async fn await_cancellable<T>(fut: impl std::future::Future<Output = Result<T, S
   .await
 }
 
-async fn poll_single_async_slot(prod: AsyncSlotProducer, cancel: Option<&Arc<AtomicBool>>, opts: &RenderOptions) -> Result<String, TemplateError> {
-  check_not_cancelled(cancel)?;
-  if opts.render_timeout.is_some_and(|d| d.is_zero()) {
-    return Err(TemplateError::Render("suspense boundary timed out".into()));
+enum SingleSlotErr {
+  Cancelled(TemplateError),
+  Aborted,
+  Timeout(String),
+  Deferred(TemplateError),
+}
+
+async fn poll_single_async_slot(prod: AsyncSlotProducer, cancel: Option<&Arc<AtomicBool>>, opts: &RenderOptions) -> Result<String, SingleSlotErr> {
+  check_not_cancelled(cancel).map_err(SingleSlotErr::Cancelled)?;
+  if opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
+    return Err(SingleSlotErr::Aborted);
   }
+  if opts.render_timeout.is_some_and(|d| d.is_zero()) {
+    return Err(SingleSlotErr::Timeout("suspense boundary timed out".into()));
+  }
+  let map_slot_res = |res: Result<String, TemplateError>| match res {
+    Ok(s) => Ok(s),
+    Err(err @ TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }) => Err(SingleSlotErr::Cancelled(err)),
+    Err(err) => Err(SingleSlotErr::Deferred(err)),
+  };
   let mut fut = prod();
   if let Some(res) = std::future::poll_fn(|cx| match poll_cancellable(cancel, None, || fut.as_mut().poll(cx)) {
-    Err(err) => Poll::Ready(Some(Err(err))),
-    Ok(Poll::Ready(res)) => Poll::Ready(Some(res)),
+    Err(err) => Poll::Ready(Some(Err(SingleSlotErr::Cancelled(err)))),
+    Ok(Poll::Ready(res)) => Poll::Ready(Some(map_slot_res(res))),
     Ok(Poll::Pending) => Poll::Ready(None),
   })
   .await
   {
     return res;
   }
+  let mut abort_fut = std::pin::pin!(async {
+    if let Some(sig) = opts.abort_signal.as_ref() {
+      sig.cancelled().await;
+    }
+  });
   #[cfg(not(target_arch = "wasm32"))]
   let mut sleep = {
     let dur = match (opts.boundary_timeout, opts.render_timeout) {
@@ -1613,14 +1678,18 @@ async fn poll_single_async_slot(prod: AsyncSlotProducer, cancel: Option<&Arc<Ato
     };
     dur.filter(|_| tokio::runtime::Handle::try_current().is_ok()).map(|d| Box::pin(tokio::time::sleep(d)))
   };
-  #[cfg(target_arch = "wasm32")]
-  let _ = opts;
-  std::future::poll_fn(|cx| match poll_cancellable(cancel, None, || fut.as_mut().poll(cx)) {
-    Err(err) => Poll::Ready(Err(err)),
-    Ok(Poll::Ready(res)) => Poll::Ready(res),
-    #[cfg(not(target_arch = "wasm32"))]
-    Ok(Poll::Pending) if sleep.as_mut().is_some_and(|s| s.as_mut().poll(cx).is_ready()) => Poll::Ready(Err(TemplateError::Render("suspense boundary timed out".into()))),
-    Ok(Poll::Pending) => Poll::Pending,
+  let has_abort = opts.abort_signal.is_some();
+  std::future::poll_fn(|cx| {
+    if has_abort && abort_fut.as_mut().poll(cx).is_ready() {
+      return Poll::Ready(Err(SingleSlotErr::Aborted));
+    }
+    match poll_cancellable(cancel, None, || fut.as_mut().poll(cx)) {
+      Err(err) => Poll::Ready(Err(SingleSlotErr::Cancelled(err))),
+      Ok(Poll::Ready(res)) => Poll::Ready(map_slot_res(res)),
+      #[cfg(not(target_arch = "wasm32"))]
+      Ok(Poll::Pending) if sleep.as_mut().is_some_and(|s| s.as_mut().poll(cx).is_ready()) => Poll::Ready(Err(SingleSlotErr::Timeout("suspense boundary timed out".into()))),
+      Ok(Poll::Pending) => Poll::Pending,
+    }
   })
   .await
 }
@@ -1629,23 +1698,51 @@ pub async fn render_to_string_async(tpl: &CompiledTemplate, props: &HashMap<Stri
   let seg_buf = eval_root(tpl, props, EvalCtx::from_render_context(ctx), true)?;
   if seg_buf.segs.is_empty() && ctx.options.max_output_bytes.is_none_or(|max| seg_buf.buf.len() <= max) {
     check_not_cancelled(ctx.cancel.as_ref())?;
+    if ctx.options.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
+      let err = SsrError::Aborted;
+      notify_ssr_error(&ctx.options, &err);
+      return Err(TemplateError::Render(err.to_string()));
+    }
     return Ok(seg_buf.buf);
   }
   if seg_buf.segs.iter().filter(|s| matches!(s, Seg::Pending(..))).count() == 1 && ctx.options.error_fallback.is_none() && ctx.options.max_suspense_boundaries.is_none_or(|m| m >= 1) {
+    if ctx.options.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
+      let err = SsrError::Aborted;
+      notify_ssr_error(&ctx.options, &err);
+      return Err(TemplateError::Render(err.to_string()));
+    }
     let mut segs = seg_buf.into_segs();
     let total_static = segs.iter().filter_map(Seg::as_str).fold(0usize, |a, s| a.saturating_add(s.len()));
     let pending_idx = segs.iter().position(|s| s.as_str().is_none()).unwrap_or(0);
-    check_max_output(total_static, ctx.options.max_output_bytes)?;
+    check_max_output_with_opts(total_static, &ctx.options)?;
     let slot_html = match std::mem::replace(&mut segs[pending_idx], Seg::Ready(String::new())) {
       Seg::Pending(fb, prod) => match poll_single_async_slot(prod, ctx.cancel.as_ref(), &ctx.options).await {
         Ok(s) => s,
-        Err(err) if matches!(err, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }) || ctx.options.error_mode == ErrorMode::Strict => return Err(err),
-        Err(_) => fb.filter(|f| !f.is_empty()).map_or_else(|| FALLBACK.to_owned(), |s| s.to_string()),
+        Err(SingleSlotErr::Cancelled(err)) => return Err(err),
+        Err(SingleSlotErr::Aborted) => {
+          let err = SsrError::Aborted;
+          notify_ssr_error(&ctx.options, &err);
+          return Err(TemplateError::Render(err.to_string()));
+        }
+        Err(SingleSlotErr::Timeout(msg)) => {
+          notify_ssr_error(&ctx.options, &SsrError::Timeout(msg.clone()));
+          if ctx.options.error_mode == ErrorMode::Strict {
+            return Err(TemplateError::Render(msg));
+          }
+          fb.filter(|f| !f.is_empty()).map_or_else(|| FALLBACK.to_owned(), |s| s.to_string())
+        }
+        Err(SingleSlotErr::Deferred(err)) => {
+          notify_ssr_error(&ctx.options, &SsrError::Deferred(err.to_string()));
+          if ctx.options.error_mode == ErrorMode::Strict {
+            return Err(err);
+          }
+          fb.filter(|f| !f.is_empty()).map_or_else(|| FALLBACK.to_owned(), |s| s.to_string())
+        }
       },
       _ => String::new(),
     };
     let total = total_static.saturating_add(slot_html.len());
-    check_max_output(total, ctx.options.max_output_bytes)?;
+    check_max_output_with_opts(total, &ctx.options)?;
     let mut resolved = String::with_capacity(total);
     for (i, seg) in segs.into_iter().enumerate() {
       resolved.push_str(if i == pending_idx { &slot_html } else { seg.as_str().unwrap_or("") });
