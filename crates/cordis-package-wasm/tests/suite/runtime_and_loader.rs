@@ -1739,7 +1739,7 @@ async fn ssr_head_hooks_fan_out_concurrently_in_priority_order_and_overlap_rende
   let mut fibers = Vec::new();
   for (prio, name, ev) in [(40, "fourth", "h4"), (10, "first", "h1"), (30, "third", "h3"), (20, "second", "h2")] {
     let reg = encode_postcard(&RegisterHeadHookRequest { priority: prio, event_name: ev.into() }).unwrap();
-    let resp = encode_postcard(&vec![HeadElement::Meta { name: name.into(), content: format!("p{prio}") }]).unwrap();
+    let resp = encode_postcard(&vec![HeadElement::Meta { name: "description".into(), content: name.into() }]).unwrap();
     let (f, _, _) = mount_active(
       &ctx,
       &loader,
@@ -1757,7 +1757,7 @@ async fn ssr_head_hooks_fan_out_concurrently_in_priority_order_and_overlap_rende
   let names: Vec<_> = els
     .iter()
     .filter_map(|e| match e {
-      HeadElement::Meta { name, .. } => Some(name.as_str()),
+      HeadElement::Meta { content, .. } => Some(content.as_str()),
       _ => None,
     })
     .collect();

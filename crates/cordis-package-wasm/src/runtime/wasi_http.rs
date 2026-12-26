@@ -75,7 +75,7 @@ def_struct! { pub struct WasiHttpStreamingOutgoingResponse { pub status: u16, pu
 impl WasiHttpStreamingOutgoingResponse {
   /// Returns any sanitized HTTP trailers delivered when the streaming response body finished.
   pub fn trailers(&self) -> Option<Vec<(String, Vec<u8>)>> {
-    lock(&self.channel).trailers.clone()
+    lock(&self.channel).trailers.as_ref().map(|(t, _)| t.clone())
   }
 }
 type IsolatedHttpClientFast = Arc<std::sync::OnceLock<(cordis_core::Context, Arc<Http>)>>;
@@ -136,10 +136,11 @@ impl HostHeapBudget {
     fn empty_reservation(&self) -> HostHeapReservation => HostHeapReservation { budget: self.clone(), bytes: 0 };
   }
 }
-struct HostHeapReservation {
+pub(super) struct HostHeapReservation {
   budget: HostHeapBudget,
   bytes: usize,
 }
+type ReservedHeaderEntries = (Vec<(String, Vec<u8>)>, HostHeapReservation);
 impl HostHeapReservation {
   fn try_grow(&mut self, add: usize) -> bool {
     bail_if!(add == 0, true);
@@ -159,7 +160,15 @@ impl HostHeapReservation {
       true
     }
   }
-  methods! { fn release_all(&mut self) => { let bytes = std::mem::take(&mut self.bytes); self.budget.release_raw(bytes); }; }
+  methods! {
+    fn take(&mut self) -> Self => Self { budget: self.budget.clone(), bytes: std::mem::take(&mut self.bytes) };
+    fn release_all(&mut self) => { let bytes = std::mem::take(&mut self.bytes); self.budget.release_raw(bytes); };
+  }
+  fn absorb(&mut self, mut other: Self) {
+    debug_assert!(Arc::ptr_eq(&self.budget.used, &other.budget.used));
+    let bytes = std::mem::take(&mut other.bytes);
+    self.bytes = self.bytes.saturating_add(bytes);
+  }
 }
 impl Drop for HostHeapReservation {
   fn drop(&mut self) {
@@ -474,6 +483,15 @@ impl FieldsInner {
     }
     inner
   }
+  fn from_reserved_entries_immutable(entries: Vec<(String, Vec<u8>)>, reservation: HostHeapReservation) -> Self {
+    let mut inner = Self { buckets: FxHashMap::with_capacity_and_hasher(entries.len().min(MAX_WASI_HTTP_HEADERS), FxBuildHasher::new()), entry_count: 0, total_bytes: 0, reservation };
+    for (mut k, v) in entries {
+      let add = k.len().saturating_add(v.len());
+      k.make_ascii_lowercase();
+      inner.push_bucket(k, v, add);
+    }
+    inner
+  }
   fn check_header_limits(count: usize, total: usize) -> wasmtime::Result<()> {
     bail_if!(count > MAX_WASI_HTTP_HEADERS, Err(wasmtime::Error::msg(format!("header count exceeds limit ({MAX_WASI_HTTP_HEADERS})"))));
     bail_if!(total > MAX_WASI_HTTP_TOTAL_HEADER_BYTES, Err(wasmtime::Error::msg(format!("header section exceeds limit ({MAX_WASI_HTTP_TOTAL_HEADER_BYTES} bytes)"))));
@@ -589,6 +607,9 @@ impl WasiHttpFields {
   fn from_immutable_entries(entries: Vec<(String, Vec<u8>)>, budget: &HostHeapBudget) -> Self {
     Self { storage: FieldsStorage::Owned(FieldsInner::from_entries_unchecked_immutable(entries, budget)), mutable: false, sanitized: false }
   }
+  fn from_reserved_immutable_entries(entries: Vec<(String, Vec<u8>)>, reservation: HostHeapReservation) -> Self {
+    Self { storage: FieldsStorage::Owned(FieldsInner::from_reserved_entries_immutable(entries, reservation)), mutable: false, sanitized: false }
+  }
   methods! {
     fn inner(&self) -> &FieldsInner => match &self.storage { FieldsStorage::Owned(i) => i, FieldsStorage::Shared(a) => a };
     fn clone_mutable(&self, budget: &HostHeapBudget) -> wasmtime::Result<Self> => Ok(Self::from_sanitized_owned(if self.sanitized { self.inner().clone_exact(budget)? } else { self.inner().clone_sanitized(budget)? }));
@@ -608,13 +629,27 @@ impl WasiHttpFields {
     };
     Self { storage: FieldsStorage::Shared(arc), mutable: false, sanitized: self.sanitized }
   }
-  fn into_sanitized_entries(self) -> Vec<(String, Vec<u8>)> {
-    match self.storage {
-      FieldsStorage::Owned(inner) => inner.into_entries(self.sanitized),
-      FieldsStorage::Shared(arc) => match Arc::try_unwrap(arc) {
-        Ok(inner) => inner.into_entries(self.sanitized),
-        Err(arc) => arc.snapshot_entries(!self.sanitized),
-      },
+  fn into_sanitized_entries(self, budget: &HostHeapBudget) -> wasmtime::Result<ReservedHeaderEntries> {
+    let owned_or_arc = match self.storage {
+      FieldsStorage::Owned(inner) => Ok(inner),
+      FieldsStorage::Shared(arc) => Arc::try_unwrap(arc),
+    };
+    match owned_or_arc {
+      Ok(mut inner) => {
+        let mut reservation = inner.reservation.take();
+        let entries = inner.into_entries(self.sanitized);
+        if !self.sanitized {
+          let kept: usize = entries.iter().map(|(k, v)| k.len().saturating_add(v.len())).sum();
+          reservation.shrink(reservation.bytes.saturating_sub(kept));
+        }
+        Ok((entries, reservation))
+      }
+      Err(arc) => {
+        let entries = arc.snapshot_entries(!self.sanitized);
+        let kept: usize = entries.iter().map(|(k, v)| k.len().saturating_add(v.len())).sum();
+        let reservation = budget.try_reserve(kept).ok_or_else(|| wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR))?;
+        Ok((entries, reservation))
+      }
     }
   }
 }
@@ -648,7 +683,7 @@ enum BodyChannelTransport {
 def_struct! {
   pub(super) struct BodyChannel {
     kind: BodyChannelKind, transport: BodyChannelTransport, reservation: HostHeapReservation, bytes_written: usize, max_bytes: Option<usize>, finished: bool, aborted: bool, overflowed: bool,
-    trailers: Option<Vec<(String, Vec<u8>)>>,
+    trailers: Option<(Vec<(String, Vec<u8>)>, HostHeapReservation)>,
   }
 }
 impl BodyChannel {
@@ -661,13 +696,13 @@ impl BodyChannel {
   fn new_buffered(kind: BodyChannelKind, max_bytes: Option<usize>, budget: &HostHeapBudget) -> Arc<Mutex<Self>> {
     Self::new(kind, max_bytes, BodyChannelTransport::Buffered(Vec::new()), budget)
   }
-  fn take_buffered_bytes(&mut self) -> Vec<u8> {
+  fn take_buffered_bytes(&mut self) -> (Vec<u8>, HostHeapReservation) {
     let out = match &mut self.transport {
       BodyChannelTransport::Buffered(buf) => std::mem::take(buf),
       BodyChannelTransport::Streaming { .. } => Vec::new(),
     };
-    self.reservation.release_all();
-    out
+    let reservation = self.reservation.take();
+    (out, reservation)
   }
   fn close_transport(&mut self, err: Option<HttpError>) {
     match &mut self.transport {
@@ -994,8 +1029,8 @@ enum OutgoingResponseBodyState {
   Streaming(Arc<Mutex<BodyChannel>>),
 }
 pub(super) enum CapturedOutgoingResponse {
-  Buffered { status: u16, headers: Vec<(String, Vec<u8>)>, channel: Arc<Mutex<BodyChannel>>, body_taken: bool },
-  Streaming { status: u16, headers: Vec<(String, Vec<u8>)>, channel: Arc<Mutex<BodyChannel>> },
+  Buffered { status: u16, headers: Vec<(String, Vec<u8>)>, _headers_reservation: HostHeapReservation, channel: Arc<Mutex<BodyChannel>>, body_taken: bool },
+  Streaming { status: u16, headers: Vec<(String, Vec<u8>)>, _headers_reservation: HostHeapReservation, channel: Arc<Mutex<BodyChannel>> },
 }
 pub(super) struct StreamingOutparamSlot {
   slot: Arc<Mutex<Option<Result<CapturedOutgoingResponse, ErrorCode>>>>,
@@ -1023,7 +1058,7 @@ impl Drop for WasiHttpResponseOutparam {
     let _ = self.target.take();
   }
 }
-def_struct! { struct IncomingResponseData { status: u16, headers: Vec<(String, Vec<u8>)>, body: StreamingBodyInner, } }
+def_struct! { struct IncomingResponseData { status: u16, headers: Vec<(String, Vec<u8>)>, headers_reservation: HostHeapReservation, body: StreamingBodyInner, } }
 def_struct! { pub struct WasiHttpIncomingResponse { status: u16, headers: WasiHttpFields, body: Option<WasiHttpIncomingBody>, } }
 def_struct! {
   pub struct WasiHttpFutureIncomingResponse {
@@ -1230,11 +1265,11 @@ macro_rules! wasi_http_headers_and_consume {
   };
 }
 pub(super) fn finalize_captured_response(captured: CapturedOutgoingResponse) -> Result<WasiHttpOutgoingResponseData, String> {
-  let_or!(CapturedOutgoingResponse::Buffered { status, headers, channel, body_taken } = captured => return Err("internal error: expected buffered wasi:http response".to_owned()));
+  let_or!(CapturedOutgoingResponse::Buffered { status, headers, _headers_reservation, channel, body_taken } = captured => return Err("internal error: expected buffered wasi:http response".to_owned()));
   let mut g = lock(&channel);
   bail_if!(g.overflowed, Err(format!("wasi:http response body exceeded maximum allowed ({} bytes)", g.max_bytes.unwrap_or(0))));
   bail_if!(g.aborted || (body_taken && !g.finished), Err("wasi:http response body dropped before finish (http-response-incomplete)".to_owned()));
-  let (trailers, body) = (g.trailers.take(), g.take_buffered_bytes());
+  let (trailers, (body, _body_reservation)) = (g.trailers.take().map(|(t, _)| t), g.take_buffered_bytes());
   Ok(WasiHttpOutgoingResponseData { status, headers, body, trailers })
 }
 pub(super) struct ClientCancelGuard(Option<oneshot::Sender<()>>);
@@ -1249,12 +1284,12 @@ impl ClientCancelGuard {
 impl Drop for ClientCancelGuard {
   methods! { fn drop(&mut self) => if let Some(tx) = self.0.take() { let _ = tx.send(()); }; }
 }
-def_struct! { struct BodyChannelStream { prefix: Option<Bytes>, channel: Arc<Mutex<BodyChannel>>, kind: &'static str, cancel_guard: Option<ClientCancelGuard>, done: bool, } }
+def_struct! { struct BodyChannelStream { prefix: Option<BudgetedChunk>, channel: Arc<Mutex<BodyChannel>>, kind: &'static str, cancel_guard: Option<ClientCancelGuard>, done: bool, } }
 impl futures_util::Stream for BodyChannelStream {
   type Item = Result<Bytes, HttpError>;
   fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
     bail_if!(self.done, Poll::Ready(None));
-    when!(let Some(chunk) = self.prefix.take() => return Poll::Ready(Some(Ok(chunk))));
+    when!(let Some(chunk) = self.prefix.take() => return Poll::Ready(Some(Ok(chunk.bytes))));
     let mut g = lock(&self.channel);
     if let BodyChannelTransport::Streaming { queue, writer_waker, .. } = &mut g.transport
       && let Some(item) = queue.pop_front()
@@ -1302,11 +1337,11 @@ impl Drop for BodyChannelStream {
     when!(let Some(w) = wake_writer => w.wake());
   }
 }
-fn body_channel_stream(prefix: Option<Bytes>, channel: Arc<Mutex<BodyChannel>>, kind: &'static str, cancel_guard: Option<ClientCancelGuard>) -> BodyChannelStream {
+fn body_channel_stream(prefix: Option<BudgetedChunk>, channel: Arc<Mutex<BodyChannel>>, kind: &'static str, cancel_guard: Option<ClientCancelGuard>) -> BodyChannelStream {
   BodyChannelStream { prefix, channel, kind, cancel_guard, done: false }
 }
 pub(super) fn into_streaming_response(captured: CapturedOutgoingResponse, cancel_guard: Option<ClientCancelGuard>) -> Result<WasiHttpStreamingOutgoingResponse, String> {
-  let_or!(CapturedOutgoingResponse::Streaming { status, headers, channel } = captured => return Err("internal error: expected streaming wasi:http response".to_owned()));
+  let_or!(CapturedOutgoingResponse::Streaming { status, headers, _headers_reservation, channel } = captured => return Err("internal error: expected streaming wasi:http response".to_owned()));
   let body: BoxByteStream = Box::pin(body_channel_stream(None, Arc::clone(&channel), "response", cancel_guard));
   Ok(WasiHttpStreamingOutgoingResponse { status, headers, body, channel })
 }
@@ -1595,6 +1630,10 @@ impl wasi::http::types::HostIncomingRequest for WasmStoreState {
 }
 impl wasi::http::types::HostOutgoingRequest for WasmStoreState {
   fn new(&mut self, headers: Resource<WasiHttpFields>) -> wasmtime::Result<Resource<WasiHttpOutgoingRequest>> {
+    bail_if!(
+      !self.caller_context.has_outbound_http_capability(),
+      Err(wasmtime::Error::msg(format!("HttpRequestDenied: {}", self.caller_context.deny("outbound HTTP", "outgoing-request", "allowed_outbound_hosts"))))
+    );
     let budget = self.wasi_http_tasks.budget().clone();
     let fields = self.delete_http(headers)?.into_owned_mutable(&budget)?;
     self.push_http(WasiHttpOutgoingRequest {
@@ -1609,6 +1648,10 @@ impl wasi::http::types::HostOutgoingRequest for WasmStoreState {
     })
   }
   fn body(&mut self, self_: Resource<WasiHttpOutgoingRequest>) -> wasmtime::Result<Result<Resource<WasiHttpOutgoingBody>, ()>> {
+    bail_if!(
+      !self.caller_context.has_outbound_http_capability(),
+      Err(wasmtime::Error::msg(format!("HttpRequestDenied: {}", self.caller_context.deny("outbound HTTP", "outgoing-request.body", "allowed_outbound_hosts"))))
+    );
     let (max_payload, budget, req) = (self.caller_context.max_payload_bytes(), self.wasi_http_tasks.budget().clone(), self.wasi_table.get_mut(&self_)?);
     bail_if!(req.body_taken, Ok(Err(())));
     req.body_taken = true;
@@ -1675,18 +1718,18 @@ impl wasi::http::types::HostResponseOutparam for WasmStoreState {
     let_or!(Some(target) = outparam.target.take() => return Ok(()));
     let result = match response {
       Ok(resp_res) => {
+        let budget = self.wasi_http_tasks.budget().clone();
         let resp = self.delete_http(resp_res)?;
+        let (headers, _headers_reservation) = resp.headers.into_sanitized_entries(&budget)?;
         let captured = match resp.body {
-          OutgoingResponseBodyState::Buffered(channel) => {
-            CapturedOutgoingResponse::Buffered { status: resp.status_code, headers: resp.headers.into_sanitized_entries(), channel, body_taken: resp.body_taken }
-          }
+          OutgoingResponseBodyState::Buffered(channel) => CapturedOutgoingResponse::Buffered { status: resp.status_code, headers, _headers_reservation, channel, body_taken: resp.body_taken },
           OutgoingResponseBodyState::Streaming(channel) => {
             if !resp.body_taken {
               let mut g = lock(&channel);
               g.finished = true;
               g.close_transport(None);
             }
-            CapturedOutgoingResponse::Streaming { status: resp.status_code, headers: resp.headers.into_sanitized_entries(), channel }
+            CapturedOutgoingResponse::Streaming { status: resp.status_code, headers, _headers_reservation, channel }
           }
         };
         Ok(captured)
@@ -1780,8 +1823,9 @@ impl wasi::http::types::HostOutgoingBody for WasmStoreState {
   }
   fn finish(&mut self, this: Resource<WasiHttpOutgoingBody>, trailers: Option<Resource<WasiHttpFields>>) -> wasmtime::Result<Result<(), ErrorCode>> {
     let mut body = self.delete_http(this)?;
+    let budget = self.wasi_http_tasks.budget().clone();
     let trailer_entries = match trailers {
-      Some(t) => Some(self.delete_http(t)?.into_sanitized_entries()),
+      Some(t) => Some(self.delete_http(t)?.into_sanitized_entries(&budget)?),
       None => None,
     };
     body.finished = true;
@@ -1828,10 +1872,9 @@ impl wasi::http::types::HostFutureIncomingResponse for WasmStoreState {
     };
     match ready_opt {
       Ok(resp) => {
-        let budget = self.wasi_http_tasks.budget().clone();
         let incoming = WasiHttpIncomingResponse {
           status: resp.status,
-          headers: WasiHttpFields::from_immutable_entries(resp.headers, &budget),
+          headers: WasiHttpFields::from_reserved_immutable_entries(resp.headers, resp.headers_reservation),
           body: Some(WasiHttpIncomingBody { source: Some(IncomingBodySource::Streaming(resp.body)), trailers: None }),
         };
         Ok(Some(Ok(Ok(self.push_http(incoming)?))))
@@ -1878,18 +1921,20 @@ impl wasi::http::outgoing_handler::Host for WasmStoreState {
     when!(let Some(ms) = effective_connect_ms => cfg = cfg.connect_timeout(ms));
     when!(let Some(ms) = first_byte_ms => cfg = cfg.headers_timeout(ms));
     when!(let Some(ms) = between_bytes_ms => cfg = cfg.body_timeout(ms));
+    let mut request_reservation = req.string_reservation;
     let headers_sanitized = req.headers.sanitized;
     let validate_val = |v: Vec<u8>| -> Result<String, ErrorCode> {
       bail_if!(!headers_sanitized && !is_valid_header_value_within_limit(&v), Err(ErrorCode::HttpProtocolError));
       String::from_utf8(v).ok().filter(|s| is_valid_http_field_value(s)).ok_or(ErrorCode::HttpProtocolError)
     };
     let buckets = match req.headers.storage {
-      FieldsStorage::Owned(i) => Ok(i.buckets),
-      FieldsStorage::Shared(a) => Arc::try_unwrap(a).map(|i| i.buckets),
+      FieldsStorage::Owned(i) => Ok(i),
+      FieldsStorage::Shared(a) => Arc::try_unwrap(a),
     };
     match buckets {
-      Ok(map) => {
-        for (k, bucket) in map {
+      Ok(inner) => {
+        request_reservation.absorb(inner.reservation);
+        for (k, bucket) in inner.buckets {
           bail_if!(!headers_sanitized && validate_header_name(&k).is_err(), Ok(Err(ErrorCode::HttpProtocolError)));
           let (mut key, mut it) = (Some(k), bucket.values.into_iter().peekable());
           while let Some(v) = it.next() {
@@ -1899,6 +1944,7 @@ impl wasi::http::outgoing_handler::Host for WasmStoreState {
         }
       }
       Err(arc) => {
+        bail_if!(!request_reservation.try_grow(arc.total_bytes), Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR)));
         for (k, bucket) in &arc.buckets {
           bail_if!(!headers_sanitized && validate_header_name(k).is_err(), Ok(Err(ErrorCode::HttpProtocolError)));
           for v in &bucket.values {
@@ -1913,9 +1959,9 @@ impl wasi::http::outgoing_handler::Host for WasmStoreState {
         let mut g = lock(&body_channel);
         bail_if!(g.overflowed, Ok(Err(ErrorCode::HttpRequestBodySize(g.max_bytes.map(|m| m as u64)))));
         bail_if!(g.aborted, Ok(Err(ErrorCode::HttpProtocolError)));
-        let prefix = g.take_buffered_bytes();
+        let (prefix, prefix_reservation) = g.take_buffered_bytes();
         if g.finished {
-          Ok(prefix)
+          Ok((prefix, prefix_reservation))
         } else {
           g.transport = BodyChannelTransport::Streaming {
             queue: VecDeque::with_capacity(WASI_HTTP_REQ_BODY_CHANNEL_CAPACITY),
@@ -1924,11 +1970,14 @@ impl wasi::http::outgoing_handler::Host for WasmStoreState {
             reader_waker: None,
             writer_waker: None,
           };
-          Err((!prefix.is_empty()).then(|| Bytes::from(prefix)))
+          Err((!prefix.is_empty()).then(|| BudgetedChunk { bytes: Bytes::from(prefix), _reservation: prefix_reservation }))
         }
       };
       match attached {
-        Ok(buf) if !buf.is_empty() => cfg.body = RequestBody::from(buf),
+        Ok((buf, buf_res)) if !buf.is_empty() => {
+          request_reservation.absorb(buf_res);
+          cfg.body = RequestBody::from(buf);
+        }
         Ok(_) => {}
         Err(prefix) => cfg.body = RequestBody::stream(body_channel_stream(prefix, body_channel, "request", None), None),
       }
@@ -1937,18 +1986,22 @@ impl wasi::http::outgoing_handler::Host for WasmStoreState {
       Ok(c) => c,
       Err(code) => return Ok(Err(code)),
     };
+    let budget = self.wasi_http_tasks.budget().clone();
     let (tx, rx) = oneshot::channel();
     let shared_permit = Arc::new(Mutex::new(Some(permit)));
     let task_permit = Arc::clone(&shared_permit);
     let (slot_idx, slot_guard) = self.wasi_http_tasks.reserve_task_slot(Arc::clone(&shared_permit));
     let join = tokio::spawn(async move {
       let _slot_guard = slot_guard;
-      let resp = match http_client.request(&url_str, cfg).await {
-        Ok(r) => r,
-        Err(e) => {
-          let _ = lock(&task_permit).take();
-          let _ = tx.send(Err(map_http_error(&e)));
-          return;
+      let resp = {
+        let _request_reservation = request_reservation;
+        match http_client.request(&url_str, cfg).await {
+          Ok(r) => r,
+          Err(e) => {
+            let _ = lock(&task_permit).take();
+            let _ = tx.send(Err(map_http_error(&e)));
+            return;
+          }
         }
       };
       if resp.content_length().is_some_and(|len| len > max_resp_bytes as u64) {
@@ -1957,7 +2010,23 @@ impl wasi::http::outgoing_handler::Host for WasmStoreState {
         let _ = tx.send(Err(ErrorCode::HttpResponseBodySize(Some(max_resp_bytes as u64))));
         return;
       }
-      let (status, headers, cancel_body) = (resp.status, resp.headers.iter().map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec())).collect(), resp.body.clone());
+      let mut headers_reservation = budget.empty_reservation();
+      let mut headers = Vec::new();
+      let mut total_header_bytes = 0usize;
+      for (k, v) in resp.headers.iter() {
+        let add = k.len().saturating_add(v.len());
+        let next_total = total_header_bytes.saturating_add(add);
+        when!(headers.len() >= MAX_WASI_HTTP_HEADERS || next_total > MAX_WASI_HTTP_TOTAL_HEADER_BYTES => break);
+        if !headers_reservation.try_grow(add) {
+          resp.cancel();
+          let _ = lock(&task_permit).take();
+          let _ = tx.send(Err(ErrorCode::InternalError(Some(HOST_HEAP_BUDGET_ERR.to_owned()))));
+          return;
+        }
+        total_header_bytes = next_total;
+        headers.push((k.to_owned(), v.as_bytes().to_vec()));
+      }
+      let (status, cancel_body) = (resp.status, resp.body.clone());
       let body = StreamingBodyInner {
         kind: BodyChannelKind::Response,
         stream: resp.stream(),
@@ -1967,7 +2036,7 @@ impl wasi::http::outgoing_handler::Host for WasmStoreState {
         overflowed: None,
         _permit: Some(task_permit),
       };
-      let _ = tx.send(Ok(IncomingResponseData { status, headers, body }));
+      let _ = tx.send(Ok(IncomingResponseData { status, headers, headers_reservation, body }));
     });
     let (abort_handle, future_permit) = (join.abort_handle(), Arc::clone(&shared_permit));
     self.wasi_http_tasks.bind_task_handle(slot_idx, abort_handle.clone());

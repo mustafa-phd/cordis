@@ -125,6 +125,39 @@ fn verify_child_path_confined(canon_parent: &Path, child_path: &Path) -> Result<
   }
   if all_exist { canonicalize_under_canon_root(canon_parent, child_path, true).map(Some) } else { Ok(None) }
 }
+fn resolve_write_path_confined(canon_root: &Path, target_path: &Path) -> Result<PathBuf, ConfineError> {
+  let_or!(Ok(rel) = target_path.strip_prefix(canon_root) => return Err(ConfineError::Escapes));
+  let (mut cur, mut deepest_existing, mut missing_tail) = (canon_root.to_path_buf(), canon_root.to_path_buf(), Vec::new());
+  for comp in rel.components() {
+    let seg = match comp {
+      std::path::Component::CurDir => continue,
+      std::path::Component::Normal(s) => s,
+      _ => return Err(ConfineError::Escapes),
+    };
+    if !missing_tail.is_empty() {
+      missing_tail.push(seg.to_os_string());
+      continue;
+    }
+    cur.push(seg);
+    match std::fs::symlink_metadata(&cur) {
+      Ok(meta) => {
+        bail_if!(meta.file_type().is_symlink(), Err(ConfineError::Escapes));
+        deepest_existing.push(seg);
+      }
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing_tail.push(seg.to_os_string()),
+      Err(e) => return Err(ConfineError::TargetIo(e)),
+    }
+  }
+  let mut canon = canonicalize_under_canon_root(canon_root, &deepest_existing, true)?;
+  for seg in missing_tail {
+    canon.push(seg);
+  }
+  Ok(canon)
+}
+fn path_to_target_url(path: &Path, trailing_slash: bool) -> Result<Url, String> {
+  let res = if trailing_slash { Url::from_directory_path(path) } else { Url::from_file_path(path) };
+  res.map_err(|()| "failed to construct canonical target url".to_owned())
+}
 fn map_confine_err(sub_root: &str, err: ConfineError) -> WasmHostError {
   match err {
     ConfineError::Escapes => WasmHostError::CapabilityDenied(format!("access denied: fs_root {sub_root:?} symlink escapes workspace root")),
@@ -212,38 +245,67 @@ impl WasmFsScope {
   }
   pub async fn resolve_canonical_for_write(&self, vp: &str) -> Result<Url, String> {
     let lexical = self.resolve_sandboxed(vp)?;
+    let trailing_slash = lexical.as_str().ends_with('/');
     if self.root_url.scheme() != "file" {
       bail_if!(self.parent_boundary.as_ref().is_some_and(|b| !url_within(b, &lexical)), Err(format!("access denied: virtual path {vp:?} escapes sandbox root")));
-      return Ok(lexical);
+      bail_if!(self.fs.lstat(lexical.clone()).await.is_ok_and(|st| st.entry_type == cordis_fs::EntryType::Symlink), Err(format!("access denied: symlink leaf for {vp:?}")));
+      let Ok(canon_root) = self.canonical_root_url().await else {
+        return Ok(lexical);
+      };
+      let (mut cur, mut tail) = (lexical.clone(), Vec::new());
+      loop {
+        match self.fs.realpath(cur.clone()).await {
+          Ok(canon_ancestor) => {
+            bail_if!(self.fs.lstat(cur.clone()).await.is_ok_and(|st| st.entry_type == cordis_fs::EntryType::Symlink), Err(format!("access denied: symlink in write path for {vp:?}")));
+            bail_if!(!self.is_within_bounds(canon_root, &canon_ancestor), Err(format!("access denied: virtual path {vp:?} escapes sandbox root")));
+            tail.reverse();
+            let target = append_url_segments(&canon_ancestor, &tail, trailing_slash)?;
+            bail_if!(!self.is_within_bounds(canon_root, &target), Err(format!("access denied: virtual path {vp:?} escapes sandbox root")));
+            return Ok(target);
+          }
+          Err(e) if e.code == FsErrorCode::NotFound => {
+            bail_if!(cur.as_str().trim_end_matches('/') == self.root_url.as_str().trim_end_matches('/'), Ok(lexical));
+            let_or!(Some((parent, leaf)) = split_url_parent_leaf(&cur) => return Err(format!("access denied: virtual path {vp:?} escapes sandbox root")));
+            tail.push(leaf);
+            cur = parent;
+          }
+          Err(e) => return Err(format!("access denied: failed to resolve virtual path {vp:?}: {}", e.code)),
+        }
+      }
     }
-    let target = match self.canonical_root_url().await {
+    match self.canonical_root_url().await {
       Ok(canon_root) => {
         let rel = lexical.as_str().strip_prefix(self.root_url.as_str()).unwrap_or("");
         let rewritten = if rel.is_empty() { canon_root.clone() } else { canon_root.join(rel).map_err(|e| format!("failed to construct canonical target url: {e}"))? };
         bail_if!(!self.is_within_bounds(canon_root, &rewritten), Err(format!("access denied: virtual path {vp:?} escapes sandbox root")));
-        rewritten
+        let_or!((Ok(canon_root_path), Ok(target_path)) = (canon_root.to_file_path(), rewritten.to_file_path()) => return Err(format!("access denied: invalid sandbox path for {vp:?}")));
+        let vp_owned = vp.to_owned();
+        let canon_target = tokio::task::spawn_blocking(move || resolve_write_path_confined(&canon_root_path, &target_path))
+          .await
+          .map_err(|_| format!("access denied: failed to verify write path for {vp_owned:?}"))?
+          .map_err(|_| format!("access denied: virtual path {vp:?} escapes sandbox root"))?;
+        let target_url = path_to_target_url(&canon_target, trailing_slash)?;
+        bail_if!(!self.is_within_bounds(canon_root, &target_url), Err(format!("access denied: virtual path {vp:?} escapes sandbox root")));
+        Ok(target_url)
       }
       Err(_) => {
         let_or!(Some(ref boundary) = self.parent_boundary => return Err(format!("access denied: uncanonicalized sandbox root for {vp:?}")));
         bail_if!(!url_within(boundary, &lexical), Err(format!("access denied: virtual path {vp:?} escapes sandbox root")));
-        let_or!((Ok(boundary_path), Ok(root_path)) = (boundary.to_file_path(), self.root_url.to_file_path()) => return Err(format!("access denied: invalid sandbox root path for {vp:?}")));
+        let_or!((Ok(boundary_path), Ok(root_path), Ok(target_path)) = (boundary.to_file_path(), self.root_url.to_file_path(), lexical.to_file_path()) => return Err(format!("access denied: invalid sandbox root path for {vp:?}")));
         let vp_owned = vp.to_owned();
-        tokio::task::spawn_blocking(move || {
+        let canon_target = tokio::task::spawn_blocking(move || {
           let canon_boundary = std::fs::canonicalize(&boundary_path).map_err(|_| format!("access denied: uncanonicalized ancestor root for {vp_owned:?}"))?;
           bail_if!(canon_boundary != boundary_path, Err(format!("access denied: uncanonicalized ancestor root for {vp_owned:?}")));
           verify_child_path_confined(&canon_boundary, &root_path).map_err(|_| format!("access denied: virtual path {vp_owned:?} escapes sandbox root"))?;
-          Ok::<(), String>(())
+          resolve_write_path_confined(&canon_boundary, &target_path).map_err(|_| format!("access denied: virtual path {vp_owned:?} escapes sandbox root"))
         })
         .await
         .map_err(|_| format!("access denied: failed to verify sandbox root for {vp:?}"))??;
-        lexical
+        let target_url = path_to_target_url(&canon_target, trailing_slash)?;
+        bail_if!(!url_within(boundary, &target_url) || !url_within(&self.root_url, &target_url), Err(format!("access denied: virtual path {vp:?} escapes sandbox root")));
+        Ok(target_url)
       }
-    };
-    bail_if!(
-      self.fs.lstat(target.clone()).await.is_ok_and(|st| st.entry_type == cordis_fs::EntryType::Symlink) && self.fs.stat(target.clone()).await.is_err(),
-      Err(format!("access denied: dangling symlink leaf for {vp:?}"))
-    );
-    Ok(target)
+    }
   }
   fn validate_sub_root(&self, sub_root: &str) -> Result<(String, Url), WasmHostError> {
     let (valid, deny) = (crate::loader::validate_fs_root(sub_root)?, WasmHostError::CapabilityDenied);

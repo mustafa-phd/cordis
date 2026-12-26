@@ -32,10 +32,8 @@ impl<T> Default for OwnedBridgeTable<T> {
 }
 impl<T> OwnedBridgeTable<T> {
   #[cfg(any(feature = "bridge-server", feature = "bridge-ssr"))]
-  methods! {
-    pub(super) fn len(&self) -> usize => self.entries.len();
-    pub(super) fn count(&self, owner: Option<u64>) -> usize => self.counts.count(owner);
-  }
+  methods! { pub(super) fn len(&self) -> usize => self.entries.len(); }
+  methods! { pub(super) fn count(&self, owner: Option<u64>) -> usize => self.counts.count(owner); }
   pub(super) fn reserve(&mut self, owner: Option<u64>) {
     self.counts.inc(owner);
   }
@@ -55,10 +53,8 @@ impl<T> OwnedBridgeTable<T> {
     self.entries.get(&id).map(|e| &e.value)
   }
   #[cfg(any(feature = "bridge-server", feature = "bridge-timer"))]
-  methods! {
-    pub(super) fn get_mut(&mut self, id: u64) -> Option<&mut T> => self.entries.get_mut(&id).map(|e| &mut e.value);
-    pub(super) fn is_accessible_by(&self, id: u64, is_host: bool, caller_owner: Option<u64>) -> bool => self.entries.get(&id).is_some_and(|e| is_host || e.owner == caller_owner);
-  }
+  methods! { pub(super) fn get_mut(&mut self, id: u64) -> Option<&mut T> => self.entries.get_mut(&id).map(|e| &mut e.value); }
+  methods! { pub(super) fn is_accessible_by(&self, id: u64, is_host: bool, caller_owner: Option<u64>) -> bool => self.entries.get(&id).is_some_and(|e| is_host || e.owner == caller_owner); }
   #[cfg(any(feature = "bridge-http", feature = "bridge-timer"))]
   pub(super) fn get_entry(&self, id: u64) -> Option<&OwnedBridgeEntry<T>> {
     self.entries.get(&id)

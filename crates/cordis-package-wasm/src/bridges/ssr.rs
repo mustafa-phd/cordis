@@ -48,43 +48,6 @@ impl From<SlotProviderSource> for StoredSlotSource {
     }
   }
 }
-methods! { fn has_control_chars(s: &str) -> bool => s.bytes().any(|b| b < 0x20 || b == 0x7f); }
-fn has_dangerous_url_scheme(s: &str) -> bool {
-  let trimmed = s.trim_start();
-  let prefix = trimmed.as_bytes();
-  let starts_ci = |lit: &[u8]| prefix.len() >= lit.len() && prefix[..lit.len()].eq_ignore_ascii_case(lit);
-  starts_ci(b"javascript:") || starts_ci(b"data:") || starts_ci(b"vbscript:")
-}
-fn is_same_origin_relative_href(href: &str) -> bool {
-  let h = href.trim();
-  h.starts_with('/') && !h.starts_with("//") && !h.contains("://") && !h.contains('\\') && !has_control_chars(h) && !has_dangerous_url_scheme(h)
-}
-fn is_safe_untrusted_head_element(el: &SsrHeadElement) -> bool {
-  match el {
-    SsrHeadElement::Style(_) | SsrHeadElement::HttpEquiv { .. } | SsrHeadElement::Charset(_) => false,
-    SsrHeadElement::Meta { name, content } => {
-      bail_if!(has_control_chars(name) || has_control_chars(content) || has_dangerous_url_scheme(content), false);
-      let n = name.trim();
-      bail_if!(n.is_empty() || !n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':')), false);
-      !["referrer", "content-security-policy", "csp", "refresh", "x-ua-compatible", "http-equiv"].iter().any(|blocked| n.eq_ignore_ascii_case(blocked))
-    }
-    SsrHeadElement::PropertyMeta { property, content } => {
-      bail_if!(has_control_chars(property) || has_control_chars(content) || has_dangerous_url_scheme(content), false);
-      let p = property.trim();
-      let allowed_prefix = ["og:", "article:", "music:", "video:", "book:", "profile:"].iter().any(|pre| p.len() > pre.len() && p.as_bytes()[..pre.len()].eq_ignore_ascii_case(pre.as_bytes()));
-      allowed_prefix && p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
-    }
-    SsrHeadElement::Link { rel, href } => {
-      bail_if!(has_control_chars(rel) || !is_same_origin_relative_href(href), false);
-      let r = rel.trim();
-      ["stylesheet", "icon", "canonical", "manifest", "alternate", "prev", "next", "author"].iter().any(|allowed| r.eq_ignore_ascii_case(allowed))
-    }
-    SsrHeadElement::Preload { href, as_type, crossorigin } => {
-      let a = as_type.trim();
-      crossorigin.is_none() && is_same_origin_relative_href(href) && !has_control_chars(as_type) && ["style", "image", "font", "audio", "video"].iter().any(|allowed| a.eq_ignore_ascii_case(allowed))
-    }
-  }
-}
 def_struct! { struct HeadHookEntry { priority: i32, event_name: Arc<str>, handle_slot: Option<WasmPluginHandleSlot>, trusted: bool, } }
 def_struct! { struct SlotProviderEntry { priority: i32, slot_name: Arc<str>, source: StoredSlotSource, handle_slot: Option<WasmPluginHandleSlot>, } }
 pub const DEFAULT_HEAD_HOOK_CONCURRENCY: usize = 16;
@@ -241,7 +204,7 @@ impl SsrBridge {
           when!(out.len() >= max_elements || total_bytes >= max_bytes => break);
           if let Ok(els) = res {
             for el in els {
-              when!(!trusted && !is_safe_untrusted_head_element(&el) => continue);
+              when!(!trusted && !cordis_ssr::is_safe_head_element(&el) => continue);
               when!(out.len() >= max_elements => break 'outer);
               let next_bytes = total_bytes.saturating_add(el.byte_len());
               when!(next_bytes > max_bytes => break 'outer);
