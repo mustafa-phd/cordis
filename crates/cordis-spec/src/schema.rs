@@ -1,5 +1,5 @@
 pub use crate::eval::SchemaError;
-use crate::value::{ConfigObject, ConfigValue, de_guarded, de_guarded_seq, ser_guarded};
+use crate::value::{ConfigObject, ConfigValue, SchemaNodeGuard, de_guarded, de_guarded_seq, ser_guarded};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
@@ -73,6 +73,7 @@ pub enum ObjectAdditional {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub enum SchemaType {
   Boolean,
   Number {
@@ -175,6 +176,19 @@ pub enum SchemaType {
     #[serde(with = "guarded_schema_box")]
     root: Box<SchemaType>,
   },
+}
+
+impl Serialize for SchemaType {
+  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    Self::serialize(self, s)
+  }
+}
+
+impl<'de> Deserialize<'de> for SchemaType {
+  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    let _g = SchemaNodeGuard::enter(serde::de::Error::custom)?;
+    Self::deserialize(d)
+  }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -586,17 +600,18 @@ impl SchemaType {
     e.push(("$schema".into(), ConfigValue::String("https://json-schema.org/draft/2020-12/schema".into())));
     push_opt(&mut e, "title", title.map(|s| ConfigValue::String(s.into())));
     push_opt(&mut e, "description", description.map(|s| ConfigValue::String(s.into())));
-    self.write_json_schema(0, &mut e);
+    let mut remaining = MAX_SCHEMA_NODES.saturating_sub(1);
+    self.write_json_schema(0, &mut remaining, &mut e);
     ConfigValue::Object(ConfigObject::from_unique_entries(e))
   }
-  fn build_json_schema_node(&self, depth: usize, desc: Option<&String>, default: Option<&ConfigValue>) -> ConfigValue {
+  fn build_json_schema_node(&self, depth: usize, remaining: &mut usize, desc: Option<&String>, default: Option<&ConfigValue>) -> ConfigValue {
     use ConfigValue as V;
-    if depth >= MAX_SCHEMA_DEPTH {
+    if depth >= MAX_SCHEMA_DEPTH || *remaining == 0 {
       return V::Object(ConfigObject::new());
     }
+    *remaining -= 1;
     let il = |n: usize| V::Int(i64::try_from(n).unwrap_or(i64::MAX));
     let ty = |t: &str| V::String(t.into());
-    let child = |s: &Self| s.build_json_schema_node(depth + 1, None, None);
     if desc.is_none() {
       match (self, default) {
         (Self::Boolean, None) => return small_obj([("type", ty("boolean"))]),
@@ -617,12 +632,16 @@ impl SchemaType {
         (Self::Number { min: Some(lo), max: Some(hi), integer, exclusive_min: None, exclusive_max: None, multiple_of: None }, None) if lo.is_finite() && hi.is_finite() => {
           return small_obj([("type", ty(if *integer { "integer" } else { "number" })), ("minimum", V::Float(*lo)), ("maximum", V::Float(*hi))]);
         }
-        (Self::Array { items, min_items: None, max_items: Some(max), unique_items: false }, None) => return small_obj([("type", ty("array")), ("items", child(items)), ("maxItems", il(*max))]),
-        (Self::Map { values, min_properties: None, max_properties: None }, None) => return small_obj([("type", ty("object")), ("additionalProperties", child(values))]),
-        (Self::Union { variants }, None) => return small_obj([("anyOf", V::Array(variants.iter().map(child).collect()))]),
+        (Self::Array { items, min_items: None, max_items: Some(max), unique_items: false }, None) => {
+          return small_obj([("type", ty("array")), ("items", items.build_json_schema_node(depth + 1, remaining, None, None)), ("maxItems", il(*max))]);
+        }
+        (Self::Map { values, min_properties: None, max_properties: None }, None) => {
+          return small_obj([("type", ty("object")), ("additionalProperties", values.build_json_schema_node(depth + 1, remaining, None, None))]);
+        }
+        (Self::Union { variants }, None) => return small_obj([("anyOf", build_json_schema_seq(variants, depth + 1, remaining))]),
         (Self::Ref(name), None) => return small_obj([("$ref", V::String(format_ref_pointer(name)))]),
         (Self::Object { fields, additional: ObjectAdditional::Closed, min_properties: None, max_properties: None, dependent_required }, None) if dependent_required.is_empty() => {
-          let (props, req) = build_obj_props(fields, depth);
+          let (props, req) = build_obj_props(fields, depth, remaining);
           return if req.is_empty() {
             small_obj([("type", ty("object")), ("properties", props), ("additionalProperties", V::Bool(false))])
           } else {
@@ -633,12 +652,12 @@ impl SchemaType {
       }
     }
     let mut out = Vec::with_capacity(6 + usize::from(desc.is_some()) + usize::from(default.is_some()));
-    self.write_json_schema(depth, &mut out);
+    self.write_json_schema(depth, remaining, &mut out);
     push_opt(&mut out, "description", desc.map(|d| V::String(d.clone())));
     push_opt(&mut out, "default", default.cloned());
     V::Object(ConfigObject::from_unique_entries(out))
   }
-  fn write_json_schema(&self, depth: usize, out: &mut Vec<(String, ConfigValue)>) {
+  fn write_json_schema(&self, depth: usize, remaining: &mut usize, out: &mut Vec<(String, ConfigValue)>) {
     use ConfigValue as V;
     if depth >= MAX_SCHEMA_DEPTH {
       return;
@@ -651,7 +670,6 @@ impl SchemaType {
       _ => Some(self.name()),
     };
     push_opt(out, "type", ty.map(|s| V::String(s.into())));
-    let child = |s: &Self| s.build_json_schema_node(depth + 1, None, None);
     let push_seq = |out: &mut Vec<(String, V)>, min: Option<usize>, max: Option<usize>, uniq: bool| {
       push_opt(out, "minItems", min.map(il));
       push_opt(out, "maxItems", max.map(il));
@@ -682,26 +700,26 @@ impl SchemaType {
         push_opt(out, "enum", one_of.as_ref().map(|vals| V::Array(vals.iter().cloned().map(V::String).collect())));
       }
       Self::Array { items, max_items, min_items, unique_items } => {
-        out.push(("items".into(), child(items)));
+        out.push(("items".into(), items.build_json_schema_node(depth + 1, remaining, None, None)));
         push_seq(out, *min_items, *max_items, *unique_items);
       }
       Self::Tuple { prefix_items, rest, min_items, max_items, unique_items } => {
-        out.push(("prefixItems".into(), V::Array(prefix_items.iter().map(child).collect())));
+        out.push(("prefixItems".into(), build_json_schema_seq(prefix_items, depth + 1, remaining)));
         match rest {
           TupleRest::Closed => out.push(("items".into(), V::Bool(false))),
           TupleRest::Open => {}
-          TupleRest::Schema(s) => out.push(("items".into(), child(s))),
+          TupleRest::Schema(s) => out.push(("items".into(), s.build_json_schema_node(depth + 1, remaining, None, None))),
         }
         push_seq(out, *min_items, *max_items, *unique_items);
       }
       Self::Object { fields, additional, min_properties, max_properties, dependent_required } => {
-        let (props, req) = build_obj_props(fields, depth);
+        let (props, req) = build_obj_props(fields, depth, remaining);
         out.push(("properties".into(), props));
         push_opt(out, "required", (!req.is_empty()).then_some(V::Array(req)));
         match additional {
           ObjectAdditional::Closed => out.push(("additionalProperties".into(), V::Bool(false))),
           ObjectAdditional::Open => {}
-          ObjectAdditional::Schema(s) => out.push(("additionalProperties".into(), child(s))),
+          ObjectAdditional::Schema(s) => out.push(("additionalProperties".into(), s.build_json_schema_node(depth + 1, remaining, None, None))),
         }
         push_props(out, *min_properties, *max_properties);
         if !dependent_required.is_empty() {
@@ -717,19 +735,19 @@ impl SchemaType {
         } else {
           "allOf"
         };
-        out.push((kw.into(), V::Array(variants.iter().map(child).collect())));
+        out.push((kw.into(), build_json_schema_seq(variants, depth + 1, remaining)));
       }
-      Self::Optional { inner } => out.push(("anyOf".into(), V::Array(vec![child(inner), small_obj([("type", V::String("null".into()))])]))),
+      Self::Optional { inner } => out.push(("anyOf".into(), V::Array(vec![inner.build_json_schema_node(depth + 1, remaining, None, None), small_obj([("type", V::String("null".into()))])]))),
       Self::Map { values, min_properties, max_properties } => {
-        out.push(("additionalProperties".into(), child(values)));
+        out.push(("additionalProperties".into(), values.build_json_schema_node(depth + 1, remaining, None, None)));
         push_props(out, *min_properties, *max_properties);
       }
       Self::Const(v) => out.push(("const".into(), v.clone())),
       Self::Enum(vals) => out.push(("enum".into(), V::Array(vals.clone()))),
       Self::Conditional { if_schema, then_schema, else_schema } => {
-        out.push(("if".into(), child(if_schema)));
-        push_opt(out, "then", then_schema.as_deref().map(child));
-        push_opt(out, "else", else_schema.as_deref().map(child));
+        out.push(("if".into(), if_schema.build_json_schema_node(depth + 1, remaining, None, None)));
+        push_opt(out, "then", then_schema.as_deref().map(|s| s.build_json_schema_node(depth + 1, remaining, None, None)));
+        push_opt(out, "else", else_schema.as_deref().map(|s| s.build_json_schema_node(depth + 1, remaining, None, None)));
       }
       Self::Ref(name) => out.push(("$ref".into(), V::String(format_ref_pointer(name)))),
       Self::Defs { .. } => {
@@ -745,14 +763,30 @@ impl SchemaType {
           cur = root;
           d += 1;
         }
-        if !merged.is_empty() {
-          let entries = merged.into_iter().map(|(k, v)| (k.to_owned(), v.build_json_schema_node(d, None, None))).collect();
+        if !merged.is_empty() && *remaining > 0 {
+          let mut entries = Vec::with_capacity(merged.len().min(*remaining));
+          for (k, v) in merged {
+            if *remaining == 0 {
+              break;
+            }
+            entries.push((k.to_owned(), v.build_json_schema_node(d, remaining, None, None)));
+          }
           out.push(("$defs".into(), V::Object(ConfigObject::from_unique_entries(entries))));
         }
-        cur.write_json_schema(d, out);
+        cur.write_json_schema(d, remaining, out);
       }
     }
   }
+}
+fn build_json_schema_seq(items: &[SchemaType], depth: usize, remaining: &mut usize) -> ConfigValue {
+  let mut out = Vec::with_capacity(items.len().min(*remaining));
+  for item in items {
+    if *remaining == 0 {
+      break;
+    }
+    out.push(item.build_json_schema_node(depth, remaining, None, None));
+  }
+  ConfigValue::Array(out)
 }
 fn format_ref_pointer(name: &str) -> String {
   let mut out = String::with_capacity(8 + name.len());
@@ -770,16 +804,20 @@ fn small_obj<const N: usize>(e: [(&str, ConfigValue); N]) -> ConfigValue {
   ConfigValue::Object(ConfigObject::from_small_array(e.map(|(k, v)| (k.into(), v))))
 }
 
-fn build_obj_props(fields: &BTreeMap<String, Field>, depth: usize) -> (ConfigValue, Vec<ConfigValue>) {
-  let mut req = Vec::with_capacity(fields.len());
-  let mut mk = |(n, f): (&String, &Field)| {
+fn build_obj_props(fields: &BTreeMap<String, Field>, depth: usize, remaining: &mut usize) -> (ConfigValue, Vec<ConfigValue>) {
+  let cap = fields.len().min(*remaining);
+  let mut req = Vec::with_capacity(cap);
+  let mut entries = Vec::with_capacity(cap);
+  for (n, f) in fields {
+    if *remaining == 0 {
+      break;
+    }
     if f.required {
       req.push(ConfigValue::String(n.clone()));
     }
-    (n.clone(), f.schema.build_json_schema_node(depth + 1, f.description.as_ref(), f.default.as_ref()))
-  };
-  let obj = if fields.len() <= 8 { ConfigObject::from_small_iter(fields.iter().map(&mut mk)) } else { ConfigObject::from_unique_entries(fields.iter().map(&mut mk).collect()) };
-  (ConfigValue::Object(obj), req)
+    entries.push((n.clone(), f.schema.build_json_schema_node(depth + 1, remaining, f.description.as_ref(), f.default.as_ref())));
+  }
+  (ConfigValue::Object(ConfigObject::from_unique_entries(entries)), req)
 }
 
 fn push_opt(out: &mut Vec<(String, ConfigValue)>, k: &str, v: Option<ConfigValue>) {

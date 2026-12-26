@@ -1,4 +1,4 @@
-use crate::schema::MAX_SCHEMA_DEPTH;
+use crate::schema::{MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES};
 use serde::{Deserialize, Serialize};
 use std::{cell::Cell, cmp::Ordering, fmt, ops::Deref, slice, sync::Arc};
 
@@ -118,7 +118,10 @@ fn eq_stack<'a>(mut st: Vec<(&'a ConfigValue, &'a ConfigValue)>) -> bool {
   }
   true
 }
-thread_local! { static SERDE_DEPTH: Cell<usize> = const { Cell::new(0) }; }
+thread_local! {
+  static SERDE_DEPTH: Cell<usize> = const { Cell::new(0) };
+  static SERDE_SCHEMA_NODES: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
 
 #[cfg(feature = "std")]
 static HASH_SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -271,6 +274,38 @@ impl Drop for DepthGuard {
   }
 }
 
+pub(super) struct SchemaNodeGuard(bool);
+
+impl SchemaNodeGuard {
+  pub(super) fn enter<E>(err: impl FnOnce(String) -> E) -> Result<Self, E> {
+    match SERDE_SCHEMA_NODES.try_with(|c| {
+      let (active, count) = c.get();
+      let next = count + 1;
+      if next > MAX_SCHEMA_NODES {
+        return false;
+      }
+      c.set((active + 1, next));
+      true
+    }) {
+      Ok(true) => Ok(Self(true)),
+      Ok(false) => Err(err(format!("schema node limit exceeded (limit: {MAX_SCHEMA_NODES})"))),
+      Err(_) => Ok(Self(false)),
+    }
+  }
+}
+
+impl Drop for SchemaNodeGuard {
+  fn drop(&mut self) {
+    if self.0 {
+      let _ = SERDE_SCHEMA_NODES.try_with(|c| {
+        let (active, count) = c.get();
+        let next_active = active.saturating_sub(1);
+        c.set((next_active, if next_active == 0 { 0 } else { count }));
+      });
+    }
+  }
+}
+
 pub(super) fn de_guarded_seq<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(kind: &str, d: D) -> Result<Vec<T>, D::Error> {
   struct V<T>(std::marker::PhantomData<T>);
   impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for V<T> {
@@ -402,9 +437,6 @@ impl ConfigObject {
   }
   pub(super) fn from_small_array<const N: usize>(entries: [(String, ConfigValue); N]) -> Self {
     if N == 0 { Self(ObjectRepr::Empty) } else { Self(ObjectRepr::Small(Arc::from(entries))) }
-  }
-  pub(super) fn from_small_iter(entries: impl ExactSizeIterator<Item = (String, ConfigValue)>) -> Self {
-    if entries.len() == 0 { Self(ObjectRepr::Empty) } else { Self(ObjectRepr::Small(entries.collect())) }
   }
   fn ptr_eq(&self, other: &Self) -> bool {
     matches!((&self.0, &other.0), (ObjectRepr::Empty, ObjectRepr::Empty))
