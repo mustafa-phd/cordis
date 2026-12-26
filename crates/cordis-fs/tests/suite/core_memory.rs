@@ -1701,6 +1701,32 @@ fn policy_disjoint_utf8_prefixes_handle_multibyte_lcp_boundary() {
   assert!(!policy.permits(&denied, FsPermissionSet::READ));
 }
 
+#[test]
+fn policy_compile_without_prefix_entries_does_not_panic() {
+  let mem_url = Url::parse("memory:///dir/file.txt").unwrap();
+  let file_url = Url::parse("file:///dir/file.txt").unwrap();
+
+  let deny_all = FsPolicy::compile(FsIntercept::deny_all()).unwrap();
+  assert!(!deny_all.permits(&mem_url, FsPermissionSet::READ));
+  assert!(!deny_all.permits(&file_url, FsPermissionSet::READ));
+  assert!(deny_all.confinement_root(&file_url, FsPermissionSet::READ).is_none());
+
+  let scheme_only = FsPolicy::compile(FsIntercept::deny_all().with_scheme("memory", FsPermissionSet::READ)).unwrap();
+  assert!(scheme_only.permits(&mem_url, FsPermissionSet::READ));
+  assert!(!scheme_only.permits(&mem_url, FsPermissionSet::WRITE));
+  assert!(!scheme_only.permits(&file_url, FsPermissionSet::READ));
+
+  let catch_all = FsPolicy::compile(FsIntercept::allow("", FsPermissionSet::READ)).unwrap();
+  assert!(catch_all.permits(&mem_url, FsPermissionSet::READ));
+  assert!(catch_all.permits(&file_url, FsPermissionSet::READ));
+  assert!(!catch_all.permits(&file_url, FsPermissionSet::WRITE));
+  assert!(catch_all.confinement_root(&file_url, FsPermissionSet::READ).is_none());
+
+  let empty_perms = FsPolicy::compile(FsIntercept::allow("memory:///dir/", FsPermissionSet::NONE)).unwrap();
+  assert!(!empty_perms.permits(&mem_url, FsPermissionSet::READ));
+  assert!(empty_perms.permits(&mem_url, FsPermissionSet::NONE));
+}
+
 #[cfg(feature = "memory")]
 #[tokio::test]
 async fn memory_statfs_reflects_quota_and_errors() {
