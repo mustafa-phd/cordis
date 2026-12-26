@@ -388,6 +388,11 @@ async fn run_all_benchmarks() {
       let d: KvGetRequest = decode_bounded(&encoded, 64 * 1024).expect("dec");
       black_box((b, d));
     });
+    let payload_64k = vec![0x5Au8; 64 * 1024];
+    bench_sync("wire_codec_encode_bounded_64k", 5_000, || {
+      let b = encode_bounded(black_box(&payload_64k), 1024 * 1024).expect("enc 64k");
+      black_box(b);
+    });
   }
 
   // 10. KvStore & VariablesStore hot operations
@@ -511,4 +516,190 @@ async fn run_all_benchmarks() {
     })
     .await;
   }
+}
+
+#[cfg(feature = "wasi-http")]
+fn build_sdk_bench_component(crate_name: &str, lib_rs: &str) -> Vec<u8> {
+  use std::path::Path;
+  use std::process::Command;
+
+  assert!(common::has_wasm32_wasip2_target(), "wasm32-wasip2 target is required");
+  let sdk_path = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("crates dir").join("cordis-package-sdk");
+  let target_dir = std::env::temp_dir().join("cordis-wasm-sdk-perf-bench-target");
+
+  let dir = common::TempDir::new(crate_name);
+  let src_dir = dir.path().join("src");
+  std::fs::create_dir_all(&src_dir).expect("mkdir src");
+  let cargo_toml = format!(
+    "[workspace]\n[package]\nname = \"{crate_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ncrate-type = [\"cdylib\"]\n[dependencies]\ncordis-package-sdk = {{ path = {:?}, features = [\"wasi-http\"] }}\n",
+    sdk_path
+  );
+  std::fs::write(dir.path().join("Cargo.toml"), cargo_toml).expect("write Cargo.toml");
+  std::fs::write(src_dir.join("lib.rs"), lib_rs).expect("write lib.rs");
+
+  let status = Command::new("cargo")
+    .args(["build", "--release", "--manifest-path"])
+    .arg(dir.path().join("Cargo.toml"))
+    .args(["--target", "wasm32-wasip2", "--target-dir"])
+    .arg(&target_dir)
+    .status()
+    .expect("spawn cargo build for sdk perf bench guest");
+  assert!(status.success(), "cargo build failed for {crate_name}: {status}");
+  let wasm_name = format!("{}.wasm", crate_name.replace('-', "_"));
+  std::fs::read(target_dir.join("wasm32-wasip2").join("release").join(wasm_name)).expect("read compiled wasm32-wasip2 bench component")
+}
+
+#[cfg(feature = "wasi-http")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "performance benchmark harness; run with --release -- --ignored --nocapture"]
+async fn run_wasi_http_perf_benchmarks() {
+  use cordis_package_wasm::WasiHttpStreamingIncomingRequest;
+  use futures_util::{StreamExt, stream};
+
+  println!("=== cordis-package-wasm WASI HTTP --release benchmarks (median ns/op) ===");
+
+  // 1. WASI HTTP header lookup: 10 headers vs 64 headers (10 lookups per request)
+  let hdr_lookup_wasm = compile_wasi_http_component(
+    "bench-hdr-lookup",
+    WasiHttpWatSpec {
+      data: r#"
+        (data (i32.const 1024) "x-hdr-00") (data (i32.const 1040) "x-hdr-03")
+        (data (i32.const 1056) "x-hdr-05") (data (i32.const 1072) "x-hdr-07")
+        (data (i32.const 1088) "x-hdr-09") (data (i32.const 1104) "X-Hdr-02")
+        (data (i32.const 1120) "X-Hdr-04") (data (i32.const 1136) "x-missing-1")
+        (data (i32.const 1152) "x-missing-2") (data (i32.const 1168) "x-hdr-01")
+      "#,
+      imports: &["req-headers", "fields-has", "fields-drop", "fields-new", "resp-new", "resp-set-status", "outparam-set"],
+      body: r#"
+        (local $hdrs i32) (local $resp i32)
+        (local.set $hdrs (call $req-headers (local.get $req)))
+        (drop (call $fields-has (local.get $hdrs) (i32.const 1024) (i32.const 8)))
+        (drop (call $fields-has (local.get $hdrs) (i32.const 1040) (i32.const 8)))
+        (drop (call $fields-has (local.get $hdrs) (i32.const 1056) (i32.const 8)))
+        (drop (call $fields-has (local.get $hdrs) (i32.const 1072) (i32.const 8)))
+        (drop (call $fields-has (local.get $hdrs) (i32.const 1088) (i32.const 8)))
+        (drop (call $fields-has (local.get $hdrs) (i32.const 1104) (i32.const 8)))
+        (drop (call $fields-has (local.get $hdrs) (i32.const 1120) (i32.const 8)))
+        (drop (call $fields-has (local.get $hdrs) (i32.const 1136) (i32.const 11)))
+        (drop (call $fields-has (local.get $hdrs) (i32.const 1152) (i32.const 11)))
+        (drop (call $fields-has (local.get $hdrs) (i32.const 1168) (i32.const 8)))
+        (call $fields-drop (local.get $hdrs))
+        (local.set $resp (call $resp-new (call $fields-new)))
+        (drop (call $resp-set-status (local.get $resp) (i32.const 200)))
+        (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+      "#,
+      ..Default::default()
+    },
+  );
+  let ctx = Context::new();
+  let loader = common::permissive_loader(WasmResourceLimits { max_payload_bytes: 2 * 1024 * 1024, max_inbound_stream_bytes: 2 * 1024 * 1024, max_host_calls: Some(2_000), ..Default::default() });
+  let (f_hdr, h_hdr) = common::mount_loaded(&ctx, &loader, "bench-hdr-lookup", hdr_lookup_wasm).await.expect("mount hdr");
+  let headers_10: Vec<(String, Vec<u8>)> = (0..10).map(|i| (format!("X-Hdr-{i:02}"), format!("val-{i:02}").into_bytes())).collect();
+  let headers_64: Vec<(String, Vec<u8>)> = (0..64).map(|i| (format!("X-Hdr-{i:02}"), format!("val-{i:02}").into_bytes())).collect();
+
+  bench_async("wasi_http_header_lookup_10", 1_000, || {
+    let h = &h_hdr;
+    let hdrs = headers_10.clone();
+    async move {
+      let req =
+        WasiHttpIncomingRequestData { method: "GET".into(), scheme: Some("http".into()), authority: Some("localhost".into()), path_with_query: Some("/".into()), headers: hdrs, body: Vec::new() };
+      let resp = h.handle_wasi_http_request(req).await.expect("hdr10");
+      black_box(resp);
+    }
+  })
+  .await;
+
+  bench_async("wasi_http_header_lookup_64", 1_000, || {
+    let h = &h_hdr;
+    let hdrs = headers_64.clone();
+    async move {
+      let req =
+        WasiHttpIncomingRequestData { method: "GET".into(), scheme: Some("http".into()), authority: Some("localhost".into()), path_with_query: Some("/".into()), headers: hdrs, body: Vec::new() };
+      let resp = h.handle_wasi_http_request(req).await.expect("hdr64");
+      black_box(resp);
+    }
+  })
+  .await;
+  f_hdr.dispose().await.expect("dispose hdr");
+
+  // 2. Real SDK guest: 512 KiB buffered vs streaming + 1 MiB response writing
+  let sdk_payload_wasm = build_sdk_bench_component(
+    "sdk-perf-payload-guest",
+    r#"
+use cordis_package_sdk::wasi_http::{HttpHandler, Request, Response};
+
+struct PayloadHandler;
+impl HttpHandler for PayloadHandler {
+  type Response = Response;
+  fn handle(req: Request) -> Response {
+    let size = if req.path() == "/1m" { 1024 * 1024 } else { 512 * 1024 };
+    Response::bytes(vec![0x5Au8; size])
+  }
+}
+cordis_package_sdk::export_http_handler!(PayloadHandler);
+"#,
+  );
+  let (f_pay, h_pay) = common::mount_loaded(&ctx, &loader, "sdk-perf-payload", sdk_payload_wasm).await.expect("mount payload");
+
+  bench_async("wasi_http_buffered_512k", 100, || {
+    let h = &h_pay;
+    async move {
+      let req = WasiHttpIncomingRequestData {
+        method: "GET".into(),
+        scheme: Some("http".into()),
+        authority: Some("localhost".into()),
+        path_with_query: Some("/512k".into()),
+        headers: Vec::new(),
+        body: Vec::new(),
+      };
+      let resp = h.handle_wasi_http_request(req).await.expect("buf 512k");
+      assert_eq!(resp.body.len(), 512 * 1024);
+      black_box(resp);
+    }
+  })
+  .await;
+
+  bench_async("wasi_http_streaming_512k", 100, || {
+    let h = &h_pay;
+    async move {
+      let req = WasiHttpStreamingIncomingRequest {
+        method: "GET".into(),
+        scheme: Some("http".into()),
+        authority: Some("localhost".into()),
+        path_with_query: Some("/512k".into()),
+        headers: Vec::new(),
+        body: Box::pin(stream::empty()),
+        max_body_bytes: 2 * 1024 * 1024,
+        between_bytes_timeout: None,
+      };
+      let mut resp = h.handle_wasi_http_request_streaming(req).await.expect("stream 512k");
+      let mut total = 0usize;
+      while let Some(c) = resp.body.next().await {
+        total += c.expect("chunk").len();
+      }
+      assert_eq!(total, 512 * 1024);
+      black_box(total);
+    }
+  })
+  .await;
+
+  bench_async("wasi_http_sdk_write_1m", 60, || {
+    let h = &h_pay;
+    async move {
+      let req = WasiHttpIncomingRequestData {
+        method: "GET".into(),
+        scheme: Some("http".into()),
+        authority: Some("localhost".into()),
+        path_with_query: Some("/1m".into()),
+        headers: Vec::new(),
+        body: Vec::new(),
+      };
+      let resp = h.handle_wasi_http_request(req).await.expect("buf 1m");
+      assert_eq!(resp.body.len(), 1024 * 1024);
+      black_box(resp);
+    }
+  })
+  .await;
+
+  f_pay.dispose().await.expect("dispose payload");
 }

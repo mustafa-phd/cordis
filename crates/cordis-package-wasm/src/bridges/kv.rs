@@ -1,5 +1,5 @@
 use crate::WasmRpcService;
-use crate::bridges::{decode_postcard_str, decode_rpc_borrowed, encode_rpc_bounded, encode_rpc_opt_bytes_bounded};
+use crate::bridges::{decode_postcard_single_str_bounded, decode_postcard_str_pair_bounded, encode_rpc_bounded, encode_rpc_opt_bytes_bounded};
 use crate::stores::check_kv_val_len;
 use crate::wire::services::SERVICE_KV;
 use crate::wire::services::kv::{
@@ -8,36 +8,6 @@ use crate::wire::services::kv::{
 };
 
 pub use crate::stores::{DEFAULT_MAX_BATCH_ITEMS, DEFAULT_MAX_BYTES_PER_STORE, DEFAULT_MAX_KEYS_PER_STORE, DEFAULT_MAX_TOTAL_BYTES, DEFAULT_MAX_TOTAL_KEYS, KvStore};
-
-#[inline]
-fn decode_kv_key_req(payload: &[u8], max_bytes: usize) -> Result<(&str, &str), String> {
-  if payload.len() <= max_bytes
-    && let Some((store, rest)) = decode_postcard_str(payload)
-    && let Some((key, tail)) = decode_postcard_str(rest)
-    && tail.is_empty()
-  {
-    return Ok((store, key));
-  }
-  let req: BorrowedKvKeyReq<'_> = decode_rpc_borrowed(payload, max_bytes)?;
-  Ok((req.store, req.key))
-}
-
-#[derive(serde::Deserialize)]
-struct BorrowedKvKeyReq<'a> {
-  store: &'a str,
-  key: &'a str,
-}
-
-#[derive(serde::Deserialize)]
-struct BorrowedKvStoreReq<'a> {
-  store: &'a str,
-}
-
-#[derive(serde::Deserialize)]
-struct BorrowedKvPrefixReq<'a> {
-  store: &'a str,
-  prefix: &'a str,
-}
 
 macro_rules! kv_rpc_dispatch {
   ($caller:expr, $method:expr, $payload:expr, $max_bytes:expr; $( $name:literal ($req:ident : $req_ty:ty) $arrow:tt $body:expr ),+ $(,)?) => {
@@ -53,35 +23,35 @@ pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
     let max_bytes = caller.max_payload_bytes();
     match method {
       "get" => {
-        let (store_name, key) = decode_kv_key_req(payload, max_bytes)?;
+        let (store_name, key) = decode_postcard_str_pair_bounded(payload, max_bytes)?;
         caller.check_kv_store(store_name)?;
         store.with_value(store_name, key, |v| encode_rpc_opt_bytes_bounded(v, max_bytes))
       }
       "exists" => {
-        let req: BorrowedKvKeyReq<'_> = decode_rpc_borrowed(payload, max_bytes)?;
-        caller.check_kv_store(req.store)?;
-        encode_rpc_bounded(&KvExistsResponse { exists: store.exists(req.store, req.key) }, max_bytes)
+        let (store_name, key) = decode_postcard_str_pair_bounded(payload, max_bytes)?;
+        caller.check_kv_store(store_name)?;
+        encode_rpc_bounded(&KvExistsResponse { exists: store.exists(store_name, key) }, max_bytes)
       }
       "delete" => {
-        let req: BorrowedKvKeyReq<'_> = decode_rpc_borrowed(payload, max_bytes)?;
-        caller.check_kv_store(req.store)?;
-        encode_rpc_bounded(&KvDeleteResponse { deleted: store.delete(req.store, req.key) }, max_bytes)
+        let (store_name, key) = decode_postcard_str_pair_bounded(payload, max_bytes)?;
+        caller.check_kv_store(store_name)?;
+        encode_rpc_bounded(&KvDeleteResponse { deleted: store.delete(store_name, key) }, max_bytes)
       }
       "get_versioned" => {
-        let req: BorrowedKvKeyReq<'_> = decode_rpc_borrowed(payload, max_bytes)?;
-        caller.check_kv_store(req.store)?;
-        let entry = store.get_versioned_shared(req.store, req.key);
+        let (store_name, key) = decode_postcard_str_pair_bounded(payload, max_bytes)?;
+        caller.check_kv_store(store_name)?;
+        let entry = store.get_versioned_shared(store_name, key);
         encode_rpc_bounded(&(entry.as_ref().map(|(v, ver)| (v.as_ref(), *ver)),), max_bytes)
       }
       "list_keys" => {
-        let req: BorrowedKvStoreReq<'_> = decode_rpc_borrowed(payload, max_bytes)?;
-        caller.check_kv_store(req.store)?;
-        encode_rpc_bounded(&KvListKeysResponse { keys: store.list_keys_bounded(req.store, None, max_bytes)? }, max_bytes)
+        let store_name = decode_postcard_single_str_bounded(payload, max_bytes)?;
+        caller.check_kv_store(store_name)?;
+        encode_rpc_bounded(&KvListKeysResponse { keys: store.list_keys_bounded(store_name, None, max_bytes)? }, max_bytes)
       }
       "list_keys_prefix" => {
-        let req: BorrowedKvPrefixReq<'_> = decode_rpc_borrowed(payload, max_bytes)?;
-        caller.check_kv_store(req.store)?;
-        encode_rpc_bounded(&KvListKeysResponse { keys: store.list_keys_bounded(req.store, Some(req.prefix), max_bytes)? }, max_bytes)
+        let (store_name, prefix) = decode_postcard_str_pair_bounded(payload, max_bytes)?;
+        caller.check_kv_store(store_name)?;
+        encode_rpc_bounded(&KvListKeysResponse { keys: store.list_keys_bounded(store_name, Some(prefix), max_bytes)? }, max_bytes)
       }
       _ => kv_rpc_dispatch! {
         caller, method, payload, max_bytes;

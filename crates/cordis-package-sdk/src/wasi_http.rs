@@ -1125,7 +1125,8 @@ mod imp {
   use crate::wasi_http::wit::wasi::io::poll;
   use crate::wasi_http::wit::wasi::io::streams::{InputStream, OutputStream, StreamError};
 
-  const WASI_WRITE_CHUNK_BYTES: usize = 4096;
+  const WASI_BLOCKING_WRITE_MAX_BYTES: usize = 4096;
+  const WASI_WRITE_CHUNK_BYTES: usize = 65_536;
   const WASI_READ_CHUNK_BYTES: usize = 65_536;
 
   macro_rules! wit_enum_conv {
@@ -1170,10 +1171,26 @@ mod imp {
     }
   }
 
+  fn map_io_error(err: &crate::wasi_http::wit::wasi::io::error::Error, fallback_limit: Option<usize>) -> HttpError {
+    match types::http_error_code(err) {
+      Some(types::ErrorCode::HttpRequestBodySize(limit)) | Some(types::ErrorCode::HttpResponseBodySize(limit)) => {
+        let max = limit.and_then(|n| usize::try_from(n).ok()).or(fallback_limit).unwrap_or(0);
+        HttpError::BodyTooLarge { size: max.saturating_add(1), limit: max }
+      }
+      Some(types::ErrorCode::ConnectionReadTimeout | types::ErrorCode::HttpResponseTimeout | types::ErrorCode::ConnectionTimeout) => HttpError::Transport(String::from("HTTP stream timed out")),
+      Some(types::ErrorCode::HttpProtocolError) => HttpError::Transport(String::from("HTTP stream protocol error")),
+      Some(types::ErrorCode::HttpResponseIncomplete) => HttpError::Transport(String::from("HTTP stream incomplete")),
+      Some(types::ErrorCode::ConnectionTerminated | types::ErrorCode::ConnectionRefused) => HttpError::Transport(String::from("HTTP connection error")),
+      Some(_) => HttpError::Transport(String::from("HTTP stream error")),
+      None => HttpError::Transport(String::from("HTTP stream operation failed")),
+    }
+  }
+
   fn error_to_response(err: HttpError) -> Response {
     match err {
-      HttpError::BodyTooLarge { size, limit } => Response::payload_too_large(format!("HTTP request body size {size} bytes exceeds limit of {limit} bytes")),
-      other => Response::internal_error(other.to_string()),
+      HttpError::BodyTooLarge { limit, .. } if limit > 0 => Response::payload_too_large(format!("HTTP request body exceeds limit of {limit} bytes")),
+      HttpError::BodyTooLarge { .. } => Response::payload_too_large("HTTP request body too large"),
+      _ => Response::internal_error("internal HTTP request error"),
     }
   }
 
@@ -1202,7 +1219,7 @@ mod imp {
           }
           return Ok(None);
         }
-        Err(StreamError::LastOperationFailed(err)) => return Err(HttpError::Transport(err.to_debug_string())),
+        Err(StreamError::LastOperationFailed(err)) => return Err(map_io_error(&err, Some(max_bytes))),
       }
     }
   }
@@ -1211,12 +1228,29 @@ mod imp {
     let Some(st) = stream else {
       return Err(HttpError::Transport(String::from("outgoing HTTP body stream already finished")));
     };
-    for chunk in payload.chunks(WASI_WRITE_CHUNK_BYTES) {
-      st.blocking_write_and_flush(chunk).map_err(|e| match e {
-        StreamError::Closed => HttpError::Transport(String::from("outgoing HTTP body stream closed unexpectedly")),
-        StreamError::LastOperationFailed(err) => HttpError::Transport(err.to_debug_string()),
-      })?;
+    if payload.is_empty() {
+      return Ok(());
     }
+    let map_write_err = |e: StreamError| match e {
+      StreamError::Closed => HttpError::Transport(String::from("outgoing HTTP body stream closed unexpectedly")),
+      StreamError::LastOperationFailed(err) => map_io_error(&err, None),
+    };
+    if payload.len() <= WASI_BLOCKING_WRITE_MAX_BYTES {
+      return st.blocking_write_and_flush(payload).map_err(map_write_err);
+    }
+    let mut offset = 0usize;
+    while offset < payload.len() {
+      let permitted = usize::try_from(st.check_write().map_err(map_write_err)?).unwrap_or(usize::MAX);
+      if permitted == 0 {
+        let pollable = st.subscribe();
+        pollable.block();
+        continue;
+      }
+      let take = permitted.min(WASI_WRITE_CHUNK_BYTES).min(payload.len() - offset);
+      st.write(&payload[offset..offset + take]).map_err(map_write_err)?;
+      offset += take;
+    }
+    st.blocking_flush().map_err(map_write_err)?;
     Ok(())
   }
 

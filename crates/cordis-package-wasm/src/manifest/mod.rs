@@ -492,7 +492,7 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
     let s = || SchemaType::String { min_len: None, max_len: None, one_of: None, format: None };
     let sa = || SchemaType::Array { items: Box::new(s()), max_items: None, min_items: None, unique_items: false };
     let str_or_arr = || SchemaType::Union { variants: vec![s(), sa()] };
-    let u = || SchemaType::Number { min: Some(0.0), max: None, integer: true, exclusive_min: None, exclusive_max: None };
+    let u = || SchemaType::Number { min: Some(0.0), max: None, integer: true, exclusive_min: None, exclusive_max: None, multiple_of: None };
     let opt = |t| SchemaType::Optional { inner: Box::new(t) };
     let add_opt = |mut b: ObjectBuilder, keys: &str, ty: &dyn Fn() -> SchemaType| -> ObjectBuilder {
       for k in keys.split_whitespace() {
@@ -500,8 +500,8 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
       }
       b
     };
-    let u8_num = || SchemaType::Number { min: Some(0.0), max: Some(255.0), integer: true, exclusive_min: None, exclusive_max: None };
-    let u16_num = || SchemaType::Number { min: Some(0.0), max: Some(65535.0), integer: true, exclusive_min: None, exclusive_max: None };
+    let u8_num = || SchemaType::Number { min: Some(0.0), max: Some(255.0), integer: true, exclusive_min: None, exclusive_max: None, multiple_of: None };
+    let u16_num = || SchemaType::Number { min: Some(0.0), max: Some(65535.0), integer: true, exclusive_min: None, exclusive_max: None, multiple_of: None };
     let fixed_bytes = |len: usize| SchemaType::Array { items: Box::new(u8_num()), max_items: Some(len), min_items: Some(len), unique_items: false };
     let limits = add_opt(
       SchemaType::object().field("max_event_hops", opt(u8_num()), false),
@@ -522,7 +522,7 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
       add_opt(
         SchemaType::object()
           .field("stdio_mode", opt(SchemaType::String { min_len: None, max_len: None, one_of: Some(vec!["drop".into(), "bounded_logger".into()]), format: None }), false)
-          .field("env", opt(SchemaType::Map { values: Box::new(s()) }), false)
+          .field("env", opt(SchemaType::Map { values: Box::new(s()), min_properties: None, max_properties: None }), false)
           .field("args", opt(sa()), false)
           .field("preopened_dirs", opt(SchemaType::Array { items: Box::new(preopen_dir), max_items: None, min_items: None, unique_items: false }), false),
         "allow_stdout allow_stderr allow_wall_clock allow_monotonic_clock",

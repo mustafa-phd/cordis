@@ -2866,3 +2866,55 @@ async fn rpc_http_and_server_bridges_enforce_method_status_forbidden_and_bounded
 
   root.fiber().dispose().await.unwrap();
 }
+
+#[cfg(feature = "bridges")]
+#[tokio::test]
+async fn kv_env_and_variables_bridges_reject_overflowing_and_overlong_varints() {
+  use cordis_package_wasm::bridges::{VariablesStore, env_rpc_service_with_keys, kv_rpc_service, variables_rpc_service};
+
+  let limits = WasmResourceLimits::default();
+  let caller = WasmRpcCallerContext::for_plugin(303, Arc::new(HashSet::new()), &limits);
+
+  let kv = KvStore::new();
+  kv.set("s".into(), "key".into(), b"secret".to_vec(), None).unwrap();
+  let kv_svc = kv_rpc_service(kv);
+
+  let allow_env: HashSet<String> = ["key".to_owned(), "a".to_owned()].into_iter().collect();
+  let env_svc = env_rpc_service_with_keys(allow_env, |k| Some(format!("val-{k}")));
+
+  let vars = VariablesStore::new();
+  vars.set("key", "secret");
+  vars.set("a", "secret-a");
+  let vars_svc = variables_rpc_service(vars);
+
+  // Overlong zero-padded varint encoding length 3 (`0x83 0x00`) for `"key"`.
+  let overlong_single = vec![0x83, 0x00, b'k', b'e', b'y'];
+  // Overflowing 10th-byte varint (`b = 0x02` at shift 63, which wraps to 0 if shifted unchecked) followed by `"key"`.
+  let overflow_10th_single = vec![0x83, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02, b'k', b'e', b'y'];
+
+  // KV pair payloads: valid first string `"s"` (`[0x01, b's']`) + malformed second string, and malformed first string + valid second string.
+  let overlong_kv_first = vec![0x81, 0x00, b's', 0x03, b'k', b'e', b'y'];
+  let overlong_kv_second = vec![0x01, b's', 0x83, 0x00, b'k', b'e', b'y'];
+  let overflow_kv_first = vec![0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02, b's', 0x03, b'k', b'e', b'y'];
+  let overflow_kv_second = vec![0x01, b's', 0x83, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02, b'k', b'e', b'y'];
+
+  for (label, payload) in [("overlong_single", &overlong_single), ("overflow_10th_single", &overflow_10th_single)] {
+    let env_err = env_svc.call_with_context(&caller, "get", payload.clone()).await.unwrap_err();
+    assert!(env_err.contains("postcard codec error"), "env.get must reject {label} with codec error, got: {env_err}");
+
+    let var_err = vars_svc.call_with_context(&caller, "get", payload.clone()).await.unwrap_err();
+    assert!(var_err.contains("postcard codec error"), "variables.get must reject {label} with codec error, got: {var_err}");
+
+    let kv_list_err = kv_svc.call_with_context(&caller, "list_keys", payload.clone()).await.unwrap_err();
+    assert!(kv_list_err.contains("postcard codec error"), "kv.list_keys must reject {label} with codec error, got: {kv_list_err}");
+  }
+
+  for method in ["get", "exists", "delete", "get_versioned", "list_keys_prefix"] {
+    for (label, payload) in
+      [("overlong_kv_first", &overlong_kv_first), ("overlong_kv_second", &overlong_kv_second), ("overflow_kv_first", &overflow_kv_first), ("overflow_kv_second", &overflow_kv_second)]
+    {
+      let err = kv_svc.call_with_context(&caller, method, payload.clone()).await.unwrap_err();
+      assert!(err.contains("postcard codec error"), "kv.{method} must reject {label} with codec error, got: {err}");
+    }
+  }
+}

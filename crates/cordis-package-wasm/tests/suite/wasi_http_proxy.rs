@@ -3912,3 +3912,74 @@ async fn wasi_http_and_custom_bridge_share_policy_and_concurrency_cap() {
   f_redir.dispose().await.expect("dispose redir-parity");
   redir_task.await.expect("redir server join");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_http_sdk_oversized_streamed_request_body_returns_413_without_debug_leak() {
+  use cordis_package_wasm::WasiHttpStreamingIncomingRequest;
+  use futures_util::{StreamExt, stream};
+
+  let wasm = build_sdk_http_component(
+    "sdk-oversized-body-413",
+    r#"
+use cordis_package_sdk::wasi_http::{HttpHandler, Request, Response};
+
+struct EchoLenHandler;
+impl HttpHandler for EchoLenHandler {
+  type Response = Response;
+  fn handle(req: Request) -> Response {
+    Response::text(format!("len={}", req.body.len()))
+  }
+}
+cordis_package_sdk::export_http_handler!(EchoLenHandler);
+"#,
+  );
+
+  let ctx = Context::new();
+  let loader = permissive_loader(WasmResourceLimits { max_payload_bytes: 64 * 1024, max_inbound_stream_bytes: 1024, ..Default::default() });
+  let (fiber, handle) = mount_loaded(&ctx, &loader, "sdk-oversized-413", wasm).await.expect("mount");
+
+  // 1. Streamed request body within the host 1024-byte limit succeeds with HTTP 200.
+  let ok_req = WasiHttpStreamingIncomingRequest {
+    method: "POST".into(),
+    scheme: Some("http".into()),
+    authority: Some("localhost".into()),
+    path_with_query: Some("/upload".into()),
+    headers: Vec::new(),
+    body: Box::pin(stream::iter(vec![Ok(cordis_http::Bytes::from(vec![b'a'; 512])), Ok(cordis_http::Bytes::from(vec![b'b'; 512]))])),
+    max_body_bytes: 1024,
+    between_bytes_timeout: None,
+  };
+  let mut ok_resp = handle.handle_wasi_http_request_streaming(ok_req).await.expect("within-limit streaming request");
+  assert_eq!(ok_resp.status, 200);
+  let mut ok_body = Vec::new();
+  while let Some(c) = ok_resp.body.next().await {
+    ok_body.extend_from_slice(&c.expect("ok chunk"));
+  }
+  assert_eq!(String::from_utf8_lossy(&ok_body), "len=1024");
+
+  // 2. Streamed request body exceeding the host 1024-byte limit returns HTTP 413 (not 500)
+  //    and does not leak internal host/Wasmtime debug strings.
+  let oversized_req = WasiHttpStreamingIncomingRequest {
+    method: "POST".into(),
+    scheme: Some("http".into()),
+    authority: Some("localhost".into()),
+    path_with_query: Some("/upload".into()),
+    headers: Vec::new(),
+    body: Box::pin(stream::iter(vec![Ok(cordis_http::Bytes::from(vec![b'x'; 800])), Ok(cordis_http::Bytes::from(vec![b'y'; 800]))])),
+    max_body_bytes: 1024,
+    between_bytes_timeout: None,
+  };
+  let mut err_resp = handle.handle_wasi_http_request_streaming(oversized_req).await.expect("oversized streaming request must produce HTTP 413 response");
+  assert_eq!(err_resp.status, 413, "oversized streamed request body must return HTTP 413, not 500");
+  let mut err_body = Vec::new();
+  while let Some(c) = err_resp.body.next().await {
+    err_body.extend_from_slice(&c.expect("err chunk"));
+  }
+  let err_text = String::from_utf8_lossy(&err_body);
+  assert!(err_text.contains("1024"), "expected sanitized limit message in 413 body, got: {err_text}");
+  for forbidden in ["WasiHttpStreamError", "LastOperationFailed", "wasmtime", "ErrorCode"] {
+    assert!(!err_text.contains(forbidden), "413 body leaked internal debug string {forbidden:?}: {err_text}");
+  }
+
+  fiber.dispose().await.expect("dispose");
+}

@@ -3,14 +3,16 @@ use super::store::{WasmStoreState, charge_host_call};
 use crate::wire::services::http::{MAX_HTTP_HEADER_NAME_BYTES, MAX_HTTP_HEADER_VALUE_BYTES, MAX_HTTP_HEADERS, MAX_HTTP_TOTAL_HEADER_BYTES, is_forbidden_http_header, is_valid_http_field_value_bytes};
 use cordis_core::lock::lock;
 use cordis_http::{BoxByteStream, Bytes, Http, HttpConfig, HttpError, HttpErrorCode, RequestBody, ResponseBody, is_valid_http_field_value, is_valid_http_token};
-use futures_util::{StreamExt, stream};
-use std::collections::{HashMap, HashSet};
+use futures_util::StreamExt;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::Duration;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use url::Url;
 use wasmtime::component::{Linker, Resource, ResourceType};
 use wasmtime_wasi::ResourceTable;
@@ -26,7 +28,7 @@ const MAX_WASI_HTTP_AUTHORITY_BYTES: usize = 256;
 const MAX_WASI_HTTP_SCHEME_BYTES: usize = 16;
 const WASI_HTTP_WRITE_CHUNK_LIMIT: usize = 64 * 1024;
 const WASI_HTTP_REQ_BODY_CHANNEL_CAPACITY: usize = 4;
-const WASI_HTTP_RESP_BODY_CHANNEL_CAPACITY: usize = 4;
+const WASI_HTTP_RESP_BODY_CHANNEL_CAPACITY: usize = 8;
 const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 8;
 const DEFAULT_WASI_HTTP_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_WASI_HTTP_INBOUND_BETWEEN_BYTES_TIMEOUT: Duration = Duration::from_secs(30);
@@ -258,11 +260,41 @@ impl Drop for HostHeapReservation {
   }
 }
 
+#[derive(Default)]
+struct IntHasher(u64);
+
+impl Hasher for IntHasher {
+  #[inline]
+  fn finish(&self) -> u64 {
+    self.0
+  }
+
+  #[inline]
+  fn write(&mut self, bytes: &[u8]) {
+    for &b in bytes {
+      self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+  }
+
+  #[inline]
+  fn write_u32(&mut self, i: u32) {
+    self.0 = u64::from(i).wrapping_mul(0x517c_c1b7_2722_0a95);
+  }
+
+  #[inline]
+  fn write_usize(&mut self, i: usize) {
+    self.0 = (i as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+  }
+}
+
+type IntHashMap<K, V> = HashMap<K, V, BuildHasherDefault<IntHasher>>;
+type IntHashSet<T> = HashSet<T, BuildHasherDefault<IntHasher>>;
+
 fn delete_typed_resource<T: Send + 'static>(table: &mut ResourceTable, rep: u32) -> bool {
   matches!(table.delete(Resource::<T>::new_own(rep)), Err(wasmtime_wasi::ResourceTableError::HasChildren))
 }
 
-fn collect_child_pollables<T: Send + 'static>(table: &ResourceTable, parent_rep: u32, out: &mut HashSet<usize>) {
+fn collect_child_pollables<T: Send + 'static>(table: &ResourceTable, parent_rep: u32, out: &mut IntHashSet<usize>) {
   if let Ok(children) = table.iter_children(&Resource::<T>::new_borrow(parent_rep)) {
     for child in children {
       if let Some(p) = child.downcast_ref::<DynPollable>() {
@@ -307,7 +339,7 @@ impl TrackedStream {
     if self.is_output { delete_typed_resource::<DynOutputStream>(table, self.rep) } else { delete_typed_resource::<DynInputStream>(table, self.rep) }
   }
 
-  fn collect_child_pollables(&self, table: &ResourceTable, out: &mut HashSet<usize>) {
+  fn collect_child_pollables(&self, table: &ResourceTable, out: &mut IntHashSet<usize>) {
     if self.alive.strong_count() == 0 {
       return;
     }
@@ -405,10 +437,10 @@ impl Drop for TaskSlotGuard {
 
 pub(super) struct WasiHttpTaskTracker {
   task_slab: Arc<Mutex<TaskSlab>>,
-  child_pollables: HashMap<u32, TrackedChildPollable>,
-  parent_children: HashMap<u32, Vec<u32>>,
-  streams: HashMap<u32, TrackedStream>,
-  resources: HashMap<u32, TrackedTypedResource>,
+  child_pollables: IntHashMap<u32, TrackedChildPollable>,
+  parent_children: IntHashMap<u32, Vec<u32>>,
+  streams: IntHashMap<u32, TrackedStream>,
+  resources: IntHashMap<u32, TrackedTypedResource>,
   heap_budget: HostHeapBudget,
   buffered_response: Option<Result<CapturedOutgoingResponse, ErrorCode>>,
   peak_tracked: usize,
@@ -419,10 +451,10 @@ impl WasiHttpTaskTracker {
   pub(super) fn new(max_host_bytes: usize) -> Self {
     Self {
       task_slab: Arc::new(Mutex::new(TaskSlab::default())),
-      child_pollables: HashMap::new(),
-      parent_children: HashMap::new(),
-      streams: HashMap::new(),
-      resources: HashMap::new(),
+      child_pollables: IntHashMap::default(),
+      parent_children: IntHashMap::default(),
+      streams: IntHashMap::default(),
+      resources: IntHashMap::default(),
       heap_budget: HostHeapBudget::new(max_host_bytes),
       buffered_response: None,
       peak_tracked: 0,
@@ -550,7 +582,7 @@ impl WasiHttpTaskTracker {
     }
     // Fallback only if a guest leaked an untracked `wasi:io/streams.subscribe()` child pollable.
     if !deferred_streams.is_empty() {
-      let mut child_ptrs = HashSet::new();
+      let mut child_ptrs = IntHashSet::default();
       for entry in &deferred_streams {
         entry.collect_child_pollables(table, &mut child_ptrs);
       }
@@ -596,9 +628,13 @@ struct FieldsInner {
   reservation: HostHeapReservation,
 }
 
+#[inline]
 fn with_lower_header_name<R>(name: &str, f: impl FnOnce(&str) -> R) -> Option<R> {
   if name.len() > MAX_WASI_HTTP_HEADER_NAME_BYTES {
     return None;
+  }
+  if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+    return Some(f(name));
   }
   let mut buf = [0u8; MAX_WASI_HTTP_HEADER_NAME_BYTES];
   let slice = &mut buf[..name.len()];
@@ -637,8 +673,12 @@ impl FieldsInner {
     Self { buckets: HashMap::new(), entry_count: 0, total_bytes: 0, reservation: budget.empty_reservation() }
   }
 
+  fn with_capacity(capacity: usize, budget: &HostHeapBudget) -> Self {
+    Self { buckets: HashMap::with_capacity(capacity), entry_count: 0, total_bytes: 0, reservation: budget.empty_reservation() }
+  }
+
   fn from_entries_unchecked_immutable(entries: Vec<(String, Vec<u8>)>, budget: &HostHeapBudget) -> Self {
-    let mut inner = Self::new(budget);
+    let mut inner = Self::with_capacity(entries.len().min(MAX_WASI_HTTP_HEADERS), budget);
     for (mut k, v) in entries {
       if inner.entry_count >= MAX_WASI_HTTP_HEADERS {
         break;
@@ -649,9 +689,16 @@ impl FieldsInner {
         break;
       }
       k.make_ascii_lowercase();
-      let bucket = inner.buckets.entry(k).or_insert_with(|| FieldBucket { values: Vec::new(), bytes: 0 });
-      bucket.values.push(v);
-      bucket.bytes = bucket.bytes.saturating_add(add);
+      match inner.buckets.entry(k) {
+        std::collections::hash_map::Entry::Occupied(mut e) => {
+          let bucket = e.get_mut();
+          bucket.values.push(v);
+          bucket.bytes = bucket.bytes.saturating_add(add);
+        }
+        std::collections::hash_map::Entry::Vacant(e) => {
+          e.insert(FieldBucket { values: vec![v], bytes: add });
+        }
+      }
       inner.entry_count += 1;
       inner.total_bytes = next_total;
     }
@@ -677,9 +724,16 @@ impl FieldsInner {
       return Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR));
     }
     name.make_ascii_lowercase();
-    let bucket = self.buckets.entry(name).or_insert_with(|| FieldBucket { values: Vec::new(), bytes: 0 });
-    bucket.values.push(value);
-    bucket.bytes = bucket.bytes.saturating_add(add);
+    match self.buckets.entry(name) {
+      std::collections::hash_map::Entry::Occupied(mut e) => {
+        let bucket = e.get_mut();
+        bucket.values.push(value);
+        bucket.bytes = bucket.bytes.saturating_add(add);
+      }
+      std::collections::hash_map::Entry::Vacant(e) => {
+        e.insert(FieldBucket { values: vec![value], bytes: add });
+      }
+    }
     self.entry_count += 1;
     self.total_bytes = next_total;
     Ok(Ok(()))
@@ -743,7 +797,7 @@ impl FieldsInner {
   }
 
   fn clone_sanitized(&self, budget: &HostHeapBudget) -> wasmtime::Result<Self> {
-    let mut out = Self::new(budget);
+    let mut out = Self::with_capacity(self.buckets.len().min(MAX_WASI_HTTP_HEADERS), budget);
     for (k, bucket) in &self.buckets {
       if validate_header_name(k).is_err() {
         continue;
@@ -762,9 +816,16 @@ impl FieldsInner {
         if !out.reservation.try_grow(add) {
           return Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR));
         }
-        let dst = out.buckets.entry(k.clone()).or_insert_with(|| FieldBucket { values: Vec::new(), bytes: 0 });
-        dst.values.push(v.clone());
-        dst.bytes = dst.bytes.saturating_add(add);
+        match out.buckets.entry(k.clone()) {
+          std::collections::hash_map::Entry::Occupied(mut e) => {
+            let dst = e.get_mut();
+            dst.values.push(v.clone());
+            dst.bytes = dst.bytes.saturating_add(add);
+          }
+          std::collections::hash_map::Entry::Vacant(e) => {
+            e.insert(FieldBucket { values: vec![v.clone()], bytes: add });
+          }
+        }
         out.entry_count += 1;
         out.total_bytes = next_total;
       }
@@ -905,7 +966,7 @@ pub(super) struct BudgetedChunk {
 
 enum BodyChannelTransport {
   Buffered(Vec<u8>),
-  Streaming { tx: Option<mpsc::Sender<Result<BudgetedChunk, HttpError>>>, pending_permit: Option<mpsc::OwnedPermit<Result<BudgetedChunk, HttpError>>> },
+  Streaming { queue: VecDeque<Result<BudgetedChunk, HttpError>>, capacity: usize, receiver_dropped: bool, reader_waker: Option<Waker>, writer_waker: Option<Waker> },
 }
 
 pub(super) struct BodyChannel {
@@ -921,11 +982,10 @@ pub(super) struct BodyChannel {
 }
 
 impl BodyChannel {
-  fn new(kind: BodyChannelKind, max_bytes: Option<usize>, capacity: usize, budget: &HostHeapBudget) -> (Arc<Mutex<Self>>, mpsc::Receiver<Result<BudgetedChunk, HttpError>>) {
-    let (tx, rx) = mpsc::channel(capacity);
-    let chan = Arc::new(Mutex::new(Self {
+  fn new_streaming(kind: BodyChannelKind, max_bytes: Option<usize>, capacity: usize, budget: &HostHeapBudget) -> Arc<Mutex<Self>> {
+    Arc::new(Mutex::new(Self {
       kind,
-      transport: BodyChannelTransport::Streaming { tx: Some(tx), pending_permit: None },
+      transport: BodyChannelTransport::Streaming { queue: VecDeque::with_capacity(capacity), capacity, receiver_dropped: false, reader_waker: None, writer_waker: None },
       reservation: budget.empty_reservation(),
       bytes_written: 0,
       max_bytes,
@@ -933,8 +993,7 @@ impl BodyChannel {
       aborted: false,
       overflowed: false,
       trailers: None,
-    }));
-    (chan, rx)
+    }))
   }
 
   fn new_buffered(kind: BodyChannelKind, max_bytes: Option<usize>, budget: &HostHeapBudget) -> Arc<Mutex<Self>> {
@@ -949,12 +1008,6 @@ impl BodyChannel {
       overflowed: false,
       trailers: None,
     }))
-  }
-
-  fn clear_pending_permit(&mut self) {
-    if let BodyChannelTransport::Streaming { pending_permit, .. } = &mut self.transport {
-      *pending_permit = None;
-    }
   }
 
   fn take_buffered_bytes(&mut self) -> Vec<u8> {
@@ -975,12 +1028,15 @@ impl BodyChannel {
           self.reservation.release_all();
         }
       }
-      BodyChannelTransport::Streaming { tx, pending_permit } => {
-        *pending_permit = None;
-        if let Some(tx) = tx.take()
-          && let Some(err) = err
-        {
-          let _ = tx.try_send(Err(err));
+      BodyChannelTransport::Streaming { queue, reader_waker, writer_waker, .. } => {
+        if let Some(err) = err {
+          queue.push_back(Err(err));
+        }
+        if let Some(w) = reader_waker.take() {
+          w.wake();
+        }
+        if let Some(w) = writer_waker.take() {
+          w.wake();
         }
       }
     }
@@ -1238,35 +1294,24 @@ impl Pollable for BoundedWasiOutputStream {
     'life0: 'async_trait,
     Self: 'async_trait,
   {
-    Box::pin(async move {
-      let tx = {
-        let g = lock(&self.channel);
-        if g.finished || g.aborted || g.overflowed {
-          return;
-        }
-        match &g.transport {
-          BodyChannelTransport::Buffered(_) => return,
-          BodyChannelTransport::Streaming { tx, pending_permit } => {
-            if pending_permit.is_some() {
-              return;
-            }
-            tx.clone()
+    let channel = Arc::clone(&self.channel);
+    Box::pin(std::future::poll_fn(move |cx| {
+      let mut g = lock(&channel);
+      if g.finished || g.aborted || g.overflowed {
+        return Poll::Ready(());
+      }
+      match &mut g.transport {
+        BodyChannelTransport::Buffered(_) => Poll::Ready(()),
+        BodyChannelTransport::Streaming { queue, capacity, receiver_dropped, writer_waker, .. } => {
+          if *receiver_dropped || queue.len() < *capacity {
+            Poll::Ready(())
+          } else {
+            *writer_waker = Some(cx.waker().clone());
+            Poll::Pending
           }
         }
-      };
-      if let Some(tx) = tx
-        && let Ok(permit) = tx.reserve_owned().await
-      {
-        let mut g = lock(&self.channel);
-        if !g.finished
-          && !g.aborted
-          && !g.overflowed
-          && let BodyChannelTransport::Streaming { tx: Some(_), pending_permit } = &mut g.transport
-        {
-          *pending_permit = Some(permit);
-        }
       }
-    })
+    }))
   }
 }
 
@@ -1275,20 +1320,15 @@ impl OutputStream for BoundedWasiOutputStream {
     if let Some(limit) = self.max_host_calls {
       let prev = self.host_calls_used.fetch_add(1, Ordering::Relaxed);
       if prev >= limit {
-        lock(&self.channel).clear_pending_permit();
         return Err(StreamError::Trap(wasmtime::Error::msg(format!("WASM host call limit exceeded ({limit}) in wasi:io/streams.output-stream.write"))));
       }
     }
     if bytes.len() > WASI_HTTP_WRITE_CHUNK_LIMIT {
-      lock(&self.channel).clear_pending_permit();
       return Err(StreamError::Trap(wasmtime::Error::msg(format!("write chunk ({} bytes) exceeds per-chunk limit ({WASI_HTTP_WRITE_CHUNK_LIMIT} bytes)", bytes.len()))));
     }
     let mut g = lock(&self.channel);
     let (kind, max_bytes) = (g.kind, g.max_bytes);
-    if let Err(err) = check_body_sink_open(g.finished, g.aborted, g.overflowed, kind, max_bytes) {
-      g.clear_pending_permit();
-      return Err(err);
-    }
+    check_body_sink_open(g.finished, g.aborted, g.overflowed, kind, max_bytes)?;
     let next = if let Some(max) = max_bytes {
       let cur = g.bytes_written;
       match check_body_sink_advance(cur, bytes.len(), max, &mut g.overflowed, kind) {
@@ -1301,6 +1341,7 @@ impl OutputStream for BoundedWasiOutputStream {
     } else {
       g.bytes_written.saturating_add(bytes.len())
     };
+    let mut wake_reader = None;
     if !bytes.is_empty() {
       match &mut g.transport {
         BodyChannelTransport::Buffered(_) => {
@@ -1320,27 +1361,24 @@ impl OutputStream for BoundedWasiOutputStream {
             return Err(StreamError::Trap(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR)));
           };
           let chunk = BudgetedChunk { bytes, _reservation: chunk_reservation };
-          if let BodyChannelTransport::Streaming { tx, pending_permit } = &mut g.transport {
-            if let Some(permit) = pending_permit.take() {
-              permit.send(Ok(chunk));
-            } else if let Some(tx) = tx.as_ref() {
-              match tx.try_send(Ok(chunk)) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                  return Err(StreamError::Trap(wasmtime::Error::msg("write exceeds check-write budget")));
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                  return Err(StreamError::Closed);
-                }
-              }
-            } else {
+          if let BodyChannelTransport::Streaming { queue, capacity, receiver_dropped, reader_waker, .. } = &mut g.transport {
+            if *receiver_dropped {
               return Err(StreamError::Closed);
             }
+            if queue.len() >= *capacity {
+              return Err(StreamError::Trap(wasmtime::Error::msg("write exceeds check-write budget")));
+            }
+            queue.push_back(Ok(chunk));
+            wake_reader = reader_waker.take();
           }
         }
       }
     }
     g.bytes_written = next;
+    drop(g);
+    if let Some(w) = wake_reader {
+      w.wake();
+    }
     Ok(())
   }
 
@@ -1349,27 +1387,17 @@ impl OutputStream for BoundedWasiOutputStream {
   }
 
   fn check_write(&mut self) -> StreamResult<usize> {
-    if let Err(err) = self.check_open() {
-      lock(&self.channel).clear_pending_permit();
-      return Err(err);
-    }
-    let mut g = lock(&self.channel);
-    match &mut g.transport {
+    let g = lock(&self.channel);
+    check_body_sink_open(g.finished, g.aborted, g.overflowed, g.kind, g.max_bytes)?;
+    match &g.transport {
       BodyChannelTransport::Buffered(_) => Ok(WASI_HTTP_WRITE_CHUNK_LIMIT),
-      BodyChannelTransport::Streaming { tx, pending_permit } => {
-        if pending_permit.is_some() {
-          return Ok(WASI_HTTP_WRITE_CHUNK_LIMIT);
-        }
-        let Some(tx) = tx.as_ref() else {
-          return Err(StreamError::Closed);
-        };
-        match tx.clone().try_reserve_owned() {
-          Ok(permit) => {
-            *pending_permit = Some(permit);
-            Ok(WASI_HTTP_WRITE_CHUNK_LIMIT)
-          }
-          Err(mpsc::error::TrySendError::Full(_)) => Ok(0),
-          Err(mpsc::error::TrySendError::Closed(_)) => Err(StreamError::Closed),
+      BodyChannelTransport::Streaming { queue, capacity, receiver_dropped, .. } => {
+        if *receiver_dropped {
+          Err(StreamError::Closed)
+        } else if queue.len() < *capacity {
+          Ok(WASI_HTTP_WRITE_CHUNK_LIMIT)
+        } else {
+          Ok(0)
         }
       }
     }
@@ -1466,12 +1494,34 @@ pub struct WasiHttpRequestOptions {
 
 enum OutgoingResponseBodyState {
   Buffered(Arc<Mutex<BodyChannel>>),
-  Streaming { channel: Arc<Mutex<BodyChannel>>, rx: Option<mpsc::Receiver<Result<BudgetedChunk, HttpError>>> },
+  Streaming(Arc<Mutex<BodyChannel>>),
 }
 
 pub(super) enum CapturedOutgoingResponse {
   Buffered { status: u16, headers: Vec<(String, Vec<u8>)>, channel: Arc<Mutex<BodyChannel>>, body_taken: bool },
-  Streaming { status: u16, headers: Vec<(String, Vec<u8>)>, channel: Arc<Mutex<BodyChannel>>, rx: Option<mpsc::Receiver<Result<BudgetedChunk, HttpError>>> },
+  Streaming { status: u16, headers: Vec<(String, Vec<u8>)>, channel: Arc<Mutex<BodyChannel>> },
+}
+
+pub(super) struct StreamingOutparamSlot {
+  slot: Arc<Mutex<Option<Result<CapturedOutgoingResponse, ErrorCode>>>>,
+}
+
+impl StreamingOutparamSlot {
+  fn new() -> Self {
+    Self { slot: Arc::new(Mutex::new(None)) }
+  }
+
+  fn clone_handle(&self) -> Self {
+    Self { slot: Arc::clone(&self.slot) }
+  }
+
+  fn set(&self, val: Result<CapturedOutgoingResponse, ErrorCode>) {
+    *lock(&self.slot) = Some(val);
+  }
+
+  pub(super) fn take(&self) -> Option<Result<CapturedOutgoingResponse, ErrorCode>> {
+    lock(&self.slot).take()
+  }
 }
 
 pub struct WasiHttpOutgoingResponse {
@@ -1483,7 +1533,7 @@ pub struct WasiHttpOutgoingResponse {
 
 enum ResponseOutparamTarget {
   Buffered,
-  Streaming(oneshot::Sender<Result<CapturedOutgoingResponse, ErrorCode>>),
+  Streaming(StreamingOutparamSlot),
 }
 
 pub struct WasiHttpResponseOutparam {
@@ -1638,7 +1688,7 @@ fn map_policy_error(err: UrlPolicyError) -> ErrorCode {
 }
 
 pub(super) type BufferedIncomingRequestHandles = (Resource<WasiHttpIncomingRequest>, Resource<WasiHttpResponseOutparam>);
-pub(super) type IncomingRequestHandles = (Resource<WasiHttpIncomingRequest>, Resource<WasiHttpResponseOutparam>, oneshot::Receiver<Result<CapturedOutgoingResponse, ErrorCode>>);
+pub(super) type IncomingRequestHandles = (Resource<WasiHttpIncomingRequest>, Resource<WasiHttpResponseOutparam>, StreamingOutparamSlot);
 
 pub(super) fn push_incoming_request_and_outparam(state: &mut WasmStoreState, req: WasiHttpIncomingRequestData) -> Result<BufferedIncomingRequestHandles, wasmtime::Error> {
   state.wasi_http_tasks.set_streaming_response(false);
@@ -1684,11 +1734,11 @@ pub(super) fn push_streaming_incoming_request_and_outparam(
       trailers: None,
     }),
   };
-  let (tx, rx) = oneshot::channel();
-  let outparam = WasiHttpResponseOutparam { target: Some(ResponseOutparamTarget::Streaming(tx)) };
+  let slot = StreamingOutparamSlot::new();
+  let outparam = WasiHttpResponseOutparam { target: Some(ResponseOutparamTarget::Streaming(slot.clone_handle())) };
   let req_res = state.push_http(incoming)?;
   let out_res = state.push_http(outparam)?;
-  Ok((req_res, out_res, rx))
+  Ok((req_res, out_res, slot))
 }
 
 impl WasmStoreState {
@@ -1792,57 +1842,95 @@ impl Drop for ClientCancelGuard {
   }
 }
 
-fn body_channel_stream(
-  prefix: Option<Bytes>, rx: mpsc::Receiver<Result<BudgetedChunk, HttpError>>, channel: Arc<Mutex<BodyChannel>>, kind: &'static str, cancel_guard: Option<ClientCancelGuard>,
-) -> impl futures_util::Stream<Item = Result<Bytes, HttpError>> + Send + 'static {
-  stream::unfold((prefix, rx, channel, cancel_guard, false), move |(mut prefix, mut rx, chan, mut guard, done)| async move {
-    if done {
-      return None;
-    }
-    if let Some(chunk) = prefix.take() {
-      return Some((Ok(chunk), (prefix, rx, chan, guard, false)));
-    }
-    match rx.recv().await {
-      Some(item) => {
-        let is_err = item.is_err();
-        if is_err && let Some(g) = guard.as_mut() {
-          g.disarm();
-        }
-        let mapped = item.map(|c| c.bytes);
-        Some((mapped, (prefix, rx, chan, guard, is_err)))
-      }
-      None => {
-        let (overflowed, aborted, finished, max) = {
-          let g = lock(&chan);
-          (g.overflowed, g.aborted, g.finished, g.max_bytes)
-        };
-        if let Some(g) = guard.as_mut() {
-          g.disarm();
-        }
-        if overflowed {
-          let msg = match max {
-            Some(m) => format!("HTTP {kind} body exceeds maximum allowed ({m} bytes)"),
-            None => format!("HTTP {kind} body size limit exceeded"),
-          };
-          Some((Err(HttpError::config_error(msg)), (prefix, rx, chan, guard, true)))
-        } else if aborted || !finished {
-          Some((Err(HttpError::config_error(format!("outgoing {kind} body dropped before finish"))), (prefix, rx, chan, guard, true)))
-        } else {
-          None
-        }
-      }
-    }
-  })
+struct BodyChannelStream {
+  prefix: Option<Bytes>,
+  channel: Arc<Mutex<BodyChannel>>,
+  kind: &'static str,
+  cancel_guard: Option<ClientCancelGuard>,
+  done: bool,
 }
 
-pub(super) fn into_streaming_response(captured: CapturedOutgoingResponse, cancel_guard: ClientCancelGuard) -> Result<WasiHttpStreamingOutgoingResponse, String> {
-  let CapturedOutgoingResponse::Streaming { status, headers, channel, rx } = captured else {
+impl futures_util::Stream for BodyChannelStream {
+  type Item = Result<Bytes, HttpError>;
+
+  fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+    if self.done {
+      return Poll::Ready(None);
+    }
+    if let Some(chunk) = self.prefix.take() {
+      return Poll::Ready(Some(Ok(chunk)));
+    }
+    let mut g = lock(&self.channel);
+    if let BodyChannelTransport::Streaming { queue, writer_waker, .. } = &mut g.transport
+      && let Some(item) = queue.pop_front()
+    {
+      let wake_writer = writer_waker.take();
+      drop(g);
+      if let Some(w) = wake_writer {
+        w.wake();
+      }
+      let is_err = item.is_err();
+      if is_err {
+        self.done = true;
+        if let Some(guard) = self.cancel_guard.as_mut() {
+          guard.disarm();
+        }
+      }
+      return Poll::Ready(Some(item.map(|c| c.bytes)));
+    }
+    let (overflowed, aborted, finished, max) = (g.overflowed, g.aborted, g.finished, g.max_bytes);
+    if overflowed || aborted || finished {
+      drop(g);
+      self.done = true;
+      if let Some(guard) = self.cancel_guard.as_mut() {
+        guard.disarm();
+      }
+      return if overflowed {
+        let msg = match max {
+          Some(m) => format!("HTTP {} body exceeds maximum allowed ({m} bytes)", self.kind),
+          None => format!("HTTP {} body size limit exceeded", self.kind),
+        };
+        Poll::Ready(Some(Err(HttpError::config_error(msg))))
+      } else if aborted || !finished {
+        Poll::Ready(Some(Err(HttpError::config_error(format!("outgoing {} body dropped before finish", self.kind)))))
+      } else {
+        Poll::Ready(None)
+      };
+    }
+    if let BodyChannelTransport::Streaming { reader_waker, .. } = &mut g.transport {
+      *reader_waker = Some(cx.waker().clone());
+    }
+    Poll::Pending
+  }
+}
+
+impl Drop for BodyChannelStream {
+  fn drop(&mut self) {
+    let wake_writer = {
+      let mut g = lock(&self.channel);
+      if let BodyChannelTransport::Streaming { receiver_dropped, writer_waker, reader_waker, .. } = &mut g.transport {
+        *receiver_dropped = true;
+        *reader_waker = None;
+        writer_waker.take()
+      } else {
+        None
+      }
+    };
+    if let Some(w) = wake_writer {
+      w.wake();
+    }
+  }
+}
+
+fn body_channel_stream(prefix: Option<Bytes>, channel: Arc<Mutex<BodyChannel>>, kind: &'static str, cancel_guard: Option<ClientCancelGuard>) -> BodyChannelStream {
+  BodyChannelStream { prefix, channel, kind, cancel_guard, done: false }
+}
+
+pub(super) fn into_streaming_response(captured: CapturedOutgoingResponse, cancel_guard: Option<ClientCancelGuard>) -> Result<WasiHttpStreamingOutgoingResponse, String> {
+  let CapturedOutgoingResponse::Streaming { status, headers, channel } = captured else {
     return Err("internal error: expected streaming wasi:http response".to_owned());
   };
-  let Some(rx) = rx else {
-    return Err("internal error: streaming response body receiver already consumed".to_owned());
-  };
-  let body: BoxByteStream = Box::pin(body_channel_stream(None, rx, Arc::clone(&channel), "response", Some(cancel_guard)));
+  let body: BoxByteStream = Box::pin(body_channel_stream(None, Arc::clone(&channel), "response", cancel_guard));
   Ok(WasiHttpStreamingOutgoingResponse { status, headers, body, channel })
 }
 
@@ -2155,13 +2243,13 @@ impl wasi::http::types::HostResponseOutparam for WasmStoreState {
           OutgoingResponseBodyState::Buffered(channel) => {
             CapturedOutgoingResponse::Buffered { status: resp.status_code, headers: resp.headers.into_sanitized_entries(), channel, body_taken: resp.body_taken }
           }
-          OutgoingResponseBodyState::Streaming { channel, rx } => {
+          OutgoingResponseBodyState::Streaming(channel) => {
             if !resp.body_taken {
               let mut g = lock(&channel);
               g.finished = true;
               g.close_transport(None);
             }
-            CapturedOutgoingResponse::Streaming { status: resp.status_code, headers: resp.headers.into_sanitized_entries(), channel, rx }
+            CapturedOutgoingResponse::Streaming { status: resp.status_code, headers: resp.headers.into_sanitized_entries(), channel }
           }
         };
         Ok(captured)
@@ -2170,9 +2258,7 @@ impl wasi::http::types::HostResponseOutparam for WasmStoreState {
     };
     match target {
       ResponseOutparamTarget::Buffered => self.wasi_http_tasks.buffered_response = Some(result),
-      ResponseOutparamTarget::Streaming(tx) => {
-        let _ = tx.send(result);
-      }
+      ResponseOutparamTarget::Streaming(slot) => slot.set(result),
     }
     Ok(())
   }
@@ -2231,8 +2317,7 @@ impl wasi::http::types::HostOutgoingResponse for WasmStoreState {
     let fields = self.delete_http(headers)?.into_owned_mutable(&budget)?;
     let max_bytes = self.caller_context.max_payload_bytes();
     let body = if self.wasi_http_tasks.is_streaming_response() {
-      let (channel, rx) = BodyChannel::new(BodyChannelKind::Response, Some(max_bytes), WASI_HTTP_RESP_BODY_CHANNEL_CAPACITY, &budget);
-      OutgoingResponseBodyState::Streaming { channel, rx: Some(rx) }
+      OutgoingResponseBodyState::Streaming(BodyChannel::new_streaming(BodyChannelKind::Response, Some(max_bytes), WASI_HTTP_RESP_BODY_CHANNEL_CAPACITY, &budget))
     } else {
       OutgoingResponseBodyState::Buffered(BodyChannel::new_buffered(BodyChannelKind::Response, Some(max_bytes), &budget))
     };
@@ -2254,7 +2339,7 @@ impl wasi::http::types::HostOutgoingResponse for WasmStoreState {
     }
     resp.body_taken = true;
     let channel = match &resp.body {
-      OutgoingResponseBodyState::Buffered(channel) | OutgoingResponseBodyState::Streaming { channel, .. } => Arc::clone(channel),
+      OutgoingResponseBodyState::Buffered(channel) | OutgoingResponseBodyState::Streaming(channel) => Arc::clone(channel),
     };
     Ok(Ok(self.push_http(WasiHttpOutgoingBody { channel, stream_taken: false, finished: false })?))
   }
@@ -2418,28 +2503,60 @@ impl wasi::http::outgoing_handler::Host for WasmStoreState {
       cfg = cfg.body_timeout(ms);
     }
 
-    for (k, bucket) in &req.headers.inner().buckets {
-      if !req.headers.sanitized && validate_header_name(k).is_err() {
-        return Ok(Err(ErrorCode::HttpProtocolError));
+    let headers_sanitized = req.headers.sanitized;
+    let owned_inner = match req.headers.storage {
+      FieldsStorage::Owned(inner) => Ok(inner),
+      FieldsStorage::Shared(arc) => Arc::try_unwrap(arc),
+    };
+    match owned_inner {
+      Ok(inner) => {
+        for (k, bucket) in inner.buckets {
+          if !headers_sanitized && validate_header_name(&k).is_err() {
+            return Ok(Err(ErrorCode::HttpProtocolError));
+          }
+          let mut key = Some(k);
+          let mut it = bucket.values.into_iter().peekable();
+          while let Some(v) = it.next() {
+            if !headers_sanitized && !is_valid_header_value_within_limit(&v) {
+              return Ok(Err(ErrorCode::HttpProtocolError));
+            }
+            let Ok(v_str) = String::from_utf8(v) else {
+              return Ok(Err(ErrorCode::HttpProtocolError));
+            };
+            if !is_valid_http_field_value(&v_str) {
+              return Ok(Err(ErrorCode::HttpProtocolError));
+            }
+            if let Some(k_owned) = if it.peek().is_some() { key.clone() } else { key.take() } {
+              cfg.config.headers.push_append(k_owned, v_str);
+            }
+          }
+        }
       }
-      for v in &bucket.values {
-        if !req.headers.sanitized && !is_valid_header_value_within_limit(v) {
-          return Ok(Err(ErrorCode::HttpProtocolError));
+      Err(arc) => {
+        for (k, bucket) in &arc.buckets {
+          if !headers_sanitized && validate_header_name(k).is_err() {
+            return Ok(Err(ErrorCode::HttpProtocolError));
+          }
+          for v in &bucket.values {
+            if !headers_sanitized && !is_valid_header_value_within_limit(v) {
+              return Ok(Err(ErrorCode::HttpProtocolError));
+            }
+            let Ok(v_str) = std::str::from_utf8(v) else {
+              return Ok(Err(ErrorCode::HttpProtocolError));
+            };
+            if !is_valid_http_field_value(v_str) {
+              return Ok(Err(ErrorCode::HttpProtocolError));
+            }
+            cfg.config.headers.push_append(k.clone(), v_str.to_owned());
+          }
         }
-        let Ok(v_str) = std::str::from_utf8(v) else {
-          return Ok(Err(ErrorCode::HttpProtocolError));
-        };
-        if !is_valid_http_field_value(v_str) {
-          return Ok(Err(ErrorCode::HttpProtocolError));
-        }
-        cfg.config.headers.push_append(k.clone(), v_str.to_owned());
       }
     }
 
     if req.body_taken {
       enum AttachedRequestBody {
         Finished(Vec<u8>),
-        Streaming { prefix: Option<Bytes>, rx: mpsc::Receiver<Result<BudgetedChunk, HttpError>> },
+        Streaming { prefix: Option<Bytes> },
       }
       let attached = {
         let mut g = lock(&req.body_channel);
@@ -2453,9 +2570,14 @@ impl wasi::http::outgoing_handler::Host for WasmStoreState {
         if g.finished {
           AttachedRequestBody::Finished(prefix)
         } else {
-          let (tx, rx) = mpsc::channel(WASI_HTTP_REQ_BODY_CHANNEL_CAPACITY);
-          g.transport = BodyChannelTransport::Streaming { tx: Some(tx), pending_permit: None };
-          AttachedRequestBody::Streaming { prefix: (!prefix.is_empty()).then(|| Bytes::from(prefix)), rx }
+          g.transport = BodyChannelTransport::Streaming {
+            queue: VecDeque::with_capacity(WASI_HTTP_REQ_BODY_CHANNEL_CAPACITY),
+            capacity: WASI_HTTP_REQ_BODY_CHANNEL_CAPACITY,
+            receiver_dropped: false,
+            reader_waker: None,
+            writer_waker: None,
+          };
+          AttachedRequestBody::Streaming { prefix: (!prefix.is_empty()).then(|| Bytes::from(prefix)) }
         }
       };
       match attached {
@@ -2464,9 +2586,9 @@ impl wasi::http::outgoing_handler::Host for WasmStoreState {
             cfg.body = RequestBody::from(buf);
           }
         }
-        AttachedRequestBody::Streaming { prefix, rx } => {
+        AttachedRequestBody::Streaming { prefix } => {
           let chan_ref = Arc::clone(&req.body_channel);
-          cfg.body = RequestBody::stream(body_channel_stream(prefix, rx, chan_ref, "request", None), None);
+          cfg.body = RequestBody::stream(body_channel_stream(prefix, chan_ref, "request", None), None);
         }
       }
     }

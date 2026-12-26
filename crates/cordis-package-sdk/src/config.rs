@@ -1,15 +1,28 @@
 //! Configuration value and schema re-exports and bounded-depth serde deserializers.
 
 #[cfg(feature = "runtime")]
-use alloc::format;
-#[cfg(feature = "runtime")]
 use alloc::string::String;
+#[cfg(feature = "runtime")]
+use alloc::vec::Vec;
 use cordis_integrity::config_de::{ConfigDecodeError, ConfigDecodeOptions, ConfigNode, ConfigNodeKind, deserialize_config_node};
 use cordis_package_wasm::wire::codec::GuestError;
 #[cfg(feature = "runtime")]
 use cordis_package_wasm::wire::codec::{DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES};
 pub use cordis_package_wasm::wire::config::{ConfigFieldSchema, ConfigFieldType, ConfigSchema, MAX_CONFIG_DECODE_DEPTH, WireConfigValue};
 use serde::de::DeserializeOwned;
+
+#[inline]
+const fn wire_config_decode_options() -> ConfigDecodeOptions {
+  ConfigDecodeOptions { reject_non_finite_floats: true, check_ignored_depth: true, checked_int_narrowing: true, ..ConfigDecodeOptions::new(MAX_CONFIG_DECODE_DEPTH) }
+}
+
+#[inline]
+fn map_config_decode_error(err: ConfigDecodeError) -> GuestError {
+  match err {
+    ConfigDecodeError::DepthExceeded { max } => GuestError::DepthExceeded { max },
+    ConfigDecodeError::Message(msg) => GuestError::ConfigDecode(msg),
+  }
+}
 
 #[derive(Clone, Copy)]
 struct WireConfigNode<'a>(&'a WireConfigValue);
@@ -48,440 +61,214 @@ impl<'de> ConfigNode<'de> for WireConfigNode<'de> {
 /// Deserializes a [`WireConfigValue`] (wire-compatible with `cordis_spec::ConfigValue`)
 /// into any `serde::Deserialize` config type `T`, enforcing [`MAX_CONFIG_DECODE_DEPTH`].
 pub fn decode_wire_config<T: DeserializeOwned>(value: &WireConfigValue) -> Result<T, GuestError> {
-  let opts = ConfigDecodeOptions { check_ignored_depth: true, checked_int_narrowing: true, ..ConfigDecodeOptions::new(MAX_CONFIG_DECODE_DEPTH) };
-  deserialize_config_node(WireConfigNode(value), opts).map_err(|err| match err {
-    ConfigDecodeError::DepthExceeded { max } => GuestError::DepthExceeded { max },
-    ConfigDecodeError::Message(msg) => GuestError::ConfigDecode(msg),
-  })
+  deserialize_config_node(WireConfigNode(value), wire_config_decode_options()).map_err(map_config_decode_error)
 }
 
-// --- Direct single-pass zero-alloc streaming WireConfigValue deserializer ---
-
 #[cfg(feature = "runtime")]
-mod streaming {
+mod flat_wire {
   use super::*;
   use crate::wire::{WireCursor, WireErr};
-  use core::fmt;
-  use serde::de::{self, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
 
-  #[derive(Debug)]
-  enum WireDeErr {
-    DepthExceeded(usize),
-    Msg(String),
-    UnexpectedEnd,
-    BadVarint,
-    BadUtf8,
-    BadTag,
-    BadBool,
-    OutOfRange,
+  const INLINE_ARRAY_SLOTS: usize = 16;
+  const INLINE_OBJECT_SLOTS: usize = 16;
+
+  #[derive(Clone, Copy)]
+  enum FlatNode<'de> {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    String(&'de str),
+    Array { start: usize, len: usize },
+    Object { start: usize, len: usize },
   }
 
-  impl From<WireErr> for WireDeErr {
+  enum InlineOrVec<T: Copy, const N: usize> {
+    Inline { buf: [T; N], len: usize },
+    Heap(Vec<T>),
+  }
+
+  impl<T: Copy, const N: usize> InlineOrVec<T, N> {
     #[inline]
-    fn from(err: WireErr) -> Self {
-      match err {
-        WireErr::UnexpectedEnd => Self::UnexpectedEnd,
-        WireErr::BadVarint => Self::BadVarint,
-        WireErr::BadUtf8 => Self::BadUtf8,
-      }
+    fn new(zero: T) -> Self {
+      Self::Inline { buf: [zero; N], len: 0 }
     }
-  }
 
-  impl fmt::Display for WireDeErr {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    #[inline]
+    fn reserve_slots(&mut self, count: usize, zero: T) -> usize {
       match self {
-        Self::DepthExceeded(max) => write!(f, "wire payload nesting depth exceeds limit of {max}"),
-        Self::Msg(m) => f.write_str(m),
-        Self::UnexpectedEnd => f.write_str("unexpected end of wire config"),
-        Self::BadVarint => f.write_str("invalid varint in wire config"),
-        Self::BadUtf8 => f.write_str("invalid UTF-8 in wire config"),
-        Self::BadTag => f.write_str("invalid wire config discriminant"),
-        Self::BadBool => f.write_str("invalid bool in wire config"),
-        Self::OutOfRange => f.write_str("integer value out of range for target type"),
+        Self::Inline { buf, len } => {
+          let start = *len;
+          let end = start.saturating_add(count);
+          if end <= N {
+            *len = end;
+            return start;
+          }
+          let mut vec = Vec::with_capacity(end);
+          vec.extend_from_slice(&buf[..start]);
+          vec.resize(end, zero);
+          *self = Self::Heap(vec);
+          start
+        }
+        Self::Heap(vec) => {
+          let start = vec.len();
+          vec.resize(start.saturating_add(count), zero);
+          start
+        }
       }
     }
-  }
 
-  impl core::error::Error for WireDeErr {}
-
-  impl de::Error for WireDeErr {
-    fn custom<T: fmt::Display>(msg: T) -> Self {
-      Self::Msg(format!("{msg}"))
-    }
-  }
-
-  impl WireDeErr {
-    #[cold]
-    fn into_guest_error(self) -> GuestError {
+    #[inline]
+    fn set(&mut self, idx: usize, val: T) {
       match self {
-        Self::DepthExceeded(max) => GuestError::DepthExceeded { max },
-        Self::Msg(msg) => GuestError::ConfigDecode(msg),
-        other => GuestError::ConfigDecode(format!("{other}")),
+        Self::Inline { buf, .. } => buf[idx] = val,
+        Self::Heap(vec) => vec[idx] = val,
+      }
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> Option<&T> {
+      match self {
+        Self::Inline { buf, len } => (idx < *len).then(|| &buf[idx]),
+        Self::Heap(vec) => vec.get(idx),
       }
     }
   }
 
-  struct WireDe<'de> {
-    cursor: WireCursor<'de>,
-    wire_depth: usize,
-    cfg_depth: usize,
+  struct FlatWireArena<'de> {
+    array_items: InlineOrVec<FlatNode<'de>, INLINE_ARRAY_SLOTS>,
+    object_entries: InlineOrVec<(&'de str, FlatNode<'de>), INLINE_OBJECT_SLOTS>,
+    max_seen_depth: usize,
   }
 
-  impl<'de> WireDe<'de> {
-    #[inline]
-    fn read_byte(&mut self) -> Result<u8, WireDeErr> {
-      Ok(self.cursor.read_byte()?)
-    }
-
-    #[inline]
-    fn read_varint_u64(&mut self) -> Result<u64, WireDeErr> {
-      Ok(self.cursor.read_varint_u64()?)
-    }
-
-    #[inline]
-    fn read_len(&mut self) -> Result<usize, WireDeErr> {
-      Ok(self.cursor.read_varint_usize()?)
-    }
-
-    #[inline]
-    fn read_str(&mut self) -> Result<&'de str, WireDeErr> {
-      Ok(self.cursor.read_str()?)
-    }
-
-    #[inline]
-    fn read_i64(&mut self) -> Result<i64, WireDeErr> {
-      let v = self.read_varint_u64()?;
-      Ok(((v >> 1) as i64) ^ -((v & 1) as i64))
-    }
-
-    #[inline]
-    fn read_f64(&mut self) -> Result<f64, WireDeErr> {
-      let head = self.cursor.read_bytes(8)?;
-      let arr: [u8; 8] = head.try_into().map_err(|_| WireDeErr::UnexpectedEnd)?;
-      Ok(f64::from_le_bytes(arr))
-    }
-
-    #[inline]
-    fn read_bool(&mut self) -> Result<bool, WireDeErr> {
-      match self.read_byte()? {
-        0 => Ok(false),
-        1 => Ok(true),
-        _ => Err(WireDeErr::BadBool),
-      }
-    }
-
-    #[inline]
-    fn peek_tag(&self) -> Result<u8, WireDeErr> {
-      if self.wire_depth == 0 {
-        return Err(WireDeErr::DepthExceeded(DEFAULT_MAX_WIRE_DEPTH));
-      }
-      self.cursor.peek().ok_or(WireDeErr::UnexpectedEnd)
-    }
-
-    #[inline(always)]
-    fn with_depth<R>(&mut self, wire_cost: usize, f: impl FnOnce(&mut Self) -> Result<R, WireDeErr>) -> Result<R, WireDeErr> {
-      if self.wire_depth < wire_cost {
-        return Err(WireDeErr::DepthExceeded(DEFAULT_MAX_WIRE_DEPTH));
-      }
-      if self.cfg_depth == 0 {
-        return Err(WireDeErr::DepthExceeded(MAX_CONFIG_DECODE_DEPTH));
-      }
-      self.wire_depth -= wire_cost;
-      self.cfg_depth -= 1;
-      let out = f(self);
-      self.wire_depth += wire_cost;
-      self.cfg_depth += 1;
-      out
-    }
-
-    fn skip_value(&mut self) -> Result<(), WireDeErr> {
-      if self.wire_depth == 0 {
-        return Err(WireDeErr::DepthExceeded(DEFAULT_MAX_WIRE_DEPTH));
-      }
-      let tag = self.read_varint_u64()?;
-      match tag {
-        0 => Ok(()),
-        1 => self.read_bool().map(|_| ()),
-        2 => self.read_i64().map(|_| ()),
-        3 => self.read_f64().map(|_| ()),
-        4 => self.read_str().map(|_| ()),
-        5 => self.with_depth(2, |de| {
-          let len = de.read_len()?;
-          for _ in 0..len {
-            de.skip_value()?;
-          }
-          Ok(())
-        }),
-        6 => self.with_depth(3, |de| {
-          let len = de.read_len()?;
-          for _ in 0..len {
-            let _ = de.read_str()?;
-            de.skip_value()?;
-          }
-          Ok(())
-        }),
-        _ => Err(WireDeErr::BadTag),
-      }
-    }
+  #[derive(Clone, Copy)]
+  struct FlatWireNode<'a, 'de> {
+    arena: &'a FlatWireArena<'de>,
+    node: FlatNode<'de>,
   }
 
-  struct WireSeq<'a, 'de> {
-    de: &'a mut WireDe<'de>,
-    remaining: usize,
-  }
-
-  impl<'de> SeqAccess<'de> for WireSeq<'_, 'de> {
-    type Error = WireDeErr;
+  impl<'de> ConfigNode<'de> for FlatWireNode<'_, 'de> {
     #[inline]
-    fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, WireDeErr> {
-      if self.remaining == 0 {
-        return Ok(None);
-      }
-      self.remaining -= 1;
-      seed.deserialize(&mut *self.de).map(Some)
-    }
-    #[inline]
-    fn size_hint(&self) -> Option<usize> {
-      Some(self.remaining.min(self.de.cursor.remaining()))
-    }
-  }
-
-  struct WireMap<'a, 'de> {
-    de: &'a mut WireDe<'de>,
-    remaining: usize,
-  }
-
-  impl<'de> MapAccess<'de> for WireMap<'_, 'de> {
-    type Error = WireDeErr;
-    #[inline]
-    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, WireDeErr> {
-      if self.remaining == 0 {
-        return Ok(None);
-      }
-      self.remaining -= 1;
-      let key = self.de.read_str()?;
-      seed.deserialize(de::value::BorrowedStrDeserializer::<WireDeErr>::new(key)).map(Some)
-    }
-    #[inline]
-    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, WireDeErr> {
-      seed.deserialize(&mut *self.de)
-    }
-    #[inline]
-    fn size_hint(&self) -> Option<usize> {
-      Some(self.remaining.min(self.de.cursor.remaining()))
-    }
-  }
-
-  struct WireEnum<'a, 'de> {
-    de: &'a mut WireDe<'de>,
-    variant: &'de str,
-    is_unit: bool,
-  }
-
-  impl<'de> EnumAccess<'de> for WireEnum<'_, 'de> {
-    type Error = WireDeErr;
-    type Variant = Self;
-    fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self::Variant), WireDeErr> {
-      let val = seed.deserialize(de::value::BorrowedStrDeserializer::<WireDeErr>::new(self.variant))?;
-      Ok((val, self))
-    }
-  }
-
-  impl<'de> VariantAccess<'de> for WireEnum<'_, 'de> {
-    type Error = WireDeErr;
-    fn unit_variant(self) -> Result<(), WireDeErr> {
-      if self.is_unit { Ok(()) } else { Err(WireDeErr::Msg(String::from("expected unit variant"))) }
-    }
-    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, WireDeErr> {
-      if self.is_unit {
-        return Err(WireDeErr::Msg(String::from("expected newtype variant")));
-      }
-      seed.deserialize(&mut *self.de)
-    }
-    fn tuple_variant<V: Visitor<'de>>(self, _len: usize, visitor: V) -> Result<V::Value, WireDeErr> {
-      if self.is_unit {
-        return Err(WireDeErr::Msg(String::from("expected tuple variant")));
-      }
-      self.de.deserialize_seq(visitor)
-    }
-    fn struct_variant<V: Visitor<'de>>(self, _fields: &'static [&'static str], visitor: V) -> Result<V::Value, WireDeErr> {
-      if self.is_unit {
-        return Err(WireDeErr::Msg(String::from("expected struct variant")));
-      }
-      self.de.deserialize_map(visitor)
-    }
-  }
-
-  macro_rules! impl_checked_int {
-    ($fn:ident, $visit:ident, $ty:ty) => {
-      #[inline]
-      fn $fn<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireDeErr> {
-        if self.peek_tag()? == 2 {
-          let _ = self.read_byte()?;
-          let v = self.read_i64()?;
-          let narrowed = <$ty>::try_from(v).map_err(|_| WireDeErr::OutOfRange)?;
-          return visitor.$visit(narrowed);
-        }
-        self.deserialize_any(visitor)
-      }
-    };
-  }
-
-  impl<'de> Deserializer<'de> for &mut WireDe<'de> {
-    type Error = WireDeErr;
-
-    #[inline]
-    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireDeErr> {
-      if self.wire_depth == 0 {
-        return Err(WireDeErr::DepthExceeded(DEFAULT_MAX_WIRE_DEPTH));
-      }
-      match self.read_varint_u64()? {
-        0 => visitor.visit_unit(),
-        1 => visitor.visit_bool(self.read_bool()?),
-        2 => visitor.visit_i64(self.read_i64()?),
-        3 => visitor.visit_f64(self.read_f64()?),
-        4 => visitor.visit_borrowed_str(self.read_str()?),
-        5 => self.with_depth(2, |de| {
-          let remaining = de.read_len()?;
-          let mut seq = WireSeq { de, remaining };
-          let mut out = visitor.visit_seq(&mut seq);
-          if out.is_ok() {
-            let rem = seq.remaining;
-            for _ in 0..rem {
-              if let Err(err) = seq.de.skip_value() {
-                out = Err(err);
-                break;
-              }
-            }
-          }
-          out
-        }),
-        6 => self.with_depth(3, |de| {
-          let remaining = de.read_len()?;
-          let mut map = WireMap { de, remaining };
-          let mut out = visitor.visit_map(&mut map);
-          if out.is_ok() {
-            let rem = map.remaining;
-            for _ in 0..rem {
-              if let Err(err) = map.de.read_str().and_then(|_| map.de.skip_value()) {
-                out = Err(err);
-                break;
-              }
-            }
-          }
-          out
-        }),
-        _ => Err(WireDeErr::BadTag),
-      }
-    }
-
-    impl_checked_int!(deserialize_i8, visit_i8, i8);
-    impl_checked_int!(deserialize_i16, visit_i16, i16);
-    impl_checked_int!(deserialize_i32, visit_i32, i32);
-    impl_checked_int!(deserialize_u8, visit_u8, u8);
-    impl_checked_int!(deserialize_u16, visit_u16, u16);
-    impl_checked_int!(deserialize_u32, visit_u32, u32);
-    impl_checked_int!(deserialize_u64, visit_u64, u64);
-
-    #[inline]
-    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireDeErr> {
-      match self.peek_tag()? {
-        2 => {
-          let _ = self.read_byte()?;
-          visitor.visit_f32(self.read_i64()? as f32)
-        }
-        3 => {
-          let _ = self.read_byte()?;
-          visitor.visit_f32(self.read_f64()? as f32)
-        }
-        _ => self.deserialize_any(visitor),
+    fn kind(self) -> ConfigNodeKind<'de> {
+      match self.node {
+        FlatNode::Null => ConfigNodeKind::Null,
+        FlatNode::Bool(b) => ConfigNodeKind::Bool(b),
+        FlatNode::Int(i) => ConfigNodeKind::Int(i),
+        FlatNode::Float(f) => ConfigNodeKind::Float(f),
+        FlatNode::String(s) => ConfigNodeKind::String(s),
+        FlatNode::Array { len, .. } => ConfigNodeKind::Array(len),
+        FlatNode::Object { len, .. } => ConfigNodeKind::Object(len),
       }
     }
 
     #[inline]
-    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireDeErr> {
-      match self.peek_tag()? {
-        2 => {
-          let _ = self.read_byte()?;
-          visitor.visit_f64(self.read_i64()? as f64)
-        }
-        3 => {
-          let _ = self.read_byte()?;
-          visitor.visit_f64(self.read_f64()?)
-        }
-        _ => self.deserialize_any(visitor),
+    fn array_get(self, index: usize) -> Option<Self> {
+      match self.node {
+        FlatNode::Array { start, len } if index < len => self.arena.array_items.get(start + index).map(|&node| Self { arena: self.arena, node }),
+        _ => None,
       }
     }
 
     #[inline]
-    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireDeErr> {
-      if self.peek_tag()? == 0 {
-        let _ = self.read_byte()?;
-        return visitor.visit_none();
+    fn object_get(self, index: usize) -> Option<(&'de str, Self)> {
+      match self.node {
+        FlatNode::Object { start, len } if index < len => self.arena.object_entries.get(start + index).map(|&(k, node)| (k, Self { arena: self.arena, node })),
+        _ => None,
       }
-      visitor.visit_some(self)
-    }
-
-    #[inline]
-    fn deserialize_newtype_struct<V: Visitor<'de>>(self, _name: &'static str, visitor: V) -> Result<V::Value, WireDeErr> {
-      visitor.visit_newtype_struct(self)
-    }
-
-    fn deserialize_enum<V: Visitor<'de>>(self, _name: &'static str, _variants: &'static [&'static str], visitor: V) -> Result<V::Value, WireDeErr> {
-      if self.wire_depth == 0 {
-        return Err(WireDeErr::DepthExceeded(DEFAULT_MAX_WIRE_DEPTH));
-      }
-      match self.read_varint_u64()? {
-        4 => {
-          let variant = self.read_str()?;
-          visitor.visit_enum(WireEnum { de: self, variant, is_unit: true })
-        }
-        6 => self.with_depth(3, |de| {
-          let len = de.read_len()?;
-          if len != 1 {
-            return Err(WireDeErr::Msg(String::from("expected single-entry map for enum variant")));
-          }
-          let variant = de.read_str()?;
-          visitor.visit_enum(WireEnum { de, variant, is_unit: false })
-        }),
-        _ => Err(WireDeErr::Msg(String::from("expected string or single-entry object for enum"))),
-      }
-    }
-
-    #[inline]
-    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireDeErr> {
-      self.skip_value()?;
-      visitor.visit_unit()
-    }
-
-    serde::forward_to_deserialize_any! {
-      bool i64 i128 u128 char str string bytes byte_buf unit unit_struct
-      seq tuple tuple_struct map struct identifier
     }
   }
 
   #[cold]
-  fn exceeds_wire_depth(bytes: &[u8]) -> bool {
-    let mut de = WireDe { cursor: WireCursor::new(bytes), wire_depth: DEFAULT_MAX_WIRE_DEPTH, cfg_depth: usize::MAX };
-    matches!(de.skip_value(), Err(WireDeErr::DepthExceeded(DEFAULT_MAX_WIRE_DEPTH)))
+  fn map_wire_err(err: WireErr) -> GuestError {
+    match err {
+      WireErr::UnexpectedEnd => GuestError::Postcard(postcard::Error::DeserializeUnexpectedEnd),
+      WireErr::BadVarint => GuestError::Postcard(postcard::Error::DeserializeBadVarint),
+      WireErr::BadUtf8 => GuestError::Postcard(postcard::Error::DeserializeBadUtf8),
+    }
   }
 
-  /// Direct single-pass zero-alloc streaming deserializer for `postcard`-encoded [`WireConfigValue`] bytes.
+  fn parse_node<'de>(cursor: &mut WireCursor<'de>, arena: &mut FlatWireArena<'de>, wire_depth: usize, cfg_depth: usize) -> Result<FlatNode<'de>, GuestError> {
+    let tag = cursor.read_byte().map_err(map_wire_err)?;
+    match tag {
+      0 => Ok(FlatNode::Null),
+      1 => match cursor.read_byte().map_err(map_wire_err)? {
+        0 => Ok(FlatNode::Bool(false)),
+        1 => Ok(FlatNode::Bool(true)),
+        _ => Err(GuestError::Postcard(postcard::Error::DeserializeBadBool)),
+      },
+      2 => {
+        let zz = cursor.read_varint_u64().map_err(map_wire_err)?;
+        Ok(FlatNode::Int(((zz >> 1) as i64) ^ (-((zz & 1) as i64))))
+      }
+      3 => {
+        let raw = cursor.read_bytes(8).map_err(map_wire_err)?;
+        let arr: [u8; 8] = raw.try_into().map_err(|_| GuestError::Postcard(postcard::Error::DeserializeUnexpectedEnd))?;
+        Ok(FlatNode::Float(f64::from_le_bytes(arr)))
+      }
+      4 => Ok(FlatNode::String(cursor.read_str().map_err(map_wire_err)?)),
+      5 => {
+        let next_wire_depth = wire_depth + 2;
+        if next_wire_depth > DEFAULT_MAX_WIRE_DEPTH {
+          return Err(GuestError::DepthExceeded { max: DEFAULT_MAX_WIRE_DEPTH });
+        }
+        let next_cfg_depth = cfg_depth + 1;
+        if next_cfg_depth > arena.max_seen_depth {
+          arena.max_seen_depth = next_cfg_depth;
+        }
+        let len = cursor.read_varint_usize().map_err(map_wire_err)?;
+        if len > cursor.remaining() {
+          return Err(GuestError::Postcard(postcard::Error::DeserializeUnexpectedEnd));
+        }
+        let start = arena.array_items.reserve_slots(len, FlatNode::Null);
+        for i in 0..len {
+          let child = parse_node(cursor, arena, next_wire_depth, next_cfg_depth)?;
+          arena.array_items.set(start + i, child);
+        }
+        Ok(FlatNode::Array { start, len })
+      }
+      6 => {
+        let next_wire_depth = wire_depth + 3;
+        if next_wire_depth > DEFAULT_MAX_WIRE_DEPTH {
+          return Err(GuestError::DepthExceeded { max: DEFAULT_MAX_WIRE_DEPTH });
+        }
+        let next_cfg_depth = cfg_depth + 1;
+        if next_cfg_depth > arena.max_seen_depth {
+          arena.max_seen_depth = next_cfg_depth;
+        }
+        let len = cursor.read_varint_usize().map_err(map_wire_err)?;
+        if len > cursor.remaining() / 2 {
+          return Err(GuestError::Postcard(postcard::Error::DeserializeUnexpectedEnd));
+        }
+        let start = arena.object_entries.reserve_slots(len, ("", FlatNode::Null));
+        for i in 0..len {
+          let key = cursor.read_str().map_err(map_wire_err)?;
+          let val = parse_node(cursor, arena, next_wire_depth, next_cfg_depth)?;
+          arena.object_entries.set(start + i, (key, val));
+        }
+        Ok(FlatNode::Object { start, len })
+      }
+      _ => Err(GuestError::ConfigDecode(String::from("invalid wire config discriminant"))),
+    }
+  }
+
+  /// Decodes `postcard`-encoded [`WireConfigValue`] bytes into a stack-inline flat arena
+  /// and delegates deserialization to the shared host/guest [`deserialize_config_node`].
   pub(crate) fn decode_wire_config_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, GuestError> {
     if bytes.len() > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
       return Err(GuestError::PayloadTooLarge { size: bytes.len(), limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES });
     }
-    let mut de = WireDe { cursor: WireCursor::new(bytes), wire_depth: DEFAULT_MAX_WIRE_DEPTH, cfg_depth: MAX_CONFIG_DECODE_DEPTH };
-    let val = T::deserialize(&mut de).map_err(|err| match err {
-      WireDeErr::DepthExceeded(MAX_CONFIG_DECODE_DEPTH) if exceeds_wire_depth(bytes) => GuestError::DepthExceeded { max: DEFAULT_MAX_WIRE_DEPTH },
-      other => other.into_guest_error(),
-    })?;
-    if !de.cursor.is_empty() {
-      return Err(GuestError::TrailingBytes { remaining: de.cursor.remaining() });
+    let mut cursor = WireCursor::new(bytes);
+    let mut arena = FlatWireArena { array_items: InlineOrVec::new(FlatNode::Null), object_entries: InlineOrVec::new(("", FlatNode::Null)), max_seen_depth: 0 };
+    let root = parse_node(&mut cursor, &mut arena, 0, 0)?;
+    if !cursor.is_empty() {
+      return Err(GuestError::TrailingBytes { remaining: cursor.remaining() });
     }
-    Ok(val)
+    if arena.max_seen_depth > MAX_CONFIG_DECODE_DEPTH {
+      return Err(GuestError::DepthExceeded { max: MAX_CONFIG_DECODE_DEPTH });
+    }
+    deserialize_config_node(FlatWireNode { arena: &arena, node: root }, wire_config_decode_options()).map_err(map_config_decode_error)
   }
 }
 
 #[cfg(feature = "runtime")]
-pub(crate) use streaming::decode_wire_config_bytes;
+pub(crate) use flat_wire::decode_wire_config_bytes;

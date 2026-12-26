@@ -835,3 +835,59 @@ fn streaming_wire_de_drains_unread_seq_and_map_tails_and_enforces_depth_bounds()
   let err_wire = apply_and_capture::<OptTree>(&wire_bytes).unwrap_err();
   assert!(err_wire.contains(&format!("nesting depth exceeds limit of {DEFAULT_MAX_WIRE_DEPTH}")), "expected wire depth error, got: {err_wire}");
 }
+
+#[cfg(all(feature = "runtime", feature = "std"))]
+#[test]
+fn wire_config_parity_map_null_unit_enum_u128_narrowing_and_non_finite_floats() {
+  #[derive(Debug, PartialEq, Eq, Deserialize)]
+  enum Mode {
+    Fast,
+    Detailed(String),
+  }
+
+  #[derive(Debug, PartialEq, Eq, Deserialize)]
+  struct EnumCfg {
+    mode: Mode,
+  }
+
+  // 1. Map-null unit enum (`{"Fast": null}`) parity between `decode_wire_config` and `decode_wire_config_bytes`.
+  let map_null_enum = cfg_val!({ "mode" => { "Fast" => null } });
+  assert_eq!(decode_wire_config::<EnumCfg>(&map_null_enum).unwrap(), EnumCfg { mode: Mode::Fast });
+  assert_eq!(apply_and_capture::<EnumCfg>(&encode(&map_null_enum).unwrap()).unwrap(), EnumCfg { mode: Mode::Fast });
+
+  let str_enum = cfg_val!({ "mode" => "Fast" });
+  assert_eq!(decode_wire_config::<EnumCfg>(&str_enum).unwrap(), EnumCfg { mode: Mode::Fast });
+  assert_eq!(apply_and_capture::<EnumCfg>(&encode(&str_enum).unwrap()).unwrap(), EnumCfg { mode: Mode::Fast });
+
+  let newtype_enum = cfg_val!({ "mode" => { "Detailed" => "verbose" } });
+  assert_eq!(decode_wire_config::<EnumCfg>(&newtype_enum).unwrap(), EnumCfg { mode: Mode::Detailed("verbose".into()) });
+  assert_eq!(apply_and_capture::<EnumCfg>(&encode(&newtype_enum).unwrap()).unwrap(), EnumCfg { mode: Mode::Detailed("verbose".into()) });
+
+  // 2. Checked `u128` narrowing: non-negative `i64` succeeds, negative `i64` is rejected on both paths.
+  #[derive(Debug, PartialEq, Eq, Deserialize)]
+  struct BigCountCfg {
+    count: u128,
+  }
+  let ok_u128 = cfg_val!({ "count" => i64::MAX });
+  assert_eq!(decode_wire_config::<BigCountCfg>(&ok_u128).unwrap(), BigCountCfg { count: i64::MAX as u128 });
+  assert_eq!(apply_and_capture::<BigCountCfg>(&encode(&ok_u128).unwrap()).unwrap(), BigCountCfg { count: i64::MAX as u128 });
+
+  let neg_u128 = cfg_val!({ "count" => -1 });
+  assert!(matches!(decode_wire_config::<BigCountCfg>(&neg_u128), Err(GuestError::ConfigDecode(_))));
+  assert!(apply_and_capture::<BigCountCfg>(&encode(&neg_u128).unwrap()).is_err());
+
+  // 3. Non-finite float rejection (`NaN`, `+Inf`, `-Inf`) on both `decode_wire_config` and `decode_wire_config_bytes`.
+  #[derive(Debug, Deserialize)]
+  struct FloatCfg {
+    #[allow(dead_code)]
+    ratio: f64,
+  }
+  for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+    let bad_val = WireConfigValue::Object(vec![("ratio".into(), WireConfigValue::Float(bad))]);
+    assert!(matches!(decode_wire_config::<FloatCfg>(&bad_val), Err(GuestError::ConfigDecode(_))), "expected decode_wire_config to reject {bad}");
+    assert!(apply_and_capture::<FloatCfg>(&encode(&bad_val).unwrap()).is_err(), "expected decode_wire_config_bytes to reject {bad}");
+  }
+  let ok_float = WireConfigValue::Object(vec![("ratio".into(), WireConfigValue::Float(1.5))]);
+  assert!(decode_wire_config::<FloatCfg>(&ok_float).is_ok());
+  assert!(apply_and_capture::<FloatCfg>(&encode(&ok_float).unwrap()).is_ok());
+}
