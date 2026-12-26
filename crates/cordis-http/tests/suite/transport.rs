@@ -3079,3 +3079,77 @@ http_test!(resolve_overrides_single_multi_redirect_port0_precedence_extend_and_s
 
   ctx.fiber().dispose().await.unwrap();
 });
+
+#[cfg(feature = "tls")]
+http_test!(tls_version_bounds_enforce_negotiated_protocol_and_reject_mismatches, {
+  use cordis_http::TlsVersion;
+
+  let spawn_versioned_server = |versions: &'static [&'static rustls::SupportedProtocolVersion]| async move {
+    let mut cfg = ServerConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+      .with_protocol_versions(versions)
+      .unwrap()
+      .with_no_client_auth()
+      .with_single_cert(pem_certs(TEST_SERVER_CERT_PEM), pem_key(TEST_SERVER_KEY_PEM))
+      .unwrap();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    spawn_tls_raw_server(Arc::new(cfg), |stream| {
+      if read_sync_http_head(stream, &mut Vec::new()).is_none() {
+        return;
+      }
+      let ver = match stream.conn.protocol_version() {
+        Some(ProtocolVersion::TLSv1_3) => "TLSv1.3",
+        Some(ProtocolVersion::TLSv1_2) => "TLSv1.2",
+        _ => "other",
+      };
+      let _ = (stream.write_all(&http_ok_response(ver.as_bytes(), false)), stream.flush());
+    })
+    .await
+  };
+
+  static V12: [&rustls::SupportedProtocolVersion; 1] = [&rustls::version::TLS12];
+  static V13: [&rustls::SupportedProtocolVersion; 1] = [&rustls::version::TLS13];
+  static V_DUAL: [&rustls::SupportedProtocolVersion; 2] = [&rustls::version::TLS13, &rustls::version::TLS12];
+  let srv_12 = spawn_versioned_server(&V12).await;
+  let srv_13 = spawn_versioned_server(&V13).await;
+  let srv_dual = spawn_versioned_server(&V_DUAL).await;
+
+  let tls_default = test_tls_config();
+  let tls_13_only = test_tls_config().with_min_tls_version(TlsVersion::Tls13);
+  let tls_12_cap = test_tls_config().with_max_tls_version(TlsVersion::Tls12);
+  let tls_12_to_13 = test_tls_config().with_min_tls_version(TlsVersion::Tls12).with_max_tls_version(TlsVersion::Tls13);
+
+  // Direct handshake protocol verification
+  let (p_def_12, _, _) = probe_tls_handshake(srv_12.port(), build_rustls_client_config(&tls_default, vec![b"http/1.1".to_vec()]).unwrap()).await;
+  let (p_def_dual, _, _) = probe_tls_handshake(srv_dual.port(), build_rustls_client_config(&tls_default, vec![b"http/1.1".to_vec()]).unwrap()).await;
+  let (p_13_srv13, _, _) = probe_tls_handshake(srv_13.port(), build_rustls_client_config(&tls_13_only, vec![b"http/1.1".to_vec()]).unwrap()).await;
+  let (p_12_dual, _, _) = probe_tls_handshake(srv_dual.port(), build_rustls_client_config(&tls_12_cap, vec![b"http/1.1".to_vec()]).unwrap()).await;
+  assert_eq!((p_def_12, p_def_dual, p_13_srv13, p_12_dual), (Some(ProtocolVersion::TLSv1_2), Some(ProtocolVersion::TLSv1_3), Some(ProtocolVersion::TLSv1_3), Some(ProtocolVersion::TLSv1_2)));
+
+  // End-to-end HTTP requests with default bounds succeed against TLS 1.2, TLS 1.3, and dual servers
+  let (ctx_def, http_def) = http_with_ntex(HttpConfig::default(), NtexTransportConfig::new().workers(1).tls(tls_default));
+  assert_eq!(req_text(&http_def, &format!("https://localhost:{}/v", srv_12.port()), req()).await, "TLSv1.2");
+  assert_eq!(req_text(&http_def, &format!("https://localhost:{}/v", srv_13.port()), req()).await, "TLSv1.3");
+  assert_eq!(req_text(&http_def, &format!("https://localhost:{}/v", srv_dual.port()), req()).await, "TLSv1.3");
+  ctx_def.fiber().dispose().await.unwrap();
+
+  // Explicit TLS 1.2..=1.3 range succeeds against both TLS 1.2 and TLS 1.3 servers
+  let (ctx_rng, http_rng) = http_with_ntex(HttpConfig::default(), NtexTransportConfig::new().workers(1).tls(tls_12_to_13));
+  assert_eq!(req_text(&http_rng, &format!("https://localhost:{}/v", srv_12.port()), req()).await, "TLSv1.2");
+  assert_eq!(req_text(&http_rng, &format!("https://localhost:{}/v", srv_13.port()), req()).await, "TLSv1.3");
+  ctx_rng.fiber().dispose().await.unwrap();
+
+  // TLS 1.3-only client connects to TLS 1.3 server and rejects TLS 1.2-only server
+  let (ctx_13, http_13) = http_with_ntex(HttpConfig::default(), NtexTransportConfig::new().workers(1).tls(tls_13_only));
+  assert_eq!(req_text(&http_13, &format!("https://localhost:{}/v", srv_13.port()), req()).await, "TLSv1.3");
+  let err_13_on_12 = http_13.request(&format!("https://localhost:{}/v", srv_12.port()), req().timeout(3_000)).await.unwrap_err();
+  assert_ne!(err_13_on_12.code(), Some(HttpErrorCode::ConfigError));
+  ctx_13.fiber().dispose().await.unwrap();
+
+  // TLS 1.2-capped client connects to TLS 1.2 / dual servers as TLS 1.2 and rejects TLS 1.3-only server
+  let (ctx_12, http_12) = http_with_ntex(HttpConfig::default(), NtexTransportConfig::new().workers(1).tls(tls_12_cap));
+  assert_eq!(req_text(&http_12, &format!("https://localhost:{}/v", srv_12.port()), req()).await, "TLSv1.2");
+  assert_eq!(req_text(&http_12, &format!("https://localhost:{}/v", srv_dual.port()), req()).await, "TLSv1.2");
+  let err_12_on_13 = http_12.request(&format!("https://localhost:{}/v", srv_13.port()), req().timeout(3_000)).await.unwrap_err();
+  assert_ne!(err_12_on_13.code(), Some(HttpErrorCode::ConfigError));
+  ctx_12.fiber().dispose().await.unwrap();
+});
