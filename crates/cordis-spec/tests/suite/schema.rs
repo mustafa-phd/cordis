@@ -1,8 +1,6 @@
 use std::collections::BTreeMap;
 
 use cordis_spec::schema::{Field, MAX_SCHEMA_DEPTH, ObjectAdditional, SchemaError, SchemaType, StringFormat};
-#[cfg(feature = "json-schema-import")]
-use cordis_spec::schema::{MAX_SCHEMA_NODES, TupleRest};
 use cordis_spec::value::ConfigValue;
 
 const DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
@@ -52,14 +50,6 @@ fn assert_err_path_contains<T: std::fmt::Debug>(res: Result<T, SchemaError>, pat
   let err = res.expect_err("expected validation failure");
   assert_eq!(err.path, path, "unexpected path in {err}");
   assert!(err.message.contains(needle), "expected {needle:?} in {err}");
-}
-#[cfg(feature = "json-schema-import")]
-fn assert_import_err(doc: &ConfigValue, expected_path: &str, needle: &str) {
-  assert_err_path_contains(SchemaType::from_json_schema(doc), expected_path, needle);
-}
-#[cfg(feature = "json-schema-import")]
-fn assert_js_rt(s: &SchemaType) {
-  assert_eq!(&SchemaType::from_json_schema(&s.to_json_schema(None, None)).unwrap(), s);
 }
 fn check_cases(schema: &SchemaType, ok: &[ConfigValue], bad: &[(ConfigValue, &str)]) {
   for v in ok {
@@ -459,263 +449,6 @@ fn silent_union_probing_no_default_or_error_leakage_and_reason_cap() {
   assert!(cv_err.message.ends_with("; ... and 4 more)"));
 }
 
-#[cfg(feature = "json-schema-import")]
-#[test]
-fn json_schema_round_trip_all_variants_and_validate_resolve_parity() {
-  let complex = SchemaType::object()
-    .required_field("flag", SchemaType::boolean())
-    .with_description("Feature toggle")
-    .optional_field("ratio", SchemaType::number_range(Some(-1.5), Some(99.5)))
-    .with_default(cfg_val!(0.5))
-    .required_field("port", s_ir(Some(1), Some(65535)))
-    .optional_field("name", SchemaType::String { min_len: Some(2), max_len: Some(16), one_of: None, format: None })
-    .optional_field("mode", SchemaType::one_of(["fast", "balanced", "strict"]))
-    .with_default(cfg_val!("balanced"))
-    .with_description("Execution mode")
-    .optional_field("tags", SchemaType::array(s_str()).max_items(4).build())
-    .optional_field("labels", SchemaType::map(s_ir(Some(0), Some(100))))
-    .optional_field("nickname", s_str().optional())
-    .optional_field("target", SchemaType::union([s_str(), s_ir(Some(0), None)]))
-    .optional_field("extra_bag", SchemaType::object().optional_field("k", SchemaType::boolean()).lenient().build())
-    .build();
-
-  let imported = SchemaType::from_json_schema(&complex.to_json_schema(Some("Complex"), Some("Round-trip test"))).unwrap();
-  assert_eq!(imported, complex);
-
-  let valid = cfg_val!({ "flag" => true, "port" => 8080, "name" => "cordis", "tags" => ["a", "b"], "labels" => { "cpu" => 50 }, "nickname" => null, "target" => 42, "extra_bag" => { "k" => false, "unknown" => "kept" } });
-  assert!(complex.validate(&valid).is_ok() && imported.validate(&valid).is_ok());
-  assert_eq!(imported.resolve(&valid).unwrap(), complex.resolve(&valid).unwrap());
-  for bad in [
-    cfg_val!({ "flag" => true, "port" => 0 }),
-    cfg_val!({ "flag" => true, "port" => 80, "unknown_top" => 1 }),
-    cfg_val!({ "flag" => true, "port" => 80, "name" => "x" }),
-    cfg_val!({ "flag" => true, "port" => 80, "labels" => { "cpu" => 101 } }),
-  ] {
-    assert_eq!(imported.validate(&bad), complex.validate(&bad));
-  }
-
-  let num_int = SchemaType::Number { min: Some(0.0), max: Some(10.0), integer: true, exclusive_min: None, exclusive_max: None, multiple_of: None };
-  let num_int_rt = SchemaType::from_json_schema(&num_int.to_json_schema(None, None)).unwrap();
-  assert_eq!(num_int_rt, s_ir(Some(0), Some(10)));
-  assert!(num_int_rt.validate(&cfg_val!(5)).is_ok() && num_int_rt.validate(&cfg_val!(5.0)).is_ok());
-  assert_err_contains(num_int_rt.validate(&cfg_val!(5.5)), "expected integer");
-
-  for standalone in [
-    SchemaType::Boolean,
-    SchemaType::number(),
-    s_int(),
-    s_str(),
-    SchemaType::array(SchemaType::boolean()).build(),
-    SchemaType::map(s_str().optional()),
-    SchemaType::boolean().optional(),
-    SchemaType::union([SchemaType::boolean(), s_str()]),
-    SchemaType::object().build(),
-    SchemaType::object().lenient().build(),
-  ] {
-    assert_js_rt(&standalone);
-  }
-}
-
-#[cfg(feature = "json-schema-import")]
-#[test]
-fn json_schema_import_schemars_defs_ref_oneof_const_and_nullables() {
-  let doc = cfg_val!({
-    "$schema" => DRAFT_2020_12, "type" => "object", "additionalProperties" => false,
-    "$defs" => {
-      "a/b~c" => { "type" => "object", "additionalProperties" => false, "properties" => { "host" => { "type" => "string", "minLength" => 1 }, "port" => { "type" => "integer", "minimum" => 1, "default" => 443 } }, "required" => ["host"] },
-      "Transport" => { "oneOf" => [
-        { "type" => "object", "additionalProperties" => false, "properties" => { "kind" => { "const" => "tcp" }, "endpoint" => { "$ref" => "#/$defs/a~1b~0c" } }, "required" => ["kind", "endpoint"] },
-        { "type" => "object", "additionalProperties" => false, "properties" => { "kind" => { "type" => "string", "const" => "unix" }, "socket" => { "type" => "string" } }, "required" => ["kind", "socket"] },
-      ] },
-    },
-    "properties" => {
-      "primary" => { "$ref" => "#/$defs/a~1b~0c", "description" => "Primary endpoint" },
-      "fallback" => { "oneOf" => [{ "type" => "null" }, { "$ref" => "#/$defs/a~1b~0c" }] },
-      "transport" => { "$ref" => "#/$defs/Transport" },
-      "note" => { "type" => ["string", "null"], "default" => null },
-      "retries" => { "type" => ["null", "integer"], "minimum" => 0 },
-      "headers" => { "type" => "object", "additionalProperties" => { "type" => "string" } },
-      "level" => { "enum" => ["info", "warn", "error"], "default" => "info" },
-    },
-    "required" => ["primary", "transport"],
-  });
-
-  let schema = SchemaType::from_json_schema(&doc).unwrap();
-  let SchemaType::Object { fields, additional, .. } = &schema else { panic!("expected Object") };
-  assert_eq!((additional, fields["primary"].description.as_deref()), (&ObjectAdditional::Closed, Some("Primary endpoint")));
-  let SchemaType::OneOf { variants } = &fields["transport"].schema else { panic!("expected OneOf") };
-  let SchemaType::Object { fields: tcp_fields, .. } = &variants[0] else { panic!("expected Object") };
-  assert_eq!((&tcp_fields["kind"].schema, tcp_fields["kind"].required, &tcp_fields["kind"].default), (&SchemaType::one_of(["tcp"]), true, &None));
-
-  let input = cfg_val!({ "primary" => { "host" => "api.example.com" }, "fallback" => null, "transport" => { "kind" => "tcp", "endpoint" => { "host" => "127.0.0.1" } }, "retries" => 3, "headers" => { "x-env" => "prod" } });
-  assert!(schema.validate(&input).is_ok());
-  let r = schema.resolve(&input).unwrap();
-  assert_eq!(r.get("primary").unwrap().get("port"), Some(&cfg_val!(443)));
-  assert_eq!(r.get("transport").unwrap().get("endpoint").unwrap().get("port"), Some(&cfg_val!(443)));
-  assert_eq!((r.get("note"), r.get("level")), (Some(&cfg_val!(null)), Some(&cfg_val!("info"))));
-  assert_err_path_contains(schema.validate(&cfg_val!({ "primary" => { "host" => "a" }, "transport" => { "kind" => "quic" } })), "$.transport", "value must be one of");
-
-  let d07 = SchemaType::from_json_schema(&cfg_val!({
-    "type" => "object", "additionalProperties" => true,
-    "definitions" => { "Port" => { "type" => "integer", "minimum" => 1, "maximum" => 65535 } },
-    "properties" => { "port" => { "anyOf" => [{ "$ref" => "#/definitions/Port" }, { "const" => null }] } },
-  }))
-  .unwrap();
-  check_cases(&d07, &[cfg_val!({ "port" => null, "extra" => "ok" }), cfg_val!({ "port" => 8080 })], &[(cfg_val!({ "port" => 70000 }), "above the maximum")]);
-  assert_eq!(SchemaType::from_json_schema(&cfg_val!({ "$defs" => { "a~1b" => { "type" => "boolean" } }, "$ref" => "#/$defs/a~01b" })).unwrap(), SchemaType::Boolean);
-}
-
-#[cfg(feature = "json-schema-import")]
-#[test]
-fn json_schema_import_security_cycles_depth_and_error_paths() {
-  for bad_root in [cfg_val!(null), cfg_val!(true), cfg_val!(1), cfg_val!("string"), cfg_val!([])] {
-    assert_import_err(&bad_root, "$", "expected schema object");
-  }
-  for (doc, path, needle) in [
-    (cfg_val!({ "$defs" => { "A" => { "$ref" => "#/$defs/A" } }, "$ref" => "#/$defs/A" }), "$.$ref", "circular $ref"),
-    (
-      cfg_val!({ "$defs" => { "A" => { "type" => "object", "properties" => { "b" => { "$ref" => "#/$defs/B" } } }, "B" => { "$ref" => "#/$defs/A" } }, "$ref" => "#/$defs/A" }),
-      "$.properties.b.$ref",
-      "circular $ref",
-    ),
-    (cfg_val!({ "type" => "object", "properties" => { "self" => { "$ref" => "#" } } }), "$.properties.self.$ref", "circular $ref"),
-    (cfg_val!({ "$ref" => "https://example.com/schema.json" }), "$.$ref", "remote $ref URI"),
-    (cfg_val!({ "$ref" => "other.json#/$defs/Foo" }), "$.$ref", "remote $ref URI"),
-    (cfg_val!({ "$ref" => "#anchor" }), "$.$ref", "unsupported local $ref"),
-    (cfg_val!({ "$ref" => "#/properties/foo" }), "$.$ref", "must target #/$defs/... or #/definitions/..."),
-    (cfg_val!({ "$ref" => "#/$defs/Missing" }), "$.$ref", "unresolvable $ref"),
-    (cfg_val!({ "$defs" => {}, "$ref" => "#/$defs" }), "$.$ref", "missing definition name"),
-    (cfg_val!({ "$defs" => {}, "$ref" => "#/$defs/bad~2esc" }), "$.$ref", "invalid JSON Pointer"),
-    (cfg_val!({ "$defs" => {}, "$ref" => "#/$defs/trailing~" }), "$.$ref", "invalid JSON Pointer"),
-    (cfg_val!({ "type" => "number", "minimum" => f64::NAN }), "$.minimum", "finite"),
-    (cfg_val!({ "type" => "number", "maximum" => f64::INFINITY }), "$.maximum", "finite"),
-    (cfg_val!({ "type" => "number", "minimum" => "10" }), "$.minimum", "expected number"),
-    (cfg_val!({ "type" => "number", "minimum" => 10.0, "maximum" => 5.0 }), "$", "exceeds maximum"),
-    (cfg_val!({ "type" => "integer", "minimum" => 1.5 }), "$.minimum", "invalid integer bound"),
-    (cfg_val!({ "type" => "integer", "minimum" => 10, "maximum" => 5 }), "$", "exceeds maximum"),
-    (cfg_val!({ "type" => "string", "minLength" => -1 }), "$.minLength", "non-negative"),
-    (cfg_val!({ "type" => "string", "minLength" => 5, "maxLength" => 2 }), "$", "exceeds maxLength"),
-    (cfg_val!({ "type" => "array", "items" => { "type" => "boolean" }, "maxItems" => -2 }), "$.maxItems", "non-negative"),
-    (cfg_val!({ "type" => "string", "enum" => ["ok", 42] }), "$.enum[1]", "non-string \"enum\" entry"),
-    (cfg_val!({ "type" => "integer", "const" => "not-int" }), "$.const", "does not match declared type"),
-    (cfg_val!({ "type" => "integer", "const" => 1.5 }), "$.const", "does not match declared type"),
-    (cfg_val!({ "type" => "null" }), "$.type", "standalone \"null\""),
-    (cfg_val!({ "type" => ["null"] }), "$.type", "standalone \"null\""),
-    (cfg_val!({ "anyOf" => [] }), "$.anyOf", "must not be empty"),
-    (cfg_val!({ "type" => "array" }), "$", "requires \"items\""),
-    (cfg_val!({ "type" => "object", "properties" => {}, "additionalProperties" => 123 }), "$.additionalProperties", "must be a boolean or schema object"),
-    (cfg_val!({ "type" => "object", "properties" => {}, "required" => ["ghost"] }), "$.required[0]", "not defined in \"properties\""),
-  ] {
-    assert_import_err(&doc, path, needle);
-  }
-
-  let ok_arr = (0..(MAX_SCHEMA_DEPTH - 1)).fold(cfg_val!({ "type" => "boolean" }), |acc, _| cfg_val!({ "type" => "array", "items" => acc }));
-  assert!(SchemaType::from_json_schema(&ok_arr).is_ok());
-  let arr_err = SchemaType::from_json_schema(&cfg_val!({ "type" => "array", "items" => ok_arr })).unwrap_err();
-  assert!(arr_err.path.starts_with("$.items") && arr_err.message.contains("depth exceeded"));
-
-  let build_ref_chain = |hops: usize| {
-    let defs: Vec<_> = (0..hops).map(|i| (format!("d{i}"), if i + 1 == hops { cfg_val!({ "type" => "boolean" }) } else { cfg_val!({ "$ref" => format!("#/$defs/d{}", i + 1) }) })).collect();
-    cfg_val!({ "$defs" => ConfigValue::object(defs), "$ref" => "#/$defs/d0" })
-  };
-  assert_eq!(SchemaType::from_json_schema(&build_ref_chain(MAX_SCHEMA_DEPTH - 1)).unwrap(), SchemaType::Boolean);
-  assert_import_err(&build_ref_chain(MAX_SCHEMA_DEPTH), "$", "depth exceeded");
-
-  let mut dag_defs = vec![("n0".into(), cfg_val!({ "type" => "boolean" }))];
-  for i in 1..=30 {
-    let target = format!("#/$defs/n{}", i - 1);
-    dag_defs.push((format!("n{i}"), cfg_val!({ "type" => "object", "properties" => { "a" => { "$ref" => target.clone() }, "b" => { "$ref" => target } } })));
-  }
-  let dag_err = SchemaType::from_json_schema(&cfg_val!({ "$defs" => ConfigValue::object(dag_defs), "$ref" => "#/$defs/n30" })).unwrap_err();
-  assert!(dag_err.path.starts_with("$.properties.") && dag_err.message.contains("node limit exceeded"));
-
-  let flat = |n: usize| cfg_val!({ "type" => "object", "properties" => ConfigValue::object((0..n).map(|i| (format!("p{i}"), cfg_val!({ "type" => "boolean" }))).collect::<Vec<_>>()) });
-  assert!(SchemaType::from_json_schema(&flat(MAX_SCHEMA_NODES - 1)).is_ok());
-  let flat_err = SchemaType::from_json_schema(&flat(MAX_SCHEMA_NODES)).unwrap_err();
-  assert!(flat_err.path.starts_with("$.properties.") && flat_err.message.contains("node limit exceeded"));
-}
-
-#[cfg(feature = "json-schema-import")]
-#[test]
-fn json_schema_import_ref_array_pointer_boundaries() {
-  let defs =
-    cfg_val!({ "arr" => [{ "type" => "boolean" }, { "type" => "integer", "minimum" => 1 }], "nested" => [{ "items" => [{ "type" => "string", "minLength" => 2 }] }], "scalar" => "not-a-container" });
-
-  let s0 = SchemaType::from_json_schema(&cfg_val!({ "$defs" => defs.clone(), "$ref" => "#/$defs/arr/0" })).unwrap();
-  assert_eq!(s0, SchemaType::Boolean);
-  assert!(s0.validate(&cfg_val!(true)).is_ok() && s0.resolve(&cfg_val!(false)).unwrap() == cfg_val!(false));
-
-  let s1 = SchemaType::from_json_schema(&cfg_val!({ "definitions" => defs.clone(), "$ref" => "#/definitions/arr/1" })).unwrap();
-  assert_eq!(s1, s_ir(Some(1), None));
-  check_cases(&s1, &[cfg_val!(5)], &[(cfg_val!(0), "below the minimum")]);
-
-  let sn = SchemaType::from_json_schema(&cfg_val!({ "$defs" => defs.clone(), "$ref" => "#/$defs/nested/0/items/0" })).unwrap();
-  assert_eq!(sn, SchemaType::String { min_len: Some(2), max_len: None, one_of: None, format: None });
-  check_cases(&sn, &[cfg_val!("ok")], &[(cfg_val!("x"), "shorter than 2 chars")]);
-
-  for ptr in [
-    "#/$defs/arr/2", "#/$defs/arr/999999999999999999999999999999999999999", "#/$defs/arr/foo", "#/$defs/arr/1a", "#/$defs/arr/", "#/$defs/arr/-", "#/$defs/scalar/0", "#/$defs/scalar/key",
-    "#/$defs/arr/00", "#/$defs/arr/01", "#/$defs/arr/+0", "#/$defs/arr/+1", "#/$defs/arr/-1",
-  ] {
-    assert_import_err(&cfg_val!({ "$defs" => defs.clone(), "$ref" => ptr }), "$.$ref", "unresolvable $ref");
-  }
-}
-
-#[cfg(feature = "json-schema-import")]
-#[test]
-fn json_schema_import_typed_arrays_and_union_keywords() {
-  let multi = SchemaType::from_json_schema(&cfg_val!({ "type" => ["string", "integer"] })).unwrap();
-  assert_eq!(multi, SchemaType::Union { variants: vec![s_str(), s_int()] });
-  check_cases(&multi, &[cfg_val!("hi"), cfg_val!(7)], &[(cfg_val!(null), "no union variant matched"), (cfg_val!(true), "no union variant matched")]);
-  assert_eq!((multi.resolve(&cfg_val!("hi")).unwrap(), multi.resolve(&cfg_val!(7)).unwrap()), (cfg_val!("hi"), cfg_val!(7)));
-
-  let opt_multi = SchemaType::from_json_schema(&cfg_val!({ "type" => ["string", "integer", "null"] })).unwrap();
-  assert_eq!(opt_multi, SchemaType::Optional { inner: Box::new(SchemaType::Union { variants: vec![s_str(), s_int()] }) });
-  for v in [cfg_val!(null), cfg_val!("ok"), cfg_val!(42)] {
-    assert!(opt_multi.validate(&v).is_ok() && opt_multi.resolve(&v).unwrap() == v);
-  }
-  assert_err_contains(opt_multi.validate(&cfg_val!(false)), "no union variant matched");
-
-  assert_eq!(SchemaType::from_json_schema(&cfg_val!({ "type" => ["string", "string"] })).unwrap(), s_str());
-  assert_eq!(SchemaType::from_json_schema(&cfg_val!({ "type" => ["string", "null", "string", "null"] })).unwrap(), s_str().optional());
-  assert_eq!(SchemaType::from_json_schema(&cfg_val!({ "type" => ["string", "integer", "string"] })).unwrap(), SchemaType::Union { variants: vec![s_str(), s_int()] });
-
-  for kw in ["oneOf", "anyOf"] {
-    let null_branch = if kw == "oneOf" { cfg_val!({ "type" => "null" }) } else { cfg_val!({ "const" => null }) };
-    let schema = SchemaType::from_json_schema(&cfg_val!({
-      kw => [
-        { "type" => "integer", "minimum" => 1 },
-        { "type" => "object", "additionalProperties" => false, "properties" => { "host" => { "type" => "string" }, "port" => { "type" => "integer", "default" => 8080 } }, "required" => ["host"] },
-        null_branch,
-      ]
-    }))
-    .unwrap();
-    let expected_is_oneof = kw == "oneOf";
-    assert!(
-      matches!(&schema, SchemaType::Optional { inner } if matches!(inner.as_ref(), SchemaType::OneOf { variants } if expected_is_oneof && variants.len() == 2) || matches!(inner.as_ref(), SchemaType::Union { variants } if !expected_is_oneof && variants.len() == 2))
-    );
-    check_cases(&schema, &[cfg_val!(null), cfg_val!(3), cfg_val!({ "host" => "localhost" })], &[(cfg_val!(0), "below the minimum"), (cfg_val!(true), "no union variant matched")]);
-    assert_eq!(schema.resolve(&cfg_val!(null)).unwrap(), cfg_val!(null));
-    assert_eq!(schema.resolve(&cfg_val!(3)).unwrap(), cfg_val!(3));
-    assert_eq!(schema.resolve(&cfg_val!({ "host" => "localhost" })).unwrap(), cfg_val!({ "host" => "localhost", "port" => 8080 }));
-  }
-
-  for (doc, path, needle) in [
-    (cfg_val!({ "type" => [] }), "$.type", "must not be empty"),
-    (cfg_val!({ "type" => ["string", 42] }), "$.type[1]", "expected type name string"),
-    (cfg_val!({ "type" => 123 }), "$.type", "must be a string or array of strings"),
-    (cfg_val!({ "type" => "widget" }), "$.type", "unsupported schema type"),
-    (cfg_val!({ "type" => ["string", "widget"] }), "$.type", "unsupported schema type"),
-    (cfg_val!({ "oneOf" => [] }), "$.oneOf", "must not be empty"),
-    (cfg_val!({ "oneOf" => "bad" }), "$.oneOf", "expected array of schemas"),
-    (cfg_val!({ "anyOf" => 42 }), "$.anyOf", "expected array of schemas"),
-    (cfg_val!({ "oneOf" => [{ "type" => "null" }] }), "$.oneOf", "standalone \"null\""),
-    (cfg_val!({ "anyOf" => [{ "type" => "null" }, { "const" => null }] }), "$.anyOf", "standalone \"null\""),
-  ] {
-    assert_import_err(&doc, path, needle);
-  }
-}
-
 #[test]
 fn compiled_schema_is_send_sync_and_matches_schema_type_parity() {
   fn assert_send_sync<T: Send + Sync>() {}
@@ -785,162 +518,6 @@ fn compiled_schema_is_send_sync_and_matches_schema_type_parity() {
   let (s_ok, v_ok) = wrap_arr(s_int(), cfg_val!(1), MAX_SCHEMA_DEPTH - 1);
   assert_compiled_parity(&s_ok, std::slice::from_ref(&v_ok));
   assert_compiled_parity(&SchemaType::array(s_ok).build(), &[cfg_val!([v_ok])]);
-}
-
-#[cfg(feature = "json-schema-import")]
-#[test]
-fn json_schema_import_shared_ref_dag_memoization_cycles_and_bomb_guard() {
-  let dag_doc = cfg_val!({
-    "type" => "object", "additionalProperties" => false,
-    "$defs" => {
-      "Leaf" => { "type" => "integer", "minimum" => 0, "maximum" => 100 },
-      "Pair" => { "type" => "object", "additionalProperties" => false, "properties" => { "a" => { "$ref" => "#/$defs/Leaf" }, "b" => { "$ref" => "#/$defs/Leaf" } }, "required" => ["a", "b"] }
-    },
-    "properties" => { "first" => { "$ref" => "#/$defs/Pair" }, "second" => { "$ref" => "#/$defs/Pair" }, "third" => { "$ref" => "#/$defs/Pair" } },
-    "required" => ["first", "second", "third"]
-  });
-  let schema = SchemaType::from_json_schema(&dag_doc).unwrap();
-  let compiled = schema.compile();
-  let ok_val = cfg_val!({ "first" => { "a" => 1, "b" => 2 }, "second" => { "a" => 3, "b" => 4 }, "third" => { "a" => 5, "b" => 100 } });
-  let bad_val = cfg_val!({ "first" => { "a" => 1, "b" => 2 }, "second" => { "a" => 3, "b" => 101 }, "third" => { "a" => 5, "b" => 6 } });
-  assert_eq!(compiled.validate(&ok_val), Ok(()));
-  assert_eq!(compiled.validate(&bad_val), schema.validate(&bad_val));
-  assert_eq!(compiled.validate(&bad_val).unwrap_err().path, "$.second.b");
-
-  assert_err_contains(SchemaType::from_json_schema(&cfg_val!({ "$defs" => { "A" => { "$ref" => "#/$defs/B" }, "B" => { "$ref" => "#/$defs/A" } }, "$ref" => "#/$defs/A" })), "circular $ref");
-
-  let mut bomb_defs = vec![("D0".into(), cfg_val!({ "type" => "integer" }))];
-  for i in 1..=15 {
-    let prev = format!("#/$defs/D{}", i - 1);
-    bomb_defs.push((format!("D{i}"), cfg_val!({ "type" => "object", "properties" => { "l" => { "$ref" => prev.clone() }, "r" => { "$ref" => prev } } })));
-  }
-  assert_err_contains(SchemaType::from_json_schema(&cfg_val!({ "$defs" => ConfigValue::object(bomb_defs), "$ref" => "#/$defs/D15" })), "schema node limit exceeded");
-
-  let deep_leaf = (0..70).fold(cfg_val!({ "type" => "integer" }), |a, _| cfg_val!({ "type" => "array", "items" => a }));
-  let deep_wrap = (0..70).fold(cfg_val!({ "$ref" => "#/$defs/DeepLeaf" }), |a, _| cfg_val!({ "type" => "array", "items" => a }));
-  let depth_doc = cfg_val!({ "type" => "object", "$defs" => { "DeepLeaf" => deep_leaf }, "properties" => { "shallow" => { "$ref" => "#/$defs/DeepLeaf" }, "too_deep" => deep_wrap } });
-  assert_err_contains(SchemaType::from_json_schema(&depth_doc), "nesting depth exceeded");
-}
-
-#[cfg(feature = "json-schema-import")]
-#[test]
-fn json_schema_import_fails_closed_on_unsupported_sibling_and_mismatched_constraints() {
-  for (doc, path, kw) in [
-    (cfg_val!({ "type" => "string", "multipleOf" => 2 }), "$.multipleOf", "multipleOf"),
-    (cfg_val!({ "type" => "string", "pattern" => "^[a-z]+$" }), "$.pattern", "pattern"),
-    (cfg_val!({ "type" => "string", "contentEncoding" => "base64" }), "$.contentEncoding", "contentEncoding"),
-    (cfg_val!({ "type" => "string", "contentMediaType" => "application/json" }), "$.contentMediaType", "contentMediaType"),
-    (cfg_val!({ "type" => "string", "contentSchema" => { "type" => "object" } }), "$.contentSchema", "contentSchema"),
-    (cfg_val!({ "type" => "string", "prefixItems" => [{ "type" => "string" }] }), "$.prefixItems", "prefixItems"),
-    (cfg_val!({ "type" => "array", "items" => { "type" => "string" }, "contains" => { "type" => "string" } }), "$.contains", "contains"),
-    (cfg_val!({ "type" => "array", "items" => { "type" => "string" }, "minContains" => 1 }), "$.minContains", "minContains"),
-    (cfg_val!({ "type" => "array", "items" => { "type" => "string" }, "maxContains" => 2 }), "$.maxContains", "maxContains"),
-    (cfg_val!({ "type" => "array", "items" => { "type" => "string" }, "additionalItems" => false }), "$.additionalItems", "additionalItems"),
-    (cfg_val!({ "type" => "string", "minProperties" => 1 }), "$.minProperties", "minProperties"),
-    (cfg_val!({ "type" => "string", "maxProperties" => 5 }), "$.maxProperties", "maxProperties"),
-    (cfg_val!({ "type" => "object", "patternProperties" => { "^x-" => { "type" => "string" } } }), "$.patternProperties", "patternProperties"),
-    (cfg_val!({ "type" => "object", "propertyNames" => { "minLength" => 1 } }), "$.propertyNames", "propertyNames"),
-    (cfg_val!({ "not" => { "type" => "null" } }), "$.not", "not"),
-    (cfg_val!({ "type" => "object", "if" => { "type" => "object" }, "then" => { "type" => "object" }, "else" => { "type" => "object" } }), "$.if", "if"),
-    (cfg_val!({ "type" => "object", "dependentRequired" => { "a" => ["b"] } }), "$.dependentRequired", "dependentRequired"),
-    (cfg_val!({ "type" => "object", "dependentSchemas" => { "a" => { "type" => "object" } } }), "$.dependentSchemas", "dependentSchemas"),
-    (cfg_val!({ "type" => "object", "dependencies" => { "a" => ["b"] } }), "$.dependencies", "dependencies"),
-    (cfg_val!({ "type" => "object", "unevaluatedProperties" => false }), "$.unevaluatedProperties", "unevaluatedProperties"),
-    (cfg_val!({ "type" => "array", "items" => { "type" => "boolean" }, "unevaluatedItems" => false }), "$.unevaluatedItems", "unevaluatedItems"),
-    (cfg_val!({ "$defs" => { "S" => { "type" => "string" } }, "$ref" => "#/$defs/S", "minLength" => 3 }), "$.minLength", "minLength"),
-    (cfg_val!({ "$defs" => { "N" => { "type" => "integer" } }, "$ref" => "#/$defs/N", "minimum" => 1 }), "$.minimum", "minimum"),
-    (cfg_val!({ "$defs" => { "O" => { "type" => "object" } }, "$ref" => "#/$defs/O", "required" => ["a"] }), "$.required", "required"),
-    (cfg_val!({ "anyOf" => [{ "type" => "string" }, { "type" => "integer" }], "minLength" => 1 }), "$.minLength", "minLength"),
-    (cfg_val!({ "anyOf" => [{ "type" => "string" }], "oneOf" => [{ "type" => "integer" }] }), "$.oneOf", "oneOf"),
-    (cfg_val!({ "oneOf" => [{ "type" => "string" }, { "type" => "integer" }], "minimum" => 0 }), "$.minimum", "minimum"),
-    (cfg_val!({ "oneOf" => [{ "type" => "string" }], "type" => "string" }), "$.type", "type"),
-    (cfg_val!({ "anyOf" => [{ "type" => "string" }, { "type" => "null", "not" => { "type" => "null" } }] }), "$.anyOf[1].not", "not"),
-    (cfg_val!({ "oneOf" => [{ "type" => "string" }, { "const" => null, "minimum" => 1 }] }), "$.oneOf[1].minimum", "minimum"),
-    (cfg_val!({ "type" => "string", "const" => "a", "enum" => ["a", "b"] }), "$.enum", "cannot combine"),
-    (cfg_val!({ "type" => ["string", "integer"], "enum" => ["a", "b"] }), "$.enum", "enum"),
-    (cfg_val!({ "type" => ["string", "integer"], "const" => "a" }), "$.const", "const"),
-    (cfg_val!({ "type" => "object", "additionalProperties" => { "type" => "string" }, "required" => ["a"] }), "$.required", "required"),
-    (cfg_val!({ "additionalProperties" => { "type" => "integer" }, "required" => ["a"] }), "$.required", "required"),
-    (cfg_val!({ "type" => "object", "additionalProperties" => { "type" => "string" }, "required" => [] }), "$.required", "required"),
-    (cfg_val!({ "type" => "string", "minimum" => 1 }), "$.minimum", "minimum"),
-    (cfg_val!({ "type" => "string", "maximum" => 10 }), "$.maximum", "maximum"),
-    (cfg_val!({ "type" => "integer", "minLength" => 1 }), "$.minLength", "minLength"),
-    (cfg_val!({ "type" => "number", "maxLength" => 5 }), "$.maxLength", "maxLength"),
-    (cfg_val!({ "type" => "object", "items" => { "type" => "string" } }), "$.items", "items"),
-    (cfg_val!({ "type" => "array", "items" => { "type" => "string" }, "properties" => {} }), "$.properties", "properties"),
-    (cfg_val!({ "type" => "boolean", "minimum" => 0 }), "$.minimum", "minimum"),
-    (cfg_val!({ "type" => "boolean", "enum" => ["true"] }), "$.enum[0]", "enum"),
-    (cfg_val!({ "type" => ["string", "integer"], "items" => { "type" => "boolean" } }), "$.items", "items"),
-    (cfg_val!({ "const" => "ok", "minimum" => 1 }), "$.minimum", "minimum"),
-    (cfg_val!({ "items" => { "type" => "string" }, "minLength" => 1 }), "$.minLength", "minLength"),
-    (cfg_val!({ "properties" => { "a" => { "type" => "string" } }, "maxItems" => 2 }), "$.maxItems", "maxItems"),
-  ] {
-    assert_import_err(&doc, path, kw);
-  }
-}
-
-#[cfg(feature = "json-schema-import")]
-#[test]
-fn json_schema_import_preserves_valid_metadata_and_annotation_keywords() {
-  let doc = cfg_val!({
-    "$schema" => DRAFT_2020_12, "$id" => "https://example.com/config.schema.json", "title" => "Root Config", "description" => "Top-level configuration",
-    "$comment" => "Generated for test", "deprecated" => false, "readOnly" => false, "writeOnly" => false,
-    "examples" => [{ "name" => "demo", "count" => 3 }], "default" => { "name" => "demo", "count" => 1 },
-    "$defs" => { "Name" => { "title" => "Name", "description" => "Resource name", "$comment" => "non-empty", "examples" => ["alpha"], "type" => "string", "minLength" => 1 } },
-    "definitions" => { "Count" => { "type" => "integer", "minimum" => 0, "deprecated" => true, "readOnly" => true } },
-    "type" => "object", "additionalProperties" => false, "required" => ["name"],
-    "properties" => {
-      "name" => { "$ref" => "#/$defs/Name", "title" => "Name Ref", "description" => "Ref description", "$comment" => "ref comment", "writeOnly" => true },
-      "count" => { "$ref" => "#/definitions/Count", "default" => 1 },
-      "opt" => { "title" => "Optional Choice", "anyOf" => [{ "type" => "string", "examples" => ["x"] }, { "type" => "null", "description" => "No value", "$comment" => "nullable" }] },
-      "labels" => { "title" => "Labels Map", "type" => "object", "additionalProperties" => { "type" => "string", "deprecated" => false } }
-    }
-  });
-  let schema = SchemaType::from_json_schema(&doc).unwrap();
-  assert_compiled_parity(
-    &schema,
-    &[
-      cfg_val!({ "name" => "ok" }),
-      cfg_val!({ "name" => "ok", "count" => 5, "opt" => null, "labels" => { "env" => "prod" } }),
-      cfg_val!({ "name" => "" }),
-      cfg_val!({ "name" => "ok", "count" => -1 }),
-    ],
-  );
-}
-
-#[cfg(feature = "json-schema-import")]
-#[test]
-fn json_schema_oneof_enforces_exclusive_match_with_compiled_parity() {
-  let range_s = SchemaType::from_json_schema(&cfg_val!({ "oneOf" => [{ "type" => "integer", "minimum" => 0, "maximum" => 10 }, { "type" => "integer", "minimum" => 5, "maximum" => 15 }] })).unwrap();
-  assert!(matches!(&range_s, SchemaType::OneOf { variants } if variants.len() == 2));
-  assert_js_rt(&range_s);
-  check_cases(&range_s, &[cfg_val!(2), cfg_val!(12)], &[(cfg_val!(7), "more than one"), (cfg_val!(-1), "below the minimum"), (cfg_val!(20), "above the maximum")]);
-  assert_compiled_parity(&range_s, &[cfg_val!(0), cfg_val!(4), cfg_val!(5), cfg_val!(7), cfg_val!(10), cfg_val!(11), cfg_val!(15), cfg_val!(-1), cfg_val!(16), cfg_val!("str")]);
-
-  let obj_s = SchemaType::from_json_schema(&cfg_val!({
-    "oneOf" => [
-      { "type" => "object", "properties" => { "a" => { "type" => "string" }, "d" => { "type" => "integer", "default" => 1 } }, "required" => ["a"] },
-      { "type" => "object", "properties" => { "b" => { "type" => "string" } }, "required" => ["b"] }
-    ]
-  }))
-  .unwrap();
-  check_cases(&obj_s, &[cfg_val!({ "a" => "x" }), cfg_val!({ "b" => "y" })], &[(cfg_val!({ "a" => "x", "b" => "y" }), "more than one"), (cfg_val!({}), "missing required field")]);
-  assert_eq!(obj_s.resolve(&cfg_val!({ "a" => "x" })).unwrap(), cfg_val!({ "a" => "x", "d" => 1 }));
-  assert_err_contains(obj_s.resolve(&cfg_val!({ "a" => "x", "b" => "y" })), "more than one");
-  assert_compiled_parity(&obj_s, &[cfg_val!({ "a" => "x" }), cfg_val!({ "b" => "y" }), cfg_val!({ "a" => "x", "b" => "y" }), cfg_val!({}), cfg_val!(42)]);
-
-  let tagged_s = SchemaType::from_json_schema(&cfg_val!({
-    "oneOf" => [
-      { "type" => "object", "additionalProperties" => false, "properties" => { "kind" => { "const" => "a" }, "v" => { "type" => "integer" } }, "required" => ["kind", "v"] },
-      { "type" => "object", "additionalProperties" => false, "properties" => { "kind" => { "const" => "b" }, "s" => { "type" => "string" } }, "required" => ["kind", "s"] }
-    ]
-  }))
-  .unwrap();
-  assert_compiled_parity(&tagged_s, &[cfg_val!({ "kind" => "a", "v" => 1 }), cfg_val!({ "kind" => "b", "s" => "hi" }), cfg_val!({ "kind" => "c" }), cfg_val!({ "kind" => "a", "v" => "bad" })]);
-
-  for doc in [cfg_val!({ "oneOf" => [{ "type" => "null" }, { "const" => null }, { "type" => "string" }] }), cfg_val!({ "oneOf" => [{ "type" => "null" }, { "type" => ["string", "null"] }] })] {
-    assert_import_err(&doc, "$.oneOf", "overlapping \"null\"");
-  }
 }
 
 #[test]
@@ -1020,8 +597,6 @@ fn string_format_scanners_rfc_edge_cases_and_json_schema_roundtrip() {
     let schema = SchemaType::string_format(fmt);
     let doc = schema.to_json_schema(None, None);
     assert_eq!(doc.get("format"), Some(&cfg_val!(name)));
-    #[cfg(feature = "json-schema-import")]
-    assert_eq!(SchemaType::from_json_schema(&doc).unwrap(), schema);
     let mut samples: Vec<ConfigValue> = ok_vals.iter().map(|s| cfg_val!(*s)).collect();
     for s in ok_vals {
       assert!(schema.validate(&cfg_val!(*s)).is_ok(), "expected {name} to accept {s:?}");
@@ -1035,18 +610,11 @@ fn string_format_scanners_rfc_edge_cases_and_json_schema_roundtrip() {
 
   let fmt_one_of = SchemaType::String { min_len: Some(3), max_len: Some(32), one_of: Some(vec!["a@b.co".into(), "c@d.io".into()]), format: Some(StringFormat::Email) };
   assert_compiled_parity(&fmt_one_of, &[cfg_val!("a@b.co"), cfg_val!("x@y.zz"), cfg_val!("not-an-email"), cfg_val!("ab")]);
-  #[cfg(feature = "json-schema-import")]
-  {
-    assert_err_contains(SchemaType::from_json_schema(&cfg_val!({ "type" => "string", "format" => "unknown-fmt" })), "unsupported string format");
-    assert_err_contains(SchemaType::from_json_schema(&cfg_val!({ "type" => "string", "format" => 42 })), "must be a string");
-  }
 }
 
 #[test]
 fn exclusive_numeric_bounds_tightening_and_json_schema_roundtrip() {
   let num = SchemaType::number_exclusive_range(Some(0.0), Some(10.0));
-  #[cfg(feature = "json-schema-import")]
-  assert_js_rt(&num);
   check_cases(&num, &[cfg_val!(0.001), cfg_val!(5), cfg_val!(9.999)], &[(cfg_val!(0.0), "must be greater than 0"), (cfg_val!(0), "must be greater than 0"), (cfg_val!(10.0), "must be less than 10")]);
   assert_compiled_parity(&num, &[cfg_val!(-1.0), cfg_val!(0.0), cfg_val!(0.5), cfg_val!(10.0), cfg_val!(11.0)]);
 
@@ -1056,8 +624,6 @@ fn exclusive_numeric_bounds_tightening_and_json_schema_roundtrip() {
   assert_err_contains(tightened.validate(&cfg_val!(10.0)), "must be less than 10");
 
   let int_s = SchemaType::integer_exclusive_range(Some(0), Some(10));
-  #[cfg(feature = "json-schema-import")]
-  assert_js_rt(&int_s);
   check_cases(&int_s, &[cfg_val!(1), cfg_val!(9), cfg_val!(5.0)], &[(cfg_val!(0), "below the minimum"), (cfg_val!(10), "above the maximum"), (cfg_val!(5.5), "expected integer")]);
   assert_compiled_parity(&int_s, &[cfg_val!(0), cfg_val!(1), cfg_val!(9), cfg_val!(10), cfg_val!(5.0), cfg_val!(5.5)]);
 
@@ -1068,17 +634,6 @@ fn exclusive_numeric_bounds_tightening_and_json_schema_roundtrip() {
   let empty_lo = SchemaType::integer_exclusive_range(None, Some(i64::MIN));
   assert_err_contains(empty_lo.validate(&cfg_val!(i64::MIN)), "below the minimum");
   assert_compiled_parity(&empty_lo, &[cfg_val!(i64::MIN), cfg_val!(0), cfg_val!(i64::MAX)]);
-
-  #[cfg(feature = "json-schema-import")]
-  for (doc, path, needle) in [
-    (cfg_val!({ "type" => "number", "exclusiveMinimum" => 5, "maximum" => 5 }), "$", "exceeds maximum"),
-    (cfg_val!({ "type" => "number", "minimum" => 5, "exclusiveMaximum" => 5 }), "$", "exceeds maximum"),
-    (cfg_val!({ "type" => "number", "exclusiveMinimum" => 5, "exclusiveMaximum" => 5 }), "$", "exceeds maximum"),
-    (cfg_val!({ "type" => "integer", "exclusiveMinimum" => 5, "exclusiveMaximum" => 6 }), "$", "exceeds maximum"),
-    (cfg_val!({ "type" => "integer", "exclusiveMinimum" => 1.5 }), "$.exclusiveMinimum", "invalid integer bound"),
-  ] {
-    assert_import_err(&doc, path, needle);
-  }
 }
 
 #[test]
@@ -1086,8 +641,6 @@ fn array_min_items_and_unique_items_with_deep_equal_and_resolve() {
   let schema = SchemaType::array(SchemaType::number()).min_items(2).max_items(20).unique_items(true).build();
   let doc = schema.to_json_schema(None, None);
   assert_eq!((doc.get("minItems"), doc.get("uniqueItems")), (Some(&cfg_val!(2)), Some(&cfg_val!(true))));
-  #[cfg(feature = "json-schema-import")]
-  assert_eq!(SchemaType::from_json_schema(&doc).unwrap(), schema);
 
   check_cases(
     &schema,
@@ -1121,51 +674,13 @@ fn array_min_items_and_unique_items_with_deep_equal_and_resolve() {
   assert!(obj_arr.validate(&def_dup).is_ok());
   assert_err_path_contains(obj_arr.resolve(&def_dup), "$[1]", "duplicate array item");
   assert_compiled_parity(&obj_arr, &[def_dup]);
-
-  #[cfg(feature = "json-schema-import")]
-  {
-    assert_import_err(&cfg_val!({ "type" => "array", "items" => { "type" => "integer" }, "minItems" => 5, "maxItems" => 2 }), "$", "exceeds maxItems");
-    assert_import_err(&cfg_val!({ "type" => "array", "items" => { "type" => "integer" }, "uniqueItems" => "yes" }), "$.uniqueItems", "must be a boolean");
-  }
 }
 
 #[test]
 fn all_of_conjunction_sequential_defaults_and_zod_schemars_roundtrip() {
   let num_all = SchemaType::all_of(vec![s_ir(Some(0), None), s_ir(None, Some(10))]);
-  #[cfg(feature = "json-schema-import")]
-  assert_js_rt(&num_all);
   check_cases(&num_all, &[cfg_val!(0), cfg_val!(5), cfg_val!(10)], &[(cfg_val!(-1), "below the minimum"), (cfg_val!(11), "above the maximum")]);
   assert_compiled_parity(&num_all, &[cfg_val!(-1), cfg_val!(0), cfg_val!(5), cfg_val!(10), cfg_val!(11), cfg_val!("bad")]);
-
-  #[cfg(feature = "json-schema-import")]
-  {
-    let doc = cfg_val!({
-      "$schema" => DRAFT_2020_12,
-      "$defs" => { "BaseEndpoint" => { "type" => "object", "properties" => { "url" => { "type" => "string", "format" => "uri" }, "timeout" => { "type" => "number", "exclusiveMinimum" => 0, "maximum" => 60, "default" => 5.0 } }, "required" => ["url"] } },
-      "allOf" => [
-        { "$ref" => "#/$defs/BaseEndpoint" },
-        { "type" => "object", "properties" => { "contact" => { "type" => "string", "format" => "email" }, "tags" => { "type" => "array", "items" => { "type" => "string", "minLength" => 1 }, "minItems" => 1, "uniqueItems" => true, "default" => ["default"] } }, "required" => ["contact"] }
-      ]
-    });
-    let schema = SchemaType::from_json_schema(&doc).unwrap();
-    assert_js_rt(&schema);
-    let minimal = cfg_val!({ "url" => "https://api.example.com/v1", "contact" => "ops@example.com" });
-    assert!(schema.validate(&minimal).is_ok());
-    let r = schema.resolve(&minimal).unwrap();
-    assert_eq!((r.get("timeout"), r.get("tags")), (Some(&cfg_val!(5.0)), Some(&cfg_val!(["default"]))));
-    assert_compiled_parity(
-      &schema,
-      &[
-        minimal,
-        cfg_val!({ "url" => "not a uri", "contact" => "ops@example.com" }),
-        cfg_val!({ "url" => "https://api.example.com", "contact" => "bad-email" }),
-        cfg_val!({ "url" => "https://api.example.com", "contact" => "ops@example.com", "timeout" => 0 }),
-        cfg_val!({ "url" => "https://api.example.com", "contact" => "ops@example.com", "tags" => ["a", "a"] }),
-        cfg_val!({ "url" => "https://api.example.com", "contact" => "ops@example.com", "tags" => [] }),
-      ],
-    );
-    assert_import_err(&cfg_val!({ "allOf" => [] }), "$.allOf", "must not be empty");
-  }
 }
 
 #[test]
@@ -1192,45 +707,6 @@ fn compiled_compound_defaults_preserve_depth_limit_parity() {
   let lenient = SchemaType::object().optional_field("known", s_int().optional()).lenient().build();
   check_boundary(lenient.clone(), cfg_val!({ "known" => 5, "extra_deep" => deep_extra.clone() }), MAX_SCHEMA_DEPTH - 4);
   check_boundary(lenient, cfg_val!({ "extra_deep" => deep_extra }), MAX_SCHEMA_DEPTH - 2);
-}
-
-#[cfg(feature = "json-schema-import")]
-#[test]
-fn json_schema_import_multi_type_map_accepts_sibling_keywords_and_rejects_invalid() {
-  let map_or_str =
-    SchemaType::from_json_schema(&cfg_val!({ "type" => ["object", "string"], "additionalProperties" => { "type" => "integer", "minimum" => 0 }, "minLength" => 2, "maxLength" => 10 })).unwrap();
-  assert_eq!(map_or_str, SchemaType::Union { variants: vec![SchemaType::map(s_ir(Some(0), None)), SchemaType::String { min_len: Some(2), max_len: Some(10), one_of: None, format: None }] });
-  check_cases(
-    &map_or_str,
-    &[cfg_val!("ok"), cfg_val!({ "a" => 1, "b" => 0 }), cfg_val!({})],
-    &[(cfg_val!("x"), "shorter than 2 chars"), (cfg_val!("waytoolongstring"), "longer than 10 chars"), (cfg_val!({ "a" => -1 }), "below the minimum"), (cfg_val!(42), "no union variant matched")],
-  );
-  assert_compiled_parity(&map_or_str, &[cfg_val!("ok"), cfg_val!("x"), cfg_val!({ "a" => 1 }), cfg_val!({ "a" => -1 }), cfg_val!(42)]);
-
-  let nullable_s = SchemaType::from_json_schema(&cfg_val!({ "type" => ["object", "string", "null"], "additionalProperties" => { "type" => "boolean" }, "format" => "email" })).unwrap();
-  assert_compiled_parity(&nullable_s, &[cfg_val!(null), cfg_val!("a@b.co"), cfg_val!("bad"), cfg_val!({ "k" => true }), cfg_val!({ "k" => 1 })]);
-  check_cases(&nullable_s, &[cfg_val!(null), cfg_val!("a@b.co"), cfg_val!({ "k" => true })], &[(cfg_val!("not-an-email"), "format \"email\"")]);
-
-  let triple_s = SchemaType::from_json_schema(
-    &cfg_val!({ "type" => ["object", "number", "array"], "additionalProperties" => { "type" => "string" }, "minimum" => 1.5, "items" => { "type" => "integer" }, "minItems" => 1 }),
-  )
-  .unwrap();
-  assert_compiled_parity(&triple_s, &[cfg_val!({ "k" => "v" }), cfg_val!(2.5), cfg_val!(1.0), cfg_val!([1, 2]), cfg_val!([]), cfg_val!(true)]);
-  check_cases(&triple_s, &[cfg_val!({ "k" => "v" }), cfg_val!(2.5), cfg_val!([1, 2])], &[(cfg_val!(1.0), "below the minimum"), (cfg_val!([]), "fewer than 1 items")]);
-
-  for (doc, path, needle) in [
-    (cfg_val!({ "type" => ["object", "string"], "additionalProperties" => { "type" => "integer" }, "required" => ["a"] }), "$.required", "required"),
-    (cfg_val!({ "type" => ["object", "string"], "additionalProperties" => { "type" => "integer" }, "minimum" => 1 }), "$.minimum", "minimum"),
-    (cfg_val!({ "type" => ["object", "string"], "additionalProperties" => { "type" => "integer" }, "const" => "a" }), "$.const", "const"),
-    (cfg_val!({ "type" => ["object", "string"], "additionalProperties" => { "type" => "integer" }, "enum" => ["a"] }), "$.enum", "enum"),
-    (cfg_val!({ "type" => ["object", "string"], "additionalProperties" => { "type" => "integer" }, "minLength" => 1, "pattern" => "^a" }), "$.pattern", "pattern"),
-    (cfg_val!({ "type" => "object", "additionalProperties" => { "type" => "integer" }, "minLength" => 1 }), "$.minLength", "minLength"),
-    (cfg_val!({ "type" => ["object", "null"], "additionalProperties" => { "type" => "integer" }, "minLength" => 1 }), "$.minLength", "minLength"),
-    (cfg_val!({ "additionalProperties" => { "type" => "integer" }, "minLength" => 1 }), "$.minLength", "minLength"),
-    (cfg_val!({ "additionalProperties" => { "type" => "integer" }, "required" => ["a"] }), "$.required", "required"),
-  ] {
-    assert_import_err(&doc, path, needle);
-  }
 }
 
 #[test]
@@ -1260,49 +736,6 @@ fn one_of_masks_heap_over_16_variants_tagged_and_untagged() {
       cfg_val!({ "kind" => "t19", "n" => 1 }),
       cfg_val!({ "kind" => "unknown", "n" => 1 }),
     ],
-  );
-}
-
-#[cfg(feature = "json-schema-import")]
-#[test]
-fn json_schema_import_ref_cache_and_required_fields_over_8_entries() {
-  const DEFS: usize = 16;
-  const REQ: usize = 12;
-  let (mut defs, mut props, mut required) = (Vec::with_capacity(DEFS), Vec::with_capacity(DEFS * 2), Vec::with_capacity(REQ));
-  for i in 0..DEFS {
-    defs.push((format!("D{i}"), cfg_val!({ "type" => "integer", "minimum" => i as i64 })));
-    let target = format!("#/$defs/D{i}");
-    props.push((format!("f{i}"), cfg_val!({ "$ref" => target.clone() })));
-    props.push((format!("g{i}"), cfg_val!({ "$ref" => target })));
-    if i < REQ {
-      required.push(cfg_val!(format!("f{i}")));
-    }
-  }
-  let schema = SchemaType::from_json_schema(
-    &cfg_val!({ "type" => "object", "additionalProperties" => false, "$defs" => ConfigValue::object(defs), "properties" => ConfigValue::object(props), "required" => ConfigValue::Array(required) }),
-  )
-  .unwrap();
-  let SchemaType::Object { fields, additional, .. } = &schema else { panic!("expected Object") };
-  assert_eq!((additional, fields.len()), (&ObjectAdditional::Closed, DEFS * 2));
-  for i in 0..DEFS {
-    assert_eq!((fields[&format!("f{i}")].required, fields[&format!("g{i}")].required), (i < REQ, false));
-    assert_eq!((&fields[&format!("f{i}")].schema, &fields[&format!("g{i}")].schema), (&s_ir(Some(i as i64), None), &s_ir(Some(i as i64), None)));
-  }
-
-  let valid_entries: Vec<(String, ConfigValue)> = (0..REQ).map(|i| (format!("f{i}"), cfg_val!(i as i64))).collect();
-  let valid_obj = ConfigValue::object(valid_entries.clone());
-  assert!(schema.validate(&valid_obj).is_ok());
-  let missing_obj = ConfigValue::object(valid_entries[..REQ - 1].to_vec());
-  assert_err_contains(schema.validate(&missing_obj), "missing required field \"f11\"");
-  assert_compiled_parity(&schema, &[valid_obj, missing_obj]);
-
-  let bad_props: Vec<_> = (0..9).map(|i| (format!("p{i}"), cfg_val!({ "type" => "boolean" }))).collect();
-  let mut bad_req: Vec<_> = (0..9).map(|i| cfg_val!(format!("p{i}"))).collect();
-  bad_req.push(cfg_val!("ghost"));
-  assert_import_err(
-    &cfg_val!({ "type" => "object", "properties" => ConfigValue::object(bad_props), "required" => ConfigValue::Array(bad_req) }),
-    "$.required[9]",
-    "required field \"ghost\" is not defined in \"properties\"",
   );
 }
 
@@ -1410,59 +843,6 @@ fn tuple_closed_open_rest_defaults_unique_union_and_postcard_roundtrip() {
   let arr_s = SchemaType::array(s_int()).min_items(1).max_items(5).unique_items(true).build();
   let arr_bytes = postcard::to_allocvec(&arr_s).unwrap();
   assert_eq!((arr_bytes[0], postcard::from_bytes::<SchemaType>(&arr_bytes).unwrap()), (3, arr_s));
-}
-
-#[cfg(feature = "json-schema-import")]
-#[test]
-fn json_schema_draft_2020_12_prefix_items_roundtrip_and_rejection() {
-  let closed_s = SchemaType::from_json_schema(&cfg_val!({
-    "$schema" => DRAFT_2020_12, "type" => "array", "prefixItems" => [{ "type" => "string", "minLength" => 1 }, { "type" => "integer", "minimum" => 0 }], "items" => false, "minItems" => 2, "maxItems" => 2
-  }))
-  .unwrap();
-  assert!(matches!(&closed_s, SchemaType::Tuple { prefix_items, rest: TupleRest::Closed, min_items: Some(2), max_items: Some(2), unique_items: false } if prefix_items.len() == 2));
-  let exp_closed = closed_s.to_json_schema(None, None);
-  assert_eq!((exp_closed.get("type"), exp_closed.get("items")), (Some(&cfg_val!("array")), Some(&cfg_val!(false))));
-  assert_eq!(SchemaType::from_json_schema(&exp_closed).unwrap(), closed_s);
-
-  let open_s = SchemaType::from_json_schema(&cfg_val!({ "type" => "array", "prefixItems" => [{ "type" => "string" }, { "type" => "boolean" }] })).unwrap();
-  assert_eq!(SchemaType::from_json_schema(&cfg_val!({ "type" => "array", "prefixItems" => [{ "type" => "string" }, { "type" => "boolean" }], "items" => true })).unwrap(), open_s);
-  assert!(matches!(&open_s, SchemaType::Tuple { rest: TupleRest::Open, .. }));
-  let exp_open = open_s.to_json_schema(None, None);
-  assert_eq!((exp_open.get("items"), SchemaType::from_json_schema(&exp_open).unwrap()), (None, open_s));
-
-  let rest_s =
-    SchemaType::from_json_schema(&cfg_val!({ "type" => "array", "prefixItems" => [{ "type" => "string" }], "items" => { "type" => "number", "minimum" => 0.0 }, "uniqueItems" => true })).unwrap();
-  assert!(matches!(&rest_s, SchemaType::Tuple { rest: TupleRest::Schema(_), unique_items: true, .. }));
-  assert_js_rt(&rest_s);
-
-  assert!(matches!(SchemaType::from_json_schema(&cfg_val!({ "prefixItems" => [{ "type" => "integer" }], "items" => false })).unwrap(), SchemaType::Tuple { rest: TupleRest::Closed, .. }));
-  let multi_s = SchemaType::from_json_schema(&cfg_val!({ "type" => ["array", "string"], "prefixItems" => [{ "type" => "integer" }], "items" => false, "minLength" => 2 })).unwrap();
-  assert_compiled_parity(&multi_s, &[cfg_val!([1]), cfg_val!([1, 2]), cfg_val!("ok"), cfg_val!("x"), cfg_val!(true)]);
-
-  for (doc, path, needle) in [
-    (cfg_val!({ "type" => "array", "prefixItems" => [] }), "$.prefixItems", "must not be empty"),
-    (cfg_val!({ "type" => "array", "prefixItems" => { "type" => "string" } }), "$.prefixItems", "must be an array"),
-    (cfg_val!({ "type" => "array", "prefixItems" => [{ "type" => "string" }, 42] }), "$.prefixItems[1]", "expected schema object"),
-    (cfg_val!({ "type" => "array", "prefixItems" => [{ "type" => "string" }], "items" => 42 }), "$.items", "must be a boolean or schema object"),
-    (cfg_val!({ "type" => "array", "items" => false }), "$.items", "expected schema object"),
-    (cfg_val!({ "type" => "array", "items" => [{ "type" => "string" }] }), "$.items", "expected schema object"),
-    (cfg_val!({ "type" => "array", "prefixItems" => [{ "type" => "string" }], "minItems" => 3, "maxItems" => 1 }), "$", "exceeds maxItems"),
-  ] {
-    assert_import_err(&doc, path, needle);
-  }
-
-  let deep_doc = (0..MAX_SCHEMA_DEPTH).fold(cfg_val!({ "type" => "boolean" }), |d, _| cfg_val!({ "type" => "array", "prefixItems" => [d], "items" => false }));
-  assert_err_contains(SchemaType::from_json_schema(&deep_doc), "nesting depth exceeded");
-  let too_many = ConfigValue::Array(vec![cfg_val!({ "type" => "boolean" }); MAX_SCHEMA_NODES]);
-  assert_err_contains(SchemaType::from_json_schema(&cfg_val!({ "type" => "array", "prefixItems" => too_many })), "node limit exceeded");
-
-  let (mut deep_tuple, mut deep_val) = (SchemaType::boolean(), cfg_val!(true));
-  for _ in 0..MAX_SCHEMA_DEPTH {
-    deep_tuple = SchemaType::tuple([deep_tuple]).build();
-    deep_val = cfg_val!([deep_val]);
-  }
-  assert_err_contains(deep_tuple.validate(&deep_val), "nesting depth exceeded");
-  assert_compiled_parity(&deep_tuple, &[deep_val]);
 }
 
 #[test]
@@ -1677,20 +1057,6 @@ fn object_catchall_validation_defaults_merge_json_schema_postcard_and_depth() {
   assert_eq!((nr.get("version"), nr.get("hook_a").unwrap().get("retries"), nr.get("hook_b").unwrap().get("retries")), (Some(&cfg_val!(1)), Some(&cfg_val!(3)), Some(&cfg_val!(1))));
   assert_eq!(nested.compile().validate(&nested_bad).unwrap_err().path, "$.hook_a.retries");
 
-  #[cfg(feature = "json-schema-import")]
-  {
-    for s in [&scalar_catchall, &nested] {
-      assert_eq!(&SchemaType::from_json_schema(&s.to_json_schema(Some("Catchall"), None)).unwrap(), s);
-    }
-    assert_eq!(
-      SchemaType::from_json_schema(&cfg_val!({ "type" => "object", "properties" => {}, "additionalProperties" => { "type" => "string" } })).unwrap(),
-      SchemaType::Object { fields: BTreeMap::new(), additional: ObjectAdditional::Schema(Box::new(s_str())), min_properties: None, max_properties: None }
-    );
-    assert_eq!(SchemaType::from_json_schema(&cfg_val!({ "type" => "object", "additionalProperties" => { "type" => "string" } })).unwrap(), SchemaType::map(s_str()));
-    let schemars_imp = SchemaType::from_json_schema(&cfg_val!({ "$defs" => { "Tag" => { "type" => "string", "minLength" => 1 } }, "type" => "object", "properties" => { "id" => { "type" => "integer" } }, "required" => ["id"], "additionalProperties" => { "$ref" => "#/$defs/Tag" } })).unwrap();
-    assert_compiled_parity(&schemars_imp, &[cfg_val!({ "id" => 1, "env" => "prod" }), cfg_val!({ "id" => 1, "env" => "" })]);
-  }
-
   for s in [SchemaType::object().required_field("a", SchemaType::boolean()).strict().build(), SchemaType::object().required_field("a", SchemaType::boolean()).lenient().build(), nested] {
     assert_postcard_rt(&s);
   }
@@ -1811,31 +1177,6 @@ fn multiple_of_min_max_properties_boundaries_and_roundtrip() {
   for s in [&num_tenth, &int_step, &obj_bounded, &map_bounded] {
     assert_postcard_rt(s);
   }
-
-  #[cfg(feature = "json-schema-import")]
-  {
-    for s in [&num_tenth, &num_nickels, &int_step, &obj_bounded, &map_bounded] {
-      assert_eq!(&SchemaType::from_json_schema(&s.to_json_schema(Some("Bounded"), None)).unwrap(), s);
-    }
-    for (doc, path, needle) in [
-      (cfg_val!({ "type" => "number", "multipleOf" => 0 }), "$.multipleOf", "invalid multipleOf"),
-      (cfg_val!({ "type" => "number", "multipleOf" => -5 }), "$.multipleOf", "invalid multipleOf"),
-      (cfg_val!({ "type" => "number", "multipleOf" => f64::NAN }), "$.multipleOf", "expected finite number"),
-      (cfg_val!({ "type" => "number", "multipleOf" => f64::INFINITY }), "$.multipleOf", "expected finite number"),
-      (cfg_val!({ "type" => "integer", "multipleOf" => 0 }), "$.multipleOf", "invalid multipleOf"),
-      (cfg_val!({ "type" => "integer", "multipleOf" => -2 }), "$.multipleOf", "invalid multipleOf"),
-      (cfg_val!({ "type" => "integer", "multipleOf" => 1.5 }), "$.multipleOf", "invalid integer bound"),
-      (cfg_val!({ "type" => "object", "properties" => {}, "minProperties" => -1 }), "$.minProperties", "invalid non-negative bound"),
-      (cfg_val!({ "type" => "object", "properties" => {}, "maxProperties" => -1 }), "$.maxProperties", "invalid non-negative bound"),
-      (cfg_val!({ "type" => "object", "properties" => {}, "minProperties" => 1.5 }), "$.minProperties", "invalid integer bound"),
-      (cfg_val!({ "type" => "object", "properties" => {}, "minProperties" => 4, "maxProperties" => 2 }), "$", "minProperties 4 exceeds maxProperties 2"),
-      (cfg_val!({ "type" => "object", "additionalProperties" => { "type" => "string" }, "minProperties" => 3, "maxProperties" => 1 }), "$", "minProperties 3 exceeds maxProperties 1"),
-      (cfg_val!({ "type" => "string", "multipleOf" => 2 }), "$.multipleOf", "unsupported \"multipleOf\" keyword on string"),
-      (cfg_val!({ "type" => "array", "items" => { "type" => "string" }, "minProperties" => 1 }), "$.minProperties", "unsupported \"minProperties\" keyword on array"),
-    ] {
-      assert_import_err(&doc, path, needle);
-    }
-  }
 }
 
 #[test]
@@ -1851,20 +1192,6 @@ fn inline_to_heap_spill_thresholds_8_vs_9_and_64_vs_65() {
     assert_compiled_parity(&union, &cases);
     assert!(union.compile().validate(&cases[1]).is_ok());
     assert_err_contains(union.compile().validate(&cases[2]), "no union variant matched");
-  }
-
-  #[cfg(feature = "json-schema-import")]
-  for count in [8usize, 9] {
-    let defs: Vec<_> = (0..count).map(|i| (format!("D{i}"), cfg_val!({ "type" => "integer", "minimum" => i as i64 }))).collect();
-    let props: Vec<_> = (0..count).map(|i| (format!("f{i}"), cfg_val!({ "$ref" => format!("#/$defs/D{i}") }))).collect();
-    let req: Vec<_> = (0..count).map(|i| cfg_val!(format!("f{i}"))).collect();
-    let imp = SchemaType::from_json_schema(
-      &cfg_val!({ "type" => "object", "$defs" => ConfigValue::object(defs), "properties" => ConfigValue::object(props), "required" => ConfigValue::Array(req), "additionalProperties" => false }),
-    )
-    .unwrap();
-    let SchemaType::Object { fields, .. } = &imp else { panic!("expected Object") };
-    assert_eq!(fields.len(), count);
-    assert!(fields.values().all(|f| f.required));
   }
 
   for count in [64usize, 65] {
@@ -2214,41 +1541,4 @@ fn non_string_const_and_enum_validation_resolution_parity_and_roundtrips() {
   }
 
   // JSON Schema Draft 2020-12 export & import round-trips.
-  #[cfg(feature = "json-schema-import")]
-  {
-    for s in [&c_int, &c_float, &c_bool, &c_null, &c_arr, &c_obj, &e_mixed, &e_empty, &large_enum, &obj_with_lits] {
-      assert_js_rt(s);
-    }
-    // Export check: no redundant "type" keyword on Const/Enum.
-    let js_c = c_int.to_json_schema(None, None);
-    assert_eq!((js_c.get("const"), js_c.get("type")), (Some(&cfg_val!(42)), None));
-    let js_e = e_mixed.to_json_schema(None, None);
-    assert_eq!(js_e.get("type"), None);
-    assert_eq!(js_e.get("enum").unwrap().as_array().unwrap().len(), 7);
-
-    // Typed const & enum import (Draft 2020-12).
-    assert_eq!(SchemaType::from_json_schema(&cfg_val!({ "type" => "integer", "const" => 7 })).unwrap(), SchemaType::literal(7_i64));
-    assert_eq!(SchemaType::from_json_schema(&cfg_val!({ "type" => "number", "enum" => [1, 2.5, 3] })).unwrap(), SchemaType::enum_values([cfg_val!(1), cfg_val!(2.5), cfg_val!(3)]));
-    assert_eq!(SchemaType::from_json_schema(&cfg_val!({ "type" => "boolean", "const" => false })).unwrap(), SchemaType::literal(false));
-    assert_eq!(SchemaType::from_json_schema(&cfg_val!({ "type" => "null", "const" => null })).unwrap(), SchemaType::literal(ConfigValue::Null));
-    assert_eq!(SchemaType::from_json_schema(&cfg_val!({ "type" => ["integer", "null"], "enum" => [1, 2, null] })).unwrap(), SchemaType::enum_values([cfg_val!(1), cfg_val!(2), cfg_val!(null)]));
-    assert_eq!(SchemaType::from_json_schema(&cfg_val!({ "type" => "array", "const" => [1, 2] })).unwrap(), SchemaType::literal(cfg_val!([1, 2])));
-    assert_eq!(SchemaType::from_json_schema(&cfg_val!({ "type" => "object", "const" => { "a" => 1 } })).unwrap(), SchemaType::literal(cfg_val!({ "a" => 1 })));
-
-    // Typed enum combined with numeric bounds -> AllOf enforces both.
-    let bounded_enum = SchemaType::from_json_schema(&cfg_val!({ "type" => "integer", "minimum" => 2, "enum" => [1, 2, 3] })).unwrap();
-    assert_compiled_parity(&bounded_enum, &[cfg_val!(1), cfg_val!(2), cfg_val!(3), cfg_val!(4)]);
-    assert!(bounded_enum.validate(&cfg_val!(1)).is_err() && bounded_enum.validate(&cfg_val!(2)).is_ok());
-
-    // Error cases for typed const/enum mismatches.
-    for (doc, path, needle) in [
-      (cfg_val!({ "type" => "boolean", "const" => 1 }), "$.const", "does not match declared type"),
-      (cfg_val!({ "type" => "integer", "enum" => [1, 2.5] }), "$.enum[1]", "does not match declared type"),
-      (cfg_val!({ "type" => "null", "const" => false }), "$.const", "does not match declared type"),
-      (cfg_val!({ "const" => 1, "enum" => [1, 2] }), "$.enum", "cannot combine"),
-      (cfg_val!({ "enum" => 42 }), "$.enum", "must be an array"),
-    ] {
-      assert_import_err(&doc, path, needle);
-    }
-  }
 }

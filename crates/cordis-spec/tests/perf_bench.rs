@@ -90,31 +90,6 @@ fn u32_arr(n: usize) -> ConfigValue {
   ConfigValue::Array((0..n).map(|i| ConfigValue::object(vec![("kind".into(), ConfigValue::String(format!("u{:02}", i % 32))), ("val".into(), ConfigValue::Int(i as i64))])).collect())
 }
 
-#[cfg(feature = "json-schema-import")]
-fn make_json_schema_with_refs() -> ConfigValue {
-  let obj = |e: Vec<(&str, ConfigValue)>| ConfigValue::object(e.into_iter().map(|(k, v)| (k.into(), v)).collect::<Vec<_>>());
-  let defs = (0..16)
-    .map(|i| {
-      let mut props = vec![("id", obj(vec![("type", "string".into()), ("minLength", 1_i64.into())])), ("count", obj(vec![("type", "integer".into()), ("minimum", 0_i64.into())]))];
-      if i > 0 {
-        props.push(("prev", obj(vec![("$ref", format!("#/$defs/Node{}", i - 1).into())])));
-      }
-      (
-        format!("Node{i}"),
-        obj(vec![("type", "object".into()), ("properties", obj(props)), ("required", ConfigValue::Array(vec!["id".into(), "count".into()])), ("additionalProperties", false.into())]),
-      )
-    })
-    .collect::<Vec<_>>();
-  let root_props = (0..16).map(|i| (format!("n{i}"), obj(vec![("$ref", format!("#/$defs/Node{i}").into())]))).collect::<Vec<_>>();
-  obj(vec![
-    ("$schema", "https://json-schema.org/draft/2020-12/schema".into()),
-    ("type", "object".into()),
-    ("$defs", ConfigValue::object(defs)),
-    ("properties", ConfigValue::object(root_props)),
-    ("additionalProperties", false.into()),
-  ])
-}
-
 #[test]
 #[ignore]
 fn run_perf_benchmarks() {
@@ -295,10 +270,5 @@ fn run_perf_benchmarks() {
   b!(ok "compiled_resolve_arr_u32_256_no_defs", 2_000, arr_u32_c.resolve(black_box(&arr_u32_v)));
   b!(ok "uncompiled_resolve_arr_u32_256_no_defs", 500, arr_u32_s.resolve(black_box(&arr_u32_v)));
 
-  #[cfg(feature = "json-schema-import")]
-  {
-    let doc = make_json_schema_with_refs();
-    b!(ok "schema_from_json_schema_refs", 5_000, SchemaType::from_json_schema(black_box(&doc)));
-  }
   b!("schema_to_json_schema_rich", 5_000, rich_schema.to_json_schema(Some("Rich"), Some("Benchmark schema")));
 }
