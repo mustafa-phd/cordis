@@ -448,7 +448,22 @@ fn run_doctor_pass(
       continue;
     }
     if let Some(ref st) = store {
+      use cordis_package_wasm::WasmHostError;
       let se = |e: &dyn std::fmt::Display| format!("signature verification failed: {e}");
+      let explicit_id = decl_id.as_deref().or_else(|| matched_build.and_then(|(_, b)| b.id.as_deref()));
+      let (verify_base, verify_target) = match sidecar_base {
+        Some(b) => match std::fs::canonicalize(b) {
+          Ok(canon) => {
+            let target = if p.is_absolute() { p.strip_prefix(&canon).or_else(|_| p.strip_prefix(b)).unwrap_or(&p) } else { &p };
+            (Some(canon), target)
+          }
+          Err(e) => {
+            checks.push(dcheck(&lbl, Fail, se(&format!("failed to canonicalize wasm sidecar base directory {}: {e}", b.display()))));
+            continue;
+          }
+        },
+        None => (None, p.as_path()),
+      };
       let sidecar = match load_confined_sidecar_manifest(&p, sidecar_base) {
         Ok(s) => s,
         Err(e) => {
@@ -456,14 +471,21 @@ fn run_doctor_pass(
           continue;
         }
       };
-      let explicit_id = decl_id.as_deref().or_else(|| matched_build.and_then(|(_, b)| b.id.as_deref()));
       let expected_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&p, None, sidecar.as_ref().map(|(_, m)| m), explicit_id);
-      let has_sidecar_name = sidecar.as_ref().is_some_and(|(_, m)| !m.name.trim().is_empty());
-      let file_stem = p.file_stem().and_then(|s| s.to_str()).filter(|s| !s.trim().is_empty());
-      let name_arg = (!has_sidecar_name).then(|| expected_name.as_deref().filter(|n| Some(*n) != file_stem)).flatten().map_or_else(String::new, |n| format!(" --plugin-name {n}"));
-      match crate::signing::verify_wasm_bytes_signature(st, &p, &bytes, None, sidecar.as_ref().map(|(_, m)| m), expected_name.as_deref()) {
+      match cordis_package_wasm::verify_confined_wasm_artifact(
+        verify_target,
+        verify_base.as_deref(),
+        st,
+        expected_name.as_deref(),
+        MAX_WASM_FILE_BYTES,
+        crate::MAX_SIGNATURE_FILE_BYTES,
+        crate::MAX_MANIFEST_FILE_BYTES,
+      ) {
         Ok(_) => checks.push(dcheck(&lbl, Pass, "valid WASM component and signature")),
-        Err(crate::signing::WasmSigVerifyError::MissingSignature(err)) => {
+        Err(err @ WasmHostError::MissingSignature { .. }) => {
+          let has_sidecar_name = sidecar.as_ref().is_some_and(|(_, m)| !m.name.trim().is_empty());
+          let file_stem = p.file_stem().and_then(|s| s.to_str()).filter(|s| !s.trim().is_empty());
+          let name_arg = (!has_sidecar_name).then(|| expected_name.as_deref().filter(|n| Some(*n) != file_stem)).flatten().map_or_else(String::new, |n| format!(" --plugin-name {n}"));
           let (hint, cmd, fixable) = if let Some(sk_raw) = matched_build.and_then(|(_, b)| b.sign_key.as_deref()) {
             let cmd = format!("cordis sign-wasm {clean} --key {sk_raw}{name_arg}");
             if collect_fixes {
@@ -476,11 +498,11 @@ fn run_doctor_pass(
           };
           checks.push(dcheck_with_fix(&lbl, Fail, se(&err), Some(hint), Some(cmd), fixable));
         }
-        Err(e @ (crate::signing::WasmSigVerifyError::InvalidSignatureEnvelope(_) | crate::signing::WasmSigVerifyError::VerificationFailed(_))) => {
+        Err(err @ (WasmHostError::Io { .. } | WasmHostError::CapabilityDenied(_) | WasmHostError::FileTooLarge { .. })) => checks.push(dcheck(&lbl, Fail, se(&err))),
+        Err(err) => {
           let hint = format!("Refusing to auto-re-sign `{raw}`: inspect artifact/manifest provenance for tampering or corruption before manually re-signing");
-          checks.push(dcheck_with_fix(&lbl, Fail, se(&e.message()), Some(hint), None, false));
+          checks.push(dcheck_with_fix(&lbl, Fail, se(&err), Some(hint), None, false));
         }
-        Err(crate::signing::WasmSigVerifyError::SignatureIo(err)) => checks.push(dcheck(&lbl, Fail, se(&err))),
       }
     } else if unsigned {
       checks.push(dcheck(&lbl, Pass, "valid WASM component header (unsigned allowed)"));

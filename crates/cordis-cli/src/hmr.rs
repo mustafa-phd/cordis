@@ -7,13 +7,14 @@ use crate::{
   macros::push_u64,
   now_epoch_ms,
   runtime::{WatchDebouncer, run_debounced_channel_loop},
-  wasm_host::{WasmDeclReloadContext, decode_sidecar_manifest_bytes, read_confined_sidecar_bundle, resolve_wasm_manifest_from_preread},
+  wasm_host::{WasmDeclReloadContext, resolve_wasm_manifest_from_preread},
 };
 use cordis_core::{Component as CoreComponent, Context, FiberSnapshot, lock::lock};
 use cordis_fs::{Fs, FsError, PathInput, WatchFilter, WatchOptions, Watcher, non_empty_parent};
 use cordis_integrity::{Blake3Hash, blake3_hash, encode_hex_lower};
 use cordis_package_wasm::{
-  CompileOptions, ComponentOptions, WasmHostError, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmSource, is_forbidden_native_extension, is_wasm_path, wasm_signature_sidecar_path,
+  CompileOptions, ComponentOptions, WasmHostError, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmSource, decode_and_validate_sidecar, is_forbidden_native_extension, is_wasm_path,
+  read_confined_wasm_bundle, wasm_signature_sidecar_path,
 };
 use cordis_server::{
   CompressionConfig, Request, Response, Server, ServerConfig, ServerError, async_middleware,
@@ -333,23 +334,35 @@ impl WasmHmr {
     let (prev_generation, prev_sig_digest, prev_manifest_digest) = (e.generation, e.sig_digest, e.manifest_digest);
     let prep_res = tokio::task::spawn_blocking(move || {
       let sidecar_base = prep_rc.as_ref().and_then(|rc| rc.base_dir.as_deref()).or_else(|| non_empty_parent(&prep_key));
-      let bundle = match read_confined_sidecar_bundle(&prep_key, sidecar_base, MAX_SIGNATURE_FILE_BYTES, MAX_MANIFEST_FILE_BYTES) {
-        Ok(b) => b,
-        Err(err) => return (None, None, Err(err)),
+      let (canon_base, target_wasm) = match sidecar_base {
+        Some(b) => match std::fs::canonicalize(b) {
+          Ok(canon) => {
+            let rel = if prep_key.is_absolute() { prep_key.strip_prefix(&canon).or_else(|_| prep_key.strip_prefix(b)).unwrap_or(&prep_key) } else { &prep_key };
+            (Some(canon), rel)
+          }
+          Err(err) => return (None, None, Err(format!("failed to canonicalize wasm sidecar base directory {}: {err}", b.display()))),
+        },
+        None => (None, prep_key.as_path()),
       };
-      let (cur_sig, cur_man) = (bundle.sig.as_ref().map(|(_, b)| blake3_hash(b)), bundle.manifest.as_ref().map(|(_, b)| blake3_hash(b)));
+      let read_cap = prep_loader.resolve_manifest_limits(&prep_manifest).map_or(crate::MAX_WASM_FILE_BYTES, |l| l.max_wasm_module_bytes).max(crate::MAX_WASM_FILE_BYTES);
+      let bundle = match read_confined_wasm_bundle(target_wasm, canon_base.as_deref(), read_cap, MAX_SIGNATURE_FILE_BYTES, MAX_MANIFEST_FILE_BYTES) {
+        Ok(b) => b,
+        Err(err) => return (None, None, Err(err.to_string())),
+      };
+      let (cur_sig, cur_man) = (bundle.sig_bytes.as_deref().map(blake3_hash), bundle.manifest_bytes.as_deref().map(blake3_hash));
       let (sig_same, man_same) = (cur_sig == prev_sig_digest, cur_man == prev_manifest_digest);
       let res = (|| -> Result<_, String> {
         let effective = if prev_generation > 1 && sig_same && man_same {
           prep_manifest
         } else {
-          let decoded = bundle.manifest.as_ref().map(|(p, b)| decode_sidecar_manifest_bytes(p, b).map(|m| (p.clone(), m))).transpose()?;
+          let decoded = match (&bundle.manifest_path, &bundle.manifest_bytes) {
+            (Some(p), Some(b)) => Some((p.clone(), decode_and_validate_sidecar(b, p).map_err(|e| e.to_string())?)),
+            _ => None,
+          };
           match (&prep_rc, decoded) {
-            (Some(rc), dec) => {
-              resolve_wasm_manifest_from_preread(&prep_fallback, &rc.decl, &prep_loader, rc.preloaded_manifest.as_ref(), dec, bundle.sig.as_ref().map(|(p, _)| p.as_path()), &rc.cli_inject)
-                .map(Arc::new)
-                .map_err(|er| format!("{}: {}", er.0, er.1))?
-            }
+            (Some(rc), dec) => resolve_wasm_manifest_from_preread(&prep_fallback, &rc.decl, &prep_loader, rc.preloaded_manifest.as_ref(), dec, bundle.sig_path.as_deref(), &rc.cli_inject)
+              .map(Arc::new)
+              .map_err(|er| format!("{}: {}", er.0, er.1))?,
             (None, Some((_, loaded))) => {
               crate::wasm_host::validate_manifest_policy(&prep_loader, &loaded).map_err(|er| er.to_string())?;
               Arc::new(loaded)
@@ -358,13 +371,13 @@ impl WasmHmr {
           }
         };
         let detached_env = (prep_loader.trust_policy() == cordis_package_wasm::WasmTrustPolicy::Strict && effective.signature.is_none())
-          .then(|| bundle.sig.as_ref().map(|(_, b)| cordis_package_wasm::decode_wasm_envelope(b).map_err(|e| e.to_string())))
+          .then(|| bundle.sig_bytes.as_deref().map(|b| cordis_package_wasm::decode_wasm_envelope(b).map_err(|e| e.to_string())))
           .flatten()
           .transpose()?;
         if prep_loader.module_root().is_none() {
           let max_bytes = prep_loader.resolve_manifest_limits(&effective).map_or(crate::MAX_WASM_FILE_BYTES, |l| l.max_wasm_module_bytes);
-          let wasm_bytes = cordis_package_wasm::read_regular_file_relative_bounded_io(&bundle.anchor, &bundle.rel_wasm, &prep_key, max_bytes).map_err(|e| e.to_string())?;
-          Ok((effective, Some(wasm_bytes), detached_env))
+          ensure(bundle.wasm_bytes.len() <= max_bytes, || WasmHostError::FileTooLarge { path: prep_key.clone(), actual_bytes: bundle.wasm_bytes.len() as u64, max_bytes }.to_string())?;
+          Ok((effective, Some(bundle.wasm_bytes), detached_env))
         } else {
           Ok((effective, None, detached_env))
         }

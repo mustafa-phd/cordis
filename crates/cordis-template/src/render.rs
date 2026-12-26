@@ -23,6 +23,35 @@ use crate::ir::{
   SanitizedAttrKind, SimpleRef, StrSpan, VmLimits, WriteCtx,
 };
 
+pub const SERVICE_TEMPLATE_SLOT_RESOLVER: &str = "std:template:slot-resolver";
+
+pub type SlotFuture = BoxFuture<'static, Result<Option<String>, TemplateError>>;
+
+pub trait TemplateSlotResolver: Send + Sync + 'static {
+  fn has_providers(&self) -> bool;
+  fn has_head_hooks(&self) -> Option<bool> {
+    None
+  }
+  fn resolve_slot(&self, slot_name: &str) -> SlotFuture;
+}
+
+#[derive(Clone)]
+pub struct TemplateSlotResolverService(Arc<dyn TemplateSlotResolver>);
+impl TemplateSlotResolverService {
+  pub fn new(resolver: Arc<dyn TemplateSlotResolver>) -> Self {
+    Self(resolver)
+  }
+  pub fn has_providers(&self) -> bool {
+    self.0.has_providers()
+  }
+  pub fn has_head_hooks(&self) -> Option<bool> {
+    self.0.has_head_hooks()
+  }
+  pub fn resolve_slot(&self, slot_name: &str) -> SlotFuture {
+    self.0.resolve_slot(slot_name)
+  }
+}
+
 #[derive(Clone)]
 pub struct RenderContext {
   pub components: Arc<ComponentLibrary>,
@@ -31,6 +60,7 @@ pub struct RenderContext {
   pub options: RenderOptions,
   pub max_component_depth: usize,
   pub async_slots: HashMap<String, AsyncSlotProducer>,
+  slot_resolver: Option<TemplateSlotResolverService>,
   scoped_components: Option<Arc<ScopedComponents>>,
   resolved_plan: Option<Arc<ResolvedPlan>>,
   base_components: Option<Arc<ComponentLibrary>>,
@@ -64,11 +94,30 @@ impl RenderContext {
     self.async_slots.insert(name.into(), Arc::new(move || Box::pin(producer())));
     self
   }
+  pub fn with_slot_resolver(mut self, resolver: TemplateSlotResolverService) -> Self {
+    self.slot_resolver = Some(resolver);
+    self
+  }
+  pub fn set_slot_resolver(&mut self, resolver: Option<TemplateSlotResolverService>) {
+    self.slot_resolver = resolver;
+  }
   pub(crate) fn from_resolved(
     components: Arc<ComponentLibrary>, hosts: Arc<HostRegistry>, limits: VmLimits, options: RenderOptions, scoped_components: Option<Arc<ScopedComponents>>, resolved_plan: Option<Arc<ResolvedPlan>>,
   ) -> Self {
     let base_components = (scoped_components.is_some() || resolved_plan.is_some()).then(|| Arc::clone(&components));
-    Self { components, hosts, limits, options, max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH, async_slots: HashMap::new(), scoped_components, resolved_plan, base_components, cancel: None }
+    Self {
+      components,
+      hosts,
+      limits,
+      options,
+      max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH,
+      async_slots: HashMap::new(),
+      slot_resolver: None,
+      scoped_components,
+      resolved_plan,
+      base_components,
+      cancel: None,
+    }
   }
 }
 
@@ -651,6 +700,7 @@ pub(crate) struct EvalCtx<'a> {
   max_component_depth: usize,
   max_output_bytes: Option<usize>,
   async_slots: Option<&'a HashMap<String, AsyncSlotProducer>>,
+  slot_resolver: Option<&'a TemplateSlotResolverService>,
   scoped_components: Option<&'a ScopedComponents>,
   resolved_plan: Option<&'a ResolvedPlan>,
   components_overridden: bool,
@@ -662,12 +712,13 @@ impl<'a> EvalCtx<'a> {
     components: &'a ComponentLibrary, hosts: &'a HostRegistry, limits: VmLimits, max_component_depth: usize, max_output_bytes: Option<usize>, scoped_components: Option<&'a ScopedComponents>,
     resolved_plan: Option<&'a ResolvedPlan>, cancel: Option<&'a Arc<AtomicBool>>,
   ) -> Self {
-    Self { components, hosts, limits, max_component_depth, max_output_bytes, async_slots: None, scoped_components, resolved_plan, components_overridden: false, cancel }
+    Self { components, hosts, limits, max_component_depth, max_output_bytes, async_slots: None, slot_resolver: None, scoped_components, resolved_plan, components_overridden: false, cancel }
   }
   fn from_render_context(ctx: &'a RenderContext) -> Self {
     let components_overridden = ctx.base_components.as_ref().is_some_and(|base| !Arc::ptr_eq(base, &ctx.components));
     Self {
       async_slots: Some(&ctx.async_slots),
+      slot_resolver: ctx.slot_resolver.as_ref().filter(|r| r.has_providers()),
       components_overridden,
       ..Self::new(
         &ctx.components,
@@ -1265,6 +1316,29 @@ impl<'a> Eval<'_, 'a> {
           None
         };
         push_pending(out.out, self.budget, self.allow_async, fb, Arc::clone(prod))?;
+      } else if let Some(slot_name) = name.map(|n| frame.prog.pool_str(n))
+        && let Some(resolver) = self.ctx.slot_resolver
+      {
+        let fb: Option<Arc<str>> = if fallback.0 < fallback.1 && self.allow_async && self.depth < self.ctx.max_component_depth {
+          let combined = self.eval_buffered(fallback, frame, out, SourceSpan::default(), false, true)?.into_string();
+          (!combined.is_empty()).then(|| Arc::from(combined))
+        } else {
+          None
+        };
+        let resolver = resolver.clone();
+        let slot_name: Arc<str> = Arc::from(slot_name);
+        let fb_for_none = fb.clone();
+        let prod: AsyncSlotProducer = Arc::new(move || {
+          let fut = resolver.resolve_slot(&slot_name);
+          let fb_inner = fb_for_none.clone();
+          Box::pin(async move {
+            match fut.await? {
+              Some(html) => Ok(html),
+              None => Ok(fb_inner.map_or_else(String::new, |s| s.to_string())),
+            }
+          })
+        });
+        push_pending(out.out, self.budget, self.allow_async, fb, prod)?;
       } else if fallback.0 < fallback.1 {
         self.depth += 1;
         let r = self.with_op_depth(SourceSpan::default(), |e| e.exec_range::<false>(fallback, frame, out));
@@ -1651,7 +1725,7 @@ fn check_max_output(len: usize, max_output_bytes: Option<usize>) -> Result<(), T
   Ok(())
 }
 
-fn check_max_output_with_opts(len: usize, opts: &RenderOptions) -> Result<(), TemplateError> {
+pub(crate) fn check_max_output_with_opts(len: usize, opts: &RenderOptions) -> Result<(), TemplateError> {
   if let Some(max) = opts.max_output_bytes
     && len > max
   {
@@ -1704,7 +1778,7 @@ pub fn render_stream(tpl: &CompiledTemplate, props: &HashMap<String, TemplateVal
   Ok(TemplateStream::new(render_stream_with_options(html, ctx.options.clone()), ctx.cancel.clone(), slot_errors))
 }
 
-async fn await_cancellable<T>(fut: impl std::future::Future<Output = Result<T, SsrError>>, cancel: Option<&Arc<AtomicBool>>, slot_errors: &SlotErrorStore) -> Result<T, TemplateError> {
+pub(crate) async fn await_cancellable<T>(fut: impl std::future::Future<Output = Result<T, SsrError>>, cancel: Option<&Arc<AtomicBool>>, slot_errors: &SlotErrorStore) -> Result<T, TemplateError> {
   let mut fut = std::pin::pin!(fut);
   std::future::poll_fn(|cx| match poll_cancellable(cancel, Some(slot_errors), || fut.as_mut().poll(cx)) {
     Err(err) => Poll::Ready(Err(err)),
