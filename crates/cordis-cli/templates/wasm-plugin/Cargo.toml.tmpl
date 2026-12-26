@@ -13,7 +13,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 cordis-package-sdk = "0.1.0"
-postcard = { version = "1.2.0", features = ["alloc"] }
+postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
 serde = { version = "1.0.230", features = ["derive"] }
 
 [lints.rust]

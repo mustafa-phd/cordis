@@ -856,12 +856,11 @@ fn redact_config_value(v: &ConfigValue, reveal: bool) -> ConfigValue {
 
 fn collect_plugins<'a>(v: &'a ConfigValue, out: &mut Vec<(Option<&'a str>, &'a str, &'a ConfigValue, bool)>) {
   const KEYS: &[&str] = &["plugins", "wasm_plugins", "wasmPlugins"];
-  let _ = crate::wasm_host::walk_config_objects(v, KEYS, &mut |_, es, disabled| {
+  let _ = crate::wasm_host::walk_config_objects(v, KEYS, &mut |decl, es, disabled| {
     if let Some(n) = es.get("name").and_then(ConfigValue::as_str)
       && n != GROUP_NAME
     {
-      let cfg = es.get("config").unwrap_or(&ConfigValue::Null);
-      out.push((es.get("id").and_then(ConfigValue::as_str), n, cfg, disabled));
+      out.push((es.get("id").and_then(ConfigValue::as_str), n, decl, disabled));
     }
     Ok::<(), std::convert::Infallible>(())
   });
@@ -873,7 +872,7 @@ fn check_config_value(value: &ConfigValue, cfg_path: &str, diags: &mut Vec<Check
   }
   let mut entries = Vec::new();
   collect_plugins(value, &mut entries);
-  for (_, name, cfg, disabled) in entries {
+  for (_, name, decl, disabled) in entries {
     if disabled {
       if cordis_package_wasm::find_forbidden_native_extension(name).is_some()
         && let Err(e) = validate_wasm_plugin_path(name)
@@ -886,7 +885,10 @@ fn check_config_value(value: &ConfigValue, cfg_path: &str, diags: &mut Vec<Check
       if let Err(e) = validate_wasm_plugin_path(name) {
         diags.push(fdiag("plugin_policy", name, e.to_string()));
       }
-    } else if let Err(e) = validate_builtin_service_config(name, cfg) {
+      if let Err(e) = crate::wasm_host::parse_decl_wasi_http_routes(decl) {
+        diags.push(fdiag("invalid_config", name, e.to_string()));
+      }
+    } else if let Err(e) = validate_builtin_service_config(name, decl.get("config").unwrap_or(&ConfigValue::Null)) {
       let kind = if builtin_service_feature(name).is_some_and(|c| !c.enabled) { "feature_disabled" } else { "invalid_config" };
       diags.push(fdiag(kind, name, format!("{name}: {e}")));
     }

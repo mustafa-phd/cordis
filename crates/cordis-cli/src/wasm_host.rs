@@ -24,7 +24,7 @@ use url::Url;
 
 pub_structs! {
   #[derive(Debug, Clone, PartialEq, Eq)] pub struct DeclarativeWasiHttpRoute { method: String, path: String, max_body_bytes: usize }
-  #[derive(Clone)] pub struct WasmDeclReloadContext { decl: ConfigValue, preloaded_manifest: Option<WasmPluginManifest>, decl_inject: Inject, base_dir: Option<PathBuf>, http_routes: Vec<DeclarativeWasiHttpRoute> }
+  #[derive(Clone)] pub struct WasmDeclReloadContext { decl: ConfigValue, preloaded_manifest: Option<WasmPluginManifest>, decl_inject: Inject, base_dir: Option<PathBuf>, http_routes: Vec<DeclarativeWasiHttpRoute>, cli_inject: Arc<[String]> }
   #[derive(Clone)] pub struct ActiveWasmPlugin { path: PathBuf, component: CoreComponent, manifest: Arc<WasmPluginManifest>, observer: WasmPluginObserver, digest: Blake3Hash, signer_key_id: Option<Blake3Hash>, reload_context: Option<WasmDeclReloadContext> }
 }
 priv_structs! {
@@ -426,9 +426,9 @@ impl WasmSpawnerState {
 }
 #[doc(hidden)]
 pub fn resolve_wasm_manifest_for_path(
-  path: &Path, name: &str, decl: &ConfigValue, base_dir: Option<&Path>, loader: Option<&WasmPluginLoader>, preloaded: Option<&WasmPluginManifest>,
+  path: &Path, name: &str, decl: &ConfigValue, base_dir: Option<&Path>, loader: Option<&WasmPluginLoader>, preloaded: Option<&WasmPluginManifest>, cli_inject: &[String],
 ) -> Result<WasmPluginManifest, (&'static str, String)> {
-  resolve_wasm_manifest_with_sidecar_override(path, name, decl, base_dir, loader, preloaded, None, &[])
+  resolve_wasm_manifest_with_sidecar_override(path, name, decl, base_dir, loader, preloaded, None, cli_inject)
 }
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -1392,11 +1392,11 @@ pub(crate) async fn spawn_wasm_inner_fiber(inner_ctx: &cordis_core::Context, dec
   let manifest = Arc::new(manifest);
   let preloaded_manifest = decl.spec_id().and_then(|id| wasm.preloaded_manifests.get(id)).cloned();
   let inject = merge_component_inject(&loader.resolve_manifest_inject(&manifest), decl_inject.clone());
-  let shared = Arc::new((path, manifest, loader, wasm.plugins.clone(), inject.clone(), preloaded_manifest, decl_inject, wasm.base_dir.clone(), pre_verified));
+  let shared = Arc::new((path, manifest, loader, wasm.plugins.clone(), inject.clone(), preloaded_manifest, decl_inject, wasm.base_dir.clone(), pre_verified, Arc::clone(&wasm.cli_inject)));
   let wrapper = CoreComponent::from_executor(Arc::new(move |ctx, raw_cfg| {
     let shared = Arc::clone(&shared);
     Box::pin(async move {
-      let (path, manifest, loader, table, child_inject, preloaded_manifest, decl_inject, base_dir, pre_verified) = &*shared;
+      let (path, manifest, loader, table, child_inject, preloaded_manifest, decl_inject, base_dir, pre_verified, cli_inject) = &*shared;
       let cur = raw_cfg.downcast::<ConfigValue>().map_err(|_| cerr("wasm config mismatch"))?;
       if matches!(cur.get("disabled"), Some(ConfigValue::Bool(true))) {
         return Ok(EffectOutput::None);
@@ -1442,8 +1442,14 @@ pub(crate) async fn spawn_wasm_inner_fiber(inner_ctx: &cordis_core::Context, dec
         _ => return Err(CoreError::NotRunning),
       }
       let fid = ctx.fiber().id();
-      let reload_context =
-        Some(WasmDeclReloadContext { decl: (*cur).clone(), preloaded_manifest: preloaded_manifest.clone(), decl_inject: decl_inject.clone(), base_dir: base_dir.clone(), http_routes: cur_routes });
+      let reload_context = Some(WasmDeclReloadContext {
+        decl: (*cur).clone(),
+        preloaded_manifest: preloaded_manifest.clone(),
+        decl_inject: decl_inject.clone(),
+        base_dir: base_dir.clone(),
+        http_routes: cur_routes,
+        cli_inject: Arc::clone(cli_inject),
+      });
       table.record_for_fiber(fid, ActiveWasmPlugin { path: path.clone(), component, manifest: Arc::clone(manifest), observer, digest, signer_key_id, reload_context });
       let tbl = table.clone();
       Ok(EffectOutput::async_disposer(move || {

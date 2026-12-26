@@ -916,18 +916,22 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
         env,
       })))
     }
-    "build" => Ok(CliAction::Build(BuildOptions {
-      path,
-      build: p.build_opts(c)?,
-      env,
-      config_overrides: merge_overrides(base.config_overrides, &p, c)?,
-      plugins: p.list("plugin"),
-      trust_keys: p.trust_keys(base.trust_keys),
-      allow_unsigned_wasm: base.allow_unsigned_wasm || p.fl("allow-unsigned-wasm"),
-      json: p.fl("json"),
-      watch: p.fl("watch"),
-      run: p.fl("run"),
-    })),
+    "build" => {
+      let (json, watch, run) = (p.fl("json"), p.fl("watch"), p.fl("run"));
+      ensure(!(json && watch && run), || syn(c, "cannot use `--json` with `--watch` and `--run` together"))?;
+      Ok(CliAction::Build(BuildOptions {
+        path,
+        build: p.build_opts(c)?,
+        env,
+        config_overrides: merge_overrides(base.config_overrides, &p, c)?,
+        plugins: p.list("plugin"),
+        trust_keys: p.trust_keys(base.trust_keys),
+        allow_unsigned_wasm: base.allow_unsigned_wasm || p.fl("allow-unsigned-wasm"),
+        json,
+        watch,
+        run,
+      }))
+    }
     "info" => Ok(CliAction::Info(InfoOptions {
       config_path: path,
       log_level: p.sopt("log-level").or(base.log_level),
