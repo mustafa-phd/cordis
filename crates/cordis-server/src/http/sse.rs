@@ -16,46 +16,22 @@ type SseBytes = Bytes;
 #[cfg(target_arch = "wasm32")]
 type SseBytesMut = bytes::BytesMut;
 
-#[inline]
-fn has_zero_byte(v: u64) -> u64 {
-  v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080
-}
+const CR_MASK: u64 = u64::from_ne_bytes([b'\r'; 8]);
+const LF_MASK: u64 = u64::from_ne_bytes([b'\n'; 8]);
 
 #[inline]
 fn find_cr_or_lf(bytes: &[u8]) -> Option<usize> {
-  const CR: u64 = u64::from_ne_bytes([b'\r'; 8]);
-  const LF: u64 = u64::from_ne_bytes([b'\n'; 8]);
-  let (chunks, rem) = bytes.as_chunks::<8>();
-  for (ci, chunk) in chunks.iter().enumerate() {
-    let w = u64::from_ne_bytes(*chunk);
-    if (has_zero_byte(w ^ CR) | has_zero_byte(w ^ LF)) != 0 {
-      let base = ci * 8;
-      for (j, &c) in chunk.iter().enumerate() {
-        if c == b'\r' || c == b'\n' {
-          return Some(base + j);
-        }
-      }
-    }
-  }
-  let tail = chunks.len() * 8;
-  for (j, &c) in rem.iter().enumerate() {
-    if c == b'\r' || c == b'\n' {
-      return Some(tail + j);
-    }
-  }
-  None
+  super::find_byte_swar(bytes, |w| super::has_zero_byte(w ^ CR_MASK) | super::has_zero_byte(w ^ LF_MASK), |c| c == b'\r' || c == b'\n')
 }
 
 #[inline]
 fn has_invalid_field_byte(bytes: &[u8], nul: bool) -> bool {
-  const CR: u64 = u64::from_ne_bytes([b'\r'; 8]);
-  const LF: u64 = u64::from_ne_bytes([b'\n'; 8]);
   let (chunks, rem) = bytes.as_chunks::<8>();
   for chunk in chunks {
     let w = u64::from_ne_bytes(*chunk);
-    let mut hit = has_zero_byte(w ^ CR) | has_zero_byte(w ^ LF);
+    let mut hit = super::has_zero_byte(w ^ CR_MASK) | super::has_zero_byte(w ^ LF_MASK);
     if nul {
-      hit |= has_zero_byte(w);
+      hit |= super::has_zero_byte(w);
     }
     if hit != 0 {
       return true;

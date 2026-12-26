@@ -41,21 +41,10 @@ fn is_valid_simple_dns_origin(origin: &str) -> bool {
     Some(i) => (&auth[..i], Some(&auth[i + 1..])),
     None => (auth, None),
   };
-  if let Some(p) = port {
-    if p.is_empty() || p.len() > 5 {
-      return false;
-    }
-    let mut v = 0u32;
-    for &b in p.as_bytes() {
-      let d = b.wrapping_sub(b'0');
-      if d > 9 {
-        return false;
-      }
-      v = v * 10 + d as u32;
-    }
-    if v > u16::MAX as u32 {
-      return false;
-    }
+  if let Some(p) = port
+    && super::parse_port_bytes(p.as_bytes()).is_none()
+  {
+    return false;
   }
   let hb = host.as_bytes();
   if hb.is_empty() || hb.len() > 253 || hb[0] == b'.' || hb[hb.len() - 1] == b'.' {

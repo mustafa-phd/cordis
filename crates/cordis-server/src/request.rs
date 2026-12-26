@@ -1,3 +1,4 @@
+use crate::protocol::{RouteDescriptor, RoutePatternDescriptor};
 use crate::{BodyLimit, BoxByteStream, Headers, Res, ServerError, downcast_arc, http};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{BoxNativeByteStream, NativeBytes};
@@ -251,6 +252,7 @@ struct RequestInner {
   remote_ip: Option<std::net::IpAddr>,
   lazy: OnceLock<Box<LazyRequestData>>,
   app_state: OnceLock<Arc<AppStateMap>>,
+  matched_route: OnceLock<Arc<RouteDescriptor>>,
 }
 impl Clone for RequestInner {
   #[cold]
@@ -261,6 +263,9 @@ impl Clone for RequestInner {
       _ => IncomingBody::Empty,
     };
     let cloned = Request::new_inner(self.method.clone(), self.url.clone(), self.path_len, self.headers.clone(), body, self.body_limit.load(Ordering::Acquire), self.remote_ip);
+    if let Some(route) = self.matched_route.get() {
+      let _ = cloned.matched_route.set(Arc::clone(route));
+    }
     #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
     {
       if let Some(cfg) = self.decompression.get() {
@@ -287,28 +292,9 @@ const TARGET_BYTE_LUT: [u8; 256] = {
 };
 
 #[inline]
-fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
-  let mask = u64::from_ne_bytes([needle; 8]);
-  let (chunks, rem) = haystack.as_chunks::<8>();
-  for (ci, chunk) in chunks.iter().enumerate() {
-    let v = u64::from_ne_bytes(*chunk) ^ mask;
-    let z = v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080;
-    if z != 0 {
-      let base = ci * 8;
-      for (j, &b) in chunk.iter().enumerate() {
-        if b == needle {
-          return Some(base + j);
-        }
-      }
-    }
-  }
-  let tail_start = chunks.len() * 8;
-  for (j, &b) in rem.iter().enumerate() {
-    if b == needle {
-      return Some(tail_start + j);
-    }
-  }
-  None
+pub(crate) fn descriptor_full_pattern(desc: &RouteDescriptor) -> &str {
+  let RoutePatternDescriptor::Pattern { full_pattern, .. } = &desc.pattern;
+  full_pattern.as_str()
 }
 
 #[derive(Clone)]
@@ -316,6 +302,7 @@ pub struct Request {
   inner: Arc<RequestInner>,
   #[cfg(not(target_arch = "wasm32"))]
   params: Option<Arc<MatchedParams>>,
+  matched_route: Option<Arc<RouteDescriptor>>,
 }
 impl Request {
   pub fn new(m: impl Into<String>, u: impl Into<String>, h: Headers, b: Option<Vec<u8>>, lim: BodyLimit) -> Self {
@@ -348,11 +335,23 @@ impl Request {
       decompression_override: AtomicU8::new(0),
       lazy: OnceLock::new(),
       app_state: OnceLock::new(),
+      matched_route: OnceLock::new(),
     }
   }
   #[inline]
   fn inner_mut(&mut self) -> &mut RequestInner {
     Arc::make_mut(&mut self.inner)
+  }
+  #[inline]
+  fn apply_header(&mut self, k: &str, v: String, append: bool) {
+    if cordis_http::is_valid_http_token(k) {
+      let v = match cordis_http::sanitize_header_value(&v) {
+        Cow::Borrowed(_) => v,
+        Cow::Owned(s) => s,
+      };
+      let hdrs = &mut self.inner_mut().headers;
+      if append { hdrs.append(k, v) } else { hdrs.set(k, v) }
+    }
   }
   #[inline]
   fn lazy(&self) -> &LazyRequestData {
@@ -364,26 +363,8 @@ impl Request {
     self.params.as_deref()
   }
   impl_delegators! {
-    pub fn with_header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self => {
-      let (k, v) = (k.as_ref(), v.into());
-      if cordis_http::is_valid_http_token(k) {
-        match cordis_http::sanitize_header_value(&v) {
-          Cow::Borrowed(_) => self.inner_mut().headers.set(k, v),
-          Cow::Owned(s) => self.inner_mut().headers.set(k, s),
-        }
-      }
-      self
-    };
-    pub fn with_append_header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self => {
-      let (k, v) = (k.as_ref(), v.into());
-      if cordis_http::is_valid_http_token(k) {
-        match cordis_http::sanitize_header_value(&v) {
-          Cow::Borrowed(_) => self.inner_mut().headers.append(k, v),
-          Cow::Owned(s) => self.inner_mut().headers.append(k, s),
-        }
-      }
-      self
-    };
+    pub fn with_header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self => { self.apply_header(k.as_ref(), v.into(), false); self };
+    pub fn with_append_header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self => { self.apply_header(k.as_ref(), v.into(), true); self };
     pub fn with_headers(mut self, headers: Headers) -> Self => { self.inner_mut().headers.extend_from(&headers); self };
     pub fn with_body(mut self, body: impl Into<Vec<u8>>) -> Self => { let b = body.into(); *lock(&self.inner_mut().body) = if b.is_empty() { IncomingBody::Empty } else { IncomingBody::Buffered(b.into()) }; self };
     pub fn with_text(mut self, text: impl Into<String>) -> Self => { if !self.inner.headers.has("content-type") { self.inner_mut().headers.set_sanitized("content-type", "text/plain; charset=utf-8"); } self.with_body(text.into().into_bytes()) };
@@ -396,8 +377,9 @@ impl Request {
     fn limit_to_usize(lim: BodyLimit) -> usize => match lim { BodyLimit::Bytes(n) => n, BodyLimit::Unlimited => 0 };
     #[inline]
     fn build(method: Cow<'static, str>, url: String, headers: Headers, body: IncomingBody, lim: BodyLimit, remote_ip: Option<std::net::IpAddr>) -> Self => {
-      let path_len = find_byte_swar(url.as_bytes(), b'?').unwrap_or(url.len());
-      Self { inner: Arc::new(Self::new_inner(method, url, path_len, headers, body, Self::limit_to_usize(lim), remote_ip)), #[cfg(not(target_arch = "wasm32"))] params: None }
+      const QMARK: u64 = u64::from_ne_bytes([b'?'; 8]);
+      let path_len = http::find_byte_swar(url.as_bytes(), |w| http::has_zero_byte(w ^ QMARK), |b| b == b'?').unwrap_or(url.len());
+      Self { inner: Arc::new(Self::new_inner(method, url, path_len, headers, body, Self::limit_to_usize(lim), remote_ip)), #[cfg(not(target_arch = "wasm32"))] params: None, matched_route: None }
     };
   }
   #[inline]
@@ -510,9 +492,23 @@ impl Request {
     #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
     #[inline]
     pub(crate) fn set_request_decompression(&self, enabled: Option<bool>) => { self.inner.decompression_override.store(match enabled { None => 0, Some(false) => 1, Some(true) => 2 }, Ordering::Release); };
+    #[inline]
+    pub fn matched_route(&self) -> Option<&str> => self.matched_route.as_deref().or_else(|| self.inner.matched_route.get().map(Arc::as_ref)).map(descriptor_full_pattern);
+    #[inline]
+    pub(crate) fn matched_route_descriptor(&self) -> Option<Arc<RouteDescriptor>> => self.matched_route.as_ref().or_else(|| self.inner.matched_route.get()).map(Arc::clone);
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]
-    pub(crate) fn with_params_arc(&self, params: Arc<MatchedParams>) -> Self => Self { inner: Arc::clone(&self.inner), params: Some(params) };
+    pub(crate) fn set_matched_route(&self, route: &Arc<RouteDescriptor>) => {
+      if self.inner.matched_route.get().is_none() {
+        let _ = self.inner.matched_route.set(Arc::clone(route));
+      }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn with_params_arc(&self, params: Arc<MatchedParams>) -> Self => Self { inner: Arc::clone(&self.inner), params: Some(params), matched_route: self.matched_route.clone() };
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn with_step_route(mut self, route: Arc<RouteDescriptor>) -> Self => { self.matched_route = Some(route); self };
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn set_body_limit(&self, lim: BodyLimit) => {
@@ -571,7 +567,7 @@ impl Request {
         if encs.len() >= cfg.max_layers {
           return Err(ServerError::bad_request("too many Content-Encoding layers").with_code("INVALID_CONTENT_ENCODING"));
         }
-        match parse_content_encoding_token(tok) {
+        match CompressionEncoding::parse(tok) {
           Some(enc) if cfg.encodings.contains(&enc) => encs.push(enc),
           _ => {
             let accept = if cfg.encodings.is_empty() { "identity".to_owned() } else { cfg.encodings.iter().map(|e| e.as_str()).collect::<Vec<_>>().join(", ") };
@@ -626,26 +622,26 @@ impl Request {
       IncomingBody::Consumed => Err(ServerError::internal("request body already consumed")),
     }
   }
+  #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+  async fn decompressed_body(&self) -> Res<Option<Bytes>> {
+    let Some((layers, max_ratio)) = self.resolve_content_encodings()? else { return Ok(None) };
+    let raw = self.raw_body_bytes().await?;
+    if raw.is_empty() {
+      return Ok(Some(raw));
+    }
+    decompress_layers(raw, layers, self.effective_body_limit(), max_ratio).await.map(Some)
+  }
   pub async fn stream(&self) -> Res<BoxByteStream> {
     #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-    if let Some((layers, max_ratio)) = self.resolve_content_encodings()? {
-      let raw = self.raw_body_bytes().await?;
-      if raw.is_empty() {
-        return Ok(Box::pin(stream::empty()));
-      }
-      let out = decompress_layers(raw, layers, self.effective_body_limit(), max_ratio).await?;
+    if let Some(out) = self.decompressed_body().await? {
       return if out.is_empty() { Ok(Box::pin(stream::empty())) } else { Ok(Box::pin(stream::once(std::future::ready(Ok(out))))) };
     }
     self.raw_stream().await
   }
   pub async fn body_bytes(&self) -> Res<Bytes> {
     #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-    if let Some((layers, max_ratio)) = self.resolve_content_encodings()? {
-      let raw = self.raw_body_bytes().await?;
-      if raw.is_empty() {
-        return Ok(raw);
-      }
-      return decompress_layers(raw, layers, self.effective_body_limit(), max_ratio).await;
+    if let Some(out) = self.decompressed_body().await? {
+      return Ok(out);
     }
     self.raw_body_bytes().await
   }
@@ -683,21 +679,6 @@ pub struct RouteParams {
 }
 impl RouteParams {
   impl_delegators! { pub fn get(&self, key: &str) -> Option<&str> => self.named.get(key).map(String::as_str); }
-}
-
-#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-fn parse_content_encoding_token(tok: &str) -> Option<CompressionEncoding> {
-  if tok.eq_ignore_ascii_case("gzip") || tok.eq_ignore_ascii_case("x-gzip") {
-    Some(CompressionEncoding::Gzip)
-  } else if tok.eq_ignore_ascii_case("deflate") {
-    Some(CompressionEncoding::Deflate)
-  } else if tok.eq_ignore_ascii_case("br") {
-    Some(CompressionEncoding::Br)
-  } else if tok.eq_ignore_ascii_case("zstd") {
-    Some(CompressionEncoding::Zstd)
-  } else {
-    None
-  }
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]

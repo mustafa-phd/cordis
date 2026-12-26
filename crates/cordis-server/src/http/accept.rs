@@ -173,6 +173,19 @@ fn params_subset_sorted(need: &[(Cow<'_, str>, Cow<'_, str>)], have: &[(Cow<'_, 
   true
 }
 
+#[inline(always)]
+fn media_specificity(r_ty: &str, r_sub: &str, c_ty: &str, c_sub: &str) -> Option<u8> {
+  if r_ty == "*" {
+    Some(0)
+  } else if r_sub == "*" && r_ty.eq_ignore_ascii_case(c_ty) {
+    Some(1)
+  } else if r_ty.len() == c_ty.len() && r_sub.len() == c_sub.len() && r_ty.eq_ignore_ascii_case(c_ty) && r_sub.eq_ignore_ascii_case(c_sub) {
+    Some(2)
+  } else {
+    None
+  }
+}
+
 pub fn negotiate_media_type<'a>(header: Option<&str>, offered: &'a [&'a str]) -> Option<&'a str> {
   let first = *offered.first()?;
   let Some(raw) = header else { return Some(first) };
@@ -188,15 +201,10 @@ pub fn negotiate_media_type<'a>(header: Option<&str>, offered: &'a [&'a str]) ->
     let mut best: Option<(&'a str, u8)> = None;
     for &cand in offered {
       let Some(c) = parse_media_type(cand, false) else { continue };
-      let base = if r_ty == "*" {
-        0u8
-      } else if r_sub == "*" && r_ty.eq_ignore_ascii_case(c.ty) {
-        1u8
-      } else if r_ty.len() == c.ty.len() && r_sub.len() == c.sub.len() && r_ty.eq_ignore_ascii_case(c.ty) && r_sub.eq_ignore_ascii_case(c.sub) {
+      let Some(base) = media_specificity(r_ty, r_sub, c.ty, c.sub) else { continue };
+      if base == 2 {
         return Some(cand);
-      } else {
-        continue;
-      };
+      }
       if best.is_none_or(|(_, bs)| base > bs) {
         best = Some((cand, base));
       }
@@ -246,15 +254,7 @@ pub fn negotiate_media_type<'a>(header: Option<&str>, offered: &'a [&'a str]) ->
     let c_params = c.params.as_deref().unwrap_or(&[]);
     let mut matched: Option<((u8, usize), u16)> = None;
     for r in stack_ranges[..stack_len].iter().flatten().chain(heap_ranges.iter()) {
-      let base = if r.ty == "*" {
-        0u8
-      } else if r.sub == "*" && r.ty.eq_ignore_ascii_case(c.ty) {
-        1u8
-      } else if r.ty.len() == c.ty.len() && r.sub.len() == c.sub.len() && r.ty.eq_ignore_ascii_case(c.ty) && r.sub.eq_ignore_ascii_case(c.sub) {
-        2u8
-      } else {
-        continue;
-      };
+      let Some(base) = media_specificity(r.ty, r.sub, c.ty, c.sub) else { continue };
       let r_params = r.params.as_deref().unwrap_or(&[]);
       if matched.is_some_and(|((ms, _), _)| ms > base) || (!r_params.is_empty() && !params_subset_sorted(r_params, c_params)) {
         continue;
@@ -332,6 +332,37 @@ fn parse_accept_encoding_items(header: &str) -> impl Iterator<Item = (&str, u16)
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+#[inline(always)]
+fn encoding_index(enc: crate::protocol::CompressionEncoding) -> usize {
+  use crate::protocol::CompressionEncoding;
+  match enc {
+    CompressionEncoding::Zstd => 0,
+    CompressionEncoding::Br => 1,
+    CompressionEncoding::Gzip => 2,
+    CompressionEncoding::Deflate => 3,
+  }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+#[inline(always)]
+fn encoding_token_index(k: &str) -> Option<usize> {
+  match k.as_bytes() {
+    b"zstd" => Some(0),
+    b"br" => Some(1),
+    b"gzip" | b"x-gzip" => Some(2),
+    b"deflate" => Some(3),
+    _ => match k.len() {
+      4 if k.eq_ignore_ascii_case("zstd") => Some(0),
+      2 if k.eq_ignore_ascii_case("br") => Some(1),
+      4 if k.eq_ignore_ascii_case("gzip") => Some(2),
+      6 if k.eq_ignore_ascii_case("x-gzip") => Some(2),
+      7 if k.eq_ignore_ascii_case("deflate") => Some(3),
+      _ => None,
+    },
+  }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 pub(super) fn negotiate_compression_encoding(header: Option<&str>, offered: &[crate::protocol::CompressionEncoding]) -> Option<crate::protocol::CompressionEncoding> {
   use crate::protocol::CompressionEncoding;
   let raw = header.filter(|_| !offered.is_empty())?;
@@ -339,33 +370,17 @@ pub(super) fn negotiate_compression_encoding(header: Option<&str>, offered: &[cr
     let mut mask = 0u8;
     for item in raw.split(',') {
       let k = trim_http_ows(item);
-      match k.as_bytes() {
-        b"*" => mask |= 0b1111,
-        b"zstd" => mask |= 1 << 0,
-        b"br" => mask |= 1 << 1,
-        b"gzip" | b"x-gzip" => mask |= 1 << 2,
-        b"deflate" => mask |= 1 << 3,
-        _ => match k.len() {
-          4 if k.eq_ignore_ascii_case("zstd") => mask |= 1 << 0,
-          2 if k.eq_ignore_ascii_case("br") => mask |= 1 << 1,
-          4 if k.eq_ignore_ascii_case("gzip") => mask |= 1 << 2,
-          6 if k.eq_ignore_ascii_case("x-gzip") => mask |= 1 << 2,
-          7 if k.eq_ignore_ascii_case("deflate") => mask |= 1 << 3,
-          _ => {}
-        },
+      if k.as_bytes() == b"*" {
+        mask |= 0b1111;
+      } else if let Some(idx) = encoding_token_index(k) {
+        mask |= 1 << idx;
       }
     }
     if mask == 0 {
       return None;
     }
     for &enc in offered {
-      let bit = match enc {
-        CompressionEncoding::Zstd => 1 << 0,
-        CompressionEncoding::Br => 1 << 1,
-        CompressionEncoding::Gzip => 1 << 2,
-        CompressionEncoding::Deflate => 1 << 3,
-      };
-      if (mask & bit) != 0 {
+      if (mask & (1 << encoding_index(enc))) != 0 {
         return Some(enc);
       }
     }
@@ -373,29 +388,15 @@ pub(super) fn negotiate_compression_encoding(header: Option<&str>, offered: &[cr
   }
   let (mut scores, mut wc) = ([None::<u16>; 4], 0u16);
   for (k, q) in parse_accept_encoding_items(raw) {
-    let idx = match k.len() {
-      1 if k == "*" => {
-        wc = wc.max(q);
-        continue;
-      }
-      4 if k.eq_ignore_ascii_case("zstd") => 0,
-      2 if k.eq_ignore_ascii_case("br") => 1,
-      4 if k.eq_ignore_ascii_case("gzip") => 2,
-      6 if k.eq_ignore_ascii_case("x-gzip") => 2,
-      7 if k.eq_ignore_ascii_case("deflate") => 3,
-      _ => continue,
-    };
-    scores[idx] = Some(scores[idx].map_or(q, |m| m.max(q)));
+    if k == "*" {
+      wc = wc.max(q);
+    } else if let Some(idx) = encoding_token_index(k) {
+      scores[idx] = Some(scores[idx].map_or(q, |m| m.max(q)));
+    }
   }
   let mut best: Option<(CompressionEncoding, u16)> = None;
   for &enc in offered {
-    let idx = match enc {
-      CompressionEncoding::Zstd => 0,
-      CompressionEncoding::Br => 1,
-      CompressionEncoding::Gzip => 2,
-      CompressionEncoding::Deflate => 3,
-    };
-    let q = scores[idx].unwrap_or(wc);
+    let q = scores[encoding_index(enc)].unwrap_or(wc);
     if q > 0 && best.is_none_or(|(_, bq)| q > bq) {
       best = Some((enc, q));
     }

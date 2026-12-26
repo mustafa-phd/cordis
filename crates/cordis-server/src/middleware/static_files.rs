@@ -58,30 +58,7 @@ impl StaticConfig {
 }
 #[inline]
 fn parse_ascii_u64(s: &str) -> Option<u64> {
-  let bytes = s.as_bytes();
-  let len = bytes.len();
-  if len == 0 || len > 20 {
-    return None;
-  }
-  let mut acc = 0u64;
-  if len <= 19 {
-    for &b in bytes {
-      let d = b.wrapping_sub(b'0');
-      if d > 9 {
-        return None;
-      }
-      acc = acc * 10 + d as u64;
-    }
-    return Some(acc);
-  }
-  for &b in bytes {
-    let d = b.wrapping_sub(b'0');
-    if d > 9 {
-      return None;
-    }
-    acc = acc.checked_mul(10)?.checked_add(d as u64)?;
-  }
-  Some(acc)
+  (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok()).flatten()
 }
 
 pub fn parse_single_byte_range(hdr: &str, total: u64) -> Result<Option<(u64, u64)>, &'static str> {

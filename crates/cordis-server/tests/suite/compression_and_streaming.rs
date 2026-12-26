@@ -1,12 +1,8 @@
 #[cfg(feature = "static-files")]
-use std::collections::VecDeque;
-#[cfg(feature = "static-files")]
-use std::path::{Path, PathBuf};
+use std::path::Path;
 #[cfg(feature = "compression")]
 use std::pin::Pin;
 use std::sync::Arc;
-#[cfg(feature = "static-files")]
-use std::sync::Mutex;
 #[cfg(any(feature = "tls", feature = "static-files"))]
 use std::sync::atomic::AtomicUsize;
 #[cfg(any(feature = "compression", feature = "tls", feature = "ssr", feature = "static-files"))]
@@ -19,10 +15,7 @@ use bytes::Bytes;
 #[cfg(feature = "static-files")]
 use cordis_core::Context;
 #[cfg(feature = "static-files")]
-use cordis_fs::{
-  BoxFuture, Capabilities, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsProvider, FsResult, LocalFs, OpContext, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult,
-  StatOptions, Stats, SupportedOps,
-};
+use cordis_fs::{Fs, FsIntercept, FsPermissionSet, FsProvider, LocalFs};
 #[cfg(feature = "tls")]
 use cordis_server::BodyLimit;
 #[cfg(any(feature = "compression", feature = "tls"))]
@@ -80,7 +73,9 @@ use crate::common::typed_get;
 #[cfg(feature = "compression")]
 use crate::common::{ALL_ENCS, assert_compressed_get, assert_stream_roundtrip, decompress_all, inject_compressed_bytes, inject_compressed_stream, make_repeated_chunks, yielding_stream};
 #[cfg(feature = "static-files")]
-use crate::common::{HookedLocalFs, StaticApp, TempDir, connect_loopback, mount_static, mount_static_no_comp, read_keep_alive_response, root_text_fallback, send_get_hdr, start_server, write_files};
+use crate::common::{
+  HookedLocalFs, ReadAction, StaticApp, TempDir, connect_loopback, mount_static, mount_static_no_comp, read_keep_alive_response, root_text_fallback, send_get_hdr, start_server, write_files,
+};
 use crate::common::{TestRequest, assert_internal_err, collect_stream, dispose, get_sync, hdrs, inject_raw, read_stream_until_eof_paced, send, send_ae, send_get, start_no_comp, start_with, timed};
 #[cfg(feature = "ssr")]
 use crate::common::{TestResponse, in_mem};
@@ -2523,107 +2518,19 @@ async fn static_files_range_unit_is_case_insensitive() {
 }
 
 #[cfg(feature = "static-files")]
-#[derive(Clone)]
-enum ReadAction {
-  Overwrite(Vec<u8>),
-  StreamChunks(Vec<Vec<u8>>),
-  VersionMismatch,
-}
-
-#[cfg(feature = "static-files")]
-struct ScriptedFs {
-  inner: LocalFs,
-  target: PathBuf,
-  strip_version: AtomicBool,
-  actions: Mutex<VecDeque<ReadAction>>,
-  read_calls: AtomicUsize,
-}
-
-#[cfg(feature = "static-files")]
-impl ScriptedFs {
-  fn new(target: PathBuf) -> Self {
-    Self { inner: LocalFs::new(), target, strip_version: AtomicBool::new(false), actions: Mutex::new(VecDeque::new()), read_calls: AtomicUsize::new(0) }
-  }
-  fn set(&self, strip_version: bool, actions: Vec<ReadAction>) {
-    self.strip_version.store(strip_version, Ordering::SeqCst);
-    self.read_calls.store(0, Ordering::SeqCst);
-    *self.actions.lock().unwrap() = actions.into();
-  }
-  fn maybe_strip(&self, mut s: Stats) -> Stats {
-    if self.strip_version.load(Ordering::SeqCst) {
-      s.version = None;
-    }
-    s
-  }
-}
-
-#[cfg(feature = "static-files")]
-impl FsProvider for ScriptedFs {
-  fn capabilities(&self) -> Capabilities {
-    self.inner.capabilities()
-  }
-  fn supported_ops(&self) -> SupportedOps {
-    self.inner.supported_ops()
-  }
-  fn read(&self, url: Url, opts: ReadOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<ReadResult>> {
-    self.read_calls.fetch_add(1, Ordering::SeqCst);
-    match self.actions.lock().unwrap().pop_front() {
-      Some(ReadAction::VersionMismatch) => Box::pin(async move { Err(FsError::new(FsErrorCode::VersionMismatch, Some(url), "injected version mismatch")) }),
-      Some(ReadAction::Overwrite(data)) => {
-        std::fs::write(&self.target, data).expect("mutate fixture file");
-        self.inner.read(url, opts, ctx)
-      }
-      Some(ReadAction::StreamChunks(chunks)) => Box::pin(async move { Ok(ReadResult { stream: Box::pin(futures_util::stream::iter(chunks.into_iter().map(Ok))), version: None }) }),
-      None => self.inner.read(url, opts, ctx),
-    }
-  }
-  fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
-    let fut = self.inner.stat(url, follow, ctx);
-    Box::pin(async move { fut.await.map(|s| self.maybe_strip(s)) })
-  }
-  fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
-    self.inner.realpath(url, ctx)
-  }
-  fn resolve_and_stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
-    let fut = self.inner.resolve_and_stat(url, follow, ctx);
-    Box::pin(async move {
-      fut.await.map(|mut r| {
-        r.stats = self.maybe_strip(r.stats);
-        r
-      })
-    })
-  }
-  fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {
-    let fut = self.inner.resolve_and_stat_batch(urls, opts, ctx);
-    Box::pin(async move {
-      fut
-        .await
-        .into_iter()
-        .map(|res| {
-          res.map(|mut r| {
-            r.stats = self.maybe_strip(r.stats);
-            r
-          })
-        })
-        .collect()
-    })
-  }
-}
-
-#[cfg(feature = "static-files")]
 #[tokio::test]
 async fn static_files_concurrent_mutations_framing_and_version_reconciliation() {
   let dir = TempDir::new("static-mutations");
   let target = dir.path().join("data.txt");
   write_files(dir.path(), &[("data.txt", b"hello"), ("stable.txt", b"keep-alive-ok")]);
-  let provider = Arc::new(ScriptedFs::new(target.clone()));
+  let provider = Arc::new(HookedLocalFs::new().with_target(target.clone()));
   let (ctx, server, _m) = mount_static_no_comp(dir.path(), provider.clone(), |c| c.fallthrough = false).await;
   let port = server.port();
 
   // 1. Inline shrunk & grown between stat and read preserve keep-alive framing
   for (initial, mutated) in [(&b"01234567890123456789"[..], &b"short"[..]), (b"small", b"grown-content-much-longer-1234")] {
     std::fs::write(&target, initial).unwrap();
-    provider.set(false, vec![ReadAction::Overwrite(mutated.to_vec())]);
+    provider.set_script(false, vec![ReadAction::Overwrite(mutated.to_vec())]);
     let mut tcp = connect_loopback(port).await;
     tcp.write_all(format!("GET /data.txt HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n").as_bytes()).await.unwrap();
     assert_eq!(read_keep_alive_response(&mut tcp).await, (200, mutated.to_vec()));
@@ -2636,7 +2543,7 @@ async fn static_files_concurrent_mutations_framing_and_version_reconciliation() 
     let initial = vec![b'S'; 300 * 1024];
     let chunks = vec![vec![b'S'; 100 * 1024], vec![b'M'; second_len]];
     std::fs::write(&target, &initial).unwrap();
-    provider.set(false, vec![ReadAction::StreamChunks(chunks.clone()), ReadAction::StreamChunks(chunks)]);
+    provider.set_script(false, vec![ReadAction::StreamChunks(chunks.clone()), ReadAction::StreamChunks(chunks)]);
 
     let resp = inject_raw(&server, "GET", "/data.txt", &[]).await;
     assert_eq!(resp.status, 200);
@@ -2671,31 +2578,31 @@ async fn static_files_concurrent_mutations_framing_and_version_reconciliation() 
     (b"stable-body", false, vec![ReadAction::VersionMismatch, ReadAction::VersionMismatch], "11", b"stable-body", 3),
   ] {
     std::fs::write(&target, initial).unwrap();
-    provider.set(strip, actions);
+    provider.set_script(strip, actions);
     let r = send_get(&server, "/data.txt").await;
     assert_eq!((r.status, r.header("content-length").as_deref(), r.body.as_slice()), (200, Some(exp_cl), exp_body));
-    assert!(provider.read_calls.load(Ordering::SeqCst) >= min_reads);
+    assert!(provider.read_calls() >= min_reads);
   }
 
-  provider.set(false, vec![ReadAction::VersionMismatch; 6]);
-  assert_eq!((send_get(&server, "/data.txt").await.status, provider.read_calls.load(Ordering::SeqCst)), (500, 5));
+  provider.set_script(false, vec![ReadAction::VersionMismatch; 6]);
+  assert_eq!((send_get(&server, "/data.txt").await.status, provider.read_calls()), (500, 5));
 
   std::fs::write(&target, b"a").unwrap();
-  provider.set(true, (2..=6).map(|n| ReadAction::Overwrite(vec![b'a'; n])).collect());
+  provider.set_script(true, (2..=6).map(|n| ReadAction::Overwrite(vec![b'a'; n])).collect());
   assert_eq!(send_get(&server, "/data.txt").await.status, 500);
 
   std::fs::write(&target, b"head-payload-123").unwrap();
-  provider.set(false, vec![]);
+  provider.set_script(false, vec![]);
   let rh = send(&server, TestRequest::head("/data.txt")).await;
-  assert_eq!((rh.status, rh.header("content-length").as_deref(), rh.body.is_empty(), provider.read_calls.load(Ordering::SeqCst)), (200, Some("16"), true, 0));
+  assert_eq!((rh.status, rh.header("content-length").as_deref(), rh.body.is_empty(), provider.read_calls()), (200, Some("16"), true, 0));
 
   std::fs::write(&target, b"0123456789").unwrap();
-  provider.set(false, vec![ReadAction::Overwrite(b"ABCDEFGHIJKLMNOP".to_vec())]);
+  provider.set_script(false, vec![ReadAction::Overwrite(b"ABCDEFGHIJKLMNOP".to_vec())]);
   let rr = send_get_hdr(&server, "/data.txt", "range", "bytes=2-5").await;
   assert_eq!((rr.status, rr.header("content-range").as_deref(), rr.header("content-length").as_deref(), rr.body.as_slice()), (206, Some("bytes 2-5/16"), Some("4"), &b"CDEF"[..]));
 
   std::fs::write(&target, b"0123456789").unwrap();
-  provider.set(true, vec![ReadAction::Overwrite(b"ABCD".to_vec())]);
+  provider.set_script(true, vec![ReadAction::Overwrite(b"ABCD".to_vec())]);
   let r416 = send_get_hdr(&server, "/data.txt", "range", "bytes=6-9").await;
   assert_eq!((r416.status, r416.header("content-range").as_deref()), (416, Some("bytes */4")));
 
@@ -2869,84 +2776,12 @@ async fn native_bytes_into_response_and_native_compression_paths() {
 }
 
 #[cfg(feature = "static-files")]
-struct CountingOpenLocalFs {
-  inner: LocalFs,
-  open_batch_calls: AtomicUsize,
-  stat_batch_calls: AtomicUsize,
-  read_calls: AtomicUsize,
-  last_inline_limit: AtomicUsize,
-  next_inline_override: Mutex<Option<Vec<u8>>>,
-}
-
-#[cfg(feature = "static-files")]
-impl CountingOpenLocalFs {
-  fn new() -> Self {
-    Self {
-      inner: LocalFs::new(),
-      open_batch_calls: AtomicUsize::new(0),
-      stat_batch_calls: AtomicUsize::new(0),
-      read_calls: AtomicUsize::new(0),
-      last_inline_limit: AtomicUsize::new(usize::MAX),
-      next_inline_override: Mutex::new(None),
-    }
-  }
-  fn reset(&self) {
-    self.open_batch_calls.store(0, Ordering::SeqCst);
-    self.stat_batch_calls.store(0, Ordering::SeqCst);
-    self.read_calls.store(0, Ordering::SeqCst);
-    self.last_inline_limit.store(usize::MAX, Ordering::SeqCst);
-  }
-  fn counts(&self) -> (usize, usize, usize) {
-    (self.open_batch_calls.load(Ordering::SeqCst), self.stat_batch_calls.load(Ordering::SeqCst), self.read_calls.load(Ordering::SeqCst))
-  }
-}
-
-#[cfg(feature = "static-files")]
-impl FsProvider for CountingOpenLocalFs {
-  fn capabilities(&self) -> Capabilities {
-    self.inner.capabilities()
-  }
-  fn supported_ops(&self) -> SupportedOps {
-    self.inner.supported_ops()
-  }
-  fn read(&self, url: Url, opts: ReadOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<ReadResult>> {
-    self.read_calls.fetch_add(1, Ordering::SeqCst);
-    self.inner.read(url, opts, ctx)
-  }
-  fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
-    self.inner.stat(url, follow, ctx)
-  }
-  fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
-    self.inner.realpath(url, ctx)
-  }
-  fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {
-    self.stat_batch_calls.fetch_add(1, Ordering::SeqCst);
-    self.inner.resolve_and_stat_batch(urls, opts, ctx)
-  }
-  fn resolve_and_open_batch(&self, urls: &[Url], opts: StatOptions, inline_limit: usize, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<cordis_fs::ResolveAndOpenResult>>> {
-    self.open_batch_calls.fetch_add(1, Ordering::SeqCst);
-    self.last_inline_limit.store(inline_limit, Ordering::SeqCst);
-    let override_bytes = self.next_inline_override.lock().unwrap().take();
-    let fut = self.inner.resolve_and_open_batch(urls, opts, inline_limit, ctx);
-    Box::pin(async move {
-      let mut out = fut.await;
-      if let Some(bytes) = override_bytes
-        && let Some(Ok(first)) = out.first_mut()
-      {
-        first.body = cordis_fs::OpenedBody::Inline(bytes);
-      }
-      out
-    })
-  }
-}
-
-#[cfg(feature = "static-files")]
 #[tokio::test]
 async fn static_files_single_hop_resolve_and_open_batch_semantics() {
   let small_1k = vec![b'a'; 1024];
   let small_32k = vec![b'b'; 32 * 1024];
   let large_300k: Vec<u8> = (0..(300 * 1024)).map(|i| b'A' + (i % 26) as u8).collect();
-  let provider = Arc::new(CountingOpenLocalFs::new());
+  let provider = Arc::new(HookedLocalFs::new().native_open_batch());
   let tmp = TempDir::new("static-single-hop");
   let (base, root) = (tmp.path(), tmp.path().join("root"));
   write_files(
@@ -2980,10 +2815,10 @@ async fn static_files_single_hop_resolve_and_open_batch_semantics() {
 
   // 1. Inline GET (empty, 1 KiB, 32 KiB): single resolve_and_open_batch hop, zero stat_batch, zero read()
   for (path, expected) in [("/empty.txt", &b""[..]), ("/1k.txt", small_1k.as_slice()), ("/32k.bin", small_32k.as_slice())] {
-    provider.reset();
+    provider.reset_open_counts();
     let r = inject_raw(&server, "GET", path, &[]).await;
     assert_eq!(r.status, 200, "path={path}");
-    assert_eq!(provider.counts(), (1, 0, 0), "path={path} must take exactly 1 open_batch hop and 0 read() hops");
+    assert_eq!(provider.open_counts(), (1, 0, 0), "path={path} must take exactly 1 open_batch hop and 0 read() hops");
     if expected.is_empty() {
       assert!(matches!(r.body, FinalizedBody::Empty));
     } else {
@@ -2992,48 +2827,48 @@ async fn static_files_single_hop_resolve_and_open_batch_semantics() {
   }
 
   // 2. Large streamed GET (> 256 KiB): single resolve_and_open_batch hop, zero read() hops
-  provider.reset();
+  provider.reset_open_counts();
   let large_r = inject_raw(&server, "GET", "/large.bin", &[]).await;
   assert_eq!(large_r.status, 200);
-  assert_eq!(provider.counts(), (1, 0, 0));
+  assert_eq!(provider.open_counts(), (1, 0, 0));
   let FinalizedBody::Stream { stream, content_length } = large_r.body else { panic!("expected stream for large.bin") };
   assert_eq!((content_length, collect_stream(stream.into_inner().unwrap()).await), (Some(large_300k.len() as u64), large_300k.clone()));
-  assert_eq!(provider.counts(), (1, 0, 0));
+  assert_eq!(provider.open_counts(), (1, 0, 0));
 
   // 3. HEAD: inline_limit == 0, zero read() hops
-  provider.reset();
+  provider.reset_open_counts();
   let h = send(&server, TestRequest::head("/large.bin")).await;
   assert_eq!((h.status, h.header("content-length").as_deref(), h.body.is_empty()), (200, Some("307200"), true));
-  assert_eq!(provider.counts(), (1, 0, 0));
-  assert_eq!(provider.last_inline_limit.load(Ordering::SeqCst), 0);
+  assert_eq!(provider.open_counts(), (1, 0, 0));
+  assert_eq!(provider.last_inline_limit(), 0);
 
   // 4. Conditional 304 (If-None-Match & If-Modified-Since): inline_limit == 0, zero read() hops, identical headers
   let etag = h.header("etag").expect("etag");
   let last_mod = h.header("last-modified").expect("last-modified");
   for (hdr_k, hdr_v) in [("if-none-match", etag.as_str()), ("if-modified-since", last_mod.as_str())] {
-    provider.reset();
+    provider.reset_open_counts();
     let r304 = send_get_hdr(&server, "/large.bin", hdr_k, hdr_v).await;
     assert_eq!((r304.status, r304.body.is_empty(), r304.header("etag").as_deref()), (304, true, Some(etag.as_str())));
-    assert_eq!(provider.counts(), (1, 0, 0));
-    assert_eq!(provider.last_inline_limit.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.open_counts(), (1, 0, 0));
+    assert_eq!(provider.last_inline_limit(), 0);
   }
   // Stale conditional GET falls back to read() and returns 200 with full body
-  provider.reset();
+  provider.reset_open_counts();
   let stale = send_get_hdr(&server, "/1k.txt", "if-none-match", "W/\"stale\"").await;
   assert_eq!((stale.status, stale.body.as_slice()), (200, small_1k.as_slice()));
-  assert_eq!(provider.counts(), (1, 0, 1));
+  assert_eq!(provider.open_counts(), (1, 0, 1));
 
   // 5. Inline 206 (small file): sliced directly from OpenedBody::Inline in 1 hop, 0 read() hops
-  provider.reset();
+  provider.reset_open_counts();
   let r206_inline = send_get_hdr(&server, "/1k.txt", "range", "bytes=10-25").await;
   assert_eq!(
     (r206_inline.status, r206_inline.header("content-range").as_deref(), r206_inline.header("content-length").as_deref(), r206_inline.body.as_slice()),
     (206, Some("bytes 10-25/1024"), Some("16"), &small_1k[10..=25])
   );
-  assert_eq!(provider.counts(), (1, 0, 0));
+  assert_eq!(provider.open_counts(), (1, 0, 0));
 
   // 6. Streamed large 206 (small range -> Bytes, large range -> Stream) + 416
-  provider.reset();
+  provider.reset_open_counts();
   let r206_small_on_large = inject_raw(&server, "GET", "/large.bin", &[("range", "bytes=100-115")]).await;
   assert_eq!((r206_small_on_large.status, r206_small_on_large.headers.get("content-range")), (206, Some("bytes 100-115/307200")));
   assert!(matches!(r206_small_on_large.body, FinalizedBody::Bytes(ref b) if b.as_ref() == &large_300k[100..=115]));
@@ -3043,17 +2878,17 @@ async fn static_files_single_hop_resolve_and_open_batch_semantics() {
   let FinalizedBody::Stream { stream, content_length } = r206_large_on_large.body else { panic!("expected stream for large 206") };
   assert_eq!((content_length, collect_stream(stream.into_inner().unwrap()).await), (Some(299_000), large_300k[1000..=299_999].to_vec()));
 
-  provider.reset();
+  provider.reset_open_counts();
   let r416 = send_get_hdr(&server, "/1k.txt", "range", "bytes=2000-2010").await;
   assert_eq!((r416.status, r416.header("content-range").as_deref()), (416, Some("bytes */1024")));
-  assert_eq!(provider.counts(), (1, 0, 0));
+  assert_eq!(provider.open_counts(), (1, 0, 0));
 
   // 7. Precompressed ordering (br > gzip > raw) in 1 hop, 0 read() hops
   for (ae, enc, expected) in [("gzip, br", Some("br"), &b"br-app-bytes"[..]), ("gzip", Some("gzip"), b"gz-app-bytes"), ("identity", None, b"console.log('raw');")] {
-    provider.reset();
+    provider.reset_open_counts();
     let r = send_ae(&server, "/app.js", ae).await;
     assert_eq!((r.status, r.header("content-encoding").as_deref(), r.body.as_slice()), (200, enc, expected));
-    assert_eq!(provider.counts(), (1, 0, 0), "ae={ae}");
+    assert_eq!(provider.open_counts(), (1, 0, 0), "ae={ae}");
   }
 
   // 8. Excluded path & symlink confinement / dotfile rejection discard speculative inline bytes
@@ -3068,11 +2903,11 @@ async fn static_files_single_hop_resolve_and_open_batch_semantics() {
   }
 
   // 9. Concurrent inline size mismatch (TOCTOU) triggers retry and reconciles cleanly
-  provider.reset();
-  *provider.next_inline_override.lock().unwrap() = Some(b"short-stale-snapshot".to_vec());
+  provider.reset_open_counts();
+  provider.set_next_inline_override(b"short-stale-snapshot".to_vec());
   let reconciled = send_get(&server, "/1k.txt").await;
   assert_eq!((reconciled.status, reconciled.body.as_slice()), (200, small_1k.as_slice()));
-  assert_eq!(provider.counts(), (2, 0, 0));
+  assert_eq!(provider.open_counts(), (2, 0, 0));
 
   dispose(&ctx).await;
 }

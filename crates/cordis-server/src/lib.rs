@@ -71,7 +71,7 @@ pub(crate) fn fmt_stack<const N: usize>(val: impl std::fmt::Display, buf: &mut [
 pub use events::*;
 #[cfg(not(target_arch = "wasm32"))]
 pub use extract::Handler;
-pub use extract::{Extension, Form, FromRequest, FromRequestParts, Path, Query, State};
+pub use extract::{Extension, Form, FromRequest, FromRequestParts, MatchedPath, Path, Query, State};
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 pub use http::compression;
 #[cfg(not(target_arch = "wasm32"))]

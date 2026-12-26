@@ -1,6 +1,10 @@
 #![allow(dead_code)]
 
+#[cfg(feature = "static-files")]
+use std::collections::VecDeque;
 use std::path::Path;
+#[cfg(feature = "static-files")]
+use std::path::PathBuf;
 #[cfg(feature = "static-files")]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,7 +15,8 @@ use bytes::Bytes;
 use cordis_core::{AsyncCascadeMode, AsyncNext, Context, CoreError, Disposable, EventKey};
 #[cfg(feature = "static-files")]
 use cordis_fs::{
-  BoxFuture, Capabilities, Fs, FsError, FsErrorCode, FsProvider, FsResult, LocalFs, OpContext, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps,
+  BoxFuture, Capabilities, Fs, FsError, FsErrorCode, FsProvider, FsResult, LocalFs, OpContext, OpenedBody, ReadOptions, ReadResult, RealpathResult, ResolveAndOpenResult, ResolveAndStatResult,
+  StatOptions, Stats, SupportedOps,
 };
 #[cfg(feature = "tls")]
 use cordis_http::{HttpTlsConfig, build_rustls_client_config};
@@ -40,15 +45,32 @@ use tokio::sync::mpsc;
 use url::Url;
 
 #[cfg(feature = "static-files")]
+#[derive(Clone)]
+pub enum ReadAction {
+  Overwrite(Vec<u8>),
+  StreamChunks(Vec<Vec<u8>>),
+  VersionMismatch,
+}
+
+#[cfg(feature = "static-files")]
 pub struct HookedLocalFs {
   inner: LocalFs,
   root_url: Option<String>,
+  target: Option<PathBuf>,
+  denied_suffix: Option<String>,
   read_calls: Arc<AtomicUsize>,
   root_realpath_calls: Arc<AtomicUsize>,
   resolve_and_stat_calls: Arc<AtomicUsize>,
+  stat_batch_calls: Arc<AtomicUsize>,
+  open_batch_calls: Arc<AtomicUsize>,
+  last_inline_limit: Arc<AtomicUsize>,
+  next_inline_override: Arc<Mutex<Option<Vec<u8>>>>,
   resolve_batches: Arc<Mutex<Vec<Vec<String>>>>,
   fail_first_root_realpath: Arc<AtomicBool>,
   fail_non_root_realpath: bool,
+  strip_version: Arc<AtomicBool>,
+  actions: Arc<Mutex<VecDeque<ReadAction>>>,
+  native_open_batch: bool,
 }
 
 #[cfg(feature = "static-files")]
@@ -57,16 +79,37 @@ impl HookedLocalFs {
     Self {
       inner: LocalFs::new(),
       root_url: None,
+      target: None,
+      denied_suffix: None,
       read_calls: Arc::new(AtomicUsize::new(0)),
       root_realpath_calls: Arc::new(AtomicUsize::new(0)),
       resolve_and_stat_calls: Arc::new(AtomicUsize::new(0)),
+      stat_batch_calls: Arc::new(AtomicUsize::new(0)),
+      open_batch_calls: Arc::new(AtomicUsize::new(0)),
+      last_inline_limit: Arc::new(AtomicUsize::new(usize::MAX)),
+      next_inline_override: Arc::new(Mutex::new(None)),
       resolve_batches: Arc::new(Mutex::new(Vec::new())),
       fail_first_root_realpath: Arc::new(AtomicBool::new(false)),
       fail_non_root_realpath: false,
+      strip_version: Arc::new(AtomicBool::new(false)),
+      actions: Arc::new(Mutex::new(VecDeque::new())),
+      native_open_batch: false,
     }
   }
   pub fn with_root_dir(mut self, root: &Path) -> Self {
     self.root_url = Some(Url::from_directory_path(root).expect("valid root directory path").as_str().trim_end_matches('/').to_owned());
+    self
+  }
+  pub fn with_target(mut self, target: PathBuf) -> Self {
+    self.target = Some(target);
+    self
+  }
+  pub fn deny_suffix(mut self, suffix: impl Into<String>) -> Self {
+    self.denied_suffix = Some(suffix.into());
+    self
+  }
+  pub fn native_open_batch(mut self) -> Self {
+    self.native_open_batch = true;
     self
   }
   pub fn fail_first_root_realpath(self) -> Self {
@@ -76,6 +119,26 @@ impl HookedLocalFs {
   pub fn fail_non_root_realpath(mut self) -> Self {
     self.fail_non_root_realpath = true;
     self
+  }
+  pub fn set_script(&self, strip_version: bool, actions: Vec<ReadAction>) {
+    self.strip_version.store(strip_version, Ordering::SeqCst);
+    self.read_calls.store(0, Ordering::SeqCst);
+    *self.actions.lock().unwrap() = actions.into();
+  }
+  pub fn reset_open_counts(&self) {
+    self.open_batch_calls.store(0, Ordering::SeqCst);
+    self.stat_batch_calls.store(0, Ordering::SeqCst);
+    self.read_calls.store(0, Ordering::SeqCst);
+    self.last_inline_limit.store(usize::MAX, Ordering::SeqCst);
+  }
+  pub fn open_counts(&self) -> (usize, usize, usize) {
+    (self.open_batch_calls.load(Ordering::SeqCst), self.stat_batch_calls.load(Ordering::SeqCst), self.read_calls.load(Ordering::SeqCst))
+  }
+  pub fn last_inline_limit(&self) -> usize {
+    self.last_inline_limit.load(Ordering::SeqCst)
+  }
+  pub fn set_next_inline_override(&self, bytes: Vec<u8>) {
+    *self.next_inline_override.lock().unwrap() = Some(bytes);
   }
   pub fn read_calls(&self) -> usize {
     self.read_calls.load(Ordering::SeqCst)
@@ -95,6 +158,15 @@ impl HookedLocalFs {
   fn is_root(&self, url: &Url) -> bool {
     self.root_url.as_deref().is_some_and(|root| url.as_str().trim_end_matches('/') == root)
   }
+  fn is_denied(&self, url: &Url) -> bool {
+    self.denied_suffix.as_deref().is_some_and(|suffix| url.path().ends_with(suffix))
+  }
+  fn maybe_strip(&self, mut s: Stats) -> Stats {
+    if self.strip_version.load(Ordering::SeqCst) {
+      s.version = None;
+    }
+    s
+  }
 }
 
 #[cfg(feature = "static-files")]
@@ -107,10 +179,21 @@ impl FsProvider for HookedLocalFs {
   }
   fn read(&self, url: Url, opts: ReadOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<ReadResult>> {
     self.read_calls.fetch_add(1, Ordering::SeqCst);
-    self.inner.read(url, opts, ctx)
+    match self.actions.lock().unwrap().pop_front() {
+      Some(ReadAction::VersionMismatch) => Box::pin(async move { Err(FsError::new(FsErrorCode::VersionMismatch, Some(url), "injected version mismatch")) }),
+      Some(ReadAction::Overwrite(data)) => {
+        if let Some(ref target) = self.target {
+          std::fs::write(target, data).expect("mutate fixture file");
+        }
+        self.inner.read(url, opts, ctx)
+      }
+      Some(ReadAction::StreamChunks(chunks)) => Box::pin(async move { Ok(ReadResult { stream: Box::pin(futures_util::stream::iter(chunks.into_iter().map(Ok))), version: None }) }),
+      None => self.inner.read(url, opts, ctx),
+    }
   }
   fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
-    self.inner.stat(url, follow, ctx)
+    let fut = self.inner.stat(url, follow, ctx);
+    Box::pin(async move { fut.await.map(|s| self.maybe_strip(s)) })
   }
   fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
     if self.is_root(&url) {
@@ -127,24 +210,74 @@ impl FsProvider for HookedLocalFs {
   }
   fn resolve_and_stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
     self.resolve_and_stat_calls.fetch_add(1, Ordering::Relaxed);
+    if self.is_denied(&url) {
+      return Box::pin(async move { Err(FsError::new(FsErrorCode::PermissionDenied, Some(url), "denied direct target")) });
+    }
     if self.fail_non_root_realpath && !self.is_root(&url) {
       return Box::pin(async move { Err(FsError::not_supported(Some(url), "no realpath")) });
     }
-    self.inner.resolve_and_stat(url, follow, ctx)
+    let fut = self.inner.resolve_and_stat(url, follow, ctx);
+    Box::pin(async move {
+      fut.await.map(|mut r| {
+        r.stats = self.maybe_strip(r.stats);
+        r
+      })
+    })
   }
   fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {
+    self.stat_batch_calls.fetch_add(1, Ordering::SeqCst);
     self.resolve_batches.lock().unwrap().push(urls.iter().map(|u| u.as_str().to_owned()).collect());
-    if self.fail_non_root_realpath {
+    if self.fail_non_root_realpath || self.denied_suffix.is_some() {
       let (owned, ctx) = (urls.to_vec(), ctx.clone());
       return Box::pin(async move {
         let mut out = Vec::with_capacity(owned.len());
         for url in owned {
-          out.push(if self.is_root(&url) { self.inner.resolve_and_stat(url, opts.follow, &ctx).await } else { Err(FsError::not_supported(Some(url), "no realpath")) });
+          out.push(if self.is_denied(&url) {
+            Err(FsError::new(FsErrorCode::PermissionDenied, Some(url), "denied direct target"))
+          } else if self.fail_non_root_realpath && !self.is_root(&url) {
+            Err(FsError::not_supported(Some(url), "no realpath"))
+          } else {
+            self.inner.resolve_and_stat(url, opts.follow, &ctx).await.map(|mut r| {
+              r.stats = self.maybe_strip(r.stats);
+              r
+            })
+          });
         }
         out
       });
     }
-    self.inner.resolve_and_stat_batch(urls, opts, ctx)
+    let fut = self.inner.resolve_and_stat_batch(urls, opts, ctx);
+    Box::pin(async move {
+      fut
+        .await
+        .into_iter()
+        .map(|res| {
+          res.map(|mut r| {
+            r.stats = self.maybe_strip(r.stats);
+            r
+          })
+        })
+        .collect()
+    })
+  }
+  fn resolve_and_open_batch(&self, urls: &[Url], opts: StatOptions, inline_limit: usize, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndOpenResult>>> {
+    if !self.native_open_batch {
+      let fut = self.resolve_and_stat_batch(urls, opts, ctx);
+      return Box::pin(async move { fut.await.into_iter().map(|r| r.map(|rs| ResolveAndOpenResult { url: rs.url, stats: rs.stats, body: OpenedBody::None })).collect() });
+    }
+    self.open_batch_calls.fetch_add(1, Ordering::SeqCst);
+    self.last_inline_limit.store(inline_limit, Ordering::SeqCst);
+    let override_bytes = self.next_inline_override.lock().unwrap().take();
+    let fut = self.inner.resolve_and_open_batch(urls, opts, inline_limit, ctx);
+    Box::pin(async move {
+      let mut out = fut.await;
+      if let Some(bytes) = override_bytes
+        && let Some(Ok(first)) = out.first_mut()
+      {
+        first.body = OpenedBody::Inline(bytes);
+      }
+      out
+    })
   }
 }
 

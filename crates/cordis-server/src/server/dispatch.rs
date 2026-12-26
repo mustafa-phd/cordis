@@ -398,7 +398,12 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchS
       req.set_body_limit(entry.0.options.body_limit.unwrap_or(state.config.body_limit));
       #[cfg(feature = "compression")]
       req.set_request_decompression(entry.0.options.request_decompression);
-      if has_route_check && route_bailed(state, req.clone(), &entry.0) { None } else { invoke_route_entry(state, entry, req, res, noop_next(), dl).await? }
+      if has_route_check && route_bailed(state, req.clone(), &entry.0) {
+        None
+      } else {
+        req.set_matched_route(&entry.0);
+        invoke_route_entry(state, entry, req, res, noop_next(), dl).await?
+      }
     }
     RouteLookup::Matched(matched) => {
       let owned = matched.into_iter().map(|(id, e, p)| (id, Arc::clone(e), p)).collect();
@@ -476,7 +481,11 @@ async fn dispatch_http_request(state: &Arc<ServerState>, snap: &Arc<DispatchSnap
     let out = if hooks.middlewares.is_empty() {
       dispatch_route_and_fallbacks(state, snap, req, res, &dl).await?
     } else {
-      let chain = run_global_mw_chain(Arc::clone(state), Arc::clone(snap), req.clone(), res.clone(), dl.clone());
+      let (st, sn, dl_c) = (Arc::clone(state), Arc::clone(snap), dl.clone());
+      let chain = super::run_mw_chain(Arc::clone(&hooks.middlewares), req.clone(), res.clone(), move |req, res| {
+        let (st, sn, dl) = (Arc::clone(&st), Arc::clone(&sn), dl_c.clone());
+        Box::pin(async move { dispatch_route_and_fallbacks(&st, &sn, &req, &res, &dl).await })
+      });
       if dl.state.is_none() { with_lazy_deadline(dl.timeout_ms, &mut dl.base, chain).await? } else { with_pausable_deadline(&dl, chain).await? }
     };
     if let Some(data) = out {
@@ -488,25 +497,6 @@ async fn dispatch_http_request(state: &Arc<ServerState>, snap: &Arc<DispatchSnap
     with_dl(&mut dl, run_on_send_hooks(&hooks.on_send, req, res)).await?;
   }
   Ok(())
-}
-
-struct GlobalMwCtx {
-  state: Arc<ServerState>,
-  snap: Arc<DispatchSnapshot>,
-  req: Request,
-  res: Response,
-  dl: RequestDeadline,
-}
-fn run_global_mw_step(ctx: Arc<GlobalMwCtx>, idx: usize) -> RouteOut {
-  if let Some(mw) = ctx.snap.global_hooks.middlewares.get(idx) {
-    let next_ctx = Arc::clone(&ctx);
-    mw(ctx.req.clone(), ctx.res.clone(), Arc::new(move || run_global_mw_step(Arc::clone(&next_ctx), idx + 1)))
-  } else {
-    Box::pin(async move { dispatch_route_and_fallbacks(&ctx.state, &ctx.snap, &ctx.req, &ctx.res, &ctx.dl).await })
-  }
-}
-fn run_global_mw_chain(state: Arc<ServerState>, snap: Arc<DispatchSnapshot>, req: Request, res: Response, dl: RequestDeadline) -> RouteOut {
-  run_global_mw_step(Arc::new(GlobalMwCtx { state, snap, req, res, dl }), 0)
 }
 
 fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
@@ -526,7 +516,11 @@ fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
       let n = Arc::clone(&ctx);
       Arc::new(move || run_chain(Arc::clone(&n), idx + 1))
     };
-    invoke_route_entry(state, entry, req, res, next, dl).await
+    let result = invoke_route_entry(state, entry, req.with_step_route(Arc::clone(&entry.0)), res, next, dl).await;
+    if result.is_err() || matches!(result, Ok(Some(_))) || res.is_finalized() {
+      ctx.1.set_matched_route(&entry.0);
+    }
+    result
   })
 }
 

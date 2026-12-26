@@ -1087,6 +1087,17 @@ impl<E> CompiledRouteTable<E> {
       });
     }
   }
+  #[inline]
+  fn lookup_other_methods<'s>(other_mask: u16, has_route_check: bool, collect: impl FnOnce() -> Vec<MatchedEntry<'s, E>>) -> RouteLookup<'s, E> {
+    if other_mask == 0 {
+      RouteLookup::NotFound
+    } else if !has_route_check && (other_mask & M_CUSTOM) == 0 {
+      RouteLookup::MethodNotAllowed(format_allow_header_from_mask(other_mask))
+    } else {
+      let list = collect();
+      if list.is_empty() { RouteLookup::NotFound } else { RouteLookup::OtherMethods(list) }
+    }
+  }
   pub(crate) fn lookup<'s>(&'s self, method: &str, path: &str, has_route_check: bool) -> RouteLookup<'s, E> {
     let req_mask = request_match_mask(method);
     let exact_hit = self.lookup_exact(path);
@@ -1122,15 +1133,9 @@ impl<E> CompiledRouteTable<E> {
           }
         }
       }
-      let other_mask = ex.mask & !M_ALL;
-      if other_mask == 0 {
-        return RouteLookup::NotFound;
-      }
-      if !has_route_check && (other_mask & M_CUSTOM) == 0 {
-        return RouteLookup::MethodNotAllowed(format_allow_header_from_mask(other_mask));
-      }
-      let list: Vec<_> = ex.routes.iter().filter(|r| r.method_mask != M_ALL && !method_matches(r.method_mask, &r.method, req_mask, method)).map(|r| (r.id, &r.entry, None)).collect();
-      return if list.is_empty() { RouteLookup::NotFound } else { RouteLookup::OtherMethods(list) };
+      return Self::lookup_other_methods(ex.mask & !M_ALL, has_route_check, || {
+        ex.routes.iter().filter(|r| r.method_mask != M_ALL && !method_matches(r.method_mask, &r.method, req_mask, method)).map(|r| (r.id, &r.entry, None)).collect()
+      });
     }
     let trimmed = trim_path_slashes(path);
     let (mut cap, mut first, mut multi): (_, Option<(u64, &'s E, Option<MatchedParams>)>, _) = (ParamCap::new(), None, Vec::new());
@@ -1169,11 +1174,7 @@ impl<E> CompiledRouteTable<E> {
       cap.clear();
       self.dynamic_root.visit(trimmed, !M_ALL, &mut cap, &mut |r, _, _| other_mask |= r.method_mask & !M_ALL);
     }
-    if other_mask == 0 {
-      RouteLookup::NotFound
-    } else if !has_route_check && (other_mask & M_CUSTOM) == 0 {
-      RouteLookup::MethodNotAllowed(format_allow_header_from_mask(other_mask))
-    } else {
+    Self::lookup_other_methods(other_mask, has_route_check, || {
       let mut list = Vec::new();
       self.visit_matching(
         exact_hit,
@@ -1187,8 +1188,8 @@ impl<E> CompiledRouteTable<E> {
         list.sort_by_key(|x| x.0);
         list.dedup_by_key(|x| x.0);
       }
-      if list.is_empty() { RouteLookup::NotFound } else { RouteLookup::OtherMethods(list) }
-    }
+      list
+    })
   }
 }
 

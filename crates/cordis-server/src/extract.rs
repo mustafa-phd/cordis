@@ -1,3 +1,5 @@
+use crate::protocol::RouteDescriptor;
+use crate::request::descriptor_full_pattern;
 #[cfg(feature = "json")]
 use crate::response::Json;
 use crate::response::Postcard;
@@ -8,6 +10,7 @@ use bytes::Bytes;
 #[cfg(not(target_arch = "wasm32"))]
 use futures_util::future::BoxFuture;
 use serde::de::DeserializeOwned;
+use std::fmt;
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -41,6 +44,53 @@ pub struct Extension<T>(pub Arc<T>);
 /// Deserialized `application/x-www-form-urlencoded` request body (`Request::form_as`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Form<T>(pub T);
+
+/// Matched router pattern for the current request (`Request::matched_route`).
+#[derive(Clone)]
+pub struct MatchedPath(Arc<RouteDescriptor>);
+
+impl MatchedPath {
+  #[inline]
+  pub fn as_str(&self) -> &str {
+    descriptor_full_pattern(&self.0)
+  }
+}
+
+impl Deref for MatchedPath {
+  type Target = str;
+  #[inline]
+  fn deref(&self) -> &Self::Target {
+    self.as_str()
+  }
+}
+
+impl AsRef<str> for MatchedPath {
+  #[inline]
+  fn as_ref(&self) -> &str {
+    self.as_str()
+  }
+}
+
+impl fmt::Debug for MatchedPath {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_tuple("MatchedPath").field(&self.as_str()).finish()
+  }
+}
+
+impl fmt::Display for MatchedPath {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(self.as_str())
+  }
+}
+
+impl PartialEq for MatchedPath {
+  #[inline]
+  fn eq(&self, other: &Self) -> bool {
+    self.as_str() == other.as_str()
+  }
+}
+
+impl Eq for MatchedPath {}
 
 macro_rules! impl_wrapper_deref {
   ($($ty:ident),* $(,)?) => {
@@ -116,6 +166,13 @@ impl FromRequestParts for Headers {
   #[inline]
   fn from_request_parts(req: &Request) -> Res<Self> {
     Ok(req.headers().clone())
+  }
+}
+
+impl FromRequestParts for MatchedPath {
+  #[inline]
+  fn from_request_parts(req: &Request) -> Res<Self> {
+    req.matched_route_descriptor().map(Self).ok_or_else(|| ServerError::internal("missing matched route path"))
   }
 }
 
