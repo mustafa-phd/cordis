@@ -5,15 +5,10 @@ use crate::{
   response::{ErrorMode, RenderOptions, ResponseMeta, await_timeout},
   sanitize::StrSanitizeExt,
 };
+use cordis_integrity::InlineMap;
 use futures_util::future::{BoxFuture, join_all};
 use serde::{Deserialize, Serialize};
-use std::{
-  borrow::Cow,
-  collections::{HashMap, hash_map::Entry},
-  future::Future,
-  hash::Hash,
-  prelude::v1::*,
-};
+use std::{borrow::Cow, future::Future, prelude::v1::*};
 
 pub const MAX_HEAD_COLLECT_DEPTH: usize = 64;
 pub const DEFAULT_MAX_HEAD_ELEMENTS: usize = 256;
@@ -111,19 +106,16 @@ fn html_node_to_link_header(node: &Html) -> Option<String> {
 }
 
 #[derive(Default)]
-pub(crate) struct SmallStringSet(SmallMap<String, ()>);
+pub(crate) struct SmallStringSet(Option<Box<InlineMap<String, ()>>>);
 
 impl SmallStringSet {
   #[inline]
   fn contains(&self, s: &str) -> bool {
-    match &self.0 {
-      SmallMap::Small(entries) => entries.iter().any(|(ek, _)| ek.as_str() == s),
-      SmallMap::Large(m) => m.contains_key(s),
-    }
+    self.0.as_deref().is_some_and(|m| m.contains_key(s))
   }
   #[inline]
   fn insert(&mut self, s: String) -> bool {
-    self.0.insert_if_absent(s, ())
+    self.0.get_or_insert_with(Default::default).insert_if_absent(s, ())
   }
 }
 
@@ -159,73 +151,10 @@ pub(crate) fn collect_link_headers_from_nodes(nodes: &[Html], seen: &mut SmallSt
   }
 }
 
-const HEAD_SMALL_CAP: usize = 16;
-
-enum SmallMap<K, V> {
-  Small(Vec<(K, V)>),
-  Large(HashMap<K, V>),
-}
-
-impl<K, V> Default for SmallMap<K, V> {
-  fn default() -> Self {
-    Self::Small(Vec::new())
-  }
-}
-
-impl<K: Eq + Hash, V> SmallMap<K, V> {
-  fn get(&self, k: &K) -> Option<&V> {
-    match self {
-      Self::Small(entries) => entries.iter().find_map(|(ek, ev)| (ek == k).then_some(ev)),
-      Self::Large(m) => m.get(k),
-    }
-  }
-  fn insert_if_absent(&mut self, k: K, v: V) -> bool {
-    match self {
-      Self::Small(entries) => {
-        if entries.iter().any(|(ek, _)| ek == &k) {
-          return false;
-        }
-        if entries.len() < HEAD_SMALL_CAP {
-          entries.push((k, v));
-          return true;
-        }
-        let mut m = HashMap::with_capacity(entries.len() * 2);
-        for (ek, ev) in entries.drain(..) {
-          m.insert(ek, ev);
-        }
-        m.insert(k, v);
-        *self = Self::Large(m);
-        true
-      }
-      Self::Large(m) => match m.entry(k) {
-        Entry::Occupied(_) => false,
-        Entry::Vacant(e) => {
-          e.insert(v);
-          true
-        }
-      },
-    }
-  }
-  fn for_each(self, mut f: impl FnMut(K, V)) {
-    match self {
-      Self::Small(entries) => {
-        for (k, v) in entries {
-          f(k, v);
-        }
-      }
-      Self::Large(m) => {
-        for (k, v) in m {
-          f(k, v);
-        }
-      }
-    }
-  }
-}
-
 #[derive(Default)]
 pub(crate) struct AttrCollector {
   entries: Attrs,
-  index: SmallMap<Cow<'static, str>, usize>,
+  index: Option<Box<InlineMap<Cow<'static, str>, usize>>>,
 }
 
 pub(crate) trait AttrCollectorOps {
@@ -251,7 +180,7 @@ impl AttrCollectorOps for AttrCollector {
   }
   fn push(&mut self, k: Cow<'static, str>, v: Cow<'static, str>) {
     let key = cow_lower(k);
-    if let Some(&idx) = self.index.get(&key) {
+    if let Some(&idx) = self.index.as_deref().and_then(|m| m.get(&key)) {
       if key.as_ref() == "class" {
         if !v.is_empty() {
           let cur = &mut self.entries[idx].1;
@@ -272,7 +201,7 @@ impl AttrCollectorOps for AttrCollector {
       return;
     }
     let idx = self.entries.len();
-    self.index.insert_if_absent(key.clone(), idx);
+    self.index.get_or_insert_with(Default::default).insert_if_absent(key.clone(), idx);
     self.entries.push((key, v));
   }
   fn extend_attrs(&mut self, attrs: impl IntoIterator<Item = (Cow<'static, str>, Cow<'static, str>)>) {
@@ -283,18 +212,18 @@ impl AttrCollectorOps for AttrCollector {
 }
 
 #[derive(Default)]
-pub(crate) struct HeadKeySet(SmallMap<HeadKey, ()>);
+pub(crate) struct HeadKeySet(Option<Box<InlineMap<HeadKey, ()>>>);
 
 impl HeadKeySet {
   fn insert(&mut self, k: HeadKey) -> bool {
-    self.0.insert_if_absent(k, ())
+    self.0.get_or_insert_with(Default::default).insert_if_absent(k, ())
   }
 }
 
 #[derive(Default)]
 pub(crate) struct HeadCollector {
   nodes: Vec<Html>,
-  keys: SmallMap<HeadKey, usize>,
+  keys: Option<Box<InlineMap<HeadKey, usize>>>,
   html_attrs: AttrCollector,
   body_attrs: AttrCollector,
 }
@@ -360,11 +289,13 @@ impl HeadCollectorOps for HeadCollector {
     self.retain_new(keys, em)
   }
   fn record_keys(self, em: &mut HeadKeySet, keys: &mut HeadKeySet) {
-    self.keys.for_each(|k, _| {
-      if keys.insert(k.clone()) && k.emit_once() {
-        em.insert(k);
-      }
-    });
+    if let Some(map) = self.keys {
+      map.for_each(|k, _| {
+        if keys.insert(k.clone()) && k.emit_once() {
+          em.insert(k);
+        }
+      });
+    }
   }
   fn filter_emit_once(self, em: &mut HeadKeySet) -> Vec<Html> {
     self.retain_by(|k| !k.emit_once() || em.insert(k))
@@ -397,7 +328,7 @@ impl HeadCollector {
     match head_key(&n) {
       None => self.nodes.push(n),
       Some(k) => {
-        if self.keys.insert_if_absent(k, self.nodes.len()) {
+        if self.keys.get_or_insert_with(Default::default).insert_if_absent(k, self.nodes.len()) {
           self.nodes.push(n);
         }
       }
@@ -425,11 +356,13 @@ impl HeadCollector {
   }
   fn retain_by(mut self, mut keep: impl FnMut(HeadKey) -> bool) -> Vec<Html> {
     let mut drop_idx: Option<Vec<bool>> = None;
-    self.keys.for_each(|k, i| {
-      if !keep(k) {
-        drop_idx.get_or_insert_with(|| vec![false; self.nodes.len()])[i] = true;
-      }
-    });
+    if let Some(map) = self.keys {
+      map.for_each(|k, i| {
+        if !keep(k) {
+          drop_idx.get_or_insert_with(|| vec![false; self.nodes.len()])[i] = true;
+        }
+      });
+    }
     if let Some(drop_idx) = drop_idx {
       let mut it = drop_idx.into_iter();
       self.nodes.retain(|_| !it.next().unwrap_or(false));

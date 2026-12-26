@@ -4,8 +4,8 @@ use crate::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use cordis_integrity::InlineMap;
 use std::{
-  collections::HashMap,
   fmt,
   future::Future,
   prelude::v1::*,
@@ -109,79 +109,34 @@ pub enum StreamingMode {
 }
 
 type HeaderEntry = (u64, bool, String, String);
+type HeaderBucket = (usize, Vec<HeaderEntry>);
 
-const HEADER_SMALL_CAP: usize = 16;
-
-#[derive(Clone)]
-enum HeaderStore {
-  Small(Vec<(String, usize, Vec<HeaderEntry>)>),
-  Large(HashMap<String, (usize, Vec<HeaderEntry>)>),
-}
-
-impl Default for HeaderStore {
-  fn default() -> Self {
-    Self::Small(Vec::new())
-  }
-}
+#[derive(Clone, Default)]
+struct HeaderStore(Option<Box<InlineMap<String, HeaderBucket>>>);
 
 impl HeaderStore {
   fn get(&self, k: &str) -> Option<(usize, usize)> {
-    match self {
-      Self::Small(v) => v.iter().find(|(ek, _, _)| ek.as_str() == k).map(|(_, b, entries)| (*b, entries.len())),
-      Self::Large(m) => m.get(k).map(|(b, entries)| (*b, entries.len())),
-    }
+    self.0.as_deref().and_then(|m| m.get(k)).map(|(b, entries)| (*b, entries.len()))
   }
   fn upsert(&mut self, low_key: &str, entry_bytes: usize, seq: u64, name: String, value: String, replace: bool) {
     let entry = (seq, replace, name, value);
-    match self {
-      Self::Small(v) => {
-        if let Some((_, bts, entries)) = v.iter_mut().find(|(ek, _, _)| ek.as_str() == low_key) {
-          if replace {
-            entries.clear();
-            *bts = entry_bytes;
-          } else {
-            *bts = bts.saturating_add(entry_bytes);
-          }
-          entries.push(entry);
-          return;
-        }
-        if v.len() < HEADER_SMALL_CAP {
-          v.push((low_key.to_owned(), entry_bytes, vec![entry]));
-          return;
-        }
-        let mut m = HashMap::with_capacity(v.len() * 2);
-        for (ek, bts, entries) in v.drain(..) {
-          m.insert(ek, (bts, entries));
-        }
-        m.insert(low_key.to_owned(), (entry_bytes, vec![entry]));
-        *self = Self::Large(m);
+    let map = self.0.get_or_insert_with(Default::default);
+    if let Some((bts, entries)) = map.get_mut(low_key) {
+      if replace {
+        entries.clear();
+        *bts = entry_bytes;
+      } else {
+        *bts = bts.saturating_add(entry_bytes);
       }
-      Self::Large(m) => {
-        if let Some((bts, entries)) = m.get_mut(low_key) {
-          if replace {
-            entries.clear();
-            *bts = entry_bytes;
-          } else {
-            *bts = bts.saturating_add(entry_bytes);
-          }
-          entries.push(entry);
-        } else {
-          m.insert(low_key.to_owned(), (entry_bytes, vec![entry]));
-        }
-      }
+      entries.push(entry);
+    } else {
+      map.insert(low_key.to_owned(), (entry_bytes, vec![entry]));
     }
   }
   fn extend_entries<'a>(&'a self, dst: &mut Vec<&'a HeaderEntry>) {
-    match self {
-      Self::Small(v) => {
-        for (_, _, entries) in v {
-          dst.extend(entries.iter());
-        }
-      }
-      Self::Large(m) => {
-        for (_, entries) in m.values() {
-          dst.extend(entries.iter());
-        }
+    if let Some(map) = self.0.as_deref() {
+      for (_, entries) in map.values() {
+        dst.extend(entries.iter());
       }
     }
   }
