@@ -134,20 +134,21 @@ impl LedgerTileStore {
           for level in 0..=MAX_TILE_LEVEL {
             let global_idx = seq >> (8 * u32::from(level));
             let (tile_idx, off, lvl) = (global_idx >> 8, (global_idx & 0xFF) as usize, usize::from(level));
-            let cached = active.get(lvl).and_then(Option::as_ref).is_some_and(|at| at.index == tile_idx && at.hashes.len() == off);
-            let mut at = if cached && let Some(Some(at)) = active.get_mut(lvl).map(Option::take) {
-              at
-            } else {
-              let hashes = if off == 0 {
-                Vec::with_capacity(TILE_WIDTH)
-              } else {
-                let mut loaded = store
-                  .read_tile(level, tile_idx, off)?
-                  .ok_or_else(|| IntegrityError::Io { path: format_tile_path("", level, tile_idx, off).unwrap_or_default(), message: "missing partial tile in attached tile store".into() })?;
-                loaded.reserve(TILE_WIDTH.saturating_sub(loaded.len()));
-                loaded
-              };
-              ActiveTile { index: tile_idx, hashes }
+            let taken = active.get_mut(lvl).and_then(|s| s.take_if(|at| at.index == tile_idx && at.hashes.len() == off));
+            let cached = taken.is_some();
+            let mut at = match taken {
+              Some(at) => at,
+              None => {
+                let mut hashes = if off == 0 {
+                  Vec::with_capacity(TILE_WIDTH)
+                } else {
+                  store
+                    .read_tile(level, tile_idx, off)?
+                    .ok_or_else(|| IntegrityError::Io { path: format_tile_path("", level, tile_idx, off).unwrap_or_default(), message: "missing partial tile in attached tile store".into() })?
+                };
+                hashes.reserve(TILE_WIDTH.saturating_sub(hashes.len()));
+                ActiveTile { index: tile_idx, hashes }
+              }
             };
             at.hashes.push(cur);
             let completed = at.hashes.len() == TILE_WIDTH;
@@ -161,31 +162,23 @@ impl LedgerTileStore {
           }
           Ok(())
         })();
-        let write_res = prep_res.and_then(|()| {
-          let batch: Vec<TileWrite<'_>> = prepared.iter().rev().map(|(lvl, at, _)| TileWrite { level: *lvl, index: at.index, hashes: &at.hashes }).collect();
+        let res = prep_res.and_then(|()| {
+          let batch: Vec<TileWrite<'_>> = prepared.iter().rev().map(|(l, at, _)| TileWrite { level: *l, index: at.index, hashes: &at.hashes }).collect();
           store.write_tiles(&batch)
         });
-        match write_res {
-          Ok(()) => {
-            for (lvl_u8, at, _) in prepared {
-              let lvl = usize::from(lvl_u8);
-              if active.len() <= lvl {
-                active.resize_with(lvl + 1, || None);
-              }
-              active[lvl] = (at.hashes.len() != TILE_WIDTH).then_some(at);
+        for (lvl_u8, mut at, cached) in prepared {
+          let lvl = usize::from(lvl_u8);
+          if res.is_ok() {
+            if active.len() <= lvl {
+              active.resize_with(lvl + 1, || None);
             }
-            Ok(())
-          }
-          Err(err) => {
-            for (lvl_u8, mut at, cached) in prepared {
-              if cached && let Some(slot) = active.get_mut(usize::from(lvl_u8)) {
-                at.hashes.pop();
-                *slot = Some(at);
-              }
-            }
-            Err(err)
+            active[lvl] = (at.hashes.len() != TILE_WIDTH).then_some(at);
+          } else if cached && let Some(slot) = active.get_mut(lvl) {
+            at.hashes.pop();
+            *slot = Some(at);
           }
         }
+        res
       }
     }
   }

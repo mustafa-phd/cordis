@@ -8,7 +8,7 @@ use crate::error::{IntegrityError, check_digest, check_version, de_bounded_str, 
 use crate::hash::{Blake3Hash, StackBlake3Hasher};
 use crate::ledger::IntegrityLedger;
 use crate::merkle::{MerkleConsistencyProof, MerkleInclusionProof};
-use crate::pqc::{MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, current_unix_secs};
+use crate::pqc::{ML_DSA_65_SIGNATURE_LEN, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, current_unix_secs};
 use crate::trust_store::{KeyRoles, TrustStore};
 
 pub const LEDGER_CHECKPOINT_VERSION: u16 = 1;
@@ -37,18 +37,12 @@ fn encode_base64_standard(bytes: &[u8]) -> String {
   let (chunks, rem) = bytes.as_chunks::<3>();
   for &[a, b, c] in chunks {
     let n = (u32::from(a) << 16) | (u32::from(b) << 8) | u32::from(c);
-    out.extend_from_slice(&[B64_ENC[((n >> 18) & 63) as usize], B64_ENC[((n >> 12) & 63) as usize], B64_ENC[((n >> 6) & 63) as usize], B64_ENC[(n & 63) as usize]]);
+    out.extend_from_slice(&[B64_ENC[(n >> 18) as usize], B64_ENC[((n >> 12) & 63) as usize], B64_ENC[((n >> 6) & 63) as usize], B64_ENC[(n & 63) as usize]]);
   }
-  match rem {
-    [a] => {
-      let n = u32::from(*a) << 16;
-      out.extend_from_slice(&[B64_ENC[((n >> 18) & 63) as usize], B64_ENC[((n >> 12) & 63) as usize], b'=', b'=']);
-    }
-    [a, b] => {
-      let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
-      out.extend_from_slice(&[B64_ENC[((n >> 18) & 63) as usize], B64_ENC[((n >> 12) & 63) as usize], B64_ENC[((n >> 6) & 63) as usize], b'=']);
-    }
-    _ => {}
+  if !rem.is_empty() {
+    let (a, b) = (u32::from(rem[0]), u32::from(*rem.get(1).unwrap_or(&0)));
+    let n = (a << 16) | (b << 8);
+    out.extend_from_slice(&[B64_ENC[(n >> 18) as usize], B64_ENC[((n >> 12) & 63) as usize], if rem.len() == 2 { B64_ENC[((n >> 6) & 63) as usize] } else { b'=' }, b'=']);
   }
   String::from_utf8(out).unwrap_or_default()
 }
@@ -59,13 +53,14 @@ fn decode_base64_standard(s: &str) -> Result<Vec<u8>, &'static str> {
     return Err("invalid base64 length");
   }
   let mut out = Vec::with_capacity((b.len() / 4) * 3);
-  let (chunks, _) = b.as_chunks::<4>();
+  let chunks = b.as_chunks::<4>().0;
   for (idx, &[c0, c1, c2, c3]) in chunks.iter().enumerate() {
     let is_last = idx + 1 == chunks.len();
     let (v0, v1) = (B64_DEC[c0 as usize], B64_DEC[c1 as usize]);
     if (v0 | v1) >= 64 {
       return Err("invalid base64 byte");
     }
+    out.push((v0 << 2) | (v1 >> 4));
     if c2 == b'=' {
       if !is_last || c3 != b'=' {
         return Err("invalid base64 padding");
@@ -73,29 +68,27 @@ fn decode_base64_standard(s: &str) -> Result<Vec<u8>, &'static str> {
       if (v1 & 0x0F) != 0 {
         return Err("non-canonical base64 trailing bits");
       }
-      out.push((v0 << 2) | (v1 >> 4));
-    } else if c3 == b'=' {
+      continue;
+    }
+    let v2 = B64_DEC[c2 as usize];
+    if v2 >= 64 {
+      return Err("invalid base64 byte");
+    }
+    out.push((v1 << 4) | (v2 >> 2));
+    if c3 == b'=' {
       if !is_last {
         return Err("invalid base64 padding");
-      }
-      let v2 = B64_DEC[c2 as usize];
-      if v2 >= 64 {
-        return Err("invalid base64 byte");
       }
       if (v2 & 0x03) != 0 {
         return Err("non-canonical base64 trailing bits");
       }
-      out.push((v0 << 2) | (v1 >> 4));
-      out.push((v1 << 4) | (v2 >> 2));
-    } else {
-      let (v2, v3) = (B64_DEC[c2 as usize], B64_DEC[c3 as usize]);
-      if (v2 | v3) >= 64 {
-        return Err("invalid base64 byte");
-      }
-      out.push((v0 << 2) | (v1 >> 4));
-      out.push((v1 << 4) | (v2 >> 2));
-      out.push((v2 << 6) | v3);
+      continue;
     }
+    let v3 = B64_DEC[c3 as usize];
+    if v3 >= 64 {
+      return Err("invalid base64 byte");
+    }
+    out.push((v2 << 6) | v3);
   }
   Ok(out)
 }
@@ -302,19 +295,11 @@ impl LedgerCheckpoint {
   pub fn to_c2sp_note(&self, signer_name: &str) -> Result<String, IntegrityError> {
     validate_c2sp_signer_name(signer_name)?;
     let body = self.to_c2sp_body()?;
-    let sig_bytes = self.signature.as_slice();
-    let mut raw_sig = Vec::with_capacity(C2SP_KEY_HASH_LEN + sig_bytes.len());
-    raw_sig.extend_from_slice(&self.key_id.as_bytes()[..C2SP_KEY_HASH_LEN]);
-    raw_sig.extend_from_slice(sig_bytes);
+    let mut raw_sig = [0u8; C2SP_KEY_HASH_LEN + ML_DSA_65_SIGNATURE_LEN];
+    raw_sig[..C2SP_KEY_HASH_LEN].copy_from_slice(&self.key_id.as_bytes()[..C2SP_KEY_HASH_LEN]);
+    raw_sig[C2SP_KEY_HASH_LEN..].copy_from_slice(self.signature.as_slice());
     let sig_b64 = encode_base64_standard(&raw_sig);
-    let mut note = String::with_capacity(body.len() + 1 + C2SP_SIG_PREFIX.len() + signer_name.len() + 1 + sig_b64.len() + 1);
-    note.push_str(&body);
-    note.push('\n');
-    note.push_str(C2SP_SIG_PREFIX);
-    note.push_str(signer_name);
-    note.push(' ');
-    note.push_str(&sig_b64);
-    note.push('\n');
+    let note = format!("{body}\n{C2SP_SIG_PREFIX}{signer_name} {sig_b64}\n");
     if note.len() > DEFAULT_MAX_POSTCARD_BYTES {
       return Err(IntegrityError::LimitExceeded { kind: "C2SP signed note bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, actual: note.len() });
     }
@@ -398,8 +383,7 @@ impl LedgerCheckpoint {
   pub fn from_c2sp_note_verified(text: &str, policy: &VerifyPolicy<'_>) -> Result<Self, IntegrityError> {
     let mut cp = Self::from_c2sp_note(text)?;
     let pk = cp.resolve_verified_key(policy)?;
-    let verified_sig = cp.find_verified_signature(pk)?.clone();
-    cp.signature = verified_sig;
+    cp.signature = cp.find_verified_signature(pk)?.clone();
     cp.candidate_signatures.clear();
     Ok(cp)
   }
@@ -412,18 +396,13 @@ impl LedgerCheckpoint {
   fn find_verified_signature(&self, pk: &MlDsa65PublicKey) -> Result<&MlDsa65Signature, IntegrityError> {
     validate_origin_len(self.origin.len())?;
     let digest = Self::signing_payload_with_merkle_root(self.version, &self.origin, self.entry_count, &self.head_hash, &self.merkle_root, &self.key_id);
-    for sig in core::iter::once(&self.signature).chain(self.candidate_signatures.iter()) {
-      if pk.verify_strict(digest.as_bytes(), sig, LEDGER_CHECKPOINT_CONTEXT).is_ok() {
-        return Ok(sig);
-      }
-    }
-    Err(IntegrityError::VerificationFailed)
-  }
-  fn verify_with_resolved(&self, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
-    self.find_verified_signature(pk).map(|_| ())
+    core::iter::once(&self.signature)
+      .chain(self.candidate_signatures.iter())
+      .find(|sig| pk.verify_strict(digest.as_bytes(), sig, LEDGER_CHECKPOINT_CONTEXT).is_ok())
+      .ok_or(IntegrityError::VerificationFailed)
   }
   pub fn verify(&self, policy: &VerifyPolicy<'_>) -> Result<(), IntegrityError> {
-    self.verify_with_resolved(self.resolve_verified_key(policy)?)
+    self.find_verified_signature(self.resolve_verified_key(policy)?).map(|_| ())
   }
   pub fn verify_inclusion(&self, proof: &MerkleInclusionProof, entry_hash: &Blake3Hash) -> Result<(), IntegrityError> {
     if proof.tree_size != self.entry_count {
@@ -484,7 +463,7 @@ impl IntegrityLedger {
     check_digest("ledger checkpoint merkle root", cp.merkle_root, self.merkle_root())?;
     let pk = policy.resolve_key(&cp.key_id)?;
     self.ensure_verified()?;
-    cp.verify_with_resolved(pk)
+    cp.find_verified_signature(pk).map(|_| ())
   }
   fn verify_prefix_with_root(&self, cp: &LedgerCheckpoint) -> Result<(), IntegrityError> {
     self.verify_prefix(cp.entry_count, &cp.head_hash)?;
@@ -494,7 +473,7 @@ impl IntegrityLedger {
   pub fn verify_extends_checkpoint(&self, earlier: &LedgerCheckpoint, policy: &VerifyPolicy<'_>) -> Result<(), IntegrityError> {
     let pk = earlier.resolve_verified_key(policy)?;
     self.verify_prefix_with_root(earlier)?;
-    earlier.verify_with_resolved(pk)
+    earlier.find_verified_signature(pk).map(|_| ())
   }
   pub fn verify_checkpoint_continuity(&self, earlier: &LedgerCheckpoint, newer: &LedgerCheckpoint, policy: &VerifyPolicy<'_>) -> Result<(), IntegrityError> {
     let (earlier_pk, newer_pk) = (earlier.resolve_verified_key(policy)?, newer.resolve_verified_key(policy)?);
@@ -506,7 +485,7 @@ impl IntegrityLedger {
     }
     self.verify_prefix_with_root(earlier)?;
     self.verify_prefix_with_root(newer)?;
-    earlier.verify_with_resolved(earlier_pk)?;
-    newer.verify_with_resolved(newer_pk)
+    earlier.find_verified_signature(earlier_pk)?;
+    newer.find_verified_signature(newer_pk).map(|_| ())
   }
 }
