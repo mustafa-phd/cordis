@@ -527,3 +527,207 @@ async fn automatic_options_exact_dynamic_custom_star_explicit_acl_and_cors() {
     dispose(&cors_ctx).await;
   }
 }
+
+// ============================================================================
+// 6. Streaming raw_body_bytes body-limit pre-check, forwarded IP parsing,
+//    and serde_json error wire format
+// ============================================================================
+
+#[tokio::test]
+async fn streaming_raw_body_bytes_enforces_body_limit_before_buffering() {
+  use cordis_server::BodyLimit;
+  use std::sync::Arc;
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::sync::Notify;
+
+  let entered = Arc::new(Notify::new());
+  let (ctx, srv) = start_with(|c| {
+    c.compression = cordis_server::CompressionConfig::disabled();
+    c.body_limit = BodyLimit::Bytes(64);
+  })
+  .await;
+
+  let entered_route = Arc::clone(&entered);
+  srv
+    .post_async(&ctx, "/raw", move |req, res| {
+      let entered = Arc::clone(&entered_route);
+      async move {
+        entered.notify_one();
+        let bytes = req.raw_body_bytes().await?;
+        res.bytes(bytes);
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let read_http_response = |mut stream: tokio::net::TcpStream| async move {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+      let n = timed(stream.read(&mut tmp), "read response headers").await.expect("read response headers");
+      assert!(n > 0, "unexpected EOF reading headers");
+      buf.extend_from_slice(&tmp[..n]);
+      if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        break pos + 4;
+      }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let content_len = head
+      .lines()
+      .find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+      })
+      .unwrap_or(0);
+    while buf.len() < header_end + content_len {
+      let n = timed(stream.read(&mut tmp), "read response body").await.expect("read response body");
+      if n == 0 {
+        break;
+      }
+      buf.extend_from_slice(&tmp[..n]);
+    }
+    let status = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+    let body = buf[header_end..].to_vec();
+    (status, body)
+  };
+
+  let port = srv.port();
+
+  // 1. Exact-limit multi-chunk stream (32 + 32 == 64) succeeds
+  let mut s1 = connect_loopback(port).await;
+  s1.write_all(b"POST /raw HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n20\r\n").await.unwrap();
+  s1.write_all(&[b'a'; 32]).await.unwrap();
+  s1.write_all(b"\r\n").await.unwrap();
+  s1.flush().await.unwrap();
+  timed(entered.notified(), "handler entered (case 1)").await;
+  s1.write_all(b"20\r\n").await.unwrap();
+  s1.write_all(&[b'b'; 32]).await.unwrap();
+  s1.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+  s1.flush().await.unwrap();
+  let (status1, body1) = read_http_response(s1).await;
+  assert_eq!(status1, 200);
+  let mut expected1 = vec![b'a'; 32];
+  expected1.extend_from_slice(&[b'b'; 32]);
+  assert_eq!(body1, expected1);
+
+  // 2. Second chunk pushes total past limit (32 + 40 > 64) -> immediate 413 without terminator
+  let mut s2 = connect_loopback(port).await;
+  s2.write_all(b"POST /raw HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n20\r\n").await.unwrap();
+  s2.write_all(&[b'x'; 32]).await.unwrap();
+  s2.write_all(b"\r\n").await.unwrap();
+  s2.flush().await.unwrap();
+  timed(entered.notified(), "handler entered (case 2)").await;
+  s2.write_all(b"28\r\n").await.unwrap();
+  s2.write_all(&[b'y'; 40]).await.unwrap();
+  s2.write_all(b"\r\n").await.unwrap();
+  s2.flush().await.unwrap();
+  let (status2, body2) = read_http_response(s2).await;
+  assert_eq!(status2, 413);
+  assert!(String::from_utf8_lossy(&body2).contains("PAYLOAD_TOO_LARGE"), "got {}", String::from_utf8_lossy(&body2));
+
+  // 3. Single oversized streamed chunk (65 > 64) -> immediate 413 without terminator
+  let mut s3 = connect_loopback(port).await;
+  s3.write_all(b"POST /raw HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await.unwrap();
+  s3.flush().await.unwrap();
+  timed(entered.notified(), "handler entered (case 3)").await;
+  s3.write_all(b"41\r\n").await.unwrap();
+  s3.write_all(&[b'z'; 65]).await.unwrap();
+  s3.write_all(b"\r\n").await.unwrap();
+  s3.flush().await.unwrap();
+  let (status3, body3) = read_http_response(s3).await;
+  assert_eq!(status3, 413);
+  assert!(String::from_utf8_lossy(&body3).contains("PAYLOAD_TOO_LARGE"), "got {}", String::from_utf8_lossy(&body3));
+
+  dispose(&ctx).await;
+}
+
+#[cfg(feature = "forwarded")]
+#[test]
+fn forwarded_parse_ip_std_net_valid_and_rejected_edge_cases() {
+  use cordis_server::forwarded::{TrustProxyConfig, parse_ip};
+  use std::net::IpAddr;
+
+  let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+
+  for (raw, expected) in [
+    ("127.0.0.1", "127.0.0.1"),
+    ("0.0.0.0", "0.0.0.0"),
+    ("255.255.255.255", "255.255.255.255"),
+    (" \t203.0.113.42\t ", "203.0.113.42"),
+    ("\"198.51.100.7\"", "198.51.100.7"),
+    ("203.0.113.42:54321", "203.0.113.42"),
+    ("127.0.0.1:0", "127.0.0.1"),
+    ("127.0.0.1:65535", "127.0.0.1"),
+    (" \"10.0.0.1:8080\" ", "10.0.0.1"),
+    ("::", "::"),
+    ("::1", "::1"),
+    ("2001:db8:85a3::8a2e:370:7334", "2001:db8:85a3::8a2e:370:7334"),
+    ("2001:DB8::1", "2001:db8::1"),
+    ("::ffff:192.0.2.128", "192.0.2.128"),
+    ("[::]", "::"),
+    ("[::1]", "::1"),
+    ("[::1]:8080", "::1"),
+    ("[2001:db8::1]:443", "2001:db8::1"),
+    ("[2001:db8::1]:0", "2001:db8::1"),
+    ("[2001:db8::1]:65535", "2001:db8::1"),
+    ("\"[::ffff:10.0.0.2]:8080\"", "10.0.0.2"),
+  ] {
+    assert_eq!(parse_ip(raw), Some(ip(expected)), "expected valid ip for {raw:?}");
+  }
+
+  for invalid in [
+    "", "   ", "\t", "\"\"", "\u{00a0}127.0.0.1", "127.0.0.1\u{00a0}", "\n127.0.0.1", "127.0.0.1\r", "01.2.3.4", "127.0.0.01", "256.0.0.1", "1.2.3", "1.2.3.4.5", "127.0.0.1:", "127.0.0.1:65536",
+    "127.0.0.1:+80", "127.0.0.1:80abc", "[127.0.0.1]", "[127.0.0.1]:80", "[::1", "::1]", "[]", "[::1]extra", "[::1]:", "[::1]:65536", "[::1]:+80", "[::1]:80extra", "[::1]:abc", "[::1][::2]",
+    "[fe80::1%1]:8080", "fe80::1%1", "1::2::3", "2001:db8:::1", "2001:db8::gggg",
+  ] {
+    assert_eq!(parse_ip(invalid), None, "expected None for {invalid:?}");
+  }
+
+  let matcher = TrustProxyConfig::Ranges(vec!["loopback".into(), "10.0.0.0/8".into()]).compile();
+  assert_eq!(matcher.resolve_client_ip(ip("127.0.0.1"), Some("203.0.113.9:1234, [::ffff:10.0.0.2]:8080")), ip("203.0.113.9"));
+  assert_eq!(matcher.resolve_client_ip(ip("127.0.0.1"), Some("203.0.113.9, [fe80::1%1]:8080, 10.0.0.2")), ip("10.0.0.2"));
+}
+
+#[tokio::test]
+async fn error_json_wire_format_escapes_special_chars_for_problem_details_and_legacy() {
+  use cordis_server::{ErrorFormat, HttpError, ServerError};
+
+  let tricky_msg = "bad \"quote\" \\slash\\\x08\x0c\n\r\t\x00\x1f café 🚀";
+  let escaped_msg = r#"bad \"quote\" \\slash\\\b\f\n\r\t\u0000\u001f café 🚀"#;
+
+  for (format, expected_ct, expose) in [(ErrorFormat::ProblemDetails, "application/problem+json", false), (ErrorFormat::Legacy, "application/json", true)] {
+    let (ctx, srv) = in_mem(ServerConfig { error_format: format, expose_internal_errors: expose, ..no_comp_cfg() });
+    get_sync(&srv, &ctx, "/with-code", move |_, _| Err(HttpError::new(422, Some(tricky_msg)).with_code("E\"\\1\n").into()));
+    get_sync(&srv, &ctx, "/no-code", |_, _| Err(HttpError::new(404, Some("plain not found")).into()));
+    get_sync(&srv, &ctx, "/internal", |_, _| Err(ServerError::internal("secret\t\"boom\"")));
+
+    let r1 = srv.inject(Request::get("/with-code")).await;
+    assert_eq!((r1.status, r1.headers.get("content-type")), (422, Some(expected_ct)));
+    let body1 = r1.into_text().await.unwrap();
+    let expected1 = match format {
+      ErrorFormat::ProblemDetails => format!(r#"{{"type":"about:blank","title":"Unprocessable Entity","status":422,"detail":"{escaped_msg}","code":"E\"\\1\n"}}"#),
+      ErrorFormat::Legacy => format!(r#"{{"status":422,"message":"{escaped_msg}","code":"E\"\\1\n"}}"#),
+    };
+    assert_eq!(body1, expected1);
+
+    let r2 = srv.inject(Request::get("/no-code")).await;
+    assert_eq!((r2.status, r2.headers.get("content-type")), (404, Some(expected_ct)));
+    let body2 = r2.into_text().await.unwrap();
+    let expected2 = match format {
+      ErrorFormat::ProblemDetails => r#"{"type":"about:blank","title":"Not Found","status":404,"detail":"plain not found"}"#,
+      ErrorFormat::Legacy => r#"{"status":404,"message":"plain not found"}"#,
+    };
+    assert_eq!(body2, expected2);
+
+    let r3 = srv.inject(Request::get("/internal")).await;
+    assert_eq!((r3.status, r3.headers.get("content-type")), (500, Some(expected_ct)));
+    let body3 = r3.into_text().await.unwrap();
+    let expected3 = match format {
+      ErrorFormat::ProblemDetails => r#"{"type":"about:blank","title":"Internal Server Error","status":500,"detail":"Internal Server Error","code":"INTERNAL_ERROR"}"#,
+      ErrorFormat::Legacy => r#"{"status":500,"message":"secret\t\"boom\"","code":"INTERNAL_ERROR"}"#,
+    };
+    assert_eq!(body3, expected3);
+
+    dispose(&ctx).await;
+  }
+}
