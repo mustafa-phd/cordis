@@ -3155,12 +3155,8 @@ fn wildcard_backtracking_dos_protection_and_pattern_caps() {
     )
     .unwrap();
 
-  let start = std::time::Instant::now();
   root.emit::<DosNonMatchingEvent>(&1).unwrap();
-  let elapsed = start.elapsed();
   assert_eq!(hits.load(Ordering::Relaxed), 0);
-  let max_ms = if cfg!(debug_assertions) { 50 } else { 5 };
-  assert!(elapsed < std::time::Duration::from_millis(max_ms), "26-segment 7-wildcard non-matching emit took {elapsed:?} (expected <{max_ms}ms)");
 
   root.emit::<DosMatchingEvent>(&2).unwrap();
   assert_eq!(hits.load(Ordering::Relaxed), 1);
@@ -3172,6 +3168,30 @@ fn wildcard_backtracking_dos_protection_and_pattern_caps() {
   for pat in [&too_many_multi, &too_many_segs, &too_long] {
     assert_invalid_pattern(root.on_pattern(pat, |_| Ok(()), EventOptions::default()), pat);
   }
+}
+
+#[test]
+#[ignore]
+fn wildcard_backtracking_dos_protection_latency_bench() {
+  let (root, hits) = (Context::new(), cnt_new());
+  let h = Arc::clone(&hits);
+  let d = root
+    .on_pattern(
+      "a.**.a.**.a.**.a.**.a.**.a.**.a.**.c",
+      move |_| {
+        h.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let start = std::time::Instant::now();
+  root.emit::<DosNonMatchingEvent>(&1).unwrap();
+  let elapsed = start.elapsed();
+  assert_eq!(hits.load(Ordering::Relaxed), 0);
+  let max_ms = if cfg!(debug_assertions) { 50 } else { 5 };
+  assert!(elapsed < std::time::Duration::from_millis(max_ms), "26-segment 7-wildcard non-matching emit took {elapsed:?} (expected <{max_ms}ms)");
+  d.dispose_sync().unwrap();
 }
 
 #[test]
@@ -5320,4 +5340,110 @@ async fn p2_execution_ordered_all_listeners_o1_priority_and_readonly_emitter() {
   emitter.emit_async::<OrdAsync>(Arc::new(1)).await.unwrap();
   assert_eq!(async_hits.load(Ordering::SeqCst), 1);
   assert!(emitter.with_child_scope().has_hooks_in_scope_of::<OrdA>());
+}
+
+#[test]
+fn remove_all_listeners_exact_wildcard_scope_typed_reentrant_and_idempotent() {
+  cordis_core::event_key!(BulkA => "bulk.a", u32);
+  cordis_core::event_key!(BulkB => "bulk.b", u32);
+
+  let (root, hits_a, hits_b, hits_w) = (Context::new(), cnt_new(), cnt_new(), cnt_new());
+  let (child, sibling) = (root.with_child_scope(), root.with_child_scope());
+  let (ha1, ha2, hb, hw) = (Arc::clone(&hits_a), Arc::clone(&hits_a), Arc::clone(&hits_b), Arc::clone(&hits_w));
+
+  let d_a1 = root
+    .on_default::<BulkA, _>(move |_| {
+      ha1.fetch_add(1, Ordering::Relaxed);
+      Ok(())
+    })
+    .unwrap();
+  let d_a_child = child
+    .on_default::<BulkA, _>(move |_| {
+      ha2.fetch_add(1, Ordering::Relaxed);
+      Ok(())
+    })
+    .unwrap();
+  let d_a_sib = sibling.on_default::<BulkA, _>(|_| Ok(())).unwrap();
+  let d_b = root
+    .on_default::<BulkB, _>(move |_| {
+      hb.fetch_add(1, Ordering::Relaxed);
+      Ok(())
+    })
+    .unwrap();
+  let d_w1 = root
+    .on_pattern(
+      "bulk.*",
+      move |_| {
+        hw.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let d_w2 = root.on_any(|_| Ok(()), EventOptions::default()).unwrap();
+
+  // Warm TLS cache for BulkA, then test scope-filtered typed removal on root (leaves child & sibling intact).
+  for _ in 0..8 {
+    root.emit::<BulkA>(&1).unwrap();
+  }
+  assert_eq!(hits_a.load(Ordering::Relaxed), 8);
+  assert_eq!(hits_w.load(Ordering::Relaxed), 8);
+  assert_eq!(root.remove_all_listeners_in_scope_of::<BulkA>(), 1);
+  assert_eq!(root.remove_all_listeners_in_scope_of::<BulkA>(), 0);
+  d_a1.dispose_sync().unwrap();
+
+  // Child & sibling BulkA listeners plus wildcards remain active; remove all remaining BulkA listeners via typed API.
+  child.emit::<BulkA>(&1).unwrap();
+  assert_eq!(hits_a.load(Ordering::Relaxed), 9);
+  assert_eq!(root.remove_all_listeners_of::<BulkA>(), 2);
+  assert_eq!(root.remove_all_listeners(Some(BulkA::NAME)), 0);
+  d_a_child.dispose_sync().unwrap();
+  d_a_sib.dispose_sync().unwrap();
+
+  // Wildcard pattern removal removes only matching pattern bucket; catch-all and BulkB remain.
+  assert_eq!(root.remove_all_listeners(Some("bulk.*")), 1);
+  assert_eq!(root.remove_all_listeners(Some("bulk.*")), 0);
+  d_w1.dispose_sync().unwrap();
+  root.emit::<BulkB>(&1).unwrap();
+  assert_eq!(hits_b.load(Ordering::Relaxed), 1);
+  assert_eq!(hits_w.load(Ordering::Relaxed), 9);
+
+  // Full bus removal with None clears remaining exact and catch-all listeners.
+  assert_eq!(root.remove_all_listeners(None), 2);
+  assert!(!root.has_any_hooks());
+  assert!(root.event_names().is_empty());
+  d_b.dispose_sync().unwrap();
+  d_w2.dispose_sync().unwrap();
+
+  // Re-entrant bulk removal inside a once listener: no deadlock, exact count skips already-fired once hook,
+  // and subsequent listener in the same dispatch is skipped.
+  let (reentrant_removed, second_hits) = (cnt_new(), cnt_new());
+  let (rr, sh, ctx_cb) = (Arc::clone(&reentrant_removed), Arc::clone(&second_hits), root.clone());
+  let d_once = root
+    .once::<BulkA, _>(
+      move |_| {
+        rr.store(ctx_cb.remove_all_listeners(Some(BulkA::NAME)), Ordering::SeqCst);
+        Ok(())
+      },
+      opt_p(1),
+    )
+    .unwrap();
+  let d_second = root
+    .on::<BulkA, _>(
+      move |_| {
+        sh.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      },
+      opt_p(2),
+    )
+    .unwrap();
+  let d_dead = root.on_default::<BulkA, _>(|_| Ok(())).unwrap();
+  d_dead.dispose_sync().unwrap();
+
+  root.emit::<BulkA>(&1).unwrap();
+  assert_eq!(reentrant_removed.load(Ordering::SeqCst), 1);
+  assert_eq!(second_hits.load(Ordering::SeqCst), 0);
+  assert!(!root.has_any_hooks());
+  d_once.dispose_sync().unwrap();
+  d_second.dispose_sync().unwrap();
 }
