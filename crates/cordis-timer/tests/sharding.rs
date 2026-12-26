@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -32,10 +34,6 @@ async fn dispose_all(ctxs: impl IntoIterator<Item = Context>) {
 }
 fn ids_of(handles: Vec<TimerHandle>) -> Vec<u64> {
   handles.into_iter().map(|h| h.id()).collect()
-}
-async fn adv_yield(ms: u64) {
-  tokio::time::advance(Duration::from_millis(ms)).await;
-  tokio::task::yield_now().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -195,43 +193,51 @@ async fn cross_shard_groups_pause_resume_cancel_and_drain() {
 #[tokio::test(start_paused = true)]
 async fn persistent_repeat_every_and_cron_concurrent_control_transitions() {
   let (root, timer) = (Context::new(), TimerService);
-  let every_runs = Arc::new(AtomicUsize::new(0));
-  let c = Arc::clone(&every_runs);
+  let (every_runs, every_ran) = (Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
+  let (c, ran) = (Arc::clone(&every_runs), Arc::clone(&every_ran));
   let every_h = timer.every_in(&root, Duration::from_millis(50), move || {
-    let c = Arc::clone(&c);
+    let (c, ran) = (Arc::clone(&c), Arc::clone(&ran));
     async move {
       c.fetch_add(1, Ordering::Relaxed);
+      ran.notify_one();
     }
   });
-  adv_yield(50).await;
-  adv_yield(50).await;
+  for _ in 0..2 {
+    tokio::time::advance(Duration::from_millis(50)).await;
+    every_ran.notified().await;
+    assert!(timer.wait_idle(Some(Duration::from_secs(1))).await);
+  }
   assert_eq!(every_runs.load(Ordering::Relaxed), 2);
   assert!(every_h.pause());
-  adv_yield(200).await;
+  tokio::time::advance(Duration::from_millis(200)).await;
+  assert!(timer.wait_idle(Some(Duration::from_secs(1))).await);
   assert_eq!(every_runs.load(Ordering::Relaxed), 2);
   assert!(every_h.trigger());
-  tokio::task::yield_now().await;
-  tokio::task::yield_now().await;
+  every_ran.notified().await;
+  assert!(timer.wait_idle(Some(Duration::from_secs(1))).await);
   assert_eq!(every_runs.load(Ordering::Relaxed), 3);
   assert!(every_h.is_paused());
   every_h.reschedule(TimerSchedule::Every(Duration::from_millis(25))).unwrap();
   assert!(every_h.resume());
-  adv_yield(25).await;
+  tokio::time::advance(Duration::from_millis(25)).await;
+  every_ran.notified().await;
+  assert!(timer.wait_idle(Some(Duration::from_secs(1))).await);
   assert_eq!(every_runs.load(Ordering::Relaxed), 4);
   every_h.cancel();
   assert!(every_h.is_cancelled());
-  let cron_runs = Arc::new(AtomicUsize::new(0));
-  let c = Arc::clone(&cron_runs);
+  let (cron_runs, cron_ran) = (Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
+  let (c, ran) = (Arc::clone(&cron_runs), Arc::clone(&cron_ran));
   let cron_h = timer.cron_in(&root, "0 0 1 1 *".parse().unwrap(), move || {
-    let c = Arc::clone(&c);
+    let (c, ran) = (Arc::clone(&c), Arc::clone(&ran));
     async move {
       c.fetch_add(1, Ordering::Relaxed);
+      ran.notify_one();
     }
   });
   assert!(cron_h.next_run().is_some());
   assert!(cron_h.trigger());
-  tokio::task::yield_now().await;
-  tokio::task::yield_now().await;
+  cron_ran.notified().await;
+  assert!(timer.wait_idle(Some(Duration::from_secs(1))).await);
   assert_eq!(cron_runs.load(Ordering::Relaxed), 1);
   cron_h.cancel();
   assert!(timer.wait_idle(Some(Duration::from_secs(1))).await);
@@ -243,11 +249,14 @@ async fn persistent_repeat_every_and_cron_concurrent_control_transitions() {
 async fn inline_oneshot_ready_and_pending_future_dispatch_across_shards() {
   let (root, timer) = (Context::new(), TimerService);
   let ctxs = make_children(&root, 8).await;
-  let ready_count = Arc::new(AtomicUsize::new(0));
+  let (ready_count, ready_done) = (Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
+  let expected_ready = ctxs.len();
   for ctx in &ctxs {
-    let c = Arc::clone(&ready_count);
+    let (c, done) = (Arc::clone(&ready_count), Arc::clone(&ready_done));
     timer.after_in(ctx, Duration::from_millis(10), async move {
-      c.fetch_add(1, Ordering::Relaxed);
+      if c.fetch_add(1, Ordering::AcqRel) + 1 == expected_ready {
+        done.notify_one();
+      }
     });
   }
   let (gate, pending_started, pending_finished) = (Arc::new(Notify::new()), Arc::new(Notify::new()), Arc::new(AtomicUsize::new(0)));
@@ -259,10 +268,8 @@ async fn inline_oneshot_ready_and_pending_future_dispatch_across_shards() {
   });
   tokio::time::advance(Duration::from_millis(10)).await;
   pending_started.notified().await;
-  for _ in 0..8 {
-    tokio::task::yield_now().await;
-  }
-  assert_eq!((ready_count.load(Ordering::Relaxed), pending_finished.load(Ordering::Relaxed)), (8, 0));
+  ready_done.notified().await;
+  assert_eq!((ready_count.load(Ordering::Acquire), pending_finished.load(Ordering::Relaxed)), (8, 0));
   assert!(pending_h.is_active());
   gate.notify_one();
   assert!(timer.wait_idle(Some(Duration::from_secs(1))).await);
