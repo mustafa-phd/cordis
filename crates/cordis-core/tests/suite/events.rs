@@ -7303,3 +7303,43 @@ fn single_scoped_listener_isolated_across_sibling_scopes_cold_and_tls_warm() {
   assert_eq!(mut_hits.load(Ordering::SeqCst), 24);
   assert_eq!(payload.len(), 24);
 }
+
+#[test]
+fn emit_sync_slow_respects_scoped_single_listener_with_and_without_wildcards() {
+  cordis_core::event_key!(ScopedSyncEv => "scoped.sync.slow.ev", u32);
+  let root = Context::new();
+  let sibling_a = root.with_child_scope();
+  let sibling_a_child = sibling_a.with_child_scope();
+  let sibling_b = root.with_child_scope();
+
+  let hits = Arc::new(AtomicUsize::new(0));
+  let h = Arc::clone(&hits);
+  let _sub = sibling_a
+    .on_default::<ScopedSyncEv, _>(move |v| {
+      h.fetch_add(*v as usize, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+
+  // Exercise emit_sync_slow (no wildcards active) across repeated emits past TLS promotion threshold.
+  for _ in 0..8 {
+    sibling_b.emit::<ScopedSyncEv>(&10).unwrap();
+  }
+  assert_eq!(hits.load(Ordering::SeqCst), 0, "sibling_b emit must not reach sibling_a listener");
+
+  sibling_a.emit::<ScopedSyncEv>(&3).unwrap();
+  sibling_a_child.emit::<ScopedSyncEv>(&4).unwrap();
+  assert_eq!(hits.load(Ordering::SeqCst), 7, "sibling_a and its child must reach sibling_a listener");
+
+  // Register an unrelated wildcard so WILD_ACTIVE_BIT is set and ScopedSyncEv promotes
+  // EventTlsEntry::Exact(snap) into the wildcard-active TLS cache path in emit_sync_slow.
+  let _wild = root.on_pattern("unrelated.*", |_| Ok(()), EventOptions::default()).unwrap();
+
+  for _ in 0..8 {
+    sibling_b.emit::<ScopedSyncEv>(&100).unwrap();
+  }
+  assert_eq!(hits.load(Ordering::SeqCst), 7, "sibling_b emit must not reach sibling_a listener when unrelated wildcard is active");
+
+  sibling_a.emit::<ScopedSyncEv>(&5).unwrap();
+  assert_eq!(hits.load(Ordering::SeqCst), 12);
+}
