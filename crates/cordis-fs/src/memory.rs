@@ -52,8 +52,27 @@ fn ready_fut<'a, T: Send + 'a>(res: FsResult<T>) -> BoxFuture<'a, FsResult<T>> {
 fn err(code: FsErrorCode, u: &Url) -> FsError {
   fserr(code, u, code.to_string())
 }
+fn ver_mismatch(u: &Url) -> FsError {
+  fserr(FsErrorCode::VersionMismatch, u, "version mismatch")
+}
+fn map_not_found_im(e: FsError, has_im: bool, u: &Url) -> FsError {
+  if e.code == FsErrorCode::NotFound && has_im { ver_mismatch(u) } else { e }
+}
 fn size_limit_err(len: u64, max: u64, u: &Url) -> FsError {
   fserr(FsErrorCode::PermissionDenied, u, format!("file size {len} exceeds limit of {max} bytes"))
+}
+fn virtual_root_stats() -> Stats {
+  Entry::dir(now_millis()).stats()
+}
+fn with_write_lock<T>(state: &RwLock<State>, watchers: &WatchHub, f: impl FnOnce(&mut State, bool) -> FsResult<(T, Option<PendingBatch>)>) -> FsResult<T> {
+  let (val, pending) = {
+    let mut st = write(state);
+    f(&mut st, watchers.has_any())?
+  };
+  if let Some(batch) = pending {
+    watchers.dispatch(batch);
+  }
+  Ok(val)
 }
 async fn collect_stream_bounded(mut s: ByteStream, max_bytes: u64, url: &Url) -> FsResult<Vec<u8>> {
   let mut out: Option<Vec<u8>> = None;
@@ -89,6 +108,14 @@ fn pop_seg(buf: &mut String) {
   }
 }
 
+fn apply_seg(buf: &mut String, seg: &str) {
+  if seg == ".." {
+    pop_seg(buf);
+  } else {
+    push_seg(buf, seg);
+  }
+}
+
 enum PendingEvents {
   One((String, bool, WatchEventKind)),
   Many(Vec<(String, bool, WatchEventKind)>),
@@ -108,8 +135,9 @@ struct PendingBatch {
   root: String,
   events: PendingEvents,
 }
-fn pending_one(has_watchers: bool, root: String, key: String, is_dir: bool, kind: WatchEventKind) -> Option<PendingBatch> {
-  has_watchers.then_some(PendingBatch { root, events: PendingEvents::One((key, is_dir, kind)) })
+#[inline]
+fn pending_one(hw: bool, root: &str, key: &str, is_dir: bool, kind: WatchEventKind) -> Option<PendingBatch> {
+  hw.then(|| PendingBatch { root: root.to_owned(), events: PendingEvents::One((key.to_owned(), is_dir, kind)) })
 }
 
 fn format_version(v: u64) -> String {
@@ -168,30 +196,11 @@ impl Entry {
     }
   }
   fn stats(&self) -> Stats {
-    match &self.kind {
-      EntryKind::File { data, version } => Stats {
-        entry_type: EntryType::File,
-        size: data.len() as u64,
-        mtime_ms: self.mtime,
-        atime_ms: Some(self.atime),
-        birthtime_ms: Some(self.birthtime),
-        mode: Some(self.mode),
-        version: Some(format_version(*version)),
-        dev: None,
-        ino: None,
-      },
-      _ => Stats {
-        entry_type: self.entry_type(),
-        size: 0,
-        mtime_ms: self.mtime,
-        atime_ms: Some(self.atime),
-        birthtime_ms: Some(self.birthtime),
-        mode: Some(self.mode),
-        version: None,
-        dev: None,
-        ino: None,
-      },
-    }
+    let (entry_type, size, version) = match &self.kind {
+      EntryKind::File { data, version } => (EntryType::File, data.len() as u64, Some(format_version(*version))),
+      _ => (self.entry_type(), 0, None),
+    };
+    Stats { entry_type, size, mtime_ms: self.mtime, atime_ms: Some(self.atime), birthtime_ms: Some(self.birthtime), mode: Some(self.mode), version, dev: None, ino: None }
   }
 }
 
@@ -248,14 +257,19 @@ impl WatchHub {
       }
     }
   }
-  fn unregister(&self, root: &str, prefix: &str, id: u64) {
+  fn remove_subs(&self, root: &str, items: impl IntoIterator<Item = (impl AsRef<str>, u64)>) {
     let mut reg = write(&self.registry);
     if let Some(rw) = reg.roots.get_mut(root) {
-      self.remove_sub(rw, prefix, id);
+      for (prefix, id) in items {
+        self.remove_sub(rw, prefix.as_ref(), id);
+      }
       if rw.by_prefix.is_empty() {
         reg.roots.remove(root);
       }
     }
+  }
+  fn unregister(&self, root: &str, prefix: &str, id: u64) {
+    self.remove_subs(root, [(prefix, id)]);
   }
   fn dispatch(&self, batch: PendingBatch) {
     if batch.events.is_empty() || !self.has_any() {
@@ -300,15 +314,7 @@ impl WatchHub {
       }
     }
     if !dead.is_empty() {
-      let mut reg = write(&self.registry);
-      if let Some(rw) = reg.roots.get_mut(&batch.root) {
-        for (pre, id) in dead {
-          self.remove_sub(rw, &pre, id);
-        }
-        if rw.by_prefix.is_empty() {
-          reg.roots.remove(&batch.root);
-        }
-      }
+      self.remove_subs(&batch.root, dead);
     }
     for (w, ev) in notes {
       w.emit_event(ev);
@@ -407,20 +413,8 @@ impl RootStore {
   fn has_children(&self, key: &str) -> bool {
     self.children.get(key).is_some_and(|s| !s.is_empty())
   }
-  #[inline]
-  fn direct_children_map<T>(&self, key: &str, mut f: impl FnMut(DirEntry) -> T) -> Vec<T> {
-    let Some(names) = self.children.get(key) else { return Vec::new() };
-    let mut out = Vec::with_capacity(names.len());
-    for (name, &entry_type) in names {
-      out.push(f(DirEntry { name: name.clone(), entry_type }));
-    }
-    out
-  }
-  fn direct_children(&self, key: &str) -> Vec<FsResult<DirEntry>> {
-    self.direct_children_map(key, Ok)
-  }
-  fn direct_children_vec(&self, key: &str) -> Vec<DirEntry> {
-    self.direct_children_map(key, |e| e)
+  fn direct_children(&self, key: &str) -> Vec<DirEntry> {
+    self.children.get(key).map_or_else(Vec::new, |names| names.iter().map(|(name, &entry_type)| DirEntry { name: name.clone(), entry_type }).collect())
   }
   fn collect_subtree_keys(&self, root_key: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -467,6 +461,23 @@ impl State {
   }
   fn entry_if(&self, root: &str, key: &str, exists: bool) -> Option<&Entry> {
     exists.then(|| self.entry(root, key)).flatten()
+  }
+  fn require_entry(&self, root: &str, key: &str, exists: bool, url: &Url) -> FsResult<&Entry> {
+    self.entry_if(root, key, exists).ok_or_else(|| err(FsErrorCode::NotFound, url))
+  }
+  #[inline]
+  fn mutate_file<T>(&mut self, root: &str, key: &str, url: &Url, f: impl FnOnce(&mut Arc<Vec<u8>>) -> FsResult<T>) -> FsResult<T> {
+    let ver = self.next_ver + 1;
+    let now = now_millis();
+    let entry = self.entry_mut(root, key).ok_or_else(|| err(FsErrorCode::NotFound, url))?;
+    let EntryKind::File { data, version } = &mut entry.kind else {
+      return Err(err(FsErrorCode::IsADirectory, url));
+    };
+    let out = f(data)?;
+    entry.mtime = now;
+    *version = ver;
+    self.next_ver = ver;
+    Ok(out)
   }
   fn root_mut(&mut self, root: &str, now: i64) -> &mut RootStore {
     let idx = if let Some(i) = self.root_index(root) {
@@ -529,21 +540,11 @@ impl State {
         Some(_) => {}
         None if is_last && allow_miss => return Ok((cur, false)),
         None if deep_miss => {
-          if let Some(q) = queue {
-            for r in q {
-              if r == ".." {
-                pop_seg(&mut cur);
-              } else {
-                push_seg(&mut cur, &r);
-              }
-            }
+          for r in queue.into_iter().flatten() {
+            apply_seg(&mut cur, &r);
           }
           for r in &segs[idx..] {
-            if r == ".." {
-              pop_seg(&mut cur);
-            } else {
-              push_seg(&mut cur, r);
-            }
+            apply_seg(&mut cur, r);
           }
           return Ok((cur, false));
         }
@@ -656,14 +657,7 @@ impl MemoryFileHandle {
   }
   fn with_write<T>(&self, f: impl FnOnce(&mut State, bool) -> FsResult<(T, Option<PendingBatch>)>) -> FsResult<T> {
     self.check_write()?;
-    let (val, pending) = {
-      let mut st = write(&self.state);
-      f(&mut st, self.watchers.has_any())?
-    };
-    if let Some(batch) = pending {
-      self.watchers.dispatch(batch);
-    }
-    Ok(val)
+    with_write_lock(&self.state, &self.watchers, f)
   }
 }
 impl FileHandle for MemoryFileHandle {
@@ -692,47 +686,35 @@ impl FileHandle for MemoryFileHandle {
     }
     ready_fut(self.with_write(|st, hw| {
       let n = data.len();
-      let ver = st.next_ver + 1;
-      let now = now_millis();
-      let entry = st.entry_mut(&self.root, &self.key).ok_or_else(|| err(FsErrorCode::NotFound, &self.url))?;
-      let EntryKind::File { data: buf, version } = &mut entry.kind else {
-        return Err(err(FsErrorCode::IsADirectory, &self.url));
-      };
-      let start_u64 = if self.append { buf.len() as u64 } else { offset };
-      let end_u64 = start_u64.checked_add(n as u64).ok_or_else(|| size_limit_err(u64::MAX, self.max_file_bytes, &self.url))?;
-      ensure(end_u64 <= self.max_file_bytes, || size_limit_err(end_u64, self.max_file_bytes, &self.url))?;
-      let end = usize::try_from(end_u64).map_err(|_| fserr(FsErrorCode::Unknown, &self.url, "write offset overflow"))?;
-      let vec = Arc::make_mut(buf);
-      if self.append {
-        vec.extend_from_slice(&data);
-      } else {
-        let start = start_u64 as usize;
-        if end > vec.len() {
-          vec.resize(end, 0);
+      st.mutate_file(&self.root, &self.key, &self.url, |buf| {
+        let start_u64 = if self.append { buf.len() as u64 } else { offset };
+        let end_u64 = start_u64.checked_add(n as u64).ok_or_else(|| size_limit_err(u64::MAX, self.max_file_bytes, &self.url))?;
+        ensure(end_u64 <= self.max_file_bytes, || size_limit_err(end_u64, self.max_file_bytes, &self.url))?;
+        let end = usize::try_from(end_u64).map_err(|_| fserr(FsErrorCode::Unknown, &self.url, "write offset overflow"))?;
+        let vec = Arc::make_mut(buf);
+        if self.append {
+          vec.extend_from_slice(&data);
+        } else {
+          let start = start_u64 as usize;
+          if end > vec.len() {
+            vec.resize(end, 0);
+          }
+          vec[start..end].copy_from_slice(&data);
         }
-        vec[start..end].copy_from_slice(&data);
-      }
-      entry.mtime = now;
-      *version = ver;
-      st.next_ver = ver;
-      Ok((n, pending_one(hw, self.root.clone(), self.key.clone(), false, WatchEventKind::Modify)))
+        Ok(())
+      })?;
+      Ok((n, pending_one(hw, &self.root, &self.key, false, WatchEventKind::Modify)))
     }))
   }
   fn truncate(&self, len: u64) -> BoxFuture<'_, FsResult<()>> {
     ready_fut(self.with_write(|st, hw| {
       ensure(len <= self.max_file_bytes, || size_limit_err(len, self.max_file_bytes, &self.url))?;
       let new_len = usize::try_from(len).map_err(|_| fserr(FsErrorCode::Unknown, &self.url, "truncate length overflow"))?;
-      let ver = st.next_ver + 1;
-      let now = now_millis();
-      let entry = st.entry_mut(&self.root, &self.key).ok_or_else(|| err(FsErrorCode::NotFound, &self.url))?;
-      let EntryKind::File { data, version } = &mut entry.kind else {
-        return Err(err(FsErrorCode::IsADirectory, &self.url));
-      };
-      Arc::make_mut(data).resize(new_len, 0);
-      entry.mtime = now;
-      *version = ver;
-      st.next_ver = ver;
-      Ok(((), pending_one(hw, self.root.clone(), self.key.clone(), false, WatchEventKind::Modify)))
+      st.mutate_file(&self.root, &self.key, &self.url, |data| {
+        Arc::make_mut(data).resize(new_len, 0);
+        Ok(())
+      })?;
+      Ok(((), pending_one(hw, &self.root, &self.key, false, WatchEventKind::Modify)))
     }))
   }
   fn stat(&self) -> BoxFuture<'_, FsResult<Stats>> {
@@ -850,14 +832,7 @@ impl MemoryFs {
     visit(&mut write(&self.state), now_millis(), self.max_file_bytes, tree, &base)
   }
   fn with_write<T>(&self, f: impl FnOnce(&mut State, bool) -> FsResult<(T, Option<PendingBatch>)>) -> FsResult<T> {
-    let (val, pending) = {
-      let mut st = write(&self.state);
-      f(&mut st, self.watchers.has_any())?
-    };
-    if let Some(batch) = pending {
-      self.watchers.dispatch(batch);
-    }
-    Ok(val)
+    with_write_lock(&self.state, &self.watchers, f)
   }
   fn read_op<'a, T: Send + 'a>(&self, url: Url, f: impl FnOnce(Loc, &State) -> FsResult<T>) -> BoxFuture<'a, FsResult<T>> {
     ready_fut(locate(url).and_then(|loc| f(loc, &read(&self.state))))
@@ -870,17 +845,16 @@ impl MemoryFs {
     self.with_write(|st, hw| {
       let (key, exists) = st.resolve(&loc.root, &loc.segs, &loc.url, FOLLOW)?;
       ensure(exists, || err(FsErrorCode::NotFound, &loc.url))?;
-      let is_dir = st.entry_if(&loc.root, &key, exists).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?.is_dir();
+      let ver = st.next_ver + 1;
+      let entry = st.entry_mut(&loc.root, &key).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
+      let is_dir = entry.is_dir();
       ensure(!(loc.trail && !is_dir), || err(FsErrorCode::NotADirectory, &loc.url))?;
-      let ver = (!is_dir).then(|| st.next_version());
-      if let Some(entry) = st.entry_mut(&loc.root, &key) {
-        f(&mut entry.mtime, &mut entry.atime, &mut entry.mode);
-        if let (EntryKind::File { version, .. }, Some(v)) = (&mut entry.kind, ver) {
-          *version = v;
-        }
+      f(&mut entry.mtime, &mut entry.atime, &mut entry.mode);
+      if let EntryKind::File { version, .. } = &mut entry.kind {
+        *version = ver;
+        st.next_ver = ver;
       }
-      let pending = if is_dir { None } else { pending_one(hw, loc.root, key, false, WatchEventKind::Modify) };
-      Ok(((), pending))
+      Ok(((), if is_dir { None } else { pending_one(hw, &loc.root, &key, false, WatchEventKind::Modify) }))
     })
   }
   fn read_lookup<T>(
@@ -911,50 +885,49 @@ impl MemoryFs {
       return Ok(vr);
     }
     let mode = if follow || loc.trail { FOLLOW } else { NO_FOLLOW };
-    let (key, exists) =
-      st.resolve(&loc.root, &loc.segs, &loc.url, mode).map_err(|e| if e.code == FsErrorCode::NotFound && has_im { fserr(FsErrorCode::VersionMismatch, &loc.url, "version mismatch") } else { e })?;
+    let (key, exists) = st.resolve(&loc.root, &loc.segs, &loc.url, mode).map_err(|e| map_not_found_im(e, has_im, &loc.url))?;
     let miss_code = if has_im { FsErrorCode::VersionMismatch } else { FsErrorCode::NotFound };
     let store = st.get_root(&loc.root).ok_or_else(|| fserr(miss_code, &loc.url, "not found"))?;
     let entry = exists.then(|| store.get(&key)).flatten().ok_or_else(|| fserr(miss_code, &loc.url, "not found"))?;
     f(store, &key, entry, loc.trail, &loc.url)
   }
   #[inline]
-  fn write_existing_entry(store: &mut RootStore, next_ver: &mut u64, (key, url): (&str, &Url), incoming: &mut Option<Vec<u8>>, opts: &WriteOptions, max_bytes: u64, now: i64) -> FsResult<WriteResult> {
-    let entry = store.entries.get_mut(key).ok_or_else(|| err(FsErrorCode::NotFound, url))?;
-    ensure(opts.if_match.as_ref().is_none_or(|exp| matches!(&entry.kind, EntryKind::File { version, .. } if matches_version(*version, exp))), || {
-      fserr(FsErrorCode::VersionMismatch, url, "version mismatch")
-    })?;
-    ensure(!opts.exclusive, || err(FsErrorCode::AlreadyExists, url))?;
-    let EntryKind::File { data, version } = &mut entry.kind else {
-      return Err(err(FsErrorCode::IsADirectory, url));
-    };
-    let inc = incoming.take().unwrap_or_default();
-    if opts.append {
-      let new_len = (data.len() as u64).saturating_add(inc.len() as u64);
-      ensure(new_len <= max_bytes, || size_limit_err(new_len, max_bytes, url))?;
-      Arc::make_mut(data).extend_from_slice(&inc);
+  fn write_in_store(
+    store: &mut RootStore, next_ver: &mut u64, (root, key, url): (&str, &str, &Url), incoming: &mut Option<Vec<u8>>, opts: &WriteOptions, (max_bytes, now, hw): (u64, i64, bool),
+  ) -> FsResult<(WriteResult, Option<PendingBatch>)> {
+    let (res, kind) = if let Some(entry) = store.entries.get_mut(key) {
+      ensure(opts.if_match.as_ref().is_none_or(|exp| matches!(&entry.kind, EntryKind::File { version, .. } if matches_version(*version, exp))), || ver_mismatch(url))?;
+      ensure(!opts.exclusive, || err(FsErrorCode::AlreadyExists, url))?;
+      let EntryKind::File { data, version } = &mut entry.kind else {
+        return Err(err(FsErrorCode::IsADirectory, url));
+      };
+      let inc = incoming.take().unwrap_or_default();
+      if opts.append {
+        let new_len = (data.len() as u64).saturating_add(inc.len() as u64);
+        ensure(new_len <= max_bytes, || size_limit_err(new_len, max_bytes, url))?;
+        Arc::make_mut(data).extend_from_slice(&inc);
+      } else {
+        *data = Arc::new(inc);
+      }
+      let ver = *next_ver + 1;
+      entry.mtime = now;
+      if let Some(m) = opts.mode {
+        entry.mode = m & 0o7777;
+      }
+      *version = ver;
+      store.touch_parent(key, now);
+      *next_ver = ver;
+      (WriteResult { version: Some(format_version(ver)) }, WatchEventKind::Modify)
     } else {
-      *data = Arc::new(inc);
-    }
-    let ver = *next_ver + 1;
-    entry.mtime = now;
-    if let Some(m) = opts.mode {
-      entry.mode = m & 0o7777;
-    }
-    *version = ver;
-    store.touch_parent(key, now);
-    *next_ver = ver;
-    Ok(WriteResult { version: Some(format_version(ver)) })
-  }
-  #[inline]
-  fn create_new_entry(store: &mut RootStore, next_ver: &mut u64, (key, url): (&str, &Url), incoming: Vec<u8>, opts: &WriteOptions, now: i64) -> FsResult<WriteResult> {
-    ensure(opts.if_match.is_none(), || fserr(FsErrorCode::VersionMismatch, url, "version mismatch"))?;
-    let ver = *next_ver + 1;
-    let mode = opts.mode.unwrap_or(0o644) & 0o7777;
-    store.touch_parent(key, now);
-    store.insert(key.to_owned(), Entry::file(incoming, now, mode, ver));
-    *next_ver = ver;
-    Ok(WriteResult { version: Some(format_version(ver)) })
+      ensure(opts.if_match.is_none(), || ver_mismatch(url))?;
+      let ver = *next_ver + 1;
+      let mode = opts.mode.unwrap_or(0o644) & 0o7777;
+      store.touch_parent(key, now);
+      store.insert(key.to_owned(), Entry::file(incoming.take().unwrap_or_default(), now, mode, ver));
+      *next_ver = ver;
+      (WriteResult { version: Some(format_version(ver)) }, WatchEventKind::Create)
+    };
+    Ok((res, pending_one(hw, root, key, false, kind)))
   }
   #[inline]
   fn try_fast_root_write(&self, url: &Url, f: impl FnOnce(&mut RootStore, &str, &str, bool, bool) -> FsResult<(bool, Option<PendingBatch>)>) -> Option<FsResult<()>> {
@@ -964,12 +937,9 @@ impl MemoryFs {
     }
     let root = fast_root(url);
     match self.with_write(|st, hw| {
-      let Some(store) = st.get_root_mut(root.as_ref()) else {
+      let Some(store) = st.get_root_mut(root.as_ref()).filter(|s| s.symlink_count == 0) else {
         return Ok((false, None));
       };
-      if store.symlink_count != 0 {
-        return Ok((false, None));
-      }
       f(store, root.as_ref(), key, trail, hw)
     }) {
       Ok(true) => Some(Ok(())),
@@ -989,22 +959,14 @@ impl MemoryFs {
         let Some(ridx) = st.root_index(root.as_ref()) else {
           return Ok((None, None));
         };
-        if st.roots[ridx].1.symlink_count != 0 {
-          return Ok((None, None));
-        }
         let next_ver = &mut st.next_ver;
         let store = &mut st.roots[ridx].1;
-        store.ensure_root(now);
-        if store.contains_key(key) {
-          let res = Self::write_existing_entry(store, next_ver, (key, &url), &mut incoming, &opts, max_bytes, now)?;
-          return Ok((Some(res), pending_one(hw, root.into_owned(), key.to_owned(), false, WatchEventKind::Modify)));
-        }
-        let (parent, _) = split_parent_name(key);
-        if !store.get(parent).is_some_and(Entry::is_dir) {
+        if !store.can_fast_write(key) {
           return Ok((None, None));
         }
-        let res = Self::create_new_entry(store, next_ver, (key, &url), incoming.take().unwrap_or_default(), &opts, now)?;
-        Ok((Some(res), pending_one(hw, root.into_owned(), key.to_owned(), false, WatchEventKind::Create)))
+        store.ensure_root(now);
+        let (res, pending) = Self::write_in_store(store, next_ver, (root.as_ref(), key, &url), &mut incoming, &opts, (max_bytes, now, hw))?;
+        Ok((Some(res), pending))
       })?;
       if let Some(res) = fast {
         return Ok(res);
@@ -1015,20 +977,10 @@ impl MemoryFs {
     self.with_write(|st, hw| {
       let now = now_millis();
       st.root_mut(&loc.root, now);
-      let (key, _) = st
-        .resolve(&loc.root, &loc.segs, &loc.url, if opts.exclusive { NO_FOLLOW_MISS } else { FOLLOW_MISS })
-        .map_err(|e| if e.code == FsErrorCode::NotFound && has_im { fserr(FsErrorCode::VersionMismatch, &loc.url, "version mismatch") } else { e })?;
+      let (key, _) = st.resolve(&loc.root, &loc.segs, &loc.url, if opts.exclusive { NO_FOLLOW_MISS } else { FOLLOW_MISS }).map_err(|e| map_not_found_im(e, has_im, &loc.url))?;
       check_file_target(false, key.is_empty(), has_im, &loc.url)?;
       let ridx = st.root_index(&loc.root).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
-      let next_ver = &mut st.next_ver;
-      let store = &mut st.roots[ridx].1;
-      if store.contains_key(&key) {
-        let res = Self::write_existing_entry(store, next_ver, (&key, &loc.url), &mut incoming, &opts, max_bytes, now)?;
-        Ok((res, pending_one(hw, loc.root, key, false, WatchEventKind::Modify)))
-      } else {
-        let res = Self::create_new_entry(store, next_ver, (&key, &loc.url), incoming.take().unwrap_or_default(), &opts, now)?;
-        Ok((res, pending_one(hw, loc.root, key, false, WatchEventKind::Create)))
-      }
+      Self::write_in_store(&mut st.roots[ridx].1, &mut st.next_ver, (&loc.root, &key, &loc.url), &mut incoming, &opts, (max_bytes, now, hw))
     })
   }
   fn resolve_and_stat_one(st: &State, url: &Url, follow: bool) -> FsResult<crate::ResolveAndStatResult> {
@@ -1036,11 +988,7 @@ impl MemoryFs {
     if let Some((key, trail)) = fast_key(url) {
       let root = fast_root(url);
       if key.is_empty() && st.get_root(root.as_ref()).is_none() {
-        let now = now_millis();
-        return Ok(crate::ResolveAndStatResult {
-          url: url.clone(),
-          stats: Stats { entry_type: EntryType::Directory, size: 0, mtime_ms: now, atime_ms: Some(now), birthtime_ms: Some(now), mode: Some(0o755), version: None, dev: None, ino: None },
-        });
+        return Ok(crate::ResolveAndStatResult { url: url.clone(), stats: virtual_root_stats() });
       }
       if let Some(store) = st.get_root(root.as_ref())
         && store.symlink_count == 0
@@ -1052,26 +1000,20 @@ impl MemoryFs {
     }
     let loc = locate(url.clone())?;
     if loc.segs.is_empty() && st.get_root(&loc.root).is_none() {
-      let now = now_millis();
-      return Ok(crate::ResolveAndStatResult {
-        url: key_to_url(&loc.root, "", loc.trail)?,
-        stats: Stats { entry_type: EntryType::Directory, size: 0, mtime_ms: now, atime_ms: Some(now), birthtime_ms: Some(now), mode: Some(0o755), version: None, dev: None, ino: None },
-      });
+      return Ok(crate::ResolveAndStatResult { url: key_to_url(&loc.root, "", loc.trail)?, stats: virtual_root_stats() });
     }
     let (key, exists) = if fl {
       st.resolve(&loc.root, &loc.segs, &loc.url, FOLLOW)?
     } else if let Some((leaf, par)) = loc.segs.split_last() {
       let (pkey, pok) = st.resolve(&loc.root, par, &loc.url, FOLLOW)?;
-      if !pok {
-        return Err(err(FsErrorCode::NotFound, &loc.url));
-      }
+      ensure(pok, || err(FsErrorCode::NotFound, &loc.url))?;
       let full = join_key(&pkey, leaf);
       let ex = st.entry(&loc.root, &full).is_some();
       (full, ex)
     } else {
       st.resolve(&loc.root, &loc.segs, &loc.url, NO_FOLLOW)?
     };
-    let entry = st.entry_if(&loc.root, &key, exists).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
+    let entry = st.require_entry(&loc.root, &key, exists, &loc.url)?;
     ensure(!(loc.trail && !entry.is_dir()), || err(FsErrorCode::NotADirectory, &loc.url))?;
     Ok(crate::ResolveAndStatResult { url: key_to_url(&loc.root, &key, loc.trail)?, stats: entry.stats() })
   }
@@ -1134,7 +1076,7 @@ impl FsProvider for MemoryFs {
           let EntryKind::File { data, version } = &entry.kind else {
             return Err(fserr(if has_im { FsErrorCode::VersionMismatch } else { FsErrorCode::IsADirectory }, u, "is a directory"));
           };
-          ensure(opts.if_match.as_ref().is_none_or(|exp| matches_version(*version, exp)), || fserr(FsErrorCode::VersionMismatch, u, "version mismatch"))?;
+          ensure(opts.if_match.as_ref().is_none_or(|exp| matches_version(*version, exp)), || ver_mismatch(u))?;
           let (from, to) = clamp_range(opts.start, opts.end, data.len() as u64);
           Ok((data[from as usize..to as usize].to_vec(), *version))
         })
@@ -1163,7 +1105,7 @@ impl FsProvider for MemoryFs {
       sl.check_file(false)?;
       dl.check_file(false)?;
       let (s_key, s_ok) = st.resolve(&sl.root, &sl.segs, &sl.url, FOLLOW)?;
-      let Entry { kind: EntryKind::File { data, .. }, mode, mtime, atime, .. } = st.entry_if(&sl.root, &s_key, s_ok).ok_or_else(|| err(FsErrorCode::NotFound, &sl.url))? else {
+      let Entry { kind: EntryKind::File { data, .. }, mode, mtime, atime, .. } = st.require_entry(&sl.root, &s_key, s_ok, &sl.url)? else {
         return Err(err(FsErrorCode::IsADirectory, &sl.url));
       };
       let (data, mode, src_mtime, src_atime, len) = (Arc::clone(data), *mode, *mtime, *atime, data.len() as u64);
@@ -1186,7 +1128,7 @@ impl FsProvider for MemoryFs {
       store.touch_parent(&d_key, now);
       let (dst_mtime, dst_atime) = if opts.preserve_timestamps { (src_mtime, src_atime) } else { (now, now) };
       store.insert(d_key.clone(), Entry::file_arc(data, dst_mtime, dst_atime, now, mode, ver));
-      Ok((len, pending_one(hw, dl.root, d_key, false, if created { WatchEventKind::Create } else { WatchEventKind::Modify })))
+      Ok((len, pending_one(hw, &dl.root, &d_key, false, if created { WatchEventKind::Create } else { WatchEventKind::Modify })))
     })
   }
   fn symlink(&self, target: String, link: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
@@ -1201,15 +1143,14 @@ impl FsProvider for MemoryFs {
       let store = st.root_mut(&loc.root, now);
       store.touch_parent(&key, now);
       store.insert(key.clone(), Entry { kind: EntryKind::Symlink(target), mtime: now, atime: now, birthtime: now, mode: 0o777 });
-      Ok(((), pending_one(hw, loc.root, key, false, WatchEventKind::Create)))
+      Ok(((), pending_one(hw, &loc.root, &key, false, WatchEventKind::Create)))
     })
   }
   fn read_link(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<String>> {
     self.read_op(url, |loc, st| {
       ensure(!loc.trail, || err(FsErrorCode::NotADirectory, &loc.url))?;
       let (key, exists) = st.resolve(&loc.root, &loc.segs, &loc.url, NO_FOLLOW)?;
-      let entry = st.entry_if(&loc.root, &key, exists).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
-      match &entry.kind {
+      match &st.require_entry(&loc.root, &key, exists, &loc.url)?.kind {
         EntryKind::Symlink(t) => Ok(t.clone()),
         _ => Err(FsError::invalid_path(Some(loc.url.clone()), "not a symlink")),
       }
@@ -1222,16 +1163,14 @@ impl FsProvider for MemoryFs {
     self.write_op(url, |loc, st, hw| {
       loc.check_file(false)?;
       let (key, exists) = st.resolve(&loc.root, &loc.segs, &loc.url, FOLLOW)?;
-      let entry = st.entry_if(&loc.root, &key, exists).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
-      ensure(matches!(entry.kind, EntryKind::File { .. }), || err(FsErrorCode::IsADirectory, &loc.url))?;
-      ensure(len <= self.max_file_bytes, || size_limit_err(len, self.max_file_bytes, &loc.url))?;
-      let new_len = usize::try_from(len).map_err(|_| fserr(FsErrorCode::Unknown, &loc.url, "truncate length overflow"))?;
-      let (now, ver) = (now_millis(), st.next_version());
-      if let Some(Entry { kind: EntryKind::File { data, version }, mtime, .. }) = st.entry_mut(&loc.root, &key) {
+      ensure(exists, || err(FsErrorCode::NotFound, &loc.url))?;
+      st.mutate_file(&loc.root, &key, &loc.url, |data| {
+        ensure(len <= self.max_file_bytes, || size_limit_err(len, self.max_file_bytes, &loc.url))?;
+        let new_len = usize::try_from(len).map_err(|_| fserr(FsErrorCode::Unknown, &loc.url, "truncate length overflow"))?;
         Arc::make_mut(data).resize(new_len, 0);
-        (*mtime, *version) = (now, ver);
-      }
-      Ok(((), pending_one(hw, loc.root, key, false, WatchEventKind::Modify)))
+        Ok(())
+      })?;
+      Ok(((), pending_one(hw, &loc.root, &key, false, WatchEventKind::Modify)))
     })
   }
   fn set_times(&self, url: Url, times: FileTimes, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
@@ -1276,12 +1215,10 @@ impl FsProvider for MemoryFs {
           detached.push((old_k, new_k, entry));
         }
       }
-      let pending = if hw {
-        let mut removes = Vec::with_capacity(detached.len() * 2);
-        let mut creates = Vec::with_capacity(detached.len());
-        for (old_k, new_k, entry) in detached.into_iter().rev() {
-          let is_d = entry.is_dir();
-          store.insert(new_k.clone(), entry);
+      let (mut removes, mut creates) = if hw { (Vec::with_capacity(detached.len() * 2), Vec::with_capacity(detached.len())) } else { (Vec::new(), Vec::new()) };
+      for (old_k, new_k, entry) in detached.into_iter().rev() {
+        let is_d = entry.is_dir();
+        if hw {
           removes.push((old_k, is_d, if is_d { WatchEventKind::RemoveDir } else { WatchEventKind::Remove }));
           let kind = if is_d {
             WatchEventKind::CreateDir
@@ -1290,16 +1227,12 @@ impl FsProvider for MemoryFs {
           } else {
             WatchEventKind::Create
           };
-          creates.push((new_k, is_d, kind));
+          creates.push((new_k.clone(), is_d, kind));
         }
-        removes.extend(creates);
-        Some(PendingBatch { root: sl.root, events: PendingEvents::Many(removes) })
-      } else {
-        for (_, new_k, entry) in detached.into_iter().rev() {
-          store.insert(new_k, entry);
-        }
-        None
-      };
+        store.insert(new_k, entry);
+      }
+      removes.extend(creates);
+      let pending = hw.then_some(PendingBatch { root: sl.root, events: PendingEvents::Many(removes) });
       store.touch_parent(&s_key, now);
       store.touch_parent(&d_key, now);
       Ok(((), pending))
@@ -1322,8 +1255,7 @@ impl FsProvider for MemoryFs {
         (false, true) => FOLLOW_MISS,
         (false, false) => FOLLOW,
       };
-      let (key, exists) =
-        st.resolve(&loc.root, &loc.segs, &loc.url, mode).map_err(|e| if e.code == FsErrorCode::NotFound && has_im { fserr(FsErrorCode::VersionMismatch, &loc.url, "version mismatch") } else { e })?;
+      let (key, exists) = st.resolve(&loc.root, &loc.segs, &loc.url, mode).map_err(|e| map_not_found_im(e, has_im, &loc.url))?;
       check_file_target(false, key.is_empty(), has_im, &loc.url)?;
       let pending = if exists {
         ensure(!opts.create_new, || err(FsErrorCode::AlreadyExists, &loc.url))?;
@@ -1332,19 +1264,19 @@ impl FsProvider for MemoryFs {
         let EntryKind::File { data, version } = &mut entry.kind else {
           return Err(fserr(if has_im { FsErrorCode::VersionMismatch } else { FsErrorCode::IsADirectory }, &loc.url, "is a directory"));
         };
-        ensure(opts.if_match.as_ref().is_none_or(|exp| matches_version(*version, exp)), || fserr(FsErrorCode::VersionMismatch, &loc.url, "version mismatch"))?;
+        ensure(opts.if_match.as_ref().is_none_or(|exp| matches_version(*version, exp)), || ver_mismatch(&loc.url))?;
         if opts.truncate {
           let ver = st.next_ver + 1;
           Arc::make_mut(data).clear();
           entry.mtime = now;
           *version = ver;
           st.next_ver = ver;
-          pending_one(hw, loc.root.clone(), key.clone(), false, WatchEventKind::Modify)
+          pending_one(hw, &loc.root, &key, false, WatchEventKind::Modify)
         } else {
           None
         }
       } else {
-        ensure(!has_im, || fserr(FsErrorCode::VersionMismatch, &loc.url, "version mismatch"))?;
+        ensure(!has_im, || ver_mismatch(&loc.url))?;
         ensure(allow_create, || err(FsErrorCode::NotFound, &loc.url))?;
         let ridx = st.root_index(&loc.root).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
         let ver = st.next_ver + 1;
@@ -1353,7 +1285,7 @@ impl FsProvider for MemoryFs {
         store.touch_parent(&key, now);
         store.insert(key.clone(), Entry::file(Vec::new(), now, file_mode, ver));
         st.next_ver = ver;
-        pending_one(hw, loc.root.clone(), key.clone(), false, WatchEventKind::Create)
+        pending_one(hw, &loc.root, &key, false, WatchEventKind::Create)
       };
       let handle = MemoryFileHandle {
         state: Arc::clone(&self.state),
@@ -1383,7 +1315,7 @@ impl FsProvider for MemoryFs {
       ensure(!(is_dir && store.has_children(key)), || fserr(FsErrorCode::DirectoryNotEmpty, &url, "dir not empty"))?;
       store.remove(key);
       store.touch_parent(key, now_millis());
-      Ok((true, pending_one(hw, root.to_owned(), key.to_owned(), is_dir, if is_dir { WatchEventKind::RemoveDir } else { WatchEventKind::Remove })))
+      Ok((true, pending_one(hw, root, key, is_dir, if is_dir { WatchEventKind::RemoveDir } else { WatchEventKind::Remove })))
     }) {
       return ready_fut(res);
     }
@@ -1414,20 +1346,10 @@ impl FsProvider for MemoryFs {
     })
   }
   fn stat(&self, url: Url, follow: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
-    ready_fut(self.read_lookup(
-      url,
-      follow,
-      false,
-      false,
-      Some(|| {
-        let now = now_millis();
-        Stats { entry_type: EntryType::Directory, size: 0, mtime_ms: now, atime_ms: Some(now), birthtime_ms: Some(now), mode: Some(0o755), version: None, dev: None, ino: None }
-      }),
-      |_, _, entry, trail, u| {
-        ensure(!(trail && !entry.is_dir()), || err(FsErrorCode::NotADirectory, u))?;
-        Ok(entry.stats())
-      },
-    ))
+    ready_fut(self.read_lookup(url, follow, false, false, Some(virtual_root_stats), |_, _, entry, trail, u| {
+      ensure(!(trail && !entry.is_dir()), || err(FsErrorCode::NotADirectory, u))?;
+      Ok(entry.stats())
+    }))
   }
   fn resolve_and_stat(&self, url: Url, follow: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<crate::ResolveAndStatResult>> {
     ready_fut(Self::resolve_and_stat_one(&read(&self.state), &url, follow))
@@ -1440,13 +1362,13 @@ impl FsProvider for MemoryFs {
   fn readdir(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<DirEntryStream>> {
     ready_fut(self.read_lookup(url, true, false, false, Some(|| Box::pin(stream::empty()) as DirEntryStream), |store, key, entry, _, u| {
       ensure(entry.is_dir(), || err(FsErrorCode::NotADirectory, u))?;
-      Ok(Box::pin(stream::iter(store.direct_children(key))) as DirEntryStream)
+      Ok(Box::pin(stream::iter(store.direct_children(key).into_iter().map(Ok))) as DirEntryStream)
     }))
   }
   fn readdir_all(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<Vec<DirEntry>>> {
     ready_fut(self.read_lookup(url, true, false, false, Some(Vec::new), |store, key, entry, _, u| {
       ensure(entry.is_dir(), || err(FsErrorCode::NotADirectory, u))?;
-      Ok(store.direct_children_vec(key))
+      Ok(store.direct_children(key))
     }))
   }
   fn mkdir(&self, url: Url, recursive: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
@@ -1462,7 +1384,7 @@ impl FsProvider for MemoryFs {
         ensure(p_entry.is_dir(), || err(FsErrorCode::NotADirectory, &url))?;
         p_entry.mtime = now;
         store.insert(key.to_owned(), Entry::dir(now));
-        Ok((true, pending_one(hw, root.to_owned(), key.to_owned(), true, WatchEventKind::CreateDir)))
+        Ok((true, pending_one(hw, root, key, true, WatchEventKind::CreateDir)))
       })
     {
       return ready_fut(res);
@@ -1513,7 +1435,7 @@ impl FsProvider for MemoryFs {
         }
         cur
       };
-      Ok(((), pending_one(hw, loc.root, created_key, true, WatchEventKind::CreateDir)))
+      Ok(((), pending_one(hw, &loc.root, &created_key, true, WatchEventKind::CreateDir)))
     })
   }
 }

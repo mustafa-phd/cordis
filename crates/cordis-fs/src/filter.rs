@@ -1,10 +1,12 @@
 use super::{
   FsError, FsResult,
-  glob::{CompiledGlob, ScannedGlob, fg_globstar_prefix, scan_glob},
+  glob::{GlobMatcher, GlobPattern, ScannedGlob, fg_globstar_prefix, scan_glob},
   path::path_prefix_match,
 };
 use std::sync::Arc;
+
 pub type FilterPredicate = Arc<dyn Fn(&str, bool) -> bool + Send + Sync>;
+
 #[derive(Clone)]
 pub enum WatchFilter {
   Patterns(Vec<String>),
@@ -18,10 +20,46 @@ impl std::fmt::Debug for WatchFilter {
     }
   }
 }
+
 pub enum CompiledWatchFilter {
   Patterns(FilterPredicate),
   Predicate(FilterPredicate),
 }
+
+enum FilterRule {
+  RootGroup { neg: bool, matcher: GlobMatcher },
+  Scoped { neg: bool, base: String, pat: Option<Option<GlobPattern>> },
+}
+impl FilterRule {
+  #[inline]
+  fn neg(&self) -> bool {
+    match self {
+      Self::RootGroup { neg, .. } | Self::Scoped { neg, .. } => *neg,
+    }
+  }
+  #[inline]
+  fn matches(&self, path: &str) -> bool {
+    match self {
+      Self::RootGroup { matcher, .. } => matcher.matches_upward(path),
+      Self::Scoped { base, pat, .. } => {
+        path_prefix_match(base, path)
+          && match pat {
+            None => true,
+            Some(None) => false,
+            Some(Some(p)) => p.matches_upward(path, base.len()),
+          }
+      }
+    }
+  }
+  #[inline]
+  fn dir_overlaps(&self, path: &str) -> bool {
+    match self {
+      Self::RootGroup { .. } => true,
+      Self::Scoped { base, .. } => path.is_empty() || path_prefix_match(base, path) || path_prefix_match(path, base),
+    }
+  }
+}
+
 impl CompiledWatchFilter {
   pub fn compile(filter: &WatchFilter) -> FsResult<Self> {
     let WatchFilter::Patterns(entries) = filter else {
@@ -30,35 +68,45 @@ impl CompiledWatchFilter {
         _ => unreachable!(),
       });
     };
-    let mut rules = Vec::with_capacity(entries.len());
+    let mut rules: Vec<FilterRule> = Vec::with_capacity(entries.len());
     for entry in entries {
       let (neg, raw) = entry.strip_prefix('!').map_or((false, entry.as_str()), |r| (true, r));
       let segs = norm_rel(raw).ok_or_else(|| FsError::invalid_path(None, format!("filter entry {entry:?} leads outside the watched directory")))?;
       let mut base_len = 0usize;
       let mut base = String::new();
       for &s in &segs {
-        if !s.as_bytes().iter().any(|&b| matches!(b, b'\\' | b'*' | b'?' | b'[')) {
-          if !base.is_empty() {
-            base.push('/');
-          }
-          base.push_str(s);
-          base_len += 1;
+        let lit = if !s.as_bytes().iter().any(|&b| matches!(b, b'\\' | b'*' | b'?' | b'[')) {
+          std::borrow::Cow::Borrowed(s)
         } else if let Ok(ScannedGlob::Literal(l)) = scan_glob(s, s, false, &mut 0) {
-          if !base.is_empty() {
-            base.push('/');
-          }
-          base.push_str(&l);
-          base_len += 1;
+          std::borrow::Cow::Owned(l)
         } else {
           break;
+        };
+        if !base.is_empty() {
+          base.push('/');
         }
+        base.push_str(&lit);
+        base_len += 1;
+      }
+      if base.is_empty() && base_len < segs.len() {
+        let joined = segs.join("/");
+        if let Some(FilterRule::RootGroup { neg: prev_neg, matcher }) = rules.last_mut()
+          && *prev_neg == neg
+        {
+          matcher.push_watch_pattern(&joined)?;
+        } else {
+          let mut matcher = GlobMatcher::default();
+          matcher.push_watch_pattern(&joined)?;
+          rules.push(FilterRule::RootGroup { neg, matcher });
+        }
+        continue;
       }
       let pat = if base_len < segs.len() {
         let joined = segs.join("/");
         let compiled = match scan_glob(&joined, &joined, false, &mut 0)? {
           ScannedGlob::Pattern { fg, .. } => {
             let pre = fg_globstar_prefix(&fg);
-            CompiledGlob::compile_validated(fg, pre)
+            GlobPattern::compile(fg, pre, false)
           }
           _ => None,
         };
@@ -66,25 +114,18 @@ impl CompiledWatchFilter {
       } else {
         None
       };
-      rules.push((neg, base, pat));
+      rules.push(FilterRule::Scoped { neg, base, pat });
     }
     let pred: FilterPredicate = Arc::new(move |path: &str, is_dir: bool| {
-      let best = rules.iter().enumerate().rev().find(|(_, (_, base, pat))| {
-        path_prefix_match(base, path)
-          && match pat {
-            None => true,
-            Some(None) => false,
-            Some(Some(compiled)) => matches_upward(compiled, path, base.len()),
-          }
-      });
-      if best.is_some_and(|(_, (neg, _, _))| !*neg) {
+      let best = rules.iter().enumerate().rev().find(|(_, r)| r.matches(path));
+      if best.is_some_and(|(_, r)| !r.neg()) {
         return true;
       }
       if !is_dir {
         return false;
       }
       let min_idx = best.map_or(0, |(i, _)| i + 1);
-      rules[min_idx..].iter().any(|(neg, base, _)| !*neg && (path.is_empty() || path_prefix_match(base, path) || path_prefix_match(path, base)))
+      rules[min_idx..].iter().any(|r| !r.neg() && r.dir_overlaps(path))
     });
     Ok(Self::Patterns(pred))
   }
@@ -101,6 +142,7 @@ impl CompiledWatchFilter {
     }
   }
 }
+
 fn norm_rel(raw: &str) -> Option<Vec<&str>> {
   (!raw.starts_with('/')).then_some(())?;
   raw.split('/').try_fold(Vec::new(), |mut segs, s| {
@@ -111,42 +153,4 @@ fn norm_rel(raw: &str) -> Option<Vec<&str>> {
     }
     Some(segs)
   })
-}
-fn matches_upward(compiled: &CompiledGlob, path: &str, min_len: usize) -> bool {
-  let trimmed = path.trim_start_matches('/');
-  match compiled {
-    CompiledGlob::PrefixTree(_) | CompiledGlob::AnyDepthDir(_) => return compiled.is_match(trimmed),
-    CompiledGlob::AnyDepthSuffix(suf) => {
-      let (tb, sb) = (trimmed.as_bytes(), suf.as_bytes());
-      let slen = sb.len();
-      if slen == 0 || tb.len() < slen {
-        return false;
-      }
-      if tb.ends_with(sb) {
-        return true;
-      }
-      let last = sb[slen - 1];
-      let mut i = slen;
-      while i < tb.len() {
-        if tb[i] == b'/' && tb[i - 1] == last && tb[i - slen..i] == *sb {
-          return true;
-        }
-        i += 1;
-      }
-      return false;
-    }
-    _ => {}
-  }
-  let mut end = path.len();
-  while end >= min_len {
-    let slice = path[..end].trim_start_matches('/');
-    if compiled.is_match(slice) {
-      return true;
-    }
-    match path[..end].rfind('/') {
-      Some(pos) if pos > 0 && pos >= min_len => end = pos,
-      _ => break,
-    }
-  }
-  false
 }
