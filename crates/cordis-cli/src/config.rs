@@ -582,10 +582,7 @@ pub fn resolve_config_sync(cfg_path: &Path, env_res: &CliEnvResult, env_prefix: 
     &merged,
     env_map,
     env_map.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-    Some(&env_res.loaded.sources),
-    env_prefix,
-    DEFAULT_ENV_SEPARATOR,
-    cli_overrides,
+    EnvOverrideOptions { sources: Some(&env_res.loaded.sources), prefix: env_prefix, separator: DEFAULT_ENV_SEPARATOR, cli_overrides },
     Some(&mut file_origins),
   )
   .map_err(|issues| {
@@ -1021,11 +1018,17 @@ fn apply_cli_overrides_with_origins(value: &mut ConfigValue, overrides: &[(Strin
   }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct EnvOverrideOptions<'a> {
+  pub(crate) sources: Option<&'a BTreeMap<String, EnvValueSource>>,
+  pub(crate) prefix: Option<&'a str>,
+  pub(crate) separator: &'a str,
+  pub(crate) cli_overrides: &'a [(String, String)],
+}
+
 pub(crate) fn apply_env_and_overrides_generic<'a, E: EnvLookup>(
-  merged: &ConfigValue, env_lookup: &E, env_iter: impl Iterator<Item = (&'a str, &'a str)>, env_sources: Option<&BTreeMap<String, EnvValueSource>>, env_prefix: Option<&str>, env_separator: &str,
-  cli_overrides: &[(String, String)], file_origins: Option<&mut OriginMap>,
+  merged: &ConfigValue, env_lookup: &E, env_iter: impl Iterator<Item = (&'a str, &'a str)>, opts: EnvOverrideOptions<'_>, file_origins: Option<&mut OriginMap>,
 ) -> Result<(ConfigValue, OriginMap), Vec<InterpolationIssue>> {
+  let EnvOverrideOptions { sources: env_sources, prefix: env_prefix, separator: env_separator, cli_overrides } = opts;
   let (mut pos_vars, mut issues) = (HashMap::new(), Vec::new());
   let mut resolved = interpolate_walk(merged, env_lookup, &[], &mut issues, env_sources.map(|_| &mut pos_vars));
   ensure(issues.is_empty(), || issues)?;

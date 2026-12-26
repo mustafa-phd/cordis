@@ -1613,15 +1613,17 @@ async fn declarative_hmr_binds_template_registry_and_deduplicates_registry_refs_
   let comps = cordis_cli::ComponentMap::new();
   register_builtin_components_with_wasm_loader(
     &comps,
-    fs.clone(),
-    logger_svc.logger("test"),
-    Some(dir.path().to_path_buf()),
-    None,
-    ServerRouteRegistry::new(),
-    false,
-    Some(loader.clone()),
-    None,
-    Some(tpl_reg.clone()),
+    cordis_cli::BuiltinComponentDeps {
+      fs: fs.clone(),
+      logger: logger_svc.logger("test"),
+      base_dir: Some(dir.path().to_path_buf()),
+      env_map: None,
+      route_registry: ServerRouteRegistry::new(),
+      allow_loopback_http: false,
+      wasm_loader: Some(loader.clone()),
+      env_reload: None,
+      template_registry: Some(tpl_reg.clone()),
+    },
   );
 
   // 1. Declarative `@cordisjs/hmr` automatically binds `TemplateServiceRegistry` without manual `bind_template_registry`.

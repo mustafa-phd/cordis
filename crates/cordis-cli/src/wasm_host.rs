@@ -222,7 +222,7 @@ fn template_service_config_schema() -> &'static SchemaType {
       .field("emit_link_headers", SchemaType::Boolean, false)
       .with_description("Emit HTTP Link preload headers for rendered assets")
       .build();
-    let mut b = SchemaType::object()
+    let cli_fields = SchemaType::object()
       .field("dir", s1(), false)
       .with_description("Relative directory under project root to preload and watch templates")
       .field("root", s1(), false)
@@ -230,20 +230,9 @@ fn template_service_config_schema() -> &'static SchemaType {
       .field("routes", routes_schema, false)
       .with_description("Declarative HTTP routes mapped to templates (map or list form)")
       .field("render_options", render_options_schema, false)
-      .with_description("SSR rendering options");
-    for (k, d) in [
-      ("max_fuel", "Maximum VM execution fuel per render"),
-      ("max_depth", "Maximum template nesting/call depth"),
-      ("max_loop_iterations", "Maximum loop iterations per render"),
-      ("max_allocations", "Maximum heap allocations per render"),
-      ("max_artifacts", "Maximum compiled templates retained in cache"),
-      ("max_source_bytes", "Maximum template source file size in bytes"),
-      ("max_scoped_per_shard", "Maximum scoped compiled templates per cache shard"),
-      ("max_concurrent_renders", "Maximum concurrent template renders"),
-    ] {
-      b = b.field(k, u1(), false).with_description(d);
-    }
-    b.field("render_permit_timeout_ms", u0(), false).with_description("Maximum wait time in milliseconds for a render permit (0 fails fast)").build()
+      .with_description("SSR rendering options")
+      .build();
+    cordis_template::config_schema().clone().merge(cli_fields)
   });
   &SCHEMA
 }
@@ -428,7 +417,7 @@ impl WasmSpawnerState {
 pub fn resolve_wasm_manifest_for_path(
   path: &Path, name: &str, decl: &ConfigValue, base_dir: Option<&Path>, loader: Option<&WasmPluginLoader>, preloaded: Option<&WasmPluginManifest>, cli_inject: &[String],
 ) -> Result<WasmPluginManifest, (&'static str, String)> {
-  resolve_wasm_manifest_with_sidecar_override(path, name, decl, base_dir, loader, preloaded, None, cli_inject)
+  resolve_wasm_manifest_with_sidecar_override(path, name, decl, &WasmManifestResolveCtx { base_dir, loader, preloaded, verified_sidecar: None, cli_inject })
 }
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -898,11 +887,16 @@ fn resolve_confined_wasm_path(spec: &str, base_dir: Option<&Path>) -> Result<Pat
   ensure_confined(&base.join(clean), base, spec)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn resolve_wasm_manifest_with_sidecar_override(
-  path: &Path, name: &str, decl: &ConfigValue, base_dir: Option<&Path>, loader: Option<&WasmPluginLoader>, preloaded: Option<&WasmPluginManifest>, verified_sidecar: Option<&WasmPluginManifest>,
-  cli_inject: &[String],
-) -> Result<WasmPluginManifest, (&'static str, String)> {
+struct WasmManifestResolveCtx<'a> {
+  base_dir: Option<&'a Path>,
+  loader: Option<&'a WasmPluginLoader>,
+  preloaded: Option<&'a WasmPluginManifest>,
+  verified_sidecar: Option<&'a WasmPluginManifest>,
+  cli_inject: &'a [String],
+}
+
+fn resolve_wasm_manifest_with_sidecar_override(path: &Path, name: &str, decl: &ConfigValue, ctx: &WasmManifestResolveCtx<'_>) -> Result<WasmPluginManifest, (&'static str, String)> {
+  let WasmManifestResolveCtx { base_dir, loader, preloaded, verified_sidecar, cli_inject } = *ctx;
   let disk_sidecar =
     if let Some(vs) = verified_sidecar { Some((path.to_path_buf(), vs.clone())) } else { load_confined_sidecar_manifest(path, base_dir).map_err(|e| herr("INVALID_WASM_MANIFEST", e))? };
   let (effective_sidecar, sig) = match (disk_sidecar, preloaded) {
@@ -964,7 +958,7 @@ pub(crate) fn prepare_wasm_decl_with_verified(
   let path = resolve_confined_wasm_path(name, base_dir).map_err(|e| herr("WASM_PATH_OUTSIDE_BASE_DIR", e))?;
   let preloaded = decl.spec_id().and_then(|id| preloaded_manifests.get(id));
   let verified = verified_manifests.get(&path);
-  let manifest = resolve_wasm_manifest_with_sidecar_override(&path, name, decl, base_dir, loader, preloaded, verified, cli_inject)?;
+  let manifest = resolve_wasm_manifest_with_sidecar_override(&path, name, decl, &WasmManifestResolveCtx { base_dir, loader, preloaded, verified_sidecar: verified, cli_inject })?;
   Ok((path, manifest))
 }
 
