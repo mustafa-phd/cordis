@@ -819,9 +819,6 @@ impl Target {
     };
     self.handle.set_permissions(&self.rel, perms)
   }
-  pub(super) fn create_dir(&self, recursive: bool) -> io::Result<()> {
-    if recursive { self.handle.create_dir_all(&self.rel) } else { self.handle.create_dir(&self.rel) }
-  }
   pub(super) fn remove(&self, is_dir: bool, recursive: bool) -> io::Result<()> {
     match (is_dir, recursive) {
       (false, _) => self.handle.remove_file(&self.rel),

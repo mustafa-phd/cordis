@@ -216,12 +216,16 @@ pub fn run_check(o: &CheckOptions, penv: Option<&BTreeMap<String, String>>) -> C
     }
   };
   let base = base_dir(path);
-  wasm_paths.iter().map(|n| (n, resolve_rel(base, n))).filter(|(_, wp)| !wp.is_file()).for_each(|(n, wp)| diags.push(fdiag("missing_file", n, format!("WASM plugin not found: {}", wp.display()))));
+  wasm_paths
+    .iter()
+    .map(|n| (n, crate::wasm_host::resolve_wasm_specifier_with_confinement(base, n).1))
+    .filter(|(_, wp)| !wp.is_file())
+    .for_each(|(n, wp)| diags.push(fdiag("missing_file", n, format!("WASM plugin not found: {}", wp.display()))));
   for ep in &o.extra_plugins {
     match validate_wasm_plugin_path(ep) {
       Err(e) => diags.push(fdiag("plugin_policy", ep, e.to_string())),
       Ok(()) => {
-        let wp = resolve_rel(base, ep);
+        let (_, wp, _) = crate::wasm_host::resolve_wasm_specifier_with_confinement(base, ep);
         (!wp.is_file()).then(|| diags.push(fdiag("missing_file", ep, format!("extra WASM plugin not found: {}", wp.display()))));
       }
     }
@@ -414,8 +418,8 @@ fn run_doctor_pass(
       checks.push(dcheck(&lbl, Fail, e.to_string()));
       continue;
     }
-    let p = resolve_rel(base, &raw);
-    let matched_build = plugin_builds.iter().enumerate().find(|(_, b)| resolve_rel(base, &b.output) == p);
+    let (clean, p, sidecar_base) = crate::wasm_host::resolve_wasm_specifier_with_confinement(base, &raw);
+    let matched_build = plugin_builds.iter().enumerate().find(|(_, b)| crate::wasm_host::resolve_wasm_specifier_with_confinement(base, &b.output).1 == p);
     let bytes = match read_bounded_bytes(&p, MAX_WASM_FILE_BYTES) {
       Ok(b) => b,
       Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -445,7 +449,7 @@ fn run_doctor_pass(
     }
     if let Some(ref st) = store {
       let se = |e: &dyn std::fmt::Display| format!("signature verification failed: {e}");
-      let sidecar = match load_confined_sidecar_manifest(&p, Some(base)) {
+      let sidecar = match load_confined_sidecar_manifest(&p, sidecar_base) {
         Ok(s) => s,
         Err(e) => {
           checks.push(dcheck(&lbl, Fail, se(&e)));
@@ -461,14 +465,14 @@ fn run_doctor_pass(
         Ok(_) => checks.push(dcheck(&lbl, Pass, "valid WASM component and signature")),
         Err(crate::signing::WasmSigVerifyError::MissingSignature(err)) => {
           let (hint, cmd, fixable) = if let Some(sk_raw) = matched_build.and_then(|(_, b)| b.sign_key.as_deref()) {
-            let cmd = format!("cordis sign-wasm {raw} --key {sk_raw}{name_arg}");
+            let cmd = format!("cordis sign-wasm {clean} --key {sk_raw}{name_arg}");
             if collect_fixes {
               let kind = DoctorFixKind::SignPlugin { wasm_path: p, sign_key_path: resolve_rel(base, sk_raw), plugin_name: expected_name };
               planned.push(PlannedDoctorFix { check: lbl.clone(), command: cmd.clone(), kind });
             }
             (format!("Sign `{raw}` with configured ML-DSA-65 secret key `{sk_raw}`"), cmd, true)
           } else {
-            (format!("Sign `{raw}` with a trusted ML-DSA-65 secret key"), format!("cordis sign-wasm {raw} --key {DEFAULT_SECRET_KEY_PATH}{name_arg}"), false)
+            (format!("Sign `{raw}` with a trusted ML-DSA-65 secret key"), format!("cordis sign-wasm {clean} --key {DEFAULT_SECRET_KEY_PATH}{name_arg}"), false)
           };
           checks.push(dcheck_with_fix(&lbl, Fail, se(&err), Some(hint), Some(cmd), fixable));
         }

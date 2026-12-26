@@ -6,7 +6,7 @@ use crate::common::{TestProject, assert_err_contains, base_worker_config, build_
 #[cfg(feature = "json")]
 use cordis_cli::export_config_json_schema;
 use cordis_cli::{
-  BootOptions, BuiltinTemplate, CheckOptions, CheckStatus, CliAction, ColorChoice, ComponentMap, CreateArgs, DEFAULT_MAX_FRAME_SIZE, DaemonConfig, DevExec, DevOptions, DoctorOptions, EXIT_CODE_FATAL,
+  BootOptions, BuiltinTemplate, CheckOptions, CheckStatus, CliAction, ColorChoice, ComponentMap, CreateArgs, DEFAULT_MAX_FRAME_SIZE, DaemonConfig, DevOptions, DoctorOptions, EXIT_CODE_FATAL,
   EXIT_CODE_RELOAD, EnvLoadOptions, ExitDecision, FRAME_HEADER_LEN, HeartbeatPayload, Include, IncludeConfig, IpcError, IpcMessage, KeygenOptions, LoadedEnv, MAX_CONFIG_FILE_BYTES,
   MAX_KEY_FILE_BYTES, MAX_LEDGER_FILE_BYTES, MAX_MANIFEST_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, NativeRuntime, ScaffoldOptions, SignLedgerOptions, SignWasmOptions, SignalKind,
   SupervisorPolicy, VerifyLedgerOptions, VerifyWasmOptions, WatchBatch, WatchDebouncer, WorkerConfig, WorkerExitStatus, build_dependency_graph_from_value, build_logger, decode_frame, encode_frame,
@@ -16,12 +16,12 @@ use cordis_cli::{
 };
 #[cfg(unix)]
 use cordis_cli::{ConfigBootstrap, ExitPayload, SharedState, StartPayload, Supervisor, WorkerLaunchSpec, bind_unix_listener, create_private_socket_dir, run_supervised_worker};
+#[cfg(feature = "builder")]
+use cordis_cli::{DevExec, atomic_write_wasm, run_command_bounded, run_dev, validate_rust_plugin_source};
 #[cfg(feature = "hmr")]
 use cordis_cli::{
   HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_RELOAD_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl, HmrReloadRequest, HmrServerHandle, MAX_HMR_RELOAD_PATH_LEN, MAX_HMR_RELOAD_PATHS, WasmHmr,
 };
-#[cfg(feature = "builder")]
-use cordis_cli::{atomic_write_wasm, run_command_bounded, run_dev, validate_rust_plugin_source};
 use cordis_core::{Component, Context, EffectOutput};
 use cordis_fs::{Fs, LocalFs, WatchFilter, WatchOptions};
 use cordis_integrity::{IntegrityLedger, MlDsa65Keypair};

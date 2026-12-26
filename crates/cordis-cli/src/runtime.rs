@@ -56,7 +56,7 @@ priv_structs! {
   pub struct NativeRuntime {
     ctx: Context, include: Include, loader: WasmPluginLoader, bridges: RegisteredWasmBridges, env_reload: EnvReloadRegistry,
     #[cfg(feature = "template")] template_services: TemplateServiceRegistry,
-    logger: Logger, ledger_out: Option<PathBuf>, kv_store_path: Option<PathBuf>, _fs_mount: MountGuard, watched_env_paths: Vec<PathBuf>,
+    logger: Logger, ledger_out: Option<PathBuf>, kv_store_path: Option<PathBuf>, _fs_mount: MountGuard, _wasm_fs_mount: MountGuard, watched_env_paths: Vec<PathBuf>,
     env_watches: EnvWatchGuard, env_watch_task: Option<JoinHandle<()>>,
   }
   struct EnvWatchCtx { cfg_str: String, env_opts: EnvLoadOptions, penv: Arc<BTreeMap<String, String>>, include: Include, live_env: LiveEnvMap, env_reload: EnvReloadRegistry, logger: Logger }
@@ -487,17 +487,29 @@ impl NativeRuntime {
     ctx.provide(Arc::new(fs.clone())).map_err(StartupError::boot)?;
     ctx.provide_named("std:logger", Arc::new(logger.clone())).map_err(StartupError::boot)?;
     let validated_wasm_fs_root = config.wasm_fs_root.as_deref().map(cordis_package_wasm::validate_fs_root).transpose().map_err(StartupError::boot)?;
-    let intercept = match validated_wasm_fs_root.as_deref() {
+    let (intercept, wasm_confined_root) = match validated_wasm_fs_root.as_deref() {
       Some(root) => {
         let mut u = cordis_fs::resolve_path(root, Some(&base_url)).map_err(StartupError::boot)?;
         if !u.path().ends_with('/') {
           u.set_path(&format!("{}/", u.path()));
         }
-        cordis_fs::FsIntercept::allow(u.as_str(), cordis_fs::FsPermissionSet::ALL)
+        let confined_path = match u.to_file_path() {
+          Ok(p) => {
+            let canon = std::fs::canonicalize(&p).unwrap_or(p);
+            if let Ok(cu) = Url::from_directory_path(&canon) {
+              u = cu;
+            }
+            canon
+          }
+          Err(()) => base_dir_canon.clone(),
+        };
+        (cordis_fs::FsIntercept::allow(u.as_str(), cordis_fs::FsPermissionSet::ALL), confined_path)
       }
-      None => cordis_fs::FsIntercept::deny_all(),
+      None => (cordis_fs::FsIntercept::deny_all(), base_dir_canon.clone()),
     };
-    let fs_scope = crate::wasm_bridges::WasmFsScope::new(fs.with_intercept(intercept).map_err(StartupError::boot)?, base_url.clone()).map_err(StartupError::boot)?;
+    let wasm_fs = Fs::with_base_url(base_url.clone()).map_err(StartupError::boot)?;
+    let _wasm_fs_mount = wasm_fs.mount("file:", Arc::new(LocalFs::confined(wasm_confined_root))).map_err(StartupError::boot)?;
+    let fs_scope = crate::wasm_bridges::WasmFsScope::new(wasm_fs.with_intercept(intercept).map_err(StartupError::boot)?, base_url.clone()).map_err(StartupError::boot)?;
     ctx.provide_named(cordis_package_wasm::wire::services::SERVICE_FS, Arc::new(crate::wasm_bridges::fs_rpc_service(fs_scope))).map_err(StartupError::boot)?;
     let (icfg_env, icfg_pfx) =
       (Some(Arc::new(env_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())), config.env.env_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned));
@@ -624,9 +636,9 @@ impl NativeRuntime {
     });
     let (ledger_out, lg) = (config.ledger_out.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|raw| resolve_relative_path(&base_dir, raw)), logger.clone());
     #[cfg(feature = "template")]
-    let rt = Self { ctx, include, loader, bridges, env_reload, template_services, logger: lg, ledger_out, kv_store_path, _fs_mount, watched_env_paths, env_watches, env_watch_task };
+    let rt = Self { ctx, include, loader, bridges, env_reload, template_services, logger: lg, ledger_out, kv_store_path, _fs_mount, _wasm_fs_mount, watched_env_paths, env_watches, env_watch_task };
     #[cfg(not(feature = "template"))]
-    let rt = Self { ctx, include, loader, bridges, env_reload, logger: lg, ledger_out, kv_store_path, _fs_mount, watched_env_paths, env_watches, env_watch_task };
+    let rt = Self { ctx, include, loader, bridges, env_reload, logger: lg, ledger_out, kv_store_path, _fs_mount, _wasm_fs_mount, watched_env_paths, env_watches, env_watch_task };
     Ok(rt)
   }
   pub async fn shutdown(mut self) {

@@ -14,6 +14,8 @@ runtime = [
   "dep:cordis-core",
   "dep:cordis-fs",
   "cordis-fs/local",
+  "cordis-integrity/pqc",
+  "cordis-integrity/ledger",
   "dep:cordis-logger",
   "dep:cordis-spec",
   "dep:cordis-package-wasm",
@@ -47,7 +49,6 @@ serde = { workspace = true, features = ["std"] }
 cordis-core = { path = "../cordis-core", optional = true }
 cordis-fs = { path = "../cordis-fs", default-features = false, optional = true }
 cordis-http = { path = "../cordis-http", optional = true }
-cordis-integrity = { path = "../cordis-integrity", features = ["pqc", "ledger"] }
 cordis-logger = { path = "../cordis-logger", optional = true }
 cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false, optional = true }
 cordis-server = { path = "../cordis-server", optional = true }
