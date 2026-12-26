@@ -13,7 +13,7 @@ use cordis_server::{
 use cordis_server::{Json, StatusCode};
 use serde::{Deserialize, Serialize};
 
-use crate::common::{TestRequest, dispose, get_sync, in_mem, send, send_get, send_post, start_no_comp};
+use crate::common::{TestRequest, assert_internal_err, dispose, get_sync, in_mem, send, send_get, send_post, start_no_comp};
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct UserPath {
@@ -549,7 +549,7 @@ async fn matched_route_and_matched_path_extractor_across_dispatch_lifecycle() {
       async_middleware(|req, res, _next| async move {
         let opt = Option::<MatchedPath>::from_request_parts(&req).unwrap();
         assert_eq!(opt, None);
-        assert!(MatchedPath::from_request_parts(&req).is_err());
+        assert_internal_err(MatchedPath::from_request_parts(&req), "missing matched route path");
         assert_eq!(req.matched_route(), None);
         res.status(404).text("fallback-ok");
         Ok(None)

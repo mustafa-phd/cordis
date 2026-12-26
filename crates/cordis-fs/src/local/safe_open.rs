@@ -264,10 +264,18 @@ pub fn open_path_nofollow(path: &Path) -> io::Result<PathTarget> {
   if !cfg!(any(unix, windows)) {
     return Err(io::Error::new(io::ErrorKind::Unsupported, "atomic symlink-safe open unsupported"));
   }
-  #[cfg_attr(not(windows), allow(unused_mut))]
-  let mut opts = SafeOpenOptions::read_only().to_cap_options(true);
-  #[cfg(windows)]
-  opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+  let opts = {
+    #[cfg(windows)]
+    {
+      let mut o = SafeOpenOptions::read_only().to_cap_options(true);
+      o.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+      o
+    }
+    #[cfg(not(windows))]
+    {
+      SafeOpenOptions::read_only().to_cap_options(true)
+    }
+  };
   let file = parent_dir.open_with(leaf, &opts).map_err(|e| map_leaf_err(&parent_dir, leaf, e, false))?.into_std();
   let meta = file.metadata()?;
   if meta.file_type().is_symlink() {

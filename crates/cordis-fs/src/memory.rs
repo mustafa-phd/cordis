@@ -18,7 +18,7 @@ use std::{
   collections::{BTreeMap, VecDeque},
   sync::{
     Arc, RwLock, Weak,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
   },
 };
 use url::Url;
@@ -160,9 +160,33 @@ fn check_virtual_root<T>(st: &State, root: &str, is_root: bool, on_virtual_root:
   (is_root && st.get_root(root).is_none()).then_some(on_virtual_root).flatten().map(|vr| vr())
 }
 
+struct FileNode {
+  data: Arc<Vec<u8>>,
+  version: u64,
+  mtime: i64,
+  atime: i64,
+  birthtime: i64,
+  mode: u32,
+}
+impl FileNode {
+  fn stats(&self) -> Stats {
+    Stats {
+      entry_type: EntryType::File,
+      size: self.data.len() as u64,
+      mtime_ms: self.mtime,
+      atime_ms: Some(self.atime),
+      birthtime_ms: Some(self.birthtime),
+      mode: Some(self.mode),
+      version: Some(format_version(self.version)),
+      dev: None,
+      ino: None,
+    }
+  }
+}
+
 enum EntryKind {
   Dir,
-  File { data: Arc<Vec<u8>>, version: u64 },
+  File(Arc<RwLock<FileNode>>),
   Symlink(String),
 }
 struct Entry {
@@ -180,7 +204,13 @@ impl Entry {
     Self::file_arc(Arc::new(data), now, now, now, mode, version)
   }
   fn file_arc(data: Arc<Vec<u8>>, mtime: i64, atime: i64, birthtime: i64, mode: u32, version: u64) -> Self {
-    Self { kind: EntryKind::File { data, version }, mtime, atime, birthtime, mode }
+    Self { kind: EntryKind::File(Arc::new(RwLock::new(FileNode { data, version, mtime, atime, birthtime, mode }))), mtime, atime, birthtime, mode }
+  }
+  fn file_node(&self) -> Option<&Arc<RwLock<FileNode>>> {
+    match &self.kind {
+      EntryKind::File(n) => Some(n),
+      _ => None,
+    }
   }
   fn is_dir(&self) -> bool {
     matches!(self.kind, EntryKind::Dir)
@@ -191,16 +221,25 @@ impl Entry {
   fn entry_type(&self) -> EntryType {
     match &self.kind {
       EntryKind::Dir => EntryType::Directory,
-      EntryKind::File { .. } => EntryType::File,
+      EntryKind::File(_) => EntryType::File,
       EntryKind::Symlink(_) => EntryType::Symlink,
     }
   }
   fn stats(&self) -> Stats {
-    let (entry_type, size, version) = match &self.kind {
-      EntryKind::File { data, version } => (EntryType::File, data.len() as u64, Some(format_version(*version))),
-      _ => (self.entry_type(), 0, None),
-    };
-    Stats { entry_type, size, mtime_ms: self.mtime, atime_ms: Some(self.atime), birthtime_ms: Some(self.birthtime), mode: Some(self.mode), version, dev: None, ino: None }
+    match &self.kind {
+      EntryKind::File(node) => read(node).stats(),
+      _ => Stats {
+        entry_type: self.entry_type(),
+        size: 0,
+        mtime_ms: self.mtime,
+        atime_ms: Some(self.atime),
+        birthtime_ms: Some(self.birthtime),
+        mode: Some(self.mode),
+        version: None,
+        dev: None,
+        ino: None,
+      },
+    }
   }
 }
 
@@ -433,25 +472,20 @@ impl RootStore {
 
 #[derive(Default)]
 struct State {
-  roots: Vec<(String, RootStore)>,
-  next_ver: u64,
+  roots: FastHashMap<String, RootStore>,
+  next_ver: Arc<AtomicU64>,
 }
 impl State {
-  fn next_version(&mut self) -> u64 {
-    self.next_ver += 1;
-    self.next_ver
+  fn next_version(&self) -> u64 {
+    self.next_ver.fetch_add(1, Ordering::Relaxed) + 1
   }
   #[inline]
   fn get_root(&self, root: &str) -> Option<&RootStore> {
-    self.roots.iter().find(|(k, _)| k.as_str() == root).map(|(_, v)| v)
+    self.roots.get(root)
   }
   #[inline]
   fn get_root_mut(&mut self, root: &str) -> Option<&mut RootStore> {
-    self.roots.iter_mut().find(|(k, _)| k.as_str() == root).map(|(_, v)| v)
-  }
-  #[inline]
-  fn root_index(&self, root: &str) -> Option<usize> {
-    self.roots.iter().position(|(k, _)| k.as_str() == root)
+    self.roots.get_mut(root)
   }
   fn entry(&self, root: &str, key: &str) -> Option<&Entry> {
     self.get_root(root).and_then(|m| m.get(key))
@@ -467,26 +501,19 @@ impl State {
   }
   #[inline]
   fn mutate_file<T>(&mut self, root: &str, key: &str, url: &Url, f: impl FnOnce(&mut Arc<Vec<u8>>) -> FsResult<T>) -> FsResult<T> {
-    let ver = self.next_ver + 1;
-    let now = now_millis();
-    let entry = self.entry_mut(root, key).ok_or_else(|| err(FsErrorCode::NotFound, url))?;
-    let EntryKind::File { data, version } = &mut entry.kind else {
-      return Err(err(FsErrorCode::IsADirectory, url));
-    };
-    let out = f(data)?;
-    entry.mtime = now;
-    *version = ver;
-    self.next_ver = ver;
+    let entry = self.entry(root, key).ok_or_else(|| err(FsErrorCode::NotFound, url))?;
+    let node = entry.file_node().ok_or_else(|| err(FsErrorCode::IsADirectory, url))?;
+    let mut guard = write(node);
+    let out = f(&mut guard.data)?;
+    guard.mtime = now_millis();
+    guard.version = self.next_version();
     Ok(out)
   }
   fn root_mut(&mut self, root: &str, now: i64) -> &mut RootStore {
-    let idx = if let Some(i) = self.root_index(root) {
-      i
-    } else {
-      self.roots.push((root.to_owned(), RootStore::default()));
-      self.roots.len() - 1
-    };
-    let store = &mut self.roots[idx].1;
+    if !self.roots.contains_key(root) {
+      self.roots.insert(root.to_owned(), RootStore::default());
+    }
+    let store = self.roots.get_mut(root).expect("root inserted");
     store.ensure_root(now);
     store
   }
@@ -634,6 +661,8 @@ fn locate(url: Url) -> FsResult<Loc> {
 struct MemoryFileHandle {
   state: Arc<RwLock<State>>,
   watchers: Arc<WatchHub>,
+  next_ver: Arc<AtomicU64>,
+  node: Arc<RwLock<FileNode>>,
   root: String,
   key: String,
   url: Url,
@@ -655,9 +684,26 @@ impl MemoryFileHandle {
     self.check_open()?;
     ensure(self.can_write, || fserr(FsErrorCode::PermissionDenied, &self.url, "file handle not opened for writing"))
   }
-  fn with_write<T>(&self, f: impl FnOnce(&mut State, bool) -> FsResult<(T, Option<PendingBatch>)>) -> FsResult<T> {
+  fn emit_modify_if_linked(&self) {
+    if !self.watchers.has_any() {
+      return;
+    }
+    let linked = read(&self.state).entry(&self.root, &self.key).and_then(Entry::file_node).is_some_and(|n| Arc::ptr_eq(n, &self.node));
+    if linked && let Some(batch) = pending_one(true, &self.root, &self.key, false, WatchEventKind::Modify) {
+      self.watchers.dispatch(batch);
+    }
+  }
+  fn mutate_node<T>(&self, f: impl FnOnce(&mut Arc<Vec<u8>>) -> FsResult<T>) -> FsResult<T> {
     self.check_write()?;
-    with_write_lock(&self.state, &self.watchers, f)
+    let out = {
+      let mut guard = write(&self.node);
+      let out = f(&mut guard.data)?;
+      guard.mtime = now_millis();
+      guard.version = self.next_ver.fetch_add(1, Ordering::Relaxed) + 1;
+      out
+    };
+    self.emit_modify_if_linked();
+    Ok(out)
   }
 }
 impl FileHandle for MemoryFileHandle {
@@ -667,62 +713,50 @@ impl FileHandle for MemoryFileHandle {
       if len == 0 {
         return Ok(Vec::new());
       }
-      let st = read(&self.state);
-      let entry = st.entry(&self.root, &self.key).ok_or_else(|| err(FsErrorCode::NotFound, &self.url))?;
-      let EntryKind::File { data, .. } = &entry.kind else {
-        return Err(err(FsErrorCode::IsADirectory, &self.url));
-      };
-      if offset >= data.len() as u64 {
+      let guard = read(&self.node);
+      if offset >= guard.data.len() as u64 {
         return Ok(Vec::new());
       }
       let start = offset as usize;
-      let end = start.saturating_add(len.min(MAX_READ_AT_LEN)).min(data.len());
-      Ok(data[start..end].to_vec())
+      let end = start.saturating_add(len.min(MAX_READ_AT_LEN)).min(guard.data.len());
+      Ok(guard.data[start..end].to_vec())
     })())
   }
   fn write_at(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<usize>> {
     if data.is_empty() {
       return ready_fut(self.check_write().map(|()| 0));
     }
-    ready_fut(self.with_write(|st, hw| {
+    ready_fut(self.mutate_node(|buf| {
       let n = data.len();
-      st.mutate_file(&self.root, &self.key, &self.url, |buf| {
-        let start_u64 = if self.append { buf.len() as u64 } else { offset };
-        let end_u64 = start_u64.checked_add(n as u64).ok_or_else(|| size_limit_err(u64::MAX, self.max_file_bytes, &self.url))?;
-        ensure(end_u64 <= self.max_file_bytes, || size_limit_err(end_u64, self.max_file_bytes, &self.url))?;
-        let end = usize::try_from(end_u64).map_err(|_| fserr(FsErrorCode::Unknown, &self.url, "write offset overflow"))?;
-        let vec = Arc::make_mut(buf);
-        if self.append {
-          vec.extend_from_slice(&data);
-        } else {
-          let start = start_u64 as usize;
-          if end > vec.len() {
-            vec.resize(end, 0);
-          }
-          vec[start..end].copy_from_slice(&data);
+      let start_u64 = if self.append { buf.len() as u64 } else { offset };
+      let end_u64 = start_u64.checked_add(n as u64).ok_or_else(|| size_limit_err(u64::MAX, self.max_file_bytes, &self.url))?;
+      ensure(end_u64 <= self.max_file_bytes, || size_limit_err(end_u64, self.max_file_bytes, &self.url))?;
+      let end = usize::try_from(end_u64).map_err(|_| fserr(FsErrorCode::Unknown, &self.url, "write offset overflow"))?;
+      let vec = Arc::make_mut(buf);
+      if self.append {
+        vec.extend_from_slice(&data);
+      } else {
+        let start = start_u64 as usize;
+        if end > vec.len() {
+          vec.resize(end, 0);
         }
-        Ok(())
-      })?;
-      Ok((n, pending_one(hw, &self.root, &self.key, false, WatchEventKind::Modify)))
+        vec[start..end].copy_from_slice(&data);
+      }
+      Ok(n)
     }))
   }
   fn truncate(&self, len: u64) -> BoxFuture<'_, FsResult<()>> {
-    ready_fut(self.with_write(|st, hw| {
+    ready_fut(self.mutate_node(|data| {
       ensure(len <= self.max_file_bytes, || size_limit_err(len, self.max_file_bytes, &self.url))?;
       let new_len = usize::try_from(len).map_err(|_| fserr(FsErrorCode::Unknown, &self.url, "truncate length overflow"))?;
-      st.mutate_file(&self.root, &self.key, &self.url, |data| {
-        Arc::make_mut(data).resize(new_len, 0);
-        Ok(())
-      })?;
-      Ok(((), pending_one(hw, &self.root, &self.key, false, WatchEventKind::Modify)))
+      Arc::make_mut(data).resize(new_len, 0);
+      Ok(())
     }))
   }
   fn stat(&self) -> BoxFuture<'_, FsResult<Stats>> {
     ready_fut((|| {
       self.check_open()?;
-      let st = read(&self.state);
-      let entry = st.entry(&self.root, &self.key).ok_or_else(|| err(FsErrorCode::NotFound, &self.url))?;
-      Ok(entry.stats())
+      Ok(read(&self.node).stats())
     })())
   }
   fn sync_data(&self) -> BoxFuture<'_, FsResult<()>> {
@@ -845,14 +879,17 @@ impl MemoryFs {
     self.with_write(|st, hw| {
       let (key, exists) = st.resolve(&loc.root, &loc.segs, &loc.url, FOLLOW)?;
       ensure(exists, || err(FsErrorCode::NotFound, &loc.url))?;
-      let ver = st.next_ver + 1;
+      let next_ver = Arc::clone(&st.next_ver);
       let entry = st.entry_mut(&loc.root, &key).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
       let is_dir = entry.is_dir();
       ensure(!(loc.trail && !is_dir), || err(FsErrorCode::NotADirectory, &loc.url))?;
-      f(&mut entry.mtime, &mut entry.atime, &mut entry.mode);
-      if let EntryKind::File { version, .. } = &mut entry.kind {
-        *version = ver;
-        st.next_ver = ver;
+      if let EntryKind::File(node) = &entry.kind {
+        let mut guard = write(node);
+        let n = &mut *guard;
+        f(&mut n.mtime, &mut n.atime, &mut n.mode);
+        n.version = next_ver.fetch_add(1, Ordering::Relaxed) + 1;
+      } else {
+        f(&mut entry.mtime, &mut entry.atime, &mut entry.mode);
       }
       Ok(((), if is_dir { None } else { pending_one(hw, &loc.root, &key, false, WatchEventKind::Modify) }))
     })
@@ -893,38 +930,60 @@ impl MemoryFs {
   }
   #[inline]
   fn write_in_store(
-    store: &mut RootStore, next_ver: &mut u64, (root, key, url): (&str, &str, &Url), incoming: &mut Option<Vec<u8>>, opts: &WriteOptions, (max_bytes, now, hw): (u64, i64, bool),
+    store: &mut RootStore, next_ver: &AtomicU64, (root, key, url): (&str, &str, &Url), incoming: &mut Option<Vec<u8>>, opts: &WriteOptions, (max_bytes, now, hw): (u64, i64, bool),
   ) -> FsResult<(WriteResult, Option<PendingBatch>)> {
     let (res, kind) = if let Some(entry) = store.entries.get_mut(key) {
-      ensure(opts.if_match.as_ref().is_none_or(|exp| matches!(&entry.kind, EntryKind::File { version, .. } if matches_version(*version, exp))), || ver_mismatch(url))?;
-      ensure(!opts.exclusive, || err(FsErrorCode::AlreadyExists, url))?;
-      let EntryKind::File { data, version } = &mut entry.kind else {
-        return Err(err(FsErrorCode::IsADirectory, url));
-      };
-      let inc = incoming.take().unwrap_or_default();
-      if opts.append {
-        let new_len = (data.len() as u64).saturating_add(inc.len() as u64);
-        ensure(new_len <= max_bytes, || size_limit_err(new_len, max_bytes, url))?;
-        Arc::make_mut(data).extend_from_slice(&inc);
+      let node = entry.file_node().ok_or_else(|| {
+        if opts.if_match.is_some() {
+          ver_mismatch(url)
+        } else if opts.exclusive {
+          err(FsErrorCode::AlreadyExists, url)
+        } else {
+          err(FsErrorCode::IsADirectory, url)
+        }
+      })?;
+      if opts.atomic && !opts.append {
+        let prev_mode = {
+          let guard = read(node);
+          ensure(opts.if_match.as_ref().is_none_or(|exp| matches_version(guard.version, exp)), || ver_mismatch(url))?;
+          ensure(!opts.exclusive, || err(FsErrorCode::AlreadyExists, url))?;
+          guard.mode
+        };
+        let ver = next_ver.fetch_add(1, Ordering::Relaxed) + 1;
+        let mode = opts.mode.unwrap_or(prev_mode) & 0o7777;
+        *entry = Entry::file(incoming.take().unwrap_or_default(), now, mode, ver);
+        store.touch_parent(key, now);
+        (WriteResult { version: Some(format_version(ver)) }, WatchEventKind::Modify)
       } else {
-        *data = Arc::new(inc);
+        let ver = {
+          let mut guard = write(node);
+          ensure(opts.if_match.as_ref().is_none_or(|exp| matches_version(guard.version, exp)), || ver_mismatch(url))?;
+          ensure(!opts.exclusive, || err(FsErrorCode::AlreadyExists, url))?;
+          let inc = incoming.take().unwrap_or_default();
+          if opts.append {
+            let new_len = (guard.data.len() as u64).saturating_add(inc.len() as u64);
+            ensure(new_len <= max_bytes, || size_limit_err(new_len, max_bytes, url))?;
+            Arc::make_mut(&mut guard.data).extend_from_slice(&inc);
+          } else {
+            guard.data = Arc::new(inc);
+          }
+          let ver = next_ver.fetch_add(1, Ordering::Relaxed) + 1;
+          guard.mtime = now;
+          if let Some(m) = opts.mode {
+            guard.mode = m & 0o7777;
+          }
+          guard.version = ver;
+          ver
+        };
+        store.touch_parent(key, now);
+        (WriteResult { version: Some(format_version(ver)) }, WatchEventKind::Modify)
       }
-      let ver = *next_ver + 1;
-      entry.mtime = now;
-      if let Some(m) = opts.mode {
-        entry.mode = m & 0o7777;
-      }
-      *version = ver;
-      store.touch_parent(key, now);
-      *next_ver = ver;
-      (WriteResult { version: Some(format_version(ver)) }, WatchEventKind::Modify)
     } else {
       ensure(opts.if_match.is_none(), || ver_mismatch(url))?;
-      let ver = *next_ver + 1;
+      let ver = next_ver.fetch_add(1, Ordering::Relaxed) + 1;
       let mode = opts.mode.unwrap_or(0o644) & 0o7777;
       store.touch_parent(key, now);
       store.insert(key.to_owned(), Entry::file(incoming.take().unwrap_or_default(), now, mode, ver));
-      *next_ver = ver;
       (WriteResult { version: Some(format_version(ver)) }, WatchEventKind::Create)
     };
     Ok((res, pending_one(hw, root, key, false, kind)))
@@ -956,16 +1015,14 @@ impl MemoryFs {
       let root = fast_root(&url);
       let fast = self.with_write(|st, hw| {
         let now = now_millis();
-        let Some(ridx) = st.root_index(root.as_ref()) else {
+        let Some(store) = st.roots.get_mut(root.as_ref()) else {
           return Ok((None, None));
         };
-        let next_ver = &mut st.next_ver;
-        let store = &mut st.roots[ridx].1;
         if !store.can_fast_write(key) {
           return Ok((None, None));
         }
         store.ensure_root(now);
-        let (res, pending) = Self::write_in_store(store, next_ver, (root.as_ref(), key, &url), &mut incoming, &opts, (max_bytes, now, hw))?;
+        let (res, pending) = Self::write_in_store(store, &st.next_ver, (root.as_ref(), key, &url), &mut incoming, &opts, (max_bytes, now, hw))?;
         Ok((Some(res), pending))
       })?;
       if let Some(res) = fast {
@@ -979,8 +1036,8 @@ impl MemoryFs {
       st.root_mut(&loc.root, now);
       let (key, _) = st.resolve(&loc.root, &loc.segs, &loc.url, if opts.exclusive { NO_FOLLOW_MISS } else { FOLLOW_MISS }).map_err(|e| map_not_found_im(e, has_im, &loc.url))?;
       check_file_target(false, key.is_empty(), has_im, &loc.url)?;
-      let ridx = st.root_index(&loc.root).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
-      Self::write_in_store(&mut st.roots[ridx].1, &mut st.next_ver, (&loc.root, &key, &loc.url), &mut incoming, &opts, (max_bytes, now, hw))
+      let store = st.roots.get_mut(&loc.root).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
+      Self::write_in_store(store, &st.next_ver, (&loc.root, &key, &loc.url), &mut incoming, &opts, (max_bytes, now, hw))
     })
   }
   fn resolve_and_stat_one(st: &State, url: &Url, follow: bool) -> FsResult<crate::ResolveAndStatResult> {
@@ -1064,7 +1121,7 @@ impl FsProvider for MemoryFs {
   }
   fn read_bytes(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<Vec<u8>>> {
     ready_fut(self.read_lookup(url, true, false, true, None, |_, _, entry, _, u| match &entry.kind {
-      EntryKind::File { data, .. } => Ok((**data).clone()),
+      EntryKind::File(node) => Ok((*read(node).data).clone()),
       _ => Err(fserr(FsErrorCode::IsADirectory, u, "is a directory")),
     }))
   }
@@ -1073,12 +1130,13 @@ impl FsProvider for MemoryFs {
     ready_fut(
       self
         .read_lookup(url, true, has_im, true, None, |_, _, entry, _, u| {
-          let EntryKind::File { data, version } = &entry.kind else {
+          let EntryKind::File(node) = &entry.kind else {
             return Err(fserr(if has_im { FsErrorCode::VersionMismatch } else { FsErrorCode::IsADirectory }, u, "is a directory"));
           };
-          ensure(opts.if_match.as_ref().is_none_or(|exp| matches_version(*version, exp)), || ver_mismatch(u))?;
-          let (from, to) = clamp_range(opts.start, opts.end, data.len() as u64);
-          Ok((data[from as usize..to as usize].to_vec(), *version))
+          let guard = read(node);
+          ensure(opts.if_match.as_ref().is_none_or(|exp| matches_version(guard.version, exp)), || ver_mismatch(u))?;
+          let (from, to) = clamp_range(opts.start, opts.end, guard.data.len() as u64);
+          Ok((guard.data[from as usize..to as usize].to_vec(), guard.version))
         })
         .map(|(bytes, ver)| ReadResult { stream: bytes_stream(bytes), version: Some(format_version(ver)) }),
     )
@@ -1105,10 +1163,13 @@ impl FsProvider for MemoryFs {
       sl.check_file(false)?;
       dl.check_file(false)?;
       let (s_key, s_ok) = st.resolve(&sl.root, &sl.segs, &sl.url, FOLLOW)?;
-      let Entry { kind: EntryKind::File { data, .. }, mode, mtime, atime, .. } = st.require_entry(&sl.root, &s_key, s_ok, &sl.url)? else {
+      let EntryKind::File(src_node) = &st.require_entry(&sl.root, &s_key, s_ok, &sl.url)?.kind else {
         return Err(err(FsErrorCode::IsADirectory, &sl.url));
       };
-      let (data, mode, src_mtime, src_atime, len) = (Arc::clone(data), *mode, *mtime, *atime, data.len() as u64);
+      let (data, mode, src_mtime, src_atime, len) = {
+        let g = read(src_node);
+        (Arc::clone(&g.data), g.mode, g.mtime, g.atime, g.data.len() as u64)
+      };
       ensure(len <= self.max_file_bytes, || size_limit_err(len, self.max_file_bytes, &dl.url))?;
       let now = now_millis();
       st.root_mut(&dl.root, now);
@@ -1257,39 +1318,43 @@ impl FsProvider for MemoryFs {
       };
       let (key, exists) = st.resolve(&loc.root, &loc.segs, &loc.url, mode).map_err(|e| map_not_found_im(e, has_im, &loc.url))?;
       check_file_target(false, key.is_empty(), has_im, &loc.url)?;
-      let pending = if exists {
+      let (node, pending) = if exists {
         ensure(!opts.create_new, || err(FsErrorCode::AlreadyExists, &loc.url))?;
-        let ridx = st.root_index(&loc.root).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
-        let entry = st.roots[ridx].1.get_mut(&key).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
-        let EntryKind::File { data, version } = &mut entry.kind else {
+        let store = st.roots.get(&loc.root).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
+        let entry = store.get(&key).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
+        let Some(node) = entry.file_node().map(Arc::clone) else {
           return Err(fserr(if has_im { FsErrorCode::VersionMismatch } else { FsErrorCode::IsADirectory }, &loc.url, "is a directory"));
         };
-        ensure(opts.if_match.as_ref().is_none_or(|exp| matches_version(*version, exp)), || ver_mismatch(&loc.url))?;
-        if opts.truncate {
-          let ver = st.next_ver + 1;
-          Arc::make_mut(data).clear();
-          entry.mtime = now;
-          *version = ver;
-          st.next_ver = ver;
-          pending_one(hw, &loc.root, &key, false, WatchEventKind::Modify)
-        } else {
-          None
-        }
+        let pending = {
+          let mut guard = write(&node);
+          ensure(opts.if_match.as_ref().is_none_or(|exp| matches_version(guard.version, exp)), || ver_mismatch(&loc.url))?;
+          if opts.truncate {
+            Arc::make_mut(&mut guard.data).clear();
+            guard.mtime = now;
+            guard.version = st.next_version();
+            pending_one(hw, &loc.root, &key, false, WatchEventKind::Modify)
+          } else {
+            None
+          }
+        };
+        (node, pending)
       } else {
         ensure(!has_im, || ver_mismatch(&loc.url))?;
         ensure(allow_create, || err(FsErrorCode::NotFound, &loc.url))?;
-        let ridx = st.root_index(&loc.root).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
-        let ver = st.next_ver + 1;
+        let ver = st.next_version();
         let file_mode = opts.mode.unwrap_or(0o644) & 0o7777;
-        let store = &mut st.roots[ridx].1;
+        let entry = Entry::file(Vec::new(), now, file_mode, ver);
+        let node = Arc::clone(entry.file_node().expect("file entry"));
+        let store = st.roots.get_mut(&loc.root).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
         store.touch_parent(&key, now);
-        store.insert(key.clone(), Entry::file(Vec::new(), now, file_mode, ver));
-        st.next_ver = ver;
-        pending_one(hw, &loc.root, &key, false, WatchEventKind::Create)
+        store.insert(key.clone(), entry);
+        (node, pending_one(hw, &loc.root, &key, false, WatchEventKind::Create))
       };
       let handle = MemoryFileHandle {
         state: Arc::clone(&self.state),
         watchers: Arc::clone(&self.watchers),
+        next_ver: Arc::clone(&st.next_ver),
+        node,
         root: loc.root,
         key,
         url: loc.url,

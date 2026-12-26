@@ -20,6 +20,8 @@ use crate::security::{ClientIdentity, HttpTlsConfig};
 
 pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_DECOMPRESSION_RATIO: usize = 100;
+pub const DEFAULT_POOL_IDLE_TIMEOUT_MS: u64 = 60_000;
+pub const DEFAULT_POOL_MAX_IDLE_PER_HOST: usize = 8;
 pub(crate) const DEFAULT_MAX_REDIRECTS: usize = 20;
 #[cfg(feature = "compression")]
 pub(crate) const AUTO_ACCEPT_ENCODING: &str = "gzip, deflate, br, zstd";
@@ -86,6 +88,7 @@ macro_rules! header_patch_builders {
     pub fn connect_timeout_duration(self, d: Duration) -> Self { self.connect_timeout(duration_to_ms(d)) }
     pub fn headers_timeout_duration(self, d: Duration) -> Self { self.headers_timeout(duration_to_ms(d)) }
     pub fn body_timeout_duration(self, d: Duration) -> Self { self.body_timeout(duration_to_ms(d)) }
+    pub fn pool_idle_timeout_duration(self, d: Duration) -> Self { self.pool_idle_timeout(duration_to_ms(d)) }
   };
 }
 
@@ -104,6 +107,8 @@ pub struct HttpConfig {
   pub auto_decompress: Option<bool>,
   pub max_decompression_ratio: Option<usize>,
   pub keep_alive: Option<bool>,
+  pub pool_idle_timeout: Option<u64>,
+  pub pool_max_idle_per_host: Option<usize>,
   pub retry: Option<RetryConfig>,
   pub tls: Option<HttpTlsConfig>,
   pub proxy: Option<ProxyConfig>,
@@ -119,7 +124,7 @@ impl HttpConfig {
   crate::option_setters!(
     timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, redirect: RedirectMode,
     max_redirects: usize, max_body_bytes: usize, auto_decompress: bool, max_decompression_ratio: usize,
-    keep_alive: bool, retry: RetryConfig, tls: HttpTlsConfig, proxy: ProxyConfig, block_private_ips: bool, allow_loopback: bool,
+    keep_alive: bool, pool_idle_timeout: u64, pool_max_idle_per_host: usize, retry: RetryConfig, tls: HttpTlsConfig, proxy: ProxyConfig, block_private_ips: bool, allow_loopback: bool,
   );
   header_patch_builders!(headers);
   crate::fwd_methods! {
@@ -141,6 +146,8 @@ impl HttpConfig {
         && self.auto_decompress.is_none()
         && self.max_decompression_ratio.is_none()
         && self.keep_alive.is_none()
+        && self.pool_idle_timeout.is_none()
+        && self.pool_max_idle_per_host.is_none()
         && self.retry.is_none()
         && self.tls.is_none()
         && self.proxy.is_none()
@@ -162,6 +169,8 @@ impl HttpConfig {
       acc
     }
     pub fn effective_keep_alive(&self) -> bool { self.keep_alive.unwrap_or(true) }
+    pub fn effective_pool_idle_timeout(&self) -> Duration { Duration::from_millis(self.pool_idle_timeout.unwrap_or(DEFAULT_POOL_IDLE_TIMEOUT_MS)) }
+    pub fn effective_pool_max_idle_per_host(&self) -> usize { self.pool_max_idle_per_host.unwrap_or(DEFAULT_POOL_MAX_IDLE_PER_HOST) }
     pub fn effective_auto_decompress(&self) -> bool { self.auto_decompress.unwrap_or(true) }
     pub fn effective_max_body_bytes(&self) -> Option<usize> { self.max_body_bytes.map_or(Some(DEFAULT_MAX_BODY_BYTES), |n| (n > 0).then_some(n)) }
     pub fn effective_max_decompression_ratio(&self) -> Option<usize> { self.max_decompression_ratio.map_or(Some(DEFAULT_MAX_DECOMPRESSION_RATIO), |n| (n > 0).then_some(n)) }
@@ -177,7 +186,10 @@ impl HttpConfig {
       self.headers.extend_from(&ov.headers);
     }
     macro_rules! ov_copy { ($($f:ident),*) => { $(if let Some(v) = ov.$f { self.$f = Some(v); })* }; }
-    ov_copy!(timeout, connect_timeout, headers_timeout, body_timeout, redirect, max_redirects, max_body_bytes, auto_decompress, max_decompression_ratio, keep_alive, block_private_ips, allow_loopback);
+    ov_copy!(
+      timeout, connect_timeout, headers_timeout, body_timeout, redirect, max_redirects, max_body_bytes, auto_decompress, max_decompression_ratio, keep_alive, pool_idle_timeout,
+      pool_max_idle_per_host, block_private_ips, allow_loopback
+    );
     if let Some(ref o) = ov.retry {
       self.retry = Some(match self.retry.as_ref() {
         Some(b) => b.merge(o),
@@ -226,7 +238,7 @@ macro_rules! req_cfg_setters {
 }
 impl RequestConfig {
   req_cfg_setters!(
-    cfg: [timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, max_redirects: usize, max_body_bytes: usize, auto_decompress: bool, max_decompression_ratio: usize, retry: RetryConfig, proxy: ProxyConfig, tls: HttpTlsConfig];
+    cfg: [timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, max_redirects: usize, max_body_bytes: usize, auto_decompress: bool, max_decompression_ratio: usize, pool_idle_timeout: u64, pool_max_idle_per_host: usize, retry: RetryConfig, proxy: ProxyConfig, tls: HttpTlsConfig];
     own: [signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook];
     dual: [redirect: RedirectMode, block_private_ips: bool, allow_loopback: bool]
   );

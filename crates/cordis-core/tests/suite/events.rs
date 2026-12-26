@@ -4665,7 +4665,8 @@ fn wildcard_backtracking_dos_protection_and_pattern_caps() {
   root.emit::<DosNonMatchingEvent>(&1).unwrap();
   let elapsed = start.elapsed();
   assert_eq!(hits.load(Ordering::Relaxed), 0);
-  assert!(elapsed < std::time::Duration::from_millis(5), "26-segment 7-wildcard non-matching emit took {elapsed:?} (expected sub-millisecond, <5ms)");
+  let max_ms = if cfg!(debug_assertions) { 50 } else { 5 };
+  assert!(elapsed < std::time::Duration::from_millis(max_ms), "26-segment 7-wildcard non-matching emit took {elapsed:?} (expected <{max_ms}ms)");
 
   root.emit::<DosMatchingEvent>(&2).unwrap();
   assert_eq!(hits.load(Ordering::Relaxed), 1);

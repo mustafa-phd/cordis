@@ -2529,7 +2529,7 @@ fn https_proxy_url_parsing_and_default_ports() {
 #[cfg(feature = "tls")]
 http_test!(https_egress_proxy_and_request_builder_tls_override, {
   use crate::common::tls_pki::{build_default_tls_server_config, spawn_tls_keep_alive_server, spawn_tls_raw_server, test_tls_config};
-  use std::io::{Read, Write};
+  use std::io::Write;
 
   // 1. Per-request RequestBuilder::tls(...) override against custom-CA TLS origin.
   let tls_origin = spawn_tls_keep_alive_server("per-req-tls-ok").await;
@@ -2563,53 +2563,132 @@ http_test!(https_egress_proxy_and_request_builder_tls_override, {
   // 3. HTTPS CONNECT tunnel proxy for https:// target (TLS-in-TLS).
   let seen_connect = Arc::new(std::sync::Mutex::new(Vec::<(String, Option<String>)>::new()));
   let seen_connect_srv = Arc::clone(&seen_connect);
-  let tls_connect_proxy = spawn_raw_server(move |tcp| {
+  let tls_connect_proxy = spawn_raw_server(move |mut tcp| {
     let seen = Arc::clone(&seen_connect_srv);
     async move {
-      crate::common::tls_pki::serve_tls_tcp(tcp, build_default_tls_server_config(), move |stream, std_tcp| {
-        let mut buf = Vec::new();
-        let Some((req_line, headers)) = read_sync_http_head(stream, &mut buf) else { return };
-        let authority = req_line.split_whitespace().nth(1).unwrap_or("").to_owned();
-        seen.lock().unwrap().push((req_line, headers.get("proxy-authorization").cloned()));
-        let Ok(mut up) = std::net::TcpStream::connect(&authority) else { return };
-        let _ = (up.set_read_timeout(Some(Duration::from_millis(50))), up.set_write_timeout(Some(Duration::from_secs(5))));
-        let _ = (stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n"), stream.flush());
-        let _ = std_tcp.set_read_timeout(Some(Duration::from_millis(50)));
-        if !buf.is_empty() {
-          let _ = up.write_all(&buf);
-        }
-        let (mut c2u, mut u2c) = ([0u8; 4096], [0u8; 4096]);
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while std::time::Instant::now() < deadline {
-          let mut progressed = false;
-          match stream.read(&mut c2u) {
-            Ok(0) => break,
-            Ok(n) => {
-              if up.write_all(&c2u[..n]).is_err() {
-                break;
-              }
-              progressed = true;
-            }
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
-            Err(_) => break,
-          }
-          match up.read(&mut u2c) {
-            Ok(0) => break,
-            Ok(n) => {
-              if stream.write_all(&u2c[..n]).is_err() || stream.flush().is_err() {
-                break;
-              }
-              progressed = true;
-            }
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
-            Err(_) => break,
-          }
-          if !progressed {
-            std::thread::yield_now();
+      use std::io::{Read as _, Write as _};
+      use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+      let Ok(mut conn) = rustls::ServerConnection::new(build_default_tls_server_config()) else { return };
+      let mut head_buf = Vec::new();
+      let mut raw = [0u8; 4096];
+      let mut tls_out = Vec::new();
+      let mut plain = [0u8; 4096];
+
+      let flush_tls = |conn: &mut rustls::ServerConnection, out: &mut Vec<u8>| {
+        out.clear();
+        while conn.wants_write() {
+          if conn.write_tls(out).is_err() {
+            return false;
           }
         }
-      })
-      .await;
+        true
+      };
+
+      // Read TLS records until full CONNECT HTTP head arrives.
+      let head_end = loop {
+        if let Some(pos) = head_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+          break pos + 4;
+        }
+        if !flush_tls(&mut conn, &mut tls_out) {
+          return;
+        }
+        if !tls_out.is_empty() && tcp.write_all(&tls_out).await.is_err() {
+          return;
+        }
+        let Ok(n) = tcp.read(&mut raw).await else { return };
+        if n == 0 {
+          return;
+        }
+        let mut rd = &raw[..n];
+        while !rd.is_empty() {
+          if conn.read_tls(&mut rd).is_err() || conn.process_new_packets().is_err() {
+            return;
+          }
+          loop {
+            match conn.reader().read(&mut plain) {
+              Ok(0) => break,
+              Ok(k) => head_buf.extend_from_slice(&plain[..k]),
+              Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+              Err(_) => return,
+            }
+          }
+        }
+      };
+
+      let head = String::from_utf8_lossy(&head_buf[..head_end]);
+      let mut lines = head.split("\r\n");
+      let req_line = lines.next().unwrap_or("").to_owned();
+      let mut auth = None;
+      for line in lines {
+        if let Some((k, v)) = line.split_once(':')
+          && k.trim().eq_ignore_ascii_case("proxy-authorization")
+        {
+          auth = Some(v.trim().to_owned());
+        }
+      }
+      let authority = req_line.split_whitespace().nth(1).unwrap_or("").to_owned();
+      seen.lock().unwrap().push((req_line, auth));
+
+      let Ok(mut up) = tokio::net::TcpStream::connect(&authority).await else { return };
+      if conn.writer().write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").is_err() {
+        return;
+      }
+      if !flush_tls(&mut conn, &mut tls_out) || (!tls_out.is_empty() && tcp.write_all(&tls_out).await.is_err()) {
+        return;
+      }
+      if head_buf.len() > head_end && up.write_all(&head_buf[head_end..]).await.is_err() {
+        return;
+      }
+
+      let mut up_buf = [0u8; 4096];
+      loop {
+        tokio::select! {
+          res = tcp.read(&mut raw) => {
+            let Ok(n) = res else { break };
+            if n == 0 {
+              break;
+            }
+            let mut rd = &raw[..n];
+            while !rd.is_empty() {
+              if conn.read_tls(&mut rd).is_err() || conn.process_new_packets().is_err() {
+                return;
+              }
+              loop {
+                match conn.reader().read(&mut plain) {
+                  Ok(0) => break,
+                  Ok(k) => {
+                    if up.write_all(&plain[..k]).await.is_err() {
+                      return;
+                    }
+                  }
+                  Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                  Err(_) => return,
+                }
+              }
+            }
+            if !flush_tls(&mut conn, &mut tls_out) || (!tls_out.is_empty() && tcp.write_all(&tls_out).await.is_err()) {
+              break;
+            }
+          }
+          res = up.read(&mut up_buf) => {
+            let Ok(n) = res else { break };
+            if n == 0 {
+              let _ = (conn.send_close_notify(), flush_tls(&mut conn, &mut tls_out));
+              if !tls_out.is_empty() {
+                let _ = tcp.write_all(&tls_out).await;
+              }
+              break;
+            }
+            if conn.writer().write_all(&up_buf[..n]).is_err()
+              || !flush_tls(&mut conn, &mut tls_out)
+              || (!tls_out.is_empty() && tcp.write_all(&tls_out).await.is_err())
+            {
+              break;
+            }
+          }
+        }
+      }
     }
   })
   .await;
@@ -2861,6 +2940,94 @@ http_test!(cross_origin_redirect_clears_custom_proxy_and_reevaluates_no_proxy, {
     *seen.lock().unwrap(),
     vec![("http://origin-a.test/to-proxied".into(), Some("http://custom-proxy.local:9090/".into())), ("http://origin-b.test/final".into(), Some("http://default-proxy.local:8080/".into())),]
   );
+
+  ctx.fiber().dispose().await.unwrap();
+});
+
+http_test!(proxy_wire_supports_over_64_headers_and_rejects_oversized_heads, {
+  // 1. Forward HTTP proxy request with 80 custom headers (> 64 stack fast path, < 16 KiB MAX_HEAD_BYTES) succeeds.
+  let seen_header_count = Arc::new(AtomicUsize::new(0));
+  let seen_header_count_srv = Arc::clone(&seen_header_count);
+  let fwd_proxy = spawn_raw_server(move |mut sock| {
+    let seen = Arc::clone(&seen_header_count_srv);
+    async move {
+      let Some((req_line, headers, _)) = read_http_request(&mut sock, &mut Vec::new()).await else { return };
+      assert!(req_line.starts_with("GET http://origin.proxy.test/many-headers HTTP/1.1"), "unexpected proxy req_line: {req_line}");
+      let custom_count = headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("x-hdr-00") || k.to_ascii_lowercase().starts_with("x-hdr-")).count();
+      seen.store(custom_count, Ordering::SeqCst);
+      let _ = sock.write_all(&http_ok_response(b"ok-80-fwd", false)).await;
+    }
+  })
+  .await;
+
+  let (ctx, http) = single_worker_http(HttpConfig::new().proxy(ProxyConfig::http(fwd_proxy.url())));
+  let mut req_80 = http.get("http://origin.proxy.test/many-headers");
+  for i in 0..80usize {
+    req_80 = req_80.header(format!("x-hdr-{i:02}"), format!("val-{i:02}"));
+  }
+  let body = timed(req_80.send(), "forward proxy request with 80 headers must succeed").await.unwrap().text().await.unwrap();
+  assert_eq!(body, "ok-80-fwd");
+  assert_eq!(seen_header_count.load(Ordering::SeqCst), 80);
+
+  // 2. Forward HTTP proxy request with head exceeding 16 KiB MAX_HEAD_BYTES is rejected.
+  let mut req_huge = http.get("http://origin.proxy.test/oversized-head");
+  let big_val = "v".repeat(512);
+  for i in 0..40usize {
+    req_huge = req_huge.header(format!("x-big-{i:02}"), &big_val);
+  }
+  let err_fwd_huge = timed(req_huge.send(), "oversized forward proxy request head must fail").await.unwrap_err();
+  assert_err_code(&err_fwd_huge, HttpErrorCode::NetworkError);
+
+  // 3. HTTPS CONNECT proxy returning 200 Connection Established with 80 response headers (> 64, < 16 KiB) succeeds.
+  #[cfg(feature = "tls")]
+  {
+    use crate::common::tls_pki::{build_default_tls_server_config, spawn_tls_raw_server, test_tls_config};
+
+    let tls_origin = spawn_tls_raw_server(build_default_tls_server_config(), move |stream| {
+      if read_sync_http_head(stream, &mut Vec::new()).is_some() {
+        let _ = (stream.write_all(&http_ok_response(b"ok-80-connect", false)), stream.flush());
+      }
+    })
+    .await;
+
+    let connect_80_proxy = spawn_raw_server(move |mut client| async move {
+      let Some((req_line, _, _)) = read_http_request(&mut client, &mut Vec::new()).await else { return };
+      let authority = req_line.split_whitespace().nth(1).unwrap_or("");
+      let Ok(mut up) = tokio::net::TcpStream::connect(authority).await else { return };
+      let mut resp = String::from("HTTP/1.1 200 Connection Established\r\n");
+      for i in 0..80usize {
+        resp.push_str(&format!("X-Proxy-Hdr-{i:02}: val-{i:02}\r\n"));
+      }
+      resp.push_str("\r\n");
+      if client.write_all(resp.as_bytes()).await.is_err() {
+        return;
+      }
+      let _ = tokio::io::copy_bidirectional(&mut client, &mut up).await;
+    })
+    .await;
+
+    let url = format!("https://localhost:{}/connect-80", tls_origin.port());
+    let got =
+      timed(http.get(&url).proxy(ProxyConfig::https(connect_80_proxy.url())).tls(test_tls_config()).send(), "CONNECT response with 80 headers must succeed").await.unwrap().text().await.unwrap();
+    assert_eq!(got, "ok-80-connect");
+
+    // 4. HTTPS CONNECT proxy returning an oversized (> 16 KiB) response head is rejected.
+    let connect_huge_proxy = spawn_raw_server(move |mut client| async move {
+      let Some(_) = read_http_request(&mut client, &mut Vec::new()).await else { return };
+      let mut resp = String::from("HTTP/1.1 200 Connection Established\r\n");
+      let pad = "p".repeat(512);
+      for i in 0..40usize {
+        resp.push_str(&format!("X-Huge-{i:02}: {pad}\r\n"));
+      }
+      resp.push_str("\r\n");
+      let _ = client.write_all(resp.as_bytes()).await;
+    })
+    .await;
+
+    let err_connect_huge = timed(http.get(&url).proxy(ProxyConfig::https(connect_huge_proxy.url())).tls(test_tls_config()).send(), "oversized CONNECT response head must fail").await.unwrap_err();
+    assert_err_code(&err_connect_huge, HttpErrorCode::NetworkError);
+    assert!(err_connect_huge.message().contains("proxy CONNECT response header too large"), "unexpected oversized CONNECT error: {err_connect_huge:?}");
+  }
 
   ctx.fiber().dispose().await.unwrap();
 });

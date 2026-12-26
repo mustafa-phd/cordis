@@ -61,34 +61,19 @@ pub struct OpenOptions {
   pub mode: Option<u32>,
   pub if_match: Option<String>,
 }
+macro_rules! bool_setters {
+  ($($field:ident),+ $(,)?) => {
+    $(pub fn $field(mut self, value: bool) -> Self {
+      self.$field = value;
+      self
+    })+
+  };
+}
 impl OpenOptions {
   pub fn new() -> Self {
     Self::default()
   }
-  pub fn read(mut self, read: bool) -> Self {
-    self.read = read;
-    self
-  }
-  pub fn write(mut self, write: bool) -> Self {
-    self.write = write;
-    self
-  }
-  pub fn append(mut self, append: bool) -> Self {
-    self.append = append;
-    self
-  }
-  pub fn create(mut self, create: bool) -> Self {
-    self.create = create;
-    self
-  }
-  pub fn create_new(mut self, create_new: bool) -> Self {
-    self.create_new = create_new;
-    self
-  }
-  pub fn truncate(mut self, truncate: bool) -> Self {
-    self.truncate = truncate;
-    self
-  }
+  bool_setters!(read, write, append, create, create_new, truncate);
   pub fn mode(mut self, mode: u32) -> Self {
     self.mode = Some(mode);
     self
@@ -148,10 +133,13 @@ pub struct WalkOptions {
   pub contents_first: bool,
   pub max_entries: Option<usize>,
   pub exclude: Vec<String>,
+  pub sort: bool,
+  pub same_file_system: bool,
+  pub stat: bool,
 }
 impl Default for WalkOptions {
   fn default() -> Self {
-    Self { min_depth: 0, max_depth: None, follow_symlinks: false, include_dirs: true, contents_first: false, max_entries: None, exclude: Vec::new() }
+    Self { min_depth: 0, max_depth: None, follow_symlinks: false, include_dirs: true, contents_first: false, max_entries: None, exclude: Vec::new(), sort: true, same_file_system: false, stat: false }
   }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +148,8 @@ pub struct WalkEntry {
   pub relative_path: String,
   pub entry_type: EntryType,
   pub depth: usize,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub stat: Option<Stats>,
 }
 pub fn now_millis() -> i64 {
   cordis_core::now_epoch_ms() as i64

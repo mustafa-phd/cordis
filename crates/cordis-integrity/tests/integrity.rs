@@ -1956,7 +1956,6 @@ fn trust_store_and_update_reject_overlong_non_canonical_varints() {
   let pk_len_canonical = encode_postcard(&(ML_DSA_65_PUBLIC_KEY_LEN as u64)).unwrap();
   let pk_len_overlong = [0xA0u8, 0x8F, 0x00]; // overlong 1952
 
-  #[allow(clippy::too_many_arguments)]
   let build_store = |k_len: &[u8], pk_len: &[u8], r_len: &[u8], w_len: &[u8], nb: &[u8], ver: &[u8], roles_len: &[u8]| {
     let mut out = Vec::new();
     out.extend_from_slice(k_len);
@@ -2587,7 +2586,7 @@ fn merkle_inclusion_proofs_cover_single_pow2_non_pow2_eviction_and_tampering() {
   // Tampered leaf_index rejected.
   let mut bad_idx = proof.clone();
   bad_idx.leaf_index = 6;
-  assert!(bad_idx.verify_inclusion(&leaf, &root).is_err());
+  assert!(matches!(bad_idx.verify_inclusion(&leaf, &root), Err(IntegrityError::DigestMismatch { .. })));
   // Out-of-range leaf_index rejected.
   let mut oob_idx = proof.clone();
   oob_idx.leaf_index = 13;
@@ -2796,30 +2795,30 @@ fn ledger_rejects_mismatched_evicted_peaks_and_oversized_proof_hashes() {
   // 1. Non-empty peaks when evicted_count == 0 rejected by both verified and serde decoders.
   let empty_bad_peaks = encode_postcard(&(0u64, Blake3Hash::ZERO, vec![blake3_hash(b"extra")], Vec::<LedgerEntry>::new())).unwrap();
   assert!(matches!(IntegrityLedger::from_postcard_verified(&empty_bad_peaks), Err(IntegrityError::Serialization(_))));
-  assert!(decode_postcard::<IntegrityLedger>(&empty_bad_peaks).is_err());
+  assert_eq!(decode_postcard::<IntegrityLedger>(&empty_bad_peaks), Err(PostcardError::SerdeDeCustom));
 
   // 2. Mismatched peak counts (0, 1, 3 for evicted_count == 3) rejected by both verified and serde decoders.
   for wrong_len in [0usize, 1, 3] {
     let wrong_peaks = vec![blake3_hash(b"p"); wrong_len];
     let bad_wire = encode_postcard(&(ev, anchor, &wrong_peaks, &entries)).unwrap();
     assert!(matches!(IntegrityLedger::from_postcard_verified(&bad_wire), Err(IntegrityError::Serialization(_))));
-    assert!(decode_postcard::<IntegrityLedger>(&bad_wire).is_err());
+    assert_eq!(decode_postcard::<IntegrityLedger>(&bad_wire), Err(PostcardError::SerdeDeCustom));
     let bad_json = serde_json::to_string(&(ev, anchor, &wrong_peaks, &entries)).unwrap();
-    assert!(serde_json::from_str::<IntegrityLedger>(&bad_json).is_err());
+    assert!(serde_json::from_str::<IntegrityLedger>(&bad_json).unwrap_err().is_data());
   }
 
   // 3. Peak count exceeding MAX_MERKLE_PROOF_LEN (64) rejected fail-fast with LimitExceeded.
   let too_many_peaks = vec![Blake3Hash::ZERO; 65];
   let oversized_peaks_wire = encode_postcard(&(ev, anchor, &too_many_peaks, &entries)).unwrap();
   assert_eq!(IntegrityLedger::from_postcard_verified(&oversized_peaks_wire), Err(IntegrityError::LimitExceeded { kind: "ledger evicted frontier peaks", limit: 64, actual: 65 }));
-  assert!(decode_postcard::<IntegrityLedger>(&oversized_peaks_wire).is_err());
+  assert_eq!(decode_postcard::<IntegrityLedger>(&oversized_peaks_wire), Err(PostcardError::SerdeDeCustom));
 
   // 4. Oversized MerkleInclusionProof and MerkleConsistencyProof hash vectors (> 64) rejected during deserialization.
   let oversized_hashes = vec![Blake3Hash::ZERO; 65];
   let inc_wire = encode_postcard(&(0u64, 100u64, &oversized_hashes)).unwrap();
-  assert!(decode_postcard::<cordis_integrity::MerkleInclusionProof>(&inc_wire).is_err());
+  assert_eq!(decode_postcard::<cordis_integrity::MerkleInclusionProof>(&inc_wire), Err(PostcardError::SerdeDeCustom));
   let con_wire = encode_postcard(&(10u64, 100u64, &oversized_hashes)).unwrap();
-  assert!(decode_postcard::<cordis_integrity::MerkleConsistencyProof>(&con_wire).is_err());
+  assert_eq!(decode_postcard::<cordis_integrity::MerkleConsistencyProof>(&con_wire), Err(PostcardError::SerdeDeCustom));
 }
 
 #[cfg(all(feature = "ledger", feature = "pqc"))]

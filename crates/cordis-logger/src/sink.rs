@@ -11,7 +11,7 @@ use crate::format::with_encoded_record;
 #[cfg(target_arch = "wasm32")]
 use crate::format::{EncodeScratch, encode_record_into};
 use crate::format::{FormatOptions, OutputFormat, TimestampFormat};
-use crate::level::{LogLevelFilter, LoggerLevel, lookup_prefix_with_default};
+use crate::level::{LogLevelFilter, LoggerLevel, LoggerType, lookup_prefix_with_default};
 use crate::message::Message;
 
 pub const DEFAULT_QUEUE_CAPACITY: usize = 4_096;
@@ -24,6 +24,18 @@ pub enum BackpressureMode {
   Block,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ConsoleStream {
+  #[default]
+  Split,
+  Stderr,
+}
+
+#[inline]
+const fn route_to_stderr(kind: LoggerType, stream: ConsoleStream) -> bool {
+  matches!(stream, ConsoleStream::Stderr) || matches!(kind, LoggerType::Error | LoggerType::Warn)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExporterConfig {
   pub levels: Option<HashMap<String, u8>>,
@@ -31,6 +43,7 @@ pub struct ExporterConfig {
   pub timestamps: bool,
   pub timestamp_format: TimestampFormat,
   pub ansi: bool,
+  pub stream: ConsoleStream,
   pub queue_capacity: usize,
   pub queue_max_bytes: usize,
   pub backpressure: BackpressureMode,
@@ -43,6 +56,7 @@ impl Default for ExporterConfig {
       timestamps: true,
       timestamp_format: TimestampFormat::default(),
       ansi: false,
+      stream: ConsoleStream::default(),
       queue_capacity: DEFAULT_QUEUE_CAPACITY,
       queue_max_bytes: DEFAULT_QUEUE_MAX_BYTES,
       backpressure: BackpressureMode::Lossy,
@@ -79,6 +93,10 @@ impl ExporterConfig {
   }
   pub fn with_ansi(mut self, enabled: bool) -> Self {
     self.ansi = enabled;
+    self
+  }
+  pub fn with_stream(mut self, stream: ConsoleStream) -> Self {
+    self.stream = stream;
     self
   }
   pub fn with_queue_capacity(mut self, capacity: usize) -> Self {
@@ -219,7 +237,6 @@ mod backend {
   use std::io::{self, Write};
 
   use super::*;
-  use crate::level::LoggerType;
 
   pub(super) struct ConsoleBackend {
     scratch: Mutex<EncodeScratch>,
@@ -228,11 +245,11 @@ mod backend {
     pub(super) fn stdio(_queue_capacity: usize, _queue_max_bytes: usize, _backpressure: BackpressureMode) -> Self {
       Self { scratch: Mutex::new(EncodeScratch::new(256)) }
     }
-    pub(super) fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions, _mode: BackpressureMode, last_error: &Arc<ErrorSlot>) -> Result<(), String> {
+    pub(super) fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions, _mode: BackpressureMode, stream: ConsoleStream, last_error: &Arc<ErrorSlot>) -> Result<(), String> {
       let res = (|| {
         let mut scratch = lock(&self.scratch);
         encode_record_into(opts, msg, &mut scratch)?;
-        let wr = if matches!(msg.kind, LoggerType::Error | LoggerType::Warn) { io::stderr().write_all(scratch.as_bytes()) } else { io::stdout().write_all(scratch.as_bytes()) };
+        let wr = if route_to_stderr(msg.kind, stream) { io::stderr().write_all(scratch.as_bytes()) } else { io::stdout().write_all(scratch.as_bytes()) };
         wr.map_err(|e| e.to_string())
       })();
       last_error.set(res.as_ref().err().cloned());
@@ -262,7 +279,6 @@ mod backend {
   use cordis_core::lock::{read, write};
 
   use super::*;
-  use crate::level::LoggerType;
 
   const INLINE_ENCODE_THRESHOLD: usize = 4 * 1024;
   const INLINE_ARENA_MAX_CAP: usize = 256 * 1024;
@@ -640,7 +656,9 @@ mod backend {
     )
   }
 
-  fn enqueue_record<'a, P: Send + 'static>(init: impl FnOnce() -> &'a Result<WorkerHandle<P>, String>, msg: &Arc<Message>, opts: FormatOptions, extra: P, ctx: SendCtx<'_>) -> Result<(), String> {
+  fn enqueue_record<'a, P: Send + 'static>(
+    init: impl FnOnce() -> &'a Result<WorkerHandle<P>, String>, msg: &Arc<Message>, opts: FormatOptions, is_stderr: bool, extra: P, ctx: SendCtx<'_>,
+  ) -> Result<(), String> {
     let w = match init() {
       Ok(w) => w,
       Err(err) => {
@@ -654,7 +672,6 @@ mod backend {
         return ctx.fail(suffix);
       }
     }
-    let is_stderr = matches!(msg.kind, LoggerType::Error | LoggerType::Warn);
     with_encoded_record(opts, msg, |bytes| send_encoded(w, bytes, msg.ts, is_stderr, extra, &ctx)).inspect_err(|err| ctx.last_error.set_err(err.clone()))
   }
 
@@ -743,7 +760,7 @@ mod backend {
     fn disconnected_err(&self) -> String {
       format!("{} worker disconnected", self.label)
     }
-    pub(crate) fn write_record<W, F>(&self, msg: &Arc<Message>, opts: FormatOptions, last_error: &Arc<ErrorSlot>, mut on_write: W, mut on_flush: F) -> Result<(), String>
+    pub(crate) fn write_record<W, F>(&self, msg: &Arc<Message>, opts: FormatOptions, is_stderr: bool, last_error: &Arc<ErrorSlot>, mut on_write: W, mut on_flush: F) -> Result<(), String>
     where
       W: FnMut(&mut S, &mut bool, u64, bool, &[u8]) -> Result<(), String> + Send + 'static,
       F: FnMut(&mut S) -> io::Result<()> + Send + 'static,
@@ -791,6 +808,7 @@ mod backend {
         },
         msg,
         opts,
+        is_stderr,
         (),
         SendCtx { mode: self.backpressure, dropped: &self.dropped, last_error, label: self.label },
       )
@@ -825,7 +843,8 @@ mod backend {
         ConsoleWorker::Dedicated(Box::new(LazyWorker::new("cordis-console", "console exporter", queue_capacity, queue_max_bytes, backpressure, true, ConsoleSink::stdio())))
       })
     }
-    pub(super) fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions, mode: BackpressureMode, last_error: &Arc<ErrorSlot>) -> Result<(), String> {
+    pub(super) fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions, mode: BackpressureMode, stream: ConsoleStream, last_error: &Arc<ErrorSlot>) -> Result<(), String> {
+      let is_stderr = route_to_stderr(msg.kind, stream);
       match &self.0 {
         ConsoleWorker::Shared { wrote, closed, dropped } => {
           let closed_guard = read(closed);
@@ -841,6 +860,7 @@ mod backend {
             },
             msg,
             opts,
+            is_stderr,
             Arc::clone(last_error),
             SendCtx { mode, dropped, last_error, label: "console exporter" },
           )
@@ -848,6 +868,7 @@ mod backend {
         ConsoleWorker::Dedicated(worker) => worker.write_record(
           msg,
           opts,
+          is_stderr,
           last_error,
           |sink, dirty, _ts, is_stderr, bytes| {
             let res = if is_stderr { sink.err.write_all(bytes) } else { sink.out.write_all(bytes) };
@@ -929,7 +950,7 @@ impl ConsoleExporter {
     self.shutdown_sink();
   }
   fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions) -> Result<(), String> {
-    self.backend.write_record(msg, opts, self.config.backpressure, &self.last_error)
+    self.backend.write_record(msg, opts, self.config.backpressure, self.config.stream, &self.last_error)
   }
   fn flush_sink(&self) {
     self.backend.flush();

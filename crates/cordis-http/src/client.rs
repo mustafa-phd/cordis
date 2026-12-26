@@ -1,6 +1,5 @@
-use std::borrow::{Borrow, Cow};
+use std::borrow::Cow;
 use std::fmt;
-use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -46,66 +45,27 @@ struct BudgetKey {
   host: String,
   port: Option<u16>,
 }
+impl BudgetKey {
+  fn as_ref(&self) -> BudgetKeyRef<'_> {
+    BudgetKeyRef { host: self.host.as_str(), port: self.port }
+  }
+}
 #[derive(Debug, Clone, Copy)]
 struct BudgetKeyRef<'a> {
   host: &'a str,
   port: Option<u16>,
 }
-trait BudgetLookup {
-  fn as_budget_ref(&self) -> BudgetKeyRef<'_>;
-}
-impl BudgetLookup for BudgetKey {
-  fn as_budget_ref(&self) -> BudgetKeyRef<'_> {
-    BudgetKeyRef { host: self.host.as_str(), port: self.port }
-  }
-}
-impl BudgetLookup for BudgetKeyRef<'_> {
-  fn as_budget_ref(&self) -> BudgetKeyRef<'_> {
-    *self
-  }
-}
-impl<'a> Borrow<dyn BudgetLookup + 'a> for BudgetKey {
-  fn borrow(&self) -> &(dyn BudgetLookup + 'a) {
-    self
-  }
-}
-impl PartialEq for dyn BudgetLookup + '_ {
-  fn eq(&self, other: &Self) -> bool {
-    let (a, b) = (self.as_budget_ref(), other.as_budget_ref());
-    a.port == b.port && a.host.eq_ignore_ascii_case(b.host)
-  }
-}
-impl Eq for dyn BudgetLookup + '_ {}
-impl Hash for dyn BudgetLookup + '_ {
-  fn hash<H: Hasher>(&self, state: &mut H) {
-    let r = self.as_budget_ref();
+crate::impl_key_lookup!(
+  BudgetLookup,
+  as_budget_ref,
+  BudgetKey,
+  BudgetKeyRef<'_>,
+  eq: |a, b| a.port == b.port && a.host.eq_ignore_ascii_case(b.host),
+  hash: |r, state| {
     r.port.hash(state);
-    let bytes = r.host.as_bytes();
-    bytes.len().hash(state);
-    if !bytes.iter().any(u8::is_ascii_uppercase) {
-      state.write(bytes);
-    } else {
-      let mut buf = [0u8; 64];
-      for chunk in bytes.chunks(64) {
-        for (dst, &b) in buf.iter_mut().zip(chunk) {
-          *dst = b.to_ascii_lowercase();
-        }
-        state.write(&buf[..chunk.len()]);
-      }
-    }
+    crate::hash_ascii_lower(r.host, state);
   }
-}
-impl PartialEq for BudgetKey {
-  fn eq(&self, other: &Self) -> bool {
-    (self as &dyn BudgetLookup) == (other as &dyn BudgetLookup)
-  }
-}
-impl Eq for BudgetKey {}
-impl Hash for BudgetKey {
-  fn hash<H: Hasher>(&self, state: &mut H) {
-    (self as &dyn BudgetLookup).hash(state);
-  }
-}
+);
 
 pub struct HttpFetchPayload {
   pub url: Url,
@@ -378,6 +338,8 @@ impl Http {
     let eff_max_body = ov_ref.and_then(|o| o.max_body_bytes).or(eff_base.max_body_bytes).map_or(Some(crate::settings::DEFAULT_MAX_BODY_BYTES), |n| (n > 0).then_some(n));
     let eff_max_ratio = ov_ref.and_then(|o| o.max_decompression_ratio).or(eff_base.max_decompression_ratio).map_or(Some(crate::settings::DEFAULT_MAX_DECOMPRESSION_RATIO), |n| (n > 0).then_some(n));
     let eff_keep_alive = ov_ref.and_then(|o| o.keep_alive).or(eff_base.keep_alive).unwrap_or(true);
+    let eff_pool_idle_timeout = ov_ref.and_then(|o| o.pool_idle_timeout).or(eff_base.pool_idle_timeout);
+    let eff_pool_max_idle_per_host = ov_ref.and_then(|o| o.pool_max_idle_per_host).or(eff_base.pool_max_idle_per_host);
     let eff_block_private = ov_ref.and_then(|o| o.block_private_ips).or(eff_base.block_private_ips).unwrap_or(false);
     let eff_allow_loopback = ov_ref.and_then(|o| o.allow_loopback).or(eff_base.allow_loopback).unwrap_or(false);
     let policy = HopPolicy { redirect_mode: eff_redirect, max_redirects: eff_max_redirects, max_body: eff_max_body, max_ratio: eff_max_ratio, auto_dec };
@@ -397,6 +359,8 @@ impl Http {
       headers: base_headers,
       body: RequestBody::Empty,
       keep_alive: Some(eff_keep_alive),
+      pool_idle_timeout: eff_pool_idle_timeout,
+      pool_max_idle_per_host: eff_pool_max_idle_per_host,
       redirect: policy.redirect_mode,
       max_redirects: Some(policy.max_redirects),
       connect_timeout: eff_connect_timeout,
@@ -735,6 +699,7 @@ impl<'a> RequestBuilder<'a> {
       user_agent: impl Into<String>,
       timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64,
       timeout_duration: Duration, connect_timeout_duration: Duration, headers_timeout_duration: Duration, body_timeout_duration: Duration,
+      pool_idle_timeout: u64, pool_idle_timeout_duration: Duration, pool_max_idle_per_host: usize,
       redirect: RedirectMode, max_redirects: usize, max_body_bytes: usize, auto_decompress: bool,
       max_decompression_ratio: usize, retry: RetryConfig, proxy: ProxyConfig, tls: HttpTlsConfig,
       block_private_ips: bool, allow_loopback: bool, signal: AbortSignal,

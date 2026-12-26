@@ -1,6 +1,6 @@
 use crate::{
   escape::{first_mask_offset, has_zero_byte},
-  sanitize::{StrSanitizeExt, TagFlags, TagFlagsExt, is_boundary_byte},
+  sanitize::{TagFlags, has_ascii_prefix, is_boundary_byte, is_tag_match},
 };
 use memchr::{memchr, memchr2, memchr3};
 use std::{borrow::Cow, prelude::v1::*};
@@ -975,7 +975,7 @@ impl CloseTagScan {
 
 fn scan_close_tag_inner(src: &str, tag: &str, exact: bool) -> CloseTagScan {
   let Some(rest) = src.strip_prefix("</") else { return CloseTagScan::NoMatch };
-  if !(if exact { rest.starts_with(tag) } else { rest.has_ascii_prefix(tag.as_bytes()) }) {
+  if !(if exact { rest.starts_with(tag) } else { has_ascii_prefix(rest, tag.as_bytes()) }) {
     return CloseTagScan::NoMatch;
   }
   let after = &rest[tag.len()..];
@@ -1016,7 +1016,7 @@ pub fn find_raw_tag_close(src: &str, tag: &str) -> Option<(usize, usize)> {
     } else if is_script && !esc.is_active() && src[pos..].starts_with("<!--") {
       (esc, i) = (ScriptEsc::COMMENT_START, pos + 4);
     } else if esc.is_double() {
-      if src[pos..].is_tag_match("</", b"script", false) {
+      if is_tag_match(&src[pos..], "</", b"script", false) {
         (esc, i) = (ScriptEsc::ESCAPED, pos + 8);
       } else {
         esc.step(b"<");
@@ -1026,7 +1026,7 @@ pub fn find_raw_tag_close(src: &str, tag: &str) -> Option<(usize, usize)> {
       match scan_close_tag_inner(&src[pos..], tag, false) {
         CloseTagScan::Matched(len) => return Some((pos, pos + len)),
         CloseTagScan::NoGt => return None,
-        CloseTagScan::NoMatch if is_script && esc.is_active() && src[pos..].is_tag_match("<", b"script", false) => (esc, i) = (ScriptEsc::DOUBLE, pos + 7),
+        CloseTagScan::NoMatch if is_script && esc.is_active() && is_tag_match(&src[pos..], "<", b"script", false) => (esc, i) = (ScriptEsc::DOUBLE, pos + 7),
         CloseTagScan::NoMatch => {
           if esc.is_active() {
             esc.step(b"<");
@@ -1041,7 +1041,7 @@ pub fn find_raw_tag_close(src: &str, tag: &str) -> Option<(usize, usize)> {
 
 fn is_html_annotation_xml(attrs: &str) -> bool {
   let mut encoding_seen = false;
-  attrs.for_each_html_attr(|name, val| {
+  for_each_html_attr(attrs, |name, val| {
     if !encoding_seen && name.eq_ignore_ascii_case("encoding") {
       encoding_seen = true;
       return val.is_some_and(|v| is_html_annotation_encoding(v.as_bytes()));
@@ -1105,7 +1105,7 @@ fn scan_html_data<T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize,
           let pending = ns.classify_tag(true, tag.as_bytes(), true).hit();
           let broke_out = match pending {
             TagPending::BreakoutForeign => true,
-            TagPending::ForeignFont => attrs.for_each_html_attr(|name, _| is_foreign_font_breakout_attr(name.as_bytes())),
+            TagPending::ForeignFont => for_each_html_attr(attrs, |name, _| is_foreign_font_breakout_attr(name.as_bytes())),
             _ => false,
           };
           if broke_out {
@@ -1155,86 +1155,78 @@ fn scan_html_data<T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize,
   None
 }
 
-pub(crate) trait HtmlRootScanExt {
-  fn find_doctype_end(&self) -> usize;
-  fn find_head_close(&self) -> Option<usize>;
-  fn find_root_open_tags(&self, want_html: bool, want_body: bool) -> (Option<TagAttrSpan>, Option<TagAttrSpan>);
-  fn for_each_html_attr<'a>(&'a self, f: impl FnMut(&'a str, Option<&'a str>) -> bool) -> bool;
+/// Returns the byte offset immediately after a leading `<!DOCTYPE ...>` declaration
+/// (skipping leading UTF-8 BOM, ASCII whitespace, and HTML comments), or `0` if none is found.
+pub(crate) fn find_doctype_end(s: &str) -> usize {
+  let mut i = if s.starts_with('\u{feff}') { 3 } else { 0 };
+  let b = s.as_bytes();
+  loop {
+    while i < b.len() && b[i].is_ascii_whitespace() {
+      i += 1;
+    }
+    let rest = &s[i..];
+    if rest.starts_with("<!--") {
+      let Some(len) = scan_markup_decl(rest) else { return 0 };
+      i += len;
+    } else if has_ascii_prefix(rest, b"<!doctype") && rest.as_bytes().get(9).is_some_and(|&c| c.is_ascii_whitespace() || c == b'>') {
+      return scan_markup_decl(rest).map_or(0, |len| i + len);
+    } else {
+      return 0;
+    }
+  }
 }
-impl HtmlRootScanExt for str {
-  /// Returns the byte offset immediately after a leading `<!DOCTYPE ...>` declaration
-  /// (skipping leading UTF-8 BOM, ASCII whitespace, and HTML comments), or `0` if none is found.
-  fn find_doctype_end(&self) -> usize {
-    let mut i = if self.starts_with('\u{feff}') { 3 } else { 0 };
-    let b = self.as_bytes();
-    loop {
-      while i < b.len() && b[i].is_ascii_whitespace() {
-        i += 1;
+
+/// Finds the first real `</head>` closing tag in HTML data context, skipping HTML comments,
+/// markup declarations, quoted attribute values, and rawtext/RCDATA elements (`<script>`, `<style>`,
+/// `<textarea>`, `<title>`, `<xmp>`, `<iframe>`, `<noembed>`, `<noframes>`, `<noscript>`, `<plaintext>`).
+pub(crate) fn find_head_close(s: &str) -> Option<usize> {
+  scan_html_data(s, |is_open, tag, pos, _, _| (!is_open && TagFlags::classify(tag).is_head()).then_some(pos))
+}
+
+/// Finds the attribute spans `(attr_start, attr_end)` of the first real `<html>` and `<body>`
+/// opening tags in HTML data context.
+pub(crate) fn find_root_open_tags(s: &str, want_html: bool, want_body: bool) -> (Option<TagAttrSpan>, Option<TagAttrSpan>) {
+  let (mut html_span, mut body_span) = (None, None);
+  let _ = scan_html_data(s, |is_open, tag, _, attr_start, attr_end| {
+    if is_open {
+      let flags = TagFlags::classify(tag);
+      if want_html && html_span.is_none() && flags.is_html() {
+        html_span = Some((attr_start, attr_end));
+      } else if want_body && body_span.is_none() && flags.is_body() {
+        body_span = Some((attr_start, attr_end));
       }
-      let rest = &self[i..];
-      if rest.starts_with("<!--") {
-        let Some(len) = scan_markup_decl(rest) else { return 0 };
-        i += len;
-      } else if rest.has_ascii_prefix(b"<!doctype") && rest.as_bytes().get(9).is_some_and(|&c| c.is_ascii_whitespace() || c == b'>') {
-        return scan_markup_decl(rest).map_or(0, |len| i + len);
-      } else {
-        return 0;
+      if (!want_html || html_span.is_some()) && (!want_body || body_span.is_some()) {
+        return Some(());
       }
     }
-  }
+    None
+  });
+  (html_span, body_span)
+}
 
-  /// Finds the first real `</head>` closing tag in HTML data context, skipping HTML comments,
-  /// markup declarations, quoted attribute values, and rawtext/RCDATA elements (`<script>`, `<style>`,
-  /// `<textarea>`, `<title>`, `<xmp>`, `<iframe>`, `<noembed>`, `<noframes>`, `<noscript>`, `<plaintext>`).
-  fn find_head_close(&self) -> Option<usize> {
-    scan_html_data(self, |is_open, tag, pos, _, _| (!is_open && TagFlags::classify(tag).is_head()).then_some(pos))
-  }
-
-  /// Finds the attribute spans `(attr_start, attr_end)` of the first real `<html>` and `<body>`
-  /// opening tags in HTML data context.
-  fn find_root_open_tags(&self, want_html: bool, want_body: bool) -> (Option<TagAttrSpan>, Option<TagAttrSpan>) {
-    let (mut html_span, mut body_span) = (None, None);
-    let _ = scan_html_data(self, |is_open, tag, _, attr_start, attr_end| {
-      if is_open {
-        let flags = TagFlags::classify(tag);
-        if want_html && html_span.is_none() && flags.is_html() {
-          html_span = Some((attr_start, attr_end));
-        } else if want_body && body_span.is_none() && flags.is_body() {
-          body_span = Some((attr_start, attr_end));
-        }
-        if (!want_html || html_span.is_some()) && (!want_body || body_span.is_some()) {
-          return Some(());
-        }
-      }
-      None
-    });
-    (html_span, body_span)
-  }
-
-  fn for_each_html_attr<'a>(&'a self, mut f: impl FnMut(&'a str, Option<&'a str>) -> bool) -> bool {
-    let b = self.as_bytes();
-    let mut pos = 0usize;
-    while pos < b.len() {
-      while pos < b.len() && (b[pos].is_ascii_whitespace() || b[pos] == b'/') {
-        pos += 1;
-      }
-      if pos >= b.len() {
-        break;
-      }
-      match scan_html_attr_with(self, pos, b.len(), |_, _| Ok(Some(1))) {
-        Ok(Some(attr)) => {
-          let val = attr.val.map(|(_, _, vs, ve)| &self[vs..ve]);
-          if f(attr.name, val) {
-            return true;
-          }
-          pos = attr.next;
-        }
-        Ok(None) => pos += 1,
-        Err(_) => break,
-      }
+pub(crate) fn for_each_html_attr<'a>(s: &'a str, mut f: impl FnMut(&'a str, Option<&'a str>) -> bool) -> bool {
+  let b = s.as_bytes();
+  let mut pos = 0usize;
+  while pos < b.len() {
+    while pos < b.len() && (b[pos].is_ascii_whitespace() || b[pos] == b'/') {
+      pos += 1;
     }
-    false
+    if pos >= b.len() {
+      break;
+    }
+    match scan_html_attr_with(s, pos, b.len(), |_, _| Ok(Some(1))) {
+      Ok(Some(attr)) => {
+        let val = attr.val.map(|(_, _, vs, ve)| &s[vs..ve]);
+        if f(attr.name, val) {
+          return true;
+        }
+        pos = attr.next;
+      }
+      Ok(None) => pos += 1,
+      Err(_) => break,
+    }
   }
+  false
 }
 
 type TagAttrSpan = (usize, usize);
@@ -1338,8 +1330,7 @@ pub fn scan_html_attr_with<'a>(src: &'a str, start: usize, end: usize, mut on_br
       break;
     }
     match slice[cur] {
-      b'=' | b'}' => cur += 1,
-      b'"' | b'\'' => return Err(AttrScanError::UnquotedQuote(cur)),
+      b'=' | b'}' | b'"' | b'\'' => cur += 1,
       b'/' => {
         if cur + 1 < slice.len() && slice[cur + 1] == b'>' {
           break;
@@ -1560,54 +1551,29 @@ impl Default for TemplateScanState {
   }
 }
 
-pub(crate) trait TemplateScanOps {
-  fn in_foreign(&self) -> bool;
-  fn is_html_data(&self) -> bool;
-  fn is_root_html_data(&self) -> bool;
-  fn can_emit_plain_text(&self) -> bool;
-  fn flush(&mut self, out: &mut String);
-  fn finish(&mut self, out: &mut String);
-  fn push_raw(&mut self, s: &str, out: &mut String);
-}
-
-impl TemplateScanOps for TemplateScanState {
+impl TemplateScanState {
   #[inline]
-  fn in_foreign(&self) -> bool {
+  pub(crate) fn in_foreign(&self) -> bool {
     self.ns.in_foreign()
   }
   #[inline]
-  fn is_html_data(&self) -> bool {
+  pub(crate) fn is_html_data(&self) -> bool {
     self.mode == ScanMode::Data && self.raw_tag.is_none() && !self.in_foreign()
   }
   #[inline]
-  fn is_root_html_data(&self) -> bool {
+  pub(crate) fn is_root_html_data(&self) -> bool {
     self.mode == ScanMode::Data && self.raw_tag.is_none() && self.ns.is_root()
   }
   #[inline]
-  fn can_emit_plain_text(&self) -> bool {
+  pub(crate) fn can_emit_plain_text(&self) -> bool {
     self.mode == ScanMode::Data && !self.script_esc.is_active()
   }
-  #[inline]
-  fn flush(&mut self, out: &mut String) {
-    self.flush_inner(out);
-  }
-  #[inline]
-  fn finish(&mut self, out: &mut String) {
-    self.finish_inner(out);
-  }
-  #[inline]
-  fn push_raw(&mut self, s: &str, out: &mut String) {
-    self.push_raw_inner(s, out);
-  }
-}
-
-impl TemplateScanState {
   fn step_script_esc(&mut self, bytes: &[u8]) {
     if self.mode == ScanMode::Data && self.raw_tag == Some("script") && self.script_esc.is_active() {
       self.script_esc.step(bytes);
     }
   }
-  fn flush_inner(&mut self, out: &mut String) {
+  pub(crate) fn flush(&mut self, out: &mut String) {
     let n = self.buf_len as usize;
     if n == 0 {
       return;
@@ -1623,7 +1589,7 @@ impl TemplateScanState {
       out.push_str(&text);
     }
   }
-  fn finish_inner(&mut self, out: &mut String) {
+  pub(crate) fn finish(&mut self, out: &mut String) {
     self.flush(out);
     match self.mode {
       ScanMode::Data => {}
@@ -1813,7 +1779,7 @@ impl TemplateScanState {
       self.scan_lt(s, pos, out)
     }
   }
-  fn push_raw_inner(&mut self, s: &str, out: &mut String) {
+  pub(crate) fn push_raw(&mut self, s: &str, out: &mut String) {
     let b = s.as_bytes();
     if b.is_empty() {
       return;

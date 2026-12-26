@@ -134,20 +134,50 @@ impl Hasher for FxHasher {
   }
 }
 
-/// [`BuildHasher`] producing [`FxHasher`] instances with an optional seed.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// Returns a process-randomized FxHash seed initialized once per process.
+///
+/// Under `std`, derives entropy from [`std::collections::hash_map::RandomState`] via `OnceLock`.
+/// Under `#![no_std]`, falls back to mixing a stack address with a fixed non-zero constant.
+#[inline]
+pub fn fx_process_seed() -> u64 {
+  #[cfg(feature = "std")]
+  {
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SEED.get_or_init(|| {
+      let seed = std::collections::hash_map::RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15_u64);
+      if seed == 0 { FX_K } else { seed }
+    })
+  }
+  #[cfg(not(feature = "std"))]
+  {
+    let anchor = 0u64;
+    let addr = (&anchor as *const u64) as usize as u64;
+    let seed = fx_mix(0x9e37_79b9_7f4a_7c15_u64, addr);
+    if seed == 0 { FX_K } else { seed }
+  }
+}
+
+/// [`BuildHasher`] producing [`FxHasher`] instances seeded per process by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FxBuildHasher {
   seed: u64,
 }
 
-impl FxBuildHasher {
-  /// Creates a deterministic [`FxBuildHasher`] with seed `0`.
+impl Default for FxBuildHasher {
   #[inline]
-  pub const fn new() -> Self {
-    Self { seed: 0 }
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl FxBuildHasher {
+  /// Creates an [`FxBuildHasher`] initialized with the process-randomized seed.
+  #[inline]
+  pub fn new() -> Self {
+    Self { seed: fx_process_seed() }
   }
 
-  /// Creates an [`FxBuildHasher`] initialized with an explicit `seed`.
+  /// Creates a deterministic [`FxBuildHasher`] initialized with an explicit `seed`.
   #[inline]
   pub const fn with_seed(seed: u64) -> Self {
     Self { seed }
@@ -159,12 +189,12 @@ impl FxBuildHasher {
     self.seed
   }
 
-  /// Creates an [`FxBuildHasher`] seeded from `std`'s [`RandomState`](std::collections::hash_map::RandomState).
+  /// Creates an [`FxBuildHasher`] freshly seeded from `std`'s [`RandomState`](std::collections::hash_map::RandomState).
   #[cfg(feature = "std")]
   #[inline]
   pub fn randomized() -> Self {
     let seed = std::collections::hash_map::RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15_u64);
-    Self { seed }
+    Self { seed: if seed == 0 { FX_K } else { seed } }
   }
 }
 

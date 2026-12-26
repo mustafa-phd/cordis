@@ -88,6 +88,10 @@ pub fn watch_rx(w: &Arc<Watcher>) -> (mpsc::UnboundedReceiver<WatchEvent>, Box<d
   (rx, unsub)
 }
 
+pub async fn recv_timeout<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> T {
+  tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.expect("timed out waiting for channel message").expect("channel closed unexpectedly")
+}
+
 #[cfg(feature = "local")]
 #[path = "../../../../tests/common_async.rs"]
 mod common_async;

@@ -16,6 +16,71 @@ macro_rules! option_setters {
 }
 pub(crate) use option_setters;
 
+macro_rules! impl_key_lookup {
+  ($trait:ident, $method:ident, $owned:ty, $ref:ty, eq: |$a:ident, $b:ident| $eq:expr, hash: |$r:ident, $st:ident| $hash:block) => {
+    trait $trait {
+      fn $method(&self) -> $ref;
+    }
+    impl $trait for $owned {
+      fn $method(&self) -> $ref {
+        self.as_ref()
+      }
+    }
+    impl $trait for $ref {
+      fn $method(&self) -> $ref {
+        *self
+      }
+    }
+    impl<'a> std::borrow::Borrow<dyn $trait + 'a> for $owned {
+      fn borrow(&self) -> &(dyn $trait + 'a) {
+        self
+      }
+    }
+    impl PartialEq for dyn $trait + '_ {
+      fn eq(&self, other: &Self) -> bool {
+        let ($a, $b) = (self.$method(), other.$method());
+        $eq
+      }
+    }
+    impl Eq for dyn $trait + '_ {}
+    impl std::hash::Hash for dyn $trait + '_ {
+      fn hash<H: std::hash::Hasher>(&self, $st: &mut H) {
+        let $r = self.$method();
+        $hash
+      }
+    }
+    impl PartialEq for $owned {
+      fn eq(&self, other: &Self) -> bool {
+        (self as &dyn $trait) == (other as &dyn $trait)
+      }
+    }
+    impl Eq for $owned {}
+    impl std::hash::Hash for $owned {
+      fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self as &dyn $trait).hash(state);
+      }
+    }
+  };
+}
+pub(crate) use impl_key_lookup;
+
+pub(crate) fn hash_ascii_lower(s: &str, h: &mut impl std::hash::Hasher) {
+  use std::hash::Hash;
+  let bytes = s.as_bytes();
+  bytes.len().hash(h);
+  if !bytes.iter().any(u8::is_ascii_uppercase) {
+    h.write(bytes);
+    return;
+  }
+  let mut buf = [0u8; 64];
+  for chunk in bytes.chunks(64) {
+    for (dst, &b) in buf.iter_mut().zip(chunk) {
+      *dst = b.to_ascii_lowercase();
+    }
+    h.write(&buf[..chunk.len()]);
+  }
+}
+
 mod body;
 mod client;
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
@@ -46,7 +111,10 @@ pub use retry::{
   ResolvedRetryPolicy, RetryBudgetConfig, RetryClassifier, RetryConfig, RetryDecision, compute_backoff_delay, compute_backoff_delay_with_random, parse_retry_after, parse_retry_after_at,
   resolve_retry_policy,
 };
-pub use settings::{DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_DECOMPRESSION_RATIO, HttpConfig, RedirectAction, RedirectHook, RedirectHop, RedirectMode, RequestConfig, validate_http_config};
+pub use settings::{
+  DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_DECOMPRESSION_RATIO, DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, HttpConfig, RedirectAction, RedirectHook, RedirectHop, RedirectMode,
+  RequestConfig, validate_http_config,
+};
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub use transport::{ConnectDeadlineGuard, ConnectDeadlines};
@@ -92,7 +160,7 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       .field("auto_decompress", SchemaType::Boolean.optional(), false)
       .field("keep_alive", SchemaType::Boolean.optional(), false)
       .field("max_decompression_ratio", u0().optional(), false);
-    for k in ["headers_timeout", "body_timeout", "max_redirects", "max_body_bytes"] {
+    for k in ["headers_timeout", "body_timeout", "max_redirects", "max_body_bytes", "pool_idle_timeout", "pool_max_idle_per_host"] {
       b = b.field(k, u0().optional(), false);
     }
     b.build()

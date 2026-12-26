@@ -339,8 +339,9 @@ mod file {
         }
       };
       while archives.len() > max_files {
-        if let Some((_, _, old)) = archives.pop_front() {
-          remove_regular_archive(&self.dir, &old)?;
+        if let Some((_, _, old)) = archives.front() {
+          remove_regular_archive(&self.dir, old)?;
+          archives.pop_front();
         }
       }
       Ok(())
@@ -405,6 +406,7 @@ mod file {
       self.worker.write_record(
         msg,
         opts,
+        false,
         &self.last_error,
         move |state, dirty, ts, _is_stderr, bytes| {
           (|| -> io::Result<()> {

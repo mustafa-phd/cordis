@@ -137,8 +137,15 @@ fn server_config_schema_matches_serde_and_rejects_invalid_and_phantom_fields() {
     assert_eq!((parsed_unlim.body_limit, parsed_unlim.force_close_connections, parsed_unlim.error_format), (BodyLimit::Unlimited, ForceCloseConnections::Idle, ErrorFormat::Legacy));
 
     // Lowercase / invalid enum values also fail ServerConfig serde deserialization
-    for bad_json in [r#"{"error_format":"json"}"#, r#"{"force_close_connections":true}"#, r#"{"body_limit":1024}"#, r#"{"body_limit":"unlimited"}"#] {
-      assert!(serde_json::from_str::<ServerConfig>(bad_json).is_err(), "serde must reject {bad_json}");
+    for (bad_json, expect_data, expected_msg) in [
+      (r#"{"error_format":"json"}"#, true, "unknown variant `json`"),
+      (r#"{"force_close_connections":true}"#, false, "expected value"),
+      (r#"{"body_limit":1024}"#, false, "expected value"),
+      (r#"{"body_limit":"unlimited"}"#, true, "unknown variant `unlimited`"),
+    ] {
+      let err = serde_json::from_str::<ServerConfig>(bad_json).expect_err(&format!("serde must reject {bad_json}"));
+      assert_eq!(err.is_data(), expect_data, "unexpected serde error category for {bad_json}: {err:?}");
+      assert!(err.to_string().contains(expected_msg), "unexpected error for {bad_json}: {err}");
     }
   }
 }

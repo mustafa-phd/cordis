@@ -1,4 +1,4 @@
-use super::dispatch::{check_early_reject_native, execute_http_pipeline_native};
+use super::dispatch::{check_early_reject_native, execute_http_pipeline_native, single_content_length};
 use super::{DispatchSnapshot, Res, ServerState};
 use crate::request::{IncomingBody, NativeChunkAcc, Request};
 use crate::response::{FinalizedBody, HttpResponseData, NativeBody};
@@ -120,7 +120,14 @@ async fn handle_ntex_request(state: Arc<ServerState>, snap: Arc<DispatchSnapshot
     Err((pre, payload)) => spawn_ntex_body_stream(pre, payload),
   };
   let uri = nreq.uri().path_and_query().as_str().to_owned();
-  let headers = Headers::from_ntex_owned(std::mem::take(nreq.headers_mut()));
+  let authority = (!nreq.headers().contains_key(&ntex::http::header::HOST))
+    .then(|| nreq.head().authority().or_else(|| nreq.uri().authority().map(|a| a.as_str())).and_then(|a| ntex::http::header::HeaderValue::from_str(a).ok()))
+    .flatten();
+  let mut raw_headers = std::mem::take(nreq.headers_mut());
+  if let Some(hv) = authority {
+    raw_headers.insert(ntex::http::header::HOST, hv);
+  }
+  let headers = Headers::from_ntex_owned(raw_headers);
   let req = Request::from_ntex(nreq.method().as_str(), uri, headers, inc, state.config.body_limit, peer_ip);
   let (resp, native) = execute_http_pipeline_native(&state, &snap, req, hbytes).await;
   encode_ntex_response(resp, native)
@@ -181,12 +188,12 @@ fn encode_ntex_response(mut resp: HttpResponseData, native: Option<NativeBody>) 
   {
     b.reason(reason);
   }
-  let close = resp.force_close || (resp.headers.contains_ntex(&ntex::http::header::CONNECTION) && resp.headers.get_all_iter("connection").any(|v| v.eq_ignore_ascii_case("close")));
+  let close =
+    resp.force_close || (resp.headers.contains_ntex(&ntex::http::header::CONNECTION) && resp.headers.get_all_iter("connection").any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close"))));
   let (native_stream_cl, keep_zero_cl) = if resp.headers.contains_ntex(&ntex::http::header::CONTENT_LENGTH) {
-    let mut vals = resp.headers.get_all_iter("content-length");
-    let single = vals.next().filter(|_| vals.next().is_none());
-    let stream_cl = matches!(native, Some(NativeBody::Stream(_))).then(|| single.and_then(|s| s.parse::<u64>().ok())).flatten();
-    let keep_zero = native.is_none() && matches!(resp.body, FinalizedBody::Empty) && single == Some("0");
+    let single = single_content_length(&resp.headers);
+    let stream_cl = matches!(native, Some(NativeBody::Stream(_))).then_some(single).flatten();
+    let keep_zero = native.is_none() && matches!(resp.body, FinalizedBody::Empty) && single == Some(0);
     (stream_cl, keep_zero)
   } else {
     (None, false)

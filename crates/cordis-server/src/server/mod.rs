@@ -359,7 +359,7 @@ impl Server {
       for (k, v) in defs.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).chain(sh.custom.iter().map(|(k, v)| (k.as_str(), v.as_str()))) {
         if cordis_http::is_valid_http_token(k)
           && let Ok(name) = ::ntex::http::header::HeaderName::from_bytes(k.as_bytes())
-          && let Ok(val) = ::ntex::http::header::HeaderValue::from_bytes(cordis_http::sanitize_header_value(v).as_bytes())
+          && let Some(val) = crate::http::sanitized_header_value(v)
         {
           security_headers.push((name, val));
         }

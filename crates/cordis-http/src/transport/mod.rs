@@ -30,6 +30,8 @@ pub struct FetchInit {
   pub headers: HttpHeaders,
   pub body: RequestBody,
   pub keep_alive: Option<bool>,
+  pub pool_idle_timeout: Option<u64>,
+  pub pool_max_idle_per_host: Option<usize>,
   pub redirect: RedirectMode,
   pub max_redirects: Option<usize>,
   pub connect_timeout: Option<u64>,

@@ -233,6 +233,11 @@ impl Response {
     pub fn postcard[T: Serialize](&self, value: &T) -> Res<&Self> => Ok(self.finish_with_ct(CT_POSTCARD, true, cordis_integrity::codec::encode_postcard(value).map_err(|e| ServerError::internal(format!("postcard error: {e}")))?));
     /// Appends a formatted `Set-Cookie` header using `http::cookie::format_set_cookie`.
     pub fn set_cookie(&self, name: &str, value: &str, options: &http::cookie::CookieOptions) -> Res<&Self> => Ok(self.append_header("set-cookie", http::cookie::format_set_cookie(name, value, options)?));
+    /// Signs `value` with `ring`'s primary key bound to `name` and appends a formatted `Set-Cookie` header.
+    pub fn set_signed_cookie(&self, name: &str, value: &str, options: &http::cookie::CookieOptions, ring: &http::cookie::CookieKeyRing) -> Res<&Self> => {
+      let signed = http::cookie::sign_cookie_value(name, value, ring);
+      self.set_cookie(name, &signed, options)
+    };
     /// Appends a `Set-Cookie` header expiring `name` (`Max-Age=0` and `Expires` at Unix epoch) while preserving scope attributes from `options`.
     pub fn clear_cookie(&self, name: &str, options: &http::cookie::CookieOptions) -> Res<&Self> => Ok(self.append_header("set-cookie", http::cookie::format_set_cookie(name, "", &http::cookie::CookieOptions { max_age: Some(0), expires: Some(0), ..options.clone() })?));
     /// Sends a `204 No Content` response, clearing `content-type` and `content-length` and finalizing an empty body.
@@ -285,45 +290,47 @@ impl Response {
     self
   }
   #[cfg(feature = "ssr")]
-  pub fn set_html_stream_with_options(&self, html: cordis_ssr::Html, mut opts: cordis_ssr::RenderOptions) -> &Self {
-    #[cfg(not(target_arch = "wasm32"))]
-    if opts.nonce.is_none() && opts.nonce_policy == cordis_ssr::NoncePolicy::PerRequest {
-      match cordis_ssr::try_generate_csp_nonce() {
-        Ok(nonce) => opts.nonce = Some(nonce),
-        Err(e) => {
-          opts.response.seal();
-          return self.with_data(|d, fin| {
-            d.set_status(500);
-            d.headers.set_str("content-type", "text/plain; charset=utf-8");
-            (d.body, *fin) = (FinalizedBody::from_bytes(Bytes::from(format!("SSR nonce generation failed: {e}"))), true);
-          });
-        }
-      }
-    }
-    #[cfg(target_arch = "wasm32")]
-    let _ = &mut opts;
-    self.with_data(|d, fin| {
-      Self::apply_ssr_options_inner(d, &opts);
-      let s = cordis_ssr::into_box_byte_stream(html, opts, |e| ServerError::internal(e.to_string()));
-      (d.body, *fin) = (FinalizedBody::Stream { stream: Mutex::new(s), content_length: None }, true);
-    })
-  }
-  #[cfg(feature = "ssr")]
-  pub fn set_prepared_stream(&self, prepared: cordis_ssr::PreparedStream) -> &Self {
-    self.with_data(|d, fin| {
-      Self::apply_ssr_options_inner(d, prepared.options());
-      let s = prepared.into_byte_stream(|e| ServerError::internal(e.to_string()));
-      (d.body, *fin) = (FinalizedBody::Stream { stream: Mutex::new(s), content_length: None }, true);
-    })
-  }
-  #[cfg(feature = "ssr")]
-  pub async fn set_html_stream_prepared(&self, html: cordis_ssr::Html, mut opts: cordis_ssr::RenderOptions) -> Res<&Self> {
+  fn resolve_ssr_nonce(opts: &mut cordis_ssr::RenderOptions) -> Res<()> {
     #[cfg(not(target_arch = "wasm32"))]
     if opts.nonce.is_none() && opts.nonce_policy == cordis_ssr::NoncePolicy::PerRequest {
       opts.nonce = Some(cordis_ssr::try_generate_csp_nonce().map_err(|e| ServerError::internal(format!("SSR nonce generation failed: {e}")))?);
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = &mut opts;
+    let _ = opts;
+    Ok(())
+  }
+  #[cfg(feature = "ssr")]
+  fn finish_ssr_stream(&self, f: impl FnOnce(&mut HttpResponseData) -> BoxByteStream) -> &Self {
+    self.with_data(|d, fin| {
+      let s = f(d);
+      (d.body, *fin) = (FinalizedBody::Stream { stream: Mutex::new(s), content_length: None }, true);
+    })
+  }
+  #[cfg(feature = "ssr")]
+  pub fn set_html_stream_with_options(&self, html: cordis_ssr::Html, mut opts: cordis_ssr::RenderOptions) -> &Self {
+    if let Err(e) = Self::resolve_ssr_nonce(&mut opts) {
+      opts.response.seal();
+      return self.with_data(|d, fin| {
+        d.set_status(500);
+        d.headers.set_str("content-type", "text/plain; charset=utf-8");
+        (d.body, *fin) = (FinalizedBody::from_bytes(Bytes::from(e.to_string())), true);
+      });
+    }
+    self.finish_ssr_stream(|d| {
+      Self::apply_ssr_options_inner(d, &opts);
+      cordis_ssr::into_box_byte_stream(html, opts, |e| ServerError::internal(e.to_string()))
+    })
+  }
+  #[cfg(feature = "ssr")]
+  pub fn set_prepared_stream(&self, prepared: cordis_ssr::PreparedStream) -> &Self {
+    self.finish_ssr_stream(|d| {
+      Self::apply_ssr_options_inner(d, prepared.options());
+      prepared.into_byte_stream(|e| ServerError::internal(e.to_string()))
+    })
+  }
+  #[cfg(feature = "ssr")]
+  pub async fn set_html_stream_prepared(&self, html: cordis_ssr::Html, mut opts: cordis_ssr::RenderOptions) -> Res<&Self> {
+    Self::resolve_ssr_nonce(&mut opts)?;
     let prepared = cordis_ssr::prepare_stream_with_options(html, opts).await.map_err(|e| ServerError::internal(e.to_string()))?;
     Ok(self.set_prepared_stream(prepared))
   }

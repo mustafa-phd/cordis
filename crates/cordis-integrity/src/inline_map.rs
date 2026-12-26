@@ -6,11 +6,11 @@ use core::borrow::Borrow;
 use core::fmt;
 use core::hash::Hash;
 
-use crate::fxhash::FxHasher;
+use crate::fxhash::{FxHasher, fx_process_seed};
 
 #[inline]
-fn hash_key<Q: Hash + ?Sized>(key: &Q) -> u64 {
-  let mut hasher = FxHasher::new();
+fn hash_key<Q: Hash + ?Sized>(seed: u64, key: &Q) -> u64 {
+  let mut hasher = FxHasher::with_seed(seed);
   key.hash(&mut hasher);
   hasher.finish_avalanching()
 }
@@ -26,14 +26,15 @@ struct Slot<K, V> {
 struct HeapTable<K, V> {
   slots: Vec<Option<Slot<K, V>>>,
   len: usize,
+  seed: u64,
 }
 
 impl<K, V> HeapTable<K, V> {
-  fn with_capacity(min_slots: usize) -> Self {
+  fn with_capacity(min_slots: usize, seed: u64) -> Self {
     let cap = min_slots.max(16).next_power_of_two();
     let mut slots = Vec::with_capacity(cap);
     slots.resize_with(cap, || None);
-    Self { slots, len: 0 }
+    Self { slots, len: 0, seed }
   }
 
   #[inline]
@@ -60,6 +61,24 @@ impl<K, V> HeapTable<K, V> {
   }
 
   #[inline]
+  fn find_slot<Q>(&self, key: &Q) -> (u64, usize, bool)
+  where
+    K: Borrow<Q>,
+    Q: Hash + Eq + ?Sized,
+  {
+    let hash = hash_key(self.seed, key);
+    let mask = self.slots.len() - 1;
+    let mut idx = (hash as usize) & mask;
+    while let Some(slot) = &self.slots[idx] {
+      if slot.hash == hash && slot.key.borrow() == key {
+        return (hash, idx, true);
+      }
+      idx = (idx + 1) & mask;
+    }
+    (hash, idx, false)
+  }
+
+  #[inline]
   fn get<Q>(&self, key: &Q) -> Option<&V>
   where
     K: Borrow<Q>,
@@ -68,16 +87,8 @@ impl<K, V> HeapTable<K, V> {
     if self.len == 0 {
       return None;
     }
-    let hash = hash_key(key);
-    let mask = self.slots.len() - 1;
-    let mut idx = (hash as usize) & mask;
-    while let Some(slot) = &self.slots[idx] {
-      if slot.hash == hash && slot.key.borrow() == key {
-        return Some(&slot.val);
-      }
-      idx = (idx + 1) & mask;
-    }
-    None
+    let (_, idx, found) = self.find_slot(key);
+    if found { self.slots[idx].as_ref().map(|s| &s.val) } else { None }
   }
 
   #[inline]
@@ -89,16 +100,8 @@ impl<K, V> HeapTable<K, V> {
     if self.len == 0 {
       return None;
     }
-    let hash = hash_key(key);
-    let mask = self.slots.len() - 1;
-    let mut idx = (hash as usize) & mask;
-    while let Some(slot) = &self.slots[idx] {
-      if slot.hash == hash && slot.key.borrow() == key {
-        return self.slots[idx].as_mut().map(|s| &mut s.val);
-      }
-      idx = (idx + 1) & mask;
-    }
-    None
+    let (_, idx, found) = self.find_slot(key);
+    if found { self.slots[idx].as_mut().map(|s| &mut s.val) } else { None }
   }
 
   fn insert(&mut self, key: K, val: V) -> Option<V>
@@ -108,14 +111,9 @@ impl<K, V> HeapTable<K, V> {
     if (self.len + 1) * 2 > self.slots.len() {
       self.grow();
     }
-    let hash = hash_key(&key);
-    let mask = self.slots.len() - 1;
-    let mut idx = (hash as usize) & mask;
-    while let Some(slot) = &mut self.slots[idx] {
-      if slot.hash == hash && slot.key == key {
-        return Some(core::mem::replace(&mut slot.val, val));
-      }
-      idx = (idx + 1) & mask;
+    let (hash, idx, found) = self.find_slot(&key);
+    if found && let Some(slot) = &mut self.slots[idx] {
+      return Some(core::mem::replace(&mut slot.val, val));
     }
     self.slots[idx] = Some(Slot { hash, key, val });
     self.len += 1;
@@ -129,14 +127,9 @@ impl<K, V> HeapTable<K, V> {
     if (self.len + 1) * 2 > self.slots.len() {
       self.grow();
     }
-    let hash = hash_key(&key);
-    let mask = self.slots.len() - 1;
-    let mut idx = (hash as usize) & mask;
-    while let Some(slot) = &self.slots[idx] {
-      if slot.hash == hash && slot.key == key {
-        return false;
-      }
-      idx = (idx + 1) & mask;
+    let (hash, idx, found) = self.find_slot(&key);
+    if found {
+      return false;
     }
     self.slots[idx] = Some(Slot { hash, key, val });
     self.len += 1;
@@ -151,38 +144,34 @@ impl<K, V> HeapTable<K, V> {
     if self.len == 0 {
       return None;
     }
-    let hash = hash_key(key);
-    let mask = self.slots.len() - 1;
-    let mut idx = (hash as usize) & mask;
-    while let Some(slot) = &self.slots[idx] {
-      if slot.hash == hash && slot.key.borrow() == key {
-        let removed = self.slots[idx].take().map(|s| s.val);
-        self.len -= 1;
-        // Backward-shift deletion preserves open-addressing probe chains without tombstones.
-        let mut hole = idx;
-        let mut cur = (idx + 1) & mask;
-        while let Some(cand) = &self.slots[cur] {
-          let ideal = (cand.hash as usize) & mask;
-          let dist_cur = cur.wrapping_sub(ideal) & mask;
-          let dist_hole = hole.wrapping_sub(ideal) & mask;
-          if dist_hole < dist_cur {
-            self.slots[hole] = self.slots[cur].take();
-            hole = cur;
-          }
-          cur = (cur + 1) & mask;
-        }
-        return removed;
-      }
-      idx = (idx + 1) & mask;
+    let (_, idx, found) = self.find_slot(key);
+    if !found {
+      return None;
     }
-    None
+    let mask = self.slots.len() - 1;
+    let removed = self.slots[idx].take().map(|s| s.val);
+    self.len -= 1;
+    // Backward-shift deletion preserves open-addressing probe chains without tombstones.
+    let mut hole = idx;
+    let mut cur = (idx + 1) & mask;
+    while let Some(cand) = &self.slots[cur] {
+      let ideal = (cand.hash as usize) & mask;
+      let dist_cur = cur.wrapping_sub(ideal) & mask;
+      let dist_hole = hole.wrapping_sub(ideal) & mask;
+      if dist_hole < dist_cur {
+        self.slots[hole] = self.slots[cur].take();
+        hole = cur;
+      }
+      cur = (cur + 1) & mask;
+    }
+    removed
   }
 }
 
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 enum Storage<K, V, const N: usize> {
-  Inline { entries: [Option<(K, V)>; N], len: usize },
+  Inline { entries: [Option<(K, V)>; N], len: usize, seed: Option<u64> },
   Heap(HeapTable<K, V>),
 }
 
@@ -198,11 +187,28 @@ impl<K, V, const N: usize> Default for InlineMap<K, V, N> {
   }
 }
 
+fn spill_inline<K: Eq + Hash, V>(entries: &mut [Option<(K, V)>], len: usize, seed: Option<u64>, key: K, val: V, min_slots: usize) -> HeapTable<K, V> {
+  let mut table = HeapTable::with_capacity(min_slots, seed.unwrap_or_else(fx_process_seed));
+  for slot in &mut entries[..len] {
+    if let Some((ek, ev)) = slot.take() {
+      table.insert(ek, ev);
+    }
+  }
+  table.insert(key, val);
+  table
+}
+
 impl<K, V, const N: usize> InlineMap<K, V, N> {
-  /// Creates an empty [`InlineMap`] with zero heap allocation.
+  /// Creates an empty [`InlineMap`] with zero heap allocation, using the process-randomized seed on spill.
   #[inline]
   pub const fn new() -> Self {
-    Self(Storage::Inline { entries: [const { None }; N], len: 0 })
+    Self(Storage::Inline { entries: [const { None }; N], len: 0, seed: None })
+  }
+
+  /// Creates an empty [`InlineMap`] with zero heap allocation and an explicit deterministic hash `seed` on spill.
+  #[inline]
+  pub const fn with_seed(seed: u64) -> Self {
+    Self(Storage::Inline { entries: [const { None }; N], len: 0, seed: Some(seed) })
   }
 
   /// Returns the number of entries stored in the map.
@@ -230,7 +236,7 @@ impl<K, V, const N: usize> InlineMap<K, V, N> {
   #[inline]
   pub fn clear(&mut self) {
     match &mut self.0 {
-      Storage::Inline { entries, len } => {
+      Storage::Inline { entries, len, .. } => {
         for slot in &mut entries[..*len] {
           *slot = None;
         }
@@ -248,7 +254,7 @@ impl<K, V, const N: usize> InlineMap<K, V, N> {
     Q: Hash + Eq + ?Sized,
   {
     match &self.0 {
-      Storage::Inline { entries, len } => entries[..*len].iter().flatten().find_map(|(k, v)| (k.borrow() == key).then_some(v)),
+      Storage::Inline { entries, len, .. } => entries[..*len].iter().flatten().find_map(|(k, v)| (k.borrow() == key).then_some(v)),
       Storage::Heap(table) => table.get(key),
     }
   }
@@ -261,7 +267,7 @@ impl<K, V, const N: usize> InlineMap<K, V, N> {
     Q: Hash + Eq + ?Sized,
   {
     match &mut self.0 {
-      Storage::Inline { entries, len } => entries[..*len].iter_mut().flatten().find_map(|(k, v)| (Borrow::<Q>::borrow(&*k) == key).then_some(v)),
+      Storage::Inline { entries, len, .. } => entries[..*len].iter_mut().flatten().find_map(|(k, v)| (Borrow::<Q>::borrow(&*k) == key).then_some(v)),
       Storage::Heap(table) => table.get_mut(key),
     }
   }
@@ -282,7 +288,7 @@ impl<K, V, const N: usize> InlineMap<K, V, N> {
     K: Eq + Hash,
   {
     match &mut self.0 {
-      Storage::Inline { entries, len } => {
+      Storage::Inline { entries, len, seed } => {
         for (k, v) in entries[..*len].iter_mut().flatten() {
           if *k == key {
             return Some(core::mem::replace(v, val));
@@ -293,13 +299,7 @@ impl<K, V, const N: usize> InlineMap<K, V, N> {
           *len += 1;
           return None;
         }
-        let mut table = HeapTable::with_capacity(N.saturating_mul(2));
-        for slot in &mut entries[..*len] {
-          if let Some((ek, ev)) = slot.take() {
-            table.insert(ek, ev);
-          }
-        }
-        table.insert(key, val);
+        let table = spill_inline(entries, *len, *seed, key, val, N.saturating_mul(2));
         self.0 = Storage::Heap(table);
         None
       }
@@ -314,7 +314,7 @@ impl<K, V, const N: usize> InlineMap<K, V, N> {
     K: Eq + Hash,
   {
     match &mut self.0 {
-      Storage::Inline { entries, len } => {
+      Storage::Inline { entries, len, seed } => {
         if entries[..*len].iter().flatten().any(|(k, _)| *k == key) {
           return false;
         }
@@ -323,13 +323,7 @@ impl<K, V, const N: usize> InlineMap<K, V, N> {
           *len += 1;
           return true;
         }
-        let mut table = HeapTable::with_capacity(N.saturating_mul(2));
-        for slot in &mut entries[..*len] {
-          if let Some((ek, ev)) = slot.take() {
-            table.insert(ek, ev);
-          }
-        }
-        table.insert(key, val);
+        let table = spill_inline(entries, *len, *seed, key, val, N.saturating_mul(2));
         self.0 = Storage::Heap(table);
         true
       }
@@ -344,7 +338,7 @@ impl<K, V, const N: usize> InlineMap<K, V, N> {
     Q: Hash + Eq + ?Sized,
   {
     match &mut self.0 {
-      Storage::Inline { entries, len } => {
+      Storage::Inline { entries, len, .. } => {
         let pos = entries[..*len].iter().position(|slot| slot.as_ref().is_some_and(|(k, _)| k.borrow() == key))?;
         let last = *len - 1;
         let replacement = if pos == last { None } else { entries[last].take() };
@@ -360,7 +354,7 @@ impl<K, V, const N: usize> InlineMap<K, V, N> {
   #[inline]
   pub fn iter(&self) -> Iter<'_, K, V> {
     match &self.0 {
-      Storage::Inline { entries, len } => Iter(IterInner::Inline(entries[..*len].iter())),
+      Storage::Inline { entries, len, .. } => Iter(IterInner::Inline(entries[..*len].iter())),
       Storage::Heap(table) => Iter(IterInner::Heap(table.slots.iter())),
     }
   }
@@ -369,7 +363,7 @@ impl<K, V, const N: usize> InlineMap<K, V, N> {
   #[inline]
   pub fn iter_mut(&mut self) -> IterMut<'_, K, V> {
     match &mut self.0 {
-      Storage::Inline { entries, len } => IterMut(IterMutInner::Inline(entries[..*len].iter_mut())),
+      Storage::Inline { entries, len, .. } => IterMut(IterMutInner::Inline(entries[..*len].iter_mut())),
       Storage::Heap(table) => IterMut(IterMutInner::Heap(table.slots.iter_mut())),
     }
   }

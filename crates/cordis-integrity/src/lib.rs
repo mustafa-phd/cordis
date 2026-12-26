@@ -61,7 +61,7 @@ pub use codec::{
 pub use config_de::{ConfigDecodeError, ConfigDecodeOptions, ConfigNode, ConfigNodeKind, deserialize_config_node, normalize_config_key};
 #[cfg(feature = "hash")]
 pub use error::IntegrityError;
-pub use fxhash::{FX_K, FxBuildHasher, FxHasher, fx_hash_ascii_lowercase, fx_hash_bytes, fx_hash_one, fx_hash_str, fx_hash_str_pair, fx_mix};
+pub use fxhash::{FX_K, FxBuildHasher, FxHasher, fx_hash_ascii_lowercase, fx_hash_bytes, fx_hash_one, fx_hash_str, fx_hash_str_pair, fx_mix, fx_process_seed};
 #[cfg(feature = "std")]
 pub use fxhash::{FxHashMap, FxHashSet};
 #[cfg(feature = "hash")]

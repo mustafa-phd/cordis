@@ -1387,11 +1387,9 @@ http_test!(retry_after_http_date_parsing_and_live_max_delay_clamping, {
     retry: Some(RetryConfig { max_retries: Some(2), delay: Some(5), backoff_factor: Some(1.0), max_delay: Some(10), jitter: Some(false), status_codes: None, methods: None, ..RetryConfig::default() }),
     ..HttpConfig::default()
   });
-  let started = std::time::Instant::now();
-  let body = get_text(&http, &server.url_for("/http-date-retry")).await;
+  let body = timed(get_text(&http, &server.url_for("/http-date-retry")), "HTTP-date Retry-After must be clamped to max_delay").await;
   assert_eq!(body, "recovered:2");
   assert_eq!(attempts.load(Ordering::SeqCst), 2);
-  assert!(started.elapsed() < Duration::from_secs(5), "HTTP-date Retry-After must be clamped to max_delay");
 });
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2680,6 +2678,8 @@ async fn fluent_http_config_and_retry_config_builders_parity_and_live_request() 
     .headers_timeout(2_000)
     .body_timeout(3_000)
     .keep_alive(true)
+    .pool_idle_timeout(30_000)
+    .pool_max_idle_per_host(4)
     .retry(retry_fluent.clone())
     .redirect(RedirectMode::Manual)
     .max_redirects(4)
@@ -2699,6 +2699,8 @@ async fn fluent_http_config_and_retry_config_builders_parity_and_live_request() 
       headers_timeout: Some(2_000),
       body_timeout: Some(3_000),
       keep_alive: Some(true),
+      pool_idle_timeout: Some(30_000),
+      pool_max_idle_per_host: Some(4),
       retry: Some(retry_fluent),
       redirect: Some(RedirectMode::Manual),
       max_redirects: Some(4),
@@ -3137,7 +3139,8 @@ fn config_schema_roundtrip_default_populated_and_rejects_phantoms() {
   ] {
     let mut bad = ConfigObject::new();
     bad.insert(bad_key, bad_val);
-    assert!(schema.validate(&ConfigValue::Object(bad)).is_err(), "schema must reject phantom/unknown key `{bad_key}`");
+    let err = schema.validate(&ConfigValue::Object(bad)).expect_err(&format!("schema must reject phantom/unknown key `{bad_key}`"));
+    assert!(err.path.contains(bad_key) || err.message.contains(bad_key), "unexpected schema error for `{bad_key}`: {err:?}");
   }
 
   #[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
@@ -3149,10 +3152,12 @@ fn config_schema_roundtrip_default_populated_and_rejects_phantoms() {
     assert!(schema.validate(&default_cv).is_ok(), "HttpConfig::default() must validate: {:?}", schema.validate(&default_cv));
     let _rt_default: HttpConfig = serde_json::from_value(default_json).unwrap();
 
-    // Populated HttpConfig with proxy, headers, and max_decompression_ratio: Some(0) round-trips & validates.
+    // Populated HttpConfig with proxy, headers, pool tuning, and max_decompression_ratio: Some(0) round-trips & validates.
     let full = HttpConfig {
       proxy: Some(ProxyConfig { http_proxy: Some("http://127.0.0.1:8080".into()), no_proxy: Some("localhost,127.0.0.1".into()), ..ProxyConfig::default() }),
       headers: HeaderPatch::new().set("x-app", "cordis").omit("x-drop"),
+      pool_idle_timeout: Some(45_000),
+      pool_max_idle_per_host: Some(6),
       max_decompression_ratio: Some(0),
       ..HttpConfig::default()
     };
@@ -3163,6 +3168,8 @@ fn config_schema_roundtrip_default_populated_and_rejects_phantoms() {
     let rt_proxy = rt_full.proxy.expect("proxy must survive round-trip");
     assert_eq!(rt_proxy.http_proxy.as_deref(), Some("http://127.0.0.1:8080"));
     assert_eq!(rt_proxy.no_proxy.as_deref(), Some("localhost,127.0.0.1"));
+    assert_eq!(rt_full.pool_idle_timeout, Some(45_000));
+    assert_eq!(rt_full.pool_max_idle_per_host, Some(6));
     assert_eq!(rt_full.max_decompression_ratio, Some(0));
   }
 }
@@ -3449,3 +3456,116 @@ http_test!(stacked_decompression_per_layer_budget_and_bombs, {
 
   ctx.fiber().dispose().await.unwrap();
 });
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+#[test]
+fn codec_decompression_buffer_growth_capped_and_hostile_payloads_rejected() {
+  use cordis_http::{CompressionEncoding, codec};
+
+  // Use a non-power-of-two limit so exponential Vec::reserve doubling would overshoot.
+  let limit = 16 * 1024 + 137;
+  let exact_payload = vec![b'A'; limit];
+  let over_by_one = vec![b'A'; limit + 1];
+  let bomb_payload = vec![0u8; 256 * 1024];
+
+  for enc in [CompressionEncoding::Gzip, CompressionEncoding::Deflate, CompressionEncoding::Br, CompressionEncoding::Zstd] {
+    let compressed_exact = codec::compress_bytes(enc, &exact_payload).unwrap();
+    let out = codec::decompress_bytes(enc, &compressed_exact, Some(limit), Some(0)).unwrap();
+    assert_eq!(out, exact_payload, "exact-limit payload must round-trip for {enc:?}");
+    assert!(out.capacity() <= limit, "{enc:?} output capacity {} exceeded max_body_bytes {limit}", out.capacity());
+
+    for (label, oversized) in [("limit+1", &over_by_one), ("256KiB bomb", &bomb_payload)] {
+      let compressed_over = codec::compress_bytes(enc, oversized).unwrap();
+      let err = codec::decompress_bytes(enc, &compressed_over, Some(limit), Some(0)).unwrap_err();
+      assert_eq!(err.code(), Some(HttpErrorCode::DecodeError), "{enc:?} {label} must fail with DecodeError");
+      assert!(err.message().contains("decompressed body exceeded max_body_bytes"), "{enc:?} {label} unexpected error: {err:?}");
+    }
+  }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+#[test]
+fn decompression_offload_uses_output_expansion_not_only_input_size() {
+  use cordis_http::{CompressionEncoding, FetchFuture, HttpHeaders, HttpResponse, HttpTransport, codec};
+  use std::sync::mpsc as std_mpsc;
+
+  let small_payload = vec![b's'; 1024];
+  let large_payload = vec![0u8; 128 * 1024];
+  let small_gz = codec::compress_bytes(CompressionEncoding::Gzip, &small_payload).unwrap();
+  let large_gz = codec::compress_bytes(CompressionEncoding::Gzip, &large_payload).unwrap();
+  assert!(small_gz.len() < 8 * 1024);
+  assert!(large_gz.len() < 8 * 1024, "high-ratio payload must stay below 8 KiB compressed (got {})", large_gz.len());
+
+  struct MockCompressedTransport {
+    small_gz: Vec<u8>,
+    large_gz: Vec<u8>,
+  }
+  impl HttpTransport for MockCompressedTransport {
+    fn fetch(&self, url: Url, _init: FetchInit) -> FetchFuture {
+      let body = match url.path() {
+        "/small-buf" => (self.small_gz.clone(), false),
+        "/large-buf" => (self.large_gz.clone(), false),
+        "/large-stream" => (self.large_gz.clone(), true),
+        _ => (Vec::new(), false),
+      };
+      Box::pin(async move {
+        let mut headers = HttpHeaders::new();
+        headers.set("content-encoding", "gzip");
+        if body.1 {
+          let bytes = cordis_http::Bytes::from(body.0);
+          let stream = futures_util::stream::once(async move { Ok(bytes) });
+          Ok(HttpResponse::streaming(200, "OK", stream).with_url(url.to_string()).with_headers(headers))
+        } else {
+          Ok(HttpResponse::new(200, "OK", body.0).with_url(url.to_string()).with_headers(headers))
+        }
+      })
+    }
+  }
+
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap();
+  rt.block_on(async move {
+    let transport = Arc::new(MockCompressedTransport { small_gz, large_gz });
+    let (ctx, http) = http_with_transport(HttpConfig::new().max_decompression_ratio(0), transport);
+
+    // Hold the sole blocking worker thread.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std_mpsc::channel::<()>();
+    let blocker = tokio::task::spawn_blocking(move || {
+      let _ = entered_tx.send(());
+      let _ = release_rx.recv();
+    });
+    timed(entered_rx, "blocking worker must start").await.unwrap();
+
+    // 1. Small compressed + small expanded payload stays on the inline fast path even while the blocking pool is saturated.
+    let small_got = timed(async { http.get("http://codec.test/small-buf").send().await.unwrap().bytes().await.unwrap() }, "small expanded payload must decompress inline").await;
+    assert_eq!(small_got.as_ref(), small_payload.as_slice());
+
+    // 2. Small compressed (< 8 KiB) + large expanded (128 KiB) payloads must offload to the blocking pool
+    //    for both buffered and streaming responses, so they remain pending until the blocking worker is released.
+    let large_buf_fut = async { http.get("http://codec.test/large-buf").send().await.unwrap().bytes().await.unwrap() };
+    let large_stream_fut = async { http.get("http://codec.test/large-stream").send().await.unwrap().bytes().await.unwrap() };
+    tokio::pin!(large_buf_fut);
+    tokio::pin!(large_stream_fut);
+
+    let mut both_pending = true;
+    for _ in 0..8 {
+      tokio::select! {
+        biased;
+        _ = &mut large_buf_fut => { both_pending = false; break; }
+        _ = &mut large_stream_fut => { both_pending = false; break; }
+        _ = tokio::task::yield_now() => {}
+      }
+    }
+    assert!(both_pending, "high-ratio payloads expanding past inline cap must offload to blocking pool");
+
+    // Release the blocking thread and verify both offloaded responses complete with the full 128 KiB payload.
+    release_tx.send(()).unwrap();
+    blocker.await.unwrap();
+    let got_buf = timed(large_buf_fut, "offloaded buffered response must complete").await;
+    let got_stream = timed(large_stream_fut, "offloaded streaming response must complete").await;
+    assert_eq!(got_buf.as_ref(), large_payload.as_slice());
+    assert_eq!(got_stream.as_ref(), large_payload.as_slice());
+
+    ctx.fiber().dispose().await.unwrap();
+  });
+}

@@ -978,14 +978,18 @@ async fn in_order_streaming_prefix_reverse_order_and_deferred_head() {
   assert_eq!(full3, "<div><p>one</p>-<p>two</p>-<p>three</p></div>");
   assert_js_free_in_order_html(&full3);
 
-  // Deferred head after head flushed in InOrder emits template + $cordisRC merge runtime
+  // Deferred head after head flushed in InOrder emits template + $cordisRC merge runtime (shell-first drops conflicting <title>)
   let dh = doc(
     [h("title").text("Shell Title")],
-    [Html::Head(vec![meta("description", "sync-hoisted")]), suspense("loading", async { fragment([Html::Head(vec![h("title").text("Late Title")]), h("article").text("Deferred")]) })],
+    [
+      Html::Head(vec![meta("description", "sync-hoisted")]),
+      suspense("loading", async { fragment([Html::Head(vec![h("title").text("Late Title"), meta("og:title", "Late OG")]), h("article").text("Deferred")]) }),
+    ],
   );
   let dh_full = collect_stream_str(dh, Some(in_order_opts(ErrorMode::Fallback))).await;
   assert!(dh_full.starts_with("<!doctype html><html lang=\"en\"><head><title>Shell Title</title><meta name=\"description\" content=\"sync-hoisted\"></head><body>"));
-  assert!(dh_full.contains("<template id=\"cordis-head-0\"><title>Late Title</title></template>"));
+  assert!(dh_full.contains("<template id=\"cordis-head-0\"><meta name=\"og:title\" content=\"Late OG\"></template>"));
+  assert!(!dh_full.contains("Late Title"));
   assert!(dh_full.contains("window.$cordisRC =") && dh_full.contains("<script>$cordisRC(0)</script>"));
   assert!(dh_full.ends_with("<article>Deferred</article></body></html>"));
 }
@@ -1224,10 +1228,10 @@ async fn deferred_head_waves_dedupe_and_chunk_ordering() {
   assert!(c0.starts_with("<!doctype html><html lang=\"en\"><head><title>Init</title><link rel=\"stylesheet\" href=\"/head.css\"><link rel=\"modulepreload\" href=\"/head.js\"><link rel=\"preload\" href=\"/font.woff2\" as=\"font\"><link rel=\"stylesheet\" href=\"/shell-hoisted.css\"></head><body>"));
   let c1 = next_ok(&mut ws).await;
   let pos_body = c1.find("<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>w0</p></template>").expect("body");
-  let pos_head = c1.find("<template id=\"cordis-head-0\"><title>Wave 0</title><link rel=\"stylesheet\" href=\"/wave0.css\"><style>p{color:green}</style><!-- slot0 --></template>").expect("head");
+  let pos_head = c1.find("<template id=\"cordis-head-0\"><link rel=\"stylesheet\" href=\"/wave0.css\"><style>p{color:green}</style><!-- slot0 --></template>").expect("head");
   let pos_script = c1.find("<script>$cordisRC(0)</script>").expect("script");
   assert!(pos_body < pos_head && pos_head < pos_script);
-  for dup in ["/head.css", "/shell-hoisted.css", "/head.js", "/font.woff2"] {
+  for dup in ["Wave 0", "/head.css", "/shell-hoisted.css", "/head.js", "/font.woff2"] {
     assert!(!c1.contains(dup));
   }
   open_w1();
@@ -2299,7 +2303,7 @@ async fn csp_nonce_per_request_fails_closed_when_missing_and_generate_nonce_vali
     (h("div").child(suspense("loading", async { h("p").text("done") })), missing_opts.clone(), false),
     (make_island("Counter", Some(ClientDirective::Load)), missing_opts.clone(), false),
     (make_island("Counter", Some(ClientDirective::Load)), io_missing.clone(), false),
-    (doc([h("title").text("Shell")], [suspense("loading", async { fragment([Html::Head(vec![h("title").text("Late")]), h("p").text("body")]) })]), io_missing, true),
+    (doc([h("title").text("Shell")], [suspense("loading", async { fragment([Html::Head(vec![meta("description", "late")]), h("p").text("body")]) })]), io_missing, true),
   ] {
     let mut s = render_stream_with_options(tree, o);
     if skip_first {
@@ -2348,8 +2352,10 @@ async fn in_order_late_head_tags_merge_dedupe_confine_and_propagate_nonce() {
   assert_eq!(c0, "<!doctype html><html lang=\"en\"><head><title>Shell</title><link rel=\"stylesheet\" href=\"/base.css\"></head><body>");
   open1();
   let c1 = next_ok(&mut stream).await;
-  assert!(c1.contains("<template id=\"cordis-head-0\"><title>Late 1</title><meta name=\"description\" content=\"late-desc\"><link rel=\"stylesheet\" href=\"/late-1.css\">&lt;/template><script>evil()</script></template>"));
-  assert!(!c1.contains("/base.css"));
+  assert!(
+    c1.contains("<template id=\"cordis-head-0\"><meta name=\"description\" content=\"late-desc\"><link rel=\"stylesheet\" href=\"/late-1.css\">&lt;/template><script>evil()</script></template>")
+  );
+  assert!(!c1.contains("Late 1") && !c1.contains("/base.css"));
   assert_eq!(c1.matches("<script nonce=\"io-n1\">window.$cordisRC =").count(), 1);
   assert!(c1.contains("<script nonce=\"io-n1\">$cordisRC(0)</script>"));
   assert!(c1.contains("<section>s1</section>"));
@@ -3083,17 +3089,7 @@ async fn partially_blocked_streaming_concurrency_nesting_errors_timeouts_and_lim
 
   // 4. Blocking timeout respects boundary_timeout under Strict mode.
   let to_opts = no_nonce_opts().with_error_mode(ErrorMode::Strict).with_boundary_timeout(Some(Duration::from_millis(25)));
-  let to_res = prepare_stream_with_options(
-    doc(
-      [title("To")],
-      [blocking(async {
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        h("p").text("late")
-      })],
-    ),
-    to_opts,
-  )
-  .await;
+  let to_res = prepare_stream_with_options(doc([title("To")], [blocking(async { std::future::pending::<Html>().await })]), to_opts).await;
   assert!(matches!(to_res, Err(SsrError::Timeout(_))));
 
   // 5. max_suspense_boundaries counts blocking + suspense together.
@@ -4434,4 +4430,206 @@ async fn in_order_retains_unspliced_root_attrs_across_head_flush() {
   drain_stream(&mut frag_stream, &mut f2).await;
   assert_eq!(f2, "<div>post</div>");
   assert_js_free_in_order_html(&format!("{f1}{f2}"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn deferred_fragment_response_head_cannot_overwrite_shell_head_in_both_modes_and_swap_runtime() {
+  // 1. Both OutOfOrder and InOrder protect all shell singleton head tags against deferred FragmentResponse head tags.
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let (open_w1, wait_w1) = make_gate();
+    let (open_w2, wait_w2) = make_gate();
+    let page = doc(
+      [
+        charset("utf-8"),
+        meta("viewport", "width=device-width, initial-scale=1"),
+        meta("description", "Shell description"),
+        meta("robots", "index,follow"),
+        link("canonical", "https://example.com/shell"),
+        h("meta").attr("property", "og:title").attr("content", "Shell OG"),
+        h("meta").attr("http-equiv", "content-language").attr("content", "en"),
+        h("title").text("Shell Title"),
+        stylesheet("/shell.css"),
+      ],
+      [
+        suspense("loading-1", async move {
+          wait_w1.await;
+          let frag = FragmentResponse {
+            slot_id: 0,
+            head: vec![
+              he_charset("iso-8859-1"),
+              he_meta("viewport", "width=100"),
+              he_meta("description", "Hijacked description"),
+              he_meta("robots", "noindex"),
+              he_link("canonical", "https://evil.example/phish"),
+              he_prop("og:title", "Hijacked OG"),
+              he_http_equiv("content-language", "fr"),
+              he_meta("author", "Deferred Author"),
+              he_preload("/deferred.css", "style", None),
+            ],
+            body: FragmentBody::Nodes(vec![HtmlNode::element("p").child("frag-1")]),
+          };
+          fragment([Html::Head(vec![h("title").text("Hijacked Title"), stylesheet("/shell.css")]), frag.into_html().expect("frag1")])
+        }),
+        suspense("loading-2", async move {
+          wait_w2.await;
+          let frag = FragmentResponse {
+            slot_id: 1,
+            head: vec![he_meta("author", "Second Wave Author"), he_meta("description", "Wave2 Desc")],
+            body: FragmentBody::Nodes(vec![HtmlNode::element("p").child("frag-2")]),
+          };
+          frag.into_html().expect("frag2")
+        }),
+      ],
+    );
+    let mut stream = render_stream_with_options(page, opts(mode, ErrorMode::Fallback, None, None));
+    let shell = next_ok(&mut stream).await;
+    assert!(shell.contains("<title>Shell Title</title>"), "{mode:?} shell: {shell}");
+    open_w1();
+    let c1 = next_ok(&mut stream).await;
+    for forbidden in ["iso-8859-1", "width=100", "Hijacked description", "noindex", "evil.example/phish", "Hijacked OG", "content=\"fr\"", "Hijacked Title", "/shell.css"] {
+      assert!(!c1.contains(forbidden), "{mode:?} wave1 must drop shell-conflicting {forbidden:?}: {c1}");
+    }
+    assert!(c1.contains("<meta name=\"author\" content=\"Deferred Author\">"), "{mode:?} wave1 must keep new meta: {c1}");
+    assert!(c1.contains("<link rel=\"preload\" href=\"/deferred.css\" as=\"style\">"), "{mode:?} wave1 must keep new preload: {c1}");
+
+    open_w2();
+    let mut rest = String::new();
+    drain_stream(&mut stream, &mut rest).await;
+    assert!(!rest.contains("Second Wave Author") && !rest.contains("Wave2 Desc"), "{mode:?} wave2 must not overwrite wave1 or shell: {rest}");
+    assert!(!rest.contains("cordis-head-1"), "{mode:?} wave2 with only conflicting head tags must not emit head template: {rest}");
+  }
+
+  // 2. Execute swap_runtime.js in Node VM to verify mh() never calls replaceWith() on existing shell head nodes.
+  let swap_page = body_doc([suspense("loading", async { h("p").text("ok") })]);
+  let mut stream = render_stream(swap_page);
+  let shell = next_ok(&mut stream).await;
+  let swap_js = shell.split("<script>").nth(1).and_then(|s| s.split("</script>").next()).expect("extract swap_runtime.js");
+
+  const SHELL_FIRST_VM_JS: &str = r#"
+const swapJs = process.env.CORDIS_SWAP_JS;
+function makeEl(tag, attrs = {}, text = '') {
+  const el = {
+    nodeType: 1, tagName: tag.toUpperCase(), _attrs: { ...attrs }, textContent: text,
+    parentNode: null, nextElementSibling: null, removed: false,
+    hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k); },
+    getAttribute(k) { return this.hasAttribute(k) ? this._attrs[k] : null; },
+    setAttribute(k, v) { this._attrs[k] = v; },
+    replaceWith() { throw new Error('shell head element must never be overwritten: ' + this.tagName); },
+    remove() { this.removed = true; },
+  };
+  return el;
+}
+const shellNodes = [
+  makeEl('title', {}, 'Shell Title'),
+  makeEl('meta', { charset: 'utf-8' }),
+  makeEl('meta', { name: 'viewport', content: 'width=device-width' }),
+  makeEl('meta', { name: 'description', content: 'Shell Desc' }),
+  makeEl('meta', { name: 'robots', content: 'index,follow' }),
+  makeEl('meta', { property: 'og:title', content: 'Shell OG' }),
+  makeEl('meta', { 'http-equiv': 'content-language', content: 'en' }),
+  makeEl('link', { rel: 'canonical', href: 'https://example.com/' }),
+  makeEl('link', { rel: 'stylesheet', href: '/shell.css' }),
+];
+for (let i = 0; i < shellNodes.length; i++) {
+  shellNodes[i].parentNode = true;
+  shellNodes[i].nextElementSibling = shellNodes[i + 1] || null;
+}
+const appended = [];
+const head = {
+  firstElementChild: shellNodes[0],
+  appendChild(n) { n.parentNode = head; appended.push(n); },
+};
+const incoming = [
+  makeEl('title', {}, 'Evil Title'),
+  makeEl('meta', { charset: 'iso-8859-1' }),
+  makeEl('meta', { name: 'VIEWPORT', content: 'width=100' }),
+  makeEl('meta', { name: 'description', content: 'Evil Desc' }),
+  makeEl('meta', { name: 'robots', content: 'noindex' }),
+  makeEl('meta', { property: 'OG:TITLE', content: 'Evil OG' }),
+  makeEl('meta', { 'http-equiv': 'Content-Language', content: 'fr' }),
+  makeEl('link', { rel: 'canonical', href: 'https://evil.example/' }),
+  makeEl('link', { rel: 'stylesheet', href: '/shell.css' }),
+  makeEl('meta', { name: 'author', content: 'Safe Deferred Author' }),
+];
+const headTpl = {
+  content: { get firstChild() { return incoming.find((n) => !n.removed && n.parentNode !== head) || null; } },
+  removed: false,
+  remove() { this.removed = true; },
+};
+const byIdMap = new Map([['cordis-head-0', headTpl]]);
+class Document {}
+Object.defineProperties(Document.prototype, {
+  head: { get() { return head; } },
+  body: { get() { return null; } },
+  documentElement: { get() { return null; } },
+  activeElement: { get() { return null; } },
+  currentScript: { get() { return null; } },
+});
+Document.prototype.getElementById = (id) => byIdMap.get(id) || null;
+Document.prototype.createElement = (tag) => makeEl(tag);
+const sandbox = { console, Object, Document, document: new Document(), setTimeout: (fn) => fn() };
+sandbox.window = sandbox;
+vm.runInNewContext(swapJs, sandbox);
+sandbox.$cordisRC(0);
+assert.equal(headTpl.removed, true);
+assert.equal(appended.length, 1);
+assert.equal(appended[0].getAttribute('name'), 'author');
+assert.equal(appended[0].getAttribute('content'), 'Safe Deferred Author');
+for (let i = 0; i < incoming.length - 1; i++) {
+  assert.equal(incoming[i].removed, true, 'conflicting node must be removed: ' + incoming[i].tagName);
+}
+"#;
+  run_node_vm(SHELL_FIRST_VM_JS, &[("CORDIS_SWAP_JS", swap_js)]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn crawler_user_agent_auto_switches_to_in_order_streaming_while_browsers_keep_ooo() {
+  use cordis_ssr::is_html_limited_bot;
+
+  let crawler_uas = [
+    "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)", "Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)",
+    "Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)", "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)", "Twitterbot/1.0",
+    "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)", "LinkedInBot/1.0", "WhatsApp/2.23.20.0", "TelegramBot (like TwitterBot)", "Applebot/0.1", "DuckDuckBot/1.0",
+    "YandexBot/3.0", "Baiduspider/2.0", "GPTBot/1.0", "ClaudeBot/1.0", "PerplexityBot/1.0",
+  ];
+  for ua in crawler_uas {
+    assert!(is_html_limited_bot(ua), "expected crawler match: {ua}");
+    assert_eq!(StreamingMode::for_user_agent(Some(ua)), StreamingMode::InOrder);
+    let o = no_nonce_opts().with_user_agent(Some(ua));
+    assert_eq!(o.streaming_mode, StreamingMode::InOrder, "with_user_agent must switch {ua} to InOrder");
+    assert_eq!(no_nonce_opts().resolve_streaming_mode(Some(ua)), StreamingMode::InOrder);
+  }
+
+  let browser_uas = [
+    None,
+    Some(""),
+    Some("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
+    Some("Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0"),
+    Some("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15"),
+    Some("Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1"),
+  ];
+  for ua in browser_uas {
+    assert_eq!(StreamingMode::for_user_agent(ua), StreamingMode::OutOfOrder);
+    assert_eq!(no_nonce_opts().with_user_agent(ua).streaming_mode, StreamingMode::OutOfOrder);
+    // Explicit InOrder is preserved for standard browsers.
+    assert_eq!(in_order_opts(ErrorMode::Fallback).with_user_agent(ua).streaming_mode, StreamingMode::InOrder);
+  }
+
+  // End-to-end streaming verification: crawler gets JS-free in-order HTML; browser gets OOO streaming.
+  let make_page = || doc([title("SEO Page")], [h("main").child(suspense("loading...", async { h("article").text("Full SEO Content") }))]);
+
+  for bot_ua in ["Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)", "Slackbot-LinkExpanding 1.0", "Discordbot/2.0"] {
+    let html = collect_stream_str(make_page(), Some(no_nonce_opts().with_user_agent(Some(bot_ua)))).await;
+    assert_js_free_in_order_html(&html);
+    assert!(html.contains("<main><article>Full SEO Content</article></main>"), "crawler {bot_ua} must get inline resolved content: {html}");
+    assert!(!html.contains("loading..."), "crawler {bot_ua} must not see loading skeleton: {html}");
+  }
+
+  let browser_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+  let browser_html = collect_stream_str(make_page(), Some(no_nonce_opts().with_user_agent(Some(browser_ua)))).await;
+  assert!(browser_html.contains("<template id=\"cordis-s-0\" data-cordis-s=\"0\"></template>loading...<!--/cordis-s-0-->"), "browser must keep OOO streaming: {browser_html}");
+  assert!(browser_html.contains("<template id=\"cordis-c-0\" data-cordis-c=\"0\"><article>Full SEO Content</article></template>"));
+  assert!(browser_html.contains("$cordisRC(0)"));
 }
