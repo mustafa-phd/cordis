@@ -6,6 +6,7 @@ use crate::value::{
 use serde::{Deserialize, Serialize};
 use std::{
   borrow::Cow,
+  cell::RefCell,
   cmp::Ordering,
   collections::BTreeMap,
   fmt::{self, Write as _},
@@ -16,6 +17,8 @@ const MAX_UNION_REASONS: usize = 8;
 const ONE_OF_INDEX_THRESHOLD: usize = 8;
 const OBJECT_FIELD_HASH_THRESHOLD: usize = 8;
 const UNIQUE_LINEAR_THRESHOLD: usize = 8;
+const ARRAY_COMPILE_THRESHOLD: usize = 16;
+const AST_CACHE_SLOTS: usize = 8;
 const INLINE_MASKS: usize = 16;
 const NO_UNIQUE: u32 = u32::MAX;
 const ADDL_CLOSED: u32 = u32::MAX;
@@ -842,8 +845,11 @@ impl CompiledSchema {
     CompiledStrSet { spans: (start, self.str_spans.len() as u32 - start), seed, table }
   }
   fn compile_from(schema: &SchemaType) -> Self {
+    Self::compile_from_depth(schema, 0)
+  }
+  fn compile_from_depth(schema: &SchemaType, start_depth: usize) -> Self {
     let mut compiled = Self { nodes: Vec::with_capacity(32), has_defaults: Vec::with_capacity(32), fields: Vec::with_capacity(16), strings: String::with_capacity(128), ..Self::default() };
-    compiled.compile_node(schema, 0);
+    compiled.compile_node(schema, start_depth);
     if !compiled.defaults.is_empty() {
       compiled.pre_resolve_defaults();
     }
@@ -1179,6 +1185,11 @@ trait SchemaEngine: Sized {
   }
   fn eval_object<'v, M: EvalMode<'v>, const RESOLVE: bool>(&self, node: Self::Node, entries: &'v ConfigObject, d: usize, out: &mut Option<ConfigValue>) -> Option<Result<(), M::Err>>;
   fn validate_array_fast<'v, M: EvalMode<'v>>(&self, items: Self::Node, arr: &'v [ConfigValue], d: usize) -> Option<Result<(), M::Err>>;
+  fn resolve_array_fast<'v, M: EvalMode<'v>>(
+    &self, _bounds: (usize, usize, bool), _items: Self::Node, _arr: &'v [ConfigValue], _val: &'v ConfigValue, _d: usize,
+  ) -> Option<Result<Cow<'v, ConfigValue>, M::Err>> {
+    None
+  }
   fn visit_variants<R>(&self, node: Self::Node, vbit: u8, filter: bool, need_mask: bool, f: impl FnMut(Self::Node, u8) -> ControlFlow<R>) -> ControlFlow<R>;
   fn variant_count(&self, node: Self::Node) -> usize;
   fn probe_union_fast<T>(&self, _: Self::Node, _: &ConfigValue, _: usize, _: impl FnMut(Self::Node) -> Option<T>) -> Option<UnionProbe<T>> {
@@ -1360,6 +1371,191 @@ impl SchemaEngine for CompiledSchema {
   }
 }
 
+#[inline(always)]
+fn mix_u64(acc: u64, v: u64) -> u64 {
+  acc.rotate_left(13) ^ v.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+#[inline(always)]
+fn mix_str(acc: u64, s: &str) -> u64 {
+  mix_u64(mix_u64(acc, s.len() as u64), hash_str_with_seed(s, 0x517c_c1b7_2722_0a95))
+}
+#[inline(always)]
+fn one_of_linear_contains(vals: &[String], s: &str) -> bool {
+  let sb = s.as_bytes();
+  vals.iter().any(|v| v.len() == sb.len() && v.as_bytes() == sb)
+}
+#[inline]
+fn one_of_fingerprint(vals: &[String]) -> u64 {
+  let len = vals.len();
+  let mut fp = mix_u64(len as u64, vals.as_ptr() as usize as u64);
+  if len > 0 {
+    fp = mix_str(fp, &vals[0]);
+    fp = mix_str(fp, &vals[len >> 1]);
+    fp = mix_str(fp, &vals[len - 1]);
+  }
+  fp
+}
+
+struct OneOfCacheEntry {
+  ptr: usize,
+  len: usize,
+  fp: u64,
+  seed: u64,
+  table: SlotTable,
+}
+struct OneOfCache {
+  entries: Vec<OneOfCacheEntry>,
+  next: usize,
+}
+impl OneOfCache {
+  const fn new() -> Self {
+    Self { entries: Vec::new(), next: 0 }
+  }
+  fn contains(&mut self, vals: &[String], s: &str) -> bool {
+    let (ptr, len, fp, sb) = (vals.as_ptr() as usize, vals.len(), one_of_fingerprint(vals), s.as_bytes());
+    if let Some(entry) = self.entries.iter_mut().find(|e| e.ptr == ptr && e.len == len && e.fp == fp) {
+      let h = hash_str_with_seed(s, entry.seed);
+      if entry.table.get_hashed(h, |i| i < len && vals[i].len() == sb.len() && vals[i].as_bytes() == sb).is_some() {
+        return true;
+      }
+      if one_of_linear_contains(vals, s) {
+        let seed = hash_seed();
+        entry.seed = seed;
+        entry.table = SlotTable::build(len, |i| hash_str_with_seed(&vals[i], seed));
+        return true;
+      }
+      return false;
+    }
+    let seed = hash_seed();
+    let table = SlotTable::build(len, |i| hash_str_with_seed(&vals[i], seed));
+    let found = table.get_hashed(hash_str_with_seed(s, seed), |i| vals[i].len() == sb.len() && vals[i].as_bytes() == sb).is_some();
+    let new_entry = OneOfCacheEntry { ptr, len, fp, seed, table };
+    if let Some(slot) = self.entries.iter_mut().find(|e| e.ptr == ptr && e.len == len) {
+      *slot = new_entry;
+    } else if self.entries.len() < AST_CACHE_SLOTS {
+      self.entries.push(new_entry);
+    } else {
+      let slot = self.next % AST_CACHE_SLOTS;
+      self.next = self.next.wrapping_add(1);
+      self.entries[slot] = new_entry;
+    }
+    found
+  }
+}
+
+#[inline(always)]
+fn variant_tag<'a>(var: &'a SchemaType, field: &str) -> Option<&'a str> {
+  let SchemaType::Object { fields, .. } = var else { return None };
+  fields.get(field).and_then(extract_string_tag)
+}
+#[inline]
+fn union_tag_fingerprint(variants: &[SchemaType], tag_field: &str) -> Option<u64> {
+  let len = variants.len();
+  let mut fp = mix_u64(len as u64, variants.as_ptr() as usize as u64);
+  for idx in [0, len >> 1, len - 1] {
+    let SchemaType::Object { fields, .. } = &variants[idx] else { return None };
+    let tag = fields.get(tag_field).and_then(extract_string_tag)?;
+    fp = mix_str(mix_u64(fp, fields.len() as u64), tag);
+  }
+  Some(fp)
+}
+
+struct UnionTagCacheEntry {
+  ptr: usize,
+  len: usize,
+  fp: u64,
+  tag_field: String,
+  tag_hash: u64,
+  seed: u64,
+  table: Option<SlotTable>,
+}
+struct UnionTagCache {
+  entries: Vec<UnionTagCacheEntry>,
+  next: usize,
+}
+impl UnionTagCache {
+  const fn new() -> Self {
+    Self { entries: Vec::new(), next: 0 }
+  }
+  fn lookup(&mut self, variants: &[SchemaType], entries: &ConfigObject) -> Option<usize> {
+    let (ptr, len) = (variants.as_ptr() as usize, variants.len());
+    if let Some(entry) = self.entries.iter().find(|e| e.ptr == ptr && e.len == len && union_tag_fingerprint(variants, &e.tag_field) == Some(e.fp)) {
+      let tag_val = entries.get_hashed(&entry.tag_field, entry.tag_hash).and_then(ConfigValue::as_str)?;
+      return match &entry.table {
+        Some(t) => t.get_hashed(hash_str_with_seed(tag_val, entry.seed), |i| i < len && variant_tag(&variants[i], &entry.tag_field) == Some(tag_val)),
+        None => variants.iter().position(|var| variant_tag(var, &entry.tag_field) == Some(tag_val)),
+      };
+    }
+    let dt = detect_tag(variants)?;
+    let fp = union_tag_fingerprint(variants, dt.field)?;
+    let matched = entries.get_hashed(dt.field, dt.hash).and_then(ConfigValue::as_str).and_then(|tv| match &dt.table {
+      Some(t) => t.get_hashed(hash_str_with_seed(tv, dt.seed), |i| dt.tags[i] == tv),
+      None => dt.tags.iter().position(|&t| t == tv),
+    });
+    let new_entry = UnionTagCacheEntry { ptr, len, fp, tag_field: dt.field.to_owned(), tag_hash: dt.hash, seed: dt.seed, table: dt.table };
+    if let Some(slot) = self.entries.iter_mut().find(|e| e.ptr == ptr && e.len == len) {
+      *slot = new_entry;
+    } else if self.entries.len() < AST_CACHE_SLOTS {
+      self.entries.push(new_entry);
+    } else {
+      let slot = self.next % AST_CACHE_SLOTS;
+      self.next = self.next.wrapping_add(1);
+      self.entries[slot] = new_entry;
+    }
+    matched
+  }
+}
+
+thread_local! {
+  static ONE_OF_CACHE: RefCell<OneOfCache> = const { RefCell::new(OneOfCache::new()) };
+  static UNION_TAG_CACHE: RefCell<UnionTagCache> = const { RefCell::new(UnionTagCache::new()) };
+}
+
+#[inline]
+fn check_one_of_ast(vals: &[String], s: &str) -> bool {
+  if vals.len() < ONE_OF_INDEX_THRESHOLD {
+    return one_of_linear_contains(vals, s);
+  }
+  ONE_OF_CACHE
+    .try_with(|c| match c.try_borrow_mut() {
+      Ok(mut cache) => cache.contains(vals, s),
+      Err(_) => one_of_linear_contains(vals, s),
+    })
+    .unwrap_or_else(|_| one_of_linear_contains(vals, s))
+}
+
+#[inline]
+fn should_compile_array_items(mut items: &SchemaType) -> bool {
+  for _ in 0..MAX_SCHEMA_DEPTH {
+    match items {
+      SchemaType::Optional { inner } => items = inner,
+      SchemaType::Object { .. } | SchemaType::Union { .. } | SchemaType::OneOf { .. } | SchemaType::AllOf { .. } | SchemaType::Array { .. } | SchemaType::Tuple { .. } | SchemaType::Map { .. } => {
+        return true;
+      }
+      SchemaType::String { one_of: Some(vals), .. } => return vals.len() >= ONE_OF_INDEX_THRESHOLD,
+      _ => return false,
+    }
+  }
+  false
+}
+
+fn schema_has_defaults(schema: &SchemaType, depth: usize) -> bool {
+  if depth >= MAX_SCHEMA_DEPTH {
+    return false;
+  }
+  match schema {
+    SchemaType::Boolean | SchemaType::Number { .. } | SchemaType::Integer { .. } | SchemaType::String { .. } => false,
+    SchemaType::Array { items, .. } => schema_has_defaults(items, depth + 1),
+    SchemaType::Optional { inner } => schema_has_defaults(inner, depth + 1),
+    SchemaType::Map { values, .. } => schema_has_defaults(values, depth + 1),
+    SchemaType::Object { fields, additional, .. } => {
+      fields.values().any(|f| f.default.is_some() || schema_has_defaults(&f.schema, depth + 1)) || matches!(additional, ObjectAdditional::Schema(s) if schema_has_defaults(s, depth + 1))
+    }
+    SchemaType::Union { variants } | SchemaType::OneOf { variants } | SchemaType::AllOf { variants } => variants.iter().any(|v| schema_has_defaults(v, depth + 1)),
+    SchemaType::Tuple { prefix_items, rest, .. } => prefix_items.iter().any(|v| schema_has_defaults(v, depth + 1)) || matches!(rest, TupleRest::Schema(s) if schema_has_defaults(s, depth + 1)),
+  }
+}
+
 struct AstEngine<'s>(std::marker::PhantomData<&'s SchemaType>);
 
 #[cold]
@@ -1494,11 +1690,13 @@ impl<'s> SchemaEngine for AstEngine<'s> {
         })
       }
       (SchemaType::String { min_len, max_len, one_of, format }, V::String(s)) => {
-        if let Err(e) = check_str::<M>(s, min_len.unwrap_or(0), max_len.unwrap_or(usize::MAX), *format) {
+        if (min_len.is_some() || max_len.is_some() || format.is_some())
+          && let Err(e) = check_str::<M>(s, min_len.unwrap_or(0), max_len.unwrap_or(usize::MAX), *format)
+        {
           return Some(Err(e));
         }
         if let Some(vals) = one_of
-          && !vals.iter().any(|v| v == s)
+          && !check_one_of_ast(vals, s)
         {
           return Some(Err(M::err_plain(|| format!("value must be one of {vals:?}"))));
         }
@@ -1567,15 +1765,31 @@ impl<'s> SchemaEngine for AstEngine<'s> {
   }
   #[inline(always)]
   fn validate_array_fast<'v, M: EvalMode<'v>>(&self, items: &'s SchemaType, arr: &'v [ConfigValue], d: usize) -> Option<Result<(), M::Err>> {
-    if d == 0 && arr.len() >= 16 && matches!(items, SchemaType::Object { .. } | SchemaType::Union { .. } | SchemaType::OneOf { .. }) {
-      return Some(validate_array_items::<CompiledSchema, M>(&CompiledSchema::compile_from(items), 0, arr, d));
+    if arr.len() >= ARRAY_COMPILE_THRESHOLD && d + 1 < MAX_SCHEMA_DEPTH && should_compile_array_items(items) {
+      return Some(validate_array_items::<CompiledSchema, M>(&CompiledSchema::compile_from_depth(items, d + 1), 0, arr, d));
     }
     None
   }
   #[inline(always)]
-  fn visit_variants<R>(&self, node: &'s SchemaType, _: u8, _: bool, need_mask: bool, mut f: impl FnMut(&'s SchemaType, u8) -> ControlFlow<R>) -> ControlFlow<R> {
+  fn resolve_array_fast<'v, M: EvalMode<'v>>(
+    &self, bounds: (usize, usize, bool), items: &'s SchemaType, arr: &'v [ConfigValue], val: &'v ConfigValue, d: usize,
+  ) -> Option<Result<Cow<'v, ConfigValue>, M::Err>> {
+    if arr.len() >= ARRAY_COMPILE_THRESHOLD && arr.len() >= bounds.0 && arr.len() <= bounds.1 && d + 1 < MAX_SCHEMA_DEPTH && should_compile_array_items(items) {
+      let compiled = CompiledSchema::compile_from_depth(items, d + 1);
+      return Some(resolve_seq::<CompiledSchema, M>(&compiled, bounds, arr, val, d, |_| Some(0)));
+    }
+    None
+  }
+  #[inline(always)]
+  fn visit_variants<R>(&self, node: &'s SchemaType, vbit: u8, filter: bool, need_mask: bool, mut f: impl FnMut(&'s SchemaType, u8) -> ControlFlow<R>) -> ControlFlow<R> {
     let (SchemaType::Union { variants } | SchemaType::OneOf { variants } | SchemaType::AllOf { variants }) = node else { return ControlFlow::Continue(()) };
-    variants.iter().try_for_each(|v| f(v, if need_mask { compute_kind_mask(v, 0) } else { 63 }))
+    for v in variants {
+      let m = if filter || need_mask { compute_kind_mask(v, 0) } else { 63 };
+      if !filter || (m & vbit) != 0 {
+        f(v, m)?;
+      }
+    }
+    ControlFlow::Continue(())
   }
   #[inline(always)]
   fn variant_count(&self, node: &'s SchemaType) -> usize {
@@ -1583,6 +1797,19 @@ impl<'s> SchemaEngine for AstEngine<'s> {
       SchemaType::Union { variants } | SchemaType::OneOf { variants } | SchemaType::AllOf { variants } => variants.len(),
       _ => 0,
     }
+  }
+  #[inline(always)]
+  fn probe_union_fast<T>(&self, node: &'s SchemaType, v: &ConfigValue, d: usize, mut try_match: impl FnMut(&'s SchemaType) -> Option<T>) -> Option<UnionProbe<T>> {
+    let (SchemaType::Union { variants } | SchemaType::OneOf { variants }) = node else { return None };
+    if variants.len() < 2 || d + 1 >= MAX_SCHEMA_DEPTH {
+      return None;
+    }
+    let ConfigValue::Object(entries) = v else { return None };
+    if !matches!(variants.first(), Some(SchemaType::Object { .. })) {
+      return None;
+    }
+    let idx = UNION_TAG_CACHE.try_with(|c| c.try_borrow_mut().ok().and_then(|mut cache| cache.lookup(variants, entries))).ok().flatten()?;
+    try_match(&variants[idx]).map(UnionProbe::Matched)
   }
 }
 
@@ -1802,7 +2029,13 @@ fn resolve_node<'v, E: SchemaEngine, M: EvalMode<'v>>(eng: &E, node: E::Node, va
   }
   match (eng.node_op(node), val) {
     (NodeOp::StringOneOf, V::String(s)) => eng.check_string_one_of::<M>(node, s).map(|()| Cow::Borrowed(val)),
-    (NodeOp::Array(items), V::Array(arr)) => resolve_seq::<E, M>(eng, eng.array_bounds(node), arr, val, d, |_| Some(items)),
+    (NodeOp::Array(items), V::Array(arr)) => {
+      let bounds = eng.array_bounds(node);
+      if let Some(res) = eng.resolve_array_fast::<M>(bounds, items, arr, val, d) {
+        return res;
+      }
+      resolve_seq::<E, M>(eng, bounds, arr, val, d, |_| Some(items))
+    }
     (NodeOp::Tuple, V::Array(arr)) => {
       let (min, max, unique, _, rest) = eng.tuple_info(node);
       resolve_seq::<E, M>(eng, (min, max, unique), arr, val, d, |i| eng.tuple_item(node, i).or(rest))
@@ -1858,6 +2091,9 @@ impl SchemaType {
     validate_node::<AstEngine<'_>, Detailed>(&AstEngine(std::marker::PhantomData), self, value, 0).map_err(|e| e.into_schema_error())
   }
   pub fn resolve(&self, value: &ConfigValue) -> Result<ConfigValue, SchemaError> {
+    if !schema_has_defaults(self, 0) {
+      return self.validate(value).map(|()| value.clone());
+    }
     resolve_node::<AstEngine<'_>, Detailed>(&AstEngine(std::marker::PhantomData), self, value, 0).map(Cow::into_owned).map_err(|e| e.into_schema_error())
   }
 }

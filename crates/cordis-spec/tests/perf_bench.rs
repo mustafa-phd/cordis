@@ -342,6 +342,61 @@ fn run_perf_benchmarks() {
     black_box(nested_enum_12_schema.resolve(black_box(&nested_enum_12_resolve_val))).unwrap();
   });
 
+  // 18f-18j: AST engine fast-path workloads (nested arrays, tagged union 64, str enum 256, default-free resolve, small N<16)
+  let union32_variants: Vec<SchemaType> =
+    (0..32).map(|i| SchemaType::object().required_field("kind", SchemaType::one_of([format!("u{i:02}")])).required_field("val", SchemaType::integer_range(Some(0), Some(10_000))).build()).collect();
+  let union32 = SchemaType::Union { variants: union32_variants };
+  let nested_arr_union32_schema = SchemaType::object().required_field("items", SchemaType::array(union32.clone()).build()).build();
+  let nested_arr_union32_compiled = nested_arr_union32_schema.compile();
+  let nested_arr_1024_val = ConfigValue::object(vec![(
+    "items".into(),
+    ConfigValue::Array((0..1024).map(|i| ConfigValue::object(vec![("kind".into(), ConfigValue::String(format!("u{:02}", i % 32))), ("val".into(), ConfigValue::Int(i as i64))])).collect()),
+  )]);
+  bench("compiled_validate_nested_arr_u32_1024", 1_000, || {
+    black_box(nested_arr_union32_compiled.validate(black_box(&nested_arr_1024_val))).unwrap();
+  });
+  bench("uncompiled_validate_nested_arr_u32_1024", 200, || {
+    black_box(nested_arr_union32_schema.validate(black_box(&nested_arr_1024_val))).unwrap();
+  });
+
+  let nested_arr_small_8_val = ConfigValue::object(vec![(
+    "items".into(),
+    ConfigValue::Array((0..8).map(|i| ConfigValue::object(vec![("kind".into(), ConfigValue::String(format!("u{:02}", i % 32))), ("val".into(), ConfigValue::Int(i as i64))])).collect()),
+  )]);
+  bench("uncompiled_validate_nested_arr_u32_8", 20_000, || {
+    black_box(nested_arr_union32_schema.validate(black_box(&nested_arr_small_8_val))).unwrap();
+  });
+
+  let tagged64_schema = SchemaType::Union {
+    variants: (0..64)
+      .map(|i| SchemaType::object().required_field("kind", SchemaType::one_of([format!("v{i:02}")])).required_field("val", SchemaType::integer_range(Some(0), Some(1000))).build())
+      .collect(),
+  };
+  bench("uncompiled_validate_tagged_union_64", 20_000, || {
+    black_box(tagged64_schema.validate(black_box(&tagged_val))).unwrap();
+  });
+
+  let enum256_schema = SchemaType::one_of((0..256).map(|i| format!("option_{i:03}")));
+  let enum256_compiled = enum256_schema.compile();
+  let enum256_val = ConfigValue::String("option_241".into());
+  bench("compiled_validate_str_enum_256", 500_000, || {
+    black_box(enum256_compiled.validate(black_box(&enum256_val))).unwrap();
+  });
+  bench("uncompiled_validate_str_enum_256", 100_000, || {
+    black_box(enum256_schema.validate(black_box(&enum256_val))).unwrap();
+  });
+
+  let arr_u32_schema = SchemaType::array(union32).build();
+  let arr_u32_compiled = arr_u32_schema.compile();
+  let arr_u32_256_val =
+    ConfigValue::Array((0..256).map(|i| ConfigValue::object(vec![("kind".into(), ConfigValue::String(format!("u{:02}", i % 32))), ("val".into(), ConfigValue::Int(i as i64))])).collect());
+  bench("compiled_resolve_arr_u32_256_no_defs", 2_000, || {
+    black_box(arr_u32_compiled.resolve(black_box(&arr_u32_256_val))).unwrap();
+  });
+  bench("uncompiled_resolve_arr_u32_256_no_defs", 500, || {
+    black_box(arr_u32_schema.resolve(black_box(&arr_u32_256_val))).unwrap();
+  });
+
   // 19-20: JSON Schema import & emission
   #[cfg(feature = "json-schema-import")]
   {
