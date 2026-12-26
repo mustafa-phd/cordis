@@ -1,6 +1,6 @@
 use crate::{
   context::Context,
-  fiber::{Disposable, EffectEntry, EffectOutput, Fiber, FiberInner, InternalDisposer},
+  fiber::{Disposable, EffectEntry, EffectOutput, Fiber, InternalDisposer},
   utils::{
     AbortSignal, AbortSubscription, AggregateError, AnyArc, CachePadded, CoreError, DirtyKeys, DropGuard, EffectLabel, FastBuildHasher, FastMap, FastSet, IdPath, SingleOrMap, SmallBuf,
     catch_async_call, catch_async_res, catch_async_unit, catch_sync,
@@ -804,7 +804,6 @@ pub(super) struct HookEntry {
   fiber_id: u64,
   slot: OnceLock<HookSlot>,
   disposable: OnceLock<Weak<EffectEntry>>,
-  owner_fiber: Option<Weak<FiberInner>>,
   abort_sub: OnceLock<Mutex<Option<AbortSubscription>>>,
   scope: Scope,
   fiber_name: Arc<str>,
@@ -819,7 +818,6 @@ impl HookEntry {
     fn chain_key(&self) -> Option<Key> => Key::from_u64(s.chain_key.load(Ordering::Acquire));
     fn set_chain_key(&self, key: Option<Key>) -> () => s.chain_key.store(key.map_or(Key::NONE_RAW, Key::to_u64), Ordering::Release);
     fn matches(&self, scope: &Scope) -> bool => s.global || s.scope.hears(scope);
-    fn owned_by(&self, scope: &Scope, fiber: &Fiber) -> bool => scope.hears(&s.scope) && (fiber.is_root() || s.fiber_id == fiber.id() || s.owner_fiber.as_ref().and_then(Weak::upgrade).is_some_and(|o| fiber.is_ancestor_of_inner(&o)));
     fn is_wildcard(&self) -> bool => s.handler.is_wildcard();
     fn is_sync_wildcard(&self) -> bool => s.handler.is_sync_wildcard();
     fn is_async_only_wildcard(&self) -> bool => s.handler.is_async_only_wildcard();
@@ -2206,30 +2204,32 @@ impl EventBus {
       self.delta_wild_count(&self.wildcards.async_count, &self.wildcards.async_lock, ASYNC_WILD_ACTIVE_BIT, add);
     }
   }
-  pub(super) fn dispose_hook(&self, entry: &HookEntry) {
-    if entry.state.swap(STATE_DEAD, Ordering::SeqCst) != STATE_DEAD {
-      let exact_hash = if let Some(HookSlot::Exact(name_hash, ..)) = entry.slot.get() {
-        self.shard_hashed(*name_hash).dispose_epoch.fetch_add(1, Ordering::SeqCst);
-        if self.wildcards.has_any() {
-          self.dispose_epoch.0.fetch_add(1, Ordering::SeqCst);
-        }
-        Some(*name_hash)
-      } else {
+  pub(super) fn dispose_hook(&self, entry: &HookEntry) -> bool {
+    if entry.state.swap(STATE_DEAD, Ordering::SeqCst) == STATE_DEAD {
+      return false;
+    }
+    let exact_hash = if let Some(HookSlot::Exact(name_hash, ..)) = entry.slot.get() {
+      self.shard_hashed(*name_hash).dispose_epoch.fetch_add(1, Ordering::SeqCst);
+      if self.wildcards.has_any() {
         self.dispose_epoch.0.fetch_add(1, Ordering::SeqCst);
-        None
-      };
-      entry.clear_abort_sub();
-      entry.handler.clear_wildcard();
-      self.delta_live(entry.wildcard_kind(), false);
-      self.remove_entry(entry);
-      if self.tls_populated.load(Ordering::Acquire) {
-        if let Some(name_hash) = exact_hash {
-          clear_event_tls_slot(self.id, name_hash);
-        } else if entry.is_sync_wildcard() {
-          clear_event_tls_bus(self.id);
-        }
+      }
+      Some(*name_hash)
+    } else {
+      self.dispose_epoch.0.fetch_add(1, Ordering::SeqCst);
+      None
+    };
+    entry.clear_abort_sub();
+    entry.handler.clear_wildcard();
+    self.delta_live(entry.wildcard_kind(), false);
+    self.remove_entry(entry);
+    if self.tls_populated.load(Ordering::Acquire) {
+      if let Some(name_hash) = exact_hash {
+        clear_event_tls_slot(self.id, name_hash);
+      } else if entry.is_sync_wildcard() {
+        clear_event_tls_bus(self.id);
       }
     }
+    true
   }
   fn finalize_bulk_removed(&self, removed: Vec<Arc<HookEntry>>, bump_bus_epoch: bool) -> usize {
     let mut killed = Vec::with_capacity(removed.len());
@@ -2257,55 +2257,50 @@ impl EventBus {
     drop(removed);
     count
   }
-  fn remove_all_listeners_for(&self, name: &str, scope: &Scope, fiber: &Fiber) -> usize {
+  fn remove_all_listeners(&self, name: Option<&str>, scope: &Scope, only_matching: bool) -> usize {
     if !self.has_any_hooks() {
       return 0;
     }
-    if let Some(wk) = Self::parse_wild_name(name) {
-      if !self.wildcards.has_any() {
-        return 0;
+    if let Some(name) = name {
+      if let Some(wk) = Self::parse_wild_name(name) {
+        if !self.wildcards.has_any() {
+          return 0;
+        }
+        let removed = self.wildcards.remove_for_key(&wk, |h| !only_matching || h.matches(scope));
+        if removed.is_empty() {
+          return 0;
+        }
+        let has_sync = removed.iter().any(|h| h.is_sync_wildcard());
+        let count = self.finalize_bulk_removed(removed, true);
+        let _ = self.wildcards.load_index();
+        if count > 0 && has_sync && self.tls_populated.load(Ordering::Acquire) {
+          clear_event_tls_bus(self.id);
+        }
+        return count;
       }
-      let removed = self.wildcards.remove_for_key(&wk, |h| h.owned_by(scope, fiber));
+      let name_hash = hash_str_const(name);
+      let shard = self.shard_hashed(name_hash);
+      let removed = shard.remove_for_key(name, |h| !only_matching || h.matches(scope));
       if removed.is_empty() {
         return 0;
       }
-      let has_sync = removed.iter().any(|h| h.is_sync_wildcard());
-      let count = self.finalize_bulk_removed(removed, true);
-      if self.wildcards.has_any() {
-        let _ = self.wildcards.load_index();
-      }
-      if count > 0 && has_sync && self.tls_populated.load(Ordering::Acquire) {
-        clear_event_tls_bus(self.id);
+      shard.dispose_epoch.fetch_add(1, Ordering::SeqCst);
+      let count = self.finalize_bulk_removed(removed, self.wildcards.has_any());
+      if count > 0 && self.tls_populated.load(Ordering::Acquire) {
+        clear_event_tls_slot(self.id, name_hash);
       }
       return count;
     }
-    let name_hash = hash_str_const(name);
-    let shard = self.shard_hashed(name_hash);
-    let removed = shard.remove_for_key(name, |h| h.owned_by(scope, fiber));
-    if removed.is_empty() {
-      return 0;
-    }
-    shard.dispose_epoch.fetch_add(1, Ordering::SeqCst);
-    let count = self.finalize_bulk_removed(removed, self.wildcards.has_any());
-    if count > 0 && self.tls_populated.load(Ordering::Acquire) {
-      clear_event_tls_slot(self.id, name_hash);
-    }
-    count
-  }
-  fn remove_all_listeners(&self, scope: &Scope, fiber: &Fiber) -> usize {
-    if !self.has_any_hooks() {
-      return 0;
-    }
     let (mut all_removed, mut had_wild) = (Vec::new(), false);
     for shard in &self.shards {
-      let r = shard.remove_matching(|h| h.owned_by(scope, fiber));
+      let r = shard.remove_matching(|h| !only_matching || h.matches(scope));
       if !r.is_empty() {
         shard.dispose_epoch.fetch_add(1, Ordering::SeqCst);
         all_removed.extend(r);
       }
     }
     if self.wildcards.has_any() {
-      let r = self.wildcards.remove_matching(|h| h.owned_by(scope, fiber));
+      let r = self.wildcards.remove_matching(|h| !only_matching || h.matches(scope));
       if !r.is_empty() {
         had_wild = true;
         all_removed.extend(r);
@@ -2315,7 +2310,7 @@ impl EventBus {
       return 0;
     }
     let count = self.finalize_bulk_removed(all_removed, had_wild || self.wildcards.has_any());
-    if had_wild && self.wildcards.has_any() {
+    if had_wild {
       let _ = self.wildcards.load_index();
     }
     if count > 0 && self.tls_populated.load(Ordering::Acquire) {
@@ -3071,8 +3066,10 @@ impl Context {
     pub fn listeners_in_scope(&self, name: &str) -> Vec<ListenerInfo> => s.inner.root.events.listeners(name, &s.inner.scope, true);
     pub fn all_listeners(&self) -> Vec<ListenerInfo> => s.inner.root.events.all_live_listeners(None, &s.inner.scope, false, true);
     pub fn all_listeners_in_scope(&self) -> Vec<ListenerInfo> => s.inner.root.events.all_live_listeners(None, &s.inner.scope, true, true);
-    pub fn remove_all_listeners(&self) -> usize => s.inner.root.events.remove_all_listeners(&s.inner.scope, &s.inner.fiber);
-    pub fn remove_all_listeners_for(&self, name: &str) -> usize => s.inner.root.events.remove_all_listeners_for(name, &s.inner.scope, &s.inner.fiber);
+    pub fn remove_all_listeners(&self, name: Option<&str>) -> usize => s.inner.root.events.remove_all_listeners(name, &s.inner.scope, false);
+    pub fn remove_all_listeners_in_scope(&self, name: Option<&str>) -> usize => s.inner.root.events.remove_all_listeners(name, &s.inner.scope, true);
+    pub fn remove_all_listeners_of[E: EventKey](&self) -> usize => s.remove_all_listeners(Some(E::NAME));
+    pub fn remove_all_listeners_in_scope_of[E: EventKey](&self) -> usize => s.remove_all_listeners_in_scope(Some(E::NAME));
     pub fn emitter(&self) -> EventEmitter => EventEmitter { ctx: s.clone() };
     pub fn is_event_tracing_enabled(&self) -> bool => s.inner.root.events.is_tracing();
     pub fn event_trace_limit(&self) -> usize => s.inner.root.events.trace_limit();
@@ -3136,7 +3133,6 @@ impl Context {
     listener_priority_of => listener_priority(handle: &Disposable) -> Option<i32>;
     listeners_of => listeners() -> Vec<ListenerInfo>;
     listeners_in_scope_of => listeners_in_scope() -> Vec<ListenerInfo>;
-    remove_all_listeners_of => remove_all_listeners_for() -> usize;
   }
   pub fn report_error(&self, err: CoreError) {
     let fiber = self.fiber();
@@ -3441,14 +3437,12 @@ impl Context {
       return Ok(disp);
     }
     let (bus, fiber, priority, wild_kind) = (Arc::clone(&self.inner.root.events), self.fiber(), options.priority, handler.wildcard_kind());
-    let owner_weak = Arc::downgrade(&fiber.inner);
     let entry = Arc::new(HookEntry {
       state: AtomicUsize::new(effective_max.map_or(STATE_UNBOUNDED, |n| n.min(STATE_UNBOUNDED - 1))),
       chain_key: AtomicU64::new(Key::NONE_RAW),
       id: NEXT_HOOK_ID.fetch_add(1, Ordering::Relaxed),
       slot: OnceLock::new(),
       disposable: OnceLock::new(),
-      owner_fiber: (!fiber.is_root()).then(|| Weak::clone(&owner_weak)),
       abort_sub: OnceLock::new(),
       scope: self.inner.scope.clone(),
       global: options.global,
@@ -3464,7 +3458,7 @@ impl Context {
       handler,
     });
     bus.delta_live(wild_kind, true);
-    let (entry_d, bus_d, label) = (Arc::clone(&entry), Arc::clone(&bus), spec.label);
+    let (entry_d, bus_d, owner_weak, label) = (Arc::clone(&entry), Arc::clone(&bus), Arc::downgrade(&fiber.inner), spec.label);
     let disp = match fiber.effect_with_entry(self, move || Ok(EffectEntry::from_internal(InternalDisposer::EventHook { bus: bus_d, entry: entry_d }, Some(label), Some(owner_weak), None))) {
       Ok(d) => d,
       Err(e) => {

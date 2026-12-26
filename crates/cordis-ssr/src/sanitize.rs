@@ -569,6 +569,13 @@ tag_flag_bits!(
   BODY = 7 => is_body;
 );
 
+impl TagFlags {
+  #[inline]
+  pub(crate) fn is_doc_tag(self) -> bool {
+    (self.0 & (Self::HTML | Self::BODY | Self::HEAD)) != 0
+  }
+}
+
 #[inline]
 fn classify_tag(tag: &str) -> TagFlags {
   if !valid_name(tag) {
