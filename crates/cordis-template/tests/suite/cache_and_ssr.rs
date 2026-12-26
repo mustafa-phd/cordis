@@ -561,7 +561,7 @@ async fn single_async_slot_zero_budget_and_stream_permit_release() {
   let svc = TemplateService::with_config(cfg);
   svc.register_template("pages/err.cordis", "<div>hello world</div>").unwrap();
   let mut stream = svc.render_stream("pages/err.cordis", &HashMap::new()).unwrap();
-  assert!(svc.try_acquire_render_permit().is_err());
+  assert!(svc.try_acquire_render_permit().is_ok());
   let mut saw_err = false;
   while let Some(item) = stream.next().await {
     if let Err(e) = item {
@@ -706,6 +706,18 @@ mod native {
     svc.register_template("ns/p.cordis", "<p>hello</p>").unwrap();
     let (_, scoped) = scoped_service(&app, "ns");
     let (empty, mut stream1) = (HashMap::new(), svc.render_stream("ns/p.cordis", &HashMap::new()).unwrap());
+    // Sync TemplateStream::ready releases its render permit immediately once rendering finishes.
+    assert_eq!(
+      (
+        svc.render("ns/p.cordis", &empty).unwrap().html,
+        svc.render_with_cancel("ns/p.cordis", &empty, None).unwrap().html,
+        TemplateService::call_with_cancel(&scoped, TemplateRequest { path: "p.cordis".into(), props: empty.clone() }, None).unwrap().html
+      ),
+      ("<p>hello</p>".into(), "<p>hello</p>".into(), "<p>hello</p>".into())
+    );
+    assert_eq!(collect_stream(&mut stream1).await, "<p>hello</p>");
+    drop(stream1);
+    let held = svc.acquire_render_permit().await.unwrap();
     assert_eq!(
       (
         svc.render("ns/p.cordis", &empty),
@@ -715,11 +727,7 @@ mod native {
       (Err(TemplateError::Overloaded), Err(TemplateError::Overloaded), Err(TemplateError::Overloaded))
     );
     assert!(matches!(svc.render_stream("ns/p.cordis", &empty), Err(TemplateError::Overloaded)));
-    assert_eq!((collect_stream(&mut stream1).await, svc.render("ns/p.cordis", &empty).unwrap().html), ("<p>hello</p>".into(), "<p>hello</p>".into()));
-    drop(stream1);
-    let stream2 = svc.render_stream("ns/p.cordis", &empty).unwrap();
-    assert_eq!(svc.render("ns/p.cordis", &empty), Err(TemplateError::Overloaded));
-    drop(stream2);
+    drop(held);
     assert_eq!(svc.render("ns/p.cordis", &empty).unwrap().html, "<p>hello</p>");
     let (entered, release) = (Arc::new(std::sync::Barrier::new(2)), Arc::new(std::sync::Barrier::new(2)));
     let (e_cl, r_cl) = (Arc::clone(&entered), Arc::clone(&release));
@@ -746,8 +754,8 @@ mod native {
     assert!(matches!(svc0.render_stream("p.cordis", &empty), Err(TemplateError::Overloaded)));
     drop(p0);
     let stream0 = svc0.render_stream("p.cordis", &empty).unwrap();
-    assert_eq!(svc0.render("p.cordis", &empty), Err(TemplateError::Overloaded));
-    assert_eq!((collect_stream(stream0).await, svc0.render("p.cordis", &empty).unwrap().html), ("<p>clamped</p>".into(), "<p>clamped</p>".into()));
+    assert_eq!(svc0.render("p.cordis", &empty).unwrap().html, "<p>clamped</p>");
+    assert_eq!(collect_stream(stream0).await, "<p>clamped</p>");
     #[cfg(feature = "server")]
     crate::assert_single_permit_route_contention(cfg, "/hold-zero", "hold_zero", "ok").await;
   }
@@ -1129,18 +1137,21 @@ mod server {
   }
 
   #[tokio::test]
-  async fn mounted_stream_route_holds_permit_until_stream_finishes_or_drops() {
+  async fn mounted_stream_route_releases_permit_before_client_drain() {
     let cfg = TemplateConfig { max_concurrent_renders: 1, render_permit_timeout: Duration::ZERO, ..Default::default() };
     let (ctx, server, svc) = start_server_with_templates(Some(cfg)).await;
     svc.register_template("page.cordis", "<main>stream-body</main>").unwrap();
+    svc.register_template("buf.cordis", "<p>buffered-ok</p>").unwrap();
     mount_stream_empty(&ctx, &["/stream", "page.cordis"]);
+    mount_empty(&ctx, &["/buf", "buf.cordis"]);
     let resp1 = server.inject(get_req("/stream")).await;
-    let (st_busy, hdr_busy, _) = inject_bytes(&server, "/stream").await;
-    assert_eq!((resp1.status, st_busy, hdr_busy.get("retry-after")), (200, 503, Some("1")));
+    // Slow/unpolled streaming client must not starve buffered/sync routes with HTTP 503.
+    let (st_buf, _, body_buf) = inject_bytes(&server, "/buf").await;
+    assert_eq!((resp1.status, st_buf, body_buf.as_str()), (200, 200, "<p>buffered-ok</p>"));
     assert_eq!(drain_finalized_body(resp1.body, "/stream").await, "<main>stream-body</main>");
     let resp2 = server.inject(get_req("/stream")).await;
     let FinalizedBody::Stream { stream: stream2, .. } = resp2.body else { panic!("expected streaming body for second /stream") };
-    assert_eq!((resp2.status, inject_bytes(&server, "/stream").await.0), (200, 503));
+    assert_eq!((resp2.status, inject_bytes(&server, "/buf").await.0), (200, 200));
     drop(stream2);
     assert_eq!(server.inject(get_req("/stream")).await.status, 200);
     ctx.fiber().dispose().await.unwrap();
@@ -1214,7 +1225,8 @@ mod server {
     mount_template_stream_route(&ctx, "/tcp-inflight", "inflight.cordis", |_| props([("xs", TemplateValue::List((0..2048).map(TemplateValue::Int).collect()))])).unwrap();
     let (mut mid_stream, mut head_buf) = (tcp_open_raw(&addr, "/tcp-large").await, [0u8; 64]);
     let n = tokio::time::timeout(Duration::from_secs(2), mid_stream.read(&mut head_buf)).await.unwrap().unwrap();
-    assert!(n > 0 && std::str::from_utf8(&head_buf[..n]).unwrap_or("").starts_with("HTTP/1.1 200") && svc.try_acquire_render_permit().unwrap_err() == TemplateError::Overloaded);
+    // Once headers are sent and active rendering is done, slow TCP client backpressure must not hold the render permit.
+    assert!(n > 0 && std::str::from_utf8(&head_buf[..n]).unwrap_or("").starts_with("HTTP/1.1 200") && svc.try_acquire_render_permit().is_ok());
     drop(mid_stream);
     let (st_after, _, body_after) = tokio::time::timeout(Duration::from_secs(2), tcp_get(&addr, "/tcp-ok")).await.unwrap();
     assert!(st_after == 200 && body_after == "<p>tcp-ok</p>" && svc.try_acquire_render_permit().is_ok());
@@ -1375,5 +1387,58 @@ mod server {
       assert!(observed.iter().all(|m| m.contains("template render error") && !m.contains(secret) && !m.contains("limit") && !m.contains("bytes") && !m.contains('4')));
       ctx.fiber().dispose().await.unwrap();
     }
+  }
+
+  #[tokio::test]
+  async fn streaming_route_enforces_fallback_timeout_when_render_timeout_is_none() {
+    let cfg = TemplateConfig { render_options: RenderOptions::default().with_render_timeout(None).with_streaming_mode(cordis_ssr::StreamingMode::InOrder), ..Default::default() };
+    let (ctx, server, svc) = start_server_with_templates(Some(cfg)).await;
+    assert_eq!(svc.render_timeout(), None);
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let rx = Arc::new(Mutex::new(rx));
+    svc.register_host_fn("block_none_timeout", move |_| {
+      let _ = rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
+      Ok(TemplateValue::String("never".into()))
+    });
+    svc.register_template("hang.cordis", "<p>{block_none_timeout()}</p>").unwrap();
+    mount_stream_empty(&ctx, &["/hang-stream", "hang.cordis"]);
+    tokio::time::pause();
+    let mut fut = Box::pin(inject_bytes(&server, "/hang-stream"));
+    for step in [Duration::ZERO, Duration::from_millis(4900)] {
+      if !step.is_zero() {
+        tokio::time::advance(step).await;
+      }
+      tokio::select! { biased; _ = &mut fut => panic!("expected /hang-stream pending before 5s fallback"), _ = tokio::task::yield_now() => {} }
+    }
+    tokio::time::advance(Duration::from_millis(200)).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), fut).await.unwrap().0, 500);
+    tokio::time::resume();
+    drop(tx);
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[test]
+  fn service_max_source_bytes_and_large_component_graph_plan() {
+    let default_svc = TemplateService::new();
+    assert_eq!(default_svc.max_source_bytes(), cordis_template::DEFAULT_MAX_SOURCE_BYTES);
+    let custom_svc = TemplateService::with_config(TemplateConfig { max_source_bytes: 128 * 1024, ..Default::default() });
+    assert_eq!(custom_svc.max_source_bytes(), 128 * 1024);
+
+    // 64-component graph exercises O(1) node_index in build_resolved_plan (> 8 nodes) and ResolvedPlan propagation.
+    let mut imports = String::new();
+    let mut body = String::new();
+    for i in 0..64 {
+      custom_svc.register_template(format!("c/c{i}.cordis"), &format!("<i>{i}:{{props.v}}</i>")).unwrap();
+      imports.push_str(&format!("import C{i} from './c/c{i}.cordis';\n"));
+      body.push_str(&format!("<C{i} v=\"{i}\" />"));
+    }
+    custom_svc.register_template("root.cordis", &format!("---\n{imports}---\n<div>{body}</div>")).unwrap();
+    let r1 = custom_svc.render("root.cordis", &HashMap::new()).unwrap().html;
+    let r2 = custom_svc.render("root.cordis", &HashMap::new()).unwrap().html;
+    assert_eq!(r1, r2);
+    assert!(r1.starts_with("<div><i>0:0</i>") && r1.ends_with("<i>63:63</i></div>"));
+    let rc = custom_svc.render_context_for("root.cordis").unwrap();
+    let tpl = custom_svc.get_by_path("root.cordis").unwrap();
+    assert_eq!(cordis_template::render_to_string(&tpl, &HashMap::new(), &rc).unwrap(), r1);
   }
 }

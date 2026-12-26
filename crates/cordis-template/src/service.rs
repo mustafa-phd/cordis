@@ -275,6 +275,9 @@ impl TemplateService {
       render_permits: Arc::new(tokio::sync::Semaphore::new(max_concurrent_renders)),
     }
   }
+  pub fn max_source_bytes(&self) -> usize {
+    self.compiler.max_source_bytes
+  }
   pub fn max_concurrent_renders(&self) -> usize {
     self.max_concurrent_renders
   }
@@ -327,7 +330,7 @@ impl TemplateService {
   }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
   pub fn is_cached_inline_safe(&self, path: impl AsRef<Path>) -> Option<bool> {
-    self.get_cached_for_render(path.as_ref(), None).map(|entry| entry.inline_safe)
+    self.get_cached_for_render(path.as_ref(), None).map(|entry| entry.is_inline_safe())
   }
   fn eval_entry_with_limits(&self, entry: &ResolvedEntry, props: &HashMap<String, TemplateValue>, limits: VmLimits, cancel: Option<&Arc<AtomicBool>>) -> Result<String, TemplateError> {
     static EMPTY_HOSTS: std::sync::LazyLock<HostRegistry> = std::sync::LazyLock::new(HostRegistry::new);
@@ -360,7 +363,7 @@ impl TemplateService {
     if let Some(res) = self.resolved.with_cached(&norm, namespace, eval_resp) {
       return res;
     }
-    eval_resp(&*self.resolve_for_render(&norm, namespace)?)
+    eval_resp(&*TemplateCache::resolve_for_render_miss(&self.cache, &self.resolved, &norm, namespace)?)
   }
   pub fn render_context(&self) -> Result<RenderContext, TemplateError> {
     self.build_render_context(&TemplateCache::resolve_all_components_cached(&self.cache, &self.resolved))
@@ -368,7 +371,7 @@ impl TemplateService {
   pub fn render_context_for(&self, path: impl AsRef<Path>) -> Result<RenderContext, TemplateError> {
     let norm = normalize_path_cow(path.as_ref());
     if let Ok(entry) = self.resolve_for_render(&norm, None) {
-      return self.build_render_context(&entry.graph);
+      return self.build_render_context_for_entry(&entry);
     }
     let opts = self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))?;
     Ok(RenderContext::from_parts(Arc::new(ComponentLibrary::new()), self.hosts.load_full(), self.limits, opts, Some(Arc::new(ScopedComponents::with_root(Some(Arc::from(norm.into_owned())))))))
@@ -392,13 +395,10 @@ impl TemplateService {
   }
   pub fn render_stream(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateStream, TemplateError> {
     #[cfg(not(target_arch = "wasm32"))]
-    let permit = self.try_acquire_render_permit()?;
+    let _permit = self.try_acquire_render_permit()?;
     let entry = self.resolve_for_render(path.as_ref(), None)?;
-    let rc = self.build_render_context(&entry.graph)?;
-    let stream = render_stream(&entry.tpl, props, &rc)?;
-    #[cfg(not(target_arch = "wasm32"))]
-    let stream = stream.with_permit(permit);
-    Ok(stream)
+    let rc = self.build_render_context_for_entry(&entry)?;
+    render_stream(&entry.tpl, props, &rc)
   }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
   pub(crate) fn get_cached_for_render(&self, path: &Path, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
@@ -421,6 +421,12 @@ impl TemplateService {
   pub(crate) fn build_render_context(&self, resolved: &ResolvedGraph) -> Result<RenderContext, TemplateError> {
     let opts = self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))?;
     Ok(RenderContext::from_parts(Arc::clone(&resolved.components), self.hosts.load_full(), self.limits, opts, Some(Arc::clone(&resolved.scoped))))
+  }
+  pub(crate) fn build_render_context_for_entry(&self, entry: &ResolvedEntry) -> Result<RenderContext, TemplateError> {
+    static EMPTY_HOSTS_ARC: std::sync::LazyLock<Arc<HostRegistry>> = std::sync::LazyLock::new(|| Arc::new(HostRegistry::new()));
+    let opts = self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))?;
+    let hosts = if entry.has_host_call() { self.hosts.load_full() } else { Arc::clone(&EMPTY_HOSTS_ARC) };
+    Ok(RenderContext::from_parts(Arc::clone(&entry.graph.components), hosts, self.limits, opts, Some(Arc::clone(&entry.graph.scoped))).with_resolved_plan(entry.plan_arc().cloned()))
   }
   pub(crate) fn resolve_for_render(&self, path: &Path, namespace: Option<&Path>) -> Result<Arc<ResolvedEntry>, TemplateError> {
     TemplateCache::resolve_for_render_cached(&self.cache, &self.resolved, path, namespace)

@@ -1052,3 +1052,93 @@ async fn sanitized_attr_fast_path_parity_and_srcset_bypass_regression() {
     );
   }
 }
+
+#[test]
+fn string_concat_compound_values_enforce_vm_budget_and_match_interpolation() {
+  // Formatting parity between direct interpolation and `"" + val`.
+  let nested_list = TemplateValue::List(vec![1.into(), TemplateValue::Null, TemplateValue::List(vec!["a".into(), true.into()])]);
+  let mut inner_map = std::collections::BTreeMap::new();
+  inner_map.insert("k".into(), TemplateValue::Int(7));
+  inner_map.insert("n".into(), TemplateValue::Null);
+  let nested_map = TemplateValue::Map(inner_map);
+  let tpl_interp = compile("{v}");
+  let tpl_concat_r = compile("{\"\" + v}");
+  let tpl_concat_l = compile("{v + \"\"}");
+  let ctx = RenderContext::new();
+  for v in [nested_list, nested_map] {
+    let p = props([("v", v)]);
+    let expected = render_to_string(&tpl_interp, &p, &ctx).unwrap();
+    assert_eq!(render_to_string(&tpl_concat_r, &p, &ctx).unwrap(), expected);
+    assert_eq!(render_to_string(&tpl_concat_l, &p, &ctx).unwrap(), expected);
+  }
+
+  // Adversarial deeply nested list: must hit DepthExceeded without stack overflow.
+  let mut deep = TemplateValue::Int(1);
+  for _ in 0..128 {
+    deep = TemplateValue::List(vec![deep]);
+  }
+  let mut depth_ctx = RenderContext::new();
+  depth_ctx.limits = VmLimits { max_depth: 16, ..Default::default() };
+  let err_depth = render_to_string(&tpl_concat_r, &props([("v", deep)]), &depth_ctx).unwrap_err();
+  assert!(matches!(err_depth, TemplateError::Vm { kind: VmErrorKind::DepthExceeded { limit: 16 }, .. }), "unexpected: {err_depth:?}");
+
+  // Adversarial large flat list under tight fuel limit: must hit FuelExhausted before allocating.
+  let wide = TemplateValue::List((0..2000).map(TemplateValue::Int).collect());
+  let mut fuel_ctx = RenderContext::new();
+  fuel_ctx.limits = VmLimits { max_fuel: 50, ..Default::default() };
+  let err_fuel = render_to_string(&tpl_concat_r, &props([("v", wide.clone())]), &fuel_ctx).unwrap_err();
+  assert!(matches!(err_fuel, TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit: 50 }, .. }), "unexpected: {err_fuel:?}");
+
+  // Adversarial large flat list under tight allocation limit: must hit AllocationLimitExceeded before allocating.
+  let mut alloc_ctx = RenderContext::new();
+  alloc_ctx.limits = VmLimits { max_allocations: 64, ..Default::default() };
+  let err_alloc = render_to_string(&tpl_concat_r, &props([("v", wide)]), &alloc_ctx).unwrap_err();
+  assert!(matches!(err_alloc, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 64 }, .. }), "unexpected: {err_alloc:?}");
+}
+
+#[test]
+fn component_and_slot_inside_loop_do_not_exhaust_batch_budget_prematurely() {
+  // With straight_line=false on ComponentCall and SlotOutlet, a loop with a component/slot must execute
+  // iteration-by-iteration instead of pre-deducting batch fuel/bytes for all future iterations up front.
+  let mut ctx = ctx_with_components([("Item", "<li>{props.v}</li>"), ("Wrap", "<ul>{#each props.xs as x}<slot />{/each}</ul>")]);
+  let tpl_comp = compile("<ul>{#each xs as x}<Item v={x} />{/each}</ul>");
+  let xs: Vec<TemplateValue> = (0..20).map(TemplateValue::Int).collect();
+  let p = props([("xs", TemplateValue::List(xs.clone()))]);
+  let full = render_to_string(&tpl_comp, &p, &ctx).unwrap();
+  // Exact minimal fuel/alloc for 1 item should succeed for 1 item and not pre-fail on trailing HTML.
+  ctx.limits = VmLimits { max_fuel: 60, max_depth: 32, max_loop_iterations: 32, max_allocations: 256 };
+  let p1 = props([("xs", TemplateValue::List(vec![1.into()]))]);
+  assert_eq!(render_to_string(&tpl_comp, &p1, &ctx).unwrap(), "<ul><li>1</li></ul>");
+
+  // SlotOutlet inside loop under tight budget.
+  let tpl_slot = compile("<Wrap xs={xs}><span>ok</span></Wrap>");
+  assert_eq!(render_to_string(&tpl_slot, &p1, &ctx).unwrap(), "<ul><span>ok</span></ul>");
+  ctx.limits = VmLimits::default();
+  assert!(full.starts_with("<ul><li>0</li>") && full.ends_with("<li>19</li></ul>"));
+}
+
+#[test]
+fn large_distinct_and_duplicate_props_compile_and_render_linearly() {
+  let n = 160usize;
+  let mut callee_src = String::from("<div>");
+  let mut call_unique = String::from("<Big");
+  let mut call_dups = String::from("<Big");
+  for i in 0..n {
+    callee_src.push_str(&format!("{{props.p{i}}}"));
+    call_unique.push_str(&format!(" p{i}=\"{i}\""));
+    call_dups.push_str(&format!(" p{i}=\"old{i}\""));
+  }
+  for i in 0..n {
+    call_dups.push_str(&format!(" p{i}=\"new{i}\""));
+  }
+  callee_src.push_str("</div>");
+  call_unique.push_str(" />");
+  call_dups.push_str(" />");
+
+  let mut ctx = ctx_with_components([("Big", callee_src.as_str())]);
+  ctx.limits = VmLimits { max_fuel: 200_000, max_depth: 64, max_loop_iterations: 10_000, max_allocations: 1024 * 1024 };
+  let unique_html = render_to_string(&compile(&call_unique), &HashMap::new(), &ctx).unwrap();
+  let dups_html = render_to_string(&compile(&call_dups), &HashMap::new(), &ctx).unwrap();
+  assert!(unique_html.starts_with("<div>0123") && unique_html.ends_with("158159</div>"));
+  assert!(dups_html.starts_with("<div>new0new1") && dups_html.ends_with("new158new159</div>") && !dups_html.contains("old"));
+}

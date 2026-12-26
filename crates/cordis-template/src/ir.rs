@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, decode_postcard_with_limits, encode_postcard};
@@ -431,6 +431,7 @@ pub(crate) struct ComponentExec {
 pub(crate) struct ExecProgram {
   pool: String,
   pub(crate) prop_names: Vec<StrSpan>,
+  prop_index: Option<HashMap<String, u32>>,
   pub(crate) consts: Vec<TemplateValue>,
   spans: Vec<SourceSpan>,
   ops: Vec<ExecOp>,
@@ -482,15 +483,35 @@ impl ExecProgram {
       }
     }
     let (range, _, batch) = prog.emit_block(exprs, root_ops, 0)?;
+    prog.prop_index = None;
     (prog.root_range, prog.root_batch) = (range, batch);
     Ok(prog)
   }
   fn intern_prop(&mut self, name: &str) -> Result<u32, TemplateError> {
+    if let Some(map) = self.prop_index.as_ref() {
+      if let Some(&idx) = map.get(name) {
+        return Ok(idx);
+      }
+      let entry = self.push_pool(name)?;
+      let idx = push_table(&mut self.prop_names, entry, "prop name")?;
+      if let Some(map) = self.prop_index.as_mut() {
+        map.insert(name.to_owned(), idx);
+      }
+      return Ok(idx);
+    }
     if let Some(idx) = self.prop_names.iter().position(|&s| s.1 as usize == name.len() && self.pool_str(s) == name) {
       return Ok(idx as u32);
     }
     let entry = self.push_pool(name)?;
-    push_table(&mut self.prop_names, entry, "prop name")
+    let idx = push_table(&mut self.prop_names, entry, "prop name")?;
+    if self.prop_names.len() > 8 {
+      let mut map = HashMap::with_capacity(self.prop_names.len() * 2);
+      for (i, &span) in self.prop_names.iter().enumerate() {
+        map.insert(self.pool_str(span).to_owned(), i as u32);
+      }
+      self.prop_index = Some(map);
+    }
+    Ok(idx)
   }
   fn push_pool_parts(&mut self, s: &str, ch: Option<char>) -> Result<StrSpan, TemplateError> {
     let off = checked_u32(self.pool.len(), "string pool offset")?;
@@ -765,7 +786,11 @@ impl ExecProgram {
             IrOp::TextExpr { context, .. } => (*context).into(),
             _ => WriteCtx::Raw,
           };
-          est_bytes = est_bytes.saturating_add(if matches!(ctx, WriteCtx::UrlAttr | WriteCtx::SrcsetAttr) { 32 } else { 16 });
+          est_bytes = est_bytes.saturating_add(match ctx {
+            WriteCtx::SrcsetAttr => 80,
+            WriteCtx::UrlAttr => 40,
+            _ => 16,
+          });
           let sp = self.push_span(*span)?;
           let e = self.lower_write(exprs, *expr, ctx, sp)?;
           self.account_straight_line_op(&e, &mut batch);
@@ -817,6 +842,7 @@ impl ExecProgram {
           ExecOp::Loop(push_table(&mut self.loops, le, "loop op")?)
         }
         IrOp::SlotOutlet { name, fallback } => {
+          batch.straight_line = false;
           batch.static_fuel = batch.static_fuel.saturating_add(1);
           let (has_name, name) = match name {
             Some(n) => (true, self.push_pool(n)?),
@@ -826,12 +852,19 @@ impl ExecProgram {
           ExecOp::SlotOutlet(push_table(&mut self.slots, SlotExec { name, has_name, fallback }, "slot outlet")?)
         }
         IrOp::ComponentCall { name, props, slots } => {
+          batch.straight_line = false;
           batch.static_fuel = batch.static_fuel.saturating_add(1);
           let name = self.push_pool(name)?;
           let (mut fast_props, mut has_dup_props, mut has_props_key) = (Vec::with_capacity(props.len()), false, false);
+          let mut seen_props = (props.len() > 8).then(|| HashSet::<&str>::with_capacity(props.len()));
           for (i, (k, arg)) in props.iter().enumerate() {
             has_props_key |= k == "props";
-            has_dup_props |= !has_dup_props && props[..i].iter().any(|(prev, _)| prev == k);
+            if !has_dup_props {
+              has_dup_props = match seen_props.as_mut() {
+                Some(set) => !set.insert(k.as_str()),
+                None => props[..i].iter().any(|(prev, _)| prev == k),
+              };
+            }
             let kspan = self.push_pool(k)?;
             let farg = match arg {
               PropArg::Static(v) => FastPropArg::Static(v.clone()),
