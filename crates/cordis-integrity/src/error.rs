@@ -133,19 +133,25 @@ pub(crate) fn check_digest(label: &str, expected: Blake3Hash, actual: Blake3Hash
 }
 
 #[cfg(feature = "ledger")]
+#[inline]
+pub(crate) fn check_bounded_str(len: usize, max: usize, kind: &'static str, empty_err: Option<&'static str>) -> Result<(), IntegrityError> {
+  if len == 0
+    && let Some(msg) = empty_err
+  {
+    return Err(IntegrityError::Serialization(msg.into()));
+  }
+  if len > max {
+    return Err(IntegrityError::LimitExceeded { kind, limit: max, actual: len });
+  }
+  Ok(())
+}
+
+#[cfg(feature = "ledger")]
 pub(crate) fn de_bounded_str<'de, D: serde::Deserializer<'de>>(d: D, max: usize, kind: &'static str, empty_err: Option<&'static str>) -> Result<String, D::Error> {
   struct BoundedStrVisitor(usize, &'static str, Option<&'static str>);
   impl BoundedStrVisitor {
     fn check<E: serde::de::Error>(&self, v: &str) -> Result<(), E> {
-      if v.is_empty()
-        && let Some(msg) = self.2
-      {
-        return Err(E::custom(IntegrityError::Serialization(msg.into())));
-      }
-      if v.len() > self.0 {
-        return Err(E::custom(IntegrityError::LimitExceeded { kind: self.1, limit: self.0, actual: v.len() }));
-      }
-      Ok(())
+      check_bounded_str(v.len(), self.0, self.1, self.2).map_err(E::custom)
     }
   }
   impl serde::de::Visitor<'_> for BoundedStrVisitor {

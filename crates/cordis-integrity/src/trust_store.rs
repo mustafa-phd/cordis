@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, WireReader, encode_postcard_bounded};
 use crate::envelope::{SignedEnvelope, decode_signed_envelope_wire};
 use crate::error::{IntegrityError, check_version, de_bounded_seq, map_encode_bounded_err};
+use crate::fxhash::FxHashMap;
 use crate::hash::{Blake3Hash, StackBlake3Hasher};
 use crate::pqc::{ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey, MlDsa65SecretKey, current_unix_secs};
 
@@ -71,8 +72,9 @@ impl KeyRoles {
   pub const ROOT: Self = Self(1 << 0);
   pub const CHECKPOINT: Self = Self(1 << 1);
   pub const WASM_PLUGIN: Self = Self(1 << 2);
+  pub const WITNESS: Self = Self(1 << 3);
   pub const OPERATIONAL: Self = Self(Self::CHECKPOINT.0 | Self::WASM_PLUGIN.0);
-  pub const ALL: Self = Self(Self::ROOT.0 | Self::CHECKPOINT.0 | Self::WASM_PLUGIN.0);
+  pub const ALL: Self = Self(Self::ROOT.0 | Self::CHECKPOINT.0 | Self::WASM_PLUGIN.0 | Self::WITNESS.0);
 
   #[inline]
   pub const fn bits(self) -> u8 {
@@ -113,7 +115,7 @@ impl fmt::Display for KeyRoles {
       return f.write_str("NONE");
     }
     let mut sep = "";
-    for (flag, name) in [(Self::ROOT, "ROOT"), (Self::CHECKPOINT, "CHECKPOINT"), (Self::WASM_PLUGIN, "WASM_PLUGIN")] {
+    for (flag, name) in [(Self::ROOT, "ROOT"), (Self::CHECKPOINT, "CHECKPOINT"), (Self::WASM_PLUGIN, "WASM_PLUGIN"), (Self::WITNESS, "WITNESS")] {
       if self.contains(flag) {
         write!(f, "{sep}{name}")?;
         sep = "|";
@@ -125,8 +127,8 @@ impl fmt::Display for KeyRoles {
 
 type ValidityWindow = (Option<u64>, Option<u64>);
 
-const FLAG_HAS_NOT_BEFORE: u8 = 1 << 3;
-const FLAG_HAS_EXPIRES_AT: u8 = 1 << 4;
+const FLAG_HAS_NOT_BEFORE: u8 = 1 << 6;
+const FLAG_HAS_EXPIRES_AT: u8 = 1 << 7;
 
 #[inline]
 const fn pack_meta(nb: Option<u64>, exp: Option<u64>, roles: KeyRoles) -> u8 {
@@ -226,11 +228,58 @@ fn upsert_active(entries: &mut Blake3Map<TrustStoreSlot>, active_len: &mut usize
   Ok(())
 }
 
+#[derive(Debug, Clone)]
+enum PrefixSlot {
+  One(Blake3Hash),
+  Many(Vec<Blake3Hash>),
+}
+impl PrefixSlot {
+  #[inline]
+  fn as_slice(&self) -> &[Blake3Hash] {
+    match self {
+      Self::One(id) => core::slice::from_ref(id),
+      Self::Many(ids) => ids.as_slice(),
+    }
+  }
+  fn insert(&mut self, id: Blake3Hash) {
+    match self {
+      Self::One(existing) => {
+        if *existing != id {
+          let prev = *existing;
+          *self = Self::Many(vec![prev, id]);
+        }
+      }
+      Self::Many(ids) => {
+        if !ids.contains(&id) {
+          ids.push(id);
+        }
+      }
+    }
+  }
+  fn remove(&mut self, id: &Blake3Hash) -> bool {
+    match self {
+      Self::One(existing) => existing == id,
+      Self::Many(ids) => {
+        if let Some(pos) = ids.iter().position(|x| x == id) {
+          ids.swap_remove(pos);
+        }
+        if ids.len() == 1 {
+          *self = Self::One(ids[0]);
+          false
+        } else {
+          ids.is_empty()
+        }
+      }
+    }
+  }
+}
+
 /// O(1) ML-DSA-65 trust store with permanent revocation tracking, optional key validity windows,
 /// and canonical sorted serde.
 #[derive(Debug, Clone, Default)]
 pub struct TrustStore {
   entries: Blake3Map<TrustStoreSlot>,
+  prefix_index: FxHashMap<[u8; 4], PrefixSlot>,
   active_len: usize,
   revoked_len: usize,
   version: u64,
@@ -298,12 +347,38 @@ impl TrustStore {
     let _ = self.insert(pk);
     self
   }
+  #[inline]
+  fn key_prefix(id: &Blake3Hash) -> [u8; 4] {
+    let b = id.as_bytes();
+    [b[0], b[1], b[2], b[3]]
+  }
+  fn index_prefix(index: &mut FxHashMap<[u8; 4], PrefixSlot>, id: Blake3Hash) {
+    match index.entry(Self::key_prefix(&id)) {
+      Entry::Occupied(mut occ) => occ.get_mut().insert(id),
+      Entry::Vacant(vac) => {
+        vac.insert(PrefixSlot::One(id));
+      }
+    }
+  }
+  fn unindex_prefix(index: &mut FxHashMap<[u8; 4], PrefixSlot>, id: &Blake3Hash) {
+    if let Entry::Occupied(mut occ) = index.entry(Self::key_prefix(id))
+      && occ.get_mut().remove(id)
+    {
+      occ.remove();
+    }
+  }
+  #[cfg(feature = "ledger")]
+  #[inline]
+  pub(crate) fn key_ids_by_prefix(&self, prefix: [u8; 4]) -> &[Blake3Hash] {
+    self.prefix_index.get(&prefix).map_or(&[], PrefixSlot::as_slice)
+  }
   pub fn remove(&mut self, id: &Blake3Hash) -> Option<MlDsa65PublicKey> {
     let Entry::Occupied(occ) = self.entries.entry(*id) else { return None };
     if !matches!(occ.get(), TrustStoreSlot::Active(_)) {
       return None;
     }
     self.active_len -= 1;
+    Self::unindex_prefix(&mut self.prefix_index, id);
     match occ.remove() {
       TrustStoreSlot::Active(e) => Some(e.key),
       TrustStoreSlot::Revoked => None,
@@ -316,6 +391,7 @@ impl TrustStore {
         if prev.is_some() {
           self.active_len -= 1;
         }
+        Self::index_prefix(&mut self.prefix_index, id);
         self.revoked_len += 1;
         true
       }
@@ -431,8 +507,10 @@ impl TrustStore {
       return Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: Self::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: total_rev });
     }
     let mut next: Blake3Map<TrustStoreSlot> = HashMap::with_capacity_and_hasher(total_rev + update.body.store.active_len, FoldBlake3BuildHasher::default());
+    let mut next_prefix: FxHashMap<[u8; 4], PrefixSlot> = FxHashMap::with_capacity_and_hasher(total_rev + update.body.store.active_len, Default::default());
     for &id in self.revoked().chain(update.body.store.revoked()) {
       next.insert(id, TrustStoreSlot::Revoked);
+      Self::index_prefix(&mut next_prefix, id);
     }
     let mut next_active = 0usize;
     for (&id, slot) in &update.body.store.entries {
@@ -440,13 +518,14 @@ impl TrustStore {
         && !next.contains_key(&id)
       {
         next.insert(id, TrustStoreSlot::Active(e.clone()));
+        Self::index_prefix(&mut next_prefix, id);
         next_active += 1;
       }
     }
     if next_active > Self::DEFAULT_MAX_TRUST_STORE_KEYS {
       return Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: Self::DEFAULT_MAX_TRUST_STORE_KEYS, actual: next_active });
     }
-    (self.entries, self.active_len, self.revoked_len, self.version) = (next, next_active, total_rev, update.body.version);
+    (self.entries, self.prefix_index, self.active_len, self.revoked_len, self.version) = (next, next_prefix, next_active, total_rev, update.body.version);
     Ok(signer)
   }
   pub fn keys(&self) -> impl Iterator<Item = (&Blake3Hash, &MlDsa65PublicKey)> {
@@ -478,6 +557,7 @@ impl TrustStore {
     validate_roles(&id, roles)?;
     validate_window(&id, not_before, expires_at)?;
     upsert_active(&mut self.entries, &mut self.active_len, id, TrustStoreEntry::new(pk, not_before, expires_at, roles), Some(Self::DEFAULT_MAX_TRUST_STORE_KEYS))?;
+    Self::index_prefix(&mut self.prefix_index, id);
     Ok(id)
   }
 
@@ -514,6 +594,7 @@ impl TrustStore {
         }
         TrustStoreSlot::Active(entry) if !self.is_revoked(&id) => {
           upsert_active(&mut self.entries, &mut self.active_len, id, entry, None)?;
+          Self::index_prefix(&mut self.prefix_index, id);
         }
         TrustStoreSlot::Active(_) => {}
       }
@@ -534,9 +615,11 @@ impl TrustStore {
       return Err(IntegrityError::Serialization(format!("trust store key roles count ({}) does not match key count ({})", roles.len(), wire_keys.len())));
     }
     let mut entries: Blake3Map<TrustStoreSlot> = HashMap::with_capacity_and_hasher(wire_keys.len() + revoked.len(), FoldBlake3BuildHasher::default());
+    let mut prefix_index: FxHashMap<[u8; 4], PrefixSlot> = FxHashMap::with_capacity_and_hasher(wire_keys.len() + revoked.len(), Default::default());
     let mut revoked_len = 0usize;
     for id in revoked {
       if entries.insert(id, TrustStoreSlot::Revoked).is_none() {
+        Self::index_prefix(&mut prefix_index, id);
         revoked_len += 1;
       }
     }
@@ -550,9 +633,10 @@ impl TrustStore {
       validate_window(&id, not_before, expires_at)?;
       if !matches!(entries.get(&id), Some(TrustStoreSlot::Revoked)) {
         upsert_active(&mut entries, &mut active_len, id, TrustStoreEntry::new(key, not_before, expires_at, key_roles), None)?;
+        Self::index_prefix(&mut prefix_index, id);
       }
     }
-    Ok(Self { entries, active_len, revoked_len, version })
+    Ok(Self { entries, prefix_index, active_len, revoked_len, version })
   }
 
   fn check_limits(&self) -> Result<(), IntegrityError> {

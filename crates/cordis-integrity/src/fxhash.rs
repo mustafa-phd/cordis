@@ -99,8 +99,8 @@ pub fn fx_process_seed() -> u64 {
   }
   #[cfg(not(feature = "std"))]
   {
-    let anchor = 0u64;
-    let seed = fx_mix(0x9e37_79b9_7f4a_7c15_u64, (&anchor as *const u64) as usize as u64);
+    static ANCHOR: u8 = 0;
+    let seed = fx_mix(0x9e37_79b9_7f4a_7c15_u64, (&ANCHOR as *const u8) as usize as u64);
     if seed == 0 { FX_K } else { seed }
   }
 }

@@ -23,7 +23,7 @@ use cordis_integrity::{Blake3Hasher, blake3_hash};
 #[cfg(feature = "ledger")]
 use cordis_integrity::{DEFAULT_LEDGER_MAX_ENTRIES, IntegrityLedger, LedgerEntry, LedgerLimits, MerkleFrontier, merkle_empty_root, merkle_leaf_hash, merkle_node_hash, verify_inclusion};
 #[cfg(all(feature = "ledger", feature = "pqc"))]
-use cordis_integrity::{DEFAULT_LEDGER_ORIGIN, LedgerCheckpoint, MAX_LEDGER_ORIGIN_BYTES, MerkleConsistencyProof, VerifyPolicy, verify_consistency};
+use cordis_integrity::{DEFAULT_LEDGER_ORIGIN, LedgerCheckpoint, MAX_LEDGER_ORIGIN_BYTES, MerkleConsistencyProof, VerifyPolicy, WitnessCosignature, verify_consistency};
 #[cfg(feature = "pqc")]
 use cordis_integrity::{
   KeyRoles, ML_DSA_65_MAX_CONTEXT_LEN, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SECRET_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, ML_KEM_768_CIPHERTEXT_LEN, ML_KEM_768_PUBLIC_KEY_LEN, ML_KEM_768_SECRET_KEY_LEN,
@@ -967,19 +967,26 @@ fn trust_store_from_postcard_accepts_raw_keys_with_varint_gt_1024_and_enforces_p
 #[cfg(feature = "pqc")]
 #[test]
 fn trust_store_key_roles_separation_of_duties_wire_digest_and_merge() {
-  assert_eq!((KeyRoles::NONE.bits(), KeyRoles::ROOT.bits(), KeyRoles::CHECKPOINT.bits(), KeyRoles::WASM_PLUGIN.bits()), (0, 1, 2, 4));
-  assert_eq!((KeyRoles::OPERATIONAL, KeyRoles::ALL), (KeyRoles::CHECKPOINT | KeyRoles::WASM_PLUGIN, KeyRoles::ROOT | KeyRoles::CHECKPOINT | KeyRoles::WASM_PLUGIN));
+  assert_eq!((KeyRoles::NONE.bits(), KeyRoles::ROOT.bits(), KeyRoles::CHECKPOINT.bits(), KeyRoles::WASM_PLUGIN.bits(), KeyRoles::WITNESS.bits()), (0, 1, 2, 4, 8));
+  assert_eq!((KeyRoles::OPERATIONAL, KeyRoles::ALL), (KeyRoles::CHECKPOINT | KeyRoles::WASM_PLUGIN, KeyRoles::ROOT | KeyRoles::CHECKPOINT | KeyRoles::WASM_PLUGIN | KeyRoles::WITNESS));
   assert!(
     KeyRoles::NONE.is_empty()
       && !KeyRoles::ROOT.is_empty()
       && KeyRoles::ALL.contains(KeyRoles::ROOT)
       && KeyRoles::ALL.contains(KeyRoles::OPERATIONAL)
+      && KeyRoles::ALL.contains(KeyRoles::WITNESS)
       && !KeyRoles::OPERATIONAL.contains(KeyRoles::ROOT)
+      && !KeyRoles::OPERATIONAL.contains(KeyRoles::WITNESS)
   );
   assert_eq!(KeyRoles::ROOT.union(KeyRoles::CHECKPOINT), KeyRoles::ROOT | KeyRoles::CHECKPOINT);
   assert_eq!(KeyRoles::ALL.intersection(KeyRoles::OPERATIONAL), KeyRoles::OPERATIONAL);
-  assert_eq!((KeyRoles::from_bits(KeyRoles::ALL.bits()), KeyRoles::from_bits(0), KeyRoles::from_bits(1 << 3), KeyRoles::from_bits(0xFF)), (Some(KeyRoles::ALL), Some(KeyRoles::NONE), None, None));
-  for (r, s) in [(KeyRoles::NONE, "NONE"), (KeyRoles::ROOT, "ROOT"), (KeyRoles::OPERATIONAL, "CHECKPOINT|WASM_PLUGIN"), (KeyRoles::ALL, "ROOT|CHECKPOINT|WASM_PLUGIN")] {
+  assert_eq!(
+    (KeyRoles::from_bits(KeyRoles::ALL.bits()), KeyRoles::from_bits(0), KeyRoles::from_bits(1 << 3), KeyRoles::from_bits(1 << 4), KeyRoles::from_bits(0xFF)),
+    (Some(KeyRoles::ALL), Some(KeyRoles::NONE), Some(KeyRoles::WITNESS), None, None)
+  );
+  for (r, s) in
+    [(KeyRoles::NONE, "NONE"), (KeyRoles::ROOT, "ROOT"), (KeyRoles::WITNESS, "WITNESS"), (KeyRoles::OPERATIONAL, "CHECKPOINT|WASM_PLUGIN"), (KeyRoles::ALL, "ROOT|CHECKPOINT|WASM_PLUGIN|WITNESS")]
+  {
     assert_eq!(format!("{r}"), s);
   }
   let mut mask = KeyRoles::CHECKPOINT;
@@ -1028,7 +1035,7 @@ fn trust_store_key_roles_separation_of_duties_wire_digest_and_merge() {
   let pk_v = vec![root_kp.public_key().clone()];
   let empty_rev = Vec::<Blake3Hash>::new();
   let one_win = vec![(None::<u64>, None::<u64>)];
-  for bad_roles in [Vec::<u8>::new(), vec![KeyRoles::ROOT.bits(), KeyRoles::CHECKPOINT.bits()], vec![0x08], vec![0x00]] {
+  for bad_roles in [Vec::<u8>::new(), vec![KeyRoles::ROOT.bits(), KeyRoles::CHECKPOINT.bits()], vec![0x10], vec![0x00]] {
     let bad = encode_postcard(&(&pk_v, &empty_rev, &one_win, 0u64, bad_roles)).unwrap();
     assert!(matches!(TrustStore::from_postcard(&bad), Err(IntegrityError::Serialization(_))));
   }
@@ -2297,20 +2304,136 @@ fn ledger_checkpoint_c2sp_security_extension_malleability_and_signature_shadowin
   let forged_3_b64 = encode_sig_payload(&forged_zeros);
   let with_colliding_forged =
     format!("{body_no_nl}\n\n\u{2014} attacker.example/f1 {forged_1_b64}\n\u{2014} attacker.example/f2 {forged_2_b64}\n\u{2014} attacker.example/f3 {forged_3_b64}\n{sig_block}");
-  let decoded_forged = LedgerCheckpoint::from_c2sp_note(&with_colliding_forged).unwrap();
+  let mut decoded_forged = LedgerCheckpoint::from_c2sp_note(&with_colliding_forged).unwrap();
   assert_eq!(decoded_forged.signature, forged_sig_1);
+  // Unnormalized checkpoint with unresolved candidates MUST fail closed on serialization
+  assert!(matches!(decoded_forged.to_postcard(), Err(IntegrityError::Serialization(_))));
+  assert!(matches!(decoded_forged.to_c2sp_note("cordis.example/log"), Err(IntegrityError::Serialization(_))));
+  assert!(serde_json::to_string(&decoded_forged).is_err());
+
+  // Failed verify_and_normalize leaves checkpoint untouched
+  let before_failed_norm = decoded_forged.clone();
+  let wrong_origin_pol = VerifyPolicy::with_public_key(k.public_key()).with_origin("wrong/origin");
+  assert!(matches!(decoded_forged.verify_and_normalize(&wrong_origin_pol), Err(IntegrityError::OriginMismatch { .. })));
+  assert_eq!(decoded_forged, before_failed_norm);
+
   assert!(decoded_forged.verify(&pol).is_ok());
   assert!(ledger.verify_checkpoint(&decoded_forged, &pol).is_ok());
+  // verify_and_normalize promotes the verified signature and enables full round-trip serialization
+  decoded_forged.verify_and_normalize(&pol).unwrap();
+  assert_eq!(decoded_forged, cp);
+  assert_eq!(decoded_forged.signature, cp.signature);
+  assert_eq!(LedgerCheckpoint::from_postcard(&decoded_forged.to_postcard().unwrap()).unwrap(), cp);
+  assert_eq!(decoded_forged.to_c2sp_note("cordis.example/log").unwrap(), note);
+  assert_eq!(serde_json::from_str::<LedgerCheckpoint>(&serde_json::to_string(&decoded_forged).unwrap()).unwrap(), cp);
+
   let verified_canonical = LedgerCheckpoint::from_c2sp_note_verified(&with_colliding_forged, &pol).unwrap();
   assert_eq!(verified_canonical, cp);
   assert_eq!(verified_canonical.signature, cp.signature);
 
   // (c) A note with ONLY forged signatures (matching 4-byte key-hash prefix) still fails verification
   let only_forged_note = format!("{body_no_nl}\n\n\u{2014} attacker.example/f1 {forged_1_b64}\n\u{2014} attacker.example/f2 {forged_2_b64}\n\u{2014} attacker.example/f3 {forged_3_b64}\n");
-  let decoded_only_forged = LedgerCheckpoint::from_c2sp_note(&only_forged_note).unwrap();
+  let mut decoded_only_forged = LedgerCheckpoint::from_c2sp_note(&only_forged_note).unwrap();
+  let only_forged_snapshot = decoded_only_forged.clone();
   assert_eq!(decoded_only_forged.verify(&pol), Err(IntegrityError::VerificationFailed));
+  assert_eq!(decoded_only_forged.verify_and_normalize(&pol), Err(IntegrityError::VerificationFailed));
+  assert_eq!(decoded_only_forged, only_forged_snapshot);
   assert_eq!(ledger.verify_checkpoint(&decoded_only_forged, &pol), Err(IntegrityError::VerificationFailed));
   assert_eq!(LedgerCheckpoint::from_c2sp_note_verified(&only_forged_note, &pol), Err(IntegrityError::VerificationFailed));
+}
+
+#[cfg(all(feature = "ledger", feature = "pqc"))]
+#[test]
+fn ledger_checkpoint_c2sp_witness_cosignatures_and_policy() {
+  let (cp_kp, w1_kp, w2_kp, w_revoked_kp, w_expired_kp, w_wrong_role_kp) = (kp(151), kp(152), kp(153), kp(154), kp(155), kp(156));
+  let mut ledger = IntegrityLedger::new();
+  for i in 0..4u64 {
+    ledger.append(format!("w-{i}"), blake3_hash(&i.to_le_bytes())).unwrap();
+  }
+  let origin = "cordis.example/witnessed/v1";
+  let mut cp = ledger.sign_checkpoint_for_origin_deterministic(cp_kp.secret_key(), origin).unwrap();
+
+  let mut store = TrustStore::new();
+  store.insert_with_window_and_roles(cp_kp.public_key().clone(), Some(1_000), Some(5_000), KeyRoles::CHECKPOINT).unwrap();
+  store.insert_with_window_and_roles(w1_kp.public_key().clone(), Some(1_000), Some(5_000), KeyRoles::WITNESS).unwrap();
+  store.insert_with_window_and_roles(w2_kp.public_key().clone(), Some(1_000), Some(5_000), KeyRoles::WITNESS).unwrap();
+  store.insert_with_window_and_roles(w_revoked_kp.public_key().clone(), Some(1_000), Some(5_000), KeyRoles::WITNESS).unwrap();
+  store.revoke(w_revoked_kp.public_key().key_id());
+  store.insert_with_window_and_roles(w_expired_kp.public_key().clone(), Some(1_000), Some(1_500), KeyRoles::WITNESS).unwrap();
+  store.insert_with_window_and_roles(w_wrong_role_kp.public_key().clone(), Some(1_000), Some(5_000), KeyRoles::CHECKPOINT).unwrap();
+
+  // Cosign with 2 distinct witnesses
+  let c1 = cp.cosign_deterministic(w1_kp.secret_key(), "witness-a.example/v1", 2_000).unwrap().clone();
+  let c2 = WitnessCosignature::sign_deterministic(w2_kp.secret_key(), "witness-b.example/v1", 2_005, &cp).unwrap();
+  assert!(c1.verify(w1_kp.public_key(), &cp).is_ok());
+  assert!(c2.verify(w2_kp.public_key(), &cp).is_ok());
+  cp.add_cosignature(c2.clone()).unwrap();
+  assert_eq!(cp.cosignatures().len(), 2);
+
+  // C2SP signed note preserves witness cosignatures across round-trips
+  let note = cp.to_c2sp_note("cordis.example/log").unwrap();
+  let rt = LedgerCheckpoint::from_c2sp_note(&note).unwrap();
+  assert_eq!(rt, cp);
+  assert_eq!(rt.cosignatures(), &[c1.clone(), c2.clone()]);
+  assert_eq!(rt.to_c2sp_note("cordis.example/log").unwrap(), note);
+
+  // Postcard wire format remains backward-compatible (omits cosignatures)
+  let pc_rt = LedgerCheckpoint::from_postcard(&cp.to_postcard().unwrap()).unwrap();
+  assert!(pc_rt.cosignatures().is_empty());
+  assert_eq!(pc_rt.signature, cp.signature);
+
+  // Threshold enforcement & skew bounds
+  let pol_2 = VerifyPolicy::with_trust_store(&store).with_origin(origin).at(2_010).with_min_witnesses(2).with_max_witness_skew_secs(30);
+  assert!(rt.verify(&pol_2).is_ok());
+  assert!(ledger.verify_checkpoint(&rt, &pol_2).is_ok());
+  assert_eq!(LedgerCheckpoint::from_c2sp_note_verified(&note, &pol_2).unwrap(), cp);
+
+  let pol_3 = pol_2.with_min_witnesses(3);
+  assert_eq!(rt.verify(&pol_3), Err(IntegrityError::VerificationFailed));
+  assert_eq!(LedgerCheckpoint::from_c2sp_note_verified(&note, &pol_3), Err(IntegrityError::VerificationFailed));
+
+  // Timestamp skew rejection (past and future)
+  let pol_tight_past = VerifyPolicy::with_trust_store(&store).with_origin(origin).at(2_050).with_min_witnesses(2).with_max_witness_past_skew_secs(10);
+  assert_eq!(rt.verify(&pol_tight_past), Err(IntegrityError::VerificationFailed));
+  let pol_tight_future = VerifyPolicy::with_trust_store(&store).with_origin(origin).at(1_990).with_min_witnesses(2).with_max_witness_future_skew_secs(10);
+  assert_eq!(rt.verify(&pol_tight_future), Err(IntegrityError::VerificationFailed));
+
+  // Duplicate witness key does NOT count twice toward min_witnesses
+  let mut dup_cp = ledger.sign_checkpoint_for_origin_deterministic(cp_kp.secret_key(), origin).unwrap();
+  dup_cp.cosign_deterministic(w1_kp.secret_key(), "witness-a.example/v1", 2_000).unwrap();
+  dup_cp.cosign_deterministic(w1_kp.secret_key(), "witness-a.example/alias", 2_001).unwrap();
+  assert!(dup_cp.verify(&pol_2.with_min_witnesses(1)).is_ok());
+  assert_eq!(dup_cp.verify(&pol_2), Err(IntegrityError::VerificationFailed));
+
+  // Tampered timestamp fails signature verification
+  let mut tampered_ts_cp = ledger.sign_checkpoint_for_origin_deterministic(cp_kp.secret_key(), origin).unwrap();
+  let mut tampered_cosig = c1.clone();
+  tampered_cosig.timestamp += 1;
+  assert_eq!(tampered_cosig.verify(w1_kp.public_key(), &tampered_ts_cp), Err(IntegrityError::VerificationFailed));
+  tampered_ts_cp.add_cosignature(tampered_cosig).unwrap();
+  assert_eq!(tampered_ts_cp.verify(&pol_2.with_min_witnesses(1)), Err(IntegrityError::VerificationFailed));
+
+  // Revoked, expired, and unauthorized-role witnesses are rejected with specific errors
+  let pol_1 = pol_2.with_min_witnesses(1);
+  let mut rev_cp = ledger.sign_checkpoint_for_origin_deterministic(cp_kp.secret_key(), origin).unwrap();
+  rev_cp.cosign_deterministic(w_revoked_kp.secret_key(), "witness-rev.example/v1", 2_000).unwrap();
+  assert_eq!(rev_cp.verify(&pol_1), Err(IntegrityError::RevokedKey(w_revoked_kp.public_key().key_id())));
+
+  let mut exp_cp = ledger.sign_checkpoint_for_origin_deterministic(cp_kp.secret_key(), origin).unwrap();
+  exp_cp.cosign_deterministic(w_expired_kp.secret_key(), "witness-exp.example/v1", 2_000).unwrap();
+  assert!(matches!(exp_cp.verify(&pol_1), Err(IntegrityError::Expired { key_id, expires_at: 1_500, now: 2_010 }) if key_id == w_expired_kp.public_key().key_id()));
+
+  let mut role_cp = ledger.sign_checkpoint_for_origin_deterministic(cp_kp.secret_key(), origin).unwrap();
+  role_cp.cosign_deterministic(w_wrong_role_kp.secret_key(), "witness-role.example/v1", 2_000).unwrap();
+  assert_eq!(role_cp.verify(&pol_1), Err(IntegrityError::UnauthorizedRole { key_id: w_wrong_role_kp.public_key().key_id(), required: KeyRoles::WITNESS, actual: KeyRoles::CHECKPOINT }));
+
+  // Strict signature line cap in from_c2sp_note
+  let (body_no_nl, sig_block) = cp.to_c2sp_note("cordis.example/log").unwrap().split_once("\n\n").map(|(a, b)| (a.to_owned(), b.to_owned())).unwrap();
+  let mut flooded = format!("{body_no_nl}\n\n{sig_block}");
+  for i in 0..65 {
+    flooded.push_str(&format!("\u{2014} flood-{i}.example/w AAAAAAAA\n"));
+  }
+  assert!(matches!(LedgerCheckpoint::from_c2sp_note(&flooded), Err(IntegrityError::LimitExceeded { kind: "C2SP signature lines", .. })));
 }
 
 #[cfg(feature = "ledger")]
