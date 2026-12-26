@@ -344,6 +344,32 @@ impl GlobMatcher {
     self.any_depth_dir_len_mask |= 1u64 << dir.len().min(63);
     self.any_depth_dirs.get_or_insert_with(FastHashSet::default).insert(dir);
   }
+  fn push_compiled(&mut self, compiled: CompiledGlob, trail: bool) {
+    match compiled {
+      CompiledGlob::AnyDepthSuffix(suf) if !trail => self.push_any_depth_suffix(suf),
+      CompiledGlob::AnyDepthDir(dir) if !trail => self.push_any_depth_dir(dir),
+      CompiledGlob::PrefixTree(ref p) => {
+        self.record_prune_prefix(Some(p));
+        self.patterns.push((compiled, trail));
+      }
+      CompiledGlob::PrefixSuffix { ref prefix, .. } => {
+        self.record_prune_prefix(Some(prefix));
+        self.patterns.push((compiled, trail));
+      }
+      CompiledGlob::RootSuffix(_) => {
+        self.patterns.push((compiled, trail));
+      }
+      CompiledGlob::General { ref lit_prefix, .. } => {
+        let pre_opt = lit_prefix.rfind('/').map(|pos| &lit_prefix[..pos]).filter(|p| !p.is_empty());
+        self.record_prune_prefix(pre_opt);
+        self.patterns.push((compiled, trail));
+      }
+      compiled => {
+        self.prune_prefixes = None;
+        self.patterns.push((compiled, trail));
+      }
+    }
+  }
   fn push_raw(&mut self, raw: &str) -> FsResult<()> {
     let t = raw.trim_start_matches('/');
     if t.is_empty() {
@@ -352,26 +378,12 @@ impl GlobMatcher {
     let pre = t.strip_suffix("/**").filter(|h| !h.is_empty()).map(str::len);
     if let Some(fast) = CompiledGlob::classify_fast(t, pre) {
       charge_cost(&mut self.cost, t.len(), raw)?;
-      match fast {
-        CompiledGlob::AnyDepthSuffix(suf) => {
-          self.unbounded_depth = true;
-          self.push_any_depth_suffix(suf);
-        }
-        CompiledGlob::RootSuffix(_) => {
-          self.max_pat_depth = self.max_pat_depth.max(1);
-          self.patterns.push((fast, false));
-        }
-        CompiledGlob::PrefixTree(ref p) => {
-          self.unbounded_depth = true;
-          self.record_prune_prefix(Some(p));
-          self.patterns.push((fast, false));
-        }
-        CompiledGlob::AnyDepthDir(dir) => {
-          self.unbounded_depth = true;
-          self.push_any_depth_dir(dir);
-        }
-        _ => unreachable!(),
+      if matches!(fast, CompiledGlob::RootSuffix(_)) {
+        self.max_pat_depth = self.max_pat_depth.max(1);
+      } else {
+        self.unbounded_depth = true;
       }
+      self.push_compiled(fast, false);
       return Ok(());
     }
     match scan_glob(t, raw, true, &mut self.cost)? {
@@ -408,30 +420,7 @@ impl GlobMatcher {
           None => self.unbounded_depth = true,
         }
         self.has_trail_patterns |= trail;
-        match compiled {
-          CompiledGlob::AnyDepthSuffix(suf) if !trail => self.push_any_depth_suffix(suf),
-          CompiledGlob::AnyDepthDir(dir) if !trail => self.push_any_depth_dir(dir),
-          CompiledGlob::PrefixTree(ref p) => {
-            self.record_prune_prefix(Some(p));
-            self.patterns.push((compiled, trail));
-          }
-          CompiledGlob::PrefixSuffix { ref prefix, .. } => {
-            self.record_prune_prefix(Some(prefix));
-            self.patterns.push((compiled, trail));
-          }
-          CompiledGlob::RootSuffix(_) => {
-            self.patterns.push((compiled, trail));
-          }
-          CompiledGlob::General { ref lit_prefix, .. } => {
-            let pre_opt = lit_prefix.rfind('/').map(|pos| &lit_prefix[..pos]).filter(|p| !p.is_empty());
-            self.record_prune_prefix(pre_opt);
-            self.patterns.push((compiled, trail));
-          }
-          compiled => {
-            self.prune_prefixes = None;
-            self.patterns.push((compiled, trail));
-          }
-        }
+        self.push_compiled(compiled, trail);
       }
     }
     Ok(())

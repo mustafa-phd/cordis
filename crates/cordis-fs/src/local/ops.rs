@@ -7,12 +7,13 @@ use super::{
   safe_open::{SafeOpenOptions, open_dir_nofollow},
 };
 use crate::{
-  ByteStream, CopyOptions, DirEntry, EntryType, FsError, FsErrorCode, FsPolicy, FsResult, GlobMatcher, OpenedBody, ResolveAndOpenResult, ResolveAndStatResult, Stats, WalkEntry, WalkOptions,
-  WriteOptions,
+  BoxFuture, ByteStream, CopyOptions, DirEntry, EntryType, FileHandle, FsError, FsErrorCode, FsPolicy, FsResult, GlobMatcher, OpenedBody, ResolveAndOpenResult, ResolveAndStatResult, Stats, WalkEntry,
+  WalkOptions, WriteOptions,
   error::{ensure, fserr},
   path::{ensure_trailing_slash, join_rel_url},
   service::{WalkCore, WalkFrame, WalkTask},
 };
+use cordis_core::lock::{read as lock_read, write as lock_write};
 use futures_util::{StreamExt, stream};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -22,7 +23,7 @@ use std::{
   fs::Metadata,
   io::{self, ErrorKind, Read},
   path::{Component, Path, PathBuf},
-  sync::Arc,
+  sync::{Arc, RwLock},
 };
 use url::Url;
 
@@ -376,35 +377,163 @@ pub(super) fn initial_read_len(meta_len: u64, start: u64, rem: Option<u64>) -> u
   }
 }
 
-pub(super) fn read_chunk_std(sf: &mut std::fs::File, to_read: usize, url: &Url) -> FsResult<Vec<u8>> {
-  if to_read == 0 {
-    return Ok(Vec::new());
-  }
-  if to_read <= SMALL_READ_STACK {
-    let mut stack = [0u8; SMALL_READ_STACK];
-    let mut filled = 0;
-    while filled < to_read {
-      match sf.read(&mut stack[filled..to_read]) {
-        Ok(0) => break,
-        Ok(n) => filled += n,
-        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-        Err(e) => return Err(io_err(e, url, Op::Read)),
-      }
-    }
-    return Ok(if filled == 0 { Vec::new() } else { stack[..filled].to_vec() });
-  }
-  let mut buf = vec![0u8; to_read];
+#[inline]
+fn read_into_buf(sf: &mut std::fs::File, dst: &mut [u8], url: &Url) -> FsResult<usize> {
   let mut filled = 0;
-  while filled < to_read {
-    match sf.read(&mut buf[filled..]) {
+  while filled < dst.len() {
+    match sf.read(&mut dst[filled..]) {
       Ok(0) => break,
       Ok(n) => filled += n,
       Err(e) if e.kind() == ErrorKind::Interrupted => continue,
       Err(e) => return Err(io_err(e, url, Op::Read)),
     }
   }
+  Ok(filled)
+}
+
+pub(super) fn read_chunk_std(sf: &mut std::fs::File, to_read: usize, url: &Url) -> FsResult<Vec<u8>> {
+  if to_read == 0 {
+    return Ok(Vec::new());
+  }
+  if to_read <= SMALL_READ_STACK {
+    let mut stack = [0u8; SMALL_READ_STACK];
+    let filled = read_into_buf(sf, &mut stack[..to_read], url)?;
+    return Ok(if filled == 0 { Vec::new() } else { stack[..filled].to_vec() });
+  }
+  let mut buf = vec![0u8; to_read];
+  let filled = read_into_buf(sf, &mut buf, url)?;
   buf.truncate(filled);
   Ok(buf)
+}
+
+#[inline]
+fn read_at_file(file: &std::fs::File, dst: &mut [u8], offset: u64) -> io::Result<usize> {
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::FileExt as _;
+    file.read_at(dst, offset)
+  }
+  #[cfg(windows)]
+  {
+    use std::os::windows::fs::FileExt as _;
+    file.seek_read(dst, offset)
+  }
+  #[cfg(not(any(unix, windows)))]
+  {
+    let _ = (file, dst, offset);
+    Err(io::Error::new(ErrorKind::Unsupported, "positional read unsupported"))
+  }
+}
+
+#[inline]
+fn write_at_file(file: &std::fs::File, src: &[u8], offset: u64) -> io::Result<usize> {
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::FileExt as _;
+    file.write_at(src, offset)
+  }
+  #[cfg(windows)]
+  {
+    use std::os::windows::fs::FileExt as _;
+    file.seek_write(src, offset)
+  }
+  #[cfg(not(any(unix, windows)))]
+  {
+    let _ = (file, src, offset);
+    Err(io::Error::new(ErrorKind::Unsupported, "positional write unsupported"))
+  }
+}
+
+fn read_at_buf(file: &std::fs::File, offset: u64, dst: &mut [u8], url: &Url) -> FsResult<usize> {
+  let mut filled = 0;
+  while filled < dst.len() {
+    let off = offset.checked_add(filled as u64).ok_or_else(|| inv(url, "read offset overflow"))?;
+    match read_at_file(file, &mut dst[filled..], off) {
+      Ok(0) => break,
+      Ok(n) => filled += n,
+      Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+      Err(e) => return Err(io_err(e, url, Op::Read)),
+    }
+  }
+  Ok(filled)
+}
+
+fn write_at_all(file: &std::fs::File, offset: u64, data: &[u8], url: &Url) -> FsResult<usize> {
+  let mut written = 0;
+  while written < data.len() {
+    let off = offset.checked_add(written as u64).ok_or_else(|| inv(url, "write offset overflow"))?;
+    match write_at_file(file, &data[written..], off) {
+      Ok(0) => return Err(io_err(io::Error::new(ErrorKind::WriteZero, "failed to write whole buffer"), url, Op::Mut)),
+      Ok(n) => written += n,
+      Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+      Err(e) => return Err(io_err(e, url, Op::Mut)),
+    }
+  }
+  Ok(written)
+}
+
+pub(super) struct LocalFileHandle {
+  file: RwLock<Option<Arc<std::fs::File>>>,
+  url: Url,
+}
+impl LocalFileHandle {
+  pub(super) fn new(file: std::fs::File, url: Url) -> Self {
+    Self { file: RwLock::new(Some(Arc::new(file))), url }
+  }
+  fn get_file(&self) -> FsResult<Arc<std::fs::File>> {
+    lock_read(&self.file).as_ref().map(Arc::clone).ok_or_else(|| inv(&self.url, "file handle is closed"))
+  }
+  fn run_file<T: Send + 'static>(&self, f: impl FnOnce(Arc<std::fs::File>, Url) -> FsResult<T> + Send + 'static) -> BoxFuture<'_, FsResult<T>> {
+    let res = self.get_file();
+    let url = self.url.clone();
+    Box::pin(async move {
+      let file = res?;
+      spawn_fs(move || f(file, url)).await
+    })
+  }
+}
+impl FileHandle for LocalFileHandle {
+  fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'_, FsResult<Vec<u8>>> {
+    if len == 0 {
+      let res = self.get_file().map(|_| Vec::new());
+      return Box::pin(std::future::ready(res));
+    }
+    self.run_file(move |file, url| {
+      if len <= SMALL_READ_STACK {
+        let mut stack = [0u8; SMALL_READ_STACK];
+        let filled = read_at_buf(&file, offset, &mut stack[..len], &url)?;
+        return Ok(if filled == 0 { Vec::new() } else { stack[..filled].to_vec() });
+      }
+      let mut buf = vec![0u8; len];
+      let filled = read_at_buf(&file, offset, &mut buf, &url)?;
+      buf.truncate(filled);
+      Ok(buf)
+    })
+  }
+  fn write_at(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<usize>> {
+    if data.is_empty() {
+      let res = self.get_file().map(|_| 0);
+      return Box::pin(std::future::ready(res));
+    }
+    self.run_file(move |file, url| write_at_all(&file, offset, &data, &url))
+  }
+  fn truncate(&self, len: u64) -> BoxFuture<'_, FsResult<()>> {
+    self.run_file(move |file, url| file.set_len(len).map_err(|e| io_err(e, &url, Op::Mut)))
+  }
+  fn stat(&self) -> BoxFuture<'_, FsResult<Stats>> {
+    self.run_file(move |file, url| file.metadata().map(|m| std_to_stats(&m)).map_err(|e| io_err(e, &url, Op::Read)))
+  }
+  fn sync_data(&self) -> BoxFuture<'_, FsResult<()>> {
+    self.run_file(move |file, url| file.sync_data().map_err(|e| io_err(e, &url, Op::Mut)))
+  }
+  fn sync_all(&self) -> BoxFuture<'_, FsResult<()>> {
+    self.run_file(move |file, url| file.sync_all().map_err(|e| io_err(e, &url, Op::Mut)))
+  }
+  fn close(&self) -> BoxFuture<'_, FsResult<()>> {
+    let taken = lock_write(&self.file).take();
+    drop(taken);
+    Box::pin(std::future::ready(Ok(())))
+  }
 }
 
 pub(super) fn stream_from_file(sf: std::fs::File, initial: Option<Vec<u8>>, rem: Option<u64>, url: Url) -> ByteStream {
@@ -785,16 +914,39 @@ impl LocalWalkState {
     self.pending.sort_unstable_by(|a, b| b.0.cmp(&a.0));
     Ok(true)
   }
-  fn next_entry(&mut self) -> Option<FsResult<WalkEntry>> {
+  fn resolve_symlink_entry(&self, child_fs_path: &Path, sym_url: &Url) -> FsResult<Option<(Url, EntryType, PathBuf)>> {
+    match &self.root {
+      WalkRoot::Confined { vd } => {
+        let (rr, _, leaf_meta) = vd.resolve_rel(child_fs_path, false, sym_url, false)?;
+        let m = match leaf_meta {
+          Some(m) => m,
+          None => cap_meta(&vd.dir, &rr, true).map_err(|e| err_for(true, e, sym_url, Op::Other))?,
+        };
+        let et = entry_type_of(m.is_file(), m.is_dir(), m.file_type().is_symlink());
+        let canon = vd.join_canon_url(&rr, et == EntryType::Directory, sym_url)?;
+        Ok(Some((canon, et, rr)))
+      }
+      WalkRoot::Unconfined => {
+        let canon = resolve_realpath_sync(child_fs_path, false, None, None, sym_url, false)?;
+        let (cp, _) = to_path_cow(&canon)?;
+        let m = std::fs::metadata(cp.as_ref()).map_err(|e| io_err(e, sym_url, Op::Other))?;
+        let target_path = cp.into_owned();
+        Ok(Some((canon, entry_type_of(m.is_file(), m.is_dir(), m.file_type().is_symlink()), target_path)))
+      }
+      WalkRoot::Uninit { .. } => Ok(None),
+    }
+  }
+  fn next_entry_inner(&mut self) -> FsResult<Option<WalkEntry>> {
     if self.core.check_limit() {
-      return None;
+      return Ok(None);
     }
     if matches!(self.root, WalkRoot::Uninit { .. }) {
       match self.init() {
         Ok(true) => {}
         res => {
           self.core.done = true;
-          return res.err().map(Err);
+          res?;
+          return Ok(None);
         }
       }
     }
@@ -802,10 +954,7 @@ impl LocalWalkState {
       if let Some((name, raw_type)) = self.pending.pop() {
         let Some(p) = self.core.plan_entry(&name, raw_type) else { continue };
         let checked_url = if self.core.policy.is_some() {
-          let u = match join_rel_url(&self.root_url, self.core.rel_str(&name, p.rel_is_name)) {
-            Ok(u) => u,
-            Err(e) => return Some(Err(e)),
-          };
+          let u = join_rel_url(&self.root_url, self.core.rel_str(&name, p.rel_is_name))?;
           if !self.core.permits_read(&u) {
             continue;
           }
@@ -815,105 +964,57 @@ impl LocalWalkState {
         };
         let Some(child_fs_path) = self.core.cur.as_ref().map(|f| f.dir.join(&name)) else { continue };
         let canon_child = if p.is_dir {
-          match self.core.visit_dir_canon(&name) {
-            Ok(Some(c)) => c,
-            Ok(None) => continue,
-            Err(e) => return Some(Err(e)),
-          }
+          let Some(c) = self.core.visit_dir_canon(&name)? else { continue };
+          c
         } else {
           None
         };
         let rel = self.core.take_rel(name, p.rel_is_name);
         let item = if p.is_dir {
-          match self.finish_dir(child_fs_path, checked_url, canon_child, rel, p.depth, (p.descend, p.can_yield)) {
-            Ok(it) => it,
-            Err(e) => return Some(Err(e)),
-          }
+          self.finish_dir(child_fs_path, checked_url, canon_child, rel, p.depth, (p.descend, p.can_yield))?
         } else if p.is_sym {
-          let sym_url = match checked_url.map_or_else(|| join_rel_url(&self.root_url, &rel), Ok) {
-            Ok(u) => u,
-            Err(e) => return Some(Err(e)),
-          };
-          let resolved = match &self.root {
-            WalkRoot::Confined { vd } => match vd.resolve_rel(&child_fs_path, false, &sym_url, false) {
-              Ok((rr, _, leaf_meta)) => {
-                let meta = match leaf_meta {
-                  Some(m) => Ok(m),
-                  None => cap_meta(&vd.dir, &rr, true).map_err(|e| err_for(true, e, &sym_url, Op::Other)),
-                };
-                match meta {
-                  Ok(m) => {
-                    let et = entry_type_of(m.is_file(), m.is_dir(), m.file_type().is_symlink());
-                    match vd.join_canon_url(&rr, et == EntryType::Directory, &sym_url) {
-                      Ok(canon) => Ok((canon, et, rr)),
-                      Err(e) => Err(e),
-                    }
-                  }
-                  Err(e) => Err(e),
-                }
-              }
-              Err(e) => Err(e),
-            },
-            WalkRoot::Unconfined => match resolve_realpath_sync(&child_fs_path, false, None, None, &sym_url, false) {
-              Ok(canon) => match to_path_cow(&canon) {
-                Ok((cp, _)) => match std::fs::metadata(cp.as_ref()) {
-                  Ok(m) => {
-                    let target_path = cp.into_owned();
-                    Ok((canon, entry_type_of(m.is_file(), m.is_dir(), m.file_type().is_symlink()), target_path))
-                  }
-                  Err(e) => Err(io_err(e, &sym_url, Op::Other)),
-                },
-                Err(e) => Err(e),
-              },
-              Err(e) => Err(e),
-            },
-            WalkRoot::Uninit { .. } => continue,
-          };
-          let (canon, et, target_fs_path) = match resolved {
-            Ok(v) if self.core.permits_read(&v.0) => v,
+          let sym_url = checked_url.map_or_else(|| join_rel_url(&self.root_url, &rel), Ok)?;
+          let (canon, et, target_fs_path) = match self.resolve_symlink_entry(&child_fs_path, &sym_url) {
+            Ok(Some(v)) if self.core.permits_read(&v.0) => v,
             Ok(_) => continue,
             Err(e) if e.code == FsErrorCode::InterceptDenied => continue,
             Err(e) if e.code == FsErrorCode::NotFound => {
               if p.can_yield {
-                return self.core.yield_entry(WalkEntry { url: sym_url, relative_path: rel, entry_type: EntryType::Symlink, depth: p.depth });
+                return Ok(Some(self.core.record_yield(WalkEntry { url: sym_url, relative_path: rel, entry_type: EntryType::Symlink, depth: p.depth })));
               }
               continue;
             }
-            Err(e) => return Some(Err(e)),
+            Err(e) => return Err(e),
           };
           if et == EntryType::Directory {
             let Some(c) = (!self.core.is_excluded(&rel, true)).then(|| self.core.visit_canon(canon)).flatten() else { continue };
-            match self.finish_dir(target_fs_path, Some(sym_url), Some(c), rel, p.depth, (p.descend, p.can_yield_dir)) {
-              Ok(it) => it,
-              Err(e) => return Some(Err(e)),
-            }
+            self.finish_dir(target_fs_path, Some(sym_url), Some(c), rel, p.depth, (p.descend, p.can_yield_dir))?
           } else {
             p.can_yield.then_some(WalkEntry { url: sym_url, relative_path: rel, entry_type: et, depth: p.depth })
           }
         } else if p.can_yield {
-          let entry_url = match checked_url.map_or_else(|| join_rel_url(&self.root_url, &rel), Ok) {
-            Ok(u) => u,
-            Err(e) => return Some(Err(e)),
-          };
+          let entry_url = checked_url.map_or_else(|| join_rel_url(&self.root_url, &rel), Ok)?;
           Some(WalkEntry { url: entry_url, relative_path: rel, entry_type: raw_type, depth: p.depth })
         } else {
           None
         };
         if let Some(entry) = item {
-          return self.core.yield_entry(entry);
+          return Ok(Some(self.core.record_yield(entry)));
         }
         continue;
       }
-      let frame = match self.core.next_task()? {
-        WalkTask::Leave(entry) => return Some(Ok(entry)),
+      let Some(task) = self.core.next_task() else { return Ok(None) };
+      let frame = match task {
+        WalkTask::Leave(entry) => return Ok(Some(entry)),
         WalkTask::Enter(frame) => frame,
       };
-      match self.read_frame_dir(&frame) {
-        Ok(true) => self.core.cur = Some(frame),
-        Ok(false) => continue,
-        Err(e) => return Some(Err(e)),
+      if self.read_frame_dir(&frame)? {
+        self.core.cur = Some(frame);
       }
     }
+  }
+  fn next_entry(&mut self) -> Option<FsResult<WalkEntry>> {
+    self.next_entry_inner().transpose()
   }
 }
 

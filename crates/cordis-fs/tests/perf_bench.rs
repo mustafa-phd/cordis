@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+#[path = "../../../tests/common_temp_dir.rs"]
+mod common_temp_dir;
+
 #[cfg(feature = "memory")]
 use std::collections::BTreeMap;
 use std::hint::black_box;
@@ -9,14 +13,14 @@ use std::time::{Duration, Instant};
 
 use cordis_fs::{CompiledWatchFilter, FsIntercept, FsPermissionSet, FsPolicy, GlobMatcher, WatchFilter, assert_location, decode_percent_strict, is_url, resolve_path};
 #[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
-use cordis_fs::{Fs, StatOptions};
+use cordis_fs::{Fs, OpenOptions, StatOptions};
 #[cfg(feature = "memory")]
 use cordis_fs::{MemoryFs, MemoryTree, WalkOptions};
 #[cfg(feature = "memory")]
 use futures_util::StreamExt;
 use url::Url;
 
-fn bench(name: &str, iters: u32, mut f: impl FnMut()) {
+fn bench(name: &str, iters: u32, mut f: impl FnMut()) -> f64 {
   for _ in 0..(iters / 10).max(1) {
     f();
   }
@@ -33,6 +37,7 @@ fn bench(name: &str, iters: u32, mut f: impl FnMut()) {
   let median = times[SAMPLES / 2];
   let ns_per_op = median.as_secs_f64() * 1e9 / f64::from(iters);
   println!("{name:<42} {ns_per_op:>10.1} ns/op  (median of {SAMPLES} x {iters})");
+  ns_per_op
 }
 
 #[cfg(feature = "memory")]
@@ -129,16 +134,29 @@ fn perf_bench_round3() {
     let _guard = fs.mount("memory:", mem).expect("mount");
 
     let mem_file = Url::parse("memory:///pkg_05/src/mod_10.rs").expect("mem_file");
-    bench("memory_read_bytes", 100_000, || {
+    let mem_read_ns = bench("memory_read_bytes", 100_000, || {
       let b = rt.block_on(fs.read_bytes(&mem_file)).expect("read");
       black_box(b);
     });
 
     let payload = vec![b'a'; 256];
-    bench("memory_write_bytes_overwrite", 50_000, || {
+    let mem_write_ns = bench("memory_write_bytes_overwrite", 50_000, || {
       let r = rt.block_on(fs.write_file(&mem_file, payload.clone())).expect("write");
       black_box(r);
     });
+
+    let mem_handle = rt.block_on(fs.open(&mem_file, OpenOptions::new().read(true).write(true))).expect("open mem handle");
+    let mem_handle_read_ns = bench("memory_handle_read_at_256", 100_000, || {
+      let b = rt.block_on(mem_handle.read_at(0, 256)).expect("read_at");
+      black_box(b);
+    });
+    let mem_handle_write_ns = bench("memory_handle_write_at_256", 50_000, || {
+      let n = rt.block_on(mem_handle.write_at(0, &payload)).expect("write_at");
+      black_box(n);
+    });
+    rt.block_on(mem_handle.close()).expect("close mem handle");
+    assert!(mem_handle_read_ns < mem_read_ns, "expected memory handle read_at ({mem_handle_read_ns:.1} ns) < read_bytes ({mem_read_ns:.1} ns)");
+    assert!(mem_handle_write_ns < mem_write_ns, "expected memory handle write_at ({mem_handle_write_ns:.1} ns) < write_file ({mem_write_ns:.1} ns)");
 
     bench("memory_stat", 100_000, || {
       let s = rt.block_on(fs.stat(&mem_file)).expect("stat");
@@ -185,20 +203,17 @@ fn perf_bench_round3() {
     });
   }
 
-  // 19-22: LocalFs confined operations
+  // 19-24: LocalFs confined operations
   #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
   {
-    let tmp = std::env::temp_dir().join(format!("cordis-fs-r3-bench-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+    let tmp = common_temp_dir::TempDir::new("fs-r3-bench");
     let data_4k = vec![b'z'; 4096];
     let mut local_urls = Vec::with_capacity(32);
     for i in 0..32 {
-      let fp = tmp.join(format!("file_{i:02}.bin"));
-      std::fs::write(&fp, &data_4k).expect("seed file");
+      let fp = tmp.write_file(format!("file_{i:02}.bin"), &data_4k);
       local_urls.push(Url::from_file_path(&fp).expect("file url"));
     }
-    let root_url = Url::from_directory_path(&tmp).expect("root url");
+    let root_url = Url::from_directory_path(tmp.path()).expect("root url");
     let base_fs = Fs::new();
     let _lg = base_fs.mount("file:", Arc::new(cordis_fs::LocalFs::new())).expect("mount local");
     let confined = base_fs.with_intercept(FsIntercept::allow(root_url.as_str(), FsPermissionSet::ALL)).expect("intercept");
@@ -208,19 +223,29 @@ fn perf_bench_round3() {
       let s = rt.block_on(confined.stat(f0)).expect("stat");
       black_box(s);
     });
-    bench("local_confined_read_bytes_4k", 5_000, || {
+    let local_read_ns = bench("local_confined_read_bytes_4k", 5_000, || {
       let b = rt.block_on(confined.read_bytes(f0)).expect("read");
       black_box(b);
     });
-    bench("local_confined_write_bytes_4k", 2_000, || {
+    let local_write_ns = bench("local_confined_write_bytes_4k", 2_000, || {
       let r = rt.block_on(confined.write_file(f0, data_4k.clone())).expect("write");
       black_box(r);
     });
+    let local_handle = rt.block_on(confined.open(f0, OpenOptions::new().read(true).write(true))).expect("open local handle");
+    let local_handle_read_ns = bench("local_confined_handle_read_at_4k", 5_000, || {
+      let b = rt.block_on(local_handle.read_at(0, 4096)).expect("read_at");
+      black_box(b);
+    });
+    let local_handle_write_ns = bench("local_confined_handle_write_at_4k", 2_000, || {
+      let n = rt.block_on(local_handle.write_at(0, &data_4k)).expect("write_at");
+      black_box(n);
+    });
+    rt.block_on(local_handle.close()).expect("close local handle");
+    assert!(local_handle_read_ns < local_read_ns, "expected local handle read_at ({local_handle_read_ns:.1} ns) < read_bytes ({local_read_ns:.1} ns)");
+    assert!(local_handle_write_ns < local_write_ns, "expected local handle write_at ({local_handle_write_ns:.1} ns) < write_file ({local_write_ns:.1} ns)");
     bench("local_confined_resolve_and_stat_batch_32", 1_000, || {
       let res = rt.block_on(confined.resolve_and_stat_batch(&local_urls, StatOptions::default())).expect("batch");
       black_box(res);
     });
-
-    let _ = std::fs::remove_dir_all(&tmp);
   }
 }
