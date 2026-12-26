@@ -23,14 +23,6 @@ struct CancelOnDrop {
   flag: Arc<AtomicBool>,
   armed: bool,
 }
-impl CancelOnDrop {
-  fn new(flag: Arc<AtomicBool>) -> Self {
-    Self { flag, armed: true }
-  }
-  fn disarm(&mut self) {
-    self.armed = false;
-  }
-}
 impl Drop for CancelOnDrop {
   fn drop(&mut self) {
     if self.armed {
@@ -55,7 +47,7 @@ impl Stream for GuardedTemplateStream {
         Poll::Ready(Some(Err(ServerError::internal(err.redacted_message()))))
       }
       Poll::Ready(None) => {
-        this.guard.disarm();
+        this.guard.armed = false;
         this.permit = None;
         Poll::Ready(None)
       }
@@ -72,9 +64,8 @@ async fn render_mounted<T: Send + 'static>(
   let cancel_bg = Arc::clone(cancel);
   let task = tokio::task::spawn_blocking(move || {
     let entry = t.resolve_for_render(&resolved.0, resolved.1.as_deref())?;
-    let rc = t.build_render_context(entry.graph())?.with_cancel_flag(cancel_bg);
-    let out = render(entry.tpl(), &rc)?;
-    Ok((out, rc.options, permit))
+    let rc = t.build_render_context(&entry.graph)?.with_cancel_flag(cancel_bg);
+    Ok((render(&entry.tpl, &rc)?, rc.options, permit))
   });
   match tokio::time::timeout(render_timeout, task).await {
     Ok(Ok(Ok(v))) => Ok(v),
@@ -100,23 +91,24 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
     Box::pin(async move {
       let permit = t.acquire_render_permit().await.map_err(|err| HttpError::new(503, Some("Service Unavailable")).with_code(err.redacted_message()).with_header("retry-after", "1"))?;
       let props = f(&req);
+      let internal = |e: TemplateError| ServerError::internal(e.redacted_message());
       if !stream
         && let Some(entry) = t.get_cached_for_render(&resolved.0, resolved.1.as_deref())
-        && entry.inline_safe()
-        && let Some(html) = t.render_entry_inline(&entry, &props).map_err(|e| ServerError::internal(e.redacted_message()))?
+        && entry.inline_safe
+        && let Some(html) = t.render_entry_inline(&entry, &props).map_err(internal)?
       {
-        let opts = t.request_render_options().map_err(|e| ServerError::internal(e.redacted_message()))?;
+        let opts = t.request_render_options().map_err(internal)?;
         drop(permit);
         res.set_html_with_options(html, &opts);
         return Ok(None);
       }
       let cancel = Arc::new(AtomicBool::new(false));
-      let mut guard = CancelOnDrop::new(Arc::clone(&cancel));
+      let mut guard = CancelOnDrop { flag: Arc::clone(&cancel), armed: true };
       if stream {
         let slot_errors = SlotErrorStore::default();
         let slot_errors_bg = slot_errors.clone();
         let (html, opts, permit) = render_mounted(t, resolved, permit, &cancel, move |tpl, rc| render_to_ssr_html_inner(tpl, &props, rc, true, Some(&slot_errors_bg))).await?;
-        let prepared = prepare_stream_with_options(html, opts).await.map_err(|err| ServerError::internal(TemplateStream::map_ssr_err(err, Some(&slot_errors)).redacted_message()))?;
+        let prepared = prepare_stream_with_options(html, opts).await.map_err(|err| internal(TemplateStream::map_ssr_err(err, Some(&slot_errors))))?;
         prepared.apply_response_headers(
           |s| {
             res.status(s);
@@ -133,7 +125,7 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
         res.native_stream(Box::pin(GuardedTemplateStream { stream: tpl_stream, guard, permit: Some(permit) }));
       } else {
         let (html, opts, _permit) = render_mounted(t, resolved, permit, &cancel, move |tpl, rc| render_to_string(tpl, &props, rc)).await?;
-        guard.disarm();
+        guard.armed = false;
         res.set_html_with_options(html, &opts);
       }
       Ok(None)
