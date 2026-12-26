@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[path = "suite/async_io.rs"]
+mod async_io;
 #[path = "suite/common.rs"]
 mod common;
 #[cfg(feature = "local")]

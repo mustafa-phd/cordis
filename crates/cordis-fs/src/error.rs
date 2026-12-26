@@ -74,6 +74,25 @@ impl std::error::Error for FsError {
     self.cause.as_deref().map(|e| e as &(dyn std::error::Error + 'static))
   }
 }
+impl From<FsError> for std::io::Error {
+  fn from(err: FsError) -> Self {
+    use std::io::ErrorKind;
+    let kind = match err.code {
+      FsErrorCode::NotFound => ErrorKind::NotFound,
+      FsErrorCode::AlreadyExists => ErrorKind::AlreadyExists,
+      FsErrorCode::NotADirectory => ErrorKind::NotADirectory,
+      FsErrorCode::IsADirectory => ErrorKind::IsADirectory,
+      FsErrorCode::DirectoryNotEmpty => ErrorKind::DirectoryNotEmpty,
+      FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied => ErrorKind::PermissionDenied,
+      FsErrorCode::Busy => ErrorKind::ResourceBusy,
+      FsErrorCode::CrossesDevices => ErrorKind::CrossesDevices,
+      FsErrorCode::NotSupported | FsErrorCode::NoProvider => ErrorKind::Unsupported,
+      FsErrorCode::InvalidPath => ErrorKind::InvalidInput,
+      FsErrorCode::VersionMismatch | FsErrorCode::Unknown => ErrorKind::Other,
+    };
+    Self::new(kind, err)
+  }
+}
 pub type FsResult<T> = Result<T, FsError>;
 
 pub(crate) fn fserr(code: FsErrorCode, url: &Url, msg: impl Into<String>) -> FsError {
