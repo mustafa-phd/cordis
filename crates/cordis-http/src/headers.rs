@@ -6,7 +6,9 @@ use std::sync::{Arc, LazyLock};
 
 use serde::{Deserialize, Serialize};
 
-pub use cordis_integrity::{is_valid_http_field_value, is_valid_http_header_value, is_valid_http_token, validate_http_headers};
+pub use cordis_integrity::{
+  is_valid_http_field_value, is_valid_http_header_value, is_valid_http_host, is_valid_http_host_bytes, is_valid_http_token, validate_authority_and_host, validate_http_headers,
+};
 
 fwd_methods! {
   #[inline]

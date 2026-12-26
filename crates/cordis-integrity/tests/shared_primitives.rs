@@ -475,3 +475,33 @@ fn config_de_key_normalization_handles_small_and_spilled_objects() {
   let err: Result<BTreeMap<String, BTreeMap<String, i64>>, ConfigDecodeError> = Deserialize::deserialize(ConfigNodeDeserializer::with_depth(ValNode(&nested), ConfigDecodeOptions::new(1), 1));
   assert_eq!(err, Err(ConfigDecodeError::DepthExceeded { max: 1 }));
 }
+
+#[test]
+fn http_host_and_authority_validation_covers_valid_ipv6_and_malformed_cases() {
+  use cordis_integrity::{is_valid_http_host, is_valid_http_host_bytes, validate_authority_and_host};
+
+  for valid in ["example.com", "Example.COM:443", "localhost", "localhost:8080", "127.0.0.1", "127.0.0.1:3000", "[::1]", "[::1]:8080", "[2001:db8::1]:443", "sub_domain.example-1.test"] {
+    assert!(is_valid_http_host(valid), "expected valid host: {valid:?}");
+  }
+  for invalid in [
+    "", " ", "example.com ", " example.com", "example.com\t", "example.com\r\n", "example.com\0", "exämple.com", "example.com/path", "example.com?q=1", "example.com#frag", "user@example.com",
+    "user:pass@example.com", ":80", "example.com:", "example.com:abc", "example.com:80:90", "[::1", "::1]", "[]", "[::1]extra", "[::1]:", "[::1]:abc", "[[::1]]", "example.com\\evil",
+  ] {
+    assert!(!is_valid_http_host(invalid), "expected invalid host: {invalid:?}");
+  }
+  assert!(!is_valid_http_host_bytes(b"example.com\x80"));
+  assert!(!is_valid_http_host_bytes(b"example.com\x7f"));
+
+  assert_eq!(validate_authority_and_host(None, core::iter::empty::<&[u8]>()), Ok(None));
+  assert_eq!(validate_authority_and_host(Some("example.com:443"), core::iter::empty::<&[u8]>()), Ok(Some("example.com:443")));
+  assert_eq!(validate_authority_and_host(None, [b"example.com".as_slice()]), Ok(Some("example.com")));
+  assert_eq!(validate_authority_and_host(Some("Example.COM:443"), [b"example.com:443".as_slice()]), Ok(Some("Example.COM:443")));
+  assert_eq!(validate_authority_and_host(Some("[::1]:8080"), [b"[::1]:8080".as_slice()]), Ok(Some("[::1]:8080")));
+
+  assert!(validate_authority_and_host(Some("good.example"), [b"evil.example".as_slice()]).is_err());
+  assert!(validate_authority_and_host(Some("example.com:443"), [b"example.com:8443".as_slice()]).is_err());
+  assert!(validate_authority_and_host(None, [b"a.example".as_slice(), b"a.example".as_slice()]).is_err());
+  assert!(validate_authority_and_host(Some("a.example"), [b"a.example".as_slice(), b"b.example".as_slice()]).is_err());
+  assert!(validate_authority_and_host(Some("user@example.com"), core::iter::empty::<&[u8]>()).is_err());
+  assert!(validate_authority_and_host(None, [b"bad/host".as_slice()]).is_err());
+}

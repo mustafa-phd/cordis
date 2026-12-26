@@ -19,9 +19,6 @@ mod native;
 mod proxy_wire;
 
 #[cfg(not(target_arch = "wasm32"))]
-#[doc(hidden)]
-pub use native::{ConnectDeadlineGuard, ConnectDeadlines};
-#[cfg(not(target_arch = "wasm32"))]
 pub use native::{NtexHttpTransport, NtexTransportConfig};
 
 #[derive(Clone, Default)]

@@ -1,4 +1,4 @@
-use super::dispatch::{check_early_reject_native, execute_http_pipeline_native, single_content_length};
+use super::dispatch::{check_early_reject_native, early_response_native, execute_http_pipeline_native, single_content_length};
 use super::{DispatchSnapshot, Res, ServerState};
 use crate::request::{IncomingBody, NativeChunkAcc, Request};
 use crate::response::{FinalizedBody, HttpResponseData, NativeBody};
@@ -116,13 +116,29 @@ async fn handle_ntex_request(state: Arc<ServerState>, snap: Arc<DispatchSnapshot
   if let Some((early, native)) = check_early_reject_native(&state, hbytes) {
     return encode_ntex_response(early, native);
   }
+  let head_auth = nreq.head().authority();
+  let uri_auth = nreq.uri().authority().map(|a| a.as_str());
+  let close_hdr = nreq.version() != ntex::http::Version::HTTP_2;
+  let authority = match (head_auth, uri_auth) {
+    (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b) => {
+      let (early, native) = early_response_native(400, b"Bad Request", close_hdr);
+      return encode_ntex_response(early, native);
+    }
+    (a, b) => a.or(b),
+  };
+  let insert_host = match cordis_integrity::validate_authority_and_host(authority, nreq.headers().get_all(&header::HOST).map(|v| v.as_bytes())) {
+    Ok(Some(auth)) if !nreq.headers().contains_key(&header::HOST) => header::HeaderValue::from_str(auth).ok(),
+    Ok(_) => None,
+    Err(_) => {
+      let (early, native) = early_response_native(400, b"Bad Request", close_hdr);
+      return encode_ntex_response(early, native);
+    }
+  };
   let peer_ip = nreq.peer_addr().map(|a| a.ip());
   let inc = poll_ntex_body_eager(nreq.take_payload()).unwrap_or_else(|(pre, payload)| spawn_ntex_body_stream(pre, payload));
   let uri = nreq.uri().path_and_query().as_str().to_owned();
-  let authority =
-    (!nreq.headers().contains_key(&header::HOST)).then(|| nreq.head().authority().or_else(|| nreq.uri().authority().map(|a| a.as_str())).and_then(|a| header::HeaderValue::from_str(a).ok())).flatten();
   let mut raw_headers = std::mem::take(nreq.headers_mut());
-  if let Some(hv) = authority {
+  if let Some(hv) = insert_host {
     raw_headers.insert(header::HOST, hv);
   }
   let req = Request::from_ntex(nreq.method().as_str(), uri, Headers::from_ntex_owned(raw_headers), inc, state.config.body_limit, peer_ip);

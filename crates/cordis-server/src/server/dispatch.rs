@@ -25,7 +25,7 @@ use tokio::sync::Notify;
 
 type ChainCtx = Arc<(Arc<ServerState>, Request, Response, Vec<(u64, Arc<RouteEntry>, Option<Arc<MatchedParams>>)>, RequestDeadline, AtomicBool)>;
 
-fn early_response_native(status: u16, body: &'static [u8], close_hdr: bool) -> (HttpResponseData, Option<NativeBody>) {
+pub(super) fn early_response_native(status: u16, body: &'static [u8], close_hdr: bool) -> (HttpResponseData, Option<NativeBody>) {
   let mut r = HttpResponseData::new(status, Bytes::new());
   if close_hdr {
     r.headers.set_ntex_header(header::CONNECTION, HeaderValue::from_static("close"));

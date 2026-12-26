@@ -126,7 +126,10 @@ pub use body::{BoxByteStream, CompressionEncoding, HttpRequestMeta, HttpResponse
 pub use body::{BoxNativeByteStream, NativeBytesWriter, bytes_to_native, native_to_bytes};
 pub use client::{Http, HttpFetchEvent, HttpFetchPayload, RequestBuilder};
 pub use error::{ConfigValidationError, HttpError, HttpErrorCode, HttpErrorMeta};
-pub use headers::{HeaderPatch, HeaderPatchOp, HttpHeaders, is_valid_http_field_value, is_valid_http_header_value, is_valid_http_token, sanitize_header_value, validate_http_headers};
+pub use headers::{
+  HeaderPatch, HeaderPatchOp, HttpHeaders, is_valid_http_field_value, is_valid_http_header_value, is_valid_http_host, is_valid_http_host_bytes, is_valid_http_token, sanitize_header_value,
+  validate_authority_and_host, validate_http_headers,
+};
 pub use proxy::{HostPatternSet, IpRange, ProxyConfig, ResolvedProxy, parse_bracketed_ipv6, split_host_port};
 pub use retry::{
   ResolvedRetryPolicy, RetryBudgetConfig, RetryClassifier, RetryConfig, RetryDecision, compute_backoff_delay, compute_backoff_delay_with_random, parse_retry_after, parse_retry_after_at,
@@ -136,9 +139,6 @@ pub use settings::{
   DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_DECOMPRESSION_RATIO, DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, HttpConfig, RedirectAction, RedirectHook, RedirectHop, RedirectMode,
   RequestConfig, validate_http_config,
 };
-#[cfg(not(target_arch = "wasm32"))]
-#[doc(hidden)]
-pub use transport::{ConnectDeadlineGuard, ConnectDeadlines};
 pub use transport::{FetchFuture, FetchInit, HttpTransport, WasmStubTransport, default_transport};
 #[cfg(not(target_arch = "wasm32"))]
 pub use transport::{NtexHttpTransport, NtexTransportConfig};

@@ -2506,3 +2506,125 @@ async fn static_files_single_hop_resolve_and_open_batch_semantics() {
   assert_eq!((rec.status, rec.body.as_slice(), provider.open_counts()), (200, s1k.as_slice(), (2, 0, 0)));
   dispose(&ctx).await;
 }
+
+#[cfg(feature = "compression")]
+#[tokio::test]
+async fn streaming_request_decompression_five_layers_ratio_and_verbatim_upstream_error() {
+  use crate::common::{open_raw, send_raw_chunked};
+  use cordis_server::RequestDecompressionConfig;
+
+  let layers = [CompressionEncoding::Gzip, CompressionEncoding::Deflate, CompressionEncoding::Zstd, CompressionEncoding::Br, CompressionEncoding::Gzip];
+  let ce_header = layers.iter().map(|e| e.as_str()).collect::<Vec<_>>().join(", ");
+
+  // 1. 5-layer compressed stream with max_layers: 6 succeeds within ratio limit.
+  let (ctx, server) = start_with(|c| {
+    c.compression = CompressionConfig::disabled();
+    c.body_limit = cordis_server::BodyLimit::Unlimited;
+    c.request_decompression = RequestDecompressionConfig { enabled: true, max_layers: 6, max_decompression_ratio: 100, ..RequestDecompressionConfig::default() };
+  })
+  .await;
+  server
+    .on(&ctx, "POST", "/stream-echo", |req, res| async move {
+      let mut s = req.stream().await?;
+      let mut out = Vec::new();
+      while let Some(chunk) = s.next().await {
+        out.extend_from_slice(&chunk?);
+      }
+      res.bytes(out);
+      Ok(())
+    })
+    .unwrap();
+
+  let plain = b"five-layer-server-stream-payload-".repeat(64);
+  let mut encoded = plain.clone();
+  for &enc in &layers {
+    encoded = cordis_http::codec::compress_bytes(enc, &encoded).unwrap();
+  }
+  let head = format!("POST /stream-echo HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Encoding: {ce_header}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n", server.port());
+  let chunks: Vec<&[u8]> = encoded.chunks(19).collect();
+  let ok_raw = send_raw_chunked(&server, head.as_bytes(), &chunks).await;
+  let split = ok_raw.windows(4).position(|w| w == b"\r\n\r\n").expect("HTTP response head");
+  assert!(std::str::from_utf8(&ok_raw[..split]).unwrap().starts_with("HTTP/1.1 200 "));
+  assert_eq!(&ok_raw[split + 4..], plain.as_slice());
+  dispose(&ctx).await;
+
+  // 2. 5-layer zip-bomb stream exceeds wire-anchored ratio limit -> 413 Payload Too Large.
+  let (ctx, server) = start_with(|c| {
+    c.compression = CompressionConfig::disabled();
+    c.body_limit = cordis_server::BodyLimit::Unlimited;
+    c.request_decompression = RequestDecompressionConfig { enabled: true, max_layers: 6, max_decompression_ratio: 2, ..RequestDecompressionConfig::default() };
+  })
+  .await;
+  server
+    .on(&ctx, "POST", "/stream-bomb", |req, res| async move {
+      let mut s = req.stream().await?;
+      while let Some(chunk) = s.next().await {
+        let _ = chunk?;
+      }
+      res.text("should-not-succeed");
+      Ok(())
+    })
+    .unwrap();
+
+  let mut bomb = vec![b'Z'; 256 * 1024];
+  for &enc in &layers {
+    bomb = cordis_http::codec::compress_bytes(enc, &bomb).unwrap();
+  }
+  let bomb_head = format!("POST /stream-bomb HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Encoding: {ce_header}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n", server.port());
+  let bomb_chunks: Vec<&[u8]> = bomb.chunks(32).collect();
+  let bomb_raw = send_raw_chunked(&server, bomb_head.as_bytes(), &bomb_chunks).await;
+  assert!(String::from_utf8_lossy(&bomb_raw).starts_with("HTTP/1.1 413 "), "expected 413, got: {}", String::from_utf8_lossy(&bomb_raw));
+  dispose(&ctx).await;
+
+  // 3. Upstream transport ServerError on a compressed stream surfaces verbatim (not mapped to 400 INVALID_CONTENT_ENCODING).
+  let (ctx, server) = start_with(|c| {
+    c.compression = CompressionConfig::disabled();
+    c.request_decompression = RequestDecompressionConfig { enabled: true, max_layers: 6, ..RequestDecompressionConfig::default() };
+  })
+  .await;
+  let seen_err: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+  let seen_s = Arc::clone(&seen_err);
+  let entered = Arc::new(Notify::new());
+  let entered_s = Arc::clone(&entered);
+  let err_ready = Arc::new(Notify::new());
+  let err_ready_s = Arc::clone(&err_ready);
+  server
+    .on(&ctx, "POST", "/stream-upstream-err", move |req, res| {
+      let (seen, ent, ready) = (Arc::clone(&seen_s), Arc::clone(&entered_s), Arc::clone(&err_ready_s));
+      async move {
+        let mut s = req.stream().await?;
+        ent.notify_one();
+        while let Some(item) = s.next().await {
+          if let Err(e) = item {
+            let tag = match &e {
+              ServerError::Internal(m) => format!("internal:{m}"),
+              ServerError::Http(h) => format!("http:{}:{}", h.status, h.message),
+              ServerError::Core(c) => format!("core:{c}"),
+            };
+            *seen.lock().unwrap() = Some(tag);
+            ready.notify_one();
+            return Err(e);
+          }
+        }
+        res.text("unexpected-ok");
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let gz_prefix = cordis_http::codec::compress_bytes(CompressionEncoding::Gzip, b"hello-upstream-error").unwrap();
+  let head = format!("POST /stream-upstream-err HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n", server.port());
+  let mut sock = open_raw(&server, head.as_bytes()).await;
+  timed(entered.notified(), "handler entered").await;
+  let mut body = Vec::new();
+  body.extend_from_slice(format!("{:x}\r\n", 6).as_bytes());
+  body.extend_from_slice(&gz_prefix[..6]);
+  body.extend_from_slice(b"\r\n10\r\nabc");
+  tokio::io::AsyncWriteExt::write_all(&mut sock, &body).await.unwrap();
+  tokio::io::AsyncWriteExt::flush(&mut sock).await.unwrap();
+  drop(sock);
+  timed(err_ready.notified(), "upstream stream error observed").await;
+  let captured = seen_err.lock().unwrap().take().expect("expected upstream ServerError");
+  assert!(captured.starts_with("internal:payload read:"), "expected verbatim internal payload read error, got: {captured:?}");
+  dispose(&ctx).await;
+}
