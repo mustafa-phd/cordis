@@ -35,6 +35,7 @@ static NEXT_EFFECT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_FIBER_ID: AtomicU64 = AtomicU64::new(1);
 static ROOT_NAME: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("root"));
 
+type ResolvedDep = (Arc<str>, RealmId, Arc<ServiceBinding>);
 type UpdateHookFn = Arc<dyn Fn(AnyArc, AsyncNext<()>) -> BoxFuture<'static, Result<(), CoreError>> + Send + Sync>;
 
 thread_local! { static LOCAL_APPLY_STACK: std::cell::RefCell<Vec<Fiber>> = const { std::cell::RefCell::new(Vec::new()) }; }
@@ -1233,7 +1234,10 @@ impl Fiber {
       Ok(inj) => inj,
     };
     let base = self.ctx();
-    let resolve = |dep: &str| self.inner.root.services.lookup_slot(dep, base.realm_id(dep), &base, true);
+    let resolve = |dep: &str| {
+      let realm = base.realm_id(dep);
+      self.inner.root.services.lookup_slot(dep, realm, &base, true).map(|b| (Arc::from(dep), realm, b))
+    };
     let Some(res) = inject.required_names().map(resolve).collect::<Option<Vec<_>>>() else {
       if is_live {
         let w = self.set_state(FiberState::Unloading);
@@ -1245,10 +1249,10 @@ impl Fiber {
     if !is_live {
       return self.run_apply(res, opt_resolved).await;
     }
-    let opt_ids: Vec<_> = opt_resolved.iter().map(|(n, o)| (n.clone(), o.as_ref().map(|i| i.id))).collect();
+    let opt_ids: Vec<_> = opt_resolved.iter().map(|(n, o)| (n.clone(), o.as_ref().map(|(_, _, b)| b.id))).collect();
     let changed = {
       let d = read(&self.inner.data);
-      res.iter().any(|r| d.dependencies.get(&r.name, r.realm).is_none_or(|cur| cur.id != r.id)) || d.optional_ids != opt_ids
+      res.iter().any(|(n, r, b)| d.dependencies.get(n, *r).is_none_or(|cur| cur.id != b.id)) || d.optional_ids != opt_ids
     };
     if changed {
       let w = self.set_state(FiberState::Unloading);
@@ -1258,7 +1262,7 @@ impl Fiber {
         self.set_pending_reeval(true);
       }
     } else {
-      let keep: FastSet<u64> = res.iter().map(|i| i.id).chain(opt_resolved.iter().filter_map(|(_, o)| o.as_ref().map(|i| i.id))).collect();
+      let keep: FastSet<u64> = res.iter().map(|(_, _, b)| b.id).chain(opt_resolved.iter().filter_map(|(_, o)| o.as_ref().map(|(_, _, b)| b.id))).collect();
       let mut dropped = Vec::new();
       let notify = {
         let mut d = write(&self.inner.data);
@@ -1274,15 +1278,15 @@ impl Fiber {
       self.notify_provisions_if(notify);
     }
   }
-  async fn run_apply(&self, mut resolved: Vec<Arc<ServiceBinding>>, opt_resolved: Vec<(String, Option<Arc<ServiceBinding>>)>) {
+  async fn run_apply(&self, mut resolved: Vec<ResolvedDep>, opt_resolved: Vec<(String, Option<ResolvedDep>)>) {
     if (self.inner.state_bits.load(Ordering::Acquire) & 0x10) != 0 {
       return;
     }
-    let opt_ids: Vec<_> = opt_resolved.iter().map(|(n, o)| (n.clone(), o.as_ref().map(|i| i.id))).collect();
+    let opt_ids: Vec<_> = opt_resolved.iter().map(|(n, o)| (n.clone(), o.as_ref().map(|(_, _, b)| b.id))).collect();
     resolved.extend(opt_resolved.into_iter().filter_map(|(_, o)| o));
-    for (i, dep) in resolved.iter().enumerate() {
+    for (i, (_, _, dep)) in resolved.iter().enumerate() {
       if !dep.try_add_dependent(self, &self.inner.root.services) {
-        resolved[..i].iter().for_each(|d| d.remove_dependent(self.id()));
+        resolved[..i].iter().for_each(|(_, _, d)| d.remove_dependent(self.id()));
         return self.set_pending_reeval(true);
       }
     }
@@ -1293,15 +1297,15 @@ impl Fiber {
       } else {
         d.optional_ids = opt_ids;
         d.dependencies.clear();
-        for dep in resolved {
-          d.dependencies.insert(Arc::clone(&dep.name), dep.realm, dep);
+        for (dep_name, dep_realm, dep) in resolved {
+          d.dependencies.insert(dep_name, dep_realm, dep);
         }
         Ok(self.begin_apply_run(&mut d))
       }
     };
     match committed {
       Ok((run_ctx, config, runtime)) => self.execute_committed_apply(run_ctx, config, runtime).await,
-      Err(resolved) => resolved.into_iter().for_each(|d| d.remove_dependent(self.id())),
+      Err(resolved) => resolved.into_iter().for_each(|(_, _, d)| d.remove_dependent(self.id())),
     }
   }
   async fn run_update(&self, to_commit: AnyArc) -> Result<(), CoreError> {
