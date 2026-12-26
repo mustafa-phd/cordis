@@ -1,14 +1,6 @@
 #![forbid(unsafe_code)]
 //! Pure-Rust HTTP and SSE client service (`std:http`) built on `ntex`.
 
-#[macro_export]
-#[doc(hidden)]
-macro_rules! fwd_methods {
-  ($($(#[$m:meta])* $vis:vis $(const $(@$c:tt)?)? $(async $(@$a:tt)?)? fn $name:ident $([$($g:tt)*])? ($($args:tt)*) $(-> $ret:ty)? $(where [$($w:tt)*])? => $body:expr;)*) => {
-    $($(#[$m])* $vis $(const $($c)?)? $(async $($a)?)? fn $name $(<$($g)*>)? ($($args)*) $(-> $ret)? $(where $($w)*)? { $body })*
-  };
-  ($($sig:item)*) => { $($sig)* };
-}
 macro_rules! ensure {
   ($cond:expr, $err:expr) => {
     if !($cond) {

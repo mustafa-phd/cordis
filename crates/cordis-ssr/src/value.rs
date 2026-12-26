@@ -18,7 +18,31 @@ pub enum TemplateValue {
   Map(BTreeMap<String, TemplateValue>),
 }
 
+impl Drop for TemplateValue {
+  #[inline]
+  fn drop(&mut self) {
+    match self {
+      Self::List(v) if !v.is_empty() => self.drop_iterative(),
+      Self::Map(m) if !m.is_empty() => self.drop_iterative(),
+      _ => {}
+    }
+  }
+}
+
 impl TemplateValue {
+  #[cold]
+  fn drop_iterative(&mut self) {
+    let mut stack = Vec::new();
+    let push = |v: &mut Self, st: &mut Vec<Self>| match v {
+      Self::List(xs) => st.extend(core::mem::take(xs)),
+      Self::Map(m) => st.extend(core::mem::take(m).into_values()),
+      _ => {}
+    };
+    push(self, &mut stack);
+    while let Some(mut node) = stack.pop() {
+      push(&mut node, &mut stack);
+    }
+  }
   pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
     encode_postcard(self)
   }

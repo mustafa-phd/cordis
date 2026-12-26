@@ -174,22 +174,42 @@ impl_err!(EnvError, |s, f| {
 priv_structs! { #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)] pub struct EnvMap { values: BTreeMap<String, String> } }
 pub fn is_sensitive_key(key: &str) -> bool {
   #[inline]
-  fn starts_ci(hay: &[u8], needle: &[u8]) -> bool {
+  fn rest_ci(hay: &[u8], needle: &[u8]) -> bool {
     hay.len() >= needle.len() && hay[..needle.len()].eq_ignore_ascii_case(needle)
   }
   let b = key.as_bytes();
-  (0..b.len().saturating_sub(3)).any(|i| {
-    let rem = &b[i..];
-    match b[i] | 0x20 {
-      b'a' => starts_ci(rem, b"auth") || starts_ci(rem, b"api_key") || starts_ci(rem, b"access_key"),
-      b'c' => starts_ci(rem, b"credential"),
-      b'e' => starts_ci(rem, b"encryption_key"),
-      b'p' => starts_ci(rem, b"passwd") || starts_ci(rem, b"private") || starts_ci(rem, b"password"),
-      b's' => starts_ci(rem, b"secret") || starts_ci(rem, b"signing_key"),
-      b't' => starts_ci(rem, b"token"),
+  if b.len() < 4 {
+    return false;
+  }
+  for i in 0..=b.len() - 4 {
+    let rest = &b[i + 1..];
+    let matched = match b[i] | 0x20 {
+      b'a' => match rest[0] | 0x20 {
+        b'u' => rest_ci(&rest[1..], b"th"),
+        b'p' => rest_ci(&rest[1..], b"i_key"),
+        b'c' => rest_ci(&rest[1..], b"cess_key"),
+        _ => false,
+      },
+      b'c' => rest_ci(rest, b"redential"),
+      b'e' => rest_ci(rest, b"ncryption_key"),
+      b'p' => match rest[0] | 0x20 {
+        b'a' => rest_ci(&rest[1..], b"sswd") || rest_ci(&rest[1..], b"ssword"),
+        b'r' => rest_ci(&rest[1..], b"ivate"),
+        _ => false,
+      },
+      b's' => match rest[0] | 0x20 {
+        b'e' => rest_ci(&rest[1..], b"cret"),
+        b'i' => rest_ci(&rest[1..], b"gning_key"),
+        _ => false,
+      },
+      b't' => rest_ci(rest, b"oken"),
       _ => false,
+    };
+    if matched {
+      return true;
     }
-  })
+  }
+  false
 }
 pub(crate) fn validate_rel_path(raw: &str, field: &str) -> Result<(), EnvError> {
   let b = raw.as_bytes();

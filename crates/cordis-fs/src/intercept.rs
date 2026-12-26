@@ -408,10 +408,13 @@ impl PolicyIndex {
         (r.prefix.clone(), trimmed.to_owned(), PolicyEntry::from_prefix(trimmed, r.permissions))
       })
       .collect();
+    if entries.is_empty() {
+      return;
+    }
     if entries.len() == 1 {
       let (_, trimmed, e) = entries.remove(0);
       self.fast = PolicyFastPath::Single(Box::new((trimmed, e)));
-    } else if !entries.is_empty() && entries.len() <= 8 {
+    } else if entries.len() <= 8 {
       entries.sort_by_key(|(_, trimmed, _)| trimmed.len());
       let (prefixes, vals) = entries.into_iter().map(|(_, t, e)| (t, e)).unzip();
       self.fast = PolicyFastPath::Flat { prefixes, entries: vals };

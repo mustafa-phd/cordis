@@ -5746,3 +5746,151 @@ async fn emitter_diagnostic_getters_remaining_calls_scoped_fast_paths_and_reentr
   .unwrap();
   assert_eq!(built.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn emitter_trace_events_and_listener_observer_parity_ordering_panic_safety_and_lifecycle() {
+  use cordis_core::prelude::{EventListenerObserver, ListenerEvent};
+  use std::time::Duration;
+
+  cordis_core::event_key!(ObsSyncEv => "obs/sync", u32);
+  cordis_core::event_key!(ObsMutEv => "obs/mut", MutSyncMode, Vec<&'static str>);
+  cordis_core::event_key!(ObsAsyncEv => "obs/async", AsyncMode, u32);
+  cordis_core::event_key!(ObsMutAsyncEv => "obs/mut-async", MutAsyncMode, Vec<&'static str>);
+  cordis_core::event_key!(ObsBailEv => "obs/bail", SyncMode, u32, Option<u32>);
+  cordis_core::event_key!(ObsBailAsyncEv => "obs/bail-async", AsyncMode, u32, Option<u32>);
+  cordis_core::event_key!(ObsCascadeEv => "obs/cascade", AsyncCascadeMode, u32, u32);
+
+  struct RecordingObserver {
+    log: Arc<Mutex<Vec<String>>>,
+  }
+  impl EventListenerObserver for RecordingObserver {
+    fn on_enter(&self, l: &ListenerEvent<'_>) {
+      self.log.lock().unwrap().push(format!("enter:{}:{}:w={}", l.event, l.label.unwrap_or("-"), l.wildcard));
+    }
+    fn on_exit(&self, l: &ListenerEvent<'_>, _dur: Duration, stopped: bool, err: Option<&str>) {
+      self.log.lock().unwrap().push(format!("exit:{}:{}:stop={stopped}:err={}", l.event, l.label.unwrap_or("-"), err.unwrap_or("")));
+    }
+  }
+
+  let root = Context::new();
+  let child = root.with_child_scope();
+  let emitter = child.emitter();
+  let _d_root = root.on::<ObsSyncEv, _>(|_| Ok(()), opt_l("root-sync")).unwrap();
+  let _d_child = child.on::<ObsSyncEv, _>(|_| Ok(()), opt_l("child-sync")).unwrap();
+
+  {
+    let session = emitter.trace_events();
+    assert!(emitter.is_event_tracing_enabled());
+    root.emit::<ObsSyncEv>(&1).unwrap();
+    emitter.emit::<ObsSyncEv>(&2).unwrap();
+    let report = session.finish();
+    assert_eq!(report.dispatch_count(), 1);
+    assert_eq!(report.called.len(), 2);
+  }
+  assert!(!emitter.is_event_tracing_enabled());
+
+  let log = log_new::<String>();
+  root.set_event_listener_observer(RecordingObserver { log: Arc::clone(&log) });
+  assert!(root.has_event_listener_observer() && emitter.has_event_listener_observer());
+  assert!(!root.is_event_tracing_enabled());
+
+  let _d_wild = root.on_pattern("obs/*", |_| Ok(()), opt_pl(10, "wild")).unwrap();
+  root.emit::<ObsSyncEv>(&7).unwrap();
+  assert!(root.event_trace_report().is_empty(), "observer alone must not populate event trace report");
+  assert_eq!(log_take(&log), vec!["enter:obs/sync:root-sync:w=false", "exit:obs/sync:root-sync:stop=false:err=", "enter:obs/sync:wild:w=true", "exit:obs/sync:wild:stop=false:err=",]);
+
+  let _dm1 = root
+    .on_mut::<ObsMutEv, _>(
+      |v, c| {
+        v.push("m1");
+        c.stop_propagation();
+        Ok(())
+      },
+      opt_pl(-5, "m1"),
+    )
+    .unwrap();
+  let _dm2 = root
+    .on_mut::<ObsMutEv, _>(
+      |v, _| {
+        v.push("m2");
+        Ok(())
+      },
+      opt_pl(5, "m2"),
+    )
+    .unwrap();
+  let mut payload = Vec::new();
+  assert!(root.emit_mut::<ObsMutEv>(&mut payload).unwrap());
+  assert_eq!(payload, vec!["m1"]);
+  assert_eq!(log_take(&log), vec!["enter:obs/mut:m1:w=false", "exit:obs/mut:m1:stop=true:err="]);
+
+  let _da = root.on_async::<ObsAsyncEv, _, _>(|_| async { Ok(()) }, opt_l("a1")).unwrap();
+  root.emit_async::<ObsAsyncEv>(Arc::new(1)).await.unwrap();
+  assert_eq!(log_take(&log), vec!["enter:obs/async:a1:w=false", "exit:obs/async:a1:stop=false:err=", "enter:obs/async:wild:w=true", "exit:obs/async:wild:stop=false:err=",]);
+
+  let _dma = root
+    .on_mut_async::<ObsMutAsyncEv, _, _>(
+      |mut v, c| async move {
+        v.push("ma1");
+        Ok((v, c))
+      },
+      opt_l("ma1"),
+    )
+    .unwrap();
+  let (out_vec, stopped) = root.emit_mut_async::<ObsMutAsyncEv>(Vec::new()).await.unwrap();
+  assert_eq!((out_vec, stopped), (vec!["ma1"], false));
+  assert_eq!(log_take(&log), vec!["enter:obs/mut-async:ma1:w=false", "exit:obs/mut-async:ma1:stop=false:err=", "enter:obs/mut-async:wild:w=true", "exit:obs/mut-async:wild:stop=false:err=",]);
+
+  let _db1 = root.on::<ObsBailEv, _>(|_| Ok(None), opt_pl(1, "b1")).unwrap();
+  let _db2 = root.on::<ObsBailEv, _>(|v| Ok(Some(*v + 1)), opt_pl(2, "b2")).unwrap();
+  let _db3 = root.on::<ObsBailEv, _>(|_| Ok(Some(999)), opt_pl(3, "b3")).unwrap();
+  assert_eq!(root.bail::<ObsBailEv, _>(&10).unwrap(), Some(11));
+  assert_eq!(log_take(&log), vec!["enter:obs/bail:b1:w=false", "exit:obs/bail:b1:stop=false:err=", "enter:obs/bail:b2:w=false", "exit:obs/bail:b2:stop=true:err="]);
+
+  let _dba1 = root.on_async::<ObsBailAsyncEv, _, _>(|v| async move { Ok(Some(*v + 5)) }, opt_l("ba1")).unwrap();
+  assert_eq!(root.bail_async::<ObsBailAsyncEv, _>(Arc::new(10)).await.unwrap(), Some(15));
+  assert_eq!(log_take(&log), vec!["enter:obs/bail-async:ba1:w=false", "exit:obs/bail-async:ba1:stop=true:err="]);
+
+  let _dc1 = root.on_cascade_async::<ObsCascadeEv, _>(|v, next| Box::pin(async move { Ok(next().await? + *v) }), opt_pl(1, "c1")).unwrap();
+  let _dc2 = root.on_cascade_async::<ObsCascadeEv, _>(|v, next| Box::pin(async move { Ok(next().await? * (*v + 1)) }), opt_pl(2, "c2")).unwrap();
+  let casc = root.cascade_async::<ObsCascadeEv, _>(Arc::new(2), || Box::pin(std::future::ready(Ok(10u32)))).await.unwrap();
+  assert_eq!(casc, 32);
+  assert_eq!(log_take(&log), vec!["enter:obs/cascade:c1:w=false", "enter:obs/cascade:c2:w=false", "exit:obs/cascade:c2:stop=false:err=", "exit:obs/cascade:c1:stop=false:err=",]);
+
+  struct PanickingObserver;
+  impl EventListenerObserver for PanickingObserver {
+    fn on_enter(&self, _: &ListenerEvent<'_>) {
+      panic!("observer enter boom");
+    }
+    fn on_exit(&self, _: &ListenerEvent<'_>, _: Duration, _: bool, _: Option<&str>) {
+      panic!("observer exit boom");
+    }
+  }
+  root.set_event_listener_observer(PanickingObserver);
+  let ran = cnt_new();
+  let _d_cnt = on_cnt!(root, ObsSyncEv, ran, EventOptions::default());
+  root.emit::<ObsSyncEv>(&42).unwrap();
+  assert_eq!(ran.load(Ordering::SeqCst), 1, "observer panic must not abort listener delivery");
+
+  {
+    let session = root.trace_events();
+    root.clear_event_listener_observer();
+    assert!(!root.has_event_listener_observer());
+    assert!(root.is_event_tracing_enabled());
+    root.emit::<ObsSyncEv>(&43).unwrap();
+    let rep = session.finish();
+    assert_eq!(rep.dispatch_count(), 1, "clearing observer while trace session is active must keep TRACE_ACTIVE_BIT set");
+  }
+
+  root.set_event_listener_observer(RecordingObserver { log: Arc::clone(&log) });
+  {
+    let _session = root.trace_events();
+  }
+  assert!(!root.is_event_tracing_enabled() && root.has_event_listener_observer());
+  root.emit::<ObsSyncEv>(&44).unwrap();
+  assert!(!log_take(&log).is_empty(), "ending trace session while observer is active must keep observer firing");
+
+  root.clear_event_listener_observer();
+  assert!(!root.has_event_listener_observer() && !root.is_event_tracing_enabled());
+  root.emit::<ObsSyncEv>(&45).unwrap();
+  assert!(log_take(&log).is_empty(), "zero-hook fallback must not invoke cleared observer");
+}

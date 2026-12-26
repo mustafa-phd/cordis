@@ -800,6 +800,7 @@ impl NamedRouteTemplate {
     for seg in &self.segs {
       match seg {
         ParsedSeg::Static(s) => {
+          omitted_opt = None;
           out.push('/');
           out.push_str(s);
         }
@@ -820,6 +821,7 @@ impl NamedRouteTemplate {
           }
         },
         ParsedSeg::Inline(m, names) => {
+          omitted_opt = None;
           out.push('/');
           out.push_str(&m.prefix);
           let dot_affix = names.len() == 1 && ((m.prefix.as_ref() == "." && m.suffix.is_empty()) || (m.prefix.is_empty() && m.suffix.as_ref() == "."));

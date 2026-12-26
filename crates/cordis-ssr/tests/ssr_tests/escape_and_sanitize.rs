@@ -1903,3 +1903,46 @@ async fn template_scan_blocks_malformed_end_tag_breakouts_in_suspense_and_head()
     }
   }
 }
+
+#[test]
+fn css_multi_comment_bypass_and_safe_comments() {
+  for blocked in [
+    "a/*1*/u/*2*/rl(https://evil.com)", "u/*1*/u/*2*/rl(x)", "b/*1*/e/*2*/xpression(1)", "v/*1*/b/*2*/e/*3*/xpression(1)", "image/*1*/-/*2*/moz-binding", "@/*1*/im/*2*/port", "@/*1*/ch/*2*/arset",
+    "b/*1*/e/*2*/havior:url(x)", "v/*1*/b/*2*/script:alert(1)", "j/*1*/a/*2*/vascript:1", "d/*1*/a/*2*/ta:text/html,1", "-/*1*/webkit/*2*/-image-set(x)", "a/*1*/\\75 /*2*/rl(https://evil.com)",
+    "@/*1*/\\69 m/*2*/port", "background: a/*1*/u/*2*/rl(https://evil.com)",
+  ] {
+    assert!(!is_safe_css(blocked), "is_safe_css must reject multi-comment bypass: {blocked:?}");
+    assert!(sanitize_style_attr(blocked).is_none(), "sanitize_style_attr must reject: {blocked:?}");
+    assert!(!is_safe_head_element(&he_style(blocked)), "HeadElement::Style must reject: {blocked:?}");
+  }
+
+  for safe in [
+    "color:/*1*/red;/*2*/margin:/*3*/0", "background:/*1*/linear-gradient(/*2*/red, blue)", "a { /*1*/ color: /*2*/ #fff; /*3*/ border: /*4*/ 1px solid black; }", "content: 'a/*1*/u/*2*/rl(x)'",
+    "font-family: /*1*/ 'Open Sans' /*2*/, sans-serif",
+  ] {
+    assert!(is_safe_css(safe), "is_safe_css must allow safe multi-comment CSS: {safe:?}");
+    assert_eq!(sanitize_style_attr(safe), Some(safe));
+    assert!(is_safe_head_element(&he_style(safe)));
+  }
+}
+
+#[test]
+fn scan_strict_entity_decoding_and_find_head_close() {
+  assert_eq!(decode_named_entity(b"amp"), Some(b'&'));
+  assert_eq!(decode_named_entity(b"dash"), Some(b'-'));
+  assert_eq!(decode_named_entity(b"lowbar"), Some(b'_'));
+  assert_eq!(decode_named_entity(b"dollar"), Some(b'$'));
+  assert_eq!(decode_named_entity(b"hyphen"), Some(b'-'));
+  assert_eq!(decode_named_entity(b"unknown"), None);
+
+  assert_eq!(decode_entities_strict("plain").as_deref(), Some("plain"));
+  assert_eq!(decode_entities_strict("a&amp;b&dash;c&#65;&#x42;").as_deref(), Some("a&b-cAB"));
+  assert_eq!(decode_entities_strict("a&unknown;b"), None);
+  assert_eq!(decode_entities_strict("a&notsemi"), Some(std::borrow::Cow::Owned("a&notsemi".into())));
+
+  let doc_str = "<!doctype html><html><head><!--</head>--><script>'</head>'</script><template></head></template></head><body></body></html>";
+  let pos = find_head_close(doc_str).expect("real </head>");
+  assert_eq!(&doc_str[pos..pos + 7], "</head>");
+  assert!(pos > doc_str.find("</template>").unwrap());
+  assert_eq!(find_head_close("<div>no head</div>"), None);
+}
