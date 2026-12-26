@@ -1320,8 +1320,20 @@ async fn capability_clamping_allowlist_passthrough_and_per_plugin_ceilings() {
 #[tokio::test]
 async fn runtime_payload_string_config_schema_dispose_and_wire_hardening() {
   // A2: WasmWasiPolicy::clamp_to fail-closed empty ceilings & byte caps.
+  let allow_caps = |max_env_entries, max_args| cordis_package_wasm::WasmWasiClampLimits {
+    allow_stdout: true,
+    allow_stderr: true,
+    allow_env: true,
+    allow_args: true,
+    allow_wall_clock: true,
+    allow_monotonic_clock: true,
+    max_env_entries,
+    max_args,
+    max_stdio_line_bytes: 1024,
+    max_stdio_buffer_bytes: 4096,
+  };
   let empty_c = WasmWasiPolicy::bounded_logger();
-  let cl = WasmWasiPolicy::bounded_logger().with_env("SECRET", "leaked").with_args(["--flag"]).clamp_to(&empty_c, true, true, true, true, true, true, 64, 64, 1024, 4096);
+  let cl = WasmWasiPolicy::bounded_logger().with_env("SECRET", "leaked").with_args(["--flag"]).clamp_to(&empty_c, allow_caps(64, 64));
   assert!(cl.env.is_empty() && cl.args.is_empty());
   let (mut ec, mut er) = (WasmWasiPolicy::bounded_logger().with_env("BIG", "allow"), WasmWasiPolicy::bounded_logger().with_env("BIG", "x".repeat(MAX_WASI_ENV_ENTRY_BYTES + 1)));
   for i in 0..30 {
@@ -1329,11 +1341,11 @@ async fn runtime_payload_string_config_schema_dispose_and_wire_hardening() {
     ec = ec.with_env(k.clone(), "allow");
     er = er.with_env(k, "v".repeat(3000));
   }
-  let ce = er.clamp_to(&ec, true, true, true, true, true, true, 100, 100, 1024, 4096);
+  let ce = er.clamp_to(&ec, allow_caps(100, 100));
   assert!(!ce.env.contains_key("BIG") && ce.env.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() <= MAX_WASI_TOTAL_ENV_BYTES && !ce.env.is_empty());
   let mut av = vec!["a".repeat(MAX_WASI_ARG_BYTES + 1)];
   av.extend((0..30).map(|_| "b".repeat(3000)));
-  let ca = WasmWasiPolicy::bounded_logger().with_args(av.clone()).clamp_to(&WasmWasiPolicy::bounded_logger().with_args(av), true, true, true, true, true, true, 100, 100, 1024, 4096);
+  let ca = WasmWasiPolicy::bounded_logger().with_args(av.clone()).clamp_to(&WasmWasiPolicy::bounded_logger().with_args(av), allow_caps(100, 100));
   assert!(ca.args.iter().all(|a| a.len() <= MAX_WASI_ARG_BYTES) && ca.args.iter().map(String::len).sum::<usize>() <= MAX_WASI_TOTAL_ARGS_BYTES && !ca.args.is_empty());
 
   let ctx = Context::new();

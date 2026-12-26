@@ -316,6 +316,26 @@ impl Drop for InFlightCompileGuard {
   }
 }
 
+struct CallRaceState {
+  timeout: Option<Duration>,
+  deadline: Option<Option<tokio::time::Instant>>,
+  dispose_rx: Option<watch::Receiver<bool>>,
+}
+
+#[cfg(feature = "wasi-http")]
+struct CheckinContext<'a, P> {
+  host: &'a PluginInstanceHost,
+  plugin_name: &'a str,
+  live: LivePluginInstance,
+  permit: P,
+  hops: u8,
+  started: Option<Instant>,
+  initial_fuel: u64,
+  timeout: Option<Duration>,
+  deadline: &'a mut Option<Option<tokio::time::Instant>>,
+  dispose_rx: &'a mut Option<watch::Receiver<bool>>,
+}
+
 #[derive(Clone)]
 pub struct WasmPluginHandle {
   pub(super) plugin_name: Arc<str>,
@@ -419,7 +439,7 @@ impl WasmPluginHandle {
         }
       }
     };
-    self.finish_checkout(stage, label, permit, next_stack, timeout, deadline, dispose_rx).await
+    self.finish_checkout(stage, label, permit, next_stack, CallRaceState { timeout, deadline, dispose_rx }).await
   }
 
   #[cold]
@@ -438,14 +458,11 @@ impl WasmPluginHandle {
     self.checkout_instance_with_permit(stage, label, OwnedPermitSource(Arc::clone(&self.host.permits))).await
   }
 
-  #[allow(clippy::too_many_arguments)]
-  async fn finish_checkout<'a, P, L>(
-    &self, stage: WasmLifecycleStage, label: &L, permit: P, next_stack: ActivePluginStack, timeout: Option<Duration>, mut deadline: Option<Option<tokio::time::Instant>>,
-    mut dispose_rx: Option<watch::Receiver<bool>>,
-  ) -> Result<CheckedOutInstance<P>, WasmHostError>
+  async fn finish_checkout<'a, P, L>(&self, stage: WasmLifecycleStage, label: &L, permit: P, next_stack: ActivePluginStack, race: CallRaceState) -> Result<CheckedOutInstance<P>, WasmHostError>
   where
     L: Fn() -> Cow<'a, str>,
   {
+    let CallRaceState { timeout, mut deadline, mut dispose_rx } = race;
     let err_ctx = || WasmErrorContext::new(&*self.plugin_name, stage).with_event(label().as_ref());
     let disposed = || WasmHostError::GuestError(format!("plugin \"{}\" has been disposed", self.plugin_name)).with_context(err_ctx());
     let aborted = || WasmHostError::GuestError(format!("plugin \"{}\" has been aborted", self.plugin_name)).with_context(err_ctx());
@@ -557,14 +574,10 @@ impl WasmPluginHandle {
   }
 
   #[cfg(feature = "wasi-http")]
-  #[allow(clippy::too_many_arguments)]
-  async fn checkin_instance<P>(
-    host: &PluginInstanceHost, plugin_name: &str, live: LivePluginInstance, permit: P, hops: u8, started: Option<Instant>, initial_fuel: u64, timeout: Option<Duration>,
-    deadline: &mut Option<Option<tokio::time::Instant>>, dispose_rx: &mut Option<watch::Receiver<bool>>,
-  ) {
-    let (expired_on_checkin, discarded) = Self::checkin_sync(host, live, permit, hops, started, initial_fuel);
+  async fn checkin_instance<P>(ctx: CheckinContext<'_, P>) {
+    let (expired_on_checkin, discarded) = Self::checkin_sync(ctx.host, ctx.live, ctx.permit, ctx.hops, ctx.started, ctx.initial_fuel);
     if !expired_on_checkin.is_empty() || discarded.is_some() {
-      Self::dispose_checked_in(host, plugin_name, expired_on_checkin, discarded, timeout, deadline, dispose_rx).await;
+      Self::dispose_checked_in(ctx.host, ctx.plugin_name, expired_on_checkin, discarded, ctx.timeout, ctx.deadline, ctx.dispose_rx).await;
     }
   }
 
@@ -883,7 +896,19 @@ impl WasmPluginHandle {
         }
         Some(Ok(Ok(()))) => {
           inv_guard.disarm();
-          Self::checkin_instance(&host, &plugin_name, live, permit, 0, started, initial_fuel, timeout, &mut deadline, &mut dispose_rx).await;
+          Self::checkin_instance(CheckinContext {
+            host: &host,
+            plugin_name: &plugin_name,
+            live,
+            permit,
+            hops: 0,
+            started,
+            initial_fuel,
+            timeout,
+            deadline: &mut deadline,
+            dispose_rx: &mut dispose_rx,
+          })
+          .await;
           let _ = bg_done_tx.send(Ok(()));
         }
         Some(Ok(Err(err))) => {

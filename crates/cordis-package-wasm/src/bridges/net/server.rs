@@ -447,26 +447,31 @@ impl RegistryInner {
   }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn dispatch_route_envelope<Req: serde::Serialize + Sync>(
-  handle: WasmPluginHandle, res: &cordis_server::Response, ev: &str, envelope: &Req, outbound_streaming: bool, max_payload_bytes: usize, mut guard: Option<InboundRequestGuard>,
-  map_err: impl Fn(crate::WasmHostError) -> ServerError,
-) -> Result<(), ServerError> {
-  if outbound_streaming {
-    let resp = handle.call_service_typed::<Req, HttpStreamRouteResponse>(SERVICE_SERVER, ev, envelope).await.map_err(map_err)?;
-    if resp.initial_chunk.len() > max_payload_bytes {
-      return Err(ServerError::internal(format!("streaming response initial chunk ({} bytes) exceeds maximum allowed ({max_payload_bytes} bytes)", resp.initial_chunk.len())));
+struct RouteDispatchTarget<'a> {
+  handle: WasmPluginHandle,
+  res: &'a cordis_server::Response,
+  event_name: &'a str,
+  outbound_streaming: bool,
+  max_payload_bytes: usize,
+  guard: Option<InboundRequestGuard>,
+}
+
+async fn dispatch_route_envelope<Req: serde::Serialize + Sync>(mut target: RouteDispatchTarget<'_>, envelope: &Req, map_err: impl Fn(crate::WasmHostError) -> ServerError) -> Result<(), ServerError> {
+  if target.outbound_streaming {
+    let resp = target.handle.call_service_typed::<Req, HttpStreamRouteResponse>(SERVICE_SERVER, target.event_name, envelope).await.map_err(map_err)?;
+    if resp.initial_chunk.len() > target.max_payload_bytes {
+      return Err(ServerError::internal(format!("streaming response initial chunk ({} bytes) exceeds maximum allowed ({} bytes)", resp.initial_chunk.len(), target.max_payload_bytes)));
     }
-    apply_response_head(res, resp.status, resp.status_text, resp.headers)?;
+    apply_response_head(target.res, resp.status, resp.status_text, resp.headers)?;
     if resp.eof {
-      res.bytes(resp.initial_chunk);
+      target.res.bytes(resp.initial_chunk);
     } else {
-      res.stream(build_streaming_body(handle, resp.stream_id, resp.initial_chunk, max_payload_bytes, guard.take()));
+      target.res.stream(build_streaming_body(target.handle, resp.stream_id, resp.initial_chunk, target.max_payload_bytes, target.guard.take()));
     }
   } else {
-    let resp = handle.call_service_typed::<Req, HttpResponseEnvelope>(SERVICE_SERVER, ev, envelope).await.map_err(map_err)?;
-    apply_response_head(res, resp.status, resp.status_text, resp.headers)?;
-    res.bytes(resp.body);
+    let resp = target.handle.call_service_typed::<Req, HttpResponseEnvelope>(SERVICE_SERVER, target.event_name, envelope).await.map_err(map_err)?;
+    apply_response_head(target.res, resp.status, resp.status_text, resp.headers)?;
+    target.res.bytes(resp.body);
   }
   Ok(())
 }
@@ -588,7 +593,8 @@ impl ServerRouteRegistry {
           let map_call_err = |e: crate::WasmHostError| {
             if stream_handle.overflowed.load(Ordering::Acquire) { HttpError::new(413, Some("Payload Too Large")).with_code("PAYLOAD_TOO_LARGE").into() } else { ServerError::internal(e.to_string()) }
           };
-          dispatch_route_envelope(handle, &res, &ev, &envelope, mode.is_outbound_streaming(), max_payload_bytes, guard, map_call_err).await?;
+          dispatch_route_envelope(RouteDispatchTarget { handle, res: &res, event_name: &ev, outbound_streaming: mode.is_outbound_streaming(), max_payload_bytes, guard }, &envelope, map_call_err)
+            .await?;
           return Ok(None);
         }
         let body = req.bytes().await?;
@@ -596,7 +602,10 @@ impl ServerRouteRegistry {
           return Err(HttpError::new(413, Some("Payload Too Large")).with_code("PAYLOAD_TOO_LARGE").into());
         }
         let envelope = make_envelope!(body.as_slice());
-        dispatch_route_envelope(handle, &res, &ev, &envelope, mode.is_outbound_streaming(), max_payload_bytes, None, |e| ServerError::internal(e.to_string())).await?;
+        dispatch_route_envelope(RouteDispatchTarget { handle, res: &res, event_name: &ev, outbound_streaming: mode.is_outbound_streaming(), max_payload_bytes, guard: None }, &envelope, |e| {
+          ServerError::internal(e.to_string())
+        })
+        .await?;
         Ok(None)
       })
     });
@@ -759,7 +768,12 @@ pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
               }
             }
           }
-          super::super::register_bridge_cleanup(caller.ctx(), &registry.inner, id, "server:route", "route", |g| &mut g.routes, RegistryInner::remove_route, dispose_live_route)?;
+          super::super::register_bridge_cleanup(
+            super::super::BridgeCleanupTarget { ctx: caller.ctx(), state: &registry.inner, id, label: "server:route", kind: "route" },
+            |g| &mut g.routes,
+            RegistryInner::remove_route,
+            dispose_live_route,
+          )?;
           Ok(encoded)
         },
         "unregister_route" (req: UnregisterRouteRequest) -> {
@@ -778,9 +792,12 @@ pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
             close_inbound_state(state, &registry.inner, req.stream_id);
             return encode_rpc_bounded(&super::BorrowedHttpStreamReadResponse { chunk: &[], eof: true }, max_bytes);
           };
-          let outcome = super::read_bounded_stream_chunk(stream, pending, pending_offset, bytes_read, *max_inbound, limit, max_bytes, handle.deadline, |cap| {
-            format!("HTTP request body stream {} exceeds maximum cumulative inbound size ({cap} bytes)", req.stream_id)
-          })
+          let outcome = super::read_bounded_stream_chunk(
+            stream,
+            super::StreamReadBuffer { pending, offset: pending_offset, bytes_read },
+            super::StreamReadLimits { max_total_bytes: *max_inbound, chunk_limit: limit, max_rpc_bytes: max_bytes, deadline: handle.deadline },
+            |cap| format!("HTTP request body stream {} exceeds maximum cumulative inbound size ({cap} bytes)", req.stream_id),
+          )
           .await;
           match outcome {
             super::StreamReadOutcome::Chunk(out) => Ok(out),

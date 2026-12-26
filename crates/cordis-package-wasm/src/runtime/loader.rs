@@ -137,6 +137,18 @@ impl ComponentOptions {
   }
 }
 
+struct ComponentBuildParams {
+  compiled: CompiledWasmPlugin,
+  inject: Inject,
+  limits: WasmResourceLimits,
+  wasi_policy: WasmWasiPolicy,
+  fs_root: Option<String>,
+  capabilities: WasmCapabilitySet,
+  capability_source: CapabilitySource,
+  manifest_schema: Option<Arc<WasmConfigSchema>>,
+  observer: Option<WasmPluginObserver>,
+}
+
 fn compile_component_pre(engine: &Engine, linker: &Linker<WasmStoreState>, bytes: &[u8]) -> wasmtime::Result<PluginPre> {
   let comp = WasmComponent::new(engine, bytes)?;
   instantiate_plugin_pre(linker, &comp)
@@ -145,16 +157,18 @@ fn compile_component_pre(engine: &Engine, linker: &Linker<WasmStoreState>, bytes
 fn clamp_wasi_with_limits(policy: &WasmWasiPolicy, ceiling: &WasmWasiPolicy, l: &WasmResourceLimits) -> WasmWasiPolicy {
   policy.clamp_to(
     ceiling,
-    l.wasi_allow_stdout,
-    l.wasi_allow_stderr,
-    l.wasi_allow_env,
-    l.wasi_allow_args,
-    l.wasi_allow_wall_clock,
-    l.wasi_allow_monotonic_clock,
-    l.max_wasi_env_entries,
-    l.max_wasi_args,
-    l.effective_max_stdio_line_bytes(),
-    l.effective_max_stdio_buffer_bytes(),
+    crate::manifest::WasmWasiClampLimits {
+      allow_stdout: l.wasi_allow_stdout,
+      allow_stderr: l.wasi_allow_stderr,
+      allow_env: l.wasi_allow_env,
+      allow_args: l.wasi_allow_args,
+      allow_wall_clock: l.wasi_allow_wall_clock,
+      allow_monotonic_clock: l.wasi_allow_monotonic_clock,
+      max_env_entries: l.max_wasi_env_entries,
+      max_args: l.max_wasi_args,
+      max_stdio_line_bytes: l.effective_max_stdio_line_bytes(),
+      max_stdio_buffer_bytes: l.effective_max_stdio_buffer_bytes(),
+    },
   )
 }
 
@@ -943,7 +957,17 @@ impl WasmPluginLoader {
       self.validate_loader_wasi_policy()?;
       let wasi = clamp_wasi_with_limits(&self.wasi_policy, &self.wasi_policy, &self.limits);
       let caps = self.capability_ceiling.ceiling_for_plugin(compiled.name().trim()).clone();
-      return Ok(self.build_component(compiled, options.inject, self.limits.clone(), wasi, self.fs_root.clone(), caps, CapabilitySource::Loader, None, options.observer));
+      return Ok(self.build_component(ComponentBuildParams {
+        compiled,
+        inject: options.inject,
+        limits: self.limits.clone(),
+        wasi_policy: wasi,
+        fs_root: self.fs_root.clone(),
+        capabilities: caps,
+        capability_source: CapabilitySource::Loader,
+        manifest_schema: None,
+        observer: options.observer,
+      }));
     };
     let digest = compiled.digest();
     let trimmed_m_name = m.name.trim();
@@ -1011,14 +1035,21 @@ impl WasmPluginLoader {
     if canonical_name != compiled.name() {
       compiled.name = canonical_name.to_owned();
     }
-    Ok(self.build_component(compiled, inject, limits, wasi, fs_root, caps, CapabilitySource::Manifest, schema, options.observer))
+    Ok(self.build_component(ComponentBuildParams {
+      compiled,
+      inject,
+      limits,
+      wasi_policy: wasi,
+      fs_root,
+      capabilities: caps,
+      capability_source: CapabilitySource::Manifest,
+      manifest_schema: schema,
+      observer: options.observer,
+    }))
   }
 
-  #[allow(clippy::too_many_arguments)]
-  fn build_component(
-    &self, compiled: CompiledWasmPlugin, inject: Inject, limits: WasmResourceLimits, wasi_policy: WasmWasiPolicy, fs_root: Option<String>, capabilities: WasmCapabilitySet,
-    capability_source: CapabilitySource, manifest_schema: Option<Arc<WasmConfigSchema>>, observer: Option<WasmPluginObserver>,
-  ) -> Component {
+  fn build_component(&self, params: ComponentBuildParams) -> Component {
+    let ComponentBuildParams { compiled, inject, limits, wasi_policy, fs_root, capabilities, capability_source, manifest_schema, observer } = params;
     let component_name = compiled.name;
     #[cfg(feature = "wasi-http")]
     let max_open_http_streams = limits.max_open_http_streams;
