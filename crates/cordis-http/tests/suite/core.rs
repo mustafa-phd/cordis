@@ -3140,29 +3140,12 @@ fn config_schema_roundtrip_default_populated_and_rejects_phantoms() {
     assert!(schema.validate(&ConfigValue::Object(bad)).is_err(), "schema must reject phantom/unknown key `{bad_key}`");
   }
 
-  #[cfg(feature = "json")]
+  #[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
   {
-    fn json_to_cv(v: &serde_json::Value) -> ConfigValue {
-      match v {
-        serde_json::Value::Null => ConfigValue::Null,
-        serde_json::Value::Bool(b) => ConfigValue::Bool(*b),
-        serde_json::Value::Number(n) => n.as_i64().map(ConfigValue::Int).unwrap_or_else(|| ConfigValue::Float(n.as_f64().unwrap_or(0.0))),
-        serde_json::Value::String(s) => ConfigValue::String(s.clone()),
-        serde_json::Value::Array(a) => ConfigValue::Array(a.iter().map(json_to_cv).collect()),
-        serde_json::Value::Object(m) => {
-          let mut obj = ConfigObject::new();
-          for (k, val) in m {
-            obj.insert(k.as_str(), json_to_cv(val));
-          }
-          ConfigValue::Object(obj)
-        }
-      }
-    }
-
     // HttpConfig::default() round-trips through serde and validates against config_schema().
     let default_cfg = HttpConfig::default();
     let default_json = serde_json::to_value(&default_cfg).unwrap();
-    let default_cv = json_to_cv(&default_json);
+    let default_cv = crate::common::json_to_cv(&default_json);
     assert!(schema.validate(&default_cv).is_ok(), "HttpConfig::default() must validate: {:?}", schema.validate(&default_cv));
     let _rt_default: HttpConfig = serde_json::from_value(default_json).unwrap();
 
@@ -3174,7 +3157,7 @@ fn config_schema_roundtrip_default_populated_and_rejects_phantoms() {
       ..HttpConfig::default()
     };
     let full_json = serde_json::to_value(&full).unwrap();
-    let full_cv = json_to_cv(&full_json);
+    let full_cv = crate::common::json_to_cv(&full_json);
     assert!(schema.validate(&full_cv).is_ok(), "populated HttpConfig must validate: {:?}", schema.validate(&full_cv));
     let rt_full: HttpConfig = serde_json::from_value(full_json).unwrap();
     let rt_proxy = rt_full.proxy.expect("proxy must survive round-trip");

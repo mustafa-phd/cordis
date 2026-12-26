@@ -476,21 +476,13 @@ crate::fwd_methods! {
   }
   #[inline]
   pub fn parse_retry_after(value: &str) -> Option<Duration> {
-    let trimmed = trim_ascii_slice(value);
-    if trimmed.is_empty() {
-      return None;
-    }
-    if let Some(secs) = parse_retry_after_seconds_trimmed(trimmed.as_bytes()) {
-      return Some(secs);
-    }
     #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
     {
-      let target = parse_imf_fixdate_fast(trimmed.as_bytes()).or_else(|| httpdate::parse_http_date(trimmed).ok())?;
-      Some(target.duration_since(SystemTime::now()).unwrap_or(Duration::ZERO))
+      parse_retry_after_at(value, SystemTime::now())
     }
     #[cfg(not(any(not(target_arch = "wasm32"), target_os = "wasi")))]
     {
-      None
+      parse_retry_after_seconds_trimmed(trim_ascii_slice(value).as_bytes())
     }
   }
   #[inline]

@@ -154,25 +154,20 @@ impl RequestBody {
       #[cfg(target_arch = "wasm32")]
       Ok(Self::bytes_with_content_type(serde_json::to_vec(v).map_err(|e| HttpError::config_error(format!("JSON encode: {e}")))?, "application/json"))
     }
-    pub fn postcard<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> {
-      let b = to_postcard_bytes(v).map_err(|e| HttpError::config_error(e.message()))?;
+    fn encoded_bytes(b: Vec<u8>, ct: &'static str) -> Self {
       #[cfg(not(target_arch = "wasm32"))]
       {
-        Ok(Self::native_bytes_with_content_type(ntex::util::Bytes::from(b), "application/x-postcard"))
+        Self::native_bytes_with_content_type(ntex::util::Bytes::from(b), ct)
       }
       #[cfg(target_arch = "wasm32")]
-      Ok(Self::bytes_with_content_type(b, "application/x-postcard"))
+      Self::bytes_with_content_type(b, ct)
+    }
+    pub fn postcard<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> {
+      Ok(Self::encoded_bytes(to_postcard_bytes(v).map_err(|e| HttpError::config_error(e.message()))?, "application/x-postcard"))
     }
     pub fn form<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> {
       let s = serde_urlencoded::to_string(v).map_err(|e| HttpError::config_error(format!("form encode: {e}")))?;
-      #[cfg(not(target_arch = "wasm32"))]
-      {
-        let mut w = NativeBytesWriter(ntex::util::BytesMut::with_capacity(s.len()));
-        w.0.extend_from_slice(s.as_bytes());
-        Ok(Self::native_bytes_with_content_type(w.0.freeze(), "application/x-www-form-urlencoded"))
-      }
-      #[cfg(target_arch = "wasm32")]
-      Ok(Self::bytes_with_content_type(s.into_bytes(), "application/x-www-form-urlencoded"))
+      Ok(Self::encoded_bytes(s.into_bytes(), "application/x-www-form-urlencoded"))
     }
     pub fn as_bytes(&self) -> Option<&[u8]> {
       match self {
@@ -227,15 +222,7 @@ impl RequestBody {
     for (k, v) in pairs {
       ser.append_pair(k.as_ref(), v.as_ref());
     }
-    let s = ser.finish();
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      let mut w = NativeBytesWriter(ntex::util::BytesMut::with_capacity(s.len()));
-      w.0.extend_from_slice(s.as_bytes());
-      Self::native_bytes_with_content_type(w.0.freeze(), "application/x-www-form-urlencoded")
-    }
-    #[cfg(target_arch = "wasm32")]
-    Self::bytes_with_content_type(s.into_bytes(), "application/x-www-form-urlencoded")
+    Self::encoded_bytes(ser.finish().into_bytes(), "application/x-www-form-urlencoded")
   }
 }
 

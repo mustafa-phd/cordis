@@ -1,5 +1,4 @@
 use std::borrow::{Borrow, Cow};
-use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
@@ -13,7 +12,7 @@ use url::Url;
 
 use crate::error::HttpError;
 use crate::security::{normalize_hostname, normalize_hostname_cow, normalize_ip};
-use crate::url::{decode_percent_strict_cow, sanitize_parsed_url, sanitize_url};
+use crate::url::{TlsSlotCache, decode_percent_strict_cow, sanitize_parsed_url, sanitize_url};
 
 pub(crate) fn encode_basic_auth(user: &str, pass: &str) -> String {
   let raw_len = user.len() + 1 + pass.len();
@@ -259,19 +258,48 @@ fn search_cidr_ranges<T: Copy + Ord>(any: bool, ranges: &[(T, T)], bits: T) -> b
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct DomainTable {
+  table: PortTable<String>,
+  min_len: usize,
+  max_len: usize,
+  len_mask: u64,
+  last_mask: u128,
+}
+impl DomainTable {
+  #[inline]
+  fn is_empty(&self) -> bool {
+    self.table.is_empty()
+  }
+  fn insert(&mut self, domain: String, port: Option<u16>) {
+    let len = domain.len();
+    if self.table.is_empty() {
+      (self.min_len, self.max_len) = (len, len);
+    } else {
+      self.min_len = self.min_len.min(len);
+      self.max_len = self.max_len.max(len);
+    }
+    self.len_mask |= 1u64 << (len & 63);
+    if let Some(&last) = domain.as_bytes().last() {
+      self.last_mask |= 1u128 << (last & 127);
+    }
+    self.table.insert_port(domain, port);
+  }
+  #[inline]
+  fn matches_len(&self, len: usize) -> bool {
+    len >= self.min_len && len <= self.max_len && (self.len_mask & (1u64 << (len & 63))) != 0
+  }
+  #[inline]
+  fn contains(&self, domain: &str, port: Option<u16>) -> bool {
+    self.table.get(domain).is_some_and(|pm| pm.matches(port))
+  }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostPatternSet {
   wildcard: bool,
   ips: PortTable<IpAddr>,
-  exact: PortTable<String>,
-  min_exact_len: usize,
-  max_exact_len: usize,
-  exact_len_mask: u64,
-  exact_last_mask: u128,
-  suffixes: PortTable<String>,
-  min_suffix_len: usize,
-  max_suffix_len: usize,
-  suffix_len_mask: u64,
-  suffix_last_mask: u128,
+  exact: DomainTable,
+  suffixes: DomainTable,
   any_v4: bool,
   any_v6: bool,
   v4_cidrs: Vec<(u32, u32)>,
@@ -282,36 +310,6 @@ enum ParsedHost<'a> {
   Domain(Cow<'a, str>, Option<u16>),
 }
 impl HostPatternSet {
-  fn insert_exact(&mut self, domain: String, port: Option<u16>) {
-    let len = domain.len();
-    if self.exact.is_empty() {
-      self.min_exact_len = len;
-      self.max_exact_len = len;
-    } else {
-      self.min_exact_len = self.min_exact_len.min(len);
-      self.max_exact_len = self.max_exact_len.max(len);
-    }
-    self.exact_len_mask |= 1u64 << (len & 63);
-    if let Some(&last) = domain.as_bytes().last() {
-      self.exact_last_mask |= 1u128 << (last & 127);
-    }
-    self.exact.insert_port(domain, port);
-  }
-  fn insert_suffix(&mut self, domain: String, port: Option<u16>) {
-    let len = domain.len();
-    if self.suffixes.is_empty() {
-      self.min_suffix_len = len;
-      self.max_suffix_len = len;
-    } else {
-      self.min_suffix_len = self.min_suffix_len.min(len);
-      self.max_suffix_len = self.max_suffix_len.max(len);
-    }
-    self.suffix_len_mask |= 1u64 << (len & 63);
-    if let Some(&last) = domain.as_bytes().last() {
-      self.suffix_last_mask |= 1u128 << (last & 127);
-    }
-    self.suffixes.insert_port(domain, port);
-  }
   fn parse_host_token(raw: &str) -> Option<ParsedHost<'_>> {
     let s = raw.trim();
     let bytes = s.as_bytes();
@@ -392,26 +390,20 @@ impl HostPatternSet {
       return false;
     }
     let last_bit = 1u128 << (bytes[len - 1] & 127);
-    if !self.exact.is_empty()
-      && len >= self.min_exact_len
-      && len <= self.max_exact_len
-      && (self.exact_len_mask & (1u64 << (len & 63))) != 0
-      && (self.exact_last_mask & last_bit) != 0
-      && self.exact.get(norm).is_some_and(|pm| pm.matches(port))
-    {
+    if !self.exact.is_empty() && self.exact.matches_len(len) && (self.exact.last_mask & last_bit) != 0 && self.exact.contains(norm, port) {
       return true;
     }
-    if self.suffixes.is_empty() || len <= self.min_suffix_len || (self.suffix_last_mask & last_bit) == 0 {
+    if self.suffixes.is_empty() || len <= self.suffixes.min_len || (self.suffixes.last_mask & last_bit) == 0 {
       return false;
     }
     let mut rest = norm;
     while let Some(dot) = memchr::memchr(b'.', rest.as_bytes()) {
       let suffix = &rest[dot + 1..];
       let slen = suffix.len();
-      if slen < self.min_suffix_len {
+      if slen < self.suffixes.min_len {
         break;
       }
-      if slen <= self.max_suffix_len && (self.suffix_len_mask & (1u64 << (slen & 63))) != 0 && self.suffixes.get(suffix).is_some_and(|pm| pm.matches(port)) {
+      if self.suffixes.matches_len(slen) && self.suffixes.contains(suffix, port) {
         return true;
       }
       rest = suffix;
@@ -446,14 +438,14 @@ impl HostPatternSet {
           if domain.is_empty() || domain.contains('*') {
             return Err(format!("invalid host in no_proxy entry '{entry}'"));
           }
-          self.insert_exact(domain.to_owned(), port);
-          self.insert_suffix(domain.to_owned(), port);
+          self.exact.insert(domain.to_owned(), port);
+          self.suffixes.insert(domain.to_owned(), port);
         } else if let Some(suf) = host.strip_prefix("*.") {
           if !suf.is_empty() && !suf.contains('*') {
-            self.insert_suffix(suf.to_owned(), None);
+            self.suffixes.insert(suf.to_owned(), None);
           }
         } else if !host.contains('*') {
-          self.insert_exact(host.into_owned(), None);
+          self.exact.insert(host.into_owned(), None);
         }
       }
     }
@@ -487,28 +479,16 @@ impl HostPatternSet {
 }
 
 thread_local! {
-  static NO_PROXY_TLS_CACHE: RefCell<[(String, Option<Arc<HostPatternSet>>); 4]> = RefCell::new(std::array::from_fn(|_| (String::new(), None)));
-  static NO_PROXY_TLS_IDX: Cell<usize> = const { Cell::new(0) };
+  static NO_PROXY_TLS_CACHE: TlsSlotCache<Arc<HostPatternSet>, 4> = TlsSlotCache::new();
 }
 static NO_PROXY_GLOBAL_CACHE: LazyLock<Mutex<cordis_core::LruCache<String, Arc<HostPatternSet>>>> = LazyLock::new(|| Mutex::new(cordis_core::LruCache::with_capacity(64)));
-
-fn store_no_proxy_tls(trimmed: &str, arc: Arc<HostPatternSet>) {
-  NO_PROXY_TLS_CACHE.with(|c| {
-    let idx = NO_PROXY_TLS_IDX.with(|i| {
-      let cur = i.get();
-      i.set((cur + 1) & 3);
-      cur
-    });
-    c.borrow_mut()[idx] = (trimmed.to_owned(), Some(arc));
-  });
-}
 
 fn compile_and_cache_no_proxy(trimmed: &str) -> Result<Option<Arc<HostPatternSet>>, String> {
   if let Ok(mut guard) = NO_PROXY_GLOBAL_CACHE.lock()
     && let Some(hit) = guard.get(trimmed)
   {
     let arc = Arc::clone(hit);
-    store_no_proxy_tls(trimmed, Arc::clone(&arc));
+    NO_PROXY_TLS_CACHE.with(|c| c.insert(trimmed, Arc::clone(&arc)));
     return Ok(Some(arc));
   }
   let (mut set, mut cidrs) = (HostPatternSet::default(), Vec::new());
@@ -523,7 +503,7 @@ fn compile_and_cache_no_proxy(trimmed: &str) -> Result<Option<Arc<HostPatternSet
   if let Ok(mut guard) = NO_PROXY_GLOBAL_CACHE.lock() {
     guard.insert(trimmed.to_owned(), Arc::clone(&arc));
   }
-  store_no_proxy_tls(trimmed, Arc::clone(&arc));
+  NO_PROXY_TLS_CACHE.with(|c| c.insert(trimmed, Arc::clone(&arc)));
   Ok(Some(arc))
 }
 
@@ -532,7 +512,7 @@ pub(crate) fn parse_no_proxy_matcher(rules: &str) -> Result<Option<Arc<HostPatte
   if trimmed.is_empty() {
     return Ok(None);
   }
-  if let Some(hit) = NO_PROXY_TLS_CACHE.with(|c| c.borrow().iter().find_map(|(k, v)| (k.as_str() == trimmed).then(|| v.as_ref().map(Arc::clone)).flatten())) {
+  if let Some(hit) = NO_PROXY_TLS_CACHE.with(|c| c.get_with(trimmed, Arc::clone)) {
     return Ok(Some(hit));
   }
   compile_and_cache_no_proxy(trimmed)
@@ -544,7 +524,7 @@ fn matches_no_proxy_cached(rules: &str, url: &Url) -> Result<bool, String> {
   if trimmed.is_empty() {
     return Ok(false);
   }
-  if let Some(matched) = NO_PROXY_TLS_CACHE.with(|c| c.borrow().iter().find_map(|(k, v)| (k.as_str() == trimmed).then(|| v.as_deref().map(|m| m.matches_url(url))).flatten())) {
+  if let Some(matched) = NO_PROXY_TLS_CACHE.with(|c| c.get_with(trimmed, |m| m.matches_url(url))) {
     return Ok(matched);
   }
   Ok(compile_and_cache_no_proxy(trimmed)?.is_some_and(|m| m.matches_url(url)))
@@ -552,25 +532,9 @@ fn matches_no_proxy_cached(rules: &str, url: &Url) -> Result<bool, String> {
 
 fn cached_resolved_proxy(raw: &str) -> Result<ResolvedProxy, HttpError> {
   thread_local! {
-    static TLS_PROXY: RefCell<[(String, Option<ResolvedProxy>); 4]> = RefCell::new(std::array::from_fn(|_| (String::new(), None)));
-    static TLS_PROXY_IDX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TLS_PROXY: TlsSlotCache<ResolvedProxy, 4> = TlsSlotCache::new();
   }
-  if let Some(hit) = TLS_PROXY.with(|c| {
-    let slots = c.borrow();
-    slots.iter().find_map(|(k, v)| (k.as_str() == raw).then(|| v.clone()).flatten())
-  }) {
-    return Ok(hit);
-  }
-  let resolved = ResolvedProxy::from_url(raw)?;
-  TLS_PROXY.with(|c| {
-    let idx = TLS_PROXY_IDX.with(|i| {
-      let cur = i.get();
-      i.set((cur + 1) & 3);
-      cur
-    });
-    c.borrow_mut()[idx] = (raw.to_owned(), Some(resolved.clone()));
-  });
-  Ok(resolved)
+  TLS_PROXY.with(|c| c.get_or_try_insert(raw, || ResolvedProxy::from_url(raw)))
 }
 
 pub(crate) struct CompiledProxy {

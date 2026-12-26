@@ -125,10 +125,8 @@ impl Write for LimWriter {
 enum GzState {
   HeaderFixed { buf: [u8; 10], len: usize },
   ExtraLen { buf: [u8; 2], len: usize, flg: u8 },
-  Extra { rem: usize, flg: u8 },
-  Name { flg: u8 },
-  Comment { flg: u8 },
-  Hcrc { rem: usize },
+  Skip { rem: usize, flg: u8, stage: u8 },
+  SkipNul { flg: u8, stage: u8 },
   Body,
   Trailer { buf: [u8; 8], len: usize },
 }
@@ -137,11 +135,11 @@ impl GzState {
     if stage == 0 && (flg & 0x04) != 0 {
       Self::ExtraLen { buf: [0; 2], len: 0, flg }
     } else if stage <= 1 && (flg & 0x08) != 0 {
-      Self::Name { flg }
+      Self::SkipNul { flg, stage: 2 }
     } else if stage <= 2 && (flg & 0x10) != 0 {
-      Self::Comment { flg }
+      Self::SkipNul { flg, stage: 3 }
     } else if stage <= 3 && (flg & 0x02) != 0 {
-      Self::Hcrc { rem: 2 }
+      Self::Skip { rem: 2, flg: 0, stage: 4 }
     } else {
       Self::Body
     }
@@ -207,76 +205,40 @@ impl GzStreamDec {
           pos += take;
           if *len == 2 {
             let xlen = u16::from_le_bytes(*buf) as usize;
-            self.state = if xlen > 0 { GzState::Extra { rem: xlen, flg } } else { GzState::after_header(flg, 1) };
+            self.state = if xlen > 0 { GzState::Skip { rem: xlen, flg, stage: 1 } } else { GzState::after_header(flg, 1) };
           }
         }
-        GzState::Extra { rem, flg } => {
-          let flg = *flg;
+        GzState::Skip { rem, flg, stage } => {
+          let (flg, stage) = (*flg, *stage);
           let take = (*rem).min(input.len() - pos);
           *rem -= take;
           pos += take;
           if *rem == 0 {
-            self.state = GzState::after_header(flg, 1);
+            self.state = GzState::after_header(flg, stage);
           }
         }
-        GzState::Name { flg } => {
-          let flg = *flg;
+        GzState::SkipNul { flg, stage } => {
+          let (flg, stage) = (*flg, *stage);
           match memchr::memchr(0, &input[pos..]) {
             Some(nul) => {
               pos += nul + 1;
-              self.state = GzState::after_header(flg, 2);
+              self.state = GzState::after_header(flg, stage);
             }
             None => pos = input.len(),
-          }
-        }
-        GzState::Comment { flg } => {
-          let flg = *flg;
-          match memchr::memchr(0, &input[pos..]) {
-            Some(nul) => {
-              pos += nul + 1;
-              self.state = GzState::after_header(flg, 3);
-            }
-            None => pos = input.len(),
-          }
-        }
-        GzState::Hcrc { rem } => {
-          let take = (*rem).min(input.len() - pos);
-          *rem -= take;
-          pos += take;
-          if *rem == 0 {
-            self.state = GzState::Body;
           }
         }
         GzState::Body => loop {
           let allow = b.rem.map_or(tmp.len(), |r| r.min(tmp.len()));
-          if allow == 0 {
-            let mut probe = [0u8; 1];
-            let before_in = dec.total_in();
-            let before_out = dec.total_out();
-            let st = dec.decompress(&input[pos..], &mut probe, flate2::FlushDecompress::None).map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
-            let consumed = (dec.total_in() - before_in) as usize;
-            pos += consumed;
-            if dec.total_out() > before_out {
-              return Err(HttpError::decode_error(b.reason));
-            }
-            if st == flate2::Status::StreamEnd {
-              self.state = GzState::Trailer { buf: [0; 8], len: 0 };
-              break;
-            }
-            if pos >= input.len() {
-              break;
-            }
-            if consumed == 0 {
-              return Err(HttpError::decode_error(b.reason));
-            }
-            continue;
-          }
-          let before_in = dec.total_in();
-          let before_out = dec.total_out();
-          let st = dec.decompress(&input[pos..], &mut tmp[..allow], flate2::FlushDecompress::None).map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
+          let mut probe = [0u8; 1];
+          let dst = if allow == 0 { &mut probe[..] } else { &mut tmp[..allow] };
+          let (before_in, before_out) = (dec.total_in(), dec.total_out());
+          let st = dec.decompress(&input[pos..], dst, flate2::FlushDecompress::None).map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
           let consumed = (dec.total_in() - before_in) as usize;
           let written = (dec.total_out() - before_out) as usize;
           pos += consumed;
+          if allow == 0 && written > 0 {
+            return Err(HttpError::decode_error(b.reason));
+          }
           if written > 0 {
             b.consume(written)?;
             self.crc.update(&tmp[..written]);
@@ -287,7 +249,14 @@ impl GzStreamDec {
             self.state = GzState::Trailer { buf: [0; 8], len: 0 };
             break;
           }
-          if consumed == 0 && written == 0 {
+          if allow == 0 {
+            if pos >= input.len() {
+              break;
+            }
+            if consumed == 0 {
+              return Err(HttpError::decode_error(b.reason));
+            }
+          } else if consumed == 0 && written == 0 {
             break;
           }
         },
@@ -326,92 +295,53 @@ struct ZstdFrameState {
   empty_frames: usize,
 }
 
+#[inline]
+fn zstd_finish_frame(dec: &mut zstd::stream::raw::Decoder<'static>, st: &mut ZstdFrameState) -> Result<(), HttpError> {
+  use zstd::stream::raw::Operation;
+  record_frame(&mut st.frames, &mut st.empty_frames, st.frame_out)?;
+  st.frame_out = 0;
+  st.in_frame = false;
+  dec.reinit().map_err(|e| HttpError::decode_error(format!("decompress: {e}")))
+}
+
 fn zstd_run_chunk(dec: &mut zstd::stream::raw::Decoder<'static>, input: &[u8], b: &mut Budget, out: &mut Vec<u8>, st: &mut ZstdFrameState) -> Result<(), HttpError> {
   use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
   let mut tmp = [0u8; 16 * 1024];
   let mut in_pos = 0usize;
-  while in_pos < input.len() {
+  while in_pos < input.len() || st.in_frame {
+    let draining = in_pos >= input.len();
     let allow = b.rem.map_or(tmp.len(), |r| r.min(tmp.len()));
-    if allow == 0 {
-      let mut probe = [0u8; 1];
-      let mut ib = InBuffer::around(&input[in_pos..]);
-      let mut ob = OutBuffer::around(&mut probe);
-      let hint = dec.run(&mut ib, &mut ob).map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
-      if ob.pos() > 0 {
-        return Err(HttpError::decode_error(b.reason));
-      }
-      in_pos += ib.pos();
-      if hint == 0 {
-        record_frame(&mut st.frames, &mut st.empty_frames, st.frame_out)?;
-        st.frame_out = 0;
-        st.in_frame = false;
-        dec.reinit().map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
-        continue;
-      }
-      st.in_frame = true;
-      if ib.pos() == 0 {
-        return Err(HttpError::decode_error(b.reason));
-      }
-      continue;
-    }
-    let mut ib = InBuffer::around(&input[in_pos..]);
-    let mut ob = OutBuffer::around(&mut tmp[..allow]);
+    let mut ib = InBuffer::around(if draining { &[] } else { &input[in_pos..] });
+    let mut probe = [0u8; 1];
+    let mut ob = OutBuffer::around(if allow == 0 { &mut probe[..] } else { &mut tmp[..allow] });
     let hint = dec.run(&mut ib, &mut ob).map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
-    let written = ob.pos();
+    let (consumed, written) = (ib.pos(), ob.pos());
+    if allow == 0 && written > 0 {
+      return Err(HttpError::decode_error(b.reason));
+    }
     if written > 0 {
       b.consume(written)?;
       out.extend_from_slice(&tmp[..written]);
       st.frame_out += written;
     }
-    in_pos += ib.pos();
+    in_pos += consumed;
     if hint == 0 {
-      record_frame(&mut st.frames, &mut st.empty_frames, st.frame_out)?;
-      st.frame_out = 0;
-      st.in_frame = false;
-      dec.reinit().map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
+      zstd_finish_frame(dec, st)?;
+      if draining {
+        break;
+      }
+    } else if draining {
+      if allow == 0 || written == 0 {
+        break;
+      }
     } else {
       st.in_frame = true;
-      if ib.pos() == 0 && written == 0 {
-        return Err(HttpError::decode_error("decompress: stalled zstd stream"));
-      }
-    }
-  }
-  while st.in_frame {
-    let allow = b.rem.map_or(tmp.len(), |r| r.min(tmp.len()));
-    if allow == 0 {
-      let mut probe = [0u8; 1];
-      let mut ib = InBuffer::around(&[]);
-      let mut ob = OutBuffer::around(&mut probe);
-      let hint = dec.run(&mut ib, &mut ob).map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
-      if ob.pos() > 0 {
+      if allow == 0 && consumed == 0 {
         return Err(HttpError::decode_error(b.reason));
       }
-      if hint == 0 {
-        record_frame(&mut st.frames, &mut st.empty_frames, st.frame_out)?;
-        st.frame_out = 0;
-        st.in_frame = false;
-        dec.reinit().map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
+      if consumed == 0 && written == 0 {
+        return Err(HttpError::decode_error("decompress: stalled zstd stream"));
       }
-      break;
-    }
-    let mut ib = InBuffer::around(&[]);
-    let mut ob = OutBuffer::around(&mut tmp[..allow]);
-    let hint = dec.run(&mut ib, &mut ob).map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
-    let written = ob.pos();
-    if written > 0 {
-      b.consume(written)?;
-      out.extend_from_slice(&tmp[..written]);
-      st.frame_out += written;
-    }
-    if hint == 0 {
-      record_frame(&mut st.frames, &mut st.empty_frames, st.frame_out)?;
-      st.frame_out = 0;
-      st.in_frame = false;
-      dec.reinit().map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
-      break;
-    }
-    if written == 0 {
-      break;
     }
   }
   Ok(())
