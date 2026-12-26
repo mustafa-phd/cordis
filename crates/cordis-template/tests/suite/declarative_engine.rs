@@ -1055,134 +1055,80 @@ async fn sanitized_attr_fast_path_parity_and_srcset_bypass_regression() {
 
 #[test]
 fn string_concat_compound_values_enforce_vm_budget_and_match_interpolation() {
-  // Formatting parity between direct interpolation and `"" + val`.
-  let nested_list = TemplateValue::List(vec![1.into(), TemplateValue::Null, TemplateValue::List(vec!["a".into(), true.into()])]);
-  let mut inner_map = std::collections::BTreeMap::new();
-  inner_map.insert("k".into(), TemplateValue::Int(7));
-  inner_map.insert("n".into(), TemplateValue::Null);
-  let nested_map = TemplateValue::Map(inner_map);
-  let tpl_interp = compile("{v}");
-  let tpl_concat_r = compile("{\"\" + v}");
-  let tpl_concat_l = compile("{v + \"\"}");
-  let ctx = RenderContext::new();
-  for v in [nested_list, nested_map] {
+  let list_val = TemplateValue::List(vec![1.into(), TemplateValue::Null, TemplateValue::List(vec!["a".into(), true.into()])]);
+  let map_val = TemplateValue::Map(map([("k", 7.into()), ("n", TemplateValue::Null)]));
+  let (tpl_interp, tpl_concat_r, tpl_concat_l, ctx) = (compile("{v}"), compile("{\"\" + v}"), compile("{v + \"\"}"), RenderContext::new());
+  for v in [list_val, map_val] {
     let p = props([("v", v)]);
     let expected = render_to_string(&tpl_interp, &p, &ctx).unwrap();
-    assert_eq!(render_to_string(&tpl_concat_r, &p, &ctx).unwrap(), expected);
-    assert_eq!(render_to_string(&tpl_concat_l, &p, &ctx).unwrap(), expected);
+    assert_eq!((render_to_string(&tpl_concat_r, &p, &ctx).unwrap(), render_to_string(&tpl_concat_l, &p, &ctx).unwrap()), (expected.clone(), expected));
   }
-
-  // Adversarial deeply nested list: must hit DepthExceeded without stack overflow.
-  let mut deep = TemplateValue::Int(1);
-  for _ in 0..128 {
-    deep = TemplateValue::List(vec![deep]);
-  }
-  let mut depth_ctx = RenderContext::new();
-  depth_ctx.limits = VmLimits { max_depth: 16, ..Default::default() };
-  let err_depth = render_to_string(&tpl_concat_r, &props([("v", deep)]), &depth_ctx).unwrap_err();
-  assert!(matches!(err_depth, TemplateError::Vm { kind: VmErrorKind::DepthExceeded { limit: 16 }, .. }), "unexpected: {err_depth:?}");
-
-  // Adversarial large flat list under tight fuel limit: must hit FuelExhausted before allocating.
-  let wide = TemplateValue::List((0..2000).map(TemplateValue::Int).collect());
-  let mut fuel_ctx = RenderContext::new();
-  fuel_ctx.limits = VmLimits { max_fuel: 50, ..Default::default() };
-  let err_fuel = render_to_string(&tpl_concat_r, &props([("v", wide.clone())]), &fuel_ctx).unwrap_err();
+  let deep = nested_list(128, 1.into());
+  assert_depth_err(render_to_string(&tpl_concat_r, &props([("v", deep)]), &ctx_with_limits(|l| l.max_depth = 16)), Some(16));
+  let wide = int_list(0..2000);
+  let err_fuel = render_to_string(&tpl_concat_r, &props([("v", wide.clone())]), &ctx_with_limits(|l| l.max_fuel = 50)).unwrap_err();
   assert!(matches!(err_fuel, TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit: 50 }, .. }), "unexpected: {err_fuel:?}");
-
-  // Adversarial large flat list under tight allocation limit: must hit AllocationLimitExceeded before allocating.
-  let mut alloc_ctx = RenderContext::new();
-  alloc_ctx.limits = VmLimits { max_allocations: 64, ..Default::default() };
-  let err_alloc = render_to_string(&tpl_concat_r, &props([("v", wide)]), &alloc_ctx).unwrap_err();
-  assert!(matches!(err_alloc, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 64 }, .. }), "unexpected: {err_alloc:?}");
+  assert_alloc_err(render_to_string(&tpl_concat_r, &props([("v", wide)]), &ctx_with_limits(|l| l.max_allocations = 64)), Some(64));
 }
 
 #[test]
 fn component_and_slot_inside_loop_do_not_exhaust_batch_budget_prematurely() {
-  // With straight_line=false on ComponentCall and SlotOutlet, a loop with a component/slot must execute
-  // iteration-by-iteration instead of pre-deducting batch fuel/bytes for all future iterations up front.
   let mut ctx = ctx_with_components([("Item", "<li>{props.v}</li>"), ("Wrap", "<ul>{#each props.xs as x}<slot />{/each}</ul>")]);
-  let tpl_comp = compile("<ul>{#each xs as x}<Item v={x} />{/each}</ul>");
-  let xs: Vec<TemplateValue> = (0..20).map(TemplateValue::Int).collect();
-  let p = props([("xs", TemplateValue::List(xs.clone()))]);
-  let full = render_to_string(&tpl_comp, &p, &ctx).unwrap();
-  // Exact minimal fuel/alloc for 1 item should succeed for 1 item and not pre-fail on trailing HTML.
+  let (tpl_comp, tpl_slot) = (compile("<ul>{#each xs as x}<Item v={x} />{/each}</ul>"), compile("<Wrap xs={xs}><span>ok</span></Wrap>"));
+  let full = render_to_string(&tpl_comp, &props([("xs", int_list(0..20))]), &ctx).unwrap();
   ctx.limits = VmLimits { max_fuel: 60, max_depth: 32, max_loop_iterations: 32, max_allocations: 256 };
   let p1 = props([("xs", TemplateValue::List(vec![1.into()]))]);
-  assert_eq!(render_to_string(&tpl_comp, &p1, &ctx).unwrap(), "<ul><li>1</li></ul>");
-
-  // SlotOutlet inside loop under tight budget.
-  let tpl_slot = compile("<Wrap xs={xs}><span>ok</span></Wrap>");
-  assert_eq!(render_to_string(&tpl_slot, &p1, &ctx).unwrap(), "<ul><span>ok</span></ul>");
-  ctx.limits = VmLimits::default();
+  assert_eq!((render_to_string(&tpl_comp, &p1, &ctx).unwrap().as_str(), render_to_string(&tpl_slot, &p1, &ctx).unwrap().as_str()), ("<ul><li>1</li></ul>", "<ul><span>ok</span></ul>"));
   assert!(full.starts_with("<ul><li>0</li>") && full.ends_with("<li>19</li></ul>"));
 }
 
 #[test]
 fn large_distinct_and_duplicate_props_compile_and_render_linearly() {
   let n = 160usize;
-  let mut callee_src = String::from("<div>");
-  let mut call_unique = String::from("<Big");
-  let mut call_dups = String::from("<Big");
-  for i in 0..n {
-    callee_src.push_str(&format!("{{props.p{i}}}"));
-    call_unique.push_str(&format!(" p{i}=\"{i}\""));
-    call_dups.push_str(&format!(" p{i}=\"old{i}\""));
-  }
-  for i in 0..n {
-    call_dups.push_str(&format!(" p{i}=\"new{i}\""));
-  }
-  callee_src.push_str("</div>");
-  call_unique.push_str(" />");
-  call_dups.push_str(" />");
-
+  let callee_src = format!("<div>{}</div>", (0..n).map(|i| format!("{{props.p{i}}}")).collect::<String>());
+  let call_unique = format!("<Big{} />", (0..n).map(|i| format!(" p{i}=\"{i}\"")).collect::<String>());
+  let call_dups = format!("<Big{}{} />", (0..n).map(|i| format!(" p{i}=\"old{i}\"")).collect::<String>(), (0..n).map(|i| format!(" p{i}=\"new{i}\"")).collect::<String>());
   let mut ctx = ctx_with_components([("Big", callee_src.as_str())]);
   ctx.limits = VmLimits { max_fuel: 200_000, max_depth: 64, max_loop_iterations: 10_000, max_allocations: 1024 * 1024 };
-  let unique_html = render_to_string(&compile(&call_unique), &HashMap::new(), &ctx).unwrap();
-  let dups_html = render_to_string(&compile(&call_dups), &HashMap::new(), &ctx).unwrap();
+  let (unique_html, dups_html) = (render_to_string(&compile(&call_unique), &HashMap::new(), &ctx).unwrap(), render_to_string(&compile(&call_dups), &HashMap::new(), &ctx).unwrap());
   assert!(unique_html.starts_with("<div>0123") && unique_html.ends_with("158159</div>"));
   assert!(dups_html.starts_with("<div>new0new1") && dups_html.ends_with("new158new159</div>") && !dups_html.contains("old"));
 }
 
 #[test]
 fn static_dom_id_and_name_reject_html5_entity_clobbering_bypasses() {
-  for (src, expected) in [
-    ("<a id=\"&dollar;cordis\">x</a>", "<a>x</a>"),
-    ("<a name=\"&dollar;cordis_data\">x</a>", "<a>x</a>"),
-    ("<a id=\"&lowbar;&lowbar;proto&lowbar;&lowbar;\">x</a>", "<a>x</a>"),
-    ("<form name=\"&lowbar;&lowbar;proto&lowbar;&lowbar;\"></form>", "<form></form>"),
-    ("<div id=\"cordis&hyphen;slot\"></div>", "<div></div>"),
-    ("<div name=\"cordis&dash;root\"></div>", "<div></div>"),
-    ("<div id=\"&#36;cordis\"></div>", "<div></div>"),
-    ("<div id=\"&#x24;cordis\"></div>", "<div></div>"),
-    ("<div id=\"&#x5f;&#x5f;proto&#x5f;&#x5f;\"></div>", "<div></div>"),
-    ("<div id=\"&UnderBar;&UnderBar;proto&UnderBar;&UnderBar;\"></div>", "<div></div>"),
-    ("<div name=\"&UnknownEntity;x\"></div>", "<div></div>"),
-    ("<div id=&dollar;cordis></div>", "<div></div>"),
-    ("<div id=\"safe-id\"></div>", "<div id=\"safe-id\"></div>"),
-    ("<div id=\"a&amp;b\"></div>", "<div id=\"a&amp;b\"></div>"),
-    ("<div id=\"&amp;dollar;cordis\"></div>", "<div id=\"&amp;dollar;cordis\"></div>"),
-    ("<div id=\"a&b\"></div>", "<div id=\"a&amp;b\"></div>"),
-  ] {
-    assert_eq!(render_empty(src), expected, "unexpected output for `{src}`");
+  for pair in [
+    "<a id=\"&dollar;cordis\">x</a>", "<a>x</a>", "<a name=\"&dollar;cordis_data\">x</a>", "<a>x</a>", "<a id=\"&lowbar;&lowbar;proto&lowbar;&lowbar;\">x</a>", "<a>x</a>",
+    "<form name=\"&lowbar;&lowbar;proto&lowbar;&lowbar;\"></form>", "<form></form>", "<div id=\"cordis&hyphen;slot\"></div>", "<div></div>", "<div name=\"cordis&dash;root\"></div>", "<div></div>",
+    "<div id=\"&#36;cordis\"></div>", "<div></div>", "<div id=\"&#x24;cordis\"></div>", "<div></div>", "<div id=\"&#x5f;&#x5f;proto&#x5f;&#x5f;\"></div>", "<div></div>",
+    "<div id=\"&UnderBar;&UnderBar;proto&UnderBar;&UnderBar;\"></div>", "<div></div>", "<div name=\"&UnknownEntity;x\"></div>", "<div></div>", "<div id=&dollar;cordis></div>", "<div></div>",
+    "<div id=\"safe-id\"></div>", "<div id=\"safe-id\"></div>", "<div id=\"a&amp;b\"></div>", "<div id=\"a&amp;b\"></div>", "<div id=\"&amp;dollar;cordis\"></div>",
+    "<div id=\"&amp;dollar;cordis\"></div>", "<div id=\"a&b\"></div>", "<div id=\"a&amp;b\"></div>",
+  ]
+  .as_chunks::<2>()
+  .0
+  {
+    assert_eq!(render_empty(pair[0]), pair[1], "unexpected output for `{}`", pair[0]);
   }
+}
+
+fn ssr_error_observer<T: Send + 'static>(opts: cordis_ssr::RenderOptions, f: impl Fn(&cordis_ssr::SsrError) -> T + Send + Sync + 'static) -> (cordis_ssr::RenderOptions, Arc<Mutex<Vec<T>>>) {
+  let seen = Arc::new(Mutex::new(Vec::new()));
+  let cb = Arc::clone(&seen);
+  (opts.with_on_error(move |e| cb.lock().unwrap().push(f(e))), seen)
 }
 
 #[tokio::test]
 async fn zero_and_single_slot_fast_paths_honor_abort_signal_and_on_error() {
   use cordis_ssr::{AbortController, ErrorMode, RenderOptions, SsrError};
-  use std::sync::Mutex;
+  let (empty, slot_tpl, static_tpl) = (HashMap::new(), compile("<div><slot name=\"main\">fb</slot></div>"), compile("<p>static</p>"));
 
   // 1. 0-slot render_to_string_async: pre-aborted signal errors and notifies on_error.
-  {
-    let ac = AbortController::new();
-    ac.abort();
-    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
-    let seen_cb = Arc::clone(&seen);
-    let ctx = RenderContext::new().with_options(RenderOptions::new().with_abort_signal(ac.signal()).with_on_error(move |e| seen_cb.lock().unwrap().push(e.to_string())));
-    let err = render_to_string_async(&compile("<p>static</p>"), &HashMap::new(), &ctx).await.unwrap_err();
-    assert!(matches!(err, TemplateError::Render(ref m) if m.contains("abort")), "expected abort error, got {err:?}");
-    assert_eq!(seen.lock().unwrap().len(), 1);
-  }
+  let ac = AbortController::new();
+  ac.abort();
+  let (opts, seen) = ssr_error_observer(RenderOptions::new().with_abort_signal(ac.signal()), ToString::to_string);
+  let err = render_to_string_async(&static_tpl, &empty, &RenderContext::new().with_options(opts)).await.unwrap_err();
+  assert!(matches!(err, TemplateError::Render(ref m) if m.contains("abort")) && seen.lock().unwrap().len() == 1, "got {err:?}");
 
   // 2. 0-slot render_stream: pre-aborted and abort-before-poll both yield Err and notify on_error.
   for pre_abort in [true, false] {
@@ -1190,208 +1136,108 @@ async fn zero_and_single_slot_fast_paths_honor_abort_signal_and_on_error() {
     if pre_abort {
       ac.abort();
     }
-    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
-    let seen_cb = Arc::clone(&seen);
-    let ctx = RenderContext::new().with_options(RenderOptions::new().with_abort_signal(ac.signal()).with_on_error(move |e| seen_cb.lock().unwrap().push(e.to_string())));
-    let mut stream = render_stream(&compile("<p>static</p>"), &HashMap::new(), &ctx).unwrap();
+    let (opts, seen) = ssr_error_observer(RenderOptions::new().with_abort_signal(ac.signal()), ToString::to_string);
+    let mut stream = render_stream(&static_tpl, &empty, &RenderContext::new().with_options(opts)).unwrap();
     if !pre_abort {
       ac.abort();
     }
     let item = stream.next().await.expect("expected stream item");
-    assert!(matches!(item, Err(TemplateError::Render(ref m)) if m.contains("abort")), "expected abort error (pre_abort={pre_abort}), got {item:?}");
-    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert!(matches!(item, Err(TemplateError::Render(ref m)) if m.contains("abort")) && seen.lock().unwrap().len() == 1, "pre_abort={pre_abort}: {item:?}");
   }
 
   // 3. 1-slot render_to_string_async: pre-aborted signal skips producer, errors even in Fallback mode, and notifies on_error.
-  {
-    let ac = AbortController::new();
-    ac.abort();
-    let ran = Arc::new(AtomicBool::new(false));
-    let ran_cb = Arc::clone(&ran);
-    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
-    let seen_cb = Arc::clone(&seen);
-    let ctx = RenderContext::new()
-      .with_options(RenderOptions::new().with_error_mode(ErrorMode::Fallback).with_abort_signal(ac.signal()).with_on_error(move |e| seen_cb.lock().unwrap().push(e.to_string())))
-      .with_async_slot("main", move || {
-        ran_cb.store(true, Ordering::Release);
-        async { Ok("<p>ok</p>".to_owned()) }
-      });
-    let err = render_to_string_async(&compile("<div><slot name=\"main\">fb</slot></div>"), &HashMap::new(), &ctx).await.unwrap_err();
-    assert!(matches!(err, TemplateError::Render(ref m) if m.contains("abort")), "expected abort error, got {err:?}");
-    assert!(!ran.load(Ordering::Acquire), "producer must not run when pre-aborted");
-    assert_eq!(seen.lock().unwrap().len(), 1);
-  }
+  let (ac, ran) = (AbortController::new(), Arc::new(AtomicBool::new(false)));
+  ac.abort();
+  let ran_cb = Arc::clone(&ran);
+  let (opts, seen) = ssr_error_observer(RenderOptions::new().with_error_mode(ErrorMode::Fallback).with_abort_signal(ac.signal()), ToString::to_string);
+  let ctx = RenderContext::new().with_options(opts).with_async_slot("main", move || {
+    ran_cb.store(true, Ordering::Release);
+    async { Ok("<p>ok</p>".to_owned()) }
+  });
+  let err = render_to_string_async(&slot_tpl, &empty, &ctx).await.unwrap_err();
+  assert!(matches!(err, TemplateError::Render(ref m) if m.contains("abort")) && !ran.load(Ordering::Acquire) && seen.lock().unwrap().len() == 1, "got {err:?}");
 
   // 4. 1-slot render_to_string_async: mid-flight abort wakes pending slot, errors even in Fallback mode, and notifies on_error.
-  {
-    let ac = AbortController::new();
-    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
-    let seen_cb = Arc::clone(&seen);
-    let ctx = RenderContext::new()
-      .with_options(RenderOptions::new().with_error_mode(ErrorMode::Fallback).with_abort_signal(ac.signal()).with_on_error(move |e| seen_cb.lock().unwrap().push(e.to_string())))
-      .with_async_slot("main", || async { std::future::pending::<Result<String, TemplateError>>().await });
-    let tpl = compile("<div><slot name=\"main\">fb</slot></div>");
-    let empty_props = HashMap::new();
-    let mut fut = Box::pin(render_to_string_async(&tpl, &empty_props, &ctx));
-    tokio::select! { biased; _ = &mut fut => panic!("expected pending single slot"), _ = tokio::task::yield_now() => {} }
-    ac.abort();
-    let err = fut.await.unwrap_err();
-    assert!(matches!(err, TemplateError::Render(ref m) if m.contains("abort")), "expected abort error, got {err:?}");
-    assert_eq!(seen.lock().unwrap().len(), 1);
-  }
+  let ac = AbortController::new();
+  let (opts, seen) = ssr_error_observer(RenderOptions::new().with_error_mode(ErrorMode::Fallback).with_abort_signal(ac.signal()), ToString::to_string);
+  let ctx = RenderContext::new().with_options(opts).with_async_slot("main", || async { std::future::pending::<Result<String, TemplateError>>().await });
+  let mut fut = Box::pin(render_to_string_async(&slot_tpl, &empty, &ctx));
+  tokio::select! { biased; _ = &mut fut => panic!("expected pending single slot"), _ = tokio::task::yield_now() => {} }
+  ac.abort();
+  let err = fut.await.unwrap_err();
+  assert!(matches!(err, TemplateError::Render(ref m) if m.contains("abort")) && seen.lock().unwrap().len() == 1, "got {err:?}");
 
-  // 5. 1-slot render_to_string_async: slot failure invokes on_error in both Fallback and Strict modes.
+  // 5 & 6. 1-slot render_to_string_async: slot failure & timeout invoke on_error in both Fallback and Strict modes.
   for mode in [ErrorMode::Fallback, ErrorMode::Strict] {
-    let seen = Arc::new(Mutex::new(Vec::<bool>::new()));
-    let seen_cb = Arc::clone(&seen);
-    let ctx = RenderContext::new()
-      .with_options(RenderOptions::new().with_error_mode(mode).with_on_error(move |e| seen_cb.lock().unwrap().push(matches!(e, SsrError::Deferred(m) if m.contains("boom")))))
-      .with_async_slot("main", || async { Err(TemplateError::Render("boom".into())) });
-    let res = render_to_string_async(&compile("<div><slot name=\"main\">fb</slot></div>"), &HashMap::new(), &ctx).await;
-    if mode == ErrorMode::Fallback {
-      assert_eq!(res.unwrap(), "<div>fb</div>");
-    } else {
-      assert!(matches!(res, Err(TemplateError::Render(ref m)) if m == "boom"));
-    }
-    assert_eq!(*seen.lock().unwrap(), vec![true]);
-  }
+    let (opts, seen) = ssr_error_observer(RenderOptions::new().with_error_mode(mode), |e| matches!(e, SsrError::Deferred(m) if m.contains("boom")));
+    let ctx = RenderContext::new().with_options(opts).with_async_slot("main", || async { Err(TemplateError::Render("boom".into())) });
+    let res = render_to_string_async(&slot_tpl, &empty, &ctx).await;
+    assert!((if mode == ErrorMode::Fallback { res.unwrap() == "<div>fb</div>" } else { matches!(res, Err(TemplateError::Render(ref m)) if m == "boom") }) && *seen.lock().unwrap() == [true]);
 
-  // 6. 1-slot render_to_string_async: timeout invokes on_error in both Fallback and Strict modes.
-  for mode in [ErrorMode::Fallback, ErrorMode::Strict] {
-    let seen = Arc::new(Mutex::new(Vec::<bool>::new()));
-    let seen_cb = Arc::clone(&seen);
-    let ctx = RenderContext::new()
-      .with_options(
-        RenderOptions::new().with_error_mode(mode).with_render_timeout(Some(std::time::Duration::ZERO)).with_on_error(move |e| seen_cb.lock().unwrap().push(matches!(e, SsrError::Timeout(_)))),
-      )
-      .with_async_slot("main", || async { Ok("never".to_owned()) });
-    let res = render_to_string_async(&compile("<div><slot name=\"main\">fb</slot></div>"), &HashMap::new(), &ctx).await;
-    if mode == ErrorMode::Fallback {
-      assert_eq!(res.unwrap(), "<div>fb</div>");
-    } else {
-      assert!(matches!(res, Err(TemplateError::Render(ref m)) if m.contains("timed out")));
-    }
-    assert_eq!(*seen.lock().unwrap(), vec![true]);
+    let (opts, seen) = ssr_error_observer(RenderOptions::new().with_error_mode(mode).with_render_timeout(Some(std::time::Duration::ZERO)), |e| matches!(e, SsrError::Timeout(_)));
+    let ctx = RenderContext::new().with_options(opts).with_async_slot("main", || async { Ok("never".to_owned()) });
+    let res = render_to_string_async(&slot_tpl, &empty, &ctx).await;
+    assert!(
+      (if mode == ErrorMode::Fallback { res.unwrap() == "<div>fb</div>" } else { matches!(res, Err(TemplateError::Render(ref m)) if m.contains("timed out")) }) && *seen.lock().unwrap() == [true]
+    );
   }
 
   // 7. 1-slot render_to_string_async: max_output_bytes limit invokes on_error.
-  {
-    let seen = Arc::new(Mutex::new(Vec::<bool>::new()));
-    let seen_cb = Arc::clone(&seen);
-    let ctx = RenderContext::new()
-      .with_options(RenderOptions::new().with_max_output_bytes(Some(10)).with_on_error(move |e| seen_cb.lock().unwrap().push(matches!(e, SsrError::Limit(_)))))
-      .with_async_slot("main", || async { Ok("0123456789abcdef".to_owned()) });
-    let err = render_to_string_async(&compile("<div><slot name=\"main\" /></div>"), &HashMap::new(), &ctx).await.unwrap_err();
-    assert!(matches!(err, TemplateError::Render(ref m) if m.contains("max_output_bytes")), "expected limit error, got {err:?}");
-    assert_eq!(*seen.lock().unwrap(), vec![true]);
-  }
+  let (opts, seen) = ssr_error_observer(RenderOptions::new().with_max_output_bytes(Some(10)), |e| matches!(e, SsrError::Limit(_)));
+  let ctx = RenderContext::new().with_options(opts).with_async_slot("main", || async { Ok("0123456789abcdef".to_owned()) });
+  let err = render_to_string_async(&compile("<div><slot name=\"main\" /></div>"), &empty, &ctx).await.unwrap_err();
+  assert!(matches!(err, TemplateError::Render(ref m) if m.contains("max_output_bytes")) && *seen.lock().unwrap() == [true], "got {err:?}");
 }
 
 #[tokio::test]
 async fn differential_sanitization_matches_cordis_ssr_on_blocked_invalid_and_style_lt() {
   use cordis_ssr::{AttrKind, classify_attr, h, render_to_string as ssr_render_to_string, sanitize_style_attr};
-
-  // 1. Blocked prefixes (on*, srcdoc, data-cordis*) are stripped identically in both crates.
+  let (ctx, empty) = (RenderContext::new(), HashMap::new());
   for attr in ["onclick", "ONERROR", "srcdoc", "SRCDOC", "data-cordis", "data-cordis-id", "DATA-CORDIS-ISLAND"] {
     assert_eq!(classify_attr(attr), AttrKind::Blocked);
     let ssr_html = ssr_render_to_string(h("div").attr(attr, "x")).await;
-    let tpl_static = render_to_string(&compile(&format!("<div {attr}=\"x\"></div>")), &HashMap::new(), &RenderContext::new()).unwrap();
-    let mut props = HashMap::new();
-    props.insert("v".into(), TemplateValue::String("x".into()));
-    let tpl_dynamic = render_to_string(&compile(&format!("<div {attr}={{v}}></div>")), &props, &RenderContext::new()).unwrap();
-    assert_eq!(ssr_html, "<div></div>");
-    assert_eq!(tpl_static, ssr_html, "static blocked attr {attr:?} diverged from cordis-ssr");
-    assert_eq!(tpl_dynamic, ssr_html, "dynamic blocked attr {attr:?} diverged from cordis-ssr");
+    assert_eq!(
+      (ssr_html.as_str(), render_ok(&format!("<div {attr}=\"x\"></div>"), &empty, &ctx).as_str(), render_ok(&format!("<div {attr}={{v}}></div>"), &str_props(&["v", "x"]), &ctx).as_str()),
+      ("<div></div>", "<div></div>", "<div></div>"),
+      "blocked attr {attr:?} diverged"
+    );
   }
-
-  // 2. Style values containing `<` are rejected identically in cordis-ssr and cordis-template (static & dynamic).
   for bad_style in ["color:red;<", "color:red; content:'<'", "color:blue;</style><script>alert(1)</script>", "<"] {
-    assert_eq!(sanitize_style_attr(bad_style), None);
-    let ssr_html = ssr_render_to_string(h("div").attr("style", bad_style)).await;
-    assert_eq!(ssr_html, "<div></div>");
-    let mut props = HashMap::new();
-    props.insert("s".into(), TemplateValue::String(bad_style.into()));
-    let tpl_dyn = render_to_string(&compile("<div style={s}></div>"), &props, &RenderContext::new()).unwrap();
-    assert_eq!(tpl_dyn, "<div style=\"\"></div>", "dynamic style with `<` must sanitize to empty: {bad_style:?}");
-    let tpl_static = render_to_string(&compile(&format!("<div style=\"{bad_style}\"></div>")), &HashMap::new(), &RenderContext::new()).unwrap();
-    assert_eq!(tpl_static, "<div style=\"\"></div>", "static style with `<` must sanitize to empty: {bad_style:?}");
+    assert_eq!((sanitize_style_attr(bad_style), ssr_render_to_string(h("div").attr("style", bad_style)).await.as_str()), (None, "<div></div>"));
+    assert_eq!(
+      (render_ok("<div style={s}></div>", &str_props(&["s", bad_style]), &ctx).as_str(), render_ok(&format!("<div style=\"{bad_style}\"></div>"), &empty, &ctx).as_str()),
+      ("<div style=\"\"></div>", "<div style=\"\"></div>"),
+      "style `{bad_style:?}` must sanitize to empty"
+    );
   }
-
-  // 3. Invalid attribute names are classified as Blocked by cordis-ssr and never emitted as valid attributes.
   for bad_name in ["", "bad name", "bad=name", "bad>name", "bad\"name", "bad'name", "bad/name"] {
-    assert_eq!(classify_attr(bad_name), AttrKind::Blocked);
-    assert_eq!(ssr_render_to_string(h("div").attr(bad_name, "x")).await, "<div></div>");
+    assert_eq!((classify_attr(bad_name), ssr_render_to_string(h("div").attr(bad_name, "x")).await.as_str()), (AttrKind::Blocked, "<div></div>"));
   }
 }
 
 #[tokio::test]
 async fn single_slot_boundary_timeout_and_stream_options_regression() {
   use cordis_ssr::{AbortController, ErrorMode, RenderOptions, SsrError};
-  use futures_util::StreamExt as _;
-  use std::sync::{Arc, Mutex};
-
-  // 1. 1-slot render_to_string_async: boundary_timeout(0) on a pending slot invokes on_error in both Fallback and Strict modes.
+  let (empty, slot_tpl) = (HashMap::new(), compile("<div><slot name=\"main\">fb</slot></div>"));
   for mode in [ErrorMode::Fallback, ErrorMode::Strict] {
-    let seen = Arc::new(Mutex::new(Vec::<bool>::new()));
-    let seen_cb = Arc::clone(&seen);
-    let ctx = RenderContext::new()
-      .with_options(
-        RenderOptions::new()
-          .with_error_mode(mode)
-          .with_boundary_timeout(Some(std::time::Duration::ZERO))
-          .with_render_timeout(None)
-          .with_on_error(move |e| seen_cb.lock().unwrap().push(matches!(e, SsrError::Timeout(_)))),
-      )
-      .with_async_slot("main", || async { std::future::pending::<Result<String, TemplateError>>().await });
-    let res = render_to_string_async(&compile("<div><slot name=\"main\">fb</slot></div>"), &HashMap::new(), &ctx).await;
-    if mode == ErrorMode::Fallback {
-      assert_eq!(res.unwrap(), "<div>fb</div>");
-    } else {
-      assert!(matches!(res, Err(TemplateError::Render(ref m)) if m.contains("timed out")), "got {res:?}");
-    }
-    assert_eq!(*seen.lock().unwrap(), vec![true]);
+    let (opts, seen) =
+      ssr_error_observer(RenderOptions::new().with_error_mode(mode).with_boundary_timeout(Some(std::time::Duration::ZERO)).with_render_timeout(None), |e| matches!(e, SsrError::Timeout(_)));
+    let ctx = RenderContext::new().with_options(opts).with_async_slot("main", || async { std::future::pending::<Result<String, TemplateError>>().await });
+    let res = render_to_string_async(&slot_tpl, &empty, &ctx).await;
+    assert!(
+      (if mode == ErrorMode::Fallback { res.unwrap() == "<div>fb</div>" } else { matches!(res, Err(TemplateError::Render(ref m)) if m.contains("timed out")) }) && *seen.lock().unwrap() == [true]
+    );
   }
+  let ac = AbortController::new();
+  ac.abort();
+  let (opts, seen) = ssr_error_observer(RenderOptions::new().with_abort_signal(ac.signal()), |e| matches!(e, SsrError::Aborted));
+  let ctx = RenderContext::new().with_options(opts).with_async_slot("main", || async { Ok("<p>ok</p>".to_owned()) });
+  let items: Vec<_> = render_stream(&slot_tpl, &empty, &ctx).unwrap().collect().await;
+  assert!(items.iter().any(|i| matches!(i, Err(TemplateError::Render(m)) if m.contains("abort"))) && *seen.lock().unwrap() == [true]);
 
-  // 2. 1-slot render_stream: AbortSignal and boundary_timeout(0) honor on_error identically to cordis-ssr.
-  {
-    let ac = AbortController::new();
-    ac.abort();
-    let seen = Arc::new(Mutex::new(Vec::<bool>::new()));
-    let seen_cb = Arc::clone(&seen);
-    let ctx = RenderContext::new()
-      .with_options(RenderOptions::new().with_abort_signal(ac.signal()).with_on_error(move |e| seen_cb.lock().unwrap().push(matches!(e, SsrError::Aborted))))
-      .with_async_slot("main", || async { Ok("<p>ok</p>".to_owned()) });
-    let mut stream = render_stream(&compile("<div><slot name=\"main\">fb</slot></div>"), &HashMap::new(), &ctx).unwrap();
-    let mut saw_abort = false;
-    while let Some(item) = stream.next().await {
-      if matches!(item, Err(TemplateError::Render(ref m)) if m.contains("abort")) {
-        saw_abort = true;
-        break;
-      }
-    }
-    assert!(saw_abort);
-    assert_eq!(*seen.lock().unwrap(), vec![true]);
-  }
-
-  {
-    let seen = Arc::new(Mutex::new(Vec::<bool>::new()));
-    let seen_cb = Arc::clone(&seen);
-    let ctx = RenderContext::new()
-      .with_options(
-        RenderOptions::new()
-          .with_nonce_policy(cordis_ssr::NoncePolicy::Disabled)
-          .with_error_mode(ErrorMode::Strict)
-          .with_boundary_timeout(Some(std::time::Duration::ZERO))
-          .with_render_timeout(None)
-          .with_on_error(move |e| seen_cb.lock().unwrap().push(matches!(e, SsrError::Timeout(_)))),
-      )
-      .with_async_slot("main", || async { std::future::pending::<Result<String, TemplateError>>().await });
-    let mut stream = render_stream(&compile("<div><slot name=\"main\">fb</slot></div>"), &HashMap::new(), &ctx).unwrap();
-    let mut items = Vec::new();
-    while let Some(item) = stream.next().await {
-      items.push(item);
-    }
-    assert!(items.iter().any(|item| matches!(item, Err(TemplateError::Render(m)) if m.contains("timed out") || m.contains("timeout"))), "expected timeout error, got {items:?}");
-    assert_eq!(*seen.lock().unwrap(), vec![true]);
-  }
+  let (opts, seen) =
+    ssr_error_observer(no_nonce_opts().with_error_mode(ErrorMode::Strict).with_boundary_timeout(Some(std::time::Duration::ZERO)).with_render_timeout(None), |e| matches!(e, SsrError::Timeout(_)));
+  let ctx = RenderContext::new().with_options(opts).with_async_slot("main", || async { std::future::pending::<Result<String, TemplateError>>().await });
+  let items: Vec<_> = render_stream(&slot_tpl, &empty, &ctx).unwrap().collect().await;
+  assert!(items.iter().any(|i| matches!(i, Err(TemplateError::Render(m)) if m.contains("timed out") || m.contains("timeout"))) && *seen.lock().unwrap() == [true]);
 }
