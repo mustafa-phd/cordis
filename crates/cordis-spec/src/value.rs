@@ -382,14 +382,11 @@ impl ConfigObject {
     }
   }
   #[inline(always)]
-  pub(super) fn pos_hashed(&self, key: &str, hash: u64) -> Option<usize> {
+  pub(super) fn get_hashed(&self, key: &str, hash: u64) -> Option<&ConfigValue> {
     match &self.0 {
       ObjectRepr::Empty => None,
-      ObjectRepr::Small(s) => {
-        let kb = key.as_bytes();
-        s.iter().position(|(k, _)| k.as_bytes() == kb)
-      }
-      ObjectRepr::Indexed(i) => i.pos_hashed(key, hash),
+      ObjectRepr::Small(s) => s.iter().find_map(|(k, v)| (k.as_bytes() == key.as_bytes()).then_some(v)),
+      ObjectRepr::Indexed(i) => i.pos_hashed(key, hash).map(|idx| &i.entries[idx].1),
     }
   }
   #[inline(always)]

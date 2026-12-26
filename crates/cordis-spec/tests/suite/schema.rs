@@ -2427,8 +2427,8 @@ fn object_catchall_validation_defaults_merge_json_schema_postcard_and_depth() {
 }
 
 #[test]
-fn uncompiled_compile_cache_handles_in_place_mutation_and_eviction() {
-  // 1. In-place mutation at the exact same address must invalidate the cached CompiledSchema.
+fn uncompiled_ast_engine_handles_in_place_mutation_and_many_schemas() {
+  // 1. In-place mutation of an uncompiled SchemaType is immediately reflected by AstEngine validate/resolve.
   let mut schema =
     SchemaType::object().required_field("port", SchemaType::integer_range(Some(1), Some(100))).field_with_default("mode", SchemaType::one_of(["fast", "safe"]), cfg_val!("safe")).build();
   assert!(schema.validate(&cfg_val!({ "port" => 80 })).is_ok());
@@ -2444,7 +2444,7 @@ fn uncompiled_compile_cache_handles_in_place_mutation_and_eviction() {
   assert_eq!(resolved.get("mode"), Some(&cfg_val!("fast")));
   assert_eq!(resolved.get("extra"), Some(&cfg_val!(true)));
 
-  // 2. Mutating a compound default (pre-resolved during compile) must also invalidate.
+  // 2. Mutating a compound default in-place is immediately reflected by AstEngine resolve.
   let inner = SchemaType::object().field_with_default("x", SchemaType::integer(), cfg_val!(1)).build();
   let mut outer = SchemaType::object().field_with_default("inner", inner, cfg_val!({})).build();
   assert_eq!(outer.resolve(&cfg_val!({})).unwrap().get("inner").unwrap().get("x"), Some(&cfg_val!(1)));
@@ -2453,7 +2453,7 @@ fn uncompiled_compile_cache_handles_in_place_mutation_and_eviction() {
   }
   assert_eq!(outer.resolve(&cfg_val!({})).unwrap().get("inner").unwrap().get("x"), Some(&cfg_val!(9)));
 
-  // 3. Exercising more than COMPILE_CACHE_SLOTS (8) distinct schemas evicts cleanly without corruption.
+  // 3. Evaluating many distinct uncompiled schemas in sequence produces accurate results without cross-schema interference.
   let schemas: Vec<SchemaType> = (0..16_i64).map(|i| SchemaType::integer_range(Some(i), Some(i))).collect();
   for (i, s) in schemas.iter().enumerate() {
     assert!(s.validate(&cfg_val!(i as i64)).is_ok());

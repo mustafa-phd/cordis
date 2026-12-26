@@ -904,16 +904,24 @@ impl CompiledSchema {
     }
   }
 
+  #[inline(never)]
+  fn eval_object_wide<'v, M: EvalMode<'v>, const RESOLVE: bool>(
+    &self, obj: &CompiledObject, fields: &[CompiledField], entries: &'v ConfigObject, d: usize, out: &mut Option<Vec<(String, ConfigValue)>>,
+  ) -> Result<(), M::Err> {
+    if fields.len() <= 256 {
+      self.eval_object_with::<M, _, RESOLVE>(obj, fields, entries, d, SliceBits([0u64; 4]), out)
+    } else {
+      self.eval_object_with::<M, _, RESOLVE>(obj, fields, entries, d, SliceBits(vec![0u64; fields.len().div_ceil(64)]), out)
+    }
+  }
   #[inline(always)]
   fn eval_object<'v, M: EvalMode<'v>, const RESOLVE: bool>(&self, obj: &CompiledObject, entries: &'v ConfigObject, d: usize, out_val: &mut Option<ConfigValue>) -> Result<(), M::Err> {
     let fields = self.obj_fields(obj);
     let mut out = None;
     if fields.len() <= 64 {
       self.eval_object_with::<M, _, RESOLVE>(obj, fields, entries, d, InlineBits(0), &mut out)?;
-    } else if fields.len() <= 256 {
-      self.eval_object_with::<M, _, RESOLVE>(obj, fields, entries, d, SliceBits([0u64; 4]), &mut out)?;
     } else {
-      self.eval_object_with::<M, _, RESOLVE>(obj, fields, entries, d, SliceBits(vec![0u64; fields.len().div_ceil(64)]), &mut out)?;
+      self.eval_object_wide::<M, RESOLVE>(obj, fields, entries, d, &mut out)?;
     }
     if RESOLVE && let Some(e) = out {
       *out_val = Some(ConfigValue::Object(ConfigObject::from_unique_entries(e)));
@@ -1182,18 +1190,20 @@ impl SchemaEngine for CompiledSchema {
   fn probe_union_fast<T>(&self, node: u32, v: &ConfigValue, d: usize, mut try_match: impl FnMut(u32) -> Option<T>) -> Option<UnionProbe<T>> {
     let (CompiledNode::Union(uid) | CompiledNode::OneOf(uid)) = self.nodes[node as usize] else { return None };
     let u = &self.unions[uid as usize];
+    if let Some(t) = &u.tag {
+      let matched = match v {
+        ConfigValue::Object(entries) => entries
+          .get_hashed(slice_str(&self.strings, t.field), t.hash)
+          .and_then(ConfigValue::as_str)
+          .and_then(|s| t.set.find(self.strings.as_bytes(), &self.str_spans, s))
+          .and_then(|idx| try_match(self.variant_slice(u.variants)[idx])),
+        _ => None,
+      };
+      return Some(matched.map_or(UnionProbe::None, UnionProbe::Matched));
+    }
     let (kidx, at_limit) = (val_kind_idx(v), d + 1 >= MAX_SCHEMA_DEPTH);
     if !at_limit && (u.all_mask & (1u8 << kidx)) == 0 {
       return Some(UnionProbe::None);
-    }
-    let variants = self.variant_slice(u.variants);
-    if let (Some(t), ConfigValue::Object(entries)) = (&u.tag, v) {
-      let matched = entries
-        .pos_hashed(slice_str(&self.strings, t.field), t.hash)
-        .and_then(|i| entries[i].1.as_str())
-        .and_then(|s| t.set.find(self.strings.as_bytes(), &self.str_spans, s))
-        .and_then(|idx| try_match(variants[idx]));
-      return Some(matched.map_or(UnionProbe::None, UnionProbe::Matched));
     }
     if !at_limit && u.unique_by_kind[kidx] != NO_UNIQUE {
       return Some(try_match(u.unique_by_kind[kidx]).map_or(UnionProbe::None, UnionProbe::Matched));
@@ -1524,6 +1534,7 @@ fn eval_union<'v, E: SchemaEngine, M: EvalMode<'v>, T, const RESOLVE: bool, cons
   }
 }
 
+#[inline(always)]
 fn validate_union<'v, E: SchemaEngine, M: EvalMode<'v>, const EXCLUSIVE: bool>(eng: &E, node: E::Node, v: &'v ConfigValue, d: usize) -> Result<(), M::Err> {
   let child_depth = d + 1;
   eval_union::<E, M, (), false, EXCLUSIVE>(eng, node, v, d, |var| {
