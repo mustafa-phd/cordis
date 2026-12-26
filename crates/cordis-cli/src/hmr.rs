@@ -535,6 +535,18 @@ impl WasmHmr {
     }
     None
   }
+  fn is_dir_recovery_kind(kind: cordis_fs::WatchEventKind) -> bool {
+    matches!(kind, cordis_fs::WatchEventKind::CreateDir | cordis_fs::WatchEventKind::RemoveDir | cordis_fs::WatchEventKind::Any)
+  }
+  fn max_template_source_bytes(service: Option<&cordis_template::TemplateService>) -> usize {
+    service.map_or(cordis_template::DEFAULT_MAX_SOURCE_BYTES, cordis_template::TemplateService::max_source_bytes)
+  }
+  fn strip_template_root<'a>(cp: &'a Path, root_dir: Option<&Path>, watcher_roots: &[(PathBuf, PathBuf)]) -> Option<&'a Path> {
+    match root_dir {
+      Some(cr) => cp.strip_prefix(cr).ok(),
+      None => watcher_roots.iter().find_map(|(_, canon)| cp.strip_prefix(canon).ok()),
+    }
+  }
   fn template_invalidation_listener(&self, watcher: &Watcher) -> cordis_template::InvalidationListener {
     let (tx, overflow) = self.ensure_debounce_sender();
     let wptr = std::ptr::from_ref(watcher) as usize;
@@ -543,9 +555,8 @@ impl WasmHmr {
     Arc::new(move |inv| {
       let norm_path = Self::normalize_watch_path(&inv.path);
       let rel = norm_path.strip_prefix(&canonical_root).or_else(|_| norm_path.strip_prefix(&raw_root)).unwrap_or(&norm_path);
-      let is_dir_recovery = matches!(inv.kind, cordis_fs::WatchEventKind::CreateDir | cordis_fs::WatchEventKind::RemoveDir | cordis_fs::WatchEventKind::Any);
       if rel.components().any(|c| c.as_os_str().to_str().is_some_and(crate::runtime::is_default_ignored_watch_dir))
-        || (!is_dir_recovery && inv.invalidated.is_empty() && !cordis_template::is_template_path(&inv.path))
+        || (!Self::is_dir_recovery_kind(inv.kind) && inv.invalidated.is_empty() && !cordis_template::is_template_path(&inv.path))
       {
         return;
       }
@@ -688,9 +699,6 @@ impl WasmHmr {
     }
     seen.len()
   }
-  fn max_source_bytes_for(service: Option<&cordis_template::TemplateService>) -> usize {
-    service.map_or(cordis_template::DEFAULT_MAX_SOURCE_BYTES, cordis_template::TemplateService::max_source_bytes)
-  }
   fn collect_disk_templates(scan_root: &Path, max_artifacts: usize, max_source_bytes: usize) -> Vec<(PathBuf, String)> {
     let Ok(canon_root) = std::fs::canonicalize(scan_root) else { return Vec::new() };
     let Ok(anchor) = cordis_fs::open_dir_nofollow(&canon_root) else { return Vec::new() };
@@ -719,13 +727,10 @@ impl WasmHmr {
   }
   fn resolve_cache_key(cache: &std::sync::RwLock<cordis_template::TemplateCache>, canon_path: Option<&Path>, root_dir: Option<&Path>, watcher_roots: &[(PathBuf, PathBuf)]) -> Option<PathBuf> {
     let cp = canon_path?;
-    if let Some(cr) = root_dir {
-      return cp.strip_prefix(cr).ok().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf);
-    }
-    if cordis_core::lock::read(cache).get_by_path(cp).is_some() || watcher_roots.is_empty() {
+    if root_dir.is_none() && (cordis_core::lock::read(cache).get_by_path(cp).is_some() || watcher_roots.is_empty()) {
       return Some(cp.to_path_buf());
     }
-    watcher_roots.iter().find_map(|(_, canon)| cp.strip_prefix(canon).ok().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf))
+    Self::strip_template_root(cp, root_dir, watcher_roots).filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf)
   }
   fn path_in_root(canon_path: Option<&Path>, root_dir: Option<&Path>) -> bool {
     root_dir.map_or_else(|| canon_path.is_some(), |cr| canon_path.is_some_and(|cp| cp.starts_with(cr)))
@@ -734,8 +739,8 @@ impl WasmHmr {
     cache: &std::sync::RwLock<cordis_template::TemplateCache>, canon_path: Option<&Path>, root_dir: Option<&Path>, watcher_roots: &[(PathBuf, PathBuf)], known: &mut HashSet<PathBuf>,
   ) {
     let Some(cp) = canon_path else { return };
-    let rel_prefix = root_dir.map_or_else(|| watcher_roots.iter().find_map(|(_, canon)| cp.strip_prefix(canon).ok().map(Path::to_path_buf)), |cr| cp.strip_prefix(cr).ok().map(Path::to_path_buf));
-    let evicted: Vec<PathBuf> = known.iter().filter(|k| rel_prefix.as_deref().is_some_and(|p| p.as_os_str().is_empty() || k.starts_with(p)) || k.starts_with(cp)).cloned().collect();
+    let rel_prefix = Self::strip_template_root(cp, root_dir, watcher_roots);
+    let evicted: Vec<PathBuf> = known.iter().filter(|k| rel_prefix.is_some_and(|p| p.as_os_str().is_empty() || k.starts_with(p)) || k.starts_with(cp)).cloned().collect();
     if !evicted.is_empty() {
       let mut guard = cordis_core::lock::write(cache);
       evicted.into_iter().for_each(|k| _ = (guard.remove_path(&k), known.remove(&k)));
@@ -793,9 +798,9 @@ impl WasmHmr {
         if root_dir.is_some() && root_ref.is_none() {
           continue;
         }
-        let max_source_bytes = Self::max_source_bytes_for(service.as_deref());
+        let max_source_bytes = Self::max_template_source_bytes(service.as_deref());
         for (path, norm_path, canon_path, kind, is_tpl) in &prepared {
-          if matches!(kind, cordis_fs::WatchEventKind::CreateDir | cordis_fs::WatchEventKind::RemoveDir | cordis_fs::WatchEventKind::Any) && Self::path_in_root(canon_path.as_deref(), root_ref) {
+          if Self::is_dir_recovery_kind(*kind) && Self::path_in_root(canon_path.as_deref(), root_ref) {
             if matches!(kind, cordis_fs::WatchEventKind::RemoveDir) {
               Self::evict_removed_dir(&cache, canon_path.as_deref(), root_ref, &roots, &mut known);
             }
@@ -867,7 +872,8 @@ impl WasmHmr {
         .into_iter()
         .map(|TemplateCacheSnapshot { key: ckey, cache, service, root_dir, known_paths: prev_known }| {
           let scan_roots: Vec<PathBuf> = root_dir.as_ref().map_or_else(|| roots.clone(), |r| vec![r.clone()]);
-          let (max_art, max_source_bytes, mut disk_files, mut disk_set) = (cordis_core::lock::read(&cache).max_artifacts(), Self::max_source_bytes_for(service.as_deref()), Vec::new(), HashSet::new());
+          let (max_art, max_source_bytes, mut disk_files, mut disk_set) =
+            (cordis_core::lock::read(&cache).max_artifacts(), Self::max_template_source_bytes(service.as_deref()), Vec::new(), HashSet::new());
           for root in &scan_roots {
             for (rel, src) in Self::collect_disk_templates(root, max_art, max_source_bytes) {
               if disk_set.insert(rel.clone()) {

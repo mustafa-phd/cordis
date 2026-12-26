@@ -1976,6 +1976,64 @@ async fn template_hmr_evicts_deleted_nested_files_and_dirs_under_symlinked_root(
   assert!(svc.get_by_path("broken_dir/ghost.cordis").is_none(), "broken symlink template must never enter TemplateCache");
   hmr.dispose();
 }
+#[cfg(all(feature = "hmr", feature = "template", feature = "server"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn template_hmr_live_dir_move_and_recreate_recovers_via_watcher_events() {
+  let dir = TestProject::new("template-hmr-live-dir-recovery");
+  dir.write_file("pages/index.cordis", "<h1>Home</h1>");
+  dir.write_file("pages/sub/card.cordis", "<div>Card v1</div>");
+  let mut h = TemplateHmrHarness::boot(&dir, HmrConfig { debounce: Duration::from_millis(40), max_wait: Duration::from_millis(120), ..Default::default() }).await;
+  let svc = h.rt.template_services().active_services().into_iter().next().unwrap();
+  assert_eq!(tpl_html(&svc, "sub/card.cordis"), "<div>Card v1</div>");
+  let sub_dir = dir.path().join("pages/sub");
+  let moved_out = dir.path().join("staged_sub");
+  std::fs::rename(&sub_dir, &moved_out).unwrap();
+  let _ = next_hmr_event(&mut h.rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
+  assert!(svc.get_by_path("sub/card.cordis").is_none(), "moving sub dir out must evict sub/card.cordis");
+  wr(moved_out.join("card.cordis"), "<div>Card v2 recovered</div>");
+  std::fs::rename(&moved_out, &sub_dir).unwrap();
+  let _ = next_hmr_event(&mut h.rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
+  assert_eq!(tpl_html(&svc, "sub/card.cordis"), "<div>Card v2 recovered</div>");
+  h.shutdown().await;
+}
+#[cfg(all(feature = "hmr", feature = "template"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn template_hmr_enforces_custom_max_source_bytes_and_capdir_symlink_confinement() {
+  let dir = TestProject::new("template-hmr-limits-and-capdir");
+  let pages_dir = dir.create_dir("pages");
+  let page_path = dir.write_file("pages/small.cordis", "<p>ok</p>");
+  let svc = Arc::new(TemplateService::with_config(TemplateConfig { max_source_bytes: 64, ..TemplateConfig::default() }));
+  svc.register_template("small.cordis", "<p>ok</p>").unwrap();
+  let registry = TemplateServiceRegistry::new();
+  registry.register_with_root(Arc::clone(&svc), Some(pages_dir.clone()));
+  let (_ctx, _loader, hmr) = crate::common::hmr_unsigned_harness();
+  hmr.bind_template_registry(&registry);
+  let mut rx = hmr.subscribe();
+  let (_fs, _watcher) = watch_ready(&hmr, &pages_dir).await;
+  wr(&page_path, format!("<p>{}</p>", "x".repeat(128)));
+  match next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::Failed { .. } | ReloadEvent::FullReload { .. })).await {
+    ReloadEvent::Failed { path, error } => {
+      assert!(path.contains("small.cordis") && error.phase == ReloadErrorPhase::Compile && error.message.contains("64"), "unexpected error: {error:?}");
+    }
+    other => panic!("expected Failed for oversized template, got: {other:?}"),
+  }
+  assert_eq!(tpl_html(&svc, "small.cordis"), "<p>ok</p>");
+  wr(&page_path, "<p>fits-in-64</p>");
+  let _ = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
+  assert_eq!(tpl_html(&svc, "small.cordis"), "<p>fits-in-64</p>");
+  #[cfg(unix)]
+  {
+    let real_sub = dir.create_dir("pages/real_sub");
+    wr(real_sub.join("secret.cordis"), "<p>via-symlink</p>");
+    let inner_link = pages_dir.join("inner_link");
+    symlink(&real_sub, &inner_link).unwrap();
+    let sym_event_path = inner_link.join("secret.cordis");
+    assert!(hmr.reload_template_paths_for_test(&[(sym_event_path, cordis_fs::WatchEventKind::Modify)]).await);
+    assert!(svc.get_by_path("real_sub/secret.cordis").is_none(), "intermediate symlink inside root must be rejected by CapDir O_NOFOLLOW");
+    assert!(svc.get_by_path("inner_link/secret.cordis").is_none(), "symlinked path must never enter TemplateCache");
+  }
+  hmr.dispose();
+}
 #[cfg(all(feature = "hmr", feature = "template"))]
 crate::common::mt_test!(template_hmr_live_create_dir_recovers_evicted_templates_under_on_remove_only, async {
   let dir = TestProject::new("template-hmr-live-createdir");

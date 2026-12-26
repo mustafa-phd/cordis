@@ -140,13 +140,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
   ensure(!opts.hmr_port_explicit, || {
     crate::builder::bmsg(format!("`--hmr-port {}` requires the `hmr` feature, which is not enabled in this build; rebuild with `--features hmr` or `--features full-services`", opts.hmr_port))
   })?;
-  if opts.config.log_level.is_none() {
-    if output.quiet {
-      opts.config.log_level = Some("error".to_owned());
-    } else if output.verbose {
-      opts.config.log_level = Some("debug".to_owned());
-    }
-  }
+  opts.config.apply_output_log_level(output);
   opts.config.mode = opts.config.mode.or_else(|| Some(current_env.mode.clone()));
   let (mut specs, mut key) = crate::builder::prepare_builds_async(&opts.config.path, &opts.build, &current_env, opts.config.env.env_prefix.as_deref(), &opts.config.config_overrides).await?;
   if !opts.plugins.is_empty() {
@@ -170,8 +164,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
     key = Some(Arc::new(kp.secret_key().clone()));
   }
   let mut extra_trust_keys = refresh_dev_trust_keys(opts.config.allow_unsigned_wasm, key.clone(), specs.clone()).await?;
-  let win = Duration::from_millis(opts.debounce_ms.max(10));
-  let max_wait = win.saturating_mul(4);
+  let (win, max_wait) = watch_debounce_window(opts.debounce_ms);
   let DevWatchContext { fs, _fs_mount, tx, mut rx, overflow, fs_debounce_ms, mut plugin_ws, config_ws } = start_watch_context(&specs, &opts.config.path, opts.debounce_ms).await?;
   let reload_spec = WatchReloadSpec {
     config_path: opts.config.path.clone(),
@@ -545,10 +538,10 @@ where
   F: FnMut(Vec<ResolvedPluginBuild>, BTreeMap<String, String>) -> Fut,
   Fut: std::future::Future<Output = crate::builder::BuildResult<()>>,
 {
-  let win = Duration::from_millis(debounce_ms.max(10));
+  let (win, max_wait) = watch_debounce_window(debounce_ms);
   let mut wctx = start_watch_context(specs, &spec.config_path, debounce_ms).await?;
   let reload_cfg = WatchReloadConfig::new(spec, &wctx.fs, wctx.fs_debounce_ms, &wctx.tx, &wctx.overflow, "cordis build --watch");
-  let mut deb = crate::runtime::WatchDebouncer::with_limits(win, win.saturating_mul(4), specs.len().max(1));
+  let mut deb = WatchDebouncer::with_limits(win, max_wait, specs.len().max(1));
   tokio::pin!(shutdown);
   loop {
     let batch = tokio::select! {
@@ -593,6 +586,7 @@ fn collect_dirty_specs(specs: &[ResolvedPluginBuild], items: &[DevWatchEvent], o
   }
 }
 fns! {
+  fn watch_debounce_window(debounce_ms: u64) -> (Duration, Duration) { let win = Duration::from_millis(debounce_ms.max(10)); (win, win.saturating_mul(4)) }
   fn plugin_build_eq(a: &ResolvedPluginBuild, b: &ResolvedPluginBuild) -> bool { a.world == b.world && (&a.id, &a.source_dir, a.toolchain, &a.sign_key_path, &a.watch_ignore, &a.ignore_dirs, &a.watch_extensions, &a.output_path, &a.artifact_path, &a.command_steps, &a.target, a.release) == (&b.id, &b.source_dir, b.toolchain, &b.sign_key_path, &b.watch_ignore, &b.ignore_dirs, &b.watch_extensions, &b.output_path, &b.artifact_path, &b.command_steps, &b.target, b.release) }
   fn format_dev_readiness_banner_with_color(mode: &str, config_path: &str, hmr_status: &str, watched_plugins: usize, use_color: bool) -> String { if use_color { format!("\x1b[32mcordis dev ready\x1b[0m (mode={mode}, config={config_path}, hmr={hmr_status}, watched_plugins={watched_plugins})") } else { format_dev_readiness_banner(mode, config_path, hmr_status, watched_plugins) } }
   fn is_matching_config_file(rel: &str, file_name: &str, stem: &str) -> bool { let base = rel.rsplit(['/', '\\']).next().unwrap_or(rel); base == file_name || (!stem.is_empty() && base.strip_prefix(stem).is_some_and(|rest| rest.starts_with('.') && (rest.ends_with(".yml") || rest.ends_with(".yaml") || rest.ends_with(".json")))) }

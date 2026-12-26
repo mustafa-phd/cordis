@@ -1211,6 +1211,9 @@ fn logger_json_output_format_returns_feature_error_without_json_feature() {
     level: 2,
     args: vec![cordis_logger::LogValue::String("hello".into())],
     bindings: Default::default(),
+    trace_id: None,
+    span_id: None,
+    trace_flags: 0,
   };
   assert!(cordis_logger::encode_record(cordis_logger::FormatOptions { format: OutputFormat::Json, ..Default::default() }, &msg).unwrap_err().contains("json"));
 }
@@ -1416,7 +1419,6 @@ fn rust_app_scaffold_disables_postcard_default_features_and_cli_formats_errors_a
     assert!(check_err.contains("\x1b[1;31mFAIL\x1b[0m"), "expected ANSI-colored FAIL in check stderr, got: {check_err:?}");
   }
 }
-
 #[test]
 fn color_env_vars_and_global_verbose_flag_help_completions_and_precedence() {
   // 1. Pure ColorChoice::use_color_with_env matrix
@@ -1469,8 +1471,18 @@ fn color_env_vars_and_global_verbose_flag_help_completions_and_precedence() {
   for (sh, needle) in [(Shell::Bash, "--verbose"), (Shell::Zsh, "--verbose"), (Shell::Fish, "-l verbose"), (Shell::PowerShell, "--verbose")] {
     assert!(generate_completions(sh).contains(needle), "completions for {sh:?} missing {needle}");
   }
+  // 4. WorkerConfig::apply_output_log_level precedence: explicit --log-level > --quiet > --verbose
+  let mut c_verbose = WorkerConfig::default();
+  c_verbose.apply_output_log_level(cordis_cli::CliOutputOptions { quiet: false, verbose: true, color: ColorChoice::Auto });
+  assert_eq!(c_verbose.log_level.as_deref(), Some("debug"));
+  let mut c_both = WorkerConfig::default();
+  c_both.apply_output_log_level(cordis_cli::CliOutputOptions { quiet: true, verbose: true, color: ColorChoice::Auto });
+  assert_eq!(c_both.log_level.as_deref(), Some("error"));
+  let mut c_explicit = WorkerConfig { log_level: Some("warn".into()), ..WorkerConfig::default() };
+  c_explicit.apply_output_log_level(cordis_cli::CliOutputOptions { quiet: false, verbose: true, color: ColorChoice::Auto });
+  assert_eq!(c_explicit.log_level.as_deref(), Some("warn"));
 
-  // 4. Subprocess color env var checks & --verbose/--quiet/--log-level precedence
+  // 5. Subprocess color env var checks & --verbose
   #[cfg(feature = "builder")]
   {
     let dir = TestProject::new("color-env-verbose");
