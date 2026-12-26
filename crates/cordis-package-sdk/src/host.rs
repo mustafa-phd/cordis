@@ -1,7 +1,8 @@
 #[cfg(target_arch = "wasm32")]
 mod imp {
   use crate::HostLogLevel;
-  pub(crate) use crate::wit::cordis::plugin::host::{self as wit_host, call, emit, provide, subscribe};
+  use crate::wit::cordis::plugin::host as wit_host;
+  pub(crate) use crate::wit::cordis::plugin::host::{call, emit, provide, subscribe};
 
   pub(crate) fn log(level: HostLogLevel, message: &str) {
     wit_host::log(

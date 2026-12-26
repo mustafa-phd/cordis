@@ -966,19 +966,23 @@ impl Fiber {
       Ok(Poll::Ready(res)) => res,
       Err(p) => Err(CoreError::from_panic(p, "component apply")),
       Ok(Poll::Pending) => {
-        let fiber = self.clone();
-        self.inner.root.runtime.enter_work();
-        let _ = self.spawn_driver_or_rollback(async move {
-          let res = scope_active_apply(&fiber, run_before(fiber.deadline(true), AssertUnwindSafe(fut).catch_unwind())).await;
-          let res = match res {
-            Ok(Ok(r)) => r,
-            Ok(Err(p)) => Err(CoreError::from_panic(p, "component apply")),
-            Err(d) => Err(fiber.timeout_err("apply", d)),
-          };
-          fiber.handle_apply_outcome(run_gen, &rt, res).await;
-          fiber.drive().await;
-        });
-        return;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+          let fiber = self.clone();
+          self.inner.root.runtime.enter_work();
+          handle.spawn(async move {
+            let res = scope_active_apply(&fiber, run_before(fiber.deadline(true), AssertUnwindSafe(fut).catch_unwind())).await;
+            let res = match res {
+              Ok(Ok(r)) => r,
+              Ok(Err(p)) => Err(CoreError::from_panic(p, "component apply")),
+              Err(d) => Err(fiber.timeout_err("apply", d)),
+            };
+            fiber.handle_apply_outcome(run_gen, &rt, res).await;
+            fiber.drive().await;
+          });
+          return;
+        }
+        drop(fut);
+        Err(CoreError::custom("async component apply requires an active Tokio runtime"))
       }
     };
     if let Some(finish) = self.finish_apply_outcome(run_gen, &rt, res) {
@@ -1372,7 +1376,13 @@ impl Fiber {
       return Box::pin(ready(Err(CoreError::Disposed)));
     }
     let _ = superseded.map(|prev| prev.reply.send(Err(CoreError::custom("update superseded before it was accepted"))));
-    Box::pin(async move { rx.await.unwrap_or(Err(CoreError::Disposed)) })
+    let fiber = self.clone();
+    Box::pin(async move {
+      if let Some(fut) = fiber.take_inline_driver() {
+        fut.await;
+      }
+      rx.await.unwrap_or(Err(CoreError::Disposed))
+    })
   }
   fn extract_disposed_locked(&self, d: &mut FiberData, clear_driver: bool) -> DisposedCleanup {
     (d.live, d.needs_reeval, d.needs_restart, d.observed) = (false, false, false, d.requested);
@@ -1521,7 +1531,31 @@ impl Fiber {
     }
     let _ = self.restart();
   }
+  fn take_inline_driver(&self) -> Option<BoxFuture<'_, ()>> {
+    let bits = self.inner.state_bits.load(Ordering::Acquire);
+    let busy = (bits & 0x20) != 0;
+    let pending_dispose = !self.is_root() && (bits & 0x10) != 0 && (bits & 0x0f) != FiberState::Disposed as u8;
+    if !busy && !pending_dispose {
+      return None;
+    }
+    let should_drive = {
+      let mut d = write(&self.inner.data);
+      let has_work = d.needs_restart || d.needs_reeval || d.pending_update.is_some() || (!self.is_root() && d.disposed && d.state != FiberState::Disposed);
+      if !d.driver_active && has_work {
+        d.driver_active = true;
+        self.sync_bits(&d);
+        self.inner.root.runtime.enter_work();
+        true
+      } else {
+        false
+      }
+    };
+    should_drive.then(|| Box::pin(self.drive()) as BoxFuture<'_, ()>)
+  }
   pub async fn settle(&self) -> FiberSnapshot {
+    if let Some(fut) = self.take_inline_driver() {
+      fut.await;
+    }
     let target = {
       let d = read(&self.inner.data);
       if !d.driver_active && !d.needs_restart && !d.needs_reeval && d.pending_update.is_none() && (!d.disposed || d.state == FiberState::Disposed) {
@@ -1629,10 +1663,26 @@ impl Fiber {
     });
     signal.into_iter().for_each(|s| s.trigger(None));
     if !in_apply {
+      if let Some(fut) = self.take_inline_driver() {
+        fut.await;
+      }
       self.wait_settle(|| self.state() == FiberState::Disposed).await;
     }
   }
   async fn drive(&self) {
+    let fiber = self.clone();
+    let mut guard = DropGuard(Some(move || {
+      let was = {
+        let mut d = write(&fiber.inner.data);
+        let was = std::mem::replace(&mut d.driver_active, false);
+        fiber.sync_bits(&d);
+        was
+      };
+      if was {
+        fiber.inner.root.runtime.exit_work();
+        fiber.notify_settle();
+      }
+    }));
     while self.run_steps(false).await {
       let upd = write(&self.inner.data).pending_update.take();
       if let Some(upd) = upd {
@@ -1641,6 +1691,7 @@ impl Fiber {
         let _ = upd.reply.send(res.and_then(|()| self.post_update_outcome()));
       }
     }
+    guard.0 = None;
   }
   async fn run_steps(&self, after_update: bool) -> bool {
     loop {

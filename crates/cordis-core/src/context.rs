@@ -109,13 +109,26 @@ pub(super) struct ContextInner {
   pub(super) scope: Scope,
   isolate_id: u64,
   isolate_named: SmallArcMap<Cow<'static, str>, (RealmId, u64)>,
-  intercept: Option<Arc<InterceptLink>>,
+  intercepts: SmallArcMap<Cow<'static, str>, Arc<InterceptLink>>,
   meta: SmallArcMap<InlineStr, AnyArc>,
+}
+impl ContextInner {
+  fn push_intercept(&mut self, name: Cow<'static, str>, value: AnyArc) {
+    let parent = self.intercepts.get(name.as_ref()).cloned();
+    let depth = parent.as_ref().map_or(1, |p| p.depth + 1);
+    self.intercepts.insert(name, Arc::new(InterceptLink { parent, value, depth }));
+  }
 }
 
 #[derive(Clone)]
 pub struct Context {
   pub(super) inner: Arc<ContextInner>,
+}
+impl Drop for Context {
+  #[inline]
+  fn drop(&mut self) {
+    self.inner.root.events.clear_thread_cache();
+  }
 }
 impl_default_new!(Context);
 impl_debug! { Context: |s, f| f.debug_struct("Context").field("fiber_id", &s.inner.fiber.id()).field("generation", &s.inner.generation).finish(); }
@@ -140,7 +153,7 @@ impl Context {
         scope: Scope::root(),
         isolate_id: 0,
         isolate_named: SmallArcMap::Empty,
-        intercept: None,
+        intercepts: SmallArcMap::Empty,
         meta: SmallArcMap::Empty,
       }),
     }
@@ -195,7 +208,7 @@ impl Context {
     self.isolate_cow(Cow::Owned(name.into()), realm)
   }
   pub fn intercept<S: Service>(&self, metadata: S::Metadata) -> Context {
-    self.map_inner(|i| i.intercept = Some(Arc::new(InterceptLink { parent: i.intercept.take(), name: Cow::Borrowed(S::NAME), value: Arc::new(metadata) })))
+    self.map_inner(|i| i.push_intercept(Cow::Borrowed(S::NAME), Arc::new(metadata)))
   }
   pub fn effect<F: FnOnce() -> Result<EffectOutput, CoreError>>(&self, setup: F, label: Option<&str>) -> Result<Disposable, CoreError> {
     self.fiber().effect_in_context(self, setup, label)
@@ -213,56 +226,42 @@ impl Context {
     self.inner.root.runtime.wait_until(&self.inner.root.runtime.idle, || self.inner.root.runtime.active.load(Ordering::Acquire) == 0).await;
   }
   #[inline]
-  pub(super) fn with_intercepts<M: Clone + Default + Send + Sync + 'static, R>(&self, name: &str, leading: Option<M>, f: impl FnOnce(&[M]) -> R) -> R {
-    let mut cur = self.inner.intercept.as_deref();
-    if cur.is_none() {
+  pub(super) fn with_intercepts<M: Clone + Send + Sync + 'static, R>(&self, name: &str, leading: Option<M>, f: impl FnOnce(&[M]) -> R) -> R {
+    let Some(head) = self.inner.intercepts.get(name) else {
       return match leading {
         Some(lead) => f(&[lead]),
         None => f(&[]),
       };
+    };
+    let Some(parent) = head.parent.as_deref() else {
+      return match (leading, head.value.downcast_ref::<M>()) {
+        (None, Some(m)) => f(std::slice::from_ref(m)),
+        (Some(lead), Some(m)) => f(&[lead, m.clone()]),
+        (Some(lead), None) => f(&[lead]),
+        (None, None) => f(&[]),
+      };
+    };
+    if parent.parent.is_none()
+      && let (Some(p), Some(h)) = (parent.value.downcast_ref::<M>(), head.value.downcast_ref::<M>())
+    {
+      return match leading {
+        None => f(&[p.clone(), h.clone()]),
+        Some(lead) => f(&[lead, p.clone(), h.clone()]),
+      };
     }
-    let mut buf: [M; 8] = std::array::from_fn(|_| M::default());
-    let mut idx = 8usize;
-    let mut overflow: Option<Vec<M>> = None;
+    let mut vals = Vec::with_capacity(head.depth + usize::from(leading.is_some()));
+    let mut cur = Some(head.as_ref());
     while let Some(node) = cur {
-      if node.name.as_ref() == name
-        && let Some(m) = node.value.downcast_ref::<M>()
-      {
-        if let Some(vec) = &mut overflow {
-          vec.push(m.clone());
-        } else if idx > 0 {
-          idx -= 1;
-          buf[idx] = m.clone();
-        } else {
-          let mut vec = Vec::with_capacity(16);
-          for slot in buf.iter().rev() {
-            vec.push(slot.clone());
-          }
-          vec.push(m.clone());
-          overflow = Some(vec);
-        }
+      if let Some(m) = node.value.downcast_ref::<M>() {
+        vals.push(m.clone());
       }
       cur = node.parent.as_deref();
     }
-    if let Some(mut vec) = overflow {
-      if let Some(lead) = leading {
-        vec.push(lead);
-      }
-      vec.reverse();
-      return f(&vec);
-    }
     if let Some(lead) = leading {
-      if idx > 0 {
-        idx -= 1;
-        buf[idx] = lead;
-        return f(&buf[idx..]);
-      }
-      let mut vec = Vec::with_capacity(9);
-      vec.push(lead);
-      vec.extend(buf);
-      return f(&vec);
+      vals.push(lead);
     }
-    f(&buf[idx..])
+    vals.reverse();
+    f(&vals)
   }
   pub fn isolate_named_batch<I: IntoIterator<Item = (N, Option<RealmId>)>, N: Into<String>>(&self, entries: I) -> Context {
     let mut it = entries.into_iter().peekable();
@@ -284,6 +283,6 @@ impl Context {
     if it.peek().is_none() {
       return self.clone();
     }
-    self.map_inner(|i| it.for_each(|(n, value)| i.intercept = Some(Arc::new(InterceptLink { parent: i.intercept.take(), name: Cow::Owned(n.into()), value }))))
+    self.map_inner(|i| it.for_each(|(n, value)| i.push_intercept(Cow::Owned(n.into()), value)))
   }
 }

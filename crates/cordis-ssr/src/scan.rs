@@ -1110,10 +1110,6 @@ fn scan_html_data<T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize,
           };
           if broke_out {
             ns.pop_foreign();
-          } else if !self_closing && tag.eq_ignore_ascii_case("script") {
-            let (_, close_end) = find_raw_tag_close(&src[after_open..], tag)?;
-            i = after_open + close_end;
-            continue;
           } else {
             let attr_matched = pending == TagPending::MathAnnotationXml && is_html_annotation_xml(attrs);
             ns.apply_ns_pending(pending, self_closing, attr_matched);
@@ -1176,32 +1172,53 @@ pub(crate) fn find_doctype_end(s: &str) -> usize {
   }
 }
 
-/// Finds the first real `</head>` closing tag in HTML data context, skipping HTML comments,
-/// markup declarations, quoted attribute values, and rawtext/RCDATA elements (`<script>`, `<style>`,
-/// `<textarea>`, `<title>`, `<xmp>`, `<iframe>`, `<noembed>`, `<noframes>`, `<noscript>`, `<plaintext>`).
+#[derive(Default, Clone, Copy)]
+pub(crate) struct DocMarkers {
+  pub head_close: Option<usize>,
+  pub html_span: Option<TagAttrSpan>,
+  pub body_span: Option<TagAttrSpan>,
+}
+
+/// Scans only the prefix up to the first real `<body>` open tag (or earlier once all requested
+/// markers are found), returning the byte positions of `</head>`, `<html>` attrs, and `<body>` attrs.
+pub(crate) fn find_doc_markers(s: &str, want_head: bool, want_html: bool, want_body: bool) -> DocMarkers {
+  let mut m = DocMarkers::default();
+  if !want_head && !want_html && !want_body {
+    return m;
+  }
+  let _ = scan_html_data(s, |is_open, tag, pos, attr_start, attr_end| {
+    let flags = TagFlags::classify(tag);
+    if is_open {
+      if want_html && m.html_span.is_none() && flags.is_html() {
+        m.html_span = Some((attr_start, attr_end));
+      } else if flags.is_body() {
+        if want_body && m.body_span.is_none() {
+          m.body_span = Some((attr_start, attr_end));
+        }
+        return Some(());
+      }
+    } else if want_head && m.head_close.is_none() && flags.is_head() {
+      m.head_close = Some(pos);
+    }
+    if (!want_head || m.head_close.is_some()) && (!want_html || m.html_span.is_some()) && (!want_body || m.body_span.is_some()) {
+      return Some(());
+    }
+    None
+  });
+  m
+}
+
+/// Finds the first real `</head>` closing tag in HTML data context, stopping at the first real
+/// `<body>` open tag to avoid scanning large body payloads when `</head>` is absent.
 pub(crate) fn find_head_close(s: &str) -> Option<usize> {
-  scan_html_data(s, |is_open, tag, pos, _, _| (!is_open && TagFlags::classify(tag).is_head()).then_some(pos))
+  find_doc_markers(s, true, false, false).head_close
 }
 
 /// Finds the attribute spans `(attr_start, attr_end)` of the first real `<html>` and `<body>`
 /// opening tags in HTML data context.
 pub(crate) fn find_root_open_tags(s: &str, want_html: bool, want_body: bool) -> (Option<TagAttrSpan>, Option<TagAttrSpan>) {
-  let (mut html_span, mut body_span) = (None, None);
-  let _ = scan_html_data(s, |is_open, tag, _, attr_start, attr_end| {
-    if is_open {
-      let flags = TagFlags::classify(tag);
-      if want_html && html_span.is_none() && flags.is_html() {
-        html_span = Some((attr_start, attr_end));
-      } else if want_body && body_span.is_none() && flags.is_body() {
-        body_span = Some((attr_start, attr_end));
-      }
-      if (!want_html || html_span.is_some()) && (!want_body || body_span.is_some()) {
-        return Some(());
-      }
-    }
-    None
-  });
-  (html_span, body_span)
+  let m = find_doc_markers(s, false, want_html, want_body);
+  (m.html_span, m.body_span)
 }
 
 pub(crate) fn for_each_html_attr<'a>(s: &'a str, mut f: impl FnMut(&'a str, Option<&'a str>) -> bool) -> bool {

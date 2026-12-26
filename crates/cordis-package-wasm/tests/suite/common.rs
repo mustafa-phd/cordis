@@ -634,6 +634,23 @@ pub fn wasi_get_request(authority: &str, path: &str) -> cordis_package_wasm::Was
 }
 
 #[cfg(feature = "wasi-http")]
+#[allow(dead_code)]
+pub fn wasi_streaming_request(
+  method: &str, path: &str, body: cordis_http::BoxByteStream, max_body_bytes: usize, between_bytes_timeout: Option<std::time::Duration>,
+) -> cordis_package_wasm::WasiHttpStreamingIncomingRequest {
+  cordis_package_wasm::WasiHttpStreamingIncomingRequest {
+    method: method.to_owned(),
+    scheme: Some("http".to_owned()),
+    authority: Some("localhost".to_owned()),
+    path_with_query: Some(path.to_owned()),
+    headers: Vec::new(),
+    body,
+    max_body_bytes,
+    between_bytes_timeout,
+  }
+}
+
+#[cfg(feature = "wasi-http")]
 #[allow(unused_imports)]
 pub use common_wat::{WASI_HTTP_TYPES_IMPORT_DECL, WasiHttpWatSpec, build_wasi_http_responder_wasm, compile_wasi_http_component};
 

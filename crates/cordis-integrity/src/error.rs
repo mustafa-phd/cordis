@@ -125,13 +125,8 @@ pub(crate) fn ser_err(e: impl fmt::Display) -> IntegrityError {
 }
 
 #[cfg(feature = "pqc")]
-pub(crate) fn version_err(actual: u16, expected: u16, label: &str) -> IntegrityError {
-  IntegrityError::Serialization(alloc::format!("unsupported {label} version {actual} (expected {expected})"))
-}
-
-#[cfg(feature = "pqc")]
 pub(crate) fn check_version(actual: u16, expected: u16, label: &str) -> Result<(), IntegrityError> {
-  (actual == expected).then_some(()).ok_or_else(|| version_err(actual, expected, label))
+  (actual == expected).then_some(()).ok_or_else(|| IntegrityError::Serialization(alloc::format!("unsupported {label} version {actual} (expected {expected})")))
 }
 
 pub(crate) fn de_bounded_seq<'de, T: serde::Deserialize<'de>, D: serde::Deserializer<'de>>(d: D, max: usize, kind: &'static str) -> Result<alloc::vec::Vec<T>, D::Error> {

@@ -11,7 +11,7 @@ use std::task::{Context, Poll};
 use cordis_core::lock;
 use cordis_integrity::{Blake3Hash, InlineMap};
 use cordis_ssr::{
-  ErrorMode, Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, TemplateValue, find_byte, fragment, h, is_blocked_fragment_id, is_dom_id_attr, is_event_handler_attr,
+  ErrorMode, FALLBACK, Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, TemplateValue, find_byte, fragment, h, is_blocked_fragment_id, is_dom_id_attr, is_event_handler_attr,
   is_reserved_cordis_attr, is_srcdoc_attr, is_srcset_attr, is_url_attr, raw, render_stream_with_options, render_to_string_with_options, try_suspense_with_fallback, visit_sanitized_srcset_attr,
   visit_sanitized_url_attr, write_escaped_attr, write_escaped_text,
 };
@@ -1846,7 +1846,9 @@ async fn poll_single_async_slot(prod: AsyncSlotProducer, cancel: Option<&Arc<Ato
       (Some(a), Some(b)) => Some(a.min(b)),
       (a, b) => a.or(b),
     };
-    if let Some(dur) = timeout {
+    if let Some(dur) = timeout
+      && tokio::runtime::Handle::try_current().is_ok()
+    {
       let mut sleep = std::pin::pin!(tokio::time::sleep(dur));
       return std::future::poll_fn(|cx| match poll_cancellable(cancel, None, || fut.as_mut().poll(cx)) {
         Err(err) => Poll::Ready(Err(err)),
@@ -1895,7 +1897,7 @@ pub async fn render_to_string_async(tpl: &CompiledTemplate, props: &HashMap<Stri
         Err(err) if matches!(err, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }) => return Err(err),
         Err(err) => match ctx.options.error_mode {
           ErrorMode::Strict => return Err(err),
-          ErrorMode::Fallback => fb.map_or_else(String::new, |s| s.to_string()),
+          ErrorMode::Fallback => fb.filter(|f| !f.is_empty()).map_or_else(|| FALLBACK.to_owned(), |s| s.to_string()),
         },
       }
     } else {

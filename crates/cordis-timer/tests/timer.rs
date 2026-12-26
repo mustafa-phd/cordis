@@ -5048,3 +5048,168 @@ async fn wait_idle_and_drain_clean_completion_and_timeout() {
 
   root.fiber().dispose().await.unwrap();
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn wall_clock_drift_start_at_ms_and_end_at_only_relative_timers() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  // 1. Backward wall-clock step must NOT stall relative Every/After jobs that only set end_at_ms.
+  let now_ms = clock_now_ms(&root, &timer);
+  let (tx_ev, mut rx_ev) = mpsc::unbounded_channel::<()>();
+  let h_ev = timer
+    .schedule_in(&root, TimerSchedule::Every(Duration::from_secs(5)), JobOptions::new().with_end_at_ms(now_ms + 300_000), move || {
+      let tx = tx_ev.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    })
+    .unwrap();
+  let (tx_af, mut rx_af) = mpsc::unbounded_channel::<()>();
+  let h_af = timer
+    .schedule_in(&root, TimerSchedule::After(Duration::from_secs(5)), JobOptions::new().with_end_at_ms(now_ms + 300_000), move || {
+      let tx = tx_af.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    })
+    .unwrap();
+
+  let before_next = h_ev.next_run().expect("next_run before backward shift");
+  // Step wall clock backward by 1 hour; trigger a quick wake so driver runs realign_wall_clock_jobs.
+  timer.__test_shift_wall_clock_ms(-3_600_000);
+  let (tx_poke, mut rx_poke) = mpsc::unbounded_channel::<()>();
+  let _poke = timer.after_in(&root, Duration::from_secs(1), async move {
+    let _ = tx_poke.send(());
+  });
+  tokio::time::advance(Duration::from_secs(1)).await;
+  recv_tick(&mut rx_poke, "poke after backward shift").await;
+
+  let after_next = h_ev.next_run().expect("next_run after backward shift");
+  assert!(after_next < before_next - 3_500_000, "next_run must reflect shifted UTC wall clock (before={before_next}, after={after_next})");
+
+  // Advancing the remaining 4s must fire both relative timers on schedule (NOT stalled by 1 hour).
+  tokio::time::advance(Duration::from_secs(4)).await;
+  recv_tick(&mut rx_ev, "end_at-only Every after backward shift").await;
+  recv_tick(&mut rx_af, "end_at-only After after backward shift").await;
+  assert_eq!(h_ev.runs(), 1);
+  assert_eq!(h_af.runs(), 1);
+  h_ev.cancel();
+
+  // 2. Forward wall-clock step unlocks a start_at_ms-gated job within the 60s wall-clock chunk cap.
+  let base_ms = clock_now_ms(&root, &timer);
+  let (tx_fwd, mut rx_fwd) = mpsc::unbounded_channel::<()>();
+  let h_fwd = timer
+    .schedule_in(&root, TimerSchedule::After(Duration::ZERO), JobOptions::new().with_start_at_ms(base_ms + 600_000), move || {
+      let tx = tx_fwd.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    })
+    .unwrap();
+  timer.__test_shift_wall_clock_ms(600_000);
+  tokio::time::advance(Duration::from_secs(60)).await;
+  recv_tick(&mut rx_fwd, "start_at_ms forward wall-clock unlock").await;
+  assert_eq!(h_fwd.runs(), 1);
+
+  // 3. Backward wall-clock step delays a start_at_ms-gated job until wall clock reaches start_at_ms.
+  let base2_ms = clock_now_ms(&root, &timer);
+  let (tx_bwd, mut rx_bwd) = mpsc::unbounded_channel::<()>();
+  let h_bwd = timer
+    .schedule_in(&root, TimerSchedule::After(Duration::ZERO), JobOptions::new().with_start_at_ms(base2_ms + 30_000), move || {
+      let tx = tx_bwd.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    })
+    .unwrap();
+  timer.__test_shift_wall_clock_ms(-20_000);
+  tokio::time::advance(Duration::from_secs(30)).await;
+  tokio::task::yield_now().await;
+  assert_eq!(rx_bwd.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+  assert_eq!(h_bwd.runs(), 0);
+  tokio::time::advance(Duration::from_secs(20)).await;
+  recv_tick(&mut rx_bwd, "start_at_ms backward wall-clock delayed fire").await;
+  assert_eq!(h_bwd.runs(), 1);
+
+  assert_eq!(timer.active_count(), 0);
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn wall_clock_drift_cron_misfire_policies_on_forward_step() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  let (tx_skip, mut rx_skip) = mpsc::unbounded_channel::<()>();
+  let h_skip = timer
+    .schedule_in(&root, TimerSchedule::Cron(CronSchedule::parse("0 * * * * *").unwrap()), JobOptions::new().with_misfire(MisfirePolicy::Skip), move || {
+      let tx = tx_skip.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    })
+    .unwrap();
+
+  let (tx_burst, mut rx_burst) = mpsc::unbounded_channel::<()>();
+  let h_burst = timer
+    .schedule_in(&root, TimerSchedule::Cron(CronSchedule::parse("0 * * * * *").unwrap()), JobOptions::new().with_misfire(MisfirePolicy::Burst).with_max_runs(3), move || {
+      let tx = tx_burst.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    })
+    .unwrap();
+
+  // Jump wall clock forward by 3 minutes; advance 1s via a poke timer to trigger immediate resync.
+  timer.__test_shift_wall_clock_ms(180_000);
+  let (tx_poke, mut rx_poke) = mpsc::unbounded_channel::<()>();
+  let _poke = timer.after_in(&root, Duration::from_secs(1), async move {
+    let _ = tx_poke.send(());
+  });
+  tokio::time::advance(Duration::from_secs(1)).await;
+  recv_tick(&mut rx_poke, "misfire resync poke").await;
+
+  // Skip policy fires once and schedules next strictly after shifted wall clock.
+  recv_tick(&mut rx_skip, "cron Skip after forward jump").await;
+  assert_eq!(rx_skip.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+  assert_eq!(h_skip.runs(), 1);
+
+  // Burst policy catches up all 3 missed minute ticks without advancing virtual time further.
+  for i in 0..3 {
+    recv_tick(&mut rx_burst, &format!("cron Burst catch-up tick {i}")).await;
+  }
+  assert_eq!(h_burst.runs(), 3);
+  yield_until(|| !h_burst.is_active(), "burst cron completion").await;
+
+  h_skip.cancel();
+  assert_eq!(timer.active_count(), 0);
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wall_clock_drift_real_runtime_resync_without_sleep_polling() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  let (tx, mut rx) = mpsc::unbounded_channel::<()>();
+  let h = timer.cron_in(&root, CronSchedule::parse("0 * * * * *").unwrap(), move || {
+    let tx = tx.clone();
+    async move {
+      let _ = tx.send(());
+    }
+  });
+
+  // Shift UTC wall clock forward by 2 minutes on a real (non-paused) runtime, then wake driver via a zero-delay timer.
+  timer.__test_shift_wall_clock_ms(120_000);
+  let _wake = timer.after_in(&root, Duration::ZERO, async {});
+
+  recv_tick(&mut rx, "real-runtime cron fired immediately after forward wall-clock shift").await;
+  assert_eq!(h.runs(), 1);
+
+  h.cancel();
+  root.fiber().dispose().await.unwrap();
+}

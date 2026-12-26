@@ -938,6 +938,11 @@ fn is_wall_clock_after(body: &JobBody, opts: Option<&JobOptions>) -> bool {
 }
 
 #[inline]
+fn is_wall_clock_repeat(body: &JobBody, opts: Option<&JobOptions>) -> bool {
+  matches!(body, JobBody::Repeat(rb) if rb.spec.is_wall_clock(opts))
+}
+
+#[inline]
 fn list_link_head(slots: &mut [Slot], head: &mut u32, slot: u32, set_prev: impl FnOnce(&mut JobRecord, u32)) -> u32 {
   let old_head = *head;
   *head = slot;
@@ -1008,16 +1013,22 @@ struct FiberEntry {
   sub: FiberSubCell,
 }
 
+struct GroupEntry {
+  head: u32,
+  len: usize,
+}
+
 struct ShardInner {
   slots: Vec<Slot>,
   free_head: u32,
   active_head: u32,
   active_len: usize,
   wall_clock_after_jobs: usize,
+  wall_clock_repeat_jobs: usize,
   applied_drift_ms: i64,
   overflow_slots: FastMap<u64, usize>,
   fibers: FastMap<FiberKey, FiberEntry>,
-  groups: FastMap<Arc<str>, u32>,
+  groups: FastMap<Arc<str>, GroupEntry>,
   heap: TimerHeap,
   immediate_triggers: VecDeque<u64>,
   active_driver: Option<u64>,
@@ -1034,6 +1045,7 @@ impl Default for ShardInner {
       active_head: NONE_SLOT,
       active_len: 0,
       wall_clock_after_jobs: 0,
+      wall_clock_repeat_jobs: 0,
       applied_drift_ms: 0,
       overflow_slots: FastMap::default(),
       fibers: FastMap::default(),
@@ -1420,9 +1432,13 @@ impl ShardInner {
       && let Some(ref g) = ex.group
     {
       match self.groups.entry(Arc::clone(g)) {
-        std::collections::hash_map::Entry::Occupied(mut e) => list_link_head(&mut self.slots, e.get_mut(), slot as u32, |r, v| r.group_prev = v),
+        std::collections::hash_map::Entry::Occupied(mut e) => {
+          let entry = e.get_mut();
+          entry.len += 1;
+          list_link_head(&mut self.slots, &mut entry.head, slot as u32, |r, v| r.group_prev = v)
+        }
         std::collections::hash_map::Entry::Vacant(e) => {
-          e.insert(slot as u32);
+          e.insert(GroupEntry { head: slot as u32, len: 1 });
           shard.group_count.fetch_add(1, Ordering::AcqRel);
           NONE_SLOT
         }
@@ -1434,6 +1450,8 @@ impl ShardInner {
     let old_active = list_link_head(&mut self.slots, &mut self.active_head, slot as u32, |r, v| r.active_prev = v);
     if is_wall_clock_after(&body, state.opts()) {
       self.wall_clock_after_jobs += 1;
+    } else if is_wall_clock_repeat(&body, state.opts()) {
+      self.wall_clock_repeat_jobs += 1;
     }
 
     let record = JobRecord {
@@ -1480,12 +1498,19 @@ impl ShardInner {
     shard.live_slots.store(self.active_len, Ordering::Release);
     if is_wall_clock_after(&record.body, record.state.opts()) {
       self.wall_clock_after_jobs -= 1;
+    } else if is_wall_clock_repeat(&record.body, record.state.opts()) {
+      self.wall_clock_repeat_jobs -= 1;
     }
     if slot >= SLOT_MASK as usize {
       self.overflow_slots.remove(&record.state.id);
     }
     if unlink_group && let Some(group) = record.state.group() {
-      let empty = list_unlink(&mut self.slots, slot as u32, record.group_prev, record.group_next, self.groups.get_mut(group), |r, v| r.group_prev = v, |r, v| r.group_next = v);
+      let empty = if let Some(entry) = self.groups.get_mut(group) {
+        entry.len = entry.len.saturating_sub(1);
+        list_unlink(&mut self.slots, slot as u32, record.group_prev, record.group_next, Some(&mut entry.head), |r, v| r.group_prev = v, |r, v| r.group_next = v)
+      } else {
+        false
+      };
       if empty {
         self.groups.remove(group);
         shard.group_count.fetch_sub(1, Ordering::AcqRel);
@@ -1537,8 +1562,8 @@ impl ShardInner {
     }
   }
 
-  fn realign_wall_clock_after_jobs(&mut self, now: Instant, now_ms: i64) {
-    if self.wall_clock_after_jobs == 0 {
+  fn realign_wall_clock_jobs(&mut self, clock: &VirtualClock, now: Instant, now_ms: i64) {
+    if self.wall_clock_after_jobs == 0 && self.wall_clock_repeat_jobs == 0 {
       return;
     }
     let mut cur = self.active_head;
@@ -1549,18 +1574,48 @@ impl ShardInner {
         _ => break,
       };
       let realign = match self.slots.get_mut(slot) {
-        Some(Slot::Occupied(j))
-          if matches!(j.body, JobBody::After(_))
-            && j.state.is_active()
-            && !j.state.is_paused()
-            && !j.state.has_flag(FLAG_RUNNING)
-            && j.state.opts().is_some_and(|o| o.start_at_ms.is_some() || o.end_at_ms.is_some()) =>
-        {
-          load_ts(&j.state.next_run_ms).map(|target| {
-            let delay = if !j.state.is_within_end_at(now_ms) { Duration::ZERO } else { Duration::from_millis(target.saturating_sub(now_ms).max(0) as u64) };
-            set_job_chunk(j, now, delay)
-          })
-        }
+        Some(Slot::Occupied(j)) if j.state.is_active() && !j.state.is_paused() && !j.state.has_flag(FLAG_RUNNING) => match &j.body {
+          JobBody::After(_) => {
+            let opts = j.state.opts();
+            let start_at = opts.and_then(|o| o.start_at_ms);
+            let has_end = opts.is_some_and(|o| o.end_at_ms.is_some());
+            if has_end && !j.state.is_within_end_at(now_ms) {
+              Some(set_job_chunk(j, now, Duration::ZERO))
+            } else if let Some(start) = start_at
+              && let Some(target) = load_ts(&j.state.next_run_ms)
+              && (now_ms < start || target == start)
+            {
+              let target_ms = target.max(start);
+              let delay = Duration::from_millis(target_ms.saturating_sub(now_ms).max(0) as u64);
+              Some(set_job_chunk(j, now, delay))
+            } else if has_end {
+              let heap_rem = if j.heap_idx != NONE_SLOT { self.heap.deadlines[j.heap_idx as usize].saturating_duration_since(now) } else { Duration::ZERO };
+              let rem_dl = heap_rem.saturating_add(j.remaining);
+              let updated_next = delay_to_ms(rem_dl).and_then(|ms| now_ms.checked_add(ms));
+              j.state.set_next_run_ms(updated_next);
+              None
+            } else {
+              None
+            }
+          }
+          JobBody::Repeat(rb) if rb.spec.is_wall_clock(j.state.opts()) => {
+            if matches!(rb.spec, RepeatSpec::Every { .. }) {
+              let opts = j.state.opts();
+              let start_at = opts.and_then(|o| o.start_at_ms);
+              let has_end = opts.is_some_and(|o| o.end_at_ms.is_some());
+              let waiting_start = start_at.is_some_and(|s| now_ms < s || load_ts(&j.state.next_run_ms) == Some(s));
+              if has_end && j.state.is_within_end_at(now_ms) && !waiting_start {
+                let chunk_rem = rb.ctrl.load_deadline(clock).map_or(Duration::ZERO, |dl| dl.saturating_duration_since(now));
+                let rem_dl = chunk_rem.saturating_add(j.remaining);
+                let updated_next = delay_to_ms(rem_dl).and_then(|ms| now_ms.checked_add(ms));
+                j.state.set_next_run_ms(updated_next);
+              }
+            }
+            rb.ctrl.notify.notify_one();
+            None
+          }
+          _ => None,
+        },
         _ => None,
       };
       if let Some((h_idx, dl)) = realign {
@@ -2581,9 +2636,10 @@ impl Scheduler {
         continue;
       }
       let cancelled = self.run_drained_shard(shard_idx, |shard, inner| {
-        let Some(head) = inner.groups.remove(group) else {
+        let Some(entry) = inner.groups.remove(group) else {
           return (0usize, (), None, false);
         };
+        let head = entry.head;
         shard.group_count.fetch_sub(1, Ordering::AcqRel);
         let (mut uncount_total, mut marked, mut first_heap, mut cur) = (0usize, 0usize, NONE_SLOT, head);
         let start_len = all_evicted.len();
@@ -2700,7 +2756,7 @@ impl Scheduler {
       }
       let (count, should_notify) = {
         let mut inner = lock(&shard.inner);
-        let Some(mut cur) = inner.groups.get(group).copied() else {
+        let Some(mut cur) = inner.groups.get(group).map(|e| e.head) else {
           continue;
         };
         let (mut count, mut any_top) = (0usize, false);
@@ -2795,7 +2851,7 @@ impl Scheduler {
       }
       let (count, spawn_driver, should_notify) = {
         let mut inner = lock(&shard.inner);
-        let Some(mut cur) = inner.groups.get(group).copied() else {
+        let Some(mut cur) = inner.groups.get(group).map(|e| e.head) else {
           continue;
         };
         let (mut count, mut spawn_driver, mut should_notify) = (0usize, None, false);
@@ -2839,6 +2895,7 @@ impl Scheduler {
       return Err(ScheduleError::UnsupportedReschedule);
     }
     let is_after = matches!(job.body, JobBody::After(_));
+    let was_wall_clock_repeat = is_wall_clock_repeat(&job.body, job.state.opts());
     let (next_sched, paused_rem) = match (&mut job.body, schedule) {
       (JobBody::After(fut), TimerSchedule::After(delay)) => {
         if fut.is_none() || flags & FLAG_RUNNING != 0 || job.trigger_queued {
@@ -2865,6 +2922,7 @@ impl Scheduler {
       }
       _ => return Err(ScheduleError::UnsupportedReschedule),
     };
+    let is_now_wall_clock_repeat = is_wall_clock_repeat(&job.body, job.state.opts());
 
     job.trigger_queued = false;
     if let JobBody::Repeat(rb) = &mut job.body {
@@ -2887,10 +2945,20 @@ impl Scheduler {
         rb.ctrl.set_deadline(&self.clock, None);
         rb.ctrl.signal_change();
       }
+      if !was_wall_clock_repeat && is_now_wall_clock_repeat {
+        inner.wall_clock_repeat_jobs += 1;
+      } else if was_wall_clock_repeat && !is_now_wall_clock_repeat {
+        inner.wall_clock_repeat_jobs -= 1;
+      }
       return Ok((None, false, None));
     }
     job.remaining = Duration::ZERO;
     job.has_paused_rem = false;
+    if !was_wall_clock_repeat && is_now_wall_clock_repeat {
+      inner.wall_clock_repeat_jobs += 1;
+    } else if was_wall_clock_repeat && !is_now_wall_clock_repeat {
+      inner.wall_clock_repeat_jobs -= 1;
+    }
     if is_after {
       let delay = match next_sched {
         NextSchedule::Delay { delay, .. } => delay,
@@ -3545,20 +3613,43 @@ where
         let (nms, drift) = sched.clock.resync_now_ms_at(now);
         if drift != local_drift_ms {
           local_drift_ms = drift;
-          let target_opt = match &spec {
-            RepeatSpec::Cron(cs) if cs.next_target_ms != NONE_TS => Some(cs.next_target_ms),
-            RepeatSpec::Every { .. } => load_ts(&state.next_run_ms),
-            _ => None,
-          };
-          if let Some(target) = target_opt {
-            let delay = if !state.is_within_end_at(nms) { Duration::ZERO } else { Duration::from_millis(target.saturating_sub(nms).max(0) as u64) };
-            let (dl, rem) = split_sleep_chunk(now, delay);
-            chunk_deadline = dl;
-            extra_remaining = rem;
-            if matches!(spec, RepeatSpec::Every { .. }) {
-              logical_deadline = if delay <= MAX_SLEEP_CHUNK { dl } else { now.checked_add(delay) };
+          match &spec {
+            RepeatSpec::Cron(cs) if cs.next_target_ms != NONE_TS => {
+              let delay = if !state.is_within_end_at(nms) { Duration::ZERO } else { Duration::from_millis(cs.next_target_ms.saturating_sub(nms).max(0) as u64) };
+              let (dl, rem) = split_sleep_chunk(now, delay);
+              chunk_deadline = dl;
+              extra_remaining = rem;
+              ctrl.set_deadline(&sched.clock, chunk_deadline);
             }
-            ctrl.set_deadline(&sched.clock, chunk_deadline);
+            RepeatSpec::Every { .. } => {
+              let opts = state.opts();
+              let start_at = opts.and_then(|o| o.start_at_ms);
+              let has_end = opts.is_some_and(|o| o.end_at_ms.is_some());
+              if has_end && !state.is_within_end_at(nms) {
+                let (dl, rem) = split_sleep_chunk(now, Duration::ZERO);
+                chunk_deadline = dl;
+                extra_remaining = rem;
+                logical_deadline = dl;
+                ctrl.set_deadline(&sched.clock, chunk_deadline);
+              } else if let Some(start) = start_at
+                && let Some(target) = load_ts(&state.next_run_ms)
+                && (nms < start || target == start)
+              {
+                let target_ms = target.max(start);
+                let delay = Duration::from_millis(target_ms.saturating_sub(nms).max(0) as u64);
+                let (dl, rem) = split_sleep_chunk(now, delay);
+                chunk_deadline = dl;
+                extra_remaining = rem;
+                logical_deadline = if delay <= MAX_SLEEP_CHUNK { dl } else { now.checked_add(delay) };
+                ctrl.set_deadline(&sched.clock, chunk_deadline);
+              } else if has_end {
+                let chunk_rem = chunk_deadline.map_or(Duration::ZERO, |dl| dl.saturating_duration_since(now));
+                let rem_dl = chunk_rem.saturating_add(extra_remaining);
+                let updated_next = delay_to_ms(rem_dl).and_then(|ms| nms.checked_add(ms));
+                state.set_next_run_ms(updated_next);
+              }
+            }
+            _ => {}
           }
         }
         nms
@@ -3856,7 +3947,7 @@ async fn driver_loop(mut guard: DriverDropGuard) {
       let (now_ms, drift_ms) = sched.clock.resync_now_ms_at(now);
       if drift_ms != inner.applied_drift_ms {
         inner.applied_drift_ms = drift_ms;
-        inner.realign_wall_clock_after_jobs(now, now_ms);
+        inner.realign_wall_clock_jobs(&sched.clock, now, now_ms);
       }
 
       let next = if shard.draining.load(Ordering::Acquire) {
@@ -4169,8 +4260,9 @@ impl TimerService {
         continue;
       }
       let inner = lock(&shard.inner);
-      if let Some(&head) = inner.groups.get(group) {
-        collect_active_list_into(&mut out, &inner.slots, head, |j| j.group_next);
+      if let Some(entry) = inner.groups.get(group) {
+        out.reserve(entry.len);
+        collect_active_list_into(&mut out, &inner.slots, entry.head, |j| j.group_next);
       }
     }
     finalize_job_list(out)

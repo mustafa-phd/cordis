@@ -115,7 +115,7 @@ pub enum GroupAction {
 priv_structs! {
   #[derive(Clone)] pub struct Group { ctx: Context, spawner: SpecSpawner, state: Arc<Mutex<GroupState>> }
   #[derive(Clone, Default)] pub struct ComponentMap { entries: Arc<Mutex<HashMap<String, CoreComponent>>> }
-  #[derive(Clone)] struct SpecRuntimeEnv { components: ComponentMap, global_realms: GlobalRealmMap, wasm: WasmSpawnerState }
+  #[derive(Clone)] struct SpecRuntimeEnv { components: ComponentMap, global_realms: GlobalRealmMap, wasm: WasmSpawnerState, group_path: Vec<String> }
   struct StagedReconcile { effective_tree: Vec<ConfigValue>, actions: Vec<GroupAction> }
   pub(crate) struct PreloadedInclude { digest: Blake3Hash, pub(crate) effective_tree: Vec<ConfigValue> }
   #[derive(Clone)] pub struct Include { state: Arc<IncludeState> }
@@ -350,7 +350,12 @@ pub fn merge_component_inject(comp: &Inject, decl: Inject) -> Inject {
   comp.names().into_iter().fold(decl, |m, n| if m.contains(&n) { m } else { m.with_name(n) })
 }
 pub fn build_spec_spawner(components: ComponentMap) -> SpecSpawner {
-  build_spec_spawner_from_env(SpecRuntimeEnv { components, global_realms: Arc::new(Mutex::new(HashMap::new())), wasm: WasmSpawnerState::new(None, None, Arc::new(HashMap::new())) })
+  build_spec_spawner_from_env(SpecRuntimeEnv {
+    components,
+    global_realms: Arc::new(Mutex::new(HashMap::new())),
+    wasm: WasmSpawnerState::new(None, None, Arc::new(HashMap::new())),
+    group_path: Vec::new(),
+  })
 }
 // ── Include hot-reload engine ───────────────────────────────────────────────
 impl Default for IncludeConfig {
@@ -381,7 +386,7 @@ impl Drop for WatchGuard {
     }
   }
 }
-type PrevalidatedWasmMap = HashMap<(Option<String>, String), (std::path::PathBuf, cordis_package_wasm::WasmPluginManifest)>;
+type PrevalidatedWasmMap = HashMap<(Vec<String>, Option<String>, String), (std::path::PathBuf, cordis_package_wasm::WasmPluginManifest)>;
 impl IncludeInner {
   fn commit_prepared(&mut self, revision: u64, prepared: PrevalidatedWasmMap, staged: StagedReconcile, url: &str, digest: Option<Blake3Hash>) -> Result<u64, IncludeError> {
     let target_rev = revision.wrapping_add(1);
@@ -508,7 +513,7 @@ impl Include {
         (l, _) => l,
       };
       let wasm = WasmSpawnerState::new(loader, base_dir, Arc::new(config.wasm_manifests)).with_cli_inject(config.wasm_inject).with_verified_boot(verified_boot);
-      let env = SpecRuntimeEnv { components: components.clone(), global_realms, wasm: wasm.clone() };
+      let env = SpecRuntimeEnv { components: components.clone(), global_realms, wasm: wasm.clone(), group_path: Vec::new() };
       (wasm, build_spec_spawner_from_env(env))
     };
     let env = config.env.unwrap_or_else(|| Arc::new(std::env::vars().collect()));
@@ -864,35 +869,57 @@ fn parse_decl_inject(decl: &ConfigValue) -> Result<Inject, CoreError> {
   Ok(inject)
 }
 
-fn apply_decl_isolates(base_ctx: &Context, decl: &ConfigValue, local_realms: &mut HashMap<String, RealmId>, global_realms: &GlobalRealmMap) -> Result<Context, CoreError> {
+enum IsolateTarget<'a> {
+  Local,
+  Global(&'a str),
+}
+
+fn parse_decl_isolates(decl: &ConfigValue) -> Result<Vec<(String, IsolateTarget<'_>)>, String> {
   let entries = match decl.get("isolate") {
-    None | Some(ConfigValue::Null) => return Ok(base_ctx.clone()),
+    None | Some(ConfigValue::Null) => return Ok(Vec::new()),
     Some(ConfigValue::Object(e)) => e,
-    Some(o) => return Err(crate::wasm_host::cerr(format!("isolate must be object, got {}", o.kind()))),
+    Some(o) => return Err(format!("isolate must be object, got {}", o.kind())),
   };
-  let mut batch = Vec::with_capacity(entries.len());
+  let mut out = Vec::with_capacity(entries.len());
   for (svc, raw_t) in entries {
     if svc.is_empty() {
       continue;
     }
-    let canon = normalize_service_alias(svc);
-    let id = match raw_t {
-      ConfigValue::Null | ConfigValue::Bool(false) => continue,
-      ConfigValue::Bool(true) => *local_realms.entry(canon.to_owned()).or_default(),
-      ConfigValue::String(l) if !l.trim().is_empty() => *lock(global_realms).entry((canon.to_owned(), l.clone())).or_default(),
-      ConfigValue::String(_) => return Err(crate::wasm_host::cerr(format!("isolate.{svc} label empty"))),
-      o => return Err(crate::wasm_host::cerr(format!("isolate.{svc} invalid: {}", o.kind()))),
+    let canon = normalize_service_alias(svc).to_owned();
+    match raw_t {
+      ConfigValue::Null | ConfigValue::Bool(false) => {}
+      ConfigValue::Bool(true) => out.push((canon, IsolateTarget::Local)),
+      ConfigValue::String(l) if !l.trim().is_empty() => out.push((canon, IsolateTarget::Global(l))),
+      ConfigValue::String(_) => return Err(format!("isolate.{svc} label empty")),
+      o => return Err(format!("isolate.{svc} invalid: {}", o.kind())),
+    }
+  }
+  Ok(out)
+}
+
+fn apply_decl_isolates(base_ctx: &Context, decl: &ConfigValue, local_realms: &mut HashMap<String, RealmId>, global_realms: &GlobalRealmMap) -> Result<Context, CoreError> {
+  let parsed = parse_decl_isolates(decl).map_err(crate::wasm_host::cerr)?;
+  if parsed.is_empty() {
+    return Ok(base_ctx.clone());
+  }
+  let mut batch = Vec::with_capacity(parsed.len());
+  for (canon, target) in parsed {
+    let id = match target {
+      IsolateTarget::Local => *local_realms.entry(canon.clone()).or_default(),
+      IsolateTarget::Global(l) => *lock(global_realms).entry((canon.clone(), l.to_owned())).or_default(),
     };
-    batch.push((canon.to_owned(), Some(id)));
+    batch.push((canon, Some(id)));
   }
   Ok(base_ctx.isolate_named_batch(batch))
 }
 
-fn apply_decl_intercepts(ctx: &Context, decl: &ConfigValue) -> Result<Context, CoreError> {
+type InterceptBatch = Vec<(String, Arc<dyn Any + Send + Sync>)>;
+
+fn parse_decl_intercepts(decl: &ConfigValue) -> Result<InterceptBatch, (&'static str, String)> {
   let entries = match decl.get("intercept") {
-    None | Some(ConfigValue::Null) => return Ok(ctx.clone()),
+    None | Some(ConfigValue::Null) => return Ok(Vec::new()),
     Some(ConfigValue::Object(e)) => e,
-    Some(o) => return Err(crate::wasm_host::cerr(format!("intercept must be object, got {}", o.kind()))),
+    Some(o) => return Err(("INVALID_CONFIG", format!("intercept must be object, got {}", o.kind()))),
   };
   let mut batch: Vec<(String, Arc<dyn Any + Send + Sync>)> = Vec::with_capacity(entries.len() * 2);
   for (svc, meta) in entries {
@@ -900,45 +927,31 @@ fn apply_decl_intercepts(ctx: &Context, decl: &ConfigValue) -> Result<Context, C
       continue;
     }
     if svc == Fs::NAME {
-      batch.push((Fs::NAME.to_owned(), Arc::new(parse_fs_intercept(meta)?)));
+      batch.push((Fs::NAME.to_owned(), Arc::new(parse_fs_intercept(meta).map_err(|e| ("INVALID_CONFIG", e.to_string()))?)));
     } else if svc == TEMPLATE_SERVICE_NAME || svc == "template" {
       #[cfg(feature = "template")]
-      batch.push((TEMPLATE_SERVICE_NAME.to_owned(), Arc::new(parse_template_intercept(meta)?)));
+      batch.push((TEMPLATE_SERVICE_NAME.to_owned(), Arc::new(parse_template_intercept(meta).map_err(|e| ("INVALID_CONFIG", e.to_string()))?)));
       #[cfg(not(feature = "template"))]
-      return Err(crate::wasm_host::cerr("built-in service `std:template` is not enabled in this build"));
+      return Err(("FEATURE_DISABLED", "built-in service `std:template` is not enabled in this build".into()));
     } else {
       batch.push((svc.clone(), Arc::new(meta.clone())));
       batch.push((svc.clone(), Arc::new(Some(meta.clone()))));
     }
   }
+  Ok(batch)
+}
+
+fn apply_decl_intercepts(ctx: &Context, decl: &ConfigValue) -> Result<Context, CoreError> {
+  let batch = parse_decl_intercepts(decl).map_err(|(_, msg)| crate::wasm_host::cerr(msg))?;
+  if batch.is_empty() {
+    return Ok(ctx.clone());
+  }
   Ok(ctx.intercept_named_batch(batch))
 }
 
 fn prevalidate_decl_fields(decl: &ConfigValue) -> Result<(), HostError> {
-  if let Some(iso) = decl.get("isolate").filter(|v| !matches!(v, ConfigValue::Null)) {
-    let entries = iso.as_object_ref().ok_or_else(|| HostError::new("INVALID_CONFIG", format!("isolate must be object, got {}", iso.kind())))?;
-    for (svc, raw_t) in entries.iter().filter(|(s, _)| !s.is_empty()) {
-      match raw_t {
-        ConfigValue::Null | ConfigValue::Bool(_) => {}
-        ConfigValue::String(l) if !l.trim().is_empty() => {}
-        ConfigValue::String(_) => return Err(HostError::new("INVALID_CONFIG", format!("isolate.{svc} label empty"))),
-        o => return Err(HostError::new("INVALID_CONFIG", format!("isolate.{svc} invalid: {}", o.kind()))),
-      }
-    }
-  }
-  if let Some(inter) = decl.get("intercept").filter(|v| !matches!(v, ConfigValue::Null)) {
-    let entries = inter.as_object_ref().ok_or_else(|| HostError::new("INVALID_CONFIG", format!("intercept must be object, got {}", inter.kind())))?;
-    for (svc, meta) in entries.iter().filter(|(s, m)| !s.is_empty() && !matches!(m, ConfigValue::Null)) {
-      if svc == Fs::NAME {
-        parse_fs_intercept(meta).map_err(|e| HostError::new("INVALID_CONFIG", e.to_string()))?;
-      } else if svc == TEMPLATE_SERVICE_NAME || svc == "template" {
-        #[cfg(feature = "template")]
-        parse_template_intercept(meta).map_err(|e| HostError::new("INVALID_CONFIG", e.to_string()))?;
-        #[cfg(not(feature = "template"))]
-        return Err(HostError::new("FEATURE_DISABLED", "built-in service `std:template` is not enabled in this build"));
-      }
-    }
-  }
+  parse_decl_isolates(decl).map_err(|msg| HostError::new("INVALID_CONFIG", msg))?;
+  parse_decl_intercepts(decl).map_err(|(code, msg)| HostError::new(code, msg))?;
   parse_decl_inject(decl).map_err(|e| HostError::new("INVALID_CONFIG", e.to_string()))?;
   Ok(())
 }
@@ -989,12 +1002,14 @@ async fn spawn_inner(ctx: &Context, decl: &ConfigValue, env: &SpecRuntimeEnv) ->
   let decl_inject = parse_decl_inject(decl)?;
   let (comp, cfg): (CoreComponent, Arc<dyn Any + Send + Sync>) = if name == GROUP_NAME {
     let items = extract_group_items_slice(decl).to_vec();
-    (Group::component(build_spec_spawner_from_env(env.clone())), Arc::new(items))
+    let mut child_env = env.clone();
+    child_env.group_path.push(decl.spec_id().unwrap_or_default().to_owned());
+    (Group::component(build_spec_spawner_from_env(child_env)), Arc::new(items))
   } else if let Some(comp) = env.components.get(name) {
     (comp, Arc::new(decl.get("config").cloned().unwrap_or(ConfigValue::Null)))
   } else {
     if is_wasm_path(name) {
-      return crate::wasm_host::spawn_wasm_inner_fiber(&inner_ctx, decl, name, decl_inject, &env.wasm).await;
+      return crate::wasm_host::spawn_wasm_inner_fiber(&inner_ctx, decl, name, &env.group_path, decl_inject, &env.wasm).await;
     }
     return Err(crate::wasm_host::cerr(format!("MODULE_NOT_FOUND: component `{name}` not registered")));
   };
@@ -1146,18 +1161,29 @@ struct WasmValidationCtx<'a> {
 }
 
 fn validate_wasm_actions_sync(actions: &[GroupAction], components: &ComponentMap, ctx: &WasmValidationCtx<'_>) -> Result<PrevalidatedWasmMap, HostError> {
-  let WasmValidationCtx { base_dir, loader, preloaded_manifests, verified_manifests, cli_inject } = *ctx;
+  fn walk_scoped(decl: &ConfigValue, components: &ComponentMap, ctx: &WasmValidationCtx<'_>, group_path: &mut Vec<String>, out: &mut PrevalidatedWasmMap) -> Result<(), HostError> {
+    if is_decl_disabled(decl) {
+      return Ok(());
+    }
+    let name = crate::wasm_host::decl_name(decl);
+    if name == GROUP_NAME {
+      group_path.push(decl.spec_id().unwrap_or_default().to_owned());
+      for item in extract_group_items_slice(decl) {
+        walk_scoped(item, components, ctx, group_path, out)?;
+      }
+      group_path.pop();
+    } else if !components.contains(name) && is_wasm_path(name) {
+      let prepared = crate::wasm_host::prepare_wasm_decl_with_verified(decl, name, ctx.base_dir, ctx.loader, ctx.preloaded_manifests, ctx.verified_manifests, ctx.cli_inject)
+        .map_err(|(c, m)| HostError::new(c, m))?;
+      out.insert((group_path.clone(), decl.spec_id().map(str::to_owned), name.to_owned()), prepared);
+    }
+    Ok(())
+  }
   let mut out = HashMap::new();
+  let mut group_path = Vec::new();
   for a in actions {
     if let GroupAction::Create { config, .. } | GroupAction::Update { config, .. } = a {
-      crate::wasm_host::walk_config_objects(config, &[], &mut |decl, _, dis| {
-        let name = crate::wasm_host::decl_name(decl);
-        if !dis && name != GROUP_NAME && !components.contains(name) && is_wasm_path(name) {
-          let prepared = crate::wasm_host::prepare_wasm_decl_with_verified(decl, name, base_dir, loader, preloaded_manifests, verified_manifests, cli_inject).map_err(|(c, m)| HostError::new(c, m))?;
-          out.insert((decl.spec_id().map(str::to_owned), name.to_owned()), prepared);
-        }
-        Ok(())
-      })?;
+      walk_scoped(config, components, ctx, &mut group_path, &mut out)?;
     }
   }
   Ok(out)

@@ -2678,7 +2678,7 @@ async fn wasm_hmr_respects_configured_channel_capacity_and_clamps_zero() {
   let mut rx_zero = hmr_zero.subscribe();
   hmr_zero.publish_event(ReloadEvent::FullReload { reason: "one".into() });
   hmr_zero.publish_event(ReloadEvent::FullReload { reason: "two".into() });
-  assert!(matches!(rx_zero.recv().await, Err(tokio::sync::broadcast::error::RecvError::Lagged(1))));
+  assert!(matches!(tokio::time::timeout(Duration::from_secs(2), rx_zero.recv()).await.expect("recv timeout"), Err(tokio::sync::broadcast::error::RecvError::Lagged(1))));
 
   // channel_capacity == 2 retains 2 events and lags on the 3rd (proving it is not hardcoded to 64).
   let hmr_two = WasmHmr::new(ctx.clone(), loader, HmrConfig { channel_capacity: 2, ..Default::default() });
@@ -2686,7 +2686,7 @@ async fn wasm_hmr_respects_configured_channel_capacity_and_clamps_zero() {
   hmr_two.publish_event(ReloadEvent::FullReload { reason: "e1".into() });
   hmr_two.publish_event(ReloadEvent::FullReload { reason: "e2".into() });
   hmr_two.publish_event(ReloadEvent::FullReload { reason: "e3".into() });
-  assert!(matches!(rx_two.recv().await, Err(tokio::sync::broadcast::error::RecvError::Lagged(1))));
+  assert!(matches!(tokio::time::timeout(Duration::from_secs(2), rx_two.recv()).await.expect("recv timeout"), Err(tokio::sync::broadcast::error::RecvError::Lagged(1))));
   ctx.fiber().dispose().await.unwrap();
 }
 
@@ -3089,6 +3089,103 @@ fn template_schema_validates_dir_root_routes_and_render_options() {
   crate::common::assert_err_contains(schema.validate(&invalid_unknown), "bogus_field");
 }
 
+#[cfg(feature = "template")]
+#[test]
+fn template_schema_composes_cordis_template_config_schema_with_full_parity() {
+  use cordis_spec::{ObjectAdditional, SchemaType};
+
+  let (cli_schema, title, _) = cordis_cli::builtin_config_schema(Some("@cordisjs/template")).expect("@cordisjs/template schema");
+  let (alias_schema, alias_title, _) = cordis_cli::builtin_config_schema(Some("template")).expect("template alias schema");
+  assert_eq!(title, "@cordisjs/template");
+  assert_eq!(alias_title, "@cordisjs/template");
+  assert!(std::ptr::eq(cli_schema, alias_schema), "template alias must return the exact same schema");
+
+  let crate_schema = cordis_template::config_schema();
+  let cli_only_keys = ["dir", "root", "routes"];
+
+  // Structural parity: omitting CLI-only fields yields the exact cordis_template::config_schema()
+  // (field names, types, constraints, descriptions, and ObjectAdditional::Closed).
+  assert_eq!(cli_schema.clone().omit(cli_only_keys), *crate_schema);
+
+  let SchemaType::Object { fields: cli_fields, additional: cli_additional, .. } = cli_schema else {
+    panic!("expected Object schema for @cordisjs/template");
+  };
+  let SchemaType::Object { fields: crate_fields, additional: crate_additional, .. } = crate_schema else {
+    panic!("expected Object schema for cordis_template::config_schema()");
+  };
+  assert_eq!(*cli_additional, ObjectAdditional::Closed, "merged CLI schema must remain strictly closed");
+  assert_eq!(*crate_additional, ObjectAdditional::Closed, "crate schema must remain strictly closed");
+
+  for key in cli_only_keys {
+    assert!(cli_fields.contains_key(key), "CLI schema must define CLI-only field `{key}`");
+    assert!(!crate_fields.contains_key(key), "crate schema must not define CLI-only field `{key}`");
+  }
+
+  let positive_limits = ["max_fuel", "max_depth", "max_loop_iterations", "max_allocations", "max_artifacts", "max_source_bytes", "max_scoped_per_shard", "max_concurrent_renders"];
+  for key in positive_limits {
+    assert_eq!(cli_fields.get(key), crate_fields.get(key), "numeric limit `{key}` must match crate schema");
+    assert!(cli_schema.validate(&cfg_val!({ key => 1 })).is_ok(), "`{key}` = 1 must validate");
+    assert!(cli_schema.validate(&cfg_val!({ key => 0 })).is_err(), "`{key}` = 0 must fail validation");
+  }
+  assert_eq!(cli_fields.get("render_permit_timeout_ms"), crate_fields.get("render_permit_timeout_ms"));
+  assert!(cli_schema.validate(&cfg_val!({ "render_permit_timeout_ms": 0 })).is_ok());
+  assert!(cli_schema.validate(&cfg_val!({ "render_permit_timeout_ms": -1 })).is_err());
+
+  let render_options_field = cli_fields.get("render_options").expect("render_options field");
+  assert_eq!(Some(render_options_field), crate_fields.get("render_options"), "render_options must match crate schema");
+  let SchemaType::Object { fields: ro_fields, additional: ro_additional, .. } = &render_options_field.schema else {
+    panic!("expected Object schema for render_options");
+  };
+  assert_eq!(*ro_additional, ObjectAdditional::Closed, "render_options must reject unknown fields");
+  for key in ["nonce_policy", "error_mode", "streaming_mode", "boundary_timeout_ms", "render_timeout_ms", "max_output_bytes", "max_suspense_boundaries", "emit_link_headers"] {
+    assert!(ro_fields.contains_key(key), "render_options must contain `{key}`");
+  }
+  assert_eq!(ro_fields.len(), 8, "render_options must have exactly 8 fields");
+
+  // Full combined payload: all 9 numeric limits + all 8 render_options + CLI-only dir/root/routes.
+  let full_valid = cfg_val!({
+    "max_fuel": 10000,
+    "max_depth": 32,
+    "max_loop_iterations": 1000,
+    "max_allocations": 4096,
+    "max_artifacts": 64,
+    "max_source_bytes": 65536,
+    "max_scoped_per_shard": 32,
+    "max_concurrent_renders": 16,
+    "render_permit_timeout_ms": 0,
+    "dir": "pages",
+    "root": "pages",
+    "routes": { "/": "index.cordis", "/stream": { "template": "stream.cordis", "stream": true } },
+    "render_options": {
+      "nonce_policy": "per-request",
+      "error_mode": "fallback",
+      "streaming_mode": "out-of-order",
+      "boundary_timeout_ms": 0,
+      "render_timeout_ms": 5000,
+      "max_output_bytes": 1024,
+      "max_suspense_boundaries": 4,
+      "emit_link_headers": true
+    }
+  });
+  assert!(cli_schema.validate(&full_valid).is_ok(), "full combined config must validate: {:?}", cli_schema.validate(&full_valid));
+
+  // Invalid render_options values and unknown nested/top-level keys must be rejected.
+  for bad in [
+    cfg_val!({ "render_options": { "nonce_policy": "invalid" } }),
+    cfg_val!({ "render_options": { "error_mode": "lenient" } }),
+    cfg_val!({ "render_options": { "streaming_mode": "random" } }),
+    cfg_val!({ "render_options": { "boundary_timeout_ms": -1 } }),
+    cfg_val!({ "render_options": { "render_timeout_ms": -1 } }),
+    cfg_val!({ "render_options": { "max_output_bytes": 0 } }),
+    cfg_val!({ "render_options": { "max_suspense_boundaries": 0 } }),
+    cfg_val!({ "render_options": { "emit_link_headers": "yes" } }),
+    cfg_val!({ "render_options": { "unknown_render_opt": true } }),
+    cfg_val!({ "unknown_top_level": true }),
+  ] {
+    assert!(cli_schema.validate(&bad).is_err(), "expected validation failure for {bad:?}");
+  }
+}
+
 #[cfg(all(feature = "hmr", feature = "template", feature = "server"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn template_hmr_reloads_reverse_dependents_and_enforces_root_dir_eviction_and_isolation() {
@@ -3308,11 +3405,10 @@ async fn template_hmr_evicts_deleted_nested_files_and_dirs_under_symlinked_root(
   assert!(svc.get_by_path("nested/deep/leaf.cordis").is_some());
   assert!(known_after_file.contains(Path::new("nested/deep/leaf.cordis")));
 
-  // 2. Delete an entire nested directory through the symlink path -> path_in_root & multi-level ancestor canonicalization evict cleanly.
+  // 2. Delete an entire nested directory through the symlink path -> RemoveDir alone evicts cleanly without synthetic per-file Remove events.
   let sym_nested_dir = symlink_root.join("nested");
   std::fs::remove_dir_all(&sym_nested_dir).unwrap();
   assert!(hmr.reload_template_paths_for_test(&[(sym_nested_dir, cordis_fs::WatchEventKind::RemoveDir)]).await, "RemoveDir under symlinked root must match path_in_root");
-  assert!(hmr.reload_template_paths_for_test(&[(sym_leaf, cordis_fs::WatchEventKind::Remove)]).await);
   assert!(svc.get_by_path("nested/deep/leaf.cordis").is_none(), "deleted template in removed nested dir under symlink must be evicted from TemplateCache");
   let known_after_dir = hmr.tracked_template_known_paths(&cache).expect("tracked cache");
   assert!(!known_after_dir.contains(Path::new("nested/deep/leaf.cordis")), "deleted template in removed nested dir under symlink must be removed from known_paths");
