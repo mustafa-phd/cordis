@@ -373,11 +373,11 @@ impl FsProvider for LocalFs {
         mode: no_im.then_some(opts.mode).flatten(),
         ..Default::default()
       };
-      let (file, _) = open_local(&e, ctx.primary_root(), Some(&roots), &url, op, spec, opts.if_match.as_deref())?;
+      let (file, meta) = open_local(&e, ctx.primary_root(), Some(&roots), &url, op, spec, opts.if_match.as_deref())?;
       if !no_im && opts.truncate {
         file.set_len(0).map_err(|er| io_err(er, &url, Op::Mut))?;
       }
-      Ok(Box::new(LocalFileHandle::new(file, url, opts.read, opts.write || opts.append, opts.append)) as Box<dyn FileHandle>)
+      Ok(Box::new(LocalFileHandle::new(file, &meta, url, opts.read, opts.write || opts.append, opts.append)) as Box<dyn FileHandle>)
     })
   }
   fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {

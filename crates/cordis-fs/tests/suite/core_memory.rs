@@ -1587,3 +1587,116 @@ async fn walk_options_walkdir_parity_sort_and_inline_stat_on_memory_fs() {
   unsorted_rels.sort();
   assert_eq!(unsorted_rels, vec!["a.txt", "broken", "dir", "dir/b.txt", "link_a", "z.txt"]);
 }
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn memory_fs_enforces_total_bytes_and_entry_limits_with_reclamation() {
+  let default_mem = MemoryFs::new();
+  assert_eq!(default_mem.max_total_bytes(), MemoryFs::DEFAULT_MAX_TOTAL_BYTES);
+  assert_eq!(default_mem.max_entries(), MemoryFs::DEFAULT_MAX_ENTRIES);
+  assert_eq!((default_mem.total_bytes(), default_mem.entry_count()), (0, 0));
+
+  let mem = Arc::new(MemoryFs::with_limits(16, 24, 4));
+  assert_eq!((mem.max_file_bytes(), mem.max_total_bytes(), mem.max_entries()), (16, 24, 4));
+  let fs = Fs::new();
+  let _g = fs.mount("capped:", Arc::clone(&mem) as _).unwrap();
+
+  // Total byte cap across multiple files, overwrites, append, stream, copy, and handle ops.
+  fs.write_file("capped:///a.bin", vec![b'a'; 12]).await.unwrap();
+  fs.write_file("capped:///b.bin", vec![b'b'; 12]).await.unwrap();
+  assert_eq!((mem.total_bytes(), mem.entry_count()), (24, 2));
+
+  assert_err!(fs.write_file("capped:///c.bin", b"x".as_slice()).await, PermissionDenied);
+  assert!(!fs.exists("capped:///c.bin").await.unwrap());
+  assert_eq!((mem.total_bytes(), mem.entry_count()), (24, 2));
+
+  // Non-atomic and atomic overwrite reclaim the replaced file's bytes when no extra handle is open.
+  fs.write_file("capped:///a.bin", vec![b'a'; 10]).await.unwrap();
+  assert_eq!(mem.total_bytes(), 22);
+  fs.write_file_with("capped:///a.bin", vec![b'a'; 12], WriteOptions { atomic: true, ..Default::default() }).await.unwrap();
+  assert_eq!(mem.total_bytes(), 24);
+  assert_err!(fs.write_file_with("capped:///a.bin", b"z".as_slice(), WriteOptions { append: true, ..Default::default() }).await, PermissionDenied);
+  assert_eq!(mem.total_bytes(), 24);
+
+  // Truncate down reclaims bytes; copy exceeding total bytes fails without leaking an entry slot.
+  fs.truncate("capped:///b.bin", 4).await.unwrap();
+  assert_eq!(mem.total_bytes(), 16);
+  assert_err!(fs.copy("capped:///a.bin", "capped:///c.bin").await, PermissionDenied);
+  assert_eq!((mem.total_bytes(), mem.entry_count()), (16, 2));
+
+  // FileHandle write_at / truncate enforce total bytes; unlinked open handle keeps bytes until dropped.
+  let h = fs.open("capped:///b.bin", OpenOptions::new().read(true).write(true)).await.unwrap();
+  assert_eq!(h.write_at(4, b"12345678").await.unwrap(), 8);
+  assert_eq!(mem.total_bytes(), 24);
+  assert_err!(h.write_at(12, b"!").await, PermissionDenied);
+  assert_err!(h.truncate(13).await, PermissionDenied);
+  fs.remove("capped:///b.bin").await.unwrap();
+  assert_eq!((mem.total_bytes(), mem.entry_count()), (24, 1));
+  drop(h);
+  assert_eq!((mem.total_bytes(), mem.entry_count()), (12, 1));
+
+  // Entry count cap across mkdir, symlink, open(create), write, and populate.
+  fs.mkdir("capped:///dir").await.unwrap();
+  fs.symlink("a.bin", "capped:///sym").await.unwrap();
+  let f4 = fs.open("capped:///empty.bin", OpenOptions::new().write(true).create_new(true)).await.unwrap();
+  f4.close().await.unwrap();
+  assert_eq!(mem.entry_count(), 4);
+
+  assert_err!(fs.write_file("capped:///over.bin", b"".as_slice()).await, PermissionDenied);
+  assert_err!(fs.mkdir("capped:///dir2").await, PermissionDenied);
+  assert_err!(fs.symlink("a.bin", "capped:///sym2").await, PermissionDenied);
+  assert_err!(fs.open("capped:///over2.bin", OpenOptions::new().write(true).create_new(true)).await, PermissionDenied);
+  assert_err!(mem.populate("capped:///", &BTreeMap::from([("pop.bin".into(), MemoryTree::text("hi"))])), PermissionDenied);
+  assert_eq!(mem.entry_count(), 4);
+
+  // Rename overwriting an existing file reclaims the overwritten entry slot.
+  fs.rename("capped:///empty.bin", "capped:///a.bin").await.unwrap();
+  assert_eq!((mem.total_bytes(), mem.entry_count()), (0, 3));
+  fs.write_file("capped:///reclaimed.bin", vec![b'r'; 8]).await.unwrap();
+  assert_eq!((mem.total_bytes(), mem.entry_count()), (8, 4));
+}
+
+#[test]
+fn glob_matcher_and_watch_filter_enforce_budgets_without_bypasses() {
+  // Single oversized literal, escaped literal, and leading-slash padded globstar.
+  for bad in ["a".repeat(5000), r"\a".repeat(3000), format!("{}**/*.rs", "/".repeat(5000)), format!("{}**/node_modules/**", "/".repeat(5000)), "/".repeat(5000)] {
+    assert_err!(GlobMatcher::try_new([bad]), InvalidPath);
+  }
+  // Many repeated literals, empty strings, or fast-path globstar patterns must hit the cumulative budget.
+  assert_err!(GlobMatcher::try_new(vec!["abc"; 2000]), InvalidPath);
+  assert_err!(GlobMatcher::try_new(vec![""; 5000]), InvalidPath);
+  assert_err!(GlobMatcher::try_new(vec!["**/*.rs"; 1000]), InvalidPath);
+  assert_err!(GlobMatcher::try_new(vec!["**/node_modules/**"; 500]), InvalidPath);
+
+  // CompiledWatchFilter must enforce cumulative budget across root-group, scoped, and literal rules.
+  for patterns in [vec!["**/*.rs".into(); 1000], (0..600).map(|i| format!("dir_{i}/*.rs")).collect(), (0..1000).map(|i| format!("file_{i}.txt")).collect()] {
+    assert_eq!(CompiledWatchFilter::compile(&WatchFilter::Patterns(patterns)).err().expect("expected budget error").code, FsErrorCode::InvalidPath);
+  }
+
+  // Normal filters remain unaffected.
+  let ok = CompiledWatchFilter::compile(&WatchFilter::Patterns(vec!["src/**/*.rs".into(), "!src/gen/**".into()])).unwrap();
+  assert!(ok.matches("src/lib.rs", false) && !ok.matches("src/gen/out.rs", false));
+}
+
+#[test]
+fn policy_disjoint_utf8_prefixes_handle_multibyte_lcp_boundary() {
+  // 10 disjoint UTF-8 directory prefixes sharing a 2-byte prefix of a 3-byte CJK character
+  // ("一" U+4E00 = E4 B8 80 .. "十" U+4E09 = E4 B8 89) so raw byte LCP lands mid-character.
+  let prefixes: Vec<String> = (0u32..10)
+    .map(|i| {
+      let ch = char::from_u32(0x4E00 + i).unwrap();
+      format!("memory:///prefix/{ch}/")
+    })
+    .collect();
+  let mut intercept = FsIntercept::deny_all();
+  for p in &prefixes {
+    intercept = intercept.with_rule(p.as_str(), FsPermissionSet::READ);
+  }
+  let policy = FsPolicy::compile(intercept).unwrap();
+  for p in &prefixes {
+    let u = Url::parse(&format!("{p}file.txt")).unwrap();
+    assert!(policy.permits(&u, FsPermissionSet::READ), "expected permit for {u}");
+  }
+  let denied = Url::parse("memory:///prefix/other/file.txt").unwrap();
+  assert!(!policy.permits(&denied, FsPermissionSet::READ));
+}

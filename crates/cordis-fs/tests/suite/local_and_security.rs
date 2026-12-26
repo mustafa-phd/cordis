@@ -2033,3 +2033,79 @@ async fn confined_single_file_resolve_and_open_batch_errors_and_bodies() {
   #[cfg(unix)]
   assert_single_file_unreadable_and_fifo(&dir, &fs, "unreadable.txt", "entry.fifo", true).await;
 }
+
+#[test]
+fn local_file_handle_locking_avoids_blocking_pool_exhaustion_and_handles_cancel_close() {
+  let rt = tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).enable_all().build().expect("build constrained tokio runtime");
+  rt.block_on(async {
+    let dir = TestDir::new("lock-pool");
+    let fs = local_fs();
+    let lock_url = dir.url("contended.lock");
+    let opts = OpenOptions::new().read(true).write(true).create(true);
+
+    let holder = fs.open(&lock_url, opts.clone()).await.unwrap();
+    holder.lock().await.unwrap();
+
+    // Park 16 concurrent waiters on a runtime with max_blocking_threads(1).
+    let mut started_rxs = Vec::with_capacity(16);
+    let mut waiters = Vec::with_capacity(16);
+    for i in 0..16usize {
+      let h = fs.open(&lock_url, opts.clone()).await.unwrap();
+      let (stx, srx) = oneshot::channel();
+      started_rxs.push(srx);
+      waiters.push(tokio::spawn(async move {
+        let _ = stx.send(());
+        if i % 2 == 0 {
+          h.lock().await.unwrap();
+        } else {
+          h.lock_shared().await.unwrap();
+        }
+        h.unlock().await.unwrap();
+        h.close().await.unwrap();
+      }));
+    }
+    for rx in started_rxs {
+      rx.await.unwrap();
+    }
+    tokio::task::yield_now().await;
+
+    // The single spawn_blocking thread must still be completely free for normal FS I/O.
+    let st = tokio::time::timeout(Duration::from_secs(2), fs.stat(&lock_url)).await.expect("spawn_blocking pool exhausted by lock waiters").unwrap();
+    assert_eq!(st.entry_type, EntryType::File);
+
+    // Cancelling a parked lock waiter must not leak threads or block subsequent close().
+    let cancel_h = fs.open(&lock_url, opts.clone()).await.unwrap();
+    let (ctx, crx) = oneshot::channel();
+    let cancel_h_task = cancel_h.clone();
+    let cancel_task = tokio::spawn(async move {
+      let _ = ctx.send(());
+      let _ = cancel_h_task.lock().await;
+    });
+    crx.await.unwrap();
+    tokio::task::yield_now().await;
+    cancel_task.abort();
+    let _ = cancel_task.await;
+    cancel_h.close().await.unwrap();
+
+    // Closing a handle with an active lock waiter must wake it immediately with InvalidPath.
+    let close_h = fs.open(&lock_url, opts).await.unwrap();
+    let (wtx, wrx) = oneshot::channel();
+    let close_h_wait = close_h.clone();
+    let close_waiter = tokio::spawn(async move {
+      let _ = wtx.send(());
+      close_h_wait.lock().await
+    });
+    wrx.await.unwrap();
+    tokio::task::yield_now().await;
+    close_h.close().await.unwrap();
+    let close_res = tokio::time::timeout(Duration::from_secs(2), close_waiter).await.expect("close did not wake parked lock waiter").unwrap();
+    assert_err!(close_res, InvalidPath);
+
+    // Unlocking the holder must succeed without deadlocking and let all 16 waiters finish.
+    holder.unlock().await.unwrap();
+    holder.close().await.unwrap();
+    for w in waiters {
+      tokio::time::timeout(Duration::from_secs(5), w).await.expect("lock waiter timed out after unlock").unwrap();
+    }
+  });
+}
