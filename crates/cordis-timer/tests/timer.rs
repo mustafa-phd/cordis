@@ -718,7 +718,7 @@ mod native {
     }
     let exe = std::env::current_exe().expect("current test binary path");
     let output = std::process::Command::new(exe)
-      .args(["--exact", "isolated_scope_panic_falls_back_to_stderr_when_only_sibling_listens", "--nocapture"])
+      .args(["--exact", "native::isolated_scope_panic_falls_back_to_stderr_when_only_sibling_listens", "--nocapture"])
       .env(PROBE_ENV, "1")
       .output()
       .expect("spawn stderr fallback probe subprocess");

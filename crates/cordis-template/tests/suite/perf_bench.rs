@@ -120,6 +120,76 @@ const label = flag ? ("hi-" + props.name) : "lo"
     bench_sync("render_components_slots", 20, 400, || render_to_string(&tpl, &p, &ctx).unwrap().len());
   }
 
+  // 4b. loop_component_{single_slot,multi_slot,nested,service}: component rendering inside loops
+  {
+    let items: Vec<TemplateValue> = (0..500)
+      .map(|i| {
+        TemplateValue::Map(map([
+          ("title", TemplateValue::String(format!("Item {i}"))),
+          ("tier", TemplateValue::String(if i % 2 == 0 { "pro" } else { "std" }.into())),
+          ("score", TemplateValue::Int(i * 3 + 1)),
+          ("body", TemplateValue::String(format!("Summary for item {i}"))),
+        ]))
+      })
+      .collect();
+    let p = props([("items", TemplateValue::List(items))]);
+    let limits = VmLimits { max_fuel: 2_000_000, max_depth: 64, max_loop_iterations: 10_000, max_allocations: 8 * 1024 * 1024 };
+
+    // Single-slot component in loop
+    let mut single_ctx = ctx_with_components([("Card", r#"<article class="card"><h3>{props.title}</h3><div><slot /></div></article>"#)]);
+    single_ctx.limits = limits;
+    let single_tpl = compile(r#"<section>{#each items as it}<Card title={it.title}><p>{it.body}</p></Card>{/each}</section>"#);
+    bench_sync("loop_component_single_slot", 10, 200, || render_to_string(&single_tpl, &p, &single_ctx).unwrap().len());
+
+    // Multi-slot + multi-prop component in loop
+    let mut multi_ctx = ctx_with_components([(
+      "Card", r#"<article class="card" data-tier={props.tier}><h3>{props.title}</h3><aside><slot name="badge" /></aside><main><slot /></main><footer><slot name="foot" /></footer></article>"#,
+    )]);
+    multi_ctx.limits = limits;
+    let multi_tpl = compile(
+      r#"<section>{#each items as it, idx}<Card title={it.title} tier={it.tier} score={it.score}><span slot="badge">{it.tier}</span><p>{it.body}</p><small slot="foot">#{idx + 1}</small></Card>{/each}</section>"#,
+    );
+    bench_sync("loop_component_multi_slot", 10, 200, || render_to_string(&multi_tpl, &p, &multi_ctx).unwrap().len());
+
+    // Nested components (Row -> Card -> Badge + Pill) in loop
+    let mut nested_ctx = ctx_with_components([
+      ("Row", r#"<div class="row"><Card title={props.title} tier={props.tier}><span slot="badge"><Badge label={props.tier} /></span><Pill val={props.score} /><span><slot /></span></Card></div>"#),
+      ("Card", r#"<article><h4>{props.title}</h4><header><slot name="badge" /></header><div><slot /></div></article>"#),
+      ("Badge", r#"<em class="b">{props.label}</em>"#),
+      ("Pill", r#"<b class="p">{props.val}</b>"#),
+    ]);
+    nested_ctx.limits = limits;
+    let nested_tpl = compile(r#"<section>{#each items as it}<Row title={it.title} tier={it.tier} score={it.score}>{it.body}</Row>{/each}</section>"#);
+    bench_sync("loop_component_nested", 10, 150, || render_to_string(&nested_tpl, &p, &nested_ctx).unwrap().len());
+
+    // TemplateService nested multi-slot components in loop
+    let cfg = cordis_template::TemplateConfig { limits, ..Default::default() };
+    let svc = TemplateService::with_config(cfg);
+    svc.register_template("components/badge.cordis", r#"<em class="b">{props.label}</em>"#).unwrap();
+    svc.register_template("components/pill.cordis", r#"<b class="p">{props.val}</b>"#).unwrap();
+    svc
+      .register_template(
+        "components/card.cordis",
+        r#"---
+import Badge from "./badge.cordis"
+import Pill from "./pill.cordis"
+---
+<article class="card"><h4>{props.title}</h4><Badge label={props.tier} /><Pill val={props.score} /><aside><slot name="badge" /></aside><div><slot /></div></article>"#,
+      )
+      .unwrap();
+    svc
+      .register_template(
+        "pages/list.cordis",
+        r#"---
+import Card from "../components/card.cordis"
+---
+<section>{#each items as it, idx}<Card title={it.title} tier={it.tier} score={it.score}><span slot="badge">#{idx + 1}</span><p>{it.body}</p></Card>{/each}</section>"#,
+      )
+      .unwrap();
+    let _ = svc.render("pages/list.cordis", &p).unwrap();
+    bench_sync("loop_component_service", 10, 150, || svc.render("pages/list.cordis", &p).unwrap().html.len());
+  }
+
   // 5. render_sanitize_attrs: dynamic URL, srcset, DomId, quoted & unquoted attrs in loop
   {
     let tpl = compile(r#"<ul>{#each links as l}<li id={l.id} data-k={l.k} class="item {l.cls}"><a href={l.href}>{l.text}</a><img srcset={l.srcset} alt={l.text} /></li>{/each}</ul>"#);

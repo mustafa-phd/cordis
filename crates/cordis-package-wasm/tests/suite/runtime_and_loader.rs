@@ -1753,41 +1753,10 @@ async fn epoch_ticker_jit_offload_and_wasi_filesystem_preopen() {
   // WASI filesystem component exercises get-directories, open-at, and read under ReadOnly preopen:
   // permits in-sandbox reads, blocks writes, blocks symlink escapes outside the preopened dir, and fails on missing host dir.
   let mem_mod = mem_mod_wat(2, 4096, "");
+  let wasi_fs_imports = common::wasi_fs_imports_wat(false);
   let wasi_fs_w = wat::parse_str(format!(
     r#"(component
-    (import "wasi:filesystem/types@0.2.0" (instance $ft
-      (export "descriptor" (type $descriptor (sub resource)))
-      (type $filesize' u64)
-      (export "filesize" (type $filesize (eq $filesize')))
-      (type $path-flags' (flags "symlink-follow"))
-      (export "path-flags" (type $path-flags (eq $path-flags')))
-      (type $open-flags' (flags "create" "directory" "exclusive" "truncate"))
-      (export "open-flags" (type $open-flags (eq $open-flags')))
-      (type $descriptor-flags' (flags "read" "write" "file-integrity-sync" "data-integrity-sync" "requested-write-sync" "mutate-directory"))
-      (export "descriptor-flags" (type $descriptor-flags (eq $descriptor-flags')))
-      (type $error-code' (enum
-        "access" "would-block" "already" "bad-descriptor" "busy" "deadlock" "quota" "exist"
-        "file-too-large" "illegal-byte-sequence" "in-progress" "interrupted" "invalid" "io"
-        "is-directory" "loop" "too-many-links" "message-size" "name-too-long" "no-device"
-        "no-entry" "no-lock" "insufficient-memory" "insufficient-space" "not-directory"
-        "not-empty" "not-recoverable" "unsupported" "no-tty" "no-such-device" "overflow"
-        "not-permitted" "pipe" "read-only" "invalid-seek" "text-file-busy" "cross-device"))
-      (export "error-code" (type $error-code (eq $error-code')))
-      (type $bdesc (borrow $descriptor))
-      (type $odesc (own $descriptor))
-      (export "[method]descriptor.open-at" (func
-        (param "self" $bdesc) (param "path-flags" $path-flags) (param "path" string)
-        (param "open-flags" $open-flags) (param "flags" $descriptor-flags)
-        (result (result $odesc (error $error-code)))))
-      (export "[method]descriptor.read" (func
-        (param "self" $bdesc) (param "length" $filesize) (param "offset" $filesize)
-        (result (result (tuple (list u8) bool) (error $error-code)))))
-    ))
-    (alias export $ft "descriptor" (type $d))
-    (type $od (own $d))
-    (type $pe (tuple $od string))
-    (import "wasi:filesystem/preopens@0.2.0" (instance $fp
-      (export "get-directories" (func (result (list $pe))))))
+{wasi_fs_imports}
 {mem_mod}
     (alias export $fp "get-directories" (func $get_dirs))
     (alias export $ft "[method]descriptor.open-at" (func $open_at))

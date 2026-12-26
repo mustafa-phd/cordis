@@ -8,21 +8,18 @@ use std::sync::Arc;
 
 pub use crate::stores::VariablesStore;
 
-#[derive(serde::Deserialize)]
-struct BorrowedKeyReq<'a> {
-  key: &'a str,
-}
-
 #[inline]
 fn decode_single_key_req(payload: &[u8], max_bytes: usize) -> Result<&str, String> {
-  if payload.len() <= max_bytes
-    && let Some((s, tail)) = decode_postcard_str(payload)
-    && tail.is_empty()
-  {
-    return Ok(s);
+  if payload.len() > max_bytes {
+    return Err(crate::wire::codec::GuestError::PayloadTooLarge { size: payload.len(), limit: max_bytes }.to_string());
   }
-  let req: BorrowedKeyReq<'_> = decode_rpc_borrowed(payload, max_bytes)?;
-  Ok(req.key)
+  if let Some((s, tail)) = decode_postcard_str(payload) {
+    if tail.is_empty() {
+      return Ok(s);
+    }
+    return Err(crate::wire::codec::GuestError::TrailingBytes { remaining: tail.len() }.to_string());
+  }
+  Err(crate::wire::codec::GuestError::Postcard(postcard::Error::DeserializeBadEncoding).to_string())
 }
 
 pub fn logger_rpc_service_with_sink<F>(sink: F) -> WasmRpcService

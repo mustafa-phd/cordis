@@ -1472,6 +1472,31 @@ async fn kv_bridge_store_pagination_cas_batch_ttl_and_zero_arg_guards() {
   let var_svc = variables_rpc_service(VariablesStore::new());
   assert!(var_svc.call_with_context(&denied, "list_keys", Vec::new()).await.is_ok());
   assert!(var_svc.call_with_context(&denied, "list_keys", vec![0x01]).await.unwrap_err().contains("trailing"));
+
+  // 7. Single-key and KV-key RPC fast-path decoders reject overflowing, overlong, and truncated varints.
+  let env_allow = env_rpc_service_with_keys(["A".to_owned(), "".to_owned()].into_iter().collect(), |_| Some("v".to_owned()));
+  let var_store = VariablesStore::new();
+  var_store.set("A", "v");
+  var_store.set("", "v");
+  let var_allow = variables_rpc_service(var_store);
+  let bad_varints: &[&[u8]] = &[
+    &[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02], // overflowing 10th byte
+    &[0x80, 0x00],                                                 // overlong 0
+    &[0x81, 0x00, b'A'],                                           // overlong 1 + "A"
+    &[0x80],                                                       // truncated varint
+  ];
+  for bad in bad_varints {
+    assert!(env_allow.call_with_context(&host, "get", bad.to_vec()).await.is_err(), "env.get must reject {bad:02x?}");
+    assert!(var_allow.call_with_context(&host, "get", bad.to_vec()).await.is_err(), "variables.get must reject {bad:02x?}");
+    for method in ["get", "delete", "exists"] {
+      // Malformed varint in `store` field
+      assert!(svc.call_with_context(&host, method, bad.to_vec()).await.is_err(), "kv.{method} must reject bad store varint {bad:02x?}");
+      // Valid `store = "s"` followed by malformed varint in `key` field
+      let mut bad_key = vec![0x01, b's'];
+      bad_key.extend_from_slice(bad);
+      assert!(svc.call_with_context(&host, method, bad_key).await.is_err(), "kv.{method} must reject bad key varint {bad:02x?}");
+    }
+  }
 }
 
 #[cfg(feature = "bridges")]

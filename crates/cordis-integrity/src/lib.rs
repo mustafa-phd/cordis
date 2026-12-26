@@ -54,11 +54,12 @@ mod trust_store;
 pub mod wire;
 
 pub use codec::{
-  DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, DepthState, DepthWrap, PostcardCodec, PostcardDecodeError, VarintError, decode_hex_array, decode_hex_bytes, decode_postcard,
-  decode_postcard_borrowed_with_limits, decode_postcard_bounded, decode_postcard_prefix_with_limits, decode_postcard_with_limits, encode_hex_lower, encode_postcard, encode_postcard_bounded,
-  encode_postcard_into_bounded, hex_nibble, read_varint_u64, with_encoded_postcard_bounded, write_varint_u64,
+  DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, DepthState, DepthWrap, PostcardCodec, PostcardDecodeError, StackOrVecBuf, StackOrVecFlavor, VarintError, WireCursor, WireCursorError,
+  decode_hex_array, decode_hex_bytes, decode_postcard, decode_postcard_borrowed_with_limits, decode_postcard_bounded, decode_postcard_prefix_with_limits, decode_postcard_with_limits,
+  encode_hex_lower, encode_postcard, encode_postcard_bounded, encode_postcard_into_bounded, hex_nibble, postcard_varint_len, read_varint_u64, varint_u64_len, with_encoded_postcard_bounded,
+  write_len_prefixed_bytes, write_varint_u64,
 };
-pub use config_de::{ConfigDecodeError, ConfigDecodeOptions, ConfigNode, ConfigNodeKind, deserialize_config_node, normalize_config_key};
+pub use config_de::{ConfigDecodeError, ConfigDecodeOptions, ConfigNode, ConfigNodeDeserializer, ConfigNodeKind, deserialize_config_node, normalize_config_key};
 #[cfg(feature = "hash")]
 pub use error::IntegrityError;
 pub use fxhash::{FX_K, FxBuildHasher, FxHasher, fx_hash_ascii_lowercase, fx_hash_bytes, fx_hash_one, fx_hash_str, fx_hash_str_pair, fx_mix, fx_process_seed};
@@ -67,7 +68,7 @@ pub use fxhash::{FxHashMap, FxHashSet};
 #[cfg(feature = "hash")]
 pub use hash::{BLAKE3_HASH_LEN, Blake3Hash, Blake3HashFlavor, Blake3Hasher, blake3_hash, constant_time_eq_32};
 pub use http::{is_valid_http_field_value, is_valid_http_field_value_bytes, is_valid_http_header_value, is_valid_http_token, validate_http_headers};
-pub use inline_map::InlineMap;
+pub use inline_map::{HeapTable, InlineMap};
 #[cfg(feature = "ledger")]
 pub use ledger::*;
 #[cfg(feature = "hash")]

@@ -16,11 +16,9 @@ pub enum LoggerType {
 impl LoggerType {
   #[inline]
   pub(crate) const fn pretty_badge(self, ansi: bool) -> &'static str {
-    if ansi {
-      ["\x1b[1;31m[E]\x1b[0m ", "\x1b[33m[W]\x1b[0m ", "\x1b[32m[I]\x1b[0m ", "\x1b[36m[D]\x1b[0m ", "\x1b[90m[T]\x1b[0m "][self as usize]
-    } else {
-      ["[E] ", "[W] ", "[I] ", "[D] ", "[T] "][self as usize]
-    }
+    const ANSI: [&str; 5] = ["\x1b[1;31m[E]\x1b[0m ", "\x1b[33m[W]\x1b[0m ", "\x1b[32m[I]\x1b[0m ", "\x1b[36m[D]\x1b[0m ", "\x1b[90m[T]\x1b[0m "];
+    const PLAIN: [&str; 5] = ["[E] ", "[W] ", "[I] ", "[D] ", "[T] "];
+    (if ansi { ANSI } else { PLAIN })[self as usize]
   }
 }
 
@@ -66,8 +64,7 @@ pub(crate) struct PrefixMap {
   min_len: usize,
   max_len: usize,
   len_mask: u64,
-  first_lo: u64,
-  first_hi: u64,
+  first_mask: u128,
   has_non_ascii: bool,
   table: Box<[u32]>,
 }
@@ -78,6 +75,14 @@ impl PartialEq for PrefixMap {
 }
 impl Eq for PrefixMap {}
 
+#[inline]
+fn skip_colons_back(nb: &[u8], mut p: usize) -> usize {
+  while p > 0 && nb[p - 1] == b':' {
+    p -= 1;
+  }
+  p
+}
+
 impl PrefixMap {
   const LINEAR_THRESHOLD: usize = 16;
 
@@ -87,55 +92,33 @@ impl PrefixMap {
   }
 
   pub(crate) fn from_hash_map(map: &HashMap<String, u8>, skip_default: bool) -> Self {
-    let mut pm = Self::default();
-    pm.entries.reserve(map.len());
-    for (k, &v) in map {
-      if skip_default && k == "default" {
-        continue;
-      }
-      pm.entries.push((k.as_str().into(), v));
-    }
-    pm.entries.sort_unstable_by(|a, b| Self::cmp_desc_len(&a.0, &b.0));
+    let mut entries: Vec<(Box<str>, u8)> = map.iter().filter(|(k, _)| !(skip_default && k.as_str() == "default")).map(|(k, &v)| (k.as_str().into(), v)).collect();
+    entries.sort_unstable_by(|a, b| Self::cmp_desc_len(&a.0, &b.0));
+    let mut pm = Self { entries, ..Self::default() };
     pm.rebuild_meta();
     pm
   }
 
   fn rebuild_meta(&mut self) {
-    self.min_len = usize::MAX;
-    self.max_len = 0;
-    self.len_mask = 0;
-    self.first_lo = 0;
-    self.first_hi = 0;
-    self.has_non_ascii = false;
-    let total_bytes: usize = self.entries.iter().map(|(k, _)| k.len()).sum();
-    let mut arena = Vec::with_capacity(total_bytes);
+    (self.min_len, self.max_len, self.len_mask, self.first_mask, self.has_non_ascii) = (usize::MAX, 0, 0, 0, false);
+    let mut arena = Vec::with_capacity(self.entries.iter().map(|(k, _)| k.len()).sum());
     let mut flat = Vec::with_capacity(self.entries.len());
-    for (k, lvl) in &self.entries {
+    for (k, level) in &self.entries {
       let kb = k.as_bytes();
       let len = kb.len();
-      if len < self.min_len {
-        self.min_len = len;
-      }
-      if len > self.max_len {
-        self.max_len = len;
-      }
+      self.min_len = self.min_len.min(len);
+      self.max_len = self.max_len.max(len);
       if len < 64 {
         self.len_mask |= 1u64 << len;
       }
-      if let Some(&b0) = kb.first() {
-        if b0 < 64 {
-          self.first_lo |= 1u64 << b0;
-        } else if b0 < 128 {
-          self.first_hi |= 1u64 << (b0 - 64);
-        } else {
-          self.has_non_ascii = true;
-        }
-      } else {
-        self.first_lo |= 1u64 << b':';
+      match kb.first().copied() {
+        Some(b0) if b0 < 128 => self.first_mask |= 1u128 << b0,
+        Some(_) => self.has_non_ascii = true,
+        None => self.first_mask |= 1u128 << b':',
       }
       let off = arena.len() as u32;
       arena.extend_from_slice(kb);
-      flat.push(FlatEntry { off, len: len as u32, level: *lvl, ends_colon: kb.last().copied() == Some(b':') });
+      flat.push(FlatEntry { off, len: len as u32, level: *level, ends_colon: kb.last() == Some(&b':') });
     }
     self.arena = arena.into_boxed_slice();
     self.flat = flat.into_boxed_slice();
@@ -144,8 +127,7 @@ impl PrefixMap {
       let mask = cap - 1;
       let mut table = vec![u32::MAX; cap];
       for (idx, e) in self.flat.iter().enumerate() {
-        let kb = &self.arena[e.off as usize..(e.off + e.len) as usize];
-        let mut slot = (fx_hash_bytes(kb) as usize) & mask;
+        let mut slot = (fx_hash_bytes(&self.arena[e.off as usize..(e.off + e.len) as usize]) as usize) & mask;
         while table[slot] != u32::MAX {
           slot = (slot + 1) & mask;
         }
@@ -157,35 +139,9 @@ impl PrefixMap {
     }
   }
 
-  #[inline]
-  fn first_byte_possible(&self, b0: u8) -> bool {
-    if b0 < 64 {
-      (self.first_lo & (1u64 << b0)) != 0
-    } else if b0 < 128 {
-      (self.first_hi & (1u64 << (b0 - 64))) != 0
-    } else {
-      self.has_non_ascii
-    }
-  }
-
-  fn is_empty(&self) -> bool {
-    self.entries.is_empty()
-  }
-
-  fn len(&self) -> usize {
-    self.entries.len()
-  }
-
-  fn iter(&self) -> impl Iterator<Item = (&str, u8)> {
-    self.entries.iter().map(|(k, v)| (k.as_ref(), *v))
-  }
-
   fn insert(&mut self, key: String, level: u8) {
     match self.entries.binary_search_by(|(k, _)| Self::cmp_desc_len(k, &key)) {
-      Ok(idx) => {
-        self.entries[idx].1 = level;
-        self.flat[idx].level = level;
-      }
+      Ok(idx) => (self.entries[idx].1, self.flat[idx].level) = (level, level),
       Err(idx) => {
         self.entries.insert(idx, (key.into_boxed_str(), level));
         self.rebuild_meta();
@@ -220,33 +176,18 @@ impl PrefixMap {
 
   #[inline]
   pub(crate) fn lookup_prefix(&self, name: &str) -> Option<u8> {
-    if self.flat.is_empty() {
-      return None;
-    }
     let nb = name.as_bytes();
     let nlen = nb.len();
-    if nlen < self.min_len {
-      return None;
-    }
-    if nlen > 0 && !self.first_byte_possible(nb[0]) {
+    if self.flat.is_empty() || nlen < self.min_len || (nlen > 0 && !if nb[0] < 128 { (self.first_mask & (1u128 << nb[0])) != 0 } else { self.has_non_ascii }) {
       return None;
     }
     if self.table.is_empty() {
       let arena = self.arena.as_ref();
-      for e in self.flat.iter() {
+      return self.flat.iter().find_map(|e| {
         let kl = e.len as usize;
-        if kl > nlen {
-          continue;
-        }
-        if kl == nlen {
-          if &arena[e.off as usize..e.off as usize + kl] == nb {
-            return Some(e.level);
-          }
-        } else if nb[kl] == b':' && !e.ends_colon && arena[e.off as usize..e.off as usize + kl] == nb[..kl] {
-          return Some(e.level);
-        }
-      }
-      return None;
+        let matches = kl == nlen && &arena[e.off as usize..e.off as usize + kl] == nb || kl < nlen && nb[kl] == b':' && !e.ends_colon && arena[e.off as usize..e.off as usize + kl] == nb[..kl];
+        matches.then_some(e.level)
+      });
     }
     let mut end = if nlen <= self.max_len {
       nlen
@@ -258,10 +199,7 @@ impl PrefixMap {
       if cut == 0 && nb[0] != b':' {
         return None;
       }
-      while cut > 0 && nb[cut - 1] == b':' {
-        cut -= 1;
-      }
-      cut
+      skip_colons_back(nb, cut)
     };
     while end >= self.min_len {
       if (end >= 64 || (self.len_mask & (1u64 << end)) != 0)
@@ -276,69 +214,27 @@ impl PrefixMap {
       if p == 0 {
         break;
       }
-      while p > 0 && nb[p - 1] == b':' {
-        p -= 1;
-      }
-      end = p;
+      end = skip_colons_back(nb, p);
     }
     None
   }
 }
 
 #[inline]
-fn walk_colon_prefixes(mut cur: &str, mut lookup: impl FnMut(&str) -> Option<u8>) -> Option<u8> {
+pub(crate) fn lookup_prefix_with_default(map: &HashMap<String, u8>, mut cur: &str) -> Option<u8> {
   loop {
-    if let Some(level) = lookup(cur) {
+    if let Some(&level) = map.get(cur) {
       return Some(level);
     }
-    cur = cur.rsplit_once(':')?.0.trim_end_matches(':');
+    let Some((prefix, _)) = cur.rsplit_once(':') else {
+      break;
+    };
+    cur = prefix.trim_end_matches(':');
     if cur.is_empty() {
-      return None;
+      break;
     }
   }
-}
-
-#[inline]
-pub(crate) fn lookup_prefix_with_default(map: &HashMap<String, u8>, name: &str) -> Option<u8> {
-  if map.len() <= 8 {
-    let nb = name.as_bytes();
-    let nlen = nb.len();
-    let n0 = nb.first().copied().unwrap_or(0);
-    let mut best_len = 0usize;
-    let mut best = None;
-    let mut default_lvl = None;
-    for (k, &lvl) in map {
-      let kb = k.as_bytes();
-      let kl = kb.len();
-      if kl == 0 {
-        if nlen == 0 {
-          return Some(lvl);
-        }
-        continue;
-      }
-      let k0 = kb[0];
-      if k0 == b'd' && default_lvl.is_none() && kl == 7 && kb == b"default" {
-        if nlen == 7 && nb == b"default" {
-          return Some(lvl);
-        }
-        default_lvl = Some(lvl);
-        continue;
-      }
-      if k0 != n0 {
-        continue;
-      }
-      if kl == nlen {
-        if kb == nb {
-          return Some(lvl);
-        }
-      } else if kl > best_len && kl < nlen && nb[kl] == b':' && kb[kl - 1] != b':' && &nb[..kl] == kb {
-        best_len = kl;
-        best = Some(lvl);
-      }
-    }
-    return best.or(default_lvl);
-  }
-  walk_colon_prefixes(name, |k| map.get(k).copied()).or_else(|| map.get("default").copied())
+  map.get("default").copied()
 }
 
 pub(crate) fn env_filter(get: impl Fn(&str) -> Option<String>) -> Option<LogLevelFilter> {
@@ -376,13 +272,10 @@ impl LogLevelFilter {
     self.default_level
   }
   pub fn targets(&self) -> impl Iterator<Item = (&str, u8)> {
-    self.targets.iter()
+    self.targets.entries.iter().map(|(k, v)| (k.as_ref(), *v))
   }
   pub(crate) fn targets_len(&self) -> usize {
-    self.targets.len()
-  }
-  pub(crate) fn has_targets(&self) -> bool {
-    !self.targets.is_empty()
+    self.targets.entries.len()
   }
   pub fn set_default_level(&mut self, level: Option<u8>) {
     self.default_level = level;
@@ -395,9 +288,6 @@ impl LogLevelFilter {
   }
   #[inline]
   pub fn effective_level(&self, name: &str) -> Option<u8> {
-    if self.targets.is_empty() {
-      return self.default_level;
-    }
-    self.targets.lookup_prefix(name).or(self.default_level)
+    if self.targets.entries.is_empty() { self.default_level } else { self.targets.lookup_prefix(name).or(self.default_level) }
   }
 }

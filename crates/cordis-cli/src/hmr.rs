@@ -3,7 +3,7 @@ use crate::macros::push_u64;
 #[cfg(feature = "template")]
 use crate::runtime::{TemplateServiceEvent, TemplateServiceRegistry};
 use crate::runtime::{WatchDebouncer, run_debounced_channel_loop};
-use crate::wasm_host::{WasmDeclReloadContext, load_confined_sidecar_manifest, resolve_wasm_manifest_for_path};
+use crate::wasm_host::{WasmDeclReloadContext, decode_sidecar_manifest_bytes, read_confined_sidecar_bundle, resolve_wasm_manifest_from_preread};
 use crate::{
   DEFAULT_CHANNEL_CAPACITY, DEFAULT_MAX_PENDING, HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_RELOAD_ROUTE, HMR_SESSION_COOKIE_NAME, JS_CONTENT_TYPE, MAX_HMR_RELOAD_PATH_LEN, MAX_HMR_RELOAD_PATHS,
   MAX_HMR_SSE_SUBSCRIBERS, MAX_MANIFEST_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, POSTCARD_CONTENT_TYPE, decode_postcard, ensure, now_epoch_ms,
@@ -98,6 +98,7 @@ impl ReloadEvent {
 struct TemplateCacheSnapshot {
   key: usize,
   cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>,
+  service: Option<Arc<cordis_template::TemplateService>>,
   root_dir: Option<PathBuf>,
   known_paths: HashSet<PathBuf>,
 }
@@ -119,6 +120,7 @@ enum Change {
 #[cfg(all(not(target_arch = "wasm32"), feature = "hmr", feature = "template"))]
 struct TrackedTemplateCache {
   cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>,
+  service: Option<Arc<cordis_template::TemplateService>>,
   root_dir: Option<PathBuf>,
   known_paths: HashSet<PathBuf>,
   registry_refs: usize,
@@ -182,6 +184,9 @@ impl WasmHmr {
     let mut missing = Vec::new();
     let mut cur = normalized.as_path();
     while let Some(parent) = cur.parent() {
+      if std::fs::symlink_metadata(cur).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
+      }
       if parent == cur || parent.as_os_str().is_empty() {
         break;
       }
@@ -387,7 +392,7 @@ impl WasmHmr {
     #[cfg(feature = "template")]
     {
       if let Some(tpl_svc) = self.inner.ctx.get_service::<cordis_template::TemplateService>() {
-        self.attach_template_watcher(Arc::clone(&watcher), tpl_svc.cache());
+        self.attach_template_watcher_with_service(Arc::clone(&watcher), tpl_svc.cache(), Some(tpl_svc.into_inner()));
       }
       self.attach_existing_template_caches_to_watcher(&watcher);
     }
@@ -459,7 +464,9 @@ impl WasmHmr {
     self.attach_template_watchers(caches.into_iter().map(|(k, r, c)| (k, Arc::clone(watcher), r, c)));
   }
   #[cfg(feature = "template")]
-  fn on_template_cache_added(&self, cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>, root_dir: Option<PathBuf>, initial_paths: Vec<PathBuf>) {
+  fn on_template_cache_added(
+    &self, cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>, service: Option<Arc<cordis_template::TemplateService>>, root_dir: Option<PathBuf>, initial_paths: Vec<PathBuf>,
+  ) {
     let ckey = Arc::as_ptr(&cache) as usize;
     let (needs_attach, effective_root) = {
       let mut map = lock(&self.inner.template_caches);
@@ -469,6 +476,9 @@ impl WasmHmr {
           if root_updated {
             e.root_dir = root_dir;
           }
+          if e.service.is_none() && service.is_some() {
+            e.service = service;
+          }
           e.known_paths.extend(initial_paths);
           let z = e.registry_refs == 0 || root_updated;
           e.registry_refs = e.registry_refs.saturating_add(1);
@@ -476,7 +486,7 @@ impl WasmHmr {
         }
         None => {
           let r = root_dir.clone();
-          map.insert(ckey, TrackedTemplateCache { cache: Arc::clone(&cache), root_dir, known_paths: initial_paths.into_iter().collect(), registry_refs: 1, watchers: HashMap::new() });
+          map.insert(ckey, TrackedTemplateCache { cache: Arc::clone(&cache), service, root_dir, known_paths: initial_paths.into_iter().collect(), registry_refs: 1, watchers: HashMap::new() });
           (true, r)
         }
       }
@@ -519,7 +529,7 @@ impl WasmHmr {
       match ev {
         TemplateServiceEvent::Added(svc) => {
           let cache = svc.cache();
-          hmr.on_template_cache_added(Arc::clone(&cache), reg_cb.root_for_cache(&cache), reg_cb.initial_paths_for_cache(&cache));
+          hmr.on_template_cache_added(Arc::clone(&cache), Some(svc), reg_cb.root_for_cache(&cache), reg_cb.initial_paths_for_cache(&cache));
         }
         TemplateServiceEvent::Removed(svc) => hmr.on_template_cache_removed(svc.cache()),
       }
@@ -531,15 +541,22 @@ impl WasmHmr {
     }
     for svc in initial {
       let cache = svc.cache();
-      self.on_template_cache_added(Arc::clone(&cache), registry.root_for_cache(&cache), registry.initial_paths_for_cache(&cache));
+      self.on_template_cache_added(Arc::clone(&cache), Some(svc), registry.root_for_cache(&cache), registry.initial_paths_for_cache(&cache));
     }
   }
   #[cfg(feature = "template")]
   pub fn attach_template_watcher(&self, watcher: Arc<Watcher>, cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>) {
+    self.attach_template_watcher_with_service(watcher, cache, None);
+  }
+  #[cfg(feature = "template")]
+  fn attach_template_watcher_with_service(&self, watcher: Arc<Watcher>, cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>, service: Option<Arc<cordis_template::TemplateService>>) {
     let (ckey, wkey) = (Arc::as_ptr(&cache) as usize, Arc::as_ptr(&watcher) as usize);
     let root_dir = {
-      let map = lock(&self.inner.template_caches);
-      if let Some(e) = map.get(&ckey) {
+      let mut map = lock(&self.inner.template_caches);
+      if let Some(e) = map.get_mut(&ckey) {
+        if e.service.is_none() && service.is_some() {
+          e.service = service;
+        }
         if e.watchers.contains_key(&wkey) {
           return;
         }
@@ -551,7 +568,7 @@ impl WasmHmr {
     let tw = self.create_template_watcher(Arc::clone(&watcher), root_dir, Arc::clone(&cache));
     let prev = lock(&self.inner.template_caches)
       .entry(ckey)
-      .or_insert_with(|| TrackedTemplateCache { cache, root_dir: None, known_paths: HashSet::new(), registry_refs: 0, watchers: HashMap::new() })
+      .or_insert_with(|| TrackedTemplateCache { cache, service: None, root_dir: None, known_paths: HashSet::new(), registry_refs: 0, watchers: HashMap::new() })
       .watchers
       .insert(wkey, tw);
     if let Some(old) = prev {
@@ -568,7 +585,7 @@ impl WasmHmr {
         let ckey = Arc::as_ptr(&cache) as usize;
         let attached = lock(&self.inner.template_caches).get(&ckey).is_some_and(|e| e.watchers.contains_key(&wkey));
         if !attached && root_key != Some(ckey) && seen.insert(ckey) {
-          self.attach_template_watcher(Arc::clone(watcher), cache);
+          self.attach_template_watcher_with_service(Arc::clone(watcher), cache, Some(svc.into_inner()));
         }
       }
     }
@@ -607,27 +624,74 @@ impl WasmHmr {
     let fallback_name = Some(e.manifest.name.trim()).filter(|n| !n.is_empty()).unwrap_or("wasm-plugin").to_owned();
     let mk_err = |name: &str, phase, message, fiber_ids| ReloadEvent::Failed { path: pstr.clone(), error: ReloadError { phase, plugin_name: name.to_owned(), path: pstr.clone(), message, fiber_ids } };
     let (prep_key, prep_loader, prep_fallback, prep_rc, prep_manifest) = (key.clone(), loader.clone(), fallback_name.clone(), e.reload_context.clone(), Arc::clone(&e.manifest));
+    let (prev_generation, prev_digest, prev_sig_digest, prev_manifest_digest) = (e.generation, e.digest, e.sig_digest, e.manifest_digest);
     let prep_res = tokio::task::spawn_blocking(move || {
-      let (cur_sig, cur_man, sidecar_base) = (Self::hash_sidecar(&prep_key), Self::hash_manifest_sidecar(&prep_key), non_empty_parent(&prep_key));
-      let resolved = if let Some(ref rc) = prep_rc {
-        resolve_wasm_manifest_for_path(&prep_key, &prep_fallback, &rc.decl, rc.base_dir.as_deref().or(sidecar_base), Some(&prep_loader), rc.preloaded_manifest.as_ref(), &rc.cli_inject)
-          .map(Arc::new)
-          .map_err(|er| format!("{}: {}", er.0, er.1))
+      let sidecar_base = prep_rc.as_ref().and_then(|rc| rc.base_dir.as_deref()).or_else(|| non_empty_parent(&prep_key));
+      let bundle = match read_confined_sidecar_bundle(&prep_key, sidecar_base, MAX_SIGNATURE_FILE_BYTES, MAX_MANIFEST_FILE_BYTES) {
+        Ok(b) => b,
+        Err(err) => return (None, None, Err(err), None, None, false),
+      };
+      let cur_sig = bundle.sig.as_ref().map(|(_, b)| blake3_hash(b));
+      let cur_man = bundle.manifest.as_ref().map(|(_, b)| blake3_hash(b));
+      let (sig_same, man_same) = (cur_sig == prev_sig_digest, cur_man == prev_manifest_digest);
+      let resolved: Result<Arc<WasmPluginManifest>, String> = if prev_generation > 1 && sig_same && man_same {
+        Ok(prep_manifest)
       } else {
-        match load_confined_sidecar_manifest(&prep_key, sidecar_base) {
-          Ok(Some((_, loaded))) => crate::wasm_host::detect_sidecar_signature(&prep_key, sidecar_base, &loaded)
-            .and_then(|_| crate::wasm_host::validate_manifest_policy(&prep_loader, &loaded).map(|_| Arc::new(loaded)).map_err(|er| er.to_string())),
-          Ok(None) => Ok(prep_manifest),
-          Err(er) => Err(er),
+        let decoded_sidecar = match bundle.manifest.as_ref() {
+          Some((p, b)) => match decode_sidecar_manifest_bytes(p, b) {
+            Ok(m) => Some((p.clone(), m)),
+            Err(err) => return (cur_sig, cur_man, Err(err), None, None, false),
+          },
+          None => None,
+        };
+        if let Some(ref rc) = prep_rc {
+          resolve_wasm_manifest_from_preread(&prep_fallback, &rc.decl, &prep_loader, rc.preloaded_manifest.as_ref(), decoded_sidecar, bundle.sig.as_ref().map(|(p, _)| p.as_path()), &rc.cli_inject)
+            .map(Arc::new)
+            .map_err(|er| format!("{}: {}", er.0, er.1))
+        } else {
+          match decoded_sidecar {
+            Some((_, loaded)) => crate::wasm_host::validate_manifest_policy(&prep_loader, &loaded).map(|_| Arc::new(loaded)).map_err(|er| er.to_string()),
+            None => Ok(prep_manifest),
+          }
         }
       };
-      (cur_sig, cur_man, resolved)
+      let effective = match resolved {
+        Ok(m) => m,
+        Err(err) => return (cur_sig, cur_man, Err(err), None, None, false),
+      };
+      let detached_env = if prep_loader.trust_policy() == cordis_package_wasm::WasmTrustPolicy::Strict && effective.signature.is_none() {
+        match bundle.sig.as_ref() {
+          Some((_, b)) => match cordis_package_wasm::decode_wasm_envelope(b) {
+            Ok(env) => Some(env),
+            Err(er) => return (cur_sig, cur_man, Err(er.to_string()), None, None, false),
+          },
+          None => None,
+        }
+      } else {
+        None
+      };
+      if prep_loader.module_root().is_none() {
+        let max_bytes = prep_loader.resolve_manifest_limits(&effective).map_or(crate::MAX_WASM_FILE_BYTES, |l| l.max_wasm_module_bytes);
+        let wasm_bytes = match cordis_package_wasm::read_regular_file_relative_bounded_io(&bundle.anchor, &bundle.rel_wasm, &prep_key, max_bytes) {
+          Ok(b) => b,
+          Err(er) => return (cur_sig, cur_man, Err(er.to_string()), None, None, false),
+        };
+        if skip_unchanged && sig_same && man_same && prev_digest != Blake3Hash::ZERO && blake3_hash(&wasm_bytes) == prev_digest {
+          return (cur_sig, cur_man, Ok(effective), None, None, true);
+        }
+        (cur_sig, cur_man, Ok(effective), Some(wasm_bytes), detached_env, false)
+      } else {
+        (cur_sig, cur_man, Ok(effective), None, detached_env, false)
+      }
     })
     .await;
-    let (cur_sig_digest, cur_manifest_digest, resolved_manifest) = match prep_res {
+    let (cur_sig_digest, cur_manifest_digest, resolved_manifest, preread_wasm, detached_envelope, unchanged_skip) = match prep_res {
       Ok(v) => v,
       Err(err) => return mk_err(&fallback_name, ReloadErrorPhase::Compile, format!("reload preparation task failed: {err}"), vec![]),
     };
+    if unchanged_skip {
+      return ReloadEvent::Skipped { path: pstr, reason: "artifact digest unchanged".into() };
+    }
     let (sig_unchanged, manifest_unchanged) = (cur_sig_digest == e.sig_digest, cur_manifest_digest == e.manifest_digest);
     let invalidate_digests = || {
       if (!sig_unchanged || !manifest_unchanged)
@@ -650,7 +714,11 @@ impl WasmHmr {
     };
     let name = Some(effective_manifest.name.trim()).filter(|n| !n.is_empty()).map_or(fallback_name, str::to_owned);
     let skip = (skip_unchanged && sig_unchanged && manifest_unchanged && e.digest != Blake3Hash::ZERO).then_some(e.digest);
-    let comp = match loader.compile(WasmSource::File(key.clone()), CompileOptions { manifest: Some((*effective_manifest).clone()), skip_if_digest: skip, ..CompileOptions::default() }).await {
+    let source = match preread_wasm {
+      Some(bytes) => WasmSource::bytes(name.clone(), bytes),
+      None => WasmSource::File(key.clone()),
+    };
+    let comp = match loader.compile(source, CompileOptions { envelope: detached_envelope, manifest: Some((*effective_manifest).clone()), skip_if_digest: skip }).await {
       Ok(Some(c)) => c,
       Ok(None) => return ReloadEvent::Skipped { path: pstr, reason: "artifact digest unchanged".into() },
       Err(er) => {
@@ -767,70 +835,41 @@ impl WasmHmr {
       .collect()
   }
   #[cfg(feature = "template")]
-  fn resolve_cache_key(
-    cache: &std::sync::RwLock<cordis_template::TemplateCache>, norm_path: &Path, canon_path: Option<&Path>, root_dir: Option<(&Path, Option<&Path>)>, watcher_roots: &[(PathBuf, PathBuf)],
-  ) -> Option<PathBuf> {
-    if let Some((nr, cr)) = root_dir {
-      return canon_path
-        .and_then(|cp| cr.and_then(|r| cp.strip_prefix(r).ok()).or_else(|| cp.strip_prefix(nr).ok()))
-        .or_else(|| cr.and_then(|r| norm_path.strip_prefix(r).ok()))
-        .or_else(|| norm_path.strip_prefix(nr).ok())
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf);
+  fn reload_template_entry(
+    cache: &std::sync::RwLock<cordis_template::TemplateCache>, service: Option<&Arc<cordis_template::TemplateService>>, key: &Path, source: &str,
+  ) -> Result<(), cordis_template::TemplateError> {
+    match service {
+      Some(svc) => svc.register_template(key, source).map(|_| ()),
+      None => cordis_core::lock::write(cache).reload_source(key, source).map(|_| ()),
     }
-    {
-      let guard = cordis_core::lock::read(cache);
-      if guard.get_by_path(norm_path).is_some() {
-        return Some(norm_path.to_path_buf());
-      }
-      if let Some(cp) = canon_path
-        && guard.get_by_path(cp).is_some()
-      {
-        return Some(cp.to_path_buf());
-      }
-    }
-    watcher_roots
-      .iter()
-      .find_map(|(raw, canon)| {
-        canon_path
-          .and_then(|cp| cp.strip_prefix(canon).ok().or_else(|| cp.strip_prefix(raw).ok()))
-          .or_else(|| norm_path.strip_prefix(canon).ok())
-          .or_else(|| norm_path.strip_prefix(raw).ok())
-          .filter(|p| !p.as_os_str().is_empty())
-          .map(Path::to_path_buf)
-      })
-      .or_else(|| Some(norm_path.to_path_buf()))
   }
   #[cfg(feature = "template")]
-  fn path_in_root(norm_path: &Path, canon_path: Option<&Path>, root_dir: Option<(&Path, Option<&Path>)>) -> bool {
-    let Some((nr, cr)) = root_dir else { return true };
-    norm_path.starts_with(nr) || cr.is_some_and(|r| norm_path.starts_with(r)) || canon_path.is_some_and(|cp| cp.starts_with(nr) || cr.is_some_and(|r| cp.starts_with(r)))
+  fn resolve_cache_key(cache: &std::sync::RwLock<cordis_template::TemplateCache>, canon_path: Option<&Path>, root_dir: Option<&Path>, watcher_roots: &[(PathBuf, PathBuf)]) -> Option<PathBuf> {
+    let cp = canon_path?;
+    if let Some(cr) = root_dir {
+      return cp.strip_prefix(cr).ok().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf);
+    }
+    if cordis_core::lock::read(cache).get_by_path(cp).is_some() {
+      return Some(cp.to_path_buf());
+    }
+    if !watcher_roots.is_empty() {
+      return watcher_roots.iter().find_map(|(_, canon)| cp.strip_prefix(canon).ok().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf));
+    }
+    Some(cp.to_path_buf())
+  }
+  #[cfg(feature = "template")]
+  fn path_in_root(canon_path: Option<&Path>, root_dir: Option<&Path>) -> bool {
+    let Some(cr) = root_dir else { return canon_path.is_some() };
+    canon_path.is_some_and(|cp| cp.starts_with(cr))
   }
   #[cfg(feature = "template")]
   fn evict_removed_dir(
-    cache: &std::sync::RwLock<cordis_template::TemplateCache>, norm_path: &Path, canon_path: Option<&Path>, root_dir: Option<(&Path, Option<&Path>)>, watcher_roots: &[(PathBuf, PathBuf)],
-    known: &mut HashSet<PathBuf>,
+    cache: &std::sync::RwLock<cordis_template::TemplateCache>, canon_path: Option<&Path>, root_dir: Option<&Path>, watcher_roots: &[(PathBuf, PathBuf)], known: &mut HashSet<PathBuf>,
   ) {
-    let rel_prefix = if let Some((nr, cr)) = root_dir {
-      canon_path
-        .and_then(|cp| cr.and_then(|r| cp.strip_prefix(r).ok()).or_else(|| cp.strip_prefix(nr).ok()))
-        .or_else(|| cr.and_then(|r| norm_path.strip_prefix(r).ok()))
-        .or_else(|| norm_path.strip_prefix(nr).ok())
-        .map(Path::to_path_buf)
-    } else {
-      watcher_roots.iter().find_map(|(raw, canon)| {
-        canon_path
-          .and_then(|cp| cp.strip_prefix(canon).ok().or_else(|| cp.strip_prefix(raw).ok()))
-          .or_else(|| norm_path.strip_prefix(canon).ok())
-          .or_else(|| norm_path.strip_prefix(raw).ok())
-          .map(Path::to_path_buf)
-      })
-    };
-    let evicted: Vec<PathBuf> = known
-      .iter()
-      .filter(|k| rel_prefix.as_deref().is_some_and(|p| p.as_os_str().is_empty() || k.starts_with(p)) || k.starts_with(norm_path) || canon_path.is_some_and(|cp| k.starts_with(cp)))
-      .cloned()
-      .collect();
+    let Some(cp) = canon_path else { return };
+    let rel_prefix =
+      if let Some(cr) = root_dir { cp.strip_prefix(cr).ok().map(Path::to_path_buf) } else { watcher_roots.iter().find_map(|(_, canon)| cp.strip_prefix(canon).ok().map(Path::to_path_buf)) };
+    let evicted: Vec<PathBuf> = known.iter().filter(|k| rel_prefix.as_deref().is_some_and(|p| p.as_os_str().is_empty() || k.starts_with(p)) || k.starts_with(cp)).cloned().collect();
     if !evicted.is_empty() {
       let mut guard = cordis_core::lock::write(cache);
       for k in evicted {
@@ -840,13 +879,15 @@ impl WasmHmr {
     }
   }
   #[cfg(feature = "template")]
-  fn restore_evicted_templates(cache: &std::sync::RwLock<cordis_template::TemplateCache>, scan_roots: &[PathBuf], known: &mut HashSet<PathBuf>) {
+  fn restore_evicted_templates(
+    cache: &std::sync::RwLock<cordis_template::TemplateCache>, service: Option<&Arc<cordis_template::TemplateService>>, scan_roots: &[PathBuf], known: &mut HashSet<PathBuf>,
+  ) {
     let max_art = cordis_core::lock::read(cache).max_artifacts();
     for root in scan_roots {
       for (rel, full_path) in Self::collect_disk_template_paths(root, max_art) {
         if cordis_core::lock::read(cache).get_by_path(&rel).is_none()
           && let Ok(src) = cordis_fs::read_bounded_string(&full_path, crate::MAX_CONFIG_FILE_BYTES)
-          && cordis_core::lock::write(cache).compile_and_insert(&rel, &src).is_ok()
+          && Self::reload_template_entry(cache, service, &rel, &src).is_ok()
         {
           known.insert(rel);
         }
@@ -855,7 +896,10 @@ impl WasmHmr {
   }
   #[cfg(feature = "template")]
   fn snapshot_template_caches(&self) -> Vec<TemplateCacheSnapshot> {
-    lock(&self.inner.template_caches).iter().map(|(&key, e)| TemplateCacheSnapshot { key, cache: Arc::clone(&e.cache), root_dir: e.root_dir.clone(), known_paths: e.known_paths.clone() }).collect()
+    lock(&self.inner.template_caches)
+      .iter()
+      .map(|(&key, e)| TemplateCacheSnapshot { key, cache: Arc::clone(&e.cache), service: e.service.clone(), root_dir: e.root_dir.clone(), known_paths: e.known_paths.clone() })
+      .collect()
   }
   #[cfg(feature = "template")]
   async fn reload_template_paths(&self, events: &[(PathBuf, cordis_fs::WatchEventKind)]) -> TemplateReloadOutcome {
@@ -869,36 +913,50 @@ impl WasmHmr {
       let mut out = Vec::with_capacity(caches.len());
       let mut outcome = TemplateReloadOutcome::default();
       let watcher_scan_roots: Vec<PathBuf> = roots.iter().map(|(_, c)| c.clone()).collect();
-      for TemplateCacheSnapshot { key: ckey, cache, root_dir, known_paths: mut known } in caches {
+      let mut canon_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::with_capacity(events_owned.len().min(64));
+      let mut seen_events: HashSet<(PathBuf, cordis_fs::WatchEventKind)> = HashSet::with_capacity(events_owned.len().min(64));
+      let mut prepared: Vec<(PathBuf, Option<PathBuf>, cordis_fs::WatchEventKind, bool)> = Vec::with_capacity(events_owned.len().min(64));
+      for (path, kind) in events_owned {
+        let norm_path = Self::normalize_watch_path(&path);
+        if !seen_events.insert((norm_path.clone(), kind)) {
+          continue;
+        }
+        let canon_path = canon_cache.entry(norm_path).or_insert_with(|| Self::canonicalize_best_effort(&path)).clone();
+        let is_tpl = cordis_template::is_template_path(&path);
+        prepared.push((path, canon_path, kind, is_tpl));
+      }
+      let mut source_cache: HashMap<PathBuf, Result<String, (std::io::ErrorKind, String)>> = HashMap::new();
+      for TemplateCacheSnapshot { key: ckey, cache, service, root_dir, known_paths: mut known } in caches {
         let mut touched = false;
         let mut needs_dir_recovery = false;
-        let root_pair = root_dir.as_deref().map(|r| {
-          let nr = Self::normalize_watch_path(r);
-          let cr = std::fs::canonicalize(r).ok().map(|p| Self::normalize_watch_path(&p));
-          (nr, cr)
-        });
-        let root_ref = root_pair.as_ref().map(|(nr, cr)| (nr.as_path(), cr.as_deref()));
-        for (path, kind) in &events_owned {
-          let norm_path = Self::normalize_watch_path(path);
-          let canon_path = Self::canonicalize_best_effort(path);
+        let canon_root = root_dir.as_deref().and_then(Self::canonicalize_best_effort);
+        let root_ref = canon_root.as_deref();
+        if root_dir.is_some() && root_ref.is_none() {
+          continue;
+        }
+        for (path, canon_path, kind, is_tpl) in &prepared {
           let is_dir_or_any = matches!(kind, cordis_fs::WatchEventKind::CreateDir | cordis_fs::WatchEventKind::RemoveDir | cordis_fs::WatchEventKind::Any);
-          if is_dir_or_any && Self::path_in_root(&norm_path, canon_path.as_deref(), root_ref) {
+          if is_dir_or_any && Self::path_in_root(canon_path.as_deref(), root_ref) {
             if matches!(kind, cordis_fs::WatchEventKind::RemoveDir) {
-              Self::evict_removed_dir(&cache, &norm_path, canon_path.as_deref(), root_ref, &roots, &mut known);
+              Self::evict_removed_dir(&cache, canon_path.as_deref(), root_ref, &roots, &mut known);
             }
             needs_dir_recovery = true;
             touched = true;
-            if !cordis_template::is_template_path(path) {
+            if !*is_tpl {
               continue;
             }
           }
-          let Some(key) = Self::resolve_cache_key(&cache, &norm_path, canon_path.as_deref(), root_ref, &roots) else {
+          let Some(key) = Self::resolve_cache_key(&cache, canon_path.as_deref(), root_ref, &roots) else {
+            continue;
+          };
+          let Some(read_path) = canon_path.as_deref() else {
             continue;
           };
           touched = true;
-          match cordis_fs::read_bounded_string(path, crate::MAX_CONFIG_FILE_BYTES) {
-            Ok(source) => match cordis_core::lock::write(&cache).reload_source(&key, &source) {
-              Ok(_) => {
+          let read_res = source_cache.entry(read_path.to_path_buf()).or_insert_with(|| cordis_fs::read_bounded_string(read_path, crate::MAX_CONFIG_FILE_BYTES).map_err(|e| (e.kind(), e.to_string())));
+          match read_res {
+            Ok(source) => match Self::reload_template_entry(&cache, service.as_ref(), &key, source) {
+              Ok(()) => {
                 known.insert(key);
               }
               Err(err) => {
@@ -911,11 +969,11 @@ impl WasmHmr {
                 });
               }
             },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err((std::io::ErrorKind::NotFound, _)) => {
               let _ = cordis_core::lock::write(&cache).remove_path(&key);
               known.remove(&key);
             }
-            Err(err) => {
+            Err((_, err)) => {
               outcome.errors.push(ReloadError {
                 phase: ReloadErrorPhase::Compile,
                 plugin_name: key.to_string_lossy().into_owned(),
@@ -928,7 +986,7 @@ impl WasmHmr {
         }
         if needs_dir_recovery {
           let scan_roots: Vec<PathBuf> = root_dir.as_ref().map_or_else(|| watcher_scan_roots.clone(), |r| vec![r.clone()]);
-          Self::restore_evicted_templates(&cache, &scan_roots, &mut known);
+          Self::restore_evicted_templates(&cache, service.as_ref(), &scan_roots, &mut known);
         }
         if touched {
           outcome.touched = true;
@@ -967,7 +1025,7 @@ impl WasmHmr {
     }
     let updated = tokio::task::spawn_blocking(move || {
       let mut out = Vec::with_capacity(caches.len());
-      for TemplateCacheSnapshot { key: ckey, cache, root_dir, known_paths: prev_known } in caches {
+      for TemplateCacheSnapshot { key: ckey, cache, service, root_dir, known_paths: prev_known } in caches {
         let scan_roots: Vec<PathBuf> = root_dir.as_ref().map_or_else(|| roots.clone(), |r| vec![r.clone()]);
         let max_art = cordis_core::lock::read(&cache).max_artifacts();
         let mut disk_files: Vec<(PathBuf, String)> = Vec::new();
@@ -986,14 +1044,9 @@ impl WasmHmr {
               let _ = w.remove_path(old);
             }
           }
-          for (rel, src) in &disk_files {
-            let _ = w.reload_source(rel, src);
-          }
-          for (rel, src) in &disk_files {
-            if w.get_by_path(rel).is_none() {
-              let _ = w.compile_and_insert(rel, src);
-            }
-          }
+        }
+        for (rel, src) in &disk_files {
+          let _ = Self::reload_template_entry(&cache, service.as_ref(), rel, src);
         }
         out.push((ckey, disk_set));
       }

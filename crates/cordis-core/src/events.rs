@@ -2489,7 +2489,7 @@ impl<E: EventKey<Mode = SyncMode>> SyncEmitter for SyncDispatch<E> {
     {
       return Self::run_wild_cache(bus, wc, scope, arg);
     }
-    if (TLS_HIT || snap.all_unscoped)
+    if snap.all_unscoped
       && shard.dispose_epoch.load(Ordering::Acquire) == snap.dispose_epoch
       && let Some(FastSlice::One { f, .. }) = snap.fast.as_ref().and_then(|a| a.downcast_ref::<FastSync<E::Payload>>())
     {
@@ -3372,7 +3372,7 @@ impl EventBus {
         if !snap.has_capped && snap.dispose_epoch != u64::MAX {
           self.record_event_tls(EventTlsKey { tls_idx, shard_idx, name: D::Key::NAME, ver, wild_epoch: 0 }, snap.dispose_epoch, || EventTlsEntry::Exact(Arc::clone(snap)));
         }
-        return D::run_snap::<true>(self, shard, snap, None, scope, arg);
+        return D::run_snap::<false>(self, shard, snap, None, scope, arg);
       }
     } else if (ver & (1 | TRACE_ACTIVE_BIT)) == 0 && (ver & WILD_ACTIVE_BIT) != 0 {
       let wild_epoch = self.wildcards.sync_epoch();
@@ -3384,7 +3384,7 @@ impl EventBus {
               let slot = &slots[tls_idx];
               if slot.bus_id == self.id && slot.shard_ver == ver && slot.wild_epoch == wild_epoch && slot.name_eq(D::Key::NAME) {
                 match &slot.entry {
-                  EventTlsEntry::Exact(snap) => Some(D::run_snap::<true>(self, shard, snap, None, scope, arg)),
+                  EventTlsEntry::Exact(snap) => Some(D::run_snap::<false>(self, shard, snap, None, scope, arg)),
                   EventTlsEntry::Wild(wc) => Some(D::run_wild_cache(self, wc, scope, arg)),
                   EventTlsEntry::Empty => None,
                 }

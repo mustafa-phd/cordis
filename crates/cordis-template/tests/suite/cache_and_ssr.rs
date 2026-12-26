@@ -2249,6 +2249,40 @@ fn watcher_rotated_canonical_root_retains_prev_root_for_confinement() {
   assert!(cache.read().unwrap().get_by_path("pages/home.cordis").is_none());
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn buffered_render_and_service_enforce_max_output_bytes() {
+  use cordis_template::{TemplateCompiler, render_to_string};
+
+  let tpl = TemplateCompiler::new().compile("<p>0123456789</p>").unwrap();
+  let exact_len = "<p>0123456789</p>".len();
+
+  // Exact limit succeeds in render_to_string
+  let mut ctx = RenderContext::new();
+  ctx.options.max_output_bytes = Some(exact_len);
+  assert_eq!(render_to_string(&tpl, &HashMap::new(), &ctx).unwrap(), "<p>0123456789</p>");
+
+  // 1 byte below limit fails in render_to_string
+  ctx.options.max_output_bytes = Some(exact_len - 1);
+  let err = render_to_string(&tpl, &HashMap::new(), &ctx).expect_err("render_to_string must enforce max_output_bytes");
+  assert!(err.to_string().contains("max_output_bytes"), "unexpected error: {err}");
+
+  // TemplateService::render enforces configured render_options.max_output_bytes
+  let mut cfg = TemplateConfig::default();
+  cfg.render_options.max_output_bytes = Some(exact_len - 1);
+  let svc = TemplateService::with_config(cfg);
+  svc.register_template("pages/limit.cordis", "<p>0123456789</p>").unwrap();
+  let svc_err = svc.render("pages/limit.cordis", &HashMap::new()).expect_err("TemplateService::render must enforce max_output_bytes");
+  assert!(svc_err.to_string().contains("max_output_bytes"), "unexpected error: {svc_err}");
+
+  // Exact limit succeeds in TemplateService::render
+  let mut ok_cfg = TemplateConfig::default();
+  ok_cfg.render_options.max_output_bytes = Some(exact_len);
+  let ok_svc = TemplateService::with_config(ok_cfg);
+  ok_svc.register_template("pages/limit.cordis", "<p>0123456789</p>").unwrap();
+  assert_eq!(ok_svc.render("pages/limit.cordis", &HashMap::new()).unwrap().html, "<p>0123456789</p>");
+}
+
 #[test]
 fn template_service_buffered_render_enforces_max_output_bytes() {
   let mut cfg = TemplateConfig::default();

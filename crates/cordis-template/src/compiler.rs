@@ -11,7 +11,9 @@ use cordis_ssr::{
 
 use crate::error::{SourceSpan, TemplateError};
 use crate::expr::{ScopeTable, compile_expr_into, compile_frontmatter_into, trim_with_lead};
-use crate::ir::{CompiledTemplate, DEFAULT_MAX_SOURCE_BYTES, DEFAULT_SLOT, EscapeContext, ExprId, ExprNode, IrOp, PropArg, PropSchema, SanitizedAttrKind, VmLimits, compute_template_hash};
+use crate::ir::{
+  CompiledTemplate, DEFAULT_MAX_SOURCE_BYTES, DEFAULT_SLOT, EscapeContext, ExprId, ExprNode, IrOp, MAX_EXEC_BUILD_DEPTH, PropArg, PropSchema, SanitizedAttrKind, VmLimits, compute_template_hash,
+};
 use crate::render::{AttrPolicy, classify_html_attr, write_sanitized_attr_value};
 
 type FrontmatterSplit<'a> = (Option<(&'a str, usize)>, &'a str, usize);
@@ -83,7 +85,7 @@ impl TemplateCompiler {
       i: body_offset,
       end: source.len(),
       depth: 0,
-      max_depth: self.limits.max_depth,
+      max_depth: self.limits.max_depth.min(MAX_EXEC_BUILD_DEPTH),
       limits: &self.limits,
       eof_no_gt: false,
       lower: &mut lower,
