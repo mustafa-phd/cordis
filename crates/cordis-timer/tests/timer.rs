@@ -1342,6 +1342,7 @@ async fn multithreaded_driver_exit_never_spawns_duplicate_drivers() {
     let sentinel = timer.after_in(&root, Duration::from_secs(3600), async {});
     assert!(sentinel.is_active());
     assert!(timer.job(sentinel.id()).is_some());
+    assert!(timer.wait_idle(Some(Duration::from_secs(5))).await);
     wait_for_alive_tasks(&metrics, baseline + 1, "single driver task with sentinel active").await;
     assert_eq!(timer.active_count(), 1);
 
@@ -2624,11 +2625,27 @@ async fn slab_slot_reuse_after_cancel_fiber_does_not_fire_prematurely() {
 
   let h_child = timer.after_in(&child_ctx, Duration::from_millis(50), async {});
   let recycled_slot = h_child.id() & SLOT_MASK;
+  let recycled_shard = (h_child.id() >> 24) & 31;
   child.dispose().await.unwrap();
   assert!(h_child.is_cancelled());
 
+  // Spawn child fibers until one lands on the same shard as the disposed child to verify intra-shard slab slot reuse.
+  let mut same_shard_ctx = None;
+  let mut extra_children = Vec::new();
+  for _ in 0..64 {
+    let (c, ctx) = spawn_child_ctx(&root).await;
+    let probe = timer.after_in(&ctx, Duration::from_secs(3600), async {});
+    let shard = (probe.id() >> 24) & 31;
+    probe.cancel();
+    if shard == recycled_shard {
+      same_shard_ctx = Some((c, ctx));
+      break;
+    }
+    extra_children.push(c);
+  }
+  let (same_child, reuse_ctx) = same_shard_ctx.expect("expected a child fiber mapping to the same shard");
   let (tx, mut rx) = mpsc::unbounded_channel();
-  let h_long = timer.after_in(&root, Duration::from_millis(500), async move {
+  let h_long = timer.after_in(&reuse_ctx, Duration::from_millis(500), async move {
     let _ = tx.send(());
   });
   assert_eq!(h_long.id() & SLOT_MASK, recycled_slot, "new timer must reuse cancel_fiber-evicted slab slot");
@@ -2640,6 +2657,10 @@ async fn slab_slot_reuse_after_cancel_fiber_does_not_fire_prematurely() {
   tokio::time::advance(Duration::from_millis(1)).await;
   recv_tick(&mut rx, "long timer on cancel_fiber reused slot").await;
 
+  same_child.dispose().await.unwrap();
+  for c in extra_children {
+    c.dispose().await.unwrap();
+  }
   sentinel.cancel();
   root.fiber().dispose().await.unwrap();
 }
@@ -3701,10 +3722,15 @@ async fn jobs_ordering_and_active_list_integrity_after_spike_and_drain() {
   assert_eq!(timer.active_count(), 4 + ORDERED_SURVIVORS);
   assert!(timer.jobs().iter().all(TimerHandle::is_active));
 
-  // Advance virtual time past all staggered surviving timers and verify exact deadline firing order after heap_compact_marked.
-  tokio::time::advance(Duration::from_millis(200)).await;
+  // Advance virtual time in steps past all staggered surviving timers and verify exact deadline firing order after heap_compact_marked.
   let mut fired_order = Vec::with_capacity(ORDERED_SURVIVORS);
-  for _ in 0..ORDERED_SURVIVORS {
+  for _ in 0..14 {
+    tokio::time::advance(Duration::from_millis(15)).await;
+    while let Ok(v) = surv_rx.try_recv() {
+      fired_order.push(v);
+    }
+  }
+  while fired_order.len() < ORDERED_SURVIVORS {
     fired_order.push(recv_tick(&mut surv_rx, "post-cancel_fiber surviving timer").await);
   }
   assert_eq!(fired_order, (0..ORDERED_SURVIVORS).collect::<Vec<_>>());
