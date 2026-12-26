@@ -10,25 +10,6 @@ use cordis_core::Context;
 use cordis_timer::{CronSchedule, CronTimeZone, JobOptions, TimerSchedule, TimerService};
 use tokio::sync::Notify;
 
-fn bench(name: &str, iters: u32, mut f: impl FnMut()) {
-  for _ in 0..(iters / 10).max(1) {
-    f();
-  }
-  const SAMPLES: usize = 7;
-  let mut times = [Duration::ZERO; SAMPLES];
-  for slot in &mut times {
-    let start = Instant::now();
-    for _ in 0..iters {
-      f();
-    }
-    *slot = start.elapsed();
-  }
-  times.sort_unstable();
-  let median = times[SAMPLES / 2];
-  let ns_per_op = median.as_secs_f64() * 1e9 / f64::from(iters);
-  println!("{name:<42} {ns_per_op:>10.1} ns/op  (median of {SAMPLES} x {iters})");
-}
-
 fn bench_median(name: &str, samples: usize, iters: u32, mut f: impl FnMut()) -> f64 {
   for _ in 0..(iters / 10).max(1) {
     f();
@@ -50,6 +31,10 @@ fn bench_median(name: &str, samples: usize, iters: u32, mut f: impl FnMut()) -> 
     println!("{name:<42} {:>10.1} ns/op  (median of {samples} x {iters})", ns_per_op);
   }
   ns_per_op
+}
+
+fn bench(name: &str, iters: u32, f: impl FnMut()) {
+  let _ = bench_median(name, 7, iters, f);
 }
 
 #[test]

@@ -10,4 +10,4 @@ pub use cron::{
   MIN_UTC_OFFSET_SECS,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use service::{JobOptions, MisfirePolicy, ScheduleError, TimerHandle, TimerKind, TimerSchedule, TimerService};
+pub use service::{FailurePolicy, JobOptions, MisfirePolicy, ScheduleError, TimerHandle, TimerKind, TimerSchedule, TimerService};
