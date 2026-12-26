@@ -160,78 +160,90 @@ struct InlineSummary {
 
 fn walk_ops_summary(
   frontmatter: Option<&Frontmatter>, exprs_len: usize, expr_lit_bytes: usize, ops: &[IrOp], max_depth: Option<usize>, fm_slots: Option<u32>,
-  mut check_expr: impl FnMut(ExprId) -> Result<(), TemplateError>,
+  check_expr: impl FnMut(ExprId) -> Result<(), TemplateError>,
 ) -> Result<(InlineSummary, usize), TemplateError> {
-  fn walk(
-    ops: &[IrOp], depth: usize, max_depth: Option<usize>, fm_slots: Option<u32>, check: &mut impl FnMut(ExprId) -> Result<(), TemplateError>, s: &mut InlineSummary, est: &mut usize,
-  ) -> Result<(), TemplateError> {
-    if let Some(limit) = max_depth
-      && depth > limit
-    {
-      return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit }, SourceSpan::default()));
-    }
-    for op in ops {
-      s.op_count = s.op_count.saturating_add(1);
-      match op {
-        IrOp::StaticHtml(h) => *est = est.saturating_add(h.len()),
-        IrOp::TextExpr { expr, .. } | IrOp::RawExpr { expr, .. } => {
-          *est = est.saturating_add(32);
-          check(*expr)?;
-        }
-        IrOp::SanitizedAttr { parts, .. } => {
-          *est = est.saturating_add(32);
-          walk(parts, depth + 1, max_depth, fm_slots, check, s, est)?;
-        }
-        IrOp::GuardedAttr { prefix, parts, .. } => {
-          *est = est.saturating_add(prefix.len()).saturating_add(2);
-          walk(parts, depth + 1, max_depth, fm_slots, check, s, est)?;
-        }
-        IrOp::Conditional { branches, else_ops } => {
-          for (cond, _, bops) in branches {
-            check(*cond)?;
-            walk(bops, depth + 1, max_depth, fm_slots, check, s, est)?;
+  struct OpsWalker<F> {
+    max_depth: Option<usize>,
+    fm_slots: Option<u32>,
+    check: F,
+    s: InlineSummary,
+    est: usize,
+  }
+  impl<F: FnMut(ExprId) -> Result<(), TemplateError>> OpsWalker<F> {
+    fn walk(&mut self, ops: &[IrOp], depth: usize) -> Result<(), TemplateError> {
+      if let Some(limit) = self.max_depth
+        && depth > limit
+      {
+        return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit }, SourceSpan::default()));
+      }
+      for op in ops {
+        self.s.op_count = self.s.op_count.saturating_add(1);
+        match op {
+          IrOp::StaticHtml(h) => self.est = self.est.saturating_add(h.len()),
+          IrOp::TextExpr { expr, .. } | IrOp::RawExpr { expr, .. } => {
+            self.est = self.est.saturating_add(32);
+            (self.check)(*expr)?;
           }
-          walk(else_ops, depth + 1, max_depth, fm_slots, check, s, est)?;
-        }
-        IrOp::Loop { iterable, item_slot, index_slot, body, else_ops, .. } => {
-          s.has_loop = true;
-          if let Some(fms) = fm_slots {
-            let max_slot = (fms as u64).saturating_add((depth as u64).saturating_add(1).saturating_mul(2)).min(u32::MAX as u64 - 1) as u32;
-            for (label, slot) in [("item_slot", Some(*item_slot)), ("index_slot", *index_slot)] {
-              if let Some(sl) = slot
-                && sl >= max_slot
-              {
-                return Err(TemplateError::Codec(format!("loop {label} {sl} out of bounds (max {max_slot})")));
+          IrOp::SanitizedAttr { parts, .. } => {
+            self.est = self.est.saturating_add(32);
+            self.walk(parts, depth + 1)?;
+          }
+          IrOp::GuardedAttr { prefix, parts, .. } => {
+            self.est = self.est.saturating_add(prefix.len()).saturating_add(2);
+            self.walk(parts, depth + 1)?;
+          }
+          IrOp::Conditional { branches, else_ops } => {
+            for (cond, _, bops) in branches {
+              (self.check)(*cond)?;
+              self.walk(bops, depth + 1)?;
+            }
+            self.walk(else_ops, depth + 1)?;
+          }
+          IrOp::Loop { iterable, item_slot, index_slot, body, else_ops, .. } => {
+            self.s.has_loop = true;
+            if let Some(fms) = self.fm_slots {
+              let max_slot = (fms as u64).saturating_add((depth as u64).saturating_add(1).saturating_mul(2)).min(u32::MAX as u64 - 1) as u32;
+              for (label, slot) in [("item_slot", Some(*item_slot)), ("index_slot", *index_slot)] {
+                if let Some(sl) = slot
+                  && sl >= max_slot
+                {
+                  return Err(TemplateError::Codec(format!("loop {label} {sl} out of bounds (max {max_slot})")));
+                }
               }
             }
+            (self.check)(*iterable)?;
+            self.walk(body, depth + 1)?;
+            self.walk(else_ops, depth + 1)?;
           }
-          check(*iterable)?;
-          walk(body, depth + 1, max_depth, fm_slots, check, s, est)?;
-          walk(else_ops, depth + 1, max_depth, fm_slots, check, s, est)?;
-        }
-        IrOp::SlotOutlet { fallback, .. } => walk(fallback, depth + 1, max_depth, fm_slots, check, s, est)?,
-        IrOp::ComponentCall { props, slots, .. } => {
-          s.has_component_call = true;
-          s.op_count = s.op_count.saturating_add(props.len());
-          for (_, arg) in props {
-            match arg {
-              PropArg::Static(TemplateValue::String(st)) => *est = est.saturating_add(st.len()),
-              PropArg::Static(_) => {}
-              PropArg::Expr { expr, .. } => check(*expr)?,
+          IrOp::SlotOutlet { fallback, .. } => self.walk(fallback, depth + 1)?,
+          IrOp::ComponentCall { props, slots, .. } => {
+            self.s.has_component_call = true;
+            self.s.op_count = self.s.op_count.saturating_add(props.len());
+            for (_, arg) in props {
+              match arg {
+                PropArg::Static(TemplateValue::String(st)) => self.est = self.est.saturating_add(st.len()),
+                PropArg::Static(_) => {}
+                PropArg::Expr { expr, .. } => (self.check)(*expr)?,
+              }
             }
-          }
-          for sops in slots.values() {
-            walk(sops, depth + 1, max_depth, fm_slots, check, s, est)?;
+            for sops in slots.values() {
+              self.walk(sops, depth + 1)?;
+            }
           }
         }
       }
+      Ok(())
     }
-    Ok(())
   }
-  let mut summary = InlineSummary { op_count: frontmatter.map_or(0, |fm| fm.bindings.len()).saturating_add(exprs_len), ..InlineSummary::default() };
-  let mut est = expr_lit_bytes;
-  walk(ops, 0, max_depth, fm_slots, &mut check_expr, &mut summary, &mut est)?;
-  Ok((summary, est.max(64)))
+  let mut w = OpsWalker {
+    max_depth,
+    fm_slots,
+    check: check_expr,
+    s: InlineSummary { op_count: frontmatter.map_or(0, |fm| fm.bindings.len()).saturating_add(exprs_len), ..InlineSummary::default() },
+    est: expr_lit_bytes,
+  };
+  w.walk(ops, 0)?;
+  Ok((w.s, w.est.max(64)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,6 +308,12 @@ pub(crate) struct BlockBatch {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BatchSeg {
+  pub(crate) range: OpRange,
+  pub(crate) batch: BlockBatch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ExprProg {
   range: OpRange,
   static_fuel: u32,
@@ -322,10 +340,12 @@ impl SimpleRef {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExecOp {
   StaticHtml(StrSpan),
+  WriteLocalField { slot: u32, field: StrSpan, ctx: WriteCtx, span: u32 },
   WriteRef { target: SimpleRef, ctx: WriteCtx, span: u32 },
   WriteLocalAddInt { slot: u32, imm: i32, fallback_prog: u32, ctx: WriteCtx, span: u32 },
   WriteLocalFieldTernary(u32),
   WriteExpr { prog_idx: u32, ctx: WriteCtx, span: u32 },
+  BatchRun(u32),
   Cond(u32),
   Loop(u32),
   SanitizedAttr(u32),
@@ -441,6 +461,8 @@ pub(crate) struct ExecProgram {
   pub(crate) root_range: OpRange,
   pub(crate) root_batch: BlockBatch,
   pub(crate) max_slots: u32,
+  pub(crate) single_use_slots: bool,
+  pub(crate) batches: Vec<BatchSeg>,
   pub(crate) ternaries: Vec<TernaryFieldExec>,
   pub(crate) conds: Vec<CondExec>,
   pub(crate) loops: Vec<LoopExec>,
@@ -485,6 +507,11 @@ impl ExecProgram {
     let (range, _, batch) = prog.emit_block(exprs, root_ops, 0)?;
     prog.prop_index = None;
     (prog.root_range, prog.root_batch) = (range, batch);
+    prog.single_use_slots = prog.loops.is_empty()
+      && prog.slots.iter().enumerate().all(|(i, s)| {
+        let name = if s.has_name { prog.pool_str(s.name) } else { DEFAULT_SLOT };
+        prog.slots[..i].iter().all(|prev| (if prev.has_name { prog.pool_str(prev.name) } else { DEFAULT_SLOT }) != name)
+      });
     Ok(prog)
   }
   fn intern_prop(&mut self, name: &str) -> Result<u32, TemplateError> {
@@ -738,7 +765,10 @@ impl ExecProgram {
   }
   fn lower_write(&mut self, exprs: &[ExprNode], expr: ExprId, ctx: WriteCtx, span: u32) -> Result<ExecOp, TemplateError> {
     if let Some(target) = self.try_lower_simple_ref(exprs, expr)? {
-      return Ok(ExecOp::WriteRef { target, ctx, span });
+      return Ok(match target {
+        SimpleRef::LocalField(slot, field) => ExecOp::WriteLocalField { slot, field, ctx, span },
+        target => ExecOp::WriteRef { target, ctx, span },
+      });
     }
     match exprs.get(expr.0 as usize) {
       Some(ExprNode::Binary { op: BinOp::Add, left, right })
@@ -766,13 +796,9 @@ impl ExecProgram {
     if depth > MAX_EXEC_BUILD_DEPTH {
       return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: MAX_EXEC_BUILD_DEPTH }, SourceSpan::default()));
     }
-    let start = self.ops.len();
-    let start_u32 = checked_u32(start, "exec op")?;
-    let end_usize = start.checked_add(ir_ops.len()).ok_or_else(|| TemplateError::Codec("exec op count exceeds u32::MAX".into()))?;
-    let end_u32 = checked_u32(end_usize, "exec op")?;
-    self.ops.resize(end_usize, ExecOp::StaticHtml((0, 0)));
+    let mut local_ops = Vec::with_capacity(ir_ops.len());
     let (mut est_bytes, mut batch) = (0u32, BlockBatch { static_fuel: 0, static_bytes: 0, max_depth: 0, straight_line: true });
-    for (i, op) in ir_ops.iter().enumerate() {
+    for op in ir_ops {
       let eop = match op {
         IrOp::StaticHtml(h) => {
           let span = self.push_pool(h)?;
@@ -843,7 +869,6 @@ impl ExecProgram {
         }
         IrOp::SlotOutlet { name, fallback } => {
           batch.straight_line = false;
-          batch.static_fuel = batch.static_fuel.saturating_add(1);
           let (has_name, name) = match name {
             Some(n) => (true, self.push_pool(n)?),
             None => (false, (0, 0)),
@@ -853,7 +878,6 @@ impl ExecProgram {
         }
         IrOp::ComponentCall { name, props, slots } => {
           batch.straight_line = false;
-          batch.static_fuel = batch.static_fuel.saturating_add(1);
           let name = self.push_pool(name)?;
           let (mut fast_props, mut has_dup_props, mut has_props_key) = (Vec::with_capacity(props.len()), false, false);
           let mut seen_props = (props.len() > 8).then(|| HashSet::<&str>::with_capacity(props.len()));
@@ -889,30 +913,81 @@ impl ExecProgram {
           ExecOp::ComponentCall(push_table(&mut self.components, ComponentExec { name, props: fast_props, slots: slot_ranges, has_dup_props, has_props_key }, "component call")?)
         }
       };
-      self.ops[start + i] = eop;
+      local_ops.push(eop);
     }
+    let final_ops = if !batch.straight_line && local_ops.len() >= 2 { self.batch_segments(local_ops)? } else { local_ops };
+    let start_u32 = checked_u32(self.ops.len(), "exec op")?;
+    let end_u32 = checked_u32(self.ops.len().checked_add(final_ops.len()).ok_or_else(|| TemplateError::Codec("exec op count exceeds u32::MAX".into()))?, "exec op")?;
+    self.ops.extend(final_ops);
     Ok(((start_u32, end_u32), est_bytes, batch))
   }
-  fn account_straight_line_op(&self, op: &ExecOp, batch: &mut BlockBatch) {
-    let (fuel, depth) = match *op {
-      ExecOp::WriteRef { target, .. } => target.fuel_and_depth(),
-      ExecOp::WriteLocalAddInt { .. } => (4, 2),
-      ExecOp::WriteLocalFieldTernary(_) => (5, 2),
+  fn straight_line_op_cost(&self, op: &ExecOp) -> Option<(u32, u32, u16)> {
+    match *op {
+      ExecOp::StaticHtml(span) => Some((1, span.1, 0)),
+      ExecOp::WriteLocalField { .. } => Some((3, 0, 2)),
+      ExecOp::WriteRef { target, .. } => {
+        let (f, d) = target.fuel_and_depth();
+        Some((f, 0, d))
+      }
+      ExecOp::WriteLocalAddInt { .. } => Some((4, 0, 2)),
+      ExecOp::WriteLocalFieldTernary(_) => Some((5, 0, 2)),
       ExecOp::WriteExpr { prog_idx, .. } => {
         let ep = self.expr_progs[prog_idx as usize];
-        (1u32.saturating_add(ep.static_fuel), ep.max_depth)
+        Some((1u32.saturating_add(ep.static_fuel), 0, ep.max_depth))
       }
-      _ => {
-        batch.straight_line = false;
-        return;
+      ExecOp::GuardedAttrExpr(idx) => match self.guarded_exprs[idx as usize].target {
+        GuardedTarget::Ref(r) => {
+          let (f, d) = r.fuel_and_depth();
+          Some((f, 0, d))
+        }
+        GuardedTarget::Expr(_) => None,
+      },
+      _ => None,
+    }
+  }
+  fn batch_segments(&mut self, ops: Vec<ExecOp>) -> Result<Vec<ExecOp>, TemplateError> {
+    let mut out = Vec::with_capacity(ops.len());
+    let mut i = 0usize;
+    while i < ops.len() {
+      let mut seg_batch = BlockBatch { static_fuel: 0, static_bytes: 0, max_depth: 0, straight_line: true };
+      let run_start = i;
+      while i < ops.len()
+        && let Some((f, b, d)) = self.straight_line_op_cost(&ops[i])
+      {
+        seg_batch.static_fuel = seg_batch.static_fuel.saturating_add(f);
+        seg_batch.static_bytes = seg_batch.static_bytes.saturating_add(b);
+        seg_batch.max_depth = seg_batch.max_depth.max(d);
+        i += 1;
       }
-    };
-    (batch.static_fuel, batch.max_depth) = (batch.static_fuel.saturating_add(fuel), batch.max_depth.max(depth));
+      if i - run_start >= 2 {
+        let s = checked_u32(self.ops.len(), "exec op")?;
+        let e = checked_u32(self.ops.len().checked_add(i - run_start).ok_or_else(|| TemplateError::Codec("exec op count exceeds u32::MAX".into()))?, "exec op")?;
+        self.ops.extend_from_slice(&ops[run_start..i]);
+        let idx = push_table(&mut self.batches, BatchSeg { range: (s, e), batch: seg_batch }, "batch segment")?;
+        out.push(ExecOp::BatchRun(idx));
+      } else if i > run_start {
+        out.push(ops[run_start]);
+      }
+      if i < ops.len() {
+        out.push(ops[i]);
+        i += 1;
+      }
+    }
+    Ok(out)
+  }
+  fn account_straight_line_op(&self, op: &ExecOp, batch: &mut BlockBatch) {
+    if let Some((fuel, bytes, depth)) = self.straight_line_op_cost(op) {
+      batch.static_fuel = batch.static_fuel.saturating_add(fuel);
+      batch.static_bytes = batch.static_bytes.saturating_add(bytes);
+      batch.max_depth = batch.max_depth.max(depth);
+    } else {
+      batch.straight_line = false;
+    }
   }
 }
 
 #[derive(Debug, Default)]
-struct ExecSlot(OnceLock<Result<ExecProgram, TemplateError>>);
+struct ExecSlot(OnceLock<Result<Arc<ExecProgram>, TemplateError>>);
 impl Clone for ExecSlot {
   fn clone(&self) -> Self {
     Self(OnceLock::new())
@@ -959,7 +1034,23 @@ impl CompiledTemplate {
   }
   #[inline]
   pub(crate) fn exec_program(&self) -> Result<&ExecProgram, TemplateError> {
-    self.exec.0.get_or_init(|| ExecProgram::build(self.frontmatter.as_ref(), &self.exprs, &self.ops, self.fm_slots, self.estimated_size, self.inline_summary.op_count)).as_ref().map_err(Clone::clone)
+    self
+      .exec
+      .0
+      .get_or_init(|| ExecProgram::build(self.frontmatter.as_ref(), &self.exprs, &self.ops, self.fm_slots, self.estimated_size, self.inline_summary.op_count).map(Arc::new))
+      .as_ref()
+      .map(Arc::as_ref)
+      .map_err(Clone::clone)
+  }
+  #[inline]
+  pub(crate) fn exec_program_arc(&self) -> Result<Arc<ExecProgram>, TemplateError> {
+    self
+      .exec
+      .0
+      .get_or_init(|| ExecProgram::build(self.frontmatter.as_ref(), &self.exprs, &self.ops, self.fm_slots, self.estimated_size, self.inline_summary.op_count).map(Arc::new))
+      .as_ref()
+      .map(Arc::clone)
+      .map_err(Clone::clone)
   }
   pub fn to_postcard(&self) -> Result<Vec<u8>, TemplateError> {
     encode_postcard(self).map_err(|e| TemplateError::Codec(e.to_string()))

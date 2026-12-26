@@ -56,7 +56,7 @@ impl<'a> ScopeTable<'a> {
   }
 }
 
-pub(crate) fn compile_expr_into(src: &str, base: SourceSpan, limits: &VmLimits, arena: &mut Vec<ExprNode>, lookup_slot: &dyn Fn(&str) -> Option<u32>) -> Result<ExprId, TemplateError> {
+pub(crate) fn compile_expr_into<F: Fn(&str) -> Option<u32>>(src: &str, base: SourceSpan, limits: &VmLimits, arena: &mut Vec<ExprNode>, lookup_slot: &F) -> Result<ExprId, TemplateError> {
   let max_depth = limits.max_depth.min(MAX_EXEC_BUILD_DEPTH);
   if max_depth == 0 {
     return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: 0 }, base));
@@ -137,16 +137,16 @@ fn peek_bin_op(b: &[u8], min_prec: u8) -> Option<(usize, BinOp, u8)> {
   (prec >= min_prec).then_some((len, op, prec))
 }
 
-struct ExprParser<'a, 's> {
+struct ExprParser<'a, 's, F: Fn(&str) -> Option<u32>> {
   s: &'a str,
   i: usize,
   base: SourceSpan,
   depth: usize,
   max_depth: usize,
   arena: &'s mut Vec<ExprNode>,
-  lookup_slot: &'s dyn Fn(&str) -> Option<u32>,
+  lookup_slot: &'s F,
 }
-impl<'a> ExprParser<'a, '_> {
+impl<'a, F: Fn(&str) -> Option<u32>> ExprParser<'a, '_, F> {
   #[inline]
   fn push(&mut self, node: ExprNode) -> Result<ExprId, TemplateError> {
     if self.arena.len() >= MAX_EXPR_NODES {
@@ -213,6 +213,10 @@ impl<'a> ExprParser<'a, '_> {
   }
   fn parse_bin(&mut self, min_prec: u8) -> Result<(ExprId, u16), TemplateError> {
     let (mut left, mut lpeak) = self.parse_unary()?;
+    self.ws();
+    if peek_bin_op(&self.s.as_bytes()[self.i..], min_prec).is_none() {
+      return Ok((left, lpeak));
+    }
     self.scoped_depth(false, |p| {
       while let Some((tok_len, op, prec)) = {
         p.ws();
@@ -239,33 +243,42 @@ impl<'a> ExprParser<'a, '_> {
       return Ok((self.push(ExprNode::Neg(inner))?, peak.max(1)));
     }
     let (mut expr, mut peak) = self.parse_primary()?;
+    self.ws();
+    if !matches!(self.s.as_bytes().get(self.i), Some(b'.' | b'[')) {
+      return Ok((expr, peak));
+    }
     self.scoped_depth(false, |p| {
       loop {
-        if p.eat_byte(b'.') {
-          p.bump_depth()?;
-          p.ws();
-          let field = p.take_ident().ok_or_else(|| TemplateError::parse("expected property name after `.`", p.span()))?.to_owned();
-          expr = if matches!(p.arena.get(expr.0 as usize), Some(ExprNode::PropsMap)) {
-            if expr.0 as usize + 1 == p.arena.len() {
-              p.arena.pop();
-            }
-            p.push(ExprNode::PropField(field))?
-          } else {
-            p.push(ExprNode::Field(expr, field))?
-          };
-          peak = peak.max(1);
-        } else if p.eat_byte(b'[') {
-          p.bump_depth()?;
-          let (idx, idx_peak) = p.parse_ternary()?;
-          p.expect(b']', "expected `]`")?;
-          if matches!(p.arena.get(expr.0 as usize), Some(ExprNode::PropsMap)) {
-            (expr, peak) = (p.push(ExprNode::PropIndex(idx))?, idx_peak.max(1));
-          } else {
-            peak = p.check_peak(usize::from(peak).max(usize::from(idx_peak).saturating_add(1)).max(1))?;
-            expr = p.push(ExprNode::Index(expr, idx))?;
+        p.ws();
+        match p.s.as_bytes().get(p.i) {
+          Some(&b'.') => {
+            p.i += 1;
+            p.bump_depth()?;
+            p.ws();
+            let field = p.take_ident().ok_or_else(|| TemplateError::parse("expected property name after `.`", p.span()))?.to_owned();
+            expr = if matches!(p.arena.get(expr.0 as usize), Some(ExprNode::PropsMap)) {
+              if expr.0 as usize + 1 == p.arena.len() {
+                p.arena.pop();
+              }
+              p.push(ExprNode::PropField(field))?
+            } else {
+              p.push(ExprNode::Field(expr, field))?
+            };
+            peak = peak.max(1);
           }
-        } else {
-          return Ok((expr, peak));
+          Some(&b'[') => {
+            p.i += 1;
+            p.bump_depth()?;
+            let (idx, idx_peak) = p.parse_ternary()?;
+            p.expect(b']', "expected `]`")?;
+            if matches!(p.arena.get(expr.0 as usize), Some(ExprNode::PropsMap)) {
+              (expr, peak) = (p.push(ExprNode::PropIndex(idx))?, idx_peak.max(1));
+            } else {
+              peak = p.check_peak(usize::from(peak).max(usize::from(idx_peak).saturating_add(1)).max(1))?;
+              expr = p.push(ExprNode::Index(expr, idx))?;
+            }
+          }
+          _ => return Ok((expr, peak)),
         }
       }
     })

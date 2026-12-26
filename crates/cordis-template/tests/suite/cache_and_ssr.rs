@@ -486,19 +486,20 @@ fn config_schema_validates_render_options_and_limits_in_sync_with_template_confi
     let (se, de) = (schema.validate(&to_cv(&payload)).unwrap_err().to_string(), serde_json::from_value::<TemplateConfig>(payload).err().expect("expected serde error").to_string());
     assert!(se.contains(field) && serde_needles.iter().any(|n| de.contains(n)), "field `{field}`: schema=`{se}`, serde=`{de}`");
   };
-  let _ = parse(json!({}));
+  let def_cfg = parse(json!({}));
+  assert!(def_cfg.auto_detect_bots);
   let cfg = parse(json!({
     "max_fuel": 50_000, "max_depth": 16, "max_loop_iterations": 1_000, "max_allocations": 2_048,
-    "max_artifacts": 128, "max_source_bytes": 65_536, "max_scoped_per_shard": 32, "max_concurrent_renders": 8, "render_permit_timeout_ms": 0,
+    "max_artifacts": 128, "max_source_bytes": 65_536, "max_scoped_per_shard": 32, "max_concurrent_renders": 8, "render_permit_timeout_ms": 0, "auto_detect_bots": false,
     "render_options": { "nonce_policy": "disabled", "error_mode": "strict", "streaming_mode": "in_order", "boundary_timeout_ms": 250, "render_timeout_ms": 1_500, "max_output_bytes": 1_048_576, "max_suspense_boundaries": 16, "emit_link_headers": true }
   }));
   let r = &cfg.render_options;
   assert_eq!(
     (
       cfg.limits.max_fuel, cfg.limits.max_depth, cfg.limits.max_loop_iterations, cfg.limits.max_allocations, cfg.max_artifacts, cfg.max_source_bytes, cfg.max_scoped_per_shard,
-      cfg.max_concurrent_renders, cfg.render_permit_timeout,
+      cfg.max_concurrent_renders, cfg.render_permit_timeout, cfg.auto_detect_bots,
     ),
-    (50_000, 16, 1_000, 2_048, 128, 65_536, 32, 8, Duration::ZERO)
+    (50_000, 16, 1_000, 2_048, 128, 65_536, 32, 8, Duration::ZERO, false)
   );
   assert_eq!(
     (r.nonce_policy, r.error_mode, r.streaming_mode, r.boundary_timeout, r.render_timeout, r.max_output_bytes, r.max_suspense_boundaries, r.emit_link_headers),
@@ -524,6 +525,7 @@ fn config_schema_validates_render_options_and_limits_in_sync_with_template_confi
   ["boundary_timeout_ms", "render_timeout_ms"].into_iter().for_each(|f| assert_rejects(json!({ "render_options": { f: -1 } }), f, u64_n));
   assert_rejects(json!({ "unknown_top_level": 1 }), "unknown_top_level", fld_n);
   assert_rejects(json!({ "render_options": { "unknown_render_opt": true } }), "unknown_render_opt", fld_n);
+  assert_rejects(json!({ "auto_detect_bots": "yes" }), "auto_detect_bots", fld_n);
   assert_rejects(json!({ "render_options": { "emit_link_headers": "yes" } }), "emit_link_headers", fld_n);
   ["max_fuel", "max_depth", "max_loop_iterations", "max_allocations", "max_artifacts", "max_source_bytes", "max_scoped_per_shard", "max_concurrent_renders"]
     .into_iter()
@@ -1440,6 +1442,62 @@ mod server {
     let rc = custom_svc.render_context_for("root.cordis").unwrap();
     let tpl = custom_svc.get_by_path("root.cordis").unwrap();
     assert_eq!(cordis_template::render_to_string(&tpl, &HashMap::new(), &rc).unwrap(), r1);
+  }
+
+  #[tokio::test]
+  async fn streaming_route_auto_detects_bots_from_user_agent_and_honors_config() {
+    async fn inject_ua(server: &cordis_server::Server, path: &str, ua: Option<&str>) -> (u16, String) {
+      let mut headers = cordis_server::Headers::new();
+      if let Some(v) = ua {
+        headers.set("user-agent", v);
+      }
+      let req = cordis_server::Request::new("GET", path, headers, None, cordis_server::BodyLimit::default());
+      let resp = server.inject(req).await;
+      (resp.status, drain_finalized_body(resp.body, path).await)
+    }
+    let setup = |cfg: Option<TemplateConfig>| async move {
+      let (ctx, server, svc) = start_server_with_templates(cfg).await;
+      svc.register_template("page.cordis", r#"<main><slot name="feed"><em>loading</em></slot></main>"#).unwrap();
+      svc.register_async_slot("feed", || async {
+        tokio::task::yield_now().await;
+        Ok("<p>resolved-feed</p>".into())
+      });
+      mount_stream_empty(&ctx, &["/page", "page.cordis"]);
+      (ctx, server, svc)
+    };
+    let googlebot = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
+    let slackbot = "Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)";
+    let browser = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36";
+
+    let (ctx, server, svc) = setup(None).await;
+    assert!(svc.auto_detect_bots());
+    for bot_ua in [googlebot, slackbot] {
+      let (st, body) = inject_ua(&server, "/page", Some(bot_ua)).await;
+      assert_eq!((st, body.as_str()), (200, "<main><p>resolved-feed</p></main>"));
+      assert!(!body.contains("<template") && !body.contains("$cordisRC("));
+    }
+    for non_bot in [Some(browser), None] {
+      let (st, body) = inject_ua(&server, "/page", non_bot).await;
+      assert!(st == 200 && body.contains("<template") && body.contains("$cordisRC(") && body.contains("<em>loading</em>") && body.contains("<p>resolved-feed</p>"), "unexpected body: {body}");
+    }
+    ctx.fiber().dispose().await.unwrap();
+
+    let in_order_cfg = TemplateConfig { render_options: RenderOptions::default().with_streaming_mode(cordis_ssr::StreamingMode::InOrder), ..Default::default() };
+    let (ctx_io, srv_io, _) = setup(Some(in_order_cfg)).await;
+    for ua in [Some(browser), None] {
+      let (st, body) = inject_ua(&srv_io, "/page", ua).await;
+      assert_eq!((st, body.as_str()), (200, "<main><p>resolved-feed</p></main>"));
+    }
+    ctx_io.fiber().dispose().await.unwrap();
+
+    let opt_out_cfg = TemplateConfig { auto_detect_bots: false, ..Default::default() };
+    let (ctx_no, srv_no, svc_no) = setup(Some(opt_out_cfg)).await;
+    assert!(!svc_no.auto_detect_bots());
+    for bot_ua in [googlebot, slackbot] {
+      let (st, body) = inject_ua(&srv_no, "/page", Some(bot_ua)).await;
+      assert!(st == 200 && body.contains("<template") && body.contains("$cordisRC("), "expected out-of-order when opt-out disabled: {body}");
+    }
+    ctx_no.fiber().dispose().await.unwrap();
   }
 }
 
