@@ -634,9 +634,68 @@ pub fn wasi_get_request(authority: &str, path: &str) -> cordis_package_wasm::Was
 }
 
 #[cfg(feature = "wasi-http")]
+#[allow(dead_code)]
+pub fn wasi_streaming_request(
+  method: &str, path: &str, body: cordis_http::BoxByteStream, max_body_bytes: usize, between_bytes_timeout: Option<std::time::Duration>,
+) -> cordis_package_wasm::WasiHttpStreamingIncomingRequest {
+  cordis_package_wasm::WasiHttpStreamingIncomingRequest {
+    method: method.to_owned(),
+    scheme: Some("http".to_owned()),
+    authority: Some("localhost".to_owned()),
+    path_with_query: Some(path.to_owned()),
+    headers: Vec::new(),
+    body,
+    max_body_bytes,
+    between_bytes_timeout,
+  }
+}
+
+#[cfg(feature = "wasi-http")]
 #[allow(unused_imports)]
 pub use common_wat::{WASI_HTTP_TYPES_IMPORT_DECL, WasiHttpWatSpec, build_wasi_http_responder_wasm, compile_wasi_http_component};
 
 #[cfg(feature = "wasi-cloud")]
 #[allow(unused_imports)]
 pub use common_wat::{WASI_LOGGING_IMPORT_DECL, WasiKvWatSpec, compile_wasi_kv_component};
+
+/// Shared `wasi:filesystem/types@0.2.0` + `wasi:filesystem/preopens@0.2.0` component import
+/// boilerplate exporting `$ft` (`open-at` + `read` or `read-via-stream`), `$d` (`descriptor`),
+/// and `$fp` (`get-directories`).
+#[allow(dead_code)]
+pub fn wasi_fs_imports_wat(with_read_stream: bool) -> String {
+  let (stream_alias, read_method) = if with_read_stream {
+    (
+      r#"(alias outer 1 $input-stream (type $is-outer))
+    (export "input-stream" (type $is (eq $is-outer)))"#,
+      r#"(export "[method]descriptor.read-via-stream" (func (param "self" $bdesc) (param "offset" $filesize) (result (result (own $is) (error $error-code)))))"#,
+    )
+  } else {
+    ("", r#"(export "[method]descriptor.read" (func (param "self" $bdesc) (param "length" $filesize) (param "offset" $filesize) (result (result (tuple (list u8) bool) (error $error-code)))))"#)
+  };
+  format!(
+    r#"
+  (import "wasi:filesystem/types@0.2.0" (instance $ft
+    {stream_alias}
+    (export "descriptor" (type $descriptor (sub resource)))
+    (type $filesize' u64) (export "filesize" (type $filesize (eq $filesize')))
+    (type $path-flags' (flags "symlink-follow")) (export "path-flags" (type $path-flags (eq $path-flags')))
+    (type $open-flags' (flags "create" "directory" "exclusive" "truncate")) (export "open-flags" (type $open-flags (eq $open-flags')))
+    (type $descriptor-flags' (flags "read" "write" "file-integrity-sync" "data-integrity-sync" "requested-write-sync" "mutate-directory"))
+    (export "descriptor-flags" (type $descriptor-flags (eq $descriptor-flags')))
+    (type $error-code' (enum
+      "access" "would-block" "already" "bad-descriptor" "busy" "deadlock" "quota" "exist"
+      "file-too-large" "illegal-byte-sequence" "in-progress" "interrupted" "invalid" "io"
+      "is-directory" "loop" "too-many-links" "message-size" "name-too-long" "no-device"
+      "no-entry" "no-lock" "insufficient-memory" "insufficient-space" "not-directory"
+      "not-empty" "not-recoverable" "unsupported" "no-tty" "no-such-device" "overflow"
+      "not-permitted" "pipe" "read-only" "invalid-seek" "text-file-busy" "cross-device"))
+    (export "error-code" (type $error-code (eq $error-code')))
+    (type $bdesc (borrow $descriptor)) (type $odesc (own $descriptor))
+    (export "[method]descriptor.open-at" (func (param "self" $bdesc) (param "path-flags" $path-flags) (param "path" string) (param "open-flags" $open-flags) (param "flags" $descriptor-flags) (result (result $odesc (error $error-code)))))
+    {read_method}
+  ))
+  (alias export $ft "descriptor" (type $d))
+  (type $od (own $d)) (type $pe (tuple $od string))
+  (import "wasi:filesystem/preopens@0.2.0" (instance $fp (export "get-directories" (func (result (list $pe))))))"#
+  )
+}

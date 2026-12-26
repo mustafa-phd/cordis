@@ -1628,3 +1628,406 @@ async fn iso29119_inline_map_and_slot_spill_boundary_values() {
     assert_eq!(render_all_modes(&tpl, &HashMap::new(), &base_ctx).await, n.to_string(), "expr stack spill boundary N={n}");
   }
 }
+
+#[test]
+fn compile_time_enforces_expr_nodes_stack_and_exec_depth_limits() {
+  use cordis_template::{MAX_EXEC_BUILD_DEPTH, MAX_EXPR_NODES, MAX_EXPR_STACK};
+
+  // 1. Template exceeding MAX_EXPR_NODES (65,536) under 1 MiB source limit is rejected at compile time
+  let many_interps = "{1}".repeat(MAX_EXPR_NODES + 1);
+  let err = TemplateCompiler::new().compile(&many_interps).expect_err("expected MAX_EXPR_NODES compile error");
+  assert!(matches!(err, TemplateError::Parse { .. }), "expected Parse error, got {err:?}");
+  assert!(err.to_string().contains("maximum"), "unexpected error message: {err}");
+
+  // Single expression exceeding MAX_EXPR_NODES with shallow depth (4) & low stack (< 130)
+  let leaf = format!("[{}]", (0..32).map(|_| "1").collect::<Vec<_>>().join(","));
+  let mid = format!("[{}]", (0..32).map(|_| leaf.as_str()).collect::<Vec<_>>().join(","));
+  let big_expr = format!("[{}]", (0..65).map(|_| mid.as_str()).collect::<Vec<_>>().join(","));
+  let expr_err = cordis_template::compile_expression(&big_expr, SourceSpan::default(), &VmLimits::default()).expect_err("compile_expression must enforce MAX_EXPR_NODES");
+  assert!(matches!(expr_err, TemplateError::Parse { .. }), "expected Parse error, got {expr_err:?}");
+
+  // 2. Expression exceeding MAX_EXPR_STACK (2,048) with shallow depth (18 < 64) & low node count (~2,200) is rejected at compile time
+  let prefix = format!("[{},", (0..127).map(|_| "1").collect::<Vec<_>>().join(","));
+  let mut deep_stack = String::from("1");
+  for _ in 0..17 {
+    deep_stack = format!("{prefix}{deep_stack}]");
+  }
+  let err = TemplateCompiler::new().compile(&format!("{{{deep_stack}}}")).expect_err("expected MAX_EXPR_STACK compile error");
+  assert!(matches!(err, TemplateError::Parse { .. }), "expected Parse error, got {err:?}");
+  assert!(err.to_string().contains(&MAX_EXPR_STACK.to_string()), "unexpected error message: {err}");
+
+  let expr_stack_err = cordis_template::compile_expression(&deep_stack, SourceSpan::default(), &VmLimits::default()).expect_err("compile_expression must enforce MAX_EXPR_STACK");
+  assert!(matches!(expr_stack_err, TemplateError::Parse { .. }), "expected Parse error, got {expr_stack_err:?}");
+
+  // 3. Expression depth exceeding MAX_EXEC_BUILD_DEPTH (64) is rejected even when VmLimits::max_depth is higher
+  let mut high_depth = TemplateCompiler::new();
+  high_depth.limits.max_depth = 500;
+  let deep_parens = format!("{}1{}", "(".repeat(MAX_EXEC_BUILD_DEPTH + 10), ")".repeat(MAX_EXEC_BUILD_DEPTH + 10));
+  let err = high_depth.compile(&format!("{{{deep_parens}}}")).expect_err("expected MAX_EXEC_BUILD_DEPTH compile error");
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::DepthExceeded { limit }, .. } if limit == MAX_EXEC_BUILD_DEPTH), "expected DepthExceeded({MAX_EXEC_BUILD_DEPTH}), got {err:?}");
+
+  // 4. Valid template near the limits compiles, round-trips through postcard, and renders cleanly
+  let ok_list = (0..120).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+  let ok_tpl = TemplateCompiler::new().compile(&format!("{{[{ok_list}].length}}")).expect("120-element list should compile");
+  let bytes = ok_tpl.to_postcard().expect("postcard encode");
+  let decoded = CompiledTemplate::from_postcard(&bytes).expect("postcard decode must succeed for any compiled template");
+  assert_eq!(render_to_string(&decoded, &HashMap::new(), &RenderContext::new()).unwrap(), "120");
+}
+
+#[test]
+fn loop_components_multi_slot_nested_recursive_dup_props_and_service_parity() {
+  use cordis_template::TemplateService;
+
+  let items: Vec<TemplateValue> = (0..12)
+    .map(|i| {
+      TemplateValue::Map(map([
+        ("title", TemplateValue::String(format!("T{i}"))),
+        ("tier", TemplateValue::String(if i % 2 == 0 { "pro" } else { "std" }.into())),
+        ("body", TemplateValue::String(format!("B{i}"))),
+      ]))
+    })
+    .collect();
+  let p = props([("items", TemplateValue::List(items))]);
+
+  // 1. 6-slot component (>4 heap spill) + nested child + prop_schema default + duplicate prop + "props"-key shadowing
+  let badge_src = "<em>{props.label}:{props.extra}</em>";
+  let card_src = concat!(
+    "<article data-t={props.tier}><h3>{props.title}</h3>", "<Badge label={props.tier} />", "<i data-s1><slot name=\"s1\" /></i><i data-s2><slot name=\"s2\" /></i>",
+    "<i data-s3><slot name=\"s3\" /></i><i data-s4><slot name=\"s4\" /></i>", "<i data-s5><slot name=\"s5\" /></i><main><slot /></main></article>",
+  );
+  let dup_src = "<span>{props.k}:{props.x}</span>";
+  let shadow_src = "<b>{props.title}</b>";
+  let page_body = concat!(
+    "{#each items as it, idx}", "<Card title={it.title} tier={it.tier}>", "<u slot=\"s1\">1:{idx}</u><u slot=\"s2\">2</u><u slot=\"s3\">3</u><u slot=\"s4\">4</u><u slot=\"s5\">5</u>",
+    "<p>{it.body}</p>", "</Card>", "<Dup k=\"first\" x=\"1\" k=\"last\" />", "<Shadow props={it} />", "{/each}",
+  );
+
+  // Render via RenderContext (comp_cache path)
+  let mut ctx = ctx_with_components([("Card", card_src), ("Dup", dup_src), ("Shadow", shadow_src)]);
+  let mut badge_schema = cordis_template::PropSchema::new();
+  badge_schema.insert("label".into(), Some(TemplateValue::String("def".into())));
+  badge_schema.insert("extra".into(), Some(TemplateValue::String("ok".into())));
+  let badge_tpl = TemplateCompiler::new().compile_with_props(badge_src, badge_schema).unwrap();
+  Arc::make_mut(&mut ctx.components).insert("Badge".into(), Arc::new(badge_tpl));
+  ctx.limits = VmLimits { max_fuel: 500_000, max_depth: 64, max_loop_iterations: 1_000, max_allocations: 2 * 1024 * 1024 };
+  let tpl = compile(page_body);
+  let direct_html = render_to_string(&tpl, &p, &ctx).unwrap();
+  assert!(direct_html.contains("<em>pro:ok</em>"));
+  assert!(direct_html.contains("<span>last:1</span>"));
+  assert!(direct_html.contains("<b>T0</b>"));
+  assert!(direct_html.contains("<i data-s5><u>5</u></i>"));
+
+  // Render via TemplateService (recursive ResolvedPlan path, with explicit extra prop)
+  let svc_badge_src = "---\nconst extra = props.extra || \"ok\";\n---\n<em>{props.label}:{extra}</em>";
+  let cfg = cordis_template::TemplateConfig { limits: ctx.limits, ..Default::default() };
+  let svc = TemplateService::with_config(cfg);
+  svc.register_template("components/badge.cordis", svc_badge_src).unwrap();
+  svc.register_template("components/card.cordis", &format!("---\nimport Badge from \"./badge.cordis\"\n---\n{card_src}")).unwrap();
+  svc.register_template("components/dup.cordis", dup_src).unwrap();
+  svc.register_template("components/shadow.cordis", shadow_src).unwrap();
+  svc
+    .register_template(
+      "pages/index.cordis",
+      &format!("---\nimport Card from \"../components/card.cordis\"\nimport Dup from \"../components/dup.cordis\"\nimport Shadow from \"../components/shadow.cordis\"\n---\n{page_body}"),
+    )
+    .unwrap();
+  let svc_html = svc.render("pages/index.cordis", &p).unwrap().html;
+  assert_eq!(direct_html, svc_html);
+
+  // 2. Recursive component with base case inside loop (plan cycle safety)
+  let rec_src = "{#if props.n > 0}({props.n}<Rec n={props.n - 1} />){:else}0{/if}";
+  let rec_page = "{#each xs as x}<Rec n={x} />{/each}";
+  let rec_props = props([("xs", TemplateValue::List(vec![TemplateValue::Int(2), TemplateValue::Int(1)]))]);
+  let rec_ctx = ctx_with_components([("Rec", rec_src)]);
+  let rec_direct = render_to_string(&compile(rec_page), &rec_props, &rec_ctx).unwrap();
+  assert_eq!(rec_direct, "(2(10))(10)");
+
+  let rec_svc = TemplateService::new();
+  rec_svc.register_template("components/rec.cordis", &format!("---\nimport Rec from \"./rec.cordis\"\n---\n{rec_src}")).unwrap();
+  rec_svc.register_template("pages/rec.cordis", &format!("---\nimport Rec from \"../components/rec.cordis\"\n---\n{rec_page}")).unwrap();
+  assert_eq!(rec_svc.render("pages/rec.cordis", &rec_props).unwrap().html, rec_direct);
+}
+
+#[test]
+fn vm_allocation_budget_enforced_for_fastval_str_and_makelist() {
+  // 1. FastVal::Str materialization in frontmatter charges allocation budget
+  let long_str = "x".repeat(512);
+  let tpl = compile(&format!("---\nconst s = \"{long_str}\";\n---\n{{s}}"));
+  let mut ctx = RenderContext::new();
+  ctx.limits = VmLimits { max_allocations: 128, ..VmLimits::default() };
+  let err = render_to_string(&tpl, &HashMap::new(), &ctx).expect_err("frontmatter string should exceed tight alloc budget");
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { .. }, .. }), "expected AllocationLimitExceeded, got {err:?}");
+
+  // 2. MakeList charges allocation budget before allocating Vec
+  let list_src = format!("{{[{}].length}}", (0..40).map(|i| i.to_string()).collect::<Vec<_>>().join(", "));
+  let list_tpl = compile(&list_src);
+  let mut list_ctx = RenderContext::new();
+  list_ctx.limits = VmLimits { max_allocations: 16, ..VmLimits::default() };
+  let err = render_to_string(&list_tpl, &HashMap::new(), &list_ctx).expect_err("MakeList should exceed tight alloc budget");
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { .. }, .. }), "expected AllocationLimitExceeded, got {err:?}");
+}
+
+#[test]
+fn vm_value_conversions_and_preallocations_enforce_allocation_budget() {
+  // 1. Frontmatter string literal conversion (FastVal::Str -> into_long_cow) charges allocation budget
+  let big_lit = "x".repeat(256);
+  let fm_tpl = compile(&format!("---\nconst s = \"{big_lit}\";\n---\n{{s}}"));
+  let mut tight = RenderContext::new();
+  tight.limits = VmLimits { max_allocations: 100, ..VmLimits::default() };
+  let err = render_to_string(&fm_tpl, &HashMap::new(), &tight).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 100 }, .. }), "frontmatter str literal must charge budget, got {err:?}");
+
+  // 2. Component prop string literal conversion (into_cow_budgeted) charges allocation budget
+  let mut comp_ctx = ctx_with_components([("Echo", "{props.msg}")]);
+  comp_ctx.limits = VmLimits { max_allocations: 100, ..VmLimits::default() };
+  let prop_tpl = compile(&format!(r#"<Echo msg={{true ? "{big_lit}" : ""}} />"#));
+  let err = render_to_string(&prop_tpl, &HashMap::new(), &comp_ctx).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 100 }, .. }), "component prop str conversion must charge budget, got {err:?}");
+
+  // 3. MakeList pre-allocation budget check before Vec::with_capacity
+  let list_items = (0..64).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+  let list_tpl = compile(&format!("{{[{list_items}].length}}"));
+  let mut list_ctx = RenderContext::new();
+  list_ctx.limits = VmLimits { max_allocations: 32, ..VmLimits::default() };
+  let err = render_to_string(&list_tpl, &HashMap::new(), &list_ctx).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 32 }, .. }), "MakeList must charge pre-allocation budget, got {err:?}");
+
+  // 4. Host call Slice/Ref multi-arg pre-allocation check
+  let mut hosts = HostRegistry::new();
+  hosts.insert("cnt_slice".into(), HostEntry::Slice(Arc::new(|args| Ok(TemplateValue::Int(args.len() as i64)))));
+  hosts.insert("cnt_ref".into(), HostEntry::Ref(Arc::new(|args| Ok(TemplateValue::Int(args.len() as i64)))));
+  let mut host_ctx = RenderContext::new();
+  host_ctx.hosts = Arc::new(hosts);
+  host_ctx.limits = VmLimits { max_allocations: 16, ..VmLimits::default() };
+  let args_20 = (0..20).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+  for fn_name in ["cnt_slice", "cnt_ref"] {
+    let tpl = compile(&format!("{{{fn_name}({args_20})}}"));
+    let err = render_to_string(&tpl, &HashMap::new(), &host_ctx).unwrap_err();
+    assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 16 }, .. }), "{fn_name} must charge arg buffer budget, got {err:?}");
+  }
+
+  // 5. Multi-slot SlotScope heap allocation charges budget
+  let mut slot_ctx = ctx_with_components([("Box", r#"<slot name="a"/><slot name="b"/>"#)]);
+  slot_ctx.limits = VmLimits { max_allocations: 16, ..VmLimits::default() };
+  let slot_tpl = compile(r#"<Box><span slot="a">1</span><span slot="b">2</span></Box>"#);
+  let err = render_to_string(&slot_tpl, &HashMap::new(), &slot_ctx).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 16 }, .. }), "multi-slot SlotScope must charge budget, got {err:?}");
+}
+
+#[test]
+fn compiler_enforces_expr_node_and_stack_limits_and_linear_scopes() {
+  use std::fmt::Write as _;
+  let compiler = TemplateCompiler::new();
+
+  // 1. MAX_EXPR_STACK (2,048) rejected at compile time on small (< 1 MiB) input
+  let wide_list = format!("{{[{}]}}", (0..2050).map(|_| "0").collect::<Vec<_>>().join(","));
+  assert!(wide_list.len() < 16 * 1024);
+  let err = compiler.compile(&wide_list).unwrap_err();
+  assert!(matches!(err, TemplateError::Parse { .. }), "expected parse error for > MAX_EXPR_STACK list, got {err:?}");
+
+  // 2. MAX_EXPR_NODES (65,536) rejected at compile time on < 1 MiB input
+  let mut many_exprs = String::with_capacity(200_000);
+  for _ in 0..65_540 {
+    many_exprs.push_str("{0}");
+  }
+  assert!(many_exprs.len() < 512 * 1024);
+  let err = compiler.compile(&many_exprs).unwrap_err();
+  assert!(matches!(err, TemplateError::Parse { .. }), "expected parse error for > MAX_EXPR_NODES template, got {err:?}");
+
+  // 3. Large frontmatter scope (500 bindings) compiles in O(N), round-trips postcard, and evaluates accurately
+  let mut fm = String::from("---\nconst v0 = 1;\n");
+  for i in 1..500 {
+    let _ = writeln!(fm, "const v{i} = v{} + 1;", i - 1);
+  }
+  fm.push_str("---\n{v499}");
+  let tpl = compiler.compile(&fm).unwrap();
+  let decoded = CompiledTemplate::from_postcard(&tpl.to_postcard().unwrap()).unwrap();
+  assert_eq!(render_to_string(&decoded, &HashMap::new(), &RenderContext::new()).unwrap(), "500");
+}
+
+#[test]
+fn buffered_render_to_string_enforces_max_output_bytes() {
+  let tpl = compile("<p>{msg}</p>");
+  let mut ctx = RenderContext::new();
+  ctx.options.max_output_bytes = Some(16);
+
+  let ok = render_to_string(&tpl, &props([("msg", "hello".into())]), &ctx).unwrap();
+  assert_eq!(ok, "<p>hello</p>");
+
+  let err = render_to_string(&tpl, &props([("msg", "0123456789abcdef".into())]), &ctx).unwrap_err();
+  assert!(matches!(err, TemplateError::Render(ref m) if m.contains("max_output_bytes")), "expected max_output_bytes error, got {err:?}");
+}
+
+#[test]
+fn render_to_string_async_single_slot_timeout_outside_tokio_runtime_does_not_panic() {
+  struct YieldOnce(bool);
+  impl std::future::Future for YieldOnce {
+    type Output = Result<String, TemplateError>;
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+      if !self.0 {
+        self.0 = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+      } else {
+        Poll::Ready(Ok("<span>resolved</span>".to_owned()))
+      }
+    }
+  }
+
+  assert!(tokio::runtime::Handle::try_current().is_err(), "test must execute outside a Tokio runtime");
+  let opts =
+    cordis_ssr::RenderOptions { boundary_timeout: Some(std::time::Duration::from_millis(50)), render_timeout: Some(std::time::Duration::from_millis(100)), ..cordis_ssr::RenderOptions::default() };
+  let ctx = RenderContext::new().with_options(opts).with_async_slot("s", || YieldOnce(false));
+  let tpl = compile("<div><slot name=\"s\" /></div>");
+  let empty_props = HashMap::new();
+
+  let mut fut = std::pin::pin!(render_to_string_async(&tpl, &empty_props, &ctx));
+  let mut cx = Context::from_waker(Waker::noop());
+  let mut result = None;
+  for _ in 0..16 {
+    if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+      result = Some(out);
+      break;
+    }
+  }
+  assert_eq!(result.expect("future should complete without a Tokio runtime").unwrap(), "<div><span>resolved</span></div>");
+}
+
+#[tokio::test(start_paused = true)]
+async fn render_to_string_async_single_slot_failure_and_timeout_emit_default_fallback() {
+  let no_fb_tpl = compile("<main><slot name=\"s\" /></main>");
+  let empty_fb_tpl = compile("<main><slot name=\"s\"></slot></main>");
+  let inline_fb_tpl = compile("<main><slot name=\"s\"><em>local</em></slot></main>");
+  let expected_default = format!("<main>{}</main>", cordis_ssr::FALLBACK);
+
+  // 1. Single-slot error without inline fallback emits cordis_ssr::FALLBACK
+  let fail_ctx = RenderContext::new().with_async_slot("s", || async { Err(TemplateError::Render("slot failed".into())) });
+  assert_eq!(render_to_string_async(&no_fb_tpl, &HashMap::new(), &fail_ctx).await.unwrap(), expected_default);
+  assert_eq!(render_to_string_async(&empty_fb_tpl, &HashMap::new(), &fail_ctx).await.unwrap(), expected_default);
+  assert_eq!(render_to_string_async(&inline_fb_tpl, &HashMap::new(), &fail_ctx).await.unwrap(), "<main><em>local</em></main>");
+
+  // 2. Single-slot timeout without inline fallback emits cordis_ssr::FALLBACK
+  let timeout_opts = cordis_ssr::RenderOptions { boundary_timeout: Some(std::time::Duration::from_millis(50)), ..cordis_ssr::RenderOptions::default() };
+  let timeout_ctx = RenderContext::new().with_options(timeout_opts).with_async_slot("s", std::future::pending::<Result<String, TemplateError>>);
+  assert_eq!(render_to_string_async(&no_fb_tpl, &HashMap::new(), &timeout_ctx).await.unwrap(), expected_default);
+  assert_eq!(render_to_string_async(&empty_fb_tpl, &HashMap::new(), &timeout_ctx).await.unwrap(), expected_default);
+  assert_eq!(render_to_string_async(&inline_fb_tpl, &HashMap::new(), &timeout_ctx).await.unwrap(), "<main><em>local</em></main>");
+}
+
+#[test]
+fn srcset_and_url_fast_path_fallback_matches_visit_sanitized() {
+  let srcset_tpl = compile("<img srcset={s} />");
+  let url_tpl = compile("<a href={u}>x</a>");
+  let ctx = RenderContext::new();
+
+  let ref_srcset = |val: &str| {
+    let mut out = String::new();
+    let _ = cordis_ssr::visit_sanitized_srcset_attr::<std::convert::Infallible>(val, |seg| {
+      cordis_ssr::write_escaped_attr(seg, &mut out);
+      Ok(())
+    });
+    format!(r#"<img srcset="{out}" />"#)
+  };
+  let ref_url = |val: &str| {
+    let mut out = String::new();
+    let _ = cordis_ssr::visit_sanitized_url_attr::<std::convert::Infallible>(val, |seg| {
+      cordis_ssr::write_escaped_attr(seg, &mut out);
+      Ok(())
+    });
+    format!(r#"<a href="{out}">x</a>"#)
+  };
+
+  // Comma immediately after an https:// URL must fall back to visit_sanitized so subsequent unsafe candidates are sanitized.
+  for payload in [
+    "https://a.com/1.png, javascript:evil", "https://a.com/1.png, javascript:alert(1)", "https://a.com/1.png, //evil.com/x.png", "https://a.com/1.png, data:text/html,x",
+    "https://a.com/1.png,,, javascript:evil", "https://a.com/1.png\x7f 1x, javascript:evil 2x", "https://a.com/1.png\x00 1x, javascript:evil 2x",
+    "https://res.cloudinary.com/demo/w_300,c_scale/a.jpg 300w, data:text/html,<svg/> 600w",
+  ] {
+    let rendered = render_to_string(&srcset_tpl, &props([("s", payload.into())]), &ctx).unwrap();
+    assert!(!rendered.contains("javascript:"), "srcset leaked javascript: for {payload:?}: {rendered}");
+    assert!(!rendered.contains("data:text/html"), "srcset leaked data: for {payload:?}: {rendered}");
+    assert!(!rendered.contains("//evil.com"), "srcset leaked protocol-relative URL for {payload:?}: {rendered}");
+    assert_eq!(rendered, ref_srcset(payload), "srcset mismatch vs visit_sanitized for {payload:?}");
+  }
+
+  // Comma-containing URLs without whitespace (WHATWG single-URL candidate) and control-char URLs must match visit_sanitized identically.
+  for payload in ["https://a.com/1.png,javascript:alert(1)", "https://a.com/1.png 1x, https://a.com/2.png 2x", "http://a.com/1.png?a=1&b=2 1x, https://a.com/2.png'x 2x"] {
+    let rendered = render_to_string(&srcset_tpl, &props([("s", payload.into())]), &ctx).unwrap();
+    assert_eq!(rendered, ref_srcset(payload), "srcset parity mismatch for {payload:?}");
+  }
+
+  for url in ["https://a.com/ok", "http://a.com/ok?a=1&b='2'", "https://a.com/trail ", "https://a.com/ctrl\x00\x0b\x7f", " \x00https://a.com/lead", " \x00javascript:alert(1)", "javascript:alert(1)"] {
+    let rendered = render_to_string(&url_tpl, &props([("u", url.into())]), &ctx).unwrap();
+    assert_eq!(rendered, ref_url(url), "url parity mismatch for {url:?}");
+  }
+}
+
+#[tokio::test]
+async fn sanitized_attr_fast_path_parity_and_srcset_bypass_regression() {
+  let ctx = RenderContext::new();
+  let ref_srcset = |val: &str| {
+    let mut out = String::new();
+    let _ = cordis_ssr::visit_sanitized_srcset_attr::<std::convert::Infallible>(val, |seg| {
+      cordis_ssr::write_escaped_attr(seg, &mut out);
+      Ok(())
+    });
+    out
+  };
+  let ref_url = |val: &str| {
+    let mut out = String::new();
+    let _ = cordis_ssr::visit_sanitized_url_attr::<std::convert::Infallible>(val, |seg| {
+      cordis_ssr::write_escaped_attr(seg, &mut out);
+      Ok(())
+    });
+    out
+  };
+
+  let srcset_tpl = compile("<img srcset={v} />");
+  let imagesrcset_tpl = compile("<link rel=\"preload\" as=\"image\" imagesrcset={v} />");
+
+  // Cases where a second candidate is javascript: (no whitespace before comma, no whitespace after comma, or control chars)
+  // must never emit `javascript:` and must match visit_sanitized_srcset_attr identically.
+  let blocked_js_srcsets = [
+    "https://a.com/1.png, javascript:alert(1)", "https://a.com/1.png, javascript:evil", "http://a.com/1.png, javascript:evil", "https://a.com/1.png 1x,javascript:alert(1)",
+    "https://a.com/1.png 1x,javascript:evil", "https://a.com/1.png\x00, javascript:evil", "https://a.com/1.png\x1f, javascript:evil", "https://a.com/1.png\x7f, javascript:evil",
+    "https://a.com/1.png 1x\x00, javascript:evil", "https://a.com/1.png 1x\x1f, javascript:evil", "https://a.com/1.png 1x\x7f, javascript:evil", "https://a.com/1.png 1x, \x00javascript:alert(1)",
+    "https://a.com/1.png 1x, \x1fjavascript:evil",
+  ];
+  for val in blocked_js_srcsets {
+    let expected = ref_srcset(val);
+    assert!(!expected.contains("javascript:"), "reference sanitizer unexpectedly kept javascript: for {val:?}: {expected:?}");
+    let p = props([("v", val.into())]);
+    let img = render_all_modes(&srcset_tpl, &p, &ctx).await;
+    assert_eq!(img, format!("<img srcset=\"{expected}\" />"), "srcset mismatch for {val:?}");
+    assert!(!img.contains("javascript:"), "srcset leaked javascript: for {val:?}: {img}");
+    let link = render_all_modes(&imagesrcset_tpl, &p, &ctx).await;
+    assert_eq!(link, format!("<link rel=\"preload\" as=\"image\" imagesrcset=\"{expected}\" />"), "imagesrcset mismatch for {val:?}");
+    assert!(!link.contains("javascript:"), "imagesrcset leaked javascript: for {val:?}: {link}");
+  }
+
+  // Parity with visit_sanitized_srcset_attr on comma-in-URL without whitespace, control chars, and normal http/https srcsets.
+  let parity_srcsets = [
+    "https://a.com/1.png,javascript:alert(1)", "https://a.com/1.png,2.png 1x, https://b.com/3.png 2x", "https://a.com/1.png\x00 1x", "https://a.com/1.png\x1f 1x", "https://a.com/1.png\x7f 1x",
+    "https://a.com/1.png 1x\x00", "https://a.com/1.png 1x\x1f", "https://a.com/1.png 1x\x7f", "https://a.com/1.png 1x, \x00 2x", "https://a.com/1.png?a=1&b=2 1x, http://b.com/2.png?c=3&d=4 2x",
+    "https://a.com/1.png 1x, https://b.com/2.png 2x",
+  ];
+  for val in parity_srcsets {
+    let expected = ref_srcset(val);
+    let p = props([("v", val.into())]);
+    assert_eq!(render_all_modes(&srcset_tpl, &p, &ctx).await, format!("<img srcset=\"{expected}\" />"), "srcset parity mismatch for {val:?}");
+  }
+
+  // SanitizedAttrKind::Url (href & src) parity with visit_sanitized_url_attr across control chars, whitespace, and special chars.
+  let href_tpl = compile("<a href={v}>x</a>");
+  let src_tpl = compile("<img src={v} />");
+  let url_cases = [
+    "https://example.com/a\x00b", "http://example.com/a\x1fb", "https://example.com/a\x7fb", "https://example.com/a\tb\nc\rd", "http://example.com/path with spaces", "https://example.com/trailing ",
+    "https://example.com/trailing\t", "http://example.com/?a=1&b=\"<'>\"", "https://example.com/ok?x=1&y=2", " \x00https://example.com/leading", " \x1fjavascript:alert(1)",
+  ];
+  for val in url_cases {
+    let expected = ref_url(val);
+    let p = props([("v", val.into())]);
+    assert_eq!(render_all_modes(&href_tpl, &p, &ctx).await, format!("<a href=\"{expected}\">x</a>"), "href parity mismatch for {val:?}");
+    assert_eq!(render_all_modes(&src_tpl, &p, &ctx).await, format!("<img src=\"{expected}\" />"), "src parity mismatch for {val:?}");
+  }
+}

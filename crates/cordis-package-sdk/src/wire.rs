@@ -31,18 +31,6 @@ impl<'de> WireCursor<'de> {
   }
 
   #[inline]
-  pub(crate) fn peek(&self) -> Option<u8> {
-    self.bytes.first().copied()
-  }
-
-  #[inline]
-  pub(crate) fn read_byte(&mut self) -> Result<u8, WireErr> {
-    let (&b, rest) = self.bytes.split_first().ok_or(WireErr::UnexpectedEnd)?;
-    self.bytes = rest;
-    Ok(b)
-  }
-
-  #[inline]
   pub(crate) fn read_bytes(&mut self, len: usize) -> Result<&'de [u8], WireErr> {
     let (head, rest) = self.bytes.split_at_checked(len).ok_or(WireErr::UnexpectedEnd)?;
     self.bytes = rest;

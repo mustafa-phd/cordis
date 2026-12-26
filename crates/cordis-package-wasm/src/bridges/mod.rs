@@ -83,32 +83,14 @@ pub fn decode_rpc_bounded<T: serde::de::DeserializeOwned>(bytes: &[u8], max_byte
 }
 
 #[inline]
-pub(crate) fn decode_rpc_borrowed<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8], max_bytes: usize) -> Result<T, String> {
+fn decode_rpc_borrowed<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8], max_bytes: usize) -> Result<T, String> {
   crate::wire::codec::decode_bounded_borrowed(bytes, max_bytes).map_err(|e| e.to_string())
 }
 
 #[inline]
 pub(super) fn decode_postcard_str(bytes: &[u8]) -> Option<(&str, &[u8])> {
-  let first = *bytes.first()?;
-  let (len, rest) = if first < 0x80 {
-    (first as usize, &bytes[1..])
-  } else {
-    let mut val = 0usize;
-    let mut shift = 0u32;
-    let mut idx = 0usize;
-    loop {
-      let b = *bytes.get(idx)?;
-      idx += 1;
-      val |= ((b & 0x7f) as usize).checked_shl(shift)?;
-      if b < 0x80 {
-        break (val, &bytes[idx..]);
-      }
-      shift += 7;
-      if shift >= usize::BITS {
-        return None;
-      }
-    }
-  };
+  let (raw_len, rest) = cordis_integrity::codec::read_varint_u64(bytes).ok()?;
+  let len = usize::try_from(raw_len).ok()?;
   let (s_bytes, tail) = rest.split_at_checked(len)?;
   let s = std::str::from_utf8(s_bytes).ok()?;
   Some((s, tail))

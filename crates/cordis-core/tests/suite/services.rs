@@ -832,3 +832,54 @@ async fn service_has_check_gating_and_borrowed_set_named() -> Result<(), CoreErr
   assert_eq!(root.with_service_named::<u32, _>(name, |v| *v)?, 2);
   Ok(())
 }
+
+#[test]
+fn intercept_zero_default_alloc_on_miss_and_per_service_ordering() -> Result<(), CoreError> {
+  static DEFAULT_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+  #[derive(Clone, Debug, PartialEq, Eq)]
+  struct TrackedMeta(Vec<u32>);
+  impl Default for TrackedMeta {
+    fn default() -> Self {
+      DEFAULT_CALLS.fetch_add(1, Ordering::SeqCst);
+      Self(Vec::new())
+    }
+  }
+
+  struct TrackedSvc;
+  impl Service for TrackedSvc {
+    const NAME: &'static str = "tracked.svc";
+    type Metadata = TrackedMeta;
+    fn merge_intercept(&self, values: &[Self::Metadata]) -> Self::Metadata {
+      TrackedMeta(values.iter().flat_map(|m| m.0.iter().copied()).collect())
+    }
+  }
+
+  let root = Context::new();
+  let _d = root.provide(Arc::new(TrackedSvc))?;
+
+  // Populate 64 unrelated service intercepts so the map is in Many mode.
+  let crowded = root.intercept_named_batch((0..64u32).map(|i| (format!("other.svc.{i}"), Arc::new(i) as Arc<dyn std::any::Any + Send + Sync>)));
+
+  DEFAULT_CALLS.store(0, Ordering::SeqCst);
+  let missed = crowded.service::<TrackedSvc>()?.resolve_intercept();
+  assert!(missed.0.is_empty());
+  assert_eq!(DEFAULT_CALLS.load(Ordering::SeqCst), 0, "intercept miss must not construct default metadata slots");
+
+  // Single, double, and deep per-service intercepts preserve oldest-to-newest order without calling Default.
+  let one = crowded.intercept::<TrackedSvc>(TrackedMeta(vec![1]));
+  assert_eq!(one.service::<TrackedSvc>()?.resolve_intercept().0, vec![1]);
+
+  let two = one.intercept::<TrackedSvc>(TrackedMeta(vec![2]));
+  assert_eq!(two.service::<TrackedSvc>()?.resolve_intercept().0, vec![1, 2]);
+
+  let four = two.intercept::<TrackedSvc>(TrackedMeta(vec![3])).intercept::<TrackedSvc>(TrackedMeta(vec![4]));
+  assert_eq!(four.service::<TrackedSvc>()?.resolve_intercept().0, vec![1, 2, 3, 4]);
+  assert_eq!(DEFAULT_CALLS.load(Ordering::SeqCst), 0);
+
+  // Wrong-typed batch entry for the same service is ignored cleanly.
+  let mixed = four.intercept_named_batch([("tracked.svc", Arc::new("wrong-type".to_owned()) as Arc<dyn std::any::Any + Send + Sync>)]);
+  assert_eq!(mixed.service::<TrackedSvc>()?.resolve_intercept().0, vec![1, 2, 3, 4]);
+  assert_eq!(DEFAULT_CALLS.load(Ordering::SeqCst), 0);
+  Ok(())
+}

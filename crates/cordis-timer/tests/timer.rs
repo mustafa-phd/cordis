@@ -1342,6 +1342,7 @@ async fn multithreaded_driver_exit_never_spawns_duplicate_drivers() {
     let sentinel = timer.after_in(&root, Duration::from_secs(3600), async {});
     assert!(sentinel.is_active());
     assert!(timer.job(sentinel.id()).is_some());
+    assert!(timer.wait_idle(Some(Duration::from_secs(5))).await);
     wait_for_alive_tasks(&metrics, baseline + 1, "single driver task with sentinel active").await;
     assert_eq!(timer.active_count(), 1);
 
@@ -2624,11 +2625,27 @@ async fn slab_slot_reuse_after_cancel_fiber_does_not_fire_prematurely() {
 
   let h_child = timer.after_in(&child_ctx, Duration::from_millis(50), async {});
   let recycled_slot = h_child.id() & SLOT_MASK;
+  let recycled_shard = (h_child.id() >> 24) & 31;
   child.dispose().await.unwrap();
   assert!(h_child.is_cancelled());
 
+  // Spawn child fibers until one lands on the same shard as the disposed child to verify intra-shard slab slot reuse.
+  let mut same_shard_ctx = None;
+  let mut extra_children = Vec::new();
+  for _ in 0..64 {
+    let (c, ctx) = spawn_child_ctx(&root).await;
+    let probe = timer.after_in(&ctx, Duration::from_secs(3600), async {});
+    let shard = (probe.id() >> 24) & 31;
+    probe.cancel();
+    if shard == recycled_shard {
+      same_shard_ctx = Some((c, ctx));
+      break;
+    }
+    extra_children.push(c);
+  }
+  let (same_child, reuse_ctx) = same_shard_ctx.expect("expected a child fiber mapping to the same shard");
   let (tx, mut rx) = mpsc::unbounded_channel();
-  let h_long = timer.after_in(&root, Duration::from_millis(500), async move {
+  let h_long = timer.after_in(&reuse_ctx, Duration::from_millis(500), async move {
     let _ = tx.send(());
   });
   assert_eq!(h_long.id() & SLOT_MASK, recycled_slot, "new timer must reuse cancel_fiber-evicted slab slot");
@@ -2640,6 +2657,10 @@ async fn slab_slot_reuse_after_cancel_fiber_does_not_fire_prematurely() {
   tokio::time::advance(Duration::from_millis(1)).await;
   recv_tick(&mut rx, "long timer on cancel_fiber reused slot").await;
 
+  same_child.dispose().await.unwrap();
+  for c in extra_children {
+    c.dispose().await.unwrap();
+  }
   sentinel.cancel();
   root.fiber().dispose().await.unwrap();
 }
@@ -3701,10 +3722,15 @@ async fn jobs_ordering_and_active_list_integrity_after_spike_and_drain() {
   assert_eq!(timer.active_count(), 4 + ORDERED_SURVIVORS);
   assert!(timer.jobs().iter().all(TimerHandle::is_active));
 
-  // Advance virtual time past all staggered surviving timers and verify exact deadline firing order after heap_compact_marked.
-  tokio::time::advance(Duration::from_millis(200)).await;
+  // Advance virtual time in steps past all staggered surviving timers and verify exact deadline firing order after heap_compact_marked.
   let mut fired_order = Vec::with_capacity(ORDERED_SURVIVORS);
-  for _ in 0..ORDERED_SURVIVORS {
+  for _ in 0..14 {
+    tokio::time::advance(Duration::from_millis(15)).await;
+    while let Ok(v) = surv_rx.try_recv() {
+      fired_order.push(v);
+    }
+  }
+  while fired_order.len() < ORDERED_SURVIVORS {
     fired_order.push(recv_tick(&mut surv_rx, "post-cancel_fiber surviving timer").await);
   }
   assert_eq!(fired_order, (0..ORDERED_SURVIVORS).collect::<Vec<_>>());
@@ -5020,5 +5046,170 @@ async fn wait_idle_and_drain_clean_completion_and_timeout() {
   assert_eq!(timer.active_count(), 0);
   wait_for_alive_tasks(&metrics, baseline, "driver exit after timed-out drain finishes").await;
 
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn wall_clock_drift_start_at_ms_and_end_at_only_relative_timers() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  // 1. Backward wall-clock step must NOT stall relative Every/After jobs that only set end_at_ms.
+  let now_ms = clock_now_ms(&root, &timer);
+  let (tx_ev, mut rx_ev) = mpsc::unbounded_channel::<()>();
+  let h_ev = timer
+    .schedule_in(&root, TimerSchedule::Every(Duration::from_secs(5)), JobOptions::new().with_end_at_ms(now_ms + 300_000), move || {
+      let tx = tx_ev.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    })
+    .unwrap();
+  let (tx_af, mut rx_af) = mpsc::unbounded_channel::<()>();
+  let h_af = timer
+    .schedule_in(&root, TimerSchedule::After(Duration::from_secs(5)), JobOptions::new().with_end_at_ms(now_ms + 300_000), move || {
+      let tx = tx_af.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    })
+    .unwrap();
+
+  let before_next = h_ev.next_run().expect("next_run before backward shift");
+  // Step wall clock backward by 1 hour; trigger a quick wake so driver runs realign_wall_clock_jobs.
+  timer.__test_shift_wall_clock_ms(-3_600_000);
+  let (tx_poke, mut rx_poke) = mpsc::unbounded_channel::<()>();
+  let _poke = timer.after_in(&root, Duration::from_secs(1), async move {
+    let _ = tx_poke.send(());
+  });
+  tokio::time::advance(Duration::from_secs(1)).await;
+  recv_tick(&mut rx_poke, "poke after backward shift").await;
+
+  let after_next = h_ev.next_run().expect("next_run after backward shift");
+  assert!(after_next < before_next - 3_500_000, "next_run must reflect shifted UTC wall clock (before={before_next}, after={after_next})");
+
+  // Advancing the remaining 4s must fire both relative timers on schedule (NOT stalled by 1 hour).
+  tokio::time::advance(Duration::from_secs(4)).await;
+  recv_tick(&mut rx_ev, "end_at-only Every after backward shift").await;
+  recv_tick(&mut rx_af, "end_at-only After after backward shift").await;
+  assert_eq!(h_ev.runs(), 1);
+  assert_eq!(h_af.runs(), 1);
+  h_ev.cancel();
+
+  // 2. Forward wall-clock step unlocks a start_at_ms-gated job within the 60s wall-clock chunk cap.
+  let base_ms = clock_now_ms(&root, &timer);
+  let (tx_fwd, mut rx_fwd) = mpsc::unbounded_channel::<()>();
+  let h_fwd = timer
+    .schedule_in(&root, TimerSchedule::After(Duration::ZERO), JobOptions::new().with_start_at_ms(base_ms + 600_000), move || {
+      let tx = tx_fwd.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    })
+    .unwrap();
+  timer.__test_shift_wall_clock_ms(600_000);
+  tokio::time::advance(Duration::from_secs(60)).await;
+  recv_tick(&mut rx_fwd, "start_at_ms forward wall-clock unlock").await;
+  assert_eq!(h_fwd.runs(), 1);
+
+  // 3. Backward wall-clock step delays a start_at_ms-gated job until wall clock reaches start_at_ms.
+  let base2_ms = clock_now_ms(&root, &timer);
+  let (tx_bwd, mut rx_bwd) = mpsc::unbounded_channel::<()>();
+  let h_bwd = timer
+    .schedule_in(&root, TimerSchedule::After(Duration::ZERO), JobOptions::new().with_start_at_ms(base2_ms + 30_000), move || {
+      let tx = tx_bwd.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    })
+    .unwrap();
+  timer.__test_shift_wall_clock_ms(-20_000);
+  tokio::time::advance(Duration::from_secs(30)).await;
+  tokio::task::yield_now().await;
+  assert_eq!(rx_bwd.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+  assert_eq!(h_bwd.runs(), 0);
+  tokio::time::advance(Duration::from_secs(20)).await;
+  recv_tick(&mut rx_bwd, "start_at_ms backward wall-clock delayed fire").await;
+  assert_eq!(h_bwd.runs(), 1);
+
+  assert_eq!(timer.active_count(), 0);
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn wall_clock_drift_cron_misfire_policies_on_forward_step() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  let (tx_skip, mut rx_skip) = mpsc::unbounded_channel::<()>();
+  let h_skip = timer
+    .schedule_in(&root, TimerSchedule::Cron(CronSchedule::parse("0 * * * * *").unwrap()), JobOptions::new().with_misfire(MisfirePolicy::Skip), move || {
+      let tx = tx_skip.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    })
+    .unwrap();
+
+  let (tx_burst, mut rx_burst) = mpsc::unbounded_channel::<()>();
+  let h_burst = timer
+    .schedule_in(&root, TimerSchedule::Cron(CronSchedule::parse("0 * * * * *").unwrap()), JobOptions::new().with_misfire(MisfirePolicy::Burst).with_max_runs(3), move || {
+      let tx = tx_burst.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    })
+    .unwrap();
+
+  // Jump wall clock forward by 3 minutes; advance 1s via a poke timer to trigger immediate resync.
+  timer.__test_shift_wall_clock_ms(180_000);
+  let (tx_poke, mut rx_poke) = mpsc::unbounded_channel::<()>();
+  let _poke = timer.after_in(&root, Duration::from_secs(1), async move {
+    let _ = tx_poke.send(());
+  });
+  tokio::time::advance(Duration::from_secs(1)).await;
+  recv_tick(&mut rx_poke, "misfire resync poke").await;
+
+  // Skip policy fires once and schedules next strictly after shifted wall clock.
+  recv_tick(&mut rx_skip, "cron Skip after forward jump").await;
+  assert_eq!(rx_skip.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+  assert_eq!(h_skip.runs(), 1);
+
+  // Burst policy catches up all 3 missed minute ticks without advancing virtual time further.
+  for i in 0..3 {
+    recv_tick(&mut rx_burst, &format!("cron Burst catch-up tick {i}")).await;
+  }
+  assert_eq!(h_burst.runs(), 3);
+  yield_until(|| !h_burst.is_active(), "burst cron completion").await;
+
+  h_skip.cancel();
+  assert_eq!(timer.active_count(), 0);
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wall_clock_drift_real_runtime_resync_without_sleep_polling() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  let (tx, mut rx) = mpsc::unbounded_channel::<()>();
+  let h = timer.cron_in(&root, CronSchedule::parse("0 * * * * *").unwrap(), move || {
+    let tx = tx.clone();
+    async move {
+      let _ = tx.send(());
+    }
+  });
+
+  // Shift UTC wall clock forward by 2 minutes on a real (non-paused) runtime, then wake driver via a zero-delay timer.
+  timer.__test_shift_wall_clock_ms(120_000);
+  let _wake = timer.after_in(&root, Duration::ZERO, async {});
+
+  recv_tick(&mut rx, "real-runtime cron fired immediately after forward wall-clock shift").await;
+  assert_eq!(h.runs(), 1);
+
+  h.cancel();
   root.fiber().dispose().await.unwrap();
 }

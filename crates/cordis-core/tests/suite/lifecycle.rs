@@ -1046,3 +1046,99 @@ fn tls_teardown_does_not_panic_on_service_cache_or_apply_stack() {
   handle.join().expect("thread teardown must not panic on TLS access");
   assert_eq!(completed.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn async_fiber_mount_outside_tokio_runtime_fails_cleanly_and_cleans_up() {
+  let root = Context::new();
+  let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+  let err_log = Arc::clone(&errors);
+  let _d_err = root
+    .on_error(move |rep| {
+      err_log.lock().unwrap().push(rep.error.to_string());
+      Ok(())
+    })
+    .unwrap();
+
+  let disposed_effect = Arc::new(AtomicUsize::new(0));
+  let de = Arc::clone(&disposed_effect);
+
+  // Pending async component mounted outside Tokio must NOT wedge in Loading or leak partial provisions/effects.
+  let pending_fiber = root
+    .use_component(
+      Component::new_async(move |ctx| {
+        let de = Arc::clone(&de);
+        async move {
+          let _prov = ctx.provide(Arc::new(SvcA))?;
+          let _eff = ctx.on_dispose(move || {
+            de.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+          })?;
+          std::future::pending::<()>().await;
+          Ok(EffectOutput::None)
+        }
+      })
+      .with_name("pending-outside-tokio"),
+    )
+    .unwrap();
+
+  assert_eq!(pending_fiber.state(), FiberState::Failed);
+  assert!(matches!(pending_fiber.snapshot(), FiberSnapshot::Failed { ref reason } if reason.contains("Tokio runtime")));
+  assert!(root.get_service::<SvcA>().is_none(), "partial provision before first await must be rolled back");
+  assert_eq!(disposed_effect.load(Ordering::SeqCst), 1, "partial sync effect before first await must be disposed");
+  assert_eq!(errors.lock().unwrap().len(), 1);
+
+  // Ready-immediately async component mounts synchronously even without Tokio.
+  let ready_fiber = root.use_component(Component::new_async(|_ctx| async { Ok(EffectOutput::None) }).with_name("ready-outside-tokio")).unwrap();
+  assert_eq!(ready_fiber.state(), FiberState::Active);
+
+  // Calling settle / await_active / dispose on both fibers completes immediately without hanging.
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+  rt.block_on(async {
+    assert!(matches!(pending_fiber.await_active().await, Err(CoreError::Custom(ref m)) if m.contains("Tokio runtime")));
+    assert!(matches!(pending_fiber.settle().await, FiberSnapshot::Failed { .. }));
+    pending_fiber.dispose().await.unwrap();
+    assert_eq!(pending_fiber.state(), FiberState::Disposed);
+
+    ready_fiber.await_active().await.unwrap();
+    ready_fiber.dispose().await.unwrap();
+    assert_eq!(ready_fiber.state(), FiberState::Disposed);
+  });
+}
+
+#[test]
+fn injected_fiber_update_and_dispose_initiated_outside_tokio_settle_cleanly() {
+  let root = Context::new();
+  let _d_svc = root.provide(Arc::new(SvcA)).unwrap();
+  let seen = Arc::new(Mutex::new(Vec::<u32>::new()));
+  let s = Arc::clone(&seen);
+
+  // Initiated outside Tokio: poke_and_notify cannot spawn a background driver.
+  let comp = Component::with_config::<u32, _>(move |ctx, cfg| {
+    let _a = ctx.service::<SvcA>()?;
+    s.lock().unwrap().push(*cfg);
+    Ok(EffectOutput::async_fn(|| async { Ok(()) }))
+  })
+  .with_name("outside-tokio-injected")
+  .require::<SvcA>();
+
+  let fiber = root.use_component_with(comp, Arc::new(1_u32), FiberOptions::default()).unwrap();
+  // Queue an update while still outside Tokio.
+  let update_fut = fiber.update(Arc::new(2_u32));
+
+  // Now drive the futures; inline driver must pick up pending work instead of deadlocking.
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+  rt.block_on(async {
+    update_fut.await.unwrap();
+    fiber.await_active().await.unwrap();
+    assert_eq!(fiber.state(), FiberState::Active);
+    assert_eq!(fiber.config().downcast::<u32>().ok().as_deref(), Some(&2));
+  });
+
+  // Dispose initiated outside Tokio and driven when awaited must also complete cleanly.
+  let dispose_fut = fiber.dispose();
+  rt.block_on(async {
+    dispose_fut.await.unwrap();
+    assert_eq!(fiber.state(), FiberState::Disposed);
+  });
+  assert!(!seen.lock().unwrap().is_empty());
+}

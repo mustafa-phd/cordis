@@ -20,6 +20,7 @@ use cordis_core::lock::{read, write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
   borrow::Cow,
+  cell::RefCell,
   collections::VecDeque,
   ffi::{OsStr, OsString},
   fs::File,
@@ -27,8 +28,8 @@ use std::{
   ops::Deref,
   path::{Component, Path, PathBuf},
   sync::{
-    Arc, RwLock,
-    atomic::{AtomicBool, Ordering},
+    Arc, RwLock, Weak,
+    atomic::{AtomicBool, AtomicU64, Ordering},
   },
 };
 use url::Url;
@@ -221,11 +222,49 @@ pub fn create_dir_all_leaf_nofollow(path: &Path, mode: Option<u32>) -> io::Resul
 // ---------------------------------------------------------------------------
 
 const ROOT_CACHE_MAX: usize = 256;
+const L1_SLOTS: usize = 4;
+
+static NEXT_ROOT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
+
+struct L1RootCache {
+  slots: [(u64, Weak<ConfinedDir>); L1_SLOTS],
+  next: usize,
+}
+impl L1RootCache {
+  const fn new() -> Self {
+    Self { slots: [(0, Weak::new()), (0, Weak::new()), (0, Weak::new()), (0, Weak::new())], next: 0 }
+  }
+  fn get(&self, cache_id: u64, root: &Path) -> Option<Arc<ConfinedDir>> {
+    for (id, weak) in &self.slots {
+      if *id == cache_id
+        && let Some(dir) = weak.upgrade()
+        && dir.root.as_path() == root
+      {
+        return Some(dir);
+      }
+    }
+    None
+  }
+  fn put(&mut self, cache_id: u64, dir: &Arc<ConfinedDir>) {
+    for (id, weak) in &mut self.slots {
+      if *id == cache_id && weak.upgrade().is_some_and(|d| d.root == dir.root) {
+        *weak = Arc::downgrade(dir);
+        return;
+      }
+    }
+    let idx = self.next % L1_SLOTS;
+    self.slots[idx] = (cache_id, Arc::downgrade(dir));
+    self.next = (idx + 1) % L1_SLOTS;
+  }
+}
+
+thread_local! {
+  static L1_ROOTS: RefCell<L1RootCache> = const { RefCell::new(L1RootCache::new()) };
+}
 
 struct RootSlot {
   key: Arc<Path>,
   dir: Arc<ConfinedDir>,
-  referenced: AtomicBool,
 }
 
 struct RootCacheInner {
@@ -236,11 +275,13 @@ struct RootCacheInner {
 }
 
 pub(super) struct RootCache {
+  id: u64,
   inner: RwLock<RootCacheInner>,
 }
 impl RootCache {
   pub(super) fn new() -> Self {
     Self {
+      id: NEXT_ROOT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
       inner: RwLock::new(RootCacheInner { index: FastHashMap::with_capacity_and_hasher(ROOT_CACHE_MAX, Default::default()), slots: Vec::with_capacity(ROOT_CACHE_MAX), free: Vec::new(), hand: 0 }),
     }
   }
@@ -248,44 +289,50 @@ impl RootCache {
     read(&self.inner).index.len()
   }
   pub(super) fn get(&self, root: &Path) -> Option<Arc<ConfinedDir>> {
-    let guard = read(&self.inner);
-    let &idx = guard.index.get(root)?;
-    let slot = guard.slots[idx].as_ref()?;
-    if !slot.referenced.load(Ordering::Relaxed) {
-      slot.referenced.store(true, Ordering::Relaxed);
+    if let Ok(Some(dir)) = L1_ROOTS.try_with(|cell| cell.borrow().get(self.id, root)) {
+      dir.touch();
+      return Some(dir);
     }
-    Some(Arc::clone(&slot.dir))
+    let dir = {
+      let guard = read(&self.inner);
+      let &idx = guard.index.get(root)?;
+      Arc::clone(&guard.slots[idx].as_ref()?.dir)
+    };
+    dir.touch();
+    let _ = L1_ROOTS.try_with(|cell| cell.borrow_mut().put(self.id, &dir));
+    Some(dir)
   }
   pub(super) fn insert(&self, root: PathBuf, dir: Arc<ConfinedDir>) {
+    dir.referenced.store(false, Ordering::Relaxed);
+    let _ = L1_ROOTS.try_with(|cell| cell.borrow_mut().put(self.id, &dir));
     let mut guard = write(&self.inner);
     if let Some(&idx) = guard.index.get(root.as_path())
       && let Some(slot) = guard.slots[idx].as_mut()
     {
       slot.dir = dir;
-      slot.referenced.store(false, Ordering::Relaxed);
       return;
     }
     let key: Arc<Path> = Arc::from(root.into_boxed_path());
     let slot_idx = if let Some(idx) = guard.free.pop() {
-      guard.slots[idx] = Some(RootSlot { key: Arc::clone(&key), dir, referenced: AtomicBool::new(false) });
+      guard.slots[idx] = Some(RootSlot { key: Arc::clone(&key), dir });
       idx
     } else if guard.slots.len() < ROOT_CACHE_MAX {
       let idx = guard.slots.len();
-      guard.slots.push(Some(RootSlot { key: Arc::clone(&key), dir, referenced: AtomicBool::new(false) }));
+      guard.slots.push(Some(RootSlot { key: Arc::clone(&key), dir }));
       idx
     } else {
       let n = guard.slots.len();
       let mut hand = guard.hand % n;
       loop {
         if let Some(slot) = guard.slots[hand].as_ref() {
-          if slot.referenced.swap(false, Ordering::Relaxed) {
+          if slot.dir.referenced.swap(false, Ordering::Relaxed) {
             hand = (hand + 1) % n;
             continue;
           }
           let old_key = Arc::clone(&slot.key);
           guard.index.remove(&old_key);
         }
-        guard.slots[hand] = Some(RootSlot { key: Arc::clone(&key), dir, referenced: AtomicBool::new(false) });
+        guard.slots[hand] = Some(RootSlot { key: Arc::clone(&key), dir });
         guard.hand = (hand + 1) % n;
         break hand;
       }
@@ -364,48 +411,57 @@ fn ancestors_are_real_dirs(path: &Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-#[inline]
-fn fmt_proc_fd<'a>(dir: &CapDir, buf: &'a mut [u8; 40]) -> Option<&'a str> {
-  use std::os::fd::{AsFd as _, AsRawFd as _};
-  let fd = dir.as_fd().as_raw_fd();
-  if fd < 0 {
-    return None;
+#[derive(Debug, Clone, Copy)]
+struct ProcFdPath {
+  buf: [u8; 40],
+  len: u8,
+}
+#[cfg(target_os = "linux")]
+impl ProcFdPath {
+  fn from_dir(dir: &CapDir) -> Option<Self> {
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+    let fd = dir.as_fd().as_raw_fd();
+    if fd < 0 {
+      return None;
+    }
+    const PREFIX: &[u8] = b"/proc/self/fd/";
+    let mut num = [0u8; 20];
+    let digits = cordis_integrity::ascii::fmt_u64(fd as u64, &mut num);
+    let len = PREFIX.len() + digits.len();
+    let mut buf = [0u8; 40];
+    buf[..PREFIX.len()].copy_from_slice(PREFIX);
+    buf[PREFIX.len()..len].copy_from_slice(digits);
+    Some(Self { buf, len: len as u8 })
   }
-  const PREFIX: &[u8] = b"/proc/self/fd/";
-  let mut num = [0u8; 20];
-  let digits = cordis_integrity::ascii::fmt_u64(fd as u64, &mut num);
-  let len = PREFIX.len() + digits.len();
-  buf[..PREFIX.len()].copy_from_slice(PREFIX);
-  buf[PREFIX.len()..len].copy_from_slice(digits);
-  std::str::from_utf8(&buf[..len]).ok()
+  #[inline]
+  fn as_path(&self) -> Option<&Path> {
+    std::str::from_utf8(&self.buf[..self.len as usize]).ok().map(Path::new)
+  }
 }
 
 #[cfg(target_os = "linux")]
-fn make_proc_fd_path(dir: &CapDir) -> Option<PathBuf> {
-  let mut buf = [0u8; 40];
-  Some(PathBuf::from(fmt_proc_fd(dir, &mut buf)?))
-}
-
-#[cfg(target_os = "linux")]
-fn proc_fd_path_matches(dir: &CapDir, cached_proc_path: Option<&Path>, expected: &Path) -> Option<bool> {
-  let mut buf = [0u8; 40];
-  let path: &Path = match cached_proc_path {
+fn proc_fd_path_matches(dir: &CapDir, cached_path: Option<&ProcFdPath>, expected: &Path) -> Option<bool> {
+  let computed;
+  let path = match cached_path {
     Some(p) => p,
-    None => match fmt_proc_fd(dir, &mut buf) {
-      Some(s) => Path::new(s),
+    None => match ProcFdPath::from_dir(dir) {
+      Some(p) => {
+        computed = p;
+        &computed
+      }
       None => return Some(false),
     },
   };
-  std::fs::read_link(path).ok().map(|actual| actual == expected)
+  std::fs::read_link(path.as_path()?).ok().map(|actual| actual == expected)
 }
 
-fn dir_is_live(dir: &CapDir, #[cfg(target_os = "linux")] cached_proc_path: Option<&Path>, entry_path: &Path, canon: &Path, has_distinct_canon: bool, #[cfg(unix)] dev_ino: (u64, u64)) -> bool {
+fn dir_is_live(dir: &CapDir, #[cfg(target_os = "linux")] cached_proc_path: Option<&ProcFdPath>, entry_path: &Path, canon: &Path, has_distinct_canon: bool, #[cfg(unix)] dev_ino: (u64, u64)) -> bool {
   #[cfg(unix)]
   {
     let same = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.nlink() > 0 && !m.file_type().is_symlink() && m.is_dir() && (m.dev(), m.ino()) == dev_ino);
     #[cfg(target_os = "linux")]
     if let Some(matches_canon) = proc_fd_path_matches(dir, cached_proc_path, canon) {
-      return matches_canon && same(entry_path) && (!has_distinct_canon || (same(canon) && ancestors_are_real_dirs(entry_path)));
+      return matches_canon && (!has_distinct_canon || (same(entry_path) && same(canon) && ancestors_are_real_dirs(entry_path)));
     }
     dir.dir_metadata().is_ok_and(|m| m.nlink() > 0 && (m.dev(), m.ino()) == dev_ino)
       && same(entry_path)
@@ -429,12 +485,19 @@ pub(super) struct ConfinedDir {
   pub(super) canon_root_url: Option<Url>,
   has_distinct_canon: bool,
   pub(super) dir: CapDir,
+  referenced: AtomicBool,
   #[cfg(target_os = "linux")]
-  proc_fd_path: Option<PathBuf>,
+  proc_fd_path: Option<ProcFdPath>,
   #[cfg(unix)]
   dev_ino: (u64, u64),
 }
 impl ConfinedDir {
+  #[inline]
+  fn touch(&self) {
+    if !self.referenced.load(Ordering::Relaxed) {
+      self.referenced.store(true, Ordering::Relaxed);
+    }
+  }
   pub(super) fn open(root: &Path, url: &Url, op: Op) -> FsResult<Self> {
     let dir = open_dir_nofollow(root).map_err(|e| err_for(true, e, url, op))?;
     let canon_root = std::fs::canonicalize(root).map_err(|e| err_for(true, e, url, op))?;
@@ -444,7 +507,7 @@ impl ConfinedDir {
     let has_distinct_canon = entry_root != canon_root;
     let canon_root_url = Url::from_directory_path(&canon_root).ok();
     #[cfg(target_os = "linux")]
-    let proc_fd_path = make_proc_fd_path(&dir);
+    let proc_fd_path = ProcFdPath::from_dir(&dir);
     Ok(Self {
       root: root.to_path_buf(),
       entry_root,
@@ -452,6 +515,7 @@ impl ConfinedDir {
       canon_root_url,
       has_distinct_canon,
       dir,
+      referenced: AtomicBool::new(false),
       #[cfg(target_os = "linux")]
       proc_fd_path,
       #[cfg(unix)]
@@ -469,7 +533,7 @@ impl ConfinedDir {
     dir_is_live(
       &self.dir,
       #[cfg(target_os = "linux")]
-      self.proc_fd_path.as_deref(),
+      self.proc_fd_path.as_ref(),
       &self.entry_root,
       &self.canon_root,
       self.has_distinct_canon,

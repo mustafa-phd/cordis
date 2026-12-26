@@ -2248,3 +2248,120 @@ fn watcher_rotated_canonical_root_retains_prev_root_for_confinement() {
   assert_eq!(events.lock().unwrap().len(), 1);
   assert!(cache.read().unwrap().get_by_path("pages/home.cordis").is_none());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn buffered_render_and_service_enforce_max_output_bytes() {
+  use cordis_template::{TemplateCompiler, render_to_string};
+
+  let tpl = TemplateCompiler::new().compile("<p>0123456789</p>").unwrap();
+  let exact_len = "<p>0123456789</p>".len();
+
+  // Exact limit succeeds in render_to_string
+  let mut ctx = RenderContext::new();
+  ctx.options.max_output_bytes = Some(exact_len);
+  assert_eq!(render_to_string(&tpl, &HashMap::new(), &ctx).unwrap(), "<p>0123456789</p>");
+
+  // 1 byte below limit fails in render_to_string
+  ctx.options.max_output_bytes = Some(exact_len - 1);
+  let err = render_to_string(&tpl, &HashMap::new(), &ctx).expect_err("render_to_string must enforce max_output_bytes");
+  assert!(err.to_string().contains("max_output_bytes"), "unexpected error: {err}");
+
+  // TemplateService::render enforces configured render_options.max_output_bytes
+  let mut cfg = TemplateConfig::default();
+  cfg.render_options.max_output_bytes = Some(exact_len - 1);
+  let svc = TemplateService::with_config(cfg);
+  svc.register_template("pages/limit.cordis", "<p>0123456789</p>").unwrap();
+  let svc_err = svc.render("pages/limit.cordis", &HashMap::new()).expect_err("TemplateService::render must enforce max_output_bytes");
+  assert!(svc_err.to_string().contains("max_output_bytes"), "unexpected error: {svc_err}");
+
+  // Exact limit succeeds in TemplateService::render
+  let mut ok_cfg = TemplateConfig::default();
+  ok_cfg.render_options.max_output_bytes = Some(exact_len);
+  let ok_svc = TemplateService::with_config(ok_cfg);
+  ok_svc.register_template("pages/limit.cordis", "<p>0123456789</p>").unwrap();
+  assert_eq!(ok_svc.render("pages/limit.cordis", &HashMap::new()).unwrap().html, "<p>0123456789</p>");
+}
+
+#[test]
+fn template_service_buffered_render_enforces_max_output_bytes() {
+  let mut cfg = TemplateConfig::default();
+  cfg.render_options.max_output_bytes = Some(16);
+  let svc = TemplateService::with_config(cfg);
+  svc.register_template("pages/msg.cordis", "<p>{msg}</p>").unwrap();
+
+  let ok = svc.render("pages/msg.cordis", &props([("msg", "hello".into())])).unwrap();
+  assert_eq!(ok.html, "<p>hello</p>");
+
+  let err = svc.render("pages/msg.cordis", &props([("msg", "0123456789abcdef".into())])).unwrap_err();
+  assert!(matches!(err, TemplateError::Render(ref m) if m.contains("max_output_bytes")), "expected max_output_bytes error, got {err:?}");
+}
+
+#[tokio::test]
+async fn single_async_slot_zero_budget_and_static_output_limit_skip_polling() {
+  let tpl = compile(r#"<div>0123456789<slot name="feed" /></div>"#);
+
+  // 1. render_timeout == Duration::ZERO must fail/fallback without polling producer
+  let polls_zero = Arc::new(AtomicUsize::new(0));
+  let pz = Arc::clone(&polls_zero);
+  let mut ctx = RenderContext::new().with_async_slot("feed", move || {
+    let pz = Arc::clone(&pz);
+    async move {
+      pz.fetch_add(1, Ordering::SeqCst);
+      Ok("<p>ready</p>".into())
+    }
+  });
+  ctx.options.render_timeout = Some(Duration::ZERO);
+  ctx.options.error_mode = cordis_ssr::ErrorMode::Strict;
+  let err = render_to_string_async(&tpl, &HashMap::new(), &ctx).await.unwrap_err();
+  assert!(matches!(err, TemplateError::Render(ref m) if m.contains("timed out")), "expected timeout error, got {err:?}");
+  assert_eq!(polls_zero.load(Ordering::SeqCst), 0, "zero render_timeout must not poll async slot producer");
+
+  ctx.options.error_mode = cordis_ssr::ErrorMode::Fallback;
+  let fb = render_to_string_async(&tpl, &HashMap::new(), &ctx).await.unwrap();
+  assert!(fb.contains(cordis_ssr::FALLBACK), "Fallback mode with zero budget must emit default FALLBACK, got {fb}");
+  assert_eq!(polls_zero.load(Ordering::SeqCst), 0, "zero render_timeout in Fallback mode must not poll producer");
+
+  // 2. Static prefix+suffix already exceeding max_output_bytes must reject before polling producer
+  let polls_limit = Arc::new(AtomicUsize::new(0));
+  let pl = Arc::clone(&polls_limit);
+  let mut lim_ctx = RenderContext::new().with_async_slot("feed", move || {
+    let pl = Arc::clone(&pl);
+    async move {
+      pl.fetch_add(1, Ordering::SeqCst);
+      Ok("<p>ready</p>".into())
+    }
+  });
+  lim_ctx.options.max_output_bytes = Some(8);
+  let err = render_to_string_async(&tpl, &HashMap::new(), &lim_ctx).await.unwrap_err();
+  assert!(matches!(err, TemplateError::Render(ref m) if m.contains("max_output_bytes")), "expected max_output_bytes error, got {err:?}");
+  assert_eq!(polls_limit.load(Ordering::SeqCst), 0, "exceeded static max_output_bytes must not poll async slot producer");
+}
+
+#[tokio::test]
+async fn template_stream_releases_render_permit_immediately_on_ssr_error() {
+  use futures_util::StreamExt as _;
+  let mut cfg = TemplateConfig { max_concurrent_renders: 1, ..TemplateConfig::default() };
+  cfg.render_options.max_output_bytes = Some(4);
+  let svc = TemplateService::with_config(cfg);
+  svc.register_template("pages/err.cordis", "<div>hello world</div>").unwrap();
+
+  let mut stream = svc.render_stream("pages/err.cordis", &HashMap::new()).unwrap();
+
+  // While stream has not erred yet, permit is held
+  assert!(svc.try_acquire_render_permit().is_err(), "permit must be held while stream is active");
+
+  let mut saw_err = false;
+  while let Some(item) = stream.next().await {
+    if let Err(e) = item {
+      assert!(e.to_string().contains("max output bytes"), "unexpected stream error: {e:?}");
+      saw_err = true;
+      break;
+    }
+  }
+  assert!(saw_err, "stream must yield SSR output-limit error");
+
+  // Permit must be released immediately on SSR error even BEFORE `stream` is dropped
+  assert!(svc.try_acquire_render_permit().is_ok(), "render permit must be released immediately on SSR stream error while stream is still live");
+  drop(stream);
+}
