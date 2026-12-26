@@ -50,7 +50,7 @@ fn is_date_time(b: &[u8]) -> bool {
   }
   match b.get(i..) {
     Some([b'Z' | b'z']) => true,
-    Some([b'+' | b'-', h1, h2, b':', m1, m2]) => dec2(*h1, *h2).is_some_and(|x| x <= 23) && dec2(*m1, *m2).is_some_and(|x| x <= 59),
+    Some([b'+' | b'-', oh1, oh2, b':', om1, om2]) => dec2(*oh1, *oh2).is_some_and(|x| x <= 23) && dec2(*om1, *om2).is_some_and(|x| x <= 59),
     _ => false,
   }
 }
@@ -62,24 +62,24 @@ fn is_hostname(b: &[u8]) -> bool {
 }
 fn is_email(b: &[u8]) -> bool {
   let Some(at) = b.iter().position(|&c| c == b'@') else { return false };
-  let (l, d) = (&b[..at], &b[at + 1..]);
-  (1..=64).contains(&l.len())
-    && l[0] != b'.'
-    && l[l.len() - 1] != b'.'
-    && !l.windows(2).any(|w| w == b"..")
-    && l
+  let (local, domain) = (&b[..at], &b[at + 1..]);
+  (1..=64).contains(&local.len())
+    && local[0] != b'.'
+    && local[local.len() - 1] != b'.'
+    && !local.windows(2).any(|w| w == b"..")
+    && local
       .iter()
       .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'/' | b'=' | b'?' | b'^' | b'_' | b'`' | b'{' | b'|' | b'}' | b'~' | b'.'))
-    && d.contains(&b'.')
-    && is_hostname(d)
+    && domain.contains(&b'.')
+    && is_hostname(domain)
 }
 fn is_uri(b: &[u8]) -> bool {
-  let Some(col) = b.iter().position(|&c| c == b':') else { return false };
-  let (sch, rest) = (&b[..col], &b[col + 1..]);
-  !sch.is_empty()
+  let Some(colon) = b.iter().position(|&c| c == b':') else { return false };
+  let (scheme, rest) = (&b[..colon], &b[colon + 1..]);
+  !scheme.is_empty()
     && !rest.is_empty()
-    && sch[0].is_ascii_alphabetic()
-    && sch[1..].iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
+    && scheme[0].is_ascii_alphabetic()
+    && scheme[1..].iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
     && rest.iter().enumerate().all(|(i, &c)| {
       if c == b'%' {
         rest.get(i + 1).is_some_and(u8::is_ascii_hexdigit) && rest.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
