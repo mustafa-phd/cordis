@@ -631,10 +631,22 @@ fn push_pc_val_nested(out: &mut Vec<u8>, v: &LogValue, depth: usize) -> Result<(
 #[inline(always)]
 fn push_pc_val(out: &mut Vec<u8>, v: &LogValue) -> Result<(), ()> {
   match v {
-    LogValue::String(s) => (out.push(0), push_pc_str(out, s)).1,
-    LogValue::Int(n) => (out.push(1), push_varint(out, ((*n << 1) ^ (*n >> 63)) as u64)).1,
-    LogValue::Uint(n) => (out.push(2), push_varint(out, *n)).1,
-    LogValue::Float(f) => (out.push(3), out.extend_from_slice(&f.to_le_bytes())).1,
+    LogValue::String(s) => {
+      out.push(0);
+      push_pc_str(out, s);
+    }
+    LogValue::Int(n) => {
+      out.push(1);
+      push_varint(out, ((*n << 1) ^ (*n >> 63)) as u64);
+    }
+    LogValue::Uint(n) => {
+      out.push(2);
+      push_varint(out, *n);
+    }
+    LogValue::Float(f) => {
+      out.push(3);
+      out.extend_from_slice(&f.to_le_bytes());
+    }
     LogValue::Bool(b) => out.extend_from_slice(&[4, u8::from(*b)]),
     LogValue::Null => out.push(5),
     LogValue::Array(_) | LogValue::Object(_) => return push_pc_val_nested(out, v, 1),
@@ -746,7 +758,10 @@ impl EncodeScratch {
     }
     match format {
       TimestampFormat::Iso8601 if self.update_civil_ts(ts) => TsKind::Iso,
-      TimestampFormat::TimeOnly => (self.update_civil_ts(ts), TsKind::Time).1,
+      TimestampFormat::TimeOnly => {
+        self.update_civil_ts(ts);
+        TsKind::Time
+      }
       TimestampFormat::Iso8601 | TimestampFormat::EpochMs => TsKind::Epoch(self.update_epoch_ts(ts)),
     }
   }
