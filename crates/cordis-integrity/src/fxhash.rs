@@ -94,8 +94,8 @@ fn random_seed() -> u64 {
 pub fn fx_process_seed() -> u64 {
   #[cfg(feature = "std")]
   {
-    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *SEED.get_or_init(random_seed)
+    static SEED: std::sync::LazyLock<u64> = std::sync::LazyLock::new(random_seed);
+    *SEED
   }
   #[cfg(not(feature = "std"))]
   {

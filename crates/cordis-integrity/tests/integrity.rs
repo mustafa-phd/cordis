@@ -2131,9 +2131,13 @@ fn ledger_checkpoint_c2sp_signed_note_roundtrip_and_postcard_compatibility() {
   let tampered_cp = LedgerCheckpoint::from_c2sp_note(&tampered_count).unwrap();
   assert_eq!(tampered_cp.verify(&origin_pol), Err(IntegrityError::VerificationFailed));
 
-  // Additional non-empty extension line and witness cosignature line are accepted
-  let with_ext_and_cosig = format!("{note_body}\nextra-witness-ext 123\n\n\u{2014} witness.example/cosig AAAAAAAA\n{sig_block}");
-  assert_eq!(LedgerCheckpoint::from_c2sp_note(&with_ext_and_cosig).unwrap(), cp);
+  // Witness cosignature line with non-colliding key hash is accepted
+  let with_cosig = format!("{note_body}\n\n\u{2014} witness.example/cosig AAAAAAAA\n{sig_block}");
+  assert_eq!(LedgerCheckpoint::from_c2sp_note(&with_cosig).unwrap(), cp);
+
+  // Unknown unauthenticated extension line is rejected fail-closed
+  let with_unknown_ext = format!("{note_body}\nextra-witness-ext 123\n\n\u{2014} witness.example/cosig AAAAAAAA\n{sig_block}");
+  assert!(matches!(LedgerCheckpoint::from_c2sp_note(&with_unknown_ext), Err(IntegrityError::Serialization(_))));
 }
 
 #[cfg(all(feature = "ledger", feature = "pqc"))]
@@ -2227,4 +2231,79 @@ fn ledger_checkpoint_c2sp_signed_note_rejects_malformed_and_oversized_inputs() {
   // First 12 base64 chars decode to 9 bytes (4-byte key_id prefix + 5 signature bytes, truncated!)
   let truncated_sig_note = format!("{body_no_nl}\n\n\u{2014} cordis.example/log {}\n", &sig_b64[..12]);
   assert!(matches!(LedgerCheckpoint::from_c2sp_note(&truncated_sig_note), Err(IntegrityError::InvalidLength { expected: ML_DSA_65_SIGNATURE_LEN, actual: 5, .. })));
+}
+
+#[cfg(all(feature = "ledger", feature = "pqc"))]
+#[test]
+fn ledger_checkpoint_c2sp_security_extension_malleability_and_signature_shadowing() {
+  use base64::Engine as _;
+  use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+
+  let k = kp(143);
+  let mut ledger = IntegrityLedger::new();
+  for i in 0..3u64 {
+    ledger.append(format!("sec-{i}"), blake3_hash(&i.to_le_bytes())).unwrap();
+  }
+  let origin = "cordis.example/security/v1";
+  let cp = ledger.sign_checkpoint_for_origin_deterministic(k.secret_key(), origin).unwrap();
+  let pol = VerifyPolicy::with_public_key(k.public_key()).with_origin(origin);
+  let note = cp.to_c2sp_note("cordis.example/log").unwrap();
+  let (body_no_nl, sig_block) = note.split_once("\n\n").unwrap();
+  let body_lines: Vec<&str> = body_no_nl.split('\n').collect();
+  assert_eq!(body_lines.len(), 4);
+
+  // (a) Injecting or tampering with unknown C2SP extension lines fails fail-closed
+  let ext_after = format!("{body_no_nl}\ninjected-ext foo=bar\n\n{sig_block}");
+  let ext_before = format!("{}\n{}\n{}\ninjected-ext foo=bar\n{}\n\n{sig_block}", body_lines[0], body_lines[1], body_lines[2], body_lines[3]);
+  let ext_malformed_prefix = format!("{body_no_nl}\ncordis2 v=1\n\n{sig_block}");
+  for tampered in [&ext_after, &ext_before, &ext_malformed_prefix] {
+    assert!(matches!(LedgerCheckpoint::from_c2sp_note(tampered), Err(IntegrityError::Serialization(_))));
+    assert!(matches!(LedgerCheckpoint::from_c2sp_note_verified(tampered, &pol), Err(IntegrityError::Serialization(_))));
+  }
+
+  let key_hash = &cp.key_id.as_bytes()[..4];
+  let encode_sig_payload = |sig_bytes: &[u8]| {
+    let mut raw = Vec::with_capacity(4 + sig_bytes.len());
+    raw.extend_from_slice(key_hash);
+    raw.extend_from_slice(sig_bytes);
+    BASE64_STANDARD.encode(&raw)
+  };
+
+  // (b1) Prepending a colliding truncated/witness signature does NOT prevent decoding or verification
+  let colliding_short_b64 = encode_sig_payload(&[0xAA; 5]);
+  let colliding_ed25519_b64 = encode_sig_payload(&[0xBB; 64]);
+  let with_colliding_short = format!("{body_no_nl}\n\n\u{2014} relay.example/short {colliding_short_b64}\n\u{2014} witness.example/ed25519 {colliding_ed25519_b64}\n{sig_block}");
+  let decoded_short = LedgerCheckpoint::from_c2sp_note(&with_colliding_short).unwrap();
+  assert_eq!(decoded_short, cp);
+  assert!(decoded_short.verify(&pol).is_ok());
+  assert!(ledger.verify_checkpoint(&decoded_short, &pol).is_ok());
+  assert_eq!(LedgerCheckpoint::from_c2sp_note_verified(&with_colliding_short, &pol).unwrap(), cp);
+
+  // (b2) Prepending forged full-length ML-DSA-65 signatures with a colliding 4-byte key-hash prefix
+  // does NOT prevent verification of a valid checkpoint signature
+  let forged_sig_1 = flip_sig(&cp.signature);
+  let mut forged_bytes_2 = *cp.signature.as_bytes();
+  forged_bytes_2[1] ^= 0xFF;
+  let forged_sig_2 = MlDsa65Signature::from_bytes(forged_bytes_2);
+  let mut forged_zeros = vec![0u8; ML_DSA_65_SIGNATURE_LEN];
+  forged_zeros[0] = 0x5A;
+  let forged_1_b64 = encode_sig_payload(forged_sig_1.as_slice());
+  let forged_2_b64 = encode_sig_payload(forged_sig_2.as_slice());
+  let forged_3_b64 = encode_sig_payload(&forged_zeros);
+  let with_colliding_forged =
+    format!("{body_no_nl}\n\n\u{2014} attacker.example/f1 {forged_1_b64}\n\u{2014} attacker.example/f2 {forged_2_b64}\n\u{2014} attacker.example/f3 {forged_3_b64}\n{sig_block}");
+  let decoded_forged = LedgerCheckpoint::from_c2sp_note(&with_colliding_forged).unwrap();
+  assert_eq!(decoded_forged.signature, forged_sig_1);
+  assert!(decoded_forged.verify(&pol).is_ok());
+  assert!(ledger.verify_checkpoint(&decoded_forged, &pol).is_ok());
+  let verified_canonical = LedgerCheckpoint::from_c2sp_note_verified(&with_colliding_forged, &pol).unwrap();
+  assert_eq!(verified_canonical, cp);
+  assert_eq!(verified_canonical.signature, cp.signature);
+
+  // (c) A note with ONLY forged signatures (matching 4-byte key-hash prefix) still fails verification
+  let only_forged_note = format!("{body_no_nl}\n\n\u{2014} attacker.example/f1 {forged_1_b64}\n\u{2014} attacker.example/f2 {forged_2_b64}\n\u{2014} attacker.example/f3 {forged_3_b64}\n");
+  let decoded_only_forged = LedgerCheckpoint::from_c2sp_note(&only_forged_note).unwrap();
+  assert_eq!(decoded_only_forged.verify(&pol), Err(IntegrityError::VerificationFailed));
+  assert_eq!(ledger.verify_checkpoint(&decoded_only_forged, &pol), Err(IntegrityError::VerificationFailed));
+  assert_eq!(LedgerCheckpoint::from_c2sp_note_verified(&only_forged_note, &pol), Err(IntegrityError::VerificationFailed));
 }
