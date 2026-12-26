@@ -920,7 +920,7 @@ impl Eval<'_> {
       map: (!tpl.imports.is_empty()).then(|| self.ctx.scoped_components.filter(|sc| !sc.by_path.is_empty()).zip(cur_path).and_then(|(sc, p)| sc.by_path.get(p))).flatten(),
     };
     let prop_schema = (!tpl.prop_schema.is_empty()).then_some(&tpl.prop_schema);
-    let prog = tpl.exec_program();
+    let prog = tpl.exec_program()?;
     let locals = (!prog.fm_bindings().is_empty()).then(|| run_frontmatter(prog, tpl.fm_slots, props, prop_schema, self.ctx.hosts, self.budget)).transpose()?;
     let (root_start, root_end) = prog.root_range();
     if prog.max_slots() == 0 && locals.is_none() {
