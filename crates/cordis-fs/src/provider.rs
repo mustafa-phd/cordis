@@ -145,6 +145,9 @@ impl SupportedOps {
   };
 }
 pub const MAX_READ_AT_LEN: usize = 16 * 1024 * 1024;
+fn unsup_handle(op: &'static str) -> BoxFuture<'static, FsResult<()>> {
+  Box::pin(std::future::ready(Err(FsError::not_supported(None, format!("file handle does not support {op}()")))))
+}
 pub trait FileHandle: Send + Sync {
   fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'_, FsResult<Vec<u8>>>;
   fn write_at(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<usize>>;
@@ -152,6 +155,21 @@ pub trait FileHandle: Send + Sync {
   fn stat(&self) -> BoxFuture<'_, FsResult<Stats>>;
   fn sync_data(&self) -> BoxFuture<'_, FsResult<()>>;
   fn sync_all(&self) -> BoxFuture<'_, FsResult<()>>;
+  fn lock(&self) -> BoxFuture<'_, FsResult<()>> {
+    unsup_handle("lock")
+  }
+  fn lock_shared(&self) -> BoxFuture<'_, FsResult<()>> {
+    unsup_handle("lock_shared")
+  }
+  fn try_lock(&self) -> BoxFuture<'_, FsResult<()>> {
+    unsup_handle("try_lock")
+  }
+  fn try_lock_shared(&self) -> BoxFuture<'_, FsResult<()>> {
+    unsup_handle("try_lock_shared")
+  }
+  fn unlock(&self) -> BoxFuture<'_, FsResult<()>> {
+    unsup_handle("unlock")
+  }
   fn close(&self) -> BoxFuture<'_, FsResult<()>>;
 }
 fn unsup<T: Send + 'static>(url: Url, op: &'static str) -> BoxFuture<'static, FsResult<T>> {

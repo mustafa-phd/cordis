@@ -252,6 +252,11 @@ pub async fn assert_file_handle_conformance(fs: &Fs, dir_url: &Url) {
   assert_err!(h.stat().await, InvalidPath);
   assert_err!(h.sync_data().await, InvalidPath);
   assert_err!(h.sync_all().await, InvalidPath);
+  assert_err!(h.lock().await, InvalidPath);
+  assert_err!(h.lock_shared().await, InvalidPath);
+  assert_err!(h.try_lock().await, InvalidPath);
+  assert_err!(h.try_lock_shared().await, InvalidPath);
+  assert_err!(h.unlock().await, InvalidPath);
 
   let fref = fs.file(&file_url).unwrap();
   assert_err!(fref.slice(Some(0), Some(4)).open(OpenOptions::new().read(true)).await, InvalidPath);
@@ -332,6 +337,107 @@ pub async fn assert_file_handle_conformance(fs: &Fs, dir_url: &Url) {
   assert_eq!(rah.write_at(0, b"-three").await.unwrap(), 6);
   assert_eq!(rah.read_at(0, 32).await.unwrap(), b"base-one-two-three");
   rah.close().await.unwrap();
+
+  assert_file_handle_locking_conformance(fs, dir_url).await;
+}
+
+#[cfg(any(feature = "memory", feature = "local"))]
+async fn assert_file_handle_locking_conformance(fs: &Fs, dir_url: &Url) {
+  let lock_url = dir_url.join("lock_test.bin").expect("lock url");
+  let opts = OpenOptions::new().read(true).write(true).create(true);
+  let a = fs.open(&lock_url, opts.clone()).await.unwrap();
+  let b = fs.open(&lock_url, opts.clone()).await.unwrap();
+  let c = fs.open(&lock_url, opts.clone()).await.unwrap();
+
+  // Shared coexistence & exclusive contention while shared locks are held.
+  a.try_lock_shared().await.unwrap();
+  b.try_lock_shared().await.unwrap();
+  a.lock_shared().await.unwrap();
+  assert_err!(b.try_lock().await, Busy);
+  assert_err!(c.try_lock().await, Busy);
+  a.unlock().await.unwrap();
+  b.unlock().await.unwrap();
+  b.unlock().await.unwrap();
+
+  // Exclusive mutual exclusion & Busy on contention.
+  a.try_lock().await.unwrap();
+  assert_err!(b.try_lock().await, Busy);
+  assert_err!(b.try_lock_shared().await, Busy);
+  a.unlock().await.unwrap();
+
+  // Trait-object forwarding via FileHandle on OpenedFile.
+  let fh: &dyn cordis_fs::FileHandle = &a;
+  fh.try_lock().await.unwrap();
+  assert_err!(b.try_lock().await, Busy);
+  fh.unlock().await.unwrap();
+
+  // Unlock handoff to a blocked exclusive waiter.
+  a.lock().await.unwrap();
+  let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+  let (acquired_tx, mut acquired_rx) = tokio::sync::oneshot::channel();
+  let b_wait = b.clone();
+  let waiter = tokio::spawn(async move {
+    let _ = started_tx.send(());
+    b_wait.lock().await.unwrap();
+    let _ = acquired_tx.send(());
+  });
+  started_rx.await.unwrap();
+  tokio::task::yield_now().await;
+  assert!(acquired_rx.try_recv().is_err());
+  a.unlock().await.unwrap();
+  tokio::time::timeout(std::time::Duration::from_secs(5), acquired_rx).await.expect("exclusive lock handoff timed out").unwrap();
+  waiter.await.unwrap();
+  assert_err!(a.try_lock().await, Busy);
+  b.unlock().await.unwrap();
+
+  // Unlock handoff to a blocked shared waiter + subsequent shared coexistence.
+  a.lock().await.unwrap();
+  let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+  let (acquired_tx, mut acquired_rx) = tokio::sync::oneshot::channel();
+  let b_wait = b.clone();
+  let shared_waiter = tokio::spawn(async move {
+    let _ = started_tx.send(());
+    b_wait.lock_shared().await.unwrap();
+    let _ = acquired_tx.send(());
+  });
+  started_rx.await.unwrap();
+  tokio::task::yield_now().await;
+  assert!(acquired_rx.try_recv().is_err());
+  a.unlock().await.unwrap();
+  tokio::time::timeout(std::time::Duration::from_secs(5), acquired_rx).await.expect("shared lock handoff timed out").unwrap();
+  shared_waiter.await.unwrap();
+  a.try_lock_shared().await.unwrap();
+  a.unlock().await.unwrap();
+  b.unlock().await.unwrap();
+
+  // Automatic release on close().
+  a.lock().await.unwrap();
+  assert_err!(b.try_lock().await, Busy);
+  a.close().await.unwrap();
+  b.try_lock().await.unwrap();
+  b.unlock().await.unwrap();
+
+  // Automatic release on Drop waking a blocked waiter.
+  let d = fs.open(&lock_url, opts).await.unwrap();
+  d.lock().await.unwrap();
+  assert_err!(b.try_lock().await, Busy);
+  let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+  let (acquired_tx, mut acquired_rx) = tokio::sync::oneshot::channel();
+  let b_wait = b.clone();
+  let drop_waiter = tokio::spawn(async move {
+    let _ = started_tx.send(());
+    b_wait.lock().await.unwrap();
+    let _ = acquired_tx.send(());
+  });
+  started_rx.await.unwrap();
+  tokio::task::yield_now().await;
+  assert!(acquired_rx.try_recv().is_err());
+  drop(d);
+  tokio::time::timeout(std::time::Duration::from_secs(5), acquired_rx).await.expect("drop lock release timed out").unwrap();
+  drop_waiter.await.unwrap();
+  b.close().await.unwrap();
+  c.try_lock().await.unwrap();
+  c.close().await.unwrap();
 }
 
 #[cfg(any(feature = "memory", feature = "local"))]

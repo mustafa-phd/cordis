@@ -10,16 +10,19 @@ use crate::{
   path::{FastHashMap, MAX_LINKS, ensure_trailing_slash, push_encoded_path},
   percent_decode_segment, resolve_path,
 };
-use cordis_core::lock::{read, write};
+use cordis_core::lock::{lock, read, write};
 use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use std::{
   borrow::Cow,
   collections::{BTreeMap, VecDeque},
+  future::Future,
+  pin::Pin,
   sync::{
-    Arc, RwLock, Weak,
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    Arc, Mutex, RwLock, Weak,
+    atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
   },
+  task::{Context, Poll, Waker},
 };
 use url::Url;
 
@@ -145,6 +148,24 @@ fn virtual_root_stats() -> Stats {
   Entry::dir(now_millis()).stats()
 }
 
+const LOCK_NONE: u8 = 0;
+const LOCK_SHARED: u8 = 1;
+const LOCK_EXCLUSIVE: u8 = 2;
+static NEXT_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+struct InodeLock {
+  shared: usize,
+  exclusive: Option<u64>,
+  next_waiter: u64,
+  waiters: FastHashMap<u64, Waker>,
+}
+impl InodeLock {
+  fn take_wakers(&mut self) -> Vec<Waker> {
+    if self.waiters.is_empty() { Vec::new() } else { self.waiters.drain().map(|(_, w)| w).collect() }
+  }
+}
+
 struct FileNode {
   data: Arc<Vec<u8>>,
   version: u64,
@@ -152,8 +173,12 @@ struct FileNode {
   atime: i64,
   birthtime: i64,
   mode: u32,
+  lock: Mutex<InodeLock>,
 }
 impl FileNode {
+  fn new(data: Arc<Vec<u8>>, version: u64, mtime: i64, atime: i64, birthtime: i64, mode: u32) -> Self {
+    Self { data, version, mtime, atime, birthtime, mode, lock: Mutex::new(InodeLock::default()) }
+  }
   fn stats(&self) -> Stats {
     make_stats(EntryType::File, self.data.len() as u64, self.mtime, self.atime, self.birthtime, self.mode, Some(format_version(self.version)))
   }
@@ -178,7 +203,7 @@ impl Entry {
     Self::file_arc(Arc::new(data), now, now, now, mode, version)
   }
   fn file_arc(data: Arc<Vec<u8>>, mtime: i64, atime: i64, birthtime: i64, mode: u32, version: u64) -> Self {
-    Self { kind: EntryKind::File(Arc::new(RwLock::new(FileNode { data, version, mtime, atime, birthtime, mode }))), mtime, atime, birthtime, mode }
+    Self { kind: EntryKind::File(Arc::new(RwLock::new(FileNode::new(data, version, mtime, atime, birthtime, mode)))), mtime, atime, birthtime, mode }
   }
   fn file_node(&self) -> Option<&Arc<RwLock<FileNode>>> {
     match &self.kind {
@@ -542,6 +567,7 @@ fn locate(url: Url) -> FsResult<Loc> {
 }
 
 struct MemoryFileHandle {
+  handle_id: u64,
   state: Arc<RwLock<State>>,
   watchers: Arc<WatchHub>,
   next_ver: Arc<AtomicU64>,
@@ -554,6 +580,7 @@ struct MemoryFileHandle {
   can_write: bool,
   append: bool,
   closed: AtomicBool,
+  held_lock: AtomicU8,
 }
 impl MemoryFileHandle {
   fn check_open(&self) -> FsResult<()> {
@@ -562,6 +589,77 @@ impl MemoryFileHandle {
   fn check_access(&self, allowed: bool, op: &str) -> FsResult<()> {
     self.check_open()?;
     ensure(allowed, || fserr(FsErrorCode::PermissionDenied, &self.url, format!("file handle not opened for {op}")))
+  }
+  fn try_acquire_locked(&self, lk: &mut InodeLock, exclusive: bool) -> (bool, Vec<Waker>) {
+    let cur = self.held_lock.load(Ordering::Relaxed);
+    if exclusive {
+      if cur == LOCK_EXCLUSIVE {
+        return (true, Vec::new());
+      }
+      let others_shared = lk.shared.saturating_sub(usize::from(cur == LOCK_SHARED));
+      if lk.exclusive.is_some() || others_shared > 0 {
+        return (false, Vec::new());
+      }
+      if cur == LOCK_SHARED {
+        lk.shared -= 1;
+      }
+      lk.exclusive = Some(self.handle_id);
+      self.held_lock.store(LOCK_EXCLUSIVE, Ordering::Relaxed);
+      (true, Vec::new())
+    } else {
+      if cur == LOCK_SHARED {
+        return (true, Vec::new());
+      }
+      if cur == LOCK_EXCLUSIVE {
+        lk.exclusive = None;
+        lk.shared += 1;
+        self.held_lock.store(LOCK_SHARED, Ordering::Relaxed);
+        return (true, lk.take_wakers());
+      }
+      if lk.exclusive.is_some() {
+        return (false, Vec::new());
+      }
+      lk.shared += 1;
+      self.held_lock.store(LOCK_SHARED, Ordering::Relaxed);
+      (true, Vec::new())
+    }
+  }
+  fn try_lock_impl(&self, exclusive: bool) -> FsResult<()> {
+    self.check_open()?;
+    let (ok, wakers) = {
+      let node = read(&self.node);
+      let mut lk = lock(&node.lock);
+      self.check_open()?;
+      self.try_acquire_locked(&mut lk, exclusive)
+    };
+    for w in wakers {
+      w.wake();
+    }
+    ensure(ok, || fserr(FsErrorCode::Busy, &self.url, "file is locked"))
+  }
+  fn release_lock(&self, wake_even_if_unlocked: bool) {
+    let wakers = {
+      let node = read(&self.node);
+      let mut lk = lock(&node.lock);
+      let cur = self.held_lock.swap(LOCK_NONE, Ordering::Relaxed);
+      let released = match cur {
+        LOCK_SHARED => {
+          lk.shared = lk.shared.saturating_sub(1);
+          true
+        }
+        LOCK_EXCLUSIVE => {
+          if lk.exclusive == Some(self.handle_id) {
+            lk.exclusive = None;
+          }
+          true
+        }
+        _ => false,
+      };
+      if released || wake_even_if_unlocked { lk.take_wakers() } else { Vec::new() }
+    };
+    for w in wakers {
+      w.wake();
+    }
   }
   fn mutate_node<T>(&self, f: impl FnOnce(&mut Arc<Vec<u8>>) -> FsResult<T>) -> FsResult<T> {
     self.check_access(self.can_write, "writing")?;
@@ -627,9 +725,77 @@ impl FileHandle for MemoryFileHandle {
   fn sync_all(&self) -> BoxFuture<'_, FsResult<()>> {
     ready_fut(self.check_open())
   }
+  fn lock(&self) -> BoxFuture<'_, FsResult<()>> {
+    Box::pin(MemoryLockFuture { handle: self, exclusive: true, waiter_id: None })
+  }
+  fn lock_shared(&self) -> BoxFuture<'_, FsResult<()>> {
+    Box::pin(MemoryLockFuture { handle: self, exclusive: false, waiter_id: None })
+  }
+  fn try_lock(&self) -> BoxFuture<'_, FsResult<()>> {
+    ready_fut(self.try_lock_impl(true))
+  }
+  fn try_lock_shared(&self) -> BoxFuture<'_, FsResult<()>> {
+    ready_fut(self.try_lock_impl(false))
+  }
+  fn unlock(&self) -> BoxFuture<'_, FsResult<()>> {
+    ready_fut(self.check_open().map(|()| self.release_lock(false)))
+  }
   fn close(&self) -> BoxFuture<'_, FsResult<()>> {
     self.closed.store(true, Ordering::Release);
+    self.release_lock(true);
     ready_fut(Ok(()))
+  }
+}
+impl Drop for MemoryFileHandle {
+  fn drop(&mut self) {
+    if self.held_lock.load(Ordering::Relaxed) != LOCK_NONE {
+      self.release_lock(false);
+    }
+  }
+}
+struct MemoryLockFuture<'a> {
+  handle: &'a MemoryFileHandle,
+  exclusive: bool,
+  waiter_id: Option<u64>,
+}
+impl Future for MemoryLockFuture<'_> {
+  type Output = FsResult<()>;
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    if let Err(e) = self.handle.check_open() {
+      return Poll::Ready(Err(e));
+    }
+    let (acquired, wakers) = {
+      let node = read(&self.handle.node);
+      let mut lk = lock(&node.lock);
+      if let Err(e) = self.handle.check_open() {
+        return Poll::Ready(Err(e));
+      }
+      let (ok, wakers) = self.handle.try_acquire_locked(&mut lk, self.exclusive);
+      if ok {
+        if let Some(id) = self.waiter_id.take() {
+          lk.waiters.remove(&id);
+        }
+      } else {
+        let id = *self.waiter_id.get_or_insert_with(|| {
+          lk.next_waiter = lk.next_waiter.wrapping_add(1);
+          lk.next_waiter
+        });
+        lk.waiters.insert(id, cx.waker().clone());
+      }
+      (ok, wakers)
+    };
+    for w in wakers {
+      w.wake();
+    }
+    if acquired { Poll::Ready(Ok(())) } else { Poll::Pending }
+  }
+}
+impl Drop for MemoryLockFuture<'_> {
+  fn drop(&mut self) {
+    if let Some(id) = self.waiter_id.take() {
+      let node = read(&self.handle.node);
+      lock(&node.lock).waiters.remove(&id);
+    }
   }
 }
 
@@ -1180,7 +1346,7 @@ impl FsProvider for MemoryFs {
         ensure(!has_im, || ver_mismatch(&loc.url))?;
         ensure(allow_create, || err(FsErrorCode::NotFound, &loc.url))?;
         let (ver, file_mode) = (st.next_version(), opts.mode.unwrap_or(0o644) & 0o7777);
-        let node = Arc::new(RwLock::new(FileNode { data: Arc::new(Vec::new()), version: ver, mtime: now, atime: now, birthtime: now, mode: file_mode }));
+        let node = Arc::new(RwLock::new(FileNode::new(Arc::new(Vec::new()), ver, now, now, now, file_mode)));
         let entry = Entry { kind: EntryKind::File(Arc::clone(&node)), mtime: now, atime: now, birthtime: now, mode: file_mode };
         let store = st.roots.get_mut(&loc.root).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
         store.touch_parent(&key, now);
@@ -1188,6 +1354,7 @@ impl FsProvider for MemoryFs {
         (node, pending_one(hw, &loc.root, &key, false, WatchEventKind::Create))
       };
       let handle = MemoryFileHandle {
+        handle_id: NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed),
         state: Arc::clone(&self.state),
         watchers: Arc::clone(&self.watchers),
         next_ver: Arc::clone(&st.next_ver),
@@ -1200,6 +1367,7 @@ impl FsProvider for MemoryFs {
         can_write: opts.write || opts.append,
         append: opts.append,
         closed: AtomicBool::new(false),
+        held_lock: AtomicU8::new(LOCK_NONE),
       };
       Ok((Box::new(handle) as Box<dyn FileHandle>, pending))
     })

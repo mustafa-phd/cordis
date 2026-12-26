@@ -35,5 +35,9 @@ serde_json = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
 
+[[bench]]
+name = "fs_perf"
+test = false
+
 [lints]
 workspace = true

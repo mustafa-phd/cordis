@@ -1394,6 +1394,41 @@ async fn resolve_and_open_batch_fallback_on_memory_fs() {
   assert!(matches!(head[0].as_ref().unwrap().body, OpenedBody::None) && matches!(head[1].as_ref().unwrap().body, OpenedBody::None));
 }
 
+#[tokio::test]
+async fn default_file_handle_lock_methods_return_not_supported() {
+  use cordis_fs::{BoxFuture, FileHandle, FsError, FsResult, Stats};
+  struct MinimalHandle;
+  impl FileHandle for MinimalHandle {
+    fn read_at(&self, _: u64, _: usize) -> BoxFuture<'_, FsResult<Vec<u8>>> {
+      Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+    fn write_at(&self, _: u64, _: Vec<u8>) -> BoxFuture<'_, FsResult<usize>> {
+      Box::pin(std::future::ready(Ok(0)))
+    }
+    fn truncate(&self, _: u64) -> BoxFuture<'_, FsResult<()>> {
+      Box::pin(std::future::ready(Ok(())))
+    }
+    fn stat(&self) -> BoxFuture<'_, FsResult<Stats>> {
+      Box::pin(std::future::ready(Err(FsError::not_supported(None, "stat"))))
+    }
+    fn sync_data(&self) -> BoxFuture<'_, FsResult<()>> {
+      Box::pin(std::future::ready(Ok(())))
+    }
+    fn sync_all(&self) -> BoxFuture<'_, FsResult<()>> {
+      Box::pin(std::future::ready(Ok(())))
+    }
+    fn close(&self) -> BoxFuture<'_, FsResult<()>> {
+      Box::pin(std::future::ready(Ok(())))
+    }
+  }
+  let h = MinimalHandle;
+  assert_err!(h.lock().await, NotSupported);
+  assert_err!(h.lock_shared().await, NotSupported);
+  assert_err!(h.try_lock().await, NotSupported);
+  assert_err!(h.try_lock_shared().await, NotSupported);
+  assert_err!(h.unlock().await, NotSupported);
+}
+
 #[cfg(feature = "memory")]
 #[tokio::test]
 async fn memory_file_handle_conformance_quota_and_watcher() {

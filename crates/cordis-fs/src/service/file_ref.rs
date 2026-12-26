@@ -58,6 +58,21 @@ impl OpenedFile {
   pub async fn sync_all(&self) -> FsResult<()> {
     self.active()?.sync_all().await
   }
+  pub async fn lock(&self) -> FsResult<()> {
+    self.active()?.lock().await
+  }
+  pub async fn lock_shared(&self) -> FsResult<()> {
+    self.active()?.lock_shared().await
+  }
+  pub async fn try_lock(&self) -> FsResult<()> {
+    self.active()?.try_lock().await
+  }
+  pub async fn try_lock_shared(&self) -> FsResult<()> {
+    self.active()?.try_lock_shared().await
+  }
+  pub async fn unlock(&self) -> FsResult<()> {
+    self.active()?.unlock().await
+  }
   pub async fn close(&self) -> FsResult<()> {
     let h = write(&self.inner.handle).take();
     if let Some(h) = h {
@@ -78,6 +93,11 @@ impl FileHandle for OpenedFile {
     fn stat(&self) -> Stats;
     fn sync_data(&self) -> ();
     fn sync_all(&self) -> ();
+    fn lock(&self) -> ();
+    fn lock_shared(&self) -> ();
+    fn try_lock(&self) -> ();
+    fn try_lock_shared(&self) -> ();
+    fn unlock(&self) -> ();
     fn close(&self) -> ();
   }
   fn write_at(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<usize>> {

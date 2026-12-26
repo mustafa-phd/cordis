@@ -43,6 +43,7 @@ fn bench_ms(iters: usize, mut f: impl FnMut()) -> f64 {
 }
 
 #[test]
+#[ignore = "performance benchmark; run with cargo test --release -p cordis-fs --bench fs_perf -- --ignored --nocapture"]
 fn bench_fs_perf() {
   let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
   let base = PathBuf::from(format!("/tmp/cordis-fs-bench-{}", std::process::id()));
