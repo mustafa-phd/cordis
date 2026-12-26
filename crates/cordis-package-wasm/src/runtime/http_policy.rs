@@ -5,6 +5,7 @@ use std::sync::Arc;
 use url::Url;
 
 #[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "bridge-http"), allow(dead_code))]
 pub struct WasmHttpPolicy {
   pub block_private_ips: bool,
   pub allow_loopback: bool,
@@ -19,6 +20,7 @@ impl Default for WasmHttpPolicy {
   }
 }
 
+#[cfg_attr(not(feature = "bridge-http"), allow(dead_code))]
 impl WasmHttpPolicy {
   opt_builders! {
     with_allow_loopback(allow: bool) => allow_loopback = allow;
