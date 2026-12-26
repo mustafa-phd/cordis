@@ -9,10 +9,28 @@ use crate::error::HttpError;
 
 const DECOMPRESS_OFFLOAD_THRESHOLD: usize = 8 * 1024;
 const INLINE_DECOMPRESS_BUDGET_LIMIT: usize = 64 * 1024;
+const INLINE_OFFLOAD_SENTINEL: &str = "__cordis_inline_offload__";
 const MAX_DECOMPRESS_PREALLOC: usize = 256 * 1024;
 const ZSTD_WINDOW_LOG_MAX: u32 = 23;
 const MAX_DECOMPRESS_FRAMES: usize = 64;
 const MAX_EMPTY_DECOMPRESS_FRAMES: usize = 8;
+
+struct SyncPool<T>(std::sync::Mutex<Vec<T>>);
+impl<T> SyncPool<T> {
+  const fn new() -> Self {
+    Self(std::sync::Mutex::new(Vec::new()))
+  }
+  fn take(&self) -> Option<T> {
+    self.0.lock().ok().and_then(|mut p| p.pop())
+  }
+  fn put(&self, item: T) {
+    if let Ok(mut pool) = self.0.lock()
+      && pool.len() < STREAM_DEC_POOL_CAP
+    {
+      pool.push(item);
+    }
+  }
+}
 
 fn new_raw_zstd_decoder() -> Result<zstd::stream::raw::Decoder<'static>, HttpError> {
   let mut dec = zstd::stream::raw::Decoder::new().map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
@@ -112,6 +130,12 @@ impl Write for LimWriter {
         self.exceeded = Some(self.reason);
         return Err(io::Error::other(self.reason));
       }
+      let needed = self.buf.len().saturating_add(data.len());
+      if needed > self.buf.capacity() {
+        let max_total = self.buf.len().saturating_add(rem);
+        let next_cap = self.buf.capacity().max(256).saturating_mul(2).max(needed).min(max_total);
+        self.buf.reserve_exact(next_cap - self.buf.len());
+      }
       self.rem = Some(rem - data.len());
     }
     self.buf.extend_from_slice(data);
@@ -146,38 +170,139 @@ impl GzState {
   }
 }
 
-static GZ_STREAM_POOL: std::sync::Mutex<Vec<flate2::Decompress>> = std::sync::Mutex::new(Vec::new());
-static ZSTD_STREAM_POOL: std::sync::Mutex<Vec<zstd::stream::raw::Decoder<'static>>> = std::sync::Mutex::new(Vec::new());
+static GZ_STREAM_POOL: SyncPool<flate2::Decompress> = SyncPool::new();
+static ZSTD_STREAM_POOL: SyncPool<zstd::stream::raw::Decoder<'static>> = SyncPool::new();
 const STREAM_DEC_POOL_CAP: usize = 8;
 
-struct GzStreamDec {
-  dec: Option<flate2::Decompress>,
+/// Inflates `input` into `out` while strictly capping heap allocation to `b.rem` via `reserve_exact`.
+/// Returns `(bytes_consumed, stream_ended, hit_inline_cap)`.
+fn inflate_into(dec: &mut flate2::Decompress, input: &[u8], b: &mut Budget, out: &mut Vec<u8>, finish_on_eof: bool, inline_cap: Option<usize>) -> Result<(usize, bool, bool), HttpError> {
+  let cap_limit = b.rem.map(|rem| out.len().saturating_add(rem));
+  let mut in_pos = 0usize;
+  loop {
+    if let Some(ic) = inline_cap
+      && out.len() >= ic
+    {
+      return Ok((in_pos, false, true));
+    }
+    let at_budget_limit = cap_limit.is_some_and(|limit| out.len() >= limit);
+    if at_budget_limit {
+      // Probe with 1 stack sentinel byte to distinguish a bomb from trailing empty blocks / stream end.
+      let mut probe = [0u8; 1];
+      let flush = if finish_on_eof { flate2::FlushDecompress::Finish } else { flate2::FlushDecompress::None };
+      loop {
+        let (before_in, before_out) = (dec.total_in(), dec.total_out());
+        let st = dec.decompress(&input[in_pos..], &mut probe, flush).map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
+        let consumed = (dec.total_in() - before_in) as usize;
+        in_pos += consumed;
+        if dec.total_out() > before_out {
+          return Err(HttpError::decode_error(b.reason));
+        }
+        if st == flate2::Status::StreamEnd {
+          return Ok((in_pos, true, false));
+        }
+        if !finish_on_eof && in_pos >= input.len() {
+          return Ok((in_pos, false, false));
+        }
+        if consumed == 0 {
+          return Err(if finish_on_eof { HttpError::decode_error("decompress: truncated stream") } else { HttpError::decode_error(b.reason) });
+        }
+      }
+    }
+    let step_limit = match (cap_limit, inline_cap) {
+      (Some(l), Some(ic)) => Some(l.min(ic)),
+      (Some(l), None) => Some(l),
+      (None, Some(ic)) => Some(ic),
+      (None, None) => None,
+    };
+    if out.len() == out.capacity() {
+      let doubled = out.capacity().max(256).saturating_mul(2);
+      if let Some(limit) = step_limit {
+        let next_cap = doubled.min(limit).max(out.len() + 1).min(cap_limit.unwrap_or(usize::MAX));
+        out.reserve_exact(next_cap - out.len());
+      } else {
+        out.reserve(doubled - out.len());
+      }
+    }
+    let (before_in, before_out) = (dec.total_in(), dec.total_out());
+    let use_bounded_tmp = step_limit.is_some_and(|limit| out.capacity() > limit);
+    let status = if use_bounded_tmp {
+      let mut tmp = [0u8; 16 * 1024];
+      let allow = step_limit.map_or(tmp.len(), |limit| limit.saturating_sub(out.len()).min(tmp.len()));
+      let st = dec.decompress(&input[in_pos..], &mut tmp[..allow], flate2::FlushDecompress::None).map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
+      let written = (dec.total_out() - before_out) as usize;
+      if written > 0 {
+        out.extend_from_slice(&tmp[..written]);
+      }
+      st
+    } else {
+      dec.decompress_vec(&input[in_pos..], out, flate2::FlushDecompress::None).map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?
+    };
+    let consumed = (dec.total_in() - before_in) as usize;
+    let written = (dec.total_out() - before_out) as usize;
+    in_pos += consumed;
+    if written > 0 {
+      b.consume(written)?;
+    }
+    match status {
+      flate2::Status::StreamEnd => return Ok((in_pos, true, false)),
+      flate2::Status::Ok | flate2::Status::BufError => {
+        if let Some(ic) = inline_cap
+          && out.len() >= ic
+        {
+          return Ok((in_pos, false, true));
+        }
+        if !finish_on_eof {
+          if consumed == 0 && written == 0 && out.len() < out.capacity() {
+            return Ok((in_pos, false, false));
+          }
+          if in_pos >= input.len() && consumed == 0 && written == 0 {
+            return Ok((in_pos, false, false));
+          }
+        } else if in_pos >= input.len() && out.len() < out.capacity() && cap_limit.is_none_or(|limit| out.len() < limit) {
+          let (before_in2, before_out2) = (dec.total_in(), dec.total_out());
+          let st2 = if step_limit.is_some_and(|limit| out.capacity() > limit) {
+            let mut tmp = [0u8; 16 * 1024];
+            let allow = step_limit.map_or(tmp.len(), |limit| limit.saturating_sub(out.len()).min(tmp.len()));
+            let st = dec.decompress(&[], &mut tmp[..allow], flate2::FlushDecompress::Finish).map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
+            let w2 = (dec.total_out() - before_out2) as usize;
+            if w2 > 0 {
+              out.extend_from_slice(&tmp[..w2]);
+            }
+            st
+          } else {
+            dec.decompress_vec(&[], out, flate2::FlushDecompress::Finish).map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?
+          };
+          in_pos += (dec.total_in() - before_in2) as usize;
+          let w2 = (dec.total_out() - before_out2) as usize;
+          if w2 > 0 {
+            b.consume(w2)?;
+          }
+          if st2 == flate2::Status::StreamEnd {
+            return Ok((in_pos, true, false));
+          }
+          if out.len() < out.capacity() && cap_limit.is_none_or(|limit| out.len() < limit) {
+            return Err(HttpError::decode_error("decompress: truncated stream"));
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Shared RFC 1952 gzip state machine used by both streaming and buffered gzip decompression.
+struct GzParser {
   crc: flate2::Crc,
   state: GzState,
   frame_out: usize,
   frames: usize,
   empty_frames: usize,
 }
-impl Drop for GzStreamDec {
-  fn drop(&mut self) {
-    if let Some(d) = self.dec.take()
-      && let Ok(mut pool) = GZ_STREAM_POOL.lock()
-      && pool.len() < STREAM_DEC_POOL_CAP
-    {
-      pool.push(d);
-    }
-  }
-}
-impl GzStreamDec {
+impl GzParser {
   fn new() -> Self {
-    let mut dec = GZ_STREAM_POOL.lock().ok().and_then(|mut p| p.pop()).unwrap_or_else(|| flate2::Decompress::new(false));
-    dec.reset(false);
-    Self { dec: Some(dec), crc: flate2::Crc::new(), state: GzState::HeaderFixed { buf: [0; 10], len: 0 }, frame_out: 0, frames: 0, empty_frames: 0 }
+    Self { crc: flate2::Crc::new(), state: GzState::HeaderFixed { buf: [0; 10], len: 0 }, frame_out: 0, frames: 0, empty_frames: 0 }
   }
-  fn push(&mut self, input: &[u8], b: &mut Budget) -> Result<Vec<u8>, HttpError> {
-    let dec = self.dec.get_or_insert_with(|| flate2::Decompress::new(false));
-    let mut out = Vec::new();
-    let mut tmp = [0u8; 16 * 1024];
+  fn push_into(&mut self, dec: &mut flate2::Decompress, input: &[u8], b: &mut Budget, out: &mut Vec<u8>, inline_cap: Option<usize>) -> Result<(usize, bool), HttpError> {
     let mut pos = 0usize;
     while pos < input.len() {
       match &mut self.state {
@@ -227,39 +352,23 @@ impl GzStreamDec {
             None => pos = input.len(),
           }
         }
-        GzState::Body => loop {
-          let allow = b.rem.map_or(tmp.len(), |r| r.min(tmp.len()));
-          let mut probe = [0u8; 1];
-          let dst = if allow == 0 { &mut probe[..] } else { &mut tmp[..allow] };
-          let (before_in, before_out) = (dec.total_in(), dec.total_out());
-          let st = dec.decompress(&input[pos..], dst, flate2::FlushDecompress::None).map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
-          let consumed = (dec.total_in() - before_in) as usize;
-          let written = (dec.total_out() - before_out) as usize;
+        GzState::Body => {
+          let start_out = out.len();
+          let (consumed, ended, hit_cap) = inflate_into(dec, &input[pos..], b, out, false, inline_cap)?;
           pos += consumed;
-          if allow == 0 && written > 0 {
-            return Err(HttpError::decode_error(b.reason));
-          }
+          let written = out.len() - start_out;
           if written > 0 {
-            b.consume(written)?;
-            self.crc.update(&tmp[..written]);
-            out.extend_from_slice(&tmp[..written]);
+            self.crc.update(&out[start_out..]);
             self.frame_out += written;
           }
-          if st == flate2::Status::StreamEnd {
+          if ended {
             self.state = GzState::Trailer { buf: [0; 8], len: 0 };
-            break;
-          }
-          if allow == 0 {
-            if pos >= input.len() {
-              break;
-            }
-            if consumed == 0 {
-              return Err(HttpError::decode_error(b.reason));
-            }
+          } else if hit_cap {
+            return Ok((pos, true));
           } else if consumed == 0 && written == 0 {
             break;
           }
-        },
+        }
         GzState::Trailer { buf, len } => {
           let take = (8 - *len).min(input.len() - pos);
           buf[*len..*len + take].copy_from_slice(&input[pos..pos + take]);
@@ -280,10 +389,38 @@ impl GzStreamDec {
         }
       }
     }
-    Ok(out)
+    Ok((pos, false))
+  }
+  fn finish(&self) -> Result<(), HttpError> {
+    if matches!(self.state, GzState::HeaderFixed { len: 0, .. }) { Ok(()) } else { Err(HttpError::decode_error("decompress: truncated gzip stream")) }
+  }
+}
+
+struct GzStreamDec {
+  dec: Option<flate2::Decompress>,
+  parser: GzParser,
+}
+impl Drop for GzStreamDec {
+  fn drop(&mut self) {
+    if let Some(d) = self.dec.take() {
+      GZ_STREAM_POOL.put(d);
+    }
+  }
+}
+impl GzStreamDec {
+  fn new() -> Self {
+    let mut dec = GZ_STREAM_POOL.take().unwrap_or_else(|| flate2::Decompress::new(false));
+    dec.reset(false);
+    Self { dec: Some(dec), parser: GzParser::new() }
+  }
+  fn push_bounded(&mut self, input: &[u8], b: &mut Budget, inline_cap: Option<usize>) -> Result<(Vec<u8>, usize, bool), HttpError> {
+    let dec = self.dec.get_or_insert_with(|| flate2::Decompress::new(false));
+    let mut out = Vec::new();
+    let (consumed, hit_cap) = self.parser.push_into(dec, input, b, &mut out, inline_cap)?;
+    Ok((out, consumed, hit_cap))
   }
   fn finish(self) -> Result<Vec<u8>, HttpError> {
-    if matches!(self.state, GzState::HeaderFixed { len: 0, .. }) { Ok(Vec::new()) } else { Err(HttpError::decode_error("decompress: truncated gzip stream")) }
+    self.parser.finish().map(|()| Vec::new())
   }
 }
 
@@ -304,13 +441,23 @@ fn zstd_finish_frame(dec: &mut zstd::stream::raw::Decoder<'static>, st: &mut Zst
   dec.reinit().map_err(|e| HttpError::decode_error(format!("decompress: {e}")))
 }
 
-fn zstd_run_chunk(dec: &mut zstd::stream::raw::Decoder<'static>, input: &[u8], b: &mut Budget, out: &mut Vec<u8>, st: &mut ZstdFrameState) -> Result<(), HttpError> {
+fn zstd_run_chunk(
+  dec: &mut zstd::stream::raw::Decoder<'static>, input: &[u8], b: &mut Budget, out: &mut Vec<u8>, st: &mut ZstdFrameState, inline_cap: Option<usize>,
+) -> Result<(usize, bool), HttpError> {
   use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
   let mut tmp = [0u8; 16 * 1024];
   let mut in_pos = 0usize;
   while in_pos < input.len() || st.in_frame {
+    if let Some(ic) = inline_cap
+      && out.len() >= ic
+    {
+      return Ok((in_pos, true));
+    }
     let draining = in_pos >= input.len();
-    let allow = b.rem.map_or(tmp.len(), |r| r.min(tmp.len()));
+    let mut allow = b.rem.map_or(tmp.len(), |r| r.min(tmp.len()));
+    if let Some(ic) = inline_cap {
+      allow = allow.min(ic.saturating_sub(out.len()));
+    }
     let mut ib = InBuffer::around(if draining { &[] } else { &input[in_pos..] });
     let mut probe = [0u8; 1];
     let mut ob = OutBuffer::around(if allow == 0 { &mut probe[..] } else { &mut tmp[..allow] });
@@ -344,7 +491,7 @@ fn zstd_run_chunk(dec: &mut zstd::stream::raw::Decoder<'static>, input: &[u8], b
       }
     }
   }
-  Ok(())
+  Ok((in_pos, false))
 }
 
 struct ZstdStreamDec {
@@ -356,17 +503,15 @@ impl Drop for ZstdStreamDec {
     use zstd::stream::raw::Operation;
     if let Some(mut d) = self.dec.take()
       && d.reinit().is_ok()
-      && let Ok(mut pool) = ZSTD_STREAM_POOL.lock()
-      && pool.len() < STREAM_DEC_POOL_CAP
     {
-      pool.push(d);
+      ZSTD_STREAM_POOL.put(d);
     }
   }
 }
 impl ZstdStreamDec {
   fn new() -> Result<Self, HttpError> {
     use zstd::stream::raw::Operation;
-    let dec = match ZSTD_STREAM_POOL.lock().ok().and_then(|mut p| p.pop()) {
+    let dec = match ZSTD_STREAM_POOL.take() {
       Some(mut d) => match d.reinit() {
         Ok(()) => d,
         Err(_) => new_raw_zstd_decoder()?,
@@ -375,14 +520,14 @@ impl ZstdStreamDec {
     };
     Ok(Self { dec: Some(dec), state: ZstdFrameState::default() })
   }
-  fn push(&mut self, input: &[u8], b: &mut Budget) -> Result<Vec<u8>, HttpError> {
+  fn push_bounded(&mut self, input: &[u8], b: &mut Budget, inline_cap: Option<usize>) -> Result<(Vec<u8>, usize, bool), HttpError> {
     let dec = match self.dec.as_mut() {
       Some(d) => d,
       None => self.dec.insert(new_raw_zstd_decoder()?),
     };
     let mut out = Vec::new();
-    zstd_run_chunk(dec, input, b, &mut out, &mut self.state)?;
-    Ok(out)
+    let (consumed, hit_cap) = zstd_run_chunk(dec, input, b, &mut out, &mut self.state, inline_cap)?;
+    Ok((out, consumed, hit_cap))
   }
   fn finish(self) -> Result<Vec<u8>, HttpError> {
     if self.state.in_frame { Err(HttpError::decode_error("decompress: incomplete zstd frame")) } else { Ok(Vec::new()) }
@@ -409,7 +554,7 @@ impl StreamDecoder {
     }
     fn is_multi_frame(&self, has_more_input: bool) -> bool {
       let frames = match self {
-        Self::Gz(d) => d.frames,
+        Self::Gz(d) => d.parser.frames,
         Self::Zstd(d) => d.state.frames,
         _ => 0,
       };
@@ -429,7 +574,7 @@ impl StreamDecoder {
       return Ok(Vec::new());
     }
     match self {
-      Self::Gz(d) => d.push(input, b),
+      Self::Gz(d) => d.push_bounded(input, b, None).map(|(out, _, _)| out),
       Self::DeflateInit(first) => {
         if first.is_none() && input.len() == 1 {
           *first = Some(input[0]);
@@ -454,7 +599,30 @@ impl StreamDecoder {
       Self::Zlib(d) => Self::write_flush(d, None, input, b, flate2::write::ZlibDecoder::get_mut, flush),
       Self::Raw(d) => Self::write_flush(d, None, input, b, flate2::write::DeflateDecoder::get_mut, flush),
       Self::Br(d) => Self::write_flush(d.as_mut(), None, input, b, brotli::DecompressorWriter::get_mut, flush),
-      Self::Zstd(d) => d.push(input, b),
+      Self::Zstd(d) => d.push_bounded(input, b, None).map(|(out, _, _)| out),
+    }
+  }
+  fn push_inline_bounded(&mut self, input: &[u8], b: &mut Budget, inline_cap: usize) -> Result<(Vec<u8>, usize, bool), HttpError> {
+    if input.is_empty() {
+      return Ok((Vec::new(), 0, false));
+    }
+    match self {
+      Self::Gz(d) => d.push_bounded(input, b, Some(inline_cap)),
+      Self::Zstd(d) => d.push_bounded(input, b, Some(inline_cap)),
+      _ => {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos < input.len() {
+          let end = (pos + 256).min(input.len());
+          let part = self.push(&input[pos..end], b, true)?;
+          pos = end;
+          out.extend_from_slice(&part);
+          if out.len() >= inline_cap && pos < input.len() {
+            return Ok((out, pos, true));
+          }
+        }
+        Ok((out, pos, false))
+      }
     }
   }
   fn finish(self, b: &mut Budget) -> Result<Vec<u8>, HttpError> {
@@ -520,11 +688,10 @@ fn decompress_hint(enc: CompressionEncoding, data: &[u8], b: Budget) -> usize {
   raw_hint.min(b.rem.unwrap_or(usize::MAX)).min(MAX_DECOMPRESS_PREALLOC)
 }
 
-fn inflate_with_tls(input: &[u8], zlib_header: bool, b: Budget, out: &mut Vec<u8>) -> Result<usize, HttpError> {
+fn with_tls_decompress<R>(zlib_header: bool, f: impl FnOnce(&mut flate2::Decompress) -> R) -> R {
   thread_local! {
     static TLS_DECOMPRESS: std::cell::RefCell<Option<flate2::Decompress>> = const { std::cell::RefCell::new(None) };
   }
-  let cap_limit = b.rem.map(|rem| out.len().saturating_add(rem));
   TLS_DECOMPRESS.with(|cell| {
     let mut slot = cell.borrow_mut();
     let dec = match slot.as_mut() {
@@ -534,127 +701,22 @@ fn inflate_with_tls(input: &[u8], zlib_header: bool, b: Budget, out: &mut Vec<u8
       }
       None => slot.insert(flate2::Decompress::new(zlib_header)),
     };
-    let mut in_pos = 0usize;
-    loop {
-      if out.len() == out.capacity() {
-        let next_cap = if let Some(limit) = cap_limit {
-          if out.len() >= limit {
-            // Probe with 1 extra byte to detect whether the stream still has output bytes (bomb) or finishes cleanly across trailing empty blocks / trailers.
-            let mut probe = [0u8; 1];
-            loop {
-              let before_in = dec.total_in();
-              let before_out = dec.total_out();
-              let status = dec.decompress(&input[in_pos..], &mut probe, flate2::FlushDecompress::Finish).map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
-              let consumed = (dec.total_in() - before_in) as usize;
-              in_pos += consumed;
-              if dec.total_out() > before_out {
-                return Err(HttpError::decode_error(b.reason));
-              }
-              if status == flate2::Status::StreamEnd {
-                return Ok(in_pos);
-              }
-              if consumed == 0 {
-                return Err(HttpError::decode_error("decompress: truncated stream"));
-              }
-            }
-          }
-          (out.capacity().max(256).saturating_mul(2)).min(limit)
-        } else {
-          out.capacity().max(256).saturating_mul(2)
-        };
-        out.reserve(next_cap - out.len());
-      }
-      let before_in = dec.total_in();
-      let status = dec.decompress_vec(&input[in_pos..], out, flate2::FlushDecompress::None).map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
-      let consumed = (dec.total_in() - before_in) as usize;
-      in_pos += consumed;
-      if let Some(limit) = cap_limit
-        && out.len() > limit
-      {
-        return Err(HttpError::decode_error(b.reason));
-      }
-      match status {
-        flate2::Status::StreamEnd => return Ok(in_pos),
-        flate2::Status::Ok | flate2::Status::BufError => {
-          if in_pos >= input.len() && out.len() < out.capacity() {
-            let before_in2 = dec.total_in();
-            let st2 = dec.decompress_vec(&[], out, flate2::FlushDecompress::Finish).map_err(|e| HttpError::decode_error(format!("decompress: {e}")))?;
-            in_pos += (dec.total_in() - before_in2) as usize;
-            if let Some(limit) = cap_limit
-              && out.len() > limit
-            {
-              return Err(HttpError::decode_error(b.reason));
-            }
-            if st2 == flate2::Status::StreamEnd {
-              return Ok(in_pos);
-            }
-            if out.len() < out.capacity() {
-              return Err(HttpError::decode_error("decompress: truncated stream"));
-            }
-          }
-        }
-      }
-    }
+    f(dec)
   })
 }
 
+fn inflate_with_tls(input: &[u8], zlib_header: bool, mut b: Budget, out: &mut Vec<u8>) -> Result<usize, HttpError> {
+  with_tls_decompress(zlib_header, |dec| inflate_into(dec, input, &mut b, out, true, None).map(|(consumed, _, _)| consumed))
+}
+
 fn decompress_gzip_tls(data: &[u8], mut b: Budget, cap: usize) -> Result<Vec<u8>, HttpError> {
-  let mut out = Vec::with_capacity(cap);
-  let mut pos = 0usize;
-  let (mut frames, mut empty_frames) = (0usize, 0usize);
-  while pos < data.len() {
-    if data.len() - pos < 18 || data[pos] != 0x1f || data[pos + 1] != 0x8b || data[pos + 2] != 8 {
-      return Err(HttpError::decode_error("decompress: invalid gzip header"));
-    }
-    let flg = data[pos + 3];
-    if (flg & 0xe0) != 0 {
-      return Err(HttpError::decode_error("decompress: invalid gzip flags"));
-    }
-    pos += 10;
-    if (flg & 0x04) != 0 {
-      if data.len() - pos < 2 {
-        return Err(HttpError::decode_error("decompress: truncated gzip extra"));
-      }
-      let xlen = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
-      pos += 2;
-      if data.len() - pos < xlen {
-        return Err(HttpError::decode_error("decompress: truncated gzip extra"));
-      }
-      pos += xlen;
-    }
-    if (flg & 0x08) != 0 {
-      let nul = memchr::memchr(0, &data[pos..]).ok_or_else(|| HttpError::decode_error("decompress: truncated gzip fname"))?;
-      pos += nul + 1;
-    }
-    if (flg & 0x10) != 0 {
-      let nul = memchr::memchr(0, &data[pos..]).ok_or_else(|| HttpError::decode_error("decompress: truncated gzip fcomment"))?;
-      pos += nul + 1;
-    }
-    if (flg & 0x02) != 0 {
-      if data.len() - pos < 2 {
-        return Err(HttpError::decode_error("decompress: truncated gzip fhcrc"));
-      }
-      pos += 2;
-    }
-    let start_out = out.len();
-    let consumed = inflate_with_tls(&data[pos..], false, b, &mut out)?;
-    pos += consumed;
-    if data.len() - pos < 8 {
-      return Err(HttpError::decode_error("decompress: truncated gzip trailer"));
-    }
-    let expected_crc = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
-    let expected_isize = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]);
-    pos += 8;
-    let member_out = &out[start_out..];
-    let mut crc = flate2::Crc::new();
-    crc.update(member_out);
-    if crc.sum() != expected_crc || crc.amount() != expected_isize {
-      return Err(HttpError::decode_error("decompress: corrupt gzip stream does not have a matching check value"));
-    }
-    record_frame(&mut frames, &mut empty_frames, member_out.len())?;
-    b.consume(member_out.len())?;
-  }
-  Ok(out)
+  with_tls_decompress(false, |dec| {
+    let mut out = Vec::with_capacity(cap);
+    let mut parser = GzParser::new();
+    parser.push_into(dec, data, &mut b, &mut out, None)?;
+    parser.finish()?;
+    Ok(out)
+  })
 }
 
 fn decompress_zstd_tls_single(data: &[u8], b: Budget) -> Option<Result<Vec<u8>, HttpError>> {
@@ -713,12 +775,60 @@ fn decompress_zstd_tls_stream(data: &[u8], mut b: Budget, cap: usize) -> Result<
     };
     let mut out = Vec::with_capacity(cap);
     let mut st = ZstdFrameState::default();
-    let res = zstd_run_chunk(dec, data, &mut b, &mut out, &mut st).and_then(|()| if st.in_frame { Err(HttpError::decode_error("decompress: incomplete zstd frame")) } else { Ok(()) });
+    let res = zstd_run_chunk(dec, data, &mut b, &mut out, &mut st, None).and_then(|_| if st.in_frame { Err(HttpError::decode_error("decompress: incomplete zstd frame")) } else { Ok(()) });
     if res.is_err() && dec.reinit().is_err() {
       *slot = None;
     }
     res.map(|()| out)
   })
+}
+
+fn decompress_bytes_with_budget(enc: CompressionEncoding, data: &[u8], b: Budget) -> Result<Vec<u8>, HttpError> {
+  let cap = decompress_hint(enc, data, b);
+  match enc {
+    CompressionEncoding::Gzip => decompress_gzip_tls(data, b, cap),
+    CompressionEncoding::Deflate => {
+      let mut out = Vec::with_capacity(cap);
+      if looks_like_zlib(data) {
+        match inflate_with_tls(data, true, b, &mut out) {
+          Ok(_) => Ok(out),
+          Err(e) if !b.reason.is_empty() && e.message() == b.reason => Err(e),
+          Err(zlib_err) => {
+            out.clear();
+            match inflate_with_tls(data, false, b, &mut out) {
+              Ok(_) => Ok(out),
+              Err(_) => Err(zlib_err),
+            }
+          }
+        }
+      } else {
+        inflate_with_tls(data, false, b, &mut out)?;
+        Ok(out)
+      }
+    }
+    CompressionEncoding::Br => {
+      let mut w = LimWriter::with_capacity(cap);
+      w.set(b);
+      let mut d = brotli::DecompressorWriter::new(w, 4096);
+      d.write_all(data).map_err(|e| d.get_ref().map_err(e))?;
+      d.into_inner().map(|w| w.buf).map_err(|w| HttpError::decode_error(w.exceeded.unwrap_or("decompress: brotli truncated")))
+    }
+    CompressionEncoding::Zstd => match decompress_zstd_tls_single(data, b) {
+      Some(res) => res,
+      None => decompress_zstd_tls_stream(data, b, cap),
+    },
+  }
+}
+
+fn exceeds_inline_expansion_hint(enc: CompressionEncoding, data: &[u8]) -> bool {
+  match enc {
+    CompressionEncoding::Zstd => matches!(zstd::zstd_safe::get_frame_content_size(data), Ok(Some(sz)) if sz > INLINE_DECOMPRESS_BUDGET_LIMIT as u64),
+    CompressionEncoding::Gzip if data.len() >= 18 => {
+      let isize_hint = u32::from_le_bytes([data[data.len() - 4], data[data.len() - 3], data[data.len() - 2], data[data.len() - 1]]) as usize;
+      isize_hint > INLINE_DECOMPRESS_BUDGET_LIMIT
+    }
+    _ => false,
+  }
 }
 
 pub fn decompress_bytes(enc: CompressionEncoding, data: &[u8], max_body: Option<usize>, max_ratio: Option<usize>) -> Result<Vec<u8>, HttpError> {
@@ -729,43 +839,7 @@ pub fn decompress_bytes(enc: CompressionEncoding, data: &[u8], max_body: Option<
     return Err(HttpError::decode_error("compressed body exceeded max_body_bytes"));
   }
   let b = Budget::compute(max_body, max_ratio, data.len(), 0)?;
-  let cap = decompress_hint(enc, data, b);
-  let out = match enc {
-    CompressionEncoding::Gzip => decompress_gzip_tls(data, b, cap)?,
-    CompressionEncoding::Deflate => {
-      let mut out = Vec::with_capacity(cap);
-      if looks_like_zlib(data) {
-        match inflate_with_tls(data, true, b, &mut out) {
-          Ok(_) => {
-            Budget::compute(max_body, max_ratio, data.len(), out.len())?;
-            return Ok(out);
-          }
-          Err(e) if !b.reason.is_empty() && e.message() == b.reason => return Err(e),
-          Err(zlib_err) => {
-            out.clear();
-            match inflate_with_tls(data, false, b, &mut out) {
-              Ok(_) => out,
-              Err(_) => return Err(zlib_err),
-            }
-          }
-        }
-      } else {
-        inflate_with_tls(data, false, b, &mut out)?;
-        out
-      }
-    }
-    CompressionEncoding::Br => {
-      let mut w = LimWriter::with_capacity(cap);
-      w.set(b);
-      let mut d = brotli::DecompressorWriter::new(w, 4096);
-      d.write_all(data).map_err(|e| d.get_ref().map_err(e))?;
-      d.into_inner().map(|w| w.buf).map_err(|w| HttpError::decode_error(w.exceeded.unwrap_or("decompress: brotli truncated")))?
-    }
-    CompressionEncoding::Zstd => match decompress_zstd_tls_single(data, b) {
-      Some(res) => res?,
-      None => decompress_zstd_tls_stream(data, b, cap)?,
-    },
-  };
+  let out = decompress_bytes_with_budget(enc, data, b)?;
   Budget::compute(max_body, max_ratio, data.len(), out.len())?;
   Ok(out)
 }
@@ -784,44 +858,70 @@ pub(crate) fn wrap_response(mut resp: HttpResponse, encs: &[CompressionEncoding]
       resp.body = ResponseBody::empty().with_max_body_bytes(max_body);
       return Ok(resp);
     }
-    if buf.len() < DECOMPRESS_OFFLOAD_THRESHOLD {
-      resp.body = match decompress_bytes(enc, &buf, max_body, max_ratio) {
-        Ok(out) => {
-          let mut b = ResponseBody::from_bytes(out).with_max_body_bytes(max_body);
-          b.set_declared_content_length(None);
-          b
+    let mut needs_offload = buf.len() >= DECOMPRESS_OFFLOAD_THRESHOLD || exceeds_inline_expansion_hint(enc, &buf);
+    if !needs_offload {
+      let inline_res = if max_body.is_some_and(|m| buf.len() > m) {
+        Err(HttpError::decode_error("compressed body exceeded max_body_bytes"))
+      } else {
+        match Budget::compute(max_body, max_ratio, buf.len(), 0) {
+          Ok(real_b) if real_b.rem.is_some_and(|r| r <= INLINE_DECOMPRESS_BUDGET_LIMIT) => {
+            decompress_bytes_with_budget(enc, &buf, real_b).and_then(|out| Budget::compute(max_body, max_ratio, buf.len(), out.len()).map(|_| out))
+          }
+          Ok(_) => {
+            let probe_b =
+              Budget { max_body: Some(INLINE_DECOMPRESS_BUDGET_LIMIT), max_ratio: None, comp_in: buf.len(), dec_out: 0, rem: Some(INLINE_DECOMPRESS_BUDGET_LIMIT), reason: INLINE_OFFLOAD_SENTINEL };
+            match decompress_bytes_with_budget(enc, &buf, probe_b) {
+              Ok(out) => Budget::compute(max_body, max_ratio, buf.len(), out.len()).map(|_| out),
+              Err(e) if e.message() == INLINE_OFFLOAD_SENTINEL => {
+                needs_offload = true;
+                Ok(Vec::new())
+              }
+              Err(e) => Err(e),
+            }
+          }
+          Err(e) => Err(e),
         }
-        Err(err) => ResponseBody::from_stream(stream::once(async move { Err(err) })).with_max_body_bytes(max_body),
       };
-    } else {
-      let decoded = stream::once(async move {
-        maybe_offload(true, move || decompress_bytes(enc, &buf, max_body, max_ratio))
-          .await
-          .map_err(|e| HttpError::decode_error(format!("decompress task failed: {e}")))
-          .and_then(|r| r.map(Bytes::from))
-      });
-      resp.body = ResponseBody::from_stream(decoded).with_max_body_bytes(max_body);
+      if !needs_offload {
+        resp.body = match inline_res {
+          Ok(out) => {
+            let mut b = ResponseBody::from_bytes(out).with_max_body_bytes(max_body);
+            b.set_declared_content_length(None);
+            b
+          }
+          Err(err) => ResponseBody::from_stream(stream::once(async move { Err(err) })).with_max_body_bytes(max_body),
+        };
+        return Ok(resp);
+      }
     }
+    let decoded = stream::once(async move {
+      maybe_offload(true, move || decompress_bytes(enc, &buf, max_body, max_ratio)).await.map_err(|e| HttpError::decode_error(format!("decompress task failed: {e}"))).and_then(|r| r.map(Bytes::from))
+    });
+    resp.body = ResponseBody::from_stream(decoded).with_max_body_bytes(max_body);
     return Ok(resp);
   }
   let raw = resp.body.into_stream();
   let layers: Vec<(StreamDecoder, Budget)> = encs.iter().rev().copied().map(|enc| Ok((StreamDecoder::new(enc)?, Budget::compute(max_body, max_ratio, 0, 0)?))).collect::<Result<_, HttpError>>()?;
-  let decoded = stream::unfold(Some((raw, layers, 0usize)), move |state| async move {
-    let (mut raw, mut layers, mut comp_in) = state?;
+  let decoded = stream::unfold(Some((raw, layers, 0usize, Bytes::new())), move |state| async move {
+    let (mut raw, mut layers, mut comp_in, mut pending) = state?;
     loop {
-      let (chunk, eof) = match raw.next().await {
-        Some(Ok(c)) if c.is_empty() => continue,
-        Some(Ok(c)) => {
-          comp_in = comp_in.saturating_add(c.len());
-          for (_, b) in &mut layers {
-            if let Err(e) = b.add_input(c.len()) {
-              return Some((Err(e), None));
+      let (chunk, eof) = if !pending.is_empty() {
+        (std::mem::take(&mut pending), false)
+      } else {
+        match raw.next().await {
+          Some(Ok(c)) if c.is_empty() => continue,
+          Some(Ok(c)) => {
+            comp_in = comp_in.saturating_add(c.len());
+            for (_, b) in &mut layers {
+              if let Err(e) = b.add_input(c.len()) {
+                return Some((Err(e), None));
+              }
             }
+            (c, false)
           }
-          (c, false)
+          Some(Err(e)) => return Some((Err(e), None)),
+          None => (Bytes::new(), true),
         }
-        Some(Err(e)) => return Some((Err(e), None)),
-        None => (Bytes::new(), true),
       };
       if eof && comp_in == 0 {
         return None;
@@ -833,6 +933,22 @@ pub(crate) fn wrap_response(mut resp: HttpResponse, encs: &[CompressionEncoding]
         || layers.iter().any(|(_, b)| b.dec_out >= INLINE_DECOMPRESS_BUDGET_LIMIT)
         || (eof && comp_in >= DECOMPRESS_OFFLOAD_THRESHOLD)
         || multi_frame;
+      if !offload && !eof && layers.len() == 1 {
+        let (dec, b) = &mut layers[0];
+        let inline_rem = INLINE_DECOMPRESS_BUDGET_LIMIT.saturating_sub(b.dec_out).max(1);
+        match dec.push_inline_bounded(chunk.as_ref(), b, inline_rem) {
+          Ok((cur, consumed, hit_cap)) => {
+            if hit_cap && consumed < chunk.len() {
+              pending = chunk.slice(consumed..);
+            }
+            if cur.is_empty() {
+              continue;
+            }
+            return Some((Ok(Bytes::from(cur)), Some((raw, layers, comp_in, pending))));
+          }
+          Err(e) => return Some((Err(e), None)),
+        }
+      }
       let step = maybe_offload(offload, move || {
         if eof {
           let r = layers.into_iter().enumerate().try_fold(Vec::new(), |acc, (i, (dec, mut b))| dec.push_and_finish(if i == 0 { chunk.as_ref() } else { acc.as_slice() }, &mut b));
@@ -856,7 +972,7 @@ pub(crate) fn wrap_response(mut resp: HttpResponse, encs: &[CompressionEncoding]
         }
         continue;
       }
-      return Some((Ok(Bytes::from(cur)), (!eof).then_some((raw, layers, comp_in))));
+      return Some((Ok(Bytes::from(cur)), (!eof).then_some((raw, layers, comp_in, pending))));
     }
   });
   resp.body = ResponseBody::from_stream(decoded).with_max_body_bytes(max_body);

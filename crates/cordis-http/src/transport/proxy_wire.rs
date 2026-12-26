@@ -28,6 +28,85 @@ crate::fwd_methods! {
   fn has_bare_lf(buf: &[u8]) -> bool { memchr::memchr_iter(b'\n', buf).any(|i| i == 0 || buf[i - 1] != b'\r') }
 }
 
+fn parse_proxy_req_head(buf: &[u8]) -> io::Result<Option<(usize, Option<u64>, bool)>> {
+  let inv = |m: &'static str| io::Error::new(io::ErrorKind::InvalidData, m);
+  let extract = |head_len: usize, headers: &[httparse::Header<'_>]| -> io::Result<(usize, Option<u64>, bool)> {
+    if head_len > MAX_HEAD_BYTES {
+      return Err(inv("invalid proxy request head"));
+    }
+    let (mut cl, mut chunked) = (None::<u64>, false);
+    for h in headers {
+      if h.name.eq_ignore_ascii_case("content-length") {
+        let n = std::str::from_utf8(h.value).ok().map(str::trim).and_then(|s| s.parse::<u64>().ok()).ok_or_else(|| inv("invalid Content-Length"))?;
+        if cl.replace(n).is_some() || chunked {
+          return Err(inv("conflicting Content-Length"));
+        }
+      } else if h.name.eq_ignore_ascii_case("transfer-encoding") && std::str::from_utf8(h.value).is_ok_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked"))) {
+        if cl.is_some() {
+          return Err(inv("conflicting Transfer-Encoding"));
+        }
+        chunked = true;
+      }
+    }
+    Ok((head_len, cl, chunked))
+  };
+  let mut stack = [httparse::EMPTY_HEADER; 64];
+  let mut req = httparse::Request::new(&mut stack);
+  match req.parse(buf) {
+    Ok(httparse::Status::Complete(head_len)) => return extract(head_len, req.headers).map(Some),
+    Ok(httparse::Status::Partial) if buf.len() <= MAX_HEAD_BYTES => return Ok(None),
+    Err(httparse::Error::TooManyHeaders) => {}
+    _ => return Err(inv("invalid proxy request head")),
+  }
+  let mut cap = 128usize;
+  loop {
+    let mut heap = vec![httparse::EMPTY_HEADER; cap];
+    let mut req = httparse::Request::new(&mut heap);
+    match req.parse(buf) {
+      Ok(httparse::Status::Complete(head_len)) => return extract(head_len, req.headers).map(Some),
+      Ok(httparse::Status::Partial) if buf.len() <= MAX_HEAD_BYTES => return Ok(None),
+      Err(httparse::Error::TooManyHeaders) if cap < MAX_HEAD_BYTES => cap = (cap * 2).min(MAX_HEAD_BYTES),
+      _ => return Err(inv("invalid proxy request head")),
+    }
+  }
+}
+
+fn parse_connect_resp_head(head_bytes: &[u8]) -> io::Result<(usize, u16, String)> {
+  let inv = |m: &'static str| io::Error::new(io::ErrorKind::InvalidData, m);
+  let extract = |head_len: usize, resp: &httparse::Response<'_, '_>| -> io::Result<(usize, u16, String)> {
+    let code = resp.code.and_then(|c| StatusCode::from_u16(c).ok()).ok_or_else(|| inv("invalid HTTP status code in proxy CONNECT response"))?;
+    let reason = resp.reason.filter(|s| is_valid_http_field_value(s)).ok_or_else(|| inv("malformed proxy CONNECT response"))?.trim().to_owned();
+    let mut saw_cl = false;
+    for h in resp.headers.iter() {
+      if h.name.eq_ignore_ascii_case("content-length") {
+        let val = std::str::from_utf8(h.value).ok().map(str::trim).filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok());
+        if saw_cl || val.is_none() {
+          return Err(inv("invalid or duplicate Content-Length in proxy CONNECT response"));
+        }
+        saw_cl = true;
+      }
+    }
+    Ok((head_len, code.as_u16(), reason))
+  };
+  let mut stack = [httparse::EMPTY_HEADER; 64];
+  let mut resp = httparse::Response::new(&mut stack);
+  match resp.parse(head_bytes) {
+    Ok(httparse::Status::Complete(n)) => return extract(n, &resp),
+    Err(httparse::Error::TooManyHeaders) => {}
+    Ok(httparse::Status::Partial) | Err(_) => return Err(inv("malformed proxy CONNECT response")),
+  }
+  let mut cap = 128usize;
+  loop {
+    let mut heap = vec![httparse::EMPTY_HEADER; cap];
+    let mut resp = httparse::Response::new(&mut heap);
+    match resp.parse(head_bytes) {
+      Ok(httparse::Status::Complete(n)) => return extract(n, &resp),
+      Err(httparse::Error::TooManyHeaders) if cap < MAX_HEAD_BYTES => cap = (cap * 2).min(MAX_HEAD_BYTES),
+      Ok(httparse::Status::Partial) | Err(_) => return Err(inv("malformed proxy CONNECT response")),
+    }
+  }
+}
+
 #[derive(Debug)]
 enum ProxyWritePhase {
   Head,
@@ -82,44 +161,25 @@ impl ProxyOriginPrefix {
       }
       match phase {
         ProxyWritePhase::Head => {
-          let mut headers = [httparse::EMPTY_HEADER; 64];
-          let mut req = httparse::Request::new(&mut headers);
-          match req.parse(buf) {
-            Ok(httparse::Status::Complete(head_len)) => {
-              let head = &buf[..head_len];
-              if let Some(sp) = memchr::memchr(b' ', head)
-                && head.get(sp + 1) == Some(&b'/')
-              {
-                dst.put_slices(&[&head[..=sp], self.origin.as_bytes(), &head[sp + 1..]]);
-              } else {
-                dst.extend_from_slice(head);
-              }
-              let (mut cl, mut chunked) = (None::<u64>, false);
-              for h in req.headers.iter() {
-                if h.name.eq_ignore_ascii_case("content-length") {
-                  let n = std::str::from_utf8(h.value).ok().map(str::trim).and_then(|s| s.parse::<u64>().ok()).ok_or_else(|| inv("invalid Content-Length"))?;
-                  if cl.replace(n).is_some() || chunked {
-                    return Err(inv("conflicting Content-Length"));
-                  }
-                } else if h.name.eq_ignore_ascii_case("transfer-encoding") && std::str::from_utf8(h.value).is_ok_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked"))) {
-                  if cl.is_some() {
-                    return Err(inv("conflicting Transfer-Encoding"));
-                  }
-                  chunked = true;
-                }
-              }
-              buf.drain(..head_len);
-              *phase = if chunked {
-                ProxyWritePhase::ChunkSize
-              } else if let Some(rem) = cl.filter(|&n| n > 0) {
-                ProxyWritePhase::Body { rem, chunked: false }
-              } else {
-                ProxyWritePhase::Head
-              };
-            }
-            Ok(httparse::Status::Partial) if buf.len() <= MAX_HEAD_BYTES => break,
-            _ => return Err(inv("invalid proxy request head")),
+          let Some((head_len, cl, chunked)) = parse_proxy_req_head(buf)? else {
+            break;
+          };
+          let head = &buf[..head_len];
+          if let Some(sp) = memchr::memchr(b' ', head)
+            && head.get(sp + 1) == Some(&b'/')
+          {
+            dst.put_slices(&[&head[..=sp], self.origin.as_bytes(), &head[sp + 1..]]);
+          } else {
+            dst.extend_from_slice(head);
           }
+          buf.drain(..head_len);
+          *phase = if chunked {
+            ProxyWritePhase::ChunkSize
+          } else if let Some(rem) = cl.filter(|&n| n > 0) {
+            ProxyWritePhase::Body { rem, chunked: false }
+          } else {
+            ProxyWritePhase::Head
+          };
         }
         ProxyWritePhase::ChunkSize => match httparse::parse_chunk_size(buf) {
           Ok(httparse::Status::Complete((n, sz))) => {
@@ -202,26 +262,9 @@ impl Decoder for ConnectCodec {
     let Some(end) = head_end else {
       return if src.len() > MAX_HEAD_BYTES { Err(inv("proxy CONNECT response header too large")) } else { Ok(None) };
     };
-    let mut headers = [httparse::EMPTY_HEADER; 64];
-    let mut resp = httparse::Response::new(&mut headers);
-    let head_len = match resp.parse(&scan[..end + 4]) {
-      Ok(httparse::Status::Complete(n)) => n,
-      Ok(httparse::Status::Partial) | Err(_) => return Err(inv("malformed proxy CONNECT response")),
-    };
-    let code = resp.code.and_then(|c| StatusCode::from_u16(c).ok()).ok_or_else(|| inv("invalid HTTP status code in proxy CONNECT response"))?;
-    let reason = resp.reason.filter(|s| is_valid_http_field_value(s)).ok_or_else(|| inv("malformed proxy CONNECT response"))?.trim().to_owned();
-    let mut saw_cl = false;
-    for h in resp.headers.iter() {
-      if h.name.eq_ignore_ascii_case("content-length") {
-        let val = std::str::from_utf8(h.value).ok().map(str::trim).filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok());
-        if saw_cl || val.is_none() {
-          return Err(inv("invalid or duplicate Content-Length in proxy CONNECT response"));
-        }
-        saw_cl = true;
-      }
-    }
+    let (head_len, code, reason) = parse_connect_resp_head(&scan[..end + 4])?;
     let _ = src.split_to(head_len);
-    Ok(Some((code.as_u16(), reason)))
+    Ok(Some((code, reason)))
   }
 }
 

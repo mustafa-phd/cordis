@@ -6,22 +6,6 @@ use url::Url;
 
 use crate::error::HttpError;
 
-const HEX_LUT: [u8; 256] = {
-  let mut t = [0xFFu8; 256];
-  let mut i = 0usize;
-  while i < 10 {
-    t[(b'0' as usize) + i] = i as u8;
-    i += 1;
-  }
-  let mut j = 0usize;
-  while j < 6 {
-    t[(b'a' as usize) + j] = (10 + j) as u8;
-    t[(b'A' as usize) + j] = (10 + j) as u8;
-    j += 1;
-  }
-  t
-};
-
 const SAFE_URL_BYTE: [bool; 256] = {
   let mut t = [false; 256];
   let mut b = 0x21usize;
@@ -162,14 +146,12 @@ fn decode_percent_lenient_bytes(b: &[u8], mut out: Vec<u8>, mut pos: usize) -> C
     if pos >= len {
       break;
     }
-    if pos + 2 < len {
-      let hi = HEX_LUT[b[pos + 1] as usize];
-      let lo = HEX_LUT[b[pos + 2] as usize];
-      if (hi | lo) < 0x10 {
-        out.push((hi << 4) | lo);
-        pos += 3;
-        continue;
-      }
+    if pos + 2 < len
+      && let (Some(hi), Some(lo)) = (cordis_integrity::hex_nibble(b[pos + 1]), cordis_integrity::hex_nibble(b[pos + 2]))
+    {
+      out.push((hi << 4) | lo);
+      pos += 3;
+      continue;
     }
     out.push(b'%');
     pos += 1;
@@ -193,9 +175,7 @@ crate::fwd_methods! {
     let mut pos = first;
     while pos < len {
       if pos + 2 < len {
-        let hi = HEX_LUT[b[pos + 1] as usize];
-        let lo = HEX_LUT[b[pos + 2] as usize];
-        if (hi | lo) < 0x10 {
+        if let (Some(hi), Some(lo)) = (cordis_integrity::hex_nibble(b[pos + 1]), cordis_integrity::hex_nibble(b[pos + 2])) {
           let byte = (hi << 4) | lo;
           if byte < 0x80 {
             out.push(byte as char);
@@ -358,11 +338,9 @@ pub(crate) fn decode_percent_strict_cow(input: &str) -> Result<Cow<'_, str>, &'s
     if pct + 2 >= b.len() {
       return Err("malformed percent-encoding");
     }
-    let hi = HEX_LUT[b[pct + 1] as usize];
-    let lo = HEX_LUT[b[pct + 2] as usize];
-    if (hi | lo) >= 0x10 {
+    let (Some(hi), Some(lo)) = (cordis_integrity::hex_nibble(b[pct + 1]), cordis_integrity::hex_nibble(b[pct + 2])) else {
       return Err("malformed percent-encoding");
-    }
+    };
     out.extend_from_slice(&b[pos..pct]);
     out.push((hi << 4) | lo);
     pos = pct + 3;
