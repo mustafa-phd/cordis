@@ -65,7 +65,7 @@ def_struct! {
 pub(super) enum PluginPre {
   CordisPlugin(bindings::PluginPre<WasmStoreState>),
   #[cfg(feature = "wasi-http")]
-  WasiHttpProxy(wasi_http::ProxyPre<WasmStoreState>),
+  WasiHttpProxy(wasi_http::WasiHttpProxyPre),
 }
 impl PluginPre {
   pub(super) fn world(&self) -> WasmComponentWorld {
@@ -86,7 +86,7 @@ impl PluginPre {
 pub(super) enum LiveBindings {
   CordisPlugin(bindings::Plugin),
   #[cfg(feature = "wasi-http")]
-  WasiHttpProxy(wasi_http::Proxy),
+  WasiHttpProxy(wasi_http::WasiHttpProxy),
 }
 #[derive(Clone)]
 pub(super) struct CachedCompiledPlugin {
@@ -591,7 +591,7 @@ impl WasmPluginHandle {
       .run_call(WasmLifecycleStage::Call, label, 0, async |live| {
         let_or!(LiveBindings::WasiHttpProxy(proxy) = &live.bindings => return Ok(Err("component exports cordis:plugin/guest@1.0.0, not wasi:http/incoming-handler@0.2.0".to_owned())));
         let (req_res, out_res) = wasi_http::push_incoming_request_and_outparam(live.store.data_mut(), req)?;
-        proxy.wasi_http_incoming_handler().call_handle(&mut live.store, req_res, out_res).await?;
+        proxy.call_handle(&mut live.store, req_res, out_res).await?;
         match live.store.data_mut().wasi_http_tasks.take_buffered_response() {
           Some(Ok(captured)) => Ok(wasi_http::finalize_captured_response(captured)),
           Some(Err(code)) => Ok(Err(format!("wasi:http response error: {code:?}"))),
@@ -656,7 +656,7 @@ impl WasmPluginHandle {
       let outcome = {
         let call_fut = async {
           let_or!(LiveBindings::WasiHttpProxy(proxy) = &live.bindings => return Ok(()));
-          proxy.wasi_http_incoming_handler().call_handle(&mut live.store, req_res, out_res).await
+          proxy.call_handle(&mut live.store, req_res, out_res).await
         };
         race_disposed_inner(&host.disposing, &host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), ACTIVE_PLUGIN_STACK.scope(next_stack, call_fut)).await
       };

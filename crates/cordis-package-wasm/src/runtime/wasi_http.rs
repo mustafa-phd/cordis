@@ -1347,55 +1347,94 @@ macro_rules! wasi_http_methods {
     })?;)+
   };
 }
-pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<()> {
-  {
-    use wasi::http::types::{
-      Host, HostFields, HostFutureIncomingResponse, HostFutureTrailers, HostIncomingBody, HostIncomingRequest, HostIncomingResponse, HostOutgoingBody, HostOutgoingRequest, HostOutgoingResponse,
-      HostRequestOptions, HostResponseOutparam,
-    };
-    const IFACE: &str = "wasi:http/types@0.2.0";
-    let mut inst = linker.instance(IFACE)?;
-    wasi_http_resources!(inst;
-      "fields" => WasiHttpFields, "incoming-request" => WasiHttpIncomingRequest, "outgoing-request" => WasiHttpOutgoingRequest, "request-options" => WasiHttpRequestOptions,
-      "response-outparam" => WasiHttpResponseOutparam, "incoming-response" => WasiHttpIncomingResponse, "incoming-body" => WasiHttpIncomingBody, "future-trailers" => WasiHttpFutureTrailers,
-      "outgoing-response" => WasiHttpOutgoingResponse, "outgoing-body" => WasiHttpOutgoingBody, "future-incoming-response" => WasiHttpFutureIncomingResponse,
-    );
-    wasi_http_wrap!(inst, "wasi:http/types@0.2.0";
-      trap "http-error-code" => Host::http_error_code(err: Resource<wasmtime_wasi::p2::IoError>),
-      trap "[constructor]fields" => HostFields::new(),
-      trap "[static]fields.from-list" => HostFields::from_list(entries: Vec<(String, Vec<u8>)>),
-      trap "[constructor]outgoing-request" => HostOutgoingRequest::new(headers: Resource<WasiHttpFields>),
-      trap "[constructor]request-options" => HostRequestOptions::new(),
-      void_trap "[static]response-outparam.set" => HostResponseOutparam::set(param: Resource<WasiHttpResponseOutparam>, response: Result<Resource<WasiHttpOutgoingResponse>, ErrorCode>),
-      trap "[static]incoming-body.finish" => HostIncomingBody::finish(this: Resource<WasiHttpIncomingBody>),
-      trap "[constructor]outgoing-response" => HostOutgoingResponse::new(headers: Resource<WasiHttpFields>),
-      err_code_pair "[static]outgoing-body.finish" => HostOutgoingBody::finish(this: Resource<WasiHttpOutgoingBody>, trailers: Option<Resource<WasiHttpFields>>),
-    );
-    wasi_http_methods!(inst, "wasi:http/types@0.2.0", "fields", HostFields, WasiHttpFields;
-      "get" => get(name: String), "has" => has(name: String), "set" => set(name: String, value: Vec<Vec<u8>>),
-      "delete" => delete(name: String), "append" => append(name: String, value: Vec<u8>), "entries" => entries(), "clone" => clone());
-    wasi_http_methods!(inst, "wasi:http/types@0.2.0", "incoming-request", HostIncomingRequest, WasiHttpIncomingRequest;
-      "method" => method(), "path-with-query" => path_with_query(), "scheme" => scheme(), "authority" => authority(), "headers" => headers(), "consume" => consume());
-    wasi_http_methods!(inst, "wasi:http/types@0.2.0", "outgoing-request", HostOutgoingRequest, WasiHttpOutgoingRequest;
-      "body" => body(), "method" => method(), "set-method" => set_method(method: Method), "path-with-query" => path_with_query(), "set-path-with-query" => set_path_with_query(p: Option<String>),
-      "scheme" => scheme(), "set-scheme" => set_scheme(s: Option<Scheme>), "authority" => authority(), "set-authority" => set_authority(a: Option<String>), "headers" => headers());
-    wasi_http_methods!(inst, "wasi:http/types@0.2.0", "request-options", HostRequestOptions, WasiHttpRequestOptions;
-      "connect-timeout" => connect_timeout(), "set-connect-timeout" => set_connect_timeout(d: Option<u64>), "first-byte-timeout" => first_byte_timeout(),
-      "set-first-byte-timeout" => set_first_byte_timeout(d: Option<u64>), "between-bytes-timeout" => between_bytes_timeout(), "set-between-bytes-timeout" => set_between_bytes_timeout(d: Option<u64>));
-    wasi_http_methods!(inst, "wasi:http/types@0.2.0", "incoming-response", HostIncomingResponse, WasiHttpIncomingResponse; "status" => status(), "headers" => headers(), "consume" => consume());
-    wasi_http_methods!(inst, "wasi:http/types@0.2.0", "incoming-body", HostIncomingBody, WasiHttpIncomingBody; "stream" => stream());
-    wasi_http_methods!(inst, "wasi:http/types@0.2.0", "future-trailers", HostFutureTrailers, WasiHttpFutureTrailers; "subscribe" => subscribe(), "get" => get());
-    wasi_http_methods!(inst, "wasi:http/types@0.2.0", "outgoing-response", HostOutgoingResponse, WasiHttpOutgoingResponse;
-      "status-code" => status_code(), "set-status-code" => set_status_code(s: u16), "headers" => headers(), "body" => body());
-    wasi_http_methods!(inst, "wasi:http/types@0.2.0", "outgoing-body", HostOutgoingBody, WasiHttpOutgoingBody; "write" => write());
-    wasi_http_methods!(inst, "wasi:http/types@0.2.0", "future-incoming-response", HostFutureIncomingResponse, WasiHttpFutureIncomingResponse; "subscribe" => subscribe(), "get" => get());
+const WASI_HTTP_IFACE_VERSIONS: [(&str, &str, &str); 7] = [
+  ("wasi:http/types@0.2.0", "wasi:http/outgoing-handler@0.2.0", "wasi:http/incoming-handler@0.2.0"),
+  ("wasi:http/types@0.2.1", "wasi:http/outgoing-handler@0.2.1", "wasi:http/incoming-handler@0.2.1"),
+  ("wasi:http/types@0.2.2", "wasi:http/outgoing-handler@0.2.2", "wasi:http/incoming-handler@0.2.2"),
+  ("wasi:http/types@0.2.3", "wasi:http/outgoing-handler@0.2.3", "wasi:http/incoming-handler@0.2.3"),
+  ("wasi:http/types@0.2.4", "wasi:http/outgoing-handler@0.2.4", "wasi:http/incoming-handler@0.2.4"),
+  ("wasi:http/types@0.2.5", "wasi:http/outgoing-handler@0.2.5", "wasi:http/incoming-handler@0.2.5"),
+  ("wasi:http/types@0.2.6", "wasi:http/outgoing-handler@0.2.6", "wasi:http/incoming-handler@0.2.6"),
+];
+pub(super) fn find_incoming_handler_export(component: &wasmtime::component::Component) -> Option<(&'static str, wasmtime::component::ComponentExportIndex)> {
+  WASI_HTTP_IFACE_VERSIONS.iter().find_map(|&(_, _, iface)| {
+    let iface_idx = component.get_export_index(None, iface)?;
+    let handle_idx = component.get_export_index(Some(&iface_idx), "handle")?;
+    Some((iface, handle_idx))
+  })
+}
+pub(super) struct WasiHttpProxyPre {
+  instance_pre: wasmtime::component::InstancePre<WasmStoreState>,
+  handle_index: wasmtime::component::ComponentExportIndex,
+}
+impl WasiHttpProxyPre {
+  pub(super) fn new(instance_pre: wasmtime::component::InstancePre<WasmStoreState>, handle_index: wasmtime::component::ComponentExportIndex) -> Self {
+    Self { instance_pre, handle_index }
   }
-  {
-    use wasi::http::outgoing_handler::Host;
-    let mut inst = linker.instance("wasi:http/outgoing-handler@0.2.0")?;
-    wasi_http_wrap!(inst, "wasi:http/outgoing-handler@0.2.0";
-      err_code_pair "handle" => Host::handle(request: Resource<WasiHttpOutgoingRequest>, options: Option<Resource<WasiHttpRequestOptions>>),
-    );
+  pub(super) async fn instantiate_async(&self, store: &mut wasmtime::Store<WasmStoreState>) -> wasmtime::Result<WasiHttpProxy> {
+    let instance = self.instance_pre.instantiate_async(&mut *store).await?;
+    let handle = instance.get_typed_func::<(Resource<WasiHttpIncomingRequest>, Resource<WasiHttpResponseOutparam>), ()>(&mut *store, &self.handle_index)?;
+    Ok(WasiHttpProxy { handle })
+  }
+}
+pub(super) struct WasiHttpProxy {
+  handle: wasmtime::component::TypedFunc<(Resource<WasiHttpIncomingRequest>, Resource<WasiHttpResponseOutparam>), ()>,
+}
+impl WasiHttpProxy {
+  pub(super) async fn call_handle(&self, store: &mut wasmtime::Store<WasmStoreState>, req: Resource<WasiHttpIncomingRequest>, out: Resource<WasiHttpResponseOutparam>) -> wasmtime::Result<()> {
+    self.handle.call_async(store, (req, out)).await
+  }
+}
+pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<()> {
+  for &(types_iface, outgoing_iface, _) in &WASI_HTTP_IFACE_VERSIONS {
+    {
+      use wasi::http::types::{
+        Host, HostFields, HostFutureIncomingResponse, HostFutureTrailers, HostIncomingBody, HostIncomingRequest, HostIncomingResponse, HostOutgoingBody, HostOutgoingRequest, HostOutgoingResponse,
+        HostRequestOptions, HostResponseOutparam,
+      };
+      let mut inst = linker.instance(types_iface)?;
+      wasi_http_resources!(inst;
+        "fields" => WasiHttpFields, "incoming-request" => WasiHttpIncomingRequest, "outgoing-request" => WasiHttpOutgoingRequest, "request-options" => WasiHttpRequestOptions,
+        "response-outparam" => WasiHttpResponseOutparam, "incoming-response" => WasiHttpIncomingResponse, "incoming-body" => WasiHttpIncomingBody, "future-trailers" => WasiHttpFutureTrailers,
+        "outgoing-response" => WasiHttpOutgoingResponse, "outgoing-body" => WasiHttpOutgoingBody, "future-incoming-response" => WasiHttpFutureIncomingResponse,
+      );
+      wasi_http_wrap!(inst, "wasi:http/types";
+        trap "http-error-code" => Host::http_error_code(err: Resource<wasmtime_wasi::p2::IoError>),
+        trap "[constructor]fields" => HostFields::new(),
+        trap "[static]fields.from-list" => HostFields::from_list(entries: Vec<(String, Vec<u8>)>),
+        trap "[constructor]outgoing-request" => HostOutgoingRequest::new(headers: Resource<WasiHttpFields>),
+        trap "[constructor]request-options" => HostRequestOptions::new(),
+        void_trap "[static]response-outparam.set" => HostResponseOutparam::set(param: Resource<WasiHttpResponseOutparam>, response: Result<Resource<WasiHttpOutgoingResponse>, ErrorCode>),
+        trap "[static]incoming-body.finish" => HostIncomingBody::finish(this: Resource<WasiHttpIncomingBody>),
+        trap "[constructor]outgoing-response" => HostOutgoingResponse::new(headers: Resource<WasiHttpFields>),
+        err_code_pair "[static]outgoing-body.finish" => HostOutgoingBody::finish(this: Resource<WasiHttpOutgoingBody>, trailers: Option<Resource<WasiHttpFields>>),
+      );
+      wasi_http_methods!(inst, "wasi:http/types", "fields", HostFields, WasiHttpFields;
+        "get" => get(name: String), "has" => has(name: String), "set" => set(name: String, value: Vec<Vec<u8>>),
+        "delete" => delete(name: String), "append" => append(name: String, value: Vec<u8>), "entries" => entries(), "clone" => clone());
+      wasi_http_methods!(inst, "wasi:http/types", "incoming-request", HostIncomingRequest, WasiHttpIncomingRequest;
+        "method" => method(), "path-with-query" => path_with_query(), "scheme" => scheme(), "authority" => authority(), "headers" => headers(), "consume" => consume());
+      wasi_http_methods!(inst, "wasi:http/types", "outgoing-request", HostOutgoingRequest, WasiHttpOutgoingRequest;
+        "body" => body(), "method" => method(), "set-method" => set_method(method: Method), "path-with-query" => path_with_query(), "set-path-with-query" => set_path_with_query(p: Option<String>),
+        "scheme" => scheme(), "set-scheme" => set_scheme(s: Option<Scheme>), "authority" => authority(), "set-authority" => set_authority(a: Option<String>), "headers" => headers());
+      wasi_http_methods!(inst, "wasi:http/types", "request-options", HostRequestOptions, WasiHttpRequestOptions;
+        "connect-timeout" => connect_timeout(), "set-connect-timeout" => set_connect_timeout(d: Option<u64>), "first-byte-timeout" => first_byte_timeout(),
+        "set-first-byte-timeout" => set_first_byte_timeout(d: Option<u64>), "between-bytes-timeout" => between_bytes_timeout(), "set-between-bytes-timeout" => set_between_bytes_timeout(d: Option<u64>));
+      wasi_http_methods!(inst, "wasi:http/types", "incoming-response", HostIncomingResponse, WasiHttpIncomingResponse; "status" => status(), "headers" => headers(), "consume" => consume());
+      wasi_http_methods!(inst, "wasi:http/types", "incoming-body", HostIncomingBody, WasiHttpIncomingBody; "stream" => stream());
+      wasi_http_methods!(inst, "wasi:http/types", "future-trailers", HostFutureTrailers, WasiHttpFutureTrailers; "subscribe" => subscribe(), "get" => get());
+      wasi_http_methods!(inst, "wasi:http/types", "outgoing-response", HostOutgoingResponse, WasiHttpOutgoingResponse;
+        "status-code" => status_code(), "set-status-code" => set_status_code(s: u16), "headers" => headers(), "body" => body());
+      wasi_http_methods!(inst, "wasi:http/types", "outgoing-body", HostOutgoingBody, WasiHttpOutgoingBody; "write" => write());
+      wasi_http_methods!(inst, "wasi:http/types", "future-incoming-response", HostFutureIncomingResponse, WasiHttpFutureIncomingResponse; "subscribe" => subscribe(), "get" => get());
+    }
+    {
+      use wasi::http::outgoing_handler::Host;
+      let mut inst = linker.instance(outgoing_iface)?;
+      wasi_http_wrap!(inst, "wasi:http/outgoing-handler";
+        err_code_pair "handle" => Host::handle(request: Resource<WasiHttpOutgoingRequest>, options: Option<Resource<WasiHttpRequestOptions>>),
+      );
+    }
   }
   Ok(())
 }

@@ -18,11 +18,11 @@ wasi-cloud = ["dep:wit-bindgen"]
 [dependencies]
 cordis-integrity = { path = "../cordis-integrity", default-features = false }
 cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false }
-postcard = { workspace = true }
 serde = { workspace = true }
 
 [dev-dependencies]
 cordis-ssr = { path = "../cordis-ssr", default-features = false, features = ["json"] }
+postcard = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wit-bindgen = { workspace = true, optional = true }
