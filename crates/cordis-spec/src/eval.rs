@@ -17,6 +17,7 @@ const MAX_UNION_REASONS: usize = 8;
 const ONE_OF_INDEX_THRESHOLD: usize = 8;
 const OBJECT_FIELD_HASH_THRESHOLD: usize = 8;
 const UNIQUE_LINEAR_THRESHOLD: usize = 8;
+const ARRAY_COMPILE_THRESHOLD: usize = 16;
 const AST_CACHE_SLOTS: usize = 8;
 const INLINE_MASKS: usize = 16;
 const NO_UNIQUE: u32 = u32::MAX;
@@ -1526,13 +1527,18 @@ fn schema_has_defaults(schema: &SchemaType, d: usize) -> bool {
 }
 
 #[inline(always)]
-fn should_compile_array_item(items: &SchemaType) -> bool {
-  match items {
-    SchemaType::Object { .. } | SchemaType::Union { .. } | SchemaType::OneOf { .. } | SchemaType::AllOf { .. } | SchemaType::Array { .. } | SchemaType::Tuple { .. } | SchemaType::Map { .. } => true,
-    SchemaType::Optional { inner } => should_compile_array_item(inner),
-    SchemaType::String { one_of: Some(vals), .. } => vals.len() >= ONE_OF_INDEX_THRESHOLD,
-    _ => false,
+fn should_compile_array_item(mut items: &SchemaType) -> bool {
+  for _ in 0..MAX_SCHEMA_DEPTH {
+    match items {
+      SchemaType::Optional { inner } => items = inner,
+      SchemaType::Object { .. } | SchemaType::Union { .. } | SchemaType::OneOf { .. } | SchemaType::AllOf { .. } | SchemaType::Array { .. } | SchemaType::Tuple { .. } | SchemaType::Map { .. } => {
+        return true;
+      }
+      SchemaType::String { one_of: Some(vals), .. } => return vals.len() >= ONE_OF_INDEX_THRESHOLD,
+      _ => return false,
+    }
   }
+  false
 }
 
 #[inline(never)]
@@ -1601,7 +1607,6 @@ fn scan_ast_oneof_tag(variants: &[SchemaType], entries: &ConfigObject) -> Option
   }
   None
 }
-
 struct AstEngine<'s>(std::marker::PhantomData<&'s SchemaType>);
 
 #[cold]
@@ -1807,7 +1812,7 @@ impl<'s> SchemaEngine for AstEngine<'s> {
   }
   #[inline(always)]
   fn validate_array_fast<'v, M: EvalMode<'v>>(&self, items: &'s SchemaType, arr: &'v [ConfigValue], d: usize) -> Option<Result<(), M::Err>> {
-    if arr.len() >= 16 && should_compile_array_item(items) {
+    if arr.len() >= ARRAY_COMPILE_THRESHOLD && d + 1 < MAX_SCHEMA_DEPTH && should_compile_array_item(items) {
       return Some(validate_array_compiled::<M>(items, arr, d));
     }
     None
@@ -1816,8 +1821,9 @@ impl<'s> SchemaEngine for AstEngine<'s> {
   fn resolve_array_fast<'v, M: EvalMode<'v>>(
     &self, node: &'s SchemaType, items: &'s SchemaType, arr: &'v [ConfigValue], val: &'v ConfigValue, d: usize,
   ) -> Option<Result<Cow<'v, ConfigValue>, M::Err>> {
-    if arr.len() >= 16 && should_compile_array_item(items) {
-      return Some(resolve_array_compiled::<M>(self.array_bounds(node), items, arr, val, d));
+    let bounds = self.array_bounds(node);
+    if arr.len() >= ARRAY_COMPILE_THRESHOLD && arr.len() >= bounds.0 && arr.len() <= bounds.1 && d + 1 < MAX_SCHEMA_DEPTH && should_compile_array_item(items) {
+      return Some(resolve_array_compiled::<M>(bounds, items, arr, val, d));
     }
     None
   }

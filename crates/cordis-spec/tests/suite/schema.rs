@@ -2657,6 +2657,193 @@ fn inline_to_heap_spill_thresholds_8_vs_9_and_64_vs_65() {
 }
 
 #[test]
+fn ast_nested_array_compilation_depth_parity_and_bounds() {
+  // 1. Nested arrays (d >= 1, N >= 16) for all complex item kinds: Object, Union, OneOf, AllOf, Array, Tuple, Map, Optional[Object], large String::one_of.
+  let tagged_variants: Vec<SchemaType> =
+    (0..16).map(|i| SchemaType::object().required_field("kind", SchemaType::one_of([format!("k{i:02}")])).required_field("v", SchemaType::integer_range(Some(0), Some(100))).build()).collect();
+  let item_union = SchemaType::Union { variants: tagged_variants.clone() };
+  let item_oneof = SchemaType::OneOf { variants: tagged_variants };
+  let item_obj = SchemaType::object().required_field("id", SchemaType::integer_range(Some(0), Some(100))).build();
+  let item_allof =
+    SchemaType::all_of([SchemaType::object().required_field("a", SchemaType::integer()).lenient().build(), SchemaType::object().required_field("b", SchemaType::boolean()).lenient().build()]);
+  let item_tuple = SchemaType::tuple([SchemaType::string(), SchemaType::integer()]).closed().build();
+  let item_map = SchemaType::map(SchemaType::integer_range(Some(0), Some(50)));
+  let item_large_enum = SchemaType::one_of((0..24).map(|i| format!("e{i:02}")));
+
+  let nested_schema = SchemaType::object()
+    .required_field("objs", SchemaType::array(item_obj.clone()).build())
+    .required_field("unions", SchemaType::array(item_union).build())
+    .required_field("oneofs", SchemaType::array(item_oneof).build())
+    .required_field("allofs", SchemaType::array(item_allof).build())
+    .required_field("nested_arrs", SchemaType::array(SchemaType::array(SchemaType::integer_range(Some(0), Some(50))).build()).build())
+    .required_field("tuples", SchemaType::array(item_tuple).build())
+    .required_field("maps", SchemaType::array(item_map).build())
+    .required_field("opt_objs", SchemaType::array(item_obj.optional()).build())
+    .required_field("enums", SchemaType::array(item_large_enum).build())
+    .build();
+
+  let ok_root = cfg_val!({
+    "objs" => ConfigValue::Array((0..20).map(|i| cfg_val!({ "id" => i })).collect()),
+    "unions" => ConfigValue::Array((0..20).map(|i| cfg_val!({ "kind" => format!("k{:02}", i % 16), "v" => i })).collect()),
+    "oneofs" => ConfigValue::Array((0..20).map(|i| cfg_val!({ "kind" => format!("k{:02}", i % 16), "v" => i })).collect()),
+    "allofs" => ConfigValue::Array((0..20).map(|i| cfg_val!({ "a" => i, "b" => i % 2 == 0 })).collect()),
+    "nested_arrs" => ConfigValue::Array((0..20).map(|i| cfg_val!([i, i + 1])).collect()),
+    "tuples" => ConfigValue::Array((0..20).map(|i| cfg_val!([format!("t{i}"), i])).collect()),
+    "maps" => ConfigValue::Array((0..20).map(|i| cfg_val!({ "x" => i })).collect()),
+    "opt_objs" => ConfigValue::Array((0..20).map(|i| if i % 2 == 0 { cfg_val!(null) } else { cfg_val!({ "id" => i }) }).collect()),
+    "enums" => ConfigValue::Array((0..20).map(|i| cfg_val!(format!("e{:02}", i % 24))).collect()),
+  });
+
+  let mut bad_union_root = ok_root.clone();
+  if let ConfigValue::Object(ref mut obj) = bad_union_root {
+    let mut bad_items: Vec<ConfigValue> = (0..20).map(|i| cfg_val!({ "kind" => format!("k{:02}", i % 16), "v" => i })).collect();
+    bad_items[17] = cfg_val!({ "kind" => "k01", "v" => 999 });
+    obj.insert("unions", ConfigValue::Array(bad_items));
+  }
+  let mut bad_enum_root = ok_root.clone();
+  if let ConfigValue::Object(ref mut obj) = bad_enum_root {
+    let mut bad_items: Vec<ConfigValue> = (0..20).map(|i| cfg_val!(format!("e{:02}", i % 24))).collect();
+    bad_items[18] = cfg_val!("not_in_enum");
+    obj.insert("enums", ConfigValue::Array(bad_items));
+  }
+  assert_compiled_parity(&nested_schema, &[ok_root, bad_union_root, bad_enum_root]);
+
+  // 2. Near MAX_SCHEMA_DEPTH: nested array of default-bearing objects at exact boundary (valid vs depth exceeded).
+  // Array at depth d, Object item at d + 1, Integer field at d + 2.
+  // Valid when d + 2 == MAX_SCHEMA_DEPTH - 1 => d == MAX_SCHEMA_DEPTH - 3 (125).
+  let item_with_def = SchemaType::object().field_with_default("x", SchemaType::integer(), cfg_val!(7)).build();
+  let mut s_ok = SchemaType::array(item_with_def.clone()).build();
+  let mut v_ok = ConfigValue::Array((0..20).map(|_| cfg_val!({})).collect());
+  for _ in 0..(MAX_SCHEMA_DEPTH - 3) {
+    s_ok = SchemaType::array(s_ok).build();
+    v_ok = cfg_val!([v_ok]);
+  }
+  assert_compiled_parity(&s_ok, std::slice::from_ref(&v_ok));
+  assert!(s_ok.validate(&v_ok).is_ok());
+  let resolved_ok = s_ok.resolve(&v_ok).unwrap();
+  assert_eq!(resolved_ok, s_ok.compile().resolve(&v_ok).unwrap());
+
+  // One level deeper: Object item is at MAX_SCHEMA_DEPTH - 1, its field/default is at MAX_SCHEMA_DEPTH => depth exceeded.
+  let s_too_deep = SchemaType::array(s_ok).build();
+  let v_too_deep = cfg_val!([v_ok]);
+  assert_compiled_parity(&s_too_deep, std::slice::from_ref(&v_too_deep));
+  assert_err_contains(s_too_deep.resolve(&v_too_deep), "depth exceeded");
+}
+
+#[test]
+fn ast_default_free_vs_default_bearing_resolve_parity() {
+  // 1. Default-free Array[Union32] takes validation fast path in SchemaType::resolve.
+  let union32 = SchemaType::Union {
+    variants: (0..32)
+      .map(|i| SchemaType::object().required_field("kind", SchemaType::one_of([format!("u{i:02}")])).required_field("val", SchemaType::integer_range(Some(0), Some(1000))).build())
+      .collect(),
+  };
+  let arr_no_def = SchemaType::array(union32).build();
+  let arr_ok = ConfigValue::Array((0..32).map(|i| cfg_val!({ "kind" => format!("u{i:02}"), "val" => i })).collect());
+  let mut arr_bad = (0..32).map(|i| cfg_val!({ "kind" => format!("u{i:02}"), "val" => i })).collect::<Vec<_>>();
+  arr_bad[25] = cfg_val!({ "kind" => "u25", "val" => -1 });
+  assert_compiled_parity(&arr_no_def, &[arr_ok, ConfigValue::Array(arr_bad)]);
+
+  // 2. Default-bearing nested array (N >= 16) exercises resolve_array_fast with min/max/unique constraints.
+  let item_def = SchemaType::object().required_field("id", SchemaType::integer()).field_with_default("active", SchemaType::boolean(), cfg_val!(true)).build();
+  let nested_def = SchemaType::object().required_field("rows", SchemaType::array(item_def).min_items(1).max_items(24).unique_items(true).build()).build();
+  let rows_ok = cfg_val!({ "rows" => ConfigValue::Array((0..20).map(|i| cfg_val!({ "id" => i })).collect()) });
+  let mut rows_dup = (0..20).map(|i| cfg_val!({ "id" => i })).collect::<Vec<_>>();
+  rows_dup[19] = cfg_val!({ "id" => 0, "active" => true }); // collides after default injection on row 0
+  let rows_too_many = cfg_val!({ "rows" => ConfigValue::Array((0..25).map(|i| cfg_val!({ "id" => i })).collect()) });
+  assert_compiled_parity(&nested_def, &[rows_ok.clone(), cfg_val!({ "rows" => ConfigValue::Array(rows_dup) }), rows_too_many]);
+  let resolved = nested_def.resolve(&rows_ok).unwrap();
+  assert_eq!(resolved.as_object().unwrap()[0].1.as_array().unwrap()[0].get("active"), Some(&cfg_val!(true)));
+}
+
+#[test]
+fn ast_kind_mask_filtering_and_tagged_union_oneof_ambiguity() {
+  // 1. Untagged Union & OneOf kind-mask filtering across all value kinds.
+  let mixed_variants = vec![
+    SchemaType::boolean(),
+    SchemaType::integer_range(Some(0), Some(100)),
+    SchemaType::string(),
+    SchemaType::array(SchemaType::integer()).build(),
+    SchemaType::object().required_field("a", SchemaType::integer()).build(),
+  ];
+  let mixed_cases = [cfg_val!(true), cfg_val!(42), cfg_val!(-5), cfg_val!("hi"), cfg_val!([1, 2]), cfg_val!({ "a" => 1 }), cfg_val!(null)];
+  assert_compiled_parity(&SchemaType::Union { variants: mixed_variants.clone() }, &mixed_cases);
+  assert_compiled_parity(&SchemaType::OneOf { variants: mixed_variants }, &mixed_cases);
+
+  // 2. 64-variant tagged Union vs OneOf: valid, unknown tag, missing tag, non-string tag, non-object, wrong payload.
+  let tagged64_vars: Vec<SchemaType> =
+    (0..64).map(|i| SchemaType::object().required_field("kind", SchemaType::one_of([format!("v{i:02}")])).required_field("val", SchemaType::integer_range(Some(0), Some(1000))).build()).collect();
+  let tagged64_cases = [
+    cfg_val!({ "kind" => "v00", "val" => 1 }),
+    cfg_val!({ "kind" => "v32", "val" => 500 }),
+    cfg_val!({ "kind" => "v63", "val" => 999 }),
+    cfg_val!({ "kind" => "v99", "val" => 1 }),
+    cfg_val!({ "val" => 1 }),
+    cfg_val!({ "kind" => 123, "val" => 1 }),
+    cfg_val!({ "kind" => "v57", "val" => -1 }),
+    cfg_val!("not-an-object"),
+  ];
+  assert_compiled_parity(&SchemaType::Union { variants: tagged64_vars.clone() }, &tagged64_cases);
+  assert_compiled_parity(&SchemaType::OneOf { variants: tagged64_vars }, &tagged64_cases);
+
+  // 3. Ambiguous duplicate tag: Union matches first variant; OneOf fails with ambiguity error.
+  let dup_vars = vec![
+    SchemaType::object().required_field("kind", SchemaType::one_of(["dup"])).field_with_default("src", SchemaType::string(), cfg_val!("first")).build(),
+    SchemaType::object().required_field("kind", SchemaType::one_of(["dup"])).field_with_default("src", SchemaType::string(), cfg_val!("second")).build(),
+  ];
+  let dup_val = cfg_val!({ "kind" => "dup" });
+  let dup_union = SchemaType::Union { variants: dup_vars.clone() };
+  let dup_oneof = SchemaType::OneOf { variants: dup_vars };
+  assert_compiled_parity(&dup_union, std::slice::from_ref(&dup_val));
+  assert_compiled_parity(&dup_oneof, std::slice::from_ref(&dup_val));
+  assert_eq!(dup_union.resolve(&dup_val).unwrap().get("src"), Some(&cfg_val!("first")));
+  assert_err_contains(dup_oneof.validate(&dup_val), "matched more than one oneOf variant");
+
+  // 4. Nested tagged union (re-entrant UNION_TAG_CACHE access).
+  let inner_union =
+    SchemaType::Union { variants: (0..12).map(|i| SchemaType::object().required_field("sub", SchemaType::one_of([format!("s{i}")])).required_field("n", SchemaType::integer()).build()).collect() };
+  let outer_union =
+    SchemaType::Union { variants: (0..12).map(|i| SchemaType::object().required_field("top", SchemaType::one_of([format!("t{i}")])).required_field("body", inner_union.clone()).build()).collect() };
+  assert_compiled_parity(&outer_union, &[cfg_val!({ "top" => "t9", "body" => { "sub" => "s11", "n" => 7 } }), cfg_val!({ "top" => "t9", "body" => { "sub" => "missing", "n" => 7 } })]);
+
+  // 5. ABA drop/reallocation loop across distinct tagged unions.
+  for round in 0..24 {
+    let tag_key = if round % 2 == 0 { "kind" } else { "type" };
+    let variants: Vec<SchemaType> =
+      (0..16).map(|i| SchemaType::object().required_field(tag_key, SchemaType::one_of([format!("r{round}_v{i}")])).required_field("n", SchemaType::integer()).build()).collect();
+    let u = SchemaType::Union { variants };
+    assert!(u.validate(&cfg_val!({ tag_key => format!("r{round}_v15"), "n" => round as i64 })).is_ok());
+    assert!(u.validate(&cfg_val!({ tag_key => format!("r{}_v15", round + 1), "n" => 0 })).is_err());
+  }
+}
+
+#[test]
+fn ast_large_one_of_enum_parity_mutation_and_aba() {
+  // 1. 256-value string one_of enum parity (direct and with length/format checks).
+  let vals256: Vec<String> = (0..256).map(|i| format!("option_{i:03}")).collect();
+  let enum256 = SchemaType::String { min_len: Some(10), max_len: Some(10), one_of: Some(vals256), format: None };
+  let cases = [cfg_val!("option_000"), cfg_val!("option_128"), cfg_val!("option_255"), cfg_val!("option_999"), cfg_val!("short"), cfg_val!(42)];
+  assert_compiled_parity(&enum256, &cases);
+
+  // 2. In-place mutation of an interior element (index 42, not first/mid/last) is immediately observed.
+  let mut mutable_enum = SchemaType::one_of((0..64).map(|i| format!("m_{i:02}")));
+  assert!(mutable_enum.validate(&cfg_val!("m_42")).is_ok());
+  assert!(mutable_enum.validate(&cfg_val!("mutated_42")).is_err());
+  if let SchemaType::String { one_of: Some(ref mut vals), .. } = mutable_enum {
+    vals[42] = "mutated_42".into();
+  }
+  assert!(mutable_enum.validate(&cfg_val!("m_42")).is_err());
+  assert!(mutable_enum.validate(&cfg_val!("mutated_42")).is_ok());
+
+  // 3. ABA drop/reallocation loop across distinct 32-value one_of schemas.
+  for round in 0..32 {
+    let s = SchemaType::one_of((0..32).map(|i| format!("aba_{round}_{i:02}")));
+    assert!(s.validate(&cfg_val!(format!("aba_{round}_31"))).is_ok());
+    assert!(s.validate(&cfg_val!(format!("aba_{}_31", round + 1))).is_err());
+  }
+}
+
+#[test]
 fn ast_fast_paths_nested_arrays_unions_enums_defaults_and_mutation_soundness() {
   // 1. Nested array at depth >= 1 (default-free and with defaults) with >= 16 items triggers compiled fast path.
   let item_no_def = SchemaType::object().required_field("id", SchemaType::integer_range(Some(0), Some(1000))).required_field("kind", SchemaType::one_of((0..16).map(|i| format!("k{i:02}")))).build();
