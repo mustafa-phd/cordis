@@ -691,3 +691,228 @@ fn intercept_zero_default_alloc_on_miss_and_per_service_ordering() -> Result<(),
   assert_eq!((mixed.service::<TrackedSvc>()?.resolve_intercept().0, DEFAULT_CALLS.load(Ordering::SeqCst)), (vec![1, 2, 3, 4], 0));
   Ok(())
 }
+
+#[tokio::test]
+async fn lazy_typed_and_named_services_defer_factory_until_first_access_and_promote_eager() -> Result<(), CoreError> {
+  let root = Context::new();
+  let typed_calls = Arc::new(AtomicUsize::new(0));
+  let named_calls = Arc::new(AtomicUsize::new(0));
+  let disposed_calls = Arc::new(AtomicUsize::new(0));
+
+  let dc = Arc::clone(&disposed_calls);
+  let d_unused = root.provide_lazy::<Db, _>(move |_| {
+    dc.fetch_add(1, Ordering::SeqCst);
+    Ok(Arc::new(Db { url: "never".into() }))
+  })?;
+  assert_eq!(disposed_calls.load(Ordering::SeqCst), 0);
+  d_unused.dispose().await?;
+  assert_eq!(disposed_calls.load(Ordering::SeqCst), 0);
+  assert!(root.get_service::<Db>().is_none());
+
+  let tc = Arc::clone(&typed_calls);
+  let _d_db = root.provide_lazy::<Db, _>(move |_ctx| {
+    let n = tc.fetch_add(1, Ordering::SeqCst) + 1;
+    Ok(Arc::new(Db { url: format!("pg://lazy-{n}") }))
+  })?;
+  let nc = Arc::clone(&named_calls);
+  let _d_named = root.provide_named_lazy::<u64, _>("lazy.num", move |_| {
+    let n = nc.fetch_add(1, Ordering::SeqCst) as u64 + 100;
+    Ok(Arc::new(n))
+  })?;
+  assert_eq!((typed_calls.load(Ordering::SeqCst), named_calls.load(Ordering::SeqCst)), (0, 0));
+
+  let first = root.service::<Db>()?;
+  assert_eq!((first.url.as_str(), typed_calls.load(Ordering::SeqCst)), ("pg://lazy-1", 1));
+  let second = root.get_service::<Db>().expect("promoted typed service");
+  assert!(Arc::ptr_eq(first.inner(), second.inner()));
+  assert_eq!(root.with_service::<Db, _>(|db| db.url.clone())?, "pg://lazy-1");
+  assert_eq!(typed_calls.load(Ordering::SeqCst), 1);
+
+  let n1 = root.service_named::<u64>("lazy.num")?;
+  let n2 = root.get_named::<u64>("lazy.num").expect("promoted named service");
+  assert!(Arc::ptr_eq(n1.inner(), n2.inner()));
+  assert_eq!((*n1, root.with_service_named::<u64, _>("lazy.num", |v| *v)?, named_calls.load(Ordering::SeqCst)), (100, 100, 1));
+  Ok(())
+}
+
+#[test]
+fn lazy_service_multithreaded_first_access_runs_factory_exactly_once() -> Result<(), CoreError> {
+  let root = Context::new();
+  let typed_calls = Arc::new(AtomicUsize::new(0));
+  let named_calls = Arc::new(AtomicUsize::new(0));
+  let tc = Arc::clone(&typed_calls);
+  let _d_db = root.provide_lazy::<Db, _>(move |_| {
+    let n = tc.fetch_add(1, Ordering::SeqCst) + 1;
+    Ok(Arc::new(Db { url: format!("pg://mt-{n}") }))
+  })?;
+  let nc = Arc::clone(&named_calls);
+  let _d_named = root.provide_named_lazy::<u64, _>("lazy.mt", move |_| {
+    let n = nc.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+    Ok(Arc::new(n))
+  })?;
+
+  let threads = 8;
+  let barrier = Arc::new(Barrier::new(threads));
+  let results = Arc::new(Mutex::new(Vec::<(Arc<Db>, Arc<u64>)>::new()));
+  std::thread::scope(|s| {
+    for _ in 0..threads {
+      let (ctx, b, out) = (root.clone(), Arc::clone(&barrier), Arc::clone(&results));
+      s.spawn(move || {
+        b.wait();
+        let db = ctx.service::<Db>().unwrap().into_inner();
+        let num = ctx.service_named::<u64>("lazy.mt").unwrap().into_inner();
+        out.lock().unwrap().push((db, num));
+      });
+    }
+  });
+  assert_eq!((typed_calls.load(Ordering::SeqCst), named_calls.load(Ordering::SeqCst)), (1, 1));
+  let guard = results.lock().unwrap();
+  assert_eq!(guard.len(), threads);
+  for (db, num) in guard.iter() {
+    assert!(Arc::ptr_eq(db, &guard[0].0));
+    assert!(Arc::ptr_eq(num, &guard[0].1));
+    assert_eq!((db.url.as_str(), **num), ("pg://mt-1", 1));
+  }
+  Ok(())
+}
+
+#[test]
+fn lazy_service_reentrant_self_and_mutual_cycle_returns_circular_dependency() -> Result<(), CoreError> {
+  struct MutualA;
+  struct MutualB;
+  cordis_core::impl_service!(MutualA => "lazy.mutual.a");
+  cordis_core::impl_service!(MutualB => "lazy.mutual.b");
+
+  let root = Context::new();
+  let _d_self = root.provide_lazy::<Db, _>(|ctx| {
+    let _ = ctx.service::<Db>()?;
+    Ok(Arc::new(Db { url: "unreachable".into() }))
+  })?;
+  assert!(matches!(root.service::<Db>(), Err(CoreError::CircularDependency { .. })));
+
+  let _da = root.provide_lazy::<MutualA, _>(|ctx| {
+    let _ = ctx.service::<MutualB>()?;
+    Ok(Arc::new(MutualA))
+  })?;
+  let _db = root.provide_lazy::<MutualB, _>(|ctx| {
+    let _ = ctx.service::<MutualA>()?;
+    Ok(Arc::new(MutualB))
+  })?;
+  assert!(matches!(root.service::<MutualA>(), Err(CoreError::CircularDependency { .. })));
+  Ok(())
+}
+
+#[test]
+fn lazy_service_fallible_and_panicking_factory_retries_cleanly() -> Result<(), CoreError> {
+  let root = Context::new();
+  let attempts = Arc::new(AtomicUsize::new(0));
+  let att = Arc::clone(&attempts);
+  let _d = root.provide_lazy::<Db, _>(move |_| match att.fetch_add(1, Ordering::SeqCst) {
+    0 => Err(CoreError::custom("transient init failure")),
+    1 => panic!("transient init panic"),
+    _ => Ok(Arc::new(Db { url: "pg://recovered".into() })),
+  })?;
+
+  assert_eq!(root.service::<Db>().unwrap_err(), CoreError::Custom("transient init failure".into()));
+  assert!(matches!(root.service::<Db>(), Err(CoreError::Panic(ref m)) if m.contains("transient init panic")));
+  let ok1 = root.service::<Db>()?;
+  let ok2 = root.service::<Db>()?;
+  assert_eq!((ok1.url.as_str(), attempts.load(Ordering::SeqCst)), ("pg://recovered", 3));
+  assert!(Arc::ptr_eq(ok1.inner(), ok2.inner()));
+  Ok(())
+}
+
+#[tokio::test]
+async fn lazy_service_set_replacement_check_gating_realm_and_inject_resolution() -> Result<(), CoreError> {
+  struct CheckedLazy {
+    allow: bool,
+  }
+  impl Service for CheckedLazy {
+    const NAME: &'static str = "lazy.checked";
+    const HAS_CHECK: bool = true;
+    type Metadata = ();
+    fn check(&self, dependent_ctx: &Context) -> bool {
+      self.allow && dependent_ctx.meta::<bool>("authorized").as_deref().copied().unwrap_or(false)
+    }
+  }
+
+  let root = Context::new();
+  let unmaterialized_calls = Arc::new(AtomicUsize::new(0));
+  let uc = Arc::clone(&unmaterialized_calls);
+  let _d_db = root.provide_lazy::<Db, _>(move |_| {
+    uc.fetch_add(1, Ordering::SeqCst);
+    Ok(Arc::new(Db { url: "never".into() }))
+  })?;
+  root.set_service(Arc::new(Db { url: "replaced-eager".into() }))?;
+  assert_eq!((root.service::<Db>()?.url.as_str(), unmaterialized_calls.load(Ordering::SeqCst)), ("replaced-eager", 0));
+
+  let named_calls = Arc::new(AtomicUsize::new(0));
+  let nc = Arc::clone(&named_calls);
+  let _d_named = root.provide_named_lazy::<u32, _>("lazy.replace", move |_| {
+    nc.fetch_add(1, Ordering::SeqCst);
+    Ok(Arc::new(1_u32))
+  })?;
+  root.set_named("lazy.replace", Arc::new(99_u32))?;
+  assert_eq!((*root.service_named::<u32>("lazy.replace")?, named_calls.load(Ordering::SeqCst)), (99, 0));
+
+  let check_calls = Arc::new(AtomicUsize::new(0));
+  let cc = Arc::clone(&check_calls);
+  let _d_chk = root.provide_lazy::<CheckedLazy, _>(move |_| {
+    cc.fetch_add(1, Ordering::SeqCst);
+    Ok(Arc::new(CheckedLazy { allow: true }))
+  })?;
+  assert_eq!(root.service::<CheckedLazy>().unwrap_err(), CoreError::NotProvided("lazy.checked".into()));
+  assert_eq!(check_calls.load(Ordering::SeqCst), 1);
+  let authed = root.extend_with("authorized", true);
+  assert!(authed.service::<CheckedLazy>().is_ok());
+  assert_eq!(check_calls.load(Ordering::SeqCst), 1);
+
+  let dup_calls = Arc::new(AtomicUsize::new(0));
+  let dupc = Arc::clone(&dup_calls);
+  let dup = root.provide_lazy::<Db, _>(move |_| {
+    dupc.fetch_add(1, Ordering::SeqCst);
+    Ok(Arc::new(Db { url: "dup".into() }))
+  });
+  assert!(matches!(dup, Err(CoreError::AlreadyRegistered { ref service, .. }) if service == "db"));
+  assert_eq!(dup_calls.load(Ordering::SeqCst), 0);
+
+  let r1 = RealmId::new();
+  let iso = root.isolate::<Db>(Some(r1));
+  let iso_calls = Arc::new(AtomicUsize::new(0));
+  let ic = Arc::clone(&iso_calls);
+  let _d_iso = iso.provide_lazy::<Db, _>(move |_| {
+    ic.fetch_add(1, Ordering::SeqCst);
+    Ok(Arc::new(Db { url: "iso-lazy".into() }))
+  })?;
+  assert_eq!(iso_calls.load(Ordering::SeqCst), 0);
+  assert_eq!((iso.service::<Db>()?.url.as_str(), root.service::<Db>()?.url.as_str(), iso_calls.load(Ordering::SeqCst)), ("iso-lazy", "replaced-eager", 1));
+
+  let undeclared_fiber = root.use_component(
+    Component::new(|ctx| {
+      ctx.provide_lazy::<Calc, _>(|_| Ok(Arc::new(Calc { factor: 2 })))?;
+      Ok(EffectOutput::None)
+    })
+    .with_name("UndeclaredLazy")
+    .with_provide(["db"]),
+  )?;
+  assert!(undeclared_fiber.await_active().await.is_err());
+
+  let dep_calls = Arc::new(AtomicUsize::new(0));
+  let dc = Arc::clone(&dep_calls);
+  let _d_calc = root.provide_lazy::<Calc, _>(move |_| {
+    dc.fetch_add(1, Ordering::SeqCst);
+    Ok(Arc::new(Calc { factor: 5 }))
+  })?;
+  assert_eq!(dep_calls.load(Ordering::SeqCst), 0);
+  let computed = Arc::new(AtomicUsize::new(0));
+  let comp_out = Arc::clone(&computed);
+  let consumer = root.inject(Inject::of::<Calc>(), move |ctx| {
+    let val = ctx.service::<Calc>()?.call(6);
+    comp_out.store(val as usize, Ordering::SeqCst);
+    Ok(EffectOutput::None)
+  })?;
+  consumer.await_active().await?;
+  assert_eq!((computed.load(Ordering::SeqCst), dep_calls.load(Ordering::SeqCst)), (30, 1));
+  consumer.dispose().await?;
+  Ok(())
+}
