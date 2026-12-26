@@ -38,15 +38,19 @@ fn primitives_numbers_and_integers_validate_and_reject_invalid() {
 
   // Number with bounds, NaN rejection, and integer flag.
   check_cases(
-    &SchemaType::Number { min: Some(0.0), max: Some(10.0), integer: false, exclusive_min: None, exclusive_max: None },
+    &SchemaType::Number { min: Some(0.0), max: Some(10.0), integer: false, exclusive_min: None, exclusive_max: None, multiple_of: None },
     &[cfg_val!(5), cfg_val!(9.5)],
     &[(cfg_val!(-0.1), "below the minimum"), (cfg_val!(10.1), "above the maximum"), (cfg_val!(f64::NAN), "expected finite number"), (cfg_val!(f64::INFINITY), "expected finite number")],
   );
-  check_cases(&SchemaType::Number { min: Some(0.0), max: Some(10.0), integer: true, exclusive_min: None, exclusive_max: None }, &[cfg_val!(4), cfg_val!(4.0)], &[(cfg_val!(4.5), "expected integer")]);
+  check_cases(
+    &SchemaType::Number { min: Some(0.0), max: Some(10.0), integer: true, exclusive_min: None, exclusive_max: None, multiple_of: None },
+    &[cfg_val!(4), cfg_val!(4.0)],
+    &[(cfg_val!(4.5), "expected integer")],
+  );
 
   // Integer exact i64 & f64 boundary handling.
   check_cases(
-    &SchemaType::Integer { min: Some(-10), max: Some(10), exclusive_min: None, exclusive_max: None },
+    &SchemaType::Integer { min: Some(-10), max: Some(10), exclusive_min: None, exclusive_max: None, multiple_of: None },
     &[cfg_val!(-10), cfg_val!(10.0)],
     &[
       (cfg_val!(3.25), "expected integer"),
@@ -181,7 +185,7 @@ fn json_schema_draft_2020_12_emission_all_variants_and_depth_guard() {
 
   // SchemaType::name sanity.
   let fields = BTreeMap::from([("k".to_owned(), Field::new(SchemaType::Boolean, false))]);
-  assert_eq!(SchemaType::Object { fields, additional: ObjectAdditional::Open }.name(), "object");
+  assert_eq!(SchemaType::Object { fields, additional: ObjectAdditional::Open, min_properties: None, max_properties: None }.name(), "object");
 }
 
 #[test]
@@ -563,7 +567,7 @@ fn json_schema_round_trip_all_variants_and_validate_resolve_parity() {
     assert_eq!(imported.validate(&bad), complex.validate(&bad));
   }
 
-  let num_int = SchemaType::Number { min: Some(0.0), max: Some(10.0), integer: true, exclusive_min: None, exclusive_max: None };
+  let num_int = SchemaType::Number { min: Some(0.0), max: Some(10.0), integer: true, exclusive_min: None, exclusive_max: None, multiple_of: None };
   let num_int_rt = SchemaType::from_json_schema(&num_int.to_json_schema(None, None)).unwrap();
   assert_eq!(num_int_rt, SchemaType::integer_range(Some(0), Some(10)));
   assert!(num_int_rt.validate(&cfg_val!(5)).is_ok() && num_int_rt.validate(&cfg_val!(5.0)).is_ok());
@@ -632,7 +636,7 @@ fn json_schema_import_schemars_defs_ref_oneof_const_and_nullables() {
   });
 
   let schema = SchemaType::from_json_schema(&doc).unwrap();
-  let SchemaType::Object { fields, additional } = &schema else { panic!("expected Object") };
+  let SchemaType::Object { fields, additional, .. } = &schema else { panic!("expected Object") };
   assert_eq!(*additional, ObjectAdditional::Closed);
   assert_eq!(fields["primary"].description.as_deref(), Some("Primary endpoint"));
   let SchemaType::OneOf { variants } = &fields["transport"].schema else { panic!("expected OneOf") };
@@ -886,7 +890,7 @@ fn compiled_schema_is_send_sync_and_matches_schema_type_parity() {
   // 1. Primitives, numbers, integers, strings, and large one_of enums.
   assert_compiled_parity(&SchemaType::Boolean, &[cfg_val!(true), cfg_val!(false), cfg_val!(1), cfg_val!(null)]);
   assert_compiled_parity(
-    &SchemaType::Number { min: Some(-2.5), max: Some(10.0), integer: true, exclusive_min: None, exclusive_max: None },
+    &SchemaType::Number { min: Some(-2.5), max: Some(10.0), integer: true, exclusive_min: None, exclusive_max: None, multiple_of: None },
     &[cfg_val!(0), cfg_val!(4.0), cfg_val!(-3), cfg_val!(10.5), cfg_val!(4.25), cfg_val!(f64::NAN), cfg_val!("x")],
   );
   assert_compiled_parity(&SchemaType::integer_range(Some(-10), Some(10)), &[cfg_val!(-10), cfg_val!(10.0), cfg_val!(-11), cfg_val!(11), cfg_val!(2.5), cfg_val!(9_223_372_036_854_775_808.0)]);
@@ -902,8 +906,8 @@ fn compiled_schema_is_send_sync_and_matches_schema_type_parity() {
   req_def_fields.insert("tags".into(), Field::new(SchemaType::array(SchemaType::string()).max_items(3).build(), false));
   req_def_fields.insert("labels".into(), Field::new(SchemaType::map(SchemaType::integer_range(Some(0), None)), false));
   req_def_fields.insert("nested".into(), Field::new(SchemaType::object().field_with_default("enabled", SchemaType::boolean(), cfg_val!(true)).build(), false));
-  let strict_obj = SchemaType::Object { fields: req_def_fields.clone(), additional: ObjectAdditional::Closed };
-  let lenient_obj = SchemaType::Object { fields: req_def_fields, additional: ObjectAdditional::Open };
+  let strict_obj = SchemaType::Object { fields: req_def_fields.clone(), additional: ObjectAdditional::Closed, min_properties: None, max_properties: None };
+  let lenient_obj = SchemaType::Object { fields: req_def_fields, additional: ObjectAdditional::Open, min_properties: None, max_properties: None };
   let obj_cases = vec![
     cfg_val!({ "host" => "localhost", "port" => 3000 }),
     cfg_val!({ "host" => "localhost" }), // missing required field with default: validate errs, resolve succeeds
@@ -1075,8 +1079,8 @@ fn json_schema_import_shared_ref_dag_memoization_cycles_and_bomb_guard() {
 fn json_schema_import_fails_closed_on_unsupported_sibling_and_mismatched_constraints() {
   // 1. Unsupported numeric, string, array, object, and composition/conditional keywords.
   for (doc, path, kw) in [
-    // Numeric
-    (cfg_val!({ "type" => "integer", "multipleOf" => 2 }), "$.multipleOf", "multipleOf"),
+    // Numeric (mismatched type)
+    (cfg_val!({ "type" => "string", "multipleOf" => 2 }), "$.multipleOf", "multipleOf"),
     // String
     (cfg_val!({ "type" => "string", "pattern" => "^[a-z]+$" }), "$.pattern", "pattern"),
     (cfg_val!({ "type" => "string", "contentEncoding" => "base64" }), "$.contentEncoding", "contentEncoding"),
@@ -1089,8 +1093,8 @@ fn json_schema_import_fails_closed_on_unsupported_sibling_and_mismatched_constra
     (cfg_val!({ "type" => "array", "items" => { "type" => "string" }, "maxContains" => 2 }), "$.maxContains", "maxContains"),
     (cfg_val!({ "type" => "array", "items" => { "type" => "string" }, "additionalItems" => false }), "$.additionalItems", "additionalItems"),
     // Object
-    (cfg_val!({ "type" => "object", "properties" => {}, "minProperties" => 1 }), "$.minProperties", "minProperties"),
-    (cfg_val!({ "type" => "object", "properties" => {}, "maxProperties" => 5 }), "$.maxProperties", "maxProperties"),
+    (cfg_val!({ "type" => "string", "minProperties" => 1 }), "$.minProperties", "minProperties"),
+    (cfg_val!({ "type" => "string", "maxProperties" => 5 }), "$.maxProperties", "maxProperties"),
     (cfg_val!({ "type" => "object", "patternProperties" => { "^x-" => { "type" => "string" } } }), "$.patternProperties", "patternProperties"),
     (cfg_val!({ "type" => "object", "propertyNames" => { "minLength" => 1 } }), "$.propertyNames", "propertyNames"),
     // Composition / conditional / unevaluated / dependencies
@@ -1407,7 +1411,7 @@ fn exclusive_numeric_bounds_tightening_and_json_schema_roundtrip() {
   assert_compiled_parity(&num, &[cfg_val!(-1.0), cfg_val!(0.0), cfg_val!(0.5), cfg_val!(10.0), cfg_val!(11.0)]);
 
   // Combined inclusive + exclusive tightening (exclusive wins when tighter or equal).
-  let tightened_num = SchemaType::Number { min: Some(0.0), max: Some(10.0), integer: false, exclusive_min: Some(0.0), exclusive_max: Some(10.0) };
+  let tightened_num = SchemaType::Number { min: Some(0.0), max: Some(10.0), integer: false, exclusive_min: Some(0.0), exclusive_max: Some(10.0), multiple_of: None };
   assert_compiled_parity(&tightened_num, &[cfg_val!(0.0), cfg_val!(0.1), cfg_val!(9.9), cfg_val!(10.0)]);
   assert_err_contains(tightened_num.validate(&cfg_val!(0.0)), "must be greater than 0");
   assert_err_contains(tightened_num.validate(&cfg_val!(10.0)), "must be less than 10");
@@ -1763,7 +1767,7 @@ fn json_schema_import_ref_cache_and_required_fields_over_8_entries() {
   });
 
   let schema = SchemaType::from_json_schema(&doc).unwrap();
-  let SchemaType::Object { fields, additional } = &schema else { panic!("expected Object") };
+  let SchemaType::Object { fields, additional, .. } = &schema else { panic!("expected Object") };
   assert_eq!(*additional, ObjectAdditional::Closed);
   assert_eq!(fields.len(), DEFS * 2);
   for i in 0..DEFS {
@@ -2067,10 +2071,12 @@ fn direct_ast_evaluator_object_error_precedence_and_key_order_parity() {
       ("nested".into(), Field::new(SchemaType::object().required_field("x", SchemaType::integer()).field_with_default("y", SchemaType::string(), ConfigValue::String("def_y".into())).build(), true)),
     ]),
     additional: ObjectAdditional::Closed,
+    min_properties: None,
+    max_properties: None,
   };
   let input = cfg_val!({ "nested" => { "x" => 42 } });
   assert_compiled_parity(&req_with_def, &[input.clone(), cfg_val!({ "nested" => { "x" => 42 }, "req_def" => 3 })]);
-  assert!(req_with_def.validate(&input).is_err());
+  assert_err_contains(req_with_def.validate(&input), "missing required field \"req_def\"");
   let resolved_direct = req_with_def.resolve(&input).unwrap();
   let resolved_compiled = req_with_def.compile().resolve(&input).unwrap();
   assert_eq!(resolved_direct, resolved_compiled);
@@ -2239,8 +2245,8 @@ fn wide_bits_260_field_schema_validation_and_resolution() {
       fields.insert(name, Field::new(SchemaType::integer(), false).with_default(cfg_val!(i * 10)));
     }
   }
-  let strict_schema = SchemaType::Object { fields: fields.clone(), additional: ObjectAdditional::Closed };
-  let lenient_schema = SchemaType::Object { fields, additional: ObjectAdditional::Open };
+  let strict_schema = SchemaType::Object { fields: fields.clone(), additional: ObjectAdditional::Closed, min_properties: None, max_properties: None };
+  let lenient_schema = SchemaType::Object { fields, additional: ObjectAdditional::Open, min_properties: None, max_properties: None };
   let strict_compiled = strict_schema.compile();
   let lenient_compiled = lenient_schema.compile();
 
@@ -2325,7 +2331,7 @@ fn object_catchall_validation_defaults_merge_json_schema_postcard_and_depth() {
 
   let merged_catchall =
     SchemaType::object().required_field("a", SchemaType::string()).build().merge(SchemaType::object().optional_field("b", SchemaType::boolean()).catchall(SchemaType::string()).build());
-  let SchemaType::Object { fields: mf, additional: ma } = &merged_catchall else { panic!("expected Object") };
+  let SchemaType::Object { fields: mf, additional: ma, .. } = &merged_catchall else { panic!("expected Object") };
   assert!(mf.contains_key("a") && mf.contains_key("b"));
   assert_eq!(*ma, ObjectAdditional::Schema(Box::new(SchemaType::string())));
 
@@ -2377,7 +2383,10 @@ fn object_catchall_validation_defaults_merge_json_schema_postcard_and_depth() {
       assert_eq!(&imported, s);
     }
     let empty_props_catchall_doc = cfg_val!({ "type" => "object", "properties" => {}, "additionalProperties" => { "type" => "string" } });
-    assert_eq!(SchemaType::from_json_schema(&empty_props_catchall_doc).unwrap(), SchemaType::Object { fields: BTreeMap::new(), additional: ObjectAdditional::Schema(Box::new(SchemaType::string())) });
+    assert_eq!(
+      SchemaType::from_json_schema(&empty_props_catchall_doc).unwrap(),
+      SchemaType::Object { fields: BTreeMap::new(), additional: ObjectAdditional::Schema(Box::new(SchemaType::string())), min_properties: None, max_properties: None }
+    );
     let pure_map_doc = cfg_val!({ "type" => "object", "additionalProperties" => { "type" => "string" } });
     assert_eq!(SchemaType::from_json_schema(&pure_map_doc).unwrap(), SchemaType::map(SchemaType::string()));
 
@@ -2421,7 +2430,7 @@ fn object_catchall_validation_defaults_merge_json_schema_postcard_and_depth() {
   // Serde depth guard on ObjectAdditional::Schema (depth 128 fails at 129).
   let mut serde_deep = SchemaType::Boolean;
   for _ in 0..=MAX_SCHEMA_DEPTH {
-    serde_deep = SchemaType::Object { fields: BTreeMap::new(), additional: ObjectAdditional::Schema(Box::new(serde_deep)) };
+    serde_deep = SchemaType::Object { fields: BTreeMap::new(), additional: ObjectAdditional::Schema(Box::new(serde_deep)), min_properties: None, max_properties: None };
   }
   assert_eq!(postcard::to_allocvec(&serde_deep), Err(postcard::Error::SerdeSerCustom));
 }
@@ -2434,7 +2443,7 @@ fn uncompiled_ast_engine_handles_in_place_mutation_and_many_schemas() {
   assert!(schema.validate(&cfg_val!({ "port" => 80 })).is_ok());
   assert_eq!(schema.resolve(&cfg_val!({ "port" => 80 })).unwrap().get("mode"), Some(&cfg_val!("safe")));
 
-  if let SchemaType::Object { fields, additional } = &mut schema {
+  if let SchemaType::Object { fields, additional, .. } = &mut schema {
     fields.get_mut("port").unwrap().schema = SchemaType::integer_range(Some(1000), Some(2000));
     fields.get_mut("mode").unwrap().default = Some(cfg_val!("fast"));
     *additional = ObjectAdditional::Open;
@@ -2457,10 +2466,192 @@ fn uncompiled_ast_engine_handles_in_place_mutation_and_many_schemas() {
   let schemas: Vec<SchemaType> = (0..16_i64).map(|i| SchemaType::integer_range(Some(i), Some(i))).collect();
   for (i, s) in schemas.iter().enumerate() {
     assert!(s.validate(&cfg_val!(i as i64)).is_ok());
-    assert!(s.validate(&cfg_val!(i as i64 + 1)).is_err());
+    assert_err_contains(s.validate(&cfg_val!(i as i64 + 1)), "above the maximum");
   }
   for (i, s) in schemas.iter().enumerate().rev() {
     assert!(s.validate(&cfg_val!(i as i64)).is_ok());
-    assert!(s.validate(&cfg_val!(i as i64 - 1)).is_err());
+    assert_err_contains(s.validate(&cfg_val!(i as i64 - 1)), "below the minimum");
+  }
+}
+
+#[test]
+fn multiple_of_min_max_properties_boundaries_and_roundtrip() {
+  // 1. Number multipleOf: decimal steps (0.3/0.1, 1.05/0.05), zero, negatives, non-multiples, non-finite, large i64.
+  let num_tenth = SchemaType::number().multiple_of_f64(0.1);
+  check_cases(
+    &num_tenth,
+    &[cfg_val!(0.0), cfg_val!(0), cfg_val!(0.1), cfg_val!(0.3), cfg_val!(-0.3), cfg_val!(1.0), cfg_val!(-12.7)],
+    &[
+      (cfg_val!(0.35), "not a multiple of 0.1"),
+      (cfg_val!(-0.35), "not a multiple of 0.1"),
+      (cfg_val!(0.3000001), "not a multiple of 0.1"),
+      (cfg_val!(f64::NAN), "expected finite number"),
+      (cfg_val!(f64::INFINITY), "expected finite number"),
+    ],
+  );
+  assert_compiled_parity(&num_tenth, &[cfg_val!(0.0), cfg_val!(0.3), cfg_val!(-0.3), cfg_val!(0.35), cfg_val!(f64::NAN), cfg_val!("x")]);
+
+  let num_nickels = SchemaType::number_range(Some(-5.0), Some(5.0)).multiple_of_f64(0.05);
+  check_cases(&num_nickels, &[cfg_val!(0.0), cfg_val!(1.05), cfg_val!(-1.05), cfg_val!(5.0)], &[(cfg_val!(1.02), "not a multiple of 0.05"), (cfg_val!(5.05), "above the maximum")]);
+  assert_compiled_parity(&num_nickels, &[cfg_val!(1.05), cfg_val!(-1.05), cfg_val!(1.02), cfg_val!(5.05)]);
+
+  // Exact i64 step on Number rejects odd i64::MAX without float precision loss.
+  let num_even = SchemaType::number().multiple_of_f64(2.0);
+  assert_compiled_parity(&num_even, &[cfg_val!(0), cfg_val!(2), cfg_val!(i64::MAX - 1), cfg_val!(i64::MAX), cfg_val!(i64::MIN)]);
+  assert_err_contains(num_even.compile().validate(&cfg_val!(i64::MAX)), "not a multiple of 2");
+
+  // 2. Integer multipleOf: zero, positive, negative, i64::MIN, float-encoded ints, array-of-stepped-ints.
+  let int_step = SchemaType::integer_range(Some(-100), Some(100)).multiple_of_i64(10);
+  check_cases(
+    &int_step,
+    &[cfg_val!(0), cfg_val!(10), cfg_val!(-30), cfg_val!(40.0), cfg_val!(100)],
+    &[(cfg_val!(15), "not a multiple of 10"), (cfg_val!(-1), "not a multiple of 10"), (cfg_val!(10.5), "expected integer"), (cfg_val!(110), "above the maximum")],
+  );
+  assert_compiled_parity(&int_step, &[cfg_val!(0), cfg_val!(-30), cfg_val!(40.0), cfg_val!(15), cfg_val!(10.5), cfg_val!(110)]);
+
+  let int_even = SchemaType::integer().multiple_of_i64(2);
+  assert_compiled_parity(&int_even, &[cfg_val!(i64::MIN), cfg_val!(i64::MAX - 1), cfg_val!(i64::MAX)]);
+  assert_err_contains(int_even.compile().validate(&cfg_val!(i64::MAX)), "not a multiple of 2");
+
+  // Array of stepped integers must not bypass multipleOf via fast int-range slice check.
+  let stepped_arr = SchemaType::array(SchemaType::integer_range(Some(0), Some(100)).multiple_of_i64(5)).build();
+  assert_compiled_parity(&stepped_arr, &[cfg_val!([0, 5, 10, 100]), cfg_val!([0, 5, 7, 10])]);
+  assert_err_contains(stepped_arr.compile().validate(&cfg_val!([0, 5, 7, 10])), "not a multiple of 5");
+
+  // Direct construction with non-positive / non-finite multiple_of fails closed.
+  let bad_int_step = SchemaType::integer().multiple_of_i64(0);
+  let bad_num_step = SchemaType::number().multiple_of_f64(-0.5);
+  let nan_num_step = SchemaType::number().multiple_of_f64(f64::NAN);
+  assert_compiled_parity(&bad_int_step, &[cfg_val!(0)]);
+  assert_compiled_parity(&bad_num_step, &[cfg_val!(0.0)]);
+  assert_compiled_parity(&nan_num_step, &[cfg_val!(0.0)]);
+  assert_err_contains(bad_int_step.compile().validate(&cfg_val!(0)), "invalid multipleOf");
+  assert_err_contains(bad_num_step.compile().validate(&cfg_val!(0.0)), "invalid multipleOf");
+  assert_err_contains(nan_num_step.compile().validate(&cfg_val!(0.0)), "invalid multipleOf");
+
+  // 3. Object & Map minProperties / maxProperties at exact boundaries (min-1, min, max, max+1).
+  let obj_bounded = SchemaType::object().optional_field("a", SchemaType::integer()).optional_field("b", SchemaType::integer()).lenient().min_properties(1).max_properties(3).build();
+  let obj_cases = [
+    cfg_val!({}),                                         // min - 1 (0)
+    cfg_val!({ "a" => 1 }),                               // min (1)
+    cfg_val!({ "a" => 1, "b" => 2, "c" => 3 }),           // max (3)
+    cfg_val!({ "a" => 1, "b" => 2, "c" => 3, "d" => 4 }), // max + 1 (4)
+  ];
+  assert_compiled_parity(&obj_bounded, &obj_cases);
+  assert_err_contains(obj_bounded.compile().validate(&obj_cases[0]), "fewer than 1 properties");
+  assert!(obj_bounded.compile().validate(&obj_cases[1]).is_ok());
+  assert!(obj_bounded.compile().validate(&obj_cases[2]).is_ok());
+  assert_err_contains(obj_bounded.compile().validate(&obj_cases[3]), "more than 3 properties");
+
+  let map_bounded = SchemaType::map(SchemaType::integer()).min_properties(2).max_properties(3);
+  let map_cases = [
+    cfg_val!({ "a" => 1 }),                               // min - 1 (1)
+    cfg_val!({ "a" => 1, "b" => 2 }),                     // min (2)
+    cfg_val!({ "a" => 1, "b" => 2, "c" => 3 }),           // max (3)
+    cfg_val!({ "a" => 1, "b" => 2, "c" => 3, "d" => 4 }), // max + 1 (4)
+  ];
+  assert_compiled_parity(&map_bounded, &map_cases);
+  assert_err_contains(map_bounded.compile().validate(&map_cases[0]), "fewer than 2 properties");
+  assert!(map_bounded.compile().validate(&map_cases[1]).is_ok());
+  assert!(map_bounded.compile().validate(&map_cases[2]).is_ok());
+  assert_err_contains(map_bounded.compile().validate(&map_cases[3]), "more than 3 properties");
+
+  // Postcard round-trip for all new constraint fields.
+  for s in [&num_tenth, &int_step, &obj_bounded, &map_bounded] {
+    let bytes = postcard::to_allocvec(s).unwrap();
+    let decoded: SchemaType = postcard::from_bytes(&bytes).unwrap();
+    assert_eq!(&decoded, s);
+  }
+
+  // 4. JSON Schema Draft 2020-12 export + import round-trip and invalid import rejection.
+  #[cfg(feature = "json-schema-import")]
+  {
+    for s in [&num_tenth, &num_nickels, &int_step, &obj_bounded, &map_bounded] {
+      let exported = s.to_json_schema(Some("Bounded"), None);
+      let imported = SchemaType::from_json_schema(&exported).unwrap();
+      assert_eq!(&imported, s);
+    }
+
+    assert_import_err(&cfg_val!({ "type" => "number", "multipleOf" => 0 }), "$.multipleOf", "invalid multipleOf");
+    assert_import_err(&cfg_val!({ "type" => "number", "multipleOf" => -5 }), "$.multipleOf", "invalid multipleOf");
+    assert_import_err(&cfg_val!({ "type" => "number", "multipleOf" => f64::NAN }), "$.multipleOf", "expected finite number");
+    assert_import_err(&cfg_val!({ "type" => "number", "multipleOf" => f64::INFINITY }), "$.multipleOf", "expected finite number");
+    assert_import_err(&cfg_val!({ "type" => "integer", "multipleOf" => 0 }), "$.multipleOf", "invalid multipleOf");
+    assert_import_err(&cfg_val!({ "type" => "integer", "multipleOf" => -2 }), "$.multipleOf", "invalid multipleOf");
+    assert_import_err(&cfg_val!({ "type" => "integer", "multipleOf" => 1.5 }), "$.multipleOf", "invalid integer bound");
+    assert_import_err(&cfg_val!({ "type" => "object", "properties" => {}, "minProperties" => -1 }), "$.minProperties", "invalid non-negative bound");
+    assert_import_err(&cfg_val!({ "type" => "object", "properties" => {}, "maxProperties" => -1 }), "$.maxProperties", "invalid non-negative bound");
+    assert_import_err(&cfg_val!({ "type" => "object", "properties" => {}, "minProperties" => 1.5 }), "$.minProperties", "invalid integer bound");
+    assert_import_err(&cfg_val!({ "type" => "object", "properties" => {}, "minProperties" => 4, "maxProperties" => 2 }), "$", "minProperties 4 exceeds maxProperties 2");
+    assert_import_err(&cfg_val!({ "type" => "object", "additionalProperties" => { "type" => "string" }, "minProperties" => 3, "maxProperties" => 1 }), "$", "minProperties 3 exceeds maxProperties 1");
+    assert_import_err(&cfg_val!({ "type" => "string", "multipleOf" => 2 }), "$.multipleOf", "unsupported \"multipleOf\" keyword on string");
+    assert_import_err(&cfg_val!({ "type" => "array", "items" => { "type" => "string" }, "minProperties" => 1 }), "$.minProperties", "unsupported \"minProperties\" keyword on array");
+  }
+}
+
+#[test]
+fn inline_to_heap_spill_thresholds_8_vs_9_and_64_vs_65() {
+  // 1. SmallStrTable 8 vs 9 boundary in tagged unions (detect_tag) and JSON Schema import ($ref + required).
+  for count in [8usize, 9] {
+    let variants: Vec<SchemaType> = (0..count).map(|i| SchemaType::object().required_field("kind", SchemaType::one_of([format!("k{i}")])).required_field("v", SchemaType::integer()).build()).collect();
+    let union = SchemaType::union(variants);
+    let cases = [
+      cfg_val!({ "kind" => "k0", "v" => 1 }),
+      cfg_val!({ "kind" => format!("k{}", count - 1), "v" => 2 }),
+      cfg_val!({ "kind" => "missing", "v" => 3 }),
+      cfg_val!({ "kind" => format!("k{}", count - 1), "v" => "bad" }),
+    ];
+    assert_compiled_parity(&union, &cases);
+    assert!(union.compile().validate(&cases[1]).is_ok());
+    assert_err_contains(union.compile().validate(&cases[2]), "no union variant matched");
+  }
+
+  #[cfg(feature = "json-schema-import")]
+  for count in [8usize, 9] {
+    let mut defs = Vec::with_capacity(count);
+    let mut props = Vec::with_capacity(count);
+    let mut required = Vec::with_capacity(count);
+    for i in 0..count {
+      defs.push((format!("D{i}"), cfg_val!({ "type" => "integer", "minimum" => i as i64 })));
+      props.push((format!("f{i}"), cfg_val!({ "$ref" => format!("#/$defs/D{i}") })));
+      required.push(cfg_val!(format!("f{i}")));
+    }
+    let doc = cfg_val!({
+      "type" => "object",
+      "$defs" => ConfigValue::object(defs),
+      "properties" => ConfigValue::object(props),
+      "required" => ConfigValue::Array(required),
+      "additionalProperties" => false,
+    });
+    let imported = SchemaType::from_json_schema(&doc).unwrap();
+    let SchemaType::Object { fields, .. } = &imported else { panic!("expected Object") };
+    assert_eq!(fields.len(), count);
+    assert!(fields.values().all(|f| f.required));
+  }
+
+  // 2. FieldBitSet 64 (InlineBits) vs 65 (SliceBits) exact boundary.
+  for count in [64usize, 65] {
+    let mut b = SchemaType::object();
+    let mut entries = Vec::with_capacity(count);
+    for i in 0..count {
+      let name = format!("f{i:02}");
+      if i == count - 1 {
+        b = b.field_with_default(&name, SchemaType::integer(), cfg_val!(i as i64));
+      } else {
+        b = b.required_field(&name, SchemaType::integer());
+        entries.push((name, cfg_val!(i as i64)));
+      }
+    }
+    let schema = b.build();
+    let valid = ConfigValue::object(entries.clone());
+    let missing_last_req = ConfigValue::object(entries[..entries.len() - 1].to_vec());
+    let mut with_unknown = entries;
+    with_unknown.push(("extra".into(), cfg_val!(1)));
+    assert_compiled_parity(&schema, &[valid.clone(), missing_last_req.clone(), ConfigValue::object(with_unknown.clone())]);
+
+    let resolved = schema.compile().resolve(&valid).unwrap();
+    assert_eq!(resolved.get(&format!("f{:02}", count - 1)), Some(&cfg_val!((count - 1) as i64)));
+    assert_err_contains(schema.compile().validate(&missing_last_req), &format!("missing required field \"f{:02}\"", count - 2));
+    assert_err_contains(schema.compile().validate(&ConfigValue::object(with_unknown)), "unknown field \"extra\"");
   }
 }

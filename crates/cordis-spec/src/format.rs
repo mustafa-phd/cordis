@@ -9,22 +9,15 @@ pub(super) fn check_format(format: StringFormat, s: &str) -> bool {
     StringFormat::Uuid => is_uuid(s.as_bytes()),
     StringFormat::DateTime => is_date_time(s.as_bytes()),
     StringFormat::Date => is_date(s.as_bytes()),
-    StringFormat::Ipv4 => is_ipv4(s),
-    StringFormat::Ipv6 => is_ipv6(s),
+    StringFormat::Ipv4 => s.parse::<Ipv4Addr>().is_ok(),
+    StringFormat::Ipv6 => s.parse::<Ipv6Addr>().is_ok(),
     StringFormat::Hostname => is_hostname(s.as_bytes()),
   }
 }
 
 #[inline]
 fn parse_u16_digits(b: &[u8]) -> Option<u16> {
-  let mut v = 0u16;
-  for &c in b {
-    if !c.is_ascii_digit() {
-      return None;
-    }
-    v = v * 10 + u16::from(c - b'0');
-  }
-  Some(v)
+  b.iter().try_fold(0u16, |v, &c| c.is_ascii_digit().then(|| v * 10 + u16::from(c - b'0')))
 }
 
 #[inline]
@@ -85,49 +78,15 @@ fn is_date_time(b: &[u8]) -> bool {
 }
 
 fn is_uuid(b: &[u8]) -> bool {
-  if b.len() != 36 {
-    return false;
-  }
-  for (i, &c) in b.iter().enumerate() {
-    if matches!(i, 8 | 13 | 18 | 23) {
-      if c != b'-' {
-        return false;
-      }
-    } else if !c.is_ascii_hexdigit() {
-      return false;
-    }
-  }
-  true
-}
-
-#[inline]
-fn is_ipv4(s: &str) -> bool {
-  s.parse::<Ipv4Addr>().is_ok()
-}
-
-#[inline]
-fn is_ipv6(s: &str) -> bool {
-  s.parse::<Ipv6Addr>().is_ok()
+  b.len() == 36 && b.iter().enumerate().all(|(i, &c)| if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_hexdigit() })
 }
 
 fn is_hostname(b: &[u8]) -> bool {
-  if b.is_empty() || b.len() > 253 {
-    return false;
-  }
-  let mut label_start = 0usize;
-  for (i, &c) in b.iter().enumerate() {
-    if c == b'.' {
-      let label = &b[label_start..i];
-      if label.is_empty() || label.len() > 63 || !label[0].is_ascii_alphanumeric() || !label[label.len() - 1].is_ascii_alphanumeric() {
-        return false;
-      }
-      label_start = i + 1;
-    } else if !(c.is_ascii_alphanumeric() || c == b'-') {
-      return false;
-    }
-  }
-  let last = &b[label_start..];
-  !last.is_empty() && last.len() <= 63 && last[0].is_ascii_alphanumeric() && last[last.len() - 1].is_ascii_alphanumeric()
+  !b.is_empty()
+    && b.len() <= 253
+    && b
+      .split(|&c| c == b'.')
+      .all(|l| !l.is_empty() && l.len() <= 63 && l[0].is_ascii_alphanumeric() && l[l.len() - 1].is_ascii_alphanumeric() && l.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'-'))
 }
 
 fn is_email(b: &[u8]) -> bool {
