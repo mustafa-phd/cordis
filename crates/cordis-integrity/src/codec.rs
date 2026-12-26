@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 use core::fmt;
 use serde::Serialize;
-use serde::de::{self, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
+use serde::de::{self, Deserialize, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
 
 pub const DEFAULT_MAX_POSTCARD_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_POSTCARD_DEPTH: usize = 128;
@@ -49,6 +49,25 @@ impl_display_error!(PostcardDecodeError, |s, f| match s {
 impl From<postcard::Error> for PostcardDecodeError {
   fn from(e: postcard::Error) -> Self {
     Self::Postcard(e)
+  }
+}
+
+impl PostcardDecodeError {
+  #[inline]
+  pub(crate) fn into_postcard_decode_error(self) -> postcard::Error {
+    match self {
+      Self::Postcard(err) => err,
+      _ => postcard::Error::DeserializeBadEncoding,
+    }
+  }
+
+  #[inline]
+  pub(crate) fn into_postcard_encode_error(self) -> postcard::Error {
+    match self {
+      Self::Postcard(err) => err,
+      Self::PayloadTooLarge { .. } => postcard::Error::SerializeBufferFull,
+      _ => postcard::Error::SerdeSerCustom,
+    }
   }
 }
 
@@ -99,13 +118,141 @@ pub fn encode_postcard<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, post
   postcard::to_allocvec(value)
 }
 
+/// Encodes `value` into a caller-supplied `buf` using `postcard`, enforcing `max_bytes`.
+/// Clears `buf` before encoding and on error.
+#[inline]
+pub fn encode_postcard_into_bounded<T: Serialize + ?Sized>(value: &T, buf: &mut Vec<u8>, max_bytes: usize) -> Result<(), PostcardDecodeError> {
+  buf.clear();
+  let mut overflow_size = None;
+  let flavor = BoundedMutVec { buf, limit: max_bytes, overflow_size: &mut overflow_size };
+  match postcard::serialize_with_flavor(value, flavor) {
+    Ok(()) => Ok(()),
+    Err(postcard::Error::SerializeBufferFull) => {
+      buf.clear();
+      if let Some(actual) = overflow_size { Err(PostcardDecodeError::PayloadTooLarge { actual, max: max_bytes }) } else { Err(PostcardDecodeError::Postcard(postcard::Error::SerializeBufferFull)) }
+    }
+    Err(err) => {
+      buf.clear();
+      Err(PostcardDecodeError::Postcard(err))
+    }
+  }
+}
+
 #[inline]
 pub fn encode_postcard_bounded<T: Serialize + ?Sized>(value: &T, max_bytes: usize) -> Result<Vec<u8>, PostcardDecodeError> {
   let mut buf = Vec::with_capacity(256usize.min(max_bytes));
+  encode_postcard_into_bounded(value, &mut buf, max_bytes)?;
+  Ok(buf)
+}
+
+const STACK_ENCODE_CAP: usize = 128;
+
+enum StackOrVecBuf {
+  Stack { buf: [u8; STACK_ENCODE_CAP], len: usize },
+  Heap(Vec<u8>),
+}
+
+impl StackOrVecBuf {
+  #[inline]
+  const fn new() -> Self {
+    Self::Stack { buf: [0u8; STACK_ENCODE_CAP], len: 0 }
+  }
+
+  #[inline]
+  fn len(&self) -> usize {
+    match self {
+      Self::Stack { len, .. } => *len,
+      Self::Heap(v) => v.len(),
+    }
+  }
+
+  #[inline]
+  fn as_slice(&self) -> &[u8] {
+    match self {
+      Self::Stack { buf, len } => &buf[..*len],
+      Self::Heap(v) => v.as_slice(),
+    }
+  }
+
+  #[cold]
+  fn spill(&mut self, needed: usize) -> &mut Vec<u8> {
+    if let Self::Stack { buf, len } = self {
+      let mut v = Vec::with_capacity(needed.max(STACK_ENCODE_CAP * 2));
+      v.extend_from_slice(&buf[..*len]);
+      *self = Self::Heap(v);
+    }
+    match self {
+      Self::Heap(v) => v,
+      Self::Stack { .. } => unreachable!(),
+    }
+  }
+}
+
+struct StackOrVecFlavor<'a> {
+  buf: &'a mut StackOrVecBuf,
+  limit: usize,
+  overflow_size: &'a mut Option<usize>,
+}
+
+impl postcard::ser_flavors::Flavor for StackOrVecFlavor<'_> {
+  type Output = ();
+
+  #[inline]
+  fn try_push(&mut self, data: u8) -> Result<(), postcard::Error> {
+    let next_len = self.buf.len().saturating_add(1);
+    if next_len > self.limit {
+      *self.overflow_size = Some(next_len);
+      return Err(postcard::Error::SerializeBufferFull);
+    }
+    match self.buf {
+      StackOrVecBuf::Stack { buf, len } if *len < STACK_ENCODE_CAP => {
+        buf[*len] = data;
+        *len += 1;
+      }
+      StackOrVecBuf::Stack { .. } => {
+        self.buf.spill(next_len).push(data);
+      }
+      StackOrVecBuf::Heap(v) => v.push(data),
+    }
+    Ok(())
+  }
+
+  #[inline]
+  fn try_extend(&mut self, data: &[u8]) -> Result<(), postcard::Error> {
+    let next_len = self.buf.len().saturating_add(data.len());
+    if next_len > self.limit {
+      *self.overflow_size = Some(next_len);
+      return Err(postcard::Error::SerializeBufferFull);
+    }
+    match self.buf {
+      StackOrVecBuf::Stack { buf, len } if data.len() <= STACK_ENCODE_CAP - *len => {
+        let end = *len + data.len();
+        buf[*len..end].copy_from_slice(data);
+        *len = end;
+      }
+      StackOrVecBuf::Stack { .. } => {
+        self.buf.spill(next_len).extend_from_slice(data);
+      }
+      StackOrVecBuf::Heap(v) => v.extend_from_slice(data),
+    }
+    Ok(())
+  }
+
+  #[inline]
+  fn finalize(self) -> Result<Self::Output, postcard::Error> {
+    Ok(())
+  }
+}
+
+/// Encodes `value` into a temporary stack buffer (spilling to heap if > 128 bytes)
+/// bounded by `max_bytes`, then invokes `f` with the encoded byte slice.
+#[inline]
+pub fn with_encoded_postcard_bounded<T: Serialize + ?Sized, R>(value: &T, max_bytes: usize, f: impl FnOnce(&[u8]) -> R) -> Result<R, PostcardDecodeError> {
+  let mut buf = StackOrVecBuf::new();
   let mut overflow_size = None;
-  let flavor = BoundedMutVec { buf: &mut buf, limit: max_bytes, overflow_size: &mut overflow_size };
+  let flavor = StackOrVecFlavor { buf: &mut buf, limit: max_bytes, overflow_size: &mut overflow_size };
   match postcard::serialize_with_flavor(value, flavor) {
-    Ok(()) => Ok(buf),
+    Ok(()) => Ok(f(buf.as_slice())),
     Err(postcard::Error::SerializeBufferFull) => {
       if let Some(actual) = overflow_size {
         Err(PostcardDecodeError::PayloadTooLarge { actual, max: max_bytes })
@@ -116,26 +263,28 @@ pub fn encode_postcard_bounded<T: Serialize + ?Sized>(value: &T, max_bytes: usiz
     Err(err) => Err(PostcardDecodeError::Postcard(err)),
   }
 }
+
 #[inline]
 pub fn decode_postcard<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, postcard::Error> {
-  decode_postcard_bounded(bytes).map_err(|e| match e {
-    PostcardDecodeError::Postcard(err) => err,
-    _ => postcard::Error::DeserializeBadEncoding,
-  })
+  decode_postcard_bounded(bytes).map_err(PostcardDecodeError::into_postcard_decode_error)
 }
+
 #[inline]
 pub fn decode_postcard_bounded<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, PostcardDecodeError> {
   decode_postcard_with_limits(bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH)
 }
-pub(crate) fn decode_postcard_prefix_with_limits<T: DeserializeOwned>(bytes: &[u8], max_depth: usize) -> Result<(T, &[u8]), PostcardDecodeError> {
+
+/// Decodes a `postcard` prefix with bounded nesting depth, returning `(value, remaining_bytes)`.
+pub fn decode_postcard_prefix_with_limits<'de, T: Deserialize<'de>>(bytes: &'de [u8], max_depth: usize) -> Result<(T, &'de [u8]), PostcardDecodeError> {
   let mut inner = postcard::Deserializer::from_bytes(bytes);
-  let st = DepthState(Cell::new(max_depth), Cell::new(false));
-  let val = T::deserialize(DepthWrap(&mut inner, &st)).map_err(|e| if st.1.get() { PostcardDecodeError::DepthExceeded { max: max_depth } } else { e.into() })?;
+  let st = DepthState::new(max_depth);
+  let val = T::deserialize(DepthWrap::new(&mut inner, &st)).map_err(|e| if st.exceeded() { PostcardDecodeError::DepthExceeded { max: max_depth } } else { e.into() })?;
   let rem = inner.finalize()?;
   Ok((val, rem))
 }
 
-pub fn decode_postcard_with_limits<T: DeserializeOwned>(bytes: &[u8], max_bytes: usize, max_depth: usize) -> Result<T, PostcardDecodeError> {
+/// Decodes a borrowed `postcard` payload enforcing `max_bytes`, `max_depth`, and zero trailing bytes.
+pub fn decode_postcard_borrowed_with_limits<'de, T: Deserialize<'de>>(bytes: &'de [u8], max_bytes: usize, max_depth: usize) -> Result<T, PostcardDecodeError> {
   if bytes.len() > max_bytes {
     return Err(PostcardDecodeError::PayloadTooLarge { actual: bytes.len(), max: max_bytes });
   }
@@ -146,16 +295,45 @@ pub fn decode_postcard_with_limits<T: DeserializeOwned>(bytes: &[u8], max_bytes:
   Ok(val)
 }
 
-struct DepthState(Cell<usize>, Cell<bool>);
+#[inline]
+pub fn decode_postcard_with_limits<T: DeserializeOwned>(bytes: &[u8], max_bytes: usize, max_depth: usize) -> Result<T, PostcardDecodeError> {
+  decode_postcard_borrowed_with_limits(bytes, max_bytes, max_depth)
+}
+
+/// Shared nesting-depth budget tracked across a [`DepthWrap`] deserialization tree.
+pub struct DepthState(Cell<usize>, Cell<bool>);
+
 struct DepthGuard<'a>(&'a DepthState);
-struct DepthWrap<'a, T>(T, &'a DepthState);
+
+/// Zero-overhead Serde adapter that enforces a [`DepthState`] nesting budget on any `Deserializer`.
+pub struct DepthWrap<'a, T>(T, &'a DepthState);
+
 impl Drop for DepthGuard<'_> {
   #[inline]
   fn drop(&mut self) {
     self.0.0.set(self.0.0.get() + 1);
   }
 }
+
 impl DepthState {
+  /// Creates a new [`DepthState`] allowing up to `max_depth` nested containers.
+  #[inline]
+  pub const fn new(max_depth: usize) -> Self {
+    Self(Cell::new(max_depth), Cell::new(false))
+  }
+
+  /// Returns `true` if deserialization tripped the nesting depth limit.
+  #[inline]
+  pub fn exceeded(&self) -> bool {
+    self.1.get()
+  }
+
+  /// Returns the remaining nesting depth budget.
+  #[inline]
+  pub fn remaining(&self) -> usize {
+    self.0.get()
+  }
+
   #[inline]
   fn enter<E: de::Error>(&self) -> Result<DepthGuard<'_>, E> {
     let rem = self.0.get();
@@ -165,6 +343,20 @@ impl DepthState {
     }
     self.0.set(rem - 1);
     Ok(DepthGuard(self))
+  }
+}
+
+impl<'a, T> DepthWrap<'a, T> {
+  /// Wraps a Serde `Deserializer` (or seed/visitor) with the given [`DepthState`].
+  #[inline]
+  pub const fn new(inner: T, state: &'a DepthState) -> Self {
+    Self(inner, state)
+  }
+
+  /// Unwraps the inner value.
+  #[inline]
+  pub fn into_inner(self) -> T {
+    self.0
   }
 }
 
@@ -289,18 +481,23 @@ pub(crate) fn encoded_postcard_len<T: Serialize + ?Sized>(value: &T) -> Result<u
   postcard::serialize_with_flavor(value, SizeCountFlavor(0))
 }
 
-#[cfg(any(feature = "ledger", feature = "pqc"))]
+/// Error returned when decoding a canonical unsigned LEB128 varint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VarintErr {
+pub enum VarintError {
   Eof,
   Overflow,
   NonCanonical,
 }
+impl_display_error!(VarintError, |s, f| match s {
+  Self::Eof => f.write_str("unexpected end of input while decoding varint"),
+  Self::Overflow => f.write_str("varint overflow"),
+  Self::NonCanonical => f.write_str("non-canonical varint encoding"),
+});
 
-#[cfg(any(feature = "ledger", feature = "pqc"))]
+/// Decodes a canonical unsigned LEB128 `u64` varint, rejecting overlong encodings and overflow.
 #[inline]
-pub(crate) fn read_varint_u64(bytes: &[u8]) -> Result<(u64, &[u8]), VarintErr> {
-  let (&first, rest) = bytes.split_first().ok_or(VarintErr::Eof)?;
+pub fn read_varint_u64(bytes: &[u8]) -> Result<(u64, &[u8]), VarintError> {
+  let (&first, rest) = bytes.split_first().ok_or(VarintError::Eof)?;
   if first < 0x80 {
     return Ok((first as u64, rest));
   }
@@ -309,17 +506,17 @@ pub(crate) fn read_varint_u64(bytes: &[u8]) -> Result<(u64, &[u8]), VarintErr> {
   for (i, &b) in rest.iter().enumerate() {
     if i == 8 {
       if b > 1 {
-        return Err(VarintErr::Overflow);
+        return Err(VarintError::Overflow);
       }
       if b == 0 {
-        return Err(VarintErr::NonCanonical);
+        return Err(VarintError::NonCanonical);
       }
       val |= (b as u64) << 63;
       return Ok((val, &rest[9..]));
     }
     if b < 0x80 {
       if b == 0 {
-        return Err(VarintErr::NonCanonical);
+        return Err(VarintError::NonCanonical);
       }
       val |= (b as u64) << shift;
       return Ok((val, &rest[i + 1..]));
@@ -327,7 +524,25 @@ pub(crate) fn read_varint_u64(bytes: &[u8]) -> Result<(u64, &[u8]), VarintErr> {
     val |= ((b & 0x7F) as u64) << shift;
     shift += 7;
   }
-  Err(VarintErr::Eof)
+  Err(VarintError::Eof)
+}
+
+/// Appends a canonical unsigned LEB128 `u64` varint to `out`.
+#[inline]
+pub fn write_varint_u64(out: &mut Vec<u8>, mut value: u64) {
+  if value < 0x80 {
+    out.push(value as u8);
+    return;
+  }
+  let mut buf = [0u8; 10];
+  let mut i = 0usize;
+  while value >= 0x80 {
+    buf[i] = (value as u8) | 0x80;
+    value >>= 7;
+    i += 1;
+  }
+  buf[i] = value as u8;
+  out.extend_from_slice(&buf[..=i]);
 }
 
 #[cfg(any(feature = "ledger", feature = "pqc"))]
@@ -360,11 +575,11 @@ impl<'a, 'b> WireReader<'a, 'b> {
   }
 
   #[inline]
-  fn map_varint_err(&self, err: VarintErr) -> crate::error::IntegrityError {
+  fn map_varint_err(&self, err: VarintError) -> crate::error::IntegrityError {
     match err {
-      VarintErr::NonCanonical => crate::error::IntegrityError::Serialization(alloc::format!("failed to decode {}: non-canonical varint encoding", self.label)),
-      VarintErr::Eof => self.eof(),
-      VarintErr::Overflow => crate::error::IntegrityError::Serialization(alloc::format!("failed to decode {}: varint overflow", self.label)),
+      VarintError::NonCanonical => crate::error::IntegrityError::Serialization(alloc::format!("failed to decode {}: non-canonical varint encoding", self.label)),
+      VarintError::Eof => self.eof(),
+      VarintError::Overflow => crate::error::IntegrityError::Serialization(alloc::format!("failed to decode {}: varint overflow", self.label)),
     }
   }
 

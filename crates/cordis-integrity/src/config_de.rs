@@ -1,12 +1,13 @@
 //! `#![no_std]` + `alloc` generic bounded-depth Serde `Deserializer` for config value trees.
 
 use alloc::borrow::Cow;
-use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
 use serde::de::{self, Deserialize, DeserializeSeed, EnumAccess, IntoDeserializer, MapAccess, SeqAccess, VariantAccess, Visitor};
+
+use crate::inline_map::InlineMap;
 
 /// Borrowed scalar or container view of a configuration tree node.
 pub enum ConfigNodeKind<'a> {
@@ -79,13 +80,17 @@ pub fn deserialize_config_node<'de, N: ConfigNode<'de>, T: Deserialize<'de>>(roo
 }
 
 #[inline]
-fn next_depth(depth: usize, max_depth: usize) -> Result<usize, ConfigDecodeError> {
-  if depth >= max_depth { Err(ConfigDecodeError::DepthExceeded { max: max_depth }) } else { Ok(depth + 1) }
+fn child_deserializer<N>(node: N, options: ConfigDecodeOptions, depth: usize) -> Result<ConfigNodeDeserializer<N>, ConfigDecodeError> {
+  if depth >= options.max_depth {
+    return Err(ConfigDecodeError::DepthExceeded { max: options.max_depth });
+  }
+  Ok(ConfigNodeDeserializer { node, options, depth: depth + 1 })
 }
 
 #[inline]
-fn child_deserializer<N>(node: N, options: ConfigDecodeOptions, depth: usize) -> Result<ConfigNodeDeserializer<N>, ConfigDecodeError> {
-  Ok(ConfigNodeDeserializer { node, options, depth: next_depth(depth, options.max_depth)? })
+fn deserialize_next_map_value<'de, N: ConfigNode<'de>, V: DeserializeSeed<'de>>(next_val: &mut Option<N>, options: ConfigDecodeOptions, depth: usize, seed: V) -> Result<V::Value, ConfigDecodeError> {
+  let node = next_val.take().ok_or_else(|| ConfigDecodeError::Message("missing map value".into()))?;
+  seed.deserialize(child_deserializer(node, options, depth)?)
 }
 
 fn check_depth<'de, N: ConfigNode<'de>>(node: N, depth: usize, max_depth: usize) -> Result<(), ConfigDecodeError> {
@@ -184,7 +189,7 @@ impl<'de, N: ConfigNode<'de>> de::Deserializer<'de> for ConfigNodeDeserializer<N
           return visitor.visit_map(DirectMapAccess { node: self.node, index: 0, len, next_val: None, options: self.options, depth: self.depth });
         }
         let mut out: Vec<(Cow<'de, str>, N)> = Vec::with_capacity(len);
-        let mut idx_by_key: BTreeMap<Cow<'de, str>, usize> = BTreeMap::new();
+        let mut idx_by_key: InlineMap<Cow<'de, str>, usize, 16> = InlineMap::new();
         for i in 0..len {
           let Some((k, v)) = self.node.object_get(i) else { continue };
           let key = normalize_config_key(k);
@@ -322,8 +327,7 @@ impl<'de, N: ConfigNode<'de>> MapAccess<'de> for DirectMapAccess<N> {
 
   #[inline]
   fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
-    let node = self.next_val.take().ok_or_else(|| ConfigDecodeError::Message("missing map value".into()))?;
-    seed.deserialize(child_deserializer(node, self.options, self.depth)?)
+    deserialize_next_map_value(&mut self.next_val, self.options, self.depth, seed)
   }
 
   #[inline]
@@ -364,8 +368,18 @@ impl<'de, N: ConfigNode<'de>> MapAccess<'de> for NormalizedMapAccess<'de, N> {
 
   #[inline]
   fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
-    let node = self.next_val.take().ok_or_else(|| ConfigDecodeError::Message("missing map value".into()))?;
-    seed.deserialize(child_deserializer(node, self.options, self.depth)?)
+    deserialize_next_map_value(&mut self.next_val, self.options, self.depth, seed)
+  }
+
+  #[inline]
+  fn next_entry_seed<K: DeserializeSeed<'de>, V: DeserializeSeed<'de>>(&mut self, kseed: K, vseed: V) -> Result<Option<(K::Value, V::Value)>, Self::Error> {
+    let Some((k, node)) = self.entries.next() else {
+      return Ok(None);
+    };
+    let key_de: de::value::CowStrDeserializer<'de, ConfigDecodeError> = IntoDeserializer::into_deserializer(k);
+    let key = kseed.deserialize(key_de)?;
+    let val = vseed.deserialize(child_deserializer(node, self.options, self.depth)?)?;
+    Ok(Some((key, val)))
   }
 
   #[inline]
