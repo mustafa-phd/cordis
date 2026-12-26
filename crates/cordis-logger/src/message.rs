@@ -67,14 +67,16 @@ impl Clone for Bindings {
   }
 }
 impl Bindings {
-  pub fn from_parent(parent: BindingsArc) -> Self {
-    if parent.is_empty() {
+  fn from_flat(flat: Vec<(String, LogValue)>) -> Self {
+    if flat.is_empty() {
       Self::default()
     } else {
-      let flat: FlatBindingsArc = Arc::new(parent.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
       let len = flat.len();
-      Self { parent: Some(flat), overlay: Vec::new(), len: AtomicUsize::new(len) }
+      Self { parent: Some(Arc::new(flat)), overlay: Vec::new(), len: AtomicUsize::new(len) }
     }
+  }
+  pub fn from_parent(parent: BindingsArc) -> Self {
+    Self::from_flat(parent.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
   }
   #[inline]
   fn set_flat_parent(&mut self, flat: Option<&FlatBindingsArc>, len: usize) {
@@ -225,13 +227,7 @@ impl PartialEq for Bindings {
 }
 impl From<BTreeMap<String, LogValue>> for Bindings {
   fn from(map: BTreeMap<String, LogValue>) -> Self {
-    if map.is_empty() {
-      Self::default()
-    } else {
-      let flat: FlatBindingsArc = Arc::new(map.into_iter().collect());
-      let len = flat.len();
-      Self { parent: Some(flat), overlay: Vec::new(), len: AtomicUsize::new(len) }
-    }
+    Self::from_flat(map.into_iter().collect())
   }
 }
 impl From<BindingsArc> for Bindings {
@@ -292,18 +288,10 @@ impl Message {
     let ctx = SpanContext::new(self.trace_id?, self.span_id?, self.trace_flags);
     ctx.is_valid().then_some(ctx)
   }
-  #[inline]
-  pub(crate) fn has_invalid_trace_fields(&self) -> bool {
-    (self.trace_id.is_some() || self.span_id.is_some() || self.trace_flags != 0) && self.valid_span_context().is_none()
-  }
   pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-    if self.has_invalid_trace_fields() {
-      let mut sanitized = self.clone();
-      (sanitized.trace_id, sanitized.span_id, sanitized.trace_flags) = (None, None, 0);
-      cordis_integrity::codec::encode_postcard(&sanitized)
-    } else {
-      cordis_integrity::codec::encode_postcard(self)
-    }
+    let mut out = Vec::with_capacity(128);
+    crate::format::encode_message_postcard_into(&mut out, self);
+    Ok(out)
   }
   pub fn from_postcard(bytes: &[u8]) -> Result<Self, PostcardDecodeError> {
     cordis_integrity::codec::decode_postcard_bounded(bytes)

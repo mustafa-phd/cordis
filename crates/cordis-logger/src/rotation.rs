@@ -205,6 +205,7 @@ mod file {
     last_stamp_len: usize,
     seq: u64,
     archives: Option<VecDeque<CachedArchive>>,
+    cand_buf: String,
   }
   impl FileState {
     fn open_new(path: &Path, cadence: Cadence) -> io::Result<Self> {
@@ -215,6 +216,7 @@ mod file {
       let file_name = path.file_name().ok_or_else(bad)?;
       let file_name_str = file_name.to_str().ok_or_else(bad)?.to_owned();
       let dir = create_dir_all_nofollow(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")), true)?;
+      let cand_buf = String::with_capacity(file_name_str.len() + 26);
       let mut state = Self {
         dir,
         file_name: file_name.to_os_string(),
@@ -228,6 +230,7 @@ mod file {
         last_stamp_len: 0,
         seq: 0,
         archives: None,
+        cand_buf,
       };
       state.open_in_dir(None)?;
       Ok(state)
@@ -248,7 +251,7 @@ mod file {
       }
       crossed
     }
-    fn archive_active_file(&mut self, archive_bucket: u64) -> io::Result<Option<(String, [u8; 16], u64)>> {
+    fn archive_active_file(&mut self, archive_bucket: u64) -> io::Result<Option<(OsString, [u8; 16], u64)>> {
       match self.dir.symlink_metadata(&self.file_name) {
         Ok(m) if m.file_type().is_symlink() => return Err(invalid("symlinked log file")),
         Ok(m) if !m.is_file() => return Err(invalid("log path is not a regular file")),
@@ -262,8 +265,9 @@ mod file {
       let stamp = std::str::from_utf8(&stamp_bytes[..stamp_len]).map_err(|_| invalid("invalid archive date"))?;
       let next_seq = |s: u64| s.checked_add(1).ok_or_else(|| invalid("archive sequence overflow"));
       let (mut seq, mut scanned) = (if same_bucket { next_seq(self.seq)? } else { 1 }, false);
-      let mut cand = format!("{}.{stamp}.", self.file_name_str);
-      let prefix_len = cand.len();
+      self.cand_buf.clear();
+      let _ = write!(self.cand_buf, "{}.{stamp}.", self.file_name_str);
+      let prefix_len = self.cand_buf.len();
       let advance_seq = |dir: &CapDir, base: &str, stamp_bytes: &[u8; 16], seq: u64, scanned: &mut bool| -> io::Result<u64> {
         if !*scanned {
           *scanned = true;
@@ -274,28 +278,30 @@ mod file {
         }
       };
       loop {
-        cand.truncate(prefix_len);
-        let _ = write!(cand, "{seq:06}");
-        match self.dir.hard_link(&self.file_name, &self.dir, &cand) {
+        self.cand_buf.truncate(prefix_len);
+        let _ = write!(self.cand_buf, "{seq:06}");
+        match self.dir.hard_link(&self.file_name, &self.dir, &self.cand_buf) {
           Ok(()) => {
-            if self.dir.symlink_metadata(&cand).is_ok_and(|m| m.file_type().is_symlink() || !m.is_file()) {
-              let _ = self.dir.remove_file(&cand);
+            if self.dir.symlink_metadata(&self.cand_buf).is_ok_and(|m| m.file_type().is_symlink() || !m.is_file()) {
+              let _ = self.dir.remove_file(&self.cand_buf);
               return Err(invalid("symlinked log file"));
             }
             if let Err(e) = self.dir.remove_file(&self.file_name)
               && e.kind() != io::ErrorKind::NotFound
             {
-              let _ = self.dir.remove_file(&cand);
+              let _ = self.dir.remove_file(&self.cand_buf);
               return Err(e);
             }
+            let cand = OsString::from(&self.cand_buf);
             (self.last_archive_bucket, self.last_stamp_bytes, self.last_stamp_len, self.seq) = (Some(archive_bucket), stamp_bytes, stamp_len, seq);
             return Ok(Some((cand, stamp_bytes, seq)));
           }
           Err(e) if e.kind() == io::ErrorKind::AlreadyExists => seq = advance_seq(&self.dir, &self.file_name_str, &stamp_bytes, seq, &mut scanned)?,
           Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-          Err(e) if e.kind() == io::ErrorKind::Unsupported => match self.dir.symlink_metadata(&cand) {
+          Err(e) if e.kind() == io::ErrorKind::Unsupported => match self.dir.symlink_metadata(&self.cand_buf) {
             Err(me) if me.kind() == io::ErrorKind::NotFound => {
-              self.dir.rename(&self.file_name, &self.dir, &cand)?;
+              self.dir.rename(&self.file_name, &self.dir, &self.cand_buf)?;
+              let cand = OsString::from(&self.cand_buf);
               (self.last_archive_bucket, self.last_stamp_bytes, self.last_stamp_len, self.seq) = (Some(archive_bucket), stamp_bytes, stamp_len, seq);
               return Ok(Some((cand, stamp_bytes, seq)));
             }
@@ -330,7 +336,7 @@ mod file {
       if let Some((target, stamp_bytes, seq)) = self.archive_active_file(archive_bucket)?
         && let Some(archives) = self.archives.as_mut()
       {
-        let entry = (stamp_bytes, seq, OsString::from(target));
+        let entry = (stamp_bytes, seq, target);
         let pos = if archives.back().is_none_or(|last| (last.0, last.1) <= (entry.0, entry.1)) {
           archives.len()
         } else {
