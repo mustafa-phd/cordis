@@ -66,7 +66,7 @@ pub use timer::timer_rpc_service;
 
 #[cfg(feature = "bridge-timer")]
 use table::MAX_DURATION_MS;
-#[cfg(any(feature = "bridge-http", feature = "bridge-server", feature = "bridge-ssr", feature = "bridge-timer"))]
+#[cfg(any(feature = "bridge-server", feature = "bridge-ssr", feature = "bridge-timer"))]
 use table::OwnedBridgeEntry;
 use table::{BridgeQuotaReservation, OwnedBridgeTable, StreamWriteOutcome, TaskAbortGuard, postcard_varint_len, register_bridge_cleanup, remove_owned_entry, send_bounded_stream_chunk};
 
@@ -83,4 +83,59 @@ pub fn decode_rpc_bounded<T: serde::de::DeserializeOwned>(bytes: &[u8], max_byte
 #[inline]
 pub(crate) fn decode_rpc_borrowed<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8], max_bytes: usize) -> Result<T, String> {
   crate::wire::codec::decode_bounded_borrowed(bytes, max_bytes).map_err(|e| e.to_string())
+}
+
+#[inline]
+pub(super) fn decode_postcard_str(bytes: &[u8]) -> Option<(&str, &[u8])> {
+  let first = *bytes.first()?;
+  let (len, rest) = if first < 0x80 {
+    (first as usize, &bytes[1..])
+  } else {
+    let mut val = 0usize;
+    let mut shift = 0u32;
+    let mut idx = 0usize;
+    loop {
+      let b = *bytes.get(idx)?;
+      idx += 1;
+      val |= ((b & 0x7f) as usize).checked_shl(shift)?;
+      if b < 0x80 {
+        break (val, &bytes[idx..]);
+      }
+      shift += 7;
+      if shift >= usize::BITS {
+        return None;
+      }
+    }
+  };
+  let (s_bytes, tail) = rest.split_at_checked(len)?;
+  let s = std::str::from_utf8(s_bytes).ok()?;
+  Some((s, tail))
+}
+
+#[inline]
+pub(super) fn encode_rpc_opt_bytes_bounded(val: Option<&[u8]>, max_bytes: usize) -> Result<Vec<u8>, String> {
+  match val {
+    None => {
+      if max_bytes < 1 {
+        return encode_rpc_bounded(&Option::<&[u8]>::None, max_bytes);
+      }
+      Ok(vec![0u8])
+    }
+    Some(bytes) => {
+      let mut len = bytes.len();
+      let total = 1usize.saturating_add(postcard_varint_len(len)).saturating_add(len);
+      if total > max_bytes {
+        return encode_rpc_bounded(&(Some(bytes),), max_bytes);
+      }
+      let mut out = Vec::with_capacity(total);
+      out.push(1u8);
+      while len >= 0x80 {
+        out.push((len as u8 & 0x7f) | 0x80);
+        len >>= 7;
+      }
+      out.push(len as u8);
+      out.extend_from_slice(bytes);
+      Ok(out)
+    }
+  }
 }

@@ -1,5 +1,5 @@
 use super::bindings;
-use super::capability::{CapabilitySource, MAX_HOST_IDENT_BYTES, WasmCapabilitySet};
+use super::capability::{CapabilitySource, MAX_HOST_IDENT_BYTES};
 use super::handle::{WasmPluginHandleSlot, WasmPluginObserver, active_plugin_fiber_depth, with_active_plugin_fiber};
 use super::rpc::{PluginResourceRegistry, UNCACHED_SERVICE_EPOCH, WasmRpcCallerContext, WasmRpcOutput, WasmRpcService};
 #[cfg(feature = "wasi-cloud")]
@@ -9,8 +9,7 @@ use super::wasi_http;
 use super::wire::Wire;
 use crate::abi::{WasmLogLevel, WasmLogSink};
 use crate::error::WasmHostError;
-use crate::limits::WasmResourceLimits;
-use crate::manifest::{WasmWasiPolicy, WasmWasiPreopenMode};
+use crate::manifest::WasmWasiPreopenMode;
 use cordis_core::lock::lock;
 use cordis_core::{Context, Inject};
 use std::collections::HashMap;
@@ -254,20 +253,25 @@ impl Drop for WasmStoreState {
   }
 }
 
+pub(super) struct StoreInstanceContext {
+  pub(super) ctx: Context,
+  pub(super) root_ctx: Context,
+  pub(super) wire: Option<Arc<Wire>>,
+  pub(super) event_delivery: Arc<super::engine::LazyEventDelivery>,
+  pub(super) handle_slot: Option<WasmPluginHandleSlot>,
+  pub(super) resources: Arc<PluginResourceRegistry>,
+  pub(super) aborted: Option<Arc<AtomicBool>>,
+}
+
 impl WasmStoreState {
   pub(super) fn current_memory_bytes(&self) -> usize {
     self.limits.current_memory_bytes
   }
 
-  #[allow(clippy::too_many_arguments)]
-  pub(super) fn new_with_capabilities(
-    plugin_name: Arc<str>, ctx: Context, root_ctx: Context, wire: Option<Arc<Wire>>, inject: Inject, limits: Arc<WasmResourceLimits>, wp: &WasmWasiPolicy, fs_root: Option<Arc<str>>,
-    cap: Arc<WasmCapabilitySet>, capability_source: CapabilitySource, event_delivery: Arc<super::engine::LazyEventDelivery>, observer: Option<WasmPluginObserver>,
-    handle_slot: Option<WasmPluginHandleSlot>, resources: Arc<PluginResourceRegistry>, log_sink: Option<WasmLogSink>, trusted: bool, tick_epoch: Arc<AtomicU64>, aborted: Option<Arc<AtomicBool>>,
-    #[cfg(feature = "wasi-http")] wasi_http: wasi_http::WasiHttpHostState, #[cfg(feature = "wasi-cloud")] kv_store: Option<crate::stores::KvStore>,
-    #[cfg(feature = "wasi-cloud")] variables_store: Option<crate::stores::VariablesStore>,
-  ) -> Result<Self, WasmHostError> {
-    let slot_id = resources.alloc_slot_id();
+  pub(super) fn new(spec: &super::engine::ComponentSpec, inst: StoreInstanceContext) -> Result<Self, WasmHostError> {
+    let wp = &spec.wasi_policy;
+    let limits = &spec.limits;
+    let slot_id = inst.resources.alloc_slot_id();
     let max_buf = wp.max_stdio_buffer_bytes.unwrap_or(limits.effective_max_stdio_buffer_bytes()).min(limits.effective_max_stdio_buffer_bytes());
     let max_line = wp.max_stdio_line_bytes.unwrap_or(limits.effective_max_stdio_line_bytes()).min(limits.effective_max_stdio_line_bytes()).min(max_buf);
     let allow_out = wp.effective_allow_stdout() && max_buf > 0 && max_line > 0;
@@ -323,32 +327,32 @@ impl WasmStoreState {
     let mut wasi_table = wasmtime_wasi::ResourceTable::new();
     wasi_table.set_max_capacity(max_wasi_resources);
     let caller_context = Arc::new(WasmRpcCallerContext {
-      owner_id: Some(ctx.fiber().id()),
-      plugin_name: Some(plugin_name),
-      ctx: Some(ctx.clone()),
-      plugin_handle: handle_slot,
-      capability_source,
-      fs_root,
-      capabilities: Some(cap),
-      limits,
-      trusted,
+      owner_id: Some(inst.ctx.fiber().id()),
+      plugin_name: Some(Arc::clone(&spec.plugin_name)),
+      ctx: Some(inst.ctx.clone()),
+      plugin_handle: inst.handle_slot,
+      capability_source: spec.capability_source,
+      fs_root: spec.fs_root.clone(),
+      capabilities: Some(Arc::clone(&spec.capabilities)),
+      limits: Arc::clone(&spec.limits),
+      trusted: spec.signer.is_some(),
       call_flags: Arc::new(AtomicU16::new(0)),
     });
-    let service_cache_epoch = (resources.service_epoch(), wire.as_ref().map_or(0, |w| w.service_epoch()));
+    let service_cache_epoch = (inst.resources.service_epoch(), inst.wire.as_ref().map_or(0, |w| w.service_epoch()));
     Ok(Self {
       limits: store_limits,
       wasi_ctx: wb.build(),
       wasi_table,
       #[cfg(feature = "wasi-http")]
-      wasi_http,
+      wasi_http: spec.wasi_http.clone(),
       #[cfg(feature = "wasi-http")]
       wasi_http_tasks: wasi_http::WasiHttpTaskTracker::default(),
       #[cfg(feature = "wasi-cloud")]
       wasi_cloud_resources: wasi_cloud::WasiCloudResourceTracker::default(),
       #[cfg(feature = "wasi-cloud")]
-      kv_store,
+      kv_store: spec.kv_store.clone(),
       #[cfg(feature = "wasi-cloud")]
-      variables_store,
+      variables_store: spec.variables_store.clone(),
       stdout_stream,
       stderr_stream,
       stdio_enabled,
@@ -357,24 +361,24 @@ impl WasmStoreState {
       max_payload_bytes,
       max_host_calls,
       host_call_fuel_cost,
-      log_sink,
-      ctx,
-      root_ctx,
-      wire,
-      inject,
+      log_sink: spec.log_sink.clone(),
+      ctx: inst.ctx,
+      root_ctx: inst.root_ctx,
+      wire: inst.wire,
+      inject: spec.inject.clone(),
       caller_context,
-      event_delivery,
-      observer,
+      event_delivery: inst.event_delivery,
+      observer: spec.observer.clone(),
       slot_id,
       service_cache_epoch,
       last_service: None,
       service_cache: HashMap::new(),
-      resources,
+      resources: inst.resources,
       host_calls_used: 0,
       invocation_fuel_budget,
-      tick_epoch,
+      tick_epoch: Arc::clone(&spec.tick_epoch),
       deadline_tick: u64::MAX,
-      aborted,
+      aborted: inst.aborted,
       ignore_abort: false,
     })
   }

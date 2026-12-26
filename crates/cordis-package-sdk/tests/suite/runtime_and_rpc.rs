@@ -563,3 +563,316 @@ fn dx_helpers_plugin_macros_responses_timers_kv_and_http() {
   let pc = HttpResponseEnvelope::postcard(201, &42u32).unwrap();
   assert_eq!((pc.status, decode::<u32>(&pc.body).unwrap()), (201, 42));
 }
+
+#[test]
+fn round3_dispatch_event_buckets_and_reentrancy() {
+  let _guard = ResetGuard::new();
+  use cordis_package_sdk::runtime::{NativeHostOverride, with_native_host};
+
+  with_native_host(NativeHostOverride { allow_subscribe: true, allow_provide: false, on_call: None }, || {
+    // 1. One listener bucket.
+    let hits = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let h0 = hits.clone();
+    on_raw("bucket.one", move |p| {
+      h0.lock().unwrap().push(p.len());
+      Ok(())
+    })
+    .unwrap();
+    dispatch_event("bucket.one", b"abc").unwrap();
+    assert_eq!(*hits.lock().unwrap(), vec![3]);
+
+    // 2. Inline bucket (2..=8 listeners).
+    let inline_order = Arc::new(Mutex::new(Vec::<usize>::new()));
+    for i in 0..8usize {
+      let ord = inline_order.clone();
+      on_raw("bucket.inline", move |_| {
+        ord.lock().unwrap().push(i);
+        Ok(())
+      })
+      .unwrap();
+    }
+    dispatch_event("bucket.inline", b"").unwrap();
+    assert_eq!(*inline_order.lock().unwrap(), (0..8).collect::<Vec<_>>());
+
+    // 3. Spill bucket (>8 listeners, e.g. 11).
+    let spill_order = Arc::new(Mutex::new(Vec::<usize>::new()));
+    for i in 0..11usize {
+      let ord = spill_order.clone();
+      on_raw("bucket.spill", move |_| {
+        ord.lock().unwrap().push(i);
+        Ok(())
+      })
+      .unwrap();
+    }
+    dispatch_event("bucket.spill", b"").unwrap();
+    assert_eq!(*spill_order.lock().unwrap(), (0..11).collect::<Vec<_>>());
+
+    // 4. Reentrant dispatch_event: listener dispatches another topic and registers a new listener on self.
+    let trace = Arc::new(Mutex::new(Vec::<String>::new()));
+    let t_inner = trace.clone();
+    on_raw("reenter.inner", move |p| {
+      t_inner.lock().unwrap().push(format!("inner:{}", std::str::from_utf8(p).unwrap()));
+      Ok(())
+    })
+    .unwrap();
+    let t_outer = trace.clone();
+    on_raw("reenter.outer", move |p| {
+      t_outer.lock().unwrap().push(format!("outer:{}", std::str::from_utf8(p).unwrap()));
+      dispatch_event("reenter.inner", b"nested")?;
+      Ok(())
+    })
+    .unwrap();
+    dispatch_event("reenter.outer", b"top").unwrap();
+    assert_eq!(*trace.lock().unwrap(), vec!["outer:top", "inner:nested"]);
+
+    // 5. Listener error short-circuits remaining listeners.
+    let after_err = Arc::new(AtomicUsize::new(0));
+    on_raw("bucket.err", |_| Err("listener boom".into())).unwrap();
+    let ae = after_err.clone();
+    on_raw("bucket.err", move |_| {
+      ae.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+    assert_eq!(dispatch_event("bucket.err", b"").unwrap_err(), "listener boom");
+    assert_eq!(after_err.load(Ordering::SeqCst), 0);
+  });
+}
+
+#[test]
+fn round3_dispatch_call_service_handlers_and_reentrant_errors() {
+  let _guard = ResetGuard::new();
+  use cordis_package_sdk::runtime::{NativeHostOverride, with_native_host};
+
+  with_native_host(NativeHostOverride { allow_subscribe: false, allow_provide: true, on_call: None }, || {
+    // 1. ServiceRouter::register dispatches via service_handlers.
+    ServiceRouter::new().method("double", |x: i32| Ok(x * 2)).method_raw("echo", |b| Ok(b.to_vec())).register("svc.math").unwrap();
+    let res = dispatch_call("svc.math", "double", &encode(&21i32).unwrap()).unwrap();
+    assert_eq!(decode::<i32>(&res).unwrap(), 42);
+    assert_eq!(dispatch_call("svc.math", "echo", b"hi").unwrap(), b"hi");
+    assert!(dispatch_call("svc.math", "nope", b"").unwrap_err().contains("nope"));
+
+    // 2. Callback overrides service handler for the same (service, method).
+    register_callback_raw("svc.math", "echo", |_| Ok(b"override".to_vec()));
+    assert_eq!(dispatch_call("svc.math", "echo", b"hi").unwrap(), b"override");
+    assert!(unregister_callback("svc.math", "echo"));
+    assert_eq!(dispatch_call("svc.math", "echo", b"hi").unwrap(), b"hi");
+
+    // 3. Reentrant dispatch_call into both a callback handler and a service handler returns reentrant_call_err.
+    register_callback_raw("svc.re", "cb", |_| dispatch_call("svc.re", "cb", b""));
+    let cb_err = dispatch_call("svc.re", "cb", b"").unwrap_err();
+    assert!(cb_err.contains("reentrant") && cb_err.contains("svc.re") && cb_err.contains("cb"), "unexpected: {cb_err}");
+
+    provide("svc.re_srv", |method, _| dispatch_call("svc.re_srv", method, b"")).unwrap();
+    let srv_err = dispatch_call("svc.re_srv", "op", b"").unwrap_err();
+    assert!(srv_err.contains("reentrant") && srv_err.contains("svc.re_srv") && srv_err.contains("op"), "unexpected: {srv_err}");
+  });
+}
+
+#[test]
+fn round3_flat_pair_table_remove_collision_chains() {
+  let _guard = ResetGuard::new();
+
+  // Populate enough entries to trigger multiple resizes and dense probe chains.
+  const TOTAL: usize = 96;
+  for i in 0..TOTAL {
+    let svc = format!("s{}", i % 7);
+    let m = format!("m{i}");
+    register_callback_raw(&svc, &m, move |_| Ok(i.to_le_bytes().to_vec()));
+  }
+  // Remove two-thirds in a non-sequential stride to exercise backward-shift across probe chains and wraparound.
+  for i in (0..TOTAL).filter(|i| i % 3 != 0) {
+    let svc = format!("s{}", i % 7);
+    let m = format!("m{i}");
+    assert!(unregister_callback(&svc, &m), "expected ({svc}, {m}) to exist");
+    assert!(!unregister_callback(&svc, &m), "second remove must return false");
+  }
+  // Verify every surviving entry still resolves accurately and every removed entry misses.
+  for i in 0..TOTAL {
+    let svc = format!("s{}", i % 7);
+    let m = format!("m{i}");
+    if i % 3 == 0 {
+      assert_eq!(dispatch_call(&svc, &m, b"").unwrap(), i.to_le_bytes().to_vec());
+    } else {
+      assert!(dispatch_call(&svc, &m, b"").is_err());
+    }
+  }
+  // Re-insert removed keys and verify they work cleanly after backward-shift.
+  for i in (0..TOTAL).filter(|i| i % 3 == 1) {
+    let svc = format!("s{}", i % 7);
+    let m = format!("m{i}");
+    register_callback_raw(&svc, &m, move |_| Ok((i + 1000).to_le_bytes().to_vec()));
+  }
+  for i in (0..TOTAL).filter(|i| i % 3 == 1) {
+    let svc = format!("s{}", i % 7);
+    let m = format!("m{i}");
+    assert_eq!(dispatch_call(&svc, &m, b"").unwrap(), (i + 1000).to_le_bytes().to_vec());
+  }
+}
+
+#[test]
+fn round3_logger_log_with_fields_size_hint_guards() {
+  struct DishonestIter {
+    hint: (usize, Option<usize>),
+    yielded: usize,
+    actual: usize,
+  }
+  impl Iterator for DishonestIter {
+    type Item = (&'static str, &'static str);
+    fn next(&mut self) -> Option<Self::Item> {
+      if self.yielded < self.actual {
+        self.yielded += 1;
+        Some(("k", "v"))
+      } else {
+        None
+      }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+      self.hint
+    }
+  }
+
+  let logger = Logger::new("test.target").with_field("env", "test");
+
+  // 1. Exact size_hint claiming more items than actually yielded.
+  let err_short = logger.info_with("msg", DishonestIter { hint: (3, Some(3)), yielded: 0, actual: 1 }).unwrap_err();
+  assert!(err_short.contains("shorter than size_hint"), "unexpected: {err_short}");
+
+  // 2. Exact size_hint claiming fewer items than actually yielded.
+  let err_long = logger.info_with("msg", DishonestIter { hint: (1, Some(1)), yielded: 0, actual: 3 }).unwrap_err();
+  assert!(err_long.contains("exceeded size_hint"), "unexpected: {err_long}");
+
+  // 3. Exact size_hint >= DEFAULT_MAX_WIRE_PAYLOAD_BYTES / 2 rejected before iteration.
+  let err_huge = logger.info_with("msg", DishonestIter { hint: (DEFAULT_MAX_WIRE_PAYLOAD_BYTES / 2, Some(DEFAULT_MAX_WIRE_PAYLOAD_BYTES / 2)), yielded: 0, actual: 0 }).unwrap_err();
+  assert!(err_huge.contains("exceeds limit"), "unexpected: {err_huge}");
+
+  // 4. Exact size_hint = usize::MAX triggers checked_add overflow guard.
+  let err_overflow = logger.info_with("msg", DishonestIter { hint: (usize::MAX, Some(usize::MAX)), yielded: 0, actual: 0 }).unwrap_err();
+  assert!(err_overflow.contains("exceeds limit"), "unexpected: {err_overflow}");
+
+  // 5. Unbounded size_hint (0, None) exceeding max_extra is rejected cleanly.
+  let err_unbounded = logger.info_with("msg", DishonestIter { hint: (0, None), yielded: 0, actual: DEFAULT_MAX_WIRE_PAYLOAD_BYTES / 2 + 5 }).unwrap_err();
+  assert!(err_unbounded.contains("exceeds limit"), "unexpected: {err_unbounded}");
+}
+
+#[test]
+fn round3_http_response_stream_read_all_max_bytes_and_host_closed() {
+  use cordis_package_sdk::runtime::{NativeHostOverride, with_native_host};
+  use cordis_package_sdk::services::http::{HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamReadRequest, HttpStreamReadResponse};
+
+  // 1. Multi-chunk accumulation up to exact max_bytes succeeds and marks stream closed on EOF.
+  let read_calls = Arc::new(AtomicUsize::new(0));
+  let close_calls = Arc::new(AtomicUsize::new(0));
+  let rc = read_calls.clone();
+  let cc = close_calls.clone();
+  with_native_host(
+    NativeHostOverride {
+      allow_subscribe: false,
+      allow_provide: false,
+      on_call: Some(Box::new(move |svc, method, payload| {
+        assert_eq!(svc, SERVICE_HTTP);
+        match method {
+          "stream_read" => {
+            let req: HttpStreamReadRequest = decode(payload).unwrap();
+            assert_eq!(req.stream_id, 7);
+            let n = rc.fetch_add(1, Ordering::SeqCst);
+            let resp = match n {
+              0 => HttpStreamReadResponse { chunk: b"hel".to_vec(), eof: false },
+              _ => HttpStreamReadResponse { chunk: b"lo".to_vec(), eof: true },
+            };
+            Ok(encode(&resp).unwrap())
+          }
+          "stream_close" => {
+            let _: HttpStreamCloseRequest = decode(payload).unwrap();
+            cc.fetch_add(1, Ordering::SeqCst);
+            Ok(encode(&HttpStreamCloseResponse { closed: true }).unwrap())
+          }
+          other => Err(format!("unexpected method {other}")),
+        }
+      })),
+    },
+    || {
+      let mut stream = HttpResponseStream::from_stream_id(7);
+      let body = stream.read_all(5).unwrap();
+      assert_eq!(body, b"hello");
+      assert!(stream.is_closed());
+    },
+  );
+  assert_eq!(read_calls.load(Ordering::SeqCst), 2);
+  assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+
+  // 2. Exceeding max_bytes returns error and closes the stream.
+  let close_calls = Arc::new(AtomicUsize::new(0));
+  let cc = close_calls.clone();
+  with_native_host(
+    NativeHostOverride {
+      allow_subscribe: false,
+      allow_provide: false,
+      on_call: Some(Box::new(move |_, method, _| match method {
+        "stream_read" => Ok(encode(&HttpStreamReadResponse { chunk: b"123456".to_vec(), eof: false }).unwrap()),
+        "stream_close" => {
+          cc.fetch_add(1, Ordering::SeqCst);
+          Ok(encode(&HttpStreamCloseResponse { closed: true }).unwrap())
+        }
+        other => Err(format!("unexpected method {other}")),
+      })),
+    },
+    || {
+      let mut stream = HttpResponseStream::from_stream_id(9);
+      let err = stream.read_all(4).unwrap_err();
+      assert!(err.contains("exceeded max_bytes limit") && err.contains("6 > 4"), "unexpected: {err}");
+      assert!(stream.is_closed());
+    },
+  );
+  assert_eq!(close_calls.load(Ordering::SeqCst), 1);
+
+  // 3. Host-closed error marks stream closed without sending a redundant stream_close RPC.
+  let close_calls = Arc::new(AtomicUsize::new(0));
+  let cc = close_calls.clone();
+  with_native_host(
+    NativeHostOverride {
+      allow_subscribe: false,
+      allow_provide: false,
+      on_call: Some(Box::new(move |_, method, _| match method {
+        "stream_read" => Err("stream 11 not found".into()),
+        "stream_close" => {
+          cc.fetch_add(1, Ordering::SeqCst);
+          Ok(encode(&HttpStreamCloseResponse { closed: false }).unwrap())
+        }
+        other => Err(format!("unexpected method {other}")),
+      })),
+    },
+    || {
+      let mut stream = HttpResponseStream::from_stream_id(11);
+      let err = stream.read_all(16).unwrap_err();
+      assert!(err.contains("not found"), "unexpected: {err}");
+      assert!(stream.is_closed());
+    },
+  );
+  assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+
+  // 4. Non-host-closed read error closes the stream once via stream_close.
+  let close_calls = Arc::new(AtomicUsize::new(0));
+  let cc = close_calls.clone();
+  with_native_host(
+    NativeHostOverride {
+      allow_subscribe: false,
+      allow_provide: false,
+      on_call: Some(Box::new(move |_, method, _| match method {
+        "stream_read" => Err("temporary read failure".into()),
+        "stream_close" => {
+          cc.fetch_add(1, Ordering::SeqCst);
+          Ok(encode(&HttpStreamCloseResponse { closed: true }).unwrap())
+        }
+        other => Err(format!("unexpected method {other}")),
+      })),
+    },
+    || {
+      let mut stream = HttpResponseStream::from_stream_id(12);
+      let err = stream.read_all(16).unwrap_err();
+      assert!(err.contains("temporary read failure"), "unexpected: {err}");
+      assert!(stream.is_closed());
+    },
+  );
+  assert_eq!(close_calls.load(Ordering::SeqCst), 1);
+}

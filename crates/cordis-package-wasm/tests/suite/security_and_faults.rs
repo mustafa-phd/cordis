@@ -335,7 +335,7 @@ async fn isolates_epoch_abort_between_concurrent_plugins_and_runs_dispose() {
         let (se, sr) = (Arc::clone(&se), Arc::clone(&sr));
         Box::pin(async move {
           se.notify_one();
-          sr.notified().await;
+          tokio::time::timeout(Duration::from_secs(5), sr.notified()).await.expect("release sibling gate");
           Ok(Vec::new())
         })
       })),
@@ -1352,7 +1352,7 @@ async fn runtime_payload_string_config_schema_dispose_and_wire_hardening() {
         let (e, r) = (Arc::clone(&ec_n), Arc::clone(&rc_n));
         Box::pin(async move {
           e.notify_one();
-          r.notified().await;
+          tokio::time::timeout(Duration::from_secs(5), r.notified()).await.expect("release dispose gate");
           Ok(Vec::new())
         })
       })),

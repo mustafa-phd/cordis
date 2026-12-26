@@ -33,6 +33,38 @@ pub(super) fn truncate_guest_error(mut msg: String) -> String {
   msg
 }
 
+trait PermitSource: Send {
+  type Permit: Send;
+  fn try_acquire(&self) -> Result<Self::Permit, tokio::sync::TryAcquireError>;
+  fn acquire(self) -> impl Future<Output = Result<Self::Permit, tokio::sync::AcquireError>> + Send;
+}
+
+struct BorrowedPermitSource<'b>(&'b tokio::sync::Semaphore);
+
+impl<'b> PermitSource for BorrowedPermitSource<'b> {
+  type Permit = tokio::sync::SemaphorePermit<'b>;
+  fn try_acquire(&self) -> Result<Self::Permit, tokio::sync::TryAcquireError> {
+    self.0.try_acquire()
+  }
+  fn acquire(self) -> impl Future<Output = Result<Self::Permit, tokio::sync::AcquireError>> + Send {
+    self.0.acquire()
+  }
+}
+
+#[cfg(feature = "wasi-http")]
+struct OwnedPermitSource(Arc<tokio::sync::Semaphore>);
+
+#[cfg(feature = "wasi-http")]
+impl PermitSource for OwnedPermitSource {
+  type Permit = tokio::sync::OwnedSemaphorePermit;
+  fn try_acquire(&self) -> Result<Self::Permit, tokio::sync::TryAcquireError> {
+    Arc::clone(&self.0).try_acquire_owned()
+  }
+  fn acquire(self) -> impl Future<Output = Result<Self::Permit, tokio::sync::AcquireError>> + Send {
+    self.0.acquire_owned()
+  }
+}
+
 struct CheckedOutInstance<P> {
   live: LivePluginInstance,
   permit: P,
@@ -350,9 +382,9 @@ impl WasmPluginHandle {
     Ok(Some(CheckedOutInstance { live, permit, next_stack, deadline: None, dispose_rx: None }))
   }
 
-  #[cold]
-  async fn checkout_instance_slow<'a, 'b, L>(&'b self, stage: WasmLifecycleStage, label: &L) -> Result<CheckedOutInstance<tokio::sync::SemaphorePermit<'b>>, WasmHostError>
+  async fn checkout_instance_with_permit<'a, P, L>(&self, stage: WasmLifecycleStage, label: &L, permits: P) -> Result<CheckedOutInstance<P::Permit>, WasmHostError>
   where
+    P: PermitSource,
     L: Fn() -> Cow<'a, str>,
   {
     let err_ctx = || WasmErrorContext::new(&*self.plugin_name, stage).with_event(label().as_ref());
@@ -374,11 +406,11 @@ impl WasmPluginHandle {
     let mut deadline: Option<Option<tokio::time::Instant>> = None;
     let mut dispose_rx: Option<watch::Receiver<bool>> = None;
 
-    let permit = match self.host.permits.try_acquire() {
+    let permit = match permits.try_acquire() {
       Ok(permit) => permit,
       Err(tokio::sync::TryAcquireError::Closed) => return Err(disposed()),
       Err(tokio::sync::TryAcquireError::NoPermits) => {
-        match race_disposed_inner(&self.host.disposing, &self.host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), self.host.permits.acquire()).await {
+        match race_disposed_inner(&self.host.disposing, &self.host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), permits.acquire()).await {
           None => return Err(disposed()),
           Some(Ok(Ok(permit))) => permit,
           Some(Ok(Err(_))) => return Err(disposed()),
@@ -389,43 +421,20 @@ impl WasmPluginHandle {
     self.finish_checkout(stage, label, permit, next_stack, timeout, deadline, dispose_rx).await
   }
 
+  #[cold]
+  async fn checkout_instance_slow<'a, 'b, L>(&'b self, stage: WasmLifecycleStage, label: &L) -> Result<CheckedOutInstance<tokio::sync::SemaphorePermit<'b>>, WasmHostError>
+  where
+    L: Fn() -> Cow<'a, str>,
+  {
+    self.checkout_instance_with_permit(stage, label, BorrowedPermitSource(&self.host.permits)).await
+  }
+
   #[cfg(feature = "wasi-http")]
   async fn checkout_instance_owned<'a, L>(&self, stage: WasmLifecycleStage, label: &L) -> Result<CheckedOutInstance<tokio::sync::OwnedSemaphorePermit>, WasmHostError>
   where
     L: Fn() -> Cow<'a, str>,
   {
-    let err_ctx = || WasmErrorContext::new(&*self.plugin_name, stage).with_event(label().as_ref());
-    let disposed = || WasmHostError::GuestError(format!("plugin \"{}\" has been disposed", self.plugin_name)).with_context(err_ctx());
-    let timed_out = |timeout| WasmHostError::CallTimedOut { timeout }.with_context(err_ctx().with_trap(WasmTrapKind::CallTimedOut { timeout }));
-    if self.host.disposing.load(Ordering::Acquire) {
-      return Err(disposed());
-    }
-    let fiber_id = self.host.resources.fiber_id();
-    let next_stack = match try_push_active_plugin_fiber(fiber_id) {
-      Ok(stack) => stack,
-      Err(active_depth) => {
-        return Err(
-          WasmHostError::GuestError(format!("re-entrant call cycle detected for plugin \"{}\" (fiber #{fiber_id}, active depth {active_depth} >= 1)", self.plugin_name)).with_context(err_ctx()),
-        );
-      }
-    };
-    let timeout = self.host.factory.spec.limits.max_call_duration;
-    let mut deadline: Option<Option<tokio::time::Instant>> = None;
-    let mut dispose_rx: Option<watch::Receiver<bool>> = None;
-
-    let permit = match Arc::clone(&self.host.permits).try_acquire_owned() {
-      Ok(permit) => permit,
-      Err(tokio::sync::TryAcquireError::Closed) => return Err(disposed()),
-      Err(tokio::sync::TryAcquireError::NoPermits) => {
-        match race_disposed_inner(&self.host.disposing, &self.host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), Arc::clone(&self.host.permits).acquire_owned()).await {
-          None => return Err(disposed()),
-          Some(Ok(Ok(permit))) => permit,
-          Some(Ok(Err(_))) => return Err(disposed()),
-          Some(Err(dur)) => return Err(timed_out(dur)),
-        }
-      }
-    };
-    self.finish_checkout(stage, label, permit, next_stack, timeout, deadline, dispose_rx).await
+    self.checkout_instance_with_permit(stage, label, OwnedPermitSource(Arc::clone(&self.host.permits))).await
   }
 
   #[allow(clippy::too_many_arguments)]

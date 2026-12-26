@@ -659,75 +659,26 @@ pub(super) fn validate_manifest_config_bytes(schema: &WasmConfigSchema, plugin_n
 }
 
 impl InstanceFactory {
+  fn store_instance_context(&self) -> super::store::StoreInstanceContext {
+    super::store::StoreInstanceContext {
+      ctx: self.ctx.clone(),
+      root_ctx: self.root_ctx.clone(),
+      wire: self.wire.clone(),
+      event_delivery: Arc::clone(&self.event_delivery),
+      handle_slot: Some(self.handle_slot.clone()),
+      resources: Arc::clone(&self.resources),
+      aborted: Some(Arc::clone(&self.aborted)),
+    }
+  }
+
   fn build_store_state_inline(&self) -> Result<WasmStoreState, WasmHostError> {
-    let s = &self.spec;
-    WasmStoreState::new_with_capabilities(
-      Arc::clone(&s.plugin_name),
-      self.ctx.clone(),
-      self.root_ctx.clone(),
-      self.wire.clone(),
-      s.inject.clone(),
-      Arc::clone(&s.limits),
-      &s.wasi_policy,
-      s.fs_root.clone(),
-      Arc::clone(&s.capabilities),
-      s.capability_source,
-      Arc::clone(&self.event_delivery),
-      s.observer.clone(),
-      Some(self.handle_slot.clone()),
-      Arc::clone(&self.resources),
-      s.log_sink.clone(),
-      s.signer.is_some(),
-      Arc::clone(&s.tick_epoch),
-      Some(Arc::clone(&self.aborted)),
-      #[cfg(feature = "wasi-http")]
-      s.wasi_http.clone(),
-      #[cfg(feature = "wasi-cloud")]
-      s.kv_store.clone(),
-      #[cfg(feature = "wasi-cloud")]
-      s.variables_store.clone(),
-    )
+    WasmStoreState::new(&self.spec, self.store_instance_context())
   }
 
   fn build_store_state_blocking(&self) -> impl FnOnce() -> Result<WasmStoreState, WasmHostError> + Send + 'static {
-    let (s, ctx, root_ctx, wire, event_delivery, handle_slot, resources, aborted) = (
-      Arc::clone(&self.spec),
-      self.ctx.clone(),
-      self.root_ctx.clone(),
-      self.wire.clone(),
-      Arc::clone(&self.event_delivery),
-      self.handle_slot.clone(),
-      Arc::clone(&self.resources),
-      Arc::clone(&self.aborted),
-    );
-    move || {
-      WasmStoreState::new_with_capabilities(
-        Arc::clone(&s.plugin_name),
-        ctx,
-        root_ctx,
-        wire,
-        s.inject.clone(),
-        Arc::clone(&s.limits),
-        &s.wasi_policy,
-        s.fs_root.clone(),
-        Arc::clone(&s.capabilities),
-        s.capability_source,
-        event_delivery,
-        s.observer.clone(),
-        Some(handle_slot),
-        resources,
-        s.log_sink.clone(),
-        s.signer.is_some(),
-        Arc::clone(&s.tick_epoch),
-        Some(aborted),
-        #[cfg(feature = "wasi-http")]
-        s.wasi_http.clone(),
-        #[cfg(feature = "wasi-cloud")]
-        s.kv_store.clone(),
-        #[cfg(feature = "wasi-cloud")]
-        s.variables_store.clone(),
-      )
-    }
+    let spec = Arc::clone(&self.spec);
+    let inst = self.store_instance_context();
+    move || WasmStoreState::new(&spec, inst)
   }
 
   pub(super) async fn instantiate_and_apply(&self, is_reapply: bool) -> Result<LivePluginInstance, WasmHostError> {

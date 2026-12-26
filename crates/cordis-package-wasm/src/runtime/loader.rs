@@ -459,26 +459,31 @@ impl WasmPluginLoader {
   }
   pub fn evict_cached_component(&self, bytes: &[u8]) -> bool {
     let digest = blake3_hash(bytes);
-    {
-      let mut last = write(&self.last_compiled);
-      if last.as_ref().is_some_and(|(d, _)| *d == digest) {
-        *last = None;
-      }
+    let mut cache = self.lock_cache();
+    let removed = cache.remove(&digest).is_some();
+    let mut last = write(&self.last_compiled);
+    if last.as_ref().is_some_and(|(d, _)| *d == digest) {
+      *last = None;
     }
-    self.lock_cache().remove(&digest).is_some()
+    removed
   }
   pub fn clear_component_cache(&self) {
+    let mut cache = self.lock_cache();
+    cache.clear();
     *write(&self.last_compiled) = None;
-    self.lock_cache().clear();
   }
   #[inline]
   fn lookup_cached_component(&self, digest: &Blake3Hash) -> Option<CachedCompiledPlugin> {
+    if self.limits.max_cached_components == 0 {
+      return None;
+    }
     if let Some((d, c)) = read(&self.last_compiled).as_ref()
       && d == digest
     {
       return Some(c.clone());
     }
-    let found = self.lock_cache().get(digest).cloned()?;
+    let mut cache = self.lock_cache();
+    let found = cache.get(digest).cloned()?;
     *write(&self.last_compiled) = Some((*digest, found.clone()));
     Some(found)
   }
@@ -710,7 +715,15 @@ impl WasmPluginLoader {
         let mut map = self.lock_in_flight();
         if let Some(ex) = map.get(&digest) {
           CompileRole::Waiter(ex.subscribe())
-        } else if let Some(c) = self.lock_cache().get(&digest).cloned() {
+        } else if self.limits.max_cached_components > 0
+          && let Some(c) = {
+            let mut cache = self.lock_cache();
+            cache.get(&digest).cloned().inspect(|c| {
+              *write(&self.last_compiled) = Some((digest, c.clone()));
+            })
+          }
+        {
+          drop(map);
           drop(bytes);
           return Ok(meta.into_compiled(c));
         } else {
@@ -744,10 +757,13 @@ impl WasmPluginLoader {
         .and_then(|r| r.map_err(|e| WasmHostError::from(e).with_context(ctx())));
       match res {
         Ok(pre) => {
-          let c = {
+          let c = if self.limits.max_cached_components == 0 {
+            CachedCompiledPlugin { plugin_pre: Arc::new(pre) }
+          } else {
             let mut cache = self.lock_cache();
-            if let Some(existing) = cache.get(&digest) {
-              existing.clone()
+            if let Some(existing) = cache.get(&digest).cloned() {
+              *write(&self.last_compiled) = Some((digest, existing.clone()));
+              existing
             } else {
               let entry = CachedCompiledPlugin { plugin_pre: Arc::new(pre) };
               cache.insert(digest, entry.clone());

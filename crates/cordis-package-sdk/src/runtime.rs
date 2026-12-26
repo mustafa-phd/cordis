@@ -1,6 +1,7 @@
 //! Guest byte-bus runtime, local callback dispatch, and declarative RPC router.
 
 use crate::codec::{DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, GuestError};
+use crate::wire::{WireCursor, WireErr};
 use crate::{HostLogLevel, String, Vec, decode_str, encode_str, format, host, vec};
 use alloc::boxed::Box;
 use alloc::rc::Rc;
@@ -56,24 +57,80 @@ fn fx_hash_pair(a: &str, b: &str) -> u64 {
   h ^ (h >> 32)
 }
 
-struct StrSlot<V> {
-  hash: u64,
+trait FlatKey: Sized {
+  type Lookup<'a>: Copy;
+  fn hash(lookup: Self::Lookup<'_>) -> u64;
+  fn matches(&self, lookup: Self::Lookup<'_>) -> bool;
+  fn from_lookup(lookup: Self::Lookup<'_>) -> Self;
+}
+
+struct StrKey(Box<str>);
+
+impl FlatKey for StrKey {
+  type Lookup<'a> = &'a str;
+
+  #[inline(always)]
+  fn hash(lookup: &str) -> u64 {
+    fx_hash_str(lookup)
+  }
+
+  #[inline(always)]
+  fn matches(&self, lookup: &str) -> bool {
+    &*self.0 == lookup
+  }
+
+  #[inline]
+  fn from_lookup(lookup: &str) -> Self {
+    Self(Box::from(lookup))
+  }
+}
+
+struct PairKey {
   key: Box<str>,
+  a_len: usize,
+}
+
+impl FlatKey for PairKey {
+  type Lookup<'a> = (&'a str, &'a str);
+
+  #[inline(always)]
+  fn hash((a, b): (&str, &str)) -> u64 {
+    fx_hash_pair(a, b)
+  }
+
+  #[inline(always)]
+  fn matches(&self, (a, b): (&str, &str)) -> bool {
+    let kb = self.key.as_bytes();
+    self.a_len == a.len() && kb.len() == a.len() + b.len() && kb.starts_with(a.as_bytes()) && kb.ends_with(b.as_bytes())
+  }
+
+  #[inline]
+  fn from_lookup((a, b): (&str, &str)) -> Self {
+    let mut s = String::with_capacity(a.len() + b.len());
+    s.push_str(a);
+    s.push_str(b);
+    Self { key: s.into_boxed_str(), a_len: a.len() }
+  }
+}
+
+struct Slot<K, V> {
+  hash: u64,
+  key: K,
   val: V,
 }
 
-struct FlatStrTable<V> {
-  slots: Vec<Option<StrSlot<V>>>,
+struct FlatTable<K: FlatKey, V> {
+  slots: Vec<Option<Slot<K, V>>>,
   len: usize,
 }
 
-impl<V> Default for FlatStrTable<V> {
+impl<K: FlatKey, V> Default for FlatTable<K, V> {
   fn default() -> Self {
     Self { slots: Vec::new(), len: 0 }
   }
 }
 
-impl<V> FlatStrTable<V> {
+impl<K: FlatKey, V> FlatTable<K, V> {
   #[inline]
   fn is_empty(&self) -> bool {
     self.len == 0
@@ -82,7 +139,7 @@ impl<V> FlatStrTable<V> {
   fn grow(&mut self) {
     let new_cap = (self.slots.len() * 2).max(16);
     let mask = new_cap - 1;
-    let mut next: Vec<Option<StrSlot<V>>> = Vec::with_capacity(new_cap);
+    let mut next: Vec<Option<Slot<K, V>>> = Vec::with_capacity(new_cap);
     next.resize_with(new_cap, || None);
     for slot in self.slots.drain(..).flatten() {
       let mut idx = (slot.hash as usize) & mask;
@@ -94,16 +151,16 @@ impl<V> FlatStrTable<V> {
     self.slots = next;
   }
 
-  #[inline]
-  fn get(&self, key: &str) -> Option<&V> {
+  #[inline(always)]
+  fn get(&self, key: K::Lookup<'_>) -> Option<&V> {
     if self.len == 0 {
       return None;
     }
-    let hash = fx_hash_str(key);
+    let hash = K::hash(key);
     let mask = self.slots.len() - 1;
     let mut idx = (hash as usize) & mask;
     while let Some(slot) = &self.slots[idx] {
-      if slot.hash == hash && &*slot.key == key {
+      if slot.hash == hash && slot.key.matches(key) {
         return Some(&slot.val);
       }
       idx = (idx + 1) & mask;
@@ -111,16 +168,16 @@ impl<V> FlatStrTable<V> {
     None
   }
 
-  #[inline]
-  fn get_mut(&mut self, key: &str) -> Option<&mut V> {
+  #[inline(always)]
+  fn get_mut(&mut self, key: K::Lookup<'_>) -> Option<&mut V> {
     if self.len == 0 {
       return None;
     }
-    let hash = fx_hash_str(key);
+    let hash = K::hash(key);
     let mask = self.slots.len() - 1;
     let mut idx = (hash as usize) & mask;
     while let Some(slot) = &self.slots[idx] {
-      if slot.hash == hash && &*slot.key == key {
+      if slot.hash == hash && slot.key.matches(key) {
         return self.slots[idx].as_mut().map(|s| &mut s.val);
       }
       idx = (idx + 1) & mask;
@@ -128,117 +185,33 @@ impl<V> FlatStrTable<V> {
     None
   }
 
-  fn upsert(&mut self, key: &str, val: V) {
+  fn upsert(&mut self, key: K::Lookup<'_>, val: V) {
     if (self.len + 1) * 2 > self.slots.len() {
       self.grow();
     }
-    let hash = fx_hash_str(key);
+    let hash = K::hash(key);
     let mask = self.slots.len() - 1;
     let mut idx = (hash as usize) & mask;
     while let Some(slot) = &mut self.slots[idx] {
-      if slot.hash == hash && &*slot.key == key {
+      if slot.hash == hash && slot.key.matches(key) {
         slot.val = val;
         return;
       }
       idx = (idx + 1) & mask;
     }
-    self.slots[idx] = Some(StrSlot { hash, key: Box::from(key), val });
-    self.len += 1;
-  }
-}
-
-struct PairSlot<V> {
-  hash: u64,
-  key: Box<str>,
-  a_len: usize,
-  val: V,
-}
-
-impl<V> PairSlot<V> {
-  fn new(hash: u64, a: &str, b: &str, val: V) -> Self {
-    let mut s = String::with_capacity(a.len() + b.len());
-    s.push_str(a);
-    s.push_str(b);
-    Self { hash, key: s.into_boxed_str(), a_len: a.len(), val }
-  }
-  #[inline]
-  fn matches(&self, a: &str, b: &str) -> bool {
-    let kb = self.key.as_bytes();
-    self.a_len == a.len() && kb.len() == a.len() + b.len() && kb.starts_with(a.as_bytes()) && kb.ends_with(b.as_bytes())
-  }
-}
-
-struct FlatPairTable<V> {
-  slots: Vec<Option<PairSlot<V>>>,
-  len: usize,
-}
-
-impl<V> Default for FlatPairTable<V> {
-  fn default() -> Self {
-    Self { slots: Vec::new(), len: 0 }
-  }
-}
-
-impl<V> FlatPairTable<V> {
-  fn grow(&mut self) {
-    let new_cap = (self.slots.len() * 2).max(16);
-    let mask = new_cap - 1;
-    let mut next: Vec<Option<PairSlot<V>>> = Vec::with_capacity(new_cap);
-    next.resize_with(new_cap, || None);
-    for slot in self.slots.drain(..).flatten() {
-      let mut idx = (slot.hash as usize) & mask;
-      while next[idx].is_some() {
-        idx = (idx + 1) & mask;
-      }
-      next[idx] = Some(slot);
-    }
-    self.slots = next;
-  }
-
-  #[inline]
-  fn get(&self, a: &str, b: &str) -> Option<&V> {
-    if self.len == 0 {
-      return None;
-    }
-    let hash = fx_hash_pair(a, b);
-    let mask = self.slots.len() - 1;
-    let mut idx = (hash as usize) & mask;
-    while let Some(slot) = &self.slots[idx] {
-      if slot.hash == hash && slot.matches(a, b) {
-        return Some(&slot.val);
-      }
-      idx = (idx + 1) & mask;
-    }
-    None
-  }
-
-  fn upsert(&mut self, a: &str, b: &str, val: V) {
-    if (self.len + 1) * 2 > self.slots.len() {
-      self.grow();
-    }
-    let hash = fx_hash_pair(a, b);
-    let mask = self.slots.len() - 1;
-    let mut idx = (hash as usize) & mask;
-    while let Some(slot) = &mut self.slots[idx] {
-      if slot.hash == hash && slot.matches(a, b) {
-        slot.val = val;
-        return;
-      }
-      idx = (idx + 1) & mask;
-    }
-    self.slots[idx] = Some(PairSlot::new(hash, a, b, val));
+    self.slots[idx] = Some(Slot { hash, key: K::from_lookup(key), val });
     self.len += 1;
   }
 
-  fn remove(&mut self, a: &str, b: &str) -> bool {
+  fn remove(&mut self, key: K::Lookup<'_>) -> bool {
     if self.len == 0 {
       return false;
     }
-    let hash = fx_hash_pair(a, b);
+    let hash = K::hash(key);
     let mask = self.slots.len() - 1;
     let mut idx = (hash as usize) & mask;
     while let Some(slot) = &self.slots[idx] {
-      if slot.hash == hash && slot.matches(a, b) {
+      if slot.hash == hash && slot.key.matches(key) {
         // Backward-shift deletion to preserve open-addressing probe chains without tombstones.
         self.slots[idx] = None;
         self.len -= 1;
@@ -261,6 +234,9 @@ impl<V> FlatPairTable<V> {
     false
   }
 }
+
+type FlatStrTable<V> = FlatTable<StrKey, V>;
+type FlatPairTable<V> = FlatTable<PairKey, V>;
 
 // --- Single-pass stack-to-scratch & direct-Vec postcard encoder ---
 
@@ -786,15 +762,26 @@ impl DeErr {
   }
 }
 
+impl From<WireErr> for DeErr {
+  #[inline]
+  fn from(err: WireErr) -> Self {
+    match err {
+      WireErr::UnexpectedEnd => Self::UnexpectedEnd,
+      WireErr::BadVarint => Self::BadVarint,
+      WireErr::BadUtf8 => Self::BadUtf8,
+    }
+  }
+}
+
 struct PostcardDe<'de> {
-  bytes: &'de [u8],
+  cursor: WireCursor<'de>,
   depth: usize,
 }
 
 impl<'de> PostcardDe<'de> {
   #[inline]
   fn new(bytes: &'de [u8], depth: usize) -> Self {
-    Self { bytes, depth }
+    Self { cursor: WireCursor::new(bytes), depth }
   }
 
   #[inline]
@@ -808,75 +795,32 @@ impl<'de> PostcardDe<'de> {
 
   #[inline]
   fn read_byte(&mut self) -> Result<u8, DeErr> {
-    let (&b, rest) = self.bytes.split_first().ok_or(DeErr::UnexpectedEnd)?;
-    self.bytes = rest;
-    Ok(b)
+    Ok(self.cursor.read_byte()?)
   }
 
   #[inline]
   fn read_bytes(&mut self, len: usize) -> Result<&'de [u8], DeErr> {
-    let (head, rest) = self.bytes.split_at_checked(len).ok_or(DeErr::UnexpectedEnd)?;
-    self.bytes = rest;
-    Ok(head)
+    Ok(self.cursor.read_bytes(len)?)
   }
 
   #[inline]
   fn read_varint_u64(&mut self) -> Result<u64, DeErr> {
-    let b0 = self.read_byte()?;
-    if b0 < 0x80 {
-      return Ok(u64::from(b0));
-    }
-    self.read_varint_u64_slow(b0)
-  }
-
-  #[cold]
-  fn read_varint_u64_slow(&mut self, b0: u8) -> Result<u64, DeErr> {
-    let mut out = u64::from(b0 & 0x7F);
-    let mut shift = 7u32;
-    loop {
-      let b = self.read_byte()?;
-      if shift == 63 && b > 1 {
-        return Err(DeErr::BadVarint);
-      }
-      out |= u64::from(b & 0x7F) << shift;
-      if b < 0x80 {
-        return Ok(out);
-      }
-      shift += 7;
-    }
+    Ok(self.cursor.read_varint_u64()?)
   }
 
   #[inline]
   fn read_varint_usize(&mut self) -> Result<usize, DeErr> {
-    usize::try_from(self.read_varint_u64()?).map_err(|_| DeErr::BadVarint)
+    Ok(self.cursor.read_varint_usize()?)
   }
 
   #[inline]
   fn read_varint_u128(&mut self) -> Result<u128, DeErr> {
-    let b0 = self.read_byte()?;
-    if b0 < 0x80 {
-      return Ok(u128::from(b0));
-    }
-    let mut out = u128::from(b0 & 0x7F);
-    let mut shift = 7u32;
-    loop {
-      let b = self.read_byte()?;
-      if shift == 126 && b > 3 {
-        return Err(DeErr::BadVarint);
-      }
-      out |= u128::from(b & 0x7F) << shift;
-      if b < 0x80 {
-        return Ok(out);
-      }
-      shift += 7;
-    }
+    Ok(self.cursor.read_varint_u128()?)
   }
 
   #[inline]
   fn read_str(&mut self) -> Result<&'de str, DeErr> {
-    let len = self.read_varint_usize()?;
-    let slice = self.read_bytes(len)?;
-    core::str::from_utf8(slice).map_err(|_| DeErr::BadUtf8)
+    Ok(self.cursor.read_str()?)
   }
 }
 
@@ -897,7 +841,7 @@ impl<'de> SeqAccess<'de> for SeqDe<'_, 'de> {
   }
   #[inline]
   fn size_hint(&self) -> Option<usize> {
-    Some(self.remaining)
+    Some(self.remaining.min(self.de.cursor.remaining()))
   }
 }
 
@@ -917,7 +861,7 @@ impl<'de> MapAccess<'de> for SeqDe<'_, 'de> {
   }
   #[inline]
   fn size_hint(&self) -> Option<usize> {
-    Some(self.remaining)
+    Some(self.remaining.min(self.de.cursor.remaining()))
   }
 }
 
@@ -927,7 +871,7 @@ impl<'de> EnumAccess<'de> for &mut PostcardDe<'de> {
   #[inline]
   fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self::Variant), DeErr> {
     let idx = u32::try_from(self.read_varint_u64()?).map_err(|_| DeErr::BadVarint)?;
-    let val = seed.deserialize(de::value::U32Deserializer::new(idx))?;
+    let val = seed.deserialize(de::value::U32Deserializer::<DeErr>::new(idx))?;
     Ok((val, self))
   }
 }
@@ -1133,8 +1077,8 @@ pub(crate) fn decode_raw<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, DeErr> 
   }
   let mut de = PostcardDe::new(bytes, DEFAULT_MAX_WIRE_DEPTH);
   let val = T::deserialize(&mut de)?;
-  if !de.bytes.is_empty() {
-    return Err(DeErr::TrailingBytes(de.bytes.len()));
+  if !de.cursor.is_empty() {
+    return Err(DeErr::TrailingBytes(de.cursor.remaining()));
   }
   Ok(val)
 }
@@ -1254,13 +1198,13 @@ pub fn register_callback<Req: DeserializeOwned + 'static, Res: Serialize + 'stat
 pub fn register_callback_raw<F: FnMut(&[u8]) -> Result<Vec<u8>, String> + Send + 'static>(service: &str, method: &str, handler: F) {
   with_state(|state| {
     let cb: Rc<RefCell<CallbackHandler>> = Rc::new(RefCell::new(handler));
-    state.callback_handlers.upsert(service, method, cb);
+    state.callback_handlers.upsert((service, method), cb);
   });
 }
 
 /// Removes a local `(service, method)` callback.
 pub fn unregister_callback(service: &str, method: &str) -> bool {
-  with_state(|state| state.callback_handlers.remove(service, method))
+  with_state(|state| state.callback_handlers.remove((service, method)))
 }
 
 /// Calls a host or guest service over the binary `postcard` byte-bus.
@@ -1366,7 +1310,7 @@ enum DispatchTarget {
 #[inline]
 pub fn dispatch_call(service: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
   let target = with_state_ref(|s| {
-    if let Some(cb) = s.callback_handlers.get(service, method) {
+    if let Some(cb) = s.callback_handlers.get((service, method)) {
       return Some(DispatchTarget::Callback(Rc::clone(cb)));
     }
     if s.service_handlers.is_empty() {
@@ -1414,3 +1358,7 @@ impl ServiceRouter {
     provide(service, move |method, payload| self.dispatch(method, payload))
   }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub use crate::host::{NativeHostOverride, with_native_host};

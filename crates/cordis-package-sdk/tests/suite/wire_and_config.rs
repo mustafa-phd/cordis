@@ -726,3 +726,96 @@ fn wire_config_lazy_depth_enforcement_on_unconsumed_container_tails() {
     }
   }
 }
+
+#[cfg(all(feature = "runtime", feature = "std"))]
+#[test]
+fn streaming_wire_de_drains_unread_seq_and_map_tails_and_enforces_depth_bounds() {
+  use serde::de::{MapAccess, Visitor};
+
+  fn nested_arrays(depth: usize, leaf: WireConfigValue) -> WireConfigValue {
+    (0..depth).fold(leaf, |acc, _| cfg_val!([acc]))
+  }
+  fn nested_objects(depth: usize, leaf: WireConfigValue) -> WireConfigValue {
+    (0..depth).fold(leaf, |acc, i| cfg_val!({ format!("k{i}") => acc }))
+  }
+
+  // 1. Fixed-size array and tuple fields inside a struct followed by sibling fields:
+  //    extra trailing elements in the wire array must be drained so sibling fields stay aligned.
+  #[derive(Debug, PartialEq, Eq, Deserialize)]
+  struct FixedWithSiblings {
+    pair_arr: [i64; 2],
+    after_arr: String,
+    pair_tup: (i64, bool),
+    after_tup: u32,
+  }
+  let wire_siblings = cfg_val!({
+    "pair_arr" => [10, 20, 99, 100],
+    "after_arr" => "aligned-1",
+    "pair_tup" => [7, true, "extra-ignored"],
+    "after_tup" => 42,
+  });
+  let decoded = apply_and_capture::<FixedWithSiblings>(&encode(&wire_siblings).unwrap()).unwrap();
+  assert_eq!(decoded, FixedWithSiblings { pair_arr: [10, 20], after_arr: "aligned-1".into(), pair_tup: (7, true), after_tup: 42 });
+
+  // 2. Partial map inside a struct followed by a sibling field: unread map entries must be drained.
+  #[derive(Debug, PartialEq, Eq)]
+  struct FirstEntry(i64);
+  impl<'de> Deserialize<'de> for FirstEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+      struct V;
+      impl<'de> Visitor<'de> for V {
+        type Value = FirstEntry;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+          f.write_str("map starting with integer field")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+          let (_, v): (String, i64) = map.next_entry()?.ok_or_else(|| serde::de::Error::custom("empty map"))?;
+          Ok(FirstEntry(v))
+        }
+      }
+      deserializer.deserialize_map(V)
+    }
+  }
+  #[derive(Debug, PartialEq, Eq, Deserialize)]
+  struct MapWithSibling {
+    partial: FirstEntry,
+    sibling: String,
+  }
+  let wire_map_sibling = cfg_val!({
+    "partial" => { "a" => 11, "b" => [1, 2, 3], "c" => { "nested" => true } },
+    "sibling" => "still-aligned",
+  });
+  assert_eq!(apply_and_capture::<MapWithSibling>(&encode(&wire_map_sibling).unwrap()).unwrap(), MapWithSibling { partial: FirstEntry(11), sibling: "still-aligned".into() });
+
+  // 3. Top-level partial sequence and partial map drain unread tails cleanly without trailing-bytes errors.
+  let top_seq = cfg_val!([7, "tail-1", [1, 2]]);
+  let top_map = cfg_val!({ "keep" => 7, "drop1" => "x", "drop2" => { "k" => 1 } });
+  assert_eq!(apply_and_capture::<(i64,)>(&encode(&top_seq).unwrap()).unwrap(), (7,));
+  assert_eq!(apply_and_capture::<FirstEntry>(&encode(&top_map).unwrap()).unwrap(), FirstEntry(7));
+
+  // 4. Over-deep unread tails in streaming WireDe are rejected with DepthExceeded during drain.
+  let deep_seq_tail = cfg_val!([7, nested_arrays(MAX_CONFIG_DECODE_DEPTH, cfg_val!(1))]);
+  let deep_map_tail = cfg_val!({ "keep" => 7, "tail" => nested_objects(MAX_CONFIG_DECODE_DEPTH, cfg_val!(1)) });
+  let depth_needle = format!("nesting depth exceeds limit of {MAX_CONFIG_DECODE_DEPTH}");
+  let err_seq = apply_and_capture::<(i64,)>(&encode(&deep_seq_tail).unwrap()).unwrap_err();
+  let err_map = apply_and_capture::<FirstEntry>(&encode(&deep_map_tail).unwrap()).unwrap_err();
+  assert!(err_seq.contains(&depth_needle), "expected depth error for deep seq tail, got: {err_seq}");
+  assert!(err_map.contains(&depth_needle), "expected depth error for deep map tail, got: {err_map}");
+
+  // 5. Scalar / Option decoding at exact wire_depth boundary vs one level past it.
+  //    MAX_CONFIG_DECODE_DEPTH nested arrays with Option<i64> leaf succeeds;
+  //    DEFAULT_MAX_WIRE_DEPTH nested arrays with scalar/Option leaf is rejected cleanly.
+  #[derive(Debug, PartialEq, Deserialize)]
+  #[serde(untagged)]
+  enum OptTree {
+    Leaf(Option<i64>),
+    Seq(Vec<OptTree>),
+  }
+  let at_config_limit = nested_arrays(MAX_CONFIG_DECODE_DEPTH, cfg_val!(null));
+  assert!(apply_and_capture::<OptTree>(&encode(&at_config_limit).unwrap()).is_ok());
+
+  let past_wire_limit = nested_arrays(DEFAULT_MAX_WIRE_DEPTH + 1, cfg_val!(null));
+  let wire_bytes = postcard::to_allocvec(&past_wire_limit).unwrap();
+  let err_wire = apply_and_capture::<OptTree>(&wire_bytes).unwrap_err();
+  assert!(err_wire.contains(&format!("nesting depth exceeds limit of {DEFAULT_MAX_WIRE_DEPTH}")), "expected wire depth error, got: {err_wire}");
+}
