@@ -788,6 +788,7 @@ fn manifest_limits_profiles_wasi_policy_and_unknown_field_denial() {
         max_args: 0,
         max_stdio_line_bytes: 128,
         max_stdio_buffer_bytes: 512,
+        ..Default::default()
       },
     )
     .env

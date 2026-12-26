@@ -142,8 +142,12 @@ fn clamp_wasi_with_limits(policy: &WasmWasiPolicy, ceiling: &WasmWasiPolicy, l: 
       allow_args: l.wasi_allow_args,
       allow_wall_clock: l.wasi_allow_wall_clock,
       allow_monotonic_clock: l.wasi_allow_monotonic_clock,
+      allow_tcp: l.wasi_allow_tcp,
+      allow_udp: l.wasi_allow_udp,
+      allow_ip_name_lookup: l.wasi_allow_ip_name_lookup,
       max_env_entries: l.max_wasi_env_entries,
       max_args: l.max_wasi_args,
+      max_socket_addrs: l.max_wasi_socket_addrs,
       max_stdio_line_bytes: l.effective_max_stdio_line_bytes(),
       max_stdio_buffer_bytes: l.effective_max_stdio_buffer_bytes(),
     },
@@ -418,7 +422,14 @@ impl WasmPluginLoader {
         Ok(clamp_wasi_with_limits(p, &self.wasi_policy, l))
       }
       None => {
-        let req = WasmWasiPolicy { preopened_dirs: Vec::new(), ..self.wasi_policy.clone() };
+        let req = WasmWasiPolicy {
+          preopened_dirs: Vec::new(),
+          allow_tcp: false,
+          allow_udp: false,
+          allow_ip_name_lookup: false,
+          allowed_socket_addrs: std::collections::BTreeSet::new(),
+          ..self.wasi_policy.clone()
+        };
         Ok(clamp_wasi_with_limits(&req, &self.wasi_policy, l))
       }
     }

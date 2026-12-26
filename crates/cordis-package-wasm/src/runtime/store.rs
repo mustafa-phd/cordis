@@ -21,8 +21,9 @@ use cordis_core::{
 #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
 use std::sync::atomic::AtomicUsize;
 use std::{
-  collections::HashMap,
+  collections::{HashMap, HashSet},
   io,
+  net::SocketAddr,
   pin::Pin,
   sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
   sync::{Arc, Mutex},
@@ -40,6 +41,7 @@ use wasmtime_wasi::{
   clocks::{HostMonotonicClock, HostWallClock},
   p2::OutputStream,
   p2::pipe::{AsyncWriteStream, SinkOutputStream},
+  sockets::SocketAddrUse,
 };
 pub(super) const STDIO_WRITE_BUDGET: usize = 64 * 1024;
 pub(super) struct DeniedWallClock;
@@ -297,6 +299,22 @@ impl WasmStoreState {
       wb.preopened_dir(&canon_host, &mount.guest_path, perms)
         .map_err(|e| WasmHostError::CapabilityDenied(format!("failed to configure WASI preopened directory {:?} -> {:?}: {e}", mount.host_path, mount.guest_path)))?;
     }
+    let allowed_socket_addrs: Arc<HashSet<SocketAddr>> = Arc::new(wp.allowed_socket_addrs.iter().filter_map(|s| s.parse::<SocketAddr>().ok()).collect());
+    let (allow_tcp, allow_udp) = (wp.allow_tcp, wp.allow_udp);
+    wb.allow_tcp(allow_tcp).allow_udp(allow_udp).allow_ip_name_lookup(wp.allow_ip_name_lookup).socket_addr_check(move |addr, reason| {
+      let allowed = Arc::clone(&allowed_socket_addrs);
+      Box::pin(async move {
+        if allowed.is_empty() {
+          return false;
+        }
+        match reason {
+          SocketAddrUse::TcpBind => allow_tcp && (allowed.contains(&addr) || (addr.ip().is_unspecified() && addr.port() == 0)),
+          SocketAddrUse::TcpConnect | SocketAddrUse::TcpListen | SocketAddrUse::TcpAccept => allow_tcp && allowed.contains(&addr),
+          SocketAddrUse::UdpBind => allow_udp && (allowed.contains(&addr) || (addr.ip().is_unspecified() && addr.port() == 0)),
+          SocketAddrUse::UdpSend | SocketAddrUse::UdpReceive => allow_udp && allowed.contains(&addr),
+        }
+      })
+    });
     let (store_limits, invocation_fuel_budget, max_wasi_resources) = (TrackingStoreLimits::new(limits.build_store_limits()), limits.effective_init_fuel(), limits.max_wasi_resources.max(1));
     let (max_payload_bytes, max_host_calls, host_call_fuel_cost) = (limits.max_payload_bytes, limits.max_host_calls, limits.host_call_fuel_cost.unwrap_or(0));
     let mut wasi_table = wasmtime_wasi::ResourceTable::new();

@@ -1109,6 +1109,7 @@ async fn runtime_payload_string_config_schema_dispose_and_wire_hardening() {
     max_args,
     max_stdio_line_bytes: 1024,
     max_stdio_buffer_bytes: 4096,
+    ..Default::default()
   };
   let empty_c = WasmWasiPolicy::bounded_logger();
   let cl = WasmWasiPolicy::bounded_logger().with_env("SECRET", "leaked").with_args(["--flag"]).clamp_to(&empty_c, allow_caps(64, 64));

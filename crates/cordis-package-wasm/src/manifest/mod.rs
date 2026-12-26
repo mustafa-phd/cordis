@@ -2,7 +2,7 @@ use crate::{abi::is_reserved_service_name, error::WasmHostError, limits::WasmRes
 pub use cordis_integrity::constant_time_eq_32;
 use cordis_spec::ConfigValue;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 pub const WASM_MANIFEST_SIDECAR_EXT: &str = "postcard";
 pub const DEFAULT_MAX_SIDECAR_MANIFEST_BYTES: usize = 64 * 1024;
 macro_rules! set_builders {
@@ -122,6 +122,7 @@ def_struct! {
   #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)] #[serde(default, deny_unknown_fields)] pub struct WasmWasiPolicy {
     pub stdio_mode: WasmWasiStdioMode, pub allow_stdout: bool, pub allow_stderr: bool, pub env: BTreeMap<String, String>, pub args: Vec<String>, pub allow_wall_clock: bool,
     pub allow_monotonic_clock: bool, pub max_stdio_line_bytes: Option<usize>, pub max_stdio_buffer_bytes: Option<usize>, pub preopened_dirs: Vec<WasmWasiPreopenDir>,
+    pub allow_tcp: bool, pub allow_udp: bool, pub allow_ip_name_lookup: bool, pub allowed_socket_addrs: BTreeSet<String>,
   }
 }
 impl WasmWasiPolicy {
@@ -133,8 +134,19 @@ impl WasmWasiPolicy {
     with_stderr(a: bool) => allow_stderr = a;
     with_wall_clock(a: bool) => allow_wall_clock = a;
     with_monotonic_clock(a: bool) => allow_monotonic_clock = a;
+    with_tcp(a: bool) => allow_tcp = a;
+    with_udp(a: bool) => allow_udp = a;
+    with_ip_name_lookup(a: bool) => allow_ip_name_lookup = a;
     with_max_stdio_line_bytes(b: usize) => max_stdio_line_bytes = Some(b);
     with_max_stdio_buffer_bytes(b: usize) => max_stdio_buffer_bytes = Some(b);
+  }
+  pub fn with_allowed_socket_addr(mut self, addr: impl Into<String>) -> Self {
+    self.allowed_socket_addrs.insert(addr.into());
+    self
+  }
+  pub fn with_allowed_socket_addrs(mut self, addrs: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    self.allowed_socket_addrs.extend(addrs.into_iter().map(Into::into));
+    self
   }
   pub fn with_env(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
     self.env.insert(k.into(), v.into());
@@ -185,6 +197,11 @@ impl WasmWasiPolicy {
         bail_if!(!seen_guests.insert(norm_guest), Err(inv(format!("wasi.preopened_dirs contains duplicate guest_path {:?}", dir.guest_path))));
       }
     }
+    for addr in &self.allowed_socket_addrs {
+      bail_if!(addr.trim().is_empty(), Err(inv("wasi.allowed_socket_addrs entry cannot be empty")));
+      bail_if!(addr.as_bytes().contains(&0), Err(inv("wasi.allowed_socket_addrs entry cannot contain NUL")));
+      bail_if!(addr.trim() != addr || addr.parse::<std::net::SocketAddr>().is_err(), Err(inv(format!("wasi.allowed_socket_addrs entry {addr:?} is not a valid IP:port socket address"))));
+    }
     Ok(())
   }
   pub fn clamp_to(&self, ceiling: &Self, limits: WasmWasiClampLimits) -> Self {
@@ -232,6 +249,22 @@ impl WasmWasiPolicy {
         }
       }
     }
+    let allow_tcp = self.allow_tcp && ceiling.allow_tcp && limits.allow_tcp;
+    let allow_udp = self.allow_udp && ceiling.allow_udp && limits.allow_udp;
+    let allow_ip_name_lookup = self.allow_ip_name_lookup && ceiling.allow_ip_name_lookup && limits.allow_ip_name_lookup;
+    let mut allowed_socket_addrs = BTreeSet::new();
+    if (allow_tcp || allow_udp) && limits.max_socket_addrs > 0 && !self.allowed_socket_addrs.is_empty() && !ceiling.allowed_socket_addrs.is_empty() {
+      let ceiling_addrs: HashSet<std::net::SocketAddr> = ceiling.allowed_socket_addrs.iter().filter_map(|s| s.parse::<std::net::SocketAddr>().ok()).collect();
+      for addr in &self.allowed_socket_addrs {
+        when!(allowed_socket_addrs.len() >= limits.max_socket_addrs => break);
+        if addr.trim() == addr
+          && let Ok(parsed) = addr.parse::<std::net::SocketAddr>()
+          && ceiling_addrs.contains(&parsed)
+        {
+          allowed_socket_addrs.insert(addr.clone());
+        }
+      }
+    }
     Self {
       stdio_mode: if is_log { WasmWasiStdioMode::BoundedLogger } else { WasmWasiStdioMode::Drop },
       allow_stdout: is_log && self.allow_stdout && ceiling.allow_stdout && limits.allow_stdout,
@@ -243,13 +276,18 @@ impl WasmWasiPolicy {
       max_stdio_line_bytes: Some(res_line),
       max_stdio_buffer_bytes: Some(res_buf),
       preopened_dirs,
+      allow_tcp,
+      allow_udp,
+      allow_ip_name_lookup,
+      allowed_socket_addrs,
     }
   }
 }
 def_struct! {
   #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)] pub struct WasmWasiClampLimits {
-    pub allow_stdout: bool, pub allow_stderr: bool, pub allow_env: bool, pub allow_args: bool, pub allow_wall_clock: bool, pub allow_monotonic_clock: bool, pub max_env_entries: usize,
-    pub max_args: usize, pub max_stdio_line_bytes: usize, pub max_stdio_buffer_bytes: usize,
+    pub allow_stdout: bool, pub allow_stderr: bool, pub allow_env: bool, pub allow_args: bool, pub allow_wall_clock: bool, pub allow_monotonic_clock: bool, pub allow_tcp: bool,
+    pub allow_udp: bool, pub allow_ip_name_lookup: bool, pub max_env_entries: usize, pub max_args: usize, pub max_socket_addrs: usize, pub max_stdio_line_bytes: usize,
+    pub max_stdio_buffer_bytes: usize,
   }
 }
 def_struct! {
@@ -394,8 +432,9 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
           .field("stdio_mode", opt(SchemaType::String { min_len: None, max_len: None, one_of: Some(vec!["drop".into(), "bounded_logger".into()]), format: None }), false)
           .field("env", opt(SchemaType::Map { values: Box::new(s()), min_properties: None, max_properties: None }), false)
           .field("args", opt(sa()), false)
-          .field("preopened_dirs", opt(SchemaType::Array { items: Box::new(preopen_dir), max_items: None, min_items: None, unique_items: false }), false),
-        "allow_stdout allow_stderr allow_wall_clock allow_monotonic_clock",
+          .field("preopened_dirs", opt(SchemaType::Array { items: Box::new(preopen_dir), max_items: None, min_items: None, unique_items: false }), false)
+          .field("allowed_socket_addrs", opt(sa()), false),
+        "allow_stdout allow_stderr allow_wall_clock allow_monotonic_clock allow_tcp allow_udp allow_ip_name_lookup",
         &|| SchemaType::Boolean,
       ),
       "max_stdio_line_bytes max_stdio_buffer_bytes",
