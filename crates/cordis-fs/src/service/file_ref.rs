@@ -101,6 +101,18 @@ impl OpenedFile {
     }
     Ok(())
   }
+  fn state_mut(&mut self) -> &mut IoState {
+    self.state.get_mut().unwrap_or_else(PoisonError::into_inner)
+  }
+  fn poll_drain_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    if let IoState::Write(fut) = self.state_mut() {
+      let res = ready!(fut.as_mut().poll(cx));
+      *self.state_mut() = IoState::Idle;
+      let (_, next_cursor) = res?;
+      self.cursor = next_cursor;
+    }
+    Poll::Ready(Ok(()))
+  }
 }
 macro_rules! fwd_handle {
   ($(fn $name:ident(&self $(, $a:ident: $t:ty)*) -> $ret:ty;)*) => {
@@ -124,24 +136,27 @@ impl FileHandle for OpenedFile {
   fn write_at(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<usize>> {
     Box::pin(async move { self.inner.active_for(self.inner.can_write, "writing")?.write_at(offset, data).await })
   }
+  fn append_write(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<(usize, u64)>> {
+    Box::pin(async move { self.inner.active_for(self.inner.can_write, "writing")?.append_write(offset, data).await })
+  }
 }
 impl AsyncRead for OpenedFile {
   fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
     let this = self.get_mut();
-    let state = this.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+    ready!(this.poll_drain_write(cx))?;
     let res = loop {
-      if let IoState::Read(fut) = state {
+      if let IoState::Read(fut) = this.state_mut() {
         break ready!(fut.as_mut().poll(cx));
       }
-      *state = IoState::Idle;
+      *this.state_mut() = IoState::Idle;
       let handle = this.inner.active_for(this.inner.can_read, "reading")?;
       if buf.is_empty() {
         return Poll::Ready(Ok(0));
       }
       let (offset, len) = (this.cursor, buf.len());
-      *state = IoState::Read(Box::pin(async move { handle.read_at(offset, len).await }));
+      *this.state_mut() = IoState::Read(Box::pin(async move { handle.read_at(offset, len).await }));
     };
-    *state = IoState::Idle;
+    *this.state_mut() = IoState::Idle;
     let bytes = res?;
     let n = bytes.len().min(buf.len());
     buf[..n].copy_from_slice(&bytes[..n]);
@@ -152,72 +167,75 @@ impl AsyncRead for OpenedFile {
 impl AsyncWrite for OpenedFile {
   fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
     let this = self.get_mut();
-    let state = this.state.get_mut().unwrap_or_else(PoisonError::into_inner);
     let res = loop {
-      if let IoState::Write(fut) = state {
+      if let IoState::Write(fut) = this.state_mut() {
         break ready!(fut.as_mut().poll(cx));
       }
-      *state = IoState::Idle;
+      *this.state_mut() = IoState::Idle;
       let handle = this.inner.active_for(this.inner.can_write, "writing")?;
       if buf.is_empty() {
         return Poll::Ready(Ok(0));
       }
       let (append, offset, data) = (this.inner.append, this.cursor, buf.to_vec());
-      *state = IoState::Write(Box::pin(async move {
-        let base = if append { handle.stat().await?.size } else { offset };
-        let n = handle.write_at(base, data).await?;
-        Ok((n, base.saturating_add(n as u64)))
+      *this.state_mut() = IoState::Write(Box::pin(async move {
+        if append {
+          handle.append_write(offset, data).await
+        } else {
+          let n = handle.write_at(offset, data).await?;
+          Ok((n, offset.saturating_add(n as u64)))
+        }
       }));
     };
-    *state = IoState::Idle;
+    *this.state_mut() = IoState::Idle;
     let (n, next_cursor) = res?;
     this.cursor = next_cursor;
     Poll::Ready(Ok(n))
   }
   fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     let this = self.get_mut();
-    let state = this.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+    ready!(this.poll_drain_write(cx))?;
     let res = loop {
-      if let IoState::Flush(fut) = state {
+      if let IoState::Flush(fut) = this.state_mut() {
         break ready!(fut.as_mut().poll(cx));
       }
-      *state = IoState::Idle;
+      *this.state_mut() = IoState::Idle;
       let handle = this.inner.active()?;
-      *state = IoState::Flush(Box::pin(async move { handle.sync_data().await }));
+      *this.state_mut() = IoState::Flush(Box::pin(async move { handle.sync_data().await }));
     };
-    *state = IoState::Idle;
+    *this.state_mut() = IoState::Idle;
     Poll::Ready(res.map_err(Into::into))
   }
   fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     let this = self.get_mut();
-    let state = this.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+    ready!(this.poll_drain_write(cx))?;
     let res = loop {
-      if let IoState::Close(fut) = state {
+      if let IoState::Close(fut) = this.state_mut() {
         break ready!(fut.as_mut().poll(cx));
       }
-      *state = IoState::Idle;
-      let Some(handle) = this.inner.take_handle() else {
+      *this.state_mut() = IoState::Idle;
+      let Ok(handle) = this.inner.active() else {
         return Poll::Ready(Ok(()));
       };
-      *state = IoState::Close(Box::pin(async move { handle.close().await }));
+      *this.state_mut() = IoState::Close(Box::pin(async move { handle.close().await }));
     };
-    *state = IoState::Idle;
+    *this.state_mut() = IoState::Idle;
+    let _ = this.inner.take_handle();
     Poll::Ready(res.map_err(Into::into))
   }
 }
 impl AsyncSeek for OpenedFile {
   fn poll_seek(self: Pin<&mut Self>, cx: &mut Context<'_>, pos: SeekFrom) -> Poll<io::Result<u64>> {
     let this = self.get_mut();
-    let state = this.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+    ready!(this.poll_drain_write(cx))?;
     match pos {
       SeekFrom::Start(offset) => {
-        *state = IoState::Idle;
+        *this.state_mut() = IoState::Idle;
         this.inner.active()?;
         this.cursor = offset;
         Poll::Ready(Ok(offset))
       }
       SeekFrom::Current(delta) => {
-        *state = IoState::Idle;
+        *this.state_mut() = IoState::Idle;
         this.inner.active()?;
         let next = checked_seek(this.cursor, delta)?;
         this.cursor = next;
@@ -225,16 +243,16 @@ impl AsyncSeek for OpenedFile {
       }
       SeekFrom::End(delta) => {
         let res = loop {
-          if let IoState::SeekEnd { delta: prev, fut } = state
+          if let IoState::SeekEnd { delta: prev, fut } = this.state_mut()
             && *prev == delta
           {
             break ready!(fut.as_mut().poll(cx));
           }
-          *state = IoState::Idle;
+          *this.state_mut() = IoState::Idle;
           let handle = this.inner.active()?;
-          *state = IoState::SeekEnd { delta, fut: Box::pin(async move { handle.stat().await }) };
+          *this.state_mut() = IoState::SeekEnd { delta, fut: Box::pin(async move { handle.stat().await }) };
         };
-        *state = IoState::Idle;
+        *this.state_mut() = IoState::Idle;
         let next = checked_seek(res?.size, delta)?;
         this.cursor = next;
         Poll::Ready(Ok(next))

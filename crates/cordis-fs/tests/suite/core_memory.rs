@@ -1767,3 +1767,116 @@ async fn memory_statfs_reflects_quota_and_errors() {
   assert!(!NoStatFs.supported_ops().statfs);
   assert_err!(fs2.statfs("custom:///a").await, NotSupported);
 }
+
+#[tokio::test]
+async fn policy_restricted_watcher_remount_enforces_policy_and_redacts_errors() {
+  use cordis_fs::{FsError, FsPolicy, FsProvider, FsResult, SupportedOps, WatchDisposer, Watcher};
+  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+  enum ResolveMode {
+    Same,
+    Outside(Url),
+    ErrSecret(Url),
+    WatchErrSecret(Url),
+  }
+  struct RemountWatchProvider {
+    mode: ResolveMode,
+    saw_policy: Arc<AtomicBool>,
+    watch_calls: Arc<AtomicUsize>,
+    disposed: Arc<AtomicUsize>,
+  }
+  impl RemountWatchProvider {
+    fn new(mode: ResolveMode) -> (Self, Arc<AtomicBool>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+      let saw_policy = Arc::new(AtomicBool::new(false));
+      let watch_calls = Arc::new(AtomicUsize::new(0));
+      let disposed = Arc::new(AtomicUsize::new(0));
+      (Self { mode, saw_policy: Arc::clone(&saw_policy), watch_calls: Arc::clone(&watch_calls), disposed: Arc::clone(&disposed) }, saw_policy, watch_calls, disposed)
+    }
+  }
+  impl FsProvider for RemountWatchProvider {
+    fn supported_ops(&self) -> SupportedOps {
+      SupportedOps { watch: true, realpath: true, ..SupportedOps::default() }
+    }
+    fn resolve_watch_url_with_policy(&self, url: &Url, policy: Option<&FsPolicy>) -> Option<FsResult<Url>> {
+      self.saw_policy.store(policy.is_some(), Ordering::SeqCst);
+      Some(match &self.mode {
+        ResolveMode::Same | ResolveMode::WatchErrSecret(_) => Ok(url.clone()),
+        ResolveMode::Outside(u) => Ok(u.clone()),
+        ResolveMode::ErrSecret(u) => Err(FsError::new(FsErrorCode::NotFound, Some(u.clone()), format!("secret {u}"))),
+      })
+    }
+    fn watch(&self, w: Arc<Watcher>) -> FsResult<WatchDisposer> {
+      self.watch_calls.fetch_add(1, Ordering::SeqCst);
+      if let ResolveMode::WatchErrSecret(u) = &self.mode {
+        return Err(FsError::new(FsErrorCode::PermissionDenied, Some(u.clone()), format!("secret {u}")));
+      }
+      assert!(w.policy().is_some(), "watcher policy must be preserved across remount");
+      let disposed = Arc::clone(&self.disposed);
+      Ok(Box::new(move || {
+        disposed.fetch_add(1, Ordering::SeqCst);
+      }))
+    }
+  }
+
+  let allowed_url = Url::parse("remount:///allowed/").unwrap();
+  let secret_url = Url::parse("remount:///secret/private/").unwrap();
+  let host_fs = Fs::new();
+  let (base_prov, base_pol, base_calls, base_disp) = RemountWatchProvider::new(ResolveMode::Same);
+  let _base = host_fs.mount("remount:", Arc::new(base_prov)).unwrap();
+
+  let restricted = host_fs.with_intercept(FsIntercept::allow(allowed_url.as_str(), FsPermissionSet::WATCH)).unwrap();
+  let watcher = restricted.watch(&allowed_url).unwrap();
+  assert!(base_pol.load(Ordering::SeqCst));
+  assert_eq!(base_calls.load(Ordering::SeqCst), 1);
+
+  let (tx_err, mut rx_err) = tokio::sync::mpsc::unbounded_channel();
+  let _unsub = watcher.on_error(move |e| {
+    let _ = tx_err.send(e);
+  });
+
+  // 1. Remount to a provider resolving outside policy: must stay detached and emit redacted InterceptDenied.
+  let (out_prov, out_pol, out_calls, _) = RemountWatchProvider::new(ResolveMode::Outside(secret_url.clone()));
+  let g_out = host_fs.mount(allowed_url.as_str(), Arc::new(out_prov)).unwrap();
+  let err = recv_timeout(&mut rx_err).await;
+  assert!(out_pol.load(Ordering::SeqCst), "host remount must forward watcher policy");
+  assert_eq!(out_calls.load(Ordering::SeqCst), 0, "denied remount must not attach provider watch");
+  assert_eq!(base_disp.load(Ordering::SeqCst), 1, "previous mount disposer must run");
+  assert_eq!(err.code, FsErrorCode::InterceptDenied);
+  assert_eq!(err.url.as_deref(), Some(&allowed_url));
+  assert!(!err.message.contains("secret"), "error leaked secret path: {}", err.message);
+
+  // 2. Unmount restores base mount cleanly with policy preserved.
+  drop(g_out);
+  assert_eq!(base_calls.load(Ordering::SeqCst), 2);
+  assert!(watcher.policy().is_some());
+
+  // 3. Remount where resolve_watch_url_with_policy fails with a secret URL: error must be redacted.
+  let (err_prov, err_pol, err_calls, _) = RemountWatchProvider::new(ResolveMode::ErrSecret(secret_url.clone()));
+  let g_err = host_fs.mount(allowed_url.as_str(), Arc::new(err_prov)).unwrap();
+  let err = recv_timeout(&mut rx_err).await;
+  assert!(err_pol.load(Ordering::SeqCst));
+  assert_eq!(err_calls.load(Ordering::SeqCst), 0);
+  assert_eq!(err.code, FsErrorCode::InterceptDenied);
+  assert_eq!(err.url.as_deref(), Some(&allowed_url));
+  assert!(!err.message.contains("secret"), "error leaked secret path: {}", err.message);
+  drop(g_err);
+
+  // 4. Remount where provider.watch() fails with a secret URL: error must be redacted.
+  let (werr_prov, _, werr_calls, _) = RemountWatchProvider::new(ResolveMode::WatchErrSecret(secret_url));
+  let g_werr = host_fs.mount(allowed_url.as_str(), Arc::new(werr_prov)).unwrap();
+  let err = recv_timeout(&mut rx_err).await;
+  assert_eq!(werr_calls.load(Ordering::SeqCst), 1);
+  assert_eq!(err.code, FsErrorCode::InterceptDenied);
+  assert_eq!(err.url.as_deref(), Some(&allowed_url));
+  assert!(!err.message.contains("secret"), "error leaked secret path: {}", err.message);
+  drop(g_werr);
+
+  // 5. Remount to another permitted provider rebinds cleanly and preserves watcher policy.
+  let (ok_prov, ok_pol, ok_calls, ok_disp) = RemountWatchProvider::new(ResolveMode::Same);
+  let _g_ok = host_fs.mount(allowed_url.as_str(), Arc::new(ok_prov)).unwrap();
+  assert!(ok_pol.load(Ordering::SeqCst));
+  assert_eq!(ok_calls.load(Ordering::SeqCst), 1);
+  assert!(watcher.policy().is_some());
+  watcher.dispose();
+  assert_eq!(ok_disp.load(Ordering::SeqCst), 1);
+}

@@ -175,11 +175,29 @@ pub(super) fn stat_sync(path: &Path, root: Option<&Path>, cache: Option<&RootCac
 
 #[cfg(unix)]
 pub(super) fn statfs_sync(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, trail: bool, url: &Url) -> FsResult<StatFs> {
-  let sv = if let Some(rp) = root {
-    let conf = ConfinedRoot::open(rp, cache, url, Op::Other, false)?;
-    let resolved = conf.resolve_path_buf(path, url, false)?;
-    stat_sync(&resolved, Some(rp), cache, true, trail, url)?;
-    rustix::fs::statvfs(&resolved).map_err(|e| err_for(true, io::Error::from(e), url, Op::Other))?
+  let sv = if root.is_some() {
+    use cap_std::fs::{OpenOptions as CapOpenOptions, OpenOptionsExt as _};
+    use std::os::fd::AsFd as _;
+    let mut target = Target::open(path, root, cache, url, Op::Other, false, false)?;
+    target.run_io(true, trail, url, Op::Other, false, |t| {
+      if t.is_root {
+        return rustix::fs::fstatvfs(t.handle.as_fd()).map_err(io::Error::from);
+      }
+      if trail {
+        let dir = t.handle.open_dir(&t.rel)?;
+        return rustix::fs::fstatvfs(dir.as_fd()).map_err(io::Error::from);
+      }
+      let mut opts = CapOpenOptions::new();
+      opts.read(true).custom_flags(libc::O_NONBLOCK);
+      match t.handle.open_with(&t.rel, &opts) {
+        Ok(file) => rustix::fs::fstatvfs(file.as_fd()).map_err(io::Error::from),
+        Err(e) if e.kind() == ErrorKind::IsADirectory => {
+          let dir = t.handle.open_dir(&t.rel)?;
+          rustix::fs::fstatvfs(dir.as_fd()).map_err(io::Error::from)
+        }
+        Err(e) => Err(e),
+      }
+    })?
   } else {
     if trail {
       let m = std::fs::metadata(path).map_err(|e| io_err(e, url, Op::Other))?;
@@ -794,6 +812,24 @@ impl FileHandle for LocalFileHandle {
     }
     let append = self.append;
     self.run_with(file_res, move |file, url| if append { write_append_all(&file, &data, &url) } else { write_at_all(&file, offset, &data, &url) })
+  }
+  fn append_write(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<(usize, u64)>> {
+    let file_res = self.get_file_for(self.can_write, "writing");
+    if data.is_empty() {
+      return Box::pin(std::future::ready(file_res.map(|_| (0, offset))));
+    }
+    let append = self.append;
+    self.run_with(file_res, move |file, url| {
+      if append {
+        use std::io::Seek as _;
+        let n = write_append_all(&file, &data, &url)?;
+        let pos = (&*file).stream_position().map_err(|e| io_err(e, &url, Op::Mut))?;
+        Ok((n, pos))
+      } else {
+        let n = write_at_all(&file, offset, &data, &url)?;
+        Ok((n, offset.saturating_add(n as u64)))
+      }
+    })
   }
   fwd_local_handle! {
     truncate(&self, len: u64) -> () => self.run_with(self.get_file_for(self.can_write, "writing"), move |file, url| file.set_len(len).map_err(|e| io_err(e, &url, Op::Mut)));

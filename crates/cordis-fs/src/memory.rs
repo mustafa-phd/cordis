@@ -764,6 +764,31 @@ impl MemoryFileHandle {
     }
     Ok(out)
   }
+  fn write_impl(&self, offset: u64, data: Vec<u8>) -> FsResult<(usize, u64)> {
+    if data.is_empty() {
+      return self.check_access(self.can_write, "writing").map(|()| (0, offset));
+    }
+    self.mutate_node(|g| {
+      let n = data.len();
+      let start_u64 = if self.append { g.data.len() as u64 } else { offset };
+      let end_u64 = start_u64.checked_add(n as u64).ok_or_else(|| size_limit_err(u64::MAX, self.max_file_bytes, &self.url))?;
+      ensure(end_u64 <= self.max_file_bytes, || size_limit_err(end_u64, self.max_file_bytes, &self.url))?;
+      let end = usize::try_from(end_u64).map_err(|_| fserr(FsErrorCode::Unknown, &self.url, "write offset overflow"))?;
+      let new_len = end_u64.max(g.data.len() as u64);
+      g.quota.try_adjust_bytes(g.tracked_bytes, new_len, &self.url)?;
+      let vec = Arc::make_mut(&mut g.data);
+      if self.append {
+        vec.extend_from_slice(&data);
+      } else {
+        if end > vec.len() {
+          vec.resize(end, 0);
+        }
+        vec[start_u64 as usize..end].copy_from_slice(&data);
+      }
+      g.tracked_bytes = new_len;
+      Ok((n, end_u64))
+    })
+  }
 }
 macro_rules! fwd_mem_handle {
   ($($name:ident(&$this:ident $(, $a:ident: $t:ty)*) -> $ret:ty => $body:expr;)*) => {
@@ -783,29 +808,10 @@ impl FileHandle for MemoryFileHandle {
     })())
   }
   fn write_at(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<usize>> {
-    if data.is_empty() {
-      return ready_fut(self.check_access(self.can_write, "writing").map(|()| 0));
-    }
-    ready_fut(self.mutate_node(|g| {
-      let n = data.len();
-      let start_u64 = if self.append { g.data.len() as u64 } else { offset };
-      let end_u64 = start_u64.checked_add(n as u64).ok_or_else(|| size_limit_err(u64::MAX, self.max_file_bytes, &self.url))?;
-      ensure(end_u64 <= self.max_file_bytes, || size_limit_err(end_u64, self.max_file_bytes, &self.url))?;
-      let end = usize::try_from(end_u64).map_err(|_| fserr(FsErrorCode::Unknown, &self.url, "write offset overflow"))?;
-      let new_len = end_u64.max(g.data.len() as u64);
-      g.quota.try_adjust_bytes(g.tracked_bytes, new_len, &self.url)?;
-      let vec = Arc::make_mut(&mut g.data);
-      if self.append {
-        vec.extend_from_slice(&data);
-      } else {
-        if end > vec.len() {
-          vec.resize(end, 0);
-        }
-        vec[start_u64 as usize..end].copy_from_slice(&data);
-      }
-      g.tracked_bytes = new_len;
-      Ok(n)
-    }))
+    ready_fut(self.write_impl(offset, data).map(|(n, _)| n))
+  }
+  fn append_write(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<(usize, u64)>> {
+    ready_fut(self.write_impl(offset, data))
   }
   fwd_mem_handle! {
     truncate(&self, len: u64) -> () => ready_fut(self.mutate_node(|g| truncate_node(g, len, self.max_file_bytes, &self.url)));
