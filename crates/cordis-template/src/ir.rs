@@ -1225,10 +1225,14 @@ fn compute_topo_metrics(node: &ExprNode, idx: usize, len: usize, metrics: &[(u32
       (mc.0.max(mt.0).max(me.0), usize::from(mc.1).max(usize::from(mt.1)).max(usize::from(me.1)).max(1), 1u32.saturating_add(mc.2).saturating_add(mt.2).saturating_add(me.2))
     }
     ExprNode::Call { args, .. } | ExprNode::List(args) => {
-      let (mut mc, mut peak, mut w) = (0u32, 1usize, 1u32);
+      let mut mc = 0u32;
+      let mut peak = 1usize;
+      let mut w = 1u32;
       for (i, &arg) in args.iter().enumerate() {
         let Some(ma) = get(arg)? else { return Ok(None) };
-        (mc, peak, w) = (mc.max(ma.0), peak.max(i.saturating_add(usize::from(ma.1))), w.saturating_add(ma.2));
+        mc = mc.max(ma.0);
+        peak = peak.max(i.saturating_add(usize::from(ma.1)));
+        w = w.saturating_add(ma.2);
       }
       (mc, peak, w)
     }
@@ -1252,8 +1256,15 @@ fn for_each_expr_child(node: &ExprNode, mut f: impl FnMut(ExprId)) {
   match node {
     ExprNode::Literal(_) | ExprNode::Local(_) | ExprNode::Var(_) | ExprNode::PropsMap | ExprNode::PropField(_) => {}
     ExprNode::PropIndex(a) | ExprNode::Field(a, _) | ExprNode::Not(a) | ExprNode::Neg(a) => f(*a),
-    ExprNode::Index(a, b) | ExprNode::Binary { left: a, right: b, .. } => [a, b].into_iter().copied().for_each(f),
-    ExprNode::Ternary { cond, then_expr, else_expr } => [cond, then_expr, else_expr].into_iter().copied().for_each(f),
+    ExprNode::Index(a, b) | ExprNode::Binary { left: a, right: b, .. } => {
+      f(*a);
+      f(*b);
+    }
+    ExprNode::Ternary { cond, then_expr, else_expr } => {
+      f(*cond);
+      f(*then_expr);
+      f(*else_expr);
+    }
     ExprNode::Call { args, .. } | ExprNode::List(args) => args.iter().copied().for_each(f),
   }
 }

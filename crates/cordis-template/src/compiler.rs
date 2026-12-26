@@ -1031,13 +1031,15 @@ fn decode_dom_id_attr(raw: &str) -> Option<Cow<'_, str>> {
       if idx > start {
         let ent_end = pos + 1 + idx + usize::from(rest.get(idx) == Some(&b';'));
         out.push_str(&decode_entities(&raw[pos..ent_end]));
-        (pos, handled) = (ent_end, true);
+        pos = ent_end;
+        handled = true;
       }
     } else if rest.first().is_some_and(u8::is_ascii_alphabetic) {
       let len = rest.iter().take_while(|b| b.is_ascii_alphanumeric()).count();
       if rest.get(len) == Some(&b';') {
         out.push(decode_dom_id_named_entity(&rest[..len])?);
-        (pos, handled) = (pos + len + 2, true);
+        pos += len + 2;
+        handled = true;
       }
     }
     if !handled {

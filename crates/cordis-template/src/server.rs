@@ -175,7 +175,8 @@ async fn render_mounted<T: Send + 'static>(
   t: Scoped<TemplateService>, resolved: Arc<(PathBuf, Option<PathBuf>)>, permit: OwnedSemaphorePermit, cancel: &Arc<AtomicBool>, slot_resolver: Option<TemplateSlotResolverService>,
   render: impl FnOnce(&CompiledTemplate, &RenderContext) -> Result<T, TemplateError> + Send + 'static,
 ) -> Result<(T, RenderOptions, OwnedSemaphorePermit), ServerError> {
-  let (render_timeout, cancel_bg) = (t.render_timeout().unwrap_or(TEMPLATE_RENDER_TIMEOUT), Arc::clone(cancel));
+  let render_timeout = t.render_timeout().unwrap_or(TEMPLATE_RENDER_TIMEOUT);
+  let cancel_bg = Arc::clone(cancel);
   run_blocking(render_timeout, cancel, move || {
     let (tpl, mut rc) = t.resolve_with_context(&resolved.0, resolved.1.as_deref(), cancel_bg)?;
     if let Some(resolver) = slot_resolver {
@@ -258,7 +259,9 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
         let render_timeout = t.render_timeout().unwrap_or(TEMPLATE_RENDER_TIMEOUT);
         let page = head_active.then(|| page_info_for_request(&req, &props));
         let (mut html, mut opts, _permit) = if slots_active {
-          let (cancel_bg, resolved_bg, t_bg) = (Arc::clone(&cancel), Arc::clone(&resolved), t.clone());
+          let cancel_bg = Arc::clone(&cancel);
+          let resolved_bg = Arc::clone(&resolved);
+          let t_bg = t.clone();
           let (tpl, mut rc) = run_blocking(render_timeout, &cancel, move || t_bg.resolve_with_context(&resolved_bg.0, resolved_bg.1.as_deref(), cancel_bg)).await?;
           if let Some(r) = active_resolver {
             rc.set_slot_resolver(Some(r));
