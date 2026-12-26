@@ -2027,6 +2027,8 @@ impl Scheduler {
       _ => return Err(ScheduleError::UnsupportedReschedule),
     };
 
+    job.trigger_queued = false;
+
     if flags & FLAG_PAUSED != 0 {
       job.logical_deadline = None;
       job.reschedule_gen = job.reschedule_gen.wrapping_add(1);
@@ -2045,6 +2047,7 @@ impl Scheduler {
       job.remaining = Duration::ZERO;
       job.has_paused_rem = false;
       job.reschedule_gen = job.reschedule_gen.wrapping_add(1);
+      job.state.set_next_run_ms(None);
       return Ok((None, false));
     }
     job.logical_deadline = None;
@@ -2568,7 +2571,9 @@ async fn driver_loop(mut guard: DriverDropGuard) {
       let now_ms = sched.clock.now_ms_at(now);
 
       while let Some(job_id) = inner.immediate_triggers.pop_front() {
-        if let Some((slot, job)) = inner.get_mut_by_id(job_id) {
+        if let Some((slot, job)) = inner.get_mut_by_id(job_id)
+          && job.trigger_queued
+        {
           job.trigger_queued = false;
           let (d, ev) = prepare_dispatch_slot(&mut inner, &sched, slot, now, now_ms, true, None);
           evicted_batch.extend(ev);

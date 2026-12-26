@@ -4361,3 +4361,227 @@ async fn try_schedule_in_after_cron_backoff_and_end_at_bounds() {
 
   root.fiber().dispose().await.unwrap();
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn reschedule_invalidates_queued_triggers_for_idle_and_paused_repeating_jobs() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  // 1. Idle Every: trigger() -> reschedule() invalidates the queued manual trigger and preserves the new heap deadline.
+  let (tx_ev, mut rx_ev) = mpsc::unbounded_channel();
+  let h_ev = timer
+    .schedule_in(&root, TimerSchedule::Every(Duration::from_millis(500)), JobOptions::new().with_name("idle-every-trig"), move || {
+      let tx = tx_ev.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    })
+    .unwrap();
+
+  assert!(h_ev.trigger());
+  h_ev.reschedule(TimerSchedule::Every(Duration::from_millis(80))).unwrap();
+
+  tokio::task::yield_now().await;
+  assert!(rx_ev.try_recv().is_err(), "stale manual trigger must not fire after reschedule");
+  assert_eq!(h_ev.runs(), 0);
+
+  tokio::time::advance(Duration::from_millis(79)).await;
+  tokio::task::yield_now().await;
+  assert!(rx_ev.try_recv().is_err(), "rescheduled Every must not fire before 80ms");
+
+  tokio::time::advance(Duration::from_millis(1)).await;
+  recv_tick(&mut rx_ev, "rescheduled idle Every tick").await;
+  assert_eq!(h_ev.runs(), 1);
+  h_ev.cancel();
+
+  // 2. Idle Cron: trigger() -> reschedule() invalidates the queued manual trigger and fires at the new cron schedule.
+  let (tx_cr, mut rx_cr) = mpsc::unbounded_channel();
+  let h_cr = timer
+    .schedule_in(&root, TimerSchedule::Cron(CronSchedule::parse("*/5 * * * * *").unwrap()), JobOptions::new().with_name("idle-cron-trig"), move || {
+      let tx = tx_cr.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    })
+    .unwrap();
+
+  assert!(h_cr.trigger());
+  h_cr.reschedule(TimerSchedule::Cron(CronSchedule::parse("*/2 * * * * *").unwrap())).unwrap();
+
+  tokio::task::yield_now().await;
+  assert!(rx_cr.try_recv().is_err(), "stale manual trigger must not fire after Cron reschedule");
+  assert_eq!(h_cr.runs(), 0);
+  assert!(h_cr.next_run().is_some());
+
+  tokio::time::advance(Duration::from_secs(2)).await;
+  recv_tick(&mut rx_cr, "rescheduled idle Cron tick").await;
+  assert_eq!(h_cr.runs(), 1);
+  h_cr.cancel();
+
+  // 3. Paused Every: pause -> trigger() -> reschedule() drops the queued trigger and stays paused until resume().
+  let (tx_pe, mut rx_pe) = mpsc::unbounded_channel();
+  let h_pe = timer
+    .schedule_in(&root, TimerSchedule::Every(Duration::from_millis(500)), JobOptions::new().with_name("paused-every-trig"), move || {
+      let tx = tx_pe.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    })
+    .unwrap();
+
+  assert!(h_pe.pause());
+  assert!(h_pe.trigger());
+  h_pe.reschedule(TimerSchedule::Every(Duration::from_millis(60))).unwrap();
+  assert!(h_pe.is_paused());
+  assert_eq!(h_pe.next_run(), None);
+
+  tokio::time::advance(Duration::from_millis(200)).await;
+  tokio::task::yield_now().await;
+  assert!(rx_pe.try_recv().is_err(), "paused Every must not fire stale trigger after reschedule");
+  assert_eq!(h_pe.runs(), 0);
+
+  assert!(h_pe.resume());
+  tokio::time::advance(Duration::from_millis(59)).await;
+  tokio::task::yield_now().await;
+  assert!(rx_pe.try_recv().is_err());
+  tokio::time::advance(Duration::from_millis(1)).await;
+  recv_tick(&mut rx_pe, "resumed paused Every after trigger+reschedule").await;
+  assert_eq!(h_pe.runs(), 1);
+  h_pe.cancel();
+
+  // 4. Paused Cron: pause -> trigger() -> reschedule() drops the queued trigger and stays paused until resume().
+  let (tx_pc, mut rx_pc) = mpsc::unbounded_channel();
+  let h_pc = timer
+    .schedule_in(&root, TimerSchedule::Cron(CronSchedule::parse("*/5 * * * * *").unwrap()), JobOptions::new().with_name("paused-cron-trig"), move || {
+      let tx = tx_pc.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    })
+    .unwrap();
+
+  assert!(h_pc.pause());
+  assert!(h_pc.trigger());
+  h_pc.reschedule(TimerSchedule::Cron(CronSchedule::parse("* * * * * *").unwrap())).unwrap();
+  assert!(h_pc.is_paused());
+  assert_eq!(h_pc.next_run(), None);
+
+  tokio::time::advance(Duration::from_secs(3)).await;
+  tokio::task::yield_now().await;
+  assert!(rx_pc.try_recv().is_err(), "paused Cron must not fire stale trigger after reschedule");
+  assert_eq!(h_pc.runs(), 0);
+
+  assert!(h_pc.resume());
+  tokio::time::advance(Duration::from_secs(1)).await;
+  recv_tick(&mut rx_pc, "resumed paused Cron after trigger+reschedule").await;
+  assert_eq!(h_pc.runs(), 1);
+  h_pc.cancel();
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn trigger_reschedule_trigger_dispatches_once_and_after_rejects_reschedule_while_triggered() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  // 1. trigger -> reschedule -> trigger before driver drains leaves two queue entries but dispatches once.
+  let (tx, mut rx) = mpsc::unbounded_channel();
+  let h = timer
+    .schedule_in(&root, TimerSchedule::Every(Duration::from_millis(500)), JobOptions::new().with_name("double-queue-trig"), move || {
+      let tx = tx.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    })
+    .unwrap();
+
+  assert!(h.trigger());
+  h.reschedule(TimerSchedule::Every(Duration::from_millis(90))).unwrap();
+  assert!(h.trigger(), "second trigger after reschedule must succeed");
+
+  recv_tick(&mut rx, "single manual trigger after reschedule").await;
+  yield_until(|| !h.is_running(), "single trigger completion").await;
+  tokio::task::yield_now().await;
+  assert!(rx.try_recv().is_err(), "duplicate queue entry must be skipped without a second dispatch");
+  assert_eq!(h.runs(), 1);
+
+  // Subsequent cadence follows the rescheduled 90ms interval.
+  tokio::time::advance(Duration::from_millis(89)).await;
+  tokio::task::yield_now().await;
+  assert!(rx.try_recv().is_err());
+  tokio::time::advance(Duration::from_millis(1)).await;
+  recv_tick(&mut rx, "post-trigger rescheduled cadence tick").await;
+  assert_eq!(h.runs(), 2);
+  h.cancel();
+
+  // 2. JobBody::After rejects reschedule while a manual trigger is queued, and the queued trigger still runs.
+  let (aft_tx, mut aft_rx) = mpsc::unbounded_channel();
+  let h_after = timer
+    .schedule_in(&root, TimerSchedule::After(Duration::from_millis(500)), JobOptions::new().with_name("after-triggered-resched"), move || {
+      let tx = aft_tx.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    })
+    .unwrap();
+
+  assert!(h_after.trigger());
+  assert_eq!(h_after.reschedule(TimerSchedule::After(Duration::from_millis(100))), Err(ScheduleError::UnsupportedReschedule));
+  assert_eq!(timer.reschedule_by_name("after-triggered-resched", TimerSchedule::After(Duration::from_millis(100))), Err(ScheduleError::UnsupportedReschedule));
+
+  recv_tick(&mut aft_rx, "triggered After still executes after rejected reschedule").await;
+  yield_until(|| !h_after.is_active(), "triggered After eviction").await;
+  assert_eq!(h_after.runs(), 1);
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn reschedule_while_running_clears_stale_next_run_until_completion() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+  let (release_tx, release_rx) = oneshot::channel::<()>();
+  let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+  let h = timer
+    .schedule_in(&root, TimerSchedule::Every(Duration::from_millis(500)), JobOptions::new().with_name("running-next-run"), move || {
+      let started_tx = started_tx.clone();
+      let release_rx = Arc::clone(&release_rx);
+      async move {
+        let _ = started_tx.send(());
+        let gate = release_rx.lock().unwrap().take();
+        if let Some(rx) = gate {
+          let _ = recv_oneshot(rx, "running reschedule gate").await;
+        }
+      }
+    })
+    .unwrap();
+
+  assert!(h.next_run().is_some());
+  tokio::time::advance(Duration::from_millis(500)).await;
+  recv_tick(&mut started_rx, "running callback started").await;
+  assert!(h.is_running());
+
+  h.reschedule(TimerSchedule::Every(Duration::from_millis(45))).unwrap();
+  assert!(h.is_running());
+  assert_eq!(h.next_run(), None, "rescheduling a running job must clear stale next_run()");
+
+  let _ = release_tx.send(());
+  yield_until(|| !h.is_running(), "running callback finished").await;
+  assert!(h.next_run().is_some(), "next_run() must be repopulated after completion");
+
+  tokio::time::advance(Duration::from_millis(44)).await;
+  tokio::task::yield_now().await;
+  assert!(started_rx.try_recv().is_err());
+  tokio::time::advance(Duration::from_millis(1)).await;
+  recv_tick(&mut started_rx, "rescheduled tick after running completion").await;
+  assert_eq!(h.runs(), 2);
+  h.cancel();
+
+  root.fiber().dispose().await.unwrap();
+}
