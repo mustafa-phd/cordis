@@ -235,17 +235,26 @@ impl SlotTable {
   }
 }
 
-struct DepthGuard;
+struct DepthGuard(bool);
 impl DepthGuard {
   #[inline]
   fn enter<E>(kind: &str, err: impl FnOnce(String) -> E) -> Result<Self, E> {
-    if SERDE_DEPTH.with(|d| (d.get() < MAX_SCHEMA_DEPTH).then(|| d.set(d.get() + 1)).is_some()) { Ok(Self) } else { Err(err(format!("{kind} nesting depth exceeded (limit: {MAX_SCHEMA_DEPTH})"))) }
+    match SERDE_DEPTH.try_with(|d| {
+      let cur = d.get();
+      (cur < MAX_SCHEMA_DEPTH).then(|| d.set(cur + 1)).is_some()
+    }) {
+      Ok(true) => Ok(Self(true)),
+      Ok(false) => Err(err(format!("{kind} nesting depth exceeded (limit: {MAX_SCHEMA_DEPTH})"))),
+      Err(_) => Ok(Self(false)),
+    }
   }
 }
 impl Drop for DepthGuard {
   #[inline]
   fn drop(&mut self) {
-    SERDE_DEPTH.with(|d| d.set(d.get() - 1));
+    if self.0 {
+      let _ = SERDE_DEPTH.try_with(|d| d.set(d.get().saturating_sub(1)));
+    }
   }
 }
 pub(super) fn ser_guarded<T: Serialize + ?Sized, S: serde::Serializer>(kind: &str, v: &T, s: S) -> Result<S::Ok, S::Error> {

@@ -519,6 +519,66 @@ fn concurrent_and_panic_safe_serde_depth_enforcement() {
 }
 
 #[test]
+fn serde_depth_guard_survives_tls_teardown() {
+  use std::cell::RefCell;
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+  struct SerdeOnTlsDrop(Option<(ConfigValue, SchemaType, Arc<AtomicUsize>)>);
+  impl Drop for SerdeOnTlsDrop {
+    fn drop(&mut self) {
+      if let Some((val, schema, hits)) = self.0.take() {
+        let val_bytes = postcard::to_allocvec(&val).unwrap();
+        assert_eq!(decode_strict::<ConfigValue>(&val_bytes).unwrap(), val);
+        let schema_bytes = postcard::to_allocvec(&schema).unwrap();
+        assert_eq!(decode_strict::<SchemaType>(&schema_bytes).unwrap(), schema);
+        hits.fetch_add(1, AtomicOrdering::SeqCst);
+      }
+    }
+  }
+
+  thread_local! {
+    static TEARDOWN_SERDE: RefCell<SerdeOnTlsDrop> = const { RefCell::new(SerdeOnTlsDrop(None)) };
+  }
+
+  let sample_val = cfg_val!({ "nested" => [{ "k" => [1, 2, 3] }, null] });
+  let sample_schema = SchemaType::Optional { inner: Box::new(SchemaType::array(SchemaType::Boolean).build()) };
+  let hits = Arc::new(AtomicUsize::new(0));
+
+  // Order 1: touch SERDE_DEPTH before initializing TEARDOWN_SERDE.
+  {
+    let val = sample_val.clone();
+    let schema = sample_schema.clone();
+    let hits = Arc::clone(&hits);
+    std::thread::spawn(move || {
+      let warmed = postcard::to_allocvec(&val).unwrap();
+      assert_eq!(decode_strict::<ConfigValue>(&warmed).unwrap(), val);
+      TEARDOWN_SERDE.with(|cell| {
+        cell.borrow_mut().0 = Some((val, schema, hits));
+      });
+    })
+    .join()
+    .unwrap();
+  }
+
+  // Order 2: initialize TEARDOWN_SERDE before touching SERDE_DEPTH on the thread.
+  {
+    let val = sample_val;
+    let schema = sample_schema;
+    let hits = Arc::clone(&hits);
+    std::thread::spawn(move || {
+      TEARDOWN_SERDE.with(|cell| {
+        cell.borrow_mut().0 = Some((val, schema, hits));
+      });
+    })
+    .join()
+    .unwrap();
+  }
+
+  assert_eq!(hits.load(AtomicOrdering::SeqCst), 2);
+}
+
+#[test]
 fn config_object_key_index_large_churn_and_backward_shift() {
   let mut obj = ConfigObject::new();
   let mut expected = Vec::new();
