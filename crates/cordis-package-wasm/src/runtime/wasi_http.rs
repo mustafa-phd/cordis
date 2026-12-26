@@ -6,7 +6,7 @@ use cordis_http::{
   is_valid_http_field_value, is_valid_http_token,
 };
 use futures_util::{StreamExt, stream};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -636,10 +636,14 @@ enum BodyChannelKind {
   Response,
 }
 
+enum BodyChannelTransport {
+  Buffered(VecDeque<Bytes>),
+  Streaming { tx: Option<mpsc::Sender<Result<Bytes, HttpError>>>, pending_permit: Option<mpsc::OwnedPermit<Result<Bytes, HttpError>>> },
+}
+
 pub(super) struct BodyChannel {
   kind: BodyChannelKind,
-  tx: Option<mpsc::Sender<Result<Bytes, HttpError>>>,
-  pending_permit: Option<mpsc::OwnedPermit<Result<Bytes, HttpError>>>,
+  transport: BodyChannelTransport,
   bytes_written: usize,
   max_bytes: Option<usize>,
   finished: bool,
@@ -651,8 +655,45 @@ pub(super) struct BodyChannel {
 impl BodyChannel {
   fn new(kind: BodyChannelKind, max_bytes: Option<usize>, capacity: usize) -> (Arc<Mutex<Self>>, mpsc::Receiver<Result<Bytes, HttpError>>) {
     let (tx, rx) = mpsc::channel(capacity);
-    let chan = Arc::new(Mutex::new(Self { kind, tx: Some(tx), pending_permit: None, bytes_written: 0, max_bytes, finished: false, aborted: false, overflowed: false, trailers: None }));
+    let chan = Arc::new(Mutex::new(Self {
+      kind,
+      transport: BodyChannelTransport::Streaming { tx: Some(tx), pending_permit: None },
+      bytes_written: 0,
+      max_bytes,
+      finished: false,
+      aborted: false,
+      overflowed: false,
+      trailers: None,
+    }));
     (chan, rx)
+  }
+
+  fn new_buffered(kind: BodyChannelKind, max_bytes: Option<usize>) -> Arc<Mutex<Self>> {
+    Arc::new(Mutex::new(Self { kind, transport: BodyChannelTransport::Buffered(VecDeque::new()), bytes_written: 0, max_bytes, finished: false, aborted: false, overflowed: false, trailers: None }))
+  }
+
+  fn clear_pending_permit(&mut self) {
+    if let BodyChannelTransport::Streaming { pending_permit, .. } = &mut self.transport {
+      *pending_permit = None;
+    }
+  }
+
+  fn close_transport(&mut self, err: Option<HttpError>) {
+    match &mut self.transport {
+      BodyChannelTransport::Buffered(chunks) => {
+        if err.is_some() {
+          chunks.clear();
+        }
+      }
+      BodyChannelTransport::Streaming { tx, pending_permit } => {
+        *pending_permit = None;
+        if let Some(tx) = tx.take()
+          && let Some(err) = err
+        {
+          let _ = tx.try_send(Err(err));
+        }
+      }
+    }
   }
 }
 
@@ -925,17 +966,29 @@ impl Pollable for BoundedWasiOutputStream {
       };
       let tx = {
         let g = lock(chan);
-        if g.pending_permit.is_some() || g.finished || g.aborted || g.overflowed {
+        if g.finished || g.aborted || g.overflowed {
           return;
         }
-        g.tx.clone()
+        match &g.transport {
+          BodyChannelTransport::Buffered(_) => return,
+          BodyChannelTransport::Streaming { tx, pending_permit } => {
+            if pending_permit.is_some() {
+              return;
+            }
+            tx.clone()
+          }
+        }
       };
       if let Some(tx) = tx
         && let Ok(permit) = tx.reserve_owned().await
       {
         let mut g = lock(chan);
-        if !g.finished && !g.aborted && !g.overflowed && g.tx.is_some() {
-          g.pending_permit = Some(permit);
+        if !g.finished
+          && !g.aborted
+          && !g.overflowed
+          && let BodyChannelTransport::Streaming { tx: Some(_), pending_permit } = &mut g.transport
+        {
+          *pending_permit = Some(permit);
         }
       }
     })
@@ -946,7 +999,7 @@ impl OutputStream for BoundedWasiOutputStream {
   fn write(&mut self, bytes: Bytes) -> StreamResult<()> {
     if bytes.len() > WASI_HTTP_WRITE_CHUNK_LIMIT {
       if let OutgoingBodySink::Channel(chan) = &self.sink {
-        lock(chan).pending_permit = None;
+        lock(chan).clear_pending_permit();
       }
       return Err(StreamError::Trap(wasmtime::Error::msg(format!("write chunk ({} bytes) exceeds per-chunk limit ({WASI_HTTP_WRITE_CHUNK_LIMIT} bytes)", bytes.len()))));
     }
@@ -964,7 +1017,7 @@ impl OutputStream for BoundedWasiOutputStream {
         let mut g = lock(chan);
         let (kind, max_bytes) = (g.kind, g.max_bytes);
         if let Err(err) = check_body_sink_open(g.finished, g.aborted, g.overflowed, kind, max_bytes) {
-          g.pending_permit = None;
+          g.clear_pending_permit();
           return Err(err);
         }
         let next = if let Some(max) = max_bytes {
@@ -972,14 +1025,11 @@ impl OutputStream for BoundedWasiOutputStream {
           match check_body_sink_advance(cur, bytes.len(), max, &mut g.overflowed, kind) {
             Ok(next) => next,
             Err(err) => {
-              g.pending_permit = None;
-              if let Some(tx) = g.tx.take() {
-                let kind_label = match kind {
-                  BodyChannelKind::Request => "request",
-                  BodyChannelKind::Response => "response",
-                };
-                let _ = tx.try_send(Err(HttpError::config_error(format!("HTTP {kind_label} body exceeds maximum allowed ({max} bytes)"))));
-              }
+              let kind_label = match kind {
+                BodyChannelKind::Request => "request",
+                BodyChannelKind::Response => "response",
+              };
+              g.close_transport(Some(HttpError::config_error(format!("HTTP {kind_label} body exceeds maximum allowed ({max} bytes)"))));
               return Err(err);
             }
           }
@@ -987,20 +1037,27 @@ impl OutputStream for BoundedWasiOutputStream {
           g.bytes_written.saturating_add(bytes.len())
         };
         if !bytes.is_empty() {
-          if let Some(permit) = g.pending_permit.take() {
-            permit.send(Ok(bytes));
-          } else if let Some(ref tx) = g.tx {
-            match tx.try_send(Ok(bytes)) {
-              Ok(()) => {}
-              Err(mpsc::error::TrySendError::Full(_)) => {
-                return Err(StreamError::Trap(wasmtime::Error::msg("write exceeds check-write budget")));
-              }
-              Err(mpsc::error::TrySendError::Closed(_)) => {
+          match &mut g.transport {
+            BodyChannelTransport::Buffered(chunks) => {
+              chunks.push_back(bytes);
+            }
+            BodyChannelTransport::Streaming { tx, pending_permit } => {
+              if let Some(permit) = pending_permit.take() {
+                permit.send(Ok(bytes));
+              } else if let Some(tx) = tx.as_ref() {
+                match tx.try_send(Ok(bytes)) {
+                  Ok(()) => {}
+                  Err(mpsc::error::TrySendError::Full(_)) => {
+                    return Err(StreamError::Trap(wasmtime::Error::msg("write exceeds check-write budget")));
+                  }
+                  Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Err(StreamError::Closed);
+                  }
+                }
+              } else {
                 return Err(StreamError::Closed);
               }
             }
-          } else {
-            return Err(StreamError::Closed);
           }
         }
         g.bytes_written = next;
@@ -1016,7 +1073,7 @@ impl OutputStream for BoundedWasiOutputStream {
   fn check_write(&mut self) -> StreamResult<usize> {
     if let Err(err) = self.check_open() {
       if let OutgoingBodySink::Channel(chan) = &self.sink {
-        lock(chan).pending_permit = None;
+        lock(chan).clear_pending_permit();
       }
       return Err(err);
     }
@@ -1024,19 +1081,24 @@ impl OutputStream for BoundedWasiOutputStream {
       OutgoingBodySink::Response(_) => Ok(WASI_HTTP_WRITE_CHUNK_LIMIT),
       OutgoingBodySink::Channel(chan) => {
         let mut g = lock(chan);
-        if g.pending_permit.is_some() {
-          return Ok(WASI_HTTP_WRITE_CHUNK_LIMIT);
-        }
-        let Some(tx) = g.tx.as_ref() else {
-          return Err(StreamError::Closed);
-        };
-        match tx.clone().try_reserve_owned() {
-          Ok(permit) => {
-            g.pending_permit = Some(permit);
-            Ok(WASI_HTTP_WRITE_CHUNK_LIMIT)
+        match &mut g.transport {
+          BodyChannelTransport::Buffered(_) => Ok(WASI_HTTP_WRITE_CHUNK_LIMIT),
+          BodyChannelTransport::Streaming { tx, pending_permit } => {
+            if pending_permit.is_some() {
+              return Ok(WASI_HTTP_WRITE_CHUNK_LIMIT);
+            }
+            let Some(tx) = tx.as_ref() else {
+              return Err(StreamError::Closed);
+            };
+            match tx.clone().try_reserve_owned() {
+              Ok(permit) => {
+                *pending_permit = Some(permit);
+                Ok(WASI_HTTP_WRITE_CHUNK_LIMIT)
+              }
+              Err(mpsc::error::TrySendError::Full(_)) => Ok(0),
+              Err(mpsc::error::TrySendError::Closed(_)) => Err(StreamError::Closed),
+            }
           }
-          Err(mpsc::error::TrySendError::Full(_)) => Ok(0),
-          Err(mpsc::error::TrySendError::Closed(_)) => Err(StreamError::Closed),
         }
       }
     }
@@ -1082,14 +1144,11 @@ impl Drop for WasiHttpOutgoingBody {
         let mut g = lock(chan);
         if !g.finished {
           g.aborted = true;
-          g.pending_permit = None;
           let kind = match g.kind {
             BodyChannelKind::Request => "request",
             BodyChannelKind::Response => "response",
           };
-          if let Some(tx) = g.tx.take() {
-            let _ = tx.try_send(Err(HttpError::config_error(format!("outgoing {kind} body dropped before finish"))));
-          }
+          g.close_transport(Some(HttpError::config_error(format!("outgoing {kind} body dropped before finish"))));
         }
       }
     }
@@ -1112,7 +1171,6 @@ pub struct WasiHttpOutgoingRequest {
   authority: Option<String>,
   headers: WasiHttpFields,
   body_channel: Arc<Mutex<BodyChannel>>,
-  body_rx: Option<mpsc::Receiver<Result<Bytes, HttpError>>>,
   body_taken: bool,
 }
 
@@ -1460,11 +1518,14 @@ impl Drop for ClientCancelGuard {
 }
 
 fn body_channel_stream(
-  rx: mpsc::Receiver<Result<Bytes, HttpError>>, channel: Arc<Mutex<BodyChannel>>, kind: &'static str, cancel_guard: Option<ClientCancelGuard>,
+  prefix: VecDeque<Bytes>, rx: mpsc::Receiver<Result<Bytes, HttpError>>, channel: Arc<Mutex<BodyChannel>>, kind: &'static str, cancel_guard: Option<ClientCancelGuard>,
 ) -> impl futures_util::Stream<Item = Result<Bytes, HttpError>> + Send + 'static {
-  stream::unfold((rx, channel, cancel_guard, false), move |(mut rx, chan, mut guard, done)| async move {
+  stream::unfold((prefix, rx, channel, cancel_guard, false), move |(mut prefix, mut rx, chan, mut guard, done)| async move {
     if done {
       return None;
+    }
+    if let Some(chunk) = prefix.pop_front() {
+      return Some((Ok(chunk), (prefix, rx, chan, guard, false)));
     }
     match rx.recv().await {
       Some(item) => {
@@ -1472,7 +1533,7 @@ fn body_channel_stream(
         if is_err && let Some(g) = guard.as_mut() {
           g.disarm();
         }
-        Some((item, (rx, chan, guard, is_err)))
+        Some((item, (prefix, rx, chan, guard, is_err)))
       }
       None => {
         let (overflowed, aborted, finished, max) = {
@@ -1487,9 +1548,9 @@ fn body_channel_stream(
             Some(m) => format!("HTTP {kind} body exceeds maximum allowed ({m} bytes)"),
             None => format!("HTTP {kind} body size limit exceeded"),
           };
-          Some((Err(HttpError::config_error(msg)), (rx, chan, guard, true)))
+          Some((Err(HttpError::config_error(msg)), (prefix, rx, chan, guard, true)))
         } else if aborted || !finished {
-          Some((Err(HttpError::config_error(format!("outgoing {kind} body dropped before finish"))), (rx, chan, guard, true)))
+          Some((Err(HttpError::config_error(format!("outgoing {kind} body dropped before finish"))), (prefix, rx, chan, guard, true)))
         } else {
           None
         }
@@ -1505,7 +1566,7 @@ pub(super) fn into_streaming_response(captured: CapturedOutgoingResponse, cancel
   let Some(rx) = rx else {
     return Err("internal error: streaming response body receiver already consumed".to_owned());
   };
-  let body: BoxByteStream = Box::pin(body_channel_stream(rx, Arc::clone(&channel), "response", Some(cancel_guard)));
+  let body: BoxByteStream = Box::pin(body_channel_stream(VecDeque::new(), rx, Arc::clone(&channel), "response", Some(cancel_guard)));
   Ok(WasiHttpStreamingOutgoingResponse { status, headers, body, channel })
 }
 
@@ -1693,8 +1754,8 @@ impl wasi::http::types::HostIncomingRequest for WasmStoreState {
 impl wasi::http::types::HostOutgoingRequest for WasmStoreState {
   fn new(&mut self, headers: Resource<WasiHttpFields>) -> wasmtime::Result<Resource<WasiHttpOutgoingRequest>> {
     let fields = self.delete_http(headers)?.into_owned_mutable();
-    let (body_channel, body_rx) = BodyChannel::new(BodyChannelKind::Request, Some(self.caller_context.max_payload_bytes()), WASI_HTTP_REQ_BODY_CHANNEL_CAPACITY);
-    self.push_http(WasiHttpOutgoingRequest { method: Method::Get, path_with_query: None, scheme: None, authority: None, headers: fields, body_channel, body_rx: Some(body_rx), body_taken: false })
+    let body_channel = BodyChannel::new_buffered(BodyChannelKind::Request, Some(self.caller_context.max_payload_bytes()));
+    self.push_http(WasiHttpOutgoingRequest { method: Method::Get, path_with_query: None, scheme: None, authority: None, headers: fields, body_channel, body_taken: false })
   }
   fn body(&mut self, self_: Resource<WasiHttpOutgoingRequest>) -> wasmtime::Result<Result<Resource<WasiHttpOutgoingBody>, ()>> {
     let req = self.wasi_table.get_mut(&self_)?;
@@ -1781,7 +1842,7 @@ impl wasi::http::types::HostResponseOutparam for WasmStoreState {
             if !resp.body_taken {
               let mut g = lock(&channel);
               g.finished = true;
-              g.tx = None;
+              g.close_transport(None);
             }
             CapturedOutgoingResponse::Streaming { status: resp.status_code, headers: resp.headers.into_sanitized_entries(), channel, rx }
           }
@@ -1919,18 +1980,16 @@ impl wasi::http::types::HostOutgoingBody for WasmStoreState {
       OutgoingBodySink::Channel(chan) => {
         let mut g = lock(chan);
         g.finished = true;
-        g.pending_permit = None;
         g.trailers = trailer_entries;
-        if let Some(tx) = g.tx.take()
-          && g.overflowed
-        {
+        let overflow_err = g.overflowed.then(|| {
           let kind = match g.kind {
             BodyChannelKind::Request => "request",
             BodyChannelKind::Response => "response",
           };
           let max = g.max_bytes.unwrap_or(0);
-          let _ = tx.try_send(Err(HttpError::config_error(format!("HTTP {kind} body exceeds maximum allowed ({max} bytes)"))));
-        }
+          HttpError::config_error(format!("HTTP {kind} body exceeds maximum allowed ({max} bytes)"))
+        });
+        g.close_transport(overflow_err);
         if g.overflowed {
           let max = g.max_bytes.map(|m| m as u64);
           return Ok(Err(match g.kind {
@@ -2003,7 +2062,7 @@ fn ns_to_clamped_ms(ns: Option<u64>, host_cap_ms: u64) -> Option<u64> {
 
 impl wasi::http::outgoing_handler::Host for WasmStoreState {
   fn handle(&mut self, request: Resource<WasiHttpOutgoingRequest>, options: Option<Resource<WasiHttpRequestOptions>>) -> wasmtime::Result<Result<Resource<WasiHttpFutureIncomingResponse>, ErrorCode>> {
-    let mut req = self.delete_http(request)?;
+    let req = self.delete_http(request)?;
     let opts = match options {
       Some(o) => self.delete_http(o)?,
       None => WasiHttpRequestOptions::default(),
@@ -2099,41 +2158,46 @@ impl wasi::http::outgoing_handler::Host for WasmStoreState {
     }));
 
     if req.body_taken {
-      let (finished, aborted, overflowed, max_req_bytes) = {
-        let g = lock(&req.body_channel);
-        (g.finished, g.aborted, g.overflowed, g.max_bytes)
+      enum AttachedRequestBody {
+        Finished(VecDeque<Bytes>),
+        Streaming { prefix: VecDeque<Bytes>, rx: mpsc::Receiver<Result<Bytes, HttpError>> },
+      }
+      let attached = {
+        let mut g = lock(&req.body_channel);
+        if g.overflowed {
+          return Ok(Err(ErrorCode::HttpRequestBodySize(g.max_bytes.map(|m| m as u64))));
+        }
+        if g.aborted {
+          return Ok(Err(ErrorCode::HttpProtocolError));
+        }
+        let prefix = match &mut g.transport {
+          BodyChannelTransport::Buffered(chunks) => std::mem::take(chunks),
+          BodyChannelTransport::Streaming { .. } => VecDeque::new(),
+        };
+        if g.finished {
+          AttachedRequestBody::Finished(prefix)
+        } else {
+          let (tx, rx) = mpsc::channel(WASI_HTTP_REQ_BODY_CHANNEL_CAPACITY);
+          g.transport = BodyChannelTransport::Streaming { tx: Some(tx), pending_permit: None };
+          AttachedRequestBody::Streaming { prefix, rx }
+        }
       };
-      if overflowed {
-        return Ok(Err(ErrorCode::HttpRequestBodySize(max_req_bytes.map(|m| m as u64))));
-      }
-      if aborted {
-        return Ok(Err(ErrorCode::HttpProtocolError));
-      }
-      if let Some(mut rx) = req.body_rx.take() {
-        if finished {
-          let mut chunks = Vec::new();
-          let mut total = 0usize;
-          while let Ok(item) = rx.try_recv() {
-            match item {
-              Ok(chunk) => {
-                total = total.saturating_add(chunk.len());
-                chunks.push(chunk);
-              }
-              Err(_) => return Ok(Err(ErrorCode::HttpProtocolError)),
-            }
-          }
+      match attached {
+        AttachedRequestBody::Finished(mut chunks) => {
           if chunks.len() == 1 {
-            cfg.body = RequestBody::from(chunks.pop().unwrap_or_default());
-          } else if total > 0 {
+            cfg.body = RequestBody::from(chunks.pop_front().unwrap_or_default());
+          } else if !chunks.is_empty() {
+            let total: usize = chunks.iter().map(Bytes::len).sum();
             let mut merged = Vec::with_capacity(total);
             for c in chunks {
               merged.extend_from_slice(&c);
             }
             cfg.body = RequestBody::from(merged);
           }
-        } else {
+        }
+        AttachedRequestBody::Streaming { prefix, rx } => {
           let chan_ref = Arc::clone(&req.body_channel);
-          cfg.body = RequestBody::stream(body_channel_stream(rx, chan_ref, "request", None), None);
+          cfg.body = RequestBody::stream(body_channel_stream(prefix, rx, chan_ref, "request", None), None);
         }
       }
     }
