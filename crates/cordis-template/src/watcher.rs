@@ -75,6 +75,7 @@ impl TemplateWatcher {
     Self::attach_inner(watcher, options, cache, on_inv, false)
   }
   fn attach_inner(watcher: Arc<Watcher>, options: TemplateWatchOptions, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>, owns_watcher: bool) -> Self {
+    lock::write(&cache).enable_watcher_index();
     let is_file = watcher.url().scheme() == "file";
     let root_confined = options.root_dir.is_some();
     let evict_on_modify = options.eviction == TemplateWatchEviction::Immediate;
@@ -82,7 +83,7 @@ impl TemplateWatcher {
     type CanonPair = (Option<PathBuf>, Option<PathBuf>);
     let canon_root: Arc<Mutex<Option<CanonPair>>> = Arc::new(Mutex::new((!is_file).then_some((None, None))));
     if is_file {
-      #[cfg(feature = "server")]
+      #[cfg(not(target_arch = "wasm32"))]
       let spawned = tokio::runtime::Handle::try_current()
         .map(|handle| {
           let (cell, root) = (Arc::clone(&canon_root), raw_root.clone());
@@ -92,7 +93,7 @@ impl TemplateWatcher {
           });
         })
         .is_ok();
-      #[cfg(not(feature = "server"))]
+      #[cfg(target_arch = "wasm32")]
       let spawned = false;
       if !spawned {
         *lock::lock(&canon_root) = Some((canonicalize_distinct(&raw_root), None));

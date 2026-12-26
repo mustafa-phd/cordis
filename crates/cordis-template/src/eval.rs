@@ -22,6 +22,107 @@ pub(crate) fn push_i64_str(out: &mut String, v: i64) {
 }
 
 #[inline]
+fn is_compound_val(v: &FastVal<'_, '_>) -> bool {
+  matches!(v.as_tv(), Some(TemplateValue::List(_) | TemplateValue::Map(_)))
+}
+
+pub(crate) fn format_compound_into(root: &TemplateValue, out: &mut String, budget: &mut VmBudget, sp: SourceSpan) -> Result<(), TemplateError> {
+  enum Frame<'a> {
+    Val(&'a TemplateValue, usize),
+    Sep(&'static str),
+    Key(&'a str),
+  }
+  let mut stack = vec![Frame::Val(root, 0)];
+  while let Some(item) = stack.pop() {
+    budget.charge_fuel(1, sp)?;
+    match item {
+      Frame::Sep(s) => {
+        budget.charge_alloc(s.len(), sp)?;
+        out.push_str(s);
+      }
+      Frame::Key(k) => {
+        budget.charge_alloc(k.len().saturating_add(2), sp)?;
+        out.push_str(k);
+        out.push_str(": ");
+      }
+      Frame::Val(v, depth) => match v {
+        TemplateValue::Float(f) if f.is_finite() => {
+          let before = out.len();
+          let _ = write!(out, "{f}");
+          if let Err(e) = budget.charge_alloc(out.len() - before, sp) {
+            out.truncate(before);
+            return Err(e);
+          }
+        }
+        TemplateValue::Null | TemplateValue::Float(_) => {
+          budget.charge_alloc(4, sp)?;
+          out.push_str("null");
+        }
+        TemplateValue::Bool(b) => {
+          let s = if *b { "true" } else { "false" };
+          budget.charge_alloc(s.len(), sp)?;
+          out.push_str(s);
+        }
+        TemplateValue::Int(n) => {
+          let mut buf = [0u8; 21];
+          if let Ok(s) = std::str::from_utf8(cordis_integrity::ascii::fmt_i64(*n, &mut buf)) {
+            budget.charge_alloc(s.len(), sp)?;
+            out.push_str(s);
+          }
+        }
+        TemplateValue::String(s) => {
+          budget.charge_alloc(s.len(), sp)?;
+          out.push_str(s);
+        }
+        TemplateValue::List(xs) => {
+          budget.check_depth(depth + 1, sp)?;
+          if (xs.len() as u64) > budget.fuel_remaining {
+            return budget.charge_fuel(xs.len() as u64, sp);
+          }
+          if xs.len() > budget.remaining_alloc() {
+            return budget.charge_alloc(xs.len(), sp);
+          }
+          budget.charge_alloc(1, sp)?;
+          out.push('[');
+          stack.push(Frame::Sep("]"));
+          for (i, x) in xs.iter().enumerate().rev() {
+            stack.push(Frame::Val(x, depth + 1));
+            if i > 0 {
+              stack.push(Frame::Sep(", "));
+            }
+          }
+        }
+        TemplateValue::Map(m) => {
+          budget.check_depth(depth + 1, sp)?;
+          if (m.len() as u64) > budget.fuel_remaining {
+            return budget.charge_fuel(m.len() as u64, sp);
+          }
+          if m.len() > budget.remaining_alloc() {
+            return budget.charge_alloc(m.len(), sp);
+          }
+          budget.charge_alloc(1, sp)?;
+          out.push('{');
+          stack.push(Frame::Sep("}"));
+          for (i, (k, val)) in m.iter().enumerate().rev() {
+            stack.extend([Frame::Val(val, depth + 1), Frame::Key(k)]);
+            if i > 0 {
+              stack.push(Frame::Sep(", "));
+            }
+          }
+        }
+      },
+    }
+  }
+  Ok(())
+}
+
+pub(crate) fn format_compound_value(root: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan) -> Result<String, TemplateError> {
+  let mut out = String::new();
+  format_compound_into(root, &mut out, budget, sp)?;
+  Ok(out)
+}
+
+#[inline]
 fn push_template_val(out: &mut String, v: &TemplateValue) {
   match v {
     TemplateValue::String(s) => out.push_str(s),
@@ -511,6 +612,25 @@ impl<'a, 'e> FastVal<'a, 'e> {
       }
     }
   }
+  fn push_to_string_budgeted(&self, out: &mut String, budget: &mut VmBudget, sp: SourceSpan) -> Result<(), TemplateError> {
+    if let Some(v @ (TemplateValue::List(_) | TemplateValue::Map(_))) = self.as_tv() {
+      return format_compound_into(v, out, budget, sp);
+    }
+    let before = out.len();
+    if let Some(s) = self.as_str() {
+      budget.charge_alloc(s.len(), sp)?;
+      out.push_str(s);
+      return Ok(());
+    }
+    self.push_to_string(out);
+    if out.len() > before
+      && let Err(e) = budget.charge_alloc(out.len() - before, sp)
+    {
+      out.truncate(before);
+      return Err(e);
+    }
+    Ok(())
+  }
   fn push_to_string(&self, out: &mut String) {
     match self {
       Self::Null => {}
@@ -802,22 +922,38 @@ where
             }))
           }
           BinOp::Add if l.as_str().is_some() || r.as_str().is_some() => {
-            let rem = budget.remaining_alloc();
-            let pre = l.alloc_weight_capped(rem).saturating_add(r.alloc_weight_capped(rem));
-            budget.charge_alloc(pre, sp)?;
-            let s = match (l, r) {
-              (FastVal::Owned(TemplateValue::String(mut a)), r) => {
-                r.push_to_string(&mut a);
-                a
+            let s = if is_compound_val(&l) || is_compound_val(&r) {
+              match (l, r) {
+                (FastVal::Owned(TemplateValue::String(mut a)), r) => {
+                  r.push_to_string_budgeted(&mut a, budget, sp)?;
+                  a
+                }
+                (l, r) => {
+                  let mut s = String::new();
+                  l.push_to_string_budgeted(&mut s, budget, sp)?;
+                  r.push_to_string_budgeted(&mut s, budget, sp)?;
+                  s
+                }
               }
-              (l, r) => {
-                let mut s = String::with_capacity(l.as_str().map_or(20, str::len) + r.as_str().map_or(20, str::len));
-                l.push_to_string(&mut s);
-                r.push_to_string(&mut s);
-                s
-              }
+            } else {
+              let rem = budget.remaining_alloc();
+              let pre = l.alloc_weight_capped(rem).saturating_add(r.alloc_weight_capped(rem));
+              budget.charge_alloc(pre, sp)?;
+              let s = match (l, r) {
+                (FastVal::Owned(TemplateValue::String(mut a)), r) => {
+                  r.push_to_string(&mut a);
+                  a
+                }
+                (l, r) => {
+                  let mut s = String::with_capacity(l.as_str().map_or(20, str::len) + r.as_str().map_or(20, str::len));
+                  l.push_to_string(&mut s);
+                  r.push_to_string(&mut s);
+                  s
+                }
+              };
+              budget.charge_extra(s.len(), pre, sp)?;
+              s
             };
-            budget.charge_extra(s.len(), pre, sp)?;
             FastVal::Owned(TemplateValue::String(s))
           }
           BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => FastVal::Float(eval_numeric_binop_float(op, &l, &r, sp)?),

@@ -34,7 +34,6 @@ impl Drop for CancelOnDrop {
 struct GuardedTemplateStream {
   stream: TemplateStream,
   guard: CancelOnDrop,
-  permit: Option<OwnedSemaphorePermit>,
 }
 impl Stream for GuardedTemplateStream {
   type Item = Result<NativeBytes, ServerError>;
@@ -42,13 +41,9 @@ impl Stream for GuardedTemplateStream {
     let this = self.get_mut();
     match Pin::new(&mut this.stream).poll_next(cx) {
       Poll::Ready(Some(Ok(chunk))) => Poll::Ready(Some(Ok(NativeBytes::from(chunk.into_bytes())))),
-      Poll::Ready(Some(Err(err))) => {
-        this.permit = None;
-        Poll::Ready(Some(Err(ServerError::internal(err.redacted_message()))))
-      }
+      Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(ServerError::internal(err.redacted_message())))),
       Poll::Ready(None) => {
         this.guard.armed = false;
-        this.permit = None;
         Poll::Ready(None)
       }
       Poll::Pending => Poll::Pending,
@@ -64,7 +59,7 @@ async fn render_mounted<T: Send + 'static>(
   let cancel_bg = Arc::clone(cancel);
   let task = tokio::task::spawn_blocking(move || {
     let entry = t.resolve_for_render(&resolved.0, resolved.1.as_deref())?;
-    let rc = t.build_render_context(&entry.graph)?.with_cancel_flag(cancel_bg);
+    let rc = t.build_render_context_for_entry(&entry)?.with_cancel_flag(cancel_bg);
     Ok((render(&entry.tpl, &rc)?, rc.options, permit))
   });
   match tokio::time::timeout(render_timeout, task).await {
@@ -94,7 +89,7 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
       let internal = |e: TemplateError| ServerError::internal(e.redacted_message());
       if !stream
         && let Some(entry) = t.get_cached_for_render(&resolved.0, resolved.1.as_deref())
-        && entry.inline_safe
+        && entry.is_inline_safe()
         && let Some(html) = t.render_entry_inline(&entry, &props).map_err(internal)?
       {
         let opts = t.request_render_options().map_err(internal)?;
@@ -107,8 +102,19 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
       if stream {
         let slot_errors = SlotErrorStore::default();
         let slot_errors_bg = slot_errors.clone();
-        let (html, opts, permit) = render_mounted(t, resolved, permit, &cancel, move |tpl, rc| render_to_ssr_html_inner(tpl, &props, rc, true, Some(&slot_errors_bg))).await?;
-        let prepared = prepare_stream_with_options(html, opts).await.map_err(|err| internal(TemplateStream::map_ssr_err(err, Some(&slot_errors))))?;
+        let (html, mut opts, permit) = render_mounted(t, resolved, permit, &cancel, move |tpl, rc| render_to_ssr_html_inner(tpl, &props, rc, true, Some(&slot_errors_bg))).await?;
+        let prepare_timeout = opts.render_timeout.unwrap_or(TEMPLATE_RENDER_TIMEOUT);
+        if opts.render_timeout.is_none() {
+          opts.render_timeout = Some(TEMPLATE_RENDER_TIMEOUT);
+        }
+        let prepared = tokio::time::timeout(prepare_timeout, prepare_stream_with_options(html, opts))
+          .await
+          .map_err(|_| {
+            cancel.store(true, AtomicOrdering::Release);
+            ServerError::internal(VmErrorKind::Cancelled.redacted_label())
+          })?
+          .map_err(|err| internal(TemplateStream::map_ssr_err(err, Some(&slot_errors))))?;
+        drop(permit);
         prepared.apply_response_headers(
           |s| {
             res.status(s);
@@ -122,7 +128,7 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
           },
         );
         let tpl_stream = TemplateStream::new(prepared.into_stream(), Some(cancel), slot_errors);
-        res.native_stream(Box::pin(GuardedTemplateStream { stream: tpl_stream, guard, permit: Some(permit) }));
+        res.native_stream(Box::pin(GuardedTemplateStream { stream: tpl_stream, guard }));
       } else {
         let (html, opts, _permit) = render_mounted(t, resolved, permit, &cancel, move |tpl, rc| render_to_string(tpl, &props, rc)).await?;
         guard.armed = false;

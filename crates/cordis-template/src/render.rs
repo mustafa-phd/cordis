@@ -18,7 +18,7 @@ use cordis_ssr::{
 use futures_util::{future::BoxFuture, stream::Stream};
 
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
-use crate::eval::{EvalEnv, FastVal, MappedProps, Props, SlotTable, SlotVal, VmBudget, eval_expr_prog, push_i64_str, run_frontmatter};
+use crate::eval::{EvalEnv, FastVal, MappedProps, Props, SlotTable, SlotVal, VmBudget, eval_expr_prog, format_compound_value, push_i64_str, run_frontmatter};
 use crate::ir::{
   AsyncSlotProducer, BlockBatch, CompiledTemplate, ComponentLibrary, ComponentSlot, DEFAULT_MAX_COMPONENT_DEPTH, DEFAULT_SLOT, ExecOp, ExecProgram, FastPropArg, GuardedTarget, HostRegistry, OpRange,
   SanitizedAttrKind, SimpleRef, StrSpan, VmLimits, WriteCtx,
@@ -42,6 +42,18 @@ pub(crate) struct ResolvedPlan {
 }
 
 fn fill_prop_map(caller: &ExecProgram, comp_props: &[(StrSpan, FastPropArg)], callee: &ExecProgram, dst: &mut [u16]) {
+  if comp_props.len() > 8 {
+    let mut caller_idx: HashMap<&str, u16> = HashMap::with_capacity(comp_props.len());
+    for (src_idx, &(k, _)) in comp_props.iter().enumerate() {
+      caller_idx.entry(caller.pool_str(k)).or_insert(src_idx as u16);
+    }
+    for (cid, &n) in callee.prop_names.iter().enumerate() {
+      if let Some(&src_idx) = caller_idx.get(callee.pool_str(n)) {
+        dst[cid] = src_idx;
+      }
+    }
+    return;
+  }
   for (cid, &n) in callee.prop_names.iter().enumerate() {
     let cname = callee.pool_str(n);
     if let Some(src_idx) = comp_props.iter().position(|&(k, _)| k.1 == n.1 && caller.pool_str(k) == cname) {
@@ -123,7 +135,7 @@ impl ScopedComponents {
     Self {
       root,
       by_path: if by_path.is_empty() { Arc::clone(&EMPTY_BY_PATH) } else { Arc::new(by_path) },
-      hash_to_path: HashPathMap { base: Arc::new(hash_to_path), delta: None },
+      hash_to_path: HashPathMap { base: if hash_to_path.is_empty() { Arc::clone(&EMPTY_HASH_PATH) } else { Arc::new(hash_to_path) }, delta: None },
       flat_paths: if flat_paths.is_empty() { Arc::clone(&EMPTY_FLAT_PATHS) } else { Arc::new(flat_paths) },
     }
   }
@@ -147,9 +159,6 @@ impl ScopedComponents {
   pub(crate) fn resolve_fallback(&self, name: &str, hash: &Blake3Hash) -> Option<&Arc<Path>> {
     self.flat_paths.get(name).filter(|(h, _)| h == hash).map(|(_, p)| p).or_else(|| self.hash_to_path.get_entry(hash))
   }
-  pub(crate) fn any_scoped_component(&self, mut f: impl FnMut(&CompiledTemplate) -> bool) -> bool {
-    self.by_path.values().any(|m| m.values().any(|(_, c)| f(c)))
-  }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
   pub(crate) fn all_scoped_components(&self, mut f: impl FnMut(&CompiledTemplate) -> bool) -> bool {
     self.by_path.values().flat_map(|m| m.values().map(|(_, c)| c)).all(|c| f(c))
@@ -165,6 +174,7 @@ pub struct RenderContext {
   pub max_component_depth: usize,
   pub async_slots: HashMap<String, AsyncSlotProducer>,
   scoped_components: Option<Arc<ScopedComponents>>,
+  resolved_plan: Option<Arc<ResolvedPlan>>,
   cancel: Option<Arc<AtomicBool>>,
 }
 impl Default for RenderContext {
@@ -195,8 +205,12 @@ impl RenderContext {
     self.async_slots.insert(name.into(), Arc::new(move || Box::pin(producer())));
     self
   }
+  pub(crate) fn with_resolved_plan(mut self, plan: Option<Arc<ResolvedPlan>>) -> Self {
+    self.resolved_plan = plan;
+    self
+  }
   pub(crate) fn from_parts(components: Arc<ComponentLibrary>, hosts: Arc<HostRegistry>, limits: VmLimits, options: RenderOptions, scoped_components: Option<Arc<ScopedComponents>>) -> Self {
-    Self { components, hosts, limits, options, max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH, async_slots: HashMap::new(), scoped_components, cancel: None }
+    Self { components, hosts, limits, options, max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH, async_slots: HashMap::new(), scoped_components, resolved_plan: None, cancel: None }
   }
 }
 
@@ -347,71 +361,14 @@ pub(crate) fn write_sanitized_attr_value(val: &str, kind: SanitizedAttrKind, out
   });
 }
 
-#[inline]
-fn try_write_fast_http_srcset(s: &str, buf: &mut String) -> bool {
-  let (b, mut i, mut needs_escape) = (s.as_bytes(), 0usize, false);
-  while i < b.len() {
-    while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b',') {
-      i += 1;
-    }
-    if i >= b.len() {
-      break;
-    }
-    if b[i..].starts_with(b"https://") {
-      i += 8;
-    } else if b[i..].starts_with(b"http://") {
-      i += 7;
-    } else {
-      return false;
-    }
-    while i < b.len() && !b[i].is_ascii_whitespace() {
-      let c = b[i];
-      if c == b',' || c <= 0x20 || c == 0x7f {
-        return false;
-      }
-      needs_escape |= matches!(c, b'&' | b'<' | b'>' | b'"' | b'\'');
-      i += 1;
-    }
-    while i < b.len() && b[i] != b',' {
-      let c = b[i];
-      if c == b'(' || c < 0x20 || c == 0x7f {
-        return false;
-      }
-      needs_escape |= matches!(c, b'&' | b'<' | b'>' | b'"' | b'\'');
-      i += 1;
-    }
-    i += usize::from(i < b.len() && b[i] == b',');
-  }
-  if needs_escape {
-    write_escaped_attr(s, buf)
-  } else {
-    buf.push_str(s)
-  }
-  true
-}
-
 fn write_sanitized_charged(s: &str, kind: SanitizedAttrKind, precharged: usize, budget: &mut VmBudget, sp: SourceSpan, out: &mut SegBuf) -> Result<(), TemplateError> {
   if s.is_empty() {
     return Ok(());
   }
   budget.charge_str_fuel(s.len(), sp)?;
   let b = s.as_bytes();
-  let is_http = b.starts_with(b"https://") || b.starts_with(b"http://");
-  if kind == SanitizedAttrKind::Url && is_http && !b.last().is_some_and(u8::is_ascii_whitespace) {
+  if kind == SanitizedAttrKind::Url && (b.starts_with(b"https://") || b.starts_with(b"http://")) && !b.last().is_some_and(u8::is_ascii_whitespace) {
     return write_charged(s.len(), precharged, false, budget, sp, out, |buf| write_escaped_attr(s, buf));
-  }
-  if kind == SanitizedAttrKind::Srcset && is_http {
-    if s.len() > precharged && s.len() - precharged > budget.remaining_alloc() {
-      return budget.charge_alloc(s.len() - precharged, sp);
-    }
-    let before = out.buf.len();
-    if try_write_fast_http_srcset(s, &mut out.buf) {
-      if let Err(e) = budget.charge_extra(out.buf.len() - before, precharged, sp) {
-        out.buf.truncate(before);
-        return Err(e);
-      }
-      return Ok(());
-    }
   }
   let (buf, mut credit) = (&mut out.buf, precharged);
   let before = buf.len();
@@ -474,61 +431,6 @@ fn write_i64(n: i64, budget: &mut VmBudget, sp: SourceSpan, out: &mut SegBuf, ct
   write_charged(if quote { 3 } else { 1 }, 0, quote, budget, sp, out, |buf| push_i64_str(buf, n))
 }
 
-fn format_compound_value(root: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan) -> Result<String, TemplateError> {
-  enum Frame<'a> {
-    Val(&'a TemplateValue, usize),
-    Sep(&'static str),
-    Key(&'a str),
-  }
-  let (mut out, mut stack) = (String::new(), vec![Frame::Val(root, 0)]);
-  while let Some(item) = stack.pop() {
-    budget.charge_fuel(1, sp)?;
-    let before = out.len();
-    match item {
-      Frame::Sep(s) => out.push_str(s),
-      Frame::Key(k) => {
-        out.push_str(k);
-        out.push_str(": ");
-      }
-      Frame::Val(v, depth) => match v {
-        TemplateValue::Float(f) if f.is_finite() => {
-          let _ = write!(out, "{f}");
-        }
-        TemplateValue::Null | TemplateValue::Float(_) => out.push_str("null"),
-        TemplateValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        TemplateValue::Int(n) => push_i64_str(&mut out, *n),
-        TemplateValue::String(s) => out.push_str(s),
-        TemplateValue::List(xs) => {
-          budget.check_depth(depth + 1, sp)?;
-          out.push('[');
-          stack.push(Frame::Sep("]"));
-          for (i, x) in xs.iter().enumerate().rev() {
-            stack.push(Frame::Val(x, depth + 1));
-            if i > 0 {
-              stack.push(Frame::Sep(", "));
-            }
-          }
-        }
-        TemplateValue::Map(m) => {
-          budget.check_depth(depth + 1, sp)?;
-          out.push('{');
-          stack.push(Frame::Sep("}"));
-          for (i, (k, val)) in m.iter().enumerate().rev() {
-            stack.extend([Frame::Val(val, depth + 1), Frame::Key(k)]);
-            if i > 0 {
-              stack.push(Frame::Sep(", "));
-            }
-          }
-        }
-      },
-    }
-    if out.len() > before {
-      budget.charge_alloc(out.len() - before, sp)?;
-    }
-  }
-  Ok(out)
-}
-
 #[inline]
 fn push_guarded_raw(pq: &str, quote: char, s: &str, budget: &mut VmBudget, sp: SourceSpan, out: &mut SegBuf) -> Result<(), TemplateError> {
   budget.charge_alloc(pq.len().saturating_add(s.len()).saturating_add(quote.len_utf8()), sp)?;
@@ -549,22 +451,6 @@ fn write_guarded_i64(pq: &str, quote: char, n: i64, budget: &mut VmBudget, sp: S
 #[inline]
 fn write_guarded_str(pq: &str, quote: char, s: &str, precharged: usize, budget: &mut VmBudget, sp: SourceSpan, out: &mut SegBuf) -> Result<(), TemplateError> {
   budget.charge_str_fuel(s.len(), sp)?;
-  let b = s.as_bytes();
-  if precharged == 0
-    && let (Some(&first), Some(&last)) = (b.first(), b.last())
-    && (0x21..=0x7E).contains(&first)
-    && (0x21..=0x7E).contains(&last)
-    && !matches!(first, b'c' | b'C' | b'$')
-  {
-    let (mut has_non_alpha_us, mut needs_escape) = (false, false);
-    for &c in b {
-      has_non_alpha_us |= !c.is_ascii_alphabetic() && c != b'_';
-      needs_escape |= matches!(c, b'&' | b'<' | b'>' | b'"' | b'\'');
-    }
-    if has_non_alpha_us && !needs_escape {
-      return push_guarded_raw(pq, quote, s, budget, sp, out);
-    }
-  }
   if !is_blocked_fragment_id(s) {
     let min_len = pq.len().saturating_add(s.len()).saturating_add(quote.len_utf8());
     write_charged(min_len, precharged, false, budget, sp, out, |buf| {
@@ -829,7 +715,7 @@ impl<'a> EvalCtx<'a> {
         ctx.limits,
         ctx.max_component_depth,
         ctx.options.max_output_bytes,
-        EvalScope { scoped_components: ctx.scoped_components.as_deref(), resolved_plan: None, cancel: ctx.cancel.as_ref() },
+        EvalScope { scoped_components: ctx.scoped_components.as_deref(), resolved_plan: ctx.resolved_plan.as_deref(), cancel: ctx.cancel.as_ref() },
       )
     }
   }
@@ -1511,10 +1397,16 @@ impl<'a> Eval<'a> {
       _ => {
         self.budget.charge_alloc(props.len().saturating_mul(std::mem::size_of::<(&str, Cow<'_, TemplateValue>)>()), SourceSpan::default())?;
         let mut pairs: Vec<(&str, Cow<'_, TemplateValue>)> = Vec::with_capacity(props.len());
+        let mut seen = has_dup_props.then(|| HashMap::<&str, usize>::with_capacity(props.len()));
         for &(kspan, ref v) in props {
           let (k, val) = (eval_ctx.prog.pool_str(kspan), self.resolve_fast_prop_arg(eval_ctx.prog, v, eval_ctx.env, eval_ctx.slot_slice)?);
-          if has_dup_props && let Some((_, slot)) = pairs.iter_mut().find(|(ek, _)| *ek == k) {
-            *slot = val;
+          if let Some(map) = seen.as_mut() {
+            if let Some(&idx) = map.get(k) {
+              pairs[idx].1 = val;
+            } else {
+              map.insert(k, pairs.len());
+              pairs.push((k, val));
+            }
           } else {
             pairs.push((k, val));
           }
@@ -1584,26 +1476,13 @@ pub struct TemplateStream {
   inner: Option<StreamInner>,
   cancel: Option<Arc<AtomicBool>>,
   slot_errors: Option<SlotErrorStore>,
-  #[cfg(not(target_arch = "wasm32"))]
-  permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 impl TemplateStream {
   fn from_parts(inner: Option<StreamInner>, cancel: Option<Arc<AtomicBool>>, slot_errors: Option<SlotErrorStore>) -> Self {
-    Self {
-      inner,
-      cancel,
-      slot_errors,
-      #[cfg(not(target_arch = "wasm32"))]
-      permit: None,
-    }
+    Self { inner, cancel, slot_errors }
   }
   pub(crate) fn new(inner: HtmlStream, cancel: Option<Arc<AtomicBool>>, slot_errors: SlotErrorStore) -> Self {
     Self::from_parts(Some(StreamInner::Ssr(inner)), cancel, Some(slot_errors))
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn with_permit(mut self, permit: tokio::sync::OwnedSemaphorePermit) -> Self {
-    self.permit = Some(permit);
-    self
   }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
   pub(crate) fn map_ssr_err(e: SsrError, slot_errors: Option<&SlotErrorStore>) -> TemplateError {
@@ -1614,10 +1493,6 @@ impl TemplateStream {
   }
   fn finish(&mut self) {
     self.inner = None;
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      self.permit = None;
-    }
   }
 }
 impl Stream for TemplateStream {
