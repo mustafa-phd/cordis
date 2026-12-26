@@ -8,7 +8,7 @@ use crate::{
     require_script_nonce,
   },
   sanitize::{AttrKind, StrSanitizeExt, TagFlags, TagFlagsExt, is_blocked_fragment_id, sanitize_url_slice, visit_sanitized_srcset_attr},
-  scan::{HtmlRootScanExt, TemplateScanOps, TemplateScanState, decode_entities, scan_html_attr_with},
+  scan::{HtmlRootScanExt, TemplateScanOps, TemplateScanState, decode_entities},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
@@ -261,6 +261,45 @@ impl HeadState {
   fn pre_len(&self) -> usize {
     self.pre.as_ref().map_or(0, String::len).saturating_add(self.close_tag.map_or(0, |t| t.len() + 3))
   }
+  #[inline]
+  fn extend_root_attrs(&mut self, is_body: bool, attrs: Attrs) {
+    if is_body {
+      self.hoisted.extend_body_attrs(attrs);
+    } else {
+      self.hoisted.extend_html_attrs(attrs);
+    }
+  }
+  #[inline]
+  fn capture_head_tag(&mut self, tag: &'static str, ch: Vec<Html>, out: &mut String, budget: Option<&mut WalkBudget>, defer_close: bool) {
+    self.hoisted.extend(ch);
+    if self.pre.is_none() {
+      if let Some(b) = budget {
+        let extra = if defer_close { tag.len() + 3 } else { 0 };
+        b.add_base_bytes(out.len().saturating_add(extra));
+      }
+      self.pre = Some(take_prefix_keeping_cap(out));
+      if defer_close {
+        self.close_tag = Some(tag);
+        return;
+      }
+    }
+    write_close_tag(out, tag);
+  }
+}
+
+#[inline]
+fn write_close_tag(out: &mut String, tag: &str) {
+  out.reserve(tag.len() + 3);
+  out.push_str("</");
+  out.push_str(tag);
+  out.push('>');
+}
+
+#[inline]
+fn write_rc_call(out: &mut String, id: u64) {
+  out.push_str("$cordisRC(");
+  push_u64(out, id);
+  out.push_str(")</script>");
 }
 
 #[inline]
@@ -315,8 +354,7 @@ enum Seg {
   Html(String),
   Head(Vec<Html>),
   HeadTag(&'static str, Vec<Html>),
-  HtmlAttrs(Attrs),
-  BodyAttrs(Attrs),
+  RootAttrs(bool, Attrs),
   Slot(u64),
   CloseHeadTemplate(u64),
 }
@@ -634,25 +672,13 @@ impl WalkMode for OooWalk<'_, '_> {
   #[inline]
   fn on_root_attrs(&mut self, is_body: bool, attrs: Attrs, _out: &mut String, _budget: &mut WalkBudget) {
     if let Some(hs) = self.head.as_deref_mut() {
-      if is_body {
-        hs.hoisted.extend_body_attrs(attrs);
-      } else {
-        hs.hoisted.extend_html_attrs(attrs);
-      }
+      hs.extend_root_attrs(is_body, attrs);
     }
   }
   #[inline]
   fn on_head_tag(&mut self, tag: &'static str, ch: &mut Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool {
     let Some(hs) = self.head.as_deref_mut() else { return false };
-    hs.hoisted.extend(std::mem::take(ch));
-    if hs.pre.is_none() {
-      budget.add_base_bytes(out.len());
-      hs.pre = Some(take_prefix_keeping_cap(out));
-    }
-    out.reserve(tag.len() + 3);
-    out.push_str("</");
-    out.push_str(tag);
-    out.push('>');
+    hs.capture_head_tag(tag, std::mem::take(ch), out, Some(budget), false);
     true
   }
   #[inline]
@@ -689,7 +715,7 @@ impl WalkMode for InOrderWalk<'_, '_> {
   }
   #[inline]
   fn on_root_attrs(&mut self, is_body: bool, attrs: Attrs, out: &mut String, budget: &mut WalkBudget) {
-    push_seg(self.segs, out, if is_body { Seg::BodyAttrs(attrs) } else { Seg::HtmlAttrs(attrs) }, budget);
+    push_seg(self.segs, out, Seg::RootAttrs(is_body, attrs), budget);
   }
   #[inline]
   fn on_head_tag(&mut self, tag: &'static str, ch: &mut Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool {
@@ -742,13 +768,9 @@ impl WalkMode for SyncOrAsyncWalk {
   #[inline]
   fn on_root_attrs(&mut self, is_body: bool, attrs: Attrs, out: &mut String, budget: &mut WalkBudget) {
     if self.in_order {
-      push_seg(&mut self.segs, out, if is_body { Seg::BodyAttrs(attrs) } else { Seg::HtmlAttrs(attrs) }, budget);
+      push_seg(&mut self.segs, out, Seg::RootAttrs(is_body, attrs), budget);
     } else if self.hoist_head {
-      if is_body {
-        self.hs.hoisted.extend_body_attrs(attrs);
-      } else {
-        self.hs.hoisted.extend_html_attrs(attrs);
-      }
+      self.hs.extend_root_attrs(is_body, attrs);
     }
   }
   #[inline]
@@ -760,17 +782,7 @@ impl WalkMode for SyncOrAsyncWalk {
     if !self.hoist_head {
       return false;
     }
-    self.hs.hoisted.extend(std::mem::take(ch));
-    if self.hs.pre.is_none() {
-      budget.add_base_bytes(out.len().saturating_add(tag.len() + 3));
-      self.hs.pre = Some(take_prefix_keeping_cap(out));
-      self.hs.close_tag = Some(tag);
-    } else {
-      out.reserve(tag.len() + 3);
-      out.push_str("</");
-      out.push_str(tag);
-      out.push('>');
-    }
+    self.hs.capture_head_tag(tag, std::mem::take(ch), out, Some(budget), true);
     true
   }
   #[inline]
@@ -804,10 +816,7 @@ impl<M: WalkMode, T: TmplSink> WalkCtx<'_, M, T> {
       self.out,
       |s| !flags.is_special_tmpl() && s.is_root_html_data(),
       |o, _| {
-        o.reserve(t.len() + 3);
-        o.push_str("</");
-        o.push_str(t);
-        o.push('>');
+        write_close_tag(o, t);
         true
       },
     );
@@ -855,11 +864,16 @@ impl<M: WalkMode, T: TmplSink> WalkCtx<'_, M, T> {
   }
 
   #[inline]
-  fn walk_list(&mut self, nodes: Vec<Html>, depth: usize) {
-    if nodes.len() >= 8 {
-      let est = nodes.len().saturating_mul(32).min(65536).min(self.budget.limit.saturating_sub(self.out.len()));
+  fn reserve_children(&mut self, len: usize) {
+    if len >= 8 {
+      let est = len.saturating_mul(32).min(65536).min(self.budget.limit.saturating_sub(self.out.len()));
       self.out.reserve(est);
     }
+  }
+
+  #[inline]
+  fn walk_list(&mut self, nodes: Vec<Html>, depth: usize) {
+    self.reserve_children(nodes.len());
     if depth == 0 {
       push_rev(&mut self.stack, nodes);
     } else {
@@ -950,10 +964,7 @@ impl<M: WalkMode, T: TmplSink> WalkCtx<'_, M, T> {
             }
             push_rev(&mut self.stack, ch);
           } else {
-            if ch.len() >= 8 {
-              let est = ch.len().saturating_mul(32).min(65536).min(self.budget.limit.saturating_sub(self.out.len()));
-              self.out.reserve(est);
-            }
+            self.reserve_children(ch.len());
             let entered_raw = !skip_close && self.mode.track_rawtext() && flags.is_rawtext_or_rcdata();
             if entered_raw {
               self.budget.rawtext_depth += 1;
@@ -1071,28 +1082,14 @@ fn walk_v<I: IntoIterator<Item = Html>>(
 }
 
 fn parse_open_tag_attrs(attr_str: &str, dst: &mut AttrCollector) {
-  let b = attr_str.as_bytes();
-  let mut pos = 0usize;
-  while pos < b.len() {
-    while pos < b.len() && (b[pos].is_ascii_whitespace() || b[pos] == b'/') {
-      pos += 1;
-    }
-    if pos >= b.len() {
-      break;
-    }
-    match scan_html_attr_with(attr_str, pos, b.len(), |_, _| Ok(Some(1))) {
-      Ok(Some(attr)) => {
-        let val = match attr.val {
-          Some((_, _, vs, ve)) => Cow::Owned(decode_entities(&attr_str[vs..ve]).into_owned()),
-          None => Cow::Borrowed(""),
-        };
-        dst.push(Cow::Owned(attr.name.to_owned()), val);
-        pos = attr.next;
-      }
-      Ok(None) => pos += 1,
-      Err(_) => break,
-    }
-  }
+  attr_str.for_each_html_attr(|name, val| {
+    let decoded = match val {
+      Some(v) => Cow::Owned(decode_entities(v).into_owned()),
+      None => Cow::Borrowed(""),
+    };
+    dst.push(Cow::Owned(name.to_owned()), decoded);
+    false
+  });
 }
 
 fn splice_one_root_tag(html: &mut String, (start, end): (usize, usize), hoisted: &AttrCollector, max_output_bytes: Option<usize>) -> Result<(), SsrError> {
@@ -1696,9 +1693,7 @@ impl StreamEngine {
     }
     out.reserve(open.len() + 36);
     out.push_str(open);
-    out.push_str("$cordisRC(");
-    push_u64(out, id);
-    out.push_str(")</script>");
+    write_rc_call(out, id);
   }
 
   fn abort_in_place(&mut self, e: SsrError) -> Poll<Option<Result<String, SsrError>>> {
@@ -1755,25 +1750,18 @@ impl StreamEngine {
       }
       match seg {
         Seg::Html(h) => self.io_mut().append_buffered_html(h, out),
-        Seg::HtmlAttrs(a) if hoist_head && !self.io().flushed => self.io_mut().hs.hoisted.extend_html_attrs(a),
-        Seg::BodyAttrs(a) if hoist_head && !self.io().flushed => self.io_mut().hs.hoisted.extend_body_attrs(a),
-        Seg::HtmlAttrs(a) if !hoist_head => {
-          if let Some((ha, _)) = &mut root_attrs {
-            ha.extend_attrs(a);
+        Seg::RootAttrs(is_body, a) if hoist_head && !self.io().flushed => self.io_mut().hs.extend_root_attrs(is_body, a),
+        Seg::RootAttrs(is_body, a) if !hoist_head => {
+          if let Some((ha, ba)) = &mut root_attrs {
+            if is_body {
+              ba.extend_attrs(a);
+            } else {
+              ha.extend_attrs(a);
+            }
           }
         }
-        Seg::BodyAttrs(a) if !hoist_head => {
-          if let Some((_, ba)) = &mut root_attrs {
-            ba.extend_attrs(a);
-          }
-        }
-        Seg::HtmlAttrs(a) => {
-          if let Err(e) = self.push_late_root_attr(false, a, out) {
-            return DrainStop::FatalErr(e);
-          }
-        }
-        Seg::BodyAttrs(a) => {
-          if let Err(e) = self.push_late_root_attr(true, a, out) {
+        Seg::RootAttrs(is_body, a) => {
+          if let Err(e) = self.push_late_root_attr(is_body, a, out) {
             return DrainStop::FatalErr(e);
           }
         }
@@ -1840,14 +1828,7 @@ impl StreamEngine {
           }
         }
         Seg::HeadTag(tag, ch) if hoist_head && !self.io().flushed => {
-          let hs = &mut self.io_mut().hs;
-          hs.hoisted.extend(ch);
-          if hs.pre.is_none() {
-            hs.pre = Some(std::mem::take(out));
-            hs.close_tag = Some(tag);
-          } else {
-            out.extend(["</", tag, ">"]);
-          }
+          self.io_mut().hs.capture_head_tag(tag, ch, out, None, true);
         }
         Seg::HeadTag(tag, ch) => {
           if let Err(e) = self.enqueue_walk(q, ch, out.len(), false, Some(Seg::Html(format!("</{tag}>")))) {
@@ -1954,9 +1935,7 @@ impl StreamEngine {
       write_script(out, nonce, SWAP_RUNTIME_BODY);
     }
     write_script_open(out, nonce);
-    out.push_str("$cordisRC(");
-    push_u64(out, hid);
-    out.push_str(")</script>");
+    write_rc_call(out, hid);
     Ok(())
   }
 

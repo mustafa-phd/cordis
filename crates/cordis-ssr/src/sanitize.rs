@@ -65,120 +65,65 @@ fn is_tag_boundary(s: &str, n: usize, allow_eof: bool) -> bool {
 }
 
 #[inline]
+fn match_tag_ci(b: &[u8], cands: &[&'static str]) -> Option<&'static str> {
+  cands.iter().copied().find(|t| b.eq_ignore_ascii_case(t.as_bytes()))
+}
+
+#[inline]
 fn allowlisted_fragment_tag_inner(tag: &str) -> Option<&'static str> {
   let b = tag.as_bytes();
-  let &b0 = b.first()?;
-  let l0 = b0 | 0x20;
-  match b.len() {
-    1 => match l0 {
-      b'a' => Some("a"),
-      b'b' => Some("b"),
-      b'i' => Some("i"),
-      b'p' => Some("p"),
-      b'q' => Some("q"),
-      b's' => Some("s"),
-      b'u' => Some("u"),
-      _ => None,
-    },
-    2 => match l0 {
-      b'b' if (b[1] | 0x20) == b'r' => Some("br"),
-      b'd' => match b[1] | 0x20 {
-        b'd' => Some("dd"),
-        b'l' => Some("dl"),
-        b't' => Some("dt"),
-        _ => None,
-      },
-      b'e' if (b[1] | 0x20) == b'm' => Some("em"),
-      b'h' => match b[1] {
-        b'1' => Some("h1"),
-        b'2' => Some("h2"),
-        b'3' => Some("h3"),
-        b'4' => Some("h4"),
-        b'5' => Some("h5"),
-        b'6' => Some("h6"),
-        b'r' | b'R' => Some("hr"),
-        _ => None,
-      },
-      b'l' if (b[1] | 0x20) == b'i' => Some("li"),
-      b'o' if (b[1] | 0x20) == b'l' => Some("ol"),
-      b'r' => match b[1] | 0x20 {
-        b'p' => Some("rp"),
-        b't' => Some("rt"),
-        _ => None,
-      },
-      b't' => match b[1] | 0x20 {
-        b'd' => Some("td"),
-        b'h' => Some("th"),
-        b'r' => Some("tr"),
-        _ => None,
-      },
-      b'u' if (b[1] | 0x20) == b'l' => Some("ul"),
-      _ => None,
-    },
-    3 => match l0 {
-      b'b' if b.eq_ignore_ascii_case(b"bdi") => Some("bdi"),
-      b'b' if b.eq_ignore_ascii_case(b"bdo") => Some("bdo"),
-      b'c' if b.eq_ignore_ascii_case(b"col") => Some("col"),
-      b'd' if b.eq_ignore_ascii_case(b"del") => Some("del"),
-      b'd' if b.eq_ignore_ascii_case(b"dfn") => Some("dfn"),
-      b'd' if b.eq_ignore_ascii_case(b"div") => Some("div"),
-      b'i' if b.eq_ignore_ascii_case(b"img") => Some("img"),
-      b'i' if b.eq_ignore_ascii_case(b"ins") => Some("ins"),
-      b'k' if b.eq_ignore_ascii_case(b"kbd") => Some("kbd"),
-      b'n' if b.eq_ignore_ascii_case(b"nav") => Some("nav"),
-      b'p' if b.eq_ignore_ascii_case(b"pre") => Some("pre"),
-      b's' if b.eq_ignore_ascii_case(b"sub") => Some("sub"),
-      b's' if b.eq_ignore_ascii_case(b"sup") => Some("sup"),
-      b'v' if b.eq_ignore_ascii_case(b"var") => Some("var"),
-      b'w' if b.eq_ignore_ascii_case(b"wbr") => Some("wbr"),
-      _ => None,
-    },
-    4 => match l0 {
-      b'a' if b.eq_ignore_ascii_case(b"abbr") => Some("abbr"),
-      b'c' if b.eq_ignore_ascii_case(b"cite") => Some("cite"),
-      b'c' if b.eq_ignore_ascii_case(b"code") => Some("code"),
-      b'd' if b.eq_ignore_ascii_case(b"data") => Some("data"),
-      b'm' if b.eq_ignore_ascii_case(b"main") => Some("main"),
-      b'm' if b.eq_ignore_ascii_case(b"mark") => Some("mark"),
-      b'r' if b.eq_ignore_ascii_case(b"ruby") => Some("ruby"),
-      b's' if b.eq_ignore_ascii_case(b"samp") => Some("samp"),
-      b's' if b.eq_ignore_ascii_case(b"span") => Some("span"),
-      b't' if b.eq_ignore_ascii_case(b"time") => Some("time"),
-      _ => None,
-    },
-    5 => match l0 {
-      b'a' if b.eq_ignore_ascii_case(b"aside") => Some("aside"),
-      b's' if b.eq_ignore_ascii_case(b"small") => Some("small"),
-      b't' if b.eq_ignore_ascii_case(b"table") => Some("table"),
-      b't' if b.eq_ignore_ascii_case(b"tbody") => Some("tbody"),
-      b't' if b.eq_ignore_ascii_case(b"tfoot") => Some("tfoot"),
-      b't' if b.eq_ignore_ascii_case(b"thead") => Some("thead"),
-      _ => None,
-    },
-    6 => match l0 {
-      b'f' if b.eq_ignore_ascii_case(b"figure") => Some("figure"),
-      b'f' if b.eq_ignore_ascii_case(b"footer") => Some("footer"),
-      b'h' if b.eq_ignore_ascii_case(b"header") => Some("header"),
-      b'h' if b.eq_ignore_ascii_case(b"hgroup") => Some("hgroup"),
-      b's' if b.eq_ignore_ascii_case(b"search") => Some("search"),
-      b's' if b.eq_ignore_ascii_case(b"strong") => Some("strong"),
-      _ => None,
-    },
-    7 => match l0 {
-      b'a' if b.eq_ignore_ascii_case(b"address") => Some("address"),
-      b'a' if b.eq_ignore_ascii_case(b"article") => Some("article"),
-      b'c' if b.eq_ignore_ascii_case(b"caption") => Some("caption"),
-      b'd' if b.eq_ignore_ascii_case(b"details") => Some("details"),
-      b'p' if b.eq_ignore_ascii_case(b"picture") => Some("picture"),
-      b's' if b.eq_ignore_ascii_case(b"section") => Some("section"),
-      b's' if b.eq_ignore_ascii_case(b"summary") => Some("summary"),
-      _ => None,
-    },
-    8 if l0 == b'c' && b.eq_ignore_ascii_case(b"colgroup") => Some("colgroup"),
-    10 if l0 == b'f' && b.eq_ignore_ascii_case(b"figcaption") => Some("figcaption"),
-    10 if l0 == b'b' && b.eq_ignore_ascii_case(b"blockquote") => Some("blockquote"),
-    _ => None,
-  }
+  let l0 = *b.first()? | 0x20;
+  let cands: &[&'static str] = match (b.len(), l0) {
+    (1, b'a') => return Some("a"),
+    (1, b'b') => return Some("b"),
+    (1, b'i') => return Some("i"),
+    (1, b'p') => return Some("p"),
+    (1, b'q') => return Some("q"),
+    (1, b's') => return Some("s"),
+    (1, b'u') => return Some("u"),
+    (2, b'b') => &["br"],
+    (2, b'd') => &["dd", "dl", "dt"],
+    (2, b'e') => &["em"],
+    (2, b'h') => &["h1", "h2", "h3", "h4", "h5", "h6", "hr"],
+    (2, b'l') => &["li"],
+    (2, b'o') => &["ol"],
+    (2, b'r') => &["rp", "rt"],
+    (2, b't') => &["td", "th", "tr"],
+    (2, b'u') => &["ul"],
+    (3, b'b') => &["bdi", "bdo"],
+    (3, b'c') => &["col"],
+    (3, b'd') => &["div", "del", "dfn"],
+    (3, b'i') => &["img", "ins"],
+    (3, b'k') => &["kbd"],
+    (3, b'n') => &["nav"],
+    (3, b'p') => &["pre"],
+    (3, b's') => &["sub", "sup"],
+    (3, b'v') => &["var"],
+    (3, b'w') => &["wbr"],
+    (4, b'a') => &["abbr"],
+    (4, b'c') => &["code", "cite"],
+    (4, b'd') => &["data"],
+    (4, b'm') => &["main", "mark"],
+    (4, b'r') => &["ruby"],
+    (4, b's') => &["span", "samp"],
+    (4, b't') => &["time"],
+    (5, b'a') => &["aside"],
+    (5, b's') => &["small"],
+    (5, b't') => &["table", "tbody", "tfoot", "thead"],
+    (6, b'f') => &["figure", "footer"],
+    (6, b'h') => &["header", "hgroup"],
+    (6, b's') => &["strong", "search"],
+    (7, b'a') => &["article", "address"],
+    (7, b'c') => &["caption"],
+    (7, b'd') => &["details"],
+    (7, b'p') => &["picture"],
+    (7, b's') => &["section", "summary"],
+    (8, b'c') => &["colgroup"],
+    (10, b'b') => &["blockquote"],
+    (10, b'f') => &["figcaption"],
+    _ => return None,
+  };
+  match_tag_ci(b, cands)
 }
 
 fn allowlisted_link_rel(rel: &str) -> Option<&'static str> {
@@ -221,6 +166,18 @@ fn is_http_or_https_url(url: &str) -> bool {
   (url.has_ascii_prefix(b"https://") || url.has_ascii_prefix(b"http://")) && !url.bytes().any(|b| b <= 0x20 || b == 0x7F)
 }
 
+#[inline]
+fn url_scheme(s: &str) -> Option<&str> {
+  for (i, &c) in s.as_bytes().iter().enumerate() {
+    match c {
+      b':' => return Some(&s[..i]),
+      b'/' | b'?' | b'#' => return None,
+      _ => {}
+    }
+  }
+  None
+}
+
 fn sanitize_head_link_url<'a>(canonical_rel: &str, url: &'a str) -> Option<&'a str> {
   let t = url.trim_matches(|c: char| (c as u32) <= 0x20);
   if t.is_empty() {
@@ -235,12 +192,7 @@ fn sanitize_head_link_url<'a>(canonical_rel: &str, url: &'a str) -> Option<&'a s
   if t.is_protocol_relative() {
     return Some("about:blank");
   }
-  if let Some(i) = t.find([':', '/', '?', '#'])
-    && t.as_bytes()[i] == b':'
-  {
-    return (!is_safe_url_scheme(&t[..i])).then_some("about:blank");
-  }
-  None
+  url_scheme(t).and_then(|scheme| (!is_safe_url_scheme(scheme)).then_some("about:blank"))
 }
 
 #[derive(Clone, Copy)]
@@ -370,54 +322,50 @@ fn ends_with_ident_word(span: &[u8], end: usize, word: &[u8]) -> bool {
 }
 
 #[inline]
+fn trim_end_ws(span: &[u8], mut end: usize) -> usize {
+  if end > 0 && span[end - 1] <= b' ' {
+    while end > 0 && span[end - 1].is_ascii_whitespace() {
+      end -= 1;
+    }
+  }
+  end
+}
+
+#[inline]
 fn is_safe_css_tokens_clean(span: &[u8]) -> bool {
   let mut pos = 0;
   while let Some(off) = memchr3(b':', b'(', b'@', &span[pos..]) {
     let at = pos + off;
     match span[at] {
-      b':' => {
-        if at >= 4 {
-          let mut end = at;
-          if span[end - 1] <= b' ' {
-            while end > 0 && span[end - 1].is_ascii_whitespace() {
-              end -= 1;
-            }
-          }
-          if end >= 4 {
-            let blocked = match span[end - 1] | 0x20 {
-              b'a' => (span[end - 2] | 0x20) == b't' && ends_with_ident_word(span, end, b"data"),
-              b'r' => end >= 8 && (span[end - 3] | 0x20) == b'i' && ends_with_ident_word(span, end, b"behavior"),
-              b't' => end >= 8 && (span[end - 2] | 0x20) == b'p' && (ends_with_ident_word(span, end, b"vbscript") || ends_with_ident_word(span, end, b"javascript")),
-              _ => false,
-            };
-            if blocked {
-              return false;
-            }
+      b':' if at >= 4 => {
+        let end = trim_end_ws(span, at);
+        if end >= 4 {
+          let blocked = match span[end - 1] | 0x20 {
+            b'a' => (span[end - 2] | 0x20) == b't' && ends_with_ident_word(span, end, b"data"),
+            b'r' => end >= 8 && (span[end - 3] | 0x20) == b'i' && ends_with_ident_word(span, end, b"behavior"),
+            b't' => end >= 8 && (span[end - 2] | 0x20) == b'p' && (ends_with_ident_word(span, end, b"vbscript") || ends_with_ident_word(span, end, b"javascript")),
+            _ => false,
+          };
+          if blocked {
+            return false;
           }
         }
       }
-      b'(' => {
-        if at >= 3 {
-          let mut end = at;
-          if span[end - 1] <= b' ' {
-            while end > 0 && span[end - 1].is_ascii_whitespace() {
-              end -= 1;
-            }
-          }
-          if end >= 3 {
-            let blocked = match span[end - 1] | 0x20 {
-              b'l' => (span[end - 2] | 0x20) == b'r' && ends_with_ident_word(span, end, b"url"),
-              b'n' => end >= 10 && (span[end - 4] | 0x20) == b's' && ends_with_ident_word(span, end, b"expression"),
-              b't' => end >= 9 && (span[end - 2] | 0x20) == b'e' && (ends_with_ident_word(span, end, b"image-set") || ends_with_ident_word(span, end, b"-webkit-image-set")),
-              _ => false,
-            };
-            if blocked {
-              return false;
-            }
+      b'(' if at >= 3 => {
+        let end = trim_end_ws(span, at);
+        if end >= 3 {
+          let blocked = match span[end - 1] | 0x20 {
+            b'l' => (span[end - 2] | 0x20) == b'r' && ends_with_ident_word(span, end, b"url"),
+            b'n' => end >= 10 && (span[end - 4] | 0x20) == b's' && ends_with_ident_word(span, end, b"expression"),
+            b't' => end >= 9 && (span[end - 2] | 0x20) == b'e' && (ends_with_ident_word(span, end, b"image-set") || ends_with_ident_word(span, end, b"-webkit-image-set")),
+            _ => false,
+          };
+          if blocked {
+            return false;
           }
         }
       }
-      _ => {
+      b'@' => {
         let rest = &span[at + 1..];
         if rest.len() >= 6 {
           let b0 = rest[0] | 0x20;
@@ -426,6 +374,7 @@ fn is_safe_css_tokens_clean(span: &[u8]) -> bool {
           }
         }
       }
+      _ => {}
     }
     pos = at + 1;
   }
@@ -892,11 +841,11 @@ preds!(
   fn is_safe_url_scheme(s) = is_ascii_lower!(s, b"http" | b"https" | b"mailto" | b"tel");
   pub fn is_void_tag(t) = classify_tag(t).is_void();
   pub fn is_raw_text_tag(t) = is_ascii_lower!(t, b"style" | b"script" | b"textarea" | b"title" | b"xmp" | b"noembed" | b"noframes" | b"plaintext");
-  pub fn is_url_attr(n) = is_ascii_lower!(n, b"src" | b"href" | b"cite" | b"data" | b"action" | b"poster" | b"formaction" | b"xlink:href" | b"background");
+  pub fn is_url_attr(n) = classify_attr_inner(n) == AttrKind::Url;
   pub fn is_event_handler_attr(n) = n.len() > 2 && n.as_bytes()[..2].eq_ignore_ascii_case(b"on");
-  pub fn is_dom_id_attr(n) = n.eq_ignore_ascii_case("id") || n.eq_ignore_ascii_case("name");
+  pub fn is_dom_id_attr(n) = classify_attr_inner(n) == AttrKind::DomId;
   pub fn is_srcdoc_attr(n) = n.eq_ignore_ascii_case("srcdoc");
-  pub fn is_srcset_attr(n) = n.eq_ignore_ascii_case("srcset") || n.eq_ignore_ascii_case("imagesrcset");
+  pub fn is_srcset_attr(n) = classify_attr_inner(n) == AttrKind::Srcset;
 );
 
 #[inline]
@@ -914,14 +863,10 @@ pub fn sanitize_url_slice(url: &str) -> &str {
   if t.is_protocol_relative() {
     return "about:blank";
   }
-  for (i, &c) in tb.iter().enumerate() {
-    match c {
-      b':' => return if is_safe_url_scheme(&t[..i]) { t } else { "about:blank" },
-      b'/' | b'?' | b'#' => return t,
-      _ => {}
-    }
+  match url_scheme(t) {
+    Some(scheme) if !is_safe_url_scheme(scheme) => "about:blank",
+    _ => t,
   }
-  t
 }
 
 #[inline]
@@ -930,17 +875,10 @@ fn sanitize_island_module_url_inner(url: &str) -> Option<&str> {
   if s.is_empty() || s == "about:blank" {
     return None;
   }
-  for (i, &c) in s.as_bytes().iter().enumerate() {
-    match c {
-      b':' => {
-        let scheme = &s[..i];
-        return (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")).then_some(s);
-      }
-      b'/' | b'?' | b'#' => return Some(s),
-      _ => {}
-    }
+  match url_scheme(s) {
+    Some(scheme) if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") => None,
+    _ => Some(s),
   }
-  Some(s)
 }
 
 #[inline]

@@ -51,6 +51,24 @@ fn escape_text_attr_style_and_script_json_zero_alloc_and_breakout_protection() {
 
   assert_attr_esc("/dashboard/items?page=1", "/dashboard/items?page=1");
   assert_attr_esc("\" onmouseover='alert(1)' & <tag>", "&quot; onmouseover=&#39;alert(1)&#39; &amp; &lt;tag&gt;");
+  assert_borrowed_eq(escape_attr("/dashboard/items?page=1"), "/dashboard/items?page=1", "escape_attr");
+  assert_esc(escape_attr, write_escaped_attr, "\" onmouseover='alert(1)' & <tag>", "&quot; onmouseover=&#39;alert(1)&#39; &amp; &lt;tag&gt;");
+
+  // Exported SWAR/SIMD primitives
+  assert_eq!(find_text_escape(b"clean text without specials 0123456789"), None);
+  assert_eq!(find_text_escape(b"hello & world"), Some(6));
+  assert_eq!(find_text_escape(b"01234567890123456789012345678901<end>"), Some(32));
+  assert_eq!(find_attr_escape(b"clean_attr_value_0123456789_abcdefgh"), None);
+  assert_eq!(find_attr_escape(b"short'quote"), Some(5));
+  assert_eq!(find_attr_escape(b"01234567890123456789012345678901\"end"), Some(32));
+  assert_eq!(has_zero_byte(u64::from_le_bytes(*b"abcdefgh")), 0);
+  assert_eq!(first_mask_offset(has_zero_byte(u64::from_le_bytes(*b"abc\0efgh"))), 3);
+  assert_eq!(swar_text_mask(u64::from_le_bytes(*b"\"'abcdef")), 0);
+  assert_eq!(first_mask_offset(swar_text_mask(u64::from_le_bytes(*b"abcd<fgh"))), 4);
+  assert_eq!(first_mask_offset(swar_attr_mask(u64::from_le_bytes(*b"ab\"defgh"))), 2);
+  let mut attr_out = String::from("<a");
+  write_attr(&mut attr_out, "title", "Tom & \"Jerry\"");
+  assert_eq!(attr_out, r#"<a title="Tom &amp; &quot;Jerry&quot;""#);
 
   let clean_style = "body { color: #111; background: linear-gradient(90deg, red, blue); }";
   assert_borrowed_eq(escape_style(clean_style), clean_style, "style");
