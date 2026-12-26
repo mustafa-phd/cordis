@@ -13,6 +13,7 @@
   toolchain: rust
   world: wasi-cloud
   profile: standard
+  allowed_provides: [{{project_name}}]
   allowed_kv_stores:
     - default
   allowed_variables:

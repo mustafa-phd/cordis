@@ -2134,3 +2134,104 @@ crate::common::mt_test!(template_hmr_enforces_max_source_bytes_and_capdir_confin
   hmr2.dispose();
   hmr.dispose();
 });
+#[cfg(feature = "hmr")]
+crate::common::mt_test!(hmr_watcher_reload_without_module_root_enforces_live_trust_revocation_and_expiry_on_unchanged_digest, async {
+  let dir = TestProject::new("hmr-live-trust-no-root");
+  let wasm_path = dir.path().join("signed.wasm");
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let loader = strict_wasm_loader(&[kp.public_key()]);
+  assert!(loader.module_root().is_none());
+  let wasm_bytes = v_bytes("v1", 1, b"ev1");
+  write_signed_wasm(&kp, &wasm_path, &wasm_bytes, Some("signed"));
+  let ctx = Context::new();
+  let hmr = WasmHmr::new(ctx.clone(), loader.clone(), HmrConfig { debounce: Duration::from_millis(30), ..Default::default() });
+  let (man, obs) = (WasmPluginManifest::new("signed"), WasmPluginObserver::new());
+  let comp = load_comp(&loader, &wasm_path, &man, Some(obs.clone())).await;
+  hmr.register(&wasm_path, comp.clone(), man, Some(obs)).unwrap();
+  mount_comp(&ctx, comp).await;
+  let initial_gen = hmr.component_generation(&wasm_path).unwrap();
+  let initial_compiles = loader.compile_count();
+  let mut rx = hmr.subscribe();
+  let (_fs, watcher) = watch_ready(&hmr, dir.path()).await;
+  // 1. Valid unchanged artifact skips Wasmtime recompilation.
+  write_wasm_atomic(&wasm_path, &wasm_bytes);
+  let ev_skip = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::Skipped { .. } | ReloadEvent::Reloaded { .. } | ReloadEvent::Failed { .. })).await;
+  assert!(matches!(ev_skip, ReloadEvent::Skipped { ref reason, .. } if reason.contains("digest unchanged")), "got: {ev_skip:?}");
+  assert_eq!(loader.compile_count(), initial_compiles);
+  assert_eq!(hmr.component_generation(&wasm_path).unwrap(), initial_gen);
+  // 2. Live TrustStore key revocation rejects unchanged artifact and preserves active fiber.
+  let mut revoked_store = TrustStore::new();
+  let key_id = revoked_store.insert(kp.public_key().clone()).unwrap();
+  revoked_store.revoke(key_id);
+  loader.replace_trust_store(revoked_store);
+  write_wasm_atomic(&wasm_path, &wasm_bytes);
+  let ev_revoked = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::Failed { .. } | ReloadEvent::Skipped { .. } | ReloadEvent::Reloaded { .. })).await;
+  assert!(matches!(ev_revoked, ReloadEvent::Failed { error: ReloadError { phase: ReloadErrorPhase::Compile, .. }, .. }), "expected Failed on revoked key, got: {ev_revoked:?}");
+  assert_eq!(hmr.component_generation(&wasm_path).unwrap(), initial_gen);
+  assert_eq!(hmr.latest_observer(&wasm_path).unwrap().latest_handle().unwrap().call_service_typed::<(), PluginVersion>("meta", "version", &()).await.unwrap().build, 1);
+  // 3. Live TrustStore key expiry rejects unchanged artifact and preserves active fiber.
+  let mut expired_store = TrustStore::new();
+  expired_store.insert_with_window(kp.public_key().clone(), None, Some(1)).unwrap();
+  loader.replace_trust_store(expired_store);
+  write_wasm_atomic(&wasm_path, &wasm_bytes);
+  let ev_expired = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::Failed { .. } | ReloadEvent::Skipped { .. } | ReloadEvent::Reloaded { .. })).await;
+  assert!(
+    matches!(ev_expired, ReloadEvent::Failed { error: ReloadError { phase: ReloadErrorPhase::Compile, ref message, .. }, .. } if message.to_ascii_lowercase().contains("expir")),
+    "expected Failed on expired key, got: {ev_expired:?}"
+  );
+  assert_eq!(hmr.component_generation(&wasm_path).unwrap(), initial_gen);
+  assert_eq!(hmr.latest_observer(&wasm_path).unwrap().latest_handle().unwrap().call_service_typed::<(), PluginVersion>("meta", "version", &()).await.unwrap().build, 1);
+  watcher.dispose();
+  hmr.dispose();
+});
+#[cfg(all(feature = "hmr", feature = "template"))]
+crate::common::mt_test!(watch_dir_and_child_template_watchers_retain_template_service_for_lock_free_reload, async {
+  let dir = TestProject::new("template-service-retention");
+  let page = dir.write_file("page.cordis", "<p>v1</p>");
+  let root_ctx = Context::new();
+  let root_svc = Arc::new(TemplateService::with_config(TemplateConfig { max_source_bytes: 32, ..Default::default() }));
+  root_svc.register_template("page.cordis", "<p>v1</p>").unwrap();
+  let _root_prov = root_ctx.provide(Arc::clone(&root_svc)).unwrap();
+  let child_svc = Arc::new(TemplateService::with_config(TemplateConfig { max_source_bytes: 32, ..Default::default() }));
+  child_svc.register_template("page.cordis", "<p>v1</p>").unwrap();
+  let child_clone = Arc::clone(&child_svc);
+  let child_fiber = root_ctx
+    .isolate::<TemplateService>(None)
+    .use_component(Component::new(move |c: Context| Ok(EffectOutput::children(vec![c.provide(Arc::clone(&child_clone))?]))).with_provide([TEMPLATE_SERVICE_NAME]))
+    .unwrap();
+  assert_eq!(child_fiber.settle().await, FiberSnapshot::Active);
+  let hmr = WasmHmr::new(root_ctx, test_loader(), HmrConfig { debounce: Duration::from_millis(30), ..Default::default() });
+  let fs = setup_local_fs();
+  let watcher = hmr.watch_dir(&fs, Url::from_directory_path(dir.path()).unwrap()).unwrap();
+  assert_eq!(hmr.attach_child_template_watchers(&watcher, [child_fiber]), 1);
+  wait_watcher_ready(&watcher).await;
+  // 1. Both root (via watch_dir) and child (via attach_child_template_watchers) enforce their custom max_source_bytes (32 B).
+  wr(&page, "<p>this template source is longer than thirty-two bytes</p>");
+  assert!(hmr.reload_template_paths_for_test(&[(page.clone(), cordis_fs::WatchEventKind::Modify)]).await);
+  assert_eq!(tpl_html(&root_svc, "page.cordis"), "<p>v1</p>");
+  assert_eq!(tpl_html(&child_svc, "page.cordis"), "<p>v1</p>");
+  // 2. Compilation runs lock-free via TemplateService::register_template: holding read locks on both caches
+  //    while compiling an invalid template must complete without deadlocking on a write lock.
+  wr(&page, "{#if a}<p>unclosed");
+  let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+  let (release_tx, release_rx) = std::sync::mpsc::channel();
+  let (root_cache, child_cache) = (root_svc.cache(), child_svc.cache());
+  let holder = std::thread::spawn(move || {
+    let _root_read = cordis_core::lock::read(&root_cache);
+    let _child_read = cordis_core::lock::read(&child_cache);
+    let _ = locked_tx.send(());
+    let _ = release_rx.recv();
+  });
+  locked_rx.recv().unwrap();
+  let res = tokio::time::timeout(Duration::from_secs(3), hmr.reload_template_paths_for_test(&[(page.clone(), cordis_fs::WatchEventKind::Modify)])).await;
+  let _ = release_tx.send(());
+  holder.join().unwrap();
+  assert!(res.is_ok(), "template reload deadlocked on write lock instead of using lock-free TemplateService");
+  // 3. Valid small update still reloads both services cleanly.
+  wr(&page, "<p>v2</p>");
+  assert!(hmr.reload_template_paths_for_test(&[(page, cordis_fs::WatchEventKind::Modify)]).await);
+  assert_eq!(tpl_html(&root_svc, "page.cordis"), "<p>v2</p>");
+  assert_eq!(tpl_html(&child_svc, "page.cordis"), "<p>v2</p>");
+  watcher.dispose();
+  hmr.dispose();
+});

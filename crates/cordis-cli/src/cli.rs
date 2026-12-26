@@ -431,9 +431,9 @@ pub fn show_command_list() -> String {
 pub(crate) const SUBCMD_GLOBAL_O: &[OptSpec] = &[ROOT_O[1], ROOT_O[2], ROOT_O[3], ROOT_O[4]];
 fn resolve_subcommand_help(spec: &CmdSpec, sub: &str) -> Option<(&'static str, String)> {
   match (spec.name, sub) {
-    ("manifest", "compile") => Some(("Compile a JSON/YAML WASM manifest into postcard binary format", "cordis manifest compile <path> [--out <path>]".into())),
-    ("manifest", "inspect") => Some(("Inspect a compiled or JSON WASM manifest", "cordis manifest inspect <path> [--json]".into())),
-    ("manifest", "validate") => Some(("Validate a WASM manifest", "cordis manifest validate <path> [--json]".into())),
+    ("manifest", "compile") => Some(("Compile a JSON, YAML, or compiled postcard WASM manifest into postcard binary format", "cordis manifest compile <path> [--out <path>]".into())),
+    ("manifest", "inspect") => Some(("Inspect a JSON, YAML, or compiled postcard WASM manifest", "cordis manifest inspect <path> [--json]".into())),
+    ("manifest", "validate") => Some(("Validate a JSON, YAML, or compiled postcard WASM manifest", "cordis manifest validate <path> [--json]".into())),
     ("wit", "export") => Some(("Export plugin WIT contract", "cordis wit export [options]".into())),
     ("completions", s) => Shell::parse(s).ok().map(|sh| ("Generate shell completions", format!("cordis completions {}", sh.as_str()))),
     _ => spec.subcommands.contains(&sub).then(|| (spec.desc, format!("cordis {} {sub} [options]", spec.name))),

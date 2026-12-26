@@ -315,7 +315,7 @@ impl WasmHmr {
     let fallback_name = Some(e.manifest.name.trim()).filter(|n| !n.is_empty()).unwrap_or("wasm-plugin").to_owned();
     let mk_err = |name: &str, phase, message, fiber_ids| ReloadEvent::Failed { path: pstr.clone(), error: ReloadError { phase, plugin_name: name.to_owned(), path: pstr.clone(), message, fiber_ids } };
     let (prep_key, prep_loader, prep_fallback, prep_rc, prep_manifest) = (key.clone(), loader.clone(), fallback_name.clone(), e.reload_context.clone(), Arc::clone(&e.manifest));
-    let (prev_generation, prev_digest, prev_sig_digest, prev_manifest_digest) = (e.generation, e.digest, e.sig_digest, e.manifest_digest);
+    let (prev_generation, prev_sig_digest, prev_manifest_digest) = (e.generation, e.sig_digest, e.manifest_digest);
     let prep_res = tokio::task::spawn_blocking(move || {
       let sidecar_base = prep_rc.as_ref().and_then(|rc| rc.base_dir.as_deref()).or_else(|| non_empty_parent(&prep_key));
       let bundle = match read_confined_sidecar_bundle(&prep_key, sidecar_base, MAX_SIGNATURE_FILE_BYTES, MAX_MANIFEST_FILE_BYTES) {
@@ -349,12 +349,9 @@ impl WasmHmr {
         if prep_loader.module_root().is_none() {
           let max_bytes = prep_loader.resolve_manifest_limits(&effective).map_or(crate::MAX_WASM_FILE_BYTES, |l| l.max_wasm_module_bytes);
           let wasm_bytes = cordis_package_wasm::read_regular_file_relative_bounded_io(&bundle.anchor, &bundle.rel_wasm, &prep_key, max_bytes).map_err(|e| e.to_string())?;
-          if skip_unchanged && sig_same && man_same && prev_digest != Blake3Hash::ZERO && blake3_hash(&wasm_bytes) == prev_digest {
-            return Ok((effective, None, None, true));
-          }
-          Ok((effective, Some(wasm_bytes), detached_env, false))
+          Ok((effective, Some(wasm_bytes), detached_env))
         } else {
-          Ok((effective, None, detached_env, false))
+          Ok((effective, None, detached_env))
         }
       })();
       (cur_sig, cur_man, res)
@@ -377,16 +374,13 @@ impl WasmHmr {
         }
       }
     };
-    let (effective_manifest, preread_wasm, detached_envelope, unchanged_skip) = match prep_inner {
+    let (effective_manifest, preread_wasm, detached_envelope) = match prep_inner {
       Ok(v) => v,
       Err(message) => {
         invalidate_digests();
         return mk_err(&fallback_name, ReloadErrorPhase::Compile, message, vec![]);
       }
     };
-    if unchanged_skip {
-      return ReloadEvent::Skipped { path: pstr, reason: "artifact digest unchanged".into() };
-    }
     let name = Some(effective_manifest.name.trim()).filter(|n| !n.is_empty()).map_or(fallback_name, str::to_owned);
     let skip = (skip_unchanged && sig_unchanged && manifest_unchanged && e.digest != Blake3Hash::ZERO).then_some(e.digest);
     let source = preread_wasm.map_or_else(|| WasmSource::File(key.clone()), |bytes| WasmSource::bytes(name.clone(), bytes));
@@ -661,12 +655,14 @@ impl WasmHmr {
   pub fn attach_template_watcher(&self, watcher: Arc<Watcher>, cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>) {
     self.attach_template_watcher_with_service(watcher, cache, None);
   }
-  fn attach_template_watcher_with_service(&self, watcher: Arc<Watcher>, cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>, service: Option<Arc<cordis_template::TemplateService>>) {
+  fn attach_template_watcher_with_service(&self, watcher: Arc<Watcher>, cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>, mut service: Option<Arc<cordis_template::TemplateService>>) {
     let (ckey, wkey) = (Arc::as_ptr(&cache) as usize, Arc::as_ptr(&watcher) as usize);
     let root_dir = {
       let mut map = lock(&self.inner.template_caches);
       if let Some(e) = map.get_mut(&ckey) {
-        e.service = e.service.take().or(service);
+        if e.service.is_none() {
+          e.service = service.take();
+        }
         if e.watchers.contains_key(&wkey) {
           return;
         }
@@ -676,11 +672,14 @@ impl WasmHmr {
       }
     };
     let tw = self.create_template_watcher(Arc::clone(&watcher), root_dir, Arc::clone(&cache));
-    let prev = lock(&self.inner.template_caches)
-      .entry(ckey)
-      .or_insert_with(|| TrackedTemplateCache { cache, service: None, root_dir: None, known_paths: HashSet::new(), registry_refs: 0, watchers: HashMap::new() })
-      .watchers
-      .insert(wkey, tw);
+    let prev = {
+      let mut map = lock(&self.inner.template_caches);
+      let entry = map.entry(ckey).or_insert_with(|| TrackedTemplateCache { cache, service: service.take(), root_dir: None, known_paths: HashSet::new(), registry_refs: 0, watchers: HashMap::new() });
+      if entry.service.is_none() {
+        entry.service = service.take();
+      }
+      entry.watchers.insert(wkey, tw)
+    };
     if let Some(old) = prev {
       old.dispose();
     }

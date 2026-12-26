@@ -1153,6 +1153,12 @@ fn wit_export_wasi_http_writes_full_tree_for_dir_and_dot_wit_paths_and_wasi_clou
   assert!(cloud_doc.errors.is_empty());
   let cloud_builds = extract_plugin_builds(&cloud_doc.value).unwrap();
   assert!(cloud_builds.len() == 1 && cloud_builds[0].world.as_deref() == Some("wasi-cloud"));
+  let cloud_caps = cordis_cli::resolve_worker_wasm_capabilities(&[], &[], cloud_doc.value.as_array().unwrap(), &std::collections::HashMap::new(), &[]).unwrap();
+  let ceiling = &cloud_caps.per_plugin_ceilings().unwrap()["cloud-demo"];
+  assert!(ceiling.allowed_provides().contains("cloud-demo"), "wasi-cloud template must allow providing its own project name");
+  assert!(!ceiling.allowed_provides().contains("unlisted-service"), "unlisted services must remain denied");
+  assert!(!ceiling.allowed_provides().contains("std:http"), "reserved services must remain denied");
+  assert!(ceiling.allowed_kv_stores().contains("default") && ceiling.allowed_variables().contains("greeting"));
 }
 #[cfg(feature = "json")]
 #[test]
@@ -1329,7 +1335,12 @@ fn scaffold_templates_compile_and_pass_tests_offline() {
     let mut cargo_toml = rd(proj_dir.join("Cargo.toml"));
     cargo_toml.push_str(&format!("\n[patch.crates-io]\ncordis-package-sdk = {{ path = \"{}\" }}\n", sdk_path.to_string_lossy().replace('\\', "/")));
     wr(proj_dir.join("Cargo.toml"), cargo_toml);
-    let test_out = Command::new("cargo").args(["test", "--offline"]).current_dir(&proj_dir).env("CARGO_TARGET_DIR", &shared_target_dir).output().unwrap();
+    let mut cmd = Command::new("cargo");
+    cmd.args(["test", "--offline"]).current_dir(&proj_dir).env("CARGO_TARGET_DIR", &shared_target_dir);
+    if tpl == "wasi-http" {
+      cmd.env("RUSTFLAGS", "-D unused-crate-dependencies");
+    }
+    let test_out = cmd.output().unwrap();
     assert!(test_out.status.success(), "scaffolded `{tpl}` failed:\n{}\n{}", String::from_utf8_lossy(&test_out.stdout), String::from_utf8_lossy(&test_out.stderr));
     if has_wasip2 {
       let wasm_out = Command::new("cargo").args(["check", "--offline", "--target", "wasm32-wasip2"]).current_dir(&proj_dir).env("CARGO_TARGET_DIR", &shared_target_dir).output().unwrap();
@@ -1339,6 +1350,16 @@ fn scaffold_templates_compile_and_pass_tests_offline() {
       }
     }
   }
+  assert_eq!(scaf_yes(dir.path(), "demo-rust-app", "rust-app"), 0, "scaffolding `rust-app` failed");
+  let rust_app_dir = dir.path().join("demo-rust-app");
+  std::fs::copy(&workspace_lock, rust_app_dir.join("Cargo.lock")).unwrap();
+  let mut rust_app_toml = rd(rust_app_dir.join("Cargo.toml"));
+  let core_path = workspace_root.join("crates/cordis-core").to_string_lossy().replace('\\', "/");
+  let server_path = workspace_root.join("crates/cordis-server").to_string_lossy().replace('\\', "/");
+  rust_app_toml.push_str(&format!("\n[patch.crates-io]\ncordis-core = {{ path = \"{core_path}\" }}\ncordis-server = {{ path = \"{server_path}\" }}\n"));
+  wr(rust_app_dir.join("Cargo.toml"), rust_app_toml);
+  let rust_app_test = Command::new("cargo").args(["test", "--offline"]).current_dir(&rust_app_dir).env("CARGO_TARGET_DIR", &shared_target_dir).output().unwrap();
+  assert!(rust_app_test.status.success(), "scaffolded `rust-app` failed offline test:\n{}\n{}", String::from_utf8_lossy(&rust_app_test.stdout), String::from_utf8_lossy(&rust_app_test.stderr));
 }
 #[test]
 fn build_watch_run_rejects_json_and_lean_json_fails_fast() {
@@ -1393,9 +1414,17 @@ fn rust_app_scaffold_disables_postcard_default_features_and_cli_formats_errors_a
     0
   );
   let cargo_toml = std::fs::read_to_string(dir.path().join("app-demo/Cargo.toml")).expect("read rust-app Cargo.toml");
+  for expected in [
+    r#"futures-util = { version = "0.3.34", default-features = false, features = ["std", "async-await"] }"#, r#"ntex = { version = "4.13.2", default-features = false, features = ["tokio"] }"#,
+    r#"postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }"#, r#"serde = { version = "1.0.230", default-features = false, features = ["alloc", "derive"] }"#,
+  ] {
+    assert!(cargo_toml.contains(expected), "rust-app Cargo.toml missing `{expected}`:\n{cargo_toml}");
+  }
+  assert_eq!(scaf_yes(dir.path(), "plug-demo", "wasm-plugin"), 0);
+  let plug_toml = rd(dir.path().join("plug-demo/Cargo.toml"));
   assert!(
-    cargo_toml.contains(r#"postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }"#),
-    "rust-app Cargo.toml must set default-features = false on postcard:\n{cargo_toml}"
+    plug_toml.contains(r#"serde = { version = "1.0.230", default-features = false, features = ["alloc", "derive"] }"#),
+    "wasm-plugin Cargo.toml must set default-features = false on serde:\n{plug_toml}"
   );
 
   #[cfg(feature = "builder")]
