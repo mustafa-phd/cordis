@@ -112,6 +112,14 @@ impl fmt::Debug for HttpConfig {
     f.debug_struct("HttpConfig").field("base_url", &self.base_url).field("timeout", &self.timeout).field("tls", &self.tls).field("proxy", &self.proxy).finish()
   }
 }
+macro_rules! for_copy_cfg_fields {
+  ($m:ident) => {
+    $m!(
+      timeout, connect_timeout, headers_timeout, body_timeout, redirect, max_redirects, max_body_bytes, auto_decompress, max_decompression_ratio, keep_alive, pool_idle_timeout,
+      pool_max_idle_per_host, block_private_ips, allow_loopback, https_only
+    );
+  };
+}
 impl HttpConfig {
   crate::option_setters!(
     timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, redirect: RedirectMode,
@@ -126,7 +134,34 @@ impl HttpConfig {
     pub fn with_proxy(self, proxy: ProxyConfig) -> Self => self.proxy(proxy);
     #[inline]
     pub fn is_empty(&self) -> bool => self.headers.is_empty() && self.base_url.is_none() && self.timeout.is_none() && self.connect_timeout.is_none() && self.headers_timeout.is_none() && self.body_timeout.is_none() && self.redirect.is_none() && self.max_redirects.is_none() && self.max_body_bytes.is_none() && self.auto_decompress.is_none() && self.max_decompression_ratio.is_none() && self.keep_alive.is_none() && self.pool_idle_timeout.is_none() && self.pool_max_idle_per_host.is_none() && self.retry.is_none() && self.tls.is_none() && self.proxy.is_none() && self.block_private_ips.is_none() && self.allow_loopback.is_none() && self.https_only.is_none();
-    pub fn merge_all['a](configs: impl IntoIterator<Item = &'a Self>) -> Self => { let mut it = configs.into_iter().filter(|c| !c.is_empty()); let Some(first) = it.next() else { return Self::default() }; let Some(second) = it.next() else { return first.clone() }; let mut acc = first.merge(second); it.for_each(|c| acc.merge_in_place(c)); acc };
+    pub fn merge_all['a](configs: impl IntoIterator<Item = &'a Self>) -> Self => {
+      let mut it = configs.into_iter().filter(|c| !c.is_empty());
+      let Some(first) = it.next() else { return Self::default() };
+      let Some(second) = it.next() else { return first.clone() };
+      let (mut rest, mut n, mut spill) = ([second; 4], 1usize, Vec::new());
+      for c in it { if n < rest.len() { rest[n] = c; n += 1; } else { spill.push(c); } }
+      let all_tail = rest[..n].iter().copied().chain(spill.iter().copied());
+      let mut acc = Self::default();
+      let (mut last_base, mut last_tls, mut last_proxy, mut hdr_ops, mut hdr_srcs, mut retry) = (None, None, None, 0usize, 0usize, None::<RetryConfig>);
+      for ov in std::iter::once(first).chain(all_tail.clone()) {
+        macro_rules! ov_copy { ($($f:ident),*) => { $(if let Some(v) = ov.$f { acc.$f = Some(v); })* }; }
+        for_copy_cfg_fields!(ov_copy);
+        if ov.base_url.is_some() { last_base = ov.base_url.as_ref(); }
+        if ov.tls.is_some() { last_tls = ov.tls.as_ref(); }
+        if ov.proxy.is_some() { last_proxy = ov.proxy.as_ref(); }
+        if !ov.headers.is_empty() { hdr_ops += ov.headers.entries().len(); hdr_srcs += 1; }
+        if let Some(ref o) = ov.retry { retry = Some(retry.as_ref().map_or_else(|| o.clone(), |b| b.merge(o))); }
+      }
+      (acc.base_url, acc.tls, acc.proxy, acc.retry) = (last_base.cloned(), last_tls.cloned(), last_proxy.cloned(), retry);
+      if hdr_srcs == 1 {
+        acc.headers = std::iter::once(first).chain(all_tail).find(|c| !c.headers.is_empty()).map_or_else(HeaderPatch::new, |c| c.headers.clone());
+      } else if hdr_srcs > 1 {
+        let mut ops = Vec::with_capacity(hdr_ops);
+        for c in std::iter::once(first).chain(all_tail) { ops.extend_from_slice(c.headers.entries()); }
+        acc.headers = HeaderPatch::from_ops(ops);
+      }
+      acc
+    };
     pub fn effective_keep_alive(&self) -> bool => self.keep_alive.unwrap_or(true);
     pub fn effective_pool_idle_timeout(&self) -> Duration => Duration::from_millis(self.pool_idle_timeout.unwrap_or(DEFAULT_POOL_IDLE_TIMEOUT_MS));
     pub fn effective_pool_max_idle_per_host(&self) -> usize => self.pool_max_idle_per_host.unwrap_or(DEFAULT_POOL_MAX_IDLE_PER_HOST);
@@ -135,30 +170,27 @@ impl HttpConfig {
     pub fn effective_max_body_bytes(&self) -> Option<usize> => self.max_body_bytes.map_or(Some(DEFAULT_MAX_BODY_BYTES), |n| (n > 0).then_some(n));
     pub fn effective_max_decompression_ratio(&self) -> Option<usize> => self.max_decompression_ratio.map_or(Some(DEFAULT_MAX_DECOMPRESSION_RATIO), |n| (n > 0).then_some(n));
   }
-  fn merge_in_place(&mut self, ov: &Self) {
-    bail_if!(ov.is_empty());
-    if !ov.headers.is_empty() {
-      self.headers.extend_from(&ov.headers);
-    }
-    macro_rules! ov_set {
-      (copy: [$($f:ident),*]; clone: [$($c:ident),*]) => {
-        $(if let Some(v) = ov.$f { self.$f = Some(v); })*
-        $(if let Some(ref v) = ov.$c { self.$c = Some(v.clone()); })*
-      };
-    }
-    ov_set!(
-      copy: [timeout, connect_timeout, headers_timeout, body_timeout, redirect, max_redirects, max_body_bytes, auto_decompress, max_decompression_ratio, keep_alive, pool_idle_timeout, pool_max_idle_per_host, block_private_ips, allow_loopback, https_only];
-      clone: [base_url, tls, proxy]
-    );
-    if let Some(ref o) = ov.retry {
-      self.retry = Some(self.retry.as_ref().map_or_else(|| o.clone(), |b| b.merge(o)));
-    }
-  }
   pub fn merge(&self, ov: &Self) -> Self {
     bail_if!(ov.is_empty(), self.clone());
     bail_if!(self.is_empty(), ov.clone());
     let mut out = self.clone();
-    out.merge_in_place(ov);
+    if !ov.headers.is_empty() {
+      out.headers.extend_from(&ov.headers);
+    }
+    macro_rules! ov_copy { ($($f:ident),*) => { $(if let Some(v) = ov.$f { out.$f = Some(v); })* }; }
+    for_copy_cfg_fields!(ov_copy);
+    if let Some(ref v) = ov.base_url {
+      out.base_url = Some(v.clone());
+    }
+    if let Some(ref v) = ov.tls {
+      out.tls = Some(v.clone());
+    }
+    if let Some(ref v) = ov.proxy {
+      out.proxy = Some(v.clone());
+    }
+    if let Some(ref o) = ov.retry {
+      out.retry = Some(out.retry.as_ref().map_or_else(|| o.clone(), |b| b.merge(o)));
+    }
     out
   }
 }
