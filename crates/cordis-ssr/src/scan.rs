@@ -754,8 +754,9 @@ pub fn scan_markup_decl(src: &str) -> Option<usize> {
   scan_markup_decl_in(src, true)
 }
 
+/// Decodes a known ASCII HTML named character reference (without leading `&` or trailing `;`).
 #[inline]
-fn decode_named_entity(ent: &[u8]) -> Option<u8> {
+pub fn decode_named_entity(ent: &[u8]) -> Option<u8> {
   match (ent.len(), ent.first()? | 0x20) {
     (2, b'l') if (ent[1] | 0x20) == b't' => Some(b'<'),
     (2, b'g') if (ent[1] | 0x20) == b't' => Some(b'>'),
@@ -765,7 +766,11 @@ fn decode_named_entity(ent: &[u8]) -> Option<u8> {
     (4, b'q') if ent.eq_ignore_ascii_case(b"quot") => Some(b'"'),
     (4, b'a') if ent.eq_ignore_ascii_case(b"apos") => Some(b'\''),
     (4, b'b') if ent.eq_ignore_ascii_case(b"bsol") => Some(b'\\'),
+    (4, b'd') if ent.eq_ignore_ascii_case(b"dash") => Some(b'-'),
     (5, b'c') if ent.eq_ignore_ascii_case(b"colon") => Some(b':'),
+    (6, b'd') if ent.eq_ignore_ascii_case(b"dollar") => Some(b'$'),
+    (6, b'l') if ent.eq_ignore_ascii_case(b"lowbar") => Some(b'_'),
+    (6, b'h') if ent.eq_ignore_ascii_case(b"hyphen") => Some(b'-'),
     (7, b'n') if ent.eq_ignore_ascii_case(b"newline") => Some(b'\n'),
     _ => None,
   }
@@ -792,10 +797,10 @@ fn parse_num_entity<const HEX: bool>(rb: &[u8]) -> (usize, u32, bool) {
   (idx, val, overflow)
 }
 
-/// Decodes HTML numeric character references and common named entities.
-pub fn decode_entities(s: &str) -> Cow<'_, str> {
+#[inline(always)]
+fn decode_entities_inner<const STRICT: bool>(s: &str) -> Option<Cow<'_, str>> {
   let sb = s.as_bytes();
-  let Some(first) = memchr(b'&', sb) else { return Cow::Borrowed(s) };
+  let Some(first) = memchr(b'&', sb) else { return Some(Cow::Borrowed(s)) };
   let mut out = String::with_capacity(sb.len());
   out.push_str(&s[..first]);
   let mut pos = first + 1;
@@ -810,7 +815,16 @@ pub fn decode_entities(s: &str) -> Cow<'_, str> {
       } else {
         out.push('&');
       }
-    } else if let Some(e) = rb[..rb.len().min(8)].iter().position(|&c| c == b';')
+    } else if STRICT && rb.first().is_some_and(u8::is_ascii_alphabetic) {
+      let len = rb.iter().take_while(|b| b.is_ascii_alphanumeric()).count();
+      if rb.get(len) == Some(&b';') {
+        out.push(decode_named_entity(&rb[..len])? as char);
+        pos += len + 1;
+      } else {
+        out.push('&');
+      }
+    } else if !STRICT
+      && let Some(e) = rb[..rb.len().min(8)].iter().position(|&c| c == b';')
       && let Some(c) = decode_named_entity(&rb[..e])
     {
       out.push(c as char);
@@ -827,7 +841,18 @@ pub fn decode_entities(s: &str) -> Cow<'_, str> {
     }
     pos += i + 1;
   }
-  Cow::Owned(out)
+  Some(Cow::Owned(out))
+}
+
+/// Decodes HTML numeric character references and common named entities.
+pub fn decode_entities(s: &str) -> Cow<'_, str> {
+  decode_entities_inner::<false>(s).unwrap_or(Cow::Borrowed(s))
+}
+
+/// Decodes HTML numeric character references and known named entities, returning `None`
+/// if an unrecognized ASCII alphanumeric `&name;` entity is encountered.
+pub fn decode_entities_strict(s: &str) -> Option<Cow<'_, str>> {
+  decode_entities_inner::<true>(s)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1014,6 +1039,12 @@ pub(crate) fn find_doctype_end(s: &str) -> usize {
 }
 
 type TagAttrSpan = (usize, usize);
+
+/// Finds the byte offset of the first HTML-data `</head>` closing tag in `s`,
+/// ignoring rawtext/script/style/comment/foreign-namespace/template regions.
+pub fn find_head_close(s: &str) -> Option<usize> {
+  find_doc_markers(s, true, false, false).0
+}
 
 pub(crate) fn find_doc_markers(s: &str, want_head: bool, want_html: bool, want_body: bool) -> (Option<usize>, Option<TagAttrSpan>, Option<TagAttrSpan>) {
   let (mut head_close, mut html_span, mut body_span) = (None, None, None);

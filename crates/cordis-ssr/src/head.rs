@@ -126,21 +126,26 @@ pub(crate) fn collect_link_headers_from_nodes(nodes: &[Html], seen: &mut SmallSt
 }
 
 #[inline]
-pub(crate) fn map_get_ascii_ci<'a, K: Borrow<str> + Eq + Hash, V>(map: &'a InlineMap<K, V>, name: &str) -> Option<&'a V> {
-  if !name.bytes().any(|b| b.is_ascii_uppercase()) {
-    return map.get(name);
+pub(crate) fn with_ascii_lowercase<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
+  if !s.bytes().any(|b| b.is_ascii_uppercase()) {
+    return f(s);
   }
-  if name.len() <= 64 {
+  if s.len() <= 64 {
     let mut buf = [0u8; 64];
-    for (dst, &b) in buf.iter_mut().zip(name.as_bytes()) {
+    for (dst, &b) in buf.iter_mut().zip(s.as_bytes()) {
       *dst = b.to_ascii_lowercase();
     }
-    if let Ok(low) = std::str::from_utf8(&buf[..name.len()]) {
-      return map.get(low);
+    if let Ok(low) = std::str::from_utf8(&buf[..s.len()]) {
+      return f(low);
     }
   }
-  let low = name.to_ascii_lowercase();
-  map.get(low.as_str())
+  let low = s.to_ascii_lowercase();
+  f(&low)
+}
+
+#[inline]
+pub(crate) fn map_get_ascii_ci<'a, K: Borrow<str> + Eq + Hash, V>(map: &'a InlineMap<K, V>, name: &str) -> Option<&'a V> {
+  with_ascii_lowercase(name, |low| map.get(low))
 }
 
 #[derive(Default)]
@@ -166,7 +171,7 @@ impl AttrCollector {
   pub(crate) fn find_index(&self, name: &str) -> Option<usize> {
     map_get_ascii_ci(self.index.as_deref()?, name).copied()
   }
-  fn push(&mut self, k: Cow<'static, str>, v: Cow<'static, str>) {
+  fn push_inner(&mut self, k: Cow<'static, str>, v: Cow<'static, str>, max_len: usize) {
     let key = cow_lower(k);
     if let Some(&idx) = self.index.as_deref().and_then(|m| m.get(&key)) {
       if key.as_ref() == "class" {
@@ -183,11 +188,17 @@ impl AttrCollector {
       }
       return;
     }
-    if self.entries.len() < DEFAULT_MAX_HEAD_ELEMENTS {
+    if self.entries.len() < max_len {
       let idx = self.entries.len();
       self.index.get_or_insert_with(Default::default).insert_if_absent(key.clone(), idx);
       self.entries.push((key, v));
     }
+  }
+  fn push(&mut self, k: Cow<'static, str>, v: Cow<'static, str>) {
+    self.push_inner(k, v, DEFAULT_MAX_HEAD_ELEMENTS);
+  }
+  pub(crate) fn push_uncapped(&mut self, k: Cow<'static, str>, v: Cow<'static, str>) {
+    self.push_inner(k, v, usize::MAX);
   }
   pub(crate) fn extend_attrs(&mut self, attrs: impl IntoIterator<Item = (Cow<'static, str>, Cow<'static, str>)>) {
     for (k, v) in attrs {
@@ -225,27 +236,22 @@ impl HeadCollector {
   pub(crate) fn extend_body_attrs(&mut self, attrs: impl IntoIterator<Item = (Cow<'static, str>, Cow<'static, str>)>) {
     self.body_attrs.extend_attrs(attrs);
   }
+  fn push_or_descend(&mut self, mut n: Html, depth: usize, stack: &mut Vec<(usize, Html)>) {
+    match &mut n {
+      Html::Empty => {}
+      Html::HtmlAttrs(a) => self.html_attrs.extend_attrs(std::mem::take(a)),
+      Html::BodyAttrs(a) => self.body_attrs.extend_attrs(std::mem::take(a)),
+      Html::Fragment(v) | Html::Head(v) if depth < MAX_HEAD_COLLECT_DEPTH => stack.extend(std::mem::take(v).into_iter().rev().map(|c| (depth + 1, c))),
+      Html::Fragment(_) | Html::Head(_) => {}
+      _ => self.push_leaf(n),
+    }
+  }
   pub(crate) fn extend(&mut self, items: impl IntoIterator<Item = Html>) {
     let mut stack: Vec<(usize, Html)> = Vec::new();
-    for mut root in items {
-      match &mut root {
-        Html::Empty => {}
-        Html::HtmlAttrs(a) => self.html_attrs.extend_attrs(std::mem::take(a)),
-        Html::BodyAttrs(a) => self.body_attrs.extend_attrs(std::mem::take(a)),
-        Html::Fragment(v) | Html::Head(v) => {
-          stack.extend(std::mem::take(v).into_iter().rev().map(|c| (1usize, c)));
-          while let Some((depth, mut n)) = stack.pop() {
-            match &mut n {
-              Html::Empty => {}
-              Html::HtmlAttrs(a) => self.html_attrs.extend_attrs(std::mem::take(a)),
-              Html::BodyAttrs(a) => self.body_attrs.extend_attrs(std::mem::take(a)),
-              Html::Fragment(v) | Html::Head(v) if depth < MAX_HEAD_COLLECT_DEPTH => stack.extend(std::mem::take(v).into_iter().rev().map(|c| (depth + 1, c))),
-              Html::Fragment(_) | Html::Head(_) => {}
-              _ => self.push_leaf(n),
-            }
-          }
-        }
-        _ => self.push_leaf(root),
+    for root in items {
+      self.push_or_descend(root, 0, &mut stack);
+      while let Some((depth, n)) = stack.pop() {
+        self.push_or_descend(n, depth, &mut stack);
       }
     }
   }
@@ -338,6 +344,9 @@ pub struct RenderHead(Vec<HeadHook>);
 impl RenderHead {
   pub fn new() -> Self {
     Self::default()
+  }
+  pub fn is_empty(&self) -> bool {
+    self.0.is_empty()
   }
   pub fn register_fn(&mut self, f: impl Fn(&PageInfo) -> Vec<Html> + Send + Sync + 'static) -> &mut Self {
     self.0.push(HeadHook::Sync(Box::new(f)));
