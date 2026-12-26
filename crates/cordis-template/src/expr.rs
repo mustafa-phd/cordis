@@ -19,7 +19,7 @@ impl<'a> ScopeTable<'a> {
   pub(crate) fn get(&self, name: &str) -> Option<u32> {
     if let Some(m) = &self.map { m.get(name).copied() } else { self.small.iter().rev().find_map(|&(k, s)| (k == name).then_some(s)) }
   }
-  pub(crate) fn get_or_insert_frontmatter(&mut self, name: &'a str, next_slot: &mut u32) -> u32 {
+  fn get_or_insert_frontmatter(&mut self, name: &'a str, next_slot: &mut u32) -> u32 {
     if let Some(existing) = self.get(name) {
       return existing;
     }
