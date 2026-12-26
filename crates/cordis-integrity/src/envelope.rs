@@ -16,16 +16,6 @@ pub struct SignedEnvelope<B> {
   pub signature: MlDsa65Signature,
 }
 
-#[cfg(feature = "ledger")]
-#[derive(Serialize)]
-#[serde(rename = "SignedEnvelope")]
-pub(crate) struct SignedEnvelopeRef<'a, B> {
-  pub version: u16,
-  pub key_id: &'a Blake3Hash,
-  pub body: B,
-  pub signature: &'a MlDsa65Signature,
-}
-
 impl<B> SignedEnvelope<B> {
   #[cfg(not(target_arch = "wasm32"))]
   pub fn sign(sk: &MlDsa65SecretKey, version: u16, body: B, payload_digest: impl FnOnce(u16, &Blake3Hash, &B) -> Blake3Hash, ctx: &[u8]) -> Result<Self, IntegrityError> {
@@ -74,9 +64,9 @@ impl<B: Serialize> SignedEnvelope<B> {
 }
 
 #[inline]
-pub(crate) fn decode_signed_envelope_wire<'a, B>(
-  bytes: &'a [u8], max_bytes: usize, expected_version: u16, label: &str, decode_body: impl FnOnce(&mut WireReader<'a, '_>) -> Result<B, IntegrityError>,
-) -> Result<SignedEnvelope<B>, IntegrityError> {
+pub(crate) fn decode_signed_envelope_wire_prefix<'a, 'b, B>(
+  bytes: &'a [u8], max_bytes: usize, expected_version: u16, label: &'b str, decode_body: impl FnOnce(&mut WireReader<'a, 'b>) -> Result<B, IntegrityError>,
+) -> Result<(SignedEnvelope<B>, WireReader<'a, 'b>), IntegrityError> {
   if bytes.len() > max_bytes {
     return Err(IntegrityError::LimitExceeded { kind: "postcard bytes", limit: max_bytes, actual: bytes.len() });
   }
@@ -86,8 +76,16 @@ pub(crate) fn decode_signed_envelope_wire<'a, B>(
   let key_id = r.read_hash()?;
   let body = decode_body(&mut r)?;
   let sig_bytes = r.read_fixed_prefixed(ML_DSA_65_SIGNATURE_LEN)?;
+  Ok((SignedEnvelope { version, key_id, body, signature: MlDsa65Signature::try_from_slice(sig_bytes)? }, r))
+}
+
+#[inline]
+pub(crate) fn decode_signed_envelope_wire<'a, B>(
+  bytes: &'a [u8], max_bytes: usize, expected_version: u16, label: &str, decode_body: impl FnOnce(&mut WireReader<'a, '_>) -> Result<B, IntegrityError>,
+) -> Result<SignedEnvelope<B>, IntegrityError> {
+  let (env, r) = decode_signed_envelope_wire_prefix(bytes, max_bytes, expected_version, label, decode_body)?;
   r.finish()?;
-  Ok(SignedEnvelope { version, key_id, body, signature: MlDsa65Signature::try_from_slice(sig_bytes)? })
+  Ok(env)
 }
 
 impl<B: DeserializeOwned> SignedEnvelope<B> {

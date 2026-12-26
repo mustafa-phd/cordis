@@ -45,6 +45,8 @@ pub mod ledger;
 pub mod merkle;
 #[cfg(feature = "pqc")]
 mod mldsa65_verify;
+#[cfg(all(feature = "ledger", not(target_arch = "wasm32")))]
+mod posix;
 #[cfg(feature = "pqc")]
 pub mod pqc;
 #[cfg(feature = "ledger")]
@@ -52,7 +54,7 @@ pub mod tile;
 #[cfg(feature = "pqc")]
 mod trust_store;
 pub mod wire;
-#[cfg(all(feature = "ledger", feature = "pqc"))]
+#[cfg(feature = "c2sp")]
 pub mod witness;
 
 pub use codec::{
