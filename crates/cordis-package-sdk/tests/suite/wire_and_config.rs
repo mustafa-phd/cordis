@@ -835,3 +835,43 @@ fn streaming_wire_de_drains_unread_seq_and_map_tails_and_enforces_depth_bounds()
   let err_wire = apply_and_capture::<OptTree>(&wire_bytes).unwrap_err();
   assert!(err_wire.contains(&format!("nesting depth exceeds limit of {DEFAULT_MAX_WIRE_DEPTH}")), "expected wire depth error, got: {err_wire}");
 }
+
+#[test]
+fn config_host_parity_map_null_unit_enum_checked_u128_and_non_finite_floats() {
+  // 1. Map-null unit enum encoding ({"Auto": null}) matches host deserializer parity.
+  #[derive(Debug, PartialEq, Eq, Deserialize)]
+  enum Mode {
+    Auto,
+    Fixed(u32),
+  }
+  let map_unit = cfg_val!({ "Auto" => null });
+  assert_eq!(decode_wire_config::<Mode>(&map_unit).unwrap(), Mode::Auto);
+  assert_eq!(apply_and_capture::<Mode>(&encode(&map_unit).unwrap()).unwrap(), Mode::Auto);
+  let map_newtype = cfg_val!({ "Fixed" => 42 });
+  assert_eq!(decode_wire_config::<Mode>(&map_newtype).unwrap(), Mode::Fixed(42));
+  assert_eq!(apply_and_capture::<Mode>(&encode(&map_newtype).unwrap()).unwrap(), Mode::Fixed(42));
+
+  // 2. Checked u128 narrowing accepts valid non-negative integers and rejects negative integers.
+  #[derive(Debug, PartialEq, Eq, Deserialize)]
+  struct BigU128 {
+    n: u128,
+  }
+  let ok_u128 = cfg_val!({ "n" => 9_007_199_254_740_991_i64 });
+  assert_eq!(decode_wire_config::<BigU128>(&ok_u128).unwrap(), BigU128 { n: 9_007_199_254_740_991 });
+  assert_eq!(apply_and_capture::<BigU128>(&encode(&ok_u128).unwrap()).unwrap(), BigU128 { n: 9_007_199_254_740_991 });
+  let neg_u128 = cfg_val!({ "n" => -1_i64 });
+  assert!(decode_wire_config::<BigU128>(&neg_u128).is_err());
+  assert!(apply_and_capture::<BigU128>(&encode(&neg_u128).unwrap()).is_err());
+
+  // 3. Non-finite floats (NaN, +Inf, -Inf) are rejected on both direct and wire-bytes paths.
+  #[derive(Debug, Deserialize)]
+  struct FloatCfg {
+    #[allow(dead_code)]
+    x: f64,
+  }
+  for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+    let v = WireConfigValue::Object(vec![("x".into(), WireConfigValue::Float(bad))]);
+    assert!(decode_wire_config::<FloatCfg>(&v).is_err(), "decode_wire_config must reject {bad:?}");
+    assert!(apply_and_capture::<FloatCfg>(&encode(&v).unwrap()).is_err(), "apply_and_capture must reject {bad:?}");
+  }
+}

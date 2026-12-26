@@ -168,6 +168,7 @@ pub enum HttpError {
   InvalidHeader(String),
   InvalidStatus(u16),
   BodyTooLarge { size: usize, limit: usize },
+  PayloadTooLarge,
   Codec(GuestError),
   Utf8(String),
   Transport(String),
@@ -181,6 +182,7 @@ impl fmt::Display for HttpError {
       Self::InvalidHeader(msg) => write!(f, "invalid HTTP header: {msg}"),
       Self::InvalidStatus(code) => write!(f, "invalid HTTP status code: {code}"),
       Self::BodyTooLarge { size, limit } => write!(f, "HTTP body size {size} bytes exceeds limit of {limit} bytes"),
+      Self::PayloadTooLarge => f.write_str("HTTP request body exceeds maximum allowed size"),
       Self::Codec(err) => write!(f, "HTTP codec error: {err}"),
       Self::Utf8(msg) => write!(f, "invalid UTF-8 in HTTP body: {msg}"),
       Self::Transport(msg) => write!(f, "HTTP transport error: {msg}"),
@@ -1125,7 +1127,8 @@ mod imp {
   use crate::wasi_http::wit::wasi::io::poll;
   use crate::wasi_http::wit::wasi::io::streams::{InputStream, OutputStream, StreamError};
 
-  const WASI_WRITE_CHUNK_BYTES: usize = 4096;
+  const WASI_BLOCKING_WRITE_MAX: usize = 4096;
+  const WASI_WRITE_CHUNK_BYTES: usize = 65_536;
   const WASI_READ_CHUNK_BYTES: usize = 65_536;
 
   macro_rules! wit_enum_conv {
@@ -1173,6 +1176,7 @@ mod imp {
   fn error_to_response(err: HttpError) -> Response {
     match err {
       HttpError::BodyTooLarge { size, limit } => Response::payload_too_large(format!("HTTP request body size {size} bytes exceeds limit of {limit} bytes")),
+      HttpError::PayloadTooLarge => Response::payload_too_large("HTTP request body exceeds maximum allowed size"),
       other => Response::internal_error(other.to_string()),
     }
   }
@@ -1184,6 +1188,20 @@ mod imp {
   fn encode_headers(headers: &HttpHeaders) -> Result<types::Fields, HttpError> {
     let entries: Vec<(String, Vec<u8>)> = headers.iter().map(|(k, v)| (String::from(k), v.as_bytes().to_vec())).collect();
     types::Fields::from_list(&entries).map_err(|e| HttpError::InvalidHeader(format!("{e:?}")))
+  }
+
+  fn map_stream_io_error(err: crate::wasi_http::wit::wasi::io::error::Error) -> HttpError {
+    if let Some(code) = types::http_error_code(&err) {
+      return match code {
+        types::ErrorCode::HttpRequestBodySize(_) | types::ErrorCode::HttpResponseBodySize(None) => HttpError::PayloadTooLarge,
+        types::ErrorCode::HttpResponseBodySize(Some(limit)) => {
+          let lim = usize::try_from(limit).unwrap_or(usize::MAX);
+          HttpError::BodyTooLarge { size: lim.saturating_add(1), limit: lim }
+        }
+        other => HttpError::Transport(format!("{other:?}")),
+      };
+    }
+    HttpError::Transport(err.to_debug_string())
   }
 
   pub(super) fn next_incoming_chunk(body: &mut Option<types::IncomingBody>, stream: &mut Option<InputStream>, max_bytes: usize) -> Result<Option<Vec<u8>>, HttpError> {
@@ -1202,8 +1220,15 @@ mod imp {
           }
           return Ok(None);
         }
-        Err(StreamError::LastOperationFailed(err)) => return Err(HttpError::Transport(err.to_debug_string())),
+        Err(StreamError::LastOperationFailed(err)) => return Err(map_stream_io_error(err)),
       }
+    }
+  }
+
+  fn map_write_stream_error(err: StreamError) -> HttpError {
+    match err {
+      StreamError::Closed => HttpError::Transport(String::from("outgoing HTTP body stream closed unexpectedly")),
+      StreamError::LastOperationFailed(io_err) => map_stream_io_error(io_err),
     }
   }
 
@@ -1211,13 +1236,23 @@ mod imp {
     let Some(st) = stream else {
       return Err(HttpError::Transport(String::from("outgoing HTTP body stream already finished")));
     };
-    for chunk in payload.chunks(WASI_WRITE_CHUNK_BYTES) {
-      st.blocking_write_and_flush(chunk).map_err(|e| match e {
-        StreamError::Closed => HttpError::Transport(String::from("outgoing HTTP body stream closed unexpectedly")),
-        StreamError::LastOperationFailed(err) => HttpError::Transport(err.to_debug_string()),
-      })?;
+    if payload.len() <= WASI_BLOCKING_WRITE_MAX {
+      return st.blocking_write_and_flush(payload).map_err(map_write_stream_error);
     }
-    Ok(())
+    let mut rem = payload;
+    while !rem.is_empty() {
+      let avail = st.check_write().map_err(map_write_stream_error)?;
+      if avail == 0 {
+        let pollable = st.subscribe();
+        pollable.block();
+        drop(pollable);
+        continue;
+      }
+      let n = usize::try_from(avail).unwrap_or(usize::MAX).min(WASI_WRITE_CHUNK_BYTES).min(rem.len());
+      st.write(&rem[..n]).map_err(map_write_stream_error)?;
+      rem = &rem[n..];
+    }
+    st.blocking_flush().map_err(map_write_stream_error)
   }
 
   pub(super) fn start_streaming_response(outparam: &Rc<RefCell<Option<types::ResponseOutparam>>>, status: u16, headers: &HttpHeaders) -> Result<OutgoingBodyWriter, HttpError> {

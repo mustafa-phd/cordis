@@ -656,34 +656,15 @@ async fn wasi_http_response_size_cap_streaming_wakeup_cancel_safe_poll_and_concu
 
 #[tokio::test]
 async fn wasi_http_proxy_reuse_preserves_cached_wasi_stdout_and_preopened_dir() {
-  let extra_imports = r#"
+  let extra_imports = format!(
+    r#"
   (import "wasi:cli/stdout@0.2.0" (instance $cli-stdout
     (alias outer 1 $output-stream (type $os-outer))
     (export "output-stream" (type $os (eq $os-outer)))
     (export "get-stdout" (func (result (own $os))))
-  ))
-  (import "wasi:filesystem/types@0.2.0" (instance $ft
-    (export "descriptor" (type $descriptor (sub resource)))
-    (type $filesize' u64) (export "filesize" (type $filesize (eq $filesize')))
-    (type $path-flags' (flags "symlink-follow")) (export "path-flags" (type $path-flags (eq $path-flags')))
-    (type $open-flags' (flags "create" "directory" "exclusive" "truncate")) (export "open-flags" (type $open-flags (eq $open-flags')))
-    (type $descriptor-flags' (flags "read" "write" "file-integrity-sync" "data-integrity-sync" "requested-write-sync" "mutate-directory"))
-    (export "descriptor-flags" (type $descriptor-flags (eq $descriptor-flags')))
-    (type $error-code' (enum
-      "access" "would-block" "already" "bad-descriptor" "busy" "deadlock" "quota" "exist"
-      "file-too-large" "illegal-byte-sequence" "in-progress" "interrupted" "invalid" "io"
-      "is-directory" "loop" "too-many-links" "message-size" "name-too-long" "no-device"
-      "no-entry" "no-lock" "insufficient-memory" "insufficient-space" "not-directory"
-      "not-empty" "not-recoverable" "unsupported" "no-tty" "no-such-device" "overflow"
-      "not-permitted" "pipe" "read-only" "invalid-seek" "text-file-busy" "cross-device"))
-    (export "error-code" (type $error-code (eq $error-code')))
-    (type $bdesc (borrow $descriptor)) (type $odesc (own $descriptor))
-    (export "[method]descriptor.open-at" (func (param "self" $bdesc) (param "path-flags" $path-flags) (param "path" string) (param "open-flags" $open-flags) (param "flags" $descriptor-flags) (result (result $odesc (error $error-code)))))
-    (export "[method]descriptor.read" (func (param "self" $bdesc) (param "length" $filesize) (param "offset" $filesize) (result (result (tuple (list u8) bool) (error $error-code)))))
-  ))
-  (alias export $ft "descriptor" (type $d))
-  (type $od (own $d)) (type $pe (tuple $od string))
-  (import "wasi:filesystem/preopens@0.2.0" (instance $fp (export "get-directories" (func (result (list $pe))))))"#;
+  )){}"#,
+    common::wasi_fs_imports_wat(false)
+  );
   let wasm = compile_wasi_http_component(
     "cached wasi handles proxy",
     WasiHttpWatSpec {
@@ -691,7 +672,7 @@ async fn wasi_http_proxy_reuse_preserves_cached_wasi_stdout_and_preopened_dir() 
       bump_start: 8192,
       data: r#"(data (i32.const 1024) "req-ok\n") (data (i32.const 1040) "hello.txt")"#,
       imports: &["fields-new", "resp-new", "resp-set-status", "resp-body", "body-write", "body-finish", "outparam-set", "stream-write", "stream-drop"],
-      extra_imports,
+      extra_imports: &extra_imports,
       extra_aliases: r#"
   (alias export $cli-stdout "get-stdout" (func $get-stdout))
   (alias export $fp "get-directories" (func $get-dirs))
@@ -2842,7 +2823,13 @@ use cordis_package_sdk::wasi_http::{HttpError, ResponseWriter, StreamingHttpHand
 
 struct MyStreamHandler;
 impl StreamingHttpHandler for MyStreamHandler {
-  fn handle(req: StreamingRequest, res: ResponseWriter) -> Result<(), HttpError> {
+  fn handle(mut req: StreamingRequest, res: ResponseWriter) -> Result<(), HttpError> {
+    if req.path() == "/echo-body" {
+      let body = req.body.read_to_end(1024 * 1024)?;
+      let mut writer = res.start(200, vec![])?;
+      writer.write_chunk(&body)?;
+      return writer.finish();
+    }
     let mut writer = res.start(200, vec![("x-streamed".into(), req.path().into())])?;
     writer.write_str("part-1:")?;
     writer.write_str("part-2")?;
@@ -2872,6 +2859,17 @@ cordis_package_sdk::export_streaming_http_handler!(MyStreamHandler);
   let echo_resp = h_buf.handle_wasi_http_request(wasi_get_request("localhost", "/hello")).await.expect("echo ok");
   assert_eq!((echo_resp.status, echo_resp.body.as_slice()), (200, b"echo:/hello".as_slice()));
 
+  // Oversized streamed incoming request body must map to HTTP 413 without leaking debug text.
+  let oversized_stream = stream::iter(vec![Ok::<cordis_http::Bytes, cordis_http::HttpError>(cordis_http::Bytes::from(vec![b'x'; 128])), Ok(cordis_http::Bytes::from(vec![b'y'; 128]))]);
+  let mut too_large_buf =
+    h_buf.handle_wasi_http_request_streaming(common::wasi_streaming_request("POST", "/hello", Box::pin(oversized_stream), 100, None)).await.expect("buffered oversized streamed req returns 413");
+  assert_eq!(too_large_buf.status, 413, "expected HTTP 413 for oversized streamed body in buffered SDK handler");
+  let mut too_large_buf_body = Vec::new();
+  while let Some(c) = too_large_buf.body.next().await {
+    too_large_buf_body.extend_from_slice(&c.expect("413 body chunk"));
+  }
+  assert_eq!(too_large_buf_body, b"HTTP request body exceeds maximum allowed size");
+
   let mut large_req = wasi_get_request("localhost", "/proxy-large");
   large_req.headers.push(("x-target".into(), authority.into_bytes()));
   let large_resp = tokio::time::timeout(Duration::from_secs(5), h_buf.handle_wasi_http_request(large_req)).await.expect("sdk send_outgoing >16 KiB must not deadlock").expect("proxy-large ok");
@@ -2893,6 +2891,18 @@ cordis_package_sdk::export_streaming_http_handler!(MyStreamHandler);
     streamed.extend_from_slice(&c.expect("stream chunk"));
   }
   assert_eq!(streamed, b"part-1:part-2");
+
+  // Streaming SDK handler reading an oversized streamed body must also return HTTP 413 cleanly.
+  let oversized_stream2 = stream::iter(vec![Ok::<cordis_http::Bytes, cordis_http::HttpError>(cordis_http::Bytes::from(vec![b'x'; 128])), Ok(cordis_http::Bytes::from(vec![b'y'; 128]))]);
+  let mut too_large_str =
+    h_str.handle_wasi_http_request_streaming(common::wasi_streaming_request("POST", "/echo-body", Box::pin(oversized_stream2), 100, None)).await.expect("streaming oversized req returns 413");
+  assert_eq!(too_large_str.status, 413, "expected HTTP 413 for oversized streamed body in streaming SDK handler");
+  let mut too_large_str_body = Vec::new();
+  while let Some(c) = too_large_str.body.next().await {
+    too_large_str_body.extend_from_slice(&c.expect("413 streaming body chunk"));
+  }
+  assert_eq!(too_large_str_body, b"HTTP request body exceeds maximum allowed size");
+
   f_str.dispose().await.expect("dispose streaming");
 }
 
@@ -3205,35 +3215,7 @@ async fn wasi_http_error_code_maps_stream_errors_and_returns_none_for_non_http()
   // 4. Non-HTTP IoError (wasi:filesystem read-via-stream on a file at invalid offset u64::MAX) -> None.
   let tmp_dir = TempDir::new("http-error-code-fs");
   std::fs::write(tmp_dir.path().join("f.txt"), b"hi").expect("write f.txt");
-  let extra_imports = r#"
-  (import "wasi:filesystem/types@0.2.0" (instance $ft
-    (alias outer 1 $input-stream (type $is-outer))
-    (export "input-stream" (type $is (eq $is-outer)))
-    (export "descriptor" (type $descriptor (sub resource)))
-    (type $filesize' u64) (export "filesize" (type $filesize (eq $filesize')))
-    (type $path-flags' (flags "symlink-follow")) (export "path-flags" (type $path-flags (eq $path-flags')))
-    (type $open-flags' (flags "create" "directory" "exclusive" "truncate")) (export "open-flags" (type $open-flags (eq $open-flags')))
-    (type $descriptor-flags' (flags "read" "write" "file-integrity-sync" "data-integrity-sync" "requested-write-sync" "mutate-directory"))
-    (export "descriptor-flags" (type $descriptor-flags (eq $descriptor-flags')))
-    (type $error-code' (enum
-      "access" "would-block" "already" "bad-descriptor" "busy" "deadlock" "quota" "exist"
-      "file-too-large" "illegal-byte-sequence" "in-progress" "interrupted" "invalid" "io"
-      "is-directory" "loop" "too-many-links" "message-size" "name-too-long" "no-device"
-      "no-entry" "no-lock" "insufficient-memory" "insufficient-space" "not-directory"
-      "not-empty" "not-recoverable" "unsupported" "no-tty" "no-such-device" "overflow"
-      "not-permitted" "pipe" "read-only" "invalid-seek" "text-file-busy" "cross-device"
-    ))
-    (export "error-code" (type $error-code (eq $error-code')))
-    (type $bdesc (borrow $descriptor)) (type $odesc (own $descriptor))
-    (export "[method]descriptor.open-at" (func (param "self" $bdesc) (param "path-flags" $path-flags) (param "path" string) (param "open-flags" $open-flags) (param "flags" $descriptor-flags) (result (result $odesc (error $error-code)))))
-    (export "[method]descriptor.read-via-stream" (func (param "self" $bdesc) (param "offset" $filesize) (result (result (own $is) (error $error-code)))))
-  ))
-  (alias export $ft "descriptor" (type $fs-descriptor))
-  (import "wasi:filesystem/preopens@0.2.0" (instance $preopens
-    (alias outer 1 $fs-descriptor (type $desc-outer))
-    (export "descriptor" (type $descriptor (eq $desc-outer)))
-    (export "get-directories" (func (result (list (tuple (own $descriptor) string)))))
-  ))"#;
+  let extra_imports = common::wasi_fs_imports_wat(true);
   let non_http_wasm = compile_wasi_http_component(
     "http-error-code-non-http",
     WasiHttpWatSpec {
@@ -3244,9 +3226,9 @@ async fn wasi_http_error_code_maps_stream_errors_and_returns_none_for_non_http()
         "fields-new", "in-stream-read", "in-stream-drop", "http-error-code", "io-err-drop", "resp-new", "resp-set-status", "resp-body", "body-write", "body-finish", "outparam-set", "stream-write",
         "stream-drop",
       ],
-      extra_imports,
-      extra_aliases: "\n  (alias export $preopens \"get-directories\" (func $get-dirs))\n  (alias export $ft \"[method]descriptor.open-at\" (func $open-at))\n  (alias export $ft \"[method]descriptor.read-via-stream\" (func $read-via-stream))",
-      extra_lowers: "\n  (core func $c-get-dirs (canon lower (func $get-dirs) (memory $memory) (realloc $realloc)))\n  (core func $c-open-at (canon lower (func $open-at) (memory $memory) (realloc $realloc)))\n  (core func $c-read-via-stream (canon lower (func $read-via-stream) (memory $memory)))\n  (core func $c-desc-drop (canon resource.drop $fs-descriptor))",
+      extra_imports: &extra_imports,
+      extra_aliases: "\n  (alias export $fp \"get-directories\" (func $get-dirs))\n  (alias export $ft \"[method]descriptor.open-at\" (func $open-at))\n  (alias export $ft \"[method]descriptor.read-via-stream\" (func $read-via-stream))",
+      extra_lowers: "\n  (core func $c-get-dirs (canon lower (func $get-dirs) (memory $memory) (realloc $realloc)))\n  (core func $c-open-at (canon lower (func $open-at) (memory $memory) (realloc $realloc)))\n  (core func $c-read-via-stream (canon lower (func $read-via-stream) (memory $memory)))\n  (core func $c-desc-drop (canon resource.drop $d))",
       extra_core_imports: "\n    (import \"env\" \"get-dirs\" (func $get-dirs (param i32)))\n    (import \"env\" \"open-at\" (func $open-at (param i32 i32 i32 i32 i32 i32 i32)))\n    (import \"env\" \"read-via-stream\" (func $read-via-stream (param i32 i64 i32)))\n    (import \"env\" \"desc-drop\" (func $desc-drop (param i32)))",
       extra_env_exports: "\n      (export \"get-dirs\" (func $c-get-dirs))\n      (export \"open-at\" (func $c-open-at))\n      (export \"read-via-stream\" (func $c-read-via-stream))\n      (export \"desc-drop\" (func $c-desc-drop))",
       body: r#"(local $dir i32) (local $fd i32) (local $istream i32) (local $ioerr i32) (local $resp i32) (local $obody i32) (local $ostream i32)

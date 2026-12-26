@@ -67,6 +67,111 @@ impl From<GuestError> for String {
 
 #[doc(hidden)]
 pub const INITIAL_ENCODE_CAPACITY: usize = 64;
+const STACK_ENCODE_TIER: usize = 512;
+
+struct StackTierFlavor<'a> {
+  buf: &'a mut [u8; STACK_ENCODE_TIER],
+  len: usize,
+  limit: usize,
+  overflow_size: &'a mut Option<usize>,
+  spilled: &'a mut bool,
+}
+
+impl postcard::ser_flavors::Flavor for StackTierFlavor<'_> {
+  type Output = usize;
+
+  #[inline]
+  fn try_push(&mut self, data: u8) -> Result<(), postcard::Error> {
+    let next = self.len.saturating_add(1);
+    if next > self.limit {
+      *self.overflow_size = Some(next);
+      return Err(postcard::Error::SerializeBufferFull);
+    }
+    if next > STACK_ENCODE_TIER {
+      *self.spilled = true;
+      return Err(postcard::Error::SerializeBufferFull);
+    }
+    self.buf[self.len] = data;
+    self.len = next;
+    Ok(())
+  }
+
+  #[inline]
+  fn try_extend(&mut self, data: &[u8]) -> Result<(), postcard::Error> {
+    let next = self.len.saturating_add(data.len());
+    if next > self.limit {
+      *self.overflow_size = Some(next);
+      return Err(postcard::Error::SerializeBufferFull);
+    }
+    if next > STACK_ENCODE_TIER {
+      *self.spilled = true;
+      return Err(postcard::Error::SerializeBufferFull);
+    }
+    self.buf[self.len..next].copy_from_slice(data);
+    self.len = next;
+    Ok(())
+  }
+
+  #[inline]
+  fn finalize(self) -> Result<usize, postcard::Error> {
+    Ok(self.len)
+  }
+}
+
+struct BoundedSizeCountFlavor<'a> {
+  len: usize,
+  limit: usize,
+  overflow_size: &'a mut Option<usize>,
+}
+
+impl postcard::ser_flavors::Flavor for BoundedSizeCountFlavor<'_> {
+  type Output = usize;
+
+  #[inline]
+  fn try_push(&mut self, _data: u8) -> Result<(), postcard::Error> {
+    let next = self.len.saturating_add(1);
+    if next > self.limit {
+      *self.overflow_size = Some(next);
+      return Err(postcard::Error::SerializeBufferFull);
+    }
+    self.len = next;
+    Ok(())
+  }
+
+  #[inline]
+  fn try_extend(&mut self, data: &[u8]) -> Result<(), postcard::Error> {
+    let next = self.len.saturating_add(data.len());
+    if next > self.limit {
+      *self.overflow_size = Some(next);
+      return Err(postcard::Error::SerializeBufferFull);
+    }
+    self.len = next;
+    Ok(())
+  }
+
+  #[inline]
+  fn finalize(self) -> Result<usize, postcard::Error> {
+    Ok(self.len)
+  }
+}
+
+#[cold]
+fn encode_bounded_spill<T: Serialize + ?Sized>(value: &T, max_bytes: usize) -> Result<Vec<u8>, GuestError> {
+  let mut overflow_size = None;
+  let exact_len = match postcard::serialize_with_flavor(value, BoundedSizeCountFlavor { len: 0, limit: max_bytes, overflow_size: &mut overflow_size }) {
+    Ok(len) => len,
+    Err(postcard::Error::SerializeBufferFull) => {
+      if let Some(size) = overflow_size {
+        return Err(GuestError::PayloadTooLarge { size, limit: max_bytes });
+      }
+      return Err(GuestError::Postcard(postcard::Error::SerializeBufferFull));
+    }
+    Err(err) => return Err(GuestError::Postcard(err)),
+  };
+  let mut buf = Vec::with_capacity(exact_len);
+  encode_into_bounded(value, &mut buf, max_bytes)?;
+  Ok(buf)
+}
 
 #[doc(hidden)]
 #[inline]
@@ -89,9 +194,25 @@ pub fn encode_into_bounded<T: Serialize + ?Sized>(value: &T, buf: &mut Vec<u8>, 
 /// ```
 #[inline]
 pub fn encode_bounded<T: Serialize + ?Sized>(value: &T, max_bytes: usize) -> Result<Vec<u8>, GuestError> {
-  let mut buf = Vec::with_capacity(INITIAL_ENCODE_CAPACITY.min(max_bytes));
-  encode_into_bounded(value, &mut buf, max_bytes)?;
-  Ok(buf)
+  let mut stack = [0u8; STACK_ENCODE_TIER];
+  let mut overflow_size = None;
+  let mut spilled = false;
+  match postcard::serialize_with_flavor(value, StackTierFlavor { buf: &mut stack, len: 0, limit: max_bytes, overflow_size: &mut overflow_size, spilled: &mut spilled }) {
+    Ok(len) => {
+      let mut out = Vec::with_capacity(len.max(INITIAL_ENCODE_CAPACITY.min(max_bytes)));
+      out.extend_from_slice(&stack[..len]);
+      Ok(out)
+    }
+    Err(postcard::Error::SerializeBufferFull) if spilled => encode_bounded_spill(value, max_bytes),
+    Err(postcard::Error::SerializeBufferFull) => {
+      if let Some(size) = overflow_size {
+        Err(GuestError::PayloadTooLarge { size, limit: max_bytes })
+      } else {
+        Err(GuestError::Postcard(postcard::Error::SerializeBufferFull))
+      }
+    }
+    Err(err) => Err(GuestError::Postcard(err)),
+  }
 }
 
 /// Zero-copy bounded decoder for borrowed postcard structs.

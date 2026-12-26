@@ -388,6 +388,12 @@ async fn run_all_benchmarks() {
       let d: KvGetRequest = decode_bounded(&encoded, 64 * 1024).expect("dec");
       black_box((b, d));
     });
+    let bulk_64k = "a".repeat(64 * 1024);
+    bench_sync("wire_codec_encode_bounded_64k", 20_000, || {
+      let b = encode_bounded(&bulk_64k, 128 * 1024).expect("enc 64k");
+      debug_assert_eq!(b.capacity(), b.len());
+      black_box(b);
+    });
   }
 
   // 10. KvStore & VariablesStore hot operations
