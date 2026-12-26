@@ -5,71 +5,67 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::Duration;
 
-use cordis_core::{Component, Context, CoreError, EffectOutput, EventOptions, Fiber, FiberOptions, FiberSnapshot, FiberState, Inject, RealmId, Service};
+use cordis_core::{Component, Context, CoreError, EffectOutput, EventOptions, Fiber, FiberOptions, FiberSnapshot, FiberState, Inject, RealmId};
 
 cordis_core::event_key!(LifecyclePing => "test/lifecycle-ping", u32);
-
 struct SvcA;
-impl Service for SvcA {
-  const NAME: &'static str = "svc_a";
-  type Metadata = ();
+cordis_core::impl_service!(SvcA => "svc_a");
+struct SvcB;
+cordis_core::impl_service!(SvcB => "svc_b");
+
+struct OnDrop(Option<Box<dyn FnOnce() + Send>>);
+impl Drop for OnDrop {
+  fn drop(&mut self) {
+    if let Some(f) = self.0.take() {
+      f();
+    }
+  }
 }
 
-struct SvcB;
-impl Service for SvcB {
-  const NAME: &'static str = "svc_b";
-  type Metadata = ();
+fn noop_comp() -> Component {
+  Component::new(|_| Ok(EffectOutput::None))
+}
+fn poll_once_noop<F: Future>(fut: F) -> Poll<F::Output> {
+  pin!(fut).poll(&mut TaskContext::from_waker(Waker::noop()))
 }
 
 #[tokio::test]
 async fn component_lifecycle_update_restart_replace_and_alias_pruning() {
-  let root = Context::new();
-  let seen_cfgs = Arc::new(Mutex::new(Vec::<u32>::new()));
+  let (root, seen_cfgs) = (Context::new(), Arc::new(Mutex::new(Vec::<u32>::new())));
   let sc = seen_cfgs.clone();
-
   let comp = Component::with_config::<u32, _>(move |ctx, cfg| {
     sc.lock().unwrap().push(*cfg);
-    let _hook = ctx.fiber().on_update(|_new_cfg, next| Box::pin(async move { next().await }))?;
+    let _hook = ctx.fiber().on_update(|_, next| Box::pin(async move { next().await }))?;
     Ok(EffectOutput::None)
   })
   .with_name("worker");
 
   let fiber = root.use_component_with(comp.clone(), Arc::new(1_u32), FiberOptions::default()).unwrap();
   fiber.await_active().await.unwrap();
-  assert_eq!(fiber.name(), "worker");
-  assert_eq!(fiber.config().downcast::<u32>().ok().as_deref(), Some(&1));
-  assert_eq!(fiber.state(), FiberState::Active);
-  assert!(fiber.is_ready());
+  assert_eq!((fiber.name().as_str(), fiber.config().downcast::<u32>().ok().as_deref(), fiber.state(), fiber.is_ready()), ("worker", Some(&1), FiberState::Active, true));
   assert!(matches!(fiber.snapshot(), FiberSnapshot::Active));
 
-  // Update config triggers re-apply with new config.
   let gen_before = fiber.generation();
   fiber.update(Arc::new(2_u32)).await.unwrap();
-  assert_eq!(fiber.generation(), gen_before + 1);
-  assert_eq!(fiber.config().downcast::<u32>().ok().as_deref(), Some(&2));
+  assert_eq!((fiber.generation(), fiber.config().downcast::<u32>().ok().as_deref()), (gen_before + 1, Some(&2)));
 
-  // Restart re-runs executor with same config.
   fiber.restart().unwrap();
   fiber.await_active().await.unwrap();
   assert_eq!(*seen_cfgs.lock().unwrap(), vec![1, 2, 2]);
 
-  // Replace swaps component and prunes old alias entries (O(1) alias pruning).
   let v2_runs = Arc::new(AtomicUsize::new(0));
   let r2 = v2_runs.clone();
-  let comp_v2 = Component::with_config::<u32, _>(move |_ctx, _cfg| {
+  let comp_v2 = Component::with_config::<u32, _>(move |_, _| {
     r2.fetch_add(1, Ordering::SeqCst);
     Ok(EffectOutput::None)
   })
   .with_name("worker-v2");
-
   let replaced = root.try_replace(&comp, comp_v2.clone()).unwrap();
   assert_eq!(replaced.len(), 1);
   replaced[0].await_active().await.unwrap();
   assert_eq!(v2_runs.load(Ordering::SeqCst), 1);
 
-  // Chain multiple replacements and dispose; component_count returns to 0 (no alias leak).
-  let comp_v3 = Component::new(|_| Ok(EffectOutput::None)).with_name("worker-v3");
-  let replaced2 = root.replace(&comp_v2, comp_v3);
+  let replaced2 = root.replace(&comp_v2, noop_comp().with_name("worker-v3"));
   assert_eq!(replaced2.len(), 1);
   replaced2[0].await_active().await.unwrap();
   replaced2[0].dispose().await.unwrap();
@@ -79,21 +75,15 @@ async fn component_lifecycle_update_restart_replace_and_alias_pruning() {
 #[tokio::test]
 async fn dependency_cycle_detection_and_realm_isolation() {
   let root = Context::new();
-
-  // Direct self-cycle: requires SvcA and provides SvcA.
-  let self_cycle = Component::new(|_| Ok(EffectOutput::None)).with_inject(Inject::empty().require::<SvcA>()).provide_service::<SvcA>();
+  let self_cycle = noop_comp().with_inject(Inject::empty().require::<SvcA>()).provide_service::<SvcA>();
   assert!(matches!(root.use_component(self_cycle), Err(CoreError::CircularDependency { cycle, .. }) if cycle.len() == 2));
 
-  // Transitive 2-node cycle: A provides SvcA & requires SvcB; B provides SvcB & requires SvcA.
-  let comp_a = Component::new(|_| Ok(EffectOutput::None)).with_inject(Inject::empty().require::<SvcB>()).provide_service::<SvcA>();
-  let comp_b = Component::new(|_| Ok(EffectOutput::None)).with_inject(Inject::empty().require::<SvcA>()).provide_service::<SvcB>();
+  let comp_a = noop_comp().with_inject(Inject::empty().require::<SvcB>()).provide_service::<SvcA>();
+  let comp_b = noop_comp().with_inject(Inject::empty().require::<SvcA>()).provide_service::<SvcB>();
   let fa = root.use_component(comp_a).unwrap();
   assert!(matches!(root.use_component(comp_b.clone()), Err(CoreError::CircularDependency { cycle, .. }) if cycle.len() == 3));
 
-  // Isolated in a different realm: no cycle because SvcA/SvcB are in separate realms.
-  let iso = root.isolate::<SvcA>(Some(RealmId::new())).isolate::<SvcB>(Some(RealmId::new()));
-  let fb = iso.use_component(comp_b).unwrap();
-
+  let fb = root.isolate::<SvcA>(Some(RealmId::new())).isolate::<SvcB>(Some(RealmId::new())).use_component(comp_b).unwrap();
   fa.dispose().await.unwrap();
   fb.dispose().await.unwrap();
   root.flush().await;
@@ -101,8 +91,7 @@ async fn dependency_cycle_detection_and_realm_isolation() {
 
 #[tokio::test]
 async fn parent_child_cascade_disposal_and_error_reporting() {
-  let root = Context::new();
-  let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+  let (root, errors) = (Context::new(), Arc::new(Mutex::new(Vec::<String>::new())));
   let errs = errors.clone();
   let _d_err = root
     .on_error(move |rep| {
@@ -110,29 +99,26 @@ async fn parent_child_cascade_disposal_and_error_reporting() {
       Ok(())
     })
     .unwrap();
-
   root.report_error(CoreError::custom("manual-err"));
   assert_eq!(errors.lock().unwrap().len(), 1);
   assert!(errors.lock().unwrap()[0].contains("manual-err"));
 
   let child_disposed = Arc::new(AtomicUsize::new(0));
   let cd = child_disposed.clone();
-  let parent_comp = Component::new(move |ctx| {
-    let cd2 = cd.clone();
-    let child_comp = Component::new(move |_| {
-      let cd3 = cd2.clone();
-      Ok(EffectOutput::sync(move || {
-        cd3.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-      }))
-    });
-    ctx.use_component(child_comp)?;
-    Ok(EffectOutput::None)
-  });
-
-  let parent = root.use_component(parent_comp).unwrap();
+  let parent = root
+    .use_component(Component::new(move |ctx| {
+      let cd2 = cd.clone();
+      ctx.use_component(Component::new(move |_| {
+        let cd3 = cd2.clone();
+        Ok(EffectOutput::sync(move || {
+          cd3.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        }))
+      }))?;
+      Ok(EffectOutput::None)
+    }))
+    .unwrap();
   parent.await_active().await.unwrap();
-
   parent.dispose().await.unwrap();
   root.flush().await;
   assert_eq!(child_disposed.load(Ordering::SeqCst), 1);
@@ -141,21 +127,23 @@ async fn parent_child_cascade_disposal_and_error_reporting() {
 #[tokio::test(start_paused = true)]
 async fn apply_and_dispose_timeouts_with_paused_clock() {
   let root = Context::new();
-  let slow_apply = Component::new_async(|_| async {
-    std::future::pending::<()>().await;
-    Ok(EffectOutput::None)
-  });
   let opts = FiberOptions { apply_timeout: Some(Duration::from_millis(50)), dispose_timeout: Some(Duration::from_millis(50)) };
-  let f1 = root.use_component_with(slow_apply, Arc::new(()), opts.clone()).unwrap();
-
-  // Advance virtual clock past apply_timeout (zero wall-clock sleep!).
+  let f1 = root
+    .use_component_with(
+      Component::new_async(|_| async {
+        std::future::pending::<()>().await;
+        Ok(EffectOutput::None)
+      }),
+      Arc::new(()),
+      opts.clone(),
+    )
+    .unwrap();
   tokio::task::yield_now().await;
   tokio::time::advance(Duration::from_millis(60)).await;
   let snap = f1.settle().await;
   assert!(matches!(snap, FiberSnapshot::Failed { ref reason } if reason.contains("apply timed out")), "unexpected snapshot: {snap:?}");
   f1.dispose().await.unwrap();
 
-  // Slow disposer triggers dispose_timeout (reported via on_error, fiber transitions to Disposed).
   let reported = Arc::new(Mutex::new(Vec::<String>::new()));
   let rep = reported.clone();
   let _d_err = root
@@ -164,13 +152,18 @@ async fn apply_and_dispose_timeouts_with_paused_clock() {
       Ok(())
     })
     .unwrap();
-  let slow_dispose = Component::new(|_| {
-    Ok(EffectOutput::async_fn(|| async {
-      std::future::pending::<()>().await;
-      Ok(())
-    }))
-  });
-  let f2 = root.use_component_with(slow_dispose, Arc::new(()), opts).unwrap();
+  let f2 = root
+    .use_component_with(
+      Component::new(|_| {
+        Ok(EffectOutput::async_fn(|| async {
+          std::future::pending::<()>().await;
+          Ok(())
+        }))
+      }),
+      Arc::new(()),
+      opts,
+    )
+    .unwrap();
   f2.await_active().await.unwrap();
   let disp = tokio::spawn(f2.dispose());
   tokio::task::yield_now().await;
@@ -183,23 +176,21 @@ async fn apply_and_dispose_timeouts_with_paused_clock() {
 #[tokio::test]
 async fn fiber_task_and_concurrent_mount_dispose_race_freedom() {
   let root = Context::new();
-  let f = root.use_component(Component::new(|_| Ok(EffectOutput::None))).unwrap();
+  let f = root.use_component(noop_comp()).unwrap();
   f.await_active().await.unwrap();
-  let res = f.task(async { 123_u32 }).unwrap().await;
-  assert_eq!(res, 123);
+  assert_eq!(f.task(async { 123_u32 }).unwrap().await, 123);
   f.dispose().await.unwrap();
 
-  // Concurrent mount/dispose burst: all fibers cleanly settle and leave 0 leaks.
-  let mut handles = Vec::new();
-  for _ in 0..16 {
-    let ctx = root.clone();
-    handles.push(tokio::spawn(async move {
-      let c = Component::new(|_| Ok(EffectOutput::sync(|| Ok(()))));
-      let fib = ctx.use_component(c).unwrap();
-      fib.await_active().await.unwrap();
-      fib.dispose().await.unwrap();
-    }));
-  }
+  let handles: Vec<_> = (0..16)
+    .map(|_| {
+      let ctx = root.clone();
+      tokio::spawn(async move {
+        let fib = ctx.use_component(Component::new(|_| Ok(EffectOutput::sync(|| Ok(()))))).unwrap();
+        fib.await_active().await.unwrap();
+        fib.dispose().await.unwrap();
+      })
+    })
+    .collect();
   for h in handles {
     h.await.unwrap();
   }
@@ -208,11 +199,9 @@ async fn fiber_task_and_concurrent_mount_dispose_race_freedom() {
 
 #[tokio::test]
 async fn typed_component_config_and_update() {
-  let root = Context::new();
-  let seen = Arc::new(Mutex::new(Vec::<u32>::new()));
+  let (root, seen) = (Context::new(), Arc::new(Mutex::new(Vec::<u32>::new())));
   let s = seen.clone();
-
-  let comp = Component::with_config::<u32, _>(move |_ctx, cfg| {
+  let comp = Component::with_config::<u32, _>(move |_, cfg| {
     s.lock().unwrap().push(*cfg);
     Ok(EffectOutput::None)
   })
@@ -221,10 +210,8 @@ async fn typed_component_config_and_update() {
   let fiber = root.use_component_with(comp.clone(), Arc::new(10_u32), FiberOptions::default()).unwrap();
   fiber.await_active().await.unwrap();
   assert_eq!(fiber.config().downcast::<u32>().ok().as_deref(), Some(&10));
-
   fiber.update(Arc::new(20_u32)).await.unwrap();
   assert_eq!(fiber.config().downcast::<u32>().ok().as_deref(), Some(&20));
-
   let erased: Arc<dyn std::any::Any + Send + Sync> = Arc::new(30_u32);
   fiber.update(erased).await.unwrap();
   assert_eq!(fiber.config().downcast::<u32>().ok().as_deref(), Some(&30));
@@ -243,53 +230,39 @@ async fn typed_component_config_and_update() {
 #[tokio::test]
 async fn same_id_try_replace_updates_alias_metadata_chained_replace_and_prunes_to_zero() {
   let root = Context::new();
-  let comp = Component::new(|_| Ok(EffectOutput::None)).with_name("v1");
-
+  let comp = noop_comp().with_name("v1");
   let f1 = root.use_component(comp.clone()).unwrap();
   f1.await_active().await.unwrap();
   assert_eq!(f1.name(), "v1");
 
-  // Same-ID replacement adds a required dependency (`SvcA`) and renames to `v2`.
-  let comp_v2_same_id = comp.clone().with_name("v2").require::<SvcA>();
-  let replaced = root.try_replace(&comp, comp_v2_same_id).unwrap();
-  assert_eq!(replaced.len(), 1);
+  assert_eq!(root.try_replace(&comp, comp.clone().with_name("v2").require::<SvcA>()).unwrap().len(), 1);
   root.flush().await;
   assert_eq!(f1.name(), "v2");
   assert!(matches!(f1.snapshot(), FiberSnapshot::Pending { ref missing } if missing == &vec!["svc_a".to_owned()]));
 
-  // Remounting the ORIGINAL `comp` handle must pick up the updated `inject` metadata from `aliases.targets`.
   let f2 = root.use_component(comp.clone()).unwrap();
   root.flush().await;
   assert_eq!(f2.name(), "v2");
   assert!(matches!(f2.snapshot(), FiberSnapshot::Pending { ref missing } if missing == &vec!["svc_a".to_owned()]));
 
-  // Providing SvcA activates both fibers.
   let _prov_a = root.provide(Arc::new(SvcA)).unwrap();
   f1.await_active().await.unwrap();
   f2.await_active().await.unwrap();
 
-  // Chained cross-ID replace (`comp` -> `comp_b`) followed by same-ID replace on `comp_b`.
-  let comp_b = Component::new(|_| Ok(EffectOutput::None)).with_name("b-v1").require::<SvcB>();
-  let replaced_b = root.try_replace(&comp, comp_b.clone()).unwrap();
-  assert_eq!(replaced_b.len(), 2);
+  let comp_b = noop_comp().with_name("b-v1").require::<SvcB>();
+  assert_eq!(root.try_replace(&comp, comp_b.clone()).unwrap().len(), 2);
+  assert_eq!(root.try_replace(&comp_b, comp_b.clone().with_name("b-v2").require::<SvcA>().require::<SvcB>()).unwrap().len(), 2);
 
-  let comp_b_same_id = comp_b.clone().with_name("b-v2").require::<SvcA>().require::<SvcB>();
-  let replaced_b2 = root.try_replace(&comp_b, comp_b_same_id).unwrap();
-  assert_eq!(replaced_b2.len(), 2);
-
-  // Remounting original `comp` resolves through `aliases.ids` + `aliases.targets` to `b-v2`.
   let f3 = root.use_component(comp.clone()).unwrap();
   root.flush().await;
   assert_eq!(f3.name(), "b-v2");
   assert!(matches!(f3.snapshot(), FiberSnapshot::Pending { ref missing } if missing == &vec!["svc_b".to_owned()]));
 
-  // Dispose all fibers: alias table & runtime must prune cleanly back to 0.
-  f1.dispose().await.unwrap();
-  f2.dispose().await.unwrap();
-  f3.dispose().await.unwrap();
+  for f in [f1, f2, f3] {
+    f.dispose().await.unwrap();
+  }
   root.flush().await;
 
-  // Remounting original `comp` after full pruning uses its original metadata (`v1`, no `SvcB` required).
   let f4 = root.use_component(comp).unwrap();
   f4.await_active().await.unwrap();
   assert_eq!(f4.name(), "v1");
@@ -299,88 +272,49 @@ async fn same_id_try_replace_updates_alias_metadata_chained_replace_and_prunes_t
 
 #[test]
 fn component_id_is_unique_and_preserved_across_clone() {
-  let c1 = Component::new(|_| Ok(EffectOutput::None));
-  let c2 = Component::new(|_| Ok(EffectOutput::None));
-  assert_ne!(c1.id(), 0);
-  assert_ne!(c2.id(), 0);
-  assert_ne!(c1.id(), c2.id());
-  assert_eq!(c1.id(), c1.clone().id());
+  let (c1, c2) = (noop_comp(), noop_comp());
+  assert!(c1.id() != 0 && c2.id() != 0 && c1.id() != c2.id() && c1.id() == c1.clone().id());
+}
+
+async fn assert_sync_mount_cancels_spawned_task(should_panic: bool, name: &str, expected: &'static str) {
+  let root = Context::new();
+  let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+  let tx = Arc::new(Mutex::new(Some(tx)));
+  let fiber = root
+    .use_component_with(
+      Component::new(move |ctx| {
+        let guard = OnDrop(tx.lock().unwrap().take().map(|t| Box::new(move || _ = t.send(())) as Box<dyn FnOnce() + Send>));
+        ctx.spawn(Box::pin(async move {
+          let _g = guard;
+          std::future::pending::<()>().await;
+        }));
+        if should_panic {
+          panic!("{expected}");
+        } else {
+          Err(CoreError::custom(expected))
+        }
+      })
+      .with_name(name),
+      Arc::new(()),
+      FiberOptions { apply_timeout: None, dispose_timeout: Some(Duration::from_millis(50)) },
+    )
+    .unwrap();
+  tokio::task::yield_now().await;
+  tokio::time::advance(Duration::from_millis(60)).await;
+  rx.await.expect("spawned task must be cancelled");
+  root.flush().await;
+  assert_eq!(fiber.state(), FiberState::Failed);
+  assert!(matches!(fiber.snapshot(), FiberSnapshot::Failed { ref reason } if reason.contains(expected)));
 }
 
 #[tokio::test(start_paused = true)]
 async fn sync_mount_error_after_spawning_task_cancels_task_and_fails() {
-  struct OnDrop(Option<tokio::sync::oneshot::Sender<()>>);
-  impl Drop for OnDrop {
-    fn drop(&mut self) {
-      if let Some(tx) = self.0.take() {
-        let _ = tx.send(());
-      }
-    }
-  }
-  let root = Context::new();
-  let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel::<()>();
-  let cancelled_tx = Arc::new(std::sync::Mutex::new(Some(cancelled_tx)));
-
-  let fiber = root
-    .use_component_with(
-      Component::new(move |ctx| {
-        let guard = OnDrop(cancelled_tx.lock().unwrap().take());
-        ctx.spawn(Box::pin(async move {
-          let _guard = guard;
-          std::future::pending::<()>().await;
-        }));
-        Err(CoreError::custom("sync mount failed after spawn"))
-      })
-      .with_name("sync-err-task"),
-      Arc::new(()),
-      FiberOptions { apply_timeout: None, dispose_timeout: Some(Duration::from_millis(50)) },
-    )
-    .unwrap();
-
-  tokio::task::yield_now().await;
-  tokio::time::advance(Duration::from_millis(60)).await;
-  cancelled_rx.await.expect("spawned task must be cancelled on sync mount error");
-  root.flush().await;
-  assert_eq!(fiber.state(), FiberState::Failed);
-  assert!(matches!(fiber.snapshot(), FiberSnapshot::Failed { ref reason } if reason.contains("sync mount failed after spawn")));
+  assert_sync_mount_cancels_spawned_task(false, "sync-err-task", "sync mount failed after spawn").await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn sync_mount_panic_after_spawning_task_cancels_task_and_fails() {
-  struct OnDrop(Option<tokio::sync::oneshot::Sender<()>>);
-  impl Drop for OnDrop {
-    fn drop(&mut self) {
-      if let Some(tx) = self.0.take() {
-        let _ = tx.send(());
-      }
-    }
-  }
-  let root = Context::new();
-  let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel::<()>();
-  let cancelled_tx = Arc::new(std::sync::Mutex::new(Some(cancelled_tx)));
-
-  let fiber = root
-    .use_component_with(
-      Component::new(move |ctx| {
-        let guard = OnDrop(cancelled_tx.lock().unwrap().take());
-        ctx.spawn(Box::pin(async move {
-          let _guard = guard;
-          std::future::pending::<()>().await;
-        }));
-        panic!("sync mount panic after spawn");
-      })
-      .with_name("sync-panic-task"),
-      Arc::new(()),
-      FiberOptions { apply_timeout: None, dispose_timeout: Some(Duration::from_millis(50)) },
-    )
-    .unwrap();
-
-  tokio::task::yield_now().await;
-  tokio::time::advance(Duration::from_millis(60)).await;
-  cancelled_rx.await.expect("spawned task must be cancelled on sync mount panic");
-  root.flush().await;
-  assert_eq!(fiber.state(), FiberState::Failed);
-  assert!(matches!(fiber.snapshot(), FiberSnapshot::Failed { ref reason } if reason.contains("sync mount panic after spawn")));
+  assert_sync_mount_cancels_spawned_task(true, "sync-panic-task", "sync mount panic after spawn").await;
 }
 
 #[tokio::test]
@@ -395,17 +329,15 @@ async fn sync_mount_error_after_providing_service_unregisters_service_and_fails(
       .with_name("sync-err-provide"),
     )
     .unwrap();
-
   root.flush().await;
   assert_eq!(fiber.state(), FiberState::Failed);
-  assert!(root.get_named::<u32>("ephemeral-sync-svc").is_none(), "service provided before sync mount error must be unregistered");
+  assert!(root.get_named::<u32>("ephemeral-sync-svc").is_none());
 }
 
 #[test]
 fn sync_mount_failure_outside_tokio_runtime_cleans_up_and_transitions_to_failed() {
-  let root = Context::new();
-  let cleaned = Arc::new(AtomicUsize::new(0));
-  let c1 = Arc::clone(&cleaned);
+  let (root, cleaned) = (Context::new(), Arc::new(AtomicUsize::new(0)));
+  let (c1, c2) = (Arc::clone(&cleaned), Arc::clone(&cleaned));
   let f_err = root
     .use_component(
       Component::new(move |ctx| {
@@ -425,13 +357,10 @@ fn sync_mount_failure_outside_tokio_runtime_cleans_up_and_transitions_to_failed(
       .with_name("no-tokio-err"),
     )
     .unwrap();
-
-  assert_eq!(f_err.state(), FiberState::Failed);
+  assert_eq!((f_err.state(), cleaned.load(Ordering::SeqCst)), (FiberState::Failed, 1));
   assert!(matches!(f_err.snapshot(), FiberSnapshot::Failed { ref reason } if reason.contains("outside tokio err")));
-  assert_eq!(cleaned.load(Ordering::SeqCst), 1);
   assert!(root.get_named::<u32>("no-tokio-svc").is_none());
 
-  let c2 = Arc::clone(&cleaned);
   let f_panic = root
     .use_component(
       Component::new(move |ctx| {
@@ -450,137 +379,73 @@ fn sync_mount_failure_outside_tokio_runtime_cleans_up_and_transitions_to_failed(
       .with_name("no-tokio-panic"),
     )
     .unwrap();
-
-  assert_eq!(f_panic.state(), FiberState::Failed);
+  assert_eq!((f_panic.state(), cleaned.load(Ordering::SeqCst)), (FiberState::Failed, 2));
   assert!(matches!(f_panic.snapshot(), FiberSnapshot::Failed { ref reason } if reason.contains("outside tokio panic")));
-  assert_eq!(cleaned.load(Ordering::SeqCst), 2);
 }
 
-fn poll_once_noop<F: Future>(fut: F) -> Poll<F::Output> {
-  let waker = Waker::noop();
-  let mut cx = TaskContext::from_waker(waker);
-  pin!(fut).poll(&mut cx)
+async fn assert_sync_dispose_during_apply(return_err: bool, declare_prov: bool) {
+  let (root, cleaned, hook_hits) = (Context::new(), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  let (c, h) = (Arc::clone(&cleaned), Arc::clone(&hook_hits));
+  let mut comp = Component::new(move |ctx| {
+    let (c, h) = (Arc::clone(&c), Arc::clone(&h));
+    let _p = ctx.provide::<SvcA>(Arc::new(SvcA))?;
+    let _h = ctx.on::<LifecyclePing, _>(
+      move |_| {
+        h.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      },
+      EventOptions::default(),
+    )?;
+    let _e = ctx.effect(
+      move || {
+        Ok(EffectOutput::sync(move || {
+          c.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        }))
+      },
+      Some("sync-disp"),
+    )?;
+    let _ = poll_once_noop(ctx.fiber().dispose());
+    if return_err { Err(CoreError::custom("error after dispose during sync apply")) } else { Ok(EffectOutput::None) }
+  });
+  if declare_prov {
+    comp = comp.provide_service::<SvcA>();
+  }
+  let fiber = root.use_component(comp).unwrap();
+  tokio::time::timeout(Duration::from_secs(2), fiber.dispose()).await.expect("dispose must not deadlock").unwrap();
+  let snap = tokio::time::timeout(Duration::from_secs(2), fiber.settle()).await.expect("settle must not deadlock");
+  tokio::time::timeout(Duration::from_secs(2), root.flush()).await.expect("flush must not deadlock");
+  assert_eq!((snap, fiber.state(), cleaned.load(Ordering::SeqCst)), (FiberSnapshot::Disposed, FiberState::Disposed, 1));
+  assert!(root.get_service::<SvcA>().is_none());
+  root.emit::<LifecyclePing>(&1).unwrap();
+  assert_eq!(hook_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
 async fn sync_mount_dispose_during_apply_with_declared_provision_completes_without_deadlock() {
-  let root = Context::new();
-  let cleaned = Arc::new(AtomicUsize::new(0));
-  let hook_hits = Arc::new(AtomicUsize::new(0));
-  let c = Arc::clone(&cleaned);
-  let h = Arc::clone(&hook_hits);
-
-  let comp = Component::new(move |ctx| {
-    let c = Arc::clone(&c);
-    let h = Arc::clone(&h);
-    let _p = ctx.provide::<SvcA>(Arc::new(SvcA))?;
-    let _h = ctx.on::<LifecyclePing, _>(
-      move |_| {
-        h.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-      },
-      EventOptions::default(),
-    )?;
-    let _e = ctx.effect(
-      move || {
-        Ok(EffectOutput::sync(move || {
-          c.fetch_add(1, Ordering::SeqCst);
-          Ok(())
-        }))
-      },
-      Some("sync-disp-prov"),
-    )?;
-    let _ = poll_once_noop(ctx.fiber().dispose());
-    Ok(EffectOutput::None)
-  })
-  .with_name("sync-dispose-declared-prov")
-  .provide_service::<SvcA>();
-
-  let fiber = root.use_component(comp).unwrap();
-  tokio::time::timeout(Duration::from_secs(2), fiber.dispose()).await.expect("dispose must not deadlock").unwrap();
-  let snap = tokio::time::timeout(Duration::from_secs(2), fiber.settle()).await.expect("settle must not deadlock");
-  tokio::time::timeout(Duration::from_secs(2), root.flush()).await.expect("flush must not deadlock");
-
-  assert_eq!(snap, FiberSnapshot::Disposed);
-  assert_eq!(fiber.state(), FiberState::Disposed);
-  assert_eq!(cleaned.load(Ordering::SeqCst), 1);
-  assert!(root.get_service::<SvcA>().is_none());
-  root.emit::<LifecyclePing>(&1).unwrap();
-  assert_eq!(hook_hits.load(Ordering::SeqCst), 0);
+  assert_sync_dispose_during_apply(false, true).await;
 }
 
 #[tokio::test]
 async fn sync_mount_dispose_during_apply_returning_error_completes_without_deadlock() {
-  let root = Context::new();
-  let cleaned = Arc::new(AtomicUsize::new(0));
-  let hook_hits = Arc::new(AtomicUsize::new(0));
-  let c = Arc::clone(&cleaned);
-  let h = Arc::clone(&hook_hits);
-
-  let comp = Component::new(move |ctx| {
-    let c = Arc::clone(&c);
-    let h = Arc::clone(&h);
-    let _p = ctx.provide::<SvcA>(Arc::new(SvcA))?;
-    let _h = ctx.on::<LifecyclePing, _>(
-      move |_| {
-        h.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-      },
-      EventOptions::default(),
-    )?;
-    let _e = ctx.effect(
-      move || {
-        Ok(EffectOutput::sync(move || {
-          c.fetch_add(1, Ordering::SeqCst);
-          Ok(())
-        }))
-      },
-      Some("sync-disp-err"),
-    )?;
-    let _ = poll_once_noop(ctx.fiber().dispose());
-    Err(CoreError::custom("error after dispose during sync apply"))
-  })
-  .with_name("sync-dispose-err");
-
-  let fiber = root.use_component(comp).unwrap();
-  tokio::time::timeout(Duration::from_secs(2), fiber.dispose()).await.expect("dispose must not deadlock").unwrap();
-  let snap = tokio::time::timeout(Duration::from_secs(2), fiber.settle()).await.expect("settle must not deadlock");
-  tokio::time::timeout(Duration::from_secs(2), root.flush()).await.expect("flush must not deadlock");
-
-  assert_eq!(snap, FiberSnapshot::Disposed);
-  assert_eq!(fiber.state(), FiberState::Disposed);
-  assert_eq!(cleaned.load(Ordering::SeqCst), 1);
-  assert!(root.get_service::<SvcA>().is_none());
-  root.emit::<LifecyclePing>(&1).unwrap();
-  assert_eq!(hook_hits.load(Ordering::SeqCst), 0);
+  assert_sync_dispose_during_apply(true, false).await;
 }
 
 #[test]
 fn sync_mount_failure_outside_tokio_runtime_disposes_sync_child_fibers() {
   let root = Context::new();
-  let child_cleaned = Arc::new(AtomicUsize::new(0));
-  let grandchild_cleaned = Arc::new(AtomicUsize::new(0));
-  let hook_hits = Arc::new(AtomicUsize::new(0));
-  let child_slot: Arc<Mutex<Option<Fiber>>> = Arc::new(Mutex::new(None));
-  let grandchild_slot: Arc<Mutex<Option<Fiber>>> = Arc::new(Mutex::new(None));
-
-  let cc = Arc::clone(&child_cleaned);
-  let gc = Arc::clone(&grandchild_cleaned);
-  let hh = Arc::clone(&hook_hits);
-  let cs = Arc::clone(&child_slot);
-  let gs = Arc::clone(&grandchild_slot);
+  let (child_cleaned, grandchild_cleaned, hook_hits) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  let (child_slot, grandchild_slot) = (Arc::new(Mutex::new(None::<Fiber>)), Arc::new(Mutex::new(None::<Fiber>)));
+  let (cc, gc, hh, cs, gs) = (Arc::clone(&child_cleaned), Arc::clone(&grandchild_cleaned), Arc::clone(&hook_hits), Arc::clone(&child_slot), Arc::clone(&grandchild_slot));
 
   let parent = root
     .use_component(
       Component::new(move |ctx| {
-        let cc = Arc::clone(&cc);
-        let gc = Arc::clone(&gc);
-        let hh = Arc::clone(&hh);
-        let gs = Arc::clone(&gs);
+        let (cc, gc, hh, gs) = (Arc::clone(&cc), Arc::clone(&gc), Arc::clone(&hh), Arc::clone(&gs));
         let child = ctx.use_component(
           Component::new(move |cctx| {
             let _pa = cctx.provide::<SvcA>(Arc::new(SvcA))?;
-            let hh_c = Arc::clone(&hh);
+            let (hh_c, gc_in, hh_g) = (Arc::clone(&hh), Arc::clone(&gc), Arc::clone(&hh));
             let _hc = cctx.on::<LifecyclePing, _>(
               move |_| {
                 hh_c.fetch_add(1, Ordering::SeqCst);
@@ -588,12 +453,10 @@ fn sync_mount_failure_outside_tokio_runtime_disposes_sync_child_fibers() {
               },
               EventOptions::default(),
             )?;
-            let gc_inner = Arc::clone(&gc);
-            let hh_g = Arc::clone(&hh);
             let grandchild = cctx.use_component(
               Component::new(move |gctx| {
                 let _pb = gctx.provide::<SvcB>(Arc::new(SvcB))?;
-                let hh_g2 = Arc::clone(&hh_g);
+                let (hh_g2, gc2) = (Arc::clone(&hh_g), Arc::clone(&gc_in));
                 let _hg = gctx.on::<LifecyclePing, _>(
                   move |_| {
                     hh_g2.fetch_add(1, Ordering::SeqCst);
@@ -601,9 +464,8 @@ fn sync_mount_failure_outside_tokio_runtime_disposes_sync_child_fibers() {
                   },
                   EventOptions::default(),
                 )?;
-                let gc_inner2 = Arc::clone(&gc_inner);
                 Ok(EffectOutput::sync(move || {
-                  gc_inner2.fetch_add(1, Ordering::SeqCst);
+                  gc2.fetch_add(1, Ordering::SeqCst);
                   Ok(())
                 }))
               })
@@ -618,9 +480,7 @@ fn sync_mount_failure_outside_tokio_runtime_disposes_sync_child_fibers() {
           })
           .with_name("sync-child"),
         )?;
-        assert_eq!(child.state(), FiberState::Active);
-        assert!(ctx.get_service::<SvcA>().is_some());
-        assert!(ctx.get_service::<SvcB>().is_some());
+        assert!(child.state() == FiberState::Active && ctx.get_service::<SvcA>().is_some() && ctx.get_service::<SvcB>().is_some());
         *cs.lock().unwrap() = Some(child);
         Err(CoreError::custom("parent failed outside tokio"))
       })
@@ -628,27 +488,18 @@ fn sync_mount_failure_outside_tokio_runtime_disposes_sync_child_fibers() {
     )
     .unwrap();
 
-  let child = child_slot.lock().unwrap().clone().expect("child fiber mounted");
-  let grandchild = grandchild_slot.lock().unwrap().clone().expect("grandchild fiber mounted");
-
-  assert_eq!(parent.state(), FiberState::Failed);
-  assert_eq!(child.state(), FiberState::Disposed);
-  assert_eq!(grandchild.state(), FiberState::Disposed);
-  assert_eq!(child_cleaned.load(Ordering::SeqCst), 1);
-  assert_eq!(grandchild_cleaned.load(Ordering::SeqCst), 1);
-  assert!(root.get_service::<SvcA>().is_none(), "child service must be unregistered on parent sync fallback");
-  assert!(root.get_service::<SvcB>().is_none(), "grandchild service must be unregistered on parent sync fallback");
+  let (child, grandchild) = (child_slot.lock().unwrap().clone().unwrap(), grandchild_slot.lock().unwrap().clone().unwrap());
+  assert_eq!((parent.state(), child.state(), grandchild.state()), (FiberState::Failed, FiberState::Disposed, FiberState::Disposed));
+  assert_eq!((child_cleaned.load(Ordering::SeqCst), grandchild_cleaned.load(Ordering::SeqCst)), (1, 1));
+  assert!(root.get_service::<SvcA>().is_none() && root.get_service::<SvcB>().is_none());
   root.emit::<LifecyclePing>(&1).unwrap();
-  assert_eq!(hook_hits.load(Ordering::SeqCst), 0, "child and grandchild event hooks must be disposed");
+  assert_eq!(hook_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
 async fn can_dispose_sync_tree_over_64_nested_fibers_disposes_cleanly_in_order() {
   const DEPTH: usize = 70;
-  let root = Context::new();
-  let disposed_order = Arc::new(Mutex::new(Vec::<usize>::new()));
-  let fibers = Arc::new(Mutex::new(Vec::<Fiber>::new()));
-
+  let (root, disposed_order, fibers) = (Context::new(), Arc::new(Mutex::new(Vec::<usize>::new())), Arc::new(Mutex::new(Vec::<Fiber>::new())));
   fn make_chain(level: usize, limit: usize, order: Arc<Mutex<Vec<usize>>>, fibers: Arc<Mutex<Vec<Fiber>>>) -> Component {
     Component::new(move |ctx| {
       if level + 1 < limit {
@@ -662,42 +513,27 @@ async fn can_dispose_sync_tree_over_64_nested_fibers_disposes_cleanly_in_order()
       }))
     })
   }
-
-  // 70 nested child fibers exceed both IdPath::Inline (4) and can_dispose_sync_tree's depth > 64 limit.
   let top = root.use_component(make_chain(0, DEPTH, Arc::clone(&disposed_order), Arc::clone(&fibers))).unwrap();
   top.await_active().await.unwrap();
   assert_eq!(fibers.lock().unwrap().len(), DEPTH - 1);
-
   tokio::time::timeout(Duration::from_secs(5), top.dispose()).await.expect("deep fiber tree disposal must not hang").unwrap();
   root.flush().await;
-
   assert_eq!(top.state(), FiberState::Disposed);
   assert!(fibers.lock().unwrap().iter().all(|f| f.state() == FiberState::Disposed));
-  // Each component returns EffectOutput after mounting its child, so LIFO disposal runs each fiber's own disposer before its child.
   assert_eq!(*disposed_order.lock().unwrap(), (0..DEPTH).collect::<Vec<_>>());
 }
 
 #[tokio::test]
 async fn dispose_async_is_cancellation_safe_and_handles_self_disposing_task() {
   let root = Context::new();
-
-  // 1. Dropping a Fiber::dispose() future mid-flight while an async disposer is pending
-  //    must not strand the fiber in Unloading with driver_active = true.
-  let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
-  let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-  let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
-  let release_rx = Arc::new(Mutex::new(Some(release_rx)));
-  let disposer_finished = Arc::new(AtomicUsize::new(0));
+  let ((etx, erx), (rtx, rrx)) = (tokio::sync::oneshot::channel::<()>(), tokio::sync::oneshot::channel::<()>());
+  let (etx, rrx, disposer_finished) = (Arc::new(Mutex::new(Some(etx))), Arc::new(Mutex::new(Some(rrx))), Arc::new(AtomicUsize::new(0)));
   let df = Arc::clone(&disposer_finished);
-
   let async_fiber = root
-    .use_component(Component::new(move |_ctx| {
-      let etx = Arc::clone(&entered_tx);
-      let rrx = Arc::clone(&release_rx);
-      let df = Arc::clone(&df);
+    .use_component(Component::new(move |_| {
+      let (etx, rrx, df) = (Arc::clone(&etx), Arc::clone(&rrx), Arc::clone(&df));
       Ok(EffectOutput::async_fn(move || async move {
-        let tx = etx.lock().unwrap().take();
-        if let Some(tx) = tx {
+        if let Some(tx) = etx.lock().unwrap().take() {
           let _ = tx.send(());
         }
         let rx = rrx.lock().unwrap().take();
@@ -711,49 +547,27 @@ async fn dispose_async_is_cancellation_safe_and_handles_self_disposing_task() {
     .unwrap();
   async_fiber.await_active().await.unwrap();
 
-  // Start dispose() and cancel (drop) the future as soon as the async disposer starts running.
   {
-    let dispose_fut = async_fiber.dispose();
-    tokio::pin!(dispose_fut);
-    tokio::select! {
-      _ = &mut dispose_fut => panic!("dispose should remain pending until release_tx fires"),
-      res = entered_rx => res.expect("async disposer must enter"),
-    }
+    let fut = async_fiber.dispose();
+    tokio::pin!(fut);
+    tokio::select! { _ = &mut fut => panic!("dispose should remain pending"), res = erx => res.expect("async disposer must enter") }
   }
-  // Unblock the detached driver and verify subsequent dispose() settles cleanly without hanging.
-  release_tx.send(()).unwrap();
-  tokio::time::timeout(Duration::from_secs(5), async_fiber.dispose()).await.expect("second dispose after cancelled dispose must not hang").unwrap();
-  assert_eq!(disposer_finished.load(Ordering::SeqCst), 1);
-  assert_eq!(async_fiber.state(), FiberState::Disposed);
+  rtx.send(()).unwrap();
+  tokio::time::timeout(Duration::from_secs(5), async_fiber.dispose()).await.expect("second dispose must not hang").unwrap();
+  assert_eq!((disposer_finished.load(Ordering::SeqCst), async_fiber.state()), (1, FiberState::Disposed));
 
-  // 2. Self-disposal from inside a fiber's own tracked task cancelled by fiber.signal()
-  //    must unwind cleanly and allow subsequent dispose()/settle() without deadlock.
-  let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
-  let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
-  let start_rx = Arc::new(Mutex::new(Some(start_rx)));
-  let dropped_tx = Arc::new(Mutex::new(Some(dropped_tx)));
-
+  let ((stx, srx), (dtx, drx)) = (tokio::sync::oneshot::channel::<()>(), tokio::sync::oneshot::channel::<()>());
+  let (srx, dtx) = (Arc::new(Mutex::new(Some(srx))), Arc::new(Mutex::new(Some(dtx))));
   let self_fiber = root
     .use_component(Component::new(move |ctx| {
-      let srx = start_rx.lock().unwrap().take().unwrap();
-      let dtx = dropped_tx.lock().unwrap().take();
-      let sig = ctx.fiber().signal();
-      let c = ctx.clone();
+      let (srx, dtx, sig, c) = (srx.lock().unwrap().take().unwrap(), dtx.lock().unwrap().take(), ctx.fiber().signal(), ctx.clone());
       ctx.spawn(Box::pin(async move {
-        struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
-        impl Drop for DropSignal {
-          fn drop(&mut self) {
-            if let Some(tx) = self.0.take() {
-              let _ = tx.send(());
-            }
-          }
-        }
         tokio::select! {
           biased;
           _ = sig.aborted() => {}
           _ = async move {
             let _ = srx.await;
-            let _guard = DropSignal(dtx);
+            let _g = OnDrop(dtx.map(|t| Box::new(move || _ = t.send(())) as Box<dyn FnOnce() + Send>));
             let _ = c.fiber().dispose().await;
           } => {}
         }
@@ -762,296 +576,167 @@ async fn dispose_async_is_cancellation_safe_and_handles_self_disposing_task() {
     }))
     .unwrap();
   self_fiber.await_active().await.unwrap();
-
-  start_tx.send(()).unwrap();
-  tokio::time::timeout(Duration::from_secs(5), dropped_rx).await.expect("self-disposing task must unwind via signal").expect("drop signal");
-  tokio::time::timeout(Duration::from_secs(5), self_fiber.dispose()).await.expect("subsequent dispose after self-disposal must not hang").unwrap();
+  stx.send(()).unwrap();
+  tokio::time::timeout(Duration::from_secs(5), drx).await.expect("self-disposing task must unwind").expect("drop signal");
+  tokio::time::timeout(Duration::from_secs(5), self_fiber.dispose()).await.expect("subsequent dispose must not hang").unwrap();
   assert_eq!(self_fiber.state(), FiberState::Disposed);
-
   root.fiber().dispose().await.unwrap();
+}
+
+async fn run_deferred_child_disposal(drop_caller_future: bool) {
+  let root = Context::new();
+  let (rtx, rrx) = tokio::sync::oneshot::channel::<()>();
+  let (rrx, child_slot, grandchild_slot) = (Arc::new(Mutex::new(Some(rrx))), Arc::new(Mutex::new(None::<Fiber>)), Arc::new(Mutex::new(None::<Fiber>)));
+  let (child_disposed, grandchild_disposed) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  let (cs, gs, cd, gd, rrx_c) = (Arc::clone(&child_slot), Arc::clone(&grandchild_slot), Arc::clone(&child_disposed), Arc::clone(&grandchild_disposed), Arc::clone(&rrx));
+
+  let parent = root
+    .use_component(Component::new(move |ctx| {
+      let (gs_in, cd_in, gd_in) = (Arc::clone(&gs), Arc::clone(&cd), Arc::clone(&gd));
+      let child = ctx.use_component(Component::new(move |cctx| {
+        let gd2 = Arc::clone(&gd_in);
+        *gs_in.lock().unwrap() = Some(cctx.use_component(Component::new(move |_| {
+          let gd3 = Arc::clone(&gd2);
+          Ok(EffectOutput::sync(move || {
+            gd3.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+          }))
+        }))?);
+        let cd2 = Arc::clone(&cd_in);
+        Ok(EffectOutput::sync(move || {
+          cd2.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        }))
+      }))?;
+      *cs.lock().unwrap() = Some(child);
+      let (gs_d, rrx_d) = (Arc::clone(&gs), Arc::clone(&rrx_c));
+      Ok(EffectOutput::sync(move || {
+        let (gc, rx) = (gs_d.lock().unwrap().clone().unwrap(), rrx_d.lock().unwrap().take().unwrap());
+        tokio::spawn(gc.task(async move {
+          let _ = rx.await;
+        })?);
+        Ok(())
+      }))
+    }))
+    .unwrap();
+  parent.await_active().await.unwrap();
+  let (child, grandchild) = (child_slot.lock().unwrap().clone().unwrap(), grandchild_slot.lock().unwrap().clone().unwrap());
+  child.await_active().await.unwrap();
+  grandchild.await_active().await.unwrap();
+  let gc_sig = grandchild.signal();
+
+  if drop_caller_future {
+    {
+      let fut = parent.dispose();
+      tokio::pin!(fut);
+      tokio::select! { _ = &mut fut => panic!("parent.dispose() must stay pending"), _ = gc_sig.aborted() => {} }
+    }
+    assert_eq!((parent.state(), child.state(), grandchild.state()), (FiberState::Unloading, FiberState::Unloading, FiberState::Unloading));
+    rtx.send(()).unwrap();
+    let snap = tokio::time::timeout(Duration::from_secs(5), parent.settle()).await.expect("parent.settle() must complete");
+    tokio::time::timeout(Duration::from_secs(5), root.flush()).await.expect("root.flush() must complete");
+    assert_eq!(snap, FiberSnapshot::Disposed);
+  } else {
+    let fut = parent.dispose();
+    tokio::pin!(fut);
+    tokio::select! { _ = &mut fut => panic!("parent.dispose() must stay pending"), _ = gc_sig.aborted() => {} }
+    assert_eq!((grandchild.state(), child.state(), parent.state()), (FiberState::Unloading, FiberState::Unloading, FiberState::Unloading));
+    assert!(matches!(poll_once_noop(parent.settle()), Poll::Pending) && matches!(poll_once_noop(child.settle()), Poll::Pending));
+    rtx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), fut).await.expect("parent.dispose() must finish").unwrap();
+    root.flush().await;
+  }
+  assert_eq!((grandchild.state(), child.state(), parent.state()), (FiberState::Disposed, FiberState::Disposed, FiberState::Disposed));
+  assert_eq!((grandchild_disposed.load(Ordering::SeqCst), child_disposed.load(Ordering::SeqCst)), (1, 1));
 }
 
 #[tokio::test]
 async fn deferred_child_disposal_keeps_parent_unloading_until_children_finish() {
-  let root = Context::new();
-  let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-  let release_rx = Arc::new(Mutex::new(Some(release_rx)));
-  let child_slot: Arc<Mutex<Option<Fiber>>> = Arc::new(Mutex::new(None));
-  let grandchild_slot: Arc<Mutex<Option<Fiber>>> = Arc::new(Mutex::new(None));
-  let child_disposed = Arc::new(AtomicUsize::new(0));
-  let grandchild_disposed = Arc::new(AtomicUsize::new(0));
-
-  let cs = Arc::clone(&child_slot);
-  let gs = Arc::clone(&grandchild_slot);
-  let cd = Arc::clone(&child_disposed);
-  let gd = Arc::clone(&grandchild_disposed);
-  let rrx = Arc::clone(&release_rx);
-
-  let parent = root
-    .use_component(Component::new(move |ctx| {
-      let gs_inner = Arc::clone(&gs);
-      let cd_inner = Arc::clone(&cd);
-      let gd_inner = Arc::clone(&gd);
-      let child = ctx.use_component(Component::new(move |cctx| {
-        let gd2 = Arc::clone(&gd_inner);
-        let grandchild = cctx.use_component(Component::new(move |_| {
-          let gd3 = Arc::clone(&gd2);
-          Ok(EffectOutput::sync(move || {
-            gd3.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-          }))
-        }))?;
-        *gs_inner.lock().unwrap() = Some(grandchild);
-        let cd2 = Arc::clone(&cd_inner);
-        Ok(EffectOutput::sync(move || {
-          cd2.fetch_add(1, Ordering::SeqCst);
-          Ok(())
-        }))
-      }))?;
-      *cs.lock().unwrap() = Some(child);
-      let gs_disp = Arc::clone(&gs);
-      let rrx_disp = Arc::clone(&rrx);
-      // LIFO disposal runs this sync disposer before `child`, making `grandchild` non-sync mid-disposal.
-      Ok(EffectOutput::sync(move || {
-        let gc = gs_disp.lock().unwrap().clone().expect("grandchild mounted");
-        let rx = rrx_disp.lock().unwrap().take().expect("release rx");
-        let task = gc.task(async move {
-          let _ = rx.await;
-        })?;
-        tokio::spawn(task);
-        Ok(())
-      }))
-    }))
-    .unwrap();
-  parent.await_active().await.unwrap();
-
-  let child = child_slot.lock().unwrap().clone().expect("child mounted");
-  let grandchild = grandchild_slot.lock().unwrap().clone().expect("grandchild mounted");
-  child.await_active().await.unwrap();
-  grandchild.await_active().await.unwrap();
-  let gc_sig = grandchild.signal();
-
-  let dispose_fut = parent.dispose();
-  tokio::pin!(dispose_fut);
-  tokio::select! {
-    _ = &mut dispose_fut => panic!("parent.dispose() must stay pending until deferred grandchild finishes"),
-    _ = gc_sig.aborted() => {}
-  }
-
-  assert_eq!(grandchild.state(), FiberState::Unloading);
-  assert_eq!(child.state(), FiberState::Unloading);
-  assert_eq!(parent.state(), FiberState::Unloading);
-  assert!(matches!(poll_once_noop(parent.settle()), Poll::Pending));
-  assert!(matches!(poll_once_noop(child.settle()), Poll::Pending));
-
-  release_tx.send(()).unwrap();
-  tokio::time::timeout(Duration::from_secs(5), dispose_fut).await.expect("parent.dispose() must finish after release").unwrap();
-  root.flush().await;
-
-  assert_eq!(grandchild.state(), FiberState::Disposed);
-  assert_eq!(child.state(), FiberState::Disposed);
-  assert_eq!(parent.state(), FiberState::Disposed);
-  assert_eq!(grandchild_disposed.load(Ordering::SeqCst), 1);
-  assert_eq!(child_disposed.load(Ordering::SeqCst), 1);
+  run_deferred_child_disposal(false).await;
 }
 
 #[tokio::test]
 async fn deferred_child_disposal_is_cancellation_safe_when_caller_future_dropped() {
-  let root = Context::new();
-  let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-  let release_rx = Arc::new(Mutex::new(Some(release_rx)));
-  let child_slot: Arc<Mutex<Option<Fiber>>> = Arc::new(Mutex::new(None));
-  let grandchild_slot: Arc<Mutex<Option<Fiber>>> = Arc::new(Mutex::new(None));
-  let child_disposed = Arc::new(AtomicUsize::new(0));
-  let grandchild_disposed = Arc::new(AtomicUsize::new(0));
-
-  let cs = Arc::clone(&child_slot);
-  let gs = Arc::clone(&grandchild_slot);
-  let cd = Arc::clone(&child_disposed);
-  let gd = Arc::clone(&grandchild_disposed);
-  let rrx = Arc::clone(&release_rx);
-
-  let parent = root
-    .use_component(Component::new(move |ctx| {
-      let gs_inner = Arc::clone(&gs);
-      let cd_inner = Arc::clone(&cd);
-      let gd_inner = Arc::clone(&gd);
-      let child = ctx.use_component(Component::new(move |cctx| {
-        let gd2 = Arc::clone(&gd_inner);
-        let grandchild = cctx.use_component(Component::new(move |_| {
-          let gd3 = Arc::clone(&gd2);
-          Ok(EffectOutput::sync(move || {
-            gd3.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-          }))
-        }))?;
-        *gs_inner.lock().unwrap() = Some(grandchild);
-        let cd2 = Arc::clone(&cd_inner);
-        Ok(EffectOutput::sync(move || {
-          cd2.fetch_add(1, Ordering::SeqCst);
-          Ok(())
-        }))
-      }))?;
-      *cs.lock().unwrap() = Some(child);
-      let gs_disp = Arc::clone(&gs);
-      let rrx_disp = Arc::clone(&rrx);
-      Ok(EffectOutput::sync(move || {
-        let gc = gs_disp.lock().unwrap().clone().expect("grandchild mounted");
-        let rx = rrx_disp.lock().unwrap().take().expect("release rx");
-        let task = gc.task(async move {
-          let _ = rx.await;
-        })?;
-        tokio::spawn(task);
-        Ok(())
-      }))
-    }))
-    .unwrap();
-  parent.await_active().await.unwrap();
-
-  let child = child_slot.lock().unwrap().clone().expect("child mounted");
-  let grandchild = grandchild_slot.lock().unwrap().clone().expect("grandchild mounted");
-  child.await_active().await.unwrap();
-  grandchild.await_active().await.unwrap();
-  let gc_sig = grandchild.signal();
-
-  // Start disposal and drop the caller future once deferred child disposal is in flight.
-  {
-    let dispose_fut = parent.dispose();
-    tokio::pin!(dispose_fut);
-    tokio::select! {
-      _ = &mut dispose_fut => panic!("parent.dispose() must remain pending before release"),
-      _ = gc_sig.aborted() => {}
-    }
-  }
-
-  assert_eq!(parent.state(), FiberState::Unloading);
-  assert_eq!(child.state(), FiberState::Unloading);
-  assert_eq!(grandchild.state(), FiberState::Unloading);
-
-  release_tx.send(()).unwrap();
-  let snap = tokio::time::timeout(Duration::from_secs(5), parent.settle()).await.expect("parent.settle() must complete after dropped dispose()");
-  tokio::time::timeout(Duration::from_secs(5), root.flush()).await.expect("root.flush() must complete");
-
-  assert_eq!(snap, FiberSnapshot::Disposed);
-  assert_eq!(parent.state(), FiberState::Disposed);
-  assert_eq!(child.state(), FiberState::Disposed);
-  assert_eq!(grandchild.state(), FiberState::Disposed);
-  assert_eq!(child_disposed.load(Ordering::SeqCst), 1);
-  assert_eq!(grandchild_disposed.load(Ordering::SeqCst), 1);
+  run_deferred_child_disposal(true).await;
 }
 
 #[test]
 fn deferred_child_disposal_outside_tokio_runtime_runs_sync_fallback() {
-  let root = Context::new();
-  let child_slot: Arc<Mutex<Option<Fiber>>> = Arc::new(Mutex::new(None));
-  let child_disposed = Arc::new(AtomicUsize::new(0));
-  let cs = Arc::clone(&child_slot);
-  let cd = Arc::clone(&child_disposed);
-
+  let (root, child_slot, child_disposed): (_, Arc<Mutex<Option<Fiber>>>, _) = (Context::new(), Arc::default(), Arc::new(AtomicUsize::new(0)));
+  let (cs, cd) = (Arc::clone(&child_slot), Arc::clone(&child_disposed));
   let parent = root
     .use_component(Component::new(move |ctx| {
-      let cd_inner = Arc::clone(&cd);
+      let cd_in = Arc::clone(&cd);
       let child = ctx.use_component(Component::new(move |_| {
-        let cd2 = Arc::clone(&cd_inner);
+        let cd2 = Arc::clone(&cd_in);
         Ok(EffectOutput::sync(move || {
           cd2.fetch_add(1, Ordering::SeqCst);
           Ok(())
         }))
       }))?;
       *cs.lock().unwrap() = Some(child.clone());
-      // LIFO disposal runs this sync disposer before `child`, adding a provision to `child`
-      // so `child.try_dispose_sync_into` defers and triggers the non-runtime sync fallback.
       Ok(EffectOutput::sync(move || {
         let _p = child.ctx().provide::<SvcA>(Arc::new(SvcA))?;
         Ok(())
       }))
     }))
     .unwrap();
-  let child = child_slot.lock().unwrap().clone().expect("child mounted");
-  assert_eq!(parent.state(), FiberState::Active);
-  assert_eq!(child.state(), FiberState::Active);
-
+  let child = child_slot.lock().unwrap().clone().unwrap();
+  assert_eq!((parent.state(), child.state()), (FiberState::Active, FiberState::Active));
   assert!(matches!(poll_once_noop(parent.dispose()), Poll::Ready(Ok(()))));
-  assert_eq!(parent.state(), FiberState::Disposed);
-  assert_eq!(child.state(), FiberState::Disposed);
-  assert_eq!(child_disposed.load(Ordering::SeqCst), 1);
+  assert_eq!((parent.state(), child.state(), child_disposed.load(Ordering::SeqCst)), (FiberState::Disposed, FiberState::Disposed, 1));
   assert!(root.get_service::<SvcA>().is_none());
 }
 
 #[test]
 fn tls_teardown_does_not_panic_on_service_cache_or_apply_stack() {
-  struct TeardownHook(Option<Box<dyn FnOnce()>>);
-  impl Drop for TeardownHook {
-    fn drop(&mut self) {
-      if let Some(f) = self.0.take() {
-        f();
-      }
-    }
-  }
-  thread_local! {
-    static TEARDOWN_HOOK: std::cell::RefCell<Option<TeardownHook>> = const { std::cell::RefCell::new(None) };
-  }
-
-  let completed = Arc::new(AtomicUsize::new(0));
-  let done = Arc::clone(&completed);
-
-  let handle = std::thread::spawn(move || {
+  thread_local! { static TEARDOWN_HOOK: std::cell::RefCell<Option<OnDrop>> = const { std::cell::RefCell::new(None) }; }
+  let (completed, done) = {
+    let c = Arc::new(AtomicUsize::new(0));
+    (Arc::clone(&c), c)
+  };
+  std::thread::spawn(move || {
     let root = Context::new();
     let _prov = root.provide::<SvcA>(Arc::new(SvcA)).unwrap();
     let iso = root.isolate::<SvcB>(Some(RealmId::new()));
-
-    // Register TEARDOWN_HOOK first so LIFO TLS teardown destroys LOCAL_APPLY_STACK before running it.
-    let root_drop = root.clone();
-    let iso_drop = iso.clone();
-    let done_drop = Arc::clone(&done);
+    let (rd, id, dd) = (root.clone(), iso.clone(), Arc::clone(&done));
     TEARDOWN_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(TeardownHook(Some(Box::new(move || {
-        // Exercise SVC_TLS_CACHE lookup paths during TLS teardown.
-        assert!(iso_drop.get_service::<SvcA>().is_some());
-
-        // Exercise LOCAL_APPLY_STACK push/pop during sync component mount in TLS teardown.
-        let sync_fiber = root_drop
+      *slot.borrow_mut() = Some(OnDrop(Some(Box::new(move || {
+        assert!(id.get_service::<SvcA>().is_some());
+        let sf = rd
           .use_component(Component::new(|ctx| {
             assert!(ctx.get_service::<SvcA>().is_some());
             Ok(EffectOutput::None)
           }))
           .unwrap();
-        assert_eq!(sync_fiber.state(), FiberState::Active);
-
-        // Exercise LOCAL_APPLY_STACK push/pop during async component mount and in_active_apply during dispose.
-        let async_fiber = root_drop
+        assert_eq!(sf.state(), FiberState::Active);
+        let af = rd
           .use_component(Component::new_async(|_| async {
             std::future::pending::<()>().await;
             Ok(EffectOutput::None)
           }))
           .unwrap();
-        let _ = poll_once_noop(async_fiber.dispose());
-        let _ = poll_once_noop(sync_fiber.dispose());
-
-        done_drop.fetch_add(1, Ordering::SeqCst);
-      }))));
+        let _ = (poll_once_noop(af.dispose()), poll_once_noop(sf.dispose()));
+        dd.fetch_add(1, Ordering::SeqCst);
+      }))))
     });
-
-    // Initialize cordis-core TLS entries (LOCAL_APPLY_STACK and SVC_TLS_CACHE) after TEARDOWN_HOOK.
-    let init_fiber = root
+    let init = root
       .use_component(Component::new(|ctx| {
         assert!(ctx.get_service::<SvcA>().is_some());
         Ok(EffectOutput::None)
       }))
       .unwrap();
-    assert!(iso.get_service::<SvcA>().is_some());
-    assert!(matches!(poll_once_noop(init_fiber.dispose()), Poll::Ready(Ok(()))));
-  });
-
-  handle.join().expect("thread teardown must not panic on TLS access");
+    assert!(iso.get_service::<SvcA>().is_some() && matches!(poll_once_noop(init.dispose()), Poll::Ready(Ok(()))));
+  })
+  .join()
+  .expect("thread teardown must not panic on TLS access");
   assert_eq!(completed.load(Ordering::SeqCst), 1);
 }
 
 #[test]
 fn async_fiber_mount_outside_tokio_runtime_fails_cleanly_and_cleans_up() {
-  let root = Context::new();
-  let errors = Arc::new(Mutex::new(Vec::<String>::new()));
-  let err_log = Arc::clone(&errors);
+  let (root, errors, disposed_effect) = (Context::new(), Arc::new(Mutex::new(Vec::<String>::new())), Arc::new(AtomicUsize::new(0)));
+  let (err_log, de) = (Arc::clone(&errors), Arc::clone(&disposed_effect));
   let _d_err = root
     .on_error(move |rep| {
       err_log.lock().unwrap().push(rep.error.to_string());
@@ -1059,10 +744,6 @@ fn async_fiber_mount_outside_tokio_runtime_fails_cleanly_and_cleans_up() {
     })
     .unwrap();
 
-  let disposed_effect = Arc::new(AtomicUsize::new(0));
-  let de = Arc::clone(&disposed_effect);
-
-  // Pending async component mounted outside Tokio must NOT wedge in Loading or leak partial provisions/effects.
   let pending_fiber = root
     .use_component(
       Component::new_async(move |ctx| {
@@ -1080,39 +761,29 @@ fn async_fiber_mount_outside_tokio_runtime_fails_cleanly_and_cleans_up() {
       .with_name("pending-outside-tokio"),
     )
     .unwrap();
-
-  assert_eq!(pending_fiber.state(), FiberState::Failed);
+  assert_eq!((pending_fiber.state(), disposed_effect.load(Ordering::SeqCst), errors.lock().unwrap().len()), (FiberState::Failed, 1, 1));
   assert!(matches!(pending_fiber.snapshot(), FiberSnapshot::Failed { ref reason } if reason.contains("Tokio runtime")));
-  assert!(root.get_service::<SvcA>().is_none(), "partial provision before first await must be rolled back");
-  assert_eq!(disposed_effect.load(Ordering::SeqCst), 1, "partial sync effect before first await must be disposed");
-  assert_eq!(errors.lock().unwrap().len(), 1);
+  assert!(root.get_service::<SvcA>().is_none());
 
-  // Ready-immediately async component mounts synchronously even without Tokio.
-  let ready_fiber = root.use_component(Component::new_async(|_ctx| async { Ok(EffectOutput::None) }).with_name("ready-outside-tokio")).unwrap();
+  let ready_fiber = root.use_component(Component::new_async(|_| async { Ok(EffectOutput::None) }).with_name("ready-outside-tokio")).unwrap();
   assert_eq!(ready_fiber.state(), FiberState::Active);
 
-  // Calling settle / await_active / dispose on both fibers completes immediately without hanging.
   let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
   rt.block_on(async {
     assert!(matches!(pending_fiber.await_active().await, Err(CoreError::Custom(ref m)) if m.contains("Tokio runtime")));
     assert!(matches!(pending_fiber.settle().await, FiberSnapshot::Failed { .. }));
     pending_fiber.dispose().await.unwrap();
-    assert_eq!(pending_fiber.state(), FiberState::Disposed);
-
     ready_fiber.await_active().await.unwrap();
     ready_fiber.dispose().await.unwrap();
-    assert_eq!(ready_fiber.state(), FiberState::Disposed);
+    assert_eq!((pending_fiber.state(), ready_fiber.state()), (FiberState::Disposed, FiberState::Disposed));
   });
 }
 
 #[test]
 fn injected_fiber_update_and_dispose_initiated_outside_tokio_settle_cleanly() {
-  let root = Context::new();
+  let (root, seen) = (Context::new(), Arc::new(Mutex::new(Vec::<u32>::new())));
   let _d_svc = root.provide(Arc::new(SvcA)).unwrap();
-  let seen = Arc::new(Mutex::new(Vec::<u32>::new()));
   let s = Arc::clone(&seen);
-
-  // Initiated outside Tokio: poke_and_notify cannot spawn a background driver.
   let comp = Component::with_config::<u32, _>(move |ctx, cfg| {
     let _a = ctx.service::<SvcA>()?;
     s.lock().unwrap().push(*cfg);
@@ -1122,19 +793,13 @@ fn injected_fiber_update_and_dispose_initiated_outside_tokio_settle_cleanly() {
   .require::<SvcA>();
 
   let fiber = root.use_component_with(comp, Arc::new(1_u32), FiberOptions::default()).unwrap();
-  // Queue an update while still outside Tokio.
   let update_fut = fiber.update(Arc::new(2_u32));
-
-  // Now drive the futures; inline driver must pick up pending work instead of deadlocking.
   let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
   rt.block_on(async {
     update_fut.await.unwrap();
     fiber.await_active().await.unwrap();
-    assert_eq!(fiber.state(), FiberState::Active);
-    assert_eq!(fiber.config().downcast::<u32>().ok().as_deref(), Some(&2));
+    assert_eq!((fiber.state(), fiber.config().downcast::<u32>().ok().as_deref()), (FiberState::Active, Some(&2)));
   });
-
-  // Dispose initiated outside Tokio and driven when awaited must also complete cleanly.
   let dispose_fut = fiber.dispose();
   rt.block_on(async {
     dispose_fut.await.unwrap();

@@ -15,6 +15,8 @@ cordis_core::event_key!(BenchMutSyncEv => "r2/mut-sync", MutSyncMode, u64);
 cordis_core::event_key!(BenchAsyncEv => "r2/async", AsyncMode, u64);
 cordis_core::event_key!(BenchMutAsyncEv => "r2/mut-async", MutAsyncMode, u64);
 cordis_core::event_key!(BenchCascadeEv => "r2/cascade", AsyncCascadeMode, u64, u64);
+cordis_core::event_key!(BenchWildExactEv => "app/click", u64);
+cordis_core::event_key!(BenchWildOnlyEv => "app/hover", u64);
 
 struct BenchSvc {
   v: u64,
@@ -26,21 +28,16 @@ impl Service for BenchSvc {
     values.iter().copied().sum()
   }
 }
-
 struct BenchDepSvc {
   v: u64,
 }
-impl Service for BenchDepSvc {
-  const NAME: &'static str = "r2-dep-svc";
-  type Metadata = ();
-}
-
+cordis_core::impl_service!(BenchDepSvc => "r2-dep-svc");
 struct BenchPlugin;
 impl Plugin for BenchPlugin {
   const NAME: &'static str = "r2-plugin";
   type Config = u64;
-  fn apply(&self, _ctx: Context, config: Arc<Self::Config>) -> Result<EffectOutput, CoreError> {
-    black_box(*config);
+  fn apply(&self, _: Context, cfg: Arc<Self::Config>) -> Result<EffectOutput, CoreError> {
+    black_box(*cfg);
     Ok(EffectOutput::None)
   }
 }
@@ -49,374 +46,222 @@ impl Plugin for BenchPlugin {
 mod common_bench;
 use common_bench::median_ns;
 
+fn median_ms(rounds: usize, mut f: impl FnMut() -> f64) -> f64 {
+  let mut samples: Vec<f64> = (0..=rounds).map(|_| f()).collect();
+  samples.remove(0);
+  samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+  samples[rounds / 2]
+}
+
 #[test]
 #[ignore = "comprehensive round-2 release benchmark harness"]
 fn bench_r2_comprehensive() {
   let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-  const ROUNDS: usize = 5;
-  let mut results: Vec<(&'static str, f64)> = Vec::new();
-
-  // 1. EventBus: sync emit (1 listener)
-  {
-    let root = Context::new();
-    let _d = root
-      .on_default::<BenchSyncEv, _>(|v| {
-        black_box(*v);
-        Ok(())
-      })
-      .unwrap();
-    let ns = median_ns(ROUNDS, 500_000, || {
-      for i in 0..500_000u64 {
-        root.emit::<BenchSyncEv>(&i).unwrap();
-      }
-    });
-    results.push(("ev_emit_1_listener", ns));
+  const R: usize = 5;
+  let mut res: Vec<(&'static str, f64)> = Vec::new();
+  macro_rules! rec {
+    ($name:expr, $iters:expr, $body:expr) => {
+      res.push(($name, median_ns(R, $iters, $body)));
+    };
   }
+  let noop_sync = |v: &u64| {
+    black_box(*v);
+    Ok(())
+  };
 
-  // 2. EventBus: sync emit (50 listeners)
   {
-    let root = Context::new();
-    let mut _ds = Vec::with_capacity(50);
-    for _ in 0..50 {
-      _ds.push(
-        root
-          .on_default::<BenchSyncEv, _>(|v| {
-            black_box(*v);
-            Ok(())
-          })
-          .unwrap(),
-      );
-    }
-    let ns = median_ns(ROUNDS, 20_000, || {
-      for i in 0..20_000u64 {
-        root.emit::<BenchSyncEv>(&i).unwrap();
-      }
+    let r = Context::new();
+    let _d = r.on_default::<BenchSyncEv, _>(noop_sync).unwrap();
+    rec!("ev_emit_1_listener", 500_000, || for i in 0..500_000u64 {
+      r.emit::<BenchSyncEv>(&i).unwrap();
     });
-    results.push(("ev_emit_50_listeners", ns));
   }
-
-  // 3. EventBus: priority-ordered listeners (16 listeners, lower runs first + prepend)
   {
-    let root = Context::new();
+    let r = Context::new();
+    let _ds: Vec<_> = (0..50).map(|_| r.on_default::<BenchSyncEv, _>(noop_sync).unwrap()).collect();
+    rec!("ev_emit_50_listeners", 20_000, || for i in 0..20_000u64 {
+      r.emit::<BenchSyncEv>(&i).unwrap();
+    });
+  }
+  {
+    let (r, last) = (Context::new(), Arc::new(AtomicU64::new(0)));
     let mut _ds = Vec::with_capacity(16);
-    let last = Arc::new(AtomicU64::new(0));
     for p in [-20i32, -10, -5, 0, 5, 10, 20, 30] {
-      let l1 = Arc::clone(&last);
+      let (l1, l2) = (Arc::clone(&last), Arc::clone(&last));
       _ds.push(
-        root
-          .on::<BenchSyncEv, _>(
-            move |v| {
-              l1.store(v.wrapping_add(p as u64), Ordering::Relaxed);
-              Ok(())
-            },
-            EventOptions::priority(p),
-          )
-          .unwrap(),
+        r.on::<BenchSyncEv, _>(
+          move |v| {
+            l1.store(v.wrapping_add(p as u64), Ordering::Relaxed);
+            Ok(())
+          },
+          EventOptions::priority(p),
+        )
+        .unwrap(),
       );
-      let l2 = Arc::clone(&last);
       _ds.push(
-        root
-          .on::<BenchSyncEv, _>(
-            move |v| {
-              l2.store(v.wrapping_add((p - 1) as u64), Ordering::Relaxed);
-              Ok(())
-            },
-            EventOptions::priority(p).with_prepend(true),
-          )
-          .unwrap(),
+        r.on::<BenchSyncEv, _>(
+          move |v| {
+            l2.store(v.wrapping_add((p - 1) as u64), Ordering::Relaxed);
+            Ok(())
+          },
+          EventOptions::priority(p).with_prepend(true),
+        )
+        .unwrap(),
       );
     }
-    let ns = median_ns(ROUNDS, 50_000, || {
-      for i in 0..50_000u64 {
-        root.emit::<BenchSyncEv>(&i).unwrap();
-      }
+    rec!("ev_emit_priority_16", 50_000, || for i in 0..50_000u64 {
+      r.emit::<BenchSyncEv>(&i).unwrap();
     });
     black_box(last.load(Ordering::Relaxed));
-    results.push(("ev_emit_priority_16", ns));
   }
-
-  // 4. EventBus: emit_mut (2 listeners)
   {
-    let root = Context::new();
-    let _d1 = root
+    let r = Context::new();
+    let _d1 = r
       .on_mut_default::<BenchMutSyncEv, _>(|v, _| {
         *v = v.wrapping_add(1);
         Ok(())
       })
       .unwrap();
-    let _d2 = root
+    let _d2 = r
       .on_mut_default::<BenchMutSyncEv, _>(|v, _| {
         *v = v.wrapping_add(2);
         Ok(())
       })
       .unwrap();
     let mut acc = 0u64;
-    let ns = median_ns(ROUNDS, 500_000, || {
-      for _ in 0..500_000u64 {
-        root.emit_mut::<BenchMutSyncEv>(&mut acc).unwrap();
-      }
+    rec!("ev_emit_mut_2", 500_000, || for _ in 0..500_000u64 {
+      r.emit_mut::<BenchMutSyncEv>(&mut acc).unwrap();
     });
     black_box(acc);
-    results.push(("ev_emit_mut_2", ns));
   }
-
-  // 5. EventBus: bail (5 listeners, short-circuits on 3rd)
   {
-    let root = Context::new();
-    let _d1 = root.on_default::<BenchBailEv, _>(|_| Ok(None)).unwrap();
-    let _d2 = root.on_default::<BenchBailEv, _>(|_| Ok(None)).unwrap();
-    let _d3 = root.on_default::<BenchBailEv, _>(|v| Ok(Some(*v + 1))).unwrap();
-    let _d4 = root.on_default::<BenchBailEv, _>(|_| Ok(None)).unwrap();
-    let _d5 = root.on_default::<BenchBailEv, _>(|_| Ok(None)).unwrap();
-    let ns = median_ns(ROUNDS, 200_000, || {
-      for i in 0..200_000u64 {
-        let r = root.bail::<BenchBailEv, _>(&i).unwrap();
-        black_box(r);
-      }
+    let r = Context::new();
+    let _ds = [
+      r.on_default::<BenchBailEv, _>(|_| Ok(None)).unwrap(),
+      r.on_default::<BenchBailEv, _>(|_| Ok(None)).unwrap(),
+      r.on_default::<BenchBailEv, _>(|v| Ok(Some(*v + 1))).unwrap(),
+      r.on_default::<BenchBailEv, _>(|_| Ok(None)).unwrap(),
+      r.on_default::<BenchBailEv, _>(|_| Ok(None)).unwrap(),
+    ];
+    rec!("ev_bail_5_shortcircuit", 200_000, || for i in 0..200_000u64 {
+      black_box(r.bail::<BenchBailEv, _>(&i).unwrap());
     });
-    results.push(("ev_bail_5_shortcircuit", ns));
   }
-
-  // 6. EventBus: emit_async serial (4 listeners)
   {
-    let root = Context::new();
-    let mut _ds = Vec::with_capacity(4);
-    for _ in 0..4 {
-      _ds.push(
-        root
-          .on_async_default::<BenchAsyncEv, _, _>(|v| async move {
-            black_box(*v);
-            Ok(())
-          })
-          .unwrap(),
-      );
-    }
-    let payload = Arc::new(42u64);
-    let ns = median_ns(ROUNDS, 30_000, || {
-      rt.block_on(async {
-        for _ in 0..30_000u64 {
-          root.emit_async::<BenchAsyncEv>(Arc::clone(&payload)).await.unwrap();
-        }
-      });
-    });
-    results.push(("ev_emit_async_serial_4", ns));
-  }
-
-  // 7. EventBus: emit_async_parallel (8 listeners, concurrency 4)
-  {
-    let root = Context::new();
-    let mut _ds = Vec::with_capacity(8);
-    for _ in 0..8 {
-      _ds.push(
-        root
-          .on_async_default::<BenchAsyncEv, _, _>(|v| async move {
-            black_box(*v);
-            Ok(())
-          })
-          .unwrap(),
-      );
-    }
-    let payload = Arc::new(42u64);
-    let ns = median_ns(ROUNDS, 10_000, || {
-      rt.block_on(async {
-        for _ in 0..10_000u64 {
-          root.emit_async_parallel::<BenchAsyncEv>(Arc::clone(&payload), 4).await.unwrap();
-        }
-      });
-    });
-    results.push(("ev_emit_async_parallel_8", ns));
-  }
-
-  // 8. EventBus: emit_mut_async (2 listeners)
-  {
-    let root = Context::new();
-    let _d1 = root.on_mut_async_default::<BenchMutAsyncEv, _, _>(|v, c| async move { Ok((v.wrapping_add(1), c)) }).unwrap();
-    let _d2 = root.on_mut_async_default::<BenchMutAsyncEv, _, _>(|v, c| async move { Ok((v.wrapping_add(2), c)) }).unwrap();
-    let ns = median_ns(ROUNDS, 30_000, || {
-      rt.block_on(async {
-        let mut v = 0u64;
-        for _ in 0..30_000u64 {
-          let (next, _) = root.emit_mut_async::<BenchMutAsyncEv>(v).await.unwrap();
-          v = next;
-        }
-        black_box(v);
-      });
-    });
-    results.push(("ev_emit_mut_async_2", ns));
-
-    // 9. EventBus: emit_mut_async post-wildcard disposal
-    let dw = root.on_pattern_default("r2/*", |_| Ok(())).unwrap();
-    dw.dispose_sync().unwrap();
-    let ns_pw = median_ns(ROUNDS, 30_000, || {
-      rt.block_on(async {
-        let mut v = 0u64;
-        for _ in 0..30_000u64 {
-          let (next, _) = root.emit_mut_async::<BenchMutAsyncEv>(v).await.unwrap();
-          v = next;
-        }
-        black_box(v);
-      });
-    });
-    results.push(("ev_emit_mut_async_post_wild", ns_pw));
-  }
-
-  // 10. EventBus: cascade_async (3 layers)
-  {
-    let root = Context::new();
-    let mut _ds = Vec::with_capacity(3);
-    for _ in 0..3 {
-      _ds.push(
-        root
-          .on_cascade_async_default::<BenchCascadeEv, _>(|v, next| {
-            Box::pin(async move {
-              let r = next().await?;
-              Ok(r.wrapping_add(*v))
-            })
-          })
-          .unwrap(),
-      );
-    }
-    let payload = Arc::new(1u64);
-    let ns = median_ns(ROUNDS, 30_000, || {
-      rt.block_on(async {
-        let mut sum = 0u64;
-        for _ in 0..30_000u64 {
-          let r = root.cascade_async::<BenchCascadeEv, _>(Arc::clone(&payload), || Box::pin(std::future::ready(Ok(1u64)))).await.unwrap();
-          sum = sum.wrapping_add(r);
-        }
-        black_box(sum);
-      });
-    });
-    results.push(("ev_cascade_async_3", ns));
-  }
-
-  // 11. EventBus: once register + emit + cleanup
-  {
-    let root = Context::new();
-    let ns = median_ns(ROUNDS, 5_000, || {
-      for i in 0..5_000u64 {
-        let _d = root
-          .once_default::<BenchSyncEv, _>(|v| {
-            black_box(*v);
-            Ok(())
-          })
-          .unwrap();
-        root.emit::<BenchSyncEv>(&i).unwrap();
-      }
-    });
-    results.push(("ev_once_reg_and_emit", ns));
-  }
-
-  // 12. EventBus: wildcard prefix + exact listener emit
-  {
-    let root = Context::new();
-    let _d1 = root
-      .on_default::<BenchSyncEv, _>(|v| {
-        black_box(*v);
-        Ok(())
+    let (r, payload) = (Context::new(), Arc::new(42u64));
+    let _ds: Vec<_> = (0..4)
+      .map(|_| {
+        r.on_async_default::<BenchAsyncEv, _, _>(|v| async move {
+          black_box(*v);
+          Ok(())
+        })
+        .unwrap()
       })
-      .unwrap();
-    let _d2 = root
+      .collect();
+    rec!("ev_emit_async_serial_4", 30_000, || rt.block_on(async {
+      for _ in 0..30_000u64 {
+        r.emit_async::<BenchAsyncEv>(Arc::clone(&payload)).await.unwrap();
+      }
+    }));
+  }
+  {
+    let (r, payload) = (Context::new(), Arc::new(42u64));
+    let _ds: Vec<_> = (0..8)
+      .map(|_| {
+        r.on_async_default::<BenchAsyncEv, _, _>(|v| async move {
+          black_box(*v);
+          Ok(())
+        })
+        .unwrap()
+      })
+      .collect();
+    rec!("ev_emit_async_parallel_8", 10_000, || rt.block_on(async {
+      for _ in 0..10_000u64 {
+        r.emit_async_parallel::<BenchAsyncEv>(Arc::clone(&payload), 4).await.unwrap();
+      }
+    }));
+  }
+  {
+    let r = Context::new();
+    let _d1 = r.on_mut_async_default::<BenchMutAsyncEv, _, _>(|v, c| async move { Ok((v.wrapping_add(1), c)) }).unwrap();
+    let _d2 = r.on_mut_async_default::<BenchMutAsyncEv, _, _>(|v, c| async move { Ok((v.wrapping_add(2), c)) }).unwrap();
+    let run = || {
+      rt.block_on(async {
+        let mut v = 0u64;
+        for _ in 0..30_000u64 {
+          v = r.emit_mut_async::<BenchMutAsyncEv>(v).await.unwrap().0;
+        }
+        black_box(v);
+      })
+    };
+    rec!("ev_emit_mut_async_2", 30_000, run);
+    r.on_pattern_default("r2/*", |_| Ok(())).unwrap().dispose_sync().unwrap();
+    rec!("ev_emit_mut_async_post_wild", 30_000, run);
+  }
+  {
+    let (r, payload) = (Context::new(), Arc::new(1u64));
+    let _ds: Vec<_> = (0..3).map(|_| r.on_cascade_async_default::<BenchCascadeEv, _>(|v, next| Box::pin(async move { Ok(next().await?.wrapping_add(*v)) })).unwrap()).collect();
+    rec!("ev_cascade_async_3", 30_000, || rt.block_on(async {
+      let mut sum = 0u64;
+      for _ in 0..30_000u64 {
+        sum = sum.wrapping_add(r.cascade_async::<BenchCascadeEv, _>(Arc::clone(&payload), || Box::pin(std::future::ready(Ok(1u64)))).await.unwrap());
+      }
+      black_box(sum);
+    }));
+  }
+  {
+    let r = Context::new();
+    rec!("ev_once_reg_and_emit", 5_000, || for i in 0..5_000u64 {
+      let _d = r.once_default::<BenchSyncEv, _>(noop_sync).unwrap();
+      r.emit::<BenchSyncEv>(&i).unwrap();
+    });
+  }
+  {
+    let r = Context::new();
+    let _d1 = r.on_default::<BenchSyncEv, _>(noop_sync).unwrap();
+    let _d2 = r
       .on_pattern_default("r2/*", |ev| {
         black_box(ev.name);
         Ok(())
       })
       .unwrap();
-    let ns = median_ns(ROUNDS, 200_000, || {
-      for i in 0..200_000u64 {
-        root.emit::<BenchSyncEv>(&i).unwrap();
-      }
+    rec!("ev_wildcard_prefix_emit", 200_000, || for i in 0..200_000u64 {
+      r.emit::<BenchSyncEv>(&i).unwrap();
     });
-    results.push(("ev_wildcard_prefix_emit", ns));
   }
-
-  // 13. EventBus: wildcard churn with 200 existing prefix patterns
   {
-    let root = Context::new();
-    let mut _dw = Vec::with_capacity(200);
-    for i in 0..200u32 {
-      _dw.push(root.on_pattern_default(format!("other-{i}/*"), |_| Ok(())).unwrap());
-    }
-    let _dh = root
-      .on_default::<BenchSyncEv, _>(|v| {
-        black_box(*v);
-        Ok(())
-      })
-      .unwrap();
-    let ns = median_ns(ROUNDS, 500, || {
-      for i in 0..500u64 {
-        let dw = root.on_pattern_default("r2/*", |_| Ok(())).unwrap();
-        root.emit::<BenchSyncEv>(&i).unwrap();
-        dw.dispose_sync().unwrap();
-        root.emit::<BenchSyncEv>(&i).unwrap();
-      }
+    let r = Context::new();
+    let _dw: Vec<_> = (0..200u32).map(|i| r.on_pattern_default(format!("other-{i}/*"), |_| Ok(())).unwrap()).collect();
+    let _dh = r.on_default::<BenchSyncEv, _>(noop_sync).unwrap();
+    rec!("ev_wildcard_churn_200", 500, || for i in 0..500u64 {
+      let dw = r.on_pattern_default("r2/*", |_| Ok(())).unwrap();
+      r.emit::<BenchSyncEv>(&i).unwrap();
+      dw.dispose_sync().unwrap();
+      r.emit::<BenchSyncEv>(&i).unwrap();
     });
-    results.push(("ev_wildcard_churn_200", ns));
   }
-
-  // 14. EventBus: scoped emit on child scope (scoped + global listeners)
   {
-    let root = Context::new();
-    let child = root.with_child_scope();
-    let _d1 = child
-      .on_default::<BenchSyncEv, _>(|v| {
-        black_box(*v);
-        Ok(())
-      })
-      .unwrap();
-    let _d2 = root
-      .on::<BenchSyncEv, _>(
-        |v| {
-          black_box(*v);
-          Ok(())
-        },
-        EventOptions::global(),
-      )
-      .unwrap();
-    let ns = median_ns(ROUNDS, 200_000, || {
-      for i in 0..200_000u64 {
-        child.emit::<BenchSyncEv>(&i).unwrap();
-      }
+    let r = Context::new();
+    let child = r.with_child_scope();
+    let _d1 = child.on_default::<BenchSyncEv, _>(noop_sync).unwrap();
+    let _d2 = r.on::<BenchSyncEv, _>(noop_sync, EventOptions::global()).unwrap();
+    rec!("ev_scoped_emit_child", 200_000, || for i in 0..200_000u64 {
+      child.emit::<BenchSyncEv>(&i).unwrap();
     });
-    results.push(("ev_scoped_emit_child", ns));
   }
-
-  // 15. EventBus: listener registration + dispose
   {
-    let root = Context::new();
-    let ns = median_ns(ROUNDS, 10_000, || {
-      for _ in 0..10_000u32 {
-        let d = root.on_default::<BenchSyncEv, _>(|_| Ok(())).unwrap();
-        d.dispose_sync().unwrap();
-      }
+    let r = Context::new();
+    rec!("ev_reg_and_dispose", 10_000, || for _ in 0..10_000u32 {
+      r.on_default::<BenchSyncEv, _>(|_| Ok(())).unwrap().dispose_sync().unwrap();
     });
-    results.push(("ev_reg_and_dispose", ns));
   }
-
-  // 16. EventBus: traced emit (4 listeners)
   {
-    let root = Context::new();
-    let mut _ds = Vec::with_capacity(4);
-    for _ in 0..4 {
-      _ds.push(
-        root
-          .on_default::<BenchSyncEv, _>(|v| {
-            black_box(*v);
-            Ok(())
-          })
-          .unwrap(),
-      );
-    }
-    let ns = median_ns(ROUNDS, 20_000, || {
-      for i in 0..20_000u64 {
-        let rep = root.emit_traced::<BenchSyncEv>(&i);
-        black_box(rep.called.len());
-      }
+    let r = Context::new();
+    let _ds: Vec<_> = (0..4).map(|_| r.on_default::<BenchSyncEv, _>(noop_sync).unwrap()).collect();
+    rec!("ev_traced_emit_4", 20_000, || for i in 0..20_000u64 {
+      black_box(r.emit_traced::<BenchSyncEv>(&i).called.len());
     });
-    results.push(("ev_traced_emit_4", ns));
   }
-
-  // 17-21. Service lookups (root, depth-32 child, depth-64 iso, owned, named)
   {
     let (root, iso64, leaf) = rt.block_on(async {
       let root = Context::new();
@@ -424,14 +269,8 @@ fn bench_r2_comprehensive() {
         let _ = root.provide_named(format!("filler-{i}"), Arc::new(i));
       }
       let _d = root.provide(Arc::new(BenchSvc { v: 7 })).unwrap();
-
-      let mut iso64 = root.clone();
-      for i in 0..63u32 {
-        iso64 = iso64.isolate_named(format!("iso-filler-{i}"), Some(RealmId::new()));
-      }
-      iso64 = iso64.isolate::<BenchSvc>(Some(RealmId::new()));
+      let iso64 = (0..63u32).fold(root.clone(), |c, i| c.isolate_named(format!("iso-filler-{i}"), Some(RealmId::new()))).isolate::<BenchSvc>(Some(RealmId::new()));
       let _d_iso = iso64.provide(Arc::new(BenchSvc { v: 64 })).unwrap();
-
       let mut leaf = root.clone();
       for depth in 0..32 {
         let mut comp = Component::new(|_| Ok(EffectOutput::None)).with_name(format!("Depth{depth}"));
@@ -444,469 +283,329 @@ fn bench_r2_comprehensive() {
       }
       (root, iso64, leaf)
     });
-
-    let ns_root = median_ns(ROUNDS, 500_000, || {
-      for _ in 0..500_000u64 {
-        black_box(root.with_service::<BenchSvc, _>(|s| s.v).unwrap());
-      }
+    rec!("svc_with_service_root", 500_000, || for _ in 0..500_000u64 {
+      black_box(root.with_service::<BenchSvc, _>(|s| s.v).unwrap());
     });
-    results.push(("svc_with_service_root", ns_root));
-
-    let ns_child = median_ns(ROUNDS, 500_000, || {
-      for _ in 0..500_000u64 {
-        black_box(leaf.with_service::<BenchSvc, _>(|s| s.v).unwrap());
-      }
+    rec!("svc_with_service_child_d32", 500_000, || for _ in 0..500_000u64 {
+      black_box(leaf.with_service::<BenchSvc, _>(|s| s.v).unwrap());
     });
-    results.push(("svc_with_service_child_d32", ns_child));
-
-    let ns_iso = median_ns(ROUNDS, 500_000, || {
-      for _ in 0..500_000u64 {
-        black_box(iso64.with_service::<BenchSvc, _>(|s| s.v).unwrap());
-      }
+    rec!("svc_with_service_iso64", 500_000, || for _ in 0..500_000u64 {
+      black_box(iso64.with_service::<BenchSvc, _>(|s| s.v).unwrap());
     });
-    results.push(("svc_with_service_iso64", ns_iso));
-
-    let ns_owned = median_ns(ROUNDS, 500_000, || {
-      for _ in 0..500_000u64 {
-        let s = root.service::<BenchSvc>().unwrap();
-        black_box(s.v);
-      }
+    rec!("svc_get_owned_root", 500_000, || for _ in 0..500_000u64 {
+      black_box(root.service::<BenchSvc>().unwrap().v);
     });
-    results.push(("svc_get_owned_root", ns_owned));
-
-    let ns_named = median_ns(ROUNDS, 500_000, || {
-      for _ in 0..500_000u64 {
-        black_box(root.with_service_named::<u32, _>("filler-17", |v| *v).unwrap());
-      }
+    rec!("svc_with_service_named", 500_000, || for _ in 0..500_000u64 {
+      black_box(root.with_service_named::<u32, _>("filler-17", |v| *v).unwrap());
     });
-    results.push(("svc_with_service_named", ns_named));
   }
-
-  // 22. Service bulk provide + set_named + dispose (256 services)
   {
-    let root = Context::new();
-    let ns = median_ns(ROUNDS, 256, || {
-      rt.block_on(async {
-        let mut disps = Vec::with_capacity(256);
-        for i in 0..256u32 {
-          disps.push(root.provide_named(format!("bulk-{i}"), Arc::new(i)).unwrap());
-        }
-        for i in 0..256u32 {
-          root.set_named(format!("bulk-{i}"), Arc::new(i + 1)).unwrap();
-        }
-        for d in disps {
-          d.dispose().await.unwrap();
-        }
-      });
-    });
-    results.push(("svc_bulk_provide_set_dispose", ns));
+    let r = Context::new();
+    rec!("svc_bulk_provide_set_dispose", 256, || rt.block_on(async {
+      let ds: Vec<_> = (0..256u32).map(|i| r.provide_named(format!("bulk-{i}"), Arc::new(i)).unwrap()).collect();
+      for i in 0..256u32 {
+        r.set_named(format!("bulk-{i}"), Arc::new(i + 1)).unwrap();
+      }
+      for d in ds {
+        d.dispose().await.unwrap();
+      }
+    }));
   }
-
-  // 23. Reactive dependency update (provide -> dependent active -> dispose -> pending)
   {
-    let ns = median_ns(ROUNDS, 200, || {
-      rt.block_on(async {
-        let root = Context::new();
-        let dep_fiber = root
-          .inject(Inject::of::<BenchDepSvc>(), |ctx| {
-            let v = ctx.with_service::<BenchDepSvc, _>(|s| s.v)?;
-            black_box(v);
-            Ok(EffectOutput::None)
-          })
+    rec!("svc_reactive_dep_update", 200, || rt.block_on(async {
+      let r = Context::new();
+      let f = r
+        .inject(Inject::of::<BenchDepSvc>(), |ctx| {
+          black_box(ctx.with_service::<BenchDepSvc, _>(|s| s.v)?);
+          Ok(EffectOutput::None)
+        })
+        .unwrap();
+      for i in 0..200u64 {
+        let d = r.provide(Arc::new(BenchDepSvc { v: i })).unwrap();
+        f.await_active().await.unwrap();
+        d.dispose().await.unwrap();
+        let _ = f.settle().await;
+      }
+      f.dispose().await.unwrap();
+    }));
+  }
+  {
+    let r = Context::new();
+    let _d = r.provide(Arc::new(BenchSvc { v: 1 })).unwrap();
+    rec!("ctx_extend_intercept_meta", 50_000, || for i in 0..50_000u64 {
+      let c = r.extend_with("k1", i).intercept::<BenchSvc>(10).intercept::<BenchSvc>(20);
+      black_box((*c.meta::<u64>("k1").unwrap(), c.service::<BenchSvc>().unwrap().resolve_intercept()));
+    });
+  }
+  {
+    let (r, realm) = (Context::new(), RealmId::new());
+    rec!("ctx_isolate_and_scope", 50_000, || for _ in 0..50_000u64 {
+      let c = r.isolate::<BenchSvc>(Some(realm)).with_child_scope();
+      black_box(c.clone().realm_id(BenchSvc::NAME));
+    });
+  }
+  {
+    let r = Context::new();
+    rec!("fiber_sync_mount_dispose", 200, || rt.block_on(async {
+      let fs: Vec<_> = (0..200u32).map(|i| r.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name(format!("f-{i}"))).unwrap()).collect();
+      for f in &fs {
+        f.await_active().await.unwrap();
+      }
+      for f in fs {
+        f.dispose().await.unwrap();
+      }
+    }));
+  }
+  {
+    let r = Context::new();
+    rec!("fiber_plugin_lifecycle", 200, || rt.block_on(async {
+      for i in 0..200u64 {
+        let f = r.plugin_with(BenchPlugin, i).unwrap();
+        f.await_active().await.unwrap();
+        f.dispose().await.unwrap();
+      }
+    }));
+  }
+  {
+    let r = Context::new();
+    rec!("fiber_nested_forks_d16", 100, || rt.block_on(async {
+      for _ in 0..100u32 {
+        let top = r.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name("top")).unwrap();
+        let mut cur = top.ctx();
+        for d in 0..15u32 {
+          cur = cur.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name(format!("n-{d}"))).unwrap().ctx();
+        }
+        top.dispose().await.unwrap();
+      }
+    }));
+  }
+  {
+    let r = Context::new();
+    rec!("fiber_async_lifecycle", 200, || rt.block_on(async {
+      for _ in 0..200u32 {
+        let f = r.use_component(Component::new_async(|_| async move { Ok(EffectOutput::async_fn(|| async { Ok(()) })) }).with_name("async-f")).unwrap();
+        f.await_active().await.unwrap();
+        f.dispose().await.unwrap();
+      }
+    }));
+  }
+  {
+    let (r, counter) = (Context::new(), Arc::new(AtomicU64::new(0)));
+    rec!("fiber_effect_cleanup_16", 200, || rt.block_on(async {
+      for _ in 0..200u32 {
+        let c = Arc::clone(&counter);
+        let f = r
+          .use_component(
+            Component::new(move |ctx| {
+              for _ in 0..16 {
+                let c2 = Arc::clone(&c);
+                let _ = ctx.on_dispose(move || {
+                  c2.fetch_add(1, Ordering::Relaxed);
+                  Ok(())
+                })?;
+              }
+              Ok(EffectOutput::None)
+            })
+            .with_name("eff-chain"),
+          )
           .unwrap();
-        for i in 0..200u64 {
-          let d = root.provide(Arc::new(BenchDepSvc { v: i })).unwrap();
-          dep_fiber.await_active().await.unwrap();
-          d.dispose().await.unwrap();
-          let _ = dep_fiber.settle().await;
-        }
-        dep_fiber.dispose().await.unwrap();
-      });
-    });
-    results.push(("svc_reactive_dep_update", ns));
-  }
-
-  // 24. Context: extend_with + intercept + meta + resolve_intercept
-  {
-    let root = Context::new();
-    let _d = root.provide(Arc::new(BenchSvc { v: 1 })).unwrap();
-    let ns = median_ns(ROUNDS, 50_000, || {
-      for i in 0..50_000u64 {
-        let c = root.extend_with("k1", i).intercept::<BenchSvc>(10).intercept::<BenchSvc>(20);
-        let m = c.meta::<u64>("k1").unwrap();
-        let s = c.service::<BenchSvc>().unwrap();
-        black_box((*m, s.resolve_intercept()));
+        f.dispose().await.unwrap();
       }
-    });
-    results.push(("ctx_extend_intercept_meta", ns));
-  }
-
-  // 25. Context: isolate + with_child_scope + clone
-  {
-    let root = Context::new();
-    let r = RealmId::new();
-    let ns = median_ns(ROUNDS, 50_000, || {
-      for _ in 0..50_000u64 {
-        let c = root.isolate::<BenchSvc>(Some(r)).with_child_scope();
-        let c2 = c.clone();
-        black_box(c2.realm_id(BenchSvc::NAME));
-      }
-    });
-    results.push(("ctx_isolate_and_scope", ns));
-  }
-
-  // 26. Fiber: sync mount + await_active + dispose (200 fibers)
-  {
-    let root = Context::new();
-    let ns = median_ns(ROUNDS, 200, || {
-      rt.block_on(async {
-        let mut fibers = Vec::with_capacity(200);
-        for i in 0..200u32 {
-          fibers.push(root.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name(format!("f-{i}"))).unwrap());
-        }
-        for f in &fibers {
-          f.await_active().await.unwrap();
-        }
-        for f in fibers {
-          f.dispose().await.unwrap();
-        }
-      });
-    });
-    results.push(("fiber_sync_mount_dispose", ns));
-  }
-
-  // 27. Fiber: plugin mount + await_active + dispose
-  {
-    let root = Context::new();
-    let ns = median_ns(ROUNDS, 200, || {
-      rt.block_on(async {
-        for i in 0..200u64 {
-          let f = root.plugin_with(BenchPlugin, i).unwrap();
-          f.await_active().await.unwrap();
-          f.dispose().await.unwrap();
-        }
-      });
-    });
-    results.push(("fiber_plugin_lifecycle", ns));
-  }
-
-  // 28. Fiber: nested forks depth-16 mount + cascade dispose
-  {
-    let root = Context::new();
-    let ns = median_ns(ROUNDS, 100, || {
-      rt.block_on(async {
-        for _ in 0..100u32 {
-          let top = root.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name("top")).unwrap();
-          let mut cur = top.ctx();
-          for d in 0..15u32 {
-            let f = cur.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name(format!("n-{d}"))).unwrap();
-            cur = f.ctx();
-          }
-          top.dispose().await.unwrap();
-        }
-      });
-    });
-    results.push(("fiber_nested_forks_d16", ns));
-  }
-
-  // 29. Fiber: async component mount + async disposer cleanup
-  {
-    let root = Context::new();
-    let ns = median_ns(ROUNDS, 200, || {
-      rt.block_on(async {
-        for _ in 0..200u32 {
-          let f = root.use_component(Component::new_async(|_| async move { Ok(EffectOutput::async_fn(|| async { Ok(()) })) }).with_name("async-f")).unwrap();
-          f.await_active().await.unwrap();
-          f.dispose().await.unwrap();
-        }
-      });
-    });
-    results.push(("fiber_async_lifecycle", ns));
-  }
-
-  // 30. Fiber: effect cleanup chain (16 sync disposers per fiber)
-  {
-    let root = Context::new();
-    let counter = Arc::new(AtomicU64::new(0));
-    let ns = median_ns(ROUNDS, 200, || {
-      rt.block_on(async {
-        for _ in 0..200u32 {
-          let c = Arc::clone(&counter);
-          let f = root
-            .use_component(
-              Component::new(move |ctx| {
-                for _ in 0..16 {
-                  let c2 = Arc::clone(&c);
-                  let _ = ctx.on_dispose(move || {
-                    c2.fetch_add(1, Ordering::Relaxed);
-                    Ok(())
-                  })?;
-                }
-                Ok(EffectOutput::None)
-              })
-              .with_name("eff-chain"),
-            )
-            .unwrap();
-          f.dispose().await.unwrap();
-        }
-      });
-    });
+    }));
     black_box(counter.load(Ordering::Relaxed));
-    results.push(("fiber_effect_cleanup_16", ns));
   }
-
-  // 31. Reflect: Inject builder chain
-  {
-    let ns = median_ns(ROUNDS, 50_000, || {
-      for _ in 0..50_000u32 {
-        let inj = Inject::empty().require::<BenchSvc>().optional::<BenchDepSvc>().with_name("extra-a").optional_name("extra-b");
-        black_box(inj.contains("extra-a"));
+  rec!("reflect_inject_builder", 50_000, || for _ in 0..50_000u32 {
+    black_box(Inject::empty().require::<BenchSvc>().optional::<BenchDepSvc>().with_name("extra-a").optional_name("extra-b").contains("extra-a"));
+  });
+  rec!("utils_lru_cache_ops", 100_000, || {
+    let mut lru = LruCache::with_capacity(64);
+    for i in 0..100_000u64 {
+      let k = i & 127;
+      if lru.get(&k).is_none() {
+        lru.insert(k, i);
       }
-    });
-    results.push(("reflect_inject_builder", ns));
-  }
-
-  // 32. Utils: LruCache insert + get + eviction
-  {
-    let ns = median_ns(ROUNDS, 100_000, || {
-      let mut lru = LruCache::with_capacity(64);
-      for i in 0..100_000u64 {
-        let k = i & 127;
-        if lru.get(&k).is_none() {
-          lru.insert(k, i);
-        }
-      }
-      black_box(lru.len());
-    });
-    results.push(("utils_lru_cache_ops", ns));
-  }
+    }
+    black_box(lru.len());
+  });
 
   eprintln!("\n=== R2 COMPREHENSIVE BENCHMARK MEDIANS (ns/op) ===");
-  for (name, ns) in &results {
+  for (name, ns) in &res {
     eprintln!("  {name:<30} {ns:10.2} ns/op");
   }
 }
-
-cordis_core::event_key!(BenchWildExactEv => "app/click", u64);
-cordis_core::event_key!(BenchWildOnlyEv => "app/hover", u64);
 
 #[test]
 #[ignore = "wildcard dispatch and O(1) disposal release benchmark harness"]
 fn bench_wildcard_and_disposal() {
   let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-  const ROUNDS: usize = 5;
-  let mut results: Vec<(&'static str, f64, &'static str)> = Vec::new();
+  const R: usize = 5;
+  let mut res: Vec<(&'static str, f64, &'static str)> = Vec::new();
+  let noop_sync = |v: &u64| {
+    black_box(*v);
+    Ok(())
+  };
+  let noop_wild = |ev: &cordis_core::WildcardEvent<'_>| {
+    black_box(ev.name);
+    Ok(())
+  };
 
-  // 1. Zero-wildcard exact emit
   {
-    let root = Context::new();
-    let _d = root
-      .on_default::<BenchWildExactEv, _>(|v| {
-        black_box(*v);
-        Ok(())
-      })
-      .unwrap();
-    let ns = median_ns(ROUNDS, 500_000, || {
-      for i in 0..500_000u64 {
-        root.emit::<BenchWildExactEv>(&i).unwrap();
-      }
-    });
-    results.push(("exact_emit_no_wildcard", ns, "ns/op"));
+    let r = Context::new();
+    let _d = r.on_default::<BenchWildExactEv, _>(noop_sync).unwrap();
+    res.push((
+      "exact_emit_no_wildcard",
+      median_ns(R, 500_000, || {
+        for i in 0..500_000u64 {
+          r.emit::<BenchWildExactEv>(&i).unwrap();
+        }
+      }),
+      "ns/op",
+    ));
+  }
+  {
+    let r = Context::new();
+    let _d = r.on_default::<BenchWildExactEv, _>(noop_sync).unwrap();
+    let _w = r.on_pattern_default("audit/**", |_| Ok(())).unwrap();
+    res.push((
+      "exact_emit_unrelated_wild",
+      median_ns(R, 500_000, || {
+        for i in 0..500_000u64 {
+          r.emit::<BenchWildExactEv>(&i).unwrap();
+        }
+      }),
+      "ns/op",
+    ));
+  }
+  {
+    let r = Context::new();
+    let _d = r.on_default::<BenchWildExactEv, _>(noop_sync).unwrap();
+    let _w = r.on_pattern_default("app/*", noop_wild).unwrap();
+    res.push((
+      "exact_emit_matching_wild",
+      median_ns(R, 200_000, || {
+        for i in 0..200_000u64 {
+          r.emit::<BenchWildExactEv>(&i).unwrap();
+        }
+      }),
+      "ns/op",
+    ));
+  }
+  {
+    let r = Context::new();
+    let _w = r.on_pattern_default("app/*", noop_wild).unwrap();
+    res.push((
+      "wild_only_1_pattern",
+      median_ns(R, 200_000, || {
+        for i in 0..200_000u64 {
+          r.emit::<BenchWildOnlyEv>(&i).unwrap();
+        }
+      }),
+      "ns/op",
+    ));
+  }
+  {
+    let r = Context::new();
+    let _w1 = r.on_pattern_default("app/*", noop_wild).unwrap();
+    let _w2 = r.on_any_default(noop_wild).unwrap();
+    res.push((
+      "wild_only_2_patterns",
+      median_ns(R, 200_000, || {
+        for i in 0..200_000u64 {
+          r.emit::<BenchWildOnlyEv>(&i).unwrap();
+        }
+      }),
+      "ns/op",
+    ));
   }
 
-  // 2. Exact emit with 1 unrelated wildcard
-  {
-    let root = Context::new();
-    let _d = root
-      .on_default::<BenchWildExactEv, _>(|v| {
-        black_box(*v);
-        Ok(())
-      })
-      .unwrap();
-    let _w = root.on_pattern_default("audit/**", |_| Ok(())).unwrap();
-    let ns = median_ns(ROUNDS, 500_000, || {
-      for i in 0..500_000u64 {
-        root.emit::<BenchWildExactEv>(&i).unwrap();
-      }
-    });
-    results.push(("exact_emit_unrelated_wild", ns, "ns/op"));
-  }
-
-  // 3. Exact emit with 1 matching wildcard
-  {
-    let root = Context::new();
-    let _d = root
-      .on_default::<BenchWildExactEv, _>(|v| {
-        black_box(*v);
-        Ok(())
-      })
-      .unwrap();
-    let _w = root
-      .on_pattern_default("app/*", |ev| {
-        black_box(ev.name);
-        Ok(())
-      })
-      .unwrap();
-    let ns = median_ns(ROUNDS, 200_000, || {
-      for i in 0..200_000u64 {
-        root.emit::<BenchWildExactEv>(&i).unwrap();
-      }
-    });
-    results.push(("exact_emit_matching_wild", ns, "ns/op"));
-  }
-
-  // 4. Wildcard-only 1-pattern emit
-  {
-    let root = Context::new();
-    let _w = root
-      .on_pattern_default("app/*", |ev| {
-        black_box(ev.name);
-        Ok(())
-      })
-      .unwrap();
-    let ns = median_ns(ROUNDS, 200_000, || {
-      for i in 0..200_000u64 {
-        root.emit::<BenchWildOnlyEv>(&i).unwrap();
-      }
-    });
-    results.push(("wild_only_1_pattern", ns, "ns/op"));
-  }
-
-  // 5. Wildcard-only 2-pattern emit
-  {
-    let root = Context::new();
-    let _w1 = root
-      .on_pattern_default("app/*", |ev| {
-        black_box(ev.name);
-        Ok(())
-      })
-      .unwrap();
-    let _w2 = root
-      .on_any_default(|ev| {
-        black_box(ev.name);
-        Ok(())
-      })
-      .unwrap();
-    let ns = median_ns(ROUNDS, 200_000, || {
-      for i in 0..200_000u64 {
-        root.emit::<BenchWildOnlyEv>(&i).unwrap();
-      }
-    });
-    results.push(("wild_only_2_patterns", ns, "ns/op"));
-  }
-
-  // 6. Plugin lifecycle latency (100 plugins registering a shared event listener, mount + dispose)
-  {
-    let ns = median_ns(ROUNDS, 1, || {
+  res.push((
+    "plugin_lifecycle_100_shared",
+    median_ns(R, 1, || {
       rt.block_on(async {
-        let root = Context::new();
-        let mut fibers = Vec::with_capacity(100);
-        for i in 0..100u32 {
-          let f = root
-            .use_component(
-              Component::new(|ctx| {
-                let _ = ctx.on_default::<BenchWildExactEv, _>(|v| {
-                  black_box(*v);
-                  Ok(())
-                })?;
+        let r = Context::new();
+        let fs: Vec<_> = (0..100u32)
+          .map(|i| {
+            r.use_component(
+              Component::new(move |ctx| {
+                let _ = ctx.on_default::<BenchWildExactEv, _>(noop_sync)?;
                 Ok(EffectOutput::None)
               })
               .with_name(format!("plug-{i}")),
             )
-            .unwrap();
-          fibers.push(f);
-        }
-        for f in &fibers {
+            .unwrap()
+          })
+          .collect();
+        for f in &fs {
           f.await_active().await.unwrap();
         }
-        for f in fibers {
+        for f in fs {
           f.dispose().await.unwrap();
         }
-      });
-    });
-    results.push(("plugin_lifecycle_100_shared", ns / 1_000_000.0, "ms"));
-  }
+      })
+    }) / 1_000_000.0,
+    "ms",
+  ));
 
-  // 7. 500-fiber exact listener disposal (after warming snapshot)
-  {
-    let ns = median_ns(ROUNDS, 1, || {
-      let root = Context::new();
-      let mut disps = Vec::with_capacity(500);
-      for _ in 0..500 {
-        disps.push(root.on_default::<BenchWildExactEv, _>(|_| Ok(())).unwrap());
-      }
-      root.emit::<BenchWildExactEv>(&1).unwrap();
+  res.push((
+    "exact_500_setup_and_dispose",
+    median_ns(R, 1, || {
+      let r = Context::new();
+      let ds: Vec<_> = (0..500).map(|_| r.on_default::<BenchWildExactEv, _>(|_| Ok(())).unwrap()).collect();
+      r.emit::<BenchWildExactEv>(&1).unwrap();
       let t = Instant::now();
-      for d in disps {
+      for d in ds {
         d.dispose_sync().unwrap();
       }
       black_box(t.elapsed());
-    });
-    results.push(("exact_500_setup_and_dispose", ns / 1_000_000.0, "ms"));
-  }
+    }) / 1_000_000.0,
+    "ms",
+  ));
 
-  // 7b. 500-fiber exact disposal only
-  {
-    let mut samples = Vec::with_capacity(ROUNDS);
-    for _ in 0..=ROUNDS {
-      let root = Context::new();
-      let mut disps = Vec::with_capacity(500);
-      for _ in 0..500 {
-        disps.push(root.on_default::<BenchWildExactEv, _>(|_| Ok(())).unwrap());
-      }
-      root.emit::<BenchWildExactEv>(&1).unwrap();
+  res.push((
+    "exact_500_dispose_only",
+    median_ms(R, || {
+      let r = Context::new();
+      let ds: Vec<_> = (0..500).map(|_| r.on_default::<BenchWildExactEv, _>(|_| Ok(())).unwrap()).collect();
+      r.emit::<BenchWildExactEv>(&1).unwrap();
       let t = Instant::now();
-      for d in disps {
+      for d in ds {
         d.dispose_sync().unwrap();
       }
-      samples.push(t.elapsed().as_nanos() as f64 / 1_000_000.0);
-    }
-    samples.remove(0);
-    samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    results.push(("exact_500_dispose_only", samples[ROUNDS / 2], "ms"));
-  }
+      t.elapsed().as_nanos() as f64 / 1_000_000.0
+    }),
+    "ms",
+  ));
 
-  // 8. 500-fiber wildcard disposal only
-  {
-    let mut samples = Vec::with_capacity(ROUNDS);
-    for _ in 0..=ROUNDS {
-      let root = Context::new();
-      let mut disps = Vec::with_capacity(500);
-      for i in 0..500 {
-        disps.push(root.on_pattern_default(format!("svc-{i}/*"), |_| Ok(())).unwrap());
-      }
-      root.emit::<BenchWildOnlyEv>(&1).unwrap();
+  res.push((
+    "wild_500_dispose_only",
+    median_ms(R, || {
+      let r = Context::new();
+      let ds: Vec<_> = (0..500).map(|i| r.on_pattern_default(format!("svc-{i}/*"), |_| Ok(())).unwrap()).collect();
+      r.emit::<BenchWildOnlyEv>(&1).unwrap();
       let t = Instant::now();
-      for d in disps {
+      for d in ds {
         d.dispose_sync().unwrap();
       }
-      samples.push(t.elapsed().as_nanos() as f64 / 1_000_000.0);
-    }
-    samples.remove(0);
-    samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    results.push(("wild_500_dispose_only", samples[ROUNDS / 2], "ms"));
-  }
+      t.elapsed().as_nanos() as f64 / 1_000_000.0
+    }),
+    "ms",
+  ));
 
-  // 9. 2,000 distinct wildcard registrations
-  {
-    let mut samples = Vec::with_capacity(ROUNDS);
-    for _ in 0..=ROUNDS {
-      let root = Context::new();
+  res.push((
+    "wild_2000_distinct_reg",
+    median_ms(R, || {
+      let r = Context::new();
       let t = Instant::now();
-      let mut disps = Vec::with_capacity(2_000);
-      for i in 0..2_000 {
-        disps.push(root.on_pattern_default(format!("ns-{i}/*"), |_| Ok(())).unwrap());
-      }
-      samples.push(t.elapsed().as_nanos() as f64 / 1_000_000.0);
-      black_box(disps.len());
-    }
-    samples.remove(0);
-    samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    results.push(("wild_2000_distinct_reg", samples[ROUNDS / 2], "ms"));
-  }
+      let ds: Vec<_> = (0..2_000).map(|i| r.on_pattern_default(format!("ns-{i}/*"), |_| Ok(())).unwrap()).collect();
+      let ms = t.elapsed().as_nanos() as f64 / 1_000_000.0;
+      black_box(ds.len());
+      ms
+    }),
+    "ms",
+  ));
 
   eprintln!("\n=== WILDCARD & DISPOSAL BENCHMARK MEDIANS ===");
-  for (name, val, unit) in &results {
+  for (name, val, unit) in &res {
     eprintln!("  {name:<30} {val:10.3} {unit}");
   }
 }
