@@ -321,3 +321,138 @@ fn bench_timer_hot_paths() {
     println!("{label:<42} {:>10.2} ms     (median of {SAMPLES})", median_ms);
   }
 }
+
+#[test]
+#[ignore = "performance benchmark; run with cargo test --release -p cordis-timer --test perf_bench -- --ignored --nocapture"]
+fn bench_contention_and_dispatch() {
+  let timer = TimerService;
+
+  // 1. 1T vs 8T concurrent schedule + cancel on multi-thread runtime.
+  let mt_rt = tokio::runtime::Builder::new_multi_thread().worker_threads(8).enable_all().build().unwrap();
+  let (ns_1t, ns_8t) = mt_rt.block_on(async {
+    let root = Context::new();
+    let _sentinel = timer.after_in(&root, Duration::from_secs(86_400), async {});
+    const OPS_PER_TASK: usize = 20_000;
+    const SAMPLES: usize = 5;
+
+    let run_tasks = |tasks: usize| {
+      let root = root.clone();
+      async move {
+        let mut samples = Vec::with_capacity(SAMPLES);
+        for _ in 0..SAMPLES {
+          let barrier = Arc::new(tokio::sync::Barrier::new(tasks));
+          let mut joins = Vec::with_capacity(tasks);
+          let start = Instant::now();
+          for _ in 0..tasks {
+            let root = root.clone();
+            let barrier = Arc::clone(&barrier);
+            joins.push(tokio::spawn(async move {
+              barrier.wait().await;
+              let t0 = Instant::now();
+              for _ in 0..OPS_PER_TASK {
+                let h = timer.after_in(&root, Duration::from_secs(60), async {});
+                black_box(h.id());
+                h.cancel();
+              }
+              t0.elapsed()
+            }));
+          }
+          let mut max_dur = Duration::ZERO;
+          for j in joins {
+            let d = j.await.unwrap();
+            if d > max_dur {
+              max_dur = d;
+            }
+          }
+          let _ = start;
+          samples.push(max_dur.as_nanos() as f64 / OPS_PER_TASK as f64);
+        }
+        samples.sort_by(f64::total_cmp);
+        samples[SAMPLES / 2]
+      }
+    };
+
+    let t1 = run_tasks(1).await;
+    let t8 = run_tasks(8).await;
+    println!("{:<42} {:>10.1} ns/op  (median of {SAMPLES} x {OPS_PER_TASK})", "concurrent_schedule_cancel_1T", t1);
+    println!("{:<42} {:>10.1} ns/op  (median of {SAMPLES} x {OPS_PER_TASK}/task)", "concurrent_schedule_cancel_8T", t8);
+    println!("  -> 8T / 1T per-op latency ratio: {:.2}x", t8 / t1);
+    root.fiber().dispose().await.unwrap();
+    (t1, t8)
+  });
+  let _ = (ns_1t, ns_8t);
+
+  // 2. Repeating timer burst throughput (200 Every(1ms) timers x 50 ticks = 10,000 firings).
+  {
+    let burst_rt = tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build().unwrap();
+    const JOBS: usize = 200;
+    const TICKS_PER_JOB: usize = 50;
+    const TOTAL: usize = JOBS * TICKS_PER_JOB;
+    const SAMPLES: usize = 7;
+    let mut times = Vec::with_capacity(SAMPLES);
+    burst_rt.block_on(async {
+      let root = Context::new();
+      for s in 0..=SAMPLES {
+        let fired = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(Notify::new());
+        let mut handles = Vec::with_capacity(JOBS);
+        let start = Instant::now();
+        for _ in 0..JOBS {
+          let f = Arc::clone(&fired);
+          let d = Arc::clone(&done);
+          handles.push(
+            timer
+              .schedule_in(&root, TimerSchedule::Every(Duration::from_millis(1)), JobOptions::new().with_max_runs(TICKS_PER_JOB as u64), move || {
+                let f = Arc::clone(&f);
+                let d = Arc::clone(&d);
+                async move {
+                  if f.fetch_add(1, Ordering::Relaxed) + 1 == TOTAL {
+                    d.notify_one();
+                  }
+                }
+              })
+              .unwrap(),
+          );
+        }
+        for _ in 0..TICKS_PER_JOB {
+          tokio::time::advance(Duration::from_millis(1)).await;
+          tokio::task::yield_now().await;
+        }
+        tokio::time::timeout(Duration::from_secs(30), done.notified()).await.expect("timed out waiting for repeating burst");
+        let elapsed = start.elapsed();
+        for h in handles {
+          h.cancel();
+        }
+        if s > 0 {
+          times.push(elapsed);
+        }
+      }
+      root.fiber().dispose().await.unwrap();
+    });
+    times.sort_unstable();
+    let med = times[SAMPLES / 2];
+    let fps = TOTAL as f64 / med.as_secs_f64();
+    println!("{:<42} {:>10.2} ms     ({:.0} firings/s, median of {SAMPLES})", "repeating_burst_10k_firings", med.as_secs_f64() * 1_000.0, fps);
+  }
+
+  // 3. jobs_in & jobs_in_group with 2,000 active timers.
+  {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+      let root = Context::new();
+      let handles: Vec<_> = (0..2_000).map(|_| timer.schedule_in(&root, TimerSchedule::After(Duration::from_secs(3600)), JobOptions::new().with_group("g"), || async {}).unwrap()).collect();
+      let _ = bench_median("jobs_in() 2,000 active", 9, 500, || {
+        let list = timer.jobs_in(&root);
+        black_box(list.len());
+      });
+      let _ = bench_median("jobs_in_group() 2,000 active", 9, 500, || {
+        let list = timer.jobs_in_group("g");
+        black_box(list.len());
+      });
+      for h in handles {
+        h.cancel();
+      }
+      root.fiber().dispose().await.unwrap();
+    });
+  }
+}
