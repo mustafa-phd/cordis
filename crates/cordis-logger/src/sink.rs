@@ -312,7 +312,7 @@ mod backend {
   use std::cell::Cell;
   use std::io::{self, BufWriter, Write};
   use std::sync::atomic::{AtomicU64, AtomicUsize};
-  use std::sync::{Condvar, OnceLock, mpsc as std_mpsc};
+  use std::sync::{Condvar, LazyLock, OnceLock, mpsc as std_mpsc};
   use std::thread;
   use std::time::{Duration, Instant};
 
@@ -963,14 +963,11 @@ mod backend {
     dead: Vec<u32>,
     next_gen: u32,
   }
-  static STDIO_SLOTS: OnceLock<Mutex<SlotRegistry>> = OnceLock::new();
+  static STDIO_SLOTS: LazyLock<Mutex<SlotRegistry>> = LazyLock::new(|| Mutex::new(SlotRegistry { slots: Vec::new(), free: Vec::new(), dead: Vec::new(), next_gen: 1 }));
   static STDIO_SLOTS_DIRTY: AtomicBool = AtomicBool::new(false);
 
-  fn stdio_slots() -> &'static Mutex<SlotRegistry> {
-    STDIO_SLOTS.get_or_init(|| Mutex::new(SlotRegistry { slots: Vec::new(), free: Vec::new(), dead: Vec::new(), next_gen: 1 }))
-  }
   fn register_stdio_slot(slot: Arc<ErrorSlot>) -> u64 {
-    let mut reg = lock(stdio_slots());
+    let mut reg = lock(&STDIO_SLOTS);
     let slot_gen = reg.next_gen;
     reg.next_gen = reg.next_gen.wrapping_add(1).max(1);
     let idx = if let Some(idx) = reg.free.pop() {
@@ -985,7 +982,7 @@ mod backend {
   }
   fn unregister_stdio_slot(key: u64) {
     let (idx, slot_gen) = (key as u32, (key >> 32) as u32);
-    let mut reg = lock(stdio_slots());
+    let mut reg = lock(&STDIO_SLOTS);
     if let Some(entry) = reg.slots.get_mut(idx as usize)
       && entry.as_ref().is_some_and(|(g, _)| *g == slot_gen)
     {
@@ -998,7 +995,7 @@ mod backend {
   #[cold]
   fn lookup_stdio_slot(key: u64) -> Option<(u32, Arc<ErrorSlot>)> {
     let (idx, slot_gen) = (key as u32 as usize, (key >> 32) as u32);
-    lock(stdio_slots()).slots.get(idx).and_then(Option::as_ref).filter(|(g, _)| *g == slot_gen).map(|(g, s)| (*g, Arc::clone(s)))
+    lock(&STDIO_SLOTS).slots.get(idx).and_then(Option::as_ref).filter(|(g, _)| *g == slot_gen).map(|(g, s)| (*g, Arc::clone(s)))
   }
 
   pub(super) struct ConsoleSink {
@@ -1062,7 +1059,7 @@ mod backend {
     }
     #[cold]
     fn reap_dead_slots(&mut self) {
-      let dead = std::mem::take(&mut lock(stdio_slots()).dead);
+      let dead = std::mem::take(&mut lock(&STDIO_SLOTS).dead);
       for idx in dead {
         if let Some(entry) = self.slots.get_mut(idx as usize)
           && entry.as_ref().is_some_and(|(_, _, p)| *p == 0)
@@ -1073,22 +1070,27 @@ mod backend {
     }
   }
 
-  static STDIO_WORKER: OnceLock<Result<WorkerHandle<u64>, String>> = OnceLock::new();
+  static STDIO_WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+  static STDIO_WORKER: LazyLock<Result<WorkerHandle<u64>, String>> = LazyLock::new(|| {
+    STDIO_WORKER_STARTED.store(true, Ordering::Release);
+    WorkerHandle::spawn_sink(
+      "cordis-console-0",
+      DEFAULT_QUEUE_CAPACITY,
+      DEFAULT_QUEUE_MAX_BYTES,
+      |_, _, _| (0, u64::MAX),
+      ConsoleSink::stdio(),
+      |sink, payload, encoded, err_gen, key| {
+        let (_, is_stderr, buf) = payload.parts(encoded);
+        sink.write_raw(buf, is_stderr, key, err_gen);
+      },
+      |sink, _| sink.flush_dirty(),
+    )
+  });
   fn stdio_worker() -> &'static Result<WorkerHandle<u64>, String> {
-    STDIO_WORKER.get_or_init(|| {
-      WorkerHandle::spawn_sink(
-        "cordis-console-0",
-        DEFAULT_QUEUE_CAPACITY,
-        DEFAULT_QUEUE_MAX_BYTES,
-        |_, _, _| (0, u64::MAX),
-        ConsoleSink::stdio(),
-        |sink, payload, encoded, err_gen, key| {
-          let (_, is_stderr, buf) = payload.parts(encoded);
-          sink.write_raw(buf, is_stderr, key, err_gen);
-        },
-        |sink, _| sink.flush_dirty(),
-      )
-    })
+    &STDIO_WORKER
+  }
+  fn stdio_worker_if_started() -> Option<&'static WorkerHandle<u64>> {
+    STDIO_WORKER_STARTED.load(Ordering::Acquire).then(|| STDIO_WORKER.as_ref().ok()).flatten()
   }
 
   pub(crate) struct LazyWorker<S> {
@@ -1261,7 +1263,7 @@ mod backend {
       match self {
         Self::Shared { state, .. } => {
           if (state.load(Ordering::Acquire) & STATE_WROTE) != 0
-            && let Some(Ok(w)) = STDIO_WORKER.get()
+            && let Some(w) = stdio_worker_if_started()
           {
             w.flush_blocking();
           }
@@ -1273,7 +1275,7 @@ mod backend {
       match self {
         Self::Shared { state, slot_key, .. } => {
           let prev = state.fetch_or(STATE_CLOSED, Ordering::SeqCst);
-          if let Some(Ok(w)) = STDIO_WORKER.get() {
+          if let Some(w) = stdio_worker_if_started() {
             w.wake_full_waiters();
             if (prev & STATE_WROTE) != 0 {
               w.flush_blocking();

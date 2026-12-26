@@ -5,7 +5,7 @@ use std::hash::BuildHasher as _;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
@@ -21,15 +21,15 @@ const fn splitmix64(mut x: u64) -> u64 {
 }
 
 fn next_nonzero_u64() -> u64 {
-  static SEED: OnceLock<u64> = OnceLock::new();
-  static COUNTER: AtomicU64 = AtomicU64::new(1);
-  let seed = *SEED.get_or_init(|| {
+  static SEED: LazyLock<u64> = LazyLock::new(|| {
     #[cfg(not(target_arch = "wasm32"))]
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
     #[cfg(target_arch = "wasm32")]
     let now = cordis_core::now_epoch_ms();
     RandomState::new().hash_one(now) ^ now.rotate_left(17)
   });
+  static COUNTER: AtomicU64 = AtomicU64::new(1);
+  let seed = *SEED;
   let raw = splitmix64(seed.wrapping_add(COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
   if raw == 0 { 1 } else { raw }
 }
@@ -58,6 +58,9 @@ impl SpanContext {
   }
 
   pub fn child(&self) -> Self {
+    if !self.is_valid() {
+      return Self::generate();
+    }
     let mut sid = next_nonzero_u64().to_be_bytes();
     if sid == self.span_id {
       sid = next_nonzero_u64().to_be_bytes();
@@ -126,18 +129,22 @@ thread_local! {
 
 #[inline]
 pub(crate) fn current_span_context() -> Option<SpanContext> {
-  CURRENT_SPAN.try_with(|slot| slot.active.get().then(|| slot.ctx.get())).ok().flatten()
+  CURRENT_SPAN.try_with(|slot| slot.active.get().then(|| slot.ctx.get()).filter(SpanContext::is_valid)).ok().flatten()
 }
 
 /// Panic-safe RAII guard restoring the previous thread-local span on drop.
 pub struct SpanGuard {
   prev: Option<SpanContext>,
+  active: bool,
   _not_send_sync: PhantomData<Rc<()>>,
 }
 
 impl Drop for SpanGuard {
   #[inline]
   fn drop(&mut self) {
+    if !self.active {
+      return;
+    }
     let _ = CURRENT_SPAN.try_with(|slot| match self.prev {
       Some(ctx) => {
         slot.ctx.set(ctx);
@@ -204,6 +211,9 @@ impl Span {
 
   #[inline]
   pub fn enter(&self) -> SpanGuard {
+    if !self.context.is_valid() {
+      return SpanGuard { prev: None, active: false, _not_send_sync: PhantomData };
+    }
     let prev = CURRENT_SPAN
       .try_with(|slot| {
         let prev = slot.active.get().then(|| slot.ctx.get());
@@ -213,7 +223,7 @@ impl Span {
       })
       .ok()
       .flatten();
-    SpanGuard { prev, _not_send_sync: PhantomData }
+    SpanGuard { prev, active: true, _not_send_sync: PhantomData }
   }
 
   #[inline]

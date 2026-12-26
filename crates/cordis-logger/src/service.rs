@@ -55,8 +55,8 @@ fn alloc_message<F: FnOnce(&mut Bindings)>(
 ) -> (Arc<Message>, usize) {
   let (sn, ts, kind, level) = meta;
   let (trace_id, span_id, trace_flags) = match span {
-    Some(ctx) => (Some(ctx.trace_id()), Some(ctx.span_id()), ctx.trace_flags()),
-    None => (None, None, 0),
+    Some(ctx) if ctx.is_valid() => (Some(ctx.trace_id()), Some(ctx.span_id()), ctx.trace_flags()),
+    _ => (None, None, 0),
   };
   #[cfg(not(target_arch = "wasm32"))]
   let (pooled, shard) = LOCAL
