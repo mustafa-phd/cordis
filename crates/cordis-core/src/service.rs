@@ -425,15 +425,18 @@ impl ServiceRegistryInner {
   #[inline(always)]
   fn lookup_tls_shard(&self, name_hash: u64, tid: TypeId, iso_id: u64, adm: Option<(u64, u64, &Fiber)>) -> Option<(usize, RealmId)> {
     let tls_idx = svc_tls_idx(self.id, name_hash, iso_id);
-    SVC_TLS_CACHE.with(|c| {
-      let slot = c[tls_idx].get();
-      let base_ok = slot.reg_id == self.id && slot.iso_id == iso_id && slot.tid == tid;
-      let adm_ok = match adm {
-        None => true,
-        Some((fid, ep_tag, fiber)) => slot.adm_fiber_id == fid && slot.adm_ep_tag == ep_tag && (!slot.need_active() || fiber.is_active_or_unloading()),
-      };
-      (base_ok && adm_ok).then_some((slot.shard_idx(), slot.realm))
-    })
+    SVC_TLS_CACHE
+      .try_with(|c| {
+        let slot = c[tls_idx].get();
+        let base_ok = slot.reg_id == self.id && slot.iso_id == iso_id && slot.tid == tid;
+        let adm_ok = match adm {
+          None => true,
+          Some((fid, ep_tag, fiber)) => slot.adm_fiber_id == fid && slot.adm_ep_tag == ep_tag && (!slot.need_active() || fiber.is_active_or_unloading()),
+        };
+        (base_ok && adm_ok).then_some((slot.shard_idx(), slot.realm))
+      })
+      .ok()
+      .flatten()
   }
   #[inline(always)]
   fn fast_typed_slot<S: Service>(&self, ctx: &Context) -> Option<(usize, TypeId, RealmId)> {

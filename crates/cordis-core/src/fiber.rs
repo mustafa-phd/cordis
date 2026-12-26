@@ -41,13 +41,18 @@ type UpdateHookFn = Arc<dyn Fn(AnyArc, AsyncNext<()>) -> BoxFuture<'static, Resu
 thread_local! { static LOCAL_APPLY_STACK: std::cell::RefCell<Vec<Fiber>> = const { std::cell::RefCell::new(Vec::new()) }; }
 
 fn in_active_apply(fiber: &Fiber) -> bool {
-  LOCAL_APPLY_STACK.with(|s| s.borrow().iter().any(|cur| fiber.is_ancestor_of(cur)))
+  LOCAL_APPLY_STACK.try_with(|s| s.borrow().iter().any(|cur| fiber.is_ancestor_of(cur))).unwrap_or(false)
+}
+fn push_active_apply(fiber: &Fiber) -> DropGuard<impl FnOnce()> {
+  let pushed = LOCAL_APPLY_STACK.try_with(|s| s.borrow_mut().push(fiber.clone())).is_ok();
+  DropGuard(pushed.then_some(|| {
+    let _ = LOCAL_APPLY_STACK.try_with(|s| drop(s.borrow_mut().pop()));
+  }))
 }
 async fn scope_active_apply<F: Future>(fiber: &Fiber, fut: F) -> F::Output {
   let mut fut = std::pin::pin!(fut);
   futures_util::future::poll_fn(|cx| {
-    LOCAL_APPLY_STACK.with(|s| s.borrow_mut().push(fiber.clone()));
-    let _g = DropGuard(Some(|| LOCAL_APPLY_STACK.with(|s| drop(s.borrow_mut().pop()))));
+    let _g = push_active_apply(fiber);
     fut.as_mut().poll(cx)
   })
   .await
@@ -251,7 +256,7 @@ impl EffectEntry {
       Some(InternalDisposer::ChildFiber(child)) => {
         match mode {
           SyncMode::Defer(deferred) => {
-            if !child.try_dispose_sync_into(false, true, deferred) {
+            if !child.try_dispose_sync_into(false, true) {
               deferred.push(child);
             }
           }
@@ -951,8 +956,7 @@ impl Fiber {
     let run_gen = run_ctx.generation();
     let res = match &rt.executor {
       ComponentExecutor::Sync(f) => {
-        LOCAL_APPLY_STACK.with(|s| s.borrow_mut().push(self.clone()));
-        let _g = DropGuard(Some(|| LOCAL_APPLY_STACK.with(|s| drop(s.borrow_mut().pop()))));
+        let _g = push_active_apply(self);
         catch_sync("component apply", || f(run_ctx, config))
       }
       ComponentExecutor::Async(_) => return self.finish_mount_async(run_ctx, config, rt, run_gen),
@@ -966,8 +970,7 @@ impl Fiber {
     let ComponentExecutor::Async(exec) = &rt.executor else {
       return;
     };
-    LOCAL_APPLY_STACK.with(|s| s.borrow_mut().push(self.clone()));
-    let _g = DropGuard(Some(|| LOCAL_APPLY_STACK.with(|s| drop(s.borrow_mut().pop()))));
+    let _g = push_active_apply(self);
     let mut fut = match catch_sync("component apply", || Ok(exec(run_ctx, config))) {
       Ok(fut) => fut,
       Err(e) => {
@@ -1377,26 +1380,11 @@ impl Fiber {
   pub fn dispose(&self) -> impl Future<Output = Result<(), CoreError>> + Send + 'static {
     let fiber = self.clone();
     async move {
-      if !fiber.is_root() {
-        let mut deferred = Vec::new();
-        if fiber.try_dispose_sync_into(true, false, &mut deferred) {
-          if deferred.is_empty() {
-            return Ok(());
-          }
-          return Self::dispose_deferred_async(deferred).await;
-        }
+      if !fiber.is_root() && fiber.try_dispose_sync_into(true, false) {
+        return Ok(());
       }
       fiber.dispose_async_slow().await
     }
-  }
-  #[cold]
-  fn dispose_deferred_async(deferred: Vec<Fiber>) -> BoxFuture<'static, Result<(), CoreError>> {
-    Box::pin(async move {
-      for child in deferred {
-        child.mark_disposed_and_cleanup().await;
-      }
-      Ok(())
-    })
   }
   #[cold]
   fn dispose_async_slow(self) -> BoxFuture<'static, Result<(), CoreError>> {
@@ -1482,7 +1470,7 @@ impl Fiber {
     }
     d.disposables.iter().all(|(_, e)| e.can_dispose_sync_tree(depth + 1))
   }
-  fn try_dispose_sync_into(&self, detach_parent: bool, prechecked: bool, deferred: &mut Vec<Fiber>) -> bool {
+  fn try_dispose_sync_into(&self, detach_parent: bool, prechecked: bool) -> bool {
     let (parent_disp, signal, tasks_cancel, mut disposables, deps, fast_cleanup) = {
       let mut d = write(&self.inner.data);
       if d.state == FiberState::Disposed {
@@ -1516,9 +1504,30 @@ impl Fiber {
       return true;
     }
     signal.into_iter().for_each(|s| s.trigger(None));
-    let mut mode = SyncMode::Defer(deferred);
+    let mut deferred = Vec::new();
+    let mut mode = SyncMode::Defer(&mut deferred);
     while let Some(entry) = disposables.pop_back() {
       self.report_if_err(entry.dispose_owned_sync(&mut mode));
+    }
+    if !deferred.is_empty() {
+      if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        self.inner.root.runtime.enter_work();
+        let fiber = self.clone();
+        let guard = DropGuard(Some(move || {
+          fiber.complete_disposed(true);
+          fiber.inner.root.runtime.exit_work();
+        }));
+        handle.spawn(async move {
+          let _guard = guard;
+          for child in deferred {
+            child.mark_disposed_and_cleanup().await;
+          }
+        });
+        return false;
+      }
+      for child in deferred {
+        child.dispose_sync_fallback();
+      }
     }
     self.complete_disposed(true);
     true
@@ -1658,14 +1667,8 @@ impl Fiber {
     })
   }
   async fn mark_disposed_and_cleanup(&self) {
-    if !self.is_root() {
-      let mut deferred = Vec::new();
-      if self.try_dispose_sync_into(false, false, &mut deferred) {
-        for child in deferred {
-          Box::pin(child.mark_disposed_and_cleanup()).await;
-        }
-        return;
-      }
+    if !self.is_root() && self.try_dispose_sync_into(false, false) {
+      return;
     }
     let (in_apply, mut signal) = (in_active_apply(self), None);
     self.poke_and_notify(|d| {
@@ -1878,8 +1881,7 @@ impl Fiber {
     let res = match &rt.executor {
       ComponentExecutor::Sync(f) => {
         let f = Arc::clone(f);
-        LOCAL_APPLY_STACK.with(|s| s.borrow_mut().push(self.clone()));
-        let _g = DropGuard(Some(|| LOCAL_APPLY_STACK.with(|s| drop(s.borrow_mut().pop()))));
+        let _g = push_active_apply(self);
         catch_sync("component apply", move || f(run_ctx, config))
       }
       ComponentExecutor::Async(exec) => {
