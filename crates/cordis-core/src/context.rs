@@ -50,20 +50,13 @@ impl Default for RootState {
 }
 impl RootState {
   #[inline]
-  const fn adm_stripe_idx_hashed(name_hash: u64) -> usize {
-    ((name_hash ^ (name_hash >> 32)) as usize) & (ADM_EPOCH_STRIPES - 1)
+  const fn adm_stripe_idx_hashed(h: u64) -> usize {
+    ((h ^ (h >> 32)) as usize) & (ADM_EPOCH_STRIPES - 1)
   }
-  #[inline]
-  pub(super) fn adm_epochs(&self, name_hash: u64) -> (u64, u64) {
-    (self.adm_struct_epoch.load(Ordering::Acquire), self.adm_stripes[Self::adm_stripe_idx_hashed(name_hash)].load(Ordering::Acquire))
-  }
-  #[inline]
-  pub(super) fn bump_adm_service_hashed(&self, name_hash: u64) {
-    self.adm_stripes[Self::adm_stripe_idx_hashed(name_hash)].fetch_add(1, Ordering::Release);
-  }
-  #[inline]
-  pub(super) fn bump_adm_structural(&self) {
-    self.adm_struct_epoch.fetch_add(1, Ordering::Release);
+  getters! { |s|
+    pub(super) fn adm_epochs(&self, h: u64) -> (u64, u64) => (s.adm_struct_epoch.load(Ordering::Acquire), s.adm_stripes[Self::adm_stripe_idx_hashed(h)].load(Ordering::Acquire));
+    pub(super) fn bump_adm_service_hashed(&self, h: u64) -> () => { s.adm_stripes[Self::adm_stripe_idx_hashed(h)].fetch_add(1, Ordering::Release); };
+    pub(super) fn bump_adm_structural(&self) -> () => { s.adm_struct_epoch.fetch_add(1, Ordering::Release); };
   }
 }
 
@@ -195,9 +188,7 @@ impl Context {
   #[inline]
   pub(super) fn set_child_fiber(&self, fiber: Fiber, generation: u64) -> Self {
     self.map_inner(|i| {
-      if i.root_fiber.is_none() {
-        i.root_fiber = Some(i.fiber.clone());
-      }
+      i.root_fiber.get_or_insert_with(|| i.fiber.clone());
       (i.fiber, i.generation, i.is_root) = (fiber, generation, false);
     })
   }
@@ -214,8 +205,7 @@ impl Context {
     pub(super) fn realm_and_version(&self, name: &str) -> (RealmId, u64) => s.inner.isolate_named.get(name).copied().unwrap_or((RealmId::SHARED, 0));
     pub fn realm_id(&self, name: &str) -> RealmId => s.realm_and_version(name).0;
     pub fn root(&self) -> Context => {
-      let rf = s.inner.root.root_fiber.get().and_then(Weak::upgrade).map(|inner| Fiber { inner })
-        .unwrap_or_else(|| s.inner.root_fiber.clone().unwrap_or_else(|| s.inner.fiber.clone()));
+      let rf = s.inner.root.root_fiber.get().and_then(Weak::upgrade).map(|inner| Fiber { inner }).unwrap_or_else(|| s.inner.root_fiber.clone().unwrap_or_else(|| s.inner.fiber.clone()));
       Self::root_with_fiber(Arc::clone(&s.inner.root), rf)
     };
     pub fn fiber(&self) -> &Fiber => &s.inner.fiber;
@@ -224,28 +214,13 @@ impl Context {
     pub fn ptr_eq(&self, other: &Context) -> bool => Arc::ptr_eq(&s.inner, &other.inner);
     pub fn spawn(&self, fut: BoxFuture<'static, ()>) -> () => s.inner.fiber.spawn(fut);
     pub fn extend(&self) -> Context => s.map_inner(|_| {});
-  }
-  pub fn extend_with<T: Any + Send + Sync + 'static>(&self, key: impl AsRef<str>, value: T) -> Context {
-    let k = InlineStr::from_str(key.as_ref());
-    self.map_inner(|i| i.meta.insert(k, Arc::new(value)))
-  }
-  pub fn isolate<S: Service>(&self, realm: Option<RealmId>) -> Context {
-    self.isolate_cow(Cow::Borrowed(S::NAME), realm)
-  }
-  pub fn isolate_named(&self, name: impl Into<String>, realm: Option<RealmId>) -> Context {
-    self.isolate_cow(Cow::Owned(name.into()), realm)
-  }
-  pub fn intercept<S: Service>(&self, metadata: S::Metadata) -> Context {
-    self.map_inner(|i| i.push_intercept(Cow::Borrowed(S::NAME), Arc::new(metadata)))
-  }
-  pub fn effect<F: FnOnce() -> Result<EffectOutput, CoreError>>(&self, setup: F, label: Option<&str>) -> Result<Disposable, CoreError> {
-    self.fiber().effect_in_context(self, setup, label)
-  }
-  pub fn on_dispose<F: FnOnce() -> Result<(), CoreError> + Send + 'static>(&self, f: F) -> Result<Disposable, CoreError> {
-    self.fiber().effect_sync_dispose(self, f)
-  }
-  pub fn meta<T: Any + Send + Sync + 'static>(&self, key: &str) -> Option<Arc<T>> {
-    self.inner.meta.get(key).and_then(|v| Arc::clone(v).downcast::<T>().ok())
+    pub fn extend_with[T: Any + Send + Sync + 'static](&self, key: impl AsRef<str>, value: T) -> Context => s.map_inner(|i| i.meta.insert(InlineStr::from_str(key.as_ref()), Arc::new(value)));
+    pub fn isolate[S: Service](&self, realm: Option<RealmId>) -> Context => s.isolate_cow(Cow::Borrowed(S::NAME), realm);
+    pub fn isolate_named(&self, name: impl Into<String>, realm: Option<RealmId>) -> Context => s.isolate_cow(Cow::Owned(name.into()), realm);
+    pub fn intercept[S: Service](&self, metadata: S::Metadata) -> Context => s.map_inner(|i| i.push_intercept(Cow::Borrowed(S::NAME), Arc::new(metadata)));
+    pub fn effect[F: FnOnce() -> Result<EffectOutput, CoreError>](&self, setup: F, label: Option<&str>) -> Result<Disposable, CoreError> => s.fiber().effect_in_context(s, setup, label);
+    pub fn on_dispose[F: FnOnce() -> Result<(), CoreError> + Send + 'static](&self, f: F) -> Result<Disposable, CoreError> => s.fiber().effect_sync_dispose(s, f);
+    pub fn meta[T: Any + Send + Sync + 'static](&self, key: &str) -> Option<Arc<T>> => s.inner.meta.get(key).and_then(|v| Arc::clone(v).downcast::<T>().ok());
   }
   pub async fn tick(&self) {
     self.inner.root.runtime.tick().await;
@@ -256,61 +231,38 @@ impl Context {
   #[inline]
   pub(super) fn with_intercepts<M: Clone + Send + Sync + 'static, R>(&self, name: &str, leading: Option<M>, f: impl FnOnce(&[M]) -> R) -> R {
     let Some(head) = self.inner.intercepts.get(name) else {
-      return match leading {
-        Some(lead) => f(&[lead]),
-        None => f(&[]),
-      };
+      return f(leading.as_slice());
     };
-    let Some(parent) = head.parent.as_deref() else {
+    if head.parent.is_none() {
       return match (leading, head.value.downcast_ref::<M>()) {
         (None, Some(m)) => f(std::slice::from_ref(m)),
         (Some(lead), Some(m)) => f(&[lead, m.clone()]),
         (Some(lead), None) => f(&[lead]),
         (None, None) => f(&[]),
       };
-    };
-    if parent.parent.is_none()
-      && let (Some(p), Some(h)) = (parent.value.downcast_ref::<M>(), head.value.downcast_ref::<M>())
-    {
-      return match leading {
-        None => f(&[p.clone(), h.clone()]),
-        Some(lead) => f(&[lead, p.clone(), h.clone()]),
-      };
     }
-    let mut vals = Vec::with_capacity(head.depth + usize::from(leading.is_some()));
-    let mut cur = Some(head.as_ref());
+    let (mut vals, mut cur) = (Vec::with_capacity(head.depth + usize::from(leading.is_some())), Some(head.as_ref()));
     while let Some(node) = cur {
-      if let Some(m) = node.value.downcast_ref::<M>() {
-        vals.push(m.clone());
-      }
+      vals.extend(node.value.downcast_ref::<M>().cloned());
       cur = node.parent.as_deref();
     }
-    if let Some(lead) = leading {
-      vals.push(lead);
-    }
+    vals.extend(leading);
     vals.reverse();
     f(&vals)
   }
-  pub fn isolate_named_batch<I: IntoIterator<Item = (N, Option<RealmId>)>, N: Into<String>>(&self, entries: I) -> Context {
+  fn map_batch<I: IntoIterator>(&self, entries: I, f: impl FnOnce(&mut ContextInner, std::iter::Peekable<I::IntoIter>)) -> Context {
     let mut it = entries.into_iter().peekable();
-    if it.peek().is_none() {
-      return self.clone();
-    }
-    self.map_inner(|i| {
-      let mut last_ver = i.isolate_id;
+    if it.peek().is_none() { self.clone() } else { self.map_inner(|i| f(i, it)) }
+  }
+  pub fn isolate_named_batch<I: IntoIterator<Item = (N, Option<RealmId>)>, N: Into<String>>(&self, entries: I) -> Context {
+    self.map_batch(entries, |i, it| {
       it.for_each(|(n, r)| {
-        let ver = NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed);
-        last_ver = ver;
-        i.isolate_named.insert(Cow::Owned(n.into()), (r.unwrap_or_default(), ver));
-      });
-      i.isolate_id = last_ver;
+        i.isolate_id = NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed);
+        i.isolate_named.insert(Cow::Owned(n.into()), (r.unwrap_or_default(), i.isolate_id));
+      })
     })
   }
   pub fn intercept_named_batch<I: IntoIterator<Item = (N, AnyArc)>, N: Into<String>>(&self, entries: I) -> Context {
-    let mut it = entries.into_iter().peekable();
-    if it.peek().is_none() {
-      return self.clone();
-    }
-    self.map_inner(|i| it.for_each(|(n, value)| i.push_intercept(Cow::Owned(n.into()), value)))
+    self.map_batch(entries, |i, it| it.for_each(|(n, value)| i.push_intercept(Cow::Owned(n.into()), value)))
   }
 }

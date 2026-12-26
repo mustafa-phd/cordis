@@ -44,22 +44,9 @@ pub(super) struct ProviderIndex {
   pub(super) fibers: FastMap<u64, Weak<FiberInner>>,
 }
 impl ProviderIndex {
-  pub(super) fn add(&mut self, fiber: &Fiber, service: &str) {
-    *self.by_service.entry(service.to_owned()).or_default().entry(fiber.id()).or_insert(0) += 1;
-    self.fibers.entry(fiber.id()).or_insert_with(|| Arc::downgrade(&fiber.inner));
-  }
-  pub(super) fn remove(&mut self, fiber_id: u64, service: &str) {
-    if self.by_service.get_mut(service).is_some_and(|b| {
-      if b.get_mut(&fiber_id).is_some_and(|c| {
-        *c -= 1;
-        *c == 0
-      }) {
-        b.remove(&fiber_id);
-      }
-      b.is_empty()
-    }) {
-      self.by_service.remove(service);
-    }
+  mut_methods! { |s|
+    pub(super) fn add(&mut self, fiber: &Fiber, service: &str) => { *s.by_service.entry(service.to_owned()).or_default().entry(fiber.id()).or_insert(0) += 1; s.fibers.entry(fiber.id()).or_insert_with(|| Arc::downgrade(&fiber.inner)); };
+    pub(super) fn remove(&mut self, fiber_id: u64, service: &str) => if s.by_service.get_mut(service).is_some_and(|b| { if b.get_mut(&fiber_id).is_some_and(|c| { *c -= 1; *c == 0 }) { b.remove(&fiber_id); } b.is_empty() }) { s.by_service.remove(service); };
   }
 }
 
@@ -73,17 +60,15 @@ struct CycleDfs<'a, 'b> {
   visited: FastSet<u64>,
 }
 impl<'a, 'b> CycleDfs<'a, 'b> {
-  fn new(reg: &'a ComponentRegistryInner, start_id: u64, overrides: &'a FastMap<u64, OverrideSpec<'b>>, overlay: &'a FastMap<String, Vec<u64>>) -> Self {
-    Self { reg, start_id, overrides, overlay, live: FastMap::default(), path: vec![start_id], visited: FastSet::from_iter([start_id]) }
-  }
   fn visit(&mut self, cur_id: u64) -> Option<Vec<String>> {
     let owned_inject: Arc<Inject>;
-    let (ctx, inject): (Context, &Inject) = if let Some(ov) = self.overrides.get(&cur_id) {
-      (ov.ctx.clone(), ov.inject)
-    } else {
-      let f = self.live.get(&cur_id)?;
-      owned_inject = Arc::clone(&read(&f.inner.data).inject);
-      (f.ctx(), &owned_inject)
+    let (ctx, inject) = match self.overrides.get(&cur_id) {
+      Some(ov) => (ov.ctx.clone(), ov.inject),
+      None => {
+        let f = self.live.get(&cur_id)?;
+        owned_inject = Arc::clone(&read(&f.inner.data).inject);
+        (f.ctx(), &*owned_inject)
+      }
     };
     for dep in inject.required_names() {
       let realm = ctx.realm_id(dep);
@@ -91,12 +76,9 @@ impl<'a, 'b> CycleDfs<'a, 'b> {
       {
         let idx = read(&self.reg.providers);
         for fid in idx.by_service.get(dep).into_iter().flat_map(|b| b.keys()).filter(|fid| !self.overrides.contains_key(fid)) {
-          if let Some(inner) = idx.fibers.get(fid).and_then(Weak::upgrade) {
-            let fiber = Fiber { inner };
-            if fiber.provides_in_realm(dep, realm) {
-              self.live.entry(*fid).or_insert(fiber);
-              next_ids.push(*fid);
-            }
+          if let Some(fiber) = idx.fibers.get(fid).and_then(Weak::upgrade).map(|inner| Fiber { inner }).filter(|f| f.provides_in_realm(dep, realm)) {
+            self.live.entry(*fid).or_insert(fiber);
+            next_ids.push(*fid);
           }
         }
       }
@@ -150,36 +132,18 @@ macro_rules! fwd_inject {
   (name: $($m:ident => $im:ident),+ $(,)?) => { $(pub fn $m(mut self, name: impl AsRef<str>) -> Self { self.inject = self.inject.$im(name); self })+ };
 }
 impl Component {
-  fn from_comp_executor(executor: ComponentExecutor) -> Self {
-    Self { id: NEXT_COMPONENT_ID.fetch_add(1, Ordering::Relaxed), name: None, inject: Inject::empty(), provide: Vec::new(), executor }
+  fns! {
+    fn from_comp_executor(executor: ComponentExecutor) -> Self => Self { id: NEXT_COMPONENT_ID.fetch_add(1, Ordering::Relaxed), name: None, inject: Inject::empty(), provide: Vec::new(), executor };
+    pub fn from_executor(executor: ExecutorFn) -> Self => Self::from_comp_executor(ComponentExecutor::Async(executor));
+    pub fn new[F: Fn(Context) -> Result<EffectOutput, CoreError> + Send + Sync + 'static](f: F) -> Self => Self::from_comp_executor(ComponentExecutor::Sync(Arc::new(move |ctx, _| f(ctx))));
+    pub fn new_async[F: Fn(Context) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<EffectOutput, CoreError>> + Send + 'static](f: F) -> Self => { let f = Arc::new(f); Self::from_executor(Arc::new(move |ctx, _| Box::pin(f(ctx)))) };
+    pub fn with_config[C: Any + Send + Sync + 'static, F: Fn(Context, Arc<C>) -> Result<EffectOutput, CoreError> + Send + Sync + 'static](f: F) -> Self => Self::from_comp_executor(ComponentExecutor::Sync(Arc::new(move |ctx, cfg| f(ctx.clone(), downcast_cfg::<C>(&ctx.fiber().name(), cfg)?))));
+    pub fn with_config_async[C: Any + Send + Sync + 'static, F: Fn(Context, Arc<C>) -> BoxFuture<'static, Result<EffectOutput, CoreError>> + Send + Sync + 'static](f: F) -> Self => Self::from_executor(Arc::new(move |ctx, cfg| match downcast_cfg::<C>(&ctx.fiber().name(), cfg) { Ok(typed) => f(ctx, typed), Err(e) => Box::pin(ready(Err(e))) }));
+    pub fn from_plugin[P: Plugin](plugin: P) -> Self => { let (inject, provide, plugin) = (plugin.inject(), plugin.provide(), Arc::new(plugin)); Self::with_config_async::<P::Config, _>(move |ctx, cfg| plugin.apply_async(ctx, cfg)).with_name(P::NAME).with_inject(inject).with_provide(provide) };
   }
-  pub fn from_executor(executor: ExecutorFn) -> Self {
-    Self::from_comp_executor(ComponentExecutor::Async(executor))
-  }
-  pub fn new<F: Fn(Context) -> Result<EffectOutput, CoreError> + Send + Sync + 'static>(f: F) -> Self {
-    Self::from_comp_executor(ComponentExecutor::Sync(Arc::new(move |ctx, _| f(ctx))))
-  }
-  pub fn new_async<F: Fn(Context) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<EffectOutput, CoreError>> + Send + 'static>(f: F) -> Self {
-    let f = Arc::new(f);
-    Self::from_executor(Arc::new(move |ctx, _| Box::pin(f(ctx))))
-  }
-  pub fn with_config<C: Any + Send + Sync + 'static, F: Fn(Context, Arc<C>) -> Result<EffectOutput, CoreError> + Send + Sync + 'static>(f: F) -> Self {
-    Self::from_comp_executor(ComponentExecutor::Sync(Arc::new(move |ctx, cfg| {
-      let typed = downcast_cfg::<C>(&ctx.fiber().name(), cfg)?;
-      f(ctx, typed)
-    })))
-  }
-  pub fn with_config_async<C: Any + Send + Sync + 'static, F: Fn(Context, Arc<C>) -> BoxFuture<'static, Result<EffectOutput, CoreError>> + Send + Sync + 'static>(f: F) -> Self {
-    Self::from_executor(Arc::new(move |ctx, cfg| match downcast_cfg::<C>(&ctx.fiber().name(), cfg) {
-      Ok(typed) => f(ctx, typed),
-      Err(e) => Box::pin(ready(Err(e))),
-    }))
-  }
-  pub const fn id(&self) -> u64 {
-    self.id
-  }
-  pub fn inject_deps(&self) -> &Inject {
-    &self.inject
+  getters! { |s|
+    pub fn id(&self) -> u64 => s.id;
+    pub fn inject_deps(&self) -> &Inject => &s.inject;
   }
   pub fn with_name(mut self, name: impl Into<String>) -> Self {
     self.name = Some(Arc::from(name.into()));
@@ -199,10 +163,6 @@ impl Component {
     }
     self
   }
-  pub fn from_plugin<P: Plugin>(plugin: P) -> Self {
-    let (inject, provide, plugin) = (plugin.inject(), plugin.provide(), Arc::new(plugin));
-    Self::with_config_async::<P::Config, _>(move |ctx, cfg| plugin.apply_async(ctx, cfg)).with_name(P::NAME).with_inject(inject).with_provide(provide)
-  }
   fwd_inject!(svc: require, optional);
   fwd_inject!(meta: require_meta, optional_meta);
   fwd_inject!(name: require_name => with_name, optional_name => optional_name);
@@ -216,49 +176,23 @@ enum FiberSet {
   Many(Chain<Fiber>, FastMap<u64, Key>),
 }
 impl FiberSet {
-  #[inline]
-  fn is_empty(&self) -> bool {
-    matches!(self, Self::Empty) || matches!(self, Self::Many(c, _) if c.is_empty())
+  getters! { |s|
+    fn is_empty(&self) -> bool => matches!(s, Self::Empty) || matches!(s, Self::Many(c, _) if c.is_empty());
+    fn to_vec(&self) -> Vec<Fiber> => match s { Self::Empty => Vec::new(), Self::One(f) => vec![f.clone()], Self::Many(c, _) => c.iter().map(|(_, f)| f.clone()).collect() };
   }
-  fn to_vec(&self) -> Vec<Fiber> {
-    match self {
-      Self::Empty => Vec::new(),
-      Self::One(f) => vec![f.clone()],
-      Self::Many(c, _) => c.iter().map(|(_, f)| f.clone()).collect(),
-    }
-  }
-  fn add(&mut self, fiber: Fiber) {
-    match self {
-      Self::Empty => *self = Self::One(fiber),
+  mut_methods! { |s|
+    fn add(&mut self, fiber: Fiber) => match s {
+      Self::Empty => *s = Self::One(fiber),
       Self::One(e) if e.id() == fiber.id() => {}
-      Self::One(_) => {
-        let Self::One(e) = std::mem::replace(self, Self::Empty) else { unreachable!() };
-        let (mut c, mut m) = (Chain::new(), FastMap::default());
-        m.insert(e.id(), c.push_back(e));
-        m.insert(fiber.id(), c.push_back(fiber));
-        *self = Self::Many(c, m);
-      }
+      Self::One(_) => { let Self::One(e) = std::mem::replace(s, Self::Empty) else { unreachable!() }; let (mut c, mut m) = (Chain::new(), FastMap::default()); m.insert(e.id(), c.push_back(e)); m.insert(fiber.id(), c.push_back(fiber)); *s = Self::Many(c, m); }
       Self::Many(c, m) => _ = m.entry(fiber.id()).or_insert_with(|| c.push_back(fiber)),
-    }
-  }
-  fn remove(&mut self, fiber_id: u64) -> bool {
-    match self {
+    };
+    fn remove(&mut self, fiber_id: u64) -> bool => match s {
       Self::Empty => true,
-      Self::One(e) if e.id() == fiber_id => {
-        *self = Self::Empty;
-        true
-      }
+      Self::One(e) if e.id() == fiber_id => { *s = Self::Empty; true }
       Self::One(_) => false,
-      Self::Many(c, m) => {
-        if let Some(k) = m.remove(&fiber_id) {
-          c.remove(k);
-        }
-        c.is_empty() && {
-          *self = Self::Empty;
-          true
-        }
-      }
-    }
+      Self::Many(c, m) => { if let Some(k) = m.remove(&fiber_id) { c.remove(k); } c.is_empty() && { *s = Self::Empty; true } }
+    };
   }
 }
 
@@ -271,21 +205,11 @@ pub(super) struct ComponentRuntime {
   fibers: RwLock<FiberSet>,
 }
 impl ComponentRuntime {
-  fn from_component(c: &Component) -> Arc<Self> {
-    Self::from_owned(c.id, c.name.clone(), c.provide.clone(), c.executor.clone())
-  }
-  fn from_owned(id: u64, name: Option<Arc<str>>, provide: Vec<String>, executor: ComponentExecutor) -> Arc<Self> {
-    let provide_set = if provide.is_empty() { FastSet::default() } else { provide.iter().cloned().collect() };
-    Arc::new(Self { id, name, provide_set, provide, executor, fibers: RwLock::new(FiberSet::Empty) })
-  }
-  fn fibers(&self) -> Vec<Fiber> {
-    read(&self.fibers).to_vec()
-  }
-  pub(super) fn add_fiber(&self, fiber: Fiber) {
-    write(&self.fibers).add(fiber);
-  }
-  pub(super) fn remove_fiber(&self, fiber_id: u64) -> bool {
-    write(&self.fibers).remove(fiber_id)
+  fns! { fn from_owned(id: u64, name: Option<Arc<str>>, provide: Vec<String>, executor: ComponentExecutor) -> Arc<Self> => Arc::new(Self { id, name, provide_set: provide.iter().cloned().collect(), provide, executor, fibers: RwLock::new(FiberSet::Empty) }); }
+  getters! { |s|
+    fn fibers(&self) -> Vec<Fiber> => read(&s.fibers).to_vec();
+    pub(super) fn add_fiber(&self, fiber: Fiber) -> () => write(&s.fibers).add(fiber);
+    pub(super) fn remove_fiber(&self, fiber_id: u64) -> bool => write(&s.fibers).remove(fiber_id);
   }
 }
 
@@ -331,66 +255,19 @@ pub(super) struct ComponentRegistryInner {
   pub(super) providers: RwLock<ProviderIndex>,
 }
 impl ComponentRegistryInner {
-  fn get_or_insert_runtime_owned(&self, id: u64, name: Option<Arc<str>>, provide: Vec<String>, executor: ComponentExecutor) -> Arc<ComponentRuntime> {
-    let mut rts = write(&self.runtimes);
-    Arc::clone(rts.entry(id).or_insert_with(|| ComponentRuntime::from_owned(id, name, provide, executor)))
-  }
-  fn resolve_alias(&self, c: Component) -> Component {
-    if self.alias_count.load(Ordering::Acquire) == 0 {
-      c
-    } else {
-      let a = read(&self.aliases);
-      let tid = a.ids.get(&c.id).copied().unwrap_or(c.id);
-      a.targets.get(&tid).cloned().unwrap_or(c)
-    }
-  }
-  fn resolve_alias_id(&self, id: u64) -> u64 {
-    if self.alias_count.load(Ordering::Acquire) == 0 { id } else { read(&self.aliases).ids.get(&id).copied().unwrap_or(id) }
-  }
-  pub(super) fn remove_if_drained(&self, rt: &Arc<ComponentRuntime>) {
-    if read(&rt.fibers).is_empty() {
-      self.prune_runtime_if_empty(rt.id, Some(rt));
-    }
-  }
-  fn check_cycles(&self, start_ids: &[u64], overrides: &FastMap<u64, OverrideSpec<'_>>, overlay: &FastMap<String, Vec<u64>>) -> Result<(), CoreError> {
-    for &start_id in start_ids {
-      let spec = &overrides[&start_id];
-      if spec.inject.has_required()
-        && !spec.provide.is_empty()
-        && let Some(cycle) = CycleDfs::new(self, start_id, overrides, overlay).visit(start_id)
-      {
-        return Err(CoreError::CircularDependency { component: Some(spec.name.clone()), cycle });
-      }
-    }
-    Ok(())
-  }
-  pub(super) fn detect_cycle_for(&self, id: u64, name: &str, ctx: &Context, inject: &Inject, provide: &[(String, RealmId)]) -> Result<(), CoreError> {
-    if !inject.has_required() || provide.is_empty() {
-      return Ok(());
-    }
-    let mut overlay: FastMap<String, Vec<u64>> = FastMap::default();
-    provide.iter().for_each(|(svc, _)| overlay.entry(svc.clone()).or_default().push(id));
-    self.check_cycles(&[id], &FastMap::from_iter([(id, OverrideSpec { name: name.to_owned(), ctx: ctx.clone(), inject, provide: provide.to_vec() })]), &overlay)
-  }
-  pub(super) fn prune_runtime_if_empty(&self, id: u64, expected: Option<&Arc<ComponentRuntime>>) {
-    let dropped = {
-      let mut rts = write(&self.runtimes);
-      if !rts.get(&id).is_some_and(|cur| expected.is_none_or(|e| Arc::ptr_eq(cur, e)) && read(&cur.fibers).is_empty()) {
-        return;
-      }
-      let old_rt = rts.remove(&id);
-      let old_comp = (self.alias_count.load(Ordering::Acquire) != 0).then(|| {
-        let mut a = write(&self.aliases);
-        let old = a.targets.remove(&id);
-        if let Some(srcs) = a.rev.remove(&id) {
-          srcs.into_iter().for_each(|src| _ = a.ids.remove(&src));
-        }
-        self.alias_count.store(a.targets.len(), Ordering::Release);
-        old
-      });
-      (old_comp, old_rt)
+  getters! { |s|
+    fn resolve_alias(&self, c: Component) -> Component => if s.alias_count.load(Ordering::Acquire) == 0 { c } else { let a = read(&s.aliases); a.targets.get(a.ids.get(&c.id).unwrap_or(&c.id)).cloned().unwrap_or(c) };
+    fn resolve_alias_id(&self, id: u64) -> u64 => if s.alias_count.load(Ordering::Acquire) == 0 { id } else { read(&s.aliases).ids.get(&id).copied().unwrap_or(id) };
+    pub(super) fn remove_if_drained(&self, rt: &Arc<ComponentRuntime>) => if read(&rt.fibers).is_empty() { s.prune_runtime_if_empty(rt.id, Some(rt)); };
+    fn check_cycles(&self, start_ids: &[u64], overrides: &FastMap<u64, OverrideSpec<'_>>, overlay: &FastMap<String, Vec<u64>>) -> Result<(), CoreError> => {
+      for &start_id in start_ids { let spec = &overrides[&start_id]; if spec.inject.has_required() && !spec.provide.is_empty() && let Some(cycle) = (CycleDfs { reg: s, start_id, overrides, overlay, live: FastMap::default(), path: vec![start_id], visited: FastSet::from_iter([start_id]) }).visit(start_id) { return Err(CoreError::CircularDependency { component: Some(spec.name.clone()), cycle }); } }
+      Ok(())
     };
-    drop(dropped);
+    pub(super) fn detect_cycle_for(&self, id: u64, name: &str, ctx: &Context, inject: &Inject, provide: &[(String, RealmId)]) -> Result<(), CoreError> => if !inject.has_required() || provide.is_empty() { Ok(()) } else { let mut ov: FastMap<String, Vec<u64>> = FastMap::default(); provide.iter().for_each(|(svc, _)| ov.entry(svc.clone()).or_default().push(id)); s.check_cycles(&[id], &FastMap::from_iter([(id, OverrideSpec { name: name.to_owned(), ctx: ctx.clone(), inject, provide: provide.to_vec() })]), &ov) };
+    pub(super) fn prune_runtime_if_empty(&self, id: u64, expected: Option<&Arc<ComponentRuntime>>) => {
+      let dropped = { let mut rts = write(&s.runtimes); if !rts.get(&id).is_some_and(|cur| expected.is_none_or(|e| Arc::ptr_eq(cur, e)) && read(&cur.fibers).is_empty()) { return; } let old_rt = rts.remove(&id); let old_comp = (s.alias_count.load(Ordering::Acquire) != 0).then(|| { let mut a = write(&s.aliases); let old = a.targets.remove(&id); if let Some(srcs) = a.rev.remove(&id) { srcs.into_iter().for_each(|src| _ = a.ids.remove(&src)); } s.alias_count.store(a.targets.len(), Ordering::Release); old }); (old_comp, old_rt) };
+      drop(dropped);
+    };
   }
 }
 
@@ -398,21 +275,10 @@ impl Context {
   getters! { |s|
     pub fn use_component(&self, component: Component) -> Result<Fiber, CoreError> => s.use_component_with(component, unit_arc(), FiberOptions::default());
     pub fn replace(&self, old: &Component, new_comp: Component) -> Vec<Fiber> => s.try_replace(old, new_comp).unwrap_or_default();
-  }
-  pub fn plugin<P: Plugin>(&self, plugin: P) -> Result<Fiber, CoreError>
-  where
-    P::Config: Default,
-  {
-    self.plugin_with(plugin, P::Config::default())
-  }
-  pub fn plugin_with<P: Plugin>(&self, plugin: P, config: P::Config) -> Result<Fiber, CoreError> {
-    self.plugin_with_options(plugin, config, FiberOptions::default())
-  }
-  pub fn plugin_with_options<P: Plugin>(&self, plugin: P, config: P::Config, options: FiberOptions) -> Result<Fiber, CoreError> {
-    self.use_component_with(Component::from_plugin(plugin), into_any_arc(config), options)
-  }
-  pub fn inject<F: Fn(Context) -> Result<EffectOutput, CoreError> + Send + Sync + 'static>(&self, deps: impl Into<Inject>, cb: F) -> Result<Fiber, CoreError> {
-    self.use_component(Component::new(cb).with_inject(deps))
+    pub fn plugin[P: Plugin](&self, plugin: P) -> Result<Fiber, CoreError> where [P::Config: Default] => s.plugin_with(plugin, P::Config::default());
+    pub fn plugin_with[P: Plugin](&self, plugin: P, config: P::Config) -> Result<Fiber, CoreError> => s.plugin_with_options(plugin, config, FiberOptions::default());
+    pub fn plugin_with_options[P: Plugin](&self, plugin: P, config: P::Config, options: FiberOptions) -> Result<Fiber, CoreError> => s.use_component_with(Component::from_plugin(plugin), into_any_arc(config), options);
+    pub fn inject[F: Fn(Context) -> Result<EffectOutput, CoreError> + Send + Sync + 'static](&self, deps: impl Into<Inject>, cb: F) -> Result<Fiber, CoreError> => s.use_component(Component::new(cb).with_inject(deps));
   }
   pub fn try_replace(&self, old: &Component, new_comp: Component) -> Result<Vec<Fiber>, CoreError> {
     let (comps, old_id) = (&self.inner.root.components, self.inner.root.components.resolve_alias_id(old.id));
@@ -435,15 +301,16 @@ impl Context {
     replaced_ids.sort_unstable();
     comps.check_cycles(&replaced_ids, &overrides, &overlay)?;
     let same_id = old_id == new_comp.id;
+    let mk_rt = |c: &Component| ComponentRuntime::from_owned(c.id, c.name.clone(), c.provide.clone(), c.executor.clone());
     let (old_rt, new_rt, dropped_comp) = {
       let mut rts = write(&comps.runtimes);
       let (prev, fresh) = if same_id {
         let Some(slot) = rts.get_mut(&old_id) else { return Ok(Vec::new()) };
-        let fresh = ComponentRuntime::from_component(&new_comp);
+        let fresh = mk_rt(&new_comp);
         (std::mem::replace(slot, Arc::clone(&fresh)), fresh)
       } else {
         let Some(old_rt) = rts.get(&old_id).cloned() else { return Ok(Vec::new()) };
-        let new_rt = Arc::clone(rts.entry(new_comp.id).or_insert_with(|| ComponentRuntime::from_component(&new_comp)));
+        let new_rt = Arc::clone(rts.entry(new_comp.id).or_insert_with(|| mk_rt(&new_comp)));
         (old_rt, new_rt)
       };
       let mut aliases = write(&comps.aliases);
@@ -469,10 +336,10 @@ impl Context {
       comps.detect_cycle_for(0, &name, self, &component.inject, &declared_provisions(self, &component.provide))?;
     }
     let Component { id, name, inject: comp_inject, provide, executor } = component;
-    let runtime = comps.get_or_insert_runtime_owned(id, name, provide, executor);
+    let runtime = Arc::clone(write(&comps.runtimes).entry(id).or_insert_with(|| ComponentRuntime::from_owned(id, name, provide, executor)));
     let has_inject = !comp_inject.is_empty();
     let inject = if has_inject { Arc::new(comp_inject) } else { empty_inject() };
-    let fiber = Fiber::new_child(Arc::clone(&self.inner.root), self.clone(), options, config, if has_inject { Arc::clone(&inject) } else { inject.clone() }, Arc::clone(&runtime));
+    let fiber = Fiber::new_child(Arc::clone(&self.inner.root), self.clone(), options, config, Arc::clone(&inject), Arc::clone(&runtime));
     let fiber_ctx = self.set_child_fiber(fiber.clone(), 1);
     runtime.add_fiber(fiber.clone());
     let parent_disp = self.fiber().attach_child_fiber(self, fiber.clone()).inspect_err(|_| {
