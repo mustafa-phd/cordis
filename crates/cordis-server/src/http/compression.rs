@@ -31,11 +31,9 @@ pub fn select_compression(cfg: &CompressionConfig, status: u16, ae: Option<&str>
         || (b.len() >= 4 && b[b.len() - 4..].eq_ignore_ascii_case(b"+xml"))
     }
   };
-  if !ok {
-    return None;
-  }
-  super::accept::negotiate_compression_encoding(ae, &cfg.encodings)
+  ok.then(|| super::accept::negotiate_compression_encoding(ae, &cfg.encodings)).flatten()
 }
+
 pub fn apply_compression_headers(h: &mut Headers, enc: CompressionEncoding) {
   h.delete("content-length");
   h.set_str("content-encoding", enc.as_str());
@@ -51,11 +49,9 @@ pub fn apply_compression_headers(h: &mut Headers, enc: CompressionEncoding) {
 pub(crate) async fn compress_bytes_inner_native<B: AsRef<[u8]> + Send + 'static>(enc: CompressionEncoding, input: B) -> std::io::Result<NativeBytes> {
   cordis_http::codec::compress_bytes_offload_native(enc, input, BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD).await
 }
-#[cfg(feature = "compression")]
-pub(crate) fn compress_stream_inner_native<B, S>(enc: CompressionEncoding, inp: S) -> BoxNativeByteStream
-where
-  B: AsRef<[u8]> + Send + 'static,
-  S: futures_util::Stream<Item = Result<B, ServerError>> + Send + Unpin + 'static,
-{
+
+pub(crate) fn compress_stream_inner_native<B: AsRef<[u8]> + Send + 'static, S: futures_util::Stream<Item = Result<B, ServerError>> + Send + Unpin + 'static>(
+  enc: CompressionEncoding, inp: S,
+) -> BoxNativeByteStream {
   cordis_http::codec::compress_stream_native(enc, inp, BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD, |e| ServerError::internal(e.to_string()))
 }

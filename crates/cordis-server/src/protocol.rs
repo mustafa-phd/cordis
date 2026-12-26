@@ -1,15 +1,12 @@
 //! Portable `wasm32`-compatible protocol, configuration, error, and route descriptor types.
 
 pub use crate::error::{HttpError, ServerError, default_status_message};
+pub use cordis_http::CompressionEncoding;
 pub use cordis_integrity::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-macro_rules! cfg_disabled {
-  ($($t:ty),*) => { $(impl $t { pub fn disabled() -> Self { Self { enabled: false, ..Self::default() } } })* };
-}
-
-pub use cordis_http::CompressionEncoding;
+macro_rules! cfg_disabled { ($($t:ty),*) => { $(impl $t { pub fn disabled() -> Self { Self { enabled: false, ..Self::default() } } })* }; }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompressionConfig {
@@ -188,7 +185,12 @@ impl RouteOptions {
     pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self => { self.timeout_ms = Some(timeout_ms); self };
     pub fn with_request_decompression(mut self, enabled: bool) -> Self => { self.request_decompression = Some(enabled); self };
     pub fn with_meta(mut self, k: impl Into<String>, v: impl Into<RouteOptionValue>) -> Self => { self.metadata.insert(k.into(), v.into()); self };
-    pub fn merge_overrides(&mut self, o: &Self) => { self.body_limit = o.body_limit.or(self.body_limit); self.timeout_ms = o.timeout_ms.or(self.timeout_ms); self.request_decompression = o.request_decompression.or(self.request_decompression); for (k, v) in &o.metadata { self.metadata.insert(k.clone(), v.clone()); } };
+    pub fn merge_overrides(&mut self, o: &Self) => {
+      self.body_limit = o.body_limit.or(self.body_limit);
+      self.timeout_ms = o.timeout_ms.or(self.timeout_ms);
+      self.request_decompression = o.request_decompression.or(self.request_decompression);
+      for (k, v) in &o.metadata { self.metadata.insert(k.clone(), v.clone()); }
+    };
   }
 }
 
