@@ -17,12 +17,12 @@ use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::{
   Arc, LazyLock,
-  atomic::{AtomicU64, AtomicUsize, Ordering},
+  atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 use tokio::sync::Notify;
 
-type ChainCtx = Arc<(Arc<ServerState>, Request, Response, Vec<(u64, Arc<RouteEntry>, Option<Arc<MatchedParams>>)>, RequestDeadline)>;
+type ChainCtx = Arc<(Arc<ServerState>, Request, Response, Vec<(u64, Arc<RouteEntry>, Option<Arc<MatchedParams>>)>, RequestDeadline, AtomicBool)>;
 
 fn early_response_native(status: u16, body: &'static [u8], close_hdr: bool) -> (HttpResponseData, Option<NativeBody>) {
   let mut r = HttpResponseData::new(status, Bytes::new());
@@ -380,6 +380,33 @@ async fn invoke_route_entry(state: &Arc<ServerState>, entry: &Arc<RouteEntry>, r
   .await
 }
 
+type OtherMethodEntry<'a> = (u64, &'a Arc<RouteEntry>, Option<Arc<MatchedParams>>);
+
+fn resolve_other_methods(state: &ServerState, req: &Request, res: &Response, is_options: bool, has_route_check: bool, other_methods: Vec<OtherMethodEntry<'_>>) -> Res<bool> {
+  let mut allowed = BTreeSet::new();
+  for (_, entry, params) in other_methods {
+    if has_route_check && route_bailed(state, params.map_or_else(|| req.clone(), |p| req.with_step(Some(p), None)), &entry.0) {
+      continue;
+    }
+    let RouteKind::Http { method: ref rm } = entry.0.kind;
+    let up = rm.to_ascii_uppercase();
+    if up == "GET" {
+      allowed.insert("HEAD".to_owned());
+    }
+    allowed.insert(up);
+  }
+  if allowed.is_empty() {
+    return Ok(false);
+  }
+  allowed.insert("OPTIONS".to_owned());
+  let allow_hdr = allowed.into_iter().collect::<Vec<_>>().join(", ");
+  if is_options {
+    res.finish_empty(200, |h| h.set_str("allow", &allow_hdr));
+    return Ok(true);
+  }
+  Err(HttpError::new(405, Some("Method Not Allowed")).with_header("allow", allow_hdr).into())
+}
+
 async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &Request, res: &Response, dl: &RequestDeadline) -> Res<Option<HttpResponseData>> {
   let is_options = req.method().eq_ignore_ascii_case("OPTIONS");
   if is_options && req.path() == "*" {
@@ -389,6 +416,7 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchS
   }
   let has_route_check = state.ctx.has_hooks_of::<ServerRouteCheckEvent>();
   let lookup = snap.routes.lookup(req.method(), req.path(), has_route_check);
+  let mut all_bailed = false;
   let out = match lookup {
     RouteLookup::Single(entry, params) => {
       let req = match params {
@@ -399,6 +427,7 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchS
       #[cfg(feature = "compression")]
       req.set_request_decompression(entry.0.options.request_decompression);
       if has_route_check && route_bailed(state, req.clone(), &entry.0) {
+        all_bailed = true;
         None
       } else {
         req.set_matched_route(&entry.0);
@@ -407,7 +436,10 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchS
     }
     RouteLookup::Matched(matched) => {
       let owned = matched.into_iter().map(|(id, e, p)| (id, Arc::clone(e), p)).collect();
-      run_chain(Arc::new((Arc::clone(state), req.clone(), res.clone(), owned, dl.to_pausable())), 0).await?
+      let ctx = Arc::new((Arc::clone(state), req.clone(), res.clone(), owned, dl.to_pausable(), AtomicBool::new(false)));
+      let out = run_chain(Arc::clone(&ctx), 0).await?;
+      all_bailed = has_route_check && !ctx.5.load(Ordering::Acquire);
+      out
     }
     RouteLookup::MethodNotAllowed(allow_hdr) => {
       if is_options {
@@ -417,26 +449,8 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchS
       return Err(HttpError::new(405, Some("Method Not Allowed")).with_header("allow", allow_hdr).into());
     }
     RouteLookup::OtherMethods(other_methods) => {
-      let mut allowed = BTreeSet::new();
-      for (_, entry, params) in other_methods {
-        if has_route_check && route_bailed(state, params.map_or_else(|| req.clone(), |p| req.with_step(Some(p), None)), &entry.0) {
-          continue;
-        }
-        let RouteKind::Http { method: ref rm } = entry.0.kind;
-        let up = rm.to_ascii_uppercase();
-        if up == "GET" {
-          allowed.insert("HEAD".to_owned());
-        }
-        allowed.insert(up);
-      }
-      if !allowed.is_empty() {
-        allowed.insert("OPTIONS".to_owned());
-        let allow_hdr = allowed.into_iter().collect::<Vec<_>>().join(", ");
-        if is_options {
-          res.finish_empty(200, |h| h.set_str("allow", &allow_hdr));
-          return Ok(None);
-        }
-        return Err(HttpError::new(405, Some("Method Not Allowed")).with_header("allow", allow_hdr).into());
+      if resolve_other_methods(state, req, res, is_options, has_route_check, other_methods)? {
+        return Ok(None);
       }
       None
     }
@@ -444,6 +458,12 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchS
   };
   if let Some(data) = out {
     return Ok(Some(data));
+  }
+  if all_bailed && !res.is_finalized() {
+    let other = snap.routes.other_methods_for_path(req.method(), req.path());
+    if !other.is_empty() && resolve_other_methods(state, req, res, is_options, true, other)? {
+      return Ok(None);
+    }
   }
   if !res.is_finalized() && !run_fallbacks(state, snap, req, res, dl).await? {
     return Err(HttpError::new(404, Some("Not Found")).into());
@@ -540,6 +560,7 @@ fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
       let n = Arc::clone(&ctx);
       Arc::new(move || run_chain(Arc::clone(&n), idx + 1))
     };
+    ctx.5.store(true, Ordering::Release);
     let step_req = ctx.1.with_step(params.clone(), Some(Arc::clone(&entry.0)));
     let result = invoke_route_entry(state, entry, step_req, res, next, dl).await;
     if result.is_err() || matches!(result, Ok(Some(_))) || res.is_finalized() {

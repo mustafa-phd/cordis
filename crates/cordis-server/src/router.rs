@@ -1214,6 +1214,34 @@ impl<E> CompiledRouteTable<E> {
       list
     })
   }
+  pub(crate) fn other_methods_for_path<'s>(&'s self, method: &str, path: &str) -> Vec<MatchedEntry<'s, E>> {
+    let req_mask = request_match_mask(method);
+    let exact_hit = self.lookup_exact(path);
+    if let Some(ex) = exact_hit
+      && !ex.has_dynamic_overlap
+    {
+      if (ex.mask & !M_ALL) == 0 {
+        return Vec::new();
+      }
+      return ex.routes.iter().filter(|r| r.method_mask != M_ALL && !method_matches(r.method_mask, &r.method, req_mask, method)).map(|r| (r.id, &r.entry, None)).collect();
+    }
+    let trimmed = trim_path_slashes(path);
+    let mut cap = ParamCap::new();
+    let mut list = Vec::new();
+    self.visit_matching(
+      exact_hit,
+      (path, trimmed),
+      !M_ALL,
+      &mut cap,
+      |r| r.method_mask != M_ALL && !method_matches(r.method_mask, &r.method, req_mask, method),
+      |id, e, p| list.push((id, e, p.map(Arc::new))),
+    );
+    if list.len() > 1 {
+      list.sort_by_key(|x| x.0);
+      list.dedup_by_key(|x| x.0);
+    }
+    list
+  }
 }
 
 #[derive(Clone, Default)]
