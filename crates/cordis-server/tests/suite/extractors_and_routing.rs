@@ -617,3 +617,148 @@ async fn matched_route_and_matched_path_extractor_across_dispatch_lifecycle() {
 
   dispose(&ctx).await;
 }
+
+#[tokio::test]
+async fn inline_matcher_offset_aware_separators_and_utf8() {
+  // Negative coordinates, multi-byte UTF-8, multi-byte separators, empty-param 404s, and ParamCap rollback
+  let (ctx, srv) = start_no_comp().await;
+  get_sync(&srv, &ctx, "/coords/:lat-:lng", |req, res| {
+    res.text(format!("lat={};lng={}", req.param("lat").unwrap_or("none"), req.param("lng").unwrap_or("none")));
+    Ok(())
+  });
+  get_sync(&srv, &ctx, "/files/:name.:ext", |req, res| {
+    res.text(format!("name={};ext={}", req.param("name").unwrap_or("none"), req.param("ext").unwrap_or("none")));
+    Ok(())
+  });
+  get_sync(&srv, &ctx, "/file-:id", |req, res| {
+    res.text(format!("file={}", req.param("id").unwrap_or("none")));
+    Ok(())
+  });
+  get_sync(&srv, &ctx, "/items/:id.json", |req, res| {
+    res.text(format!("json_id={}", req.param("id").unwrap_or("none")));
+    Ok(())
+  });
+  get_sync(&srv, &ctx, "/utf8/:a-:b", |req, res| {
+    res.text(format!("a={};b={}", req.param("a").unwrap_or("none"), req.param("b").unwrap_or("none")));
+    Ok(())
+  });
+  get_sync(&srv, &ctx, "/em/:a%E2%80%94:b", |req, res| {
+    res.text(format!("a={};b={}", req.param("a").unwrap_or("none"), req.param("b").unwrap_or("none")));
+    Ok(())
+  });
+  // Register raw UTF-8 static routes alongside raw UTF-8 inline routes so compile_snapshot()
+  // exercises InlineMatcher::match_seg directly on raw multi-byte UTF-8 without panicking.
+  get_sync(&srv, &ctx, "/raw-utf8/:a-:b", |req, res| {
+    res.text(format!("a={};b={}", req.param("a").unwrap_or("none"), req.param("b").unwrap_or("none")));
+    Ok(())
+  });
+  get_sync(&srv, &ctx, "/raw-utf8/日本語-東京", |_req, res| {
+    res.text("static");
+    Ok(())
+  });
+  get_sync(&srv, &ctx, "/raw-utf8/-日本語--東京", |_req, res| {
+    res.text("static");
+    Ok(())
+  });
+  get_sync(&srv, &ctx, "/raw-utf8/😀--🚀", |_req, res| {
+    res.text("static");
+    Ok(())
+  });
+  get_sync(&srv, &ctx, "/raw-em/:a\u{2014}:b", |req, res| {
+    res.text(format!("a={};b={}", req.param("a").unwrap_or("none"), req.param("b").unwrap_or("none")));
+    Ok(())
+  });
+  get_sync(&srv, &ctx, "/raw-em/\u{2014}α\u{2014}β", |_req, res| {
+    res.text("static");
+    Ok(())
+  });
+  get_sync(&srv, &ctx, "/raw-em/α\u{2014}\u{2014}β", |_req, res| {
+    res.text("static");
+    Ok(())
+  });
+  get_sync(&srv, &ctx, "/pair/:a--:b", |req, res| {
+    res.text(format!("a={};b={}", req.param("a").unwrap_or("none"), req.param("b").unwrap_or("none")));
+    Ok(())
+  });
+  // Partial inline mismatch must roll back ParamCap before falling through to :whole
+  get_sync(&srv, &ctx, "/fall/:a-:b-:c", |req, res| {
+    res.text(format!("inline={},{},{}", req.param("a").unwrap_or(""), req.param("b").unwrap_or(""), req.param("c").unwrap_or("")));
+    Ok(())
+  });
+  get_sync(&srv, &ctx, "/fall/:whole", |req, res| {
+    res.text(format!("whole={}", req.param("whole").unwrap_or("none")));
+    Ok(())
+  });
+
+  // Negative and positive coordinates (preserving leftmost-lazy capture order)
+  let c1 = send_get(&srv, "/coords/-37.77-122.41").await;
+  assert_eq!((c1.status, c1.text().as_str()), (200, "lat=-37.77;lng=122.41"));
+  let c2 = send_get(&srv, "/coords/-37.77--122.41").await;
+  assert_eq!((c2.status, c2.text().as_str()), (200, "lat=-37.77;lng=-122.41"));
+  let c3 = send_get(&srv, "/coords/37.77--122.41").await;
+  assert_eq!((c3.status, c3.text().as_str()), (200, "lat=37.77;lng=-122.41"));
+
+  // Multi-byte UTF-8 segments (percent-encoded per RFC 3986) with leading and repeated separators
+  let u1 = send_get(&srv, "/utf8/%E6%97%A5%E6%9C%AC%E8%AA%9E-%E6%9D%B1%E4%BA%AC").await;
+  assert_eq!((u1.status, u1.text().as_str()), (200, "a=日本語;b=東京"));
+  let u2 = send_get(&srv, "/utf8/-%E6%97%A5%E6%9C%AC%E8%AA%9E--%E6%9D%B1%E4%BA%AC").await;
+  assert_eq!((u2.status, u2.text().as_str()), (200, "a=-日本語;b=-東京"));
+  let u3 = send_get(&srv, "/utf8/%F0%9F%98%80--%F0%9F%9A%80").await;
+  assert_eq!((u3.status, u3.text().as_str()), (200, "a=😀;b=-🚀"));
+  assert_eq!(send_get(&srv, "/utf8/-%F0%9F%98%80").await.status, 404);
+
+  let e1 = send_get(&srv, "/em/%E2%80%94%CE%B1%E2%80%94%CE%B2").await;
+  assert_eq!((e1.status, e1.text().as_str()), (200, "a=\u{2014}α;b=β"));
+  let e2 = send_get(&srv, "/em/%CE%B1%E2%80%94%E2%80%94%CE%B2").await;
+  assert_eq!((e2.status, e2.text().as_str()), (200, "a=α;b=\u{2014}β"));
+  assert_eq!(send_get(&srv, "/em/%E2%80%94%CE%B1").await.status, 404);
+  assert_eq!(send_get(&srv, "/em/%CE%B1%E2%80%94").await.status, 404);
+
+  let p1 = send_get(&srv, "/pair/--foo---bar").await;
+  assert_eq!((p1.status, p1.text().as_str()), (200, "a=--foo;b=-bar"));
+  assert_eq!(send_get(&srv, "/pair/---").await.status, 404);
+
+  // Invalid empty-parameter segments return 404
+  assert_eq!(send_get(&srv, "/coords/-20").await.status, 404);
+  assert_eq!(send_get(&srv, "/coords/--").await.status, 404);
+  assert_eq!(send_get(&srv, "/coords/-").await.status, 404);
+  assert_eq!(send_get(&srv, "/files/.pdf").await.status, 404);
+  assert_eq!(send_get(&srv, "/files/report.").await.status, 404);
+  assert_eq!(send_get(&srv, "/file-").await.status, 404);
+  assert_eq!(send_get(&srv, "/items/.json").await.status, 404);
+
+  // ParamCap rollback on mismatch falls through cleanly to :whole
+  let f1 = send_get(&srv, "/fall/foo-bar").await;
+  assert_eq!((f1.status, f1.text().as_str()), (200, "whole=foo-bar"));
+  dispose(&ctx).await;
+
+  // Root-level inline patterns: /:a-:b, /:a-:b-:c, /:a.:b-:c
+  let (ctx2, srv2) = start_no_comp().await;
+  get_sync(&srv2, &ctx2, "/:a-:b", |req, res| {
+    res.text(format!("a={};b={}", req.param("a").unwrap_or("none"), req.param("b").unwrap_or("none")));
+    Ok(())
+  });
+  let r2 = send_get(&srv2, "/-foo-bar").await;
+  assert_eq!((r2.status, r2.text().as_str()), (200, "a=-foo;b=bar"));
+  dispose(&ctx2).await;
+
+  let (ctx3, srv3) = start_no_comp().await;
+  get_sync(&srv3, &ctx3, "/:a-:b-:c", |req, res| {
+    res.text(format!("a={};b={};c={}", req.param("a").unwrap_or("none"), req.param("b").unwrap_or("none"), req.param("c").unwrap_or("none")));
+    Ok(())
+  });
+  let r3a = send_get(&srv3, "/a--b-c").await;
+  assert_eq!((r3a.status, r3a.text().as_str()), (200, "a=a;b=-b;c=c"));
+  let r3b = send_get(&srv3, "/a-b--c").await;
+  assert_eq!((r3b.status, r3b.text().as_str()), (200, "a=a;b=b;c=-c"));
+  dispose(&ctx3).await;
+
+  let (ctx4, srv4) = start_no_comp().await;
+  get_sync(&srv4, &ctx4, "/:a.:b-:c", |req, res| {
+    res.text(format!("a={};b={};c={}", req.param("a").unwrap_or("none"), req.param("b").unwrap_or("none"), req.param("c").unwrap_or("none")));
+    Ok(())
+  });
+  let r4 = send_get(&srv4, "/a.-b-c").await;
+  assert_eq!((r4.status, r4.text().as_str()), (200, "a=a;b=-b;c=c"));
+  dispose(&ctx4).await;
+}

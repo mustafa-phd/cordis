@@ -342,23 +342,46 @@ struct InlineMatcher {
   prefix: Box<str>,
   seps: Box<[Box<str>]>,
   suffix: Box<str>,
+  min_len: usize,
 }
 impl InlineMatcher {
+  fn new(prefix: Box<str>, seps: Box<[Box<str>]>, suffix: Box<str>) -> Self {
+    let min_len = prefix.len() + suffix.len() + seps.iter().map(|s| s.len()).sum::<usize>() + seps.len() + 1;
+    Self { prefix, seps, suffix, min_len }
+  }
+
   #[inline]
   fn match_seg<'a>(&self, seg: &'a str, cap: &mut ParamCap<'a>) -> bool {
+    if seg.len() < self.min_len {
+      return false;
+    }
     let Some(mut rest) = seg.strip_prefix(self.prefix.as_ref()) else { return false };
     let Some(r) = rest.strip_suffix(self.suffix.as_ref()) else { return false };
     rest = r;
     let saved = cap.len();
     for sep in &self.seps {
-      let Some(pos) = rest.find(sep.as_ref()) else {
+      let Some(&first_byte) = rest.as_bytes().first() else {
         cap.truncate(saved);
         return false;
       };
-      if pos == 0 {
+      let first_char_len = if first_byte < 0x80 {
+        1
+      } else {
+        let Some(first_char) = rest.chars().next() else {
+          cap.truncate(saved);
+          return false;
+        };
+        first_char.len_utf8()
+      };
+      let rel = match sep.as_bytes() {
+        [sep_byte] => rest.as_bytes()[first_char_len..].iter().position(|&b| b == *sep_byte),
+        _ => rest[first_char_len..].find(sep.as_ref()),
+      };
+      let Some(rel) = rel else {
         cap.truncate(saved);
         return false;
-      }
+      };
+      let pos = first_char_len + rel;
       cap.push(&rest[..pos]);
       rest = &rest[pos + sep.len()..];
     }
@@ -434,7 +457,7 @@ fn parse_segment(seg: &str) -> ParsedSeg {
     i += 1;
   }
   if let Some(prefix) = prefix {
-    ParsedSeg::Inline(InlineMatcher { prefix, seps: seps.into_boxed_slice(), suffix: Box::from(&seg[lit_start..]) }, names.into_boxed_slice())
+    ParsedSeg::Inline(InlineMatcher::new(prefix, seps.into_boxed_slice(), Box::from(&seg[lit_start..])), names.into_boxed_slice())
   } else {
     ParsedSeg::Static(Box::from(seg))
   }
