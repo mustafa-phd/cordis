@@ -193,16 +193,31 @@ pub fn verify_wasm_envelope_with_digest(
   verify_wasm_envelope_with_digest_at(store, actual, env, expected_name, expected_manifest, current_unix_secs()?)
 }
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) type VerifiedSigCacheKey = (Blake3Hash, Blake3Hash, Blake3Hash);
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(crate) fn verified_sig_cache_key(env: &WasmSignedEnvelope) -> VerifiedSigCacheKey {
+  (env.key_id, wasm_envelope_signing_payload(env.version, &env.key_id, &env.body), blake3_hash(env.signature.as_bytes()))
+}
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn verify_wasm_envelope_with_precomputed_digest(
   store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest_name: Option<&str>, expected_manifest_digest: Option<Blake3Hash>,
 ) -> Result<VerifiedWasmArtifact, WasmHostError> {
-  verify_wasm_envelope_with_precomputed_digest_at(store, actual, env, expected_name, expected_manifest_name, expected_manifest_digest, current_unix_secs()?)
+  verify_wasm_envelope_with_precomputed_digest_at(store, actual, env, expected_name, expected_manifest_name, expected_manifest_digest, current_unix_secs()?, None)
+}
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_wasm_envelope_cached_with_precomputed_digest(
+  store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest_name: Option<&str>, expected_manifest_digest: Option<Blake3Hash>,
+  sig_cache: &std::sync::Mutex<cordis_core::LruCache<VerifiedSigCacheKey, ()>>,
+) -> Result<VerifiedWasmArtifact, WasmHostError> {
+  verify_wasm_envelope_with_precomputed_digest_at(store, actual, env, expected_name, expected_manifest_name, expected_manifest_digest, current_unix_secs()?, Some(sig_cache))
 }
 pub fn verify_wasm_envelope_with_digest_at(
   store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest: Option<&WasmPluginManifest>, now_unix_secs: u64,
 ) -> Result<VerifiedWasmArtifact, WasmHostError> {
   let expected_manifest_digest = expected_manifest.map(manifest_canonical_digest);
-  verify_wasm_envelope_with_precomputed_digest_at(store, actual, env, expected_name, expected_manifest.map(|m| m.name.as_str()), expected_manifest_digest, now_unix_secs)
+  verify_wasm_envelope_with_precomputed_digest_at(store, actual, env, expected_name, expected_manifest.map(|m| m.name.as_str()), expected_manifest_digest, now_unix_secs, None)
 }
 fn map_trust_store_err(err: IntegrityError, key_id: Blake3Hash) -> WasmHostError {
   match err {
@@ -235,12 +250,28 @@ pub(crate) fn revalidate_cached_signer(store: &TrustStore, key_id: Blake3Hash, (
   store.resolve_key_for_role_at(&key_id, KeyRoles::WASM_PLUGIN, now_unix_secs).map_err(|err| map_trust_store_err(err, key_id))?;
   check_validity_window_at(key_id, not_before, expires_at, now_unix_secs)
 }
+#[allow(clippy::too_many_arguments)]
 fn verify_wasm_envelope_with_precomputed_digest_at(
-  store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest_name: Option<&str>, expected_manifest_digest: Option<Blake3Hash>, now_unix_secs: u64,
+  store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest_name: Option<&str>, expected_manifest_digest: Option<Blake3Hash>,
+  now_unix_secs: u64, #[cfg(not(target_arch = "wasm32"))] sig_cache: Option<&std::sync::Mutex<cordis_core::LruCache<VerifiedSigCacheKey, ()>>>, #[cfg(target_arch = "wasm32")] _sig_cache: Option<&()>,
 ) -> Result<VerifiedWasmArtifact, WasmHostError> {
   bail_if!(env.version != WASM_SIGNATURE_ENVELOPE_VERSION, Err(sig_err(format!("unsupported signature envelope version {} (expected {WASM_SIGNATURE_ENVELOPE_VERSION})", env.version))));
   validate_validity_window(env.body.not_before, env.body.expires_at)?;
   bail_if!(actual != env.body.artifact_digest, Err(WasmHostError::DigestMismatch { expected: env.body.artifact_digest, actual }));
+  #[cfg(not(target_arch = "wasm32"))]
+  if let Some(cache) = sig_cache {
+    let key = verified_sig_cache_key(env);
+    let pk = store.resolve_key_for_role_at(&env.key_id, KeyRoles::WASM_PLUGIN, now_unix_secs).map_err(|err| map_trust_store_err(err, env.key_id))?;
+    if cordis_core::lock::lock(cache).get(&key).is_none() {
+      pk.verify_strict(key.1.as_bytes(), &env.signature, WASM_SIGNATURE_CONTEXT).map_err(|err| map_trust_store_err(err, env.key_id))?;
+      cordis_core::lock::lock(cache).insert(key, ());
+    }
+  } else {
+    env
+      .verify_with_trust_store_for_role_at(WASM_SIGNATURE_ENVELOPE_VERSION, store, KeyRoles::WASM_PLUGIN, now_unix_secs, wasm_envelope_signing_payload, WASM_SIGNATURE_CONTEXT, "signature envelope")
+      .map_err(|err| map_trust_store_err(err, env.key_id))?;
+  }
+  #[cfg(target_arch = "wasm32")]
   env
     .verify_with_trust_store_for_role_at(WASM_SIGNATURE_ENVELOPE_VERSION, store, KeyRoles::WASM_PLUGIN, now_unix_secs, wasm_envelope_signing_payload, WASM_SIGNATURE_CONTEXT, "signature envelope")
     .map_err(|err| map_trust_store_err(err, env.key_id))?;

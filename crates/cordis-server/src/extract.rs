@@ -48,39 +48,23 @@ def_wrappers!(arc: State, Extension);
 #[derive(Clone)]
 pub struct MatchedPath(Arc<RouteDescriptor>);
 impl MatchedPath {
-  #[inline]
-  pub fn as_str(&self) -> &str {
-    descriptor_full_pattern(&self.0)
-  }
+  cordis_http::fwd_methods! { #[inline] pub fn as_str(&self) -> &str => descriptor_full_pattern(&self.0); }
 }
 impl Deref for MatchedPath {
   type Target = str;
-  #[inline]
-  fn deref(&self) -> &str {
-    self.as_str()
-  }
+  cordis_http::fwd_methods! { #[inline] fn deref(&self) -> &str => self.as_str(); }
 }
 impl AsRef<str> for MatchedPath {
-  #[inline]
-  fn as_ref(&self) -> &str {
-    self.as_str()
-  }
+  cordis_http::fwd_methods! { #[inline] fn as_ref(&self) -> &str => self.as_str(); }
 }
 impl fmt::Debug for MatchedPath {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_tuple("MatchedPath").field(&self.as_str()).finish()
-  }
+  cordis_http::fwd_methods! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => f.debug_tuple("MatchedPath").field(&self.as_str()).finish(); }
 }
 impl fmt::Display for MatchedPath {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str(self.as_str())
-  }
+  cordis_http::fwd_methods! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => f.write_str(self.as_str()); }
 }
 impl PartialEq for MatchedPath {
-  #[inline]
-  fn eq(&self, other: &Self) -> bool {
-    self.as_str() == other.as_str()
-  }
+  cordis_http::fwd_methods! { #[inline] fn eq(&self, other: &Self) -> bool => self.as_str() == other.as_str(); }
 }
 impl Eq for MatchedPath {}
 

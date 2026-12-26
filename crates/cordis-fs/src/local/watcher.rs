@@ -1,12 +1,10 @@
 use super::{
-  confinement::ConfinedRoot,
+  confinement::{ConfinedRoot, RootCache},
   io_util::{Op, classify_io, io_err},
   ops::stat_sync,
 };
-use crate::{
-  CompiledWatchFilter, EntryType, FsError, FsErrorCode, FsPermissionSet, FsPolicy, FsResult, WatchDisposer, WatchEvent, WatchEventKind, Watcher, error::fserr, is_temporary_file, path::FastHashMap,
-};
-use cordis_core::lock::lock;
+use crate::{CompiledWatchFilter, EntryType, FsError, FsErrorCode, FsPermissionSet, FsPolicy, FsResult, WatchDisposer, WatchEvent, WatchEventKind, Watcher, error::fserr, is_temporary_file};
+use cordis_core::{FastMap as FastHashMap, lock::lock};
 use notify::{
   Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher,
   event::{ModifyKind as MK, RemoveKind as RK, RenameMode as RM},
@@ -248,19 +246,16 @@ impl Worker {
         break;
       }
       let next_depth = depth + 1;
-      if let Some(cs) = self.conf.as_ref() {
-        let Ok(subdirs) = cs.read_dir(&dir, w.url()) else { continue };
-        for p in subdirs {
-          if !self.seed_dir(&mut queue, p, next_depth) {
-            break;
-          }
-        }
+      let subdirs: Vec<PathBuf> = if let Some(cs) = self.conf.as_ref() {
+        let Ok(it) = cs.read_dir(&dir, w.url()) else { continue };
+        it.collect()
       } else {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for entry in rd.flatten() {
-          if entry.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()) && !self.seed_dir(&mut queue, entry.path(), next_depth) {
-            break;
-          }
+        rd.flatten().filter_map(|e| e.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()).then(|| e.path())).collect()
+      };
+      for p in subdirs {
+        if !self.seed_dir(&mut queue, p, next_depth) {
+          break;
         }
       }
     }
@@ -302,16 +297,11 @@ impl Worker {
         continue;
       }
       if let Some(cs) = self.conf.as_mut() {
-        match *refresh_state {
-          RefreshState::Pending => {
-            if cs.refresh(w.url()).is_err() {
-              *refresh_state = RefreshState::Failed;
-              return true;
-            }
-            *refresh_state = RefreshState::Ok;
-          }
-          RefreshState::Ok => {}
-          RefreshState::Failed => return true,
+        if *refresh_state == RefreshState::Pending {
+          *refresh_state = if cs.refresh(w.url()).is_ok() { RefreshState::Ok } else { RefreshState::Failed };
+        }
+        if *refresh_state == RefreshState::Failed {
+          return true;
         }
       }
       let (meta, is_dir) = stat_path(self.conf.as_ref(), &p, w.url());
@@ -405,14 +395,19 @@ impl Worker {
 }
 
 pub fn watch_path(watcher: Arc<Watcher>, filename: PathBuf) -> FsResult<WatchDisposer> {
+  watch_path_with_root(watcher, filename, None, None)
+}
+
+pub(super) fn watch_path_with_root(watcher: Arc<Watcher>, filename: PathBuf, conf_root: Option<&Path>, roots: Option<&RootCache>) -> FsResult<WatchDisposer> {
   let (u, map_io, map_n) = (watcher.url(), |e| io_err(e, watcher.url(), Op::Other), |e| notify_err(e, watcher.url()));
-  let conf_root = watcher.policy().and_then(|p| p.confinement_root(u, FsPermissionSet::WATCH)).and_then(|u| u.to_file_path().ok());
-  let conf = conf_root.as_ref().map(|rp| ConfinedRoot::open(rp, None, u, Op::Other, false)).transpose()?;
+  let pol_root = if conf_root.is_none() { watcher.policy().and_then(|p| p.confinement_root(u, FsPermissionSet::WATCH)).and_then(|u| u.to_file_path().ok()) } else { None };
+  let effective_root = conf_root.or(pol_root.as_deref());
+  let conf = effective_root.map(|rp| ConfinedRoot::open(rp, roots, u, Op::Other, false)).transpose()?;
   let resolved = match conf {
     Some(ref cs) => cs.resolve_path_buf(&filename, u, false)?,
     None => filename,
   };
-  let st = stat_sync(&resolved, conf_root.as_deref(), None, true, false, u)?;
+  let st = stat_sync(&resolved, effective_root, roots, true, false, u)?;
   let is_file = st.entry_type == EntryType::File;
   crate::error::ensure(is_file || st.entry_type == EntryType::Directory, || FsError::not_supported(Some(u.clone()), "cannot watch non-regular path"))?;
   let (base_dir, target_file) =

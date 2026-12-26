@@ -133,41 +133,42 @@ pub(crate) fn check_digest(label: &str, expected: Blake3Hash, actual: Blake3Hash
 }
 
 #[cfg(feature = "ledger")]
+#[inline]
+pub(crate) fn check_bounded_str(len: usize, max: usize, kind: &'static str, empty_err: Option<&'static str>) -> Result<(), IntegrityError> {
+  if len == 0
+    && let Some(msg) = empty_err
+  {
+    return Err(IntegrityError::Serialization(msg.into()));
+  }
+  if len > max {
+    return Err(IntegrityError::LimitExceeded { kind, limit: max, actual: len });
+  }
+  Ok(())
+}
+
+#[cfg(feature = "ledger")]
 pub(crate) fn de_bounded_str<'de, D: serde::Deserializer<'de>>(d: D, max: usize, kind: &'static str, empty_err: Option<&'static str>) -> Result<String, D::Error> {
-  struct BoundedStrVisitor {
-    max: usize,
-    kind: &'static str,
-    empty_err: Option<&'static str>,
+  struct BoundedStrVisitor(usize, &'static str, Option<&'static str>);
+  impl BoundedStrVisitor {
+    fn check<E: serde::de::Error>(&self, v: &str) -> Result<(), E> {
+      check_bounded_str(v.len(), self.0, self.1, self.2).map_err(E::custom)
+    }
   }
   impl serde::de::Visitor<'_> for BoundedStrVisitor {
     type Value = String;
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      if self.empty_err.is_some() { write!(f, "non-empty {} (max {} bytes)", self.kind, self.max) } else { write!(f, "{} (max {} bytes)", self.kind, self.max) }
+      write!(f, "{}{} (max {} bytes)", if self.2.is_some() { "non-empty " } else { "" }, self.1, self.0)
     }
     fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<String, E> {
-      if v.is_empty()
-        && let Some(msg) = self.empty_err
-      {
-        return Err(E::custom(IntegrityError::Serialization(msg.into())));
-      }
-      if v.len() > self.max {
-        return Err(E::custom(IntegrityError::LimitExceeded { kind: self.kind, limit: self.max, actual: v.len() }));
-      }
+      self.check(v)?;
       Ok(alloc::borrow::ToOwned::to_owned(v))
     }
     fn visit_string<E: serde::de::Error>(self, v: String) -> Result<String, E> {
-      if v.is_empty()
-        && let Some(msg) = self.empty_err
-      {
-        return Err(E::custom(IntegrityError::Serialization(msg.into())));
-      }
-      if v.len() > self.max {
-        return Err(E::custom(IntegrityError::LimitExceeded { kind: self.kind, limit: self.max, actual: v.len() }));
-      }
+      self.check(&v)?;
       Ok(v)
     }
   }
-  d.deserialize_str(BoundedStrVisitor { max, kind, empty_err })
+  d.deserialize_str(BoundedStrVisitor(max, kind, empty_err))
 }
 
 pub(crate) fn de_bounded_seq<'de, T: serde::Deserialize<'de>, D: serde::Deserializer<'de>>(d: D, max: usize, kind: &'static str) -> Result<alloc::vec::Vec<T>, D::Error> {

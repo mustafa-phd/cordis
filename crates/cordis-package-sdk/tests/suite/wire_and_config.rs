@@ -342,41 +342,19 @@ fn http_token_and_header_validation_matches_rfc9110() {
   assert_eq!(HttpRequestEnvelope::from_postcard(&valid_req.to_postcard().unwrap()).unwrap(), valid_req);
   assert_eq!(HttpResponseEnvelope::from_postcard(&valid_resp.to_postcard().unwrap()).unwrap(), valid_resp);
   for injected in ["bad\rval", "bad\nval", "bad\0val", "v\r\nX-Evil: 1", "v\x7f1"] {
-    for (mut r, needle) in [
-      (
-        {
-          let mut r = valid_req.clone();
-          r.headers.push(("x-test".into(), injected.into()));
-          r
-        },
-        "header",
-      ),
-      (
-        {
-          let mut r = valid_req.clone();
-          r.headers.push((injected.into(), "ok".into()));
-          r
-        },
-        "header",
-      ),
-    ] {
-      assert!(r.validate_headers().unwrap_err().contains(needle));
+    let req_with = |k: &str, v: &str| {
+      let mut r = valid_req.clone();
+      r.headers.push((k.into(), v.into()));
+      r
+    };
+    for r in [req_with("x-test", injected), req_with(injected, "ok")] {
+      assert!(r.validate_headers().unwrap_err().contains("header"));
       assert_eq!(r.to_postcard(), Err(postcard::Error::SerdeSerCustom));
       assert_eq!(HttpRequestEnvelope::from_postcard(&encode(&r).unwrap()), Err(postcard::Error::DeserializeBadEncoding));
-      let _ = &mut r;
     }
-    for (r, needle) in [
-      (HttpResponseEnvelope::text("ok").header("x-test", injected), "header"),
-      (HttpResponseEnvelope::text("ok").header(injected, "ok"), "header"),
-      (
-        {
-          let mut r = valid_resp.clone();
-          r.status_text = injected.into();
-          r
-        },
-        "status text",
-      ),
-    ] {
+    let mut bad_status = valid_resp.clone();
+    bad_status.status_text = injected.into();
+    for (r, needle) in [(HttpResponseEnvelope::text("ok").header("x-test", injected), "header"), (HttpResponseEnvelope::text("ok").header(injected, "ok"), "header"), (bad_status, "status text")] {
       assert!(r.validate_headers().unwrap_err().contains(needle));
       assert_eq!(r.to_postcard(), Err(postcard::Error::SerdeSerCustom));
       assert_eq!(HttpResponseEnvelope::from_postcard(&encode(&r).unwrap()), Err(postcard::Error::DeserializeBadEncoding));
@@ -704,24 +682,13 @@ fn wire_config_parity_map_null_unit_enum_u128_narrowing_and_non_finite_floats() 
 #[test]
 fn wire_cursor_and_config_reject_oversized_varint_lengths() {
   use cordis_integrity::{VarintError, WireCursor, WireCursorError};
-
-  // 11-byte varint exceeding u64::MAX must be rejected with VarintError::Overflow
   let mut overflow_u64 = vec![0x80u8; 10];
   overflow_u64.push(0x02);
-  let mut cur = WireCursor::new(&overflow_u64);
-  assert_eq!(cur.read_varint_usize(), Err(WireCursorError::BadVarint(VarintError::Overflow)));
-
-  // WireConfigValue::String (tag 3) with u32::MAX + 1 length varint (0x1_0000_0000)
-  // On 32-bit wasm32 read_varint_usize rejects via Overflow; on 64-bit read_bytes rejects via UnexpectedEof.
-  let str_u32_overflow = [3u8, 0x80, 0x80, 0x80, 0x80, 0x10];
-  assert!(apply_and_capture::<String>(&str_u32_overflow).is_err());
-
-  // WireConfigValue::Array (tag 4) with u64::MAX length varint must be rejected cleanly
-  let arr_u64_max = [4u8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
-  assert!(apply_and_capture::<Vec<i64>>(&arr_u64_max).is_err());
-
-  // WireConfigValue::String (tag 3) with 11-byte overflowing varint must be rejected cleanly
+  assert_eq!(WireCursor::new(&overflow_u64).read_varint_usize(), Err(WireCursorError::BadVarint(VarintError::Overflow)));
   let mut str_varint_overflow = vec![3u8];
   str_varint_overflow.extend_from_slice(&overflow_u64);
-  assert!(apply_and_capture::<String>(&str_varint_overflow).is_err());
+  for bad in [&[3u8, 0x80, 0x80, 0x80, 0x80, 0x10][..], &str_varint_overflow[..]] {
+    assert!(apply_and_capture::<String>(bad).is_err());
+  }
+  assert!(apply_and_capture::<Vec<i64>>(&[4u8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]).is_err());
 }

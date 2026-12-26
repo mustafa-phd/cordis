@@ -324,110 +324,46 @@ http_test!(http_fetch_hooks_fast_path_schemes_and_init_mutations, {
   g_pre.dispose().await.unwrap();
 
   // Init mutations: redirect mode, max_redirects, max_body_bytes, proxy, signal
-  let g = ctx
-    .on_cascade_async::<HttpFetchEvent, _>(
-      |p, next| {
-        p.init.lock().unwrap().redirect = RedirectMode::Manual;
-        next()
-      },
-      Default::default(),
-    )
-    .unwrap();
-  let r = http.get("/hop1").send().await.unwrap();
-  assert_eq!((r.status, r.headers.get("location")), (302, Some("/hop2")));
-  g.dispose().await.unwrap();
-
-  let g = ctx
-    .on_cascade_async::<HttpFetchEvent, _>(
-      |p, next| {
-        p.init.lock().unwrap().redirect = RedirectMode::Error;
-        next()
-      },
-      Default::default(),
-    )
-    .unwrap();
-  expect_err_code(http.get("/hop1").send().await, HttpErrorCode::RedirectError);
-  g.dispose().await.unwrap();
-
-  let g = ctx
-    .on_cascade_async::<HttpFetchEvent, _>(
-      |p, next| {
-        p.init.lock().unwrap().max_redirects = Some(0);
-        next()
-      },
-      Default::default(),
-    )
-    .unwrap();
-  expect_err_code(http.get("/hop1").send().await, HttpErrorCode::RedirectError);
-  g.dispose().await.unwrap();
-
-  let g = ctx
-    .on_cascade_async::<HttpFetchEvent, _>(
-      |p, next| {
-        p.init.lock().unwrap().max_redirects = Some(2);
-        next()
-      },
-      Default::default(),
-    )
-    .unwrap();
-  assert_eq!(http.get("/hop1").max_redirects(0).send().await.unwrap().text().await.unwrap(), "0123456789");
-  g.dispose().await.unwrap();
-
-  let g = ctx
-    .on_cascade_async::<HttpFetchEvent, _>(
-      |p, next| {
-        p.init.lock().unwrap().max_body_bytes = Some(4);
-        next()
-      },
-      Default::default(),
-    )
-    .unwrap();
-  let tight_err = match http.get("/final").send().await {
-    Ok(r) => r.bytes().await.unwrap_err(),
-    Err(e) => e,
-  };
-  assert_err_code(&tight_err, HttpErrorCode::DecodeError);
-  g.dispose().await.unwrap();
-
-  let g = ctx
-    .on_cascade_async::<HttpFetchEvent, _>(
-      |p, next| {
-        p.init.lock().unwrap().max_body_bytes = Some(16);
-        next()
-      },
-      Default::default(),
-    )
-    .unwrap();
-  assert_eq!(http.get("/final").max_body_bytes(4).send().await.unwrap().text().await.unwrap(), "0123456789");
-  g.dispose().await.unwrap();
-
+  macro_rules! with_init {
+    ($f:expr, $body:block) => {{
+      let g = ctx.on_cascade_async::<HttpFetchEvent, _>(move |p, next| { ($f)(&mut *p.init.lock().unwrap()); next() }, Default::default()).unwrap();
+      $body
+      g.dispose().await.unwrap();
+    }};
+  }
+  with_init!(|i: &mut FetchInit| i.redirect = RedirectMode::Manual, {
+    let r = http.get("/hop1").send().await.unwrap();
+    assert_eq!((r.status, r.headers.get("location")), (302, Some("/hop2")));
+  });
+  with_init!(|i: &mut FetchInit| i.redirect = RedirectMode::Error, {
+    expect_err_code(http.get("/hop1").send().await, HttpErrorCode::RedirectError);
+  });
+  with_init!(|i: &mut FetchInit| i.max_redirects = Some(0), {
+    expect_err_code(http.get("/hop1").send().await, HttpErrorCode::RedirectError);
+  });
+  with_init!(|i: &mut FetchInit| i.max_redirects = Some(2), {
+    assert_eq!(http.get("/hop1").max_redirects(0).send().await.unwrap().text().await.unwrap(), "0123456789");
+  });
+  with_init!(|i: &mut FetchInit| i.max_body_bytes = Some(4), {
+    let tight_err = match http.get("/final").send().await {
+      Ok(r) => r.bytes().await.unwrap_err(),
+      Err(e) => e,
+    };
+    assert_err_code(&tight_err, HttpErrorCode::DecodeError);
+  });
+  with_init!(|i: &mut FetchInit| i.max_body_bytes = Some(16), {
+    assert_eq!(http.get("/final").max_body_bytes(4).send().await.unwrap().text().await.unwrap(), "0123456789");
+  });
   let custom_proxy = ResolvedProxy::from_url(&proxy.url()).unwrap();
-  let g = ctx
-    .on_cascade_async::<HttpFetchEvent, _>(
-      move |p, next| {
-        p.init.lock().unwrap().proxy = Some(custom_proxy.clone());
-        next()
-      },
-      Default::default(),
-    )
-    .unwrap();
-  assert!(get_text(&http, "http://example.invalid/hook-proxied").await.starts_with("via-proxy:GET http://example.invalid/hook-proxied HTTP/1.1"));
-  g.dispose().await.unwrap();
-
+  with_init!(|i: &mut FetchInit| i.proxy = Some(custom_proxy.clone()), {
+    assert!(get_text(&http, "http://example.invalid/hook-proxied").await.starts_with("via-proxy:GET http://example.invalid/hook-proxied HTTP/1.1"));
+  });
   let ctrl = AbortController::new();
   ctrl.abort_with_reason("hook-cancelled");
   let hook_sig = ctrl.signal();
-  let g = ctx
-    .on_cascade_async::<HttpFetchEvent, _>(
-      move |p, next| {
-        p.init.lock().unwrap().signal = Some(hook_sig.clone());
-        next()
-      },
-      Default::default(),
-    )
-    .unwrap();
-  expect_err_code(http.get("/final").send().await, HttpErrorCode::Aborted);
-  g.dispose().await.unwrap();
+  with_init!(|i: &mut FetchInit| i.signal = Some(hook_sig.clone()), {
+    expect_err_code(http.get("/final").send().await, HttpErrorCode::Aborted);
+  });
 
   // Credential redaction in response URLs
   let direct_url_with_creds = origin.url().replace("http://", "http://alice:direct_secret@") + "/final";
@@ -806,17 +742,17 @@ http_test!(body_headers_and_connect_timeouts_enforce_independently, {
 http_test!(redirects_modes_pinning_hooks_loops_and_headers, {
   // 1. RedirectMode & max_redirects including 0
   let srv = spawn_http_sync(|req| match req.path.as_str() {
-    "/hop0" => (302, vec![("Location".into(), "/hop1".into())], vec![]),
-    "/hop1" => (302, vec![("Location".into(), "/hop2".into())], vec![]),
-    "/hop2" => (302, vec![("Location".into(), "/final".into())], vec![]),
+    "/hop0" => redirect_resp(302, "/hop1"),
+    "/hop1" => redirect_resp(302, "/hop2"),
+    "/hop2" => redirect_resp(302, "/final"),
     "/final" => ok_text(b"reached-final".to_vec()),
-    "/blocked" => (302, vec![("Location".into(), "/forbidden".into())], vec![]),
-    "/stop1" => (307, vec![("Location".into(), "/stop2".into())], vec![]),
+    "/blocked" => redirect_resp(302, "/forbidden"),
+    "/stop1" => redirect_resp(307, "/stop2"),
     "/stop2" => (302, vec![("Location".into(), "/stop3".into()), ("X-Stop-Here".into(), "yes".into())], b"stop-body".to_vec()),
-    "/scheme1" => (302, vec![("Location".into(), "/scheme2".into())], vec![]),
+    "/scheme1" => redirect_resp(302, "/scheme2"),
     "/scheme2" => (302, vec![("Location".into(), "myapp://callback?code=123".into())], b"oauth-callback".to_vec()),
-    "/loop-a" => (302, vec![("Location".into(), "/loop-b".into())], vec![]),
-    "/loop-b" => (302, vec![("Location".into(), "/loop-c".into())], vec![]),
+    "/loop-a" => redirect_resp(302, "/loop-b"),
+    "/loop-b" => redirect_resp(302, "/loop-c"),
     "/loop-c" => (302, vec![("Location".into(), "/loop-a".into())], b"loop-stop".to_vec()),
     "/hdrs" => (301, vec![("Location".into(), "/final".into()), ("X-Redirect-Token".into(), "tok-123".into()), ("Set-Cookie".into(), "sid=abc".into())], vec![]),
     _ => status_resp(404, b"not found".to_vec()),
@@ -999,27 +935,27 @@ http_test!(streaming_body_redirect_follow_stop_manual_and_downgrade_boundaries, 
   let downgraded = Arc::new(std::sync::Mutex::new(Vec::<(String, bool, bool, bool, usize)>::new()));
   let dg = Arc::clone(&downgraded);
   let server = spawn_http_sync(move |req| match req.path.as_str() {
-    "/r307" => (307, vec![("Location".into(), "/never".into()), ("X-Hop".into(), "307".into())], b"stop-307".to_vec()),
-    "/r308" => (308, vec![("Location".into(), "/never".into()), ("X-Hop".into(), "308".into())], b"stop-308".to_vec()),
-    "/r301" => {
+    p @ ("/r307" | "/r308") => {
+      let (st, s) = if p == "/r307" { (307, "307") } else { (308, "308") };
+      (st, vec![("Location".into(), "/never".into()), ("X-Hop".into(), s.into())], format!("stop-{s}").into_bytes())
+    }
+    p @ ("/r301" | "/r302") => {
       fh.lock().unwrap().push((req.method.clone(), req.path.clone(), req.body.clone()));
-      (301, vec![("Location".into(), "/never".into()), ("X-Hop".into(), "301".into())], b"stop-301".to_vec())
+      let (st, s) = if p == "/r301" { (301, "301") } else { (302, "302") };
+      (st, vec![("Location".into(), "/never".into()), ("X-Hop".into(), s.into())], format!("stop-{s}").into_bytes())
     }
-    "/r302" => {
-      fh.lock().unwrap().push((req.method.clone(), req.path.clone(), req.body.clone()));
-      (302, vec![("Location".into(), "/never".into()), ("X-Hop".into(), "302".into())], b"stop-302".to_vec())
-    }
-    "/p301" => {
+    p @ ("/p301" | "/p302" | "/r303") => {
       assert_eq!(req.body, b"stream-payload");
-      (301, vec![("Location".into(), "/downgraded".into())], vec![])
-    }
-    "/p302" => {
-      assert_eq!(req.body, b"stream-payload");
-      (302, vec![("Location".into(), "/downgraded".into())], vec![])
-    }
-    "/r303" => {
-      assert_eq!(req.body, b"stream-payload");
-      (303, vec![("Location".into(), "/downgraded".into())], vec![])
+      redirect_resp(
+        if p == "/p301" {
+          301
+        } else if p == "/p302" {
+          302
+        } else {
+          303
+        },
+        "/downgraded",
+      )
     }
     "/never" => {
       th.fetch_add(1, Ordering::SeqCst);
@@ -2389,8 +2325,7 @@ http_test!(dynamic_connect_timeout_and_concurrent_deadline_isolation, {
   assert_eq!(http.get(server.url_for("/warm")).connect_timeout(500).headers_timeout(5_000).send().await.unwrap().text().await.unwrap(), "warm");
   assert_eq!(server.accepted_conns(), 1);
   let sf = http.get(server.url_for("/slow")).connect_timeout(40).headers_timeout(5_000).send();
-  tokio::pin!(sf);
-  tokio::select! { res = &mut sf => panic!("early: {res:?}"), () = timed(slow_rx.notified(), "/slow") => {} }
+  drive_until!(sf, slow_rx, "/slow");
   let canary = tokio::select! {
     res = &mut sf => panic!("aborted warm slow: {res:?}"),
     res = timed(http.get(server.url_for("/stall")).connect_timeout(1_000).headers_timeout(80).send(), "canary") => res.unwrap_err(),
@@ -2422,8 +2357,7 @@ http_test!(dynamic_connect_timeout_and_concurrent_deadline_isolation, {
     let long_ctrl = AbortController::new();
     let long_url = format!("https://127.0.0.1:{}/long", st_a.port());
     let long_fut = http.request(&long_url, req().connect_timeout(5_000).headers_timeout(10_000).signal(long_ctrl.signal()));
-    tokio::pin!(long_fut);
-    tokio::select! { res = &mut long_fut => panic!("early: {res:?}"), () = timed(a_acc.notified(), "st_a accept") => {} }
+    drive_until!(long_fut, a_acc, "st_a accept");
     let (short_u, q1_u, q2_u) = (format!("https://127.0.0.1:{}/short", st_b.port()), format!("https://127.0.0.1:{}/q1", st_b.port()), format!("https://127.0.0.1:{}/q2", st_b.port()));
     let (fast_res, short_res) = tokio::join!(
       timed(http.get(fast_srv.url_for("/fast")).connect_timeout(1_000).headers_timeout(5_000).send(), "fast"),
@@ -2441,8 +2375,7 @@ http_test!(dynamic_connect_timeout_and_concurrent_deadline_isolation, {
     let c_ctrl = AbortController::new();
     let c_url = format!("https://127.0.0.1:{}/cleanup", st_c.port());
     let cf = http.request(&c_url, req().connect_timeout(5_000).headers_timeout(10_000).signal(c_ctrl.signal()));
-    tokio::pin!(cf);
-    tokio::select! { res = &mut cf => panic!("early: {res:?}"), () = timed(c_acc.notified(), "st_c accept") => {} }
+    drive_until!(cf, c_acc, "st_c accept");
     assert_eq!(st_c.accepted_conns(), 1);
     c_ctrl.abort_with_reason("cancel-cleanup-probe");
     assert_err_code(&timed(cf, "cleanup abort").await.unwrap_err(), HttpErrorCode::Aborted);
@@ -2506,8 +2439,7 @@ http_test!(same_uri_and_mixed_timeout_warm_cold_connect_deadlines_do_not_steal, 
       wb = wb.connect_timeout(ms);
     }
     let wf = wb.send();
-    tokio::pin!(wf);
-    tokio::select! { res = &mut wf => panic!("early: {res:?}"), () = timed(warm_rx.notified(), "warm reach") => {} }
+    drive_until!(wf, warm_rx, "warm reach");
     assert_timeout(&timed(http.get(&cold_url).connect_timeout(60).headers_timeout(5_000).send(), "cold timeout").await.unwrap_err(), 60);
     let _ = rel_tx.send(());
     assert_eq!(timed(wf, "warm finish").await.unwrap().text().await.unwrap(), "slow-warm-ok");
@@ -2548,8 +2480,7 @@ http_test!(same_uri_and_mixed_timeout_warm_cold_connect_deadlines_do_not_steal, 
   let (ctx, http) = http_with_ntex(HttpConfig::default(), NtexTransportConfig::new().workers(1).tls(test_tls_config()));
   let url = format!("https://localhost:{}/mixed", srv.port());
   let nf = http.get(&url).send();
-  tokio::pin!(nf);
-  tokio::select! { res = &mut nf => panic!("early: {res:?}"), () = timed(ready.notified(), "no-to ready") => {} }
+  drive_until!(nf, ready, "no-to ready");
   assert_timeout(&timed(http.get(&url).connect_timeout(60).send(), "short to").await.unwrap_err(), 60);
   let _ = rel_tx.send(());
   assert_eq!((timed(nf, "no-to finish").await.unwrap().text().await.unwrap().as_str(), srv.accepted_conns()), ("no-timeout-ok", 2));
@@ -2863,9 +2794,8 @@ http_test!(duration_auth_native_body_final_timeout_retry_budget_classifier_and_p
     .await;
     let (ctx, http) = http_with_ntex(HttpConfig::default(), NtexTransportConfig::new().workers(1).pool_max_idle_per_host(1));
     let (f1, f2) = (http.get(srv.url_for("/1")).send(), http.get(srv.url_for("/2")).send());
-    tokio::pin!(f1);
+    drive_until!(f1, fe, "first entered");
     tokio::pin!(f2);
-    tokio::select! { _ = &mut f1 => panic!("early"), () = timed(fe.notified(), "first entered") => {} }
     let (r1, r2) = tokio::join!(
       async {
         rf.notify_one();
@@ -2911,14 +2841,9 @@ http_test!(pooled_concurrent_keepalive_and_cold_connect_never_abort_or_swap_time
     // Warm up one keep-alive connection.
     assert_eq!(get_text(&http, &srv.url_for("/warmup")).await, "warm-ok");
     // Fire warm keep-alive GET (/hold) and concurrent cold-connect POST (/post).
-    let f_warm = http.get(srv.url_for("/hold")).send();
-    tokio::pin!(f_warm);
-    let f_cold = http.post(srv.url_for("/post")).body("cold-post-ok").send();
+    let (f_warm, f_cold) = (http.get(srv.url_for("/hold")).send(), http.post(srv.url_for("/post")).body("cold-post-ok").send());
+    drive_until!(f_warm, warm_in_flight, "warm entered");
     tokio::pin!(f_cold);
-    tokio::select! {
-      _ = &mut f_warm => panic!("warm finished before release"),
-      () = timed(warm_in_flight.notified(), "warm entered") => {}
-    }
     // Wait until the second (cold) connection is established, then release warm first so it finishes while cold is in flight.
     let (r_warm, r_cold) = tokio::join!(
       async {
@@ -2936,130 +2861,68 @@ http_test!(pooled_concurrent_keepalive_and_cold_connect_never_abort_or_swap_time
   // 2. Concurrent warm keep-alive + delayed TLS handshake POST on the same authority.
   #[cfg(feature = "tls")]
   {
-    let _guard = tls_cache_read_guard().await;
-    let listener = bind_std_loopback();
-    let port = listener.local_addr().unwrap().port();
-    let cfg = build_default_tls_server_config();
-    let conn_seq = Arc::new(AtomicUsize::new(0));
-    let warm_in_flight = Arc::new(Notify::new());
-    let release_warm = Arc::new(Notify::new());
-    let gate_hit = Arc::new(Notify::new());
-    let release_tls = Arc::new(Notify::new());
-    let (seq_s, wif_s, rw_s, gh_s, rt_s) = (Arc::clone(&conn_seq), Arc::clone(&warm_in_flight), Arc::clone(&release_warm), Arc::clone(&gate_hit), Arc::clone(&release_tls));
-    let rt_handle = tokio::runtime::Handle::current();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_s = Arc::clone(&stop);
-    let accept_thread = thread::spawn(move || {
-      let _ = listener.set_nonblocking(false);
-      let mut workers = Vec::new();
-      while !stop_s.load(Ordering::Acquire) {
-        let Ok((sock, _)) = listener.accept() else { break };
-        if stop_s.load(Ordering::Acquire) {
-          break;
+    let (cfg, seq) = (build_default_tls_server_config(), Arc::new(AtomicUsize::new(0)));
+    let (warm_in_flight, release_warm, gate_hit, release_tls) = (Arc::new(Notify::new()), Arc::new(Notify::new()), Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (wif_s, rw_s, gh_s, rt_s, h_rt) = (Arc::clone(&warm_in_flight), Arc::clone(&release_warm), Arc::clone(&gate_hit), Arc::clone(&release_tls), tokio::runtime::Handle::current());
+    let srv = spawn_raw_server(move |tcp| {
+      let (id, cfg, wif, rw, gh, rt, h) = (seq.fetch_add(1, Ordering::SeqCst), Arc::clone(&cfg), Arc::clone(&wif_s), Arc::clone(&rw_s), Arc::clone(&gh_s), Arc::clone(&rt_s), h_rt.clone());
+      async move {
+        if id == 1 {
+          gh.notify_one();
+          rt.notified().await;
         }
-        let id = seq_s.fetch_add(1, Ordering::SeqCst);
-        let (cfg, wif, rw, gh, rt, h) = (Arc::clone(&cfg), Arc::clone(&wif_s), Arc::clone(&rw_s), Arc::clone(&gh_s), Arc::clone(&rt_s), rt_handle.clone());
-        workers.push(thread::spawn(move || {
-          if id == 1 {
-            // Stall TLS handshake of connection #2 until warm request finishes.
-            gh.notify_one();
-            h.block_on(rt.notified());
-          }
-          let Ok(mut conn) = rustls::ServerConnection::new(cfg) else { return };
-          let mut sock_ref = &sock;
-          let mut tls = rustls::Stream::new(&mut conn, &mut sock_ref);
-          let mut buf = [0u8; 4096];
-          while let Ok(n) = std::io::Read::read(&mut tls, &mut buf) {
-            if n == 0 {
-              break;
-            }
-            let req = String::from_utf8_lossy(&buf[..n]);
-            if req.contains("/hold") {
+        serve_tls_tcp(tcp, cfg, move |tls, _| {
+          let mut buf = Vec::new();
+          while let Some((rl, _)) = read_sync_http_head(tls, &mut buf) {
+            if rl.contains("/hold") {
               wif.notify_one();
               h.block_on(rw.notified());
             }
-            let body = if req.starts_with("POST ") { b"tls-post-ok".as_slice() } else { b"tls-warm-ok".as_slice() };
+            let body = if rl.starts_with("POST ") { b"tls-post-ok".as_slice() } else { b"tls-warm-ok".as_slice() };
             if tls.write_all(&http_ok_response(body, true)).is_err() || tls.flush().is_err() {
               break;
             }
           }
-        }));
+        })
+        .await;
       }
-      for w in workers {
-        let _ = w.join();
-      }
-    });
+    })
+    .await;
     let (ctx, http) = single_worker_http(HttpConfig::default().tls(test_tls_config()).connect_timeout(3_000).headers_timeout(3_000));
-    let base = format!("https://localhost:{port}");
+    let base = format!("https://localhost:{}", srv.port());
     assert_eq!(get_text(&http, &format!("{base}/warm")).await, "tls-warm-ok");
-    // Hold connection #1 busy on a keep-alive request so the concurrent POST must open connection #2.
     let f_warm = http.get(format!("{base}/hold")).send();
-    tokio::pin!(f_warm);
-    tokio::select! {
-      r = &mut f_warm => panic!("warm TLS GET finished before release: {r:?}"),
-      () = timed(warm_in_flight.notified(), "warm tls entered") => {}
-    }
+    drive_until!(f_warm, warm_in_flight, "warm tls entered");
     let f_post = http.post(format!("{base}/post")).body("payload").send();
-    tokio::pin!(f_post);
-    tokio::select! {
-      r = &mut f_post => panic!("cold TLS POST finished before handshake release: {r:?}"),
-      () = timed(gate_hit.notified(), "tls handshake gated") => {}
-    }
-    // Release warm keep-alive request while cold TLS POST is mid-handshake; must NOT abort cold TLS POST.
+    drive_until!(f_post, gate_hit, "tls handshake gated");
     release_warm.notify_one();
-    let warm_text = timed(f_warm, "warm tls hold").await.unwrap().text().await.unwrap();
-    assert_eq!(warm_text, "tls-warm-ok");
+    assert_eq!(timed(f_warm, "warm tls hold").await.unwrap().text().await.unwrap(), "tls-warm-ok");
     release_tls.notify_one();
-    let post_text = timed(f_post, "cold tls post").await.unwrap().text().await.unwrap();
-    assert_eq!(post_text, "tls-post-ok");
-    stop.store(true, Ordering::Release);
-    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    assert_eq!(timed(f_post, "cold tls post").await.unwrap().text().await.unwrap(), "tls-post-ok");
     ctx.fiber().dispose().await.unwrap();
-    let _ = accept_thread.join();
   }
 
   // 3. Mixed connect_timeout (50ms vs 2000ms) on same authority: only 50ms times out, 2000ms succeeds.
   #[cfg(feature = "tls")]
   {
-    let _guard = tls_cache_read_guard().await;
-    let listener = bind_std_loopback();
-    let port = listener.local_addr().unwrap().port();
-    let cfg = build_default_tls_server_config();
-    let release_all = Arc::new(Notify::new());
-    let release_s = Arc::clone(&release_all);
-    let rt_handle = tokio::runtime::Handle::current();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_s = Arc::clone(&stop);
-    let accept_thread = thread::spawn(move || {
-      let mut workers = Vec::new();
-      while !stop_s.load(Ordering::Acquire) {
-        let Ok((sock, _)) = listener.accept() else { break };
-        if stop_s.load(Ordering::Acquire) {
-          break;
-        }
-        let (cfg, rel, h) = (Arc::clone(&cfg), Arc::clone(&release_s), rt_handle.clone());
-        workers.push(thread::spawn(move || {
-          h.block_on(rel.notified());
-          let Ok(mut conn) = rustls::ServerConnection::new(cfg) else { return };
-          let mut sock_ref = &sock;
-          let mut tls = rustls::Stream::new(&mut conn, &mut sock_ref);
-          let mut buf = [0u8; 4096];
-          if let Ok(n) = std::io::Read::read(&mut tls, &mut buf)
-            && n > 0
-          {
-            let _ = tls.write_all(&http_ok_response(b"long-timeout-ok", false));
-            let _ = tls.flush();
+    let (cfg, release_all) = (build_default_tls_server_config(), Arc::new(Notify::new()));
+    let rel_s = Arc::clone(&release_all);
+    let srv = spawn_raw_server(move |tcp| {
+      let (cfg, rel) = (Arc::clone(&cfg), Arc::clone(&rel_s));
+      async move {
+        rel.notified().await;
+        serve_tls_tcp(tcp, cfg, |tls, _| {
+          if read_sync_http_head(tls, &mut Vec::new()).is_some() {
+            let _ = (tls.write_all(&http_ok_response(b"long-timeout-ok", false)), tls.flush());
           }
-        }));
+        })
+        .await;
       }
-      for w in workers {
-        let _ = w.join();
-      }
-    });
+    })
+    .await;
     let (ctx, http) = single_worker_http(HttpConfig::default().tls(test_tls_config()));
-    let url = format!("https://localhost:{port}/mixed");
-    let f_fast = http.get(&url).connect_timeout(50).send();
-    let f_slow = http.get(&url).connect_timeout(2_000).send();
+    let url = format!("https://localhost:{}/mixed", srv.port());
+    let (f_fast, f_slow) = (http.get(&url).connect_timeout(50).send(), http.get(&url).connect_timeout(2_000).send());
     tokio::pin!(f_fast);
     tokio::pin!(f_slow);
     let fast_err = tokio::select! {
@@ -3068,12 +2931,8 @@ http_test!(pooled_concurrent_keepalive_and_cold_connect_never_abort_or_swap_time
     };
     assert_timeout(&fast_err, 50);
     release_all.notify_waiters();
-    let slow_text = timed(f_slow, "2000ms request").await.unwrap().text().await.unwrap();
-    assert_eq!(slow_text, "long-timeout-ok");
-    stop.store(true, Ordering::Release);
-    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    assert_eq!(timed(f_slow, "2000ms request").await.unwrap().text().await.unwrap(), "long-timeout-ok");
     ctx.fiber().dispose().await.unwrap();
-    let _ = accept_thread.join();
   }
 
   // 4. AbortSignal cancels an in-flight stalled connect immediately.
@@ -3158,4 +3017,65 @@ http_test!(decompress_stream_supports_more_than_four_layers_enforces_ratio_and_p
     }
   }
   assert_eq!(seen.as_deref(), Some("UPSTREAM_SENTINEL"));
+});
+
+http_test!(resolve_overrides_single_multi_redirect_port0_precedence_extend_and_ssrf, {
+  let srv_a = RouteServer::new()
+    .route("/ok", |_| RouteAction::ok("from-a"))
+    .route("/redir", |_| RouteAction::raw(b"HTTP/1.1 302 Found\r\nLocation: http://service-b.cordis.test/final\r\nContent-Length: 0\r\n\r\n", true))
+    .spawn()
+    .await;
+  let srv_b = RouteServer::new().route("/final", |_| RouteAction::ok("from-b")).route("/ok", |_| RouteAction::ok("from-b-ok")).spawn().await;
+  let srv_c = RouteServer::new().route("/final", |_| RouteAction::ok("from-c")).route("/ok", |_| RouteAction::ok("from-c-ok")).spawn().await;
+
+  // Bind and immediately drop a listener to get a guaranteed refused port for failover testing.
+  let refused_addr = {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    l.local_addr().unwrap()
+  };
+
+  let (ctx, http) = single_worker_http(
+    HttpConfig::new()
+      .resolve("Service-A.Cordis.Test", srv_a.addr())
+      .resolve_to_addrs("service-b.cordis.test", [refused_addr, srv_b.addr()])
+      .resolve("port0.cordis.test", SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+  );
+
+  // 1. Single-address resolve override routes synthetic hostname to srv_a.
+  assert_eq!(http.get("http://service-a.cordis.test/ok").send().await.unwrap().text().await.unwrap(), "from-a");
+
+  // 2. Multi-address resolve_to_addrs fails over from refused_addr to srv_b.
+  assert_eq!(http.get("http://service-b.cordis.test/final").send().await.unwrap().text().await.unwrap(), "from-b");
+
+  // 3. Cross-origin redirect clears prior pinned_addrs and re-resolves service-b.cordis.test from HttpConfig.
+  assert_eq!(http.get("http://service-a.cordis.test/redir").send().await.unwrap().text().await.unwrap(), "from-b");
+
+  // 4. Port-0 override substitutes the URL's effective port.
+  assert_eq!(http.get(format!("http://port0.cordis.test:{}/ok", srv_a.port())).send().await.unwrap().text().await.unwrap(), "from-a");
+
+  // 5. Per-request RequestConfig::pinned_addrs takes precedence over HttpConfig::resolve_overrides.
+  assert_eq!(http.get("http://service-a.cordis.test/ok").pinned_addrs(vec![srv_c.addr()]).send().await.unwrap().text().await.unwrap(), "from-c-ok");
+
+  // 6. RedirectAction::follow_pinned takes precedence over HttpConfig::resolve_overrides on cross-origin redirect.
+  let c_addr = srv_c.addr();
+  let hook = Arc::new(move |_hop| {
+    let fut: BoxFuture<'static, Result<RedirectAction, HttpError>> = Box::pin(async move { Ok(RedirectAction::follow_pinned(vec![c_addr])) });
+    fut
+  });
+  assert_eq!(http.get("http://service-a.cordis.test/redir").on_redirect(hook).send().await.unwrap().text().await.unwrap(), "from-c");
+
+  // 7. Http::extend merges resolve_overrides (preserves base host, adds/overrides child host).
+  let extended = http.extend(HttpConfig::new().resolve("service-c.cordis.test", srv_c.addr()).resolve("service-b.cordis.test", srv_c.addr()));
+  assert_eq!(extended.get("http://service-a.cordis.test/ok").send().await.unwrap().text().await.unwrap(), "from-a");
+  assert_eq!(extended.get("http://service-c.cordis.test/ok").send().await.unwrap().text().await.unwrap(), "from-c-ok");
+  assert_eq!(extended.get("http://service-a.cordis.test/redir").send().await.unwrap().text().await.unwrap(), "from-c");
+
+  // 8. SSRF protection blocks private/loopback IPs supplied via resolve_overrides when block_private_ips is enabled.
+  let ssrf_err = http.get("http://service-a.cordis.test/ok").block_private_ips(true).send().await.unwrap_err();
+  assert_err_code_msg(&ssrf_err, HttpErrorCode::ConfigError, "SSRF");
+  let private_http = http.extend(HttpConfig::new().block_private_ips(true).resolve("priv.cordis.test", "10.0.0.1:80".parse().unwrap()));
+  let priv_err = private_http.get("http://priv.cordis.test/ok").send().await.unwrap_err();
+  assert_err_code_msg(&priv_err, HttpErrorCode::ConfigError, "SSRF");
+
+  ctx.fiber().dispose().await.unwrap();
 });

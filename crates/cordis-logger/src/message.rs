@@ -3,7 +3,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use cordis_integrity::codec::PostcardDecodeError;
+use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError};
 use serde::{Deserialize, Serialize};
 
 use crate::level::LoggerType;
@@ -17,22 +17,62 @@ pub enum LogValue {
   Float(f64),
   Bool(bool),
   Null,
+  Array(Vec<LogValue>),
+  Object(BTreeMap<String, LogValue>),
 }
+const _: () = assert!(std::mem::size_of::<LogValue>() <= 32);
 impl LogValue {
   pub fn as_str(&self) -> Option<&str> {
     if let Self::String(s) = self { Some(s) } else { None }
   }
+  pub fn as_array(&self) -> Option<&[LogValue]> {
+    if let Self::Array(a) = self { Some(a) } else { None }
+  }
+  pub fn as_object(&self) -> Option<&BTreeMap<String, LogValue>> {
+    if let Self::Object(m) = self { Some(m) } else { None }
+  }
+  fn fmt_bounded(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
+    match self {
+      Self::String(s) => f.write_str(s),
+      Self::Int(v) => fmt::Display::fmt(v, f),
+      Self::Uint(v) => fmt::Display::fmt(v, f),
+      Self::Float(v) => fmt::Display::fmt(v, f),
+      Self::Bool(v) => fmt::Display::fmt(v, f),
+      Self::Null => f.write_str("null"),
+      Self::Array(items) => {
+        if depth >= DEFAULT_MAX_POSTCARD_DEPTH {
+          return f.write_str("[...]");
+        }
+        f.write_str("[")?;
+        for (i, item) in items.iter().enumerate() {
+          if i > 0 {
+            f.write_str(", ")?;
+          }
+          item.fmt_bounded(f, depth + 1)?;
+        }
+        f.write_str("]")
+      }
+      Self::Object(map) => {
+        if depth >= DEFAULT_MAX_POSTCARD_DEPTH {
+          return f.write_str("{...}");
+        }
+        f.write_str("{")?;
+        for (i, (k, v)) in map.iter().enumerate() {
+          if i > 0 {
+            f.write_str(", ")?;
+          }
+          f.write_str(k)?;
+          f.write_str(": ")?;
+          v.fmt_bounded(f, depth + 1)?;
+        }
+        f.write_str("}")
+      }
+    }
+  }
 }
 impl fmt::Display for LogValue {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match self {
-      Self::String(s) => f.write_str(s),
-      Self::Int(v) => v.fmt(f),
-      Self::Uint(v) => v.fmt(f),
-      Self::Float(v) => v.fmt(f),
-      Self::Bool(v) => v.fmt(f),
-      Self::Null => f.write_str("null"),
-    }
+    self.fmt_bounded(f, 0)
   }
 }
 macro_rules! impl_log_value_from {
@@ -51,6 +91,16 @@ impl<T: Into<LogValue>> From<Option<T>> for LogValue {
     v.map_or(Self::Null, Into::into)
   }
 }
+impl<T: Into<LogValue>> From<Vec<T>> for LogValue {
+  fn from(v: Vec<T>) -> Self {
+    Self::Array(v.into_iter().map(Into::into).collect())
+  }
+}
+impl<T: Into<LogValue>> From<BTreeMap<String, T>> for LogValue {
+  fn from(m: BTreeMap<String, T>) -> Self {
+    Self::Object(m.into_iter().map(|(k, v)| (k, v.into())).collect())
+  }
+}
 
 pub(crate) type BindingsArc = Arc<BTreeMap<String, LogValue>>;
 pub(crate) type FlatBindingsArc = Arc<Vec<(String, LogValue)>>;
@@ -67,14 +117,16 @@ impl Clone for Bindings {
   }
 }
 impl Bindings {
-  pub fn from_parent(parent: BindingsArc) -> Self {
-    if parent.is_empty() {
+  fn from_flat(flat: Vec<(String, LogValue)>) -> Self {
+    if flat.is_empty() {
       Self::default()
     } else {
-      let flat: FlatBindingsArc = Arc::new(parent.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
       let len = flat.len();
-      Self { parent: Some(flat), overlay: Vec::new(), len: AtomicUsize::new(len) }
+      Self { parent: Some(Arc::new(flat)), overlay: Vec::new(), len: AtomicUsize::new(len) }
     }
+  }
+  pub fn from_parent(parent: BindingsArc) -> Self {
+    Self::from_flat(parent.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
   }
   #[inline]
   fn set_flat_parent(&mut self, flat: Option<&FlatBindingsArc>, len: usize) {
@@ -132,13 +184,6 @@ impl Bindings {
       (Some(s), true) => s.iter().try_for_each(|(k, v)| f(k, v)),
       (Some(_), false) => self.iter().try_for_each(|(k, v)| f(k, v)),
     }
-  }
-  #[inline]
-  pub(crate) fn for_each_entry(&self, mut f: impl FnMut(&str, &LogValue)) {
-    let _ = self.try_for_each_entry::<std::convert::Infallible>(|k, v| {
-      f(k, v);
-      Ok(())
-    });
   }
   fn find_in<'a>(slice: &'a [(String, LogValue)], key: &str) -> Option<&'a LogValue> {
     slice.binary_search_by(|(k, _)| k.as_str().cmp(key)).ok().map(|i| &slice[i].1)
@@ -225,13 +270,7 @@ impl PartialEq for Bindings {
 }
 impl From<BTreeMap<String, LogValue>> for Bindings {
   fn from(map: BTreeMap<String, LogValue>) -> Self {
-    if map.is_empty() {
-      Self::default()
-    } else {
-      let flat: FlatBindingsArc = Arc::new(map.into_iter().collect());
-      let len = flat.len();
-      Self { parent: Some(flat), overlay: Vec::new(), len: AtomicUsize::new(len) }
-    }
+    Self::from_flat(map.into_iter().collect())
   }
 }
 impl From<BindingsArc> for Bindings {
@@ -292,18 +331,10 @@ impl Message {
     let ctx = SpanContext::new(self.trace_id?, self.span_id?, self.trace_flags);
     ctx.is_valid().then_some(ctx)
   }
-  #[inline]
-  pub(crate) fn has_invalid_trace_fields(&self) -> bool {
-    (self.trace_id.is_some() || self.span_id.is_some() || self.trace_flags != 0) && self.valid_span_context().is_none()
-  }
   pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-    if self.has_invalid_trace_fields() {
-      let mut sanitized = self.clone();
-      (sanitized.trace_id, sanitized.span_id, sanitized.trace_flags) = (None, None, 0);
-      cordis_integrity::codec::encode_postcard(&sanitized)
-    } else {
-      cordis_integrity::codec::encode_postcard(self)
-    }
+    let mut out = Vec::with_capacity(128);
+    crate::format::encode_message_postcard_into(&mut out, self).map_err(|()| postcard::Error::SerdeSerCustom)?;
+    Ok(out)
   }
   pub fn from_postcard(bytes: &[u8]) -> Result<Self, PostcardDecodeError> {
     cordis_integrity::codec::decode_postcard_bounded(bytes)

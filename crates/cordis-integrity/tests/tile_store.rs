@@ -868,3 +868,231 @@ fn retained_ledger_tile_proof_benchmark() {
     assert!(root_us < 500.0 && inc_us < 500.0 && con_us < 500.0);
   }
 }
+
+#[cfg(unix)]
+#[test]
+fn posix_tile_store_rejects_planted_symlinks_inside_and_outside_root() {
+  use std::os::unix::fs::symlink;
+
+  let outside = TempDir::new("symlink-outside");
+  let outside_file = outside.path().join("secret-tile");
+  let hashes = tile_hashes();
+  let full_bytes: Vec<u8> = hashes.iter().flat_map(|h| *h.as_bytes()).collect();
+  fs::write(&outside_file, &full_bytes).unwrap();
+  let outside_dir = outside.path().join("external-dir");
+  fs::create_dir_all(&outside_dir).unwrap();
+  let outside_sentinel = outside_dir.join("5");
+  fs::write(&outside_sentinel, &full_bytes[..5 * TILE_HASH_LEN]).unwrap();
+
+  let tmp = TempDir::new("symlink-root");
+  let store = PosixTileStore::new(tmp.path()).unwrap();
+  store.write_tile(0, 10, &hashes).unwrap();
+  let valid_inside_file = store.tile_path(0, 10, TILE_WIDTH).unwrap();
+
+  // 1. Leaf full tile symlink pointing outside root
+  let link_outside = store.tile_path(0, 0, TILE_WIDTH).unwrap();
+  symlink(&outside_file, &link_outside).unwrap();
+  assert!(matches!(store.read_tile(0, 0, TILE_WIDTH), Err(IntegrityError::Io { .. })));
+  assert!(matches!(store.read_tile(0, 0, 5), Err(IntegrityError::Io { .. })));
+  assert!(matches!(store.write_tile(0, 0, &hashes), Err(IntegrityError::Io { .. })));
+
+  // 2. Leaf full tile symlink pointing inside root
+  let link_inside = store.tile_path(0, 1, TILE_WIDTH).unwrap();
+  symlink(&valid_inside_file, &link_inside).unwrap();
+  assert!(matches!(store.read_tile(0, 1, TILE_WIDTH), Err(IntegrityError::Io { .. })));
+  assert!(matches!(store.write_tile(0, 1, &hashes), Err(IntegrityError::Io { .. })));
+
+  // 3. Partial directory symlink pointing outside root; pruning must not follow or delete target
+  let pdir_link = store.tile_path(0, 2, 5).unwrap().parent().unwrap().to_path_buf();
+  symlink(&outside_dir, &pdir_link).unwrap();
+  assert!(matches!(store.read_tile(0, 2, 5), Err(IntegrityError::Io { .. })));
+  assert!(matches!(store.write_tile(0, 2, &hashes[..5]), Err(IntegrityError::Io { .. })));
+  assert!(outside_sentinel.exists());
+
+  // 4. Intermediate directory symlink (`tile/1` -> outside_dir)
+  let lvl1_link = tmp.path().join("tile/1");
+  symlink(&outside_dir, &lvl1_link).unwrap();
+  assert!(matches!(store.read_tile(1, 0, TILE_WIDTH), Err(IntegrityError::Io { .. })));
+  assert!(matches!(store.write_tile(1, 0, &hashes[..1]), Err(IntegrityError::Io { .. })));
+  assert!(outside_sentinel.exists());
+}
+
+#[test]
+fn posix_tile_store_concurrent_lock_free_reads_during_multi_stripe_writes() {
+  let tmp = TempDir::new("lock-free-multi-stripe");
+  let store = Arc::new(PosixTileStore::new(tmp.path()).unwrap());
+  let hashes = Arc::new(tile_hashes());
+
+  // Pre-seed cold full tiles and hot partial tiles across distinct stripes
+  for idx in 0..8u64 {
+    store.write_tile(0, 100 + idx, &hashes).unwrap();
+    store.write_tile(0, idx, &hashes[..1]).unwrap();
+  }
+
+  let writers_n = 4usize;
+  let readers_n = 4usize;
+  let done = Arc::new(AtomicBool::new(false));
+  let start = Arc::new(std::sync::Barrier::new(writers_n + readers_n));
+
+  let writers: Vec<_> = (0..writers_n)
+    .map(|wid| {
+      let (store, hashes, start) = (Arc::clone(&store), Arc::clone(&hashes), Arc::clone(&start));
+      std::thread::spawn(move || {
+        start.wait();
+        for offset in 0..2u64 {
+          let tile_idx = (wid as u64) * 2 + offset;
+          for w in [2usize, 8, 32, 128, 255, TILE_WIDTH] {
+            store.write_tile(0, tile_idx, &hashes[..w]).unwrap();
+          }
+        }
+      })
+    })
+    .collect();
+
+  let readers: Vec<_> = (0..readers_n)
+    .map(|rid| {
+      let (store, hashes, done, start) = (Arc::clone(&store), Arc::clone(&hashes), Arc::clone(&done), Arc::clone(&start));
+      std::thread::spawn(move || {
+        start.wait();
+        let mut iter = 0usize;
+        loop {
+          let hot_idx = ((iter + rid) % 8) as u64;
+          let cold_idx = 100 + hot_idx;
+          assert_eq!(store.read_tile(0, cold_idx, TILE_WIDTH).unwrap().unwrap(), *hashes);
+          assert_eq!(store.read_tile(0, hot_idx, 1).unwrap().unwrap(), hashes[..1]);
+          iter += 1;
+          if done.load(Ordering::Acquire) && iter >= 64 {
+            break;
+          }
+        }
+      })
+    })
+    .collect();
+
+  for w in writers {
+    w.join().unwrap();
+  }
+  done.store(true, Ordering::Release);
+  for r in readers {
+    r.join().unwrap();
+  }
+  for idx in 0..8u64 {
+    assert_eq!(store.read_tile(0, idx, TILE_WIDTH).unwrap().unwrap(), *hashes);
+  }
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_tile_store_mid_batch_sync_failure_rolls_back_and_invalidates_active_slots() {
+  use std::os::unix::fs::PermissionsExt;
+
+  let tmp = TempDir::new("mid-batch-rollback");
+  let posix = Arc::new(PosixTileStore::new(tmp.path()).unwrap());
+  let counting_reads = Arc::new(AtomicUsize::new(0));
+  struct ReadCountingProxy {
+    inner: Arc<PosixTileStore>,
+    reads: Arc<AtomicUsize>,
+  }
+  impl MerkleTileStore for ReadCountingProxy {
+    fn read_tile(&self, level: u8, index: u64, width: usize) -> Result<Option<Vec<Blake3Hash>>, IntegrityError> {
+      self.reads.fetch_add(1, Ordering::Relaxed);
+      self.inner.read_tile(level, index, width)
+    }
+    fn write_tile(&self, level: u8, index: u64, hashes: &[Blake3Hash]) -> Result<(), IntegrityError> {
+      self.inner.write_tile(level, index, hashes)
+    }
+    fn write_tiles(&self, batch: &[TileWrite<'_>]) -> Result<(), IntegrityError> {
+      self.inner.write_tiles(batch)
+    }
+  }
+
+  let proxy = Arc::new(ReadCountingProxy { inner: Arc::clone(&posix), reads: Arc::clone(&counting_reads) });
+  let limits = LedgerLimits { max_entries: 16, ..LedgerLimits::default() };
+  let mut ledger = IntegrityLedger::with_tile_store(limits, proxy as Arc<dyn MerkleTileStore>);
+  let mut entry_hashes: Vec<_> = (0..255u64).map(|i| ledger.append("rb", blake3_hash(&i.to_le_bytes())).unwrap().entry_hash).collect();
+
+  // Make tile/0 write+execute only (0o300): staging and rename succeed, but sync_dir(O_RDONLY) fails!
+  let lvl0_dir = posix.tile_path(0, 0, TILE_WIDTH).unwrap().parent().unwrap().to_path_buf();
+  fs::set_permissions(&lvl0_dir, fs::Permissions::from_mode(0o300)).unwrap();
+
+  let res = ledger.append("rb", blake3_hash(b"rollover-fail"));
+  fs::set_permissions(&lvl0_dir, fs::Permissions::from_mode(0o700)).unwrap();
+  assert!(matches!(res, Err(IntegrityError::Io { .. })));
+  assert_eq!(ledger.total_count(), 255);
+
+  // Both newly published targets (level 1 partial and level 0 full) must be rolled back,
+  // and the superseded level-0 partial (width 255) must remain intact (not pruned).
+  assert!(!posix.tile_path(1, 0, 1).unwrap().exists());
+  assert!(!posix.tile_path(0, 0, TILE_WIDTH).unwrap().exists());
+  assert!(posix.tile_path(0, 0, 255).unwrap().exists());
+
+  // Because LedgerTileStore::append_leaf invalidated active slots on write_tiles error,
+  // the next append must reload verified partial state from the store via read_tile.
+  let reads_before = counting_reads.load(Ordering::Relaxed);
+  let eh_255 = ledger.append("rb", blake3_hash(b"rollover-retry")).unwrap().entry_hash;
+  entry_hashes.push(eh_255);
+  assert!(counting_reads.load(Ordering::Relaxed) > reads_before);
+  assert_eq!(ledger.total_count(), 256);
+  assert!(posix.tile_path(0, 0, TILE_WIDTH).unwrap().exists());
+  assert!(posix.tile_path(1, 0, 1).unwrap().exists());
+  verify_inclusion(&ledger.merkle_inclusion_proof(0).unwrap(), &entry_hashes[0], &ledger.merkle_root()).unwrap();
+  verify_inclusion(&ledger.merkle_inclusion_proof(255).unwrap(), &eh_255, &ledger.merkle_root()).unwrap();
+}
+
+#[test]
+fn posix_tile_store_ignores_non_canonical_partial_width_filenames() {
+  let tmp = TempDir::new("non-canonical-partial");
+  let store = PosixTileStore::new(tmp.path()).unwrap();
+  let hashes = tile_hashes();
+  let pdir = store.tile_path(0, 0, 1).unwrap().parent().unwrap().to_path_buf();
+  fs::create_dir_all(&pdir).unwrap();
+
+  let decoy_20_bytes: Vec<u8> = (0..20usize).flat_map(|i| *blake3_hash(&format!("decoy-{i}").into_bytes()).as_bytes()).collect();
+  fs::write(pdir.join("020"), &decoy_20_bytes).unwrap();
+  fs::write(pdir.join("+20"), &decoy_20_bytes).unwrap();
+
+  // Neither leading-zero ("020") nor signed ("+20") partial filenames are recognized as valid widths.
+  assert_eq!(store.read_tile(0, 0, 10).unwrap(), None);
+  assert_eq!(store.read_tile(0, 0, 20).unwrap(), None);
+
+  // Writing canonical partial width 5 succeeds without colliding with non-canonical decoy filenames.
+  store.write_tile(0, 0, &hashes[..5]).unwrap();
+  assert_eq!(store.read_tile(0, 0, 5).unwrap().unwrap(), hashes[..5]);
+  assert_eq!(store.read_tile(0, 0, 10).unwrap(), None);
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn verify_prefix_with_root_propagates_tile_store_io_error() {
+  use cordis_integrity::{MlDsa65Keypair, VerifyPolicy};
+
+  let kp = MlDsa65Keypair::from_seed(&[0x33u8; 32]);
+  let pol = VerifyPolicy::with_public_key(kp.public_key());
+  let limits = LedgerLimits { max_entries: 512, ..LedgerLimits::default() };
+
+  let backing = Arc::new(MemoryTileStore::new());
+  let mut ledger = IntegrityLedger::with_tile_store(limits, Arc::clone(&backing) as Arc<dyn MerkleTileStore>);
+  for i in 0..260u64 {
+    ledger.append("io", blake3_hash(&i.to_le_bytes())).unwrap();
+  }
+  let cp_260 = ledger.sign_checkpoint_deterministic(kp.secret_key()).unwrap();
+  for i in 260..300u64 {
+    ledger.append("io", blake3_hash(&i.to_le_bytes())).unwrap();
+  }
+  let cp_300 = ledger.sign_checkpoint_deterministic(kp.secret_key()).unwrap();
+  let wire = ledger.to_postcard().unwrap();
+
+  let faulty = Arc::new(FaultInjectingTileStore::new(Arc::clone(&backing) as Arc<dyn MerkleTileStore>));
+  let reloaded = IntegrityLedger::from_postcard_verified_with_tile_store(&wire, limits, Arc::clone(&faulty) as Arc<dyn MerkleTileStore>).unwrap();
+
+  // Healthy tile store verifies cleanly.
+  assert_eq!(reloaded.try_merkle_root_at(260).unwrap(), Some(cp_260.merkle_root));
+  assert!(reloaded.verify_extends_checkpoint(&cp_260, &pol).is_ok());
+  assert!(reloaded.verify_checkpoint_continuity(&cp_260, &cp_300, &pol).is_ok());
+
+  // Injecting a level-1 tile read error must propagate IntegrityError::Io rather than SequenceMismatch.
+  faulty.fail_read_level.store(1, Ordering::Relaxed);
+  assert!(matches!(reloaded.try_merkle_root_at(260), Err(IntegrityError::Io { .. })));
+  assert!(matches!(reloaded.verify_extends_checkpoint(&cp_260, &pol), Err(IntegrityError::Io { .. })));
+  assert!(matches!(reloaded.verify_checkpoint_continuity(&cp_260, &cp_300, &pol), Err(IntegrityError::Io { .. })));
+}

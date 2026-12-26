@@ -94,15 +94,7 @@ impl<K, V> HeapTable<K, V> {
   }
 
   #[inline]
-  fn prepare_upsert(&mut self, hash: u64, eq: impl FnMut(&K) -> bool) -> (usize, bool) {
-    if (self.len + 1) * 2 > self.slots.len() {
-      self.grow();
-    }
-    self.find_slot_by_hash(hash, eq)
-  }
-
-  #[inline]
-  fn finish_upsert(&mut self, idx: usize, found: bool, hash: u64, make_key: impl FnOnce() -> K, val: V, overwrite: bool) -> (Option<V>, bool) {
+  fn finish_upsert(&mut self, hash: u64, idx: usize, found: bool, make_key: impl FnOnce() -> K, val: V, overwrite: bool) -> (Option<V>, bool) {
     if found {
       if overwrite && let Some(slot) = &mut self.slots[idx] {
         return (Some(core::mem::replace(&mut slot.val, val)), false);
@@ -115,24 +107,25 @@ impl<K, V> HeapTable<K, V> {
   }
 
   #[inline]
-  pub fn get_by_hash(&self, hash: u64, eq: impl FnMut(&K) -> bool) -> Option<&V> {
-    if self.len == 0 {
-      return None;
+  pub fn upsert_by_hash(&mut self, hash: u64, eq: impl FnMut(&K) -> bool, make_key: impl FnOnce() -> K, val: V, overwrite: bool) -> (Option<V>, bool) {
+    if (self.len + 1) * 2 > self.slots.len() {
+      self.grow();
     }
     let (idx, found) = self.find_slot_by_hash(hash, eq);
-    found.then(|| self.slots[idx].as_ref().map(|s| &s.val)).flatten()
+    self.finish_upsert(hash, idx, found, make_key, val, overwrite)
+  }
+
+  #[inline]
+  pub fn get_by_hash(&self, hash: u64, eq: impl FnMut(&K) -> bool) -> Option<&V> {
+    (self.len != 0).then(|| self.find_slot_by_hash(hash, eq)).and_then(|(i, ok)| ok.then(|| self.slots[i].as_ref().map(|s| &s.val)).flatten())
   }
   #[inline]
   pub fn get_mut_by_hash(&mut self, hash: u64, eq: impl FnMut(&K) -> bool) -> Option<&mut V> {
     if self.len == 0 {
       return None;
     }
-    let (idx, found) = self.find_slot_by_hash(hash, eq);
-    found.then(|| self.slots[idx].as_mut().map(|s| &mut s.val)).flatten()
-  }
-  pub fn upsert_by_hash(&mut self, hash: u64, eq: impl FnMut(&K) -> bool, make_key: impl FnOnce() -> K, val: V, overwrite: bool) -> (Option<V>, bool) {
-    let (idx, found) = self.prepare_upsert(hash, eq);
-    self.finish_upsert(idx, found, hash, make_key, val, overwrite)
+    let (i, ok) = self.find_slot_by_hash(hash, eq);
+    ok.then(|| self.slots[i].as_mut().map(|s| &mut s.val)).flatten()
   }
   pub fn remove_by_hash(&mut self, hash: u64, eq: impl FnMut(&K) -> bool) -> Option<V> {
     if self.len == 0 {
@@ -182,8 +175,11 @@ impl<K, V> HeapTable<K, V> {
     K: Eq + Hash,
   {
     let hash = hash_key(self.seed, &key);
-    let (idx, found) = self.prepare_upsert(hash, |k| *k == key);
-    self.finish_upsert(idx, found, hash, || key, val, overwrite)
+    if (self.len + 1) * 2 > self.slots.len() {
+      self.grow();
+    }
+    let (idx, found) = self.find_slot_by_hash(hash, |k| *k == key);
+    self.finish_upsert(hash, idx, found, || key, val, overwrite)
   }
   #[inline]
   pub fn insert(&mut self, key: K, val: V) -> Option<V>

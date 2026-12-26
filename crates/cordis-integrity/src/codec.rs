@@ -402,16 +402,9 @@ impl_depth_wrap!(
 );
 
 pub fn encode_hex_lower(bytes: &[u8]) -> String {
-  if bytes.len() <= 64 {
-    let mut buf = [0u8; 128];
-    for (&b, dst) in bytes.iter().zip(buf.as_chunks_mut::<2>().0) {
-      *dst = HEX_PAIR_LUT[b as usize];
-    }
-    return core::str::from_utf8(&buf[..bytes.len() * 2]).map(String::from).unwrap_or_default();
-  }
-  let mut out = Vec::with_capacity(bytes.len().saturating_mul(2));
-  for &b in bytes {
-    out.extend_from_slice(&HEX_PAIR_LUT[b as usize]);
+  let mut out = vec![0u8; bytes.len().saturating_mul(2)];
+  for (dst, &b) in out.as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
+    *dst = HEX_PAIR_LUT[b as usize];
   }
   String::from_utf8(out).unwrap_or_default()
 }
@@ -437,13 +430,8 @@ impl_display_error!(VarintError, |s, f| f.write_str(match s {
 
 /// Returns the encoded LEB128 varint byte length of `value`.
 #[inline]
-pub const fn varint_u64_len(mut value: u64) -> usize {
-  let mut len = 1;
-  while value >= 0x80 {
-    value >>= 7;
-    len += 1;
-  }
-  len
+pub const fn varint_u64_len(value: u64) -> usize {
+  ((63 - (value | 1).leading_zeros()) as usize) / 7 + 1
 }
 
 /// Returns the encoded postcard LEB128 varint byte length of `n`.
@@ -623,21 +611,21 @@ impl<'a, 'b> WireReader<'a, 'b> {
     self.cursor.set_remaining(rem);
   }
   #[inline]
-  fn map_err(&self, err: WireCursorError) -> crate::error::IntegrityError {
-    crate::error::IntegrityError::Serialization(alloc::format!("failed to decode {}: {err}", self.label))
+  fn err(&self, detail: impl fmt::Display) -> crate::error::IntegrityError {
+    crate::error::IntegrityError::Serialization(alloc::format!("failed to decode {}: {detail}", self.label))
   }
   #[inline]
   pub(crate) fn read_varint_u64(&mut self) -> Result<u64, crate::error::IntegrityError> {
-    self.cursor.read_varint_u64().map_err(|e| self.map_err(e))
+    self.cursor.read_varint_u64().map_err(|e| self.err(e))
   }
   #[cfg(feature = "pqc")]
   #[inline]
   pub(crate) fn read_u16(&mut self) -> Result<u16, crate::error::IntegrityError> {
-    u16::try_from(self.read_varint_u64()?).map_err(|_| crate::error::IntegrityError::Serialization(alloc::format!("failed to decode {}: invalid encoding", self.label)))
+    u16::try_from(self.read_varint_u64()?).map_err(|_| self.err("invalid encoding"))
   }
   #[inline]
   pub(crate) fn read_usize(&mut self) -> Result<usize, crate::error::IntegrityError> {
-    self.cursor.read_varint_usize().map_err(|e| self.map_err(e))
+    self.cursor.read_varint_usize().map_err(|e| self.err(e))
   }
   #[inline]
   pub(crate) fn read_bounded_len(&mut self, limit: usize, kind: &'static str) -> Result<usize, crate::error::IntegrityError> {
@@ -658,25 +646,23 @@ impl<'a, 'b> WireReader<'a, 'b> {
   }
   #[cfg(feature = "pqc")]
   #[inline]
-  pub(crate) fn read_u8(&mut self) -> Result<u8, crate::error::IntegrityError> {
-    self.cursor.read_u8().map_err(|e| self.map_err(e))
+  fn read_u8(&mut self) -> Result<u8, crate::error::IntegrityError> {
+    self.cursor.read_u8().map_err(|e| self.err(e))
   }
   #[inline]
   pub(crate) fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], crate::error::IntegrityError> {
-    self.cursor.read_bytes(len).map_err(|e| self.map_err(e))
+    self.cursor.read_bytes(len).map_err(|e| self.err(e))
   }
   #[inline]
   pub(crate) fn read_hash(&mut self) -> Result<crate::hash::Blake3Hash, crate::error::IntegrityError> {
-    let head = self.read_bytes(32)?;
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(head);
-    Ok(crate::hash::Blake3Hash::from_bytes(arr))
+    let head: [u8; 32] = self.read_bytes(32)?.try_into().map_err(|_| self.err("unexpected end of input"))?;
+    Ok(crate::hash::Blake3Hash::from_bytes(head))
   }
   #[cfg(feature = "pqc")]
   #[inline]
   pub(crate) fn read_fixed_prefixed(&mut self, expected: usize) -> Result<&'a [u8], crate::error::IntegrityError> {
     if self.read_varint_u64()? != expected as u64 {
-      return Err(crate::error::IntegrityError::Serialization(alloc::format!("failed to decode {}: invalid encoding", self.label)));
+      return Err(self.err("invalid encoding"));
     }
     self.read_bytes(expected)
   }
