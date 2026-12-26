@@ -10,8 +10,11 @@ use std::{
   future::Future,
   pin::Pin,
   prelude::v1::*,
-  sync::{Arc, Mutex, MutexGuard},
-  task::{Context, Poll},
+  sync::{
+    Arc, Mutex, MutexGuard,
+    atomic::{AtomicBool, Ordering},
+  },
+  task::{Context, Poll, Waker},
   time::Duration,
 };
 
@@ -28,6 +31,76 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
   m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[derive(Default)]
+struct AbortState {
+  aborted: AtomicBool,
+  wakers: Mutex<Vec<Waker>>,
+}
+
+/// Controller for externally aborting an in-flight SSR render or stream.
+#[derive(Clone, Default)]
+pub struct AbortController(Arc<AbortState>);
+
+/// Cancellation handle paired with an [`AbortController`] and attached to [`RenderOptions`].
+#[derive(Clone)]
+pub struct AbortSignal(Arc<AbortState>);
+
+impl fmt::Debug for AbortController {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("AbortController").field("aborted", &self.is_aborted()).finish()
+  }
+}
+
+impl fmt::Debug for AbortSignal {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("AbortSignal").field("aborted", &self.is_aborted()).finish()
+  }
+}
+
+impl AbortController {
+  pub fn new() -> Self {
+    Self::default()
+  }
+  pub fn signal(&self) -> AbortSignal {
+    AbortSignal(Arc::clone(&self.0))
+  }
+  pub fn is_aborted(&self) -> bool {
+    self.0.aborted.load(Ordering::Acquire)
+  }
+  pub fn abort(&self) {
+    if !self.0.aborted.swap(true, Ordering::AcqRel) {
+      let wakers = std::mem::take(&mut *lock(&self.0.wakers));
+      for w in wakers {
+        w.wake();
+      }
+    }
+  }
+}
+
+impl AbortSignal {
+  #[inline]
+  pub fn is_aborted(&self) -> bool {
+    self.0.aborted.load(Ordering::Acquire)
+  }
+  #[inline]
+  pub(crate) fn poll_aborted(&self, cx: &mut Context<'_>) -> bool {
+    if self.is_aborted() {
+      return true;
+    }
+    let mut wakers = lock(&self.0.wakers);
+    if self.is_aborted() {
+      return true;
+    }
+    if !wakers.iter().any(|w| w.will_wake(cx.waker())) {
+      wakers.push(cx.waker().clone());
+    }
+    false
+  }
+  pub async fn cancelled(&self) {
+    std::future::poll_fn(|cx| if self.poll_aborted(cx) { Poll::Ready(()) } else { Poll::Pending }).await
+  }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 struct TimerState {
   dur: Option<Duration>,
@@ -39,6 +112,7 @@ struct TimerState {
 
 pub(crate) struct TimeoutFuture<F> {
   fut: F,
+  abort: Option<AbortSignal>,
   #[cfg(not(target_arch = "wasm32"))]
   timer: TimerState,
 }
@@ -51,19 +125,29 @@ impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> TimeoutFuture<F> {
     #[cfg(not(target_arch = "wasm32"))]
     {
       let dur = if has_rt { boundary.into_iter().chain(rem).min() } else { None };
-      Self { fut, timer: TimerState { dur, expired_zero: dur == Some(Duration::ZERO) && rem == Some(Duration::ZERO), sleep: None, label, id } }
+      Self { fut, abort: None, timer: TimerState { dur, expired_zero: dur == Some(Duration::ZERO) && rem == Some(Duration::ZERO), sleep: None, label, id } }
     }
     #[cfg(target_arch = "wasm32")]
     {
       let _ = (boundary, rem, label, id, has_rt);
-      Self { fut }
+      Self { fut, abort: None }
     }
+  }
+  #[inline]
+  pub(crate) fn with_abort(mut self, abort: Option<AbortSignal>) -> Self {
+    self.abort = abort;
+    self
   }
 }
 
 impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> Future for TimeoutFuture<F> {
   type Output = Result<T, SsrError>;
   fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    if let Some(sig) = &self.abort
+      && sig.poll_aborted(cx)
+    {
+      return Poll::Ready(Err(SsrError::Aborted));
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if self.timer.expired_zero {
       return Poll::Ready(Err(SsrError::Timeout(format!("{} {} timeout ({}ms)", self.timer.label, self.timer.id, self.timer.dur.unwrap_or(Duration::ZERO).as_millis()))));
@@ -81,12 +165,14 @@ impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> Future for TimeoutFutur
   }
 }
 
-pub(crate) async fn await_timeout<T, F: Future<Output = Result<T, SsrError>>>(fut: F, boundary: Option<Duration>, rem: Option<Duration>, label: &'static str, id: u64) -> Result<T, SsrError> {
+pub(crate) async fn await_timeout<T, F: Future<Output = Result<T, SsrError>>>(
+  fut: F, boundary: Option<Duration>, rem: Option<Duration>, label: &'static str, id: u64, abort: Option<AbortSignal>,
+) -> Result<T, SsrError> {
   #[cfg(not(target_arch = "wasm32"))]
   let has_rt = (boundary.is_some() || rem.is_some()) && tokio::runtime::Handle::try_current().is_ok();
   #[cfg(target_arch = "wasm32")]
   let has_rt = false;
-  TimeoutFuture::new_checked(std::pin::pin!(fut), boundary, rem, label, id, has_rt).await
+  TimeoutFuture::new_checked(std::pin::pin!(fut), boundary, rem, label, id, has_rt).with_abort(abort).await
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -315,6 +401,7 @@ pub(crate) fn require_script_nonce(nonce: Option<&str>, policy: NoncePolicy) -> 
 }
 
 pub(crate) type ErrorFallback = Arc<dyn Fn(&SsrError) -> String + Send + Sync>;
+pub(crate) type ErrorObserver = Arc<dyn Fn(&SsrError) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct RenderOptions {
@@ -327,6 +414,8 @@ pub struct RenderOptions {
   pub max_output_bytes: Option<usize>,
   pub max_suspense_boundaries: Option<usize>,
   pub error_fallback: Option<ErrorFallback>,
+  pub on_error: Option<ErrorObserver>,
+  pub abort_signal: Option<AbortSignal>,
   pub response: ResponseMeta,
   pub emit_link_headers: bool,
 }
@@ -343,6 +432,8 @@ impl fmt::Debug for RenderOptions {
       .field("max_output_bytes", &self.max_output_bytes)
       .field("max_suspense_boundaries", &self.max_suspense_boundaries)
       .field("error_fallback", &self.error_fallback.as_ref().map(|_| "<fn>"))
+      .field("on_error", &self.on_error.as_ref().map(|_| "<fn>"))
+      .field("abort_signal", &self.abort_signal)
       .field("response", &self.response)
       .field("emit_link_headers", &self.emit_link_headers)
       .finish()
@@ -361,6 +452,8 @@ impl Default for RenderOptions {
       max_output_bytes: Some(DEFAULT_MAX_OUTPUT_BYTES),
       max_suspense_boundaries: Some(DEFAULT_MAX_SUSPENSE_BOUNDARIES),
       error_fallback: None,
+      on_error: None,
+      abort_signal: None,
       response: ResponseMeta::new(),
       emit_link_headers: true,
     }
@@ -386,12 +479,23 @@ impl RenderOptions {
     with_render_timeout(render_timeout: Option<Duration> => render_timeout),
     with_max_output_bytes(max_output_bytes: Option<usize> => max_output_bytes),
     with_max_suspense_boundaries(max_suspense_boundaries: Option<usize> => max_suspense_boundaries),
+    with_abort_signal(abort_signal: AbortSignal => Some(abort_signal)),
     with_response_meta(response: ResponseMeta => response),
     with_emit_link_headers(emit_link_headers: bool => emit_link_headers),
   );
   pub fn with_error_fallback(mut self, f: impl Fn(&SsrError) -> String + Send + Sync + 'static) -> Self {
     self.error_fallback = Some(Arc::new(f));
     self
+  }
+  pub fn with_on_error(mut self, f: impl Fn(&SsrError) + Send + Sync + 'static) -> Self {
+    self.on_error = Some(Arc::new(f));
+    self
+  }
+  #[inline]
+  pub(crate) fn notify_error(&self, err: &SsrError) {
+    if let Some(cb) = &self.on_error {
+      cb(err);
+    }
   }
   /// Switches `streaming_mode` to [`StreamingMode::InOrder`] when `user_agent` identifies
   /// an HTML-limited search crawler or social/link-preview bot, preserving the configured

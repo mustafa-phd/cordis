@@ -4,8 +4,8 @@ use crate::{
   head::{AttrCollector, HeadCollector, HeadKeySet, SmallStringSet, collect_link_headers_from_nodes},
   html::{Attrs, ClientDirective, Html, Island, raw},
   response::{
-    DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_SUSPENSE_BOUNDARIES, ErrorFallback, ErrorMode, NoncePolicy, RenderOptions, ResponseMeta, StreamingMode, TimeoutFuture, is_valid_csp_nonce,
-    require_script_nonce,
+    AbortSignal, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_SUSPENSE_BOUNDARIES, ErrorFallback, ErrorMode, ErrorObserver, NoncePolicy, RenderOptions, ResponseMeta, StreamingMode, TimeoutFuture,
+    is_valid_csp_nonce, require_script_nonce,
   },
   sanitize::{AttrKind, TagFlags, classify_attr, has_ascii_prefix, is_blocked_fragment_id, sanitize_island_module_url, sanitize_style_attr, sanitize_url_slice, visit_sanitized_srcset_attr},
   scan::{TemplateScanState, decode_entities, find_doctype_end, find_head_close, find_root_open_tags, for_each_html_attr},
@@ -1495,6 +1495,8 @@ struct StreamCore {
   to: To,
   mode: ErrorMode,
   fb: Option<ErrorFallback>,
+  on_error: Option<ErrorObserver>,
+  abort_signal: Option<AbortSignal>,
   emitted_bytes: usize,
   max_output_bytes: Option<usize>,
   max_suspense_boundaries: Option<usize>,
@@ -1512,6 +1514,8 @@ impl StreamCore {
       to,
       mode: opts.error_mode,
       fb: opts.error_fallback.clone(),
+      on_error: opts.on_error.clone(),
+      abort_signal: opts.abort_signal.clone(),
       island_emitted,
       max_output_bytes: opts.max_output_bytes,
       max_suspense_boundaries: opts.max_suspense_boundaries,
@@ -1578,7 +1582,7 @@ impl StreamCore {
       if let Some(efb) = err_fb {
         self.err_fbs.insert(idx, efb);
       }
-      self.inf.push(PendingBoundary { id, fut: TimeoutFuture::new_checked(content, to.0, rem, "boundary", id, to.2) });
+      self.inf.push(PendingBoundary { id, fut: TimeoutFuture::new_checked(content, to.0, rem, "boundary", id, to.2).with_abort(self.abort_signal.clone()) });
     }
   }
   fn take_err_fb(&mut self, id: u64) -> Option<Html> {
@@ -1611,6 +1615,16 @@ impl StreamCore {
     write_script_open(out, nonce);
     write_rc_call(out, hid);
     Ok(())
+  }
+  #[inline]
+  fn notify_error(&self, err: &SsrError) {
+    if let Some(cb) = &self.on_error {
+      cb(err);
+    }
+  }
+  #[inline]
+  fn poll_aborted(&self, cx: &mut Context<'_>) -> bool {
+    self.abort_signal.as_ref().is_some_and(|s| s.poll_aborted(cx))
   }
   fn abort(&mut self) {
     self.inf = InFlight::default();
@@ -1899,9 +1913,10 @@ impl InOrderMode {
           }
         }
         Seg::Slot(id) => match self.ready.take(core.slot_idx(id)) {
-          Some(ReadySlot::Err(e @ SsrError::Limit(_))) => return DrainStop::FatalErr(e),
+          Some(ReadySlot::Err(e @ (SsrError::Limit(_) | SsrError::Aborted))) => return DrainStop::FatalErr(e),
           Some(ReadySlot::Err(e)) if core.mode == ErrorMode::Strict => return DrainStop::StrictErr(id, e),
           Some(ReadySlot::Err(e)) => {
+            core.notify_error(&e);
             if let Some(node) = core.take_err_fb(id) {
               let (node, is_head) = core.filter_head_slot(id, node);
               if let Err(le) = self.enqueue_walk(core, q, vec![node], out.len(), is_head, None) {
@@ -1948,10 +1963,11 @@ impl InOrderMode {
               ReadySlot::Segs(segs)
             }
           }
-          Err(e @ SsrError::Limit(_)) => return Err(e),
+          Err(e @ (SsrError::Limit(_) | SsrError::Aborted)) => return Err(e),
           Err(e) => ReadySlot::Err(e),
         }
       }
+      Err(e @ SsrError::Aborted) => return Err(e),
       Err(e) => ReadySlot::Err(e),
     };
     self.ready.insert(core.slot_idx(id), entry);
@@ -2114,13 +2130,16 @@ struct StreamEngine {
 }
 
 impl StreamEngine {
-  fn ooo_err(e: SsrError) -> Self {
-    Self { core: StreamCore::default(), mode: EngineMode::Ooo(OooMode { queued: Some(Err(e)), ..OooMode::default() }) }
+  fn ooo_err(opts: &RenderOptions, e: SsrError) -> Self {
+    Self { core: StreamCore { on_error: opts.on_error.clone(), ..StreamCore::default() }, mode: EngineMode::Ooo(OooMode { queued: Some(Err(e)), ..OooMode::default() }) }
   }
   fn ooo_single(core: StreamCore, init: String) -> Self {
     Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), ..OooMode::default() }) }
   }
   fn new(html: Html, opts: &RenderOptions, streaming_mode: StreamingMode, start_id: u64, to: To) -> Self {
+    if opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
+      return Self::ooo_err(opts, SsrError::Aborted);
+    }
     match streaming_mode {
       StreamingMode::OutOfOrder => Self::init_ooo(html, opts, start_id, to),
       StreamingMode::InOrder => Self::init_in_order(html, opts, start_id, to),
@@ -2138,14 +2157,14 @@ impl StreamEngine {
       let mut core = StreamCore::new(opts, start_id, false, to);
       return match core.account_bytes(s.len()) {
         Ok(()) => Self::ooo_single(core, std::mem::take(s).into_owned()),
-        Err(e) => Self::ooo_err(e),
+        Err(e) => Self::ooo_err(opts, e),
       };
     }
     let (mut shell, mut hs, mut pend, mut has_island) = (String::with_capacity(initial_capacity(&html)), HeadState::default(), (Vec::new(), start_id), false);
     let mut budget = WalkBudget::new(0, opts.max_output_bytes, opts.max_suspense_boundaries);
     walk_v([html], WalkTarget { out: &mut shell, has_island: &mut has_island, nonce: active_nonce(opts.nonce.as_deref()), budget: &mut budget }, Some(&mut hs), None, Some(&mut pend));
     if let Some(e) = budget.err.take() {
-      return Self::ooo_err(e);
+      return Self::ooo_err(opts, e);
     }
     Self::finish_ooo_init(StreamCore::new(opts, start_id, has_island, to), BodyOutput::Single(shell), hs, pend, opts, budget)
   }
@@ -2159,7 +2178,7 @@ impl StreamEngine {
     let head_pend_start = pend.0.len();
     walk_v(hoisted_nodes, WalkTarget { out: &mut head_html, has_island: &mut core.island_emitted, nonce: active_nonce(opts.nonce.as_deref()), budget: &mut budget }, None, None, Some(&mut pend));
     if let Some(e) = budget.err.take() {
-      return Self::ooo_err(e);
+      return Self::ooo_err(opts, e);
     }
     core.mark_head_slots(&pend.0[head_pend_start..]);
     let (pending, nid) = pend;
@@ -2177,12 +2196,12 @@ impl StreamEngine {
       };
       return match assemble_sync_final(req, has_island, opts.nonce.as_deref(), opts.nonce_policy) {
         Ok(init) => Self::ooo_single(core, init),
-        Err(e) => Self::ooo_err(e),
+        Err(e) => Self::ooo_err(opts, e),
       };
     }
     let nonce = match require_script_nonce(opts.nonce.as_deref(), opts.nonce_policy) {
       Ok(n) => n,
-      Err(e) => return Self::ooo_err(e),
+      Err(e) => return Self::ooo_err(opts, e),
     };
     let mut open = String::with_capacity(nonce.map_or(8, |n| n.len() + 18));
     write_script_open(&mut open, nonce);
@@ -2199,7 +2218,7 @@ impl StreamEngine {
     let (mut init, _, _) =
       match assemble_with_root_attrs(AssembleReq { shell: hs.shell, head_html, body, html_attrs: &html_attrs, body_attrs: &body_attrs, extra, max_output_bytes: opts.max_output_bytes }) {
         Ok(v) => v,
-        Err(e) => return Self::ooo_err(e),
+        Err(e) => return Self::ooo_err(opts, e),
       };
     init.push_str(&open);
     init.push_str(SWAP_RUNTIME_BODY);
@@ -2210,7 +2229,7 @@ impl StreamEngine {
       init.push_str("</script>");
     }
     if let Err(e) = core.account_bytes(init.len()) {
-      return Self::ooo_err(e);
+      return Self::ooo_err(opts, e);
     }
     let mut act = SlotBitSet::default();
     core.spawn(pending, Some(&mut act));
@@ -2229,6 +2248,7 @@ impl StreamEngine {
     Self { core, mode: EngineMode::InOrder(io) }
   }
   fn abort_in_place(&mut self, e: SsrError) -> Poll<Option<Result<String, SsrError>>> {
+    self.core.notify_error(&e);
     self.core.abort();
     self.mode = EngineMode::Done;
     Poll::Ready(Some(Err(e)))
@@ -2242,17 +2262,29 @@ impl Stream for StreamEngine {
   type Item = Result<String, SsrError>;
   fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
     let this = self.get_mut();
+    if matches!(this.mode, EngineMode::Done) {
+      return Poll::Ready(None);
+    }
+    if this.core.poll_aborted(cx) {
+      return this.abort_in_place(SsrError::Aborted);
+    }
     match &mut this.mode {
       EngineMode::Done => Poll::Ready(None),
       EngineMode::Ooo(ooo) => {
         if let Some(r) = ooo.queued.take() {
+          if let Err(e) = r {
+            return this.abort_in_place(e);
+          }
           return Poll::Ready(Some(r));
         }
         let mut next_item = match this.core.inf.poll_next_item(cx) {
           Poll::Pending => return Poll::Pending,
           Poll::Ready(None) => {
             let Some(t) = ooo.tail.take() else { return Poll::Ready(None) };
-            return Poll::Ready(Some(this.core.account_bytes(t.len()).map(|()| t)));
+            return match this.core.account_bytes(t.len()) {
+              Ok(()) => Poll::Ready(Some(Ok(t))),
+              Err(e) => this.abort_in_place(e),
+            };
           }
           Poll::Ready(Some(item)) => item,
         };
@@ -2261,6 +2293,7 @@ impl Stream for StreamEngine {
           let (id, res) = next_item;
           let slot_fb = this.core.take_err_fb(id);
           let node = match res {
+            Err(e @ SsrError::Aborted) => return this.abort_in_place(e),
             Err(e) if this.core.mode == ErrorMode::Strict => {
               (this.core.inf, ooo.queued) = (InFlight::default(), Some(Err(e)));
               this.core.err_fbs.0.clear();
@@ -2277,9 +2310,14 @@ impl Stream for StreamEngine {
                 Err(le) => this.abort_in_place(le),
               };
             }
-            r => {
+            Ok(n) => {
               ooo.act.remove(this.core.slot_idx(id));
-              r.unwrap_or_else(|e| slot_fb.unwrap_or_else(|| raw(this.core.fallback_html(&e))))
+              n
+            }
+            Err(e) => {
+              ooo.act.remove(this.core.slot_idx(id));
+              this.core.notify_error(&e);
+              slot_fb.unwrap_or_else(|| raw(this.core.fallback_html(&e)))
             }
           };
           ooo.write_slot(&mut this.core, id, node, &mut chunk, Some(&mut pend), &mut budget);
@@ -2403,7 +2441,8 @@ impl Stream for StreamEngine {
             }
           }
         })();
-        if matches!(res, Poll::Ready(Some(Err(_)))) {
+        if let Poll::Ready(Some(Err(ref e))) = res {
+          this.core.notify_error(e);
           this.core.abort();
           this.mode = EngineMode::Done;
         }
@@ -2450,12 +2489,15 @@ impl PreparedStream {
 }
 
 async fn resolve_blocking_wave(pending: Vec<PendItem>, opts: &RenderOptions, to: To) -> Result<Vec<(u64, Html)>, SsrError> {
+  if opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
+    return Err(SsrError::Aborted);
+  }
   let (wave_len, rem) = (pending.len(), remaining(to));
   let mut err_fbs: Vec<(u64, Option<Html>)> = Vec::with_capacity(wave_len);
   let mut inf = InFlight::default();
   for (id, efb, fut) in pending {
     err_fbs.push((id, efb));
-    inf.push(PendingBoundary { id, fut: TimeoutFuture::new_checked(fut, to.0, rem, "blocking", id, to.2) });
+    inf.push(PendingBoundary { id, fut: TimeoutFuture::new_checked(fut, to.0, rem, "blocking", id, to.2).with_abort(opts.abort_signal.clone()) });
   }
   let mut resolved: Vec<Option<(u64, Html)>> = (0..wave_len).map(|_| None).collect();
   while let Some((id, res)) = inf.next().await {
@@ -2463,8 +2505,12 @@ async fn resolve_blocking_wave(pending: Vec<PendItem>, opts: &RenderOptions, to:
       let fb = err_fbs[idx].1.take();
       let node = match res {
         Ok(n) => n,
+        Err(e @ SsrError::Aborted) => return Err(e),
         Err(e) if opts.error_mode == ErrorMode::Strict => return Err(e),
-        Err(e) => fb.unwrap_or_else(|| raw(opts.error_fallback.as_ref().map_or(Cow::Borrowed(FALLBACK), |f| Cow::Owned(f(&e))))),
+        Err(e) => {
+          opts.notify_error(&e);
+          fb.unwrap_or_else(|| raw(opts.error_fallback.as_ref().map_or(Cow::Borrowed(FALLBACK), |f| Cow::Owned(f(&e)))))
+        }
       };
       resolved[idx] = Some((id, node));
     }
@@ -2511,7 +2557,18 @@ async fn resolve_blocking_tree(mut root: Html, opts: &RenderOptions, to: To, mut
   Ok((root, total_boundaries))
 }
 
-async fn render_to_string_inner(mut html: Html, opts: Option<&RenderOptions>) -> Result<String, SsrError> {
+async fn render_to_string_inner(html: Html, opts: Option<&RenderOptions>) -> Result<String, SsrError> {
+  let res = render_to_string_body(html, opts).await;
+  if let (Err(e), Some(o)) = (&res, opts) {
+    o.notify_error(e);
+  }
+  res
+}
+
+async fn render_to_string_body(mut html: Html, opts: Option<&RenderOptions>) -> Result<String, SsrError> {
+  if opts.and_then(|o| o.abort_signal.as_ref()).is_some_and(AbortSignal::is_aborted) {
+    return Err(SsrError::Aborted);
+  }
   let (nonce, nonce_policy, max_output_bytes, max_suspense_boundaries, link_target) = match opts {
     Some(o) => (o.nonce.as_deref(), o.nonce_policy, o.max_output_bytes, o.max_suspense_boundaries, o.emit_link_headers.then_some(&o.response)),
     None => (None, NoncePolicy::Disabled, Some(DEFAULT_MAX_OUTPUT_BYTES), Some(DEFAULT_MAX_SUSPENSE_BOUNDARIES), None),
@@ -2714,16 +2771,26 @@ async fn prepare_ooo_stream(html: Html, opts: &RenderOptions, to: To) -> Result<
 
 /// Prepares a streaming HTML response with custom [`RenderOptions`].
 pub async fn prepare_stream_with_options(html: Html, opts: RenderOptions) -> Result<PreparedStream, SsrError> {
+  if opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
+    opts.notify_error(&SsrError::Aborted);
+    return Err(SsrError::Aborted);
+  }
   let to = make_to(&opts);
-  let mut engine = match opts.streaming_mode {
-    StreamingMode::OutOfOrder => prepare_ooo_stream(html, &opts, to).await?,
-    StreamingMode::InOrder => {
-      let (resolved, blocking_count) = resolve_blocking_tree(html, &opts, to, 0).await?;
-      let mut eng = StreamEngine::new(resolved, &opts, StreamingMode::InOrder, blocking_count, to);
-      if let Some(err) = eng.take_init_error() {
-        return Err(err);
+  let engine_res = match opts.streaming_mode {
+    StreamingMode::OutOfOrder => prepare_ooo_stream(html, &opts, to).await,
+    StreamingMode::InOrder => match resolve_blocking_tree(html, &opts, to, 0).await {
+      Ok((resolved, blocking_count)) => {
+        let mut eng = StreamEngine::new(resolved, &opts, StreamingMode::InOrder, blocking_count, to);
+        eng.take_init_error().map_or(Ok(eng), Err)
       }
-      eng
+      Err(e) => Err(e),
+    },
+  };
+  let mut engine = match engine_res {
+    Ok(eng) => eng,
+    Err(e) => {
+      opts.notify_error(&e);
+      return Err(e);
     }
   };
   let link_headers = std::mem::take(&mut engine.core.link_headers);

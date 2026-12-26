@@ -4528,3 +4528,211 @@ async fn in_flight_fifo_completion_order_and_single_pass_blocking_prepare() {
     ],
   );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn abort_signal_cancels_in_flight_suspense_blocking_and_head_and_invokes_on_error() {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  struct DropCounter(Arc<AtomicUsize>);
+  impl Drop for DropCounter {
+    fn drop(&mut self) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  // 1. Mid-stream abort cancels and drops in-flight Suspense futures in both OutOfOrder and InOrder (even in Fallback mode).
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    for err_mode in [ErrorMode::Fallback, ErrorMode::Strict] {
+      let controller = AbortController::new();
+      let drops = Arc::new(AtomicUsize::new(0));
+      let observed = Arc::new(Mutex::new(Vec::<SsrError>::new()));
+      let obs_clone = Arc::clone(&observed);
+      let opts = RenderOptions::new()
+        .with_nonce_policy(NoncePolicy::Disabled)
+        .with_streaming_mode(mode)
+        .with_error_mode(err_mode)
+        .with_abort_signal(controller.signal())
+        .with_on_error(move |e| obs_clone.lock().expect("obs lock").push(e.clone()));
+
+      let g1 = DropCounter(Arc::clone(&drops));
+      let g2 = DropCounter(Arc::clone(&drops));
+      let page = body_doc([
+        h("h1").text("Shell"),
+        suspense("loading-1", async move {
+          let _guard = g1;
+          std::future::pending::<Html>().await
+        }),
+        suspense("loading-2", async move {
+          let _guard = g2;
+          std::future::pending::<Html>().await
+        }),
+      ]);
+
+      let mut stream = render_stream_with_options(page, opts);
+      let shell = next_ok(&mut stream).await;
+      assert!(shell.contains("<h1>Shell</h1>"));
+      assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+      let abort_ctrl = controller.clone();
+      let (err, _) = futures_util::future::join(next_err(&mut stream), async move {
+        tokio::task::yield_now().await;
+        abort_ctrl.abort();
+      })
+      .await;
+      assert!(controller.is_aborted());
+      assert_eq!(err, SsrError::Aborted);
+      assert!(stream.next().await.is_none(), "stream must terminate cleanly after abort ({mode:?}/{err_mode:?})");
+      assert_eq!(drops.load(Ordering::SeqCst), 2, "all in-flight suspense futures must be dropped on abort ({mode:?}/{err_mode:?})");
+      assert_eq!(*observed.lock().expect("obs lock"), vec![SsrError::Aborted]);
+    }
+  }
+
+  // 2. Pre-aborted signal immediately fails render_stream, render_to_string, prepare_stream, and RenderHead::collect_async_with_options.
+  {
+    let controller = AbortController::new();
+    controller.abort();
+    let observed = Arc::new(Mutex::new(Vec::<SsrError>::new()));
+    let obs_clone = Arc::clone(&observed);
+    let opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_abort_signal(controller.signal()).with_on_error(move |e| obs_clone.lock().expect("obs lock").push(e.clone()));
+
+    let mut s = render_stream_with_options(h("p").text("sync"), opts.clone());
+    assert_eq!(next_err(&mut s).await, SsrError::Aborted);
+    assert!(s.next().await.is_none());
+
+    assert_eq!(render_to_string_with_options(h("p").text("sync"), &opts).await, Err(SsrError::Aborted));
+    assert!(matches!(prepare_stream_with_options(h("p").text("sync"), opts.clone()).await, Err(SsrError::Aborted)));
+
+    let mut rh = RenderHead::new();
+    rh.register_async_fn(|_| async { vec![meta("description", "never")] });
+    assert!(matches!(rh.collect_async_with_options(&PageInfo::new("/", "T"), &opts).await, Err(SsrError::Aborted)));
+    assert_eq!(observed.lock().expect("obs lock").len(), 4);
+  }
+
+  // 3. Aborting cancels in-flight Blocking boundaries and async RenderHead hooks concurrently.
+  {
+    let controller = AbortController::new();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let d1 = Arc::clone(&drops);
+    let opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_abort_signal(controller.signal());
+    let page = body_doc([blocking(async move {
+      let _guard = DropCounter(d1);
+      std::future::pending::<Html>().await
+    })]);
+    let abort_ctrl = controller.clone();
+    let (res, _) = futures_util::future::join(prepare_stream_with_options(page, opts), async move {
+      tokio::task::yield_now().await;
+      abort_ctrl.abort();
+    })
+    .await;
+    assert!(matches!(res, Err(SsrError::Aborted)));
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+    let head_ctrl = AbortController::new();
+    let head_drops = Arc::new(AtomicUsize::new(0));
+    let hd = Arc::clone(&head_drops);
+    let mut rh = RenderHead::new();
+    rh.register_async_fn(move |_| {
+      let hd = Arc::clone(&hd);
+      async move {
+        let _guard = DropCounter(hd);
+        std::future::pending::<Vec<Html>>().await
+      }
+    });
+    let head_opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_abort_signal(head_ctrl.signal());
+    let head_abort = head_ctrl.clone();
+    let (hres, _) = futures_util::future::join(rh.collect_async_with_options(&PageInfo::new("/", "T"), &head_opts), async move {
+      tokio::task::yield_now().await;
+      head_abort.abort();
+    })
+    .await;
+    assert!(matches!(hres, Err(SsrError::Aborted)));
+    assert_eq!(head_drops.load(Ordering::SeqCst), 1);
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn on_error_observer_fires_uniformly_in_fallback_and_strict_modes() {
+  // 1. ErrorMode::Fallback invokes on_error for both default fallback and per-boundary error_fallback across OOO, InOrder, and buffered rendering.
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let observed = Arc::new(Mutex::new(Vec::<SsrError>::new()));
+    let obs_clone = Arc::clone(&observed);
+    let opts = RenderOptions::new()
+      .with_nonce_policy(NoncePolicy::Disabled)
+      .with_streaming_mode(mode)
+      .with_error_mode(ErrorMode::Fallback)
+      .with_on_error(move |e| obs_clone.lock().expect("obs lock").push(e.clone()));
+
+    let page = body_doc([
+      try_suspense("load-a", async { Err::<Html, SsrError>(SsrError::Deferred("err-default-fb".into())) }),
+      try_suspense_with_fallback("load-b", Some(h("span").text("custom-fb")), async { Err::<Html, SsrError>(SsrError::Deferred("err-custom-fb".into())) }),
+      try_blocking_with_fallback(Some(h("em").text("blk-fb")), async { Err::<Html, SsrError>(SsrError::Deferred("err-blocking-fb".into())) }),
+    ]);
+    let prepared = prepare_stream_with_options(page, opts).await.expect("prepare fallback");
+    let html = drain_to_string(prepared.into_stream()).await;
+    assert_contains_all(&html, &[FALLBACK, "<span>custom-fb</span>", "<em>blk-fb</em>"]);
+    let errs = observed.lock().expect("obs lock");
+    assert_eq!(errs.len(), 3, "expected 3 observed errors in {mode:?}: {errs:?}");
+    assert!(errs.contains(&SsrError::Deferred("err-default-fb".into())));
+    assert!(errs.contains(&SsrError::Deferred("err-custom-fb".into())));
+    assert!(errs.contains(&SsrError::Deferred("err-blocking-fb".into())));
+  }
+
+  // 2. ErrorMode::Strict invokes on_error exactly once when a boundary fails in OOO, InOrder, and render_to_string.
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let observed = Arc::new(Mutex::new(Vec::<SsrError>::new()));
+    let obs_clone = Arc::clone(&observed);
+    let opts = RenderOptions::new()
+      .with_nonce_policy(NoncePolicy::Disabled)
+      .with_streaming_mode(mode)
+      .with_error_mode(ErrorMode::Strict)
+      .with_on_error(move |e| obs_clone.lock().expect("obs lock").push(e.clone()));
+
+    let mut stream = render_stream_with_options(body_doc([try_suspense("load", async { Err::<Html, SsrError>(SsrError::Deferred("strict-boom".into())) })]), opts);
+    let mut got_err = None;
+    while let Some(item) = stream.next().await {
+      if let Err(e) = item {
+        got_err = Some(e);
+      }
+    }
+    assert_eq!(got_err, Some(SsrError::Deferred("strict-boom".into())));
+    assert_eq!(*observed.lock().expect("obs lock"), vec![SsrError::Deferred("strict-boom".into())]);
+  }
+
+  // 3. Buffered render_to_string_with_options invokes on_error in both Fallback and Strict modes.
+  {
+    let fb_obs = Arc::new(Mutex::new(Vec::<SsrError>::new()));
+    let fb_clone = Arc::clone(&fb_obs);
+    let fb_opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_error_mode(ErrorMode::Fallback).with_on_error(move |e| fb_clone.lock().expect("obs lock").push(e.clone()));
+    let out = render_to_string_with_options(body_doc([try_suspense("load", async { Err::<Html, SsrError>(SsrError::Deferred("buf-fb".into())) })]), &fb_opts).await.expect("buffered fallback ok");
+    assert!(out.contains(FALLBACK));
+    assert_eq!(*fb_obs.lock().expect("obs lock"), vec![SsrError::Deferred("buf-fb".into())]);
+
+    let st_obs = Arc::new(Mutex::new(Vec::<SsrError>::new()));
+    let st_clone = Arc::clone(&st_obs);
+    let st_opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_error_mode(ErrorMode::Strict).with_on_error(move |e| st_clone.lock().expect("obs lock").push(e.clone()));
+    let err =
+      render_to_string_with_options(body_doc([try_suspense("load", async { Err::<Html, SsrError>(SsrError::Deferred("buf-strict".into())) })]), &st_opts).await.expect_err("buffered strict err");
+    assert_eq!(err, SsrError::Deferred("buf-strict".into()));
+    assert_eq!(*st_obs.lock().expect("obs lock"), vec![SsrError::Deferred("buf-strict".into())]);
+  }
+
+  // 4. Async RenderHead hook timeout invokes on_error even in ErrorMode::Fallback.
+  {
+    let observed = Arc::new(Mutex::new(Vec::<SsrError>::new()));
+    let obs_clone = Arc::clone(&observed);
+    let opts = RenderOptions::new()
+      .with_nonce_policy(NoncePolicy::Disabled)
+      .with_error_mode(ErrorMode::Fallback)
+      .with_boundary_timeout(Some(Duration::from_millis(5)))
+      .with_on_error(move |e| obs_clone.lock().expect("obs lock").push(e.clone()));
+    let mut rh = RenderHead::new();
+    rh.register_async_fn(|_| async { std::future::pending::<Vec<Html>>().await });
+    let nodes = rh.collect_async_with_options(&PageInfo::new("/", "T"), &opts).await.expect("fallback head ok");
+    assert!(nodes.is_empty());
+    let errs = observed.lock().expect("obs lock");
+    assert_eq!(errs.len(), 1);
+    assert!(matches!(errs[0], SsrError::Timeout(_)));
+  }
+}

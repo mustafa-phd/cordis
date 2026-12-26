@@ -1435,7 +1435,11 @@ impl TemplateScanState {
       return Classify::Partial;
     }
     let (is_open, start, fallback) = match cand.get(1).copied() {
-      Some(b'/') => (false, 2, Classify::None),
+      Some(b'/') => match cand.get(2).copied() {
+        Some(b) if b.is_ascii_alphabetic() => (false, 2, Classify::Match(TokKind::GenericTag, 2)),
+        Some(_) => return Classify::Match(TokKind::BogusDecl, 2),
+        None => return Classify::Partial,
+      },
       Some(b'!' | b'?') => return Classify::Match(TokKind::BogusDecl, 2),
       Some(b) if b.is_ascii_alphabetic() => (true, 1, Classify::Match(TokKind::GenericTag, 2)),
       _ => return Classify::None,
@@ -1595,12 +1599,11 @@ impl TemplateScanState {
           let pos = i + rel;
           if self.raw_tag.is_none() && self.ns.is_root() && pos + 2 < b.len() {
             let (b1, b2) = (b[pos + 1], b[pos + 2]);
-            if b1 == b'/' && (b2 | 0x20) != b't' {
-              i = pos + 2;
+            if b1 == b'/' && b2 == b'>' {
+              i = pos + 3;
               continue;
             }
-            if b1.is_ascii_alphabetic()
-              && !is_special_open_prefix(b1, b2)
+            if ((b1 == b'/' && b2.is_ascii_alphabetic() && (b2 | 0x20) != b't') || (b1.is_ascii_alphabetic() && !is_special_open_prefix(b1, b2)))
               && let TagScanStop::Gt(gt, _) = scan_tag_unquoted_kernel::<true, false>(b, pos + 2, &mut 0u8)
             {
               i = gt + 1;

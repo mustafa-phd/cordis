@@ -1947,3 +1947,65 @@ fn write_escaped_nonempty_large_utf8_and_root_attr_entity_preservation() {
   assert!(out.contains(r#"<html lang="en" data-copy="&copy; 2026 &mdash; A &amp; B &nbsp; &#169; &#x2014; &amp;copy;" dir="ltr">"#));
   assert!(out.contains(r#"<body class="a&nbsp;b extra" title="Tom &amp; Jerry &copy;" style="color: red" data-ok="1">"#));
 }
+
+#[test]
+fn css_sanitizer_rejects_escaped_nul_bytes_and_keeps_benign_fast_path() {
+  for bad in [
+    r"expr\0ession(alert(1))", r"\000000url(https://evil.example/a)", r"behavior:\0 url(xss.htc)", r"color: \0red", r"color: \00red", r"color: \000000 red", "color: \\0\tred", "color: \\0\r\nred",
+    "color: \\0\x0Cred", "content: \"\\\0\"", "color: \\\0red", r"color: red; padding: 12px; width: expr\0ession(alert(1))", "color: red; padding: 12px; content: \"\\\0\"",
+    r"background: \000000\75rl(https://evil.example/x)",
+  ] {
+    assert!(!is_safe_css(bad), "is_safe_css must reject escaped NUL payload: {bad:?}");
+    assert!(sanitize_style_attr(bad).is_none(), "sanitize_style_attr must reject: {bad:?}");
+    let mut emitted = false;
+    visit_sanitized_style_attr::<()>(bad, |_| {
+      emitted = true;
+      Ok(())
+    })
+    .unwrap();
+    assert!(!emitted, "visit_sanitized_style_attr must drop: {bad:?}");
+  }
+
+  for safe in ["color: #111; background-color: #fff; padding: 8px 16px; border-radius: 4px", "display: grid; grid-template-columns: repeat(3, 1fr); gap: 1rem", r#"content: "\2022""#, r"color: \72 ed"]
+  {
+    assert!(is_safe_css(safe), "is_safe_css must allow benign CSS: {safe:?}");
+    assert_eq!(sanitize_style_attr(safe), Some(safe));
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn template_scan_blocks_malformed_end_tag_breakouts_in_suspense_and_head() {
+  let payloads = [
+    "</div <template>></template><script>alert(1)</script>", "</div a=\"<template>\"></template><script>alert(1)</script>", "</div a='<template>'></template><script>alert(1)</script>",
+    "</tr <template>></template><script>alert(1)</script>", "</1<template>></template><script>alert(1)</script>", "</ <template>></template><script>alert(1)</script>",
+    "</<template>></template><script>alert(1)</script>", "</div attr=\"x>y\" <template>></template><script>alert(1)</script>",
+  ];
+
+  for payload in payloads {
+    let chunk = collect_slot(raw(payload)).await;
+    let body = slot_template_body(&chunk);
+    assert!(!body.contains("</template>"), "unescaped </template> breakout in suspense slot for {payload:?}: {body:?}");
+    assert!(body.contains("&lt;/template><script>alert(1)</script>"), "missing escaped close tag for {payload:?}: {body:?}");
+  }
+
+  // Split across raw chunk boundaries to verify streaming state preservation.
+  assert_slot_chunks(&["</div ", "<template>></template><script>alert(1)</script>"], "</div <template>>&lt;/template><script>alert(1)</script>").await;
+  assert_slot_chunks(&["</", "div <template>></template><script>alert(1)</script>"], "</div <template>>&lt;/template><script>alert(1)</script>").await;
+  assert_slot_chunks(&["</tr", " <template>></template><script>alert(1)</script>"], "</tr <template>>&lt;/template><script>alert(1)</script>").await;
+  assert_slot_chunks(&["</!", "<template>></template><script>alert(1)</script>"], "</!<template>>&lt;/template><script>alert(1)</script>").await;
+  assert_slot_chunks(&["</div a=\"", "<template>\"></template><script>alert(1)</script>"], "</div a=\"<template>\">&lt;/template><script>alert(1)</script>").await;
+
+  // Also verify late hoisted <head> template wrappers in both OutOfOrder and InOrder streaming.
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_streaming_mode(mode);
+    let page = body_doc([suspense("loading-a", async { h("p").text("ready") }), suspense("loading-b", async { Html::Head(vec![raw("</div <template>></template><script>alert(1)</script>")]) })]);
+    let full = collect_stream(page, Some(opts)).await.concat();
+    let head_start = full.find("<template id=\"cordis-head-").expect("late head template wrapper");
+    let head_rest = &full[head_start..];
+    let head_end = head_rest.find("</template>").expect("closing head template");
+    let head_inner = &head_rest[..head_end];
+    assert!(head_inner.contains("&lt;/template><script>alert(1)</script>"), "head template breakout in {mode:?}: {head_inner:?}");
+    assert!(!head_rest[head_end + "</template>".len()..].starts_with("<script>alert(1)</script>"), "script escaped head template in {mode:?}: {head_rest:?}");
+  }
+}

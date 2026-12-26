@@ -380,6 +380,9 @@ fn decode_css_escape(b: &[u8], i: &mut usize) -> Result<Option<u8>, ()> {
     *i += 1 + usize::from(b[*i] == b'\r' && b.get(*i + 1) == Some(&b'\n'));
     return Ok(None);
   }
+  if b[*i] == 0 {
+    return Err(());
+  }
   if b[*i].is_ascii_hexdigit() {
     let (end, mut val) = ((*i + 6).min(b.len()), 0u32);
     while *i < end && b[*i].is_ascii_hexdigit() {
@@ -390,7 +393,8 @@ fn decode_css_escape(b: &[u8], i: &mut usize) -> Result<Option<u8>, ()> {
     if b.get(*i).is_some_and(|c| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\x0C')) {
       *i += 1 + usize::from(b[*i] == b'\r' && b.get(*i + 1) == Some(&b'\n'));
     }
-    return (val != 0).then(|| Some(if val < 0x80 { (val as u8).to_ascii_lowercase() } else { 0xFF })).ok_or(());
+    let is_disallowed_ctrl = val == 0 || (val < 0x20 && !matches!(val, 0x09 | 0x0A | 0x0C | 0x0D)) || val == 0x7F;
+    return (!is_disallowed_ctrl).then(|| Some(if val < 0x80 { (val as u8).to_ascii_lowercase() } else { 0xFF })).ok_or(());
   }
   let out = b[*i].to_ascii_lowercase();
   *i += 1;

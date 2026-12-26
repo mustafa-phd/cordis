@@ -2,7 +2,7 @@ use crate::{
   error::SsrError,
   html::{Attrs, Html, document, fragment, h, raw},
   http::format_link_header,
-  response::{ErrorMode, RenderOptions, ResponseMeta, await_timeout},
+  response::{AbortSignal, ErrorMode, RenderOptions, ResponseMeta, await_timeout},
   sanitize::lower_ascii,
 };
 use cordis_integrity::InlineMap;
@@ -140,7 +140,7 @@ impl AttrCollector {
   pub(crate) fn into_attrs(self) -> Attrs {
     self.entries
   }
-  pub(crate) fn push(&mut self, k: Cow<'static, str>, v: Cow<'static, str>) {
+  fn push(&mut self, k: Cow<'static, str>, v: Cow<'static, str>) {
     let key = cow_lower(k);
     if let Some(&idx) = self.index.as_deref().and_then(|m| m.get(&key)) {
       if key.as_ref() == "class" {
@@ -356,6 +356,10 @@ impl RenderHead {
     out
   }
   pub async fn collect_async_with_options(&self, info: &PageInfo, opts: &RenderOptions) -> Result<Vec<Html>, SsrError> {
+    if opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
+      opts.notify_error(&SsrError::Aborted);
+      return Err(SsrError::Aborted);
+    }
     let futs: Vec<_> = self
       .0
       .iter()
@@ -363,7 +367,7 @@ impl RenderHead {
       .filter_map(|(i, e)| match e {
         HeadHook::Async(h) => {
           let fut = h(info);
-          Some(await_timeout(async move { Ok(fut.await) }, opts.boundary_timeout, opts.render_timeout, "head hook", i as u64))
+          Some(await_timeout(async move { Ok(fut.await) }, opts.boundary_timeout, opts.render_timeout, "head hook", i as u64, opts.abort_signal.clone()))
         }
         HeadHook::Sync(_) => None,
       })
@@ -371,15 +375,25 @@ impl RenderHead {
     if futs.is_empty() {
       return Ok(self.collect(info));
     }
-    let mut resolved = join_all(futs).await.into_iter();
+    let results = join_all(futs).await;
+    if results.iter().any(|r| matches!(r, Err(SsrError::Aborted))) || opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
+      opts.notify_error(&SsrError::Aborted);
+      return Err(SsrError::Aborted);
+    }
+    let mut resolved = results.into_iter();
     let mut c = HeadCollector::default();
     for e in &self.0 {
       match e {
         HeadHook::Sync(f) => c.extend(f(info)),
         HeadHook::Async(_) => match resolved.next() {
           Some(Ok(nodes)) => c.extend(nodes),
-          Some(Err(e)) if opts.error_mode == ErrorMode::Strict => return Err(e),
-          _ => {}
+          Some(Err(e)) => {
+            opts.notify_error(&e);
+            if opts.error_mode == ErrorMode::Strict {
+              return Err(e);
+            }
+          }
+          None => {}
         },
       }
     }
