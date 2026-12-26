@@ -1,22 +1,27 @@
-use crate::cli::{CliOutputOptions, find_closest_match};
-use crate::{CANONICAL_CORDIS_PLUGIN_WIT, CANONICAL_WASI_CLOUD_WIT_FILES, CANONICAL_WASI_HTTP_WIT_FILES, DEFAULT_PUBLIC_KEY_PATH, DEFAULT_SECRET_KEY_PATH, SUPPORTED_TEMPLATE_NAMES, ensure};
+use crate::{
+  CANONICAL_CORDIS_PLUGIN_WIT, CANONICAL_WASI_CLOUD_WIT_FILES, CANONICAL_WASI_HTTP_WIT_FILES, DEFAULT_PUBLIC_KEY_PATH, DEFAULT_SECRET_KEY_PATH, SUPPORTED_TEMPLATE_NAMES,
+  cli::{CliOutputOptions, find_closest_match},
+  ensure,
+};
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, Write as _};
-use std::path::{Component, Path, PathBuf};
+use std::{
+  io::{BufRead, Write as _},
+  path::{Component, Path, PathBuf},
+};
 pub_structs! {
   #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct TemplateFile { path: &'static str, contents: &'static str }
   #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)] pub struct CreateArgs { dry_run: bool, forced: bool, ignore_existing: bool, git: bool, template: Option<String>, yes: bool, project: Option<String> }
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct ScaffoldOptions { name: String, version: String, template: String, #[serde(skip)] output: CliOutputOptions }
 }
-const fn tf(path: &'static str, contents: &'static str) -> TemplateFile {
-  TemplateFile { path, contents }
-}
 macro_rules! f {
   (wit) => {
-    tf("wit/cordis-plugin.wit", CANONICAL_CORDIS_PLUGIN_WIT)
+    TemplateFile { path: "wit/cordis-plugin.wit", contents: CANONICAL_CORDIS_PLUGIN_WIT }
   };
   ($p:literal => $s:literal) => {
-    tf($p, include_str!(concat!("../templates/", $s)))
+    TemplateFile { path: $p, contents: include_str!(concat!("../templates/", $s)) }
+  };
+  ($p:literal, $c:expr) => {
+    TemplateFile { path: $p, contents: $c }
   };
 }
 macro_rules! define_templates {
@@ -50,21 +55,16 @@ define_templates! {
     f!("rust-toolchain.toml" => "wasi-http/rust-toolchain.toml"), f!("Cargo.toml" => "wasi-http/Cargo.toml.tmpl"),
     f!("cordis.yml" => "wasi-http/cordis.yml"), f!("src/lib.rs" => "wasi-http/src/lib.rs"),
     f!("tests/http_tests.rs" => "wasi-http/tests/http_tests.rs"),
-    tf("wit/proxy.wit", CANONICAL_WASI_HTTP_WIT_FILES[0].1),
-    tf("wit/deps/clocks/clocks.wit", CANONICAL_WASI_HTTP_WIT_FILES[1].1),
-    tf("wit/deps/io/io.wit", CANONICAL_WASI_HTTP_WIT_FILES[2].1),
+    f!("wit/proxy.wit", CANONICAL_WASI_HTTP_WIT_FILES[0].1), f!("wit/deps/clocks/clocks.wit", CANONICAL_WASI_HTTP_WIT_FILES[1].1), f!("wit/deps/io/io.wit", CANONICAL_WASI_HTTP_WIT_FILES[2].1),
     f!(".gitignore" => "wasi-http/gitignore.tmpl"), f!("README.md" => "wasi-http/README.md")
   ];
   WasiCloud, "wasi-cloud" | "wasi-cloud-plugin", "Cordis Rust WASI Cloud plugin (cordis:wasi-cloud, wasm32-wasip2, keyvalue/config/logging)", [
     f!("rust-toolchain.toml" => "wasi-cloud/rust-toolchain.toml"), f!("Cargo.toml" => "wasi-cloud/Cargo.toml.tmpl"),
     f!("cordis.yml" => "wasi-cloud/cordis.yml"), f!("src/lib.rs" => "wasi-cloud/src/lib.rs"),
     f!("tests/cloud_tests.rs" => "wasi-cloud/tests/cloud_tests.rs"),
-    tf("wit/world.wit", CANONICAL_WASI_CLOUD_WIT_FILES[0].1),
-    tf("wit/deps/config-draft/store.wit", CANONICAL_WASI_CLOUD_WIT_FILES[1].1),
-    tf("wit/deps/config-rc1/store.wit", CANONICAL_WASI_CLOUD_WIT_FILES[2].1),
-    tf("wit/deps/keyvalue-draft/keyvalue.wit", CANONICAL_WASI_CLOUD_WIT_FILES[3].1),
-    tf("wit/deps/keyvalue-draft2/keyvalue.wit", CANONICAL_WASI_CLOUD_WIT_FILES[4].1),
-    tf("wit/deps/logging-draft/logging.wit", CANONICAL_WASI_CLOUD_WIT_FILES[5].1),
+    f!("wit/world.wit", CANONICAL_WASI_CLOUD_WIT_FILES[0].1), f!("wit/deps/config-draft/store.wit", CANONICAL_WASI_CLOUD_WIT_FILES[1].1),
+    f!("wit/deps/config-rc1/store.wit", CANONICAL_WASI_CLOUD_WIT_FILES[2].1), f!("wit/deps/keyvalue-draft/keyvalue.wit", CANONICAL_WASI_CLOUD_WIT_FILES[3].1),
+    f!("wit/deps/keyvalue-draft2/keyvalue.wit", CANONICAL_WASI_CLOUD_WIT_FILES[4].1), f!("wit/deps/logging-draft/logging.wit", CANONICAL_WASI_CLOUD_WIT_FILES[5].1),
     f!(".gitignore" => "wasi-cloud/gitignore.tmpl"), f!("README.md" => "wasi-cloud/README.md")
   ];
 }
@@ -104,21 +104,11 @@ pub fn format_unknown_template_error(tpl: &str) -> String {
 }
 impl_default! { ScaffoldOptions => Self { name: "cordis".into(), version: env!("CARGO_PKG_VERSION").into(), template: "rust-app".into(), output: CliOutputOptions::default() }; }
 type ScaffoldRes<T = ()> = Result<T, Box<dyn std::error::Error>>;
-#[doc(hidden)]
-pub enum TargetState {
-  NotFound,
-  EmptyDir,
-  NonEmptyDir,
-  File,
-}
-pub fn run_scaffold_with_args(o: ScaffoldOptions, a: CreateArgs, cwd: &Path) -> i32 {
-  let c_err = o.output.color.should_color_stderr();
-  scaffold_status(scaffold_run_inner(o, a, cwd, &mut std::io::stdin().lock()), c_err)
-}
-#[doc(hidden)]
-pub fn run_scaffold_with_args_reader<R: BufRead>(o: ScaffoldOptions, a: CreateArgs, cwd: &Path, r: &mut R) -> i32 {
-  let c_err = o.output.color.should_color_stderr();
-  scaffold_status(scaffold_run_inner(o, a, cwd, r), c_err)
+pub_enums! { #[doc(hidden)] pub enum TargetState { NotFound, EmptyDir, NonEmptyDir, File } }
+fns! {
+  pub fn run_scaffold_with_args(o: ScaffoldOptions, a: CreateArgs, cwd: &Path) -> i32 { let c = o.output.color.should_color_stderr(); scaffold_status(scaffold_run_inner(o, a, cwd, &mut std::io::stdin().lock()), c) }
+  #[doc(hidden)] pub fn run_scaffold_with_args_reader<R: BufRead>(o: ScaffoldOptions, a: CreateArgs, cwd: &Path, r: &mut R) -> i32 { let c = o.output.color.should_color_stderr(); scaffold_status(scaffold_run_inner(o, a, cwd, r), c) }
+  fn scaffold_status(res: ScaffoldRes, color_err: bool) -> i32 { res.err().map_or(0, |e| { eprintln!("{} {e}", if color_err { "\x1b[1;31merror\x1b[0m" } else { "error" }); 1 }) }
 }
 #[doc(hidden)]
 pub fn ensure_safe_overwrite_target(root: &Path, cwd: &Path, proj: &str) -> Result<(), String> {
@@ -197,23 +187,9 @@ pub fn write_template_files(root: &Path, proj: &str, tpl: BuiltinTemplate, ign: 
     Ok(())
   })();
   if res.is_err() {
-    for (p, dir) in log.iter().rev() {
-      let _ = if *dir { std::fs::remove_dir(p) } else { std::fs::remove_file(p) };
-    }
+    log.iter().rev().for_each(|(p, dir)| _ = if *dir { std::fs::remove_dir(p) } else { std::fs::remove_file(p) });
   }
   res.map_err(|e| e.to_string())
-}
-fn scaffold_status(res: ScaffoldRes, color_err: bool) -> i32 {
-  if let Err(e) = res {
-    if color_err {
-      eprintln!("\x1b[1;31merror\x1b[0m {e}");
-    } else {
-      eprintln!("error {e}");
-    }
-    1
-  } else {
-    0
-  }
 }
 fn scaffold_prompt<R: BufRead>(msg: &str, eof: &str, r: &mut R) -> ScaffoldRes<String> {
   print!("{msg}");
@@ -225,13 +201,8 @@ fn scaffold_run_inner<R: BufRead>(o: ScaffoldOptions, a: CreateArgs, cwd: &Path,
   use {BuiltinTemplate::*, TargetState::*};
   ensure(!(a.forced && a.ignore_existing), || "cannot use --force and --ignore-existing together")?;
   let (quiet, c_out) = (o.output.quiet, o.output.color.should_color_stdout());
-  if !quiet {
-    if c_out {
-      println!("\n  \x1b[1;36mcreate {}\x1b[0m  v{}\n", o.name, o.version);
-    } else {
-      println!("\n  create {}  v{}\n", o.name, o.version);
-    }
-  }
+  let say = |msg: &str| _ = (!quiet).then(|| println!("{msg}"));
+  say(&if c_out { format!("\n  \x1b[1;36mcreate {}\x1b[0m  v{}\n", o.name, o.version) } else { format!("\n  create {}  v{}\n", o.name, o.version) });
   let def = format!("{}-app", if o.name.is_empty() { "cordis" } else { &o.name });
   let name = match a.project.as_deref() {
     Some(p) => p.to_owned(),
@@ -309,23 +280,15 @@ fn scaffold_run_inner<R: BufRead>(o: ScaffoldOptions, a: CreateArgs, cwd: &Path,
   }
   ensure(git_ok, || NO_GIT)?;
   prepare_dir(&root, cwd, proj, &st, ign)?;
-  if !quiet {
-    println!("  Scaffolding {} project in {proj} ...", tpl.name());
-  }
+  say(&format!("  Scaffolding {} project in {proj} ...", tpl.name()));
   write_template_files(&root, proj, tpl, ign)?;
   let done_label = if c_out { "\x1b[32mDone.\x1b[0m" } else { "Done." };
-  if !quiet {
-    println!("  {done_label}\n");
-  }
+  say(&format!("  {done_label}\n"));
   if a.git {
-    if !quiet {
-      println!("  Initializing git repository ...");
-    }
+    say("  Initializing git repository ...");
     let out = std::process::Command::new("git").arg("init").current_dir(&root).output()?;
     ensure(out.status.success(), || String::from_utf8_lossy(&out.stderr).trim().to_owned())?;
-    if !quiet {
-      println!("  {done_label}\n");
-    }
+    say(&format!("  {done_label}\n"));
   }
   if quiet {
     return Ok(());

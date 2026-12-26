@@ -32,68 +32,47 @@ mod signing;
 mod wasm_host;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod yaml;
-pub const CORDIS_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const CANONICAL_CORDIS_PLUGIN_WIT: &str = include_str!("../../cordis-package-wasm/wit/plugin.wit");
-pub const CANONICAL_WASI_HTTP_PROXY_WIT: &str = include_str!("../../cordis-package-wasm/wit/wasi-http/proxy.wit");
-pub const CANONICAL_WASI_HTTP_WIT_FILES: &[(&str, &str)] = &[
-  ("proxy.wit", CANONICAL_WASI_HTTP_PROXY_WIT),
-  ("deps/clocks/clocks.wit", include_str!("../../cordis-package-wasm/wit/wasi-http/deps/clocks/clocks.wit")),
-  ("deps/io/io.wit", include_str!("../../cordis-package-wasm/wit/wasi-http/deps/io/io.wit")),
-];
-pub const CANONICAL_WASI_CLOUD_WORLD_WIT: &str = include_str!("../../cordis-package-wasm/wit/wasi-cloud/world.wit");
-pub const CANONICAL_WASI_CLOUD_WIT_FILES: &[(&str, &str)] = &[
-  ("world.wit", CANONICAL_WASI_CLOUD_WORLD_WIT),
-  ("deps/config-draft/store.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/config-draft/store.wit")),
-  ("deps/config-rc1/store.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/config-rc1/store.wit")),
-  ("deps/keyvalue-draft/keyvalue.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/keyvalue-draft/keyvalue.wit")),
-  ("deps/keyvalue-draft2/keyvalue.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/keyvalue-draft2/keyvalue.wit")),
-  ("deps/logging-draft/logging.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/logging-draft/logging.wit")),
-];
-pub const SUPPORTED_TEMPLATE_NAMES: &str = "rust-app, wasm-plugin, wasi-http, wasi-cloud";
-pub const MAX_CONFIG_FILE_BYTES: usize = 4 * 1024 * 1024;
-pub const MAX_MANIFEST_FILE_BYTES: usize = 1024 * 1024;
-pub const MAX_KEY_FILE_BYTES: usize = 64 * 1024;
-pub const MAX_SIGNATURE_FILE_BYTES: usize = 256 * 1024;
-pub const MAX_LEDGER_FILE_BYTES: usize = 16 * 1024 * 1024;
-pub const MAX_WASM_FILE_BYTES: usize = 64 * 1024 * 1024;
-pub const EXIT_CODE_RELOAD: i32 = 51;
-pub const EXIT_CODE_FATAL: i32 = 52;
-pub const DEFAULT_CONFIG_PATH: &str = "./cordis.yml";
-pub const DEFAULT_DEV_DEBOUNCE_MS: u64 = 150;
-pub const DEFAULT_DEV_HMR_PORT: u16 = 0;
-pub const DEFAULT_SECRET_KEY_PATH: &str = "./cordis.ml-dsa-65.sk";
-pub const DEFAULT_PUBLIC_KEY_PATH: &str = "./cordis.ml-dsa-65.pk";
-pub const MAX_INTERPOLATION_DEPTH: usize = 64;
-pub const DEFAULT_ENV_SEPARATOR: &str = "__";
-pub const DECL_RESERVED_FIELDS: &[&str] = &["id", "name", "config", "disabled", "inject", "isolate", "when", "manifest"];
-pub const MAX_EVAL_DEPTH: usize = 64;
-pub const MAX_EVAL_NODES: usize = 10_000;
-pub const GROUP_NAME: &str = "@cordisjs/group";
-pub const WASM_POLICY_STATUS: &str = "WASM-only (native .node/.so/.dylib/.dll forbidden)";
-pub const REDACTED_VALUE: &str = "[REDACTED]";
-pub const DEFAULT_WIT_VERSION: &str = "1.0.0";
-pub const DEFAULT_WASI_HTTP_WIT_VERSION: &str = "0.2.0";
-pub const DEFAULT_WASI_CLOUD_WIT_VERSION: &str = "0.1.0";
-pub const CORDIS_PLUGIN_WIT_V1_0_0: &str = CANONICAL_CORDIS_PLUGIN_WIT;
-pub const DEFAULT_MAX_FRAME_SIZE: usize = 1024 * 1024;
-pub const FRAME_HEADER_LEN: usize = 4;
-pub const WORKER_IPC_FLAG: &str = "--worker-ipc";
-pub const DEFAULT_WATCH_MAX_PENDING: usize = 256;
-pub const DEFAULT_WASM_BUILD_TARGET: &str = "wasm32-wasip2";
-pub const DEFAULT_WIT_WORLD: &str = "plugin";
-pub const SUPPORTED_WIT_WORLDS: &[&str] = &["plugin", "wasi-http", "wasi-cloud"];
-pub const SECRET_KEY_FILE_VERSION: u16 = 1;
-pub const DEFAULT_MAX_PENDING: usize = 256;
-pub const DEFAULT_CHANNEL_CAPACITY: usize = 256;
-pub const HMR_RELOAD_ROUTE: &str = "/hmr/reload";
-pub const HMR_EVENTS_ROUTE: &str = "/hmr/events";
-pub const HMR_CLIENT_ROUTE: &str = "/hmr/client.js";
-pub const HMR_SESSION_COOKIE_NAME: &str = "cordis_hmr_session";
-pub const JS_CONTENT_TYPE: &str = "application/javascript; charset=utf-8";
-pub const MAX_HMR_RELOAD_PATHS: usize = 256;
-pub const MAX_HMR_RELOAD_PATH_LEN: usize = 4096;
-pub const MAX_HMR_SSE_SUBSCRIBERS: usize = 64;
-pub const MAX_CMD_OUTPUT_BYTES: usize = 1024 * 1024;
+consts! {
+  pub CORDIS_VERSION: &str = env!("CARGO_PKG_VERSION");
+  pub CANONICAL_CORDIS_PLUGIN_WIT: &str = include_str!("../../cordis-package-wasm/wit/plugin.wit");
+  pub CANONICAL_WASI_HTTP_PROXY_WIT: &str = include_str!("../../cordis-package-wasm/wit/wasi-http/proxy.wit");
+  pub CANONICAL_WASI_HTTP_WIT_FILES: &[(&str, &str)] = &[
+    ("proxy.wit", CANONICAL_WASI_HTTP_PROXY_WIT),
+    ("deps/clocks/clocks.wit", include_str!("../../cordis-package-wasm/wit/wasi-http/deps/clocks/clocks.wit")),
+    ("deps/io/io.wit", include_str!("../../cordis-package-wasm/wit/wasi-http/deps/io/io.wit")),
+  ];
+  pub CANONICAL_WASI_CLOUD_WORLD_WIT: &str = include_str!("../../cordis-package-wasm/wit/wasi-cloud/world.wit");
+  pub CANONICAL_WASI_CLOUD_WIT_FILES: &[(&str, &str)] = &[
+    ("world.wit", CANONICAL_WASI_CLOUD_WORLD_WIT),
+    ("deps/config-draft/store.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/config-draft/store.wit")),
+    ("deps/config-rc1/store.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/config-rc1/store.wit")),
+    ("deps/keyvalue-draft/keyvalue.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/keyvalue-draft/keyvalue.wit")),
+    ("deps/keyvalue-draft2/keyvalue.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/keyvalue-draft2/keyvalue.wit")),
+    ("deps/logging-draft/logging.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/logging-draft/logging.wit")),
+  ];
+  pub SUPPORTED_TEMPLATE_NAMES: &str = "rust-app, wasm-plugin, wasi-http, wasi-cloud";
+  pub MAX_CONFIG_FILE_BYTES: usize = 4 * 1024 * 1024; pub MAX_MANIFEST_FILE_BYTES: usize = 1024 * 1024;
+  pub MAX_KEY_FILE_BYTES: usize = 64 * 1024; pub MAX_SIGNATURE_FILE_BYTES: usize = 256 * 1024;
+  pub MAX_LEDGER_FILE_BYTES: usize = 16 * 1024 * 1024; pub MAX_WASM_FILE_BYTES: usize = 64 * 1024 * 1024;
+  pub EXIT_CODE_RELOAD: i32 = 51; pub EXIT_CODE_FATAL: i32 = 52;
+  pub DEFAULT_CONFIG_PATH: &str = "./cordis.yml"; pub DEFAULT_DEV_DEBOUNCE_MS: u64 = 150; pub DEFAULT_DEV_HMR_PORT: u16 = 0;
+  pub DEFAULT_SECRET_KEY_PATH: &str = "./cordis.ml-dsa-65.sk"; pub DEFAULT_PUBLIC_KEY_PATH: &str = "./cordis.ml-dsa-65.pk";
+  pub MAX_INTERPOLATION_DEPTH: usize = 64; pub DEFAULT_ENV_SEPARATOR: &str = "__";
+  pub DECL_RESERVED_FIELDS: &[&str] = &["id", "name", "config", "disabled", "inject", "isolate", "when", "manifest"];
+  pub MAX_EVAL_DEPTH: usize = 64; pub MAX_EVAL_NODES: usize = 10_000;
+  pub GROUP_NAME: &str = "@cordisjs/group"; pub WASM_POLICY_STATUS: &str = "WASM-only (native .node/.so/.dylib/.dll forbidden)";
+  pub REDACTED_VALUE: &str = "[REDACTED]"; pub DEFAULT_WIT_VERSION: &str = "1.0.0";
+  pub DEFAULT_WASI_HTTP_WIT_VERSION: &str = "0.2.0"; pub DEFAULT_WASI_CLOUD_WIT_VERSION: &str = "0.1.0";
+  pub CORDIS_PLUGIN_WIT_V1_0_0: &str = CANONICAL_CORDIS_PLUGIN_WIT; pub DEFAULT_MAX_FRAME_SIZE: usize = 1024 * 1024;
+  pub FRAME_HEADER_LEN: usize = 4; pub WORKER_IPC_FLAG: &str = "--worker-ipc";
+  pub DEFAULT_WATCH_MAX_PENDING: usize = 256; pub DEFAULT_WASM_BUILD_TARGET: &str = "wasm32-wasip2";
+  pub DEFAULT_WIT_WORLD: &str = "plugin"; pub SUPPORTED_WIT_WORLDS: &[&str] = &["plugin", "wasi-http", "wasi-cloud"];
+  pub SECRET_KEY_FILE_VERSION: u16 = 1; pub DEFAULT_MAX_PENDING: usize = 256; pub DEFAULT_CHANNEL_CAPACITY: usize = 256;
+  pub HMR_RELOAD_ROUTE: &str = "/hmr/reload"; pub HMR_EVENTS_ROUTE: &str = "/hmr/events"; pub HMR_CLIENT_ROUTE: &str = "/hmr/client.js";
+  pub HMR_SESSION_COOKIE_NAME: &str = "cordis_hmr_session"; pub JS_CONTENT_TYPE: &str = "application/javascript; charset=utf-8";
+  pub MAX_HMR_RELOAD_PATHS: usize = 256; pub MAX_HMR_RELOAD_PATH_LEN: usize = 4096;
+  pub MAX_HMR_SSE_SUBSCRIBERS: usize = 64; pub MAX_CMD_OUTPUT_BYTES: usize = 1024 * 1024;
+}
 pub use cli::*;
 pub use completions::*;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]

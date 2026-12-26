@@ -1,20 +1,18 @@
-use crate::cli::{CheckOptions, ConfigFormat, ConfigOptions, DoctorOptions, GraphFormat, InfoOptions, ManifestAction, SignWasmOptions};
-#[cfg(feature = "json")]
-use crate::config::ConfigValueJson;
-use crate::config::{DiffLeafRef, ResolvedConfig, builtin_service_feature, compiled_features, extract_plugin_builds, lookup_config_key, lookup_config_key_with_paths, resolve_config_sync};
-use crate::env::{CliEnvResult, EnvError, EnvLoadOptions, EnvValueSource, LoadedEnv, is_sensitive_key, load_cli_env_for_config, resolve_effective_mode};
-use crate::runtime::validate_builtin_service_config;
-use crate::signing::{PluginBuildConfig, load_trust_store_from_paths_with_fallback, run_sign_wasm, validate_wasm_plugin_path, write_file_atomic};
-#[cfg(feature = "json")]
-use crate::wasm_host::builtin_config_schema;
-use crate::wasm_host::{load_confined_sidecar_manifest, load_wasm_manifest_file};
-#[cfg(feature = "json")]
-use crate::yaml::dump_json;
-use crate::yaml::{YamlError, dump_yaml, parse_yaml, validate_mode_name};
 use crate::{
   CANONICAL_WASI_CLOUD_WIT_FILES, CANONICAL_WASI_CLOUD_WORLD_WIT, CANONICAL_WASI_HTTP_PROXY_WIT, CANONICAL_WASI_HTTP_WIT_FILES, CORDIS_PLUGIN_WIT_V1_0_0, CORDIS_VERSION, DEFAULT_SECRET_KEY_PATH,
-  GROUP_NAME, MAX_CONFIG_FILE_BYTES, MAX_WASM_FILE_BYTES, REDACTED_VALUE, SUPPORTED_WIT_WORLDS, WASM_POLICY_STATUS, encode_postcard, read_bounded_bytes, read_bounded_string,
+  GROUP_NAME, MAX_CONFIG_FILE_BYTES, MAX_WASM_FILE_BYTES, REDACTED_VALUE, SUPPORTED_WIT_WORLDS, WASM_POLICY_STATUS,
+  cli::{CheckOptions, ConfigFormat, ConfigOptions, DoctorOptions, GraphFormat, InfoOptions, ManifestAction, SignWasmOptions},
+  config::{DiffLeafRef, ResolvedConfig, builtin_service_feature, compiled_features, extract_plugin_builds, lookup_config_key, lookup_config_key_with_paths, resolve_config_sync},
+  encode_postcard,
+  env::{CliEnvResult, EnvError, EnvLoadOptions, EnvValueSource, LoadedEnv, is_sensitive_key, load_cli_env_for_config, resolve_effective_mode},
+  read_bounded_bytes, read_bounded_string,
+  runtime::validate_builtin_service_config,
+  signing::{PluginBuildConfig, load_trust_store_from_paths_with_fallback, run_sign_wasm, validate_wasm_plugin_path, write_file_atomic},
+  wasm_host::{load_confined_sidecar_manifest, load_wasm_manifest_file},
+  yaml::{YamlError, dump_yaml, parse_yaml, validate_mode_name},
 };
+#[cfg(feature = "json")]
+use crate::{config::ConfigValueJson, wasm_host::builtin_config_schema, yaml::dump_json};
 use cordis_fs::{parent_dir_or_dot as base_dir, resolve_relative_path as resolve_rel};
 use cordis_integrity::{FxHashMap, FxHashSet};
 use cordis_package_wasm::{is_wasm_path, validate_wasm_component_header};
@@ -22,9 +20,11 @@ use cordis_package_wasm::{is_wasm_path, validate_wasm_component_header};
 use cordis_spec::SchemaType;
 use cordis_spec::value::ConfigValue;
 use serde::Serialize;
-use std::collections::BTreeMap;
-use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::{
+  collections::BTreeMap,
+  fmt::Write as _,
+  path::{Path, PathBuf},
+};
 pub_structs! {
   #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
   pub struct CheckDiagnostic { kind: &'static str, severity: CheckStatus, path: Option<String>, message: String }
@@ -32,36 +32,44 @@ pub_structs! {
   pub struct CheckReport { config_path: String, mode: String, diagnostics: Vec<CheckDiagnostic> }
   #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
   pub struct DoctorCheck {
-    name: String,
-    status: CheckStatus,
-    message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    fix_hint: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    fix_command: Option<String>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    fixable: bool,
+    name: String, status: CheckStatus, message: String,
+    #[serde(skip_serializing_if = "Option::is_none")] fix_hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")] fix_command: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")] fixable: bool,
   }
   #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
   pub struct DoctorFixAction { check: String, status: DoctorFixStatus, command: String, message: String }
   #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-  pub struct DoctorReport {
-    config_path: String,
-    checks: Vec<DoctorCheck>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    fixes: Vec<DoctorFixAction>,
-  }
+  pub struct DoctorReport { config_path: String, checks: Vec<DoctorCheck>, #[serde(skip_serializing_if = "Vec::is_empty")] fixes: Vec<DoctorFixAction> }
   #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
   pub struct InfoReport { version: String, config_path: String, mode: String, log_level: String, wasm_policy: String, features: Vec<String>, env_files_loaded: Vec<String> }
   #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
   pub struct DependencyGraphSnapshot { nodes: Vec<String>, edges: Vec<(String, String)> }
 }
-pub fn resolve_wit_contract(version: &str) -> Result<(&'static str, &'static str), String> {
-  let t = version.trim();
-  match t.strip_prefix(['v', 'V']).unwrap_or(t) {
-    "1.0.0" | "1.0" => Ok(("1.0.0", CORDIS_PLUGIN_WIT_V1_0_0)),
-    o => Err(format!("unsupported WIT version {o:?} (supported: 1.0.0)")),
-  }
+pub_enums! {
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] #[serde(rename_all = "lowercase")] pub enum DoctorFixStatus { Planned, Applied, Failed }
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] #[serde(rename_all = "lowercase")] pub enum CheckStatus { Pass, Warn, Fail }
+  #[derive(Debug, Clone, PartialEq, Eq)] pub enum ConfigOutput { Text(String), Binary(Vec<u8>) }
+  #[derive(Debug, Clone, PartialEq, Eq)] pub enum CommandOutput { Payload(String), Status(String) }
+}
+fns! {
+  pub fn resolve_wit_contract(version: &str) -> Result<(&'static str, &'static str), String> { let t = version.trim(); match t.strip_prefix(['v', 'V']).unwrap_or(t) { "1.0.0" | "1.0" => Ok(("1.0.0", CORDIS_PLUGIN_WIT_V1_0_0)), o => Err(format!("unsupported WIT version {o:?} (supported: 1.0.0)")) } }
+  pub fn check_yaml_content(content: &str, cfg_path: &str, mode: &str) -> CheckReport { let doc = parse_yaml(content); let mut diags: Vec<_> = doc.errors.iter().map(|e| fdiag("yaml_syntax", cfg_path, &e.message)).collect(); check_config_value(&doc.value, cfg_path, &mut diags); CheckReport { config_path: cfg_path.into(), mode: mode.into(), diagnostics: diags } }
+  #[cfg(feature = "json")] pub fn export_config_json_schema(service: Option<&str>) -> Result<String, String> { let (s, t, d) = builtin_config_schema(service)?; export_schema_type_json_schema(s, Some(t), Some(d)) }
+  #[cfg(feature = "json")] pub fn format_report_json<T: Serialize>(r: &T) -> Result<String, serde_json::Error> { serde_json::to_string_pretty(r) }
+  fn resolve_penv<'a>(penv: Option<&'a BTreeMap<String, String>>, owned: &'a mut Option<BTreeMap<String, String>>) -> &'a BTreeMap<String, String> { penv.unwrap_or_else(|| owned.insert(std::env::vars().collect())) }
+  pub fn try_collect_info(o: &InfoOptions) -> Result<InfoReport, String> { let penv: BTreeMap<String, String> = std::env::vars().collect(); let env_res = load_cli_env_for_config(&o.config_path, &o.env, Some(&penv)).map_err(|e| format!("failed to load .env files: {e}"))?; Ok(build_info_report(o, Some(&env_res), &penv)) }
+  pub fn build_dependency_graph(path: &Path, env_opts: &EnvLoadOptions, penv: Option<&BTreeMap<String, String>>, cli_overrides: &[(String, String)]) -> Result<DependencyGraphSnapshot, String> { let ps = path.to_string_lossy().into_owned(); let er = load_cli_env_for_config(&ps, env_opts, penv).map_err(|e| format!("failed to load .env files: {e}"))?; Ok(build_dependency_graph_from_value(&resolve_config_sync(path, &er, env_opts.env_prefix.as_deref(), cli_overrides)?.value)) }
+  pub fn run_wit_for_world(version: &str, world: &str, out_path: Option<&str>) -> Result<String, String> { run_wit_for_world_output(version, world, out_path).map(CommandOutput::into_text) }
+  pub fn run_schema(service: Option<&str>, out_path: Option<&str>) -> Result<String, String> { run_schema_output(service, out_path).map(CommandOutput::into_text) }
+  #[cfg(feature = "json")] pub fn run_schema_for_type(schema: &SchemaType, title: Option<&str>, description: Option<&str>, out_path: Option<&str>) -> Result<String, String> { emit_schema_command_output(export_schema_type_json_schema(schema, title, description)?, out_path).map(CommandOutput::into_text) }
+  pub fn run_schema_file(schema_path: &str, out_path: Option<&str>) -> Result<String, String> { run_schema_file_output(schema_path, out_path).map(CommandOutput::into_text) }
+  pub fn run_manifest(action: &ManifestAction) -> Result<String, String> { run_manifest_output(action).map(CommandOutput::into_text) }
+  fn fdiag(kind: &'static str, path: &str, msg: impl Into<String>) -> CheckDiagnostic { CheckDiagnostic { kind, severity: CheckStatus::Fail, path: Some(path.into()), message: msg.into() } }
+  pub(crate) fn dcheck(name: &str, status: CheckStatus, msg: impl Into<String>) -> DoctorCheck { DoctorCheck { name: name.into(), status, message: msg.into(), fix_hint: None, fix_command: None, fixable: false } }
+  pub(crate) fn dcheck_with_fix(name: &str, status: CheckStatus, msg: impl Into<String>, fix_hint: Option<String>, fix_command: Option<String>, fixable: bool) -> DoctorCheck { DoctorCheck { name: name.into(), status, message: msg.into(), fix_hint, fix_command, fixable } }
+  fn config_wasm_entries_from_value(v: &ConfigValue) -> Vec<(Option<String>, String)> { let mut es = Vec::new(); collect_plugins(v, &mut es); es.into_iter().filter(|(_, n, _, d)| !d && is_wasm_path(n)).map(|(id, n, _, _)| (id.map(String::from), String::from(n))).collect() }
+  fn default_manifest_output_path(input: &Path) -> PathBuf { let s = input.to_string_lossy(); PathBuf::from(format!("{}.manifest", s.strip_suffix(".manifest.json").or_else(|| s.strip_suffix(".json")).unwrap_or(&s))) }
 }
 pub fn resolve_wit_contract_for_world(version: &str, world: &str) -> Result<(&'static str, &'static str), String> {
   let v = version.trim();
@@ -73,77 +81,15 @@ pub fn resolve_wit_contract_for_world(version: &str, world: &str) -> Result<(&'s
     o => Err(format!("unsupported WIT world {o:?} (expected: {})", SUPPORTED_WIT_WORLDS.join(", "))),
   }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DoctorFixStatus {
-  Planned,
-  Applied,
-  Failed,
-}
-impl DoctorFixStatus {
-  const fn tag(self) -> &'static str {
-    match self {
-      Self::Planned => "PLANNED",
-      Self::Applied => "FIXED",
-      Self::Failed => "FAILED",
-    }
+fns! {
+  impl DoctorFixStatus { const fn tag(self) -> &'static str { [("PLANNED"), ("FIXED"), ("FAILED")][self as usize] } }
+  impl CheckStatus { const fn tag(self) -> &'static str { ["PASS", "WARN", "FAIL"][self as usize] } }
+  impl CheckReport { pub fn is_ok(&self) -> bool { !self.diagnostics.iter().any(|d| d.severity == CheckStatus::Fail) } }
+  impl DoctorReport {
+    pub fn has_failures(&self) -> bool { self.checks.iter().any(|c| c.status == CheckStatus::Fail) }
+    fn counts(&self) -> (usize, usize, usize) { self.checks.iter().fold((0, 0, 0), |(p, w, f), c| match c.status { CheckStatus::Pass => (p + 1, w, f), CheckStatus::Warn => (p, w + 1, f), CheckStatus::Fail => (p, w, f + 1) }) }
   }
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CheckStatus {
-  Pass,
-  Warn,
-  Fail,
-}
-impl CheckStatus {
-  const fn tag(self) -> &'static str {
-    match self {
-      Self::Pass => "PASS",
-      Self::Warn => "WARN",
-      Self::Fail => "FAIL",
-    }
-  }
-}
-impl CheckReport {
-  pub fn is_ok(&self) -> bool {
-    !self.diagnostics.iter().any(|d| d.severity == CheckStatus::Fail)
-  }
-}
-impl DoctorReport {
-  pub fn has_failures(&self) -> bool {
-    self.checks.iter().any(|c| c.status == CheckStatus::Fail)
-  }
-  fn counts(&self) -> (usize, usize, usize) {
-    self.checks.iter().fold((0, 0, 0), |(p, w, f), c| match c.status {
-      CheckStatus::Pass => (p + 1, w, f),
-      CheckStatus::Warn => (p, w + 1, f),
-      CheckStatus::Fail => (p, w, f + 1),
-    })
-  }
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConfigOutput {
-  Text(String),
-  Binary(Vec<u8>),
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CommandOutput {
-  Payload(String),
-  Status(String),
-}
-impl CommandOutput {
-  pub fn into_text(self) -> String {
-    match self {
-      Self::Payload(s) | Self::Status(s) => s,
-    }
-  }
-}
-pub fn check_yaml_content(content: &str, cfg_path: &str, mode: &str) -> CheckReport {
-  let doc = parse_yaml(content);
-  let mut diags: Vec<_> = doc.errors.iter().map(|e| fdiag("yaml_syntax", cfg_path, &e.message)).collect();
-  check_config_value(&doc.value, cfg_path, &mut diags);
-  CheckReport { config_path: cfg_path.into(), mode: mode.into(), diagnostics: diags }
+  impl CommandOutput { pub fn into_text(self) -> String { match self { Self::Payload(s) | Self::Status(s) => s } } }
 }
 #[inline]
 fn push_quoted_escaped(out: &mut String, s: &str, escape_backslash: bool) {
@@ -154,15 +100,11 @@ fn push_quoted_escaped(out: &mut String, s: &str, escape_backslash: bool) {
       b'\\' if escape_backslash => "\\\\",
       _ => continue,
     };
-    if lit < i {
-      out.push_str(&s[lit..i]);
-    }
+    (lit < i).then(|| out.push_str(&s[lit..i]));
     out.push_str(esc);
     lit = i + 1;
   }
-  if lit < b.len() {
-    out.push_str(&s[lit..]);
-  }
+  (lit < b.len()).then(|| out.push_str(&s[lit..]));
 }
 #[inline]
 fn push_mermaid_node(out: &mut String, id: &str) {
@@ -181,40 +123,14 @@ pub fn format_dependency_graph(s: &DependencyGraphSnapshot, fmt: GraphFormat) ->
   let mut o = String::with_capacity(64 + s.nodes.len() * 32 + s.edges.len() * 48);
   if matches!(fmt, GraphFormat::Dot) {
     o.push_str("digraph cordis {\n");
-    for n in &s.nodes {
-      o.push_str("  \"");
-      push_quoted_escaped(&mut o, n, false);
-      o.push_str("\";\n");
-    }
-    for (a, b) in &s.edges {
-      o.push_str("  \"");
-      push_quoted_escaped(&mut o, a, false);
-      o.push_str("\" -> \"");
-      push_quoted_escaped(&mut o, b, false);
-      o.push_str("\";\n");
-    }
+    s.nodes.iter().for_each(|n| _ = (o.push_str("  \""), push_quoted_escaped(&mut o, n, false), o.push_str("\";\n")));
+    s.edges.iter().for_each(|(a, b)| _ = (o.push_str("  \""), push_quoted_escaped(&mut o, a, false), o.push_str("\" -> \""), push_quoted_escaped(&mut o, b, false), o.push_str("\";\n")));
     o.push_str("}\n");
   } else {
     o.push_str("graph TD\n");
-    let mut connected: FxHashSet<&str> = FxHashSet::with_capacity_and_hasher(s.nodes.len(), Default::default());
-    for (a, b) in &s.edges {
-      connected.insert(a.as_str());
-      connected.insert(b.as_str());
-    }
-    for n in &s.nodes {
-      if !connected.contains(n.as_str()) {
-        o.push_str("  ");
-        push_mermaid_node(&mut o, n);
-        o.push('\n');
-      }
-    }
-    for (a, b) in &s.edges {
-      o.push_str("  ");
-      push_mermaid_node(&mut o, a);
-      o.push_str(" --> ");
-      push_mermaid_node(&mut o, b);
-      o.push('\n');
-    }
+    let connected: FxHashSet<&str> = s.edges.iter().flat_map(|(a, b)| [a.as_str(), b.as_str()]).collect();
+    s.nodes.iter().filter(|n| !connected.contains(n.as_str())).for_each(|n| _ = (o.push_str("  "), push_mermaid_node(&mut o, n), o.push('\n')));
+    s.edges.iter().for_each(|(a, b)| _ = (o.push_str("  "), push_mermaid_node(&mut o, a), o.push_str(" --> "), push_mermaid_node(&mut o, b), o.push('\n')));
   }
   Ok(ConfigOutput::Text(o))
 }
@@ -238,20 +154,13 @@ pub fn format_doctor_report(r: &DoctorReport) -> String {
   for c in &r.checks {
     let _ = writeln!(o, "  [{}] {}: {}", c.status.tag(), c.name, c.message);
     if c.status != CheckStatus::Pass {
-      if let Some(ref hint) = c.fix_hint {
-        let _ = writeln!(o, "    hint: {hint}");
-      }
-      if let Some(ref cmd) = c.fix_command {
-        let suffix = if c.fixable { " (auto-fixable with --fix)" } else { "" };
-        let _ = writeln!(o, "    fix : {cmd}{suffix}");
-      }
+      c.fix_hint.as_ref().map(|h| writeln!(o, "    hint: {h}"));
+      c.fix_command.as_ref().map(|cmd| writeln!(o, "    fix : {cmd}{}", if c.fixable { " (auto-fixable with --fix)" } else { "" }));
     }
   }
   if !r.fixes.is_empty() {
     o.push_str(if r.fixes.iter().all(|f| f.status == DoctorFixStatus::Planned) { "Planned fixes (dry-run):\n" } else { "Fixes:\n" });
-    for f in &r.fixes {
-      let _ = writeln!(o, "  [{}] {}: {} (`{}`)", f.status.tag(), f.check, f.message, f.command);
-    }
+    r.fixes.iter().for_each(|f| _ = writeln!(o, "  [{}] {}: {} (`{}`)", f.status.tag(), f.check, f.message, f.command));
   }
   let (p, w, f) = r.counts();
   let _ = write!(o, "Summary: {p} passed, {w} warnings, {f} failed");
@@ -265,31 +174,12 @@ pub fn format_info(r: &InfoReport) -> String {
     r.version, r.config_path, r.mode, r.log_level, r.wasm_policy
   )
 }
-/// Serializes any [`SchemaType`] (including custom plugin schemas) as a
-/// pretty-printed JSON Schema Draft 2020-12 document.
 #[cfg(feature = "json")]
 pub fn export_schema_type_json_schema(schema: &SchemaType, title: Option<&str>, description: Option<&str>) -> Result<String, String> {
   let doc = schema.to_json_schema(title, description);
   let mut out = serde_json::to_string_pretty(&ConfigValueJson(&doc)).map_err(|e| e.to_string())?;
   out.push('\n');
   Ok(out)
-}
-#[cfg(feature = "json")]
-pub fn export_config_json_schema(service: Option<&str>) -> Result<String, String> {
-  let (schema, title, description) = builtin_config_schema(service)?;
-  export_schema_type_json_schema(schema, Some(title), Some(description))
-}
-#[cfg(feature = "json")]
-pub fn format_report_json<T: Serialize>(r: &T) -> Result<String, serde_json::Error> {
-  serde_json::to_string_pretty(r)
-}
-fn resolve_penv<'a>(penv: Option<&'a BTreeMap<String, String>>, owned: &'a mut Option<BTreeMap<String, String>>) -> &'a BTreeMap<String, String> {
-  penv.unwrap_or_else(|| owned.insert(std::env::vars().collect()))
-}
-pub fn try_collect_info(o: &InfoOptions) -> Result<InfoReport, String> {
-  let penv: BTreeMap<String, String> = std::env::vars().collect();
-  let env_res = load_cli_env_for_config(&o.config_path, &o.env, Some(&penv)).map_err(|e| format!("failed to load .env files: {e}"))?;
-  Ok(build_info_report(o, Some(&env_res), &penv))
 }
 pub fn run_check(o: &CheckOptions, penv: Option<&BTreeMap<String, String>>) -> CheckReport {
   let mut owned = None;
@@ -309,7 +199,7 @@ pub fn run_check(o: &CheckOptions, penv: Option<&BTreeMap<String, String>>) -> C
     Ok((val, _, errs)) => {
       diags.extend(errs.iter().map(|e| fdiag("yaml_syntax", &ps, &e.message)));
       check_config_value(&val, &ps, &mut diags);
-      config_wasm_paths_from_value(&val)
+      config_wasm_entries_from_value(&val).into_iter().map(|(_, n)| n).collect()
     }
     Err((true, _)) => {
       diags.push(fdiag("missing_file", &ps, format!("config file not found: {ps}")));
@@ -321,19 +211,13 @@ pub fn run_check(o: &CheckOptions, penv: Option<&BTreeMap<String, String>>) -> C
     }
   };
   let base = base_dir(path);
-  for n in wasm_paths {
-    let wp = resolve_rel(base, &n);
-    if !wp.is_file() {
-      diags.push(fdiag("missing_file", &n, format!("WASM plugin not found: {}", wp.display())));
-    }
-  }
+  wasm_paths.iter().map(|n| (n, resolve_rel(base, n))).filter(|(_, wp)| !wp.is_file()).for_each(|(n, wp)| diags.push(fdiag("missing_file", n, format!("WASM plugin not found: {}", wp.display()))));
   for ep in &o.extra_plugins {
-    if let Err(e) = validate_wasm_plugin_path(ep) {
-      diags.push(fdiag("plugin_policy", ep, e.to_string()));
-    } else {
-      let wp = resolve_rel(base, ep);
-      if !wp.is_file() {
-        diags.push(fdiag("missing_file", ep, format!("extra WASM plugin not found: {}", wp.display())));
+    match validate_wasm_plugin_path(ep) {
+      Err(e) => diags.push(fdiag("plugin_policy", ep, e.to_string())),
+      Ok(()) => {
+        let wp = resolve_rel(base, ep);
+        (!wp.is_file()).then(|| diags.push(fdiag("missing_file", ep, format!("extra WASM plugin not found: {}", wp.display()))));
       }
     }
   }
@@ -396,27 +280,13 @@ pub fn run_doctor(o: &DoctorOptions, penv_opt: Option<&BTreeMap<String, String>>
   refreshed.fixes = actions;
   refreshed
 }
-struct PlannedDoctorFix {
-  check: String,
-  command: String,
-  kind: DoctorFixKind,
-}
-enum DoctorFixKind {
-  #[cfg(feature = "builder")]
-  InstallRustTarget {
-    src: PathBuf,
-    target: String,
-  },
-  #[cfg(feature = "builder")]
-  BuildPlugin {
-    plugin_id: String,
-    cfg: Box<PluginBuildConfig>,
-  },
-  SignPlugin {
-    wasm_path: PathBuf,
-    sign_key_path: PathBuf,
-    plugin_name: Option<String>,
-  },
+priv_structs! { struct PlannedDoctorFix { check: String, command: String, kind: DoctorFixKind } }
+priv_enums! {
+  enum DoctorFixKind {
+    #[cfg(feature = "builder")] InstallRustTarget { src: PathBuf, target: String },
+    #[cfg(feature = "builder")] BuildPlugin { plugin_id: String, cfg: Box<PluginBuildConfig> },
+    SignPlugin { wasm_path: PathBuf, sign_key_path: PathBuf, plugin_name: Option<String> },
+  }
 }
 impl PlannedDoctorFix {
   fn plan_message(&self) -> String {
@@ -433,10 +303,7 @@ fn execute_doctor_fixes(planned: Vec<PlannedDoctorFix>, base: &Path, penv: &BTre
   #[cfg(feature = "builder")]
   if planned.iter().any(|p| matches!(p.kind, DoctorFixKind::BuildPlugin { .. })) {
     let run_with_rt = |planned: Vec<PlannedDoctorFix>, base: &Path, penv: &BTreeMap<String, String>, target: Option<&str>| -> Vec<DoctorFixAction> {
-      let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-        Ok(rt) => Ok(rt),
-        Err(e) => Err(format!("tokio runtime: {e}")),
-      };
+      let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("tokio runtime: {e}"));
       planned.into_iter().map(|p| execute_doctor_fix(p, base, penv, target, rt.as_ref().ok(), rt.as_ref().err().map(String::as_str))).collect()
     };
     if tokio::runtime::Handle::try_current().is_ok() {
@@ -461,20 +328,16 @@ fn execute_doctor_fix(
     #[cfg(feature = "builder")]
     DoctorFixKind::InstallRustTarget { src, target } => crate::builder::install_rust_wasm_target(&src, penv, &target),
     #[cfg(feature = "builder")]
-    DoctorFixKind::BuildPlugin { cfg, .. } => match rt {
-      Some(rt) => rt.block_on(crate::builder::build_plugin_for_doctor_async(base, &cfg, target, penv)),
-      None => Err(rt_err.unwrap_or("tokio runtime unavailable").to_owned()),
-    },
+    DoctorFixKind::BuildPlugin { cfg, .. } => {
+      rt.map_or_else(|| Err(rt_err.unwrap_or("tokio runtime unavailable").to_owned()), |rt| rt.block_on(crate::builder::build_plugin_for_doctor_async(base, &cfg, target, penv)))
+    }
     DoctorFixKind::SignPlugin { wasm_path, sign_key_path, plugin_name } => {
       let opts =
         SignWasmOptions { wasm_path: wasm_path.to_string_lossy().into_owned(), secret_key_path: sign_key_path.to_string_lossy().into_owned(), out_path: None, plugin_name, manifest_path: None };
       run_sign_wasm(&opts).map(|out| format!("signed {} -> {}", out.wasm_path.display(), out.signature_path.display()))
     }
   };
-  let (status, message) = match res {
-    Ok(m) => (DoctorFixStatus::Applied, m),
-    Err(m) => (DoctorFixStatus::Failed, m),
-  };
+  let (status, message) = res.map_or_else(|m| (DoctorFixStatus::Failed, m), |m| (DoctorFixStatus::Applied, m));
   DoctorFixAction { check: fix.check, status, command: fix.command, message }
 }
 fn run_doctor_pass(
@@ -485,37 +348,26 @@ fn run_doctor_pass(
   let (env_opts, extra, keys, unsigned, cli_overrides, target) = (&o.env, &o.extra_plugins, &o.trust_keys, o.allow_unsigned_wasm, &o.config_overrides, o.target.as_deref());
   let cs = cfg_path.to_string_lossy().into_owned();
   let env_res = load_cli_env_for_config(&cs, env_opts, Some(penv));
-  let enabled_feats = compiled_features();
-  let disabled_feats = crate::config::disabled_optional_features();
+  let (enabled_feats, disabled_feats) = (compiled_features(), crate::config::disabled_optional_features());
   let features_check = if disabled_feats.is_empty() {
     dcheck("features", Pass, format!("compiled features: {}", enabled_feats.join(", ")))
   } else {
-    dcheck_with_fix(
-      "features",
-      Warn,
-      format!("compiled features: {} (disabled: {}; rebuild with `--features full-services` for all built-in services and HMR)", enabled_feats.join(", "), disabled_feats.join(", ")),
-      Some("Rebuild cordis-cli with all built-in services and HMR enabled".into()),
-      Some("cargo build -p cordis-cli --features full-services".into()),
-      false,
-    )
+    let msg = format!("compiled features: {} (disabled: {}; rebuild with `--features full-services` for all built-in services and HMR)", enabled_feats.join(", "), disabled_feats.join(", "));
+    dcheck_with_fix("features", Warn, msg, Some("Rebuild cordis-cli with all built-in services and HMR enabled".into()), Some("cargo build -p cordis-cli --features full-services".into()), false)
   };
-  let mut checks = vec![build_env_doctor_check(env_res.as_ref()), features_check];
-  let mut planned = Vec::new();
+  let (mut checks, mut planned, mut resolved_value) = (vec![build_env_doctor_check(env_res.as_ref()), features_check], Vec::new(), None::<ConfigValue>);
   let mut wasm_paths: Vec<(Option<String>, String)> = extra.iter().cloned().map(|p| (None, p)).collect();
-  let mut resolved_value: Option<ConfigValue> = None;
   match run_check_or_doctor_load(cfg_path, &cs, env_res.as_ref(), env_opts.env_prefix.as_deref(), cli_overrides) {
     Ok((_, None, errs)) if !errs.is_empty() => checks.push(dcheck("config", Fail, crate::yaml::format_yaml_errors(&cs, &errs))),
     Ok((val, mode_opt, _)) => {
       checks.push(dcheck("config", Pass, mode_opt.map_or_else(|| format!("parsed {cs}"), |m| format!("resolved {cs} (mode={m})"))));
       let mut decl_entries = Vec::new();
       collect_plugins(&val, &mut decl_entries);
-      for (_, name, decl, disabled) in decl_entries {
-        if !disabled {
-          if !name.starts_with("@cordisjs/") {
-            validate_wasm_decl_entry(name, decl, |_, msg| checks.push(dcheck(&format!("manifest:{name}"), Fail, msg)));
-          } else if let Err((_, msg)) = crate::include::parse_decl_intercepts(decl) {
-            checks.push(dcheck(&format!("manifest:{name}"), Fail, msg));
-          }
+      for (_, name, decl, _) in decl_entries.into_iter().filter(|e| !e.3) {
+        if !name.starts_with("@cordisjs/") {
+          validate_wasm_decl_entry(name, decl, |_, msg| checks.push(dcheck(&format!("manifest:{name}"), Fail, msg)));
+        } else if let Err((_, msg)) = crate::include::parse_decl_intercepts(decl) {
+          checks.push(dcheck(&format!("manifest:{name}"), Fail, msg));
         }
       }
       wasm_paths.extend(config_wasm_entries_from_value(&val));
@@ -603,32 +455,21 @@ fn run_doctor_pass(
       match crate::signing::verify_wasm_bytes_signature(st, &p, &bytes, None, sidecar.as_ref().map(|(_, m)| m), expected_name.as_deref()) {
         Ok(_) => checks.push(dcheck(&lbl, Pass, "valid WASM component and signature")),
         Err(crate::signing::WasmSigVerifyError::MissingSignature(err)) => {
-          if let Some(sk_raw) = matched_build.and_then(|(_, b)| b.sign_key.as_deref()) {
+          let (hint, cmd, fixable) = if let Some(sk_raw) = matched_build.and_then(|(_, b)| b.sign_key.as_deref()) {
             let cmd = format!("cordis sign-wasm {raw} --key {sk_raw}{name_arg}");
-            checks.push(dcheck_with_fix(&lbl, Fail, se(&err), Some(format!("Sign `{raw}` with configured ML-DSA-65 secret key `{sk_raw}`")), Some(cmd.clone()), true));
             if collect_fixes {
-              planned.push(PlannedDoctorFix { check: lbl, command: cmd, kind: DoctorFixKind::SignPlugin { wasm_path: p, sign_key_path: resolve_rel(base, sk_raw), plugin_name: expected_name } });
+              let kind = DoctorFixKind::SignPlugin { wasm_path: p, sign_key_path: resolve_rel(base, sk_raw), plugin_name: expected_name };
+              planned.push(PlannedDoctorFix { check: lbl.clone(), command: cmd.clone(), kind });
             }
+            (format!("Sign `{raw}` with configured ML-DSA-65 secret key `{sk_raw}`"), cmd, true)
           } else {
-            checks.push(dcheck_with_fix(
-              &lbl,
-              Fail,
-              se(&err),
-              Some(format!("Sign `{raw}` with a trusted ML-DSA-65 secret key")),
-              Some(format!("cordis sign-wasm {raw} --key {DEFAULT_SECRET_KEY_PATH}{name_arg}")),
-              false,
-            ));
-          }
+            (format!("Sign `{raw}` with a trusted ML-DSA-65 secret key"), format!("cordis sign-wasm {raw} --key {DEFAULT_SECRET_KEY_PATH}{name_arg}"), false)
+          };
+          checks.push(dcheck_with_fix(&lbl, Fail, se(&err), Some(hint), Some(cmd), fixable));
         }
         Err(e @ (crate::signing::WasmSigVerifyError::InvalidSignatureEnvelope(_) | crate::signing::WasmSigVerifyError::VerificationFailed(_))) => {
-          checks.push(dcheck_with_fix(
-            &lbl,
-            Fail,
-            se(&e.message()),
-            Some(format!("Refusing to auto-re-sign `{raw}`: inspect artifact/manifest provenance for tampering or corruption before manually re-signing")),
-            None,
-            false,
-          ));
+          let hint = format!("Refusing to auto-re-sign `{raw}`: inspect artifact/manifest provenance for tampering or corruption before manually re-signing");
+          checks.push(dcheck_with_fix(&lbl, Fail, se(&e.message()), Some(hint), None, false));
         }
         Err(crate::signing::WasmSigVerifyError::SignatureIo(err)) => checks.push(dcheck(&lbl, Fail, se(&err))),
       }
@@ -637,14 +478,9 @@ fn run_doctor_pass(
     } else if !keys.is_empty() {
       checks.push(dcheck(&lbl, Fail, "trust store failed to load; cannot verify WASM signature under strict trust policy"));
     } else {
-      checks.push(dcheck_with_fix(
-        &lbl,
-        Fail,
-        "unsigned WASM plugin rejected under strict trust policy (pass --trust-key <path> or --allow-unsigned-wasm)",
-        Some("Pass `--trust-key <path>` to verify signatures or `--allow-unsigned-wasm` for local development".into()),
-        None,
-        false,
-      ));
+      let msg = "unsigned WASM plugin rejected under strict trust policy (pass --trust-key <path> or --allow-unsigned-wasm)";
+      let hint = Some("Pass `--trust-key <path>` to verify signatures or `--allow-unsigned-wasm` for local development".into());
+      checks.push(dcheck_with_fix(&lbl, Fail, msg, hint, None, false));
     }
   }
   let merged_env = collect_fixes.then(|| env_res.as_ref().ok().map(|e| e.loaded.env.as_map().clone())).flatten();
@@ -653,27 +489,15 @@ fn run_doctor_pass(
 pub fn build_dependency_graph_from_value(value: &ConfigValue) -> DependencyGraphSnapshot {
   let mut es = Vec::new();
   collect_plugins(value, &mut es);
-  let mut seen: FxHashSet<&str> = FxHashSet::with_capacity_and_hasher(es.len() + 1, Default::default());
+  let (mut seen, mut nodes, mut edges) = (FxHashSet::with_capacity_and_hasher(es.len() + 1, Default::default()), Vec::with_capacity(es.len() + 1), Vec::with_capacity(es.len()));
   seen.insert("root");
-  let (mut nodes, mut edges) = (Vec::with_capacity(es.len() + 1), Vec::with_capacity(es.len()));
   nodes.push("root".to_owned());
-  for (id, name, _, disabled) in es {
-    if disabled {
-      continue;
-    }
+  for (id, name, _, _) in es.into_iter().filter(|e| !e.3) {
     let l = id.unwrap_or(name);
-    if seen.insert(l) {
-      nodes.push(l.to_owned());
-    }
+    seen.insert(l).then(|| nodes.push(l.to_owned()));
     edges.push(("root".to_owned(), l.to_owned()));
   }
   DependencyGraphSnapshot { nodes, edges }
-}
-pub fn build_dependency_graph(path: &Path, env_opts: &EnvLoadOptions, penv: Option<&BTreeMap<String, String>>, cli_overrides: &[(String, String)]) -> Result<DependencyGraphSnapshot, String> {
-  let ps = path.to_string_lossy().into_owned();
-  let env_res = load_cli_env_for_config(&ps, env_opts, penv).map_err(|e| format!("failed to load .env files: {e}"))?;
-  let resolved = resolve_config_sync(path, &env_res, env_opts.env_prefix.as_deref(), cli_overrides)?;
-  Ok(build_dependency_graph_from_value(&resolved.value))
 }
 pub fn run_wit_for_world_output(version: &str, world: &str, out_path: Option<&str>) -> Result<CommandOutput, String> {
   let (v, content) = resolve_wit_contract_for_world(version, world)?;
@@ -699,26 +523,14 @@ pub fn run_wit_for_world_output(version: &str, world: &str, out_path: Option<&st
   write_file_atomic(path, content.as_bytes(), "WIT")?;
   Ok(CommandOutput::Status(format!("Wrote cordis:plugin@{v} WIT contract to {p} ({} bytes)", content.len())))
 }
-pub fn run_wit_for_world(version: &str, world: &str, out_path: Option<&str>) -> Result<String, String> {
-  run_wit_for_world_output(version, world, out_path).map(CommandOutput::into_text)
-}
 pub fn run_schema_output(service: Option<&str>, out_path: Option<&str>) -> Result<CommandOutput, String> {
   #[cfg(feature = "json")]
-  {
-    emit_schema_command_output(export_config_json_schema(service)?, out_path)
-  }
+  return emit_schema_command_output(export_config_json_schema(service)?, out_path);
   #[cfg(not(feature = "json"))]
   {
     let _ = (service, out_path);
     Err("`cordis schema` requires the `json` feature".into())
   }
-}
-pub fn run_schema(service: Option<&str>, out_path: Option<&str>) -> Result<String, String> {
-  run_schema_output(service, out_path).map(CommandOutput::into_text)
-}
-#[cfg(feature = "json")]
-pub fn run_schema_for_type(schema: &SchemaType, title: Option<&str>, description: Option<&str>, out_path: Option<&str>) -> Result<String, String> {
-  emit_schema_command_output(export_schema_type_json_schema(schema, title, description)?, out_path).map(CommandOutput::into_text)
 }
 pub fn run_schema_file_output(schema_path: &str, out_path: Option<&str>) -> Result<CommandOutput, String> {
   #[cfg(feature = "json")]
@@ -733,9 +545,6 @@ pub fn run_schema_file_output(schema_path: &str, out_path: Option<&str>) -> Resu
     let _ = (schema_path, out_path);
     Err("`cordis schema --schema` requires the `json` feature".into())
   }
-}
-pub fn run_schema_file(schema_path: &str, out_path: Option<&str>) -> Result<String, String> {
-  run_schema_file_output(schema_path, out_path).map(CommandOutput::into_text)
 }
 pub fn run_manifest_output(action: &ManifestAction) -> Result<CommandOutput, String> {
   match action {
@@ -762,12 +571,7 @@ pub fn run_manifest_output(action: &ManifestAction) -> Result<CommandOutput, Str
       if *json {
         #[cfg(feature = "json")]
         {
-          #[derive(serde::Serialize)]
-          struct ValidManifest<'a> {
-            path: &'a str,
-            name: &'a str,
-            valid: bool,
-          }
+          priv_structs! { #[derive(serde::Serialize)] struct ValidManifest<'a> { path: &'a str, name: &'a str, valid: bool } }
           return serde_json::to_string(&ValidManifest { path, name: &m.name, valid: true }).map(CommandOutput::Payload).map_err(|e| e.to_string());
         }
         #[cfg(not(feature = "json"))]
@@ -776,18 +580,6 @@ pub fn run_manifest_output(action: &ManifestAction) -> Result<CommandOutput, Str
       Ok(CommandOutput::Status(format!("OK: valid WASM manifest {path} ({})", m.name)))
     }
   }
-}
-pub fn run_manifest(action: &ManifestAction) -> Result<String, String> {
-  run_manifest_output(action).map(CommandOutput::into_text)
-}
-fn fdiag(kind: &'static str, path: &str, msg: impl Into<String>) -> CheckDiagnostic {
-  CheckDiagnostic { kind, severity: CheckStatus::Fail, path: Some(path.into()), message: msg.into() }
-}
-pub(crate) fn dcheck(name: &str, status: CheckStatus, msg: impl Into<String>) -> DoctorCheck {
-  DoctorCheck { name: name.into(), status, message: msg.into(), fix_hint: None, fix_command: None, fixable: false }
-}
-pub(crate) fn dcheck_with_fix(name: &str, status: CheckStatus, msg: impl Into<String>, fix_hint: Option<String>, fix_command: Option<String>, fixable: bool) -> DoctorCheck {
-  DoctorCheck { name: name.into(), status, message: msg.into(), fix_hint, fix_command, fixable }
 }
 fn redact_config_value(v: &ConfigValue, reveal: bool) -> ConfigValue {
   if reveal {
@@ -806,11 +598,8 @@ fn redact_config_value(v: &ConfigValue, reveal: bool) -> ConfigValue {
   }
 }
 fn collect_plugins<'a>(v: &'a ConfigValue, out: &mut Vec<(Option<&'a str>, &'a str, &'a ConfigValue, bool)>) {
-  const KEYS: &[&str] = &["plugins", "wasm_plugins", "wasmPlugins"];
-  let _ = crate::wasm_host::walk_config_objects(v, KEYS, &mut |decl, es, disabled| {
-    if let Some(n) = es.get("name").and_then(ConfigValue::as_str)
-      && n != GROUP_NAME
-    {
+  let _ = crate::wasm_host::walk_config_objects(v, &["plugins", "wasm_plugins", "wasmPlugins"], &mut |decl, es, disabled| {
+    if let Some(n) = es.get("name").and_then(ConfigValue::as_str).filter(|&n| n != GROUP_NAME) {
       out.push((es.get("id").and_then(ConfigValue::as_str), n, decl, disabled));
     }
     Ok::<(), std::convert::Infallible>(())
@@ -874,15 +663,14 @@ fn check_config_value(value: &ConfigValue, cfg_path: &str, diags: &mut Vec<Check
 }
 fn loaded_env_files(loaded: &LoadedEnv) -> Vec<String> {
   let mut seen = std::collections::HashSet::new();
-  let mut files = Vec::new();
-  for src in loaded.sources.values() {
-    if let EnvValueSource::File { file: p, .. } = src
-      && seen.insert(p.as_str())
-    {
-      files.push(p.clone());
-    }
-  }
-  files
+  loaded
+    .sources
+    .values()
+    .filter_map(|s| match s {
+      EnvValueSource::File { file: p, .. } if seen.insert(p.as_str()) => Some(p.clone()),
+      _ => None,
+    })
+    .collect()
 }
 fn build_env_doctor_check(result: Result<&CliEnvResult, &EnvError>) -> DoctorCheck {
   use CheckStatus::*;
@@ -902,14 +690,6 @@ fn build_env_doctor_check(result: Result<&CliEnvResult, &EnvError>) -> DoctorChe
   };
   dcheck("env", st, msg)
 }
-fn config_wasm_paths_from_value(v: &ConfigValue) -> Vec<String> {
-  config_wasm_entries_from_value(v).into_iter().map(|(_, n)| n).collect()
-}
-fn config_wasm_entries_from_value(v: &ConfigValue) -> Vec<(Option<String>, String)> {
-  let mut es = Vec::new();
-  collect_plugins(v, &mut es);
-  es.into_iter().filter(|(_, _, _, disabled)| !disabled).filter(|(_, n, _, _)| is_wasm_path(n)).map(|(id, n, _, _)| (id.map(String::from), String::from(n))).collect()
-}
 fn collect_leaves_for_key<'a>(v: &'a ConfigValue, key: Option<&str>) -> Option<Vec<DiffLeafRef<'a>>> {
   let mut leaves = Vec::new();
   match key {
@@ -926,48 +706,37 @@ fn diff_resolved_configs(active: &ResolvedConfig, target: &ResolvedConfig, key: 
   let (leaves_a, leaves_b) = (collect_leaves_for_key(&red_a, key).unwrap_or_default(), collect_leaves_for_key(&red_b, key).unwrap_or_default());
   let map_a: FxHashMap<&str, &DiffLeafRef<'_>> = leaves_a.iter().map(|l| (l.path.as_str(), l)).collect();
   let map_b: FxHashMap<&str, &DiffLeafRef<'_>> = leaves_b.iter().map(|l| (l.path.as_str(), l)).collect();
+  let file_orig = |res: &ResolvedConfig, l: &DiffLeafRef<'_>| ConfigValue::String(res.file_origins.get(&l.positional_path).map_or("base", String::as_str).into());
   let format_side = |res: &ResolvedConfig, leaf: &DiffLeafRef<'_>| {
     if !show_origins {
       return leaf.value.clone();
     }
     let mut f = cordis_spec::value::ConfigObject::with_capacity(3);
     f.insert("value", leaf.value.clone());
-    f.insert("origin", ConfigValue::String(res.file_origins.get(&leaf.positional_path).map_or("base", String::as_str).into()));
-    if let Some(e) = res.env_origins.get(&leaf.positional_path) {
-      f.insert("env_origin", ConfigValue::String(e.clone()));
-    }
+    f.insert("origin", file_orig(res, leaf));
+    res.env_origins.get(&leaf.positional_path).into_iter().for_each(|e| f.insert("env_origin", ConfigValue::String(e.clone())));
     ConfigValue::Object(f)
   };
   let (mut added, mut removed, mut changed) = (cordis_spec::value::ConfigObject::new(), cordis_spec::value::ConfigObject::new(), cordis_spec::value::ConfigObject::new());
   for lb in &leaves_b {
     match map_a.get(lb.path.as_str()) {
-      None => {
-        added.insert(lb.path.clone(), format_side(target, lb));
-      }
+      None => added.insert(lb.path.clone(), format_side(target, lb)),
       Some(la) if la.value != lb.value => {
         let mut f = cordis_spec::value::ConfigObject::with_capacity(if show_origins { 6 } else { 2 });
         f.insert("from", la.value.clone());
         f.insert("to", lb.value.clone());
         if show_origins {
-          f.insert("from_origin", ConfigValue::String(active.file_origins.get(&la.positional_path).map_or("base", String::as_str).into()));
-          f.insert("to_origin", ConfigValue::String(target.file_origins.get(&lb.positional_path).map_or("base", String::as_str).into()));
-          if let Some(ea) = active.env_origins.get(&la.positional_path) {
-            f.insert("from_env_origin", ConfigValue::String(ea.clone()));
-          }
-          if let Some(eb) = target.env_origins.get(&lb.positional_path) {
-            f.insert("to_env_origin", ConfigValue::String(eb.clone()));
-          }
+          f.insert("from_origin", file_orig(active, la));
+          f.insert("to_origin", file_orig(target, lb));
+          active.env_origins.get(&la.positional_path).into_iter().for_each(|e| f.insert("from_env_origin", ConfigValue::String(e.clone())));
+          target.env_origins.get(&lb.positional_path).into_iter().for_each(|e| f.insert("to_env_origin", ConfigValue::String(e.clone())));
         }
         changed.insert(lb.path.clone(), ConfigValue::Object(f));
       }
       Some(_) => {}
     }
   }
-  for la in &leaves_a {
-    if !map_b.contains_key(la.path.as_str()) {
-      removed.insert(la.path.clone(), format_side(active, la));
-    }
-  }
+  leaves_a.iter().filter(|la| !map_b.contains_key(la.path.as_str())).for_each(|la| removed.insert(la.path.clone(), format_side(active, la)));
   ConfigValue::object(vec![
     ("from_mode".into(), ConfigValue::String(active.mode.clone())),
     ("to_mode".into(), ConfigValue::String(target.mode.clone())),
@@ -1024,8 +793,4 @@ fn emit_schema_command_output(schema: String, out_path: Option<&str>) -> Result<
   let Some(p) = out_path else { return Ok(CommandOutput::Payload(schema)) };
   write_file_atomic(Path::new(p), schema.as_bytes(), "schema")?;
   Ok(CommandOutput::Status(format!("Wrote JSON Schema to {p} ({} bytes)", schema.len())))
-}
-fn default_manifest_output_path(input: &Path) -> PathBuf {
-  let s = input.to_string_lossy();
-  PathBuf::from(format!("{}.manifest", s.strip_suffix(".manifest.json").or_else(|| s.strip_suffix(".json")).unwrap_or(&s)))
 }

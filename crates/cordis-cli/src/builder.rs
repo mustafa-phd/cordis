@@ -1,26 +1,31 @@
-use crate::cli::{BuildOptions, CliOutputOptions, validate_wasm_build_target};
-use crate::commands::{CheckStatus, DoctorCheck};
-use crate::config::{WorkerConfig, extract_plugin_builds, resolve_config_sync};
-use crate::env::{CliEnvResult, EnvLoadOptions, is_dangerous_env_key, load_cli_env_for_config, resolve_base_process_env};
-use crate::signing::{
-  BuildRunOptions, PluginBuildConfig, PluginPolicyError, PluginToolchain, load_secret_key, load_trust_store_from_paths_with_fallback, validate_secret_key_permissions, validate_wit_world,
-  write_file_atomic,
+use crate::{
+  DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_WASM_BUILD_TARGET, DEFAULT_WIT_WORLD, MAX_CMD_OUTPUT_BYTES, MAX_CONFIG_FILE_BYTES, MAX_WASM_FILE_BYTES,
+  cli::{BuildOptions, CliOutputOptions, validate_wasm_build_target},
+  commands::{CheckStatus, DoctorCheck},
+  config::{WorkerConfig, extract_plugin_builds, resolve_config_sync},
+  ensure,
+  env::{CliEnvResult, EnvLoadOptions, is_dangerous_env_key, load_cli_env_for_config, resolve_base_process_env},
+  read_bounded_bytes,
+  signing::{
+    BuildRunOptions, PluginBuildConfig, PluginPolicyError, PluginToolchain, load_secret_key, load_trust_store_from_paths_with_fallback, validate_secret_key_permissions, validate_wit_world,
+    write_file_atomic,
+  },
+  wasm_host::load_confined_sidecar_manifest,
 };
-use crate::wasm_host::load_confined_sidecar_manifest;
-use crate::{DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_WASM_BUILD_TARGET, DEFAULT_WIT_WORLD, MAX_CMD_OUTPUT_BYTES, MAX_CONFIG_FILE_BYTES, MAX_WASM_FILE_BYTES, ensure, read_bounded_bytes};
 use cordis_fs::{ConfineError, GlobMatcher, WatchFilter, canonicalize_under_canon_root, non_empty_parent, parent_dir_or_dot, resolve_relative_path, resolve_relative_path as resolve_rel};
 use cordis_integrity::{Blake3Hash, MlDsa65PublicKey, MlDsa65SecretKey};
 use cordis_package_wasm::{encode_wasm_envelope, sign_wasm_artifact, validate_wasm_component_header, wasm_signature_sidecar_path};
 use cordis_spec::value::ConfigValue;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fmt;
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::io::AsyncReadExt;
-use tokio::sync::Semaphore;
+use std::{
+  collections::{BTreeMap, HashMap, HashSet, VecDeque},
+  fmt,
+  io::Read,
+  path::{Path, PathBuf},
+  process::Stdio,
+  sync::Arc,
+  time::{Duration, Instant},
+};
+use tokio::{io::AsyncReadExt, sync::Semaphore};
 pub(crate) type BuildResult<T> = std::result::Result<T, BuildError>;
 pub const DEFAULT_BUILD_CMD_TIMEOUT: Duration = Duration::from_secs(600);
 fn read_stream_bounded_sync<R: Read>(mut reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>> {
@@ -37,6 +42,9 @@ pub fn run_command_bounded_sync(cmd: &mut std::process::Command, prog: &str, tim
   let stderr = child.stderr.take().ok_or_else(|| bmsg(format!("spawn `{prog}`: missing stderr pipe")))?;
   let out_t = std::thread::spawn(move || read_stream_bounded_sync(stdout, max_output_bytes));
   let err_t = std::thread::spawn(move || read_stream_bounded_sync(stderr, max_output_bytes));
+  let cleanup = |child: &mut std::process::Child, out_t: std::thread::JoinHandle<_>, err_t: std::thread::JoinHandle<_>| {
+    let _ = (child.kill(), child.wait(), out_t.join(), err_t.join());
+  };
   let deadline = Instant::now() + timeout;
   let status = loop {
     match child.try_wait() {
@@ -44,19 +52,13 @@ pub fn run_command_bounded_sync(cmd: &mut std::process::Command, prog: &str, tim
       Ok(None) => {
         let now = Instant::now();
         if now >= deadline {
-          let _ = child.kill();
-          let _ = child.wait();
-          let _ = out_t.join();
-          let _ = err_t.join();
+          cleanup(&mut child, out_t, err_t);
           return Err(bmsg(format!("command `{prog}` timed out after {}ms", timeout.as_millis())));
         }
         std::thread::sleep(Duration::from_millis(5).min(deadline - now));
       }
       Err(e) => {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = out_t.join();
-        let _ = err_t.join();
+        cleanup(&mut child, out_t, err_t);
         return Err(bmsg(format!("run `{prog}`: {e}")));
       }
     }
@@ -84,14 +86,13 @@ pub async fn run_command_bounded(cmd: &mut tokio::process::Command, prog: &str, 
     }
   }
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BuildError {
-  Policy(PluginPolicyError),
-  Message(String),
+pub_enums! {
+  #[derive(Debug, Clone, PartialEq, Eq)] pub enum BuildError { Policy(PluginPolicyError), Message(String) }
+  #[derive(Debug, Clone)] pub enum PluginBuildOutcome { Success(PluginBuildSuccess), Failed { id: String, error: BuildError } }
 }
-impl_err!(BuildError, s => {
-  Self::Policy(e) => |f: &mut std::fmt::Formatter<'_>| write!(f, "{e}"),
-  Self::Message(m) => |f: &mut std::fmt::Formatter<'_>| f.write_str(m),
+impl_err!(BuildError, |s, f| match s {
+  Self::Policy(e) => write!(f, "{e}"),
+  Self::Message(m) => f.write_str(m),
 });
 impl_from_err!(BuildError; PluginPolicyError => Policy);
 pub_structs! {
@@ -103,6 +104,7 @@ pub_structs! {
   }
   #[derive(Debug, Clone)] pub struct PluginBuildSuccess { id: String, output_path: PathBuf, bytes: usize, duration_ms: u64, signed: bool }
   #[derive(Debug, Clone, Default)] pub struct BuildSummary { outcomes: Vec<PluginBuildOutcome> }
+  #[derive(Default)] pub struct BuildExec<'a> { cli_env: Option<&'a CliEnvResult>, process_env: Option<&'a BTreeMap<String, String>>, output: CliOutputOptions }
 }
 impl ResolvedPluginBuild {
   pub fn command_steps(&self) -> &[Vec<String>] {
@@ -114,19 +116,26 @@ impl BuildSummary {
     self.outcomes.iter().all(|o| matches!(o, PluginBuildOutcome::Success(_)))
   }
 }
-#[derive(Debug, Clone)]
-pub enum PluginBuildOutcome {
-  Success(PluginBuildSuccess),
-  Failed { id: String, error: BuildError },
-}
 priv_structs! {
   #[derive(serde::Deserialize)] struct CargoMetadata { packages: Vec<CargoMetaPackage>, workspace_root: PathBuf }
   #[derive(serde::Deserialize)] struct CargoMetaPackage { name: String, manifest_path: PathBuf, #[serde(default)] targets: Vec<CargoMetaTarget>, #[serde(default)] dependencies: Vec<CargoMetaDep> }
   #[derive(serde::Deserialize)] struct CargoMetaTarget { name: String, #[serde(default)] kind: Vec<String> }
   #[derive(serde::Deserialize)] struct CargoMetaDep { name: String, path: Option<PathBuf> }
 }
-pub fn detect_plugin_toolchain(dir: &Path) -> Option<PluginToolchain> {
-  dir.join("Cargo.toml").is_file().then_some(PluginToolchain::Rust)
+fns! {
+  pub fn detect_plugin_toolchain(dir: &Path) -> Option<PluginToolchain> { dir.join("Cargo.toml").is_file().then_some(PluginToolchain::Rust) }
+  pub fn validate_rust_plugin_source(dir: &Path, id: &str) -> BuildResult<()> { validate_rust_plugin_source_with_artifact(dir, id).map(|_| ()) }
+  pub fn is_allowed_preset_compiler(program: &str) -> bool { matches!(program, "cargo") }
+  pub fn atomic_write_wasm(dest: &Path, bytes: &[u8]) -> BuildResult<()> { validate_wasm_component_header(Some(dest), bytes).map_err(|e| bctx("invalid WASM component", e))?; write_file_atomic(dest, bytes, "wasm artifact").map_err(bmsg) }
+  fn resolve_cli_sign_key_path(p: &str) -> PathBuf { let path = Path::new(p); if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| resolve_relative_path(&cwd, p)) } }
+  fn safe_tool_env(penv: &BTreeMap<String, String>) -> impl Iterator<Item = (&String, &String)> { penv.iter().filter(|(k, _)| k.eq_ignore_ascii_case("PATH") || k.eq_ignore_ascii_case("TMPDIR") || !is_dangerous_env_key(k)) }
+  fn host_cargo_target_dir() -> Option<std::ffi::OsString> { std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) }
+  fn preset_build_host_env() -> impl Iterator<Item = (&'static str, std::ffi::OsString)> { PRESET_BUILD_HOST_ENV_ALLOWLIST.iter().filter_map(|&k| std::env::var_os(k).filter(|v| k != "CARGO_TARGET_DIR" || !v.is_empty()).map(|v| (k, v))) }
+  fn wasm_filename_from_pkg(pkg: &CargoMetaPackage) -> Option<String> { let n = pkg.targets.iter().find(|t| t.kind.iter().any(|k| k == "cdylib" || k == "lib")).map(|t| t.name.as_str()).unwrap_or(pkg.name.as_str()).trim(); (!n.is_empty()).then(|| format!("{}.wasm", n.replace('-', "_"))) }
+  fn allowed_watch_rel(rel_path: &str, extra_ignore: &HashSet<String>, ignore_matcher: Option<&GlobMatcher>) -> Option<String> { let norm = rel_path.replace('\\', "/"); let t = norm.trim_start_matches("./").trim_start_matches('/'); (!t.is_empty() && !t.split('/').any(|s| crate::runtime::is_default_ignored_watch_dir(s) || extra_ignore.contains(s)) && !ignore_matcher.is_some_and(|m| m.is_match(t))).then(|| t.to_owned()) }
+  pub(crate) fn bmsg(m: impl fmt::Display) -> BuildError { BuildError::Message(m.to_string()) }
+  pub(crate) fn bctx(ctx: &str, e: impl fmt::Display) -> BuildError { BuildError::Message(format!("{ctx}: {e}")) }
+  pub(crate) fn print_build_summary_with_output(sum: &BuildSummary, output: CliOutputOptions) { let (out, err) = format_build_summary_lines(sum, output.quiet, output.color.should_color_stdout(), output.color.should_color_stderr()); out.into_iter().for_each(|l| println!("{l}")); err.into_iter().for_each(|l| eprintln!("{l}")); }
 }
 pub fn resolve_plugin_toolchain(cfg: Option<PluginToolchain>, dir: &Path) -> BuildResult<PluginToolchain> {
   match cfg {
@@ -139,20 +148,14 @@ pub fn preset_build_steps(tc: PluginToolchain, target: &str, release: bool) -> V
   match tc {
     PluginToolchain::Auto | PluginToolchain::Rust => {
       let mut step = vec!["cargo".to_owned(), "build".to_owned(), "--target".to_owned(), target.to_owned()];
-      if release {
-        step.push("--release".to_owned());
-      }
+      release.then(|| step.push("--release".to_owned()));
       vec![step]
     }
   }
 }
 pub fn preset_required_binaries(tc: PluginToolchain) -> Vec<String> {
   let mut bins = Vec::new();
-  for p in preset_build_steps(tc, "wasm32-wasip2", false).into_iter().filter_map(|s| s.into_iter().next()) {
-    if !bins.contains(&p) {
-      bins.push(p);
-    }
-  }
+  preset_build_steps(tc, "wasm32-wasip2", false).into_iter().filter_map(|s| s.into_iter().next()).for_each(|p| _ = (!bins.contains(&p)).then(|| bins.push(p)));
   bins
 }
 pub fn matches_source_watch_path_with_filters(rel_path: &str, _tc: PluginToolchain, extra_ext: &[String], extra_ignore: &HashSet<String>, ignore_matcher: Option<&GlobMatcher>) -> bool {
@@ -161,26 +164,17 @@ pub fn matches_source_watch_path_with_filters(rel_path: &str, _tc: PluginToolcha
   if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| matches!(n, "Cargo.toml" | "Cargo.lock")) {
     return true;
   }
-  let Some(ext) = p.extension().and_then(|e| e.to_str()) else { return false };
-  matches!(ext.to_ascii_lowercase().as_str(), "rs" | "toml" | "wit") || extra_ext.iter().any(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case(ext))
-}
-/// Fail-closed pre-build gate for Rust plugin sources powered by `cargo metadata --no-deps`,
-/// enforcing `.cargo/config`, `build.rs`, `proc-macro`, symlink, and path-traversal containment.
-pub fn validate_rust_plugin_source(dir: &Path, id: &str) -> BuildResult<()> {
-  validate_rust_plugin_source_with_artifact(dir, id).map(|_| ())
-}
-pub fn is_allowed_preset_compiler(program: &str) -> bool {
-  matches!(program, "cargo")
+  p.extension()
+    .and_then(|e| e.to_str())
+    .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "rs" | "toml" | "wit") || extra_ext.iter().any(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case(ext)))
 }
 pub fn validate_polyglot_plugin_source(spec: &ResolvedPluginBuild, steps: &[Vec<String>]) -> BuildResult<()> {
   let pol = |r: String| BuildError::Policy(PluginPolicyError { path: format!("{} ({})", spec.id, spec.source_dir.display()), reason: r });
   for step in steps {
-    let Some(prog) = step.first() else {
-      return Err(pol("preset build step cannot be empty".into()));
-    };
-    if prog.contains('/') || prog.contains('\\') || !is_allowed_preset_compiler(prog) {
-      return Err(pol(format!("preset build command {prog:?} is not an allowed bare host compiler binary; set an explicit `build: [...]` in cordis.yml for custom tools")));
-    }
+    let Some(prog) = step.first() else { return Err(pol("preset build step cannot be empty".into())) };
+    ensure(!(prog.contains('/') || prog.contains('\\') || !is_allowed_preset_compiler(prog)), || {
+      pol(format!("preset build command {prog:?} is not an allowed bare host compiler binary; set an explicit `build: [...]` in cordis.yml for custom tools"))
+    })?;
   }
   let root = std::fs::canonicalize(&spec.source_dir).map_err(|e| pol(format!("cannot canonicalize plugin source dir: {e}")))?;
   ensure(root.is_dir(), || pol("plugin source path is not a directory".into()))?;
@@ -194,14 +188,6 @@ pub fn validate_polyglot_plugin_source(spec: &ResolvedPluginBuild, steps: &[Vec<
     }
   }
   Ok(())
-}
-pub fn atomic_write_wasm(dest: &Path, bytes: &[u8]) -> BuildResult<()> {
-  validate_wasm_component_header(Some(dest), bytes).map_err(|e| bctx("invalid WASM component", e))?;
-  write_file_atomic(dest, bytes, "wasm artifact").map_err(bmsg)
-}
-fn resolve_cli_sign_key_path(p: &str) -> PathBuf {
-  let path = Path::new(p);
-  if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| resolve_relative_path(&cwd, p)) }
 }
 pub fn resolve_plugin_builds(base: &Path, cfgs: &[PluginBuildConfig], opts: &BuildRunOptions) -> BuildResult<Vec<ResolvedPluginBuild>> {
   let target = validate_wasm_build_target(&opts.target).map_err(bmsg)?;
@@ -224,20 +210,24 @@ pub fn resolve_plugin_builds(base: &Path, cfgs: &[PluginBuildConfig], opts: &Bui
         };
         (tc, vec![c.build.clone()], false, false)
       };
-      let explicit_id = c.id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
-      let id = explicit_id.clone().unwrap_or_else(|| format!("plugin-{i}"));
+      let (explicit_id, sign_key_path, artifact_path) = (
+        c.id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from),
+        c.sign_key.as_deref().map(join).or_else(|| opts.sign_key.as_deref().map(resolve_cli_sign_key_path)),
+        c.artifact.as_deref().map(join),
+      );
+      let (id, watch_ignore, ignore_dirs, watch_extensions) = (explicit_id.clone().unwrap_or_else(|| format!("plugin-{i}")), c.watch_ignore.clone(), c.ignore_dirs.clone(), c.watch_extensions.clone());
       Ok(ResolvedPluginBuild {
         id,
         explicit_id,
         source_dir,
         toolchain: tc,
         world,
-        sign_key_path: c.sign_key.as_deref().map(join).or_else(|| opts.sign_key.as_deref().map(resolve_cli_sign_key_path)),
-        watch_ignore: c.watch_ignore.clone(),
-        ignore_dirs: c.ignore_dirs.clone(),
-        watch_extensions: c.watch_extensions.clone(),
+        sign_key_path,
+        watch_ignore,
+        ignore_dirs,
+        watch_extensions,
         output_path,
-        artifact_path: c.artifact.as_deref().map(join),
+        artifact_path,
         command_steps: steps,
         uses_default_cargo: def_cargo,
         uses_preset_build: preset,
@@ -300,12 +290,6 @@ pub fn format_build_summary_lines(sum: &BuildSummary, quiet: bool, color_stdout:
   }
   (stdout_lines, stderr_lines)
 }
-#[derive(Default)]
-pub struct BuildExec<'a> {
-  pub cli_env: Option<&'a CliEnvResult>,
-  pub process_env: Option<&'a BTreeMap<String, String>>,
-  pub output: CliOutputOptions,
-}
 pub async fn run_build(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl std::future::Future<Output = ()>) -> BuildResult<i32> {
   #[cfg(not(feature = "json"))]
   if opts.json {
@@ -347,28 +331,18 @@ pub async fn run_build(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl 
   if !opts.watch {
     return Ok(i32::from(!sum.all_succeeded()));
   }
-  crate::dev::run_build_watch_loop(
-    &mut specs,
-    &mut current_env,
-    crate::dev::WatchReloadSpec {
-      config_path: opts.path.clone(),
-      build: opts.build.clone(),
-      env: opts.env.clone(),
-      base_process_env,
-      config_overrides: config_overrides.to_vec(),
-      plugins: opts.plugins.clone(),
-    },
-    DEFAULT_DEV_DEBOUNCE_MS,
-    shutdown,
-    |dirty, env_map| {
-      let key = key.clone();
-      let jobs = opts.build.jobs;
-      async move {
-        let sum = build_all_plugins_with_signing_and_env(&dirty, jobs, key, Some(&env_map)).await;
-        emit(&sum)
-      }
-    },
-  )
+  let spec = crate::dev::WatchReloadSpec {
+    config_path: opts.path.clone(),
+    build: opts.build.clone(),
+    env: opts.env.clone(),
+    base_process_env,
+    config_overrides: config_overrides.to_vec(),
+    plugins: opts.plugins.clone(),
+  };
+  crate::dev::run_build_watch_loop(&mut specs, &mut current_env, spec, DEFAULT_DEV_DEBOUNCE_MS, shutdown, |dirty, env_map| {
+    let (key, jobs) = (key.clone(), opts.build.jobs);
+    async move { emit(&build_all_plugins_with_signing_and_env(&dirty, jobs, key, Some(&env_map)).await) }
+  })
   .await?;
   Ok(0)
 }
@@ -385,22 +359,15 @@ pub(crate) fn check_plugin_build_toolchains(
     Err(e) => return checks.push(crate::commands::dcheck("target", Fail, e)),
   };
   for (i, build) in builds.iter().enumerate() {
-    let name = format!("toolchain:{}", build.id.as_deref().unwrap_or(&format!("plugin-{i}")));
-    let src = resolve_rel(base, &build.source);
+    let (name, src) = (format!("toolchain:{}", build.id.as_deref().unwrap_or(&format!("plugin-{i}"))), resolve_rel(base, &build.source));
     if let Some(prog) = build.build.first() {
-      let ok = find_executable(prog, &src, penv).is_some();
-      checks.push(if ok {
+      let check = if find_executable(prog, &src, penv).is_some() {
         crate::commands::dcheck(&name, Pass, format!("custom build command ready ({prog})"))
       } else {
-        crate::commands::dcheck_with_fix(
-          &name,
-          Fail,
-          format!("missing custom build binary `{prog}` in PATH"),
-          Some(format!("Install `{prog}` or update the `build` command in cordis.yml")),
-          None,
-          false,
-        )
-      });
+        let hint = Some(format!("Install `{prog}` or update the `build` command in cordis.yml"));
+        crate::commands::dcheck_with_fix(&name, Fail, format!("missing custom build binary `{prog}` in PATH"), hint, None, false)
+      };
+      checks.push(check);
       continue;
     }
     let tc = match resolve_plugin_toolchain(build.toolchain, &src) {
@@ -413,14 +380,9 @@ pub(crate) fn check_plugin_build_toolchains(
     let req = preset_required_binaries(tc);
     let missing: Vec<&str> = req.iter().filter(|p| find_executable(p, &src, penv).is_none()).map(String::as_str).collect();
     if !missing.is_empty() {
-      checks.push(crate::commands::dcheck_with_fix(
-        &name,
-        Fail,
-        format!("toolchain={tc} missing required tool(s): {}", missing.join(", ")),
-        Some(format!("Install the missing build tool(s) ({}) and ensure they are on PATH", missing.join(", "))),
-        None,
-        false,
-      ));
+      let m = missing.join(", ");
+      let hint = Some(format!("Install the missing build tool(s) ({m}) and ensure they are on PATH"));
+      checks.push(crate::commands::dcheck_with_fix(&name, Fail, format!("toolchain={tc} missing required tool(s): {m}"), hint, None, false));
     } else if tc == PluginToolchain::Rust {
       match check_rust_wasm_target(&src, penv, target_triple) {
         Ok(_) => checks.push(crate::commands::dcheck(&name, Pass, format!("toolchain={tc} ready ({}, target={target_triple})", req.join(", ")))),
@@ -436,9 +398,6 @@ pub(crate) fn check_plugin_build_toolchains(
       checks.push(crate::commands::dcheck(&name, Pass, format!("toolchain={tc} ready ({})", req.join(", "))));
     }
   }
-}
-fn safe_tool_env(penv: &BTreeMap<String, String>) -> impl Iterator<Item = (&String, &String)> {
-  penv.iter().filter(|(k, _)| k.eq_ignore_ascii_case("PATH") || k.eq_ignore_ascii_case("TMPDIR") || !is_dangerous_env_key(k))
 }
 pub(crate) fn install_rust_wasm_target(src: &Path, penv: &BTreeMap<String, String>, target: &str) -> Result<String, String> {
   let valid = validate_wasm_build_target(target)?;
@@ -476,17 +435,11 @@ fn check_rust_wasm_target(src: &Path, penv: &BTreeMap<String, String>, target: &
   if !out.status.success() {
     let detail = String::from_utf8_lossy(&out.stderr);
     let d = detail.trim();
-    return Err((
-      false,
-      format!(
-        "`rustc --print sysroot` exited with {}{}; ensure target `{target}` is installed (`rustup target add {target}`)",
-        out.status,
-        if d.is_empty() { String::new() } else { format!(": {d}") }
-      ),
-    ));
+    let sep = if d.is_empty() { "" } else { ": " };
+    return Err((false, format!("`rustc --print sysroot` exited with {}{sep}{d}; ensure target `{target}` is installed (`rustup target add {target}`)", out.status)));
   }
   let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-  ensure(!(sysroot.is_empty()), || (false, format!("`rustc --print sysroot` returned empty output; ensure target `{target}` is installed (`rustup target add {target}`)")))?;
+  ensure(!sysroot.is_empty(), || (false, format!("`rustc --print sysroot` returned empty output; ensure target `{target}` is installed (`rustup target add {target}`)")))?;
   if Path::new(&sysroot).join("lib").join("rustlib").join(target).is_dir() {
     Ok(sysroot)
   } else {
@@ -509,9 +462,6 @@ fn find_executable(prog: &str, source_dir: &Path, penv: &BTreeMap<String, String
 const PRESET_BUILD_HOST_ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "TERM", "SYSTEMROOT", "WINDIR", "RUSTUP_HOME", "CARGO_TARGET_DIR"];
 const CARGO_METADATA_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PLUGIN_MANIFESTS: usize = 128;
-fn host_cargo_target_dir() -> Option<std::ffi::OsString> {
-  std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty())
-}
 fn resolve_cargo_target_root(spec: &ResolvedPluginBuild, env_map: Option<&BTreeMap<String, String>>) -> PathBuf {
   let raw = if spec.uses_preset_build {
     host_cargo_target_dir().map(PathBuf::from)
@@ -519,9 +469,6 @@ fn resolve_cargo_target_root(spec: &ResolvedPluginBuild, env_map: Option<&BTreeM
     env_map.and_then(|m| m.get("CARGO_TARGET_DIR")).filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| host_cargo_target_dir().map(PathBuf::from))
   };
   raw.map(|p| resolve_relative_path(&spec.source_dir, p)).unwrap_or_else(|| spec.source_dir.join("target"))
-}
-fn preset_build_host_env() -> impl Iterator<Item = (&'static str, std::ffi::OsString)> {
-  PRESET_BUILD_HOST_ENV_ALLOWLIST.iter().filter_map(|&k| std::env::var_os(k).filter(|v| k != "CARGO_TARGET_DIR" || !v.is_empty()).map(|v| (k, v)))
 }
 async fn read_stream_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>> {
   let mut out = Vec::new();
@@ -536,15 +483,6 @@ fn run_cargo_metadata(manifest_path: &Path) -> std::result::Result<CargoMetadata
   let (status, out_bytes, err_bytes) = run_command_bounded_sync(&mut cmd, "cargo metadata", CARGO_METADATA_TIMEOUT, MAX_CMD_OUTPUT_BYTES * 4).map_err(|e| e.to_string())?;
   ensure(status.success(), || format!("cargo metadata failed: {}", String::from_utf8_lossy(&err_bytes).trim()))?;
   serde_json::from_slice(&out_bytes).map_err(|e| format!("parse cargo metadata JSON: {e}"))
-}
-fn wasm_filename_from_pkg(pkg: &CargoMetaPackage) -> Option<String> {
-  let name = pkg.targets.iter().find(|t| t.kind.iter().any(|k| k == "cdylib" || k == "lib")).map(|t| t.name.as_str()).unwrap_or(pkg.name.as_str()).trim();
-  (!name.is_empty()).then(|| format!("{}.wasm", name.replace('-', "_")))
-}
-fn allowed_watch_rel(rel_path: &str, extra_ignore: &HashSet<String>, ignore_matcher: Option<&GlobMatcher>) -> Option<String> {
-  let norm = rel_path.replace('\\', "/");
-  let t = norm.trim_start_matches("./").trim_start_matches('/');
-  (!t.is_empty() && !t.split('/').any(|s| crate::runtime::is_default_ignored_watch_dir(s) || extra_ignore.contains(s)) && !ignore_matcher.is_some_and(|m| m.is_match(t))).then(|| t.to_owned())
 }
 pub(crate) fn try_source_watch_filter(tc: PluginToolchain, extra_ext: Vec<String>, extra_ignore: HashSet<String>, watch_ignore: &[String]) -> BuildResult<WatchFilter> {
   let m = (!watch_ignore.is_empty()).then(|| GlobMatcher::try_new(watch_ignore).map_err(|e| bctx("invalid watch_ignore glob", e))).transpose()?;
@@ -569,25 +507,13 @@ fn check_no_cargo_config(dir: &Path, lbl: &str, pol: &impl Fn(String) -> BuildEr
 fn collect_override_paths_from_toml(text: &str, include_ws_deps: bool) -> Vec<(String, String)> {
   let Ok(val) = toml::from_str::<toml::Value>(text) else { return Vec::new() };
   let mut out = Vec::new();
-  let push_tbl = |tbl: &toml::map::Map<String, toml::Value>, pfx: &str, out: &mut Vec<(String, String)>| {
-    for (k, v) in tbl {
-      if let Some(p) = v.get("path").and_then(toml::Value::as_str) {
-        out.push((format!("{pfx} `{k}`"), p.to_owned()));
-      }
-    }
+  let mut push_tbl = |tbl: &toml::map::Map<String, toml::Value>, pfx: &str| {
+    out.extend(tbl.iter().filter_map(|(k, v)| v.get("path").and_then(toml::Value::as_str).map(|p| (format!("{pfx} `{k}`"), p.to_owned()))));
   };
-  if let Some(patches) = val.get("patch").and_then(toml::Value::as_table) {
-    for (src, tbl) in patches {
-      if let Some(t) = tbl.as_table() {
-        push_tbl(t, &format!("patch.{src}"), &mut out);
-      }
-    }
-  }
-  if let Some(rep) = val.get("replace").and_then(toml::Value::as_table) {
-    push_tbl(rep, "replace", &mut out);
-  }
-  if include_ws_deps && let Some(ws_deps) = val.get("workspace").and_then(|w| w.get("dependencies")).and_then(toml::Value::as_table) {
-    push_tbl(ws_deps, "workspace.dependencies", &mut out);
+  val.get("patch").and_then(toml::Value::as_table).into_iter().flatten().for_each(|(src, tbl)| tbl.as_table().into_iter().for_each(|t| push_tbl(t, &format!("patch.{src}"))));
+  val.get("replace").and_then(toml::Value::as_table).into_iter().for_each(|rep| push_tbl(rep, "replace"));
+  if include_ws_deps {
+    val.get("workspace").and_then(|w| w.get("dependencies")).and_then(toml::Value::as_table).into_iter().for_each(|d| push_tbl(d, "workspace.dependencies"));
   }
   out
 }
@@ -641,11 +567,11 @@ fn validate_rust_plugin_source_with_artifact(dir: &Path, id: &str) -> BuildResul
   let (enclosing_ws, mut pkg_by_dir) = (ws_root != root, HashMap::<PathBuf, CargoMetaPackage>::with_capacity(meta.packages.len()));
   let (confinement_root, scope_label) = if enclosing_ws { (ws_root.as_path(), "workspace root") } else { (root.as_path(), "plugin root") };
   let index_pkgs = |pkgs: Vec<CargoMetaPackage>, map: &mut HashMap<PathBuf, CargoMetaPackage>| {
-    for pkg in pkgs {
+    pkgs.into_iter().for_each(|pkg| {
       if let Some(p) = pkg.manifest_path.parent() {
         map.entry(std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())).or_insert(pkg);
       }
-    }
+    });
   };
   index_pkgs(meta.packages, &mut pkg_by_dir);
   let (mut visited, mut queue, mut allowed_sdk_ws) = (HashSet::new(), VecDeque::from([root.clone()]), None::<PathBuf>);
@@ -717,40 +643,38 @@ async fn build_single_plugin_with_timeout(
 ) -> BuildResult<PluginBuildSuccess> {
   let start = Instant::now();
   let (prep_spec, prep_env) = (spec.clone(), env_map.cloned());
-  let (cargo_target_root, expected_wasm_name, resolved_steps) = tokio::task::spawn_blocking(move || -> BuildResult<PreparedBuildPlan> {
-    if prep_spec.uses_preset_build {
-      validate_polyglot_plugin_source(&prep_spec, prep_spec.command_steps())?;
-    }
-    let expected_wasm_name = if prep_spec.uses_default_cargo { validate_rust_plugin_source_with_artifact(&prep_spec.source_dir, &prep_spec.id)? } else { None };
-    if let Some(dir) = non_empty_parent(&prep_spec.output_path) {
-      std::fs::create_dir_all(dir).map_err(|e| bctx("create output dir", e))?;
-    }
-    let cargo_target_root = prep_spec.uses_default_cargo.then(|| resolve_cargo_target_root(&prep_spec, prep_env.as_ref()));
-    let steps = prep_spec.command_steps().iter().filter_map(|s| s.split_first().map(|(p, a)| (PathBuf::from(p), p.clone(), a.to_vec()))).collect();
-    Ok((cargo_target_root, expected_wasm_name, steps))
-  })
-  .await
-  .map_err(|e| bmsg(format!("build preparation task failed: {e}")))??;
+  let (cargo_target_root, expected_wasm_name, resolved_steps) = crate::macros::blocking(
+    move || -> BuildResult<PreparedBuildPlan> {
+      if prep_spec.uses_preset_build {
+        validate_polyglot_plugin_source(&prep_spec, prep_spec.command_steps())?;
+      }
+      let expected_wasm_name = if prep_spec.uses_default_cargo { validate_rust_plugin_source_with_artifact(&prep_spec.source_dir, &prep_spec.id)? } else { None };
+      if let Some(dir) = non_empty_parent(&prep_spec.output_path) {
+        std::fs::create_dir_all(dir).map_err(|e| bctx("create output dir", e))?;
+      }
+      let cargo_target_root = prep_spec.uses_default_cargo.then(|| resolve_cargo_target_root(&prep_spec, prep_env.as_ref()));
+      let steps = prep_spec.command_steps().iter().filter_map(|s| s.split_first().map(|(p, a)| (PathBuf::from(p), p.clone(), a.to_vec()))).collect();
+      Ok((cargo_target_root, expected_wasm_name, steps))
+    },
+    |e| bctx("build preparation task failed", e),
+  )
+  .await?;
   for (resolved_prog, prog, args) in resolved_steps {
     let mut cmd = tokio::process::Command::new(&resolved_prog);
     cmd.args(&args).current_dir(&spec.source_dir);
     if spec.uses_preset_build {
       cmd.env_clear().envs(preset_build_host_env());
     } else {
-      for (k, _) in std::env::vars_os() {
-        if k.to_str().is_some_and(|ks| is_dangerous_env_key(ks) && !ks.eq_ignore_ascii_case("PATH") && !ks.eq_ignore_ascii_case("TMPDIR")) {
-          cmd.env_remove(&k);
-        }
-      }
-      if let Some(env) = env_map {
-        for (k, v) in env {
-          if is_dangerous_env_key(k) {
-            if std::env::var_os(k).as_deref() != Some(std::ffi::OsStr::new(v)) {
-              eprintln!("cordis warning: build skipping dangerous env key `{k}`");
-            }
-          } else {
-            cmd.env(k, v);
+      std::env::vars_os()
+        .filter(|(k, _)| k.to_str().is_some_and(|ks| is_dangerous_env_key(ks) && !ks.eq_ignore_ascii_case("PATH") && !ks.eq_ignore_ascii_case("TMPDIR")))
+        .for_each(|(k, _)| _ = cmd.env_remove(&k));
+      for (k, v) in env_map.into_iter().flatten() {
+        if is_dangerous_env_key(k) {
+          if std::env::var_os(k).as_deref() != Some(std::ffi::OsStr::new(v)) {
+            eprintln!("cordis warning: build skipping dangerous env key `{k}`");
           }
+        } else {
+          cmd.env(k, v);
         }
       }
     }
@@ -770,62 +694,58 @@ async fn build_single_plugin_with_timeout(
     }
   }
   let post_spec = spec.clone();
-  let (byte_len, signed) = tokio::task::spawn_blocking(move || -> BuildResult<(usize, bool)> {
-    let src = if post_spec.artifact_path.is_some() {
-      post_spec.artifact_path.clone()
-    } else if post_spec.uses_default_cargo {
-      let dir =
-        cargo_target_root.as_deref().ok_or_else(|| bmsg("cargo target root missing for default cargo build"))?.join(&post_spec.target).join(if post_spec.release { "release" } else { "debug" });
-      let artifact = match expected_wasm_name {
-        Some(n) => {
-          let p = dir.join(&n);
-          p.is_file().then_some(p).ok_or_else(|| bmsg(format!("expected .wasm artifact `{n}` for {:?} not found in {}", post_spec.id, dir.display())))?
-        }
-        None => std::fs::read_dir(&dir)
-          .ok()
-          .into_iter()
-          .flatten()
-          .flatten()
-          .map(|e| e.path())
-          .find(|p| p.extension().and_then(|e| e.to_str()) == Some("wasm"))
-          .ok_or_else(|| bmsg(format!("no .wasm artifact for {:?} in {}", post_spec.id, dir.display())))?,
+  let (byte_len, signed) = crate::macros::blocking(
+    move || -> BuildResult<(usize, bool)> {
+      let src = if post_spec.artifact_path.is_some() {
+        post_spec.artifact_path.clone()
+      } else if post_spec.uses_default_cargo {
+        let dir =
+          cargo_target_root.as_deref().ok_or_else(|| bmsg("cargo target root missing for default cargo build"))?.join(&post_spec.target).join(if post_spec.release { "release" } else { "debug" });
+        let artifact = match expected_wasm_name {
+          Some(n) => {
+            let p = dir.join(&n);
+            p.is_file().then_some(p).ok_or_else(|| bmsg(format!("expected .wasm artifact `{n}` for {:?} not found in {}", post_spec.id, dir.display())))?
+          }
+          None => std::fs::read_dir(&dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("wasm"))
+            .ok_or_else(|| bmsg(format!("no .wasm artifact for {:?} in {}", post_spec.id, dir.display())))?,
+        };
+        Some(artifact)
+      } else {
+        None
       };
-      Some(artifact)
-    } else {
-      None
-    };
-    let read_path = src.as_deref().unwrap_or(&post_spec.output_path);
-    let bytes = cordis_fs::read_bounded_bytes(read_path, MAX_WASM_FILE_BYTES).map_err(|e| bctx(if src.is_some() { "read artifact" } else { "read output" }, e))?;
-    if src.is_some() {
-      atomic_write_wasm(&post_spec.output_path, &bytes)?;
-    } else {
-      validate_wasm_component_header(Some(&post_spec.output_path), &bytes).map_err(bmsg)?;
-    }
-    let sk = match (&post_spec.sign_key_path, cli_key) {
-      (Some(p), _) => {
-        validate_secret_key_permissions(p).map_err(bmsg)?;
-        Some(Arc::new(load_secret_key(p).map_err(bmsg)?))
+      let read_path = src.as_deref().unwrap_or(&post_spec.output_path);
+      let bytes = cordis_fs::read_bounded_bytes(read_path, MAX_WASM_FILE_BYTES).map_err(|e| bctx(if src.is_some() { "read artifact" } else { "read output" }, e))?;
+      if src.is_some() {
+        atomic_write_wasm(&post_spec.output_path, &bytes)?;
+      } else {
+        validate_wasm_component_header(Some(&post_spec.output_path), &bytes).map_err(bmsg)?;
       }
-      (None, k) => k,
-    };
-    let signed = sk.is_some();
-    if let Some(key) = sk {
-      let sidecar = load_confined_sidecar_manifest(&post_spec.output_path, None).map_err(bmsg)?.map(|(_, m)| m);
-      let plugin_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&post_spec.output_path, None, sidecar.as_ref(), post_spec.explicit_id.as_deref());
-      let env = sign_wasm_artifact(&key, &bytes, plugin_name, sidecar.as_ref()).map_err(bmsg)?;
-      write_file_atomic(&wasm_signature_sidecar_path(&post_spec.output_path), &encode_wasm_envelope(&env).map_err(bmsg)?, "wasm signature").map_err(bmsg)?;
-    }
-    Ok((bytes.len(), signed))
-  })
-  .await
-  .map_err(|e| bmsg(format!("build finalization task failed: {e}")))??;
+      let sk = match (&post_spec.sign_key_path, cli_key) {
+        (Some(p), _) => {
+          validate_secret_key_permissions(p).map_err(bmsg)?;
+          Some(Arc::new(load_secret_key(p).map_err(bmsg)?))
+        }
+        (None, k) => k,
+      };
+      let signed = sk.is_some();
+      if let Some(key) = sk {
+        let sidecar = load_confined_sidecar_manifest(&post_spec.output_path, None).map_err(bmsg)?.map(|(_, m)| m);
+        let plugin_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&post_spec.output_path, None, sidecar.as_ref(), post_spec.explicit_id.as_deref());
+        let env = sign_wasm_artifact(&key, &bytes, plugin_name, sidecar.as_ref()).map_err(bmsg)?;
+        write_file_atomic(&wasm_signature_sidecar_path(&post_spec.output_path), &encode_wasm_envelope(&env).map_err(bmsg)?, "wasm signature").map_err(bmsg)?;
+      }
+      Ok((bytes.len(), signed))
+    },
+    |e| bctx("build finalization task failed", e),
+  )
+  .await?;
   Ok(PluginBuildSuccess { id: spec.id.clone(), output_path: spec.output_path.clone(), bytes: byte_len, duration_ms: start.elapsed().as_millis() as u64, signed })
-}
-pub(crate) fn bmsg(m: impl fmt::Display) -> BuildError {
-  BuildError::Message(m.to_string())
-}
-pub(crate) fn bctx(ctx: &str, e: impl fmt::Display) -> BuildError {
-  BuildError::Message(format!("{ctx}: {e}"))
 }
 pub(crate) fn prepare_builds(
   path: &str, opts: &BuildRunOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)],
@@ -833,40 +753,13 @@ pub(crate) fn prepare_builds(
   let p = Path::new(path);
   let resolved = resolve_config_sync(p, env, env_prefix, config_overrides).map_err(bmsg)?;
   let specs = resolve_plugin_builds(parent_dir_or_dot(p), &extract_plugin_builds(&resolved.value)?, opts)?;
-  let key = opts
-    .sign_key
-    .as_deref()
-    .map(|k| {
-      let kp = Path::new(k);
-      validate_secret_key_permissions(kp)?;
-      load_secret_key(kp).map(Arc::new)
-    })
-    .transpose()
-    .map_err(bmsg)?;
+  let key = opts.sign_key.as_deref().map(|k| validate_secret_key_permissions(Path::new(k)).and_then(|_| load_secret_key(Path::new(k))).map(Arc::new)).transpose().map_err(bmsg)?;
   Ok((specs, key))
-}
-pub(crate) fn print_build_summary_with_output(sum: &BuildSummary, output: CliOutputOptions) {
-  let (stdout_lines, stderr_lines) = format_build_summary_lines(sum, output.quiet, output.color.should_color_stdout(), output.color.should_color_stderr());
-  for line in stdout_lines {
-    println!("{line}");
-  }
-  for line in stderr_lines {
-    eprintln!("{line}");
-  }
 }
 #[cfg(feature = "json")]
 fn format_build_summary_json(sum: &BuildSummary) -> BuildResult<String> {
-  #[derive(serde::Serialize)]
-  #[serde(tag = "status", rename_all = "lowercase")]
-  enum Outcome<'a> {
-    Success { id: &'a str, output_path: std::borrow::Cow<'a, str>, bytes: usize, duration_ms: u64, signed: bool },
-    Failed { id: &'a str, error: String },
-  }
-  #[derive(serde::Serialize)]
-  struct Summary<'a> {
-    ok: bool,
-    outcomes: Vec<Outcome<'a>>,
-  }
+  priv_enums! { #[derive(serde::Serialize)] #[serde(tag = "status", rename_all = "lowercase")] enum Outcome<'a> { Success { id: &'a str, output_path: std::borrow::Cow<'a, str>, bytes: usize, duration_ms: u64, signed: bool }, Failed { id: &'a str, error: String } } }
+  priv_structs! { #[derive(serde::Serialize)] struct Summary<'a> { ok: bool, outcomes: Vec<Outcome<'a>> } }
   let outcomes = sum
     .outcomes
     .iter()
@@ -903,21 +796,15 @@ pub(crate) async fn prepare_builds_async(
   tokio::task::spawn_blocking(move || prepare_builds(&path, &build_opts, &env_owned, prefix_owned.as_deref(), &overrides_owned)).await.map_err(|e| bctx("prepare builds task failed", e))?
 }
 pub fn collect_build_trust_keys(cli_key: Option<&MlDsa65SecretKey>, specs: &[ResolvedPluginBuild]) -> BuildResult<Vec<MlDsa65PublicKey>> {
-  let mut keys = Vec::new();
-  let mut seen_ids: HashSet<Blake3Hash> = HashSet::new();
-  let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+  let (mut keys, mut seen_ids, mut seen_paths) = (Vec::new(), HashSet::<Blake3Hash>::new(), HashSet::<PathBuf>::new());
   let mut push_unique = |pk: MlDsa65PublicKey| {
     if seen_ids.insert(pk.key_id()) {
       keys.push(pk);
     }
   };
-  if let Some(sk) = cli_key {
-    push_unique(sk.public_key());
-  }
-  for spec in specs {
-    if let Some(ref p) = spec.sign_key_path
-      && seen_paths.insert(p.clone())
-    {
+  cli_key.into_iter().for_each(|sk| push_unique(sk.public_key()));
+  for p in specs.iter().filter_map(|s| s.sign_key_path.as_ref()) {
+    if seen_paths.insert(p.clone()) {
       validate_secret_key_permissions(p).map_err(bmsg)?;
       push_unique(load_secret_key(p).map_err(bmsg)?.public_key());
     }
@@ -955,13 +842,10 @@ pub(crate) fn check_unselected_signed(specs: &[ResolvedPluginBuild], selected: &
     })
     .map(|u| u.id.as_str())
     .collect();
-  if unsigned.is_empty() {
-    Ok(())
-  } else {
-    Err(bmsg(format!(
-      "unselected plugin(s) [{}] are excluded by `--plugin` and lack a valid ML-DSA-65 signature under configured `--trust-key`s; \
-       remove `--plugin`, sign them with `cordis sign-wasm` and pass `--trust-key`, or pass `--allow-unsigned-wasm`",
+  ensure(unsigned.is_empty(), || {
+    bmsg(format!(
+      "unselected plugin(s) [{}] are excluded by `--plugin` and lack a valid ML-DSA-65 signature under configured `--trust-key`s; remove `--plugin`, sign them with `cordis sign-wasm` and pass `--trust-key`, or pass `--allow-unsigned-wasm`",
       unsigned.join(", ")
-    )))
-  }
+    ))
+  })
 }

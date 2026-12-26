@@ -1,37 +1,44 @@
-use crate::builder::{PluginBuildOutcome, ResolvedPluginBuild, build_all_plugins_with_signing_and_env};
-use crate::cli::{CliOutputOptions, DevOptions};
 #[cfg(not(feature = "hmr"))]
 use crate::ensure;
-use crate::env::{CliEnvResult, EnvLoadOptions, load_cli_env_for_config, resolve_base_process_env};
+use crate::{
+  builder::{PluginBuildOutcome, ResolvedPluginBuild, build_all_plugins_with_signing_and_env},
+  cli::{CliOutputOptions, DevOptions},
+  env::{CliEnvResult, EnvLoadOptions, load_cli_env_for_config, resolve_base_process_env},
+  runtime::{BootOptions, EnvWatchGuard, NativeRuntime, WatchDebouncer, build_logger_async, flush_logger_async, next_debounced_batch, run_debounced_channel_loop},
+  signing::BuildRunOptions,
+};
 #[cfg(feature = "hmr")]
-use crate::hmr::{HmrConfig, HmrHttpControl, HmrServerHandle, ReloadError, ReloadErrorPhase, ReloadEvent, WasmHmr};
-#[cfg(feature = "hmr")]
-use crate::include::Include;
-use crate::runtime::{BootOptions, EnvWatchGuard, NativeRuntime, WatchDebouncer, build_logger_async, flush_logger_async, next_debounced_batch, run_debounced_channel_loop};
-use crate::signing::BuildRunOptions;
-#[cfg(feature = "hmr")]
-use crate::wasm_host::WasmPluginTable;
+use crate::{
+  hmr::{HmrConfig, HmrHttpControl, HmrServerHandle, ReloadError, ReloadErrorPhase, ReloadEvent, WasmHmr},
+  include::Include,
+  wasm_host::WasmPluginTable,
+};
+use cordis_core::lock::lock;
 use cordis_fs::{Fs, LocalFs, WatchFilter, WatchOptions, non_empty_parent, parent_dir_or_dot, resolve_relative_path};
 use cordis_integrity::MlDsa65Keypair;
 #[cfg(feature = "server")]
 use cordis_spec::value::ConfigValue;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::{
+  collections::{BTreeMap, HashMap, HashSet},
+  path::{Path, PathBuf},
+  process::Stdio,
+  sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+  },
+  time::Duration,
+};
 use tokio::sync::mpsc;
 use url::Url;
-#[doc(hidden)]
-#[derive(Clone, Copy)]
-pub struct DevSpecReloadInput<'a> {
-  pub config_path: &'a str,
-  pub build_opts: &'a BuildRunOptions,
-  pub env_opts: &'a EnvLoadOptions,
-  pub base_process_env: &'a BTreeMap<String, String>,
-  pub config_overrides: &'a [(String, String)],
-  pub plugins_filter: &'a [String],
+pub_structs! {
+  #[doc(hidden)] #[derive(Clone, Copy)]
+  pub struct DevSpecReloadInput<'a> { config_path: &'a str, build_opts: &'a BuildRunOptions, env_opts: &'a EnvLoadOptions, base_process_env: &'a BTreeMap<String, String>, config_overrides: &'a [(String, String)], plugins_filter: &'a [String] }
+  #[derive(Default)]
+  pub struct DevExec<'a> { cli_env: Option<&'a CliEnvResult>, process_env: Option<&'a BTreeMap<String, String>>, output: CliOutputOptions, ready: Option<tokio::sync::oneshot::Sender<()>>, shortcut_rx: Option<mpsc::Receiver<DevShortcut>>, enable_tty_shortcuts: bool }
+}
+pub_enums! {
+  #[doc(hidden)] #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)] pub enum DevWatchEvent { Plugin(String), ConfigReload, RebuildAll }
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum DevShortcut { Help, Rebuild, ShowUrls, OpenBrowser, ClearScreen, Quit }
 }
 priv_structs! {
   struct DevWatchContext { fs: Fs, _fs_mount: cordis_fs::MountGuard, tx: mpsc::Sender<DevWatchEvent>, rx: mpsc::Receiver<DevWatchEvent>, overflow: Arc<AtomicBool>, fs_debounce_ms: u64, plugin_ws: EnvWatchGuard, config_ws: EnvWatchGuard }
@@ -50,17 +57,12 @@ pub fn sync_hmr_wasm_plugins(hmr: &WasmHmr, plugins: &WasmPluginTable) {
   let active = plugins.all();
   let mut active_paths = HashSet::with_capacity(active.len());
   for p in active {
-    let canon = std::fs::canonicalize(&p.path).unwrap_or_else(|_| p.path.clone());
-    active_paths.insert(canon);
+    active_paths.insert(std::fs::canonicalize(&p.path).unwrap_or_else(|_| p.path.clone()));
     if hmr.source_component_id(&p.path) != Some(p.component.id()) {
       let _ = hmr.register_with_reload_context(&p.path, p.component, (*p.manifest).clone(), Some(p.observer), p.reload_context);
     }
   }
-  for reg in hmr.registered_paths() {
-    if !active_paths.contains(&reg) {
-      hmr.unregister(&reg);
-    }
-  }
+  hmr.registered_paths().into_iter().filter(|r| !active_paths.contains(r)).for_each(|r| _ = hmr.unregister(&r));
 }
 #[cfg(all(not(target_arch = "wasm32"), feature = "builder", feature = "hmr"))]
 pub fn format_hmr_reload_event(event: &ReloadEvent) -> Option<(bool, String)> {
@@ -70,33 +72,12 @@ pub fn format_hmr_reload_event(event: &ReloadEvent) -> Option<(bool, String)> {
     _ => None,
   }
 }
-#[derive(Default)]
-pub struct DevExec<'a> {
-  pub cli_env: Option<&'a CliEnvResult>,
-  pub process_env: Option<&'a BTreeMap<String, String>>,
-  pub output: CliOutputOptions,
-  pub ready: Option<tokio::sync::oneshot::Sender<()>>,
-  pub shortcut_rx: Option<mpsc::Receiver<DevShortcut>>,
-  pub enable_tty_shortcuts: bool,
-}
-#[doc(hidden)]
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum DevWatchEvent {
-  Plugin(String),
-  ConfigReload,
-  RebuildAll,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DevShortcut {
-  Help,
-  Rebuild,
-  ShowUrls,
-  OpenBrowser,
-  ClearScreen,
-  Quit,
-}
-pub fn should_enable_dev_shortcuts(stdin_is_tty: bool, quiet: bool) -> bool {
-  stdin_is_tty && !quiet
+fns! {
+  pub fn should_enable_dev_shortcuts(stdin_is_tty: bool, quiet: bool) -> bool { stdin_is_tty && !quiet }
+  pub fn format_dev_shortcut_help() -> &'static str { "Shortcuts (press key + Enter):\n  h  show shortcut help\n  r  trigger full rebuild and HMR reload\n  u  show active server and HMR URLs\n  o  open in browser\n  c  clear screen\n  q  quit" }
+  pub fn format_dev_urls(server_url: Option<&str>, hmr_url: Option<&str>) -> String { format!("Server: {}\nHMR:    {}", server_url.unwrap_or("not running"), hmr_url.unwrap_or("disabled")) }
+  #[doc(hidden)] pub async fn reload_dev_specs_on_watch_batch(batch_items: &[DevWatchEvent], overflowed: bool, input: DevSpecReloadInput<'_>) -> Option<crate::builder::BuildResult<Vec<ResolvedPluginBuild>>> { reload_dev_specs_with_env_on_watch_batch(batch_items, overflowed, input).await.map(|r| r.map(|(specs, _)| specs)) }
+  pub fn format_dev_readiness_banner(mode: &str, config_path: &str, hmr_status: &str, watched_plugins: usize) -> String { format!("cordis dev ready (mode={mode}, config={config_path}, hmr={hmr_status}, watched_plugins={watched_plugins})") }
 }
 pub fn parse_dev_shortcut(line: &str) -> Option<DevShortcut> {
   let [b] = line.trim().as_bytes() else { return None };
@@ -109,12 +90,6 @@ pub fn parse_dev_shortcut(line: &str) -> Option<DevShortcut> {
     b'q' => Some(DevShortcut::Quit),
     _ => None,
   }
-}
-pub fn format_dev_shortcut_help() -> &'static str {
-  "Shortcuts (press key + Enter):\n  h  show shortcut help\n  r  trigger full rebuild and HMR reload\n  u  show active server and HMR URLs\n  o  open in browser\n  c  clear screen\n  q  quit"
-}
-pub fn format_dev_urls(server_url: Option<&str>, hmr_url: Option<&str>) -> String {
-  format!("Server: {}\nHMR:    {}", server_url.unwrap_or("not running"), hmr_url.unwrap_or("disabled"))
 }
 pub fn browser_open_command(url: &str) -> (&'static str, Vec<String>) {
   #[cfg(target_os = "macos")]
@@ -133,30 +108,23 @@ pub fn diff_plugin_specs(prev: &[ResolvedPluginBuild], next: &[ResolvedPluginBui
   let changed: Vec<ResolvedPluginBuild> = next.iter().filter(|ns| !prev_by_id.get(ns.id.as_str()).is_some_and(|group| group.iter().any(|ps| plugin_build_eq(ps, ns)))).cloned().collect();
   (prev.len() != next.len() || !changed.is_empty(), changed)
 }
-#[doc(hidden)]
-pub async fn reload_dev_specs_on_watch_batch(batch_items: &[DevWatchEvent], overflowed: bool, input: DevSpecReloadInput<'_>) -> Option<crate::builder::BuildResult<Vec<ResolvedPluginBuild>>> {
-  reload_dev_specs_with_env_on_watch_batch(batch_items, overflowed, input).await.map(|r| r.map(|(specs, _)| specs))
-}
-pub fn format_dev_readiness_banner(mode: &str, config_path: &str, hmr_status: &str, watched_plugins: usize) -> String {
-  format!("cordis dev ready (mode={mode}, config={config_path}, hmr={hmr_status}, watched_plugins={watched_plugins})")
-}
 async fn refresh_dev_trust_keys(
   allow_unsigned_wasm: bool, key: Option<Arc<cordis_integrity::MlDsa65SecretKey>>, specs: Vec<ResolvedPluginBuild>,
 ) -> crate::builder::BuildResult<Vec<cordis_integrity::MlDsa65PublicKey>> {
   if allow_unsigned_wasm {
     return Ok(Vec::new());
   }
-  tokio::task::spawn_blocking(move || crate::builder::collect_build_trust_keys(key.as_deref(), &specs)).await.map_err(|e| crate::builder::bctx("load plugin signing public keys task failed", e))?
+  crate::macros::blocking(move || crate::builder::collect_build_trust_keys(key.as_deref(), &specs), |e| crate::builder::bctx("load plugin signing public keys task failed", e)).await
 }
 async fn refresh_dev_trust_store(
   trust_keys: &[String], key: Option<Arc<cordis_integrity::MlDsa65SecretKey>>, specs: Vec<ResolvedPluginBuild>, base_dir: PathBuf, cfg_dir: PathBuf,
 ) -> crate::builder::BuildResult<cordis_integrity::TrustStore> {
-  let extra = refresh_dev_trust_keys(false, key, specs).await?;
-  let trust_keys = trust_keys.to_vec();
-  let store = tokio::task::spawn_blocking(move || crate::runtime::build_runtime_trust_store(&trust_keys, &extra, Some(&base_dir), Some(&cfg_dir)))
-    .await
-    .map_err(|e| crate::builder::bctx("refresh dev trust store task failed", e))?
-    .map_err(crate::builder::bmsg)?;
+  let (extra, trust_keys) = (refresh_dev_trust_keys(false, key, specs).await?, trust_keys.to_vec());
+  let store = crate::macros::blocking(
+    move || crate::runtime::build_runtime_trust_store(&trust_keys, &extra, Some(&base_dir), Some(&cfg_dir)).map_err(crate::builder::bmsg),
+    |e| crate::builder::bctx("refresh dev trust store task failed", e),
+  )
+  .await?;
   Ok(store.unwrap_or_default())
 }
 pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std::future::Future<Output = ()>) -> crate::builder::BuildResult<i32> {
@@ -181,38 +149,35 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
     let selected = crate::builder::select_plugin_ids(&specs, &opts.plugins, &opts.config.path)?;
     if !opts.config.allow_unsigned_wasm {
       let (specs_check, selected_owned, cfg_check) = (specs.clone(), selected.iter().map(|s| (*s).to_owned()).collect::<HashSet<_>>(), opts.config.clone());
-      tokio::task::spawn_blocking(move || crate::builder::check_unselected_signed(&specs_check, &selected_owned.iter().map(String::as_str).collect(), &cfg_check))
-        .await
-        .map_err(|e| crate::builder::bctx("verify unselected plugin signatures task failed", e))??;
+      crate::macros::blocking(
+        move || crate::builder::check_unselected_signed(&specs_check, &selected_owned.iter().map(String::as_str).collect(), &cfg_check),
+        |e| crate::builder::bctx("verify unselected plugin signatures task failed", e),
+      )
+      .await?;
     }
     specs.retain(|s| selected.contains(s.id.as_str()));
   }
   if !opts.config.allow_unsigned_wasm && key.is_none() {
-    let kp = tokio::task::spawn_blocking(MlDsa65Keypair::generate)
-      .await
-      .map_err(|e| crate::builder::bctx("generate ephemeral dev signing key task failed", e))?
-      .map_err(|e| crate::builder::bctx("generate ephemeral dev signing key", e))?;
+    let kp = crate::macros::blocking(
+      || MlDsa65Keypair::generate().map_err(|e| crate::builder::bctx("generate ephemeral dev signing key", e)),
+      |e| crate::builder::bctx("generate ephemeral dev signing key task failed", e),
+    )
+    .await?;
     key = Some(Arc::new(kp.secret_key().clone()));
   }
   let mut extra_trust_keys = refresh_dev_trust_keys(opts.config.allow_unsigned_wasm, key.clone(), specs.clone()).await?;
   let win = Duration::from_millis(opts.debounce_ms.max(10));
   let max_wait = win.saturating_mul(4);
   let DevWatchContext { fs, _fs_mount, tx, mut rx, overflow, fs_debounce_ms, mut plugin_ws, config_ws } = start_watch_context(&specs, &opts.config.path, opts.debounce_ms).await?;
-  let reload_cfg = Arc::new(WatchReloadConfig::new(
-    WatchReloadSpec {
-      config_path: opts.config.path.clone(),
-      build: opts.build.clone(),
-      env: opts.config.env.clone(),
-      base_process_env: base_process_env.clone(),
-      config_overrides: opts.config.config_overrides.clone(),
-      plugins: opts.plugins.clone(),
-    },
-    &fs,
-    fs_debounce_ms,
-    &tx,
-    &overflow,
-    "cordis dev",
-  ));
+  let reload_spec = WatchReloadSpec {
+    config_path: opts.config.path.clone(),
+    build: opts.build.clone(),
+    env: opts.config.env.clone(),
+    base_process_env: base_process_env.clone(),
+    config_overrides: opts.config.config_overrides.clone(),
+    plugins: opts.plugins.clone(),
+  };
+  let reload_cfg = Arc::new(WatchReloadConfig::new(reload_spec, &fs, fs_debounce_ms, &tx, &overflow, "cordis dev"));
   tokio::pin!(shutdown);
   if !opts.skip_build && !specs.is_empty() {
     let sum = build_all_plugins_with_signing_and_env(&specs, opts.build.jobs, key.clone(), Some(current_env.loaded.env.as_map())).await;
@@ -326,8 +291,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
   }
   let has_runtime_env_watch = rt.env_watch_count() > 0;
   let bg_state = Arc::new(std::sync::Mutex::new((specs, plugin_ws, Arc::new(current_env.loaded.env.as_map().clone()))));
-  let (bg_state_main, kc, jobs, live_env, initial_len, ov_task) =
-    (Arc::clone(&bg_state), key, opts.build.jobs, rt.live_env(), bg_state.lock().unwrap_or_else(|e| e.into_inner()).0.len().max(1), Arc::clone(&overflow));
+  let (bg_state_main, kc, jobs, live_env, initial_len, ov_task) = (Arc::clone(&bg_state), key, opts.build.jobs, rt.live_env(), lock(&bg_state).0.len().max(1), Arc::clone(&overflow));
   let (wasm_loader_bg, trust_keys_bg, allow_unsigned_bg) = (rt.wasm_loader().clone(), opts.config.trust_keys.clone(), opts.config.allow_unsigned_wasm);
   let base_dir_bg = opts.config.base_url.as_ref().map_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), PathBuf::from);
   let cfg_path_bg = resolve_relative_path(&base_dir_bg, &opts.config.path);
@@ -357,12 +321,12 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
       async move {
         let (mut dirty, mut reloaded_env_map) = (Vec::new(), None);
         let overflowed = batch.overflowed || reload_cfg.overflow.swap(false, Ordering::AcqRel);
-        let cur_specs = bg_state.lock().unwrap_or_else(|e| e.into_inner()).0.clone();
+        let cur_specs = lock(&bg_state).0.clone();
         if let Some(reloaded) = reload_cfg.reload_on_batch(&batch.items, overflowed, &cur_specs).await {
           let next_env = Arc::new(reloaded.env.loaded.env.as_map().clone());
           reloaded_env_map = Some(Arc::clone(&next_env));
           let updated_specs = {
-            let mut guard = bg_state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = lock(&bg_state);
             guard.2 = next_env;
             reloaded.specs.map(|(new_specs, new_ws, changed)| {
               let for_trust = new_specs.clone();
@@ -378,9 +342,9 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
             }
           }
         }
-        collect_dirty_specs(&bg_state.lock().unwrap_or_else(|e| e.into_inner()).0, &batch.items, overflowed, &mut dirty);
+        collect_dirty_specs(&lock(&bg_state).0, &batch.items, overflowed, &mut dirty);
         if !dirty.is_empty() {
-          let build_env = reloaded_env_map.unwrap_or_else(|| if has_runtime_env_watch { live_env.snapshot() } else { Arc::clone(&bg_state.lock().unwrap_or_else(|e| e.into_inner()).2) });
+          let build_env = reloaded_env_map.unwrap_or_else(|| if has_runtime_env_watch { live_env.snapshot() } else { Arc::clone(&lock(&bg_state).2) });
           let sum = build_all_plugins_with_signing_and_env(&dirty, jobs, kc, Some(build_env.as_ref())).await;
           crate::builder::print_build_summary_with_output(&sum, output);
           #[cfg(feature = "hmr")]
@@ -441,7 +405,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
           },
           Some(DevShortcut::Rebuild) => {
             if !output.quiet { println!("cordis dev: triggering full rebuild and HMR reload..."); }
-            if !bg_state_main.lock().unwrap_or_else(|e| e.into_inner()).0.is_empty() {
+            if !lock(&bg_state_main).0.is_empty() {
               if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(DevWatchEvent::RebuildAll) { overflow.store(true, Ordering::Release); }
             } else {
               #[cfg(feature = "hmr")]
@@ -463,11 +427,11 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
     shutdown.await;
   }
   task.abort();
-  let _ = task.await;
+  _ = task.await;
   #[cfg(feature = "hmr")]
   if let Some(sub_task) = reload_sync_task {
     sub_task.abort();
-    let _ = sub_task.await;
+    _ = sub_task.await;
   }
   drop(config_ws);
   #[cfg(feature = "hmr")]
@@ -475,9 +439,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
     if let Some(srv) = hmr_server {
       srv.shutdown().await;
     }
-    if let Some(hmr) = hmr {
-      hmr.dispose();
-    }
+    hmr.into_iter().for_each(|h| h.dispose());
   }
   rt.shutdown().await;
   flush_logger_async(svc).await;
@@ -617,26 +579,20 @@ fn collect_dirty_specs(specs: &[ResolvedPluginBuild], items: &[DevWatchEvent], o
     specs.iter().for_each(&mut push_unique);
   } else {
     let by_id: HashMap<&str, &ResolvedPluginBuild> = specs.iter().map(|sp| (sp.id.as_str(), sp)).collect();
-    for ev in items {
-      if let DevWatchEvent::Plugin(id) = ev
-        && let Some(&sp) = by_id.get(id.as_str())
-      {
-        push_unique(sp);
-      }
-    }
+    items
+      .iter()
+      .filter_map(|ev| match ev {
+        DevWatchEvent::Plugin(id) => by_id.get(id.as_str()).copied(),
+        _ => None,
+      })
+      .for_each(push_unique);
   }
 }
-fn plugin_build_eq(a: &ResolvedPluginBuild, b: &ResolvedPluginBuild) -> bool {
-  a.world == b.world
-    && (&a.id, &a.source_dir, a.toolchain, &a.sign_key_path, &a.watch_ignore, &a.ignore_dirs, &a.watch_extensions, &a.output_path, &a.artifact_path, &a.command_steps, &a.target, a.release)
-      == (&b.id, &b.source_dir, b.toolchain, &b.sign_key_path, &b.watch_ignore, &b.ignore_dirs, &b.watch_extensions, &b.output_path, &b.artifact_path, &b.command_steps, &b.target, b.release)
-}
-fn format_dev_readiness_banner_with_color(mode: &str, config_path: &str, hmr_status: &str, watched_plugins: usize, use_color: bool) -> String {
-  if use_color {
-    format!("\x1b[32mcordis dev ready\x1b[0m (mode={mode}, config={config_path}, hmr={hmr_status}, watched_plugins={watched_plugins})")
-  } else {
-    format_dev_readiness_banner(mode, config_path, hmr_status, watched_plugins)
-  }
+fns! {
+  fn plugin_build_eq(a: &ResolvedPluginBuild, b: &ResolvedPluginBuild) -> bool { a.world == b.world && (&a.id, &a.source_dir, a.toolchain, &a.sign_key_path, &a.watch_ignore, &a.ignore_dirs, &a.watch_extensions, &a.output_path, &a.artifact_path, &a.command_steps, &a.target, a.release) == (&b.id, &b.source_dir, b.toolchain, &b.sign_key_path, &b.watch_ignore, &b.ignore_dirs, &b.watch_extensions, &b.output_path, &b.artifact_path, &b.command_steps, &b.target, b.release) }
+  fn format_dev_readiness_banner_with_color(mode: &str, config_path: &str, hmr_status: &str, watched_plugins: usize, use_color: bool) -> String { if use_color { format!("\x1b[32mcordis dev ready\x1b[0m (mode={mode}, config={config_path}, hmr={hmr_status}, watched_plugins={watched_plugins})") } else { format_dev_readiness_banner(mode, config_path, hmr_status, watched_plugins) } }
+  fn is_matching_config_file(rel: &str, file_name: &str, stem: &str) -> bool { let base = rel.rsplit(['/', '\\']).next().unwrap_or(rel); base == file_name || (!stem.is_empty() && base.strip_prefix(stem).is_some_and(|rest| rest.starts_with('.') && (rest.ends_with(".yml") || rest.ends_with(".yaml") || rest.ends_with(".json")))) }
+  impl WatchReloadSpec { fn as_input(&self) -> DevSpecReloadInput<'_> { let (config_path, build_opts, env_opts, base_process_env, config_overrides, plugins_filter) = (&self.config_path, &self.build, &self.env, &self.base_process_env, self.config_overrides.as_slice(), self.plugins.as_slice()); DevSpecReloadInput { config_path, build_opts, env_opts, base_process_env, config_overrides, plugins_filter } } }
 }
 async fn push_dir_watcher(ws: &mut EnvWatchGuard, fs: &Fs, dir: &Path, fs_debounce_ms: u64, filter: WatchFilter, sink: (&mpsc::Sender<DevWatchEvent>, &Arc<AtomicBool>), event: DevWatchEvent) {
   if let Ok(url) = Url::from_directory_path(dir)
@@ -666,13 +622,6 @@ async fn spawn_plugin_watchers(
     }
   }
   Ok(ws)
-}
-fn is_matching_config_file(rel: &str, file_name: &str, stem: &str) -> bool {
-  let base = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
-  if base == file_name {
-    return true;
-  }
-  !stem.is_empty() && base.strip_prefix(stem).is_some_and(|rest| rest.starts_with('.') && (rest.ends_with(".yml") || rest.ends_with(".yaml") || rest.ends_with(".json")))
 }
 async fn spawn_config_watcher(fs: &Fs, config_path: &str, fs_debounce_ms: u64, tx: &mpsc::Sender<DevWatchEvent>, overflow: &Arc<AtomicBool>) -> EnvWatchGuard {
   let mut ws = EnvWatchGuard::new();
@@ -707,22 +656,8 @@ async fn reload_dev_specs_with_env_on_watch_batch(
     (input.config_path.to_owned(), input.build_opts.clone(), input.env_opts.clone(), input.base_process_env.clone(), input.config_overrides.to_vec(), input.plugins_filter.to_vec());
   Some(tokio::task::spawn_blocking(move || reload_dev_specs(&cp, &bo, &eo, &pe, &ov, &pl)).await.map_err(|e| crate::builder::bctx("reload dev specs task failed", e)).and_then(|r| r))
 }
-impl WatchReloadSpec {
-  fn as_input(&self) -> DevSpecReloadInput<'_> {
-    DevSpecReloadInput {
-      config_path: &self.config_path,
-      build_opts: &self.build,
-      env_opts: &self.env,
-      base_process_env: &self.base_process_env,
-      config_overrides: &self.config_overrides,
-      plugins_filter: &self.plugins,
-    }
-  }
-}
 impl WatchReloadConfig {
-  fn new(spec: WatchReloadSpec, fs: &Fs, fs_debounce_ms: u64, tx: &mpsc::Sender<DevWatchEvent>, overflow: &Arc<AtomicBool>, log_prefix: &'static str) -> Self {
-    Self { spec, fs: fs.clone(), fs_debounce_ms, tx: tx.clone(), overflow: Arc::clone(overflow), log_prefix }
-  }
+  fns! { fn new(spec: WatchReloadSpec, fs: &Fs, fs_debounce_ms: u64, tx: &mpsc::Sender<DevWatchEvent>, overflow: &Arc<AtomicBool>, log_prefix: &'static str) -> Self { Self { spec, fs: fs.clone(), fs_debounce_ms, tx: tx.clone(), overflow: Arc::clone(overflow), log_prefix } } }
   async fn reload_on_batch(&self, batch_items: &[DevWatchEvent], overflowed: bool, current_specs: &[ResolvedPluginBuild]) -> Option<ReloadedWatchSpecs> {
     match reload_dev_specs_with_env_on_watch_batch(batch_items, overflowed, self.spec.as_input()).await? {
       Ok((new_specs, env)) => {

@@ -3,9 +3,11 @@ use crate::ensure;
 use cordis_fs::{CapDir, has_traversal_or_abs, is_symlink_io_error, open_dir_leaf_nofollow, read_bounded_string_display, read_bounded_string_in_dir};
 use cordis_integrity::FxHashMap;
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
-use std::fmt;
+use std::{
+  borrow::Cow,
+  collections::{BTreeMap, HashMap},
+  fmt,
+};
 pub_structs! {
   #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)] #[serde(default)]
   pub struct EnvConfig { populate: bool, mode: Option<String>, env_dir: Option<String>, env_file_path: Vec<String>, env_prefix: Vec<String> }
@@ -24,27 +26,28 @@ pub_structs! {
 pub_structs! {
   #[derive(Debug, Clone, PartialEq)] pub struct CliEnvResult { loaded: LoadedEnv, disabled: bool, mode: String }
 }
-pub const DEFAULT_MAX_ENV_FILE_BYTES: usize = 1024 * 1024;
-pub const DEFAULT_ENV_PREFIX: &str = "CORDIS";
-pub trait ExpandHooks {
-  fn max_depth(&self) -> usize;
-  fn max_bytes(&self) -> Option<usize> {
-    None
+consts! { pub DEFAULT_MAX_ENV_FILE_BYTES: usize = 1024 * 1024; pub DEFAULT_ENV_PREFIX: &str = "CORDIS"; }
+fns! {
+  pub trait ExpandHooks {
+    fn max_depth(&self) -> usize;
+    fn max_bytes(&self) -> Option<usize> { None }
+    fn escape_backslash_dollar(&self) -> bool { false }
+    fn escape_double_dollar_brace(&self) -> bool { false }
+    fn expand_unbraced(&self) -> bool { false }
+    fn on_depth_exceeded(&mut self);
+    fn resolve_braced(&mut self, expr: &str, out: &mut String, depth: usize) -> Option<bool>;
+    fn resolve_unbraced(&mut self, _name: &str, _out: &mut String, _depth: usize) -> bool { false }
   }
-  fn escape_backslash_dollar(&self) -> bool {
-    false
+  pub trait FileReader { fn read_to_string(&self, path: &str) -> Result<String, EnvError>; }
+  impl EnvMap {
+    pub fn new(values: BTreeMap<String, String>) -> Self { Self { values } }
+    pub fn get(&self, key: &str) -> Option<&str> { self.values.get(key).map(String::as_str) }
+    pub fn is_empty(&self) -> bool { self.values.is_empty() }
+    pub fn as_map(&self) -> &BTreeMap<String, String> { &self.values }
   }
-  fn escape_double_dollar_brace(&self) -> bool {
-    false
-  }
-  fn expand_unbraced(&self) -> bool {
-    false
-  }
-  fn on_depth_exceeded(&mut self);
-  fn resolve_braced(&mut self, expr: &str, out: &mut String, depth: usize) -> Option<bool>;
-  fn resolve_unbraced(&mut self, _name: &str, _out: &mut String, _depth: usize) -> bool {
-    false
-  }
+  impl fmt::Debug for EnvMap { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_map().entries(self.values.iter().map(|(k, v)| (k, if is_sensitive_key(k) { "[REDACTED]" } else { v.as_str() }))).finish() } }
+  fn effective_mode_str<'a>(mode: Option<&'a str>, process_env: &'a BTreeMap<String, String>) -> &'a str { mode.map(str::trim).filter(|m| !m.is_empty()).or_else(|| process_env.get("CORDIS_ENV").map(|m| m.trim()).filter(|m| !m.is_empty())).unwrap_or("development") }
+  pub fn extract_process_env(loaded: &LoadedEnv) -> BTreeMap<String, String> { loaded.env.as_map().iter().filter(|(k, _)| loaded.sources.get(*k) == Some(&EnvValueSource::ProcessEnv)).map(|(k, v)| (k.clone(), v.clone())).collect() }
 }
 pub fn push_str_capped(out: &mut String, s: &str, max_bytes: Option<usize>) -> bool {
   let Some(cap) = max_bytes else {
@@ -64,16 +67,8 @@ fn match_brace(b: &[u8], open: usize, esc_bs: bool, bmap: &mut Option<FxHashMap<
     while idx < b.len() {
       match b[idx] {
         b'\\' if esc_bs && idx + 1 < b.len() => idx += 2,
-        b'$' if b.get(idx + 1) == Some(&b'{') => {
-          on_tok(idx, true);
-          idx += 2;
-        }
-        b'}' => {
-          if on_tok(idx, false) {
-            return Some(idx);
-          }
-          idx += 1;
-        }
+        b'$' if b.get(idx + 1) == Some(&b'{') => _ = (on_tok(idx, true), idx += 2),
+        b'}' if on_tok(idx, false) => return Some(idx),
         _ => idx += 1,
       }
     }
@@ -91,7 +86,6 @@ fn match_brace(b: &[u8], open: usize, esc_bs: bool, bmap: &mut Option<FxHashMap<
   }) {
     return Some(close);
   }
-  // Unclosed `${` — build full map once to keep malformed inputs O(N).
   let (mut st, mut map) = (vec![open], FxHashMap::default());
   scan(b, open + 2, esc_bs, |pos, is_open| {
     if is_open {
@@ -124,12 +118,9 @@ pub fn expand_template(input: &str, out: &mut String, depth: usize, hooks: &mut 
       }
       (i, lit) = (i + 2, i + 2);
     } else if b[i] != b'$' {
-      if let Some(rel) = b[i + 1..].iter().position(|&c| c == b'$') {
-        let next = i + 1 + rel;
-        i = if esc_bs && b[next - 1] == b'\\' { next - 1 } else { next };
-      } else {
-        break;
-      }
+      let Some(rel) = b[i + 1..].iter().position(|&c| c == b'$') else { break };
+      let next = i + 1 + rel;
+      i = if esc_bs && b[next - 1] == b'\\' { next - 1 } else { next };
     } else if esc_dd && b.get(i + 1..i + 3) == Some(b"${".as_slice()) {
       if flush(out, lit, i) || push_str_capped(out, "${", cap) {
         return true;
@@ -154,11 +145,8 @@ pub fn expand_template(input: &str, out: &mut String, depth: usize, hooks: &mut 
         }
       }
     } else if unbraced && b.get(i + 1).is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_') {
-      if flush(out, lit, i) {
-        return true;
-      }
       let end = (i + 2..b.len()).find(|&k| !b[k].is_ascii_alphanumeric() && b[k] != b'_').unwrap_or(b.len());
-      if hooks.resolve_unbraced(&input[i + 1..end], out, depth) {
+      if flush(out, lit, i) || hooks.resolve_unbraced(&input[i + 1..end], out, depth) {
         return true;
       }
       (i, lit) = (end, end);
@@ -168,19 +156,12 @@ pub fn expand_template(input: &str, out: &mut String, depth: usize, hooks: &mut 
   }
   flush(out, lit, b.len())
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum EnvValueSource {
-  File { file: String, line: usize },
-  ProcessEnv,
+pub_enums! {
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub enum EnvValueSource { File { file: String, line: usize }, ProcessEnv }
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub enum EnvError { NotFound(String), PermissionDenied(String), Io(String), Config(String) }
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] pub enum EnvParseDiagnosticKind { MissingSeparator, InvalidKey, UnclosedQuote }
 }
 impl_default! { EnvLoadOptions => Self { mode: None, env_files: Vec::new(), no_env: false, env_prefix: Some(DEFAULT_ENV_PREFIX.into()) }; }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum EnvError {
-  NotFound(String),
-  PermissionDenied(String),
-  Io(String),
-  Config(String),
-}
 impl_err!(EnvError, |s, f| {
   let (lbl, m) = match s {
     Self::NotFound(p) => ("file not found", p),
@@ -190,89 +171,16 @@ impl_err!(EnvError, |s, f| {
   };
   write!(f, "{lbl}: {m}")
 });
-pub trait FileReader {
-  fn read_to_string(&self, path: &str) -> Result<String, EnvError>;
-}
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-#[derive(Debug, Clone)]
-pub struct FsFileReader {
-  base_dir: std::path::PathBuf,
-  anchor: Option<std::sync::Arc<CapDir>>,
-}
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-impl FsFileReader {
-  pub fn new(base_dir: impl Into<std::path::PathBuf>) -> Self {
-    let base_dir = base_dir.into();
-    let anchor = open_dir_leaf_nofollow(&base_dir).ok().map(std::sync::Arc::new);
-    Self { base_dir, anchor }
-  }
-}
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-fn map_env_io(e: std::io::Error, p: &std::path::Path) -> EnvError {
-  let d = p.display();
-  match e.kind() {
-    std::io::ErrorKind::NotFound => EnvError::NotFound(d.to_string()),
-    std::io::ErrorKind::PermissionDenied => EnvError::PermissionDenied(format!("{d}: {e}")),
-    _ => EnvError::Io(if e.to_string().starts_with(&format!("{d}: ")) { e.to_string() } else { format!("{d}: {e}") }),
-  }
-}
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub fn read_bounded_regular_file(target: &std::path::Path, display_path: &std::path::Path, max_bytes: usize) -> Result<String, EnvError> {
-  read_bounded_string_display(target, display_path, max_bytes).map_err(|e| map_env_io(e, display_path))
-}
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-impl FileReader for FsFileReader {
-  fn read_to_string(&self, path: &str) -> Result<String, EnvError> {
-    ensure(!(path.as_bytes().contains(&0)), || EnvError::PermissionDenied(format!("{path}: path contains NUL byte")))?;
-    let rel = std::path::Path::new(path);
-    ensure(!(has_traversal_or_abs(rel)), || EnvError::PermissionDenied(format!("{path}: path escapes base directory")))?;
-    let full = self.base_dir.join(rel);
-    let owned;
-    let anchor = match &self.anchor {
-      Some(dir) => dir.as_ref(),
-      None => {
-        owned = open_dir_leaf_nofollow(&self.base_dir).map_err(|e| map_env_io(e, &full))?;
-        &owned
-      }
-    };
-    read_bounded_string_in_dir(anchor, rel, &full, DEFAULT_MAX_ENV_FILE_BYTES)
-      .map_err(|e| if is_symlink_io_error(&e, anchor, rel) { EnvError::PermissionDenied(format!("{}: symlink rejected", full.display())) } else { map_env_io(e, &full) })
-  }
-}
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EnvMap {
-  values: BTreeMap<String, String>,
-}
-impl EnvMap {
-  pub fn new(values: BTreeMap<String, String>) -> Self {
-    Self { values }
-  }
-  pub fn get(&self, key: &str) -> Option<&str> {
-    self.values.get(key).map(String::as_str)
-  }
-  ref_getters! {
-    is_empty -> bool : |s| s.values.is_empty();
-    as_map -> &BTreeMap<String, String> : |s| &s.values;
-  }
-}
-impl fmt::Debug for EnvMap {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_map().entries(self.values.iter().map(|(k, v)| (k, if is_sensitive_key(k) { "[REDACTED]" } else { v.as_str() }))).finish()
-  }
-}
+priv_structs! { #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)] pub struct EnvMap { values: BTreeMap<String, String> } }
 pub fn is_sensitive_key(key: &str) -> bool {
   #[inline]
   fn starts_ci(hay: &[u8], needle: &[u8]) -> bool {
     hay.len() >= needle.len() && hay[..needle.len()].eq_ignore_ascii_case(needle)
   }
   let b = key.as_bytes();
-  if b.len() < 4 {
-    return false;
-  }
-  let end = b.len() - 3;
-  for i in 0..end {
+  (0..b.len().saturating_sub(3)).any(|i| {
     let rem = &b[i..];
-    let hit = match b[i] | 0x20 {
+    match b[i] | 0x20 {
       b'a' => starts_ci(rem, b"auth") || starts_ci(rem, b"api_key") || starts_ci(rem, b"access_key"),
       b'c' => starts_ci(rem, b"credential"),
       b'e' => starts_ci(rem, b"encryption_key"),
@@ -280,15 +188,8 @@ pub fn is_sensitive_key(key: &str) -> bool {
       b's' => starts_ci(rem, b"secret") || starts_ci(rem, b"signing_key"),
       b't' => starts_ci(rem, b"token"),
       _ => false,
-    };
-    if hit {
-      return true;
     }
-  }
-  false
-}
-fn effective_mode_str<'a>(mode: Option<&'a str>, process_env: &'a BTreeMap<String, String>) -> &'a str {
-  mode.map(str::trim).filter(|m| !m.is_empty()).or_else(|| process_env.get("CORDIS_ENV").map(|m| m.trim()).filter(|m| !m.is_empty())).unwrap_or("development")
+  })
 }
 pub(crate) fn validate_rel_path(raw: &str, field: &str) -> Result<(), EnvError> {
   let b = raw.as_bytes();
@@ -380,12 +281,6 @@ pub const MAX_EXPANDED_ENTRIES: usize = 4_096;
 pub const MAX_EXPANSION_DEPTH: usize = 64;
 pub const MAX_EXPANSION_STEPS: usize = 4_096;
 pub const MAX_TOTAL_EXPANSION_STEPS: usize = 65_536;
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum EnvParseDiagnosticKind {
-  MissingSeparator,
-  InvalidKey,
-  UnclosedQuote,
-}
 impl_disp! {
   EnvParseDiagnosticKind => |self, f| f.write_str(match self { Self::MissingSeparator => "missing separator", Self::InvalidKey => "invalid key", Self::UnclosedQuote => "unclosed quote" });
   EnvParseDiagnostic => |self, f| match &self.file { Some(file) => write!(f, "{file}:{} ({}): {}", self.line, self.kind, self.message), None => write!(f, "line {} ({}): {}", self.line, self.kind, self.message) };
@@ -397,21 +292,12 @@ pub fn parse_dotenv_with_diagnostics(src: &str, file: Option<&str>) -> ParsedDot
   let est = (sb.len() / 32).clamp(8, 1024);
   let (mut entries, mut by_key, mut diagnostics) = (Vec::<ParsedEnvEntry>::with_capacity(est), FxHashMap::<&str, usize>::with_capacity_and_hasher(est, Default::default()), Vec::new());
   let mut diag = |line, kind, message| diagnostics.push(EnvParseDiagnostic { file: file.map(str::to_string), line, kind, message });
-  let skip_to_eol = |p: &mut usize| {
-    if let Some(rel) = sb[*p..].iter().position(|&c| c == b'\n') {
-      *p += rel;
-    } else {
-      *p = sb.len();
-    }
-  };
+  let skip_to_eol = |p: &mut usize| *p = sb[*p..].iter().position(|&c| c == b'\n').map_or(sb.len(), |r| *p + r);
   while pos < sb.len() {
     while pos < sb.len() {
       match sb[pos] {
         b' ' | b'\t' => pos += 1,
-        b'\n' => {
-          line += 1;
-          pos += 1;
-        }
+        b'\n' => (line += 1, pos += 1).0,
         _ => break,
       }
     }
@@ -429,8 +315,7 @@ pub fn parse_dotenv_with_diagnostics(src: &str, file: Option<&str>) -> ParsedDot
         pos += 1;
       }
     }
-    let sep_rel = sb[pos..].iter().position(|&c| matches!(c, b'=' | b':' | b'\n'));
-    let Some(rel) = sep_rel.filter(|&r| sb[pos + r] != b'\n') else {
+    let Some(rel) = sb[pos..].iter().position(|&c| matches!(c, b'=' | b':' | b'\n')).filter(|&r| sb[pos + r] != b'\n') else {
       diag(entry_line, EnvParseDiagnosticKind::MissingSeparator, "missing '=' or ':' separator".into());
       skip_to_eol(&mut pos);
       continue;
@@ -471,10 +356,7 @@ pub fn parse_dotenv_with_diagnostics(src: &str, file: Option<&str>) -> ParsedDot
               'r' => val.push('\r'),
               't' => val.push('\t'),
               '"' | '\\' => val.push(next_ch),
-              o => {
-                val.push('\\');
-                val.push(o);
-              }
+              o => (val.push('\\'), val.push(o)).0,
             }
             pos += 1 + next_ch.len_utf8();
             lit_start = pos;
@@ -502,11 +384,14 @@ pub fn parse_dotenv_with_diagnostics(src: &str, file: Option<&str>) -> ParsedDot
       skip_to_eol(&mut pos);
       val
     } else {
-      let (mut stop, mut eol) = (sb.len(), sb.len());
-      if let Some(rel) = sb[pos..].iter().position(|&c| c == b'\n' || c == b'#') {
-        stop = pos + rel;
-        eol = if sb[stop] == b'\n' { stop } else { sb[stop + 1..].iter().position(|&c| c == b'\n').map_or(sb.len(), |r| stop + 1 + r) };
-      }
+      let (stop, eol) = match sb[pos..].iter().position(|&c| c == b'\n' || c == b'#') {
+        Some(rel) => {
+          let stop = pos + rel;
+          let eol = if sb[stop] == b'\n' { stop } else { sb[stop + 1..].iter().position(|&c| c == b'\n').map_or(sb.len(), |r| stop + 1 + r) };
+          (stop, eol)
+        }
+        None => (sb.len(), sb.len()),
+      };
       let val = s[pos..stop].trim().to_owned();
       pos = eol;
       val
@@ -523,17 +408,11 @@ pub fn parse_dotenv_with_diagnostics(src: &str, file: Option<&str>) -> ParsedDot
 pub fn parse_dotenv(src: &str) -> Vec<(String, String)> {
   parse_dotenv_with_diagnostics(src, None).entries.into_iter().map(|e| (e.key, e.value)).collect()
 }
-struct EnvExpander<'a> {
-  process_env: &'a BTreeMap<String, String>,
-  raw: FxHashMap<&'a str, &'a str>,
-  memo_idx: FxHashMap<&'a str, usize>,
-  memo_vals: Vec<(&'a str, String)>,
-  active: Vec<&'a str>,
-  rem_steps: usize,
-  total_rem_steps: usize,
-  total_bytes: usize,
-  cap: usize,
-  tainted: bool,
+priv_structs! {
+  struct EnvExpander<'a> {
+    process_env: &'a BTreeMap<String, String>, raw: FxHashMap<&'a str, &'a str>, memo_idx: FxHashMap<&'a str, usize>, memo_vals: Vec<(&'a str, String)>,
+    active: Vec<&'a str>, rem_steps: usize, total_rem_steps: usize, total_bytes: usize, cap: usize, tainted: bool,
+  }
 }
 impl<'a> EnvExpander<'a> {
   fn value_cap(&self) -> usize {
@@ -611,20 +490,13 @@ impl<'a> EnvExpander<'a> {
   }
 }
 impl ExpandHooks for EnvExpander<'_> {
-  fn max_depth(&self) -> usize {
-    MAX_EXPANSION_DEPTH
-  }
-  fn max_bytes(&self) -> Option<usize> {
-    Some(self.cap)
-  }
-  fn escape_backslash_dollar(&self) -> bool {
-    true
-  }
-  fn expand_unbraced(&self) -> bool {
-    true
-  }
-  fn on_depth_exceeded(&mut self) {
-    self.tainted = true;
+  fns! {
+    fn max_depth(&self) -> usize { MAX_EXPANSION_DEPTH }
+    fn max_bytes(&self) -> Option<usize> { Some(self.cap) }
+    fn escape_backslash_dollar(&self) -> bool { true }
+    fn expand_unbraced(&self) -> bool { true }
+    fn on_depth_exceeded(&mut self) { self.tainted = true; }
+    fn resolve_unbraced(&mut self, name: &str, out: &mut String, depth: usize) -> bool { let max_b = self.max_bytes(); self.lookup_ref(name, depth).is_some_and(|v| push_str_capped(out, &v, max_b)) }
   }
   fn resolve_braced(&mut self, expr: &str, out: &mut String, depth: usize) -> Option<bool> {
     let b = expr.as_bytes();
@@ -661,23 +533,16 @@ impl ExpandHooks for EnvExpander<'_> {
       self.lookup_ref(expr, depth).is_some_and(|v| push_str_capped(out, &v, max_b))
     })
   }
-  fn resolve_unbraced(&mut self, name: &str, out: &mut String, depth: usize) -> bool {
-    let max_b = self.max_bytes();
-    self.lookup_ref(name, depth).is_some_and(|v| push_str_capped(out, &v, max_b))
-  }
 }
 pub fn expand_env(parsed: &[(String, String)], process_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
   if parsed.is_empty() {
     return process_env.clone();
   }
   let cap_entries = parsed.len().min(MAX_EXPANDED_ENTRIES);
-  let mut raw_map = FxHashMap::with_capacity_and_hasher(parsed.len(), Default::default());
-  for (k, v) in parsed {
-    raw_map.insert(k.as_str(), v.as_str());
-  }
+  let raw: FxHashMap<&str, &str> = parsed.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
   let mut exp = EnvExpander {
     process_env,
-    raw: raw_map,
+    raw,
     memo_idx: FxHashMap::with_capacity_and_hasher(cap_entries, Default::default()),
     memo_vals: Vec::with_capacity(cap_entries),
     active: Vec::with_capacity(8),
@@ -709,153 +574,139 @@ pub fn expand_env(parsed: &[(String, String)], process_env: &BTreeMap<String, St
     }
   }
   let mut env = process_env.clone();
-  for (k, v) in exp.memo_vals.into_iter().chain(extra) {
-    env.insert(k.to_string(), v);
-  }
+  exp.memo_vals.into_iter().chain(extra).for_each(|(k, v)| _ = env.insert(k.to_string(), v));
   env
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub fn resolve_effective_mode(opts: &EnvLoadOptions, penv: &BTreeMap<String, String>) -> String {
-  effective_mode_str(opts.mode.as_deref(), penv).to_string()
-}
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub fn resolve_cli_env_files(opts: &EnvLoadOptions, penv: &BTreeMap<String, String>) -> Result<Vec<String>, EnvError> {
-  if opts.env_files.is_empty() {
-    return try_resolve_env_files(&build_env_config(opts), penv);
+mod rt_fs {
+  use super::*;
+  priv_structs! { #[derive(Debug, Clone)] pub struct FsFileReader { base_dir: std::path::PathBuf, anchor: Option<std::sync::Arc<CapDir>> } }
+  fns! {
+    impl FsFileReader { pub fn new(base_dir: impl Into<std::path::PathBuf>) -> Self { let base_dir = base_dir.into(); let anchor = open_dir_leaf_nofollow(&base_dir).ok().map(std::sync::Arc::new); Self { base_dir, anchor } } }
+    pub fn read_bounded_regular_file(target: &std::path::Path, display_path: &std::path::Path, max_bytes: usize) -> Result<String, EnvError> { read_bounded_string_display(target, display_path, max_bytes).map_err(|e| map_env_io(e, display_path)) }
+    pub fn resolve_effective_mode(opts: &EnvLoadOptions, penv: &BTreeMap<String, String>) -> String { effective_mode_str(opts.mode.as_deref(), penv).to_string() }
+    pub fn resolve_base_process_env(process_env: Option<&BTreeMap<String, String>>, cli_env: Option<&CliEnvResult>) -> BTreeMap<String, String> { process_env.cloned().or_else(|| cli_env.map(|e| extract_process_env(&e.loaded))).unwrap_or_else(|| std::env::vars().collect()) }
+    fn build_env_config(opts: &EnvLoadOptions) -> EnvConfig { EnvConfig { mode: opts.mode.clone(), env_file_path: opts.env_files.clone(), ..EnvConfig::default() } }
+    impl FileReader for ExplicitCliEnvReader { fn read_to_string(&self, path: &str) -> Result<String, EnvError> { ensure(!path.as_bytes().contains(&0), || EnvError::Config(format!("{path}: path contains NUL byte")))?; let full = cordis_fs::resolve_relative_path(&self.0, path); read_bounded_regular_file(&full, &full, DEFAULT_MAX_ENV_FILE_BYTES) } }
   }
-  opts
-    .env_files
-    .iter()
-    .map(|raw| {
-      if raw.as_bytes().contains(&0) {
-        Err(EnvError::Config("env_file_path must not contain NUL bytes".into()))
-      } else if raw.trim().is_empty() {
-        Err(EnvError::Config("env_file_path must not contain empty file paths".into()))
-      } else {
-        Ok(raw.trim().to_string())
-      }
-    })
-    .collect()
-}
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub fn load_cli_env_with_reader(reader: &dyn FileReader, penv: &BTreeMap<String, String>, opts: &EnvLoadOptions) -> Result<CliEnvResult, EnvError> {
-  let mode = resolve_effective_mode(opts, penv);
-  if opts.no_env {
-    let sources = penv.keys().map(|k| (k.clone(), EnvValueSource::ProcessEnv)).collect();
-    return Ok(CliEnvResult { loaded: LoadedEnv { env: EnvMap::new(penv.clone()), file_keys: Vec::new(), diagnostics: Vec::new(), sources }, disabled: true, mode });
-  }
-  let cfg = build_env_config(opts);
-  let files = if opts.env_files.is_empty() { try_resolve_env_files(&cfg, penv)? } else { resolve_cli_env_files(opts, penv)? };
-  let loaded = load_env_from_files(reader, penv, &files, !opts.env_files.is_empty(), &cfg)?;
-  Ok(CliEnvResult { loaded, disabled: false, mode })
-}
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-struct ExplicitCliEnvReader(std::path::PathBuf);
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-impl FileReader for ExplicitCliEnvReader {
-  fn read_to_string(&self, path: &str) -> Result<String, EnvError> {
-    ensure(!(path.as_bytes().contains(&0)), || EnvError::Config(format!("{path}: path contains NUL byte")))?;
-    let full = cordis_fs::resolve_relative_path(&self.0, path);
-    read_bounded_regular_file(&full, &full, DEFAULT_MAX_ENV_FILE_BYTES)
-  }
-}
-pub fn extract_process_env(loaded: &LoadedEnv) -> BTreeMap<String, String> {
-  loaded.env.as_map().iter().filter(|(k, _)| loaded.sources.get(*k) == Some(&EnvValueSource::ProcessEnv)).map(|(k, v)| (k.clone(), v.clone())).collect()
-}
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub fn resolve_base_process_env(process_env: Option<&BTreeMap<String, String>>, cli_env: Option<&CliEnvResult>) -> BTreeMap<String, String> {
-  if let Some(penv) = process_env {
-    penv.clone()
-  } else if let Some(env) = cli_env {
-    extract_process_env(&env.loaded)
-  } else {
-    std::env::vars().collect()
-  }
-}
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub fn load_cli_env_for_config(config_path: &str, opts: &EnvLoadOptions, penv: Option<&BTreeMap<String, String>>) -> Result<CliEnvResult, EnvError> {
-  let owned;
-  let env = match penv {
-    Some(m) => m,
-    None => {
-      owned = std::env::vars().collect();
-      &owned
+  fn map_env_io(e: std::io::Error, p: &std::path::Path) -> EnvError {
+    let d = p.display();
+    match e.kind() {
+      std::io::ErrorKind::NotFound => EnvError::NotFound(d.to_string()),
+      std::io::ErrorKind::PermissionDenied => EnvError::PermissionDenied(format!("{d}: {e}")),
+      _ => EnvError::Io(if e.to_string().starts_with(&format!("{d}: ")) { e.to_string() } else { format!("{d}: {e}") }),
     }
-  };
-  let base_dir = resolve_env_base_dir(config_path);
-  if !opts.env_files.is_empty() { load_cli_env_with_reader(&ExplicitCliEnvReader(base_dir), env, opts) } else { load_cli_env_with_reader(&FsFileReader::new(base_dir), env, opts) }
-}
-#[cfg(feature = "runtime")]
-/// Returns `true` if `key` is an invalid or security-sensitive environment variable name.
-pub fn is_dangerous_env_key(key: &str) -> bool {
-  if key.bytes().any(|b| b == b'=' || b == 0) {
-    return true;
   }
-  let t = key.trim();
-  if t.is_empty() {
-    return true;
-  }
-  let tb = t.as_bytes();
-  let mut buf = [0u8; 32];
-  let n = tb.len().min(32);
-  for i in 0..n {
-    buf[i] = tb[i].to_ascii_uppercase();
-  }
-  let up = &buf[..n];
-  let prefix_match = match up[0] {
-    b'L' => up.starts_with(b"LD_"),
-    b'D' => up.starts_with(b"DYLD_"),
-    b'R' => up.starts_with(b"RUSTC") || up.starts_with(b"RUSTDOC"),
-    b'C' => {
-      const CARGO_PFX: &[&[u8]] = &[b"BUILD_", b"TARGET_", b"ENV_", b"REGISTRIES_", b"HTTP_", b"NET_", b"ALIAS_", b"PROFILE_", b"UNSTABLE_", b"CONFIG_", b"INSTALL_"];
-      up.strip_prefix(b"CARGO_").is_some_and(|r| CARGO_PFX.iter().any(|p| r.starts_with(p)))
+  impl FileReader for FsFileReader {
+    fn read_to_string(&self, path: &str) -> Result<String, EnvError> {
+      ensure(!path.as_bytes().contains(&0), || EnvError::PermissionDenied(format!("{path}: path contains NUL byte")))?;
+      let rel = std::path::Path::new(path);
+      ensure(!has_traversal_or_abs(rel), || EnvError::PermissionDenied(format!("{path}: path escapes base directory")))?;
+      let full = self.base_dir.join(rel);
+      let owned;
+      let anchor = match &self.anchor {
+        Some(dir) => dir.as_ref(),
+        None => {
+          owned = open_dir_leaf_nofollow(&self.base_dir).map_err(|e| map_env_io(e, &full))?;
+          &owned
+        }
+      };
+      read_bounded_string_in_dir(anchor, rel, &full, DEFAULT_MAX_ENV_FILE_BYTES)
+        .map_err(|e| if is_symlink_io_error(&e, anchor, rel) { EnvError::PermissionDenied(format!("{}: symlink rejected", full.display())) } else { map_env_io(e, &full) })
     }
-    _ => false,
-  };
-  if prefix_match {
-    return true;
   }
-  if tb.len() > 32 || !t.is_ascii() {
-    return false;
+  pub fn resolve_cli_env_files(opts: &EnvLoadOptions, penv: &BTreeMap<String, String>) -> Result<Vec<String>, EnvError> {
+    if opts.env_files.is_empty() {
+      return try_resolve_env_files(&build_env_config(opts), penv);
+    }
+    opts
+      .env_files
+      .iter()
+      .map(|raw| {
+        if raw.as_bytes().contains(&0) {
+          Err(EnvError::Config("env_file_path must not contain NUL bytes".into()))
+        } else if raw.trim().is_empty() {
+          Err(EnvError::Config("env_file_path must not contain empty file paths".into()))
+        } else {
+          Ok(raw.trim().to_string())
+        }
+      })
+      .collect()
   }
-  const EXACT: &[&[u8]] = &[
-    b"PATH", b"IFS", b"ENV", b"BASH_ENV", b"ZDOTDIR", b"GCONV_PATH", b"LOCPATH", b"HOSTALIASES", b"RESOLV_HOST_CONF", b"TMPDIR", b"WASI_SDK_PATH", b"RUSTFLAGS", b"RUSTUP_TOOLCHAIN", b"CARGO",
-    b"CARGO_ENCODED_RUSTFLAGS", b"CARGO_HOME", b"SSL_CERT_FILE", b"SSL_CERT_DIR", b"CURL_CA_BUNDLE", b"REQUESTS_CA_BUNDLE", b"NODE_EXTRA_CA_CERTS", b"PYTHONPATH", b"PYTHONSTARTUP", b"PYTHONUSERBASE",
-    b"NODE_OPTIONS", b"NODE_PATH", b"GOFLAGS", b"GOENV", b"GOPATH", b"GOCACHE", b"CC", b"CXX",
-  ];
-  EXACT.contains(&up)
+  pub fn load_cli_env_with_reader(reader: &dyn FileReader, penv: &BTreeMap<String, String>, opts: &EnvLoadOptions) -> Result<CliEnvResult, EnvError> {
+    let mode = resolve_effective_mode(opts, penv);
+    if opts.no_env {
+      let sources = penv.keys().map(|k| (k.clone(), EnvValueSource::ProcessEnv)).collect();
+      return Ok(CliEnvResult { loaded: LoadedEnv { env: EnvMap::new(penv.clone()), file_keys: Vec::new(), diagnostics: Vec::new(), sources }, disabled: true, mode });
+    }
+    let cfg = build_env_config(opts);
+    let files = if opts.env_files.is_empty() { try_resolve_env_files(&cfg, penv)? } else { resolve_cli_env_files(opts, penv)? };
+    let loaded = load_env_from_files(reader, penv, &files, !opts.env_files.is_empty(), &cfg)?;
+    Ok(CliEnvResult { loaded, disabled: false, mode })
+  }
+  struct ExplicitCliEnvReader(std::path::PathBuf);
+  pub fn load_cli_env_for_config(config_path: &str, opts: &EnvLoadOptions, penv: Option<&BTreeMap<String, String>>) -> Result<CliEnvResult, EnvError> {
+    let env = penv.map_or_else(|| Cow::Owned(std::env::vars().collect()), Cow::Borrowed);
+    let base_dir =
+      cordis_fs::non_empty_parent(std::path::Path::new(config_path)).map_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")), std::path::Path::to_path_buf);
+    if !opts.env_files.is_empty() { load_cli_env_with_reader(&ExplicitCliEnvReader(base_dir), &env, opts) } else { load_cli_env_with_reader(&FsFileReader::new(base_dir), &env, opts) }
+  }
 }
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub use rt_fs::*;
 #[cfg(feature = "runtime")]
-pub fn extra_env_pairs(loaded: &LoadedEnv) -> Vec<(String, String)> {
-  loaded
-    .file_keys
-    .iter()
-    .filter_map(|k| {
-      if is_dangerous_env_key(k) {
-        eprintln!("cordis warning: ignoring dangerous .env key `{k}`");
-        None
-      } else {
-        loaded.env.get(k).map(|v| (k.clone(), v.to_string()))
+mod rt_common {
+  use super::*;
+  pub fn is_dangerous_env_key(key: &str) -> bool {
+    let t = key.trim();
+    if key.bytes().any(|b| b == b'=' || b == 0) || t.is_empty() {
+      return true;
+    }
+    let tb = t.as_bytes();
+    let (mut buf, n) = ([0u8; 32], tb.len().min(32));
+    buf[..n].iter_mut().zip(&tb[..n]).for_each(|(d, s)| *d = s.to_ascii_uppercase());
+    let up = &buf[..n];
+    let prefix_match = match up[0] {
+      b'L' => up.starts_with(b"LD_"),
+      b'D' => up.starts_with(b"DYLD_"),
+      b'R' => up.starts_with(b"RUSTC") || up.starts_with(b"RUSTDOC"),
+      b'C' => {
+        const CARGO_PFX: &[&[u8]] = &[b"BUILD_", b"TARGET_", b"ENV_", b"REGISTRIES_", b"HTTP_", b"NET_", b"ALIAS_", b"PROFILE_", b"UNSTABLE_", b"CONFIG_", b"INSTALL_"];
+        up.strip_prefix(b"CARGO_").is_some_and(|r| CARGO_PFX.iter().any(|p| r.starts_with(p)))
       }
-    })
-    .collect()
-}
-#[cfg(feature = "runtime")]
-pub fn format_env_parse_warning(d: &EnvParseDiagnostic) -> String {
-  let loc = d.file.as_deref().map_or_else(|| format!("at line {}", d.line), |f| format!("in {f}:{}", d.line));
-  format!("cordis warning: .env parse issue {loc} ({}): {}", d.kind, d.message)
-}
-#[cfg(feature = "runtime")]
-pub fn report_env_parse_warnings(diagnostics: &[EnvParseDiagnostic]) {
-  for d in diagnostics {
-    eprintln!("{}", format_env_parse_warning(d));
+      _ => false,
+    };
+    if prefix_match {
+      return true;
+    }
+    if tb.len() > 32 || !t.is_ascii() {
+      return false;
+    }
+    const EXACT: &[&[u8]] = &[
+      b"PATH", b"IFS", b"ENV", b"BASH_ENV", b"ZDOTDIR", b"GCONV_PATH", b"LOCPATH", b"HOSTALIASES", b"RESOLV_HOST_CONF", b"TMPDIR", b"WASI_SDK_PATH", b"RUSTFLAGS", b"RUSTUP_TOOLCHAIN", b"CARGO",
+      b"CARGO_ENCODED_RUSTFLAGS", b"CARGO_HOME", b"SSL_CERT_FILE", b"SSL_CERT_DIR", b"CURL_CA_BUNDLE", b"REQUESTS_CA_BUNDLE", b"NODE_EXTRA_CA_CERTS", b"PYTHONPATH", b"PYTHONSTARTUP",
+      b"PYTHONUSERBASE", b"NODE_OPTIONS", b"NODE_PATH", b"GOFLAGS", b"GOENV", b"GOPATH", b"GOCACHE", b"CC", b"CXX",
+    ];
+    EXACT.contains(&up)
+  }
+  pub fn extra_env_pairs(loaded: &LoadedEnv) -> Vec<(String, String)> {
+    loaded
+      .file_keys
+      .iter()
+      .filter_map(|k| {
+        if is_dangerous_env_key(k) {
+          eprintln!("cordis warning: ignoring dangerous .env key `{k}`");
+          None
+        } else {
+          loaded.env.get(k).map(|v| (k.clone(), v.to_string()))
+        }
+      })
+      .collect()
+  }
+  fns! {
+    pub fn format_env_parse_warning(d: &EnvParseDiagnostic) -> String { let loc = d.file.as_deref().map_or_else(|| format!("at line {}", d.line), |f| format!("in {f}:{}", d.line)); format!("cordis warning: .env parse issue {loc} ({}): {}", d.kind, d.message) }
+    pub fn report_env_parse_warnings(diagnostics: &[EnvParseDiagnostic]) { diagnostics.iter().for_each(|d| eprintln!("{}", format_env_parse_warning(d))); }
   }
 }
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-fn build_env_config(opts: &EnvLoadOptions) -> EnvConfig {
-  EnvConfig { mode: opts.mode.clone(), env_file_path: opts.env_files.clone(), ..EnvConfig::default() }
-}
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-fn resolve_env_base_dir(config_path: &str) -> std::path::PathBuf {
-  cordis_fs::non_empty_parent(std::path::Path::new(config_path)).map_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")), std::path::Path::to_path_buf)
-}
+#[cfg(feature = "runtime")]
+pub use rt_common::*;
