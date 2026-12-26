@@ -2429,3 +2429,81 @@ fn http_config_resolve_overrides_validation_merge_and_serialization() {
     assert_eq!(json_rt, merged);
   }
 }
+
+#[test]
+fn tls_version_bounds_validation_digest_cache_isolation_and_postcard() {
+  use cordis_http::{HttpTlsConfig, TlsVersion};
+
+  assert!(TlsVersion::Tls12 < TlsVersion::Tls13);
+  let base = HttpTlsConfig::new();
+  assert_eq!((base.min_tls_version(), base.max_tls_version()), (None, None));
+
+  // Builder getters, Option/value ergonomics, and digest invalidation
+  let d_base = base.digest();
+  let min13 = base.clone().with_min_tls_version(TlsVersion::Tls13);
+  let max12 = base.clone().with_max_tls_version(Some(TlsVersion::Tls12));
+  let both = base.clone().with_min_tls_version(TlsVersion::Tls12).with_max_tls_version(TlsVersion::Tls13);
+  assert_eq!((min13.min_tls_version(), min13.max_tls_version()), (Some(TlsVersion::Tls13), None));
+  assert_eq!((max12.min_tls_version(), max12.max_tls_version()), (None, Some(TlsVersion::Tls12)));
+  assert_eq!((both.min_tls_version(), both.max_tls_version()), (Some(TlsVersion::Tls12), Some(TlsVersion::Tls13)));
+  assert!(min13.digest() != d_base && max12.digest() != d_base && both.digest() != d_base);
+  assert!(min13.digest() != max12.digest() && min13.digest() != both.digest() && max12.digest() != both.digest());
+  assert_eq!(min13.digest(), HttpTlsConfig::new().with_min_tls_version(TlsVersion::Tls13).digest());
+  assert_eq!(max12.digest(), HttpTlsConfig::new().with_max_tls_version(TlsVersion::Tls12).digest());
+  assert_eq!(min13.clone().with_min_tls_version(None).digest(), d_base);
+
+  // Validation rejects inverted bounds and require_pq_kex + max_tls_version(Tls12) on all targets
+  let inverted = HttpTlsConfig::new().with_min_tls_version(TlsVersion::Tls13).with_max_tls_version(TlsVersion::Tls12);
+  let pq_tls12 = HttpTlsConfig::new().with_require_pq_kex(true).with_max_tls_version(TlsVersion::Tls12);
+  let pq_tls12_bounded = HttpTlsConfig::new().with_require_pq_kex(true).with_min_tls_version(TlsVersion::Tls12).with_max_tls_version(TlsVersion::Tls12);
+  for bad in [&inverted, &pq_tls12, &pq_tls12_bounded] {
+    let err = validate_http_config(&HttpConfig::new().with_tls(bad.clone())).unwrap_err();
+    assert_eq!(err.path, "tls");
+  }
+
+  // Postcard round-trip serialization
+  for v in [TlsVersion::Tls12, TlsVersion::Tls13] {
+    assert_eq!(from_postcard_bytes::<TlsVersion>(&to_postcard_bytes(&v).unwrap()).unwrap(), v);
+  }
+  for cfg in [&base, &min13, &max12, &both] {
+    let dec: HttpTlsConfig = from_postcard_bytes(&to_postcard_bytes(cfg).unwrap()).unwrap();
+    assert_eq!((&dec, dec.digest()), (cfg, cfg.digest()));
+    let http_cfg = HttpConfig::new().with_tls(cfg.clone());
+    assert_eq!(from_postcard_bytes::<HttpConfig>(&to_postcard_bytes(&http_cfg).unwrap()).unwrap(), http_cfg);
+  }
+
+  #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+  {
+    use cordis_http::build_rustls_client_config;
+    let _tls_guard = tls_cache_read_guard_blocking();
+
+    // Valid combinations pass validation
+    for ok in [
+      &base,
+      &min13,
+      &max12,
+      &both,
+      &HttpTlsConfig::new().with_min_tls_version(TlsVersion::Tls12).with_max_tls_version(TlsVersion::Tls12),
+      &HttpTlsConfig::new().with_min_tls_version(TlsVersion::Tls13).with_max_tls_version(TlsVersion::Tls13),
+      &HttpTlsConfig::new().with_require_pq_kex(true).with_min_tls_version(TlsVersion::Tls13),
+    ] {
+      validate_http_config(&HttpConfig::new().with_tls(ok.clone())).unwrap();
+    }
+
+    // Direct rustls builder and cache reject invalid bounds with ConfigError
+    for bad in [&inverted, &pq_tls12, &pq_tls12_bounded] {
+      assert_eq!(build_rustls_client_config(bad, vec![b"http/1.1".to_vec()]).unwrap_err().code(), Some(HttpErrorCode::ConfigError));
+      assert_eq!(cached_http_rustls_client_config(bad).unwrap_err().code(), Some(HttpErrorCode::ConfigError));
+    }
+
+    // Cache isolation across distinct version bounds
+    let c_base = cached_http_rustls_client_config(&base.clone().with_session_cache_capacity(611)).unwrap();
+    let c_min13 = cached_http_rustls_client_config(&min13.clone().with_session_cache_capacity(611)).unwrap();
+    let c_max12 = cached_http_rustls_client_config(&max12.clone().with_session_cache_capacity(611)).unwrap();
+    let c_both = cached_http_rustls_client_config(&both.clone().with_session_cache_capacity(611)).unwrap();
+    let c_min13_again = cached_http_rustls_client_config(&HttpTlsConfig::new().with_session_cache_capacity(611).with_min_tls_version(TlsVersion::Tls13)).unwrap();
+    assert!(Arc::ptr_eq(&c_min13, &c_min13_again));
+    assert!(!Arc::ptr_eq(&c_base, &c_min13) && !Arc::ptr_eq(&c_base, &c_max12) && !Arc::ptr_eq(&c_base, &c_both));
+    assert!(!Arc::ptr_eq(&c_min13, &c_max12) && !Arc::ptr_eq(&c_min13, &c_both) && !Arc::ptr_eq(&c_max12, &c_both));
+  }
+}

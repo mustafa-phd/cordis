@@ -4,6 +4,12 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_TLS_SESSION_CACHE_CAPACITY: usize = 256;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum TlsVersion {
+  Tls12,
+  Tls13,
+}
+
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ClientIdentity {
   Pem { cert_chain_pem: Vec<u8>, private_key_pem: Vec<u8> },
@@ -60,6 +66,10 @@ pub struct HttpTlsConfig {
   use_webpki_roots: bool,
   session_cache_capacity: usize,
   client_identity: Option<ClientIdentity>,
+  #[serde(default)]
+  min_tls_version: Option<TlsVersion>,
+  #[serde(default)]
+  max_tls_version: Option<TlsVersion>,
   #[serde(skip)]
   cached_digest: DigestCache,
 }
@@ -72,23 +82,39 @@ impl Default for HttpTlsConfig {
       use_webpki_roots: true,
       session_cache_capacity: DEFAULT_TLS_SESSION_CACHE_CAPACITY,
       client_identity: None,
+      min_tls_version: None,
+      max_tls_version: None,
       cached_digest: DigestCache::default(),
     }
   }
 }
 macro_rules! tls_accessors {
-  (copy: [$($cf:ident: $ct:ty => $cw:ident),*]; slice: [$($sf:ident => $sw:ident),*]) => {
+  (copy: [$($cf:ident: $ct:ty => $cw:ident),*]; opt: [$($of:ident: $ot:ty => $ow:ident),*]; slice: [$($sf:ident => $sw:ident),*]) => {
     $(pub fn $cf(&self) -> $ct { self.$cf } pub fn $cw(mut self, v: $ct) -> Self { self.$cf = v; self.cached_digest = DigestCache::default(); self })*
+    $(pub fn $of(&self) -> Option<$ot> { self.$of } pub fn $ow(mut self, v: impl Into<Option<$ot>>) -> Self { self.$of = v.into(); self.cached_digest = DigestCache::default(); self })*
     $(pub fn $sf(&self) -> &[Vec<u8>] { &self.$sf } pub fn $sw(mut self, v: impl Into<Vec<u8>>) -> Self { self.$sf.push(v.into()); self.cached_digest = DigestCache::default(); self })*
   };
 }
 impl HttpTlsConfig {
   tls_accessors!(
     copy: [require_pq_kex: bool => with_require_pq_kex, use_webpki_roots: bool => with_webpki_roots, session_cache_capacity: usize => with_session_cache_capacity];
+    opt: [min_tls_version: TlsVersion => with_min_tls_version, max_tls_version: TlsVersion => with_max_tls_version];
     slice: [custom_ca_certs_pem => with_custom_ca_pem, custom_ca_certs_der => with_custom_ca_der]
   );
   pub fn new() -> Self {
     Self::default()
+  }
+
+  pub(crate) fn validate_version_bounds(&self) -> Result<(), &'static str> {
+    if let (Some(min), Some(max)) = (self.min_tls_version, self.max_tls_version)
+      && min > max
+    {
+      return Err("min_tls_version must not exceed max_tls_version");
+    }
+    if self.require_pq_kex && self.max_tls_version == Some(TlsVersion::Tls12) {
+      return Err("require_pq_kex requires TLS 1.3 and cannot be combined with max_tls_version Tls12");
+    }
+    Ok(())
   }
 
   pub fn digest(&self) -> [u8; 32] {
@@ -132,7 +158,7 @@ mod native {
   use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
   use rustls::{ClientConfig, NamedGroup, RootCertStore};
 
-  use super::{ClientIdentity, HttpTlsConfig};
+  use super::{ClientIdentity, HttpTlsConfig, TlsVersion};
   use crate::error::HttpError;
 
   pub const DEFAULT_VALIDATED_TLS_CACHE_CAPACITY: usize = 64;
@@ -207,7 +233,20 @@ mod native {
     }
     Ok((built, dig))
   }
+  fn resolve_protocol_versions(tls: &HttpTlsConfig) -> Result<&'static [&'static rustls::SupportedProtocolVersion], HttpError> {
+    static TLS13_ONLY: [&rustls::SupportedProtocolVersion; 1] = [&rustls::version::TLS13];
+    static TLS12_ONLY: [&rustls::SupportedProtocolVersion; 1] = [&rustls::version::TLS12];
+    static TLS12_AND_13: [&rustls::SupportedProtocolVersion; 2] = [&rustls::version::TLS13, &rustls::version::TLS12];
+    tls.validate_version_bounds().map_err(HttpError::config_error)?;
+    Ok(match (tls.min_tls_version, tls.max_tls_version) {
+      (Some(TlsVersion::Tls13), _) => &TLS13_ONLY,
+      (_, Some(TlsVersion::Tls12)) => &TLS12_ONLY,
+      _ => &TLS12_AND_13,
+    })
+  }
+
   pub fn build_rustls_client_config(tls: &HttpTlsConfig, alpn: Vec<Vec<u8>>) -> Result<Arc<RustlsClientConfig>, HttpError> {
+    let versions = resolve_protocol_versions(tls)?;
     let ce = |m: &str, e: &dyn std::fmt::Display| HttpError::config_error(format!("{m}: {e}"));
     let roots = if tls.use_webpki_roots && tls.custom_ca_certs_pem.is_empty() && tls.custom_ca_certs_der.is_empty() {
       Arc::clone(webpki_roots())
@@ -223,7 +262,7 @@ mod native {
       }
       Arc::new(r)
     };
-    let b = ClientConfig::builder_with_provider(pq_crypto_provider(tls.require_pq_kex)).with_safe_default_protocol_versions().map_err(|e| ce("TLS protocol error", &e))?.with_root_certificates(roots);
+    let b = ClientConfig::builder_with_provider(pq_crypto_provider(tls.require_pq_kex)).with_protocol_versions(versions).map_err(|e| ce("TLS protocol error", &e))?.with_root_certificates(roots);
     let mut cfg = match &tls.client_identity {
       Some(id) => {
         let (c, k) = match id {

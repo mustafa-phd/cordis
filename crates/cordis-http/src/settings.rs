@@ -405,6 +405,7 @@ impl RequestConfig {
   }
 }
 pub(crate) fn validate_tls(tls: &HttpTlsConfig) -> Result<(), ConfigValidationError> {
+  tls.validate_version_bounds().map_err(|m| ConfigValidationError { path: "tls".into(), message: m.into() })?;
   if let Some(id) = tls.client_identity() {
     let empty = match id {
       ClientIdentity::Pem { cert_chain_pem: c, private_key_pem: k } => c.is_empty() || k.is_empty(),
