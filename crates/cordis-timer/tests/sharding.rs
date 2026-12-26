@@ -271,3 +271,33 @@ async fn inline_oneshot_ready_and_pending_future_dispatch_across_shards() {
   dispose_all(ctxs).await;
   root.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_named_schedule_vs_prune_if_idle_no_deadlock() {
+  let (root, timer) = (Context::new(), TimerService);
+  let ctxs = make_children(&root, 8).await;
+  let barrier = Arc::new(Barrier::new(ctxs.len()));
+  let joins: Vec<_> = ctxs
+    .iter()
+    .enumerate()
+    .map(|(task_idx, ctx)| {
+      let (ctx, b) = (ctx.clone(), Arc::clone(&barrier));
+      tokio::spawn(async move {
+        b.wait().await;
+        for iter in 0..250usize {
+          let name = format!("prune-race-{task_idx}-{}", iter % 4);
+          let h = timer.schedule_in(&ctx, TimerSchedule::After(Duration::from_secs(60)), JobOptions::new().with_name(name), || async {}).unwrap();
+          h.cancel();
+          assert!(h.is_cancelled());
+        }
+      })
+    })
+    .collect();
+  for j in joins {
+    j.await.unwrap();
+  }
+  assert!(timer.wait_idle(Some(Duration::from_secs(2))).await);
+  assert!(timer.jobs().is_empty(), "all cancelled named timers must be evicted");
+  dispose_all(ctxs).await;
+  root.fiber().dispose().await.unwrap();
+}
