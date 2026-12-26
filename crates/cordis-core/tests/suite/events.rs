@@ -6713,3 +6713,104 @@ async fn wave7_event_stream_policies_drop_abort_fiber_and_close() {
   assert_eq!(s_close.next().await, Some(55));
   assert_eq!(s_close.next().await, None);
 }
+
+#[tokio::test]
+async fn emit_async_delivers_to_async_wildcards_and_streams_alongside_exact_listener() {
+  use futures_util::StreamExt;
+  struct FastAsyncWildEv;
+  impl EventKey for FastAsyncWildEv {
+    const NAME: &'static str = "order/created";
+    type Payload = i32;
+    type Output = ();
+    type Mode = AsyncMode;
+  }
+
+  let root = Context::new();
+  let exact_hits = Arc::new(AtomicUsize::new(0));
+  let any_hits = Arc::new(AtomicUsize::new(0));
+  let pat_hits = Arc::new(AtomicUsize::new(0));
+
+  // Register an exact unscoped on_async listener first so the shard snapshot populates FastAsync.
+  let e = exact_hits.clone();
+  let _d_exact = root
+    .on_async_default::<FastAsyncWildEv, _, _>(move |p| {
+      let e = e.clone();
+      async move {
+        e.fetch_add(*p as usize, Ordering::SeqCst);
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  // Warm the exact fast path before registering any async wildcards (zero sync wildcards).
+  root.emit_async::<FastAsyncWildEv>(Arc::new(1)).await.unwrap();
+  assert_eq!(exact_hits.load(Ordering::SeqCst), 1);
+
+  // Register on_any_async, on_pattern_async, and stream_any with zero sync wildcards.
+  let a = any_hits.clone();
+  let d_any = root
+    .on_any_async_default(move |ev| {
+      let a = a.clone();
+      async move {
+        if ev.name == FastAsyncWildEv::NAME {
+          a.fetch_add(*ev.downcast_payload::<i32>().unwrap() as usize, Ordering::SeqCst);
+        }
+        Ok(())
+      }
+    })
+    .unwrap();
+  let p_hits = pat_hits.clone();
+  let d_pat = root
+    .on_pattern_async_default("order/*", move |ev| {
+      let p_hits = p_hits.clone();
+      async move {
+        if ev.name == FastAsyncWildEv::NAME {
+          p_hits.fetch_add(*ev.downcast_payload::<i32>().unwrap() as usize, Ordering::SeqCst);
+        }
+        Ok(())
+      }
+    })
+    .unwrap();
+  let mut s_any = root.stream_any_default().unwrap();
+
+  root.emit_async::<FastAsyncWildEv>(Arc::new(10)).await.unwrap();
+  assert_eq!(exact_hits.load(Ordering::SeqCst), 11);
+  assert_eq!(any_hits.load(Ordering::SeqCst), 10);
+  assert_eq!(pat_hits.load(Ordering::SeqCst), 10);
+  let streamed = s_any.next().await.unwrap();
+  assert_eq!(streamed.name, FastAsyncWildEv::NAME);
+  assert_eq!(streamed.downcast_payload::<i32>(), Some(&10));
+
+  // Dispose async wildcards incrementally and verify remaining ones still receive events.
+  d_any.dispose().await.unwrap();
+  root.emit_async::<FastAsyncWildEv>(Arc::new(5)).await.unwrap();
+  assert_eq!(exact_hits.load(Ordering::SeqCst), 16);
+  assert_eq!(any_hits.load(Ordering::SeqCst), 10);
+  assert_eq!(pat_hits.load(Ordering::SeqCst), 15);
+  assert_eq!(s_any.next().await.unwrap().downcast_payload::<i32>(), Some(&5));
+
+  // Disposing the last async wildcards restores the exact fast path.
+  d_pat.dispose().await.unwrap();
+  s_any.close();
+  root.emit_async::<FastAsyncWildEv>(Arc::new(7)).await.unwrap();
+  assert_eq!(exact_hits.load(Ordering::SeqCst), 23);
+  assert_eq!(any_hits.load(Ordering::SeqCst), 10);
+  assert_eq!(pat_hits.load(Ordering::SeqCst), 15);
+
+  // Re-registering an async wildcard after returning to fast path works again.
+  let a2 = any_hits.clone();
+  let _d_any2 = root
+    .on_any_async_default(move |ev| {
+      let a2 = a2.clone();
+      async move {
+        if ev.name == FastAsyncWildEv::NAME {
+          a2.fetch_add(*ev.downcast_payload::<i32>().unwrap() as usize, Ordering::SeqCst);
+        }
+        Ok(())
+      }
+    })
+    .unwrap();
+  root.emit_async::<FastAsyncWildEv>(Arc::new(3)).await.unwrap();
+  assert_eq!(exact_hits.load(Ordering::SeqCst), 26);
+  assert_eq!(any_hits.load(Ordering::SeqCst), 13);
+}

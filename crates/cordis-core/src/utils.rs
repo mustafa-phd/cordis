@@ -429,12 +429,16 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     self.tombstones = 0;
   }
   #[inline]
-  fn ensure_slot_capacity(&mut self) {
+  fn ensure_slot_capacity(&mut self) -> bool {
     if self.slots.is_empty() {
       self.rehash((self.cap.min(64) * 2).max(8));
+      true
     } else if (self.len + self.tombstones + 1) * 4 >= self.slots.len() * 3 {
       let target = if (self.len + 1) * 2 >= self.slots.len() { self.slots.len() * 2 } else { self.slots.len() };
       self.rehash(target);
+      true
+    } else {
+      false
     }
   }
   #[inline]
@@ -544,8 +548,9 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
       node.key = Some(k);
       let evicted = node.val.replace(v);
       self.move_to_back(idx);
-      self.ensure_slot_capacity();
-      self.insert_slot(idx, hash);
+      if !self.ensure_slot_capacity() {
+        self.insert_slot(idx, hash);
+      }
       return evicted;
     }
     self.ensure_slot_capacity();
