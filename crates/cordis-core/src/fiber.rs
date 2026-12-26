@@ -1408,28 +1408,6 @@ impl Fiber {
         }
         return Ok(());
       }
-      let inline = {
-        let mut d = write(&self.inner.data);
-        if d.state == FiberState::Disposed {
-          return Ok(());
-        }
-        if !d.driver_active && !d.disposed {
-          (d.disposed, d.needs_restart, d.needs_reeval, d.driver_active) = (true, false, false, true);
-          d.requested += 1;
-          let parent_disp = d.parent_disposer.take();
-          let was_ready = self.set_state_locked(&mut d, FiberState::Unloading);
-          Some((parent_disp, was_ready))
-        } else {
-          None
-        }
-      };
-      if let Some((parent_disp, was_ready)) = inline {
-        let _ = parent_disp.map(|pd| pd.entry.detach_from_owner());
-        let res = self.cleanup_effects_and_deps(was_ready).await;
-        self.report_if_err(res);
-        self.complete_disposed(true);
-        return Ok(());
-      }
       let _ = write(&self.inner.data).parent_disposer.take().map(|d| d.entry.detach_from_owner());
       self.mark_disposed_and_cleanup().await;
       if self.state() != FiberState::Disposed && !in_active_apply(&self) {
