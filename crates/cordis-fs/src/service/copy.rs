@@ -1,8 +1,8 @@
-use super::{Fs, Mount, WriteSource, conf_root, op_ctx, redact_err_any, resolve_parent_popping, resolve_policy_url_with, resolve_target_with};
+use super::{Fs, Mount, WriteSource, conf_root, join_child_url, op_ctx, redact_err_any, resolve_parent_popping, resolve_policy_url_with, resolve_target_with, strip_trailing_slash};
 use crate::{
   ByteStream, CopyOptions, EntryType, FileTimes, FsError, FsErrorCode, FsPermissionSet, FsResult, GlobMatcher, OpContext, PathInput, RemoveOptions, Stats, WriteOptions,
   error::{ensure, fserr, inv_path},
-  path::{ensure_trailing_slash, join_child_url, strip_trailing_slash},
+  path::ensure_trailing_slash,
 };
 use futures_util::StreamExt;
 use std::{

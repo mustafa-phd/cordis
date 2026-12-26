@@ -9,12 +9,14 @@ use super::{
 };
 use crate::{
   BoxFuture, ByteStream, CopyOptions, DirEntry, EntryType, FileHandle, FsError, FsErrorCode, FsPolicy, FsResult, GlobMatcher, MAX_READ_AT_LEN, OpenedBody, ResolveAndOpenResult, ResolveAndStatResult,
-  Stats, WalkEntry, WalkOptions, WriteOptions,
+  StatFs, Stats, WalkEntry, WalkOptions, WriteOptions,
   error::{ensure, fserr},
-  path::FastHashMap,
-  service::{SyncSymTarget, SyncWalkBackend, WalkCore},
+  service::{WalkBackend, WalkDriver},
 };
-use cordis_core::lock::{lock as lock_mutex, read as lock_read, write as lock_write};
+use cordis_core::{
+  FastMap as FastHashMap,
+  lock::{lock as lock_mutex, read as lock_read, write as lock_write},
+};
 use futures_util::{StreamExt, future, pin_mut, stream};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -169,6 +171,29 @@ pub(super) fn stat_sync(path: &Path, root: Option<&Path>, cache: Option<&RootCac
   let mut target = Target::open(path, root, cache, url, Op::Other, false, false)?;
   let st = target.run_io(fl, trail, url, Op::Other, false, |t| t.stat_raw(fl))?;
   ensure_dir_stats(&st, trail, url).map(|()| st)
+}
+
+#[cfg(unix)]
+pub(super) fn statfs_sync(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, trail: bool, url: &Url) -> FsResult<StatFs> {
+  let sv = if let Some(rp) = root {
+    let conf = ConfinedRoot::open(rp, cache, url, Op::Other, false)?;
+    let resolved = conf.resolve_path_buf(path, url, false)?;
+    stat_sync(&resolved, Some(rp), cache, true, trail, url)?;
+    rustix::fs::statvfs(&resolved).map_err(|e| err_for(true, io::Error::from(e), url, Op::Other))?
+  } else {
+    if trail {
+      let m = std::fs::metadata(path).map_err(|e| io_err(e, url, Op::Other))?;
+      ensure(m.is_dir(), || not_dir(url))?;
+    }
+    rustix::fs::statvfs(path).map_err(|e| io_err(io::Error::from(e), url, Op::Other))?
+  };
+  let bsize = if sv.f_frsize > 0 { sv.f_frsize } else { sv.f_bsize };
+  Ok(StatFs { fs_type: 0, bsize, blocks: sv.f_blocks, bfree: sv.f_bfree, bavail: sv.f_bavail, files: sv.f_files, ffree: sv.f_ffree })
+}
+
+#[cfg(not(unix))]
+pub(super) fn statfs_sync(_path: &Path, _root: Option<&Path>, _cache: Option<&RootCache>, _trail: bool, url: &Url) -> FsResult<StatFs> {
+  Err(FsError::not_supported(Some(url.clone()), "provider does not support statfs()"))
 }
 
 pub(super) fn unlink_if_inode(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, dev_ino: (u64, u64), url: &Url) {
@@ -1079,62 +1104,86 @@ enum WalkRoot {
 }
 
 pub(super) struct LocalWalkState {
-  root_url: Url,
-  root: WalkRoot,
-  core: WalkCore<(PathBuf, Url)>,
+  driver: WalkDriver<PathBuf>,
+  backend: LocalWalkBackend,
 }
 
-struct LocalWalkBackend<'a> {
-  root: &'a WalkRoot,
-  root_url: &'a Url,
+struct LocalWalkBackend {
+  root: WalkRoot,
+  root_url: Url,
 }
-impl SyncWalkBackend for LocalWalkBackend<'_> {
+impl WalkBackend for LocalWalkBackend {
   type Path = PathBuf;
   fn join_path(parent: &PathBuf, name: &str) -> PathBuf {
     parent.join(name)
   }
-  fn read_dir(&mut self, dir: &PathBuf) -> FsResult<Option<Vec<DirEntry>>> {
-    let mut entries = Vec::new();
-    macro_rules! collect_entries {
-      ($iter:expr, $conf:expr) => {
-        for raw in $iter {
-          let ent = raw.map_err(|e| err_for($conf, e, self.root_url, Op::Other))?;
-          let ft = ent.file_type().map_err(|e| err_for($conf, e, self.root_url, Op::Other))?;
-          entries.push(DirEntry { name: decode_os(&ent.file_name(), self.root_url)?, entry_type: entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink()) });
-        }
+  fn init(&mut self, root_url: &Url, follow_symlinks: bool, same_fs: bool) -> impl Future<Output = FsResult<Option<(PathBuf, Option<u64>, Option<Url>)>>> {
+    std::future::ready((|| {
+      let WalkRoot::Uninit { root_path, roots } = std::mem::replace(&mut self.root, WalkRoot::Unconfined) else {
+        return Ok(None);
       };
-    }
-    match self.root {
-      WalkRoot::Confined { vd } => match if dir.as_os_str().is_empty() { vd.dir.entries() } else { vd.dir.read_dir(dir) } {
-        Ok(iter) => collect_entries!(iter, true),
-        Err(e) => {
-          let fe = err_for(true, e, self.root_url, Op::Other);
-          return if fe.code == FsErrorCode::InterceptDenied { Ok(None) } else { Err(fe) };
-        }
-      },
-      WalkRoot::Unconfined => collect_entries!(std::fs::read_dir(dir).map_err(|e| io_err(e, self.root_url, Op::Other))?, false),
-      WalkRoot::Uninit { .. } => return Ok(None),
-    }
-    Ok(Some(entries))
+      let (p, _) = to_path_cow(root_url)?;
+      let entry = to_entry(&p).into_owned();
+      if let Some(rp) = root_path {
+        let vd = get_or_open_root(Some(&roots), &rp, root_url, Op::Other)?;
+        let start_rel = clean_rel(&rp, &entry, root_url)?;
+        let resolved_rel = if start_rel.as_os_str().is_empty() { PathBuf::new() } else { vd.resolve_rel(&start_rel, true, root_url, false)?.0 };
+        let dev = same_fs.then(|| cap_meta(&vd.dir, &resolved_rel, true).ok().and_then(|m| cap_to_stats(&m).dev)).flatten();
+        let canon = follow_symlinks.then(|| vd.join_canon_url(&resolved_rel, true, root_url)).transpose()?;
+        self.root = WalkRoot::Confined { vd };
+        Ok(Some((resolved_rel, dev, canon)))
+      } else {
+        let dev = same_fs.then(|| std::fs::metadata(&entry).ok().and_then(|m| std_to_stats(&m).dev)).flatten();
+        let canon = follow_symlinks.then(|| resolve_realpath_sync(&entry, true, None, None, root_url, false)).transpose()?;
+        self.root = WalkRoot::Unconfined;
+        Ok(Some((entry, dev, canon)))
+      }
+    })())
   }
-  fn stat_opt(&self, path: &PathBuf) -> FsResult<Option<Stats>> {
-    match self.root {
+  fn read_dir(&mut self, dir: &PathBuf, _dir_url: &Url) -> impl Future<Output = FsResult<Option<Vec<DirEntry>>>> {
+    std::future::ready((|| {
+      let mut entries = Vec::new();
+      macro_rules! collect_entries {
+        ($iter:expr, $conf:expr) => {
+          for raw in $iter {
+            let ent = raw.map_err(|e| err_for($conf, e, &self.root_url, Op::Other))?;
+            let ft = ent.file_type().map_err(|e| err_for($conf, e, &self.root_url, Op::Other))?;
+            entries.push(DirEntry { name: decode_os(&ent.file_name(), &self.root_url)?, entry_type: entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink()) });
+          }
+        };
+      }
+      match &self.root {
+        WalkRoot::Confined { vd } => match if dir.as_os_str().is_empty() { vd.dir.entries() } else { vd.dir.read_dir(dir) } {
+          Ok(iter) => collect_entries!(iter, true),
+          Err(e) => {
+            let fe = err_for(true, e, &self.root_url, Op::Other);
+            return if fe.code == FsErrorCode::InterceptDenied { Ok(None) } else { Err(fe) };
+          }
+        },
+        WalkRoot::Unconfined => collect_entries!(std::fs::read_dir(dir).map_err(|e| io_err(e, &self.root_url, Op::Other))?, false),
+        WalkRoot::Uninit { .. } => return Ok(None),
+      }
+      Ok(Some(entries))
+    })())
+  }
+  fn stat_opt(&self, path: &PathBuf, _url: &Url) -> impl Future<Output = FsResult<Option<Stats>>> {
+    std::future::ready(match &self.root {
       WalkRoot::Confined { vd } => match cap_meta(&vd.dir, path, false) {
         Ok(m) => Ok(Some(cap_to_stats(&m))),
         Err(e) if e.kind() == ErrorKind::NotFound || is_escape_err(&e) => Ok(None),
-        Err(e) => Err(err_for(true, e, self.root_url, Op::Other)),
+        Err(e) => Err(err_for(true, e, &self.root_url, Op::Other)),
       },
       WalkRoot::Unconfined => match std::fs::symlink_metadata(path) {
         Ok(m) => Ok(Some(std_to_stats(&m))),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(io_err(e, self.root_url, Op::Other)),
+        Err(e) => Err(io_err(e, &self.root_url, Op::Other)),
       },
       WalkRoot::Uninit { .. } => Ok(None),
-    }
+    })
   }
-  fn resolve_symlink(&mut self, path: &PathBuf, sym_url: &Url) -> FsResult<Option<SyncSymTarget<PathBuf>>> {
-    match self.root {
-      WalkRoot::Confined { vd } => {
+  fn resolve_symlink(&mut self, path: &PathBuf, sym_url: &Url) -> impl Future<Output = FsResult<Option<(Url, EntryType, PathBuf, Option<Stats>)>>> {
+    std::future::ready(match &self.root {
+      WalkRoot::Confined { vd } => (|| {
         let (rr, _, leaf_meta) = vd.resolve_rel(path, false, sym_url, false)?;
         let m = match leaf_meta {
           Some(m) => m,
@@ -1142,17 +1191,17 @@ impl SyncWalkBackend for LocalWalkBackend<'_> {
         };
         let st = cap_to_stats(&m);
         let canon = vd.join_canon_url(&rr, st.entry_type == EntryType::Directory, sym_url)?;
-        Ok(Some((canon, st.entry_type, rr, st)))
-      }
-      WalkRoot::Unconfined => {
+        Ok(Some((canon, st.entry_type, rr, Some(st))))
+      })(),
+      WalkRoot::Unconfined => (|| {
         let canon = resolve_realpath_sync(path, false, None, None, sym_url, false)?;
         let (cp, _) = to_path_cow(&canon)?;
         let st = std_to_stats(&std::fs::metadata(cp.as_ref()).map_err(|e| io_err(e, sym_url, Op::Other))?);
         let target_path = cp.into_owned();
-        Ok(Some((canon, st.entry_type, target_path, st)))
-      }
+        Ok(Some((canon, st.entry_type, target_path, Some(st))))
+      })(),
       WalkRoot::Uninit { .. } => Ok(None),
-    }
+    })
   }
 }
 
@@ -1160,62 +1209,14 @@ impl LocalWalkState {
   pub(super) fn new(
     root_url: Url, root_path: Option<PathBuf>, roots: Arc<RootCache>, opts: WalkOptions, exclude: Option<GlobMatcher>, matcher: Option<GlobMatcher>, policy: Option<Arc<FsPolicy>>,
   ) -> Self {
-    Self { root_url, root: WalkRoot::Uninit { root_path, roots }, core: WalkCore::new(opts, exclude, matcher, policy) }
-  }
-  fn init(&mut self) -> FsResult<bool> {
-    ensure(self.core.permits_read(&self.root_url), || denied(&self.root_url, format!("policy denied walk() for {}", self.root_url)))?;
-    if self.core.opts.max_depth == Some(0) {
-      return Ok(false);
-    }
-    let WalkRoot::Uninit { root_path, roots } = std::mem::replace(&mut self.root, WalkRoot::Unconfined) else {
-      return Ok(true);
-    };
-    let (p, _) = to_path_cow(&self.root_url)?;
-    let entry = to_entry(&p).into_owned();
-    let (start_path, canon) = if let Some(rp) = root_path {
-      let vd = get_or_open_root(Some(&roots), &rp, &self.root_url, Op::Other)?;
-      let start_rel = clean_rel(&rp, &entry, &self.root_url)?;
-      let resolved_rel = if start_rel.as_os_str().is_empty() { PathBuf::new() } else { vd.resolve_rel(&start_rel, true, &self.root_url, false)?.0 };
-      if self.core.opts.same_file_system {
-        self.core.set_root_dev(cap_meta(&vd.dir, &resolved_rel, true).ok().and_then(|m| cap_to_stats(&m).dev));
-      }
-      let canon = self.core.opts.follow_symlinks.then(|| vd.join_canon_url(&resolved_rel, true, &self.root_url)).transpose()?.and_then(|u| self.core.visit_canon(u));
-      self.root = WalkRoot::Confined { vd };
-      (resolved_rel, canon)
-    } else {
-      if self.core.opts.same_file_system {
-        self.core.set_root_dev(std::fs::metadata(&entry).ok().and_then(|m| std_to_stats(&m).dev));
-      }
-      let canon = self.core.opts.follow_symlinks.then(|| resolve_realpath_sync(&entry, true, None, None, &self.root_url, false)).transpose()?.and_then(|u| self.core.visit_canon(u));
-      self.root = WalkRoot::Unconfined;
-      (entry, canon)
-    };
-    self.core.push_root((start_path, self.root_url.clone()), canon);
-    Ok(true)
-  }
-  fn next_entry_inner(&mut self) -> FsResult<Option<WalkEntry>> {
-    if self.core.check_limit() {
-      return Ok(None);
-    }
-    if matches!(self.root, WalkRoot::Uninit { .. }) {
-      match self.init() {
-        Ok(true) => {}
-        res => {
-          self.core.done = true;
-          res?;
-          return Ok(None);
-        }
-      }
-    }
-    let mut backend = LocalWalkBackend { root: &self.root, root_url: &self.root_url };
-    self.core.next_sync_entry(&mut backend, &self.root_url)
+    Self { driver: WalkDriver::new(root_url.clone(), opts, exclude, matcher, policy), backend: LocalWalkBackend { root: WalkRoot::Uninit { root_path, roots }, root_url } }
   }
 }
 
 pub(super) fn walk_next_batch(mut state: LocalWalkState, _url: &Url) -> FsResult<(VecDeque<FsResult<WalkEntry>>, Option<LocalWalkState>)> {
   let mut batch = VecDeque::with_capacity(WALK_BATCH.min(64));
   while batch.len() < WALK_BATCH {
-    match state.next_entry_inner().transpose() {
+    match state.driver.next_entry_sync(&mut state.backend).transpose() {
       Some(Ok(entry)) => batch.push_back(Ok(entry)),
       Some(Err(err)) => {
         batch.push_back(Err(err));

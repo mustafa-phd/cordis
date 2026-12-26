@@ -1,8 +1,7 @@
-use super::{Fs, decode_utf8_strip_bom};
+use super::{Fs, decode_utf8_strip_bom, decoded_leaf};
 use crate::{
   BoxFuture, ByteStream, FileHandle, FsErrorCode, FsResult, OpenOptions, Stats, VersionedText, WriteOptions, WriteResult, collect_stream,
   error::{ensure, fserr, inv_path},
-  path::{decoded_leaf, impl_from},
 };
 use cordis_core::lock::{read, write};
 use std::{
@@ -105,13 +104,31 @@ pub enum WriteSource {
   Bytes(Vec<u8>),
   Stream(ByteStream),
 }
-impl_from!(WriteSource =>
-  Vec<u8>: |b| Self::Bytes(b),
-  &[u8]: |b| Self::Bytes(b.to_vec()),
-  String: |t| Self::Bytes(t.into_bytes()),
-  &str: |t| Self::Bytes(t.as_bytes().to_vec()),
-  ByteStream: |s| Self::Stream(s),
-);
+impl From<Vec<u8>> for WriteSource {
+  fn from(b: Vec<u8>) -> Self {
+    Self::Bytes(b)
+  }
+}
+impl From<&[u8]> for WriteSource {
+  fn from(b: &[u8]) -> Self {
+    Self::Bytes(b.to_vec())
+  }
+}
+impl From<String> for WriteSource {
+  fn from(t: String) -> Self {
+    Self::Bytes(t.into_bytes())
+  }
+}
+impl From<&str> for WriteSource {
+  fn from(t: &str) -> Self {
+    Self::Bytes(t.as_bytes().to_vec())
+  }
+}
+impl From<ByteStream> for WriteSource {
+  fn from(s: ByteStream) -> Self {
+    Self::Stream(s)
+  }
+}
 #[derive(Clone)]
 pub struct FileRef {
   fs: Fs,

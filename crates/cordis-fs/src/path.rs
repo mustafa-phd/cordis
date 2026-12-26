@@ -1,4 +1,4 @@
-use crate::error::{FsError, FsResult, ensure, inv_path, not_sup};
+use crate::error::{FsError, FsResult, ensure, inv_path};
 pub use cordis_core::FastBuildHasher;
 use cordis_integrity::codec::hex_nibble;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
@@ -13,13 +13,6 @@ use std::{
 };
 use url::Url;
 
-pub(crate) type FastHashMap<K, V> = cordis_core::FastMap<K, V>;
-pub(crate) type FastHashSet<T> = cordis_core::FastSet<T>;
-
-const ATOMIC_TEMP_ATTEMPTS: usize = 16;
-const ATOMIC_RENAME_RETRIES: usize = 10;
-#[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
-pub(crate) const MAX_LINKS: usize = 40;
 const NAME_ENCODE_SET: &AsciiSet = &CONTROLS.remove(0x7F).add(b' ').add(b'%').add(b'?').add(b'#').add(b'\\');
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -28,9 +21,8 @@ macro_rules! impl_from {
     $( impl From<$from> for $target { fn from($v: $from) -> Self { $body } } )+
   };
 }
-pub(crate) use impl_from;
 
-pub(crate) fn with_stack_str<R>(parts: &[&str], f: impl FnOnce(&str) -> R) -> R {
+fn with_stack_str<R>(parts: &[&str], f: impl FnOnce(&str) -> R) -> R {
   let total: usize = parts.iter().map(|p| p.len()).sum();
   if total <= 512 {
     let mut buf = [0u8; 512];
@@ -49,13 +41,10 @@ pub(crate) fn with_stack_str<R>(parts: &[&str], f: impl FnOnce(&str) -> R) -> R 
   }
   f(&s)
 }
-pub(crate) fn clone_url_with_path(base: &Url, parts: &[&str]) -> Url {
+fn clone_url_with_path(base: &Url, parts: &[&str]) -> Url {
   let mut out = base.clone();
   with_stack_str(parts, |p| out.set_path(p));
   out
-}
-pub(crate) fn is_dir_url(u: &Url) -> bool {
-  is_hierarchical(u) && u.path().ends_with('/')
 }
 pub(crate) fn ensure_trailing_slash(url: &mut Url) {
   if !url.path().ends_with('/') {
@@ -66,62 +55,10 @@ pub(crate) fn ensure_trailing_slash(url: &mut Url) {
     }
   }
 }
-pub(crate) fn strip_trailing_slash(url: &Url) -> Url {
-  if is_trailing_dir(url) {
-    let mut u = url.clone();
-    u.set_path(url.path().trim_end_matches('/'));
-    u
-  } else {
-    url.clone()
-  }
-}
-pub(crate) fn strip_to_dir(url: &mut Url) {
+fn strip_to_dir(url: &mut Url) {
   url.set_query(None);
   url.set_fragment(None);
   ensure_trailing_slash(url);
-}
-fn rename_retry_delay_ms(attempt: usize) -> u64 {
-  20 * (attempt as u64 + 1)
-}
-#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
-fn retry_sync<T, E>(attempts: usize, mut f: impl FnMut() -> Result<T, (E, bool)>, mut on_retry: impl FnMut(usize)) -> Result<T, E> {
-  for a in 0..attempts {
-    match f() {
-      Ok(v) => return Ok(v),
-      Err((_, true)) if a + 1 < attempts => on_retry(a),
-      Err((e, _)) => return Err(e),
-    }
-  }
-  unreachable!()
-}
-async fn retry_async<T, E, Fut, W, WFut>(attempts: usize, mut f: impl FnMut() -> Fut, mut on_retry: W) -> Result<T, E>
-where
-  Fut: std::future::Future<Output = Result<T, (E, bool)>>,
-  W: FnMut(usize) -> WFut,
-  WFut: std::future::Future<Output = ()>,
-{
-  for a in 0..attempts {
-    match f().await {
-      Ok(v) => return Ok(v),
-      Err((_, true)) if a + 1 < attempts => on_retry(a).await,
-      Err((e, _)) => return Err(e),
-    }
-  }
-  unreachable!()
-}
-#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
-pub(crate) fn retry_temp_alloc<T, E>(f: impl FnMut() -> Result<T, (E, bool)>) -> Result<T, E> {
-  retry_sync(ATOMIC_TEMP_ATTEMPTS, f, |_| {})
-}
-#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
-pub(crate) fn retry_on_busy<T, E>(f: impl FnMut() -> Result<T, (E, bool)>, mut wait: impl FnMut(u64)) -> Result<T, E> {
-  retry_sync(ATOMIC_RENAME_RETRIES + 1, f, |r| wait(rename_retry_delay_ms(r)))
-}
-pub(crate) async fn retry_temp_alloc_async<T, E, Fut: std::future::Future<Output = Result<T, (E, bool)>>>(f: impl FnMut() -> Fut) -> Result<T, E> {
-  retry_async(ATOMIC_TEMP_ATTEMPTS, f, |_| std::future::ready(())).await
-}
-pub(crate) async fn retry_on_busy_async<T, E, Fut: std::future::Future<Output = Result<T, (E, bool)>>>(f: impl FnMut() -> Fut) -> Result<T, E> {
-  retry_async(ATOMIC_RENAME_RETRIES + 1, f, |r| cordis_core::sleep_ms(rename_retry_delay_ms(r))).await
 }
 static TEMP_SEED: LazyLock<u64> = LazyLock::new(|| {
   let mut h = RandomState::new().build_hasher();
@@ -129,14 +66,14 @@ static TEMP_SEED: LazyLock<u64> = LazyLock::new(|| {
   h.finish()
 });
 
-pub(crate) fn next_temp_id() -> u64 {
+fn next_temp_id() -> u64 {
   let seed = *TEMP_SEED;
   let mut z = seed.wrapping_add(TEMP_COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9e3779b97f4a7c15));
   z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
   z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
   (z ^ (z >> 31)) & ((1u64 << 48) - 1)
 }
-pub(crate) const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 pub(crate) fn next_temp_name(avoid_leaf: &str) -> String {
   let avoid = avoid_leaf.trim_end_matches(['.', ' ']);
@@ -287,24 +224,6 @@ fn check_segment(seg: &str, is_file_first: bool) -> Result<bool, ()> {
     return Err(());
   }
   Ok(!(is_file_first && is_windows_drive_pipe(b)) && b.iter().all(|&c| !needs_name_encode(c)))
-}
-pub(crate) fn join_child_url(dir: &Url, name: &str) -> FsResult<Url> {
-  let is_file = dir.scheme() == "file";
-  let clean = check_segment(name, is_file).map_err(|()| inv_path(dir, format!("invalid segment: {name:?}")))?;
-  if is_file && is_windows_drive_pipe(name.as_bytes()) {
-    return resolve_path([name], Some(dir));
-  }
-  if clean && let Some(out) = try_extend_segments(dir, |s| _ = s.push(name)) {
-    return Ok(out);
-  }
-  let base_path = dir.path().trim_end_matches('/');
-  let mut p = String::with_capacity(base_path.len() + 1 + name.len());
-  p.push_str(base_path);
-  p.push('/');
-  push_encoded_path(&mut p, name);
-  let mut out = dir.clone();
-  out.set_path(&p);
-  Ok(out)
 }
 pub(crate) fn normalize_prefix(prefix: &str, check_hier: bool, kind: &str) -> FsResult<String> {
   if prefix.is_empty() || is_scheme_only(prefix) {
@@ -570,36 +489,4 @@ pub fn assert_location(url: &Url) -> FsResult<()> {
 pub fn is_temporary_file(name: &str) -> bool {
   let b = name.as_bytes();
   b.len() == 24 && name[..8].eq_ignore_ascii_case(".cordis-") && name[20..].eq_ignore_ascii_case(".tmp") && b[8..20].iter().all(u8::is_ascii_hexdigit)
-}
-pub(crate) fn decoded_leaf(url: &Url, trim_slash: bool) -> String {
-  let path = if trim_slash { url.path().trim_end_matches('/') } else { url.path() };
-  let raw = path.rsplit('/').next().unwrap_or(if trim_slash { "" } else { path });
-  percent_decode_segment(raw, url).unwrap_or_else(|_| raw.to_owned())
-}
-fn fast_parent_prefix(url: &Url) -> Option<&str> {
-  (is_hierarchical(url) && url.query().is_none() && url.fragment().is_none()).then(|| url.as_str().rfind('/').map(|pos| &url.as_str()[..=pos])).flatten()
-}
-fn join_sibling_url(url: &Url, fast_par: Option<&str>, name: &str) -> FsResult<Url> {
-  if let Some(par) = fast_par
-    && let Ok(u) = with_stack_str(&[par, name], Url::parse)
-  {
-    return Ok(u);
-  }
-  url.join(name).map_err(|e| not_sup(url, format!("cannot stage beside {url}")).with_cause(e))
-}
-pub(crate) fn sibling_probe_url(url: &Url) -> FsResult<Url> {
-  let name = if url.path().ends_with("/.cordis-000000000000.tmp") { ".cordis-000000000001.tmp" } else { ".cordis-000000000000.tmp" };
-  join_sibling_url(url, fast_parent_prefix(url), name)
-}
-
-pub(crate) fn temporary_url(url: &Url, occupied: Option<&Url>) -> FsResult<Url> {
-  let leaf = decoded_leaf(url, false);
-  let fast_par = fast_parent_prefix(url);
-  loop {
-    let name = next_temp_name(&leaf);
-    let cand = join_sibling_url(url, fast_par, &name)?;
-    if occupied.is_none_or(|o| o.as_str() != cand.as_str()) {
-      return Ok(cand);
-    }
-  }
 }
