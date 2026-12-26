@@ -137,8 +137,12 @@ impl TryFrom<TemplateConfigRaw> for TemplateConfig {
       )?;
       o.boundary_timeout = ro.boundary_timeout_ms.map_or(o.boundary_timeout, |ms| (ms > 0).then(|| Duration::from_millis(ms)));
       o.render_timeout = ro.render_timeout_ms.map_or(o.render_timeout, |ms| (ms > 0).then(|| Duration::from_millis(ms)));
-      o.max_output_bytes = ro.max_output_bytes.map(|v| pos("render_options.max_output_bytes", Some(v), v)).transpose()?.or(o.max_output_bytes);
-      o.max_suspense_boundaries = ro.max_suspense_boundaries.map(|v| pos("render_options.max_suspense_boundaries", Some(v), v)).transpose()?.or(o.max_suspense_boundaries);
+      if let Some(v) = ro.max_output_bytes {
+        o.max_output_bytes = Some(pos("render_options.max_output_bytes", Some(v), v)?);
+      }
+      if let Some(v) = ro.max_suspense_boundaries {
+        o.max_suspense_boundaries = Some(pos("render_options.max_suspense_boundaries", Some(v), v)?);
+      }
       o.emit_link_headers = ro.emit_link_headers.unwrap_or(o.emit_link_headers);
     }
     Ok(cfg)
