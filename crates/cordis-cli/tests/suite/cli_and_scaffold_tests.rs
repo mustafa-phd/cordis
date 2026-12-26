@@ -370,7 +370,9 @@ fn cli_docs_match_cmd_specs_and_relative_links_exist() {
   let cli_md = rd(repo_root.join("docs/guide/essentials/cli.md"));
   for spec in CMD_SPECS.iter().skip(1) {
     assert!(cli_md.contains(&format!("`{}`", spec.name)), "cli.md missing `{}`", spec.name);
-    for opt in spec.options.iter().filter(|o| !matches!(o.long, "help" | "port" | "host" | "listen" | "run" | "trust-store" | "fix" | "role" | "out-trust-store" | "manifest" | "dir")) {
+    for opt in spec.options.iter().filter(|o| {
+      !matches!(o.long, "help" | "port" | "host" | "listen" | "run" | "trust-store" | "fix" | "role" | "out-trust-store" | "manifest" | "dir" | "open" | "clear-screen" | "no-clear-screen")
+    }) {
       assert!(cli_md.contains(&format!("--{}", opt.long)), "cli.md missing `--{}` (from `{}`)", opt.long, spec.name);
     }
   }
@@ -687,11 +689,19 @@ fn scaffolds_builtin_templates_api_and_rejects_legacy_templates() {
   has_all(
     &cargo1,
     &[
-      "resolver = \"3\"", "name = \"demo\"", "edition = \"2024\"", "rust-version = \"1.100.1\"", "cordis-core", "cordis-server", "ntex", "tokio", "serde", "futures-util", "postcard",
+      "resolver = \"3\"", "name = \"demo\"", "edition = \"2024\"", "rust-version = \"1.100.1\"", "cordis-core", "cordis-server", "tokio", "serde", "futures-util", "postcard",
       "unsafe_code = \"forbid\"", "overflow-checks = true", "panic = \"unwind\"",
     ],
   );
-  assert!(!cargo1.contains("regex") && tc1.contains("1.100.1") && yml1.contains("demo") && yml1.contains("[]") && !r1.cwd.join("demo/package.json").exists() && !r1.cwd.join("demo/.yarn").exists());
+  assert!(
+    !cargo1.contains("ntex")
+      && !cargo1.contains("regex")
+      && tc1.contains("1.100.1")
+      && yml1.contains("demo")
+      && yml1.contains("[]")
+      && !r1.cwd.join("demo/package.json").exists()
+      && !r1.cwd.join("demo/.yarn").exists()
+  );
   has_all(&main1, &["#![forbid(unsafe_code)]", "cordis_core", "cordis_server", "POSTCARD_CONTENT_TYPE", "demo"]);
   has_all(&r1.stdout, &["  cd demo", "  cargo check", "  cargo test", "  cargo run", "  cordis check", "  cordis doctor", "  cordis run"]);
   let r_exp = run_cli(&["my-svc", "--template", "rust-app", "--yes"], None);
@@ -1295,7 +1305,8 @@ fn scaffold_templates_compile_and_pass_tests_offline() {
   let dir = TestProject::new("scaffold-compile-templates");
   let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
   let workspace_root = manifest_dir.parent().and_then(Path::parent).expect("workspace root");
-  let (sdk_path, workspace_lock, shared_target_dir) = (workspace_root.join("crates/cordis-package-sdk"), workspace_root.join("Cargo.lock"), dir.path().join("shared-target"));
+  let (sdk_path, workspace_lock) = (workspace_root.join("crates/cordis-package-sdk"), workspace_root.join("Cargo.lock"));
+  let shared_target_dir = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| workspace_root.join("target")).join("scaffold-test-target");
   let has_wasip2 = Command::new("rustc")
     .args(["--print", "sysroot"])
     .output()
@@ -1313,17 +1324,11 @@ fn scaffold_templates_compile_and_pass_tests_offline() {
     wr(proj_dir.join("Cargo.toml"), cargo_toml);
     let mut cmd = Command::new("cargo");
     cmd.args(["test", "--offline"]).current_dir(&proj_dir).env("CARGO_TARGET_DIR", &shared_target_dir);
-    if tpl == "wasi-http" {
-      cmd.env("RUSTFLAGS", "-D unused-crate-dependencies");
-    }
     let test_out = cmd.output().unwrap();
     assert!(test_out.status.success(), "scaffolded `{tpl}` failed:\n{}\n{}", String::from_utf8_lossy(&test_out.stdout), String::from_utf8_lossy(&test_out.stderr));
     if has_wasip2 {
       let wasm_out = Command::new("cargo").args(["check", "--offline", "--target", "wasm32-wasip2"]).current_dir(&proj_dir).env("CARGO_TARGET_DIR", &shared_target_dir).output().unwrap();
-      let wasm_stderr = String::from_utf8_lossy(&wasm_out.stderr);
-      if !wasm_out.status.success() && !wasm_stderr.contains("attempting to make an HTTP request, but --offline was specified") {
-        panic!("scaffolded `{tpl}` failed wasm check:\n{}\n{wasm_stderr}", String::from_utf8_lossy(&wasm_out.stdout));
-      }
+      assert!(wasm_out.status.success(), "scaffolded `{tpl}` failed wasm check:\n{}\n{}", String::from_utf8_lossy(&wasm_out.stdout), String::from_utf8_lossy(&wasm_out.stderr));
     }
   }
   assert_eq!(scaf_yes(dir.path(), "demo-rust-app", "rust-app"), 0, "scaffolding `rust-app` failed");
@@ -1391,11 +1396,12 @@ fn rust_app_scaffold_disables_postcard_default_features_and_cli_formats_errors_a
   );
   let cargo_toml = std::fs::read_to_string(dir.path().join("app-demo/Cargo.toml")).expect("read rust-app Cargo.toml");
   for expected in [
-    r#"futures-util = { version = "0.3.34", default-features = false, features = ["std", "async-await"] }"#, r#"ntex = { version = "4.13.2", default-features = false, features = ["tokio"] }"#,
-    r#"postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }"#, r#"serde = { version = "1.0.230", default-features = false, features = ["alloc", "derive"] }"#,
+    r#"futures-util = { version = "0.3.34", default-features = false, features = ["std", "async-await"] }"#, r#"postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }"#,
+    r#"serde = { version = "1.0.230", default-features = false, features = ["alloc", "derive"] }"#,
   ] {
     assert!(cargo_toml.contains(expected), "rust-app Cargo.toml missing `{expected}`:\n{cargo_toml}");
   }
+  assert!(!cargo_toml.contains("ntex"), "rust-app Cargo.toml must not depend on unused ntex:\n{cargo_toml}");
   assert_eq!(scaf_yes(dir.path(), "plug-demo", "wasm-plugin"), 0);
   let plug_toml = rd(dir.path().join("plug-demo/Cargo.toml"));
   assert!(
@@ -1507,5 +1513,50 @@ fn color_env_vars_and_global_verbose_flag_help_completions_and_precedence() {
     }
     let ok_verbose = run_bin(&["--verbose", "check", "-C", d], &[]);
     assert!(ok_verbose.status.success() && String::from_utf8_lossy(&ok_verbose.stdout).contains("OK:"));
+  }
+}
+
+#[test]
+fn dev_open_and_clear_screen_flags_parse_validate_and_document_cleanly() {
+  // Default dev options: open = None, clear_screen = true.
+  let CliAction::Dev(def) = parse(&["dev"]).unwrap() else { panic!("expected Dev") };
+  assert_eq!(def.open, None);
+  assert!(def.clear_screen);
+
+  // Bare --open does NOT consume positional [config] path.
+  let CliAction::Dev(bare) = parse(&["dev", "--open", "custom.yml"]).unwrap() else { panic!("expected Dev") };
+  assert_eq!(bare.open.as_deref(), Some(""));
+  assert_eq!(bare.config.path, "custom.yml");
+
+  // --open=<path> sets the relative path.
+  let CliAction::Dev(with_path) = parse(&["dev", "--open=/docs?tab=1#top", "cordis.yml"]).unwrap() else { panic!("expected Dev") };
+  assert_eq!(with_path.open.as_deref(), Some("/docs?tab=1#top"));
+  assert_eq!(with_path.config.path, "cordis.yml");
+
+  // --open rejects control chars, NUL, and non-relative URLs.
+  for bad in ["http://evil.example", "https://evil.example", "//evil.example", "javascript:alert(1)", "/bad\npath", "/bad\0path"] {
+    assert_err_contains(parse(&["dev", &format!("--open={bad}")]), "--open");
+  }
+
+  // --clear-screen and --no-clear-screen toggle clear_screen and reject conflicting pair.
+  let CliAction::Dev(no_clear) = parse(&["dev", "--no-clear-screen"]).unwrap() else { panic!("expected Dev") };
+  assert!(!no_clear.clear_screen);
+  let CliAction::Dev(yes_clear) = parse(&["dev", "--clear-screen"]).unwrap() else { panic!("expected Dev") };
+  assert!(yes_clear.clear_screen);
+  assert_err_contains(parse(&["dev", "--clear-screen", "--no-clear-screen"]), "cannot use `--clear-screen` and `--no-clear-screen` together");
+
+  // Help and all 4 shell completions include the new dev flags.
+  let dev_help = show_command_help("dev").unwrap();
+  assert!(dev_help.contains("--open") && dev_help.contains("--clear-screen") && dev_help.contains("--no-clear-screen"), "dev help: {dev_help}");
+  for (sh, needles) in [
+    (Shell::Bash, ["--open", "--clear-screen", "--no-clear-screen"]),
+    (Shell::Zsh, ["--open", "--clear-screen", "--no-clear-screen"]),
+    (Shell::Fish, ["-l open", "-l clear-screen", "-l no-clear-screen"]),
+    (Shell::PowerShell, ["--open", "--clear-screen", "--no-clear-screen"]),
+  ] {
+    let comp = generate_completions(sh);
+    for needle in needles {
+      assert!(comp.contains(needle), "completions for {sh:?} missing {needle}");
+    }
   }
 }

@@ -10,7 +10,6 @@ use crate::{
   now_epoch_ms,
   signing::{load_trust_store_from_paths_with_fallback, write_file_atomic},
   wasm_bridges,
-  wasm_host::resolve_worker_wasm_capabilities,
   yaml::PatchOptions,
 };
 use cordis_core::{
@@ -205,6 +204,9 @@ struct SsrBridgeSlotResolver(wasm_bridges::SsrBridge);
 impl cordis_template::TemplateSlotResolver for SsrBridgeSlotResolver {
   fn has_providers(&self) -> bool {
     self.0.slot_provider_count() > 0
+  }
+  fn has_provider_for(&self, slot_name: &str) -> bool {
+    self.0.has_slot_provider(slot_name)
   }
   fn has_head_hooks(&self) -> Option<bool> {
     Some(self.0.head_hook_count() > 0)
@@ -548,15 +550,21 @@ impl NativeRuntime {
       )
       .await?
     };
-    let sidecar_manifests: Vec<_> = verified_sidecars
+    let sidecar_manifests: Vec<_> = verified_sidecars.iter().filter_map(|(k, b)| b.manifest.clone().map(|m| (k.clone(), m))).collect();
+    let signed_no_sidecar_keys: HashSet<String> = verified_sidecars
       .iter()
-      .map(|(k, b)| {
-        let m = b.manifest.clone().unwrap_or_else(|| cordis_package_wasm::WasmPluginManifest::new(b.envelope.body.plugin_name.clone().or_else(|| k.clone()).unwrap_or_default()));
-        (k.clone(), m)
-      })
+      .filter(|(_, b)| b.manifest.is_none())
+      .flat_map(|(k, b)| [k.as_deref(), b.envelope.body.plugin_name.as_deref()])
+      .flatten()
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(str::to_owned)
       .collect();
     let effective_profile = crate::wasm_host::resolve_worker_wasm_profile(config.wasm_profile, &preloaded.effective_tree, &icfg.wasm_manifests, &sidecar_manifests);
-    let capabilities = resolve_worker_wasm_capabilities(&config.wasm_inject, &config.env_allow, &preloaded.effective_tree, &icfg.wasm_manifests, &sidecar_manifests).map_err(StartupError::boot)?;
+    let capabilities = crate::wasm_host::resolve_worker_wasm_capabilities_with_signed(
+      &config.wasm_inject, &config.env_allow, &preloaded.effective_tree, &icfg.wasm_manifests, &sidecar_manifests, &signed_no_sidecar_keys,
+    )
+    .map_err(StartupError::boot)?;
     let verified_boot: HashMap<_, _> = verified_sidecars.into_iter().map(|(_, b)| (b.wasm_path.clone(), b)).collect();
     let has_http_decl = preloaded
       .effective_tree

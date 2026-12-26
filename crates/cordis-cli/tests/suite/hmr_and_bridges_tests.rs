@@ -2227,3 +2227,54 @@ crate::common::mt_test!(watch_dir_and_child_template_watchers_retain_template_se
   watcher.dispose();
   hmr.dispose();
 });
+
+#[cfg(all(feature = "hmr", feature = "template"))]
+#[tokio::test]
+async fn attach_child_template_watchers_evicts_disposed_fibers_and_preserves_shared_service() {
+  let dir = TestProject::new("child-template-evict");
+  let page = dir.write_file("page.cordis", "<p>v1</p>");
+  let root_ctx = Context::new();
+  let svc_solo = Arc::new(TemplateService::new());
+  let svc_shared = Arc::new(TemplateService::new());
+  for svc in [&svc_solo, &svc_shared] {
+    svc.register_template("page.cordis", "<p>v1</p>").unwrap();
+  }
+  let mount_iso = |svc: &Arc<TemplateService>| {
+    let s = Arc::clone(svc);
+    root_ctx
+      .isolate::<TemplateService>(None)
+      .use_component(Component::new(move |c: Context| Ok(EffectOutput::children(vec![c.provide(Arc::clone(&s))?]))).with_provide([TEMPLATE_SERVICE_NAME]))
+      .unwrap()
+  };
+  let (fiber_solo, fiber_shared_a, fiber_shared_b) = (mount_iso(&svc_solo), mount_iso(&svc_shared), mount_iso(&svc_shared));
+  for f in [&fiber_solo, &fiber_shared_a, &fiber_shared_b] {
+    assert_eq!(f.settle().await, FiberSnapshot::Active);
+  }
+  let hmr = WasmHmr::new(root_ctx, test_loader(), HmrConfig { debounce: Duration::from_millis(30), ..Default::default() });
+  let fs = setup_local_fs();
+  let watcher = hmr.watch_dir(&fs, Url::from_directory_path(dir.path()).unwrap()).unwrap();
+  assert_eq!(hmr.attach_child_template_watchers(&watcher, [fiber_solo.clone(), fiber_shared_a.clone(), fiber_shared_b.clone()]), 2);
+  wait_watcher_ready(&watcher).await;
+
+  // Disposing solo fiber evicts svc_solo immediately while svc_shared continues receiving reloads.
+  fiber_solo.dispose().await.unwrap();
+  wr(&page, "<p>v2</p>");
+  assert!(hmr.reload_template_paths_for_test(&[(page.clone(), cordis_fs::WatchEventKind::Modify)]).await);
+  assert_eq!(tpl_html(&svc_solo, "page.cordis"), "<p>v1</p>");
+  assert_eq!(tpl_html(&svc_shared, "page.cordis"), "<p>v2</p>");
+
+  // Disposing only one owner of svc_shared keeps svc_shared tracked until the last owner disposes.
+  fiber_shared_a.dispose().await.unwrap();
+  wr(&page, "<p>v3</p>");
+  assert!(hmr.reload_template_paths_for_test(&[(page.clone(), cordis_fs::WatchEventKind::Modify)]).await);
+  assert_eq!(tpl_html(&svc_shared, "page.cordis"), "<p>v3</p>");
+
+  // Disposing the final owner evicts svc_shared as well.
+  fiber_shared_b.dispose().await.unwrap();
+  wr(&page, "<p>v4</p>");
+  assert!(!hmr.reload_template_paths_for_test(&[(page, cordis_fs::WatchEventKind::Modify)]).await);
+  assert_eq!(tpl_html(&svc_shared, "page.cordis"), "<p>v3</p>");
+
+  watcher.dispose();
+  hmr.dispose();
+}

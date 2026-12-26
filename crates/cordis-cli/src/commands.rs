@@ -1,3 +1,5 @@
+#[cfg(feature = "json")]
+use crate::read_bounded_bytes;
 use crate::{
   CANONICAL_WASI_CLOUD_WIT_FILES, CANONICAL_WASI_CLOUD_WORLD_WIT, CANONICAL_WASI_HTTP_PROXY_WIT, CANONICAL_WASI_HTTP_WIT_FILES, CORDIS_PLUGIN_WIT_V1_0_0, CORDIS_VERSION, DEFAULT_SECRET_KEY_PATH,
   GROUP_NAME, MAX_CONFIG_FILE_BYTES, MAX_WASM_FILE_BYTES, REDACTED_VALUE, SUPPORTED_WIT_WORLDS, WASM_POLICY_STATUS,
@@ -5,10 +7,10 @@ use crate::{
   config::{DiffLeafRef, ResolvedConfig, builtin_service_feature, compiled_features, extract_plugin_builds, lookup_config_key, lookup_config_key_with_paths, resolve_config_sync},
   encode_postcard,
   env::{CliEnvResult, EnvError, EnvLoadOptions, EnvValueSource, LoadedEnv, is_sensitive_key, load_cli_env_for_config, resolve_effective_mode},
-  read_bounded_bytes, read_bounded_string,
+  read_bounded_string,
   runtime::validate_builtin_service_config,
   signing::{PluginBuildConfig, load_trust_store_from_paths_with_fallback, run_sign_wasm, validate_wasm_plugin_path, write_file_atomic},
-  wasm_host::{load_confined_sidecar_manifest, load_wasm_manifest_file},
+  wasm_host::load_wasm_manifest_file,
   yaml::{YamlError, dump_yaml, parse_yaml, validate_mode_name},
 };
 #[cfg(feature = "json")]
@@ -321,17 +323,18 @@ pub fn run_check(o: &CheckOptions, penv: Option<&BTreeMap<String, String>>) -> C
     }
   };
   let base = base_dir(path);
-  wasm_paths
-    .iter()
-    .map(|n| (n, crate::wasm_host::resolve_wasm_specifier_with_confinement(base, n).1))
-    .filter(|(_, wp)| !wp.is_file())
-    .for_each(|(n, wp)| diags.push(fdiag("missing_file", n, format!("WASM plugin not found: {}", wp.display()))));
+  for n in &wasm_paths {
+    if let Err((kind, msg)) = crate::wasm_host::check_confined_wasm_file(base, n) {
+      diags.push(fdiag(kind, n, msg));
+    }
+  }
   for ep in &o.extra_plugins {
     match validate_wasm_plugin_path(ep) {
       Err(e) => diags.push(fdiag("plugin_policy", ep, e.to_string())),
       Ok(()) => {
-        let (_, wp, _) = crate::wasm_host::resolve_wasm_specifier_with_confinement(base, ep);
-        (!wp.is_file()).then(|| diags.push(fdiag("missing_file", ep, format!("extra WASM plugin not found: {}", wp.display()))));
+        if let Err((kind, msg)) = crate::wasm_host::check_confined_wasm_file(base, ep) {
+          diags.push(fdiag(kind, ep, msg));
+        }
       }
     }
   }
@@ -512,17 +515,25 @@ fn run_doctor_pass(
     .then(|| load_trust_store_from_paths_with_fallback(keys, primary_trust_base, Some(base_dir(cfg_path))))
     .and_then(|r| r.map_err(|e| checks.push(dcheck("trust-store", Fail, e))).ok());
   for (decl_id, raw) in wasm_paths {
+    use cordis_package_wasm::WasmHostError;
     let lbl = format!("plugin:{raw}");
     if let Err(e) = validate_wasm_plugin_path(&raw) {
       checks.push(dcheck(&lbl, Fail, e.to_string()));
       continue;
     }
-    let (clean, p, sidecar_base) = crate::wasm_host::resolve_wasm_specifier_with_confinement(base, &raw);
-    let matched_build = plugin_builds.iter().enumerate().find(|(_, b)| crate::wasm_host::resolve_wasm_specifier_with_confinement(base, &b.output).1 == p);
-    let bytes = match read_bounded_bytes(&p, MAX_WASM_FILE_BYTES) {
+    let (clean, rel) = match crate::wasm_host::validate_confined_wasm_specifier(base, &raw) {
+      Ok(pair) => pair,
+      Err(e) => {
+        checks.push(dcheck(&lbl, Fail, e));
+        continue;
+      }
+    };
+    let matched_build =
+      plugin_builds.iter().enumerate().find(|(_, b)| cordis_fs::normalize_confined_rel_path(Path::new(crate::wasm_host::normalize_wasm_specifier(&b.output))).as_deref() == Some(rel.as_path()));
+    let bundle = match crate::wasm_host::read_confined_wasm_bundle_at(&rel, Some(base), false, MAX_WASM_FILE_BYTES) {
       Ok(b) => b,
-      Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-        let msg = format!("missing file {}", p.display());
+      Err(WasmHostError::Io { path, source }) if source.kind() == std::io::ErrorKind::NotFound => {
+        let msg = format!("missing file {}", path.display());
         if let Some((idx, build_cfg)) = matched_build {
           let pid = build_cfg.id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map_or_else(|| format!("plugin-{idx}"), str::to_owned);
           let cmd = format!("cordis build {} --plugin {pid}", o.path);
@@ -538,26 +549,19 @@ fn run_doctor_pass(
         continue;
       }
       Err(e) => {
-        checks.push(dcheck(&lbl, Fail, format!("read WASM plugin {}: {e}", p.display())));
+        checks.push(dcheck(&lbl, Fail, format!("read WASM plugin {}: {e}", base.join(&rel).display())));
         continue;
       }
     };
-    if let Err(e) = validate_wasm_component_header(Some(&p), &bytes) {
+    let p = bundle.wasm_path;
+    if let Err(e) = validate_wasm_component_header(Some(&p), &bundle.wasm_bytes) {
       checks.push(dcheck(&lbl, Fail, format!("invalid WASM component header: {e}")));
       continue;
     }
     if let Some(ref st) = store {
-      use cordis_package_wasm::WasmHostError;
       let se = |e: &dyn std::fmt::Display| format!("signature verification failed: {e}");
       let explicit_id = decl_id.as_deref().or_else(|| matched_build.and_then(|(_, b)| b.id.as_deref()));
-      let (verify_base, verify_target) = match crate::wasm_host::confine_sidecar_target(&p, sidecar_base, false) {
-        Ok(pair) => pair,
-        Err(e) => {
-          checks.push(dcheck(&lbl, Fail, se(&e)));
-          continue;
-        }
-      };
-      let sidecar = match load_confined_sidecar_manifest(&p, sidecar_base) {
+      let sidecar = match crate::wasm_host::decode_optional_sidecar(bundle.manifest_path.as_deref(), bundle.manifest_bytes.as_deref()) {
         Ok(s) => s,
         Err(e) => {
           checks.push(dcheck(&lbl, Fail, se(&e)));
@@ -565,16 +569,30 @@ fn run_doctor_pass(
         }
       };
       let expected_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&p, None, sidecar.as_ref().map(|(_, m)| m), explicit_id);
-      match cordis_package_wasm::verify_confined_wasm_artifact(
-        verify_target,
-        verify_base.as_deref(),
-        st,
-        expected_name.as_deref(),
-        MAX_WASM_FILE_BYTES,
-        crate::MAX_SIGNATURE_FILE_BYTES,
-        crate::MAX_MANIFEST_FILE_BYTES,
-      ) {
-        Ok(_) => checks.push(dcheck(&lbl, Pass, "valid WASM component and signature")),
+      let verify_res: Result<(), WasmHostError> = (|| {
+        let digest = cordis_integrity::blake3_hash(&bundle.wasm_bytes);
+        if let Some(hex) = sidecar.as_ref().and_then(|(_, m)| m.expected_blake3.as_ref()) {
+          let expected = cordis_package_wasm::parse_blake3_hex(hex)?;
+          if digest != expected {
+            return Err(WasmHostError::DigestMismatch { expected, actual: digest });
+          }
+        }
+        let envelope = if let Some(ref sig_bytes) = bundle.sig_bytes {
+          cordis_package_wasm::decode_wasm_envelope(sig_bytes)?
+        } else if let Some(env) = sidecar.as_ref().and_then(|(_, m)| m.signature.clone()) {
+          env
+        } else {
+          return Err(WasmHostError::MissingSignature { path: cordis_package_wasm::wasm_signature_sidecar_path(&p) });
+        };
+        if envelope.body.manifest_digest.is_none() && sidecar.as_ref().is_some_and(|(_, m)| m.has_policy_overrides()) {
+          return Err(WasmHostError::InvalidManifest(format!("signed wasm plugin {} has sidecar manifest policy overrides not bound by manifest_digest", p.display())));
+        }
+        let check_manifest = envelope.body.manifest_digest.is_some().then_some(sidecar.as_ref().map(|(_, m)| m)).flatten();
+        cordis_package_wasm::verify_wasm_envelope(st, &bundle.wasm_bytes, &envelope, expected_name.as_deref(), check_manifest)?;
+        Ok(())
+      })();
+      match verify_res {
+        Ok(()) => checks.push(dcheck(&lbl, Pass, "valid WASM component and signature")),
         Err(err @ WasmHostError::MissingSignature { .. }) => {
           let has_sidecar_name = sidecar.as_ref().is_some_and(|(_, m)| !m.name.trim().is_empty());
           let file_stem = p.file_stem().and_then(|s| s.to_str()).filter(|s| !s.trim().is_empty());

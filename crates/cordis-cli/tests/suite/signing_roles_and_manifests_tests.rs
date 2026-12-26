@@ -623,8 +623,39 @@ fn manifest_compile_emits_postcard_sidecar_and_loads_yaml_manifests_end_to_end()
 }
 #[cfg(not(feature = "json"))]
 #[test]
-fn yaml_manifest_loading_requires_json_feature() {
+fn yaml_manifest_loads_without_json_feature_while_json_still_requires_it() {
   let dir = TestProject::new("yaml-manifest-no-json");
-  let yaml_path = dir.write_file("demo.yaml", "name: demo\n");
-  assert_err_contains(cordis_cli::load_wasm_manifest_file(&yaml_path), "requires the `json` feature");
+  let yaml_path = dir.write_file("demo.yaml", "name: demo\ninject:\n  - std:logger\nallowed_events:\n  - message\n");
+  let loaded = cordis_cli::load_wasm_manifest_file(&yaml_path).expect("YAML manifest must load without json feature");
+  assert_eq!(loaded.name, "demo");
+  assert!(loaded.inject.contains("std:logger") && loaded.allowed_events.contains("message"));
+  let json_path = dir.write_file("demo.json", r#"{"name":"demo"}"#);
+  assert_err_contains(cordis_cli::load_wasm_manifest_file(&json_path), "requires the `json` feature");
+}
+
+#[test]
+fn verify_wasm_enforces_expected_blake3_and_explicit_manifest_binding() {
+  let dir = TestProject::new("verify-wasm-blake3-and-explicit-manifest");
+  let kg = gen_key(&dir, "verify-signer", KeygenRole::WasmPlugin, None, true).unwrap();
+  let (sk, ts) = (kg.secret_key_path, kg.trust_store_path.unwrap());
+
+  // 1. Detached-signed WASM without manifest_digest in signature, verified with explicit --manifest must fail.
+  let wasm_detached = dir.write_file("detached.wasm", VALID_COMPONENT_WASM);
+  sign_w(&wasm_detached, &sk, None, Some("detached-plug"), None).unwrap();
+  let explicit_manifest = dir.write_file("explicit.yaml", "name: detached-plug\n");
+  assert_err_contains(verify_w(&wasm_detached, None, &ts, None, Some(&explicit_manifest)), "manifest");
+
+  // 2. Manifest with mismatched expected_blake3 must fail verify_wasm even when signature & manifest digest match.
+  let wasm_mismatch = dir.write_file("mismatch.wasm", VALID_COMPONENT_WASM);
+  let wrong_hash = "0".repeat(64);
+  let bad_hash_manifest = dir.write_file("mismatch.yaml", format!("name: mismatch-plug\nexpected_blake3: \"{wrong_hash}\"\n"));
+  sign_w(&wasm_mismatch, &sk, None, None, Some(&bad_hash_manifest)).unwrap();
+  assert_err_contains(verify_w(&wasm_mismatch, None, &ts, None, Some(&bad_hash_manifest)), "BLAKE3 artifact digest mismatch");
+
+  // 3. Manifest with matching expected_blake3 succeeds.
+  let actual_hash = cordis_integrity::blake3_hash(VALID_COMPONENT_WASM).as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
+  let good_hash_manifest = dir.write_file("good.yaml", format!("name: good-plug\nexpected_blake3: \"{actual_hash}\"\n"));
+  let wasm_good = dir.write_file("good.wasm", VALID_COMPONENT_WASM);
+  sign_w(&wasm_good, &sk, None, None, Some(&good_hash_manifest)).unwrap();
+  assert_eq!(verify_w(&wasm_good, None, &ts, None, Some(&good_hash_manifest)).unwrap().plugin_name.as_deref(), Some("good-plug"));
 }

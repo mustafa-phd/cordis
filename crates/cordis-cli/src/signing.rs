@@ -229,10 +229,7 @@ pub fn run_verify_wasm(o: &VerifyWasmOptions) -> Result<VerifyWasmOutput, String
   let (bytes, manifest, sp, env) = if o.sig_path.is_none() && o.manifest_path.is_none() {
     let bundle = cordis_package_wasm::read_confined_wasm_bundle(&wp, None, MAX_WASM_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_MANIFEST_FILE_BYTES).map_err(|e| format!("read sig: {e}"))?;
     validate_wasm_component_header(Some(&wp), &bundle.wasm_bytes).map_err(|e| format!("invalid WASM component: {e}"))?;
-    let manifest = match (&bundle.manifest_path, &bundle.manifest_bytes) {
-      (Some(p), Some(b)) => Some(cordis_package_wasm::decode_and_validate_sidecar(b, p).map_err(|e| format!("verify failed: {e}"))?),
-      _ => None,
-    };
+    let manifest = crate::wasm_host::decode_optional_sidecar(bundle.manifest_path.as_deref(), bundle.manifest_bytes.as_deref()).map_err(|e| format!("verify failed: {e}"))?.map(|(_, m)| m);
     let sp = bundle.sig_path.unwrap_or_else(|| wasm_signature_sidecar_path(&wp));
     let env = match bundle.sig_bytes {
       Some(sb) => decode_wasm_envelope(&sb).map_err(|e| format!("invalid sig: {e}"))?,
@@ -250,11 +247,16 @@ pub fn run_verify_wasm(o: &VerifyWasmOptions) -> Result<VerifyWasmOutput, String
     };
     (bytes, manifest, sp, env)
   };
+  if let Some(hex) = manifest.as_ref().and_then(|m| m.expected_blake3.as_ref()) {
+    let expected = cordis_package_wasm::parse_blake3_hex(hex).map_err(|e| format!("verify failed: {e}"))?;
+    let actual = cordis_integrity::blake3_hash(&bytes);
+    ensure(actual == expected, || format!("verify failed: {}", WasmHostError::DigestMismatch { expected, actual }))?;
+  }
   ensure(!(env.body.manifest_digest.is_none() && manifest.as_ref().is_some_and(WasmPluginManifest::has_policy_overrides)), || {
     format!("verify failed: signed wasm plugin {} has manifest policy overrides not bound by manifest_digest", wp.display())
   })?;
   let expected_name = resolve_wasm_plugin_name_with_manifest(&wp, o.plugin_name.as_deref(), manifest.as_ref(), None);
-  let check_manifest = env.body.manifest_digest.is_some().then_some(manifest.as_ref()).flatten();
+  let check_manifest = (o.manifest_path.is_some() || env.body.manifest_digest.is_some()).then_some(manifest.as_ref()).flatten();
   verify_wasm_envelope(&store, &bytes, &env, expected_name.as_deref(), check_manifest).map_err(|e| format!("verify failed: {e}"))?;
   Ok(VerifyWasmOutput { wasm_path: wp, signature_path: sp, digest: env.body.artifact_digest, signer_key_id: env.key_id, plugin_name: env.body.plugin_name })
 }

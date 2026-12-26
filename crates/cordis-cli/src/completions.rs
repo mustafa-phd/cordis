@@ -42,19 +42,25 @@ fn push_zsh_opt(out: &mut String, o: &OptSpec) {
   out.push('[');
   push_zsh_desc(out, o.desc);
   out.push(']');
-  if let OptKind::Value(m) | OptKind::Multi(m) = o.kind {
-    if !o.values.is_empty() {
-      let _ = write!(out, ":{m}:(");
-      push_iter(out, o.values.iter().copied(), " ");
-      out.push(')');
-    } else {
-      let action = match opt_path_hint(o) {
-        Some("dir") => "_directories",
-        Some("file") => "_files",
-        _ => "",
-      };
-      let _ = write!(out, ":{m}:{action}");
+  match o.kind {
+    OptKind::Value(m) | OptKind::Multi(m) => {
+      if !o.values.is_empty() {
+        let _ = write!(out, ":{m}:(");
+        push_iter(out, o.values.iter().copied(), " ");
+        out.push(')');
+      } else {
+        let action = match opt_path_hint(o) {
+          Some("dir") => "_directories",
+          Some("file") => "_files",
+          _ => "",
+        };
+        let _ = write!(out, ":{m}:{action}");
+      }
     }
+    OptKind::OptionalValue(m) => {
+      let _ = write!(out, "::={m}:");
+    }
+    OptKind::Bool => {}
   }
   out.push('\'');
 }

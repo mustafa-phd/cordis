@@ -1413,3 +1413,60 @@ fn confined_wasm_bundle_and_verification_enforce_confinement_precedence_and_poli
     assert!(matches!(read_confined_wasm_bundle(&sym_wasm, Some(&base), 1 << 20, 64 * 1024, DEFAULT_MAX_SIDECAR_MANIFEST_BYTES), Err(WasmHostError::CapabilityDenied(_))));
   }
 }
+
+#[test]
+fn read_confined_wasm_sidecars_and_bundle_if_signed_handle_unsigned_and_escapes() {
+  use cordis_package_wasm::{read_confined_wasm_bundle_if_signed, read_confined_wasm_sidecars};
+  let root = TempDir::new("confined-sidecar-if-signed");
+  let base = root.path().join("project");
+  let outside = root.path().join("outside");
+  std::fs::create_dir_all(&base).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let wasm_bytes = b"\0asm\x0d\0\x01\0".to_vec();
+  let manifest = WasmPluginManifest::new("demo");
+  let manifest_bytes = encode_postcard(&manifest).unwrap();
+  let sig_env = sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some("demo".into()), Some(&manifest)).unwrap();
+  let sig_bytes = encode_wasm_envelope(&sig_env).unwrap();
+
+  // 1. read_confined_wasm_sidecars reads .wasm.sig and sidecar even when .wasm does not exist.
+  let missing_wasm = base.join("missing.wasm");
+  std::fs::write(base.join("missing.wasm.sig"), &sig_bytes).unwrap();
+  std::fs::write(base.join("missing.wasm.postcard"), &manifest_bytes).unwrap();
+  let sidecars = read_confined_wasm_sidecars(&missing_wasm, Some(&base), 64 * 1024, DEFAULT_MAX_SIDECAR_MANIFEST_BYTES).unwrap();
+  assert_eq!(sidecars.sig_bytes.as_deref(), Some(sig_bytes.as_slice()));
+  assert!(sidecars.manifest_bytes.is_some());
+
+  // 2. read_confined_wasm_bundle_if_signed returns Ok(None) without reading missing or oversized unsigned .wasm.
+  let unsigned_missing = base.join("unsigned_missing.wasm");
+  assert!(read_confined_wasm_bundle_if_signed(&unsigned_missing, Some(&base), 16, 64 * 1024, DEFAULT_MAX_SIDECAR_MANIFEST_BYTES, false).unwrap().is_none());
+
+  let unsigned_huge = base.join("unsigned_huge.wasm");
+  std::fs::write(&unsigned_huge, vec![0u8; 64]).unwrap();
+  assert!(read_confined_wasm_bundle_if_signed(&unsigned_huge, Some(&base), 16, 64 * 1024, DEFAULT_MAX_SIDECAR_MANIFEST_BYTES, false).unwrap().is_none());
+
+  // 3. Signed artifact reads the full bundle (wasm + sig + sidecar).
+  let signed_wasm = base.join("signed.wasm");
+  std::fs::write(&signed_wasm, &wasm_bytes).unwrap();
+  std::fs::write(base.join("signed.wasm.sig"), &sig_bytes).unwrap();
+  std::fs::write(base.join("signed.wasm.postcard"), &manifest_bytes).unwrap();
+  let bundle = read_confined_wasm_bundle_if_signed(&signed_wasm, Some(&base), 1 << 20, 64 * 1024, DEFAULT_MAX_SIDECAR_MANIFEST_BYTES, false).unwrap().expect("signed bundle must be returned");
+  assert_eq!(bundle.wasm_bytes, wasm_bytes);
+  assert_eq!(bundle.sig_bytes.as_deref(), Some(sig_bytes.as_slice()));
+  assert!(bundle.manifest_bytes.is_some());
+
+  // 4. Escaping paths are rejected even when unsigned.
+  let escaped = outside.join("escape.wasm");
+  assert!(matches!(read_confined_wasm_sidecars(&escaped, Some(&base), 64 * 1024, DEFAULT_MAX_SIDECAR_MANIFEST_BYTES), Err(WasmHostError::CapabilityDenied(_))));
+  assert!(matches!(read_confined_wasm_bundle_if_signed(&escaped, Some(&base), 1 << 20, 64 * 1024, DEFAULT_MAX_SIDECAR_MANIFEST_BYTES, false), Err(WasmHostError::CapabilityDenied(_))));
+
+  #[cfg(unix)]
+  {
+    let outside_sig = outside.join("out.sig");
+    std::fs::write(&outside_sig, &sig_bytes).unwrap();
+    let sym_target = base.join("sym_unsigned.wasm");
+    std::os::unix::fs::symlink(&outside_sig, base.join("sym_unsigned.wasm.sig")).unwrap();
+    assert!(matches!(read_confined_wasm_bundle_if_signed(&sym_target, Some(&base), 1 << 20, 64 * 1024, DEFAULT_MAX_SIDECAR_MANIFEST_BYTES, false), Err(WasmHostError::CapabilityDenied(_))));
+  }
+}

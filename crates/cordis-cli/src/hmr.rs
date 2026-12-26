@@ -13,8 +13,7 @@ use cordis_core::{Component as CoreComponent, Context, FiberSnapshot, lock::lock
 use cordis_fs::{Fs, FsError, PathInput, WatchFilter, WatchOptions, Watcher, non_empty_parent};
 use cordis_integrity::{Blake3Hash, blake3_hash, encode_hex_lower};
 use cordis_package_wasm::{
-  CompileOptions, ComponentOptions, WasmHostError, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmSource, decode_and_validate_sidecar, is_forbidden_native_extension, is_wasm_path,
-  read_confined_wasm_bundle, wasm_signature_sidecar_path,
+  CompileOptions, ComponentOptions, WasmHostError, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmSource, is_forbidden_native_extension, is_wasm_path, wasm_signature_sidecar_path,
 };
 use cordis_server::{
   CompressionConfig, Request, Response, Server, ServerConfig, ServerError, async_middleware,
@@ -80,7 +79,15 @@ priv_structs! {
   #[cfg(feature = "template")] #[derive(Default)]
   struct TemplateReloadOutcome { touched: bool, errors: Vec<ReloadError> }
   #[cfg(feature = "template")]
-  struct TrackedTemplateCache { cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>, service: Option<Arc<cordis_template::TemplateService>>, root_dir: Option<PathBuf>, known_paths: HashSet<PathBuf>, registry_refs: usize, watchers: HashMap<usize, cordis_template::TemplateWatcher> }
+  struct TrackedTemplateCache {
+    cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>,
+    service: Option<Arc<cordis_template::TemplateService>>,
+    root_dir: Option<PathBuf>,
+    known_paths: HashSet<PathBuf>,
+    registry_refs: usize,
+    watchers: HashMap<usize, cordis_template::TemplateWatcher>,
+    child_disposables: HashMap<u64, cordis_core::Disposable>,
+  }
 }
 priv_enums! {
   #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -98,7 +105,11 @@ impl Inner {
       for u in std::mem::take(&mut *lock(&self.template_registry_unsubs)).into_values() {
         u();
       }
-      for entry in std::mem::take(&mut *lock(&self.template_caches)).into_values() {
+      let entries: Vec<_> = std::mem::take(&mut *lock(&self.template_caches)).into_values().collect();
+      for entry in entries {
+        for disp in entry.child_disposables.into_values() {
+          let _ = disp.dispose_sync();
+        }
         for tw in entry.watchers.into_values() {
           tw.dispose();
         }
@@ -343,12 +354,8 @@ impl WasmHmr {
     let (prev_generation, prev_sig_digest, prev_manifest_digest) = (e.generation, e.sig_digest, e.manifest_digest);
     let prep_res = tokio::task::spawn_blocking(move || {
       let sidecar_base = prep_rc.as_ref().and_then(|rc| rc.base_dir.as_deref()).or_else(|| non_empty_parent(&prep_key));
-      let (canon_base, target_wasm) = match crate::wasm_host::confine_sidecar_target(&prep_key, sidecar_base, false) {
-        Ok(pair) => pair,
-        Err(err) => return (None, None, Err(err)),
-      };
       let read_cap = prep_loader.resolve_manifest_limits(&prep_manifest).map_or(crate::MAX_WASM_FILE_BYTES, |l| l.max_wasm_module_bytes).max(crate::MAX_WASM_FILE_BYTES);
-      let bundle = match read_confined_wasm_bundle(target_wasm, canon_base.as_deref(), read_cap, MAX_SIGNATURE_FILE_BYTES, MAX_MANIFEST_FILE_BYTES) {
+      let bundle = match crate::wasm_host::read_confined_wasm_bundle_at(&prep_key, sidecar_base, false, read_cap) {
         Ok(b) => b,
         Err(err) => return (None, None, Err(err.to_string())),
       };
@@ -358,10 +365,7 @@ impl WasmHmr {
         let effective = if prev_generation > 1 && sig_same && man_same {
           prep_manifest
         } else {
-          let decoded = match (&bundle.manifest_path, &bundle.manifest_bytes) {
-            (Some(p), Some(b)) => Some((p.clone(), decode_and_validate_sidecar(b, p).map_err(|e| e.to_string())?)),
-            _ => None,
-          };
+          let decoded = crate::wasm_host::decode_optional_sidecar(bundle.manifest_path.as_deref(), bundle.manifest_bytes.as_deref())?;
           match (&prep_rc, decoded) {
             (Some(rc), dec) => resolve_wasm_manifest_from_preread(&prep_fallback, &rc.decl, &prep_loader, rc.preloaded_manifest.as_ref(), dec, bundle.sig_path.as_deref(), &rc.cli_inject)
               .map(Arc::new)
@@ -430,7 +434,7 @@ impl WasmHmr {
       Err(er) => return mk_err(&name, ReloadErrorPhase::Compile, er.to_string(), vec![]),
     };
     let new_inject = match &e.reload_context {
-      Some(rc) => merge_component_inject(&loader.resolve_manifest_inject(&effective_manifest), rc.decl_inject.clone()),
+      Some(rc) => merge_component_inject(nc.inject_deps(), rc.decl_inject.clone()),
       None => merge_component_inject(nc.inject_deps(), e.component.inject_deps().clone()),
     };
     let base_comp = nc.with_inject(new_inject);
@@ -639,7 +643,18 @@ impl WasmHmr {
         }
         None => {
           let r = root_dir.clone();
-          map.insert(ckey, TrackedTemplateCache { cache: Arc::clone(&cache), service, root_dir, known_paths: initial_paths.into_iter().collect(), registry_refs: 1, watchers: HashMap::new() });
+          map.insert(
+            ckey,
+            TrackedTemplateCache {
+              cache: Arc::clone(&cache),
+              service,
+              root_dir,
+              known_paths: initial_paths.into_iter().collect(),
+              registry_refs: 1,
+              watchers: HashMap::new(),
+              child_disposables: HashMap::new(),
+            },
+          );
           (true, r)
         }
       }
@@ -661,7 +676,10 @@ impl WasmHmr {
           e.registry_refs -= 1;
           Vec::new()
         }
-        Some(e) if e.registry_refs == 1 => map.remove(&ckey).map(|e| e.watchers.into_values().collect()).unwrap_or_default(),
+        Some(e) if e.registry_refs == 1 => {
+          e.registry_refs = 0;
+          if e.child_disposables.is_empty() { map.remove(&ckey).map(|e| e.watchers.into_values().collect()).unwrap_or_default() } else { Vec::new() }
+        }
         _ => Vec::new(),
       }
     };
@@ -713,7 +731,15 @@ impl WasmHmr {
     let tw = self.create_template_watcher(Arc::clone(&watcher), root_dir, Arc::clone(&cache));
     let prev = {
       let mut map = lock(&self.inner.template_caches);
-      let entry = map.entry(ckey).or_insert_with(|| TrackedTemplateCache { cache, service: service.take(), root_dir: None, known_paths: HashSet::new(), registry_refs: 0, watchers: HashMap::new() });
+      let entry = map.entry(ckey).or_insert_with(|| TrackedTemplateCache {
+        cache,
+        service: service.take(),
+        root_dir: None,
+        known_paths: HashSet::new(),
+        registry_refs: 0,
+        watchers: HashMap::new(),
+        child_disposables: HashMap::new(),
+      });
       if entry.service.is_none() {
         entry.service = service.take();
       }
@@ -727,11 +753,58 @@ impl WasmHmr {
     let root_key = self.inner.ctx.get_service::<cordis_template::TemplateService>().map(|svc| Arc::as_ptr(&svc.cache()) as usize);
     let (wkey, mut seen) = (Arc::as_ptr(watcher) as usize, HashSet::<usize>::new());
     for fiber in children {
+      if matches!(fiber.state(), cordis_core::FiberState::Disposed | cordis_core::FiberState::Unloading | cordis_core::FiberState::Failed) {
+        continue;
+      }
       if let Some(svc) = fiber.ctx().get_service::<cordis_template::TemplateService>() {
         let cache = svc.cache();
         let ckey = Arc::as_ptr(&cache) as usize;
-        if !lock(&self.inner.template_caches).get(&ckey).is_some_and(|e| e.watchers.contains_key(&wkey)) && root_key != Some(ckey) && seen.insert(ckey) {
+        if root_key == Some(ckey) {
+          continue;
+        }
+        let fid = fiber.id();
+        let (has_watcher, has_child) = lock(&self.inner.template_caches).get(&ckey).map_or((false, false), |e| (e.watchers.contains_key(&wkey), e.child_disposables.contains_key(&fid)));
+        if !has_watcher && seen.insert(ckey) {
           self.attach_template_watcher_with_service(Arc::clone(watcher), cache, Some(svc.into_inner()));
+        }
+        if !has_child {
+          let weak = Arc::downgrade(&self.inner);
+          match fiber.ctx().on_dispose(move || {
+            if let Some(inner) = weak.upgrade() {
+              let to_dispose = {
+                let mut map = lock(&inner.template_caches);
+                if let Some(entry) = map.get_mut(&ckey) {
+                  entry.child_disposables.remove(&fid);
+                  if entry.registry_refs == 0 && entry.child_disposables.is_empty() { map.remove(&ckey).map(|e| e.watchers.into_values().collect::<Vec<_>>()).unwrap_or_default() } else { Vec::new() }
+                } else {
+                  Vec::new()
+                }
+              };
+              to_dispose.iter().for_each(cordis_template::TemplateWatcher::dispose);
+            }
+            Ok(())
+          }) {
+            Ok(disp) => {
+              let stale_disp = {
+                let mut map = lock(&self.inner.template_caches);
+                if let Some(entry) = map.get_mut(&ckey) { entry.child_disposables.insert(fid, disp) } else { Some(disp) }
+              };
+              if let Some(d) = stale_disp {
+                let _ = d.dispose_sync();
+              }
+            }
+            Err(_) => {
+              let to_dispose = {
+                let mut map = lock(&self.inner.template_caches);
+                if map.get(&ckey).is_some_and(|e| e.registry_refs == 0 && e.child_disposables.is_empty()) {
+                  map.remove(&ckey).map(|e| e.watchers.into_values().collect::<Vec<_>>()).unwrap_or_default()
+                } else {
+                  Vec::new()
+                }
+              };
+              to_dispose.iter().for_each(cordis_template::TemplateWatcher::dispose);
+            }
+          }
         }
       }
     }
