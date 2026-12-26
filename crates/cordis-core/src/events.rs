@@ -3127,38 +3127,37 @@ impl EventBus {
     }
   }
   #[inline(always)]
-  #[allow(clippy::too_many_arguments)]
   fn run_fast_slice<const TLS_HIT: bool, F, S>(
-    name: &str, fast: &FastSlice<F>, snap: &HookSnap, bus_disp_ep: &AtomicU64, scope: &Scope, state: &mut S, mut call: impl FnMut(&F, &mut S) -> Option<Box<ErrMsg>>, stopped: impl Fn(&S) -> bool,
+    ctx: FastSliceCtx<'_>, fast: &FastSlice<F>, state: &mut S, mut call: impl FnMut(&F, &mut S) -> Option<Box<ErrMsg>>, stopped: impl Fn(&S) -> bool,
   ) -> Result<usize, AggregateError> {
     match fast {
       FastSlice::One { entry, f } => {
-        if (!snap.all_unscoped && snap.scopes.first().map_or_else(|| !entry.matches(scope), |s| !s.matches(scope.0.as_slice())))
-          || (bus_disp_ep.load(Ordering::Acquire) != snap.dispose_epoch && !entry.is_alive())
+        if (!ctx.snap.all_unscoped && ctx.snap.scopes.first().map_or_else(|| !entry.matches(ctx.scope), |s| !s.matches(ctx.scope.0.as_slice())))
+          || (ctx.bus_disp_ep.load(Ordering::Acquire) != ctx.snap.dispose_epoch && !entry.is_alive())
         {
           return Ok(0);
         }
         match std::panic::catch_unwind(AssertUnwindSafe(|| call(f, state))) {
           Ok(None) => Ok(1),
-          Ok(Some(err)) => Err(Self::agg_one(name, *err)),
-          Err(p) => Err(Self::agg_panic(name, p)),
+          Ok(Some(err)) => Err(Self::agg_one(ctx.name, *err)),
+          Err(p) => Err(Self::agg_panic(ctx.name, p)),
         }
       }
       FastSlice::Many { entries, fns } => {
-        if snap.all_unscoped {
-          Self::run_fast_many_unscoped::<F, S>(name, entries, fns, bus_disp_ep, snap.dispose_epoch, state, call, stopped)
+        if ctx.snap.all_unscoped {
+          Self::run_fast_many_unscoped::<F, S>(ctx, entries, fns, state, call, stopped)
         } else {
-          Self::run_fast_many_scoped::<F, S>(name, entries, fns, &snap.scopes, bus_disp_ep, snap.dispose_epoch, scope, state, call, stopped)
+          Self::run_fast_many_scoped::<F, S>(ctx, entries, fns, state, call, stopped)
         }
       }
     }
   }
-  #[allow(clippy::too_many_arguments)]
   fn run_fast_many_unscoped<F, S>(
-    name: &str, entries: &[Arc<HookEntry>], fns: &[F], bus_disp_ep: &AtomicU64, snap_disp_ep: u64, state: &mut S, mut call: impl FnMut(&F, &mut S) -> Option<Box<ErrMsg>>, stopped: impl Fn(&S) -> bool,
+    ctx: FastSliceCtx<'_>, entries: &[Arc<HookEntry>], fns: &[F], state: &mut S, mut call: impl FnMut(&F, &mut S) -> Option<Box<ErrMsg>>, stopped: impl Fn(&S) -> bool,
   ) -> Result<usize, AggregateError> {
     assert_eq!(entries.len(), fns.len());
     let len = fns.len();
+    let (name, bus_disp_ep, snap_disp_ep) = (ctx.name, ctx.bus_disp_ep, ctx.snap.dispose_epoch);
     let mut st: (usize, usize, Option<Box<ErrList>>) = (0, 0, None);
     while st.0 < len && !stopped(state) {
       let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -3182,15 +3181,14 @@ impl EventBus {
     }
     Self::finish_err_list(name, len - st.1, st.2)
   }
-  #[allow(clippy::too_many_arguments)]
   fn run_fast_many_scoped<F, S>(
-    name: &str, entries: &[Arc<HookEntry>], fns: &[F], scopes: &[ScopeTag], bus_disp_ep: &AtomicU64, snap_disp_ep: u64, scope: &Scope, state: &mut S,
-    mut call: impl FnMut(&F, &mut S) -> Option<Box<ErrMsg>>, stopped: impl Fn(&S) -> bool,
+    ctx: FastSliceCtx<'_>, entries: &[Arc<HookEntry>], fns: &[F], state: &mut S, mut call: impl FnMut(&F, &mut S) -> Option<Box<ErrMsg>>, stopped: impl Fn(&S) -> bool,
   ) -> Result<usize, AggregateError> {
+    let scopes: &[ScopeTag] = &ctx.snap.scopes;
     assert_eq!(entries.len(), fns.len());
     assert_eq!(entries.len(), scopes.len());
     let len = fns.len();
-    let target_scope = scope.0.as_slice();
+    let (name, bus_disp_ep, snap_disp_ep, target_scope) = (ctx.name, ctx.bus_disp_ep, ctx.snap.dispose_epoch, ctx.scope.0.as_slice());
     let mut st: (usize, usize, Option<Box<ErrList>>) = (0, 0, None);
     while st.0 < len && !stopped(state) {
       let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -3216,12 +3214,12 @@ impl EventBus {
   }
   #[inline(always)]
   fn run_fast_sync<P, const TLS_HIT: bool>(name: &str, fast: &FastSync<P>, snap: &HookSnap, payload: &P, bus_disp_ep: &AtomicU64, scope: &Scope) -> Result<usize, AggregateError> {
-    Self::run_fast_slice::<TLS_HIT, _, _>(name, fast, snap, bus_disp_ep, scope, &mut (), |f, _| f(payload), |_| false)
+    Self::run_fast_slice::<TLS_HIT, _, _>(FastSliceCtx { name, snap, bus_disp_ep, scope }, fast, &mut (), |f, _| f(payload), |_| false)
   }
   #[inline(always)]
   fn run_fast_mut_sync<P, const TLS_HIT: bool>(name: &str, fast: &FastMutSync<P>, snap: &HookSnap, payload: &mut P, bus_disp_ep: &AtomicU64, scope: &Scope) -> Result<bool, AggregateError> {
     let mut control = EventControl::default();
-    Self::run_fast_slice::<TLS_HIT, _, _>(name, fast, snap, bus_disp_ep, scope, &mut control, |f, ctrl| f(payload, ctrl), EventControl::is_propagation_stopped)?;
+    Self::run_fast_slice::<TLS_HIT, _, _>(FastSliceCtx { name, snap, bus_disp_ep, scope }, fast, &mut control, |f, ctrl| f(payload, ctrl), EventControl::is_propagation_stopped)?;
     Ok(control.is_propagation_stopped())
   }
   #[cold]
@@ -3329,20 +3327,19 @@ impl EventBus {
     self.emit_sync_miss::<D>(scope, &mut arg, name_hash, shard_idx, (ver & WILD_ACTIVE_BIT) != 0, shard)
   }
   #[inline]
-  #[allow(clippy::too_many_arguments)]
-  fn record_snap_tls(&self, tls_idx: usize, shard_idx: usize, tid: TypeId, ver: u64, cur_epoch: u64, snap: &Arc<HookSnap>, wild: Option<&Arc<WildCache>>) {
-    if (ver & WILD_ACTIVE_BIT) == 0 || cur_epoch == 0 || self.wildcards.sync_epoch() != cur_epoch {
+  fn record_snap_tls(&self, key: EventTlsKey, snap: &Arc<HookSnap>, wild: Option<&Arc<WildCache>>) {
+    if (key.ver & WILD_ACTIVE_BIT) == 0 || key.wild_epoch == 0 || self.wildcards.sync_epoch() != key.wild_epoch {
       return;
     }
     match wild {
       Some(wc) if wc.merged.is_some() => {
-        if wc.epoch == cur_epoch && !wc.has_capped {
-          self.record_event_tls(tls_idx, shard_idx, tid, ver, cur_epoch, || EventTlsEntry::Wild(Arc::downgrade(wc)));
+        if wc.epoch == key.wild_epoch && !wc.has_capped {
+          self.record_event_tls(key.tls_idx, key.shard_idx, key.tid, key.ver, key.wild_epoch, || EventTlsEntry::Wild(Arc::downgrade(wc)));
         }
       }
       _ => {
         if !snap.has_capped {
-          self.record_event_tls(tls_idx, shard_idx, tid, ver, cur_epoch, || EventTlsEntry::Exact(Arc::downgrade(snap)));
+          self.record_event_tls(key.tls_idx, key.shard_idx, key.tid, key.ver, key.wild_epoch, || EventTlsEntry::Exact(Arc::downgrade(snap)));
         }
       }
     }
@@ -3361,13 +3358,14 @@ impl EventBus {
         return D::run_snap::<false>(self, shard, snap, None, scope, arg);
       }
       let cur_epoch = self.wildcards.sync_epoch();
+      let tls_key = EventTlsKey { tls_idx, shard_idx, tid, ver, wild_epoch: cur_epoch };
       if cur_epoch != 0 && snap.sync_clean_epoch.load(Ordering::Acquire) == cur_epoch {
-        self.record_snap_tls(tls_idx, shard_idx, tid, ver, cur_epoch, snap, None);
+        self.record_snap_tls(tls_key, snap, None);
         return D::run_snap::<false>(self, shard, snap, None, scope, arg);
       }
       let cached = snap.sync_wild.load();
       if cached.epoch == cur_epoch {
-        self.record_snap_tls(tls_idx, shard_idx, tid, ver, cur_epoch, snap, Some(&cached));
+        self.record_snap_tls(tls_key, snap, Some(&cached));
         return D::run_snap::<false>(self, shard, snap, Some(&cached), scope, arg);
       }
       let snap = Arc::clone(snap);
@@ -3375,9 +3373,9 @@ impl EventBus {
       drop(guard);
       let wild = snap.refresh_wild(D::Key::NAME, &self.wildcards, &self.dispose_epoch.0, true);
       if wild.merged.is_some() {
-        self.record_snap_tls(tls_idx, shard_idx, tid, ver, cur_epoch, &snap, Some(&wild));
+        self.record_snap_tls(tls_key, &snap, Some(&wild));
       } else if cur_epoch != 0 && snap.sync_clean_epoch.load(Ordering::Acquire) == cur_epoch {
-        self.record_snap_tls(tls_idx, shard_idx, tid, ver, cur_epoch, &snap, None);
+        self.record_snap_tls(tls_key, &snap, None);
       }
       return D::run_snap::<false>(self, shard, &snap, Some(&wild), scope, arg);
     }
@@ -4267,7 +4265,7 @@ impl Context {
     let label = wk.effect_label();
     let f: WildcardFn = Box::new(move |ev| catch_sync(ev.name, || l(ev)));
     let handler = HookHandler::Wildcard(ArcSwapOption::from_pointee(f));
-    self.register_entry(label, None, Some(wk), TypeId::of::<()>(), "WildcardEvent", "()", handler, o, once)
+    self.register_entry(RegisterSpec { label, target: HookTarget::Wild(wk), payload_ty: TypeId::of::<()>(), payload_name: "WildcardEvent", output_name: "()", once }, handler, o)
   }
   fn reg_pattern_async<F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static>(
     &self, pat: &str, l: F, once: bool, o: EventOptions,
@@ -4284,7 +4282,7 @@ impl Context {
       catch_async_call(name, || l(ev))
     });
     let handler = HookHandler::AsyncWildcard(ArcSwapOption::from_pointee(f));
-    self.register_entry(label, None, Some(wk), TypeId::of::<()>(), "AsyncWildcardEvent", "()", handler, o, once)
+    self.register_entry(RegisterSpec { label, target: HookTarget::Wild(wk), payload_ty: TypeId::of::<()>(), payload_name: "AsyncWildcardEvent", output_name: "()", once }, handler, o)
   }
   fn bail_downcast<E: EventKey, T: 'static>(h: &HookEntry, expected: EventListenerKind, get: impl FnOnce(&HookHandler) -> Option<&(dyn Any + Send + Sync)>) -> Result<&T, CoreError> {
     get(&h.handler).and_then(|b| b.downcast_ref::<T>()).ok_or_else(|| mismatch_err::<E>(h, expected, "bail output"))
@@ -4750,30 +4748,27 @@ impl Context {
   }
   fn register<E: EventKey>(&self, handler: HookHandler, options: EventOptions, once: bool) -> Result<Disposable, CoreError> {
     self.register_entry(
-      EffectLabel::Borrowed(E::NAME),
-      Some((const { hash_str_const(E::NAME) }, E::NAME)),
-      None,
-      TypeId::of::<E::Payload>(),
-      type_name::<E::Payload>(),
-      type_name::<E::Output>(),
+      RegisterSpec {
+        label: EffectLabel::Borrowed(E::NAME),
+        target: HookTarget::Exact(const { hash_str_const(E::NAME) }, E::NAME),
+        payload_ty: TypeId::of::<E::Payload>(),
+        payload_name: type_name::<E::Payload>(),
+        output_name: type_name::<E::Output>(),
+        once,
+      },
       handler,
       options,
-      once,
     )
   }
-  #[allow(clippy::too_many_arguments)]
-  fn register_entry(
-    &self, label: EffectLabel, exact: Option<(u64, &'static str)>, wild_key: Option<WildcardKey>, payload_ty: TypeId, payload_name: &'static str, output_name: &'static str, handler: HookHandler,
-    options: EventOptions, once: bool,
-  ) -> Result<Disposable, CoreError> {
-    let effective_max = match (once, options.max_calls) {
+  fn register_entry(&self, spec: RegisterSpec, handler: HookHandler, options: EventOptions) -> Result<Disposable, CoreError> {
+    let effective_max = match (spec.once, options.max_calls) {
       (true, Some(n)) => Some(n.min(1)),
       (true, None) => Some(1),
       (false, max) => max,
     };
     if effective_max == Some(0) || options.signal.as_ref().is_some_and(AbortSignal::is_aborted) {
       drop(handler);
-      let disp = self.effect(|| Ok(EffectOutput::None), Some(label.as_str()))?;
+      let disp = self.effect(|| Ok(EffectOutput::None), Some(spec.label.as_str()))?;
       let _ = disp.dispose_sync();
       return Ok(disp);
     }
@@ -4794,13 +4789,14 @@ impl Context {
       fiber_id: fiber.id(),
       fiber_name: fiber.name_arc(),
       label: options.label,
-      payload_ty,
-      payload_name,
-      output_name,
+      payload_ty: spec.payload_ty,
+      payload_name: spec.payload_name,
+      output_name: spec.output_name,
       handler,
     });
     bus.inc_live(wild_kind);
     let (entry_d, bus_d, owner_weak) = (Arc::clone(&entry), Arc::clone(&bus), Arc::downgrade(&fiber.inner));
+    let label = spec.label;
     let disp = match fiber.effect_with_entry(self, move || Ok(EffectEntry::from_internal(InternalDisposer::EventHook { bus: bus_d, entry: entry_d }, Some(label), Some(owner_weak)))) {
       Ok(d) => d,
       Err(e) => {
@@ -4824,10 +4820,9 @@ impl Context {
       }
     }
     if entry.is_alive() {
-      if let Some((name_hash, name)) = exact {
-        bus.shard_hashed(name_hash).insert(name_hash, name, priority, Arc::clone(&entry), options.prepend);
-      } else if let Some(wk) = wild_key {
-        bus.wildcards.insert(wk, priority, Arc::clone(&entry), options.prepend);
+      match spec.target {
+        HookTarget::Exact(name_hash, name) => bus.shard_hashed(name_hash).insert(name_hash, name, priority, Arc::clone(&entry), options.prepend),
+        HookTarget::Wild(wk) => bus.wildcards.insert(wk, priority, Arc::clone(&entry), options.prepend),
       }
       std::sync::atomic::fence(Ordering::SeqCst);
       if !entry.is_alive() {
@@ -4837,6 +4832,34 @@ impl Context {
     Ok(disp)
   }
   ev_subs!(ctx);
+}
+
+#[derive(Clone, Copy)]
+struct FastSliceCtx<'a> {
+  name: &'a str,
+  snap: &'a HookSnap,
+  bus_disp_ep: &'a AtomicU64,
+  scope: &'a Scope,
+}
+#[derive(Clone, Copy)]
+struct EventTlsKey {
+  tls_idx: usize,
+  shard_idx: usize,
+  tid: TypeId,
+  ver: u64,
+  wild_epoch: u64,
+}
+enum HookTarget {
+  Exact(u64, &'static str),
+  Wild(WildcardKey),
+}
+struct RegisterSpec {
+  label: EffectLabel,
+  target: HookTarget,
+  payload_ty: TypeId,
+  payload_name: &'static str,
+  output_name: &'static str,
+  once: bool,
 }
 
 struct BailTrace<R> {

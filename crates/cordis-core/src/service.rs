@@ -349,6 +349,16 @@ impl TypedShard {
 static EMPTY_NAMED_SHARD: LazyLock<Arc<NamedShard>> = LazyLock::new(|| Arc::new(NamedShard::default()));
 static EMPTY_TYPED_SHARD: LazyLock<Arc<TypedShard>> = LazyLock::new(|| Arc::new(TypedShard::Empty));
 
+#[derive(Clone, Copy)]
+struct SlotLookup<'a> {
+  name: &'a str,
+  name_hash: u64,
+  typed: Option<TypeId>,
+  realm: RealmId,
+  iso_id: u64,
+  adm_cache: (u64, u64, u64, bool),
+}
+
 pub(super) struct ServiceRegistryInner {
   id: u64,
   seed: u64,
@@ -387,34 +397,30 @@ impl ServiceRegistryInner {
     (h, self.shard_idx(h, realm))
   }
   #[inline]
-  #[allow(clippy::too_many_arguments)]
-  fn with_slot_and_cache<R>(
-    &self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>, scope: (RealmId, u64), adm_cache: (u64, u64, u64, bool), f: impl FnOnce(&AnyArc, Option<ValueCheckFn>) -> R,
-  ) -> Option<R> {
-    let (realm, iso_id) = scope;
-    let shard_idx = self.shard_idx(name_hash, realm);
-    if let Some(tid) = typed {
+  fn with_slot_and_cache<R>(&self, ctx: &Context, lookup: SlotLookup<'_>, f: impl FnOnce(&AnyArc, Option<ValueCheckFn>) -> R) -> Option<R> {
+    let shard_idx = self.shard_idx(lookup.name_hash, lookup.realm);
+    if let Some(tid) = lookup.typed {
       let guard = self.by_type[shard_idx].load();
-      if let Some(entry) = guard.get(tid, realm) {
+      if let Some(entry) = guard.get(tid, lookup.realm) {
         if !entry.visible_to(ctx) {
           return None;
         }
-        let tls_idx = svc_tls_idx(self.id, name_hash, iso_id);
+        let tls_idx = svc_tls_idx(self.id, lookup.name_hash, lookup.iso_id);
         let _ = SVC_TLS_CACHE.try_with(|c| {
           c[tls_idx].set(SvcTlsSlot {
             reg_id: self.id,
-            iso_id,
+            iso_id: lookup.iso_id,
             tid,
-            realm,
-            adm_fiber_id: adm_cache.0,
-            adm_ep_tag: SvcTlsSlot::pack_ep(adm_cache.1, adm_cache.2),
-            shard_and_flags: SvcTlsSlot::pack_sf(shard_idx, adm_cache.3),
+            realm: lookup.realm,
+            adm_fiber_id: lookup.adm_cache.0,
+            adm_ep_tag: SvcTlsSlot::pack_ep(lookup.adm_cache.1, lookup.adm_cache.2),
+            shard_and_flags: SvcTlsSlot::pack_sf(shard_idx, lookup.adm_cache.3),
           });
         });
         return Some(f(&entry.value, entry.check));
       }
     }
-    self.by_name[shard_idx].load().get(name_hash, name, realm).and_then(|e| e.visible_to(ctx).then(|| f(&e.value, e.check)))
+    self.by_name[shard_idx].load().get(lookup.name_hash, lookup.name, lookup.realm).and_then(|e| e.visible_to(ctx).then(|| f(&e.value, e.check)))
   }
   #[inline(always)]
   fn lookup_tls_shard(&self, name_hash: u64, tid: TypeId, iso_id: u64, adm: Option<(u64, u64, &Fiber)>) -> Option<(usize, RealmId)> {
@@ -559,7 +565,7 @@ impl ServiceRegistryInner {
         };
       }
       let (realm, _) = ctx.realm_and_version(name);
-      return match self.with_slot_and_cache(ctx, name, name_hash, typed, (realm, iso_id), (0, 0, 0, false), |val, chk| f(val, chk)) {
+      return match self.with_slot_and_cache(ctx, SlotLookup { name, name_hash, typed, realm, iso_id, adm_cache: (0, 0, 0, false) }, |val, chk| f(val, chk)) {
         Some(res) => res,
         None => Err(CoreError::NotProvided(name.to_owned())),
       };
@@ -576,7 +582,7 @@ impl ServiceRegistryInner {
     }
     let adm_cache = adm.tls_cache_meta(ctx.fiber().id(), struct_ep, svc_ep);
     let mut f = Some(f);
-    if let Some(res) = self.with_slot_and_cache(ctx, name, name_hash, typed, (realm, iso_id), adm_cache, |val, chk| f.take().map(|f| f(val, chk))).flatten() {
+    if let Some(res) = self.with_slot_and_cache(ctx, SlotLookup { name, name_hash, typed, realm, iso_id, adm_cache }, |val, chk| f.take().map(|f| f(val, chk))).flatten() {
       return res;
     }
     let bound = af.and_then(|af| read(&af.inner.data).dependencies.get(name, realm).cloned()).ok_or_else(|| CoreError::NotProvided(name.to_owned()))?;
