@@ -232,7 +232,7 @@ mod backend {
       let res = (|| {
         let mut scratch = lock(&self.scratch);
         encode_record_into(opts, msg, &mut scratch)?;
-        let wr = if matches!(msg.kind, LoggerType::Error | LoggerType::Warn) { io::stderr().write_all(&scratch.buf) } else { io::stdout().write_all(&scratch.buf) };
+        let wr = if matches!(msg.kind, LoggerType::Error | LoggerType::Warn) { io::stderr().write_all(scratch.as_bytes()) } else { io::stdout().write_all(scratch.as_bytes()) };
         wr.map_err(|e| e.to_string())
       })();
       last_error.set(res.as_ref().err().cloned());
@@ -271,6 +271,15 @@ mod backend {
   enum RecordPayload {
     Encoded { start: usize, end: usize, ts: u64, is_stderr: bool },
     OwnedEncoded { bytes: Box<[u8]>, ts: u64, is_stderr: bool },
+  }
+  impl RecordPayload {
+    #[inline]
+    fn parts<'a>(&'a self, encoded: &'a [u8]) -> (u64, bool, &'a [u8]) {
+      match self {
+        Self::Encoded { start, end, ts, is_stderr } => (*ts, *is_stderr, &encoded[*start..*end]),
+        Self::OwnedEncoded { bytes, ts, is_stderr } => (*ts, *is_stderr, bytes),
+      }
+    }
   }
   enum WorkerCmd<P = ()> {
     Write { payload: RecordPayload, err_gen: u32, extra: P },
@@ -317,8 +326,23 @@ mod backend {
     }
     #[inline]
     fn bytes_full(&self, g: &QueueState<P>, payload_bytes: usize) -> bool {
-      let in_flight = g.queued_bytes.saturating_add(g.draining_bytes);
-      payload_bytes == 0 || in_flight.saturating_add(payload_bytes) > self.max_bytes
+      payload_bytes == 0 || g.queued_bytes.saturating_add(g.draining_bytes).saturating_add(payload_bytes) > self.max_bytes
+    }
+    #[inline]
+    fn notify_full_if(&self, cond: bool) {
+      if cond {
+        self.not_full.notify_all();
+      }
+    }
+    fn lossy_reject_locked(&self, g: &QueueState<P>, payload_bytes: usize, dropped: &AtomicU64) -> Option<&'static str> {
+      if g.closed {
+        Some("worker disconnected")
+      } else if g.queue.len() >= self.cap || (if payload_bytes == 0 { g.queued_bytes.saturating_add(g.draining_bytes) >= self.max_bytes } else { self.bytes_full(g, payload_bytes) }) {
+        dropped.fetch_add(1, Ordering::Relaxed);
+        Some("queue full; record dropped")
+      } else {
+        None
+      }
     }
   }
   trait CoalesceTarget {
@@ -388,27 +412,27 @@ mod backend {
               while g.queue.is_empty() && !g.closed {
                 worker_q.queued.store(0, Ordering::Relaxed);
                 worker_q.urgent.store(false, Ordering::Relaxed);
-                if let Some(since) = dirty_since {
+                let timed_out = if let Some(since) = dirty_since {
                   let rem = WORKER_FLUSH_INTERVAL.saturating_sub(since.elapsed());
                   if rem.is_zero() {
-                    drop(g);
-                    flush_now(&mut state, &mut dirty_since, &mut writes_since_check, false);
-                    g = lock(&worker_q.state.0);
-                    continue;
-                  }
-                  g.worker_waiting = true;
-                  let (next_g, timeout_res) = worker_q.not_empty.wait_timeout(g, rem).unwrap_or_else(|e| e.into_inner());
-                  g = next_g;
-                  g.worker_waiting = false;
-                  if timeout_res.timed_out() && g.queue.is_empty() && !g.closed {
-                    drop(g);
-                    flush_now(&mut state, &mut dirty_since, &mut writes_since_check, false);
-                    g = lock(&worker_q.state.0);
+                    true
+                  } else {
+                    g.worker_waiting = true;
+                    let (next_g, timeout_res) = worker_q.not_empty.wait_timeout(g, rem).unwrap_or_else(|e| e.into_inner());
+                    g = next_g;
+                    g.worker_waiting = false;
+                    timeout_res.timed_out() && g.queue.is_empty() && !g.closed
                   }
                 } else {
                   g.worker_waiting = true;
                   g = worker_q.not_empty.wait(g).unwrap_or_else(|e| e.into_inner());
                   g.worker_waiting = false;
+                  false
+                };
+                if timed_out {
+                  drop(g);
+                  flush_now(&mut state, &mut dirty_since, &mut writes_since_check, false);
+                  g = lock(&worker_q.state.0);
                 }
               }
               if g.queue.is_empty() && g.closed {
@@ -423,9 +447,7 @@ mod backend {
               worker_q.urgent.store(false, Ordering::Relaxed);
               (batch_bytes, g.waiters_full > 0 && batch_bytes < worker_q.max_bytes)
             };
-            if wake_full {
-              worker_q.not_full.notify_all();
-            }
+            worker_q.notify_full_if(wake_full);
             let mut batch_dirty = false;
             let mut drain = local.drain(..);
             while let Some(cmd) = drain.next() {
@@ -480,9 +502,7 @@ mod backend {
                 worker_q.in_flight_bytes.store(g.queued_bytes, Ordering::Release);
                 g.waiters_full > 0
               };
-              if wake_full {
-                worker_q.not_full.notify_all();
-              }
+              worker_q.notify_full_if(wake_full);
             }
             if batch_dirty && dirty_since.is_none() {
               dirty_since = Some(Instant::now());
@@ -501,26 +521,19 @@ mod backend {
             g.closed = true;
             g.waiters_full > 0
           };
-          if wake_full {
-            worker_q.not_full.notify_all();
-          }
+          worker_q.notify_full_if(wake_full);
         })
         .map_err(|e| format!("failed to spawn {name} worker: {e}"))?;
       Ok(Self { q, join: Mutex::new(Some(handle)) })
     }
     #[inline]
-    fn send_with(
-      &self, payload_bytes: usize, make_cmd: impl FnOnce(&mut Vec<u8>) -> WorkerCmd<P>, mode: BackpressureMode, dropped: &AtomicU64, last_error: &ErrorSlot, label: &str,
-    ) -> Result<(), String> {
+    fn send_with(&self, payload_bytes: usize, make_cmd: impl FnOnce(&mut Vec<u8>) -> WorkerCmd<P>, ctx: &SendCtx<'_>) -> Result<(), String> {
       let res = {
         let mut g = lock(&self.q.state.0);
-        match mode {
+        match ctx.mode {
           BackpressureMode::Lossy => {
-            if g.closed {
-              Err("worker disconnected")
-            } else if g.queue.len() >= self.q.cap || self.q.bytes_full(&g, payload_bytes) {
-              dropped.fetch_add(1, Ordering::Relaxed);
-              Err("queue full; record dropped")
+            if let Some(suffix) = self.q.lossy_reject_locked(&g, payload_bytes, ctx.dropped) {
+              Err(suffix)
             } else {
               let cmd = make_cmd(&mut g.encoded_bytes);
               Ok(self.q.push_locked(&mut g, cmd, payload_bytes, false))
@@ -552,11 +565,7 @@ mod backend {
           }
           Ok(())
         }
-        Err(suffix) => {
-          let err = format!("{label} {suffix}");
-          last_error.set_err(err.clone());
-          Err(err)
-        }
+        Err(suffix) => ctx.fail(suffix),
       }
     }
     fn flush_blocking(&self) {
@@ -580,9 +589,7 @@ mod backend {
         if !g.closed {
           g.closed = true;
           self.q.urgent.store(true, Ordering::Release);
-          let ww = g.worker_waiting;
-          g.worker_waiting = false;
-          (ww, g.waiters_full > 0)
+          (std::mem::take(&mut g.worker_waiting), g.waiters_full > 0)
         } else {
           (false, false)
         }
@@ -590,11 +597,8 @@ mod backend {
       if wake_worker {
         self.q.not_empty.notify_one();
       }
-      if wake_full {
-        self.q.not_full.notify_all();
-      }
-      let mut join = lock(&self.join);
-      if let Some(handle) = join.take() {
+      self.q.notify_full_if(wake_full);
+      if let Some(handle) = lock(&self.join).take() {
         let _ = handle.join();
       }
     }
@@ -606,82 +610,52 @@ mod backend {
     last_error: &'a ErrorSlot,
     label: &'a str,
   }
+  impl SendCtx<'_> {
+    #[cold]
+    fn fail(&self, suffix: &str) -> Result<(), String> {
+      let err = format!("{} {suffix}", self.label);
+      self.last_error.set_err(err.clone());
+      Err(err)
+    }
+  }
 
   #[inline]
   fn send_encoded<P: Send + 'static>(w: &WorkerHandle<P>, bytes: &[u8], ts: u64, is_stderr: bool, extra: P, ctx: &SendCtx<'_>) -> Result<(), String> {
     let err_gen = ctx.last_error.epoch_relaxed();
     let len = bytes.len();
-    if len > INLINE_ENCODE_THRESHOLD {
-      let staged = (ctx.mode == BackpressureMode::Block || len <= w.q.max_bytes).then(|| Box::<[u8]>::from(bytes));
-      return w.send_with(
-        len,
-        |_| WorkerCmd::Write { payload: RecordPayload::OwnedEncoded { bytes: staged.unwrap_or_else(|| Box::from(bytes)), ts, is_stderr }, err_gen, extra },
-        ctx.mode,
-        ctx.dropped,
-        ctx.last_error,
-        ctx.label,
-      );
-    }
+    let mut staged = (len > INLINE_ENCODE_THRESHOLD && (ctx.mode == BackpressureMode::Block || len <= w.q.max_bytes)).then(|| Box::<[u8]>::from(bytes));
     w.send_with(
       len,
       |buf| {
-        if len <= buf.capacity().saturating_sub(buf.len()) {
+        let payload = if len <= INLINE_ENCODE_THRESHOLD && len <= buf.capacity().saturating_sub(buf.len()) {
           let start = buf.len();
           buf.extend_from_slice(bytes);
-          WorkerCmd::Write { payload: RecordPayload::Encoded { start, end: buf.len(), ts, is_stderr }, err_gen, extra }
+          RecordPayload::Encoded { start, end: buf.len(), ts, is_stderr }
         } else {
-          WorkerCmd::Write { payload: RecordPayload::OwnedEncoded { bytes: Box::from(bytes), ts, is_stderr }, err_gen, extra }
-        }
+          RecordPayload::OwnedEncoded { bytes: staged.take().unwrap_or_else(|| Box::from(bytes)), ts, is_stderr }
+        };
+        WorkerCmd::Write { payload, err_gen, extra }
       },
-      ctx.mode,
-      ctx.dropped,
-      ctx.last_error,
-      ctx.label,
+      ctx,
     )
   }
 
   fn enqueue_record<'a, P: Send + 'static>(init: impl FnOnce() -> &'a Result<WorkerHandle<P>, String>, msg: &Arc<Message>, opts: FormatOptions, extra: P, ctx: SendCtx<'_>) -> Result<(), String> {
-    let ts = msg.ts;
-    let is_stderr = matches!(msg.kind, LoggerType::Error | LoggerType::Warn);
-    match init() {
-      Ok(w) => {
-        if ctx.mode == BackpressureMode::Lossy {
-          let q = w.q.queued.load(Ordering::Relaxed);
-          let in_flight = w.q.in_flight_bytes.load(Ordering::Relaxed);
-          if q >= w.q.cap || in_flight >= w.q.max_bytes {
-            let fail_suffix = {
-              let g = lock(&w.q.state.0);
-              if g.closed {
-                Some("worker disconnected")
-              } else if g.queue.len() >= w.q.cap || g.queued_bytes.saturating_add(g.draining_bytes) >= w.q.max_bytes {
-                ctx.dropped.fetch_add(1, Ordering::Relaxed);
-                Some("queue full; record dropped")
-              } else {
-                None
-              }
-            };
-            if let Some(suffix) = fail_suffix {
-              let err = format!("{} {suffix}", ctx.label);
-              ctx.last_error.set_err(err.clone());
-              return Err(err);
-            }
-          }
-        }
-        with_encoded_record(opts, msg, |bytes| send_encoded(w, bytes, ts, is_stderr, extra, &ctx)).inspect_err(|err| ctx.last_error.set_err(err.clone()))
-      }
+    let w = match init() {
+      Ok(w) => w,
       Err(err) => {
         ctx.last_error.set_err(err.clone());
-        Err(err.clone())
+        return Err(err.clone());
+      }
+    };
+    if ctx.mode == BackpressureMode::Lossy && (w.q.queued.load(Ordering::Relaxed) >= w.q.cap || w.q.in_flight_bytes.load(Ordering::Relaxed) >= w.q.max_bytes) {
+      let reject = w.q.lossy_reject_locked(&lock(&w.q.state.0), 0, ctx.dropped);
+      if let Some(suffix) = reject {
+        return ctx.fail(suffix);
       }
     }
-  }
-
-  #[inline]
-  fn dispatch_payload(payload: RecordPayload, encoded_bytes: &[u8], mut write: impl FnMut(u64, bool, &[u8]) -> Result<(), String>) -> Result<(), String> {
-    match payload {
-      RecordPayload::Encoded { start, end, ts, is_stderr } => write(ts, is_stderr, &encoded_bytes[start..end]),
-      RecordPayload::OwnedEncoded { bytes, ts, is_stderr } => write(ts, is_stderr, &bytes),
-    }
+    let is_stderr = matches!(msg.kind, LoggerType::Error | LoggerType::Warn);
+    with_encoded_record(opts, msg, |bytes| send_encoded(w, bytes, msg.ts, is_stderr, extra, &ctx)).inspect_err(|err| ctx.last_error.set_err(err.clone()))
   }
 
   struct ConsoleSink {
@@ -727,9 +701,12 @@ mod backend {
         DEFAULT_QUEUE_MAX_BYTES,
         true,
         ConsoleSink::stdio(),
-        |sink, payload, encoded_bytes, err_gen, slot| match dispatch_payload(payload, encoded_bytes, |_ts, is_stderr, buf| sink.write_raw(buf, is_stderr, &slot)) {
-          Ok(()) => slot.clear_if_epoch(err_gen),
-          Err(e) => slot.set_err(e),
+        |sink, payload, encoded_bytes, err_gen, slot| {
+          let (_ts, is_stderr, buf) = payload.parts(encoded_bytes);
+          match sink.write_raw(buf, is_stderr, &slot) {
+            Ok(()) => slot.clear_if_epoch(err_gen),
+            Err(e) => slot.set_err(e),
+          }
         },
         |sink, _| sink.flush_dirty(),
       )
@@ -763,13 +740,16 @@ mod backend {
         worker: OnceLock::new(),
       }
     }
+    fn disconnected_err(&self) -> String {
+      format!("{} worker disconnected", self.label)
+    }
     pub(crate) fn write_record<W, F>(&self, msg: &Arc<Message>, opts: FormatOptions, last_error: &Arc<ErrorSlot>, mut on_write: W, mut on_flush: F) -> Result<(), String>
     where
       W: FnMut(&mut S, &mut bool, u64, bool, &[u8]) -> Result<(), String> + Send + 'static,
       F: FnMut(&mut S) -> io::Result<()> + Send + 'static,
     {
       if self.closed.load(Ordering::Acquire) {
-        let err = format!("{} worker disconnected", self.label);
+        let err = self.disconnected_err();
         last_error.set_err(err.clone());
         return Err(err);
       }
@@ -780,9 +760,9 @@ mod backend {
               let mut init = lock(&self.init);
               if self.closed.load(Ordering::Acquire) {
                 let _ = init.take();
-                return Err(format!("{} worker disconnected", self.label));
+                return Err(self.disconnected_err());
               }
-              init.take().ok_or_else(|| format!("{} worker disconnected", self.label))?
+              init.take().ok_or_else(|| self.disconnected_err())?
             };
             let (w_slot, f_slot) = (Arc::clone(last_error), Arc::clone(last_error));
             WorkerHandle::spawn_sink(
@@ -791,9 +771,12 @@ mod backend {
               self.queue_max_bytes,
               self.coalesce_encoded,
               (state, false),
-              move |(state, dirty), payload, encoded_bytes, err_gen, ()| match dispatch_payload(payload, encoded_bytes, |ts, is_stderr, buf| on_write(state, dirty, ts, is_stderr, buf)) {
-                Ok(()) => w_slot.clear_if_epoch(err_gen),
-                Err(e) => w_slot.set_err(e),
+              move |(state, dirty), payload, encoded_bytes, err_gen, ()| {
+                let (ts, is_stderr, buf) = payload.parts(encoded_bytes);
+                match on_write(state, dirty, ts, is_stderr, buf) {
+                  Ok(()) => w_slot.clear_if_epoch(err_gen),
+                  Err(e) => w_slot.set_err(e),
+                }
               },
               move |(state, dirty), explicit| {
                 if explicit || *dirty {
@@ -815,18 +798,15 @@ mod backend {
     pub(crate) fn dropped_count(&self) -> u64 {
       self.dropped.load(Ordering::Relaxed)
     }
-    fn with_worker(&self, f: impl FnOnce(&WorkerHandle<()>)) {
-      if let Some(Ok(w)) = self.worker.get() {
-        f(w);
-      }
-    }
     pub(crate) fn flush(&self) {
-      self.with_worker(WorkerHandle::flush_blocking);
+      if let Some(Ok(w)) = self.worker.get() {
+        w.flush_blocking();
+      }
     }
     pub(crate) fn shutdown(&self) {
       self.closed.store(true, Ordering::Release);
       let _ = lock(&self.init).take();
-      if let Ok(w) = self.worker.get_or_init(|| Err(format!("{} worker disconnected", self.label))) {
+      if let Ok(w) = self.worker.get_or_init(|| Err(self.disconnected_err())) {
         w.shutdown_blocking();
       }
     }

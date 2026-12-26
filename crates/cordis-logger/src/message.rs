@@ -311,10 +311,6 @@ impl Bindings {
     self.parent.as_ref().and_then(|p| p.get(key))
   }
   #[inline]
-  pub(crate) fn len_hint(&self) -> usize {
-    self.parent.as_ref().map_or(0, BindingsParent::len) + self.overlay.len()
-  }
-  #[inline]
   pub fn is_empty(&self) -> bool {
     self.parent.is_none() && self.overlay.is_empty()
   }
@@ -445,6 +441,7 @@ impl<K: Into<String>> FromIterator<(K, LogValue)> for Bindings {
   }
 }
 impl Serialize for Bindings {
+  #[inline]
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
     use serde::ser::SerializeMap as _;
     let mut map = serializer.serialize_map(Some(self.len()))?;
@@ -458,6 +455,7 @@ impl<'de> Deserialize<'de> for Bindings {
   }
 }
 
+#[inline]
 fn ser_arc_str<S: serde::Serializer>(s: &Arc<str>, ser: S) -> Result<S::Ok, S::Error> {
   ser.serialize_str(s)
 }

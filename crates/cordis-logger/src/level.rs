@@ -13,11 +13,6 @@ pub enum LoggerType {
   Trace,
 }
 impl LoggerType {
-  #[cfg(feature = "json")]
-  #[inline]
-  pub(crate) const fn as_str(self) -> &'static str {
-    ["error", "warn", "info", "debug", "trace"][self as usize]
-  }
   #[inline]
   pub(crate) const fn pretty_badge(self, ansi: bool) -> &'static str {
     if ansi {
