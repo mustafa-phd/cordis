@@ -3089,6 +3089,103 @@ fn template_schema_validates_dir_root_routes_and_render_options() {
   crate::common::assert_err_contains(schema.validate(&invalid_unknown), "bogus_field");
 }
 
+#[cfg(feature = "template")]
+#[test]
+fn template_schema_composes_cordis_template_config_schema_with_full_parity() {
+  use cordis_spec::{ObjectAdditional, SchemaType};
+
+  let (cli_schema, title, _) = cordis_cli::builtin_config_schema(Some("@cordisjs/template")).expect("@cordisjs/template schema");
+  let (alias_schema, alias_title, _) = cordis_cli::builtin_config_schema(Some("template")).expect("template alias schema");
+  assert_eq!(title, "@cordisjs/template");
+  assert_eq!(alias_title, "@cordisjs/template");
+  assert!(std::ptr::eq(cli_schema, alias_schema), "template alias must return the exact same schema");
+
+  let crate_schema = cordis_template::config_schema();
+  let cli_only_keys = ["dir", "root", "routes"];
+
+  // Structural parity: omitting CLI-only fields yields the exact cordis_template::config_schema()
+  // (field names, types, constraints, descriptions, and ObjectAdditional::Closed).
+  assert_eq!(cli_schema.clone().omit(cli_only_keys), *crate_schema);
+
+  let SchemaType::Object { fields: cli_fields, additional: cli_additional, .. } = cli_schema else {
+    panic!("expected Object schema for @cordisjs/template");
+  };
+  let SchemaType::Object { fields: crate_fields, additional: crate_additional, .. } = crate_schema else {
+    panic!("expected Object schema for cordis_template::config_schema()");
+  };
+  assert_eq!(*cli_additional, ObjectAdditional::Closed, "merged CLI schema must remain strictly closed");
+  assert_eq!(*crate_additional, ObjectAdditional::Closed, "crate schema must remain strictly closed");
+
+  for key in cli_only_keys {
+    assert!(cli_fields.contains_key(key), "CLI schema must define CLI-only field `{key}`");
+    assert!(!crate_fields.contains_key(key), "crate schema must not define CLI-only field `{key}`");
+  }
+
+  let positive_limits = ["max_fuel", "max_depth", "max_loop_iterations", "max_allocations", "max_artifacts", "max_source_bytes", "max_scoped_per_shard", "max_concurrent_renders"];
+  for key in positive_limits {
+    assert_eq!(cli_fields.get(key), crate_fields.get(key), "numeric limit `{key}` must match crate schema");
+    assert!(cli_schema.validate(&cfg_val!({ key => 1 })).is_ok(), "`{key}` = 1 must validate");
+    assert!(cli_schema.validate(&cfg_val!({ key => 0 })).is_err(), "`{key}` = 0 must fail validation");
+  }
+  assert_eq!(cli_fields.get("render_permit_timeout_ms"), crate_fields.get("render_permit_timeout_ms"));
+  assert!(cli_schema.validate(&cfg_val!({ "render_permit_timeout_ms": 0 })).is_ok());
+  assert!(cli_schema.validate(&cfg_val!({ "render_permit_timeout_ms": -1 })).is_err());
+
+  let render_options_field = cli_fields.get("render_options").expect("render_options field");
+  assert_eq!(Some(render_options_field), crate_fields.get("render_options"), "render_options must match crate schema");
+  let SchemaType::Object { fields: ro_fields, additional: ro_additional, .. } = &render_options_field.schema else {
+    panic!("expected Object schema for render_options");
+  };
+  assert_eq!(*ro_additional, ObjectAdditional::Closed, "render_options must reject unknown fields");
+  for key in ["nonce_policy", "error_mode", "streaming_mode", "boundary_timeout_ms", "render_timeout_ms", "max_output_bytes", "max_suspense_boundaries", "emit_link_headers"] {
+    assert!(ro_fields.contains_key(key), "render_options must contain `{key}`");
+  }
+  assert_eq!(ro_fields.len(), 8, "render_options must have exactly 8 fields");
+
+  // Full combined payload: all 9 numeric limits + all 8 render_options + CLI-only dir/root/routes.
+  let full_valid = cfg_val!({
+    "max_fuel": 10000,
+    "max_depth": 32,
+    "max_loop_iterations": 1000,
+    "max_allocations": 4096,
+    "max_artifacts": 64,
+    "max_source_bytes": 65536,
+    "max_scoped_per_shard": 32,
+    "max_concurrent_renders": 16,
+    "render_permit_timeout_ms": 0,
+    "dir": "pages",
+    "root": "pages",
+    "routes": { "/": "index.cordis", "/stream": { "template": "stream.cordis", "stream": true } },
+    "render_options": {
+      "nonce_policy": "per-request",
+      "error_mode": "fallback",
+      "streaming_mode": "out-of-order",
+      "boundary_timeout_ms": 0,
+      "render_timeout_ms": 5000,
+      "max_output_bytes": 1024,
+      "max_suspense_boundaries": 4,
+      "emit_link_headers": true
+    }
+  });
+  assert!(cli_schema.validate(&full_valid).is_ok(), "full combined config must validate: {:?}", cli_schema.validate(&full_valid));
+
+  // Invalid render_options values and unknown nested/top-level keys must be rejected.
+  for bad in [
+    cfg_val!({ "render_options": { "nonce_policy": "invalid" } }),
+    cfg_val!({ "render_options": { "error_mode": "lenient" } }),
+    cfg_val!({ "render_options": { "streaming_mode": "random" } }),
+    cfg_val!({ "render_options": { "boundary_timeout_ms": -1 } }),
+    cfg_val!({ "render_options": { "render_timeout_ms": -1 } }),
+    cfg_val!({ "render_options": { "max_output_bytes": 0 } }),
+    cfg_val!({ "render_options": { "max_suspense_boundaries": 0 } }),
+    cfg_val!({ "render_options": { "emit_link_headers": "yes" } }),
+    cfg_val!({ "render_options": { "unknown_render_opt": true } }),
+    cfg_val!({ "unknown_top_level": true }),
+  ] {
+    assert!(cli_schema.validate(&bad).is_err(), "expected validation failure for {bad:?}");
+  }
+}
+
 #[cfg(all(feature = "hmr", feature = "template", feature = "server"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn template_hmr_reloads_reverse_dependents_and_enforces_root_dir_eviction_and_isolation() {
