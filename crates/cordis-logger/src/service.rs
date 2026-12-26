@@ -20,16 +20,24 @@ struct CachePadded<T>(T);
 const OK_SHARDS: usize = 32;
 #[cfg(target_arch = "wasm32")]
 const OK_SHARDS: usize = 1;
+#[cfg(not(target_arch = "wasm32"))]
+const SEQ_BATCH: u64 = 64;
 
 #[cfg(not(target_arch = "wasm32"))]
 struct LocalPool {
   msg: Cell<Option<Arc<Message>>>,
   shard: Cell<usize>,
+  seq_svc: Cell<u64>,
+  seq_err_epoch: Cell<u64>,
+  seq_next: Cell<u64>,
+  seq_end: Cell<u64>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 thread_local! {
-  static LOCAL: LocalPool = const { LocalPool { msg: Cell::new(None), shard: Cell::new(usize::MAX) } };
+  static LOCAL: LocalPool = const {
+    LocalPool { msg: Cell::new(None), shard: Cell::new(usize::MAX), seq_svc: Cell::new(0), seq_err_epoch: Cell::new(0), seq_next: Cell::new(0), seq_end: Cell::new(0) }
+  };
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -253,6 +261,10 @@ struct ServiceInner {
   gate: HotGate,
   snapshot: CachePadded<ArcSwap<DispatchSnapshot>>,
   seq: CachePadded<AtomicU64>,
+  #[cfg(not(target_arch = "wasm32"))]
+  err_epoch: CachePadded<AtomicU64>,
+  #[cfg(not(target_arch = "wasm32"))]
+  service_id: u64,
   reg: Mutex<RegistryMeta>,
   empty_bindings: BindingsArc,
   logger_name: Arc<str>,
@@ -277,15 +289,61 @@ impl LoggerService {
     let rule = classify_levels(&cfg, env_filter.as_ref());
     let snap = Arc::new(DispatchSnapshot { epoch: 1, exporters: vec![(1, Arc::new(ConsoleExporter::new()), cfg, rule, Arc::new(ExporterStatus::new()))], env_filter });
     let (max_p1, has_targets, single_static) = compute_gate_meta(&snap);
+    #[cfg(not(target_arch = "wasm32"))]
+    let service_id = {
+      static NEXT_SERVICE_ID: AtomicU64 = AtomicU64::new(1);
+      NEXT_SERVICE_ID.fetch_add(1, Ordering::Relaxed)
+    };
     let inner = ServiceInner {
       gate: HotGate { max_level_plus_one: AtomicU8::new(max_p1), gate: AtomicU64::new(pack_gate(1, max_p1, has_targets, single_static)) },
       snapshot: CachePadded(ArcSwap::new(snap)),
       seq: CachePadded(AtomicU64::new(0)),
+      #[cfg(not(target_arch = "wasm32"))]
+      err_epoch: CachePadded(AtomicU64::new(0)),
+      #[cfg(not(target_arch = "wasm32"))]
+      service_id,
       reg: Mutex::new((1, Some(1))),
       empty_bindings: Arc::default(),
       logger_name: Arc::from("logger"),
     };
     Self { inner: Arc::new(inner) }
+  }
+  #[inline]
+  fn next_sn(&self, is_report: bool) -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      if is_report {
+        return self.inner.seq.0.fetch_add(1, Ordering::Relaxed) + 1;
+      }
+      let svc_id = self.inner.service_id;
+      let err_ep = self.inner.err_epoch.0.load(Ordering::Relaxed);
+      LOCAL
+        .try_with(|l| {
+          let cur = l.seq_next.get();
+          if l.seq_svc.get() == svc_id && l.seq_err_epoch.get() == err_ep && cur < l.seq_end.get() {
+            l.seq_next.set(cur + 1);
+            cur
+          } else {
+            let base = self.inner.seq.0.fetch_add(SEQ_BATCH, Ordering::Relaxed) + 1;
+            l.seq_svc.set(svc_id);
+            l.seq_err_epoch.set(err_ep);
+            l.seq_next.set(base + 1);
+            l.seq_end.set(base + SEQ_BATCH);
+            base
+          }
+        })
+        .unwrap_or_else(|_| self.inner.seq.0.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      let _ = is_report;
+      self.inner.seq.0.fetch_add(1, Ordering::Relaxed) + 1
+    }
+  }
+  #[cold]
+  fn bump_err_epoch(&self) {
+    #[cfg(not(target_arch = "wasm32"))]
+    self.inner.err_epoch.0.fetch_add(1, Ordering::Release);
   }
   #[inline]
   fn snapshot(&self) -> Guard<Arc<DispatchSnapshot>> {
@@ -395,14 +453,17 @@ impl LoggerService {
           return;
         }
       }
-      let sn = self.inner.seq.0.fetch_add(1, Ordering::Relaxed) + 1;
+      let sn = self.next_sn(is_report);
       let (msg, shard_idx) = alloc_message((sn, now_epoch_ms(), kind, level), name, shared_name, args, fill_bindings);
       let err = match entry.1.export_with_config(&msg, &entry.2) {
         Ok(()) if !is_report => {
           entry.4.record_ok_shard(shard_idx, sn);
           None
         }
-        Err(err) if !is_report && entry.4.should_report_err(sn) => Some(err),
+        Err(err) if !is_report && entry.4.should_report_err(sn) => {
+          self.bump_err_epoch();
+          Some(err)
+        }
         _ => None,
       };
       recycle_message(msg);
@@ -416,7 +477,7 @@ impl LoggerService {
     let Some(first_idx) = exporters.iter().position(|e| snap.entry_allows(e, name, level, level_override, &mut fb_cache)) else {
       return;
     };
-    let sn = self.inner.seq.0.fetch_add(1, Ordering::Relaxed) + 1;
+    let sn = self.next_sn(is_report);
     let (msg, shard_idx) = alloc_message((sn, now_epoch_ms(), kind, level), name, shared_name, args, fill_bindings);
     let mut failures = Vec::new();
     for (idx, entry) in exporters[first_idx..].iter().enumerate() {
@@ -426,7 +487,10 @@ impl LoggerService {
       let (_, exp, cfg, _, st) = entry;
       match exp.export_with_config(&msg, cfg) {
         Ok(()) if !is_report => st.record_ok_shard(shard_idx, sn),
-        Err(err) if !is_report && st.should_report_err(sn) => failures.push(err),
+        Err(err) if !is_report && st.should_report_err(sn) => {
+          self.bump_err_epoch();
+          failures.push(err);
+        }
         _ => {}
       }
     }

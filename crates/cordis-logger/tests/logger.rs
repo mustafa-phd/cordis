@@ -3801,3 +3801,438 @@ fn console_stream_routing_split_and_stderr_in_subprocess() {
   assert!(stderr_p.lines().any(|l| l == "[I] cs coexist-stderr-info"), "missing coexisting stderr info line in stderr:\n{stderr_p}");
   assert!(!stdout_p.lines().any(|l| l == "[I] cs coexist-stderr-info"), "coexisting stderr info line leaked to stdout:\n{stdout_p}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn shared_console_shutdown_wakes_blocked_writers_under_full_stdio_queue_in_subprocess() {
+  use std::io::{BufRead, BufReader, Read, Write};
+  use std::process::Stdio;
+
+  const CHILD_ENV: &str = "CORDIS_TEST_SHARED_BLOCK_SHUTDOWN_CHILD";
+  if std::env::var_os(CHILD_ENV).is_some() {
+    let exp = Arc::new(ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false).with_backpressure(BackpressureMode::Block)));
+    let started = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let disconnected = Arc::new(AtomicUsize::new(0));
+    let pad = "B".repeat(32 * 1024);
+
+    // 2 writers pushing 32 KiB records will fill the 64 KiB pipe + 64 KiB BufWriter + 4 MiB queue (~130 records) and block.
+    let mut writers = Vec::new();
+    for t in 0..2usize {
+      let (exp_w, st, done, disc, pad) = (Arc::clone(&exp), Arc::clone(&started), Arc::clone(&completed), Arc::clone(&disconnected), pad.clone());
+      writers.push(std::thread::spawn(move || {
+        for i in 0..256usize {
+          st.fetch_add(1, Ordering::AcqRel);
+          match exp_w.export(&make_msg((t * 256 + i + 1) as u64, 1, "blk", LoggerType::Info, &pad)) {
+            Ok(()) => {
+              done.fetch_add(1, Ordering::AcqRel);
+            }
+            Err(e) => {
+              assert_eq!(e, "console exporter worker disconnected");
+              disc.fetch_add(1, Ordering::AcqRel);
+              break;
+            }
+          }
+        }
+      }));
+    }
+
+    // Wait until writers have saturated the 4 MiB shared queue and both writers are blocked in export().
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while completed.load(Ordering::Acquire) < 100 || started.load(Ordering::Acquire).saturating_sub(completed.load(Ordering::Acquire)) < 2 {
+      assert!(Instant::now() < deadline, "writers did not saturate shared stdio queue in time");
+      std::thread::yield_now();
+    }
+
+    // Call shutdown() on a background thread (flush_blocking waits for stdout pipe to be drained by parent,
+    // while wake_full_waiters MUST immediately unblock the writers BEFORE stdout is drained!).
+    let exp_sd = Arc::clone(&exp);
+    let sd_handle = std::thread::spawn(move || exp_sd.shutdown());
+
+    for w in writers {
+      w.join().unwrap();
+    }
+    assert!(disconnected.load(Ordering::Acquire) > 0, "expected blocked writer(s) to wake with disconnected error");
+
+    // Signal parent via stderr that writers woke up BEFORE stdout was drained.
+    let mut err = std::io::stderr().lock();
+    writeln!(err, "WRITER_DISCONNECTED").unwrap();
+    err.flush().unwrap();
+    drop(err);
+
+    // Now parent drains stdout, allowing flush_blocking() inside shutdown() to complete cleanly.
+    sd_handle.join().unwrap();
+    std::process::exit(0);
+  }
+
+  let exe = std::env::current_exe().unwrap();
+  let mut child = Command::new(exe)
+    .args(["--exact", "shared_console_shutdown_wakes_blocked_writers_under_full_stdio_queue_in_subprocess", "--nocapture", "--test-threads=1"])
+    .env(CHILD_ENV, "1")
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+
+  let mut stdout = child.stdout.take().unwrap();
+  let stderr = child.stderr.take().unwrap();
+
+  // Wait for WRITER_DISCONNECTED on stderr BEFORE reading a single byte from stdout!
+  let (sig_tx, sig_rx) = mpsc::sync_channel(1);
+  let err_reader = std::thread::spawn(move || {
+    let mut reader = BufReader::new(stderr);
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+      if line.trim() == "WRITER_DISCONNECTED" {
+        let _ = sig_tx.send(());
+        break;
+      }
+      line.clear();
+    }
+  });
+
+  sig_rx.recv_timeout(Duration::from_secs(10)).expect("blocked writers did not wake up promptly on shutdown() while stdout pipe was full");
+
+  // Now drain stdout so STDIO_WORKER finishes flushing and child exits cleanly.
+  let out_drainer = std::thread::spawn(move || {
+    let mut sink = [0u8; 64 * 1024];
+    while stdout.read(&mut sink).unwrap_or(0) > 0 {}
+  });
+
+  let (wait_tx, wait_rx) = mpsc::sync_channel(1);
+  let waiter = std::thread::spawn(move || {
+    let _ = wait_tx.send(child.wait());
+  });
+  let status = wait_rx.recv_timeout(Duration::from_secs(10)).expect("child process did not exit cleanly after draining stdout").unwrap();
+  err_reader.join().unwrap();
+  out_drainer.join().unwrap();
+  waiter.join().unwrap();
+  assert!(status.success(), "child failed with status: {status:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn block_mode_exact_byte_bounds_and_zero_byte_flush_never_hang() {
+  let dir = TempDir::new("block-byte-bounds");
+
+  // 1. Minimal queue_max_bytes = 1 (every record is oversized) + flush() under Block mode must never hang.
+  let tiny_path = dir.path().join("tiny.log");
+  let tiny_cfg = ExporterConfig::new().with_timestamps(false).with_queue_capacity(4).with_queue_max_bytes(1).with_backpressure(BackpressureMode::Block);
+  let tiny_exp = FileExporter::new(FileExporterConfig::new(&tiny_path).with_exporter_config(tiny_cfg)).unwrap();
+  for i in 1..=32u64 {
+    tiny_exp.export(&make_msg(i, i, "t", LoggerType::Info, &format!("tiny-{i:02}"))).unwrap();
+  }
+  tiny_exp.flush();
+  tiny_exp.shutdown();
+  assert_eq!(tiny_exp.dropped_count(), 0);
+  assert_eq!(std::fs::read_to_string(&tiny_path).unwrap().lines().count(), 32);
+
+  // 2. Exact-fit queue_max_bytes (2 records fit exactly) across 4 threads under Block mode.
+  let sample = make_msg(1, 1, "b", LoggerType::Info, "0123456789");
+  let sample_len = encode_record(FormatOptions::from_config(&ExporterConfig::new().with_timestamps(false)), &sample).unwrap().len();
+  let exact_path = dir.path().join("exact.log");
+  let exact_cfg = ExporterConfig::new().with_timestamps(false).with_queue_capacity(8).with_queue_max_bytes(sample_len * 2).with_backpressure(BackpressureMode::Block);
+  let exact_exp = Arc::new(FileExporter::new(FileExporterConfig::new(&exact_path).with_exporter_config(exact_cfg)).unwrap());
+
+  let barrier = Arc::new(Barrier::new(4));
+  let handles: Vec<_> = (0..4usize)
+    .map(|t| {
+      let (exp, b) = (Arc::clone(&exact_exp), Arc::clone(&barrier));
+      std::thread::spawn(move || {
+        b.wait();
+        for i in 0..64usize {
+          exp.export(&make_msg((t * 64 + i + 1) as u64, 1, "b", LoggerType::Info, "0123456789")).unwrap();
+          if i % 16 == 0 {
+            exp.flush();
+          }
+        }
+      })
+    })
+    .collect();
+  for h in handles {
+    h.join().unwrap();
+  }
+  exact_exp.flush();
+  exact_exp.shutdown();
+  assert_eq!(exact_exp.dropped_count(), 0);
+  assert_eq!(exact_exp.last_error(), None);
+  assert_eq!(std::fs::read_to_string(&exact_path).unwrap().lines().count(), 256);
+}
+
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+#[test]
+fn shared_console_multi_exporter_error_slot_propagation_and_cleanup_in_subprocess() {
+  use std::io::{BufRead, BufReader, Read, Write};
+  use std::process::Stdio;
+
+  const CHILD_ENV: &str = "CORDIS_TEST_MULTI_SLOT_ERR_CHILD";
+  const RESULT_ENV: &str = "CORDIS_TEST_MULTI_SLOT_ERR_RESULT";
+
+  if std::env::var_os(CHILD_ENV).is_some() {
+    let result_path = std::env::var_os(RESULT_ENV).expect("missing result path");
+
+    // 1. Churn 16 shared exporters (write, flush, shutdown, drop) to verify slot reuse and cleanup.
+    for round in 0..16usize {
+      let tmp = ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false));
+      let _ = tmp.export(&make_msg((round + 1) as u64, 1, "churn", LoggerType::Warn, "stderr-ok"));
+      tmp.shutdown();
+    }
+
+    // Signal parent that libtest banner has been printed, then wait for parent to close stdout & stdin.
+    {
+      let mut out = std::io::stdout().lock();
+      writeln!(out, "\nREADY").unwrap();
+      out.flush().unwrap();
+    }
+    let mut byte = [0u8; 1];
+    let _ = std::io::stdin().read(&mut byte);
+
+    // 2. Create 32 active shared exporters + 1 untouched exporter; parent closed stdout so stdout flush fails with BrokenPipe.
+    let exporters: Vec<ConsoleExporter> = (0..32).map(|_| ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false))).collect();
+    let untouched = ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false));
+    for (idx, exp) in exporters.iter().enumerate() {
+      // Write multiple times per exporter to ensure O(1) deduped pending-slot tracking.
+      for j in 0..4usize {
+        let _ = exp.export(&make_msg((idx * 4 + j + 1) as u64, 1, "slot", LoggerType::Info, "to-broken-stdout"));
+      }
+    }
+    exporters[0].flush();
+
+    let err_count = exporters.iter().filter(|e| e.last_error().is_some()).count();
+    let untouched_clean = untouched.last_error().is_none();
+    for exp in &exporters {
+      exp.shutdown();
+    }
+    untouched.shutdown();
+
+    std::fs::write(&result_path, format!("{err_count}\n{untouched_clean}\n")).unwrap();
+    std::process::exit(0);
+  }
+
+  let dir = TempDir::new("multi-slot-err");
+  let result_path = dir.path().join("result.txt");
+  let exe = std::env::current_exe().unwrap();
+  let mut child = Command::new(exe)
+    .args(["--exact", "shared_console_multi_exporter_error_slot_propagation_and_cleanup_in_subprocess", "--nocapture", "--test-threads=1"])
+    .env(CHILD_ENV, "1")
+    .env(RESULT_ENV, &result_path)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .spawn()
+    .unwrap();
+
+  let stdout = child.stdout.take().unwrap();
+  let stdin = child.stdin.take().unwrap();
+  let mut reader = BufReader::new(stdout);
+  let mut line = String::new();
+  while reader.read_line(&mut line).unwrap_or(0) > 0 {
+    if line.trim() == "READY" {
+      break;
+    }
+    line.clear();
+  }
+  // Close stdout read end first so child's stdout flush hits EPIPE/BrokenPipe, then release child by closing stdin.
+  drop(reader);
+  drop(stdin);
+
+  let status = child.wait().unwrap();
+  assert!(status.success(), "child failed: {status:?}");
+  let raw = std::fs::read_to_string(&result_path).unwrap();
+  let mut lines = raw.lines();
+  let err_count: usize = lines.next().unwrap().parse().unwrap();
+  let untouched_clean: bool = lines.next().unwrap().parse().unwrap();
+  assert_eq!(err_count, 32, "all 32 participating shared ConsoleExporters must observe the stdout flush error");
+  assert!(untouched_clean, "untouched ConsoleExporter must not receive errors from sibling writers");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn multithreaded_console_exporter_flush_shutdown_isolation_under_contention() {
+  const CHILD_ENV: &str = "CORDIS_TEST_MT_CONSOLE_ISOLATION_CHILD";
+  const COUNTS_ENV: &str = "CORDIS_TEST_MT_CONSOLE_ISOLATION_COUNTS";
+
+  if std::env::var_os(CHILD_ENV).is_some() {
+    println!();
+    let counts_path = std::env::var_os(COUNTS_ENV).expect("missing counts path");
+    let exp_lossy = Arc::new(ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false).with_backpressure(BackpressureMode::Lossy)));
+    let exp_block = Arc::new(ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false).with_backpressure(BackpressureMode::Block)));
+
+    const THREADS: usize = 8;
+    const PER_THREAD: usize = 250;
+    let barrier = Arc::new(Barrier::new(THREADS + 1));
+    let lossy_ok = Arc::new(AtomicUsize::new(0));
+    let lossy_dropped = Arc::new(AtomicUsize::new(0));
+    let block_ok = Arc::new(AtomicUsize::new(0));
+
+    let mut handles = Vec::new();
+    for t in 0..THREADS {
+      let (el, eb, b, lok, ldrop, bok) = (Arc::clone(&exp_lossy), Arc::clone(&exp_block), Arc::clone(&barrier), Arc::clone(&lossy_ok), Arc::clone(&lossy_dropped), Arc::clone(&block_ok));
+      handles.push(std::thread::spawn(move || {
+        b.wait();
+        for i in 0..PER_THREAD {
+          let sn = (t * PER_THREAD + i + 1) as u64;
+          match el.export(&make_msg(sn, sn, "iso_a", LoggerType::Info, &format!("a-{t}-{i}"))) {
+            Ok(()) => {
+              lok.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(e) => {
+              if e == "console exporter queue full; record dropped" {
+                ldrop.fetch_add(1, Ordering::Relaxed);
+              } else {
+                assert_eq!(e, "console exporter worker disconnected");
+              }
+            }
+          }
+          eb.export(&make_msg(sn, sn, "iso_b", LoggerType::Info, &format!("b-{t}-{i}"))).expect("sibling Block exporter must not be affected by exp_lossy shutdown");
+          bok.fetch_add(1, Ordering::Relaxed);
+          if i % 64 == 0 {
+            eb.flush();
+          }
+        }
+      }));
+    }
+
+    // Shut down exp_lossy mid-flight while exp_block continues under 8-thread contention.
+    barrier.wait();
+    exp_lossy.shutdown();
+
+    for h in handles {
+      h.join().unwrap();
+    }
+
+    assert_eq!(exp_lossy.dropped_count() as usize, lossy_dropped.load(Ordering::Acquire));
+    assert_eq!(exp_lossy.export(&make_msg(999_999, 1, "iso_a", LoggerType::Info, "after-sd")).unwrap_err(), "console exporter worker disconnected");
+    assert_eq!(exp_block.dropped_count(), 0);
+    exp_block.flush();
+    exp_block.shutdown();
+
+    std::fs::write(&counts_path, format!("{}\n{}\n", lossy_ok.load(Ordering::Acquire), block_ok.load(Ordering::Acquire))).unwrap();
+    std::process::exit(0);
+  }
+
+  let dir = TempDir::new("mt-console-iso");
+  let counts_path = dir.path().join("counts.txt");
+  let output = run_child_test_with_env("multithreaded_console_exporter_flush_shutdown_isolation_under_contention", CHILD_ENV, &[(COUNTS_ENV, counts_path.as_os_str())], Duration::from_secs(20));
+  let raw = std::fs::read_to_string(&counts_path).unwrap();
+  let mut lines = raw.lines();
+  let expected_a: usize = lines.next().unwrap().parse().unwrap();
+  let expected_b: usize = lines.next().unwrap().parse().unwrap();
+  assert_eq!(expected_b, 8 * 250);
+
+  let stdout = String::from_utf8(output.stdout).unwrap();
+  let actual_a = stdout.lines().filter(|l| l.starts_with("[I] iso_a ")).count();
+  let actual_b = stdout.lines().filter(|l| l.starts_with("[I] iso_b ")).count();
+  assert_eq!(actual_a, expected_a, "all accepted records on shut-down exporter must flush");
+  assert_eq!(actual_b, expected_b, "all sibling Block exporter records must flush");
+  assert!(!stdout.contains("after-sd"), "post-shutdown record must not be written");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_exporter_coalescing_preserves_exact_rotation_boundaries_across_all_policies() {
+  const HOUR_MS: u64 = 3_600_000;
+  const MIN_MS: u64 = 60_000;
+
+  let dir = TempDir::new("coalesce-rot-bounds");
+  let base_cfg = ExporterConfig::new().with_timestamps(false).with_backpressure(BackpressureMode::Block);
+  let sample = make_msg(1, 1, "r", LoggerType::Info, "line-000");
+  let line_len = encode_record(FormatOptions::from_config(&base_cfg), &sample).unwrap().len() as u64;
+
+  // 1. Exact Size boundary: 2 lines per file, queued in one un-flushed burst of 6 lines.
+  {
+    let sub = dir.path().join("size");
+    let path = sub.join("s.log");
+    let exp = FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(base_cfg.clone()).with_rotation(RotationPolicy::Size(line_len * 2))).unwrap();
+    for i in 0..6u64 {
+      exp.export(&make_msg(i + 1, DAY_MS + i, "r", LoggerType::Info, &format!("line-{i:03}"))).unwrap();
+    }
+    exp.flush();
+    exp.shutdown();
+
+    let archives = list_rotated(&sub, "s.log.");
+    assert_eq!(archives.len(), 2, "expected 2 archives for 6 lines with 2-line limit, got {archives:?}");
+    let mut all_lines = Vec::new();
+    for name in &archives {
+      let text = std::fs::read_to_string(sub.join(name)).unwrap();
+      let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+      assert_eq!(lines.len(), 2, "archive {name} must contain exactly 2 lines");
+      all_lines.extend(lines);
+    }
+    let active_lines: Vec<String> = std::fs::read_to_string(&path).unwrap().lines().map(str::to_owned).collect();
+    assert_eq!(active_lines.len(), 2, "active file must contain exactly 2 lines");
+    all_lines.extend(active_lines);
+    let expected: Vec<String> = (0..6).map(|i| format!("[I] r line-{i:03}")).collect();
+    assert_eq!(all_lines, expected);
+  }
+
+  // 2. Daily, Hourly, Minutely: single un-flushed burst crossing 3 time buckets.
+  for (label, policy, step_ms, counts) in
+    [("daily", RotationPolicy::Daily, DAY_MS, [3usize, 4, 2]), ("hourly", RotationPolicy::Hourly, HOUR_MS, [3usize, 3, 2]), ("minutely", RotationPolicy::Minutely, MIN_MS, [2usize, 3, 2])]
+  {
+    let sub = dir.path().join(label);
+    let path = sub.join("t.log");
+    let exp = FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(base_cfg.clone()).with_rotation(policy)).unwrap();
+    let mut sn = 1u64;
+    for (bucket_idx, &cnt) in counts.iter().enumerate() {
+      let base_ts = DAY_MS + (bucket_idx as u64) * step_ms;
+      for j in 0..cnt {
+        exp.export(&make_msg(sn, base_ts + j as u64, "r", LoggerType::Info, &format!("b{bucket_idx}-i{j:02}"))).unwrap();
+        sn += 1;
+      }
+    }
+    exp.flush();
+    exp.shutdown();
+
+    let archives = list_rotated(&sub, "t.log.");
+    assert_eq!(archives.len(), 2, "{label}: expected 2 archives, got {archives:?}");
+    for (bucket_idx, name) in archives.iter().enumerate() {
+      let lines: Vec<String> = std::fs::read_to_string(sub.join(name)).unwrap().lines().map(str::to_owned).collect();
+      assert_eq!(lines.len(), counts[bucket_idx], "{label} bucket {bucket_idx} line count mismatch");
+      assert!(lines.iter().all(|l| l.contains(&format!("b{bucket_idx}-"))), "{label} archive {name} mixed buckets: {lines:?}");
+    }
+    let active_lines: Vec<String> = std::fs::read_to_string(&path).unwrap().lines().map(str::to_owned).collect();
+    assert_eq!(active_lines.len(), counts[2], "{label} active bucket line count mismatch");
+    assert!(active_lines.iter().all(|l| l.contains("b2-")), "{label} active file mixed buckets: {active_lines:?}");
+  }
+
+  // 3. Combined *OrSize policies: burst triggering BOTH size rotation inside a bucket AND time-bucket rotation.
+  for (label, policy, step_ms) in [
+    ("daily-or-size", RotationPolicy::DailyOrSize(line_len * 2), DAY_MS),
+    ("hourly-or-size", RotationPolicy::HourlyOrSize(line_len * 2), HOUR_MS),
+    ("minutely-or-size", RotationPolicy::MinutelyOrSize(line_len * 2), MIN_MS),
+  ] {
+    let sub = dir.path().join(label);
+    let path = sub.join("c.log");
+    let exp = FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(base_cfg.clone()).with_rotation(policy)).unwrap();
+    // Bucket 0: 3 records (triggers size rotation after 2 -> archive 1 has 2, then 1 remains before bucket 1).
+    // Bucket 1: 3 records (triggers time rotation of the 1 remaining bucket-0 record, then size rotation after 2 -> 1 remains in active).
+    let mut expected = Vec::new();
+    let mut sn = 1u64;
+    for b in 0..2u64 {
+      let base_ts = DAY_MS + b * step_ms;
+      for j in 0..3usize {
+        let text = format!("b{b}-i0{j}x");
+        exp.export(&make_msg(sn, base_ts + j as u64, "r", LoggerType::Info, &text)).unwrap();
+        expected.push(format!("[I] r {text}"));
+        sn += 1;
+      }
+    }
+    exp.flush();
+    exp.shutdown();
+
+    let archives = list_rotated(&sub, "c.log.");
+    assert_eq!(archives.len(), 3, "{label}: expected 3 archives (2 size + 1 time), got {archives:?}");
+    let mut actual = Vec::new();
+    let expected_counts = [2usize, 1, 2, 1];
+    let files: Vec<_> = archives.iter().map(|n| sub.join(n)).chain(std::iter::once(path)).collect();
+    for (idx, file_path) in files.iter().enumerate() {
+      let raw = std::fs::read_to_string(file_path).unwrap();
+      assert!(raw.len() as u64 <= line_len * 2, "{label}: file {file_path:?} exceeded size limit");
+      let lines: Vec<String> = raw.lines().map(str::to_owned).collect();
+      assert_eq!(lines.len(), expected_counts[idx], "{label}: file {idx} line count mismatch: {lines:?}");
+      actual.extend(lines);
+    }
+    assert_eq!(actual, expected, "{label}: coalescing lost or reordered lines across rotation boundaries");
+  }
+}

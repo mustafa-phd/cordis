@@ -163,3 +163,136 @@ fn run_perf_benchmarks() {
   });
   exp_rot.shutdown();
 }
+
+#[test]
+#[ignore = "performance benchmark; run with cargo test --release --all-features -p cordis-logger --test perf_bench bench_mt_console_and_rotation -- --ignored --nocapture"]
+fn bench_mt_console_and_rotation() {
+  use std::process::{Command, Stdio};
+  use std::sync::Barrier;
+  use std::sync::atomic::{AtomicU64, Ordering};
+  use std::time::Instant;
+
+  use cordis_logger::{ConsoleExporter, LoggerService};
+
+  const CHILD_ENV: &str = "CORDIS_BENCH_MT_CONSOLE_CHILD";
+  const OUT_ENV: &str = "CORDIS_BENCH_MT_CONSOLE_OUT";
+
+  if std::env::var_os(CHILD_ENV).is_none() {
+    let dir = TempDir::new("mt-bench-out");
+    let out_path = dir.join("results.txt");
+    let exe = std::env::current_exe().unwrap();
+    let status = Command::new(exe)
+      .args(["--exact", "bench_mt_console_and_rotation", "--ignored", "--nocapture", "--test-threads=1"])
+      .env(CHILD_ENV, "1")
+      .env(OUT_ENV, &out_path)
+      .stdout(Stdio::null())
+      .stderr(Stdio::null())
+      .status()
+      .unwrap();
+    assert!(status.success(), "benchmark child failed: {status:?}");
+    let report = std::fs::read_to_string(&out_path).unwrap();
+    print!("{report}");
+    return;
+  }
+
+  let out_path = std::env::var_os(OUT_ENV).unwrap();
+  let mut report = String::new();
+  use std::fmt::Write as _;
+
+  // 1. Multi-threaded ConsoleExporter via LoggerService (default shared STDIO_WORKER)
+  // Warm up STDIO_WORKER once.
+  let warm = ConsoleExporter::new();
+  let msg = ascii_msg();
+  let _ = warm.export_shared(&msg);
+  warm.flush();
+  warm.shutdown();
+
+  const PER_THREAD: usize = 50_000;
+  let _ = writeln!(report, "\n=== Multi-threaded ConsoleExporter (LoggerService) ===");
+  for (mode_name, mode) in [("Lossy", BackpressureMode::Lossy), ("Block", BackpressureMode::Block)] {
+    for &threads in &[1usize, 2, 4, 8, 16] {
+      let svc = LoggerService::new();
+      if let Some(cid) = svc.console_exporter_id() {
+        svc.remove_exporter(cid);
+      }
+      svc.refresh_env_log_filter_from(|_| None);
+      let exp = Arc::new(ConsoleExporter::with_config(ExporterConfig::new().with_backpressure(mode)));
+      svc.register_exporter(exp.clone());
+
+      let barrier = Arc::new(Barrier::new(threads));
+      let total_ops = (threads * PER_THREAD) as u64;
+      let start_barrier = Arc::new(Barrier::new(threads + 1));
+      let end_barrier = Arc::new(Barrier::new(threads + 1));
+      let mut handles = Vec::with_capacity(threads);
+
+      for t in 0..threads {
+        let (svc, b, sb, eb) = (svc.clone(), Arc::clone(&barrier), Arc::clone(&start_barrier), Arc::clone(&end_barrier));
+        handles.push(std::thread::spawn(move || {
+          let log = svc.logger(format!("http:worker:{t}"));
+          let mut lats = Vec::with_capacity(PER_THREAD / 8 + 1);
+          b.wait();
+          sb.wait();
+          for i in 0..PER_THREAD {
+            let sample = (i & 7) == 0;
+            let t0 = if sample { Some(Instant::now()) } else { None };
+            log.info(vec![LogValue::from("request completed"), LogValue::Uint(200), LogValue::Float(12.345), LogValue::Bool(true)]);
+            if let Some(t0) = t0 {
+              lats.push(t0.elapsed().as_nanos() as u64);
+            }
+          }
+          eb.wait();
+          lats
+        }));
+      }
+
+      start_barrier.wait();
+      let t_start = Instant::now();
+      end_barrier.wait();
+      exp.flush();
+      let elapsed = t_start.elapsed();
+
+      let mut all_lats = Vec::with_capacity(threads * (PER_THREAD / 8 + 1));
+      for h in handles {
+        all_lats.extend(h.join().unwrap());
+      }
+      all_lats.sort_unstable();
+      let p99 = all_lats[(all_lats.len() * 99) / 100];
+      let dropped = exp.dropped_count();
+      let drop_pct = (dropped as f64) * 100.0 / (total_ops as f64);
+      let rec_per_sec = (total_ops as f64) / elapsed.as_secs_f64();
+      let _ = writeln!(report, "console_{mode_name:<5} {threads:>2}T: {:>10.0} rec/s | p99={:>6} ns | drops={:>6}/{total_ops} ({drop_pct:>5.2}%)", rec_per_sec, p99, dropped);
+      exp.shutdown();
+    }
+  }
+
+  // 2. Rotating FileExporter throughput (no rotation triggered)
+  let _ = writeln!(report, "\n=== Rotating FileExporter (no rotation triggered) ===");
+  let dir = TempDir::new("file-rot-bench");
+  const FILE_OPS: usize = 200_000;
+  let total_written = AtomicU64::new(0);
+  for (label, policy) in [("None", RotationPolicy::None), ("Size(64MiB)", RotationPolicy::Size(64 * 1024 * 1024)), ("Daily", RotationPolicy::Daily)] {
+    let path = dir.join(format!("bench-{label}.log"));
+    let exp =
+      FileExporter::new(FileExporterConfig::new(&path).with_rotation(policy).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Pretty).with_backpressure(BackpressureMode::Block)))
+        .unwrap();
+    // Warm up
+    for _ in 0..1_000 {
+      exp.export_shared(&msg).unwrap();
+    }
+    exp.flush();
+
+    let t0 = Instant::now();
+    for _ in 0..FILE_OPS {
+      exp.export_shared(&msg).unwrap();
+    }
+    exp.flush();
+    let elapsed = t0.elapsed();
+    let rec_per_sec = (FILE_OPS as f64) / elapsed.as_secs_f64();
+    let ns_op = elapsed.as_nanos() as f64 / (FILE_OPS as f64);
+    let _ = writeln!(report, "file_rot_{label:<11}: {:>10.0} rec/s | {:>6.1} ns/op", rec_per_sec, ns_op);
+    total_written.fetch_add(FILE_OPS as u64, Ordering::Relaxed);
+    exp.shutdown();
+  }
+  let _ = black_box(total_written.load(Ordering::Relaxed));
+  std::fs::write(&out_path, report).unwrap();
+}
