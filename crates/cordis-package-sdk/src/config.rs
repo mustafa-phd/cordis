@@ -11,19 +11,47 @@ use serde::de::DeserializeOwned;
 const WIRE_OPTS: ConfigDecodeOptions =
   ConfigDecodeOptions { reject_non_finite_floats: true, check_ignored_depth: true, checked_int_narrowing: true, ..ConfigDecodeOptions::new(MAX_CONFIG_DECODE_DEPTH) };
 
-methods! {
-  #[inline] fn map_cfg_err(err: ConfigDecodeError) -> GuestError { match err { ConfigDecodeError::DepthExceeded { max } => GuestError::DepthExceeded { max }, ConfigDecodeError::Message(msg) => GuestError::ConfigDecode(msg) } }
-  /// Deserializes a [`WireConfigValue`] into `T`, enforcing [`MAX_CONFIG_DECODE_DEPTH`].
-  pub fn decode_wire_config<T: DeserializeOwned>(value: &WireConfigValue) -> Result<T, GuestError> { deserialize_config_node(WireConfigNode(value), WIRE_OPTS).map_err(map_cfg_err) }
+#[inline]
+fn map_cfg_err(err: ConfigDecodeError) -> GuestError {
+  match err {
+    ConfigDecodeError::DepthExceeded { max } => GuestError::DepthExceeded { max },
+    ConfigDecodeError::Message(msg) => GuestError::ConfigDecode(msg),
+  }
+}
+
+/// Deserializes a [`WireConfigValue`] into `T`, enforcing [`MAX_CONFIG_DECODE_DEPTH`].
+pub fn decode_wire_config<T: DeserializeOwned>(value: &WireConfigValue) -> Result<T, GuestError> {
+  deserialize_config_node(WireConfigNode(value), WIRE_OPTS).map_err(map_cfg_err)
 }
 
 #[derive(Clone, Copy)]
 struct WireConfigNode<'a>(&'a WireConfigValue);
 impl<'de> ConfigNode<'de> for WireConfigNode<'de> {
-  methods! {
-    #[inline] fn kind(self) -> ConfigNodeKind<'de> { match self.0 { WireConfigValue::Null => ConfigNodeKind::Null, WireConfigValue::Bool(b) => ConfigNodeKind::Bool(*b), WireConfigValue::Int(i) => ConfigNodeKind::Int(*i), WireConfigValue::Float(f) => ConfigNodeKind::Float(*f), WireConfigValue::String(s) => ConfigNodeKind::String(s.as_str()), WireConfigValue::Array(items) => ConfigNodeKind::Array(items.len()), WireConfigValue::Object(entries) => ConfigNodeKind::Object(entries.len()) } }
-    #[inline] fn array_get(self, index: usize) -> Option<Self> { match self.0 { WireConfigValue::Array(items) => items.get(index).map(Self), _ => None } }
-    #[inline] fn object_get(self, index: usize) -> Option<(&'de str, Self)> { match self.0 { WireConfigValue::Object(entries) => entries.get(index).map(|(k, v)| (k.as_str(), Self(v))), _ => None } }
+  #[inline]
+  fn kind(self) -> ConfigNodeKind<'de> {
+    match self.0 {
+      WireConfigValue::Null => ConfigNodeKind::Null,
+      WireConfigValue::Bool(b) => ConfigNodeKind::Bool(*b),
+      WireConfigValue::Int(i) => ConfigNodeKind::Int(*i),
+      WireConfigValue::Float(f) => ConfigNodeKind::Float(*f),
+      WireConfigValue::String(s) => ConfigNodeKind::String(s.as_str()),
+      WireConfigValue::Array(items) => ConfigNodeKind::Array(items.len()),
+      WireConfigValue::Object(entries) => ConfigNodeKind::Object(entries.len()),
+    }
+  }
+  #[inline]
+  fn array_get(self, index: usize) -> Option<Self> {
+    match self.0 {
+      WireConfigValue::Array(items) => items.get(index).map(Self),
+      _ => None,
+    }
+  }
+  #[inline]
+  fn object_get(self, index: usize) -> Option<(&'de str, Self)> {
+    match self.0 {
+      WireConfigValue::Object(entries) => entries.get(index).map(|(k, v)| (k.as_str(), Self(v))),
+      _ => None,
+    }
   }
 }
 
@@ -54,12 +82,30 @@ mod flat_wire {
     InvalidTag,
   }
   impl From<WireCursorError> for InlineErr {
-    methods! { #[inline(always)] fn from(err: WireCursorError) -> Self { Self::Wire(err) } }
+    #[inline(always)]
+    fn from(err: WireCursorError) -> Self {
+      Self::Wire(err)
+    }
   }
-  methods! {
-    #[cold] fn map_wire_err(err: WireCursorError) -> GuestError { GuestError::Postcard(match err { WireCursorError::UnexpectedEnd => PostcardError::DeserializeUnexpectedEnd, WireCursorError::BadVarint(_) | WireCursorError::LimitExceeded { .. } => PostcardError::DeserializeBadVarint, WireCursorError::BadUtf8 => PostcardError::DeserializeBadUtf8 }) }
-    #[cold] fn map_inline_err(err: InlineErr) -> GuestError { match err { InlineErr::Wire(e) => map_wire_err(e), InlineErr::BadBool => GuestError::Postcard(PostcardError::DeserializeBadBool), InlineErr::InvalidTag | InlineErr::Overflow => GuestError::ConfigDecode(String::from("invalid wire config discriminant")) } }
-    #[inline(always)] fn zigzag_i64(zz: u64) -> i64 { ((zz >> 1) as i64) ^ (-((zz & 1) as i64)) }
+  #[cold]
+  fn map_wire_err(err: WireCursorError) -> GuestError {
+    GuestError::Postcard(match err {
+      WireCursorError::UnexpectedEnd => PostcardError::DeserializeUnexpectedEnd,
+      WireCursorError::BadVarint(_) | WireCursorError::LimitExceeded { .. } => PostcardError::DeserializeBadVarint,
+      WireCursorError::BadUtf8 => PostcardError::DeserializeBadUtf8,
+    })
+  }
+  #[cold]
+  fn map_inline_err(err: InlineErr) -> GuestError {
+    match err {
+      InlineErr::Wire(e) => map_wire_err(e),
+      InlineErr::BadBool => GuestError::Postcard(PostcardError::DeserializeBadBool),
+      InlineErr::InvalidTag | InlineErr::Overflow => GuestError::ConfigDecode(String::from("invalid wire config discriminant")),
+    }
+  }
+  #[inline(always)]
+  fn zigzag_i64(zz: u64) -> i64 {
+    ((zz >> 1) as i64) ^ (-((zz & 1) as i64))
   }
 
   struct InlineArena<'de> {
@@ -132,49 +178,45 @@ mod flat_wire {
     }
   }
   #[inline(always)]
-  fn parse_leaf_or_recurse<'de>(tag: u8, cursor: &mut WireCursor<'de>, arena: &mut InlineArena<'de>, depth: usize) -> Result<Node<'de, u16>, InlineErr> {
+  fn parse_inline_child<'de>(tag: u8, cursor: &mut WireCursor<'de>, arena: &mut InlineArena<'de>, depth: usize) -> Result<Node<'de, u16>, InlineErr> {
     match tag {
       4 => Ok(Node::String(cursor.read_str()?)),
       2 => Ok(Node::Int(zigzag_i64(cursor.read_varint_u64()?))),
-      5 | 6 => parse_inline(tag, cursor, arena, depth),
+      5 => parse_array_inline(cursor, arena, depth),
+      6 => parse_object_inline(cursor, arena, depth),
       _ => parse_scalar_rare(tag, cursor),
     }
   }
-  fn parse_inline<'de>(tag: u8, cursor: &mut WireCursor<'de>, arena: &mut InlineArena<'de>, depth: usize) -> Result<Node<'de, u16>, InlineErr> {
-    match tag {
-      4 => Ok(Node::String(cursor.read_str()?)),
-      2 => Ok(Node::Int(zigzag_i64(cursor.read_varint_u64()?))),
-      6 => {
-        let next = depth + 1;
-        bail_if!(next > MAX_CONFIG_DECODE_DEPTH, Err(InlineErr::Overflow));
-        let len = cursor.read_varint_usize()?;
-        bail_if!(len > cursor.remaining_len() / 2, Err(InlineErr::Wire(WireCursorError::UnexpectedEnd)));
-        let (start, end) = (arena.object_len, arena.object_len + len);
-        bail_if!(end > INLINE_OBJECT_SLOTS, Err(InlineErr::Overflow));
-        arena.object_len = end;
-        for i in start..end {
-          let key = cursor.read_str()?;
-          let ctag = cursor.read_u8()?;
-          arena.object_entries[i] = (key, parse_leaf_or_recurse(ctag, cursor, arena, next)?);
-        }
-        Ok(Node::Object { start: start as u16, len: len as u16 })
-      }
-      5 => {
-        let next = depth + 1;
-        bail_if!(next > MAX_CONFIG_DECODE_DEPTH, Err(InlineErr::Overflow));
-        let len = cursor.read_varint_usize()?;
-        bail_if!(len > cursor.remaining_len(), Err(InlineErr::Wire(WireCursorError::UnexpectedEnd)));
-        let (start, end) = (arena.array_len, arena.array_len + len);
-        bail_if!(end > INLINE_ARRAY_SLOTS, Err(InlineErr::Overflow));
-        arena.array_len = end;
-        for i in start..end {
-          let ctag = cursor.read_u8()?;
-          arena.array_items[i] = parse_leaf_or_recurse(ctag, cursor, arena, next)?;
-        }
-        Ok(Node::Array { start: start as u16, len: len as u16 })
-      }
-      _ => parse_scalar_rare(tag, cursor),
+  #[inline]
+  fn parse_array_inline<'de>(cursor: &mut WireCursor<'de>, arena: &mut InlineArena<'de>, depth: usize) -> Result<Node<'de, u16>, InlineErr> {
+    let next = depth + 1;
+    bail_if!(next > MAX_CONFIG_DECODE_DEPTH, Err(InlineErr::Overflow));
+    let len = cursor.read_varint_usize()?;
+    bail_if!(len > cursor.remaining_len(), Err(InlineErr::Wire(WireCursorError::UnexpectedEnd)));
+    let (start, end) = (arena.array_len, arena.array_len + len);
+    bail_if!(end > INLINE_ARRAY_SLOTS, Err(InlineErr::Overflow));
+    arena.array_len = end;
+    for i in start..end {
+      let ctag = cursor.read_u8()?;
+      arena.array_items[i] = parse_inline_child(ctag, cursor, arena, next)?;
     }
+    Ok(Node::Array { start: start as u16, len: len as u16 })
+  }
+  #[inline]
+  fn parse_object_inline<'de>(cursor: &mut WireCursor<'de>, arena: &mut InlineArena<'de>, depth: usize) -> Result<Node<'de, u16>, InlineErr> {
+    let next = depth + 1;
+    bail_if!(next > MAX_CONFIG_DECODE_DEPTH, Err(InlineErr::Overflow));
+    let len = cursor.read_varint_usize()?;
+    bail_if!(len > cursor.remaining_len() / 2, Err(InlineErr::Wire(WireCursorError::UnexpectedEnd)));
+    let (start, end) = (arena.object_len, arena.object_len + len);
+    bail_if!(end > INLINE_OBJECT_SLOTS, Err(InlineErr::Overflow));
+    arena.object_len = end;
+    for i in start..end {
+      let key = cursor.read_str()?;
+      let ctag = cursor.read_u8()?;
+      arena.object_entries[i] = (key, parse_inline_child(ctag, cursor, arena, next)?);
+    }
+    Ok(Node::Object { start: start as u16, len: len as u16 })
   }
   #[cold]
   fn parse_node_heap<'de>(cursor: &mut WireCursor<'de>, arena: &mut HeapArena<'de>, wire_depth: usize, cfg_depth: usize) -> Result<Node<'de, u32>, GuestError> {
@@ -224,10 +266,17 @@ mod flat_wire {
     #[derive(Clone, Copy)]
     struct EmptyObj;
     impl<'de> ConfigNode<'de> for EmptyObj {
-      methods! {
-        #[inline(always)] fn kind(self) -> ConfigNodeKind<'de> { ConfigNodeKind::Object(0) }
-        #[inline(always)] fn array_get(self, _: usize) -> Option<Self> { None }
-        #[inline(always)] fn object_get(self, _: usize) -> Option<(&'de str, Self)> { None }
+      #[inline(always)]
+      fn kind(self) -> ConfigNodeKind<'de> {
+        ConfigNodeKind::Object(0)
+      }
+      #[inline(always)]
+      fn array_get(self, _: usize) -> Option<Self> {
+        None
+      }
+      #[inline(always)]
+      fn object_get(self, _: usize) -> Option<(&'de str, Self)> {
+        None
       }
     }
     deserialize_config_node(EmptyObj, FLAT_OPTS).map_err(map_cfg_err)
@@ -237,7 +286,7 @@ mod flat_wire {
     let mut cursor = WireCursor::new(bytes);
     let mut arena = InlineArena { array_items: [Node::Null; INLINE_ARRAY_SLOTS], object_entries: [("", Node::Null); INLINE_OBJECT_SLOTS], array_len: 0, object_len: 0 };
     let root_tag = cursor.read_u8().map_err(map_wire_err)?;
-    let root = match parse_inline(root_tag, &mut cursor, &mut arena, 0) {
+    let root = match parse_inline_child(root_tag, &mut cursor, &mut arena, 0) {
       Ok(node) => node,
       Err(InlineErr::Overflow) => return decode_wire_config_bytes_heap(bytes),
       Err(err) => return Err(map_inline_err(err)),

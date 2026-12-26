@@ -18,22 +18,6 @@ macro_rules! bail_if {
     }
   };
 }
-#[allow(unused_macros)]
-macro_rules! methods {
-  ($($(#[$m:meta])* $vis:vis fn $name:ident ($($args:tt)*) $(-> $ret:ty)? => $body:expr;)*) => {
-    $($(#[$m])* $vis fn $name($($args)*) $(-> $ret)? { $body })*
-  };
-  ($($item:item)*) => { $($item)* };
-}
-#[allow(unused_macros)]
-macro_rules! const_methods {
-  ($($(#[$m:meta])* $vis:vis fn $name:ident ($($args:tt)*) -> $ret:ty => $body:expr;)*) => {
-    $($(#[$m])* $vis const fn $name($($args)*) -> $ret { $body })*
-  };
-  ($($(#[$m:meta])* $vis:vis fn $name:ident ($($args:tt)*) -> $ret:ty $body:block)*) => {
-    $($(#[$m])* $vis const fn $name($($args)*) -> $ret $body)*
-  };
-}
 
 pub mod config;
 #[cfg(feature = "runtime")]

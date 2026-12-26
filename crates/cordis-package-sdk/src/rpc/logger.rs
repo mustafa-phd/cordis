@@ -6,11 +6,43 @@ use cordis_integrity::{write_len_prefixed_bytes, write_varint_u64};
 
 rpc_fns! { SERVICE_LOGGER; log(entry: &LogEntry) => "log", entry => (); }
 
-const_methods! { #[inline] fn level_disc(level: LogLevel) -> u8 { match level { LogLevel::Error => 0, LogLevel::Warn => 1, LogLevel::Info => 2, LogLevel::Debug => 3, LogLevel::Trace => 4 } } }
-methods! {
-  #[inline] fn header_size(target: &str, message: &str, defaults: &[(String, String)], total_fields: usize) -> usize { let b = 1usize.saturating_add(lp_len(target.len())).saturating_add(lp_len(message.len())).saturating_add(varint_u64_len(total_fields as u64)); defaults.iter().fold(b, |a, (k, v)| a.saturating_add(lp_len(k.len())).saturating_add(lp_len(v.len()))) }
-  #[inline] fn write_header_slice(buf: &mut [u8], pos: &mut usize, level: LogLevel, target: &str, message: &str, defaults: &[(String, String)], total_fields: usize) { buf[*pos] = level_disc(level); *pos += 1; write_lp_slice(buf, pos, target.as_bytes()); write_lp_slice(buf, pos, message.as_bytes()); write_varint_slice(buf, pos, total_fields as u64); for (k, v) in defaults { write_lp_slice(buf, pos, k.as_bytes()); write_lp_slice(buf, pos, v.as_bytes()); } }
-  #[cold] fn write_header_vec(out: &mut Vec<u8>, level: LogLevel, target: &str, message: &str, defaults: &[(String, String)], total_fields: usize) { out.push(level_disc(level)); write_len_prefixed_bytes(out, target.as_bytes()); write_len_prefixed_bytes(out, message.as_bytes()); write_varint_u64(out, total_fields as u64); for (k, v) in defaults { write_len_prefixed_bytes(out, k.as_bytes()); write_len_prefixed_bytes(out, v.as_bytes()); } }
+#[inline]
+const fn level_disc(level: LogLevel) -> u8 {
+  match level {
+    LogLevel::Error => 0,
+    LogLevel::Warn => 1,
+    LogLevel::Info => 2,
+    LogLevel::Debug => 3,
+    LogLevel::Trace => 4,
+  }
+}
+#[inline]
+fn header_size(target: &str, message: &str, defaults: &[(String, String)], total_fields: usize) -> usize {
+  let base = 1usize.saturating_add(lp_len(target.len())).saturating_add(lp_len(message.len())).saturating_add(varint_u64_len(total_fields as u64));
+  defaults.iter().fold(base, |acc, (k, v)| acc.saturating_add(lp_len(k.len())).saturating_add(lp_len(v.len())))
+}
+#[inline]
+fn write_header_slice(buf: &mut [u8], pos: &mut usize, level: LogLevel, target: &str, message: &str, defaults: &[(String, String)], total_fields: usize) {
+  buf[*pos] = level_disc(level);
+  *pos += 1;
+  write_lp_slice(buf, pos, target.as_bytes());
+  write_lp_slice(buf, pos, message.as_bytes());
+  write_varint_slice(buf, pos, total_fields as u64);
+  for (k, v) in defaults {
+    write_lp_slice(buf, pos, k.as_bytes());
+    write_lp_slice(buf, pos, v.as_bytes());
+  }
+}
+#[cold]
+fn write_header_vec(out: &mut Vec<u8>, level: LogLevel, target: &str, message: &str, defaults: &[(String, String)], total_fields: usize) {
+  out.push(level_disc(level));
+  write_len_prefixed_bytes(out, target.as_bytes());
+  write_len_prefixed_bytes(out, message.as_bytes());
+  write_varint_u64(out, total_fields as u64);
+  for (k, v) in defaults {
+    write_len_prefixed_bytes(out, k.as_bytes());
+    write_len_prefixed_bytes(out, v.as_bytes());
+  }
 }
 
 fn log_borrowed(level: LogLevel, target: &str, message: &str, defaults: &[(String, String)]) -> Result<(), String> {
@@ -80,7 +112,13 @@ macro_rules! logger_level_fns {
     $(pub fn $name(target: impl AsRef<str>, message: impl AsRef<str>) -> Result<(), String> { log_borrowed(LogLevel::$level, target.as_ref(), message.as_ref(), &[]) })*
   };
 }
-logger_level_fns! { error => Error; warn => Warn; info => Info; debug => Debug; trace => Trace; }
+logger_level_fns! {
+  error => Error;
+  warn => Warn;
+  info => Info;
+  debug => Debug;
+  trace => Trace;
+}
 
 macro_rules! logger_methods {
   ($($name:ident / $with_name:ident => $level:ident;)*) => {
@@ -99,13 +137,24 @@ pub struct Logger {
   fields: Vec<(String, String)>,
 }
 impl Logger {
-  methods! {
-    pub fn new(target: impl Into<String>) -> Self { Self { target: target.into(), fields: Vec::new() } }
-    pub fn target(&self) -> &str { &self.target }
-    pub fn default_fields(&self) -> &[(String, String)] { &self.fields }
-    pub fn with_field(mut self, key: impl Into<String>, value: impl Into<String>) -> Self { self.fields.push((key.into(), value.into())); self }
-    pub fn entry(&self, level: LogLevel, message: impl Into<String>) -> LogEntry { LogEntry { level, target: self.target.clone(), message: message.into(), fields: self.fields.clone() } }
-    pub fn log(&self, level: LogLevel, message: impl AsRef<str>) -> Result<(), String> { log_borrowed(level, &self.target, message.as_ref(), &self.fields) }
+  pub fn new(target: impl Into<String>) -> Self {
+    Self { target: target.into(), fields: Vec::new() }
+  }
+  pub fn target(&self) -> &str {
+    &self.target
+  }
+  pub fn default_fields(&self) -> &[(String, String)] {
+    &self.fields
+  }
+  pub fn with_field(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+    self.fields.push((key.into(), value.into()));
+    self
+  }
+  pub fn entry(&self, level: LogLevel, message: impl Into<String>) -> LogEntry {
+    LogEntry { level, target: self.target.clone(), message: message.into(), fields: self.fields.clone() }
+  }
+  pub fn log(&self, level: LogLevel, message: impl AsRef<str>) -> Result<(), String> {
+    log_borrowed(level, &self.target, message.as_ref(), &self.fields)
   }
   pub fn with_fields<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, fields: I) -> Self {
     let iter = fields.into_iter();
@@ -129,5 +178,11 @@ impl Logger {
       }
     }
   }
-  logger_methods! { error / error_with => Error; warn / warn_with => Warn; info / info_with => Info; debug / debug_with => Debug; trace / trace_with => Trace; }
+  logger_methods! {
+    error / error_with => Error;
+    warn / warn_with => Warn;
+    info / info_with => Info;
+    debug / debug_with => Debug;
+    trace / trace_with => Trace;
+  }
 }
