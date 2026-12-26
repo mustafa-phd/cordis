@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
+use cordis_integrity::InlineMap;
 use cordis_ssr::TemplateValue;
 
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
@@ -291,8 +292,7 @@ pub(crate) enum Props<'a> {
   Root(&'a HashMap<String, TemplateValue>),
   Empty,
   Single(&'a str, &'a TemplateValue),
-  Inline(&'a [Option<(&'a str, Cow<'a, TemplateValue>)>]),
-  Map(&'a HashMap<&'a str, Cow<'a, TemplateValue>>),
+  Inline(&'a InlineMap<&'a str, Cow<'a, TemplateValue>>),
 }
 impl<'a> Props<'a> {
   #[inline]
@@ -301,16 +301,14 @@ impl<'a> Props<'a> {
       Self::Root(m) => m.get(name),
       Self::Empty => None,
       Self::Single(k, v) => (*k == name).then_some(*v),
-      Self::Inline(entries) => entries.iter().flatten().find_map(|(k, v)| (*k == name).then_some(v.as_ref())),
-      Self::Map(m) => m.get(name).map(Cow::as_ref),
+      Self::Inline(m) => m.get(name).map(Cow::as_ref),
     }
   }
   fn for_each_merged(&self, schema: Option<&'a PropSchema>, mut f: impl FnMut(&str, &TemplateValue) -> bool) {
     match self {
       Self::Root(m) if m.iter().any(|(k, v)| f(k, v)) => return,
       Self::Single(k, v) if f(k, v) => return,
-      Self::Inline(entries) if entries.iter().flatten().any(|(k, v)| f(k, v.as_ref())) => return,
-      Self::Map(m) if m.iter().any(|(k, v)| f(k, v.as_ref())) => return,
+      Self::Inline(m) if m.iter().any(|(k, v)| f(k, v.as_ref())) => return,
       _ => {}
     }
     if let Some(s) = schema {
