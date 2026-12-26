@@ -302,24 +302,44 @@ fn resolve_url_inner<'a>(raw: &str, base: impl FnOnce() -> Result<Option<Cow<'a,
   Ok(url)
 }
 
+pub(crate) struct TlsSlotCache<V, const N: usize> {
+  slots: RefCell<[(String, Option<V>); N]>,
+  idx: Cell<usize>,
+}
+impl<V, const N: usize> TlsSlotCache<V, N> {
+  pub(crate) fn new() -> Self {
+    Self { slots: RefCell::new(std::array::from_fn(|_| (String::new(), None))), idx: Cell::new(0) }
+  }
+  #[inline]
+  pub(crate) fn get_with<R>(&self, key: &str, f: impl FnOnce(&V) -> R) -> Option<R> {
+    let slots = self.slots.borrow();
+    slots.iter().find(|(k, _)| k.as_str() == key).and_then(|(_, v)| v.as_ref()).map(f)
+  }
+  #[inline]
+  pub(crate) fn insert(&self, key: &str, val: V) {
+    let cur = self.idx.get();
+    self.idx.set((cur + 1) % N);
+    self.slots.borrow_mut()[cur] = (key.to_owned(), Some(val));
+  }
+  #[inline]
+  pub(crate) fn get_or_try_insert<E>(&self, key: &str, build: impl FnOnce() -> Result<V, E>) -> Result<V, E>
+  where
+    V: Clone,
+  {
+    if let Some(hit) = self.get_with(key, V::clone) {
+      return Ok(hit);
+    }
+    let val = build()?;
+    self.insert(key, val.clone());
+    Ok(val)
+  }
+}
+
 fn parse_base_url_cached(raw: &str) -> Result<Url, HttpError> {
   thread_local! {
-    static TLS_BASE_URL: RefCell<[(String, Option<Url>); 4]> = RefCell::new(std::array::from_fn(|_| (String::new(), None)));
-    static TLS_BASE_IDX: Cell<usize> = const { Cell::new(0) };
+    static TLS_BASE_URL: TlsSlotCache<Url, 4> = TlsSlotCache::new();
   }
-  if let Some(hit) = TLS_BASE_URL.with(|c| c.borrow().iter().find_map(|(k, v)| (k.as_str() == raw).then(|| v.clone()).flatten())) {
-    return Ok(hit);
-  }
-  let parsed = Url::parse(raw).map_err(|e| HttpError::invalid_url(format!("invalid base_url: {e}")))?;
-  TLS_BASE_URL.with(|c| {
-    let idx = TLS_BASE_IDX.with(|i| {
-      let cur = i.get();
-      i.set((cur + 1) & 3);
-      cur
-    });
-    c.borrow_mut()[idx] = (raw.to_owned(), Some(parsed.clone()));
-  });
-  Ok(parsed)
+  TLS_BASE_URL.with(|c| c.get_or_try_insert(raw, || Url::parse(raw).map_err(|e| HttpError::invalid_url(format!("invalid base_url: {e}")))))
 }
 
 pub fn resolve_url(raw: &str, base_url: Option<&str>, params: &[(String, String)]) -> Result<Url, HttpError> {

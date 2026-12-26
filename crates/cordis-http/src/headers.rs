@@ -542,72 +542,61 @@ impl HeaderPatch {
     }
   }
   #[inline]
+  fn validate_ops(ops: &[(String, HeaderPatchOp)]) -> Result<bool, (String, &'static str)> {
+    let mut touches = false;
+    for (name, op) in ops {
+      if !is_valid_http_token(name) {
+        return Err((name.clone(), "invalid HTTP header name"));
+      }
+      if let HeaderPatchOp::Set(v) | HeaderPatchOp::Append(v) = op
+        && !is_valid_http_field_value(v)
+      {
+        return Err((name.clone(), "invalid HTTP header value"));
+      }
+      touches |= name.eq_ignore_ascii_case("accept-encoding") || name.eq_ignore_ascii_case("range");
+    }
+    Ok(touches)
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  #[inline]
+  fn apply_op(map: &mut HeaderMapInner, k: &str, op: &HeaderPatchOp) {
+    match op {
+      HeaderPatchOp::Set(v) | HeaderPatchOp::Append(v) => {
+        if let Ok(n) = ntex::http::header::HeaderName::from_bytes(k.as_bytes())
+          && let Ok(hv) = ntex::http::header::HeaderValue::from_bytes(v.as_bytes())
+        {
+          if matches!(op, HeaderPatchOp::Set(_)) {
+            map.insert(n, hv);
+          } else {
+            map.append(n, hv);
+          }
+        }
+      }
+      HeaderPatchOp::Omit => {
+        map.remove(k);
+      }
+    }
+  }
+  #[inline]
   pub(crate) fn validate_for_overlay(&self) -> Result<bool, (String, &'static str)> {
     #[cfg(not(target_arch = "wasm32"))]
-    {
-      match &self.repr {
-        PatchRepr::Empty => Ok(false),
-        PatchRepr::One(s) => {
-          if let Some((_, err, touches)) = s.compiled.get() {
-            return match err {
-              Some(msg) => Err((s.entry.0.clone(), *msg)),
-              None => Ok(*touches),
-            };
-          }
-          let (k, op) = &s.entry;
-          if !is_valid_http_token(k) {
-            return Err((k.clone(), "invalid HTTP header name"));
-          }
-          if let HeaderPatchOp::Set(v) | HeaderPatchOp::Append(v) = op
-            && !is_valid_http_field_value(v)
-          {
-            return Err((k.clone(), "invalid HTTP header value"));
-          }
-          Ok(k.eq_ignore_ascii_case("accept-encoding") || k.eq_ignore_ascii_case("range"))
-        }
-        PatchRepr::Many(inner) => {
-          if let Some(compiled) = inner.compiled.get() {
-            return match &compiled.validation_err {
-              Some((k, msg)) => Err((k.clone(), *msg)),
-              None => Ok(compiled.touches_ae_or_range),
-            };
-          }
-          let mut touches = false;
-          for (name, op) in &inner.ops {
-            if !is_valid_http_token(name) {
-              return Err((name.clone(), "invalid HTTP header name"));
-            }
-            if let HeaderPatchOp::Set(v) | HeaderPatchOp::Append(v) = op
-              && !is_valid_http_field_value(v)
-            {
-              return Err((name.clone(), "invalid HTTP header value"));
-            }
-            if name.eq_ignore_ascii_case("accept-encoding") || name.eq_ignore_ascii_case("range") {
-              touches = true;
-            }
-          }
-          Ok(touches)
-        }
-      }
+    match &self.repr {
+      PatchRepr::Empty => Ok(false),
+      PatchRepr::One(s) => match s.compiled.get() {
+        Some((_, Some(msg), _)) => Err((s.entry.0.clone(), *msg)),
+        Some((_, None, touches)) => Ok(*touches),
+        None => Self::validate_ops(std::slice::from_ref(&s.entry)),
+      },
+      PatchRepr::Many(inner) => match inner.compiled.get() {
+        Some(c) => match &c.validation_err {
+          Some((k, msg)) => Err((k.clone(), *msg)),
+          None => Ok(c.touches_ae_or_range),
+        },
+        None => Self::validate_ops(&inner.ops),
+      },
     }
     #[cfg(target_arch = "wasm32")]
-    {
-      let mut touches = false;
-      for (name, op) in self.entries() {
-        if !is_valid_http_token(name) {
-          return Err((name.clone(), "invalid HTTP header name"));
-        }
-        if let HeaderPatchOp::Set(v) | HeaderPatchOp::Append(v) = op
-          && !is_valid_http_field_value(v)
-        {
-          return Err((name.clone(), "invalid HTTP header value"));
-        }
-        if name.eq_ignore_ascii_case("accept-encoding") || name.eq_ignore_ascii_case("range") {
-          touches = true;
-        }
-      }
-      Ok(touches)
-    }
+    Self::validate_ops(self.entries())
   }
   pub(crate) fn apply_one_shot_to(&self, target: &mut HttpHeaders) {
     #[cfg(not(target_arch = "wasm32"))]
@@ -619,27 +608,10 @@ impl HeaderPatch {
           return;
         }
         let (k, op) = &single.entry;
-        match op {
-          HeaderPatchOp::Set(v) => {
-            if let Ok(n) = ntex::http::header::HeaderName::from_bytes(k.as_bytes())
-              && let Ok(hv) = ntex::http::header::HeaderValue::from_bytes(v.as_bytes())
-            {
-              Arc::make_mut(&mut target.map).insert(n, hv);
-            }
-          }
-          HeaderPatchOp::Append(v) => {
-            if let Ok(n) = ntex::http::header::HeaderName::from_bytes(k.as_bytes())
-              && let Ok(hv) = ntex::http::header::HeaderValue::from_bytes(v.as_bytes())
-            {
-              Arc::make_mut(&mut target.map).append(n, hv);
-            }
-          }
-          HeaderPatchOp::Omit => {
-            if target.map.contains_key(k.as_str()) {
-              Arc::make_mut(&mut target.map).remove(k.as_str());
-            }
-          }
+        if matches!(op, HeaderPatchOp::Omit) && !target.map.contains_key(k.as_str()) {
+          return;
         }
+        Self::apply_op(Arc::make_mut(&mut target.map), k, op);
       }
       PatchRepr::Many(inner) => {
         if inner.compiled.get().is_some() || Arc::strong_count(inner) > 1 {
@@ -652,25 +624,7 @@ impl HeaderPatch {
         let map = Arc::make_mut(&mut target.map);
         map.reserve(inner.ops.len());
         for (k, op) in &inner.ops {
-          match op {
-            HeaderPatchOp::Set(v) => {
-              if let Ok(n) = ntex::http::header::HeaderName::from_bytes(k.as_bytes())
-                && let Ok(hv) = ntex::http::header::HeaderValue::from_bytes(v.as_bytes())
-              {
-                map.insert(n, hv);
-              }
-            }
-            HeaderPatchOp::Append(v) => {
-              if let Ok(n) = ntex::http::header::HeaderName::from_bytes(k.as_bytes())
-                && let Ok(hv) = ntex::http::header::HeaderValue::from_bytes(v.as_bytes())
-              {
-                map.append(n, hv);
-              }
-            }
-            HeaderPatchOp::Omit => {
-              map.remove(k.as_str());
-            }
-          }
+          Self::apply_op(map, k, op);
         }
       }
     }

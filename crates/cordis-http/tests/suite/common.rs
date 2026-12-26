@@ -100,6 +100,23 @@ pub fn http_chunked_response(chunks: &[&[u8]]) -> Vec<u8> {
   encode_chunked_wire("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", chunks)
 }
 
+pub fn http_chunked_encoded(encoding: &str, chunks: &[&[u8]]) -> Vec<u8> {
+  encode_chunked_wire(&format!("HTTP/1.1 200 OK\r\nContent-Encoding: {encoding}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"), chunks)
+}
+
+#[cfg(feature = "json")]
+pub fn json_to_cv(v: &serde_json::Value) -> cordis_spec::ConfigValue {
+  use cordis_spec::ConfigValue;
+  match v {
+    serde_json::Value::Null => ConfigValue::Null,
+    serde_json::Value::Bool(b) => ConfigValue::Bool(*b),
+    serde_json::Value::Number(n) => n.as_i64().map(ConfigValue::Int).unwrap_or_else(|| ConfigValue::Float(n.as_f64().unwrap_or(0.0))),
+    serde_json::Value::String(s) => ConfigValue::String(s.clone()),
+    serde_json::Value::Array(a) => ConfigValue::Array(a.iter().map(json_to_cv).collect()),
+    serde_json::Value::Object(m) => ConfigValue::object(m.iter().map(|(k, val)| (k.clone(), json_to_cv(val))).collect::<Vec<_>>()),
+  }
+}
+
 pub async fn spawn_redirect_server(status: u16, location: String) -> TestServer {
   spawn_raw_once_server(http_redirect_response(status, &location, &[])).await
 }
@@ -517,6 +534,8 @@ impl RawReq {
 pub enum RouteAction {
   Send { bytes: Vec<u8>, keep_alive: bool },
   SendParts { parts: Vec<Vec<u8>>, keep_alive: bool },
+  SendAndDrain(Vec<u8>),
+  Gated { prefix: Vec<u8>, on_enter: Option<Arc<Notify>>, wait: Option<Arc<Notify>>, reply: Vec<u8>, keep_alive: bool },
   Stall { prefix: Vec<u8>, notify: Option<Arc<Notify>> },
   WaitClose { prefix: Vec<u8>, notify: Arc<Notify> },
   Close,
@@ -545,6 +564,12 @@ impl RouteAction {
   }
   pub fn parts(parts: Vec<Vec<u8>>, keep_alive: bool) -> Self {
     Self::SendParts { parts, keep_alive }
+  }
+  pub fn send_and_drain(bytes: impl Into<Vec<u8>>) -> Self {
+    Self::SendAndDrain(bytes.into())
+  }
+  pub fn gated(prefix: impl Into<Vec<u8>>, on_enter: Option<Arc<Notify>>, wait: Option<Arc<Notify>>, reply: impl Into<Vec<u8>>, keep_alive: bool) -> Self {
+    Self::Gated { prefix: prefix.into(), on_enter, wait, reply: reply.into(), keep_alive }
   }
   pub fn stall(prefix: impl Into<Vec<u8>>, notify: Option<Arc<Notify>>) -> Self {
     Self::Stall { prefix: prefix.into(), notify }
@@ -618,6 +643,29 @@ impl RouteServer {
                 break;
               }
             }
+            RouteAction::SendAndDrain(bytes) => {
+              let _ = (sock.write_all(&bytes).await, sock.flush().await);
+              let mut drain = [0u8; 64];
+              let _ = sock.read(&mut drain).await;
+              break;
+            }
+            RouteAction::Gated { prefix, on_enter, wait, reply, keep_alive } => {
+              if !prefix.is_empty() {
+                let _ = (sock.write_all(&prefix).await, sock.flush().await);
+              }
+              if let Some(n) = on_enter {
+                n.notify_one();
+              }
+              if let Some(w) = wait {
+                timed(w.notified(), "gated RouteServer action timed out waiting for release").await;
+              }
+              if !reply.is_empty() && (sock.write_all(&reply).await.is_err() || sock.flush().await.is_err()) {
+                break;
+              }
+              if !keep_alive {
+                break;
+              }
+            }
             RouteAction::Stall { prefix, notify } => {
               if !prefix.is_empty() {
                 let _ = (sock.write_all(&prefix).await, sock.flush().await);
@@ -649,12 +697,22 @@ impl RouteServer {
   }
 }
 
-pub async fn spawn_accept_stall_server() -> TestServer {
-  spawn_raw_server(|sock| async move {
-    let _keep = sock;
-    std::future::pending::<()>().await;
+pub async fn spawn_accept_stall_notify_server(notify: Option<Arc<Notify>>) -> TestServer {
+  spawn_raw_server(move |sock| {
+    let notify = notify.clone();
+    async move {
+      if let Some(n) = notify {
+        n.notify_one();
+      }
+      let _keep = sock;
+      std::future::pending::<()>().await;
+    }
   })
   .await
+}
+
+pub async fn spawn_accept_stall_server() -> TestServer {
+  spawn_accept_stall_notify_server(None).await
 }
 
 pub async fn spawn_stalling_server(prefix: Vec<u8>, notify: Option<Arc<Notify>>) -> TestServer {
@@ -849,6 +907,22 @@ pub async fn spawn_keep_alive_server(tag: &'static str) -> KeepAliveServer {
   })
   .await;
   KeepAliveServer { server, total_reqs, close_headers_seen, eof_rx }
+}
+
+pub fn read_sync_http_head(stream: &mut impl io::Read, buf: &mut Vec<u8>) -> Option<(String, HashMap<String, String>)> {
+  let mut tmp = [0u8; 4096];
+  let head_end = loop {
+    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+      break pos;
+    }
+    match stream.read(&mut tmp) {
+      Ok(0) | Err(_) => return None,
+      Ok(n) => buf.extend_from_slice(&tmp[..n]),
+    }
+  };
+  let parsed = parse_header_map(&String::from_utf8_lossy(&buf[..head_end]));
+  buf.drain(..head_end + 4);
+  Some(parsed)
 }
 
 pub async fn read_http_request_head(socket: &mut TcpStream) -> Option<String> {
@@ -1089,21 +1163,37 @@ ZGGyWlGPqq3huRao+GLp4V8oGQncCdXzTaDM7qwFOTwIHfjRm4KtKD+3
     .unwrap()
   }
 
-  pub async fn spawn_tls_keep_alive_server(tag: &'static str) -> TestServer {
+  pub fn forward_sync_http_get(req_line: &str) -> Vec<u8> {
     use std::io::{Read, Write};
+    let target = req_line.split_whitespace().nth(1).unwrap_or("");
+    let url = url::Url::parse(target).unwrap();
+    let mut up = std::net::TcpStream::connect((url.host_str().unwrap(), url.port_or_known_default().unwrap())).unwrap();
+    up.write_all(format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", url.path()).as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    up.read_to_end(&mut raw).unwrap();
+    raw
+  }
+
+  pub async fn serve_tls_tcp<F>(tcp: tokio::net::TcpStream, server_cfg: Arc<ServerConfig>, handler: F)
+  where
+    F: FnOnce(&mut rustls::Stream<'_, rustls::ServerConnection, &std::net::TcpStream>, &std::net::TcpStream) + Send + 'static,
+  {
+    let _ = tokio::task::spawn_blocking(move || {
+      let Ok(std_tcp) = tcp.into_std() else { return };
+      let _ = (std_tcp.set_nonblocking(false), std_tcp.set_read_timeout(Some(Duration::from_secs(5))), std_tcp.set_write_timeout(Some(Duration::from_secs(5))));
+      let Ok(mut conn) = rustls::ServerConnection::new(server_cfg) else { return };
+      let mut tcp_ref = &std_tcp;
+      handler(&mut rustls::Stream::new(&mut conn, &mut tcp_ref), &std_tcp);
+    })
+    .await;
+  }
+
+  pub async fn spawn_tls_keep_alive_server(tag: &'static str) -> TestServer {
+    use std::io::Write;
     spawn_tls_raw_server(build_default_tls_server_config(), move |stream| {
-      let (mut buf, mut tmp) = (Vec::new(), [0u8; 4096]);
-      loop {
-        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-          match stream.read(&mut tmp) {
-            Ok(0) | Err(_) => return,
-            Ok(n) => buf.extend_from_slice(&tmp[..n]),
-          }
-        }
-        let head_end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
-        let head = String::from_utf8_lossy(&buf[..head_end]);
-        let wants_close = head.lines().any(|l| l.split_once(':').is_some_and(|(k, v)| k.eq_ignore_ascii_case("connection") && v.trim().eq_ignore_ascii_case("close")));
-        buf.drain(..head_end);
+      let mut buf = Vec::new();
+      while let Some((_, headers)) = super::read_sync_http_head(stream, &mut buf) {
+        let wants_close = headers.get("connection").is_some_and(|v| v.eq_ignore_ascii_case("close"));
         if stream.write_all(&super::http_ok_response(tag.as_bytes(), !wants_close)).is_err() || stream.flush().is_err() || wants_close {
           return;
         }
@@ -1120,14 +1210,7 @@ ZGGyWlGPqq3huRao+GLp4V8oGQncCdXzTaDM7qwFOTwIHfjRm4KtKD+3
     spawn_raw_server(move |tcp| {
       let (cfg, handler) = (Arc::clone(&server_cfg), Arc::clone(&handler));
       async move {
-        let _ = tokio::task::spawn_blocking(move || {
-          let Ok(std_tcp) = tcp.into_std() else { return };
-          let _ = (std_tcp.set_nonblocking(false), std_tcp.set_read_timeout(Some(Duration::from_secs(5))), std_tcp.set_write_timeout(Some(Duration::from_secs(5))));
-          let Ok(mut conn) = rustls::ServerConnection::new(cfg) else { return };
-          let mut tcp_ref = &std_tcp;
-          handler(&mut rustls::Stream::new(&mut conn, &mut tcp_ref));
-        })
-        .await;
+        serve_tls_tcp(tcp, cfg, move |stream, _| handler(stream)).await;
       }
     })
     .await
