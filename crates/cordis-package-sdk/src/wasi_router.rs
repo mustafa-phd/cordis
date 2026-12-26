@@ -146,7 +146,7 @@ impl<H> TrieNode<H> {
   }
 
   fn resolve<'a>(&'a self, segments: &[&str], method: &Method, params: &mut Vec<(String, String)>) -> MatchResult<'a, H> {
-    if segments.is_empty() {
+    let Some((&head, tail)) = segments.split_first() else {
       if self.handlers.is_empty() {
         // Check if a wildcard child can match empty tail.
         if let Some((name, child)) = &self.wildcard_child {
@@ -174,9 +174,7 @@ impl<H> TrieNode<H> {
       allowed.sort_unstable();
       allowed.dedup();
       return MatchResult::MethodNotAllowed(allowed);
-    }
-
-    let (&head, tail) = segments.split_first().unwrap();
+    };
     let mut best_405: Option<Vec<&'a str>> = None;
 
     // 1. Static match (highest priority).
