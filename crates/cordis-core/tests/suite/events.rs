@@ -5889,13 +5889,7 @@ async fn work_item_8_ambient_event_bus_tracing_session_and_manual_toggle() {
 
 #[test]
 fn wildcard_tls_cache_invalidation_priority_order_and_once_semantics() {
-  struct CacheEv;
-  impl EventKey for CacheEv {
-    const NAME: &'static str = "cache/item";
-    type Mode = SyncMode;
-    type Payload = u32;
-    type Output = ();
-  }
+  cordis_core::event_key!(CacheEv => "cache/item", u32);
 
   let root = Context::new();
   let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
@@ -6071,13 +6065,7 @@ fn wildcard_only_cache_capacity_bound_under_many_unique_events() {
 
 #[test]
 fn immediate_closure_drop_on_exact_and_wildcard_disposal_without_emit() {
-  struct DropEv;
-  impl EventKey for DropEv {
-    const NAME: &'static str = "drop/check";
-    type Mode = SyncMode;
-    type Payload = u32;
-    type Output = ();
-  }
+  cordis_core::event_key!(DropEv => "drop/check", u32);
 
   let root = Context::new();
 
@@ -6140,27 +6128,9 @@ fn immediate_closure_drop_on_exact_and_wildcard_disposal_without_emit() {
 
 #[test]
 fn bulk_500_exact_disposal_and_2000_distinct_wildcard_registrations() {
-  struct BulkEv;
-  impl EventKey for BulkEv {
-    const NAME: &'static str = "bulk/shared";
-    type Mode = SyncMode;
-    type Payload = u32;
-    type Output = ();
-  }
-  struct BulkWildFirst;
-  impl EventKey for BulkWildFirst {
-    const NAME: &'static str = "ns-0/hit";
-    type Mode = SyncMode;
-    type Payload = u32;
-    type Output = ();
-  }
-  struct BulkWildLast;
-  impl EventKey for BulkWildLast {
-    const NAME: &'static str = "ns-1999/hit";
-    type Mode = SyncMode;
-    type Payload = u32;
-    type Output = ();
-  }
+  cordis_core::event_key!(BulkEv => "bulk/shared", u32);
+  cordis_core::event_key!(BulkWildFirst => "ns-0/hit", u32);
+  cordis_core::event_key!(BulkWildLast => "ns-1999/hit", u32);
 
   let root = Context::new();
   let hits = Arc::new(AtomicUsize::new(0));
@@ -6225,4 +6195,521 @@ fn bulk_500_exact_disposal_and_2000_distinct_wildcard_registrations() {
   wild_hits.store(0, Ordering::Relaxed);
   root.emit::<BulkWildLast>(&3).unwrap();
   assert_eq!(wild_hits.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn wave7_concurrent_last_listener_removal_and_dirty_bit_stranding() {
+  cordis_core::event_key!(RaceA => "w7/race-a", u32);
+  cordis_core::event_key!(RaceB => "w7/race-b", u32);
+
+  // 1. Multi-topic disposal drops removed closure immediately without breaking sibling topic.
+  let root = Context::new();
+  let sibling_hits = Arc::new(AtomicUsize::new(0));
+  let _keep_b = root
+    .on_default::<RaceB, _>({
+      let h = Arc::clone(&sibling_hits);
+      move |_| {
+        h.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      }
+    })
+    .unwrap();
+  let probe = Arc::new(());
+  let weak = Arc::downgrade(&probe);
+  let disp_a = root
+    .on_default::<RaceA, _>(move |_| {
+      let _ = &probe;
+      Ok(())
+    })
+    .unwrap();
+  root.emit::<RaceA>(&1).unwrap();
+  root.emit::<RaceB>(&1).unwrap();
+  assert_eq!(sibling_hits.load(Ordering::Relaxed), 1);
+
+  disp_a.dispose_sync().unwrap();
+  assert!(weak.upgrade().is_none(), "disposed topic closure must drop immediately");
+  assert_eq!(root.listener_count_of::<RaceA>(), 0);
+  root.emit::<RaceB>(&2).unwrap();
+  assert_eq!(sibling_hits.load(Ordering::Relaxed), 2);
+
+  // 2. Concurrent register + dispose + emit + wildcard stress test (no stale reads, no dirty-bit stranding).
+  let root = Context::new();
+  let wild_hits = Arc::new(AtomicUsize::new(0));
+  let _wild = root
+    .on_pattern_default("w7/*", {
+      let h = Arc::clone(&wild_hits);
+      move |_| {
+        h.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let threads = 4;
+  let barrier = Arc::new(Barrier::new(threads));
+  let mut handles = Vec::with_capacity(threads);
+  for tid in 0..threads {
+    let ctx = root.clone();
+    let b = Arc::clone(&barrier);
+    handles.push(std::thread::spawn(move || {
+      b.wait();
+      for i in 0..200u32 {
+        let d = ctx.on_default::<RaceA, _>(|_| Ok(())).unwrap();
+        ctx.emit::<RaceA>(&(i + tid as u32)).unwrap();
+        d.dispose_sync().unwrap();
+        ctx.emit::<RaceA>(&(i + tid as u32)).unwrap();
+      }
+    }));
+  }
+  for h in handles {
+    h.join().unwrap();
+  }
+  assert_eq!(root.listener_count_of::<RaceA>(), 1, "only the matching wildcard listener should remain");
+  let before_wild = wild_hits.load(Ordering::SeqCst);
+  root.emit::<RaceA>(&42).unwrap();
+  assert_eq!(wild_hits.load(Ordering::SeqCst), before_wild + 1);
+
+  // After all churn, a fresh exact listener must fire reliably (proves dirty bit is not stranded).
+  let exact_hits = Arc::new(AtomicUsize::new(0));
+  let d_final = root
+    .on_default::<RaceA, _>({
+      let h = Arc::clone(&exact_hits);
+      move |_| {
+        h.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      }
+    })
+    .unwrap();
+  root.emit::<RaceA>(&99).unwrap();
+  assert_eq!(exact_hits.load(Ordering::SeqCst), 1);
+  d_final.dispose_sync().unwrap();
+  assert_eq!(root.listener_count_of::<RaceA>(), 1);
+  _wild.dispose_sync().unwrap();
+  assert_eq!(root.listener_count_of::<RaceA>(), 0);
+}
+
+#[test]
+fn wave7_ambient_tracing_ring_buffer_session_isolation_and_leak_race() {
+  let root = Context::new();
+  assert_eq!(root.event_trace_limit(), 4096);
+  root.set_event_trace_limit(3);
+  assert_eq!(root.event_trace_limit(), 3);
+
+  let _d = root.on_default::<Ping, _>(|_| Ok(())).unwrap();
+
+  // Ring buffer eviction keeps newest 3 dispatches.
+  root.set_event_tracing(true);
+  for i in 0..5 {
+    root.emit::<Ping>(&i).unwrap();
+  }
+  assert_eq!(root.event_trace_report().dispatch_count(), 3);
+  root.set_event_tracing(false);
+
+  // Overlapping sessions: clearing session A does not clobber session B.
+  root.set_event_trace_limit(64);
+  let s_a = root.trace_events();
+  root.emit::<Ping>(&1).unwrap();
+  let s_b = root.trace_events();
+  root.emit::<Ping>(&2).unwrap();
+
+  assert_eq!(s_a.report().dispatch_count(), 2);
+  assert_eq!(s_b.report().dispatch_count(), 1);
+
+  s_a.clear();
+  assert_eq!(s_a.report().dispatch_count(), 0);
+  assert_eq!(s_b.report().dispatch_count(), 1, "clearing session A must not affect session B");
+
+  root.emit::<Ping>(&3).unwrap();
+  assert_eq!(s_a.report().dispatch_count(), 1);
+  assert_eq!(s_b.report().dispatch_count(), 2);
+
+  // clear_event_trace does not clobber active sessions.
+  root.clear_event_trace();
+  assert_eq!(s_a.report().dispatch_count(), 1);
+  assert_eq!(s_b.report().dispatch_count(), 2);
+
+  drop(s_a);
+  drop(s_b);
+
+  // Concurrent record_trace + end_trace_session leak stress test.
+  let barrier = Arc::new(Barrier::new(3));
+  let stop = Arc::new(AtomicBool::new(false));
+  let mut emitters = Vec::new();
+  for _ in 0..2 {
+    let ctx = root.clone();
+    let b = Arc::clone(&barrier);
+    let st = Arc::clone(&stop);
+    emitters.push(std::thread::spawn(move || {
+      b.wait();
+      while !st.load(Ordering::Relaxed) {
+        let _ = ctx.emit::<Ping>(&7);
+      }
+    }));
+  }
+  barrier.wait();
+  for _ in 0..300 {
+    let s = root.trace_events();
+    let _ = root.emit::<Ping>(&1);
+    drop(s);
+  }
+  stop.store(true, Ordering::Release);
+  for h in emitters {
+    h.join().unwrap();
+  }
+
+  // With all sessions dropped and manual tracing off, buffer must be empty (no TOCTOU leak).
+  root.set_event_tracing(true);
+  assert!(root.event_trace_report().is_empty(), "trace buffer must have zero leaked dispatches after sessions end");
+  root.set_event_tracing(false);
+}
+
+#[tokio::test]
+async fn wave7_bail_and_bail_async_prior_error_vs_propagation_stopped() {
+  cordis_core::event_key!(BailMismatch => "test/bail", SyncMode, i32, Option<u64>);
+
+  let root = Context::new();
+  let session = root.trace_events();
+
+  // 1. Sync bail: Ok(Some(v)) -> PropagationStopped.
+  let d1 = root.on::<BailEv, _>(|_| Ok(Some("hit".into())), EventOptions::priority(1)).unwrap();
+  let d2 = root.on::<BailEv, _>(|_| Ok(None), EventOptions::priority(2)).unwrap();
+  assert_eq!(root.bail::<BailEv, _>(&1).unwrap(), Some("hit".into()));
+  let rep = session.report();
+  let d_rep = &rep.dispatches[0];
+  assert_eq!(d_rep.called.len(), 1);
+  assert_eq!(d_rep.called[0].event, "test/bail");
+  assert!(d_rep.stopped_by.is_some());
+  assert_eq!(d_rep.skipped.len(), 1);
+  assert_eq!(d_rep.skipped[0].event, "test/bail");
+  assert_eq!(d_rep.skipped[0].reason, SkipReason::PropagationStopped);
+  d1.dispose_sync().unwrap();
+  d2.dispose_sync().unwrap();
+  session.clear();
+
+  // 2. Sync bail: Err(...) -> PriorError (stopped_by == None).
+  let d1 = root.on::<BailEv, _>(|_| Err(CoreError::custom("boom")), EventOptions::priority(1)).unwrap();
+  let d2 = root.on::<BailEv, _>(|_| Ok(None), EventOptions::priority(2)).unwrap();
+  assert!(root.bail::<BailEv, _>(&1).is_err());
+  let rep = session.report();
+  assert!(rep.has_errors());
+  let d_rep = &rep.dispatches[0];
+  assert!(d_rep.stopped_by.is_none());
+  assert_eq!(d_rep.called.len(), 1);
+  assert!(d_rep.called[0].error.is_some());
+  assert_eq!(d_rep.skipped.len(), 1);
+  assert_eq!(d_rep.skipped[0].reason, SkipReason::PriorError);
+  d1.dispose_sync().unwrap();
+  d2.dispose_sync().unwrap();
+  session.clear();
+
+  // 3. Sync bail: type mismatch -> PriorError + has_errors().
+  let d1 = root.on::<BailMismatch, _>(|_| Ok(Some(99)), EventOptions::priority(1)).unwrap();
+  let d2 = root.on::<BailEv, _>(|_| Ok(None), EventOptions::priority(2)).unwrap();
+  assert!(root.bail::<BailEv, _>(&1).is_err());
+  let rep = session.report();
+  assert!(rep.has_errors());
+  assert_eq!(rep.dispatches[0].skipped[0].reason, SkipReason::PriorError);
+  d1.dispose_sync().unwrap();
+  d2.dispose_sync().unwrap();
+  session.clear();
+
+  // 4. Async bail: Ok(Some(v)) -> PropagationStopped, Err -> PriorError.
+  let d1 = root.on_async::<AsyncBailEv, _, _>(|_| async { Ok(Some(7)) }, EventOptions::priority(1)).unwrap();
+  let d2 = root.on_async::<AsyncBailEv, _, _>(|_| async { Ok(None) }, EventOptions::priority(2)).unwrap();
+  assert_eq!(root.bail_async::<AsyncBailEv, _>(Arc::new(1)).await.unwrap(), Some(7));
+  let rep = session.report();
+  assert!(rep.dispatches[0].stopped_by.is_some());
+  assert_eq!(rep.dispatches[0].called[0].event, "test/async-bail");
+  assert_eq!(rep.dispatches[0].skipped[0].reason, SkipReason::PropagationStopped);
+  d1.dispose_sync().unwrap();
+  d2.dispose_sync().unwrap();
+  session.clear();
+
+  let d1 = root.on_async::<AsyncBailEv, _, _>(|_| async { Err(CoreError::custom("aboom")) }, EventOptions::priority(1)).unwrap();
+  let d2 = root.on_async::<AsyncBailEv, _, _>(|_| async { Ok(None) }, EventOptions::priority(2)).unwrap();
+  assert!(root.bail_async::<AsyncBailEv, _>(Arc::new(1)).await.is_err());
+  let rep = session.report();
+  assert!(rep.has_errors());
+  assert!(rep.dispatches[0].stopped_by.is_none());
+  assert_eq!(rep.dispatches[0].skipped[0].reason, SkipReason::PriorError);
+  d1.dispose_sync().unwrap();
+  d2.dispose_sync().unwrap();
+}
+
+#[tokio::test]
+async fn wave7_cascade_async_traced_order_skips_short_circuit_mismatch_and_panic_parity() {
+  cordis_core::event_key!(CascadeMismatch => "test/cascade", AsyncCascadeMode, String, u64);
+
+  // 1. Entry order (outer-to-inner) + out-of-scope skips.
+  let root = Context::new();
+  let child = root.with_child_scope();
+  let session = root.trace_events();
+
+  let _d_oos = child.on_cascade_async::<CascadeEv, _>(|_, next| Box::pin(async move { next().await }), EventOptions::priority(1).with_label("oos")).unwrap();
+  let _d1 = root
+    .on_cascade_async::<CascadeEv, _>(
+      |_, next| {
+        Box::pin(async move {
+          let v = next().await?;
+          Ok(format!("l1({v})"))
+        })
+      },
+      EventOptions::priority(2).with_label("l1"),
+    )
+    .unwrap();
+  let _d2 = root
+    .on_cascade_async::<CascadeEv, _>(
+      |_, next| {
+        Box::pin(async move {
+          let v = next().await?;
+          Ok(format!("l2({v})"))
+        })
+      },
+      EventOptions::priority(3).with_label("l2"),
+    )
+    .unwrap();
+
+  let out = root.cascade_async::<CascadeEv, _>(Arc::new("in".into()), || Box::pin(async { Ok("core".into()) })).await.unwrap();
+  assert_eq!(out, "l1(l2(core))");
+  let rep = session.report();
+  let d = &rep.dispatches[0];
+  let called_labels: Vec<_> = d.called.iter().map(|c| c.label.as_deref()).collect();
+  assert_eq!(called_labels, vec![Some("l1"), Some("l2")], "called must be in outer-to-inner entry order");
+  assert_eq!(d.called[0].event, "test/cascade");
+  assert_eq!(d.skipped.len(), 1);
+  assert_eq!(d.skipped[0].label.as_deref(), Some("oos"));
+  assert_eq!(d.skipped[0].reason, SkipReason::OutOfScope);
+  assert_eq!(d.skipped[0].event, "test/cascade");
+
+  // 2. Middleware short-circuit records downstream layers as PropagationStopped.
+  let root2 = Context::new();
+  let s2 = root2.trace_events();
+  let _sc1 = root2.on_cascade_async::<CascadeEv, _>(|_, _next| Box::pin(async { Ok("short".into()) }), EventOptions::priority(1).with_label("sc1")).unwrap();
+  let _sc2 = root2.on_cascade_async::<CascadeEv, _>(|_, next| Box::pin(async move { next().await }), EventOptions::priority(2).with_label("sc2")).unwrap();
+  let out2 = root2.cascade_async::<CascadeEv, _>(Arc::new("in".into()), || Box::pin(async { Ok("core".into()) })).await.unwrap();
+  assert_eq!(out2, "short");
+  let r2 = s2.report();
+  assert!(r2.dispatches[0].stopped_by.is_some());
+  assert_eq!(r2.dispatches[0].called.len(), 1);
+  assert_eq!(r2.dispatches[0].skipped.len(), 1);
+  assert_eq!(r2.dispatches[0].skipped[0].label.as_deref(), Some("sc2"));
+  assert_eq!(r2.dispatches[0].skipped[0].reason, SkipReason::PropagationStopped);
+
+  // 3. Type mismatch records in called with error -> has_errors() == true.
+  let root3 = Context::new();
+  let s3 = root3.trace_events();
+  let _mm = root3.on_cascade_async::<CascadeMismatch, _>(|_, next| Box::pin(async move { next().await }), EventOptions::priority(1).with_label("mm")).unwrap();
+  let _after = root3.on_cascade_async::<CascadeEv, _>(|_, next| Box::pin(async move { next().await }), EventOptions::priority(2).with_label("after")).unwrap();
+  assert!(root3.cascade_async::<CascadeEv, _>(Arc::new("in".into()), || Box::pin(async { Ok("core".into()) })).await.is_err());
+  let r3 = s3.report();
+  assert!(r3.has_errors());
+  assert_eq!(r3.dispatches[0].called.len(), 1);
+  assert!(r3.dispatches[0].called[0].error.is_some());
+  assert_eq!(r3.dispatches[0].skipped.len(), 1);
+  assert_eq!(r3.dispatches[0].skipped[0].reason, SkipReason::PriorError);
+
+  // 4. Panic parity between untraced and traced modes.
+  for traced in [false, true] {
+    let ctx = Context::new();
+    let _sess = traced.then(|| ctx.trace_events());
+    let outer_after_next = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&outer_after_next);
+    let _outer = ctx
+      .on_cascade_async::<CascadeEv, _>(
+        move |_, next| {
+          let flag = Arc::clone(&flag);
+          Box::pin(async move {
+            let r = next().await;
+            flag.store(true, Ordering::SeqCst);
+            r
+          })
+        },
+        EventOptions::priority(1).with_label("outer"),
+      )
+      .unwrap();
+    let _inner = ctx.on_cascade_async::<CascadeEv, _>(|_, _| Box::pin(async move { panic!("inner-cascade-panic") }), EventOptions::priority(2).with_label("inner")).unwrap();
+    let err = ctx.cascade_async::<CascadeEv, _>(Arc::new("in".into()), || Box::pin(async { Ok("core".into()) })).await.unwrap_err();
+    assert!(matches!(err, CoreError::Panic(ref m) if m.contains("inner-cascade-panic")));
+    assert!(!outer_after_next.load(Ordering::SeqCst), "panic unwinding must match across traced={traced}");
+    if let Some(sess) = _sess {
+      assert!(sess.report().has_errors());
+    }
+  }
+}
+
+#[tokio::test]
+async fn wave7_traced_forwarding_lazy_emit_with_skips_and_symfony_parity() {
+  cordis_core::event_key!(MutSyncEv => "w7/mut-sync", MutSyncMode, i32);
+  cordis_core::event_key!(MutAsyncEv => "w7/mut-async", MutAsyncMode, i32);
+
+  let root = Context::new();
+  let child = root.with_child_scope();
+  let session = root.trace_events();
+
+  let _d_root = root.on::<Ping, _>(|_| Ok(()), EventOptions::default().with_label("root-ping")).unwrap();
+  let _d_child = child.on::<Ping, _>(|_| Ok(()), EventOptions::default().with_label("child-ping")).unwrap();
+  let _d_ms = root.on_mut_default::<MutSyncEv, _>(|_, _| Ok(())).unwrap();
+  let _d_as = root.on_async_default::<AsyncEv, _, _>(|_| async { Ok(()) }).unwrap();
+  let _d_ma = root.on_mut_async_default::<MutAsyncEv, _, _>(|p, c| async move { Ok((p, c)) }).unwrap();
+
+  // Explicit emit_*_traced forward into ambient trace.
+  let r1 = root.emit_traced::<Ping>(&1);
+  assert_eq!(r1.called[0].event, "test/ping");
+  let mut mv = 1;
+  let _ = root.emit_mut_traced::<MutSyncEv>(&mut mv);
+  let _ = root.emit_async_traced::<AsyncEv>(Arc::new(1)).await;
+  let _ = root.emit_mut_async_traced::<MutAsyncEv>(1).await;
+  assert_eq!(session.report().dispatch_count(), 4);
+  session.clear();
+
+  // Lazy emit_with: skips factory when only out-of-scope listeners exist, records skipped in trace.
+  cordis_core::event_key!(ChildOnlyEv => "w7/child-only", i32);
+  let _d_co = child.on::<ChildOnlyEv, _>(|_| Ok(()), EventOptions::default().with_label("only-in-child")).unwrap();
+  let factory_called = Arc::new(AtomicBool::new(false));
+  let fc = Arc::clone(&factory_called);
+  root
+    .emit_with::<ChildOnlyEv>(|| {
+      fc.store(true, Ordering::SeqCst);
+      42
+    })
+    .unwrap();
+  assert!(!factory_called.load(Ordering::SeqCst), "emit_with must skip factory when no eligible listeners");
+  let rep = session.report();
+  assert_eq!(rep.dispatch_count(), 1);
+  assert!(rep.dispatches[0].called.is_empty());
+  assert_eq!(rep.dispatches[0].skipped.len(), 1);
+  assert_eq!(rep.dispatches[0].skipped[0].reason, SkipReason::OutOfScope);
+  assert_eq!(rep.dispatches[0].skipped[0].event, "w7/child-only");
+
+  // Calling emit_with from child scope DOES invoke factory.
+  let fc2 = Arc::clone(&factory_called);
+  child
+    .emit_with::<ChildOnlyEv>(|| {
+      fc2.store(true, Ordering::SeqCst);
+      42
+    })
+    .unwrap();
+  assert!(factory_called.load(Ordering::SeqCst));
+
+  // not_called reports accurate matches_scope per session scope.
+  let root_not_called = session.report().not_called;
+  let child_ping_nc = root_not_called.iter().find(|l| l.label.as_deref() == Some("child-ping")).unwrap();
+  assert!(!child_ping_nc.matches_scope, "child-scoped listener must report matches_scope=false from root session");
+  let root_ping_nc = root_not_called.iter().find(|l| l.label.as_deref() == Some("root-ping")).unwrap();
+  assert!(root_ping_nc.matches_scope);
+
+  // Symfony parity methods: all_listeners, all_listeners_in_scope, has_hooks_in_scope, has_hooks_in_scope_of.
+  assert!(root.all_listeners().len() >= 6);
+  assert!(root.all_listeners_in_scope().iter().all(|l| l.matches_scope));
+  assert!(!root.all_listeners_in_scope().iter().any(|l| l.label.as_deref() == Some("only-in-child")));
+  assert!(child.all_listeners_in_scope().iter().any(|l| l.label.as_deref() == Some("only-in-child")));
+  assert!(!root.has_hooks_in_scope("w7/child-only"));
+  assert!(!root.has_hooks_in_scope_of::<ChildOnlyEv>());
+  assert!(child.has_hooks_in_scope("w7/child-only"));
+  assert!(child.has_hooks_in_scope_of::<ChildOnlyEv>());
+}
+
+#[tokio::test]
+async fn wave7_event_stream_policies_drop_abort_fiber_and_close() {
+  use cordis_core::{EventStreamOptions, OverflowPolicy, Plugin};
+  use futures_util::StreamExt;
+
+  cordis_core::event_key!(StreamSyncEv => "stream/sync", i32);
+  cordis_core::event_key!(StreamAsyncEv => "stream/async", AsyncMode, i32);
+
+  let root = Context::new();
+
+  // 1. DropNewest policy + dropped_count.
+  let mut s_newest = root.stream::<StreamSyncEv>(EventStreamOptions::default().with_capacity(2).with_overflow(OverflowPolicy::DropNewest)).unwrap();
+  for i in 1..=4 {
+    root.emit::<StreamSyncEv>(&i).unwrap();
+  }
+  assert_eq!(s_newest.dropped_count(), 2);
+  assert_eq!(s_newest.next().await, Some(1));
+  assert_eq!(s_newest.next().await, Some(2));
+  // Drop disposes listener immediately.
+  drop(s_newest);
+  assert!(!root.has_hooks_of::<StreamSyncEv>(), "dropping EventStream must immediately dispose listener");
+
+  // 2. DropOldest policy + dropped_count.
+  let mut s_oldest = root.stream::<StreamSyncEv>(EventStreamOptions::default().with_capacity(2).with_overflow(OverflowPolicy::DropOldest)).unwrap();
+  for i in 1..=4 {
+    root.emit::<StreamSyncEv>(&i).unwrap();
+  }
+  assert_eq!(s_oldest.dropped_count(), 2);
+  assert_eq!(s_oldest.next().await, Some(3));
+  assert_eq!(s_oldest.next().await, Some(4));
+  drop(s_oldest);
+
+  // 3. BlockAsync backpressure on stream_async (zero drops).
+  let mut s_block = root.stream_async::<StreamAsyncEv>(EventStreamOptions::default().with_capacity(1).with_overflow(OverflowPolicy::BlockAsync)).unwrap();
+  let ctx_emit = root.clone();
+  let producer = tokio::spawn(async move {
+    for i in 1..=3 {
+      ctx_emit.emit_async::<StreamAsyncEv>(Arc::new(i)).await.unwrap();
+    }
+  });
+  let mut got = Vec::new();
+  for _ in 0..3 {
+    got.push(*s_block.next().await.unwrap());
+  }
+  producer.await.unwrap();
+  assert_eq!(got, vec![1, 2, 3]);
+  assert_eq!(s_block.dropped_count(), 0);
+  drop(s_block);
+
+  // 4. stream_any and stream_pattern yield AsyncWildcardEvent.
+  let mut s_pat = root.stream_pattern_default("stream/*").unwrap();
+  let mut s_any = root.stream_any_default().unwrap();
+  root.emit_async::<StreamAsyncEv>(Arc::new(99)).await.unwrap();
+  let ev_pat = s_pat.next().await.unwrap();
+  assert_eq!(ev_pat.name, "stream/async");
+  assert_eq!(ev_pat.downcast_payload::<i32>(), Some(&99));
+  let ev_any = s_any.next().await.unwrap();
+  assert_eq!(ev_any.name, "stream/async");
+  assert_eq!(ev_any.downcast_payload::<i32>(), Some(&99));
+  drop(s_pat);
+  drop(s_any);
+
+  // 5. AbortSignal terminates an idle awaiting stream.
+  let ac = AbortController::new();
+  let mut s_abort = root.stream::<StreamSyncEv>(EventStreamOptions::default().with_signal(ac.signal())).unwrap();
+  let waiter = tokio::spawn(async move { s_abort.next().await });
+  tokio::task::yield_now().await;
+  ac.abort();
+  assert_eq!(waiter.await.unwrap(), None);
+
+  // 6. max_calls terminates stream after N items.
+  let mut s_cap = root.stream::<StreamSyncEv>(EventStreamOptions::default().with_max_calls(2)).unwrap();
+  root.emit::<StreamSyncEv>(&10).unwrap();
+  root.emit::<StreamSyncEv>(&20).unwrap();
+  root.emit::<StreamSyncEv>(&30).unwrap();
+  assert_eq!(s_cap.next().await, Some(10));
+  assert_eq!(s_cap.next().await, Some(20));
+  assert_eq!(s_cap.next().await, None);
+
+  // 7. Fiber disposal drains buffered items then terminates with None.
+  struct StreamFiberPlugin;
+  impl Plugin for StreamFiberPlugin {
+    const NAME: &'static str = "stream-fiber";
+    type Config = ();
+    fn apply(&self, _ctx: Context, _cfg: Arc<()>) -> Result<cordis_core::EffectOutput, CoreError> {
+      Ok(cordis_core::EffectOutput::None)
+    }
+  }
+  let fiber = root.plugin(StreamFiberPlugin).unwrap();
+  let mut s_fiber = fiber.ctx().stream_default::<StreamSyncEv>().unwrap();
+  root.emit::<StreamSyncEv>(&77).unwrap();
+  fiber.dispose().await.unwrap();
+  assert_eq!(s_fiber.next().await, Some(77));
+  assert_eq!(s_fiber.next().await, None);
+
+  // 8. close() disposes listener immediately, drains buffered items, then returns None.
+  let mut s_close = root.stream_default::<StreamSyncEv>().unwrap();
+  root.emit::<StreamSyncEv>(&55).unwrap();
+  s_close.close();
+  assert!(!root.has_hooks_of::<StreamSyncEv>());
+  root.emit::<StreamSyncEv>(&66).unwrap();
+  assert_eq!(s_close.next().await, Some(55));
+  assert_eq!(s_close.next().await, None);
 }

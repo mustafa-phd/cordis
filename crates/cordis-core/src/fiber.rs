@@ -914,6 +914,16 @@ impl Fiber {
       }
     }
   }
+  fn begin_apply_run(&self, d: &mut FiberData) -> (Context, AnyArc, Option<Arc<ComponentRuntime>>) {
+    d.generation += 1;
+    d.live = true;
+    let gen_id = d.generation;
+    self.inner.generation.store(gen_id, Ordering::Release);
+    let run_ctx = self.reuse_or_make_ctx(d, gen_id);
+    (d.signal, d.failure) = (None, None);
+    self.set_state_locked(d, FiberState::Loading);
+    (run_ctx, d.config.clone().unwrap_or_else(unit_arc), d.runtime.clone())
+  }
   pub(super) fn finish_mount(&self, fiber_ctx: Context, parent_disposer: Disposable) {
     let fast_setup = {
       let mut d = write(&self.inner.data);
@@ -922,19 +932,10 @@ impl Fiber {
       }
       d.ctx = Some(fiber_ctx);
       d.parent_disposer = Some(parent_disposer);
-      if d.inject.is_empty()
-        && !d.driver_active
-        && let Some(rt) = d.runtime.clone()
-      {
+      if d.inject.is_empty() && !d.driver_active && d.runtime.is_some() {
         d.driver_active = true;
-        d.generation += 1;
-        d.live = true;
-        let gen_id = d.generation;
-        self.inner.generation.store(gen_id, Ordering::Release);
-        let run_ctx = self.reuse_or_make_ctx(&mut d, gen_id);
-        (d.signal, d.failure) = (None, None);
-        self.set_state_locked(&mut d, FiberState::Loading);
-        Some((run_ctx, d.config.clone().unwrap_or_else(unit_arc), rt))
+        let (run_ctx, config, rt) = self.begin_apply_run(&mut d);
+        rt.map(|rt| (run_ctx, config, rt))
       } else {
         None
       }
@@ -1798,15 +1799,10 @@ impl Fiber {
         if d.disposed {
           EvalAction::Done
         } else {
-          (d.generation, d.live) = (d.generation + 1, true);
-          let gen_id = d.generation;
-          self.inner.generation.store(gen_id, Ordering::Release);
-          let run_ctx = self.reuse_or_make_ctx(&mut d, gen_id);
-          (d.signal, d.failure) = (None, None);
           d.optional_ids.clear();
-          self.set_state_locked(&mut d, FiberState::Loading);
           d.dependencies.clear();
-          EvalAction::ApplyEmpty(run_ctx, d.config.clone().unwrap_or_else(unit_arc), d.runtime.clone())
+          let (run_ctx, config, rt) = self.begin_apply_run(&mut d);
+          EvalAction::ApplyEmpty(run_ctx, config, rt)
         }
       } else if d.inject.is_empty() && d.dependencies.is_empty() && d.optional_ids.is_empty() {
         let notify = d.state == FiberState::Loading && !d.disposed && self.set_state_locked(&mut d, FiberState::Active);
@@ -1880,18 +1876,13 @@ impl Fiber {
       if d.disposed {
         Err(resolved)
       } else {
-        (d.generation, d.live) = (d.generation + 1, true);
-        let gen_id = d.generation;
-        self.inner.generation.store(gen_id, Ordering::Release);
-        let run_ctx = self.reuse_or_make_ctx(&mut d, gen_id);
-        (d.signal, d.failure, d.optional_ids) = (None, None, opt_ids);
-        self.set_state_locked(&mut d, FiberState::Loading);
+        d.optional_ids = opt_ids;
         d.dependencies.clear();
         for dep in resolved {
           let (n, r) = (Arc::clone(&dep.name), dep.realm);
           d.dependencies.insert(n, r, dep);
         }
-        Ok((run_ctx, d.config.clone().unwrap_or_else(unit_arc), d.runtime.clone()))
+        Ok(self.begin_apply_run(&mut d))
       }
     };
     let (run_ctx, config, runtime) = match committed {

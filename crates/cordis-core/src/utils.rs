@@ -584,21 +584,24 @@ impl<F: FnOnce()> Drop for DropGuard<F> {
 pub(super) fn catch_sync<T>(ctx: &str, f: impl FnOnce() -> Result<T, CoreError>) -> Result<T, CoreError> {
   std::panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|p| Err(CoreError::from_panic(p, ctx)))
 }
+#[inline]
+fn catch_async_map<O: Send + 'static, R: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static>(
+  name: &'static str, f: impl FnOnce() -> Fut, map: impl FnOnce(O) -> R + Send + 'static,
+) -> BoxFuture<'static, Result<R, CoreError>> {
+  match catch_sync(name, || Ok(f())) {
+    Ok(fut) => Box::pin(async move { AssertUnwindSafe(fut).catch_unwind().await.unwrap_or_else(|p| Err(CoreError::from_panic(p, name))).map(map) }),
+    Err(e) => Box::pin(ready(Err(e))),
+  }
+}
 pub(super) fn catch_async_call<O: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static>(
   name: &'static str, f: impl FnOnce() -> Fut,
 ) -> BoxFuture<'static, Result<O, CoreError>> {
-  match catch_sync(name, || Ok(f())) {
-    Ok(fut) => Box::pin(async move { AssertUnwindSafe(fut).catch_unwind().await.unwrap_or_else(|p| Err(CoreError::from_panic(p, name))) }),
-    Err(e) => Box::pin(ready(Err(e))),
-  }
+  catch_async_map(name, f, std::convert::identity)
 }
 pub(super) fn catch_async_unit<O: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static>(
   name: &'static str, f: impl FnOnce() -> Fut,
 ) -> BoxFuture<'static, Result<(), CoreError>> {
-  match catch_sync(name, || Ok(f())) {
-    Ok(fut) => Box::pin(async move { AssertUnwindSafe(fut).catch_unwind().await.unwrap_or_else(|p| Err(CoreError::from_panic(p, name))).map(|_| ()) }),
-    Err(e) => Box::pin(ready(Err(e))),
-  }
+  catch_async_map(name, f, |_| ())
 }
 pub(super) fn append_u64(base: &[u64], id: u64) -> Arc<[u64]> {
   base.iter().copied().chain([id]).collect()
