@@ -468,12 +468,13 @@ impl StreamDecoder {
         b.consume(out.len())?;
         Ok(out)
       }
-      Self::Zstd(_, st) => {
+      Self::Zstd(mut p, mut st) => {
+        let mut out = Vec::new();
         if st.in_frame {
-          Err(HttpError::decode_error("decompress: incomplete zstd frame"))
-        } else {
-          Ok(Vec::new())
+          zstd_run_chunk(p.get_mut(new_raw_zstd_decoder)?, &[], b, &mut out, &mut st, None)?;
         }
+        ensure!(!st.in_frame, HttpError::decode_error("decompress: incomplete zstd frame"));
+        Ok(out)
       }
     }
   }
