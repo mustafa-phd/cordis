@@ -1,4 +1,6 @@
 use crate::protocol::{RouteDescriptor, RoutePatternDescriptor};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::router::{NamedRouteIndex, UrlParam};
 use crate::{BodyLimit, BoxByteStream, Headers, Res, ServerError, downcast_arc, http};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{BoxNativeByteStream, NativeBytes};
@@ -200,7 +202,7 @@ impl MatchedParams {
   }
 }
 #[cfg(target_arch = "wasm32")]
-pub(crate) struct MatchedParams;
+struct MatchedParams;
 #[cfg(target_arch = "wasm32")]
 impl MatchedParams {
   fn named_len(&self) -> usize {
@@ -245,6 +247,8 @@ struct RequestInner {
   remote_ip: Option<std::net::IpAddr>,
   lazy: OnceLock<Box<LazyRequestData>>,
   app_state: OnceLock<Arc<AppStateMap>>,
+  #[cfg(not(target_arch = "wasm32"))]
+  named_routes: OnceLock<Arc<NamedRouteIndex>>,
   matched_route: OnceLock<Arc<RouteDescriptor>>,
 }
 impl Clone for RequestInner {
@@ -261,6 +265,10 @@ impl Clone for RequestInner {
     let cloned = Request::new_inner(self.method.clone(), self.url.clone(), self.path_len, self.headers.clone(), body, self.body_limit.load(Ordering::Acquire), self.remote_ip);
     if let Some(s) = self.app_state.get() {
       let _ = cloned.app_state.set(Arc::clone(s));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(n) = self.named_routes.get() {
+      let _ = cloned.named_routes.set(Arc::clone(n));
     }
     if let Some(exts) = self.lazy.get().and_then(|l| read(&l.extensions.0).clone()) {
       let mut lazy = Box::<LazyRequestData>::default();
@@ -300,7 +308,7 @@ pub(crate) fn descriptor_full_pattern(desc: &RouteDescriptor) -> &str {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) enum RouteStep {
+enum RouteStep {
   Params(MatchedParams),
   Step { params: Option<Arc<MatchedParams>>, route: Option<Arc<RouteDescriptor>> },
 }
@@ -339,6 +347,8 @@ impl Request {
       decompression_override: AtomicU8::new(0),
       lazy: OnceLock::new(),
       app_state: OnceLock::new(),
+      #[cfg(not(target_arch = "wasm32"))]
+      named_routes: OnceLock::new(),
       matched_route: OnceLock::new(),
     }
   }
@@ -422,6 +432,10 @@ impl Request {
     pub fn has_state[T: 'static](&self) -> bool => self.inner.app_state.get().is_some_and(|m| m.contains_key(&TypeId::of::<T>()));
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn attach_app_state(&self, state: Arc<AppStateMap>) => { let _ = self.inner.app_state.set(state); };
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline] pub(crate) fn attach_named_routes(&self, routes: Arc<NamedRouteIndex>) => { let _ = self.inner.named_routes.set(routes); };
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn url_for[I, P](&self, name: &str, params: I) -> Res<String> where [I: IntoIterator<Item = P>, P: UrlParam] => match self.inner.named_routes.get() { Some(idx) => idx.url_for(name, params), None => Err(NamedRouteIndex::unknown_route_err(name)) };
     #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
     #[inline] pub(crate) fn attach_decompression(&self, cfg: &Arc<RequestDecompressionConfig>) => if self.inner.decompression.get().is_none() { let _ = self.inner.decompression.set(Arc::clone(cfg)); };
     #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]

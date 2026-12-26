@@ -4,15 +4,17 @@ use std::time::Duration;
 use cordis_server::http::cookie::CookieOptions;
 #[cfg(all(feature = "tls", feature = "acl"))]
 use cordis_server::middleware::acl::{self, AclConfig, AllowedHosts};
-use cordis_server::{BodyLimit, CookieKey, CookieKeyRing, Headers, Request, RouteOptions, ServerConfig, VerifiedCookie, async_middleware};
+use cordis_server::{BodyLimit, CookieKey, CookieKeyRing, Headers, RouteOptions, ServerConfig, VerifiedCookie, async_middleware};
 #[cfg(feature = "compression")]
-use cordis_server::{CompressionEncoding, RequestDecompressionConfig};
+use cordis_server::{CompressionEncoding, Request, RequestDecompressionConfig};
 #[cfg(feature = "compression")]
 use futures_util::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::common::{TestRequest, dispose, echo_stream_route, get_sync, in_mem, on_route_check, open_raw, read_keep_alive_response, send, start_no_comp, start_with, timed};
+use crate::common::{TestRequest, dispose, get_sync, on_route_check, open_raw, read_keep_alive_response, send, start_no_comp, start_with, timed};
+#[cfg(feature = "compression")]
+use crate::common::{echo_stream_route, in_mem};
 #[cfg(all(feature = "tls", feature = "acl"))]
 use crate::common::{run_h2_client, start_h2_server};
 

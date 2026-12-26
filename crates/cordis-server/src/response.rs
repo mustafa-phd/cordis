@@ -184,7 +184,7 @@ impl Response {
     pub fn set_header(&self, n: impl AsRef<str>, v: impl Into<String>) -> &Self => { lock(&self.inner).data.headers.set_sanitized(n.as_ref(), &v.into()); self };
     pub fn append_header(&self, n: impl AsRef<str>, v: impl Into<String>) -> &Self => { lock(&self.inner).data.headers.append_sanitized(n.as_ref(), &v.into()); self };
     pub fn with_headers(&self, f: impl FnOnce(&mut Headers)) -> &Self => { f(&mut lock(&self.inner).data.headers); self };
-    pub(crate) fn with_data(&self, f: impl FnOnce(&mut HttpResponseData, &mut bool)) -> &Self => {
+    fn with_data(&self, f: impl FnOnce(&mut HttpResponseData, &mut bool)) -> &Self => {
       let mut g = lock(&self.inner);
       #[cfg(not(target_arch = "wasm32"))] { g.native = None; }
       let ResponseInner { data, finalized, .. } = &mut *g;

@@ -5,7 +5,7 @@ use crate::extract::Handler;
 use crate::protocol::*;
 use crate::request::{AppStateMap, Request, RoutePath};
 use crate::response::{HttpResponseData, Response};
-use crate::router::{CompiledRouteTable, PrefixIndex, RouteTable, prefix_from_path};
+use crate::router::{CompiledRouteTable, PrefixIndex, RouteTable, UrlParam, prefix_from_path};
 #[cfg(feature = "tls")]
 use crate::tls::build_ntex_tls_server_config;
 use crate::wasm::*;
@@ -397,6 +397,7 @@ impl Server {
   impl_delegators! {
     pub fn new_in_memory(ctx: &Context, cfg: ServerConfig) -> Res<Self> => { let p = cfg.port; Self::create(ctx, cfg, p) };
     pub fn port(&self) -> u16 => self.state.bound_port;
+    pub fn url_for[I, P](&self, name: &str, params: I) -> Res<String> where [I: IntoIterator<Item = P>, P: UrlParam] => self.state.load_dispatch().routes.url_for(name, params);
     pub fn routes(&self) -> Vec<RouteDescriptor> => if self.state.flags.dispatch_dirty.load(Ordering::Acquire) { lock(&self.state.dispatch_write).routes.descriptors() } else { read(&self.state.dispatch_pub).routes.descriptors() };
     pub fn fallback(&self, ctx: &Context, h: HttpMiddleware) -> Res<Arc<FallbackHandle>> => self.prefix_fallback(ctx, "/", h, RouteOptions::new());
     pub fn group(&self, ctx: &Context, prefix: impl Into<String>) -> RouteGroup => RouteGroup { server: self.clone(), ctx: ctx.clone(), prefix: prefix_from_path(prefix.into()), options: RouteOptions::new(), hooks: RouteHooks::new() };

@@ -94,6 +94,8 @@ pub use request::{Request, RouteParams, RoutePath};
 pub use response::Json;
 pub use response::{FinalizedBody, Html, HttpResponseData, IntoResponse, Postcard, Redirect, Response, Text};
 #[cfg(not(target_arch = "wasm32"))]
+pub use router::UrlParam;
+#[cfg(not(target_arch = "wasm32"))]
 pub use server::{FallbackHandle, HttpMiddleware, HttpRoute, RouteGroup, RouteHooks, RouteNext, Server, ServerHookHandle, async_handler, async_middleware, typed_handler};
 pub use wasm::{WasmHttpHandler, WasmPluginHandler};
 
