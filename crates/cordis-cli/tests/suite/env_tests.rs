@@ -34,15 +34,19 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+#[cfg(feature = "runtime")]
 fn ps(p: &Path) -> String {
   p.to_string_lossy().into_owned()
 }
+#[cfg(feature = "runtime")]
 fn wr(p: impl AsRef<Path>, s: impl AsRef<[u8]>) {
   std::fs::write(p, s).unwrap();
 }
+#[cfg(feature = "runtime")]
 fn md(p: impl AsRef<Path>) {
   std::fs::create_dir_all(p).unwrap();
 }
+#[cfg(feature = "runtime")]
 fn rd(p: impl AsRef<Path>) -> String {
   std::fs::read_to_string(p).unwrap()
 }
@@ -70,6 +74,7 @@ impl FileReader for MemReader {
 fn bmap(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
   pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
 }
+#[cfg(feature = "runtime")]
 fn hmap(pairs: &[(&str, &str)]) -> HashMap<String, String> {
   pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
 }

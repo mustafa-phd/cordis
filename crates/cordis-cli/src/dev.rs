@@ -140,8 +140,12 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
   ensure(!opts.hmr_port_explicit, || {
     crate::builder::bmsg(format!("`--hmr-port {}` requires the `hmr` feature, which is not enabled in this build; rebuild with `--features hmr` or `--features full-services`", opts.hmr_port))
   })?;
-  if output.quiet && opts.config.log_level.is_none() {
-    opts.config.log_level = Some("error".to_owned());
+  if opts.config.log_level.is_none() {
+    if output.quiet {
+      opts.config.log_level = Some("error".to_owned());
+    } else if output.verbose {
+      opts.config.log_level = Some("debug".to_owned());
+    }
   }
   opts.config.mode = opts.config.mode.or_else(|| Some(current_env.mode.clone()));
   let (mut specs, mut key) = crate::builder::prepare_builds_async(&opts.config.path, &opts.build, &current_env, opts.config.env.env_prefix.as_deref(), &opts.config.config_overrides).await?;

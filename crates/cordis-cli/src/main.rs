@@ -21,9 +21,9 @@ mod app {
     fn emit_report<T: serde::Serialize>(cmd: &str, json: bool, v: &T, fmt: impl FnOnce(&T) -> String, to_err: bool, color_out: bool, color_err: bool) { #[cfg(feature = "json")] if json { println!("{}", format_report_json(v).unwrap_or_else(|e| die(cmd, e, color_err))); return; } reject_json(cmd, json, color_err); let text = colorize_report(fmt(v), if to_err { color_err } else { color_out }); if to_err { eprintln!("{text}") } else { println!("{text}") } }
     fn emit_graph(cmd: &str, path: &str, env_opts: &EnvLoadOptions, overrides: &[(String, String)], gf: GraphFormat, use_color: bool) { let snap = build_dependency_graph(Path::new(path), env_opts, None, overrides).unwrap_or_else(|e| die(cmd, e, use_color)); emit_out(cmd, format_dependency_graph(&snap, gf).unwrap_or_else(|e| die(cmd, e, use_color)), use_color); }
     fn load_env(path: &str, opts: &EnvLoadOptions, quiet: bool, use_color: bool) -> CliEnvResult { let r = load_cli_env_for_config(path, opts, None).unwrap_or_else(|e| die("", format!("failed to load .env files: {e}"), use_color)); if !quiet { report_env_parse_warnings(&r.loaded.diagnostics); } r }
-    fn apply_quiet(cfg: &mut WorkerConfig, quiet: bool) { if quiet && cfg.log_level.is_none() { cfg.log_level = Some("error".to_owned()); } }
+    fn apply_verbosity(cfg: &mut WorkerConfig, output: CliOutputOptions) { if cfg.log_level.is_none() { if output.quiet { cfg.log_level = Some("error".to_owned()); } else if output.verbose { cfg.log_level = Some("debug".to_owned()); } } }
     fn launch_dev(cmd: &str, dev: DevOptions, env: &CliEnvResult, output: CliOutputOptions, c_err: bool) { exit_if(run_with_signals(cmd, c_err, |sig| run_dev(dev, DevExec { cli_env: Some(env), output, enable_tty_shortcuts: true, ..Default::default() }, sig))); }
-    fn run_worker_in_process(cmd: &str, mut cfg: WorkerConfig, extra_trust_keys: &[cordis_integrity::MlDsa65PublicKey], quiet: bool, c_err: bool) { let cp = cfg.path.clone(); apply_quiet(&mut cfg, quiet); exit_if(run_async(run_in_process_with_boot_options(cfg, None, extra_trust_keys), c_err).unwrap_or_else(|e| die_startup(cmd, &e, Some(&cp), c_err))); }
+    fn run_worker_in_process(cmd: &str, mut cfg: WorkerConfig, extra_trust_keys: &[cordis_integrity::MlDsa65PublicKey], output: CliOutputOptions, c_err: bool) { let cp = cfg.path.clone(); apply_verbosity(&mut cfg, output); exit_if(run_async(run_in_process_with_boot_options(cfg, None, extra_trust_keys), c_err).unwrap_or_else(|e| die_startup(cmd, &e, Some(&cp), c_err))); }
   }
   fn colorize_report(s: String, use_color: bool) -> String {
     if !use_color {
@@ -125,7 +125,7 @@ mod app {
         let mk_cfg = |o: &BuildOptions, watch: bool| {
           let (path, mode, e, ov, tk, u, col) = (o.path.clone(), Some(env.mode.clone()), o.env.clone(), o.config_overrides.clone(), o.trust_keys.clone(), o.allow_unsigned_wasm, globals.color);
           let mut c = WorkerConfig { path, mode, watch, env: e, config_overrides: ov, trust_keys: tk, allow_unsigned_wasm: u, color: col, ..WorkerConfig::default() };
-          apply_quiet(&mut c, quiet);
+          apply_verbosity(&mut c, out_opts);
           c
         };
         if o.watch && o.run {
@@ -141,7 +141,7 @@ mod app {
           exit_if(code);
           if o.run {
             let extra_trust_keys = run_async(collect_build_trust_keys_for_options(&o, &env), c_err).unwrap_or_else(|e| die("build", e, c_err));
-            run_worker_in_process("build", mk_cfg(&o, false), &extra_trust_keys, quiet, c_err);
+            run_worker_in_process("build", mk_cfg(&o, false), &extra_trust_keys, out_opts, c_err);
           }
         }
       }
@@ -155,9 +155,9 @@ mod app {
         let env = load_env(&cp, &r.env, quiet, c_err);
         (r.config.mode, r.config.env) = (Some(env.mode), r.env);
         if r.in_process {
-          run_worker_in_process("", r.config, &[], quiet, c_err);
+          run_worker_in_process("", r.config, &[], out_opts, c_err);
         } else {
-          apply_quiet(&mut r.config, quiet);
+          apply_verbosity(&mut r.config, out_opts);
           let mut sp = WorkerLaunchSpec::current_exe().unwrap_or_else(|e| die("", e, c_err));
           if !env.disabled && !r.config.watch {
             sp.extra_env.extend(extra_env_pairs(&env.loaded));
