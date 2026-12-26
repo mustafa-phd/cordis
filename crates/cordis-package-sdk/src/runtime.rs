@@ -26,6 +26,7 @@ impl PairKey {
     let (al, bl) = (a.len(), b.len());
     self.a_len == al && kb.len() == al + bl && &kb[al..] == b.as_bytes() && &kb[..al] == a.as_bytes()
   }
+
   #[inline]
   fn from_pair((a, b): (&str, &str)) -> Self {
     let mut s = String::with_capacity(a.len() + b.len());
@@ -48,6 +49,7 @@ macro_rules! impl_table {
       fn get(&self, $q: $lk) -> Option<&V> {
         self.0.get_by_hash($hash($q), |$k| $eq)
       }
+
       fn upsert(&mut self, $q: $lk, val: V) {
         self.0.upsert_by_hash($hash($q), |$k| $eq, || $make($q), val, true);
       }
@@ -60,6 +62,7 @@ impl<V> StrTable<V> {
   fn is_empty(&self) -> bool {
     self.0.is_empty()
   }
+
   #[inline(always)]
   fn get_mut(&mut self, key: &str) -> Option<&mut V> {
     self.0.get_mut_by_hash(fx_hash_str(key), |k| &**k == key)
@@ -76,14 +79,17 @@ impl<V> PairTable<V> {
 pub(crate) fn decode_raw<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, PostcardDecodeError> {
   cordis_integrity::codec::decode_postcard_with_limits(bytes, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, DEFAULT_MAX_WIRE_DEPTH)
 }
+
 #[inline]
 pub(crate) fn decode_fast<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, GuestError> {
   decode_raw(bytes).map_err(GuestError::from)
 }
+
 #[inline]
 pub(crate) fn with_encoded<T: Serialize + ?Sized, R>(value: &T, f: impl FnOnce(&[u8]) -> R) -> Result<R, GuestError> {
   cordis_integrity::codec::with_encoded_postcard_bounded(value, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, f).map_err(GuestError::from)
 }
+
 #[inline]
 pub(crate) fn encode_to_vec<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, GuestError> {
   with_encoded(value, <[u8]>::to_vec)
@@ -104,43 +110,55 @@ std::thread_local! {
 fn with_state<R>(f: impl FnOnce(&mut RuntimeState) -> R) -> R {
   RUNTIME.with(|cell| f(&mut cell.borrow_mut()))
 }
+
 #[inline]
 fn with_state_ref<R>(f: impl FnOnce(&RuntimeState) -> R) -> R {
   RUNTIME.with(|cell| f(&cell.borrow()))
 }
+
 pub fn log(level: HostLogLevel, message: &str) {
   host::log(level, message);
 }
+
 pub fn on<T: DeserializeOwned + 'static, F: FnMut(T) -> Result<(), String> + Send + 'static>(topic: &str, mut handler: F) -> Result<(), GuestError> {
   on_raw(topic, move |payload| handler(decode_str(payload)?))
 }
+
 pub fn emit<T: Serialize + ?Sized>(topic: &str, value: &T) -> Result<u32, GuestError> {
   with_encoded(value, |bytes| host::emit(topic, bytes).map_err(GuestError::Host))?
 }
+
 pub fn emit_raw(topic: &str, payload: &[u8]) -> Result<u32, GuestError> {
   host::emit(topic, payload).map_err(GuestError::Host)
 }
+
 pub fn provide<F: FnMut(&str, &[u8]) -> Result<Vec<u8>, String> + Send + 'static>(service: &str, handler: F) -> Result<(), GuestError> {
   host::provide(service).map_err(GuestError::Host)?;
   with_state(|s| s.service_handlers.upsert(service, Rc::new(RefCell::new(handler))));
   Ok(())
 }
+
 pub fn register_callback<Req: DeserializeOwned + 'static, Res: Serialize + 'static, F: FnMut(Req) -> Result<Res, String> + Send + 'static>(service: &str, method: &str, handler: F) {
   register_callback_raw(service, method, typed_callback(handler));
 }
+
 pub fn register_callback_raw<F: FnMut(&[u8]) -> Result<Vec<u8>, String> + Send + 'static>(service: &str, method: &str, handler: F) {
   with_state(|s| s.callback_handlers.upsert((service, method), Rc::new(RefCell::new(handler))));
 }
+
 pub fn unregister_callback(service: &str, method: &str) -> bool {
   with_state(|s| s.callback_handlers.remove((service, method)))
 }
+
 pub fn call<Req: Serialize + ?Sized, Res: DeserializeOwned>(service: &str, method: &str, req: &Req) -> Result<Res, GuestError> {
   decode_fast(&with_encoded(req, |payload| host::call(service, method, payload).map_err(GuestError::Host))??)
 }
+
 #[inline]
 pub fn call_raw(service: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
   host::call(service, method, payload)
 }
+
 pub fn on_dispose<F: FnOnce() + Send + 'static>(cb: F) {
   with_state(|s| s.disposers.push(Box::new(cb)));
 }
@@ -263,17 +281,21 @@ impl ServiceRouter {
   pub fn new() -> Self {
     Self::default()
   }
+
   pub fn method<Req: DeserializeOwned + 'static, Res: Serialize + 'static, F: FnMut(Req) -> Result<Res, String> + Send + 'static>(self, name: impl Into<String>, handler: F) -> Self {
     self.method_raw(name, typed_callback(handler))
   }
+
   pub fn method_raw<F: FnMut(&[u8]) -> Result<Vec<u8>, String> + Send + 'static>(mut self, name: impl Into<String>, handler: F) -> Self {
     self.handlers.upsert(&name.into(), Box::new(handler));
     self
   }
+
   #[inline]
   pub fn dispatch(&mut self, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
     self.handlers.get_mut(method).map_or_else(|| Err(quoted_err("unknown method \"", method)), |h| h(payload))
   }
+
   pub fn register(mut self, service: &str) -> Result<(), GuestError> {
     provide(service, move |method, payload| self.dispatch(method, payload))
   }

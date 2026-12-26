@@ -243,6 +243,21 @@ impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> TimeoutFuture<F> {
   }
 }
 
+impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> TimeoutFuture<F> {
+  #[inline]
+  fn deregister(&mut self) {
+    if let Some(reg) = &mut self.abort {
+      reg.deregister();
+    }
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  #[cold]
+  fn timeout_err(&mut self, dur: Duration) -> Poll<Result<T, SsrError>> {
+    self.deregister();
+    Poll::Ready(Err(SsrError::Timeout(format!("{} {} timeout ({}ms)", self.timer.label, self.timer.id, dur.as_millis()))))
+  }
+}
+
 impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> Future for TimeoutFuture<F> {
   type Output = Result<T, SsrError>;
   fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -251,29 +266,20 @@ impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> Future for TimeoutFutur
     }
     #[cfg(not(target_arch = "wasm32"))]
     if self.timer.expired_zero {
-      if let Some(reg) = &mut self.abort {
-        reg.deregister();
-      }
-      return Poll::Ready(Err(SsrError::Timeout(format!("{} {} timeout ({}ms)", self.timer.label, self.timer.id, self.timer.dur.unwrap_or(Duration::ZERO).as_millis()))));
+      let dur = self.timer.dur.unwrap_or(Duration::ZERO);
+      return self.timeout_err(dur);
     }
     if let Poll::Ready(v) = Pin::new(&mut self.fut).poll(cx) {
-      if let Some(reg) = &mut self.abort {
-        reg.deregister();
-      }
+      self.deregister();
       return Poll::Ready(v);
     }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(dur) = self.timer.dur
       && self.timer.sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep(dur))).as_mut().poll(cx).is_ready()
     {
-      if let Some(reg) = &mut self.abort {
-        reg.deregister();
-      }
-      return Poll::Ready(Err(SsrError::Timeout(format!("{} {} timeout ({}ms)", self.timer.label, self.timer.id, dur.as_millis()))));
+      return self.timeout_err(dur);
     }
-    if let Some(reg) = &mut self.abort
-      && reg.poll_aborted(cx)
-    {
+    if self.abort.as_mut().is_some_and(|reg| reg.poll_aborted(cx)) {
       return Poll::Ready(Err(SsrError::Aborted));
     }
     Poll::Pending

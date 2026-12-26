@@ -10,9 +10,11 @@ pub trait CordisPlugin {
   fn on_event(topic: &str, payload: &[u8]) -> Result<(), String> {
     runtime::dispatch_event(topic, payload)
   }
+
   fn on_call(service: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
     runtime::dispatch_call(service, method, payload)
   }
+
   fn dispose() {
     runtime::run_disposers();
   }

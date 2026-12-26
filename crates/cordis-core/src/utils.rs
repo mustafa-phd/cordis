@@ -377,8 +377,10 @@ impl Hasher for FastHasher {
     for &c in chunks {
       h = hash_mix(h, u64::from_ne_bytes(c));
     }
-    for &b in rem {
-      h = hash_mix(h, u64::from(b));
+    if !rem.is_empty() {
+      let mut buf = [0u8; 8];
+      buf[..rem.len()].copy_from_slice(rem);
+      h = hash_mix(h, u64::from_ne_bytes(buf));
     }
     self.0 = h;
   }
@@ -460,7 +462,7 @@ pub(super) enum InlineStr {
 }
 impl InlineStr {
   fns! { #[inline] pub(super) fn from_str(s: &str) -> Self => { let b = s.as_bytes(); if b.len() <= 23 { let mut buf = [0u8; 23]; buf[..b.len()].copy_from_slice(b); Self::Inline { len: b.len() as u8, buf } } else { Self::Shared(Arc::from(s)) } }; }
-  getters! { |s| pub(super) fn as_str(&self) -> &str => match s { Self::Borrowed(x) => x, Self::Inline { len, buf } => std::str::from_utf8(&buf[..usize::from(*len)]).unwrap_or(""), Self::Shared(x) => x }; }
+  getters! { |s| #[inline(always)] pub(super) fn as_str(&self) -> &str => match s { Self::Borrowed(x) => x, Self::Inline { len, buf } => std::str::from_utf8(&buf[..usize::from(*len)]).unwrap_or(""), Self::Shared(x) => x }; }
 }
 impl_debug! { InlineStr: |s, f| s.as_str().fmt(f); }
 impl Borrow<str> for InlineStr {
@@ -497,8 +499,8 @@ impl<const N: usize> Default for IdPath<N> {
 impl<const N: usize> IdPath<N> {
   fns! { #[inline] pub(super) fn single(id: u64) -> Self => { let mut ids = [0u64; N]; if N > 0 { ids[0] = id; Self::Inline { len: 1, ids } } else { Self::Deep(Arc::from([id])) } }; }
   getters! { |s|
-    pub(super) fn is_empty(&self) -> bool => matches!(s, Self::Inline { len: 0, .. });
-    pub(super) fn as_slice(&self) -> &[u64] => match s { Self::Inline { len, ids } => &ids[..usize::from(*len)], Self::Deep(a) => a };
+    #[inline(always)] pub(super) fn is_empty(&self) -> bool => matches!(s, Self::Inline { len: 0, .. });
+    #[inline(always)] pub(super) fn as_slice(&self) -> &[u64] => match s { Self::Inline { len, ids } => &ids[..usize::from(*len)], Self::Deep(a) => a };
     #[inline] pub(super) fn push(&self, id: u64) -> Self => match s { Self::Inline { len, ids } if usize::from(*len) < N => { let mut next = *ids; next[usize::from(*len)] = id; Self::Inline { len: *len + 1, ids: next } } _ => Self::Deep(append_u64(s.as_slice(), id)) };
   }
 }

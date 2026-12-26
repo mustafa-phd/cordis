@@ -16,14 +16,17 @@ impl Serialize for BorrowedBytes<'_> {
     serializer.serialize_bytes(self.0)
   }
 }
+
 #[inline]
 pub(super) const fn lp_len(n: usize) -> usize {
   varint_u64_len(n as u64) + n
 }
+
 #[cold]
 pub(super) fn payload_too_large(size: usize) -> String {
   GuestError::PayloadTooLarge { size, limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES }.to_string()
 }
+
 #[inline]
 pub(super) fn write_varint_slice(dst: &mut [u8], pos: &mut usize, mut v: u64) {
   while v >= 0x80 {
@@ -34,6 +37,7 @@ pub(super) fn write_varint_slice(dst: &mut [u8], pos: &mut usize, mut v: u64) {
   dst[*pos] = v as u8;
   *pos += 1;
 }
+
 #[inline]
 pub(super) fn write_lp_slice(dst: &mut [u8], pos: &mut usize, bytes: &[u8]) {
   write_varint_slice(dst, pos, bytes.len() as u64);
@@ -41,23 +45,28 @@ pub(super) fn write_lp_slice(dst: &mut [u8], pos: &mut usize, bytes: &[u8]) {
   dst[*pos..end].copy_from_slice(bytes);
   *pos = end;
 }
+
 #[inline]
 fn with_encoded_str<T: Serialize + ?Sized, R>(value: &T, f: impl FnOnce(&[u8]) -> Result<R, String>) -> Result<R, String> {
   with_encoded(value, f).map_err(|e| e.to_string())?
 }
+
 #[inline]
 fn rpc_raw<Req: Serialize + ?Sized>(service: &str, method: &str, req: &Req) -> Result<Vec<u8>, String> {
   with_encoded_str(req, |payload| call_raw(service, method, payload))
 }
+
 #[inline]
 fn rpc<Req: Serialize + ?Sized, Res: DeserializeOwned>(service: &str, method: &str, req: &Req) -> Result<Res, String> {
   decode_str(&rpc_raw(service, method, req)?)
 }
+
 fn register_and_bind(reg: Result<u64, String>, bind: impl FnOnce()) -> Result<u64, String> {
   let id = reg?;
   bind();
   Ok(id)
 }
+
 fn unregister_and_unbind(unreg: Result<bool, String>, service: &str, event_name: &str) -> Result<bool, String> {
   let r = unreg?;
   if r {
@@ -168,15 +177,19 @@ pub mod timer {
   fn schedule_borrowed(delay_ms: u64, event_name: &str, payload: &[u8], repeat: bool) -> Result<u64, String> {
     rpc::<_, ScheduleTimerResponse>(SERVICE_TIMER, "schedule", &(delay_ms, event_name, BorrowedBytes(payload), repeat)).map(|r| r.timer_id)
   }
+
   pub fn after(delay_ms: u64, event_name: impl AsRef<str>, payload: impl AsRef<[u8]>) -> Result<u64, String> {
     schedule_borrowed(delay_ms, event_name.as_ref(), payload.as_ref(), false)
   }
+
   pub fn every(delay_ms: u64, event_name: impl AsRef<str>, payload: impl AsRef<[u8]>) -> Result<u64, String> {
     schedule_borrowed(delay_ms, event_name.as_ref(), payload.as_ref(), true)
   }
+
   pub fn after_typed<T: Serialize + ?Sized>(delay_ms: u64, event_name: impl AsRef<str>, payload: &T) -> Result<u64, String> {
     with_encoded_str(payload, |bytes| schedule_borrowed(delay_ms, event_name.as_ref(), bytes, false))
   }
+
   pub fn every_typed<T: Serialize + ?Sized>(delay_ms: u64, event_name: impl AsRef<str>, payload: &T) -> Result<u64, String> {
     with_encoded_str(payload, |bytes| schedule_borrowed(delay_ms, event_name.as_ref(), bytes, true))
   }

@@ -25,8 +25,20 @@ value_impls! {
   #[inline(always)] fn slot_tag(hash: u64) -> u32 { ((hash >> 57) as u32) << 24 }
   pub(super) fn ser_guarded<T: Serialize + ?Sized, S: serde::Serializer>(kind: &str, v: &T, s: S) -> Result<S::Ok, S::Error> { let _g = DepthGuard::enter(kind, serde::ser::Error::custom)?; v.serialize(s) }
   pub(super) fn de_guarded<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(kind: &str, d: D) -> Result<T, D::Error> { let _g = DepthGuard::enter(kind, serde::de::Error::custom)?; T::deserialize(d) }
-  pub fn deep_equal(a: &ConfigValue, b: &ConfigValue) -> bool { eq_flat(a, b).unwrap_or_else(|| eq_stack(vec![(a, b)])) }
+  pub fn deep_equal(a: &ConfigValue, b: &ConfigValue) -> bool { eq_flat(a, b).unwrap_or_else(|| eq_root(a, b)) }
   pub(super) fn hash_config_value(v: &ConfigValue) -> u64 { hash_val_depth(v, 0) }
+  fn small_mut(arc: &mut Arc<[(String, ConfigValue)]>) -> Option<&mut [(String, ConfigValue)]> { if Arc::get_mut(arc).is_none() { *arc = Arc::from(arc.to_vec()); } Arc::get_mut(arc) }
+  fn take_small_entries(arc: &mut Arc<[(String, ConfigValue)]>, extra: usize) -> Vec<(String, ConfigValue)> {
+    let mut e = Vec::with_capacity(arc.len() + extra);
+    match Arc::get_mut(arc) { Some(s) => e.extend(s.iter_mut().map(|(k, v)| (std::mem::take(k), std::mem::replace(v, ConfigValue::Null)))), None => e.extend_from_slice(arc) }
+    e
+  }
+  #[inline] fn eq_step<'a>(a: &'a ConfigValue, b: &'a ConfigValue, st: &mut Vec<(&'a ConfigValue, &'a ConfigValue)>) -> bool { eq_flat(a, b).unwrap_or_else(|| { st.push((a, b)); true }) }
+  #[inline(always)] fn eq_container<'a>(a: &'a ConfigValue, b: &'a ConfigValue, st: &mut Vec<(&'a ConfigValue, &'a ConfigValue)>) -> bool {
+    match (a, b) { (ConfigValue::Array(x), ConfigValue::Array(y)) => x.iter().zip(y).all(|(a, b)| eq_step(a, b, st)), (ConfigValue::Object(x), ConfigValue::Object(y)) => eq_objects(x, y, st), _ => false }
+  }
+  #[inline(never)] fn eq_root(a: &ConfigValue, b: &ConfigValue) -> bool { let mut st = Vec::new(); eq_container(a, b, &mut st) && (st.is_empty() || eq_stack(st)) }
+  fn eq_stack<'a>(mut st: Vec<(&'a ConfigValue, &'a ConfigValue)>) -> bool { while let Some((a, b)) = st.pop() { if !eq_container(a, b, &mut st) { return false; } } true }
 }
 thread_local! { static SERDE_DEPTH: Cell<usize> = const { Cell::new(0) }; }
 
@@ -95,19 +107,21 @@ impl SlotTable {
   }
   pub(super) fn build(len: usize, mut hash_at: impl FnMut(usize) -> u64) -> Self {
     let mut t = Self::with_capacity(len);
+    let (mask, slots) = (t.0.len().wrapping_sub(1), &mut *t.0);
     for i in 0..len {
       let h = hash_at(i);
-      if let Err(pos) = t.lookup_or_empty(h, |_| false) {
-        t.set_slot(pos, h, i);
+      let mut pos = (h as usize) & mask;
+      while slots[pos] != EMPTY_SLOT {
+        pos = pos.wrapping_add(1) & mask;
       }
+      slots[pos] = slot_tag(h) | (i as u32 & SLOT_IDX_MASK);
     }
     t
   }
   #[inline(always)]
   pub(super) fn lookup_or_empty(&self, hash: u64, mut eq: impl FnMut(usize) -> bool) -> Result<usize, usize> {
-    let slots = &*self.0;
-    let Some(mask) = slots.len().checked_sub(1) else { return Err(0) };
-    let (tag, mut pos) = (slot_tag(hash), (hash as usize) & mask);
+    let (slots, mask, tag) = (&*self.0, self.0.len().wrapping_sub(1), slot_tag(hash));
+    let mut pos = (hash as usize) & mask;
     loop {
       let slot = slots[pos];
       if slot == EMPTY_SLOT {
@@ -117,17 +131,17 @@ impl SlotTable {
       if (slot & SLOT_TAG_MASK) == tag && eq(i) {
         return Ok(i);
       }
-      pos = (pos + 1) & mask;
+      pos = pos.wrapping_add(1) & mask;
     }
   }
   fn find_slot_by_idx(&self, hash: u64, target_idx: usize) -> Option<usize> {
-    let slots = &*self.0;
-    let (mask, mut pos) = (slots.len().checked_sub(1)?, (hash as usize) & (slots.len() - 1));
+    let (slots, mask) = (&*self.0, self.0.len().checked_sub(1)?);
+    let mut pos = (hash as usize) & mask;
     while slots[pos] != EMPTY_SLOT {
       if (slots[pos] & SLOT_IDX_MASK) as usize == target_idx {
         return Some(pos);
       }
-      pos = (pos + 1) & mask;
+      pos = pos.wrapping_add(1) & mask;
     }
     None
   }
@@ -152,110 +166,53 @@ impl SlotTable {
   }
 }
 
-struct DepthGuard(bool);
-impl DepthGuard {
-  fn enter<E>(kind: &str, err: impl FnOnce(String) -> E) -> Result<Self, E> {
-    match SERDE_DEPTH.try_with(|d| (d.get() < MAX_SCHEMA_DEPTH).then(|| d.set(d.get() + 1)).is_some()) {
-      Ok(true) => Ok(Self(true)),
-      Ok(false) => Err(err(format!("{kind} nesting depth exceeded (limit: {MAX_SCHEMA_DEPTH})"))),
-      Err(_) => Ok(Self(false)),
-    }
-  }
-}
-impl Drop for DepthGuard {
-  fn drop(&mut self) {
-    if self.0 {
-      let _ = SERDE_DEPTH.try_with(|d| d.set(d.get().saturating_sub(1)));
-    }
-  }
-}
-pub(super) fn de_guarded_seq<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(kind: &str, d: D) -> Result<Vec<T>, D::Error> {
-  struct V<T>(std::marker::PhantomData<T>);
-  impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for V<T> {
-    type Value = Vec<T>;
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      f.write_str("sequence")
-    }
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
-      let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_PREALLOC_CAPACITY));
-      while let Some(v) = seq.next_element()? {
-        out.push(v);
+value_impls! {
+  struct DepthGuard(bool);
+  impl DepthGuard {
+    fn enter<E>(kind: &str, err: impl FnOnce(String) -> E) -> Result<Self, E> {
+      match SERDE_DEPTH.try_with(|d| (d.get() < MAX_SCHEMA_DEPTH).then(|| d.set(d.get() + 1)).is_some()) {
+        Ok(true) => Ok(Self(true)), Ok(false) => Err(err(format!("{kind} nesting depth exceeded (limit: {MAX_SCHEMA_DEPTH})"))), Err(_) => Ok(Self(false)),
       }
-      Ok(out)
     }
   }
-  let _g = DepthGuard::enter(kind, serde::de::Error::custom)?;
-  d.deserialize_seq(V(std::marker::PhantomData))
-}
-pub(super) mod guarded_val_seq {
-  use super::*;
-  pub fn serialize<S: serde::Serializer>(v: &[ConfigValue], s: S) -> Result<S::Ok, S::Error> {
-    ser_guarded("config value", v, s)
+  impl Drop for DepthGuard { fn drop(&mut self) { if self.0 { let _ = SERDE_DEPTH.try_with(|d| d.set(d.get().saturating_sub(1))); } } }
+  pub(super) fn de_guarded_seq<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(kind: &str, d: D) -> Result<Vec<T>, D::Error> {
+    struct V<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for V<T> {
+      type Value = Vec<T>;
+      fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("sequence") }
+      fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+        let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_PREALLOC_CAPACITY));
+        while let Some(v) = seq.next_element()? { out.push(v); }
+        Ok(out)
+      }
+    }
+    let _g = DepthGuard::enter(kind, serde::de::Error::custom)?;
+    d.deserialize_seq(V(std::marker::PhantomData))
   }
-  pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ConfigValue>, D::Error> {
-    de_guarded_seq("config value", d)
+  pub(super) mod guarded_val_seq {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(v: &[ConfigValue], s: S) -> Result<S::Ok, S::Error> { ser_guarded("config value", v, s) }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ConfigValue>, D::Error> { de_guarded_seq("config value", d) }
   }
-}
-
-#[derive(Debug, Clone)]
-struct IndexedObject {
-  entries: Vec<(String, ConfigValue)>,
-  index: SlotTable,
-}
-impl IndexedObject {
-  #[inline(always)]
-  fn pos_hashed(&self, key: &str, hash: u64) -> Option<usize> {
-    self.index.get_hashed(hash, |i| self.entries[i].0.as_bytes() == key.as_bytes())
-  }
-  #[cold]
-  #[inline(never)]
-  fn rebuild_index(entries: &[(String, ConfigValue)]) -> SlotTable {
-    let seed = hash_seed();
-    SlotTable::build(entries.len(), |i| hash_str_with_seed(&entries[i].0, seed))
-  }
-  fn insert(&mut self, key: String, value: ConfigValue) {
-    let h = hash_str(&key);
-    match self.index.lookup_or_empty(h, |i| self.entries[i].0.as_bytes() == key.as_bytes()) {
-      Ok(pos) => self.entries[pos].1 = value,
-      Err(slot_pos) => {
-        let idx = self.entries.len();
-        self.entries.push((key, value));
-        if self.index.needs_grow(self.entries.len()) {
-          self.index = Self::rebuild_index(&self.entries);
-        } else {
-          self.index.set_slot(slot_pos, h, idx);
+  #[derive(Debug, Clone)] struct IndexedObject { entries: Vec<(String, ConfigValue)>, index: SlotTable }
+  impl IndexedObject {
+    #[inline(always)] fn pos_hashed(&self, key: &str, hash: u64) -> Option<usize> { self.index.get_hashed(hash, |i| self.entries[i].0.as_bytes() == key.as_bytes()) }
+    #[cold] #[inline(never)] fn rebuild_index(entries: &[(String, ConfigValue)]) -> SlotTable { let seed = hash_seed(); SlotTable::build(entries.len(), |i| hash_str_with_seed(&entries[i].0, seed)) }
+    fn insert(&mut self, key: String, value: ConfigValue) {
+      let h = hash_str(&key);
+      match self.index.lookup_or_empty(h, |i| self.entries[i].0.as_bytes() == key.as_bytes()) {
+        Ok(pos) => self.entries[pos].1 = value,
+        Err(slot_pos) => {
+          let idx = self.entries.len();
+          self.entries.push((key, value));
+          if self.index.needs_grow(self.entries.len()) { self.index = Self::rebuild_index(&self.entries); } else { self.index.set_slot(slot_pos, h, idx); }
         }
       }
     }
   }
-}
-
-fn small_mut(arc: &mut Arc<[(String, ConfigValue)]>) -> Option<&mut [(String, ConfigValue)]> {
-  if Arc::get_mut(arc).is_none() {
-    *arc = Arc::from(arc.to_vec());
-  }
-  Arc::get_mut(arc)
-}
-fn take_small_entries(arc: &mut Arc<[(String, ConfigValue)]>, extra_cap: usize) -> Vec<(String, ConfigValue)> {
-  let mut entries = Vec::with_capacity(arc.len() + extra_cap);
-  match Arc::get_mut(arc) {
-    Some(s) => entries.extend(s.iter_mut().map(|(k, v)| (std::mem::take(k), std::mem::replace(v, ConfigValue::Null)))),
-    None => entries.extend_from_slice(arc),
-  }
-  entries
-}
-
-#[derive(Debug, Clone, Default)]
-enum ObjectRepr {
-  #[default]
-  Empty,
-  Small(Arc<[(String, ConfigValue)]>),
-  Indexed(Arc<IndexedObject>),
-}
-impl ObjectRepr {
-  fn from_small_vec(entries: Vec<(String, ConfigValue)>) -> Self {
-    if entries.is_empty() { Self::Empty } else { Self::Small(Arc::from(entries)) }
-  }
+  #[derive(Debug, Clone, Default)] enum ObjectRepr { #[default] Empty, Small(Arc<[(String, ConfigValue)]>), Indexed(Arc<IndexedObject>) }
+  impl ObjectRepr { fn from_small_vec(entries: Vec<(String, ConfigValue)>) -> Self { if entries.is_empty() { Self::Empty } else { Self::Small(Arc::from(entries)) } } }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -266,10 +223,12 @@ impl ConfigObject {
     pub fn with_capacity(cap: usize) -> Self { if cap > OBJECT_INDEX_THRESHOLD { Self(ObjectRepr::Indexed(Arc::new(IndexedObject { entries: Vec::with_capacity(cap), index: SlotTable::with_capacity(cap) }))) } else { Self(ObjectRepr::Empty) } }
     #[inline(always)] pub fn as_slice(&self) -> &[(String, ConfigValue)] { match &self.0 { ObjectRepr::Empty => &[], ObjectRepr::Small(s) => s, ObjectRepr::Indexed(i) => &i.entries } }
     #[inline(always)] pub(super) fn pos(&self, key: &str) -> Option<usize> { match &self.0 { ObjectRepr::Empty => None, ObjectRepr::Small(s) => s.iter().position(|(k, _)| k.as_bytes() == key.as_bytes()), ObjectRepr::Indexed(i) => i.pos_hashed(key, hash_str(key)) } }
+    #[inline(always)] pub(super) fn pos_hashed(&self, key: &str, hash: u64) -> Option<usize> { match &self.0 { ObjectRepr::Empty => None, ObjectRepr::Small(s) => s.iter().position(|(k, _)| k.as_bytes() == key.as_bytes()), ObjectRepr::Indexed(i) => i.pos_hashed(key, hash) } }
     #[inline(always)] pub(super) fn get_hashed(&self, key: &str, hash: u64) -> Option<&ConfigValue> { match &self.0 { ObjectRepr::Empty => None, ObjectRepr::Small(s) => s.iter().find_map(|(k, v)| (k.as_bytes() == key.as_bytes()).then_some(v)), ObjectRepr::Indexed(i) => i.pos_hashed(key, hash).map(|idx| &i.entries[idx].1) } }
-    #[inline(always)] pub fn get(&self, key: &str) -> Option<&ConfigValue> { self.pos(key).map(|i| &self.as_slice()[i].1) }
+    #[inline(always)] pub fn get(&self, key: &str) -> Option<&ConfigValue> { match &self.0 { ObjectRepr::Empty => None, ObjectRepr::Small(s) => s.iter().find_map(|(k, v)| (k.as_bytes() == key.as_bytes()).then_some(v)), ObjectRepr::Indexed(i) => i.pos_hashed(key, hash_str(key)).map(|idx| &i.entries[idx].1) } }
     pub fn contains_key(&self, key: &str) -> bool { self.pos(key).is_some() }
     pub(super) fn from_small_array<const N: usize>(entries: [(String, ConfigValue); N]) -> Self { if N == 0 { Self(ObjectRepr::Empty) } else { Self(ObjectRepr::Small(Arc::from(entries))) } }
+    pub(super) fn from_small_iter(entries: impl ExactSizeIterator<Item = (String, ConfigValue)>) -> Self { if entries.len() == 0 { Self(ObjectRepr::Empty) } else { Self(ObjectRepr::Small(entries.collect())) } }
   }
   fn ptr_eq(&self, other: &Self) -> bool {
     matches!((&self.0, &other.0), (ObjectRepr::Empty, ObjectRepr::Empty))
@@ -311,7 +270,9 @@ impl ConfigObject {
         if let Some(pos) = dup {
           entries[pos].1 = std::mem::replace(&mut entries[read].1, ConfigValue::Null);
         } else {
-          entries.swap(write, read);
+          if write != read {
+            entries.swap(write, read);
+          }
           fps |= u64::from(fp) << (write << 3);
           write += 1;
         }
@@ -471,30 +432,21 @@ pub fn cmp_i64_f64(i: i64, f: f64) -> Option<Ordering> {
 }
 
 #[inline]
-fn eq_step<'a>(a: &'a ConfigValue, b: &'a ConfigValue, st: &mut Vec<(&'a ConfigValue, &'a ConfigValue)>) -> bool {
-  eq_flat(a, b).unwrap_or_else(|| {
-    st.push((a, b));
-    true
+fn eq_objects<'a>(x: &'a ConfigObject, y: &'a ConfigObject, st: &mut Vec<(&'a ConfigValue, &'a ConfigValue)>) -> bool {
+  let (xs, ys) = (x.as_slice(), y.as_slice());
+  let seed = if matches!(y.0, ObjectRepr::Indexed(_)) { hash_seed() } else { 0 };
+  xs.iter().enumerate().all(|(i, (k, v))| {
+    let ov = if ys[i].0 == *k {
+      Some(&ys[i].1)
+    } else if let ObjectRepr::Indexed(yi) = &y.0 {
+      yi.pos_hashed(k, hash_str_with_seed(k, seed)).map(|idx| &yi.entries[idx].1)
+    } else {
+      y.get(k)
+    };
+    ov.is_some_and(|ov| eq_step(v, ov, st))
   })
 }
-#[inline]
-fn eq_objects<'a>(x: &'a ConfigObject, y: &'a ConfigObject, st: &mut Vec<(&'a ConfigValue, &'a ConfigValue)>) -> bool {
-  let ys = y.as_slice();
-  x.as_slice().iter().enumerate().all(|(i, (k, v))| (if ys[i].0 == *k { Some(&ys[i].1) } else { y.get(k) }).is_some_and(|ov| eq_step(v, ov, st)))
-}
-fn eq_stack<'a>(mut st: Vec<(&'a ConfigValue, &'a ConfigValue)>) -> bool {
-  while let Some((a, b)) = st.pop() {
-    let ok = match (a, b) {
-      (ConfigValue::Array(x), ConfigValue::Array(y)) => x.iter().zip(y).all(|(a, b)| eq_step(a, b, &mut st)),
-      (ConfigValue::Object(x), ConfigValue::Object(y)) => eq_objects(x, y, &mut st),
-      _ => false,
-    };
-    if !ok {
-      return false;
-    }
-  }
-  true
-}
+#[inline(always)]
 fn eq_flat(a: &ConfigValue, b: &ConfigValue) -> Option<bool> {
   use ConfigValue as V;
   match (a, b) {

@@ -81,16 +81,38 @@ fn service_clean() -> LoggerService {
   svc.refresh_env_log_filter_from(|_| None);
   svc
 }
-#[cfg(not(target_arch = "wasm32"))]
+fn msg_full(sn: u64, ts: u64, name: &str, kind: LoggerType, args: Vec<LogValue>, bindings: Bindings) -> Message {
+  let level = [LoggerLevel::Error, LoggerLevel::Warn, LoggerLevel::Info, LoggerLevel::Debug, LoggerLevel::Trace][kind as usize].as_u8();
+  Message { sn, ts, name: Arc::from(name), kind, level, args, bindings, trace_id: None, span_id: None, trace_flags: 0 }
+}
 fn make_msg(sn: u64, ts: u64, name: &str, kind: LoggerType, text: &str) -> Message {
-  let level = match kind {
-    LoggerType::Error => LoggerLevel::Error.as_u8(),
-    LoggerType::Warn => LoggerLevel::Warn.as_u8(),
-    LoggerType::Info => LoggerLevel::Info.as_u8(),
-    LoggerType::Debug => LoggerLevel::Debug.as_u8(),
-    LoggerType::Trace => LoggerLevel::Trace.as_u8(),
-  };
-  Message { sn, ts, name: Arc::from(name), kind, level, args: vec![LogValue::from(text)], bindings: Bindings::default(), trace_id: None, span_id: None, trace_flags: 0 }
+  msg_full(sn, ts, name, kind, vec![LogValue::from(text)], Bindings::default())
+}
+fn fo(format: OutputFormat, timestamps: bool, timestamp_format: TimestampFormat, ansi: bool) -> FormatOptions {
+  FormatOptions { format, timestamps, timestamp_format, ansi }
+}
+fn enc_str(opts: FormatOptions, msg: &Message) -> String {
+  String::from_utf8(encode_record(opts, msg).unwrap()).unwrap()
+}
+#[cfg(feature = "json")]
+fn enc_json(opts: FormatOptions, msg: &Message) -> serde_json::Value {
+  serde_json::from_slice(&encode_record(opts, msg).unwrap()).unwrap()
+}
+fn span_of(m: &Message) -> (Option<[u8; 16]>, Option<[u8; 8]>, u8) {
+  (m.trace_id, m.span_id, m.trace_flags)
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn scope_barrier(n: usize, f: impl Fn(usize) + Sync) {
+  let b = Barrier::new(n);
+  std::thread::scope(|s| {
+    for t in 0..n {
+      let (b, f) = (&b, &f);
+      s.spawn(move || {
+        b.wait();
+        f(t);
+      });
+    }
+  });
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -390,18 +412,14 @@ fn formatting_sanitization_typed_values_and_postcard_bounds() {
   assert_eq!((OutputFormat::parse("JSON"), OutputFormat::Postcard.as_str(), OutputFormat::parse("yaml")), (Some(OutputFormat::Json), "postcard", None));
 
   // Postcard round-trip and decode bounds.
-  let msg = Message {
-    sn: 42,
-    ts: 1_700_000_000_042,
-    name: Arc::from("auth role=admin"),
-    kind: LoggerType::Warn,
-    level: LoggerLevel::Warn.as_u8(),
-    args: vec!["line1\r\n[E] forged\x1b[31m\u{0085}\u{2028}\u{2029}\u{202E}rtl".into(), "".into()],
-    bindings: Bindings::from(BTreeMap::from([("forged=k".into(), LogValue::from("v1")), ("ok".into(), LogValue::from("plain"))])),
-    trace_id: None,
-    span_id: None,
-    trace_flags: 0,
-  };
+  let msg = msg_full(
+    42,
+    1_700_000_000_042,
+    "auth role=admin",
+    LoggerType::Warn,
+    vec!["line1\r\n[E] forged\x1b[31m\u{0085}\u{2028}\u{2029}\u{202E}rtl".into(), "".into()],
+    Bindings::from(BTreeMap::from([("forged=k".into(), LogValue::from("v1")), ("ok".into(), LogValue::from("plain"))])),
+  );
   let encoded = msg.to_postcard().unwrap();
   assert_eq!(Message::from_postcard(&encoded).unwrap(), msg);
   assert_eq!(Message::from_postcard_with_limits(&encoded, 4, DEFAULT_MAX_POSTCARD_DEPTH), Err(PostcardDecodeError::PayloadTooLarge { actual: encoded.len(), max: 4 }));
@@ -515,25 +533,20 @@ fn sink_formats_sanitization_and_buffer_shrinking() {
   // 1. Pretty format sanitization + timestamp boundaries + buffer shrinking.
   let pretty_path = dir.path().join("pretty.log");
   let exp = FileExporter::new(FileExporterConfig::new(&pretty_path)).unwrap();
-  let msg = Message {
-    sn: 42,
-    ts: 1_700_000_000_042,
-    name: Arc::from("auth role=admin"),
-    kind: LoggerType::Warn,
-    level: LoggerLevel::Warn.as_u8(),
-    args: vec!["line1\r\n[E] forged\x1b[31m\u{0085}\u{2028}\u{2029}\u{202E}rtl".into(), "".into()],
-    bindings: Bindings::from(BTreeMap::from([("forged=k".into(), LogValue::from("v1")), ("ok".into(), LogValue::from("plain"))])),
-    trace_id: None,
-    span_id: None,
-    trace_flags: 0,
-  };
-  let edge_msg = Message {
-    sn: 1,
-    ts: 86_399_999,
-    name: Arc::from("café"),
-    kind: LoggerType::Trace,
-    level: LoggerLevel::Trace.as_u8(),
-    args: vec![
+  let msg = msg_full(
+    42,
+    1_700_000_000_042,
+    "auth role=admin",
+    LoggerType::Warn,
+    vec!["line1\r\n[E] forged\x1b[31m\u{0085}\u{2028}\u{2029}\u{202E}rtl".into(), "".into()],
+    Bindings::from(BTreeMap::from([("forged=k".into(), LogValue::from("v1")), ("ok".into(), LogValue::from("plain"))])),
+  );
+  let edge_msg = msg_full(
+    1,
+    86_399_999,
+    "café",
+    LoggerType::Trace,
+    vec![
       LogValue::Int(i64::MIN),
       LogValue::Int(i64::MAX),
       LogValue::Int(0),
@@ -547,11 +560,8 @@ fn sink_formats_sanitization_and_buffer_shrinking() {
       "a\u{00A0}b".into(),
       "日本語\u{202E}x".into(),
     ],
-    bindings: Bindings::default(),
-    trace_id: None,
-    span_id: None,
-    trace_flags: 0,
-  };
+    Bindings::default(),
+  );
   let big = "X".repeat(96 * 1024);
   for m in [&msg, &edge_msg, &make_msg(1, 0, "z", LoggerType::Error, "ok"), &make_msg(6, 6, "c", LoggerType::Info, &big), &make_msg(7, 7, "c", LoggerType::Info, "after-shrink")] {
     exp.export(m).unwrap();
@@ -645,16 +655,9 @@ fn file_exporter_formats_rotation_pruning_and_restart() {
   // Size rotation + max_files pruning + concurrent multi-thread writes.
   let rot_path = dir.path().join("app.log");
   let exp = file_exp(&rot_path, ExporterConfig::default(), RotationPolicy::Size(120), Some(3));
-  let b = Barrier::new(4);
-  std::thread::scope(|s| {
-    for t in 0..4usize {
-      let (exp, b) = (&exp, &b);
-      s.spawn(move || {
-        b.wait();
-        for i in 0..25usize {
-          exp.export(&make_msg((t * 25 + i + 1) as u64, 1_700_000_000_000 + i as u64, "w", LoggerType::Info, &format!("t{t}-i{i:02}-payload-0123456789"))).unwrap();
-        }
-      });
+  scope_barrier(4, |t| {
+    for i in 0..25usize {
+      exp.export(&make_msg((t * 25 + i + 1) as u64, 1_700_000_000_000 + i as u64, "w", LoggerType::Info, &format!("t{t}-i{i:02}-payload-0123456789"))).unwrap();
     }
   });
   exp.flush();
@@ -803,18 +806,14 @@ fn json_escapes_all_c1_control_characters() {
   let jexp = FileExporter::new(FileExporterConfig::new(&json_path).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json))).unwrap();
 
   let all_c1: String = ('\u{0080}'..='\u{009F}').collect();
-  let msg = Message {
-    sn: 1,
-    ts: 1_700_000_000_000,
-    name: Arc::from("svc\u{009B}31mname"),
-    kind: LoggerType::Warn,
-    level: LoggerLevel::Warn.as_u8(),
-    args: vec![LogValue::from(format!("prefix-{all_c1}-café")), LogValue::from("csi\u{009B}2Jnel\u{0085}end")],
-    bindings: Bindings::from(BTreeMap::from([("k\u{0080}ey".into(), LogValue::from("v\u{009F}al")), ("plain".into(), LogValue::from("ascii"))])),
-    trace_id: None,
-    span_id: None,
-    trace_flags: 0,
-  };
+  let msg = msg_full(
+    1,
+    1_700_000_000_000,
+    "svc\u{009B}31mname",
+    LoggerType::Warn,
+    vec![LogValue::from(format!("prefix-{all_c1}-café")), LogValue::from("csi\u{009B}2Jnel\u{0085}end")],
+    Bindings::from(BTreeMap::from([("k\u{0080}ey".into(), LogValue::from("v\u{009F}al")), ("plain".into(), LogValue::from("ascii"))])),
+  );
   jexp.export(&msg).unwrap();
   jexp.flush();
   jexp.shutdown();
@@ -1078,16 +1077,9 @@ fn file_exporter_block_mode_delivers_all_records_losslessly() {
   let dir = TempDir::new("block-file");
   let path = dir.path().join("lossless.log");
   let exp = Arc::new(file_exp(&path, ExporterConfig::new().with_queue_capacity(2).with_backpressure(BackpressureMode::Block), RotationPolicy::None, None));
-  let b = Barrier::new(4);
-  std::thread::scope(|s| {
-    for t in 0..4usize {
-      let (exp, b) = (&exp, &b);
-      s.spawn(move || {
-        b.wait();
-        for i in 0..250usize {
-          exp.export(&make_msg((t * 250 + i + 1) as u64, 1_700_000_000_000 + i as u64, "audit", LoggerType::Info, &format!("rec-{t}-{i}"))).expect("Block mode must not drop");
-        }
-      });
+  scope_barrier(4, |t| {
+    for i in 0..250usize {
+      exp.export(&make_msg((t * 250 + i + 1) as u64, 1_700_000_000_000 + i as u64, "audit", LoggerType::Info, &format!("rec-{t}-{i}"))).expect("Block mode must not drop");
     }
   });
   exp.flush();
@@ -1273,16 +1265,9 @@ fn file_exporter_concurrent_shutdown_waits_for_flush_and_exit() {
     for i in 0..256usize {
       exp.export(&make_msg((i + 1) as u64, 1_700_000_000_000 + i as u64, "sd", LoggerType::Info, &format!("payload-{round}-{i:03}-0123456789abcdef"))).unwrap();
     }
-    let b = Barrier::new(6);
-    std::thread::scope(|s| {
-      for _ in 0..6usize {
-        let (exp, b, p) = (&exp, &b, &path);
-        s.spawn(move || {
-          b.wait();
-          exp.shutdown();
-          assert_eq!(read_lines(p).len(), 256);
-        });
-      }
+    scope_barrier(6, |_| {
+      exp.shutdown();
+      assert_eq!(read_lines(&path).len(), 256);
     });
     exp.shutdown();
     assert_eq!(exp.last_error(), None);
@@ -1465,17 +1450,10 @@ fn concurrent_sharded_out_of_order_failure_suppression_and_recovery() {
   std::thread::scope(|s| {
     let stale_t = s.spawn(|| svc.logger("stale").info(vec!["stale-gate".into()]));
     e_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    let b = Barrier::new(8);
-    std::thread::scope(|s2| {
-      for t in 0..8usize {
-        let (svc, b) = (&svc, &b);
-        s2.spawn(move || {
-          let log = svc.logger(format!("ok:{t}"));
-          b.wait();
-          for i in 0..16usize {
-            log.info(vec![format!("ok-{t}-{i}").into()]);
-          }
-        });
+    scope_barrier(8, |t| {
+      let log = svc.logger(format!("ok:{t}"));
+      for i in 0..16usize {
+        log.info(vec![format!("ok-{t}-{i}").into()]);
       }
     });
     r_tx.send(()).unwrap();
@@ -1484,17 +1462,10 @@ fn concurrent_sharded_out_of_order_failure_suppression_and_recovery() {
   assert_eq!(obs.error_reports(), 1);
 
   gated.fail.store(true, Ordering::Release);
-  let fb = Barrier::new(4);
-  std::thread::scope(|s| {
-    for t in 0..4usize {
-      let (svc, b) = (&svc, &fb);
-      s.spawn(move || {
-        let log = svc.logger(format!("fail:{t}"));
-        b.wait();
-        for i in 0..8usize {
-          log.info(vec![format!("fail-{t}-{i}").into()]);
-        }
-      });
+  scope_barrier(4, |t| {
+    let log = svc.logger(format!("fail:{t}"));
+    for i in 0..8usize {
+      log.info(vec![format!("fail-{t}-{i}").into()]);
     }
   });
   assert_eq!(obs.error_reports(), 2);
@@ -1542,33 +1513,18 @@ fn public_format_api_custom_exporter_and_float_guards() {
     }
   }
 
-  let sample = Message {
-    sn: 7,
-    ts: 1_700_000_000_042,
-    name: Arc::from("auth role=admin"),
-    kind: LoggerType::Warn,
-    level: LoggerLevel::Warn.as_u8(),
-    args: vec![LogValue::from("line1\r\nforged\x1b[31m\u{202E}rtl"), LogValue::Float(1.25)],
-    bindings: Bindings::from(BTreeMap::from([("k".into(), LogValue::from("v"))])),
-    trace_id: None,
-    span_id: None,
-    trace_flags: 0,
-  };
+  let sample = msg_full(
+    7,
+    1_700_000_000_042,
+    "auth role=admin",
+    LoggerType::Warn,
+    vec![LogValue::from("line1\r\nforged\x1b[31m\u{202E}rtl"), LogValue::Float(1.25)],
+    Bindings::from(BTreeMap::from([("k".into(), LogValue::from("v"))])),
+  );
 
   // 1. Pretty + ANSI + maybe_shrink.
   let pexp = CustomExp::new(ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8()).with_format(OutputFormat::Pretty).with_timestamps(true).with_ansi(true), 1024);
-  let big = Message {
-    sn: 8,
-    ts: 1_700_000_000_500,
-    name: Arc::from("big"),
-    kind: LoggerType::Info,
-    level: LoggerLevel::Info.as_u8(),
-    args: vec![LogValue::from("X".repeat(8192))],
-    bindings: Bindings::default(),
-    trace_id: None,
-    span_id: None,
-    trace_flags: 0,
-  };
+  let big = make_msg(8, 1_700_000_000_500, "big", LoggerType::Info, &"X".repeat(8192));
   for m in [&sample, &big, &sample] {
     pexp.export(m).unwrap();
   }
@@ -1864,54 +1820,24 @@ fn rotation_policy_none_output_parity_and_postcard_frame_parity() {
   let base_ts = DAY_MS + 10_000;
   let parent = Arc::new(BTreeMap::from([("env".into(), LogValue::from("prod")), ("shared".into(), LogValue::Int(-7))]));
   let messages = vec![
-    Message {
-      sn: 1,
-      ts: base_ts,
-      name: Arc::from("svc:api"),
-      kind: LoggerType::Info,
-      level: LoggerLevel::Info.as_u8(),
-      args: vec![LogValue::from("hello world"), LogValue::Int(-42), LogValue::Uint(99), LogValue::Float(3.5), LogValue::Bool(true), LogValue::Null],
-      bindings: Bindings::from_parent(Arc::clone(&parent)),
-      trace_id: None,
-      span_id: None,
-      trace_flags: 0,
-    },
-    Message {
-      sn: 2,
-      ts: base_ts + 5,
-      name: Arc::from("auth role=admin"),
-      kind: LoggerType::Warn,
-      level: LoggerLevel::Warn.as_u8(),
-      args: vec![LogValue::from("line1\r\n[E] esc\x1b[31m café 日本語"), LogValue::from("")],
-      bindings: Bindings::from(BTreeMap::from([("k=1".into(), LogValue::from("v\"2")), ("plain".into(), LogValue::Bool(false))])),
-      trace_id: None,
-      span_id: None,
-      trace_flags: 0,
-    },
-    Message {
-      sn: 3,
-      ts: base_ts + 10,
-      name: Arc::from("empty"),
-      kind: LoggerType::Debug,
-      level: LoggerLevel::Debug.as_u8(),
-      args: Vec::new(),
-      bindings: Bindings::default(),
-      trace_id: None,
-      span_id: None,
-      trace_flags: 0,
-    },
-    Message {
-      sn: 4,
-      ts: base_ts + 15,
-      name: Arc::from("bulk"),
-      kind: LoggerType::Error,
-      level: LoggerLevel::Error.as_u8(),
-      args: vec![LogValue::from("Z".repeat(8192))],
-      bindings: Bindings::default(),
-      trace_id: None,
-      span_id: None,
-      trace_flags: 0,
-    },
+    msg_full(
+      1,
+      base_ts,
+      "svc:api",
+      LoggerType::Info,
+      vec![LogValue::from("hello world"), LogValue::Int(-42), LogValue::Uint(99), LogValue::Float(3.5), LogValue::Bool(true), LogValue::Null],
+      Bindings::from_parent(Arc::clone(&parent)),
+    ),
+    msg_full(
+      2,
+      base_ts + 5,
+      "auth role=admin",
+      LoggerType::Warn,
+      vec![LogValue::from("line1\r\n[E] esc\x1b[31m café 日本語"), LogValue::from("")],
+      Bindings::from(BTreeMap::from([("k=1".into(), LogValue::from("v\"2")), ("plain".into(), LogValue::Bool(false))])),
+    ),
+    msg_full(3, base_ts + 10, "empty", LoggerType::Debug, Vec::new(), Bindings::default()),
+    make_msg(4, base_ts + 15, "bulk", LoggerType::Error, &"Z".repeat(8192)),
   ];
 
   let configs = vec![
@@ -1997,21 +1923,15 @@ fn queue_max_bytes_lossy_and_block_enforcement_and_oversized_records() {
   let (done_tx, done_rx) = mpsc::sync_channel(1);
   let bexp_run = Arc::clone(&bexp);
   let runner = std::thread::spawn(move || {
-    let (b, big, med) = (Barrier::new(4), "M".repeat(6_000), "N".repeat(200));
-    std::thread::scope(|s| {
-      for t in 0..4usize {
-        let (exp, b, big, med) = (&bexp_run, &b, &big, &med);
-        s.spawn(move || {
-          b.wait();
-          for i in 0..40usize {
-            let text = match i % 4 {
-              0 => format!("t{t}-i{i:02}-{big}"),
-              1 => format!("t{t}-i{i:02}-{med}"),
-              _ => format!("t{t}-i{i:02}-small"),
-            };
-            exp.export(&make_msg((t * 40 + i + 1) as u64, 1_700_000_000_000 + i as u64, "blk", LoggerType::Info, &text)).unwrap();
-          }
-        });
+    let (big, med) = ("M".repeat(6_000), "N".repeat(200));
+    scope_barrier(4, |t| {
+      for i in 0..40usize {
+        let text = match i % 4 {
+          0 => format!("t{t}-i{i:02}-{big}"),
+          1 => format!("t{t}-i{i:02}-{med}"),
+          _ => format!("t{t}-i{i:02}-small"),
+        };
+        bexp_run.export(&make_msg((t * 40 + i + 1) as u64, 1_700_000_000_000 + i as u64, "blk", LoggerType::Info, &text)).unwrap();
       }
     });
     bexp_run.flush();
@@ -2370,23 +2290,17 @@ fn shared_console_exporter_full_queue_drop_flushes_without_deadlock_in_subproces
       let (out_c, err_c, drop_c) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
       {
         let exp = ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false));
-        let (b, pad) = (Barrier::new(8), "S".repeat(512));
-        std::thread::scope(|s| {
-          for t in 0..8usize {
-            let (exp, b, out_c, err_c, drop_c, pad) = (&exp, &b, &out_c, &err_c, &drop_c, &pad);
-            s.spawn(move || {
-              b.wait();
-              for i in 0..768usize {
-                let (sn, is_err) = ((t * 768 + i + 1) as u64, i % 4 == 0);
-                match exp.export(&make_msg(sn, sn, "shsat", if is_err { LoggerType::Error } else { LoggerType::Info }, &format!("t{t}-i{i:04}-{pad}"))) {
-                  Ok(()) => _ = (if is_err { err_c } else { out_c }).fetch_add(1, Ordering::Relaxed),
-                  Err(e) => {
-                    assert_eq!(e, "console exporter queue full; record dropped");
-                    drop_c.fetch_add(1, Ordering::Relaxed);
-                  }
-                }
+        let pad = "S".repeat(512);
+        scope_barrier(8, |t| {
+          for i in 0..768usize {
+            let (sn, is_err) = ((t * 768 + i + 1) as u64, i % 4 == 0);
+            match exp.export(&make_msg(sn, sn, "shsat", if is_err { LoggerType::Error } else { LoggerType::Info }, &format!("t{t}-i{i:04}-{pad}"))) {
+              Ok(()) => _ = (if is_err { &err_c } else { &out_c }).fetch_add(1, Ordering::Relaxed),
+              Err(e) => {
+                assert_eq!(e, "console exporter queue full; record dropped");
+                drop_c.fetch_add(1, Ordering::Relaxed);
               }
-            });
+            }
           }
         });
         assert_eq!(exp.dropped_count(), drop_c.load(Ordering::Acquire));
@@ -2472,19 +2386,7 @@ fn timestamp_formats_iso8601_time_only_epoch_ms_and_disabled_toggle() {
   for tf in [TimestampFormat::TimeOnly, TimestampFormat::EpochMs] {
     assert_eq!(FormatOptions::from_config(&ExporterConfig::new().with_timestamp_format(tf)).timestamp_format, tf);
   }
-  let msg = |ts: u64| Message {
-    sn: 7,
-    ts,
-    name: Arc::from("ts"),
-    kind: LoggerType::Info,
-    level: LoggerLevel::Info.as_u8(),
-    args: vec![LogValue::from("ok")],
-    bindings: Bindings::default(),
-    trace_id: None,
-    span_id: None,
-    trace_flags: 0,
-  };
-  let fo = |format, timestamps, timestamp_format, ansi| FormatOptions { format, timestamps, timestamp_format, ansi };
+  let msg = |ts: u64| make_msg(7, ts, "ts", LoggerType::Info, "ok");
 
   let sample_ts = 1_700_000_000_042u64; // 2023-11-14T22:13:20.042Z
   for (opts, exp) in [
@@ -2608,19 +2510,13 @@ fn shared_console_exporter_full_queue_explicit_shutdown_drains_and_rejects_after
       let exp = ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false));
       exp.export(&make_msg(0, 0, "warm", LoggerType::Info, "init")).unwrap();
       exp.flush();
-      let (out_c, err_c, b, pad) = (AtomicUsize::new(0), AtomicUsize::new(0), Barrier::new(6), "Q".repeat(512));
-      std::thread::scope(|s| {
-        for t in 0..6usize {
-          let (exp, b, out_c, err_c, pad) = (&exp, &b, &out_c, &err_c, &pad);
-          s.spawn(move || {
-            b.wait();
-            for i in 0..2_000usize {
-              let (sn, is_err) = ((t * 2_000 + i + 1) as u64, i % 4 == 0);
-              if exp.export(&make_msg(sn, sn, "shsd", if is_err { LoggerType::Error } else { LoggerType::Info }, &format!("t{t}-i{i:04}-{pad}"))).is_ok() {
-                (if is_err { err_c } else { out_c }).fetch_add(1, Ordering::Relaxed);
-              }
-            }
-          });
+      let (out_c, err_c, pad) = (AtomicUsize::new(0), AtomicUsize::new(0), "Q".repeat(512));
+      scope_barrier(6, |t| {
+        for i in 0..2_000usize {
+          let (sn, is_err) = ((t * 2_000 + i + 1) as u64, i % 4 == 0);
+          if exp.export(&make_msg(sn, sn, "shsd", if is_err { LoggerType::Error } else { LoggerType::Info }, &format!("t{t}-i{i:04}-{pad}"))).is_ok() {
+            (if is_err { &err_c } else { &out_c }).fetch_add(1, Ordering::Relaxed);
+          }
         }
       });
       exp.shutdown();
@@ -3079,19 +2975,12 @@ fn block_mode_exact_byte_bounds_and_zero_byte_flush_never_hang() {
   let sample_len = encode_record(FormatOptions::from_config(&ExporterConfig::new().with_timestamps(false)), &sample).unwrap().len();
   let exact_path = dir.path().join("exact.log");
   let exact_exp = file_exp(&exact_path, block_cfg().with_queue_capacity(8).with_queue_max_bytes(sample_len * 2), RotationPolicy::None, None);
-  let b = Barrier::new(4);
-  std::thread::scope(|s| {
-    for t in 0..4usize {
-      let (exp, b) = (&exact_exp, &b);
-      s.spawn(move || {
-        b.wait();
-        for i in 0..64usize {
-          exp.export(&make_msg((t * 64 + i + 1) as u64, 1, "b", LoggerType::Info, "0123456789")).unwrap();
-          if i % 16 == 0 {
-            exp.flush();
-          }
-        }
-      });
+  scope_barrier(4, |t| {
+    for i in 0..64usize {
+      exact_exp.export(&make_msg((t * 64 + i + 1) as u64, 1, "b", LoggerType::Info, "0123456789")).unwrap();
+      if i % 16 == 0 {
+        exact_exp.flush();
+      }
     }
   });
   exact_exp.flush();
@@ -3352,18 +3241,12 @@ fn file_exporter_coalescing_preserves_exact_rotation_boundaries_across_all_polic
   let combo_sub = dir.path().join("combo-mt");
   let combo_path = combo_sub.join("combo.log");
   let combo_exp = file_exp(&combo_path, base_cfg, RotationPolicy::DailyOrSize(1_024), None);
-  let (b, big) = (Barrier::new(4), "L".repeat(5_000));
-  std::thread::scope(|s| {
-    for t in 0..4usize {
-      let (exp, b, big) = (&combo_exp, &b, &big);
-      s.spawn(move || {
-        b.wait();
-        for i in 0..40usize {
-          let ts = if i < 20 { DAY_MS + i as u64 } else { 2 * DAY_MS + i as u64 };
-          let body = if i % 15 == 0 { format!("t{t}-big-{i}-{big}") } else { format!("t{t}-small-{i:02}-payload") };
-          exp.export(&make_msg((t * 40 + i + 1) as u64, ts, "c", LoggerType::Info, &body)).unwrap();
-        }
-      });
+  let big = "L".repeat(5_000);
+  scope_barrier(4, |t| {
+    for i in 0..40usize {
+      let ts = if i < 20 { DAY_MS + i as u64 } else { 2 * DAY_MS + i as u64 };
+      let body = if i % 15 == 0 { format!("t{t}-big-{i}-{big}") } else { format!("t{t}-small-{i:02}-payload") };
+      combo_exp.export(&make_msg((t * 40 + i + 1) as u64, ts, "c", LoggerType::Info, &body)).unwrap();
     }
   });
   combo_exp.flush();
@@ -3438,18 +3321,11 @@ fn shared_console_exporter_many_siblings_preserve_independent_error_slots() {
     let mut bad_msg = make_msg(1, 1, "bad", LoggerType::Info, "nan");
     bad_msg.args.push(LogValue::Float(f64::NAN));
     let expected_err = bad_exp.export(&bad_msg).unwrap_err();
-    let b = Barrier::new(4);
-    std::thread::scope(|s| {
-      for t in 0..4usize {
-        let (exps, b) = (&ok_exps, &b);
-        s.spawn(move || {
-          b.wait();
-          for round in 0..8usize {
-            for (idx, exp) in exps.iter().enumerate().filter(|(idx, _)| idx % 4 == t) {
-              exp.export(&make_msg((round * 64 + idx) as u64, 1, "msib", if round % 2 == 0 { LoggerType::Info } else { LoggerType::Warn }, &format!("e{idx:02}-r{round}"))).unwrap();
-            }
-          }
-        });
+    scope_barrier(4, |t| {
+      for round in 0..8usize {
+        for (idx, exp) in ok_exps.iter().enumerate().filter(|(idx, _)| idx % 4 == t) {
+          exp.export(&make_msg((round * 64 + idx) as u64, 1, "msib", if round % 2 == 0 { LoggerType::Info } else { LoggerType::Warn }, &format!("e{idx:02}-r{round}"))).unwrap();
+        }
       }
     });
     for exp in &ok_exps {
@@ -3472,15 +3348,8 @@ fn lossy_reclaims_stranded_shard_budgets_without_false_drops() {
   let exp = Arc::new(file_exp(&path, lossy_cfg(256, MAX_BYTES), RotationPolicy::None, None));
 
   // Multiple threads each reserve batch budgets on distinct shards, then stop while the queue drains.
-  let b = Barrier::new(8);
-  std::thread::scope(|s| {
-    for t in 0..8usize {
-      let (exp, b) = (&exp, &b);
-      s.spawn(move || {
-        b.wait();
-        exp.export(&make_msg((t + 1) as u64, 1_700_000_000_000 + t as u64, "sh", LoggerType::Info, "seed")).unwrap();
-      });
-    }
+  scope_barrier(8, |t| {
+    exp.export(&make_msg((t + 1) as u64, 1_700_000_000_000 + t as u64, "sh", LoggerType::Info, "seed")).unwrap();
   });
   exp.flush();
   assert_eq!((exp.dropped_count(), exp.last_error()), (0, None));
@@ -3495,15 +3364,8 @@ fn lossy_reclaims_stranded_shard_budgets_without_false_drops() {
   assert_eq!((exp.dropped_count(), exp.last_error()), (0, None));
 
   // Even without an explicit flush between waves, another shard must reclaim idle reserves before dropping.
-  let b2 = Barrier::new(8);
-  std::thread::scope(|s| {
-    for t in 0..8usize {
-      let (exp, b) = (&exp, &b2);
-      s.spawn(move || {
-        b.wait();
-        exp.export(&make_msg((200 + t) as u64, 1_700_000_000_200 + t as u64, "sh2", LoggerType::Info, "s")).unwrap();
-      });
-    }
+  scope_barrier(8, |t| {
+    exp.export(&make_msg((200 + t) as u64, 1_700_000_000_200 + t as u64, "sh2", LoggerType::Info, "s")).unwrap();
   });
   exp.flush();
   let near_msg2 = make_msg(300, 1_700_000_000_300, "big2", LoggerType::Info, &near_max);
@@ -3538,28 +3400,16 @@ fn error_slot_repeated_static_errors_advance_epoch_and_survive_stale_completion(
   }
 
   // 2. Concurrent stress: static drop errors interleaved with valid writes and last_error() reads.
-  let b = Barrier::new(8);
-  std::thread::scope(|s| {
-    for t in 0..4usize {
-      let (exp, b, oversized) = (&exp, &b, &oversized);
-      s.spawn(move || {
-        b.wait();
-        for _ in 0..200usize {
-          let _ = exp.export(oversized);
-          if t == 0 {
-            let _ = exp.last_error();
-          }
+  scope_barrier(8, |t| {
+    for i in 0..200usize {
+      if t < 4 {
+        let _ = exp.export(&oversized);
+        if t == 0 {
+          let _ = exp.last_error();
         }
-      });
-    }
-    for t in 0..4usize {
-      let (exp, b) = (&exp, &b);
-      s.spawn(move || {
-        b.wait();
-        for i in 0..200usize {
-          let _ = exp.export(&make_msg((10_000 + t * 200 + i) as u64, 1, "ok", LoggerType::Info, "ok"));
-        }
-      });
+      } else {
+        let _ = exp.export(&make_msg((10_000 + (t - 4) * 200 + i) as u64, 1, "ok", LoggerType::Info, "ok"));
+      }
     }
   });
   // Final static drop after concurrent burst must remain visible across flush.
@@ -3630,15 +3480,15 @@ fn otel_span_nested_in_scope_and_panic_unwind_restores_parent() {
   log.info(vec!["after-unspanned".into()]);
 
   let snap = cap.snapshot();
+  let root_t = (Some(root.trace_id()), Some(root.span_id()), TRACE_FLAG_SAMPLED);
   assert_eq!(snap.len(), 7);
-  assert_eq!((snap[0].trace_id, snap[0].span_id, snap[0].trace_flags), (None, None, 0));
-  assert_eq!((snap[1].trace_id, snap[1].span_id, snap[1].trace_flags), (Some(root.trace_id()), Some(root.span_id()), TRACE_FLAG_SAMPLED));
-  assert_eq!((snap[2].trace_id, snap[2].span_id, snap[2].trace_flags), (Some(root.trace_id()), Some(child.span_id()), TRACE_FLAG_SAMPLED));
-  assert_eq!((snap[3].trace_id, snap[3].span_id, snap[3].trace_flags), (Some(root.trace_id()), Some(root.span_id()), TRACE_FLAG_SAMPLED));
-  assert_eq!(snap[4].trace_id, Some(root.trace_id()));
-  assert_ne!(snap[4].span_id, Some(root.span_id()));
-  assert_eq!((snap[5].trace_id, snap[5].span_id, snap[5].trace_flags), (Some(root.trace_id()), Some(root.span_id()), TRACE_FLAG_SAMPLED));
-  assert_eq!((snap[6].trace_id, snap[6].span_id, snap[6].trace_flags), (None, None, 0));
+  assert_eq!(span_of(&snap[0]), (None, None, 0));
+  assert_eq!(span_of(&snap[1]), root_t);
+  assert_eq!(span_of(&snap[2]), (Some(root.trace_id()), Some(child.span_id()), TRACE_FLAG_SAMPLED));
+  assert_eq!(span_of(&snap[3]), root_t);
+  assert!(snap[4].trace_id == Some(root.trace_id()) && snap[4].span_id != Some(root.span_id()));
+  assert_eq!(span_of(&snap[5]), root_t);
+  assert_eq!(span_of(&snap[6]), (None, None, 0));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3705,47 +3555,28 @@ async fn otel_instrument_isolates_interleaved_async_futures() {
 fn otel_trace_fields_format_pretty_json_and_postcard_roundtrip() {
   let tid: [u8; 16] = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10];
   let sid: [u8; 8] = [0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f, 0x60, 0x71];
-  let spanned = Message {
-    sn: 10,
-    ts: 1_700_000_000_000,
-    name: Arc::from("otel"),
-    kind: LoggerType::Info,
-    level: LoggerLevel::Info.as_u8(),
-    args: vec![LogValue::from("hello")],
-    bindings: Bindings::from(BTreeMap::from([("k".into(), LogValue::from("v"))])),
-    trace_id: Some(tid),
-    span_id: Some(sid),
-    trace_flags: TRACE_FLAG_SAMPLED,
-  };
-  let unspanned = Message { trace_id: None, span_id: None, trace_flags: 0, ..spanned.clone() };
+  let unspanned = msg_full(10, 1_700_000_000_000, "otel", LoggerType::Info, vec![LogValue::from("hello")], Bindings::from(BTreeMap::from([("k".into(), LogValue::from("v"))])));
+  let spanned = Message { trace_id: Some(tid), span_id: Some(sid), trace_flags: TRACE_FLAG_SAMPLED, ..unspanned.clone() };
 
-  // 1. Pretty format: lowercase hex when present, omitted when absent.
-  let pretty_opts = FormatOptions { format: OutputFormat::Pretty, timestamps: false, timestamp_format: TimestampFormat::Iso8601, ansi: false };
-  let pretty_spanned = String::from_utf8(encode_record(pretty_opts, &spanned).unwrap()).unwrap();
-  assert_eq!(pretty_spanned, "[I] otel hello k=v trace_id=0123456789abcdeffedcba9876543210 span_id=0a1b2c3d4e5f6071\n");
-  let pretty_unspanned = String::from_utf8(encode_record(pretty_opts, &unspanned).unwrap()).unwrap();
-  assert_eq!(pretty_unspanned, "[I] otel hello k=v\n");
+  let pretty_opts = fo(OutputFormat::Pretty, false, TimestampFormat::Iso8601, false);
+  assert_eq!(enc_str(pretty_opts, &spanned), "[I] otel hello k=v trace_id=0123456789abcdeffedcba9876543210 span_id=0a1b2c3d4e5f6071\n");
+  assert_eq!(enc_str(pretty_opts, &unspanned), "[I] otel hello k=v\n");
 
-  // 2. Postcard format: compact raw fixed-size bytes round-trip cleanly.
   let pc_spanned = encode_record(FormatOptions { format: OutputFormat::Postcard, ..pretty_opts }, &spanned).unwrap();
   let pc_unspanned = encode_record(FormatOptions { format: OutputFormat::Postcard, ..pretty_opts }, &unspanned).unwrap();
-  assert_eq!(Message::from_postcard(&pc_spanned[4..]).unwrap(), spanned);
-  assert_eq!(Message::from_postcard(&pc_unspanned[4..]).unwrap(), unspanned);
-  assert_eq!(pc_spanned.len() - pc_unspanned.len(), 16 + 8, "Postcard must encode raw 16B trace_id + 8B span_id");
+  assert_eq!((Message::from_postcard(&pc_spanned[4..]).unwrap(), Message::from_postcard(&pc_unspanned[4..]).unwrap()), (spanned.clone(), unspanned.clone()));
+  assert_eq!(pc_spanned.len() - pc_unspanned.len(), 24, "Postcard must encode raw 16B trace_id + 8B span_id");
 
-  // 3. JSON format: lowercase hex strings when present, omitted cleanly when absent.
   #[cfg(feature = "json")]
   {
-    let json_opts = FormatOptions { format: OutputFormat::Json, timestamps: false, timestamp_format: TimestampFormat::Iso8601, ansi: false };
-    let j_spanned: serde_json::Value = serde_json::from_slice(&encode_record(json_opts, &spanned).unwrap()).unwrap();
-    assert_eq!(j_spanned["trace_id"], "0123456789abcdeffedcba9876543210");
-    assert_eq!(j_spanned["span_id"], "0a1b2c3d4e5f6071");
-    assert_eq!(j_spanned["trace_flags"], 1);
-
-    let j_unspanned: serde_json::Value = serde_json::from_slice(&encode_record(json_opts, &unspanned).unwrap()).unwrap();
-    assert!(j_unspanned.get("trace_id").is_none());
-    assert!(j_unspanned.get("span_id").is_none());
-    assert!(j_unspanned.get("trace_flags").is_none());
+    let json_opts = FormatOptions { format: OutputFormat::Json, ..pretty_opts };
+    let j_spanned = enc_json(json_opts, &spanned);
+    assert_eq!(
+      (&j_spanned["trace_id"], &j_spanned["span_id"], &j_spanned["trace_flags"]),
+      (&serde_json::json!("0123456789abcdeffedcba9876543210"), &serde_json::json!("0a1b2c3d4e5f6071"), &serde_json::json!(1))
+    );
+    let j_unspanned = enc_json(json_opts, &unspanned);
+    assert!(j_unspanned.get("trace_id").is_none() && j_unspanned.get("span_id").is_none() && j_unspanned.get("trace_flags").is_none());
   }
 }
 
@@ -3823,46 +3654,18 @@ fn otel_invalid_span_context_rejected_in_activation_child_and_formatting() {
   assert_ne!(snap[8].span_id, Some(root.span_id()));
 
   // 4. Direct Message with invalid all-zero / half-zero / mismatched trace fields must not leak into Pretty, JSON, or Postcard.
-  let base_msg = Message {
-    sn: 1,
-    ts: 1_700_000_000_000,
-    name: Arc::from("otel"),
-    kind: LoggerType::Info,
-    level: LoggerLevel::Info.as_u8(),
-    args: vec![LogValue::from("payload")],
-    bindings: Bindings::default(),
-    trace_id: None,
-    span_id: None,
-    trace_flags: 0,
-  };
-  let pretty_opts = FormatOptions { format: OutputFormat::Pretty, timestamps: false, timestamp_format: TimestampFormat::Iso8601, ansi: false };
+  let base_msg = make_msg(1, 1_700_000_000_000, "otel", LoggerType::Info, "payload");
+  let pretty_opts = fo(OutputFormat::Pretty, false, TimestampFormat::Iso8601, false);
   let postcard_opts = FormatOptions { format: OutputFormat::Postcard, ..pretty_opts };
-  let invalid_messages = [
-    Message { trace_id: Some([0; 16]), span_id: Some([0; 8]), trace_flags: TRACE_FLAG_SAMPLED, ..base_msg.clone() },
-    Message { trace_id: Some([0; 16]), span_id: Some([1; 8]), trace_flags: TRACE_FLAG_SAMPLED, ..base_msg.clone() },
-    Message { trace_id: Some([1; 16]), span_id: Some([0; 8]), trace_flags: TRACE_FLAG_SAMPLED, ..base_msg.clone() },
-    Message { trace_id: Some([1; 16]), span_id: None, trace_flags: TRACE_FLAG_SAMPLED, ..base_msg.clone() },
-    Message { trace_id: None, span_id: Some([1; 8]), trace_flags: TRACE_FLAG_SAMPLED, ..base_msg.clone() },
-    Message { trace_id: None, span_id: None, trace_flags: TRACE_FLAG_SAMPLED, ..base_msg.clone() },
-  ];
-  for bad in &invalid_messages {
-    let pretty = String::from_utf8(encode_record(pretty_opts, bad).unwrap()).unwrap();
-    assert_eq!(pretty, "[I] otel payload\n", "invalid span fields leaked into pretty format: {pretty:?}");
-
-    let pc_frame = encode_record(postcard_opts, bad).unwrap();
-    let decoded_frame = Message::from_postcard(&pc_frame[4..]).unwrap();
-    assert_eq!((decoded_frame.trace_id, decoded_frame.span_id, decoded_frame.trace_flags), (None, None, 0));
-
-    let decoded_direct = Message::from_postcard(&bad.to_postcard().unwrap()).unwrap();
-    assert_eq!((decoded_direct.trace_id, decoded_direct.span_id, decoded_direct.trace_flags), (None, None, 0));
-
+  for (tid, sid) in [(Some([0; 16]), Some([0; 8])), (Some([0; 16]), Some([1; 8])), (Some([1; 16]), Some([0; 8])), (Some([1; 16]), None), (None, Some([1; 8])), (None, None)] {
+    let bad = Message { trace_id: tid, span_id: sid, trace_flags: TRACE_FLAG_SAMPLED, ..base_msg.clone() };
+    assert_eq!(enc_str(pretty_opts, &bad), "[I] otel payload\n");
+    assert_eq!(span_of(&Message::from_postcard(&encode_record(postcard_opts, &bad).unwrap()[4..]).unwrap()), (None, None, 0));
+    assert_eq!(span_of(&Message::from_postcard(&bad.to_postcard().unwrap()).unwrap()), (None, None, 0));
     #[cfg(feature = "json")]
     {
-      let json_opts = FormatOptions { format: OutputFormat::Json, ..pretty_opts };
-      let j: serde_json::Value = serde_json::from_slice(&encode_record(json_opts, bad).unwrap()).unwrap();
-      assert!(j.get("trace_id").is_none(), "invalid trace_id leaked into JSON: {j}");
-      assert!(j.get("span_id").is_none(), "invalid span_id leaked into JSON: {j}");
-      assert!(j.get("trace_flags").is_none(), "invalid trace_flags leaked into JSON: {j}");
+      let j = enc_json(FormatOptions { format: OutputFormat::Json, ..pretty_opts }, &bad);
+      assert!(j.get("trace_id").is_none() && j.get("span_id").is_none() && j.get("trace_flags").is_none(), "invalid span leaked into JSON: {j}");
     }
   }
 }
@@ -3912,21 +3715,16 @@ fn json_escapes_all_ascii_control_bytes_and_del() {
   bindings_map.insert("short\x01".into(), LogValue::from("x\x1fy\x7f"));
   bindings_map.insert("c0_all".into(), LogValue::from(all_c0.clone()));
 
-  let msg = Message {
-    sn: 7,
-    ts: 1_700_000_000_000,
-    name: Arc::from("svc\x00\x07\x1b\x1f\x7fname"),
-    kind: LoggerType::Info,
-    level: LoggerLevel::Info.as_u8(),
-    args: vec![LogValue::from(all_c0.clone()), LogValue::from("del-\x7f-end"), LogValue::from("a\x08b\x09c\x0ad\x0ce\x0df")],
-    bindings: Bindings::from(bindings_map),
-    trace_id: None,
-    span_id: None,
-    trace_flags: 0,
-  };
+  let msg = msg_full(
+    7,
+    1_700_000_000_000,
+    "svc\x00\x07\x1b\x1f\x7fname",
+    LoggerType::Info,
+    vec![LogValue::from(all_c0.clone()), LogValue::from("del-\x7f-end"), LogValue::from("a\x08b\x09c\x0ad\x0ce\x0df")],
+    Bindings::from(bindings_map),
+  );
 
-  let opts = FormatOptions { format: OutputFormat::Json, timestamps: false, timestamp_format: TimestampFormat::Iso8601, ansi: false };
-  let raw_bytes = encode_record(opts, &msg).unwrap();
+  let raw_bytes = encode_record(fo(OutputFormat::Json, false, TimestampFormat::Iso8601, false), &msg).unwrap();
   assert_eq!(raw_bytes.last(), Some(&b'\n'));
   let line_bytes = &raw_bytes[..raw_bytes.len() - 1];
   assert!(!line_bytes.iter().any(|&b| b < 0x20 || b == 0x7F), "raw JSON line must not contain unescaped ASCII control bytes or DEL: {:?}", String::from_utf8_lossy(line_bytes));
@@ -3999,26 +3797,216 @@ fn file_exporter_rotation_never_clobbers_existing_or_concurrent_archives() {
 
   let e1 = file_exp(&race_path, block_cfg(), RotationPolicy::Size(32), None);
   let e2 = file_exp(&race_path, block_cfg(), RotationPolicy::Size(32), None);
-  let b = Barrier::new(2);
-  std::thread::scope(|s| {
-    let (b1, b2) = (&b, &b);
-    s.spawn(move || {
-      b1.wait();
-      for i in 0..15u64 {
-        let _ = e1.export(&make_msg(100 + i, DAY_MS + i, "t1", LoggerType::Info, &format!("t1-rec-{i:02}-0123456789abcdef")));
-      }
-      e1.flush();
-    });
-    s.spawn(move || {
-      b2.wait();
-      for i in 0..15u64 {
-        let _ = e2.export(&make_msg(200 + i, DAY_MS + i, "t2", LoggerType::Info, &format!("t2-rec-{i:02}-0123456789abcdef")));
-      }
-      e2.flush();
-    });
+  scope_barrier(2, |t| {
+    let (e, base, name) = if t == 0 { (&e1, 100u64, "t1") } else { (&e2, 200u64, "t2") };
+    for i in 0..15u64 {
+      let _ = e.export(&make_msg(base + i, DAY_MS + i, name, LoggerType::Info, &format!("{name}-rec-{i:02}-0123456789abcdef")));
+    }
+    e.flush();
   });
 
   assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "sentinel-never-clobbered\n");
   let race_archives = list_rotated(race_dir.path(), "race.log.1970-01-02.");
   assert!(race_archives.len() > 1, "expected additional rotated archives beyond sentinel, got {race_archives:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_exporter_rotation_retry_cap_and_archive_scan_truncation() {
+  // 1. Retry cap exhaustion: 64 consecutive AlreadyExists collisions return an explicit error instead of spinning.
+  let cap_dir = TempDir::new("rot-retry-cap");
+  let cap_path = cap_dir.path().join("cap.log");
+  for seq in 1..=64u64 {
+    std::fs::write(cap_dir.path().join(format!("cap.log.1970-01-02.{seq:06}")), format!("pre-{seq}\n")).unwrap();
+  }
+  {
+    let cfg = FileExporterConfig::new(&cap_path).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(32));
+    let exp = FileExporter::new_with_scan_limit_for_test(cfg, 0).unwrap();
+    exp.export(&make_msg(1, DAY_MS + 10, "r", LoggerType::Info, "first-record-padding-0123456789abcdef")).unwrap();
+    exp.export(&make_msg(2, DAY_MS + 20, "r", LoggerType::Info, "second-record-padding-0123456789abcdef")).unwrap();
+    exp.flush();
+    let err = exp.last_error().expect("64 collisions must record retry cap error");
+    assert!(err.contains("exceeded 64 archive collision retries"), "unexpected retry cap error: {err}");
+  }
+  assert_eq!(std::fs::read_to_string(cap_dir.path().join("cap.log.1970-01-02.000001")).unwrap(), "pre-1\n");
+  assert_eq!(std::fs::read_to_string(cap_dir.path().join("cap.log.1970-01-02.000064")).unwrap(), "pre-64\n");
+
+  // 2. Retry cap boundary: 63 collisions succeed on the 64th attempt (000064).
+  let ok_dir = TempDir::new("rot-retry-ok");
+  let ok_path = ok_dir.path().join("ok.log");
+  for seq in 1..=63u64 {
+    std::fs::write(ok_dir.path().join(format!("ok.log.1970-01-02.{seq:06}")), format!("pre-{seq}\n")).unwrap();
+  }
+  {
+    let cfg = FileExporterConfig::new(&ok_path).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(32));
+    let exp = FileExporter::new_with_scan_limit_for_test(cfg, 0).unwrap();
+    exp.export(&make_msg(1, DAY_MS + 10, "r", LoggerType::Info, "first-record-padding-0123456789abcdef")).unwrap();
+    exp.export(&make_msg(2, DAY_MS + 20, "r", LoggerType::Info, "second-record-padding-0123456789abcdef")).unwrap();
+    exp.flush();
+    assert_eq!(exp.last_error(), None);
+  }
+  assert!(std::fs::read_to_string(ok_dir.path().join("ok.log.1970-01-02.000064")).unwrap().contains("first-record-padding"));
+
+  // 3. Archive scan truncation: prunes excess regular archives in window, drops cache, records error, and recovers once un-truncated.
+  let trunc_dir = TempDir::new("rot-trunc");
+  let trunc_path = trunc_dir.path().join("trunc.log");
+  for seq in 1..=5u64 {
+    std::fs::write(trunc_dir.path().join(format!("trunc.log.1970-01-02.{seq:06}")), format!("old-{seq}\n")).unwrap();
+  }
+  for i in 0..6u64 {
+    std::fs::write(trunc_dir.path().join(format!("decoy-{i:02}.tmp")), "x").unwrap();
+  }
+  {
+    let cfg = FileExporterConfig::new(&trunc_path).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(32)).with_max_files(Some(1));
+    let exp = FileExporter::new_with_scan_limit_for_test(cfg, 8).unwrap();
+    exp.export(&make_msg(1, DAY_MS + 10, "t", LoggerType::Info, "first-trunc-padding-0123456789abcdef")).unwrap();
+    exp.export(&make_msg(2, DAY_MS + 20, "t", LoggerType::Info, "second-trunc-padding-0123456789abcdef")).unwrap();
+    exp.flush();
+    let err = exp.last_error().expect("truncated archive scan must record error");
+    assert!(err.contains("archive scan truncated after 8 entries"), "unexpected truncation error: {err}");
+    let after_partial = list_rotated(trunc_dir.path(), "trunc.log.");
+    assert!(after_partial.len() < 6, "expected partial prune to remove excess regular archives in window, got {after_partial:?}");
+
+    // Remove decoys so the directory is no longer truncated; next rotation must re-scan (not use stale cache), prune to 1, and clear last_error.
+    for i in 0..6u64 {
+      std::fs::remove_file(trunc_dir.path().join(format!("decoy-{i:02}.tmp"))).unwrap();
+    }
+    exp.export(&make_msg(3, DAY_MS + 30, "t", LoggerType::Info, "third-trunc-padding-0123456789abcdef")).unwrap();
+    exp.flush();
+    assert_eq!(exp.last_error(), None, "subsequent un-truncated prune must clear truncation error");
+    assert_eq!(list_rotated(trunc_dir.path(), "trunc.log.").len(), 1);
+  }
+
+  // 4. Production MAX_SCAN_DIR_ENTRIES (16_384) truncation end-to-end via FileExporter::new.
+  let big_dir = TempDir::new("rot-trunc-16k");
+  let big_path = big_dir.path().join("big.log");
+  for i in 0..16_385usize {
+    let _ = std::fs::File::create(big_dir.path().join(format!("z{i:05}"))).unwrap();
+  }
+  {
+    let exp = file_exp(&big_path, block_cfg(), RotationPolicy::Size(32), Some(1));
+    exp.export(&make_msg(1, DAY_MS + 10, "b", LoggerType::Info, "big-first-padding-0123456789abcdef")).unwrap();
+    exp.export(&make_msg(2, DAY_MS + 20, "b", LoggerType::Info, "big-second-padding-0123456789abcdef")).unwrap();
+    exp.flush();
+    let err = exp.last_error().expect("16385+ entries must trigger MAX_SCAN_DIR_ENTRIES truncation error");
+    assert!(err.contains("archive scan truncated after 16384 entries"), "unexpected 16k truncation error: {err}");
+  }
+}
+
+#[test]
+fn nested_log_value_array_object_parity_and_bounds() {
+  assert!(std::mem::size_of::<LogValue>() <= 32, "LogValue must stay <= 32 bytes");
+
+  // Constructors, accessors, From conversions, and Display.
+  let inner_obj = LogValue::from(BTreeMap::from([("flag".to_owned(), LogValue::Bool(true)), ("nil".to_owned(), LogValue::Null)]));
+  let arr = LogValue::from(vec![LogValue::Int(-5), LogValue::from("two"), inner_obj.clone()]);
+  assert_eq!(arr.as_array().map(<[LogValue]>::len), Some(3));
+  assert_eq!(arr.as_object(), None);
+  assert_eq!(arr.as_str(), None);
+  assert_eq!(inner_obj.as_object().map(BTreeMap::len), Some(2));
+  assert_eq!(inner_obj.as_array(), None);
+  assert_eq!(arr.to_string(), "[-5, two, {flag: true, nil: null}]");
+
+  // Nested args & bindings with control/bidi characters for pretty, JSON, and postcard round-trips.
+  let nested_arg = LogValue::Object(BTreeMap::from([
+    ("items".into(), LogValue::Array(vec![LogValue::from("plain"), LogValue::from("bad\r\n\x1b[31m\u{202E}rtl"), LogValue::Uint(99), LogValue::Float(1.25)])),
+    ("k=space".into(), LogValue::Array(vec![])),
+  ]));
+  let nested_binding = LogValue::Array(vec![LogValue::Object(BTreeMap::from([("nested".into(), LogValue::from("ok\u{2066}v")), ("empty".into(), LogValue::Object(BTreeMap::new()))]))]);
+  let msg = msg_full(77, 1_700_000_000_077, "nested:svc", LoggerType::Info, vec![LogValue::from("evt"), nested_arg], Bindings::from(BTreeMap::from([("ctx".into(), nested_binding)])));
+
+  // Pretty format sanitizes nested control/bidi characters and preserves nested structure.
+  let pretty = enc_str(fo(OutputFormat::Pretty, false, TimestampFormat::Iso8601, false), &msg);
+  assert!(!pretty.contains('\r') && !pretty.contains('\x1b') && !pretty.contains('\u{202E}') && !pretty.contains('\u{2066}'));
+  assert!(pretty.contains("{items=[plain, \"bad\\r\\n\\x1b[31m\\u{202e}rtl\", 99, 1.25], \"k=space\"=[]}"), "unexpected pretty output: {pretty}");
+  assert!(pretty.contains("ctx=[{empty={}, nested=\"ok\\u{2066}v\"}]"), "unexpected pretty bindings: {pretty}");
+
+  // Postcard round-trip (both to_postcard and framed encode_record match serde postcard wire format).
+  let pc = msg.to_postcard().unwrap();
+  assert_eq!(pc, postcard::to_allocvec(&msg).unwrap());
+  assert_eq!(Message::from_postcard(&pc).unwrap(), msg);
+  let framed = encode_record(fo(OutputFormat::Postcard, false, TimestampFormat::Iso8601, false), &msg).unwrap();
+  let frame_len = u32::from_be_bytes(framed[..4].try_into().unwrap()) as usize;
+  assert_eq!(&framed[4..4 + frame_len], pc.as_slice());
+
+  // JSON format emits valid RFC 8259 nested arrays/objects and rolls back EncodeScratch on nested non-finite floats.
+  #[cfg(feature = "json")]
+  {
+    let json_opts = fo(OutputFormat::Json, false, TimestampFormat::Iso8601, false);
+    let parsed = enc_json(json_opts, &msg);
+    assert_eq!(parsed["args"][1]["items"], serde_json::json!(["plain", "bad\r\n\x1b[31m\\u{202e}rtl", 99, 1.25]));
+    assert_eq!(parsed["args"][1]["k=space"], serde_json::json!([]));
+    assert_eq!(parsed["bindings"]["ctx"], serde_json::json!([{"empty": {}, "nested": "ok\\u{2066}v"}]));
+
+    for bad_float in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+      let mut scratch = EncodeScratch::new(256);
+      encode_record_into(json_opts, &msg, &mut scratch).unwrap();
+      assert!(!scratch.as_bytes().is_empty());
+
+      let bad_in_arg = msg_full(1, 0, "nf", LoggerType::Info, vec![LogValue::Array(vec![LogValue::Object(BTreeMap::from([("f".into(), LogValue::Float(bad_float))]))])], Bindings::default());
+      let err = encode_record_into(json_opts, &bad_in_arg, &mut scratch).unwrap_err();
+      assert!(err.contains("non-finite"), "expected non-finite error, got {err}");
+      assert!(scratch.as_bytes().is_empty(), "EncodeScratch must be rolled back on nested non-finite arg");
+
+      let bad_in_binding = msg_full(2, 0, "nf", LoggerType::Info, vec![LogValue::from("ok")], Bindings::from(BTreeMap::from([("b".into(), LogValue::Array(vec![LogValue::Float(bad_float)]))])));
+      let err = encode_record_into(json_opts, &bad_in_binding, &mut scratch).unwrap_err();
+      assert!(err.contains("non-finite"), "expected non-finite error, got {err}");
+      assert!(scratch.as_bytes().is_empty(), "EncodeScratch must be rolled back on nested non-finite binding");
+    }
+  }
+
+  // Depth bounds: depth == 128 accepted by encoders, depth == 129 rejected by pretty, JSON, postcard, and bounded Display.
+  let make_nested_arr = |depth: usize| {
+    let mut v = LogValue::Int(1);
+    for _ in 0..depth {
+      v = LogValue::Array(vec![v]);
+    }
+    v
+  };
+  let make_nested_obj = |depth: usize| {
+    let mut v = LogValue::Int(1);
+    for _ in 0..depth {
+      v = LogValue::Object(BTreeMap::from([("k".into(), v)]));
+    }
+    v
+  };
+
+  let ok_depth_msg = msg_full(3, 0, "d128", LoggerType::Info, vec![make_nested_arr(DEFAULT_MAX_POSTCARD_DEPTH)], Bindings::default());
+  assert!(encode_record(fo(OutputFormat::Pretty, false, TimestampFormat::Iso8601, false), &ok_depth_msg).is_ok());
+  #[cfg(feature = "json")]
+  {
+    let j = encode_record(fo(OutputFormat::Json, false, TimestampFormat::Iso8601, false), &ok_depth_msg).unwrap();
+    assert!(!j.is_empty());
+  }
+  assert!(ok_depth_msg.to_postcard().is_ok());
+
+  let deep_arr = make_nested_arr(DEFAULT_MAX_POSTCARD_DEPTH + 1);
+  let deep_obj = make_nested_obj(DEFAULT_MAX_POSTCARD_DEPTH + 1);
+  assert!(deep_arr.to_string().contains("[...]"));
+  assert!(deep_obj.to_string().contains("{...}"));
+
+  for deep_msg in [
+    msg_full(4, 0, "d129", LoggerType::Info, vec![deep_arr], Bindings::default()),
+    msg_full(5, 0, "d129", LoggerType::Info, vec![LogValue::from("ok")], Bindings::from(BTreeMap::from([("o".into(), deep_obj)]))),
+  ] {
+    let mut scratch = EncodeScratch::new(256);
+    let perr = encode_record_into(fo(OutputFormat::Pretty, false, TimestampFormat::Iso8601, false), &deep_msg, &mut scratch).unwrap_err();
+    assert!(perr.contains("nesting depth"), "unexpected pretty depth error: {perr}");
+    assert!(scratch.as_bytes().is_empty());
+
+    #[cfg(feature = "json")]
+    {
+      let jerr = encode_record_into(fo(OutputFormat::Json, false, TimestampFormat::Iso8601, false), &deep_msg, &mut scratch).unwrap_err();
+      assert!(jerr.contains("nesting depth"), "unexpected json depth error: {jerr}");
+      assert!(scratch.as_bytes().is_empty());
+    }
+
+    let pc_err = encode_record_into(fo(OutputFormat::Postcard, false, TimestampFormat::Iso8601, false), &deep_msg, &mut scratch).unwrap_err();
+    assert!(pc_err.contains("nesting depth"), "unexpected postcard depth error: {pc_err}");
+    assert!(scratch.as_bytes().is_empty());
+    assert!(deep_msg.to_postcard().is_err());
+
+    let raw_pc = postcard::to_allocvec(&deep_msg).unwrap();
+    assert_eq!(Message::from_postcard(&raw_pc), Err(PostcardDecodeError::DepthExceeded { max: DEFAULT_MAX_POSTCARD_DEPTH }));
+  }
 }

@@ -51,32 +51,55 @@ impl fmt::Debug for ResolvedProxy {
   }
 }
 impl ResolvedProxy {
-  pub fn from_url(raw: &str) -> Result<Self, HttpError> {
-    let parsed = Url::parse(raw.trim()).map_err(|_| HttpError::config_error(format!("invalid proxy URL '{}'", sanitize_url(raw))))?;
-    let is_https = match parsed.scheme() {
-      s if s.eq_ignore_ascii_case("http") => false,
-      s if s.eq_ignore_ascii_case("https") => true,
-      s => return Err(HttpError::config_error(format!("unsupported proxy scheme '{s}' (only http and https are supported)"))),
+  fwd_methods! {
+    #[inline]
+    fn try_from_url_fast(raw: &str) -> Option<Result<Self, HttpError>> => {
+      let (is_https, prefix_len, default_port) = if raw.starts_with("http://") { (false, 7usize, 80u16) } else if raw.starts_with("https://") { (true, 8usize, 443u16) } else { return None };
+      let rest = raw[prefix_len..].strip_suffix('/').unwrap_or(&raw[prefix_len..]);
+      let rb = rest.as_bytes();
+      bail_if!(rb.is_empty() || memchr::memchr3(b'/', b'?', b'#', rb).is_some(), None);
+      let (userinfo, hostport) = memchr::memrchr(b'@', rb).map_or((None, rest), |at| (Some(&rest[..at]), &rest[at + 1..]));
+      let (host, port) = match memchr::memchr(b':', hostport.as_bytes()) {
+        Some(c) => { let p = parse_port_bytes(&hostport.as_bytes()[c + 1..])?; bail_if!(p == 0, None); (&hostport[..c], Some(p)) }
+        None => (hostport, None),
+      };
+      let hb = host.as_bytes();
+      bail_if!(hb.is_empty() || hb[0].is_ascii_digit() || hb[0] == b'.' || hb[hb.len() - 1] == b'.' || !hb.iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.'), None);
+      let authorization = match userinfo {
+        Some(ui) if !ui.is_empty() => {
+          let (raw_u, raw_p) = memchr::memchr(b':', ui.as_bytes()).map_or((ui, None), |c| (&ui[..c], Some(&ui[c + 1..])));
+          let user = match decode_percent_strict_cow(raw_u) { Ok(u) => u, Err(e) => return Some(Err(HttpError::config_error(format!("invalid proxy username encoding: {e}")))) };
+          let pass = match raw_p { Some(p) => match decode_percent_strict_cow(p) { Ok(v) => v, Err(e) => return Some(Err(HttpError::config_error(format!("invalid proxy password encoding: {e}")))) }, None => Cow::Borrowed("") };
+          Some(encode_basic_auth(&user, &pass))
+        }
+        _ => None,
+      };
+      let eff_port = port.unwrap_or(default_port);
+      let auth_digest = authorization.as_deref().map(|a| *cordis_integrity::blake3_hash(a.as_bytes()).as_bytes());
+      let mut sanitized_url = String::with_capacity(prefix_len + hostport.len() + 1);
+      sanitized_url.push_str(&raw[..prefix_len]);
+      sanitized_url.push_str(if eff_port == default_port { host } else { hostport });
+      sanitized_url.push('/');
+      Some(Ok(Self { is_https, host: host.to_owned(), port: eff_port, authorization, sanitized_url, auth_digest }))
     };
-    let raw_host = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(|| HttpError::config_error("proxy URL missing host"))?;
-    let authorization = (!parsed.username().is_empty() || parsed.password().is_some())
-      .then(|| -> Result<String, HttpError> {
+    pub fn from_url(raw: &str) -> Result<Self, HttpError> => {
+      let trimmed = raw.trim();
+      if let Some(res) = Self::try_from_url_fast(trimmed) { return res; }
+      let parsed = Url::parse(trimmed).map_err(|_| HttpError::config_error(format!("invalid proxy URL '{}'", sanitize_url(raw))))?;
+      let is_https = match parsed.scheme() {
+        s if s.eq_ignore_ascii_case("http") => false,
+        s if s.eq_ignore_ascii_case("https") => true,
+        s => return Err(HttpError::config_error(format!("unsupported proxy scheme '{s}' (only http and https are supported)"))),
+      };
+      let raw_host = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(|| HttpError::config_error("proxy URL missing host"))?;
+      let authorization = (!parsed.username().is_empty() || parsed.password().is_some()).then(|| -> Result<String, HttpError> {
         let user = decode_percent_strict_cow(parsed.username()).map_err(|e| HttpError::config_error(format!("invalid proxy username encoding: {e}")))?;
         let pass = parsed.password().map_or(Ok(Cow::Borrowed("")), |p| decode_percent_strict_cow(p).map_err(|e| HttpError::config_error(format!("invalid proxy password encoding: {e}"))))?;
         Ok(encode_basic_auth(&user, &pass))
-      })
-      .transpose()?;
-    let auth_digest = authorization.as_deref().map(|a| *cordis_integrity::blake3_hash(a.as_bytes()).as_bytes());
-    Ok(Self {
-      is_https,
-      host: normalize_hostname(raw_host),
-      port: parsed.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 }),
-      authorization,
-      sanitized_url: sanitize_parsed_url(&parsed),
-      auth_digest,
-    })
-  }
-  fwd_methods! {
+      }).transpose()?;
+      let auth_digest = authorization.as_deref().map(|a| *cordis_integrity::blake3_hash(a.as_bytes()).as_bytes());
+      Ok(Self { is_https, host: normalize_hostname(raw_host), port: parsed.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 }), authorization, sanitized_url: sanitize_parsed_url(&parsed), auth_digest })
+    };
     pub fn auth_digest(&self) -> Option<[u8; 32]> => self.auth_digest;
   }
 }
@@ -391,38 +414,26 @@ impl HostPatternSet {
 thread_local! { static NO_PROXY_TLS_CACHE: TlsSlotCache<Arc<HostPatternSet>, 4> = TlsSlotCache::new(); }
 static NO_PROXY_GLOBAL_CACHE: LazyLock<Mutex<cordis_core::LruCache<String, Arc<HostPatternSet>>>> = LazyLock::new(|| Mutex::new(cordis_core::LruCache::with_capacity(64)));
 
-fn with_no_proxy_cached<R>(rules: &str, mut f: impl FnMut(&Arc<HostPatternSet>) -> R) -> Result<Option<R>, String> {
-  let trimmed = rules.trim();
-  if trimmed.is_empty() {
-    return Ok(None);
-  }
-  if let Some(hit) = NO_PROXY_TLS_CACHE.with(|c| c.get_with(trimmed, &mut f)) {
-    return Ok(Some(hit));
-  }
-  let arc = if let Ok(mut guard) = NO_PROXY_GLOBAL_CACHE.lock()
-    && let Some(hit) = guard.get(trimmed)
-  {
-    Arc::clone(hit)
-  } else {
-    let (mut set, mut cidrs) = (HostPatternSet::default(), Vec::new());
-    for entry in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-      set.insert_entry(entry, true, &mut cidrs)?;
-    }
-    set.compile_cidrs(cidrs);
-    if set.is_empty() {
-      return Ok(None);
-    }
-    let arc = Arc::new(set);
-    if let Ok(mut guard) = NO_PROXY_GLOBAL_CACHE.lock() {
-      guard.insert(trimmed.to_owned(), Arc::clone(&arc));
-    }
-    arc
-  };
-  NO_PROXY_TLS_CACHE.with(|c| c.insert(trimmed, Arc::clone(&arc)));
-  Ok(Some(f(&arc)))
-}
-
 fwd_methods! {
+  #[inline]
+  fn with_no_proxy_cached[R](rules: &str, f: impl FnOnce(&Arc<HostPatternSet>) -> R) -> Result<Option<R>, String> => {
+    let rb = rules.as_bytes();
+    let trimmed = if rb.first().is_some_and(|&b| b > 0x20 && b < 0x7F) && rb.last().is_some_and(|&b| b > 0x20 && b < 0x7F) { rules } else { rules.trim() };
+    bail_if!(trimmed.is_empty(), Ok(None));
+    let mut f = Some(f);
+    if let Some(Some(res)) = NO_PROXY_TLS_CACHE.with(|c| c.get_with(trimmed, |a| f.take().map(|func| func(a)))) { return Ok(Some(res)); }
+    let arc = if let Ok(mut guard) = NO_PROXY_GLOBAL_CACHE.lock() && let Some(hit) = guard.get(trimmed) { Arc::clone(hit) } else {
+      let (mut set, mut cidrs) = (HostPatternSet::default(), Vec::new());
+      for entry in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) { set.insert_entry(entry, true, &mut cidrs)?; }
+      set.compile_cidrs(cidrs);
+      bail_if!(set.is_empty(), Ok(None));
+      let arc = Arc::new(set);
+      if let Ok(mut guard) = NO_PROXY_GLOBAL_CACHE.lock() { guard.insert(trimmed.to_owned(), Arc::clone(&arc)); }
+      arc
+    };
+    NO_PROXY_TLS_CACHE.with(|c| c.insert(trimmed, Arc::clone(&arc)));
+    Ok(f.take().map(|func| func(&arc)))
+  };
   pub(crate) fn parse_no_proxy_matcher(rules: &str) -> Result<Option<Arc<HostPatternSet>>, String> => with_no_proxy_cached(rules, Arc::clone);
   fn cached_resolved_proxy(raw: &str) -> Result<ResolvedProxy, HttpError> => { thread_local! { static TLS_PROXY: TlsSlotCache<ResolvedProxy, 4> = TlsSlotCache::new(); } TLS_PROXY.with(|c| c.get_or_try_insert(raw, || ResolvedProxy::from_url(raw))) };
 }

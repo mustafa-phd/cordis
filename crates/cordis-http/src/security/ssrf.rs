@@ -131,7 +131,15 @@ fwd_methods! {
   #[inline] pub const fn is_private_ipv4(ip: Ipv4Addr) -> bool => !classify_ipv4(ip).is_public();
   #[inline] pub const fn is_private_ipv6(ip: Ipv6Addr) -> bool => !classify_ipv6(ip).is_public();
   pub fn normalize_hostname(host: &str) -> String => normalize_hostname_cow(host).into_owned();
-  #[inline] pub fn is_blocked_hostname_for_policy(domain: &str, allow_loopback: bool, block_private_ips: bool) -> bool => is_blocked_hostname_norm(&normalize_hostname_cow(domain), allow_loopback, block_private_ips);
+  #[inline] pub fn is_blocked_hostname_for_policy(domain: &str, allow_loopback: bool, block_private_ips: bool) -> bool => {
+    let bytes = domain.as_bytes();
+    bail_if!(bytes.is_empty(), true);
+    let (b0, last) = (bytes[0], bytes[bytes.len() - 1]);
+    if (0x21..0x7F).contains(&b0) && (0x21..0x7F).contains(&last) && !matches!(b0, b'[' | b']') && !matches!(last, b'[' | b']' | b'.') {
+      return is_blocked_hostname_ascii_trimmed(domain, allow_loopback, block_private_ips);
+    }
+    is_blocked_hostname_norm(&normalize_hostname_cow(domain), allow_loopback, block_private_ips)
+  };
   #[inline] pub fn is_blocked_hostname(domain: &str) -> bool => is_blocked_hostname_for_policy(domain, false, true);
   #[inline]
   pub const fn is_blocked_ip_for_policy(ip: IpAddr, allow_loopback: bool, block_private_ips: bool) -> bool => match ip {
@@ -140,11 +148,52 @@ fwd_methods! {
       let o = v6.octets();
       let s0 = u16::from_be_bytes([o[0], o[1]]);
       bail_if!(s0 >= 0x2003 && s0 < 0xfc00, false);
-      bail_if!(s0 >= 0xfc00, !classify_ipv6(v6).is_public() && block_private_ips);
+      if s0 >= 0xfc00 {
+        return block_private_ips && ((s0 & 0xff00) == 0xff00 || (s0 & 0xffc0) == 0xfe80 || (s0 & 0xfe00) == 0xfc00 || (s0 & 0xffc0) == 0xfec0);
+      }
       let bits = v6.to_bits();
       bail_if!(bits == 1, !allow_loopback);
       bail_if!((bits >> 32) == 0xffff, blocked_for_class(classify_ipv4(Ipv4Addr::from_bits(bits as u32)), allow_loopback, block_private_ips, false));
       blocked_for_class(classify_ipv6(v6), allow_loopback, block_private_ips, true)
+    }
+  };
+  #[inline]
+  fn parse_ipv4_fast(b: &[u8]) -> Option<Ipv4Addr> => {
+    bail_if!(b.len() < 7 || b.len() > 15, None);
+    let (mut octs, mut idx, mut pos) = ([0u8; 4], 0usize, 0usize);
+    while idx < 4 {
+      let first = b.get(pos)?.wrapping_sub(b'0');
+      bail_if!(first > 9, None);
+      let mut val = u16::from(first);
+      pos += 1;
+      for _ in 0..2 {
+        if pos >= b.len() || b[pos] == b'.' { break; }
+        let d = b[pos].wrapping_sub(b'0');
+        bail_if!(first == 0 || d > 9, None);
+        val = val * 10 + u16::from(d);
+        pos += 1;
+      }
+      bail_if!(val > 255, None);
+      octs[idx] = val as u8;
+      idx += 1;
+      if idx < 4 { bail_if!(b.get(pos) != Some(&b'.'), None); pos += 1; }
+    }
+    (pos == b.len()).then_some(Ipv4Addr::from(octs))
+  };
+  #[inline]
+  fn is_blocked_hostname_ascii_trimmed(h: &str, allow_loopback: bool, block_private_ips: bool) -> bool => {
+    let (bytes, len) = (h.as_bytes(), h.len());
+    let b0 = bytes[0];
+    if b0.is_ascii_digit() {
+      if let Some(ip) = parse_ipv4_fast(bytes) { return is_blocked_ip_for_policy(IpAddr::V4(ip), allow_loopback, block_private_ips); }
+      if len <= 45 && memchr::memchr(b':', bytes).is_some() && let Ok(ip) = h.parse::<Ipv6Addr>() { return is_blocked_ip_for_policy(IpAddr::V6(ip), allow_loopback, block_private_ips); }
+    } else if len <= 45 && (b0 == b':' || b0.is_ascii_hexdigit()) && bytes.get(1).is_some_and(|&b1| b1 == b':' || b1.is_ascii_hexdigit()) && memchr::memchr(b':', bytes).is_some() && let Ok(ip) = h.parse::<Ipv6Addr>() {
+      return is_blocked_ip_for_policy(IpAddr::V6(ip), allow_loopback, block_private_ips);
+    }
+    match bytes[len - 1] | 0x20 {
+      b'l' if block_private_ips => (len > 6 && bytes[len - 6..].eq_ignore_ascii_case(b".local")) || (len > 9 && bytes[len - 9..].eq_ignore_ascii_case(b".internal")),
+      b't' if !allow_loopback => (len == 9 && bytes.eq_ignore_ascii_case(b"localhost")) || (len > 10 && bytes[len - 10..].eq_ignore_ascii_case(b".localhost")),
+      _ => false,
     }
   };
   #[inline]
@@ -157,19 +206,7 @@ fwd_methods! {
   };
   #[inline]
   pub(super) fn is_blocked_hostname_norm(h: &str, allow_loopback: bool, block_private_ips: bool) -> bool => {
-    let (bytes, len) = (h.as_bytes(), h.len());
-    bail_if!(len == 0, true);
-    let b0 = bytes[0];
-    if b0.is_ascii_digit() {
-      if let Ok(ip) = h.parse::<Ipv4Addr>() { return is_blocked_ip_for_policy(IpAddr::V4(ip), allow_loopback, block_private_ips); }
-      if len <= 45 && memchr::memchr(b':', bytes).is_some() && let Ok(ip) = h.parse::<Ipv6Addr>() { return is_blocked_ip_for_policy(IpAddr::V6(ip), allow_loopback, block_private_ips); }
-    } else if len <= 45 && (b0 == b':' || b0.is_ascii_hexdigit()) && bytes.get(1).is_some_and(|&b1| b1 == b':' || b1.is_ascii_hexdigit()) && memchr::memchr(b':', bytes).is_some() && let Ok(ip) = h.parse::<Ipv6Addr>() {
-      return is_blocked_ip_for_policy(IpAddr::V6(ip), allow_loopback, block_private_ips);
-    }
-    match bytes[len - 1] {
-      b'l' if block_private_ips => (len > 6 && bytes.ends_with(b".local")) || (len > 9 && bytes.ends_with(b".internal")),
-      b't' if !allow_loopback => bytes == b"localhost" || (len > 10 && bytes.ends_with(b".localhost")),
-      _ => false,
-    }
+    bail_if!(h.is_empty(), true);
+    is_blocked_hostname_ascii_trimmed(h, allow_loopback, block_private_ips)
   };
 }

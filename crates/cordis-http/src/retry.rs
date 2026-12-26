@@ -169,19 +169,64 @@ const DEFAULT_STATUS_BITS: [u64; 10] = {
   bits
 };
 
-#[inline]
-fn known_method_bit(m: &str) -> Option<u8> {
-  match m.len() {
-    3 if m.eq_ignore_ascii_case("GET") => Some(0),
-    3 if m.eq_ignore_ascii_case("PUT") => Some(3),
-    4 if m.eq_ignore_ascii_case("HEAD") => Some(1),
-    4 if m.eq_ignore_ascii_case("POST") => Some(5),
-    5 if m.eq_ignore_ascii_case("PATCH") => Some(6),
-    5 if m.eq_ignore_ascii_case("TRACE") => Some(7),
-    6 if m.eq_ignore_ascii_case("DELETE") => Some(4),
-    7 if m.eq_ignore_ascii_case("OPTIONS") => Some(2),
+fwd_methods! {
+  #[inline]
+  fn known_method_bit(m: &str) -> Option<u8> => match m.len() {
+    3 if m.eq_ignore_ascii_case("GET") => Some(0), 3 if m.eq_ignore_ascii_case("PUT") => Some(3),
+    4 if m.eq_ignore_ascii_case("HEAD") => Some(1), 4 if m.eq_ignore_ascii_case("POST") => Some(5),
+    5 if m.eq_ignore_ascii_case("PATCH") => Some(6), 5 if m.eq_ignore_ascii_case("TRACE") => Some(7),
+    6 if m.eq_ignore_ascii_case("DELETE") => Some(4), 7 if m.eq_ignore_ascii_case("OPTIONS") => Some(2),
     _ => None,
-  }
+  };
+  pub fn resolve_retry_policy(cfg: &RetryConfig) -> ResolvedRetryPolicy => {
+    let (methods, method_mask, has_custom_methods) = match cfg.methods.as_ref() {
+      None => (DEFAULT_RETRY_METHODS.clone(), DEFAULT_METHOD_MASK, false),
+      Some(m) => {
+        let (mut set, mut mask, mut custom) = (HashSet::with_capacity(m.len()), 0u8, false);
+        for s in m {
+          if let Some(bit) = known_method_bit(s) { mask |= 1u8 << bit; } else { custom = true; }
+          set.insert(if s.bytes().any(|b| b.is_ascii_lowercase()) { s.to_ascii_uppercase() } else { s.clone() });
+        }
+        (set, mask, custom)
+      }
+    };
+    let (status_codes, status_bits, has_high_status) = match cfg.status_codes.as_ref() {
+      None => (DEFAULT_RETRY_STATUSES.clone(), DEFAULT_STATUS_BITS, false),
+      Some(s) => {
+        let (mut set, mut bits, mut high) = (HashSet::with_capacity(s.len()), [0u64; 10], false);
+        for &code in s {
+          if code < 640 { bits[(code >> 6) as usize] |= 1u64 << (code & 63); } else { high = true; }
+          set.insert(code);
+        }
+        (set, bits, high)
+      }
+    };
+    ResolvedRetryPolicy {
+      max_retries: cfg.max_retries.unwrap_or(0), delay: Duration::from_millis(cfg.delay.unwrap_or(500)), max_delay: Duration::from_millis(cfg.max_delay.unwrap_or(30_000)),
+      backoff_factor: cfg.backoff_factor.unwrap_or(2.0).max(1.0), jitter: cfg.jitter.unwrap_or(true), methods, status_codes, budget: cfg.budget, classifier: cfg.classifier.clone(),
+      method_mask, has_custom_methods, status_bits, has_high_status,
+    }
+  };
+  #[inline]
+  fn parse_imf_fixdate_fast(b: &[u8]) -> Option<SystemTime> => {
+    bail_if!(b.len() != 29 || b[3] != b',' || b[4] != b' ' || b[7] != b' ' || b[11] != b' ' || b[16] != b' ' || b[19] != b':' || b[22] != b':' || &b[25..29] != b" GMT", None);
+    let d2 = |i: usize| { let (a, c) = (b[i].wrapping_sub(b'0'), b[i + 1].wrapping_sub(b'0')); (a <= 9 && c <= 9).then(|| u32::from(a) * 10 + u32::from(c)) };
+    let (day, yr_hi, yr_lo, hour, min, sec) = (d2(5)?, d2(12)?, d2(14)?, d2(17)?, d2(20)?, d2(23)?);
+    let year = i64::from(yr_hi * 100 + yr_lo);
+    bail_if!(year < 1970 || hour > 23 || min > 59 || sec > 59 || day == 0, None);
+    let month: u32 = match [b[8], b[9], b[10]] {
+      [b'J', b'a', b'n'] => 1, [b'F', b'e', b'b'] => 2, [b'M', b'a', b'r'] => 3, [b'A', b'p', b'r'] => 4, [b'M', b'a', b'y'] => 5, [b'J', b'u', b'n'] => 6,
+      [b'J', b'u', b'l'] => 7, [b'A', b'u', b'g'] => 8, [b'S', b'e', b'p'] => 9, [b'O', b'c', b't'] => 10, [b'N', b'o', b'v'] => 11, [b'D', b'e', b'c'] => 12,
+      _ => return None,
+    };
+    let max_day = match month { 2 => 28 + u32::from((year % 4 == 0 && year % 100 != 0) || year % 400 == 0), 4 | 6 | 9 | 11 => 30, _ => 31 };
+    bail_if!(day > max_day, None);
+    let y = year - i64::from(month <= 2);
+    let (era, doy) = (y.div_euclid(400), (153 * u64::from(if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + u64::from(day) - 1);
+    let yoe = (y - era * 400) as u64;
+    let days = (era * 146_097 + (yoe * 365 + yoe / 4 - yoe / 100 + doy) as i64 - 719_468) as u64;
+    Some(std::time::UNIX_EPOCH + Duration::from_secs(days * 86_400 + u64::from(hour) * 3_600 + u64::from(min) * 60 + u64::from(sec)))
+  };
 }
 
 impl ResolvedRetryPolicy {
@@ -209,54 +254,6 @@ impl ResolvedRetryPolicy {
   }
 }
 
-pub fn resolve_retry_policy(cfg: &RetryConfig) -> ResolvedRetryPolicy {
-  let (methods, method_mask, has_custom_methods) = match cfg.methods.as_ref() {
-    None => (DEFAULT_RETRY_METHODS.clone(), DEFAULT_METHOD_MASK, false),
-    Some(m) => {
-      let (mut set, mut mask, mut custom) = (HashSet::with_capacity(m.len()), 0u8, false);
-      for s in m {
-        if let Some(bit) = known_method_bit(s) {
-          mask |= 1u8 << bit;
-        } else {
-          custom = true;
-        }
-        set.insert(if s.bytes().any(|b| b.is_ascii_lowercase()) { s.to_ascii_uppercase() } else { s.clone() });
-      }
-      (set, mask, custom)
-    }
-  };
-  let (status_codes, status_bits, has_high_status) = match cfg.status_codes.as_ref() {
-    None => (DEFAULT_RETRY_STATUSES.clone(), DEFAULT_STATUS_BITS, false),
-    Some(s) => {
-      let (mut set, mut bits, mut high) = (HashSet::with_capacity(s.len()), [0u64; 10], false);
-      for &code in s {
-        if code < 640 {
-          bits[(code >> 6) as usize] |= 1u64 << (code & 63);
-        } else {
-          high = true;
-        }
-        set.insert(code);
-      }
-      (set, bits, high)
-    }
-  };
-  ResolvedRetryPolicy {
-    max_retries: cfg.max_retries.unwrap_or(0),
-    delay: Duration::from_millis(cfg.delay.unwrap_or(500)),
-    max_delay: Duration::from_millis(cfg.max_delay.unwrap_or(30_000)),
-    backoff_factor: cfg.backoff_factor.unwrap_or(2.0).max(1.0),
-    jitter: cfg.jitter.unwrap_or(true),
-    methods,
-    status_codes,
-    budget: cfg.budget,
-    classifier: cfg.classifier.clone(),
-    method_mask,
-    has_custom_methods,
-    status_bits,
-    has_high_status,
-  }
-}
-
 fwd_methods! {
   #[inline]
   fn parse_retry_after_seconds_trimmed(b: &[u8]) -> Option<Duration> => {
@@ -270,7 +267,8 @@ fwd_methods! {
     let trimmed = trim_ascii_slice(value);
     bail_if!(trimmed.is_empty(), None);
     if let Some(secs) = parse_retry_after_seconds_trimmed(trimmed.as_bytes()) { return Some(secs); }
-    Some(httpdate::parse_http_date(trimmed).ok()?.duration_since(now).unwrap_or(Duration::ZERO))
+    let dt = parse_imf_fixdate_fast(trimmed.as_bytes()).or_else(|| httpdate::parse_http_date(trimmed).ok())?;
+    Some(dt.duration_since(now).unwrap_or(Duration::ZERO))
   };
   #[inline]
   pub fn parse_retry_after(value: &str) -> Option<Duration> => {
@@ -280,15 +278,26 @@ fwd_methods! {
   #[inline]
   pub fn compute_backoff_delay_with_random(p: &ResolvedRetryPolicy, attempt: u32, rand: f64) -> Duration => {
     let exp = attempt.min(30);
-    if p.backoff_factor == 2.0 && !p.jitter { return Duration::from_millis(p.delay.as_millis().saturating_mul(1u128 << exp).min(p.max_delay.as_millis()).min(u128::from(u64::MAX)) as u64); }
-    let scale = if p.backoff_factor == 2.0 { (1u64 << exp) as f64 } else { p.backoff_factor.powi(exp as i32) };
-    let raw = (p.delay.as_millis() as f64 * scale).min(p.max_delay.as_millis() as f64);
+    if p.backoff_factor == 2.0 {
+      let raw_ms = p.delay.as_millis().saturating_mul(1u128 << exp).min(p.max_delay.as_millis()).min(u128::from(u64::MAX)) as u64;
+      return Duration::from_millis(if p.jitter { ((raw_ms as f64) * (0.5 + 0.5 * rand.clamp(0.0, 1.0))) as u64 } else { raw_ms });
+    }
+    let raw = (p.delay.as_millis() as f64 * p.backoff_factor.powi(exp as i32)).min(p.max_delay.as_millis() as f64);
     Duration::from_millis((if p.jitter { raw * (0.5 + 0.5 * rand.clamp(0.0, 1.0)) } else { raw }).max(0.0) as u64)
   };
   #[inline]
   pub fn compute_backoff_delay(p: &ResolvedRetryPolicy, attempt: u32) -> Duration => {
     const INV_2_53: f64 = 1.0 / ((1u64 << 53) as f64);
-    if !p.jitter { compute_backoff_delay_with_random(p, attempt, 0.0) } else { compute_backoff_delay_with_random(p, attempt, (next_jitter_u64() >> 11) as f64 * INV_2_53) }
+    if !p.jitter {
+      compute_backoff_delay_with_random(p, attempt, 0.0)
+    } else if p.backoff_factor == 2.0 {
+      let raw_ms = p.delay.as_millis().saturating_mul(1u128 << attempt.min(30)).min(p.max_delay.as_millis()).min(u128::from(u64::MAX));
+      let half = raw_ms >> 1;
+      let jitter_part = (raw_ms.saturating_sub(half) * u128::from(next_jitter_u64() >> 32)) >> 32;
+      Duration::from_millis((half + jitter_part) as u64)
+    } else {
+      compute_backoff_delay_with_random(p, attempt, (next_jitter_u64() >> 11) as f64 * INV_2_53)
+    }
   };
   #[inline]
   fn next_jitter_u64() -> u64 => {

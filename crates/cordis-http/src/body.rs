@@ -276,19 +276,15 @@ impl ResponseBody {
     self.check_declared_len()?;
     bail_if!(self.state.cancelled.load(Ordering::Acquire), Ok(None));
     let mut stream = self.into_stream();
-    match stream.next().await {
-      Some(Ok(chunk)) => {
-        if !self.state.cancelled.load(Ordering::Acquire)
-          && let Ok(mut s) = self.state.slot.lock()
-          && !self.state.cancelled.load(Ordering::Acquire)
-        {
-          *s = Some(BodyInner::ReadyStream(stream));
-        }
-        Ok(Some(chunk))
-      }
-      Some(Err(e)) => Err(e),
-      None => Ok(None),
+    let res = stream.next().await.transpose()?;
+    if res.is_some()
+      && !self.state.cancelled.load(Ordering::Acquire)
+      && let Ok(mut s) = self.state.slot.lock()
+      && !self.state.cancelled.load(Ordering::Acquire)
+    {
+      *s = Some(BodyInner::ReadyStream(stream));
     }
+    Ok(res)
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn wrap_deadline(&self, dl: tokio::time::Instant, ms: u64, method: String, url: String) {

@@ -276,53 +276,26 @@ impl SchemaType {
     min_properties(usize) => Object.min_properties | Map.min_properties;
     max_properties(usize) => Object.max_properties | Map.max_properties;
   }
-  pub fn extend(mut self, extra: impl IntoIterator<Item = (impl Into<String>, Field)>) -> Self {
-    if let Self::Object { fields, .. } = &mut self {
-      fields.extend(extra.into_iter().map(|(k, f)| (k.into(), f)));
+  opt_setters! { fns
+    pub fn extend(mut self, extra: impl IntoIterator<Item = (impl Into<String>, Field)>) -> Self { if let Self::Object { fields, .. } = &mut self { fields.extend(extra.into_iter().map(|(k, f)| (k.into(), f))); } self }
+    pub fn merge(mut self, other: Self) -> Self {
+      if let (Self::Object { fields, additional, min_properties, max_properties }, Self::Object { fields: rhs, additional: ra, min_properties: rmin, max_properties: rmax }) = (&mut self, other) {
+        fields.extend(rhs); (*additional, *min_properties, *max_properties) = (ra, rmin.or(*min_properties), rmax.or(*max_properties));
+      }
+      self
     }
-    self
-  }
-  pub fn merge(mut self, other: Self) -> Self {
-    if let (Self::Object { fields, additional, min_properties, max_properties }, Self::Object { fields: rhs, additional: ra, min_properties: rmin, max_properties: rmax }) = (&mut self, other) {
-      fields.extend(rhs);
-      (*additional, *min_properties, *max_properties) = (ra, rmin.or(*min_properties), rmax.or(*max_properties));
+    pub fn pick(mut self, keys: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+      if let Self::Object { fields, .. } = &mut self { let keep: Vec<_> = keys.into_iter().collect(); let set: HashSet<&str> = keep.iter().map(AsRef::as_ref).collect(); fields.retain(|k, _| set.contains(k.as_str())); }
+      self
     }
-    self
-  }
-  pub fn pick(mut self, keys: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
-    if let Self::Object { fields, .. } = &mut self {
-      let keep: Vec<_> = keys.into_iter().collect();
-      let set: HashSet<&str> = keep.iter().map(AsRef::as_ref).collect();
-      fields.retain(|k, _| set.contains(k.as_str()));
-    }
-    self
-  }
-  pub fn omit(mut self, keys: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
-    if let Self::Object { fields, .. } = &mut self {
-      keys.into_iter().for_each(|k| _ = fields.remove(k.as_ref()));
-    }
-    self
-  }
-  fn set_required(mut self, req: bool) -> Self {
-    if let Self::Object { fields, .. } = &mut self {
-      fields.values_mut().for_each(|f| f.required = req);
-    }
-    self
-  }
-  pub fn name(&self) -> &'static str {
-    match self {
-      Self::Boolean => "boolean",
-      Self::Number { .. } | Self::Integer { .. } => "number",
-      Self::String { .. } => "string",
-      Self::Array { .. } | Self::Tuple { .. } => "array",
-      Self::Object { .. } => "object",
-      Self::Union { .. } => "union",
-      Self::OneOf { .. } => "oneOf",
-      Self::AllOf { .. } => "allOf",
-      Self::Optional { .. } => "optional",
-      Self::Map { .. } => "map",
-      Self::Const(_) => "const",
-      Self::Enum(_) => "enum",
+    pub fn omit(mut self, keys: impl IntoIterator<Item = impl AsRef<str>>) -> Self { if let Self::Object { fields, .. } = &mut self { keys.into_iter().for_each(|k| _ = fields.remove(k.as_ref())); } self }
+    fn set_required(mut self, req: bool) -> Self { if let Self::Object { fields, .. } = &mut self { fields.values_mut().for_each(|f| f.required = req); } self }
+    pub fn name(&self) -> &'static str {
+      match self {
+        Self::Boolean => "boolean", Self::Number { .. } | Self::Integer { .. } => "number", Self::String { .. } => "string", Self::Array { .. } | Self::Tuple { .. } => "array",
+        Self::Object { .. } => "object", Self::Union { .. } => "union", Self::OneOf { .. } => "oneOf", Self::AllOf { .. } => "allOf",
+        Self::Optional { .. } => "optional", Self::Map { .. } => "map", Self::Const(_) => "const", Self::Enum(_) => "enum",
+      }
     }
   }
   pub fn to_json_schema(&self, title: Option<&str>, description: Option<&str>) -> ConfigValue {
@@ -338,20 +311,44 @@ impl SchemaType {
     if depth >= MAX_SCHEMA_DEPTH {
       return V::Object(ConfigObject::new());
     }
-    if desc.is_none() && default.is_none() {
-      let ty_only = |t: &str| V::Object(ConfigObject::from_small_array([("type".into(), V::String(t.into()))]));
-      match self {
-        Self::Boolean => return ty_only("boolean"),
-        Self::String { min_len: None, max_len: None, one_of: None, format: None } => return ty_only("string"),
-        Self::Integer { min: None, max: None, exclusive_min: None, exclusive_max: None, multiple_of: None } => return ty_only("integer"),
-        Self::Number { min: None, max: None, integer, exclusive_min: None, exclusive_max: None, multiple_of: None } => return ty_only(if *integer { "integer" } else { "number" }),
-        Self::Optional { inner } => return V::Object(ConfigObject::from_small_array([("anyOf".into(), V::Array(vec![inner.build_json_schema_node(depth + 1, None, None), ty_only("null")]))])),
-        Self::Const(v) => return V::Object(ConfigObject::from_small_array([("const".into(), v.clone())])),
-        Self::Enum(vals) => return V::Object(ConfigObject::from_small_array([("enum".into(), V::Array(vals.clone()))])),
+    let il = |n: usize| V::Int(i64::try_from(n).unwrap_or(i64::MAX));
+    let ty = |t: &str| V::String(t.into());
+    let child = |s: &Self| s.build_json_schema_node(depth + 1, None, None);
+    if desc.is_none() {
+      match (self, default) {
+        (Self::Boolean, None) => return small_obj([("type", ty("boolean"))]),
+        (Self::String { min_len: None, max_len: None, one_of: None, format: None }, None) => return small_obj([("type", ty("string"))]),
+        (Self::String { min_len: Some(lo), max_len: Some(hi), one_of: None, format: None }, None) => return small_obj([("type", ty("string")), ("minLength", il(*lo)), ("maxLength", il(*hi))]),
+        (Self::String { min_len: None, max_len: None, one_of: Some(vals), format: None }, None) => {
+          return small_obj([("type", ty("string")), ("enum", V::Array(vals.iter().cloned().map(V::String).collect()))]);
+        }
+        (Self::String { min_len: None, max_len: None, one_of: Some(vals), format: None }, Some(d)) => {
+          return small_obj([("type", ty("string")), ("enum", V::Array(vals.iter().cloned().map(V::String).collect())), ("default", d.clone())]);
+        }
+        (Self::Integer { min: Some(lo), max: Some(hi), exclusive_min: None, exclusive_max: None, multiple_of: None }, None) => {
+          return small_obj([("type", ty("integer")), ("minimum", V::Int(*lo)), ("maximum", V::Int(*hi))]);
+        }
+        (Self::Integer { min: Some(lo), max: Some(hi), exclusive_min: None, exclusive_max: None, multiple_of: None }, Some(d)) => {
+          return small_obj([("type", ty("integer")), ("minimum", V::Int(*lo)), ("maximum", V::Int(*hi)), ("default", d.clone())]);
+        }
+        (Self::Number { min: Some(lo), max: Some(hi), integer, exclusive_min: None, exclusive_max: None, multiple_of: None }, None) if lo.is_finite() && hi.is_finite() => {
+          return small_obj([("type", ty(if *integer { "integer" } else { "number" })), ("minimum", V::Float(*lo)), ("maximum", V::Float(*hi))]);
+        }
+        (Self::Array { items, min_items: None, max_items: Some(max), unique_items: false }, None) => return small_obj([("type", ty("array")), ("items", child(items)), ("maxItems", il(*max))]),
+        (Self::Map { values, min_properties: None, max_properties: None }, None) => return small_obj([("type", ty("object")), ("additionalProperties", child(values))]),
+        (Self::Union { variants }, None) => return small_obj([("anyOf", V::Array(variants.iter().map(child).collect()))]),
+        (Self::Object { fields, additional: ObjectAdditional::Closed, min_properties: None, max_properties: None }, None) => {
+          let (props, req) = build_obj_props(fields, depth);
+          return if req.is_empty() {
+            small_obj([("type", ty("object")), ("properties", props), ("additionalProperties", V::Bool(false))])
+          } else {
+            small_obj([("type", ty("object")), ("properties", props), ("required", V::Array(req)), ("additionalProperties", V::Bool(false))])
+          };
+        }
         _ => {}
       }
     }
-    let mut out = Vec::with_capacity(4 + usize::from(desc.is_some()) + usize::from(default.is_some()));
+    let mut out = Vec::with_capacity(6 + usize::from(desc.is_some()) + usize::from(default.is_some()));
     self.write_json_schema(depth, &mut out);
     push_opt(&mut out, "description", desc.map(|d| V::String(d.clone())));
     push_opt(&mut out, "default", default.cloned());
@@ -362,7 +359,7 @@ impl SchemaType {
     if depth >= MAX_SCHEMA_DEPTH {
       return;
     }
-    let int_len = |n: usize| V::Int(i64::try_from(n).unwrap_or(i64::MAX));
+    let il = |n: usize| V::Int(i64::try_from(n).unwrap_or(i64::MAX));
     let ty = match self {
       Self::Union { .. } | Self::OneOf { .. } | Self::AllOf { .. } | Self::Optional { .. } | Self::Const(_) | Self::Enum(_) => None,
       Self::Number { integer: true, .. } | Self::Integer { .. } => Some("integer"),
@@ -370,14 +367,15 @@ impl SchemaType {
       _ => Some(self.name()),
     };
     push_opt(out, "type", ty.map(|s| V::String(s.into())));
+    let child = |s: &Self| s.build_json_schema_node(depth + 1, None, None);
     let push_seq = |out: &mut Vec<(String, V)>, min: Option<usize>, max: Option<usize>, uniq: bool| {
-      push_opt(out, "minItems", min.map(int_len));
-      push_opt(out, "maxItems", max.map(int_len));
+      push_opt(out, "minItems", min.map(il));
+      push_opt(out, "maxItems", max.map(il));
       push_opt(out, "uniqueItems", uniq.then_some(V::Bool(true)));
     };
     let push_props = |out: &mut Vec<(String, V)>, min: Option<usize>, max: Option<usize>| {
-      push_opt(out, "minProperties", min.map(int_len));
-      push_opt(out, "maxProperties", max.map(int_len));
+      push_opt(out, "minProperties", min.map(il));
+      push_opt(out, "maxProperties", max.map(il));
     };
     match self {
       Self::Boolean => {}
@@ -394,49 +392,48 @@ impl SchemaType {
         push_opt(out, "multipleOf", multiple_of.filter(|&v| v > 0).map(V::Int));
       }
       Self::String { min_len, max_len, one_of, format } => {
-        push_opt(out, "minLength", min_len.map(int_len));
-        push_opt(out, "maxLength", max_len.map(int_len));
+        push_opt(out, "minLength", min_len.map(il));
+        push_opt(out, "maxLength", max_len.map(il));
         push_opt(out, "format", format.map(|f| V::String(f.as_str().into())));
         push_opt(out, "enum", one_of.as_ref().map(|vals| V::Array(vals.iter().cloned().map(V::String).collect())));
       }
       Self::Array { items, max_items, min_items, unique_items } => {
-        out.push(("items".into(), items.build_json_schema_node(depth + 1, None, None)));
+        out.push(("items".into(), child(items)));
         push_seq(out, *min_items, *max_items, *unique_items);
       }
       Self::Tuple { prefix_items, rest, min_items, max_items, unique_items } => {
-        out.push(("prefixItems".into(), V::Array(prefix_items.iter().map(|s| s.build_json_schema_node(depth + 1, None, None)).collect())));
+        out.push(("prefixItems".into(), V::Array(prefix_items.iter().map(child).collect())));
         match rest {
           TupleRest::Closed => out.push(("items".into(), V::Bool(false))),
           TupleRest::Open => {}
-          TupleRest::Schema(s) => out.push(("items".into(), s.build_json_schema_node(depth + 1, None, None))),
+          TupleRest::Schema(s) => out.push(("items".into(), child(s))),
         }
         push_seq(out, *min_items, *max_items, *unique_items);
       }
       Self::Object { fields, additional, min_properties, max_properties } => {
-        let req: Vec<_> = fields.iter().filter(|(_, f)| f.required).map(|(n, _)| V::String(n.clone())).collect();
-        let props: Vec<_> = fields.iter().map(|(n, f)| (n.clone(), f.schema.build_json_schema_node(depth + 1, f.description.as_ref(), f.default.as_ref()))).collect();
-        out.push(("properties".into(), V::Object(ConfigObject::from_unique_entries(props))));
+        let (props, req) = build_obj_props(fields, depth);
+        out.push(("properties".into(), props));
         push_opt(out, "required", (!req.is_empty()).then_some(V::Array(req)));
         match additional {
           ObjectAdditional::Closed => out.push(("additionalProperties".into(), V::Bool(false))),
           ObjectAdditional::Open => {}
-          ObjectAdditional::Schema(s) => out.push(("additionalProperties".into(), s.build_json_schema_node(depth + 1, None, None))),
+          ObjectAdditional::Schema(s) => out.push(("additionalProperties".into(), child(s))),
         }
         push_props(out, *min_properties, *max_properties);
       }
       Self::Union { variants } | Self::OneOf { variants } | Self::AllOf { variants } => {
-        let kw = match self {
-          Self::Union { .. } => "anyOf",
-          Self::OneOf { .. } => "oneOf",
-          _ => "allOf",
+        let kw = if matches!(self, Self::Union { .. }) {
+          "anyOf"
+        } else if matches!(self, Self::OneOf { .. }) {
+          "oneOf"
+        } else {
+          "allOf"
         };
-        out.push((kw.into(), V::Array(variants.iter().map(|s| s.build_json_schema_node(depth + 1, None, None)).collect())));
+        out.push((kw.into(), V::Array(variants.iter().map(child).collect())));
       }
-      Self::Optional { inner } => {
-        out.push(("anyOf".into(), V::Array(vec![inner.build_json_schema_node(depth + 1, None, None), V::Object(ConfigObject::from_small_array([("type".into(), V::String("null".into()))]))])))
-      }
+      Self::Optional { inner } => out.push(("anyOf".into(), V::Array(vec![child(inner), small_obj([("type", V::String("null".into()))])]))),
       Self::Map { values, min_properties, max_properties } => {
-        out.push(("additionalProperties".into(), values.build_json_schema_node(depth + 1, None, None)));
+        out.push(("additionalProperties".into(), child(values)));
         push_props(out, *min_properties, *max_properties);
       }
       Self::Const(v) => out.push(("const".into(), v.clone())),
@@ -444,4 +441,13 @@ impl SchemaType {
     }
   }
 }
-opt_setters!(fns fn push_opt(out: &mut Vec<(String, ConfigValue)>, k: &str, v: Option<ConfigValue>) { if let Some(v) = v { out.push((k.into(), v)); } });
+opt_setters! { fns
+  fn small_obj<const N: usize>(e: [(&str, ConfigValue); N]) -> ConfigValue { ConfigValue::Object(ConfigObject::from_small_array(e.map(|(k, v)| (k.into(), v)))) }
+  fn build_obj_props(fields: &BTreeMap<String, Field>, depth: usize) -> (ConfigValue, Vec<ConfigValue>) {
+    let mut req = Vec::with_capacity(fields.len());
+    let mut mk = |(n, f): (&String, &Field)| { if f.required { req.push(ConfigValue::String(n.clone())); } (n.clone(), f.schema.build_json_schema_node(depth + 1, f.description.as_ref(), f.default.as_ref())) };
+    let obj = if fields.len() <= 8 { ConfigObject::from_small_iter(fields.iter().map(&mut mk)) } else { ConfigObject::from_unique_entries(fields.iter().map(&mut mk).collect()) };
+    (ConfigValue::Object(obj), req)
+  }
+  fn push_opt(out: &mut Vec<(String, ConfigValue)>, k: &str, v: Option<ConfigValue>) { if let Some(v) = v { out.push((k.into(), v)); } }
+}

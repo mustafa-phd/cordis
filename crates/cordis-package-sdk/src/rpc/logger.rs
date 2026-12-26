@@ -16,11 +16,13 @@ const fn level_disc(level: LogLevel) -> u8 {
     LogLevel::Trace => 4,
   }
 }
+
 #[inline]
 fn header_size(target: &str, message: &str, defaults: &[(String, String)], total_fields: usize) -> usize {
   let base = 1usize.saturating_add(lp_len(target.len())).saturating_add(lp_len(message.len())).saturating_add(varint_u64_len(total_fields as u64));
   defaults.iter().fold(base, |acc, (k, v)| acc.saturating_add(lp_len(k.len())).saturating_add(lp_len(v.len())))
 }
+
 #[inline]
 fn write_header_slice(buf: &mut [u8], pos: &mut usize, level: LogLevel, target: &str, message: &str, defaults: &[(String, String)], total_fields: usize) {
   buf[*pos] = level_disc(level);
@@ -33,6 +35,7 @@ fn write_header_slice(buf: &mut [u8], pos: &mut usize, level: LogLevel, target: 
     write_lp_slice(buf, pos, v.as_bytes());
   }
 }
+
 #[cold]
 fn write_header_vec(out: &mut Vec<u8>, level: LogLevel, target: &str, message: &str, defaults: &[(String, String)], total_fields: usize) {
   out.push(level_disc(level));
@@ -140,19 +143,24 @@ impl Logger {
   pub fn new(target: impl Into<String>) -> Self {
     Self { target: target.into(), fields: Vec::new() }
   }
+
   pub fn target(&self) -> &str {
     &self.target
   }
+
   pub fn default_fields(&self) -> &[(String, String)] {
     &self.fields
   }
+
   pub fn with_field(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
     self.fields.push((key.into(), value.into()));
     self
   }
+
   pub fn entry(&self, level: LogLevel, message: impl Into<String>) -> LogEntry {
     LogEntry { level, target: self.target.clone(), message: message.into(), fields: self.fields.clone() }
   }
+
   pub fn log(&self, level: LogLevel, message: impl AsRef<str>) -> Result<(), String> {
     log_borrowed(level, &self.target, message.as_ref(), &self.fields)
   }

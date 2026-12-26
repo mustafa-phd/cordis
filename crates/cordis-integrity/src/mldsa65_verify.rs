@@ -19,14 +19,15 @@ const OMEGA: usize = 55;
 const Z_POLY_BYTES: usize = 640;
 const W1_POLY_BYTES: usize = 128;
 const W1_LEN: usize = K * W1_POLY_BYTES;
-const F_MONT: i64 = ((8_347_681_i128 << 32) % (Q as i128)) as i64;
+const F_MONT: i64 = to_centered_mont(8_347_681) as i64;
+const F_ZETA1_MONT: i64 = mont_reduce(F_MONT * (-ZETA_TABLE_MONT[1] as i64)) as i64;
 const SHAKE128_RATE: usize = 168;
 const SHAKE256_RATE: usize = 136;
 
 const ZETA_TABLE_MONT: [i32; 256] = {
   let (mut result, mut x, mut i) = ([0i32; 256], 1i64, 0u32);
   while i < 256 {
-    result[(i as u8).reverse_bits() as usize] = ((x << 32) % Q_I64) as i32;
+    result[(i as u8).reverse_bits() as usize] = to_centered_mont(x as i32);
     x = (x * ZETA) % Q_I64;
     i += 1;
   }
@@ -48,39 +49,40 @@ const KECCAKF_RC_PAIRS: [(u64, u64); 12] = [
   (0x0000_0000_8000_0001, 0x8000_0000_8000_8008),
 ];
 
-macro_rules! keccak_row {
-  ($src:ident, $dst:ident, $d:ident, $base:expr, ($i0:expr, $r0:expr, $d0:expr), ($i1:expr, $r1:expr, $d1:expr), ($i2:expr, $r2:expr, $d2:expr), ($i3:expr, $r3:expr, $d3:expr), ($i4:expr, $r4:expr, $d4:expr), $rc:expr) => {{
-    let b0 = ($src[$i0] ^ $d[$d0]).rotate_left($r0);
-    let b1 = ($src[$i1] ^ $d[$d1]).rotate_left($r1);
-    let b2 = ($src[$i2] ^ $d[$d2]).rotate_left($r2);
-    let b3 = ($src[$i3] ^ $d[$d3]).rotate_left($r3);
-    let b4 = ($src[$i4] ^ $d[$d4]).rotate_left($r4);
-    $dst[$base] = b0 ^ ((!b1) & b2) ^ $rc;
-    $dst[$base + 1] = b1 ^ ((!b2) & b3);
-    $dst[$base + 2] = b2 ^ ((!b3) & b4);
-    $dst[$base + 3] = b3 ^ ((!b4) & b0);
-    $dst[$base + 4] = b4 ^ ((!b0) & b1);
+macro_rules! keccak_lc_row {
+  ($src:ident, $dst:ident, $d:ident, $base:expr, ($i0:expr, $r0:expr, $d0:expr), ($i1:expr, $r1:expr, $d1:expr), ($i2:expr, $r2:expr, $d2:expr), ($i3:expr, $r3:expr, $d3:expr), ($i4:expr, $r4:expr, $d4:expr) => |$b0:ident, $b1:ident, $b2:ident, $b3:ident, $b4:ident| [$e0:expr, $e1:expr, $e2:expr, $e3:expr, $e4:expr]) => {{
+    let ($b0, $b1, $b2, $b3, $b4) = (
+      ($src[$i0] ^ $d[$d0]).rotate_left($r0),
+      ($src[$i1] ^ $d[$d1]).rotate_left($r1),
+      ($src[$i2] ^ $d[$d2]).rotate_left($r2),
+      ($src[$i3] ^ $d[$d3]).rotate_left($r3),
+      ($src[$i4] ^ $d[$d4]).rotate_left($r4),
+    );
+    ($dst[$base], $dst[$base + 1], $dst[$base + 2], $dst[$base + 3], $dst[$base + 4]) = ($e0, $e1, $e2, $e3, $e4);
   }};
 }
 
 #[inline(always)]
-fn keccak_round(src: &[u64; 25], dst: &mut [u64; 25], rc: u64) {
-  let c: [u64; 5] = core::array::from_fn(|i| src[i] ^ src[i + 5] ^ src[i + 10] ^ src[i + 15] ^ src[i + 20]);
-  let d: [u64; 5] = core::array::from_fn(|i| c[(i + 4) % 5] ^ c[(i + 1) % 5].rotate_left(1));
-  keccak_row!(src, dst, d, 0, (0, 0, 0), (6, 44, 1), (12, 43, 2), (18, 21, 3), (24, 14, 4), rc);
-  keccak_row!(src, dst, d, 5, (3, 28, 3), (9, 20, 4), (10, 3, 0), (16, 45, 1), (22, 61, 2), 0);
-  keccak_row!(src, dst, d, 10, (1, 1, 1), (7, 6, 2), (13, 25, 3), (19, 8, 4), (20, 18, 0), 0);
-  keccak_row!(src, dst, d, 15, (4, 27, 4), (5, 36, 0), (11, 10, 1), (17, 15, 2), (23, 56, 3), 0);
-  keccak_row!(src, dst, d, 20, (2, 62, 2), (8, 55, 3), (14, 39, 4), (15, 41, 0), (21, 2, 1), 0);
+fn keccak_round_lc(src: &[u64; 25], dst: &mut [u64; 25], rc: u64) {
+  let c = core::array::from_fn::<u64, 5, _>(|x| src[x] ^ src[x + 5] ^ src[x + 10] ^ src[x + 15] ^ src[x + 20]);
+  let d = [c[4] ^ c[1].rotate_left(1), c[0] ^ c[2].rotate_left(1), c[1] ^ c[3].rotate_left(1), c[2] ^ c[4].rotate_left(1), c[3] ^ c[0].rotate_left(1)];
+  keccak_lc_row!(src, dst, d, 0, (0, 0, 0), (6, 44, 1), (12, 43, 2), (18, 21, 3), (24, 14, 4) => |b0, b1, b2, b3, b4| [b0 ^ (b1 | b2) ^ rc, b1 ^ ((!b2) | b3), b2 ^ (b3 & b4), b3 ^ (b4 | b0), b4 ^ (b0 & b1)]);
+  keccak_lc_row!(src, dst, d, 5, (3, 28, 3), (9, 20, 4), (10, 3, 0), (16, 45, 1), (22, 61, 2) => |b0, b1, b2, b3, b4| [b0 ^ (b1 | b2), b1 ^ (b2 & b3), b2 ^ (b3 | (!b4)), b3 ^ (b4 | b0), b4 ^ (b0 & b1)]);
+  keccak_lc_row!(src, dst, d, 10, (1, 1, 1), (7, 6, 2), (13, 25, 3), (19, 8, 4), (20, 18, 0) => |b0, b1, b2, b3, b4| [b0 ^ (b1 | b2), b1 ^ (b2 & b3), b2 ^ ((!b3) & b4), b3 ^ (!(b4 | b0)), b4 ^ (b0 & b1)]);
+  keccak_lc_row!(src, dst, d, 15, (4, 27, 4), (5, 36, 0), (11, 10, 1), (17, 15, 2), (23, 56, 3) => |b0, b1, b2, b3, b4| [b0 ^ (b1 & b2), b1 ^ (b2 | b3), b2 ^ ((!b3) | b4), !(b3 ^ (b4 & b0)), b4 ^ (b0 | b1)]);
+  keccak_lc_row!(src, dst, d, 20, (2, 62, 2), (8, 55, 3), (14, 39, 4), (15, 41, 0), (21, 2, 1) => |b0, b1, b2, b3, b4| [b0 ^ ((!b1) & b2), b1 ^ (!(b2 | b3)), b2 ^ (b3 & b4), b3 ^ (b4 | b0), b4 ^ (b0 & b1)]);
 }
 
 #[inline(never)]
 fn keccak_f1600(st: &mut [u64; 25]) {
+  let toggle = |s: &mut [u64; 25]| [1, 2, 8, 12, 17, 20].into_iter().for_each(|i| s[i] = !s[i]);
+  toggle(st);
   let mut tmp = [0u64; 25];
   for &(rc0, rc1) in &KECCAKF_RC_PAIRS {
-    keccak_round(st, &mut tmp, rc0);
-    keccak_round(&tmp, st, rc1);
+    keccak_round_lc(st, &mut tmp, rc0);
+    keccak_round_lc(&tmp, st, rc1);
   }
+  toggle(st);
 }
 
 #[inline]
@@ -139,13 +141,6 @@ impl Shake256 {
     self.st[16] ^= 0x8000_0000_0000_0000;
     keccak_f1600(&mut self.st);
     self.pos = 0;
-  }
-  #[inline]
-  fn squeeze_into<const N: usize>(&mut self) -> [u8; N] {
-    self.finalize_xof();
-    let mut out = [0u8; N];
-    words_to_le_bytes(&self.st[..N / 8], &mut out);
-    out
   }
 }
 
@@ -237,9 +232,11 @@ fn inv_ntt_inplace(a: &mut [i32; 256]) {
   inv_ntt_layer::<16, 32>(a, &mut m);
   inv_ntt_layer::<32, 64>(a, &mut m);
   inv_ntt_layer::<64, 128>(a, &mut m);
-  inv_ntt_layer::<128, 256>(a, &mut m);
-  for coeff in a.iter_mut() {
-    *coeff = mont_reduce(F_MONT * i64::from(*coeff));
+  let (lo, hi) = a.split_at_mut(128);
+  for (x, y) in lo.iter_mut().zip(hi.iter_mut()) {
+    let (xv, yv) = (*x, *y);
+    *x = mont_reduce(F_MONT * i64::from(xv + yv));
+    *y = mont_reduce(F_ZETA1_MONT * i64::from(xv - yv));
   }
 }
 
@@ -272,17 +269,14 @@ fn sample_in_ball(c_tilde: &[u8]) -> [i32; 256] {
   let mut xof = Shake256::new();
   xof.absorb(c_tilde);
   xof.finalize_xof();
-  let mut block = [0u8; SHAKE256_RATE];
-  words_to_le_bytes(&xof.st[..17], &mut block);
   let (mut signs, mut pos, mut c) = (xof.st[0], 8usize, [0i32; 256]);
   for i in (256 - TAU)..256 {
     let j = loop {
       if pos == SHAKE256_RATE {
         keccak_f1600(&mut xof.st);
-        words_to_le_bytes(&xof.st[..17], &mut block);
         pos = 0;
       }
-      let b = usize::from(block[pos]);
+      let b = ((xof.st[pos >> 3] >> ((pos & 7) << 3)) & 0xFF) as usize;
       pos += 1;
       if b <= i {
         break b;
@@ -377,8 +371,9 @@ impl ExpandedVerifyKey {
     mu_xof.absorb(&[0u8, ctx.len() as u8]);
     mu_xof.absorb(ctx);
     mu_xof.absorb(msg);
-    let mu: [u8; 64] = mu_xof.squeeze_into();
+    mu_xof.finalize_xof();
 
+    let mut c_xof = Shake256::from_tr_words(&core::array::from_fn(|i| mu_xof.st[i]));
     let (mut w, mut w1, mut w1_tilde, mut hint_start) = ([0i32; 256], [0u8; 256], [0u8; W1_LEN], 0usize);
     for k in 0..K {
       let (a_row, t1_row) = (&self.a_hat_mont[k], &self.t1_d2_hat_mont[k]);
@@ -412,9 +407,8 @@ impl ExpandedVerifyKey {
         *dst = lo | (hi << 4);
       }
     }
-    let mut c_xof = Shake256::new();
-    c_xof.absorb(&mu);
     c_xof.absorb(&w1_tilde);
-    c_xof.squeeze_into::<48>() == c_tilde
+    c_xof.finalize_xof();
+    c_xof.st[..6].iter().zip(c_tilde.as_chunks::<8>().0).all(|(&w, c)| w == u64::from_le_bytes(*c))
   }
 }

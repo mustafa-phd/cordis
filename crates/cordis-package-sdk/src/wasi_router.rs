@@ -26,6 +26,7 @@ impl ParamValues {
       Self::Heap(v) => v.len(),
     }
   }
+
   #[inline]
   fn get(&self, idx: usize) -> Option<&str> {
     match self {
@@ -63,14 +64,17 @@ impl RouteParams {
   pub fn new() -> Self {
     Self::default()
   }
+
   #[inline]
   pub fn get(&self, name: &str) -> Option<&str> {
     self.values.get(self.names.as_deref()?.iter().position(|k| &**k == name)?)
   }
+
   #[inline]
   pub fn len(&self) -> usize {
     self.names.as_deref().map_or(0, |n| n.len()).min(self.values.len())
   }
+
   #[inline]
   pub fn is_empty(&self) -> bool {
     self.len() == 0
@@ -117,6 +121,7 @@ fn parse_segment(seg: &str) -> SegmentKind<'_> {
 fn strip_query(path: &str) -> &str {
   path.split_once('?').map_or(path, |(p, _)| p)
 }
+
 #[inline]
 fn trim_slashes(s: &str) -> &str {
   let (b, mut i) = (s.as_bytes(), 0);
@@ -125,6 +130,7 @@ fn trim_slashes(s: &str) -> &str {
   }
   &s[i..]
 }
+
 #[inline]
 fn split_seg(rem: &str) -> Option<(&str, &str)> {
   bail_if!(rem.is_empty(), None);
@@ -134,6 +140,7 @@ fn split_seg(rem: &str) -> Option<(&str, &str)> {
   }
   Some(if i < b.len() { (&rem[..i], &rem[i + 1..]) } else { (rem, "") })
 }
+
 #[inline]
 fn normalize_wildcard(rem: &str) -> Cow<'_, str> {
   let t = rem.trim_matches('/');
@@ -158,14 +165,17 @@ impl<'p> MatchValues<'p> {
   const fn new() -> Self {
     Self { inline: [""; INLINE_PARAM_SLOTS], len: 0, spill: None }
   }
+
   #[inline]
   fn len(&self) -> usize {
     self.spill.as_ref().map_or(self.len, Vec::len)
   }
+
   #[cold]
   fn spill_push(&mut self, val: Cow<'p, str>) {
     self.spill.get_or_insert_with(|| self.inline[..self.len].iter().map(|&s| Cow::Borrowed(s)).collect()).push(val);
   }
+
   #[inline]
   fn push_str(&mut self, val: &'p str) {
     if self.spill.is_none() && self.len < INLINE_PARAM_SLOTS {
@@ -175,6 +185,7 @@ impl<'p> MatchValues<'p> {
       self.spill_push(Cow::Borrowed(val));
     }
   }
+
   #[inline]
   fn push_cow(&mut self, val: Cow<'p, str>) {
     match val {
@@ -182,6 +193,7 @@ impl<'p> MatchValues<'p> {
       owned => self.spill_push(owned),
     }
   }
+
   #[inline]
   fn truncate(&mut self, mark: usize) {
     if let Some(v) = self.spill.as_mut() {
@@ -294,6 +306,7 @@ impl<H> TrieNode<H> {
       self.exact_handlers.push((method, entry));
     }
   }
+
   fn get_or_insert_static(&mut self, seg: &str) -> &mut Self {
     if let Some(i) = self.static_children.iter().position(|(k, _)| &**k == seg) {
       return &mut self.static_children[i].1;
@@ -302,11 +315,13 @@ impl<H> TrieNode<H> {
     let last = self.static_children.len() - 1;
     &mut self.static_children[last].1
   }
+
   #[inline]
   fn find_static(&self, seg: &str) -> Option<&Self> {
     let sb = seg.as_bytes();
     self.static_children.iter().find(|(k, _)| k.as_bytes() == sb).map(|(_, c)| c)
   }
+
   fn insert(&mut self, path: &str, method: RouteMethod, handler: H) {
     let mut params = Vec::new();
     let leaf = self.walk_mut(path, &mut params);
@@ -444,16 +459,19 @@ impl<H> TrieNode<H> {
 fn build_route_params(names: &Option<Arc<[Box<str>]>>, values: MatchValues<'_>) -> RouteParams {
   names.as_ref().map_or_else(RouteParams::default, |n| RouteParams { names: Some(Arc::clone(n)), values: values.into_param_values(n.len()) })
 }
+
 #[cold]
 fn method_not_allowed_response(allowed: &AllowedMethods<'_>) -> Response {
   Response::method_not_allowed("Method Not Allowed").header("allow", allowed.to_allow_header())
 }
+
 fn dispatch_middlewares(mws: &[RouteMiddleware], req: Request, params: RouteParams, leaf: RouteNext<'_>) -> Response {
   match mws {
     [] => leaf(req, params),
     [first, rest @ ..] => first(req, params, &|r, p| dispatch_middlewares(rest, r, p, leaf)),
   }
 }
+
 fn dispatch_streaming_middlewares(mws: &[StreamingRouteMiddleware], req: StreamingRequest, params: RouteParams, writer: ResponseWriter, leaf: StreamingRouteNext<'_>) -> Result<(), HttpError> {
   match mws {
     [] => leaf(req, params, writer),
@@ -487,25 +505,31 @@ macro_rules! define_router {
       pub fn new() -> Self {
         Self::default()
       }
+
       pub fn merge(&mut self, other: Self) -> &mut Self {
         self.nest("", other)
       }
+
       pub fn route<F: Fn$fn_ty -> $ret_ty + 'static>(&mut self, method: Method, path: &str, handler: F) -> &mut Self {
         self.root.insert(strip_query(path), RouteMethod::Exact(method), Box::new(handler));
         self
       }
+
       pub fn any<F: Fn$fn_ty -> $ret_ty + 'static>(&mut self, path: &str, handler: F) -> &mut Self {
         self.root.insert(strip_query(path), RouteMethod::Any, Box::new(handler));
         self
       }
+
       pub fn fallback<F: Fn$fn_ty -> $ret_ty + 'static>(&mut self, handler: F) -> &mut Self {
         self.root.fallback = Some(Box::new(handler));
         self
       }
+
       pub fn middleware<M: Fn$mw_fn_ty -> $ret_ty + 'static>(&mut self, mw: M) -> &mut Self {
         self.middlewares.push(Arc::new(mw));
         self
       }
+
       pub fn layer<M: Fn$mw_fn_ty -> $ret_ty + 'static>(&mut self, mw: M) -> &mut Self {
         self.middleware(mw)
       }

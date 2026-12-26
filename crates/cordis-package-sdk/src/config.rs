@@ -39,6 +39,7 @@ impl<'de> ConfigNode<'de> for WireConfigNode<'de> {
       WireConfigValue::Object(entries) => ConfigNodeKind::Object(entries.len()),
     }
   }
+
   #[inline]
   fn array_get(self, index: usize) -> Option<Self> {
     match self.0 {
@@ -46,6 +47,7 @@ impl<'de> ConfigNode<'de> for WireConfigNode<'de> {
       _ => None,
     }
   }
+
   #[inline]
   fn object_get(self, index: usize) -> Option<(&'de str, Self)> {
     match self.0 {
@@ -87,6 +89,7 @@ mod flat_wire {
       Self::Wire(err)
     }
   }
+
   #[cold]
   fn map_wire_err(err: WireCursorError) -> GuestError {
     GuestError::Postcard(match err {
@@ -95,6 +98,7 @@ mod flat_wire {
       WireCursorError::BadUtf8 => PostcardError::DeserializeBadUtf8,
     })
   }
+
   #[cold]
   fn map_inline_err(err: InlineErr) -> GuestError {
     match err {
@@ -103,6 +107,7 @@ mod flat_wire {
       InlineErr::InvalidTag | InlineErr::Overflow => GuestError::ConfigDecode(String::from("invalid wire config discriminant")),
     }
   }
+
   #[inline(always)]
   fn zigzag_i64(zz: u64) -> i64 {
     ((zz >> 1) as i64) ^ (-((zz & 1) as i64))
@@ -187,6 +192,7 @@ mod flat_wire {
       _ => parse_scalar_rare(tag, cursor),
     }
   }
+
   #[inline]
   fn parse_array_inline<'de>(cursor: &mut WireCursor<'de>, arena: &mut InlineArena<'de>, depth: usize) -> Result<Node<'de, u16>, InlineErr> {
     let next = depth + 1;
@@ -202,6 +208,7 @@ mod flat_wire {
     }
     Ok(Node::Array { start: start as u16, len: len as u16 })
   }
+
   #[inline]
   fn parse_object_inline<'de>(cursor: &mut WireCursor<'de>, arena: &mut InlineArena<'de>, depth: usize) -> Result<Node<'de, u16>, InlineErr> {
     let next = depth + 1;
@@ -270,10 +277,12 @@ mod flat_wire {
       fn kind(self) -> ConfigNodeKind<'de> {
         ConfigNodeKind::Object(0)
       }
+
       #[inline(always)]
       fn array_get(self, _: usize) -> Option<Self> {
         None
       }
+
       #[inline(always)]
       fn object_get(self, _: usize) -> Option<(&'de str, Self)> {
         None
