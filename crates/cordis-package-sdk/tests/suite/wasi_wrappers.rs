@@ -745,3 +745,81 @@ fn wasi_http_router_nested_wildcards_head_allow_and_fallback_prefix_params() {
   let s405 = stream_app.handle_buffered(Request::delete("/stream/meta")).expect("405");
   assert_eq!((s405.status_code(), s405.header_value("allow")), (405, Some("GET, HEAD")));
 }
+
+#[test]
+fn wasi_http_incoming_and_outgoing_trailers() {
+  use cordis_package_sdk::wasi_http::{HttpHeaders, IncomingBodyStream, StreamingResponse, StreamingRouter};
+
+  // 1. Incoming trailers: pre-EOF error, EOF resolution, and cached repeated calls
+  let mut expected = HttpHeaders::new();
+  expected.append("x-checksum", "sha256:abc123");
+  expected.append("grpc-status", "0");
+
+  let mut req_stream = IncomingBodyStream::from_request_bytes(b"hello").with_trailers(expected.clone());
+  assert!(matches!(req_stream.trailers(), Err(HttpError::Transport(ref msg)) if msg.contains("EOF")));
+  assert_eq!(req_stream.next_chunk(5).expect("chunk"), Some(b"hello".to_vec()));
+  assert!(matches!(req_stream.trailers(), Err(HttpError::Transport(_))));
+  assert_eq!(req_stream.next_chunk(5).expect("eof"), None);
+  let first = req_stream.trailers().expect("trailers after EOF");
+  let second = req_stream.trailers().expect("cached trailers");
+  assert_eq!(first, Some(expected.clone()));
+  assert_eq!(second, first);
+
+  // 2. StreamingResponse::trailers forwarding
+  let mut streaming_resp = StreamingResponse { status: 200, headers: HttpHeaders::new(), body: IncomingBodyStream::from_response_bytes(b"payload").with_trailers(expected.clone()) };
+  assert!(matches!(streaming_resp.trailers(), Err(HttpError::Transport(_))));
+  assert_eq!(streaming_resp.read_body_to_end(64).expect("read body"), b"payload");
+  assert_eq!(streaming_resp.trailers().expect("response trailers"), Some(expected.clone()));
+  assert_eq!(streaming_resp.trailers().expect("cached response trailers"), Some(expected));
+
+  // 3. Empty trailers (omitted and explicitly empty) and pre-EOF on empty body
+  for mut stream in [IncomingBodyStream::from_request_bytes(b""), IncomingBodyStream::from_response_bytes(b"").with_trailers(HttpHeaders::new())] {
+    assert!(matches!(stream.trailers(), Err(HttpError::Transport(_))));
+    assert_eq!(stream.read_to_end(16).expect("empty read"), Vec::<u8>::new());
+    assert_eq!(stream.trailers().expect("empty trailers"), None);
+    assert_eq!(stream.trailers().expect("cached empty trailers"), None);
+  }
+
+  // 4. Outgoing trailers: valid, empty, suppressed on HEAD, forbidden, and invalid CRLF
+  let mut router = StreamingRouter::new();
+  router
+    .get("/with-trailers", |_, _, w| {
+      let mut out = w.start(200, HttpHeaders::new())?;
+      out.write_str("streamed-body")?;
+      let mut trailers = HttpHeaders::new();
+      trailers.append("x-digest", "deadbeef");
+      out.finish_with_trailers(trailers)
+    })
+    .get("/empty-trailers", |_, _, w| {
+      let mut out = w.start(200, HttpHeaders::new())?;
+      out.write_str("no-trailers")?;
+      out.finish_with_trailers(HttpHeaders::new())
+    })
+    .get("/forbidden-trailer", |_, _, w| {
+      let mut out = w.start(200, HttpHeaders::new())?;
+      out.write_str("bad")?;
+      let mut trailers = HttpHeaders::new();
+      trailers.append("content-length", "3");
+      out.finish_with_trailers(trailers)
+    })
+    .get("/invalid-trailer", |_, _, w| {
+      let out = w.start(200, HttpHeaders::new())?;
+      let mut trailers = HttpHeaders::new();
+      trailers.append("x-bad\r\nname", "val");
+      out.finish_with_trailers(trailers)
+    });
+
+  let ok = router.handle_buffered(Request::get("/with-trailers")).expect("valid outgoing trailers");
+  assert_eq!((ok.status_code(), ok.body_text().unwrap()), (200, "streamed-body"));
+
+  let empty = router.handle_buffered(Request::get("/empty-trailers")).expect("empty outgoing trailers");
+  assert_eq!((empty.status_code(), empty.body_text().unwrap()), (200, "no-trailers"));
+
+  let head = router.handle_buffered(Request::head("/with-trailers")).expect("HEAD suppresses body and trailers");
+  assert_eq!((head.status_code(), head.body_text().unwrap()), (200, ""));
+
+  for req in [Request::get("/forbidden-trailer"), Request::head("/forbidden-trailer"), Request::get("/invalid-trailer")] {
+    let err = router.handle_buffered(req).expect_err("forbidden or invalid trailer must fail");
+    assert!(matches!(err, HttpError::InvalidHeader(_)), "unexpected error: {err:?}");
+  }
+}
