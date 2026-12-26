@@ -297,11 +297,21 @@ impl serde::Serializer for TestSer {
     true
   }
   ser_prim! {
-    serialize_bool(v: bool) => SerNode::Bool(v); serialize_i8(v: i8) => SerNode::I64(i64::from(v)); serialize_i16(v: i16) => SerNode::I64(i64::from(v));
-    serialize_i32(v: i32) => SerNode::I64(i64::from(v)); serialize_i64(v: i64) => SerNode::I64(v); serialize_u8(v: u8) => SerNode::I64(i64::from(v));
-    serialize_u16(v: u16) => SerNode::I64(i64::from(v)); serialize_u32(v: u32) => SerNode::I64(i64::from(v)); serialize_f32(v: f32) => SerNode::F64(f64::from(v));
-    serialize_f64(v: f64) => SerNode::F64(v); serialize_char(v: char) => SerNode::Str(v.to_string()); serialize_str(v: &str) => SerNode::Str(v.to_owned());
-    serialize_none() => SerNode::Null; serialize_unit() => SerNode::Null; serialize_unit_struct(_n: &'static str) => SerNode::Null;
+    serialize_bool(v: bool) => SerNode::Bool(v);
+    serialize_i8(v: i8) => SerNode::I64(i64::from(v));
+    serialize_i16(v: i16) => SerNode::I64(i64::from(v));
+    serialize_i32(v: i32) => SerNode::I64(i64::from(v));
+    serialize_i64(v: i64) => SerNode::I64(v);
+    serialize_u8(v: u8) => SerNode::I64(i64::from(v));
+    serialize_u16(v: u16) => SerNode::I64(i64::from(v));
+    serialize_u32(v: u32) => SerNode::I64(i64::from(v));
+    serialize_f32(v: f32) => SerNode::F64(f64::from(v));
+    serialize_f64(v: f64) => SerNode::F64(v);
+    serialize_char(v: char) => SerNode::Str(v.to_string());
+    serialize_str(v: &str) => SerNode::Str(v.to_owned());
+    serialize_none() => SerNode::Null;
+    serialize_unit() => SerNode::Null;
+    serialize_unit_struct(_n: &'static str) => SerNode::Null;
   }
   fn serialize_u64(self, v: u64) -> Result<SerNode, TestDeErr> {
     i64::try_from(v).map(SerNode::I64).map_err(|_| TestDeErr("u64 overflow".into()))
@@ -330,8 +340,10 @@ impl serde::Serializer for TestSer {
   }
   ser_prim! {
     err
-    serialize_bytes(_: &[u8]) -> SerNode => "bytes"; serialize_map(_: Option<usize>) -> Self::SerializeMap => "map";
-    serialize_tuple(_: usize) -> Self::SerializeTuple => "tuple"; serialize_tuple_struct(_: &'static str, _: usize) -> Self::SerializeTupleStruct => "tuple_struct";
+    serialize_bytes(_: &[u8]) -> SerNode => "bytes";
+    serialize_map(_: Option<usize>) -> Self::SerializeMap => "map";
+    serialize_tuple(_: usize) -> Self::SerializeTuple => "tuple";
+    serialize_tuple_struct(_: &'static str, _: usize) -> Self::SerializeTupleStruct => "tuple_struct";
     serialize_tuple_variant(_: &'static str, _: u32, _: &'static str, _: usize) -> Self::SerializeTupleVariant => "tuple_variant";
   }
 }
