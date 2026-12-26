@@ -1847,3 +1847,79 @@ http_test!(cross_origin_redirect_clears_custom_proxy_and_reevaluates_no_proxy, {
   }
   ctx.fiber().dispose().await.unwrap();
 });
+
+http_test!(https_only_enforces_scheme_before_connecting_and_supports_overrides, {
+  use cordis_http::{HttpResponse, RequestConfig};
+  assert!(!HttpConfig::default().effective_https_only());
+  assert!(HttpConfig::new().https_only(true).effective_https_only());
+  assert!(!HttpConfig::new().https_only(true).merge(&HttpConfig::new().https_only(false)).effective_https_only());
+  assert!(HttpConfig::new().https_only(false).merge(&HttpConfig::new().https_only(true)).effective_https_only());
+  assert!(RequestConfig::new().https_only.is_none());
+  assert_eq!(RequestConfig::new().https_only(true).try_clone().unwrap().https_only, Some(true));
+
+  struct CountingTransport(Arc<AtomicUsize>);
+  impl HttpTransport for CountingTransport {
+    fn fetch(&self, url: Url, _: FetchInit) -> cordis_http::FetchFuture {
+      self.0.fetch_add(1, Ordering::SeqCst);
+      Box::pin(async move {
+        if url.path() == "/downgrade" {
+          let mut r = HttpResponse::empty(302, "Found");
+          r.headers.set("location", "http://downgraded.example/plain");
+          return Ok(r);
+        }
+        Ok(HttpResponse::new(200, "OK", format!("ok:{}", url.scheme())).with_url(url.to_string()))
+      })
+    }
+  }
+
+  let calls = Arc::new(AtomicUsize::new(0));
+  let (ctx, strict) = http_with_transport(HttpConfig::new().https_only(true), Arc::new(CountingTransport(Arc::clone(&calls))));
+  assert_err_code_msg(&strict.get("http://plain.example/a").send().await.unwrap_err(), HttpErrorCode::ConfigError, "https_only");
+  assert_eq!(calls.load(Ordering::SeqCst), 0, "must reject http:// before calling transport");
+  assert_eq!(get_text(&strict, "https://secure.example/a").await, "ok:https");
+  assert_eq!(calls.load(Ordering::SeqCst), 1);
+  // HTTPS -> HTTP redirect downgrade remains blocked
+  assert_err_code(&strict.get("https://secure.example/downgrade").send().await.unwrap_err(), HttpErrorCode::RedirectError);
+  assert_eq!(calls.load(Ordering::SeqCst), 2);
+  // Per-request override disabling https_only works via builder and RequestConfig field
+  assert_eq!(strict.get("http://plain.example/override").https_only(false).send().await.unwrap().text().await.unwrap(), "ok:http");
+  assert_eq!(req_text(&strict, "http://plain.example/field", RequestConfig { https_only: Some(false), ..RequestConfig::default() }).await, "ok:http");
+  assert_eq!(calls.load(Ordering::SeqCst), 4);
+  // Relative URL against http:// base_url is also rejected before connecting
+  let with_http_base = strict.extend(HttpConfig::new().base_url("http://base.example"));
+  assert_err_code_msg(&with_http_base.get("/rel").send().await.unwrap_err(), HttpErrorCode::ConfigError, "https_only");
+  assert_eq!(calls.load(Ordering::SeqCst), 4);
+  ctx.fiber().dispose().await.unwrap();
+
+  // Default client allows http://, per-request https_only(true) rejects before connecting
+  let calls2 = Arc::new(AtomicUsize::new(0));
+  let (ctx2, permissive) = http_with_transport(HttpConfig::default(), Arc::new(CountingTransport(Arc::clone(&calls2))));
+  assert_eq!(get_text(&permissive, "http://plain.example/default").await, "ok:http");
+  assert_eq!(calls2.load(Ordering::SeqCst), 1);
+  assert_err_code_msg(&permissive.get("http://plain.example/req-strict").https_only(true).send().await.unwrap_err(), HttpErrorCode::ConfigError, "https_only");
+  assert_err_code_msg(
+    &permissive.request("http://plain.example/req-field", RequestConfig { https_only: Some(true), ..RequestConfig::default() }).await.unwrap_err(),
+    HttpErrorCode::ConfigError,
+    "https_only",
+  );
+  assert_eq!(calls2.load(Ordering::SeqCst), 1);
+  assert_eq!(permissive.get("https://secure.example/req-strict").https_only(true).send().await.unwrap().text().await.unwrap(), "ok:https");
+  assert_eq!(calls2.load(Ordering::SeqCst), 2);
+  ctx2.fiber().dispose().await.unwrap();
+
+  // Real TCP listener verifies zero connections accepted when https_only rejects http://
+  let plain_srv = spawn_keep_alive_server("should-never-connect").await;
+  let (ctx3, net_strict) = single_worker_http(HttpConfig::new().https_only(true));
+  assert_err_code_msg(&net_strict.get(format!("http://127.0.0.1:{}/probe", plain_srv.addr().port())).send().await.unwrap_err(), HttpErrorCode::ConfigError, "https_only");
+  assert_eq!(plain_srv.accepted_conns(), 0);
+  ctx3.fiber().dispose().await.unwrap();
+
+  #[cfg(feature = "tls")]
+  {
+    let _g = tls_cache_read_guard().await;
+    let tls_srv = spawn_tls_keep_alive_server("tls-https-only-ok").await;
+    let (ctx4, tls_http) = single_worker_http(HttpConfig::new().https_only(true).tls(test_tls_config()));
+    assert_eq!(get_text(&tls_http, &format!("https://localhost:{}/ok", tls_srv.addr().port())).await, "tls-https-only-ok");
+    ctx4.fiber().dispose().await.unwrap();
+  }
+});

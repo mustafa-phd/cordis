@@ -132,6 +132,7 @@ struct HopPolicy {
   max_body: Option<usize>,
   max_ratio: Option<usize>,
   auto_dec: bool,
+  https_only: bool,
 }
 
 struct HopCtx {
@@ -201,6 +202,9 @@ impl Http {
     if req_cfg.allow_loopback {
       req_cfg.config.allow_loopback.get_or_insert(true);
     }
+    if let Some(v) = req_cfg.https_only {
+      req_cfg.config.https_only.get_or_insert(v);
+    }
     let has_fetch_hooks = self.ctx.has_hooks_of::<HttpFetchEvent>();
     let (compiled_ref, ov_cfg, mut base_headers, auto_dec) = if !has_fetch_hooks && let Ok(base) = &self.compiled {
       if req_cfg.config.is_empty() {
@@ -267,6 +271,7 @@ impl Http {
       max_body: eff!(max_body_bytes).map_or(Some(DEFAULT_MAX_BODY_BYTES), |n| (n > 0).then_some(n)),
       max_ratio: eff!(max_decompression_ratio).map_or(Some(DEFAULT_MAX_DECOMPRESSION_RATIO), |n| (n > 0).then_some(n)),
       auto_dec,
+      https_only: eff!(https_only).unwrap_or(false),
     };
     let max_retries = base_compiled.retry_policy.as_ref().filter(|p| p.allows_method(&method) && body.is_replayable()).map_or(0, |p| p.max_retries);
     let active_sig = req_cfg.signal.as_ref();
@@ -374,6 +379,7 @@ impl Http {
           format!("unsupported URL scheme '{}'", cur_url.scheme())
         })
       );
+      ensure!(!p.https_only || cur_url.scheme().eq_ignore_ascii_case("https"), HttpError::config_error(format!("HTTPS required by https_only policy (got scheme '{}')", cur_url.scheme())));
       let (body_backup, mut hop_init) = match &mut init {
         HopState::Owned(i) => {
           let backup = can_follow.then(|| i.body.try_clone_replayable()).flatten();
@@ -546,7 +552,7 @@ impl RequestBuilder<'_> {
       pool_idle_timeout: u64, pool_idle_timeout_duration: Duration, pool_max_idle_per_host: usize,
       redirect: RedirectMode, max_redirects: usize, max_body_bytes: usize, auto_decompress: bool,
       max_decompression_ratio: usize, retry: RetryConfig, proxy: ProxyConfig, tls: HttpTlsConfig,
-      block_private_ips: bool, allow_loopback: bool, signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook
+      block_private_ips: bool, allow_loopback: bool, https_only: bool, signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook
     ];
     two: [header, append_header, param]
   );

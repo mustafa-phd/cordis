@@ -164,6 +164,7 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       ("proxy", proxy.optional(), Some("Outbound proxy configuration")),
       ("block_private_ips", SchemaType::Boolean.optional(), Some("SSRF protection blocking private IP ranges")),
       ("allow_loopback", SchemaType::Boolean.optional(), Some("Permit requests to loopback addresses")),
+      ("https_only", SchemaType::Boolean.optional(), Some("Require HTTPS scheme for all outbound requests")),
       ("redirect", SchemaType::one_of(["follow", "error", "manual"]).optional(), None),
       ("auto_decompress", SchemaType::Boolean.optional(), None),
       ("keep_alive", SchemaType::Boolean.optional(), None),

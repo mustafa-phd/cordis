@@ -105,6 +105,7 @@ pub struct HttpConfig {
   pub proxy: Option<ProxyConfig>,
   pub block_private_ips: Option<bool>,
   pub allow_loopback: Option<bool>,
+  pub https_only: Option<bool>,
 }
 impl fmt::Debug for HttpConfig {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -115,7 +116,7 @@ impl HttpConfig {
   crate::option_setters!(
     timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, redirect: RedirectMode,
     max_redirects: usize, max_body_bytes: usize, auto_decompress: bool, max_decompression_ratio: usize,
-    keep_alive: bool, pool_idle_timeout: u64, pool_max_idle_per_host: usize, retry: RetryConfig, tls: HttpTlsConfig, proxy: ProxyConfig, block_private_ips: bool, allow_loopback: bool,
+    keep_alive: bool, pool_idle_timeout: u64, pool_max_idle_per_host: usize, retry: RetryConfig, tls: HttpTlsConfig, proxy: ProxyConfig, block_private_ips: bool, allow_loopback: bool, https_only: bool,
   );
   header_patch_builders!(headers);
   fwd_methods! {
@@ -124,16 +125,17 @@ impl HttpConfig {
     pub fn with_tls(self, tls: HttpTlsConfig) -> Self => self.tls(tls);
     pub fn with_proxy(self, proxy: ProxyConfig) -> Self => self.proxy(proxy);
     #[inline]
-    pub fn is_empty(&self) -> bool => self.headers.is_empty() && self.base_url.is_none() && self.timeout.is_none() && self.connect_timeout.is_none() && self.headers_timeout.is_none() && self.body_timeout.is_none() && self.redirect.is_none() && self.max_redirects.is_none() && self.max_body_bytes.is_none() && self.auto_decompress.is_none() && self.max_decompression_ratio.is_none() && self.keep_alive.is_none() && self.pool_idle_timeout.is_none() && self.pool_max_idle_per_host.is_none() && self.retry.is_none() && self.tls.is_none() && self.proxy.is_none() && self.block_private_ips.is_none() && self.allow_loopback.is_none();
+    pub fn is_empty(&self) -> bool => self.headers.is_empty() && self.base_url.is_none() && self.timeout.is_none() && self.connect_timeout.is_none() && self.headers_timeout.is_none() && self.body_timeout.is_none() && self.redirect.is_none() && self.max_redirects.is_none() && self.max_body_bytes.is_none() && self.auto_decompress.is_none() && self.max_decompression_ratio.is_none() && self.keep_alive.is_none() && self.pool_idle_timeout.is_none() && self.pool_max_idle_per_host.is_none() && self.retry.is_none() && self.tls.is_none() && self.proxy.is_none() && self.block_private_ips.is_none() && self.allow_loopback.is_none() && self.https_only.is_none();
     pub fn merge_all['a](configs: impl IntoIterator<Item = &'a Self>) -> Self => { let mut it = configs.into_iter().filter(|c| !c.is_empty()); let Some(first) = it.next() else { return Self::default() }; let Some(second) = it.next() else { return first.clone() }; let mut acc = first.merge(second); it.for_each(|c| acc.merge_in_place(c)); acc };
     pub fn effective_keep_alive(&self) -> bool => self.keep_alive.unwrap_or(true);
     pub fn effective_pool_idle_timeout(&self) -> Duration => Duration::from_millis(self.pool_idle_timeout.unwrap_or(DEFAULT_POOL_IDLE_TIMEOUT_MS));
     pub fn effective_pool_max_idle_per_host(&self) -> usize => self.pool_max_idle_per_host.unwrap_or(DEFAULT_POOL_MAX_IDLE_PER_HOST);
     pub fn effective_auto_decompress(&self) -> bool => self.auto_decompress.unwrap_or(true);
+    pub fn effective_https_only(&self) -> bool => self.https_only.unwrap_or(false);
     pub fn effective_max_body_bytes(&self) -> Option<usize> => self.max_body_bytes.map_or(Some(DEFAULT_MAX_BODY_BYTES), |n| (n > 0).then_some(n));
     pub fn effective_max_decompression_ratio(&self) -> Option<usize> => self.max_decompression_ratio.map_or(Some(DEFAULT_MAX_DECOMPRESSION_RATIO), |n| (n > 0).then_some(n));
   }
-  pub(crate) fn merge_in_place(&mut self, ov: &Self) {
+  fn merge_in_place(&mut self, ov: &Self) {
     bail_if!(ov.is_empty());
     if !ov.headers.is_empty() {
       self.headers.extend_from(&ov.headers);
@@ -145,7 +147,7 @@ impl HttpConfig {
       };
     }
     ov_set!(
-      copy: [timeout, connect_timeout, headers_timeout, body_timeout, redirect, max_redirects, max_body_bytes, auto_decompress, max_decompression_ratio, keep_alive, pool_idle_timeout, pool_max_idle_per_host, block_private_ips, allow_loopback];
+      copy: [timeout, connect_timeout, headers_timeout, body_timeout, redirect, max_redirects, max_body_bytes, auto_decompress, max_decompression_ratio, keep_alive, pool_idle_timeout, pool_max_idle_per_host, block_private_ips, allow_loopback, https_only];
       clone: [base_url, tls, proxy]
     );
     if let Some(ref o) = ov.retry {
@@ -168,6 +170,7 @@ pub struct RequestConfig {
   pub redirect: RedirectMode,
   pub block_private_ips: bool,
   pub allow_loopback: bool,
+  pub https_only: Option<bool>,
   pub config: HttpConfig,
   pub params: Vec<(String, String)>,
   pub signal: Option<AbortSignal>,
@@ -190,6 +193,7 @@ impl RequestConfig {
   header_patch_builders!(config.headers);
   fwd_methods! {
     pub fn new() -> Self => Self::default();
+    pub fn https_only(mut self, v: bool) -> Self => { self.https_only = Some(v); self.config.https_only = Some(v); self };
     pub fn base_url(mut self, v: impl Into<String>) -> Self => { self.config.base_url = Some(v.into()); self };
     pub fn method(mut self, m: impl Into<String>) -> Self => { self.method = Some(m.into()); self };
     pub fn param(mut self, k: impl Into<String>, v: impl Into<String>) -> Self => { self.params.push((k.into(), v.into())); self };
@@ -199,7 +203,7 @@ impl RequestConfig {
     pub fn json[T: Serialize + ?Sized](mut self, v: &T) -> Result<Self, HttpError> => { self.body = RequestBody::json(v)?; Ok(self) };
     pub fn form[T: Serialize + ?Sized](mut self, v: &T) -> Result<Self, HttpError> => { self.body = RequestBody::form(v)?; Ok(self) };
     pub fn form_pairs[I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>](mut self, p: I) -> Self => { self.body = RequestBody::form_pairs(p); self };
-    pub fn try_clone(&self) -> Option<Self> => Some(Self { method: self.method.clone(), body: self.body.try_clone_replayable()?, redirect: self.redirect, block_private_ips: self.block_private_ips, allow_loopback: self.allow_loopback, config: self.config.clone(), params: self.params.clone(), signal: self.signal.clone(), pinned_addrs: self.pinned_addrs.clone(), on_redirect: self.on_redirect.clone() });
+    pub fn try_clone(&self) -> Option<Self> => Some(Self { method: self.method.clone(), body: self.body.try_clone_replayable()?, redirect: self.redirect, block_private_ips: self.block_private_ips, allow_loopback: self.allow_loopback, https_only: self.https_only, config: self.config.clone(), params: self.params.clone(), signal: self.signal.clone(), pinned_addrs: self.pinned_addrs.clone(), on_redirect: self.on_redirect.clone() });
     pub fn query[T: Serialize + ?Sized](mut self, v: &T) -> Result<Self, HttpError> => { let qs = serde_urlencoded::to_string(v).map_err(|e| HttpError::config_error(format!("query encode: {e}")))?; self.params.extend(url::form_urlencoded::parse(qs.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned()))); Ok(self) };
   }
 }

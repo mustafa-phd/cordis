@@ -1684,6 +1684,7 @@ async fn fluent_config_builders_timeout_drop_and_connect_codec() {
     .max_body_bytes(1024 * 1024)
     .block_private_ips(true)
     .allow_loopback(true)
+    .https_only(true)
     .auto_decompress(false)
     .max_decompression_ratio(50)
     .proxy(proxy.clone());
@@ -1705,6 +1706,7 @@ async fn fluent_config_builders_timeout_drop_and_connect_codec() {
       max_body_bytes: Some(1024 * 1024),
       block_private_ips: Some(true),
       allow_loopback: Some(true),
+      https_only: Some(true),
       auto_decompress: Some(false),
       max_decompression_ratio: Some(50),
       proxy: Some(proxy.clone()),
@@ -2035,6 +2037,7 @@ fn config_schema_roundtrip_default_populated_and_rejects_phantoms() {
   pop.insert("proxy", ConfigValue::Object(proxy));
   pop.insert("headers", ConfigValue::Object(headers));
   pop.insert("max_decompression_ratio", ConfigValue::Int(0));
+  pop.insert("https_only", ConfigValue::Bool(true));
   assert!(schema.validate(&ConfigValue::Object(pop)).is_ok());
   for (k, v) in [
     ("proxy_agent", ConfigValue::String("http://127.0.0.1:8080".into())),
@@ -2058,6 +2061,7 @@ fn config_schema_roundtrip_default_populated_and_rejects_phantoms() {
       pool_idle_timeout: Some(45_000),
       pool_max_idle_per_host: Some(6),
       max_decompression_ratio: Some(0),
+      https_only: Some(true),
       ..Default::default()
     };
     let fj = serde_json::to_value(&full).unwrap();
@@ -2065,10 +2069,14 @@ fn config_schema_roundtrip_default_populated_and_rejects_phantoms() {
     let rt: HttpConfig = serde_json::from_value(fj).unwrap();
     let rp = rt.proxy.unwrap();
     assert_eq!(
-      (rp.http_proxy.as_deref(), rp.no_proxy.as_deref(), rt.pool_idle_timeout, rt.pool_max_idle_per_host, rt.max_decompression_ratio),
-      (Some("http://127.0.0.1:8080"), Some("localhost,127.0.0.1"), Some(45_000), Some(6), Some(0))
+      (rp.http_proxy.as_deref(), rp.no_proxy.as_deref(), rt.pool_idle_timeout, rt.pool_max_idle_per_host, rt.max_decompression_ratio, rt.https_only),
+      (Some("http://127.0.0.1:8080"), Some("localhost,127.0.0.1"), Some(45_000), Some(6), Some(0), Some(true))
     );
+    let pc_rt: HttpConfig = from_postcard_bytes(&to_postcard_bytes(&full).unwrap()).unwrap();
+    assert_eq!(pc_rt, full);
   }
+  let pc_only = HttpConfig::new().https_only(true);
+  assert_eq!(from_postcard_bytes::<HttpConfig>(&to_postcard_bytes(&pc_only).unwrap()).unwrap().https_only, Some(true));
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
@@ -2278,3 +2286,81 @@ fn decompression_offload_uses_output_expansion_not_only_input_size() {
     ctx.fiber().dispose().await.unwrap();
   });
 }
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+http_test!(zstd_streaming_eof_drains_buffered_output_and_enforces_limits, {
+  use cordis_http::{CompressionEncoding, codec};
+  let p96: Vec<u8> = (0..96 * 1024).map(|i| b"cordis-zstd-eof-"[i % 16]).collect();
+  let p300: Vec<u8> = (0..300 * 1024).map(|i| b"zstd-high-ratio-stream-payload!!"[i % 32]).collect();
+  let z96 = codec::compress_bytes(CompressionEncoding::Zstd, &p96).unwrap();
+  let z300 = codec::compress_bytes(CompressionEncoding::Zstd, &p300).unwrap();
+  assert!(z96.len() < 1024 && z300.len() < 1024, "expected high compression ratio: z96={}, z300={}", z96.len(), z300.len());
+  let trunc_small = z96[..z96.len() / 2].to_vec();
+  let trunc_tail = z300[..z300.len() - 4].to_vec();
+
+  struct ZstdStreamMock {
+    z96: Vec<u8>,
+    z300: Vec<u8>,
+    trunc_small: Vec<u8>,
+    trunc_tail: Vec<u8>,
+  }
+  impl HttpTransport for ZstdStreamMock {
+    fn fetch(&self, url: Url, _: FetchInit) -> FetchFuture {
+      let (data, step) = match url.path() {
+        "/96k-one" => (self.z96.clone(), usize::MAX),
+        "/96k-chunks" => (self.z96.clone(), 16),
+        "/300k-one" => (self.z300.clone(), usize::MAX),
+        "/300k-chunks" => (self.z300.clone(), 16),
+        "/trunc-small" => (self.trunc_small.clone(), 8),
+        "/trunc-tail" => (self.trunc_tail.clone(), 16),
+        _ => (Vec::new(), usize::MAX),
+      };
+      Box::pin(async move {
+        let chunks: Vec<Result<Bytes, HttpError>> = data.chunks(step.max(1)).map(|c| Ok(Bytes::copy_from_slice(c))).collect();
+        let h = HttpHeaders::new().with("content-encoding", "zstd");
+        Ok(HttpResponse::streaming(200, "OK", stream::iter(chunks)).with_url(url.to_string()).with_headers(h))
+      })
+    }
+  }
+  let mock = Arc::new(ZstdStreamMock { z96: z96.clone(), z300: z300.clone(), trunc_small: trunc_small.clone(), trunc_tail: trunc_tail.clone() });
+  let (ctx, http) = http_with_transport(HttpConfig::new().max_decompression_ratio(0), mock);
+  for (path, exp) in [("/96k-one", &p96), ("/96k-chunks", &p96), ("/300k-one", &p300), ("/300k-chunks", &p300)] {
+    assert_eq!(http.get(format!("http://zstd.test{path}")).send().await.unwrap().bytes().await.unwrap().as_ref(), exp.as_slice(), "path={path}");
+  }
+  // Budget enforcement at EOF drain (max_body_bytes exact vs -1, and ratio bomb)
+  assert_eq!(http.get("http://zstd.test/96k-one").max_body_bytes(p96.len()).send().await.unwrap().bytes().await.unwrap().as_ref(), p96.as_slice());
+  assert_err_code(&http.get("http://zstd.test/96k-one").max_body_bytes(p96.len() - 1).send().await.unwrap().bytes().await.unwrap_err(), HttpErrorCode::DecodeError);
+  assert_err_code(&http.get("http://zstd.test/300k-one").max_decompression_ratio(100).send().await.unwrap().bytes().await.unwrap_err(), HttpErrorCode::DecodeError);
+  // Genuinely truncated frames must still fail
+  for path in ["/trunc-small", "/trunc-tail"] {
+    assert_err_code(&http.get(format!("http://zstd.test{path}")).send().await.unwrap().bytes().await.unwrap_err(), HttpErrorCode::DecodeError);
+  }
+  ctx.fiber().dispose().await.unwrap();
+
+  // End-to-end streaming HTTP responses over local TCP with chunked transfer encoding
+  let (z96_s, z300_s, trunc_s) = (z96, z300, trunc_small);
+  let srv = spawn_raw_server(move |mut sock| {
+    let (z96_s, z300_s, trunc_s) = (z96_s.clone(), z300_s.clone(), trunc_s.clone());
+    async move {
+      let mut leftover = Vec::new();
+      if let Some((req_line, _, _)) = read_http_request(&mut sock, &mut leftover).await {
+        let path = request_path(&req_line);
+        let data = match path {
+          "/96k" => &z96_s[..],
+          "/300k" => &z300_s[..],
+          "/trunc" => &trunc_s[..],
+          _ => &[],
+        };
+        let parts: Vec<&[u8]> = data.chunks(16).collect();
+        let wire = http_chunked_encoded("zstd", &parts);
+        let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, &wire).await;
+      }
+    }
+  })
+  .await;
+  let (ctx2, http2) = single_worker_http(HttpConfig::new().base_url(srv.url()).max_decompression_ratio(0));
+  assert_eq!(http2.get("/96k").send().await.unwrap().bytes().await.unwrap().as_ref(), p96.as_slice());
+  assert_eq!(http2.get("/300k").send().await.unwrap().bytes().await.unwrap().as_ref(), p300.as_slice());
+  assert_err_code(&http2.get("/trunc").send().await.unwrap().bytes().await.unwrap_err(), HttpErrorCode::DecodeError);
+  ctx2.fiber().dispose().await.unwrap();
+});
