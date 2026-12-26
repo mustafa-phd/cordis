@@ -3748,3 +3748,277 @@ fn otel_trace_fields_format_pretty_json_and_postcard_roundtrip() {
     assert!(j_unspanned.get("trace_flags").is_none());
   }
 }
+
+#[test]
+fn otel_invalid_span_context_rejected_in_activation_child_and_formatting() {
+  let svc = service_clean();
+  let cap = rec(LoggerLevel::Trace);
+  svc.register_exporter(cap.clone());
+  let log = svc.logger("trace:invalid");
+
+  let invalid_cases = [
+    SpanContext::new([0; 16], [0; 8], 0),
+    SpanContext::new([0; 16], [0; 8], TRACE_FLAG_SAMPLED),
+    SpanContext::new([0; 16], [0xAB; 8], TRACE_FLAG_SAMPLED),
+    SpanContext::new([0xCD; 16], [0; 8], TRACE_FLAG_SAMPLED),
+  ];
+
+  for ctx in invalid_cases {
+    assert!(!ctx.is_valid());
+    let invalid_span = Span::from_context(ctx);
+
+    // 1. Entering an invalid span when no parent is active must not activate any context.
+    invalid_span.in_scope(|| {
+      assert_eq!(Span::current(), None);
+      assert_eq!(SpanContext::current(), None);
+      log.info(vec!["invalid-no-parent".into()]);
+    });
+    assert_eq!(Span::current(), None);
+
+    // 2. Child derivation from an invalid context must produce a valid fresh root context.
+    let derived = ctx.child();
+    assert!(derived.is_valid());
+    assert_ne!(derived.trace_id(), [0; 16]);
+    assert_ne!(derived.span_id(), [0; 8]);
+    assert_ne!(derived.trace_id(), [0xCD; 16], "invalid parent trace_id must not be inherited");
+    let derived_span = invalid_span.child();
+    assert!(derived_span.context().is_valid());
+  }
+
+  // 3. Entering an invalid span inside a valid active parent must preserve the parent across scope & drop.
+  let root = Span::root();
+  root.in_scope(|| {
+    for ctx in invalid_cases {
+      let invalid_span = Span::from_context(ctx);
+      invalid_span.in_scope(|| {
+        assert_eq!(Span::current(), Some(root));
+        assert_eq!(SpanContext::current(), Some(root.context()));
+        log.info(vec!["invalid-nested".into()]);
+      });
+      assert_eq!(Span::current(), Some(root));
+    }
+
+    // Out-of-order guard drop: dropping a no-op invalid guard while a valid child is active must not clear the child.
+    let child = root.child();
+    let invalid_guard = Span::from_context(invalid_cases[1]).enter();
+    let child_guard = child.enter();
+    assert_eq!(Span::current(), Some(child));
+    drop(invalid_guard);
+    assert_eq!(Span::current(), Some(child));
+    log.info(vec!["child-after-invalid-guard-drop".into()]);
+    drop(child_guard);
+    assert_eq!(Span::current(), Some(root));
+  });
+  assert_eq!(Span::current(), None);
+
+  let snap = cap.snapshot();
+  assert_eq!(snap.len(), 9);
+  for m in &snap[0..4] {
+    assert_eq!((m.trace_id, m.span_id, m.trace_flags), (None, None, 0));
+  }
+  for m in &snap[4..8] {
+    assert_eq!((m.trace_id, m.span_id, m.trace_flags), (Some(root.trace_id()), Some(root.span_id()), TRACE_FLAG_SAMPLED));
+  }
+  assert_eq!(snap[8].trace_id, Some(root.trace_id()));
+  assert_ne!(snap[8].span_id, Some(root.span_id()));
+
+  // 4. Direct Message with invalid all-zero / half-zero / mismatched trace fields must not leak into Pretty, JSON, or Postcard.
+  let base_msg = Message {
+    sn: 1,
+    ts: 1_700_000_000_000,
+    name: Arc::from("otel"),
+    kind: LoggerType::Info,
+    level: LoggerLevel::Info.as_u8(),
+    args: vec![LogValue::from("payload")],
+    bindings: Bindings::default(),
+    trace_id: None,
+    span_id: None,
+    trace_flags: 0,
+  };
+  let pretty_opts = FormatOptions { format: OutputFormat::Pretty, timestamps: false, timestamp_format: TimestampFormat::Iso8601, ansi: false };
+  let postcard_opts = FormatOptions { format: OutputFormat::Postcard, ..pretty_opts };
+  let invalid_messages = [
+    Message { trace_id: Some([0; 16]), span_id: Some([0; 8]), trace_flags: TRACE_FLAG_SAMPLED, ..base_msg.clone() },
+    Message { trace_id: Some([0; 16]), span_id: Some([1; 8]), trace_flags: TRACE_FLAG_SAMPLED, ..base_msg.clone() },
+    Message { trace_id: Some([1; 16]), span_id: Some([0; 8]), trace_flags: TRACE_FLAG_SAMPLED, ..base_msg.clone() },
+    Message { trace_id: Some([1; 16]), span_id: None, trace_flags: TRACE_FLAG_SAMPLED, ..base_msg.clone() },
+    Message { trace_id: None, span_id: Some([1; 8]), trace_flags: TRACE_FLAG_SAMPLED, ..base_msg.clone() },
+    Message { trace_id: None, span_id: None, trace_flags: TRACE_FLAG_SAMPLED, ..base_msg.clone() },
+  ];
+  for bad in &invalid_messages {
+    let pretty = String::from_utf8(encode_record(pretty_opts, bad).unwrap()).unwrap();
+    assert_eq!(pretty, "[I] otel payload\n", "invalid span fields leaked into pretty format: {pretty:?}");
+
+    let pc_frame = encode_record(postcard_opts, bad).unwrap();
+    let decoded_frame = Message::from_postcard(&pc_frame[4..]).unwrap();
+    assert_eq!((decoded_frame.trace_id, decoded_frame.span_id, decoded_frame.trace_flags), (None, None, 0));
+
+    let decoded_direct = Message::from_postcard(&bad.to_postcard().unwrap()).unwrap();
+    assert_eq!((decoded_direct.trace_id, decoded_direct.span_id, decoded_direct.trace_flags), (None, None, 0));
+
+    #[cfg(feature = "json")]
+    {
+      let json_opts = FormatOptions { format: OutputFormat::Json, ..pretty_opts };
+      let j: serde_json::Value = serde_json::from_slice(&encode_record(json_opts, bad).unwrap()).unwrap();
+      assert!(j.get("trace_id").is_none(), "invalid trace_id leaked into JSON: {j}");
+      assert!(j.get("span_id").is_none(), "invalid span_id leaked into JSON: {j}");
+      assert!(j.get("trace_flags").is_none(), "invalid trace_flags leaked into JSON: {j}");
+    }
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(flavor = "current_thread")]
+async fn otel_invalid_instrument_preserves_valid_parent_span() {
+  let svc = service_clean();
+  let cap = rec(LoggerLevel::Trace);
+  svc.register_exporter(cap.clone());
+  let log = svc.logger("async:invalid");
+
+  let parent = Span::new([0x11; 16], [0x22; 8], TRACE_FLAG_SAMPLED);
+  let invalid = Span::new([0; 16], [0; 8], TRACE_FLAG_SAMPLED);
+
+  async {
+    log.info(vec!["outer-before".into()]);
+    async {
+      tokio::task::yield_now().await;
+      log.info(vec!["inner-invalid".into()]);
+    }
+    .instrument(invalid)
+    .await;
+    log.info(vec!["outer-after".into()]);
+  }
+  .instrument(parent)
+  .await;
+
+  let snap = cap.snapshot();
+  assert_eq!(snap.len(), 3);
+  for m in &snap {
+    assert_eq!((m.trace_id, m.span_id, m.trace_flags), (Some(parent.trace_id()), Some(parent.span_id()), TRACE_FLAG_SAMPLED));
+  }
+}
+
+#[cfg(feature = "json")]
+#[test]
+fn json_escapes_all_ascii_control_bytes_and_del() {
+  let all_c0: String = (0x00u8..=0x1Fu8).map(char::from).collect();
+  let mut bindings_map = BTreeMap::new();
+  // Cover every SWAR 8-byte lane offset (0..8) plus short remainder (<8 bytes).
+  for lane in 0..8usize {
+    let mut s = "abcdefgh".to_owned();
+    s.replace_range(lane..lane + 1, "\x00");
+    bindings_map.insert(format!("lane{lane}"), LogValue::from(s));
+  }
+  bindings_map.insert("short\x01".into(), LogValue::from("x\x1fy\x7f"));
+  bindings_map.insert("c0_all".into(), LogValue::from(all_c0.clone()));
+
+  let msg = Message {
+    sn: 7,
+    ts: 1_700_000_000_000,
+    name: Arc::from("svc\x00\x07\x1b\x1f\x7fname"),
+    kind: LoggerType::Info,
+    level: LoggerLevel::Info.as_u8(),
+    args: vec![LogValue::from(all_c0.clone()), LogValue::from("del-\x7f-end"), LogValue::from("a\x08b\x09c\x0ad\x0ce\x0df")],
+    bindings: Bindings::from(bindings_map),
+    trace_id: None,
+    span_id: None,
+    trace_flags: 0,
+  };
+
+  let opts = FormatOptions { format: OutputFormat::Json, timestamps: false, timestamp_format: TimestampFormat::Iso8601, ansi: false };
+  let raw_bytes = encode_record(opts, &msg).unwrap();
+  assert_eq!(raw_bytes.last(), Some(&b'\n'));
+  let line_bytes = &raw_bytes[..raw_bytes.len() - 1];
+  assert!(!line_bytes.iter().any(|&b| b < 0x20 || b == 0x7F), "raw JSON line must not contain unescaped ASCII control bytes or DEL: {:?}", String::from_utf8_lossy(line_bytes));
+
+  let line = std::str::from_utf8(line_bytes).unwrap();
+  for code in 0x00u8..=0x1Fu8 {
+    let expected = match code {
+      0x08 => "\\b".to_owned(),
+      0x09 => "\\t".to_owned(),
+      0x0A => "\\n".to_owned(),
+      0x0C => "\\f".to_owned(),
+      0x0D => "\\r".to_owned(),
+      _ => format!("\\u00{code:02x}"),
+    };
+    assert!(line.contains(&expected), "expected escape {expected:?} for byte 0x{code:02x} in JSON: {line}");
+  }
+  assert!(line.contains("\\u007f"), "expected \\u007f escape for DEL in JSON: {line}");
+
+  let parsed: serde_json::Value = serde_json::from_str(line).expect("escaped JSON must parse cleanly");
+  assert_eq!(parsed["name"], "svc\x00\x07\x1b\x1f\x7fname");
+  assert_eq!(parsed["args"][0], all_c0);
+  assert_eq!(parsed["args"][1], "del-\x7f-end");
+  assert_eq!(parsed["args"][2], "a\x08b\x09c\x0ad\x0ce\x0df");
+  assert_eq!(parsed["bindings"]["short\x01"], "x\x1fy\x7f");
+  assert_eq!(parsed["bindings"]["c0_all"], all_c0);
+  for lane in 0..8usize {
+    let mut expected = "abcdefgh".to_owned();
+    expected.replace_range(lane..lane + 1, "\x00");
+    assert_eq!(parsed["bindings"][format!("lane{lane}")], expected);
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_exporter_rotation_never_clobbers_existing_or_concurrent_archives() {
+  let dir = TempDir::new("rot-atomic");
+  let log_path = dir.path().join("svc.log");
+
+  // 1. Pre-populate archive 000001 (regular file) and, on Unix, 000002 (symlink) to verify atomic hard_link skips both without clobbering.
+  let existing_1 = dir.path().join("svc.log.1970-01-02.000001");
+  std::fs::write(&existing_1, "preexisting-archive-1\n").unwrap();
+  #[cfg(unix)]
+  let victim = {
+    let v = dir.path().join("victim.txt");
+    std::fs::write(&v, "victim-intact\n").unwrap();
+    symlink(&v, dir.path().join("svc.log.1970-01-02.000002")).unwrap();
+    v
+  };
+
+  {
+    let exp = file_exp(&log_path, block_cfg(), RotationPolicy::Size(40), None);
+    exp.export(&make_msg(1, DAY_MS + 10, "r", LoggerType::Info, "first-record-padding-0123456789abcdef")).unwrap();
+    exp.export(&make_msg(2, DAY_MS + 20, "r", LoggerType::Info, "second-record-padding-0123456789abcdef")).unwrap();
+    exp.flush();
+  }
+
+  assert_eq!(std::fs::read_to_string(&existing_1).unwrap(), "preexisting-archive-1\n");
+  #[cfg(unix)]
+  assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim-intact\n");
+  let expected_archive = if cfg!(unix) { "svc.log.1970-01-02.000003" } else { "svc.log.1970-01-02.000002" };
+  let rotated = list_rotated(dir.path(), "svc.log.1970-01-02.");
+  assert!(rotated.contains(&expected_archive.to_owned()), "expected {expected_archive} in {rotated:?}");
+  assert!(std::fs::read_to_string(dir.path().join(expected_archive)).unwrap().contains("first-record-padding"));
+
+  // 2. Concurrent rotations from two exporters sharing a log path must not clobber pre-existing or newly archived files.
+  let race_dir = TempDir::new("rot-race");
+  let race_path = race_dir.path().join("race.log");
+  let sentinel = race_dir.path().join("race.log.1970-01-02.000001");
+  std::fs::write(&sentinel, "sentinel-never-clobbered\n").unwrap();
+
+  let e1 = file_exp(&race_path, block_cfg(), RotationPolicy::Size(32), None);
+  let e2 = file_exp(&race_path, block_cfg(), RotationPolicy::Size(32), None);
+  let b = Barrier::new(2);
+  std::thread::scope(|s| {
+    let (b1, b2) = (&b, &b);
+    s.spawn(move || {
+      b1.wait();
+      for i in 0..15u64 {
+        let _ = e1.export(&make_msg(100 + i, DAY_MS + i, "t1", LoggerType::Info, &format!("t1-rec-{i:02}-0123456789abcdef")));
+      }
+      e1.flush();
+    });
+    s.spawn(move || {
+      b2.wait();
+      for i in 0..15u64 {
+        let _ = e2.export(&make_msg(200 + i, DAY_MS + i, "t2", LoggerType::Info, &format!("t2-rec-{i:02}-0123456789abcdef")));
+      }
+      e2.flush();
+    });
+  });
+
+  assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "sentinel-never-clobbered\n");
+  let race_archives = list_rotated(race_dir.path(), "race.log.1970-01-02.");
+  assert!(race_archives.len() > 1, "expected additional rotated archives beyond sentinel, got {race_archives:?}");
+}

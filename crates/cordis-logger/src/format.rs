@@ -280,13 +280,11 @@ fn write_pretty(scratch: &mut EncodeScratch, msg: &Message, timestamps: bool, ti
     out.push(b'=');
     write_val_pretty(out, v);
   });
-  if let Some(tid) = msg.trace_id {
+  if let Some(ctx) = msg.valid_span_context() {
     out.extend_from_slice(b" trace_id=");
-    push_hex_lower(out, &tid);
-  }
-  if let Some(sid) = msg.span_id {
+    push_hex_lower(out, &ctx.trace_id());
     out.extend_from_slice(b" span_id=");
-    push_hex_lower(out, &sid);
+    push_hex_lower(out, &ctx.span_id());
   }
   out.push(b'\n');
 }
@@ -312,11 +310,19 @@ mod json_ser {
   impl serde_json::ser::Formatter for SanitizingJsonFormatter {
     #[inline]
     fn write_string_fragment<W: ?Sized + io::Write>(&mut self, writer: &mut W, fragment: &str) -> io::Result<()> {
-      if fragment.is_ascii() {
-        return writer.write_all(fragment.as_bytes());
+      let bytes = fragment.as_bytes();
+      if fragment.is_ascii() && !bytes.contains(&0x7F) {
+        return writer.write_all(bytes);
       }
-      let (bytes, mut start, mut i) = (fragment.as_bytes(), 0usize, 0usize);
+      let (mut start, mut i) = (0usize, 0usize);
       while i < bytes.len() {
+        if bytes[i] == 0x7F {
+          writer.write_all(&bytes[start..i])?;
+          writer.write_all(b"\\u007f")?;
+          i += 1;
+          start = i;
+          continue;
+        }
         if matches!(bytes[i], 0xC2 | 0xD8 | 0xE2)
           && let Some((cp, width)) = match_utf8_control(bytes, i, false)
         {
@@ -416,19 +422,16 @@ mod json_ser {
       return Err(non_finite_err());
     }
     out.push(b'}');
-    if let Some(tid) = msg.trace_id {
+    if let Some(ctx) = msg.valid_span_context() {
       out.extend_from_slice(b",\"trace_id\":\"");
-      push_hex_lower(out, &tid);
+      push_hex_lower(out, &ctx.trace_id());
+      out.extend_from_slice(b"\",\"span_id\":\"");
+      push_hex_lower(out, &ctx.span_id());
       out.push(b'"');
-    }
-    if let Some(sid) = msg.span_id {
-      out.extend_from_slice(b",\"span_id\":\"");
-      push_hex_lower(out, &sid);
-      out.push(b'"');
-    }
-    if msg.trace_flags != 0 {
-      out.extend_from_slice(b",\"trace_flags\":");
-      push_u64(out, u64::from(msg.trace_flags));
+      if ctx.trace_flags() != 0 {
+        out.extend_from_slice(b",\"trace_flags\":");
+        push_u64(out, u64::from(ctx.trace_flags()));
+      }
     }
     out.extend_from_slice(b"}\n");
     Ok(())
@@ -462,7 +465,14 @@ impl postcard::ser_flavors::Flavor for VecFlavor<'_> {
 fn write_postcard_record(out: &mut Vec<u8>, msg: &Message) -> Result<(), String> {
   let base = out.len();
   out.extend_from_slice(&[0u8; 4]);
-  if let Err(err) = postcard::serialize_with_flavor(msg, VecFlavor(out)) {
+  let res = if msg.has_invalid_trace_fields() {
+    let mut sanitized = msg.clone();
+    (sanitized.trace_id, sanitized.span_id, sanitized.trace_flags) = (None, None, 0);
+    postcard::serialize_with_flavor(&sanitized, VecFlavor(out))
+  } else {
+    postcard::serialize_with_flavor(msg, VecFlavor(out))
+  };
+  if let Err(err) = res {
     out.truncate(base);
     return Err(err.to_string());
   }

@@ -7,6 +7,7 @@ use cordis_integrity::codec::PostcardDecodeError;
 use serde::{Deserialize, Serialize};
 
 use crate::level::LoggerType;
+use crate::trace::SpanContext;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LogValue {
@@ -286,8 +287,23 @@ pub struct Message {
   pub trace_flags: u8,
 }
 impl Message {
+  #[inline]
+  pub(crate) fn valid_span_context(&self) -> Option<SpanContext> {
+    let ctx = SpanContext::new(self.trace_id?, self.span_id?, self.trace_flags);
+    ctx.is_valid().then_some(ctx)
+  }
+  #[inline]
+  pub(crate) fn has_invalid_trace_fields(&self) -> bool {
+    (self.trace_id.is_some() || self.span_id.is_some() || self.trace_flags != 0) && self.valid_span_context().is_none()
+  }
   pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-    cordis_integrity::codec::encode_postcard(self)
+    if self.has_invalid_trace_fields() {
+      let mut sanitized = self.clone();
+      (sanitized.trace_id, sanitized.span_id, sanitized.trace_flags) = (None, None, 0);
+      cordis_integrity::codec::encode_postcard(&sanitized)
+    } else {
+      cordis_integrity::codec::encode_postcard(self)
+    }
   }
   pub fn from_postcard(bytes: &[u8]) -> Result<Self, PostcardDecodeError> {
     cordis_integrity::codec::decode_postcard_bounded(bytes)

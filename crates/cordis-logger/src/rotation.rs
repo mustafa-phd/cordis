@@ -248,7 +248,14 @@ mod file {
       }
       crossed
     }
-    fn next_archive_name(&mut self, archive_bucket: u64) -> io::Result<(String, [u8; 16], u64)> {
+    fn archive_active_file(&mut self, archive_bucket: u64) -> io::Result<Option<(String, [u8; 16], u64)>> {
+      match self.dir.symlink_metadata(&self.file_name) {
+        Ok(m) if m.file_type().is_symlink() => return Err(invalid("symlinked log file")),
+        Ok(m) if !m.is_file() => return Err(invalid("log path is not a regular file")),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+      }
       let same_bucket = self.last_archive_bucket == Some(archive_bucket);
       let (stamp_bytes, stamp_len) =
         if same_bucket { (self.last_stamp_bytes, self.last_stamp_len) } else { utc_stamp_bytes(self.cadence, archive_bucket).ok_or_else(|| invalid("invalid archive date"))? };
@@ -257,20 +264,44 @@ mod file {
       let (mut seq, mut scanned) = (if same_bucket { next_seq(self.seq)? } else { 1 }, false);
       let mut cand = format!("{}.{stamp}.", self.file_name_str);
       let prefix_len = cand.len();
+      let advance_seq = |dir: &CapDir, base: &str, stamp_bytes: &[u8; 16], seq: u64, scanned: &mut bool| -> io::Result<u64> {
+        if !*scanned {
+          *scanned = true;
+          let max_seq = scan_archives(dir, base)?.into_iter().filter(|((d, _, _), _)| d == stamp_bytes).map(|((_, s, _), _)| s).max().unwrap_or(seq);
+          next_seq(max_seq.max(seq))
+        } else {
+          next_seq(seq)
+        }
+      };
       loop {
         cand.truncate(prefix_len);
         let _ = write!(cand, "{seq:06}");
-        match self.dir.symlink_metadata(&cand) {
-          Err(e) if e.kind() == io::ErrorKind::NotFound => {
+        match self.dir.hard_link(&self.file_name, &self.dir, &cand) {
+          Ok(()) => {
+            if self.dir.symlink_metadata(&cand).is_ok_and(|m| m.file_type().is_symlink() || !m.is_file()) {
+              let _ = self.dir.remove_file(&cand);
+              return Err(invalid("symlinked log file"));
+            }
+            if let Err(e) = self.dir.remove_file(&self.file_name)
+              && e.kind() != io::ErrorKind::NotFound
+            {
+              let _ = self.dir.remove_file(&cand);
+              return Err(e);
+            }
             (self.last_archive_bucket, self.last_stamp_bytes, self.last_stamp_len, self.seq) = (Some(archive_bucket), stamp_bytes, stamp_len, seq);
-            return Ok((cand, stamp_bytes, seq));
+            return Ok(Some((cand, stamp_bytes, seq)));
           }
-          Ok(_) if !scanned => {
-            scanned = true;
-            let max_seq = scan_archives(&self.dir, &self.file_name_str)?.into_iter().filter(|((d, _, _), _)| d == &stamp_bytes).map(|((_, s, _), _)| s).max().unwrap_or(seq);
-            seq = next_seq(max_seq.max(seq))?;
-          }
-          Ok(_) => seq = next_seq(seq)?,
+          Err(e) if e.kind() == io::ErrorKind::AlreadyExists => seq = advance_seq(&self.dir, &self.file_name_str, &stamp_bytes, seq, &mut scanned)?,
+          Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+          Err(e) if e.kind() == io::ErrorKind::Unsupported => match self.dir.symlink_metadata(&cand) {
+            Err(me) if me.kind() == io::ErrorKind::NotFound => {
+              self.dir.rename(&self.file_name, &self.dir, &cand)?;
+              (self.last_archive_bucket, self.last_stamp_bytes, self.last_stamp_len, self.seq) = (Some(archive_bucket), stamp_bytes, stamp_len, seq);
+              return Ok(Some((cand, stamp_bytes, seq)));
+            }
+            Ok(_) => seq = advance_seq(&self.dir, &self.file_name_str, &stamp_bytes, seq, &mut scanned)?,
+            Err(me) => return Err(me),
+          },
           Err(e) => return Err(e),
         }
       }
@@ -296,24 +327,16 @@ mod file {
       if let Some(mut f) = self.file.take() {
         f.flush()?;
       }
-      match self.dir.symlink_metadata(&self.file_name) {
-        Ok(m) if m.file_type().is_symlink() => return Err(invalid("symlinked log file")),
-        Ok(m) if !m.is_file() => return Err(invalid("log path is not a regular file")),
-        Ok(_) => {
-          let (target, stamp_bytes, seq) = self.next_archive_name(archive_bucket)?;
-          self.dir.rename(&self.file_name, &self.dir, &target)?;
-          if let Some(archives) = self.archives.as_mut() {
-            let entry = (stamp_bytes, seq, OsString::from(target));
-            let pos = if archives.back().is_none_or(|last| (last.0, last.1) <= (entry.0, entry.1)) {
-              archives.len()
-            } else {
-              archives.iter().position(|cur| (cur.0, cur.1) > (entry.0, entry.1)).unwrap_or(archives.len())
-            };
-            archives.insert(pos, entry);
-          }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+      if let Some((target, stamp_bytes, seq)) = self.archive_active_file(archive_bucket)?
+        && let Some(archives) = self.archives.as_mut()
+      {
+        let entry = (stamp_bytes, seq, OsString::from(target));
+        let pos = if archives.back().is_none_or(|last| (last.0, last.1) <= (entry.0, entry.1)) {
+          archives.len()
+        } else {
+          archives.iter().position(|cur| (cur.0, cur.1) > (entry.0, entry.1)).unwrap_or(archives.len())
+        };
+        archives.insert(pos, entry);
       }
       self.open_in_dir(Some(next_bucket))
     }
