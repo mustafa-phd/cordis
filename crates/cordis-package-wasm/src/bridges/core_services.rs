@@ -1,4 +1,4 @@
-use super::{decode_postcard_str, decode_rpc_borrowed, encode_rpc_bounded, encode_rpc_opt_bytes_bounded};
+use super::{decode_postcard_single_str_bounded, decode_rpc_borrowed, encode_rpc_bounded, encode_rpc_opt_bytes_bounded};
 use crate::WasmRpcService;
 use crate::wire::services::logger::LogEntry as LogRpcRequest;
 use crate::wire::services::variables::VariableListKeysResponse;
@@ -7,20 +7,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 pub use crate::stores::VariablesStore;
-
-#[inline]
-fn decode_single_key_req(payload: &[u8], max_bytes: usize) -> Result<&str, String> {
-  if payload.len() > max_bytes {
-    return Err(crate::wire::codec::GuestError::PayloadTooLarge { size: payload.len(), limit: max_bytes }.to_string());
-  }
-  if let Some((s, tail)) = decode_postcard_str(payload) {
-    if tail.is_empty() {
-      return Ok(s);
-    }
-    return Err(crate::wire::codec::GuestError::TrailingBytes { remaining: tail.len() }.to_string());
-  }
-  Err(crate::wire::codec::GuestError::Postcard(postcard::Error::DeserializeBadEncoding).to_string())
-}
 
 pub fn logger_rpc_service_with_sink<F>(sink: F) -> WasmRpcService
 where
@@ -57,7 +43,7 @@ where
     let max_bytes = caller.max_payload_bytes();
     match method {
       "get" => {
-        let key = decode_single_key_req(payload, max_bytes)?;
+        let key = decode_postcard_single_str_bounded(payload, max_bytes)?;
         caller.check_env_key(key)?;
         let allowed = if use_linear { sorted_keys.iter().any(|k| k.len() == key.len() && k == key) } else { allow.contains(key) };
         if !allowed {
@@ -81,7 +67,7 @@ pub fn variables_rpc_service(store: VariablesStore) -> WasmRpcService {
     let max_bytes = caller.max_payload_bytes();
     match method {
       "get" => {
-        let key = decode_single_key_req(payload, max_bytes)?;
+        let key = decode_postcard_single_str_bounded(payload, max_bytes)?;
         caller.check_variable(key)?;
         let value = store.get(caller, key);
         encode_rpc_opt_bytes_bounded(value.as_deref().map(str::as_bytes), max_bytes)
