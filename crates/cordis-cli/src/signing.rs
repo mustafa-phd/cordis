@@ -186,35 +186,39 @@ pub fn run_sign_wasm(o: &SignWasmOptions) -> Result<SignWasmOutput, String> {
   write_file_atomic(&sp, &encode_wasm_envelope(&env).map_err(|e| e.to_string())?, "signature")?;
   Ok(SignWasmOutput { wasm_path: wp, signature_path: sp, digest: env.body.artifact_digest, signer_key_id: env.key_id, plugin_name: pname })
 }
-pub fn run_sign_ledger(o: &SignLedgerOptions) -> Result<SignLedgerOutput, String> {
-  let (lp, sk_path) = (PathBuf::from(&o.ledger_path), Path::new(&o.secret_key_path));
-  validate_secret_key_permissions(sk_path)?;
-  let raw = read_bounded_bytes(&lp, MAX_LEDGER_FILE_BYTES).map_err(|e| format!("read ledger: {e}"))?;
+pub fn run_sign_ledger_at(ledger_path: &Path, secret_key_path: &Path, out_path: Option<&Path>) -> Result<SignLedgerOutput, String> {
+  validate_secret_key_permissions(secret_key_path)?;
+  let raw = read_bounded_bytes(ledger_path, MAX_LEDGER_FILE_BYTES).map_err(|e| format!("read ledger: {e}"))?;
   let ledger = IntegrityLedger::from_postcard_verified(&raw).map_err(|e| format!("invalid ledger: {e}"))?;
-  let cp = ledger.sign_checkpoint(&load_secret_key(sk_path)?).map_err(|e| format!("sign checkpoint: {e}"))?;
-  let sp = o.out_path.as_deref().map_or_else(|| PathBuf::from(format!("{}.sig", lp.display())), PathBuf::from);
+  let cp = ledger.sign_checkpoint(&load_secret_key(secret_key_path)?).map_err(|e| format!("sign checkpoint: {e}"))?;
+  let sp = out_path.map_or_else(|| LedgerCheckpoint::sidecar_path_for(ledger_path), Path::to_path_buf);
   write_file_atomic(&sp, &cp.to_postcard().map_err(|e| e.to_string())?, "checkpoint")?;
-  Ok(SignLedgerOutput { ledger_path: lp, signature_path: sp, entry_count: cp.entry_count, head_hash: cp.head_hash, signer_key_id: cp.key_id })
+  Ok(SignLedgerOutput { ledger_path: ledger_path.to_path_buf(), signature_path: sp, entry_count: cp.entry_count, head_hash: cp.head_hash, signer_key_id: cp.key_id })
 }
-pub fn run_verify_ledger(o: &VerifyLedgerOptions) -> Result<VerifyLedgerOutput, String> {
-  let lp = PathBuf::from(&o.ledger_path);
-  let raw = read_bounded_bytes(&lp, MAX_LEDGER_FILE_BYTES).map_err(|e| format!("read ledger: {e}"))?;
+pub fn run_sign_ledger(o: &SignLedgerOptions) -> Result<SignLedgerOutput, String> {
+  run_sign_ledger_at(Path::new(&o.ledger_path), Path::new(&o.secret_key_path), o.out_path.as_deref().map(Path::new))
+}
+pub fn run_verify_ledger_at(ledger_path: &Path, sig_path: Option<&Path>, trust_keys: &[String]) -> Result<VerifyLedgerOutput, String> {
+  let raw = read_bounded_bytes(ledger_path, MAX_LEDGER_FILE_BYTES).map_err(|e| format!("read ledger: {e}"))?;
   let ledger = IntegrityLedger::from_postcard_verified(&raw).map_err(|e| format!("invalid ledger: {e}"))?;
   let (entry_count, head_hash) = (ledger.total_count(), ledger.head());
-  if o.sig_path.is_none() && o.trust_keys.is_empty() {
-    return Ok(VerifyLedgerOutput { ledger_path: lp, signature_path: None, entry_count, head_hash, signer_key_id: None });
+  if sig_path.is_none() && trust_keys.is_empty() {
+    return Ok(VerifyLedgerOutput { ledger_path: ledger_path.to_path_buf(), signature_path: None, entry_count, head_hash, signer_key_id: None });
   }
-  ensure(!(o.trust_keys.is_empty()), || "missing required `--trust-key <path>` to verify ledger checkpoint".to_owned())?;
-  let sp = o.sig_path.as_deref().map_or_else(|| LedgerCheckpoint::sidecar_path_for(&lp), PathBuf::from);
+  ensure(!(trust_keys.is_empty()), || "missing required `--trust-key <path>` to verify ledger checkpoint".to_owned())?;
+  let sp = sig_path.map_or_else(|| LedgerCheckpoint::sidecar_path_for(ledger_path), Path::to_path_buf);
   let cp = LedgerCheckpoint::from_postcard(&read_bounded_bytes(&sp, MAX_SIGNATURE_FILE_BYTES).map_err(|e| format!("read checkpoint: {e}"))?).map_err(|e| format!("invalid checkpoint: {e}"))?;
-  let store = load_trust_store_from_paths(&o.trust_keys, None)?;
+  let store = load_trust_store_from_paths(trust_keys, None)?;
   let now_unix_secs = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| "system clock precedes UNIX epoch".to_owned())?.as_secs();
   let policy = cordis_integrity::VerifyPolicy::with_trust_store(&store).at(now_unix_secs);
   ledger.verify_checkpoint(&cp, &policy).map_err(|e| match e {
     cordis_integrity::IntegrityError::UntrustedKey(id) => format!("checkpoint signed by untrusted key {id}"),
     other => format!("verify checkpoint failed: {other}"),
   })?;
-  Ok(VerifyLedgerOutput { ledger_path: lp, signature_path: Some(sp), entry_count, head_hash, signer_key_id: Some(cp.key_id) })
+  Ok(VerifyLedgerOutput { ledger_path: ledger_path.to_path_buf(), signature_path: Some(sp), entry_count, head_hash, signer_key_id: Some(cp.key_id) })
+}
+pub fn run_verify_ledger(o: &VerifyLedgerOptions) -> Result<VerifyLedgerOutput, String> {
+  run_verify_ledger_at(Path::new(&o.ledger_path), o.sig_path.as_deref().map(Path::new), &o.trust_keys)
 }
 priv_enums! { #[derive(Debug)] pub(crate) enum WasmSigVerifyError { MissingSignature(String), InvalidSignatureEnvelope(String), SignatureIo(String), VerificationFailed(String) } }
 priv_structs! { pub(crate) struct VerifiedWasmSig { pub(crate) signature_path: PathBuf, pub(crate) envelope: cordis_package_wasm::WasmSignedEnvelope } }

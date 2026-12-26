@@ -13,6 +13,7 @@ macro_rules! pub_enums {
     $($(#[$m])* pub enum $name $(<$($lt),*>)? { $($body)* })*
   };
 }
+#[cfg(all(any(feature = "runtime", feature = "builder", feature = "hmr"), not(target_arch = "wasm32")))]
 macro_rules! priv_enums {
   ($($(#[$m:meta])* $vis:vis enum $name:ident $(<$($lt:lifetime),*>)? { $($body:tt)* })*) => {
     $($(#[$m])* $vis enum $name $(<$($lt),*>)? { $($body)* })*
@@ -73,6 +74,7 @@ macro_rules! consts {
 macro_rules! fns {
   ($($item:item)*) => { $($item)* };
 }
+#[cfg(all(any(feature = "runtime", feature = "builder", feature = "hmr"), not(target_arch = "wasm32")))]
 macro_rules! ref_getters {
   ($($(#[$m:meta])* $fn:ident -> $ty:ty : |$s:ident| $body:expr);* $(;)?) => {
     $($(#[$m])* pub fn $fn(&self) -> $ty { let $s = self; $body })*

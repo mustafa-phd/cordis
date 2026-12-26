@@ -546,3 +546,27 @@ fn keygen_atomic_write_refuses_symlinks_and_existing_without_force() {
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "do-not-overwrite");
   }
 }
+#[cfg(unix)]
+#[test]
+fn sign_and_verify_ledger_round_trip_at_non_utf8_unix_path_without_out_or_sig() {
+  use cordis_cli::{run_sign_ledger_at, run_verify_ledger_at};
+  use std::ffi::OsString;
+  use std::os::unix::ffi::{OsStrExt, OsStringExt};
+  let dir = TestProject::new("non-utf8-ledger-sidecar");
+  let kg = gen_key(&dir, "cp", KeygenRole::Checkpoint, None, true).unwrap();
+  let ts = kg.trust_store_path.as_ref().unwrap();
+  let mut ledger = IntegrityLedger::new();
+  ledger.append("boot", blake3_hash(b"non-utf8-entry")).unwrap();
+  let non_utf8_name = OsString::from_vec(b"audit-\xff\xfe.ledger".to_vec());
+  let ledger_path = dir.path().join(&non_utf8_name);
+  std::fs::write(&ledger_path, ledger.to_postcard().unwrap()).unwrap();
+  let signed = run_sign_ledger_at(&ledger_path, &kg.secret_key_path, None).unwrap();
+  let mut expected_sig_bytes = ledger_path.as_os_str().as_bytes().to_vec();
+  expected_sig_bytes.extend_from_slice(b".sig");
+  assert_eq!(signed.signature_path.as_os_str().as_bytes(), expected_sig_bytes.as_slice());
+  assert!(signed.signature_path.is_file(), "default sidecar must be created at exact raw OsString bytes + .sig");
+  let verified = run_verify_ledger_at(&ledger_path, None, &[ps(ts)]).unwrap();
+  assert_eq!(verified.signature_path.as_deref(), Some(signed.signature_path.as_path()));
+  assert_eq!(verified.signer_key_id, Some(kg.key_id));
+  assert_eq!(verified.entry_count, 1);
+}
