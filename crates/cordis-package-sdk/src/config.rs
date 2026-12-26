@@ -192,15 +192,20 @@ mod flat_wire {
       _ => parse_scalar_rare(tag, cursor),
     }
   }
-
   #[inline]
   fn parse_array_inline<'de>(cursor: &mut WireCursor<'de>, arena: &mut InlineArena<'de>, depth: usize) -> Result<Node<'de, u16>, InlineErr> {
     let next = depth + 1;
-    bail_if!(next > MAX_CONFIG_DECODE_DEPTH, Err(InlineErr::Overflow));
+    if next > MAX_CONFIG_DECODE_DEPTH {
+      return Err(InlineErr::Overflow);
+    }
     let len = cursor.read_varint_usize()?;
-    bail_if!(len > cursor.remaining_len(), Err(InlineErr::Wire(WireCursorError::UnexpectedEnd)));
+    if len > cursor.remaining_len() {
+      return Err(InlineErr::Wire(WireCursorError::UnexpectedEnd));
+    }
     let (start, end) = (arena.array_len, arena.array_len + len);
-    bail_if!(end > INLINE_ARRAY_SLOTS, Err(InlineErr::Overflow));
+    if end > INLINE_ARRAY_SLOTS {
+      return Err(InlineErr::Overflow);
+    }
     arena.array_len = end;
     for i in start..end {
       let ctag = cursor.read_u8()?;
@@ -212,11 +217,17 @@ mod flat_wire {
   #[inline]
   fn parse_object_inline<'de>(cursor: &mut WireCursor<'de>, arena: &mut InlineArena<'de>, depth: usize) -> Result<Node<'de, u16>, InlineErr> {
     let next = depth + 1;
-    bail_if!(next > MAX_CONFIG_DECODE_DEPTH, Err(InlineErr::Overflow));
+    if next > MAX_CONFIG_DECODE_DEPTH {
+      return Err(InlineErr::Overflow);
+    }
     let len = cursor.read_varint_usize()?;
-    bail_if!(len > cursor.remaining_len() / 2, Err(InlineErr::Wire(WireCursorError::UnexpectedEnd)));
+    if len > cursor.remaining_len() / 2 {
+      return Err(InlineErr::Wire(WireCursorError::UnexpectedEnd));
+    }
     let (start, end) = (arena.object_len, arena.object_len + len);
-    bail_if!(end > INLINE_OBJECT_SLOTS, Err(InlineErr::Overflow));
+    if end > INLINE_OBJECT_SLOTS {
+      return Err(InlineErr::Overflow);
+    }
     arena.object_len = end;
     for i in start..end {
       let key = cursor.read_str()?;
@@ -235,11 +246,15 @@ mod flat_wire {
       5 | 6 => {
         let is_obj = tag == 6;
         let next_wire = wire_depth + if is_obj { 3 } else { 2 };
-        bail_if!(next_wire > DEFAULT_MAX_WIRE_DEPTH, Err(GuestError::DepthExceeded { max: DEFAULT_MAX_WIRE_DEPTH }));
+        if next_wire > DEFAULT_MAX_WIRE_DEPTH {
+          return Err(GuestError::DepthExceeded { max: DEFAULT_MAX_WIRE_DEPTH });
+        }
         let next_cfg = cfg_depth + 1;
         arena.max_seen_depth = arena.max_seen_depth.max(next_cfg);
         let len = cursor.read_varint_usize().map_err(map_wire_err)?;
-        bail_if!(len > cursor.remaining_len() / if is_obj { 2 } else { 1 }, Err(GuestError::Postcard(PostcardError::DeserializeUnexpectedEnd)));
+        if len > cursor.remaining_len() / if is_obj { 2 } else { 1 } {
+          return Err(GuestError::Postcard(PostcardError::DeserializeUnexpectedEnd));
+        }
         if is_obj {
           let start = arena.object_entries.len();
           arena.object_entries.resize(start + len, ("", Node::Null));
@@ -265,8 +280,12 @@ mod flat_wire {
     let mut cursor = WireCursor::new(bytes);
     let mut arena = HeapArena { array_items: Vec::new(), object_entries: Vec::new(), max_seen_depth: 0 };
     let root = parse_node_heap(&mut cursor, &mut arena, 0, 0)?;
-    bail_if!(!cursor.is_empty(), Err(GuestError::TrailingBytes { remaining: cursor.remaining_len() }));
-    bail_if!(arena.max_seen_depth > MAX_CONFIG_DECODE_DEPTH, Err(GuestError::DepthExceeded { max: MAX_CONFIG_DECODE_DEPTH }));
+    if !cursor.is_empty() {
+      return Err(GuestError::TrailingBytes { remaining: cursor.remaining_len() });
+    }
+    if arena.max_seen_depth > MAX_CONFIG_DECODE_DEPTH {
+      return Err(GuestError::DepthExceeded { max: MAX_CONFIG_DECODE_DEPTH });
+    }
     deserialize_config_node(ArenaNode { arena: &arena, node: &root }, FLAT_OPTS).map_err(map_cfg_err)
   }
   pub(crate) fn decode_empty_object<T: DeserializeOwned>() -> Result<T, GuestError> {
@@ -291,7 +310,9 @@ mod flat_wire {
     deserialize_config_node(EmptyObj, FLAT_OPTS).map_err(map_cfg_err)
   }
   pub(crate) fn decode_wire_config_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, GuestError> {
-    bail_if!(bytes.len() > DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Err(GuestError::PayloadTooLarge { size: bytes.len(), limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES }));
+    if bytes.len() > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
+      return Err(GuestError::PayloadTooLarge { size: bytes.len(), limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES });
+    }
     let mut cursor = WireCursor::new(bytes);
     let mut arena = InlineArena { array_items: [Node::Null; INLINE_ARRAY_SLOTS], object_entries: [("", Node::Null); INLINE_OBJECT_SLOTS], array_len: 0, object_len: 0 };
     let root_tag = cursor.read_u8().map_err(map_wire_err)?;
@@ -300,7 +321,9 @@ mod flat_wire {
       Err(InlineErr::Overflow) => return decode_wire_config_bytes_heap(bytes),
       Err(err) => return Err(map_inline_err(err)),
     };
-    bail_if!(!cursor.is_empty(), Err(GuestError::TrailingBytes { remaining: cursor.remaining_len() }));
+    if !cursor.is_empty() {
+      return Err(GuestError::TrailingBytes { remaining: cursor.remaining_len() });
+    }
     deserialize_config_node(ArenaNode { arena: &arena, node: &root }, FLAT_OPTS).map_err(map_cfg_err)
   }
 }

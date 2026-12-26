@@ -50,7 +50,9 @@ fn write_header_vec(out: &mut Vec<u8>, level: LogLevel, target: &str, message: &
 
 fn log_borrowed(level: LogLevel, target: &str, message: &str, defaults: &[(String, String)]) -> Result<(), String> {
   let total = header_size(target, message, defaults, defaults.len());
-  bail_if!(total > DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Err(payload_too_large(total)));
+  if total > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
+    return Err(payload_too_large(total));
+  }
   if total <= 256 {
     let mut buf = [0u8; 256];
     let mut pos = 0;
@@ -68,9 +70,13 @@ fn log_with_extra<I: Iterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(
   let Some(total) = defaults.len().checked_add(extra_len) else {
     return Err(payload_too_large(usize::MAX));
   };
-  bail_if!(total >= DEFAULT_MAX_WIRE_PAYLOAD_BYTES / 2, Err(payload_too_large(total.saturating_mul(2))));
+  if total >= DEFAULT_MAX_WIRE_PAYLOAD_BYTES / 2 {
+    return Err(payload_too_large(total.saturating_mul(2)));
+  }
   let hdr = header_size(target, message, defaults, total);
-  bail_if!(hdr > DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Err(payload_too_large(hdr)));
+  if hdr > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
+    return Err(payload_too_large(hdr));
+  }
   let mut stack = [0u8; 256];
   let mut pos = 0usize;
   let mut heap: Option<Vec<u8>> = if hdr <= 256 {
@@ -84,12 +90,16 @@ fn log_with_extra<I: Iterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(
   let mut count = 0usize;
   for (k, v) in iter {
     count += 1;
-    bail_if!(count > extra_len, Err(String::from("fields iterator exceeded size_hint")));
+    if count > extra_len {
+      return Err(String::from("fields iterator exceeded size_hint"));
+    }
     let (kb, vb) = (k.as_ref().as_bytes(), v.as_ref().as_bytes());
     let need = lp_len(kb.len()).saturating_add(lp_len(vb.len()));
     if let Some(ref mut buf) = heap {
       let next = buf.len().saturating_add(need);
-      bail_if!(next > DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Err(payload_too_large(next)));
+      if next > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
+        return Err(payload_too_large(next));
+      }
       write_len_prefixed_bytes(buf, kb);
       write_len_prefixed_bytes(buf, vb);
     } else if pos + need <= 256 {
@@ -97,7 +107,9 @@ fn log_with_extra<I: Iterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(
       write_lp_slice(&mut stack, &mut pos, vb);
     } else {
       let next = pos.saturating_add(need);
-      bail_if!(next > DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Err(payload_too_large(next)));
+      if next > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
+        return Err(payload_too_large(next));
+      }
       let mut buf = Vec::with_capacity(next.max(512));
       buf.extend_from_slice(&stack[..pos]);
       write_len_prefixed_bytes(&mut buf, kb);
@@ -105,7 +117,9 @@ fn log_with_extra<I: Iterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(
       heap = Some(buf);
     }
   }
-  bail_if!(count != extra_len, Err(String::from("fields iterator shorter than size_hint")));
+  if count != extra_len {
+    return Err(String::from("fields iterator shorter than size_hint"));
+  }
   let frame = heap.as_deref().unwrap_or(&stack[..pos]);
   call_raw(SERVICE_LOGGER, "log", frame).map(|_| ())
 }
@@ -178,7 +192,9 @@ impl Logger {
         let max_extra = (DEFAULT_MAX_WIRE_PAYLOAD_BYTES / 2).saturating_sub(self.fields.len());
         let mut extra = Vec::new();
         for item in iter {
-          bail_if!(extra.len() >= max_extra, Err(payload_too_large(DEFAULT_MAX_WIRE_PAYLOAD_BYTES + 1)));
+          if extra.len() >= max_extra {
+            return Err(payload_too_large(DEFAULT_MAX_WIRE_PAYLOAD_BYTES + 1));
+          }
           extra.push(item);
         }
         let extra_len = extra.len();

@@ -230,8 +230,12 @@ pub mod server {
   #[inline]
   fn read_pairs(cursor: &mut WireCursor<'_>) -> Result<Vec<(String, String)>, String> {
     let len = cursor.read_varint_usize().map_err(wire_err)?;
-    bail_if!(len == 0, Ok(Vec::new()));
-    bail_if!(len > cursor.remaining_len() / 2, Err(wire_err(WireCursorError::UnexpectedEnd)));
+    if len == 0 {
+      return Ok(Vec::new());
+    }
+    if len > cursor.remaining_len() / 2 {
+      return Err(wire_err(WireCursorError::UnexpectedEnd));
+    }
     let mut out = Vec::with_capacity(len);
     for _ in 0..len {
       out.push((String::from(cursor.read_str().map_err(wire_err)?), String::from(cursor.read_str().map_err(wire_err)?)));
@@ -239,7 +243,9 @@ pub mod server {
     Ok(out)
   }
   fn decode_http_request(bytes: &[u8]) -> Result<HttpRequestEnvelope, String> {
-    bail_if!(bytes.len() > DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Err(payload_too_large(bytes.len())));
+    if bytes.len() > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
+      return Err(payload_too_large(bytes.len()));
+    }
     let mut cursor = WireCursor::new(bytes);
     let method = String::from(cursor.read_str().map_err(wire_err)?);
     let url = String::from(cursor.read_str().map_err(wire_err)?);
@@ -247,13 +253,17 @@ pub mod server {
     let query = read_pairs(&mut cursor)?;
     let headers = read_pairs(&mut cursor)?;
     let params_len = cursor.read_varint_usize().map_err(wire_err)?;
-    bail_if!(params_len > cursor.remaining_len() / 2, Err(wire_err(WireCursorError::UnexpectedEnd)));
+    if params_len > cursor.remaining_len() / 2 {
+      return Err(wire_err(WireCursorError::UnexpectedEnd));
+    }
     let mut params = BTreeMap::new();
     for _ in 0..params_len {
       params.insert(String::from(cursor.read_str().map_err(wire_err)?), String::from(cursor.read_str().map_err(wire_err)?));
     }
     let body = cursor.read_len_bytes().map_err(wire_err)?.to_vec();
-    bail_if!(!cursor.is_empty(), Err(GuestError::TrailingBytes { remaining: cursor.remaining_len() }.to_string()));
+    if !cursor.is_empty() {
+      return Err(GuestError::TrailingBytes { remaining: cursor.remaining_len() }.to_string());
+    }
     Ok(HttpRequestEnvelope { method, url, path, query, headers, params, body })
   }
   fn encode_http_response(resp: &HttpResponseEnvelope) -> Result<Vec<u8>, String> {
@@ -262,7 +272,9 @@ pub mod server {
       .saturating_add(varint_u64_len(resp.headers.len() as u64))
       .saturating_add(resp.headers.iter().fold(0usize, |a, (k, v)| a.saturating_add(lp_len(k.len())).saturating_add(lp_len(v.len()))))
       .saturating_add(lp_len(resp.body.len()));
-    bail_if!(exact > DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Err(payload_too_large(exact)));
+    if exact > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
+      return Err(payload_too_large(exact));
+    }
     if exact <= 256 {
       let mut buf = [0u8; 256];
       let mut pos = 0;
