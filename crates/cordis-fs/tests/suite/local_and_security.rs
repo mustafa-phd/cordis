@@ -2580,6 +2580,81 @@ async fn local_walk_sort_inline_stat_and_same_file_system() {
   }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn confined_single_file_resolve_and_open_propagates_permission_denied() {
+  use std::os::unix::fs::PermissionsExt as _;
+
+  let dir = TestDir::new("single-file-open-eacces");
+  let secret = dir.write("unreadable.txt", "secret-body");
+  std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+  let file_url = dir.url("unreadable.txt");
+  let confined = confined_local_fs(&file_url, FsPermissionSet::READ);
+
+  // Only enforce when the OS actually denies opening 0o000 (non-root user).
+  if std::fs::File::open(&secret).is_err() {
+    for follow in [true, false] {
+      let res = confined.resolve_and_open_batch(std::slice::from_ref(&file_url), StatOptions { follow }, 1024).await.unwrap();
+      assert_eq!(res.len(), 1);
+      let err = res[0].as_ref().err().expect("unreadable single-file confined open must not succeed with empty body");
+      assert_eq!(err.code, FsErrorCode::PermissionDenied, "follow={follow}: expected PermissionDenied, got {err:?}");
+    }
+  }
+
+  // Restore permissions so TestDir cleanup succeeds cleanly.
+  std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+  // A FIFO confined as a single-file root under follow=true still yields OpenedBody::None non-blockingly.
+  let fifo = dir.join("pipe.fifo");
+  create_fifo(&fifo);
+  let fifo_url = dir.url("pipe.fifo");
+  let confined_fifo = confined_local_fs(&fifo_url, FsPermissionSet::READ);
+  let res = tokio::time::timeout(Duration::from_secs(2), confined_fifo.resolve_and_open_batch(std::slice::from_ref(&fifo_url), StatOptions { follow: true }, 1024))
+    .await
+    .expect("resolve_and_open_batch hung on fifo")
+    .unwrap();
+  let ok = res[0].as_ref().expect("fifo resolve_and_open should return metadata with None body");
+  assert_eq!(ok.stats.entry_type, EntryType::Other);
+  assert!(matches!(ok.body, cordis_fs::OpenedBody::None));
+}
+
+#[tokio::test]
+async fn local_open_if_match_with_create_on_missing_file_does_not_leak_empty_file() {
+  use cordis_fs::OpenOptions;
+
+  let dir = TestDir::new("open-if-match-no-leak");
+  let unconf = local_fs();
+  let conf = confined_local_fs(&dir.url(""), FsPermissionSet::ALL);
+
+  for (label, fs) in [("unconfined", &unconf), ("confined", &conf)] {
+    for (idx, opts) in [
+      OpenOptions::new().write(true).create(true).if_match("stale-ver"),
+      OpenOptions::new().read(true).write(true).create(true).truncate(true).if_match("stale-ver"),
+      OpenOptions::new().append(true).create(true).if_match("stale-ver"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+      let rel = format!("{label}_missing_{idx}.txt");
+      let path = dir.join(&rel);
+      let url = dir.url(&rel);
+      let err = fs.open(&url, opts).await.expect_err("if_match + create on missing file must fail");
+      assert_eq!(err.code, FsErrorCode::VersionMismatch, "{label}[{idx}]: expected VersionMismatch, got {err:?}");
+      assert!(!path.exists(), "{label}[{idx}]: must not leak a zero-byte file on disk");
+    }
+
+    // Matching version on an existing file with create=true still succeeds.
+    let existing_rel = format!("{label}_existing.txt");
+    dir.write(&existing_rel, "hello");
+    let existing_url = dir.url(&existing_rel);
+    let ver = fs.stat(&existing_url).await.unwrap().version.expect("version");
+    let h = fs.open(&existing_url, OpenOptions::new().read(true).write(true).create(true).if_match(ver)).await.unwrap();
+    assert_eq!(h.read_at(0, 16).await.unwrap(), b"hello");
+    h.close().await.unwrap();
+  }
+}
+
 #[tokio::test]
 async fn confined_root_cache_invalidation_and_concurrent_multi_root_hits() {
   let base = TestDir::new("conf-cache-inval");

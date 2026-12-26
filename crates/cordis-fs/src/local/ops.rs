@@ -889,8 +889,9 @@ pub(super) fn resolve_and_open_with_root(
       match dir.open_with(name, &SafeOpenOptions::read_only().to_cap_options(!fl)) {
         Ok(f) => read_opened_file(f.into_std(), canonical, inline_limit, true),
         Err(err) => {
-          let meta_res = if fl { dir.metadata(name) } else { dir.symlink_metadata(name) };
-          if let Ok(m) = meta_res {
+          if !is_escape_err(&err)
+            && let Ok(m) = if fl { dir.metadata(name) } else { dir.symlink_metadata(name) }
+          {
             let stats = cap_to_stats(&m);
             if stats.entry_type != EntryType::File {
               return Ok(ResolveAndOpenResult { url: canonical, stats, body: OpenedBody::None });
