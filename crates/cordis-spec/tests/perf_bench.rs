@@ -76,6 +76,7 @@ fn make_obj_val(n: usize, skip_odd: bool) -> ConfigValue {
   ConfigValue::object(entries)
 }
 
+#[cfg(feature = "json-schema-import")]
 fn make_json_schema_with_refs() -> ConfigValue {
   let mut defs = Vec::new();
   for i in 0..16 {
@@ -342,10 +343,13 @@ fn run_perf_benchmarks() {
   });
 
   // 19-20: JSON Schema import & emission
-  let json_schema_doc = make_json_schema_with_refs();
-  bench("schema_from_json_schema_refs", 5_000, || {
-    black_box(SchemaType::from_json_schema(black_box(&json_schema_doc))).unwrap();
-  });
+  #[cfg(feature = "json-schema-import")]
+  {
+    let json_schema_doc = make_json_schema_with_refs();
+    bench("schema_from_json_schema_refs", 5_000, || {
+      black_box(SchemaType::from_json_schema(black_box(&json_schema_doc))).unwrap();
+    });
+  }
   bench("schema_to_json_schema_rich", 5_000, || {
     black_box(rich_schema.to_json_schema(Some("Rich"), Some("Benchmark schema")));
   });
