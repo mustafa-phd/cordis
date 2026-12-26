@@ -11,6 +11,8 @@ mod common_temp_dir;
 mod common;
 
 #[cfg(not(target_arch = "wasm32"))]
+mod arch_pass;
+#[cfg(not(target_arch = "wasm32"))]
 mod compression_and_streaming;
 #[cfg(not(target_arch = "wasm32"))]
 mod extractors_and_routing;

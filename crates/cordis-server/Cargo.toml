@@ -23,7 +23,7 @@ json = ["dep:serde_json"]
 bytes = { workspace = true }
 cordis-core = { path = "../cordis-core" }
 cordis-http = { path = "../cordis-http", default-features = false }
-cordis-integrity = { path = "../cordis-integrity", default-features = false }
+cordis-integrity = { path = "../cordis-integrity", default-features = false, features = ["hash"] }
 cordis-spec = { path = "../cordis-spec" }
 cordis-ssr = { path = "../cordis-ssr", optional = true }
 futures-util = { workspace = true }

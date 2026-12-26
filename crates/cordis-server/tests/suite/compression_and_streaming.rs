@@ -541,10 +541,12 @@ fn single_thread_reactor_offloads_4kib_batches_and_32kib_eof_flush() {
     let done_coop = Arc::clone(&done);
     let coop_task = tokio::spawn(async move {
       let mut ticks = 0usize;
+      const MAX_TICKS: usize = 500_000;
       timed(
         async {
           while !done_coop.load(Ordering::Relaxed) {
             ticks += 1;
+            assert!(ticks < MAX_TICKS, "cooperative yield loop exceeded {MAX_TICKS} ticks without completion");
             tokio::task::yield_now().await;
           }
         },
@@ -629,8 +631,8 @@ fn single_thread_reactor_offloads_4kib_batches_and_32kib_eof_flush() {
       let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
       let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
       let blocker = tokio::task::spawn_blocking(move || {
-        let _ = entered_tx.send(());
-        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        entered_tx.send(()).expect("notify blocking pool entry");
+        release_rx.recv_timeout(Duration::from_secs(5)).expect("blocking pool release signal");
       });
       timed(entered_rx, "blocking pool occupier did not start").await.unwrap();
 

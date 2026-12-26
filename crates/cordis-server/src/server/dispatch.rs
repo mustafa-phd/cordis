@@ -53,7 +53,12 @@ fn format_req_id(id: u64, buf: &mut [u8; 20]) -> &[u8] {
 impl_delegators! {
   pub(super) fn early_response(status: u16, body: &'static [u8], close_hdr: bool) -> HttpResponseData => { let (mut r, native) = early_response_native(status, body, close_hdr); if let Some(nb) = native { r.body = nb.into_finalized(None); } r };
   pub(super) fn check_early_reject_native(state: &ServerState, hbytes: usize) -> Option<(HttpResponseData, Option<NativeBody>)> => if state.closing.load(Ordering::Acquire) && state.config.return_503_on_closing { Some(early_response_native(503, b"Service Unavailable", true)) } else if state.config.max_header_bytes > 0 && hbytes > state.config.max_header_bytes { Some(early_response_native(431, b"Request Header Fields Too Large", true)) } else { None };
-  fn single_content_length(headers: &Headers) -> Option<u64> => { let mut it = headers.get_all_iter("content-length"); it.next().filter(|_| it.next().is_none())?.parse::<u64>().ok() };
+  pub(super) fn single_content_length(headers: &Headers) -> Option<u64> => { let mut it = headers.get_all_iter("content-length"); it.next().filter(|_| it.next().is_none())?.parse::<u64>().ok() };
+  fn apply_route_request_overrides(req: &Request, state: &ServerState, options: &RouteOptions) => {
+    req.set_body_limit(options.body_limit.unwrap_or(state.config.body_limit));
+    #[cfg(feature = "compression")]
+    req.set_request_decompression(options.request_decompression);
+  };
   fn req_timeout_err() -> ServerError => HttpError::new(408, Some("Request Timeout")).into();
   fn noop_next() -> RouteNext => { static NOOP: LazyLock<RouteNext> = LazyLock::new(|| Arc::new(|| Box::pin(async { Ok(None) }))); Arc::clone(&NOOP) };
   fn route_bailed(state: &ServerState, req: Request, route: &Arc<RouteDescriptor>) -> bool => state.ctx.bail::<ServerRouteCheckEvent, bool>(&ServerRouteCheckPayload { req, route: Arc::clone(route) }).ok() == Some(Some(true));
@@ -84,7 +89,7 @@ pub(super) async fn execute_http_pipeline_native(state: &Arc<ServerState>, snap:
     if !req.headers().is_empty()
       && let Some(existing) = req.headers().get_ntex_joined(h)
     {
-      ntex::http::header::HeaderValue::from_bytes(cordis_http::sanitize_header_value(&existing).as_bytes()).ok()
+      crate::http::sanitized_header_value(&existing)
     } else {
       let mut buf = [0u8; 20];
       ntex::http::header::HeaderValue::from_bytes(format_req_id(state.next_req_id.fetch_add(1, Ordering::Relaxed), &mut buf)).ok()
@@ -352,9 +357,7 @@ async fn run_fallbacks(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &
     if has_route_check && route_bailed(state, req.clone(), &entry.0) {
       continue;
     }
-    req.set_body_limit(entry.0.options.body_limit.unwrap_or(state.config.body_limit));
-    #[cfg(feature = "compression")]
-    req.set_request_decompression(entry.0.options.request_decompression);
+    apply_route_request_overrides(req, state, &entry.0.options);
     res.status(404);
     if let Some(data) = with_route_timeout(entry.0.options.timeout_ms, dl, (entry.1)(req.clone(), res.clone(), noop_next())).await? {
       res.apply_data(data);
@@ -423,13 +426,11 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchS
         None => req.clone(),
         Some(p) => req.with_params(p),
       };
-      req.set_body_limit(entry.0.options.body_limit.unwrap_or(state.config.body_limit));
-      #[cfg(feature = "compression")]
-      req.set_request_decompression(entry.0.options.request_decompression);
       if has_route_check && route_bailed(state, req.clone(), &entry.0) {
         all_bailed = true;
         None
       } else {
+        apply_route_request_overrides(&req, state, &entry.0.options);
         req.set_matched_route(&entry.0);
         invoke_route_entry(state, entry, req, res, noop_next(), dl).await?
       }
@@ -545,15 +546,13 @@ fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
   Box::pin(async move {
     let Some((_, entry, params)) = ctx.3.get(idx) else { return Ok(None) };
     let (state, res, dl) = (&ctx.0, &ctx.2, &ctx.4);
-    ctx.1.set_body_limit(entry.0.options.body_limit.unwrap_or(state.config.body_limit));
-    #[cfg(feature = "compression")]
-    ctx.1.set_request_decompression(entry.0.options.request_decompression);
     if state.ctx.has_hooks_of::<ServerRouteCheckEvent>() {
       let check_req = params.as_ref().map_or_else(|| ctx.1.clone(), |p| ctx.1.with_step(Some(Arc::clone(p)), None));
       if route_bailed(state, check_req, &entry.0) {
         return run_chain(ctx, idx + 1).await;
       }
     }
+    apply_route_request_overrides(&ctx.1, state, &entry.0.options);
     let next: RouteNext = if idx + 1 >= ctx.3.len() {
       noop_next()
     } else {

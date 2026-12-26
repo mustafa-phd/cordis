@@ -343,7 +343,7 @@ fn encoding_index(enc: crate::protocol::CompressionEncoding) -> usize {
   }
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "compression", feature = "static-files")))]
 #[inline(always)]
 fn encoding_token_index(k: &str) -> Option<usize> {
   match k.as_bytes() {
@@ -360,6 +360,20 @@ fn encoding_token_index(k: &str) -> Option<usize> {
       _ => None,
     },
   }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "compression", feature = "static-files")))]
+#[inline]
+fn score_known_encodings(header: &str) -> ([Option<u16>; 4], u16) {
+  let (mut scores, mut wc) = ([None::<u16>; 4], 0u16);
+  for (k, q) in parse_accept_encoding_items(header) {
+    if k == "*" {
+      wc = wc.max(q);
+    } else if let Some(idx) = encoding_token_index(k) {
+      scores[idx] = Some(scores[idx].map_or(q, |m| m.max(q)));
+    }
+  }
+  (scores, wc)
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
@@ -386,14 +400,7 @@ pub(super) fn negotiate_compression_encoding(header: Option<&str>, offered: &[cr
     }
     return None;
   }
-  let (mut scores, mut wc) = ([None::<u16>; 4], 0u16);
-  for (k, q) in parse_accept_encoding_items(raw) {
-    if k == "*" {
-      wc = wc.max(q);
-    } else if let Some(idx) = encoding_token_index(k) {
-      scores[idx] = Some(scores[idx].map_or(q, |m| m.max(q)));
-    }
-  }
+  let (scores, wc) = score_known_encodings(raw);
   let mut best: Option<(CompressionEncoding, u16)> = None;
   for &enc in offered {
     let q = scores[encoding_index(enc)].unwrap_or(wc);
@@ -405,30 +412,8 @@ pub(super) fn negotiate_compression_encoding(header: Option<&str>, offered: &[cr
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
-fn score_encodings(header: &str, targets: &[&str], scores: &mut [Option<u16>]) -> u16 {
-  #[inline]
-  fn norm(e: &str) -> &str {
-    if e.len() == 6 && e.eq_ignore_ascii_case("x-gzip") { "gzip" } else { e }
-  }
-  let mut wc = 0u16;
-  for (k, q) in parse_accept_encoding_items(header) {
-    let k = norm(k);
-    if k == "*" {
-      wc = wc.max(q);
-    } else {
-      for (slot, &t) in scores.iter_mut().zip(targets) {
-        if k.len() == t.len() && k.eq_ignore_ascii_case(t) {
-          *slot = Some(slot.map_or(q, |m| m.max(q)));
-        }
-      }
-    }
-  }
-  wc
-}
-
-#[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
 pub(crate) fn encoding_q_triple(header: &str, a: &str, b: &str, c: &str) -> (u16, u16, u16) {
-  let mut scores = [None; 3];
-  let wc = score_encodings(header, &[a, b, c], &mut scores);
-  (scores[0].unwrap_or(wc), scores[1].unwrap_or(wc), scores[2].unwrap_or(wc))
+  let (scores, wc) = score_known_encodings(header);
+  let q = |tok: &str| encoding_token_index(tok).and_then(|i| scores[i]).unwrap_or(wc);
+  (q(a), q(b), q(c))
 }

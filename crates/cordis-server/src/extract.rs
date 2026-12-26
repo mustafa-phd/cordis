@@ -134,60 +134,26 @@ macro_rules! impl_arc_wrapper {
 }
 impl_arc_wrapper!(State, Extension);
 
-impl<T: DeserializeOwned> FromRequestParts for Path<T> {
-  #[inline]
-  fn from_request_parts(req: &Request) -> Res<Self> {
-    req.params_as().map(Self)
-  }
+macro_rules! impl_from_request_parts {
+  ($($(#[$m:meta])* impl[$($g:tt)*] $ty:ty => |$req:ident| $body:expr;)*) => {
+    $(
+      $(#[$m])*
+      impl<$($g)*> FromRequestParts for $ty {
+        #[inline]
+        fn from_request_parts($req: &Request) -> Res<Self> { $body }
+      }
+    )*
+  };
 }
-
-impl<T: DeserializeOwned> FromRequestParts for Query<T> {
-  #[inline]
-  fn from_request_parts(req: &Request) -> Res<Self> {
-    req.query_as().map(Self)
-  }
-}
-
-impl<T: Send + Sync + 'static> FromRequestParts for State<T> {
-  #[inline]
-  fn from_request_parts(req: &Request) -> Res<Self> {
-    req.state::<T>().map(Self).ok_or_else(|| ServerError::internal(format!("missing application state: {}", std::any::type_name::<T>())))
-  }
-}
-
-impl<T: Send + Sync + 'static> FromRequestParts for Extension<T> {
-  #[inline]
-  fn from_request_parts(req: &Request) -> Res<Self> {
-    req.ext::<T>().map(Self).ok_or_else(|| ServerError::internal(format!("missing request extension: {}", std::any::type_name::<T>())))
-  }
-}
-
-impl FromRequestParts for Headers {
-  #[inline]
-  fn from_request_parts(req: &Request) -> Res<Self> {
-    Ok(req.headers().clone())
-  }
-}
-
-impl FromRequestParts for MatchedPath {
-  #[inline]
-  fn from_request_parts(req: &Request) -> Res<Self> {
-    req.matched_route_descriptor().map(Self).ok_or_else(|| ServerError::internal("missing matched route path"))
-  }
-}
-
-impl<T: FromRequestParts> FromRequestParts for Option<T> {
-  #[inline]
-  fn from_request_parts(req: &Request) -> Res<Self> {
-    Ok(T::from_request_parts(req).ok())
-  }
-}
-
-impl<T: FromRequestParts> FromRequestParts for Result<T, ServerError> {
-  #[inline]
-  fn from_request_parts(req: &Request) -> Res<Self> {
-    Ok(T::from_request_parts(req))
-  }
+impl_from_request_parts! {
+  impl[T: DeserializeOwned] Path<T> => |req| req.params_as().map(Self);
+  impl[T: DeserializeOwned] Query<T> => |req| req.query_as().map(Self);
+  impl[T: Send + Sync + 'static] State<T> => |req| req.state::<T>().map(Self).ok_or_else(|| ServerError::internal(format!("missing application state: {}", std::any::type_name::<T>())));
+  impl[T: Send + Sync + 'static] Extension<T> => |req| req.ext::<T>().map(Self).ok_or_else(|| ServerError::internal(format!("missing request extension: {}", std::any::type_name::<T>())));
+  impl[] Headers => |req| Ok(req.headers().clone());
+  impl[] MatchedPath => |req| req.matched_route_descriptor().map(Self).ok_or_else(|| ServerError::internal("missing matched route path"));
+  impl[T: FromRequestParts] Option<T> => |req| Ok(T::from_request_parts(req).ok());
+  impl[T: FromRequestParts] Result<T, ServerError> => |req| Ok(T::from_request_parts(req));
 }
 
 impl<T: FromRequestParts + Send> FromRequest for T {
@@ -204,40 +170,24 @@ impl FromRequest for Request {
   }
 }
 
-impl FromRequest for Bytes {
-  #[inline]
-  async fn from_request(req: Request) -> Res<Self> {
-    req.body_bytes().await
-  }
+macro_rules! impl_from_request_async {
+  ($($(#[$m:meta])* impl[$($g:tt)*] $ty:ty => |$req:ident| $body:expr;)*) => {
+    $(
+      $(#[$m])*
+      impl<$($g)*> FromRequest for $ty {
+        #[inline]
+        async fn from_request($req: Request) -> Res<Self> { $body }
+      }
+    )*
+  };
 }
-
-impl FromRequest for String {
-  #[inline]
-  async fn from_request(req: Request) -> Res<Self> {
-    req.text().await
-  }
-}
-
-impl<T: DeserializeOwned + Send> FromRequest for Form<T> {
-  #[inline]
-  async fn from_request(req: Request) -> Res<Self> {
-    req.form_as().await.map(Self)
-  }
-}
-
-impl<T: DeserializeOwned + Send> FromRequest for Postcard<T> {
-  #[inline]
-  async fn from_request(req: Request) -> Res<Self> {
-    req.postcard().await.map(Self)
-  }
-}
-
-#[cfg(feature = "json")]
-impl<T: DeserializeOwned + Send> FromRequest for Json<T> {
-  #[inline]
-  async fn from_request(req: Request) -> Res<Self> {
-    req.json().await.map(Self)
-  }
+impl_from_request_async! {
+  impl[] Bytes => |req| req.body_bytes().await;
+  impl[] String => |req| req.text().await;
+  impl[T: DeserializeOwned + Send] Form<T> => |req| req.form_as().await.map(Self);
+  impl[T: DeserializeOwned + Send] Postcard<T> => |req| req.postcard().await.map(Self);
+  #[cfg(feature = "json")]
+  impl[T: DeserializeOwned + Send] Json<T> => |req| req.json().await.map(Self);
 }
 
 /// Zero-cost monomorphized handler trait supporting 0 to 8 typed extractors.

@@ -592,16 +592,20 @@ impl Request {
         return map.get(name).map(String::as_str);
       }
       for header in self.inner.headers.get_all_iter("cookie") {
-        for part in header.split(';') {
-          if let Some((k, v)) = part.split_once('=')
-            && http::trim_http_ows(k) == name
-          {
-            return Some(http::trim_http_ows(v).trim_matches('"'));
+        for (k, v) in http::cookie::iter_cookie_pairs(header) {
+          if k == name {
+            return Some(v);
           }
         }
       }
       None
     };
+    /// Reads and verifies a signed cookie against `ring`, returning the verified value and whether a fallback key matched.
+    pub fn signed_cookie_verified(&self, name: &str, ring: &http::cookie::CookieKeyRing) -> Option<http::cookie::VerifiedCookie<'_>> => {
+      http::cookie::verify_cookie_value(name, self.cookie(name)?, ring)
+    };
+    /// Reads and verifies a signed cookie against `ring`, returning the verified plaintext value.
+    pub fn signed_cookie(&self, name: &str, ring: &http::cookie::CookieKeyRing) -> Option<&str> => self.signed_cookie_verified(name, ring).map(|v| v.value);
     fn effective_body_limit(&self) -> Option<usize> => { let n = self.inner.body_limit.load(Ordering::Acquire); (n > 0).then_some(n) };
     fn take_body(&self) -> IncomingBody => std::mem::replace(&mut *lock(&self.inner.body), IncomingBody::Consumed);
     pub fn query(&self) -> &[(String, String)] => if self.inner.path_len == self.inner.url.len() { &[] } else { self.lazy().query.get_or_init(|| url::form_urlencoded::parse(&self.inner.url.as_bytes()[self.inner.path_len + 1..]).into_owned().collect()) };
@@ -707,8 +711,9 @@ impl Request {
   }
   pub async fn stream(&self) -> Res<BoxByteStream> {
     #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-    if let Some(out) = self.decompressed_body().await? {
-      return if out.is_empty() { Ok(Box::pin(stream::empty())) } else { Ok(Box::pin(stream::once(std::future::ready(Ok(out))))) };
+    if let Some((layers, max_ratio)) = self.resolve_content_encodings()? {
+      let raw = self.raw_stream().await?;
+      return decompress_stream_layers(raw, layers, self.effective_body_limit(), max_ratio).await;
     }
     self.raw_stream().await
   }
@@ -756,33 +761,90 @@ impl RouteParams {
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+fn map_decompress_err(e: cordis_http::HttpError) -> ServerError {
+  let msg = e.message();
+  if msg.contains("exceeded max_body_bytes") || msg.contains("exceeded safety ratio") { payload_too_large() } else { ServerError::bad_request(e.to_string()).with_code("INVALID_CONTENT_ENCODING") }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 async fn decompress_layers(raw: Bytes, layers: Vec<CompressionEncoding>, lim: Option<usize>, max_ratio: usize) -> Res<Bytes> {
   const DECOMPRESS_OFFLOAD_THRESHOLD: usize = 8 * 1024;
+  const INLINE_DECOMPRESS_OUTPUT_BUDGET: usize = 64 * 1024;
   let wire_len = raw.len();
   let ratio_cap = (max_ratio > 0).then(|| wire_len.max(1).saturating_mul(max_ratio).max(64 * 1024));
   let effective_max = match (lim, ratio_cap) {
     (Some(m), Some(rc)) => Some(m.min(rc)),
     (a, b) => a.or(b),
   };
-  let offload = layers.len() > 1 || wire_len >= DECOMPRESS_OFFLOAD_THRESHOLD;
+  let mut offload = layers.len() > 1 || wire_len >= DECOMPRESS_OFFLOAD_THRESHOLD;
+  if !offload {
+    let inline_cap = effective_max.map_or(INLINE_DECOMPRESS_OUTPUT_BUDGET, |m| m.min(INLINE_DECOMPRESS_OUTPUT_BUDGET));
+    match cordis_http::codec::decompress_bytes(layers[0], raw.as_ref(), Some(inline_cap), None) {
+      Ok(buf) => return Ok(Bytes::from(buf)),
+      Err(e) if e.message().contains("exceeded max_body_bytes") && effective_max.is_none_or(|m| m > inline_cap) => {
+        offload = true;
+      }
+      Err(e) => return Err(map_decompress_err(e)),
+    }
+  }
   let run = move || -> Res<Bytes> {
     let mut buf: Vec<u8> = Vec::new();
     let mut first = true;
     for &enc in layers.iter().rev() {
       let input = if first { raw.as_ref() } else { buf.as_slice() };
       first = false;
-      buf = cordis_http::codec::decompress_bytes(enc, input, effective_max, None).map_err(|e| {
-        let msg = e.message();
-        if msg.contains("exceeded max_body_bytes") || msg.contains("exceeded safety ratio") {
-          payload_too_large()
-        } else {
-          ServerError::bad_request(e.to_string()).with_code("INVALID_CONTENT_ENCODING")
-        }
-      })?;
+      buf = cordis_http::codec::decompress_bytes(enc, input, effective_max, None).map_err(map_decompress_err)?;
     }
     Ok(Bytes::from(buf))
   };
   if offload && let Ok(handle) = tokio::runtime::Handle::try_current() { handle.spawn_blocking(run).await.map_err(|e| ServerError::internal(format!("decompress task failed: {e}")))? } else { run() }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+struct StreamDecompressTransport;
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+impl cordis_http::HttpTransport for StreamDecompressTransport {
+  fn fetch(&self, _url: url::Url, init: cordis_http::FetchInit) -> cordis_http::FetchFuture {
+    let ce = init.headers.get("x-ce").unwrap_or_default().to_owned();
+    let st = init.body.take_stream().unwrap_or_else(|| Box::pin(stream::empty()));
+    let resp = cordis_http::HttpResponse::streaming(200, "OK", st).with_header("content-encoding", ce);
+    Box::pin(std::future::ready(Ok(resp)))
+  }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+async fn decompress_stream_layers(raw: BoxByteStream, layers: Vec<CompressionEncoding>, lim: Option<usize>, max_ratio: usize) -> Res<BoxByteStream> {
+  static DECOMPRESS_HTTP: LazyLock<cordis_http::Http> = LazyLock::new(|| {
+    let ctx = cordis_core::Context::new();
+    let cfg = cordis_http::HttpConfig::new().auto_decompress(true).block_private_ips(false).allow_loopback(true);
+    cordis_http::Http::register_with_transport(&ctx, cfg, Arc::new(StreamDecompressTransport)).expect("register internal stream decompress transport")
+  });
+  let upstream_err: Arc<Mutex<Option<ServerError>>> = Arc::new(Mutex::new(None));
+  let mut cur: cordis_http::BoxByteStream = Box::pin(raw.map({
+    let upstream_err = Arc::clone(&upstream_err);
+    move |item| {
+      item.map_err(|e| {
+        *lock(&upstream_err) = Some(e);
+        cordis_http::HttpError::decode_error("upstream request body error")
+      })
+    }
+  }));
+  for group in layers.rchunks(4) {
+    let ce = group.iter().map(|e| e.as_str()).collect::<Vec<_>>().join(", ");
+    let req_cfg = cordis_http::RequestConfig::new()
+      .method("POST")
+      .max_body_bytes(lim.unwrap_or(0))
+      .max_decompression_ratio(max_ratio)
+      .auto_decompress(true)
+      .block_private_ips(false)
+      .allow_loopback(true)
+      .header("x-ce", ce)
+      .body(cordis_http::RequestBody::stream(cur, None));
+    let resp = DECOMPRESS_HTTP.request("http://decompress.local/", req_cfg).await.map_err(map_decompress_err)?;
+    cur = resp.stream();
+  }
+  Ok(Box::pin(cur.map(move |item| item.map_err(|e| lock(&upstream_err).take().unwrap_or_else(|| map_decompress_err(e))))))
 }
 
 #[derive(Debug)]
@@ -813,8 +875,19 @@ macro_rules! impl_param_val_parse {
   };
 }
 
+macro_rules! impl_param_val_unsupported {
+  ($($fn_name:ident($($arg:ident: $ty:ty),*) => $msg:literal);* $(;)?) => {
+    $(
+      fn $fn_name<V: Visitor<'de>>(self, $($arg: $ty,)* _visitor: V) -> Result<V::Value, Self::Error> {
+        Err(ParamDeError($msg.into()))
+      }
+    )*
+  };
+}
+
 impl<'de> de::Deserializer<'de> for ParamValueDeserializer<'de> {
   type Error = ParamDeError;
+  serde::forward_to_deserialize_any! { str string identifier }
   impl_param_val_parse! {
     deserialize_bool => bool, visit_bool;
     deserialize_i8 => i8, visit_i8;
@@ -830,6 +903,13 @@ impl<'de> de::Deserializer<'de> for ParamValueDeserializer<'de> {
     deserialize_f32 => f32, visit_f32;
     deserialize_f64 => f64, visit_f64;
   }
+  impl_param_val_unsupported! {
+    deserialize_seq() => "unsupported sequence inside single route parameter";
+    deserialize_tuple(_len: usize) => "unsupported tuple inside single route parameter";
+    deserialize_tuple_struct(_name: &'static str, _len: usize) => "unsupported tuple struct inside single route parameter";
+    deserialize_map() => "unsupported map inside single route parameter";
+    deserialize_struct(_name: &'static str, _fields: &'static [&'static str]) => "unsupported struct inside single route parameter";
+  }
   fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
     visitor.visit_borrowed_str(self.0)
   }
@@ -840,17 +920,11 @@ impl<'de> de::Deserializer<'de> for ParamValueDeserializer<'de> {
       _ => Err(ParamDeError(format!("invalid char route parameter '{}'", self.0))),
     }
   }
-  fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-    visitor.visit_borrowed_str(self.0)
-  }
-  fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-    visitor.visit_borrowed_str(self.0)
-  }
   fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
     visitor.visit_borrowed_bytes(self.0.as_bytes())
   }
   fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-    visitor.visit_borrowed_bytes(self.0.as_bytes())
+    self.deserialize_bytes(visitor)
   }
   fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
     visitor.visit_some(self)
@@ -867,26 +941,8 @@ impl<'de> de::Deserializer<'de> for ParamValueDeserializer<'de> {
   fn deserialize_enum<V: Visitor<'de>>(self, _name: &'static str, _variants: &'static [&'static str], visitor: V) -> Result<V::Value, Self::Error> {
     visitor.visit_enum(self.0.into_deserializer())
   }
-  fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-    visitor.visit_borrowed_str(self.0)
-  }
   fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
     visitor.visit_unit()
-  }
-  fn deserialize_seq<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Self::Error> {
-    Err(ParamDeError("unsupported sequence inside single route parameter".into()))
-  }
-  fn deserialize_tuple<V: Visitor<'de>>(self, _len: usize, _visitor: V) -> Result<V::Value, Self::Error> {
-    Err(ParamDeError("unsupported tuple inside single route parameter".into()))
-  }
-  fn deserialize_tuple_struct<V: Visitor<'de>>(self, _name: &'static str, _len: usize, _visitor: V) -> Result<V::Value, Self::Error> {
-    Err(ParamDeError("unsupported tuple struct inside single route parameter".into()))
-  }
-  fn deserialize_map<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Self::Error> {
-    Err(ParamDeError("unsupported map inside single route parameter".into()))
-  }
-  fn deserialize_struct<V: Visitor<'de>>(self, _name: &'static str, _fields: &'static [&'static str], _visitor: V) -> Result<V::Value, Self::Error> {
-    Err(ParamDeError("unsupported struct inside single route parameter".into()))
   }
 }
 
