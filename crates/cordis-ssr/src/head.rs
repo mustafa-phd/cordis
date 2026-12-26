@@ -140,6 +140,24 @@ impl AttrCollector {
   pub(crate) fn into_attrs(self) -> Attrs {
     self.entries
   }
+  #[inline]
+  pub(crate) fn find_index(&self, name: &str) -> Option<usize> {
+    let map = self.index.as_deref()?;
+    if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+      return map.get(name).copied();
+    }
+    if name.len() <= 64 {
+      let mut buf = [0u8; 64];
+      for (dst, &b) in buf.iter_mut().zip(name.as_bytes()) {
+        *dst = b.to_ascii_lowercase();
+      }
+      if let Ok(low) = std::str::from_utf8(&buf[..name.len()]) {
+        return map.get(low).copied();
+      }
+    }
+    let low = name.to_ascii_lowercase();
+    map.get(low.as_str()).copied()
+  }
   fn push(&mut self, k: Cow<'static, str>, v: Cow<'static, str>) {
     let key = cow_lower(k);
     if let Some(&idx) = self.index.as_deref().and_then(|m| m.get(&key)) {

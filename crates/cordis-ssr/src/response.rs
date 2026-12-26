@@ -32,9 +32,71 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 #[derive(Default)]
+struct WakerSlab {
+  entries: Vec<Option<Waker>>,
+  free: Vec<usize>,
+  active: usize,
+}
+
+impl WakerSlab {
+  #[inline]
+  fn register(&mut self, slot: &mut Option<usize>, waker: &Waker) {
+    if let Some(id) = *slot
+      && let Some(entry) = self.entries.get_mut(id)
+    {
+      match entry {
+        Some(existing) => {
+          if !existing.will_wake(waker) {
+            existing.clone_from(waker);
+          }
+        }
+        None => {
+          *entry = Some(waker.clone());
+          self.active += 1;
+        }
+      }
+      return;
+    }
+    let id = if let Some(id) = self.free.pop() {
+      self.entries[id] = Some(waker.clone());
+      id
+    } else {
+      let id = self.entries.len();
+      self.entries.push(Some(waker.clone()));
+      id
+    };
+    self.active += 1;
+    *slot = Some(id);
+  }
+  #[inline]
+  fn deregister_id(&mut self, id: usize) {
+    if let Some(entry) = self.entries.get_mut(id)
+      && entry.take().is_some()
+    {
+      self.active -= 1;
+      if self.active == 0 {
+        self.entries.clear();
+        self.free.clear();
+        if self.entries.capacity() > 64 {
+          self.entries.shrink_to(64);
+          self.free.shrink_to(64);
+        }
+      } else {
+        self.free.push(id);
+      }
+    }
+  }
+  fn take_all(&mut self) -> Vec<Option<Waker>> {
+    self.active = 0;
+    self.free.clear();
+    std::mem::take(&mut self.entries)
+  }
+}
+
+#[derive(Default)]
 struct AbortState {
   aborted: AtomicBool,
-  wakers: Mutex<Vec<Waker>>,
+  wakers: Mutex<WakerSlab>,
 }
 
 /// Controller for externally aborting an in-flight SSR render or stream.
@@ -69,8 +131,8 @@ impl AbortController {
   }
   pub fn abort(&self) {
     if !self.0.aborted.swap(true, Ordering::AcqRel) {
-      let wakers = std::mem::take(&mut *lock(&self.0.wakers));
-      for w in wakers {
+      let wakers = lock(&self.0.wakers).take_all();
+      for w in wakers.into_iter().flatten() {
         w.wake();
       }
     }
@@ -83,7 +145,7 @@ impl AbortSignal {
     self.0.aborted.load(Ordering::Acquire)
   }
   #[inline]
-  pub(crate) fn poll_aborted(&self, cx: &mut Context<'_>) -> bool {
+  fn register(&self, slot: &mut Option<usize>, cx: &mut Context<'_>) -> bool {
     if self.is_aborted() {
       return true;
     }
@@ -91,13 +153,54 @@ impl AbortSignal {
     if self.is_aborted() {
       return true;
     }
-    if !wakers.iter().any(|w| w.will_wake(cx.waker())) {
-      wakers.push(cx.waker().clone());
-    }
+    wakers.register(slot, cx.waker());
     false
   }
+  #[inline]
+  fn deregister(&self, slot: &mut Option<usize>) {
+    let Some(id) = slot.take() else { return };
+    if !self.is_aborted() {
+      lock(&self.0.wakers).deregister_id(id);
+    }
+  }
   pub async fn cancelled(&self) {
-    std::future::poll_fn(|cx| if self.poll_aborted(cx) { Poll::Ready(()) } else { Poll::Pending }).await
+    let mut reg = AbortRegistration::new(self.clone());
+    std::future::poll_fn(move |cx| if reg.poll_aborted(cx) { Poll::Ready(()) } else { Poll::Pending }).await
+  }
+}
+
+pub(crate) struct AbortRegistration {
+  signal: AbortSignal,
+  slot: Option<usize>,
+}
+
+impl AbortRegistration {
+  #[inline]
+  pub(crate) fn new(signal: AbortSignal) -> Self {
+    Self { signal, slot: None }
+  }
+  #[inline]
+  pub(crate) fn signal(&self) -> &AbortSignal {
+    &self.signal
+  }
+  #[inline]
+  pub(crate) fn is_aborted(&self) -> bool {
+    self.signal.is_aborted()
+  }
+  #[inline]
+  pub(crate) fn poll_aborted(&mut self, cx: &mut Context<'_>) -> bool {
+    self.signal.register(&mut self.slot, cx)
+  }
+  #[inline]
+  pub(crate) fn deregister(&mut self) {
+    self.signal.deregister(&mut self.slot);
+  }
+}
+
+impl Drop for AbortRegistration {
+  #[inline]
+  fn drop(&mut self) {
+    self.deregister();
   }
 }
 
@@ -112,7 +215,7 @@ struct TimerState {
 
 pub(crate) struct TimeoutFuture<F> {
   fut: F,
-  abort: Option<AbortSignal>,
+  abort: Option<AbortRegistration>,
   #[cfg(not(target_arch = "wasm32"))]
   timer: TimerState,
 }
@@ -135,7 +238,7 @@ impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> TimeoutFuture<F> {
   }
   #[inline]
   pub(crate) fn with_abort(mut self, abort: Option<AbortSignal>) -> Self {
-    self.abort = abort;
+    self.abort = abort.map(AbortRegistration::new);
     self
   }
 }
@@ -143,23 +246,35 @@ impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> TimeoutFuture<F> {
 impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> Future for TimeoutFuture<F> {
   type Output = Result<T, SsrError>;
   fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    if let Some(sig) = &self.abort
-      && sig.poll_aborted(cx)
-    {
+    if self.abort.as_ref().is_some_and(AbortRegistration::is_aborted) {
       return Poll::Ready(Err(SsrError::Aborted));
     }
     #[cfg(not(target_arch = "wasm32"))]
     if self.timer.expired_zero {
+      if let Some(reg) = &mut self.abort {
+        reg.deregister();
+      }
       return Poll::Ready(Err(SsrError::Timeout(format!("{} {} timeout ({}ms)", self.timer.label, self.timer.id, self.timer.dur.unwrap_or(Duration::ZERO).as_millis()))));
     }
     if let Poll::Ready(v) = Pin::new(&mut self.fut).poll(cx) {
+      if let Some(reg) = &mut self.abort {
+        reg.deregister();
+      }
       return Poll::Ready(v);
     }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(dur) = self.timer.dur
       && self.timer.sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep(dur))).as_mut().poll(cx).is_ready()
     {
+      if let Some(reg) = &mut self.abort {
+        reg.deregister();
+      }
       return Poll::Ready(Err(SsrError::Timeout(format!("{} {} timeout ({}ms)", self.timer.label, self.timer.id, dur.as_millis()))));
+    }
+    if let Some(reg) = &mut self.abort
+      && reg.poll_aborted(cx)
+    {
+      return Poll::Ready(Err(SsrError::Aborted));
     }
     Poll::Pending
   }
