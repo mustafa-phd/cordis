@@ -67,7 +67,10 @@ pub use fxhash::{FX_K, FxBuildHasher, FxHasher, fx_hash_ascii_lowercase, fx_hash
 pub use fxhash::{FxHashMap, FxHashSet};
 #[cfg(feature = "hash")]
 pub use hash::{BLAKE3_HASH_LEN, Blake3Hash, Blake3HashFlavor, Blake3Hasher, blake3_hash, constant_time_eq_32};
-pub use http::{is_valid_http_field_value, is_valid_http_field_value_bytes, is_valid_http_header_value, is_valid_http_token, validate_http_headers};
+pub use http::{
+  is_valid_http_field_value, is_valid_http_field_value_bytes, is_valid_http_header_value, is_valid_http_host, is_valid_http_host_bytes, is_valid_http_token, validate_authority_and_host,
+  validate_http_headers,
+};
 pub use inline_map::{HeapTable, InlineMap};
 #[cfg(feature = "ledger")]
 pub use ledger::*;

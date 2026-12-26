@@ -39,6 +39,122 @@ async fn h2_authority_preserved_for_host_acl_and_request_host_accessors() {
 }
 
 #[tokio::test]
+async fn http1_and_http2_authority_and_host_validation_rejects_conflicts_and_duplicates() {
+  let (ctx, server) = start_no_comp().await;
+  let port = server.port();
+  get_sync(&server, &ctx, "/ok", |req, res| {
+    res.text(req.header("host").unwrap_or_default().into_owned());
+    Ok(())
+  });
+
+  // HTTP/1.1: absolute-form URI authority differing from Host -> 400 Bad Request.
+  for wire in [
+    format!("GET http://evil.example:{port}/ok HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"),
+    format!("GET /ok HTTP/1.1\r\nHost: localhost:{port}\r\nHost: evil.example:{port}\r\nConnection: close\r\n\r\n"),
+    format!("GET /ok HTTP/1.1\r\nHost: localhost:{port}\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"),
+    "GET /ok HTTP/1.1\r\nHost: user@localhost\r\nConnection: close\r\n\r\n".to_owned(),
+    "GET /ok HTTP/1.1\r\nHost: bad/host\r\nConnection: close\r\n\r\n".to_owned(),
+  ] {
+    let mut sock = open_raw(&server, wire.as_bytes()).await;
+    let mut raw = Vec::new();
+    sock.read_to_end(&mut raw).await.unwrap();
+    let head = String::from_utf8_lossy(&raw);
+    assert!(head.starts_with("HTTP/1.1 400 "), "expected 400 for wire={wire:?}, got: {head:?}");
+  }
+
+  // HTTP/1.1: matching absolute-form URI authority and Host (differing ASCII case) -> 200 OK.
+  let matching = format!("GET http://LOCALHOST:{port}/ok HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n");
+  let mut sock = open_raw(&server, matching.as_bytes()).await;
+  let mut raw = Vec::new();
+  sock.read_to_end(&mut raw).await.unwrap();
+  let text = String::from_utf8_lossy(&raw);
+  assert!(text.starts_with("HTTP/1.1 200 "), "expected 200 for case-insensitive match, got: {text:?}");
+  dispose(&ctx).await;
+
+  // HTTP/2: conflicting :authority vs Host, duplicate Host, userinfo in :authority, and case-insensitive match with ACL.
+  #[cfg(all(feature = "tls", feature = "acl"))]
+  {
+    let (ctx, server, cert_pem) = start_h2_server(|_| {}).await;
+    let port = server.port();
+    acl::register(&ctx, AclConfig { allowed_hosts: Some(AllowedHosts::List(vec!["localhost".into()])), deny_hosts: vec![] }).unwrap();
+    get_sync(&server, &ctx, "/check", |req, res| {
+      res.text(req.header("host").unwrap_or_default().into_owned());
+      Ok(())
+    });
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+      ntex::rt::System::new("h2-raw-auth-test", ntex::rt::DefaultRuntime).block_on(async move {
+        let rcfg = cordis_http::build_rustls_client_config(&cordis_http::HttpTlsConfig::new().with_custom_ca_pem(cert_pem), vec![b"h2".to_vec()]).unwrap();
+        let connector = ntex::service::Pipeline::new(ntex::SharedCfg::new("h2-raw").build(), ntex::tls::rustls::TlsConnector::from(rcfg));
+        let send_h2 = |authority: String, extra_headers: Vec<(&'static str, String)>| {
+          let connector = &connector;
+          async move {
+            let io = connector.call(ntex::connect::Connect::new(format!("localhost:{port}"))).await.expect("tls connect");
+            let mut hpack = Vec::new();
+            let push_hdr = |buf: &mut Vec<u8>, name: &[u8], val: &[u8]| {
+              buf.push(0x00); // Literal Header Field without Indexing - New Name
+              buf.push(name.len() as u8);
+              buf.extend_from_slice(name);
+              buf.push(val.len() as u8);
+              buf.extend_from_slice(val);
+            };
+            push_hdr(&mut hpack, b":method", b"GET");
+            push_hdr(&mut hpack, b":scheme", b"https");
+            push_hdr(&mut hpack, b":path", b"/check");
+            push_hdr(&mut hpack, b":authority", authority.as_bytes());
+            for (k, v) in &extra_headers {
+              push_hdr(&mut hpack, k.as_bytes(), v.as_bytes());
+            }
+            let mut wire = Vec::with_capacity(24 + 9 + 9 + hpack.len());
+            wire.extend_from_slice(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+            wire.extend_from_slice(&[0, 0, 0, 0x04, 0x00, 0, 0, 0, 0]); // empty SETTINGS
+            let len = hpack.len() as u32;
+            wire.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8, 0x01, 0x05, 0, 0, 0, 1]); // HEADERS END_STREAM|END_HEADERS stream=1
+            wire.extend_from_slice(&hpack);
+            io.send(ntex::util::Bytes::from(wire), &ntex::codec::BytesCodec).await.expect("send h2 frames");
+            let mut buf = Vec::new();
+            while let Ok(Some(chunk)) = io.recv(&ntex::codec::BytesCodec).await {
+              buf.extend_from_slice(&chunk);
+              let mut pos = 0usize;
+              while pos + 9 <= buf.len() {
+                let flen = ((buf[pos] as usize) << 16) | ((buf[pos + 1] as usize) << 8) | (buf[pos + 2] as usize);
+                if pos + 9 + flen > buf.len() {
+                  break;
+                }
+                let ftype = buf[pos + 3];
+                let sid = u32::from_be_bytes([buf[pos + 5] & 0x7f, buf[pos + 6], buf[pos + 7], buf[pos + 8]]);
+                let payload = &buf[pos + 9..pos + 9 + flen];
+                if ftype == 0x01 && sid == 1 && !payload.is_empty() {
+                  return match payload[0] {
+                    0x88 => 200,
+                    0x8c => 400,
+                    0x8d => 404,
+                    0x8e => 500,
+                    other => panic!("unexpected hpack status byte: {other:#x} (payload={payload:?})"),
+                  };
+                }
+                pos += 9 + flen;
+              }
+              buf.drain(..pos);
+            }
+            0u16
+          }
+        };
+
+        let mismatch = send_h2(format!("localhost:{port}"), vec![("host", format!("evil.example:{port}"))]).await;
+        let dup = send_h2(format!("localhost:{port}"), vec![("host", format!("localhost:{port}")), ("host", format!("localhost:{port}"))]).await;
+        let userinfo = send_h2(format!("user@localhost:{port}"), vec![]).await;
+        let case_ok = send_h2(format!("localhost:{port}"), vec![("host", format!("LOCALHOST:{port}"))]).await;
+        let _ = tx.send((mismatch, dup, userinfo, case_ok));
+      });
+    });
+    let (mismatch_status, dup_status, userinfo_status, case_ok_status) = rx.await.expect("h2 raw test result");
+    assert_eq!((mismatch_status, dup_status, userinfo_status, case_ok_status), (400, 400, 400, 200));
+    dispose(&ctx).await;
+  }
+}
+
+#[tokio::test]
 async fn bailed_route_does_not_leak_body_limit_or_decompression_to_fallback_or_chain() {
   let cfg_base = |cfg: &mut ServerConfig| {
     cfg.compression = cordis_server::CompressionConfig::disabled();

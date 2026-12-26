@@ -617,7 +617,7 @@ impl Request {
   pub async fn stream(&self) -> Res<BoxByteStream> {
     #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
     if let Some((layers, max_ratio)) = self.resolve_content_encodings()? {
-      return decompress_stream_layers(self.raw_stream().await?, layers, self.effective_body_limit(), max_ratio).await;
+      return decompress_stream_layers(self.raw_stream().await?, &layers, self.effective_body_limit(), max_ratio);
     }
     self.raw_stream().await
   }
@@ -704,45 +704,8 @@ async fn decompress_layers(raw: Bytes, layers: Vec<CompressionEncoding>, lim: Op
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-struct StreamDecompressTransport;
-#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-impl cordis_http::HttpTransport for StreamDecompressTransport {
-  fn fetch(&self, _url: url::Url, init: cordis_http::FetchInit) -> cordis_http::FetchFuture {
-    let (ce, st) = (init.headers.get("x-ce").unwrap_or_default().to_owned(), init.body.take_stream().unwrap_or_else(|| Box::pin(stream::empty())));
-    Box::pin(std::future::ready(Ok(cordis_http::HttpResponse::streaming(200, "OK", st).with_header("content-encoding", ce))))
-  }
-}
-
-#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-async fn decompress_stream_layers(raw: BoxByteStream, layers: Vec<CompressionEncoding>, lim: Option<usize>, max_ratio: usize) -> Res<BoxByteStream> {
-  static DECOMPRESS_HTTP: LazyLock<Result<cordis_http::Http, String>> = LazyLock::new(|| {
-    let ctx = cordis_core::Context::new();
-    let cfg = cordis_http::HttpConfig::new().auto_decompress(true).block_private_ips(false).allow_loopback(true);
-    cordis_http::Http::register_with_transport(&ctx, cfg, Arc::new(StreamDecompressTransport)).map_err(|e| e.to_string())
-  });
-  let http = DECOMPRESS_HTTP.as_ref().map_err(|e| ServerError::internal(format!("stream decompress init failed: {e}")))?;
-  let upstream_err: Arc<Mutex<Option<ServerError>>> = Arc::new(Mutex::new(None));
-  let ue = Arc::clone(&upstream_err);
-  let mut cur: cordis_http::BoxByteStream = Box::pin(raw.map(move |item| {
-    item.map_err(|e| {
-      *lock(&ue) = Some(e);
-      cordis_http::HttpError::decode_error("upstream request body error")
-    })
-  }));
-  for group in layers.rchunks(4) {
-    let ce = group.iter().map(|e| e.as_str()).collect::<Vec<_>>().join(", ");
-    let req_cfg = cordis_http::RequestConfig::new()
-      .method("POST")
-      .max_body_bytes(lim.unwrap_or(0))
-      .max_decompression_ratio(max_ratio)
-      .auto_decompress(true)
-      .block_private_ips(false)
-      .allow_loopback(true)
-      .header("x-ce", ce)
-      .body(cordis_http::RequestBody::stream(cur, None));
-    cur = http.request("http://decompress.local/", req_cfg).await.map_err(map_decompress_err)?.stream();
-  }
-  Ok(Box::pin(cur.map(move |item| item.map_err(|e| lock(&upstream_err).take().unwrap_or_else(|| map_decompress_err(e))))))
+fn decompress_stream_layers(raw: BoxByteStream, layers: &[CompressionEncoding], lim: Option<usize>, max_ratio: usize) -> Res<BoxByteStream> {
+  cordis_http::codec::decompress_stream(raw, layers, lim, (max_ratio > 0).then_some(max_ratio), map_decompress_err)
 }
 
 #[derive(Debug)]

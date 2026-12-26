@@ -12,9 +12,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use cordis_core::{Context, EventOptions};
 use cordis_http::{
-  AbortController, ConnectDeadlines, DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, FetchInit, HeaderPatch, Http, HttpConfig, HttpError, HttpErrorCode, HttpErrorMeta, HttpFetchEvent,
-  HttpResponse, HttpTransport, HttpVersion, IpClass, NtexHttpTransport, NtexTransportConfig, RedirectAction, RedirectMode, RequestBody, RequestConfig, ResolvedProxy, RetryBudgetConfig, RetryConfig,
-  RetryDecision, classify_ip, decode_percent_strict, from_postcard_bytes, to_postcard_bytes, validate_http_config,
+  AbortController, DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, FetchInit, HeaderPatch, Http, HttpConfig, HttpError, HttpErrorCode, HttpErrorMeta, HttpFetchEvent, HttpResponse,
+  HttpTransport, HttpVersion, IpClass, NtexHttpTransport, NtexTransportConfig, RedirectAction, RedirectMode, RequestBody, RequestConfig, ResolvedProxy, RetryBudgetConfig, RetryConfig, RetryDecision,
+  classify_ip, decode_percent_strict, from_postcard_bytes, to_postcard_bytes, validate_http_config,
 };
 #[cfg(feature = "tls")]
 use cordis_http::{
@@ -127,58 +127,6 @@ fn transport_unit_config_ip_percent_proxy_and_connect_deadlines() {
     assert!(merged.effective_auto_decompress() && merged.effective_max_decompression_ratio().is_none());
     assert_eq!(from_postcard_bytes::<HttpConfig>(&to_postcard_bytes(&base).unwrap()).unwrap(), base);
   }
-
-  // ConnectDeadlines: FIFO ordering, tombstone skip, amortized compaction, tightest-first pop.
-  let deadlines = std::rc::Rc::new(std::cell::RefCell::new(ConnectDeadlines::default()));
-  let now = std::time::Instant::now();
-  let (addr_a, addr_b): (SocketAddr, SocketAddr) = ("127.0.0.1:8080".parse().unwrap(), "127.0.0.2:8080".parse().unwrap());
-  let uri = "http://example.test:8080/api";
-  let mk = |ms: u64| (now + Duration::from_millis(ms), ms);
-  let gs = (
-    ConnectDeadlines::register(&deadlines, uri, Some(addr_a), mk(100)),
-    ConnectDeadlines::register(&deadlines, uri, Some(addr_a), mk(200)),
-    ConnectDeadlines::register(&deadlines, uri, Some(addr_b), mk(300)),
-    ConnectDeadlines::register(&deadlines, uri, None, mk(400)),
-  );
-  assert_eq!((deadlines.borrow().live_len(), deadlines.borrow().queued_len()), (4, 4));
-  for (a, exp) in [(Some(addr_a), Some(mk(100))), (Some(addr_b), Some(mk(300))), (None, Some(mk(400))), (Some(addr_a), Some(mk(200))), (Some(addr_a), None)] {
-    assert_eq!(deadlines.borrow_mut().pop(uri, a), exp);
-  }
-  assert_eq!((deadlines.borrow().live_len(), deadlines.borrow().queued_len()), (0, 0));
-  drop(gs);
-
-  let (g1, g2, g3) = (
-    ConnectDeadlines::register(&deadlines, uri, Some(addr_a), mk(50)),
-    ConnectDeadlines::register(&deadlines, uri, Some(addr_a), mk(150)),
-    ConnectDeadlines::register(&deadlines, uri, Some(addr_a), mk(250)),
-  );
-  drop(g2);
-  assert_eq!(deadlines.borrow().live_len(), 2);
-  let p1 = deadlines.borrow_mut().pop(uri, Some(addr_a)).unwrap();
-  let p2 = deadlines.borrow_mut().pop(uri, Some(addr_a)).unwrap();
-  assert_eq!((p1, p2, deadlines.borrow_mut().pop(uri, Some(addr_a))), (mk(50), mk(250), None));
-  assert!(p1.0 < p2.0);
-  drop((g1, g3));
-
-  let keeper = ConnectDeadlines::register(&deadlines, "http://keeper.test/live", Some(addr_a), mk(900));
-  for i in 0..200u64 {
-    drop(ConnectDeadlines::register(&deadlines, "http://churn.test/req", Some(addr_b), mk(i + 1)));
-  }
-  assert!(deadlines.borrow().live_len() == 1 && deadlines.borrow().queued_len() <= 64);
-  assert_eq!(deadlines.borrow_mut().pop("http://churn.test/req", Some(addr_b)), None);
-  assert_eq!(deadlines.borrow_mut().pop("http://keeper.test/live", Some(addr_a)), Some(mk(900)));
-  drop(keeper);
-
-  let g_only = ConnectDeadlines::register(&deadlines, uri, None, mk(10));
-  assert_eq!((deadlines.borrow().live_len(), deadlines.borrow().queued_len()), (1, 1));
-  drop(g_only);
-  assert_eq!((deadlines.borrow().live_len(), deadlines.borrow().queued_len()), (0, 0));
-
-  let (g_warm, g_cold) = (ConnectDeadlines::register(&deadlines, uri, Some(addr_a), mk(5_000)), ConnectDeadlines::register(&deadlines, uri, Some(addr_a), mk(50)));
-  assert_eq!(deadlines.borrow_mut().pop(uri, Some(addr_a)), Some(mk(50)));
-  assert_eq!(deadlines.borrow().live_len(), 1);
-  drop((g_cold, g_warm));
-  assert_eq!((deadlines.borrow().live_len(), deadlines.borrow().queued_len()), (0, 0));
 }
 
 http_test!(signals_aborts_and_streaming_cancellation_leave_zero_listeners, {
@@ -2355,12 +2303,12 @@ http_test!(pooling_pinned_ips_worker_eviction_connect_timeout_reuse_and_shared_b
   }
   assert_eq!((srv_a.accepted_conns(), reqs_a.load(Ordering::SeqCst), srv_b.accepted_conns(), reqs_b.load(Ordering::SeqCst)), (1, 2, 1, 2));
 
-  // 2. Varying connect_timeouts across 128 values reuse 1 keep-alive connection
+  // 2. Repeated requests with matching connect_timeout reuse 1 keep-alive connection; distinct connect_timeouts partition pools
   let ka_srv = spawn_keep_alive_server("ka-timeout-ok").await;
   let ka_url = Url::parse(&ka_srv.url_for("/reuse")).unwrap();
-  for i in 0..128u64 {
+  for _ in 0..128u64 {
     assert_eq!(
-      fetch_text(&transport, ka_url.clone(), FetchInit { method: "GET".into(), keep_alive: Some(true), connect_timeout: Some(1_000 + i), headers_timeout: Some(5_000), ..FetchInit::default() }).await,
+      fetch_text(&transport, ka_url.clone(), FetchInit { method: "GET".into(), keep_alive: Some(true), connect_timeout: Some(1_000), headers_timeout: Some(5_000), ..FetchInit::default() }).await,
       "ka-timeout-ok"
     );
   }
@@ -2548,7 +2496,11 @@ http_test!(same_uri_and_mixed_timeout_warm_cold_connect_deadlines_do_not_steal, 
     let base = format!("https://localhost:{}", srv.port());
     let (warm_url, cold_url) = if reuse_same_uri { (format!("{base}/shared"), format!("{base}/shared")) } else { (format!("{base}/slow-warm"), format!("{base}/cold")) };
     let prime_url = if reuse_same_uri { warm_url.clone() } else { format!("{base}/warm") };
-    assert_eq!(http.get(&prime_url).connect_timeout(2_000).headers_timeout(5_000).send().await.unwrap().text().await.unwrap(), "warm-ok");
+    let mut prime_req = http.get(&prime_url).headers_timeout(10_000);
+    if let Some(ms) = warm_to {
+      prime_req = prime_req.connect_timeout(ms);
+    }
+    assert_eq!(prime_req.send().await.unwrap().text().await.unwrap(), "warm-ok");
     let mut wb = http.get(&warm_url).headers_timeout(10_000);
     if let Some(ms) = warm_to {
       wb = wb.connect_timeout(ms);
@@ -2924,4 +2876,286 @@ http_test!(duration_auth_native_body_final_timeout_retry_budget_classifier_and_p
     assert_eq!((r1.as_str(), r2.as_str(), srv.accepted_conns()), ("capped-ok", "capped-ok", 1));
     ctx.fiber().dispose().await.unwrap();
   }
+});
+
+http_test!(pooled_concurrent_keepalive_and_cold_connect_never_abort_or_swap_timeouts, {
+  // 1. Concurrent warm keep-alive + cold-connect POST on a single worker with connect_timeout set.
+  {
+    let conn_seq = Arc::new(AtomicUsize::new(0));
+    let warm_in_flight = Arc::new(Notify::new());
+    let release_warm = Arc::new(Notify::new());
+    let cold_connected = Arc::new(Notify::new());
+    let (seq_s, wif_s, rw_s, cc_s) = (Arc::clone(&conn_seq), Arc::clone(&warm_in_flight), Arc::clone(&release_warm), Arc::clone(&cold_connected));
+    let srv = spawn_raw_server(move |mut sock| {
+      let (seq, wif, rw, cc) = (Arc::clone(&seq_s), Arc::clone(&wif_s), Arc::clone(&rw_s), Arc::clone(&cc_s));
+      async move {
+        let id = seq.fetch_add(1, Ordering::SeqCst);
+        if id == 1 {
+          cc.notify_one();
+        }
+        let mut leftover = Vec::new();
+        while let Some((req_line, _, body)) = read_http_request(&mut sock, &mut leftover).await {
+          if req_line.contains("/hold") {
+            wif.notify_one();
+            rw.notified().await;
+          }
+          let tag = if body.is_empty() { b"warm-ok".as_slice() } else { body.as_slice() };
+          if sock.write_all(&http_ok_response(tag, true)).await.is_err() || sock.flush().await.is_err() {
+            return;
+          }
+        }
+      }
+    })
+    .await;
+    let (ctx, http) = single_worker_http(HttpConfig::default().connect_timeout(3_000).headers_timeout(3_000));
+    // Warm up one keep-alive connection.
+    assert_eq!(get_text(&http, &srv.url_for("/warmup")).await, "warm-ok");
+    // Fire warm keep-alive GET (/hold) and concurrent cold-connect POST (/post).
+    let f_warm = http.get(srv.url_for("/hold")).send();
+    tokio::pin!(f_warm);
+    let f_cold = http.post(srv.url_for("/post")).body("cold-post-ok").send();
+    tokio::pin!(f_cold);
+    tokio::select! {
+      _ = &mut f_warm => panic!("warm finished before release"),
+      () = timed(warm_in_flight.notified(), "warm entered") => {}
+    }
+    // Wait until the second (cold) connection is established, then release warm first so it finishes while cold is in flight.
+    let (r_warm, r_cold) = tokio::join!(
+      async {
+        timed(cold_connected.notified(), "cold connected").await;
+        release_warm.notify_one();
+        timed(f_warm, "warm").await.unwrap().text().await.unwrap()
+      },
+      async { timed(f_cold, "cold").await.unwrap().text().await.unwrap() }
+    );
+    assert_eq!((r_warm.as_str(), r_cold.as_str()), ("warm-ok", "cold-post-ok"));
+    assert!(srv.accepted_conns() >= 2);
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  // 2. Concurrent warm keep-alive + delayed TLS handshake POST on the same authority.
+  #[cfg(feature = "tls")]
+  {
+    let _guard = tls_cache_read_guard().await;
+    let listener = bind_std_loopback();
+    let port = listener.local_addr().unwrap().port();
+    let cfg = build_default_tls_server_config();
+    let conn_seq = Arc::new(AtomicUsize::new(0));
+    let warm_in_flight = Arc::new(Notify::new());
+    let release_warm = Arc::new(Notify::new());
+    let gate_hit = Arc::new(Notify::new());
+    let release_tls = Arc::new(Notify::new());
+    let (seq_s, wif_s, rw_s, gh_s, rt_s) = (Arc::clone(&conn_seq), Arc::clone(&warm_in_flight), Arc::clone(&release_warm), Arc::clone(&gate_hit), Arc::clone(&release_tls));
+    let rt_handle = tokio::runtime::Handle::current();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_s = Arc::clone(&stop);
+    let accept_thread = thread::spawn(move || {
+      let _ = listener.set_nonblocking(false);
+      let mut workers = Vec::new();
+      while !stop_s.load(Ordering::Acquire) {
+        let Ok((sock, _)) = listener.accept() else { break };
+        if stop_s.load(Ordering::Acquire) {
+          break;
+        }
+        let id = seq_s.fetch_add(1, Ordering::SeqCst);
+        let (cfg, wif, rw, gh, rt, h) = (Arc::clone(&cfg), Arc::clone(&wif_s), Arc::clone(&rw_s), Arc::clone(&gh_s), Arc::clone(&rt_s), rt_handle.clone());
+        workers.push(thread::spawn(move || {
+          if id == 1 {
+            // Stall TLS handshake of connection #2 until warm request finishes.
+            gh.notify_one();
+            h.block_on(rt.notified());
+          }
+          let Ok(mut conn) = rustls::ServerConnection::new(cfg) else { return };
+          let mut sock_ref = &sock;
+          let mut tls = rustls::Stream::new(&mut conn, &mut sock_ref);
+          let mut buf = [0u8; 4096];
+          while let Ok(n) = std::io::Read::read(&mut tls, &mut buf) {
+            if n == 0 {
+              break;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.contains("/hold") {
+              wif.notify_one();
+              h.block_on(rw.notified());
+            }
+            let body = if req.starts_with("POST ") { b"tls-post-ok".as_slice() } else { b"tls-warm-ok".as_slice() };
+            if tls.write_all(&http_ok_response(body, true)).is_err() || tls.flush().is_err() {
+              break;
+            }
+          }
+        }));
+      }
+      for w in workers {
+        let _ = w.join();
+      }
+    });
+    let (ctx, http) = single_worker_http(HttpConfig::default().tls(test_tls_config()).connect_timeout(3_000).headers_timeout(3_000));
+    let base = format!("https://localhost:{port}");
+    assert_eq!(get_text(&http, &format!("{base}/warm")).await, "tls-warm-ok");
+    // Hold connection #1 busy on a keep-alive request so the concurrent POST must open connection #2.
+    let f_warm = http.get(format!("{base}/hold")).send();
+    tokio::pin!(f_warm);
+    tokio::select! {
+      r = &mut f_warm => panic!("warm TLS GET finished before release: {r:?}"),
+      () = timed(warm_in_flight.notified(), "warm tls entered") => {}
+    }
+    let f_post = http.post(format!("{base}/post")).body("payload").send();
+    tokio::pin!(f_post);
+    tokio::select! {
+      r = &mut f_post => panic!("cold TLS POST finished before handshake release: {r:?}"),
+      () = timed(gate_hit.notified(), "tls handshake gated") => {}
+    }
+    // Release warm keep-alive request while cold TLS POST is mid-handshake; must NOT abort cold TLS POST.
+    release_warm.notify_one();
+    let warm_text = timed(f_warm, "warm tls hold").await.unwrap().text().await.unwrap();
+    assert_eq!(warm_text, "tls-warm-ok");
+    release_tls.notify_one();
+    let post_text = timed(f_post, "cold tls post").await.unwrap().text().await.unwrap();
+    assert_eq!(post_text, "tls-post-ok");
+    stop.store(true, Ordering::Release);
+    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    ctx.fiber().dispose().await.unwrap();
+    let _ = accept_thread.join();
+  }
+
+  // 3. Mixed connect_timeout (50ms vs 2000ms) on same authority: only 50ms times out, 2000ms succeeds.
+  #[cfg(feature = "tls")]
+  {
+    let _guard = tls_cache_read_guard().await;
+    let listener = bind_std_loopback();
+    let port = listener.local_addr().unwrap().port();
+    let cfg = build_default_tls_server_config();
+    let release_all = Arc::new(Notify::new());
+    let release_s = Arc::clone(&release_all);
+    let rt_handle = tokio::runtime::Handle::current();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_s = Arc::clone(&stop);
+    let accept_thread = thread::spawn(move || {
+      let mut workers = Vec::new();
+      while !stop_s.load(Ordering::Acquire) {
+        let Ok((sock, _)) = listener.accept() else { break };
+        if stop_s.load(Ordering::Acquire) {
+          break;
+        }
+        let (cfg, rel, h) = (Arc::clone(&cfg), Arc::clone(&release_s), rt_handle.clone());
+        workers.push(thread::spawn(move || {
+          h.block_on(rel.notified());
+          let Ok(mut conn) = rustls::ServerConnection::new(cfg) else { return };
+          let mut sock_ref = &sock;
+          let mut tls = rustls::Stream::new(&mut conn, &mut sock_ref);
+          let mut buf = [0u8; 4096];
+          if let Ok(n) = std::io::Read::read(&mut tls, &mut buf)
+            && n > 0
+          {
+            let _ = tls.write_all(&http_ok_response(b"long-timeout-ok", false));
+            let _ = tls.flush();
+          }
+        }));
+      }
+      for w in workers {
+        let _ = w.join();
+      }
+    });
+    let (ctx, http) = single_worker_http(HttpConfig::default().tls(test_tls_config()));
+    let url = format!("https://localhost:{port}/mixed");
+    let f_fast = http.get(&url).connect_timeout(50).send();
+    let f_slow = http.get(&url).connect_timeout(2_000).send();
+    tokio::pin!(f_fast);
+    tokio::pin!(f_slow);
+    let fast_err = tokio::select! {
+      res = &mut f_fast => res.expect_err("50ms request must time out"),
+      res = &mut f_slow => panic!("2000ms request finished before 50ms: {res:?}"),
+    };
+    assert_timeout(&fast_err, 50);
+    release_all.notify_waiters();
+    let slow_text = timed(f_slow, "2000ms request").await.unwrap().text().await.unwrap();
+    assert_eq!(slow_text, "long-timeout-ok");
+    stop.store(true, Ordering::Release);
+    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    ctx.fiber().dispose().await.unwrap();
+    let _ = accept_thread.join();
+  }
+
+  // 4. AbortSignal cancels an in-flight stalled connect immediately.
+  {
+    let stall = spawn_accept_stall_server().await;
+    let (ctx, http) = single_worker_http(HttpConfig::default().connect_timeout(5_000));
+    let ac = AbortController::new();
+    let f = http.get(stall.url_for("/abort")).signal(ac.signal()).send();
+    ac.abort_with_reason("caller-cancelled");
+    let err = timed(f, "abort stalled connect").await.expect_err("expected abort");
+    assert_err_code_msg(&err, HttpErrorCode::Aborted, "caller-cancelled");
+    ctx.fiber().dispose().await.unwrap();
+  }
+});
+
+http_test!(outbound_request_rejects_duplicate_and_malformed_host_headers, {
+  let srv = spawn_ok_server(b"host-ok").await;
+  let (ctx, http) = single_worker_http(HttpConfig::default());
+
+  // Duplicate Host headers must be rejected before connecting.
+  let dup = HeaderPatch::new().append("host", "a.example").append("host", "b.example");
+  let err = http.request(&srv.url_for("/dup"), req().headers(dup)).await.expect_err("duplicate host must fail");
+  assert_err_code_msg(&err, HttpErrorCode::ConfigError, "host");
+
+  // Malformed Host headers must be rejected.
+  for bad in ["", "evil.com/path", "user@evil.com", "evil.com?q=1", "evil.com#frag", "evil.com:abc", "[::1", "bad host"] {
+    let err = http.get(srv.url_for("/bad")).header("host", bad).send().await.expect_err("malformed host must fail");
+    assert_err_code_msg(&err, HttpErrorCode::ConfigError, "host");
+  }
+
+  // Valid IPv6 Host header with port is accepted.
+  let ok = http.get(srv.url_for("/ok")).header("host", "[::1]:8080").send().await.unwrap().text().await.unwrap();
+  assert_eq!(ok, "host-ok");
+  ctx.fiber().dispose().await.unwrap();
+});
+
+#[cfg(feature = "compression")]
+http_test!(decompress_stream_supports_more_than_four_layers_enforces_ratio_and_preserves_errors, {
+  use cordis_http::CompressionEncoding;
+  use cordis_http::codec::{compress_bytes, decompress_stream};
+
+  // 1. 5-layer stacked stream decodes cleanly in one pass.
+  let layers = [CompressionEncoding::Gzip, CompressionEncoding::Deflate, CompressionEncoding::Zstd, CompressionEncoding::Br, CompressionEncoding::Gzip];
+  let payload = b"five-layer-streaming-payload-".repeat(64);
+  let mut encoded = payload.clone();
+  for &enc in &layers {
+    encoded = compress_bytes(enc, &encoded).unwrap();
+  }
+  let chunks: Vec<Result<Bytes, String>> = encoded.chunks(17).map(|c| Ok(Bytes::copy_from_slice(c))).collect();
+  let mut decoded = decompress_stream(stream::iter(chunks), &layers, Some(64 * 1024), Some(100), |e| format!("codec:{e}")).unwrap();
+  let mut out = Vec::new();
+  while let Some(chunk) = decoded.next().await {
+    out.extend_from_slice(&chunk.unwrap());
+  }
+  assert_eq!(out, payload);
+
+  // 2. Wire-anchored ratio cap rejects 5-layer decompression bomb.
+  let bomb_plain = vec![b'A'; 256 * 1024];
+  let mut bomb_encoded = bomb_plain;
+  for &enc in &layers {
+    bomb_encoded = compress_bytes(enc, &bomb_encoded).unwrap();
+  }
+  let bomb_chunks: Vec<Result<Bytes, String>> = bomb_encoded.chunks(32).map(|c| Ok(Bytes::copy_from_slice(c))).collect();
+  let mut bomb_stream = decompress_stream(stream::iter(bomb_chunks), &layers, None, Some(2), |e| e.message().to_owned()).unwrap();
+  let mut bomb_err = None;
+  while let Some(item) = bomb_stream.next().await {
+    if let Err(e) = item {
+      bomb_err = Some(e);
+      break;
+    }
+  }
+  assert!(bomb_err.as_deref().is_some_and(|m| m.contains("exceeded safety ratio")), "expected ratio error, got: {bomb_err:?}");
+
+  // 3. Upstream custom error E propagates verbatim without map_err wrapping.
+  let err_stream = stream::iter([Ok(Bytes::copy_from_slice(&encoded[..8])), Err("UPSTREAM_SENTINEL".to_owned())]);
+  let mut dec_err = decompress_stream(err_stream, &layers, None, None, |e| format!("codec:{e}")).unwrap();
+  let mut seen = None;
+  while let Some(item) = dec_err.next().await {
+    if let Err(e) = item {
+      seen = Some(e);
+      break;
+    }
+  }
+  assert_eq!(seen.as_deref(), Some("UPSTREAM_SENTINEL"));
 });

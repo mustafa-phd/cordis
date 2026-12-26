@@ -577,6 +577,87 @@ pub fn decompress_bytes(enc: CompressionEncoding, data: &[u8], max_body: Option<
   Ok(out)
 }
 
+pub type BoxCodecStream<E> = Pin<Box<dyn Stream<Item = Result<Bytes, E>> + Send>>;
+
+pub fn decompress_stream<E, S>(inp: S, encs: &[CompressionEncoding], max_body: Option<usize>, max_ratio: Option<usize>, map_err: fn(HttpError) -> E) -> Result<BoxCodecStream<E>, E>
+where
+  E: Send + 'static,
+  S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+{
+  if encs.is_empty() {
+    return Ok(Box::pin(inp));
+  }
+  let layers: Vec<(StreamDecoder, Budget)> =
+    encs.iter().rev().copied().map(|enc| Ok((StreamDecoder::new(enc)?, Budget::compute(max_body, max_ratio, 0, 0)?))).collect::<Result<_, HttpError>>().map_err(map_err)?;
+  Ok(Box::pin(stream::unfold(Some((inp, layers, 0usize, Bytes::new())), move |state| async move {
+    let (mut raw, mut layers, mut comp_in, mut pending) = state?;
+    loop {
+      let (chunk, eof) = if !pending.is_empty() {
+        (std::mem::take(&mut pending), false)
+      } else {
+        match raw.next().await {
+          Some(Ok(c)) if c.is_empty() => continue,
+          Some(Ok(c)) => {
+            comp_in = comp_in.saturating_add(c.len());
+            for (_, b) in &mut layers {
+              if let Err(e) = b.add_input(c.len()) {
+                return Some((Err(map_err(e)), None));
+              }
+            }
+            (c, false)
+          }
+          Some(Err(e)) => return Some((Err(e), None)),
+          None => (Bytes::new(), true),
+        }
+      };
+      bail_if!(eof && comp_in == 0, None);
+      let offload = layers.len() > 1
+        || chunk.len() >= DECOMPRESS_OFFLOAD_THRESHOLD
+        || layers.iter().any(|(_, b)| b.dec_out >= INLINE_DECOMPRESS_BUDGET_LIMIT)
+        || (eof && comp_in >= DECOMPRESS_OFFLOAD_THRESHOLD)
+        || layers.iter().any(|(d, _)| d.is_multi_frame(!chunk.is_empty()));
+      if !offload && !eof && layers.len() == 1 {
+        let (dec, b) = &mut layers[0];
+        let inline_rem = INLINE_DECOMPRESS_BUDGET_LIMIT.saturating_sub(b.dec_out).max(1);
+        match dec.push_inline_bounded(chunk.as_ref(), b, inline_rem) {
+          Ok((cur, consumed, hit_cap)) => {
+            if hit_cap && consumed < chunk.len() {
+              pending = chunk.slice(consumed..);
+            }
+            if cur.is_empty() {
+              continue;
+            }
+            return Some((Ok(Bytes::from(cur)), Some((raw, layers, comp_in, pending))));
+          }
+          Err(e) => return Some((Err(map_err(e)), None)),
+        }
+      }
+      let step = maybe_offload(offload, move || {
+        if eof {
+          let r = layers.into_iter().enumerate().try_fold(Vec::new(), |acc, (i, (dec, mut b))| dec.push_and_finish(if i == 0 { chunk.as_ref() } else { acc.as_slice() }, &mut b));
+          (Vec::new(), r)
+        } else {
+          let r = layers.iter_mut().enumerate().try_fold(Vec::new(), |acc, (i, (dec, b))| dec.push(if i == 0 { chunk.as_ref() } else { acc.as_slice() }, b, true));
+          (layers, r)
+        }
+      })
+      .await
+      .map_err(|e| HttpError::decode_error(format!("decompress task failed: {e}")))
+      .and_then(|(ls, r)| r.map(|out| (ls, out)));
+      let (next_ls, cur) = match step {
+        Ok(v) => v,
+        Err(e) => return Some((Err(map_err(e)), None)),
+      };
+      layers = next_ls;
+      if cur.is_empty() {
+        bail_if!(eof, None);
+        continue;
+      }
+      return Some((Ok(Bytes::from(cur)), (!eof).then_some((raw, layers, comp_in, pending))));
+    }
+  })))
+}
+
 pub(crate) fn wrap_response(mut resp: HttpResponse, encs: &[CompressionEncoding], max_body: Option<usize>, max_ratio: Option<usize>) -> Result<HttpResponse, HttpError> {
   ensure!(encs.len() <= 4, HttpError::decode_error("too many stacked content-encoding layers"));
   resp.headers.remove_ntex(&ntex::http::header::CONTENT_ENCODING);
@@ -629,75 +710,7 @@ pub(crate) fn wrap_response(mut resp: HttpResponse, encs: &[CompressionEncoding]
     resp.body = ResponseBody::from_stream(decoded).with_max_body_bytes(max_body);
     return Ok(resp);
   }
-  let raw = resp.body.into_stream();
-  let layers: Vec<(StreamDecoder, Budget)> = encs.iter().rev().copied().map(|enc| Ok((StreamDecoder::new(enc)?, Budget::compute(max_body, max_ratio, 0, 0)?))).collect::<Result<_, HttpError>>()?;
-  let decoded = stream::unfold(Some((raw, layers, 0usize, Bytes::new())), move |state| async move {
-    let (mut raw, mut layers, mut comp_in, mut pending) = state?;
-    loop {
-      let (chunk, eof) = if !pending.is_empty() {
-        (std::mem::take(&mut pending), false)
-      } else {
-        match raw.next().await {
-          Some(Ok(c)) if c.is_empty() => continue,
-          Some(Ok(c)) => {
-            comp_in = comp_in.saturating_add(c.len());
-            for (_, b) in &mut layers {
-              if let Err(e) = b.add_input(c.len()) {
-                return Some((Err(e), None));
-              }
-            }
-            (c, false)
-          }
-          Some(Err(e)) => return Some((Err(e), None)),
-          None => (Bytes::new(), true),
-        }
-      };
-      bail_if!(eof && comp_in == 0, None);
-      let offload = layers.len() > 1
-        || chunk.len() >= DECOMPRESS_OFFLOAD_THRESHOLD
-        || layers.iter().any(|(_, b)| b.dec_out >= INLINE_DECOMPRESS_BUDGET_LIMIT)
-        || (eof && comp_in >= DECOMPRESS_OFFLOAD_THRESHOLD)
-        || layers.iter().any(|(d, _)| d.is_multi_frame(!chunk.is_empty()));
-      if !offload && !eof && layers.len() == 1 {
-        let (dec, b) = &mut layers[0];
-        let inline_rem = INLINE_DECOMPRESS_BUDGET_LIMIT.saturating_sub(b.dec_out).max(1);
-        match dec.push_inline_bounded(chunk.as_ref(), b, inline_rem) {
-          Ok((cur, consumed, hit_cap)) => {
-            if hit_cap && consumed < chunk.len() {
-              pending = chunk.slice(consumed..);
-            }
-            if cur.is_empty() {
-              continue;
-            }
-            return Some((Ok(Bytes::from(cur)), Some((raw, layers, comp_in, pending))));
-          }
-          Err(e) => return Some((Err(e), None)),
-        }
-      }
-      let step = maybe_offload(offload, move || {
-        if eof {
-          let r = layers.into_iter().enumerate().try_fold(Vec::new(), |acc, (i, (dec, mut b))| dec.push_and_finish(if i == 0 { chunk.as_ref() } else { acc.as_slice() }, &mut b));
-          (Vec::new(), r)
-        } else {
-          let r = layers.iter_mut().enumerate().try_fold(Vec::new(), |acc, (i, (dec, b))| dec.push(if i == 0 { chunk.as_ref() } else { acc.as_slice() }, b, true));
-          (layers, r)
-        }
-      })
-      .await
-      .map_err(|e| HttpError::decode_error(format!("decompress task failed: {e}")))
-      .and_then(|(ls, r)| r.map(|out| (ls, out)));
-      let (next_ls, cur) = match step {
-        Ok(v) => v,
-        Err(e) => return Some((Err(e), None)),
-      };
-      layers = next_ls;
-      if cur.is_empty() {
-        bail_if!(eof, None);
-        continue;
-      }
-      return Some((Ok(Bytes::from(cur)), (!eof).then_some((raw, layers, comp_in, pending))));
-    }
-  });
+  let decoded = decompress_stream(resp.body.into_stream(), encs, max_body, max_ratio, std::convert::identity)?;
   resp.body = ResponseBody::from_stream(decoded).with_max_body_bytes(max_body);
   Ok(resp)
 }
