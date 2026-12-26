@@ -20,6 +20,18 @@ macro_rules! ret_if {
     }
   };
 }
+macro_rules! when {
+  ($cond:expr => $body:expr) => {
+    if $cond {
+      $body;
+    }
+  };
+  (let $p:pat = $e:expr => $body:expr) => {
+    if let $p = $e {
+      $body;
+    }
+  };
+}
 macro_rules! def_fns {
   ($( $(#[$m:meta])* $vis:vis $n:ident($($a:ident : $t:ty),*) -> $r:ty => $b:expr ),* $(,)?) => {
     $( $(#[$m])* $vis fn $n($($a : $t),*) -> $r { $b } )*
