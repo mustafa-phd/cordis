@@ -64,11 +64,102 @@ fn map_not_found_im(e: FsError, has_im: bool, u: &Url) -> FsError {
 fn size_limit_err(len: u64, max: u64, u: &Url) -> FsError {
   fserr(FsErrorCode::PermissionDenied, u, format!("file size {len} exceeds limit of {max} bytes"))
 }
-fn truncate_buf(data: &mut Arc<Vec<u8>>, len: u64, max: u64, url: &Url) -> FsResult<()> {
+fn total_size_limit_err(total: u64, max: u64, u: &Url) -> FsError {
+  fserr(FsErrorCode::PermissionDenied, u, format!("memory fs total size {total} exceeds limit of {max} bytes"))
+}
+fn entry_limit_err(count: usize, max: usize, u: &Url) -> FsError {
+  fserr(FsErrorCode::PermissionDenied, u, format!("memory fs entry count {count} exceeds limit of {max} entries"))
+}
+
+struct MemoryQuota {
+  max_total_bytes: AtomicU64,
+  max_entries: AtomicUsize,
+  total_bytes: AtomicU64,
+  total_entries: AtomicUsize,
+}
+impl MemoryQuota {
+  fn new(max_total_bytes: u64, max_entries: usize) -> Self {
+    Self { max_total_bytes: AtomicU64::new(max_total_bytes), max_entries: AtomicUsize::new(max_entries), total_bytes: AtomicU64::new(0), total_entries: AtomicUsize::new(0) }
+  }
+  fn max_total_bytes(&self) -> u64 {
+    self.max_total_bytes.load(Ordering::Acquire)
+  }
+  fn max_entries(&self) -> usize {
+    self.max_entries.load(Ordering::Acquire)
+  }
+  fn total_bytes(&self) -> u64 {
+    self.total_bytes.load(Ordering::Acquire)
+  }
+  fn total_entries(&self) -> usize {
+    self.total_entries.load(Ordering::Acquire)
+  }
+  fn try_reserve_bytes(&self, add: u64, url: &Url) -> FsResult<()> {
+    if add == 0 {
+      return Ok(());
+    }
+    let max = self.max_total_bytes();
+    self
+      .total_bytes
+      .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        let next = cur.checked_add(add)?;
+        (next <= max).then_some(next)
+      })
+      .map(|_| ())
+      .map_err(|cur| total_size_limit_err(cur.saturating_add(add), max, url))
+  }
+  fn release_bytes(&self, sub: u64) {
+    if sub > 0 {
+      self.total_bytes.fetch_sub(sub, Ordering::AcqRel);
+    }
+  }
+  fn try_adjust_bytes(&self, old: u64, new: u64, url: &Url) -> FsResult<()> {
+    if new > old {
+      self.try_reserve_bytes(new - old, url)
+    } else {
+      self.release_bytes(old - new);
+      Ok(())
+    }
+  }
+  fn try_reserve_entries(&self, add: usize, url: &Url) -> FsResult<()> {
+    if add == 0 {
+      return Ok(());
+    }
+    let max = self.max_entries();
+    self
+      .total_entries
+      .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        let next = cur.checked_add(add)?;
+        (next <= max).then_some(next)
+      })
+      .map(|_| ())
+      .map_err(|cur| entry_limit_err(cur.saturating_add(add), max, url))
+  }
+  fn release_entries(&self, sub: usize) {
+    if sub > 0 {
+      self.total_entries.fetch_sub(sub, Ordering::AcqRel);
+    }
+  }
+}
+
+fn truncate_node(g: &mut FileNode, len: u64, max: u64, url: &Url) -> FsResult<()> {
   ensure(len <= max, || size_limit_err(len, max, url))?;
   let new_len = usize::try_from(len).map_err(|_| fserr(FsErrorCode::Unknown, url, "truncate length overflow"))?;
-  Arc::make_mut(data).resize(new_len, 0);
+  g.quota.try_adjust_bytes(g.tracked_bytes, len, url)?;
+  Arc::make_mut(&mut g.data).resize(new_len, 0);
+  g.tracked_bytes = len;
   Ok(())
+}
+fn reserve_file_replace(old_entry: Option<&Entry>, new_len: u64, quota: &MemoryQuota, url: &Url) -> FsResult<()> {
+  if let Some(node) = old_entry.and_then(Entry::file_node)
+    && Arc::strong_count(node) == 1
+  {
+    let mut g = write(node);
+    let old_len = g.tracked_bytes;
+    quota.try_adjust_bytes(old_len, new_len, url)?;
+    g.tracked_bytes = 0;
+    return Ok(());
+  }
+  quota.try_reserve_bytes(new_len, url)
 }
 async fn collect_stream_bounded(mut s: ByteStream, max_bytes: u64, url: &Url) -> FsResult<Vec<u8>> {
   let (mut out, mut total): (Option<Vec<u8>>, u64) = (None, 0);
@@ -168,6 +259,8 @@ impl InodeLock {
 
 struct FileNode {
   data: Arc<Vec<u8>>,
+  tracked_bytes: u64,
+  quota: Arc<MemoryQuota>,
   version: u64,
   mtime: i64,
   atime: i64,
@@ -176,11 +269,17 @@ struct FileNode {
   lock: Mutex<InodeLock>,
 }
 impl FileNode {
-  fn new(data: Arc<Vec<u8>>, version: u64, mtime: i64, atime: i64, birthtime: i64, mode: u32) -> Self {
-    Self { data, version, mtime, atime, birthtime, mode, lock: Mutex::new(InodeLock::default()) }
+  fn new(data: Arc<Vec<u8>>, quota: Arc<MemoryQuota>, version: u64, mtime: i64, atime: i64, birthtime: i64, mode: u32) -> Self {
+    let tracked_bytes = data.len() as u64;
+    Self { data, tracked_bytes, quota, version, mtime, atime, birthtime, mode, lock: Mutex::new(InodeLock::default()) }
   }
   fn stats(&self) -> Stats {
     make_stats(EntryType::File, self.data.len() as u64, self.mtime, self.atime, self.birthtime, self.mode, Some(format_version(self.version)))
+  }
+}
+impl Drop for FileNode {
+  fn drop(&mut self) {
+    self.quota.release_bytes(self.tracked_bytes);
   }
 }
 enum EntryKind {
@@ -199,11 +298,11 @@ impl Entry {
   fn dir(now: i64) -> Self {
     Self { kind: EntryKind::Dir, mtime: now, atime: now, birthtime: now, mode: 0o755 }
   }
-  fn file(data: Vec<u8>, now: i64, mode: u32, version: u64) -> Self {
-    Self::file_arc(Arc::new(data), now, now, now, mode, version)
+  fn file(data: Vec<u8>, quota: Arc<MemoryQuota>, now: i64, mode: u32, version: u64) -> Self {
+    Self::file_arc(Arc::new(data), quota, now, now, now, mode, version)
   }
-  fn file_arc(data: Arc<Vec<u8>>, mtime: i64, atime: i64, birthtime: i64, mode: u32, version: u64) -> Self {
-    Self { kind: EntryKind::File(Arc::new(RwLock::new(FileNode::new(data, version, mtime, atime, birthtime, mode)))), mtime, atime, birthtime, mode }
+  fn file_arc(data: Arc<Vec<u8>>, quota: Arc<MemoryQuota>, mtime: i64, atime: i64, birthtime: i64, mode: u32, version: u64) -> Self {
+    Self { kind: EntryKind::File(Arc::new(RwLock::new(FileNode::new(data, quota, version, mtime, atime, birthtime, mode)))), mtime, atime, birthtime, mode }
   }
   fn file_node(&self) -> Option<&Arc<RwLock<FileNode>>> {
     match &self.kind {
@@ -661,11 +760,11 @@ impl MemoryFileHandle {
       w.wake();
     }
   }
-  fn mutate_node<T>(&self, f: impl FnOnce(&mut Arc<Vec<u8>>) -> FsResult<T>) -> FsResult<T> {
+  fn mutate_node<T>(&self, f: impl FnOnce(&mut FileNode) -> FsResult<T>) -> FsResult<T> {
     self.check_access(self.can_write, "writing")?;
     let out = {
       let mut g = write(&self.node);
-      let out = f(&mut g.data)?;
+      let out = f(&mut g)?;
       g.mtime = now_millis();
       g.version = self.next_ver.fetch_add(1, Ordering::Relaxed) + 1;
       out
@@ -695,13 +794,15 @@ impl FileHandle for MemoryFileHandle {
     if data.is_empty() {
       return ready_fut(self.check_access(self.can_write, "writing").map(|()| 0));
     }
-    ready_fut(self.mutate_node(|buf| {
+    ready_fut(self.mutate_node(|g| {
       let n = data.len();
-      let start_u64 = if self.append { buf.len() as u64 } else { offset };
+      let start_u64 = if self.append { g.data.len() as u64 } else { offset };
       let end_u64 = start_u64.checked_add(n as u64).ok_or_else(|| size_limit_err(u64::MAX, self.max_file_bytes, &self.url))?;
       ensure(end_u64 <= self.max_file_bytes, || size_limit_err(end_u64, self.max_file_bytes, &self.url))?;
       let end = usize::try_from(end_u64).map_err(|_| fserr(FsErrorCode::Unknown, &self.url, "write offset overflow"))?;
-      let vec = Arc::make_mut(buf);
+      let new_len = end_u64.max(g.data.len() as u64);
+      g.quota.try_adjust_bytes(g.tracked_bytes, new_len, &self.url)?;
+      let vec = Arc::make_mut(&mut g.data);
       if self.append {
         vec.extend_from_slice(&data);
       } else {
@@ -710,11 +811,12 @@ impl FileHandle for MemoryFileHandle {
         }
         vec[start_u64 as usize..end].copy_from_slice(&data);
       }
+      g.tracked_bytes = new_len;
       Ok(n)
     }))
   }
   fn truncate(&self, len: u64) -> BoxFuture<'_, FsResult<()>> {
-    ready_fut(self.mutate_node(|data| truncate_buf(data, len, self.max_file_bytes, &self.url)))
+    ready_fut(self.mutate_node(|g| truncate_node(g, len, self.max_file_bytes, &self.url)))
   }
   fn stat(&self) -> BoxFuture<'_, FsResult<Stats>> {
     ready_fut(self.check_open().map(|()| read(&self.node).stats()))
@@ -803,6 +905,7 @@ pub struct MemoryFs {
   state: Arc<RwLock<State>>,
   watchers: Arc<WatchHub>,
   max_file_bytes: u64,
+  quota: Arc<MemoryQuota>,
 }
 impl Default for MemoryFs {
   fn default() -> Self {
@@ -811,6 +914,8 @@ impl Default for MemoryFs {
 }
 impl MemoryFs {
   pub const DEFAULT_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+  pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+  pub const DEFAULT_MAX_ENTRIES: usize = 100_000;
   pub const FULL_CAPABILITIES: Capabilities = Capabilities {
     range: Some(RangeCapability::Signed),
     atomic: true,
@@ -820,13 +925,36 @@ impl MemoryFs {
     local_confinement: false,
   };
   pub fn new() -> Self {
-    Self::with_max_file_bytes(Self::DEFAULT_MAX_FILE_BYTES)
+    Self::with_limits(Self::DEFAULT_MAX_FILE_BYTES, Self::DEFAULT_MAX_TOTAL_BYTES, Self::DEFAULT_MAX_ENTRIES)
   }
   pub fn with_max_file_bytes(max_file_bytes: u64) -> Self {
-    Self { state: Arc::new(RwLock::new(State::default())), watchers: Arc::new(WatchHub::default()), max_file_bytes }
+    Self::with_limits(max_file_bytes, Self::DEFAULT_MAX_TOTAL_BYTES.max(max_file_bytes), Self::DEFAULT_MAX_ENTRIES)
+  }
+  pub fn with_limits(max_file_bytes: u64, max_total_bytes: u64, max_entries: usize) -> Self {
+    Self { state: Arc::new(RwLock::new(State::default())), watchers: Arc::new(WatchHub::default()), max_file_bytes, quota: Arc::new(MemoryQuota::new(max_total_bytes, max_entries)) }
+  }
+  pub fn with_max_total_bytes(self, max_total_bytes: u64) -> Self {
+    self.quota.max_total_bytes.store(max_total_bytes, Ordering::Release);
+    self
+  }
+  pub fn with_max_entries(self, max_entries: usize) -> Self {
+    self.quota.max_entries.store(max_entries, Ordering::Release);
+    self
   }
   pub fn max_file_bytes(&self) -> u64 {
     self.max_file_bytes
+  }
+  pub fn max_total_bytes(&self) -> u64 {
+    self.quota.max_total_bytes()
+  }
+  pub fn max_entries(&self) -> usize {
+    self.quota.max_entries()
+  }
+  pub fn total_bytes(&self) -> u64 {
+    self.quota.total_bytes()
+  }
+  pub fn entry_count(&self) -> usize {
+    self.quota.total_entries()
   }
   pub fn populate(&self, mount_prefix: &str, tree: &BTreeMap<String, MemoryTree>) -> FsResult<()> {
     let base = if mount_prefix.is_empty() {
@@ -839,7 +967,7 @@ impl MemoryFs {
       ensure_trailing_slash(&mut u);
       u
     };
-    fn visit(st: &mut State, now: i64, max_file_bytes: u64, tree: &BTreeMap<String, MemoryTree>, base: &Url) -> FsResult<()> {
+    fn visit(st: &mut State, now: i64, max_file_bytes: u64, quota: &Arc<MemoryQuota>, tree: &BTreeMap<String, MemoryTree>, base: &Url) -> FsResult<()> {
       for (k, v) in tree {
         let url = if crate::is_url(k) {
           let u = Url::parse(k).map_err(|e| FsError::invalid_path(None, e.to_string()))?;
@@ -862,6 +990,7 @@ impl MemoryFs {
             Some(e) if e.is_dir() => {}
             Some(_) => return Err(err(FsErrorCode::NotADirectory, &loc.url)),
             None => {
+              quota.try_reserve_entries(1, &loc.url)?;
               store.touch_parent(&cur, now);
               store.insert(cur.clone(), Entry::dir(now));
             }
@@ -871,21 +1000,31 @@ impl MemoryFs {
           MemoryTree::File(data) => {
             push_seg(&mut cur, &loc.segs[dir_depth]);
             ensure(!store.entries.get(&cur).is_some_and(Entry::is_dir), || err(FsErrorCode::IsADirectory, &loc.url))?;
+            let is_new = !store.entries.contains_key(&cur);
+            if is_new {
+              quota.try_reserve_entries(1, &loc.url)?;
+            }
+            if let Err(e) = reserve_file_replace(store.entries.get(&cur), data.len() as u64, quota, &loc.url) {
+              if is_new {
+                quota.release_entries(1);
+              }
+              return Err(e);
+            }
             let ver = st.next_version();
             let store = st.root_mut(&loc.root, now);
             store.touch_parent(&cur, now);
-            store.insert(cur, Entry::file(data.clone(), now, 0o644, ver));
+            store.insert(cur, Entry::file(data.clone(), Arc::clone(quota), now, 0o644, ver));
           }
           MemoryTree::Dir(children) => {
             let mut sub = loc.url;
             ensure_trailing_slash(&mut sub);
-            visit(st, now, max_file_bytes, children, &sub)?;
+            visit(st, now, max_file_bytes, quota, children, &sub)?;
           }
         }
       }
       Ok(())
     }
-    visit(&mut write(&self.state), now_millis(), self.max_file_bytes, tree, &base)
+    visit(&mut write(&self.state), now_millis(), self.max_file_bytes, &self.quota, tree, &base)
   }
   fn with_write<T>(&self, f: impl FnOnce(&mut State, bool) -> FsResult<(T, Option<PendingBatch>)>) -> FsResult<T> {
     let (val, pending) = f(&mut write(&self.state), self.watchers.has_any())?;
@@ -962,7 +1101,8 @@ impl MemoryFs {
   }
   #[inline]
   fn write_in_store(
-    store: &mut RootStore, next_ver: &AtomicU64, (root, key, url): (&str, &str, &Url), incoming: &mut Option<Vec<u8>>, opts: &WriteOptions, (max_bytes, now, hw): (u64, i64, bool),
+    store: &mut RootStore, next_ver: &AtomicU64, quota: &Arc<MemoryQuota>, (root, key, url): (&str, &str, &Url), incoming: &mut Option<Vec<u8>>, opts: &WriteOptions,
+    (max_bytes, now, hw): (u64, i64, bool),
   ) -> FsResult<(WriteResult, Option<PendingBatch>)> {
     let (ver, kind) = if let Some(entry) = store.entries.get_mut(key) {
       let node = entry.file_node().ok_or_else(|| {
@@ -981,20 +1121,28 @@ impl MemoryFs {
           ensure(!opts.exclusive, || err(FsErrorCode::AlreadyExists, url))?;
           g.mode
         };
+        let inc_len = incoming.as_deref().map_or(0, <[u8]>::len) as u64;
+        reserve_file_replace(Some(entry), inc_len, quota, url)?;
         let ver = next_ver.fetch_add(1, Ordering::Relaxed) + 1;
-        *entry = Entry::file(incoming.take().unwrap_or_default(), now, opts.mode.unwrap_or(prev_mode) & 0o7777, ver);
+        *entry = Entry::file(incoming.take().unwrap_or_default(), Arc::clone(quota), now, opts.mode.unwrap_or(prev_mode) & 0o7777, ver);
         ver
       } else {
         let mut g = write(node);
         ensure(opts.if_match.as_ref().is_none_or(|exp| matches_version(g.version, exp)), || ver_mismatch(url))?;
         ensure(!opts.exclusive, || err(FsErrorCode::AlreadyExists, url))?;
-        let inc = incoming.take().unwrap_or_default();
+        let inc_len = incoming.as_deref().map_or(0, <[u8]>::len) as u64;
         if opts.append {
-          let new_len = (g.data.len() as u64).saturating_add(inc.len() as u64);
+          let new_len = (g.data.len() as u64).saturating_add(inc_len);
           ensure(new_len <= max_bytes, || size_limit_err(new_len, max_bytes, url))?;
+          quota.try_adjust_bytes(g.tracked_bytes, new_len, url)?;
+          let inc = incoming.take().unwrap_or_default();
           Arc::make_mut(&mut g.data).extend_from_slice(&inc);
+          g.tracked_bytes = new_len;
         } else {
+          quota.try_adjust_bytes(g.tracked_bytes, inc_len, url)?;
+          let inc = incoming.take().unwrap_or_default();
           g.data = Arc::new(inc);
+          g.tracked_bytes = inc_len;
         }
         let ver = next_ver.fetch_add(1, Ordering::Relaxed) + 1;
         g.mtime = now;
@@ -1008,9 +1156,15 @@ impl MemoryFs {
       (ver, WatchEventKind::Modify)
     } else {
       ensure(opts.if_match.is_none(), || ver_mismatch(url))?;
+      let inc_len = incoming.as_deref().map_or(0, <[u8]>::len) as u64;
+      quota.try_reserve_entries(1, url)?;
+      if let Err(e) = quota.try_reserve_bytes(inc_len, url) {
+        quota.release_entries(1);
+        return Err(e);
+      }
       let ver = next_ver.fetch_add(1, Ordering::Relaxed) + 1;
       store.touch_parent(key, now);
-      store.insert(key.to_owned(), Entry::file(incoming.take().unwrap_or_default(), now, opts.mode.unwrap_or(0o644) & 0o7777, ver));
+      store.insert(key.to_owned(), Entry::file(incoming.take().unwrap_or_default(), Arc::clone(quota), now, opts.mode.unwrap_or(0o644) & 0o7777, ver));
       (ver, WatchEventKind::Create)
     };
     Ok((WriteResult { version: Some(format_version(ver)) }, pending_one(hw, root, key, false, kind)))
@@ -1039,7 +1193,7 @@ impl MemoryFs {
           return Ok((None, None));
         };
         store.ensure_root(now);
-        let (res, pending) = Self::write_in_store(store, &st.next_ver, (root.as_ref(), key, &url), &mut incoming, &opts, (max_bytes, now, hw))?;
+        let (res, pending) = Self::write_in_store(store, &st.next_ver, &self.quota, (root.as_ref(), key, &url), &mut incoming, &opts, (max_bytes, now, hw))?;
         Ok((Some(res), pending))
       })? {
         return Ok(res);
@@ -1053,7 +1207,7 @@ impl MemoryFs {
       let (key, _) = st.resolve(&loc.root, &loc.segs, &loc.url, if opts.exclusive { NO_FOLLOW_MISS } else { FOLLOW_MISS }).map_err(|e| map_not_found_im(e, has_im, &loc.url))?;
       check_file_target(false, key.is_empty(), has_im, &loc.url)?;
       let store = st.roots.get_mut(&loc.root).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
-      Self::write_in_store(store, &st.next_ver, (&loc.root, &key, &loc.url), &mut incoming, &opts, (max_bytes, now, hw))
+      Self::write_in_store(store, &st.next_ver, &self.quota, (&loc.root, &key, &loc.url), &mut incoming, &opts, (max_bytes, now, hw))
     })
   }
   fn resolve_and_stat_one(st: &State, url: &Url, follow: bool) -> FsResult<crate::ResolveAndStatResult> {
@@ -1160,8 +1314,9 @@ impl FsProvider for MemoryFs {
     })())
   }
   fn write(&self, url: Url, body: ByteStream, opts: WriteOptions, _ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
+    let stream_cap = self.max_file_bytes.min(self.quota.max_total_bytes());
     Box::pin(async move {
-      let incoming = collect_stream_bounded(body, self.max_file_bytes, &url).await?;
+      let incoming = collect_stream_bounded(body, stream_cap, &url).await?;
       self.apply_write(url, incoming, opts)
     })
   }
@@ -1194,10 +1349,20 @@ impl FsProvider for MemoryFs {
       if opts.force && sl.root == dl.root && s_key == d_key {
         return Ok((len, None));
       }
-      let (created, ver, store) = (prev.is_none(), st.next_version(), st.root_mut(&dl.root, now));
+      let created = prev.is_none();
+      if created {
+        self.quota.try_reserve_entries(1, &dl.url)?;
+      }
+      if let Err(e) = reserve_file_replace(prev, len, &self.quota, &dl.url) {
+        if created {
+          self.quota.release_entries(1);
+        }
+        return Err(e);
+      }
+      let (ver, store) = (st.next_version(), st.root_mut(&dl.root, now));
       store.touch_parent(&d_key, now);
       let (dst_mtime, dst_atime) = if opts.preserve_timestamps { (src_mtime, src_atime) } else { (now, now) };
-      store.insert(d_key.clone(), Entry::file_arc(data, dst_mtime, dst_atime, now, mode, ver));
+      store.insert(d_key.clone(), Entry::file_arc(data, Arc::clone(&self.quota), dst_mtime, dst_atime, now, mode, ver));
       Ok((len, pending_one(hw, &dl.root, &d_key, false, if created { WatchEventKind::Create } else { WatchEventKind::Modify })))
     })
   }
@@ -1210,6 +1375,7 @@ impl FsProvider for MemoryFs {
       let (key, exists) = st.resolve(&loc.root, &loc.segs, &loc.url, NO_FOLLOW_MISS)?;
       ensure(!key.is_empty(), || err(FsErrorCode::IsADirectory, &loc.url))?;
       ensure(!exists, || err(FsErrorCode::AlreadyExists, &loc.url))?;
+      self.quota.try_reserve_entries(1, &loc.url)?;
       let store = st.root_mut(&loc.root, now);
       store.touch_parent(&key, now);
       store.insert(key.clone(), Entry { kind: EntryKind::Symlink(target), mtime: now, atime: now, birthtime: now, mode: 0o777 });
@@ -1235,7 +1401,7 @@ impl FsProvider for MemoryFs {
       let (key, exists) = st.resolve(&loc.root, &loc.segs, &loc.url, FOLLOW)?;
       let node = st.require_entry(&loc.root, &key, exists, &loc.url)?.file_node().ok_or_else(|| err(FsErrorCode::IsADirectory, &loc.url))?;
       let mut g = write(node);
-      truncate_buf(&mut g.data, len, self.max_file_bytes, &loc.url)?;
+      truncate_node(&mut g, len, self.max_file_bytes, &loc.url)?;
       g.mtime = now_millis();
       g.version = st.next_version();
       Ok(((), pending_one(hw, &loc.root, &key, false, WatchEventKind::Modify)))
@@ -1272,7 +1438,9 @@ impl FsProvider for MemoryFs {
       }
       let now = now_millis();
       let store = st.roots.get_mut(&sl.root).ok_or_else(|| err(FsErrorCode::NotFound, &sl.url))?;
-      store.remove(&d_key);
+      if store.remove(&d_key).is_some() {
+        self.quota.release_entries(1);
+      }
       let mut keys: Vec<String> = if src_dir { store.collect_subtree_keys(&s_key) } else { vec![s_key.clone()] };
       keys.reverse();
       let detached: Vec<_> = keys
@@ -1334,7 +1502,10 @@ impl FsProvider for MemoryFs {
         let pending = opts
           .truncate
           .then(|| {
+            let old_len = g.tracked_bytes;
             Arc::make_mut(&mut g.data).clear();
+            g.tracked_bytes = 0;
+            g.quota.release_bytes(old_len);
             g.mtime = now;
             g.version = st.next_version();
             pending_one(hw, &loc.root, &key, false, WatchEventKind::Modify)
@@ -1345,8 +1516,9 @@ impl FsProvider for MemoryFs {
       } else {
         ensure(!has_im, || ver_mismatch(&loc.url))?;
         ensure(allow_create, || err(FsErrorCode::NotFound, &loc.url))?;
+        self.quota.try_reserve_entries(1, &loc.url)?;
         let (ver, file_mode) = (st.next_version(), opts.mode.unwrap_or(0o644) & 0o7777);
-        let node = Arc::new(RwLock::new(FileNode::new(Arc::new(Vec::new()), ver, now, now, now, file_mode)));
+        let node = Arc::new(RwLock::new(FileNode::new(Arc::new(Vec::new()), Arc::clone(&self.quota), ver, now, now, now, file_mode)));
         let entry = Entry { kind: EntryKind::File(Arc::clone(&node)), mtime: now, atime: now, birthtime: now, mode: file_mode };
         let store = st.roots.get_mut(&loc.root).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
         store.touch_parent(&key, now);
@@ -1383,7 +1555,9 @@ impl FsProvider for MemoryFs {
         return Ok((false, None));
       }
       ensure(!(is_dir && store.has_children(key)), || fserr(FsErrorCode::DirectoryNotEmpty, &url, "dir not empty"))?;
-      store.remove(key);
+      if store.remove(key).is_some() {
+        self.quota.release_entries(1);
+      }
       store.touch_parent(key, now_millis());
       Ok((true, pending_one(hw, root, key, is_dir, if is_dir { WatchEventKind::RemoveDir } else { WatchEventKind::Remove })))
     }) {
@@ -1402,11 +1576,12 @@ impl FsProvider for MemoryFs {
       keys.reverse();
       let mut events = if hw { Vec::with_capacity(keys.len()) } else { Vec::new() };
       for k in keys {
-        if let Some(e) = store.remove(&k)
-          && hw
-        {
-          let is_d = e.is_dir();
-          events.push((k, is_d, if is_d { WatchEventKind::RemoveDir } else { WatchEventKind::Remove }));
+        if let Some(e) = store.remove(&k) {
+          self.quota.release_entries(1);
+          if hw {
+            let is_d = e.is_dir();
+            events.push((k, is_d, if is_d { WatchEventKind::RemoveDir } else { WatchEventKind::Remove }));
+          }
         }
       }
       store.touch_parent(&key, now_millis());
@@ -1449,6 +1624,7 @@ impl FsProvider for MemoryFs {
           return Ok((false, None));
         };
         ensure(p_entry.is_dir(), || err(FsErrorCode::NotADirectory, &url))?;
+        self.quota.try_reserve_entries(1, &url)?;
         p_entry.mtime = now;
         store.insert(key.to_owned(), Entry::dir(now));
         Ok((true, pending_one(hw, root, key, true, WatchEventKind::CreateDir)))
@@ -1457,14 +1633,15 @@ impl FsProvider for MemoryFs {
       return ready_fut(res);
     }
     self.write_op(url, |loc, st, hw| {
-      let now = now_millis();
-      st.root_mut(&loc.root, now);
       if loc.segs.is_empty() {
         return if recursive { Ok(((), None)) } else { Err(err(FsErrorCode::AlreadyExists, &loc.url)) };
       }
+      let now = now_millis();
+      st.root_mut(&loc.root, now);
       let created_key = if !recursive {
         let (key, exists) = st.resolve(&loc.root, &loc.segs, &loc.url, NO_FOLLOW_MISS)?;
         ensure(!exists && !key.is_empty(), || err(FsErrorCode::AlreadyExists, &loc.url))?;
+        self.quota.try_reserve_entries(1, &loc.url)?;
         let store = st.root_mut(&loc.root, now);
         store.touch_parent(&key, now);
         store.insert(key.clone(), Entry::dir(now));
@@ -1489,6 +1666,7 @@ impl FsProvider for MemoryFs {
             Some(EntryType::Directory) => {}
             Some(_) => return Err(err(if is_last { FsErrorCode::AlreadyExists } else { FsErrorCode::NotADirectory }, &loc.url)),
             None => {
+              self.quota.try_reserve_entries(1, &loc.url)?;
               let store = st.root_mut(&loc.root, now);
               store.touch_parent(&cur, now);
               store.insert(cur.clone(), Entry::dir(now));

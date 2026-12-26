@@ -420,10 +420,8 @@ impl PolicyIndex {
     } else if entries.iter().all(|(p, _, _)| p.ends_with('/')) {
       entries.sort_unstable_by(|(a, _, _), (b, _, _)| a.cmp(b));
       if entries.windows(2).all(|w| !w[1].0.starts_with(w[0].0.as_str())) {
-        let mut lcp = entries[0].0.bytes().zip(entries[entries.len() - 1].0.bytes()).take_while(|(a, b)| a == b).count();
-        while lcp > 0 && !entries[0].0.is_char_boundary(lcp) {
-          lcp -= 1;
-        }
+        let raw_lcp = entries[0].0.bytes().zip(entries[entries.len() - 1].0.bytes()).take_while(|(a, b)| a == b).count();
+        let lcp = entries[0].0.floor_char_boundary(raw_lcp);
         let first_key = entries[0].0.strip_suffix('/').unwrap_or(&entries[0].0);
         if first_key.len() >= lcp {
           let rem_slashes = first_key.as_bytes()[lcp..].iter().filter(|&&b| b == b'/').count();

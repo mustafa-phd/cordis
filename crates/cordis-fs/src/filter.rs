@@ -1,6 +1,6 @@
 use super::{
   FsError, FsResult,
-  glob::{GlobMatcher, GlobPattern, ScannedGlob, fg_globstar_prefix, scan_glob},
+  glob::{GlobMatcher, GlobPattern, ScannedGlob, check_cost, fg_globstar_prefix, scan_glob},
   path::path_prefix_match,
 };
 use std::sync::Arc;
@@ -67,14 +67,17 @@ impl CompiledWatchFilter {
       WatchFilter::Patterns(e) => e,
     };
     let mut rules: Vec<FilterRule> = Vec::with_capacity(entries.len());
+    let mut cost = 0usize;
     for entry in entries {
+      check_cost(cost.saturating_add(entry.len().max(1)), entry)?;
       let (neg, raw) = entry.strip_prefix('!').map_or((false, entry.as_str()), |r| (true, r));
       let segs = norm_rel(raw).ok_or_else(|| FsError::invalid_path(None, format!("filter entry {entry:?} leads outside the watched directory")))?;
       let (mut base_len, mut base) = (0usize, String::new());
       for &s in &segs {
+        let mut seg_cost = cost;
         let lit = if !s.as_bytes().iter().any(|&b| matches!(b, b'\\' | b'*' | b'?' | b'[')) {
           std::borrow::Cow::Borrowed(s)
-        } else if let Ok(ScannedGlob::Literal(l)) = scan_glob(s, s, false, &mut 0) {
+        } else if let Ok(ScannedGlob::Literal(l)) = scan_glob(s, s, false, &mut seg_cost) {
           std::borrow::Cow::Owned(l)
         } else {
           break;
@@ -87,29 +90,35 @@ impl CompiledWatchFilter {
       }
       if base.is_empty() && base_len < segs.len() {
         let joined = segs.join("/");
+        cost = cost.saturating_add(entry.len().saturating_sub(joined.len()));
+        check_cost(cost, entry)?;
         if let Some(FilterRule::RootGroup { neg: pn, matcher }) = rules.last_mut()
           && *pn == neg
         {
-          matcher.push_watch_pattern(&joined)?;
+          matcher.push_watch_pattern(&joined, &mut cost)?;
         } else {
           let mut matcher = GlobMatcher::default();
-          matcher.push_watch_pattern(&joined)?;
+          matcher.push_watch_pattern(&joined, &mut cost)?;
           rules.push(FilterRule::RootGroup { neg, matcher });
         }
         continue;
       }
-      let pat = (base_len < segs.len())
-        .then(|| {
-          let joined = segs.join("/");
-          Ok(match scan_glob(&joined, &joined, false, &mut 0)? {
-            ScannedGlob::Pattern { fg, .. } => {
-              let pre = fg_globstar_prefix(&fg);
-              GlobPattern::compile(fg, pre, false)
-            }
-            _ => None,
-          })
+      let pat = if base_len < segs.len() {
+        let joined = segs.join("/");
+        cost = cost.saturating_add(entry.len().saturating_sub(joined.len()));
+        check_cost(cost, entry)?;
+        Some(match scan_glob(&joined, entry, false, &mut cost)? {
+          ScannedGlob::Pattern { fg, .. } => {
+            let pre = fg_globstar_prefix(&fg);
+            GlobPattern::compile(fg, pre, false)
+          }
+          _ => None,
         })
-        .transpose()?;
+      } else {
+        cost = cost.saturating_add(entry.len().max(1));
+        check_cost(cost, entry)?;
+        None
+      };
       rules.push(FilterRule::Scoped { neg, base, pat });
     }
     Ok(Self::Patterns(Arc::new(move |path: &str, is_dir: bool| {

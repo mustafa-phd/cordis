@@ -10,20 +10,23 @@ use crate::{
   BoxFuture, ByteStream, CopyOptions, DirEntry, EntryType, FileHandle, FsError, FsErrorCode, FsPolicy, FsResult, GlobMatcher, MAX_READ_AT_LEN, OpenedBody, ResolveAndOpenResult, ResolveAndStatResult,
   Stats, WalkEntry, WalkOptions, WriteOptions,
   error::{ensure, fserr},
-  path::{ensure_trailing_slash, join_rel_url},
+  path::{FastHashMap, ensure_trailing_slash, join_rel_url},
   service::{ResolvedSym, WalkCore, WalkFrame, WalkStep},
 };
-use cordis_core::lock::{read as lock_read, write as lock_write};
-use futures_util::{StreamExt, stream};
+use cordis_core::lock::{lock as lock_mutex, read as lock_read, write as lock_write};
+use futures_util::{StreamExt, future, pin_mut, stream};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
   collections::VecDeque,
   ffi::{OsStr, OsString},
   fs::Metadata,
+  future::Future,
   io::{self, ErrorKind, Read},
   path::{Component, Path, PathBuf},
-  sync::{Arc, RwLock},
+  pin::Pin,
+  sync::{Arc, LazyLock, Mutex, RwLock, Weak},
+  task::{Context, Poll, Waker},
 };
 use url::Url;
 
@@ -505,16 +508,185 @@ fn map_try_lock_err(e: std::fs::TryLockError, url: &Url) -> FsError {
   }
 }
 
+#[cfg(unix)]
+type LockKey = (u64, u64);
+#[cfg(not(unix))]
+type LockKey = String;
+
+#[derive(Default)]
+struct LockWaiterState {
+  next_id: u64,
+  waiters: FastHashMap<u64, Waker>,
+}
+struct LockWaiters {
+  key: LockKey,
+  state: Mutex<LockWaiterState>,
+}
+impl LockWaiters {
+  fn wake_all(&self) {
+    let wakers: Vec<Waker> = {
+      let mut st = lock_mutex(&self.state);
+      if st.waiters.is_empty() {
+        return;
+      }
+      st.waiters.drain().map(|(_, w)| w).collect()
+    };
+    for w in wakers {
+      w.wake();
+    }
+  }
+}
+impl Drop for LockWaiters {
+  fn drop(&mut self) {
+    let mut table = lock_mutex(&LOCAL_LOCK_TABLE);
+    if table.get(&self.key).is_some_and(|w| w.strong_count() == 0) {
+      table.remove(&self.key);
+    }
+  }
+}
+static LOCAL_LOCK_TABLE: LazyLock<Mutex<FastHashMap<LockKey, Weak<LockWaiters>>>> = LazyLock::new(|| Mutex::new(FastHashMap::default()));
+
+fn get_lock_waiters(meta: &Metadata, url: &Url) -> Arc<LockWaiters> {
+  #[cfg(unix)]
+  let key: LockKey = {
+    let _ = url;
+    dev_ino_of(meta)
+  };
+  #[cfg(not(unix))]
+  let key: LockKey = {
+    let _ = meta;
+    url.as_str().to_owned()
+  };
+  let mut table = lock_mutex(&LOCAL_LOCK_TABLE);
+  if let Some(existing) = table.get(&key).and_then(Weak::upgrade) {
+    return existing;
+  }
+  #[cfg(unix)]
+  let table_key = key;
+  #[cfg(not(unix))]
+  let table_key = key.clone();
+  let arc = Arc::new(LockWaiters { key, state: Mutex::new(LockWaiterState::default()) });
+  table.insert(table_key, Arc::downgrade(&arc));
+  arc
+}
+
+fn try_lock_file(file: &std::fs::File, exclusive: bool) -> Result<(), std::fs::TryLockError> {
+  if exclusive { file.try_lock() } else { file.try_lock_shared() }
+}
+
+struct WaitForUnlock<'a> {
+  handle: &'a LocalFileHandle,
+  exclusive: bool,
+  waiter_id: Option<u64>,
+}
+impl Future for WaitForUnlock<'_> {
+  type Output = FsResult<()>;
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    let mut st = lock_mutex(&self.handle.waiters.state);
+    let file = match self.handle.get_file() {
+      Ok(f) => f,
+      Err(e) => {
+        if let Some(id) = self.waiter_id.take() {
+          st.waiters.remove(&id);
+        }
+        return Poll::Ready(Err(e));
+      }
+    };
+    match try_lock_file(&file, self.exclusive) {
+      Ok(()) => {
+        if let Some(id) = self.waiter_id.take() {
+          st.waiters.remove(&id);
+        }
+        Poll::Ready(Ok(()))
+      }
+      Err(std::fs::TryLockError::Error(e)) => {
+        if let Some(id) = self.waiter_id.take() {
+          st.waiters.remove(&id);
+        }
+        Poll::Ready(Err(io_err(e, &self.handle.url, Op::Mut)))
+      }
+      Err(std::fs::TryLockError::WouldBlock) => {
+        drop(file);
+        let id = *self.waiter_id.get_or_insert_with(|| {
+          st.next_id = st.next_id.wrapping_add(1);
+          st.next_id
+        });
+        st.waiters.insert(id, cx.waker().clone());
+        Poll::Pending
+      }
+    }
+  }
+}
+impl Drop for WaitForUnlock<'_> {
+  fn drop(&mut self) {
+    if let Some(id) = self.waiter_id.take() {
+      lock_mutex(&self.handle.waiters.state).waiters.remove(&id);
+    }
+  }
+}
+
 pub(super) struct LocalFileHandle {
   file: RwLock<Option<Arc<std::fs::File>>>,
+  waiters: Arc<LockWaiters>,
   url: Url,
   can_read: bool,
   can_write: bool,
   append: bool,
 }
 impl LocalFileHandle {
-  pub(super) fn new(file: std::fs::File, url: Url, can_read: bool, can_write: bool, append: bool) -> Self {
-    Self { file: RwLock::new(Some(Arc::new(file))), url, can_read, can_write, append }
+  pub(super) fn new(file: std::fs::File, meta: &Metadata, url: Url, can_read: bool, can_write: bool, append: bool) -> Self {
+    let waiters = get_lock_waiters(meta, &url);
+    Self { file: RwLock::new(Some(Arc::new(file))), waiters, url, can_read, can_write, append }
+  }
+  fn close_and_wake(&self) {
+    let taken = lock_write(&self.file).take();
+    drop(taken);
+    self.waiters.wake_all();
+  }
+  fn try_lock_sync(&self, exclusive: bool) -> FsResult<()> {
+    let file = self.get_file()?;
+    try_lock_file(&file, exclusive).map_err(|e| map_try_lock_err(e, &self.url))?;
+    if !exclusive {
+      self.waiters.wake_all();
+    }
+    Ok(())
+  }
+  fn lock_async(&self, exclusive: bool) -> BoxFuture<'_, FsResult<()>> {
+    let fast = match self.get_file() {
+      Err(e) => Some(Err(e)),
+      Ok(file) => match try_lock_file(&file, exclusive) {
+        Ok(()) => {
+          if !exclusive {
+            self.waiters.wake_all();
+          }
+          Some(Ok(()))
+        }
+        Err(std::fs::TryLockError::Error(e)) => Some(Err(io_err(e, &self.url, Op::Mut))),
+        Err(std::fs::TryLockError::WouldBlock) => None,
+      },
+    };
+    if let Some(res) = fast {
+      return Box::pin(std::future::ready(res));
+    }
+    Box::pin(async move {
+      let mut backoff_ms = 1u64;
+      loop {
+        let notified = WaitForUnlock { handle: self, exclusive, waiter_id: None };
+        let timer = cordis_core::sleep_ms(backoff_ms);
+        pin_mut!(notified, timer);
+        match future::select(notified, timer).await {
+          future::Either::Left((res, _)) => {
+            if res.is_ok() && !exclusive {
+              self.waiters.wake_all();
+            }
+            return res;
+          }
+          future::Either::Right(((), _)) => {
+            backoff_ms = (backoff_ms * 2).min(50);
+          }
+        }
+      }
+    })
   }
   fn get_file(&self) -> FsResult<Arc<std::fs::File>> {
     lock_read(&self.file).as_ref().map(Arc::clone).ok_or_else(|| inv(&self.url, "file handle is closed"))
@@ -597,24 +769,34 @@ impl FileHandle for LocalFileHandle {
     self.run_file(move |file, url| file.sync_all().map_err(|e| io_err(e, &url, Op::Mut)))
   }
   fn lock(&self) -> BoxFuture<'_, FsResult<()>> {
-    self.run_file(move |file, url| file.lock().map_err(|e| io_err(e, &url, Op::Mut)))
+    self.lock_async(true)
   }
   fn lock_shared(&self) -> BoxFuture<'_, FsResult<()>> {
-    self.run_file(move |file, url| file.lock_shared().map_err(|e| io_err(e, &url, Op::Mut)))
+    self.lock_async(false)
   }
   fn try_lock(&self) -> BoxFuture<'_, FsResult<()>> {
-    self.run_file(move |file, url| file.try_lock().map_err(|e| map_try_lock_err(e, &url)))
+    Box::pin(std::future::ready(self.try_lock_sync(true)))
   }
   fn try_lock_shared(&self) -> BoxFuture<'_, FsResult<()>> {
-    self.run_file(move |file, url| file.try_lock_shared().map_err(|e| map_try_lock_err(e, &url)))
+    Box::pin(std::future::ready(self.try_lock_sync(false)))
   }
   fn unlock(&self) -> BoxFuture<'_, FsResult<()>> {
-    self.run_file(move |file, url| file.unlock().map_err(|e| io_err(e, &url, Op::Mut)))
+    let res = self.get_file().and_then(|file| {
+      file.unlock().map_err(|e| io_err(e, &self.url, Op::Mut))?;
+      drop(file);
+      self.waiters.wake_all();
+      Ok(())
+    });
+    Box::pin(std::future::ready(res))
   }
   fn close(&self) -> BoxFuture<'_, FsResult<()>> {
-    let taken = lock_write(&self.file).take();
-    drop(taken);
+    self.close_and_wake();
     Box::pin(std::future::ready(Ok(())))
+  }
+}
+impl Drop for LocalFileHandle {
+  fn drop(&mut self) {
+    self.close_and_wake();
   }
 }
 

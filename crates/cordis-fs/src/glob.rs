@@ -35,7 +35,7 @@ fn static_dir_prefix(fg: &str) -> Option<&str> {
   let end = fg.as_bytes().iter().position(|&b| matches!(b, b'*' | b'?' | b'[' | b'{' | b'\\')).unwrap_or(fg.len());
   fg[..end].rfind('/').map(|pos| &fg[..pos]).filter(|p| !p.is_empty())
 }
-fn check_cost(cost: usize, orig: &str) -> FsResult<()> {
+pub(super) fn check_cost(cost: usize, orig: &str) -> FsResult<()> {
   if cost > MAX_EXPANDED { Err(FsError::invalid_path(None, format!("glob {orig:?} exceeds cap {MAX_EXPANDED}"))) } else { Ok(()) }
 }
 fn any_ancestor_match(path: &str, min_len: usize, mut f: impl FnMut(&str) -> bool) -> bool {
@@ -140,9 +140,11 @@ impl GlobMatcher {
     m.finalize();
     m
   }
-  pub(super) fn push_watch_pattern(&mut self, raw: &str) -> FsResult<()> {
-    self.cost = 0;
-    self.push_raw(raw, false)
+  pub(super) fn push_watch_pattern(&mut self, raw: &str, cost: &mut usize) -> FsResult<()> {
+    self.cost = *cost;
+    let res = self.push_raw(raw, false);
+    *cost = self.cost;
+    res
   }
   fn finalize(&mut self) {
     if !self.prune_disabled && self.prune_prefixes.len() > 1 {
@@ -264,10 +266,12 @@ impl GlobMatcher {
   fn push_raw(&mut self, raw: &str, braces: bool) -> FsResult<()> {
     let t = raw.trim_start_matches('/');
     if t.is_empty() {
+      self.cost = self.cost.saturating_add(raw.len().max(1));
+      check_cost(self.cost, raw)?;
       return Ok(());
     }
     if let Some(suf) = t.strip_prefix("**/*").filter(|r| is_simple_ext(r)) {
-      self.cost = self.cost.saturating_add(t.len());
+      self.cost = self.cost.saturating_add(raw.len());
       check_cost(self.cost, raw)?;
       self.unbounded_depth = true;
       self.record_prune_prefix(None);
@@ -275,12 +279,17 @@ impl GlobMatcher {
       return Ok(());
     }
     if let Some(dir) = t.strip_prefix("**/").and_then(|r| r.strip_suffix("/**")).filter(|d| is_plain_segment(d)) {
-      self.cost = self.cost.saturating_add(t.len());
+      self.cost = self.cost.saturating_add(raw.len());
       check_cost(self.cost, raw)?;
       self.unbounded_depth = true;
       self.record_prune_prefix(None);
       insert_masked(&mut self.any_depth_dirs, &mut self.any_depth_dir_len_mask, dir.to_owned());
       return Ok(());
+    }
+    let lead_slashes = raw.len() - t.len();
+    if lead_slashes > 0 {
+      self.cost = self.cost.saturating_add(lead_slashes);
+      check_cost(self.cost, raw)?;
     }
     match scan_glob(t, raw, braces, &mut self.cost)? {
       ScannedGlob::Invalid => {}
@@ -349,7 +358,13 @@ struct BraceFrame {
 
 pub(super) fn scan_glob(s: &str, orig: &str, braces: bool, cost: &mut usize) -> FsResult<ScannedGlob> {
   if !s.as_bytes().iter().any(|&b| matches!(b, b'\\' | b'*' | b'?' | b'[') || (braces && b == b'{')) {
+    *cost = cost.saturating_add(s.len().max(1));
+    check_cost(*cost, orig)?;
     return Ok(ScannedGlob::Literal(s.to_owned()));
+  }
+  if cost.saturating_add(s.len()) > MAX_EXPANDED {
+    *cost = cost.saturating_add(s.len());
+    check_cost(*cost, orig)?;
   }
   let may_be_lit = s.as_bytes().contains(&b'\\');
   let (b, mut i, mut fg, mut lit) = (s.as_bytes(), 0, String::with_capacity(s.len() + 4), if may_be_lit { String::with_capacity(s.len()) } else { String::new() });
@@ -416,7 +431,7 @@ pub(super) fn scan_glob(s: &str, orig: &str, braces: bool, cost: &mut usize) -> 
             None => {
               slashes += add;
               expanded = expanded.saturating_mul(group_exp);
-              check_cost(expanded, orig)?;
+              check_cost(cost.saturating_add(expanded.saturating_sub(1)), orig)?;
             }
           }
         }
@@ -454,6 +469,7 @@ pub(super) fn scan_glob(s: &str, orig: &str, braces: bool, cost: &mut usize) -> 
     }
   }
   if is_lit {
+    check_cost(*cost, orig)?;
     return Ok(ScannedGlob::Literal(lit));
   }
   while let Some(frame) = stack.pop() {
