@@ -8,13 +8,15 @@ mod common_temp_dir;
 
 use std::collections::BTreeMap;
 use std::hint::black_box;
-use std::sync::Arc;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Barrier};
+use std::time::Instant;
 
 use common_bench::bench_median_auto as bench_median;
 use common_temp_dir::TempDir;
 use cordis_logger::{
-  BackpressureMode, Bindings, EncodeScratch, Exporter, ExporterConfig, FileExporter, FileExporterConfig, FormatOptions, LogLevelFilter, LogValue, LoggerLevel, LoggerType, Message, OutputFormat,
-  RotationPolicy, TimestampFormat, encode_record_into,
+  BackpressureMode, Bindings, ConsoleExporter, EncodeScratch, Exporter, ExporterConfig, FileExporter, FileExporterConfig, FormatOptions, LogLevelFilter, LogValue, LoggerLevel, LoggerType, Message,
+  OutputFormat, RotationPolicy, TimestampFormat, encode_record_into,
 };
 
 fn bench(name: &str, iters: u32, f: impl FnMut()) {
@@ -162,4 +164,97 @@ fn run_perf_benchmarks() {
     exp_rot.flush();
   });
   exp_rot.shutdown();
+}
+
+fn measure_console_threads(label: &str, threads: usize, per_thread: usize, mode: BackpressureMode) {
+  let msg = ascii_msg();
+  let exp = Arc::new(ConsoleExporter::with_config(ExporterConfig::new().with_backpressure(mode)));
+  // Warm up shared stdio worker.
+  let _ = exp.export_shared(&msg);
+  exp.flush();
+
+  let barrier = Arc::new(Barrier::new(threads));
+  let start = Instant::now();
+  let handles: Vec<_> = (0..threads)
+    .map(|_| {
+      let (exp, msg, b) = (Arc::clone(&exp), Arc::clone(&msg), Arc::clone(&barrier));
+      std::thread::spawn(move || {
+        let mut samples = Vec::with_capacity(per_thread / 64 + 1);
+        b.wait();
+        let t0 = Instant::now();
+        for i in 0..per_thread {
+          if (i & 63) == 0 {
+            let s = Instant::now();
+            let _ = exp.export_shared(&msg);
+            samples.push(s.elapsed().as_nanos() as u64);
+          } else {
+            let _ = exp.export_shared(&msg);
+          }
+        }
+        (t0.elapsed(), samples)
+      })
+    })
+    .collect();
+
+  let mut all_samples = Vec::new();
+  let mut max_thread_elapsed = std::time::Duration::ZERO;
+  for h in handles {
+    let (elapsed, samples) = h.join().unwrap();
+    max_thread_elapsed = max_thread_elapsed.max(elapsed);
+    all_samples.extend(samples);
+  }
+  let wall = start.elapsed();
+  let drops = exp.dropped_count();
+  exp.flush();
+  exp.shutdown();
+
+  all_samples.sort_unstable();
+  let total = (threads * per_thread) as f64;
+  let secs = max_thread_elapsed.as_secs_f64().max(1e-9);
+  let p50 = all_samples[all_samples.len() / 2];
+  let p99 = all_samples[(all_samples.len() * 99) / 100];
+  let drop_pct = (drops as f64 / total) * 100.0;
+  eprintln!("{label:<18}: {:>6.2} M rec/s | p50={p50:>5} ns | p99={p99:>6} ns | drops={drops}/{:.0} ({drop_pct:.2}%) | wall={:.2} ms", total / secs / 1e6, total, wall.as_secs_f64() * 1e3);
+}
+
+#[test]
+#[ignore = "exporter scaling benchmark; run with cargo test --release --all-features -p cordis-logger --test perf_bench run_exporter_scaling_benchmarks -- --ignored --nocapture"]
+fn run_exporter_scaling_benchmarks() {
+  const CHILD_ENV: &str = "CORDIS_BENCH_CONSOLE_CHILD";
+  if std::env::var_os(CHILD_ENV).is_some() {
+    measure_console_threads("console_1t", 1, 200_000, BackpressureMode::Lossy);
+    measure_console_threads("console_3t", 3, 100_000, BackpressureMode::Lossy);
+    measure_console_threads("console_16t_lossy", 16, 50_000, BackpressureMode::Lossy);
+    measure_console_threads("console_16t_block", 16, 50_000, BackpressureMode::Block);
+    return;
+  }
+
+  let exe = std::env::current_exe().unwrap();
+  let out = Command::new(exe).args(["--exact", "run_exporter_scaling_benchmarks", "--ignored", "--nocapture"]).env(CHILD_ENV, "1").stdout(Stdio::null()).output().unwrap();
+  assert!(out.status.success(), "console bench child failed: {}", String::from_utf8_lossy(&out.stderr));
+  print!("{}", String::from_utf8_lossy(&out.stderr));
+
+  let dir = TempDir::new("bench-rot-coalesce");
+  let msg = ascii_msg();
+  for (name, policy) in [
+    ("file_rot_none_1000", RotationPolicy::None),
+    ("file_rot_daily_no_rot_1000", RotationPolicy::Daily),
+    ("file_rot_size_1g_no_rot_1000", RotationPolicy::Size(1024 * 1024 * 1024)),
+    ("file_rot_daily_or_size_1g_1000", RotationPolicy::DailyOrSize(1024 * 1024 * 1024)),
+    ("file_rot_size_16k_active_200", RotationPolicy::Size(16 * 1024)),
+  ] {
+    let iters = if matches!(policy, RotationPolicy::Size(16384)) { 200 } else { 1_000 };
+    let rounds = if matches!(policy, RotationPolicy::Size(16384)) { 10 } else { 20 };
+    let exp = FileExporter::new(
+      FileExporterConfig::new(dir.join(format!("{name}.log"))).with_rotation(policy).with_max_files(Some(4)).with_exporter_config(ExporterConfig::new().with_backpressure(BackpressureMode::Block)),
+    )
+    .unwrap();
+    bench(name, rounds, || {
+      for _ in 0..iters {
+        exp.export_shared(&msg).unwrap();
+      }
+      exp.flush();
+    });
+    exp.shutdown();
+  }
 }

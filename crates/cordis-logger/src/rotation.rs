@@ -77,7 +77,7 @@ mod file {
   use super::RotationPolicy;
   use crate::format::FormatOptions;
   use crate::message::Message;
-  use crate::sink::{ErrorSlot, ExporterConfig, LazyWorker, impl_sink_exporter};
+  use crate::sink::{ErrorSlot, ExporterConfig, LazyWorker, RecordPayload, WriteEntry, impl_sink_exporter};
 
   const MAX_SCAN_DIR_ENTRIES: usize = 16_384;
 
@@ -388,7 +388,7 @@ mod file {
         config: config.exporter,
         rotation: config.rotation,
         max_files: config.max_files,
-        worker: LazyWorker::new("cordis-file", "file exporter", queue_capacity, queue_max_bytes, backpressure, config.rotation == RotationPolicy::None, state),
+        worker: LazyWorker::new("cordis-file", "file exporter", queue_capacity, queue_max_bytes, backpressure, state),
         last_error: Arc::default(),
       })
     }
@@ -403,51 +403,97 @@ mod file {
     }
     fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions) -> Result<(), String> {
       let (rotation, max_files) = (self.rotation, self.max_files);
-      self.worker.write_record(
+      self.worker.write_record_batched(
         msg,
         opts,
         false,
         &self.last_error,
-        move |state, dirty, ts, _is_stderr, bytes| {
-          (|| -> io::Result<()> {
-            let (rec_len, cur_size) = (bytes.len() as u64, state.size);
-            let over_size = |l| cur_size > 0 && cur_size.saturating_add(rec_len) > l;
-            let (rotate, b) = match rotation {
-              RotationPolicy::None => (false, 0),
-              RotationPolicy::Daily | RotationPolicy::Hourly | RotationPolicy::Minutely => {
-                let b = state.cadence.bucket_of_ms(ts);
-                (state.bucket_crossed(b), b)
+        move |state, dirty, entries, encoded_bytes, err_slot| {
+          let mut total = 0u32;
+          let mut drain = entries.drain(..);
+          while let Some(entry) = drain.next() {
+            let mut err_gen = entry.err_gen;
+            let mut merged = 1u32;
+            let res: io::Result<()> = (|| {
+              let (ts, first_len) = match &entry.payload {
+                RecordPayload::Encoded { start, end, ts, .. } => (*ts, (*end - *start) as u64),
+                RecordPayload::OwnedEncoded { bytes, ts, .. } => (*ts, bytes.len() as u64),
+              };
+              let cur_size = state.size;
+              let over_size = |l| cur_size > 0 && cur_size.saturating_add(first_len) > l;
+              let (rotate, b) = match rotation {
+                RotationPolicy::None => (false, 0),
+                RotationPolicy::Daily | RotationPolicy::Hourly | RotationPolicy::Minutely => {
+                  let b = state.cadence.bucket_of_ms(ts);
+                  (state.bucket_crossed(b), b)
+                }
+                RotationPolicy::Size(l) => {
+                  let rot = over_size(l);
+                  (rot, if rot { state.cadence.bucket_of_ms(ts) } else { 0 })
+                }
+                RotationPolicy::DailyOrSize(l) | RotationPolicy::HourlyOrSize(l) | RotationPolicy::MinutelyOrSize(l) => {
+                  let b = state.cadence.bucket_of_ms(ts);
+                  (state.bucket_crossed(b) || over_size(l), b)
+                }
+              };
+              if rotate {
+                state.rotate(state.bucket.unwrap_or(b), b)?;
+                *dirty = false;
               }
-              RotationPolicy::Size(l) => {
-                let rot = over_size(l);
-                (rot, if rot { state.cadence.bucket_of_ms(ts) } else { 0 })
+              if state.file.is_none() {
+                state.open_in_dir(None)?;
               }
-              RotationPolicy::DailyOrSize(l) | RotationPolicy::HourlyOrSize(l) | RotationPolicy::MinutelyOrSize(l) => {
-                let b = state.cadence.bucket_of_ms(ts);
-                (state.bucket_crossed(b) || over_size(l), b)
+              let bytes: &[u8] = match &entry.payload {
+                RecordPayload::Encoded { start, end, .. } => {
+                  let mut run_end = *end;
+                  let mut proj_size = state.size.saturating_add(first_len);
+                  let active_bucket = state.bucket;
+                  while let Some(WriteEntry { payload: RecordPayload::Encoded { start: ns, end: ne, ts: nts, .. }, err_gen: ng, .. }) = drain.as_slice().first() {
+                    if *ns != run_end {
+                      break;
+                    }
+                    let next_len = (*ne - *ns) as u64;
+                    let can_merge = match rotation {
+                      RotationPolicy::None => true,
+                      RotationPolicy::Daily | RotationPolicy::Hourly | RotationPolicy::Minutely => active_bucket.is_some_and(|ab| state.cadence.bucket_of_ms(*nts) <= ab),
+                      RotationPolicy::Size(l) => proj_size.saturating_add(next_len) <= l,
+                      RotationPolicy::DailyOrSize(l) | RotationPolicy::HourlyOrSize(l) | RotationPolicy::MinutelyOrSize(l) => {
+                        proj_size.saturating_add(next_len) <= l && active_bucket.is_some_and(|ab| state.cadence.bucket_of_ms(*nts) <= ab)
+                      }
+                    };
+                    if !can_merge {
+                      break;
+                    }
+                    run_end = *ne;
+                    proj_size = proj_size.saturating_add(next_len);
+                    err_gen = *ng;
+                    merged = merged.wrapping_add(1);
+                    let _ = drain.next();
+                  }
+                  &encoded_bytes[*start..run_end]
+                }
+                RecordPayload::OwnedEncoded { bytes, .. } => bytes,
+              };
+              if let Some(file) = state.file.as_mut() {
+                if let Err(e) = file.write_all(bytes) {
+                  let _ = file.flush();
+                  return Err(e);
+                }
+                state.size = state.size.saturating_add(bytes.len() as u64);
+                *dirty = true;
               }
-            };
-            if rotate {
-              state.rotate(state.bucket.unwrap_or(b), b)?;
-              *dirty = false;
-            }
-            if state.file.is_none() {
-              state.open_in_dir(None)?;
-            }
-            if let Some(file) = state.file.as_mut() {
-              if let Err(e) = file.write_all(bytes) {
-                let _ = file.flush();
-                return Err(e);
+              if rotate && let Some(limit) = max_files {
+                state.prune_cached(limit)?;
               }
-              state.size = state.size.saturating_add(rec_len);
-              *dirty = true;
+              Ok(())
+            })();
+            match res {
+              Ok(()) => err_slot.clear_if_epoch(err_gen),
+              Err(e) => err_slot.set_err(e.to_string()),
             }
-            if rotate && let Some(limit) = max_files {
-              state.prune_cached(limit)?;
-            }
-            Ok(())
-          })()
-          .map_err(|e| e.to_string())
+            total = total.wrapping_add(merged);
+          }
+          total
         },
         |state| state.file.as_mut().map_or(Ok(()), BufWriter::flush),
       )
