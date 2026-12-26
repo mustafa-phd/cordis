@@ -764,6 +764,14 @@ mod import {
     ) -> Result<Option<T>, SchemaError> {
       vals[id].map(|v| f(self, kw, v)).transpose()
     }
+    fn check_usize_range(&self, lo: Option<usize>, hi: Option<usize>, lo_kw: &str, hi_kw: &str) -> Result<(), SchemaError> {
+      if let (Some(lo), Some(hi)) = (lo, hi)
+        && lo > hi
+      {
+        return Err(self.err(format!("{lo_kw} {lo} exceeds {hi_kw} {hi}")));
+      }
+      Ok(())
+    }
     fn parse_schema_array(&mut self, val: &'a ConfigValue, non_arr_msg: &str, empty_msg: &str, depth: usize) -> Result<Vec<SchemaType>, SchemaError> {
       let Some(arr) = val.as_array() else {
         return Err(self.err(format!("{non_arr_msg}, got {}", val.kind())));
@@ -1064,11 +1072,7 @@ mod import {
     fn parse_string(&mut self, vals: &[Option<&'a ConfigValue>; KW_SLOTS]) -> Result<SchemaType, SchemaError> {
       let min_len = self.parse_opt(vals, ID_MIN_LEN, "minLength", Self::parse_usize_bound)?;
       let max_len = self.parse_opt(vals, ID_MAX_LEN, "maxLength", Self::parse_usize_bound)?;
-      if let (Some(lo), Some(hi)) = (min_len, max_len)
-        && lo > hi
-      {
-        return Err(self.err(format!("minLength {lo} exceeds maxLength {hi}")));
-      }
+      self.check_usize_range(min_len, max_len, "minLength", "maxLength")?;
       let format = match vals[ID_FORMAT] {
         None => None,
         Some(fv) => {
@@ -1109,11 +1113,7 @@ mod import {
     fn parse_array(&mut self, vals: &[Option<&'a ConfigValue>; KW_SLOTS], depth: usize) -> Result<SchemaType, SchemaError> {
       let min_items = self.parse_opt(vals, ID_MIN_ITEMS, "minItems", Self::parse_usize_bound)?;
       let max_items = self.parse_opt(vals, ID_MAX_ITEMS, "maxItems", Self::parse_usize_bound)?;
-      if let (Some(lo), Some(hi)) = (min_items, max_items)
-        && lo > hi
-      {
-        return Err(self.err(format!("minItems {lo} exceeds maxItems {hi}")));
-      }
+      self.check_usize_range(min_items, max_items, "minItems", "maxItems")?;
       let unique_items = match vals[ID_UNIQUE_ITEMS] {
         None => false,
         Some(ConfigValue::Bool(b)) => *b,
@@ -1140,11 +1140,7 @@ mod import {
       }
       let min_properties = self.parse_opt(vals, ID_MIN_PROPS, "minProperties", Self::parse_usize_bound)?;
       let max_properties = self.parse_opt(vals, ID_MAX_PROPS, "maxProperties", Self::parse_usize_bound)?;
-      if let (Some(lo), Some(hi)) = (min_properties, max_properties)
-        && lo > hi
-      {
-        return Err(self.err(format!("minProperties {lo} exceeds maxProperties {hi}")));
-      }
+      self.check_usize_range(min_properties, max_properties, "minProperties", "maxProperties")?;
       if is_map && let Some(ap_val) = ap_opt {
         let values = self.with_seg(PathPart::Field("additionalProperties"), |c| c.parse_value(ap_val, depth + 1))?;
         return Ok(SchemaType::Map { values: Box::new(values), min_properties, max_properties });
