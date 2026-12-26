@@ -22,6 +22,7 @@ guarded_mod! {
   guarded_schema_opt_box => Option<Box<SchemaType>>, Option<Box<SchemaType>>, de_guarded;
   guarded_schema_seq => [SchemaType], Vec<SchemaType>, de_guarded_seq;
   guarded_schema_map => BTreeMap<String, Field>, BTreeMap<String, Field>, de_guarded;
+  guarded_defs_map => BTreeMap<String, SchemaType>, BTreeMap<String, SchemaType>, de_guarded;
 }
 
 macro_rules! string_formats {
@@ -166,6 +167,13 @@ pub enum SchemaType {
     then_schema: Option<Box<SchemaType>>,
     #[serde(default, with = "guarded_schema_opt_box")]
     else_schema: Option<Box<SchemaType>>,
+  },
+  Ref(String),
+  Defs {
+    #[serde(with = "guarded_defs_map")]
+    defs: BTreeMap<String, SchemaType>,
+    #[serde(with = "guarded_schema_box")]
+    root: Box<SchemaType>,
   },
 }
 
@@ -402,6 +410,30 @@ impl SchemaType {
   pub fn conditional(if_schema: SchemaType, then_schema: Option<SchemaType>, else_schema: Option<SchemaType>) -> Self {
     Self::Conditional { if_schema: Box::new(if_schema), then_schema: then_schema.map(Box::new), else_schema: else_schema.map(Box::new) }
   }
+  pub fn ref_def(name: impl Into<String>) -> Self {
+    Self::Ref(name.into())
+  }
+  pub fn defs(defs: impl IntoIterator<Item = (impl Into<String>, SchemaType)>, root: SchemaType) -> Self {
+    Self::Defs { defs: defs.into_iter().map(|(k, v)| (k.into(), v)).collect(), root: Box::new(root) }
+  }
+  pub fn with_def(self, name: impl Into<String>, schema: SchemaType) -> Self {
+    match self {
+      Self::Defs { mut defs, root } => {
+        defs.insert(name.into(), schema);
+        Self::Defs { defs, root }
+      }
+      root => Self::Defs { defs: BTreeMap::from([(name.into(), schema)]), root: Box::new(root) },
+    }
+  }
+  pub fn with_defs(self, defs: impl IntoIterator<Item = (impl Into<String>, SchemaType)>) -> Self {
+    match self {
+      Self::Defs { defs: mut existing, root } => {
+        existing.extend(defs.into_iter().map(|(k, v)| (k.into(), v)));
+        Self::Defs { defs: existing, root }
+      }
+      root => Self::defs(defs, root),
+    }
+  }
   pub fn optional(self) -> Self {
     Self::Optional { inner: Box::new(self) }
   }
@@ -545,6 +577,8 @@ impl SchemaType {
       Self::Const(_) => "const",
       Self::Enum(_) => "enum",
       Self::Conditional { .. } => "conditional",
+      Self::Ref(_) => "ref",
+      Self::Defs { .. } => "defs",
     }
   }
   pub fn to_json_schema(&self, title: Option<&str>, description: Option<&str>) -> ConfigValue {
@@ -586,6 +620,7 @@ impl SchemaType {
         (Self::Array { items, min_items: None, max_items: Some(max), unique_items: false }, None) => return small_obj([("type", ty("array")), ("items", child(items)), ("maxItems", il(*max))]),
         (Self::Map { values, min_properties: None, max_properties: None }, None) => return small_obj([("type", ty("object")), ("additionalProperties", child(values))]),
         (Self::Union { variants }, None) => return small_obj([("anyOf", V::Array(variants.iter().map(child).collect()))]),
+        (Self::Ref(name), None) => return small_obj([("$ref", V::String(format_ref_pointer(name)))]),
         (Self::Object { fields, additional: ObjectAdditional::Closed, min_properties: None, max_properties: None, dependent_required }, None) if dependent_required.is_empty() => {
           let (props, req) = build_obj_props(fields, depth);
           return if req.is_empty() {
@@ -610,7 +645,7 @@ impl SchemaType {
     }
     let il = |n: usize| V::Int(i64::try_from(n).unwrap_or(i64::MAX));
     let ty = match self {
-      Self::Union { .. } | Self::OneOf { .. } | Self::AllOf { .. } | Self::Optional { .. } | Self::Const(_) | Self::Enum(_) | Self::Conditional { .. } => None,
+      Self::Union { .. } | Self::OneOf { .. } | Self::AllOf { .. } | Self::Optional { .. } | Self::Const(_) | Self::Enum(_) | Self::Conditional { .. } | Self::Ref(_) | Self::Defs { .. } => None,
       Self::Number { integer: true, .. } | Self::Integer { .. } => Some("integer"),
       Self::Map { .. } => Some("object"),
       _ => Some(self.name()),
@@ -696,8 +731,40 @@ impl SchemaType {
         push_opt(out, "then", then_schema.as_deref().map(child));
         push_opt(out, "else", else_schema.as_deref().map(child));
       }
+      Self::Ref(name) => out.push(("$ref".into(), V::String(format_ref_pointer(name)))),
+      Self::Defs { .. } => {
+        let mut merged = BTreeMap::new();
+        let (mut cur, mut d) = (self, depth);
+        while let Self::Defs { defs, root } = cur {
+          if d >= MAX_SCHEMA_DEPTH {
+            return;
+          }
+          for (k, v) in defs {
+            merged.insert(k.as_str(), v);
+          }
+          cur = root;
+          d += 1;
+        }
+        if !merged.is_empty() {
+          let entries = merged.into_iter().map(|(k, v)| (k.to_owned(), v.build_json_schema_node(d, None, None))).collect();
+          out.push(("$defs".into(), V::Object(ConfigObject::from_unique_entries(entries))));
+        }
+        cur.write_json_schema(d, out);
+      }
     }
   }
+}
+fn format_ref_pointer(name: &str) -> String {
+  let mut out = String::with_capacity(8 + name.len());
+  out.push_str("#/$defs/");
+  for ch in name.chars() {
+    match ch {
+      '~' => out.push_str("~0"),
+      '/' => out.push_str("~1"),
+      _ => out.push(ch),
+    }
+  }
+  out
 }
 fn small_obj<const N: usize>(e: [(&str, ConfigValue); N]) -> ConfigValue {
   ConfigValue::Object(ConfigObject::from_small_array(e.map(|(k, v)| (k.into(), v))))

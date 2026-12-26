@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use cordis_spec::schema::{Field, MAX_SCHEMA_DEPTH, ObjectAdditional, SchemaError, SchemaType, StringFormat};
+use cordis_spec::schema::{Field, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, ObjectAdditional, SchemaError, SchemaType, StringFormat};
 use cordis_spec::value::ConfigValue;
 
 const DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
@@ -1445,4 +1445,171 @@ fn dependent_required_and_conditional_draft_2020_12() {
   }
   assert!(mut_cond.validate(&cfg_val!(5)).is_err() && mut_cond.validate(&cfg_val!(150)).is_ok());
   assert!(mut_cond.validate(&cfg_val!("hi")).is_err() && mut_cond.validate(&cfg_val!(true)).is_ok());
+}
+
+#[test]
+fn defs_and_ref_recursive_shared_json_schema_limits_and_postcard() {
+  // 1. Recursive tree with field defaults and deep descendant path reporting
+  let tree_node = SchemaType::object()
+    .required_field("name", s_str())
+    .field_with_default("weight", s_ir(Some(1), Some(100)), cfg_val!(1))
+    .optional_field("children", SchemaType::array(SchemaType::ref_def("Node")).build())
+    .build();
+  let tree_schema = SchemaType::ref_def("Node").with_def("Node", tree_node);
+  let valid_tree = cfg_val!({
+    "name" => "root",
+    "children" => [
+      { "name" => "left" },
+      { "name" => "right", "weight" => 5, "children" => [{ "name" => "leaf" }] }
+    ]
+  });
+  let bad_tree = cfg_val!({
+    "name" => "root",
+    "children" => [
+      { "name" => "left" },
+      { "name" => "right", "children" => [{ "name" => "bad_leaf", "weight" => 0 }] }
+    ]
+  });
+  assert_compiled_parity(&tree_schema, &[valid_tree.clone(), bad_tree.clone()]);
+  assert!(tree_schema.validate(&valid_tree).is_ok());
+  let resolved_tree = tree_schema.resolve(&valid_tree).unwrap();
+  assert_eq!(resolved_tree.get("weight"), Some(&cfg_val!(1)));
+  let right = &resolved_tree.get("children").unwrap().as_array().unwrap()[1];
+  assert_eq!(right.get("weight"), Some(&cfg_val!(5)));
+  let leaf = &right.get("children").unwrap().as_array().unwrap()[0];
+  assert_eq!(leaf.get("weight"), Some(&cfg_val!(1)));
+  assert_err_path_contains(tree_schema.validate(&bad_tree), "$.children[1].children[0].weight", "below the minimum 1");
+
+  // 2. Recursive linked list (Optional(Ref)) and mutual recursion (A <-> B)
+  let list_schema =
+    SchemaType::defs([("ListNode", SchemaType::object().required_field("val", s_int()).optional_field("next", SchemaType::ref_def("ListNode").optional()).build())], SchemaType::ref_def("ListNode"));
+  let valid_list = cfg_val!({ "val" => 1, "next" => { "val" => 2, "next" => { "val" => 3, "next" => null } } });
+  let bad_list = cfg_val!({ "val" => 1, "next" => { "val" => 2, "next" => { "val" => "nope" } } });
+  assert_compiled_parity(&list_schema, &[valid_list.clone(), bad_list.clone()]);
+  assert!(list_schema.validate(&valid_list).is_ok());
+  assert_err_path_contains(list_schema.validate(&bad_list), "$.next.next.val", "expected number, got string");
+
+  let mutual = SchemaType::ref_def("A").with_defs([
+    ("A", SchemaType::object().required_field("a", s_int()).optional_field("b", SchemaType::ref_def("B")).build()),
+    ("B", SchemaType::object().required_field("b", s_str()).optional_field("a", SchemaType::ref_def("A")).build()),
+  ]);
+  let valid_mutual = cfg_val!({ "a" => 1, "b" => { "b" => "ok", "a" => { "a" => 2 } } });
+  let bad_mutual = cfg_val!({ "a" => 1, "b" => { "b" => "ok", "a" => { "a" => "bad" } } });
+  assert_compiled_parity(&mutual, &[valid_mutual.clone(), bad_mutual.clone()]);
+  assert!(mutual.validate(&valid_mutual).is_ok());
+  assert_err_path_contains(mutual.validate(&bad_mutual), "$.b.a.a", "expected number, got string");
+
+  // 3. Shared subschema reuse across 5 fields + Draft 2020-12 $defs/$ref export + RFC 6901 escaping
+  let endpoint = SchemaType::object().required_field("host", s_str()).field_with_default("port", s_ir(Some(1), Some(65535)), cfg_val!(443)).build();
+  let shared = SchemaType::object()
+    .required_field("primary", SchemaType::ref_def("Endpoint"))
+    .required_field("secondary", SchemaType::ref_def("Endpoint"))
+    .optional_field("metrics", SchemaType::ref_def("Endpoint"))
+    .optional_field("admin", SchemaType::ref_def("Endpoint"))
+    .optional_field("webhook", SchemaType::ref_def("Endpoint"))
+    .build()
+    .with_def("Endpoint", endpoint);
+  let shared_val = cfg_val!({ "primary" => { "host" => "a.example" }, "secondary" => { "host" => "b.example", "port" => 8443 } });
+  assert_compiled_parity(&shared, std::slice::from_ref(&shared_val));
+  let shared_res = shared.resolve(&shared_val).unwrap();
+  assert_eq!(shared_res.get("primary").unwrap().get("port"), Some(&cfg_val!(443)));
+  assert_eq!(shared_res.get("secondary").unwrap().get("port"), Some(&cfg_val!(8443)));
+
+  let js = shared.to_json_schema(Some("Cluster"), Some("Shared endpoints"));
+  assert_eq!(js.get("$schema"), Some(&cfg_val!(DRAFT_2020_12)));
+  assert_eq!(js.get("type"), Some(&cfg_val!("object")));
+  let defs_obj = js.get("$defs").unwrap();
+  assert_eq!(defs_obj.as_object_ref().unwrap().len(), 1);
+  assert_eq!(defs_obj.get("Endpoint").unwrap().get("type"), Some(&cfg_val!("object")));
+  let props = js.get("properties").unwrap();
+  for k in ["primary", "secondary", "metrics", "admin", "webhook"] {
+    let field_js = props.get(k).unwrap();
+    assert_eq!(field_js.get("$ref"), Some(&cfg_val!("#/$defs/Endpoint")));
+    assert_eq!(field_js.get("properties"), None, "shared ref should not clone target inline");
+  }
+
+  // RFC 6901 escaping (~ -> ~0, / -> ~1), empty $defs omission, and directly nested Defs merge
+  let escaped = SchemaType::ref_def("ns/type~v1").with_def("ns/type~v1", s_int());
+  let esc_js = escaped.to_json_schema(None, None);
+  assert_eq!(esc_js.get("$ref"), Some(&cfg_val!("#/$defs/ns~1type~0v1")));
+  assert_eq!(esc_js.get("$defs").unwrap().get("ns/type~v1").unwrap().get("type"), Some(&cfg_val!("integer")));
+
+  let empty_defs = SchemaType::Defs { defs: BTreeMap::new(), root: Box::new(s_str()) };
+  assert_eq!(empty_defs.to_json_schema(None, None).get("$defs"), None);
+  assert!(empty_defs.validate(&cfg_val!("ok")).is_ok());
+
+  let nested_defs = SchemaType::Defs {
+    defs: BTreeMap::from([("T".into(), s_str()), ("Outer".into(), SchemaType::boolean())]),
+    root: Box::new(SchemaType::Defs { defs: BTreeMap::from([("T".into(), s_int())]), root: Box::new(SchemaType::ref_def("T")) }),
+  };
+  assert_compiled_parity(&nested_defs, &[cfg_val!(42), cfg_val!("no")]);
+  assert!(nested_defs.validate(&cfg_val!(42)).is_ok() && nested_defs.validate(&cfg_val!("no")).is_err());
+  let nested_js = nested_defs.to_json_schema(None, None);
+  assert_eq!(nested_js.get("$defs").unwrap().get("T").unwrap().get("type"), Some(&cfg_val!("integer")));
+  assert_eq!(nested_js.get("$defs").unwrap().get("Outer").unwrap().get("type"), Some(&cfg_val!("boolean")));
+
+  // Lexical scoping: inner Defs shadows outer Defs without leaking to sibling fields
+  let scoped = SchemaType::object()
+    .required_field("outer_before", SchemaType::ref_def("T"))
+    .required_field("inner", SchemaType::ref_def("T").with_def("T", s_int()))
+    .required_field("outer_after", SchemaType::ref_def("T"))
+    .build()
+    .with_def("T", s_str());
+  assert_compiled_parity(&scoped, &[cfg_val!({ "outer_before" => "a", "inner" => 1, "outer_after" => "b" }), cfg_val!({ "outer_before" => "a", "inner" => "bad", "outer_after" => "b" })]);
+  assert!(scoped.validate(&cfg_val!({ "outer_before" => "a", "inner" => 1, "outer_after" => "b" })).is_ok());
+  assert_err_path_contains(scoped.validate(&cfg_val!({ "outer_before" => "a", "inner" => "bad", "outer_after" => "b" })), "$.inner", "expected number, got string");
+
+  // Union with Ref variants (exercises compute_kind_mask + collect_union_reasons ref unwrapping)
+  let ref_union = SchemaType::union([SchemaType::ref_def("Num"), SchemaType::ref_def("Flag")]).with_defs([("Num", s_int()), ("Flag", SchemaType::boolean())]);
+  assert_compiled_parity(&ref_union, &[cfg_val!(7), cfg_val!(true), cfg_val!("nope")]);
+  assert!(ref_union.validate(&cfg_val!(7)).is_ok() && ref_union.validate(&cfg_val!(true)).is_ok());
+  assert_err_contains(ref_union.validate(&cfg_val!("nope")), "expected number, got string");
+
+  // 4. Unresolved ref, direct/mutual cycles, deep recursive input, and MAX_SCHEMA_NODES limit
+  let missing_root = SchemaType::ref_def("DoesNotExist");
+  assert_compiled_parity(&missing_root, &[cfg_val!(1)]);
+  assert_err_path_contains(missing_root.validate(&cfg_val!(1)), "$", "unresolved schema reference \"DoesNotExist\"");
+
+  let missing_nested = SchemaType::object().required_field("item", SchemaType::ref_def("Ghost")).build().with_def("Other", s_int());
+  assert_compiled_parity(&missing_nested, &[cfg_val!({ "item" => 1 })]);
+  assert_err_path_contains(missing_nested.validate(&cfg_val!({ "item" => 1 })), "$.item", "unresolved schema reference \"Ghost\"");
+
+  let direct_cycle = SchemaType::ref_def("A").with_def("A", SchemaType::ref_def("A"));
+  assert_compiled_parity(&direct_cycle, &[cfg_val!(null)]);
+  assert_err_contains(direct_cycle.validate(&cfg_val!(null)), "nesting depth exceeded");
+  assert_err_contains(direct_cycle.resolve(&cfg_val!(null)), "nesting depth exceeded");
+
+  let mutual_cycle = SchemaType::ref_def("A").with_defs([("A", SchemaType::ref_def("B")), ("B", SchemaType::ref_def("A"))]);
+  assert_compiled_parity(&mutual_cycle, &[cfg_val!(1)]);
+  assert_err_contains(mutual_cycle.validate(&cfg_val!(1)), "nesting depth exceeded");
+
+  let mut deep_list = cfg_val!({ "val" => 0, "next" => null });
+  for i in 1..=MAX_SCHEMA_DEPTH {
+    deep_list = cfg_val!({ "val" => i as i64, "next" => deep_list });
+  }
+  assert_err_contains(list_schema.validate(&deep_list), "nesting depth exceeded");
+
+  // MAX_SCHEMA_NODES compilation cap
+  let mut wide_builder = SchemaType::object();
+  for i in 0..=MAX_SCHEMA_NODES {
+    wide_builder = wide_builder.optional_field(&format!("f{i:04}"), s_int());
+  }
+  let over_nodes = wide_builder.build();
+  assert_err_contains(over_nodes.validate(&cfg_val!({ "f4096" => 1 })), "schema node limit exceeded");
+
+  // 5. Postcard round-trip and serde depth guard for Defs
+  for s in [&tree_schema, &list_schema, &mutual, &shared, &escaped, &scoped, &ref_union] {
+    assert_postcard_rt(s);
+  }
+  let deep_defs = (0..=MAX_SCHEMA_DEPTH).fold(SchemaType::Boolean, |acc, i| SchemaType::Defs { defs: BTreeMap::from([(format!("d{i}"), SchemaType::Boolean)]), root: Box::new(acc) });
+  assert_eq!(postcard::to_allocvec(&deep_defs), Err(postcard::Error::SerdeSerCustom));
+  assert_err_contains(deep_defs.validate(&cfg_val!(true)), "nesting depth exceeded");
+
+  // 6. Cache invalidation on in-place mutation of Defs and Ref
+  let mut mut_defs = SchemaType::ref_def("Val").with_def("Val", s_ir(Some(0), Some(10)));
+  assert!(mut_defs.validate(&cfg_val!(5)).is_ok());
+  if let SchemaType::Defs { defs, .. } = &mut mut_defs {
+    defs.insert("Val".into(), s_ir(Some(100), Some(200)));
+  }
+  assert!(mut_defs.validate(&cfg_val!(5)).is_err() && mut_defs.validate(&cfg_val!(150)).is_ok());
 }
