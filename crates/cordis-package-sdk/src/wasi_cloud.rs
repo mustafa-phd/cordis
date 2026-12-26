@@ -86,15 +86,36 @@ pub mod kv {
       set_many(entries: &[(impl AsRef<str>, impl AsRef<[u8]>)]) -> () => kv_set_many;
       delete_many(keys: &[impl AsRef<str>]) -> () => kv_delete_many;
     }
-    methods! {
-      pub fn open_default() -> Result<Self, KvError> { Self::open("") }
-      pub fn open(identifier: impl Into<String>) -> Result<Self, KvError> { super::imp::kv_open(identifier.into()) }
-      pub fn name(&self) -> &str { &self.name }
-      pub fn get_str(&self, key: &str) -> Result<Option<String>, KvError> { decode_opt_str(self.get(key)?) }
-      pub fn set_str(&self, key: &str, value: &str) -> Result<(), KvError> { self.set(key, value.as_bytes()) }
-      pub fn get_postcard<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, KvError> { decode_opt_postcard(self.get(key)?) }
-      pub fn set_postcard<T: Serialize + ?Sized>(&self, key: &str, value: &T) -> Result<(), KvError> { self.set(key, &encode(value)?) }
-      pub fn cas(&self, key: impl Into<String>) -> Result<Cas, KvError> { Cas::new(self, key) }
+    pub fn open_default() -> Result<Self, KvError> {
+      Self::open("")
+    }
+
+    pub fn open(identifier: impl Into<String>) -> Result<Self, KvError> {
+      super::imp::kv_open(identifier.into())
+    }
+
+    pub fn name(&self) -> &str {
+      &self.name
+    }
+
+    pub fn get_str(&self, key: &str) -> Result<Option<String>, KvError> {
+      decode_opt_str(self.get(key)?)
+    }
+
+    pub fn set_str(&self, key: &str, value: &str) -> Result<(), KvError> {
+      self.set(key, value.as_bytes())
+    }
+
+    pub fn get_postcard<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, KvError> {
+      decode_opt_postcard(self.get(key)?)
+    }
+
+    pub fn set_postcard<T: Serialize + ?Sized>(&self, key: &str, value: &T) -> Result<(), KvError> {
+      self.set(key, &encode(value)?)
+    }
+
+    pub fn cas(&self, key: impl Into<String>) -> Result<Cas, KvError> {
+      Cas::new(self, key)
     }
   }
   #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
@@ -131,15 +152,36 @@ pub mod kv {
     }
   }
   impl Cas {
-    methods! {
-      pub fn new(store: &Store, key: impl Into<String>) -> Result<Self, KvError> { super::imp::kv_cas_new(store, key.into()) }
-      pub fn key(&self) -> &str { &self.key }
-      pub fn current(&self) -> Result<Option<Vec<u8>>, KvError> { super::imp::kv_cas_current(self) }
-      pub fn current_str(&self) -> Result<Option<String>, KvError> { decode_opt_str(self.current()?) }
-      pub fn current_postcard<T: DeserializeOwned>(&self) -> Result<Option<T>, KvError> { decode_opt_postcard(self.current()?) }
-      pub fn swap(self, value: &[u8]) -> Result<(), CasError> { super::imp::kv_cas_swap(self, value) }
-      pub fn swap_str(self, value: &str) -> Result<(), CasError> { self.swap(value.as_bytes()) }
-      pub fn swap_postcard<T: Serialize + ?Sized>(self, value: &T) -> Result<(), CasError> { self.swap(&encode(value).map_err(KvError::Codec)?) }
+    pub fn new(store: &Store, key: impl Into<String>) -> Result<Self, KvError> {
+      super::imp::kv_cas_new(store, key.into())
+    }
+
+    pub fn key(&self) -> &str {
+      &self.key
+    }
+
+    pub fn current(&self) -> Result<Option<Vec<u8>>, KvError> {
+      super::imp::kv_cas_current(self)
+    }
+
+    pub fn current_str(&self) -> Result<Option<String>, KvError> {
+      decode_opt_str(self.current()?)
+    }
+
+    pub fn current_postcard<T: DeserializeOwned>(&self) -> Result<Option<T>, KvError> {
+      decode_opt_postcard(self.current()?)
+    }
+
+    pub fn swap(self, value: &[u8]) -> Result<(), CasError> {
+      super::imp::kv_cas_swap(self, value)
+    }
+
+    pub fn swap_str(self, value: &str) -> Result<(), CasError> {
+      self.swap(value.as_bytes())
+    }
+
+    pub fn swap_postcard<T: Serialize + ?Sized>(self, value: &T) -> Result<(), CasError> {
+      self.swap(&encode(value).map_err(KvError::Codec)?)
     }
   }
   #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
@@ -171,11 +213,20 @@ pub mod config {
     Self::Io(msg) => write!(f, "config I/O error: {msg}"),
     Self::Other(msg) => f.write_str(msg),
   });
-  methods! {
-    pub fn get(key: &str) -> Result<Option<String>, ConfigError> { super::imp::config_get(key) }
-    pub fn get_all() -> Result<Vec<(String, String)>, ConfigError> { super::imp::config_get_all() }
-    pub fn get_or(key: &str, default: &str) -> Result<String, ConfigError> { Ok(get(key)?.unwrap_or_else(|| String::from(default))) }
-    pub fn get_required(key: &str) -> Result<String, ConfigError> { get(key)?.ok_or_else(|| ConfigError::Other(format!("missing required config key \"{key}\""))) }
+  pub fn get(key: &str) -> Result<Option<String>, ConfigError> {
+    super::imp::config_get(key)
+  }
+
+  pub fn get_all() -> Result<Vec<(String, String)>, ConfigError> {
+    super::imp::config_get_all()
+  }
+
+  pub fn get_or(key: &str, default: &str) -> Result<String, ConfigError> {
+    Ok(get(key)?.unwrap_or_else(|| String::from(default)))
+  }
+
+  pub fn get_required(key: &str) -> Result<String, ConfigError> {
+    get(key)?.ok_or_else(|| ConfigError::Other(format!("missing required config key \"{key}\"")))
   }
 }
 
@@ -245,18 +296,50 @@ mod imp {
       wit_cfg::Error::Io(msg) => ConfigError::Io(msg),
     }
   }
-  methods! {
-    pub(super) fn kv_open(name: String) -> Result<Store, KvError> { wit_kv::open(&name).map(|b| Store::from_wit(name, b)).map_err(map_kv_err) }
-    pub(super) fn kv_list_keys(store: &Store, cursor: Option<&str>) -> Result<KeyResponse, KvError> { let r = store.bucket().list_keys(cursor).map_err(map_kv_err)?; Ok(KeyResponse { keys: r.keys, cursor: r.cursor }) }
-    pub(super) fn kv_increment(store: &Store, key: &str, delta: i64) -> Result<i64, KvError> { wit_atomics::increment(store.bucket(), key, delta).map_err(map_kv_err) }
-    pub(super) fn kv_cas_new(store: &Store, key: String) -> Result<Cas, KvError> { wit_atomics::Cas::new(store.bucket(), &key).map(|h| Cas::from_wit(key, h)).map_err(map_kv_err) }
-    pub(super) fn kv_cas_current(cas: &Cas) -> Result<Option<Vec<u8>>, KvError> { cas.handle().current().map_err(map_kv_err) }
-    fn collect_keys(keys: &[impl AsRef<str>]) -> Vec<String> { keys.iter().map(|k| String::from(k.as_ref())).collect() }
-    pub(super) fn kv_get_many(store: &Store, keys: &[impl AsRef<str>]) -> Result<Vec<KeyValueEntry>, KvError> { wit_batch::get_many(store.bucket(), &collect_keys(keys)).map_err(map_kv_err) }
-    pub(super) fn kv_set_many(store: &Store, entries: &[(impl AsRef<str>, impl AsRef<[u8]>)]) -> Result<(), KvError> { let o: Vec<(String, Vec<u8>)> = entries.iter().map(|(k, v)| (String::from(k.as_ref()), v.as_ref().to_vec())).collect(); wit_batch::set_many(store.bucket(), &o).map_err(map_kv_err) }
-    pub(super) fn kv_delete_many(store: &Store, keys: &[impl AsRef<str>]) -> Result<(), KvError> { wit_batch::delete_many(store.bucket(), &collect_keys(keys)).map_err(map_kv_err) }
-    pub(super) fn config_get(key: &str) -> Result<Option<String>, ConfigError> { wit_cfg::get(key).map_err(map_cfg_err) }
-    pub(super) fn config_get_all() -> Result<Vec<(String, String)>, ConfigError> { wit_cfg::get_all().map_err(map_cfg_err) }
+  pub(super) fn kv_open(name: String) -> Result<Store, KvError> {
+    wit_kv::open(&name).map(|b| Store::from_wit(name, b)).map_err(map_kv_err)
+  }
+
+  pub(super) fn kv_list_keys(store: &Store, cursor: Option<&str>) -> Result<KeyResponse, KvError> {
+    let r = store.bucket().list_keys(cursor).map_err(map_kv_err)?;
+    Ok(KeyResponse { keys: r.keys, cursor: r.cursor })
+  }
+
+  pub(super) fn kv_increment(store: &Store, key: &str, delta: i64) -> Result<i64, KvError> {
+    wit_atomics::increment(store.bucket(), key, delta).map_err(map_kv_err)
+  }
+
+  pub(super) fn kv_cas_new(store: &Store, key: String) -> Result<Cas, KvError> {
+    wit_atomics::Cas::new(store.bucket(), &key).map(|h| Cas::from_wit(key, h)).map_err(map_kv_err)
+  }
+
+  pub(super) fn kv_cas_current(cas: &Cas) -> Result<Option<Vec<u8>>, KvError> {
+    cas.handle().current().map_err(map_kv_err)
+  }
+
+  fn collect_keys(keys: &[impl AsRef<str>]) -> Vec<String> {
+    keys.iter().map(|k| String::from(k.as_ref())).collect()
+  }
+
+  pub(super) fn kv_get_many(store: &Store, keys: &[impl AsRef<str>]) -> Result<Vec<KeyValueEntry>, KvError> {
+    wit_batch::get_many(store.bucket(), &collect_keys(keys)).map_err(map_kv_err)
+  }
+
+  pub(super) fn kv_set_many(store: &Store, entries: &[(impl AsRef<str>, impl AsRef<[u8]>)]) -> Result<(), KvError> {
+    let o: Vec<(String, Vec<u8>)> = entries.iter().map(|(k, v)| (String::from(k.as_ref()), v.as_ref().to_vec())).collect();
+    wit_batch::set_many(store.bucket(), &o).map_err(map_kv_err)
+  }
+
+  pub(super) fn kv_delete_many(store: &Store, keys: &[impl AsRef<str>]) -> Result<(), KvError> {
+    wit_batch::delete_many(store.bucket(), &collect_keys(keys)).map_err(map_kv_err)
+  }
+
+  pub(super) fn config_get(key: &str) -> Result<Option<String>, ConfigError> {
+    wit_cfg::get(key).map_err(map_cfg_err)
+  }
+
+  pub(super) fn config_get_all() -> Result<Vec<(String, String)>, ConfigError> {
+    wit_cfg::get_all().map_err(map_cfg_err)
   }
   macro_rules! bucket_calls {
     ($($fn:ident($($arg:ident: $ty:ty),*) -> $ret:ty => $method:ident;)*) => {
@@ -290,11 +373,15 @@ mod imp {
   use super::kv::{Cas, CasError, KeyResponse, KeyValueEntry, KvError, Store};
   use super::logging::Level;
   use alloc::{string::String, vec::Vec};
-  methods! {
-    fn unsup_kv() -> KvError { KvError::Other(String::from("wasi:keyvalue requires wasm32 with the `wasi-cloud` feature")) }
-    fn unsup_cfg() -> ConfigError { ConfigError::Other(String::from("wasi:config requires wasm32 with the `wasi-cloud` feature")) }
-    pub(super) fn logging_log(_level: Level, _context: &str, _message: &str) {}
+  fn unsup_kv() -> KvError {
+    KvError::Other(String::from("wasi:keyvalue requires wasm32 with the `wasi-cloud` feature"))
   }
+
+  fn unsup_cfg() -> ConfigError {
+    ConfigError::Other(String::from("wasi:config requires wasm32 with the `wasi-cloud` feature"))
+  }
+
+  pub(super) fn logging_log(_level: Level, _context: &str, _message: &str) {}
   macro_rules! stubs {
     ($($fn:ident($($arg:ident: $ty:ty),*) -> Result<$ret:ty, $err_ty:ty> => $err:expr;)+) => {
       $(pub(super) fn $fn($($arg: $ty),*) -> Result<$ret, $err_ty> { Err($err) })+
