@@ -1038,3 +1038,61 @@ fn posix_tile_store_mid_batch_sync_failure_rolls_back_and_invalidates_active_slo
   verify_inclusion(&ledger.merkle_inclusion_proof(0).unwrap(), &entry_hashes[0], &ledger.merkle_root()).unwrap();
   verify_inclusion(&ledger.merkle_inclusion_proof(255).unwrap(), &eh_255, &ledger.merkle_root()).unwrap();
 }
+
+#[test]
+fn posix_tile_store_ignores_non_canonical_partial_width_filenames() {
+  let tmp = TempDir::new("non-canonical-partial");
+  let store = PosixTileStore::new(tmp.path()).unwrap();
+  let hashes = tile_hashes();
+  let pdir = store.tile_path(0, 0, 1).unwrap().parent().unwrap().to_path_buf();
+  fs::create_dir_all(&pdir).unwrap();
+
+  let decoy_20_bytes: Vec<u8> = (0..20usize).flat_map(|i| *blake3_hash(&format!("decoy-{i}").into_bytes()).as_bytes()).collect();
+  fs::write(pdir.join("020"), &decoy_20_bytes).unwrap();
+  fs::write(pdir.join("+20"), &decoy_20_bytes).unwrap();
+
+  // Neither leading-zero ("020") nor signed ("+20") partial filenames are recognized as valid widths.
+  assert_eq!(store.read_tile(0, 0, 10).unwrap(), None);
+  assert_eq!(store.read_tile(0, 0, 20).unwrap(), None);
+
+  // Writing canonical partial width 5 succeeds without colliding with non-canonical decoy filenames.
+  store.write_tile(0, 0, &hashes[..5]).unwrap();
+  assert_eq!(store.read_tile(0, 0, 5).unwrap().unwrap(), hashes[..5]);
+  assert_eq!(store.read_tile(0, 0, 10).unwrap(), None);
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn verify_prefix_with_root_propagates_tile_store_io_error() {
+  use cordis_integrity::{MlDsa65Keypair, VerifyPolicy};
+
+  let kp = MlDsa65Keypair::from_seed(&[0x33u8; 32]);
+  let pol = VerifyPolicy::with_public_key(kp.public_key());
+  let limits = LedgerLimits { max_entries: 512, ..LedgerLimits::default() };
+
+  let backing = Arc::new(MemoryTileStore::new());
+  let mut ledger = IntegrityLedger::with_tile_store(limits, Arc::clone(&backing) as Arc<dyn MerkleTileStore>);
+  for i in 0..260u64 {
+    ledger.append("io", blake3_hash(&i.to_le_bytes())).unwrap();
+  }
+  let cp_260 = ledger.sign_checkpoint_deterministic(kp.secret_key()).unwrap();
+  for i in 260..300u64 {
+    ledger.append("io", blake3_hash(&i.to_le_bytes())).unwrap();
+  }
+  let cp_300 = ledger.sign_checkpoint_deterministic(kp.secret_key()).unwrap();
+  let wire = ledger.to_postcard().unwrap();
+
+  let faulty = Arc::new(FaultInjectingTileStore::new(Arc::clone(&backing) as Arc<dyn MerkleTileStore>));
+  let reloaded = IntegrityLedger::from_postcard_verified_with_tile_store(&wire, limits, Arc::clone(&faulty) as Arc<dyn MerkleTileStore>).unwrap();
+
+  // Healthy tile store verifies cleanly.
+  assert_eq!(reloaded.try_merkle_root_at(260).unwrap(), Some(cp_260.merkle_root));
+  assert!(reloaded.verify_extends_checkpoint(&cp_260, &pol).is_ok());
+  assert!(reloaded.verify_checkpoint_continuity(&cp_260, &cp_300, &pol).is_ok());
+
+  // Injecting a level-1 tile read error must propagate IntegrityError::Io rather than SequenceMismatch.
+  faulty.fail_read_level.store(1, Ordering::Relaxed);
+  assert!(matches!(reloaded.try_merkle_root_at(260), Err(IntegrityError::Io { .. })));
+  assert!(matches!(reloaded.verify_extends_checkpoint(&cp_260, &pol), Err(IntegrityError::Io { .. })));
+  assert!(matches!(reloaded.verify_checkpoint_continuity(&cp_260, &cp_300, &pol), Err(IntegrityError::Io { .. })));
+}
