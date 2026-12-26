@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 #![cfg(all(feature = "host", feature = "wasi-http", any(feature = "bridges", feature = "wasi-cloud"), not(target_arch = "wasm32")))]
 
+#[path = "../../../tests/common_cfg_val.rs"]
+pub(crate) mod common_cfg_val;
+
 #[allow(dead_code, unused_macros, unused_imports)]
 #[path = "suite/common.rs"]
 mod common;
@@ -27,52 +30,14 @@ use std::collections::HashSet;
 use std::hint::black_box;
 #[cfg(feature = "bridges")]
 use std::sync::Arc;
-use std::time::Instant;
 use url::Url;
 
-const ROUNDS: usize = 7;
+#[path = "../../../tests/common_bench.rs"]
+mod common_bench;
+use common_bench::bench_async;
 
-fn median_ns(mut samples: Vec<f64>) -> f64 {
-  samples.sort_by(f64::total_cmp);
-  samples[samples.len() / 2]
-}
-
-fn bench_sync<F: FnMut()>(name: &str, iters: usize, mut f: F) -> f64 {
-  for _ in 0..(iters / 10).max(5) {
-    f();
-  }
-  let mut samples = Vec::with_capacity(ROUNDS);
-  for _ in 0..ROUNDS {
-    let start = Instant::now();
-    for _ in 0..iters {
-      f();
-    }
-    samples.push(start.elapsed().as_nanos() as f64 / iters as f64);
-  }
-  let med = median_ns(samples);
-  println!("BENCH|{name}|{med:.1}");
-  med
-}
-
-async fn bench_async<F, Fut>(name: &str, iters: usize, mut f: F) -> f64
-where
-  F: FnMut() -> Fut,
-  Fut: std::future::Future<Output = ()>,
-{
-  for _ in 0..(iters / 10).max(3) {
-    f().await;
-  }
-  let mut samples = Vec::with_capacity(ROUNDS);
-  for _ in 0..ROUNDS {
-    let start = Instant::now();
-    for _ in 0..iters {
-      f().await;
-    }
-    samples.push(start.elapsed().as_nanos() as f64 / iters as f64);
-  }
-  let med = median_ns(samples);
-  println!("BENCH|{name}|{med:.1}");
-  med
+fn bench_sync<F: FnMut()>(name: &str, iters: usize, f: F) -> f64 {
+  common_bench::bench_pipe_compact(name, 7, 5, 0, iters, f)
 }
 
 fn build_echo_plugin_wasm() -> Vec<u8> {

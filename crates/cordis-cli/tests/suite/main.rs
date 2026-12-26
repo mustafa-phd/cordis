@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 #![recursion_limit = "256"]
 
+#[cfg(feature = "runtime")]
+#[path = "../../../../tests/common_cfg_val.rs"]
+pub(crate) mod common_cfg_val;
 #[path = "../../../../tests/common_temp_dir.rs"]
 mod common_temp_dir;
 

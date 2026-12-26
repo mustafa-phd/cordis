@@ -1,34 +1,19 @@
 #![forbid(unsafe_code)]
 #![cfg(all(feature = "runtime", feature = "std"))]
 
+#[path = "../../../tests/common_bench.rs"]
+mod common_bench;
+
 use std::collections::BTreeMap;
 use std::hint::black_box;
-use std::time::{Duration, Instant};
 
 use cordis_package_sdk::__apply_trait_plugin;
 use cordis_package_sdk::prelude::*;
 use cordis_package_sdk::runtime::{dispatch_call, dispatch_event, run_disposers};
 use cordis_package_sdk::wasi_http::{Method, Request, Response, Router};
 
-const SAMPLES: usize = 9;
-
-fn bench(name: &str, iters: u32, mut f: impl FnMut()) -> f64 {
-  for _ in 0..(iters / 10).max(16) {
-    f();
-  }
-  let mut times = [Duration::ZERO; SAMPLES];
-  for slot in &mut times {
-    let start = Instant::now();
-    for _ in 0..iters {
-      f();
-    }
-    *slot = start.elapsed();
-  }
-  times.sort_unstable();
-  let median = times[SAMPLES / 2];
-  let ns_per_op = median.as_secs_f64() * 1e9 / f64::from(iters);
-  println!("BENCH|{name:<36}|{ns_per_op:>10.1}");
-  ns_per_op
+fn bench(name: &str, iters: u32, f: impl FnMut()) -> f64 {
+  common_bench::bench_pipe_compact(name, 9, 16, 36, iters as usize, f)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

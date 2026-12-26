@@ -156,40 +156,24 @@ impl MemWatcherHarness {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "../../../../tests/common_async.rs"]
+mod common_async;
+
+#[cfg(not(target_arch = "wasm32"))]
 pub async fn attach_ready_watcher(
   fs: &cordis_fs::Fs, watch_url: url::Url, cache: Arc<std::sync::RwLock<TemplateCache>>, on_inv: cordis_template::InvalidationListener, label: &str,
 ) -> cordis_template::TemplateWatcher {
-  use std::sync::Mutex;
-  use std::time::Duration;
-
   let fs_watcher = fs.watch_with(watch_url, cordis_fs::WatchOptions { filter: None, debounce_ms: Some(10) }).unwrap();
-  let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
-  let ready_cell = Arc::new(Mutex::new(Some(ready_tx)));
-  let _ready_unsub = fs_watcher.on_ready(move || {
-    if let Some(tx) = ready_cell.lock().unwrap().take() {
-      let _ = tx.send(());
-    }
-  });
+  let (signal, ready_rx) = common_async::ready_signal();
+  let _ready_unsub = fs_watcher.on_ready(signal);
   let watcher = cordis_template::TemplateWatcher::attach(fs_watcher, cache, Some(on_inv));
-  tokio::time::timeout(Duration::from_secs(5), ready_rx).await.unwrap_or_else(|_| panic!("timed out waiting for {label} readiness")).expect("watcher ready channel closed");
+  common_async::wait_ready(std::time::Duration::from_secs(5), ready_rx, label).await;
   watcher
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub async fn wait_until_notified(notify: &tokio::sync::Notify, timeout: std::time::Duration, mut pred: impl FnMut() -> bool, msg: &str) {
-  tokio::time::timeout(timeout, async {
-    loop {
-      let notified = notify.notified();
-      tokio::pin!(notified);
-      notified.as_mut().enable();
-      if pred() {
-        break;
-      }
-      notified.await;
-    }
-  })
-  .await
-  .unwrap_or_else(|_| panic!("{msg}"));
+pub async fn wait_until_notified(notify: &tokio::sync::Notify, timeout: std::time::Duration, pred: impl FnMut() -> bool, msg: &str) {
+  common_async::wait_notified_or_panic(notify, timeout, pred, msg).await;
 }
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]

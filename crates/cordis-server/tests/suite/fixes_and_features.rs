@@ -106,27 +106,7 @@ fn server_config_schema_matches_serde_and_rejects_invalid_and_phantom_fields() {
   // Full JSON <-> ConfigValue <-> ServerConfig round-trip when json feature is enabled
   #[cfg(feature = "json")]
   {
-    fn json_to_cv(v: &serde_json::Value) -> ConfigValue {
-      match v {
-        serde_json::Value::Null => ConfigValue::Null,
-        serde_json::Value::Bool(b) => ConfigValue::Bool(*b),
-        serde_json::Value::Number(n) => n.as_i64().map_or_else(|| ConfigValue::Float(n.as_f64().unwrap_or(0.0)), ConfigValue::Int),
-        serde_json::Value::String(s) => ConfigValue::String(s.clone()),
-        serde_json::Value::Array(a) => ConfigValue::Array(a.iter().map(json_to_cv).collect()),
-        serde_json::Value::Object(m) => ConfigValue::object(m.iter().map(|(k, v)| (k.clone(), json_to_cv(v))).collect::<Vec<_>>()),
-      }
-    }
-    fn cv_to_json(v: &ConfigValue) -> serde_json::Value {
-      match v {
-        ConfigValue::Null => serde_json::Value::Null,
-        ConfigValue::Bool(b) => serde_json::Value::Bool(*b),
-        ConfigValue::Int(i) => serde_json::Value::Number((*i).into()),
-        ConfigValue::Float(f) => serde_json::Number::from_f64(*f).map_or(serde_json::Value::Null, serde_json::Value::Number),
-        ConfigValue::String(s) => serde_json::Value::String(s.clone()),
-        ConfigValue::Array(a) => serde_json::Value::Array(a.iter().map(cv_to_json).collect()),
-        ConfigValue::Object(m) => serde_json::Value::Object(m.iter().map(|(k, v)| (k.clone(), cv_to_json(v))).collect()),
-      }
-    }
+    crate::common_cfg_val::define_json_helpers!();
 
     let default_cv = json_to_cv(&serde_json::to_value(&def).unwrap());
     assert!(schema.validate(&default_cv).is_ok(), "serialized ServerConfig::default() must pass config_schema(): {:?}", schema.validate(&default_cv));

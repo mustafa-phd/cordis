@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[path = "../../../tests/common_bench.rs"]
+mod common_bench;
 #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
 #[path = "../../../tests/common_temp_dir.rs"]
 mod common_temp_dir;
@@ -9,7 +11,6 @@ use std::collections::BTreeMap;
 use std::hint::black_box;
 #[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use cordis_fs::{CompiledWatchFilter, FsIntercept, FsPermissionSet, FsPolicy, GlobMatcher, WatchFilter, assert_location, decode_percent_strict, is_url, resolve_path};
 #[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
@@ -20,24 +21,8 @@ use cordis_fs::{MemoryFs, MemoryTree, WalkOptions};
 use futures_util::StreamExt;
 use url::Url;
 
-fn bench(name: &str, iters: u32, mut f: impl FnMut()) -> f64 {
-  for _ in 0..(iters / 10).max(1) {
-    f();
-  }
-  const SAMPLES: usize = 7;
-  let mut times = [Duration::ZERO; SAMPLES];
-  for slot in &mut times {
-    let start = Instant::now();
-    for _ in 0..iters {
-      f();
-    }
-    *slot = start.elapsed();
-  }
-  times.sort_unstable();
-  let median = times[SAMPLES / 2];
-  let ns_per_op = median.as_secs_f64() * 1e9 / f64::from(iters);
-  println!("{name:<42} {ns_per_op:>10.1} ns/op  (median of {SAMPLES} x {iters})");
-  ns_per_op
+fn bench(name: &str, iters: u32, f: impl FnMut()) -> f64 {
+  common_bench::bench_width(name, 42, iters, f)
 }
 
 #[cfg(feature = "memory")]

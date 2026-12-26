@@ -45,18 +45,9 @@ impl Plugin for BenchPlugin {
   }
 }
 
-fn median_ns(rounds: usize, iters: u64, mut f: impl FnMut()) -> f64 {
-  // Warmup
-  f();
-  let mut samples = Vec::with_capacity(rounds);
-  for _ in 0..rounds {
-    let t = Instant::now();
-    f();
-    samples.push(t.elapsed().as_nanos() as f64 / iters as f64);
-  }
-  samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
-  samples[rounds / 2]
-}
+#[path = "../../../../tests/common_bench.rs"]
+mod common_bench;
+use common_bench::median_ns;
 
 #[test]
 #[ignore = "comprehensive round-2 release benchmark harness"]

@@ -2,6 +2,10 @@
 #![recursion_limit = "256"]
 
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
+#[path = "../../../tests/common_cfg_val.rs"]
+pub(crate) mod common_cfg_val;
+
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 #[path = "suite/common.rs"]
 mod common;
 

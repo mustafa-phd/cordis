@@ -1,30 +1,13 @@
-use std::collections::HashMap;
-use std::hint::black_box;
-use std::time::{Duration, Instant};
+#[path = "../../../../tests/common_bench.rs"]
+mod common_bench;
 
+use std::collections::HashMap;
+
+use common_bench::bench_sync_acc as bench_sync;
 use cordis_template::{CompiledTemplate, RenderContext, TemplateCompiler, TemplateService, TemplateValue, VmLimits, render_stream, render_to_string, render_to_string_async};
 use futures_util::StreamExt;
 
 use crate::{compile, ctx_with_components, map, props};
-
-fn bench_sync<F: FnMut() -> usize>(name: &str, warmup: usize, iters: usize, mut f: F) {
-  for _ in 0..warmup {
-    black_box(f());
-  }
-  let start = Instant::now();
-  let mut acc = 0usize;
-  for _ in 0..iters {
-    acc = acc.wrapping_add(black_box(f()));
-  }
-  let elapsed = start.elapsed();
-  print_result(name, iters, elapsed, acc);
-}
-
-fn print_result(name: &str, iters: usize, elapsed: Duration, acc: usize) {
-  let ns_per_iter = elapsed.as_nanos() as f64 / iters as f64;
-  let ops_per_sec = if elapsed.as_secs_f64() > 0.0 { iters as f64 / elapsed.as_secs_f64() } else { 0.0 };
-  println!("BENCH {:<32} | {:>10.1} ns/op | {:>12.1} ops/s | total {:>7.2} ms | acc={}", name, ns_per_iter, ops_per_sec, elapsed.as_secs_f64() * 1000.0, acc);
-}
 
 fn complex_template_source() -> &'static str {
   r#"---

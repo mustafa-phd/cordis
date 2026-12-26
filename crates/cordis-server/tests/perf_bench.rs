@@ -1,13 +1,17 @@
+#![forbid(unsafe_code)]
 #![cfg(all(not(target_arch = "wasm32"), feature = "acl", feature = "compression", feature = "cors", feature = "forwarded", feature = "rate-limit",))]
 
+#[path = "../../../tests/common_bench.rs"]
+mod common_bench;
 #[cfg(feature = "static-files")]
 #[path = "../../../tests/common_temp_dir.rs"]
 mod common_temp_dir;
 
 use std::hint::black_box;
 use std::net::{IpAddr, Ipv4Addr};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
+use common_bench::bench;
 use cordis_core::Context;
 use cordis_server::acl::{AclConfig, AllowedHosts};
 use cordis_server::compression::select_compression;
@@ -19,25 +23,6 @@ use cordis_server::rate_limit::{RateLimitConfig, RateLimitStore};
 use cordis_server::sse::SseEvent;
 use cordis_server::{CompressionConfig, Headers, Path, Request, RouteOptions, Server, ServerConfig};
 use serde::Deserialize;
-
-fn bench(name: &str, iters: u32, mut f: impl FnMut()) {
-  for _ in 0..(iters / 10).max(1) {
-    f();
-  }
-  const SAMPLES: usize = 7;
-  let mut times = [Duration::ZERO; SAMPLES];
-  for slot in &mut times {
-    let start = Instant::now();
-    for _ in 0..iters {
-      f();
-    }
-    *slot = start.elapsed();
-  }
-  times.sort_unstable();
-  let median = times[SAMPLES / 2];
-  let ns_per_op = median.as_secs_f64() * 1e9 / f64::from(iters);
-  println!("{name:<36} {ns_per_op:>10.1} ns/op  (median of {SAMPLES} x {iters})");
-}
 
 #[derive(Deserialize)]
 #[allow(dead_code)]

@@ -2979,26 +2979,20 @@ async fn sync_hmr_unregisters_removed_plugins_and_include_reload_watch_fires_aft
 }
 
 #[cfg(all(feature = "hmr", feature = "template", feature = "server"))]
-#[tokio::test]
-async fn template_routes_render_over_http_and_update_after_hmr_edit() {
-  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+struct TemplateHmrHarness {
+  port: u16,
+  rt: cordis_cli::NativeRuntime,
+  hmr: WasmHmr,
+  watcher: Arc<cordis_fs::Watcher>,
+  rx: tokio::sync::broadcast::Receiver<cordis_cli::HmrEventEnvelope>,
+}
 
-  async fn http_get_raw(port: u16, path: &str) -> String {
-    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.expect("connect to server");
-    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-    s.write_all(req.as_bytes()).await.expect("write HTTP request");
-    let mut buf = Vec::new();
-    s.read_to_end(&mut buf).await.expect("read HTTP response");
-    String::from_utf8_lossy(&buf).into_owned()
-  }
-
-  let dir = TestProject::new("template-routes-http-hmr");
-  std::fs::create_dir_all(dir.path().join("pages")).unwrap();
-  let page = dir.path().join("pages/index.cordis");
-  std::fs::write(&page, "<h1>Hello v1</h1>").unwrap();
-  dir.write_file(
-    "cordis.yml",
-    r#"
+#[cfg(all(feature = "hmr", feature = "template", feature = "server"))]
+impl TemplateHmrHarness {
+  async fn boot(dir: &TestProject, hmr_cfg: HmrConfig) -> Self {
+    dir.write_file(
+      "cordis.yml",
+      r#"
 - id: srv
   name: "@cordisjs/server"
   config:
@@ -3014,44 +3008,52 @@ async fn template_routes_render_over_http_and_update_after_hmr_edit() {
     routes:
       "/": "index.cordis"
 "#,
-  );
+    );
+    let cfg = dir.worker_config_no_env();
+    let rt = crate::common::try_boot_runtime_with_env(&cfg, None).await.expect("boot runtime with server + template routes");
+    let port = rt.ctx().get_service::<cordis_server::Server>().expect("Server service registered").port();
+    let hmr = WasmHmr::new(rt.ctx().clone(), rt.wasm_loader().clone(), hmr_cfg);
+    hmr.bind_template_registry(rt.template_services());
+    let fs = setup_local_fs();
+    let watcher = hmr.watch_dir(&fs, url::Url::from_directory_path(dir.path()).unwrap()).unwrap();
+    wait_watcher_ready(&watcher).await;
+    let rx = hmr.subscribe();
+    Self { port, rt, hmr, watcher, rx }
+  }
 
-  let cfg = WorkerConfig {
-    path: dir.cfg_path().to_string_lossy().into_owned(),
-    base_url: Some(dir.path().to_string_lossy().into_owned()),
-    watch: false,
-    env: crate::common::no_env_opts(),
-    ..Default::default()
-  };
-  let rt = crate::common::try_boot_runtime_with_env(&cfg, None).await.expect("boot runtime with server + template routes");
-  let server = rt.ctx().get_service::<cordis_server::Server>().expect("Server service registered");
-  let port = server.port();
+  async fn get(&self, path: &str) -> String {
+    crate::common::send_raw_http_get(self.port, path).await
+  }
+
+  async fn shutdown(self) {
+    self.watcher.dispose();
+    self.hmr.dispose();
+    self.rt.shutdown().await;
+  }
+}
+
+#[cfg(all(feature = "hmr", feature = "template", feature = "server"))]
+#[tokio::test]
+async fn template_routes_render_over_http_and_update_after_hmr_edit() {
+  let dir = TestProject::new("template-routes-http-hmr");
+  let page = dir.write_file("pages/index.cordis", "<h1>Hello v1</h1>");
+  let mut harness = TemplateHmrHarness::boot(&dir, HmrConfig { debounce: Duration::from_millis(50), max_wait: Duration::from_millis(150), ..Default::default() }).await;
 
   // Initial HTTP GET renders mounted template with HTTP 200.
-  let resp1 = http_get_raw(port, "/").await;
+  let resp1 = harness.get("/").await;
   assert!(resp1.starts_with("HTTP/1.1 200"), "expected 200 before HMR edit, got: {resp1:?}");
   assert!(resp1.contains("<h1>Hello v1</h1>"), "expected initial HTML, got: {resp1:?}");
 
-  // Attach WasmHmr watching the project root and edit pages/index.cordis on disk.
-  let hmr = WasmHmr::new(rt.ctx().clone(), rt.wasm_loader().clone(), HmrConfig { debounce: Duration::from_millis(50), max_wait: Duration::from_millis(150), ..Default::default() });
-  hmr.bind_template_registry(rt.template_services());
-  let fs = setup_local_fs();
-  let watcher = hmr.watch_dir(&fs, url::Url::from_directory_path(dir.path()).unwrap()).unwrap();
-  wait_watcher_ready(&watcher).await;
-  let mut rx = hmr.subscribe();
-
   std::fs::write(&page, "<h1>Hello v2</h1>").unwrap();
-  let ev = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
+  let ev = next_hmr_event(&mut harness.rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
   assert!(matches!(ev, ReloadEvent::FullReload { .. }));
 
   // Subsequent HTTP GET must render updated HTML with HTTP 200 (never 404).
-  let resp2 = http_get_raw(port, "/").await;
+  let resp2 = harness.get("/").await;
   assert!(resp2.starts_with("HTTP/1.1 200"), "expected 200 after HMR edit, got: {resp2:?}");
   assert!(resp2.contains("<h1>Hello v2</h1>"), "expected updated HTML after HMR edit, got: {resp2:?}");
 
-  watcher.dispose();
-  hmr.dispose();
-  rt.shutdown().await;
+  harness.shutdown().await;
 }
 
 #[cfg(feature = "template")]
@@ -3086,228 +3088,95 @@ fn template_schema_validates_dir_root_routes_and_render_options() {
 }
 
 #[cfg(all(feature = "hmr", feature = "template", feature = "server"))]
-async fn http_get_raw_local(port: u16, path: &str) -> String {
-  use tokio::io::{AsyncReadExt, AsyncWriteExt};
-  let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.expect("connect to server");
-  let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-  s.write_all(req.as_bytes()).await.expect("write HTTP request");
-  let mut buf = Vec::new();
-  s.read_to_end(&mut buf).await.expect("read HTTP response");
-  String::from_utf8_lossy(&buf).into_owned()
-}
-
-#[cfg(all(feature = "hmr", feature = "template", feature = "server"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn template_hmr_reloads_reverse_dependents_and_enforces_root_dir_eviction_and_isolation() {
   let dir = TestProject::new("template-hmr-rev-deps-and-root");
-  let pages = dir.create_dir("pages");
-  let badge = pages.join("badge.cordis");
-  let index = pages.join("index.cordis");
-  let extra = pages.join("extra.cordis");
-  let outside = dir.path().join("outside.cordis");
-  std::fs::write(&badge, "<span>Badge v1</span>").unwrap();
-  std::fs::write(&index, "---\nimport Badge from './badge.cordis';\n---\n<main><Badge /></main>").unwrap();
-  std::fs::write(&extra, "<p>Extra</p>").unwrap();
-  std::fs::write(&outside, "<p>Outside v1</p>").unwrap();
+  let badge = dir.write_file("pages/badge.cordis", "<span>Badge v1</span>");
+  let _index = dir.write_file("pages/index.cordis", "---\nimport Badge from './badge.cordis';\n---\n<main><Badge /></main>");
+  let extra = dir.write_file("pages/extra.cordis", "<p>Extra</p>");
+  let outside = dir.write_file("outside.cordis", "<p>Outside v1</p>");
 
-  dir.write_file(
-    "cordis.yml",
-    r#"
-- id: srv
-  name: "@cordisjs/server"
-  config:
-    host: "127.0.0.1"
-    port: 0
-- id: tpl
-  name: "@cordisjs/template"
-  config:
-    dir: "pages"
-    render_options:
-      nonce_policy: "disabled"
-      emit_link_headers: false
-    routes:
-      "/": "index.cordis"
-"#,
-  );
+  let mut harness = TemplateHmrHarness::boot(&dir, HmrConfig { debounce: Duration::from_millis(40), max_wait: Duration::from_millis(120), ..Default::default() }).await;
 
-  let cfg = WorkerConfig {
-    path: dir.cfg_path().to_string_lossy().into_owned(),
-    base_url: Some(dir.path().to_string_lossy().into_owned()),
-    watch: false,
-    env: crate::common::no_env_opts(),
-    ..Default::default()
-  };
-  let rt = crate::common::try_boot_runtime_with_env(&cfg, None).await.expect("boot runtime");
-  let server = rt.ctx().get_service::<cordis_server::Server>().expect("Server registered");
-  let port = server.port();
-
-  let resp1 = http_get_raw_local(port, "/").await;
+  let resp1 = harness.get("/").await;
   assert!(resp1.starts_with("HTTP/1.1 200") && resp1.contains("Badge v1"), "initial render: {resp1:?}");
-
-  let hmr = WasmHmr::new(rt.ctx().clone(), rt.wasm_loader().clone(), HmrConfig { debounce: Duration::from_millis(40), max_wait: Duration::from_millis(120), ..Default::default() });
-  hmr.bind_template_registry(rt.template_services());
-  let fs = setup_local_fs();
-  let watcher = hmr.watch_dir(&fs, url::Url::from_directory_path(dir.path()).unwrap()).unwrap();
-  wait_watcher_ready(&watcher).await;
-  let mut rx = hmr.subscribe();
 
   // 1. Editing imported component `pages/badge.cordis` reloads reverse dependent `pages/index.cordis` (never 404).
   std::fs::write(&badge, "<span>Badge v2</span>").unwrap();
-  let _ = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
-  let resp2 = http_get_raw_local(port, "/").await;
+  let _ = next_hmr_event(&mut harness.rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
+  let resp2 = harness.get("/").await;
   assert!(resp2.starts_with("HTTP/1.1 200") && resp2.contains("Badge v2"), "reverse dependent must render v2: {resp2:?}");
 
   // 2. Editing out-of-root `outside.cordis` must NOT leak into the `pages`-scoped template cache
   //    or trigger an out-of-root reload event.
   std::fs::write(&outside, "<p>Outside v2</p>").unwrap();
   std::fs::write(&badge, "<span>Badge v3</span>").unwrap();
-  let ev = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
+  let ev = next_hmr_event(&mut harness.rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
   if let ReloadEvent::FullReload { reason } = &ev {
     assert!(!reason.contains("outside.cordis"), "out-of-root edit must not trigger reload: {reason}");
   }
-  let resp3 = http_get_raw_local(port, "/").await;
+  let resp3 = harness.get("/").await;
   assert!(resp3.starts_with("HTTP/1.1 200") && resp3.contains("Badge v3"), "in-root edit after out-of-root edit must render v3: {resp3:?}");
-  let tpl_svcs = rt.template_services().active_services();
+  let tpl_svcs = harness.rt.template_services().active_services();
   crate::common::assert_err_contains(tpl_svcs[0].render("outside.cordis", &HashMap::new()), "outside.cordis");
 
   // 3. Deleting `pages/extra.cordis` evicts it from the cache.
   assert!(tpl_svcs[0].render("extra.cordis", &HashMap::new()).is_ok(), "extra.cordis must be preloaded before deletion");
   std::fs::remove_file(&extra).unwrap();
-  let _ = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
+  let _ = next_hmr_event(&mut harness.rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
   crate::common::assert_err_contains(tpl_svcs[0].render("extra.cordis", &HashMap::new()), "extra.cordis");
 
-  watcher.dispose();
-  hmr.dispose();
-  rt.shutdown().await;
+  harness.shutdown().await;
 }
 
 #[cfg(all(feature = "hmr", feature = "template", feature = "server"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn template_hmr_overflow_rescans_and_reloads_template_cache() {
   let dir = TestProject::new("template-hmr-overflow-rescan");
-  let pages = dir.create_dir("pages");
-  let index = pages.join("index.cordis");
-  let other = pages.join("other.cordis");
-  std::fs::write(&index, "<h1>Overflow v1</h1>").unwrap();
-  std::fs::write(&other, "<p>Other v1</p>").unwrap();
-
-  dir.write_file(
-    "cordis.yml",
-    r#"
-- id: srv
-  name: "@cordisjs/server"
-  config:
-    host: "127.0.0.1"
-    port: 0
-- id: tpl
-  name: "@cordisjs/template"
-  config:
-    dir: "pages"
-    render_options:
-      nonce_policy: "disabled"
-      emit_link_headers: false
-    routes:
-      "/": "index.cordis"
-"#,
-  );
-
-  let cfg = WorkerConfig {
-    path: dir.cfg_path().to_string_lossy().into_owned(),
-    base_url: Some(dir.path().to_string_lossy().into_owned()),
-    watch: false,
-    env: crate::common::no_env_opts(),
-    ..Default::default()
-  };
-  let rt = crate::common::try_boot_runtime_with_env(&cfg, None).await.expect("boot runtime");
-  let server = rt.ctx().get_service::<cordis_server::Server>().expect("Server registered");
-  let port = server.port();
+  let index = dir.write_file("pages/index.cordis", "<h1>Overflow v1</h1>");
+  let other = dir.write_file("pages/other.cordis", "<p>Other v1</p>");
 
   // max_pending: 1 forces watch queue overflow when 2 files change in the same debounce window.
-  let hmr = WasmHmr::new(rt.ctx().clone(), rt.wasm_loader().clone(), HmrConfig { debounce: Duration::from_millis(60), max_wait: Duration::from_millis(200), max_pending: 1, ..Default::default() });
-  hmr.bind_template_registry(rt.template_services());
-  let fs = setup_local_fs();
-  let watcher = hmr.watch_dir(&fs, url::Url::from_directory_path(dir.path()).unwrap()).unwrap();
-  wait_watcher_ready(&watcher).await;
-  let mut rx = hmr.subscribe();
+  let mut harness = TemplateHmrHarness::boot(&dir, HmrConfig { debounce: Duration::from_millis(60), max_wait: Duration::from_millis(200), max_pending: 1, ..Default::default() }).await;
 
   std::fs::write(&index, "<h1>Overflow v2</h1>").unwrap();
   std::fs::write(&other, "<p>Other v2</p>").unwrap();
-  let _ = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { reason } if reason.contains("overflow"))).await;
+  let _ = next_hmr_event(&mut harness.rx, |e| matches!(e, ReloadEvent::FullReload { reason } if reason.contains("overflow"))).await;
 
-  let resp = http_get_raw_local(port, "/").await;
+  let resp = harness.get("/").await;
   assert!(resp.starts_with("HTTP/1.1 200") && resp.contains("Overflow v2"), "overflow rescan must reload templates: {resp:?}");
 
-  watcher.dispose();
-  hmr.dispose();
-  rt.shutdown().await;
+  harness.shutdown().await;
 }
 
 #[cfg(all(feature = "hmr", feature = "template", feature = "server"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn template_hmr_single_file_o1_reload_and_compile_error_overlay() {
   let dir = TestProject::new("template-hmr-o1-and-compile-err");
-  let pages = dir.create_dir("pages");
-  let index = pages.join("index.cordis");
-  std::fs::write(&index, "<h1>Initial v1</h1>").unwrap();
+  let index = dir.write_file("pages/index.cordis", "<h1>Initial v1</h1>");
   for i in 0..40 {
-    std::fs::write(pages.join(format!("sibling_{i:02}.cordis")), format!("<p>Sibling {i}</p>")).unwrap();
+    dir.write_file(&format!("pages/sibling_{i:02}.cordis"), format!("<p>Sibling {i}</p>"));
   }
 
-  dir.write_file(
-    "cordis.yml",
-    r#"
-- id: srv
-  name: "@cordisjs/server"
-  config:
-    host: "127.0.0.1"
-    port: 0
-- id: tpl
-  name: "@cordisjs/template"
-  config:
-    dir: "pages"
-    render_options:
-      nonce_policy: "disabled"
-      emit_link_headers: false
-    routes:
-      "/": "index.cordis"
-"#,
-  );
+  let mut harness = TemplateHmrHarness::boot(&dir, HmrConfig { debounce: Duration::from_millis(40), max_wait: Duration::from_millis(120), ..Default::default() }).await;
 
-  let cfg = WorkerConfig {
-    path: dir.cfg_path().to_string_lossy().into_owned(),
-    base_url: Some(dir.path().to_string_lossy().into_owned()),
-    watch: false,
-    env: crate::common::no_env_opts(),
-    ..Default::default()
-  };
-  let rt = crate::common::try_boot_runtime_with_env(&cfg, None).await.expect("boot runtime");
-  let server = rt.ctx().get_service::<cordis_server::Server>().expect("Server registered");
-  let port = server.port();
-
-  let tpl_svc = rt.template_services().active_services().into_iter().next().expect("active template service");
+  let tpl_svc = harness.rt.template_services().active_services().into_iter().next().expect("active template service");
   let cache = tpl_svc.cache();
   // Remove one sibling from cache manually: an O(1) single-file edit to `index.cordis` must NOT
   // walk the directory or restore unrelated siblings via `collect_disk_templates`.
   assert!(!cordis_core::lock::write(&cache).remove_path(Path::new("sibling_00.cordis")).is_empty());
   assert!(cordis_core::lock::read(&cache).get_by_path(Path::new("sibling_00.cordis")).is_none());
 
-  let hmr = WasmHmr::new(rt.ctx().clone(), rt.wasm_loader().clone(), HmrConfig { debounce: Duration::from_millis(40), max_wait: Duration::from_millis(120), ..Default::default() });
-  hmr.bind_template_registry(rt.template_services());
-  let fs = setup_local_fs();
-  let watcher = hmr.watch_dir(&fs, url::Url::from_directory_path(dir.path()).unwrap()).unwrap();
-  wait_watcher_ready(&watcher).await;
-  let mut rx = hmr.subscribe();
-
   // 1. Single-file valid edit reloads `index.cordis` cleanly without scanning/restoring `sibling_00.cordis`.
   std::fs::write(&index, "<h1>Updated v2</h1>").unwrap();
-  let _ = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
-  let resp = http_get_raw_local(port, "/").await;
+  let _ = next_hmr_event(&mut harness.rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
+  let resp = harness.get("/").await;
   assert!(resp.starts_with("HTTP/1.1 200") && resp.contains("Updated v2"), "expected v2: {resp:?}");
   assert!(cordis_core::lock::read(&cache).get_by_path(Path::new("sibling_00.cordis")).is_none(), "single-file template edit must be O(1) and not walk/restore unrelated templates");
 
   // 2. Saving a syntactically invalid template emits `ReloadEvent::Failed` (Compile) and suppresses `FullReload`.
   std::fs::write(&index, "<div>{ unclosed").unwrap();
-  let ev = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::Failed { .. } | ReloadEvent::FullReload { .. })).await;
+  let ev = next_hmr_event(&mut harness.rx, |e| matches!(e, ReloadEvent::Failed { .. } | ReloadEvent::FullReload { .. })).await;
   match ev {
     ReloadEvent::Failed { path, error } => {
       assert!(path.contains("index.cordis"), "unexpected path: {path}");
@@ -3317,15 +3186,13 @@ async fn template_hmr_single_file_o1_reload_and_compile_error_overlay() {
     other => panic!("expected ReloadEvent::Failed on syntax error, got: {other:?}"),
   }
   // Verify no stray FullReload followed in the same batch.
-  assert!(rx.try_recv().is_err(), "FullReload must be suppressed when template compile fails");
+  assert!(harness.rx.try_recv().is_err(), "FullReload must be suppressed when template compile fails");
 
   // 3. Fixing the syntax error recompiles cleanly and emits `ReloadEvent::FullReload`.
   std::fs::write(&index, "<h1>Recovered v3</h1>").unwrap();
-  let _ = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
-  let resp3 = http_get_raw_local(port, "/").await;
+  let _ = next_hmr_event(&mut harness.rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
+  let resp3 = harness.get("/").await;
   assert!(resp3.starts_with("HTTP/1.1 200") && resp3.contains("Recovered v3"), "expected v3: {resp3:?}");
 
-  watcher.dispose();
-  hmr.dispose();
-  rt.shutdown().await;
+  harness.shutdown().await;
 }
