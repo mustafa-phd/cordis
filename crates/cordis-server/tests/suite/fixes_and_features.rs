@@ -170,53 +170,8 @@ fn server_config_schema_matches_serde_and_rejects_invalid_and_phantom_fields() {
 #[cfg(all(feature = "static-files", feature = "compression"))]
 #[tokio::test]
 async fn static_files_precompressed_respects_directories_denied_paths_and_precompressed_only() {
-  use cordis_fs::{Capabilities, FsError, FsErrorCode, FsProvider, FsResult, LocalFs, OpContext, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps};
+  use crate::common::HookedLocalFs;
   use std::sync::Arc;
-  use url::Url;
-
-  struct DenyExactPathFs {
-    inner: LocalFs,
-    denied_suffix: String,
-  }
-  impl FsProvider for DenyExactPathFs {
-    fn capabilities(&self) -> Capabilities {
-      self.inner.capabilities()
-    }
-    fn supported_ops(&self) -> SupportedOps {
-      self.inner.supported_ops()
-    }
-    fn read(&self, url: Url, opts: ReadOptions, ctx: &OpContext) -> cordis_fs::BoxFuture<'_, FsResult<ReadResult>> {
-      self.inner.read(url, opts, ctx)
-    }
-    fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> cordis_fs::BoxFuture<'_, FsResult<Stats>> {
-      self.inner.stat(url, follow, ctx)
-    }
-    fn realpath(&self, url: Url, ctx: &OpContext) -> cordis_fs::BoxFuture<'_, FsResult<RealpathResult>> {
-      self.inner.realpath(url, ctx)
-    }
-    fn resolve_and_stat(&self, url: Url, follow: bool, ctx: &OpContext) -> cordis_fs::BoxFuture<'_, FsResult<ResolveAndStatResult>> {
-      if url.path().ends_with(&self.denied_suffix) {
-        return Box::pin(async move { Err(FsError::new(FsErrorCode::PermissionDenied, Some(url), "denied direct target")) });
-      }
-      self.inner.resolve_and_stat(url, follow, ctx)
-    }
-    fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions, ctx: &OpContext) -> cordis_fs::BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {
-      let denied = self.denied_suffix.clone();
-      let owned = urls.to_vec();
-      let ctx = ctx.clone();
-      Box::pin(async move {
-        let mut out = Vec::with_capacity(owned.len());
-        for u in owned {
-          if u.path().ends_with(&denied) {
-            out.push(Err(FsError::new(FsErrorCode::PermissionDenied, Some(u), "denied direct target")));
-          } else {
-            out.push(self.inner.resolve_and_stat(u, opts.follow, &ctx).await);
-          }
-        }
-        out
-      })
-    }
-  }
 
   let gz_archive = cordis_http::codec::compress_bytes(CompressionEncoding::Gzip, b"sibling-archive-payload").unwrap();
   let br_archive = cordis_http::codec::compress_bytes(CompressionEncoding::Br, b"sibling-br-payload").unwrap();
@@ -224,7 +179,7 @@ async fn static_files_precompressed_respects_directories_denied_paths_and_precom
   let gz_app = cordis_http::codec::compress_bytes(CompressionEncoding::Gzip, b"console.log('precompressed');").unwrap();
   let gz_only = cordis_http::codec::compress_bytes(CompressionEncoding::Gzip, b"only-compressed-asset").unwrap();
 
-  let provider = Arc::new(DenyExactPathFs { inner: LocalFs::new(), denied_suffix: "/secret.txt".into() });
+  let provider = Arc::new(HookedLocalFs::new().deny_suffix("/secret.txt"));
   let app = StaticApp::with_opts(
     "static-precomp-order",
     &[

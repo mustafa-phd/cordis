@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use cordis_integrity::codec::encode_postcard;
 use cordis_server::{
-  BodyLimit, Extension, Form, FromRequestParts, Handler, Headers, POSTCARD_CONTENT_TYPE, Path, Postcard, Query, Request, RouteOptions, ServerConfig, ServerError, State, Text, typed_handler,
+  BodyLimit, Extension, Form, FromRequestParts, Handler, Headers, MatchedPath, POSTCARD_CONTENT_TYPE, Path, Postcard, Query, Request, RouteOptions, ServerConfig, ServerError, ServerRouteCheckEvent,
+  State, Text, async_middleware, typed_handler,
 };
 #[cfg(feature = "json")]
 use cordis_server::{Json, StatusCode};
@@ -400,6 +401,219 @@ async fn optional_and_inline_path_params_disposal_and_405_allow() {
   // GET /files/:name.:ext removed, PUT still registered -> GET returns 405 Allow: OPTIONS, PUT
   let after_disp = send_get(&srv, "/files/report.pdf").await;
   assert_eq!((after_disp.status, after_disp.header("allow").as_deref()), (405, Some("OPTIONS, PUT")));
+
+  dispose(&ctx).await;
+}
+
+#[tokio::test]
+async fn matched_route_and_matched_path_extractor_across_dispatch_lifecycle() {
+  let (ctx, srv) = start_no_comp().await;
+  let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+  // Unmatched Request directly returns None / internal error / Ok(None)
+  let raw_req = Request::get("/unmatched");
+  assert_eq!(raw_req.matched_route(), None);
+  assert!(matches!(MatchedPath::from_request_parts(&raw_req), Err(ServerError::Internal(_))));
+  assert_eq!(Option::<MatchedPath>::from_request_parts(&raw_req).unwrap(), None);
+
+  // Global middleware records matched_route before and after next()
+  let mw_log = Arc::clone(&log);
+  srv
+    .middleware(
+      &ctx,
+      async_middleware(move |req, _res, next| {
+        let mw_log = Arc::clone(&mw_log);
+        async move {
+          mw_log.lock().unwrap().push(format!("mw-before:{:?}", req.matched_route()));
+          let out = next().await;
+          mw_log.lock().unwrap().push(format!("mw-after:{:?}", req.matched_route()));
+          out
+        }
+      }),
+    )
+    .unwrap();
+
+  // on_send records matched_route
+  let send_log = Arc::clone(&log);
+  srv
+    .on_send(&ctx, move |req, _res| {
+      let send_log = Arc::clone(&send_log);
+      async move {
+        send_log.lock().unwrap().push(format!("on-send:{:?}", req.matched_route()));
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  // on_error records matched_route
+  let err_log = Arc::clone(&log);
+  srv
+    .on_error(&ctx, move |_err, req, _res| {
+      let err_log = Arc::clone(&err_log);
+      async move {
+        err_log.lock().unwrap().push(format!("on-error:{:?}", req.matched_route()));
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  // Bailing route check on /bailed/:id must see matched_route() == None and leave it unset
+  let check_log = Arc::clone(&log);
+  ctx
+    .on::<ServerRouteCheckEvent, _>(
+      move |p| {
+        if p.req.path().starts_with("/bailed/") {
+          check_log.lock().unwrap().push(format!("route-check:{:?}", p.req.matched_route()));
+          return Ok(Some(true));
+        }
+        Ok(None)
+      },
+      Default::default(),
+    )
+    .unwrap();
+
+  // 1. Static route + MatchedPath trait coverage (as_str, Deref, AsRef, Clone, Debug, Display, PartialEq, Eq)
+  srv
+    .handle(&ctx, "GET", "/health", |mp: MatchedPath, req: Request| async move {
+      let cloned = mp.clone();
+      assert_eq!(mp, cloned);
+      assert_eq!(mp.as_str(), "/health");
+      assert_eq!(&*mp, "/health");
+      assert_eq!(mp.as_ref(), "/health");
+      assert_eq!(format!("{mp}"), "/health");
+      assert_eq!(format!("{mp:?}"), "MatchedPath(\"/health\")");
+      assert_eq!(req.matched_route(), Some("/health"));
+      format!("static:{mp}")
+    })
+    .unwrap();
+
+  // 2. Parameterized route
+  srv
+    .handle(&ctx, "GET", "/users/:id/posts/:post_id", |mp: MatchedPath, opt: Option<MatchedPath>, req: Request| async move {
+      assert_eq!(opt.as_ref().map(MatchedPath::as_str), Some("/users/:id/posts/:post_id"));
+      format!("{}|{}", mp, req.matched_route().unwrap_or("none"))
+    })
+    .unwrap();
+
+  // 3. RouteGroup prefix
+  let api = srv.group(&ctx, "/api/v1");
+  api.handle("GET", "/items/:id", |mp: MatchedPath| async move { format!("group:{mp}") }).unwrap();
+
+  // 4. Chained routes: outer calls next(), inner handles -> outer sees its own pattern during execution,
+  //    inner sees terminal pattern, and global middleware + on_send see terminal pattern.
+  let chain_log = Arc::clone(&log);
+  srv
+    .get(
+      &ctx,
+      "/chain/:kind",
+      async_middleware(move |req, _res, next| {
+        let chain_log = Arc::clone(&chain_log);
+        async move {
+          chain_log.lock().unwrap().push(format!("chain-outer-before:{:?}", req.matched_route()));
+          let out = next().await;
+          chain_log.lock().unwrap().push(format!("chain-outer-after:{:?}", req.matched_route()));
+          out
+        }
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+  srv
+    .handle(&ctx, "GET", "/chain/terminal", |mp: MatchedPath, req: Request| async move {
+      assert_eq!(req.matched_route(), Some("/chain/terminal"));
+      format!("terminal:{mp}")
+    })
+    .unwrap();
+
+  // 5. Route that returns an error (exercises on_error + on_send with matched_route)
+  srv
+    .get_async(&ctx, "/boom/:code", |req, _res| async move {
+      assert_eq!(req.matched_route(), Some("/boom/:code"));
+      Err(ServerError::bad_request("boom"))
+    })
+    .unwrap();
+
+  // 6. Bailed route (skipped by ServerRouteCheckEvent)
+  srv
+    .get_async(&ctx, "/bailed/:id", |_req, res| async move {
+      res.text("should-not-run");
+      Ok(())
+    })
+    .unwrap();
+
+  // 7. Fallback under /fb (matched_route must remain None; Option<MatchedPath> is None; MatchedPath errors)
+  srv
+    .prefix_fallback(
+      &ctx,
+      "/fb",
+      async_middleware(|req, res, _next| async move {
+        let opt = Option::<MatchedPath>::from_request_parts(&req).unwrap();
+        assert_eq!(opt, None);
+        assert!(MatchedPath::from_request_parts(&req).is_err());
+        assert_eq!(req.matched_route(), None);
+        res.status(404).text("fallback-ok");
+        Ok(None)
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+
+  // Static route
+  log.lock().unwrap().clear();
+  let r_static = send_get(&srv, "/health").await;
+  assert_eq!((r_static.status, r_static.text().as_str()), (200, "static:/health"));
+  assert_eq!(*log.lock().unwrap(), vec!["mw-before:None", "mw-after:Some(\"/health\")", "on-send:Some(\"/health\")"]);
+
+  // Parameterized route
+  log.lock().unwrap().clear();
+  let r_param = send_get(&srv, "/users/42/posts/99").await;
+  assert_eq!((r_param.status, r_param.text().as_str()), (200, "/users/:id/posts/:post_id|/users/:id/posts/:post_id"));
+  assert_eq!(*log.lock().unwrap(), vec!["mw-before:None", "mw-after:Some(\"/users/:id/posts/:post_id\")", "on-send:Some(\"/users/:id/posts/:post_id\")"]);
+
+  // RouteGroup prefix
+  log.lock().unwrap().clear();
+  let r_group = send_get(&srv, "/api/v1/items/7").await;
+  assert_eq!((r_group.status, r_group.text().as_str()), (200, "group:/api/v1/items/:id"));
+  assert_eq!(*log.lock().unwrap(), vec!["mw-before:None", "mw-after:Some(\"/api/v1/items/:id\")", "on-send:Some(\"/api/v1/items/:id\")"]);
+
+  // Chained route
+  log.lock().unwrap().clear();
+  let r_chain = send_get(&srv, "/chain/terminal").await;
+  assert_eq!((r_chain.status, r_chain.text().as_str()), (200, "terminal:/chain/terminal"));
+  assert_eq!(
+    *log.lock().unwrap(),
+    vec!["mw-before:None", "chain-outer-before:Some(\"/chain/:kind\")", "chain-outer-after:Some(\"/chain/:kind\")", "mw-after:Some(\"/chain/terminal\")", "on-send:Some(\"/chain/terminal\")",]
+  );
+
+  // Error route -> on_error and on_send both see matched pattern
+  log.lock().unwrap().clear();
+  let r_err = send_get(&srv, "/boom/123").await;
+  assert_eq!(r_err.status, 400);
+  assert_eq!(*log.lock().unwrap(), vec!["mw-before:None", "mw-after:Some(\"/boom/:code\")", "on-error:Some(\"/boom/:code\")", "on-send:Some(\"/boom/:code\")"]);
+
+  // Bailed route -> check sees None, falls through to 404 with matched_route == None
+  log.lock().unwrap().clear();
+  let r_bailed = send_get(&srv, "/bailed/5").await;
+  assert_eq!(r_bailed.status, 404);
+  assert_eq!(*log.lock().unwrap(), vec!["mw-before:None", "route-check:None", "mw-after:None", "on-error:None", "on-send:None"]);
+
+  // 404 NotFound -> matched_route == None
+  log.lock().unwrap().clear();
+  let r_404 = send_get(&srv, "/does-not-exist").await;
+  assert_eq!(r_404.status, 404);
+  assert_eq!(*log.lock().unwrap(), vec!["mw-before:None", "mw-after:None", "on-error:None", "on-send:None"]);
+
+  // 405 MethodNotAllowed -> matched_route == None
+  log.lock().unwrap().clear();
+  let r_405 = send_post(&srv, "/health", b"").await;
+  assert_eq!(r_405.status, 405);
+  assert_eq!(*log.lock().unwrap(), vec!["mw-before:None", "mw-after:None", "on-error:None", "on-send:None"]);
+
+  // Fallback -> matched_route == None
+  log.lock().unwrap().clear();
+  let r_fb = send_get(&srv, "/fb/missing").await;
+  assert_eq!((r_fb.status, r_fb.text().as_str()), (404, "fallback-ok"));
+  assert_eq!(*log.lock().unwrap(), vec!["mw-before:None", "mw-after:None", "on-send:None"]);
 
   dispose(&ctx).await;
 }

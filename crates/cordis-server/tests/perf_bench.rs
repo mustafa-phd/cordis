@@ -1,5 +1,9 @@
 #![cfg(all(not(target_arch = "wasm32"), feature = "acl", feature = "compression", feature = "cors", feature = "forwarded", feature = "rate-limit",))]
 
+#[cfg(feature = "static-files")]
+#[path = "../../../tests/common_temp_dir.rs"]
+mod common_temp_dir;
+
 use std::hint::black_box;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
@@ -274,19 +278,17 @@ fn bench_static_files_get() {
   use std::sync::Arc;
 
   let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-  let dir = std::env::temp_dir().join(format!("cordis-static-bench-{}", std::process::id()));
-  let _ = std::fs::remove_dir_all(&dir);
-  std::fs::create_dir_all(&dir).unwrap();
-  std::fs::write(dir.join("1k.bin"), vec![b'a'; 1024]).unwrap();
-  std::fs::write(dir.join("4k.bin"), vec![b'b'; 4 * 1024]).unwrap();
-  std::fs::write(dir.join("32k.bin"), vec![b'c'; 32 * 1024]).unwrap();
+  let dir = common_temp_dir::TempDir::new("static-bench");
+  dir.write_file("1k.bin", vec![b'a'; 1024]);
+  dir.write_file("4k.bin", vec![b'b'; 4 * 1024]);
+  dir.write_file("32k.bin", vec![b'c'; 32 * 1024]);
 
   let ctx = Context::new();
   let fs = Fs::new();
   let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
   ctx.provide(Arc::new(fs)).unwrap();
   let srv = Server::new_in_memory(&ctx, ServerConfig { compression: CompressionConfig { enabled: false, ..CompressionConfig::default() }, ..ServerConfig::default() }).unwrap();
-  static_files::register(&ctx, StaticConfig { root: dir.to_string_lossy().into_owned(), fallthrough: false, ..StaticConfig::default() }).unwrap();
+  static_files::register(&ctx, StaticConfig { root: dir.path().to_string_lossy().into_owned(), fallthrough: false, ..StaticConfig::default() }).unwrap();
 
   for (name, path, expected_len) in [("static_get_1k", "/1k.bin", 1024usize), ("static_get_4k", "/4k.bin", 4 * 1024), ("static_get_32k", "/32k.bin", 32 * 1024)] {
     let req = Request::get(path);
@@ -298,6 +300,4 @@ fn bench_static_files_get() {
       black_box(resp.status);
     });
   }
-
-  let _ = std::fs::remove_dir_all(&dir);
 }

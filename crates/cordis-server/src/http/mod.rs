@@ -7,6 +7,33 @@ pub mod sse;
 use crate::Headers;
 
 #[inline]
+pub(crate) fn has_zero_byte(v: u64) -> u64 {
+  v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080
+}
+
+#[inline]
+pub(crate) fn find_byte_swar(bytes: &[u8], word_hit: impl Fn(u64) -> u64, byte_hit: impl Fn(u8) -> bool) -> Option<usize> {
+  let (chunks, rem) = bytes.as_chunks::<8>();
+  for (ci, chunk) in chunks.iter().enumerate() {
+    if word_hit(u64::from_ne_bytes(*chunk)) != 0 {
+      let base = ci * 8;
+      for (j, &c) in chunk.iter().enumerate() {
+        if byte_hit(c) {
+          return Some(base + j);
+        }
+      }
+    }
+  }
+  let tail = chunks.len() * 8;
+  for (j, &c) in rem.iter().enumerate() {
+    if byte_hit(c) {
+      return Some(tail + j);
+    }
+  }
+  None
+}
+
+#[inline]
 pub(crate) fn trim_http_ows(s: &str) -> &str {
   let bytes = s.as_bytes();
   let mut start = 0;

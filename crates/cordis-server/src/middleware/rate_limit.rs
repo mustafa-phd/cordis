@@ -265,25 +265,27 @@ impl<K: Eq + Hash + Clone> Shard<K> {
     }
     popped
   }
-  fn reset_slot(&mut self, idx: u32, now: Instant, max: u64, win: Duration) -> RateLimitResult {
-    self.unlink_state(idx);
-    self.unlink_exp(idx);
-    let (exp, allowed) = (now + win, max > 0);
+  #[inline]
+  fn finalize_window(&mut self, idx: u32, now: Instant, max: u64, exp: Instant) -> RateLimitResult {
+    let allowed = max > 0;
     let cnt = u64::from(allowed);
-    let throttled = cnt >= max;
-    if let Some(e) = self.entry_mut(idx) {
-      e.count = cnt;
-      e.exp = exp;
-    }
-    self.push_state(idx, throttled);
+    self.push_state(idx, cnt >= max);
     self.push_exp(idx);
     RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(cnt), reset_secs: exp.saturating_duration_since(now).as_secs().max(1) }
   }
+  fn reset_slot(&mut self, idx: u32, now: Instant, max: u64, win: Duration) -> RateLimitResult {
+    self.unlink_state(idx);
+    self.unlink_exp(idx);
+    let exp = now + win;
+    if let Some(e) = self.entry_mut(idx) {
+      e.count = u64::from(max > 0);
+      e.exp = exp;
+    }
+    self.finalize_window(idx, now, max, exp)
+  }
   fn insert_new(&mut self, hash: u64, key: K, now: Instant, max: u64, win: Duration) -> RateLimitResult {
-    let (exp, allowed) = (now + win, max > 0);
-    let cnt = u64::from(allowed);
-    let throttled = cnt >= max;
-    let entry = Entry { hash, count: cnt, exp, throttled, links: [(NONE, NONE); 2], key };
+    let (exp, cnt) = (now + win, u64::from(max > 0));
+    let entry = Entry { hash, count: cnt, exp, throttled: cnt >= max, links: [(NONE, NONE); 2], key };
     let idx = if self.free_head != NONE {
       let idx = self.free_head;
       if let Slot::Free { next } = self.slots[idx as usize] {
@@ -298,9 +300,7 @@ impl<K: Eq + Hash + Clone> Shard<K> {
     };
     self.table_insert(hash, idx);
     self.len += 1;
-    self.push_state(idx, throttled);
-    self.push_exp(idx);
-    RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(cnt), reset_secs: exp.saturating_duration_since(now).as_secs().max(1) }
+    self.finalize_window(idx, now, max, exp)
   }
   #[inline]
   fn replace_slot(&mut self, idx: u32, hash: u64, key: K, now: Instant, max: u64, win: Duration) -> RateLimitResult {
@@ -310,14 +310,10 @@ impl<K: Eq + Hash + Clone> Shard<K> {
       let old_hash = e.hash;
       self.table_remove(old_hash, idx);
     }
-    let (exp, allowed) = (now + win, max > 0);
-    let cnt = u64::from(allowed);
-    let throttled = cnt >= max;
-    self.slots[idx as usize] = Slot::Occupied(Entry { hash, count: cnt, exp, throttled, links: [(NONE, NONE); 2], key });
+    let (exp, cnt) = (now + win, u64::from(max > 0));
+    self.slots[idx as usize] = Slot::Occupied(Entry { hash, count: cnt, exp, throttled: cnt >= max, links: [(NONE, NONE); 2], key });
     self.table_insert_raw(hash, idx);
-    self.push_state(idx, throttled);
-    self.push_exp(idx);
-    RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(cnt), reset_secs: exp.saturating_duration_since(now).as_secs().max(1) }
+    self.finalize_window(idx, now, max, exp)
   }
   #[inline]
   fn check<L>(&mut self, hash: u64, lookup: L, now: Instant, max: u64, win: Duration) -> RateLimitResult

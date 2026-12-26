@@ -1,3 +1,4 @@
+use super::parse_port_bytes;
 pub use cordis_http::IpRange;
 use cordis_http::normalize_ip;
 use serde::{Deserialize, Serialize};
@@ -18,22 +19,6 @@ const HEX_VAL: [u8; 256] = {
   }
   t
 };
-
-#[inline]
-fn parse_port_bytes(bytes: &[u8]) -> Option<u16> {
-  if bytes.is_empty() || bytes.len() > 5 {
-    return None;
-  }
-  let mut port = 0u32;
-  for &b in bytes {
-    let d = b.wrapping_sub(b'0');
-    if d > 9 {
-      return None;
-    }
-    port = port * 10 + d as u32;
-  }
-  u16::try_from(port).ok()
-}
 
 #[inline]
 fn parse_ipv4_opt_port(bytes: &[u8]) -> Option<Ipv4Addr> {

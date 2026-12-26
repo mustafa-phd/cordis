@@ -7,6 +7,23 @@ macro_rules! on_request {
   };
 }
 
+#[cfg(any(feature = "forwarded", all(not(target_arch = "wasm32"), feature = "cors")))]
+#[inline]
+pub(super) fn parse_port_bytes(bytes: &[u8]) -> Option<u16> {
+  if bytes.is_empty() || bytes.len() > 5 {
+    return None;
+  }
+  let mut port = 0u32;
+  for &b in bytes {
+    let d = b.wrapping_sub(b'0');
+    if d > 9 {
+      return None;
+    }
+    port = port * 10 + d as u32;
+  }
+  u16::try_from(port).ok()
+}
+
 #[cfg(feature = "acl")]
 pub mod acl;
 #[cfg(feature = "cors")]
