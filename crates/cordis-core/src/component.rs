@@ -4,9 +4,7 @@ use crate::{
   reflect::{Inject, RealmId, declared_provisions, downcast_cfg, empty_inject},
   service::Service,
   utils::{
-    AnyArc, CoreError, FastMap, FastSet,
-    chain::{Chain, Key},
-    into_any_arc,
+    AnyArc, CoreError, FastMap, FastSet, OrderedIdSet, into_any_arc,
     lock::{read, write},
     unit_arc,
   },
@@ -168,47 +166,19 @@ impl Component {
   fwd_inject!(name: require_name => with_name, optional_name => optional_name);
 }
 
-#[derive(Default)]
-enum FiberSet {
-  #[default]
-  Empty,
-  One(Fiber),
-  Many(Chain<Fiber>, FastMap<u64, Key>),
-}
-impl FiberSet {
-  getters! { |s|
-    fn is_empty(&self) -> bool => matches!(s, Self::Empty) || matches!(s, Self::Many(c, _) if c.is_empty());
-    fn to_vec(&self) -> Vec<Fiber> => match s { Self::Empty => Vec::new(), Self::One(f) => vec![f.clone()], Self::Many(c, _) => c.iter().map(|(_, f)| f.clone()).collect() };
-  }
-  mut_methods! { |s|
-    fn add(&mut self, fiber: Fiber) => match s {
-      Self::Empty => *s = Self::One(fiber),
-      Self::One(e) if e.id() == fiber.id() => {}
-      Self::One(_) => { let Self::One(e) = std::mem::replace(s, Self::Empty) else { unreachable!() }; let (mut c, mut m) = (Chain::new(), FastMap::default()); m.insert(e.id(), c.push_back(e)); m.insert(fiber.id(), c.push_back(fiber)); *s = Self::Many(c, m); }
-      Self::Many(c, m) => _ = m.entry(fiber.id()).or_insert_with(|| c.push_back(fiber)),
-    };
-    fn remove(&mut self, fiber_id: u64) -> bool => match s {
-      Self::Empty => true,
-      Self::One(e) if e.id() == fiber_id => { *s = Self::Empty; true }
-      Self::One(_) => false,
-      Self::Many(c, m) => { if let Some(k) = m.remove(&fiber_id) { c.remove(k); } c.is_empty() && { *s = Self::Empty; true } }
-    };
-  }
-}
-
 pub(super) struct ComponentRuntime {
   pub(super) id: u64,
   pub(super) name: Option<Arc<str>>,
   pub(super) provide: Vec<String>,
   pub(super) provide_set: FastSet<String>,
   pub(super) executor: ComponentExecutor,
-  fibers: RwLock<FiberSet>,
+  fibers: RwLock<OrderedIdSet<Fiber>>,
 }
 impl ComponentRuntime {
-  fns! { fn from_owned(id: u64, name: Option<Arc<str>>, provide: Vec<String>, executor: ComponentExecutor) -> Arc<Self> => Arc::new(Self { id, name, provide_set: provide.iter().cloned().collect(), provide, executor, fibers: RwLock::new(FiberSet::Empty) }); }
+  fns! { fn from_owned(id: u64, name: Option<Arc<str>>, provide: Vec<String>, executor: ComponentExecutor) -> Arc<Self> => Arc::new(Self { id, name, provide_set: provide.iter().cloned().collect(), provide, executor, fibers: RwLock::new(OrderedIdSet::Empty) }); }
   getters! { |s|
     fn fibers(&self) -> Vec<Fiber> => read(&s.fibers).to_vec();
-    pub(super) fn add_fiber(&self, fiber: Fiber) -> () => write(&s.fibers).add(fiber);
+    pub(super) fn add_fiber(&self, fiber: Fiber) -> () => write(&s.fibers).add(fiber.id(), fiber);
     pub(super) fn remove_fiber(&self, fiber_id: u64) -> bool => write(&s.fibers).remove(fiber_id);
   }
 }

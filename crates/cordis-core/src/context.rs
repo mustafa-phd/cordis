@@ -4,14 +4,13 @@ use crate::{
   fiber::{Disposable, EffectOutput, Fiber, FiberInner, RuntimeTracker},
   reflect::{InterceptLink, NEXT_ISOLATE_VER, RealmId},
   service::{Service, ServiceRegistryInner},
-  utils::{AnyArc, CachePadded, CoreError, FastBuildHasher, FastMap, InlineStr},
+  utils::{AnyArc, CachePadded, CoreError, InlineStr, SmallArcMap},
 };
 use futures_util::future::BoxFuture;
 use std::{
   any::Any,
   borrow::Cow,
   fmt,
-  hash::Hash,
   sync::{
     Arc, OnceLock, Weak,
     atomic::{AtomicU64, Ordering},
@@ -51,41 +50,6 @@ impl RootState {
     pub(super) fn adm_epochs(&self, h: u64) -> (u64, u64) => (s.adm_struct_epoch.load(Ordering::Acquire), s.adm_stripes[Self::adm_stripe_idx_hashed(h)].load(Ordering::Acquire));
     pub(super) fn bump_adm_service_hashed(&self, h: u64) -> () => { s.adm_stripes[Self::adm_stripe_idx_hashed(h)].fetch_add(1, Ordering::Release); };
     pub(super) fn bump_adm_structural(&self) -> () => { s.adm_struct_epoch.fetch_add(1, Ordering::Release); };
-  }
-}
-
-#[derive(Clone, Default)]
-enum SmallArcMap<K, V> {
-  #[default]
-  Empty,
-  Single(K, V),
-  Many(Arc<FastMap<K, V>>),
-}
-impl<K: Clone + Eq + Hash, V: Clone> SmallArcMap<K, V> {
-  #[inline(always)]
-  fn get<Q: ?Sized + Eq + Hash>(&self, key: &Q) -> Option<&V>
-  where
-    K: std::borrow::Borrow<Q>,
-  {
-    match self {
-      Self::Empty => None,
-      Self::Single(k, v) => (k.borrow() == key).then_some(v),
-      Self::Many(m) => m.get(key),
-    }
-  }
-  fn insert(&mut self, key: K, val: V) {
-    match self {
-      Self::Empty => *self = Self::Single(key, val),
-      Self::Single(k, v) if *k == key => *v = val,
-      Self::Single(..) => {
-        let Self::Single(k0, v0) = std::mem::replace(self, Self::Empty) else { unreachable!() };
-        let mut m = FastMap::with_capacity_and_hasher(4, FastBuildHasher::default());
-        m.insert(k0, v0);
-        m.insert(key, val);
-        *self = Self::Many(Arc::new(m));
-      }
-      Self::Many(m) => _ = Arc::make_mut(m).insert(key, val),
-    }
   }
 }
 
@@ -177,7 +141,7 @@ impl Context {
     pub fn ptr_eq(&self, other: &Context) -> bool => Arc::ptr_eq(&s.inner, &other.inner);
     pub fn spawn(&self, fut: BoxFuture<'static, ()>) -> () => s.inner.fiber.spawn(fut);
     pub fn extend(&self) -> Context => s.map_inner(|_| {});
-    pub fn extend_with[T: Any + Send + Sync + 'static](&self, key: impl AsRef<str>, value: T) -> Context => s.map_inner(|i| i.meta.insert(InlineStr::from_str(key.as_ref()), Arc::new(value)));
+    pub fn extend_with[T: Any + Send + Sync + 'static](&self, key: impl AsRef<str>, value: T) -> Context => s.map_inner(|i| _ = i.meta.insert(InlineStr::from_str(key.as_ref()), Arc::new(value)));
     pub fn isolate[S: Service](&self, realm: Option<RealmId>) -> Context => s.isolate_cow(Cow::Borrowed(S::NAME), realm);
     pub fn isolate_named(&self, name: impl Into<String>, realm: Option<RealmId>) -> Context => s.isolate_cow(Cow::Owned(name.into()), realm);
     pub fn intercept[S: Service](&self, metadata: S::Metadata) -> Context => s.map_inner(|i| i.push_intercept(Cow::Borrowed(S::NAME), Arc::new(metadata)));

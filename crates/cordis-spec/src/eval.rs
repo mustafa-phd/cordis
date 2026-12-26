@@ -130,7 +130,6 @@ eval_tags! {
   #[inline(always)] fn eq_span(bytes: &[u8], (start, len): Span, key: &[u8]) -> bool { len as usize == key.len() && bytes.get(start as usize..start as usize + key.len()) == Some(key) }
   #[inline(always)] fn slice_str(strings: &str, (start, len): Span) -> &str { &strings[start as usize..(start + len) as usize] }
   #[inline] fn extract_string_tag(field: &Field) -> Option<&str> { match &field.schema { SchemaType::String { one_of: Some(vals), .. } if field.required && field.default.is_none() && vals.len() == 1 => Some(&vals[0]), SchemaType::Const(ConfigValue::String(s)) if field.required && field.default.is_none() => Some(s.as_str()), _ => None } }
-  #[cfg(feature = "json-schema-import")] pub(super) fn can_match_null(s: &SchemaType) -> bool { (compute_kind_mask(s, 0) & 1) != 0 }
   struct Detailed;
   impl<'a> EvalMode<'a> for Detailed {
     type Err = Box<RawError<'a>>; const SILENT: bool = false;

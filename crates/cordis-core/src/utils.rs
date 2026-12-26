@@ -516,8 +516,47 @@ impl<T: Copy + Default, const N: usize> SmallBuf<T, N> {
   }
 }
 
-enum OneOrManyIter<T, I> {
+pub(super) struct SmallSet<T: Copy + Eq + Hash + Default, const N: usize> {
+  inline: [T; N],
+  len: usize,
+  overflow: Option<FastSet<T>>,
+}
+impl<T: Copy + Eq + Hash + Default, const N: usize> SmallSet<T, N> {
+  fns! { #[inline] pub(super) fn new() -> Self => Self { inline: [T::default(); N], len: 0, overflow: None }; }
+  mut_methods! { |s|
+    #[inline] pub(super) fn insert(&mut self, val: T) -> bool => if let Some(set) = &mut s.overflow { set.insert(val) } else if s.inline[..s.len].contains(&val) { false } else if s.len < N { s.inline[s.len] = val; s.len += 1; true } else { let mut set = FastSet::with_capacity_and_hasher(N * 2, FastBuildHasher::default()); set.extend(s.inline); let ok = set.insert(val); s.overflow = Some(set); ok };
+  }
+}
+
+#[derive(Default)]
+pub(super) enum OrderedIdSet<T> {
+  #[default]
   Empty,
+  One(u64, T),
+  Many(chain::Chain<T>, FastMap<u64, chain::Key>),
+}
+impl<T: Clone> OrderedIdSet<T> {
+  getters! { |s|
+    pub(super) fn is_empty(&self) -> bool => matches!(s, Self::Empty) || matches!(s, Self::Many(c, _) if c.is_empty());
+    pub(super) fn to_vec(&self) -> Vec<T> => match s { Self::Empty => Vec::new(), Self::One(_, v) => vec![v.clone()], Self::Many(c, _) => c.iter().map(|(_, v)| v.clone()).collect() };
+  }
+  mut_methods! { |s|
+    pub(super) fn add(&mut self, id: u64, val: T) => match s {
+      Self::Empty => *s = Self::One(id, val),
+      Self::One(eid, _) if *eid == id => {}
+      Self::One(..) => { let Self::One(eid, e) = std::mem::replace(s, Self::Empty) else { unreachable!() }; let (mut c, mut m) = (chain::Chain::new(), FastMap::default()); m.insert(eid, c.push_back(e)); m.insert(id, c.push_back(val)); *s = Self::Many(c, m); }
+      Self::Many(c, m) => _ = m.entry(id).or_insert_with(|| c.push_back(val)),
+    };
+    pub(super) fn remove(&mut self, id: u64) -> bool => match s {
+      Self::Empty => true,
+      Self::One(eid, _) if *eid == id => { *s = Self::Empty; true }
+      Self::One(..) => false,
+      Self::Many(c, m) => { if let Some(k) = m.remove(&id) { c.remove(k); } c.is_empty() && { *s = Self::Empty; true } }
+    };
+  }
+}
+
+enum OneOrManyIter<T, I> {
   One(Option<T>),
   Many(I),
 }
@@ -526,34 +565,56 @@ impl<T, I: Iterator<Item = T>> Iterator for OneOrManyIter<T, I> {
   #[inline]
   fn next(&mut self) -> Option<Self::Item> {
     match self {
-      Self::Empty => None,
       Self::One(v) => v.take(),
       Self::Many(it) => it.next(),
     }
   }
 }
 
+pub(super) trait MapStore<K, V>: Sized {
+  fn map_ref(&self) -> &FastMap<K, V>;
+  fn map_mut(&mut self) -> &mut FastMap<K, V>;
+  fn from_map(m: FastMap<K, V>) -> Self;
+}
+impl<K, V> MapStore<K, V> for FastMap<K, V> {
+  getters! { |s| #[inline(always)] fn map_ref(&self) -> &FastMap<K, V> => s; }
+  mut_methods! { |s| #[inline(always)] fn map_mut(&mut self) -> &mut FastMap<K, V> => s; }
+  fns! { #[inline] fn from_map(m: FastMap<K, V>) -> Self => m; }
+}
+impl<K: Clone, V: Clone> MapStore<K, V> for Arc<FastMap<K, V>> {
+  getters! { |s| #[inline(always)] fn map_ref(&self) -> &FastMap<K, V> => s; }
+  mut_methods! { |s| #[inline] fn map_mut(&mut self) -> &mut FastMap<K, V> => Arc::make_mut(s); }
+  fns! { #[inline] fn from_map(m: FastMap<K, V>) -> Self => Arc::new(m); }
+}
+
 #[derive(Clone, Default)]
-pub(super) enum SingleOrMap<K, V> {
+pub(super) enum SingleOrMap<K, V, M = FastMap<K, V>> {
   #[default]
   Empty,
   Single(K, V),
-  Map(FastMap<K, V>),
+  Map(M),
+}
+pub(super) type SmallArcMap<K, V> = SingleOrMap<K, V, Arc<FastMap<K, V>>>;
+
+impl<K: Eq + Hash, V, M: MapStore<K, V>> SingleOrMap<K, V, M> {
+  getters! { |s|
+    pub(super) fn is_empty(&self) -> bool => match s { Self::Empty => true, Self::Single(..) => false, Self::Map(m) => m.map_ref().is_empty() };
+    #[inline(always)] pub(super) fn get[Q: ?Sized + Eq + Hash](&self, key: &Q) -> Option<&V> where [K: Borrow<Q>] => match s { Self::Single(k, v) => (k.borrow() == key).then_some(v), Self::Empty => None, Self::Map(m) => m.map_ref().get(key) };
+    #[inline] pub(super) fn get_key_value[Q: ?Sized + Eq + Hash](&self, key: &Q) -> Option<(&K, &V)> where [K: Borrow<Q>] => match s { Self::Single(k, v) => (k.borrow() == key).then_some((k, v)), Self::Empty => None, Self::Map(m) => m.map_ref().get_key_value(key) };
+    pub(super) fn for_each(&self, f: impl FnMut(&K, &V)) => { let mut f = f; match s { Self::Empty => {} Self::Single(k, v) => f(k, v), Self::Map(m) => m.map_ref().iter().for_each(|(k, v)| f(k, v)) } };
+  }
+  mut_methods! { |s|
+    fn promote_to_map(&mut self) -> &mut FastMap<K, V> => { if let Self::Single(k0, v0) = std::mem::replace(s, Self::Empty) { let mut m = FastMap::with_capacity_and_hasher(4, FastBuildHasher::default()); m.insert(k0, v0); *s = Self::Map(M::from_map(m)); } let Self::Map(m) = s else { unreachable!() }; m.map_mut() };
+    pub(super) fn insert(&mut self, key: K, val: V) -> Option<V> => match s { Self::Empty => { *s = Self::Single(key, val); None } Self::Single(k, v) if *k == key => Some(std::mem::replace(v, val)), Self::Single(..) => s.promote_to_map().insert(key, val), Self::Map(m) => m.map_mut().insert(key, val) };
+  }
 }
 impl<K: Eq + Hash, V> SingleOrMap<K, V> {
-  fns! { #[inline(never)] fn get_map['a, Q: ?Sized + Eq + Hash](m: &'a FastMap<K, V>, key: &Q) -> Option<&'a V> where [K: Borrow<Q>] => m.get(key); }
   getters! { |s|
-    pub(super) fn is_empty(&self) -> bool => match s { Self::Empty => true, Self::Single(..) => false, Self::Map(m) => m.is_empty() };
-    pub(super) fn values(&self) -> impl Iterator<Item = &V> => match s { Self::Empty => OneOrManyIter::Empty, Self::Single(_, v) => OneOrManyIter::One(Some(v)), Self::Map(m) => OneOrManyIter::Many(m.values()) };
-    #[inline(always)] pub(super) fn get[Q: ?Sized + Eq + Hash](&self, key: &Q) -> Option<&V> where [K: Borrow<Q>] => match s { Self::Single(k, v) => (k.borrow() == key).then_some(v), Self::Empty => None, Self::Map(m) => Self::get_map(m, key) };
-    #[inline] pub(super) fn get_key_value[Q: ?Sized + Eq + Hash](&self, key: &Q) -> Option<(&K, &V)> where [K: Borrow<Q>] => match s { Self::Single(k, v) => (k.borrow() == key).then_some((k, v)), Self::Empty => None, Self::Map(m) => m.get_key_value(key) };
-    pub(super) fn for_each(&self, f: impl FnMut(&K, &V)) => { let mut f = f; match s { Self::Empty => {} Self::Single(k, v) => f(k, v), Self::Map(m) => m.iter().for_each(|(k, v)| f(k, v)) } };
+    pub(super) fn values(&self) -> impl Iterator<Item = &V> => match s { Self::Empty => OneOrManyIter::One(None), Self::Single(_, v) => OneOrManyIter::One(Some(v)), Self::Map(m) => OneOrManyIter::Many(m.values()) };
   }
   mut_methods! { |s|
     pub(super) fn clear_keep_cap(&mut self) -> () => match s { Self::Map(m) => m.clear(), _ => *s = Self::Empty };
-    pub(super) fn insert(&mut self, key: K, val: V) -> Option<V> => match s { Self::Empty => { *s = Self::Single(key, val); None } Self::Single(k, v) if *k == key => Some(std::mem::replace(v, val)), Self::Single(..) => s.promote_to_map().insert(key, val), Self::Map(m) => m.insert(key, val) };
     #[inline] pub(super) fn get_mut[Q: ?Sized + Eq + Hash](&mut self, key: &Q) -> Option<&mut V> where [K: Borrow<Q>] => match s { Self::Single(k, v) => (<K as Borrow<Q>>::borrow(k) == key).then_some(v), Self::Empty => None, Self::Map(m) => m.get_mut(key) };
-    fn promote_to_map(&mut self) -> &mut FastMap<K, V> => { if let Self::Single(k0, v0) = std::mem::replace(s, Self::Empty) { let mut m = FastMap::with_capacity_and_hasher(4, FastBuildHasher::default()); m.insert(k0, v0); *s = Self::Map(m); } let Self::Map(m) = s else { unreachable!() }; m };
     pub(super) fn entry_or_default(&mut self, key: K) -> &mut V where [V: Default] => match s { Self::Empty => { *s = Self::Single(key, V::default()); let Self::Single(_, v) = s else { unreachable!() }; v } Self::Single(k, _) if *k == key => { let Self::Single(_, v) = s else { unreachable!() }; v } Self::Single(..) => s.promote_to_map().entry(key).or_default(), Self::Map(m) => m.entry(key).or_default() };
     pub(super) fn remove[Q: ?Sized + Eq + Hash](&mut self, key: &Q) -> Option<V> where [K: Borrow<Q>] => match s { Self::Single(k, _) if <K as Borrow<Q>>::borrow(k) == key => { let Self::Single(_, v) = std::mem::replace(s, Self::Empty) else { unreachable!() }; Some(v) } Self::Empty | Self::Single(..) => None, Self::Map(m) => { let val = m.remove(key); if m.is_empty() { *s = Self::Empty; } val } };
     #[inline] pub(super) fn drain_keys(&mut self, f: impl FnMut(K)) => { let mut f = f; match std::mem::replace(s, Self::Empty) { Self::Empty => {} Self::Single(k, _) => f(k), Self::Map(mut m) => { m.drain().for_each(|(k, _)| f(k)); *s = Self::Map(m); } } };
@@ -562,7 +623,7 @@ impl<K: Eq + Hash, V> SingleOrMap<K, V> {
   }
   pub(super) fn into_values(self) -> impl Iterator<Item = V> {
     match self {
-      Self::Empty => OneOrManyIter::Empty,
+      Self::Empty => OneOrManyIter::One(None),
       Self::Single(_, v) => OneOrManyIter::One(Some(v)),
       Self::Map(m) => OneOrManyIter::Many(m.into_values()),
     }
