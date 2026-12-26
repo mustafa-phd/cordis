@@ -1,4 +1,6 @@
 use crate::bridges::encode_rpc_bounded;
+pub use crate::runtime::http_policy::WasmHttpPolicy;
+use crate::runtime::http_policy::{UrlPolicyError, build_outbound_request_config, check_target_url_policy, resolve_timeout_ms};
 use crate::wire::services::SERVICE_HTTP;
 use crate::wire::services::http::{
   HttpRequest as HttpRpcRequest, HttpResponse as HttpRpcResponse, HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamFinishRequest, HttpStreamOpenRequest, HttpStreamOpenResponse,
@@ -7,12 +9,13 @@ use crate::wire::services::http::{
 use crate::{WasmRpcCallerContext, WasmRpcService};
 use cordis_core::Context;
 use cordis_core::lock::lock;
-use cordis_http::{BoxByteStream, Bytes, Http, HttpError, RedirectAction, RedirectMode, RequestBody, RequestConfig, ResponseBody};
+use cordis_http::{BoxByteStream, Bytes, Http, HttpError, RequestBody, RequestConfig, ResponseBody};
 use futures_util::stream;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::Instant;
 use url::Url;
 
@@ -22,87 +25,15 @@ pub const DEFAULT_MAX_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
 const MAX_UPLOAD_PAYLOAD_MULTIPLIER: usize = 64;
 const MAX_DOWNLOAD_PAYLOAD_MULTIPLIER: usize = 64;
 
-#[derive(Debug, Clone)]
-pub struct WasmHttpPolicy {
-  pub block_private_ips: bool,
-  pub allow_loopback: bool,
-  pub max_redirects: usize,
-  pub default_timeout_ms: u64,
-  pub max_timeout_ms: u64,
-}
-
-impl Default for WasmHttpPolicy {
-  fn default() -> Self {
-    Self { block_private_ips: true, allow_loopback: false, max_redirects: 5, default_timeout_ms: 10_000, max_timeout_ms: 60_000 }
-  }
-}
-
-impl WasmHttpPolicy {
-  opt_builders! {
-    with_allow_loopback(allow: bool) => allow_loopback = allow;
-    with_block_private_ips(block: bool) => block_private_ips = block;
-    with_default_timeout_ms(ms: u64) => default_timeout_ms = ms;
-    with_max_timeout_ms(ms: u64) => max_timeout_ms = ms;
-  }
-}
-
-fn resolve_timeout_ms(policy: &WasmHttpPolicy, caller: &WasmRpcCallerContext, requested: Option<u64>) -> u64 {
-  let host_cap = policy.max_timeout_ms.min(caller.max_outbound_http_timeout_ms()).max(1);
-  let default_ms = policy.default_timeout_ms.clamp(1, host_cap);
-  requested.unwrap_or(default_ms).clamp(1, host_cap)
-}
-
-fn validate_http_url_scheme_and_userinfo(parsed: &Url, kind: &str) -> Result<(), String> {
-  if parsed.scheme() != "http" && parsed.scheme() != "https" {
-    return Err(format!("unsupported {kind} scheme {:?}", parsed.scheme()));
-  }
-  if !parsed.username().is_empty() || parsed.password().is_some() {
-    return Err(format!("{kind} URL userinfo is not allowed"));
-  }
-  Ok(())
-}
-
-fn build_request_config(url: &str, method: String, headers: Vec<(String, String)>, timeout_ms: u64, policy: &WasmHttpPolicy, caller: &WasmRpcCallerContext) -> Result<RequestConfig, String> {
+fn build_request_config(url: &str, method: String, headers: Vec<(String, String)>, timeout_ms: u64, policy: &WasmHttpPolicy, caller: &Arc<WasmRpcCallerContext>) -> Result<RequestConfig, String> {
   crate::wire::services::http::validate_outbound_http_method(&method)?;
   crate::wire::services::http::validate_http_headers_bounded(headers.iter().map(|(k, v)| (k.as_str(), v.as_bytes())))?;
   let parsed = Url::parse(url).map_err(|e| format!("invalid URL {url:?}: {e}"))?;
-  validate_http_url_scheme_and_userinfo(&parsed, "HTTP")?;
-  caller.check_outbound_host(&parsed)?;
-
-  let mut cfg = RequestConfig::new()
-    .method(method)
-    .redirect(if policy.max_redirects > 0 { RedirectMode::Follow } else { RedirectMode::Manual })
-    .block_private_ips(policy.block_private_ips)
-    .allow_loopback(policy.allow_loopback)
-    .timeout(timeout_ms);
-
+  check_target_url_policy(&parsed, caller, policy, "HTTP").map_err(UrlPolicyError::into_message)?;
+  let mut cfg = build_outbound_request_config(method, policy, caller, timeout_ms);
   for (k, v) in headers {
     cfg.config.headers.push_append(k, v);
   }
-
-  let redirect_caller = caller.clone();
-  let max_redirects = policy.max_redirects;
-  let allow_loopback = policy.allow_loopback;
-  cfg.on_redirect = Some(Arc::new(move |hop| {
-    let rc = redirect_caller.clone();
-    Box::pin(async move {
-      if hop.hop > max_redirects {
-        return Err(HttpError::config_error(format!("redirect limit exceeded ({max_redirects})")));
-      }
-      validate_http_url_scheme_and_userinfo(&hop.to, "redirect").map_err(HttpError::config_error)?;
-      if !allow_loopback
-        && hop.to.host_str().is_some_and(|h| {
-          let t = h.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
-          t.parse::<std::net::IpAddr>().map_or_else(|_| cordis_http::is_blocked_hostname_for_policy(t, false, false), |ip| cordis_http::is_blocked_ip_for_policy(ip, false, false))
-        })
-      {
-        return Err(HttpError::config_error("redirect to loopback host denied"));
-      }
-      rc.check_outbound_host(&hop.to).map_err(HttpError::config_error)?;
-      Ok(RedirectAction::default())
-    })
-  }));
-
   Ok(cfg)
 }
 
@@ -141,6 +72,7 @@ struct HttpStreamHandle {
   timeout_ms: u64,
   deadline: Instant,
   cancel: Mutex<Option<CancelHandle>>,
+  permit: Mutex<Option<OwnedSemaphorePermit>>,
   state: AsyncMutex<StreamState>,
 }
 
@@ -149,6 +81,7 @@ impl HttpStreamHandle {
     if let Some(c) = lock(&self.cancel).take() {
       c.cancel();
     }
+    let _ = lock(&self.permit).take();
   }
 }
 
@@ -161,6 +94,7 @@ impl Drop for HttpStreamHandle {
 #[derive(Default)]
 struct HttpStreamRegistry {
   streams: super::super::OwnedBridgeTable<Arc<HttpStreamHandle>>,
+  semaphores: HashMap<u64, (usize, Arc<Semaphore>)>,
 }
 
 impl HttpStreamRegistry {
@@ -171,16 +105,47 @@ impl HttpStreamRegistry {
 
 type HttpQuotaReservation = super::super::BridgeQuotaReservation<HttpStreamRegistry, Arc<HttpStreamHandle>, fn(&mut HttpStreamRegistry) -> &mut super::super::OwnedBridgeTable<Arc<HttpStreamHandle>>>;
 
-fn acquire_http_stream(registry: &Arc<Mutex<HttpStreamRegistry>>, owner: Option<u64>, max_streams: usize) -> Result<HttpQuotaReservation, String> {
-  super::super::BridgeQuotaReservation::acquire(registry, owner, max_streams, |g| &mut g.streams, || format!("open HTTP stream limit exceeded (max {max_streams} open streams per plugin)"))
+fn acquire_outbound_permit(registry: &Arc<Mutex<HttpStreamRegistry>>, owner: Option<u64>, max_streams: usize) -> Result<OwnedSemaphorePermit, String> {
+  if max_streams == 0 {
+    return Err("open HTTP stream limit exceeded (max 0 open streams per plugin)".to_owned());
+  }
+  let sem = {
+    let mut g = lock(registry);
+    let key = owner.unwrap_or(0);
+    match g.semaphores.get(&key) {
+      Some((cap, sem)) if *cap == max_streams => Arc::clone(sem),
+      _ => {
+        let sem = Arc::new(Semaphore::new(max_streams));
+        g.semaphores.insert(key, (max_streams, Arc::clone(&sem)));
+        sem
+      }
+    }
+  };
+  sem.try_acquire_owned().map_err(|_| format!("open HTTP stream limit exceeded (max {max_streams} open streams per plugin)"))
 }
 
-fn commit_http_stream(
-  reservation: HttpQuotaReservation, stream_id: u64, caller: &WasmRpcCallerContext, timeout_ms: u64, deadline: Instant, cancel: CancelHandle, state: StreamState,
-) -> Result<(), String> {
-  let registry = Arc::clone(reservation.registry());
-  let handle = Arc::new(HttpStreamHandle { timeout_ms, deadline, cancel: Mutex::new(Some(cancel)), state: AsyncMutex::new(state) });
-  reservation.commit(stream_id, handle);
+fn http_streams_mut(g: &mut HttpStreamRegistry) -> &mut super::super::OwnedBridgeTable<Arc<HttpStreamHandle>> {
+  &mut g.streams
+}
+
+struct AcquiredHttpStream {
+  reservation: HttpQuotaReservation,
+  permit: OwnedSemaphorePermit,
+}
+
+fn acquire_http_stream(registry: &Arc<Mutex<HttpStreamRegistry>>, owner: Option<u64>, max_streams: usize) -> Result<AcquiredHttpStream, String> {
+  let permit = acquire_outbound_permit(registry, owner, max_streams)?;
+  let reservation =
+    super::super::BridgeQuotaReservation::acquire(registry, owner, max_streams, http_streams_mut as fn(&mut HttpStreamRegistry) -> &mut super::super::OwnedBridgeTable<Arc<HttpStreamHandle>>, || {
+      format!("open HTTP stream limit exceeded (max {max_streams} open streams per plugin)")
+    })?;
+  Ok(AcquiredHttpStream { reservation, permit })
+}
+
+fn commit_http_stream(acquired: AcquiredHttpStream, stream_id: u64, caller: &WasmRpcCallerContext, timeout_ms: u64, deadline: Instant, cancel: CancelHandle, state: StreamState) -> Result<(), String> {
+  let registry = Arc::clone(acquired.reservation.registry());
+  let handle = Arc::new(HttpStreamHandle { timeout_ms, deadline, cancel: Mutex::new(Some(cancel)), permit: Mutex::new(Some(acquired.permit)), state: AsyncMutex::new(state) });
+  acquired.reservation.commit(stream_id, handle);
   register_stream_cleanup(caller.ctx(), &registry, stream_id)
 }
 
@@ -217,7 +182,7 @@ fn extract_response_headers(resp: &cordis_http::HttpResponse) -> Vec<(String, St
 }
 
 fn prepare_buffered_request(
-  url: &str, method: String, headers: Vec<(String, String)>, body: Vec<u8>, timeout_ms: Option<u64>, policy: &WasmHttpPolicy, caller: &WasmRpcCallerContext,
+  url: &str, method: String, headers: Vec<(String, String)>, body: Vec<u8>, timeout_ms: Option<u64>, policy: &WasmHttpPolicy, caller: &Arc<WasmRpcCallerContext>,
 ) -> Result<(RequestConfig, u64, usize), String> {
   let max_bytes = caller.max_payload_bytes();
   if body.len() > max_bytes {
@@ -244,13 +209,14 @@ pub fn http_client_rpc_service_with_limits(http: Arc<Http>, policy: WasmHttpPoli
   let next_id = Arc::new(AtomicU64::new(1));
 
   WasmRpcService::new_with_context(SERVICE_HTTP, move |caller, method, payload| {
-    let (http, policy, caller, registry, next_id, method) = (Arc::clone(&http), policy.clone(), caller.clone(), Arc::clone(&registry), Arc::clone(&next_id), method.to_owned());
+    let (http, policy, caller, registry, next_id, method) = (Arc::clone(&http), policy.clone(), Arc::new(caller.clone()), Arc::clone(&registry), Arc::clone(&next_id), method.to_owned());
     Box::pin(async move {
       let caller_max_bytes = caller.max_payload_bytes();
       rpc_dispatch! {
         "http", method.as_str(), payload, caller_max_bytes;
         "request" (req: HttpRpcRequest) => {
           let (cfg, timeout_ms, max_bytes) = prepare_buffered_request(&req.url, req.method, req.headers, req.body, req.timeout_ms, &policy, &caller)?;
+          let _permit = acquire_outbound_permit(&registry, caller.owner_id(), caller.max_open_http_streams())?;
           let cfg = cfg.max_body_bytes(max_bytes.max(1));
           let map_http_err = |e: HttpError| {
             let msg = e.to_string();
@@ -272,7 +238,7 @@ pub fn http_client_rpc_service_with_limits(http: Arc<Http>, policy: WasmHttpPoli
         },
         "stream_open" (req: HttpStreamOpenRequest) => {
           let (cfg, timeout_ms, _) = prepare_buffered_request(&req.url, req.method, req.headers, req.body, req.timeout_ms, &policy, &caller)?;
-          let reservation = acquire_http_stream(&registry, caller.owner_id(), caller.max_open_http_streams())?;
+          let acquired = acquire_http_stream(&registry, caller.owner_id(), caller.max_open_http_streams())?;
           let deadline = Instant::now() + Duration::from_millis(timeout_ms);
           let resp = tokio::time::timeout_at(deadline, http.request(&req.url, cfg)).await.map_err(|_| format!("HTTP stream open timed out after {timeout_ms}ms"))?.map_err(|e| e.to_string())?;
           let (status, headers, cancel_body, stream) = (resp.status, extract_response_headers(&resp), resp.body.clone(), resp.stream());
@@ -282,13 +248,13 @@ pub fn http_client_rpc_service_with_limits(http: Arc<Http>, policy: WasmHttpPoli
             Err(err) => {
               cancel_body.cancel();
               drop(stream);
-              drop(reservation);
+              drop(acquired);
               return Err(err);
             }
           };
           let max_download_bytes = caller_max_bytes.saturating_mul(MAX_DOWNLOAD_PAYLOAD_MULTIPLIER).min(max_download_bytes_cap);
           commit_http_stream(
-            reservation,
+            acquired,
             stream_id,
             &caller,
             timeout_ms,
@@ -330,7 +296,7 @@ pub fn http_client_rpc_service_with_limits(http: Arc<Http>, policy: WasmHttpPoli
         "stream_request_open" (req: HttpStreamRequestOpenRequest) => {
           let timeout_ms = resolve_timeout_ms(&policy, &caller, req.timeout_ms);
           let mut cfg = build_request_config(&req.url, req.method, req.headers, timeout_ms, &policy, &caller)?;
-          let reservation = acquire_http_stream(&registry, caller.owner_id(), caller.max_open_http_streams())?;
+          let acquired = acquire_http_stream(&registry, caller.owner_id(), caller.max_open_http_streams())?;
           let deadline = Instant::now() + Duration::from_millis(timeout_ms);
           let max_upload_bytes = caller_max_bytes.saturating_mul(MAX_UPLOAD_PAYLOAD_MULTIPLIER).min(max_upload_bytes_cap);
           let (tx, rx) = mpsc::channel::<Result<Bytes, HttpError>>(UPLOAD_CHANNEL_CAPACITY);
@@ -347,12 +313,12 @@ pub fn http_client_rpc_service_with_limits(http: Arc<Http>, policy: WasmHttpPoli
               abort_handle.abort();
               drop(response_task);
               drop(tx);
-              drop(reservation);
+              drop(acquired);
               return Err(err);
             }
           };
           commit_http_stream(
-            reservation,
+            acquired,
             stream_id,
             &caller,
             timeout_ms,

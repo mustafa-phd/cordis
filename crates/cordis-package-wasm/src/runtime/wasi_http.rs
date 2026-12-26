@@ -1,16 +1,13 @@
+use super::http_policy::{UrlPolicyError, WasmHttpPolicy, build_outbound_request_config, check_target_url_policy};
 use super::store::{WasmStoreState, charge_host_call};
 use crate::wire::services::http::{MAX_HTTP_HEADER_NAME_BYTES, MAX_HTTP_HEADER_VALUE_BYTES, MAX_HTTP_HEADERS, MAX_HTTP_TOTAL_HEADER_BYTES, is_forbidden_http_header, is_valid_http_field_value_bytes};
 use cordis_core::lock::lock;
-use cordis_http::{
-  BoxByteStream, Bytes, Http, HttpConfig, HttpError, HttpErrorCode, RedirectAction, RedirectMode, RequestBody, RequestConfig, ResponseBody, is_blocked_hostname_for_policy, is_blocked_ip_for_policy,
-  is_valid_http_field_value, is_valid_http_token,
-};
+use cordis_http::{BoxByteStream, Bytes, Http, HttpConfig, HttpError, HttpErrorCode, RequestBody, ResponseBody, is_valid_http_field_value, is_valid_http_token};
 use futures_util::{StreamExt, stream};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -24,12 +21,16 @@ const MAX_WASI_HTTP_HEADER_NAME_BYTES: usize = MAX_HTTP_HEADER_NAME_BYTES;
 const MAX_WASI_HTTP_HEADER_VALUE_BYTES: usize = MAX_HTTP_HEADER_VALUE_BYTES;
 const MAX_WASI_HTTP_TOTAL_HEADER_BYTES: usize = MAX_HTTP_TOTAL_HEADER_BYTES;
 const MAX_WASI_HTTP_METHOD_BYTES: usize = 32;
+const MAX_WASI_HTTP_PATH_WITH_QUERY_BYTES: usize = 8 * 1024;
+const MAX_WASI_HTTP_AUTHORITY_BYTES: usize = 256;
+const MAX_WASI_HTTP_SCHEME_BYTES: usize = 16;
 const WASI_HTTP_WRITE_CHUNK_LIMIT: usize = 64 * 1024;
 const WASI_HTTP_REQ_BODY_CHANNEL_CAPACITY: usize = 4;
 const WASI_HTTP_RESP_BODY_CHANNEL_CAPACITY: usize = 4;
 const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 8;
 const DEFAULT_WASI_HTTP_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_WASI_HTTP_INBOUND_BETWEEN_BYTES_TIMEOUT: Duration = Duration::from_secs(30);
+const HOST_HEAP_BUDGET_ERR: &str = "WASI HTTP host heap budget exceeded";
 
 wasmtime::component::bindgen!({
   path: "wit/wasi-http",
@@ -138,6 +139,16 @@ impl WasiHttpHostState {
     }
   }
 
+  fn policy(&self) -> WasmHttpPolicy {
+    WasmHttpPolicy {
+      allow_loopback: self.allow_loopback,
+      block_private_ips: self.block_private_ips,
+      max_redirects: self.max_redirects,
+      default_timeout_ms: DEFAULT_WASI_HTTP_TIMEOUT_MS,
+      max_timeout_ms: u64::MAX,
+    }
+  }
+
   fn outbound_semaphore(&self) -> &Arc<Semaphore> {
     let max = self.max_open_streams.max(1);
     self.outbound_semaphore.get_or_init(|| Arc::new(Semaphore::new(max)))
@@ -157,6 +168,93 @@ impl WasiHttpHostState {
     let created = Arc::new(Http::register(&isolated_ctx, HttpConfig::default()).map_err(|_| ErrorCode::InternalError(None))?);
     let _ = self.http_client_fast.set((isolated_ctx, Arc::clone(&created)));
     Ok(created)
+  }
+}
+
+#[derive(Clone)]
+struct HostHeapBudget {
+  used: Arc<AtomicUsize>,
+  limit: usize,
+}
+
+impl HostHeapBudget {
+  fn new(limit: usize) -> Self {
+    Self { used: Arc::new(AtomicUsize::new(0)), limit: limit.max(1) }
+  }
+
+  fn try_reserve_raw(&self, bytes: usize) -> bool {
+    if bytes == 0 {
+      return true;
+    }
+    self
+      .used
+      .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        let next = cur.checked_add(bytes)?;
+        (next <= self.limit).then_some(next)
+      })
+      .is_ok()
+  }
+
+  fn release_raw(&self, bytes: usize) {
+    if bytes == 0 {
+      return;
+    }
+    let _ = self.used.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| Some(cur.saturating_sub(bytes)));
+  }
+
+  fn try_reserve(&self, bytes: usize) -> Option<HostHeapReservation> {
+    self.try_reserve_raw(bytes).then(|| HostHeapReservation { budget: self.clone(), bytes })
+  }
+
+  fn empty_reservation(&self) -> HostHeapReservation {
+    HostHeapReservation { budget: self.clone(), bytes: 0 }
+  }
+}
+
+struct HostHeapReservation {
+  budget: HostHeapBudget,
+  bytes: usize,
+}
+
+impl HostHeapReservation {
+  fn try_grow(&mut self, add: usize) -> bool {
+    if add == 0 {
+      return true;
+    }
+    if self.budget.try_reserve_raw(add) {
+      self.bytes = self.bytes.saturating_add(add);
+      true
+    } else {
+      false
+    }
+  }
+
+  fn shrink(&mut self, sub: usize) {
+    let actual = sub.min(self.bytes);
+    if actual > 0 {
+      self.bytes -= actual;
+      self.budget.release_raw(actual);
+    }
+  }
+
+  fn try_resize(&mut self, next_bytes: usize) -> bool {
+    if next_bytes > self.bytes {
+      self.try_grow(next_bytes - self.bytes)
+    } else {
+      self.shrink(self.bytes - next_bytes);
+      true
+    }
+  }
+
+  fn release_all(&mut self) {
+    let bytes = std::mem::take(&mut self.bytes);
+    self.budget.release_raw(bytes);
+  }
+}
+
+impl Drop for HostHeapReservation {
+  fn drop(&mut self) {
+    self.release_all();
   }
 }
 
@@ -181,49 +279,165 @@ fn parent_has_exact_child<T: Send + 'static>(table: &ResourceTable, parent_rep: 
   table.iter_children(&Resource::<T>::new_borrow(parent_rep)).is_ok_and(|mut children| children.any(|child| child.downcast_ref::<DynPollable>().is_some_and(|p| std::ptr::eq(p, target))))
 }
 
-enum TrackedHttpResource {
-  Typed(u32, fn(&mut ResourceTable, u32) -> bool, fn(&ResourceTable, u32, &mut HashSet<usize>)),
-  InputStream(u32, Weak<()>),
-  OutputStream(u32, Weak<()>),
-  ChildPollable { pollable_rep: u32, parent_rep: u32, has_exact_child: fn(&ResourceTable, u32, u32) -> bool },
+struct TrackedChildPollable {
+  pollable_rep: u32,
+  parent_rep: u32,
+  has_exact_child: fn(&ResourceTable, u32, u32) -> bool,
 }
 
-impl TrackedHttpResource {
-  fn delete_from(&self, table: &mut ResourceTable) -> bool {
-    match self {
-      Self::Typed(r, del, _) => del(table, *r),
-      Self::InputStream(r, alive) if alive.strong_count() > 0 => delete_typed_resource::<DynInputStream>(table, *r),
-      Self::OutputStream(r, alive) if alive.strong_count() > 0 => delete_typed_resource::<DynOutputStream>(table, *r),
-      Self::ChildPollable { pollable_rep, parent_rep, has_exact_child } if has_exact_child(table, *parent_rep, *pollable_rep) => delete_typed_resource::<DynPollable>(table, *pollable_rep),
-      _ => false,
+impl TrackedChildPollable {
+  fn delete_from(&self, table: &mut ResourceTable) {
+    if (self.has_exact_child)(table, self.parent_rep, self.pollable_rep) {
+      let _ = delete_typed_resource::<DynPollable>(table, self.pollable_rep);
     }
+  }
+}
+
+struct TrackedStream {
+  rep: u32,
+  alive: Weak<()>,
+  is_output: bool,
+}
+
+impl TrackedStream {
+  fn delete_from(&self, table: &mut ResourceTable) -> bool {
+    if self.alive.strong_count() == 0 {
+      return false;
+    }
+    if self.is_output { delete_typed_resource::<DynOutputStream>(table, self.rep) } else { delete_typed_resource::<DynInputStream>(table, self.rep) }
   }
 
   fn collect_child_pollables(&self, table: &ResourceTable, out: &mut HashSet<usize>) {
-    match self {
-      Self::Typed(r, _, collect) => collect(table, *r, out),
-      Self::InputStream(r, alive) if alive.strong_count() > 0 => collect_child_pollables::<DynInputStream>(table, *r, out),
-      Self::OutputStream(r, alive) if alive.strong_count() > 0 => collect_child_pollables::<DynOutputStream>(table, *r, out),
-      _ => {}
+    if self.alive.strong_count() == 0 {
+      return;
+    }
+    if self.is_output {
+      collect_child_pollables::<DynOutputStream>(table, self.rep, out);
+    } else {
+      collect_child_pollables::<DynInputStream>(table, self.rep, out);
     }
   }
 }
 
+struct TrackedTypedResource {
+  rep: u32,
+  delete: fn(&mut ResourceTable, u32) -> bool,
+}
+
+enum TaskSlot {
+  Pending { permit: Arc<Mutex<Option<OwnedSemaphorePermit>>> },
+  Occupied { handle: tokio::task::AbortHandle, permit: Arc<Mutex<Option<OwnedSemaphorePermit>>> },
+  Vacant { next_free: Option<usize> },
+}
+
 #[derive(Default)]
+struct TaskSlab {
+  slots: Vec<TaskSlot>,
+  free_head: Option<usize>,
+  active: usize,
+}
+
+impl TaskSlab {
+  fn reserve(&mut self, permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>) -> usize {
+    self.active += 1;
+    if let Some(idx) = self.free_head {
+      if let TaskSlot::Vacant { next_free } = self.slots[idx] {
+        self.free_head = next_free;
+      }
+      self.slots[idx] = TaskSlot::Pending { permit };
+      idx
+    } else {
+      let idx = self.slots.len();
+      self.slots.push(TaskSlot::Pending { permit });
+      idx
+    }
+  }
+
+  fn set_handle(&mut self, idx: usize, handle: tokio::task::AbortHandle) {
+    if let Some(slot) = self.slots.get_mut(idx)
+      && let TaskSlot::Pending { permit } = slot
+    {
+      let permit = Arc::clone(permit);
+      *slot = TaskSlot::Occupied { handle, permit };
+    }
+  }
+
+  fn release(&mut self, idx: usize) {
+    if let Some(slot) = self.slots.get_mut(idx)
+      && matches!(slot, TaskSlot::Pending { .. } | TaskSlot::Occupied { .. })
+    {
+      *slot = TaskSlot::Vacant { next_free: self.free_head };
+      self.free_head = Some(idx);
+      self.active = self.active.saturating_sub(1);
+    }
+  }
+
+  fn abort_all(&mut self) {
+    for slot in self.slots.drain(..) {
+      match slot {
+        TaskSlot::Occupied { handle, permit } => {
+          handle.abort();
+          let _ = lock(&permit).take();
+        }
+        TaskSlot::Pending { permit } => {
+          let _ = lock(&permit).take();
+        }
+        TaskSlot::Vacant { .. } => {}
+      }
+    }
+    self.free_head = None;
+    self.active = 0;
+  }
+}
+
+struct TaskSlotGuard {
+  slab: Arc<Mutex<TaskSlab>>,
+  slot_idx: Option<usize>,
+}
+
+impl Drop for TaskSlotGuard {
+  fn drop(&mut self) {
+    if let Some(idx) = self.slot_idx.take() {
+      lock(&self.slab).release(idx);
+    }
+  }
+}
+
 pub(super) struct WasiHttpTaskTracker {
-  tasks: Vec<tokio::task::AbortHandle>,
-  permits: Vec<Arc<Mutex<Option<OwnedSemaphorePermit>>>>,
-  child_pollables: std::collections::HashMap<u32, TrackedHttpResource>,
-  resources: std::collections::HashMap<u32, TrackedHttpResource>,
+  task_slab: Arc<Mutex<TaskSlab>>,
+  child_pollables: HashMap<u32, TrackedChildPollable>,
+  parent_children: HashMap<u32, Vec<u32>>,
+  streams: HashMap<u32, TrackedStream>,
+  resources: HashMap<u32, TrackedTypedResource>,
+  heap_budget: HostHeapBudget,
   buffered_response: Option<Result<CapturedOutgoingResponse, ErrorCode>>,
   peak_tracked: usize,
   streaming_response: bool,
 }
 
 impl WasiHttpTaskTracker {
+  pub(super) fn new(max_host_bytes: usize) -> Self {
+    Self {
+      task_slab: Arc::new(Mutex::new(TaskSlab::default())),
+      child_pollables: HashMap::new(),
+      parent_children: HashMap::new(),
+      streams: HashMap::new(),
+      resources: HashMap::new(),
+      heap_budget: HostHeapBudget::new(max_host_bytes),
+      buffered_response: None,
+      peak_tracked: 0,
+      streaming_response: false,
+    }
+  }
+
+  #[inline]
+  fn budget(&self) -> &HostHeapBudget {
+    &self.heap_budget
+  }
+
   #[inline]
   pub(super) fn is_active(&self) -> bool {
-    self.streaming_response || self.buffered_response.is_some() || !self.tasks.is_empty() || !self.permits.is_empty() || !self.child_pollables.is_empty() || !self.resources.is_empty()
+    self.streaming_response || self.buffered_response.is_some() || !self.child_pollables.is_empty() || !self.streams.is_empty() || !self.resources.is_empty() || lock(&self.task_slab).active > 0
   }
 
   #[inline]
@@ -243,118 +457,122 @@ impl WasiHttpTaskTracker {
 
   #[inline]
   fn record_peak(&mut self) {
-    self.peak_tracked = self.peak_tracked.max(self.resources.len() + self.child_pollables.len());
+    self.peak_tracked = self.peak_tracked.max(self.resources.len() + self.streams.len() + self.child_pollables.len());
   }
 
   pub(super) fn peak_tracked(&self) -> usize {
     self.peak_tracked
   }
 
-  fn register(&mut self, handle: tokio::task::AbortHandle, permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>) {
-    self.tasks.retain(|h| !h.is_finished());
-    self.permits.retain(|p| lock(p).is_some());
-    self.tasks.push(handle);
-    self.permits.push(permit);
+  fn reserve_task_slot(&self, permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>) -> (usize, TaskSlotGuard) {
+    let idx = lock(&self.task_slab).reserve(permit);
+    (idx, TaskSlotGuard { slab: Arc::clone(&self.task_slab), slot_idx: Some(idx) })
+  }
+
+  fn bind_task_handle(&self, idx: usize, handle: tokio::task::AbortHandle) {
+    lock(&self.task_slab).set_handle(idx, handle);
+  }
+
+  fn remove_rep_from_maps(&mut self, rep: u32) {
+    if !self.child_pollables.is_empty() {
+      self.child_pollables.remove(&rep);
+    }
+    if !self.streams.is_empty() {
+      self.streams.remove(&rep);
+    }
+    if !self.resources.is_empty() {
+      self.resources.remove(&rep);
+    }
   }
 
   fn push_resource<T: Send + 'static>(&mut self, table: &mut ResourceTable, val: T) -> Result<Resource<T>, wasmtime_wasi::ResourceTableError> {
     let res = table.push(val)?;
     let rep = res.rep();
-    if !self.child_pollables.is_empty() {
-      self.child_pollables.remove(&rep);
-    }
-    self.resources.insert(rep, TrackedHttpResource::Typed(rep, delete_typed_resource::<T>, collect_child_pollables::<T>));
+    self.remove_rep_from_maps(rep);
+    self.resources.insert(rep, TrackedTypedResource { rep, delete: delete_typed_resource::<T> });
     self.record_peak();
     Ok(res)
   }
 
-  fn track_input_stream(&mut self, rep: u32, token: &Arc<()>) {
-    if !self.child_pollables.is_empty() {
-      self.child_pollables.remove(&rep);
-    }
-    self.resources.insert(rep, TrackedHttpResource::InputStream(rep, Arc::downgrade(token)));
-    self.record_peak();
-  }
-
-  fn track_output_stream(&mut self, rep: u32, token: &Arc<()>) {
-    if !self.child_pollables.is_empty() {
-      self.child_pollables.remove(&rep);
-    }
-    self.resources.insert(rep, TrackedHttpResource::OutputStream(rep, Arc::downgrade(token)));
+  fn track_stream(&mut self, rep: u32, token: &Arc<()>, is_output: bool) {
+    self.remove_rep_from_maps(rep);
+    self.streams.insert(rep, TrackedStream { rep, alive: Arc::downgrade(token), is_output });
     self.record_peak();
   }
 
   fn track_child_pollable<P: Send + 'static>(&mut self, pollable_rep: u32, parent_rep: u32) {
-    if !self.resources.is_empty() {
-      self.resources.remove(&pollable_rep);
-    }
-    self.child_pollables.insert(pollable_rep, TrackedHttpResource::ChildPollable { pollable_rep, parent_rep, has_exact_child: parent_has_exact_child::<P> });
+    self.remove_rep_from_maps(pollable_rep);
+    self.child_pollables.insert(pollable_rep, TrackedChildPollable { pollable_rep, parent_rep, has_exact_child: parent_has_exact_child::<P> });
+    self.parent_children.entry(parent_rep).or_default().push(pollable_rep);
     self.record_peak();
   }
 
   #[inline]
   fn untrack_resource(&mut self, rep: u32) {
-    self.resources.remove(&rep);
-    if !self.child_pollables.is_empty() {
-      self.child_pollables.remove(&rep);
+    self.remove_rep_from_maps(rep);
+    if !self.parent_children.is_empty() {
+      self.parent_children.remove(&rep);
     }
   }
 
   pub(super) fn abort_all(&mut self) {
-    for handle in self.tasks.drain(..) {
-      handle.abort();
-    }
-    for permit in self.permits.drain(..) {
-      let _ = lock(&permit).take();
-    }
+    lock(&self.task_slab).abort_all();
   }
 
   /// Aborts all in-flight outbound HTTP tasks and deletes only transient per-call
-  /// `wasi:http` resources from `table`, preserving persistent WASI stdio and preopen handles.
+  /// `wasi:http` resources from `table` in topological order (child pollables -> streams -> parents),
+  /// preserving persistent WASI stdio and preopen handles.
   pub(super) fn reset(&mut self, table: &mut ResourceTable) {
     self.streaming_response = false;
     self.buffered_response = None;
-    if self.tasks.is_empty() && self.permits.is_empty() && self.child_pollables.is_empty() && self.resources.is_empty() {
+    let has_tasks = lock(&self.task_slab).active > 0;
+    if !has_tasks && self.child_pollables.is_empty() && self.streams.is_empty() && self.resources.is_empty() {
       return;
     }
     self.abort_all();
-    // Delete child pollables before parent resources, verifying exact child membership.
+    // 1. Delete tracked child pollables before parent resources in O(C).
+    for (_, children) in self.parent_children.drain() {
+      for child_rep in children {
+        if let Some(entry) = self.child_pollables.remove(&child_rep) {
+          entry.delete_from(table);
+        }
+      }
+    }
     for (_, entry) in self.child_pollables.drain() {
-      let _ = entry.delete_from(table);
+      entry.delete_from(table);
     }
-    let mut deferred = Vec::new();
-    for (_, entry) in self.resources.drain() {
+    // 2. Delete tracked streams before their parent OutgoingBody/IncomingBody resources in O(S).
+    let mut deferred_streams = Vec::new();
+    for (_, entry) in self.streams.drain() {
       if entry.delete_from(table) {
-        deferred.push(entry);
+        deferred_streams.push(entry);
       }
     }
-    if deferred.is_empty() {
-      return;
-    }
-    // Cascade-delete untracked child DynPollables (e.g. from wasi:io/streams subscribe())
-    // owned by deferred tracked HTTP parents, leaving unrelated pollables untouched.
-    let mut child_ptrs = HashSet::new();
-    for entry in &deferred {
-      entry.collect_child_pollables(table, &mut child_ptrs);
-    }
-    if !child_ptrs.is_empty() {
-      let child_reps: Vec<u32> = table
-        .iter_mut()
-        .filter_map(|(rep, entry)| {
-          let p = entry.downcast_ref::<DynPollable>()?;
-          child_ptrs.contains(&(std::ptr::from_ref(p) as usize)).then_some(rep)
-        })
-        .collect();
-      for rep in child_reps {
-        let _ = delete_typed_resource::<DynPollable>(table, rep);
+    // Fallback only if a guest leaked an untracked `wasi:io/streams.subscribe()` child pollable.
+    if !deferred_streams.is_empty() {
+      let mut child_ptrs = HashSet::new();
+      for entry in &deferred_streams {
+        entry.collect_child_pollables(table, &mut child_ptrs);
+      }
+      if !child_ptrs.is_empty() {
+        let child_reps: Vec<u32> = table
+          .iter_mut()
+          .filter_map(|(rep, entry)| {
+            let p = entry.downcast_ref::<DynPollable>()?;
+            child_ptrs.contains(&(std::ptr::from_ref(p) as usize)).then_some(rep)
+          })
+          .collect();
+        for rep in child_reps {
+          let _ = delete_typed_resource::<DynPollable>(table, rep);
+        }
+      }
+      for entry in deferred_streams {
+        let _ = entry.delete_from(table);
       }
     }
-    while !deferred.is_empty() {
-      let prev = deferred.len();
-      deferred.retain(|entry| entry.delete_from(table));
-      if deferred.len() == prev {
-        break;
-      }
+    // 3. Delete all remaining tracked typed HTTP resources in a single O(R) pass.
+    for (_, entry) in self.resources.drain() {
+      let _ = (entry.delete)(table, entry.rep);
     }
   }
 }
@@ -365,10 +583,28 @@ impl Drop for WasiHttpTaskTracker {
   }
 }
 
-#[derive(Default)]
+#[derive(Clone)]
+struct FieldBucket {
+  values: Vec<Vec<u8>>,
+  bytes: usize,
+}
+
 struct FieldsInner {
-  entries: Vec<(String, Vec<u8>)>,
+  buckets: HashMap<String, FieldBucket>,
+  entry_count: usize,
   total_bytes: usize,
+  reservation: HostHeapReservation,
+}
+
+fn with_lower_header_name<R>(name: &str, f: impl FnOnce(&str) -> R) -> Option<R> {
+  if name.len() > MAX_WASI_HTTP_HEADER_NAME_BYTES {
+    return None;
+  }
+  let mut buf = [0u8; MAX_WASI_HTTP_HEADER_NAME_BYTES];
+  let slice = &mut buf[..name.len()];
+  slice.copy_from_slice(name.as_bytes());
+  slice.make_ascii_lowercase();
+  std::str::from_utf8(slice).ok().map(f)
 }
 
 fn validate_header_name(name: &str) -> Result<(), HeaderError> {
@@ -397,23 +633,29 @@ fn is_valid_header_value_within_limit(value: &[u8]) -> bool {
 }
 
 impl FieldsInner {
-  fn from_entries_unchecked_immutable(mut entries: Vec<(String, Vec<u8>)>) -> Self {
-    let mut total_bytes = 0usize;
-    let mut keep = 0usize;
-    for (k, v) in &mut entries {
-      if keep >= MAX_WASI_HTTP_HEADERS {
+  fn new(budget: &HostHeapBudget) -> Self {
+    Self { buckets: HashMap::new(), entry_count: 0, total_bytes: 0, reservation: budget.empty_reservation() }
+  }
+
+  fn from_entries_unchecked_immutable(entries: Vec<(String, Vec<u8>)>, budget: &HostHeapBudget) -> Self {
+    let mut inner = Self::new(budget);
+    for (mut k, v) in entries {
+      if inner.entry_count >= MAX_WASI_HTTP_HEADERS {
         break;
       }
       let add = k.len().saturating_add(v.len());
-      if total_bytes.saturating_add(add) > MAX_WASI_HTTP_TOTAL_HEADER_BYTES {
+      let next_total = inner.total_bytes.saturating_add(add);
+      if next_total > MAX_WASI_HTTP_TOTAL_HEADER_BYTES || !inner.reservation.try_grow(add) {
         break;
       }
       k.make_ascii_lowercase();
-      total_bytes = total_bytes.saturating_add(add);
-      keep += 1;
+      let bucket = inner.buckets.entry(k).or_insert_with(|| FieldBucket { values: Vec::new(), bytes: 0 });
+      bucket.values.push(v);
+      bucket.bytes = bucket.bytes.saturating_add(add);
+      inner.entry_count += 1;
+      inner.total_bytes = next_total;
     }
-    entries.truncate(keep);
-    Self { entries, total_bytes }
+    inner
   }
 
   fn append(&mut self, mut name: String, value: Vec<u8>) -> wasmtime::Result<Result<(), HeaderError>> {
@@ -423,7 +665,7 @@ impl FieldsInner {
     if let Err(err) = validate_header_value(&value)? {
       return Ok(Err(err));
     }
-    if self.entries.len() >= MAX_WASI_HTTP_HEADERS {
+    if self.entry_count >= MAX_WASI_HTTP_HEADERS {
       return Err(wasmtime::Error::msg(format!("header count exceeds limit ({MAX_WASI_HTTP_HEADERS})")));
     }
     let add = name.len().saturating_add(value.len());
@@ -431,9 +673,15 @@ impl FieldsInner {
     if next_total > MAX_WASI_HTTP_TOTAL_HEADER_BYTES {
       return Err(wasmtime::Error::msg(format!("header section exceeds limit ({MAX_WASI_HTTP_TOTAL_HEADER_BYTES} bytes)")));
     }
+    if !self.reservation.try_grow(add) {
+      return Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR));
+    }
     name.make_ascii_lowercase();
+    let bucket = self.buckets.entry(name).or_insert_with(|| FieldBucket { values: Vec::new(), bytes: 0 });
+    bucket.values.push(value);
+    bucket.bytes = bucket.bytes.saturating_add(add);
+    self.entry_count += 1;
     self.total_bytes = next_total;
-    self.entries.push((name, value));
     Ok(Ok(()))
   }
 
@@ -446,15 +694,10 @@ impl FieldsInner {
         return Ok(Err(err));
       }
     }
-    let (mut removed_count, mut removed_bytes) = (0usize, 0usize);
-    for (k, v) in &self.entries {
-      if k.eq_ignore_ascii_case(&name) {
-        removed_count += 1;
-        removed_bytes = removed_bytes.saturating_add(k.len().saturating_add(v.len()));
-      }
-    }
+    name.make_ascii_lowercase();
+    let (removed_count, removed_bytes) = self.buckets.get(&name).map_or((0, 0), |b| (b.values.len(), b.bytes));
     let added_bytes = values.iter().try_fold(0usize, |acc, v| acc.checked_add(name.len().saturating_add(v.len()))).ok_or_else(|| wasmtime::Error::msg("header section size overflow"))?;
-    let next_count = self.entries.len().saturating_sub(removed_count).saturating_add(values.len());
+    let next_count = self.entry_count.saturating_sub(removed_count).saturating_add(values.len());
     if next_count > MAX_WASI_HTTP_HEADERS {
       return Err(wasmtime::Error::msg(format!("header count exceeds limit ({MAX_WASI_HTTP_HEADERS})")));
     }
@@ -462,79 +705,108 @@ impl FieldsInner {
     if next_total > MAX_WASI_HTTP_TOTAL_HEADER_BYTES {
       return Err(wasmtime::Error::msg(format!("header section exceeds limit ({MAX_WASI_HTTP_TOTAL_HEADER_BYTES} bytes)")));
     }
-    if removed_count > 0 {
-      self.entries.retain(|(k, _)| !k.eq_ignore_ascii_case(&name));
+    if !self.reservation.try_resize(next_total) {
+      return Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR));
     }
-    if !values.is_empty() {
-      name.make_ascii_lowercase();
-      let mut key = Some(name);
-      let mut it = values.into_iter().peekable();
-      while let Some(v) = it.next() {
-        let k = if it.peek().is_some() { key.clone() } else { key.take() };
-        if let Some(k) = k {
-          self.entries.push((k, v));
-        }
-      }
+    if values.is_empty() {
+      self.buckets.remove(&name);
+    } else {
+      self.buckets.insert(name, FieldBucket { values, bytes: added_bytes });
     }
+    self.entry_count = next_count;
     self.total_bytes = next_total;
     Ok(Ok(()))
   }
 
   fn delete(&mut self, name: &str) -> Result<(), HeaderError> {
     validate_header_name(name)?;
-    let mut removed_bytes = 0usize;
-    self.entries.retain(|(k, v)| {
-      if k.eq_ignore_ascii_case(name) {
-        removed_bytes = removed_bytes.saturating_add(k.len().saturating_add(v.len()));
-        false
-      } else {
-        true
-      }
-    });
-    self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+    let removed = with_lower_header_name(name, |lower| self.buckets.remove(lower)).flatten();
+    if let Some(bucket) = removed {
+      self.entry_count = self.entry_count.saturating_sub(bucket.values.len());
+      self.total_bytes = self.total_bytes.saturating_sub(bucket.bytes);
+      self.reservation.shrink(bucket.bytes);
+    }
     Ok(())
   }
 
   fn get(&self, name: &str) -> Vec<Vec<u8>> {
-    self.entries.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone()).collect()
+    with_lower_header_name(name, |lower| self.buckets.get(lower).map(|b| b.values.clone())).flatten().unwrap_or_default()
   }
 
   fn has(&self, name: &str) -> bool {
-    self.entries.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+    with_lower_header_name(name, |lower| self.buckets.contains_key(lower)).unwrap_or(false)
   }
 
-  fn clone_sanitized(&self) -> Self {
-    let mut out = Self { entries: Vec::with_capacity(self.entries.len()), total_bytes: 0 };
-    for (k, v) in &self.entries {
-      if validate_header_name(k).is_err() || !is_valid_header_value_within_limit(v) {
+  fn clone_exact(&self, budget: &HostHeapBudget) -> wasmtime::Result<Self> {
+    let reservation = budget.try_reserve(self.total_bytes).ok_or_else(|| wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR))?;
+    Ok(Self { buckets: self.buckets.clone(), entry_count: self.entry_count, total_bytes: self.total_bytes, reservation })
+  }
+
+  fn clone_sanitized(&self, budget: &HostHeapBudget) -> wasmtime::Result<Self> {
+    let mut out = Self::new(budget);
+    for (k, bucket) in &self.buckets {
+      if validate_header_name(k).is_err() {
         continue;
       }
-      if out.entries.len() >= MAX_WASI_HTTP_HEADERS {
-        return out;
+      for v in &bucket.values {
+        if !is_valid_header_value_within_limit(v) {
+          continue;
+        }
+        if out.entry_count >= MAX_WASI_HTTP_HEADERS {
+          return Ok(out);
+        }
+        let add = k.len().saturating_add(v.len());
+        let Some(next_total) = out.total_bytes.checked_add(add).filter(|&n| n <= MAX_WASI_HTTP_TOTAL_HEADER_BYTES) else {
+          continue;
+        };
+        if !out.reservation.try_grow(add) {
+          return Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR));
+        }
+        let dst = out.buckets.entry(k.clone()).or_insert_with(|| FieldBucket { values: Vec::new(), bytes: 0 });
+        dst.values.push(v.clone());
+        dst.bytes = dst.bytes.saturating_add(add);
+        out.entry_count += 1;
+        out.total_bytes = next_total;
       }
-      let add = k.len().saturating_add(v.len());
-      let Some(next_total) = out.total_bytes.checked_add(add).filter(|&n| n <= MAX_WASI_HTTP_TOTAL_HEADER_BYTES) else {
+    }
+    Ok(out)
+  }
+
+  fn into_entries(self, already_sanitized: bool) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::with_capacity(self.entry_count);
+    for (k, bucket) in self.buckets {
+      if !already_sanitized && validate_header_name(&k).is_err() {
         continue;
-      };
-      out.total_bytes = next_total;
-      out.entries.push((k.clone(), v.clone()));
+      }
+      let mut key = Some(k);
+      let mut it = bucket.values.into_iter().peekable();
+      while let Some(v) = it.next() {
+        if !already_sanitized && !is_valid_header_value_within_limit(&v) {
+          continue;
+        }
+        let k_owned = if it.peek().is_some() { key.clone() } else { key.take() };
+        if let Some(k_owned) = k_owned {
+          out.push((k_owned, v));
+        }
+      }
     }
     out
   }
 
-  fn into_entries(mut self, already_sanitized: bool) -> Vec<(String, Vec<u8>)> {
-    if already_sanitized {
-      return self.entries;
-    }
-    self.entries.retain(|(k, v)| validate_header_name(k).is_ok() && is_valid_header_value_within_limit(v));
-    self.entries
-  }
-
   fn snapshot_entries(&self, sanitize: bool) -> Vec<(String, Vec<u8>)> {
-    if !sanitize {
-      return self.entries.clone();
+    let mut out = Vec::with_capacity(self.entry_count);
+    for (k, bucket) in &self.buckets {
+      if sanitize && validate_header_name(k).is_err() {
+        continue;
+      }
+      for v in &bucket.values {
+        if sanitize && !is_valid_header_value_within_limit(v) {
+          continue;
+        }
+        out.push((k.clone(), v.clone()));
+      }
     }
-    self.entries.iter().filter(|(k, v)| validate_header_name(k).is_ok() && is_valid_header_value_within_limit(v)).cloned().collect()
+    out
   }
 }
 
@@ -550,16 +822,16 @@ pub struct WasiHttpFields {
 }
 
 impl WasiHttpFields {
-  fn new_mutable() -> Self {
-    Self { storage: FieldsStorage::Owned(FieldsInner::default()), mutable: true, sanitized: true }
+  fn new_mutable(budget: &HostHeapBudget) -> Self {
+    Self { storage: FieldsStorage::Owned(FieldsInner::new(budget)), mutable: true, sanitized: true }
   }
 
   fn from_sanitized_owned(inner: FieldsInner) -> Self {
     Self { storage: FieldsStorage::Owned(inner), mutable: true, sanitized: true }
   }
 
-  fn from_immutable_entries(entries: Vec<(String, Vec<u8>)>) -> Self {
-    Self { storage: FieldsStorage::Owned(FieldsInner::from_entries_unchecked_immutable(entries)), mutable: false, sanitized: false }
+  fn from_immutable_entries(entries: Vec<(String, Vec<u8>)>, budget: &HostHeapBudget) -> Self {
+    Self { storage: FieldsStorage::Owned(FieldsInner::from_entries_unchecked_immutable(entries, budget)), mutable: false, sanitized: false }
   }
 
   fn inner(&self) -> &FieldsInner {
@@ -569,28 +841,23 @@ impl WasiHttpFields {
     }
   }
 
-  fn clone_mutable(&self) -> Self {
-    let cloned = if self.sanitized {
-      let inner = self.inner();
-      FieldsInner { entries: inner.entries.clone(), total_bytes: inner.total_bytes }
-    } else {
-      self.inner().clone_sanitized()
-    };
-    Self::from_sanitized_owned(cloned)
+  fn clone_mutable(&self, budget: &HostHeapBudget) -> wasmtime::Result<Self> {
+    let cloned = if self.sanitized { self.inner().clone_exact(budget)? } else { self.inner().clone_sanitized(budget)? };
+    Ok(Self::from_sanitized_owned(cloned))
   }
 
-  fn into_owned_mutable(self) -> Self {
+  fn into_owned_mutable(self, budget: &HostHeapBudget) -> wasmtime::Result<Self> {
     match self.storage {
-      FieldsStorage::Owned(inner) if self.sanitized => Self::from_sanitized_owned(inner),
-      _ => self.clone_mutable(),
+      FieldsStorage::Owned(inner) if self.sanitized => Ok(Self::from_sanitized_owned(inner)),
+      _ => self.clone_mutable(budget),
     }
   }
 
-  fn share_immutable(&mut self) -> Self {
+  fn share_immutable(&mut self, budget: &HostHeapBudget) -> Self {
     let arc = match &mut self.storage {
       FieldsStorage::Shared(arc) => Arc::clone(arc),
       FieldsStorage::Owned(inner) => {
-        let taken = std::mem::take(inner);
+        let taken = std::mem::replace(inner, FieldsInner::new(budget));
         let arc = Arc::new(taken);
         self.storage = FieldsStorage::Shared(Arc::clone(&arc));
         self.mutable = false;
@@ -615,35 +882,36 @@ impl WasiHttpFields {
   }
 }
 
-pub(super) struct ResponseBodyBuffer {
-  data: Vec<u8>,
-  max_bytes: usize,
-  finished: bool,
-  aborted: bool,
-  overflowed: bool,
-  trailers: Option<Vec<(String, Vec<u8>)>>,
-}
-
-impl ResponseBodyBuffer {
-  fn new(max_bytes: usize) -> Arc<Mutex<Self>> {
-    Arc::new(Mutex::new(Self { data: Vec::new(), max_bytes, finished: false, aborted: false, overflowed: false, trailers: None }))
-  }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BodyChannelKind {
   Request,
   Response,
 }
 
+impl BodyChannelKind {
+  #[inline]
+  const fn label(self) -> &'static str {
+    match self {
+      Self::Request => "request",
+      Self::Response => "response",
+    }
+  }
+}
+
+pub(super) struct BudgetedChunk {
+  bytes: Bytes,
+  _reservation: HostHeapReservation,
+}
+
 enum BodyChannelTransport {
-  Buffered(VecDeque<Bytes>),
-  Streaming { tx: Option<mpsc::Sender<Result<Bytes, HttpError>>>, pending_permit: Option<mpsc::OwnedPermit<Result<Bytes, HttpError>>> },
+  Buffered(Vec<u8>),
+  Streaming { tx: Option<mpsc::Sender<Result<BudgetedChunk, HttpError>>>, pending_permit: Option<mpsc::OwnedPermit<Result<BudgetedChunk, HttpError>>> },
 }
 
 pub(super) struct BodyChannel {
   kind: BodyChannelKind,
   transport: BodyChannelTransport,
+  reservation: HostHeapReservation,
   bytes_written: usize,
   max_bytes: Option<usize>,
   finished: bool,
@@ -653,11 +921,12 @@ pub(super) struct BodyChannel {
 }
 
 impl BodyChannel {
-  fn new(kind: BodyChannelKind, max_bytes: Option<usize>, capacity: usize) -> (Arc<Mutex<Self>>, mpsc::Receiver<Result<Bytes, HttpError>>) {
+  fn new(kind: BodyChannelKind, max_bytes: Option<usize>, capacity: usize, budget: &HostHeapBudget) -> (Arc<Mutex<Self>>, mpsc::Receiver<Result<BudgetedChunk, HttpError>>) {
     let (tx, rx) = mpsc::channel(capacity);
     let chan = Arc::new(Mutex::new(Self {
       kind,
       transport: BodyChannelTransport::Streaming { tx: Some(tx), pending_permit: None },
+      reservation: budget.empty_reservation(),
       bytes_written: 0,
       max_bytes,
       finished: false,
@@ -668,8 +937,18 @@ impl BodyChannel {
     (chan, rx)
   }
 
-  fn new_buffered(kind: BodyChannelKind, max_bytes: Option<usize>) -> Arc<Mutex<Self>> {
-    Arc::new(Mutex::new(Self { kind, transport: BodyChannelTransport::Buffered(VecDeque::new()), bytes_written: 0, max_bytes, finished: false, aborted: false, overflowed: false, trailers: None }))
+  fn new_buffered(kind: BodyChannelKind, max_bytes: Option<usize>, budget: &HostHeapBudget) -> Arc<Mutex<Self>> {
+    Arc::new(Mutex::new(Self {
+      kind,
+      transport: BodyChannelTransport::Buffered(Vec::new()),
+      reservation: budget.empty_reservation(),
+      bytes_written: 0,
+      max_bytes,
+      finished: false,
+      aborted: false,
+      overflowed: false,
+      trailers: None,
+    }))
   }
 
   fn clear_pending_permit(&mut self) {
@@ -678,11 +957,22 @@ impl BodyChannel {
     }
   }
 
+  fn take_buffered_bytes(&mut self) -> Vec<u8> {
+    let out = match &mut self.transport {
+      BodyChannelTransport::Buffered(buf) => std::mem::take(buf),
+      BodyChannelTransport::Streaming { .. } => Vec::new(),
+    };
+    self.reservation.release_all();
+    out
+  }
+
   fn close_transport(&mut self, err: Option<HttpError>) {
     match &mut self.transport {
-      BodyChannelTransport::Buffered(chunks) => {
+      BodyChannelTransport::Buffered(buf) => {
         if err.is_some() {
-          chunks.clear();
+          buf.clear();
+          buf.shrink_to_fit();
+          self.reservation.release_all();
         }
       }
       BodyChannelTransport::Streaming { tx, pending_permit } => {
@@ -695,12 +985,6 @@ impl BodyChannel {
       }
     }
   }
-}
-
-#[derive(Clone)]
-enum OutgoingBodySink {
-  Response(Arc<Mutex<ResponseBodyBuffer>>),
-  Channel(Arc<Mutex<BodyChannel>>),
 }
 
 macro_rules! impl_ready_pollable {
@@ -935,22 +1219,16 @@ fn check_body_sink_advance(current: usize, add: usize, max_bytes: usize, overflo
 }
 
 struct BoundedWasiOutputStream {
-  sink: OutgoingBodySink,
+  channel: Arc<Mutex<BodyChannel>>,
+  host_calls_used: Arc<AtomicU32>,
+  max_host_calls: Option<u32>,
   _token: Arc<()>,
 }
 
 impl BoundedWasiOutputStream {
   fn check_open(&self) -> StreamResult<()> {
-    match &self.sink {
-      OutgoingBodySink::Response(buf) => {
-        let g = lock(buf);
-        check_body_sink_open(g.finished, g.aborted, g.overflowed, BodyChannelKind::Response, Some(g.max_bytes))
-      }
-      OutgoingBodySink::Channel(chan) => {
-        let g = lock(chan);
-        check_body_sink_open(g.finished, g.aborted, g.overflowed, g.kind, g.max_bytes)
-      }
-    }
+    let g = lock(&self.channel);
+    check_body_sink_open(g.finished, g.aborted, g.overflowed, g.kind, g.max_bytes)
   }
 }
 
@@ -961,11 +1239,8 @@ impl Pollable for BoundedWasiOutputStream {
     Self: 'async_trait,
   {
     Box::pin(async move {
-      let OutgoingBodySink::Channel(ref chan) = self.sink else {
-        return;
-      };
       let tx = {
-        let g = lock(chan);
+        let g = lock(&self.channel);
         if g.finished || g.aborted || g.overflowed {
           return;
         }
@@ -982,7 +1257,7 @@ impl Pollable for BoundedWasiOutputStream {
       if let Some(tx) = tx
         && let Ok(permit) = tx.reserve_owned().await
       {
-        let mut g = lock(chan);
+        let mut g = lock(&self.channel);
         if !g.finished
           && !g.aborted
           && !g.overflowed
@@ -997,73 +1272,76 @@ impl Pollable for BoundedWasiOutputStream {
 
 impl OutputStream for BoundedWasiOutputStream {
   fn write(&mut self, bytes: Bytes) -> StreamResult<()> {
-    if bytes.len() > WASI_HTTP_WRITE_CHUNK_LIMIT {
-      if let OutgoingBodySink::Channel(chan) = &self.sink {
-        lock(chan).clear_pending_permit();
+    if let Some(limit) = self.max_host_calls {
+      let prev = self.host_calls_used.fetch_add(1, Ordering::Relaxed);
+      if prev >= limit {
+        lock(&self.channel).clear_pending_permit();
+        return Err(StreamError::Trap(wasmtime::Error::msg(format!("WASM host call limit exceeded ({limit}) in wasi:io/streams.output-stream.write"))));
       }
+    }
+    if bytes.len() > WASI_HTTP_WRITE_CHUNK_LIMIT {
+      lock(&self.channel).clear_pending_permit();
       return Err(StreamError::Trap(wasmtime::Error::msg(format!("write chunk ({} bytes) exceeds per-chunk limit ({WASI_HTTP_WRITE_CHUNK_LIMIT} bytes)", bytes.len()))));
     }
-    match &self.sink {
-      OutgoingBodySink::Response(buf) => {
-        let mut g = lock(buf);
-        let max = g.max_bytes;
-        check_body_sink_open(g.finished, g.aborted, g.overflowed, BodyChannelKind::Response, Some(max))?;
-        let cur = g.data.len();
-        let _ = check_body_sink_advance(cur, bytes.len(), max, &mut g.overflowed, BodyChannelKind::Response)?;
-        g.data.extend_from_slice(&bytes);
-        Ok(())
-      }
-      OutgoingBodySink::Channel(chan) => {
-        let mut g = lock(chan);
-        let (kind, max_bytes) = (g.kind, g.max_bytes);
-        if let Err(err) = check_body_sink_open(g.finished, g.aborted, g.overflowed, kind, max_bytes) {
-          g.clear_pending_permit();
+    let mut g = lock(&self.channel);
+    let (kind, max_bytes) = (g.kind, g.max_bytes);
+    if let Err(err) = check_body_sink_open(g.finished, g.aborted, g.overflowed, kind, max_bytes) {
+      g.clear_pending_permit();
+      return Err(err);
+    }
+    let next = if let Some(max) = max_bytes {
+      let cur = g.bytes_written;
+      match check_body_sink_advance(cur, bytes.len(), max, &mut g.overflowed, kind) {
+        Ok(next) => next,
+        Err(err) => {
+          g.close_transport(Some(HttpError::config_error(format!("HTTP {} body exceeds maximum allowed ({max} bytes)", kind.label()))));
           return Err(err);
         }
-        let next = if let Some(max) = max_bytes {
-          let cur = g.bytes_written;
-          match check_body_sink_advance(cur, bytes.len(), max, &mut g.overflowed, kind) {
-            Ok(next) => next,
-            Err(err) => {
-              let kind_label = match kind {
-                BodyChannelKind::Request => "request",
-                BodyChannelKind::Response => "response",
-              };
-              g.close_transport(Some(HttpError::config_error(format!("HTTP {kind_label} body exceeds maximum allowed ({max} bytes)"))));
-              return Err(err);
-            }
+      }
+    } else {
+      g.bytes_written.saturating_add(bytes.len())
+    };
+    if !bytes.is_empty() {
+      match &mut g.transport {
+        BodyChannelTransport::Buffered(_) => {
+          if !g.reservation.try_grow(bytes.len()) {
+            g.aborted = true;
+            g.close_transport(Some(HttpError::config_error(HOST_HEAP_BUDGET_ERR)));
+            return Err(StreamError::Trap(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR)));
           }
-        } else {
-          g.bytes_written.saturating_add(bytes.len())
-        };
-        if !bytes.is_empty() {
-          match &mut g.transport {
-            BodyChannelTransport::Buffered(chunks) => {
-              chunks.push_back(bytes);
-            }
-            BodyChannelTransport::Streaming { tx, pending_permit } => {
-              if let Some(permit) = pending_permit.take() {
-                permit.send(Ok(bytes));
-              } else if let Some(tx) = tx.as_ref() {
-                match tx.try_send(Ok(bytes)) {
-                  Ok(()) => {}
-                  Err(mpsc::error::TrySendError::Full(_)) => {
-                    return Err(StreamError::Trap(wasmtime::Error::msg("write exceeds check-write budget")));
-                  }
-                  Err(mpsc::error::TrySendError::Closed(_)) => {
-                    return Err(StreamError::Closed);
-                  }
+          if let BodyChannelTransport::Buffered(buf) = &mut g.transport {
+            buf.extend_from_slice(&bytes);
+          }
+        }
+        BodyChannelTransport::Streaming { .. } => {
+          let Some(chunk_reservation) = g.reservation.budget.try_reserve(bytes.len()) else {
+            g.aborted = true;
+            g.close_transport(Some(HttpError::config_error(HOST_HEAP_BUDGET_ERR)));
+            return Err(StreamError::Trap(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR)));
+          };
+          let chunk = BudgetedChunk { bytes, _reservation: chunk_reservation };
+          if let BodyChannelTransport::Streaming { tx, pending_permit } = &mut g.transport {
+            if let Some(permit) = pending_permit.take() {
+              permit.send(Ok(chunk));
+            } else if let Some(tx) = tx.as_ref() {
+              match tx.try_send(Ok(chunk)) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                  return Err(StreamError::Trap(wasmtime::Error::msg("write exceeds check-write budget")));
                 }
-              } else {
-                return Err(StreamError::Closed);
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                  return Err(StreamError::Closed);
+                }
               }
+            } else {
+              return Err(StreamError::Closed);
             }
           }
         }
-        g.bytes_written = next;
-        Ok(())
       }
     }
+    g.bytes_written = next;
+    Ok(())
   }
 
   fn flush(&mut self) -> StreamResult<()> {
@@ -1072,33 +1350,26 @@ impl OutputStream for BoundedWasiOutputStream {
 
   fn check_write(&mut self) -> StreamResult<usize> {
     if let Err(err) = self.check_open() {
-      if let OutgoingBodySink::Channel(chan) = &self.sink {
-        lock(chan).clear_pending_permit();
-      }
+      lock(&self.channel).clear_pending_permit();
       return Err(err);
     }
-    match &self.sink {
-      OutgoingBodySink::Response(_) => Ok(WASI_HTTP_WRITE_CHUNK_LIMIT),
-      OutgoingBodySink::Channel(chan) => {
-        let mut g = lock(chan);
-        match &mut g.transport {
-          BodyChannelTransport::Buffered(_) => Ok(WASI_HTTP_WRITE_CHUNK_LIMIT),
-          BodyChannelTransport::Streaming { tx, pending_permit } => {
-            if pending_permit.is_some() {
-              return Ok(WASI_HTTP_WRITE_CHUNK_LIMIT);
-            }
-            let Some(tx) = tx.as_ref() else {
-              return Err(StreamError::Closed);
-            };
-            match tx.clone().try_reserve_owned() {
-              Ok(permit) => {
-                *pending_permit = Some(permit);
-                Ok(WASI_HTTP_WRITE_CHUNK_LIMIT)
-              }
-              Err(mpsc::error::TrySendError::Full(_)) => Ok(0),
-              Err(mpsc::error::TrySendError::Closed(_)) => Err(StreamError::Closed),
-            }
+    let mut g = lock(&self.channel);
+    match &mut g.transport {
+      BodyChannelTransport::Buffered(_) => Ok(WASI_HTTP_WRITE_CHUNK_LIMIT),
+      BodyChannelTransport::Streaming { tx, pending_permit } => {
+        if pending_permit.is_some() {
+          return Ok(WASI_HTTP_WRITE_CHUNK_LIMIT);
+        }
+        let Some(tx) = tx.as_ref() else {
+          return Err(StreamError::Closed);
+        };
+        match tx.clone().try_reserve_owned() {
+          Ok(permit) => {
+            *pending_permit = Some(permit);
+            Ok(WASI_HTTP_WRITE_CHUNK_LIMIT)
           }
+          Err(mpsc::error::TrySendError::Full(_)) => Ok(0),
+          Err(mpsc::error::TrySendError::Closed(_)) => Err(StreamError::Closed),
         }
       }
     }
@@ -1123,7 +1394,7 @@ pub struct WasiHttpFutureTrailers {
 impl_ready_pollable!(BoundedWasiInputStream, WasiHttpFutureTrailers);
 
 pub struct WasiHttpOutgoingBody {
-  sink: OutgoingBodySink,
+  channel: Arc<Mutex<BodyChannel>>,
   stream_taken: bool,
   finished: bool,
 }
@@ -1133,24 +1404,11 @@ impl Drop for WasiHttpOutgoingBody {
     if self.finished {
       return;
     }
-    match &self.sink {
-      OutgoingBodySink::Response(buf) => {
-        let mut g = lock(buf);
-        if !g.finished {
-          g.aborted = true;
-        }
-      }
-      OutgoingBodySink::Channel(chan) => {
-        let mut g = lock(chan);
-        if !g.finished {
-          g.aborted = true;
-          let kind = match g.kind {
-            BodyChannelKind::Request => "request",
-            BodyChannelKind::Response => "response",
-          };
-          g.close_transport(Some(HttpError::config_error(format!("outgoing {kind} body dropped before finish"))));
-        }
-      }
+    let mut g = lock(&self.channel);
+    if !g.finished {
+      g.aborted = true;
+      let kind = g.kind.label();
+      g.close_transport(Some(HttpError::config_error(format!("outgoing {kind} body dropped before finish"))));
     }
   }
 }
@@ -1169,9 +1427,34 @@ pub struct WasiHttpOutgoingRequest {
   path_with_query: Option<String>,
   scheme: Option<Scheme>,
   authority: Option<String>,
+  string_reservation: HostHeapReservation,
   headers: WasiHttpFields,
   body_channel: Arc<Mutex<BodyChannel>>,
   body_taken: bool,
+}
+
+impl WasiHttpOutgoingRequest {
+  fn tracked_string_bytes(&self) -> usize {
+    let method_len = match &self.method {
+      Method::Other(s) => s.len(),
+      _ => 0,
+    };
+    let path_len = self.path_with_query.as_ref().map_or(0, String::len);
+    let scheme_len = match &self.scheme {
+      Some(Scheme::Other(s)) => s.len(),
+      _ => 0,
+    };
+    let authority_len = self.authority.as_ref().map_or(0, String::len);
+    method_len + path_len + scheme_len + authority_len
+  }
+
+  fn update_string_budget(&mut self, old_len: usize, new_len: usize) -> wasmtime::Result<()> {
+    let next = self.tracked_string_bytes().saturating_sub(old_len).saturating_add(new_len);
+    if !self.string_reservation.try_resize(next) {
+      return Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR));
+    }
+    Ok(())
+  }
 }
 
 #[derive(Default)]
@@ -1182,13 +1465,13 @@ pub struct WasiHttpRequestOptions {
 }
 
 enum OutgoingResponseBodyState {
-  Buffered(Arc<Mutex<ResponseBodyBuffer>>),
-  Streaming { channel: Arc<Mutex<BodyChannel>>, rx: Option<mpsc::Receiver<Result<Bytes, HttpError>>> },
+  Buffered(Arc<Mutex<BodyChannel>>),
+  Streaming { channel: Arc<Mutex<BodyChannel>>, rx: Option<mpsc::Receiver<Result<BudgetedChunk, HttpError>>> },
 }
 
 pub(super) enum CapturedOutgoingResponse {
-  Buffered { status: u16, headers: Vec<(String, Vec<u8>)>, body_buf: Arc<Mutex<ResponseBodyBuffer>>, body_taken: bool },
-  Streaming { status: u16, headers: Vec<(String, Vec<u8>)>, channel: Arc<Mutex<BodyChannel>>, rx: Option<mpsc::Receiver<Result<Bytes, HttpError>>> },
+  Buffered { status: u16, headers: Vec<(String, Vec<u8>)>, channel: Arc<Mutex<BodyChannel>>, body_taken: bool },
+  Streaming { status: u16, headers: Vec<(String, Vec<u8>)>, channel: Arc<Mutex<BodyChannel>>, rx: Option<mpsc::Receiver<Result<BudgetedChunk, HttpError>>> },
 }
 
 pub struct WasiHttpOutgoingResponse {
@@ -1347,30 +1630,11 @@ fn map_http_error(err: &HttpError) -> ErrorCode {
   }
 }
 
-pub(crate) fn is_blocked_host_for_policy(host: &str, allow_loopback: bool, block_private_ips: bool) -> bool {
-  let trimmed = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
-  if trimmed.is_empty() {
-    return true;
+fn map_policy_error(err: UrlPolicyError) -> ErrorCode {
+  match err {
+    UrlPolicyError::InvalidScheme { .. } | UrlPolicyError::UserinfoNotAllowed { .. } | UrlPolicyError::MissingHost { .. } => ErrorCode::HttpRequestUriInvalid,
+    UrlPolicyError::HostDenied(_) | UrlPolicyError::BlockedAddress { .. } => ErrorCode::HttpRequestDenied,
   }
-  if let Ok(ip) = trimmed.parse::<IpAddr>() {
-    return is_blocked_ip_for_policy(ip, allow_loopback, block_private_ips);
-  }
-  is_blocked_hostname_for_policy(trimmed, allow_loopback, block_private_ips)
-}
-
-fn check_target_url_policy(url: &Url, caller: &super::rpc::WasmRpcCallerContext, allow_loopback: bool, block_private_ips: bool) -> Result<(), ErrorCode> {
-  if url.scheme() != "http" && url.scheme() != "https" {
-    return Err(ErrorCode::HttpRequestUriInvalid);
-  }
-  if !url.username().is_empty() || url.password().is_some() {
-    return Err(ErrorCode::HttpRequestUriInvalid);
-  }
-  caller.check_outbound_host(url).map_err(|_| ErrorCode::HttpRequestDenied)?;
-  let host = url.host_str().ok_or(ErrorCode::HttpRequestUriInvalid)?;
-  if is_blocked_host_for_policy(host, allow_loopback, block_private_ips) {
-    return Err(ErrorCode::HttpRequestDenied);
-  }
-  Ok(())
 }
 
 pub(super) type BufferedIncomingRequestHandles = (Resource<WasiHttpIncomingRequest>, Resource<WasiHttpResponseOutparam>);
@@ -1379,12 +1643,13 @@ pub(super) type IncomingRequestHandles = (Resource<WasiHttpIncomingRequest>, Res
 pub(super) fn push_incoming_request_and_outparam(state: &mut WasmStoreState, req: WasiHttpIncomingRequestData) -> Result<BufferedIncomingRequestHandles, wasmtime::Error> {
   state.wasi_http_tasks.set_streaming_response(false);
   state.wasi_http_tasks.buffered_response = None;
+  let budget = state.wasi_http_tasks.budget().clone();
   let incoming = WasiHttpIncomingRequest {
     method: method_from_str(&req.method),
     path_with_query: req.path_with_query,
     scheme: req.scheme.as_deref().map(scheme_from_str),
     authority: req.authority,
-    headers: WasiHttpFields::from_immutable_entries(req.headers),
+    headers: WasiHttpFields::from_immutable_entries(req.headers, &budget),
     body: Some(WasiHttpIncomingBody { source: Some(IncomingBodySource::Buffered(Bytes::from(req.body))), trailers: None }),
   };
   let outparam = WasiHttpResponseOutparam { target: Some(ResponseOutparamTarget::Buffered) };
@@ -1398,13 +1663,14 @@ pub(super) fn push_streaming_incoming_request_and_outparam(
 ) -> Result<IncomingRequestHandles, wasmtime::Error> {
   state.wasi_http_tasks.set_streaming_response(true);
   state.wasi_http_tasks.buffered_response = None;
+  let budget = state.wasi_http_tasks.budget().clone();
   let between_bytes_timeout = req.between_bytes_timeout.unwrap_or(DEFAULT_WASI_HTTP_INBOUND_BETWEEN_BYTES_TIMEOUT);
   let incoming = WasiHttpIncomingRequest {
     method: method_from_str(&req.method),
     path_with_query: req.path_with_query,
     scheme: req.scheme.as_deref().map(scheme_from_str),
     authority: req.authority,
-    headers: WasiHttpFields::from_immutable_entries(req.headers),
+    headers: WasiHttpFields::from_immutable_entries(req.headers, &budget),
     body: Some(WasiHttpIncomingBody {
       source: Some(IncomingBodySource::Streaming(StreamingBodyInner {
         kind: BodyChannelKind::Request,
@@ -1433,6 +1699,13 @@ impl WasmStoreState {
   fn delete_http<T: Send + 'static>(&mut self, rep: Resource<T>) -> wasmtime::Result<T> {
     self.wasi_http_tasks.untrack_resource(rep.rep());
     Ok(self.wasi_table.delete(rep)?)
+  }
+
+  fn subscribe_http<T: Pollable + Send + 'static>(&mut self, self_: Resource<T>) -> wasmtime::Result<Resource<DynPollable>> {
+    let parent_rep = self_.rep();
+    let pollable = subscribe(&mut self.wasi_table, self_)?;
+    self.wasi_http_tasks.track_child_pollable::<T>(pollable.rep(), parent_rep);
+    Ok(pollable)
   }
 
   fn mutate_fields(&mut self, self_: &Resource<WasiHttpFields>, op: impl FnOnce(&mut FieldsInner) -> wasmtime::Result<Result<(), HeaderError>>) -> wasmtime::Result<Result<(), HeaderError>> {
@@ -1469,7 +1742,8 @@ macro_rules! wasi_http_getters {
 macro_rules! wasi_http_headers_and_consume {
   ($ty:ty) => {
     fn headers(&mut self, self_: Resource<$ty>) -> wasmtime::Result<Resource<WasiHttpFields>> {
-      let h = self.wasi_table.get_mut(&self_)?.headers.share_immutable();
+      let budget = self.wasi_http_tasks.budget().clone();
+      let h = self.wasi_table.get_mut(&self_)?.headers.share_immutable(&budget);
       self.push_http(h)
     }
   };
@@ -1484,18 +1758,19 @@ macro_rules! wasi_http_headers_and_consume {
 }
 
 pub(super) fn finalize_captured_response(captured: CapturedOutgoingResponse) -> Result<WasiHttpOutgoingResponseData, String> {
-  let CapturedOutgoingResponse::Buffered { status, headers, body_buf, body_taken } = captured else {
+  let CapturedOutgoingResponse::Buffered { status, headers, channel, body_taken } = captured else {
     return Err("internal error: expected buffered wasi:http response".to_owned());
   };
-  let mut g = lock(&body_buf);
+  let mut g = lock(&channel);
   if g.overflowed {
-    return Err(format!("wasi:http response body exceeded maximum allowed ({} bytes)", g.max_bytes));
+    return Err(format!("wasi:http response body exceeded maximum allowed ({} bytes)", g.max_bytes.unwrap_or(0)));
   }
   if g.aborted || (body_taken && !g.finished) {
     return Err("wasi:http response body dropped before finish (http-response-incomplete)".to_owned());
   }
   let trailers = g.trailers.take();
-  Ok(WasiHttpOutgoingResponseData { status, headers, body: std::mem::take(&mut g.data), trailers })
+  let body = g.take_buffered_bytes();
+  Ok(WasiHttpOutgoingResponseData { status, headers, body, trailers })
 }
 
 pub(super) struct ClientCancelGuard(Option<oneshot::Sender<()>>);
@@ -1518,13 +1793,13 @@ impl Drop for ClientCancelGuard {
 }
 
 fn body_channel_stream(
-  prefix: VecDeque<Bytes>, rx: mpsc::Receiver<Result<Bytes, HttpError>>, channel: Arc<Mutex<BodyChannel>>, kind: &'static str, cancel_guard: Option<ClientCancelGuard>,
+  prefix: Option<Bytes>, rx: mpsc::Receiver<Result<BudgetedChunk, HttpError>>, channel: Arc<Mutex<BodyChannel>>, kind: &'static str, cancel_guard: Option<ClientCancelGuard>,
 ) -> impl futures_util::Stream<Item = Result<Bytes, HttpError>> + Send + 'static {
   stream::unfold((prefix, rx, channel, cancel_guard, false), move |(mut prefix, mut rx, chan, mut guard, done)| async move {
     if done {
       return None;
     }
-    if let Some(chunk) = prefix.pop_front() {
+    if let Some(chunk) = prefix.take() {
       return Some((Ok(chunk), (prefix, rx, chan, guard, false)));
     }
     match rx.recv().await {
@@ -1533,7 +1808,8 @@ fn body_channel_stream(
         if is_err && let Some(g) = guard.as_mut() {
           g.disarm();
         }
-        Some((item, (prefix, rx, chan, guard, is_err)))
+        let mapped = item.map(|c| c.bytes);
+        Some((mapped, (prefix, rx, chan, guard, is_err)))
       }
       None => {
         let (overflowed, aborted, finished, max) = {
@@ -1566,7 +1842,7 @@ pub(super) fn into_streaming_response(captured: CapturedOutgoingResponse, cancel
   let Some(rx) = rx else {
     return Err("internal error: streaming response body receiver already consumed".to_owned());
   };
-  let body: BoxByteStream = Box::pin(body_channel_stream(VecDeque::new(), rx, Arc::clone(&channel), "response", Some(cancel_guard)));
+  let body: BoxByteStream = Box::pin(body_channel_stream(None, rx, Arc::clone(&channel), "response", Some(cancel_guard)));
   Ok(WasiHttpStreamingOutgoingResponse { status, headers, body, channel })
 }
 
@@ -1708,10 +1984,12 @@ impl wasi::http::types::Host for WasmStoreState {
 
 impl wasi::http::types::HostFields for WasmStoreState {
   fn new(&mut self) -> wasmtime::Result<Resource<WasiHttpFields>> {
-    self.push_http(WasiHttpFields::new_mutable())
+    let budget = self.wasi_http_tasks.budget().clone();
+    self.push_http(WasiHttpFields::new_mutable(&budget))
   }
   fn from_list(&mut self, entries: Vec<(String, Vec<u8>)>) -> wasmtime::Result<Result<Resource<WasiHttpFields>, HeaderError>> {
-    let mut inner = FieldsInner::default();
+    let budget = self.wasi_http_tasks.budget().clone();
+    let mut inner = FieldsInner::new(&budget);
     for (k, v) in entries {
       if let Err(e) = inner.append(k, v)? {
         return Ok(Err(e));
@@ -1738,7 +2016,8 @@ impl wasi::http::types::HostFields for WasmStoreState {
     Ok(self.wasi_table.get(&self_)?.snapshot())
   }
   fn clone(&mut self, self_: Resource<WasiHttpFields>) -> wasmtime::Result<Resource<WasiHttpFields>> {
-    let cloned = self.wasi_table.get(&self_)?.clone_mutable();
+    let budget = self.wasi_http_tasks.budget().clone();
+    let cloned = self.wasi_table.get(&self_)?.clone_mutable(&budget)?;
     self.push_http(cloned)
   }
   wasi_http_drop!(WasiHttpFields);
@@ -1753,9 +2032,19 @@ impl wasi::http::types::HostIncomingRequest for WasmStoreState {
 
 impl wasi::http::types::HostOutgoingRequest for WasmStoreState {
   fn new(&mut self, headers: Resource<WasiHttpFields>) -> wasmtime::Result<Resource<WasiHttpOutgoingRequest>> {
-    let fields = self.delete_http(headers)?.into_owned_mutable();
-    let body_channel = BodyChannel::new_buffered(BodyChannelKind::Request, Some(self.caller_context.max_payload_bytes()));
-    self.push_http(WasiHttpOutgoingRequest { method: Method::Get, path_with_query: None, scheme: None, authority: None, headers: fields, body_channel, body_taken: false })
+    let budget = self.wasi_http_tasks.budget().clone();
+    let fields = self.delete_http(headers)?.into_owned_mutable(&budget)?;
+    let body_channel = BodyChannel::new_buffered(BodyChannelKind::Request, Some(self.caller_context.max_payload_bytes()), &budget);
+    self.push_http(WasiHttpOutgoingRequest {
+      method: Method::Get,
+      path_with_query: None,
+      scheme: None,
+      authority: None,
+      string_reservation: budget.empty_reservation(),
+      headers: fields,
+      body_channel,
+      body_taken: false,
+    })
   }
   fn body(&mut self, self_: Resource<WasiHttpOutgoingRequest>) -> wasmtime::Result<Result<Resource<WasiHttpOutgoingBody>, ()>> {
     let req = self.wasi_table.get_mut(&self_)?;
@@ -1763,8 +2052,8 @@ impl wasi::http::types::HostOutgoingRequest for WasmStoreState {
       return Ok(Err(()));
     }
     req.body_taken = true;
-    let chan = Arc::clone(&req.body_channel);
-    Ok(Ok(self.push_http(WasiHttpOutgoingBody { sink: OutgoingBodySink::Channel(chan), stream_taken: false, finished: false })?))
+    let channel = Arc::clone(&req.body_channel);
+    Ok(Ok(self.push_http(WasiHttpOutgoingBody { channel, stream_taken: false, finished: false })?))
   }
   wasi_http_getters!(WasiHttpOutgoingRequest; clone method -> Method, clone path_with_query -> Option<String>, clone scheme -> Option<Scheme>, clone authority -> Option<String>);
   fn set_method(&mut self, self_: Resource<WasiHttpOutgoingRequest>, method: Method) -> wasmtime::Result<Result<(), ()>> {
@@ -1773,34 +2062,62 @@ impl wasi::http::types::HostOutgoingRequest for WasmStoreState {
     {
       return Ok(Err(()));
     }
-    self.wasi_table.get_mut(&self_)?.method = method;
+    let req = self.wasi_table.get_mut(&self_)?;
+    let old_len = match &req.method {
+      Method::Other(s) => s.len(),
+      _ => 0,
+    };
+    let new_len = match &method {
+      Method::Other(s) => s.len(),
+      _ => 0,
+    };
+    req.update_string_budget(old_len, new_len)?;
+    req.method = method;
     Ok(Ok(()))
   }
   fn set_path_with_query(&mut self, self_: Resource<WasiHttpOutgoingRequest>, path_with_query: Option<String>) -> wasmtime::Result<Result<(), ()>> {
     if let Some(ref p) = path_with_query
-      && (p.bytes().any(|b| b <= 0x20 || b == 0x7F) || (!p.starts_with('/') && p != "*"))
+      && (p.len() > MAX_WASI_HTTP_PATH_WITH_QUERY_BYTES || p.bytes().any(|b| b <= 0x20 || b == 0x7F) || (!p.starts_with('/') && p != "*"))
     {
       return Ok(Err(()));
     }
-    self.wasi_table.get_mut(&self_)?.path_with_query = path_with_query;
+    let req = self.wasi_table.get_mut(&self_)?;
+    let old_len = req.path_with_query.as_ref().map_or(0, String::len);
+    let new_len = path_with_query.as_ref().map_or(0, String::len);
+    req.update_string_budget(old_len, new_len)?;
+    req.path_with_query = path_with_query;
     Ok(Ok(()))
   }
   fn set_scheme(&mut self, self_: Resource<WasiHttpOutgoingRequest>, scheme: Option<Scheme>) -> wasmtime::Result<Result<(), ()>> {
     if let Some(Scheme::Other(ref s)) = scheme
-      && (s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))
+      && (s.is_empty() || s.len() > MAX_WASI_HTTP_SCHEME_BYTES || !s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))
     {
       return Ok(Err(()));
     }
-    self.wasi_table.get_mut(&self_)?.scheme = scheme;
+    let req = self.wasi_table.get_mut(&self_)?;
+    let old_len = match &req.scheme {
+      Some(Scheme::Other(s)) => s.len(),
+      _ => 0,
+    };
+    let new_len = match &scheme {
+      Some(Scheme::Other(s)) => s.len(),
+      _ => 0,
+    };
+    req.update_string_budget(old_len, new_len)?;
+    req.scheme = scheme;
     Ok(Ok(()))
   }
   fn set_authority(&mut self, self_: Resource<WasiHttpOutgoingRequest>, authority: Option<String>) -> wasmtime::Result<Result<(), ()>> {
     if let Some(ref a) = authority
-      && (a.is_empty() || a.contains('@') || a.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b'/' || b == b'?' || b == b'#' || b == b'\\'))
+      && (a.is_empty() || a.len() > MAX_WASI_HTTP_AUTHORITY_BYTES || a.contains('@') || a.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b'/' || b == b'?' || b == b'#' || b == b'\\'))
     {
       return Ok(Err(()));
     }
-    self.wasi_table.get_mut(&self_)?.authority = authority;
+    let req = self.wasi_table.get_mut(&self_)?;
+    let old_len = req.authority.as_ref().map_or(0, String::len);
+    let new_len = authority.as_ref().map_or(0, String::len);
+    req.update_string_budget(old_len, new_len)?;
+    req.authority = authority;
     Ok(Ok(()))
   }
   wasi_http_headers_and_consume!(WasiHttpOutgoingRequest);
@@ -1835,8 +2152,8 @@ impl wasi::http::types::HostResponseOutparam for WasmStoreState {
       Ok(resp_res) => {
         let resp = self.delete_http(resp_res)?;
         let captured = match resp.body {
-          OutgoingResponseBodyState::Buffered(body_buf) => {
-            CapturedOutgoingResponse::Buffered { status: resp.status_code, headers: resp.headers.into_sanitized_entries(), body_buf, body_taken: resp.body_taken }
+          OutgoingResponseBodyState::Buffered(channel) => {
+            CapturedOutgoingResponse::Buffered { status: resp.status_code, headers: resp.headers.into_sanitized_entries(), channel, body_taken: resp.body_taken }
           }
           OutgoingResponseBodyState::Streaming { channel, rx } => {
             if !resp.body_taken {
@@ -1880,7 +2197,7 @@ impl wasi::http::types::HostIncomingBody for WasmStoreState {
       IncomingBodySource::Streaming(inner) => Box::new(StreamingWasiInputStream { inner, pending: Bytes::new(), bytes_read: 0, eof: false, error: None, _token: Arc::clone(&token) }),
     };
     let res = self.wasi_table.push(stream)?;
-    self.wasi_http_tasks.track_input_stream(res.rep(), &token);
+    self.wasi_http_tasks.track_stream(res.rep(), &token, false);
     Ok(Ok(res))
   }
   fn finish(&mut self, this: Resource<WasiHttpIncomingBody>) -> wasmtime::Result<Resource<WasiHttpFutureTrailers>> {
@@ -1892,10 +2209,7 @@ impl wasi::http::types::HostIncomingBody for WasmStoreState {
 
 impl wasi::http::types::HostFutureTrailers for WasmStoreState {
   fn subscribe(&mut self, self_: Resource<WasiHttpFutureTrailers>) -> wasmtime::Result<Resource<DynPollable>> {
-    let parent_rep = self_.rep();
-    let pollable = subscribe(&mut self.wasi_table, self_)?;
-    self.wasi_http_tasks.track_child_pollable::<WasiHttpFutureTrailers>(pollable.rep(), parent_rep);
-    Ok(pollable)
+    self.subscribe_http(self_)
   }
   fn get(&mut self, self_: Resource<WasiHttpFutureTrailers>) -> wasmtime::Result<Option<Result<Result<Option<Resource<WasiHttpFields>>, ErrorCode>, ()>>> {
     let fut = self.wasi_table.get_mut(&self_)?;
@@ -1913,13 +2227,14 @@ impl wasi::http::types::HostFutureTrailers for WasmStoreState {
 
 impl wasi::http::types::HostOutgoingResponse for WasmStoreState {
   fn new(&mut self, headers: Resource<WasiHttpFields>) -> wasmtime::Result<Resource<WasiHttpOutgoingResponse>> {
-    let fields = self.delete_http(headers)?.into_owned_mutable();
+    let budget = self.wasi_http_tasks.budget().clone();
+    let fields = self.delete_http(headers)?.into_owned_mutable(&budget)?;
     let max_bytes = self.caller_context.max_payload_bytes();
     let body = if self.wasi_http_tasks.is_streaming_response() {
-      let (channel, rx) = BodyChannel::new(BodyChannelKind::Response, Some(max_bytes), WASI_HTTP_RESP_BODY_CHANNEL_CAPACITY);
+      let (channel, rx) = BodyChannel::new(BodyChannelKind::Response, Some(max_bytes), WASI_HTTP_RESP_BODY_CHANNEL_CAPACITY, &budget);
       OutgoingResponseBodyState::Streaming { channel, rx: Some(rx) }
     } else {
-      OutgoingResponseBodyState::Buffered(ResponseBodyBuffer::new(max_bytes))
+      OutgoingResponseBodyState::Buffered(BodyChannel::new_buffered(BodyChannelKind::Response, Some(max_bytes), &budget))
     };
     self.push_http(WasiHttpOutgoingResponse { status_code: 200, headers: fields, body, body_taken: false })
   }
@@ -1938,11 +2253,10 @@ impl wasi::http::types::HostOutgoingResponse for WasmStoreState {
       return Ok(Err(()));
     }
     resp.body_taken = true;
-    let sink = match &resp.body {
-      OutgoingResponseBodyState::Buffered(buf) => OutgoingBodySink::Response(Arc::clone(buf)),
-      OutgoingResponseBodyState::Streaming { channel, .. } => OutgoingBodySink::Channel(Arc::clone(channel)),
+    let channel = match &resp.body {
+      OutgoingResponseBodyState::Buffered(channel) | OutgoingResponseBodyState::Streaming { channel, .. } => Arc::clone(channel),
     };
-    Ok(Ok(self.push_http(WasiHttpOutgoingBody { sink, stream_taken: false, finished: false })?))
+    Ok(Ok(self.push_http(WasiHttpOutgoingBody { channel, stream_taken: false, finished: false })?))
   }
   wasi_http_drop!(WasiHttpOutgoingResponse);
 }
@@ -1954,11 +2268,13 @@ impl wasi::http::types::HostOutgoingBody for WasmStoreState {
       return Ok(Err(()));
     }
     body.stream_taken = true;
-    let sink = body.sink.clone();
+    let channel = Arc::clone(&body.channel);
+    let host_calls_used = Arc::clone(&self.host_calls_used);
+    let max_host_calls = self.max_host_calls;
     let token = Arc::new(());
-    let stream: DynOutputStream = Box::new(BoundedWasiOutputStream { sink, _token: Arc::clone(&token) });
+    let stream: DynOutputStream = Box::new(BoundedWasiOutputStream { channel, host_calls_used, max_host_calls, _token: Arc::clone(&token) });
     let res = self.wasi_table.push_child(stream, &self_)?;
-    self.wasi_http_tasks.track_output_stream(res.rep(), &token);
+    self.wasi_http_tasks.track_stream(res.rep(), &token, true);
     Ok(Ok(res))
   }
   fn finish(&mut self, this: Resource<WasiHttpOutgoingBody>, trailers: Option<Resource<WasiHttpFields>>) -> wasmtime::Result<Result<(), ErrorCode>> {
@@ -1968,36 +2284,16 @@ impl wasi::http::types::HostOutgoingBody for WasmStoreState {
       None => None,
     };
     body.finished = true;
-    match &body.sink {
-      OutgoingBodySink::Response(buf) => {
-        let mut g = lock(buf);
-        g.finished = true;
-        g.trailers = trailer_entries;
-        if g.overflowed {
-          return Ok(Err(ErrorCode::HttpResponseBodySize(Some(g.max_bytes as u64))));
-        }
-      }
-      OutgoingBodySink::Channel(chan) => {
-        let mut g = lock(chan);
-        g.finished = true;
-        g.trailers = trailer_entries;
-        let overflow_err = g.overflowed.then(|| {
-          let kind = match g.kind {
-            BodyChannelKind::Request => "request",
-            BodyChannelKind::Response => "response",
-          };
-          let max = g.max_bytes.unwrap_or(0);
-          HttpError::config_error(format!("HTTP {kind} body exceeds maximum allowed ({max} bytes)"))
-        });
-        g.close_transport(overflow_err);
-        if g.overflowed {
-          let max = g.max_bytes.map(|m| m as u64);
-          return Ok(Err(match g.kind {
-            BodyChannelKind::Request => ErrorCode::HttpRequestBodySize(max),
-            BodyChannelKind::Response => ErrorCode::HttpResponseBodySize(max),
-          }));
-        }
-      }
+    let mut g = lock(&body.channel);
+    g.finished = true;
+    g.trailers = trailer_entries;
+    let overflow_err = g.overflowed.then(|| {
+      let max = g.max_bytes.unwrap_or(0);
+      HttpError::config_error(format!("HTTP {} body exceeds maximum allowed ({max} bytes)", g.kind.label()))
+    });
+    g.close_transport(overflow_err);
+    if g.overflowed {
+      return Ok(Err(body_size_error(g.kind, g.max_bytes)));
     }
     Ok(Ok(()))
   }
@@ -2006,10 +2302,7 @@ impl wasi::http::types::HostOutgoingBody for WasmStoreState {
 
 impl wasi::http::types::HostFutureIncomingResponse for WasmStoreState {
   fn subscribe(&mut self, self_: Resource<WasiHttpFutureIncomingResponse>) -> wasmtime::Result<Resource<DynPollable>> {
-    let parent_rep = self_.rep();
-    let pollable = subscribe(&mut self.wasi_table, self_)?;
-    self.wasi_http_tasks.track_child_pollable::<WasiHttpFutureIncomingResponse>(pollable.rep(), parent_rep);
-    Ok(pollable)
+    self.subscribe_http(self_)
   }
   fn get(&mut self, self_: Resource<WasiHttpFutureIncomingResponse>) -> wasmtime::Result<Option<Result<Result<Resource<WasiHttpIncomingResponse>, ErrorCode>, ()>>> {
     let ready_opt = {
@@ -2043,9 +2336,10 @@ impl wasi::http::types::HostFutureIncomingResponse for WasmStoreState {
     };
     match ready_opt {
       Ok(resp) => {
+        let budget = self.wasi_http_tasks.budget().clone();
         let incoming = WasiHttpIncomingResponse {
           status: resp.status,
-          headers: WasiHttpFields::from_immutable_entries(resp.headers),
+          headers: WasiHttpFields::from_immutable_entries(resp.headers, &budget),
           body: Some(WasiHttpIncomingBody { source: Some(IncomingBodySource::Streaming(resp.body)), trailers: None }),
         };
         Ok(Some(Ok(Ok(self.push_http(incoming)?))))
@@ -2084,10 +2378,9 @@ impl wasi::http::outgoing_handler::Host for WasmStoreState {
       return Ok(Err(ErrorCode::HttpRequestUriInvalid));
     };
 
-    let allow_loopback = self.wasi_http.allow_loopback;
-    let block_private_ips = self.wasi_http.block_private_ips;
-    if let Err(code) = check_target_url_policy(&parsed, &self.caller_context, allow_loopback, block_private_ips) {
-      return Ok(Err(code));
+    let policy = self.wasi_http.policy();
+    if let Err(err) = check_target_url_policy(&parsed, &self.caller_context, &policy, "HTTP") {
+      return Ok(Err(map_policy_error(err)));
     }
 
     let method = match method_to_string(&req.method) {
@@ -2114,13 +2407,7 @@ impl wasi::http::outgoing_handler::Host for WasmStoreState {
     let between_bytes_timeout = Duration::from_millis(between_bytes_ms.unwrap_or(default_timeout_ms));
     let max_resp_bytes = self.caller_context.max_payload_bytes();
 
-    let mut cfg = RequestConfig::new()
-      .method(method)
-      .redirect(if self.wasi_http.max_redirects > 0 { RedirectMode::Follow } else { RedirectMode::Manual })
-      .block_private_ips(block_private_ips)
-      .allow_loopback(allow_loopback)
-      .max_body_bytes(max_resp_bytes.max(1))
-      .timeout(overall_timeout_ms);
+    let mut cfg = build_outbound_request_config(method, &policy, &self.caller_context, overall_timeout_ms).max_body_bytes(max_resp_bytes.max(1));
     if let Some(ms) = effective_connect_ms {
       cfg = cfg.connect_timeout(ms);
     }
@@ -2131,36 +2418,28 @@ impl wasi::http::outgoing_handler::Host for WasmStoreState {
       cfg = cfg.body_timeout(ms);
     }
 
-    for (k, v) in &req.headers.inner().entries {
-      if !req.headers.sanitized && (validate_header_name(k).is_err() || !is_valid_header_value_within_limit(v)) {
+    for (k, bucket) in &req.headers.inner().buckets {
+      if !req.headers.sanitized && validate_header_name(k).is_err() {
         return Ok(Err(ErrorCode::HttpProtocolError));
       }
-      let Ok(v_str) = std::str::from_utf8(v) else {
-        return Ok(Err(ErrorCode::HttpProtocolError));
-      };
-      if !is_valid_http_field_value(v_str) {
-        return Ok(Err(ErrorCode::HttpProtocolError));
-      }
-      cfg.config.headers.push_append(k.clone(), v_str.to_owned());
-    }
-
-    let redirect_caller = Arc::clone(&self.caller_context);
-    let max_redirects = self.wasi_http.max_redirects;
-    cfg.on_redirect = Some(Arc::new(move |hop| {
-      let rc = Arc::clone(&redirect_caller);
-      Box::pin(async move {
-        if hop.hop > max_redirects {
-          return Err(HttpError::config_error(format!("redirect limit exceeded ({max_redirects})")));
+      for v in &bucket.values {
+        if !req.headers.sanitized && !is_valid_header_value_within_limit(v) {
+          return Ok(Err(ErrorCode::HttpProtocolError));
         }
-        check_target_url_policy(&hop.to, &rc, allow_loopback, block_private_ips).map_err(|_| HttpError::config_error("redirect target denied by policy"))?;
-        Ok(RedirectAction::default())
-      })
-    }));
+        let Ok(v_str) = std::str::from_utf8(v) else {
+          return Ok(Err(ErrorCode::HttpProtocolError));
+        };
+        if !is_valid_http_field_value(v_str) {
+          return Ok(Err(ErrorCode::HttpProtocolError));
+        }
+        cfg.config.headers.push_append(k.clone(), v_str.to_owned());
+      }
+    }
 
     if req.body_taken {
       enum AttachedRequestBody {
-        Finished(VecDeque<Bytes>),
-        Streaming { prefix: VecDeque<Bytes>, rx: mpsc::Receiver<Result<Bytes, HttpError>> },
+        Finished(Vec<u8>),
+        Streaming { prefix: Option<Bytes>, rx: mpsc::Receiver<Result<BudgetedChunk, HttpError>> },
       }
       let attached = {
         let mut g = lock(&req.body_channel);
@@ -2170,29 +2449,19 @@ impl wasi::http::outgoing_handler::Host for WasmStoreState {
         if g.aborted {
           return Ok(Err(ErrorCode::HttpProtocolError));
         }
-        let prefix = match &mut g.transport {
-          BodyChannelTransport::Buffered(chunks) => std::mem::take(chunks),
-          BodyChannelTransport::Streaming { .. } => VecDeque::new(),
-        };
+        let prefix = g.take_buffered_bytes();
         if g.finished {
           AttachedRequestBody::Finished(prefix)
         } else {
           let (tx, rx) = mpsc::channel(WASI_HTTP_REQ_BODY_CHANNEL_CAPACITY);
           g.transport = BodyChannelTransport::Streaming { tx: Some(tx), pending_permit: None };
-          AttachedRequestBody::Streaming { prefix, rx }
+          AttachedRequestBody::Streaming { prefix: (!prefix.is_empty()).then(|| Bytes::from(prefix)), rx }
         }
       };
       match attached {
-        AttachedRequestBody::Finished(mut chunks) => {
-          if chunks.len() == 1 {
-            cfg.body = RequestBody::from(chunks.pop_front().unwrap_or_default());
-          } else if !chunks.is_empty() {
-            let total: usize = chunks.iter().map(Bytes::len).sum();
-            let mut merged = Vec::with_capacity(total);
-            for c in chunks {
-              merged.extend_from_slice(&c);
-            }
-            cfg.body = RequestBody::from(merged);
+        AttachedRequestBody::Finished(buf) => {
+          if !buf.is_empty() {
+            cfg.body = RequestBody::from(buf);
           }
         }
         AttachedRequestBody::Streaming { prefix, rx } => {
@@ -2209,8 +2478,10 @@ impl wasi::http::outgoing_handler::Host for WasmStoreState {
     let (tx, rx) = oneshot::channel();
     let shared_permit = Arc::new(Mutex::new(Some(permit)));
     let task_permit = Arc::clone(&shared_permit);
+    let (slot_idx, slot_guard) = self.wasi_http_tasks.reserve_task_slot(Arc::clone(&shared_permit));
 
     let join = tokio::spawn(async move {
+      let _slot_guard = slot_guard;
       let _permit_guard = &task_permit;
       let resp = match http_client.request(&url_str, cfg).await {
         Ok(r) => r,
@@ -2246,7 +2517,7 @@ impl wasi::http::outgoing_handler::Host for WasmStoreState {
     });
     let abort_handle = join.abort_handle();
     let future_permit = Arc::clone(&shared_permit);
-    self.wasi_http_tasks.register(abort_handle.clone(), shared_permit);
+    self.wasi_http_tasks.bind_task_handle(slot_idx, abort_handle.clone());
 
     let fut = WasiHttpFutureIncomingResponse { rx: Some(rx), ready_result: None, abort_handle: Some(abort_handle), permit: future_permit, taken: false };
     Ok(Ok(self.push_http(fut)?))

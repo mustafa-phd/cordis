@@ -1,6 +1,8 @@
 mod capability;
 mod engine;
 mod handle;
+#[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
+pub(crate) mod http_policy;
 mod loader;
 mod rpc;
 mod store;

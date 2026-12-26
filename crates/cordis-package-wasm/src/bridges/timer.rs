@@ -378,6 +378,47 @@ fn commit_timer_handle(mut g: std::sync::MutexGuard<'_, TimerBridgeState>, state
   Ok(encoded)
 }
 
+struct AnonTimerSpec {
+  kind: WireTimerKind,
+  event_name: String,
+  hops: u8,
+  dedup_key: AnonTimerDedupKey,
+}
+
+fn schedule_anon_timer(
+  state: &Arc<Mutex<TimerBridgeState>>, next_id: &AtomicU64, root_ctx: &Context, caller: &WasmRpcCallerContext, max_bytes: usize, spec: AnonTimerSpec,
+  build: impl FnOnce(u64, Context, &Context, Arc<AtomicU8>) -> (TimerHandle, Option<Arc<AtomicU8>>),
+) -> Result<Vec<u8>, String> {
+  let g = lock(state);
+  if caller.is_reapply()
+    && let Some(&existing_id) = g.anon_dedup.get(&spec.dedup_key)
+  {
+    drop(g);
+    return encode_rpc_bounded(&ScheduleTimerResponse { timer_id: existing_id }, max_bytes);
+  }
+  check_timer_quota(&g, caller)?;
+  let (id, root, owner_ctx) = (next_id.fetch_add(1, Ordering::Relaxed), root_ctx.root(), caller.ctx().unwrap_or(root_ctx));
+  let encoded = encode_rpc_bounded(&ScheduleTimerResponse { timer_id: id }, max_bytes)?;
+  let trigger_hops = Arc::new(AtomicU8::new(0));
+  let (handle, timeout_phase) = build(id, root, owner_ctx, Arc::clone(&trigger_hops));
+  commit_timer_handle(
+    g,
+    state,
+    caller,
+    PendingTimerCommit {
+      id,
+      event_name: spec.event_name,
+      kind: spec.kind,
+      dedup_key: Some(spec.dedup_key),
+      named: None,
+      ctrl: TimerControl { handle, oneshot_gate: None, base_hops: spec.hops, trigger_hops },
+      timeout_phase,
+      old_removed: None,
+      encoded,
+    },
+  )
+}
+
 pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
   let svc = TimerService;
   let state: Arc<Mutex<TimerBridgeState>> = Arc::new(Mutex::new(TimerBridgeState::default()));
@@ -394,39 +435,14 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
         let kind = if req.repeat { WireTimerKind::Every } else { WireTimerKind::After };
         let data = Arc::<[u8]>::from(req.payload);
         let dedup_key = AnonTimerDedupKey { owner_id: caller.owner_id(), kind, schedule: TimerScheduleParams::DelayMs(req.delay_ms), event_name: req.event_name.clone(), payload: Arc::clone(&data) };
-        let g = lock(&state);
-        if caller.is_reapply()
-          && let Some(&existing_id) = g.anon_dedup.get(&dedup_key)
-        {
-          drop(g);
-          return encode_rpc_bounded(&ScheduleTimerResponse { timer_id: existing_id }, max_bytes);
-        }
-        check_timer_quota(&g, caller)?;
-        let (id, root, owner_ctx) = (next_id.fetch_add(1, Ordering::Relaxed), root_ctx.root(), caller.ctx().unwrap_or(&root_ctx));
-        let encoded = encode_rpc_bounded(&ScheduleTimerResponse { timer_id: id }, max_bytes)?;
-        let trigger_hops = Arc::new(AtomicU8::new(0));
-        let event_name = req.event_name.clone();
-        let (handle, timeout_phase) = if req.repeat {
-          (svc.every_in(owner_ctx, delay, make_event_emitter(root, req.event_name, data, hops, Arc::clone(&trigger_hops))), None)
-        } else {
-          schedule_oneshot_timeout(&svc, owner_ctx, delay, &state, id, TimerEvent { root, ev: req.event_name, data, hops, trigger_hops: Arc::clone(&trigger_hops) }, None)
-        };
-        commit_timer_handle(
-          g,
-          &state,
-          caller,
-          PendingTimerCommit {
-            id,
-            event_name,
-            kind,
-            dedup_key: Some(dedup_key),
-            named: None,
-            ctrl: TimerControl { handle, oneshot_gate: None, base_hops: hops, trigger_hops },
-            timeout_phase,
-            old_removed: None,
-            encoded,
-          },
-        )
+        let spec = AnonTimerSpec { kind, event_name: req.event_name.clone(), hops, dedup_key };
+        schedule_anon_timer(&state, &next_id, &root_ctx, caller, max_bytes, spec, |id, root, owner_ctx, trigger_hops| {
+          if req.repeat {
+            (svc.every_in(owner_ctx, delay, make_event_emitter(root, req.event_name, data, hops, trigger_hops)), None)
+          } else {
+            schedule_oneshot_timeout(&svc, owner_ctx, delay, &state, id, TimerEvent { root, ev: req.event_name, data, hops, trigger_hops }, None)
+          }
+        })
       },
       "cancel" (req: CancelTimerRequest) -> {
         let cancelled = super::remove_owned_entry(&state, req.timer_id, caller, |g| &g.handles, TimerBridgeState::remove_handle, |v| v.ctrl.handle.dispose());
@@ -481,35 +497,10 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
           event_name: req.event_name.clone(),
           payload: Arc::clone(&data),
         };
-        let g = lock(&state);
-        if caller.is_reapply()
-          && let Some(&existing_id) = g.anon_dedup.get(&dedup_key)
-        {
-          drop(g);
-          return encode_rpc_bounded(&ScheduleTimerResponse { timer_id: existing_id }, max_bytes);
-        }
-        check_timer_quota(&g, caller)?;
-        let (id, root, owner_ctx) = (next_id.fetch_add(1, Ordering::Relaxed), root_ctx.root(), caller.ctx().unwrap_or(&root_ctx));
-        let encoded = encode_rpc_bounded(&ScheduleTimerResponse { timer_id: id }, max_bytes)?;
-        let trigger_hops = Arc::new(AtomicU8::new(0));
-        let event_name = req.event_name.clone();
-        let handle = svc.cron_in(owner_ctx, sched, make_event_emitter(root, req.event_name, data, hops, Arc::clone(&trigger_hops)));
-        commit_timer_handle(
-          g,
-          &state,
-          caller,
-          PendingTimerCommit {
-            id,
-            event_name,
-            kind: WireTimerKind::Cron,
-            dedup_key: Some(dedup_key),
-            named: None,
-            ctrl: TimerControl { handle, oneshot_gate: None, base_hops: hops, trigger_hops },
-            timeout_phase: None,
-            old_removed: None,
-            encoded,
-          },
-        )
+        let spec = AnonTimerSpec { kind: WireTimerKind::Cron, event_name: req.event_name.clone(), hops, dedup_key };
+        schedule_anon_timer(&state, &next_id, &root_ctx, caller, max_bytes, spec, |_id, root, owner_ctx, trigger_hops| {
+          (svc.cron_in(owner_ctx, sched, make_event_emitter(root, req.event_name, data, hops, trigger_hops)), None)
+        })
       },
       "schedule_named" (req: ScheduleNamedTimerRequest) => {
         caller.check_event_capability(&req.event_name)?;
