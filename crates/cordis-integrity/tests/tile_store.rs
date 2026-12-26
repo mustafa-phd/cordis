@@ -664,3 +664,97 @@ fn memory_tile_store_sparse_index_and_immutability() {
   assert!(matches!(store.write_tiles(&batch), Err(IntegrityError::Io { .. })));
   assert_eq!(store.read_tile(1, 42, 3).unwrap(), None, "failed batch must not commit earlier tiles");
 }
+
+#[test]
+fn format_tile_path_and_posix_store_reject_traversal_and_invalid_segments() {
+  for bad in ["..\\escape", "C:\\escape", "a//b", "./a", "a/.", "a\0b", "/", "../escape", "/abs"] {
+    assert!(matches!(format_tile_path(bad, 0, 0, 1), Err(IntegrityError::Serialization(_))), "expected format_tile_path to reject {bad:?}");
+  }
+
+  assert_eq!(format_tile_path("", 0, 0, TILE_WIDTH).unwrap(), "tile/0/000");
+  assert_eq!(format_tile_path("log", 0, 0, TILE_WIDTH).unwrap(), "log/tile/0/000");
+  assert_eq!(format_tile_path("v1/log/", 0, 0, 5).unwrap(), "v1/log/tile/0/000.p/5");
+
+  let tmp = TempDir::new("prefix-validation");
+  for bad in ["..\\escape", "C:\\escape", "a//b", "./a", "a/.", "a\0b", "/", "../escape", "/abs"] {
+    assert!(matches!(PosixTileStore::with_prefix(tmp.path(), bad), Err(IntegrityError::Serialization(_))), "expected PosixTileStore::with_prefix to reject {bad:?}");
+  }
+
+  for (prefix, expected_rel) in [("", "tile/0/000"), ("log", "log/tile/0/000"), ("v1/log/", "v1/log/tile/0/000")] {
+    let store = PosixTileStore::with_prefix(tmp.path(), prefix).unwrap();
+    let path = store.tile_path(0, 0, TILE_WIDTH).unwrap();
+    assert_eq!(path, tmp.path().join(expected_rel));
+    assert!(path.starts_with(tmp.path()));
+  }
+}
+
+#[test]
+fn posix_tile_store_concurrent_promotion_reads_never_miss() {
+  let tmp = TempDir::new("concurrent-promotion");
+  let store = Arc::new(PosixTileStore::new(tmp.path()).unwrap());
+  let hashes: Arc<Vec<Blake3Hash>> = Arc::new((0..TILE_WIDTH as u64).map(|i| blake3_hash(&i.to_le_bytes())).collect());
+
+  for tile_idx in 0..4u64 {
+    store.write_tile(0, tile_idx, &hashes[..1]).unwrap();
+    let committed_width = Arc::new(AtomicUsize::new(1));
+    let writers_done = Arc::new(AtomicBool::new(false));
+    let start = Arc::new(std::sync::Barrier::new(6));
+
+    let mut writers = Vec::new();
+    for step in [1usize, 2usize] {
+      let store = Arc::clone(&store);
+      let hashes = Arc::clone(&hashes);
+      let committed_width = Arc::clone(&committed_width);
+      let start = Arc::clone(&start);
+      writers.push(std::thread::spawn(move || {
+        start.wait();
+        let mut w = 2usize;
+        while w <= TILE_WIDTH {
+          store.write_tile(0, tile_idx, &hashes[..w]).unwrap();
+          committed_width.fetch_max(w, Ordering::Release);
+          if w == TILE_WIDTH {
+            break;
+          }
+          w = (w + step).min(TILE_WIDTH);
+        }
+      }));
+    }
+
+    let mut readers = Vec::new();
+    for reader_id in 0..4usize {
+      let store = Arc::clone(&store);
+      let hashes = Arc::clone(&hashes);
+      let committed_width = Arc::clone(&committed_width);
+      let writers_done = Arc::clone(&writers_done);
+      let start = Arc::clone(&start);
+      readers.push(std::thread::spawn(move || {
+        start.wait();
+        let mut iter = 0usize;
+        loop {
+          let max_w = committed_width.load(Ordering::Acquire);
+          let w = match (iter + reader_id) % 3 {
+            0 => 1,
+            1 => max_w,
+            _ => (max_w / 2).max(1),
+          };
+          let got = store.read_tile(0, tile_idx, w).unwrap().unwrap_or_else(|| panic!("committed tile {tile_idx} width {w} (max {max_w}) returned None during concurrent promotion"));
+          assert_eq!(got, hashes[..w]);
+          iter += 1;
+          if writers_done.load(Ordering::Acquire) && iter >= 16 {
+            break;
+          }
+        }
+      }));
+    }
+
+    for writer in writers {
+      writer.join().unwrap();
+    }
+    writers_done.store(true, Ordering::Release);
+    for reader in readers {
+      reader.join().unwrap();
+    }
+
+    assert_eq!(store.read_tile(0, tile_idx, TILE_WIDTH).unwrap().unwrap(), *hashes);
+  }
+}
