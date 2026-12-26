@@ -41,7 +41,7 @@ window.$cordisRC = (() => {
   }
   function mh(h) {
     const hd = gH()
-    let c, y, n, ex
+    let c, y, n
     if (!hd) return
     if (!hk) {
       hk = Object.create(null)
@@ -49,13 +49,8 @@ window.$cordisRC = (() => {
     }
     while ((n = h.content.firstChild)) {
       if (n.nodeType === 1 && (y = k(n))) {
-        if (y.slice(0, 2) === 'e:' && hk[y]) {
+        if (hk[y]) {
           n.remove()
-          continue
-        }
-        if ((ex = hk[y]) && ex.parentNode) {
-          ex.replaceWith(n)
-          hk[y] = n
           continue
         }
         hk[y] = n

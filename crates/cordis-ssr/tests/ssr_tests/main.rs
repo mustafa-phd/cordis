@@ -1,4 +1,6 @@
-use cordis_ssr::{FragmentBody, FragmentRequest, FragmentResponse, HeadElement, HtmlNode};
+#![forbid(unsafe_code)]
+
+use cordis_ssr::{FragmentBody, FragmentRequest, FragmentResponse, HeadElement, HtmlNode, is_html_limited_bot};
 
 #[cfg(feature = "runtime")]
 mod escape_and_sanitize;
@@ -78,6 +80,26 @@ fn nostd_data_types_byte_len_iterative_drop_and_postcard_round_trip() {
   let res = FragmentResponse { slot_id: 7, head: vec![he_meta("description", "Guide")], body: FragmentBody::Nodes(vec![HtmlNode::element("p").child(String::from("hi"))]) };
   let res_bytes = postcard::to_allocvec(&res).expect("encode FragmentResponse");
   assert_eq!(postcard::from_bytes::<FragmentResponse>(&res_bytes).expect("decode FragmentResponse"), res);
+
+  // Zero-regex crawler/bot UA classifier works in #![no_std] mode too
+  for bot in [
+    "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)", "Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)",
+    "Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)", "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)", "Twitterbot/1.0",
+    "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)", "LinkedInBot/1.0 (compatible; Mozilla/5.0; Jakarta Commons-HttpClient/3.1 +http://www.linkedin.com)",
+    "WhatsApp/2.23.20.0", "TelegramBot (like TwitterBot)",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/13.1.1 Safari/605.1.15 (Applebot/0.1; +http://www.apple.com/go/applebot)",
+    "DuckDuckBot/1.0; (+http://duckduckgo.com/duckduckbot.html)", "Mozilla/5.0 (compatible; YandexBot/3.0; +http://yandex.com/bots)",
+    "Mozilla/5.0 (compatible; Baiduspider/2.0; +http://www.baidu.com/search/spider.html)",
+  ] {
+    assert!(is_html_limited_bot(bot), "expected bot UA: {bot}");
+  }
+  for browser in [
+    "", "bot", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
+  ] {
+    assert!(!is_html_limited_bot(browser), "unexpected bot match for browser UA: {browser}");
+  }
 }
 
 #[test]
