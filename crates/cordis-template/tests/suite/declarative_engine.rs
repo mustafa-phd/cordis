@@ -1630,6 +1630,97 @@ async fn iso29119_inline_map_and_slot_spill_boundary_values() {
 }
 
 #[test]
+fn vm_value_conversions_and_preallocations_enforce_allocation_budget() {
+  // 1. Frontmatter string literal conversion (FastVal::Str -> into_long_cow) charges allocation budget
+  let big_lit = "x".repeat(256);
+  let fm_tpl = compile(&format!("---\nconst s = \"{big_lit}\";\n---\n{{s}}"));
+  let mut tight = RenderContext::new();
+  tight.limits = VmLimits { max_allocations: 100, ..VmLimits::default() };
+  let err = render_to_string(&fm_tpl, &HashMap::new(), &tight).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 100 }, .. }), "frontmatter str literal must charge budget, got {err:?}");
+
+  // 2. Component prop string literal conversion (into_cow_budgeted) charges allocation budget
+  let mut comp_ctx = ctx_with_components([("Echo", "{props.msg}")]);
+  comp_ctx.limits = VmLimits { max_allocations: 100, ..VmLimits::default() };
+  let prop_tpl = compile(&format!(r#"<Echo msg={{true ? "{big_lit}" : ""}} />"#));
+  let err = render_to_string(&prop_tpl, &HashMap::new(), &comp_ctx).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 100 }, .. }), "component prop str conversion must charge budget, got {err:?}");
+
+  // 3. MakeList pre-allocation budget check before Vec::with_capacity
+  let list_items = (0..64).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+  let list_tpl = compile(&format!("{{[{list_items}].length}}"));
+  let mut list_ctx = RenderContext::new();
+  list_ctx.limits = VmLimits { max_allocations: 32, ..VmLimits::default() };
+  let err = render_to_string(&list_tpl, &HashMap::new(), &list_ctx).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 32 }, .. }), "MakeList must charge pre-allocation budget, got {err:?}");
+
+  // 4. Host call Slice/Ref multi-arg pre-allocation check
+  let mut hosts = HostRegistry::new();
+  hosts.insert("cnt_slice".into(), HostEntry::Slice(Arc::new(|args| Ok(TemplateValue::Int(args.len() as i64)))));
+  hosts.insert("cnt_ref".into(), HostEntry::Ref(Arc::new(|args| Ok(TemplateValue::Int(args.len() as i64)))));
+  let mut host_ctx = RenderContext::new();
+  host_ctx.hosts = Arc::new(hosts);
+  host_ctx.limits = VmLimits { max_allocations: 16, ..VmLimits::default() };
+  let args_20 = (0..20).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+  for fn_name in ["cnt_slice", "cnt_ref"] {
+    let tpl = compile(&format!("{{{fn_name}({args_20})}}"));
+    let err = render_to_string(&tpl, &HashMap::new(), &host_ctx).unwrap_err();
+    assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 16 }, .. }), "{fn_name} must charge arg buffer budget, got {err:?}");
+  }
+
+  // 5. Multi-slot SlotScope heap allocation charges budget
+  let mut slot_ctx = ctx_with_components([("Box", r#"<slot name="a"/><slot name="b"/>"#)]);
+  slot_ctx.limits = VmLimits { max_allocations: 16, ..VmLimits::default() };
+  let slot_tpl = compile(r#"<Box><span slot="a">1</span><span slot="b">2</span></Box>"#);
+  let err = render_to_string(&slot_tpl, &HashMap::new(), &slot_ctx).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 16 }, .. }), "multi-slot SlotScope must charge budget, got {err:?}");
+}
+
+#[test]
+fn compiler_enforces_expr_node_and_stack_limits_and_linear_scopes() {
+  use std::fmt::Write as _;
+  let compiler = TemplateCompiler::new();
+
+  // 1. MAX_EXPR_STACK (2,048) rejected at compile time on small (< 1 MiB) input
+  let wide_list = format!("{{[{}]}}", (0..2050).map(|_| "0").collect::<Vec<_>>().join(","));
+  assert!(wide_list.len() < 16 * 1024);
+  let err = compiler.compile(&wide_list).unwrap_err();
+  assert!(matches!(err, TemplateError::Parse { .. }), "expected parse error for > MAX_EXPR_STACK list, got {err:?}");
+
+  // 2. MAX_EXPR_NODES (65,536) rejected at compile time on < 1 MiB input
+  let mut many_exprs = String::with_capacity(200_000);
+  for _ in 0..65_540 {
+    many_exprs.push_str("{0}");
+  }
+  assert!(many_exprs.len() < 512 * 1024);
+  let err = compiler.compile(&many_exprs).unwrap_err();
+  assert!(matches!(err, TemplateError::Parse { .. }), "expected parse error for > MAX_EXPR_NODES template, got {err:?}");
+
+  // 3. Large frontmatter scope (500 bindings) compiles in O(N), round-trips postcard, and evaluates accurately
+  let mut fm = String::from("---\nconst v0 = 1;\n");
+  for i in 1..500 {
+    let _ = writeln!(fm, "const v{i} = v{} + 1;", i - 1);
+  }
+  fm.push_str("---\n{v499}");
+  let tpl = compiler.compile(&fm).unwrap();
+  let decoded = CompiledTemplate::from_postcard(&tpl.to_postcard().unwrap()).unwrap();
+  assert_eq!(render_to_string(&decoded, &HashMap::new(), &RenderContext::new()).unwrap(), "500");
+}
+
+#[test]
+fn buffered_render_to_string_enforces_max_output_bytes() {
+  let tpl = compile("<p>{msg}</p>");
+  let mut ctx = RenderContext::new();
+  ctx.options.max_output_bytes = Some(16);
+
+  let ok = render_to_string(&tpl, &props([("msg", "hello".into())]), &ctx).unwrap();
+  assert_eq!(ok, "<p>hello</p>");
+
+  let err = render_to_string(&tpl, &props([("msg", "0123456789abcdef".into())]), &ctx).unwrap_err();
+  assert!(matches!(err, TemplateError::Render(ref m) if m.contains("max_output_bytes")), "expected max_output_bytes error, got {err:?}");
+}
+
+#[test]
 fn render_to_string_async_single_slot_timeout_outside_tokio_runtime_does_not_panic() {
   struct YieldOnce(bool);
   impl std::future::Future for YieldOnce {
@@ -1683,4 +1774,122 @@ async fn render_to_string_async_single_slot_failure_and_timeout_emit_default_fal
   assert_eq!(render_to_string_async(&no_fb_tpl, &HashMap::new(), &timeout_ctx).await.unwrap(), expected_default);
   assert_eq!(render_to_string_async(&empty_fb_tpl, &HashMap::new(), &timeout_ctx).await.unwrap(), expected_default);
   assert_eq!(render_to_string_async(&inline_fb_tpl, &HashMap::new(), &timeout_ctx).await.unwrap(), "<main><em>local</em></main>");
+}
+
+#[test]
+fn srcset_and_url_fast_path_fallback_matches_visit_sanitized() {
+  let srcset_tpl = compile("<img srcset={s} />");
+  let url_tpl = compile("<a href={u}>x</a>");
+  let ctx = RenderContext::new();
+
+  let ref_srcset = |val: &str| {
+    let mut out = String::new();
+    let _ = cordis_ssr::visit_sanitized_srcset_attr::<std::convert::Infallible>(val, |seg| {
+      cordis_ssr::write_escaped_attr(seg, &mut out);
+      Ok(())
+    });
+    format!(r#"<img srcset="{out}" />"#)
+  };
+  let ref_url = |val: &str| {
+    let mut out = String::new();
+    let _ = cordis_ssr::visit_sanitized_url_attr::<std::convert::Infallible>(val, |seg| {
+      cordis_ssr::write_escaped_attr(seg, &mut out);
+      Ok(())
+    });
+    format!(r#"<a href="{out}">x</a>"#)
+  };
+
+  // Comma immediately after an https:// URL must fall back to visit_sanitized so subsequent unsafe candidates are sanitized.
+  for payload in [
+    "https://a.com/1.png, javascript:evil", "https://a.com/1.png, javascript:alert(1)", "https://a.com/1.png, //evil.com/x.png", "https://a.com/1.png, data:text/html,x",
+    "https://a.com/1.png,,, javascript:evil", "https://a.com/1.png\x7f 1x, javascript:evil 2x", "https://a.com/1.png\x00 1x, javascript:evil 2x",
+    "https://res.cloudinary.com/demo/w_300,c_scale/a.jpg 300w, data:text/html,<svg/> 600w",
+  ] {
+    let rendered = render_to_string(&srcset_tpl, &props([("s", payload.into())]), &ctx).unwrap();
+    assert!(!rendered.contains("javascript:"), "srcset leaked javascript: for {payload:?}: {rendered}");
+    assert!(!rendered.contains("data:text/html"), "srcset leaked data: for {payload:?}: {rendered}");
+    assert!(!rendered.contains("//evil.com"), "srcset leaked protocol-relative URL for {payload:?}: {rendered}");
+    assert_eq!(rendered, ref_srcset(payload), "srcset mismatch vs visit_sanitized for {payload:?}");
+  }
+
+  // Comma-containing URLs without whitespace (WHATWG single-URL candidate) and control-char URLs must match visit_sanitized identically.
+  for payload in ["https://a.com/1.png,javascript:alert(1)", "https://a.com/1.png 1x, https://a.com/2.png 2x", "http://a.com/1.png?a=1&b=2 1x, https://a.com/2.png'x 2x"] {
+    let rendered = render_to_string(&srcset_tpl, &props([("s", payload.into())]), &ctx).unwrap();
+    assert_eq!(rendered, ref_srcset(payload), "srcset parity mismatch for {payload:?}");
+  }
+
+  for url in ["https://a.com/ok", "http://a.com/ok?a=1&b='2'", "https://a.com/trail ", "https://a.com/ctrl\x00\x0b\x7f", " \x00https://a.com/lead", " \x00javascript:alert(1)", "javascript:alert(1)"] {
+    let rendered = render_to_string(&url_tpl, &props([("u", url.into())]), &ctx).unwrap();
+    assert_eq!(rendered, ref_url(url), "url parity mismatch for {url:?}");
+  }
+}
+
+#[tokio::test]
+async fn sanitized_attr_fast_path_parity_and_srcset_bypass_regression() {
+  let ctx = RenderContext::new();
+  let ref_srcset = |val: &str| {
+    let mut out = String::new();
+    let _ = cordis_ssr::visit_sanitized_srcset_attr::<std::convert::Infallible>(val, |seg| {
+      cordis_ssr::write_escaped_attr(seg, &mut out);
+      Ok(())
+    });
+    out
+  };
+  let ref_url = |val: &str| {
+    let mut out = String::new();
+    let _ = cordis_ssr::visit_sanitized_url_attr::<std::convert::Infallible>(val, |seg| {
+      cordis_ssr::write_escaped_attr(seg, &mut out);
+      Ok(())
+    });
+    out
+  };
+
+  let srcset_tpl = compile("<img srcset={v} />");
+  let imagesrcset_tpl = compile("<link rel=\"preload\" as=\"image\" imagesrcset={v} />");
+
+  // Cases where a second candidate is javascript: (no whitespace before comma, no whitespace after comma, or control chars)
+  // must never emit `javascript:` and must match visit_sanitized_srcset_attr identically.
+  let blocked_js_srcsets = [
+    "https://a.com/1.png, javascript:alert(1)", "https://a.com/1.png, javascript:evil", "http://a.com/1.png, javascript:evil", "https://a.com/1.png 1x,javascript:alert(1)",
+    "https://a.com/1.png 1x,javascript:evil", "https://a.com/1.png\x00, javascript:evil", "https://a.com/1.png\x1f, javascript:evil", "https://a.com/1.png\x7f, javascript:evil",
+    "https://a.com/1.png 1x\x00, javascript:evil", "https://a.com/1.png 1x\x1f, javascript:evil", "https://a.com/1.png 1x\x7f, javascript:evil", "https://a.com/1.png 1x, \x00javascript:alert(1)",
+    "https://a.com/1.png 1x, \x1fjavascript:evil",
+  ];
+  for val in blocked_js_srcsets {
+    let expected = ref_srcset(val);
+    assert!(!expected.contains("javascript:"), "reference sanitizer unexpectedly kept javascript: for {val:?}: {expected:?}");
+    let p = props([("v", val.into())]);
+    let img = render_all_modes(&srcset_tpl, &p, &ctx).await;
+    assert_eq!(img, format!("<img srcset=\"{expected}\" />"), "srcset mismatch for {val:?}");
+    assert!(!img.contains("javascript:"), "srcset leaked javascript: for {val:?}: {img}");
+    let link = render_all_modes(&imagesrcset_tpl, &p, &ctx).await;
+    assert_eq!(link, format!("<link rel=\"preload\" as=\"image\" imagesrcset=\"{expected}\" />"), "imagesrcset mismatch for {val:?}");
+    assert!(!link.contains("javascript:"), "imagesrcset leaked javascript: for {val:?}: {link}");
+  }
+
+  // Parity with visit_sanitized_srcset_attr on comma-in-URL without whitespace, control chars, and normal http/https srcsets.
+  let parity_srcsets = [
+    "https://a.com/1.png,javascript:alert(1)", "https://a.com/1.png,2.png 1x, https://b.com/3.png 2x", "https://a.com/1.png\x00 1x", "https://a.com/1.png\x1f 1x", "https://a.com/1.png\x7f 1x",
+    "https://a.com/1.png 1x\x00", "https://a.com/1.png 1x\x1f", "https://a.com/1.png 1x\x7f", "https://a.com/1.png 1x, \x00 2x", "https://a.com/1.png?a=1&b=2 1x, http://b.com/2.png?c=3&d=4 2x",
+    "https://a.com/1.png 1x, https://b.com/2.png 2x",
+  ];
+  for val in parity_srcsets {
+    let expected = ref_srcset(val);
+    let p = props([("v", val.into())]);
+    assert_eq!(render_all_modes(&srcset_tpl, &p, &ctx).await, format!("<img srcset=\"{expected}\" />"), "srcset parity mismatch for {val:?}");
+  }
+
+  // SanitizedAttrKind::Url (href & src) parity with visit_sanitized_url_attr across control chars, whitespace, and special chars.
+  let href_tpl = compile("<a href={v}>x</a>");
+  let src_tpl = compile("<img src={v} />");
+  let url_cases = [
+    "https://example.com/a\x00b", "http://example.com/a\x1fb", "https://example.com/a\x7fb", "https://example.com/a\tb\nc\rd", "http://example.com/path with spaces", "https://example.com/trailing ",
+    "https://example.com/trailing\t", "http://example.com/?a=1&b=\"<'>\"", "https://example.com/ok?x=1&y=2", " \x00https://example.com/leading", " \x1fjavascript:alert(1)",
+  ];
+  for val in url_cases {
+    let expected = ref_url(val);
+    let p = props([("v", val.into())]);
+    assert_eq!(render_all_modes(&href_tpl, &p, &ctx).await, format!("<a href=\"{expected}\">x</a>"), "href parity mismatch for {val:?}");
+    assert_eq!(render_all_modes(&src_tpl, &p, &ctx).await, format!("<img src=\"{expected}\" />"), "src parity mismatch for {val:?}");
+  }
 }

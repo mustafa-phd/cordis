@@ -85,16 +85,13 @@ impl<K: Clone + Eq + Hash, V: Clone> SmallArcMap<K, V> {
       Self::Empty => *self = Self::Single(key, val),
       Self::Single(k, v) if *k == key => *v = val,
       Self::Single(..) => {
-        if let Self::Single(k0, v0) = std::mem::replace(self, Self::Empty) {
-          let mut m = FastMap::with_capacity_and_hasher(4, FastBuildHasher::default());
-          m.insert(k0, v0);
-          m.insert(key, val);
-          *self = Self::Many(Arc::new(m));
-        }
+        let Self::Single(k0, v0) = std::mem::replace(self, Self::Empty) else { unreachable!() };
+        let mut m = FastMap::with_capacity_and_hasher(4, FastBuildHasher::default());
+        m.insert(k0, v0);
+        m.insert(key, val);
+        *self = Self::Many(Arc::new(m));
       }
-      Self::Many(m) => {
-        Arc::make_mut(m).insert(key, val);
-      }
+      Self::Many(m) => _ = Arc::make_mut(m).insert(key, val),
     }
   }
 }
