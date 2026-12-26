@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use cordis_integrity::fx_hash_bytes;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -47,20 +48,6 @@ impl LoggerLevel {
 #[inline]
 pub(crate) const fn level_allows(limit: u8, level: u8) -> bool {
   level < limit.wrapping_add(1)
-}
-
-#[inline]
-fn fx_hash_bytes(bytes: &[u8]) -> u64 {
-  const K: u64 = 0x517c_c1b7_2722_0a95;
-  let mut h = bytes.len() as u64;
-  let (chunks, rem) = bytes.as_chunks::<8>();
-  for chunk in chunks {
-    h = (h.rotate_left(5) ^ u64::from_ne_bytes(*chunk)).wrapping_mul(K);
-  }
-  for &b in rem {
-    h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
-  }
-  h
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
