@@ -436,10 +436,13 @@ impl TemplateService {
   }
   pub fn render_stream(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateStream, TemplateError> {
     #[cfg(not(target_arch = "wasm32"))]
-    let _permit = self.try_acquire_render_permit()?;
+    let permit = self.try_acquire_render_permit()?;
     let entry = self.resolve_for_render(path.as_ref(), None)?;
     let rc = self.build_render_context_for_entry_inner(&entry, false)?;
-    render_stream(entry.parts().0, props, &rc)
+    let stream = render_stream(entry.parts().0, props, &rc)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let stream = stream.with_permit(permit);
+    Ok(stream)
   }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
   pub(crate) fn try_render_inline(&self, path: &Path, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>) -> Result<Option<(String, RenderOptions)>, TemplateError> {
