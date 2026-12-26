@@ -6890,3 +6890,300 @@ fn max_listeners_guard_hook_wildcards_and_priority_preservation() {
   let _d_unlimited = root.on::<Ping, _>(|_| Ok(()), EventOptions::default()).unwrap();
   assert_eq!(root.listener_count_of::<Ping>(), 4);
 }
+
+#[tokio::test]
+async fn wildcard_event_streams_receive_both_sync_and_async_without_duplicates() {
+  use cordis_core::EventStreamOptions;
+  use futures_util::StreamExt;
+  cordis_core::event_key!(SyncUserLogin => "user/login", SyncMode, String);
+  cordis_core::event_key!(MutUserUpdate => "user/update", MutSyncMode, i32);
+  cordis_core::event_key!(MutAsyncUserSave => "user/save", MutAsyncMode, i32);
+  cordis_core::event_key!(AsyncUserLogout => "user/logout", AsyncMode, u64);
+  cordis_core::event_key!(SyncOtherEv => "other/event", SyncMode, i32);
+
+  let root = Context::new();
+  let mut s_any = root.stream_any_default().unwrap();
+  let mut s_pat = root.stream_pattern_default("user/*").unwrap();
+
+  // Emit sync, mut-sync, mut-async, async, and async-parallel events.
+  root.emit::<SyncUserLogin>(&"alice".to_owned()).unwrap();
+  let mut v = 10;
+  root.emit_mut::<MutUserUpdate>(&mut v).unwrap();
+  root.emit_mut_async::<MutAsyncUserSave>(20).await.unwrap();
+  root.emit_async::<AsyncUserLogout>(Arc::new(99)).await.unwrap();
+  root.emit_async_parallel::<AsyncUserLogout>(Arc::new(100), 4).await.unwrap();
+  root.emit::<SyncOtherEv>(&1).unwrap();
+
+  // stream_pattern("user/*") receives all 5 user/* events (sync + async), never other/event, and each async event ONCE.
+  let mut pat_events = Vec::new();
+  for _ in 0..5 {
+    pat_events.push(s_pat.next().await.unwrap());
+  }
+  let pat_names: Vec<&str> = pat_events.iter().map(|e| e.name).collect();
+  assert_eq!(pat_names, vec![SyncUserLogin::NAME, MutUserUpdate::NAME, MutAsyncUserSave::NAME, AsyncUserLogout::NAME, AsyncUserLogout::NAME]);
+  assert_eq!(pat_events[3].downcast_payload::<u64>(), Some(&99));
+  assert_eq!(pat_events[4].downcast_payload::<u64>(), Some(&100));
+
+  // stream_any receives all 6 events including other/event.
+  let mut any_events = Vec::new();
+  for _ in 0..6 {
+    any_events.push(s_any.next().await.unwrap());
+  }
+  let any_names: Vec<&str> = any_events.iter().map(|e| e.name).collect();
+  assert_eq!(any_names, vec![SyncUserLogin::NAME, MutUserUpdate::NAME, MutAsyncUserSave::NAME, AsyncUserLogout::NAME, AsyncUserLogout::NAME, SyncOtherEv::NAME]);
+  assert_eq!(any_events[3].downcast_payload::<u64>(), Some(&99));
+  assert_eq!(any_events[4].downcast_payload::<u64>(), Some(&100));
+
+  // Verify no duplicate buffered items remain by closing and checking next() == None.
+  s_pat.close();
+  s_any.close();
+  assert!(s_pat.next().await.is_none());
+  assert!(s_any.next().await.is_none());
+  assert!(!root.has_hooks("user/*"));
+  assert!(!root.has_hooks("**"));
+
+  // Verify max_calls works across mixed sync + async emits.
+  let mut s_capped = root.stream_pattern("user/*", EventStreamOptions::default().with_max_calls(2)).unwrap();
+  root.emit::<SyncUserLogin>(&"bob".to_owned()).unwrap();
+  root.emit_async::<AsyncUserLogout>(Arc::new(7)).await.unwrap();
+  root.emit::<SyncUserLogin>(&"carol".to_owned()).unwrap();
+  assert_eq!(s_capped.next().await.unwrap().name, SyncUserLogin::NAME);
+  let second = s_capped.next().await.unwrap();
+  assert_eq!(second.name, AsyncUserLogout::NAME);
+  assert_eq!(second.downcast_payload::<u64>(), Some(&7));
+  s_capped.close();
+  assert!(s_capped.next().await.is_none());
+}
+
+#[test]
+fn has_hooks_in_scope_matches_wildcard_patterns_consistently() {
+  let root = Context::new();
+  let child_a = root.with_child_scope();
+  let child_b = root.with_child_scope();
+
+  // No wildcards registered yet.
+  assert!(!root.has_hooks_in_scope("user/*"));
+  assert!(!root.has_hooks_in_scope("**"));
+  assert!(!root.has_hooks_in_scope("*"));
+
+  // Registering on_any ("**") matches "**" in scope, NOT "foo/*".
+  let d_any = child_a.on_any_default(|_| Ok(())).unwrap();
+  assert!(child_a.has_hooks("**"));
+  assert!(child_a.has_hooks_in_scope("**"));
+  assert!(!child_b.has_hooks_in_scope("**"));
+  assert!(!child_a.has_hooks("foo/*"));
+  assert!(!child_a.has_hooks_in_scope("foo/*"));
+  assert_eq!(child_a.listeners_in_scope("**").len(), 1);
+  assert!(child_b.listeners_in_scope("**").is_empty());
+
+  // Registering a pattern listener on child_a matches "user/*" only in child_a's scope.
+  let d_pat = child_a.on_pattern_default("user/*", |_| Ok(())).unwrap();
+  assert!(child_a.has_hooks("user/*"));
+  assert!(child_a.has_hooks_in_scope("user/*"));
+  assert!(!child_b.has_hooks_in_scope("user/*"));
+  assert_eq!(child_a.has_hooks_in_scope("user/*"), !child_a.listeners_in_scope("user/*").is_empty());
+  assert_eq!(child_b.has_hooks_in_scope("user/*"), !child_b.listeners_in_scope("user/*").is_empty());
+
+  // Registering a single-segment wildcard ("*") on root is visible to all scopes.
+  let d_single = root.on_pattern_default("*", |_| Ok(())).unwrap();
+  assert!(root.has_hooks_in_scope("*"));
+  assert!(child_a.has_hooks_in_scope("*"));
+  assert!(child_b.has_hooks_in_scope("*"));
+
+  // Disposing updates has_hooks_in_scope immediately.
+  d_pat.dispose_sync().unwrap();
+  assert!(!child_a.has_hooks_in_scope("user/*"));
+  d_any.dispose_sync().unwrap();
+  assert!(!child_a.has_hooks_in_scope("**"));
+  d_single.dispose_sync().unwrap();
+  assert!(!root.has_hooks_in_scope("*"));
+}
+
+#[tokio::test]
+async fn traced_cascade_async_preserves_prior_listeners_on_mismatch_and_tracks_unpolled_next() {
+  cordis_core::event_key!(TracedCascadeEv => "traced/cascade/edge", AsyncCascadeMode, i32, i32);
+  cordis_core::event_key!(TracedCascadeWrongSync => "traced/cascade/edge", SyncMode, i32);
+
+  // 1. Valid listener before a type-mismatched listener is NOT dropped (recorded as PriorError).
+  {
+    let root = Context::new();
+    let _valid_before = root.on_cascade_async::<TracedCascadeEv, _>(|_, next| Box::pin(async move { next().await }), EventOptions::priority(1).with_label("valid-before")).unwrap();
+    let _wrong = root.on::<TracedCascadeWrongSync, _>(|_| Ok(()), EventOptions::priority(2).with_label("wrong-kind")).unwrap();
+    let _valid_after = root.on_cascade_async::<TracedCascadeEv, _>(|_, next| Box::pin(async move { next().await }), EventOptions::priority(3).with_label("valid-after")).unwrap();
+
+    let session = root.trace_events();
+    let err = root.cascade_async::<TracedCascadeEv, _>(Arc::new(1), || Box::pin(async { Ok(10) })).await.unwrap_err();
+    assert!(err.to_string().contains("mismatch") || err.to_string().contains("cascade"));
+
+    let report = session.finish();
+    assert_eq!(report.dispatches.len(), 1);
+    let d = &report.dispatches[0];
+    assert_eq!(d.called.len(), 1);
+    assert_eq!(d.called[0].label.as_deref(), Some("wrong-kind"));
+    assert!(d.called[0].error.is_some());
+    let skipped_labels: Vec<(Option<&str>, SkipReason)> = d.skipped.iter().map(|s| (s.label.as_deref(), s.reason)).collect();
+    assert_eq!(skipped_labels, vec![(Some("valid-before"), SkipReason::PriorError), (Some("valid-after"), SkipReason::PriorError)]);
+  }
+
+  // 2. Unpolled downstream future (`let _fut = next(); Ok(42)`) is NOT misreported as completed.
+  {
+    let root = Context::new();
+    let inner_ran = Arc::new(AtomicUsize::new(0));
+    let _outer = root
+      .on_cascade_async::<TracedCascadeEv, _>(
+        |_, next| {
+          Box::pin(async move {
+            let _unpolled = next();
+            Ok(42)
+          })
+        },
+        EventOptions::priority(1).with_label("outer-unpolled"),
+      )
+      .unwrap();
+    let ir = Arc::clone(&inner_ran);
+    let _downstream = root
+      .on_cascade_async::<TracedCascadeEv, _>(
+        move |_, next| {
+          let ir = Arc::clone(&ir);
+          Box::pin(async move {
+            ir.fetch_add(1, Ordering::SeqCst);
+            next().await
+          })
+        },
+        EventOptions::priority(2).with_label("downstream"),
+      )
+      .unwrap();
+
+    let session = root.trace_events();
+    let out = root.cascade_async::<TracedCascadeEv, _>(Arc::new(1), || Box::pin(async { Ok(0) })).await.unwrap();
+    assert_eq!(out, 42);
+    assert_eq!(inner_ran.load(Ordering::SeqCst), 0);
+
+    let report = session.finish();
+    let d = &report.dispatches[0];
+    assert_eq!(d.called.len(), 1);
+    assert_eq!(d.called[0].label.as_deref(), Some("outer-unpolled"));
+    assert!(d.called[0].stopped_propagation);
+    assert_eq!(d.stopped_by, Some(d.called[0].id));
+    assert_eq!(d.skipped.len(), 1);
+    assert_eq!(d.skipped[0].label.as_deref(), Some("downstream"));
+    assert_eq!(d.skipped[0].reason, SkipReason::PropagationStopped);
+  }
+
+  // 3. Partially polled then dropped downstream future is NOT misreported as completed in `called`.
+  {
+    let root = Context::new();
+    let _outer = root
+      .on_cascade_async::<TracedCascadeEv, _>(
+        |_, next| {
+          Box::pin(async move {
+            let mut fut = next();
+            let waker = futures_util::task::noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            drop(fut);
+            Ok(77)
+          })
+        },
+        EventOptions::priority(1).with_label("outer-cancel"),
+      )
+      .unwrap();
+    let _downstream = root
+      .on_cascade_async::<TracedCascadeEv, _>(
+        |_, _next| {
+          Box::pin(async move {
+            std::future::pending::<()>().await;
+            Ok(0)
+          })
+        },
+        EventOptions::priority(2).with_label("downstream-pending"),
+      )
+      .unwrap();
+
+    let session = root.trace_events();
+    let out = root.cascade_async::<TracedCascadeEv, _>(Arc::new(1), || Box::pin(async { Ok(0) })).await.unwrap();
+    assert_eq!(out, 77);
+
+    let report = session.finish();
+    let d = &report.dispatches[0];
+    assert_eq!(d.called.len(), 1);
+    assert_eq!(d.called[0].label.as_deref(), Some("outer-cancel"));
+    assert_eq!(d.skipped.len(), 1);
+    assert_eq!(d.skipped[0].label.as_deref(), Some("downstream-pending"));
+  }
+}
+
+#[tokio::test]
+async fn emit_async_parallel_with_and_traced_parity() {
+  cordis_core::event_key!(ParParityEv => "par/parity", AsyncMode, usize);
+
+  let root = Context::new();
+  let built = Arc::new(AtomicUsize::new(0));
+
+  // Lazy skip when no listeners exist (records orphan trace when tracing is active).
+  let session = root.trace_events();
+  let b = Arc::clone(&built);
+  root
+    .emit_async_parallel_with::<ParParityEv>(
+      move || {
+        b.fetch_add(1, Ordering::SeqCst);
+        123
+      },
+      4,
+    )
+    .await
+    .unwrap();
+  assert_eq!(built.load(Ordering::SeqCst), 0);
+  let r0 = session.report();
+  assert_eq!(r0.orphaned_events, vec![ParParityEv::NAME]);
+  session.clear();
+
+  // Register listeners in root and an out-of-scope sibling.
+  let sibling = root.with_child_scope();
+  let _out_of_scope = sibling.on_async::<ParParityEv, _, _>(|_| async { Ok(()) }, EventOptions::default().with_label("sibling")).unwrap();
+  let sum = Arc::new(AtomicUsize::new(0));
+  let s1 = Arc::clone(&sum);
+  let _l1 = root
+    .on_async::<ParParityEv, _, _>(
+      move |p| {
+        let s1 = Arc::clone(&s1);
+        async move {
+          s1.fetch_add(*p, Ordering::SeqCst);
+          Ok(())
+        }
+      },
+      EventOptions::priority(1).with_label("ok-listener"),
+    )
+    .unwrap();
+  let _l2 = root.on_async::<ParParityEv, _, _>(|_| async { Err(CoreError::custom("par boom")) }, EventOptions::priority(2).with_label("err-listener")).unwrap();
+
+  // emit_async_parallel_with evaluates make_payload once and aggregates errors.
+  let b = Arc::clone(&built);
+  let err = root
+    .emit_async_parallel_with::<ParParityEv>(
+      move || {
+        b.fetch_add(1, Ordering::SeqCst);
+        10
+      },
+      2,
+    )
+    .await
+    .unwrap_err();
+  assert_eq!(built.load(Ordering::SeqCst), 1);
+  assert_eq!(sum.load(Ordering::SeqCst), 10);
+  assert!(err.to_string().contains("par boom"));
+
+  // emit_async_parallel_traced returns DispatchReport and records into active session.
+  let rep = root.emit_async_parallel_traced::<ParParityEv>(Arc::new(5), 2).await;
+  assert_eq!(sum.load(Ordering::SeqCst), 15);
+  assert_eq!(rep.event, ParParityEv::NAME);
+  assert_eq!(rep.called.len(), 2);
+  assert!(rep.has_errors());
+  assert_eq!(rep.skipped.len(), 1);
+  assert_eq!(rep.skipped[0].label.as_deref(), Some("sibling"));
+  assert_eq!(rep.skipped[0].reason, SkipReason::OutOfScope);
+
+  let full = session.finish();
+  assert_eq!(full.dispatches.len(), 2);
+  assert!(full.has_errors());
+}

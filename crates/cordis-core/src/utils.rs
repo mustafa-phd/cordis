@@ -906,6 +906,116 @@ impl<const N: usize> IdPath<N> {
 }
 
 #[derive(Clone, Default)]
+pub(super) enum SmallArcMap<K, V> {
+  #[default]
+  Empty,
+  Single(K, V),
+  Many(Arc<FastMap<K, V>>),
+}
+impl<K: Clone + Eq + Hash, V: Clone> SmallArcMap<K, V> {
+  #[inline(always)]
+  pub(super) fn get<Q: ?Sized + Eq + Hash>(&self, key: &Q) -> Option<&V>
+  where
+    K: Borrow<Q>,
+  {
+    match self {
+      Self::Empty => None,
+      Self::Single(k, v) => (k.borrow() == key).then_some(v),
+      Self::Many(m) => m.get(key),
+    }
+  }
+  pub(super) fn insert(&mut self, key: K, val: V) {
+    match self {
+      Self::Empty => *self = Self::Single(key, val),
+      Self::Single(k, v) if *k == key => *v = val,
+      Self::Single(..) => {
+        if let Self::Single(k0, v0) = std::mem::replace(self, Self::Empty) {
+          let mut m = FastMap::with_capacity_and_hasher(4, FastBuildHasher::default());
+          m.insert(k0, v0);
+          m.insert(key, val);
+          *self = Self::Many(Arc::new(m));
+        }
+      }
+      Self::Many(m) => {
+        Arc::make_mut(m).insert(key, val);
+      }
+    }
+  }
+}
+
+pub(super) struct SmallBuf<T: Copy + Default, const N: usize> {
+  inline: [T; N],
+  len: usize,
+  overflow: Vec<T>,
+}
+impl<T: Copy + Default, const N: usize> SmallBuf<T, N> {
+  #[inline]
+  pub(super) fn new() -> Self {
+    Self { inline: [T::default(); N], len: 0, overflow: Vec::new() }
+  }
+  #[inline]
+  pub(super) fn push(&mut self, val: T) {
+    if !self.overflow.is_empty() {
+      self.overflow.push(val);
+    } else if self.len < N {
+      self.inline[self.len] = val;
+      self.len += 1;
+    } else {
+      self.overflow.reserve(N * 2);
+      self.overflow.extend_from_slice(&self.inline);
+      self.len = 0;
+      self.overflow.push(val);
+    }
+  }
+  #[inline]
+  pub(super) fn pop(&mut self) -> Option<T> {
+    if !self.overflow.is_empty() {
+      self.overflow.pop()
+    } else if self.len > 0 {
+      self.len -= 1;
+      Some(self.inline[self.len])
+    } else {
+      None
+    }
+  }
+  #[inline]
+  pub(super) fn as_slice(&self) -> &[T] {
+    if self.overflow.is_empty() { &self.inline[..self.len] } else { &self.overflow }
+  }
+}
+
+pub(super) struct InlineSet<T: Copy + Eq + Hash + Default, const N: usize> {
+  inline: [T; N],
+  len: usize,
+  overflow: Option<FastSet<T>>,
+}
+impl<T: Copy + Eq + Hash + Default, const N: usize> InlineSet<T, N> {
+  #[inline]
+  pub(super) fn new() -> Self {
+    Self { inline: [T::default(); N], len: 0, overflow: None }
+  }
+  #[inline]
+  pub(super) fn insert(&mut self, val: T) -> bool {
+    if let Some(set) = &mut self.overflow {
+      return set.insert(val);
+    }
+    if self.inline[..self.len].contains(&val) {
+      return false;
+    }
+    if self.len < N {
+      self.inline[self.len] = val;
+      self.len += 1;
+      return true;
+    }
+    let mut set = FastSet::with_capacity_and_hasher(N * 2, FastBuildHasher::default());
+    set.extend(self.inline);
+    let inserted = set.insert(val);
+    self.overflow = Some(set);
+    inserted
+  }
+}
+
+#[derive(Clone, Default)]
 pub(super) enum SingleOrMap<K, V> {
   #[default]
   Empty,
@@ -994,32 +1104,31 @@ impl<K: Eq + Hash, V> SingleOrMap<K, V> {
     let Self::Map(m) = self else { unreachable!() };
     m.entry(key).or_default()
   }
-  pub(super) fn remove<Q: ?Sized + Eq + Hash>(&mut self, key: &Q) -> Option<V>
+  pub(super) fn remove_entry<Q: ?Sized + Eq + Hash>(&mut self, key: &Q) -> Option<(K, V)>
   where
     K: Borrow<Q>,
   {
     match self {
       Self::Empty => None,
       Self::Single(k, _) if <K as Borrow<Q>>::borrow(k) == key => {
-        let Self::Single(_, v) = std::mem::replace(self, Self::Empty) else { unreachable!() };
-        Some(v)
+        let Self::Single(k, v) = std::mem::replace(self, Self::Empty) else { unreachable!() };
+        Some((k, v))
       }
       Self::Single(..) => None,
       Self::Map(m) => {
-        let val = m.remove(key);
+        let entry = m.remove_entry(key);
         if m.is_empty() {
           *self = Self::Empty;
         }
-        val
+        entry
       }
     }
   }
-  pub(super) fn for_each(&self, mut f: impl FnMut(&K, &V)) {
-    match self {
-      Self::Empty => {}
-      Self::Single(k, v) => f(k, v),
-      Self::Map(m) => m.iter().for_each(|(k, v)| f(k, v)),
-    }
+  pub(super) fn remove<Q: ?Sized + Eq + Hash>(&mut self, key: &Q) -> Option<V>
+  where
+    K: Borrow<Q>,
+  {
+    self.remove_entry(key).map(|(_, v)| v)
   }
 }
 
