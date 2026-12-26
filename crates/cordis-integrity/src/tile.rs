@@ -305,8 +305,13 @@ mod posix {
   }
 
   fn parse_partial_width(name: &OsStr) -> Option<usize> {
-    let w = name.to_str()?.parse::<usize>().ok()?;
-    (w > 0 && w < TILE_WIDTH).then_some(w)
+    let s = name.to_str()?;
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes[0] == b'0' || !bytes.iter().all(u8::is_ascii_digit) {
+      return None;
+    }
+    let w = s.parse::<usize>().ok()?;
+    (w < TILE_WIDTH).then_some(w)
   }
 
   fn apply_nofollow(opts: &mut CapOpenOptions) {

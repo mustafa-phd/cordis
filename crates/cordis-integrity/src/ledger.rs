@@ -361,15 +361,18 @@ impl IntegrityLedger {
   pub fn merkle_root(&self) -> Blake3Hash {
     self.frontier.root()
   }
-  pub fn merkle_root_at(&self, entry_count: u64) -> Option<Blake3Hash> {
+  pub fn try_merkle_root_at(&self, entry_count: u64) -> Result<Option<Blake3Hash>, IntegrityError> {
     if entry_count == 0 {
-      return Some(merkle_empty_root());
+      return Ok(Some(merkle_empty_root()));
     }
     if entry_count == self.total_count() {
-      return Some(self.merkle_root());
+      return Ok(Some(self.merkle_root()));
     }
     let mut cache = ProofTileCache::new();
-    self.subtree_hash(0, entry_count, &mut cache).ok().flatten()
+    self.subtree_hash(0, entry_count, &mut cache)
+  }
+  pub fn merkle_root_at(&self, entry_count: u64) -> Option<Blake3Hash> {
+    self.try_merkle_root_at(entry_count).ok().flatten()
   }
   pub fn head_at(&self, entry_count: u64) -> Option<Blake3Hash> {
     if entry_count < self.evicted_count || entry_count > self.total_count() {

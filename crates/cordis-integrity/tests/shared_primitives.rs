@@ -500,12 +500,16 @@ fn config_de_key_normalization_handles_small_and_spilled_objects() {
 fn http_host_and_authority_validation_covers_valid_ipv6_and_malformed_cases() {
   use cordis_integrity::{is_valid_http_host, is_valid_http_host_bytes, validate_authority_and_host};
 
-  for valid in ["example.com", "Example.COM:443", "localhost", "localhost:8080", "127.0.0.1", "127.0.0.1:3000", "[::1]", "[::1]:8080", "[2001:db8::1]:443", "sub_domain.example-1.test"] {
+  for valid in [
+    "example.com", "example.com:0", "example.com:80", "Example.COM:443", "example.com:65535", "localhost", "localhost:8080", "127.0.0.1", "127.0.0.1:3000", "[::1]", "[::1]:0", "[::1]:80",
+    "[::1]:443", "[::1]:8080", "[::1]:65535", "[2001:db8::1]:443", "[::ffff:127.0.0.1]:8080", "sub_domain.example-1.test",
+  ] {
     assert!(is_valid_http_host(valid), "expected valid host: {valid:?}");
   }
   for invalid in [
     "", " ", "example.com ", " example.com", "example.com\t", "example.com\r\n", "example.com\0", "exämple.com", "example.com/path", "example.com?q=1", "example.com#frag", "user@example.com",
-    "user:pass@example.com", ":80", "example.com:", "example.com:abc", "example.com:80:90", "[::1", "::1]", "[]", "[::1]extra", "[::1]:", "[::1]:abc", "[[::1]]", "example.com\\evil",
+    "user:pass@example.com", ":80", "example.com:", "example.com:abc", "example.com:80:90", "example.com:65536", "example.com:999999999", "example.com:+80", "[::1", "::1]", "[]", "[::1]extra",
+    "[::1]:", "[::1]:abc", "[::1]:65536", "[::1]:999999999", "[::1]:+80", "[[::1]]", "[not-an-ip]", "[!$&'()]", "[127.0.0.1]", "[127.0.0.1]:8080", "example.com\\evil",
   ] {
     assert!(!is_valid_http_host(invalid), "expected invalid host: {invalid:?}");
   }
