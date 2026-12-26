@@ -135,7 +135,7 @@ eval_tags! {
   fn push_idx<T>(v: &mut Vec<T>, x: T) -> u32 { v.push(x); v.len() as u32 - 1 }
   #[inline(always)] fn eq_span(bytes: &[u8], (start, len): Span, key: &[u8]) -> bool { len as usize == key.len() && bytes.get(start as usize..start as usize + key.len()) == Some(key) }
   #[inline(always)] fn slice_str(strings: &str, (start, len): Span) -> &str { &strings[start as usize..(start + len) as usize] }
-  #[inline] fn extract_string_tag(field: &Field) -> Option<&str> { match &field.schema { SchemaType::String { one_of: Some(vals), .. } if field.required && field.default.is_none() && vals.len() == 1 => Some(&vals[0]), _ => None } }
+  #[inline] fn extract_string_tag(field: &Field) -> Option<&str> { match &field.schema { SchemaType::String { one_of: Some(vals), .. } if field.required && field.default.is_none() && vals.len() == 1 => Some(&vals[0]), SchemaType::Const(ConfigValue::String(s)) if field.required && field.default.is_none() => Some(s.as_str()), _ => None } }
   #[cfg(feature = "json-schema-import")] pub(super) fn can_match_null(s: &SchemaType) -> bool { (compute_kind_mask(s, 0) & 1) != 0 }
   fn variant_tag_eq(var: &SchemaType, field: &str, expected: &str) -> bool { matches!(var, SchemaType::Object { fields, .. } if fields.get(field).and_then(extract_string_tag) == Some(expected)) }
   fn build_ast_tag(variants: &[SchemaType]) -> Option<AstTagIndex> { let (f, h, seed, tags, t) = detect_tag(variants)?; Some((f.to_owned(), h, seed, t, (*tags.first()?).to_owned(), (*tags.last()?).to_owned())) }
@@ -437,12 +437,15 @@ fn compute_kind_mask(s: &SchemaType, d: usize) -> u8 {
     SchemaType::Optional { inner } => 1 | compute_kind_mask(inner, d + 1),
     SchemaType::Union { variants } | SchemaType::OneOf { variants } => variants.iter().fold(0u8, |acc, v| acc | compute_kind_mask(v, d + 1)),
     SchemaType::AllOf { variants } => variants.iter().fold(63u8, |acc, v| acc & compute_kind_mask(v, d + 1)),
+    SchemaType::Const(v) => val_bit(v),
+    SchemaType::Enum(vals) => vals.iter().fold(0u8, |acc, v| acc | val_bit(v)),
   }
 }
 
 type Span = (u32, u32);
 type CompiledField = (Span, u32, u32);
 type CompiledStrSet = (Span, u64, Option<SlotTable>);
+type CompiledEnum = (Span, Option<SlotTable>);
 type CompiledTag = (Span, u64, CompiledStrSet);
 type CompiledOneOf = (usize, usize, Option<StringFormat>, bool, CompiledStrSet);
 type CompiledUnion = (Span, u8, [u32; 6], Option<CompiledTag>);
@@ -454,6 +457,14 @@ fn find_str_set((spans_sp, seed, table): &CompiledStrSet, bytes: &[u8], spans: &
   match table {
     None => s.iter().position(|&sp| eq_span(bytes, sp, kb)),
     Some(t) => t.get_hashed(hash_str_with_seed(key, *seed), |i| eq_span(bytes, s[i], kb)),
+  }
+}
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn compiled_enum_contains((span, table): &CompiledEnum, vals: &[ConfigValue], target: &ConfigValue) -> bool {
+  let slice = &vals[span.0 as usize..(span.0 + span.1) as usize];
+  match table {
+    None => slice.iter().any(|v| deep_equal(v, target)),
+    Some(t) => t.get_hashed(hash_config_value(target), |i| deep_equal(&slice[i], target)).is_some(),
   }
 }
 
@@ -511,6 +522,8 @@ enum CompiledNode {
   AllOf(Span),
   Optional(u32),
   Map(u32),
+  Const(u32),
+  Enum(u32),
   DepthExceeded,
 }
 const _: () = assert!(std::mem::size_of::<CompiledNode>() <= 24);
@@ -535,6 +548,9 @@ pub struct CompiledSchema {
   variants: Vec<u32>,
   variant_masks: Vec<u8>,
   one_ofs: Vec<CompiledOneOf>,
+  consts: Vec<ConfigValue>,
+  enums: Vec<CompiledEnum>,
+  enum_vals: Vec<ConfigValue>,
   tuples: Vec<(Span, u32, usize, usize, bool)>,
   strings: String,
   str_spans: Vec<Span>,
@@ -710,6 +726,13 @@ impl CompiledSchema {
         };
         (CompiledNode::Tuple(push_idx(&mut self.tuples, (prefix, rest_node, min_items.unwrap_or(0), folded_max, *unique_items))), any_def)
       }
+      SchemaType::Const(v) => (CompiledNode::Const(push_idx(&mut self.consts, v.clone())), false),
+      SchemaType::Enum(vals) => {
+        let start = self.enum_vals.len() as u32;
+        self.enum_vals.extend(vals.iter().cloned());
+        let table = (vals.len() >= ONE_OF_INDEX_THRESHOLD).then(|| SlotTable::build(vals.len(), |i| hash_config_value(&vals[i])));
+        (CompiledNode::Enum(push_idx(&mut self.enums, ((start, vals.len() as u32), table))), false)
+      }
     };
     self.nodes[idx] = node;
     self.has_defaults[idx] = has_def;
@@ -742,7 +765,11 @@ impl CompiledSchema {
   }
   #[cfg_attr(not(debug_assertions), inline(always))]
   fn eval_object_with<'v, M: EvalMode<'v>, K: EvalKind>(&self, obj: &CompiledObject, fields: &[CompiledField], entries: &'v ConfigObject, d: usize, seen: &mut [u64]) -> Result<K::Out, M::Err> {
-    check_len::<M>(entries.len(), obj.min_properties, obj.max_properties, "properties")?;
+    if !K::RESOLVE {
+      check_len::<M>(entries.len(), obj.min_properties, obj.max_properties, "properties")?;
+    } else if entries.len() > obj.max_properties {
+      return Err(M::err_plain(|| format!("more than {} properties", obj.max_properties)));
+    }
     if M::SILENT && obj.additional == ADDL_CLOSED && entries.len() > fields.len() {
       return Err(M::err_plain(String::new));
     }
@@ -798,6 +825,9 @@ impl CompiledSchema {
     }
     if let Some(u) = first_unknown {
       return Err(M::err_plain(|| format!("unknown field \"{u}\"")));
+    }
+    if K::RESOLVE {
+      check_len::<M>(out.as_ref().map_or(entries.len(), Vec::len), obj.min_properties, obj.max_properties, "properties")?;
     }
     Ok(if K::RESOLVE { K::from_opt(out.map(|e| ConfigValue::Object(ConfigObject::from_unique_entries(e)))) } else { K::Out::default() })
   }
@@ -871,6 +901,18 @@ impl SchemaEngine for CompiledSchema {
           M::err_plain(|| format!("value must be one of {:?}", self.str_spans[set.0.0 as usize..(set.0.0 + set.0.1) as usize].iter().map(|&sp| slice_str(&self.strings, sp)).collect::<Vec<_>>()))
         }))
       }
+      (CompiledNode::Const(ci), v) => {
+        let expected = &self.consts[ci as usize];
+        Some(if deep_equal(expected, v) { Ok(()) } else { Err(M::err_plain(|| format!("value must equal {expected:?}"))) })
+      }
+      (CompiledNode::Enum(ei), v) => {
+        let ce = &self.enums[ei as usize];
+        Some(if compiled_enum_contains(ce, &self.enum_vals, v) {
+          Ok(())
+        } else {
+          Err(M::err_plain(|| format!("value must be one of {:?}", &self.enum_vals[ce.0.0 as usize..(ce.0.0 + ce.0.1) as usize])))
+        })
+      }
       _ => None,
     }
   }
@@ -903,6 +945,8 @@ impl SchemaEngine for CompiledSchema {
       N::AllOf(_) => "allOf",
       N::Optional(_) => "optional",
       N::Map(_) => "map",
+      N::Const(_) => "const",
+      N::Enum(_) => "enum",
       N::DepthExceeded => "schema",
     }
   }
@@ -1014,6 +1058,7 @@ fn lookup_ast_tag(idx: &AstTagIndex, variants: &[SchemaType], entries: &ConfigOb
 
 thread_local! {
   static AST_ONE_OF_CACHE: RefCell<SmallPtrCache<(u64, SlotTable)>> = const { RefCell::new(SmallPtrCache::new()) };
+  static AST_ENUM_CACHE: RefCell<SmallPtrCache<SlotTable>> = const { RefCell::new(SmallPtrCache::new()) };
   static AST_UNION_CACHE: RefCell<SmallPtrCache<Option<AstTagIndex>>> = const { RefCell::new(SmallPtrCache::new()) };
 }
 
@@ -1039,12 +1084,31 @@ fn ast_one_of_contains(vals: &[String], s: &str) -> bool {
   .unwrap_or_else(|| vals.iter().any(|v| v == s))
 }
 
+#[inline]
+fn ast_enum_contains(vals: &[ConfigValue], target: &ConfigValue) -> bool {
+  if vals.len() < ONE_OF_INDEX_THRESHOLD {
+    return vals.iter().any(|v| deep_equal(v, target));
+  }
+  let build = || SlotTable::build(vals.len(), |i| hash_config_value(&vals[i]));
+  SmallPtrCache::with_tls(&AST_ENUM_CACHE, vals.as_ptr() as usize, vals.len(), build, |table, cached| {
+    if table.get_hashed(hash_config_value(target), |i| deep_equal(&vals[i], target)).is_some() {
+      return true;
+    }
+    let hit = cached && vals.iter().any(|v| deep_equal(v, target));
+    if hit {
+      *table = build();
+    }
+    hit
+  })
+  .unwrap_or_else(|| vals.iter().any(|v| deep_equal(v, target)))
+}
+
 fn schema_has_defaults(schema: &SchemaType, d: usize) -> bool {
   if d >= MAX_SCHEMA_DEPTH {
     return false;
   }
   match schema {
-    SchemaType::Boolean | SchemaType::Number { .. } | SchemaType::Integer { .. } | SchemaType::String { .. } => false,
+    SchemaType::Boolean | SchemaType::Number { .. } | SchemaType::Integer { .. } | SchemaType::String { .. } | SchemaType::Const(_) | SchemaType::Enum(_) => false,
     SchemaType::Array { items, .. } => schema_has_defaults(items, d + 1),
     SchemaType::Map { values, .. } => schema_has_defaults(values, d + 1),
     SchemaType::Optional { inner } => schema_has_defaults(inner, d + 1),
@@ -1061,7 +1125,8 @@ fn should_compile_array_item(mut items: &SchemaType) -> bool {
     match items {
       SchemaType::Optional { inner } => items = inner,
       SchemaType::String { one_of: Some(vals), .. } => return vals.len() >= ONE_OF_INDEX_THRESHOLD,
-      SchemaType::Boolean | SchemaType::Number { .. } | SchemaType::Integer { .. } | SchemaType::String { .. } => return false,
+      SchemaType::Enum(vals) => return vals.len() >= ONE_OF_INDEX_THRESHOLD,
+      SchemaType::Boolean | SchemaType::Number { .. } | SchemaType::Integer { .. } | SchemaType::String { .. } | SchemaType::Const(_) => return false,
       _ => return true,
     }
   }
@@ -1117,8 +1182,12 @@ struct AstEngine<'s>(std::marker::PhantomData<&'s SchemaType>);
 fn eval_object_ast_err<'s, 'v, K: EvalKind>(
   fields: &'s BTreeMap<String, Field>, additional: &'s ObjectAdditional, (min_props, max_props): (usize, usize), entries: &'v ConfigObject, d: usize,
 ) -> Box<RawError<'v>> {
-  if let Err(e) = check_len::<Detailed>(entries.len(), min_props, max_props, "properties") {
-    return e;
+  if !K::RESOLVE {
+    if let Err(e) = check_len::<Detailed>(entries.len(), min_props, max_props, "properties") {
+      return e;
+    }
+  } else if entries.len() > max_props {
+    return RawError::boxed(format!("more than {max_props} properties"));
   }
   let (eng, mut first_unknown) = (AstEngine(std::marker::PhantomData), None::<&'v str>);
   for (k, v) in entries {
@@ -1138,16 +1207,26 @@ fn eval_object_ast_err<'s, 'v, K: EvalKind>(
   if let Some((k, _)) = fields.iter().find(|(k, f)| f.required && (!K::RESOLVE || f.default.is_none()) && entries.pos(k).is_none()) {
     return RawError::boxed(format!("missing required field \"{k}\""));
   }
+  let mut final_len = entries.len();
   if K::RESOLVE {
     for (k, f) in fields.iter().filter(|(k, _)| entries.pos(k).is_none()) {
-      if let Some(def) = &f.default
-        && let Err(e) = eval_node::<AstEngine<'s>, Detailed, Resolve>(&eng, &f.schema, def, d + 1)
-      {
-        return Detailed::push_seg(e.into_owned_segs(), Seg::OwnedField(k.clone()));
+      if let Some(def) = &f.default {
+        if let Err(e) = eval_node::<AstEngine<'s>, Detailed, Resolve>(&eng, &f.schema, def, d + 1) {
+          return Detailed::push_seg(e.into_owned_segs(), Seg::OwnedField(k.clone()));
+        }
+        final_len += 1;
       }
     }
   }
-  RawError::boxed(first_unknown.map_or_else(String::new, |u| format!("unknown field \"{u}\"")))
+  if let Some(u) = first_unknown {
+    return RawError::boxed(format!("unknown field \"{u}\""));
+  }
+  if K::RESOLVE
+    && let Err(e) = check_len::<Detailed>(final_len, min_props, max_props, "properties")
+  {
+    return e;
+  }
+  RawError::boxed(String::new())
 }
 
 impl<'s> AstEngine<'s> {
@@ -1159,7 +1238,11 @@ impl<'s> AstEngine<'s> {
     &self, fields: &'s BTreeMap<String, Field>, additional: &'s ObjectAdditional, prop_bounds: (usize, usize), entries: &'v ConfigObject, d: usize,
   ) -> Result<K::Out, M::Err> {
     let slice = entries.as_slice();
-    check_len::<M>(slice.len(), prop_bounds.0, prop_bounds.1, "properties")?;
+    if !K::RESOLVE {
+      check_len::<M>(slice.len(), prop_bounds.0, prop_bounds.1, "properties")?;
+    } else if slice.len() > prop_bounds.1 {
+      return Err(M::err_plain(|| format!("more than {} properties", prop_bounds.1)));
+    }
     let err = || M::err_raw(|| eval_object_ast_err::<K>(fields, additional, prop_bounds, entries, d));
     if matches!(additional, ObjectAdditional::Closed) && slice.len() > fields.len() {
       return Err(err());
@@ -1196,6 +1279,9 @@ impl<'s> AstEngine<'s> {
         }
       }
     }
+    if K::RESOLVE {
+      check_len::<M>(out.as_ref().map_or(slice.len(), Vec::len), prop_bounds.0, prop_bounds.1, "properties")?;
+    }
     Ok(if K::RESOLVE { K::from_opt(out.map(|e| ConfigValue::Object(ConfigObject::from_unique_entries(e)))) } else { K::Out::default() })
   }
 }
@@ -1228,6 +1314,8 @@ impl<'s> SchemaEngine for AstEngine<'s> {
         }
         Some(Ok(()))
       }
+      (SchemaType::Const(expected), v) => Some(if deep_equal(expected, v) { Ok(()) } else { Err(M::err_plain(|| format!("value must equal {expected:?}"))) }),
+      (SchemaType::Enum(vals), v) => Some(if ast_enum_contains(vals, v) { Ok(()) } else { Err(M::err_plain(|| format!("value must be one of {vals:?}"))) }),
       _ => None,
     }
   }
@@ -1515,6 +1603,10 @@ fn eval_node<'v, E: SchemaEngine, M: EvalMode<'v>, K: EvalKind>(eng: &E, node: E
         ControlFlow::Break(e) => Err(e),
       }
     }
+    (NodeOp::Leaf, V::Array(_) | V::Object(_)) => match eng.validate_leaf::<M>(node, val) {
+      Some(res) => res.map(|()| K::Out::default()),
+      None => Err(M::err_plain(|| format!("expected {}, got {}", eng.node_name(node), val.kind()))),
+    },
     (_, got) => Err(M::err_plain(|| format!("expected {}, got {}", eng.node_name(node), got.kind()))),
   }
 }
