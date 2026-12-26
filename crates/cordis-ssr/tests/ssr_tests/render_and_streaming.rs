@@ -4401,7 +4401,7 @@ async fn fused_blocking_walk_nested_errors_strict_and_50_nested_ooo_templates() 
   let make_err_page = || doc([title("Err")], [try_blocking_with_fallback(Some(h("div").attr("class", "err-fb").text("boom-fb")), async { Err::<Html, SsrError>(SsrError::Deferred("boom".into())) })]);
   let fb_html = drain_to_string(prepare_stream_with_options(make_err_page(), no_nonce_opts()).await.expect("fallback mode succeeds").into_stream()).await;
   assert!(fb_html.contains("class=\"err-fb\">boom-fb</div>"));
-  assert!(prepare_stream_with_options(make_err_page(), no_nonce_opts().with_error_mode(ErrorMode::Strict)).await.is_err());
+  assert!(matches!(prepare_stream_with_options(make_err_page(), no_nonce_opts().with_error_mode(ErrorMode::Strict)).await, Err(SsrError::Deferred(_))));
 
   fn build_nested_ooo(depth: usize) -> Html {
     if depth == 0 {

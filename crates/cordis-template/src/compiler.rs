@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 
 use cordis_integrity::Blake3Hash;
 use cordis_ssr::{
-  AttrKind, AttrScanError, CloseTagScan, HtmlAttr, TagOpenError, TemplateValue, classify_attr, decode_entities, find_byte, find_byte2, find_byte3, find_closing_brace, find_raw_tag_close,
-  html_tag_name_len, is_blocked_fragment_id, is_raw_text_tag, is_void_tag, scan_close_tag, scan_close_tag_exact, scan_close_tag_exact_status, scan_close_tag_status, scan_html_attr_with,
-  scan_markup_decl, scan_tag_open_with, scan_unquoted_bytes, visit_sanitized_srcset_attr, visit_sanitized_style_attr, visit_sanitized_url_attr, write_escaped_attr,
+  AttrKind, AttrScanError, CloseTagScan, HtmlAttr, TagOpenError, TemplateValue, classify_attr, decode_entities, decode_entities_strict, find_byte, find_byte2, find_byte3, find_closing_brace,
+  find_raw_tag_close, html_tag_name_len, is_blocked_fragment_id, is_raw_text_tag, is_void_tag, scan_close_tag, scan_close_tag_exact, scan_close_tag_exact_status, scan_close_tag_status,
+  scan_html_attr_with, scan_markup_decl, scan_tag_open_with, scan_unquoted_bytes, visit_sanitized_srcset_attr, visit_sanitized_style_attr, visit_sanitized_url_attr, write_escaped_attr,
 };
 
 use crate::error::{SourceSpan, TemplateError};
@@ -588,7 +588,7 @@ impl<'a> Scanner<'a, '_> {
         let Some((val_start, quoted, rs, re)) = attr.val else { return Ok(true) };
         let q = quoted.unwrap_or('"');
         if !has_braces {
-          let Some(decoded) = decode_dom_id_attr(&src[rs..re]) else { return Ok(true) };
+          let Some(decoded) = decode_entities_strict(&src[rs..re]) else { return Ok(true) };
           if is_blocked_fragment_id(&decoded) {
             return Ok(true);
           }
@@ -994,64 +994,4 @@ fn strip_kw_rel<'a>(s: &'a str, kw: &str) -> Option<(&'a str, usize)> {
   let after = s.strip_prefix(kw).filter(|r| r.is_empty() || r.starts_with(|c: char| c.is_ascii_whitespace() || c == '}'))?;
   let ws = after.len() - after.trim_start().len();
   Some((after[ws..].trim_end(), kw.len() + ws))
-}
-
-fn decode_dom_id_named_entity(ent: &[u8]) -> Option<char> {
-  const NAMED: &[(&[u8], char)] = &[
-    (b"lt", '<'),
-    (b"gt", '>'),
-    (b"amp", '&'),
-    (b"tab", '\t'),
-    (b"sol", '/'),
-    (b"quot", '"'),
-    (b"apos", '\''),
-    (b"bsol", '\\'),
-    (b"dash", '-'),
-    (b"colon", ':'),
-    (b"dollar", '$'),
-    (b"lowbar", '_'),
-    (b"hyphen", '-'),
-    (b"newline", '\n'),
-  ];
-  NAMED.iter().find_map(|&(k, c)| (k.len() == ent.len() && ent.eq_ignore_ascii_case(k)).then_some(c))
-}
-
-fn decode_dom_id_attr(raw: &str) -> Option<Cow<'_, str>> {
-  let bytes = raw.as_bytes();
-  let Some(mut pos) = find_byte(b'&', bytes) else { return Some(Cow::Borrowed(raw)) };
-  let mut out = String::with_capacity(bytes.len());
-  out.push_str(&raw[..pos]);
-  while pos < bytes.len() {
-    let rest = &bytes[pos + 1..];
-    let mut handled = false;
-    if rest.first() == Some(&b'#') {
-      let is_hex = matches!(rest.get(1), Some(b'x' | b'X'));
-      let start = 1 + usize::from(is_hex);
-      let idx = start + rest[start..].iter().take_while(|b| if is_hex { b.is_ascii_hexdigit() } else { b.is_ascii_digit() }).count();
-      if idx > start {
-        let ent_end = pos + 1 + idx + usize::from(rest.get(idx) == Some(&b';'));
-        out.push_str(&decode_entities(&raw[pos..ent_end]));
-        pos = ent_end;
-        handled = true;
-      }
-    } else if rest.first().is_some_and(u8::is_ascii_alphabetic) {
-      let len = rest.iter().take_while(|b| b.is_ascii_alphanumeric()).count();
-      if rest.get(len) == Some(&b';') {
-        out.push(decode_dom_id_named_entity(&rest[..len])?);
-        pos += len + 2;
-        handled = true;
-      }
-    }
-    if !handled {
-      out.push('&');
-      pos += 1;
-    }
-    let Some(next) = find_byte(b'&', &bytes[pos..]) else {
-      out.push_str(&raw[pos..]);
-      break;
-    };
-    out.push_str(&raw[pos..pos + next]);
-    pos += next;
-  }
-  Some(Cow::Owned(out))
 }

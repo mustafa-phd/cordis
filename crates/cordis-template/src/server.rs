@@ -127,9 +127,7 @@ async fn render_mounted<T: Send + 'static>(
   let cancel_bg = Arc::clone(cancel);
   run_blocking_until(deadline, cancel, move || {
     let (tpl, mut rc) = t.resolve_with_context(&resolved.0, resolved.1.as_deref(), cancel_bg)?;
-    if let Some(resolver) = slot_resolver {
-      rc.set_slot_resolver(Some(resolver));
-    }
+    rc.set_slot_resolver(slot_resolver);
     let out = render(&tpl, &rc)?;
     Ok((out, rc, permit))
   })
@@ -152,7 +150,7 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
       let head = req_ctx.get_named::<RenderHead>("std:ssr").or_else(|| t.bound_render_head());
       let resolver = req_ctx.get_named::<TemplateSlotResolverService>(SERVICE_TEMPLATE_SLOT_RESOLVER).map(|s| (*s).clone()).or_else(|| t.bound_slot_resolver());
       let slots_active = t.has_async_slots() || resolver.as_ref().is_some_and(TemplateSlotResolverService::has_providers);
-      let head_active = head.is_some();
+      let head_active = head.as_ref().is_some_and(|h| !h.is_empty());
       if !stream
         && !slots_active
         && !head_active
