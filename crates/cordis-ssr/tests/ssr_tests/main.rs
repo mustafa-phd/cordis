@@ -204,6 +204,28 @@ fn http_validators_json_depth_and_template_value_bounds() {
   ] {
     assert!(wide.alloc_weight_capped(16) > 16);
   }
+  // alloc_weight_capped accounts for integer formatting expansion and control-char JSON expansion
+  assert_eq!(TemplateValue::Int(i64::MIN).alloc_weight_capped(100), 20);
+  assert_eq!(TemplateValue::Int(i64::MAX).alloc_weight_capped(100), 19);
+  assert_eq!(TemplateValue::Int(-1000).alloc_weight_capped(100), 5);
+  assert_eq!(TemplateValue::Int(100_000).alloc_weight_capped(100), 6);
+  assert_eq!(TemplateValue::from("\x00\x01").alloc_weight_capped(100), 12);
+  assert_eq!(TemplateValue::from("a\nb").alloc_weight_capped(100), 8);
+  assert_eq!(TemplateValue::Map(BTreeMap::from([("\x00".into(), TemplateValue::Int(i64::MIN))])).alloc_weight_capped(100), 27);
+
+  // Iterative TemplateValue::Display works without recursion even without the `json` feature
+  let nested_sample = TemplateValue::Map(BTreeMap::from([
+    ("a".into(), TemplateValue::List(vec![TemplateValue::Null, TemplateValue::Bool(false), TemplateValue::Int(-5), TemplateValue::Float(f64::NAN), TemplateValue::from("x\"\\y\n\x00")])),
+    ("b".into(), TemplateValue::Float(1.5)),
+  ]));
+  assert_eq!(format!("{nested_sample}"), r#"{"a":[null,false,-5,null,"x\"\\y\n\u0000"],"b":1.5}"#);
+  let (mut d_list, mut d_map) = (TemplateValue::Int(7), TemplateValue::Int(7));
+  for _ in 0..(DEFAULT_MAX_JSON_DEPTH + 128) {
+    d_list = TemplateValue::List(vec![d_list]);
+    d_map = TemplateValue::Map(BTreeMap::from([("k".into(), d_map)]));
+  }
+  assert_eq!(format!("{d_list}"), format!("{}null{}", "[".repeat(DEFAULT_MAX_JSON_DEPTH), "]".repeat(DEFAULT_MAX_JSON_DEPTH)));
+  assert_eq!(format!("{d_map}"), format!("{}null{}", "{\"k\":".repeat(DEFAULT_MAX_JSON_DEPTH), "}".repeat(DEFAULT_MAX_JSON_DEPTH)));
 
   #[cfg(feature = "runtime")]
   {

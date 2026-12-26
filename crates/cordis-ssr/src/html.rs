@@ -112,9 +112,11 @@ impl<T: Into<Html>> From<Vec<T>> for Html {
   }
 }
 
+#[inline]
 pub fn h(tag: &'static str) -> Html {
   Html::Element(tag, Vec::new(), Vec::new())
 }
+#[inline]
 pub fn raw(s: impl Into<Cow<'static, str>>) -> Html {
   Html::Raw(s.into())
 }

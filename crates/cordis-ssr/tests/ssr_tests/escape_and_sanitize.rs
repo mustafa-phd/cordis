@@ -1994,18 +1994,23 @@ async fn template_scan_blocks_malformed_end_tag_breakouts_in_suspense_and_head()
   assert_slot_chunks(&["</", "div <template>></template><script>alert(1)</script>"], "</div <template>>&lt;/template><script>alert(1)</script>").await;
   assert_slot_chunks(&["</tr", " <template>></template><script>alert(1)</script>"], "</tr <template>>&lt;/template><script>alert(1)</script>").await;
   assert_slot_chunks(&["</!", "<template>></template><script>alert(1)</script>"], "</!<template>>&lt;/template><script>alert(1)</script>").await;
+  assert_slot_chunks(&["</!<template>></template><script>alert(1)</script>"], "</!<template>>&lt;/template><script>alert(1)</script>").await;
+  assert_slot_chunks(&["<", "/", "!", "<template>", "></template><script>alert(1)</script>"], "</!<template>>&lt;/template><script>alert(1)</script>").await;
   assert_slot_chunks(&["</div a=\"", "<template>\"></template><script>alert(1)</script>"], "</div a=\"<template>\">&lt;/template><script>alert(1)</script>").await;
+  assert_slot_chunks(&["<", "/", "div", " x=\"", "<template>", "\"></template><script>alert(1)</script>"], "</div x=\"<template>\">&lt;/template><script>alert(1)</script>").await;
 
   // Also verify late hoisted <head> template wrappers in both OutOfOrder and InOrder streaming.
-  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
-    let opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_streaming_mode(mode);
-    let page = body_doc([suspense("loading-a", async { h("p").text("ready") }), suspense("loading-b", async { Html::Head(vec![raw("</div <template>></template><script>alert(1)</script>")]) })]);
-    let full = collect_stream(page, Some(opts)).await.concat();
-    let head_start = full.find("<template id=\"cordis-head-").expect("late head template wrapper");
-    let head_rest = &full[head_start..];
-    let head_end = head_rest.find("</template>").expect("closing head template");
-    let head_inner = &head_rest[..head_end];
-    assert!(head_inner.contains("&lt;/template><script>alert(1)</script>"), "head template breakout in {mode:?}: {head_inner:?}");
-    assert!(!head_rest[head_end + "</template>".len()..].starts_with("<script>alert(1)</script>"), "script escaped head template in {mode:?}: {head_rest:?}");
+  for payload in ["</div <template>></template><script>alert(1)</script>", "</div x=\"<template>\"></template><script>alert(1)</script>", "</!<template>></template><script>alert(1)</script>"] {
+    for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+      let opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_streaming_mode(mode);
+      let page = body_doc([suspense("loading-a", async { h("p").text("ready") }), suspense("loading-b", async move { Html::Head(vec![raw(payload)]) })]);
+      let full = collect_stream(page, Some(opts)).await.concat();
+      let head_start = full.find("<template id=\"cordis-head-").expect("late head template wrapper");
+      let head_rest = &full[head_start..];
+      let head_end = head_rest.find("</template>").expect("closing head template");
+      let head_inner = &head_rest[..head_end];
+      assert!(head_inner.contains("&lt;/template><script>alert(1)</script>"), "head template breakout in {mode:?} for {payload:?}: {head_inner:?}");
+      assert!(!head_rest[head_end + "</template>".len()..].starts_with("<script>alert(1)</script>"), "script escaped head template in {mode:?} for {payload:?}: {head_rest:?}");
+    }
   }
 }
