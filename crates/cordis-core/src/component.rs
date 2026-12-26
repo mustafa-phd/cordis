@@ -14,7 +14,6 @@ use crate::{
 use futures_util::future::{BoxFuture, ready};
 use std::{
   any::Any,
-  collections::{HashMap, HashSet},
   future::Future,
   sync::{
     Arc, RwLock, Weak,
@@ -67,24 +66,26 @@ impl ProviderIndex {
 struct CycleDfs<'a, 'b> {
   reg: &'a ComponentRegistryInner,
   start_id: u64,
-  overrides: &'a HashMap<u64, OverrideSpec<'b>>,
-  overlay: &'a HashMap<String, Vec<u64>>,
-  live: HashMap<u64, Fiber>,
+  overrides: &'a FastMap<u64, OverrideSpec<'b>>,
+  overlay: &'a FastMap<String, Vec<u64>>,
+  live: FastMap<u64, Fiber>,
   path: Vec<u64>,
-  visited: HashSet<u64>,
+  visited: FastSet<u64>,
 }
 impl<'a, 'b> CycleDfs<'a, 'b> {
-  fn new(reg: &'a ComponentRegistryInner, start_id: u64, overrides: &'a HashMap<u64, OverrideSpec<'b>>, overlay: &'a HashMap<String, Vec<u64>>) -> Self {
-    Self { reg, start_id, overrides, overlay, live: HashMap::new(), path: vec![start_id], visited: HashSet::from([start_id]) }
+  fn new(reg: &'a ComponentRegistryInner, start_id: u64, overrides: &'a FastMap<u64, OverrideSpec<'b>>, overlay: &'a FastMap<String, Vec<u64>>) -> Self {
+    Self { reg, start_id, overrides, overlay, live: FastMap::default(), path: vec![start_id], visited: FastSet::from_iter([start_id]) }
   }
   fn visit(&mut self, cur_id: u64) -> Option<Vec<String>> {
-    let (ctx, req_deps): (Context, Vec<String>) = if let Some(ov) = self.overrides.get(&cur_id) {
-      (ov.ctx.clone(), ov.inject.required_names().map(str::to_owned).collect())
+    let owned_inject: Arc<Inject>;
+    let (ctx, inject): (Context, &Inject) = if let Some(ov) = self.overrides.get(&cur_id) {
+      (ov.ctx.clone(), ov.inject)
     } else {
       let f = self.live.get(&cur_id)?;
-      (f.ctx(), read(&f.inner.data).inject.required_names().map(str::to_owned).collect())
+      owned_inject = Arc::clone(&read(&f.inner.data).inject);
+      (f.ctx(), &owned_inject)
     };
-    for dep in req_deps.iter() {
+    for dep in inject.required_names() {
       let realm = ctx.realm_id(dep);
       let mut next_ids: Vec<u64> = self.overlay.get(dep).into_iter().flatten().copied().filter(|oid| self.overrides[oid].provide.iter().any(|(p, r)| p == dep && *r == realm)).collect();
       {
@@ -302,9 +303,9 @@ impl ComponentRuntime {
 
 #[derive(Default)]
 struct AliasTable {
-  ids: HashMap<u64, u64>,
-  rev: HashMap<u64, Vec<u64>>,
-  targets: HashMap<u64, Component>,
+  ids: FastMap<u64, u64>,
+  rev: FastMap<u64, Vec<u64>>,
+  targets: FastMap<u64, Component>,
 }
 impl AliasTable {
   fn retarget(&mut self, old_id: u64, new_comp: &Component) -> (Option<Component>, Option<Component>) {
@@ -363,7 +364,7 @@ impl ComponentRegistryInner {
       self.prune_runtime_if_empty(rt.id, Some(rt));
     }
   }
-  fn check_cycles(&self, start_ids: &[u64], overrides: &HashMap<u64, OverrideSpec<'_>>, overlay: &HashMap<String, Vec<u64>>) -> Result<(), CoreError> {
+  fn check_cycles(&self, start_ids: &[u64], overrides: &FastMap<u64, OverrideSpec<'_>>, overlay: &FastMap<String, Vec<u64>>) -> Result<(), CoreError> {
     for &start_id in start_ids {
       let spec = &overrides[&start_id];
       if spec.inject.has_required()
@@ -379,9 +380,9 @@ impl ComponentRegistryInner {
     if !inject.has_required() || provide.is_empty() {
       return Ok(());
     }
-    let mut overlay: HashMap<String, Vec<u64>> = HashMap::new();
+    let mut overlay: FastMap<String, Vec<u64>> = FastMap::default();
     provide.iter().for_each(|(svc, _)| overlay.entry(svc.clone()).or_default().push(id));
-    self.check_cycles(&[id], &HashMap::from([(id, OverrideSpec { name: name.to_owned(), ctx: ctx.clone(), inject, provide: provide.to_vec() })]), &overlay)
+    self.check_cycles(&[id], &FastMap::from_iter([(id, OverrideSpec { name: name.to_owned(), ctx: ctx.clone(), inject, provide: provide.to_vec() })]), &overlay)
   }
   pub(super) fn prune_runtime_if_empty(&self, id: u64, expected: Option<&Arc<ComponentRuntime>>) {
     let dropped = {
@@ -427,7 +428,7 @@ impl Context {
   }
   pub fn try_replace(&self, old: &Component, new_comp: Component) -> Result<Vec<Fiber>, CoreError> {
     let (comps, old_id) = (&self.inner.root.components, self.inner.root.components.resolve_alias_id(old.id));
-    let (mut overrides, mut overlay, mut replaced_ids) = (HashMap::new(), HashMap::<String, Vec<u64>>::new(), Vec::new());
+    let (mut overrides, mut overlay, mut replaced_ids) = (FastMap::default(), FastMap::<String, Vec<u64>>::default(), Vec::new());
     if let Some(old_rt) = read(&comps.runtimes).get(&old_id).cloned() {
       let inherit_live = new_comp.provide.is_empty() && old_rt.provide.is_empty();
       for f in old_rt.fibers() {

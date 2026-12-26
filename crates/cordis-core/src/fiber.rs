@@ -5,7 +5,7 @@ use crate::{
   reflect::{FastAdmSlot, FiberAdmCache, Inject, RealmId},
   service::{ServiceBinding, ServiceRegistryInner},
   utils::{
-    AbortInner, AbortSignal, AnyArc, CoreError, Deadline, DropGuard, EffectLabel, IdPath, RealmMap, catch_async_call, catch_async_res, catch_sync,
+    AbortInner, AbortSignal, AnyArc, CoreError, Deadline, DropGuard, EffectLabel, FastSet, IdPath, RealmMap, catch_async_call, catch_async_res, catch_sync,
     chain::{Chain, Key},
     lock::{lock, read, write},
     run_before, start_deadline, unit_arc,
@@ -18,7 +18,6 @@ use futures_util::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-  collections::HashSet,
   fmt,
   future::Future,
   panic::AssertUnwindSafe,
@@ -1773,7 +1772,7 @@ impl Fiber {
         self.set_pending_reeval(true);
       }
     } else {
-      let keep: HashSet<u64> = res.iter().map(|i| i.id).chain(opt_resolved.iter().filter_map(|(_, o)| o.as_ref().map(|i| i.id))).collect();
+      let keep: FastSet<u64> = res.iter().map(|i| i.id).chain(opt_resolved.iter().filter_map(|(_, o)| o.as_ref().map(|i| i.id))).collect();
       let mut dropped = Vec::new();
       let notify = {
         let mut d = write(&self.inner.data);
