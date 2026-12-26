@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use common_bench::bench_median_auto as bench_median;
 use cordis_logger::{
-  BackpressureMode, Bindings, EncodeScratch, Exporter, ExporterConfig, FileExporter, FileExporterConfig, FormatOptions, LogValue, LoggerLevel, LoggerType, Message, OutputFormat, RotationPolicy,
-  TimestampFormat, encode_record_into,
+  BackpressureMode, Bindings, EncodeScratch, Exporter, ExporterConfig, FileExporter, FileExporterConfig, FormatOptions, LogLevelFilter, LogValue, LoggerLevel, LoggerType, Message, OutputFormat,
+  RotationPolicy, TimestampFormat, encode_record_into,
 };
 
 struct TempDir(std::path::PathBuf);
@@ -110,6 +110,21 @@ fn run_perf_benchmarks() {
   bench("encode_postcard_record", 50_000, || {
     encode_record_into(opts_pc, &msg_ascii, &mut scratch).unwrap();
     black_box(scratch.as_bytes().len());
+  });
+
+  let mut filter = LogLevelFilter::default();
+  filter.set_default_level(Some(LoggerLevel::Info.as_u8()));
+  for i in 0..32u32 {
+    filter.set_target(format!("svc{i:02}:module:sub"), LoggerLevel::Debug.as_u8());
+  }
+  bench("level_filter_exact_32", 200_000, || {
+    black_box(filter.effective_level(black_box("svc17:module:sub")));
+  });
+  bench("level_filter_prefix_32", 200_000, || {
+    black_box(filter.effective_level(black_box("svc17:module:sub:handler:req")));
+  });
+  bench("level_filter_miss_32", 200_000, || {
+    black_box(filter.effective_level(black_box("svc99:other:handler")));
   });
 
   let dir = TempDir::new("sink");
