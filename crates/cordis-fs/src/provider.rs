@@ -1,6 +1,6 @@
 use super::{
-  CopyOptions, DirEntry, EntryType, FileTimes, FsError, FsPolicy, FsResult, GlobMatcher, OpenOptions, ReadOptions, RealpathResult, ResolveAndStatResult, StatOptions, Stats, WalkEntry, WalkOptions,
-  WatchDisposer, Watcher, WriteOptions, WriteResult,
+  CopyOptions, DirEntry, EntryType, FileTimes, FsError, FsPolicy, FsResult, GlobMatcher, OpenOptions, ReadOptions, RealpathResult, ResolveAndStatResult, StatFs, StatOptions, Stats, WalkEntry,
+  WalkOptions, WatchDisposer, Watcher, WriteOptions, WriteResult,
   path::{append_encoded_segments, is_trailing_dir, split_parent_leaf},
 };
 use futures_util::{
@@ -36,12 +36,8 @@ impl OpContext {
     Self { primary, secondary }
   }
   #[cfg(all(feature = "local", not(target_arch = "wasm32")))]
-  pub(crate) fn primary_arc(&self) -> Option<&Arc<Path>> {
-    self.primary.as_ref()
-  }
-  #[cfg(all(feature = "local", not(target_arch = "wasm32")))]
-  pub(crate) fn secondary_arc(&self) -> Option<&Arc<Path>> {
-    self.secondary.as_ref()
+  pub(crate) fn roots_arc(&self) -> (Option<&Arc<Path>>, Option<&Arc<Path>>) {
+    (self.primary.as_ref(), self.secondary.as_ref())
   }
   pub fn primary_root(&self) -> Option<&Path> {
     self.primary.as_deref()
@@ -130,6 +126,7 @@ pub struct SupportedOps {
   pub truncate: bool,
   pub set_times: bool,
   pub open: bool,
+  pub statfs: bool,
 }
 impl SupportedOps {
   pub const ALL: Self = Self {
@@ -150,6 +147,7 @@ impl SupportedOps {
     truncate: true,
     set_times: true,
     open: true,
+    statfs: true,
   };
 }
 pub const MAX_READ_AT_LEN: usize = 16 * 1024 * 1024;
@@ -215,6 +213,7 @@ pub trait FsProvider: Send + Sync {
     fn truncate(&self, url: Url, _len: u64, _ctx: &OpContext) -> () => url;
     fn set_times(&self, url: Url, _times: FileTimes, _ctx: &OpContext) -> () => url;
     fn open(&self, url: Url, _o: OpenOptions, _ctx: &OpContext) -> Box<dyn FileHandle> => url;
+    fn statfs(&self, url: Url, _ctx: &OpContext) -> StatFs => url;
   }
   fn copy_with(&self, src: Url, dest: Url, opts: CopyOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<u64>> {
     if opts.force { self.copy(src, dest, ctx) } else { unsup(src, "copy_with") }

@@ -1,5 +1,5 @@
 use super::{
-  confinement::{CapHandle, ConfinedDir, ConfinedRoot, FileRootIdentity, RootCache, clean_rel_cow, resolve_realpath_sync},
+  confinement::{CapHandle, ConfinedDir, ConfinedRoot, FileRootIdentity, RootCache, clean_rel_cow, open_file_nofollow_in_dir, resolve_realpath_sync},
   io_util::{Op, cap_to_stats, classify_io, denied, err_for, io_err, is_dir_err, mismatch, not_dir, to_path},
   safe_open::SafeOpenOptions,
   safe_open_prim::walk_dirs_nofollow_ref,
@@ -8,7 +8,7 @@ use crate::{
   FsError, FsErrorCode, FsResult, Stats, WriteOptions,
   entry::{match_version, validate_atomic_target},
   error::ensure,
-  path::{next_temp_name, retry_on_busy, retry_temp_alloc},
+  path::next_temp_name,
 };
 #[cfg(unix)]
 use cap_std::fs::MetadataExt as CapMetadataExt;
@@ -26,6 +26,26 @@ use std::{
 };
 use url::Url;
 
+const ATOMIC_TEMP_ATTEMPTS: usize = 16;
+const ATOMIC_RENAME_RETRIES: usize = 10;
+
+fn retry_sync<T, E>(attempts: usize, mut f: impl FnMut() -> Result<T, (E, bool)>, mut on_retry: impl FnMut(usize)) -> Result<T, E> {
+  for a in 0..attempts {
+    match f() {
+      Ok(v) => return Ok(v),
+      Err((_, true)) if a + 1 < attempts => on_retry(a),
+      Err((e, _)) => return Err(e),
+    }
+  }
+  unreachable!()
+}
+fn retry_temp_alloc<T, E>(f: impl FnMut() -> Result<T, (E, bool)>) -> Result<T, E> {
+  retry_sync(ATOMIC_TEMP_ATTEMPTS, f, |_| {})
+}
+fn retry_on_busy<T, E>(f: impl FnMut() -> Result<T, (E, bool)>, mut wait: impl FnMut(u64)) -> Result<T, E> {
+  retry_sync(ATOMIC_RENAME_RETRIES + 1, f, |r| wait(20 * (r as u64 + 1)))
+}
+
 pub(super) fn flush_file(f: &mut std::fs::File, data: &[u8], sync: bool) -> io::Result<()> {
   if !data.is_empty() {
     f.write_all(data)?;
@@ -37,10 +57,26 @@ pub(super) fn flush_file(f: &mut std::fs::File, data: &[u8], sync: bool) -> io::
   Ok(())
 }
 
-struct TempFileGuard {
+pub(super) struct TempFileGuard {
   parent: CapHandle,
   temp_name: String,
   committed: AtomicBool,
+}
+impl TempFileGuard {
+  pub(super) fn parent(&self) -> &CapDir {
+    &self.parent
+  }
+  pub(super) fn commit_hard_link(&self, leaf: &OsStr) -> io::Result<()> {
+    self.parent.hard_link(&self.temp_name, &self.parent, leaf)?;
+    let _ = self.parent.remove_file(&self.temp_name);
+    self.committed.store(true, Ordering::Release);
+    Ok(())
+  }
+  pub(super) fn commit_rename(&self, leaf: &OsStr) -> io::Result<()> {
+    self.parent.rename(&self.temp_name, &self.parent, leaf)?;
+    self.committed.store(true, Ordering::Release);
+    Ok(())
+  }
 }
 impl Drop for TempFileGuard {
   fn drop(&mut self) {
@@ -52,6 +88,25 @@ impl Drop for TempFileGuard {
 pub(super) struct GuardedFile {
   pub(super) file: std::fs::File,
   _guard: Arc<TempFileGuard>,
+}
+pub(super) fn alloc_temp_file(parent: CapHandle, leaf: &OsStr, mode: Option<u32>, nofollow: bool) -> io::Result<(GuardedFile, Arc<TempFileGuard>)> {
+  let opts = SafeOpenOptions { mode, ..SafeOpenOptions::write_create_new() };
+  let cap_o = opts.to_cap_options(false);
+  let (temp_name, file) = retry_temp_alloc(|| {
+    let name = next_temp_name(&leaf.to_string_lossy());
+    let opened = if nofollow { open_file_nofollow_in_dir(&parent, Path::new(&name), opts) } else { parent.open_with(&name, &cap_o).map(|f| f.into_std()) };
+    opened.map(|f| (name, f)).map_err(|e| {
+      let retry = e.kind() == ErrorKind::AlreadyExists;
+      (e, retry)
+    })
+  })?;
+  let guard = Arc::new(TempFileGuard { parent, temp_name, committed: AtomicBool::new(false) });
+  let gf = GuardedFile { file, _guard: Arc::clone(&guard) };
+  #[cfg(unix)]
+  if let Some(m) = mode {
+    gf.file.set_permissions(std::fs::Permissions::from_mode(m & 0o7777))?;
+  }
+  Ok((gf, guard))
 }
 enum AtomicRoot {
   Dir(Arc<ConfinedDir>),
@@ -120,27 +175,14 @@ pub(super) fn open_atomic_temp(path: &Path, root: Option<&Path>, cache: Option<&
   }
   validate_atomic_target(existing.as_ref(), url, url, opts.exclusive)?;
   let target_mode = opts.mode.or_else(|| existing.as_ref().and_then(|s| s.mode));
-  let cap_o = SafeOpenOptions { mode: target_mode, ..SafeOpenOptions::write_create_new() }.to_cap_options(false);
-  let (temp_name, f) = retry_temp_alloc(|| {
-    let name = next_temp_name(&leaf.to_string_lossy());
-    parent_handle.open_with(&name, &cap_o).map(|f| (name, f.into_std())).map_err(|e| {
-      let retry = e.kind() == ErrorKind::AlreadyExists;
-      (err_for(is_conf, e, url, Op::Mut), retry)
-    })
-  })?;
-  let guard = Arc::new(TempFileGuard { parent: parent_handle, temp_name, committed: AtomicBool::new(false) });
-  let gf = GuardedFile { file: f, _guard: Arc::clone(&guard) };
-  #[cfg(unix)]
-  if let Some(m) = target_mode {
-    gf.file.set_permissions(std::fs::Permissions::from_mode(m & 0o7777)).map_err(|e| err_for(is_conf, e, url, Op::Mut))?;
-  }
+  let (gf, guard) = alloc_temp_file(parent_handle, &leaf, target_mode, false).map_err(|e| err_for(is_conf, e, url, Op::Mut))?;
   Ok((gf, AtomicTempTarget { guard, leaf, conf_root }))
 }
 pub(super) fn commit_atomic_temp(mut gf: GuardedFile, tail: &[u8], target: AtomicTempTarget, url: &Url, opts: &WriteOptions) -> FsResult<()> {
   let is_conf = target.is_conf();
   flush_file(&mut gf.file, tail, opts.sync).map_err(|e| err_for(is_conf, e, url, Op::Mut))?;
   drop(gf);
-  let pdir = &*target.guard.parent;
+  let pdir = target.guard.parent();
   if let Some(ref root) = target.conf_root {
     let valid = match root {
       AtomicRoot::Dir(vd) => vd.is_still_valid(),
@@ -157,14 +199,11 @@ pub(super) fn commit_atomic_temp(mut gf: GuardedFile, tail: &[u8], target: Atomi
     match_version(url, stat_leaf_opt(pdir, &target.leaf, is_conf, url)?.as_ref(), exp, "local")?;
   }
   if opts.exclusive {
-    pdir.hard_link(&target.guard.temp_name, pdir, &target.leaf).map_err(|e| err_for(is_conf, e, url, Op::Mut))?;
-    let _ = pdir.remove_file(&target.guard.temp_name);
-    target.guard.committed.store(true, Ordering::Release);
-    return Ok(());
+    return target.guard.commit_hard_link(&target.leaf).map_err(|e| err_for(is_conf, e, url, Op::Mut));
   }
   retry_on_busy(
     || {
-      pdir.rename(&target.guard.temp_name, pdir, &target.leaf).map(|()| target.guard.committed.store(true, Ordering::Release)).map_err(|e| {
+      target.guard.commit_rename(&target.leaf).map_err(|e| {
         let retry = classify_io(&e, Op::DirMut) == FsErrorCode::Busy;
         (err_for(is_conf, e, url, Op::DirMut), retry)
       })

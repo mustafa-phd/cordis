@@ -1,7 +1,5 @@
-use super::{
-  FsResult,
-  path::{FastHashMap, normalize_prefix},
-};
+use super::{FsResult, path::normalize_prefix};
+use cordis_core::FastMap as FastHashMap;
 use serde::{Deserialize, Serialize};
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 use url::Url;
@@ -209,7 +207,7 @@ impl<T> TrieNode<T> {
 }
 #[derive(Debug, Clone)]
 pub(crate) struct UrlPrefixTrie<T> {
-  pub(crate) catch_all: Option<T>,
+  pub catch_all: Option<T>,
   schemes: Vec<(String, T)>,
   prefixes: Vec<(String, TrieNode<T>)>,
 }
@@ -220,7 +218,7 @@ impl<T> Default for UrlPrefixTrie<T> {
 }
 impl<T> UrlPrefixTrie<T> {
   #[inline]
-  pub(crate) fn get_scheme(&self, sc: &str) -> Option<&T> {
+  pub fn get_scheme(&self, sc: &str) -> Option<&T> {
     self.schemes.iter().find(|(k, _)| k.as_str() == sc).map(|(_, v)| v)
   }
   fn get_or_insert_prefix_root(&mut self, sc: &str) -> &mut TrieNode<T> {
@@ -238,7 +236,7 @@ impl<T> UrlPrefixTrie<T> {
     let (sc, root_seg, tail) = url_segments(prefix)?;
     Some(&mut trie_segs(root_seg, tail).fold(self.get_or_insert_prefix_root(sc), |n, s| n.get_or_insert_child(s)).value)
   }
-  pub(crate) fn get_or_insert_with(&mut self, prefix: &str, init: impl FnOnce() -> T) -> Option<&mut T> {
+  pub fn get_or_insert_with(&mut self, prefix: &str, init: impl FnOnce() -> T) -> Option<&mut T> {
     if let Some(sc) = prefix.strip_suffix(':') {
       if let Some(i) = self.schemes.iter().position(|(k, _)| k.as_str() == sc) {
         return Some(&mut self.schemes[i].1);
@@ -249,7 +247,7 @@ impl<T> UrlPrefixTrie<T> {
     }
     Some(self.slot_mut(prefix)?.get_or_insert_with(init))
   }
-  pub(crate) fn insert_unique(&mut self, prefix: &str, value: T) -> Result<(), Option<&T>> {
+  pub fn insert_unique(&mut self, prefix: &str, value: T) -> Result<(), Option<&T>> {
     if let Some(sc) = prefix.strip_suffix(':') {
       if let Some(i) = self.schemes.iter().position(|(k, _)| k.as_str() == sc) {
         return Err(Some(&self.schemes[i].1));
@@ -264,7 +262,7 @@ impl<T> UrlPrefixTrie<T> {
     *slot = Some(value);
     Ok(())
   }
-  pub(crate) fn remove(&mut self, prefix: &str) {
+  pub fn remove(&mut self, prefix: &str) {
     if prefix.is_empty() {
       self.catch_all = None;
     } else if let Some(sc) = prefix.strip_suffix(':') {
@@ -278,7 +276,7 @@ impl<T> UrlPrefixTrie<T> {
       self.prefixes.swap_remove(i);
     }
   }
-  pub(crate) fn has_descendant(&self, url: &Url) -> bool {
+  pub fn has_descendant(&self, url: &Url) -> bool {
     let Some(mut node) = self.prefixes.iter().find(|(k, _)| k.as_str() == url.scheme()).map(|(_, n)| n) else { return false };
     let Some((_, root_seg, tail)) = url_segments(url.as_str()) else { return false };
     for seg in trie_segs(root_seg, tail) {
@@ -288,7 +286,7 @@ impl<T> UrlPrefixTrie<T> {
     !node.children.is_empty()
   }
   #[inline]
-  pub(crate) fn walk_prefixes<'a>(&'a self, sc: &str, url: &str, mut visit: impl FnMut(&'a T) -> bool) {
+  pub fn walk_prefixes<'a>(&'a self, sc: &str, url: &str, mut visit: impl FnMut(&'a T) -> bool) {
     let Some(mut node) = self.prefixes.iter().find(|(k, _)| k.as_str() == sc).map(|(_, n)| n) else { return };
     let Some((_, root_seg, tail)) = url_segments(url) else { return };
     if node.value.as_ref().is_some_and(&mut visit) {
