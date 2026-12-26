@@ -211,6 +211,7 @@ fn config_value_accessors_cmp_deep_equal_and_postcard() {
     additional: ObjectAdditional::Closed,
     min_properties: None,
     max_properties: None,
+    dependent_required: BTreeMap::new(),
   });
 
   let v_ok = nested_array(128);

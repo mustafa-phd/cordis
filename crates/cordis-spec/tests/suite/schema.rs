@@ -217,7 +217,14 @@ fn json_schema_emission_and_string_format_scanners() {
   let deep = (0..(MAX_SCHEMA_DEPTH + 5)).fold(SchemaType::Boolean, |acc, _| acc.optional());
   assert_eq!(deep.to_json_schema(None, None).get("$schema"), Some(&cfg_val!(DRAFT_2020_12)));
   assert_eq!(
-    SchemaType::Object { fields: BTreeMap::from([("k".into(), Field::new(SchemaType::Boolean, false))]), additional: ObjectAdditional::Open, min_properties: None, max_properties: None }.name(),
+    SchemaType::Object {
+      fields: BTreeMap::from([("k".into(), Field::new(SchemaType::Boolean, false))]),
+      additional: ObjectAdditional::Open,
+      min_properties: None,
+      max_properties: None,
+      dependent_required: BTreeMap::new(),
+    }
+    .name(),
     "object"
   );
 
@@ -755,6 +762,7 @@ fn tuples_catchall_const_enum_and_default_injection_bounds() {
     additional: ObjectAdditional::Schema(Box::new(s)),
     min_properties: None,
     max_properties: None,
+    dependent_required: BTreeMap::new(),
   });
   assert_eq!(postcard::to_allocvec(&serde_deep), Err(postcard::Error::SerdeSerCustom));
 
@@ -905,7 +913,7 @@ fn compiled_parity_wide_objects_thresholds_and_ast_mutation_soundness() {
     cfg_val!(42),
   ];
   for addl in [ObjectAdditional::Closed, ObjectAdditional::Open] {
-    assert_compiled_parity(&SchemaType::Object { fields: req_def.clone(), additional: addl, min_properties: None, max_properties: None }, &obj_cases);
+    assert_compiled_parity(&SchemaType::Object { fields: req_def.clone(), additional: addl, min_properties: None, max_properties: None, dependent_required: BTreeMap::new() }, &obj_cases);
   }
 
   for n in [4usize, 8, 9, 16] {
@@ -952,8 +960,8 @@ fn compiled_parity_wide_objects_thresholds_and_ast_mutation_soundness() {
       f260.insert(name, Field::new(s_int(), false).with_default(cfg_val!(i * 10)));
     }
   }
-  let strict_s = SchemaType::Object { fields: f260.clone(), additional: ObjectAdditional::Closed, min_properties: None, max_properties: None };
-  let lenient_s = SchemaType::Object { fields: f260, additional: ObjectAdditional::Open, min_properties: None, max_properties: None };
+  let strict_s = SchemaType::Object { fields: f260.clone(), additional: ObjectAdditional::Closed, min_properties: None, max_properties: None, dependent_required: BTreeMap::new() };
+  let lenient_s = SchemaType::Object { fields: f260, additional: ObjectAdditional::Open, min_properties: None, max_properties: None, dependent_required: BTreeMap::new() };
   let (strict_c, lenient_c) = (strict_s.compile(), lenient_s.compile());
   let valid = ConfigValue::object(r260.clone());
   assert_eq!(strict_c.validate(&valid), Ok(()));
@@ -1016,6 +1024,7 @@ fn compiled_parity_wide_objects_thresholds_and_ast_mutation_soundness() {
     additional: ObjectAdditional::Closed,
     min_properties: None,
     max_properties: None,
+    dependent_required: BTreeMap::new(),
   };
   let rwd_in = cfg_val!({ "nested" => { "x" => 42 } });
   assert_compiled_parity(&req_with_def, &[rwd_in.clone(), cfg_val!({ "nested" => { "x" => 42 }, "req_def" => 3 })]);
@@ -1160,4 +1169,280 @@ fn compiled_parity_wide_objects_thresholds_and_ast_mutation_soundness() {
     assert!(s.validate(&cfg_val!(i as i64)).is_ok());
     assert_err_contains(s.validate(&cfg_val!(i as i64 - 1)), "below the minimum");
   }
+}
+
+#[test]
+fn cache_soundness_union_mutation_box_reuse_and_complex_default_parity() {
+  // 1. In-place mutation of Union schemas: adding/changing defaults & reordering/modifying variants.
+  let mut u = SchemaType::Union { variants: tagged_variants(12, "kind", |i| format!("k{i:02}"), |b, _| b.required_field("val", s_int())) };
+  let v7 = cfg_val!({ "kind" => "k07", "val" => 42 });
+  // Warm cache with has_defaults[0] == false
+  assert_eq!(u.resolve(&v7).unwrap(), v7);
+
+  // Add a default to variants[7] in place — must NOT be dropped due to stale c.has_defaults[0]
+  if let SchemaType::Union { variants } = &mut u {
+    variants[7] = SchemaType::object().required_field("kind", SchemaType::one_of(["k07"])).required_field("val", s_int()).field_with_default("retries", s_ir(Some(0), Some(10)), cfg_val!(3)).build();
+  }
+  let res_added = u.resolve(&v7).unwrap();
+  assert_eq!(res_added.get("retries"), Some(&cfg_val!(3)));
+  assert_compiled_parity(&u, std::slice::from_ref(&v7));
+
+  // Change the default in place
+  if let SchemaType::Union { variants } = &mut u
+    && let SchemaType::Object { fields, .. } = &mut variants[7]
+  {
+    fields.get_mut("retries").unwrap().default = Some(cfg_val!(9));
+  }
+  assert_eq!(u.resolve(&v7).unwrap().get("retries"), Some(&cfg_val!(9)));
+
+  // Mutate an earlier variant (variants[0]) to ALSO match k07 with a different default — must pick variants[0]!
+  if let SchemaType::Union { variants } = &mut u {
+    variants[0] = SchemaType::object().required_field("kind", SchemaType::one_of(["k07"])).required_field("val", s_int()).field_with_default("retries", s_ir(Some(0), Some(10)), cfg_val!(1)).build();
+  }
+  assert_eq!(u.resolve(&v7).unwrap().get("retries"), Some(&cfg_val!(1)));
+  assert_compiled_parity(&u, std::slice::from_ref(&v7));
+
+  // Reorder variants via swap and verify dispatch & defaults
+  if let SchemaType::Union { variants } = &mut u {
+    variants.swap(0, 11);
+  }
+  // Now variants[7] (retries=9) comes before variants[11] (retries=1)
+  assert_eq!(u.resolve(&v7).unwrap().get("retries"), Some(&cfg_val!(9)));
+  assert_compiled_parity(&u, std::slice::from_ref(&v7));
+
+  // Mutate matched variant to open object — must fall back to fingerprint-verified get_or_compile
+  if let SchemaType::Union { variants } = &mut u {
+    variants[7] =
+      SchemaType::object().required_field("kind", SchemaType::one_of(["k07"])).required_field("val", s_int()).field_with_default("retries", s_ir(Some(0), Some(10)), cfg_val!(5)).lenient().build();
+  }
+  let v7_extra = cfg_val!({ "kind" => "k07", "val" => 42, "extra" => "kept" });
+  let res_open = u.resolve(&v7_extra).unwrap();
+  assert_eq!((res_open.get("retries"), res_open.get("extra")), (Some(&cfg_val!(5)), Some(&cfg_val!("kept"))));
+  assert_compiled_parity(&u, &[v7.clone(), v7_extra]);
+
+  // 2. Dropping Box<SchemaType> and allocating a different SchemaType at the reused address.
+  // Test Union defaults, one_of membership, and Union dispatch across address reuse.
+  let mut saw_union_reuse = false;
+  for _ in 0..32 {
+    let b1 = Box::new(SchemaType::Union { variants: tagged_variants(10, "kind", |i| format!("t{i:02}"), |b, _| b.required_field("n", s_int())) });
+    let p1 = (&*b1 as *const SchemaType) as usize;
+    let probe = cfg_val!({ "kind" => "t05", "n" => 1 });
+    assert_eq!(b1.resolve(&probe).unwrap(), probe);
+    drop(b1);
+
+    let b2 = Box::new(SchemaType::Union {
+      variants: tagged_variants(10, "kind", |i| format!("t{i:02}"), |b, i| b.required_field("n", s_int()).field_with_default("tag", s_str(), cfg_val!(format!("def_{i}")))),
+    });
+    let p2 = (&*b2 as *const SchemaType) as usize;
+    if p1 == p2 {
+      saw_union_reuse = true;
+    }
+    let resolved = b2.resolve(&probe).unwrap();
+    assert_eq!(resolved.get("tag"), Some(&cfg_val!("def_5")));
+    assert_compiled_parity(&b2, std::slice::from_ref(&probe));
+  }
+  assert!(saw_union_reuse, "expected allocator to reuse Box<SchemaType> address across iterations");
+
+  let mut saw_oneof_reuse = false;
+  for round in 0..32 {
+    let b1 = Box::new(SchemaType::one_of((0..24).map(|i| format!("old_{round}_{i:02}"))));
+    let p1 = (&*b1 as *const SchemaType) as usize;
+    let old_v = cfg_val!(format!("old_{round}_17"));
+    assert!(b1.validate(&old_v).is_ok());
+    assert_eq!(b1.resolve(&old_v).unwrap(), old_v);
+    drop(b1);
+
+    let b2 = Box::new(SchemaType::one_of((0..24).map(|i| format!("new_{round}_{i:02}"))));
+    let p2 = (&*b2 as *const SchemaType) as usize;
+    if p1 == p2 {
+      saw_oneof_reuse = true;
+    }
+    let new_v = cfg_val!(format!("new_{round}_17"));
+    assert!(b2.validate(&old_v).is_err());
+    assert!(b2.resolve(&old_v).is_err());
+    assert!(b2.validate(&new_v).is_ok());
+    assert_eq!(b2.resolve(&new_v).unwrap(), new_v);
+  }
+  assert!(saw_oneof_reuse, "expected allocator to reuse Box<SchemaType> address for one_of");
+
+  // 3. Complex-default fallback parity between SchemaType::resolve and CompiledSchema::resolve.
+  let inner_with_def = SchemaType::object().required_field("host", s_str()).field_with_default("port", s_ir(Some(1), Some(65535)), cfg_val!(8080)).build();
+  let complex_obj = SchemaType::object()
+    .required_field("name", s_str())
+    .field_with_default("server", inner_with_def.clone(), cfg_val!({ "host" => "127.0.0.1" }))
+    .field_with_default("tags", SchemaType::array(s_str()).build(), cfg_val!(["alpha", "beta"]))
+    .field_with_default("meta", SchemaType::map(s_int()), cfg_val!({ "a" => 1 }))
+    .field_with_default("tier", SchemaType::enum_values([cfg_val!(1), cfg_val!("pro")]), cfg_val!("pro"))
+    .build();
+  let complex_cases = [
+    cfg_val!({ "name" => "svc" }),
+    cfg_val!({ "name" => "svc", "server" => { "host" => "0.0.0.0" } }),
+    cfg_val!({ "name" => "svc", "server" => { "host" => "0.0.0.0", "port" => 443 }, "tags" => ["x"] }),
+    cfg_val!({ "name" => 123 }),
+  ];
+  assert_compiled_parity(&complex_obj, &complex_cases);
+  let resolved_complex = complex_obj.resolve(&complex_cases[0]).unwrap();
+  assert_eq!(resolved_complex.get("server").unwrap().get("port"), Some(&cfg_val!(8080)));
+  assert_eq!(resolved_complex.get("tags"), Some(&cfg_val!(["alpha", "beta"])));
+
+  let complex_union = SchemaType::Union {
+    variants: vec![
+      SchemaType::object().required_field("kind", SchemaType::one_of(["http"])).field_with_default("server", inner_with_def, cfg_val!({ "host" => "localhost" })).build(),
+      SchemaType::object().required_field("kind", SchemaType::one_of(["noop"])).build(),
+    ],
+  };
+  let cu_in = cfg_val!({ "kind" => "http" });
+  assert_compiled_parity(&complex_union, &[cu_in.clone(), cfg_val!({ "kind" => "noop" })]);
+  assert_eq!(complex_union.resolve(&cu_in).unwrap().get("server").unwrap().get("port"), Some(&cfg_val!(8080)));
+
+  let bad_default_obj = SchemaType::object().required_field("name", s_str()).field_with_default("server", SchemaType::object().required_field("host", s_str()).build(), cfg_val!({})).build();
+  assert_compiled_parity(&bad_default_obj, &[cfg_val!({ "name" => "svc" })]);
+  assert_err_path_contains(bad_default_obj.resolve(&cfg_val!({ "name" => "svc" })), "$.server", "missing required field \"host\"");
+}
+
+#[test]
+fn dependent_required_and_conditional_draft_2020_12() {
+  // 1. dependentRequired on declared fields
+  let dep_obj = SchemaType::object()
+    .optional_field("credit_card", s_str())
+    .optional_field("billing_address", s_str())
+    .optional_field("cvv", s_str())
+    .optional_field("name", s_str())
+    .dependent_required("credit_card", ["billing_address", "cvv"])
+    .build();
+  let dep_cases = [
+    cfg_val!({ "name" => "Alice" }),
+    cfg_val!({ "credit_card" => "4111", "billing_address" => "123 Main", "cvv" => "123" }),
+    cfg_val!({ "credit_card" => "4111", "billing_address" => "123 Main" }),
+    cfg_val!({ "credit_card" => "4111" }),
+  ];
+  assert_compiled_parity(&dep_obj, &dep_cases);
+  assert!(dep_obj.validate(&dep_cases[0]).is_ok());
+  assert!(dep_obj.validate(&dep_cases[1]).is_ok());
+  assert_err_contains(dep_obj.validate(&dep_cases[2]), "missing required field \"cvv\" (required by \"credit_card\")");
+  assert_err_contains(dep_obj.validate(&dep_cases[3]), "missing required field \"billing_address\" (required by \"credit_card\")");
+
+  // 2. dependentRequired on open/lenient objects (undeclared trigger & undeclared required keys)
+  let open_dep = SchemaType::object().lenient().optional_field("tls", SchemaType::boolean()).dependent_required("tls", ["cert_path"]).dependent_required("custom_trigger", ["custom_target"]).build();
+  let open_cases = [
+    cfg_val!({}),
+    cfg_val!({ "tls" => true, "cert_path" => "/etc/cert.pem" }),
+    cfg_val!({ "tls" => true }),
+    cfg_val!({ "custom_trigger" => 1, "custom_target" => 2 }),
+    cfg_val!({ "custom_trigger" => 1 }),
+  ];
+  assert_compiled_parity(&open_dep, &open_cases);
+  assert!(open_dep.validate(&open_cases[1]).is_ok() && open_dep.validate(&open_cases[3]).is_ok());
+  assert_err_contains(open_dep.validate(&open_cases[2]), "missing required field \"cert_path\" (required by \"tls\")");
+  assert_err_contains(open_dep.validate(&open_cases[4]), "missing required field \"custom_target\" (required by \"custom_trigger\")");
+
+  // 3. dependentRequired on wide objects (> 64 fields)
+  let mut wide_b = SchemaType::object();
+  for i in 0..80 {
+    wide_b = wide_b.optional_field(&format!("f{i:02}"), s_int());
+  }
+  let wide_dep = wide_b.dependent_required("f70", ["f05", "f75"]).build();
+  let wide_cases = [cfg_val!({ "f01" => 1 }), cfg_val!({ "f70" => 1, "f05" => 2, "f75" => 3 }), cfg_val!({ "f70" => 1, "f05" => 2 }), cfg_val!({ "f70" => 1, "f75" => 3 })];
+  assert_compiled_parity(&wide_dep, &wide_cases);
+  assert!(wide_dep.validate(&wide_cases[0]).is_ok() && wide_dep.validate(&wide_cases[1]).is_ok());
+  assert_err_contains(wide_dep.validate(&wide_cases[2]), "missing required field \"f75\" (required by \"f70\")");
+  assert_err_contains(wide_dep.validate(&wide_cases[3]), "missing required field \"f05\" (required by \"f70\")");
+
+  // 4. dependentRequired + defaults during resolve vs validate
+  let dep_def = SchemaType::object().optional_field("tls", SchemaType::boolean()).field_with_default("cert", s_str(), cfg_val!("/default/cert.pem")).dependent_required("tls", ["cert"]).build();
+  let tls_only = cfg_val!({ "tls" => true });
+  assert_compiled_parity(&dep_def, std::slice::from_ref(&tls_only));
+  assert_err_contains(dep_def.validate(&tls_only), "missing required field \"cert\" (required by \"tls\")");
+  assert_eq!(dep_def.resolve(&tls_only).unwrap().get("cert"), Some(&cfg_val!("/default/cert.pem")));
+
+  // 5. merge / pick / omit preserve and prune dependent_required
+  let other_dep = SchemaType::object().optional_field("a", s_int()).optional_field("b", s_int()).dependent_required("a", ["b"]).build();
+  let merged = dep_obj.clone().merge(other_dep);
+  assert!(merged.validate(&cfg_val!({ "a" => 1 })).is_err());
+  assert!(merged.validate(&cfg_val!({ "credit_card" => "4111" })).is_err());
+  assert!(merged.validate(&cfg_val!({ "a" => 1, "b" => 2 })).is_ok());
+  let picked = merged.clone().pick(["credit_card", "billing_address"]);
+  assert!(picked.validate(&cfg_val!({ "credit_card" => "4111", "billing_address" => "123" })).is_ok());
+  assert!(picked.validate(&cfg_val!({ "credit_card" => "4111" })).is_err());
+  let omitted = dep_obj.clone().omit(["cvv"]);
+  assert!(omitted.validate(&cfg_val!({ "credit_card" => "4111", "billing_address" => "123" })).is_ok());
+  assert!(omitted.validate(&cfg_val!({ "credit_card" => "4111" })).is_err());
+
+  // 6. Conditional (if / then / else)
+  let cond_full = SchemaType::conditional(
+    SchemaType::object().lenient().required_field("country", SchemaType::literal("US")).field_with_default("if_only_def", s_str(), cfg_val!("must_not_inject")).build(),
+    Some(SchemaType::object().lenient().required_field("zip", s_str()).field_with_default("currency", s_str(), cfg_val!("USD")).build()),
+    Some(SchemaType::object().lenient().required_field("postal_code", s_str()).field_with_default("currency", s_str(), cfg_val!("EUR")).build()),
+  );
+  assert_eq!(cond_full.name(), "conditional");
+  let cond_cases =
+    [cfg_val!({ "country" => "US", "zip" => "94107" }), cfg_val!({ "country" => "US" }), cfg_val!({ "country" => "DE", "postal_code" => "10115" }), cfg_val!({ "country" => "DE" }), cfg_val!(42)];
+  assert_compiled_parity(&cond_full, &cond_cases);
+  assert!(cond_full.validate(&cond_cases[0]).is_ok() && cond_full.validate(&cond_cases[2]).is_ok());
+  assert_err_contains(cond_full.validate(&cond_cases[1]), "missing required field \"zip\"");
+  assert_err_contains(cond_full.validate(&cond_cases[3]), "missing required field \"postal_code\"");
+  let res_us = cond_full.resolve(&cond_cases[0]).unwrap();
+  assert_eq!(res_us.get("currency"), Some(&cfg_val!("USD")));
+  assert_eq!(res_us.get("if_only_def"), None); // if_schema must NEVER inject defaults
+  let res_de = cond_full.resolve(&cond_cases[2]).unwrap();
+  assert_eq!(res_de.get("currency"), Some(&cfg_val!("EUR")));
+  assert_eq!(res_de.get("if_only_def"), None);
+
+  // Missing else_schema (then-only) and missing then_schema (else-only) and neither
+  let then_only = SchemaType::conditional(SchemaType::integer(), Some(s_ir(Some(10), Some(20))), None);
+  assert_compiled_parity(&then_only, &[cfg_val!(15), cfg_val!(5), cfg_val!("non-int-passes")]);
+  assert!(then_only.validate(&cfg_val!(15)).is_ok() && then_only.validate(&cfg_val!("non-int-passes")).is_ok());
+  assert_err_contains(then_only.validate(&cfg_val!(5)), "below the minimum");
+
+  let else_only = SchemaType::conditional(SchemaType::integer(), None, Some(s_str()));
+  assert_compiled_parity(&else_only, &[cfg_val!(99), cfg_val!("ok"), cfg_val!(true)]);
+  assert!(else_only.validate(&cfg_val!(99)).is_ok() && else_only.validate(&cfg_val!("ok")).is_ok());
+  assert_err_contains(else_only.validate(&cfg_val!(true)), "expected string, got boolean");
+
+  let neither = SchemaType::conditional(SchemaType::integer(), None, None);
+  assert_compiled_parity(&neither, &[cfg_val!(1), cfg_val!("any"), cfg_val!(null)]);
+  assert!(neither.validate(&cfg_val!(null)).is_ok());
+
+  // Conditional inside Union (exercises compute_kind_mask)
+  let cond_in_union = SchemaType::union([SchemaType::boolean(), SchemaType::conditional(SchemaType::integer(), Some(s_ir(Some(10), None)), Some(s_str()))]);
+  assert_compiled_parity(&cond_in_union, &[cfg_val!(true), cfg_val!(12), cfg_val!(5), cfg_val!("hi"), cfg_val!(null)]);
+  assert!(cond_in_union.validate(&cfg_val!(12)).is_ok() && cond_in_union.validate(&cfg_val!("hi")).is_ok() && cond_in_union.validate(&cfg_val!(5)).is_err());
+
+  // 7. JSON Schema Draft 2020-12 export
+  let dep_js = dep_obj.to_json_schema(Some("Dep"), None);
+  assert_eq!(dep_js.get("$schema"), Some(&cfg_val!(DRAFT_2020_12)));
+  assert_eq!(dep_js.get("dependentRequired").unwrap().get("credit_card"), Some(&cfg_val!(["billing_address", "cvv"])));
+  assert_eq!(SchemaType::object().optional_field("x", s_int()).build().to_json_schema(None, None).get("dependentRequired"), None);
+
+  let cond_js = cond_full.to_json_schema(None, None);
+  assert_eq!(cond_js.get("$schema"), Some(&cfg_val!(DRAFT_2020_12)));
+  assert_eq!(cond_js.get("type"), None);
+  assert!(cond_js.get("if").is_some() && cond_js.get("then").is_some() && cond_js.get("else").is_some());
+  let then_only_js = then_only.to_json_schema(None, None);
+  assert!(then_only_js.get("if").is_some() && then_only_js.get("then").is_some() && then_only_js.get("else").is_none());
+
+  // 8. Postcard round-trips & depth guard for Conditional
+  for s in [&dep_obj, &open_dep, &cond_full, &then_only, &else_only, &neither] {
+    assert_postcard_rt(s);
+  }
+  let deep_cond = (0..=MAX_SCHEMA_DEPTH).fold(SchemaType::Boolean, |acc, _| SchemaType::conditional(SchemaType::Boolean, Some(acc), None));
+  assert_eq!(postcard::to_allocvec(&deep_cond), Err(postcard::Error::SerdeSerCustom));
+  assert_err_contains(deep_cond.validate(&cfg_val!(true)), "depth exceeded");
+
+  // 9. Cache invalidation on in-place mutation of dependent_required and Conditional
+  let mut mut_dep = SchemaType::object().optional_field("a", s_int()).optional_field("b", s_int()).build();
+  assert!(mut_dep.validate(&cfg_val!({ "a" => 1 })).is_ok());
+  if let SchemaType::Object { dependent_required, .. } = &mut mut_dep {
+    dependent_required.insert("a".into(), vec!["b".into()]);
+  }
+  assert_err_contains(mut_dep.validate(&cfg_val!({ "a" => 1 })), "missing required field \"b\" (required by \"a\")");
+
+  let mut mut_cond = SchemaType::conditional(SchemaType::integer(), Some(s_ir(Some(0), Some(10))), Some(s_str()));
+  assert!(mut_cond.validate(&cfg_val!(5)).is_ok() && mut_cond.validate(&cfg_val!("hi")).is_ok());
+  if let SchemaType::Conditional { then_schema, else_schema, .. } = &mut mut_cond {
+    *then_schema = Some(Box::new(s_ir(Some(100), Some(200))));
+    *else_schema = Some(Box::new(SchemaType::boolean()));
+  }
+  assert!(mut_cond.validate(&cfg_val!(5)).is_err() && mut_cond.validate(&cfg_val!(150)).is_ok());
+  assert!(mut_cond.validate(&cfg_val!("hi")).is_err() && mut_cond.validate(&cfg_val!(true)).is_ok());
 }

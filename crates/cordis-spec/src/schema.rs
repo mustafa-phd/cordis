@@ -19,6 +19,7 @@ macro_rules! guarded_mod {
 }
 guarded_mod! {
   guarded_schema_box => SchemaType, Box<SchemaType>, de_guarded;
+  guarded_schema_opt_box => Option<Box<SchemaType>>, Option<Box<SchemaType>>, de_guarded;
   guarded_schema_seq => [SchemaType], Vec<SchemaType>, de_guarded_seq;
   guarded_schema_map => BTreeMap<String, Field>, BTreeMap<String, Field>, de_guarded;
 }
@@ -108,6 +109,8 @@ pub enum SchemaType {
     min_properties: Option<usize>,
     #[serde(default)]
     max_properties: Option<usize>,
+    #[serde(default)]
+    dependent_required: BTreeMap<String, Vec<String>>,
   },
   Union {
     #[serde(with = "guarded_schema_seq")]
@@ -156,6 +159,14 @@ pub enum SchemaType {
   },
   Const(ConfigValue),
   Enum(#[serde(with = "crate::value::guarded_val_seq")] Vec<ConfigValue>),
+  Conditional {
+    #[serde(with = "guarded_schema_box")]
+    if_schema: Box<SchemaType>,
+    #[serde(default, with = "guarded_schema_opt_box")]
+    then_schema: Option<Box<SchemaType>>,
+    #[serde(default, with = "guarded_schema_opt_box")]
+    else_schema: Option<Box<SchemaType>>,
+  },
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -267,6 +278,7 @@ pub struct ObjectBuilder {
   additional: ObjectAdditional,
   min_properties: Option<usize>,
   max_properties: Option<usize>,
+  dependent_required: BTreeMap<String, Vec<String>>,
   last: Option<String>,
 }
 
@@ -317,8 +329,18 @@ impl ObjectBuilder {
   pub fn field_with_default(self, name: &str, schema: SchemaType, default: ConfigValue) -> Self {
     self.field(name, schema, false).with_default(default)
   }
+  pub fn dependent_required(mut self, trigger: impl Into<String>, required: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    let deps = self.dependent_required.entry(trigger.into()).or_default();
+    for req in required {
+      let s = req.into();
+      if !deps.contains(&s) {
+        deps.push(s);
+      }
+    }
+    self
+  }
   pub fn build(self) -> SchemaType {
-    SchemaType::Object { fields: self.fields, additional: self.additional, min_properties: self.min_properties, max_properties: self.max_properties }
+    SchemaType::Object { fields: self.fields, additional: self.additional, min_properties: self.min_properties, max_properties: self.max_properties, dependent_required: self.dependent_required }
   }
 }
 
@@ -357,7 +379,7 @@ impl SchemaType {
     Self::Map { values: Box::new(values), min_properties: None, max_properties: None }
   }
   pub fn object() -> ObjectBuilder {
-    ObjectBuilder { fields: BTreeMap::new(), additional: ObjectAdditional::Closed, min_properties: None, max_properties: None, last: None }
+    ObjectBuilder { fields: BTreeMap::new(), additional: ObjectAdditional::Closed, min_properties: None, max_properties: None, dependent_required: BTreeMap::new(), last: None }
   }
   pub fn tuple(prefix_items: impl Into<Vec<SchemaType>>) -> TupleBuilder {
     TupleBuilder { prefix_items: prefix_items.into(), rest: TupleRest::Closed, min_items: None, max_items: None, unique_items: false }
@@ -376,6 +398,9 @@ impl SchemaType {
   }
   pub fn all_of(variants: impl Into<Vec<SchemaType>>) -> Self {
     Self::AllOf { variants: variants.into() }
+  }
+  pub fn conditional(if_schema: SchemaType, then_schema: Option<SchemaType>, else_schema: Option<SchemaType>) -> Self {
+    Self::Conditional { if_schema: Box::new(if_schema), then_schema: then_schema.map(Box::new), else_schema: else_schema.map(Box::new) }
   }
   pub fn optional(self) -> Self {
     Self::Optional { inner: Box::new(self) }
@@ -449,23 +474,53 @@ impl SchemaType {
     self
   }
   pub fn merge(mut self, other: Self) -> Self {
-    if let (Self::Object { fields, additional, min_properties, max_properties }, Self::Object { fields: rhs, additional: ra, min_properties: rmin, max_properties: rmax }) = (&mut self, other) {
+    if let (
+      Self::Object { fields, additional, min_properties, max_properties, dependent_required },
+      Self::Object { fields: rhs, additional: ra, min_properties: rmin, max_properties: rmax, dependent_required: rdep },
+    ) = (&mut self, other)
+    {
       fields.extend(rhs);
       (*additional, *min_properties, *max_properties) = (ra, rmin.or(*min_properties), rmax.or(*max_properties));
+      for (k, reqs) in rdep {
+        let entry = dependent_required.entry(k).or_default();
+        for r in reqs {
+          if !entry.contains(&r) {
+            entry.push(r);
+          }
+        }
+      }
     }
     self
   }
   pub fn pick(mut self, keys: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
-    if let Self::Object { fields, .. } = &mut self {
+    if let Self::Object { fields, dependent_required, .. } = &mut self {
       let keep: Vec<_> = keys.into_iter().collect();
       let set: HashSet<&str> = keep.iter().map(AsRef::as_ref).collect();
       fields.retain(|k, _| set.contains(k.as_str()));
+      dependent_required.retain(|k, reqs| {
+        if !set.contains(k.as_str()) {
+          return false;
+        }
+        reqs.retain(|r| set.contains(r.as_str()));
+        !reqs.is_empty()
+      });
     }
     self
   }
   pub fn omit(mut self, keys: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
-    if let Self::Object { fields, .. } = &mut self {
-      keys.into_iter().for_each(|k| _ = fields.remove(k.as_ref()));
+    if let Self::Object { fields, dependent_required, .. } = &mut self {
+      let drop_keys: Vec<_> = keys.into_iter().collect();
+      let set: HashSet<&str> = drop_keys.iter().map(AsRef::as_ref).collect();
+      for k in &set {
+        fields.remove(*k);
+      }
+      dependent_required.retain(|k, reqs| {
+        if set.contains(k.as_str()) {
+          return false;
+        }
+        reqs.retain(|r| !set.contains(r.as_str()));
+        !reqs.is_empty()
+      });
     }
     self
   }
@@ -489,6 +544,7 @@ impl SchemaType {
       Self::Map { .. } => "map",
       Self::Const(_) => "const",
       Self::Enum(_) => "enum",
+      Self::Conditional { .. } => "conditional",
     }
   }
   pub fn to_json_schema(&self, title: Option<&str>, description: Option<&str>) -> ConfigValue {
@@ -530,7 +586,7 @@ impl SchemaType {
         (Self::Array { items, min_items: None, max_items: Some(max), unique_items: false }, None) => return small_obj([("type", ty("array")), ("items", child(items)), ("maxItems", il(*max))]),
         (Self::Map { values, min_properties: None, max_properties: None }, None) => return small_obj([("type", ty("object")), ("additionalProperties", child(values))]),
         (Self::Union { variants }, None) => return small_obj([("anyOf", V::Array(variants.iter().map(child).collect()))]),
-        (Self::Object { fields, additional: ObjectAdditional::Closed, min_properties: None, max_properties: None }, None) => {
+        (Self::Object { fields, additional: ObjectAdditional::Closed, min_properties: None, max_properties: None, dependent_required }, None) if dependent_required.is_empty() => {
           let (props, req) = build_obj_props(fields, depth);
           return if req.is_empty() {
             small_obj([("type", ty("object")), ("properties", props), ("additionalProperties", V::Bool(false))])
@@ -554,7 +610,7 @@ impl SchemaType {
     }
     let il = |n: usize| V::Int(i64::try_from(n).unwrap_or(i64::MAX));
     let ty = match self {
-      Self::Union { .. } | Self::OneOf { .. } | Self::AllOf { .. } | Self::Optional { .. } | Self::Const(_) | Self::Enum(_) => None,
+      Self::Union { .. } | Self::OneOf { .. } | Self::AllOf { .. } | Self::Optional { .. } | Self::Const(_) | Self::Enum(_) | Self::Conditional { .. } => None,
       Self::Number { integer: true, .. } | Self::Integer { .. } => Some("integer"),
       Self::Map { .. } => Some("object"),
       _ => Some(self.name()),
@@ -603,7 +659,7 @@ impl SchemaType {
         }
         push_seq(out, *min_items, *max_items, *unique_items);
       }
-      Self::Object { fields, additional, min_properties, max_properties } => {
+      Self::Object { fields, additional, min_properties, max_properties, dependent_required } => {
         let (props, req) = build_obj_props(fields, depth);
         out.push(("properties".into(), props));
         push_opt(out, "required", (!req.is_empty()).then_some(V::Array(req)));
@@ -613,6 +669,10 @@ impl SchemaType {
           ObjectAdditional::Schema(s) => out.push(("additionalProperties".into(), child(s))),
         }
         push_props(out, *min_properties, *max_properties);
+        if !dependent_required.is_empty() {
+          let deps = dependent_required.iter().map(|(k, reqs)| (k.clone(), V::Array(reqs.iter().cloned().map(V::String).collect()))).collect();
+          out.push(("dependentRequired".into(), V::Object(ConfigObject::from_unique_entries(deps))));
+        }
       }
       Self::Union { variants } | Self::OneOf { variants } | Self::AllOf { variants } => {
         let kw = if matches!(self, Self::Union { .. }) {
@@ -631,6 +691,11 @@ impl SchemaType {
       }
       Self::Const(v) => out.push(("const".into(), v.clone())),
       Self::Enum(vals) => out.push(("enum".into(), V::Array(vals.clone()))),
+      Self::Conditional { if_schema, then_schema, else_schema } => {
+        out.push(("if".into(), child(if_schema)));
+        push_opt(out, "then", then_schema.as_deref().map(child));
+        push_opt(out, "else", else_schema.as_deref().map(child));
+      }
     }
   }
 }
