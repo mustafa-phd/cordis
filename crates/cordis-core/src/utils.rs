@@ -312,13 +312,76 @@ impl<F: FnOnce()> Drop for DropGuard<F> {
     }
   }
 }
+pub(super) enum PollStep<T> {
+  Ready(T),
+  Pending(BoxFuture<'static, T>),
+}
+
+#[cold]
+#[inline(never)]
+fn box_pending_catch<O: Send + 'static, R: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static>(
+  name: &'static str, fut: std::pin::Pin<Box<Fut>>, map: impl FnOnce(O) -> R + Send + 'static,
+) -> PollStep<Result<R, CoreError>> {
+  PollStep::Pending(Box::pin(async move { AssertUnwindSafe(fut).catch_unwind().await.unwrap_or_else(|p| Err(CoreError::from_panic(p, name))).map(map) }))
+}
+
+#[inline]
+fn poll_async_map<O: Send + 'static, R: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static>(
+  name: &'static str, cx: &mut std::task::Context<'_>, f: impl FnOnce() -> Fut, map: impl FnOnce(O) -> R + Send + 'static,
+) -> PollStep<Result<R, CoreError>> {
+  match std::panic::catch_unwind(AssertUnwindSafe(|| {
+    let mut fut = Box::pin(f());
+    match fut.as_mut().poll(cx) {
+      std::task::Poll::Ready(res) => PollStep::Ready(res.map(map)),
+      std::task::Poll::Pending => box_pending_catch(name, fut, map),
+    }
+  })) {
+    Ok(step) => step,
+    Err(p) => PollStep::Ready(Err(CoreError::from_panic(p, name))),
+  }
+}
+
+#[inline]
+pub(super) fn poll_async_call<O: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static>(
+  name: &'static str, cx: &mut std::task::Context<'_>, f: impl FnOnce() -> Fut,
+) -> PollStep<Result<O, CoreError>> {
+  poll_async_map(name, cx, f, std::convert::identity)
+}
+
+#[inline]
+pub(super) fn poll_async_unit<O: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static>(
+  name: &'static str, cx: &mut std::task::Context<'_>, f: impl FnOnce() -> Fut,
+) -> PollStep<Result<(), CoreError>> {
+  poll_async_map(name, cx, f, |_| ())
+}
+
+#[inline]
+pub(super) fn await_poll_step<T>(f: impl FnOnce(&mut std::task::Context<'_>) -> PollStep<T>) -> impl Future<Output = T> {
+  let mut init = Some(f);
+  let mut pending: Option<BoxFuture<'static, T>> = None;
+  std::future::poll_fn(move |cx| {
+    if let Some(fut) = &mut pending {
+      return fut.as_mut().poll(cx);
+    }
+    if let Some(f) = init.take() {
+      match f(cx) {
+        PollStep::Ready(v) => return std::task::Poll::Ready(v),
+        PollStep::Pending(fut) => {
+          pending = Some(fut);
+          return std::task::Poll::Pending;
+        }
+      }
+    }
+    std::task::Poll::Pending
+  })
+}
+
 fns! {
   #[inline] pub(super) fn unit_arc() -> AnyArc => Arc::clone(&UNIT_ARC);
   #[inline] pub(super) fn hash_seed() -> u64 => *HASH_SEED;
   pub(super) fn catch_sync[T](ctx: &str, f: impl FnOnce() -> Result<T, CoreError>) -> Result<T, CoreError> => std::panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|p| Err(CoreError::from_panic(p, ctx)));
   #[inline] fn catch_async_map[O: Send + 'static, R: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static](name: &'static str, f: impl FnOnce() -> Fut, map: impl FnOnce(O) -> R + Send + 'static) -> BoxFuture<'static, Result<R, CoreError>> => match catch_sync(name, || Ok(f())) { Ok(fut) => Box::pin(async move { AssertUnwindSafe(fut).catch_unwind().await.unwrap_or_else(|p| Err(CoreError::from_panic(p, name))).map(map) }), Err(e) => Box::pin(ready(Err(e))) };
   pub(super) fn catch_async_call[O: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static](name: &'static str, f: impl FnOnce() -> Fut) -> BoxFuture<'static, Result<O, CoreError>> => catch_async_map(name, f, std::convert::identity);
-  pub(super) fn catch_async_unit[O: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static](name: &'static str, f: impl FnOnce() -> Fut) -> BoxFuture<'static, Result<(), CoreError>> => catch_async_map(name, f, |_| ());
   pub(super) fn append_u64(base: &[u64], id: u64) -> Arc<[u64]> => base.iter().copied().chain([id]).collect();
   pub(super) fn start_deadline(d: Option<Duration>) -> Deadline => d.filter(|d| !d.is_zero()).and_then(|d| tokio::runtime::Handle::try_current().ok().map(|_| (d, tokio::time::Instant::now() + d)));
   pub(super) fn finish_agg[T](event: &str, ok: T, errors: Vec<String>) -> Result<T, AggregateError> => if errors.is_empty() { Ok(ok) } else { Err(AggregateError::new(event, errors)) };
