@@ -229,21 +229,24 @@ impl EffectEntry {
     }
     res
   }
+  async fn run_async_parts(id: u64, p: EffectState, detach: bool) -> Result<(), CoreError> {
+    if p.children.is_empty() {
+      return Self::run_async_step(id, p.disposer, p.owner_fiber, p.owner_key, detach).await;
+    }
+    let mut err = None;
+    for (sid, disposer, owner, key) in Self::collect_steps_from((id, p.disposer, p.owner_fiber, p.owner_key), p.children) {
+      if let Err(e) = Self::run_async_step(sid, disposer, owner, key, detach).await {
+        err.get_or_insert(e);
+      }
+    }
+    err.map_or(Ok(()), Err)
+  }
   async fn dispose_async(self: Arc<Self>, detach: bool) -> Result<(), CoreError> {
     if self.disposed.swap(true, Ordering::SeqCst) {
       return Ok(());
     }
     let p = std::mem::take(&mut *lock(&self.state));
-    if p.children.is_empty() {
-      return Self::run_async_step(self.id, p.disposer, p.owner_fiber, p.owner_key, detach).await;
-    }
-    let mut err = None;
-    for (id, disposer, owner, key) in Self::collect_steps_from((self.id, p.disposer, p.owner_fiber, p.owner_key), p.children) {
-      if let Err(e) = Self::run_async_step(id, disposer, owner, key, detach).await {
-        err.get_or_insert(e);
-      }
-    }
-    err.map_or(Ok(()), Err)
+    Self::run_async_parts(self.id, p, detach).await
   }
 }
 
@@ -257,11 +260,35 @@ impl Disposable {
     pub fn dispose_sync(&self) -> Result<(), CoreError> => s.entry.dispose_sync_only();
   }
   pub async fn dispose(&self) -> Result<(), CoreError> {
-    if !self.entry.has_async_subtree { self.entry.dispose_sync_only() } else { Self::dispose_async_slow(Arc::clone(&self.entry)).await }
+    if !self.entry.has_async_subtree {
+      return self.entry.dispose_sync_only();
+    }
+    if self.entry.disposed.swap(true, Ordering::SeqCst) {
+      return Ok(());
+    }
+    let p = std::mem::take(&mut *lock(&self.entry.state));
+    if p.children.is_empty()
+      && let Some(InternalDisposer::Provider { svcs, binding }) = p.disposer
+    {
+      let same_owner = p.owner_fiber.as_ref().and_then(Weak::upgrade).is_some_and(|o| Arc::ptr_eq(&o, &binding.ctx.fiber().inner));
+      let inline_detach = same_owner.then(|| p.owner_key.map(|k| (k, self.entry.id))).flatten();
+      let (removed, had_deps) = svcs.unregister_binding_with_detach(&binding, binding.ctx.fiber().is_ready(), inline_detach);
+      if removed {
+        let _wake = DropGuard(Some(|| svcs.wake_contenders(&binding.name, binding.realm)));
+        if had_deps {
+          binding.wait_dependents_empty().await;
+        }
+      }
+      if inline_detach.is_none() {
+        EffectEntry::detach_step(self.entry.id, p.owner_fiber, p.owner_key);
+      }
+      return Ok(());
+    }
+    Self::dispose_async_parts(self.entry.id, p).await
   }
   #[cold]
-  fn dispose_async_slow(entry: Arc<EffectEntry>) -> BoxFuture<'static, Result<(), CoreError>> {
-    Box::pin(async move { entry.dispose_async(true).await })
+  fn dispose_async_parts(id: u64, p: EffectState) -> BoxFuture<'static, Result<(), CoreError>> {
+    Box::pin(EffectEntry::run_async_parts(id, p, true))
   }
 }
 
@@ -482,6 +509,7 @@ impl Fiber {
     pub(super) fn effect_in_context[F: FnOnce() -> Result<EffectOutput, CoreError>](&self, ctx: &Context, setup: F, label: Option<&str>) -> Result<Disposable, CoreError> => s.effect_with_label(ctx, setup, label.map(EffectLabel::from_str));
     pub(super) fn effect_with_label[F: FnOnce() -> Result<EffectOutput, CoreError>](&self, ctx: &Context, setup: F, label: Option<EffectLabel>) -> Result<Disposable, CoreError> => s.effect_with_entry(ctx, || Ok(EffectEntry::from_output(catch_sync(label.as_ref().map_or("effect", EffectLabel::as_str), setup)?, label, Some(Arc::downgrade(&s.inner)))));
     pub(super) fn attach_child_fiber(&self, ctx: &Context, child: Fiber) -> Result<Disposable, CoreError> => { let mut d = write(&s.inner.data); s.ensure_running_gen_locked(&d, ctx.generation(), false)?; Ok(s.push_internal_disposable(&mut d, InternalDisposer::ChildFiber(child), Some(EffectLabel::Borrowed("fiber")))) };
+    pub(super) fn attach_event_hook(&self, ctx: &Context, bus: Arc<EventBus>, entry: Arc<HookEntry>, label: EffectLabel) -> Result<Disposable, CoreError> => { s.assert_running_generation(ctx.generation())?; let mut d = write(&s.inner.data); s.ensure_running_gen_locked(&d, ctx.generation(), true)?; Ok(s.push_internal_disposable(&mut d, InternalDisposer::EventHook { bus, entry }, Some(label))) };
     pub(super) fn effect_sync_dispose[F: FnOnce() -> Result<(), CoreError> + Send + 'static](&self, ctx: &Context, f: F) -> Result<Disposable, CoreError> => { s.assert_running_generation(ctx.generation())?; let mut d = write(&s.inner.data); s.ensure_running_gen_locked(&d, ctx.generation(), true)?; Ok(s.push_internal_disposable(&mut d, InternalDisposer::User(DisposerFn::Sync(Box::new(f))), Some(EffectLabel::Borrowed("dispose")))) };
     pub(super) fn trigger_reevaluate(&self) => if !s.inner.is_root { s.poke_and_notify(|d| !d.disposed && { d.needs_reeval = true; true }); };
     pub(super) fn is_ancestor_of(&self, other: &Fiber) -> bool => { let (a, b) = (s.inner.ancestor_ids.as_slice(), other.inner.ancestor_ids.as_slice()); Arc::ptr_eq(&s.inner.root, &other.inner.root) && a.len() <= b.len() && b[a.len() - 1] == s.inner.id };
@@ -542,8 +570,12 @@ impl Fiber {
       Ok(())
     };
     pub(super) fn retry_contender(&self) => if !s.inner.is_root { s.poke_and_notify(|d| if d.disposed { false } else if matches!(d.failure, Some(CoreError::AlreadyRegistered { .. })) { (d.failure, d.needs_reeval, d.contender_retry) = (None, true, false); true } else { d.contender_retry |= d.state == FiberState::Loading; false }); };
-    pub(super) fn remove_provision(&self, b: &ServiceBinding) => {
-      let removed = { let mut d = write(&s.inner.data); d.provisions.get(&b.name, b.realm).is_some_and(|c| c.id == b.id) && d.provisions.remove(&b.name, b.realm).is_some() };
+    pub(super) fn remove_provision(&self, b: &ServiceBinding, detach: Option<(Key, u64)>) => {
+      let removed = {
+        let mut d = write(&s.inner.data);
+        if let Some((key, id)) = detach && d.disposables.get(key).is_some_and(|e| e.id == id) { d.disposables.remove(key); }
+        d.provisions.get(&b.name, b.realm).is_some_and(|c| c.id == b.id) && d.provisions.remove(&b.name, b.realm).is_some()
+      };
       if removed { s.inner.root.bump_adm_service_hashed(b.name_hash); if !s.is_root() { write(&s.inner.root.components.providers).remove(s.id(), &b.name); } }
     };
     fn unregister_providers_and_watchers(&self, declared: &[String], rm: bool, base: Option<&Context>, old_inj: Option<&Inject>) => if !s.is_root() {
