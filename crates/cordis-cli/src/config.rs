@@ -543,15 +543,75 @@ fn interpolate_string<E: EnvLookup>(
   }
   ConfigValue::String(resolved)
 }
-fns! {
-  #[inline] fn is_static_leaf(v: &ConfigValue) -> bool { match v { ConfigValue::String(s) => !s.as_bytes().contains(&b'$'), ConfigValue::Null | ConfigValue::Bool(_) | ConfigValue::Int(_) | ConfigValue::Float(_) => true, ConfigValue::Array(_) | ConfigValue::Object(_) => false } }
-  fn find_obj_key_idx(obj: &ConfigObject, seg: &str) -> Option<usize> { let slice = obj.as_slice(); slice.iter().position(|(k, _)| k.as_bytes() == seg.as_bytes()).or_else(|| slice.iter().position(|(k, _)| k.eq_ignore_ascii_case(seg))) }
-  fn apply_origin_leaf(origins: &mut Option<OriginTrack<'_>>, pos_path: &mut Vec<PathSegment>, prev: Option<&ConfigValue>, value: &ConfigValue) { if let Some(o) = origins.as_mut() { if let Some(old) = prev { walk_origin_paths(old, pos_path, true, &mut |p| _ = (o.file_origins.remove(p), o.env_origins.remove(p))); } record_leaf_origins(value, pos_path, o.source, o.file_origins); } }
-  fn format_canonical_path(decl_id: &str, keys: &[String]) -> String { let mut out = String::with_capacity(decl_id.len() + keys.iter().map(|k| k.len() + 1).sum::<usize>()); out.push_str(decl_id); keys.iter().for_each(|k| (out.push('.'), out.push_str(k)).0); out }
-  fn is_numeric_index_collision(id: &str, idx: usize, len: usize) -> bool { let b = id.as_bytes(); !(b.is_empty() || (b.len() > 1 && b[0] == b'0') || !b.iter().all(u8::is_ascii_digit)) && id.parse::<usize>().is_ok_and(|n| n < len && n != idx) }
-  fn array_spec_id_counts(xs: &[ConfigValue]) -> Option<FxHashMap<&str, usize>> { let mut counts: Option<FxHashMap<&str, usize>> = None; for id in xs.iter().filter_map(ConfigValue::spec_id) { *counts.get_or_insert_with(|| FxHashMap::with_capacity_and_hasher(xs.len(), Default::default())).entry(id).or_insert(0) += 1; } counts }
-  fn push_array_seg(item: &ConfigValue, idx: usize, len: usize, unique: bool, out: &mut String) { if unique && let Some(id) = item.spec_id() && !is_numeric_index_collision(id, idx, len) { out.push_str(id); } else { push_u64(out, idx as u64); } }
-  fn format_path_segments(segs: &[PathSegment]) -> String { let mut out = String::new(); for seg in segs { if !out.is_empty() { out.push('.'); } match seg { PathSegment::Key(k) => out.push_str(k), PathSegment::Index(i) => push_u64(&mut out, *i as u64) } } out }
+#[inline]
+fn is_static_leaf(v: &ConfigValue) -> bool {
+  match v {
+    ConfigValue::String(s) => !s.as_bytes().contains(&b'$'),
+    ConfigValue::Null | ConfigValue::Bool(_) | ConfigValue::Int(_) | ConfigValue::Float(_) => true,
+    ConfigValue::Array(_) | ConfigValue::Object(_) => false,
+  }
+}
+fn find_obj_key_idx(obj: &ConfigObject, seg: &str) -> Option<usize> {
+  let slice = obj.as_slice();
+  slice.iter().position(|(k, _)| k.as_bytes() == seg.as_bytes()).or_else(|| slice.iter().position(|(k, _)| k.eq_ignore_ascii_case(seg)))
+}
+fn apply_origin_leaf(origins: &mut Option<OriginTrack<'_>>, pos_path: &mut Vec<PathSegment>, prev: Option<&ConfigValue>, value: &ConfigValue) {
+  if let Some(o) = origins.as_mut() {
+    if let Some(old) = prev {
+      walk_origin_paths(old, pos_path, true, &mut |p| {
+        o.file_origins.remove(p);
+        o.env_origins.remove(p);
+      });
+    }
+    record_leaf_origins(value, pos_path, o.source, o.file_origins);
+  }
+}
+fn format_canonical_path(decl_id: &str, keys: &[String]) -> String {
+  let mut out = String::with_capacity(decl_id.len() + keys.iter().map(|k| k.len() + 1).sum::<usize>());
+  out.push_str(decl_id);
+  for k in keys {
+    out.push('.');
+    out.push_str(k);
+  }
+  out
+}
+fn is_numeric_index_collision(id: &str, idx: usize, len: usize) -> bool {
+  let b = id.as_bytes();
+  if b.is_empty() || (b.len() > 1 && b[0] == b'0') || !b.iter().all(u8::is_ascii_digit) {
+    return false;
+  }
+  id.parse::<usize>().is_ok_and(|n| n < len && n != idx)
+}
+fn array_spec_id_counts(xs: &[ConfigValue]) -> Option<FxHashMap<&str, usize>> {
+  let mut counts: Option<FxHashMap<&str, usize>> = None;
+  for id in xs.iter().filter_map(ConfigValue::spec_id) {
+    let map = counts.get_or_insert_with(|| FxHashMap::with_capacity_and_hasher(xs.len(), Default::default()));
+    *map.entry(id).or_insert(0) += 1;
+  }
+  counts
+}
+fn push_array_seg(item: &ConfigValue, idx: usize, len: usize, unique: bool, out: &mut String) {
+  if unique
+    && let Some(id) = item.spec_id()
+    && !is_numeric_index_collision(id, idx, len)
+  {
+    out.push_str(id);
+  } else {
+    push_u64(out, idx as u64);
+  }
+}
+fn format_path_segments(segs: &[PathSegment]) -> String {
+  let mut out = String::new();
+  for seg in segs {
+    if !out.is_empty() {
+      out.push('.');
+    }
+    match seg {
+      PathSegment::Key(k) => out.push_str(k),
+      PathSegment::Index(i) => push_u64(&mut out, *i as u64),
+    }
+  }
+  out
 }
 fn interpolate_walk_inner<'a, E: EnvLookup>(
   v: &'a ConfigValue, env: &E, base: &[PathSegment], path: &mut Vec<PathSegRef<'a>>, issues: &mut Vec<InterpolationIssue>, mut pos_vars: Option<&mut HashMap<Vec<PathSegment>, Vec<String>>>,
@@ -832,11 +892,30 @@ pub(crate) fn apply_env_and_overrides_generic<'a, E: EnvLookup>(
 }
 #[derive(Clone, Copy)]
 struct CliConfigNode<'a>(&'a ConfigValue);
-fns! {
-  impl<'de> cordis_integrity::ConfigNode<'de> for CliConfigNode<'de> {
-    #[inline] fn kind(self) -> cordis_integrity::ConfigNodeKind<'de> { use cordis_integrity::ConfigNodeKind as K; match self.0 { ConfigValue::Null => K::Null, ConfigValue::Bool(b) => K::Bool(*b), ConfigValue::Int(i) => K::Int(*i), ConfigValue::Float(f) => K::Float(*f), ConfigValue::String(s) => K::String(s.as_str()), ConfigValue::Array(items) => K::Array(items.len()), ConfigValue::Object(obj) => K::Object(obj.as_slice().len()) } }
-    #[inline] fn array_get(self, index: usize) -> Option<Self> { self.0.as_array().and_then(|items| items.get(index)).map(Self) }
-    #[inline] fn object_get(self, index: usize) -> Option<(&'de str, Self)> { self.0.as_object_ref().and_then(|obj| obj.as_slice().get(index)).map(|(k, v)| (k.as_str(), Self(v))) }
-    #[inline] fn type_name(self) -> &'static str { self.0.kind() }
+impl<'de> cordis_integrity::ConfigNode<'de> for CliConfigNode<'de> {
+  #[inline]
+  fn kind(self) -> cordis_integrity::ConfigNodeKind<'de> {
+    use cordis_integrity::ConfigNodeKind as K;
+    match self.0 {
+      ConfigValue::Null => K::Null,
+      ConfigValue::Bool(b) => K::Bool(*b),
+      ConfigValue::Int(i) => K::Int(*i),
+      ConfigValue::Float(f) => K::Float(*f),
+      ConfigValue::String(s) => K::String(s.as_str()),
+      ConfigValue::Array(items) => K::Array(items.len()),
+      ConfigValue::Object(obj) => K::Object(obj.as_slice().len()),
+    }
+  }
+  #[inline]
+  fn array_get(self, index: usize) -> Option<Self> {
+    self.0.as_array().and_then(|items| items.get(index)).map(Self)
+  }
+  #[inline]
+  fn object_get(self, index: usize) -> Option<(&'de str, Self)> {
+    self.0.as_object_ref().and_then(|obj| obj.as_slice().get(index)).map(|(k, v)| (k.as_str(), Self(v)))
+  }
+  #[inline]
+  fn type_name(self) -> &'static str {
+    self.0.kind()
   }
 }

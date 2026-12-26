@@ -417,9 +417,21 @@ impl_err!(StartupError, |s, f| match &s.kind {
   StartupErrorKind::MissingConfig { path } => write!(f, "config file not found: {path}"),
   StartupErrorKind::BootFailed { message } => f.write_str(message),
 });
-fns! {
-  pub fn resolve_watched_env_paths(config_file_path: &Path, env_options: &EnvLoadOptions, process_env: &BTreeMap<String, String>) -> Vec<PathBuf> { if env_options.no_env { return Vec::new(); } let dir = parent_dir_or_dot(config_file_path); resolve_cli_env_files(env_options, process_env).map_or_else(|_| Vec::new(), |cs| cs.into_iter().map(|c| resolve_relative_path(dir, c)).collect()) }
-  pub fn build_runtime_trust_store(trust_keys: &[String], extra_keys: &[MlDsa65PublicKey], primary_base: Option<&Path>, fallback_base: Option<&Path>) -> Result<Option<TrustStore>, String> { (!trust_keys.is_empty() || !extra_keys.is_empty()).then(|| { let mut store = if trust_keys.is_empty() { TrustStore::new() } else { load_trust_store_from_paths_with_fallback(trust_keys, primary_base, fallback_base)? }; extra_keys.iter().try_for_each(|pk| store.insert_with_roles(pk.clone(), cordis_integrity::KeyRoles::WASM_PLUGIN).map(|_| ()).map_err(|e| e.to_string()))?; Ok(store) }).transpose() }
+pub fn resolve_watched_env_paths(config_file_path: &Path, env_options: &EnvLoadOptions, process_env: &BTreeMap<String, String>) -> Vec<PathBuf> {
+  if env_options.no_env {
+    return Vec::new();
+  }
+  let dir = parent_dir_or_dot(config_file_path);
+  resolve_cli_env_files(env_options, process_env).map_or_else(|_| Vec::new(), |cs| cs.into_iter().map(|c| resolve_relative_path(dir, c)).collect())
+}
+pub fn build_runtime_trust_store(trust_keys: &[String], extra_keys: &[MlDsa65PublicKey], primary_base: Option<&Path>, fallback_base: Option<&Path>) -> Result<Option<TrustStore>, String> {
+  (!trust_keys.is_empty() || !extra_keys.is_empty())
+    .then(|| {
+      let mut store = if trust_keys.is_empty() { TrustStore::new() } else { load_trust_store_from_paths_with_fallback(trust_keys, primary_base, fallback_base)? };
+      extra_keys.iter().try_for_each(|pk| store.insert_with_roles(pk.clone(), cordis_integrity::KeyRoles::WASM_PLUGIN).map(|_| ()).map_err(|e| e.to_string()))?;
+      Ok(store)
+    })
+    .transpose()
 }
 type WatchHandle = (Arc<Watcher>, Box<dyn FnOnce() + Send>);
 pub(crate) struct EnvWatchGuard(Vec<WatchHandle>);
@@ -439,9 +451,24 @@ impl NativeRuntime {
     live_env -> LiveEnvReader : |s| LiveEnvReader(Arc::clone(&s.bridges.live_env));
     ledger_out -> Option<&Path> : |s| s.ledger_out.as_deref();
   }
-  fns! {
-    fn snapshot_template_ledger(&self) -> Option<IntegrityLedger> { #[cfg(feature = "template")] { let root_cache = self.ctx.get_service::<cordis_template::TemplateService>().map(|s| s.cache()); self.template_services.snapshot_unified_ledger(root_cache) } #[cfg(not(feature = "template"))] None }
-    fn build_unified_ledger(&self, template_ledger: Option<IntegrityLedger>) -> IntegrityLedger { let mut unified = IntegrityLedger::new(); [Some(self.include.ledger_snapshot()), Some(self.include.wasm_plugins().ledger_snapshot()), Some(self.loader.ledger_snapshot()), template_ledger].into_iter().flatten().for_each(|src| src.iter().for_each(|e| _ = unified.append(e.kind.clone(), e.payload_hash))); unified }
+  fn snapshot_template_ledger(&self) -> Option<IntegrityLedger> {
+    #[cfg(feature = "template")]
+    {
+      let root_cache = self.ctx.get_service::<cordis_template::TemplateService>().map(|s| s.cache());
+      self.template_services.snapshot_unified_ledger(root_cache)
+    }
+    #[cfg(not(feature = "template"))]
+    {
+      None
+    }
+  }
+  fn build_unified_ledger(&self, template_ledger: Option<IntegrityLedger>) -> IntegrityLedger {
+    let mut unified = IntegrityLedger::new();
+    [Some(self.include.ledger_snapshot()), Some(self.include.wasm_plugins().ledger_snapshot()), Some(self.loader.ledger_snapshot()), template_ledger]
+      .into_iter()
+      .flatten()
+      .for_each(|src| src.iter().for_each(|e| _ = unified.append(e.kind.clone(), e.payload_hash)));
+    unified
   }
   pub async fn boot(config: &WorkerConfig, logger: &Logger, opts: BootOptions<'_>) -> Result<Self, StartupError> {
     config.validate_plugins().map_err(StartupError::boot)?;
@@ -671,8 +698,19 @@ impl NativeRuntime {
     }
   }
 }
+async fn persist_artifact_async(path: PathBuf, label: &'static str, encoded: Result<Vec<u8>, String>, logger: &Logger) {
+  let res = match encoded {
+    Ok(bytes) => {
+      let p = path.clone();
+      tokio::task::spawn_blocking(move || write_file_atomic(&p, &bytes, label)).await.unwrap_or_else(|e| Err(format!("{label} write task failed: {e}")))
+    }
+    Err(e) => Err(e),
+  };
+  if let Err(err) = res {
+    logger.error(vec![format!("failed to persist {label} to `{}`: {err}", path.display()).into()]);
+  }
+}
 fns! {
-  async fn persist_artifact_async(path: PathBuf, label: &'static str, encoded: Result<Vec<u8>, String>, logger: &Logger) { let res = match encoded { Ok(bytes) => { let p = path.clone(); tokio::task::spawn_blocking(move || write_file_atomic(&p, &bytes, label)).await.unwrap_or_else(|e| Err(format!("{label} write task failed: {e}"))) } Err(e) => Err(e) }; if let Err(err) = res { logger.error(vec![format!("failed to persist {label} to `{}`: {err}", path.display()).into()]); } }
   #[doc(hidden)] pub fn matches_env_watch_path(names: &HashSet<String>, rel: &str, is_dir: bool) -> bool { !is_dir && names.contains(rel) }
   pub async fn build_logger_async(config: &WorkerConfig) -> Result<Arc<LoggerService>, StartupError> { if config.log_file.is_none() { return build_logger(config); } let cfg = config.clone(); tokio::task::spawn_blocking(move || build_logger(&cfg)).await.map_err(|e| StartupError::boot(format!("logger init task failed: {e}")))? }
   pub(crate) async fn flush_logger_async(svc: Arc<LoggerService>) { let _ = tokio::task::spawn_blocking(move || svc.flush()).await; }
@@ -869,13 +907,44 @@ impl TemplateServiceRegistry {
     Some(merged)
   }
 }
+fn reg_async<F, Fut>(map: &ComponentMap, name: &'static str, f: F)
+where
+  F: Fn(Context, Arc<ConfigValue>) -> Fut + Send + Sync + 'static,
+  Fut: Future<Output = Result<EffectOutput, CoreError>> + Send + 'static,
+{
+  let f = Arc::new(f);
+  map.register(
+    name,
+    CoreComponent::from_executor(Arc::new(move |ctx, raw| {
+      let f = Arc::clone(&f);
+      Box::pin(async move {
+        let d = raw.downcast::<ConfigValue>().map_err(|_| CoreError::custom(format!("{name} config mismatch")))?;
+        f(ctx, d).await
+      })
+    }))
+    .with_name(name),
+  );
+}
 fns! {
-  fn reg_async<F: Fn(Context, Arc<ConfigValue>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<EffectOutput, CoreError>> + Send + 'static>(map: &ComponentMap, name: &'static str, f: F) { let f = Arc::new(f); map.register(name, CoreComponent::from_executor(Arc::new(move |ctx, raw| { let f = Arc::clone(&f); Box::pin(async move { let d = raw.downcast::<ConfigValue>().map_err(|_| CoreError::custom(format!("{name} config mismatch")))?; f(ctx, d).await }) })).with_name(name)); }
   fn emit_log(logger: &Logger, target: &str, level: u8, message: String, fields: Vec<(String, String)>) { let mut ch = if fields.is_empty() { logger.clone() } else { logger.child(fields.into_iter().map(|(k, v)| (k, LogValue::String(v)))) }; let t = target.trim(); (!t.is_empty()).then(|| ch.name = t.to_owned()); let args = vec![message.into()]; match level { 0 => ch.error(args), 1 => ch.warn(args), 2 => ch.info(args), 3 => ch.debug(args), _ => ch.trace(args) } }
   fn sync_disposer<R>(f: impl FnOnce() -> R + Send + 'static) -> Result<EffectOutput, CoreError> { Ok(EffectOutput::sync(move || { let _ = f(); Ok(()) })) }
   fn resolve_kv_store_path(kv_store: Option<&str>, base_dir: &Path, cfg_dir: &Path) -> Option<PathBuf> { match kv_store.map(str::trim).filter(|s| !s.is_empty()) { Some(raw) if raw.eq_ignore_ascii_case("memory") => None, Some(raw) => Some(resolve_relative_path(base_dir, raw)), None => Some(cfg_dir.join(".cordis").join("kv.postcard")) } }
   fn reg_sync<F: Fn(Context, Arc<ConfigValue>) -> Result<EffectOutput, CoreError> + Send + Sync + 'static>(map: &ComponentMap, name: &'static str, f: F) { map.register(name, CoreComponent::with_config::<ConfigValue, _>(f).with_name(name)); }
-  async fn arm_env_watchers(fs: &Fs, by_dir: HashMap<PathBuf, HashSet<String>>) -> (Vec<(Arc<Watcher>, Box<dyn FnOnce() + Send>)>, Option<mpsc::Receiver<()>>) { if by_dir.is_empty() { return (Vec::new(), None); } let ((tx, rx), mut handles) = (mpsc::channel::<()>(1), Vec::new()); for (dir, names) in by_dir { let Ok(url) = Url::from_directory_path(&dir) else { continue }; let filter = WatchFilter::Predicate(Arc::new(move |rel, is_dir| matches_env_watch_path(&names, rel, is_dir))); if let Ok(w) = fs.watch_async_with(url, WatchOptions { debounce_ms: Some(15), filter: Some(filter) }).await { let tx_c = tx.clone(); handles.push((w.clone(), w.on_change(move |_| _ = tx_c.try_send(())))); } } if handles.is_empty() { (Vec::new(), None) } else { (handles, Some(rx)) } }
+}
+async fn arm_env_watchers(fs: &Fs, by_dir: HashMap<PathBuf, HashSet<String>>) -> (Vec<(Arc<Watcher>, Box<dyn FnOnce() + Send>)>, Option<mpsc::Receiver<()>>) {
+  if by_dir.is_empty() {
+    return (Vec::new(), None);
+  }
+  let ((tx, rx), mut handles) = (mpsc::channel::<()>(1), Vec::new());
+  for (dir, names) in by_dir {
+    let Ok(url) = Url::from_directory_path(&dir) else { continue };
+    let filter = WatchFilter::Predicate(Arc::new(move |rel, is_dir| matches_env_watch_path(&names, rel, is_dir)));
+    if let Ok(w) = fs.watch_async_with(url, WatchOptions { debounce_ms: Some(15), filter: Some(filter) }).await {
+      let tx_c = tx.clone();
+      handles.push((w.clone(), w.on_change(move |_| _ = tx_c.try_send(()))));
+    }
+  }
+  if handles.is_empty() { (Vec::new(), None) } else { (handles, Some(rx)) }
 }
 fn register_wasm_rpc_bridges(
   ctx: &Context, logger: &Logger, env_allow: &[String], variables_entries: &[(String, String)], initial_env: Option<Arc<BTreeMap<String, String>>>, allow_loopback_http: bool,

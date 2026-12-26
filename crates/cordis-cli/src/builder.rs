@@ -27,19 +27,91 @@ use std::{
 use tokio::{io::AsyncReadExt, sync::Semaphore};
 pub(crate) type BuildResult<T> = std::result::Result<T, BuildError>;
 pub const DEFAULT_BUILD_CMD_TIMEOUT: Duration = Duration::from_secs(600);
-fns! {
-  fn read_stream_bounded_sync<R: Read>(mut reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>> { let mut out = Vec::new(); std::io::copy(&mut reader.by_ref().take(max_bytes as u64), &mut out)?; std::io::copy(&mut reader, &mut std::io::sink())?; Ok(out) }
-  async fn read_stream_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>> { let mut out = Vec::new(); tokio::io::copy(&mut (&mut reader).take(max_bytes as u64), &mut out).await?; tokio::io::copy(&mut reader, &mut tokio::io::sink()).await?; Ok(out) }
-  pub fn resolve_plugin_toolchain(cfg: Option<PluginToolchain>, dir: &Path) -> BuildResult<PluginToolchain> { match cfg { Some(PluginToolchain::Auto) | None => detect_plugin_toolchain(dir).ok_or_else(|| bmsg(format!("unable to auto-detect plugin toolchain in `{}`; specify `toolchain: rust` or configure an explicit `build: [...]` command in cordis.yml", dir.display()))), Some(tc) => Ok(tc) } }
-  pub fn preset_build_steps(tc: PluginToolchain, target: &str, release: bool) -> Vec<Vec<String>> { match tc { PluginToolchain::Auto | PluginToolchain::Rust => { let mut step = vec!["cargo".to_owned(), "build".to_owned(), "--target".to_owned(), target.to_owned()]; release.then(|| step.push("--release".to_owned())); vec![step] } } }
-  pub fn preset_required_binaries(tc: PluginToolchain) -> Vec<String> { let mut bins = Vec::new(); preset_build_steps(tc, "wasm32-wasip2", false).into_iter().filter_map(|s| s.into_iter().next()).for_each(|p| _ = (!bins.contains(&p)).then(|| bins.push(p))); bins }
-  pub async fn build_single_plugin_with_signing_and_env(spec: &ResolvedPluginBuild, cli_key: Option<Arc<MlDsa65SecretKey>>, env_map: Option<&BTreeMap<String, String>>) -> BuildResult<PluginBuildSuccess> { build_single_plugin_with_timeout(spec, cli_key, env_map, DEFAULT_BUILD_CMD_TIMEOUT, MAX_CMD_OUTPUT_BYTES).await }
-  pub(crate) async fn build_plugin_for_doctor_async(base: &Path, cfg: &PluginBuildConfig, target: Option<&str>, env_map: &BTreeMap<String, String>) -> Result<String, String> { let opts = BuildRunOptions { target: target.unwrap_or(DEFAULT_WASM_BUILD_TARGET).to_owned(), ..Default::default() }; let spec = resolve_plugin_builds(base, std::slice::from_ref(cfg), &opts).map_err(|e| e.to_string())?.into_iter().next().ok_or_else(|| "no plugin build spec resolved".to_owned())?; let step_env = (!spec.uses_preset_build).then(|| env_map.clone()); let ok = build_single_plugin_with_signing_and_env(&spec, None, step_env.as_ref()).await.map_err(|e| e.to_string())?; Ok(format!("built {} -> {} ({} bytes{})", ok.id, ok.output_path.display(), ok.bytes, if ok.signed { ", signed" } else { "" })) }
-  fn resolve_cargo_target_root(spec: &ResolvedPluginBuild, env_map: Option<&BTreeMap<String, String>>) -> PathBuf { let raw = if spec.uses_preset_build { host_cargo_target_dir().map(PathBuf::from) } else { env_map.and_then(|m| m.get("CARGO_TARGET_DIR")).filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| host_cargo_target_dir().map(PathBuf::from)) }; raw.map(|p| resolve_relative_path(&spec.source_dir, p)).unwrap_or_else(|| spec.source_dir.join("target")) }
-  fn run_cargo_metadata(manifest_path: &Path) -> std::result::Result<CargoMetadata, String> { let cargo = std::env::var_os("CARGO").filter(|v| !v.is_empty()).unwrap_or_else(|| "cargo".into()); let mut cmd = std::process::Command::new(cargo); cmd.env_clear().envs(preset_build_host_env()).args(["metadata", "--no-deps", "--format-version", "1", "--manifest-path"]).arg(manifest_path); let (status, out_bytes, err_bytes) = run_command_bounded_sync(&mut cmd, "cargo metadata", CARGO_METADATA_TIMEOUT, MAX_CMD_OUTPUT_BYTES * 4).map_err(|e| e.to_string())?; ensure(status.success(), || format!("cargo metadata failed: {}", String::from_utf8_lossy(&err_bytes).trim()))?; serde_json::from_slice(&out_bytes).map_err(|e| format!("parse cargo metadata JSON: {e}")) }
-  pub(crate) fn try_source_watch_filter(tc: PluginToolchain, extra_ext: Vec<String>, extra_ignore: HashSet<String>, watch_ignore: &[String]) -> BuildResult<WatchFilter> { let m = (!watch_ignore.is_empty()).then(|| GlobMatcher::try_new(watch_ignore).map_err(|e| bctx("invalid watch_ignore glob", e))).transpose()?; Ok(WatchFilter::Predicate(Arc::new(move |rel: &str, is_dir: bool| if is_dir { allowed_watch_rel(rel, &extra_ignore, m.as_ref()).is_some() } else { matches_source_watch_path_with_filters(rel, tc, &extra_ext, &extra_ignore, m.as_ref()) }))) }
-  pub(crate) fn prepare_builds(path: &str, opts: &BuildRunOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)]) -> BuildResult<(Vec<ResolvedPluginBuild>, Option<Arc<MlDsa65SecretKey>>)> { let p = Path::new(path); let resolved = resolve_config_sync(p, env, env_prefix, config_overrides).map_err(bmsg)?; let specs = resolve_plugin_builds(parent_dir_or_dot(p), &extract_plugin_builds(&resolved.value)?, opts)?; let key = opts.sign_key.as_deref().map(|k| validate_secret_key_permissions(Path::new(k)).and_then(|_| load_secret_key(Path::new(k))).map(Arc::new)).transpose().map_err(bmsg)?; Ok((specs, key)) }
-  pub(crate) async fn load_env_async(path: &str, env_opts: &EnvLoadOptions, env_map: Option<&BTreeMap<String, String>>) -> BuildResult<CliEnvResult> { let (path, env_opts, env_map) = (path.to_owned(), env_opts.clone(), env_map.cloned()); crate::macros::blocking(move || load_cli_env_for_config(&path, &env_opts, env_map.as_ref()).map_err(|e| bctx("failed to load .env files", e)), |e| bctx("env load task failed", e)).await }
+fn read_stream_bounded_sync<R: Read>(mut reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+  let mut out = Vec::new();
+  std::io::copy(&mut reader.by_ref().take(max_bytes as u64), &mut out)?;
+  std::io::copy(&mut reader, &mut std::io::sink())?;
+  Ok(out)
+}
+async fn read_stream_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+  let mut out = Vec::new();
+  tokio::io::copy(&mut (&mut reader).take(max_bytes as u64), &mut out).await?;
+  tokio::io::copy(&mut reader, &mut tokio::io::sink()).await?;
+  Ok(out)
+}
+pub fn resolve_plugin_toolchain(cfg: Option<PluginToolchain>, dir: &Path) -> BuildResult<PluginToolchain> {
+  match cfg {
+    Some(PluginToolchain::Auto) | None => detect_plugin_toolchain(dir)
+      .ok_or_else(|| bmsg(format!("unable to auto-detect plugin toolchain in `{}`; specify `toolchain: rust` or configure an explicit `build: [...]` command in cordis.yml", dir.display()))),
+    Some(tc) => Ok(tc),
+  }
+}
+pub fn preset_build_steps(tc: PluginToolchain, target: &str, release: bool) -> Vec<Vec<String>> {
+  match tc {
+    PluginToolchain::Auto | PluginToolchain::Rust => {
+      let mut step = vec!["cargo".to_owned(), "build".to_owned(), "--target".to_owned(), target.to_owned()];
+      if release {
+        step.push("--release".to_owned());
+      }
+      vec![step]
+    }
+  }
+}
+pub fn preset_required_binaries(tc: PluginToolchain) -> Vec<String> {
+  let mut bins = Vec::new();
+  for p in preset_build_steps(tc, "wasm32-wasip2", false).into_iter().filter_map(|s| s.into_iter().next()) {
+    if !bins.contains(&p) {
+      bins.push(p);
+    }
+  }
+  bins
+}
+pub async fn build_single_plugin_with_signing_and_env(
+  spec: &ResolvedPluginBuild, cli_key: Option<Arc<MlDsa65SecretKey>>, env_map: Option<&BTreeMap<String, String>>,
+) -> BuildResult<PluginBuildSuccess> {
+  build_single_plugin_with_timeout(spec, cli_key, env_map, DEFAULT_BUILD_CMD_TIMEOUT, MAX_CMD_OUTPUT_BYTES).await
+}
+pub(crate) async fn build_plugin_for_doctor_async(base: &Path, cfg: &PluginBuildConfig, target: Option<&str>, env_map: &BTreeMap<String, String>) -> Result<String, String> {
+  let opts = BuildRunOptions { target: target.unwrap_or(DEFAULT_WASM_BUILD_TARGET).to_owned(), ..Default::default() };
+  let spec = resolve_plugin_builds(base, std::slice::from_ref(cfg), &opts).map_err(|e| e.to_string())?.into_iter().next().ok_or_else(|| "no plugin build spec resolved".to_owned())?;
+  let step_env = (!spec.uses_preset_build).then(|| env_map.clone());
+  let ok = build_single_plugin_with_signing_and_env(&spec, None, step_env.as_ref()).await.map_err(|e| e.to_string())?;
+  Ok(format!("built {} -> {} ({} bytes{})", ok.id, ok.output_path.display(), ok.bytes, if ok.signed { ", signed" } else { "" }))
+}
+fn resolve_cargo_target_root(spec: &ResolvedPluginBuild, env_map: Option<&BTreeMap<String, String>>) -> PathBuf {
+  let raw = if spec.uses_preset_build {
+    host_cargo_target_dir().map(PathBuf::from)
+  } else {
+    env_map.and_then(|m| m.get("CARGO_TARGET_DIR")).filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| host_cargo_target_dir().map(PathBuf::from))
+  };
+  raw.map(|p| resolve_relative_path(&spec.source_dir, p)).unwrap_or_else(|| spec.source_dir.join("target"))
+}
+fn run_cargo_metadata(manifest_path: &Path) -> std::result::Result<CargoMetadata, String> {
+  let cargo = std::env::var_os("CARGO").filter(|v| !v.is_empty()).unwrap_or_else(|| "cargo".into());
+  let mut cmd = std::process::Command::new(cargo);
+  cmd.env_clear().envs(preset_build_host_env()).args(["metadata", "--no-deps", "--format-version", "1", "--manifest-path"]).arg(manifest_path);
+  let (status, out_bytes, err_bytes) = run_command_bounded_sync(&mut cmd, "cargo metadata", CARGO_METADATA_TIMEOUT, MAX_CMD_OUTPUT_BYTES * 4).map_err(|e| e.to_string())?;
+  ensure(status.success(), || format!("cargo metadata failed: {}", String::from_utf8_lossy(&err_bytes).trim()))?;
+  serde_json::from_slice(&out_bytes).map_err(|e| format!("parse cargo metadata JSON: {e}"))
+}
+pub(crate) fn try_source_watch_filter(tc: PluginToolchain, extra_ext: Vec<String>, extra_ignore: HashSet<String>, watch_ignore: &[String]) -> BuildResult<WatchFilter> {
+  let m = (!watch_ignore.is_empty()).then(|| GlobMatcher::try_new(watch_ignore).map_err(|e| bctx("invalid watch_ignore glob", e))).transpose()?;
+  Ok(WatchFilter::Predicate(Arc::new(move |rel: &str, is_dir: bool| {
+    if is_dir { allowed_watch_rel(rel, &extra_ignore, m.as_ref()).is_some() } else { matches_source_watch_path_with_filters(rel, tc, &extra_ext, &extra_ignore, m.as_ref()) }
+  })))
+}
+pub(crate) fn prepare_builds(
+  path: &str, opts: &BuildRunOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)],
+) -> BuildResult<(Vec<ResolvedPluginBuild>, Option<Arc<MlDsa65SecretKey>>)> {
+  let p = Path::new(path);
+  let resolved = resolve_config_sync(p, env, env_prefix, config_overrides).map_err(bmsg)?;
+  let specs = resolve_plugin_builds(parent_dir_or_dot(p), &extract_plugin_builds(&resolved.value)?, opts)?;
+  let key = opts.sign_key.as_deref().map(|k| validate_secret_key_permissions(Path::new(k)).and_then(|_| load_secret_key(Path::new(k))).map(Arc::new)).transpose().map_err(bmsg)?;
+  Ok((specs, key))
+}
+pub(crate) async fn load_env_async(path: &str, env_opts: &EnvLoadOptions, env_map: Option<&BTreeMap<String, String>>) -> BuildResult<CliEnvResult> {
+  let (path, env_opts, env_map) = (path.to_owned(), env_opts.clone(), env_map.cloned());
+  crate::macros::blocking(move || load_cli_env_for_config(&path, &env_opts, env_map.as_ref()).map_err(|e| bctx("failed to load .env files", e)), |e| bctx("env load task failed", e)).await
 }
 #[doc(hidden)]
 pub fn run_command_bounded_sync(cmd: &mut std::process::Command, prog: &str, timeout: Duration, max_output_bytes: usize) -> BuildResult<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
@@ -113,9 +185,15 @@ pub_structs! {
   #[derive(Debug, Clone, Default)] pub struct BuildSummary { outcomes: Vec<PluginBuildOutcome> }
   #[derive(Default)] pub struct BuildExec<'a> { cli_env: Option<&'a CliEnvResult>, process_env: Option<&'a BTreeMap<String, String>>, output: CliOutputOptions }
 }
-fns! {
-  impl ResolvedPluginBuild { pub fn command_steps(&self) -> &[Vec<String>] { &self.command_steps } }
-  impl BuildSummary { pub fn all_succeeded(&self) -> bool { self.outcomes.iter().all(|o| matches!(o, PluginBuildOutcome::Success(_))) } }
+impl ResolvedPluginBuild {
+  pub fn command_steps(&self) -> &[Vec<String>] {
+    &self.command_steps
+  }
+}
+impl BuildSummary {
+  pub fn all_succeeded(&self) -> bool {
+    self.outcomes.iter().all(|o| matches!(o, PluginBuildOutcome::Success(_)))
+  }
 }
 priv_structs! {
   #[derive(serde::Deserialize)] struct CargoMetadata { packages: Vec<CargoMetaPackage>, workspace_root: PathBuf }
@@ -723,7 +801,11 @@ pub(crate) async fn prepare_builds_async(
 }
 pub fn collect_build_trust_keys(cli_key: Option<&MlDsa65SecretKey>, specs: &[ResolvedPluginBuild]) -> BuildResult<Vec<MlDsa65PublicKey>> {
   let (mut keys, mut seen_ids, mut seen_paths) = (Vec::new(), HashSet::<Blake3Hash>::new(), HashSet::<PathBuf>::new());
-  let mut push_unique = |pk: MlDsa65PublicKey| _ = seen_ids.insert(pk.key_id()).then(|| keys.push(pk));
+  let mut push_unique = |pk: MlDsa65PublicKey| {
+    if seen_ids.insert(pk.key_id()) {
+      keys.push(pk);
+    }
+  };
   cli_key.into_iter().for_each(|sk| push_unique(sk.public_key()));
   for p in specs.iter().filter_map(|s| s.sign_key_path.as_ref()) {
     if seen_paths.insert(p.clone()) {
