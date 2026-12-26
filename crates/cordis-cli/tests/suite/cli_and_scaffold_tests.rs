@@ -1964,3 +1964,21 @@ fn build_watch_run_rejects_json_and_lean_json_fails_fast() {
     }
   }
 }
+
+#[test]
+fn log_level_accepts_per_target_directives_and_rejects_malformed_directives() {
+  for good in ["info,http=debug", "warn,cordis::http=trace,cordis::fs=off", "http=error"] {
+    match parse_args(&sv(&["run", "--log-level", good]), WorkerConfig::default()).unwrap_or_else(|e| panic!("valid directive `{good}` failed: {e}")) {
+      CliAction::Run(o) => assert_eq!(o.config.log_level.as_deref(), Some(good)),
+      other => panic!("expected Run for `{good}`, got {other:?}"),
+    }
+    match parse_args(&sv(&["info", "--log-level", good]), WorkerConfig::default()).unwrap_or_else(|e| panic!("valid info directive `{good}` failed: {e}")) {
+      CliAction::Info(o) => assert_eq!(o.log_level.as_deref(), Some(good)),
+      other => panic!("expected Info for `{good}`, got {other:?}"),
+    }
+  }
+  for bad in ["http=bogus", "info,http=nope", "=debug", "http="] {
+    let err = parse_args(&sv(&["run", "--log-level", bad]), WorkerConfig::default()).expect_err("invalid directive must fail").to_string();
+    assert!(err.contains("invalid log level"), "for `{bad}` got: {err}");
+  }
+}

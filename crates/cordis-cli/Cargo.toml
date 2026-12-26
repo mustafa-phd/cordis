@@ -33,7 +33,7 @@ http = ["runtime", "dep:cordis-http", "cordis-package-wasm/bridge-http", "cordis
 timer = ["runtime", "dep:cordis-timer", "cordis-package-wasm/bridge-timer"]
 ssr = ["runtime", "dep:cordis-ssr", "cordis-package-wasm/bridge-ssr"]
 template = ["runtime", "dep:cordis-template", "ssr", "cordis-package-wasm/bridge-template"]
-hmr = ["runtime", "dep:cordis-server", "cordis-package-wasm/bridge-server"]
+hmr = ["runtime", "dep:cordis-server", "dep:serde_json", "cordis-package-wasm/bridge-server"]
 
 [[bin]]
 name = "cordis"

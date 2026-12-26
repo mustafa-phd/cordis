@@ -4970,6 +4970,8 @@ async fn signed_wasm_plugin_with_wasi_none_cannot_bypass_cli_dir_ceiling() {
 
   let build_fs_probe_wasm = |label: &str| -> Vec<u8> {
     let label_len = label.len();
+    let mem_mod = crate::common::common_wat::mem_mod_wat(2, 8192, "");
+    let guest_lifts = crate::common::common_wat::GUEST_LIFTS_AND_EXPORT_WAT;
     wat::parse_str(format!(
       r#"(component
   (import "wasi:filesystem/types@0.2.0" (instance $ft
@@ -5004,15 +5006,7 @@ async fn signed_wasm_plugin_with_wasi_none_cannot_bypass_cli_dir_ceiling() {
     (export "level" (type $lvl (eq $lvl')))
     (export "log" (func (param "level" $lvl) (param "context" string) (param "message" string)))
   ))
-  (core module $mem_mod
-    (memory (export "memory") 2)
-    (global $bump (mut i32) (i32.const 8192))
-    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
-      (local $p i32) (local.set $p (global.get $bump))
-      (global.set $bump (i32.add (local.get $p) (local.get 3))) (local.get $p)))
-  (core instance $mem_inst (instantiate $mem_mod))
-  (alias core export $mem_inst "memory" (core memory $memory))
-  (alias core export $mem_inst "realloc" (core func $realloc))
+  {mem_mod}
   (alias export $fp "get-directories" (func $get_dirs))
   (alias export $ft "[method]descriptor.open-at" (func $open_at))
   (alias export $log "log" (func $wasi_log))
@@ -5056,16 +5050,7 @@ async fn signed_wasm_plugin_with_wasi_none_cannot_bypass_cli_dir_ceiling() {
   (core instance $impl_inst (instantiate $m (with "env" (instance
     (export "memory" (memory $memory)) (export "get_dirs" (func $c_get_dirs))
     (export "open_at" (func $c_open_at)) (export "log" (func $c_log))))))
-  (alias core export $impl_inst "apply" (core func $c_apply))
-  (alias core export $impl_inst "on-event" (core func $c_on_event))
-  (alias core export $impl_inst "on-call" (core func $c_on_call))
-  (alias core export $impl_inst "dispose" (core func $c_dispose))
-  (func $f_apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $c_apply) (memory $memory) (realloc $realloc)))
-  (func $f_on_event (param "event" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $c_on_event) (memory $memory) (realloc $realloc)))
-  (func $f_on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $c_on_call) (memory $memory) (realloc $realloc)))
-  (func $f_dispose (canon lift (core func $c_dispose)))
-  (instance $guest (export "apply" (func $f_apply)) (export "on-event" (func $f_on_event)) (export "on-call" (func $f_on_call)) (export "dispose" (func $f_dispose)))
-  (export "cordis:plugin/guest@1.0.0" (instance $guest))
+  {guest_lifts}
 )"#
     ))
     .expect("compile fs probe wat")
@@ -5164,4 +5149,54 @@ async fn signed_wasm_plugin_with_wasi_none_cannot_bypass_cli_dir_ceiling() {
   assert!(logs_ro.iter().any(|l| l.contains("[explicit-rw] opened-ro")), "signed explicit-rw should be downgraded to ro: {logs_ro:?}");
   assert!(logs_ro.iter().any(|l| l.contains("downgraded to read-only")), "missing downgrade warning: {logs_ro:?}");
   rt_ro.shutdown().await;
+}
+
+#[tokio::test]
+async fn nested_groups_same_plugin_id_and_wasm_path_keep_distinct_manifests() {
+  let ws = TestProject::new("nested-group-preval-scope");
+  ws.write_file("shared.wasm", minimal_component_wasm());
+  ws.write_file(
+    "cordis.yml",
+    r#"
+- id: group_a
+  name: "@cordisjs/group"
+  config:
+    - id: shared
+      name: ./shared.wasm
+      events:
+        - evt:alpha
+      config_schema:
+        strict: true
+        fields:
+          alpha_key:
+            type: string
+            required: true
+      config:
+        alpha_key: "ok-a"
+- id: group_b
+  name: "@cordisjs/group"
+  config:
+    - id: shared
+      name: ./shared.wasm
+      events:
+        - evt:beta
+      config_schema:
+        strict: true
+        fields:
+          beta_key:
+            type: integer
+            required: true
+      config:
+        beta_key: 42
+"#,
+  );
+
+  let ctx = Context::new();
+  let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Minimal).expect("loader").with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_module_root(ws.path());
+  let (fs, _mount) = ws.local_fs();
+  let inc = Include::start_with_wasm_loader(ctx, fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new(), loader)
+    .await
+    .expect("two nested groups sharing plugin id and wasm path with distinct schemas/events must boot without PrevalidatedWasmMap collision");
+  inc.settle().await.expect("settle nested groups");
+  inc.dispose().await.expect("dispose");
 }

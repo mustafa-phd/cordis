@@ -61,42 +61,47 @@ fn match_brace(b: &[u8], open: usize, esc_bs: bool, bmap: &mut Option<FxHashMap<
   if let Some(map) = bmap.as_ref() {
     return map.get(&open).copied();
   }
-  let (mut depth, mut j) = (1usize, open + 2);
-  while j < b.len() {
-    match b[j] {
-      b'\\' if esc_bs && j + 1 < b.len() => j += 2,
-      b'$' if b.get(j + 1) == Some(&b'{') => {
-        depth += 1;
-        j += 2;
-      }
-      b'}' => {
-        depth -= 1;
-        if depth == 0 {
-          return Some(j);
+  fn scan(b: &[u8], mut idx: usize, esc_bs: bool, mut on_tok: impl FnMut(usize, bool) -> bool) -> Option<usize> {
+    while idx < b.len() {
+      match b[idx] {
+        b'\\' if esc_bs && idx + 1 < b.len() => idx += 2,
+        b'$' if b.get(idx + 1) == Some(&b'{') => {
+          on_tok(idx, true);
+          idx += 2;
         }
-        j += 1;
+        b'}' => {
+          if on_tok(idx, false) {
+            return Some(idx);
+          }
+          idx += 1;
+        }
+        _ => idx += 1,
       }
-      _ => j += 1,
     }
+    None
+  }
+  let mut depth = 1usize;
+  if let Some(close) = scan(b, open + 2, esc_bs, |_, is_open| {
+    if is_open {
+      depth += 1;
+      false
+    } else {
+      depth -= 1;
+      depth == 0
+    }
+  }) {
+    return Some(close);
   }
   // Unclosed `${` — build full map once to keep malformed inputs O(N).
-  let (mut st, mut map, mut k) = (vec![open], FxHashMap::default(), open + 2);
-  while k < b.len() {
-    match b[k] {
-      b'\\' if esc_bs && k + 1 < b.len() => k += 2,
-      b'$' if b.get(k + 1) == Some(&b'{') => {
-        st.push(k);
-        k += 2;
-      }
-      b'}' => {
-        if let Some(o) = st.pop() {
-          map.insert(o, k);
-        }
-        k += 1;
-      }
-      _ => k += 1,
+  let (mut st, mut map) = (vec![open], FxHashMap::default());
+  scan(b, open + 2, esc_bs, |pos, is_open| {
+    if is_open {
+      st.push(pos);
+    } else if let Some(o) = st.pop() {
+      map.insert(o, pos);
     }
-  }
+    false
+  });
   *bmap = Some(map);
   None
 }
