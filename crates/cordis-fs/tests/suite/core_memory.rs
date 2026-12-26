@@ -1,4 +1,4 @@
-use crate::common::watch_rx;
+use crate::common::{recv_timeout, watch_rx};
 use cordis_fs::{
   CompiledWatchFilter, CopyOptions, Fs, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, GlobMatcher, WalkOptions, WatchEvent, WatchEventKind, WatchFilter, WatchOptions, Watcher, assert_location,
   is_temporary_file, is_url, resolve_path,
@@ -170,7 +170,7 @@ async fn watcher_lifecycle_hooks_and_overflow() {
   }
   assert_eq!(change_hits.load(Ordering::SeqCst), 4);
   for i in 0..4 {
-    let ev = rx.recv().await.unwrap();
+    let ev = recv_timeout(&mut rx).await;
     assert!(ev.url.as_str().ends_with(&format!("f{i}.txt")));
   }
 
@@ -244,7 +244,7 @@ async fn memory_fs_crud_versions_symlinks_quotas_mounts_and_watch() {
   let watcher = fs.watch("memory:///proj/src/").unwrap();
   let (mut wrx, _unsub) = watch_rx(&watcher);
   fs.write_file("memory:///proj/src/watched.txt", "hi").await.unwrap();
-  let ev = wrx.recv().await.unwrap();
+  let ev = recv_timeout(&mut wrx).await;
   assert_eq!(ev.kind, WatchEventKind::Create);
   assert!(ev.url.as_str().ends_with("/watched.txt"));
   watcher.dispose();
@@ -446,7 +446,7 @@ async fn mount_prefix_matching_and_memory_dir_rename_watch_and_depth() {
   assert!(!fs.exists("memory:///app/sub").await.unwrap());
   let mut events = Vec::new();
   for _ in 0..8 {
-    events.push(rx.recv().await.unwrap());
+    events.push(recv_timeout(&mut rx).await);
   }
   assert!(events.iter().any(|e| e.kind == WatchEventKind::Remove && e.url.as_str().ends_with("/sub/inner/b.txt")));
   assert!(events.iter().any(|e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/moved/inner/b.txt")));
@@ -585,19 +585,19 @@ async fn memory_fs_mkdir_through_symlink_emits_resolved_watch_url() {
 
   // Non-recursive mkdir through a symlink must emit canonical URL inside watched root.
   fs.mkdir("memory:///links/to_target/sub1").await.unwrap();
-  let ev1 = rx.recv().await.unwrap();
+  let ev1 = recv_timeout(&mut rx).await;
   assert_eq!(ev1.kind, WatchEventKind::CreateDir);
   assert_eq!(ev1.url.as_str(), "memory:///real/target/sub1/");
 
   // Recursive mkdir through chained relative symlinks must emit final canonical URL.
   fs.mkdir_all("memory:///links/nested/chain/a/b/c").await.unwrap();
-  let ev2 = rx.recv().await.unwrap();
+  let ev2 = recv_timeout(&mut rx).await;
   assert_eq!(ev2.kind, WatchEventKind::CreateDir);
   assert_eq!(ev2.url.as_str(), "memory:///real/target/a/b/c/");
 
   // Direct mkdir without symlinks preserves direct URL.
   fs.mkdir("memory:///real/target/direct").await.unwrap();
-  let ev3 = rx.recv().await.unwrap();
+  let ev3 = recv_timeout(&mut rx).await;
   assert_eq!(ev3.kind, WatchEventKind::CreateDir);
   assert_eq!(ev3.url.as_str(), "memory:///real/target/direct/");
 
@@ -1063,8 +1063,8 @@ async fn memory_fs_prefix_scoped_watcher_fanout_and_dead_pruning() {
   w_dead.dispose();
 
   fs.write_file("memory:///alpha/sub/a.txt", "hello").await.unwrap();
-  let ev_r = rx_root.recv().await.unwrap();
-  let ev_a = rx_alpha.recv().await.unwrap();
+  let ev_r = recv_timeout(&mut rx_root).await;
+  let ev_a = recv_timeout(&mut rx_alpha).await;
   assert_eq!(ev_r.kind, WatchEventKind::Create);
   assert_eq!(ev_r.url.as_str(), "memory:///alpha/sub/a.txt");
   assert_eq!(ev_a, ev_r);
@@ -1073,8 +1073,8 @@ async fn memory_fs_prefix_scoped_watcher_fanout_and_dead_pruning() {
   fs.remove_all("memory:///alpha/sub").await.unwrap();
   let mut alpha_evs = Vec::new();
   for _ in 0..2 {
-    alpha_evs.push(rx_alpha.recv().await.unwrap());
-    let _ = rx_root.recv().await.unwrap();
+    alpha_evs.push(recv_timeout(&mut rx_alpha).await);
+    let _ = recv_timeout(&mut rx_root).await;
   }
   assert!(alpha_evs.iter().any(|e| e.kind == WatchEventKind::Remove && e.url.as_str() == "memory:///alpha/sub/a.txt"));
   assert!(alpha_evs.iter().any(|e| e.kind == WatchEventKind::RemoveDir && e.url.as_str() == "memory:///alpha/sub/"));
@@ -1893,4 +1893,172 @@ async fn custom_provider_without_open_returns_not_supported() {
   let _g = fs.mount("noop:", Arc::new(NoOpenProvider)).unwrap();
   let err = fs.open("noop:///a.txt", OpenOptions::new().read(true)).await.unwrap_err();
   assert_eq!(err.code, FsErrorCode::NotSupported);
+}
+
+#[test]
+fn glob_bounds_malformed_and_mid_segment_globstar() {
+  // Unclosed brace nesting must hit MAX_BRACE_DEPTH and fail with InvalidPath.
+  let unclosed_deep = "{".repeat(17);
+  assert_eq!(GlobMatcher::try_new([unclosed_deep]).unwrap_err().code, FsErrorCode::InvalidPath);
+
+  // Multiplicative brace expansion cap (MAX_EXPANDED = 4096): 13 groups of 2 => 8192 > 4096 must fail with InvalidPath.
+  let multi = "{a,b}".repeat(13);
+  assert_eq!(GlobMatcher::try_new([multi]).unwrap_err().code, FsErrorCode::InvalidPath);
+  // 6 groups of 2 => 64 expansions is well under the cap and allowed.
+  let under_cap = "{a,b}".repeat(6);
+  assert!(GlobMatcher::try_new([under_cap]).is_ok());
+  // Nested multiplicative expansion exceeding 4096 (6^5 = 7776) must fail.
+  let nested = "{a,b,{c,d,{e,f}}}".repeat(5);
+  assert_eq!(GlobMatcher::try_new([nested]).unwrap_err().code, FsErrorCode::InvalidPath);
+
+  // Malformed glob syntax must fail with InvalidPath instead of being silently ignored.
+  for bad in ["[abc", "{a,b"] {
+    assert_eq!(GlobMatcher::try_new([bad]).unwrap_err().code, FsErrorCode::InvalidPath, "expected InvalidPath for {bad:?}");
+  }
+
+  // Mid-segment `**/` must require a literal `/` separator before the suffix.
+  let m1 = GlobMatcher::try_new(["a**/*.rs"]).unwrap();
+  assert!(!m1.is_match("a.rs"));
+  assert!(!m1.is_match("ab.rs"));
+  assert!(m1.is_match("a/x.rs"));
+  assert!(m1.is_match("a/x/y.rs"));
+  assert!(m1.is_match("ab/x.rs"));
+  assert!(m1.is_match("ab/x/y.rs"));
+
+  let m2 = GlobMatcher::try_new(["a**/b.rs"]).unwrap();
+  assert!(!m2.is_match("ab.rs"));
+  assert!(!m2.is_match("a.rs"));
+  assert!(!m2.is_match("b.rs"));
+  assert!(m2.is_match("a/b.rs"));
+  assert!(m2.is_match("a/x/b.rs"));
+  assert!(m2.is_match("ab/b.rs"));
+  assert!(m2.is_match("ab/x/b.rs"));
+
+  // Separated `**/` and leading `**/` still match both zero and multiple intermediate segments.
+  let m3 = GlobMatcher::try_new(["src/**/*.rs"]).unwrap();
+  assert!(m3.is_match("src/a.rs"));
+  assert!(m3.is_match("src/x/a.rs"));
+  assert!(!m3.is_match("src.rs"));
+  assert!(!m3.is_match("src2/a.rs"));
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn memory_file_handle_posix_inode_parity_and_multi_root() {
+  use cordis_fs::{OpenOptions, WatchEventKind};
+
+  let mem = Arc::new(MemoryFs::with_max_file_bytes(128));
+  let fs = Fs::new();
+  let _g1 = fs.mount("memory:", Arc::clone(&mem) as _).unwrap();
+  let _g2 = fs.mount("mem2:", Arc::clone(&mem) as _).unwrap();
+
+  // Multi-root O(1) lookup across distinct authorities/schemes.
+  for i in 0..16 {
+    let url = format!("memory://root-{i}/file.txt");
+    fs.write_file(url.as_str(), format!("v{i}")).await.unwrap();
+  }
+  fs.write_file("mem2://other/file.txt", "alt").await.unwrap();
+  assert_eq!(fs.read_text("memory://root-0/file.txt").await.unwrap(), "v0");
+  assert_eq!(fs.read_text("memory://root-15/file.txt").await.unwrap(), "v15");
+  assert_eq!(fs.read_text("mem2://other/file.txt").await.unwrap(), "alt");
+  for i in 0..16 {
+    let url = format!("memory://root-{i}/file.txt");
+    fs.remove(url.as_str()).await.unwrap();
+  }
+  fs.remove("mem2://other/file.txt").await.unwrap();
+
+  fs.mkdir_all("memory:///posix").await.unwrap();
+
+  // 1. Unlink while open: handle keeps reading/writing/truncating/stating its unlinked inode.
+  let unlink_url = Url::parse("memory:///posix/unlinked.txt").unwrap();
+  fs.write_file(&unlink_url, "hello").await.unwrap();
+  let watcher = fs.watch("memory:///posix/").unwrap();
+  let (mut rx, _unsub) = watch_rx(&watcher);
+
+  let h = fs.open(&unlink_url, OpenOptions::new().read(true).write(true)).await.unwrap();
+  fs.remove(&unlink_url).await.unwrap();
+  let rem_ev = recv_timeout(&mut rx).await;
+  assert_eq!(rem_ev.kind, WatchEventKind::Remove);
+  assert!(!fs.exists(&unlink_url).await.unwrap());
+
+  assert_eq!(h.read_at(0, 16).await.unwrap(), b"hello");
+  assert_eq!(h.write_at(5, b"-world".to_vec()).await.unwrap(), 6);
+  assert_eq!(h.read_at(0, 32).await.unwrap(), b"hello-world");
+  assert_eq!(h.stat().await.unwrap().size, 11);
+  // Quota enforcement still applies to unlinked open inode.
+  assert_eq!(h.write_at(0, vec![b'x'; 200]).await.unwrap_err().code, FsErrorCode::PermissionDenied);
+  h.truncate(4).await.unwrap();
+  assert_eq!(h.read_at(0, 16).await.unwrap(), b"hell");
+  // Writing to an unlinked handle must not emit a Modify watch event for the removed path.
+  assert_eq!(rx.try_recv().unwrap_err(), tokio::sync::mpsc::error::TryRecvError::Empty);
+  h.close().await.unwrap();
+  watcher.dispose();
+
+  // 2. Rename while open: handle stays attached to the renamed inode.
+  let src_url = Url::parse("memory:///posix/orig.txt").unwrap();
+  let dst_url = Url::parse("memory:///posix/moved.txt").unwrap();
+  fs.write_file(&src_url, "orig").await.unwrap();
+  let hr = fs.open(&src_url, OpenOptions::new().read(true).write(true)).await.unwrap();
+  fs.rename(&src_url, &dst_url).await.unwrap();
+  hr.write_at(4, b"-ext".to_vec()).await.unwrap();
+  assert_eq!(fs.read_text(&dst_url).await.unwrap(), "orig-ext");
+  // Creating a new file at the old path is a distinct inode.
+  fs.write_file(&src_url, "fresh").await.unwrap();
+  assert_eq!(hr.read_at(0, 32).await.unwrap(), b"orig-ext");
+  hr.close().await.unwrap();
+
+  // 3. Atomic replacement while open: old handle retains old inode, path points to new inode.
+  let atom_url = Url::parse("memory:///posix/atomic.txt").unwrap();
+  fs.write_file(&atom_url, "v1").await.unwrap();
+  let ha = fs.open(&atom_url, OpenOptions::new().read(true)).await.unwrap();
+  fs.write_file_with(&atom_url, "v2-replaced", WriteOptions { atomic: true, ..Default::default() }).await.unwrap();
+  assert_eq!(ha.read_at(0, 32).await.unwrap(), b"v1");
+  assert_eq!(fs.read_text(&atom_url).await.unwrap(), "v2-replaced");
+  // Open-mode check still enforced on old inode.
+  assert_eq!(ha.write_at(0, b"nope".to_vec()).await.unwrap_err().code, FsErrorCode::PermissionDenied);
+  ha.close().await.unwrap();
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn walk_options_walkdir_parity_sort_and_inline_stat_on_memory_fs() {
+  let opts: WalkOptions = serde_json::from_str("{}").unwrap();
+  assert!(opts.sort);
+  assert!(!opts.same_file_system);
+  assert!(!opts.stat);
+
+  let fs = mounted_mem();
+  fs.mkdir_all("memory:///w/dir").await.unwrap();
+  fs.write_file("memory:///w/z.txt", "zzz").await.unwrap();
+  fs.write_file("memory:///w/a.txt", "a").await.unwrap();
+  fs.write_file("memory:///w/dir/b.txt", "bb").await.unwrap();
+  fs.symlink("a.txt", "memory:///w/link_a").await.unwrap();
+  fs.symlink("missing", "memory:///w/broken").await.unwrap();
+
+  let sorted: Vec<_> = fs.walk_with("memory:///w/", WalkOptions { sort: true, stat: true, follow_symlinks: true, ..Default::default() }).map(Result::unwrap).collect().await;
+  let rels: Vec<_> = sorted.iter().map(|e| e.relative_path.as_str()).collect();
+  assert_eq!(rels, vec!["a.txt", "broken", "dir", "link_a", "z.txt", "dir/b.txt"]);
+
+  for e in &sorted {
+    let st = e.stat.as_ref().expect("inline stat must be populated when stat=true");
+    assert_eq!(st.entry_type, e.entry_type);
+    if e.relative_path == "z.txt" {
+      assert_eq!(st.size, 3);
+    }
+    if e.relative_path == "link_a" {
+      assert_eq!(st.size, 1);
+    }
+    let json = serde_json::to_string(e).unwrap();
+    assert!(json.contains("\"stat\""));
+    let back: cordis_fs::WalkEntry = serde_json::from_str(&json).unwrap();
+    assert_eq!(&back, e);
+  }
+
+  // Without stat=true, stat is None and omitted from JSON.
+  let no_stat: Vec<_> = fs.walk_with("memory:///w/", WalkOptions { sort: false, stat: false, ..Default::default() }).map(Result::unwrap).collect().await;
+  assert!(no_stat.iter().all(|e| e.stat.is_none()));
+  assert!(!serde_json::to_string(&no_stat[0]).unwrap().contains("\"stat\""));
+  let mut unsorted_rels: Vec<_> = no_stat.iter().map(|e| e.relative_path.clone()).collect();
+  unsorted_rels.sort();
+  assert_eq!(unsorted_rels, vec!["a.txt", "broken", "dir", "dir/b.txt", "link_a", "z.txt"]);
 }

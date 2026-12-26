@@ -28,7 +28,7 @@ use std::{
   path::{Component, Path, PathBuf},
   sync::{
     Arc, RwLock,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, Ordering},
   },
 };
 use url::Url;
@@ -222,55 +222,92 @@ pub fn create_dir_all_leaf_nofollow(path: &Path, mode: Option<u32>) -> io::Resul
 
 const ROOT_CACHE_MAX: usize = 256;
 
-struct RootEntry {
+struct RootSlot {
+  key: Arc<Path>,
   dir: Arc<ConfinedDir>,
-  last_used: AtomicU64,
+  referenced: AtomicBool,
+}
+
+struct RootCacheInner {
+  index: FastHashMap<Arc<Path>, usize>,
+  slots: Vec<Option<RootSlot>>,
+  free: Vec<usize>,
+  hand: usize,
 }
 
 pub(super) struct RootCache {
-  entries: RwLock<FastHashMap<PathBuf, RootEntry>>,
-  clock: AtomicU64,
+  inner: RwLock<RootCacheInner>,
 }
 impl RootCache {
   pub(super) fn new() -> Self {
-    Self { entries: RwLock::new(FastHashMap::with_capacity_and_hasher(ROOT_CACHE_MAX, Default::default())), clock: AtomicU64::new(0) }
+    Self {
+      inner: RwLock::new(RootCacheInner { index: FastHashMap::with_capacity_and_hasher(ROOT_CACHE_MAX, Default::default()), slots: Vec::with_capacity(ROOT_CACHE_MAX), free: Vec::new(), hand: 0 }),
+    }
   }
   pub(super) fn len(&self) -> usize {
-    read(&self.entries).len()
+    read(&self.inner).index.len()
   }
   pub(super) fn get(&self, root: &Path) -> Option<Arc<ConfinedDir>> {
-    let guard = read(&self.entries);
-    let entry = guard.get(root)?;
-    let cur = self.clock.load(Ordering::Relaxed);
-    if entry.last_used.load(Ordering::Relaxed) != cur {
-      let next = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-      entry.last_used.store(next, Ordering::Relaxed);
+    let guard = read(&self.inner);
+    let &idx = guard.index.get(root)?;
+    let slot = guard.slots[idx].as_ref()?;
+    if !slot.referenced.load(Ordering::Relaxed) {
+      slot.referenced.store(true, Ordering::Relaxed);
     }
-    Some(Arc::clone(&entry.dir))
+    Some(Arc::clone(&slot.dir))
   }
   pub(super) fn insert(&self, root: PathBuf, dir: Arc<ConfinedDir>) {
-    let mut guard = write(&self.entries);
-    let tick = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-    if let Some(existing) = guard.get_mut(&root) {
-      existing.dir = dir;
-      existing.last_used.store(tick, Ordering::Relaxed);
+    let mut guard = write(&self.inner);
+    if let Some(&idx) = guard.index.get(root.as_path())
+      && let Some(slot) = guard.slots[idx].as_mut()
+    {
+      slot.dir = dir;
+      slot.referenced.store(false, Ordering::Relaxed);
       return;
     }
-    if guard.len() >= ROOT_CACHE_MAX
-      && let Some(evict_key) = guard.iter().min_by_key(|(_, e)| e.last_used.load(Ordering::Relaxed)).map(|(k, _)| k.clone())
-    {
-      guard.remove(&evict_key);
-    }
-    guard.insert(root, RootEntry { dir, last_used: AtomicU64::new(tick) });
+    let key: Arc<Path> = Arc::from(root.into_boxed_path());
+    let slot_idx = if let Some(idx) = guard.free.pop() {
+      guard.slots[idx] = Some(RootSlot { key: Arc::clone(&key), dir, referenced: AtomicBool::new(false) });
+      idx
+    } else if guard.slots.len() < ROOT_CACHE_MAX {
+      let idx = guard.slots.len();
+      guard.slots.push(Some(RootSlot { key: Arc::clone(&key), dir, referenced: AtomicBool::new(false) }));
+      idx
+    } else {
+      let n = guard.slots.len();
+      let mut hand = guard.hand % n;
+      loop {
+        if let Some(slot) = guard.slots[hand].as_ref() {
+          if slot.referenced.swap(false, Ordering::Relaxed) {
+            hand = (hand + 1) % n;
+            continue;
+          }
+          let old_key = Arc::clone(&slot.key);
+          guard.index.remove(&old_key);
+        }
+        guard.slots[hand] = Some(RootSlot { key: Arc::clone(&key), dir, referenced: AtomicBool::new(false) });
+        guard.hand = (hand + 1) % n;
+        break hand;
+      }
+    };
+    guard.index.insert(key, slot_idx);
   }
   pub(super) fn invalidate_if_same(&self, root: &Path, stale: &Arc<ConfinedDir>) {
-    let mut guard = write(&self.entries);
-    if guard.get(root).is_some_and(|e| Arc::ptr_eq(&e.dir, stale)) {
-      guard.remove(root);
+    let mut guard = write(&self.inner);
+    if let Some(&idx) = guard.index.get(root)
+      && guard.slots[idx].as_ref().is_some_and(|s| Arc::ptr_eq(&s.dir, stale))
+    {
+      guard.index.remove(root);
+      guard.slots[idx] = None;
+      guard.free.push(idx);
     }
   }
   pub(super) fn remove(&self, root: &Path) {
-    write(&self.entries).remove(root);
+    let mut guard = write(&self.inner);
+    if let Some(idx) = guard.index.remove(root) {
+      guard.slots[idx] = None;
+      guard.free.push(idx);
+    }
   }
 }
 

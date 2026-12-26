@@ -16,8 +16,8 @@ use url::Url;
 pub(crate) type FastHashMap<K, V> = cordis_core::FastMap<K, V>;
 pub(crate) type FastHashSet<T> = cordis_core::FastSet<T>;
 
-pub(crate) const ATOMIC_TEMP_ATTEMPTS: usize = 16;
-pub(crate) const ATOMIC_RENAME_RETRIES: usize = 10;
+const ATOMIC_TEMP_ATTEMPTS: usize = 16;
+const ATOMIC_RENAME_RETRIES: usize = 10;
 #[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
 pub(crate) const MAX_LINKS: usize = 40;
 const NAME_ENCODE_SET: &AsciiSet = &CONTROLS.remove(0x7F).add(b' ').add(b'%').add(b'?').add(b'#').add(b'\\');
@@ -30,26 +30,40 @@ macro_rules! impl_from {
 }
 pub(crate) use impl_from;
 
+pub(crate) fn with_stack_str<R>(parts: &[&str], f: impl FnOnce(&str) -> R) -> R {
+  let total: usize = parts.iter().map(|p| p.len()).sum();
+  if total <= 512 {
+    let mut buf = [0u8; 512];
+    let mut pos = 0;
+    for p in parts {
+      buf[pos..pos + p.len()].copy_from_slice(p.as_bytes());
+      pos += p.len();
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[..total]) {
+      return f(s);
+    }
+  }
+  let mut s = String::with_capacity(total);
+  for p in parts {
+    s.push_str(p);
+  }
+  f(&s)
+}
+pub(crate) fn clone_url_with_path(base: &Url, parts: &[&str]) -> Url {
+  let mut out = base.clone();
+  with_stack_str(parts, |p| out.set_path(p));
+  out
+}
 pub(crate) fn is_dir_url(u: &Url) -> bool {
   is_hierarchical(u) && u.path().ends_with('/')
 }
 pub(crate) fn ensure_trailing_slash(url: &mut Url) {
-  let path = url.path();
-  if !path.ends_with('/') {
-    let pb = path.as_bytes();
-    if pb.len() < 512 {
-      let mut buf = [0u8; 512];
-      buf[..pb.len()].copy_from_slice(pb);
-      buf[pb.len()] = b'/';
-      if let Ok(p) = std::str::from_utf8(&buf[..pb.len() + 1]) {
-        url.set_path(p);
-        return;
-      }
+  if !url.path().ends_with('/') {
+    if let Ok(mut segs) = url.path_segments_mut() {
+      segs.push("");
+    } else {
+      *url = clone_url_with_path(url, &[url.path(), "/"]);
     }
-    let mut p = String::with_capacity(pb.len() + 1);
-    p.push_str(path);
-    p.push('/');
-    url.set_path(&p);
   }
 }
 pub(crate) fn strip_trailing_slash(url: &Url) -> Url {
@@ -66,7 +80,7 @@ pub(crate) fn strip_to_dir(url: &mut Url) {
   url.set_fragment(None);
   ensure_trailing_slash(url);
 }
-pub(crate) fn rename_retry_delay_ms(attempt: usize) -> u64 {
+fn rename_retry_delay_ms(attempt: usize) -> u64 {
   20 * (attempt as u64 + 1)
 }
 #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
@@ -269,26 +283,6 @@ pub(crate) fn push_encoded_path(out: &mut String, s: &str) {
     }
   }
 }
-fn set_clean_rel_path(base: &Url, extra_len: usize, write_extra: impl FnOnce(&mut [u8]) -> usize) -> Option<Url> {
-  let bp = base.path().as_bytes();
-  let need_slash = !bp.ends_with(b"/");
-  let total = bp.len() + usize::from(need_slash) + extra_len;
-  if total <= 128 {
-    let mut buf = [0u8; 128];
-    buf[..bp.len()].copy_from_slice(bp);
-    let mut pos = bp.len();
-    if need_slash {
-      buf[pos] = b'/';
-      pos += 1;
-    }
-    pos += write_extra(&mut buf[pos..pos + extra_len]);
-    let p = std::str::from_utf8(&buf[..pos]).ok()?;
-    let mut out = base.clone();
-    out.set_path(p);
-    return Some(out);
-  }
-  None
-}
 #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
 pub(crate) fn join_rel_url(root: &Url, rel: &str) -> FsResult<Url> {
   if rel.is_empty() {
@@ -296,26 +290,7 @@ pub(crate) fn join_rel_url(root: &Url, rel: &str) -> FsResult<Url> {
   }
   let b = rel.as_bytes();
   if b.iter().all(|&c| !needs_name_encode(c) && (root.scheme() != "file" || c != b'|')) {
-    let base_path = root.path().trim_end_matches('/');
-    let total = base_path.len() + 1 + b.len();
-    if total <= 512 {
-      let mut buf = [0u8; 512];
-      buf[..base_path.len()].copy_from_slice(base_path.as_bytes());
-      buf[base_path.len()] = b'/';
-      buf[base_path.len() + 1..total].copy_from_slice(b);
-      if let Ok(p) = std::str::from_utf8(&buf[..total]) {
-        let mut out = root.clone();
-        out.set_path(p);
-        return Ok(out);
-      }
-    }
-    let mut p = String::with_capacity(total);
-    p.push_str(base_path);
-    p.push('/');
-    p.push_str(rel);
-    let mut out = root.clone();
-    out.set_path(&p);
-    return Ok(out);
+    return Ok(clone_url_with_path(root, &[root.path().trim_end_matches('/'), "/", rel]));
   }
   let mut cur = root.clone();
   for seg in rel.split('/') {
@@ -489,18 +464,8 @@ pub fn resolve_path(path: impl Into<PathInput>, base: Option<&Url>) -> FsResult<
       if let PathInput::Path(s) = &input
         && is_simple_rel_path(s, base)
       {
-        let sb = s.as_bytes();
-        if let Some(out) = set_clean_rel_path(base, sb.len(), |dst| {
-          dst.copy_from_slice(sb);
-          sb.len()
-        }) {
-          return Ok(out);
-        }
-        if let Some(out) = try_extend_segments(base, |segs| {
-          segs.extend(s.split('/'));
-        }) {
-          return Ok(out);
-        }
+        let sep = if base.path().ends_with('/') { "" } else { "/" };
+        return Ok(clone_url_with_path(base, &[base.path(), sep, s]));
       }
       if let PathInput::Segments(ns) = &input {
         let mut all_simple = !ns.is_empty() && base.query().is_none() && base.fragment().is_none();
@@ -664,17 +629,9 @@ fn fast_parent_prefix(url: &Url) -> Option<&str> {
 }
 fn join_sibling_url(url: &Url, fast_par: Option<&str>, name: &str) -> FsResult<Url> {
   if let Some(par) = fast_par
-    && par.len() + name.len() <= 512
+    && let Ok(u) = with_stack_str(&[par, name], Url::parse)
   {
-    let total = par.len() + name.len();
-    let mut buf = [0u8; 512];
-    buf[..par.len()].copy_from_slice(par.as_bytes());
-    buf[par.len()..total].copy_from_slice(name.as_bytes());
-    if let Ok(full) = std::str::from_utf8(&buf[..total])
-      && let Ok(u) = Url::parse(full)
-    {
-      return Ok(u);
-    }
+    return Ok(u);
   }
   url.join(name).map_err(|e| not_sup(url, format!("cannot stage beside {url}")).with_cause(e))
 }

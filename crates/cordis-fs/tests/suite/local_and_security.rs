@@ -1582,7 +1582,7 @@ async fn single_thread_tokio_local_io_offloads_without_stalling_async_tasks() {
   let ticks = Arc::new(AtomicUsize::new(0));
   let t_bg = Arc::clone(&ticks);
   let ticker = tokio::spawn(async move {
-    while rx.recv().await.is_some() {
+    while matches!(tokio::time::timeout(Duration::from_secs(10), rx.recv()).await, Ok(Some(()))) {
       t_bg.fetch_add(1, Ordering::Relaxed);
     }
   });
@@ -2488,5 +2488,94 @@ async fn local_file_handle_conformance_and_confinement_security() {
     let st = h.stat().await.unwrap();
     assert_eq!(st.mode.map(|m| m & 0o777), Some(0o600));
     h.close().await.unwrap();
+  }
+}
+
+#[tokio::test]
+async fn local_file_handle_read_at_virtual_procfs_and_growing_file() {
+  use cordis_fs::OpenOptions;
+
+  let dir = TestDir::new("fh-virtual-growing");
+  let fs = local_fs();
+
+  // Growing file: handle opened when file is 16 bytes reads full data after growth past 4 KiB.
+  let growing_url = dir.url("growing.bin");
+  dir.write("growing.bin", [b'A'; 16]);
+  let reader = fs.open(&growing_url, OpenOptions::new().read(true)).await.unwrap();
+  let extra = vec![b'B'; 8192];
+  fs.write_file_with(&growing_url, extra.clone(), WriteOptions { append: true, ..Default::default() }).await.unwrap();
+  let full = reader.read_at(0, 16384).await.unwrap();
+  assert_eq!(full.len(), 16 + 8192);
+  assert_eq!(&full[..16], &[b'A'; 16]);
+  assert_eq!(&full[16..], extra.as_slice());
+  reader.close().await.unwrap();
+
+  // Virtual zero-size procfs file on Linux with len > 4096 must not short-circuit empty.
+  #[cfg(target_os = "linux")]
+  {
+    let proc_url = url::Url::from_file_path("/proc/self/status").unwrap();
+    let ph = fs.open(&proc_url, OpenOptions::new().read(true)).await.unwrap();
+    assert_eq!(ph.stat().await.unwrap().size, 0);
+    let data = ph.read_at(0, 65536).await.unwrap();
+    assert!(!data.is_empty(), "read_at(0, 65536) on /proc/self/status must not return empty");
+    let text = String::from_utf8_lossy(&data);
+    assert!(text.contains("Pid:"), "expected Pid: header in /proc/self/status, got {text:?}");
+    let sliced = ph.read_at(4, 65536).await.unwrap();
+    assert!(!sliced.is_empty());
+    ph.close().await.unwrap();
+  }
+}
+
+#[tokio::test]
+async fn local_walk_sort_inline_stat_and_same_file_system() {
+  let dir = TestDir::new("walk-parity-opts");
+  dir.write("z.txt", "zzz");
+  dir.write("a.txt", "a");
+  dir.write("sub/b.txt", "bb");
+  #[cfg(unix)]
+  dir.symlink(dir.join("a.txt"), "link_a");
+
+  let root_url = dir.url("");
+  let fs = confined_local_fs(&root_url, FsPermissionSet::READ);
+
+  let sorted: Vec<_> = fs.walk_with(&root_url, WalkOptions { sort: true, stat: true, follow_symlinks: true, ..Default::default() }).map(Result::unwrap).collect().await;
+  for e in &sorted {
+    let st = e.stat.as_ref().expect("inline stat must be populated");
+    assert_eq!(st.entry_type, e.entry_type);
+    if e.relative_path == "z.txt" {
+      assert_eq!(st.size, 3);
+    }
+    if e.relative_path == "sub/b.txt" {
+      assert_eq!(st.size, 2);
+    }
+  }
+
+  let unsorted: Vec<_> = fs.walk_with(&root_url, WalkOptions { sort: false, stat: false, follow_symlinks: true, ..Default::default() }).map(Result::unwrap).collect().await;
+  assert!(unsorted.iter().all(|e| e.stat.is_none()));
+  let mut s_rels: Vec<_> = sorted.iter().map(|e| e.relative_path.clone()).collect();
+  let mut u_rels: Vec<_> = unsorted.iter().map(|e| e.relative_path.clone()).collect();
+  s_rels.sort();
+  u_rels.sort();
+  assert_eq!(s_rels, u_rels);
+
+  // Unix mount-boundary pruning via same_file_system on Linux (/proc is a separate filesystem).
+  #[cfg(target_os = "linux")]
+  {
+    use std::os::unix::fs::MetadataExt as _;
+    let temp_dev = std::fs::metadata(dir.path()).unwrap().dev();
+    if let Ok(proc_meta) = std::fs::metadata("/proc")
+      && proc_meta.dev() != temp_dev
+    {
+      dir.symlink("/proc", "proc_mount");
+      let unconf = local_fs();
+      let pruned: Vec<_> = unconf.walk_with(&root_url, WalkOptions { follow_symlinks: true, same_file_system: true, max_depth: Some(2), ..Default::default() }).map(Result::unwrap).collect().await;
+      assert!(pruned.iter().all(|e| !e.relative_path.starts_with("proc_mount/")), "same_file_system=true must not descend across mount boundary into /proc");
+      let crossed: Vec<_> = unconf
+        .walk_with(&root_url, WalkOptions { follow_symlinks: true, same_file_system: false, max_depth: Some(2), max_entries: Some(64), ..Default::default() })
+        .map(Result::unwrap)
+        .collect()
+        .await;
+      assert!(crossed.iter().any(|e| e.relative_path.starts_with("proc_mount/")), "same_file_system=false should descend into /proc");
+    }
   }
 }

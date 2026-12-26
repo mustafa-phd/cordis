@@ -6,7 +6,7 @@ mod walk;
 pub use file_ref::{FileRef, OpenedFile, WriteSource};
 pub use mount::MountGuard;
 #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
-pub(crate) use walk::{WalkCore, WalkFrame, WalkTask};
+pub(crate) use walk::{ResolvedSym, WalkCore, WalkFrame, WalkStep};
 
 use crate::{
   BoxFuture, ByteStream, CopyOptions, DirEntryStream, EntryType, FileTimes, FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, FsProvider, FsResult, MkdirOptions, OpContext, OpenOptions,

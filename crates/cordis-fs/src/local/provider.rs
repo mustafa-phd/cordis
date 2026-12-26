@@ -44,6 +44,10 @@ impl LocalFs {
   pub fn new() -> Self {
     Self::default()
   }
+  fn spawn_with<T: Send + 'static>(&self, ctx: &OpContext, f: impl FnOnce(OpContext, Arc<RootCache>) -> FsResult<T> + Send + 'static) -> BoxFuture<'static, FsResult<T>> {
+    let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
+    Box::pin(async move { spawn_fs(move || f(ctx, roots)).await })
+  }
   fn run<T: Send + 'static>(
     &self, url: Url, ctx: &OpContext, file_only: bool, f: impl FnOnce(PathBuf, bool, OpContext, Arc<RootCache>, Url) -> FsResult<T> + Send + 'static,
   ) -> BoxFuture<'static, FsResult<T>> {
@@ -129,16 +133,12 @@ impl FsProvider for LocalFs {
     Box::pin(async move { Some(fut.await) })
   }
   fn read_bytes(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<Vec<u8>>> {
-    let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
-    Box::pin(async move {
-      spawn_fs(move || {
-        let (p, t) = super::io_util::to_path_cow(&url)?;
-        assert_file(t, &url)?;
-        let e = super::io_util::to_entry(&p);
-        let (mut sf, meta) = open_local(&e, ctx.primary_root(), Some(&roots), &url, Op::Read, SafeOpenOptions::read_only(), None)?;
-        read_to_eof_std(&mut sf, meta.len(), &url)
-      })
-      .await
+    self.spawn_with(ctx, move |ctx, roots| {
+      let (p, t) = super::io_util::to_path_cow(&url)?;
+      assert_file(t, &url)?;
+      let e = super::io_util::to_entry(&p);
+      let (mut sf, meta) = open_local(&e, ctx.primary_root(), Some(&roots), &url, Op::Read, SafeOpenOptions::read_only(), None)?;
+      read_to_eof_std(&mut sf, meta.len(), &url)
     })
   }
   fn read(&self, url: Url, opts: ReadOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<ReadResult>> {
@@ -167,42 +167,40 @@ impl FsProvider for LocalFs {
     })
   }
   fn write_bytes(&self, url: Url, data: Vec<u8>, opts: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
-    let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
-    Box::pin(async move {
+    if opts.atomic
+      && let Err(e) = validate_write_opts(&opts, &url)
+    {
+      return Box::pin(std::future::ready(Err(e)));
+    }
+    self.spawn_with(ctx, move |ctx, roots| {
+      let (p, t) = super::io_util::to_path_cow(&url)?;
+      assert_file(t, &url)?;
       if opts.atomic {
-        validate_write_opts(&opts, &url)?;
+        let (gf, target) = open_atomic_temp(&p, ctx.primary_root(), Some(&roots), &url, &opts)?;
+        commit_atomic_temp(gf, &data, target, &url, &opts)?;
+        return Ok(WriteResult::default());
       }
-      spawn_fs(move || {
-        let (p, t) = super::io_util::to_path_cow(&url)?;
-        assert_file(t, &url)?;
-        if opts.atomic {
-          let (gf, target) = open_atomic_temp(&p, ctx.primary_root(), Some(&roots), &url, &opts)?;
-          return commit_atomic_temp(gf, &data, target, &url, &opts);
+      let (mut file, created, orig_len) = open_for_write(&p, ctx.primary_root(), Some(&roots), &url, &opts, false)?;
+      let res = (|| -> std::io::Result<()> {
+        if !data.is_empty() {
+          file.write_all(&data)?;
         }
-        let (mut file, created, orig_len) = open_for_write(&p, ctx.primary_root(), Some(&roots), &url, &opts, false)?;
-        let res = (|| -> std::io::Result<()> {
-          if !data.is_empty() {
-            file.write_all(&data)?;
-          }
-          if !opts.append && (data.len() as u64) < orig_len {
-            file.set_len(data.len() as u64)?;
-          }
-          if opts.sync {
-            file.sync_all()?;
-          }
-          Ok(())
-        })()
-        .map_err(|e| io_err(e, &url, Op::Mut));
-        if let Err(e) = res {
-          drop(file);
-          if let Some(di) = created {
-            unlink_if_inode(&p, ctx.primary_root(), Some(&roots), di, &url);
-          }
-          return Err(e);
+        if !opts.append && (data.len() as u64) < orig_len {
+          file.set_len(data.len() as u64)?;
+        }
+        if opts.sync {
+          file.sync_all()?;
         }
         Ok(())
-      })
-      .await?;
+      })()
+      .map_err(|e| io_err(e, &url, Op::Mut));
+      if let Err(e) = res {
+        drop(file);
+        if let Some(di) = created {
+          unlink_if_inode(&p, ctx.primary_root(), Some(&roots), di, &url);
+        }
+        return Err(e);
+      }
       Ok(WriteResult::default())
     })
   }
@@ -304,14 +302,10 @@ impl FsProvider for LocalFs {
     })
   }
   fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
-    let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
-    Box::pin(async move {
-      spawn_fs(move || {
-        let (p, t) = super::io_util::to_path_cow(&url)?;
-        let e = super::io_util::to_entry(&p);
-        stat_sync(&e, ctx.primary_root(), Some(&roots), follow, t, &url)
-      })
-      .await
+    self.spawn_with(ctx, move |ctx, roots| {
+      let (p, t) = super::io_util::to_path_cow(&url)?;
+      let e = super::io_util::to_entry(&p);
+      stat_sync(&e, ctx.primary_root(), Some(&roots), follow, t, &url)
     })
   }
   fn readdir(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<DirEntryStream>> {
@@ -357,44 +351,36 @@ impl FsProvider for LocalFs {
     self.run(url, ctx, false, |p, t, ctx, r, u| resolve_realpath_sync(&p, t, ctx.primary_root(), Some(&r), &u, false).map(|url| RealpathResult { url }))
   }
   fn resolve_and_stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
-    let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
-    Box::pin(async move {
-      spawn_fs(move || {
-        let opened = ctx.primary_root().map(|rp| (rp, ConfinedRoot::open(rp, Some(&roots), &url, Op::Other, false)));
-        resolve_and_stat_with_root(&url, opened.as_ref().map(|(rp, r)| (*rp, r.as_ref())), follow, None)
-      })
-      .await
+    self.spawn_with(ctx, move |ctx, roots| {
+      let opened = ctx.primary_root().map(|rp| (rp, ConfinedRoot::open(rp, Some(&roots), &url, Op::Other, false)));
+      resolve_and_stat_with_root(&url, opened.as_ref().map(|(rp, r)| (*rp, r.as_ref())), follow, None)
     })
   }
   fn open(&self, url: Url, opts: OpenOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<Box<dyn FileHandle>>> {
     if let Err(e) = validate_open_opts(&opts, &url) {
       return Box::pin(std::future::ready(Err(e)));
     }
-    let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
-    Box::pin(async move {
-      spawn_fs(move || {
-        let (p, t) = super::io_util::to_path_cow(&url)?;
-        assert_file(t, &url)?;
-        let e = super::io_util::to_entry(&p);
-        let op = if opts.wants_write() { Op::Mut } else { Op::Read };
-        let no_im = opts.if_match.is_none();
-        let spec = SafeOpenOptions {
-          read: opts.read,
-          write: opts.write,
-          append: opts.append,
-          create: !opts.create_new && opts.create,
-          create_new: opts.create_new,
-          truncate: opts.truncate && no_im,
-          mode: no_im.then_some(opts.mode).flatten(),
-          ..Default::default()
-        };
-        let (file, _) = open_local(&e, ctx.primary_root(), Some(&roots), &url, op, spec, opts.if_match.as_deref())?;
-        if !no_im && opts.truncate {
-          file.set_len(0).map_err(|er| io_err(er, &url, Op::Mut))?;
-        }
-        Ok(Box::new(LocalFileHandle::new(file, url, opts.read, opts.write || opts.append, opts.append)) as Box<dyn FileHandle>)
-      })
-      .await
+    self.spawn_with(ctx, move |ctx, roots| {
+      let (p, t) = super::io_util::to_path_cow(&url)?;
+      assert_file(t, &url)?;
+      let e = super::io_util::to_entry(&p);
+      let op = if opts.wants_write() { Op::Mut } else { Op::Read };
+      let no_im = opts.if_match.is_none();
+      let spec = SafeOpenOptions {
+        read: opts.read,
+        write: opts.write,
+        append: opts.append,
+        create: !opts.create_new && opts.create,
+        create_new: opts.create_new,
+        truncate: opts.truncate && no_im,
+        mode: no_im.then_some(opts.mode).flatten(),
+        ..Default::default()
+      };
+      let (file, _) = open_local(&e, ctx.primary_root(), Some(&roots), &url, op, spec, opts.if_match.as_deref())?;
+      if !no_im && opts.truncate {
+        file.set_len(0).map_err(|er| io_err(er, &url, Op::Mut))?;
+      }
+      Ok(Box::new(LocalFileHandle::new(file, url, opts.read, opts.write || opts.append, opts.append)) as Box<dyn FileHandle>)
     })
   }
   fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {

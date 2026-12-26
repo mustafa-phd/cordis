@@ -31,7 +31,7 @@ fn lit_suffix_start(fg: &str, pre: Option<usize>) -> usize {
     return fg.len();
   }
   let start = fg.as_bytes().iter().rposition(|&b| matches!(b, b'*' | b'?' | b'[' | b']' | b'{' | b'\\')).map_or(0, |p| p + 1);
-  if fg[..start].ends_with("**") && fg.as_bytes().get(start) == Some(&b'/') { start + 1 } else { start }
+  if start >= 2 && fg[..start].ends_with("**") && (start == 2 || fg.as_bytes()[start - 3] == b'/') && fg.as_bytes().get(start) == Some(&b'/') { start + 1 } else { start }
 }
 #[inline]
 fn static_dir_prefix(fg: &str) -> Option<&str> {
@@ -82,14 +82,16 @@ impl GlobPattern {
       return false;
     }
     let suf_len = self.fg.len() - self.lit_suffix_start;
+    let mid_seg_prefix = self.lit_prefix_len > 0 && self.fg.as_bytes()[self.lit_prefix_len - 1] != b'/';
     if self.pre.is_none() && p.len() >= self.lit_prefix_len + suf_len {
       match &self.fg[self.lit_prefix_len..self.lit_suffix_start] {
-        "**/*" | "**" => return true,
+        "**" => return true,
+        "**/*" => return !mid_seg_prefix || p.as_bytes()[self.lit_prefix_len..p.len() - suf_len].contains(&b'/'),
         "*" => return !p.as_bytes()[self.lit_prefix_len..p.len() - suf_len].contains(&b'/'),
         _ => {}
       }
     }
-    if self.pre.is_none() && self.lit_prefix_len > 0 {
+    if self.pre.is_none() && self.lit_prefix_len > 0 && !(mid_seg_prefix && self.fg[self.lit_prefix_len..].starts_with("**/")) {
       return fast_glob::glob_match(&self.fg[self.lit_prefix_len..], &p[self.lit_prefix_len..]);
     }
     fast_glob::glob_match(&self.fg, p) || self.pre.is_some_and(|k| fast_glob::glob_match(&self.fg[..k], p))
@@ -327,7 +329,7 @@ impl GlobMatcher {
           return Ok(());
         }
         let Some(pat) = GlobPattern::compile(fg, pre, trail) else {
-          return Ok(());
+          return Err(FsError::invalid_path(None, format!("invalid glob pattern {raw:?}")));
         };
         match max_slashes {
           Some(s) => self.max_pat_depth = self.max_pat_depth.max(s + 1),
@@ -359,13 +361,22 @@ pub(super) fn fg_globstar_prefix(fg: &str) -> Option<usize> {
   })
 }
 
+struct BraceFrame {
+  child_d: usize,
+  max_alt: usize,
+  cur_alt: usize,
+  trim_lead: bool,
+  sum_alts: usize,
+  cur_alt_mult: usize,
+}
+
 pub(super) fn scan_glob(s: &str, orig: &str, braces: bool, cost: &mut usize) -> FsResult<ScannedGlob> {
   if !s.as_bytes().iter().any(|&b| matches!(b, b'\\' | b'*' | b'?' | b'[') || (braces && b == b'{')) {
     return Ok(ScannedGlob::Literal(s.to_owned()));
   }
   let may_be_lit = s.as_bytes().contains(&b'\\');
   let (b, mut i, mut fg, mut lit) = (s.as_bytes(), 0, String::with_capacity(s.len() + 4), if may_be_lit { String::with_capacity(s.len()) } else { String::new() });
-  let (mut is_lit, mut dangling, mut unbounded, mut stack, mut slashes, mut trim_lead) = (may_be_lit, false, false, Vec::<(usize, usize, usize, bool)>::new(), 0usize, braces);
+  let (mut is_lit, mut dangling, mut unbounded, mut stack, mut slashes, mut trim_lead, mut expanded) = (may_be_lit, false, false, Vec::<BraceFrame>::new(), 0usize, braces, 1usize);
   if b.first() == Some(&b'!') {
     fg.push('\\');
   }
@@ -395,26 +406,41 @@ pub(super) fn scan_glob(s: &str, orig: &str, braces: bool, cost: &mut usize) -> 
         None => (dangling, is_lit, i) = (true, false, i + 1),
       },
       b'{' if braces => {
+        if stack.len() >= MAX_BRACE_DEPTH {
+          return Err(FsError::invalid_path(None, format!("brace depth > {MAX_BRACE_DEPTH} in {orig:?}")));
+        }
         (is_lit, i) = (false, i + 1);
-        stack.push((0, 0, 0, trim_lead));
+        stack.push(BraceFrame { child_d: 0, max_alt: 0, cur_alt: 0, trim_lead, sum_alts: 0, cur_alt_mult: 1 });
         fg.push('{');
       }
       b',' if braces && !stack.is_empty() => {
         if let Some(top) = stack.last_mut() {
-          (top.1, top.2, trim_lead, i) = (top.1.max(top.2), 0, top.3, i + 1);
+          top.sum_alts = top.sum_alts.saturating_add(top.cur_alt_mult);
+          check_cost(top.sum_alts, orig)?;
+          (top.max_alt, top.cur_alt, top.cur_alt_mult, trim_lead, i) = (top.max_alt.max(top.cur_alt), 0, 1, top.trim_lead, i + 1);
         }
         fg.push(',');
       }
       b'}' if braces => {
-        if let Some((child_d, max_alt, cur_alt, _)) = stack.pop() {
-          let d = child_d + 1;
+        if let Some(frame) = stack.pop() {
+          let d = frame.child_d + 1;
           if d > MAX_BRACE_DEPTH {
             return Err(FsError::invalid_path(None, format!("brace depth > {MAX_BRACE_DEPTH} in {orig:?}")));
           }
-          let add = max_alt.max(cur_alt);
+          let add = frame.max_alt.max(frame.cur_alt);
+          let group_exp = frame.sum_alts.saturating_add(frame.cur_alt_mult);
           match stack.last_mut() {
-            Some(p) => (p.0, p.2) = (p.0.max(d), p.2 + add),
-            None => slashes += add,
+            Some(p) => {
+              p.child_d = p.child_d.max(d);
+              p.cur_alt += add;
+              p.cur_alt_mult = p.cur_alt_mult.saturating_mul(group_exp);
+              check_cost(p.sum_alts.saturating_add(p.cur_alt_mult), orig)?;
+            }
+            None => {
+              slashes += add;
+              expanded = expanded.saturating_mul(group_exp);
+              check_cost(expanded, orig)?;
+            }
           }
         }
         (trim_lead, i) = (false, i + 1);
@@ -437,7 +463,7 @@ pub(super) fn scan_glob(s: &str, orig: &str, braces: bool, cost: &mut usize) -> 
       }
       b'/' => {
         match stack.last_mut() {
-          Some(top) => top.2 += 1,
+          Some(top) => top.cur_alt += 1,
           None => slashes += 1,
         }
         emit(false, '/');
@@ -453,6 +479,11 @@ pub(super) fn scan_glob(s: &str, orig: &str, braces: bool, cost: &mut usize) -> 
   if is_lit {
     return Ok(ScannedGlob::Literal(lit));
   }
+  while let Some(frame) = stack.pop() {
+    let group_exp = frame.sum_alts.saturating_add(frame.cur_alt_mult);
+    expanded = expanded.saturating_mul(group_exp);
+  }
+  *cost = cost.saturating_add(expanded.saturating_sub(1));
   check_cost(*cost, orig)?;
   if dangling {
     return Ok(ScannedGlob::Invalid);
