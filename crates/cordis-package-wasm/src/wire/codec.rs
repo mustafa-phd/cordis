@@ -68,58 +68,10 @@ impl From<GuestError> for String {
 #[doc(hidden)]
 pub const INITIAL_ENCODE_CAPACITY: usize = 64;
 
-struct BoundedMutVecFlavor<'a> {
-  buf: &'a mut Vec<u8>,
-  limit: usize,
-  overflow: &'a mut usize,
-}
-
-impl postcard::ser_flavors::Flavor for BoundedMutVecFlavor<'_> {
-  type Output = ();
-
-  #[inline]
-  fn try_push(&mut self, data: u8) -> Result<(), postcard::Error> {
-    if self.buf.len() >= self.limit {
-      *self.overflow = self.buf.len().saturating_add(1);
-      return Err(postcard::Error::SerializeBufferFull);
-    }
-    self.buf.push(data);
-    Ok(())
-  }
-
-  #[inline]
-  fn try_extend(&mut self, data: &[u8]) -> Result<(), postcard::Error> {
-    if data.len() > self.limit - self.buf.len() {
-      *self.overflow = self.buf.len().saturating_add(data.len());
-      return Err(postcard::Error::SerializeBufferFull);
-    }
-    self.buf.extend_from_slice(data);
-    Ok(())
-  }
-
-  #[inline]
-  fn finalize(self) -> Result<Self::Output, postcard::Error> {
-    Ok(())
-  }
-}
-
 #[doc(hidden)]
 #[inline]
 pub fn encode_into_bounded<T: Serialize + ?Sized>(value: &T, buf: &mut Vec<u8>, max_bytes: usize) -> Result<(), GuestError> {
-  buf.clear();
-  let mut overflow = 0usize;
-  let flavor = BoundedMutVecFlavor { buf, limit: max_bytes, overflow: &mut overflow };
-  match postcard::serialize_with_flavor(value, flavor) {
-    Ok(()) => Ok(()),
-    Err(postcard::Error::SerializeBufferFull) if overflow > 0 => {
-      buf.clear();
-      Err(GuestError::PayloadTooLarge { size: overflow, limit: max_bytes })
-    }
-    Err(err) => {
-      buf.clear();
-      Err(GuestError::Postcard(err))
-    }
-  }
+  cordis_integrity::codec::encode_postcard_into_bounded(value, buf, max_bytes).map_err(GuestError::from)
 }
 
 /// Encodes `value` into a `postcard` binary frame bounded by `max_bytes`.
@@ -142,19 +94,12 @@ pub fn encode_bounded<T: Serialize + ?Sized>(value: &T, max_bytes: usize) -> Res
   Ok(buf)
 }
 
-/// Zero-copy bounded decoder for flat (non-recursive) postcard structs.
-/// Enforces `max_bytes` and rejects trailing unread bytes identically to [`decode_bounded`].
+/// Zero-copy bounded decoder for borrowed postcard structs.
+/// Enforces `max_bytes`, `DEFAULT_MAX_WIRE_DEPTH`, and rejects trailing unread bytes identically to [`decode_bounded`].
 #[doc(hidden)]
 #[inline]
 pub fn decode_bounded_borrowed<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8], max_bytes: usize) -> Result<T, GuestError> {
-  if bytes.len() > max_bytes {
-    return Err(GuestError::PayloadTooLarge { size: bytes.len(), limit: max_bytes });
-  }
-  let (val, rest) = postcard::take_from_bytes::<T>(bytes)?;
-  if !rest.is_empty() {
-    return Err(GuestError::TrailingBytes { remaining: rest.len() });
-  }
-  Ok(val)
+  cordis_integrity::codec::decode_postcard_borrowed_with_limits(bytes, max_bytes, DEFAULT_MAX_WIRE_DEPTH).map_err(GuestError::from)
 }
 
 #[inline]
