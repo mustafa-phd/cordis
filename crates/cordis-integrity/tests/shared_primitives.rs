@@ -429,6 +429,26 @@ fn varint_u64_wire_cursor_roundtrip_and_error_cases() {
   assert_eq!(bad_cur.read_bounded_bytes(2), Err(WireCursorError::LimitExceeded { actual: 3, max: 2 }));
   let mut bad_utf8 = WireCursor::new(&[0x02, 0xFF, 0xFE]);
   assert_eq!(bad_utf8.read_str(), Err(WireCursorError::BadUtf8));
+
+  // Varint > u64::MAX must always fail closed with Overflow.
+  let mut ovf_u64 = WireCursor::new(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02]);
+  assert_eq!(ovf_u64.read_varint_usize(), Err(WireCursorError::BadVarint(VarintError::Overflow)));
+
+  // Varints above u32::MAX must fail closed with Overflow on 32-bit/wasm32 targets
+  // and decode without truncation on 64-bit targets.
+  for val in [u64::from(u32::MAX) + 1, u64::MAX] {
+    let mut encoded = Vec::new();
+    write_varint_u64(&mut encoded, val);
+    let mut cur = WireCursor::new(&encoded);
+    #[cfg(target_pointer_width = "32")]
+    {
+      assert_eq!(cur.read_varint_usize(), Err(WireCursorError::BadVarint(VarintError::Overflow)));
+      let mut len_cur = WireCursor::new(&encoded);
+      assert_eq!(len_cur.read_bounded_bytes(usize::MAX), Err(WireCursorError::BadVarint(VarintError::Overflow)));
+    }
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(cur.read_varint_usize(), Ok(usize::try_from(val).unwrap()));
+  }
 }
 
 #[test]

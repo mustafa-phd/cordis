@@ -2307,3 +2307,121 @@ fn ledger_checkpoint_c2sp_security_extension_malleability_and_signature_shadowin
   assert_eq!(ledger.verify_checkpoint(&decoded_only_forged, &pol), Err(IntegrityError::VerificationFailed));
   assert_eq!(LedgerCheckpoint::from_c2sp_note_verified(&only_forged_note, &pol), Err(IntegrityError::VerificationFailed));
 }
+
+#[cfg(feature = "ledger")]
+#[test]
+fn ledger_read_usize_overflow_varints_fail_closed() {
+  const ABOVE_U32_MAX: [u8; 5] = [0x80, 0x80, 0x80, 0x80, 0x10];
+  const U64_MAX_VARINT: [u8; 10] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+  const ABOVE_U64_MAX: [u8; 10] = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+
+  assert_eq!(encode_postcard(&(u64::from(u32::MAX) + 1)).unwrap(), ABOVE_U32_MAX);
+  assert_eq!(encode_postcard(&u64::MAX).unwrap(), U64_MAX_VARINT);
+
+  let limits = LedgerLimits { max_entries: 16, max_bytes: 4096, max_kind_bytes: 64 };
+  let unbounded_limits = LedgerLimits { max_entries: usize::MAX, max_bytes: 4096, max_kind_bytes: usize::MAX };
+  let zero = Blake3Hash::ZERO;
+  let payload = blake3_hash(b"overflow-varint");
+
+  let wire_peaks = |v: &[u8]| concat(&[&[0x00], zero.as_bytes(), v, &[0x00]]);
+  let wire_count = |v: &[u8]| concat(&[&[0x00], zero.as_bytes(), &[0x00], v]);
+  let wire_kind = |v: &[u8]| concat(&[&[0x00], zero.as_bytes(), &[0x00], &[0x01], &[0x00], zero.as_bytes(), payload.as_bytes(), v]);
+
+  // > u64::MAX must fail closed with varint overflow on every architecture.
+  for wire in [wire_peaks(&ABOVE_U64_MAX), wire_count(&ABOVE_U64_MAX), wire_kind(&ABOVE_U64_MAX)] {
+    assert!(matches!(IntegrityLedger::from_postcard_verified_with_limits(&wire, limits), Err(IntegrityError::Serialization(ref m)) if m.contains("varint overflow")));
+    assert!(matches!(IntegrityLedger::from_postcard_verified_with_limits(&wire, unbounded_limits), Err(IntegrityError::Serialization(ref m)) if m.contains("varint overflow")));
+  }
+
+  // > u32::MAX (and u64::MAX) must fail closed with varint overflow on 32-bit/wasm32
+  // instead of saturating to usize::MAX, and fail closed cleanly on 64-bit.
+  for (varint, expected_u64) in [(&ABOVE_U32_MAX[..], u64::from(u32::MAX) + 1), (&U64_MAX_VARINT[..], u64::MAX)] {
+    let cases = [(wire_peaks(varint), "ledger evicted frontier peaks"), (wire_count(varint), "ledger entries"), (wire_kind(varint), "ledger entry kind bytes")];
+    for (wire, expected_kind) in cases {
+      let res = IntegrityLedger::from_postcard_verified_with_limits(&wire, limits);
+      let unbounded_res = IntegrityLedger::from_postcard_verified_with_limits(&wire, unbounded_limits);
+      #[cfg(target_pointer_width = "32")]
+      {
+        let _ = (expected_u64, expected_kind);
+        assert!(matches!(res, Err(IntegrityError::Serialization(ref m)) if m.contains("varint overflow")));
+        assert!(matches!(unbounded_res, Err(IntegrityError::Serialization(ref m)) if m.contains("varint overflow")));
+      }
+      #[cfg(target_pointer_width = "64")]
+      {
+        let expected_actual = usize::try_from(expected_u64).unwrap();
+        assert!(matches!(res, Err(IntegrityError::LimitExceeded { kind, actual, .. }) if kind == expected_kind && actual == expected_actual));
+        assert!(matches!(unbounded_res, Err(IntegrityError::LimitExceeded { .. } | IntegrityError::Serialization(_))));
+      }
+    }
+  }
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_read_usize_overflow_varints_fail_closed() {
+  const ABOVE_U32_MAX: [u8; 5] = [0x80, 0x80, 0x80, 0x80, 0x10];
+  const U64_MAX_VARINT: [u8; 10] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+  const ABOVE_U64_MAX: [u8; 10] = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+
+  let k = kp(144);
+  let pk_len = encode_postcard(&(ML_DSA_65_PUBLIC_KEY_LEN as u64)).unwrap();
+  let bs = |kl: &[u8], rl: &[u8], wl: &[u8], roles_len: &[u8]| build_store_wire(k.public_key(), [kl, &pk_len, rl, wl, &[1], &[2], &[0], roles_len]);
+
+  for wire in [bs(&ABOVE_U64_MAX, &[0], &[1], &[1]), bs(&[1], &ABOVE_U64_MAX, &[1], &[1]), bs(&[1], &[0], &ABOVE_U64_MAX, &[1]), bs(&[1], &[0], &[1], &ABOVE_U64_MAX)] {
+    assert!(matches!(TrustStore::from_postcard(&wire), Err(IntegrityError::Serialization(ref m)) if m.contains("varint overflow")));
+  }
+
+  for (varint, expected_u64) in [(&ABOVE_U32_MAX[..], u64::from(u32::MAX) + 1), (&U64_MAX_VARINT[..], u64::MAX)] {
+    let cases = [
+      (bs(varint, &[0], &[1], &[1]), "trust store keys"),
+      (bs(&[1], varint, &[1], &[1]), "trust store revocations"),
+      (bs(&[1], &[0], varint, &[1]), "trust store keys"),
+      (bs(&[1], &[0], &[1], varint), "trust store key roles"),
+    ];
+    for (wire, expected_kind) in cases {
+      let res = TrustStore::from_postcard(&wire);
+      #[cfg(target_pointer_width = "32")]
+      {
+        let _ = (expected_u64, expected_kind);
+        assert!(matches!(res, Err(IntegrityError::Serialization(ref m)) if m.contains("varint overflow")));
+      }
+      #[cfg(target_pointer_width = "64")]
+      {
+        let expected_actual = usize::try_from(expected_u64).unwrap();
+        assert!(matches!(res, Err(IntegrityError::LimitExceeded { kind, actual, .. }) if kind == expected_kind && actual == expected_actual));
+      }
+    }
+  }
+}
+
+#[cfg(all(feature = "ledger", feature = "pqc"))]
+#[test]
+fn checkpoint_read_usize_overflow_varints_fail_closed() {
+  const ABOVE_U32_MAX: [u8; 5] = [0x80, 0x80, 0x80, 0x80, 0x10];
+  const U64_MAX_VARINT: [u8; 10] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+  const ABOVE_U64_MAX: [u8; 10] = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+
+  let k = kp(145);
+  let mut ledger = IntegrityLedger::new();
+  ledger.append("ovf", blake3_hash(b"cp")).unwrap();
+  let cp = ledger.sign_checkpoint_for_origin_deterministic(k.secret_key(), "abc").unwrap();
+  let sig_len = encode_postcard(&(ML_DSA_65_SIGNATURE_LEN as u64)).unwrap();
+
+  let wire_u64_ovf = build_cp_wire(&cp, &[1], &ABOVE_U64_MAX, &[1], &sig_len);
+  assert!(matches!(LedgerCheckpoint::from_postcard(&wire_u64_ovf), Err(IntegrityError::Serialization(ref m)) if m.contains("varint overflow")));
+
+  for (varint, expected_u64) in [(&ABOVE_U32_MAX[..], u64::from(u32::MAX) + 1), (&U64_MAX_VARINT[..], u64::MAX)] {
+    let wire = build_cp_wire(&cp, &[1], varint, &[1], &sig_len);
+    let res = LedgerCheckpoint::from_postcard(&wire);
+    #[cfg(target_pointer_width = "32")]
+    {
+      let _ = expected_u64;
+      assert!(matches!(res, Err(IntegrityError::Serialization(ref m)) if m.contains("varint overflow")));
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+      let expected_actual = usize::try_from(expected_u64).unwrap();
+      assert_eq!(res, Err(IntegrityError::LimitExceeded { kind: "ledger checkpoint origin bytes", limit: MAX_LEDGER_ORIGIN_BYTES, actual: expected_actual }));
+    }
+  }
+}
