@@ -3967,4 +3967,357 @@ mod native {
     assert_eq!(timer.active_count(), 0);
     root.fiber().dispose().await.unwrap();
   }
+
+  #[tokio::test(start_paused = true)]
+  async fn allow_all_stop_on_error_and_max_consecutive_failures_async_and_sync_panic() {
+    use cordis_timer::OverlapPolicy;
+    let (root, timer) = (Context::new(), TimerService);
+    let _err_sub = root.on_error(|_| Ok(())).unwrap();
+
+    // 1. AllowAll + StopOnError halts on async error.
+    {
+      let calls = Arc::new(AtomicUsize::new(0));
+      let calls_c = Arc::clone(&calls);
+      let h = timer
+        .try_schedule_in(&root, TimerSchedule::Every(ms(50)), opts().with_overlap(OverlapPolicy::AllowAll).with_failure_policy(FailurePolicy::StopOnError), move || {
+          let n = calls_c.fetch_add(1, Ordering::SeqCst) + 1;
+          async move { if n == 1 { Err(CoreError::custom("allow_all async failure")) } else { Ok(()) } }
+        })
+        .unwrap();
+      adv_y(50).await;
+      yield_until(|| !h.is_active() && !h.is_running(), "allow_all stop_on_error async halt").await;
+      assert_eq!((calls.load(Ordering::SeqCst), h.error_count(), h.consecutive_failures()), (1, 1, 1));
+      assert!(!h.is_cancelled());
+      adv_y(250).await;
+      assert_eq!(calls.load(Ordering::SeqCst), 1, "stopped AllowAll job must not fire again");
+    }
+
+    // 2. AllowAll + StopOnError halts on synchronous task-factory panic.
+    {
+      let calls = Arc::new(AtomicUsize::new(0));
+      let calls_c = Arc::clone(&calls);
+      let h = timer
+        .schedule_in(&root, TimerSchedule::Every(ms(50)), opts().with_overlap(OverlapPolicy::AllowAll).with_failure_policy(FailurePolicy::StopOnError), move || {
+          calls_c.fetch_add(1, Ordering::SeqCst);
+          if true {
+            panic!("allow_all sync factory panic");
+          }
+          async {}
+        })
+        .unwrap();
+      adv_y(50).await;
+      yield_until(|| !h.is_active() && !h.is_running(), "allow_all stop_on_error sync panic halt").await;
+      assert_eq!((calls.load(Ordering::SeqCst), h.error_count(), h.consecutive_failures()), (1, 1, 1));
+      assert!(!h.is_cancelled());
+      adv_y(250).await;
+      assert_eq!(calls.load(Ordering::SeqCst), 1, "stopped AllowAll job after sync panic must not fire again");
+    }
+
+    // 3. AllowAll + max_consecutive_failures(2) halts across mixed sync factory panic + async error.
+    {
+      let calls = Arc::new(AtomicUsize::new(0));
+      let calls_c = Arc::clone(&calls);
+      let h = timer
+        .try_schedule_in(&root, TimerSchedule::Every(ms(50)), opts().with_overlap(OverlapPolicy::AllowAll).with_max_consecutive_failures(2), move || {
+          let n = calls_c.fetch_add(1, Ordering::SeqCst) + 1;
+          if n == 1 {
+            panic!("allow_all factory panic 1");
+          }
+          async move { Err::<(), CoreError>(CoreError::custom(format!("allow_all async err {n}"))) }
+        })
+        .unwrap();
+      adv_y(50).await;
+      yield_until(|| h.error_count() == 1, "allow_all streak 1").await;
+      assert!(h.is_active(), "must remain active after 1 of 2 failures");
+      adv_y(50).await;
+      yield_until(|| !h.is_active() && !h.is_running(), "allow_all streak 2 halt").await;
+      assert_eq!((calls.load(Ordering::SeqCst), h.error_count(), h.consecutive_failures()), (2, 2, 2));
+      assert!(!h.is_cancelled());
+      adv_y(250).await;
+      assert_eq!(calls.load(Ordering::SeqCst), 2, "AllowAll job halted by max_consecutive_failures must not fire again");
+    }
+
+    assert_eq!(timer.active_count(), 0);
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn allow_all_active_tracking_retained_while_callbacks_in_flight() {
+    use cordis_timer::OverlapPolicy;
+    use tokio::sync::Notify;
+    let (root, timer) = (Context::new(), TimerService);
+    let _err_sub = root.on_error(|_| Ok(())).unwrap();
+
+    // 1. max_runs reached while both spawned callbacks are still in flight: must stay active/tracked until all finish.
+    {
+      let gate1 = Arc::new(Notify::new());
+      let gate2 = Arc::new(Notify::new());
+      let started = Arc::new(AtomicUsize::new(0));
+      let (g1, g2, s_c) = (Arc::clone(&gate1), Arc::clone(&gate2), Arc::clone(&started));
+      let h = timer
+        .schedule_in(&root, TimerSchedule::Every(ms(50)), opts().with_name("allow-all-max").with_group("allow-grp").with_overlap(OverlapPolicy::AllowAll).with_max_runs(2), move || {
+          let n = s_c.fetch_add(1, Ordering::SeqCst) + 1;
+          let gate = if n == 1 { Arc::clone(&g1) } else { Arc::clone(&g2) };
+          async move {
+            gate.notified().await;
+          }
+        })
+        .unwrap();
+      adv_y(50).await;
+      yield_until(|| started.load(Ordering::SeqCst) == 1, "allow_all max_runs run 1").await;
+      adv_y(50).await;
+      yield_until(|| started.load(Ordering::SeqCst) == 2, "allow_all max_runs run 2").await;
+      // Give repeat_loop a chance to observe max_runs == 2.
+      for _ in 0..8 {
+        tokio::task::yield_now().await;
+      }
+      assert!(h.is_active(), "job must remain active while AllowAll callbacks are in flight");
+      assert!(h.is_running(), "job must remain running while AllowAll callbacks are in flight");
+      assert_eq!(h.next_run(), None, "stopped AllowAll job must not expose a future next_run");
+      assert!(!h.trigger(), "stopped AllowAll job must reject new manual triggers");
+      assert_eq!(timer.active_count(), 1);
+      assert!(timer.has_job("allow-all-max"));
+      assert!(timer.job_by_name("allow-all-max").is_some());
+      assert_eq!(timer.jobs_in_group("allow-grp").len(), 1);
+      assert_eq!(timer.schedule_in(&root, TimerSchedule::After(secs(1)), opts().with_name("allow-all-max"), || async {}).unwrap_err(), ScheduleError::DuplicateName);
+
+      // Finish run 1; run 2 is still in flight so tracking must stay alive.
+      gate1.notify_one();
+      for _ in 0..8 {
+        tokio::task::yield_now().await;
+      }
+      assert!(h.is_active());
+      assert!(h.is_running());
+      assert_eq!(timer.active_count(), 1);
+      assert!(timer.has_job("allow-all-max"));
+
+      // Finish run 2; now the job must finish and evict cleanly.
+      gate2.notify_one();
+      yield_until(|| !h.is_active() && !h.is_running(), "allow_all max_runs clean eviction").await;
+      assert!(!h.is_cancelled());
+      assert_eq!(timer.active_count(), 0);
+      assert!(!timer.has_job("allow-all-max"));
+      assert!(timer.jobs_in_group("allow-grp").is_empty());
+    }
+
+    // 2. StopOnError while a sibling AllowAll run is still in flight: stays tracked until sibling completes.
+    {
+      let gate = Arc::new(Notify::new());
+      let started = Arc::new(AtomicUsize::new(0));
+      let (g_c, s_c) = (Arc::clone(&gate), Arc::clone(&started));
+      let h = timer
+        .try_schedule_in(
+          &root,
+          TimerSchedule::Every(ms(50)),
+          opts().with_name("allow-all-err").with_group("allow-err-grp").with_overlap(OverlapPolicy::AllowAll).with_failure_policy(FailurePolicy::StopOnError),
+          move || {
+            let n = s_c.fetch_add(1, Ordering::SeqCst) + 1;
+            let g = Arc::clone(&g_c);
+            async move {
+              if n == 1 {
+                g.notified().await;
+                Ok(())
+              } else {
+                Err(CoreError::custom("run 2 failed while run 1 in flight"))
+              }
+            }
+          },
+        )
+        .unwrap();
+      adv_y(50).await;
+      yield_until(|| started.load(Ordering::SeqCst) == 1, "allow_all sibling run 1").await;
+      adv_y(50).await;
+      yield_until(|| started.load(Ordering::SeqCst) == 2 && h.error_count() == 1, "allow_all sibling run 2 failed").await;
+      adv_y(200).await;
+      assert_eq!(started.load(Ordering::SeqCst), 2, "StopOnError must prevent run 3 while run 1 is still in flight");
+      assert!(h.is_active(), "must remain active while run 1 is still in flight");
+      assert!(h.is_running());
+      assert_eq!(timer.active_count(), 1);
+      assert!(timer.has_job("allow-all-err"));
+      assert_eq!(timer.jobs_in_group("allow-err-grp").len(), 1);
+      assert!(!h.trigger());
+
+      gate.notify_one();
+      yield_until(|| !h.is_active() && !h.is_running(), "allow_all sibling completion & eviction").await;
+      assert!(!h.is_cancelled());
+      assert_eq!(timer.active_count(), 0);
+      assert!(!timer.has_job("allow-all-err"));
+      assert!(timer.jobs_in_group("allow-err-grp").is_empty());
+    }
+
+    // 3. Graceful drain with in-flight AllowAll callbacks lets them finish cleanly before returning Idle.
+    {
+      let gate = Arc::new(Notify::new());
+      let started = Arc::new(AtomicUsize::new(0));
+      let completed = Arc::new(AtomicUsize::new(0));
+      let (g_c, s_c, c_c) = (Arc::clone(&gate), Arc::clone(&started), Arc::clone(&completed));
+      let h = timer
+        .schedule_in(&root, TimerSchedule::Every(ms(50)), opts().with_name("allow-all-drain").with_overlap(OverlapPolicy::AllowAll), move || {
+          let (g, s, c) = (Arc::clone(&g_c), Arc::clone(&s_c), Arc::clone(&c_c));
+          async move {
+            s.fetch_add(1, Ordering::SeqCst);
+            g.notified().await;
+            c.fetch_add(1, Ordering::SeqCst);
+          }
+        })
+        .unwrap();
+      adv_y(50).await;
+      adv_y(50).await;
+      yield_until(|| started.load(Ordering::SeqCst) == 2, "allow_all drain 2 in-flight").await;
+      let mut drain_fut = std::pin::pin!(timer.drain(Some(secs(5))));
+      tokio::task::yield_now().await;
+      assert!(futures_poll_once(&mut drain_fut).is_pending(), "drain must wait for in-flight AllowAll runs");
+      assert!(h.is_running());
+      gate.notify_waiters();
+      let outcome = drain_fut.await;
+      assert_eq!(outcome, DrainOutcome::Idle);
+      assert_eq!(completed.load(Ordering::SeqCst), 2, "both in-flight AllowAll runs must finish cleanly during drain");
+      yield_until(|| !h.is_active() && timer.active_count() == 0, "allow_all drain post-eviction").await;
+    }
+
+    root.fiber().dispose().await.unwrap();
+  }
+
+  fn futures_poll_once<F: std::future::Future + Unpin>(fut: &mut F) -> std::task::Poll<F::Output> {
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    std::pin::Pin::new(fut).poll(&mut cx)
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn cancel_other_reschedule_pause_resume_long_timeout_and_graceful_drain() {
+    use cordis_timer::OverlapPolicy;
+    use tokio::sync::Notify;
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+      fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+      }
+    }
+    let (root, timer) = (Context::new(), TimerService);
+    let _err_sub = root.on_error(|_| Ok(())).unwrap();
+
+    // 1. Dynamic reschedule() while running updates the preemption deadline instead of using stale cached next_tick.
+    {
+      let run1_dropped = Arc::new(AtomicBool::new(false));
+      let started = Arc::new(AtomicUsize::new(0));
+      let (d1, s_c) = (Arc::clone(&run1_dropped), Arc::clone(&started));
+      let h = timer
+        .schedule_in(&root, TimerSchedule::Every(secs(10)), opts().with_overlap(OverlapPolicy::CancelOther), move || {
+          let (d1, s) = (Arc::clone(&d1), Arc::clone(&s_c));
+          async move {
+            let n = s.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+              let _flag = DropFlag(d1);
+              std::future::pending::<()>().await;
+            }
+          }
+        })
+        .unwrap();
+      adv_sy(10).await;
+      yield_until(|| started.load(Ordering::SeqCst) == 1 && h.is_running(), "cancel_other reschedule run 1").await;
+      // Shorten cadence from 10s to 50ms while run 1 is in flight -> must preempt after 50ms, not 10s.
+      h.reschedule(TimerSchedule::Every(ms(50))).unwrap();
+      adv_y(50).await;
+      yield_until(|| run1_dropped.load(Ordering::SeqCst) && started.load(Ordering::SeqCst) == 2 && !h.is_running(), "cancel_other rescheduled preemption").await;
+      assert_eq!(h.error_count(), 0);
+      h.cancel();
+    }
+
+    // 2. pause() suppresses preemption and resume() while still running re-enables preemption.
+    {
+      let run1_dropped = Arc::new(AtomicBool::new(false));
+      let started = Arc::new(AtomicUsize::new(0));
+      let (d1, s_c) = (Arc::clone(&run1_dropped), Arc::clone(&started));
+      let h = timer
+        .schedule_in(&root, TimerSchedule::Every(ms(100)), opts().with_overlap(OverlapPolicy::CancelOther), move || {
+          let (d1, s) = (Arc::clone(&d1), Arc::clone(&s_c));
+          async move {
+            let n = s.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+              let _flag = DropFlag(d1);
+              std::future::pending::<()>().await;
+            }
+          }
+        })
+        .unwrap();
+      adv_y(100).await;
+      yield_until(|| started.load(Ordering::SeqCst) == 1 && h.is_running(), "cancel_other pause/resume run 1").await;
+      assert!(h.pause());
+      adv_y(500).await;
+      assert!(!run1_dropped.load(Ordering::SeqCst), "paused CancelOther must not preempt in-flight run");
+      assert_eq!(started.load(Ordering::SeqCst), 1);
+      assert!(h.resume());
+      adv_y(100).await;
+      yield_until(|| run1_dropped.load(Ordering::SeqCst) && started.load(Ordering::SeqCst) == 2 && !h.is_running(), "cancel_other resumed preemption").await;
+      assert_eq!(h.error_count(), 0);
+      h.cancel();
+    }
+
+    // 3. run_timeout > 60s on a CancelOther cron job fires accurately at 90s (not reset at 60s wall-clock cap).
+    {
+      let started = Arc::new(AtomicUsize::new(0));
+      let s_c = Arc::clone(&started);
+      // Every 10 minutes -> next tick is far beyond the 90s run_timeout, so 60s wall-clock sleep cap wakes up mid-run.
+      let h = timer
+        .schedule_in(&root, TimerSchedule::Cron(cron("0 */10 * * * *")), opts().with_overlap(OverlapPolicy::CancelOther).with_run_timeout(secs(90)), move || {
+          let s = Arc::clone(&s_c);
+          async move {
+            s.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+          }
+        })
+        .unwrap();
+      let first_target = h.next_run().expect("cron next_run");
+      let now_ms = clock_now_ms(&root, &timer);
+      adv_y(first_target.saturating_sub(now_ms).max(1) as u64).await;
+      yield_until(|| started.load(Ordering::SeqCst) == 1 && h.is_running(), "cancel_other long timeout run 1").await;
+      // Advance 60s (crosses WALL_CLOCK_MAX_SLEEP_CHUNK) -> still running, not timed out yet.
+      adv_sy(60).await;
+      assert!(h.is_running());
+      assert_eq!(h.error_count(), 0);
+      // Advance remaining 30s (total 90s) -> must time out now.
+      adv_sy(30).await;
+      yield_until(|| h.error_count() == 1 && !h.is_running(), "cancel_other 90s run_timeout fired").await;
+      h.cancel();
+    }
+
+    // 4. Graceful drain while a CancelOther callback is in flight lets it finish cleanly without cancellation.
+    {
+      let gate = Arc::new(Notify::new());
+      let started = Arc::new(AtomicBool::new(false));
+      let completed = Arc::new(AtomicBool::new(false));
+      let dropped_early = Arc::new(AtomicBool::new(false));
+      let (g_c, s_c, c_c, d_c) = (Arc::clone(&gate), Arc::clone(&started), Arc::clone(&completed), Arc::clone(&dropped_early));
+      let h = timer
+        .schedule_in(&root, TimerSchedule::Every(ms(50)), opts().with_overlap(OverlapPolicy::CancelOther), move || {
+          let (g, s, c, d) = (Arc::clone(&g_c), Arc::clone(&s_c), Arc::clone(&c_c), Arc::clone(&d_c));
+          async move {
+            s.store(true, Ordering::SeqCst);
+            let _drop_guard = DropFlag(d);
+            g.notified().await;
+            c.store(true, Ordering::SeqCst);
+          }
+        })
+        .unwrap();
+      adv_y(50).await;
+      yield_until(|| started.load(Ordering::SeqCst) && h.is_running(), "cancel_other drain run 1").await;
+      let mut drain_fut = std::pin::pin!(timer.drain(Some(secs(5))));
+      tokio::task::yield_now().await;
+      assert!(futures_poll_once(&mut drain_fut).is_pending(), "drain must wait for in-flight CancelOther callback");
+      // Even advancing past the original 50ms cadence must not preempt or cancel the draining run.
+      adv_y(200).await;
+      assert!(!dropped_early.load(Ordering::SeqCst), "graceful drain must not cancel in-flight CancelOther callback");
+      assert!(!completed.load(Ordering::SeqCst));
+      gate.notify_one();
+      let outcome = drain_fut.await;
+      assert_eq!(outcome, DrainOutcome::Idle);
+      assert!(completed.load(Ordering::SeqCst), "in-flight CancelOther callback must complete cleanly");
+      assert_eq!(h.error_count(), 0);
+      assert!(!h.is_cancelled());
+      assert_eq!(timer.active_count(), 0);
+    }
+
+    root.fiber().dispose().await.unwrap();
+  }
 }
