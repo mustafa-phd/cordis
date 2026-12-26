@@ -1,4 +1,3 @@
-use crate::macros::FxHashMap;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 use crate::{
   BuildRunOptions, CreateArgs, DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_DEV_HMR_PORT, DEFAULT_ENV_PREFIX, DEFAULT_PUBLIC_KEY_PATH, DEFAULT_SECRET_KEY_PATH, DEFAULT_WASI_CLOUD_WIT_VERSION,
@@ -6,6 +5,7 @@ use crate::{
   validate_wasm_plugin_path, validate_wit_world,
 };
 use crate::{CORDIS_VERSION, ensure};
+use cordis_integrity::FxHashMap;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 use cordis_logger::OutputFormat;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]

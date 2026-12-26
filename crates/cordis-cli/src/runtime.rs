@@ -4,7 +4,6 @@ use crate::env::{CliEnvResult, EnvConfig, EnvLoadOptions, FsFileReader, load_cli
 use crate::hmr::{HmrConfig, WasmHmr};
 use crate::include::{ComponentMap, Include, IncludeConfig};
 use crate::ipc::{ExitPayload, HeartbeatPayload, IpcError, IpcMessage, ShutdownSignals, StartPayload, read_frame, write_frame};
-use crate::macros::FxHashSet;
 use crate::signing::{load_trust_store_from_paths_with_fallback, write_file_atomic};
 use crate::wasm_host::resolve_worker_wasm_capabilities;
 use crate::yaml::PatchOptions;
@@ -16,7 +15,7 @@ use cordis_fs::{
 };
 #[cfg(feature = "http")]
 use cordis_http::{Http, HttpConfig};
-use cordis_integrity::{IntegrityLedger, MlDsa65PublicKey, TrustStore};
+use cordis_integrity::{FxHashSet, IntegrityLedger, MlDsa65PublicKey, TrustStore};
 use cordis_logger::{ConsoleExporter, ExporterConfig, FileExporter, FileExporterConfig, LogValue, Logger, LoggerService, RotationPolicy};
 use cordis_package_wasm as wasm;
 use cordis_package_wasm::{WasmPluginLoader, WasmResourceLimits, WasmTrustPolicy};

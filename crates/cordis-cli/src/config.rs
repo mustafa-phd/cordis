@@ -1,10 +1,11 @@
 use crate::env::{CliEnvResult, EnvLoadOptions, EnvValueSource, ExpandHooks};
 use crate::include::group_members;
 use crate::ipc::DaemonConfig;
-use crate::macros::{FxHashMap, push_u64};
+use crate::macros::push_u64;
 use crate::signing::{PluginBuildConfig, PluginPolicyError, validate_wasm_plugin_path};
 use crate::yaml::{apply_patches, overlay_layers_to_patches, parse_overlay_yaml, parse_yaml, resolve_overlay_paths, validate_mode_name};
 use crate::{DECL_RESERVED_FIELDS, DEFAULT_CONFIG_PATH, DEFAULT_ENV_SEPARATOR, MAX_CONFIG_FILE_BYTES, MAX_INTERPOLATION_DEPTH, ensure, expand_template, read_bounded_string};
+use cordis_integrity::{FxHashMap, fx_hash_ascii_lowercase};
 use cordis_package_wasm::{WasmResourceProfile, WasmWasiPreopenDir};
 use cordis_spec::ConfigObject;
 use cordis_spec::value::{ConfigValue, PathSegment};
@@ -67,15 +68,6 @@ impl DeclPos {
     }
     out
   }
-}
-#[inline]
-fn fx_hash_ci(s: &str) -> u64 {
-  const K: u64 = 0x517c_c1b7_2722_0a95;
-  let mut h = 0u64;
-  for &b in s.as_bytes() {
-    h = (h.rotate_left(5) ^ u64::from(b.to_ascii_lowercase())).wrapping_mul(K);
-  }
-  h
 }
 priv_structs! {
   struct DeclPosIndex { positions: Vec<DeclPos>, by_hash: FxHashMap<u64, usize>, server_pos: Option<usize> }
@@ -382,7 +374,7 @@ impl DeclPosIndex {
         self.server_pos = Some(ensure_slot(&mut self.positions, cur));
       }
       if let Some(id) = item.spec_id() {
-        let h = fx_hash_ci(id);
+        let h = fx_hash_ascii_lowercase(id);
         let pos_idx = ensure_slot(&mut self.positions, cur);
         self.by_hash.entry(h).or_insert(pos_idx);
       }
@@ -393,7 +385,7 @@ impl DeclPosIndex {
     }
   }
   fn resolve_ci(&self, items: &[ConfigValue], id: &str) -> Option<&DeclPos> {
-    if let Some(&pos_idx) = self.by_hash.get(&fx_hash_ci(id)) {
+    if let Some(&pos_idx) = self.by_hash.get(&fx_hash_ascii_lowercase(id)) {
       let pos = &self.positions[pos_idx];
       if resolve_items_idx_path(items, pos.as_slice()).and_then(ConfigValue::spec_id).is_some_and(|s| s.eq_ignore_ascii_case(id)) {
         return Some(pos);

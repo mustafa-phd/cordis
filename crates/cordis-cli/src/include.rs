@@ -1,5 +1,4 @@
 use crate::config::{InterpolationIssue, SourceLocation, builtin_service_feature};
-use crate::macros::{FxHashMap, FxHashSet};
 #[cfg(feature = "template")]
 use crate::wasm_host::parse_template_intercept;
 use crate::wasm_host::{VerifiedBootEntry, WasmPluginTable, WasmSpawnerState, parse_fs_intercept};
@@ -8,7 +7,7 @@ use crate::{DEFAULT_ENV_SEPARATOR, GROUP_NAME, MAX_CONFIG_FILE_BYTES, ensure};
 use cordis_core::lock::lock;
 use cordis_core::{AggregateError, Component as CoreComponent, Context, CoreError, EffectOutput, Fiber, FiberOptions, Inject, RealmId, Service};
 use cordis_fs::{Fs, FsError, FsErrorCode, PathInput, WatchFilter, WatchOptions, Watcher};
-use cordis_integrity::{Blake3Hash, IntegrityError, IntegrityLedger, blake3_hash};
+use cordis_integrity::{Blake3Hash, FxHashMap, FxHashSet, IntegrityError, IntegrityLedger, blake3_hash};
 use cordis_package_wasm::is_wasm_path;
 use cordis_spec::value::{ConfigValue, PathSegment};
 #[cfg(feature = "template")]

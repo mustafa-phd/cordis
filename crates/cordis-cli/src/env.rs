@@ -1,7 +1,7 @@
 use crate::ensure;
-use crate::macros::FxHashMap;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 use cordis_fs::{CapDir, has_traversal_or_abs, is_symlink_io_error, open_dir_leaf_nofollow, read_bounded_string_display, read_bounded_string_in_dir};
+use cordis_integrity::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
