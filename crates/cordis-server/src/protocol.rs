@@ -192,7 +192,6 @@ impl RouteOptions {
       self.body_limit = o.body_limit.or(self.body_limit);
       self.timeout_ms = o.timeout_ms.or(self.timeout_ms);
       self.request_decompression = o.request_decompression.or(self.request_decompression);
-      if o.name.is_some() { self.name.clone_from(&o.name); }
       for (k, v) in &o.metadata { self.metadata.insert(k.clone(), v.clone()); }
     };
   }

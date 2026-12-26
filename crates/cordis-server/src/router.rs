@@ -634,12 +634,12 @@ fn is_rfc3986_unreserved(b: u8) -> bool {
   b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
 }
 
-fn push_percent_encoded(out: &mut String, val: &str) {
+fn push_percent_encoded_with_extra(out: &mut String, val: &str, extra: Option<u8>) {
   const HEX: &[u8; 16] = b"0123456789ABCDEF";
   let bytes = val.as_bytes();
   let mut start = 0;
   for (i, &b) in bytes.iter().enumerate() {
-    if !is_rfc3986_unreserved(b) {
+    if !is_rfc3986_unreserved(b) || extra == Some(b) {
       if i > start {
         out.push_str(&val[start..i]);
       }
@@ -654,6 +654,18 @@ fn push_percent_encoded(out: &mut String, val: &str) {
   }
 }
 
+fn push_percent_encoded(out: &mut String, val: &str) {
+  push_percent_encoded_with_extra(out, val, None);
+}
+
+fn push_segment_param(out: &mut String, val: &str) {
+  match val {
+    "." => out.push_str("%2E"),
+    ".." => out.push_str("%2E%2E"),
+    _ => push_percent_encoded(out, val),
+  }
+}
+
 #[derive(Clone)]
 struct NamedRouteTemplate {
   segs: Box<[ParsedSeg]>,
@@ -663,7 +675,9 @@ impl NamedRouteTemplate {
     let find_param = |key: &str| pairs.iter().rev().find_map(|&(k, v)| (k == key).then_some(v));
     let missing = |p: &str| ServerError::bad_request(format!("missing route parameter '{p}' for route '{route_name}'")).with_code("MISSING_ROUTE_PARAM");
     let invalid = |p: &str| ServerError::bad_request(format!("invalid empty route parameter '{p}' for route '{route_name}'")).with_code("INVALID_ROUTE_PARAM");
+    let invalid_reason = |p: &str, reason: &str| ServerError::bad_request(format!("invalid route parameter '{p}' for route '{route_name}': {reason}")).with_code("INVALID_ROUTE_PARAM");
     let mut out = String::with_capacity(self.segs.len().saturating_mul(16).max(1));
+    let mut omitted_opt: Option<&str> = None;
     for seg in &self.segs {
       match seg {
         ParsedSeg::Static(s) => {
@@ -676,26 +690,32 @@ impl NamedRouteTemplate {
             return Err(invalid(name));
           }
           out.push('/');
-          push_percent_encoded(&mut out, val);
+          push_segment_param(&mut out, val);
         }
         ParsedSeg::OptParam(name) => {
-          if let Some(val) = find_param(name)
-            && !val.is_empty()
-          {
+          if let Some(val) = find_param(name).filter(|v| !v.is_empty()) {
+            if let Some(earlier) = omitted_opt {
+              return Err(invalid_reason(name, &format!("cannot provide optional parameter while earlier optional parameter '{earlier}' is omitted")));
+            }
             out.push('/');
-            push_percent_encoded(&mut out, val);
+            push_segment_param(&mut out, val);
+          } else {
+            omitted_opt.get_or_insert(name.as_ref());
           }
         }
         ParsedSeg::Inline(matcher, names) => {
           out.push('/');
           out.push_str(&matcher.prefix);
+          let single_dot_affix = names.len() == 1 && ((matcher.prefix.as_ref() == "." && matcher.suffix.is_empty()) || (matcher.prefix.is_empty() && matcher.suffix.as_ref() == "."));
           for (idx, name) in names.iter().enumerate() {
             let val = find_param(name).ok_or_else(|| missing(name))?;
             if val.is_empty() {
               return Err(invalid(name));
             }
-            push_percent_encoded(&mut out, val);
-            if let Some(sep) = matcher.seps.get(idx) {
+            let sep = matcher.seps.get(idx);
+            let extra = sep.and_then(|s| s.as_bytes().first().copied()).or_else(|| (single_dot_affix && val == ".").then_some(b'.'));
+            push_percent_encoded_with_extra(&mut out, val, extra);
+            if let Some(sep) = sep {
               out.push_str(sep);
             }
           }
@@ -704,10 +724,16 @@ impl NamedRouteTemplate {
         ParsedSeg::Wildcard(name) => {
           let key = name.as_deref().unwrap_or("*");
           let val = find_param(key).ok_or_else(|| missing(key))?;
-          let trimmed = val.trim_start_matches('/');
+          let trimmed = val.strip_prefix('/').unwrap_or(val);
           if !trimmed.is_empty() {
             out.push('/');
             for (idx, part) in trimmed.split('/').enumerate() {
+              if part.is_empty() {
+                return Err(invalid_reason(key, "wildcard value contains an empty path segment"));
+              }
+              if part == "." || part == ".." {
+                return Err(invalid_reason(key, "wildcard value cannot contain '.' or '..' path segments"));
+              }
               if idx > 0 {
                 out.push('/');
               }
