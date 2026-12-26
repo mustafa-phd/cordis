@@ -104,13 +104,29 @@ impl IpRange {
 }
 
 fwd_methods! {
+  #[inline]
+  fn parse_port_bytes(b: &[u8]) -> Option<u16> => {
+    bail_if!(b.is_empty(), None);
+    let mut val = 0u32;
+    for &c in b {
+      let d = c.wrapping_sub(b'0');
+      bail_if!(d > 9, None);
+      val = val * 10 + u32::from(d);
+      bail_if!(val > u32::from(u16::MAX), None);
+    }
+    Some(val as u16)
+  };
+  #[inline]
   pub fn parse_bracketed_ipv6(s: &str) -> Option<(Ipv6Addr, Option<u16>)> => {
-    let (inner, after) = s.strip_prefix('[')?.split_once(']')?;
-    let port = if after.is_empty() { None } else { Some(after.strip_prefix(':').filter(|p| p.bytes().all(|b| b.is_ascii_digit()))?.parse::<u16>().ok()?) };
+    let rest = s.strip_prefix('[')?;
+    let end = memchr::memchr(b']', rest.as_bytes())?;
+    let (inner, after) = (&rest[..end], &rest[end + 1..]);
+    let port = if after.is_empty() { None } else { Some(parse_port_bytes(after.strip_prefix(':')?.as_bytes())?) };
     Some((inner.parse().ok()?, port))
   };
+  #[inline]
   pub fn split_host_port(s: &str) -> Option<(&str, Option<u16>)> => match s.rsplit_once(':') {
-    Some((h, p)) if !h.contains(':') && p.bytes().all(|b| b.is_ascii_digit()) => Some((h, Some(p.parse::<u16>().ok()?))),
+    Some((h, p)) if !h.contains(':') => Some((h, Some(parse_port_bytes(p.as_bytes())?))),
     Some(_) => None,
     None => Some((s, None)),
   };
@@ -122,7 +138,7 @@ fwd_methods! {
     }
     merged
   };
-  #[inline]
+  #[inline(always)]
   fn search_cidr_ranges[T: Copy + Ord](any: bool, ranges: &[(T, T)], bits: T) -> bool => {
     bail_if!(any, true);
     if ranges.len() <= 8 { ranges.iter().any(|&(lo, hi)| bits >= lo && bits <= hi) } else { let idx = ranges.partition_point(|&(lo, _)| lo <= bits); idx > 0 && bits <= ranges[idx - 1].1 }
@@ -267,8 +283,9 @@ impl HostPatternSet {
   fwd_methods! {
     pub fn from_ip_ranges(ranges: impl IntoIterator<Item = IpRange>) -> Self => { let mut out = Self::default(); out.compile_cidrs(ranges); out };
     pub fn is_empty(&self) -> bool => !self.wildcard && self.ips.is_empty() && self.exact.is_empty() && self.suffixes.is_empty() && !self.any_v4 && !self.any_v6 && self.v4_cidrs.is_empty() && self.v6_cidrs.is_empty();
-    #[inline] fn matches_cidr(&self, ip: IpAddr) -> bool => match ip { IpAddr::V4(a) => search_cidr_ranges(self.any_v4, &self.v4_cidrs, u32::from(a)), IpAddr::V6(a) => search_cidr_ranges(self.any_v6, &self.v6_cidrs, u128::from(a)) };
-    #[inline] pub fn matches_cidr_ip(&self, ip: IpAddr) -> bool => self.matches_cidr(if ip.is_ipv6() { normalize_ip(ip) } else { ip });
+    #[inline(always)] fn matches_cidr(&self, ip: IpAddr) -> bool => match ip { IpAddr::V4(a) => search_cidr_ranges(self.any_v4, &self.v4_cidrs, u32::from(a)), IpAddr::V6(a) => search_cidr_ranges(self.any_v6, &self.v6_cidrs, u128::from(a)) };
+    #[inline(always)] pub fn matches_cidr_ip(&self, ip: IpAddr) -> bool => self.matches_cidr(if ip.is_ipv6() { normalize_ip(ip) } else { ip });
+    #[inline(always)] pub fn matches_normalized_cidr_ip(&self, ip: IpAddr) -> bool => self.matches_cidr(ip);
     #[inline] fn matches_ip(&self, ip: IpAddr, port: Option<u16>) -> bool => { let ip = if ip.is_ipv6() { normalize_ip(ip) } else { ip }; (!self.ips.is_empty() && self.ips.get(&ip).is_some_and(|pm| pm.matches(port))) || self.matches_cidr(ip) };
     #[inline] pub fn matches_ip_addr(&self, ip: IpAddr) -> bool => self.wildcard || self.matches_ip(ip, None);
     pub fn from_acl_patterns(patterns: &[String]) -> Self => { let (mut out, mut cidrs) = (Self::default(), Vec::new()); for raw in patterns { let _ = out.insert_entry(raw.trim(), false, &mut cidrs); } out };

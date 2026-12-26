@@ -1,18 +1,100 @@
 pub use cordis_http::IpRange;
 use cordis_http::{HostPatternSet, normalize_ip, parse_bracketed_ipv6};
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+#[inline]
+fn trim_ip_token(raw: &str) -> &str {
+  let b = raw.as_bytes();
+  let (mut s, mut e) = (0usize, b.len());
+  while s < e && matches!(b[s], b' ' | b'\t') {
+    s += 1;
+  }
+  while e > s && matches!(b[e - 1], b' ' | b'\t') {
+    e -= 1;
+  }
+  while s < e && b[s] == b'"' {
+    s += 1;
+  }
+  while e > s && b[e - 1] == b'"' {
+    e -= 1;
+  }
+  &raw[s..e]
+}
+
+#[inline]
+fn parse_ipv4_opt_port(b: &[u8]) -> Option<Ipv4Addr> {
+  let (mut octets, mut i, mut part) = ([0u8; 4], 0usize, 0usize);
+  while part < 4 {
+    if i >= b.len() {
+      return None;
+    }
+    let d0 = b[i].wrapping_sub(b'0');
+    if d0 > 9 {
+      return None;
+    }
+    let mut val = u16::from(d0);
+    i += 1;
+    if d0 != 0 {
+      while i < b.len() {
+        let d = b[i].wrapping_sub(b'0');
+        if d > 9 {
+          break;
+        }
+        val = val * 10 + u16::from(d);
+        if val > 255 {
+          return None;
+        }
+        i += 1;
+      }
+    } else if i < b.len() && b[i].is_ascii_digit() {
+      return None;
+    }
+    octets[part] = val as u8;
+    part += 1;
+    if part < 4 {
+      if i >= b.len() || b[i] != b'.' {
+        return None;
+      }
+      i += 1;
+    }
+  }
+  if i == b.len() {
+    return Some(Ipv4Addr::from(octets));
+  }
+  if b[i] != b':' || i + 1 >= b.len() {
+    return None;
+  }
+  let mut port = 0u32;
+  for &c in &b[i + 1..] {
+    let d = c.wrapping_sub(b'0');
+    if d > 9 {
+      return None;
+    }
+    port = port * 10 + u32::from(d);
+    if port > u32::from(u16::MAX) {
+      return None;
+    }
+  }
+  Some(Ipv4Addr::from(octets))
+}
 
 #[inline]
 pub fn parse_ip(raw: &str) -> Option<IpAddr> {
-  let s = raw.trim_matches([' ', '\t']).trim_matches('"');
-  if s.is_empty() {
+  let s = trim_ip_token(raw);
+  let b = s.as_bytes();
+  if b.is_empty() {
     return None;
   }
-  if s.starts_with('[') {
+  if b[0] == b'[' {
     return parse_bracketed_ipv6(s).map(|(v, _)| normalize_ip(IpAddr::V6(v)));
   }
-  s.parse::<IpAddr>().ok().map(normalize_ip).or_else(|| s.parse::<SocketAddrV4>().ok().map(|sa| IpAddr::V4(*sa.ip())))
+  if b[0].is_ascii_digit()
+    && let Some(v4) = parse_ipv4_opt_port(b)
+  {
+    return Some(IpAddr::V4(v4));
+  }
+  s.parse::<Ipv6Addr>().ok().map(|v| normalize_ip(IpAddr::V6(v)))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,25 +158,32 @@ impl TrustProxyMatcher {
     !matches!(self.0, CompiledTrustProxy::None)
   }
   #[inline]
-  fn is_trusted(&self, ip: IpAddr, hop: usize) -> bool {
-    match &self.0 {
-      CompiledTrustProxy::None => false,
-      CompiledTrustProxy::All => true,
-      CompiledTrustProxy::Hops(n) => hop < *n,
-      CompiledTrustProxy::Ranges(set) => set.matches_cidr_ip(ip),
-    }
-  }
-  #[inline]
   pub fn resolve_client_ip(&self, peer_ip: IpAddr, xff: Option<&str>) -> IpAddr {
     let mut client = if peer_ip.is_ipv6() { normalize_ip(peer_ip) } else { peer_ip };
-    if self.is_trusted(client, 0)
-      && let Some(xff) = xff
-    {
-      for (hop, part) in (1usize..).zip(xff.rsplit(',')) {
-        let Some(ip) = parse_ip(part) else { break };
-        client = ip;
-        if !self.is_trusted(ip, hop) {
-          break;
+    let Some(xff) = xff else { return client };
+    match &self.0 {
+      CompiledTrustProxy::None => {}
+      CompiledTrustProxy::All => {
+        for part in xff.rsplit(',') {
+          let Some(ip) = parse_ip(part) else { break };
+          client = ip;
+        }
+      }
+      CompiledTrustProxy::Hops(n) => {
+        for part in xff.rsplit(',').take(*n) {
+          let Some(ip) = parse_ip(part) else { break };
+          client = ip;
+        }
+      }
+      CompiledTrustProxy::Ranges(set) => {
+        if set.matches_normalized_cidr_ip(client) {
+          for part in xff.rsplit(',') {
+            let Some(ip) = parse_ip(part) else { break };
+            client = ip;
+            if !set.matches_normalized_cidr_ip(ip) {
+              break;
+            }
+          }
         }
       }
     }
