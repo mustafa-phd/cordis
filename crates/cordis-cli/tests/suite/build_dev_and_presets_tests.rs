@@ -6,9 +6,9 @@ use cordis_cli::{
   DevExec, DevOptions, DevShortcut, DoctorOptions, EnvLoadOptions, Include, IncludeConfig, KeygenOptions, PluginBuildConfig, PluginBuildOutcome, PluginToolchain, SUPPORTED_WIT_WORLDS,
   SignLedgerOptions, SignWasmOptions, VerifyWasmOptions, WorkerConfig, browser_open_command, build_all_plugins_with_signing_and_env, build_dependency_graph, build_single_plugin_with_signing_and_env,
   detect_plugin_toolchain, extract_process_env, format_dev_shortcut_help, format_dev_urls, is_dangerous_env_key, load_cli_env_for_config, load_confined_sidecar_manifest, load_secret_key,
-  load_secret_key_async, matches_source_watch_path_with_filters, parse_args, parse_dev_shortcut, preset_build_steps, resolve_plugin_builds, resolve_plugin_toolchain, resolve_wit_contract_for_world,
-  run_build, run_dev, run_doctor, run_keygen, run_sign_ledger, run_sign_wasm, run_verify_wasm, run_wit_for_world, should_enable_dev_shortcuts, validate_rust_plugin_source,
-  validate_secret_key_permissions, validate_wasm_build_target, validate_wit_world,
+  load_secret_key_async, matches_source_watch_path_with_filters, parse_args, parse_dev_shortcut, preset_build_steps, resolve_dev_open_url, resolve_plugin_builds, resolve_plugin_toolchain,
+  resolve_wit_contract_for_world, run_build, run_dev, run_doctor, run_keygen, run_sign_ledger, run_sign_wasm, run_verify_wasm, run_wit_for_world, should_enable_dev_shortcuts,
+  validate_rust_plugin_source, validate_secret_key_permissions, validate_wasm_build_target, validate_wit_world,
 };
 use cordis_core::Context;
 use cordis_integrity::{IntegrityLedger, MlDsa65Keypair, PostcardCodec, TrustStore, blake3_hash};
@@ -392,7 +392,40 @@ fn dev_shortcuts_parsing_formatting_and_tty_gating() {
   let fb = format_dev_urls(None, None);
   assert!(fb.contains("not running") && fb.contains("disabled"));
   let (prog, args) = browser_open_command("http://127.0.0.1:8080");
-  assert!(!prog.is_empty() && args.iter().any(|a| a == "http://127.0.0.1:8080"));
+  assert!(!prog.is_empty() && !prog.eq_ignore_ascii_case("cmd") && !prog.eq_ignore_ascii_case("cmd.exe") && args.iter().any(|a| a == "http://127.0.0.1:8080"));
+  let query_url = "http://127.0.0.1:8080/search?a=1&b=2#top";
+  let (qprog, qargs) = browser_open_command(query_url);
+  assert!(!qprog.eq_ignore_ascii_case("cmd") && !qprog.eq_ignore_ascii_case("cmd.exe") && qargs.iter().any(|a| a == query_url));
+  #[cfg(target_os = "windows")]
+  assert_eq!((qprog, qargs.as_slice()), ("rundll32.exe", &["url.dll,FileProtocolHandler".to_owned(), query_url.to_owned()][..]));
+  #[cfg(target_os = "macos")]
+  assert_eq!((qprog, qargs.as_slice()), ("open", &[query_url.to_owned()][..]));
+  #[cfg(not(any(target_arch = "wasm32", target_os = "macos", target_os = "windows")))]
+  assert_eq!((qprog, qargs.as_slice()), ("xdg-open", &[query_url.to_owned()][..]));
+  for (path, expected) in [
+    (None, "http://127.0.0.1:8080/"),
+    (Some(""), "http://127.0.0.1:8080/"),
+    (Some("   "), "http://127.0.0.1:8080/"),
+    (Some("/"), "http://127.0.0.1:8080/"),
+    (Some("/docs"), "http://127.0.0.1:8080/docs"),
+    (Some("/search?a=1&b=2"), "http://127.0.0.1:8080/search?a=1&b=2"),
+    (Some("dashboard?tab=1"), "http://127.0.0.1:8080/dashboard?tab=1"),
+    (Some("#section"), "http://127.0.0.1:8080/#section"),
+    (Some("?k=hello%20world&b=2"), "http://127.0.0.1:8080/?k=hello%20world&b=2"),
+  ] {
+    assert_eq!(resolve_dev_open_url("http://127.0.0.1:8080", path).unwrap(), expected);
+  }
+  assert_eq!(resolve_dev_open_url("https://127.0.0.1:8443/app/", Some("dashboard?tab=1")).unwrap(), "https://127.0.0.1:8443/app/dashboard?tab=1");
+  for bad_path in [
+    "/docs foo", "a b", "\\evil.com", "/\\evil.com", "/docs\\sub", "/docs\0", "/docs\n", "/docs\r", "\t", "http://evil.com/path", "https://evil.com/path", "//evil.com/path",
+    "//127.0.0.1:8080@evil.com/path", "http://127.0.0.1:8080@evil.com/path", "javascript:alert(1)", "file:///etc/passwd", "file:/etc/passwd", "http:evil.com",
+  ] {
+    assert!(resolve_dev_open_url("http://127.0.0.1:8080", Some(bad_path)).is_err(), "expected error for `{bad_path:?}`");
+  }
+  for bad_base in ["file:///tmp", "javascript:alert(1)", "ftp://127.0.0.1:21", "not-a-url"] {
+    assert!(resolve_dev_open_url(bad_base, None).is_err(), "expected error for base `{bad_base}`");
+    assert!(resolve_dev_open_url(bad_base, Some("/docs")).is_err(), "expected error for base `{bad_base}`");
+  }
 }
 #[cfg(unix)]
 crate::common::mt_test!(dev_shortcut_dispatch_rebuilds_and_quits_and_non_tty_falls_back_to_shutdown, async {
