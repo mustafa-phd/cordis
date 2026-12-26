@@ -83,7 +83,7 @@ fn service_clean() -> LoggerService {
 }
 fn msg_full(sn: u64, ts: u64, name: &str, kind: LoggerType, args: Vec<LogValue>, bindings: Bindings) -> Message {
   let level = [LoggerLevel::Error, LoggerLevel::Warn, LoggerLevel::Info, LoggerLevel::Debug, LoggerLevel::Trace][kind as usize].as_u8();
-  Message { sn, ts, name: Arc::from(name), kind, level, args, bindings, trace_id: None, span_id: None, trace_flags: 0 }
+  Message { sn, ts, name: Arc::from(name), kind, level, args, bindings, trace_id: None, span_id: None, trace_flags: 0, span_name: None }
 }
 fn make_msg(sn: u64, ts: u64, name: &str, kind: LoggerType, text: &str) -> Message {
   msg_full(sn, ts, name, kind, vec![LogValue::from(text)], Bindings::default())
@@ -3445,7 +3445,7 @@ fn otel_span_nested_in_scope_and_panic_unwind_restores_parent() {
   assert_eq!(child.trace_flags(), root.trace_flags());
 
   let ret = root.in_scope(|| {
-    assert_eq!(Span::current(), Some(root));
+    assert_eq!(Span::current(), Some(root.clone()));
     log.info(vec!["in-root-1".into()]);
 
     let nested = Span::current_or_root();
@@ -3453,24 +3453,24 @@ fn otel_span_nested_in_scope_and_panic_unwind_restores_parent() {
     assert_ne!(nested.span_id(), root.span_id());
 
     child.in_scope(|| {
-      assert_eq!(Span::current(), Some(child));
+      assert_eq!(Span::current(), Some(child.clone()));
       log.info_fields(vec!["in-child".into()], [("op", LogValue::from("db"))]);
     });
 
-    assert_eq!(Span::current(), Some(root));
+    assert_eq!(Span::current(), Some(root.clone()));
     log.info(vec!["in-root-after-child".into()]);
 
     let panic_span = root.child();
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
       panic_span.in_scope(|| {
-        assert_eq!(Span::current(), Some(panic_span));
+        assert_eq!(Span::current(), Some(panic_span.clone()));
         log.warn(vec!["before-panic".into()]);
         panic!("simulated failure");
       });
     }));
     assert!(res.is_err());
 
-    assert_eq!(Span::current(), Some(root));
+    assert_eq!(Span::current(), Some(root.clone()));
     log.info(vec!["in-root-after-panic".into()]);
     42usize
   });
@@ -3505,6 +3505,7 @@ async fn otel_instrument_isolates_interleaved_async_futures() {
   let log_a = svc.logger("async:a");
   let log_b = svc.logger("async:b");
 
+  let span_a_child_inner = span_a_child.clone();
   let fut_a = async move {
     log_a.info(vec!["a-1".into()]);
     tokio::task::yield_now().await;
@@ -3513,11 +3514,11 @@ async fn otel_instrument_isolates_interleaved_async_futures() {
       tokio::task::yield_now().await;
       log_a.info(vec!["a-child-2".into()]);
     }
-    .instrument(span_a_child)
+    .instrument(span_a_child_inner)
     .await;
     log_a.info(vec!["a-2".into()]);
   }
-  .instrument(span_a);
+  .instrument(span_a.clone());
 
   let fut_b = async move {
     log_b.info(vec!["b-1".into()]);
@@ -3526,7 +3527,7 @@ async fn otel_instrument_isolates_interleaved_async_futures() {
     tokio::task::yield_now().await;
     log_b.info(vec!["b-3".into()]);
   }
-  .instrument(span_b);
+  .instrument(span_b.clone());
 
   let (ha, hb) = (tokio::spawn(fut_a), tokio::spawn(fut_b));
   ha.await.unwrap();
@@ -3622,23 +3623,23 @@ fn otel_invalid_span_context_rejected_in_activation_child_and_formatting() {
     for ctx in invalid_cases {
       let invalid_span = Span::from_context(ctx);
       invalid_span.in_scope(|| {
-        assert_eq!(Span::current(), Some(root));
+        assert_eq!(Span::current(), Some(root.clone()));
         assert_eq!(SpanContext::current(), Some(root.context()));
         log.info(vec!["invalid-nested".into()]);
       });
-      assert_eq!(Span::current(), Some(root));
+      assert_eq!(Span::current(), Some(root.clone()));
     }
 
     // Out-of-order guard drop: dropping a no-op invalid guard while a valid child is active must not clear the child.
     let child = root.child();
     let invalid_guard = Span::from_context(invalid_cases[1]).enter();
     let child_guard = child.enter();
-    assert_eq!(Span::current(), Some(child));
+    assert_eq!(Span::current(), Some(child.clone()));
     drop(invalid_guard);
-    assert_eq!(Span::current(), Some(child));
+    assert_eq!(Span::current(), Some(child.clone()));
     log.info(vec!["child-after-invalid-guard-drop".into()]);
     drop(child_guard);
-    assert_eq!(Span::current(), Some(root));
+    assert_eq!(Span::current(), Some(root.clone()));
   });
   assert_eq!(Span::current(), None);
 
@@ -3691,7 +3692,7 @@ async fn otel_invalid_instrument_preserves_valid_parent_span() {
     .await;
     log.info(vec!["outer-after".into()]);
   }
-  .instrument(parent)
+  .instrument(parent.clone())
   .await;
 
   let snap = cap.snapshot();
@@ -4008,5 +4009,312 @@ fn nested_log_value_array_object_parity_and_bounds() {
 
     let raw_pc = postcard::to_allocvec(&deep_msg).unwrap();
     assert_eq!(Message::from_postcard(&raw_pc), Err(PostcardDecodeError::DepthExceeded { max: DEFAULT_MAX_POSTCARD_DEPTH }));
+  }
+}
+
+#[test]
+fn named_spans_nested_scoping_precedence_and_panic_restore() {
+  let svc = service_clean();
+  let cap = rec(LoggerLevel::Trace);
+  svc.register_exporter(cap.clone());
+
+  let base_log = svc.logger("http:handler");
+  let child_log = base_log.child([("shared", LogValue::from("logger-child")), ("logger_only", LogValue::from("from-logger")), ("all_four", LogValue::from("logger-child"))]);
+
+  // Anonymous span has no name or fields.
+  let anon = Span::root();
+  assert_eq!(anon.name(), None);
+  assert!(anon.fields().is_empty());
+  assert_eq!(anon.field("k"), None);
+
+  // Named root with duplicate keys (last-write-wins).
+  let outer = Span::named_with_fields(
+    "http:request",
+    [
+      ("req_id", LogValue::from("req-old")),
+      ("req_id", LogValue::from("req-1")),
+      ("outer_only", LogValue::from("outer")),
+      ("inner_override", LogValue::from("outer")),
+      ("shared", LogValue::from("outer")),
+      ("all_four", LogValue::from("outer")),
+    ],
+  );
+  assert_eq!(outer.name(), Some("http:request"));
+  assert_eq!(outer.field("req_id"), Some(&LogValue::from("req-1")));
+  assert_eq!(outer.fields().len(), 5);
+
+  outer.in_scope(|| {
+    assert_eq!(Span::current(), Some(outer.clone()));
+    base_log.info(vec!["in-outer".into()]);
+
+    // Derive child via current_or_root_named_with_fields (inherits outer fields, overrides colliding keys).
+    let inner = Span::current_or_root_named_with_fields(
+      "db:query",
+      [("inner_override", LogValue::from("inner")), ("inner_only", LogValue::Uint(7)), ("shared", LogValue::from("inner")), ("all_four", LogValue::from("inner"))],
+    );
+    assert_eq!(inner.trace_id(), outer.trace_id());
+    assert_ne!(inner.span_id(), outer.span_id());
+    assert_eq!(inner.name(), Some("db:query"));
+    assert_eq!(inner.field("req_id"), Some(&LogValue::from("req-1")));
+    assert_eq!(inner.field("inner_override"), Some(&LogValue::from("inner")));
+
+    inner.in_scope(|| {
+      assert_eq!(Span::current(), Some(inner.clone()));
+      // 4-tier precedence: per-call > logger child > inner span > outer span.
+      child_log.info_fields(vec!["in-inner-4tier".into()], [("all_four", LogValue::from("per-call")), ("call_only", LogValue::Bool(true))]);
+
+      // Named child without extra fields inherits inner's fields without copying.
+      let sub = Span::current_or_root_named("db:decode");
+      assert_eq!(sub.name(), Some("db:decode"));
+      assert_eq!(sub.fields(), inner.fields());
+      sub.in_scope(|| {
+        base_log.info(vec!["in-sub".into()]);
+      });
+
+      // Anonymous span nested inside named span clears span_name and span fields, then restores inner on drop.
+      anon.in_scope(|| {
+        assert_eq!(Span::current(), Some(anon.clone()));
+        base_log.info(vec!["in-anon-nested".into()]);
+      });
+      assert_eq!(Span::current(), Some(inner.clone()));
+
+      // Invalid named span must not disturb active inner span.
+      let invalid_named = Span::from_context_named(SpanContext::new([0; 16], [0; 8], TRACE_FLAG_SAMPLED), "bad:span", [("bad", LogValue::from("x"))]);
+      invalid_named.in_scope(|| {
+        assert_eq!(Span::current(), Some(inner.clone()));
+      });
+      assert!(invalid_named.child_named_with_fields("fresh", [("k", LogValue::from("v"))]).field("bad").is_none());
+    });
+
+    // Panic unwind inside nested named span must restore outer context and metadata.
+    let panic_child = outer.child_named_with_fields("panic:op", [("req_id", LogValue::from("req-panic")), ("extra", LogValue::Int(9))]);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      panic_child.in_scope(|| {
+        assert_eq!(Span::current(), Some(panic_child.clone()));
+        base_log.warn(vec!["before-panic".into()]);
+        panic!("boom");
+      });
+    }));
+    assert!(res.is_err());
+    assert_eq!(Span::current(), Some(outer.clone()));
+    base_log.info(vec!["after-panic".into()]);
+  });
+
+  assert_eq!(Span::current(), None);
+  base_log.info(vec!["outside".into()]);
+
+  // Named span with no fields via current_or_root_named outside any active span.
+  let root_named_only = Span::current_or_root_named("standalone:job");
+  assert_eq!(root_named_only.name(), Some("standalone:job"));
+  assert!(root_named_only.fields().is_empty());
+  root_named_only.in_scope(|| {
+    base_log.info(vec!["in-standalone".into()]);
+  });
+
+  let snap = cap.snapshot();
+  assert_eq!(snap.len(), 8);
+
+  // [0] in-outer
+  assert_eq!(snap[0].span_name.as_deref(), Some("http:request"));
+  assert_eq!(snap[0].bindings.get("req_id"), Some(&LogValue::from("req-1")));
+  assert_eq!(snap[0].bindings.get("inner_override"), Some(&LogValue::from("outer")));
+
+  // [1] in-inner-4tier: verify Bindings::get, len, iter, eq, Pretty, JSON, and Postcard all resolve identical precedence.
+  let m4 = &snap[1];
+  assert_eq!(m4.span_name.as_deref(), Some("db:query"));
+  let expected_map: BTreeMap<String, LogValue> = BTreeMap::from([
+    ("all_four".into(), LogValue::from("per-call")),
+    ("call_only".into(), LogValue::Bool(true)),
+    ("inner_only".into(), LogValue::Uint(7)),
+    ("inner_override".into(), LogValue::from("inner")),
+    ("logger_only".into(), LogValue::from("from-logger")),
+    ("outer_only".into(), LogValue::from("outer")),
+    ("req_id".into(), LogValue::from("req-1")),
+    ("shared".into(), LogValue::from("logger-child")),
+  ]);
+  assert_eq!(m4.bindings.len(), expected_map.len());
+  for (k, v) in &expected_map {
+    assert_eq!(m4.bindings.get(k), Some(v), "key={k}");
+  }
+  assert_eq!(m4.bindings.get("missing"), None);
+  let iter_entries: Vec<(String, LogValue)> = m4.bindings.iter().map(|(k, v)| (k.to_owned(), v.clone())).collect();
+  let expected_entries: Vec<(String, LogValue)> = expected_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+  assert_eq!(iter_entries, expected_entries);
+  assert_eq!(m4.bindings, Bindings::from(expected_map.clone()));
+
+  let pretty_opts = fo(OutputFormat::Pretty, false, TimestampFormat::Iso8601, false);
+  let pretty = enc_str(pretty_opts, m4);
+  assert!(
+    pretty.contains("all_four=per-call call_only=true inner_only=7 inner_override=inner logger_only=from-logger outer_only=outer req_id=req-1 shared=logger-child span_name=db:query trace_id="),
+    "unexpected pretty: {pretty}"
+  );
+
+  let pc = m4.to_postcard().unwrap();
+  assert_eq!(pc, postcard::to_allocvec(m4.as_ref()).unwrap());
+  let decoded = Message::from_postcard(&pc).unwrap();
+  assert_eq!(decoded, **m4);
+  assert_eq!(decoded.span_name.as_deref(), Some("db:query"));
+
+  #[cfg(feature = "json")]
+  {
+    let j = enc_json(FormatOptions { format: OutputFormat::Json, ..pretty_opts }, m4);
+    assert_eq!(j["span_name"], "db:query");
+    assert_eq!(
+      j["bindings"],
+      serde_json::json!({
+        "all_four": "per-call",
+        "call_only": true,
+        "inner_only": 7,
+        "inner_override": "inner",
+        "logger_only": "from-logger",
+        "outer_only": "outer",
+        "req_id": "req-1",
+        "shared": "logger-child",
+      })
+    );
+  }
+
+  // [2] in-sub
+  assert_eq!(snap[2].span_name.as_deref(), Some("db:decode"));
+  assert_eq!(snap[2].bindings.get("inner_override"), Some(&LogValue::from("inner")));
+  assert_eq!(snap[2].bindings.get("req_id"), Some(&LogValue::from("req-1")));
+
+  // [3] in-anon-nested
+  assert_eq!(snap[3].span_name, None);
+  assert!(snap[3].bindings.is_empty());
+  assert_eq!(span_of(&snap[3]), (Some(anon.trace_id()), Some(anon.span_id()), TRACE_FLAG_SAMPLED));
+
+  // [4] before-panic
+  assert_eq!(snap[4].span_name.as_deref(), Some("panic:op"));
+  assert_eq!(snap[4].bindings.get("req_id"), Some(&LogValue::from("req-panic")));
+  assert_eq!(snap[4].bindings.get("extra"), Some(&LogValue::Int(9)));
+
+  // [5] after-panic (restored to outer!)
+  assert_eq!(snap[5].span_name.as_deref(), Some("http:request"));
+  assert_eq!(snap[5].bindings.get("req_id"), Some(&LogValue::from("req-1")));
+  assert_eq!(snap[5].bindings.get("extra"), None);
+
+  // [6] outside
+  assert_eq!(snap[6].span_name, None);
+  assert!(snap[6].bindings.is_empty());
+  assert_eq!(span_of(&snap[6]), (None, None, 0));
+
+  // [7] in-standalone
+  assert_eq!(snap[7].span_name.as_deref(), Some("standalone:job"));
+  assert!(snap[7].bindings.is_empty());
+
+  // Shadowed non-finite float in span field must pass JSON serialization when overridden.
+  #[cfg(feature = "json")]
+  {
+    let inf_span = Span::named_with_fields("float:span", [("bad", LogValue::Float(f64::INFINITY)), ("ok", LogValue::Int(1))]);
+    let cap2 = rec(LoggerLevel::Trace);
+    let svc2 = service_clean();
+    svc2.register_exporter(cap2.clone());
+    let l2 = svc2.logger("f");
+    inf_span.in_scope(|| {
+      l2.info_fields(vec!["shadowed".into()], [("bad", LogValue::Int(42))]);
+    });
+    let j = enc_json(fo(OutputFormat::Json, false, TimestampFormat::Iso8601, false), &cap2.snapshot()[0]);
+    assert_eq!(j["span_name"], "float:span");
+    assert_eq!(j["bindings"], serde_json::json!({"bad": 42, "ok": 1}));
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(flavor = "current_thread")]
+async fn named_spans_async_instrument_interleaved_and_nested() {
+  let svc = service_clean();
+  let cap = rec(LoggerLevel::Trace);
+  svc.register_exporter(cap.clone());
+  let log = svc.logger("async:svc");
+
+  let span_a = Span::from_context_named(SpanContext::new([0x11; 16], [0xA1; 8], TRACE_FLAG_SAMPLED), "req:a", [("tenant", LogValue::from("acme")), ("stage", LogValue::from("entry"))]);
+  let span_a_child = span_a.child_named_with_fields("req:a:db", [("stage", LogValue::from("db")), ("table", LogValue::from("users"))]);
+  let span_b = Span::from_context_named(SpanContext::new([0x22; 16], [0xB2; 8], TRACE_FLAG_SAMPLED), "req:b", [("tenant", LogValue::from("globex"))]);
+
+  let log_a = log.clone();
+  let fut_a = async move {
+    log_a.info(vec!["a-1".into()]);
+    tokio::task::yield_now().await;
+    async {
+      log_a.info(vec!["a-child-1".into()]);
+      tokio::task::yield_now().await;
+      log_a.info(vec!["a-child-2".into()]);
+    }
+    .instrument(span_a_child)
+    .await;
+    log_a.info(vec!["a-2".into()]);
+  }
+  .instrument(span_a);
+
+  let log_b = log.clone();
+  let fut_b = async move {
+    log_b.info(vec!["b-1".into()]);
+    tokio::task::yield_now().await;
+    log_b.info(vec!["b-2".into()]);
+  }
+  .instrument(span_b);
+
+  let (ha, hb) = (tokio::spawn(fut_a), tokio::spawn(fut_b));
+  ha.await.unwrap();
+  hb.await.unwrap();
+  assert_eq!(Span::current(), None);
+
+  let snap = cap.snapshot();
+  assert_eq!(snap.len(), 6);
+  for m in &snap {
+    match m.args[0].as_str().unwrap() {
+      "a-1" | "a-2" => {
+        assert_eq!(m.span_name.as_deref(), Some("req:a"));
+        assert_eq!(m.bindings.get("tenant"), Some(&LogValue::from("acme")));
+        assert_eq!(m.bindings.get("stage"), Some(&LogValue::from("entry")));
+        assert_eq!(m.bindings.get("table"), None);
+      }
+      "a-child-1" | "a-child-2" => {
+        assert_eq!(m.span_name.as_deref(), Some("req:a:db"));
+        assert_eq!(m.bindings.get("tenant"), Some(&LogValue::from("acme")));
+        assert_eq!(m.bindings.get("stage"), Some(&LogValue::from("db")));
+        assert_eq!(m.bindings.get("table"), Some(&LogValue::from("users")));
+      }
+      "b-1" | "b-2" => {
+        assert_eq!(m.span_name.as_deref(), Some("req:b"));
+        assert_eq!(m.bindings.get("tenant"), Some(&LogValue::from("globex")));
+        assert_eq!(m.bindings.get("stage"), None);
+      }
+      other => panic!("unexpected tag {other}"),
+    }
+  }
+}
+
+#[test]
+fn named_spans_format_pretty_json_postcard_and_sanitization() {
+  let tid: [u8; 16] = [0x01; 16];
+  let sid: [u8; 8] = [0x02; 8];
+  let base = msg_full(1, 1_700_000_000_000, "svc", LoggerType::Info, vec![LogValue::from("hi")], Bindings::default());
+  let anon = Message { trace_id: Some(tid), span_id: Some(sid), trace_flags: TRACE_FLAG_SAMPLED, span_name: None, ..base.clone() };
+  let named = Message { trace_id: Some(tid), span_id: Some(sid), trace_flags: TRACE_FLAG_SAMPLED, span_name: Some(Arc::from("op k=v\r\n\u{202E}rtl")), ..base.clone() };
+  let invalid_named = Message { trace_id: Some([0; 16]), span_id: Some(sid), trace_flags: TRACE_FLAG_SAMPLED, span_name: Some(Arc::from("leaked")), ..base };
+
+  let pretty_opts = fo(OutputFormat::Pretty, false, TimestampFormat::Iso8601, false);
+  assert!(!enc_str(pretty_opts, &anon).contains("span_name="));
+  let pretty_named = enc_str(pretty_opts, &named);
+  assert!(pretty_named.contains("span_name=\"op k=v\\r\\n\\u{202e}rtl\" trace_id="), "unexpected pretty_named: {pretty_named}");
+  assert_eq!(enc_str(pretty_opts, &invalid_named), "[I] svc hi\n");
+
+  // Postcard round-trip for named, anonymous, and invalid-span messages.
+  assert_eq!(Message::from_postcard(&named.to_postcard().unwrap()).unwrap(), named);
+  assert_eq!(named.to_postcard().unwrap(), postcard::to_allocvec(&named).unwrap());
+  assert_eq!(Message::from_postcard(&anon.to_postcard().unwrap()).unwrap(), anon);
+  assert_eq!(Message::from_postcard(&invalid_named.to_postcard().unwrap()).unwrap().span_name, None);
+
+  #[cfg(feature = "json")]
+  {
+    let json_opts = FormatOptions { format: OutputFormat::Json, ..pretty_opts };
+    let j_anon = enc_json(json_opts, &anon);
+    assert!(j_anon.get("span_name").is_none());
+    let j_named = enc_json(json_opts, &named);
+    assert_eq!(j_named["span_name"], "op k=v\r\n\\u{202e}rtl");
+    let j_inv = enc_json(json_opts, &invalid_named);
+    assert!(j_inv.get("span_name").is_none());
   }
 }
