@@ -867,7 +867,7 @@ async fn pool_parallelism_lifo_reuse_concurrent_disposal_and_metrics() {
         let (e, r) = (Arc::clone(&en), Arc::clone(&rn));
         Box::pin(async move {
           e.notify_one();
-          let _ = tokio::time::timeout(Duration::from_secs(5), r.notified()).await;
+          tokio::time::timeout(Duration::from_secs(5), r.notified()).await.expect("release pm_gate");
           Ok(vec![])
         })
       })),
@@ -1133,7 +1133,7 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
         if let Some(tx) = etx_m.lock().unwrap().take() {
           let _ = tx.send(());
         }
-        let _ = rrx_m.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        rrx_m.lock().unwrap().recv_timeout(Duration::from_secs(5)).expect("release pd_gate");
         Ok(vec![])
       })),
     )
@@ -1377,7 +1377,7 @@ async fn pooled_calls_contention_disposal_reentrancy_and_affinity() {
         Box::pin(async move {
           if n == 0 || n >= 2 {
             e.notify_one();
-            let _ = tokio::time::timeout(Duration::from_secs(5), r.notified()).await;
+            tokio::time::timeout(Duration::from_secs(5), r.notified()).await.expect("release cg gate");
           }
           Ok(vec![])
         })
@@ -1492,13 +1492,13 @@ async fn paused_time_pool_deadlines_and_idle_ttl_eviction() {
         Box::pin(async move {
           if idx == 0 {
             ef.notify_one();
-            rf.notified().await;
+            tokio::time::timeout(Duration::from_secs(5), rf.notified()).await.expect("release first tg holder");
           } else if idx == 1 {
             let w = rs.notified();
             tokio::pin!(w);
             w.as_mut().enable();
             es.notify_one();
-            w.await;
+            tokio::time::timeout(Duration::from_secs(5), w).await.expect("release second tg holder");
           }
           Ok(vec![])
         })
@@ -2286,13 +2286,13 @@ async fn on_demand_instantiation_enforces_caller_deadline() {
               if id >= 2 {
                 // Stall on-demand instantiation until released (or cancelled by caller deadline).
                 i2e.notify_one();
-                i2r.notified().await;
+                tokio::time::timeout(Duration::from_secs(5), i2r.notified()).await.expect("release init2 gate");
               }
               Ok(id.to_le_bytes().to_vec())
             }
             "work" => {
               w1e.notify_one();
-              w1r.notified().await;
+              tokio::time::timeout(Duration::from_secs(5), w1r.notified()).await.expect("release work1 gate");
               Ok(p)
             }
             "dispose" => Ok(vec![]),
@@ -2312,12 +2312,13 @@ async fn on_demand_instantiation_enforces_caller_deadline() {
   // Call #1 occupies the sole warm instance.
   let h1 = handle.clone();
   let call1 = tokio::spawn(async move { h1.call_service_bytes("s", "work", b"one").await });
-  work1_entered.notified().await;
+  tokio::time::timeout(Duration::from_secs(5), work1_entered.notified()).await.expect("call1 entered work");
 
   // Call #2 starts at t=0 (caller deadline = t+500ms) and blocks waiting for the permit.
   let h2 = handle.clone();
-  let call2 = tokio::spawn(async move { h2.call_service_bytes("s", "work", b"two").await });
-  tokio::task::yield_now().await;
+  let mut call2_fut = Box::pin(async move { h2.call_service_bytes("s", "work", b"two").await });
+  assert!(common::poll_once(&mut call2_fut).await.is_none(), "call2 must park on permit before clock advance");
+  let call2 = tokio::spawn(call2_fut);
 
   // Spend 300ms waiting for the permit, then release call #1 so it recycles its instance.
   tokio::time::advance(Duration::from_millis(300)).await;
@@ -2326,7 +2327,7 @@ async fn on_demand_instantiation_enforces_caller_deadline() {
 
   // Call #2 now acquires the permit at t=300ms, sees an empty idle pool, and enters
   // on-demand instantiate_and_apply() with only 200ms left on its caller deadline.
-  init2_entered.notified().await;
+  tokio::time::timeout(Duration::from_secs(5), init2_entered.notified()).await.expect("call2 entered on-demand init");
 
   // Advancing 250ms (t=550ms) exceeds call #2's 500ms caller deadline while staying well
   // below instantiate_and_apply's own 500ms budget (which would not fire until t=800ms).
@@ -2369,10 +2370,10 @@ async fn idle_expired_disposal_shares_call_deadline_and_aborts_on_host_dispose()
                 let n = dc.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
                   d1e.notify_one();
-                  d1r.notified().await;
+                  tokio::time::timeout(Duration::from_secs(5), d1r.notified()).await.expect("release disp1 gate");
                 } else if n == 1 {
                   d2e.notify_one();
-                  d2r.notified().await;
+                  tokio::time::timeout(Duration::from_secs(5), d2r.notified()).await.expect("release disp2 gate");
                 }
                 Ok(vec![])
               }
@@ -2399,12 +2400,12 @@ async fn idle_expired_disposal_shares_call_deadline_and_aborts_on_host_dispose()
     // Call #3 must share a single 500ms deadline across both idle disposals.
     let h3 = handle.clone();
     let call3 = tokio::spawn(async move { h3.call_service_bytes("s", "work", b"3").await });
-    disp1_entered.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), disp1_entered.notified()).await.expect("disp1 entered");
     tokio::time::advance(Duration::from_millis(300)).await;
     disp1_release.notify_one();
 
     // Second disposal starts at +300ms with only 200ms remaining on call #3's deadline.
-    disp2_entered.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), disp2_entered.notified()).await.expect("disp2 entered");
     tokio::time::advance(Duration::from_millis(250)).await;
     let err = call3.await.unwrap().expect_err("multiple idle disposals must share one max_call_duration deadline");
     assert!(matches!(err.trap_kind(), Some(WasmTrapKind::CallTimedOut { .. })), "expected CallTimedOut, got {err:?}");
@@ -2431,7 +2432,7 @@ async fn idle_expired_disposal_shares_call_deadline_and_aborts_on_host_dispose()
               "work" => Ok(p),
               "dispose" => {
                 de.notify_one();
-                dr.notified().await;
+                tokio::time::timeout(Duration::from_secs(5), dr.notified()).await.expect("release idle dispose gate");
                 Ok(vec![])
               }
               other => Err(other.to_owned()),
@@ -2450,7 +2451,7 @@ async fn idle_expired_disposal_shares_call_deadline_and_aborts_on_host_dispose()
 
     let h2 = handle.clone();
     let call2 = tokio::spawn(async move { h2.call_service_bytes("s", "work", b"2").await });
-    disp_entered.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), disp_entered.notified()).await.expect("idle dispose entered");
 
     // Host disposal must abort call2 immediately without waiting for disp_release.
     let dispose_task = tokio::spawn(async move { fiber.dispose().await });
@@ -2593,7 +2594,7 @@ async fn inline_checkin_disposal_releases_permit_and_interrupts_on_fiber_dispose
         let mut rx = disp_release_rx.clone();
         Box::pin(async move {
           de.notify_one();
-          let _ = tokio::time::timeout(Duration::from_secs(10), rx.wait_for(|&v| v)).await;
+          tokio::time::timeout(Duration::from_secs(10), rx.wait_for(|&v| v)).await.expect("release chk_disp_gate").expect("disp_release_tx open");
           Ok(vec![])
         })
       })),
@@ -2753,4 +2754,76 @@ async fn strict_trust_rejects_stripped_or_missing_manifest_after_signed_compile(
     Err(WasmHostError::DigestMismatch { .. } | WasmHostError::UnsignedPluginRejected { .. })
   ));
   loader.into_component(compiled_re, ComponentOptions::new().with_manifest(signed_inline_manifest)).expect("original signed manifest with inline sig must succeed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn loader_component_cache_zero_cap_lru_order_and_concurrent_invalidation() {
+  let wasm_a = minimal_bytes(101);
+  let wasm_b = minimal_bytes(102);
+  let wasm_c = minimal_bytes(103);
+
+  // 1. max_cached_components == 0 must never cache in component_cache or last_compiled.
+  let loader_zero = permissive_loader(WasmResourceLimits { max_cached_components: 0, ..Default::default() });
+  let z1 = compile_bytes(&loader_zero, "z-a", wasm_a.clone()).await.unwrap();
+  assert_eq!(loader_zero.compile_count(), 1);
+  let z2 = compile_bytes(&loader_zero, "z-a", wasm_a.clone()).await.unwrap();
+  assert_eq!(loader_zero.compile_count(), 2, "max_cached_components=0 must recompile on repeat call");
+  assert!(!z1.same_pre(&z2), "max_cached_components=0 must not return cached PluginPre via last_compiled");
+
+  // 2. LRU eviction order under repeated hits with max_cached_components == 2.
+  let loader_lru = permissive_loader(WasmResourceLimits { max_cached_components: 2, ..Default::default() });
+  let a1 = compile_bytes(&loader_lru, "lru-a", wasm_a.clone()).await.unwrap();
+  let b1 = compile_bytes(&loader_lru, "lru-b", wasm_b.clone()).await.unwrap();
+  assert_eq!(loader_lru.compile_count(), 2);
+
+  // Hit A (promotes A to MRU in component_cache and updates last_compiled = A), then hit A again via last_compiled.
+  let a2 = compile_bytes(&loader_lru, "lru-a", wasm_a.clone()).await.unwrap();
+  let a3 = compile_bytes(&loader_lru, "lru-a", wasm_a.clone()).await.unwrap();
+  assert_eq!(loader_lru.compile_count(), 2);
+  assert!(a1.same_pre(&a2) && a1.same_pre(&a3));
+
+  // Inserting C must evict B (LRU), keeping A cached.
+  let _c1 = compile_bytes(&loader_lru, "lru-c", wasm_c.clone()).await.unwrap();
+  assert_eq!(loader_lru.compile_count(), 3);
+  let a4 = compile_bytes(&loader_lru, "lru-a", wasm_a.clone()).await.unwrap();
+  assert_eq!(loader_lru.compile_count(), 3, "A must still be cached after C evicted B");
+  assert!(a1.same_pre(&a4));
+
+  // B was evicted so compiling B must increment compile_count and produce a new PluginPre.
+  let b2 = compile_bytes(&loader_lru, "lru-b", wasm_b.clone()).await.unwrap();
+  assert_eq!(loader_lru.compile_count(), 4, "B must have been evicted as LRU");
+  assert!(!b1.same_pre(&b2));
+
+  // Evicting the MRU/last_compiled entry (B) must force recompilation on next compile.
+  assert!(loader_lru.evict_cached_component(&wasm_b));
+  let b3 = compile_bytes(&loader_lru, "lru-b", wasm_b.clone()).await.unwrap();
+  assert_eq!(loader_lru.compile_count(), 5);
+  assert!(!b2.same_pre(&b3));
+
+  // 3. Concurrent compile + clear_component_cache + evict_cached_component completes cleanly without deadlock or stale last_compiled.
+  let loader_race = permissive_loader(WasmResourceLimits { max_cached_components: 2, ..Default::default() });
+  let mut tasks = Vec::new();
+  for i in 0..8usize {
+    let l = loader_race.clone();
+    let wa = wasm_a.clone();
+    let wb = wasm_b.clone();
+    tasks.push(tokio::spawn(async move {
+      for round in 0..8usize {
+        let bytes = if (i + round) % 2 == 0 { wa.clone() } else { wb.clone() };
+        compile_bytes(&l, "race", bytes).await.unwrap();
+        if round % 3 == 0 {
+          l.evict_cached_component(&wa);
+        } else if round % 5 == 0 {
+          l.clear_component_cache();
+        }
+      }
+    }));
+  }
+  for t in tasks {
+    tokio::time::timeout(Duration::from_secs(15), t).await.expect("concurrent cache stress must not deadlock").unwrap();
+  }
+  loader_race.clear_component_cache();
+  let before = loader_race.compile_count();
+  let _ = compile_bytes(&loader_race, "after-clear", wasm_a).await.unwrap();
+  assert_eq!(loader_race.compile_count(), before + 1, "clear_component_cache must leave last_compiled empty");
 }

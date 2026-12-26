@@ -1989,7 +1989,7 @@ async fn outbound_http_stream_download_cap_and_close_race() {
       let mut buf = vec![0u8; 4096];
       let _ = s.read(&mut buf).await;
       rn.notify_one();
-      let _ = tokio::time::timeout(Duration::from_secs(5), rln.notified()).await;
+      tokio::time::timeout(Duration::from_secs(5), rln.notified()).await.expect("release upload test server");
       let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone").await;
       let _ = s.shutdown().await;
     }
@@ -2205,7 +2205,7 @@ async fn inbound_streaming_large_body_reject_ownership_duplex_and_limit_e2e() {
           if let Some(tx) = tx_sid.lock().unwrap().take() {
             let _ = tx.send(sid);
           }
-          let _ = tokio::time::timeout(Duration::from_secs(5), release_cb.notified()).await;
+          tokio::time::timeout(Duration::from_secs(5), release_cb.notified()).await.expect("release stream_gate");
           Ok(Vec::new())
         })
       })),
@@ -2417,7 +2417,7 @@ async fn wasm_reapply_deduplicates_stateful_bridges_across_pool_lifecycle() {
           let (en, rel) = (Arc::clone(&en), Arc::clone(&rel));
           Box::pin(async move {
             en.notify_one();
-            rel.notified().await;
+            tokio::time::timeout(Duration::from_secs(5), rel.notified()).await.expect("release reapply_gate");
             Ok(Vec::new())
           })
         })),
@@ -2655,7 +2655,7 @@ async fn ssr_render_template_owned_permit_contention_and_custom_render_timeout()
     if let Some(tx) = es_c.lock().unwrap().take() {
       let _ = tx.send(());
       if let Some(rx) = rs_c.lock().unwrap().take() {
-        let _ = rx.recv();
+        rx.recv_timeout(Duration::from_secs(5)).expect("release contend host fn");
       }
     }
     if_c.fetch_sub(1, Ordering::SeqCst);
@@ -2699,7 +2699,7 @@ async fn ssr_render_template_owned_permit_contention_and_custom_render_timeout()
   let us_c = Arc::clone(&unblock_slot);
   templates2.register_host_fn("stall", move |_| {
     if let Some(rx) = us_c.lock().unwrap().take() {
-      let _ = rx.recv_timeout(Duration::from_secs(5));
+      rx.recv_timeout(Duration::from_secs(5)).expect("unblock stalled template render");
     }
     Ok(CTemplateValue::String("late".into()))
   });

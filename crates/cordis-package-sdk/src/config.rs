@@ -60,6 +60,7 @@ pub fn decode_wire_config<T: DeserializeOwned>(value: &WireConfigValue) -> Resul
 #[cfg(feature = "runtime")]
 mod streaming {
   use super::*;
+  use crate::wire::{WireCursor, WireErr};
   use core::fmt;
   use serde::de::{self, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
 
@@ -73,6 +74,17 @@ mod streaming {
     BadTag,
     BadBool,
     OutOfRange,
+  }
+
+  impl From<WireErr> for WireDeErr {
+    #[inline]
+    fn from(err: WireErr) -> Self {
+      match err {
+        WireErr::UnexpectedEnd => Self::UnexpectedEnd,
+        WireErr::BadVarint => Self::BadVarint,
+        WireErr::BadUtf8 => Self::BadUtf8,
+      }
+    }
   }
 
   impl fmt::Display for WireDeErr {
@@ -110,7 +122,7 @@ mod streaming {
   }
 
   struct WireDe<'de> {
-    bytes: &'de [u8],
+    cursor: WireCursor<'de>,
     wire_depth: usize,
     cfg_depth: usize,
   }
@@ -118,43 +130,22 @@ mod streaming {
   impl<'de> WireDe<'de> {
     #[inline]
     fn read_byte(&mut self) -> Result<u8, WireDeErr> {
-      let (&b, rest) = self.bytes.split_first().ok_or(WireDeErr::UnexpectedEnd)?;
-      self.bytes = rest;
-      Ok(b)
+      Ok(self.cursor.read_byte()?)
     }
 
     #[inline]
     fn read_varint_u64(&mut self) -> Result<u64, WireDeErr> {
-      let b0 = self.read_byte()?;
-      if b0 < 0x80 {
-        return Ok(u64::from(b0));
-      }
-      let mut out = u64::from(b0 & 0x7F);
-      let mut shift = 7u32;
-      loop {
-        let b = self.read_byte()?;
-        if shift == 63 && b > 1 {
-          return Err(WireDeErr::BadVarint);
-        }
-        out |= u64::from(b & 0x7F) << shift;
-        if b < 0x80 {
-          return Ok(out);
-        }
-        shift += 7;
-      }
+      Ok(self.cursor.read_varint_u64()?)
     }
 
     #[inline]
     fn read_len(&mut self) -> Result<usize, WireDeErr> {
-      usize::try_from(self.read_varint_u64()?).map_err(|_| WireDeErr::BadVarint)
+      Ok(self.cursor.read_varint_usize()?)
     }
 
     #[inline]
     fn read_str(&mut self) -> Result<&'de str, WireDeErr> {
-      let len = self.read_len()?;
-      let (head, rest) = self.bytes.split_at_checked(len).ok_or(WireDeErr::UnexpectedEnd)?;
-      self.bytes = rest;
-      core::str::from_utf8(head).map_err(|_| WireDeErr::BadUtf8)
+      Ok(self.cursor.read_str()?)
     }
 
     #[inline]
@@ -165,8 +156,7 @@ mod streaming {
 
     #[inline]
     fn read_f64(&mut self) -> Result<f64, WireDeErr> {
-      let (head, rest) = self.bytes.split_at_checked(8).ok_or(WireDeErr::UnexpectedEnd)?;
-      self.bytes = rest;
+      let head = self.cursor.read_bytes(8)?;
       let arr: [u8; 8] = head.try_into().map_err(|_| WireDeErr::UnexpectedEnd)?;
       Ok(f64::from_le_bytes(arr))
     }
@@ -182,7 +172,10 @@ mod streaming {
 
     #[inline]
     fn peek_tag(&self) -> Result<u8, WireDeErr> {
-      self.bytes.first().copied().ok_or(WireDeErr::UnexpectedEnd)
+      if self.wire_depth == 0 {
+        return Err(WireDeErr::DepthExceeded(DEFAULT_MAX_WIRE_DEPTH));
+      }
+      self.cursor.peek().ok_or(WireDeErr::UnexpectedEnd)
     }
 
     fn skip_value(&mut self) -> Result<(), WireDeErr> {
@@ -253,7 +246,7 @@ mod streaming {
     }
     #[inline]
     fn size_hint(&self) -> Option<usize> {
-      Some(self.remaining)
+      Some(self.remaining.min(self.de.cursor.remaining()))
     }
   }
 
@@ -279,7 +272,7 @@ mod streaming {
     }
     #[inline]
     fn size_hint(&self) -> Option<usize> {
-      Some(self.remaining)
+      Some(self.remaining.min(self.de.cursor.remaining()))
     }
   }
 
@@ -362,7 +355,17 @@ mod streaming {
           let remaining = self.read_len()?;
           self.wire_depth -= 2;
           self.cfg_depth -= 1;
-          let out = visitor.visit_seq(WireSeq { de: self, remaining });
+          let mut seq = WireSeq { de: self, remaining };
+          let mut out = visitor.visit_seq(&mut seq);
+          if out.is_ok() {
+            let rem = seq.remaining;
+            for _ in 0..rem {
+              if let Err(err) = seq.de.skip_value() {
+                out = Err(err);
+                break;
+              }
+            }
+          }
           self.wire_depth += 2;
           self.cfg_depth += 1;
           out
@@ -377,7 +380,17 @@ mod streaming {
           let remaining = self.read_len()?;
           self.wire_depth -= 3;
           self.cfg_depth -= 1;
-          let out = visitor.visit_map(WireMap { de: self, remaining });
+          let mut map = WireMap { de: self, remaining };
+          let mut out = visitor.visit_map(&mut map);
+          if out.is_ok() {
+            let rem = map.remaining;
+            for _ in 0..rem {
+              if let Err(err) = map.de.read_str().and_then(|_| map.de.skip_value()) {
+                out = Err(err);
+                break;
+              }
+            }
+          }
           self.wire_depth += 3;
           self.cfg_depth += 1;
           out
@@ -484,7 +497,7 @@ mod streaming {
 
   #[cold]
   fn exceeds_wire_depth(bytes: &[u8]) -> bool {
-    let mut de = WireDe { bytes, wire_depth: DEFAULT_MAX_WIRE_DEPTH, cfg_depth: usize::MAX };
+    let mut de = WireDe { cursor: WireCursor::new(bytes), wire_depth: DEFAULT_MAX_WIRE_DEPTH, cfg_depth: usize::MAX };
     matches!(de.skip_value(), Err(WireDeErr::DepthExceeded(DEFAULT_MAX_WIRE_DEPTH)))
   }
 
@@ -493,13 +506,13 @@ mod streaming {
     if bytes.len() > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
       return Err(GuestError::PayloadTooLarge { size: bytes.len(), limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES });
     }
-    let mut de = WireDe { bytes, wire_depth: DEFAULT_MAX_WIRE_DEPTH, cfg_depth: MAX_CONFIG_DECODE_DEPTH };
+    let mut de = WireDe { cursor: WireCursor::new(bytes), wire_depth: DEFAULT_MAX_WIRE_DEPTH, cfg_depth: MAX_CONFIG_DECODE_DEPTH };
     let val = T::deserialize(&mut de).map_err(|err| match err {
       WireDeErr::DepthExceeded(MAX_CONFIG_DECODE_DEPTH) if exceeds_wire_depth(bytes) => GuestError::DepthExceeded { max: DEFAULT_MAX_WIRE_DEPTH },
       other => other.into_guest_error(),
     })?;
-    if !de.bytes.is_empty() {
-      return Err(GuestError::TrailingBytes { remaining: de.bytes.len() });
+    if !de.cursor.is_empty() {
+      return Err(GuestError::TrailingBytes { remaining: de.cursor.remaining() });
     }
     Ok(val)
   }

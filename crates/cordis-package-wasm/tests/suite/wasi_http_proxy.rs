@@ -670,7 +670,7 @@ async fn wasi_http_response_size_cap_streaming_wakeup_cancel_safe_poll_and_concu
       let _ = sock.read(&mut buf).await;
       let rel = Arc::clone(&cs_rel_s);
       Some(tokio::spawn(async move {
-        let _ = tokio::time::timeout(Duration::from_secs(3), rel.notified()).await;
+        tokio::time::timeout(Duration::from_secs(3), rel.notified()).await.expect("release cancel-safe upstream");
         let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\ncancel-safe").await;
       }))
     } else {
@@ -1793,7 +1793,7 @@ async fn wasi_http_isolates_stage_timeouts() {
       let mut buf = [0u8; 1024];
       let _ = sock.read(&mut buf).await;
       ra.notify_one();
-      rr.notified().await;
+      tokio::time::timeout(Duration::from_secs(5), rr.notified()).await.expect("release slow headers response");
       let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
     }
   })
