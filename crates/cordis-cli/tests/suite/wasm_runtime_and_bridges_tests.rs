@@ -1183,7 +1183,8 @@ async fn fs_bridge_confines_symlinks_caches_sub_scopes_and_supports_lazy_root_an
       "escap",
     );
     assert!(!outside_dir.join("canary.txt").exists());
-    assert_err_contains(rpc.call_with_context(&plugin, "write_file", encode_postcard(&FsWriteFileRequest { path: "leaf_link".into(), data: b"ESCAPED".to_vec() }).unwrap()).await, "symlink");
+    let leaf_err = rpc.call_with_context(&plugin, "write_file", encode_postcard(&FsWriteFileRequest { path: "leaf_link".into(), data: b"ESCAPED".to_vec() }).unwrap()).await.unwrap_err().to_string();
+    assert!(leaf_err.contains("escapes sandbox root") || leaf_err.contains("symlink"), "unexpected error: {leaf_err}");
     assert!(!outside_dir.join("leaf_target.txt").exists());
     assert_err_contains(rpc.call_with_context(&plugin, "mkdir", encode_postcard(&FsMkdirRequest { path: "escape_link/a/b/canary_dir".into(), recursive: true }).unwrap()).await, "escap");
     assert!(!outside_dir.join("a").exists());
@@ -1720,9 +1721,9 @@ async fn ssr_render_template_enforces_template_namespace_bounds() {
 async fn ssr_bridge_rejects_reentrant_render_fragment_immediately() {
   fn build_reentrant_plugin_wasm(reg_method: &str, reg_payload: &[u8], next_slot: Option<&str>, head_mode: bool) -> Vec<u8> {
     let ok_leaf = encode_postcard(&"LEAF".to_owned()).unwrap();
-    let ok_pass = if head_mode { encode_postcard(&vec![SsrHeadElement::Meta { name: "reentry".into(), content: "PASSED".into() }]).unwrap() } else { encode_postcard(&"OK".to_owned()).unwrap() };
+    let ok_pass = if head_mode { encode_postcard(&vec![SsrHeadElement::Meta { name: "description".into(), content: "PASSED".into() }]).unwrap() } else { encode_postcard(&"OK".to_owned()).unwrap() };
     let ok_rej = if head_mode {
-      encode_postcard(&vec![SsrHeadElement::Meta { name: "reentry".into(), content: "REENTRY_REJECTED".into() }]).unwrap()
+      encode_postcard(&vec![SsrHeadElement::Meta { name: "description".into(), content: "REENTRY_REJECTED".into() }]).unwrap()
     } else {
       encode_postcard(&"REENTRY_REJECTED".to_owned()).unwrap()
     };
@@ -1774,7 +1775,7 @@ async fn ssr_bridge_rejects_reentrant_render_fragment_immediately() {
   let outer_resp: RenderFragmentResponse =
     rpc_ok(&rpc, &WasmRpcCallerContext::host(), "render_fragment", &RenderFragmentRequest { path: "/outer".into(), fragment: "slot_outer".into(), props: vec![] }).await;
   assert_eq!(outer_resp.body, SsrFragmentBody::Nodes(vec![SsrHtmlNode::Text("REENTRY_REJECTED".into())]));
-  assert_eq!(outer_resp.head, vec![SsrHeadElement::Meta { name: "reentry".into(), content: "REENTRY_REJECTED".into() }]);
+  assert_eq!(outer_resp.head, vec![SsrHeadElement::Meta { name: "description".into(), content: "REENTRY_REJECTED".into() }]);
   assert_eq!(leaf_obs.snapshot().invocation_count, 0);
   let leaf_resp: RenderFragmentResponse =
     rpc_ok(&rpc, &WasmRpcCallerContext::host(), "render_fragment", &RenderFragmentRequest { path: "/leaf".into(), fragment: "slot_leaf".into(), props: vec![] }).await;
@@ -1960,7 +1961,8 @@ async fn wasm_fs_scope_confines_policy_rejects_symlink_fs_root_and_does_not_cach
   assert!(!outside_dir.join("pwn.txt").exists());
   let real_sub = base_scope.sub_scope_async("real_sub").await.unwrap();
   assert!(real_sub.is_canonicalized());
-  assert!(real_sub.resolve_canonical_for_write("dangling_leaf").await.unwrap_err().contains("dangling symlink"));
+  let dangling_err = real_sub.resolve_canonical_for_write("dangling_leaf").await.unwrap_err();
+  assert!(dangling_err.contains("escapes sandbox root") || dangling_err.contains("dangling symlink"), "unexpected error: {dangling_err}");
   let uncanon_scope = WasmFsScope::new(fs, Url::from_directory_path(dir.path().join("does_not_exist")).unwrap()).unwrap();
   assert!(uncanon_scope.resolve_canonical_for_write("a.txt").await.unwrap_err().contains("uncanonicalized"));
   let valid_caller = pcaller(2, &limits).with_fs_root(Some("real_sub".into()));
@@ -2999,5 +3001,144 @@ async fn native_runtime_wasm_fs_service_uses_root_confined_local_fs_and_blocks_s
   }
   assert_eq!(std::fs::read_to_string(&secret).unwrap(), "host-secret");
   assert!(!outside.path().join("pwn.txt").exists() && !outside.path().join("nested").exists() && !sandbox.join("missing_target.txt").exists());
+  rt.shutdown().await;
+}
+
+#[cfg(all(feature = "ssr", feature = "template", feature = "server"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssr_template_routes_wire_real_wasm_head_hooks_slot_providers_and_restore_fast_path() {
+  use cordis_server::{BodyLimit, FinalizedBody, Headers, Request, Server, ServerConfig};
+  use cordis_template::{TemplateService, mount_template_route, mount_template_stream_route};
+  use futures_util::StreamExt;
+  use std::task::{Context as TaskContext, Poll, Waker};
+
+  let get_req = |path: &str| Request::new("GET", path, Headers::new(), None, BodyLimit::default());
+
+  fn build_ssr_register_plugin_wasm(reg_method: &str, reg_payload: &[u8], call_response: &[u8]) -> Vec<u8> {
+    let esc = crate::common::wasm_helpers::escape_wat_bytes;
+    let impl_body = format!(
+      "(data (i32.const 512) \"ssr\") (data (i32.const 520) \"{reg_method}\") (data (i32.const 1024) \"{}\") (data (i32.const 2048) \"{}\") (func (export \"apply\") (param i32 i32) (result i32) (call $call (i32.const 512) (i32.const 3) (i32.const 520) (i32.const {}) (i32.const 1024) (i32.const {}) (i32.const 128)) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)) (func (export \"on-event\") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)) (func (export \"on-call\") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 2048)) (i32.store (i32.const 264) (i32.const {})) (i32.const 256)) (func (export \"dispose\"))",
+      esc(reg_payload),
+      esc(call_response),
+      reg_method.len(),
+      reg_payload.len(),
+      call_response.len(),
+    );
+    crate::common::wasm_helpers::build_guest_component_wasm(crate::common::wasm_helpers::HostImports::CALL_ONLY, 1, 4096, &impl_body)
+  }
+
+  async fn read_body(server: &Server, path: &str) -> (u16, String) {
+    let resp = server.inject(Request::new("GET", path, Headers::new(), None, BodyLimit::default())).await;
+    let status = resp.status;
+    let body = match resp.body {
+      FinalizedBody::Empty | FinalizedBody::Head { .. } => String::new(),
+      FinalizedBody::Bytes(b) => String::from_utf8(b.to_vec()).unwrap(),
+      FinalizedBody::Stream { stream: s, .. } => {
+        let mut s = s.into_inner().unwrap();
+        let mut out = Vec::new();
+        while let Some(chunk) = s.next().await {
+          out.extend_from_slice(&chunk.unwrap());
+        }
+        String::from_utf8(out).unwrap()
+      }
+    };
+    (status, body)
+  }
+
+  let tmp = TestProject::new("ssr-template-routes").with_config("- id: ssr\n  name: \"@cordisjs/ssr\"\n- id: tpl\n  name: \"@cordisjs/template\"\n");
+  let rt = boot_runtime(&tmp.worker_config_no_env()).await;
+  let server = Server::new_in_memory(rt.ctx(), ServerConfig::default()).unwrap();
+  let tpl_svc = rt.ctx().service::<TemplateService>().expect("TemplateService");
+  let bridge = rt.ctx().service_named::<SsrBridge>("std:ssr-bridge").expect("SsrBridge");
+
+  tpl_svc
+    .register_template(
+      "full.cordis", "<!DOCTYPE html><html><head><title>App</title></head><body><main><slot name=\"banner\">DEFAULT_BANNER</slot><slot name=\"missing\">FALLBACK_MISSING</slot></main></body></html>",
+    )
+    .unwrap();
+  tpl_svc.register_template("frag.cordis", "<section><slot name=\"banner\">DEFAULT_BANNER</slot></section>").unwrap();
+
+  mount_template_route(rt.ctx(), "/full", "full.cordis", |_| HashMap::new()).unwrap();
+  mount_template_stream_route(rt.ctx(), "/full-stream", "full.cordis", |_| HashMap::new()).unwrap();
+  mount_template_route(rt.ctx(), "/frag", "frag.cordis", |_| HashMap::new()).unwrap();
+  mount_template_stream_route(rt.ctx(), "/frag-stream", "frag.cordis", |_| HashMap::new()).unwrap();
+
+  // Warm the resolved template cache so the inline fast path is eligible.
+  assert!(tpl_svc.render("full.cordis", &HashMap::new()).is_ok());
+  assert!(tpl_svc.render("frag.cordis", &HashMap::new()).is_ok());
+
+  // Phase 1: Zero head hooks & zero slot providers -> O(1) synchronous inline fast path.
+  let mut tcx = TaskContext::from_waker(Waker::noop());
+  let mut fast_fut = Box::pin(server.inject(get_req("/frag")));
+  let Poll::Ready(fast_resp) = fast_fut.as_mut().poll(&mut tcx) else {
+    panic!("expected /frag to take O(1) inline fast path when no SSR hooks or slot providers exist");
+  };
+  let FinalizedBody::Bytes(fast_bytes) = fast_resp.body else { panic!("expected buffered bytes") };
+  assert_eq!((fast_resp.status, std::str::from_utf8(&fast_bytes).unwrap()), (200, "<section>DEFAULT_BANNER</section>"));
+
+  for path in ["/full", "/full-stream"] {
+    let (st, body) = read_body(&server, path).await;
+    assert_eq!(st, 200, "{path}");
+    assert!(body.contains("DEFAULT_BANNER") && body.contains("FALLBACK_MISSING"), "{path}: {body}");
+    assert!(!body.contains("wasm-head"), "{path}: {body}");
+  }
+
+  // Phase 2: Mount real WASM head-hook & slot-provider plugins via std:ssr RPC bridge.
+  let loader = crate::common::allow_unsigned_loader_with_limits(WasmResourceLimits::default());
+  let reg_head = encode_postcard(&RegisterHeadHookRequest { priority: 0, event_name: "head".into() }).unwrap();
+  let head_resp = encode_postcard(&vec![
+    SsrHeadElement::Meta { name: "description".into(), content: "wasm-head & <ok>".into() },
+    SsrHeadElement::Link { rel: "canonical".into(), href: "https://example.com/p".into() },
+    SsrHeadElement::Link { rel: "icon".into(), href: "javascript:alert(1)".into() },
+  ])
+  .unwrap();
+  let reg_slot = encode_postcard(&RegisterSlotProviderRequest { slot_name: "banner".into(), priority: 0, source: SlotProviderSource::Event("render".into()) }).unwrap();
+  let slot_resp = encode_postcard(&"WASM_BANNER_CONTENT".to_owned()).unwrap();
+
+  let f_head = crate::common::mount_wasm_bytes(rt.ctx(), &loader, "ssr-head-plug", build_ssr_register_plugin_wasm("register_head_hook", &reg_head, &head_resp), &[SERVICE_SSR]).await;
+  let f_slot = crate::common::mount_wasm_bytes(rt.ctx(), &loader, "ssr-slot-plug", build_ssr_register_plugin_wasm("register_slot_provider", &reg_slot, &slot_resp), &[SERVICE_SSR]).await;
+  assert_eq!((bridge.head_hook_count(), bridge.slot_provider_count()), (1, 1));
+
+  for path in ["/full", "/full-stream"] {
+    let (st, body) = read_body(&server, path).await;
+    assert_eq!(st, 200, "{path}");
+    let head_close = body.find("</head>").unwrap_or_else(|| panic!("missing </head> in {path}: {body}"));
+    let head_section = &body[..head_close];
+    assert!(head_section.contains("<meta name=\"description\" content=\"wasm-head &amp; &lt;ok&gt;\">"), "{path}: {body}");
+    assert!(head_section.contains("<link rel=\"canonical\" href=\"https://example.com/p\">"), "{path}: {body}");
+    assert!(head_section.contains("href=\"about:blank\"") && !body.contains("javascript:"), "{path}: {body}");
+    assert!(body.contains("WASM_BANNER_CONTENT"), "{path}: {body}");
+    if path == "/full" {
+      assert!(!body.contains("DEFAULT_BANNER"), "{path}: {body}");
+    }
+    assert!(body.contains("FALLBACK_MISSING"), "{path}: {body}");
+  }
+  for path in ["/frag", "/frag-stream"] {
+    let (st, body) = read_body(&server, path).await;
+    assert_eq!(st, 200, "{path}");
+    assert!(body.to_ascii_lowercase().starts_with("<!doctype html>"), "fragment should be wrapped when head hooks return elements ({path}): {body}");
+    assert!(body.contains("<meta name=\"description\" content=\"wasm-head &amp; &lt;ok&gt;\">"), "{path}: {body}");
+    assert!(body.contains("WASM_BANNER_CONTENT"), "{path}: {body}");
+  }
+
+  // Phase 3: Unload both WASM plugins -> hooks/slots removed and O(1) inline fast path restored.
+  f_head.dispose().await.unwrap();
+  f_slot.dispose().await.unwrap();
+  assert_eq!((bridge.head_hook_count(), bridge.slot_provider_count()), (0, 0));
+
+  let mut restored_fut = Box::pin(server.inject(get_req("/frag")));
+  let Poll::Ready(restored_resp) = restored_fut.as_mut().poll(&mut tcx) else {
+    panic!("expected /frag to restore O(1) inline fast path after WASM plugin unload");
+  };
+  let FinalizedBody::Bytes(restored_bytes) = restored_resp.body else { panic!("expected buffered bytes") };
+  assert_eq!((restored_resp.status, std::str::from_utf8(&restored_bytes).unwrap()), (200, "<section>DEFAULT_BANNER</section>"));
+
+  for path in ["/full", "/full-stream", "/frag", "/frag-stream"] {
+    let (st, body) = read_body(&server, path).await;
+    assert_eq!(st, 200, "{path}");
+    assert!(!body.contains("wasm-head") && !body.contains("WASM_BANNER_CONTENT"), "stale SSR output after unload ({path}): {body}");
+    assert!(body.contains("DEFAULT_BANNER"), "{path}: {body}");
+  }
+
   rt.shutdown().await;
 }

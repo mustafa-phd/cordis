@@ -4,10 +4,10 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use cordis_core::{CallableService, Component, Context as CordisContext, CoreError, EffectOutput, Scoped, Service, lock};
 use cordis_integrity::Blake3Hash;
-use cordis_ssr::{ErrorMode, NoncePolicy, RenderOptions, StreamingMode, TemplateValue};
+use cordis_ssr::{ErrorMode, NoncePolicy, RenderHead, RenderOptions, StreamingMode, TemplateValue};
 use serde::{Deserialize, Serialize};
 
 use crate::cache::{
@@ -17,7 +17,7 @@ use crate::cache::{
 use crate::compiler::TemplateCompiler;
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
 use crate::ir::{AsyncSlotProducer, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, DEFAULT_MAX_SOURCE_BYTES, HostEntry, HostRegistry, VmLimits};
-use crate::render::{EvalCtx, RenderContext, TemplateStream, eval_to_string, render_stream};
+use crate::render::{EvalCtx, RenderContext, SERVICE_TEMPLATE_SLOT_RESOLVER, TemplateSlotResolverService, TemplateStream, eval_to_string, render_stream};
 
 pub const TEMPLATE_SERVICE_NAME: &str = "std:template";
 pub const DEFAULT_MAX_CONCURRENT_RENDERS: usize = 32;
@@ -256,6 +256,8 @@ pub struct TemplateService {
   auto_detect_bots: bool,
   has_async_slots: AtomicBool,
   async_slots: ArcSwap<HashMap<String, AsyncSlotProducer>>,
+  render_head: ArcSwapOption<Scoped<RenderHead>>,
+  slot_resolver: ArcSwapOption<TemplateSlotResolverService>,
 }
 impl Default for TemplateService {
   fn default() -> Self {
@@ -280,6 +282,8 @@ impl TemplateService {
       hosts: ArcSwap::from_pointee(HostRegistry::new()),
       async_slots: ArcSwap::from_pointee(HashMap::new()),
       has_async_slots: AtomicBool::new(false),
+      render_head: ArcSwapOption::empty(),
+      slot_resolver: ArcSwapOption::empty(),
       compiler,
       limits: cfg.limits,
       render_options: cfg.render_options,
@@ -289,6 +293,28 @@ impl TemplateService {
       #[cfg(not(target_arch = "wasm32"))]
       render_permits: Arc::new(tokio::sync::Semaphore::new(max_concurrent_renders)),
     }
+  }
+  pub fn bind_context(&self, ctx: &CordisContext) {
+    if let Some(head) = ctx.get_named::<RenderHead>("std:ssr") {
+      self.render_head.store(Some(Arc::new(head)));
+    }
+    if let Some(resolver) = ctx.get_named::<TemplateSlotResolverService>(SERVICE_TEMPLATE_SLOT_RESOLVER) {
+      self.slot_resolver.store(Some(Arc::new((*resolver).clone())));
+    }
+  }
+  pub fn set_slot_resolver(&self, resolver: Option<TemplateSlotResolverService>) {
+    self.slot_resolver.store(resolver.map(Arc::new));
+  }
+  pub fn has_async_slots(&self) -> bool {
+    self.has_async_slots.load(AtomicOrdering::Acquire)
+  }
+  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+  pub(crate) fn bound_render_head(&self) -> Option<Scoped<RenderHead>> {
+    self.render_head.load_full().map(|h| (*h).clone())
+  }
+  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+  pub(crate) fn bound_slot_resolver(&self) -> Option<TemplateSlotResolverService> {
+    self.slot_resolver.load_full().map(|r| (*r).clone())
   }
   pub fn auto_detect_bots(&self) -> bool {
     self.auto_detect_bots
@@ -452,6 +478,11 @@ impl TemplateService {
     if self.has_async_slots.load(AtomicOrdering::Acquire) {
       rc.async_slots = (**self.async_slots.load()).clone();
     }
+    if let Some(resolver) = self.slot_resolver.load_full()
+      && resolver.has_providers()
+    {
+      rc.set_slot_resolver(Some((*resolver).clone()));
+    }
     Ok(rc)
   }
   fn build_render_context_for_entry_inner(&self, entry: &ResolvedEntry, include_all_hosts: bool) -> Result<RenderContext, TemplateError> {
@@ -463,6 +494,11 @@ impl TemplateService {
     let mut rc = RenderContext::from_resolved(Arc::clone(components), hosts, self.limits, opts, Some(Arc::clone(scoped)), entry.plan_arc().cloned());
     if self.has_async_slots.load(AtomicOrdering::Acquire) {
       rc.async_slots = (**self.async_slots.load()).clone();
+    }
+    if let Some(resolver) = self.slot_resolver.load_full()
+      && resolver.has_providers()
+    {
+      rc.set_slot_resolver(Some((*resolver).clone()));
     }
     Ok(rc)
   }
@@ -512,7 +548,11 @@ pub fn template_component() -> Component {
 }
 
 pub fn template_component_with_config(config: TemplateConfig) -> Component {
-  Component::new(move |ctx: CordisContext| -> Result<EffectOutput, CoreError> { Ok(EffectOutput::children(vec![ctx.provide(Arc::new(TemplateService::with_config(config.clone())))?])) })
-    .with_name(TEMPLATE_SERVICE_NAME)
-    .with_provide([TEMPLATE_SERVICE_NAME])
+  Component::new(move |ctx: CordisContext| -> Result<EffectOutput, CoreError> {
+    let svc = Arc::new(TemplateService::with_config(config.clone()));
+    svc.bind_context(&ctx);
+    Ok(EffectOutput::children(vec![ctx.provide(svc)?]))
+  })
+  .with_name(TEMPLATE_SERVICE_NAME)
+  .with_provide([TEMPLATE_SERVICE_NAME])
 }

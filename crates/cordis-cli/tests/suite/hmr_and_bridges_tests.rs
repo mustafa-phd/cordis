@@ -1368,7 +1368,7 @@ crate::common::mt_test!(ssr_bridge_enforces_global_caps_and_collect_head_caps, a
       slot
     }
   };
-  let many_els: Vec<_> = (0..(MAX_COLLECTED_HEAD_ELEMENTS + 25)).map(|i| SsrHeadElement::Meta { name: format!("m{i}"), content: "v".into() }).collect();
+  let many_els: Vec<_> = (0..(MAX_COLLECTED_HEAD_ELEMENTS + 25)).map(|i| SsrHeadElement::Meta { name: "description".into(), content: format!("v{i}") }).collect();
   let (bridge_el, svc_el) = crate::common::ssr_rpc_pair();
   let c_many = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_plugin_handle(boot_handle("many", encode_postcard(&many_els).unwrap()).await);
   ssr_call(&svc_el, &c_many, "register_head_hook", &RegisterHeadHookRequest { priority: 0, event_name: "head".into() }).await.unwrap();

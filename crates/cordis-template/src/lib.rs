@@ -26,7 +26,10 @@ pub use ir::{
   BinOp, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_SOURCE_BYTES, EscapeContext, Expr, ExprId, ExprNode, Frontmatter, HostEntry, HostRegistry, IrOp, MAX_EXEC_BUILD_DEPTH, MAX_EXPR_ARITY,
   MAX_EXPR_NODES, MAX_EXPR_STACK, PropArg, PropSchema, SanitizedAttrKind, TEMPLATE_HASH_DOMAIN, TemplateImport, VmLimits,
 };
-pub use render::{RenderContext, TemplateStream, render_stream, render_to_string, render_to_string_async, render_via_ssr_document_stream_async};
+pub use render::{
+  RenderContext, SERVICE_TEMPLATE_SLOT_RESOLVER, SlotFuture, TemplateSlotResolver, TemplateSlotResolverService, TemplateStream, render_stream, render_to_string, render_to_string_async,
+  render_via_ssr_document_stream_async,
+};
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub use server::{mount_template_route, mount_template_stream_route};
 pub use service::{

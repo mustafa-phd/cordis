@@ -199,6 +199,21 @@ pub fn validate_builtin_service_config(name: &str, cfg: &ConfigValue) -> Result<
     _ => Ok(()),
   }
 }
+#[cfg(all(feature = "ssr", feature = "template"))]
+struct SsrBridgeSlotResolver(wasm_bridges::SsrBridge);
+#[cfg(all(feature = "ssr", feature = "template"))]
+impl cordis_template::TemplateSlotResolver for SsrBridgeSlotResolver {
+  fn has_providers(&self) -> bool {
+    self.0.slot_provider_count() > 0
+  }
+  fn has_head_hooks(&self) -> Option<bool> {
+    Some(self.0.head_hook_count() > 0)
+  }
+  fn resolve_slot(&self, slot_name: &str) -> cordis_template::SlotFuture {
+    let (br, name) = (self.0.clone(), slot_name.to_owned());
+    Box::pin(async move { Ok(br.render_slot(&name, &[]).await) })
+  }
+}
 #[cfg(feature = "ssr")]
 fn provide_ssr_bridge(ctx: &Context) -> Result<(), CoreError> {
   if ctx.get_named::<cordis_package_wasm::WasmRpcService>(cordis_package_wasm::wire::services::SERVICE_SSR).is_some() {
@@ -211,6 +226,8 @@ fn provide_ssr_bridge(ctx: &Context) -> Result<(), CoreError> {
     async move { br.collect_head_elements(&path, &title).await.iter().map(|el| cordis_ssr::IntoHtml::into_html(wasm_bridges::ssr::SsrBridge::to_ssr_head_element(el))).collect() }
   });
   pn(ctx, "std:ssr", head)?;
+  #[cfg(feature = "template")]
+  pn(ctx, cordis_template::SERVICE_TEMPLATE_SLOT_RESOLVER, cordis_template::TemplateSlotResolverService::new(Arc::new(SsrBridgeSlotResolver(br.clone()))))?;
   pn(ctx, SSR_BRIDGE_SERVICE, br.clone())?;
   pn(ctx, cordis_package_wasm::wire::services::SERVICE_SSR, wasm_bridges::ssr_rpc_service(br))?;
   Ok(())
@@ -331,6 +348,7 @@ pub fn register_builtin_components_with_wasm_loader(map: &ComponentMap, deps: Bu
       };
       #[cfg(feature = "ssr")]
       provide_ssr_bridge(&ctx)?;
+      svc.bind_context(&ctx);
       ctx.provide(Arc::clone(&svc))?;
       #[cfg(feature = "server")]
       if !parsed.routes.is_empty() {
@@ -530,10 +548,16 @@ impl NativeRuntime {
       )
       .await?
     };
-    let sidecar_manifests: Vec<_> = verified_sidecars.iter().map(|v| (v.decl_key.clone(), v.manifest.clone())).collect();
+    let sidecar_manifests: Vec<_> = verified_sidecars
+      .iter()
+      .map(|(k, b)| {
+        let m = b.manifest.clone().unwrap_or_else(|| cordis_package_wasm::WasmPluginManifest::new(b.envelope.body.plugin_name.clone().or_else(|| k.clone()).unwrap_or_default()));
+        (k.clone(), m)
+      })
+      .collect();
     let effective_profile = crate::wasm_host::resolve_worker_wasm_profile(config.wasm_profile, &preloaded.effective_tree, &icfg.wasm_manifests, &sidecar_manifests);
     let capabilities = resolve_worker_wasm_capabilities(&config.wasm_inject, &config.env_allow, &preloaded.effective_tree, &icfg.wasm_manifests, &sidecar_manifests).map_err(StartupError::boot)?;
-    let verified_boot: HashMap<_, _> = verified_sidecars.into_iter().map(|v| (v.path, (v.manifest, Some((v.bytes, v.envelope))))).collect();
+    let verified_boot: HashMap<_, _> = verified_sidecars.into_iter().map(|(_, b)| (b.wasm_path.clone(), b)).collect();
     let has_http_decl = preloaded
       .effective_tree
       .iter()

@@ -4,7 +4,7 @@ use crate::{
   DEFAULT_ENV_SEPARATOR, GROUP_NAME, MAX_CONFIG_FILE_BYTES,
   config::{InterpolationIssue, SourceLocation, builtin_service_feature},
   ensure,
-  wasm_host::{VerifiedBootEntry, WasmPluginTable, WasmSpawnerState, parse_fs_intercept},
+  wasm_host::{WasmPluginTable, WasmSpawnerState, parse_fs_intercept},
   yaml::{PatchOptions, YamlError, apply_patches, overlay_layers_to_patches, parse_overlay_yaml, resolve_overlay_paths},
 };
 use cordis_core::{AggregateError, Component as CoreComponent, Context, CoreError, EffectOutput, Fiber, FiberOptions, Inject, RealmId, Service, lock::lock};
@@ -322,7 +322,7 @@ impl Include {
     pub async fn start(ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap) -> Result<Self, IncludeError> { Self::start_internal(ctx, fs, config, components, None, None, HashMap::new()).await }
     pub async fn start_with_wasm_loader(ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: cordis_package_wasm::WasmPluginLoader) -> Result<Self, IncludeError> { Self::start_internal(ctx, fs, config, components, Some(wasm_loader), None, HashMap::new()).await }
     fn parse_config_sources(url: &str, content: &str, ov_texts: Vec<(usize, String, String)>) -> Result<(Vec<ConfigValue>, Vec<Vec<ConfigValue>>), IncludeError> { let base = crate::yaml::parse_top_level_array(url, content).map_err(LoadReconcileError::Yaml)?; let layers = ov_texts.into_iter().map(|(_, p, t)| parse_overlay_yaml(&p, &t).map_err(|e| IncludeError::from(LoadReconcileError::Yaml(e)))).collect::<Result<Vec<_>, _>>()?; Ok((base, layers)) }
-    pub(crate) async fn start_with_wasm_loader_and_preloaded(ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: cordis_package_wasm::WasmPluginLoader, preloaded: PreloadedInclude, verified_boot: HashMap<std::path::PathBuf, VerifiedBootEntry>) -> Result<Self, IncludeError> { Self::start_internal(ctx, fs, config, components, Some(wasm_loader), Some(preloaded), verified_boot).await }
+    pub(crate) async fn start_with_wasm_loader_and_preloaded(ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: cordis_package_wasm::WasmPluginLoader, preloaded: PreloadedInclude, verified_boot: HashMap<std::path::PathBuf, cordis_package_wasm::VerifiedWasmBundle>) -> Result<Self, IncludeError> { Self::start_internal(ctx, fs, config, components, Some(wasm_loader), Some(preloaded), verified_boot).await }
   }
   pub(crate) async fn preload_config(fs: &Fs, config: &IncludeConfig) -> Result<PreloadedInclude, IncludeError> {
     let (url, overlay_urls) = Self::resolve_config_urls(fs, config.path.as_str(), config.mode.as_deref())?;
@@ -388,7 +388,7 @@ impl Include {
   }
   async fn start_internal(
     ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: Option<cordis_package_wasm::WasmPluginLoader>, preloaded: Option<PreloadedInclude>,
-    verified_boot: HashMap<std::path::PathBuf, VerifiedBootEntry>,
+    verified_boot: HashMap<std::path::PathBuf, cordis_package_wasm::VerifiedWasmBundle>,
   ) -> Result<Self, IncludeError> {
     let (url, overlay_urls) = Self::resolve_config_urls(&fs, config.path.as_str(), config.mode.as_deref())?;
     let global_realms: GlobalRealmMap = Arc::new(Mutex::new(HashMap::new()));
@@ -398,7 +398,7 @@ impl Include {
         (Some(l), Some(d)) if l.module_root().is_none() => Some(l.with_module_root(d.clone())),
         (l, _) => l,
       };
-      let wasm = WasmSpawnerState::new(loader, base_dir, Arc::new(config.wasm_manifests)).with_cli_inject(config.wasm_inject).with_verified_boot(verified_boot);
+      let wasm = WasmSpawnerState::new(loader, base_dir, Arc::new(config.wasm_manifests)).with_boot_state(config.wasm_inject, verified_boot);
       let env = SpecRuntimeEnv { components: components.clone(), global_realms, wasm: wasm.clone(), group_path: Vec::new() };
       (wasm, build_spec_spawner_from_env(env))
     };
@@ -926,7 +926,8 @@ async fn prevalidate_wasm_actions_async(actions: Vec<GroupAction>, wasm: WasmSpa
   }
   let loader = wasm.ensure_loader_async().await.map_err(|e| HostError::new("WASM_LOADER_INIT_FAILED", e.to_string()))?;
   let (base_dir, preloaded_manifests, cli_inject) = (wasm.base_dir.clone(), Arc::clone(&wasm.preloaded_manifests), Arc::clone(&wasm.cli_inject));
-  let verified_manifests: HashMap<std::path::PathBuf, cordis_package_wasm::WasmPluginManifest> = lock(&wasm.verified_boot).iter().map(|(p, (m, _))| (p.clone(), m.clone())).collect();
+  let verified_manifests: HashMap<std::path::PathBuf, cordis_package_wasm::WasmPluginManifest> =
+    lock(&wasm.verified_boot).iter().filter_map(|(p, b)| b.manifest.as_ref().map(|m| (p.clone(), m.clone()))).collect();
   crate::macros::blocking(
     move || {
       validate_wasm_actions_sync(

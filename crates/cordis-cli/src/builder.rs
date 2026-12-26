@@ -5,7 +5,6 @@ use crate::{
   config::{WorkerConfig, extract_plugin_builds, resolve_config_sync},
   ensure,
   env::{CliEnvResult, EnvLoadOptions, is_dangerous_env_key, load_cli_env_for_config, resolve_base_process_env},
-  read_bounded_bytes,
   signing::{
     BuildRunOptions, PluginBuildConfig, PluginPolicyError, PluginToolchain, load_secret_key, load_trust_store_from_paths_with_fallback, validate_secret_key_permissions, validate_wit_world,
     write_file_atomic,
@@ -830,14 +829,19 @@ pub(crate) fn check_unselected_signed(specs: &[ResolvedPluginBuild], selected: &
   let base_dir = cfg.base_url.as_ref().map_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), PathBuf::from);
   let cfg_dir = parent_dir_or_dot(Path::new(&cfg.path));
   let store = (!cfg.trust_keys.is_empty()).then(|| load_trust_store_from_paths_with_fallback(&cfg.trust_keys, Some(&base_dir), Some(cfg_dir)).map_err(bmsg)).transpose()?;
+  let canon_cfg_dir = std::fs::canonicalize(cfg_dir).ok();
   let unsigned: Vec<&str> = unselected
     .iter()
     .filter(|u| {
       !store.as_ref().is_some_and(|st| {
-        let Some(wb) = read_bounded_bytes(&u.output_path, MAX_WASM_FILE_BYTES).ok() else { return false };
-        let Ok(sidecar) = load_confined_sidecar_manifest(&u.output_path, Some(cfg_dir)) else { return false };
-        let expected_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&u.output_path, None, sidecar.as_ref().map(|(_, m)| m), u.explicit_id.as_deref());
-        crate::signing::verify_wasm_bytes_signature(st, &u.output_path, &wb, None, sidecar.as_ref().map(|(_, m)| m), expected_name.as_deref()).is_ok()
+        let base = canon_cfg_dir.as_deref().unwrap_or(cfg_dir);
+        let target = if u.output_path.is_absolute() { u.output_path.strip_prefix(base).or_else(|_| u.output_path.strip_prefix(cfg_dir)).unwrap_or(&u.output_path) } else { &u.output_path };
+        let Ok(verified) = cordis_package_wasm::verify_confined_wasm_artifact(target, Some(base), st, None, MAX_WASM_FILE_BYTES, crate::MAX_SIGNATURE_FILE_BYTES, crate::MAX_MANIFEST_FILE_BYTES)
+        else {
+          return false;
+        };
+        let expected_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&u.output_path, None, verified.manifest.as_ref(), u.explicit_id.as_deref());
+        expected_name.as_deref().is_none_or(|exp| verified.envelope.body.plugin_name.as_deref() == Some(exp))
       })
     })
     .map(|u| u.id.as_str())
