@@ -1051,8 +1051,16 @@ impl<M: WalkMode, T: TmplSink> WalkCtx<'_, M, T> {
   }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_with_sink<I: IntoIterator<Item = Html>, M: WalkMode, T: TmplSink>(nodes: I, out: &mut String, mode: &mut M, tmpl: T, has_island: &mut bool, nonce: Option<&str>, budget: &mut WalkBudget) {
+struct WalkTarget<'a> {
+  out: &'a mut String,
+  has_island: &'a mut bool,
+  nonce: Option<&'a str>,
+  budget: &'a mut WalkBudget,
+}
+
+#[inline]
+fn walk_with_sink<I: IntoIterator<Item = Html>, M: WalkMode, T: TmplSink>(nodes: I, target: WalkTarget<'_>, mode: &mut M, tmpl: T) {
+  let WalkTarget { out, has_island, nonce, budget } = target;
   let mut ctx = WalkCtx { out, mode, tmpl, has_island, nonce, budget, stack: Vec::new() };
   for node in nodes {
     ctx.walk_node(node, REC_WALK_DEPTH);
@@ -1063,22 +1071,18 @@ fn walk_with_sink<I: IntoIterator<Item = Html>, M: WalkMode, T: TmplSink>(nodes:
   ctx.budget.check_bytes(ctx.out.len());
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_with_mode<I: IntoIterator<Item = Html>, M: WalkMode>(
-  nodes: I, out: &mut String, mode: &mut M, tmpl: Option<&mut TemplateScanState>, has_island: &mut bool, nonce: Option<&str>, budget: &mut WalkBudget,
-) {
+#[inline]
+fn walk_with_mode<I: IntoIterator<Item = Html>, M: WalkMode>(nodes: I, target: WalkTarget<'_>, mode: &mut M, tmpl: Option<&mut TemplateScanState>) {
   match tmpl {
-    Some(state) => walk_with_sink(nodes, out, mode, WithTmpl { state, scratch: String::new() }, has_island, nonce, budget),
-    None => walk_with_sink(nodes, out, mode, NoTmpl, has_island, nonce, budget),
+    Some(state) => walk_with_sink(nodes, target, mode, WithTmpl { state, scratch: String::new() }),
+    None => walk_with_sink(nodes, target, mode, NoTmpl),
   }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_v<I: IntoIterator<Item = Html>>(
-  v: I, o: &mut String, h: Option<&mut HeadState>, t: Option<&mut TemplateScanState>, p: Option<&mut Pend>, has_island: &mut bool, nonce: Option<&str>, budget: &mut WalkBudget,
-) {
+#[inline]
+fn walk_v<I: IntoIterator<Item = Html>>(v: I, target: WalkTarget<'_>, h: Option<&mut HeadState>, t: Option<&mut TemplateScanState>, p: Option<&mut Pend>) {
   let mut mode = OooWalk { head: h, pend: p };
-  walk_with_mode(v, o, &mut mode, t, has_island, nonce, budget);
+  walk_with_mode(v, target, &mut mode, t);
 }
 
 fn parse_open_tag_attrs(attr_str: &str, dst: &mut AttrCollector) {
@@ -1256,11 +1260,21 @@ fn island_runtime_extra(has_island: bool, nonce: Option<&str>) -> usize {
   if has_island { ISLAND_RUNTIME_BODY.len() + 26 + nonce.map_or(0, str::len) } else { 0 }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finalize_sync_html(
-  pre: Option<String>, close_tag: Option<&'static str>, head_html: String, body: String, html_attrs: &AttrCollector, body_attrs: &AttrCollector, has_island: bool, nonce: Option<&str>,
-  nonce_policy: NoncePolicy, max_output_bytes: Option<usize>,
-) -> Result<String, SsrError> {
+struct SyncHtmlParts<'a> {
+  pre: Option<String>,
+  close_tag: Option<&'static str>,
+  head_html: String,
+  body: String,
+  html_attrs: &'a AttrCollector,
+  body_attrs: &'a AttrCollector,
+  has_island: bool,
+  nonce: Option<&'a str>,
+  nonce_policy: NoncePolicy,
+  max_output_bytes: Option<usize>,
+}
+
+fn finalize_sync_html(parts: SyncHtmlParts<'_>) -> Result<String, SsrError> {
+  let SyncHtmlParts { pre, close_tag, head_html, body, html_attrs, body_attrs, has_island, nonce, nonce_policy, max_output_bytes } = parts;
   let mut res = assemble_head(pre, close_tag, head_html, body, island_runtime_extra(has_island, nonce));
   splice_root_attrs(&mut res, html_attrs, body_attrs, max_output_bytes)?;
   maybe_append_island_runtime(&mut res, has_island, nonce, nonce_policy)?;
@@ -1284,16 +1298,15 @@ fn maybe_append_island_runtime(html: &mut String, has_island: bool, nonce: Optio
   Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn write_template<I>(
-  write_open: impl FnOnce(&mut String), nodes: I, head: Option<&mut HeadState>, out: &mut String, p: Option<&mut Pend>, has_island: &mut bool, nonce: Option<&str>, budget: &mut WalkBudget,
-) where
+fn write_template<I>(write_open: impl FnOnce(&mut String), nodes: I, target: WalkTarget<'_>, head: Option<&mut HeadState>, p: Option<&mut Pend>)
+where
   I: IntoIterator<Item = Html>,
   I::IntoIter: DoubleEndedIterator + ExactSizeIterator,
 {
+  let WalkTarget { out, has_island, nonce, budget } = target;
   write_open(out);
   let mut state = TemplateScanState::default();
-  walk_v(nodes, out, head, Some(&mut state), p, has_island, nonce, budget);
+  walk_v(nodes, WalkTarget { out, has_island, nonce, budget }, head, Some(&mut state), p);
   if budget.err.is_some() {
     return;
   }
@@ -1574,7 +1587,7 @@ impl StreamEngine {
     let elem_nonce = active_nonce(opts.nonce.as_deref());
     let (mut shell, mut hs, mut pend, mut has_island) = (String::with_capacity(initial_capacity(&html)), HeadState::default(), (Vec::new(), start_id), false);
     let mut budget = WalkBudget::new(0, opts.max_output_bytes, opts.max_suspense_boundaries);
-    walk_v([html], &mut shell, Some(&mut hs), None, Some(&mut pend), &mut has_island, elem_nonce, &mut budget);
+    walk_v([html], WalkTarget { out: &mut shell, has_island: &mut has_island, nonce: elem_nonce, budget: &mut budget }, Some(&mut hs), None, Some(&mut pend));
     if let Some(e) = budget.err.take() {
       return fail(e);
     }
@@ -1585,7 +1598,7 @@ impl StreamEngine {
     let mut head_html = String::with_capacity(if hoisted_nodes.is_empty() { 0 } else { 256 });
     budget.set_base_bytes(hs.pre.as_ref().map_or(0, String::len).saturating_add(shell.len()));
     let head_pend_start = pend.0.len();
-    walk_v(hoisted_nodes, &mut head_html, None, None, Some(&mut pend), &mut has_island, elem_nonce, &mut budget);
+    walk_v(hoisted_nodes, WalkTarget { out: &mut head_html, has_island: &mut has_island, nonce: elem_nonce, budget: &mut budget }, None, None, Some(&mut pend));
     if let Some(e) = budget.err.take() {
       return fail(e);
     }
@@ -1594,7 +1607,18 @@ impl StreamEngine {
     core.nid = nid;
     core.island_emitted = has_island;
     if pending.is_empty() {
-      return match finalize_sync_html(hs.pre, None, head_html, shell, &html_attrs, &body_attrs, has_island, opts.nonce.as_deref(), opts.nonce_policy, opts.max_output_bytes) {
+      return match finalize_sync_html(SyncHtmlParts {
+        pre: hs.pre,
+        close_tag: None,
+        head_html,
+        body: shell,
+        html_attrs: &html_attrs,
+        body_attrs: &body_attrs,
+        has_island,
+        nonce: opts.nonce.as_deref(),
+        nonce_policy: opts.nonce_policy,
+        max_output_bytes: opts.max_output_bytes,
+      }) {
         Ok(init) => Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), tail: None, open: String::new(), act: SlotBitSet::default() }) },
         Err(e) => fail(e),
       };
@@ -1654,12 +1678,9 @@ impl StreamEngine {
         o.push_str("\">");
       },
       [body],
+      WalkTarget { out, has_island: &mut has_island, nonce: elem_nonce, budget },
       Some(&mut hs),
-      out,
       p.as_deref_mut(),
-      &mut has_island,
-      elem_nonce,
-      budget,
     );
     if budget.err.is_some() {
       return;
@@ -1680,12 +1701,9 @@ impl StreamEngine {
           o.push_str("\">");
         },
         nodes,
+        WalkTarget { out, has_island: &mut has_island, nonce: elem_nonce, budget },
         None,
-        out,
         p.as_deref_mut(),
-        &mut has_island,
-        elem_nonce,
-        budget,
       );
       if budget.err.is_some() {
         return;
@@ -1722,7 +1740,7 @@ impl StreamEngine {
     let mut mode = InOrderWalk { segs: &mut segs, pend: &mut pend };
     let elem_nonce = self.core.active_nonce();
     let EngineMode::InOrder(io) = &mut self.mode else { unreachable!() };
-    walk_with_mode([html], &mut tail, &mut mode, None, &mut io.has_island, elem_nonce, &mut budget);
+    walk_with_mode([html], WalkTarget { out: &mut tail, has_island: &mut io.has_island, nonce: elem_nonce, budget: &mut budget }, &mut mode, None);
     if let Some(e) = budget.err.take() {
       return Err(e);
     }
@@ -2436,7 +2454,7 @@ async fn render_to_string_inner(mut html: Html, opts: Option<&RenderOptions>) ->
   let elem_nonce = active_nonce(nonce);
   let (mut out, mut mode, mut has_island) = (String::with_capacity(initial_capacity(&html)), SyncOrAsyncWalk::new(true), false);
   let mut budget = WalkBudget::new(0, max_output_bytes, max_suspense_boundaries);
-  walk_with_sink([html], &mut out, &mut mode, NoTmpl, &mut has_island, elem_nonce, &mut budget);
+  walk_with_sink([html], WalkTarget { out: &mut out, has_island: &mut has_island, nonce: elem_nonce, budget: &mut budget }, &mut mode, NoTmpl);
   if let Some(e) = budget.err.take() {
     return Err(e);
   }
@@ -2456,7 +2474,7 @@ async fn render_to_string_inner(mut html: Html, opts: Option<&RenderOptions>) ->
     if !hoisted_nodes.is_empty() {
       let mut head_mode = SyncOrAsyncWalk::new(false);
       budget.set_base_bytes(pre_len.saturating_add(out.len()));
-      walk_with_sink(hoisted_nodes, &mut head_html, &mut head_mode, NoTmpl, &mut has_island, elem_nonce, &mut budget);
+      walk_with_sink(hoisted_nodes, WalkTarget { out: &mut head_html, has_island: &mut has_island, nonce: elem_nonce, budget: &mut budget }, &mut head_mode, NoTmpl);
       if let Some(e) = budget.err.take() {
         return Err(e);
       }
@@ -2476,7 +2494,18 @@ async fn render_to_string_inner(mut html: Html, opts: Option<&RenderOptions>) ->
         return Ok(engine.finish_head_chunk(mode.hs.pre, mode.hs.close_tag, html_attrs, body_attrs, resolved_head, true)?.unwrap_or_default());
       }
     }
-    return finalize_sync_html(mode.hs.pre, mode.hs.close_tag, head_html, out, &html_attrs, &body_attrs, has_island, nonce, nonce_policy, max_output_bytes);
+    return finalize_sync_html(SyncHtmlParts {
+      pre: mode.hs.pre,
+      close_tag: mode.hs.close_tag,
+      head_html,
+      body: out,
+      html_attrs: &html_attrs,
+      body_attrs: &body_attrs,
+      has_island,
+      nonce,
+      nonce_policy,
+      max_output_bytes,
+    });
   }
   if !out.is_empty() {
     mode.segs.push(Seg::Html(out));
