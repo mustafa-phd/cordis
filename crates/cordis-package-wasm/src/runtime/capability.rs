@@ -1,6 +1,5 @@
 use crate::{error::WasmHostError, manifest::WasmPluginManifest};
 use std::{
-  borrow::Cow,
   collections::{HashMap, HashSet},
   sync::Arc,
 };
@@ -359,7 +358,7 @@ impl OutboundHostMatcher {
   pub fn compile<'a, I: IntoIterator<Item = &'a str>>(patterns: I) -> Result<Self, WasmHostError> {
     let iter = patterns.into_iter();
     let hint = iter.size_hint().0;
-    let mut matcher = Self { exact: HostRuleTable::with_small_capacity(hint), wildcards: HostRuleTable::with_small_capacity(hint / 2 + 1), rule_count: 0 };
+    let mut matcher = Self { exact: HostRuleTable::with_small_capacity(hint), wildcards: HostRuleTable::with_small_capacity(hint.min(4)), rule_count: 0 };
     for raw in iter {
       matcher.insert_pattern(raw)?;
     }
@@ -471,18 +470,10 @@ impl OutboundHostMatcher {
       _ => return false,
     };
     let port = url.port_or_known_default();
-    match url.host() {
-      Some(url::Host::Domain(domain)) => {
-        let trimmed = domain.trim_end_matches('.');
-        !trimmed.is_empty() && self.matches_with_bit(scheme_bit, trimmed, port)
-      }
-      Some(_) => {
-        let_or!(Some(trimmed) = url.host_str().map(|h| h.trim_end_matches('.')).filter(|h| !h.is_empty()) => return false);
-        let host_cow: Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(trimmed.to_ascii_lowercase()) } else { Cow::Borrowed(trimmed) };
-        self.matches_with_bit(scheme_bit, host_cow.as_ref(), port)
-      }
-      None => false,
-    }
+    let_or!(Some(raw_host) = url.host_str() => return false);
+    let trimmed = raw_host.trim_end_matches('.');
+    bail_if!(trimmed.is_empty(), false);
+    self.matches_with_bit(scheme_bit, trimmed, port)
   }
 }
 const SMALL_CAP_SET_MAX: usize = 12;
