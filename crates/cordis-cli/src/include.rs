@@ -1,11 +1,13 @@
-use crate::config::{InterpolationIssue, SourceLocation, builtin_service_feature};
 #[cfg(feature = "template")]
 use crate::wasm_host::parse_template_intercept;
-use crate::wasm_host::{VerifiedBootEntry, WasmPluginTable, WasmSpawnerState, parse_fs_intercept};
-use crate::yaml::{PatchOptions, YamlError, apply_patches, overlay_layers_to_patches, parse_overlay_yaml, resolve_overlay_paths};
-use crate::{DEFAULT_ENV_SEPARATOR, GROUP_NAME, MAX_CONFIG_FILE_BYTES, ensure};
-use cordis_core::lock::lock;
-use cordis_core::{AggregateError, Component as CoreComponent, Context, CoreError, EffectOutput, Fiber, FiberOptions, Inject, RealmId, Service};
+use crate::{
+  DEFAULT_ENV_SEPARATOR, GROUP_NAME, MAX_CONFIG_FILE_BYTES,
+  config::{InterpolationIssue, SourceLocation, builtin_service_feature},
+  ensure,
+  wasm_host::{VerifiedBootEntry, WasmPluginTable, WasmSpawnerState, parse_fs_intercept},
+  yaml::{PatchOptions, YamlError, apply_patches, overlay_layers_to_patches, parse_overlay_yaml, resolve_overlay_paths},
+};
+use cordis_core::{AggregateError, Component as CoreComponent, Context, CoreError, EffectOutput, Fiber, FiberOptions, Inject, RealmId, Service, lock::lock};
 use cordis_fs::{Fs, FsError, FsErrorCode, PathInput, WatchFilter, WatchOptions, Watcher};
 use cordis_integrity::{Blake3Hash, FxHashMap, FxHashSet, IntegrityError, IntegrityLedger, blake3_hash};
 use cordis_package_wasm::is_wasm_path;
@@ -14,13 +16,16 @@ use cordis_spec::value::{ConfigValue, PathSegment};
 use cordis_template::TEMPLATE_SERVICE_NAME;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
-use std::any::Any;
-use std::collections::{HashMap, HashSet};
-use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::{
+  any::Any,
+  collections::{HashMap, HashSet},
+  fmt,
+  sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+  },
+};
 use url::Url;
-
 pub_structs! {
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
   pub struct DiagnosticWarning { format: String, args: Vec<String> }
@@ -36,60 +41,46 @@ pub_structs! {
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32"), not(feature = "template")))]
 const TEMPLATE_SERVICE_NAME: &str = "std:template";
-pub fn group_members(value: &ConfigValue) -> Option<&[ConfigValue]> {
-  (value.spec_name() == Some(GROUP_NAME)).then(|| value.get("config")?.as_array()).flatten()
-}
-// ── Errors & diagnostics ────────────────────────────────────────────────────
-impl DiagnosticWarning {
-  pub fn new(format: impl Into<String>, args: Vec<String>) -> Self {
-    Self { format: format.into(), args }
+fns! {
+  pub fn group_members(value: &ConfigValue) -> Option<&[ConfigValue]> { (value.spec_name() == Some(GROUP_NAME)).then(|| value.get("config")?.as_array()).flatten() }
+  pub(crate) fn group_members_mut(value: &mut ConfigValue) -> Option<&mut Vec<ConfigValue>> { (value.spec_name() == Some(GROUP_NAME)).then(|| value.get_mut("config")?.as_array_mut()).flatten() }
+  fn decl_id(decl: &ConfigValue) -> Option<&str> { decl.get("id").and_then(ConfigValue::as_str) }
+  fn is_decl_disabled(d: &ConfigValue) -> bool { matches!(d.get("disabled"), Some(ConfigValue::Bool(true))) }
+  fn extract_group_items_slice(d: &ConfigValue) -> &[ConfigValue] { d.get("config").and_then(ConfigValue::as_array).unwrap_or(&[]) }
+  fn normalize_service_alias(name: &str) -> &str { if name == "template" { TEMPLATE_SERVICE_NAME } else { name } }
+  fn add_inject_meta<T: Send + Sync + 'static>(inj: Inject, optional: bool, name: String, meta: T) -> Inject { if optional { inj.optional_named_meta(name, meta) } else { inj.with_named_meta(name, meta) } }
+  pub fn build_spec_spawner(components: ComponentMap) -> SpecSpawner { build_spec_spawner_from_env(SpecRuntimeEnv { components, global_realms: Arc::new(Mutex::new(HashMap::new())), wasm: WasmSpawnerState::new(None, None, Arc::new(HashMap::new())), group_path: Vec::new() }) }
+  impl DiagnosticWarning { pub fn new(format: impl Into<String>, args: Vec<String>) -> Self { Self { format: format.into(), args } } }
+  impl HostError { pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self { Self { code: code.into(), message: message.into(), location: None } } }
+  impl ComponentMap {
+    pub fn new() -> Self { Self::default() }
+    pub fn register(&self, spec: impl Into<String>, comp: CoreComponent) { lock(&self.entries).insert(spec.into(), comp); }
+    pub fn get(&self, spec: &str) -> Option<CoreComponent> { lock(&self.entries).get(spec).cloned() }
+    pub fn contains(&self, spec: &str) -> bool { lock(&self.entries).contains_key(spec) }
   }
-}
-impl HostError {
-  pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
-    Self { code: code.into(), message: message.into(), location: None }
-  }
+  impl Drop for WatchGuard { fn drop(&mut self) { self.unsub.take().into_iter().for_each(|u| u()); self.watcher.dispose(); self.task.take().into_iter().for_each(|t| t.abort()); } }
 }
 impl_err!(HostError, |s, f| write!(f, "{}: {}", s.code, s.message));
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LoadReconcileError {
-  Yaml(Vec<YamlError>),
-  EnvInterpolation(Vec<InterpolationIssue>),
-  Host(HostError),
+pub_enums! {
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub enum LoadReconcileError { Yaml(Vec<YamlError>), EnvInterpolation(Vec<InterpolationIssue>), Host(HostError) }
+  #[derive(Debug)] pub enum IncludeError { UnsupportedExtension(String), Fs(FsError), LoadReconcile(LoadReconcileError), Host(HostError), Core(CoreError), Aggregate(AggregateError), NotFound(String), InvalidConfig(String), Integrity(IntegrityError) }
+  #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] pub enum GroupAction { Create { id: String, config: ConfigValue }, Update { id: String, config: ConfigValue }, Remove { id: String } }
 }
-impl fmt::Display for LoadReconcileError {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    let (label, items): (&str, Vec<String>) = match self {
-      Self::Yaml(e) => ("YAML", e.iter().map(ToString::to_string).collect()),
-      Self::EnvInterpolation(i) => ("env interpolation", i.iter().map(|x| format!("{}: {}", fmt_path(&x.path), x.message)).collect()),
-      Self::Host(e) => return write!(f, "host error: {e}"),
-    };
-    match items.as_slice() {
-      [] => write!(f, "{label} error"),
-      [one] => f.write_str(one),
-      many => {
-        write!(f, "Found {} {label} errors:", many.len())?;
-        for item in many {
-          write!(f, "\n  - {item}")?;
-        }
-        Ok(())
-      }
+impl_err!(LoadReconcileError, |s, f| {
+  let (label, items): (&str, Vec<String>) = match s {
+    Self::Yaml(e) => ("YAML", e.iter().map(ToString::to_string).collect()),
+    Self::EnvInterpolation(i) => ("env interpolation", i.iter().map(|x| format!("{}: {}", fmt_path(&x.path), x.message)).collect()),
+    Self::Host(e) => return write!(f, "host error: {e}"),
+  };
+  match items.as_slice() {
+    [] => write!(f, "{label} error"),
+    [one] => f.write_str(one),
+    many => {
+      write!(f, "Found {} {label} errors:", many.len())?;
+      many.iter().try_for_each(|item| write!(f, "\n  - {item}"))
     }
   }
-}
-impl std::error::Error for LoadReconcileError {}
-#[derive(Debug)]
-pub enum IncludeError {
-  UnsupportedExtension(String),
-  Fs(FsError),
-  LoadReconcile(LoadReconcileError),
-  Host(HostError),
-  Core(CoreError),
-  Aggregate(AggregateError),
-  NotFound(String),
-  InvalidConfig(String),
-  Integrity(IntegrityError),
-}
+});
 impl_err!(IncludeError, |s, f| match s {
   Self::UnsupportedExtension(p) => write!(f, "unsupported config file extension: {p}"),
   Self::Fs(e) => write!(f, "fs error: {e}"),
@@ -103,15 +94,8 @@ impl_err!(IncludeError, |s, f| match s {
 });
 impl_from_err!(LoadReconcileError; Vec<YamlError> => Yaml, HostError => Host);
 impl_from_err!(IncludeError; FsError => Fs, LoadReconcileError => LoadReconcile, HostError => Host, CoreError => Core, AggregateError => Aggregate, IntegrityError => Integrity);
-// ── Group reconciliation ────────────────────────────────────────────────────
 const GROUP_META_KEY: &str = "cordis.group";
 pub type SpecSpawner = Arc<dyn Fn(&Context, ConfigValue) -> Result<Fiber, CoreError> + Send + Sync + 'static>;
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum GroupAction {
-  Create { id: String, config: ConfigValue },
-  Update { id: String, config: ConfigValue },
-  Remove { id: String },
-}
 priv_structs! {
   #[derive(Clone)] pub struct Group { ctx: Context, spawner: SpecSpawner, state: Arc<Mutex<GroupState>> }
   #[derive(Clone, Default)] pub struct ComponentMap { entries: Arc<Mutex<HashMap<String, CoreComponent>>> }
@@ -140,34 +124,28 @@ impl GroupState {
   fn rebuild_config_index(&mut self) {
     self.config_index.clear();
     self.config_index.reserve(self.config.len());
-    for (idx, decl) in self.config.iter().enumerate() {
-      if let Some(id) = decl_id(decl) {
-        self.config_index.insert(id.to_owned(), idx);
-      }
-    }
+    self.config.iter().enumerate().filter_map(|(i, d)| decl_id(d).map(|id| (id.to_owned(), i))).for_each(|(id, i)| _ = self.config_index.insert(id, i));
   }
   fn upsert_cfg(&mut self, id: &str, cfg: &ConfigValue) {
     if let Some(&idx) = self.config_index.get(id) {
       self.config[idx] = cfg.clone();
     } else {
-      let idx = self.config.len();
+      self.config_index.insert(id.to_owned(), self.config.len());
       self.config.push(cfg.clone());
-      self.config_index.insert(id.to_owned(), idx);
     }
   }
   fn compact_removed(&mut self, removed_slots: &HashSet<usize>) {
     let mut i = 0;
-    self.config.retain(|_| {
-      let keep = !removed_slots.contains(&i);
-      i += 1;
-      keep
-    });
+    self.config.retain(|_| (!removed_slots.contains(&i), i += 1).0);
     self.rebuild_config_index();
   }
 }
 impl Group {
-  pub fn new(ctx: Context, spawner: SpecSpawner) -> Self {
-    Self { ctx, spawner, state: Arc::new(Mutex::new(GroupState::default())) }
+  fns! {
+    pub fn new(ctx: Context, spawner: SpecSpawner) -> Self { Self { ctx, spawner, state: Arc::new(Mutex::new(GroupState::default())) } }
+    pub fn child(&self, id: &str) -> Option<Fiber> { lock(&self.state).children.get(id).cloned() }
+    pub fn children(&self) -> Vec<(String, Fiber)> { let st = lock(&self.state); st.config.iter().filter_map(decl_id).filter_map(|id| st.children.get(id).map(|f| (id.to_owned(), f.clone()))).collect() }
+    fn dispose_fibers_bg(&self, fibers: Vec<Fiber>) { fibers.into_iter().for_each(|f| self.ctx.spawn(Box::pin(async move { _ = f.dispose().await }))); }
   }
   pub fn component(spawner: SpecSpawner) -> CoreComponent {
     CoreComponent::with_config::<Vec<ConfigValue>, _>(move |ctx, init| {
@@ -190,13 +168,6 @@ impl Group {
     })
     .with_name("@cordisjs/group")
   }
-  pub fn child(&self, id: &str) -> Option<Fiber> {
-    lock(&self.state).children.get(id).cloned()
-  }
-  pub fn children(&self) -> Vec<(String, Fiber)> {
-    let st = lock(&self.state);
-    st.config.iter().filter_map(decl_id).filter_map(|id| st.children.get(id).map(|f| (id.to_owned(), f.clone()))).collect()
-  }
   pub fn reconcile(&self, next: Vec<ConfigValue>) -> Result<Vec<GroupAction>, CoreError> {
     ensure_valid(&next)?;
     let actions = {
@@ -209,13 +180,6 @@ impl Group {
     self.apply_actions(&actions, Some(next))?;
     Ok(actions)
   }
-  fn dispose_fibers_bg(&self, fibers: Vec<Fiber>) {
-    for f in fibers {
-      self.ctx.spawn(Box::pin(async move {
-        let _ = f.dispose().await;
-      }));
-    }
-  }
   pub fn apply_actions(&self, actions: &[GroupAction], next_config: Option<Vec<ConfigValue>>) -> Result<(), CoreError> {
     if lock(&self.state).disposed {
       return Ok(());
@@ -224,14 +188,15 @@ impl Group {
     let mut spawned = Vec::with_capacity(create_count);
     if create_count > 0 {
       let child_ctx = self.ctx.extend_with(GROUP_META_KEY, self.clone());
-      for action in actions {
-        if let GroupAction::Create { config, .. } = action {
-          match (self.spawner)(&child_ctx, config.clone()) {
-            Ok(f) => spawned.push(f),
-            Err(err) => {
-              self.dispose_fibers_bg(spawned);
-              return Err(err);
-            }
+      for config in actions.iter().filter_map(|a| match a {
+        GroupAction::Create { config, .. } => Some(config),
+        _ => None,
+      }) {
+        match (self.spawner)(&child_ctx, config.clone()) {
+          Ok(f) => spawned.push(f),
+          Err(err) => {
+            self.dispose_fibers_bg(spawned);
+            return Err(err);
           }
         }
       }
@@ -244,24 +209,20 @@ impl Group {
         self.dispose_fibers_bg(spawned);
         return Ok(());
       }
-      let track_config = next_config.is_none();
-      let mut removed_slots: HashSet<usize> = HashSet::new();
-      let mut spawned_iter = spawned.into_iter();
+      let (track_config, mut removed_slots, mut spawned_iter) = (next_config.is_none(), HashSet::new(), spawned.into_iter());
       for action in actions {
         match action {
           GroupAction::Remove { id } => {
             to_dispose.extend(st.children.remove(id));
-            if track_config && let Some(idx) = st.config_index.remove(id) {
-              removed_slots.insert(idx);
+            if track_config {
+              removed_slots.extend(st.config_index.remove(id));
             }
           }
           GroupAction::Update { id, config } => {
             if track_config {
               st.upsert_cfg(id, config);
             }
-            if let Some(f) = st.children.get(id).cloned() {
-              to_update.push((f, config.clone()));
-            }
+            to_update.extend(st.children.get(id).cloned().map(|f| (f, config.clone())));
           }
           GroupAction::Create { id, config } => {
             let Some(f) = spawned_iter.next() else { return Err(CoreError::custom("missing pre-spawned fiber for GroupAction::Create")) };
@@ -281,11 +242,7 @@ impl Group {
       }
     }
     self.dispose_fibers_bg(to_dispose);
-    for (f, cfg) in to_update {
-      self.ctx.spawn(Box::pin(async move {
-        let _ = f.update(Arc::new(cfg)).await;
-      }));
-    }
+    to_update.into_iter().for_each(|(f, cfg)| self.ctx.spawn(Box::pin(async move { _ = f.update(Arc::new(cfg)).await })));
     Ok(())
   }
   pub async fn settle(&self) -> Result<(), AggregateError> {
@@ -320,71 +277,13 @@ impl Group {
       st.config_index.clear();
       st.children.drain().map(|(_, f)| f).collect()
     };
-    let _ = join_all(fibers.into_iter().map(|f| async move {
-      let _ = f.dispose().await;
-    }))
-    .await;
+    let _ = join_all(fibers.into_iter().map(|f| async move { _ = f.dispose().await })).await;
   }
 }
-// ── Host component registry, intercepts & spec spawner ──────────────────────
 type GlobalRealmMap = Arc<Mutex<HashMap<(String, String), RealmId>>>;
-impl ComponentMap {
-  pub fn new() -> Self {
-    Self::default()
-  }
-  pub fn register(&self, spec: impl Into<String>, comp: CoreComponent) {
-    lock(&self.entries).insert(spec.into(), comp);
-  }
-  pub fn get(&self, spec: &str) -> Option<CoreComponent> {
-    lock(&self.entries).get(spec).cloned()
-  }
-  pub fn contains(&self, spec: &str) -> bool {
-    lock(&self.entries).contains_key(spec)
-  }
-}
-#[doc(hidden)]
-pub fn merge_component_inject(comp: &Inject, decl: Inject) -> Inject {
-  if decl.names().is_empty() {
-    return comp.clone();
-  }
-  comp.names().into_iter().fold(decl, |m, n| if m.contains(&n) { m } else { m.with_name(n) })
-}
-pub fn build_spec_spawner(components: ComponentMap) -> SpecSpawner {
-  build_spec_spawner_from_env(SpecRuntimeEnv {
-    components,
-    global_realms: Arc::new(Mutex::new(HashMap::new())),
-    wasm: WasmSpawnerState::new(None, None, Arc::new(HashMap::new())),
-    group_path: Vec::new(),
-  })
-}
-// ── Include hot-reload engine ───────────────────────────────────────────────
-impl Default for IncludeConfig {
-  fn default() -> Self {
-    Self {
-      path: String::new(),
-      mode: None,
-      initial: None,
-      patches: vec![],
-      watch: false,
-      env: None,
-      env_prefix: None,
-      env_separator: DEFAULT_ENV_SEPARATOR.to_owned(),
-      cli_overrides: vec![],
-      wasm_manifests: HashMap::new(),
-      wasm_inject: vec![],
-    }
-  }
-}
-impl Drop for WatchGuard {
-  fn drop(&mut self) {
-    if let Some(u) = self.unsub.take() {
-      u();
-    }
-    self.watcher.dispose();
-    if let Some(t) = self.task.take() {
-      t.abort();
-    }
-  }
+fns! { #[doc(hidden)] pub fn merge_component_inject(comp: &Inject, decl: Inject) -> Inject { if decl.names().is_empty() { comp.clone() } else { comp.names().into_iter().fold(decl, |m, n| if m.contains(&n) { m } else { m.with_name(n) }) } } }
+impl_default! {
+  IncludeConfig => Self { path: String::new(), mode: None, initial: None, patches: vec![], watch: false, env: None, env_prefix: None, env_separator: DEFAULT_ENV_SEPARATOR.to_owned(), cli_overrides: vec![], wasm_manifests: HashMap::new(), wasm_inject: vec![] };
 }
 type PrevalidatedWasmMap = HashMap<(Vec<String>, Option<String>, String), (std::path::PathBuf, cordis_package_wasm::WasmPluginManifest)>;
 impl IncludeInner {
@@ -400,19 +299,17 @@ impl IncludeInner {
         pre.insert(k, (target_rev, p, m));
       }
     }
-    let commit_res = self.group.apply_actions(&staged.actions, Some(staged.effective_tree.clone())).map_err(IncludeError::from);
-    if let Err(err) = commit_res {
+    if let Err(err) = self.group.apply_actions(&staged.actions, Some(staged.effective_tree.clone())).map_err(IncludeError::from) {
       self.wasm.active_revision.store(prev_active_rev, Ordering::Release);
       let mut pre = lock(&self.wasm.prevalidated);
-      for k in inserted_keys {
+      inserted_keys.into_iter().for_each(|k| {
         if pre.get(&k).is_some_and(|(rev, _, _)| *rev == target_rev) {
-          pre.remove(&k);
+          _ = pre.remove(&k);
         }
-      }
+      });
       return Err(err);
     }
-    self.effective_tree = staged.effective_tree;
-    self.revision = self.revision.wrapping_add(1);
+    (self.effective_tree, self.revision) = (staged.effective_tree, self.revision.wrapping_add(1));
     if let Some(d) = digest {
       (self.cached_digest, self.env_dirty, self.patches_dirty) = (Some(d), false, false);
       let _ = self.ledger.append_postcard("include.read", &(url, d));
@@ -421,16 +318,11 @@ impl IncludeInner {
   }
 }
 impl Include {
-  pub async fn start(ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap) -> Result<Self, IncludeError> {
-    Self::start_internal(ctx, fs, config, components, None, None, HashMap::new()).await
-  }
-  pub async fn start_with_wasm_loader(ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: cordis_package_wasm::WasmPluginLoader) -> Result<Self, IncludeError> {
-    Self::start_internal(ctx, fs, config, components, Some(wasm_loader), None, HashMap::new()).await
-  }
-  fn parse_config_sources(url: &str, content: &str, ov_texts: Vec<(usize, String, String)>) -> Result<(Vec<ConfigValue>, Vec<Vec<ConfigValue>>), IncludeError> {
-    let base = crate::yaml::parse_top_level_array(url, content).map_err(LoadReconcileError::Yaml)?;
-    let layers = ov_texts.into_iter().map(|(_, p, t)| parse_overlay_yaml(&p, &t).map_err(|e| IncludeError::from(LoadReconcileError::Yaml(e)))).collect::<Result<Vec<_>, _>>()?;
-    Ok((base, layers))
+  fns! {
+    pub async fn start(ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap) -> Result<Self, IncludeError> { Self::start_internal(ctx, fs, config, components, None, None, HashMap::new()).await }
+    pub async fn start_with_wasm_loader(ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: cordis_package_wasm::WasmPluginLoader) -> Result<Self, IncludeError> { Self::start_internal(ctx, fs, config, components, Some(wasm_loader), None, HashMap::new()).await }
+    fn parse_config_sources(url: &str, content: &str, ov_texts: Vec<(usize, String, String)>) -> Result<(Vec<ConfigValue>, Vec<Vec<ConfigValue>>), IncludeError> { let base = crate::yaml::parse_top_level_array(url, content).map_err(LoadReconcileError::Yaml)?; let layers = ov_texts.into_iter().map(|(_, p, t)| parse_overlay_yaml(&p, &t).map_err(|e| IncludeError::from(LoadReconcileError::Yaml(e)))).collect::<Result<Vec<_>, _>>()?; Ok((base, layers)) }
+    pub(crate) async fn start_with_wasm_loader_and_preloaded(ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: cordis_package_wasm::WasmPluginLoader, preloaded: PreloadedInclude, verified_boot: HashMap<std::path::PathBuf, VerifiedBootEntry>) -> Result<Self, IncludeError> { Self::start_internal(ctx, fs, config, components, Some(wasm_loader), Some(preloaded), verified_boot).await }
   }
   pub(crate) async fn preload_config(fs: &Fs, config: &IncludeConfig) -> Result<PreloadedInclude, IncludeError> {
     let (url, overlay_urls) = Self::resolve_config_urls(fs, config.path.as_str(), config.mode.as_deref())?;
@@ -448,12 +340,6 @@ impl Include {
     let effective_tree = resolve_effective_tree(&base_items, &overlay_layers, &config.patches, env, config.env_prefix.as_deref(), env_separator, &config.cli_overrides)?;
     Ok(PreloadedInclude { digest, effective_tree })
   }
-  pub(crate) async fn start_with_wasm_loader_and_preloaded(
-    ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: cordis_package_wasm::WasmPluginLoader, preloaded: PreloadedInclude,
-    verified_boot: HashMap<std::path::PathBuf, VerifiedBootEntry>,
-  ) -> Result<Self, IncludeError> {
-    Self::start_internal(ctx, fs, config, components, Some(wasm_loader), Some(preloaded), verified_boot).await
-  }
   pub(crate) fn clear_verified_boot_cache(&self) {
     lock(&lock(&self.state.inner).wasm.verified_boot).clear();
   }
@@ -462,9 +348,9 @@ impl Include {
     let p = url.path();
     ensure(p.ends_with(".yml") || p.ends_with(".yaml") || p.ends_with(".json"), || IncludeError::UnsupportedExtension(p.to_owned()))?;
     let overlay_urls = resolve_overlay_paths(p, mode).map_err(|e| IncludeError::InvalidConfig(e.to_string()))?.map(|o| {
-      o.map(|ov_path| {
+      o.map(|ov| {
         let mut u = url.clone();
-        u.set_path(&ov_path);
+        u.set_path(&ov);
         u
       })
     });
@@ -518,37 +404,29 @@ impl Include {
     };
     let env = config.env.unwrap_or_else(|| Arc::new(std::env::vars().collect()));
     let env_separator = if config.env_separator.is_empty() { DEFAULT_ENV_SEPARATOR.to_owned() } else { config.env_separator };
-    let group = Group::new(ctx, spawner);
     let (reload_tx, _) = tokio::sync::watch::channel(0u64);
-    let include = Self {
-      state: Arc::new(IncludeState {
-        fs,
-        url,
-        overlay_urls,
-        dirty_read: AtomicBool::new(false),
-        watch_notify: Arc::new(tokio::sync::Notify::new()),
-        reload_tx,
-        flush_lock: tokio::sync::Mutex::new(()),
-        inner: Mutex::new(IncludeInner {
-          group,
-          components,
-          wasm,
-          effective_tree: Vec::new(),
-          programmatic_patches: config.patches,
-          patches_dirty: false,
-          env,
-          env_prefix: config.env_prefix,
-          env_separator,
-          cli_overrides: config.cli_overrides,
-          env_dirty: false,
-          revision: 0,
-          cached_digest: None,
-          ledger: IntegrityLedger::new(),
-          watch: None,
-          disposed: false,
-        }),
-      }),
+    let (group, patches, pfx, ov, ledger) = (Group::new(ctx, spawner), config.patches, config.env_prefix, config.cli_overrides, IntegrityLedger::new());
+    let (et, pd, ed, rev, cd, w, dis) = (vec![], false, false, 0, None, None, false);
+    let inner = IncludeInner {
+      group,
+      components,
+      wasm,
+      effective_tree: et,
+      programmatic_patches: patches,
+      patches_dirty: pd,
+      env,
+      env_prefix: pfx,
+      env_separator,
+      cli_overrides: ov,
+      env_dirty: ed,
+      revision: rev,
+      cached_digest: cd,
+      ledger,
+      watch: w,
+      disposed: dis,
     };
+    let (dr, wn, fl) = (AtomicBool::new(false), Arc::new(tokio::sync::Notify::new()), tokio::sync::Mutex::new(()));
+    let include = Self { state: Arc::new(IncludeState { fs, url, overlay_urls, dirty_read: dr, watch_notify: wn, reload_tx, flush_lock: fl, inner: Mutex::new(inner) }) };
     if config.watch {
       include.setup_watch().await?;
     }
@@ -617,8 +495,7 @@ impl Include {
           if lock(&bg.state.inner).disposed {
             return;
           }
-          let mut res = bg.flush().await;
-          let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+          let (mut res, deadline) = (bg.flush().await, tokio::time::Instant::now() + std::time::Duration::from_millis(500));
           while res.is_err() && tokio::time::Instant::now() < deadline {
             if lock(&bg.state.inner).disposed {
               return;
@@ -681,43 +558,14 @@ impl Include {
     #[doc(hidden)]
     prevalidated_wasm_len -> usize : |s| lock(&lock(&s.state.inner).wasm.prevalidated).len();
   }
-  pub fn subscribe_reload(&self) -> tokio::sync::watch::Receiver<u64> {
-    self.state.reload_tx.subscribe()
-  }
-  pub async fn refresh(&self) -> Result<(), IncludeError> {
-    self.state.dirty_read.store(true, Ordering::SeqCst);
-    self.flush().await
-  }
-  fn bump_revision_with(&self, f: impl FnOnce(&mut IncludeInner)) {
-    let mut i = lock(&self.state.inner);
-    f(&mut i);
-    i.revision = i.revision.wrapping_add(1);
-  }
-  pub async fn refresh_with_env(&self, env: Arc<HashMap<String, String>>) -> Result<(), IncludeError> {
-    self.bump_revision_with(|i| {
-      i.env = env;
-      i.env_dirty = true;
-    });
-    self.refresh().await
-  }
-  pub async fn refresh_with_patches(&self, patches: Vec<PatchOptions>) -> Result<(), IncludeError> {
-    self.bump_revision_with(|i| {
-      i.programmatic_patches = patches;
-      i.patches_dirty = true;
-    });
-    self.refresh().await
-  }
-  pub async fn flush(&self) -> Result<(), IncludeError> {
-    let _guard = self.state.flush_lock.lock().await;
-    if self.state.dirty_read.swap(false, Ordering::SeqCst) {
-      self.read_and_reconcile().await?;
-    }
-    Ok(())
-  }
-  pub async fn settle(&self) -> Result<(), IncludeError> {
-    let group = lock(&self.state.inner).group.clone();
-    group.settle().await?;
-    Ok(())
+  fns! {
+    pub fn subscribe_reload(&self) -> tokio::sync::watch::Receiver<u64> { self.state.reload_tx.subscribe() }
+    pub async fn refresh(&self) -> Result<(), IncludeError> { self.state.dirty_read.store(true, Ordering::SeqCst); self.flush().await }
+    fn bump_revision_with(&self, f: impl FnOnce(&mut IncludeInner)) { let mut i = lock(&self.state.inner); f(&mut i); i.revision = i.revision.wrapping_add(1); }
+    pub async fn refresh_with_env(&self, env: Arc<HashMap<String, String>>) -> Result<(), IncludeError> { self.bump_revision_with(|i| (i.env, i.env_dirty) = (env, true)); self.refresh().await }
+    pub async fn refresh_with_patches(&self, patches: Vec<PatchOptions>) -> Result<(), IncludeError> { self.bump_revision_with(|i| (i.programmatic_patches, i.patches_dirty) = (patches, true)); self.refresh().await }
+    pub async fn flush(&self) -> Result<(), IncludeError> { let _guard = self.state.flush_lock.lock().await; if self.state.dirty_read.swap(false, Ordering::SeqCst) { self.read_and_reconcile().await?; } Ok(()) }
+    pub async fn settle(&self) -> Result<(), IncludeError> { let group = lock(&self.state.inner).group.clone(); group.settle().await?; Ok(()) }
   }
   pub async fn dispose(&self) -> Result<(), IncludeError> {
     let (group, watch) = {
@@ -735,21 +583,15 @@ impl Include {
     Ok(())
   }
 }
-
-pub(crate) fn group_members_mut(value: &mut ConfigValue) -> Option<&mut Vec<ConfigValue>> {
-  (value.spec_name() == Some(GROUP_NAME)).then(|| value.get_mut("config")?.as_array_mut()).flatten()
-}
-
 fn fmt_path(path: &[PathSegment]) -> String {
   path.iter().fold(String::from("$"), |mut out, s| {
-    match s {
-      PathSegment::Key(k) => out.push_str(&format!(".{k}")),
-      PathSegment::Index(i) => out.push_str(&format!("[{i}]")),
-    }
+    let _ = match s {
+      PathSegment::Key(k) => fmt::Write::write_fmt(&mut out, format_args!(".{k}")),
+      PathSegment::Index(i) => fmt::Write::write_fmt(&mut out, format_args!("[{i}]")),
+    };
     out
   })
 }
-
 fn diff_group(prev: &[ConfigValue], next: &[ConfigValue]) -> Vec<GroupAction> {
   if prev.is_empty() {
     return next.iter().filter_map(|d| d.spec_id().map(|id| GroupAction::Create { id: id.to_owned(), config: d.clone() })).collect();
@@ -758,11 +600,7 @@ fn diff_group(prev: &[ConfigValue], next: &[ConfigValue]) -> Vec<GroupAction> {
     return Vec::new();
   }
   let mut prev_map: FxHashMap<&str, (usize, &ConfigValue)> = FxHashMap::with_capacity_and_hasher(prev.len(), Default::default());
-  for (idx, d) in prev.iter().enumerate() {
-    if let Some(id) = d.spec_id() {
-      prev_map.insert(id, (idx, d));
-    }
-  }
+  prev.iter().enumerate().filter_map(|(idx, d)| d.spec_id().map(|id| (id, (idx, d)))).for_each(|(id, v)| _ = prev_map.insert(id, v));
   let (mut matched, mut actions) = (vec![false; prev.len()], Vec::new());
   for d in next {
     let Some(id) = d.spec_id() else { continue };
@@ -779,69 +617,33 @@ fn diff_group(prev: &[ConfigValue], next: &[ConfigValue]) -> Vec<GroupAction> {
   actions.extend(prev.iter().enumerate().filter(|&(idx, _)| !matched[idx]).filter_map(|(_, d)| d.spec_id().map(|id| GroupAction::Remove { id: id.to_owned() })));
   actions
 }
-
-fn decl_id(decl: &ConfigValue) -> Option<&str> {
-  decl.get("id").and_then(ConfigValue::as_str)
-}
-
 fn ensure_valid(decls: &[ConfigValue]) -> Result<(), CoreError> {
   let mut seen: FxHashSet<&str> = FxHashSet::with_capacity_and_hasher(decls.len(), Default::default());
   if decls.iter().all(|d| d.as_object_ref().and_then(|o| o.get("id")).and_then(ConfigValue::as_str).is_some_and(|id| !id.is_empty() && seen.insert(id))) {
     return Ok(());
   }
   let mut counts: FxHashMap<&str, usize> = FxHashMap::with_capacity_and_hasher(decls.len(), Default::default());
-  for id in decls.iter().filter_map(decl_id).filter(|s| !s.is_empty()) {
-    *counts.entry(id).or_default() += 1;
-  }
+  decls.iter().filter_map(decl_id).filter(|s| !s.is_empty()).for_each(|id| *counts.entry(id).or_default() += 1);
   let issues: Vec<String> = decls
     .iter()
     .enumerate()
-    .filter_map(|(i, d)| {
-      if d.as_object_ref().is_none() {
-        Some(format!("declaration must be an object (at {i})"))
-      } else {
-        match decl_id(d) {
-          None | Some("") => Some(format!("id is required (at {i}.id)")),
-          Some(id) if counts.get(id).copied().unwrap_or(0) > 1 => Some(format!("duplicate id {id} (at {i}.id)")),
-          _ => None,
-        }
-      }
+    .filter_map(|(i, d)| match (d.as_object_ref(), decl_id(d)) {
+      (None, _) => Some(format!("declaration must be an object (at {i})")),
+      (_, None | Some("")) => Some(format!("id is required (at {i}.id)")),
+      (_, Some(id)) if counts.get(id).copied().unwrap_or(0) > 1 => Some(format!("duplicate id {id} (at {i}.id)")),
+      _ => None,
     })
     .collect();
   Err(CoreError::custom(format!("invalid group config: {}", issues.join("; "))))
 }
-
-fn is_decl_disabled(d: &ConfigValue) -> bool {
-  matches!(d.get("disabled"), Some(ConfigValue::Bool(true)))
-}
-
-fn extract_group_items_slice(d: &ConfigValue) -> &[ConfigValue] {
-  d.get("config").and_then(ConfigValue::as_array).unwrap_or(&[])
-}
-
-fn normalize_service_alias(name: &str) -> &str {
-  if name == "template" { TEMPLATE_SERVICE_NAME } else { name }
-}
-
-fn add_inject_meta<T: Send + Sync + 'static>(inj: Inject, optional: bool, name: String, meta: T) -> Inject {
-  if optional { inj.optional_named_meta(name, meta) } else { inj.with_named_meta(name, meta) }
-}
-
 fn parse_decl_inject(decl: &ConfigValue) -> Result<Inject, CoreError> {
   let Some(raw) = decl.get("inject") else { return Ok(Inject::empty()) };
   let mut inject = Inject::empty();
   match raw {
     ConfigValue::String(n) if !n.is_empty() => inject = inject.with_name(normalize_service_alias(n)),
-    ConfigValue::Array(items) => {
-      for n in items.iter().filter_map(ConfigValue::as_str).filter(|s| !s.is_empty()) {
-        inject = inject.with_name(normalize_service_alias(n));
-      }
-    }
+    ConfigValue::Array(items) => inject = items.iter().filter_map(ConfigValue::as_str).filter(|s| !s.is_empty()).fold(inject, |i, n| i.with_name(normalize_service_alias(n))),
     ConfigValue::Object(entries) => {
-      for (svc, raw_spec) in entries {
-        if svc.is_empty() {
-          continue;
-        }
+      for (svc, raw_spec) in entries.iter().filter(|(s, _)| !s.is_empty()) {
         let canon = normalize_service_alias(svc);
         let optional = matches!(raw_spec, ConfigValue::Object(_) if matches!(raw_spec.get("required"), Some(ConfigValue::Bool(false))));
         match raw_spec {
@@ -868,12 +670,7 @@ fn parse_decl_inject(decl: &ConfigValue) -> Result<Inject, CoreError> {
   }
   Ok(inject)
 }
-
-enum IsolateTarget<'a> {
-  Local,
-  Global(&'a str),
-}
-
+priv_enums! { enum IsolateTarget<'a> { Local, Global(&'a str) } }
 fn parse_decl_isolates(decl: &ConfigValue) -> Result<Vec<(String, IsolateTarget<'_>)>, String> {
   let entries = match decl.get("isolate") {
     None | Some(ConfigValue::Null) => return Ok(Vec::new()),
@@ -881,10 +678,7 @@ fn parse_decl_isolates(decl: &ConfigValue) -> Result<Vec<(String, IsolateTarget<
     Some(o) => return Err(format!("isolate must be object, got {}", o.kind())),
   };
   let mut out = Vec::with_capacity(entries.len());
-  for (svc, raw_t) in entries {
-    if svc.is_empty() {
-      continue;
-    }
+  for (svc, raw_t) in entries.iter().filter(|(s, _)| !s.is_empty()) {
     let canon = normalize_service_alias(svc).to_owned();
     match raw_t {
       ConfigValue::Null | ConfigValue::Bool(false) => {}
@@ -896,7 +690,6 @@ fn parse_decl_isolates(decl: &ConfigValue) -> Result<Vec<(String, IsolateTarget<
   }
   Ok(out)
 }
-
 fn apply_decl_isolates(base_ctx: &Context, decl: &ConfigValue, local_realms: &mut HashMap<String, RealmId>, global_realms: &GlobalRealmMap) -> Result<Context, CoreError> {
   let parsed = parse_decl_isolates(decl).map_err(crate::wasm_host::cerr)?;
   if parsed.is_empty() {
@@ -912,9 +705,7 @@ fn apply_decl_isolates(base_ctx: &Context, decl: &ConfigValue, local_realms: &mu
   }
   Ok(base_ctx.isolate_named_batch(batch))
 }
-
 type InterceptBatch = Vec<(String, Arc<dyn Any + Send + Sync>)>;
-
 pub(crate) fn parse_decl_intercepts(decl: &ConfigValue) -> Result<InterceptBatch, (&'static str, String)> {
   let entries = match decl.get("intercept") {
     None | Some(ConfigValue::Null) => return Ok(Vec::new()),
@@ -922,10 +713,7 @@ pub(crate) fn parse_decl_intercepts(decl: &ConfigValue) -> Result<InterceptBatch
     Some(o) => return Err(("INVALID_CONFIG", format!("intercept must be object, got {}", o.kind()))),
   };
   let mut batch: Vec<(String, Arc<dyn Any + Send + Sync>)> = Vec::with_capacity(entries.len() * 2);
-  for (svc, meta) in entries {
-    if svc.is_empty() || matches!(meta, ConfigValue::Null) {
-      continue;
-    }
+  for (svc, meta) in entries.iter().filter(|(s, m)| !s.is_empty() && !matches!(m, ConfigValue::Null)) {
     if svc == Fs::NAME {
       batch.push((Fs::NAME.to_owned(), Arc::new(parse_fs_intercept(meta).map_err(|e| ("INVALID_CONFIG", e.to_string()))?)));
     } else if svc == TEMPLATE_SERVICE_NAME || svc == "template" {
@@ -940,22 +728,14 @@ pub(crate) fn parse_decl_intercepts(decl: &ConfigValue) -> Result<InterceptBatch
   }
   Ok(batch)
 }
-
-fn apply_decl_intercepts(ctx: &Context, decl: &ConfigValue) -> Result<Context, CoreError> {
-  let batch = parse_decl_intercepts(decl).map_err(|(_, msg)| crate::wasm_host::cerr(msg))?;
-  if batch.is_empty() {
-    return Ok(ctx.clone());
-  }
-  Ok(ctx.intercept_named_batch(batch))
+fns! {
+  fn apply_decl_intercepts(ctx: &Context, decl: &ConfigValue) -> Result<Context, CoreError> { let batch = parse_decl_intercepts(decl).map_err(|(_, msg)| crate::wasm_host::cerr(msg))?; if batch.is_empty() { return Ok(ctx.clone()); } Ok(ctx.intercept_named_batch(batch)) }
+  fn prevalidate_decl_fields(decl: &ConfigValue) -> Result<(), HostError> { parse_decl_isolates(decl).map_err(|msg| HostError::new("INVALID_CONFIG", msg))?; parse_decl_intercepts(decl).map_err(|(code, msg)| HostError::new(code, msg))?; parse_decl_inject(decl).map_err(|e| HostError::new("INVALID_CONFIG", e.to_string()))?; Ok(()) }
+  fn build_spec_spawner_from_env(env: SpecRuntimeEnv) -> SpecSpawner { Arc::new(move |parent_ctx, decl| spawn_decl_fiber(parent_ctx, decl, &env)) }
+  async fn start_inner(iso: &Context, decl: &ConfigValue, env: &SpecRuntimeEnv) -> Result<Option<Fiber>, CoreError> { if is_decl_disabled(decl) { return Ok(None); } let f = spawn_inner(iso, decl, env).await?; f.await_active().await?; Ok(Some(f)) }
+  fn validate_and_diff(prev: &[ConfigValue], next: Vec<ConfigValue>, components: &ComponentMap) -> Result<StagedReconcile, IncludeError> { let actions = diff_group(prev, &next); actions.iter().try_for_each(|a| match a { GroupAction::Create { config, .. } | GroupAction::Update { config, .. } => validate_decl_target(config, components, false), _ => Ok(()) })?; Ok(StagedReconcile { effective_tree: next, actions }) }
+  fn actions_have_wasm(actions: &[GroupAction], components: &ComponentMap) -> bool { fn has_wasm(decl: &ConfigValue, components: &ComponentMap, anc_dis: bool) -> bool { let (dis, name) = (anc_dis || is_decl_disabled(decl), crate::wasm_host::decl_name(decl)); if name == GROUP_NAME { extract_group_items_slice(decl).iter().any(|item| has_wasm(item, components, dis)) } else { !dis && !components.contains(name) && is_wasm_path(name) } } actions.iter().any(|a| matches!(a, GroupAction::Create { config, .. } | GroupAction::Update { config, .. } if has_wasm(config, components, false))) }
 }
-
-fn prevalidate_decl_fields(decl: &ConfigValue) -> Result<(), HostError> {
-  parse_decl_isolates(decl).map_err(|msg| HostError::new("INVALID_CONFIG", msg))?;
-  parse_decl_intercepts(decl).map_err(|(code, msg)| HostError::new(code, msg))?;
-  parse_decl_inject(decl).map_err(|e| HostError::new("INVALID_CONFIG", e.to_string()))?;
-  Ok(())
-}
-
 fn validate_decl_target(decl: &ConfigValue, components: &ComponentMap, anc_dis: bool) -> Result<(), HostError> {
   let name = crate::wasm_host::decl_name(decl);
   ensure(!(cordis_package_wasm::wasm_policy::is_forbidden_native_extension(name)), || HostError::new("NATIVE_MODULE_REJECTED", format!("native dynamic library `{name}` is forbidden")))?;
@@ -964,10 +744,7 @@ fn validate_decl_target(decl: &ConfigValue, components: &ComponentMap, anc_dis: 
     prevalidate_decl_fields(decl)?;
   }
   if name == GROUP_NAME {
-    for item in extract_group_items_slice(decl) {
-      validate_decl_target(item, components, dis)?;
-    }
-    return Ok(());
+    return extract_group_items_slice(decl).iter().try_for_each(|item| validate_decl_target(item, components, dis));
   }
   if dis {
     return Ok(());
@@ -991,11 +768,6 @@ fn validate_decl_target(decl: &ConfigValue, components: &ComponentMap, anc_dis: 
   }
   Err(HostError::new("MODULE_NOT_FOUND", format!("component `{name}` is not registered")))
 }
-
-fn build_spec_spawner_from_env(env: SpecRuntimeEnv) -> SpecSpawner {
-  Arc::new(move |parent_ctx, decl| spawn_decl_fiber(parent_ctx, decl, &env))
-}
-
 async fn spawn_inner(ctx: &Context, decl: &ConfigValue, env: &SpecRuntimeEnv) -> Result<Fiber, CoreError> {
   let name = crate::wasm_host::decl_name(decl);
   let inner_ctx = apply_decl_intercepts(ctx, decl)?;
@@ -1016,16 +788,6 @@ async fn spawn_inner(ctx: &Context, decl: &ConfigValue, env: &SpecRuntimeEnv) ->
   let merged = merge_component_inject(comp.inject_deps(), decl_inject);
   inner_ctx.use_component_with(comp.with_inject(merged), cfg, FiberOptions::default())
 }
-
-async fn start_inner(iso: &Context, decl: &ConfigValue, env: &SpecRuntimeEnv) -> Result<Option<Fiber>, CoreError> {
-  if is_decl_disabled(decl) {
-    return Ok(None);
-  }
-  let f = spawn_inner(iso, decl, env).await?;
-  f.await_active().await?;
-  Ok(Some(f))
-}
-
 fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &SpecRuntimeEnv) -> Result<Fiber, CoreError> {
   validate_decl_target(&decl, &env.components, false).map_err(|e| crate::wasm_host::cerr(format!("{}: {}", e.code, e.message)))?;
   let env = env.clone();
@@ -1038,11 +800,8 @@ fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &SpecRuntimeEn
       let iso = apply_decl_isolates(&base_ctx, &init, &mut realms, &env.global_realms)?;
       let inner = start_inner(&iso, &init, &env).await?;
       let state = Arc::new(Mutex::new((init, realms, inner, false)));
-      let ctrl_signal = ctx.fiber().signal();
-      let abort_st = Arc::clone(&state);
-      ctrl_signal.on_abort(move || {
-        lock(&abort_st).3 = true;
-      });
+      let (ctrl_signal, abort_st) = (ctx.fiber().signal(), Arc::clone(&state));
+      ctrl_signal.on_abort(move || lock(&abort_st).3 = true);
       let (u_st, u_env, u_ctx, u_sig) = (Arc::clone(&state), env, base_ctx, ctrl_signal);
       let _sub = ctx.fiber().on_update(move |next_cfg, _| {
         let (u_st, u_env, u_ctx, u_sig) = (Arc::clone(&u_st), u_env.clone(), u_ctx.clone(), u_sig.clone());
@@ -1064,11 +823,11 @@ fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &SpecRuntimeEn
             return Ok(());
           }
           let started = start_inner(&iso, &next, &u_env).await?;
-          let late_or_replaced = {
+          let dispose = {
             let mut st = lock(&u_st);
             if st.3 || u_sig.is_aborted() { started } else { std::mem::replace(&mut st.2, started) }
           };
-          if let Some(f) = late_or_replaced {
+          if let Some(f) = dispose {
             let _ = f.dispose().await;
           }
           Ok(())
@@ -1078,11 +837,10 @@ fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &SpecRuntimeEn
         Box::pin(async move {
           let prev = {
             let mut st = lock(&state);
-            st.3 = true;
-            st.2.take()
+            (st.3 = true, st.2.take()).1
           };
           if let Some(f) = prev {
-            let _ = f.dispose().await;
+            _ = f.dispose().await;
           }
           Ok(())
         })
@@ -1092,7 +850,6 @@ fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &SpecRuntimeEn
   .with_name(format!("spec:{spec_name}"));
   parent_ctx.use_component_with(controller, Arc::new(decl), FiberOptions::default())
 }
-
 fn resolve_effective_tree(
   base_items: &[ConfigValue], overlay_layers: &[Vec<ConfigValue>], programmatic_patches: &[PatchOptions], env: &HashMap<String, String>, env_prefix: Option<&str>, env_separator: &str,
   cli_overrides: &[(String, String)],
@@ -1118,17 +875,6 @@ fn resolve_effective_tree(
     _ => Vec::new(),
   })
 }
-
-fn validate_and_diff(prev: &[ConfigValue], next: Vec<ConfigValue>, components: &ComponentMap) -> Result<StagedReconcile, IncludeError> {
-  let actions = diff_group(prev, &next);
-  for a in &actions {
-    if let GroupAction::Create { config, .. } | GroupAction::Update { config, .. } = a {
-      validate_decl_target(config, components, false)?;
-    }
-  }
-  Ok(StagedReconcile { effective_tree: next, actions })
-}
-
 fn composite_digest(base: Blake3Hash, overlays: &[Option<Blake3Hash>; 3]) -> Blake3Hash {
   if overlays.iter().all(Option::is_none) {
     return base;
@@ -1143,23 +889,13 @@ fn composite_digest(base: Blake3Hash, overlays: &[Option<Blake3Hash>; 3]) -> Bla
   }
   blake3_hash(&buf)
 }
-
-fn actions_have_wasm(actions: &[GroupAction], components: &ComponentMap) -> bool {
-  fn has_wasm(decl: &ConfigValue, components: &ComponentMap, anc_dis: bool) -> bool {
-    let (dis, name) = (anc_dis || is_decl_disabled(decl), crate::wasm_host::decl_name(decl));
-    if name == GROUP_NAME { extract_group_items_slice(decl).iter().any(|item| has_wasm(item, components, dis)) } else { !dis && !components.contains(name) && is_wasm_path(name) }
+priv_structs! {
+  struct WasmValidationCtx<'a> {
+    base_dir: Option<&'a std::path::Path>, loader: Option<&'a cordis_package_wasm::WasmPluginLoader>,
+    preloaded_manifests: &'a HashMap<String, cordis_package_wasm::WasmPluginManifest>,
+    verified_manifests: &'a HashMap<std::path::PathBuf, cordis_package_wasm::WasmPluginManifest>, cli_inject: &'a [String],
   }
-  actions.iter().any(|a| matches!(a, GroupAction::Create { config, .. } | GroupAction::Update { config, .. } if has_wasm(config, components, false)))
 }
-
-struct WasmValidationCtx<'a> {
-  base_dir: Option<&'a std::path::Path>,
-  loader: Option<&'a cordis_package_wasm::WasmPluginLoader>,
-  preloaded_manifests: &'a HashMap<String, cordis_package_wasm::WasmPluginManifest>,
-  verified_manifests: &'a HashMap<std::path::PathBuf, cordis_package_wasm::WasmPluginManifest>,
-  cli_inject: &'a [String],
-}
-
 fn validate_wasm_actions_sync(actions: &[GroupAction], components: &ComponentMap, ctx: &WasmValidationCtx<'_>) -> Result<PrevalidatedWasmMap, HostError> {
   fn walk_scoped(decl: &ConfigValue, components: &ComponentMap, ctx: &WasmValidationCtx<'_>, group_path: &mut Vec<String>, out: &mut PrevalidatedWasmMap) -> Result<(), HostError> {
     if is_decl_disabled(decl) {
@@ -1168,9 +904,7 @@ fn validate_wasm_actions_sync(actions: &[GroupAction], components: &ComponentMap
     let name = crate::wasm_host::decl_name(decl);
     if name == GROUP_NAME {
       group_path.push(decl.spec_id().unwrap_or_default().to_owned());
-      for item in extract_group_items_slice(decl) {
-        walk_scoped(item, components, ctx, group_path, out)?;
-      }
+      extract_group_items_slice(decl).iter().try_for_each(|item| walk_scoped(item, components, ctx, group_path, out))?;
       group_path.pop();
     } else if !components.contains(name) && is_wasm_path(name) {
       let prepared = crate::wasm_host::prepare_wasm_decl_with_verified(decl, name, ctx.base_dir, ctx.loader, ctx.preloaded_manifests, ctx.verified_manifests, ctx.cli_inject)
@@ -1179,16 +913,13 @@ fn validate_wasm_actions_sync(actions: &[GroupAction], components: &ComponentMap
     }
     Ok(())
   }
-  let mut out = HashMap::new();
-  let mut group_path = Vec::new();
-  for a in actions {
-    if let GroupAction::Create { config, .. } | GroupAction::Update { config, .. } = a {
-      walk_scoped(config, components, ctx, &mut group_path, &mut out)?;
-    }
-  }
+  let (mut out, mut group_path) = (HashMap::new(), Vec::new());
+  actions.iter().try_for_each(|a| match a {
+    GroupAction::Create { config, .. } | GroupAction::Update { config, .. } => walk_scoped(config, components, ctx, &mut group_path, &mut out),
+    _ => Ok(()),
+  })?;
   Ok(out)
 }
-
 async fn prevalidate_wasm_actions_async(actions: Vec<GroupAction>, wasm: WasmSpawnerState, components: ComponentMap) -> Result<PrevalidatedWasmMap, HostError> {
   if !actions_have_wasm(&actions, &components) {
     return Ok(HashMap::new());
@@ -1196,13 +927,15 @@ async fn prevalidate_wasm_actions_async(actions: Vec<GroupAction>, wasm: WasmSpa
   let loader = wasm.ensure_loader_async().await.map_err(|e| HostError::new("WASM_LOADER_INIT_FAILED", e.to_string()))?;
   let (base_dir, preloaded_manifests, cli_inject) = (wasm.base_dir.clone(), Arc::clone(&wasm.preloaded_manifests), Arc::clone(&wasm.cli_inject));
   let verified_manifests: HashMap<std::path::PathBuf, cordis_package_wasm::WasmPluginManifest> = lock(&wasm.verified_boot).iter().map(|(p, (m, _))| (p.clone(), m.clone())).collect();
-  tokio::task::spawn_blocking(move || {
-    validate_wasm_actions_sync(
-      &actions,
-      &components,
-      &WasmValidationCtx { base_dir: base_dir.as_deref(), loader: Some(&loader), preloaded_manifests: &preloaded_manifests, verified_manifests: &verified_manifests, cli_inject: &cli_inject },
-    )
-  })
+  crate::macros::blocking(
+    move || {
+      validate_wasm_actions_sync(
+        &actions,
+        &components,
+        &WasmValidationCtx { base_dir: base_dir.as_deref(), loader: Some(&loader), preloaded_manifests: &preloaded_manifests, verified_manifests: &verified_manifests, cli_inject: &cli_inject },
+      )
+    },
+    |e| HostError::new("WASM_PREVALIDATE_JOIN_ERROR", e.to_string()),
+  )
   .await
-  .map_err(|e| HostError::new("WASM_PREVALIDATE_JOIN_ERROR", e.to_string()))?
 }

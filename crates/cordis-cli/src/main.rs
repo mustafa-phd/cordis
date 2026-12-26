@@ -1,76 +1,35 @@
 #![forbid(unsafe_code)]
-
 #[cfg(not(target_arch = "wasm32"))]
 mod app {
   use cordis_cli::*;
-  use std::io::Write;
-  use std::path::{Path, PathBuf};
-
-  fn die(cmd: &str, err: impl std::fmt::Display, use_color: bool) -> ! {
-    let p = if cmd.is_empty() { String::new() } else { format!(" {cmd}") };
-    if use_color {
-      eprintln!("\x1b[1;31mcordis{p} error:\x1b[0m {err}")
-    } else {
-      eprintln!("cordis{p} error: {err}")
-    }
-    std::process::exit(1);
-  }
-  fn fail_cli(err: CliError, use_color: bool) -> ! {
-    match err {
-      CliError::Syntax(e) => {
-        eprintln!("{}", format_error_with_color(&e.command, &e.message, use_color));
-        std::process::exit(2);
-      }
-      CliError::Runtime(m) => die("", m, use_color),
-    }
-  }
-  fn exit_if(c: i32) {
-    if c != 0 {
-      std::process::exit(c);
-    }
-  }
-  fn die_startup(cmd: &str, err: &dyn std::fmt::Display, path: Option<&str>, use_color: bool) -> ! {
-    let prefix = if cmd.is_empty() { "cordis error".to_owned() } else { format!("cordis {cmd} error") };
-    if use_color {
-      match path {
-        Some(p) => eprintln!("\x1b[1;31m{prefix} ({p}):\x1b[0m {err}"),
-        None => eprintln!("\x1b[1;31m{prefix}:\x1b[0m {err}"),
-      }
-    } else {
-      eprintln!("{}", format_startup_error(&prefix, err, path));
-    }
-    std::process::exit(1);
-  }
-  fn run_async<F: std::future::Future>(fut: F, use_color: bool) -> F::Output {
-    tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap_or_else(|e| die("", format!("Tokio init failed: {e}"), use_color)).block_on(fut)
-  }
-  fn emit_text(t: &str) {
-    if t.ends_with('\n') { print!("{t}") } else { println!("{t}") }
-  }
-  fn emit_out(cmd: &str, out: ConfigOutput, use_color: bool) {
-    match out {
-      ConfigOutput::Text(t) => emit_text(&t),
-      ConfigOutput::Binary(b) => std::io::stdout().write_all(&b).unwrap_or_else(|e| die(cmd, e, use_color)),
-    }
-  }
-  fn emit_res<T: std::fmt::Display>(cmd: &str, r: Result<T, String>, quiet: bool, use_color: bool) {
-    let text = r.unwrap_or_else(|e| die(cmd, e, use_color)).to_string();
-    if !quiet {
-      emit_text(&text);
-    }
-  }
-  fn emit_cmd_output(cmd: &str, r: Result<CommandOutput, String>, quiet: bool, color_out: bool, color_err: bool) {
-    match r.unwrap_or_else(|e| die(cmd, e, color_err)) {
-      CommandOutput::Payload(text) => emit_text(&text),
-      CommandOutput::Status(text) if !quiet => emit_text(&colorize_report(text, color_out)),
-      CommandOutput::Status(_) => {}
-    }
+  use std::{
+    io::Write,
+    path::{Path, PathBuf},
+  };
+  macro_rules! fns { ($($i:item)*) => { $($i)* }; }
+  fns! {
+    fn die(cmd: &str, err: impl std::fmt::Display, use_color: bool) -> ! { let p = if cmd.is_empty() { String::new() } else { format!(" {cmd}") }; if use_color { eprintln!("\x1b[1;31mcordis{p} error:\x1b[0m {err}") } else { eprintln!("cordis{p} error: {err}") } std::process::exit(1); }
+    fn fail_cli(err: CliError, use_color: bool) -> ! { match err { CliError::Syntax(e) => { eprintln!("{}", format_error_with_color(&e.command, &e.message, use_color)); std::process::exit(2) } CliError::Runtime(m) => die("", m, use_color) } }
+    fn exit_if(c: i32) { (c != 0).then(|| std::process::exit(c)); }
+    fn die_startup(cmd: &str, err: &dyn std::fmt::Display, path: Option<&str>, use_color: bool) -> ! { let pfx = if cmd.is_empty() { "cordis error".to_owned() } else { format!("cordis {cmd} error") }; match (use_color, path) { (true, Some(p)) => eprintln!("\x1b[1;31m{pfx} ({p}):\x1b[0m {err}"), (true, None) => eprintln!("\x1b[1;31m{pfx}:\x1b[0m {err}"), (false, _) => eprintln!("{}", format_startup_error(&pfx, err, path)) } std::process::exit(1); }
+    fn run_async<F: std::future::Future>(fut: F, use_color: bool) -> F::Output { tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap_or_else(|e| die("", format!("Tokio init failed: {e}"), use_color)).block_on(fut) }
+    fn emit_text(t: &str) { if t.ends_with('\n') { print!("{t}") } else { println!("{t}") } }
+    fn emit_out(cmd: &str, out: ConfigOutput, use_color: bool) { match out { ConfigOutput::Text(t) => emit_text(&t), ConfigOutput::Binary(b) => std::io::stdout().write_all(&b).unwrap_or_else(|e| die(cmd, e, use_color)) } }
+    fn emit_res<T: std::fmt::Display>(cmd: &str, r: Result<T, String>, quiet: bool, use_color: bool) { let text = r.unwrap_or_else(|e| die(cmd, e, use_color)).to_string(); if !quiet { emit_text(&text); } }
+    fn emit_cmd_output(cmd: &str, r: Result<CommandOutput, String>, quiet: bool, color_out: bool, color_err: bool) { match r.unwrap_or_else(|e| die(cmd, e, color_err)) { CommandOutput::Payload(text) => emit_text(&text), CommandOutput::Status(text) if !quiet => emit_text(&colorize_report(text, color_out)), CommandOutput::Status(_) => {} } }
+    fn reject_json(cmd: &str, json: bool, color_err: bool) { #[cfg(not(feature = "json"))] if json { die(cmd, format!("`cordis {cmd} --json` requires the `json` feature"), color_err); } #[cfg(feature = "json")] let _ = (cmd, json, color_err); }
+    fn emit_report<T: serde::Serialize>(cmd: &str, json: bool, v: &T, fmt: impl FnOnce(&T) -> String, to_err: bool, color_out: bool, color_err: bool) { #[cfg(feature = "json")] if json { println!("{}", format_report_json(v).unwrap_or_else(|e| die(cmd, e, color_err))); return; } reject_json(cmd, json, color_err); let text = colorize_report(fmt(v), if to_err { color_err } else { color_out }); if to_err { eprintln!("{text}") } else { println!("{text}") } }
+    fn emit_graph(cmd: &str, path: &str, env_opts: &EnvLoadOptions, overrides: &[(String, String)], gf: GraphFormat, use_color: bool) { let snap = build_dependency_graph(Path::new(path), env_opts, None, overrides).unwrap_or_else(|e| die(cmd, e, use_color)); emit_out(cmd, format_dependency_graph(&snap, gf).unwrap_or_else(|e| die(cmd, e, use_color)), use_color); }
+    fn load_env(path: &str, opts: &EnvLoadOptions, quiet: bool, use_color: bool) -> CliEnvResult { let r = load_cli_env_for_config(path, opts, None).unwrap_or_else(|e| die("", format!("failed to load .env files: {e}"), use_color)); if !quiet { report_env_parse_warnings(&r.loaded.diagnostics); } r }
+    fn apply_quiet(cfg: &mut WorkerConfig, quiet: bool) { if quiet && cfg.log_level.is_none() { cfg.log_level = Some("error".to_owned()); } }
+    fn launch_dev(cmd: &str, dev: DevOptions, env: &CliEnvResult, output: CliOutputOptions, c_err: bool) { exit_if(run_with_signals(cmd, c_err, |sig| run_dev(dev, DevExec { cli_env: Some(env), output, enable_tty_shortcuts: true, ..Default::default() }, sig))); }
+    fn run_worker_in_process(cmd: &str, mut cfg: WorkerConfig, extra_trust_keys: &[cordis_integrity::MlDsa65PublicKey], quiet: bool, c_err: bool) { let cp = cfg.path.clone(); apply_quiet(&mut cfg, quiet); exit_if(run_async(run_in_process_with_boot_options(cfg, None, extra_trust_keys), c_err).unwrap_or_else(|e| die_startup(cmd, &e, Some(&cp), c_err))); }
   }
   fn colorize_report(s: String, use_color: bool) -> String {
     if !use_color {
       return s;
     }
-    [
+    const REPL: &[(&str, &str)] = &[
       ("[PASS]", "\x1b[32m[PASS]\x1b[0m"),
       ("[WARN]", "\x1b[33m[WARN]\x1b[0m"),
       ("[FAIL]", "\x1b[1;31m[FAIL]\x1b[0m"),
@@ -80,43 +39,8 @@ mod app {
       ("  PASS", "  \x1b[32mPASS\x1b[0m"),
       ("  WARN", "  \x1b[33mWARN\x1b[0m"),
       ("  FAIL", "  \x1b[1;31mFAIL\x1b[0m"),
-    ]
-    .into_iter()
-    .fold(s.replacen("OK:", "\x1b[32mOK:\x1b[0m", 1), |acc, (k, v)| acc.replace(k, v))
-  }
-  #[cfg(not(feature = "json"))]
-  fn reject_json(cmd: &str, json: bool, color_err: bool) {
-    if json {
-      die(cmd, format!("`cordis {cmd} --json` requires the `json` feature"), color_err);
-    }
-  }
-  #[cfg(feature = "json")]
-  fn reject_json(_cmd: &str, _json: bool, _color_err: bool) {}
-  fn emit_report<T: serde::Serialize>(cmd: &str, json: bool, v: &T, fmt: impl FnOnce(&T) -> String, to_err: bool, color_out: bool, color_err: bool) {
-    #[cfg(feature = "json")]
-    if json {
-      println!("{}", format_report_json(v).unwrap_or_else(|e| die(cmd, e, color_err)));
-      return;
-    }
-    reject_json(cmd, json, color_err);
-    let text = colorize_report(fmt(v), if to_err { color_err } else { color_out });
-    if to_err { eprintln!("{text}") } else { println!("{text}") }
-  }
-  fn emit_graph(cmd: &str, path: &str, env_opts: &EnvLoadOptions, overrides: &[(String, String)], gf: GraphFormat, use_color: bool) {
-    let snap = build_dependency_graph(Path::new(path), env_opts, None, overrides).unwrap_or_else(|e| die(cmd, e, use_color));
-    emit_out(cmd, format_dependency_graph(&snap, gf).unwrap_or_else(|e| die(cmd, e, use_color)), use_color);
-  }
-  fn load_env(path: &str, opts: &EnvLoadOptions, quiet: bool, use_color: bool) -> CliEnvResult {
-    let r = load_cli_env_for_config(path, opts, None).unwrap_or_else(|e| die("", format!("failed to load .env files: {e}"), use_color));
-    if !quiet {
-      report_env_parse_warnings(&r.loaded.diagnostics);
-    }
-    r
-  }
-  fn apply_quiet(cfg: &mut WorkerConfig, quiet: bool) {
-    if quiet && cfg.log_level.is_none() {
-      cfg.log_level = Some("error".to_owned());
-    }
+    ];
+    REPL.iter().fold(s.replacen("OK:", "\x1b[32mOK:\x1b[0m", 1), |acc, &(k, v)| acc.replace(k, v))
   }
   fn run_with_signals<E: std::fmt::Display, F: std::future::Future<Output = Result<i32, E>>>(
     cmd: &str, c_err: bool, f: impl FnOnce(std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>) -> F,
@@ -124,24 +48,12 @@ mod app {
     run_async(
       async move {
         let mut signals = ShutdownSignals::new().unwrap_or_else(|e| die(cmd, format!("register shutdown signals: {e}"), c_err));
-        f(Box::pin(async move {
-          let _ = signals.recv().await;
-        }))
-        .await
+        f(Box::pin(async move { _ = signals.recv().await })).await
       },
       c_err,
     )
     .unwrap_or_else(|e| die(cmd, e, c_err))
   }
-  fn launch_dev(cmd: &str, dev: DevOptions, env: &CliEnvResult, output: CliOutputOptions, c_err: bool) {
-    exit_if(run_with_signals(cmd, c_err, |sig| run_dev(dev, DevExec { cli_env: Some(env), output, enable_tty_shortcuts: true, ..Default::default() }, sig)));
-  }
-  fn run_worker_in_process(cmd: &str, mut cfg: WorkerConfig, extra_trust_keys: &[cordis_integrity::MlDsa65PublicKey], quiet: bool, c_err: bool) {
-    let cp = cfg.path.clone();
-    apply_quiet(&mut cfg, quiet);
-    exit_if(run_async(run_in_process_with_boot_options(cfg, None, extra_trust_keys), c_err).unwrap_or_else(|e| die_startup(cmd, &e, Some(&cp), c_err)));
-  }
-
   pub fn run() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.len() >= 2 && raw_args[0] == WORKER_IPC_FLAG {
@@ -152,8 +64,7 @@ mod app {
       }
     }
     let (globals, args) = extract_global_options(&raw_args).unwrap_or_else(|e| fail_cli(e, ColorChoice::Auto.should_color_stderr()));
-    let (quiet, out_opts) = (globals.quiet, globals.output_options());
-    let (c_out, c_err) = (globals.color.should_color_stdout(), globals.color.should_color_stderr());
+    let (quiet, out_opts, c_out, c_err) = (globals.quiet, globals.output_options(), globals.color.should_color_stdout(), globals.color.should_color_stderr());
     if let Some(d) = globals.cwd
       && let Err(e) = std::env::set_current_dir(&d)
     {
@@ -202,52 +113,24 @@ mod app {
       CliAction::VerifyLedger(o) => emit_res("verify-ledger", run_verify_ledger(&o), quiet, c_err),
       CliAction::VerifyWasm(o) => emit_res("verify-wasm", run_verify_wasm(&o), quiet, c_err),
       CliAction::Wit { version, world, out_path } => emit_cmd_output("wit", run_wit_for_world_output(&version, &world, out_path.as_deref()), quiet, c_out, c_err),
-      CliAction::Schema { service, schema_path, out_path } => emit_cmd_output(
-        "schema",
-        schema_path.as_deref().map_or_else(|| run_schema_output(service.as_deref(), out_path.as_deref()), |p| run_schema_file_output(p, out_path.as_deref())),
-        quiet,
-        c_out,
-        c_err,
-      ),
+      CliAction::Schema { service, schema_path, out_path } => {
+        let out = schema_path.as_deref().map_or_else(|| run_schema_output(service.as_deref(), out_path.as_deref()), |p| run_schema_file_output(p, out_path.as_deref()));
+        emit_cmd_output("schema", out, quiet, c_out, c_err);
+      }
       CliAction::Manifest(a) => emit_cmd_output("manifest", run_manifest_output(&a), quiet, c_out, c_err),
       CliAction::Completions(sh) => print!("{}", generate_completions(sh)),
       CliAction::Build(o) => {
         reject_json("build", o.json, c_err);
         let env = load_env(&o.path, &o.env, quiet, c_err);
         let mk_cfg = |o: &BuildOptions, watch: bool| {
-          let mut c = WorkerConfig {
-            path: o.path.clone(),
-            mode: Some(env.mode.clone()),
-            watch,
-            env: o.env.clone(),
-            config_overrides: o.config_overrides.clone(),
-            trust_keys: o.trust_keys.clone(),
-            allow_unsigned_wasm: o.allow_unsigned_wasm,
-            color: globals.color,
-            ..WorkerConfig::default()
-          };
+          let (path, mode, e, ov, tk, u, col) = (o.path.clone(), Some(env.mode.clone()), o.env.clone(), o.config_overrides.clone(), o.trust_keys.clone(), o.allow_unsigned_wasm, globals.color);
+          let mut c = WorkerConfig { path, mode, watch, env: e, config_overrides: ov, trust_keys: tk, allow_unsigned_wasm: u, color: col, ..WorkerConfig::default() };
           apply_quiet(&mut c, quiet);
           c
         };
         if o.watch && o.run {
           let config = mk_cfg(&o, true);
-          launch_dev(
-            "build",
-            DevOptions {
-              config,
-              build: o.build,
-              plugins: o.plugins,
-              skip_build: false,
-              debounce_ms: DEFAULT_DEV_DEBOUNCE_MS,
-              hmr_port: DEFAULT_DEV_HMR_PORT,
-              hmr_port_explicit: false,
-              no_hmr: false,
-              env: o.env,
-            },
-            &env,
-            out_opts,
-            c_err,
-          );
+          launch_dev("build", DevOptions { config, build: o.build, plugins: o.plugins, env: o.env, ..DevOptions::default() }, &env, out_opts, c_err);
         } else {
           let exec = BuildExec { cli_env: Some(&env), output: out_opts, ..Default::default() };
           let code = if o.watch {
@@ -285,7 +168,6 @@ mod app {
     }
   }
 }
-
 fn main() {
   #[cfg(not(target_arch = "wasm32"))]
   app::run();

@@ -1,12 +1,21 @@
 macro_rules! pub_structs {
-  ($($(#[$m:meta])* pub struct $name:ident { $($(#[$fm:meta])* $f:ident : $t:ty),* $(,)? })*) => {
-    $($(#[$m])* pub struct $name { $($(#[$fm])* pub $f: $t),* })*
+  ($($(#[$m:meta])* pub struct $name:ident $(<$($lt:lifetime),*>)? { $($(#[$fm:meta])* $f:ident : $t:ty),* $(,)? })*) => {
+    $($(#[$m])* pub struct $name $(<$($lt),*>)? { $($(#[$fm])* pub $f: $t),* })*
   };
 }
-#[cfg(all(any(feature = "runtime", feature = "builder", feature = "hmr"), not(target_arch = "wasm32")))]
 macro_rules! priv_structs {
-  ($($(#[$m:meta])* $vis:vis struct $name:ident { $($(#[$fm:meta])* $fvis:vis $f:ident : $t:ty),* $(,)? })*) => {
-    $($(#[$m])* $vis struct $name { $($(#[$fm])* $fvis $f: $t),* })*
+  ($($(#[$m:meta])* $vis:vis struct $name:ident $(<$($lt:lifetime),* $(, $tp:ident $(: $tb:path)?)*>)? { $($(#[$fm:meta])* $fvis:vis $f:ident : $t:ty),* $(,)? })*) => {
+    $($(#[$m])* $vis struct $name $(<$($lt),* $(, $tp $(: $tb)?)*>)? { $($(#[$fm])* $fvis $f: $t),* })*
+  };
+}
+macro_rules! pub_enums {
+  ($($(#[$m:meta])* pub enum $name:ident $(<$($lt:lifetime),*>)? { $($body:tt)* })*) => {
+    $($(#[$m])* pub enum $name $(<$($lt),*>)? { $($body)* })*
+  };
+}
+macro_rules! priv_enums {
+  ($($(#[$m:meta])* $vis:vis enum $name:ident $(<$($lt:lifetime),*>)? { $($body:tt)* })*) => {
+    $($(#[$m])* $vis enum $name $(<$($lt),*>)? { $($body)* })*
   };
 }
 macro_rules! impl_err {
@@ -39,6 +48,11 @@ macro_rules! impl_from_err {
     $(impl From<$ty> for $dst { fn from(err: $ty) -> Self { Self::$var(err) } })*
   };
 }
+macro_rules! impl_default {
+  ($($(#[$m:meta])* $ty:ty => $body:expr;)*) => {
+    $($(#[$m])* impl Default for $ty { fn default() -> Self { $body } })*
+  };
+}
 macro_rules! str_enum {
   ($(#[$a:meta])* pub enum $n:ident { $($(#[$va:meta])* $v:ident => $s:literal $(| $al:literal)*),* $(,)? } err: $em:literal) => {
     $(#[$a])* pub enum $n { $($(#[$va])* $v),* }
@@ -53,6 +67,12 @@ macro_rules! str_enum {
     impl fmt::Display for $n { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) } }
   };
 }
+macro_rules! consts {
+  ($($vis:vis $name:ident : $ty:ty = $val:expr;)*) => { $($vis const $name: $ty = $val;)* };
+}
+macro_rules! fns {
+  ($($item:item)*) => { $($item)* };
+}
 macro_rules! ref_getters {
   ($($(#[$m:meta])* $fn:ident -> $ty:ty : |$s:ident| $body:expr);* $(;)?) => {
     $($(#[$m])* pub fn $fn(&self) -> $ty { let $s = self; $body })*
@@ -61,7 +81,10 @@ macro_rules! ref_getters {
 pub(crate) fn ensure<E>(ok: bool, err: impl FnOnce() -> E) -> Result<(), E> {
   ok.then_some(()).ok_or_else(err)
 }
-
+#[cfg(all(any(feature = "runtime", feature = "builder", feature = "hmr"), not(target_arch = "wasm32")))]
+pub(crate) async fn blocking<T: Send + 'static, E: Send + 'static>(f: impl FnOnce() -> Result<T, E> + Send + 'static, on_join: impl FnOnce(tokio::task::JoinError) -> E) -> Result<T, E> {
+  tokio::task::spawn_blocking(f).await.map_err(on_join)?
+}
 #[inline]
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) fn push_u64(out: &mut String, n: u64) {
@@ -70,7 +93,6 @@ pub(crate) fn push_u64(out: &mut String, n: u64) {
     out.push_str(s);
   }
 }
-
 #[inline]
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) fn push_i64(out: &mut String, n: i64) {

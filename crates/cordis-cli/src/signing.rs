@@ -1,8 +1,8 @@
-use crate::cli::{KeygenOptions, KeygenRole, SignLedgerOptions, SignWasmOptions, VerifyLedgerOptions, VerifyWasmOptions};
-use crate::wasm_host::{load_confined_sidecar_manifest, load_wasm_manifest_file};
 use crate::{
-  DEFAULT_WASM_BUILD_TARGET, MAX_KEY_FILE_BYTES, MAX_LEDGER_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, SECRET_KEY_FILE_VERSION, SUPPORTED_WIT_WORLDS, decode_postcard, encode_postcard,
-  ensure, read_bounded_bytes,
+  DEFAULT_WASM_BUILD_TARGET, MAX_KEY_FILE_BYTES, MAX_LEDGER_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, SECRET_KEY_FILE_VERSION, SUPPORTED_WIT_WORLDS,
+  cli::{KeygenOptions, KeygenRole, SignLedgerOptions, SignWasmOptions, VerifyLedgerOptions, VerifyWasmOptions},
+  decode_postcard, encode_postcard, ensure, read_bounded_bytes,
+  wasm_host::{load_confined_sidecar_manifest, load_wasm_manifest_file},
 };
 use cordis_fs::{SafeOpenOptions, open_file_leaf_nofollow, parent_dir_or_dot};
 use cordis_integrity::{Blake3Hash, IntegrityLedger, KeyRoles, LedgerCheckpoint, ML_DSA_65_SECRET_KEY_LEN, MlDsa65Keypair, MlDsa65SecretKey, PostcardCodec as _, TrustStore, Zeroizing};
@@ -11,9 +11,10 @@ use cordis_package_wasm::{
   wasm_signature_sidecar_path,
 };
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
-
+use std::{
+  path::{Path, PathBuf},
+  time::{SystemTime, UNIX_EPOCH},
+};
 pub_structs! {
   #[derive(Debug, Clone)] pub struct KeygenOutput { secret_key_path: PathBuf, public_key_path: PathBuf, trust_store_path: Option<PathBuf>, role: KeygenRole, key_id: Blake3Hash }
   #[derive(Debug, Clone)] pub struct SignWasmOutput { wasm_path: PathBuf, signature_path: PathBuf, digest: Blake3Hash, signer_key_id: Blake3Hash, plugin_name: String }
@@ -48,81 +49,48 @@ impl_disp! {
 pub const DEFAULT_IGNORED_WATCH_DIRS: &[&str] =
   &["target", ".git", ".hg", ".svn", "dist", "build", "out", "gen", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".ruff_cache"];
 impl_err!(PluginPolicyError, |s, f| write!(f, "plugin policy violation for {:?}: {}", s.path, s.reason));
-impl Default for BuildRunOptions {
-  fn default() -> Self {
-    Self { target: DEFAULT_WASM_BUILD_TARGET.into(), world: None, release: false, jobs: None, sign_key: None }
+impl_default! { BuildRunOptions => Self { target: DEFAULT_WASM_BUILD_TARGET.into(), world: None, release: false, jobs: None, sign_key: None }; }
+pub_enums! { #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)] #[serde(rename_all = "lowercase")] pub enum PluginToolchain { Auto, Rust } }
+fns! {
+  impl PluginToolchain {
+    pub fn parse(raw: &str) -> Result<Self, String> { match raw.trim().to_ascii_lowercase().as_str() { "auto" => Ok(Self::Auto), "rust" | "rs" | "cargo" => Ok(Self::Rust), o => Err(format!("unsupported plugin toolchain \"{o}\" (built-in presets: auto, rust; for other languages, configure an explicit `build: [...]` command in cordis.yml)")) } }
+    pub const fn as_str(self) -> &'static str { [("auto"), ("rust")][self as usize] }
   }
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PluginToolchain {
-  Auto,
-  Rust,
-}
-impl PluginToolchain {
-  pub fn parse(raw: &str) -> Result<Self, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-      "auto" => Ok(Self::Auto),
-      "rust" | "rs" | "cargo" => Ok(Self::Rust),
-      o => Err(format!(
-        "unsupported plugin toolchain \"{o}\" (built-in presets: auto, rust; \
-       for other languages, configure an explicit `build: [...]` command in cordis.yml)"
-      )),
-    }
-  }
-  pub const fn as_str(self) -> &'static str {
-    match self {
-      Self::Auto => "auto",
-      Self::Rust => "rust",
-    }
-  }
+  impl KeygenRole { pub const fn to_key_roles(self) -> KeyRoles { [KeyRoles::OPERATIONAL, KeyRoles::WASM_PLUGIN, KeyRoles::CHECKPOINT, KeyRoles::ROOT][self as usize] } }
+  impl WasmSigVerifyError { pub(crate) fn message(&self) -> &str { match self { Self::MissingSignature(m) | Self::InvalidSignatureEnvelope(m) | Self::SignatureIo(m) | Self::VerificationFailed(m) => m } } }
+  impl Drop for TempFileGuard<'_> { fn drop(&mut self) { (!self.committed).then(|| self.parent.remove_file(&self.name)); } }
+  pub fn validate_wit_world(raw: &str) -> Result<&'static str, String> { let t = raw.trim(); SUPPORTED_WIT_WORLDS.iter().copied().find(|&w| w == t).ok_or_else(|| format!("unsupported WIT world \"{t}\" (expected: {})", SUPPORTED_WIT_WORLDS.join(", "))) }
+  pub(crate) fn resolve_wasm_plugin_name_with_manifest(wasm_path: &Path, explicit_override: Option<&str>, manifest: Option<&WasmPluginManifest>, explicit_id: Option<&str>) -> Option<String> { [explicit_override, manifest.map(|m| m.name.as_str()), explicit_id, wasm_path.file_stem().and_then(|s| s.to_str())].into_iter().flatten().map(str::trim).find(|s| !s.is_empty()).map(String::from) }
+  pub fn validate_secret_key_permissions(path: &Path) -> Result<(), String> { open_secret_key_checked(path).map(|_| ()) }
+  pub fn load_secret_key(p: &Path) -> Result<MlDsa65SecretKey, String> { decode_secret_key(&read_secret_key_bytes_safe(p)?, p) }
+  pub async fn load_secret_key_async(p: &Path) -> Result<MlDsa65SecretKey, String> { let owned = p.to_path_buf(); crate::macros::blocking(move || load_secret_key(&owned), |e| format!("read secret key task failed: {e}")).await }
+  pub fn write_file_atomic(p: &Path, b: &[u8], lbl: &str) -> std::result::Result<(), String> { write_file_atomic_with_mode(p, b, 0o644, lbl, true) }
+  pub fn load_trust_store_from_paths(paths: &[String], base: Option<&Path>) -> Result<cordis_package_wasm::TrustStore, String> { load_trust_store_from_paths_with_fallback(paths, base, None) }
+  pub(crate) fn verify_wasm_embedded_signature(store: &cordis_package_wasm::TrustStore, bytes: &[u8], env: &cordis_package_wasm::WasmSignedEnvelope, expected_name: Option<&str>, manifest: Option<&WasmPluginManifest>) -> Result<(), WasmSigVerifyError> { verify_wasm_envelope(store, bytes, env, expected_name, manifest).map(|_| ()).map_err(|e| WasmSigVerifyError::VerificationFailed(e.to_string())) }
+  fn load_sign_or_verify_manifest(wasm_path: &Path, explicit_manifest: Option<&str>) -> Result<Option<WasmPluginManifest>, String> { explicit_manifest.map_or_else(|| load_confined_sidecar_manifest(wasm_path, None).map_err(|e| format!("load sidecar manifest: {e}")).map(|opt| opt.map(|(_, m)| m)), |mp| load_wasm_manifest_file(Path::new(mp)).map(Some)) }
+  fn read_valid_wasm(p: &Path) -> Result<Vec<u8>, String> { let b = read_bounded_bytes(p, MAX_WASM_FILE_BYTES).map_err(|e| format!("read wasm: {e}"))?; validate_wasm_component_header(Some(p), &b).map_err(|e| format!("invalid WASM component: {e}"))?; Ok(b) }
+  fn de_str_or_vec<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> { priv_enums! { #[derive(Deserialize)] #[serde(untagged)] enum OneOrMany { One(String), Many(Vec<String>), Null } } Ok(match OneOrMany::deserialize(d)? { OneOrMany::One(s) => vec![s], OneOrMany::Many(v) => v, OneOrMany::Null => Vec::new() }) }
+  fn decode_secret_key(b: &Zeroizing<Vec<u8>>, p: &Path) -> Result<MlDsa65SecretKey, String> { if b.len() == ML_DSA_65_SECRET_KEY_LEN { return MlDsa65SecretKey::try_from_slice(b).map_err(|e| format!("invalid raw secret key: {e}")); } let env: SecretKeyFileEnvelope = decode_postcard(b).map_err(|e| format!("invalid secret key envelope: {e}"))?; ensure(env.version == SECRET_KEY_FILE_VERSION, || format!("unsupported secret key version {} in {}", env.version, p.display()))?; MlDsa65SecretKey::try_from_slice(&env.secret_key_bytes).map_err(|e| format!("invalid secret key: {e}")) }
 }
 impl_disp! { PluginToolchain => |self, f| f.write_str(self.as_str()); }
-pub fn validate_wit_world(raw: &str) -> Result<&'static str, String> {
-  let t = raw.trim();
-  SUPPORTED_WIT_WORLDS.iter().copied().find(|&w| w == t).ok_or_else(|| format!("unsupported WIT world \"{t}\" (expected: {})", SUPPORTED_WIT_WORLDS.join(", ")))
-}
 pub fn validate_wasm_plugin_path(path: &str) -> Result<(), PluginPolicyError> {
-  let t = path.trim();
-  let perr = |r: String| PluginPolicyError { path: path.into(), reason: r };
-  if t.is_empty() {
-    Err(perr("plugin path cannot be empty".into()))
-  } else if let Some(ext) = find_forbidden_native_extension(t) {
-    Err(perr(format!("native plugin/addon ({ext}) is forbidden; only .wasm plugins are allowed")))
-  } else if !is_wasm_path(t) {
-    Err(perr("only .wasm plugin modules are supported".into()))
-  } else {
-    Ok(())
+  let (t, perr) = (path.trim(), |r: String| PluginPolicyError { path: path.into(), reason: r });
+  ensure(!t.is_empty(), || perr("plugin path cannot be empty".into()))?;
+  if let Some(ext) = find_forbidden_native_extension(t) {
+    return Err(perr(format!("native plugin/addon ({ext}) is forbidden; only .wasm plugins are allowed")));
   }
+  ensure(is_wasm_path(t), || perr("only .wasm plugin modules are supported".into()))
 }
 impl PluginBuildConfig {
   pub fn validate(&self) -> Result<(), PluginPolicyError> {
     let perr = |r: &str| PluginPolicyError { path: self.output.clone(), reason: r.into() };
-    ensure(!(self.source.trim().is_empty()), || perr("plugin build `source` path cannot be empty"))?;
+    ensure(!self.source.trim().is_empty(), || perr("plugin build `source` path cannot be empty"))?;
     validate_wasm_plugin_path(&self.output)?;
-    if let Some(ref a) = self.artifact {
-      validate_wasm_plugin_path(a)?;
-    }
-    if let Some(ref w) = self.world {
-      validate_wit_world(w).map_err(|r| perr(&r))?;
-    }
-    ensure(!(self.sign_key.as_deref().is_some_and(|s| s.trim().is_empty())), || perr("plugin build `sign_key` path cannot be empty"))?;
-    ensure(!(self.build.first().is_some_and(|p| p.trim().is_empty())), || perr("plugin build command program (argv[0]) cannot be empty"))?;
-    Ok(())
+    self.artifact.as_deref().map_or(Ok(()), validate_wasm_plugin_path)?;
+    self.world.as_deref().map_or(Ok(()), |w| validate_wit_world(w).map(|_| ()).map_err(|r| perr(&r)))?;
+    ensure(!self.sign_key.as_deref().is_some_and(|s| s.trim().is_empty()), || perr("plugin build `sign_key` path cannot be empty"))?;
+    ensure(!self.build.first().is_some_and(|p| p.trim().is_empty()), || perr("plugin build command program (argv[0]) cannot be empty"))
   }
-}
-impl KeygenRole {
-  pub const fn to_key_roles(self) -> KeyRoles {
-    match self {
-      Self::Operational => KeyRoles::OPERATIONAL,
-      Self::WasmPlugin => KeyRoles::WASM_PLUGIN,
-      Self::Checkpoint => KeyRoles::CHECKPOINT,
-      Self::Root => KeyRoles::ROOT,
-    }
-  }
-}
-pub(crate) fn resolve_wasm_plugin_name_with_manifest(wasm_path: &Path, explicit_override: Option<&str>, manifest: Option<&WasmPluginManifest>, explicit_id: Option<&str>) -> Option<String> {
-  [explicit_override, manifest.map(|m| m.name.as_str()), explicit_id, wasm_path.file_stem().and_then(|s| s.to_str())].into_iter().flatten().map(str::trim).find(|s| !s.is_empty()).map(String::from)
 }
 fn open_secret_key_checked(path: &Path) -> Result<std::fs::File, String> {
   let file = open_file_leaf_nofollow(path, SafeOpenOptions::read_only()).map_err(|e| format!("open secret key {}: {e}", path.display()))?;
@@ -132,33 +100,16 @@ fn open_secret_key_checked(path: &Path) -> Result<std::fs::File, String> {
   {
     use std::os::unix::fs::PermissionsExt;
     let mode = meta.permissions().mode() & 0o777;
-    ensure(!(mode & 0o077 != 0), || format!("refusing to load secret key {} with overly permissive mode {:04o} (must not be group/world-accessible; run `chmod 600`)", path.display(), mode))?;
+    ensure(mode & 0o077 == 0, || format!("refusing to load secret key {} with overly permissive mode {:04o} (must not be group/world-accessible; run `chmod 600`)", path.display(), mode))?;
   }
   Ok(file)
 }
 fn read_secret_key_bytes_safe(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
   use std::io::Read as _;
-  let file = open_secret_key_checked(path)?;
   let mut buf = Zeroizing::new(Vec::new());
-  file.take((MAX_KEY_FILE_BYTES + 1) as u64).read_to_end(&mut buf).map_err(|e| format!("read secret key {}: {e}", path.display()))?;
+  open_secret_key_checked(path)?.take((MAX_KEY_FILE_BYTES + 1) as u64).read_to_end(&mut buf).map_err(|e| format!("read secret key {}: {e}", path.display()))?;
   ensure(buf.len() <= MAX_KEY_FILE_BYTES, || format!("secret key {} exceeds maximum allowed size ({MAX_KEY_FILE_BYTES} bytes)", path.display()))?;
   Ok(buf)
-}
-pub fn validate_secret_key_permissions(path: &Path) -> Result<(), String> {
-  open_secret_key_checked(path).map(|_| ())
-}
-pub fn load_secret_key(p: &Path) -> Result<MlDsa65SecretKey, String> {
-  decode_secret_key(&read_secret_key_bytes_safe(p)?, p)
-}
-pub async fn load_secret_key_async(p: &Path) -> Result<MlDsa65SecretKey, String> {
-  let owned = p.to_path_buf();
-  tokio::task::spawn_blocking(move || load_secret_key(&owned)).await.map_err(|e| format!("read secret key task failed: {e}"))?
-}
-pub fn write_file_atomic(p: &Path, b: &[u8], lbl: &str) -> std::result::Result<(), String> {
-  write_file_atomic_with_mode(p, b, 0o644, lbl, true)
-}
-pub fn load_trust_store_from_paths(paths: &[String], base: Option<&Path>) -> Result<cordis_package_wasm::TrustStore, String> {
-  load_trust_store_from_paths_with_fallback(paths, base, None)
 }
 pub fn load_trust_store_from_paths_with_fallback(paths: &[String], primary_base: Option<&Path>, fallback_base: Option<&Path>) -> Result<cordis_package_wasm::TrustStore, String> {
   let mut store = cordis_package_wasm::TrustStore::new();
@@ -207,11 +158,7 @@ pub fn run_keygen(o: &KeygenOptions) -> Result<KeygenOutput, String> {
   let mut written: Vec<PathBuf> = Vec::with_capacity(3);
   let mut write_checked = |p: &'static str, path: &Path, bytes: &[u8], mode: u32| -> Result<(), String> {
     if let Err(err) = write_file_atomic_with_mode(path, bytes, mode, p, o.force) {
-      if !o.force {
-        written.iter().for_each(|w| {
-          let _ = std::fs::remove_file(w);
-        });
-      }
+      (!o.force).then(|| written.iter().for_each(|w| _ = std::fs::remove_file(w)));
       return Err(err);
     }
     written.push(path.to_path_buf());
@@ -227,12 +174,6 @@ pub fn run_keygen(o: &KeygenOptions) -> Result<KeygenOutput, String> {
     }
   }
   Ok(KeygenOutput { secret_key_path: sk_p, public_key_path: pk_p, trust_store_path: ts_p, role: o.role, key_id })
-}
-fn load_sign_or_verify_manifest(wasm_path: &Path, explicit_manifest: Option<&str>) -> Result<Option<WasmPluginManifest>, String> {
-  match explicit_manifest {
-    Some(mp) => Ok(Some(load_wasm_manifest_file(Path::new(mp))?)),
-    None => load_confined_sidecar_manifest(wasm_path, None).map_err(|e| format!("load sidecar manifest: {e}")).map(|opt| opt.map(|(_, m)| m)),
-  }
 }
 pub fn run_sign_wasm(o: &SignWasmOptions) -> Result<SignWasmOutput, String> {
   let (wp, sk_path) = (PathBuf::from(&o.wasm_path), Path::new(&o.secret_key_path));
@@ -275,39 +216,17 @@ pub fn run_verify_ledger(o: &VerifyLedgerOptions) -> Result<VerifyLedgerOutput, 
   })?;
   Ok(VerifyLedgerOutput { ledger_path: lp, signature_path: Some(sp), entry_count, head_hash, signer_key_id: Some(cp.key_id) })
 }
-#[derive(Debug)]
-pub(crate) enum WasmSigVerifyError {
-  MissingSignature(String),
-  InvalidSignatureEnvelope(String),
-  SignatureIo(String),
-  VerificationFailed(String),
-}
-impl WasmSigVerifyError {
-  pub(crate) fn message(&self) -> &str {
-    match self {
-      Self::MissingSignature(m) | Self::InvalidSignatureEnvelope(m) | Self::SignatureIo(m) | Self::VerificationFailed(m) => m,
-    }
-  }
-}
-pub(crate) struct VerifiedWasmSig {
-  pub(crate) signature_path: PathBuf,
-  pub(crate) envelope: cordis_package_wasm::WasmSignedEnvelope,
-}
-pub(crate) fn verify_wasm_embedded_signature(
-  store: &cordis_package_wasm::TrustStore, bytes: &[u8], env: &cordis_package_wasm::WasmSignedEnvelope, expected_name: Option<&str>, manifest: Option<&WasmPluginManifest>,
-) -> Result<(), WasmSigVerifyError> {
-  verify_wasm_envelope(store, bytes, env, expected_name, manifest).map(|_| ()).map_err(|e| WasmSigVerifyError::VerificationFailed(e.to_string()))
-}
+priv_enums! { #[derive(Debug)] pub(crate) enum WasmSigVerifyError { MissingSignature(String), InvalidSignatureEnvelope(String), SignatureIo(String), VerificationFailed(String) } }
+priv_structs! { pub(crate) struct VerifiedWasmSig { pub(crate) signature_path: PathBuf, pub(crate) envelope: cordis_package_wasm::WasmSignedEnvelope } }
 pub(crate) fn verify_wasm_bytes_signature(
   store: &cordis_package_wasm::TrustStore, wasm_path: &Path, bytes: &[u8], explicit_sig_path: Option<&Path>, manifest: Option<&WasmPluginManifest>, expected_name: Option<&str>,
 ) -> Result<VerifiedWasmSig, WasmSigVerifyError> {
   let sp = explicit_sig_path.map_or_else(|| wasm_signature_sidecar_path(wasm_path), Path::to_path_buf);
   let env = match read_bounded_bytes(&sp, MAX_SIGNATURE_FILE_BYTES) {
     Ok(sb) => decode_wasm_envelope(&sb).map_err(|e| WasmSigVerifyError::InvalidSignatureEnvelope(e.to_string()))?,
-    Err(err) if err.kind() == std::io::ErrorKind::NotFound && explicit_sig_path.is_none() => match manifest.and_then(|m| m.signature.clone()) {
-      Some(embedded) => embedded,
-      None => return Err(WasmSigVerifyError::MissingSignature(err.to_string())),
-    },
+    Err(err) if err.kind() == std::io::ErrorKind::NotFound && explicit_sig_path.is_none() => {
+      manifest.and_then(|m| m.signature.clone()).ok_or_else(|| WasmSigVerifyError::MissingSignature(err.to_string()))?
+    }
     Err(err) => return Err(WasmSigVerifyError::SignatureIo(err.to_string())),
   };
   verify_wasm_envelope(store, bytes, &env, expected_name, manifest).map_err(|e| WasmSigVerifyError::VerificationFailed(e.to_string()))?;
@@ -325,58 +244,10 @@ pub fn run_verify_wasm(o: &VerifyWasmOptions) -> Result<VerifyWasmOutput, String
     WasmSigVerifyError::InvalidSignatureEnvelope(m) => format!("invalid sig: {m}"),
     WasmSigVerifyError::VerificationFailed(m) => format!("verify failed: {m}"),
   })?;
-  Ok(VerifyWasmOutput {
-    wasm_path: wp,
-    signature_path: verified.signature_path,
-    digest: verified.envelope.body.artifact_digest,
-    signer_key_id: verified.envelope.key_id,
-    plugin_name: verified.envelope.body.plugin_name,
-  })
+  let (signature_path, env) = (verified.signature_path, verified.envelope);
+  Ok(VerifyWasmOutput { wasm_path: wp, signature_path, digest: env.body.artifact_digest, signer_key_id: env.key_id, plugin_name: env.body.plugin_name })
 }
-
-fn read_valid_wasm(p: &Path) -> Result<Vec<u8>, String> {
-  let b = read_bounded_bytes(p, MAX_WASM_FILE_BYTES).map_err(|e| format!("read wasm: {e}"))?;
-  validate_wasm_component_header(Some(p), &b).map_err(|e| format!("invalid WASM component: {e}"))?;
-  Ok(b)
-}
-
-fn de_str_or_vec<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
-  #[derive(Deserialize)]
-  #[serde(untagged)]
-  enum OneOrMany {
-    One(String),
-    Many(Vec<String>),
-    Null,
-  }
-  Ok(match OneOrMany::deserialize(d)? {
-    OneOrMany::One(s) => vec![s],
-    OneOrMany::Many(v) => v,
-    OneOrMany::Null => Vec::new(),
-  })
-}
-
-fn decode_secret_key(b: &Zeroizing<Vec<u8>>, p: &Path) -> Result<MlDsa65SecretKey, String> {
-  if b.len() == ML_DSA_65_SECRET_KEY_LEN {
-    return MlDsa65SecretKey::try_from_slice(b).map_err(|e| format!("invalid raw secret key: {e}"));
-  }
-  let env: SecretKeyFileEnvelope = decode_postcard(b).map_err(|e| format!("invalid secret key envelope: {e}"))?;
-  ensure(!(env.version != SECRET_KEY_FILE_VERSION), || format!("unsupported secret key version {} in {}", env.version, p.display()))?;
-  MlDsa65SecretKey::try_from_slice(&env.secret_key_bytes).map_err(|e| format!("invalid secret key: {e}"))
-}
-
-struct TempFileGuard<'a> {
-  parent: &'a cordis_fs::CapDir,
-  name: String,
-  committed: bool,
-}
-impl Drop for TempFileGuard<'_> {
-  fn drop(&mut self) {
-    if !self.committed {
-      let _ = self.parent.remove_file(&self.name);
-    }
-  }
-}
-
+priv_structs! { struct TempFileGuard<'a> { parent: &'a cordis_fs::CapDir, name: String, committed: bool } }
 fn write_file_atomic_with_mode(p: &Path, b: &[u8], mode: u32, lbl: &str, force: bool) -> std::result::Result<(), String> {
   use std::io::{ErrorKind, Write};
   let leaf = p.file_name().ok_or_else(|| format!("create {lbl}: path {} has no file name", p.display()))?;
