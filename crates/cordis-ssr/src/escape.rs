@@ -42,14 +42,12 @@ pub const fn has_zero_byte(x: u64) -> u64 {
 /// SWAR helper: returns a non-zero lane mask for any `&`, `<`, or `>` byte in `w`.
 #[inline(always)]
 pub const fn swar_text_mask(w: u64) -> u64 {
-  // '&' (0x26), '<' (0x3C) and '>' (0x3E) via (b & !2) == 0x3C
   has_zero_byte(w ^ 0x2626_2626_2626_2626) | has_zero_byte((w & 0xFDFD_FDFD_FDFD_FDFD) ^ 0x3C3C_3C3C_3C3C_3C3C)
 }
 
 /// SWAR helper: returns a non-zero lane mask for any `&`, `<`, `>`, `"`, or `'` byte in `w`.
 #[inline(always)]
 pub const fn swar_attr_mask(w: u64) -> u64 {
-  // '&'/'\'' via (b & !1) == 0x26, '<'/'>' via (b & !2) == 0x3C, '"' (0x22)
   has_zero_byte((w & 0xFEFE_FEFE_FEFE_FEFE) ^ 0x2626_2626_2626_2626) | has_zero_byte((w & 0xFDFD_FDFD_FDFD_FDFD) ^ 0x3C3C_3C3C_3C3C_3C3C) | has_zero_byte(w ^ 0x2222_2222_2222_2222)
 }
 
@@ -69,23 +67,21 @@ const fn swar_html_mask<const ATTR: bool>(w: u64) -> u64 {
   if ATTR { swar_attr_mask(w) } else { swar_text_mask(w) }
 }
 
-const TEXT_ESC_LUT: [u8; 256] = {
+// Bit 0: text escapable (&, <, >); Bit 1: attr-only escapable (", ')
+const HTML_ESC_LUT: [u8; 256] = {
   let mut t = [0u8; 256];
   t[b'&' as usize] = 1;
-  t[b'<' as usize] = 2;
-  t[b'>' as usize] = 3;
+  t[b'<' as usize] = 1;
+  t[b'>' as usize] = 1;
+  t[b'"' as usize] = 2;
+  t[b'\'' as usize] = 2;
   t
 };
 
-const ATTR_ESC_LUT: [u8; 256] = {
-  let mut t = [0u8; 256];
-  t[b'&' as usize] = 1;
-  t[b'<' as usize] = 2;
-  t[b'>' as usize] = 3;
-  t[b'"' as usize] = 4;
-  t[b'\'' as usize] = 5;
-  t
-};
+#[inline(always)]
+fn is_html_esc<const ATTR: bool>(c: u8) -> bool {
+  (HTML_ESC_LUT[c as usize] & if ATTR { 3 } else { 1 }) != 0
+}
 
 #[inline(always)]
 fn find_html_swar<const ATTR: bool>(b: &[u8]) -> Option<usize> {
@@ -98,13 +94,7 @@ fn find_html_swar<const ATTR: bool>(b: &[u8]) -> Option<usize> {
     }
     off += 8;
   }
-  let lut = if ATTR { &ATTR_ESC_LUT } else { &TEXT_ESC_LUT };
-  for (j, &c) in rem.iter().enumerate() {
-    if lut[c as usize] != 0 {
-      return Some(off + j);
-    }
-  }
-  None
+  rem.iter().position(|&c| is_html_esc::<ATTR>(c)).map(|j| off + j)
 }
 
 #[inline(always)]
@@ -154,9 +144,8 @@ fn write_escaped_html_from<const ATTR: bool>(s: &str, p: usize, o: &mut String) 
     }
     base += 8;
   }
-  let lut = if ATTR { &ATTR_ESC_LUT } else { &TEXT_ESC_LUT };
   for (j, &c) in rem.iter().enumerate() {
-    if lut[c as usize] != 0 {
+    if is_html_esc::<ATTR>(c) {
       let pos = base + j;
       if last < pos {
         o.push_str(&s[last..pos]);
@@ -205,7 +194,7 @@ pub(crate) fn write_escaped_attr_preserving_entities(s: &str, o: &mut String) {
       && let Some(len) = html_char_ref_len(&b[i..])
     {
       i += len;
-    } else if ATTR_ESC_LUT[c as usize] != 0 {
+    } else if is_html_esc::<true>(c) {
       if last < i {
         o.push_str(&s[last..i]);
       }

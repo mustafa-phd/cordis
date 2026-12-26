@@ -120,7 +120,7 @@ use {
     error::SsrError,
     escape::{write_attr, write_escaped_style},
     html::{Attrs, Html, IntoHtml, fragment, style},
-    sanitize::{allowlisted_fragment_tag, is_allowed_fragment_attr_pair, is_void_tag, visit_safe_head_element},
+    sanitize::{allowlisted_fragment_attr_key, allowlisted_fragment_tag, is_void_tag, visit_safe_head_element},
   },
   cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_with_limits},
   serde::de::DeserializeOwned,
@@ -163,9 +163,12 @@ fn clean_fragment_attrs(attrs: Vec<(String, String)>) -> Attrs {
   }
   let mut out = Vec::with_capacity(attrs.len());
   for (k, v) in attrs {
-    if is_allowed_fragment_attr_pair(&k, &v) {
-      let key = if k.bytes().any(|b| b.is_ascii_uppercase()) { k.to_ascii_lowercase() } else { k };
-      out.push((Cow::Owned(key), Cow::Owned(v)));
+    if let Some(canonical) = allowlisted_fragment_attr_key(&k, &v) {
+      let key = match canonical {
+        Some(s) => Cow::Borrowed(s),
+        None => Cow::Owned(if k.bytes().any(|b| b.is_ascii_uppercase()) { k.to_ascii_lowercase() } else { k }),
+      };
+      out.push((key, Cow::Owned(v)));
     }
   }
   out
