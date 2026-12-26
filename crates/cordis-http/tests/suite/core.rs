@@ -24,6 +24,8 @@ use cordis_http::{
   AbortController, ClientIdentity, DEFAULT_MAX_BODY_BYTES, FetchFuture, FetchInit, Http, HttpFetchEvent, HttpTlsConfig, HttpTransport, ProxyConfig, RedirectMode, RequestBody, RequestConfig,
   parse_retry_after, resolve_url, sanitize_url,
 };
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "tls")))]
+use cordis_http::{NtexHttpTransport, NtexTransportConfig};
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 use cordis_http::{cached_http_rustls_client_config, validated_tls_cache_builds, validated_tls_cache_hits};
 #[cfg(not(target_arch = "wasm32"))]
