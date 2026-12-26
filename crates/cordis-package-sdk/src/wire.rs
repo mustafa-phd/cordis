@@ -49,30 +49,24 @@ impl<'de> WireCursor<'de> {
     Ok(head)
   }
 
-  #[inline]
+  #[inline(always)]
   pub(crate) fn read_varint_u64(&mut self) -> Result<u64, WireErr> {
-    let b0 = self.read_byte()?;
+    let (&b0, rest) = self.bytes.split_first().ok_or(WireErr::UnexpectedEnd)?;
     if b0 < 0x80 {
+      self.bytes = rest;
       return Ok(u64::from(b0));
     }
-    self.read_varint_u64_slow(b0)
+    self.read_varint_u64_slow()
   }
 
   #[cold]
-  fn read_varint_u64_slow(&mut self, b0: u8) -> Result<u64, WireErr> {
-    let mut out = u64::from(b0 & 0x7F);
-    let mut shift = 7u32;
-    loop {
-      let b = self.read_byte()?;
-      if shift == 63 && b > 1 {
-        return Err(WireErr::BadVarint);
-      }
-      out |= u64::from(b & 0x7F) << shift;
-      if b < 0x80 {
-        return Ok(out);
-      }
-      shift += 7;
-    }
+  fn read_varint_u64_slow(&mut self) -> Result<u64, WireErr> {
+    let (val, rest) = cordis_integrity::codec::read_varint_u64(self.bytes).map_err(|err| match err {
+      cordis_integrity::codec::VarintError::Eof => WireErr::UnexpectedEnd,
+      cordis_integrity::codec::VarintError::Overflow | cordis_integrity::codec::VarintError::NonCanonical => WireErr::BadVarint,
+    })?;
+    self.bytes = rest;
+    Ok(val)
   }
 
   #[inline]
@@ -93,18 +87,7 @@ impl<'de> WireCursor<'de> {
   }
 }
 
-#[inline]
-pub(crate) fn push_varint_u64(out: &mut Vec<u8>, mut v: u64) {
-  if v < 0x80 {
-    out.push(v as u8);
-    return;
-  }
-  while v >= 0x80 {
-    out.push((v as u8) | 0x80);
-    v >>= 7;
-  }
-  out.push(v as u8);
-}
+pub(crate) use cordis_integrity::codec::write_varint_u64 as push_varint_u64;
 
 #[inline]
 pub(crate) fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {

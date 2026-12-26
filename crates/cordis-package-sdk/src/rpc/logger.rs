@@ -13,6 +13,7 @@ struct FieldsSeq<'a, I> {
   defaults: &'a [(String, String)],
   extra: Cell<Option<I>>,
   extra_len: usize,
+  mismatch: &'a Cell<Option<&'static str>>,
 }
 
 impl<I, K, V> Serialize for FieldsSeq<'_, I>
@@ -32,13 +33,17 @@ where
       for (k, v) in iter {
         count += 1;
         if count > self.extra_len {
-          return Err(S::Error::custom("fields iterator exceeded size_hint"));
+          let msg = "fields iterator exceeded size_hint";
+          self.mismatch.set(Some(msg));
+          return Err(S::Error::custom(msg));
         }
         seq.serialize_element(&(k.as_ref(), v.as_ref()))?;
       }
     }
     if count != self.extra_len {
-      return Err(S::Error::custom("fields iterator shorter than size_hint"));
+      let msg = "fields iterator shorter than size_hint";
+      self.mismatch.set(Some(msg));
+      return Err(S::Error::custom(msg));
     }
     seq.end()
   }
@@ -64,8 +69,13 @@ where
   if total >= DEFAULT_MAX_WIRE_PAYLOAD_BYTES / 2 {
     return Err(payload_too_large(total.saturating_mul(2)));
   }
-  let fields = FieldsSeq { defaults, extra: Cell::new(Some(iter)), extra_len };
-  rpc_raw(SERVICE_LOGGER, "log", &(level, target, message, fields)).map(|_| ())
+  let mismatch = Cell::new(None);
+  let fields = FieldsSeq { defaults, extra: Cell::new(Some(iter)), extra_len, mismatch: &mismatch };
+  let res = rpc_raw(SERVICE_LOGGER, "log", &(level, target, message, fields)).map(|_| ());
+  if let Some(msg) = mismatch.get() {
+    return Err(String::from(msg));
+  }
+  res
 }
 
 macro_rules! logger_level_fns {

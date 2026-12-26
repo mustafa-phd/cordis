@@ -5,10 +5,10 @@ use crate::{HostLogLevel, String, Vec, decode_str, encode_str, format, host, vec
 use alloc::boxed::Box;
 use alloc::rc::Rc;
 use cordis_integrity::codec::PostcardDecodeError;
+use cordis_integrity::fxhash::{fx_hash_str, fx_hash_str_pair};
 use core::cell::{Cell, RefCell};
-use core::fmt;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Serialize, ser};
 
 type EventHandler = dyn FnMut(&[u8]) -> Result<(), String> + Send;
 type RpcHandler = dyn FnMut(&str, &[u8]) -> Result<Vec<u8>, String> + Send;
@@ -16,46 +16,6 @@ type CallbackHandler = dyn FnMut(&[u8]) -> Result<Vec<u8>, String> + Send;
 type DisposeCallback = Box<dyn FnOnce() + Send>;
 
 // --- FxHash + flat open-addressing O(1) dispatch tables ---
-
-const FX_K: u64 = 0x517c_c1b7_2722_0a95;
-
-#[inline]
-fn fx_mix(h: u64, word: u64) -> u64 {
-  (h.rotate_left(5) ^ word).wrapping_mul(FX_K)
-}
-
-#[inline]
-fn fx_bytes(mut h: u64, mut bytes: &[u8]) -> u64 {
-  while let Some((c, rest)) = bytes.split_first_chunk::<8>() {
-    h = fx_mix(h, u64::from_ne_bytes(*c));
-    bytes = rest;
-  }
-  if let Some((c, rest)) = bytes.split_first_chunk::<4>() {
-    h = fx_mix(h, u64::from(u32::from_ne_bytes(*c)));
-    bytes = rest;
-  }
-  if let Some((c, rest)) = bytes.split_first_chunk::<2>() {
-    h = fx_mix(h, u64::from(u16::from_ne_bytes(*c)));
-    bytes = rest;
-  }
-  if let Some(&b) = bytes.first() {
-    h = fx_mix(h, u64::from(b));
-  }
-  h
-}
-
-#[inline]
-fn fx_hash_str(s: &str) -> u64 {
-  let h = fx_mix(fx_bytes(0, s.as_bytes()), s.len() as u64);
-  h ^ (h >> 32)
-}
-
-#[inline]
-fn fx_hash_pair(a: &str, b: &str) -> u64 {
-  let h = fx_bytes(fx_mix(fx_bytes(0, a.as_bytes()), a.len() as u64), b.as_bytes());
-  let h = fx_mix(h, b.len() as u64);
-  h ^ (h >> 32)
-}
 
 trait FlatKey: Sized {
   type Lookup<'a>: Copy;
@@ -95,7 +55,7 @@ impl FlatKey for PairKey {
 
   #[inline(always)]
   fn hash((a, b): (&str, &str)) -> u64 {
-    fx_hash_pair(a, b)
+    fx_hash_str_pair(a, b)
   }
 
   #[inline(always)]
@@ -238,104 +198,11 @@ impl<K: FlatKey, V> FlatTable<K, V> {
 type FlatStrTable<V> = FlatTable<StrKey, V>;
 type FlatPairTable<V> = FlatTable<PairKey, V>;
 
-// --- Single-pass stack-to-scratch & direct-Vec postcard encoder ---
+// --- Stack-to-scratch bounded postcard encoder ---
 
 const STACK_ENCODE_CAP: usize = 128;
 const MAX_SCRATCH_CAP: usize = 64 * 1024;
 const MAX_SCRATCH_SPILL: usize = 5;
-
-#[derive(Debug)]
-enum EncodeErr {
-  PayloadTooLarge(usize),
-  Custom(String),
-}
-
-impl fmt::Display for EncodeErr {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match self {
-      Self::PayloadTooLarge(size) => write!(f, "wire payload size {size} bytes exceeds limit of {DEFAULT_MAX_WIRE_PAYLOAD_BYTES} bytes"),
-      Self::Custom(msg) => f.write_str(msg),
-    }
-  }
-}
-
-impl core::error::Error for EncodeErr {}
-
-impl ser::Error for EncodeErr {
-  fn custom<T: fmt::Display>(msg: T) -> Self {
-    Self::Custom(format!("{msg}"))
-  }
-}
-
-impl From<EncodeErr> for GuestError {
-  #[cold]
-  fn from(err: EncodeErr) -> Self {
-    match err {
-      EncodeErr::PayloadTooLarge(size) => Self::PayloadTooLarge { size, limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES },
-      EncodeErr::Custom(msg) => Self::ConfigDecode(msg),
-    }
-  }
-}
-
-trait WireSink {
-  fn push(&mut self, b: u8) -> Result<(), EncodeErr>;
-  fn extend(&mut self, bytes: &[u8]) -> Result<(), EncodeErr>;
-
-  #[inline]
-  fn write_varint_u64(&mut self, mut v: u64) -> Result<(), EncodeErr> {
-    if v < 0x80 {
-      return self.push(v as u8);
-    }
-    let mut tmp = [0u8; 10];
-    let mut i = 0usize;
-    while v >= 0x80 {
-      tmp[i] = (v as u8) | 0x80;
-      v >>= 7;
-      i += 1;
-    }
-    tmp[i] = v as u8;
-    self.extend(&tmp[..=i])
-  }
-
-  #[inline]
-  fn write_varint_u128(&mut self, mut v: u128) -> Result<(), EncodeErr> {
-    if v < 0x80 {
-      return self.push(v as u8);
-    }
-    let mut tmp = [0u8; 19];
-    let mut i = 0usize;
-    while v >= 0x80 {
-      tmp[i] = (v as u8) | 0x80;
-      v >>= 7;
-      i += 1;
-    }
-    tmp[i] = v as u8;
-    self.extend(&tmp[..=i])
-  }
-}
-
-struct VecSink(Vec<u8>);
-
-impl WireSink for VecSink {
-  #[inline]
-  fn push(&mut self, b: u8) -> Result<(), EncodeErr> {
-    let next = self.0.len().saturating_add(1);
-    if next > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
-      return Err(EncodeErr::PayloadTooLarge(next));
-    }
-    self.0.push(b);
-    Ok(())
-  }
-  #[inline]
-  fn extend(&mut self, bytes: &[u8]) -> Result<(), EncodeErr> {
-    let next = self.0.len().saturating_add(bytes.len());
-    if next > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
-      return Err(EncodeErr::PayloadTooLarge(next));
-    }
-    self.0.extend_from_slice(bytes);
-    Ok(())
-  }
-}
 
 enum EncodeBuf {
   Stack { buf: [u8; STACK_ENCODE_CAP], len: usize },
@@ -357,14 +224,15 @@ impl EncodeBuf {
   }
 
   #[cold]
-  fn spill_to_heap(&mut self, extra: usize) -> Result<&mut Vec<u8>, EncodeErr> {
+  fn spill_to_heap(&mut self, extra: usize, overflow_size: &mut usize) -> Result<&mut Vec<u8>, postcard::Error> {
     let (cur_len, stack_copy) = match self {
       Self::Stack { buf, len } => (*len, Some((*buf, *len))),
       Self::Heap(v) => return Ok(v),
     };
     let needed = cur_len.saturating_add(extra);
     if needed > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
-      return Err(EncodeErr::PayloadTooLarge(needed));
+      *overflow_size = needed;
+      return Err(postcard::Error::SerializeBufferFull);
     }
     let mut v = take_scratch(needed);
     if let Some((buf, len)) = stack_copy {
@@ -373,29 +241,40 @@ impl EncodeBuf {
     *self = Self::Heap(v);
     match self {
       Self::Heap(v) => Ok(v),
-      Self::Stack { .. } => Err(EncodeErr::PayloadTooLarge(needed)),
+      Self::Stack { .. } => {
+        *overflow_size = needed;
+        Err(postcard::Error::SerializeBufferFull)
+      }
     }
   }
 }
 
-impl WireSink for EncodeBuf {
+struct EncodeBufFlavor<'a> {
+  buf: &'a mut EncodeBuf,
+  overflow_size: &'a mut usize,
+}
+
+impl postcard::ser_flavors::Flavor for EncodeBufFlavor<'_> {
+  type Output = ();
+
   #[inline]
-  fn push(&mut self, b: u8) -> Result<(), EncodeErr> {
-    match self {
-      Self::Stack { buf, len } if *len < STACK_ENCODE_CAP => {
+  fn try_push(&mut self, b: u8) -> Result<(), postcard::Error> {
+    match self.buf {
+      EncodeBuf::Stack { buf, len } if *len < STACK_ENCODE_CAP => {
         buf[*len] = b;
         *len += 1;
         Ok(())
       }
-      Self::Stack { .. } => {
-        let v = self.spill_to_heap(1)?;
+      EncodeBuf::Stack { .. } => {
+        let v = self.buf.spill_to_heap(1, self.overflow_size)?;
         v.push(b);
         Ok(())
       }
-      Self::Heap(v) => {
+      EncodeBuf::Heap(v) => {
         let next = v.len().saturating_add(1);
         if next > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
-          return Err(EncodeErr::PayloadTooLarge(next));
+          *self.overflow_size = next;
+          return Err(postcard::Error::SerializeBufferFull);
         }
         v.push(b);
         Ok(())
@@ -404,28 +283,39 @@ impl WireSink for EncodeBuf {
   }
 
   #[inline]
-  fn extend(&mut self, bytes: &[u8]) -> Result<(), EncodeErr> {
-    match self {
-      Self::Stack { buf, len } if bytes.len() <= STACK_ENCODE_CAP - *len => {
-        let end = *len + bytes.len();
-        buf[*len..end].copy_from_slice(bytes);
-        *len = end;
+  fn try_extend(&mut self, bytes: &[u8]) -> Result<(), postcard::Error> {
+    match self.buf {
+      EncodeBuf::Stack { buf, len } if bytes.len() <= STACK_ENCODE_CAP - *len => {
+        if let [b] = bytes {
+          buf[*len] = *b;
+          *len += 1;
+        } else {
+          let end = *len + bytes.len();
+          buf[*len..end].copy_from_slice(bytes);
+          *len = end;
+        }
         Ok(())
       }
-      Self::Stack { .. } => {
-        let v = self.spill_to_heap(bytes.len())?;
+      EncodeBuf::Stack { .. } => {
+        let v = self.buf.spill_to_heap(bytes.len(), self.overflow_size)?;
         v.extend_from_slice(bytes);
         Ok(())
       }
-      Self::Heap(v) => {
+      EncodeBuf::Heap(v) => {
         let next = v.len().saturating_add(bytes.len());
         if next > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
-          return Err(EncodeErr::PayloadTooLarge(next));
+          *self.overflow_size = next;
+          return Err(postcard::Error::SerializeBufferFull);
         }
         v.extend_from_slice(bytes);
         Ok(())
       }
     }
+  }
+
+  #[inline]
+  fn finalize(self) -> Result<Self::Output, postcard::Error> {
+    Ok(())
   }
 }
 
@@ -462,251 +352,6 @@ fn take_scratch(min_cap: usize) -> Vec<u8> {
   v
 }
 
-struct PostcardSer<'a, S: WireSink>(&'a mut S);
-
-impl<S: WireSink> ser::Serializer for &mut PostcardSer<'_, S> {
-  type Ok = ();
-  type Error = EncodeErr;
-  type SerializeSeq = Self;
-  type SerializeTuple = Self;
-  type SerializeTupleStruct = Self;
-  type SerializeTupleVariant = Self;
-  type SerializeMap = Self;
-  type SerializeStruct = Self;
-  type SerializeStructVariant = Self;
-
-  #[inline]
-  fn is_human_readable(&self) -> bool {
-    false
-  }
-  #[inline]
-  fn serialize_bool(self, v: bool) -> Result<(), EncodeErr> {
-    self.0.push(u8::from(v))
-  }
-  #[inline]
-  fn serialize_i8(self, v: i8) -> Result<(), EncodeErr> {
-    self.0.push(v as u8)
-  }
-  #[inline]
-  fn serialize_i16(self, v: i16) -> Result<(), EncodeErr> {
-    self.0.write_varint_u64(u64::from(((v << 1) ^ (v >> 15)) as u16))
-  }
-  #[inline]
-  fn serialize_i32(self, v: i32) -> Result<(), EncodeErr> {
-    self.0.write_varint_u64(u64::from(((v << 1) ^ (v >> 31)) as u32))
-  }
-  #[inline]
-  fn serialize_i64(self, v: i64) -> Result<(), EncodeErr> {
-    self.0.write_varint_u64(((v << 1) ^ (v >> 63)) as u64)
-  }
-  #[inline]
-  fn serialize_i128(self, v: i128) -> Result<(), EncodeErr> {
-    self.0.write_varint_u128(((v << 1) ^ (v >> 127)) as u128)
-  }
-  #[inline]
-  fn serialize_u8(self, v: u8) -> Result<(), EncodeErr> {
-    self.0.push(v)
-  }
-  #[inline]
-  fn serialize_u16(self, v: u16) -> Result<(), EncodeErr> {
-    self.0.write_varint_u64(u64::from(v))
-  }
-  #[inline]
-  fn serialize_u32(self, v: u32) -> Result<(), EncodeErr> {
-    self.0.write_varint_u64(u64::from(v))
-  }
-  #[inline]
-  fn serialize_u64(self, v: u64) -> Result<(), EncodeErr> {
-    self.0.write_varint_u64(v)
-  }
-  #[inline]
-  fn serialize_u128(self, v: u128) -> Result<(), EncodeErr> {
-    self.0.write_varint_u128(v)
-  }
-  #[inline]
-  fn serialize_f32(self, v: f32) -> Result<(), EncodeErr> {
-    self.0.extend(&v.to_le_bytes())
-  }
-  #[inline]
-  fn serialize_f64(self, v: f64) -> Result<(), EncodeErr> {
-    self.0.extend(&v.to_le_bytes())
-  }
-  #[inline]
-  fn serialize_char(self, v: char) -> Result<(), EncodeErr> {
-    let mut buf = [0u8; 4];
-    self.serialize_str(v.encode_utf8(&mut buf))
-  }
-  #[inline]
-  fn serialize_str(self, v: &str) -> Result<(), EncodeErr> {
-    self.0.write_varint_u64(v.len() as u64)?;
-    self.0.extend(v.as_bytes())
-  }
-  #[inline]
-  fn serialize_bytes(self, v: &[u8]) -> Result<(), EncodeErr> {
-    self.0.write_varint_u64(v.len() as u64)?;
-    self.0.extend(v)
-  }
-  #[inline]
-  fn serialize_none(self) -> Result<(), EncodeErr> {
-    self.0.push(0)
-  }
-  #[inline]
-  fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<(), EncodeErr> {
-    self.0.push(1)?;
-    value.serialize(self)
-  }
-  #[inline]
-  fn serialize_unit(self) -> Result<(), EncodeErr> {
-    Ok(())
-  }
-  #[inline]
-  fn serialize_unit_struct(self, _name: &'static str) -> Result<(), EncodeErr> {
-    Ok(())
-  }
-  #[inline]
-  fn serialize_unit_variant(self, _name: &'static str, variant_index: u32, _variant: &'static str) -> Result<(), EncodeErr> {
-    self.0.write_varint_u64(u64::from(variant_index))
-  }
-  #[inline]
-  fn serialize_newtype_struct<T: Serialize + ?Sized>(self, _name: &'static str, value: &T) -> Result<(), EncodeErr> {
-    value.serialize(self)
-  }
-  #[inline]
-  fn serialize_newtype_variant<T: Serialize + ?Sized>(self, _name: &'static str, variant_index: u32, _variant: &'static str, value: &T) -> Result<(), EncodeErr> {
-    self.0.write_varint_u64(u64::from(variant_index))?;
-    value.serialize(self)
-  }
-  #[inline]
-  fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, EncodeErr> {
-    let len = len.ok_or_else(|| EncodeErr::Custom(String::from("postcard requires known sequence length")))?;
-    self.0.write_varint_u64(len as u64)?;
-    Ok(self)
-  }
-  #[inline]
-  fn serialize_tuple(self, _len: usize) -> Result<Self::SerializeTuple, EncodeErr> {
-    Ok(self)
-  }
-  #[inline]
-  fn serialize_tuple_struct(self, _name: &'static str, _len: usize) -> Result<Self::SerializeTupleStruct, EncodeErr> {
-    Ok(self)
-  }
-  #[inline]
-  fn serialize_tuple_variant(self, _name: &'static str, variant_index: u32, _variant: &'static str, _len: usize) -> Result<Self::SerializeTupleVariant, EncodeErr> {
-    self.0.write_varint_u64(u64::from(variant_index))?;
-    Ok(self)
-  }
-  #[inline]
-  fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap, EncodeErr> {
-    let len = len.ok_or_else(|| EncodeErr::Custom(String::from("postcard requires known map length")))?;
-    self.0.write_varint_u64(len as u64)?;
-    Ok(self)
-  }
-  #[inline]
-  fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<Self::SerializeStruct, EncodeErr> {
-    Ok(self)
-  }
-  #[inline]
-  fn serialize_struct_variant(self, _name: &'static str, variant_index: u32, _variant: &'static str, _len: usize) -> Result<Self::SerializeStructVariant, EncodeErr> {
-    self.0.write_varint_u64(u64::from(variant_index))?;
-    Ok(self)
-  }
-}
-
-impl<S: WireSink> ser::SerializeSeq for &mut PostcardSer<'_, S> {
-  type Ok = ();
-  type Error = EncodeErr;
-  #[inline]
-  fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), EncodeErr> {
-    value.serialize(&mut **self)
-  }
-  #[inline]
-  fn end(self) -> Result<(), EncodeErr> {
-    Ok(())
-  }
-}
-
-impl<S: WireSink> ser::SerializeTuple for &mut PostcardSer<'_, S> {
-  type Ok = ();
-  type Error = EncodeErr;
-  #[inline]
-  fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), EncodeErr> {
-    value.serialize(&mut **self)
-  }
-  #[inline]
-  fn end(self) -> Result<(), EncodeErr> {
-    Ok(())
-  }
-}
-
-impl<S: WireSink> ser::SerializeTupleStruct for &mut PostcardSer<'_, S> {
-  type Ok = ();
-  type Error = EncodeErr;
-  #[inline]
-  fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), EncodeErr> {
-    value.serialize(&mut **self)
-  }
-  #[inline]
-  fn end(self) -> Result<(), EncodeErr> {
-    Ok(())
-  }
-}
-
-impl<S: WireSink> ser::SerializeTupleVariant for &mut PostcardSer<'_, S> {
-  type Ok = ();
-  type Error = EncodeErr;
-  #[inline]
-  fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), EncodeErr> {
-    value.serialize(&mut **self)
-  }
-  #[inline]
-  fn end(self) -> Result<(), EncodeErr> {
-    Ok(())
-  }
-}
-
-impl<S: WireSink> ser::SerializeMap for &mut PostcardSer<'_, S> {
-  type Ok = ();
-  type Error = EncodeErr;
-  #[inline]
-  fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), EncodeErr> {
-    key.serialize(&mut **self)
-  }
-  #[inline]
-  fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), EncodeErr> {
-    value.serialize(&mut **self)
-  }
-  #[inline]
-  fn end(self) -> Result<(), EncodeErr> {
-    Ok(())
-  }
-}
-
-impl<S: WireSink> ser::SerializeStruct for &mut PostcardSer<'_, S> {
-  type Ok = ();
-  type Error = EncodeErr;
-  #[inline]
-  fn serialize_field<T: Serialize + ?Sized>(&mut self, _key: &'static str, value: &T) -> Result<(), EncodeErr> {
-    value.serialize(&mut **self)
-  }
-  #[inline]
-  fn end(self) -> Result<(), EncodeErr> {
-    Ok(())
-  }
-}
-
-impl<S: WireSink> ser::SerializeStructVariant for &mut PostcardSer<'_, S> {
-  type Ok = ();
-  type Error = EncodeErr;
-  #[inline]
-  fn serialize_field<T: Serialize + ?Sized>(&mut self, _key: &'static str, value: &T) -> Result<(), EncodeErr> {
-    value.serialize(&mut **self)
-  }
-  #[inline]
-  fn end(self) -> Result<(), EncodeErr> {
-    Ok(())
-  }
-}
-
 /// Zero-allocation-on-error bounded postcard decoder for speculative callers.
 #[inline]
 pub(crate) fn decode_raw<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, PostcardDecodeError> {
@@ -723,16 +368,19 @@ pub(crate) fn decode_fast<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, GuestE
 #[inline]
 pub(crate) fn with_encoded<T: Serialize + ?Sized, R>(value: &T, f: impl FnOnce(&[u8]) -> R) -> Result<R, GuestError> {
   let mut buf = EncodeBuf::new();
-  value.serialize(&mut PostcardSer(&mut buf)).map_err(GuestError::from)?;
-  Ok(f(buf.as_slice()))
+  let mut overflow_size = 0usize;
+  let flavor = EncodeBufFlavor { buf: &mut buf, overflow_size: &mut overflow_size };
+  match postcard::serialize_with_flavor(value, flavor) {
+    Ok(()) => Ok(f(buf.as_slice())),
+    Err(postcard::Error::SerializeBufferFull) if overflow_size > 0 => Err(GuestError::PayloadTooLarge { size: overflow_size, limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES }),
+    Err(err) => Err(GuestError::Postcard(err)),
+  }
 }
 
 /// Encodes `value` into a bounded `Vec<u8>` via direct single-pass `postcard` serialization.
 #[inline]
 pub(crate) fn encode_to_vec<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, GuestError> {
-  let mut sink = VecSink(Vec::with_capacity(64));
-  value.serialize(&mut PostcardSer(&mut sink)).map_err(GuestError::from)?;
-  Ok(sink.0)
+  crate::codec::encode(value)
 }
 
 // --- Thread-local runtime state ---
