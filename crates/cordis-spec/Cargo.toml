@@ -10,6 +10,7 @@ repository.workspace = true
 [features]
 default = ["std"]
 std = ["serde/std"]
+json-schema-import = []
 
 [dependencies]
 serde = { workspace = true }
