@@ -563,7 +563,7 @@ async fn single_async_slot_zero_budget_and_stream_permit_release() {
   let svc = TemplateService::with_config(cfg);
   svc.register_template("pages/err.cordis", "<div>hello world</div>").unwrap();
   let mut stream = svc.render_stream("pages/err.cordis", &HashMap::new()).unwrap();
-  assert!(svc.try_acquire_render_permit().is_ok());
+  assert_eq!(svc.try_acquire_render_permit().unwrap_err(), TemplateError::Overloaded);
   let mut saw_err = false;
   while let Some(item) = stream.next().await {
     if let Err(e) = item {
@@ -708,7 +708,9 @@ mod native {
     svc.register_template("ns/p.cordis", "<p>hello</p>").unwrap();
     let (_, scoped) = scoped_service(&app, "ns");
     let (empty, mut stream1) = (HashMap::new(), svc.render_stream("ns/p.cordis", &HashMap::new()).unwrap());
-    // Sync TemplateStream::ready releases its render permit immediately once rendering finishes.
+    // Active TemplateStream owns its render permit until finished or dropped.
+    assert_eq!(svc.render("ns/p.cordis", &empty), Err(TemplateError::Overloaded));
+    assert_eq!(collect_stream(&mut stream1).await, "<p>hello</p>");
     assert_eq!(
       (
         svc.render("ns/p.cordis", &empty).unwrap().html,
@@ -717,7 +719,6 @@ mod native {
       ),
       ("<p>hello</p>".into(), "<p>hello</p>".into(), "<p>hello</p>".into())
     );
-    assert_eq!(collect_stream(&mut stream1).await, "<p>hello</p>");
     drop(stream1);
     let held = svc.acquire_render_permit().await.unwrap();
     assert_eq!(
@@ -756,8 +757,9 @@ mod native {
     assert!(matches!(svc0.render_stream("p.cordis", &empty), Err(TemplateError::Overloaded)));
     drop(p0);
     let stream0 = svc0.render_stream("p.cordis", &empty).unwrap();
-    assert_eq!(svc0.render("p.cordis", &empty).unwrap().html, "<p>clamped</p>");
+    assert_eq!(svc0.render("p.cordis", &empty), Err(TemplateError::Overloaded));
     assert_eq!(collect_stream(stream0).await, "<p>clamped</p>");
+    assert_eq!(svc0.render("p.cordis", &empty).unwrap().html, "<p>clamped</p>");
     #[cfg(feature = "server")]
     crate::assert_single_permit_route_contention(cfg, "/hold-zero", "hold_zero", "ok").await;
   }
@@ -1139,7 +1141,7 @@ mod server {
   }
 
   #[tokio::test]
-  async fn mounted_stream_route_releases_permit_before_client_drain() {
+  async fn mounted_stream_route_holds_permit_until_finish_or_drop() {
     let cfg = TemplateConfig { max_concurrent_renders: 1, render_permit_timeout: Duration::ZERO, ..Default::default() };
     let (ctx, server, svc) = start_server_with_templates(Some(cfg)).await;
     svc.register_template("page.cordis", "<main>stream-body</main>").unwrap();
@@ -1147,15 +1149,17 @@ mod server {
     mount_stream_empty(&ctx, &["/stream", "page.cordis"]);
     mount_empty(&ctx, &["/buf", "buf.cordis"]);
     let resp1 = server.inject(get_req("/stream")).await;
-    // Slow/unpolled streaming client must not starve buffered/sync routes with HTTP 503.
-    let (st_buf, _, body_buf) = inject_bytes(&server, "/buf").await;
-    assert_eq!((resp1.status, st_buf, body_buf.as_str()), (200, 200, "<p>buffered-ok</p>"));
+    // Active streaming response owns its render permit until finished or dropped.
+    let (st_busy, hdr_busy, _) = inject_bytes(&server, "/buf").await;
+    assert_eq!((resp1.status, st_busy, hdr_busy.get("retry-after")), (200, 503, Some("1")));
     assert_eq!(drain_finalized_body(resp1.body, "/stream").await, "<main>stream-body</main>");
+    let (st_buf, _, body_buf) = inject_bytes(&server, "/buf").await;
+    assert_eq!((st_buf, body_buf.as_str()), (200, "<p>buffered-ok</p>"));
     let resp2 = server.inject(get_req("/stream")).await;
     let FinalizedBody::Stream { stream: stream2, .. } = resp2.body else { panic!("expected streaming body for second /stream") };
-    assert_eq!((resp2.status, inject_bytes(&server, "/buf").await.0), (200, 200));
+    assert_eq!((resp2.status, inject_bytes(&server, "/buf").await.0), (200, 503));
     drop(stream2);
-    assert_eq!(server.inject(get_req("/stream")).await.status, 200);
+    assert_eq!((inject_bytes(&server, "/buf").await.0, server.inject(get_req("/stream")).await.status), (200, 200));
     ctx.fiber().dispose().await.unwrap();
   }
 
@@ -1227,8 +1231,7 @@ mod server {
     mount_template_stream_route(&ctx, "/tcp-inflight", "inflight.cordis", |_| props([("xs", TemplateValue::List((0..2048).map(TemplateValue::Int).collect()))])).unwrap();
     let (mut mid_stream, mut head_buf) = (tcp_open_raw(&addr, "/tcp-large").await, [0u8; 64]);
     let n = tokio::time::timeout(Duration::from_secs(2), mid_stream.read(&mut head_buf)).await.unwrap().unwrap();
-    // Once headers are sent and active rendering is done, slow TCP client backpressure must not hold the render permit.
-    assert!(n > 0 && std::str::from_utf8(&head_buf[..n]).unwrap_or("").starts_with("HTTP/1.1 200") && svc.try_acquire_render_permit().is_ok());
+    assert!(n > 0 && std::str::from_utf8(&head_buf[..n]).unwrap_or("").starts_with("HTTP/1.1 200"));
     drop(mid_stream);
     let (st_after, _, body_after) = tokio::time::timeout(Duration::from_secs(2), tcp_get(&addr, "/tcp-ok")).await.unwrap();
     assert!(st_after == 200 && body_after == "<p>tcp-ok</p>" && svc.try_acquire_render_permit().is_ok());
@@ -1681,5 +1684,269 @@ async fn ssr_head_and_slot_resolver_enforce_timeouts_error_modes_output_limit_an
   handle.abort();
   let _ = handle.await;
   assert!(dropped.load(Ordering::SeqCst), "slot resolver future must be dropped when request future is cancelled");
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn slot_resolver_per_slot_provider_check_300_item_loop_and_nested_fallback_slots() {
+  use cordis_template::{SlotFuture, TemplateSlotResolver, TemplateSlotResolverService, render_to_string};
+
+  struct SelectiveResolver {
+    calls: Arc<AtomicUsize>,
+  }
+  impl TemplateSlotResolver for SelectiveResolver {
+    fn has_providers(&self) -> bool {
+      true
+    }
+    fn has_provider_for(&self, slot_name: &str) -> bool {
+      matches!(slot_name, "matched" | "outer" | "inner")
+    }
+    fn resolve_slot(&self, slot_name: &str) -> SlotFuture {
+      self.calls.fetch_add(1, Ordering::SeqCst);
+      match slot_name {
+        "matched" => Box::pin(async { Ok(Some("<b>MATCHED</b>".to_owned())) }),
+        "outer" => Box::pin(async { Ok(None) }),
+        "inner" => Box::pin(async { Ok(Some("<em>INNER_RESOLVED</em>".to_owned())) }),
+        other => panic!("unexpected resolve_slot call for unmatched slot `{other}`"),
+      }
+    }
+  }
+
+  let calls = Arc::new(AtomicUsize::new(0));
+  let resolver = TemplateSlotResolverService::new(Arc::new(SelectiveResolver { calls: Arc::clone(&calls) }));
+  let mut ctx = RenderContext::new().with_options(no_nonce_opts()).with_slot_resolver(resolver);
+  ctx.options.max_suspense_boundaries = Some(4);
+
+  // 1. Sync render_to_string succeeds on unmatched named slot even though another provider is active.
+  let unmatched_tpl = compile(r#"<section><slot name="unmatched"><span>sync-fallback</span></slot></section>"#);
+  assert_eq!(render_to_string(&unmatched_tpl, &HashMap::new(), &ctx).unwrap(), "<section><span>sync-fallback</span></section>");
+  assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+  // 2. 300-item streaming loop with unmatched named slots does not exhaust max_suspense_boundaries (4).
+  let loop_tpl = compile(r#"<ul>{#each items as x}<li><slot name="unmatched">{x}</slot></li>{/each}</ul>"#);
+  let items = props([("items", TemplateValue::List((0..300).map(TemplateValue::Int).collect()))]);
+  let streamed_loop = collect_stream(render_stream(&loop_tpl, &items, &ctx).unwrap()).await;
+  assert!(streamed_loop.starts_with("<ul><li>0</li>") && streamed_loop.ends_with("<li>299</li></ul>"));
+  assert_eq!(calls.load(Ordering::SeqCst), 0);
+  assert_eq!(render_to_string(&loop_tpl, &items, &ctx).unwrap(), streamed_loop);
+
+  // 3. Nested named slot inside fallback content resolves cleanly when outer returns Ok(None).
+  let nested_tpl = compile(r#"<article><slot name="outer"><div><slot name="inner">inner-fb</slot></div></slot></article>"#);
+  let async_nested = render_to_string_async(&nested_tpl, &HashMap::new(), &ctx).await.unwrap();
+  assert_eq!(async_nested, "<article><div><em>INNER_RESOLVED</em></div></article>");
+  let mut in_order_ctx = ctx.clone();
+  in_order_ctx.options.streaming_mode = cordis_ssr::StreamingMode::InOrder;
+  let stream_nested = collect_stream(render_stream(&nested_tpl, &HashMap::new(), &in_order_ctx).unwrap()).await;
+  assert_eq!(stream_nested, "<article><div><em>INNER_RESOLVED</em></div></article>");
+  let ooo_nested = collect_stream(render_stream(&nested_tpl, &HashMap::new(), &ctx).unwrap()).await;
+  assert!(ooo_nested.contains("inner-fb") && ooo_nested.contains("<em>INNER_RESOLVED</em>"), "unexpected OOO nested output: {ooo_nested}");
+
+  // 4. Nested named slot inside error fallback resolves when outer async_slot fails in ErrorMode::Fallback.
+  let mut err_ctx = RenderContext::new()
+    .with_options(no_nonce_opts().with_error_mode(cordis_ssr::ErrorMode::Fallback).with_streaming_mode(cordis_ssr::StreamingMode::InOrder))
+    .with_async_slot("outer", || async { Err(TemplateError::Render("outer boom".into())) })
+    .with_async_slot("inner", || async { Ok("<i>RECOVERED</i>".into()) });
+  assert_eq!(render_to_string_async(&nested_tpl, &HashMap::new(), &err_ctx).await.unwrap(), "<article><div><i>RECOVERED</i></div></article>");
+  assert_eq!(collect_stream(render_stream(&nested_tpl, &HashMap::new(), &err_ctx).unwrap()).await, "<article><div><i>RECOVERED</i></div></article>");
+  err_ctx.options.error_mode = cordis_ssr::ErrorMode::Strict;
+  assert!(render_to_string_async(&nested_tpl, &HashMap::new(), &err_ctx).await.is_err());
+}
+
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn mounted_routes_resolve_late_bound_head_and_slot_resolver_dynamically() {
+  use crate::{inject_bytes, inject_stream, start_server_with_templates};
+  use cordis_ssr::{RenderHead, h};
+  use cordis_template::{SERVICE_TEMPLATE_SLOT_RESOLVER, SlotFuture, TemplateSlotResolver, TemplateSlotResolverService, mount_template_route, mount_template_stream_route};
+
+  struct LateResolver(&'static str);
+  impl TemplateSlotResolver for LateResolver {
+    fn has_providers(&self) -> bool {
+      true
+    }
+    fn has_provider_for(&self, slot_name: &str) -> bool {
+      slot_name == "banner"
+    }
+    fn resolve_slot(&self, slot_name: &str) -> SlotFuture {
+      let val = self.0;
+      let hit = slot_name == "banner";
+      Box::pin(async move { Ok(hit.then(|| format!("<b>{val}</b>"))) })
+    }
+  }
+
+  let (ctx, server, svc) = start_server_with_templates(None).await;
+  svc.register_template("doc.cordis", r#"<!doctype html><html><head><title>T</title></head><body><slot name="banner">fallback</slot></body></html>"#).unwrap();
+  mount_template_route(&ctx, "/buf", "doc.cordis", |_| HashMap::new()).unwrap();
+  mount_template_stream_route(&ctx, "/stream", "doc.cordis", |_| HashMap::new()).unwrap();
+
+  // Before late registration: no head injection, fallback slot rendered.
+  let (st1, _, b1) = inject_bytes(&server, "/buf").await;
+  let (sts1, _, bs1) = inject_stream(&server, "/stream").await;
+  assert_eq!(
+    (st1, b1.as_str(), sts1, bs1.as_str()),
+    (200, "<!doctype html><html><head><title>T</title></head><body>fallback</body></html>", 200, "<!doctype html><html><head><title>T</title></head><body>fallback</body></html>")
+  );
+
+  // Late-register RenderHead and TemplateSlotResolverService AFTER mount.
+  let mut head = RenderHead::new();
+  head.register_fn(|_| vec![h("meta").attr("name", "late").attr("content", "yes")]);
+  let _hp = ctx.provide_named("std:ssr", Arc::new(head)).unwrap();
+  let _rp = ctx.provide_named(SERVICE_TEMPLATE_SLOT_RESOLVER, Arc::new(TemplateSlotResolverService::new(Arc::new(LateResolver("LATE_SLOT"))))).unwrap();
+
+  let (st2, _, b2) = inject_bytes(&server, "/buf").await;
+  let (sts2, _, bs2) = inject_stream(&server, "/stream").await;
+  assert_eq!(st2, 200);
+  assert_eq!(sts2, 200);
+  assert!(b2.contains(r#"<meta name="late" content="yes"></head>"#) && b2.contains("<body><b>LATE_SLOT</b></body>"), "buf: {b2}");
+  assert!(bs2.contains(r#"<meta name="late" content="yes"></head>"#) && bs2.contains("<b>LATE_SLOT</b>"), "stream: {bs2}");
+
+  // Context-first precedence over TemplateService::set_slot_resolver.
+  svc.set_slot_resolver(Some(TemplateSlotResolverService::new(Arc::new(LateResolver("BOUND_SLOT")))));
+  let (_, _, b3) = inject_bytes(&server, "/buf").await;
+  assert!(b3.contains("<b>LATE_SLOT</b>"), "context resolver must take precedence over bound resolver: {b3}");
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn native_ssr_head_hoisting_html5_markers_attrs_response_meta_link_headers_and_partials() {
+  use crate::{extract_csp_nonce, inject_bytes, inject_stream, start_server_with_templates};
+  use cordis_ssr::{RenderHead, RenderOptions, body_attrs, h, html_attrs};
+  use cordis_template::{SERVICE_TEMPLATE_SLOT_RESOLVER, SlotFuture, TemplateConfig, TemplateSlotResolver, TemplateSlotResolverService, mount_template_route, mount_template_stream_route};
+
+  // Resolver explicitly reporting has_head_hooks() == Some(false) must NOT suppress native Rust RenderHead.
+  struct ZeroWasmHeadResolver;
+  impl TemplateSlotResolver for ZeroWasmHeadResolver {
+    fn has_providers(&self) -> bool {
+      false
+    }
+    fn has_head_hooks(&self) -> Option<bool> {
+      Some(false)
+    }
+    fn resolve_slot(&self, _slot_name: &str) -> SlotFuture {
+      Box::pin(async { Ok(None) })
+    }
+  }
+
+  let cfg = TemplateConfig { render_options: RenderOptions::default().with_emit_link_headers(true), ..Default::default() };
+  let (ctx, server, svc) = start_server_with_templates(Some(cfg)).await;
+  let mut head = RenderHead::new();
+  head.register_fn(|page| {
+    page.response.set_status(201);
+    page.response.insert_header("x-head-hook", "applied");
+    vec![
+      h("meta").attr("name", "injected").attr("content", page.path.clone()),
+      h("link").attr("rel", "preload").attr("href", "/app.css").attr("as", "style"),
+      h("script").text("window.__init=1"),
+      html_attrs().attr("data-theme", "dark"),
+      body_attrs().attr("class", "extra"),
+    ]
+  });
+  let _hp = ctx.provide_named("std:ssr", Arc::new(head)).unwrap();
+  let _rp = ctx.provide_named(SERVICE_TEMPLATE_SLOT_RESOLVER, Arc::new(TemplateSlotResolverService::new(Arc::new(ZeroWasmHeadResolver)))).unwrap();
+
+  let tricky_doc = concat!(
+    "<!doctype html><html lang=\"en\"><head>", "<!-- </head> -->", "<script>const s = \"</head>\";</script>", "<style>/* </head> */</style>", "<meta name=\"trap\" content=\"</head>\">",
+    "<title>Tricky</title>", "</head >", "<body class=\"base\"><main>ok</main></body></html>"
+  );
+  svc.register_template("tricky.cordis", tricky_doc).unwrap();
+  svc.register_template("partial.cordis", "<div class=\"frag\">hello</div>").unwrap();
+  mount_template_route(&ctx, "/tricky-buf", "tricky.cordis", |_| HashMap::new()).unwrap();
+  mount_template_stream_route(&ctx, "/tricky-stream", "tricky.cordis", |_| HashMap::new()).unwrap();
+  mount_template_route(&ctx, "/partial-buf", "partial.cordis", |_| HashMap::new()).unwrap();
+  mount_template_stream_route(&ctx, "/partial-stream", "partial.cordis", |_| HashMap::new()).unwrap();
+
+  for (path, is_stream) in [("/tricky-buf", false), ("/tricky-stream", true)] {
+    let (st, hdrs, body) = if is_stream { inject_stream(&server, path).await } else { inject_bytes(&server, path).await };
+    assert_eq!((st, hdrs.get("x-head-hook")), (201, Some("applied")), "route {path}");
+    assert!(hdrs.get("link").is_some_and(|l| l.contains("</app.css>; rel=preload; as=style")), "missing Link header on {path}: {:?}", hdrs.get("link"));
+    let nonce = extract_csp_nonce(hdrs.get("content-security-policy").unwrap());
+    let injected_meta = format!(r#"<meta name="injected" content="{path}">"#);
+    let real_close = body.find("</head >").expect("real </head > preserved");
+    let meta_pos = body.find(&injected_meta).expect("injected meta present");
+    let trap_pos = body.find("<title>Tricky</title>").expect("title present");
+    assert!(meta_pos > trap_pos && meta_pos < real_close, "head must be spliced before real </head > on {path}: {body}");
+    assert!(body.contains(r#"<html lang="en" data-theme="dark">"#), "HtmlAttrs not merged on {path}: {body}");
+    assert!(body.contains(r#"<body class="base extra">"#), "BodyAttrs not merged on {path}: {body}");
+    assert!(body.contains(&format!(r#"<script nonce="{nonce}">window.__init=1</script>"#)), "CSP nonce not applied to head script on {path}: {body}");
+  }
+
+  // Partial fragments with non-empty head hooks remain unwrapped (no <!doctype html> / <html> / <body>).
+  for (path, is_stream) in [("/partial-buf", false), ("/partial-stream", true)] {
+    let (st, _, body) = if is_stream { inject_stream(&server, path).await } else { inject_bytes(&server, path).await };
+    assert_eq!(st, 201);
+    assert!(!body.contains("<!doctype") && !body.contains("<html") && !body.contains("<body") && body.ends_with("<div class=\"frag\">hello</div>"), "partial wrapped on {path}: {body}");
+  }
+  ctx.fiber().dispose().await.unwrap();
+
+  // Partial fragments with an empty RenderHead (0 hooks) are returned completely unchanged.
+  let (ctx2, server2, svc2) = start_server_with_templates(None).await;
+  let _hp2 = ctx2.provide_named("std:ssr", Arc::new(RenderHead::new())).unwrap();
+  svc2.register_template("partial.cordis", "<div class=\"frag\">bare</div>").unwrap();
+  mount_template_route(&ctx2, "/bare-buf", "partial.cordis", |_| HashMap::new()).unwrap();
+  mount_template_stream_route(&ctx2, "/bare-stream", "partial.cordis", |_| HashMap::new()).unwrap();
+  assert_eq!(inject_bytes(&server2, "/bare-buf").await.2, "<div class=\"frag\">bare</div>");
+  assert_eq!(inject_stream(&server2, "/bare-stream").await.2, "<div class=\"frag\">bare</div>");
+  ctx2.fiber().dispose().await.unwrap();
+}
+
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn buffered_async_slot_offloads_eval_root_to_spawn_blocking() {
+  use crate::{inject_bytes, start_server_with_templates};
+  use cordis_template::mount_template_route;
+  use std::sync::Mutex;
+
+  let (ctx, server, svc) = start_server_with_templates(None).await;
+  let caller_tid = std::thread::current().id();
+  let eval_tid: Arc<Mutex<Option<std::thread::ThreadId>>> = Arc::new(Mutex::new(None));
+  let eval_tid_cb = Arc::clone(&eval_tid);
+  svc.register_host_fn("record_tid", move |_| {
+    *eval_tid_cb.lock().unwrap() = Some(std::thread::current().id());
+    Ok(TemplateValue::String("ok".into()))
+  });
+  svc.register_async_slot("slot_a", || async { Ok("<span>async</span>".into()) });
+  svc.register_template("offload.cordis", r#"<div>{record_tid()}:<slot name="slot_a">fb</slot></div>"#).unwrap();
+  mount_template_route(&ctx, "/offload", "offload.cordis", |_| HashMap::new()).unwrap();
+
+  let (st, _, body) = inject_bytes(&server, "/offload").await;
+  assert_eq!((st, body.as_str()), (200, "<div>ok:<span>async</span></div>"));
+  let ran_on = eval_tid.lock().unwrap().expect("host fn must have executed");
+  assert_ne!(ran_on, caller_tid, "eval_async_segments must run on spawn_blocking, not the async worker thread");
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[cfg(feature = "server")]
+#[tokio::test(start_paused = true)]
+async fn mounted_routes_share_single_unified_render_timeout_deadline_across_phases() {
+  use crate::{inject_bytes, start_server_with_templates};
+  use cordis_ssr::{ErrorMode, RenderHead, RenderOptions, h};
+  use cordis_template::{TemplateConfig, mount_template_route};
+
+  let cfg = TemplateConfig {
+    render_options: RenderOptions::default().with_render_timeout(Some(Duration::from_millis(50))).with_boundary_timeout(None).with_error_mode(ErrorMode::Strict),
+    ..Default::default()
+  };
+  let (ctx, server, svc) = start_server_with_templates(Some(cfg)).await;
+  let mut head = RenderHead::new();
+  head.register_async_fn(|_| async {
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    vec![h("meta").attr("name", "late").attr("content", "1")]
+  });
+  let _hp = ctx.provide_named("std:ssr", Arc::new(head)).unwrap();
+  svc.register_async_slot("slow", || async {
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    Ok("<p>done</p>".into())
+  });
+  svc.register_template("two_phase.cordis", r#"<!doctype html><html><head></head><body><slot name="slow">fb</slot></body></html>"#).unwrap();
+  mount_template_route(&ctx, "/two-phase", "two_phase.cordis", |_| HashMap::new()).unwrap();
+
+  // Phase 1 (async slot = 35ms) + Phase 2 (async head = 35ms) = 70ms > 50ms unified deadline -> must time out with 500!
+  let mut fut = Box::pin(inject_bytes(&server, "/two-phase"));
+  tokio::select! { biased; _ = &mut fut => panic!("expected pending before 50ms"), _ = tokio::time::sleep(Duration::from_millis(49)) => {} }
+  tokio::time::advance(Duration::from_millis(5)).await;
+  let (st, _, _) = tokio::time::timeout(Duration::from_secs(1), fut).await.unwrap();
+  assert_eq!(st, 500, "combined phases exceeding 1x render_timeout must fail with 500");
   ctx.fiber().dispose().await.unwrap();
 }
