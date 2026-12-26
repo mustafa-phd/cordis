@@ -3438,3 +3438,159 @@ async fn wasi_http_outbound_connect_and_first_byte_timeout_budgeting() {
   f2.dispose().await.expect("dispose f2");
   server_task.await.expect("server join");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_http_pre_handle_request_body_buffering_overflow_and_streaming() {
+  async fn spawn_body_echo_server(max_conns: usize) -> (String, tokio::task::JoinHandle<()>) {
+    spawn_tcp_server(max_conns, move |_, mut sock| async move {
+      let (raw, header_end) = read_http_headers(&mut sock).await;
+      let head = String::from_utf8_lossy(&raw[..header_end]).to_ascii_lowercase();
+      let mut body = raw[header_end..].to_vec();
+      let mut buf = [0u8; 4096];
+      let decoded = if head.contains("transfer-encoding: chunked") {
+        while !body.windows(5).any(|w| w == b"0\r\n\r\n") {
+          let n = sock.read(&mut buf).await.expect("read chunked body");
+          if n == 0 {
+            break;
+          }
+          body.extend_from_slice(&buf[..n]);
+        }
+        let mut out = Vec::new();
+        let mut cur = body.as_slice();
+        while let Some(pos) = cur.windows(2).position(|w| w == b"\r\n") {
+          let sz = usize::from_str_radix(std::str::from_utf8(&cur[..pos]).expect("hex").trim(), 16).expect("hex size");
+          cur = &cur[pos + 2..];
+          if sz == 0 {
+            break;
+          }
+          out.extend_from_slice(&cur[..sz]);
+          cur = &cur[sz + 2..];
+        }
+        out
+      } else {
+        let cl = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+        while body.len() < cl {
+          let n = sock.read(&mut buf).await.expect("read body");
+          if n == 0 {
+            break;
+          }
+          body.extend_from_slice(&buf[..n]);
+        }
+        body.truncate(cl);
+        body
+      };
+      let resp_head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", decoded.len());
+      sock.write_all(resp_head.as_bytes()).await.expect("write resp head");
+      sock.write_all(&decoded).await.expect("write resp body");
+    })
+    .await
+  }
+
+  fn build_chunked_post_wasm(authority: &str, path: &str, pre_chunks: u32, post_chunks: u32) -> Vec<u8> {
+    let chunks_data: String = (0..12).map(|i| format!("chunk{i:02}!")).collect();
+    let data = format!(r#"(data (i32.const 1024) "{authority}") (data (i32.const 1280) "{path}") (data (i32.const 1536) "{chunks_data}")"#);
+    let mut imports = OUTBOUND_FORWARD_IMPORTS.to_vec();
+    imports.extend(["out-req-set-method", "out-req-body"]);
+    let pre_loop = if pre_chunks > 0 {
+      format!(
+        r#"(loop $pre
+          (call $stream-write (local.get $req_stream) (i32.add (i32.const 1536) (i32.mul (local.get $i) (i32.const 8))) (i32.const 8) (i32.const 2048))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $pre (i32.lt_u (local.get $i) (i32.const {pre_chunks}))))"#
+      )
+    } else {
+      String::new()
+    };
+    let handle_and_finish = if post_chunks == 0 {
+      r#"(call $stream-drop (local.get $req_stream))
+        (call $body-finish (local.get $req_body) (i32.const 0) (i32.const 0) (i32.const 2048))
+        (if (i32.ne (i32.load8_u (i32.const 2048)) (i32.const 0))
+          (then (call $outparam-set (local.get $out) (i32.const 1) (i32.load8_u (i32.const 2056)) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)) (return)))
+        (call $oh-handle (local.get $oreq) (i32.const 0) (i32.const 0) (i32.const 2048))
+        (if (i32.ne (i32.load8_u (i32.const 2048)) (i32.const 0))
+          (then (call $outparam-set (local.get $out) (i32.const 1) (i32.load8_u (i32.const 2056)) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)) (return)))
+        (local.set $fut (i32.load (i32.const 2056)))"#
+        .to_owned()
+    } else {
+      let total = pre_chunks + post_chunks;
+      format!(
+        r#"(call $oh-handle (local.get $oreq) (i32.const 0) (i32.const 0) (i32.const 2048))
+        (if (i32.ne (i32.load8_u (i32.const 2048)) (i32.const 0))
+          (then (call $outparam-set (local.get $out) (i32.const 1) (i32.load8_u (i32.const 2056)) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)) (return)))
+        (local.set $fut (i32.load (i32.const 2056)))
+        (loop $post
+          (call $stream-write (local.get $req_stream) (i32.add (i32.const 1536) (i32.mul (local.get $i) (i32.const 8))) (i32.const 8) (i32.const 2048))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $post (i32.lt_u (local.get $i) (i32.const {total}))))
+        (call $stream-drop (local.get $req_stream))
+        (call $body-finish (local.get $req_body) (i32.const 0) (i32.const 0) (i32.const 2048))
+        (if (i32.ne (i32.load8_u (i32.const 2048)) (i32.const 0))
+          (then (call $outparam-set (local.get $out) (i32.const 1) (i32.load8_u (i32.const 2056)) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)) (return)))"#
+      )
+    };
+    let body = format!(
+      r#"(local $i i32) (local $oreq i32) (local $req_body i32) (local $req_stream i32) (local $fut i32) (local $poll i32) (local $iresp i32) (local $status i32)
+        (local $ibody i32) (local $istream i32) (local $chunk_ptr i32) (local $chunk_len i32) (local $resp i32) (local $obody i32) (local $ostream i32)
+        (local.set $oreq (call $out-req-new (call $fields-new)))
+        (drop (call $out-req-set-method (local.get $oreq) (i32.const 2) (i32.const 0) (i32.const 0)))
+        (drop (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
+        (drop (call $out-req-set-authority (local.get $oreq) (i32.const 1) (i32.const 1024) (i32.const {auth_len})))
+        (drop (call $out-req-set-path (local.get $oreq) (i32.const 1) (i32.const 1280) (i32.const {path_len})))
+        (call $out-req-body (local.get $oreq) (i32.const 2048)) (local.set $req_body (i32.load (i32.const 2052)))
+        (call $body-write (local.get $req_body) (i32.const 2048)) (local.set $req_stream (i32.load (i32.const 2052)))
+        {pre_loop}
+        {handle_and_finish}
+        (local.set $poll (call $fut-sub (local.get $fut))) (call $poll-block (local.get $poll)) (call $poll-drop (local.get $poll))
+        (call $fut-get (local.get $fut) (i32.const 2048))
+        (if (i32.ne (i32.load8_u (i32.const 2064)) (i32.const 0))
+          (then (call $outparam-set (local.get $out) (i32.const 1) (i32.load8_u (i32.const 2072)) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)) (return)))
+        {FORWARD_UPSTREAM_BODY_WAT}"#,
+      auth_len = authority.len(),
+      path_len = path.len(),
+    );
+    compile_wasi_http_component("chunked-post", WasiHttpWatSpec { pages: 2, bump_start: 8192, outgoing_handler: true, data: &data, imports: &imports, body: &body, ..Default::default() })
+  }
+
+  let ctx = Context::new();
+  let (authority, server_task) = spawn_body_echo_server(3).await;
+  let expected_10: Vec<u8> = (0..10).flat_map(|i| format!("chunk{i:02}!").into_bytes()).collect();
+  let expected_12: Vec<u8> = (0..12).flat_map(|i| format!("chunk{i:02}!").into_bytes()).collect();
+
+  // 1. Pre-handle > 8 chunks (10 chunks = 80 bytes, exact max_payload_bytes boundary) finishes and delivers full body without deadlocking.
+  let exact_loader = outbound_loader(WasmResourceLimits { max_payload_bytes: 80, ..Default::default() }, [format!("http://{authority}")]);
+  let (f_pre, h_pre) = mount_loaded(&ctx, &exact_loader, "pre-handle-10", build_chunked_post_wasm(&authority, "/pre", 10, 0)).await.expect("mount pre-handle-10");
+  let pre_resp = tokio::time::timeout(Duration::from_secs(5), h_pre.handle_wasi_http_request(wasi_get_request("localhost", "/")))
+    .await
+    .expect("pre-handle > 8 chunks must not deadlock")
+    .expect("pre-handle 10 chunks should succeed");
+  assert_eq!((pre_resp.status, pre_resp.body.as_slice()), (200, expected_10.as_slice()));
+  f_pre.dispose().await.expect("dispose pre");
+
+  // 2. Pre-handle overflow (> max_payload_bytes) returns ErrorCode::HttpRequestBodySize.
+  let small_loader = outbound_loader(WasmResourceLimits { max_payload_bytes: 64, ..Default::default() }, [format!("http://{authority}")]);
+  let (f_ovf, h_ovf) = mount_loaded(&ctx, &small_loader, "pre-handle-overflow", build_chunked_post_wasm(&authority, "/ovf", 10, 0)).await.expect("mount pre-handle-overflow");
+  let ovf_err = tokio::time::timeout(Duration::from_secs(5), h_ovf.handle_wasi_http_request(wasi_get_request("localhost", "/"))).await.expect("pre-handle overflow must not deadlock").unwrap_err();
+  assert!(ovf_err.to_string().contains("HttpRequestBodySize"), "expected HttpRequestBodySize error, got: {ovf_err}");
+  f_ovf.dispose().await.expect("dispose ovf");
+
+  // 3. Hybrid pre-handle (6 chunks > 4) + post-handle (6 chunks) streaming delivers all 12 chunks in exact order.
+  let stream_loader = outbound_loader(WasmResourceLimits { max_payload_bytes: 256, ..Default::default() }, [format!("http://{authority}")]);
+  let (f_hyb, h_hyb) = mount_loaded(&ctx, &stream_loader, "hybrid-stream", build_chunked_post_wasm(&authority, "/hybrid", 6, 6)).await.expect("mount hybrid");
+  let hyb_resp = tokio::time::timeout(Duration::from_secs(5), h_hyb.handle_wasi_http_request(wasi_get_request("localhost", "/")))
+    .await
+    .expect("hybrid pre+post-handle streaming must not deadlock")
+    .expect("hybrid streaming should succeed");
+  assert_eq!((hyb_resp.status, hyb_resp.body.as_slice()), (200, expected_12.as_slice()));
+  f_hyb.dispose().await.expect("dispose hybrid");
+
+  // 4. Pure post-handle streaming (0 pre-handle chunks, 10 post-handle chunks) still works.
+  let (f_post, h_post) = mount_loaded(&ctx, &stream_loader, "post-handle-stream", build_chunked_post_wasm(&authority, "/post", 0, 10)).await.expect("mount post-handle");
+  let post_resp = tokio::time::timeout(Duration::from_secs(5), h_post.handle_wasi_http_request(wasi_get_request("localhost", "/")))
+    .await
+    .expect("pure post-handle streaming must not deadlock")
+    .expect("pure post-handle streaming should succeed");
+  assert_eq!((post_resp.status, post_resp.body.as_slice()), (200, expected_10.as_slice()));
+  f_post.dispose().await.expect("dispose post");
+
+  server_task.await.expect("echo server join");
+}
