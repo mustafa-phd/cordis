@@ -19,7 +19,7 @@ use crate::error::{SourceSpan, TemplateError, VmErrorKind};
 use crate::ir::{CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, DEFAULT_MAX_SOURCE_BYTES, HostEntry, HostRegistry, VmLimits};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::render::TemplateStreamOps;
-use crate::render::{EvalCtx, RenderContext, ScopedComponents, ScopedComponentsOps, TemplateStream, eval_to_string, render_stream};
+use crate::render::{EvalCtx, EvalScope, RenderContext, ScopedComponents, ScopedComponentsOps, TemplateStream, eval_to_string, render_stream};
 
 pub const TEMPLATE_SERVICE_NAME: &str = "std:template";
 pub const DEFAULT_MAX_CONCURRENT_RENDERS: usize = 32;
@@ -145,9 +145,28 @@ impl TryFrom<TemplateConfigRaw> for TemplateConfig {
 pub fn config_schema() -> &'static cordis_spec::SchemaType {
   use cordis_spec::SchemaType;
   static SCHEMA: std::sync::LazyLock<SchemaType> = std::sync::LazyLock::new(|| {
-    let u1 = || SchemaType::Integer { min: Some(1), max: None, exclusive_min: None, exclusive_max: None };
-    let u0 = SchemaType::Integer { min: Some(0), max: None, exclusive_min: None, exclusive_max: None };
-    let mut b = SchemaType::object();
+    let u1 = || SchemaType::integer_range(Some(1), None);
+    let u0 = || SchemaType::integer_range(Some(0), None);
+    let en = |vs: &[&str]| SchemaType::one_of(vs.iter().copied());
+    let render_options_schema = SchemaType::object()
+      .field("nonce_policy", en(&["per_request", "per-request", "perrequest", "disabled", "none"]), false)
+      .with_description("CSP nonce policy for rendered responses")
+      .field("error_mode", en(&["fallback", "strict"]), false)
+      .with_description("Error handling mode for template rendering")
+      .field("streaming_mode", en(&["out_of_order", "out-of-order", "outoforder", "in_order", "in-order", "inorder"]), false)
+      .with_description("Streaming suspense flush order")
+      .field("boundary_timeout_ms", u0(), false)
+      .with_description("Suspense boundary timeout in milliseconds (0 disables)")
+      .field("render_timeout_ms", u0(), false)
+      .with_description("Overall render timeout in milliseconds (0 disables)")
+      .field("max_output_bytes", u1(), false)
+      .with_description("Maximum rendered HTML output size in bytes")
+      .field("max_suspense_boundaries", u1(), false)
+      .with_description("Maximum suspense boundaries per render")
+      .field("emit_link_headers", SchemaType::Boolean, false)
+      .with_description("Emit HTTP Link preload headers for rendered assets")
+      .build();
+    let mut b = SchemaType::object().field("render_options", render_options_schema, false).with_description("SSR rendering options");
     for (k, d) in [
       ("max_fuel", "Maximum VM execution fuel per render"),
       ("max_depth", "Maximum template nesting/call depth"),
@@ -160,7 +179,7 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
     ] {
       b = b.field(k, u1(), false).with_description(d);
     }
-    b.field("render_permit_timeout_ms", u0, false).with_description("Maximum wait time in milliseconds for a render permit (0 fails fast)").build()
+    b.field("render_permit_timeout_ms", u0(), false).with_description("Maximum wait time in milliseconds for a render permit (0 fails fast)").build()
   });
   &SCHEMA
 }
@@ -319,12 +338,13 @@ impl TemplateService {
     static EMPTY_HOSTS: std::sync::LazyLock<HostRegistry> = std::sync::LazyLock::new(HostRegistry::new);
     let root_children = (!entry.root_children().is_empty()).then_some(entry.root_children());
     let graph = entry.graph();
+    let scope = EvalScope { scoped_components: Some(graph.scoped()), root_children, cancel };
     if entry.has_host_call() {
       let hosts = self.hosts.load();
-      let ctx = EvalCtx::new(graph.components(), &hosts, limits, DEFAULT_MAX_COMPONENT_DEPTH, Some(graph.scoped()), root_children, cancel);
+      let ctx = EvalCtx::new(graph.components(), &hosts, limits, DEFAULT_MAX_COMPONENT_DEPTH, scope);
       eval_to_string(entry.tpl(), props, ctx)
     } else {
-      let ctx = EvalCtx::new(graph.components(), &EMPTY_HOSTS, limits, DEFAULT_MAX_COMPONENT_DEPTH, Some(graph.scoped()), root_children, cancel);
+      let ctx = EvalCtx::new(graph.components(), &EMPTY_HOSTS, limits, DEFAULT_MAX_COMPONENT_DEPTH, scope);
       eval_to_string(entry.tpl(), props, ctx)
     }
   }

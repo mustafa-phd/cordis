@@ -809,6 +809,13 @@ impl<'a> SlotScope<'a> {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct EvalScope<'a> {
+  pub(crate) scoped_components: Option<&'a ScopedComponents>,
+  pub(crate) root_children: Option<&'a [ResolvedChildSlot]>,
+  pub(crate) cancel: Option<&'a Arc<AtomicBool>>,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct EvalCtx<'a> {
   components: &'a ComponentLibrary,
   hosts: &'a HostRegistry,
@@ -820,12 +827,8 @@ pub(crate) struct EvalCtx<'a> {
   cancel: Option<&'a Arc<AtomicBool>>,
 }
 impl<'a> EvalCtx<'a> {
-  #[allow(clippy::too_many_arguments)]
-  pub(crate) fn new(
-    components: &'a ComponentLibrary, hosts: &'a HostRegistry, limits: VmLimits, max_component_depth: usize, scoped_components: Option<&'a ScopedComponents>,
-    root_children: Option<&'a [ResolvedChildSlot]>, cancel: Option<&'a Arc<AtomicBool>>,
-  ) -> Self {
-    Self { components, hosts, limits, max_component_depth, async_slots: None, scoped_components, root_children, cancel }
+  pub(crate) fn new(components: &'a ComponentLibrary, hosts: &'a HostRegistry, limits: VmLimits, max_component_depth: usize, scope: EvalScope<'a>) -> Self {
+    Self { components, hosts, limits, max_component_depth, async_slots: None, scoped_components: scope.scoped_components, root_children: scope.root_children, cancel: scope.cancel }
   }
   fn from_render_context(ctx: &'a RenderContext) -> Self {
     Self {
@@ -1368,7 +1371,7 @@ impl Eval<'_> {
             let val = self.resolve_fast_prop_arg(prog, v, env, slot_slice)?;
             self.eval_child(child, child_path, Props::Single(k, val.as_ref()), slot_scope.as_ref(), out)?;
           } else {
-            self.exec_component_multi_props(prog, comp_props, env, slot_slice, child, child_path, slot_scope.as_ref(), out)?;
+            self.exec_component_multi_props(PropEvalCtx { prog, env, slot_slice }, comp_props, ChildTarget { tpl: child, path: child_path }, slot_scope.as_ref(), out)?;
           }
         }
       }
@@ -1420,19 +1423,30 @@ impl Eval<'_> {
       FastPropArg::Expr { prog_idx, span } => Ok(eval_expr_prog(prog, *prog_idx, env, self.ctx.hosts, self.budget, prog.span(*span), false)?.into_cow()),
     }
   }
-  #[allow(clippy::too_many_arguments)]
   fn exec_component_multi_props(
-    &mut self, prog: &ExecProgram, props: &[(u32, u32, FastPropArg)], env: &EvalEnv<'_, '_>, slot_slice: &[SlotVal<'_>], child: &CompiledTemplate, child_path: Option<&Path>,
-    slot_scope: Option<&SlotScope<'_>>, out: &mut OutputBuf<'_>,
+    &mut self, eval_ctx: PropEvalCtx<'_, '_>, props: &[(u32, u32, FastPropArg)], target: ChildTarget<'_>, slot_scope: Option<&SlotScope<'_>>, out: &mut OutputBuf<'_>,
   ) -> Result<(), TemplateError> {
     let mut cp: InlineMap<&str, Cow<'_, TemplateValue>> = InlineMap::new();
     for (ko, kl, v) in props {
-      let k = prog.pool_str(*ko, *kl);
-      let val = self.resolve_fast_prop_arg(prog, v, env, slot_slice)?;
+      let k = eval_ctx.prog.pool_str(*ko, *kl);
+      let val = self.resolve_fast_prop_arg(eval_ctx.prog, v, eval_ctx.env, eval_ctx.slot_slice)?;
       cp.insert(k, val);
     }
-    self.eval_child(child, child_path, Props::Inline(&cp), slot_scope, out)
+    self.eval_child(target.tpl, target.path, Props::Inline(&cp), slot_scope, out)
   }
+}
+
+#[derive(Clone, Copy)]
+struct PropEvalCtx<'a, 'e> {
+  prog: &'a ExecProgram,
+  env: &'e EvalEnv<'a, 'e>,
+  slot_slice: &'e [SlotVal<'e>],
+}
+
+#[derive(Clone, Copy)]
+struct ChildTarget<'a> {
+  tpl: &'a CompiledTemplate,
+  path: Option<&'a Path>,
 }
 
 #[inline]

@@ -1837,3 +1837,151 @@ fn scoped_components_delta_patch_compaction_across_many_reloads() {
   assert_eq!(cordis_template::render_to_string(&tpl0, &HashMap::new(), &rc_before).unwrap(), "<p>p0-v1</p>");
   assert_eq!(cordis_template::render_to_string(&tpl0, &HashMap::new(), &rc_after).unwrap(), "<p>p0-v1</p>");
 }
+
+#[test]
+fn config_schema_validates_render_options_and_limits_in_sync_with_template_config() {
+  use cordis_spec::{ConfigObject, ConfigValue};
+  use cordis_ssr::{ErrorMode, NoncePolicy, StreamingMode};
+  use serde_json::json;
+
+  fn to_config_value(v: &serde_json::Value) -> ConfigValue {
+    match v {
+      serde_json::Value::Null => ConfigValue::Null,
+      serde_json::Value::Bool(b) => ConfigValue::Bool(*b),
+      serde_json::Value::Number(n) => n.as_i64().map(ConfigValue::Int).unwrap_or_else(|| ConfigValue::Float(n.as_f64().unwrap())),
+      serde_json::Value::String(s) => ConfigValue::String(s.clone()),
+      serde_json::Value::Array(arr) => ConfigValue::Array(arr.iter().map(to_config_value).collect()),
+      serde_json::Value::Object(map) => {
+        let mut obj = ConfigObject::with_capacity(map.len());
+        for (k, val) in map {
+          obj.insert(k.clone(), to_config_value(val));
+        }
+        ConfigValue::Object(obj)
+      }
+    }
+  }
+
+  let schema = cordis_template::config_schema();
+  let validate = |v: &serde_json::Value| schema.validate(&to_config_value(v));
+
+  // Empty config is valid
+  let empty = json!({});
+  validate(&empty).unwrap();
+  let _empty_cfg: TemplateConfig = serde_json::from_value(empty).unwrap();
+
+  // Full valid config with all limit fields and all 8 render_options subfields
+  let full = json!({
+    "max_fuel": 50_000,
+    "max_depth": 16,
+    "max_loop_iterations": 1_000,
+    "max_allocations": 2_048,
+    "max_artifacts": 128,
+    "max_source_bytes": 65_536,
+    "max_scoped_per_shard": 32,
+    "max_concurrent_renders": 8,
+    "render_permit_timeout_ms": 0,
+    "render_options": {
+      "nonce_policy": "disabled",
+      "error_mode": "strict",
+      "streaming_mode": "in_order",
+      "boundary_timeout_ms": 250,
+      "render_timeout_ms": 1_500,
+      "max_output_bytes": 1_048_576,
+      "max_suspense_boundaries": 16,
+      "emit_link_headers": true
+    }
+  });
+  validate(&full).unwrap();
+  let cfg: TemplateConfig = serde_json::from_value(full).unwrap();
+  assert_eq!(cfg.limits.max_fuel, 50_000);
+  assert_eq!(cfg.limits.max_depth, 16);
+  assert_eq!(cfg.limits.max_loop_iterations, 1_000);
+  assert_eq!(cfg.limits.max_allocations, 2_048);
+  assert_eq!(cfg.max_artifacts, 128);
+  assert_eq!(cfg.max_source_bytes, 65_536);
+  assert_eq!(cfg.max_scoped_per_shard, 32);
+  assert_eq!(cfg.max_concurrent_renders, 8);
+  assert_eq!(cfg.render_permit_timeout, Duration::ZERO);
+  assert_eq!(cfg.render_options.nonce_policy, NoncePolicy::Disabled);
+  assert_eq!(cfg.render_options.error_mode, ErrorMode::Strict);
+  assert_eq!(cfg.render_options.streaming_mode, StreamingMode::InOrder);
+  assert_eq!(cfg.render_options.boundary_timeout, Some(Duration::from_millis(250)));
+  assert_eq!(cfg.render_options.render_timeout, Some(Duration::from_millis(1_500)));
+  assert_eq!(cfg.render_options.max_output_bytes, Some(1_048_576));
+  assert_eq!(cfg.render_options.max_suspense_boundaries, Some(16));
+  assert!(cfg.render_options.emit_link_headers);
+
+  // Zero timeouts disable boundary/render timeouts
+  let zero_timeouts = json!({
+    "render_permit_timeout_ms": 0,
+    "render_options": {
+      "boundary_timeout_ms": 0,
+      "render_timeout_ms": 0,
+      "emit_link_headers": false
+    }
+  });
+  validate(&zero_timeouts).unwrap();
+  let zero_cfg: TemplateConfig = serde_json::from_value(zero_timeouts).unwrap();
+  assert_eq!(zero_cfg.render_options.boundary_timeout, None);
+  assert_eq!(zero_cfg.render_options.render_timeout, None);
+  assert!(!zero_cfg.render_options.emit_link_headers);
+
+  // Every accepted enum variant/alias passes both schema validation and TemplateConfig deserialization
+  for (val, expected) in
+    [("per_request", NoncePolicy::PerRequest), ("per-request", NoncePolicy::PerRequest), ("perrequest", NoncePolicy::PerRequest), ("disabled", NoncePolicy::Disabled), ("none", NoncePolicy::Disabled)]
+  {
+    let payload = json!({ "render_options": { "nonce_policy": val } });
+    validate(&payload).unwrap_or_else(|e| panic!("nonce_policy `{val}` should pass schema: {e}"));
+    let parsed: TemplateConfig = serde_json::from_value(payload).unwrap();
+    assert_eq!(parsed.render_options.nonce_policy, expected);
+  }
+  for (val, expected) in [("fallback", ErrorMode::Fallback), ("strict", ErrorMode::Strict)] {
+    let payload = json!({ "render_options": { "error_mode": val } });
+    validate(&payload).unwrap_or_else(|e| panic!("error_mode `{val}` should pass schema: {e}"));
+    let parsed: TemplateConfig = serde_json::from_value(payload).unwrap();
+    assert_eq!(parsed.render_options.error_mode, expected);
+  }
+  for (val, expected) in [
+    ("out_of_order", StreamingMode::OutOfOrder),
+    ("out-of-order", StreamingMode::OutOfOrder),
+    ("outoforder", StreamingMode::OutOfOrder),
+    ("in_order", StreamingMode::InOrder),
+    ("in-order", StreamingMode::InOrder),
+    ("inorder", StreamingMode::InOrder),
+  ] {
+    let payload = json!({ "render_options": { "streaming_mode": val } });
+    validate(&payload).unwrap_or_else(|e| panic!("streaming_mode `{val}` should pass schema: {e}"));
+    let parsed: TemplateConfig = serde_json::from_value(payload).unwrap();
+    assert_eq!(parsed.render_options.streaming_mode, expected);
+  }
+
+  // Invalid enum values are rejected
+  for payload in [json!({ "render_options": { "nonce_policy": "static" } }), json!({ "render_options": { "error_mode": "lenient" } }), json!({ "render_options": { "streaming_mode": "buffered" } })] {
+    assert!(validate(&payload).is_err(), "expected schema rejection for {payload}");
+    assert!(serde_json::from_value::<TemplateConfig>(payload.clone()).is_err(), "expected serde rejection for {payload}");
+  }
+
+  // Zero values for positive-only limits are rejected
+  for field in ["max_fuel", "max_depth", "max_loop_iterations", "max_allocations", "max_artifacts", "max_source_bytes", "max_scoped_per_shard", "max_concurrent_renders"] {
+    let payload = json!({ field: 0 });
+    assert!(validate(&payload).is_err(), "expected schema rejection for zero `{field}`");
+    assert!(serde_json::from_value::<TemplateConfig>(payload).is_err(), "expected serde rejection for zero `{field}`");
+  }
+  for field in ["max_output_bytes", "max_suspense_boundaries"] {
+    let payload = json!({ "render_options": { field: 0 } });
+    assert!(validate(&payload).is_err(), "expected schema rejection for zero `render_options.{field}`");
+    assert!(serde_json::from_value::<TemplateConfig>(payload).is_err(), "expected serde rejection for zero `render_options.{field}`");
+  }
+
+  // Negative values for non-negative timeout fields are rejected
+  for payload in [json!({ "render_permit_timeout_ms": -1 }), json!({ "render_options": { "boundary_timeout_ms": -1 } }), json!({ "render_options": { "render_timeout_ms": -1 } })] {
+    assert!(validate(&payload).is_err(), "expected schema rejection for {payload}");
+    assert!(serde_json::from_value::<TemplateConfig>(payload.clone()).is_err(), "expected serde rejection for {payload}");
+  }
+
+  // Unknown fields at top level and inside render_options are rejected
+  for payload in [json!({ "unknown_top_level": 1 }), json!({ "render_options": { "unknown_render_opt": true } }), json!({ "render_options": { "emit_link_headers": "yes" } })] {
+    assert!(validate(&payload).is_err(), "expected schema rejection for {payload}");
+    assert!(serde_json::from_value::<TemplateConfig>(payload.clone()).is_err(), "expected serde rejection for {payload}");
+  }
+}

@@ -147,88 +147,92 @@ struct InlineSummary {
   op_count: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_ops_rec(
-  ops: &[IrOp], depth: usize, max_depth: Option<usize>, validate_fm_slots: Option<u32>, check_expr: &mut impl FnMut(ExprId) -> Result<(), TemplateError>, has_loop: &mut bool,
-  has_component_call: &mut bool, op_count: &mut usize, est_bytes: &mut usize,
-) -> Result<(), TemplateError> {
-  if let Some(limit) = max_depth
-    && depth > limit
-  {
-    return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit }, SourceSpan::default()));
-  }
-  for op in ops {
-    *op_count = op_count.saturating_add(1);
-    match op {
-      IrOp::StaticHtml(s) => *est_bytes = est_bytes.saturating_add(s.len()),
-      IrOp::TextExpr { expr, .. } | IrOp::RawExpr { expr, .. } => {
-        *est_bytes = est_bytes.saturating_add(32);
-        check_expr(*expr)?;
-      }
-      IrOp::SanitizedAttr { parts, .. } => {
-        *est_bytes = est_bytes.saturating_add(32);
-        walk_ops_rec(parts, depth + 1, max_depth, validate_fm_slots, check_expr, has_loop, has_component_call, op_count, est_bytes)?;
-      }
-      IrOp::GuardedAttr { prefix, parts, .. } => {
-        *est_bytes = est_bytes.saturating_add(prefix.len()).saturating_add(2);
-        walk_ops_rec(parts, depth + 1, max_depth, validate_fm_slots, check_expr, has_loop, has_component_call, op_count, est_bytes)?;
-      }
-      IrOp::Conditional { branches, else_ops } => {
-        for (cond, _, bops) in branches {
-          check_expr(*cond)?;
-          walk_ops_rec(bops, depth + 1, max_depth, validate_fm_slots, check_expr, has_loop, has_component_call, op_count, est_bytes)?;
+struct OpsWalker<F> {
+  max_depth: Option<usize>,
+  validate_fm_slots: Option<u32>,
+  check_expr: F,
+  summary: InlineSummary,
+  est_bytes: usize,
+}
+
+impl<F: FnMut(ExprId) -> Result<(), TemplateError>> OpsWalker<F> {
+  fn walk(&mut self, ops: &[IrOp], depth: usize) -> Result<(), TemplateError> {
+    if let Some(limit) = self.max_depth
+      && depth > limit
+    {
+      return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit }, SourceSpan::default()));
+    }
+    for op in ops {
+      self.summary.op_count = self.summary.op_count.saturating_add(1);
+      match op {
+        IrOp::StaticHtml(s) => self.est_bytes = self.est_bytes.saturating_add(s.len()),
+        IrOp::TextExpr { expr, .. } | IrOp::RawExpr { expr, .. } => {
+          self.est_bytes = self.est_bytes.saturating_add(32);
+          (self.check_expr)(*expr)?;
         }
-        walk_ops_rec(else_ops, depth + 1, max_depth, validate_fm_slots, check_expr, has_loop, has_component_call, op_count, est_bytes)?;
-      }
-      IrOp::Loop { iterable, item_slot, index_slot, body, else_ops, .. } => {
-        *has_loop = true;
-        if let Some(fm_slots) = validate_fm_slots {
-          let max_slot = (fm_slots as u64).saturating_add((depth as u64).saturating_add(1).saturating_mul(2)).min(u32::MAX as u64 - 1) as u32;
-          if *item_slot >= max_slot {
-            return Err(TemplateError::Codec(format!("loop item_slot {item_slot} out of bounds (max {max_slot})")));
-          }
-          if let Some(idx_slot) = *index_slot
-            && idx_slot >= max_slot
-          {
-            return Err(TemplateError::Codec(format!("loop index_slot {idx_slot} out of bounds (max {max_slot})")));
-          }
+        IrOp::SanitizedAttr { parts, .. } => {
+          self.est_bytes = self.est_bytes.saturating_add(32);
+          self.walk(parts, depth + 1)?;
         }
-        check_expr(*iterable)?;
-        walk_ops_rec(body, depth + 1, max_depth, validate_fm_slots, check_expr, has_loop, has_component_call, op_count, est_bytes)?;
-        walk_ops_rec(else_ops, depth + 1, max_depth, validate_fm_slots, check_expr, has_loop, has_component_call, op_count, est_bytes)?;
-      }
-      IrOp::SlotOutlet { fallback, .. } => {
-        walk_ops_rec(fallback, depth + 1, max_depth, validate_fm_slots, check_expr, has_loop, has_component_call, op_count, est_bytes)?;
-      }
-      IrOp::ComponentCall { props, slots, .. } => {
-        *has_component_call = true;
-        *op_count = op_count.saturating_add(props.len());
-        for (_, arg) in props {
-          match arg {
-            PropArg::Static(TemplateValue::String(s)) => *est_bytes = est_bytes.saturating_add(s.len()),
-            PropArg::Static(_) => {}
-            PropArg::Expr { expr, .. } => check_expr(*expr)?,
-          }
+        IrOp::GuardedAttr { prefix, parts, .. } => {
+          self.est_bytes = self.est_bytes.saturating_add(prefix.len()).saturating_add(2);
+          self.walk(parts, depth + 1)?;
         }
-        for sops in slots.values() {
-          walk_ops_rec(sops, depth + 1, max_depth, validate_fm_slots, check_expr, has_loop, has_component_call, op_count, est_bytes)?;
+        IrOp::Conditional { branches, else_ops } => {
+          for (cond, _, bops) in branches {
+            (self.check_expr)(*cond)?;
+            self.walk(bops, depth + 1)?;
+          }
+          self.walk(else_ops, depth + 1)?;
+        }
+        IrOp::Loop { iterable, item_slot, index_slot, body, else_ops, .. } => {
+          self.summary.has_loop = true;
+          if let Some(fm_slots) = self.validate_fm_slots {
+            let max_slot = (fm_slots as u64).saturating_add((depth as u64).saturating_add(1).saturating_mul(2)).min(u32::MAX as u64 - 1) as u32;
+            if *item_slot >= max_slot {
+              return Err(TemplateError::Codec(format!("loop item_slot {item_slot} out of bounds (max {max_slot})")));
+            }
+            if let Some(idx_slot) = *index_slot
+              && idx_slot >= max_slot
+            {
+              return Err(TemplateError::Codec(format!("loop index_slot {idx_slot} out of bounds (max {max_slot})")));
+            }
+          }
+          (self.check_expr)(*iterable)?;
+          self.walk(body, depth + 1)?;
+          self.walk(else_ops, depth + 1)?;
+        }
+        IrOp::SlotOutlet { fallback, .. } => {
+          self.walk(fallback, depth + 1)?;
+        }
+        IrOp::ComponentCall { props, slots, .. } => {
+          self.summary.has_component_call = true;
+          self.summary.op_count = self.summary.op_count.saturating_add(props.len());
+          for (_, arg) in props {
+            match arg {
+              PropArg::Static(TemplateValue::String(s)) => self.est_bytes = self.est_bytes.saturating_add(s.len()),
+              PropArg::Static(_) => {}
+              PropArg::Expr { expr, .. } => (self.check_expr)(*expr)?,
+            }
+          }
+          for sops in slots.values() {
+            self.walk(sops, depth + 1)?;
+          }
         }
       }
     }
+    Ok(())
   }
-  Ok(())
 }
 
 fn walk_ops_summary(
   frontmatter: Option<&Frontmatter>, exprs_len: usize, expr_lit_bytes: usize, ops: &[IrOp], max_depth: Option<usize>, validate_fm_slots: Option<u32>,
-  mut check_expr: impl FnMut(ExprId) -> Result<(), TemplateError>,
+  check_expr: impl FnMut(ExprId) -> Result<(), TemplateError>,
 ) -> Result<(InlineSummary, usize), TemplateError> {
-  let mut has_loop = false;
-  let mut has_component_call = false;
-  let mut op_count = frontmatter.map_or(0, |fm| fm.bindings.len()).saturating_add(exprs_len);
-  let mut est_bytes = expr_lit_bytes;
-  walk_ops_rec(ops, 0, max_depth, validate_fm_slots, &mut check_expr, &mut has_loop, &mut has_component_call, &mut op_count, &mut est_bytes)?;
-  Ok((InlineSummary { has_host_call: false, has_loop, has_component_call, op_count }, est_bytes.max(64)))
+  let op_count = frontmatter.map_or(0, |fm| fm.bindings.len()).saturating_add(exprs_len);
+  let mut walker = OpsWalker { max_depth, validate_fm_slots, check_expr, summary: InlineSummary { op_count, ..InlineSummary::default() }, est_bytes: expr_lit_bytes };
+  walker.walk(ops, 0)?;
+  Ok((walker.summary, walker.est_bytes.max(64)))
 }
 
 fn compute_template_summary(frontmatter: Option<&Frontmatter>, exprs: &[ExprNode], ops: &[IrOp]) -> (InlineSummary, usize) {
