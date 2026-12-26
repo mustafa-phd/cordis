@@ -19,13 +19,22 @@ type SseBytesMut = bytes::BytesMut;
 const CR_MASK: u64 = u64::from_ne_bytes([b'\r'; 8]);
 const LF_MASK: u64 = u64::from_ne_bytes([b'\n'; 8]);
 
-cordis_http::fwd_methods! {
-  #[inline] fn find_cr_or_lf(bytes: &[u8]) -> Option<usize> => super::find_byte_swar(bytes, |w| super::has_zero_byte(w ^ CR_MASK) | super::has_zero_byte(w ^ LF_MASK), |c| c == b'\r' || c == b'\n');
-  #[inline] fn has_invalid_field_byte(bytes: &[u8], nul: bool) -> bool => {
-    let (chunks, rem) = bytes.as_chunks::<8>();
-    chunks.iter().any(|chunk| { let w = u64::from_ne_bytes(*chunk); (super::has_zero_byte(w ^ CR_MASK) | super::has_zero_byte(w ^ LF_MASK) | if nul { super::has_zero_byte(w) } else { 0 }) != 0 })
-      || rem.iter().any(|&c| c == b'\r' || c == b'\n' || (nul && c == 0))
-  };
+#[inline]
+fn find_cr_or_lf(bytes: &[u8]) -> Option<usize> {
+  super::find_byte_swar(bytes, |w| super::has_zero_byte(w ^ CR_MASK) | super::has_zero_byte(w ^ LF_MASK), |c| c == b'\r' || c == b'\n')
+}
+
+#[inline]
+fn has_invalid_field_byte(bytes: &[u8], nul: bool) -> bool {
+  let (chunks, rem) = bytes.as_chunks::<8>();
+  for chunk in chunks {
+    let w = u64::from_ne_bytes(*chunk);
+    let hit = super::has_zero_byte(w ^ CR_MASK) | super::has_zero_byte(w ^ LF_MASK) | if nul { super::has_zero_byte(w) } else { 0 };
+    if hit != 0 {
+      return true;
+    }
+  }
+  rem.iter().any(|&c| c == b'\r' || c == b'\n' || (nul && c == 0))
 }
 
 pub const SSE_CONTENT_TYPE: &str = "text/event-stream";
@@ -34,17 +43,22 @@ pub struct SseEvent {
   buf: SseBytesMut,
 }
 impl SseEvent {
+  fn field(mut self, pfx: &[u8], val: &str, nul: bool) -> Res<Self> {
+    let b = val.as_bytes();
+    if has_invalid_field_byte(b, nul) {
+      return Err(ServerError::internal("invalid SSE field"));
+    }
+    self.buf.reserve(pfx.len() + b.len() + 1);
+    self.buf.extend_from_slice(pfx);
+    self.buf.extend_from_slice(b);
+    self.buf.extend_from_slice(b"\n");
+    Ok(self)
+  }
+  fn into_frame(mut self) -> SseBytes {
+    self.buf.extend_from_slice(b"\n");
+    self.buf.freeze()
+  }
   cordis_http::fwd_methods! {
-    fn field(mut self, pfx: &[u8], val: &str, nul: bool) -> Res<Self> => {
-      let b = val.as_bytes();
-      if has_invalid_field_byte(b, nul) { return Err(ServerError::internal("invalid SSE field")); }
-      self.buf.reserve(pfx.len() + b.len() + 1);
-      self.buf.extend_from_slice(pfx);
-      self.buf.extend_from_slice(b);
-      self.buf.extend_from_slice(b"\n");
-      Ok(self)
-    };
-    fn into_frame(mut self) -> SseBytes => { self.buf.extend_from_slice(b"\n"); self.buf.freeze() };
     pub fn new() -> Self => Self { buf: SseBytesMut::with_capacity(256) };
     pub fn event(self, name: impl AsRef<str>) -> Res<Self> => self.field(b"event: ", name.as_ref(), false);
     pub fn id(self, id: impl AsRef<str>) -> Res<Self> => self.field(b"id: ", id.as_ref(), true);
@@ -62,32 +76,40 @@ impl SseEvent {
       #[cfg(not(target_arch = "wasm32"))] { cordis_http::native_to_bytes(self.into_frame()) }
       #[cfg(target_arch = "wasm32")] { self.into_frame() }
     };
-    pub fn data(mut self, data: impl AsRef<str>) -> Self => {
-      let mut rem = data.as_ref().as_bytes();
-      self.buf.reserve(rem.len() + 28);
-      loop {
-        let (line, next) = match find_cr_or_lf(rem) { Some(i) => (&rem[..i], Some(&rem[i + 1 + usize::from(rem[i] == b'\r' && rem.get(i + 1) == Some(&b'\n'))..])), None => (rem, None) };
-        self.buf.extend_from_slice(b"data: ");
-        self.buf.extend_from_slice(line);
-        self.buf.extend_from_slice(b"\n");
-        match next { Some(r) => rem = r, None => return self }
+  }
+  pub fn data(mut self, data: impl AsRef<str>) -> Self {
+    let mut rem = data.as_ref().as_bytes();
+    self.buf.reserve(rem.len() + 28);
+    loop {
+      let (line, next) = match find_cr_or_lf(rem) {
+        Some(i) => (&rem[..i], Some(&rem[i + 1 + usize::from(rem[i] == b'\r' && rem.get(i + 1) == Some(&b'\n'))..])),
+        None => (rem, None),
+      };
+      self.buf.extend_from_slice(b"data: ");
+      self.buf.extend_from_slice(line);
+      self.buf.extend_from_slice(b"\n");
+      match next {
+        Some(r) => rem = r,
+        None => return self,
       }
-    };
-    #[cfg(feature = "json")]
-    pub fn json_data[T: serde::Serialize](mut self, data: T) -> Res<Self> => {
-      #[cfg(not(target_arch = "wasm32"))]
-      {
-        self.buf.reserve(72);
-        self.buf.extend_from_slice(b"data: ");
-        let mut w = cordis_http::NativeBytesWriter(self.buf);
-        serde_json::to_writer(&mut w, &data).map_err(|e| ServerError::internal(format!("SSE JSON error: {e}")))?;
-        self.buf = w.0;
-        self.buf.extend_from_slice(b"\n");
-        Ok(self)
-      }
-      #[cfg(target_arch = "wasm32")]
-      { Ok(self.data(serde_json::to_string(&data).map_err(|e| ServerError::internal(format!("SSE JSON error: {e}")))?)) }
-    };
+    }
+  }
+  #[cfg(feature = "json")]
+  pub fn json_data<T: serde::Serialize>(mut self, data: T) -> Res<Self> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      self.buf.reserve(72);
+      self.buf.extend_from_slice(b"data: ");
+      let mut w = cordis_http::NativeBytesWriter(self.buf);
+      serde_json::to_writer(&mut w, &data).map_err(|e| ServerError::internal(format!("SSE JSON error: {e}")))?;
+      self.buf = w.0;
+      self.buf.extend_from_slice(b"\n");
+      Ok(self)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      Ok(self.data(serde_json::to_string(&data).map_err(|e| ServerError::internal(format!("SSE JSON error: {e}")))?))
+    }
   }
 }
 

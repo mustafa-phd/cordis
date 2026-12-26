@@ -34,12 +34,11 @@ type InnerBytes = NativeBytes;
 #[cfg(target_arch = "wasm32")]
 type InnerBytes = Bytes;
 
-cordis_http::fwd_methods! {
-  fn payload_too_large() -> ServerError => ServerError::payload_too_large("Payload Too Large").with_code("PAYLOAD_TOO_LARGE");
-  fn body_consumed_err() -> ServerError => ServerError::internal("request body already consumed");
-  #[inline] fn canonical_method(m: &str) -> Cow<'static, str> => match m { "GET" => Cow::Borrowed("GET"), "POST" => Cow::Borrowed("POST"), "PUT" => Cow::Borrowed("PUT"), "DELETE" => Cow::Borrowed("DELETE"), "HEAD" => Cow::Borrowed("HEAD"), "OPTIONS" => Cow::Borrowed("OPTIONS"), "PATCH" => Cow::Borrowed("PATCH"), "CONNECT" => Cow::Borrowed("CONNECT"), "TRACE" => Cow::Borrowed("TRACE"), _ => Cow::Owned(m.to_ascii_uppercase()) };
-  fn empty_params_ref() -> &'static RouteParams => { static EMPTY: LazyLock<RouteParams> = LazyLock::new(RouteParams::default); &EMPTY };
-  #[inline] pub(crate) fn descriptor_full_pattern(desc: &RouteDescriptor) -> &str => { let RoutePatternDescriptor::Pattern { full_pattern, .. } = &desc.pattern; full_pattern.as_str() };
+fn payload_too_large() -> ServerError {
+  ServerError::payload_too_large("Payload Too Large").with_code("PAYLOAD_TOO_LARGE")
+}
+fn body_consumed_err() -> ServerError {
+  ServerError::internal("request body already consumed")
 }
 
 pub(crate) enum IncomingBody {
@@ -51,11 +50,34 @@ pub(crate) enum IncomingBody {
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl IncomingBody {
-  cordis_http::fwd_methods! { #[inline] pub(crate) fn native_stream(s: BoxNativeByteStream) -> Self => Self::NativeStream(Arc::new(Mutex::new(Some(s)))); }
+  #[inline]
+  pub(crate) fn native_stream(s: BoxNativeByteStream) -> Self {
+    Self::NativeStream(Arc::new(Mutex::new(Some(s))))
+  }
 }
 
 #[derive(Default)]
 struct Extensions(RwLock<Option<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>>);
+
+#[inline]
+fn canonical_method(m: &str) -> Cow<'static, str> {
+  match m {
+    "GET" => Cow::Borrowed("GET"),
+    "POST" => Cow::Borrowed("POST"),
+    "PUT" => Cow::Borrowed("PUT"),
+    "DELETE" => Cow::Borrowed("DELETE"),
+    "HEAD" => Cow::Borrowed("HEAD"),
+    "OPTIONS" => Cow::Borrowed("OPTIONS"),
+    "PATCH" => Cow::Borrowed("PATCH"),
+    "CONNECT" => Cow::Borrowed("CONNECT"),
+    "TRACE" => Cow::Borrowed("TRACE"),
+    _ => Cow::Owned(m.to_ascii_uppercase()),
+  }
+}
+fn empty_params_ref() -> &'static RouteParams {
+  static EMPTY: LazyLock<RouteParams> = LazyLock::new(RouteParams::default);
+  &EMPTY
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const NO_WILDCARD: (u32, u32) = (u32::MAX, u32::MAX);
@@ -70,8 +92,13 @@ pub(crate) enum ParamVal {
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl ParamVal {
-  cordis_http::fwd_methods! {
-    #[inline] fn as_str['a](&'a self, path: &'a str) -> &'a str => match self { Self::Empty => "", Self::Slice(s, e) => &path[*s as usize..*e as usize], Self::Owned(s) => s.as_str() };
+  #[inline]
+  fn as_str<'a>(&'a self, path: &'a str) -> &'a str {
+    match self {
+      Self::Empty => "",
+      Self::Slice(s, e) => &path[*s as usize..*e as usize],
+      Self::Owned(s) => s.as_str(),
+    }
   }
 }
 
@@ -102,36 +129,74 @@ pub(crate) struct MatchedParams {
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl MatchedParams {
-  cordis_http::fwd_methods! {
-    #[inline] fn get['a](&'a self, key: &str, path: &'a str) -> Option<&'a str> => {
-      if self.schema.wildcard_name.as_deref() == Some(key) && let Some(w) = self.vals.wildcard(path) { return Some(w); }
-      (0..self.named_len()).rev().find_map(|i| (self.schema.names[i].as_ref() == key).then(|| self.vals.get_val(i, path)).flatten())
-    };
-    #[inline] fn named_len(&self) -> usize => self.vals.len().min(self.schema.names.len());
-    #[inline] fn named_key(&self, i: usize) -> &str => self.schema.names[i].as_ref();
-    #[inline] fn named_val['a](&'a self, i: usize, path: &'a str) -> Option<&'a str> => self.vals.get_val(i, path);
-    #[inline] fn wc_name(&self) -> Option<&str> => self.schema.wildcard_name.as_deref();
-    #[inline] fn has_dup_names(&self) -> bool => self.schema.has_dup_names;
-    #[inline] fn wc_val['a](&'a self, path: &'a str) -> Option<&'a str> => self.vals.wildcard(path);
-    fn to_route_params(&self, path: &str) -> Box<RouteParams> => {
-      let mut named: BTreeMap<String, String> = (0..self.named_len()).filter_map(|i| self.vals.get_val(i, path).map(|v| (self.schema.names[i].to_string(), v.to_owned()))).collect();
-      let wildcard = self.vals.wildcard(path).map(str::to_owned);
-      if let (Some(wn), Some(wv)) = (&self.schema.wildcard_name, &wildcard) { named.insert(wn.to_string(), wv.clone()); }
-      Box::new(RouteParams { named, wildcard })
-    };
+  #[inline]
+  fn get<'a>(&'a self, key: &str, path: &'a str) -> Option<&'a str> {
+    if self.schema.wildcard_name.as_deref() == Some(key)
+      && let Some(w) = self.vals.wildcard(path)
+    {
+      return Some(w);
+    }
+    (0..self.vals.len().min(self.schema.names.len())).rev().find_map(|i| (self.schema.names[i].as_ref() == key).then(|| self.vals.get_val(i, path)).flatten())
+  }
+  fn to_route_params(&self, path: &str) -> Box<RouteParams> {
+    let mut named = BTreeMap::new();
+    for i in 0..self.vals.len().min(self.schema.names.len()) {
+      if let Some(v) = self.vals.get_val(i, path) {
+        named.insert(self.schema.names[i].to_string(), v.to_owned());
+      }
+    }
+    let wildcard = self.vals.wildcard(path).map(str::to_owned);
+    if let (Some(wn), Some(wv)) = (&self.schema.wildcard_name, &wildcard) {
+      named.insert(wn.to_string(), wv.clone());
+    }
+    Box::new(RouteParams { named, wildcard })
+  }
+  #[inline]
+  fn named_len(&self) -> usize {
+    self.vals.len().min(self.schema.names.len())
+  }
+  #[inline]
+  fn named_key(&self, i: usize) -> &str {
+    self.schema.names[i].as_ref()
+  }
+  #[inline]
+  fn named_val<'a>(&'a self, i: usize, path: &'a str) -> Option<&'a str> {
+    self.vals.get_val(i, path)
+  }
+  #[inline]
+  fn wc_name(&self) -> Option<&str> {
+    self.schema.wildcard_name.as_deref()
+  }
+  #[inline]
+  fn has_dup_names(&self) -> bool {
+    self.schema.has_dup_names
+  }
+  #[inline]
+  fn wc_val<'a>(&'a self, path: &'a str) -> Option<&'a str> {
+    self.vals.wildcard(path)
   }
 }
 #[cfg(target_arch = "wasm32")]
 struct MatchedParams;
 #[cfg(target_arch = "wasm32")]
 impl MatchedParams {
-  cordis_http::fwd_methods! {
-    fn named_len(&self) -> usize => 0;
-    fn named_key(&self, _: usize) -> &str => "";
-    fn named_val['a](&'a self, _: usize, _: &'a str) -> Option<&'a str> => None;
-    fn wc_name(&self) -> Option<&str> => None;
-    fn has_dup_names(&self) -> bool => false;
-    fn wc_val['a](&'a self, _: &'a str) -> Option<&'a str> => None;
+  fn named_len(&self) -> usize {
+    0
+  }
+  fn named_key(&self, _: usize) -> &str {
+    ""
+  }
+  fn named_val<'a>(&'a self, _: usize, _: &'a str) -> Option<&'a str> {
+    None
+  }
+  fn wc_name(&self) -> Option<&str> {
+    None
+  }
+  fn has_dup_names(&self) -> bool {
+    false
+  }
+  fn wc_val<'a>(&'a self, _: &'a str) -> Option<&'a str> {
+    None
   }
 }
 
@@ -220,6 +285,12 @@ const TARGET_BYTE_LUT: [u8; 256] = {
   t
 };
 
+#[inline]
+pub(crate) fn descriptor_full_pattern(desc: &RouteDescriptor) -> &str {
+  let RoutePatternDescriptor::Pattern { full_pattern, .. } = &desc.pattern;
+  full_pattern.as_str()
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 enum RouteStep {
   Params(MatchedParams),
@@ -240,22 +311,57 @@ macro_rules! verb_ctors {
 }
 
 impl Request {
+  pub fn new(m: impl Into<String>, u: impl Into<String>, h: Headers, b: Option<Vec<u8>>, lim: BodyLimit) -> Self {
+    Self::build(canonical_method(&m.into()), u.into(), h, b.filter(|x| !x.is_empty()).map_or(IncomingBody::Empty, |x| IncomingBody::Buffered(x.into())), lim, None)
+  }
   verb_ctors!(get => "GET", post => "POST", put => "PUT", patch => "PATCH", delete => "DELETE", head => "HEAD", options => "OPTIONS");
-  cordis_http::fwd_methods! {
-    pub fn new(m: impl Into<String>, u: impl Into<String>, h: Headers, b: Option<Vec<u8>>, lim: BodyLimit) -> Self => Self::build(canonical_method(&m.into()), u.into(), h, b.filter(|x| !x.is_empty()).map_or(IncomingBody::Empty, |x| IncomingBody::Buffered(x.into())), lim, None);
-    #[inline] fn new_inner(method: Cow<'static, str>, url: String, path_len: usize, headers: Headers, body: IncomingBody, limit: usize, remote_ip: Option<std::net::IpAddr>) -> RequestInner => RequestInner { method, url, path_len, headers, remote_ip, body: Mutex::new(body), body_limit: AtomicUsize::new(limit), #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))] decompression_override: AtomicU8::new(0), lazy: OnceLock::new(), matched_route: OnceLock::new() };
-    #[inline] fn apply_header(&mut self, k: &str, v: String, append: bool) => if cordis_http::is_valid_http_token(k) {
-      let v = match cordis_http::sanitize_header_value(&v) { Cow::Borrowed(_) => v, Cow::Owned(s) => s };
+  #[inline]
+  fn new_inner(method: Cow<'static, str>, url: String, path_len: usize, headers: Headers, body: IncomingBody, limit: usize, remote_ip: Option<std::net::IpAddr>) -> RequestInner {
+    RequestInner {
+      method,
+      url,
+      path_len,
+      headers,
+      remote_ip,
+      body: Mutex::new(body),
+      body_limit: AtomicUsize::new(limit),
+      #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+      decompression_override: AtomicU8::new(0),
+      lazy: OnceLock::new(),
+      matched_route: OnceLock::new(),
+    }
+  }
+  #[inline]
+  fn apply_header(&mut self, k: &str, v: String, append: bool) {
+    if cordis_http::is_valid_http_token(k) {
+      let v = match cordis_http::sanitize_header_value(&v) {
+        Cow::Borrowed(_) => v,
+        Cow::Owned(s) => s,
+      };
       let inner = Arc::make_mut(&mut self.inner);
-      if append { inner.headers.append(k, v) } else { inner.headers.set(k, v) }
-      if k.eq_ignore_ascii_case("cookie") && let Some(l) = inner.lazy.get_mut() { l.cookies = OnceLock::new(); }
-    };
-    #[inline] fn active_params(&self) -> Option<&MatchedParams> => {
-      #[cfg(not(target_arch = "wasm32"))]
-      match self.step.as_deref()? { RouteStep::Params(p) => Some(p), RouteStep::Step { params, .. } => params.as_deref() }
-      #[cfg(target_arch = "wasm32")]
-      None
-    };
+      if append {
+        inner.headers.append(k, v)
+      } else {
+        inner.headers.set(k, v)
+      }
+      if k.eq_ignore_ascii_case("cookie")
+        && let Some(l) = inner.lazy.get_mut()
+      {
+        l.cookies = OnceLock::new();
+      }
+    }
+  }
+  #[inline]
+  fn active_params(&self) -> Option<&MatchedParams> {
+    #[cfg(not(target_arch = "wasm32"))]
+    match self.step.as_deref()? {
+      RouteStep::Params(p) => Some(p),
+      RouteStep::Step { params, .. } => params.as_deref(),
+    }
+    #[cfg(target_arch = "wasm32")]
+    None
+  }
+  cordis_http::fwd_methods! {
     pub fn method_url(m: impl AsRef<str>, u: impl Into<String>) -> Self => Self::build(canonical_method(m.as_ref()), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None);
     #[inline] fn lazy(&self) -> &LazyRequestData => self.inner.lazy.get_or_init(|| Box::new(LazyRequestData::default()));
     pub fn with_header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self => { self.apply_header(k.as_ref(), v.into(), false); self };
@@ -360,130 +466,190 @@ impl Request {
     #[cfg(not(target_arch = "wasm32"))] fn inner_to_bytes(b: InnerBytes) -> Bytes => Bytes::from_owner(b);
     #[cfg(target_arch = "wasm32")] fn inner_to_bytes(b: InnerBytes) -> Bytes => b;
     fn check_form_content_type(&self) -> Res<()> => if self.inner.headers.get_first("content-type").and_then(|ct| ct.split(';').next()).map(http::trim_http_ows).is_some_and(|m| !m.is_empty() && !m.eq_ignore_ascii_case("application/x-www-form-urlencoded")) { Err(ServerError::unsupported_media_type("Unsupported Media Type")) } else { Ok(()) };
-    #[inline] pub fn has_valid_target(&self) -> bool => {
-      let (m, t) = (self.method(), self.url());
-      let bytes = t.as_bytes();
-      if bytes.is_empty() { return false; }
-      let acc = http::scan_lut_or(bytes, &TARGET_BYTE_LUT);
-      if (acc & 2) != 0 || ((acc & 1) != 0 && cordis_http::decode_percent_strict(t).is_err()) { return false; }
-      if bytes[0] == b'/' && m.as_bytes() != b"CONNECT" { return true; }
-      if t == "*" { return m.as_bytes() == b"OPTIONS"; }
-      if m.as_bytes() == b"CONNECT" { return !t.contains(['/', '?', '@']) && t.rsplit_once(':').is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok()); }
-      url::Url::parse(t).is_ok_and(|u| u.has_host() && !u.authority().contains('@'))
-    };
-    pub fn query_param(&self, key: &str) -> Option<&str> => {
-      if self.inner.path_len == self.inner.url.len() { return None; }
-      if self.inner.lazy.get().and_then(|l| l.query.get()).is_none() {
-        let (qs, kb) = (&self.inner.url[self.inner.path_len + 1..], key.as_bytes());
-        let (qb, mut i, mut saw_enc, mut fallback) = (qs.as_bytes(), 0usize, false, false);
-        while i < qb.len() {
-          let (start, mut eq) = (i, usize::MAX);
-          while i < qb.len() && qb[i] != b'&' { if eq == usize::MAX && qb[i] == b'=' { eq = i; } i += 1; }
-          let end = i;
-          if i < qb.len() { i += 1; }
-          if start == end { continue; }
-          let k = &qb[start..if eq == usize::MAX { end } else { eq }];
-          if !saw_enc && k == kb {
-            let v_start = if eq == usize::MAX { end } else { eq + 1 };
-            if !qb[v_start..end].iter().any(|&b| b == b'%' || b == b'+') { return Some(&qs[v_start..end]); }
-            fallback = true;
-            break;
+  }
+  #[inline]
+  pub fn has_valid_target(&self) -> bool {
+    let (m, t) = (self.method(), self.url());
+    let bytes = t.as_bytes();
+    if bytes.is_empty() {
+      return false;
+    }
+    let acc = http::scan_lut_or(bytes, &TARGET_BYTE_LUT);
+    if (acc & 2) != 0 || ((acc & 1) != 0 && cordis_http::decode_percent_strict(t).is_err()) {
+      return false;
+    }
+    if bytes[0] == b'/' && m.as_bytes() != b"CONNECT" {
+      return true;
+    }
+    if t == "*" {
+      return m.as_bytes() == b"OPTIONS";
+    }
+    if m.as_bytes() == b"CONNECT" {
+      return !t.contains(['/', '?', '@']) && t.rsplit_once(':').is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok());
+    }
+    url::Url::parse(t).is_ok_and(|u| u.has_host() && !u.authority().contains('@'))
+  }
+  pub fn query_param(&self, key: &str) -> Option<&str> {
+    if self.inner.path_len == self.inner.url.len() {
+      return None;
+    }
+    if self.inner.lazy.get().and_then(|l| l.query.get()).is_none() {
+      let (qs, kb) = (&self.inner.url[self.inner.path_len + 1..], key.as_bytes());
+      let (qb, mut i, mut saw_enc, mut fallback) = (qs.as_bytes(), 0usize, false, false);
+      while i < qb.len() {
+        let (start, mut eq) = (i, usize::MAX);
+        while i < qb.len() && qb[i] != b'&' {
+          if eq == usize::MAX && qb[i] == b'=' {
+            eq = i;
           }
-          if !saw_enc && k.iter().any(|&b| b == b'%' || b == b'+') { saw_enc = true; }
+          i += 1;
         }
-        if !saw_enc && !fallback { return None; }
-      }
-      let q = self.query();
-      if q.len() <= 12 { return q.iter().find_map(|(k, v)| (k == key).then_some(v.as_str())); }
-      let idx = self.lazy().query_index.get_or_init(|| { let mut m = HashMap::with_capacity(q.len()); for (i, (k, _)) in q.iter().enumerate() { m.entry(k.clone()).or_insert(i); } m });
-      idx.get(key).and_then(|&i| q.get(i)).map(|(_, v)| v.as_str())
-    };
-    #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-    fn resolve_content_encodings(&self) -> Res<Option<(Vec<CompressionEncoding>, usize)>> => {
-      if !self.inner.headers.contains_ntex(&ntex::http::header::CONTENT_ENCODING) { return Ok(None); }
-      let ovr = self.inner.decompression_override.load(Ordering::Acquire);
-      if ovr == 1 { return Ok(None); }
-      static DEFAULT_DECOMP: LazyLock<RequestDecompressionConfig> = LazyLock::new(RequestDecompressionConfig::default);
-      let cfg = self.inner.lazy.get().and_then(|l| l.decompression.get()).map_or(&*DEFAULT_DECOMP, Arc::as_ref);
-      if ovr == 0 && !cfg.enabled { return Ok(None); }
-      let mut encs = Vec::new();
-      for tok in cordis_http::iter_content_encoding_tokens(self.inner.headers.get_all_iter("content-encoding")) {
-        if encs.len() >= cfg.max_layers { return Err(ServerError::bad_request("too many Content-Encoding layers").with_code("INVALID_CONTENT_ENCODING")); }
-        match CompressionEncoding::parse(tok) {
-          Some(enc) if cfg.encodings.contains(&enc) => encs.push(enc),
-          _ => {
-            let accept = if cfg.encodings.is_empty() { "identity".to_owned() } else { cfg.encodings.iter().map(|e| e.as_str()).collect::<Vec<_>>().join(", ") };
-            return Err(ServerError::unsupported_media_type(format!("unsupported Content-Encoding: {tok}")).with_code("UNSUPPORTED_CONTENT_ENCODING").with_header("accept-encoding", accept));
+        let end = i;
+        if i < qb.len() {
+          i += 1;
+        }
+        if start == end {
+          continue;
+        }
+        let k = &qb[start..if eq == usize::MAX { end } else { eq }];
+        if !saw_enc && k == kb {
+          let v_start = if eq == usize::MAX { end } else { eq + 1 };
+          if !qb[v_start..end].iter().any(|&b| b == b'%' || b == b'+') {
+            return Some(&qs[v_start..end]);
           }
+          fallback = true;
+          break;
+        }
+        if !saw_enc && k.iter().any(|&b| b == b'%' || b == b'+') {
+          saw_enc = true;
         }
       }
-      Ok((!encs.is_empty()).then_some((encs, cfg.max_decompression_ratio)))
-    };
-    pub async fn raw_stream(&self) -> Res<BoxByteStream> => {
-      let lim = self.effective_body_limit();
-      match self.take_body() {
-        IncomingBody::Empty => Ok(Box::pin(stream::empty())),
-        IncomingBody::Buffered(b) if lim.is_some_and(|m| b.len() > m) => Err(payload_too_large()),
-        IncomingBody::Buffered(b) => Ok(Box::pin(stream::once(std::future::ready(Ok(Self::inner_to_bytes(b)))))),
-        #[cfg(not(target_arch = "wasm32"))]
-        IncomingBody::NativeStream(s) => {
-          let s = lock(&s).take().ok_or_else(body_consumed_err)?;
-          match lim {
-            None => Ok(Box::pin(s.map(|item| item.map(Bytes::from_owner)))),
-            Some(max) => Ok(Box::pin(stream::unfold((Some(s), 0usize), move |(s, mut seen)| async move {
-              let mut s = s?;
-              match s.next().await? {
-                Ok(c) if seen.saturating_add(c.len()) > max => Some((Err(payload_too_large()), (None, seen))),
-                Ok(c) => { seen += c.len(); Some((Ok(Bytes::from_owner(c)), (Some(s), seen))) }
-                Err(e) => Some((Err(e), (None, seen))),
+      if !saw_enc && !fallback {
+        return None;
+      }
+    }
+    let q = self.query();
+    if q.len() <= 12 {
+      return q.iter().find_map(|(k, v)| (k == key).then_some(v.as_str()));
+    }
+    let idx = self.lazy().query_index.get_or_init(|| {
+      let mut m = HashMap::with_capacity(q.len());
+      for (i, (k, _)) in q.iter().enumerate() {
+        m.entry(k.clone()).or_insert(i);
+      }
+      m
+    });
+    idx.get(key).and_then(|&i| q.get(i)).map(|(_, v)| v.as_str())
+  }
+  #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+  fn resolve_content_encodings(&self) -> Res<Option<(Vec<CompressionEncoding>, usize)>> {
+    if !self.inner.headers.contains_ntex(&ntex::http::header::CONTENT_ENCODING) {
+      return Ok(None);
+    }
+    let ovr = self.inner.decompression_override.load(Ordering::Acquire);
+    if ovr == 1 {
+      return Ok(None);
+    }
+    static DEFAULT_DECOMP: LazyLock<RequestDecompressionConfig> = LazyLock::new(RequestDecompressionConfig::default);
+    let cfg = self.inner.lazy.get().and_then(|l| l.decompression.get()).map_or(&*DEFAULT_DECOMP, Arc::as_ref);
+    if ovr == 0 && !cfg.enabled {
+      return Ok(None);
+    }
+    let mut encs = Vec::new();
+    for tok in cordis_http::iter_content_encoding_tokens(self.inner.headers.get_all_iter("content-encoding")) {
+      if encs.len() >= cfg.max_layers {
+        return Err(ServerError::bad_request("too many Content-Encoding layers").with_code("INVALID_CONTENT_ENCODING"));
+      }
+      match CompressionEncoding::parse(tok) {
+        Some(enc) if cfg.encodings.contains(&enc) => encs.push(enc),
+        _ => {
+          let accept = if cfg.encodings.is_empty() { "identity".to_owned() } else { cfg.encodings.iter().map(|e| e.as_str()).collect::<Vec<_>>().join(", ") };
+          return Err(ServerError::unsupported_media_type(format!("unsupported Content-Encoding: {tok}")).with_code("UNSUPPORTED_CONTENT_ENCODING").with_header("accept-encoding", accept));
+        }
+      }
+    }
+    Ok((!encs.is_empty()).then_some((encs, cfg.max_decompression_ratio)))
+  }
+  pub async fn raw_stream(&self) -> Res<BoxByteStream> {
+    let lim = self.effective_body_limit();
+    match self.take_body() {
+      IncomingBody::Empty => Ok(Box::pin(stream::empty())),
+      IncomingBody::Buffered(b) if lim.is_some_and(|m| b.len() > m) => Err(payload_too_large()),
+      IncomingBody::Buffered(b) => Ok(Box::pin(stream::once(std::future::ready(Ok(Self::inner_to_bytes(b)))))),
+      #[cfg(not(target_arch = "wasm32"))]
+      IncomingBody::NativeStream(s) => {
+        let s = lock(&s).take().ok_or_else(body_consumed_err)?;
+        match lim {
+          None => Ok(Box::pin(s.map(|item| item.map(Bytes::from_owner)))),
+          Some(max) => Ok(Box::pin(stream::unfold((Some(s), 0usize), move |(s, mut seen)| async move {
+            let mut s = s?;
+            match s.next().await? {
+              Ok(c) if seen.saturating_add(c.len()) > max => Some((Err(payload_too_large()), (None, seen))),
+              Ok(c) => {
+                seen += c.len();
+                Some((Ok(Bytes::from_owner(c)), (Some(s), seen)))
               }
-            }))),
-          }
+              Err(e) => Some((Err(e), (None, seen))),
+            }
+          }))),
         }
-        IncomingBody::Consumed => Err(body_consumed_err()),
       }
-    };
-    pub async fn raw_body_bytes(&self) -> Res<Bytes> => {
-      let lim = self.effective_body_limit();
-      match self.take_body() {
-        IncomingBody::Empty => Ok(Bytes::new()),
-        IncomingBody::Buffered(b) if lim.is_some_and(|m| b.len() > m) => Err(payload_too_large()),
-        IncomingBody::Buffered(b) => Ok(Self::inner_to_bytes(b)),
-        #[cfg(not(target_arch = "wasm32"))]
-        IncomingBody::NativeStream(s) => {
-          let (mut s, mut acc) = (lock(&s).take().ok_or_else(body_consumed_err)?, cordis_http::ChunkBatch::<NativeBytes>::default());
-          while let Some(c) = s.next().await {
-            let chunk = c?;
-            if lim.is_some_and(|max| acc.len().saturating_add(chunk.len()) > max) { return Err(payload_too_large()); }
-            acc.push(chunk);
+      IncomingBody::Consumed => Err(body_consumed_err()),
+    }
+  }
+  pub async fn raw_body_bytes(&self) -> Res<Bytes> {
+    let lim = self.effective_body_limit();
+    match self.take_body() {
+      IncomingBody::Empty => Ok(Bytes::new()),
+      IncomingBody::Buffered(b) if lim.is_some_and(|m| b.len() > m) => Err(payload_too_large()),
+      IncomingBody::Buffered(b) => Ok(Self::inner_to_bytes(b)),
+      #[cfg(not(target_arch = "wasm32"))]
+      IncomingBody::NativeStream(s) => {
+        let (mut s, mut acc) = (lock(&s).take().ok_or_else(body_consumed_err)?, cordis_http::ChunkBatch::<NativeBytes>::default());
+        while let Some(c) = s.next().await {
+          let chunk = c?;
+          if lim.is_some_and(|max| acc.len().saturating_add(chunk.len()) > max) {
+            return Err(payload_too_large());
           }
-          Ok(acc.into_option().map_or_else(Bytes::new, Bytes::from_owner))
+          acc.push(chunk);
         }
-        IncomingBody::Consumed => Err(body_consumed_err()),
+        Ok(acc.into_option().map_or_else(Bytes::new, Bytes::from_owner))
       }
-    };
-    pub async fn stream(&self) -> Res<BoxByteStream> => {
-      #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-      if let Some((layers, max_ratio)) = self.resolve_content_encodings()? {
-        return cordis_http::codec::decompress_stream(self.raw_stream().await?, &layers, self.effective_body_limit(), (max_ratio > 0).then_some(max_ratio), map_decompress_err);
-      }
-      self.raw_stream().await
-    };
-    pub async fn body_bytes(&self) -> Res<Bytes> => {
-      #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-      if let Some((layers, max_ratio)) = self.resolve_content_encodings()? {
-        let raw = self.raw_body_bytes().await?;
-        return if raw.is_empty() { Ok(raw) } else { cordis_http::codec::decompress_bytes_layers(raw, layers, self.effective_body_limit(), (max_ratio > 0).then_some(max_ratio)).await.map_err(map_decompress_err) };
-      }
-      self.raw_body_bytes().await
-    };
+      IncomingBody::Consumed => Err(body_consumed_err()),
+    }
+  }
+  pub async fn stream(&self) -> Res<BoxByteStream> {
+    #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+    if let Some((layers, max_ratio)) = self.resolve_content_encodings()? {
+      return cordis_http::codec::decompress_stream(self.raw_stream().await?, &layers, self.effective_body_limit(), (max_ratio > 0).then_some(max_ratio), map_decompress_err);
+    }
+    self.raw_stream().await
+  }
+  pub async fn body_bytes(&self) -> Res<Bytes> {
+    #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+    if let Some((layers, max_ratio)) = self.resolve_content_encodings()? {
+      let raw = self.raw_body_bytes().await?;
+      return if raw.is_empty() {
+        Ok(raw)
+      } else {
+        cordis_http::codec::decompress_bytes_layers(raw, layers, self.effective_body_limit(), (max_ratio > 0).then_some(max_ratio)).await.map_err(map_decompress_err)
+      };
+    }
+    self.raw_body_bytes().await
+  }
+  cordis_http::fwd_methods! {
     pub async fn bytes(&self) -> Res<Vec<u8>> => Ok(Vec::from(self.body_bytes().await?));
     pub async fn text(&self) -> Res<String> => std::str::from_utf8(&self.body_bytes().await?).map(str::to_owned).map_err(|e| ServerError::bad_request(format!("invalid UTF-8: {e}")));
     #[cfg(feature = "json")]
     pub async fn json[T: DeserializeOwned](&self) -> Res<T> => serde_json::from_slice(&self.body_bytes().await?).map_err(|e| ServerError::bad_request(e.to_string()).with_code("INVALID_JSON"));
     pub async fn form(&self) -> Res<Vec<(String, String)>> => { self.check_form_content_type()?; Ok(url::form_urlencoded::parse(&self.body_bytes().await?).into_owned().collect()) };
     pub async fn form_as[T: DeserializeOwned](&self) -> Res<T> => { self.check_form_content_type()?; serde_urlencoded::from_bytes(&self.body_bytes().await?).map_err(|e| ServerError::bad_request(e.to_string()).with_code("INVALID_FORM")) };
-    pub async fn postcard[T: DeserializeOwned](&self) -> Res<T> => decode_postcard_with_limits(&self.body_bytes().await?, self.effective_body_limit().unwrap_or(usize::MAX), DEFAULT_MAX_POSTCARD_DEPTH).map_err(|e| match e { PostcardDecodeError::PayloadTooLarge { .. } => payload_too_large(), other => ServerError::bad_request(other.to_string()).with_code("INVALID_POSTCARD") });
+  }
+  pub async fn postcard<T: DeserializeOwned>(&self) -> Res<T> {
+    decode_postcard_with_limits(&self.body_bytes().await?, self.effective_body_limit().unwrap_or(usize::MAX), DEFAULT_MAX_POSTCARD_DEPTH).map_err(|e| match e {
+      PostcardDecodeError::PayloadTooLarge { .. } => payload_too_large(),
+      other => ServerError::bad_request(other.to_string()).with_code("INVALID_POSTCARD"),
+    })
   }
 }
 
@@ -506,26 +672,50 @@ impl RouteParams {
   cordis_http::fwd_methods! { pub fn get(&self, key: &str) -> Option<&str> => self.named.get(key).map(String::as_str); }
 }
 
-cordis_http::fwd_methods! {
-  #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-  fn map_decompress_err(e: cordis_http::HttpError) -> ServerError => if e.message().contains("exceeded max_body_bytes") || e.message().contains("exceeded safety ratio") { payload_too_large() } else { ServerError::bad_request(e.to_string()).with_code("INVALID_CONTENT_ENCODING") };
-  #[inline] fn param_err(msg: impl Display) -> de::value::Error => de::Error::custom(msg);
-  #[inline] fn parse_u64_fast(s: &str) -> Option<u64> => {
-    let b = s.as_bytes();
-    if b.is_empty() || b.len() > 19 { return None; }
-    let mut val = 0u64;
-    for &c in b { let d = c.wrapping_sub(b'0'); if d > 9 { return None; } val = val * 10 + u64::from(d); }
-    Some(val)
-  };
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+fn map_decompress_err(e: cordis_http::HttpError) -> ServerError {
+  if e.message().contains("exceeded max_body_bytes") || e.message().contains("exceeded safety ratio") {
+    payload_too_large()
+  } else {
+    ServerError::bad_request(e.to_string()).with_code("INVALID_CONTENT_ENCODING")
+  }
+}
+
+#[inline]
+fn param_err(msg: impl Display) -> de::value::Error {
+  de::Error::custom(msg)
+}
+
+#[inline]
+fn parse_u64_fast(s: &str) -> Option<u64> {
+  let b = s.as_bytes();
+  if b.is_empty() || b.len() > 19 {
+    return None;
+  }
+  let mut val = 0u64;
+  for &c in b {
+    let d = c.wrapping_sub(b'0');
+    if d > 9 {
+      return None;
+    }
+    val = val * 10 + u64::from(d);
+  }
+  Some(val)
 }
 
 #[derive(Clone, Copy)]
 struct ParamValueDeserializer<'de>(&'de str);
 
 macro_rules! impl_param_de {
-  (parse: $($fn_name:ident => $ty:ty, $visit:ident);* $(;)?) => { $(fn $fn_name<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> { v.$visit(self.0.parse::<$ty>().map_err(|e| param_err(format!("invalid route parameter '{}': {e}", self.0)))?) })* };
-  (unsupported: $($fn_name:ident($($arg:ident: $ty:ty),*) => $msg:literal);* $(;)?) => { $(fn $fn_name<V: Visitor<'de>>(self, $($arg: $ty,)* _: V) -> Result<V::Value, Self::Error> { Err(param_err($msg)) })* };
-  (forward: $($fn_name:ident);* $(;)?) => { $(fn $fn_name<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> { ParamValueDeserializer(self.single_value()?).$fn_name(v) })* };
+  (parse: $($fn_name:ident => $ty:ty, $visit:ident);* $(;)?) => {
+    $(fn $fn_name<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> { v.$visit(self.0.parse::<$ty>().map_err(|e| param_err(format!("invalid route parameter '{}': {e}", self.0)))?) })*
+  };
+  (unsupported: $($fn_name:ident($($arg:ident: $ty:ty),*) => $msg:literal);* $(;)?) => {
+    $(fn $fn_name<V: Visitor<'de>>(self, $($arg: $ty,)* _: V) -> Result<V::Value, Self::Error> { Err(param_err($msg)) })*
+  };
+  (forward: $($fn_name:ident);* $(;)?) => {
+    $(fn $fn_name<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> { ParamValueDeserializer(self.single_value()?).$fn_name(v) })*
+  };
 }
 
 impl<'de> de::Deserializer<'de> for ParamValueDeserializer<'de> {
@@ -582,25 +772,35 @@ struct ParamsMapAccess<'de> {
 }
 impl<'de> MapAccess<'de> for ParamsMapAccess<'de> {
   type Error = de::value::Error;
-  cordis_http::fwd_methods! {
-    #[inline] fn next_key_seed[K: de::DeserializeSeed<'de>](&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> => {
-      let Some(p) = self.de.params else { return Ok(None) };
-      let (wn, n, check_dup) = (p.wc_name(), p.named_len(), p.has_dup_names());
-      let wc = wn.and_then(|_| p.wc_val(self.de.path));
-      while self.idx < n {
-        let i = self.idx;
-        self.idx += 1;
-        let k = p.named_key(i);
-        if (wn == Some(k) && wc.is_some()) || (check_dup && (i + 1..n).any(|j| p.named_key(j) == k)) { continue; }
-        if let Some(v) = p.named_val(i, self.de.path) { self.pending_val = Some(v); return seed.deserialize(k.into_deserializer()).map(Some); }
+  #[inline]
+  fn next_key_seed<K: de::DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
+    let Some(p) = self.de.params else { return Ok(None) };
+    let (wn, n, check_dup) = (p.wc_name(), p.named_len(), p.has_dup_names());
+    let wc = wn.and_then(|_| p.wc_val(self.de.path));
+    while self.idx < n {
+      let i = self.idx;
+      self.idx += 1;
+      let k = p.named_key(i);
+      if (wn == Some(k) && wc.is_some()) || (check_dup && (i + 1..n).any(|j| p.named_key(j) == k)) {
+        continue;
       }
-      if !self.wildcard_done {
-        self.wildcard_done = true;
-        if let (Some(k), Some(w)) = (wn, wc) { self.pending_val = Some(w); return seed.deserialize(k.into_deserializer()).map(Some); }
+      if let Some(v) = p.named_val(i, self.de.path) {
+        self.pending_val = Some(v);
+        return seed.deserialize(k.into_deserializer()).map(Some);
       }
-      Ok(None)
-    };
-    #[inline] fn next_value_seed[V: de::DeserializeSeed<'de>](&mut self, seed: V) -> Result<V::Value, Self::Error> => seed.deserialize(ParamValueDeserializer(self.pending_val.take().ok_or_else(|| param_err("missing route parameter value"))?));
+    }
+    if !self.wildcard_done {
+      self.wildcard_done = true;
+      if let (Some(k), Some(w)) = (wn, wc) {
+        self.pending_val = Some(w);
+        return seed.deserialize(k.into_deserializer()).map(Some);
+      }
+    }
+    Ok(None)
+  }
+  #[inline]
+  fn next_value_seed<V: de::DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
+    seed.deserialize(ParamValueDeserializer(self.pending_val.take().ok_or_else(|| param_err("missing route parameter value"))?))
   }
 }
 
@@ -609,7 +809,7 @@ impl<'de> de::Deserializer<'de> for ParamsDeserializer<'de> {
   serde::forward_to_deserialize_any! { map struct }
   impl_param_de!(forward: deserialize_bool; deserialize_i8; deserialize_i16; deserialize_i32; deserialize_i64; deserialize_i128; deserialize_u8; deserialize_u16; deserialize_u32; deserialize_u64; deserialize_u128; deserialize_f32; deserialize_f64; deserialize_char; deserialize_str; deserialize_string; deserialize_bytes; deserialize_byte_buf; deserialize_identifier);
   cordis_http::fwd_methods! {
-    #[inline] fn deserialize_any[V: Visitor<'de>](self, v: V) -> Result<V::Value, Self::Error> => v.visit_map(ParamsMapAccess { de: self, idx: 0, wildcard_done: false, pending_val: None });
+    fn deserialize_any[V: Visitor<'de>](self, v: V) -> Result<V::Value, Self::Error> => v.visit_map(ParamsMapAccess { de: self, idx: 0, wildcard_done: false, pending_val: None });
     fn deserialize_option[V: Visitor<'de>](self, v: V) -> Result<V::Value, Self::Error> => match self.seq_len() { 0 => v.visit_none(), 1 => v.visit_some(ParamValueDeserializer(self.single_value()?)), n => Err(param_err(format!("expected at most 1 route parameter, found {n}"))) };
     fn deserialize_unit[V: Visitor<'de>](self, v: V) -> Result<V::Value, Self::Error> => match self.seq_len() { 0 => v.visit_unit(), n => Err(param_err(format!("expected 0 route parameters, found {n}"))) };
     fn deserialize_unit_struct[V: Visitor<'de>](self, _: &'static str, v: V) -> Result<V::Value, Self::Error> => self.deserialize_unit(v);

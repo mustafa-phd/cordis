@@ -37,15 +37,16 @@ const CT_TEXT_HTML: StaticCt = static_ct!("text/html; charset=utf-8");
 const CT_JSON: StaticCt = static_ct!("application/json");
 const CT_POSTCARD: StaticCt = static_ct!(crate::protocol::POSTCARD_CONTENT_TYPE);
 
-cordis_http::fwd_methods! {
-  #[inline] fn set_static_ct(h: &mut Headers, ct: StaticCt, overwrite: bool) => {
-    #[cfg(not(target_arch = "wasm32"))] if overwrite || !h.contains_ntex(&ntex::http::header::CONTENT_TYPE) { h.set_ntex_header(ntex::http::header::CONTENT_TYPE, ct); }
-    #[cfg(target_arch = "wasm32")] if overwrite || !h.has("content-type") { h.set_str("content-type", ct); }
-  };
-  pub(crate) fn sanitize_status_text(raw: String) -> Option<String> => {
-    let val = match cordis_http::sanitize_header_value(&raw) { Cow::Borrowed(_) => raw, Cow::Owned(s) => s };
-    (!val.is_empty()).then_some(val)
-  };
+#[inline]
+fn set_static_ct(h: &mut Headers, ct: StaticCt, overwrite: bool) {
+  #[cfg(not(target_arch = "wasm32"))]
+  if overwrite || !h.contains_ntex(&ntex::http::header::CONTENT_TYPE) {
+    h.set_ntex_header(ntex::http::header::CONTENT_TYPE, ct);
+  }
+  #[cfg(target_arch = "wasm32")]
+  if overwrite || !h.has("content-type") {
+    h.set_str("content-type", ct);
+  }
 }
 
 pub enum FinalizedBody {
@@ -104,6 +105,14 @@ impl HttpResponseData {
   }
 }
 
+pub(crate) fn sanitize_status_text(raw: String) -> Option<String> {
+  let val = match cordis_http::sanitize_header_value(&raw) {
+    Cow::Borrowed(_) => raw,
+    Cow::Owned(s) => s,
+  };
+  (!val.is_empty()).then_some(val)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) enum NativeBody {
   Bytes(NativeBytes),
@@ -111,11 +120,11 @@ pub(crate) enum NativeBody {
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl NativeBody {
-  cordis_http::fwd_methods! {
-    pub(crate) fn into_finalized(self, content_length: Option<u64>) -> FinalizedBody => match self {
+  pub(crate) fn into_finalized(self, content_length: Option<u64>) -> FinalizedBody {
+    match self {
       Self::Bytes(b) => FinalizedBody::from_bytes(cordis_http::native_to_bytes(b)),
       Self::Stream(s) => FinalizedBody::Stream { stream: Mutex::new(Box::pin(s.map(|r| r.map(cordis_http::native_to_bytes)))), content_length },
-    };
+    }
   }
 }
 
@@ -126,15 +135,30 @@ struct ResponseInner {
   native: Option<NativeBody>,
 }
 impl ResponseInner {
-  cordis_http::fwd_methods! {
-    #[inline] fn set_vec(&mut self, b: Vec<u8>) => {
-      #[cfg(not(target_arch = "wasm32"))] { self.data.body = FinalizedBody::Empty; self.native = (!b.is_empty()).then(|| NativeBody::Bytes(NativeBytes::from(b))); }
-      #[cfg(target_arch = "wasm32")] { self.data.body = FinalizedBody::from_bytes(Bytes::from(b)); }
-      self.finalized = true;
-    };
+  #[inline]
+  fn set_vec(&mut self, b: Vec<u8>) {
     #[cfg(not(target_arch = "wasm32"))]
-    #[inline] fn set_native(&mut self, nb: Option<NativeBody>) => { self.data.body = FinalizedBody::Empty; self.native = nb; self.finalized = true; };
-    fn take_data(&mut self) -> HttpResponseData => { self.finalized = true; let st = self.data.status; std::mem::replace(&mut self.data, HttpResponseData::new(st, Bytes::new())) };
+    {
+      self.data.body = FinalizedBody::Empty;
+      self.native = (!b.is_empty()).then(|| NativeBody::Bytes(NativeBytes::from(b)));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      self.data.body = FinalizedBody::from_bytes(Bytes::from(b));
+    }
+    self.finalized = true;
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  #[inline]
+  fn set_native(&mut self, nb: Option<NativeBody>) {
+    self.data.body = FinalizedBody::Empty;
+    self.native = nb;
+    self.finalized = true;
+  }
+  fn take_data(&mut self) -> HttpResponseData {
+    self.finalized = true;
+    let st = self.data.status;
+    std::mem::replace(&mut self.data, HttpResponseData::new(st, Bytes::new()))
   }
 }
 
@@ -206,46 +230,124 @@ impl Response {
     pub fn stream(&self, s: BoxByteStream) -> &Self => self.finish(FinalizedBody::Stream { stream: Mutex::new(s), content_length: None });
     pub fn send(&self, value: impl IntoResponse) -> Res<&Self> => { value.into_response(self)?; Ok(self) };
   }
-  cordis_http::fwd_methods! {
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) fn reset_for_error(&self) {
+    const KEEP: &[&str] = &[
+      "access-control-allow-origin", "access-control-allow-credentials", "access-control-expose-headers", "access-control-allow-methods", "access-control-allow-headers", "access-control-max-age",
+      "vary",
+    ];
+    self.with_data(|d, fin| {
+      *fin = false;
+      (d.status, d.status_text, d.body) = (200, None, FinalizedBody::Empty);
+      if !d.headers.is_empty() {
+        d.headers.retain_keys(|k| KEEP.contains(&k));
+      }
+    });
+  }
+  pub fn redirect_with_status(&self, status: u16, location: impl AsRef<str>) -> Res<&Self> {
+    let loc = location.as_ref();
+    if !(300..=399).contains(&status) {
+      return Err(ServerError::internal("invalid redirect status"));
+    }
+    if loc.is_empty() || loc.bytes().any(|b| b < 0x20 || b == 0x7f) {
+      return Err(ServerError::internal("invalid redirect location"));
+    }
+    Ok(self.finish_empty(status, |h| h.set_str("location", loc)))
+  }
+  #[cfg(feature = "ssr")]
+  fn apply_ssr_options_inner(d: &mut HttpResponseData, opts: &cordis_ssr::RenderOptions) {
+    let data = std::cell::RefCell::new(d);
+    opts.apply_response_headers(
+      |s| data.borrow_mut().set_status(s),
+      |k| data.borrow().headers.has(k),
+      |k, v| data.borrow_mut().headers.set_sanitized(k, v),
+      |k, v| data.borrow_mut().headers.append_sanitized(k, v),
+    );
+  }
+  #[cfg(feature = "ssr")]
+  pub fn set_html_with_options(&self, html: impl Into<String>, opts: &cordis_ssr::RenderOptions) -> &Self {
+    let mut g = lock(&self.inner);
+    Self::apply_ssr_options_inner(&mut g.data, opts);
+    g.set_vec(html.into().into_bytes());
+    self
+  }
+  #[cfg(feature = "ssr")]
+  fn resolve_ssr_nonce(opts: &mut cordis_ssr::RenderOptions) -> Res<()> {
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn reset_for_error(&self) => {
-      const KEEP: &[&str] = &["access-control-allow-origin", "access-control-allow-credentials", "access-control-expose-headers", "access-control-allow-methods", "access-control-allow-headers", "access-control-max-age", "vary"];
-      self.with_data(|d, fin| { *fin = false; (d.status, d.status_text, d.body) = (200, None, FinalizedBody::Empty); if !d.headers.is_empty() { d.headers.retain_keys(|k| KEEP.contains(&k)); } });
-    };
-    pub fn redirect_with_status(&self, status: u16, location: impl AsRef<str>) -> Res<&Self> => {
-      let loc = location.as_ref();
-      if !(300..=399).contains(&status) { return Err(ServerError::internal("invalid redirect status")); }
-      if loc.is_empty() || loc.bytes().any(|b| b < 0x20 || b == 0x7f) { return Err(ServerError::internal("invalid redirect location")); }
-      Ok(self.finish_empty(status, |h| h.set_str("location", loc)))
-    };
-    #[cfg(feature = "ssr")]
-    fn apply_ssr_options_inner(d: &mut HttpResponseData, opts: &cordis_ssr::RenderOptions) => {
-      let data = std::cell::RefCell::new(d);
-      opts.apply_response_headers(|s| data.borrow_mut().set_status(s), |k| data.borrow().headers.has(k), |k, v| data.borrow_mut().headers.set_sanitized(k, v), |k, v| data.borrow_mut().headers.append_sanitized(k, v));
-    };
-    #[cfg(feature = "ssr")]
-    pub fn set_html_with_options(&self, html: impl Into<String>, opts: &cordis_ssr::RenderOptions) -> &Self => { let mut g = lock(&self.inner); Self::apply_ssr_options_inner(&mut g.data, opts); g.set_vec(html.into().into_bytes()); self };
-    #[cfg(feature = "ssr")]
-    fn resolve_ssr_nonce(opts: &mut cordis_ssr::RenderOptions) -> Res<()> => {
-      #[cfg(not(target_arch = "wasm32"))] if opts.nonce.is_none() && opts.nonce_policy == cordis_ssr::NoncePolicy::PerRequest { opts.nonce = Some(cordis_ssr::try_generate_csp_nonce().map_err(|e| ServerError::internal(format!("SSR nonce generation failed: {e}")))?); }
-      #[cfg(target_arch = "wasm32")] let _ = opts;
-      Ok(())
-    };
-    #[cfg(feature = "ssr")]
-    fn finish_ssr_stream(&self, f: impl FnOnce(&mut HttpResponseData) -> BoxByteStream) -> &Self => self.with_data(|d, fin| { let s = f(d); (d.body, *fin) = (FinalizedBody::Stream { stream: Mutex::new(s), content_length: None }, true); });
-    #[cfg(feature = "ssr")]
-    pub fn set_html_stream_with_options(&self, html: cordis_ssr::Html, mut opts: cordis_ssr::RenderOptions) -> &Self => {
-      if let Err(e) = Self::resolve_ssr_nonce(&mut opts) { opts.response.seal(); return self.with_data(|d, fin| { d.set_status(500); d.headers.set_str("content-type", "text/plain; charset=utf-8"); (d.body, *fin) = (FinalizedBody::from_bytes(Bytes::from(e.to_string())), true); }); }
-      self.finish_ssr_stream(|d| { Self::apply_ssr_options_inner(d, &opts); cordis_ssr::into_box_byte_stream(html, opts, |e| ServerError::internal(e.to_string())) })
-    };
-    #[cfg(feature = "ssr")]
-    pub fn set_prepared_stream(&self, prepared: cordis_ssr::PreparedStream) -> &Self => self.finish_ssr_stream(|d| { Self::apply_ssr_options_inner(d, prepared.options()); prepared.into_byte_stream(|e| ServerError::internal(e.to_string())) });
-    #[cfg(feature = "ssr")]
-    pub async fn set_html_stream_prepared(&self, html: cordis_ssr::Html, mut opts: cordis_ssr::RenderOptions) -> Res<&Self> => { Self::resolve_ssr_nonce(&mut opts)?; Ok(self.set_prepared_stream(cordis_ssr::prepare_stream_with_options(html, opts).await.map_err(|e| ServerError::internal(e.to_string()))?)) };
-    pub(crate) fn apply_data(&self, d: HttpResponseData) => { self.with_data(|dst, fin| { dst.set_status(d.status); if d.status_text.is_some() { dst.status_text = d.status_text; } dst.headers.extend_from(&d.headers); dst.force_close |= d.force_close; (dst.body, *fin) = (d.body, true); }); };
+    if opts.nonce.is_none() && opts.nonce_policy == cordis_ssr::NoncePolicy::PerRequest {
+      opts.nonce = Some(cordis_ssr::try_generate_csp_nonce().map_err(|e| ServerError::internal(format!("SSR nonce generation failed: {e}")))?);
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = opts;
+    Ok(())
+  }
+  #[cfg(feature = "ssr")]
+  fn finish_ssr_stream(&self, f: impl FnOnce(&mut HttpResponseData) -> BoxByteStream) -> &Self {
+    self.with_data(|d, fin| {
+      let s = f(d);
+      (d.body, *fin) = (FinalizedBody::Stream { stream: Mutex::new(s), content_length: None }, true);
+    })
+  }
+  #[cfg(feature = "ssr")]
+  pub fn set_html_stream_with_options(&self, html: cordis_ssr::Html, mut opts: cordis_ssr::RenderOptions) -> &Self {
+    if let Err(e) = Self::resolve_ssr_nonce(&mut opts) {
+      opts.response.seal();
+      return self.with_data(|d, fin| {
+        d.set_status(500);
+        d.headers.set_str("content-type", "text/plain; charset=utf-8");
+        (d.body, *fin) = (FinalizedBody::from_bytes(Bytes::from(e.to_string())), true);
+      });
+    }
+    self.finish_ssr_stream(|d| {
+      Self::apply_ssr_options_inner(d, &opts);
+      cordis_ssr::into_box_byte_stream(html, opts, |e| ServerError::internal(e.to_string()))
+    })
+  }
+  #[cfg(feature = "ssr")]
+  pub fn set_prepared_stream(&self, prepared: cordis_ssr::PreparedStream) -> &Self {
+    self.finish_ssr_stream(|d| {
+      Self::apply_ssr_options_inner(d, prepared.options());
+      prepared.into_byte_stream(|e| ServerError::internal(e.to_string()))
+    })
+  }
+  #[cfg(feature = "ssr")]
+  pub async fn set_html_stream_prepared(&self, html: cordis_ssr::Html, mut opts: cordis_ssr::RenderOptions) -> Res<&Self> {
+    Self::resolve_ssr_nonce(&mut opts)?;
+    Ok(self.set_prepared_stream(cordis_ssr::prepare_stream_with_options(html, opts).await.map_err(|e| ServerError::internal(e.to_string()))?))
+  }
+  pub(crate) fn apply_data(&self, d: HttpResponseData) {
+    self.with_data(|dst, fin| {
+      dst.set_status(d.status);
+      if d.status_text.is_some() {
+        dst.status_text = d.status_text;
+      }
+      dst.headers.extend_from(&d.headers);
+      dst.force_close |= d.force_close;
+      (dst.body, *fin) = (d.body, true);
+    });
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) fn into_native(self) -> (HttpResponseData, Option<NativeBody>) {
+    match Arc::try_unwrap(self.inner) {
+      Ok(mutex) => {
+        let inner = cordis_core::lock::into_inner(mutex);
+        (inner.data, inner.native)
+      }
+      Err(arc) => {
+        let mut g = lock(&arc);
+        (g.take_data(), g.native.take())
+      }
+    }
+  }
+  pub fn finalize(&self) -> HttpResponseData {
+    let mut g = lock(&self.inner);
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    let mut data = g.take_data();
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn into_native(self) -> (HttpResponseData, Option<NativeBody>) => match Arc::try_unwrap(self.inner) { Ok(m) => { let i = cordis_core::lock::into_inner(m); (i.data, i.native) } Err(a) => { let mut g = lock(&a); (g.take_data(), g.native.take()) } };
-    pub fn finalize(&self) -> HttpResponseData => { let mut g = lock(&self.inner); #[cfg_attr(target_arch = "wasm32", allow(unused_mut))] let mut data = g.take_data(); #[cfg(not(target_arch = "wasm32"))] if let Some(nb) = g.native.take() { data.body = nb.into_finalized(None); } data };
+    if let Some(nb) = g.native.take() {
+      data.body = nb.into_finalized(None);
+    }
+    data
   }
 }
 
