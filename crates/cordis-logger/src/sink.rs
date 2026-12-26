@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cordis_core::lock::lock;
@@ -131,75 +131,98 @@ const STATIC_ERRS: [&str; 4] = ["console exporter queue full; record dropped", "
 
 #[derive(Default)]
 pub(crate) struct ErrorSlot {
-  epoch: AtomicU32,      // Even = no error; Odd = error active.
-  static_kind: AtomicU8, // 0 = dynamic; 1..=4 = STATIC_ERRS[kind - 1].
+  // High 32 bits: epoch (Even = no error; Odd = error active).
+  // Low 8 bits: static_kind (0 = dynamic; 1..=4 = STATIC_ERRS[kind - 1]).
+  state: CachePadded<AtomicU64>,
   err: Mutex<Option<String>>,
 }
 impl ErrorSlot {
+  #[inline]
+  const fn pack(epoch: u32, kind: u8) -> u64 {
+    ((epoch as u64) << 32) | (kind as u64)
+  }
+  #[inline]
+  const fn unpack(state: u64) -> (u32, u8) {
+    ((state >> 32) as u32, state as u8)
+  }
+  #[inline]
+  const fn next_odd_epoch(cur: u32) -> u32 {
+    cur.wrapping_add(1 + (cur & 1))
+  }
   pub(crate) fn get(&self) -> Option<String> {
-    if (self.epoch.load(Ordering::Acquire) & 1) == 0 {
+    let (epoch, kind) = Self::unpack(self.state.0.load(Ordering::Acquire));
+    if (epoch & 1) == 0 {
       return None;
+    }
+    if let Some(msg) = (kind as usize).checked_sub(1).and_then(|i| STATIC_ERRS.get(i)) {
+      return Some((*msg).to_owned());
     }
     let g = lock(&self.err);
-    if (self.epoch.load(Ordering::Acquire) & 1) == 0 {
+    let (epoch, kind) = Self::unpack(self.state.0.load(Ordering::Acquire));
+    if (epoch & 1) == 0 {
       return None;
     }
-    if let Some(msg) = (self.static_kind.load(Ordering::Relaxed) as usize).checked_sub(1).and_then(|i| STATIC_ERRS.get(i)) {
+    if let Some(msg) = (kind as usize).checked_sub(1).and_then(|i| STATIC_ERRS.get(i)) {
       return Some((*msg).to_owned());
     }
     g.clone()
   }
   #[cold]
-  fn store_err(&self, err: Option<String>, kind: u8) {
-    *lock(&self.err) = err;
-    self.static_kind.store(kind, Ordering::Release);
-    let cur = self.epoch.load(Ordering::Relaxed);
-    self.epoch.store(cur.wrapping_add(1 + (cur & 1)), Ordering::Release);
-  }
-  #[cold]
   fn set_err(&self, err: String) {
-    self.store_err(Some(err), 0);
+    let mut g = lock(&self.err);
+    *g = Some(err);
+    let _ = self.state.0.try_update(Ordering::AcqRel, Ordering::Acquire, |st| {
+      let (cur, _) = Self::unpack(st);
+      Some(Self::pack(Self::next_odd_epoch(cur), 0))
+    });
   }
   #[inline]
   #[cfg(not(target_arch = "wasm32"))]
   fn epoch_relaxed(&self) -> u32 {
-    self.epoch.load(Ordering::Relaxed)
+    (self.state.0.load(Ordering::Relaxed) >> 32) as u32
   }
-  #[inline]
+  #[cold]
   #[cfg(not(target_arch = "wasm32"))]
   fn set_static_err(&self, kind: u8) {
-    if (self.epoch.load(Ordering::Relaxed) & 1) == 0 || self.static_kind.load(Ordering::Relaxed) != kind {
-      self.store_err(None, kind);
-    }
+    let _ = self.state.0.try_update(Ordering::AcqRel, Ordering::Acquire, |st| {
+      let (cur, _) = Self::unpack(st);
+      Some(Self::pack(Self::next_odd_epoch(cur), kind))
+    });
   }
   #[inline]
   #[cfg(not(target_arch = "wasm32"))]
   fn clear_if_epoch(&self, expected: u32) {
-    let cur = self.epoch.load(Ordering::Relaxed);
+    let st = self.state.0.load(Ordering::Relaxed);
+    let cur = (st >> 32) as u32;
     if (cur & 1) != 0 && cur == expected {
-      self.clear_if_epoch_slow(expected);
+      self.clear_if_epoch_slow(expected, st);
     }
   }
   #[cold]
   #[cfg(not(target_arch = "wasm32"))]
-  fn clear_if_epoch_slow(&self, expected: u32) {
+  fn clear_if_epoch_slow(&self, expected: u32, st: u64) {
+    let next = Self::pack(expected.wrapping_add(1), 0);
+    if (st as u8) != 0 {
+      let _ = self.state.0.compare_exchange(st, next, Ordering::AcqRel, Ordering::Relaxed);
+      return;
+    }
     let mut g = lock(&self.err);
-    let cur = self.epoch.load(Ordering::Acquire);
-    if (cur & 1) != 0 && cur == expected {
+    let cur_st = self.state.0.load(Ordering::Acquire);
+    let (cur, kind) = Self::unpack(cur_st);
+    if (cur & 1) != 0 && cur == expected && self.state.0.compare_exchange(cur_st, next, Ordering::AcqRel, Ordering::Relaxed).is_ok() && kind == 0 {
       *g = None;
-      self.static_kind.store(0, Ordering::Release);
-      self.epoch.store(cur.wrapping_add(1), Ordering::Release);
     }
   }
   #[cfg(target_arch = "wasm32")]
   fn set(&self, err: Option<String>) {
     match err {
       Some(e) => self.set_err(e),
-      None if (self.epoch.load(Ordering::Relaxed) & 1) != 0 => {
-        *lock(&self.err) = None;
-        let cur = self.epoch.load(Ordering::Relaxed);
-        if (cur & 1) != 0 {
-          self.epoch.store(cur.wrapping_add(1), Ordering::Release);
+      None if ((self.state.0.load(Ordering::Relaxed) >> 32) as u32 & 1) != 0 => {
+        let mut g = lock(&self.err);
+        let cur_st = self.state.0.load(Ordering::Acquire);
+        let (cur, _) = Self::unpack(cur_st);
+        if (cur & 1) != 0 && self.state.0.compare_exchange(cur_st, Self::pack(cur.wrapping_add(1), 0), Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+          *g = None;
         }
       }
       None => {}
@@ -372,6 +395,8 @@ mod backend {
     used_items: CachePadded<AtomicUsize>,
     used_bytes: CachePadded<AtomicUsize>,
     non_empty_mask: CachePadded<AtomicU64>,
+    budget_mask: CachePadded<AtomicU64>,
+    reclaiming: CachePadded<AtomicBool>,
     worker_sleeping: CachePadded<AtomicBool>,
     waiters_full: CachePadded<AtomicUsize>,
     closed: AtomicBool,
@@ -425,17 +450,62 @@ mod backend {
       }
     }
     #[inline]
-    fn release_unused_if_empty(&self, s: &mut ShardState<P>) {
-      if s.queue.is_empty() && (s.avail_items > 0 || s.avail_bytes > 0) {
+    fn release_unused_budget(&self, shard_idx: usize, s: &mut ShardState<P>) {
+      if s.avail_items > 0 || s.avail_bytes > 0 {
+        self.budget_mask.0.fetch_and(!(1u64 << shard_idx), Ordering::Release);
         self.release_budget(std::mem::take(&mut s.avail_items), std::mem::take(&mut s.avail_bytes));
       }
     }
+    #[cold]
+    fn reclaim_shard_budgets(&self, skip_shard: Option<usize>, idle_only: bool) -> bool {
+      let mut mask = self.budget_mask.0.load(Ordering::Acquire);
+      if idle_only {
+        mask &= !self.non_empty_mask.0.load(Ordering::Acquire);
+      }
+      if let Some(skip) = skip_shard {
+        mask &= !(1u64 << skip);
+      }
+      if mask == 0 {
+        return false;
+      }
+      if idle_only && self.reclaiming.0.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        return false;
+      }
+      let (mut rel_items, mut rel_bytes) = (0usize, 0usize);
+      while mask != 0 {
+        let idx = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let mut s = if idle_only {
+          match self.shards[idx].0.try_lock() {
+            Ok(g) => g,
+            Err(_) => continue,
+          }
+        } else {
+          lock(&self.shards[idx].0)
+        };
+        if idle_only && !s.queue.is_empty() {
+          continue;
+        }
+        rel_items += std::mem::take(&mut s.avail_items);
+        rel_bytes += std::mem::take(&mut s.avail_bytes);
+        self.budget_mask.0.fetch_and(!(1u64 << idx), Ordering::Release);
+      }
+      if idle_only {
+        self.reclaiming.0.store(false, Ordering::Release);
+      }
+      if rel_items > 0 || rel_bytes > 0 {
+        self.release_budget(rel_items, rel_bytes);
+        true
+      } else {
+        false
+      }
+    }
     #[inline]
-    fn ensure_budget_locked(&self, s: &mut ShardState<P>, payload_bytes: usize) -> bool {
-      (s.avail_items > 0 && s.avail_bytes >= payload_bytes) || self.ensure_budget_slow(s, payload_bytes)
+    fn ensure_budget_locked(&self, shard_idx: usize, s: &mut ShardState<P>, payload_bytes: usize) -> bool {
+      (s.avail_items > 0 && s.avail_bytes >= payload_bytes) || self.ensure_budget_slow(shard_idx, s, payload_bytes)
     }
     #[cold]
-    fn ensure_budget_slow(&self, s: &mut ShardState<P>, payload_bytes: usize) -> bool {
+    fn ensure_budget_slow(&self, shard_idx: usize, s: &mut ShardState<P>, payload_bytes: usize) -> bool {
       let granted_items = if s.avail_items == 0 { Self::try_reserve(&self.used_items.0, self.cap, 1, self.batch_items) } else { 0 };
       if s.avail_items == 0 && granted_items == 0 {
         return false;
@@ -454,6 +524,9 @@ mod backend {
       if !bytes_ok && granted_items > 0 {
         s.avail_items -= granted_items;
         self.release_budget(granted_items, 0);
+      }
+      if bytes_ok && (s.avail_items > 1 || s.avail_bytes > payload_bytes) {
+        self.budget_mask.0.fetch_or(1u64 << shard_idx, Ordering::Release);
       }
       bytes_ok
     }
@@ -515,6 +588,9 @@ mod backend {
             };
 
             if mask == 0 && !is_closed && pending_flushes.is_empty() {
+              if worker_q.budget_mask.0.load(Ordering::Acquire) != 0 {
+                worker_q.reclaim_shard_budgets(None, false);
+              }
               let mut p = lock(&worker_q.park);
               loop {
                 if p.closed || !p.flushes.is_empty() || worker_q.urgent.load(Ordering::Acquire) {
@@ -564,7 +640,15 @@ mod backend {
                 || worker_q.used_bytes.0.load(Ordering::Relaxed) > worker_q.max_bytes / 2;
               let (batch_items, batch_bytes, unused_items, unused_bytes) = {
                 let mut s = lock(&worker_q.shards[idx].0);
-                let (ui, ub) = if low_budget { (std::mem::take(&mut s.avail_items), std::mem::take(&mut s.avail_bytes)) } else { (0, 0) };
+                let (ui, ub) = if low_budget {
+                  let (ui, ub) = (std::mem::take(&mut s.avail_items), std::mem::take(&mut s.avail_bytes));
+                  if ui > 0 || ub > 0 {
+                    worker_q.budget_mask.0.fetch_and(!(1u64 << idx), Ordering::Release);
+                  }
+                  (ui, ub)
+                } else {
+                  (0, 0)
+                };
                 if s.queue.is_empty() {
                   (0, 0, ui, ub)
                 } else {
@@ -658,29 +742,34 @@ mod backend {
     #[inline]
     fn send_with(&self, payload_bytes: usize, mut make_rec: impl FnMut(&mut Vec<u8>) -> QueuedRecord<P>, ctx: &SendCtx<'_>) -> Result<(), String> {
       let shard_idx = producer_shard_idx();
+      let mut reclaimed_once = false;
       loop {
         let outcome = {
           let mut s = lock(&self.q.shards[shard_idx].0);
           if self.q.closed.load(Ordering::Acquire) || ctx.is_closed() {
-            self.q.release_unused_if_empty(&mut s);
+            self.q.release_unused_budget(shard_idx, &mut s);
             return ctx.fail(true);
           }
           let is_oversized = payload_bytes > self.q.max_bytes;
           let have_budget = if is_oversized {
             ctx.mode == BackpressureMode::Block && {
-              self.q.release_unused_if_empty(&mut s);
+              self.q.release_unused_budget(shard_idx, &mut s);
               self.q.try_reserve_oversized_empty(payload_bytes)
             }
           } else {
-            self.q.ensure_budget_locked(&mut s, payload_bytes)
+            self.q.ensure_budget_locked(shard_idx, &mut s, payload_bytes)
           };
           if !have_budget {
-            self.q.release_unused_if_empty(&mut s);
+            self.q.release_unused_budget(shard_idx, &mut s);
             if ctx.mode == BackpressureMode::Lossy {
-              ctx.dropped.fetch_add(1, Ordering::Relaxed);
-              return ctx.fail(false);
+              if is_oversized || reclaimed_once {
+                ctx.dropped.fetch_add(1, Ordering::Relaxed);
+                return ctx.fail(false);
+              }
+              Some(Err(()))
+            } else {
+              None
             }
-            None
           } else {
             if !is_oversized {
               (s.avail_items, s.avail_bytes) = (s.avail_items - 1, s.avail_bytes - payload_bytes);
@@ -695,15 +784,27 @@ mod backend {
             if was_empty {
               self.q.non_empty_mask.0.fetch_or(1u64 << shard_idx, Ordering::SeqCst);
             }
-            Some(was_empty && self.q.worker_sleeping.0.load(Ordering::SeqCst))
+            Some(Ok(was_empty && self.q.worker_sleeping.0.load(Ordering::SeqCst)))
           }
         };
-        if let Some(wake) = outcome {
-          if wake {
-            let _g = lock(&self.q.park);
-            self.q.not_empty.notify_one();
+        if let Some(res) = outcome {
+          match res {
+            Ok(wake) => {
+              if wake {
+                let _g = lock(&self.q.park);
+                self.q.not_empty.notify_one();
+              }
+              return Ok(());
+            }
+            Err(()) => {
+              reclaimed_once = true;
+              if self.q.reclaim_shard_budgets(Some(shard_idx), true) {
+                continue;
+              }
+              ctx.dropped.fetch_add(1, Ordering::Relaxed);
+              return ctx.fail(false);
+            }
           }
-          return Ok(());
         }
         let mut p = lock(&self.q.park);
         self.q.waiters_full.0.fetch_add(1, Ordering::SeqCst);
@@ -731,15 +832,28 @@ mod backend {
       if self.q.closed.load(Ordering::Acquire) || ctx.is_closed() {
         return Some(true);
       }
-      let s = lock(&self.q.shards[producer_shard_idx()].0);
-      if self.q.closed.load(Ordering::Acquire) || ctx.is_closed() {
-        return Some(true);
-      }
-      if (s.avail_items == 0 && self.q.used_items.0.load(Ordering::Acquire) >= self.q.cap) || (s.avail_bytes == 0 && self.q.used_bytes.0.load(Ordering::Acquire) >= self.q.max_bytes) {
-        ctx.dropped.fetch_add(1, Ordering::Relaxed);
-        Some(false)
-      } else {
-        None
+      let shard_idx = producer_shard_idx();
+      let is_full = || {
+        let s = lock(&self.q.shards[shard_idx].0);
+        if self.q.closed.load(Ordering::Acquire) || ctx.is_closed() {
+          return Ok(true);
+        }
+        Err((s.avail_items == 0 && self.q.used_items.0.load(Ordering::Acquire) >= self.q.cap) || (s.avail_bytes == 0 && self.q.used_bytes.0.load(Ordering::Acquire) >= self.q.max_bytes))
+      };
+      match is_full() {
+        Ok(closed) => Some(closed),
+        Err(false) => None,
+        Err(true) => {
+          if self.q.reclaim_shard_budgets(Some(shard_idx), true) {
+            match is_full() {
+              Ok(closed) => return Some(closed),
+              Err(false) => return None,
+              Err(true) => {}
+            }
+          }
+          ctx.dropped.fetch_add(1, Ordering::Relaxed);
+          Some(false)
+        }
       }
     }
     fn flush_blocking(&self) {

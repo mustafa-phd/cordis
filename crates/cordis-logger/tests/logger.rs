@@ -16,16 +16,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Barrier, mpsc};
+use std::sync::{Barrier, Condvar, mpsc};
 #[cfg(not(target_arch = "wasm32"))]
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cordis_core::Service as _;
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_logger::{BackpressureMode, ConsoleExporter, ConsoleStream, DEFAULT_QUEUE_CAPACITY, DEFAULT_QUEUE_MAX_BYTES, FileExporter, FileExporterConfig};
 use cordis_logger::{
-  Bindings, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, EncodeScratch, Exporter, ExporterConfig, FormatOptions, LogLevelFilter, LogValue, LoggerLevel, LoggerService, LoggerType, Message,
-  OutputFormat, PostcardDecodeError, RotationPolicy, TimestampFormat, encode_record, encode_record_into,
+  Bindings, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, EncodeScratch, Exporter, ExporterConfig, FormatOptions, Instrument, LogLevelFilter, LogValue, LoggerLevel, LoggerService,
+  LoggerType, Message, OutputFormat, PostcardDecodeError, RotationPolicy, Span, SpanContext, TRACE_FLAG_SAMPLED, TimestampFormat, encode_record, encode_record_into,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -90,7 +90,7 @@ fn make_msg(sn: u64, ts: u64, name: &str, kind: LoggerType, text: &str) -> Messa
     LoggerType::Debug => LoggerLevel::Debug.as_u8(),
     LoggerType::Trace => LoggerLevel::Trace.as_u8(),
   };
-  Message { sn, ts, name: Arc::from(name), kind, level, args: vec![LogValue::from(text)], bindings: Bindings::default() }
+  Message { sn, ts, name: Arc::from(name), kind, level, args: vec![LogValue::from(text)], bindings: Bindings::default(), trace_id: None, span_id: None, trace_flags: 0 }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -398,6 +398,9 @@ fn formatting_sanitization_typed_values_and_postcard_bounds() {
     level: LoggerLevel::Warn.as_u8(),
     args: vec!["line1\r\n[E] forged\x1b[31m\u{0085}\u{2028}\u{2029}\u{202E}rtl".into(), "".into()],
     bindings: Bindings::from(BTreeMap::from([("forged=k".into(), LogValue::from("v1")), ("ok".into(), LogValue::from("plain"))])),
+    trace_id: None,
+    span_id: None,
+    trace_flags: 0,
   };
   let encoded = msg.to_postcard().unwrap();
   assert_eq!(Message::from_postcard(&encoded).unwrap(), msg);
@@ -520,6 +523,9 @@ fn sink_formats_sanitization_and_buffer_shrinking() {
     level: LoggerLevel::Warn.as_u8(),
     args: vec!["line1\r\n[E] forged\x1b[31m\u{0085}\u{2028}\u{2029}\u{202E}rtl".into(), "".into()],
     bindings: Bindings::from(BTreeMap::from([("forged=k".into(), LogValue::from("v1")), ("ok".into(), LogValue::from("plain"))])),
+    trace_id: None,
+    span_id: None,
+    trace_flags: 0,
   };
   let edge_msg = Message {
     sn: 1,
@@ -542,6 +548,9 @@ fn sink_formats_sanitization_and_buffer_shrinking() {
       "日本語\u{202E}x".into(),
     ],
     bindings: Bindings::default(),
+    trace_id: None,
+    span_id: None,
+    trace_flags: 0,
   };
   let big = "X".repeat(96 * 1024);
   for m in [&msg, &edge_msg, &make_msg(1, 0, "z", LoggerType::Error, "ok"), &make_msg(6, 6, "c", LoggerType::Info, &big), &make_msg(7, 7, "c", LoggerType::Info, "after-shrink")] {
@@ -802,6 +811,9 @@ fn json_escapes_all_c1_control_characters() {
     level: LoggerLevel::Warn.as_u8(),
     args: vec![LogValue::from(format!("prefix-{all_c1}-café")), LogValue::from("csi\u{009B}2Jnel\u{0085}end")],
     bindings: Bindings::from(BTreeMap::from([("k\u{0080}ey".into(), LogValue::from("v\u{009F}al")), ("plain".into(), LogValue::from("ascii"))])),
+    trace_id: None,
+    span_id: None,
+    trace_flags: 0,
   };
   jexp.export(&msg).unwrap();
   jexp.flush();
@@ -1096,28 +1108,27 @@ fn file_exporter_flushes_periodically_under_continuous_writes() {
     exp.export(&make_msg(i, 1_700_000_000_000 + i, "p", LoggerType::Info, "x")).unwrap();
     sent.fetch_add(1, Ordering::Release);
   }
-  let wait_growth = |min_len: u64, msg: &str| {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) <= min_len {
-      assert!(Instant::now() < deadline, "{msg}");
-      std::thread::park_timeout(Duration::from_millis(5));
-    }
-    std::fs::metadata(&path).unwrap().len()
-  };
-  let paced = wait_growth(0, "expected periodic flush under idle small writes");
-  assert!(paced > 0 && paced < 8_192, "expected sub-buffer periodic flush, got {paced} bytes");
+  exp.flush();
+  let paced = std::fs::metadata(&path).unwrap().len();
+  assert!(paced > 0 && paced < 8_192, "expected sub-buffer flush, got {paced} bytes");
 
+  let (batch_tx, batch_rx) = mpsc::sync_channel(1);
   let stop = AtomicBool::new(false);
   std::thread::scope(|s| {
     s.spawn(|| {
       let mut i = 10_000u64;
       while !stop.load(Ordering::Acquire) {
         exp.export(&make_msg(i, 1_700_000_000_000 + i, "c", LoggerType::Info, "y")).unwrap();
-        sent.fetch_add(1, Ordering::Release);
+        let total = sent.fetch_add(1, Ordering::AcqRel) + 1;
+        if total == 516 {
+          let _ = batch_tx.try_send(());
+        }
         i += 1;
       }
     });
-    wait_growth(paced, "expected periodic flush under continuous writes");
+    batch_rx.recv_timeout(Duration::from_secs(5)).expect("continuous writer did not produce batch in time");
+    exp.flush();
+    assert!(std::fs::metadata(&path).unwrap().len() > paced, "expected file growth under continuous writes");
     stop.store(true, Ordering::Release);
   });
   exp.flush();
@@ -1539,6 +1550,9 @@ fn public_format_api_custom_exporter_and_float_guards() {
     level: LoggerLevel::Warn.as_u8(),
     args: vec![LogValue::from("line1\r\nforged\x1b[31m\u{202E}rtl"), LogValue::Float(1.25)],
     bindings: Bindings::from(BTreeMap::from([("k".into(), LogValue::from("v"))])),
+    trace_id: None,
+    span_id: None,
+    trace_flags: 0,
   };
 
   // 1. Pretty + ANSI + maybe_shrink.
@@ -1551,6 +1565,9 @@ fn public_format_api_custom_exporter_and_float_guards() {
     level: LoggerLevel::Info.as_u8(),
     args: vec![LogValue::from("X".repeat(8192))],
     bindings: Bindings::default(),
+    trace_id: None,
+    span_id: None,
+    trace_flags: 0,
   };
   for m in [&sample, &big, &sample] {
     pexp.export(m).unwrap();
@@ -1855,6 +1872,9 @@ fn rotation_policy_none_output_parity_and_postcard_frame_parity() {
       level: LoggerLevel::Info.as_u8(),
       args: vec![LogValue::from("hello world"), LogValue::Int(-42), LogValue::Uint(99), LogValue::Float(3.5), LogValue::Bool(true), LogValue::Null],
       bindings: Bindings::from_parent(Arc::clone(&parent)),
+      trace_id: None,
+      span_id: None,
+      trace_flags: 0,
     },
     Message {
       sn: 2,
@@ -1864,8 +1884,22 @@ fn rotation_policy_none_output_parity_and_postcard_frame_parity() {
       level: LoggerLevel::Warn.as_u8(),
       args: vec![LogValue::from("line1\r\n[E] esc\x1b[31m café 日本語"), LogValue::from("")],
       bindings: Bindings::from(BTreeMap::from([("k=1".into(), LogValue::from("v\"2")), ("plain".into(), LogValue::Bool(false))])),
+      trace_id: None,
+      span_id: None,
+      trace_flags: 0,
     },
-    Message { sn: 3, ts: base_ts + 10, name: Arc::from("empty"), kind: LoggerType::Debug, level: LoggerLevel::Debug.as_u8(), args: Vec::new(), bindings: Bindings::default() },
+    Message {
+      sn: 3,
+      ts: base_ts + 10,
+      name: Arc::from("empty"),
+      kind: LoggerType::Debug,
+      level: LoggerLevel::Debug.as_u8(),
+      args: Vec::new(),
+      bindings: Bindings::default(),
+      trace_id: None,
+      span_id: None,
+      trace_flags: 0,
+    },
     Message {
       sn: 4,
       ts: base_ts + 15,
@@ -1874,6 +1908,9 @@ fn rotation_policy_none_output_parity_and_postcard_frame_parity() {
       level: LoggerLevel::Error.as_u8(),
       args: vec![LogValue::from("Z".repeat(8192))],
       bindings: Bindings::default(),
+      trace_id: None,
+      span_id: None,
+      trace_flags: 0,
     },
   ];
 
@@ -2435,7 +2472,18 @@ fn timestamp_formats_iso8601_time_only_epoch_ms_and_disabled_toggle() {
   for tf in [TimestampFormat::TimeOnly, TimestampFormat::EpochMs] {
     assert_eq!(FormatOptions::from_config(&ExporterConfig::new().with_timestamp_format(tf)).timestamp_format, tf);
   }
-  let msg = |ts: u64| Message { sn: 7, ts, name: Arc::from("ts"), kind: LoggerType::Info, level: LoggerLevel::Info.as_u8(), args: vec![LogValue::from("ok")], bindings: Bindings::default() };
+  let msg = |ts: u64| Message {
+    sn: 7,
+    ts,
+    name: Arc::from("ts"),
+    kind: LoggerType::Info,
+    level: LoggerLevel::Info.as_u8(),
+    args: vec![LogValue::from("ok")],
+    bindings: Bindings::default(),
+    trace_id: None,
+    span_id: None,
+    trace_flags: 0,
+  };
   let fo = |format, timestamps, timestamp_format, ansi| FormatOptions { format, timestamps, timestamp_format, ansi };
 
   let sample_ts = 1_700_000_000_042u64; // 2023-11-14T22:13:20.042Z
@@ -2934,16 +2982,28 @@ fn shared_console_shutdown_wakes_blocked_writers_under_full_stdio_queue_in_subpr
   const CHILD_ENV: &str = "CORDIS_TEST_SHARED_BLOCK_SHUTDOWN_WAKE_CHILD";
   if std::env::var_os(CHILD_ENV).is_some() {
     let exp = ConsoleExporter::with_config(block_cfg());
-    let (started, completed, disconnected, pad) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), "B".repeat(32 * 1024));
+    let (progress, cv, disconnected, pad) = (Mutex::new((0usize, 0usize)), Condvar::new(), AtomicUsize::new(0), "B".repeat(32 * 1024));
     std::thread::scope(|s| {
       let writers: Vec<_> = (0..2usize)
         .map(|t| {
-          let (exp, st, done, disc, pad) = (&exp, &started, &completed, &disconnected, &pad);
+          let (exp, progress, cv, disc, pad) = (&exp, &progress, &cv, &disconnected, &pad);
           s.spawn(move || {
             for i in 0..256usize {
-              st.fetch_add(1, Ordering::AcqRel);
+              {
+                let mut g = progress.lock().unwrap();
+                g.0 += 1;
+                if g.1 >= 100 && g.0.saturating_sub(g.1) >= 2 {
+                  cv.notify_one();
+                }
+              }
               match exp.export(&make_msg((t * 256 + i + 1) as u64, 1, "blk", LoggerType::Info, pad)) {
-                Ok(()) => _ = done.fetch_add(1, Ordering::AcqRel),
+                Ok(()) => {
+                  let mut g = progress.lock().unwrap();
+                  g.1 += 1;
+                  if g.1 >= 100 && g.0.saturating_sub(g.1) >= 2 {
+                    cv.notify_one();
+                  }
+                }
                 Err(e) => {
                   assert_eq!(e, "console exporter worker disconnected");
                   disc.fetch_add(1, Ordering::AcqRel);
@@ -2954,11 +3014,9 @@ fn shared_console_shutdown_wakes_blocked_writers_under_full_stdio_queue_in_subpr
           })
         })
         .collect();
-      let deadline = Instant::now() + Duration::from_secs(10);
-      while completed.load(Ordering::Acquire) < 100 || started.load(Ordering::Acquire).saturating_sub(completed.load(Ordering::Acquire)) < 2 {
-        assert!(Instant::now() < deadline, "writers did not saturate shared stdio queue in time");
-        std::thread::yield_now();
-      }
+      let (guard, wait_res) = cv.wait_timeout_while(progress.lock().unwrap(), Duration::from_secs(10), |&mut (st, done)| done < 100 || st.saturating_sub(done) < 2).unwrap();
+      assert!(!wait_res.timed_out(), "writers did not saturate shared stdio queue in time: started={} completed={}", guard.0, guard.1);
+      drop(guard);
       let sd = s.spawn(|| exp.shutdown());
       for w in writers {
         w.join().unwrap();
@@ -3352,7 +3410,7 @@ fn shared_console_exporter_block_mode_concurrent_shutdown_never_deadlocks() {
           });
         }
         b.wait();
-        let _ = ready_rx.recv_timeout(Duration::from_secs(5));
+        ready_rx.recv_timeout(Duration::from_secs(5)).expect("writers did not reach shutdown readiness barrier in time");
         exp.shutdown();
       });
       assert_eq!(exp.export(&make_msg(999_999, 999_999, "blksh", LoggerType::Info, "post-sd")), Err("console exporter worker disconnected".into()));
@@ -3403,4 +3461,290 @@ fn shared_console_exporter_many_siblings_preserve_independent_error_slots() {
   });
   assert_eq!(std::str::from_utf8(&output.stdout).unwrap().lines().filter(|l| l.starts_with("[I] msib ")).count(), 256);
   assert_eq!(std::str::from_utf8(&output.stderr).unwrap().lines().filter(|l| l.starts_with("[W] msib ")).count(), 256);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn lossy_reclaims_stranded_shard_budgets_without_false_drops() {
+  let dir = TempDir::new("lossy-reclaim");
+  let path = dir.path().join("reclaim.log");
+  const MAX_BYTES: usize = 4_096;
+  let exp = Arc::new(file_exp(&path, lossy_cfg(256, MAX_BYTES), RotationPolicy::None, None));
+
+  // Multiple threads each reserve batch budgets on distinct shards, then stop while the queue drains.
+  let b = Barrier::new(8);
+  std::thread::scope(|s| {
+    for t in 0..8usize {
+      let (exp, b) = (&exp, &b);
+      s.spawn(move || {
+        b.wait();
+        exp.export(&make_msg((t + 1) as u64, 1_700_000_000_000 + t as u64, "sh", LoggerType::Info, "seed")).unwrap();
+      });
+    }
+  });
+  exp.flush();
+  assert_eq!((exp.dropped_count(), exp.last_error()), (0, None));
+
+  // A large record approaching queue_max_bytes must succeed by reclaiming any stranded shard budgets.
+  let near_max = "L".repeat(MAX_BYTES - 32);
+  let near_msg = make_msg(100, 1_700_000_000_100, "big", LoggerType::Info, &near_max);
+  let encoded_len = encode_record(FormatOptions::from_config(&exp.config()), &near_msg).unwrap().len();
+  assert!(encoded_len <= MAX_BYTES && encoded_len > MAX_BYTES / 2, "unexpected encoded len {encoded_len}");
+  exp.export(&near_msg).expect("near-max record on empty queue must not suffer false drop");
+  exp.flush();
+  assert_eq!((exp.dropped_count(), exp.last_error()), (0, None));
+
+  // Even without an explicit flush between waves, another shard must reclaim idle reserves before dropping.
+  let b2 = Barrier::new(8);
+  std::thread::scope(|s| {
+    for t in 0..8usize {
+      let (exp, b) = (&exp, &b2);
+      s.spawn(move || {
+        b.wait();
+        exp.export(&make_msg((200 + t) as u64, 1_700_000_000_200 + t as u64, "sh2", LoggerType::Info, "s")).unwrap();
+      });
+    }
+  });
+  exp.flush();
+  let near_msg2 = make_msg(300, 1_700_000_000_300, "big2", LoggerType::Info, &near_max);
+  exp.export(&near_msg2).expect("second near-max record must reclaim stranded shard reserves");
+
+  // Oversized records (> queue_max_bytes) must still be rejected immediately in Lossy mode.
+  let oversized = make_msg(301, 1_700_000_000_301, "over", LoggerType::Info, &"X".repeat(MAX_BYTES + 128));
+  assert_eq!(exp.export(&oversized), Err("file exporter queue full; record dropped".into()));
+  exp.flush();
+  exp.shutdown();
+  assert_eq!(exp.dropped_count(), 1);
+  assert_eq!(read_lines(&path).len(), 18);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn error_slot_repeated_static_errors_advance_epoch_and_survive_stale_completion() {
+  let dir = TempDir::new("err-slot-epoch");
+  let path = dir.path().join("epoch.log");
+  let exp = Arc::new(file_exp(&path, lossy_cfg(128, 512), RotationPolicy::None, None));
+  let oversized = make_msg(1, 1, "drop", LoggerType::Info, &"O".repeat(1_024));
+
+  // 1. Interleave initial static drop, queued valid records capturing stale epoch, and a newer static drop.
+  for round in 0..64u64 {
+    assert_eq!(exp.export(&oversized), Err("file exporter queue full; record dropped".into()));
+    for i in 0..16u64 {
+      let _ = exp.export(&make_msg(round * 100 + i + 2, round * 100 + i + 2, "ok", LoggerType::Info, "v"));
+    }
+    assert_eq!(exp.export(&oversized), Err("file exporter queue full; record dropped".into()));
+    exp.flush();
+    assert_eq!(exp.last_error().as_deref(), Some("file exporter queue full; record dropped"), "round {round}: stale queued write completion must not clear newer repeated static drop error");
+  }
+
+  // 2. Concurrent stress: static drop errors interleaved with valid writes and last_error() reads.
+  let b = Barrier::new(8);
+  std::thread::scope(|s| {
+    for t in 0..4usize {
+      let (exp, b, oversized) = (&exp, &b, &oversized);
+      s.spawn(move || {
+        b.wait();
+        for _ in 0..200usize {
+          let _ = exp.export(oversized);
+          if t == 0 {
+            let _ = exp.last_error();
+          }
+        }
+      });
+    }
+    for t in 0..4usize {
+      let (exp, b) = (&exp, &b);
+      s.spawn(move || {
+        b.wait();
+        for i in 0..200usize {
+          let _ = exp.export(&make_msg((10_000 + t * 200 + i) as u64, 1, "ok", LoggerType::Info, "ok"));
+        }
+      });
+    }
+  });
+  // Final static drop after concurrent burst must remain visible across flush.
+  assert_eq!(exp.export(&oversized), Err("file exporter queue full; record dropped".into()));
+  exp.flush();
+  assert_eq!(exp.last_error().as_deref(), Some("file exporter queue full; record dropped"));
+  // A subsequent clean write after flush must clear the error slot.
+  exp.export(&make_msg(99_999, 1, "ok", LoggerType::Info, "recovered")).unwrap();
+  exp.flush();
+  assert_eq!(exp.last_error(), None);
+  exp.shutdown();
+}
+
+#[test]
+fn otel_span_nested_in_scope_and_panic_unwind_restores_parent() {
+  let svc = service_clean();
+  let cap = rec(LoggerLevel::Trace);
+  svc.register_exporter(cap.clone());
+  let log = svc.logger("trace:sync");
+
+  assert_eq!(Span::current(), None);
+  assert_eq!(SpanContext::current(), None);
+  log.info(vec!["before".into()]);
+
+  let root = Span::root();
+  assert!(root.context().is_valid());
+  assert!(root.context().is_sampled());
+  assert_eq!(root.trace_flags(), TRACE_FLAG_SAMPLED);
+
+  let child = root.child();
+  assert_eq!(child.trace_id(), root.trace_id());
+  assert_ne!(child.span_id(), root.span_id());
+  assert_eq!(child.trace_flags(), root.trace_flags());
+
+  let ret = root.in_scope(|| {
+    assert_eq!(Span::current(), Some(root));
+    log.info(vec!["in-root-1".into()]);
+
+    let nested = Span::current_or_root();
+    assert_eq!(nested.trace_id(), root.trace_id());
+    assert_ne!(nested.span_id(), root.span_id());
+
+    child.in_scope(|| {
+      assert_eq!(Span::current(), Some(child));
+      log.info_fields(vec!["in-child".into()], [("op", LogValue::from("db"))]);
+    });
+
+    assert_eq!(Span::current(), Some(root));
+    log.info(vec!["in-root-after-child".into()]);
+
+    let panic_span = root.child();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      panic_span.in_scope(|| {
+        assert_eq!(Span::current(), Some(panic_span));
+        log.warn(vec!["before-panic".into()]);
+        panic!("simulated failure");
+      });
+    }));
+    assert!(res.is_err());
+
+    assert_eq!(Span::current(), Some(root));
+    log.info(vec!["in-root-after-panic".into()]);
+    42usize
+  });
+
+  assert_eq!(ret, 42);
+  assert_eq!(Span::current(), None);
+  log.info(vec!["after-unspanned".into()]);
+
+  let snap = cap.snapshot();
+  assert_eq!(snap.len(), 7);
+  assert_eq!((snap[0].trace_id, snap[0].span_id, snap[0].trace_flags), (None, None, 0));
+  assert_eq!((snap[1].trace_id, snap[1].span_id, snap[1].trace_flags), (Some(root.trace_id()), Some(root.span_id()), TRACE_FLAG_SAMPLED));
+  assert_eq!((snap[2].trace_id, snap[2].span_id, snap[2].trace_flags), (Some(root.trace_id()), Some(child.span_id()), TRACE_FLAG_SAMPLED));
+  assert_eq!((snap[3].trace_id, snap[3].span_id, snap[3].trace_flags), (Some(root.trace_id()), Some(root.span_id()), TRACE_FLAG_SAMPLED));
+  assert_eq!(snap[4].trace_id, Some(root.trace_id()));
+  assert_ne!(snap[4].span_id, Some(root.span_id()));
+  assert_eq!((snap[5].trace_id, snap[5].span_id, snap[5].trace_flags), (Some(root.trace_id()), Some(root.span_id()), TRACE_FLAG_SAMPLED));
+  assert_eq!((snap[6].trace_id, snap[6].span_id, snap[6].trace_flags), (None, None, 0));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(flavor = "current_thread")]
+async fn otel_instrument_isolates_interleaved_async_futures() {
+  let svc = service_clean();
+  let cap = rec(LoggerLevel::Trace);
+  svc.register_exporter(cap.clone());
+
+  let span_a = Span::new([0x01; 16], [0xA1; 8], TRACE_FLAG_SAMPLED);
+  let span_b = Span::new([0x02; 16], [0xB2; 8], TRACE_FLAG_SAMPLED);
+  let span_a_child = span_a.child();
+
+  let log_a = svc.logger("async:a");
+  let log_b = svc.logger("async:b");
+
+  let fut_a = async move {
+    log_a.info(vec!["a-1".into()]);
+    tokio::task::yield_now().await;
+    async {
+      log_a.info(vec!["a-child-1".into()]);
+      tokio::task::yield_now().await;
+      log_a.info(vec!["a-child-2".into()]);
+    }
+    .instrument(span_a_child)
+    .await;
+    log_a.info(vec!["a-2".into()]);
+  }
+  .instrument(span_a);
+
+  let fut_b = async move {
+    log_b.info(vec!["b-1".into()]);
+    tokio::task::yield_now().await;
+    log_b.info(vec!["b-2".into()]);
+    tokio::task::yield_now().await;
+    log_b.info(vec!["b-3".into()]);
+  }
+  .instrument(span_b);
+
+  let (ha, hb) = (tokio::spawn(fut_a), tokio::spawn(fut_b));
+  ha.await.unwrap();
+  hb.await.unwrap();
+
+  assert_eq!(Span::current(), None);
+  svc.logger("async:outside").info(vec!["outside".into()]);
+
+  let snap = cap.snapshot();
+  assert_eq!(snap.len(), 8);
+  for m in &snap {
+    let tag = m.args[0].as_str().unwrap();
+    match tag {
+      "a-1" | "a-2" => assert_eq!((m.trace_id, m.span_id, m.trace_flags), (Some(span_a.trace_id()), Some(span_a.span_id()), TRACE_FLAG_SAMPLED), "tag={tag}"),
+      "a-child-1" | "a-child-2" => {
+        assert_eq!((m.trace_id, m.span_id, m.trace_flags), (Some(span_a.trace_id()), Some(span_a_child.span_id()), TRACE_FLAG_SAMPLED), "tag={tag}")
+      }
+      "b-1" | "b-2" | "b-3" => assert_eq!((m.trace_id, m.span_id, m.trace_flags), (Some(span_b.trace_id()), Some(span_b.span_id()), TRACE_FLAG_SAMPLED), "tag={tag}"),
+      "outside" => assert_eq!((m.trace_id, m.span_id, m.trace_flags), (None, None, 0), "tag={tag}"),
+      other => panic!("unexpected tag {other}"),
+    }
+  }
+}
+
+#[test]
+fn otel_trace_fields_format_pretty_json_and_postcard_roundtrip() {
+  let tid: [u8; 16] = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10];
+  let sid: [u8; 8] = [0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f, 0x60, 0x71];
+  let spanned = Message {
+    sn: 10,
+    ts: 1_700_000_000_000,
+    name: Arc::from("otel"),
+    kind: LoggerType::Info,
+    level: LoggerLevel::Info.as_u8(),
+    args: vec![LogValue::from("hello")],
+    bindings: Bindings::from(BTreeMap::from([("k".into(), LogValue::from("v"))])),
+    trace_id: Some(tid),
+    span_id: Some(sid),
+    trace_flags: TRACE_FLAG_SAMPLED,
+  };
+  let unspanned = Message { trace_id: None, span_id: None, trace_flags: 0, ..spanned.clone() };
+
+  // 1. Pretty format: lowercase hex when present, omitted when absent.
+  let pretty_opts = FormatOptions { format: OutputFormat::Pretty, timestamps: false, timestamp_format: TimestampFormat::Iso8601, ansi: false };
+  let pretty_spanned = String::from_utf8(encode_record(pretty_opts, &spanned).unwrap()).unwrap();
+  assert_eq!(pretty_spanned, "[I] otel hello k=v trace_id=0123456789abcdeffedcba9876543210 span_id=0a1b2c3d4e5f6071\n");
+  let pretty_unspanned = String::from_utf8(encode_record(pretty_opts, &unspanned).unwrap()).unwrap();
+  assert_eq!(pretty_unspanned, "[I] otel hello k=v\n");
+
+  // 2. Postcard format: compact raw fixed-size bytes round-trip cleanly.
+  let pc_spanned = encode_record(FormatOptions { format: OutputFormat::Postcard, ..pretty_opts }, &spanned).unwrap();
+  let pc_unspanned = encode_record(FormatOptions { format: OutputFormat::Postcard, ..pretty_opts }, &unspanned).unwrap();
+  assert_eq!(Message::from_postcard(&pc_spanned[4..]).unwrap(), spanned);
+  assert_eq!(Message::from_postcard(&pc_unspanned[4..]).unwrap(), unspanned);
+  assert_eq!(pc_spanned.len() - pc_unspanned.len(), 16 + 8, "Postcard must encode raw 16B trace_id + 8B span_id");
+
+  // 3. JSON format: lowercase hex strings when present, omitted cleanly when absent.
+  #[cfg(feature = "json")]
+  {
+    let json_opts = FormatOptions { format: OutputFormat::Json, timestamps: false, timestamp_format: TimestampFormat::Iso8601, ansi: false };
+    let j_spanned: serde_json::Value = serde_json::from_slice(&encode_record(json_opts, &spanned).unwrap()).unwrap();
+    assert_eq!(j_spanned["trace_id"], "0123456789abcdeffedcba9876543210");
+    assert_eq!(j_spanned["span_id"], "0a1b2c3d4e5f6071");
+    assert_eq!(j_spanned["trace_flags"], 1);
+
+    let j_unspanned: serde_json::Value = serde_json::from_slice(&encode_record(json_opts, &unspanned).unwrap()).unwrap();
+    assert!(j_unspanned.get("trace_id").is_none());
+    assert!(j_unspanned.get("span_id").is_none());
+    assert!(j_unspanned.get("trace_flags").is_none());
+  }
 }

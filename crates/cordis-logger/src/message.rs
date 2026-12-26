@@ -278,6 +278,12 @@ pub struct Message {
   pub args: Vec<LogValue>,
   #[serde(default)]
   pub bindings: Bindings,
+  #[serde(default)]
+  pub trace_id: Option<[u8; 16]>,
+  #[serde(default)]
+  pub span_id: Option<[u8; 8]>,
+  #[serde(default)]
+  pub trace_flags: u8,
 }
 impl Message {
   pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {

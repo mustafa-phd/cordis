@@ -12,6 +12,7 @@ use cordis_core::lock::lock;
 use crate::level::{LogLevelFilter, LoggerLevel, LoggerType, PrefixMap, env_filter, level_allows};
 use crate::message::{Bindings, BindingsArc, FlatBindingsArc, LogValue, Message};
 use crate::sink::{CachePadded, ConsoleExporter, Exporter, ExporterConfig};
+use crate::trace::{SpanContext, current_span_context};
 
 #[cfg(not(target_arch = "wasm32"))]
 const OK_SHARDS: usize = 32;
@@ -49,8 +50,14 @@ fn init_shard(cell: &Cell<usize>) -> usize {
 }
 
 #[inline]
-fn alloc_message<F: FnOnce(&mut Bindings)>(meta: (u64, u64, LoggerType, u8), name: &str, shared_name: &Arc<str>, args: Vec<LogValue>, fill_bindings: F) -> (Arc<Message>, usize) {
+fn alloc_message<F: FnOnce(&mut Bindings)>(
+  meta: (u64, u64, LoggerType, u8), name: &str, shared_name: &Arc<str>, args: Vec<LogValue>, span: Option<SpanContext>, fill_bindings: F,
+) -> (Arc<Message>, usize) {
   let (sn, ts, kind, level) = meta;
+  let (trace_id, span_id, trace_flags) = match span {
+    Some(ctx) => (Some(ctx.trace_id()), Some(ctx.span_id()), ctx.trace_flags()),
+    None => (None, None, 0),
+  };
   #[cfg(not(target_arch = "wasm32"))]
   let (pooled, shard) = LOCAL
     .try_with(|l| {
@@ -65,7 +72,7 @@ fn alloc_message<F: FnOnce(&mut Bindings)>(meta: (u64, u64, LoggerType, u8), nam
   if let Some(mut pooled) = pooled
     && let Some(m) = Arc::get_mut(&mut pooled)
   {
-    (m.sn, m.ts, m.kind, m.level, m.args) = (sn, ts, kind, level, args);
+    (m.sn, m.ts, m.kind, m.level, m.args, m.trace_id, m.span_id, m.trace_flags) = (sn, ts, kind, level, args, trace_id, span_id, trace_flags);
     if m.name.as_ref() != name {
       m.name = resolve_name();
     }
@@ -74,7 +81,7 @@ fn alloc_message<F: FnOnce(&mut Bindings)>(meta: (u64, u64, LoggerType, u8), nam
   }
   let mut bindings = Bindings::default();
   fill_bindings(&mut bindings);
-  (Arc::new(Message { sn, ts, name: resolve_name(), kind, level, args, bindings }), shard)
+  (Arc::new(Message { sn, ts, name: resolve_name(), kind, level, args, bindings, trace_id, span_id, trace_flags }), shard)
 }
 
 #[inline]
@@ -83,6 +90,7 @@ fn recycle_message(#[allow(unused_mut)] mut msg: Arc<Message>) {
   if let Some(m) = Arc::get_mut(&mut msg) {
     m.args = Vec::new();
     m.bindings.clear_keep_capacity();
+    (m.trace_id, m.span_id, m.trace_flags) = (None, None, 0);
     let _ = LOCAL.try_with(|l| l.msg.replace(Some(msg)));
   }
   #[cfg(target_arch = "wasm32")]
@@ -428,7 +436,8 @@ impl LoggerService {
       i
     };
     let sn = self.next_sn(is_report);
-    let (msg, shard_idx) = alloc_message((sn, now_epoch_ms(), kind, level), name, shared_name, args, fill_bindings);
+    let span = if is_report { None } else { current_span_context() };
+    let (msg, shard_idx) = alloc_message((sn, now_epoch_ms(), kind, level), name, shared_name, args, span, fill_bindings);
     let mut failures = Vec::new();
     for (idx, entry) in exporters[first_idx..].iter().enumerate() {
       if (idx == 0 || snap.entry_allows(entry, name, level, level_override, &mut fb_cache))

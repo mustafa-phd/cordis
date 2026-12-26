@@ -87,6 +87,14 @@ fn push_i64(buf: &mut Vec<u8>, n: i64) {
   if n >= 0 { push_u64(buf, n as u64) } else { buf.extend_from_slice(fmt_i64(n, &mut [0u8; 21])) }
 }
 #[inline]
+fn push_hex_lower(out: &mut Vec<u8>, bytes: &[u8]) {
+  out.reserve(bytes.len() * 2);
+  for &b in bytes {
+    out.push(HEX_LOWER[(b >> 4) as usize]);
+    out.push(HEX_LOWER[(b & 0x0F) as usize]);
+  }
+}
+#[inline]
 fn encode_u_brace(c: u16) -> [u8; 8] {
   [b'\\', b'u', b'{', HEX_LOWER[((c >> 12) & 0xF) as usize], HEX_LOWER[((c >> 8) & 0xF) as usize], HEX_LOWER[((c >> 4) & 0xF) as usize], HEX_LOWER[(c & 0xF) as usize], b'}']
 }
@@ -272,6 +280,14 @@ fn write_pretty(scratch: &mut EncodeScratch, msg: &Message, timestamps: bool, ti
     out.push(b'=');
     write_val_pretty(out, v);
   });
+  if let Some(tid) = msg.trace_id {
+    out.extend_from_slice(b" trace_id=");
+    push_hex_lower(out, &tid);
+  }
+  if let Some(sid) = msg.span_id {
+    out.extend_from_slice(b" span_id=");
+    push_hex_lower(out, &sid);
+  }
   out.push(b'\n');
 }
 
@@ -281,7 +297,7 @@ mod json_ser {
 
   use serde::Serializer as _;
 
-  use super::{HEX_LOWER, TimestampFormat, TsKind, encode_u_brace, match_utf8_control, push_i64, push_u64, swar_pretty_escape_mask};
+  use super::{HEX_LOWER, TimestampFormat, TsKind, encode_u_brace, match_utf8_control, push_hex_lower, push_i64, push_u64, swar_pretty_escape_mask};
   use crate::message::{LogValue, Message};
 
   const JSON_TYPE_LEVEL: [&[u8]; 5] =
@@ -399,7 +415,22 @@ mod json_ser {
       out.truncate(base);
       return Err(non_finite_err());
     }
-    out.extend_from_slice(b"}}\n");
+    out.push(b'}');
+    if let Some(tid) = msg.trace_id {
+      out.extend_from_slice(b",\"trace_id\":\"");
+      push_hex_lower(out, &tid);
+      out.push(b'"');
+    }
+    if let Some(sid) = msg.span_id {
+      out.extend_from_slice(b",\"span_id\":\"");
+      push_hex_lower(out, &sid);
+      out.push(b'"');
+    }
+    if msg.trace_flags != 0 {
+      out.extend_from_slice(b",\"trace_flags\":");
+      push_u64(out, u64::from(msg.trace_flags));
+    }
+    out.extend_from_slice(b"}\n");
     Ok(())
   }
 }
