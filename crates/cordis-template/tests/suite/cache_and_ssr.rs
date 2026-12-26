@@ -930,7 +930,7 @@ mod native {
     .into_iter()
     .for_each(|(u, k)| h.emit(u, k));
     let evs = h.take_events();
-    assert!(evs.len() == 6 && evs.iter().all(|inv| inv.invalidated.is_empty()));
+    assert!(evs.len() == 7 && evs.iter().all(|inv| inv.invalidated.is_empty()));
     assert_paths(&cache, &["comp/nav.cordis", "pages/index.cordis"], &[]);
     h.emit("mem:///workspace/site-a/comp", WatchEventKind::RemoveDir);
     assert_paths(&cache, &["pages/index.cordis"], &["comp/nav.cordis"]);
@@ -942,6 +942,31 @@ mod native {
     assert_paths(&cache2, &["/workspace/app/page.cordis"], &[]);
     h2.emit("mem:///workspace/app/page.cordis", WatchEventKind::Remove);
     assert_paths(&cache2, &[], &["/workspace/app/page.cordis"]);
+  }
+
+  #[test]
+  fn watcher_on_remove_only_emits_root_and_nested_create_dir_without_eviction() {
+    let cache = Arc::new(RwLock::new(TemplateCache::new()));
+    insert_templates(&mut cache.write().unwrap(), &["comp/nav.cordis", "<nav>v1</nav>", "pages/index.cordis", "<main>ok</main>"]);
+    let h = MemWatcherHarness::with_options("mem:///workspace", Arc::clone(&cache), TemplateWatchOptions::new().with_root_dir("/workspace/site-a").with_eviction(TemplateWatchEviction::OnRemoveOnly));
+    h.emit("mem:///workspace/site-b/new-dir", WatchEventKind::CreateDir);
+    assert!(h.take_events().is_empty());
+    let expected = [
+      ("mem:///workspace/site-a", "/workspace/site-a"),
+      ("mem:///workspace/site-a/comp", "/workspace/site-a/comp"),
+      ("mem:///workspace/site-a/pages/nested/deep", "/workspace/site-a/pages/nested/deep"),
+    ];
+    for (url, _) in expected {
+      h.emit(url, WatchEventKind::CreateDir);
+    }
+    let evs = h.take_events();
+    assert_eq!(evs.len(), expected.len());
+    for (ev, (_, exp_path)) in evs.iter().zip(expected.iter()) {
+      assert_eq!(ev.kind, WatchEventKind::CreateDir);
+      assert_eq!(ev.path, std::path::Path::new(exp_path));
+      assert!(ev.invalidated.is_empty());
+    }
+    assert_paths(&cache, &["comp/nav.cordis", "pages/index.cordis"], &[]);
   }
 
   #[test]

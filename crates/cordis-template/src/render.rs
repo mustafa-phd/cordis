@@ -11,9 +11,9 @@ use std::task::{Context, Poll};
 use cordis_core::lock;
 use cordis_integrity::Blake3Hash;
 use cordis_ssr::{
-  ErrorMode, FALLBACK, Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, TemplateValue, find_byte, fragment, h, is_blocked_fragment_id, is_dom_id_attr, is_event_handler_attr,
-  is_reserved_cordis_attr, is_srcdoc_attr, is_srcset_attr, is_url_attr, raw, render_stream_with_options, render_to_string_with_options, try_suspense_with_fallback, visit_sanitized_srcset_attr,
-  visit_sanitized_url_attr, write_escaped_attr, write_escaped_text,
+  ErrorMode, FALLBACK, Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, TemplateValue, fragment, h, is_blocked_fragment_id, is_dom_id_attr, is_event_handler_attr,
+  is_reserved_cordis_attr, is_safe_css, is_srcdoc_attr, is_srcset_attr, is_url_attr, raw, render_stream_with_options, render_to_string_with_options, try_suspense_with_fallback,
+  visit_sanitized_srcset_attr, visit_sanitized_url_attr, write_escaped_attr, write_escaped_text,
 };
 use futures_util::{future::BoxFuture, stream::Stream};
 
@@ -327,164 +327,12 @@ pub(crate) fn classify_html_attr(name: &str) -> AttrPolicy {
   }
 }
 
-#[derive(Clone, Copy)]
-struct CssTokenMatcher {
-  at: bool,
-  ident_len: u8,
-  wait: u8,
-  ident: [u8; 17],
-}
-impl PartialEq for CssTokenMatcher {
-  #[inline]
-  fn eq(&self, o: &Self) -> bool {
-    self.at == o.at && self.ident_len == o.ident_len && self.wait == o.wait && (matches!(self.ident_len, 0 | u8::MAX) || self.ident[..self.ident_len as usize] == o.ident[..o.ident_len as usize])
-  }
-}
-impl Eq for CssTokenMatcher {}
-
-impl CssTokenMatcher {
-  const fn new() -> Self {
-    Self { at: false, ident_len: 0, wait: 0, ident: [0; 17] }
-  }
-  #[inline]
-  fn feed(&mut self, c: u8) -> bool {
-    if c == b'@' {
-      (self.at, self.ident_len, self.wait) = (true, 0, 0);
-      return false;
-    }
-    if c.is_ascii_alphanumeric() || c == b'-' {
-      self.wait = 0;
-      let n = self.ident_len as usize;
-      if (n == 0 && !matches!(c, b'-' | b'b' | b'c' | b'd' | b'e' | b'i' | b'j' | b'u' | b'v')) || n >= self.ident.len() {
-        self.ident_len = u8::MAX;
-        return false;
-      }
-      self.ident[n] = c;
-      self.ident_len = (n + 1) as u8;
-      return match n + 1 {
-        6 => self.at && &self.ident[..6] == b"import",
-        7 => self.at && &self.ident[..7] == b"charset",
-        12 => &self.ident[..12] == b"-moz-binding",
-        _ => false,
-      };
-    }
-    self.at = false;
-    if self.wait != 0 {
-      if c == self.wait {
-        return true;
-      }
-      if !c.is_ascii_whitespace() {
-        self.wait = 0;
-      }
-    } else if (3..=17).contains(&self.ident_len) {
-      let exp = match &self.ident[..self.ident_len as usize] {
-        b"url" | b"image-set" | b"expression" | b"-webkit-image-set" => b'(',
-        b"data" | b"vbscript" | b"behavior" | b"javascript" => b':',
-        _ => 0,
-      };
-      if exp != 0 {
-        if c == exp {
-          return true;
-        }
-        if c.is_ascii_whitespace() {
-          self.wait = exp;
-        }
-      }
-    }
-    self.ident_len = 0;
-    false
-  }
-}
-
-fn decode_css_escape(b: &[u8], i: &mut usize) -> Result<Option<u8>, ()> {
-  let c = b[*i];
-  if matches!(c, b'\n' | b'\r' | b'\x0C') {
-    *i += 1 + usize::from(c == b'\r' && b.get(*i + 1) == Some(&b'\n'));
-    return Ok(None);
-  }
-  if c == 0 {
-    return Err(());
-  }
-  if c.is_ascii_hexdigit() {
-    let (end, mut val) = ((*i + 6).min(b.len()), 0u32);
-    while *i < end && b[*i].is_ascii_hexdigit() {
-      let d = b[*i];
-      val = (val << 4) | u32::from(if d.is_ascii_digit() { d - b'0' } else { d.to_ascii_lowercase() - b'a' + 10 });
-      *i += 1;
-    }
-    if b.get(*i).is_some_and(|x| matches!(x, b' ' | b'\t' | b'\n' | b'\r' | b'\x0C')) {
-      *i += 1 + usize::from(b[*i] == b'\r' && b.get(*i + 1) == Some(&b'\n'));
-    }
-    return (val != 0).then(|| Some(if val < 0x80 { (val as u8).to_ascii_lowercase() } else { 0xFF })).ok_or(());
-  }
-  *i += 1;
-  Ok(Some(c.to_ascii_lowercase()))
-}
-
-fn is_safe_inline_style(css: &str) -> bool {
-  let b = css.as_bytes();
-  let (mut spaced, mut stripped, mut has_comment, mut quote, mut i) = (CssTokenMatcher::new(), CssTokenMatcher::new(), false, 0u8, 0usize);
-  while i < b.len() {
-    let c = b[i];
-    if c == 0 || c == b'<' || (quote != 0 && matches!(c, b'\n' | b'\r' | b'\x0C')) {
-      return false;
-    }
-    if quote == 0 && c == b'/' && b.get(i + 1) == Some(&b'*') {
-      if !has_comment {
-        (stripped, has_comment) = (spaced, true);
-      }
-      if spaced.feed(b' ') {
-        return false;
-      }
-      has_comment &= spaced != stripped;
-      let mut pos = i + 2;
-      let end = loop {
-        let Some(off) = find_byte(b'*', &b[pos..]) else { return false };
-        let star = pos + off;
-        if b.get(star + 1) == Some(&b'/') {
-          break star;
-        }
-        pos = star + 1;
-      };
-      if find_byte(0, &b[i + 2..end]).is_some() {
-        return false;
-      }
-      i = end + 2;
-      continue;
-    }
-    let ch = if c == b'\\' {
-      i += 1;
-      if i >= b.len() {
-        return quote == 0;
-      }
-      match decode_css_escape(b, &mut i) {
-        Ok(Some(d)) => d,
-        Ok(None) => continue,
-        Err(()) => return false,
-      }
-    } else {
-      if quote == 0 && matches!(c, b'"' | b'\'') {
-        quote = c;
-      } else if quote == c {
-        quote = 0;
-      }
-      i += 1;
-      c.to_ascii_lowercase()
-    };
-    if spaced.feed(ch) || (has_comment && stripped.feed(ch)) {
-      return false;
-    }
-    has_comment &= spaced != stripped;
-  }
-  quote == 0
-}
-
 fn visit_sanitized<E>(kind: SanitizedAttrKind, val: &str, emit: &mut impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
   match kind {
     SanitizedAttrKind::Url => visit_sanitized_url_attr(val, emit),
     SanitizedAttrKind::Srcset => visit_sanitized_srcset_attr(val, emit),
     SanitizedAttrKind::Style => {
-      if !val.is_empty() && is_safe_inline_style(val) {
+      if !val.is_empty() && !val.as_bytes().contains(&b'<') && is_safe_css(val) {
         emit(val)?;
       }
       Ok(())
