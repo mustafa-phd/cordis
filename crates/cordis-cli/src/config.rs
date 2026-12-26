@@ -5,7 +5,7 @@ use crate::macros::{FxHashMap, push_u64};
 use crate::signing::{PluginBuildConfig, PluginPolicyError, validate_wasm_plugin_path};
 use crate::yaml::{apply_patches, overlay_layers_to_patches, parse_overlay_yaml, parse_yaml, resolve_overlay_paths, validate_mode_name};
 use crate::{DECL_RESERVED_FIELDS, DEFAULT_CONFIG_PATH, DEFAULT_ENV_SEPARATOR, MAX_CONFIG_FILE_BYTES, MAX_INTERPOLATION_DEPTH, ensure, expand_template, read_bounded_string};
-use cordis_package_wasm::WasmResourceProfile;
+use cordis_package_wasm::{WasmResourceProfile, WasmWasiPreopenDir};
 use cordis_spec::ConfigObject;
 use cordis_spec::value::{ConfigValue, PathSegment};
 #[cfg(feature = "json")]
@@ -25,6 +25,7 @@ pub_structs! {
     watch: bool, log_level: Option<String>, wasm_profile: Option<WasmResourceProfile>,
     wasm_plugins: Vec<String>, wasm_manifests: Vec<String>, wasm_inject: Vec<String>,
     wasm_fs_root: Option<String>,
+    #[serde(default)] wasm_preopened_dirs: Vec<WasmWasiPreopenDir>,
     env_allow: Vec<String>, plugin_builds: Vec<PluginBuildConfig>, allow_unsigned_wasm: bool,
     allow_loopback_http: bool, trust_keys: Vec<String>, log_format: Option<cordis_logger::OutputFormat>,
     log_file: Option<String>, log_rotate: Option<String>, log_max_files: Option<usize>,
@@ -143,6 +144,7 @@ impl Default for WorkerConfig {
       wasm_manifests: vec![],
       wasm_inject: vec![],
       wasm_fs_root: None,
+      wasm_preopened_dirs: vec![],
       env_allow: vec![],
       plugin_builds: vec![],
       allow_unsigned_wasm: false,

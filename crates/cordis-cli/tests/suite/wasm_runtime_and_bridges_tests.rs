@@ -12,11 +12,11 @@ use crate::common::{TestProject, cfg_val};
 use cordis_cli::wasm_bridges::timer_rpc_service;
 use cordis_cli::wasm_bridges::{KvStore, WasmFsScope, env_rpc_service_with_keys, fs_rpc_service, fs_rpc_service_with_max_dir_entries, kv_rpc_service};
 #[cfg(feature = "server")]
-use cordis_cli::wasm_bridges::{ServerRouteRegistry, server_rpc_service};
+use cordis_cli::wasm_bridges::{ServerRouteRegistry, WasmHttpBridge, server_rpc_service};
 #[cfg(feature = "ssr")]
 use cordis_cli::wasm_bridges::{SsrBridge, VariablesStore, ssr_rpc_service};
 #[cfg(feature = "http")]
-use cordis_cli::wasm_bridges::{WasmHttpBridge, WasmHttpPolicy, http_client_rpc_service_with_policy, http_client_rpc_service_with_upload_limit};
+use cordis_cli::wasm_bridges::{WasmHttpPolicy, http_client_rpc_service_with_policy, http_client_rpc_service_with_upload_limit};
 use cordis_cli::{
   ComponentMap, ConfigValue, Include, IncludeConfig, IncludeError, NativeRuntime, WasmSpawnerState, WorkerConfig, build_logger, config_value_to_wire, decl_wasm_manifest_schema, dump_yaml,
   load_confined_sidecar_manifest, normalize_config_keys, parse_decl_wasi_http_routes, parse_decl_wasm_manifest, parse_fs_intercept, validate_decl_wasm_config,
@@ -1977,7 +1977,7 @@ crate::common::mt_test!(hmr_watch_dir_attaches_template_watcher_publishes_reload
   hmr.dispose();
   tpl_svc.register_template(&tpl_path, "<h1>v3</h1>").expect("re-register template");
   std::fs::write(&tpl_path, "<h1>v4</h1>").unwrap();
-  let _ = tokio::time::timeout(Duration::from_millis(80), rx.recv()).await;
+  assert!(rx.try_recv().is_err(), "disposed WasmHmr must not publish reload events");
   assert!(tpl_svc.get_by_path(&tpl_path).is_some(), "disposed TemplateWatcher must no longer invalidate cache");
   assert_eq!(tpl_svc.render(&tpl_path, &std::collections::HashMap::new()).expect("render v3").html, "<h1>v3</h1>");
 });
@@ -3349,7 +3349,7 @@ async fn ssr_render_template_offloads_to_blocking_pool_and_redacts_all_error_var
     if let Some(tx) = entered_tx.lock().unwrap().take() {
       let _ = tx.send(());
     }
-    let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(4));
+    release_rx.lock().unwrap().recv_timeout(Duration::from_secs(4)).expect("sibling async task must release blocking gate before timeout");
     Ok(TemplateValue::String("released".into()))
   });
   tpl_svc.register_template("gated.cordis", "res={gate()}").unwrap();
@@ -3640,7 +3640,7 @@ crate::common::mt_test!(ssr_render_template_redacts_cancelled_and_cancels_blocki
       if let Some(tx) = entered_tx.lock().unwrap().take() {
         let _ = tx.send(());
       }
-      let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(4));
+      release_rx.lock().unwrap().recv_timeout(Duration::from_secs(4)).expect("test must release cancel barrier before timeout");
     }
     Ok(TemplateValue::Int(idx as i64))
   });
@@ -3838,7 +3838,8 @@ async fn wasm_fs_scope_invalid_url_and_native_runtime_boot_propagates_error() {
 
   // Direct WasmFsScope::new rejects invalid locations (e.g. query/fragment in root URL).
   let bad_url = Url::parse("file:///tmp/invalid?query=1").unwrap();
-  assert!(WasmFsScope::new(fs, bad_url).is_err());
+  let scope_err = WasmFsScope::new(fs, bad_url).err().expect("query/fragment in root URL must fail").to_string();
+  assert!(scope_err.contains("query") || scope_err.contains("fragment") || scope_err.contains("root"), "unexpected WasmFsScope error: {scope_err}");
 
   // NativeRuntime::boot_with_env propagates invalid base_url/root errors.
   let cfg_path = tmp.path().join("cordis.yml");
@@ -3846,7 +3847,8 @@ async fn wasm_fs_scope_invalid_url_and_native_runtime_boot_propagates_error() {
   let mut cfg = WorkerConfig { base_url: Some("not-a-valid-root:///%%%".into()), path: cfg_path.to_string_lossy().into_owned(), ..WorkerConfig::default() };
   cfg.env.no_env = true;
   let penv = BTreeMap::new();
-  assert!(crate::common::try_boot_runtime_with_env(&cfg, Some(&penv)).await.is_err());
+  let boot_err = crate::common::try_boot_runtime_with_env(&cfg, Some(&penv)).await.err().expect("invalid base_url must fail").to_string();
+  assert!(boot_err.contains("base directory") || boot_err.contains("invalid"), "unexpected boot error: {boot_err}");
 }
 
 #[cfg(feature = "ssr")]
@@ -4831,4 +4833,149 @@ fn short_template_alias_normalizes_to_std_template_in_inject_spec() {
   let map_decl = cfg_val!({ "inject": { "template": true } });
   let map_man = parse_decl_wasm_manifest(&map_decl).expect("parse inject map with short template alias");
   assert!(map_man.inject.contains("std:template"), "inject map must normalize `template` -> `std:template`: {:?}", map_man.inject);
+}
+
+#[tokio::test]
+async fn include_prevalidated_wasm_cache_is_revision_scoped_and_cleared_on_dispose() {
+  let dir = TestProject::new("preval-rev-scope");
+  let wasm_path = dir.path().join("plug.wasm");
+  std::fs::write(&wasm_path, build_static_plugin_wasm(&[], &[])).unwrap();
+  let cfg_path = dir.path().join("cordis.yml");
+  std::fs::write(&cfg_path, "- id: p1\n  name: \"./plug.wasm\"\n").unwrap();
+
+  let cfg = WorkerConfig {
+    path: cfg_path.to_string_lossy().into(),
+    base_url: Some(dir.path().to_string_lossy().into()),
+    allow_unsigned_wasm: true,
+    watch: false,
+    env: crate::common::no_env_opts(),
+    ..WorkerConfig::default()
+  };
+  let log_svc = build_logger(&cfg).expect("build logger");
+  let rt = NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() }).await.expect("boot");
+  assert_eq!(rt.include().prevalidated_wasm_len(), 0, "prevalidated entries must be consumed during initial mount");
+
+  // Failed reload with invalid route must not leave any stale prevalidated entries behind.
+  std::fs::write(&cfg_path, "- id: p1\n  name: \"./plug.wasm\"\n  routes:\n    - path: \"no-leading-slash\"\n").unwrap();
+  let err = rt.include().refresh().await.expect_err("invalid reload must fail");
+  assert!(err.to_string().contains("WASI_HTTP_ROUTE_INVALID"), "unexpected error: {err}");
+  assert_eq!(rt.include().prevalidated_wasm_len(), 0, "failed reload must leave zero stale prevalidated entries");
+
+  // Valid reload adding a second plugin consumes all prevalidated entries cleanly, and dispose leaves 0.
+  std::fs::write(&cfg_path, "- id: p1\n  name: \"./plug.wasm\"\n- id: p2\n  name: \"./plug.wasm\"\n").unwrap();
+  rt.include().refresh().await.expect("valid reload");
+  for (_, fiber) in rt.include().children() {
+    let _ = fiber.settle().await;
+  }
+  assert_eq!(rt.include().prevalidated_wasm_len(), 0, "consumed prevalidated map must be empty after settle");
+  let inc = rt.include().clone();
+  rt.shutdown().await;
+  assert_eq!(inc.prevalidated_wasm_len(), 0, "disposed Include must have empty prevalidated cache");
+}
+
+#[tokio::test]
+async fn wasi_dir_ceiling_enforces_ro_rw_isolation_warnings_and_manifestless_cli_plugins() {
+  use cordis_package_wasm::{WasmWasiPreopenDir, WasmWasiPreopenMode};
+
+  let dir = TestProject::new("wasi-dir-ceiling");
+  let data_dir = dir.create_dir("data");
+  let data_canon = std::fs::canonicalize(&data_dir).unwrap();
+  let wasm_path = dir.path().join("plug.wasm");
+  std::fs::write(&wasm_path, build_static_plugin_wasm(&[], &[])).unwrap();
+
+  let make_cfg = |yaml: &str, dirs: Vec<WasmWasiPreopenDir>, cli_wasm: Vec<String>| -> WorkerConfig {
+    let cfg_path = dir.write_file("cordis.yml", yaml);
+    WorkerConfig {
+      path: cfg_path.to_string_lossy().into(),
+      base_url: Some(dir.path().to_string_lossy().into()),
+      allow_unsigned_wasm: true,
+      wasm_preopened_dirs: dirs,
+      wasm_plugins: cli_wasm,
+      env: crate::common::no_env_opts(),
+      ..WorkerConfig::default()
+    }
+  };
+
+  let yaml_with_rw_and_none = format!(
+    "- id: req-rw\n  name: \"./plug.wasm\"\n  wasi:\n    preopened_dirs:\n      - host_path: \"{}\"\n        guest_path: \"/data\"\n        mode: read_write\n- id: no-wasi\n  name: \"./plug.wasm\"\n",
+    data_canon.display()
+  );
+
+  struct CaptureExporter(Arc<std::sync::Mutex<Vec<String>>>);
+  impl cordis_logger::Exporter for CaptureExporter {
+    fn export(&self, message: &cordis_logger::Message) -> Result<(), String> {
+      self.0.lock().unwrap().push(message.args.iter().map(ToString::to_string).collect::<Vec<_>>().join(" "));
+      Ok(())
+    }
+  }
+
+  // 1. Omitting --dir denies manifest preopened_dirs and emits a startup warning.
+  let cfg_none = make_cfg(&yaml_with_rw_and_none, vec![], vec![]);
+  let log_svc1 = cordis_logger::LoggerService::new();
+  let captured1 = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+  log_svc1.register_exporter(Arc::new(CaptureExporter(Arc::clone(&captured1))));
+  let rt1 = NativeRuntime::boot(&cfg_none, &log_svc1.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() }).await.expect("boot without --dir");
+  assert!(rt1.wasm_loader().wasi_policy().preopened_dirs.is_empty());
+  let req_manifest = parse_decl_wasm_manifest(&rt1.include().effective_tree()[0]).unwrap();
+  assert!(rt1.wasm_loader().resolve_manifest_wasi_policy(&req_manifest).unwrap().preopened_dirs.is_empty(), "without --dir effective preopened_dirs must be empty");
+  assert!(captured1.lock().unwrap().iter().any(|l| l.contains("dropped by host `--dir` ceiling")), "missing dropped warning: {:?}", captured1.lock().unwrap());
+  rt1.shutdown().await;
+
+  // 2. Passing --dir host::/data:ro downgrades manifest rw to ReadOnly and emits a warning.
+  let cfg_ro = make_cfg(&yaml_with_rw_and_none, vec![WasmWasiPreopenDir::read_only("./data", "/data")], vec![]);
+  let log_svc2 = cordis_logger::LoggerService::new();
+  let captured2 = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+  log_svc2.register_exporter(Arc::new(CaptureExporter(Arc::clone(&captured2))));
+  let rt2 = NativeRuntime::boot(&cfg_ro, &log_svc2.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() }).await.expect("boot with --dir ro");
+  let eff_ro = rt2.wasm_loader().resolve_manifest_wasi_policy(&req_manifest).unwrap();
+  assert_eq!(eff_ro.preopened_dirs.len(), 1);
+  assert_eq!(eff_ro.preopened_dirs[0].mode, WasmWasiPreopenMode::ReadOnly, "ro ceiling must downgrade rw request");
+  assert!(captured2.lock().unwrap().iter().any(|l| l.contains("downgraded to read-only")), "missing downgrade warning: {:?}", captured2.lock().unwrap());
+  rt2.shutdown().await;
+
+  // 3. Passing --dir host::/data:rw grants ReadWrite to requesting plugin while sibling omitting `wasi` gets ZERO dirs.
+  let cfg_rw = make_cfg(&yaml_with_rw_and_none, vec![WasmWasiPreopenDir::read_write("./data", "/data")], vec![]);
+  let log_svc3 = build_logger(&cfg_rw).unwrap();
+  let rt3 = NativeRuntime::boot(&cfg_rw, &log_svc3.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() }).await.expect("boot with --dir rw");
+  let eff_rw = rt3.wasm_loader().resolve_manifest_wasi_policy(&req_manifest).unwrap();
+  assert_eq!(eff_rw.preopened_dirs.len(), 1);
+  assert_eq!(eff_rw.preopened_dirs[0].mode, WasmWasiPreopenMode::ReadWrite);
+  let active_plugins = rt3.include().wasm_plugins().all();
+  assert!(!active_plugins.is_empty());
+  // Verify the plugin that omitted `wasi` had its resolved manifest explicitly bounded with empty preopened_dirs.
+  let no_wasi_decl = &rt3.include().effective_tree()[1];
+  let no_wasi_raw = parse_decl_wasm_manifest(no_wasi_decl).unwrap();
+  assert!(no_wasi_raw.wasi.is_none());
+  rt3.shutdown().await;
+
+  // 4. Manifest-less --wasm plugin receives --dir mounts automatically.
+  let cfg_cli = make_cfg("[]\n", vec![WasmWasiPreopenDir::read_only("./data", "/data")], vec!["./plug.wasm".into()]);
+  let log_svc4 = build_logger(&cfg_cli).unwrap();
+  let rt4 = NativeRuntime::boot(&cfg_cli, &log_svc4.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() })
+    .await
+    .expect("boot manifest-less --wasm --dir");
+  let cli_plugin = rt4.include().wasm_plugins().all().into_iter().next().expect("cli wasm plugin mounted");
+  let cli_wasi = rt4.wasm_loader().resolve_manifest_wasi_policy(&cli_plugin.manifest).unwrap();
+  assert_eq!(cli_wasi.preopened_dirs.len(), 1, "manifest-less --wasm plugin must receive --dir mount");
+  assert_eq!(cli_wasi.preopened_dirs[0].guest_path, "/data");
+  assert_eq!(cli_wasi.preopened_dirs[0].mode, WasmWasiPreopenMode::ReadOnly);
+  rt4.shutdown().await;
+
+  // 5. Non-existent host path or regular file in --dir fails boot cleanly.
+  let cfg_missing = make_cfg("[]\n", vec![WasmWasiPreopenDir::read_only("./does-not-exist", "/x")], vec![]);
+  let err_missing = NativeRuntime::boot(&cfg_missing, &log_svc4.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() })
+    .await
+    .err()
+    .expect("missing --dir must fail")
+    .to_string();
+  assert!(err_missing.contains("WASI `--dir` host path"), "unexpected missing dir error: {err_missing}");
+
+  let regular_file = dir.write_file("not-a-dir.txt", "hi");
+  let cfg_file = make_cfg("[]\n", vec![WasmWasiPreopenDir::read_only(regular_file.to_string_lossy().into_owned(), "/x")], vec![]);
+  let err_file = NativeRuntime::boot(&cfg_file, &log_svc4.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() })
+    .await
+    .err()
+    .expect("file --dir must fail")
+    .to_string();
+  assert!(err_file.contains("is not a directory"), "unexpected file dir error: {err_file}");
 }

@@ -131,6 +131,7 @@ impl std::hash::BuildHasher for FxBuildHasher {
 }
 
 pub(crate) type FxHashMap<K, V> = std::collections::HashMap<K, V, FxBuildHasher>;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) type FxHashSet<K> = std::collections::HashSet<K, FxBuildHasher>;
 
 #[inline]

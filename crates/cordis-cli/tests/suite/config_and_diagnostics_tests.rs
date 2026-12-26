@@ -1791,7 +1791,7 @@ crate::common::mt_test!(spawn_decl_fiber_disposal_during_prev_teardown_skips_res
       Box::pin(async move {
         if idx == 0 {
           entered.notify_one();
-          release.notified().await;
+          tokio::time::timeout(Duration::from_secs(5), release.notified()).await.expect("teardown release before timeout");
         }
         disp.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -1813,18 +1813,18 @@ crate::common::mt_test!(spawn_decl_fiber_disposal_during_prev_teardown_skips_res
   let update_task = tokio::spawn(async move { ctrl_for_update.update(Arc::new(decl(2))).await });
 
   // Wait until on_update is paused inside prev.dispose().await.
-  teardown_entered.notified().await;
+  tokio::time::timeout(Duration::from_secs(5), teardown_entered.notified()).await.expect("teardown entered before timeout");
 
   // Start disposing the controller concurrently while prev.dispose().await is blocked.
   let dispose_sig = controller.signal();
   let ctrl_for_dispose = controller.clone();
   let dispose_task = tokio::spawn(async move { ctrl_for_dispose.dispose().await });
-  dispose_sig.aborted().await;
+  tokio::time::timeout(Duration::from_secs(5), dispose_sig.aborted()).await.expect("dispose signal aborted before timeout");
 
   // Release the old child's teardown so on_update and controller.dispose() both complete.
   teardown_release.notify_one();
-  dispose_task.await.expect("dispose task join").expect("controller dispose");
-  let _ = update_task.await.expect("update task join");
+  tokio::time::timeout(Duration::from_secs(5), dispose_task).await.expect("dispose task timeout").expect("dispose task join").expect("controller dispose");
+  let _ = tokio::time::timeout(Duration::from_secs(5), update_task).await.expect("update task timeout").expect("update task join");
   ctx.flush().await;
 
   assert_eq!(setup_count.load(Ordering::SeqCst), 1, "on_update must not start a replacement child after controller disposal");
@@ -1859,7 +1859,7 @@ crate::common::mt_test!(spawn_decl_fiber_disposal_during_start_inner_disposes_la
       if v == 2 {
         *late.lock().unwrap() = Some(child_ctx.fiber().clone());
         entered.notify_one();
-        release.notified().await;
+        tokio::time::timeout(Duration::from_secs(5), release.notified()).await.expect("start release before timeout");
       }
       setup.fetch_add(1, Ordering::SeqCst);
       Ok(EffectOutput::sync(move || {
@@ -1883,13 +1883,13 @@ crate::common::mt_test!(spawn_decl_fiber_disposal_during_start_inner_disposes_la
   let update_task = tokio::spawn(async move { ctrl_for_update.update(Arc::new(decl(2))).await });
 
   // Wait until prev.dispose().await has finished and on_update is paused inside start_inner().await.
-  start_entered.notified().await;
+  tokio::time::timeout(Duration::from_secs(5), start_entered.notified()).await.expect("start entered before timeout");
 
   // Start disposing the controller concurrently while start_inner().await is pending.
   let dispose_sig = controller.signal();
   let ctrl_for_dispose = controller.clone();
   let dispose_task = tokio::spawn(async move { ctrl_for_dispose.dispose().await });
-  dispose_sig.aborted().await;
+  tokio::time::timeout(Duration::from_secs(5), dispose_sig.aborted()).await.expect("dispose signal aborted before timeout");
 
   // Release v2 startup so start_inner returns Some(late_child) and gets disposed immediately.
   start_release.notify_one();
@@ -2195,7 +2195,7 @@ fn json_schema_export_cli_custom_depth_bounds_and_runtime_validate_parity() {
   assert_eq!(manifest["properties"]["limits"]["anyOf"][0]["properties"]["max_event_hops"]["anyOf"][0]["maximum"], 255.0);
   assert_eq!(manifest["properties"]["wasi"]["anyOf"][0]["properties"]["stdio_mode"]["anyOf"][0]["enum"], serde_json::json!(["drop", "bounded_logger"]));
   assert_eq!(manifest["properties"]["wasi"]["anyOf"][0]["properties"]["env"]["anyOf"][0]["additionalProperties"]["type"], "string");
-  assert_eq!(manifest["properties"]["signature"]["anyOf"][0]["required"], serde_json::json!(["algorithm", "signature"]));
+  assert_eq!(manifest["properties"]["signature"]["anyOf"][0]["required"], serde_json::json!(["body", "key_id", "signature", "version"]));
 
   // Custom plugin schema + depth cutoff
   let plugin_schema = SchemaType::object()
@@ -2306,12 +2306,21 @@ fn json_schema_export_cli_custom_depth_bounds_and_runtime_validate_parity() {
 
   let (manifest_schema, _, _) = builtin_config_schema(Some("wasm-manifest")).unwrap();
   assert!(std::ptr::eq(manifest_schema, decl_wasm_manifest_schema()));
+  let bytes_val = |n: usize| ConfigValue::Array(vec![cfg_val!(0); n]);
   assert!(
     manifest_schema
       .validate(&obj(vec![
         ("limits", obj(vec![("max_event_hops", cfg_val!(255))])),
         ("wasi", obj(vec![("stdio_mode", cfg_val!("drop"))])),
-        ("signature", obj(vec![("algorithm", cfg_val!("ml-dsa-65")), ("signature", cfg_val!("deadbeef"))])),
+        (
+          "signature",
+          obj(vec![
+            ("version", cfg_val!(1)),
+            ("key_id", bytes_val(cordis_integrity::BLAKE3_HASH_LEN)),
+            ("body", obj(vec![("artifact_digest", bytes_val(cordis_integrity::BLAKE3_HASH_LEN))])),
+            ("signature", bytes_val(cordis_integrity::ML_DSA_65_SIGNATURE_LEN)),
+          ]),
+        ),
       ]))
       .is_ok()
   );

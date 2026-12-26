@@ -45,6 +45,13 @@ mod app {
       emit_text(&text);
     }
   }
+  fn emit_cmd_output(cmd: &str, r: Result<CommandOutput, String>, quiet: bool, color_out: bool, color_err: bool) {
+    match r.unwrap_or_else(|e| die(cmd, e, color_err)) {
+      CommandOutput::Payload(text) => emit_text(&text),
+      CommandOutput::Status(text) if !quiet => emit_text(&colorize_report(text, color_out)),
+      CommandOutput::Status(_) => {}
+    }
+  }
   fn colorize_report(s: String, use_color: bool) -> String {
     if !use_color {
       return s;
@@ -128,7 +135,9 @@ mod app {
     match parse_args(&args, base_config).unwrap_or_else(|e| fail_cli(e, c_err)) {
       CliAction::Output(t) => emit_text(&t),
       CliAction::None => {}
-      CliAction::Init(o) | CliAction::New(o) => exit_if(run_scaffold_with_args(ScaffoldOptions { name: "cordis".into(), version: CORDIS_VERSION.into(), ..Default::default() }, o, &cwd)),
+      CliAction::Init(o) | CliAction::New(o) => {
+        exit_if(run_scaffold_with_args(ScaffoldOptions { name: "cordis".into(), version: CORDIS_VERSION.into(), output: out_opts, ..Default::default() }, o, &cwd))
+      }
       CliAction::Info(o) => match o.graph {
         Some(gf) => emit_graph("info", &o.config_path, &o.env, &o.config_overrides, gf, c_err),
         None => emit_report("info", o.json, &try_collect_info(&o).unwrap_or_else(|e| die("info", e, c_err)), format_info, false, c_out, c_err),
@@ -158,11 +167,15 @@ mod app {
       CliAction::SignLedger(o) => emit_res("sign-ledger", run_sign_ledger(&o), quiet, c_err),
       CliAction::VerifyLedger(o) => emit_res("verify-ledger", run_verify_ledger(&o), quiet, c_err),
       CliAction::VerifyWasm(o) => emit_res("verify-wasm", run_verify_wasm(&o), quiet, c_err),
-      CliAction::Wit { version, world, out_path } => emit_res("wit", run_wit_for_world(&version, &world, out_path.as_deref()), false, c_err),
-      CliAction::Schema { service, schema_path, out_path } => {
-        emit_res("schema", schema_path.as_deref().map_or_else(|| run_schema(service.as_deref(), out_path.as_deref()), |p| run_schema_file(p, out_path.as_deref())), false, c_err)
-      }
-      CliAction::Manifest(a) => emit_res("manifest", run_manifest(&a), false, c_err),
+      CliAction::Wit { version, world, out_path } => emit_cmd_output("wit", run_wit_for_world_output(&version, &world, out_path.as_deref()), quiet, c_out, c_err),
+      CliAction::Schema { service, schema_path, out_path } => emit_cmd_output(
+        "schema",
+        schema_path.as_deref().map_or_else(|| run_schema_output(service.as_deref(), out_path.as_deref()), |p| run_schema_file_output(p, out_path.as_deref())),
+        quiet,
+        c_out,
+        c_err,
+      ),
+      CliAction::Manifest(a) => emit_cmd_output("manifest", run_manifest_output(&a), quiet, c_out, c_err),
       CliAction::Completions(sh) => print!("{}", generate_completions(sh)),
       CliAction::Build(o) => {
         let env = load_env(&o.path, &o.env, quiet, c_err);

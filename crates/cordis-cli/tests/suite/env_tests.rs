@@ -792,7 +792,11 @@ fn cli_loader_enforces_no_env_nul_oversized_and_symlink_confinement() {
 
     symlink(&outside_secret, base.join("escape_leaf.env")).unwrap();
     let sym_opts = EnvLoadOptions { env_files: vec!["escape_leaf.env".into()], ..Default::default() };
-    assert!(load_cli_env_for_config(&cfg_str, &sym_opts, Some(&BTreeMap::new())).is_err());
+    let sym_res = load_cli_env_for_config(&cfg_str, &sym_opts, Some(&BTreeMap::new()));
+    assert!(
+      matches!(sym_res, Err(EnvError::PermissionDenied(_))) || matches!(sym_res, Err(EnvError::Io(ref m)) if m.contains("symbolic link") || m.contains("symlink")),
+      "explicit escaping .env symlink must fail closed with PermissionDenied or ELOOP, got {sym_res:?}"
+    );
   }
 }
 
@@ -1222,7 +1226,8 @@ async fn p1_builtin_env_service_anchors_relative_env_dir_and_rejects_escape() {
     Ok(f) => f.await_active().await,
     Err(e) => Err(e),
   };
-  assert!(bad_res.is_err());
+  let bad_err = bad_res.unwrap_err().to_string();
+  assert!(bad_err.contains("escape") || bad_err.contains("outside") || bad_err.contains("..") || bad_err.contains("denied"), "expected confinement error, got: {bad_err}");
 }
 
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]

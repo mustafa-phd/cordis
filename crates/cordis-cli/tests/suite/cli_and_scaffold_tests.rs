@@ -431,7 +431,7 @@ fn cli_docs_match_cmd_specs_and_relative_links_exist() {
 
   for spec in CMD_SPECS.iter().skip(1) {
     assert!(cli_md.contains(&format!("`{}`", spec.name)), "docs/guide/essentials/cli.md missing command `{}`", spec.name);
-    for opt in spec.options.iter().filter(|o| !matches!(o.long, "help" | "port" | "host" | "listen" | "run" | "trust-store" | "fix" | "role" | "out-trust-store" | "manifest")) {
+    for opt in spec.options.iter().filter(|o| !matches!(o.long, "help" | "port" | "host" | "listen" | "run" | "trust-store" | "fix" | "role" | "out-trust-store" | "manifest" | "dir")) {
       assert!(cli_md.contains(&format!("--{}", opt.long)), "cli.md missing `--{}` (from `{}`)", opt.long, spec.name);
     }
   }
@@ -621,10 +621,14 @@ fn check_info_mermaid_manifest_and_schema_regressions() {
     let mdir = TestProject::new("manifest-json");
     let weird = mdir.path().join("quoted\"name\\manifest.json");
     std::fs::write(&weird, r#"{"name":"demo"}"#).unwrap();
-    let _ = run_manifest(&ManifestAction::Validate { path: weird.to_string_lossy().into_owned(), json: true });
+    let direct = run_manifest(&ManifestAction::Validate { path: weird.to_string_lossy().into_owned(), json: true }).expect("run_manifest validate --json must succeed");
+    let direct_parsed: serde_json::Value = serde_json::from_str(&direct).unwrap();
+    assert_eq!(direct_parsed["valid"], serde_json::json!(true));
     let mout = run_bin(&["manifest", "validate", "--json", weird.to_str().unwrap()], &[]);
+    assert!(mout.status.success(), "manifest validate --json must succeed: {}", String::from_utf8_lossy(&mout.stderr));
     let parsed: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&mout.stdout).trim()).unwrap();
-    assert!(parsed.get("valid").is_some() && parsed["path"] == weird.to_string_lossy().as_ref());
+    assert_eq!(parsed["valid"], serde_json::json!(true));
+    assert_eq!(parsed["path"], serde_json::json!(weird.to_string_lossy().as_ref()));
 
     // 5. Exported config JSON schema omits stale js, ts, populate
     let schema: serde_json::Value = serde_json::from_str(&export_config_json_schema(None).unwrap()).unwrap();
@@ -935,7 +939,7 @@ fn scaffolds_builtin_templates_api_and_rejects_legacy_templates() {
 
   // 3. Public helpers, postcard round-trip, legacy template rejections
   assert_eq!(to_valid_cargo_name("My App!"), "my-app");
-  assert!(validate_template_rel_path(".GIT/config").is_err());
+  assert!(validate_template_rel_path(".GIT/config").unwrap_err().contains("unsafe template path"));
   let opts = ScaffoldOptions::default();
   assert_eq!(opts.template, "rust-app");
   assert_eq!(postcard::from_bytes::<ScaffoldOptions>(&postcard::to_allocvec(&opts).unwrap()).unwrap(), opts);
@@ -1009,7 +1013,7 @@ fn template_lookup_sanitization_path_safety_postcard_and_typo_suggestions() {
   for bad in [
     "", "../escape.txt", "a/../../escape.txt", "/etc/passwd", "src\\main.rs", "src/main.rs\0", ".git/HEAD", ".git", ".GIT/config", ".Git/hooks/post-checkout", "nested/.git/HEAD", "nested/.GIT/config",
   ] {
-    assert!(validate_template_rel_path(bad).is_err());
+    assert!(validate_template_rel_path(bad).unwrap_err().contains("unsafe template path"), "expected unsafe template path error for {bad:?}");
   }
   assert_eq!(validate_template_rel_path("src/main.rs").unwrap(), PathBuf::from("src/main.rs"));
 
@@ -1721,4 +1725,141 @@ fn cli_json_flags_fail_fast_without_json_feature() {
     assert!(stderr.contains("requires the `json` feature"), "{label} stderr missing feature diagnostic: {stderr}");
     assert!(out.stdout.is_empty(), "{label} stdout must stay empty on feature error, got: {}", String::from_utf8_lossy(&out.stdout));
   }
+}
+
+#[cfg(feature = "builder")]
+#[test]
+fn cli_quiet_and_color_honored_for_wit_schema_manifest_and_scaffold() {
+  let dir = TestProject::new("cli-quiet-color");
+
+  // 1. wit export: --out status is suppressed under --quiet; stdout payload is preserved verbatim.
+  let wit_out = dir.path().join("plugin.wit");
+  let q_wit_file = run_bin(&["--quiet", "wit", "export", "--out", wit_out.to_str().unwrap()], &[]);
+  assert!(q_wit_file.status.success(), "quiet wit export --out failed: {}", String::from_utf8_lossy(&q_wit_file.stderr));
+  assert!(q_wit_file.stdout.is_empty(), "quiet wit export --out must suppress status, got: {}", String::from_utf8_lossy(&q_wit_file.stdout));
+  assert!(wit_out.is_file());
+
+  let q_wit_stdout = run_bin(&["--quiet", "--color", "always", "wit", "export"], &[]);
+  assert!(q_wit_stdout.status.success());
+  let wit_text = String::from_utf8_lossy(&q_wit_stdout.stdout);
+  assert!(wit_text.contains("package cordis:plugin"), "wit stdout payload must be preserved under --quiet");
+  assert!(!wit_text.contains('\x1b'), "wit stdout payload must never contain ANSI escapes");
+
+  // 2. schema: --out status suppressed under --quiet; stdout JSON payload preserved without ANSI codes.
+  #[cfg(feature = "json")]
+  {
+    let schema_out = dir.path().join("schema.json");
+    let q_schema_file = run_bin(&["--quiet", "schema", "--out", schema_out.to_str().unwrap()], &[]);
+    assert!(q_schema_file.status.success());
+    assert!(q_schema_file.stdout.is_empty(), "quiet schema --out must suppress status");
+    assert!(schema_out.is_file());
+
+    let q_schema_stdout = run_bin(&["--quiet", "--color", "always", "schema"], &[]);
+    assert!(q_schema_stdout.status.success());
+    let schema_text = String::from_utf8_lossy(&q_schema_stdout.stdout);
+    assert!(!schema_text.contains('\x1b'), "schema stdout JSON must never contain ANSI escapes");
+    let _: serde_json::Value = serde_json::from_str(&schema_text).expect("schema stdout must be valid JSON");
+  }
+
+  // 3. manifest compile / validate / inspect: status obeys --quiet & --color, payloads stay clean.
+  let manifest_json = dir.write_file("demo.manifest.json", r#"{"name":"demo-plug"}"#);
+  let compiled_out = dir.path().join("demo.manifest");
+  let q_compile = run_bin(&["--quiet", "manifest", "compile", manifest_json.to_str().unwrap(), "--out", compiled_out.to_str().unwrap()], &[]);
+  assert!(q_compile.status.success());
+  assert!(q_compile.stdout.is_empty(), "quiet manifest compile must suppress status");
+  assert!(compiled_out.is_file());
+
+  let q_val = run_bin(&["--quiet", "manifest", "validate", compiled_out.to_str().unwrap()], &[]);
+  assert!(q_val.status.success());
+  assert!(q_val.stdout.is_empty(), "quiet manifest validate text status must be suppressed");
+
+  let c_val_always = run_bin(&["--color", "always", "manifest", "validate", compiled_out.to_str().unwrap()], &[]);
+  assert!(c_val_always.status.success());
+  let c_val_always_out = String::from_utf8_lossy(&c_val_always.stdout);
+  assert!(c_val_always_out.contains("\x1b[32mOK:\x1b[0m"), "manifest validate --color always must colorize OK:, got: {c_val_always_out}");
+
+  let c_val_never = run_bin(&["--color", "never", "manifest", "validate", compiled_out.to_str().unwrap()], &[]);
+  assert!(c_val_never.status.success());
+  let c_val_never_out = String::from_utf8_lossy(&c_val_never.stdout);
+  assert!(c_val_never_out.contains("OK:") && !c_val_never_out.contains('\x1b'), "manifest validate --color never must omit ANSI: {c_val_never_out}");
+
+  let q_inspect = run_bin(&["--quiet", "manifest", "inspect", compiled_out.to_str().unwrap()], &[]);
+  assert!(q_inspect.status.success());
+  assert!(String::from_utf8_lossy(&q_inspect.stdout).contains("demo-plug"), "manifest inspect payload must be preserved under --quiet");
+
+  #[cfg(feature = "json")]
+  {
+    let q_val_json = run_bin(&["--quiet", "--color", "always", "manifest", "validate", "--json", compiled_out.to_str().unwrap()], &[]);
+    assert!(q_val_json.status.success());
+    let jtxt = String::from_utf8_lossy(&q_val_json.stdout);
+    assert!(!jtxt.contains('\x1b'), "manifest validate --json must never emit ANSI codes");
+    let parsed: serde_json::Value = serde_json::from_str(jtxt.trim()).expect("valid JSON");
+    assert_eq!(parsed["valid"], serde_json::json!(true));
+  }
+
+  // 4. scaffold (new): --quiet suppresses banner/progress/next-steps; --color always/never toggles ANSI.
+  let q_app = dir.path().join("quiet-app");
+  let q_new = run_bin(&["--quiet", "new", q_app.to_str().unwrap(), "--yes"], &[]);
+  assert!(q_new.status.success(), "quiet new failed: {}", String::from_utf8_lossy(&q_new.stderr));
+  assert!(q_new.stdout.is_empty(), "quiet new must produce empty stdout, got: {}", String::from_utf8_lossy(&q_new.stdout));
+  assert!(q_app.join("Cargo.toml").is_file());
+
+  let color_app = dir.path().join("color-app");
+  let c_new = run_bin(&["--color", "always", "new", color_app.to_str().unwrap(), "--yes"], &[]);
+  assert!(c_new.status.success());
+  assert!(String::from_utf8_lossy(&c_new.stdout).contains('\x1b'), "new --color always must emit ANSI codes");
+
+  let plain_app = dir.path().join("plain-app");
+  let p_new = run_bin(&["--color", "never", "new", plain_app.to_str().unwrap(), "--yes"], &[]);
+  assert!(p_new.status.success());
+  let p_out = String::from_utf8_lossy(&p_new.stdout);
+  assert!(p_out.contains("Done.") && !p_out.contains('\x1b'), "new --color never must omit ANSI codes");
+}
+
+#[cfg(feature = "runtime")]
+#[test]
+fn cli_dir_flag_parsing_validation_and_help() {
+  use cordis_cli::parse_wasi_dir_spec;
+  use cordis_package_wasm::{WasmWasiPreopenDir, WasmWasiPreopenMode};
+
+  // Help output documents --dir on both run and dev.
+  assert!(show_command_help("run").unwrap().contains("--dir"), "run --help must list --dir");
+  assert!(show_command_help("dev").unwrap().contains("--dir"), "dev --help must list --dir");
+
+  // Direct parse_wasi_dir_spec forms.
+  assert_eq!(parse_wasi_dir_spec("./assets").unwrap(), WasmWasiPreopenDir::read_only("./assets", "."));
+  assert_eq!(parse_wasi_dir_spec("./assets::/assets").unwrap(), WasmWasiPreopenDir::read_only("./assets", "/assets"));
+  assert_eq!(parse_wasi_dir_spec("./assets::/assets:ro").unwrap(), WasmWasiPreopenDir::read_only("./assets", "/assets"));
+  assert_eq!(parse_wasi_dir_spec("./data::/data:rw").unwrap(), WasmWasiPreopenDir::read_write("./data", "/data"));
+
+  for (bad, needle) in [
+    ("", "empty"),
+    ("   ", "empty"),
+    ("a\0b::/data", "NUL"),
+    ("../escape::/data", ".."),
+    ("./ok::../escape", ".."),
+    ("::/data", "host path"),
+    ("./ok::", "guest path"),
+    ("./ok::/data:rx", "unknown mode"),
+    ("./ok::/a::/b", "extra `::`"),
+  ] {
+    let err = parse_wasi_dir_spec(bad).expect_err(&format!("expected `{bad}` to fail"));
+    assert!(err.contains(needle), "error for `{bad}` must mention `{needle}`, got: {err}");
+  }
+
+  // Repeatable --dir on run and dev + duplicate normalized guest rejection.
+  let CliAction::Run(run_opts) = parse_args(&sv(&["run", "--dir", "./a::/a:ro", "--dir", "./b::/b:rw"]), WorkerConfig::default()).expect("parse run --dir") else {
+    panic!("expected Run");
+  };
+  assert_eq!(run_opts.config.wasm_preopened_dirs.len(), 2);
+  assert_eq!(run_opts.config.wasm_preopened_dirs[0].mode, WasmWasiPreopenMode::ReadOnly);
+  assert_eq!(run_opts.config.wasm_preopened_dirs[1].mode, WasmWasiPreopenMode::ReadWrite);
+
+  let CliAction::Dev(dev_opts) = parse_args(&sv(&["dev", "--dir", "./work::/work:rw"]), WorkerConfig::default()).expect("parse dev --dir") else {
+    panic!("expected Dev");
+  };
+  assert_eq!(dev_opts.config.wasm_preopened_dirs, vec![WasmWasiPreopenDir::read_write("./work", "/work")]);
+
+  let dup_err = parse_args(&sv(&["run", "--dir", "./a::/data", "--dir", "./b::data/"]), WorkerConfig::default()).expect_err("duplicate normalized guest path must fail").to_string();
+  assert!(dup_err.contains("duplicate `--dir` guest path"), "unexpected duplicate error: {dup_err}");
 }

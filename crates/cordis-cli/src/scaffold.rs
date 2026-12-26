@@ -1,4 +1,4 @@
-use crate::cli::find_closest_match;
+use crate::cli::{CliOutputOptions, find_closest_match};
 use crate::{CANONICAL_CORDIS_PLUGIN_WIT, CANONICAL_WASI_CLOUD_WIT_FILES, CANONICAL_WASI_HTTP_WIT_FILES, DEFAULT_PUBLIC_KEY_PATH, DEFAULT_SECRET_KEY_PATH, SUPPORTED_TEMPLATE_NAMES, ensure};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Write as _};
@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 pub_structs! {
   #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct TemplateFile { path: &'static str, contents: &'static str }
   #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)] pub struct CreateArgs { dry_run: bool, forced: bool, ignore_existing: bool, git: bool, template: Option<String>, yes: bool, project: Option<String> }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct ScaffoldOptions { name: String, version: String, template: String }
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct ScaffoldOptions { name: String, version: String, template: String, #[serde(skip)] output: CliOutputOptions }
 }
 const fn tf(path: &'static str, contents: &'static str) -> TemplateFile {
   TemplateFile { path, contents }
@@ -105,7 +105,7 @@ pub fn format_unknown_template_error(tpl: &str) -> String {
 }
 impl Default for ScaffoldOptions {
   fn default() -> Self {
-    Self { name: "cordis".into(), version: env!("CARGO_PKG_VERSION").into(), template: "rust-app".into() }
+    Self { name: "cordis".into(), version: env!("CARGO_PKG_VERSION").into(), template: "rust-app".into(), output: CliOutputOptions::default() }
   }
 }
 type ScaffoldRes<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -117,11 +117,13 @@ pub enum TargetState {
   File,
 }
 pub fn run_scaffold_with_args(o: ScaffoldOptions, a: CreateArgs, cwd: &Path) -> i32 {
-  scaffold_status(scaffold_run_inner(o, a, cwd, &mut std::io::stdin().lock()))
+  let c_err = o.output.color.should_color_stderr();
+  scaffold_status(scaffold_run_inner(o, a, cwd, &mut std::io::stdin().lock()), c_err)
 }
 #[doc(hidden)]
 pub fn run_scaffold_with_args_reader<R: BufRead>(o: ScaffoldOptions, a: CreateArgs, cwd: &Path, r: &mut R) -> i32 {
-  scaffold_status(scaffold_run_inner(o, a, cwd, r))
+  let c_err = o.output.color.should_color_stderr();
+  scaffold_status(scaffold_run_inner(o, a, cwd, r), c_err)
 }
 #[doc(hidden)]
 pub fn ensure_safe_overwrite_target(root: &Path, cwd: &Path, proj: &str) -> Result<(), String> {
@@ -207,9 +209,13 @@ pub fn write_template_files(root: &Path, proj: &str, tpl: BuiltinTemplate, ign: 
   res.map_err(|e| e.to_string())
 }
 
-fn scaffold_status(res: ScaffoldRes) -> i32 {
+fn scaffold_status(res: ScaffoldRes, color_err: bool) -> i32 {
   if let Err(e) = res {
-    eprintln!("error {e}");
+    if color_err {
+      eprintln!("\x1b[1;31merror\x1b[0m {e}");
+    } else {
+      eprintln!("error {e}");
+    }
     1
   } else {
     0
@@ -226,7 +232,14 @@ fn scaffold_prompt<R: BufRead>(msg: &str, eof: &str, r: &mut R) -> ScaffoldRes<S
 fn scaffold_run_inner<R: BufRead>(o: ScaffoldOptions, a: CreateArgs, cwd: &Path, r: &mut R) -> ScaffoldRes {
   use {BuiltinTemplate::*, TargetState::*};
   ensure(!(a.forced && a.ignore_existing), || "cannot use --force and --ignore-existing together")?;
-  println!("\n  create {}  v{}\n", o.name, o.version);
+  let (quiet, c_out) = (o.output.quiet, o.output.color.should_color_stdout());
+  if !quiet {
+    if c_out {
+      println!("\n  \x1b[1;36mcreate {}\x1b[0m  v{}\n", o.name, o.version);
+    } else {
+      println!("\n  create {}  v{}\n", o.name, o.version);
+    }
+  }
   let def = format!("{}-app", if o.name.is_empty() { "cordis" } else { &o.name });
   let name = match a.project.as_deref() {
     Some(p) => p.to_owned(),
@@ -304,14 +317,26 @@ fn scaffold_run_inner<R: BufRead>(o: ScaffoldOptions, a: CreateArgs, cwd: &Path,
   }
   ensure(git_ok, || NO_GIT)?;
   prepare_dir(&root, cwd, proj, &st, ign)?;
-  println!("  Scaffolding {} project in {proj} ...", tpl.name());
+  if !quiet {
+    println!("  Scaffolding {} project in {proj} ...", tpl.name());
+  }
   write_template_files(&root, proj, tpl, ign)?;
-  println!("  Done.\n");
+  let done_label = if c_out { "\x1b[32mDone.\x1b[0m" } else { "Done." };
+  if !quiet {
+    println!("  {done_label}\n");
+  }
   if a.git {
-    println!("  Initializing git repository ...");
+    if !quiet {
+      println!("  Initializing git repository ...");
+    }
     let out = std::process::Command::new("git").arg("init").current_dir(&root).output()?;
     ensure(out.status.success(), || String::from_utf8_lossy(&out.stderr).trim().to_owned())?;
-    println!("  Done.\n");
+    if !quiet {
+      println!("  {done_label}\n");
+    }
+  }
+  if quiet {
+    return Ok(());
   }
   let cd = root.strip_prefix(cwd).ok().filter(|p| !p.as_os_str().is_empty()).map_or(String::new(), |p| format!("  cd {}\n", p.display()));
   let (id, sk, pk) = (to_valid_cargo_name(proj).replace('-', "_"), DEFAULT_SECRET_KEY_PATH, DEFAULT_PUBLIC_KEY_PATH);

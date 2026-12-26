@@ -333,20 +333,25 @@ pub fn register_builtin_components_with_wasm_loader(
       let svc = Arc::new(cordis_template::TemplateService::with_config(parsed.config));
       let preload_dir = match (tpl_base_dir, parsed.dir) {
         (Some(base), Some(sub)) => {
-          let base_b = base.clone();
-          let sub_b = sub.clone();
           let resolved = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
-            let canon_base = std::fs::canonicalize(&base_b).map_err(|e| format!("template base dir `{}`: {e}", base_b.display()))?;
-            let joined = base_b.join(&sub_b);
-            canonicalize_under_canon_root(&canon_base, &joined, false).map_err(|e| format!("template dir `{sub_b}`: {e:?}"))
+            let canon_base = std::fs::canonicalize(&base).map_err(|e| format!("template base dir `{}`: {e}", base.display()))?;
+            let joined = base.join(&sub);
+            canonicalize_under_canon_root(&canon_base, &joined, false).map_err(|e| format!("template dir `{sub}`: {e:?}"))
           })
           .await
           .map_err(|e| ce("@cordisjs/template dir task", e))?
           .map_err(|e| ce("@cordisjs/template dir", e))?;
           Some(resolved)
         }
-        (Some(base), None) => Some(base),
-        (None, Some(sub)) => Some(PathBuf::from(sub)),
+        (Some(base), None) => Some(tokio::task::spawn_blocking(move || std::fs::canonicalize(&base).unwrap_or(base)).await.map_err(|e| ce("@cordisjs/template dir task", e))?),
+        (None, Some(sub)) => Some(
+          tokio::task::spawn_blocking(move || {
+            let p = PathBuf::from(sub);
+            std::fs::canonicalize(&p).unwrap_or(p)
+          })
+          .await
+          .map_err(|e| ce("@cordisjs/template dir task", e))?,
+        ),
         (None, None) => None,
       };
       let preloaded_paths = if let Some(ref dir) = preload_dir {
@@ -551,18 +556,20 @@ impl NativeRuntime {
     let penv = Arc::new(opts.base_process_env.cloned().unwrap_or_else(|| std::env::vars().collect()));
     let cfg_str = cfg_path.to_string_lossy().into_owned();
     let preloaded_env_map = opts.preloaded_env.map(|e| Arc::new(e.loaded.env.as_map().clone()));
-    let (env_map, inserts, wasm_manifests, base_dir_canon) = {
+    let (env_map, inserts, wasm_manifests, base_dir_canon, resolved_preopened_dirs) = {
       let (cfg_path_b, cfg_str_b, cfg_dir_b, base_dir_b) = (cfg_path.clone(), cfg_str.clone(), cfg_dir.clone(), base_dir.clone());
       let (env_opts_b, penv_b) = (config.env.clone(), Arc::clone(&penv));
-      let (wasm_plugins_b, wasm_manifests_b, wasm_inject_b) = (config.wasm_plugins.clone(), config.wasm_manifests.clone(), config.wasm_inject.clone());
+      let (wasm_plugins_b, wasm_manifests_b, wasm_inject_b, preopen_b) = (config.wasm_plugins.clone(), config.wasm_manifests.clone(), config.wasm_inject.clone(), config.wasm_preopened_dirs.clone());
       tokio::task::spawn_blocking(move || -> Result<_, StartupError> {
         ensure(cfg_path_b.exists(), || StartupError { kind: StartupErrorKind::MissingConfig { path: cfg_path_b.display().to_string() } })?;
         let env_map = match preloaded_env_map {
           Some(m) => m,
           None => Arc::new(load_cli_env_for_config(&cfg_str_b, &env_opts_b, Some(&penv_b)).map_err(StartupError::boot)?.loaded.env.as_map().clone()),
         };
-        let (inserts, wasm_manifests) = crate::wasm_host::build_cli_wasm_inserts(&wasm_plugins_b, &wasm_manifests_b, &wasm_inject_b, &base_dir_b, &cfg_dir_b).map_err(StartupError::boot)?;
-        Ok((env_map, inserts, wasm_manifests, std::fs::canonicalize(&base_dir_b).unwrap_or(base_dir_b)))
+        let resolved_preopened_dirs = resolve_host_wasi_preopened_dirs(&preopen_b, &base_dir_b).map_err(StartupError::boot)?;
+        let (inserts, wasm_manifests) =
+          crate::wasm_host::build_cli_wasm_inserts(&wasm_plugins_b, &wasm_manifests_b, &wasm_inject_b, &resolved_preopened_dirs, &base_dir_b, &cfg_dir_b).map_err(StartupError::boot)?;
+        Ok((env_map, inserts, wasm_manifests, std::fs::canonicalize(&base_dir_b).unwrap_or(base_dir_b), resolved_preopened_dirs))
       })
       .await
       .map_err(|e| StartupError::boot(format!("boot blocking task failed: {e}")))??
@@ -653,6 +660,7 @@ impl NativeRuntime {
     let allow_unsigned_wasm = config.allow_unsigned_wasm;
     let kv_store = bridges.kv_store.clone();
     let variables_store = bridges.variables_store.clone();
+    let preopen_for_loader = resolved_preopened_dirs;
     let loader = tokio::task::spawn_blocking(move || -> Result<WasmPluginLoader, StartupError> {
       let mut loader = WasmPluginLoader::new(WasmResourceLimits::from_profile(effective_profile))
         .map_err(StartupError::boot)?
@@ -661,6 +669,11 @@ impl NativeRuntime {
         .with_variables_store(variables_store)
         .with_capability_ceiling(capabilities)
         .with_trust_policy(if allow_unsigned_wasm { WasmTrustPolicy::AllowUnsigned } else { WasmTrustPolicy::Strict });
+      if !preopen_for_loader.is_empty() {
+        let mut wasi_policy = cordis_package_wasm::WasmWasiPolicy::bounded_logger();
+        wasi_policy.preopened_dirs = preopen_for_loader;
+        loader = loader.with_wasi_policy(wasi_policy);
+      }
       #[cfg(any(feature = "http", feature = "server"))]
       {
         loader = loader.with_allow_loopback_http(allow_loopback_http);
@@ -675,6 +688,7 @@ impl NativeRuntime {
     })
     .await
     .map_err(|e| StartupError::boot(format!("WASM loader init task failed: {e}")))??;
+    warn_clamped_wasi_preopened_dirs(logger, &loader, &preloaded.effective_tree, &icfg.wasm_manifests, &sidecar_manifests);
     let (env_reload, components) = (EnvReloadRegistry::new(), ComponentMap::new());
     #[cfg(feature = "template")]
     let template_services = TemplateServiceRegistry::new();
@@ -975,6 +989,7 @@ impl TemplateServiceRegistry {
     self.register_with_root_and_paths(svc, None, Vec::new())
   }
   pub fn register_with_root(&self, svc: Arc<cordis_template::TemplateService>, root: Option<PathBuf>) -> u64 {
+    let root = root.map(|r| std::fs::canonicalize(&r).unwrap_or(r));
     self.register_with_root_and_paths(svc, root, Vec::new())
   }
   pub(crate) fn register_with_root_and_paths(&self, svc: Arc<cordis_template::TemplateService>, root: Option<PathBuf>, paths: Vec<PathBuf>) -> u64 {
@@ -983,7 +998,7 @@ impl TemplateServiceRegistry {
       let mut st = lock(&self.state);
       st.entries.insert(id, Arc::clone(&svc));
       if let Some(r) = root {
-        st.roots.insert(id, std::fs::canonicalize(&r).unwrap_or(r));
+        st.roots.insert(id, r);
       }
       if !paths.is_empty() {
         st.initial_paths.insert(id, paths);
@@ -1293,4 +1308,80 @@ fn spawn_env_watcher_task(rx: mpsc::Receiver<()>, w: Arc<EnvWatchCtx>) -> JoinHa
     })
     .await;
   })
+}
+
+fn resolve_host_wasi_preopened_dirs(dirs: &[cordis_package_wasm::WasmWasiPreopenDir], base_dir: &Path) -> Result<Vec<cordis_package_wasm::WasmWasiPreopenDir>, String> {
+  if dirs.is_empty() {
+    return Ok(Vec::new());
+  }
+  let mut seen_guests = HashSet::with_capacity(dirs.len());
+  let mut out = Vec::with_capacity(dirs.len());
+  for dir in dirs {
+    let host = dir.host_path.trim();
+    let guest = dir.guest_path.trim();
+    ensure(!host.is_empty(), || "`--dir` host path cannot be empty".to_owned())?;
+    ensure(!guest.is_empty(), || "`--dir` guest path cannot be empty".to_owned())?;
+    ensure(!host.contains('\0') && !guest.contains('\0'), || "`--dir` path cannot contain NUL bytes".to_owned())?;
+    ensure(!host.split(['/', '\\']).any(|s| s == ".."), || format!("`--dir` host path `{host}` cannot contain `..` segments"))?;
+    ensure(!guest.split(['/', '\\']).any(|s| s == ".."), || format!("`--dir` guest path `{guest}` cannot contain `..` segments"))?;
+    let norm_guest = crate::cli::normalize_wasi_guest_path(guest);
+    ensure(seen_guests.insert(norm_guest), || format!("duplicate `--dir` guest path `{guest}`"))?;
+    let resolved = resolve_relative_path(base_dir, host);
+    let canon = std::fs::canonicalize(&resolved).map_err(|e| format!("WASI `--dir` host path `{host}`: {e}"))?;
+    ensure(canon.is_dir(), || format!("WASI `--dir` host path `{host}` is not a directory"))?;
+    out.push(cordis_package_wasm::WasmWasiPreopenDir { host_path: canon.to_string_lossy().into_owned(), guest_path: guest.to_owned(), mode: dir.mode });
+  }
+  Ok(out)
+}
+
+fn warn_clamped_wasi_preopened_dirs(
+  logger: &Logger, loader: &WasmPluginLoader, effective_tree: &[ConfigValue], wasm_manifests: &HashMap<String, cordis_package_wasm::WasmPluginManifest>,
+  sidecar_manifests: &[(Option<String>, cordis_package_wasm::WasmPluginManifest)],
+) {
+  let mut warned = HashSet::new();
+  let mut check_manifest = |m: &cordis_package_wasm::WasmPluginManifest| {
+    let Some(ref req_wasi) = m.wasi else { return };
+    if req_wasi.preopened_dirs.is_empty() {
+      return;
+    }
+    let Ok(eff) = loader.resolve_manifest_wasi_policy(m) else { return };
+    for req in &req_wasi.preopened_dirs {
+      let norm_guest = crate::cli::normalize_wasi_guest_path(&req.guest_path);
+      if !warned.insert((m.name.clone(), norm_guest.clone())) {
+        continue;
+      }
+      let matched = eff.preopened_dirs.iter().find(|e| crate::cli::normalize_wasi_guest_path(&e.guest_path) == norm_guest);
+      match matched {
+        None => emit_log(
+          logger,
+          "cordis",
+          1,
+          format!("WASM plugin `{}` requested WASI preopened dir `{}::{}` ({:?}) which was dropped by host `--dir` ceiling", m.name, req.host_path, req.guest_path, req.mode),
+          Vec::new(),
+        ),
+        Some(e) if req.mode == cordis_package_wasm::WasmWasiPreopenMode::ReadWrite && e.mode == cordis_package_wasm::WasmWasiPreopenMode::ReadOnly => emit_log(
+          logger,
+          "cordis",
+          1,
+          format!("WASM plugin `{}` requested read-write WASI preopened dir `{}::{}` which was downgraded to read-only by host `--dir` ceiling", m.name, req.host_path, req.guest_path),
+          Vec::new(),
+        ),
+        Some(_) => {}
+      }
+    }
+  };
+  for (_, m) in sidecar_manifests {
+    check_manifest(m);
+  }
+  for m in wasm_manifests.values() {
+    check_manifest(m);
+  }
+  for item in effective_tree {
+    let _ = crate::wasm_host::walk_config_objects(item, &["plugins", "wasm_plugins", "wasmPlugins"], &mut |decl, _, disabled| -> Result<(), ()> {
+      if !disabled && let Ok(m) = crate::wasm_host::parse_decl_wasm_manifest(decl) {
+        check_manifest(&m);
+      }
+      Ok(())
+    });
+  }
 }

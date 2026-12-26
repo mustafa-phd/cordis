@@ -128,6 +128,18 @@ pub enum ConfigOutput {
   Text(String),
   Binary(Vec<u8>),
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandOutput {
+  Payload(String),
+  Status(String),
+}
+impl CommandOutput {
+  pub fn into_text(self) -> String {
+    match self {
+      Self::Payload(s) | Self::Status(s) => s,
+    }
+  }
+}
 pub fn check_yaml_content(content: &str, cfg_path: &str, mode: &str) -> CheckReport {
   let doc = parse_yaml(content);
   let mut diags: Vec<_> = doc.errors.iter().map(|e| fdiag("yaml_syntax", cfg_path, &e.message)).collect();
@@ -428,7 +440,7 @@ pub fn run_doctor(o: &DoctorOptions, penv_opt: Option<&BTreeMap<String, String>>
     return report;
   }
   let fix_env = merged_env.as_ref().unwrap_or(penv);
-  let actions: Vec<DoctorFixAction> = planned.into_iter().map(|p| execute_doctor_fix(p, base, fix_env, o.target.as_deref())).collect();
+  let actions = execute_doctor_fixes(planned, base, fix_env, o.target.as_deref());
   let (mut refreshed, _, _) = run_doctor_pass(o, penv, base, base_opt, false);
   refreshed.fixes = actions;
   refreshed
@@ -470,14 +482,43 @@ impl PlannedDoctorFix {
   }
 }
 
-fn execute_doctor_fix(fix: PlannedDoctorFix, base: &Path, penv: &BTreeMap<String, String>, target: Option<&str>) -> DoctorFixAction {
+fn execute_doctor_fixes(planned: Vec<PlannedDoctorFix>, base: &Path, penv: &BTreeMap<String, String>, target: Option<&str>) -> Vec<DoctorFixAction> {
+  #[cfg(feature = "builder")]
+  if planned.iter().any(|p| matches!(p.kind, DoctorFixKind::BuildPlugin { .. })) {
+    let run_with_rt = |planned: Vec<PlannedDoctorFix>, base: &Path, penv: &BTreeMap<String, String>, target: Option<&str>| -> Vec<DoctorFixAction> {
+      let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(rt) => Ok(rt),
+        Err(e) => Err(format!("tokio runtime: {e}")),
+      };
+      planned.into_iter().map(|p| execute_doctor_fix(p, base, penv, target, rt.as_ref().ok(), rt.as_ref().err().map(String::as_str))).collect()
+    };
+    if tokio::runtime::Handle::try_current().is_ok() {
+      let (base_owned, penv_owned, target_owned) = (base.to_path_buf(), penv.clone(), target.map(str::to_owned));
+      return std::thread::Builder::new()
+        .name("cordis-doctor-fix".into())
+        .spawn(move || run_with_rt(planned, &base_owned, &penv_owned, target_owned.as_deref()))
+        .and_then(|h| h.join().map_err(|_| std::io::Error::other("doctor fix thread panicked")))
+        .unwrap_or_else(|e| vec![DoctorFixAction { check: "doctor-fix".into(), status: DoctorFixStatus::Failed, command: String::new(), message: e.to_string() }]);
+    }
+    return run_with_rt(planned, base, penv, target);
+  }
+  planned.into_iter().map(|p| execute_doctor_fix(p, base, penv, target, None, None)).collect()
+}
+
+fn execute_doctor_fix(
+  fix: PlannedDoctorFix, base: &Path, penv: &BTreeMap<String, String>, target: Option<&str>, #[cfg(feature = "builder")] rt: Option<&tokio::runtime::Runtime>,
+  #[cfg(not(feature = "builder"))] _rt: Option<&()>, rt_err: Option<&str>,
+) -> DoctorFixAction {
   #[cfg(not(feature = "builder"))]
-  let _ = (base, penv, target);
+  let _ = (base, penv, target, rt_err);
   let res = match fix.kind {
     #[cfg(feature = "builder")]
     DoctorFixKind::InstallRustTarget { src, target } => crate::builder::install_rust_wasm_target(&src, penv, &target),
     #[cfg(feature = "builder")]
-    DoctorFixKind::BuildPlugin { cfg, .. } => crate::builder::build_plugin_for_doctor(base, &cfg, target, penv),
+    DoctorFixKind::BuildPlugin { cfg, .. } => match rt {
+      Some(rt) => rt.block_on(crate::builder::build_plugin_for_doctor_async(base, &cfg, target, penv)),
+      None => Err(rt_err.unwrap_or("tokio runtime unavailable").to_owned()),
+    },
     DoctorFixKind::SignPlugin { wasm_path, sign_key_path, plugin_name } => {
       let opts =
         SignWasmOptions { wasm_path: wasm_path.to_string_lossy().into_owned(), secret_key_path: sign_key_path.to_string_lossy().into_owned(), out_path: None, plugin_name, manifest_path: None };
@@ -678,9 +719,9 @@ pub fn build_dependency_graph(path: &Path, env_opts: &EnvLoadOptions, penv: Opti
   let resolved = resolve_config_sync(path, &env_res, env_opts.env_prefix.as_deref(), cli_overrides)?;
   Ok(build_dependency_graph_from_value(&resolved.value))
 }
-pub fn run_wit_for_world(version: &str, world: &str, out_path: Option<&str>) -> Result<String, String> {
+pub fn run_wit_for_world_output(version: &str, world: &str, out_path: Option<&str>) -> Result<CommandOutput, String> {
   let (v, content) = resolve_wit_contract_for_world(version, world)?;
-  let Some(p) = out_path else { return Ok(content.to_string()) };
+  let Some(p) = out_path else { return Ok(CommandOutput::Payload(content.to_string())) };
   let w = world.trim();
   let path = Path::new(p);
   let is_file_target = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wit")) || path.is_file();
@@ -697,15 +738,18 @@ pub fn run_wit_for_world(version: &str, world: &str, out_path: Option<&str>) -> 
       write_file_atomic(&target, body.as_bytes(), "WIT")?;
       total_bytes = total_bytes.saturating_add(body.len());
     }
-    return Ok(format!("Wrote {pkg}@{v} WIT contract tree to {} ({} files, {total_bytes} bytes)", dir.display(), files.len()));
+    return Ok(CommandOutput::Status(format!("Wrote {pkg}@{v} WIT contract tree to {} ({} files, {total_bytes} bytes)", dir.display(), files.len())));
   }
   write_file_atomic(path, content.as_bytes(), "WIT")?;
-  Ok(format!("Wrote cordis:plugin@{v} WIT contract to {p} ({} bytes)", content.len()))
+  Ok(CommandOutput::Status(format!("Wrote cordis:plugin@{v} WIT contract to {p} ({} bytes)", content.len())))
 }
-pub fn run_schema(service: Option<&str>, out_path: Option<&str>) -> Result<String, String> {
+pub fn run_wit_for_world(version: &str, world: &str, out_path: Option<&str>) -> Result<String, String> {
+  run_wit_for_world_output(version, world, out_path).map(CommandOutput::into_text)
+}
+pub fn run_schema_output(service: Option<&str>, out_path: Option<&str>) -> Result<CommandOutput, String> {
   #[cfg(feature = "json")]
   {
-    emit_schema_output(export_config_json_schema(service)?, out_path)
+    emit_schema_command_output(export_config_json_schema(service)?, out_path)
   }
   #[cfg(not(feature = "json"))]
   {
@@ -713,17 +757,20 @@ pub fn run_schema(service: Option<&str>, out_path: Option<&str>) -> Result<Strin
     Err("`cordis schema` requires the `json` feature".into())
   }
 }
+pub fn run_schema(service: Option<&str>, out_path: Option<&str>) -> Result<String, String> {
+  run_schema_output(service, out_path).map(CommandOutput::into_text)
+}
 #[cfg(feature = "json")]
 pub fn run_schema_for_type(schema: &SchemaType, title: Option<&str>, description: Option<&str>, out_path: Option<&str>) -> Result<String, String> {
-  emit_schema_output(export_schema_type_json_schema(schema, title, description)?, out_path)
+  emit_schema_command_output(export_schema_type_json_schema(schema, title, description)?, out_path).map(CommandOutput::into_text)
 }
-pub fn run_schema_file(schema_path: &str, out_path: Option<&str>) -> Result<String, String> {
+pub fn run_schema_file_output(schema_path: &str, out_path: Option<&str>) -> Result<CommandOutput, String> {
   #[cfg(feature = "json")]
   {
     let path = Path::new(schema_path);
     let bytes = read_bounded_bytes(path, MAX_CONFIG_FILE_BYTES).map_err(|e| format!("read schema {schema_path}: {e}"))?;
     let schema: SchemaType = serde_json::from_slice(&bytes).map_err(|e| format!("invalid SchemaType JSON {schema_path}: {e}"))?;
-    run_schema_for_type(&schema, path.file_stem().and_then(|s| s.to_str()), None, out_path)
+    emit_schema_command_output(export_schema_type_json_schema(&schema, path.file_stem().and_then(|s| s.to_str()), None)?, out_path)
   }
   #[cfg(not(feature = "json"))]
   {
@@ -731,7 +778,10 @@ pub fn run_schema_file(schema_path: &str, out_path: Option<&str>) -> Result<Stri
     Err("`cordis schema --schema` requires the `json` feature".into())
   }
 }
-pub fn run_manifest(action: &ManifestAction) -> Result<String, String> {
+pub fn run_schema_file(schema_path: &str, out_path: Option<&str>) -> Result<String, String> {
+  run_schema_file_output(schema_path, out_path).map(CommandOutput::into_text)
+}
+pub fn run_manifest_output(action: &ManifestAction) -> Result<CommandOutput, String> {
   match action {
     ManifestAction::Compile { input_path, out_path } => {
       let ip = Path::new(input_path);
@@ -739,17 +789,17 @@ pub fn run_manifest(action: &ManifestAction) -> Result<String, String> {
       let b = encode_postcard(&m).map_err(|e| format!("encode manifest: {e}"))?;
       let op = out_path.as_ref().map_or_else(|| default_manifest_output_path(ip), PathBuf::from);
       write_file_atomic(&op, &b, "manifest")?;
-      Ok(format!("Compiled WASM manifest\nInput   : {}\nOutput  : {}\nPlugin  : {}\nSize    : {} bytes", ip.display(), op.display(), m.name, b.len()))
+      Ok(CommandOutput::Status(format!("Compiled WASM manifest\nInput   : {}\nOutput  : {}\nPlugin  : {}\nSize    : {} bytes", ip.display(), op.display(), m.name, b.len())))
     }
     ManifestAction::Inspect { path, json } => {
       let m = load_wasm_manifest_file(Path::new(path))?;
       if *json {
         #[cfg(feature = "json")]
-        return serde_json::to_string_pretty(&m).map_err(|e| e.to_string());
+        return serde_json::to_string_pretty(&m).map(CommandOutput::Payload).map_err(|e| e.to_string());
         #[cfg(not(feature = "json"))]
         return Err("`cordis manifest inspect --json` requires the `json` feature".into());
       }
-      Ok(format!("Manifest: {path}\nName    : {}\nInject  : {:?}", m.name, m.inject))
+      Ok(CommandOutput::Payload(format!("Manifest: {path}\nName    : {}\nInject  : {:?}", m.name, m.inject)))
     }
     ManifestAction::Validate { path, json } => {
       let m = load_wasm_manifest_file(Path::new(path))?;
@@ -762,14 +812,17 @@ pub fn run_manifest(action: &ManifestAction) -> Result<String, String> {
             name: &'a str,
             valid: bool,
           }
-          return serde_json::to_string(&ValidManifest { path, name: &m.name, valid: true }).map_err(|e| e.to_string());
+          return serde_json::to_string(&ValidManifest { path, name: &m.name, valid: true }).map(CommandOutput::Payload).map_err(|e| e.to_string());
         }
         #[cfg(not(feature = "json"))]
         return Err("`cordis manifest validate --json` requires the `json` feature".into());
       }
-      Ok(format!("OK: valid WASM manifest {path} ({})", m.name))
+      Ok(CommandOutput::Status(format!("OK: valid WASM manifest {path} ({})", m.name)))
     }
   }
+}
+pub fn run_manifest(action: &ManifestAction) -> Result<String, String> {
+  run_manifest_output(action).map(CommandOutput::into_text)
 }
 
 fn fdiag(kind: &'static str, path: &str, msg: impl Into<String>) -> CheckDiagnostic {
@@ -997,10 +1050,10 @@ fn run_check_or_doctor_load(
 }
 
 #[cfg(feature = "json")]
-fn emit_schema_output(schema: String, out_path: Option<&str>) -> Result<String, String> {
-  let Some(p) = out_path else { return Ok(schema) };
+fn emit_schema_command_output(schema: String, out_path: Option<&str>) -> Result<CommandOutput, String> {
+  let Some(p) = out_path else { return Ok(CommandOutput::Payload(schema)) };
   write_file_atomic(Path::new(p), schema.as_bytes(), "schema")?;
-  Ok(format!("Wrote JSON Schema to {p} ({} bytes)", schema.len()))
+  Ok(CommandOutput::Status(format!("Wrote JSON Schema to {p} ({} bytes)", schema.len())))
 }
 
 fn default_manifest_output_path(input: &Path) -> PathBuf {
