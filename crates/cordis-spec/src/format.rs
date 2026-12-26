@@ -3,58 +3,42 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 #[inline]
 pub(super) fn check_format(format: StringFormat, s: &str) -> bool {
+  let b = s.as_bytes();
   match format {
-    StringFormat::Email => is_email(s.as_bytes()),
-    StringFormat::Uri => is_uri(s.as_bytes()),
-    StringFormat::Uuid => is_uuid(s.as_bytes()),
-    StringFormat::DateTime => is_date_time(s.as_bytes()),
-    StringFormat::Date => is_date(s.as_bytes()),
+    StringFormat::Email => is_email(b),
+    StringFormat::Uri => is_uri(b),
+    StringFormat::Uuid => b.len() == 36 && b.iter().enumerate().all(|(i, &c)| if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_hexdigit() }),
+    StringFormat::DateTime => is_date_time(b),
+    StringFormat::Date => b.len() == 10 && is_date_prefix(b),
     StringFormat::Ipv4 => s.parse::<Ipv4Addr>().is_ok(),
     StringFormat::Ipv6 => s.parse::<Ipv6Addr>().is_ok(),
-    StringFormat::Hostname => is_hostname(s.as_bytes()),
+    StringFormat::Hostname => is_hostname(b),
   }
 }
 
-#[inline]
-fn parse_u16_digits(b: &[u8]) -> Option<u16> {
-  b.iter().try_fold(0u16, |v, &c| c.is_ascii_digit().then(|| v * 10 + u16::from(c - b'0')))
+fn dec2(a: u8, b: u8) -> Option<u8> {
+  (a.is_ascii_digit() && b.is_ascii_digit()).then(|| (a - b'0') * 10 + (b - b'0'))
 }
-
-#[inline]
-fn is_leap_year(y: u16) -> bool {
-  (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400)
-}
-
-fn is_date(b: &[u8]) -> bool {
-  if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+fn is_date_prefix(b: &[u8]) -> bool {
+  if b.len() < 10 || b[4] != b'-' || b[7] != b'-' || !b[..4].iter().all(u8::is_ascii_digit) {
     return false;
   }
-  let (Some(y), Some(m), Some(d)) = (parse_u16_digits(&b[0..4]), parse_u16_digits(&b[5..7]), parse_u16_digits(&b[8..10])) else {
-    return false;
-  };
+  let (Some(m), Some(d)) = (dec2(b[5], b[6]), dec2(b[8], b[9])) else { return false };
+  let y = u16::from(b[0] - b'0') * 1000 + u16::from(b[1] - b'0') * 100 + u16::from(b[2] - b'0') * 10 + u16::from(b[3] - b'0');
   let max_d = match m {
     1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
     4 | 6 | 9 | 11 => 30,
-    2 => {
-      if is_leap_year(y) {
-        29
-      } else {
-        28
-      }
-    }
+    2 => 28 + u8::from((y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400)),
     _ => return false,
   };
   d >= 1 && d <= max_d
 }
-
 fn is_date_time(b: &[u8]) -> bool {
-  if b.len() < 20 || !is_date(&b[..10]) || !matches!(b[10], b'T' | b't') || b[13] != b':' || b[16] != b':' {
+  if b.len() < 20 || !is_date_prefix(b) || !matches!(b[10], b'T' | b't') || b[13] != b':' || b[16] != b':' {
     return false;
   }
-  let (Some(hh), Some(mm), Some(ss)) = (parse_u16_digits(&b[11..13]), parse_u16_digits(&b[14..16]), parse_u16_digits(&b[17..19])) else {
-    return false;
-  };
-  if hh > 23 || mm > 59 || ss > 60 || (ss == 60 && mm != 59) {
+  let (Some(h), Some(min), Some(sec)) = (dec2(b[11], b[12]), dec2(b[14], b[15]), dec2(b[17], b[18])) else { return false };
+  if h > 23 || min > 59 || sec > 60 {
     return false;
   }
   let mut i = 19;
@@ -70,88 +54,39 @@ fn is_date_time(b: &[u8]) -> bool {
   }
   match b.get(i..) {
     Some([b'Z' | b'z']) => true,
-    Some([b'+' | b'-', h0, h1, b':', m0, m1]) => {
-      matches!((parse_u16_digits(&[*h0, *h1]), parse_u16_digits(&[*m0, *m1])), (Some(oh), Some(om)) if oh <= 23 && om <= 59)
-    }
+    Some([b'+' | b'-', oh1, oh2, b':', om1, om2]) => dec2(*oh1, *oh2).is_some_and(|x| x <= 23) && dec2(*om1, *om2).is_some_and(|x| x <= 59),
     _ => false,
   }
 }
-
-fn is_uuid(b: &[u8]) -> bool {
-  b.len() == 36 && b.iter().enumerate().all(|(i, &c)| if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_hexdigit() })
-}
-
 fn is_hostname(b: &[u8]) -> bool {
-  !b.is_empty()
-    && b.len() <= 253
+  (1..=253).contains(&b.len())
     && b
       .split(|&c| c == b'.')
-      .all(|l| !l.is_empty() && l.len() <= 63 && l[0].is_ascii_alphanumeric() && l[l.len() - 1].is_ascii_alphanumeric() && l.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'-'))
+      .all(|l| (1..=63).contains(&l.len()) && l[0].is_ascii_alphanumeric() && l[l.len() - 1].is_ascii_alphanumeric() && l.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'-'))
 }
-
 fn is_email(b: &[u8]) -> bool {
-  if b.len() < 3 || b.len() > 320 {
-    return false;
-  }
-  let Some(at) = b.iter().position(|&c| c == b'@') else {
-    return false;
-  };
+  let Some(at) = b.iter().position(|&c| c == b'@') else { return false };
   let (local, domain) = (&b[..at], &b[at + 1..]);
-  if local.is_empty() || local.len() > 64 || local[0] == b'.' || local[local.len() - 1] == b'.' {
-    return false;
-  }
-  let mut prev_dot = false;
-  for &c in local {
-    if c == b'.' {
-      if prev_dot {
-        return false;
-      }
-      prev_dot = true;
-    } else {
-      prev_dot = false;
-      let ok = c.is_ascii_alphanumeric() || matches!(c, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'/' | b'=' | b'?' | b'^' | b'_' | b'`' | b'{' | b'|' | b'}' | b'~');
-      if !ok {
-        return false;
-      }
-    }
-  }
-  domain.contains(&b'.') && is_hostname(domain)
+  (1..=64).contains(&local.len())
+    && local[0] != b'.'
+    && local[local.len() - 1] != b'.'
+    && !local.windows(2).any(|w| w == b"..")
+    && local.iter().all(|&c| c.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~.".contains(&c))
+    && domain.contains(&b'.')
+    && is_hostname(domain)
 }
-
 fn is_uri(b: &[u8]) -> bool {
-  let Some(&first) = b.first() else {
-    return false;
-  };
-  if !first.is_ascii_alphabetic() {
-    return false;
-  }
-  let mut i = 1;
-  while i < b.len() && b[i] != b':' {
-    let c = b[i];
-    if !(c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.')) {
-      return false;
-    }
-    i += 1;
-  }
-  if i >= b.len() || b[i] != b':' {
-    return false;
-  }
-  i += 1;
-  while i < b.len() {
-    let c = b[i];
-    if c == b'%' {
-      if i + 2 >= b.len() || !b[i + 1].is_ascii_hexdigit() || !b[i + 2].is_ascii_hexdigit() {
-        return false;
+  let Some(colon) = b.iter().position(|&c| c == b':') else { return false };
+  let (scheme, rest) = (&b[..colon], &b[colon + 1..]);
+  !scheme.is_empty()
+    && !rest.is_empty()
+    && scheme[0].is_ascii_alphabetic()
+    && scheme[1..].iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
+    && rest.iter().enumerate().all(|(i, &c)| {
+      if c == b'%' {
+        rest.get(i + 1).is_some_and(u8::is_ascii_hexdigit) && rest.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
+      } else {
+        c.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=".contains(&c)
       }
-      i += 3;
-      continue;
-    }
-    let ok = c.is_ascii_alphanumeric()
-      || matches!(c, b'-' | b'.' | b'_' | b'~' | b':' | b'/' | b'?' | b'#' | b'[' | b']' | b'@' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=');
-    if !ok {
-      return false;
-    }
-    i += 1;
-  }
-  true
+    })
 }
