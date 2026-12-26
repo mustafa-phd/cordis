@@ -1,3 +1,8 @@
+#![forbid(unsafe_code)]
+
+#[cfg(feature = "json")]
+#[path = "../../../../tests/common_cfg_val.rs"]
+pub(crate) mod common_cfg_val;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "../../../../tests/common_temp_dir.rs"]
 mod common_temp_dir;

@@ -1,37 +1,18 @@
 #![forbid(unsafe_code)]
 #![cfg(not(target_arch = "wasm32"))]
 
+#[path = "../../../tests/common_bench.rs"]
+mod common_bench;
+
 use std::hint::black_box;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use common_bench::bench_median_auto as bench_median;
 use cordis_core::Context;
 use cordis_timer::{CronSchedule, CronTimeZone, JobOptions, TimerSchedule, TimerService};
 use tokio::sync::Notify;
-
-fn bench_median(name: &str, samples: usize, iters: u32, mut f: impl FnMut()) -> f64 {
-  for _ in 0..(iters / 10).max(1) {
-    f();
-  }
-  let mut times = Vec::with_capacity(samples);
-  for _ in 0..samples {
-    let start = Instant::now();
-    for _ in 0..iters {
-      f();
-    }
-    times.push(start.elapsed());
-  }
-  times.sort_unstable();
-  let median = times[samples / 2];
-  let ns_per_op = median.as_secs_f64() * 1e9 / f64::from(iters);
-  if ns_per_op >= 1_000.0 {
-    println!("{name:<42} {:>10.2} us/op  (median of {samples} x {iters})", ns_per_op / 1_000.0);
-  } else {
-    println!("{name:<42} {:>10.1} ns/op  (median of {samples} x {iters})", ns_per_op);
-  }
-  ns_per_op
-}
 
 fn bench(name: &str, iters: u32, f: impl FnMut()) {
   let _ = bench_median(name, 7, iters, f);

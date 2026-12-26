@@ -1,8 +1,14 @@
+#![forbid(unsafe_code)]
+
+#[path = "../../../tests/common_bench.rs"]
+mod common_bench;
+
 use std::hint::black_box;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use common_bench::bench;
 use cordis_core::Context;
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 use cordis_http::CompressionEncoding;
@@ -12,25 +18,6 @@ use cordis_http::{
   sanitize_header_value, sanitize_url,
 };
 use url::Url;
-
-fn bench(name: &str, iters: u32, mut f: impl FnMut()) {
-  for _ in 0..(iters / 10).max(1) {
-    f();
-  }
-  const SAMPLES: usize = 7;
-  let mut times = [Duration::ZERO; SAMPLES];
-  for slot in &mut times {
-    let start = Instant::now();
-    for _ in 0..iters {
-      f();
-    }
-    *slot = start.elapsed();
-  }
-  times.sort_unstable();
-  let median = times[SAMPLES / 2];
-  let ns_per_op = median.as_secs_f64() * 1e9 / f64::from(iters);
-  println!("{name:<36} {ns_per_op:>10.1} ns/op  (median of {SAMPLES} x {iters})");
-}
 
 struct InstantTransport;
 impl HttpTransport for InstantTransport {

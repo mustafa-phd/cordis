@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 #![cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 
+#[path = "../../../tests/common_bench.rs"]
+mod common_bench;
+
 use std::collections::{BTreeMap, HashMap};
 use std::hint::black_box;
-use std::time::{Duration, Instant};
 
 use cordis_cli::{
   CMD_SPECS, CheckDiagnostic, CheckReport, CheckStatus, DependencyGraphSnapshot, DoctorCheck, DoctorReport, GraphFormat, Shell, WorkerConfig, apply_patches, bind_prefixed_env, dump_yaml, expand_env,
@@ -12,23 +14,8 @@ use cordis_cli::{
 };
 use cordis_spec::value::ConfigValue;
 
-fn bench(name: &str, iters: u32, mut f: impl FnMut()) {
-  for _ in 0..(iters / 10).max(5) {
-    f();
-  }
-  const SAMPLES: usize = 7;
-  let mut times = [Duration::ZERO; SAMPLES];
-  for slot in &mut times {
-    let start = Instant::now();
-    for _ in 0..iters {
-      f();
-    }
-    *slot = start.elapsed();
-  }
-  times.sort_unstable();
-  let median = times[SAMPLES / 2];
-  let ns_per_op = median.as_secs_f64() * 1e9 / f64::from(iters);
-  println!("BENCH|{name:<36}|{ns_per_op:>10.1} ns/op  (median of {SAMPLES} x {iters})");
+fn bench(name: &str, iters: u32, f: impl FnMut()) {
+  let _ = common_bench::bench_pipe_verbose(name, iters, f);
 }
 
 fn make_sample_yaml() -> String {

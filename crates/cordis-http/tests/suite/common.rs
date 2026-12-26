@@ -105,17 +105,7 @@ pub fn http_chunked_encoded(encoding: &str, chunks: &[&[u8]]) -> Vec<u8> {
 }
 
 #[cfg(feature = "json")]
-pub fn json_to_cv(v: &serde_json::Value) -> cordis_spec::ConfigValue {
-  use cordis_spec::ConfigValue;
-  match v {
-    serde_json::Value::Null => ConfigValue::Null,
-    serde_json::Value::Bool(b) => ConfigValue::Bool(*b),
-    serde_json::Value::Number(n) => n.as_i64().map(ConfigValue::Int).unwrap_or_else(|| ConfigValue::Float(n.as_f64().unwrap_or(0.0))),
-    serde_json::Value::String(s) => ConfigValue::String(s.clone()),
-    serde_json::Value::Array(a) => ConfigValue::Array(a.iter().map(json_to_cv).collect()),
-    serde_json::Value::Object(m) => ConfigValue::object(m.iter().map(|(k, val)| (k.clone(), json_to_cv(val))).collect::<Vec<_>>()),
-  }
-}
+crate::common_cfg_val::define_json_helpers!();
 
 pub async fn spawn_redirect_server(status: u16, location: String) -> TestServer {
   spawn_raw_once_server(http_redirect_response(status, &location, &[])).await
@@ -264,9 +254,10 @@ pub fn expect_err_code<T: std::fmt::Debug>(res: Result<T, HttpError>, expected: 
   err
 }
 
-pub async fn timed<F: Future>(fut: F, msg: &str) -> F::Output {
-  tokio::time::timeout(std::time::Duration::from_secs(5), fut).await.expect(msg)
-}
+#[path = "../../../../tests/common_async.rs"]
+mod common_async;
+
+pub use common_async::timed;
 
 pub fn assert_ssrf_blocked(err: &HttpError) {
   assert_err_code_msg(err, HttpErrorCode::ConfigError, SSRF_BLOCKED_PREFIX);

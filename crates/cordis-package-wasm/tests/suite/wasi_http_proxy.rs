@@ -117,37 +117,7 @@ const FORWARD_UPSTREAM_BODY_WAT: &str = r#"
       (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))"#;
 
 fn build_wasi_http_responder_wasm(status: u16, body: &str) -> Vec<u8> {
-  let data = format!(
-    r#"(data (i32.const 1024) "content-type") (data (i32.const 1040) "text/plain")
-       (data (i32.const 1056) "x-wasi-http") (data (i32.const 1072) "native-ntex")
-       (data (i32.const 1100) "{body}")"#
-  );
-  let handle = format!(
-    r#"(local $hdrs i32) (local $resp i32) (local $body i32) (local $stream i32)
-      (local.set $hdrs (call $fields-new))
-      (call $fields-append (local.get $hdrs) (i32.const 1024) (i32.const 12) (i32.const 1040) (i32.const 10) (i32.const 2048))
-      (call $fields-append (local.get $hdrs) (i32.const 1056) (i32.const 11) (i32.const 1072) (i32.const 11) (i32.const 2048))
-      (local.set $resp (call $resp-new (local.get $hdrs)))
-      (drop (call $resp-set-status (local.get $resp) (i32.const {status})))
-      (call $resp-body (local.get $resp) (i32.const 2048))
-      (local.set $body (i32.load (i32.const 2052)))
-      (call $body-write (local.get $body) (i32.const 2048))
-      (local.set $stream (i32.load (i32.const 2052)))
-      (call $stream-write (local.get $stream) (i32.const 1100) (i32.const {}) (i32.const 2048))
-      (call $stream-drop (local.get $stream))
-      (call $body-finish (local.get $body) (i32.const 0) (i32.const 0) (i32.const 2048))
-      (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))"#,
-    body.len()
-  );
-  compile_wasi_http_component(
-    "wasi:http responder",
-    WasiHttpWatSpec {
-      data: &data,
-      imports: &["fields-new", "fields-append", "resp-new", "resp-set-status", "resp-body", "body-write", "body-finish", "outparam-set", "stream-write", "stream-drop"],
-      body: &handle,
-      ..Default::default()
-    },
-  )
+  common::build_wasi_http_responder_wasm(status, body, &[("x-wasi-http", "native-ntex")])
 }
 
 fn build_wasi_http_minimal_wasm(label: &str, body: &str) -> Vec<u8> {

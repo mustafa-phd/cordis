@@ -848,34 +848,15 @@ async fn loads_yaml_overlays_env_and_refreshes() {
   );
 
   let ctx = Context::new();
-  let seen = Arc::new(Mutex::new(Vec::<(String, i64)>::new()));
-  let seen_c = Arc::clone(&seen);
   let comps = ComponentMap::new();
-  comps.register(
-    "echo",
-    Component::with_config::<ConfigValue, _>(move |ctx, cfg| {
-      let record = |c: &ConfigValue, s: &Arc<Mutex<Vec<(String, i64)>>>| {
-        let msg = c.get("msg").and_then(ConfigValue::as_str).unwrap_or("").to_owned();
-        let port = match c.get("port") {
-          Some(ConfigValue::Int(n)) => *n,
-          _ => 0,
-        };
-        s.lock().unwrap().push((msg, port));
-      };
-      record(&cfg, &seen_c);
-      let sc = Arc::clone(&seen_c);
-      let _ = ctx.fiber().on_update(move |next, _| {
-        let sc = Arc::clone(&sc);
-        Box::pin(async move {
-          if let Ok(c) = next.downcast::<ConfigValue>() {
-            record(&c, &sc);
-          }
-          Ok(())
-        })
-      });
-      Ok(EffectOutput::None)
-    }),
-  );
+  let seen = crate::common::register_config_recorder(&comps, "echo", |c| {
+    let msg = c.get("msg").and_then(ConfigValue::as_str).unwrap_or("").to_owned();
+    let port = match c.get("port") {
+      Some(ConfigValue::Int(n)) => *n,
+      _ => 0,
+    };
+    Some((msg, port))
+  });
 
   let mut env1 = HashMap::new();
   env1.insert("WHO".into(), "world".into());
@@ -899,31 +880,11 @@ async fn loads_yaml_overlays_env_and_refreshes() {
 async fn loads_json_reloads_on_file_edit_and_supports_initial_fallback() {
   let ws = TestProject::new("json-reload");
   let ctx = Context::new();
-  let seen = Arc::new(Mutex::new(Vec::<i64>::new()));
-  let seen_c = Arc::clone(&seen);
   let comps = ComponentMap::new();
-  comps.register(
-    "counter",
-    Component::with_config::<ConfigValue, _>(move |ctx, cfg| {
-      let record = |c: &ConfigValue, s: &Arc<Mutex<Vec<i64>>>| {
-        if let Some(ConfigValue::Int(n)) = c.get("count") {
-          s.lock().unwrap().push(*n);
-        }
-      };
-      record(&cfg, &seen_c);
-      let sc = Arc::clone(&seen_c);
-      let _ = ctx.fiber().on_update(move |next, _| {
-        let sc = Arc::clone(&sc);
-        Box::pin(async move {
-          if let Ok(c) = next.downcast::<ConfigValue>() {
-            record(&c, &sc);
-          }
-          Ok(())
-        })
-      });
-      Ok(EffectOutput::None)
-    }),
-  );
+  let seen = crate::common::register_config_recorder(&comps, "counter", |c| match c.get("count") {
+    Some(ConfigValue::Int(n)) => Some(*n),
+    _ => None,
+  });
 
   let initial = vec![cfg_val!({ "id": "n1", "name": "counter", "config": { "count": 1 } })];
 
@@ -1105,35 +1066,8 @@ async fn include_watch_recovers_from_truncated_mid_write_yaml() {
   let ws = TestProject::new("watch-mid-write").with_config("- id: app\n  name: counter\n  config:\n    count: 1\n");
 
   let ctx = Context::new();
-  let latest = Arc::new(Mutex::new(0i64));
-  let updated = Arc::new(tokio::sync::Notify::new());
-  let updated_c = Arc::clone(&updated);
-  let latest_c = Arc::clone(&latest);
   let comps = ComponentMap::new();
-  comps.register(
-    "counter",
-    Component::with_config::<ConfigValue, _>(move |ctx, cfg| {
-      if let Some(ConfigValue::Int(n)) = cfg.get("count") {
-        *latest_c.lock().unwrap() = *n;
-      }
-      let lc = Arc::clone(&latest_c);
-      let notify = Arc::clone(&updated_c);
-      let _ = ctx.fiber().on_update(move |next, _| {
-        let lc = Arc::clone(&lc);
-        let notify = Arc::clone(&notify);
-        Box::pin(async move {
-          if let Ok(c) = next.downcast::<ConfigValue>()
-            && let Some(ConfigValue::Int(n)) = c.get("count")
-          {
-            *lc.lock().unwrap() = *n;
-            notify.notify_waiters();
-          }
-          Ok(())
-        })
-      });
-      Ok(EffectOutput::None)
-    }),
-  );
+  let (latest, updated) = crate::common::register_latest_int_recorder(&comps, "counter", "count");
 
   let (fs, _mount) = ws.local_fs();
   let inc = Include::start(ctx, fs, IncludeConfig { path: "cordis.yml".into(), watch: true, ..Default::default() }, comps).await.expect("start watch include");
@@ -1182,35 +1116,8 @@ async fn include_watch_reconciles_atomic_temp_file_rename() {
   let ws = TestProject::new("watch-atomic-rename").with_config("- id: app\n  name: counter\n  config:\n    count: 10\n");
 
   let ctx = Context::new();
-  let latest = Arc::new(Mutex::new(0i64));
-  let updated = Arc::new(tokio::sync::Notify::new());
-  let updated_c = Arc::clone(&updated);
-  let latest_c = Arc::clone(&latest);
   let comps = ComponentMap::new();
-  comps.register(
-    "counter",
-    Component::with_config::<ConfigValue, _>(move |ctx, cfg| {
-      if let Some(ConfigValue::Int(n)) = cfg.get("count") {
-        *latest_c.lock().unwrap() = *n;
-      }
-      let lc = Arc::clone(&latest_c);
-      let notify = Arc::clone(&updated_c);
-      let _ = ctx.fiber().on_update(move |next, _| {
-        let lc = Arc::clone(&lc);
-        let notify = Arc::clone(&notify);
-        Box::pin(async move {
-          if let Ok(c) = next.downcast::<ConfigValue>()
-            && let Some(ConfigValue::Int(n)) = c.get("count")
-          {
-            *lc.lock().unwrap() = *n;
-            notify.notify_waiters();
-          }
-          Ok(())
-        })
-      });
-      Ok(EffectOutput::None)
-    }),
-  );
+  let (latest, updated) = crate::common::register_latest_int_recorder(&comps, "counter", "count");
 
   let (fs, _mount) = ws.local_fs();
   let inc = Include::start(ctx, fs, IncludeConfig { path: "cordis.yml".into(), watch: true, ..Default::default() }, comps).await.expect("start watch include");

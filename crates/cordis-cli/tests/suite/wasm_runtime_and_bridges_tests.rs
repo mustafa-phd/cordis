@@ -4178,13 +4178,7 @@ fn inline_allowed_events_alias_and_deep_config_recursion_guard() {
 #[cfg(all(feature = "server", feature = "hmr"))]
 #[tokio::test]
 async fn declarative_wasi_http_routes_mount_at_startup_and_rebind_on_hmr_reload() {
-  async fn http_get(port: u16, path: &str) -> String {
-    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    stream.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.unwrap();
-    String::from_utf8_lossy(&raw).into_owned()
-  }
+  use crate::common::send_raw_http_get as http_get;
 
   let dir = TestProject::new("decl-wasi-http-hmr");
   let wasm_path = dir.path().join("handler.wasm");
@@ -4337,11 +4331,7 @@ async fn declarative_wasi_http_wildcard_route_matches_all_methods() {
   let port = rt.ctx().get_named::<cordis_server::Server>("std:server").expect("server active").port();
 
   for method in ["GET", "POST", "PUT", "DELETE", "PATCH"] {
-    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    stream.write_all(format!("{method} /wasi-any HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.unwrap();
-    let resp = String::from_utf8_lossy(&raw);
+    let resp = crate::common::send_raw_http_request(port, &format!("{method} /wasi-any HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await;
     assert!(resp.starts_with("HTTP/1.1 200") && resp.contains("wildcard-ok"), "unexpected {method} response: {resp:?}");
   }
 
@@ -4534,13 +4524,7 @@ async fn native_runtime_wires_wasi_cloud_with_shared_kv_env_allowlist_and_loggin
 #[cfg(feature = "server")]
 #[tokio::test]
 async fn live_config_reload_mounts_and_unmounts_declarative_wasi_http_routes() {
-  async fn http_get(port: u16, path: &str) -> String {
-    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    stream.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.unwrap();
-    String::from_utf8_lossy(&raw).into_owned()
-  }
+  use crate::common::send_raw_http_get as http_get;
 
   let dir = TestProject::new("live-reload-wasi-http-routes");
   let wasm_path = dir.path().join("handler.wasm");

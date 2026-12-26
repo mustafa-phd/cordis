@@ -832,21 +832,8 @@ crate::common::mt_test!(dev_watch_reloads_edited_dotenv_keys_and_preserves_proce
 });
 
 #[cfg(unix)]
-async fn poll_until(timeout: Duration, step_ms: u64, mut check: impl FnMut() -> bool, mut nudge: impl FnMut(u32)) -> bool {
-  let mut seq = 0u32;
-  tokio::time::timeout(timeout, async {
-    let mut tick = tokio::time::interval(Duration::from_millis(step_ms));
-    loop {
-      tick.tick().await;
-      if check() {
-        return true;
-      }
-      seq += 1;
-      nudge(seq);
-    }
-  })
-  .await
-  .unwrap_or(false)
+async fn poll_until(timeout: Duration, step_ms: u64, check: impl FnMut() -> bool, nudge: impl FnMut(u32)) -> bool {
+  crate::common::common_async::poll_until_with_nudge(timeout, Duration::from_millis(step_ms), check, nudge).await
 }
 
 #[cfg(unix)]

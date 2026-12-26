@@ -11,8 +11,6 @@ use std::sync::Arc;
 #[cfg(feature = "local")]
 use std::time::Duration;
 use tokio::sync::mpsc;
-#[cfg(feature = "local")]
-use tokio::sync::oneshot;
 #[cfg(any(feature = "memory", feature = "local"))]
 use url::Url;
 
@@ -91,21 +89,18 @@ pub fn watch_rx(w: &Arc<Watcher>) -> (mpsc::UnboundedReceiver<WatchEvent>, Box<d
 }
 
 #[cfg(feature = "local")]
+#[path = "../../../../tests/common_async.rs"]
+mod common_async;
+
+#[cfg(feature = "local")]
 pub async fn wait_ready(w: &Arc<Watcher>) {
   if w.is_ready() {
     return;
   }
-  let (tx, rx) = oneshot::channel();
-  let tx = std::sync::Mutex::new(Some(tx));
-  let _unsub = w.on_ready(move || {
-    if let Ok(mut guard) = tx.lock()
-      && let Some(sender) = guard.take()
-    {
-      let _ = sender.send(());
-    }
-  });
+  let (signal, rx) = common_async::ready_signal();
+  let _unsub = w.on_ready(signal);
   if !w.is_ready() {
-    tokio::time::timeout(Duration::from_secs(5), rx).await.expect("timed out waiting for watcher readiness").expect("watcher ready channel closed before readiness");
+    common_async::wait_ready(Duration::from_secs(5), rx, "watcher").await;
   }
 }
 

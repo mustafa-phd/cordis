@@ -369,9 +369,10 @@ pub async fn assert_stream_roundtrip(enc: CompressionEncoding, input: BoxByteStr
 #[cfg(feature = "static-files")]
 pub use crate::common_temp_dir::TempDir;
 
-pub async fn timed<F: std::future::Future>(fut: F, msg: &str) -> F::Output {
-  tokio::time::timeout(Duration::from_secs(5), fut).await.expect(msg)
-}
+#[path = "../../../../tests/common_async.rs"]
+mod common_async;
+
+pub use common_async::timed;
 
 pub fn assert_internal_err<T>(res: Result<T, ServerError>, needle: &str) {
   match res {

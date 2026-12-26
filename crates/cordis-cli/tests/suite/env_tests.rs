@@ -985,34 +985,15 @@ async fn concurrent_env_and_patch_mutations_during_reload_never_lose_updates() {
   );
 
   let ctx = Context::new();
-  let seen = Arc::new(Mutex::new(Vec::<(i64, String)>::new()));
-  let seen_c = Arc::clone(&seen);
   let comps = ComponentMap::new();
-  comps.register(
-    "echo",
-    Component::with_config::<ConfigValue, _>(move |ctx, cfg| {
-      let record = |c: &ConfigValue, s: &Arc<Mutex<Vec<(i64, String)>>>| {
-        let port = match c.get("port") {
-          Some(ConfigValue::Int(n)) => *n,
-          _ => 0,
-        };
-        let tag = c.get("tag").and_then(ConfigValue::as_str).unwrap_or("").to_owned();
-        s.lock().unwrap().push((port, tag));
-      };
-      record(&cfg, &seen_c);
-      let sc = Arc::clone(&seen_c);
-      let _ = ctx.fiber().on_update(move |next, _| {
-        let sc = Arc::clone(&sc);
-        Box::pin(async move {
-          if let Ok(c) = next.downcast::<ConfigValue>() {
-            record(&c, &sc);
-          }
-          Ok(())
-        })
-      });
-      Ok(EffectOutput::None)
-    }),
-  );
+  let _seen = crate::common::register_config_recorder(&comps, "echo", |c| {
+    let port = match c.get("port") {
+      Some(ConfigValue::Int(n)) => *n,
+      _ => 0,
+    };
+    let tag = c.get("tag").and_then(ConfigValue::as_str).unwrap_or("").to_owned();
+    Some((port, tag))
+  });
 
   let (fs, _mount) = ws.local_fs();
   let inc =
