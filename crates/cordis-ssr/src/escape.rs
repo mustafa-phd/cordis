@@ -137,7 +137,10 @@ fn push_esc_html_byte<const ATTR: bool>(c: u8, o: &mut String) {
 #[inline(never)]
 fn write_escaped_html_from<const ATTR: bool>(s: &str, p: usize, o: &mut String) {
   let b = s.as_bytes();
-  o.reserve(b.len().saturating_add((b.len() >> 1).max(32)));
+  let need = b.len().saturating_add(b.len().max(32));
+  if o.capacity() - o.len() < need {
+    o.reserve(need);
+  }
   if p > 0 {
     o.push_str(&s[..p]);
   }
@@ -272,7 +275,7 @@ pub fn escape_text(s: &str) -> Cow<'_, str> {
   match find_text_escape(s.as_bytes()) {
     None => Cow::Borrowed(s),
     Some(p) => {
-      let mut o = String::with_capacity(s.len().saturating_add((s.len() >> 1).max(32)));
+      let mut o = String::with_capacity(s.len().saturating_add(s.len().max(32)));
       write_escaped_html_from::<false>(s, p, &mut o);
       Cow::Owned(o)
     }
@@ -294,7 +297,7 @@ pub fn escape_attr(s: &str) -> Cow<'_, str> {
   match find_attr_escape(s.as_bytes()) {
     None => Cow::Borrowed(s),
     Some(p) => {
-      let mut o = String::with_capacity(s.len().saturating_add((s.len() >> 1).max(32)));
+      let mut o = String::with_capacity(s.len().saturating_add(s.len().max(32)));
       write_escaped_html_from::<true>(s, p, &mut o);
       Cow::Owned(o)
     }
@@ -357,12 +360,12 @@ fn find_script_json_first(b: &[u8]) -> Option<usize> {
   None
 }
 
-// Script JSON escapes for '&' (6), '<' (28), '>' (30) indexed by `c & 31`.
-const SCRIPT_JSON_ENTITIES: [&str; 32] = {
-  let mut t = ["\\u003e"; 32];
-  t[(b'&' & 31) as usize] = "\\u0026";
-  t[(b'<' & 31) as usize] = "\\u003c";
-  t[(b'>' & 31) as usize] = "\\u003e";
+// Script JSON escapes for '&' (6), '<' (12), '>' (14) indexed by `c & 15`.
+const SCRIPT_JSON_ENTITIES: [&str; 16] = {
+  let mut t = ["\\u003e"; 16];
+  t[(b'&' & 15) as usize] = "\\u0026";
+  t[(b'<' & 15) as usize] = "\\u003c";
+  t[(b'>' & 15) as usize] = "\\u003e";
   t
 };
 
@@ -370,7 +373,7 @@ const SCRIPT_JSON_ENTITIES: [&str; 32] = {
 #[inline(never)]
 fn escape_script_json_from(s: &str, p: usize) -> Cow<'_, str> {
   let b = s.as_bytes();
-  let mut o = String::with_capacity(b.len().saturating_add((b.len() >> 1).max(32)));
+  let mut o = String::with_capacity(b.len().saturating_add(b.len().max(32)));
   if p > 0 {
     o.push_str(&s[..p]);
   }
@@ -378,7 +381,7 @@ fn escape_script_json_from(s: &str, p: usize) -> Cow<'_, str> {
     o.push_str(if b[p + 2] == 0xA8 { "\\u2028" } else { "\\u2029" });
     p + 3
   } else {
-    o.push_str(SCRIPT_JSON_ENTITIES[(b[p] & 31) as usize]);
+    o.push_str(&SCRIPT_JSON_ENTITIES[(b[p] & 15) as usize][..6]);
     p + 1
   };
   let (chunks, rem) = b[last..].as_chunks::<8>();
@@ -393,7 +396,7 @@ fn escape_script_json_from(s: &str, p: usize) -> Cow<'_, str> {
         if last < pos {
           o.push_str(&s[last..pos]);
         }
-        o.push_str(SCRIPT_JSON_ENTITIES[(c & 31) as usize]);
+        o.push_str(&SCRIPT_JSON_ENTITIES[(c & 15) as usize][..6]);
         last = pos + 1;
       } else if is_ls_or_ps(b, pos) {
         if last < pos {
@@ -411,7 +414,7 @@ fn escape_script_json_from(s: &str, p: usize) -> Cow<'_, str> {
       if last < pos {
         o.push_str(&s[last..pos]);
       }
-      o.push_str(SCRIPT_JSON_ENTITIES[(c & 31) as usize]);
+      o.push_str(&SCRIPT_JSON_ENTITIES[(c & 15) as usize][..6]);
       last = pos + 1;
     } else if c == 0xE2 && is_ls_or_ps(b, pos) {
       if last < pos {

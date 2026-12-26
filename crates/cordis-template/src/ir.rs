@@ -434,6 +434,7 @@ struct ComponentExec {
   name_len: u32,
   props: Vec<(u32, u32, FastPropArg)>,
   slots: Vec<(u32, u32, u32, u32)>,
+  unique_props: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -447,6 +448,10 @@ pub(crate) struct ExecProgram {
   fm_bindings: Vec<(u32, u32, u32)>,
   root_start: u32,
   root_end: u32,
+  root_static_fuel: u32,
+  root_static_bytes: u32,
+  root_max_depth: u16,
+  root_straight_line: bool,
   max_slots: u32,
   ternaries: Vec<TernaryFieldExec>,
   conds: Vec<CondExec>,
@@ -476,6 +481,10 @@ impl ExecProgram {
   #[inline]
   pub(crate) fn root_range(&self) -> (u32, u32) {
     (self.root_start, self.root_end)
+  }
+  #[inline]
+  pub(crate) fn root_batch(&self) -> Option<(u32, u32, u16)> {
+    self.root_straight_line.then_some((self.root_static_fuel, self.root_static_bytes, self.root_max_depth))
   }
   #[inline]
   pub(crate) fn max_slots(&self) -> u32 {
@@ -550,9 +559,9 @@ impl ExecProgram {
     self.components.len()
   }
   #[inline]
-  pub(crate) fn component(&self, idx: u32) -> (&str, &[(u32, u32, FastPropArg)], &[(u32, u32, u32, u32)]) {
+  pub(crate) fn component(&self, idx: u32) -> (&str, &[(u32, u32, FastPropArg)], &[(u32, u32, u32, u32)], bool) {
     let c = &self.components[idx as usize];
-    (self.pool_str(c.name_off, c.name_len), &c.props, &c.slots)
+    (self.pool_str(c.name_off, c.name_len), &c.props, &c.slots, c.unique_props)
   }
 }
 
@@ -569,9 +578,13 @@ impl ExecProgram {
         prog.fm_bindings.push((slot, prog_idx, sp_idx));
       }
     }
-    let (root_start, root_end, _) = prog.emit_block(exprs, root_ops, 0)?;
+    let (root_start, root_end, (_, root_static_fuel, root_static_bytes, root_max_depth, root_straight_line)) = prog.emit_block(exprs, root_ops, 0)?;
     prog.root_start = root_start;
     prog.root_end = root_end;
+    prog.root_static_fuel = root_static_fuel;
+    prog.root_static_bytes = root_static_bytes;
+    prog.root_max_depth = root_max_depth;
+    prog.root_straight_line = root_straight_line;
     Ok(prog)
   }
   fn push_pool(&mut self, s: &str) -> Result<(u32, u32), TemplateError> {
@@ -938,14 +951,17 @@ impl ExecProgram {
           ExecOp::StaticHtml { off, len }
         }
         IrOp::TextExpr { expr, span, context } => {
-          est_bytes = est_bytes.saturating_add(8);
+          est_bytes = est_bytes.saturating_add(match context {
+            EscapeContext::UrlAttr | EscapeContext::SrcsetAttr => 32,
+            _ => 16,
+          });
           let sp = self.push_span(*span)?;
           let e = self.lower_write(exprs, *expr, (*context).into(), sp)?;
           self.account_straight_line_op(&e, &mut static_fuel, &mut max_depth, &mut straight_line);
           e
         }
         IrOp::RawExpr { expr, span } => {
-          est_bytes = est_bytes.saturating_add(8);
+          est_bytes = est_bytes.saturating_add(16);
           let sp = self.push_span(*span)?;
           let e = self.lower_write(exprs, *expr, WriteCtx::Raw, sp)?;
           self.account_straight_line_op(&e, &mut static_fuel, &mut max_depth, &mut straight_line);
@@ -1062,7 +1078,7 @@ impl ExecProgram {
           ExecOp::Loop(idx)
         }
         IrOp::SlotOutlet { name, fallback } => {
-          straight_line = false;
+          static_fuel = static_fuel.saturating_add(1);
           let (has_name, name_off, name_len) = match name {
             Some(n) => {
               let (o, l) = self.push_pool(n)?;
@@ -1076,10 +1092,15 @@ impl ExecProgram {
           ExecOp::SlotOutlet(idx)
         }
         IrOp::ComponentCall { name, props, slots } => {
-          straight_line = false;
+          static_fuel = static_fuel.saturating_add(1);
+          est_bytes = est_bytes.saturating_add(64);
           let (name_off, name_len) = self.push_pool(name)?;
           let mut fast_props = Vec::with_capacity(props.len());
-          for (k, arg) in props {
+          let mut unique_props = true;
+          for (idx_p, (k, arg)) in props.iter().enumerate() {
+            if unique_props && props[..idx_p].iter().any(|(pk, _)| pk == k) {
+              unique_props = false;
+            }
             let (ko, kl) = self.push_pool(k)?;
             let farg = match arg {
               PropArg::Static(v) => FastPropArg::Static(v.clone()),
@@ -1116,7 +1137,7 @@ impl ExecProgram {
             slot_ranges.push((so, sl, ss, se));
           }
           let idx = checked_u32(self.components.len(), "component call")?;
-          self.components.push(ComponentExec { name_off, name_len, props: fast_props, slots: slot_ranges });
+          self.components.push(ComponentExec { name_off, name_len, props: fast_props, slots: slot_ranges, unique_props });
           ExecOp::ComponentCall(idx)
         }
       };
