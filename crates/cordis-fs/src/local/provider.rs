@@ -370,7 +370,7 @@ impl FsProvider for LocalFs {
         read: opts.read,
         write: opts.write,
         append: opts.append,
-        create: !opts.create_new && opts.create,
+        create: no_im && !opts.create_new && opts.create,
         create_new: opts.create_new,
         truncate: opts.truncate && no_im,
         mode: no_im.then_some(opts.mode).flatten(),

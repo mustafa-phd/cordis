@@ -20,6 +20,7 @@ use cordis_core::lock::{read, write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
   borrow::Cow,
+  cell::RefCell,
   collections::VecDeque,
   ffi::{OsStr, OsString},
   fs::File,
@@ -27,8 +28,8 @@ use std::{
   ops::Deref,
   path::{Component, Path, PathBuf},
   sync::{
-    Arc, RwLock,
-    atomic::{AtomicBool, Ordering},
+    Arc, RwLock, Weak,
+    atomic::{AtomicBool, AtomicU64, Ordering},
   },
 };
 use url::Url;
@@ -222,6 +223,19 @@ pub fn create_dir_all_leaf_nofollow(path: &Path, mode: Option<u32>) -> io::Resul
 
 const ROOT_CACHE_MAX: usize = 256;
 
+static NEXT_ROOT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
+
+struct TlsRootEntry {
+  cache_id: u64,
+  epoch: u64,
+  key: Arc<Path>,
+  dir: Weak<ConfinedDir>,
+}
+
+thread_local! {
+  static TLS_ROOT_CACHE: RefCell<Option<TlsRootEntry>> = const { RefCell::new(None) };
+}
+
 struct RootSlot {
   key: Arc<Path>,
   dir: Arc<ConfinedDir>,
@@ -236,11 +250,15 @@ struct RootCacheInner {
 }
 
 pub(super) struct RootCache {
+  id: u64,
+  generation: AtomicU64,
   inner: RwLock<RootCacheInner>,
 }
 impl RootCache {
   pub(super) fn new() -> Self {
     Self {
+      id: NEXT_ROOT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+      generation: AtomicU64::new(0),
       inner: RwLock::new(RootCacheInner { index: FastHashMap::with_capacity_and_hasher(ROOT_CACHE_MAX, Default::default()), slots: Vec::with_capacity(ROOT_CACHE_MAX), free: Vec::new(), hand: 0 }),
     }
   }
@@ -248,16 +266,32 @@ impl RootCache {
     read(&self.inner).index.len()
   }
   pub(super) fn get(&self, root: &Path) -> Option<Arc<ConfinedDir>> {
-    let guard = read(&self.inner);
-    let &idx = guard.index.get(root)?;
-    let slot = guard.slots[idx].as_ref()?;
-    if !slot.referenced.load(Ordering::Relaxed) {
-      slot.referenced.store(true, Ordering::Relaxed);
+    let epoch = self.generation.load(Ordering::Acquire);
+    let tls_hit = TLS_ROOT_CACHE.with(|cell| {
+      let borrow = cell.borrow();
+      let entry = borrow.as_ref()?;
+      (entry.cache_id == self.id && entry.epoch == epoch && entry.key.as_ref() == root).then(|| entry.dir.upgrade()).flatten()
+    });
+    if let Some(dir) = tls_hit {
+      return Some(dir);
     }
-    Some(Arc::clone(&slot.dir))
+    let (key, dir) = {
+      let guard = read(&self.inner);
+      let &idx = guard.index.get(root)?;
+      let slot = guard.slots[idx].as_ref()?;
+      if !slot.referenced.load(Ordering::Relaxed) {
+        slot.referenced.store(true, Ordering::Relaxed);
+      }
+      (Arc::clone(&slot.key), Arc::clone(&slot.dir))
+    };
+    TLS_ROOT_CACHE.with(|cell| {
+      *cell.borrow_mut() = Some(TlsRootEntry { cache_id: self.id, epoch, key, dir: Arc::downgrade(&dir) });
+    });
+    Some(dir)
   }
   pub(super) fn insert(&self, root: PathBuf, dir: Arc<ConfinedDir>) {
     let mut guard = write(&self.inner);
+    self.generation.fetch_add(1, Ordering::Release);
     if let Some(&idx) = guard.index.get(root.as_path())
       && let Some(slot) = guard.slots[idx].as_mut()
     {
@@ -297,6 +331,7 @@ impl RootCache {
     if let Some(&idx) = guard.index.get(root)
       && guard.slots[idx].as_ref().is_some_and(|s| Arc::ptr_eq(&s.dir, stale))
     {
+      self.generation.fetch_add(1, Ordering::Release);
       guard.index.remove(root);
       guard.slots[idx] = None;
       guard.free.push(idx);
@@ -305,6 +340,7 @@ impl RootCache {
   pub(super) fn remove(&self, root: &Path) {
     let mut guard = write(&self.inner);
     if let Some(idx) = guard.index.remove(root) {
+      self.generation.fetch_add(1, Ordering::Release);
       guard.slots[idx] = None;
       guard.free.push(idx);
     }
@@ -405,7 +441,7 @@ fn dir_is_live(dir: &CapDir, #[cfg(target_os = "linux")] cached_proc_path: Optio
     let same = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.nlink() > 0 && !m.file_type().is_symlink() && m.is_dir() && (m.dev(), m.ino()) == dev_ino);
     #[cfg(target_os = "linux")]
     if let Some(matches_canon) = proc_fd_path_matches(dir, cached_proc_path, canon) {
-      return matches_canon && same(entry_path) && (!has_distinct_canon || (same(canon) && ancestors_are_real_dirs(entry_path)));
+      return matches_canon && (!has_distinct_canon || (same(entry_path) && same(canon) && ancestors_are_real_dirs(entry_path)));
     }
     dir.dir_metadata().is_ok_and(|m| m.nlink() > 0 && (m.dev(), m.ino()) == dev_ino)
       && same(entry_path)

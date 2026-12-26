@@ -115,3 +115,130 @@ fn bench_fs_perf() {
 
   let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+#[ignore]
+fn bench_confined_vs_unconfined() {
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+  let base = PathBuf::from(format!("/tmp/cordis-fs-conf-bench-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&base);
+  std::fs::create_dir_all(&base).expect("mkdir");
+  let file_path = base.join("payload_4k.bin");
+  std::fs::write(&file_path, vec![b'a'; 4096]).expect("write 4k");
+  let file_url = Url::from_file_path(&file_path).expect("file url");
+  let root_url = Url::from_directory_path(&base).expect("root url");
+
+  let fs = Arc::new(Fs::new());
+  let local = Arc::new(LocalFs::new());
+  let _guard = fs.mount("file:", Arc::clone(&local) as Arc<dyn FsProvider>).expect("mount");
+  let confined = Arc::new(fs.with_intercept(FsIntercept::allow(root_url.as_str(), FsPermissionSet::ALL)).expect("confined"));
+
+  // Warm up root cache.
+  rt.block_on(async {
+    let _ = confined.stat(&file_url).await.expect("warm");
+    let _ = fs.stat(&file_url).await.expect("warm u");
+  });
+
+  let stat_unconf = bench_ms(5, || {
+    rt.block_on(async {
+      for _ in 0..10_000 {
+        let st = fs.stat(&file_url).await.expect("stat u");
+        assert_eq!(st.size, 4096);
+      }
+    });
+  });
+  let stat_conf = bench_ms(5, || {
+    rt.block_on(async {
+      for _ in 0..10_000 {
+        let st = confined.stat(&file_url).await.expect("stat c");
+        assert_eq!(st.size, 4096);
+      }
+    });
+  });
+
+  let read_unconf = bench_ms(5, || {
+    rt.block_on(async {
+      for _ in 0..10_000 {
+        let b = fs.read_bytes(&file_url).await.expect("read u");
+        assert_eq!(b.len(), 4096);
+      }
+    });
+  });
+  let read_conf = bench_ms(5, || {
+    rt.block_on(async {
+      for _ in 0..10_000 {
+        let b = confined.read_bytes(&file_url).await.expect("read c");
+        assert_eq!(b.len(), 4096);
+      }
+    });
+  });
+
+  let conc_stat_unconf = bench_ms(5, || {
+    rt.block_on(async {
+      let mut tasks = Vec::with_capacity(8);
+      for _ in 0..8 {
+        let fs_c = Arc::clone(&fs);
+        let u = file_url.clone();
+        tasks.push(tokio::spawn(async move {
+          for _ in 0..5_000 {
+            let st = fs_c.stat(&u).await.expect("cstat u");
+            assert_eq!(st.size, 4096);
+          }
+        }));
+      }
+      for t in tasks {
+        t.await.expect("join");
+      }
+    });
+  });
+  let conc_stat_conf = bench_ms(5, || {
+    rt.block_on(async {
+      let mut tasks = Vec::with_capacity(8);
+      for _ in 0..8 {
+        let fs_c = Arc::clone(&confined);
+        let u = file_url.clone();
+        tasks.push(tokio::spawn(async move {
+          for _ in 0..5_000 {
+            let st = fs_c.stat(&u).await.expect("cstat c");
+            assert_eq!(st.size, 4096);
+          }
+        }));
+      }
+      for t in tasks {
+        t.await.expect("join");
+      }
+    });
+  });
+
+  println!("seq_stat_10k_unconfined:     {stat_unconf:.3} ms");
+  println!("seq_stat_10k_confined:       {stat_conf:.3} ms");
+  println!("seq_read_4k_10k_unconfined:  {read_unconf:.3} ms");
+  println!("seq_read_4k_10k_confined:    {read_conf:.3} ms");
+  println!("conc8_stat_40k_unconfined:   {conc_stat_unconf:.3} ms");
+  println!("conc8_stat_40k_confined:     {conc_stat_conf:.3} ms");
+
+  let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+#[ignore]
+fn strace_confined_read_1k() {
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+  let base = PathBuf::from(format!("/tmp/cordis-fs-strace-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&base);
+  std::fs::create_dir_all(&base).expect("mkdir");
+  let file_path = base.join("payload_4k.bin");
+  std::fs::write(&file_path, vec![b'a'; 4096]).expect("write 4k");
+  let file_url = Url::from_file_path(&file_path).expect("file url");
+  let root_url = Url::from_directory_path(&base).expect("root url");
+  let fs = Fs::new();
+  let _guard = fs.mount("file:", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).expect("mount");
+  let confined = fs.with_intercept(FsIntercept::allow(root_url.as_str(), FsPermissionSet::ALL)).expect("confined");
+  rt.block_on(async {
+    for _ in 0..1_000 {
+      let b = confined.read_bytes(&file_url).await.expect("read c");
+      assert_eq!(b.len(), 4096);
+    }
+  });
+  let _ = std::fs::remove_dir_all(&base);
+}

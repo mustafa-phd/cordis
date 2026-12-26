@@ -2579,3 +2579,139 @@ async fn local_walk_sort_inline_stat_and_same_file_system() {
     }
   }
 }
+
+#[tokio::test]
+async fn confined_root_cache_invalidation_and_concurrent_multi_root_hits() {
+  let base = TestDir::new("conf-cache-inval");
+  let outside = TestDir::new("conf-cache-out");
+  outside.write("data.txt", "outside-secret");
+
+  // 1. Root unlink, root swap/rename, root symlink replacement, and ancestor symlink replacement all fail closed.
+  base.write("parent/root/data.txt", "v1");
+  let local = Arc::new(LocalFs::new());
+  let shared = Fs::new();
+  let _guard = shared.mount("file:", local.clone()).unwrap();
+  let cfs = shared.with_intercept(FsIntercept::allow(base.url("parent/root/").as_str(), FsPermissionSet::ALL)).unwrap();
+
+  // Warm cache.
+  assert_eq!(cfs.read_text(base.url("parent/root/data.txt")).await.unwrap(), "v1");
+  assert_eq!(cfs.stat(base.url("parent/root/data.txt")).await.unwrap().size, 2);
+
+  // Swap root with staging directory: zero-stale-window detection.
+  base.write("parent/staging/data.txt", "v2-swapped");
+  std::fs::rename(base.join("parent/root"), base.join("parent/root_old")).unwrap();
+  std::fs::rename(base.join("parent/staging"), base.join("parent/root")).unwrap();
+  assert_eq!(cfs.read_text(base.url("parent/root/data.txt")).await.unwrap(), "v2-swapped");
+
+  // Unlink root: fail closed with NotFound and evict cached root.
+  std::fs::remove_dir_all(base.join("parent/root")).unwrap();
+  assert_eq!(cfs.stat(base.url("parent/root/data.txt")).await.unwrap_err().code, FsErrorCode::NotFound);
+
+  // Recreate root, warm cache, then replace root with symlink to outside.
+  #[cfg(unix)]
+  {
+    base.write("parent/root/data.txt", "v3");
+    assert_eq!(cfs.read_text(base.url("parent/root/data.txt")).await.unwrap(), "v3");
+    std::fs::remove_dir_all(base.join("parent/root")).unwrap();
+    base.symlink(outside.path(), "parent/root");
+    assert_eq!(cfs.read_text(base.url("parent/root/data.txt")).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    assert_eq!(cfs.stat(base.url("parent/root/data.txt")).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+
+    // Ancestor directory replaced by symlink (even pointing back to the moved directory).
+    std::fs::remove_file(base.join("parent/root")).unwrap();
+    base.write("parent/root/data.txt", "v4");
+    assert_eq!(cfs.read_text(base.url("parent/root/data.txt")).await.unwrap(), "v4");
+    std::fs::rename(base.join("parent"), base.join("parent_moved")).unwrap();
+    base.symlink(base.join("parent_moved"), "parent");
+    assert_eq!(cfs.read_text(base.url("parent/root/data.txt")).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    assert_eq!(cfs.stat(base.url("parent/root/data.txt")).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  }
+
+  // 2. Multi-root concurrent hits under 12 Tokio tasks.
+  let mut root_handles = Vec::new();
+  for i in 0..8usize {
+    let rel = format!("multi_{i}");
+    base.write(&format!("{rel}/file.txt"), format!("root-{i}"));
+    let rfs = Arc::new(shared.with_intercept(FsIntercept::allow(base.url(&format!("{rel}/")).as_str(), FsPermissionSet::READ)).unwrap());
+    root_handles.push((rfs, base.url(&format!("{rel}/file.txt")), format!("root-{i}")));
+  }
+  let mut tasks = Vec::with_capacity(12);
+  for t in 0..12usize {
+    let (rfs, url, expected) = root_handles[t % root_handles.len()].clone();
+    tasks.push(tokio::spawn(async move {
+      for _ in 0..100 {
+        let st = rfs.stat(&url).await.unwrap();
+        assert_eq!(st.size, expected.len() as u64);
+        assert_eq!(rfs.read_text(&url).await.unwrap(), expected);
+      }
+    }));
+  }
+  for task in tasks {
+    task.await.unwrap();
+  }
+}
+
+#[tokio::test]
+async fn confined_single_file_resolve_and_open_batch_errors_and_bodies() {
+  use cordis_fs::{OpenedBody, collect_stream};
+
+  let dir = TestDir::new("single-file-open");
+  let fs = local_fs();
+
+  // Readable single-file root: inline when size <= inline_limit, stream when size > inline_limit, None when inline_limit == 0.
+  let payload = vec![b'A'; 128];
+  dir.write("readable.bin", &payload);
+  let readable_url = dir.url("readable.bin");
+  let readable_fs = fs.with_intercept(FsIntercept::allow(readable_url.as_str(), FsPermissionSet::READ)).unwrap();
+
+  let inline_res = readable_fs.resolve_and_open_batch(std::slice::from_ref(&readable_url), StatOptions::default(), 256).await.unwrap();
+  match &inline_res[0].as_ref().unwrap().body {
+    OpenedBody::Inline(b) => assert_eq!(b, &payload),
+    _ => panic!("expected inline body for readable single-file root"),
+  }
+
+  let stream_res = readable_fs.resolve_and_open_batch(std::slice::from_ref(&readable_url), StatOptions::default(), 32).await.unwrap();
+  match stream_res.into_iter().next().unwrap().unwrap().body {
+    OpenedBody::Stream(s) => assert_eq!(collect_stream(s).await.unwrap(), payload),
+    _ => panic!("expected streamed body for readable single-file root"),
+  }
+
+  let head_res = readable_fs.resolve_and_open_batch(std::slice::from_ref(&readable_url), StatOptions::default(), 0).await.unwrap();
+  assert!(matches!(head_res[0].as_ref().unwrap().body, OpenedBody::None));
+
+  // Unix: 0o000 unreadable single-file root returns PermissionDenied for both follow=true and follow=false
+  // when inline_limit > 0, and OpenedBody::None when inline_limit == 0; FIFO returns OpenedBody::None.
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let secret_path = dir.write("unreadable.txt", "secret-content");
+    let secret_url = dir.url("unreadable.txt");
+    std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    // Guard for root UID (where DAC 0o000 is bypassed by CAP_DAC_OVERRIDE).
+    let dac_enforced = std::fs::File::open(&secret_path).is_err();
+    let secret_fs = fs.with_intercept(FsIntercept::allow(secret_url.as_str(), FsPermissionSet::READ)).unwrap();
+    if dac_enforced {
+      for follow in [true, false] {
+        let res = secret_fs.resolve_and_open_batch(std::slice::from_ref(&secret_url), StatOptions { follow }, 1024).await.unwrap();
+        let err = res[0].as_ref().err().expect("0o000 regular file must not swallow PermissionDenied");
+        assert_eq!(err.code, FsErrorCode::PermissionDenied, "follow={follow}");
+      }
+    }
+    let head = secret_fs.resolve_and_open_batch(std::slice::from_ref(&secret_url), StatOptions::default(), 0).await.unwrap();
+    assert!(matches!(head[0].as_ref().unwrap().body, OpenedBody::None));
+    assert_eq!(head[0].as_ref().unwrap().stats.entry_type, EntryType::File);
+    std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    // Non-file single-file root (FIFO) returns OpenedBody::None without hanging.
+    let fifo_path = dir.join("entry.fifo");
+    create_fifo(&fifo_path);
+    let fifo_url = dir.url("entry.fifo");
+    let fifo_fs = fs.with_intercept(FsIntercept::allow(fifo_url.as_str(), FsPermissionSet::READ)).unwrap();
+    let fifo_res = fifo_fs.resolve_and_open_batch(std::slice::from_ref(&fifo_url), StatOptions::default(), 1024).await.unwrap();
+    let ok = fifo_res[0].as_ref().unwrap();
+    assert!(matches!(ok.body, OpenedBody::None));
+    assert_eq!(ok.stats.entry_type, EntryType::Other);
+  }
+}
