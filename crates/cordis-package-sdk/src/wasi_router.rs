@@ -563,32 +563,72 @@ macro_rules! define_router {
     }
   };
   (@verbs $fn_ty:tt, $ret_ty:ty; $($verb_fn:ident => $verb_var:ident),+) => {
-    $(pub fn $verb_fn<F: Fn$fn_ty -> $ret_ty + 'static>(&mut self, path: &str, handler: F) -> &mut Self { self.route(Method::$verb_var, path, handler) })+
+    $(
+      pub fn $verb_fn<F: Fn$fn_ty -> $ret_ty + 'static>(&mut self, path: &str, handler: F) -> &mut Self {
+        self.route(Method::$verb_var, path, handler)
+      }
+    )+
   };
 }
 
 define_router!(
   Router, RouteHandler, RouteMiddleware, (Request, RouteParams), (Request, RouteParams, RouteNext<'_>), Response;
-  wrap_handler(mws, h) => { let mws = Arc::clone(&mws); Box::new(move |req, params| dispatch_middlewares(&mws, req, params, &*h)) };
+  wrap_handler(mws, h) => {
+    let mws = Arc::clone(&mws);
+    Box::new(move |req, params| dispatch_middlewares(&mws, req, params, &*h))
+  };
   handle(self, request: Request) -> Response {
     found(e, params, strip) => {
-      let run = |req, p| { let mut resp = (e.handler)(req, p); if strip { resp.body.clear(); } resp };
-      if self.middlewares.is_empty() { run(request, params) } else { dispatch_middlewares(&self.middlewares, request, params, &run) }
+      let run = |req, p| {
+        let mut resp = (e.handler)(req, p);
+        if strip {
+          resp.body.clear();
+        }
+        resp
+      };
+      if self.middlewares.is_empty() {
+        run(request, params)
+      } else {
+        dispatch_middlewares(&self.middlewares, request, params, &run)
+      }
     },
-    fallback(fb) => if self.middlewares.is_empty() { fb(request, RouteParams::default()) } else { dispatch_middlewares(&self.middlewares, request, RouteParams::default(), &|r, p| fb(r, p)) },
-    err(resp) => if self.middlewares.is_empty() { resp } else { dispatch_middlewares(&self.middlewares, request, RouteParams::default(), &|_, _| resp.clone()) }
+    fallback(fb) => if self.middlewares.is_empty() {
+      fb(request, RouteParams::default())
+    } else {
+      dispatch_middlewares(&self.middlewares, request, RouteParams::default(), &|r, p| fb(r, p))
+    },
+    err(resp) => if self.middlewares.is_empty() {
+      resp
+    } else {
+      dispatch_middlewares(&self.middlewares, request, RouteParams::default(), &|_, _| resp.clone())
+    }
   }
 );
 define_router!(
   StreamingRouter, StreamingRouteHandler, StreamingRouteMiddleware, (StreamingRequest, RouteParams, ResponseWriter), (StreamingRequest, RouteParams, ResponseWriter, StreamingRouteNext<'_>), Result<(), HttpError>;
-  wrap_handler(mws, h) => { let mws = Arc::clone(&mws); Box::new(move |req, params, writer| dispatch_streaming_middlewares(&mws, req, params, writer, &*h)) };
+  wrap_handler(mws, h) => {
+    let mws = Arc::clone(&mws);
+    Box::new(move |req, params, writer| dispatch_streaming_middlewares(&mws, req, params, writer, &*h))
+  };
   handle(self, request: StreamingRequest, writer: ResponseWriter) -> Result<(), HttpError> {
     found(e, params, strip) => {
       let writer = if strip { writer.suppress_body() } else { writer };
-      if self.middlewares.is_empty() { (e.handler)(request, params, writer) } else { dispatch_streaming_middlewares(&self.middlewares, request, params, writer, &|r, p, w| (e.handler)(r, p, w)) }
+      if self.middlewares.is_empty() {
+        (e.handler)(request, params, writer)
+      } else {
+        dispatch_streaming_middlewares(&self.middlewares, request, params, writer, &|r, p, w| (e.handler)(r, p, w))
+      }
     },
-    fallback(fb) => if self.middlewares.is_empty() { fb(request, RouteParams::default(), writer) } else { dispatch_streaming_middlewares(&self.middlewares, request, RouteParams::default(), writer, &|r, p, w| fb(r, p, w)) },
-    err(resp) => if self.middlewares.is_empty() { writer.send(resp) } else { dispatch_streaming_middlewares(&self.middlewares, request, RouteParams::default(), writer, &|_, _, w| w.send(resp.clone())) }
+    fallback(fb) => if self.middlewares.is_empty() {
+      fb(request, RouteParams::default(), writer)
+    } else {
+      dispatch_streaming_middlewares(&self.middlewares, request, RouteParams::default(), writer, &|r, p, w| fb(r, p, w))
+    },
+    err(resp) => if self.middlewares.is_empty() {
+      writer.send(resp)
+    } else {
+      dispatch_streaming_middlewares(&self.middlewares, request, RouteParams::default(), writer, &|_, _, w| w.send(resp.clone()))
+    }
   }
 );
 

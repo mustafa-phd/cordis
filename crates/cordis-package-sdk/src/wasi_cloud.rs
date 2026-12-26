@@ -269,9 +269,22 @@ pub mod logging {
     super::imp::logging_log(level, context, message);
   }
   macro_rules! wasi_log_fns {
-    ($($name:ident => $level:ident;)*) => { $(pub fn $name(context: &str, message: &str) { log(Level::$level, context, message); })* };
+    ($($name:ident => $level:ident;)*) => {
+      $(
+        pub fn $name(context: &str, message: &str) {
+          log(Level::$level, context, message);
+        }
+      )*
+    };
   }
-  wasi_log_fns! { trace => Trace; debug => Debug; info => Info; warn => Warn; error => Error; critical => Critical; }
+  wasi_log_fns! {
+    trace => Trace;
+    debug => Debug;
+    info => Info;
+    warn => Warn;
+    error => Error;
+    critical => Critical;
+  }
 }
 
 #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
@@ -326,8 +339,8 @@ mod imp {
   }
 
   pub(super) fn kv_set_many(store: &Store, entries: &[(impl AsRef<str>, impl AsRef<[u8]>)]) -> Result<(), KvError> {
-    let o: Vec<(String, Vec<u8>)> = entries.iter().map(|(k, v)| (String::from(k.as_ref()), v.as_ref().to_vec())).collect();
-    wit_batch::set_many(store.bucket(), &o).map_err(map_kv_err)
+    let owned: Vec<(String, Vec<u8>)> = entries.iter().map(|(k, v)| (String::from(k.as_ref()), v.as_ref().to_vec())).collect();
+    wit_batch::set_many(store.bucket(), &owned).map_err(map_kv_err)
   }
 
   pub(super) fn kv_delete_many(store: &Store, keys: &[impl AsRef<str>]) -> Result<(), KvError> {
@@ -343,10 +356,19 @@ mod imp {
   }
   macro_rules! bucket_calls {
     ($($fn:ident($($arg:ident: $ty:ty),*) -> $ret:ty => $method:ident;)*) => {
-      $(pub(super) fn $fn(store: &Store, $($arg: $ty),*) -> Result<$ret, KvError> { store.bucket().$method($($arg),*).map_err(map_kv_err) })*
+      $(
+        pub(super) fn $fn(store: &Store, $($arg: $ty),*) -> Result<$ret, KvError> {
+          store.bucket().$method($($arg),*).map_err(map_kv_err)
+        }
+      )*
     };
   }
-  bucket_calls! { kv_get(key: &str) -> Option<Vec<u8>> => get; kv_set(key: &str, value: &[u8]) -> () => set; kv_delete(key: &str) -> () => delete; kv_exists(key: &str) -> bool => exists; }
+  bucket_calls! {
+    kv_get(key: &str) -> Option<Vec<u8>> => get;
+    kv_set(key: &str, value: &[u8]) -> () => set;
+    kv_delete(key: &str) -> () => delete;
+    kv_exists(key: &str) -> bool => exists;
+  }
   pub(super) fn kv_cas_swap(cas: Cas, value: &[u8]) -> Result<(), CasError> {
     let (key, handle) = cas.into_parts();
     wit_atomics::swap(handle, value).map_err(|err| match err {
