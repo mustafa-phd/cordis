@@ -36,13 +36,17 @@ fwd_methods! {
       match run(&mut heap) { Err(httparse::Error::TooManyHeaders) if cap < MAX_HEAD_BYTES => cap = (cap * 2).min(MAX_HEAD_BYTES), res => return res }
     }
   };
-  fn parse_proxy_req_head(buf: &[u8]) -> io::Result<Option<(usize, Option<u64>, bool)>> => {
-    let mut parsed = None;
-    let status = parse_headers_grow(|hdrs| {
-      let mut req = httparse::Request::new(hdrs);
-      let st = req.parse(buf)?;
-      if let httparse::Status::Complete(head_len) = st {
-        parsed = Some((head_len, req.headers.iter().try_fold((None::<u64>, false), |(mut cl, mut chunked), h| {
+}
+
+fn parse_proxy_req_head(buf: &[u8]) -> io::Result<Option<(usize, Option<u64>, bool)>> {
+  let mut parsed = None;
+  let status = parse_headers_grow(|hdrs| {
+    let mut req = httparse::Request::new(hdrs);
+    let st = req.parse(buf)?;
+    if let httparse::Status::Complete(head_len) = st {
+      parsed = Some((
+        head_len,
+        req.headers.iter().try_fold((None::<u64>, false), |(mut cl, mut chunked), h| {
           if h.name.eq_ignore_ascii_case("content-length") {
             let n = std::str::from_utf8(h.value).ok().map(str::trim).and_then(|s| s.parse::<u64>().ok()).ok_or_else(|| inv("invalid Content-Length"))?;
             ensure!(cl.replace(n).is_none() && !chunked, inv("conflicting Content-Length"));
@@ -51,40 +55,49 @@ fwd_methods! {
             chunked = true;
           }
           Ok((cl, chunked))
-        })));
-      }
-      Ok(st)
-    });
-    match status {
-      Ok(httparse::Status::Complete(_)) => { let Some((head_len, res)) = parsed else { return Err(inv("invalid proxy request head")) }; ensure!(head_len <= MAX_HEAD_BYTES, inv("invalid proxy request head")); let (cl, chunked) = res?; Ok(Some((head_len, cl, chunked))) }
-      Ok(httparse::Status::Partial) if buf.len() <= MAX_HEAD_BYTES => Ok(None),
-      _ => Err(inv("invalid proxy request head")),
+        }),
+      ));
     }
-  };
-  fn parse_connect_resp_head(head_bytes: &[u8]) -> io::Result<(usize, u16, String)> => {
-    let mut parsed = None;
-    let status = parse_headers_grow(|hdrs| {
-      let mut resp = httparse::Response::new(hdrs);
-      let st = resp.parse(head_bytes)?;
-      if let httparse::Status::Complete(n) = st {
-        parsed = Some((|| {
-          let code = resp.code.and_then(|c| StatusCode::from_u16(c).ok()).ok_or_else(|| inv("invalid HTTP status code in proxy CONNECT response"))?;
-          let reason = resp.reason.filter(|s| is_valid_http_field_value(s)).ok_or_else(|| inv("malformed proxy CONNECT response"))?.trim().to_owned();
-          let mut saw_cl = false;
-          for h in resp.headers.iter() {
-            if h.name.eq_ignore_ascii_case("content-length") {
-              let ok = std::str::from_utf8(h.value).ok().map(str::trim).is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok());
-              ensure!(!saw_cl && ok, inv("invalid or duplicate Content-Length in proxy CONNECT response"));
-              saw_cl = true;
-            }
+    Ok(st)
+  });
+  match status {
+    Ok(httparse::Status::Complete(_)) => {
+      let Some((head_len, res)) = parsed else { return Err(inv("invalid proxy request head")) };
+      ensure!(head_len <= MAX_HEAD_BYTES, inv("invalid proxy request head"));
+      let (cl, chunked) = res?;
+      Ok(Some((head_len, cl, chunked)))
+    }
+    Ok(httparse::Status::Partial) if buf.len() <= MAX_HEAD_BYTES => Ok(None),
+    _ => Err(inv("invalid proxy request head")),
+  }
+}
+
+fn parse_connect_resp_head(head_bytes: &[u8]) -> io::Result<(usize, u16, String)> {
+  let mut parsed = None;
+  let status = parse_headers_grow(|hdrs| {
+    let mut resp = httparse::Response::new(hdrs);
+    let st = resp.parse(head_bytes)?;
+    if let httparse::Status::Complete(n) = st {
+      parsed = Some((|| {
+        let code = resp.code.and_then(|c| StatusCode::from_u16(c).ok()).ok_or_else(|| inv("invalid HTTP status code in proxy CONNECT response"))?;
+        let reason = resp.reason.filter(|s| is_valid_http_field_value(s)).ok_or_else(|| inv("malformed proxy CONNECT response"))?.trim().to_owned();
+        let mut saw_cl = false;
+        for h in resp.headers.iter() {
+          if h.name.eq_ignore_ascii_case("content-length") {
+            let ok = std::str::from_utf8(h.value).ok().map(str::trim).is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok());
+            ensure!(!saw_cl && ok, inv("invalid or duplicate Content-Length in proxy CONNECT response"));
+            saw_cl = true;
           }
-          Ok((n, code.as_u16(), reason))
-        })());
-      }
-      Ok(st)
-    });
-    match (status, parsed) { (Ok(httparse::Status::Complete(_)), Some(res)) => res, _ => Err(inv("malformed proxy CONNECT response")) }
-  };
+        }
+        Ok((n, code.as_u16(), reason))
+      })());
+    }
+    Ok(st)
+  });
+  match (status, parsed) {
+    (Ok(httparse::Status::Complete(_)), Some(res)) => res,
+    _ => Err(inv("malformed proxy CONNECT response")),
+  }
 }
 
 #[derive(Debug)]
@@ -131,15 +144,19 @@ impl ProxyOriginPrefix {
         continue;
       }
       if !src.is_empty() {
-        src.split_to(src.len().min(MAX_HEAD_BYTES.saturating_sub(buf.len()) + 1)).iter().for_each(|s| buf.extend_from_slice(s));
+        let take = src.len().min(MAX_HEAD_BYTES.saturating_sub(buf.len()) + 1);
+        src.split_to(take).iter().for_each(|s| buf.extend_from_slice(s));
       }
       match phase {
         ProxyWritePhase::Head => {
           let Some((head_len, cl, chunked)) = parse_proxy_req_head(buf)? else { break };
           let head = &buf[..head_len];
-          match memchr::memchr(b' ', head).filter(|&sp| head.get(sp + 1) == Some(&b'/')) {
-            Some(sp) => dst.put_slices(&[&head[..=sp], self.origin.as_bytes(), &head[sp + 1..]]),
-            None => dst.extend_from_slice(head),
+          if let Some(sp) = memchr::memchr(b' ', head)
+            && head.get(sp + 1) == Some(&b'/')
+          {
+            dst.put_slices(&[&head[..=sp], self.origin.as_bytes(), &head[sp + 1..]]);
+          } else {
+            dst.extend_from_slice(head);
           }
           buf.drain(..head_len);
           *phase = if chunked {

@@ -326,7 +326,15 @@ http_test!(http_fetch_hooks_fast_path_schemes_and_init_mutations, {
   // Init mutations: redirect mode, max_redirects, max_body_bytes, proxy, signal
   macro_rules! with_init {
     ($f:expr, $body:block) => {{
-      let g = ctx.on_cascade_async::<HttpFetchEvent, _>(move |p, next| { ($f)(&mut *p.init.lock().unwrap()); next() }, Default::default()).unwrap();
+      let g = ctx
+        .on_cascade_async::<HttpFetchEvent, _>(
+          move |p, next| {
+            ($f)(&mut *p.init.lock().unwrap());
+            next()
+          },
+          Default::default(),
+        )
+        .unwrap();
       $body
       g.dispose().await.unwrap();
     }};
@@ -946,16 +954,12 @@ http_test!(streaming_body_redirect_follow_stop_manual_and_downgrade_boundaries, 
     }
     p @ ("/p301" | "/p302" | "/r303") => {
       assert_eq!(req.body, b"stream-payload");
-      redirect_resp(
-        if p == "/p301" {
-          301
-        } else if p == "/p302" {
-          302
-        } else {
-          303
-        },
-        "/downgraded",
-      )
+      let status = match p {
+        "/p301" => 301,
+        "/p302" => 302,
+        _ => 303,
+      };
+      redirect_resp(status, "/downgraded")
     }
     "/never" => {
       th.fetch_add(1, Ordering::SeqCst);
@@ -2841,8 +2845,9 @@ http_test!(pooled_concurrent_keepalive_and_cold_connect_never_abort_or_swap_time
     // Warm up one keep-alive connection.
     assert_eq!(get_text(&http, &srv.url_for("/warmup")).await, "warm-ok");
     // Fire warm keep-alive GET (/hold) and concurrent cold-connect POST (/post).
-    let (f_warm, f_cold) = (http.get(srv.url_for("/hold")).send(), http.post(srv.url_for("/post")).body("cold-post-ok").send());
+    let f_warm = http.get(srv.url_for("/hold")).send();
     drive_until!(f_warm, warm_in_flight, "warm entered");
+    let f_cold = http.post(srv.url_for("/post")).body("cold-post-ok").send();
     tokio::pin!(f_cold);
     // Wait until the second (cold) connection is established, then release warm first so it finishes while cold is in flight.
     let (r_warm, r_cold) = tokio::join!(
@@ -2861,13 +2866,28 @@ http_test!(pooled_concurrent_keepalive_and_cold_connect_never_abort_or_swap_time
   // 2. Concurrent warm keep-alive + delayed TLS handshake POST on the same authority.
   #[cfg(feature = "tls")]
   {
-    let (cfg, seq) = (build_default_tls_server_config(), Arc::new(AtomicUsize::new(0)));
-    let (warm_in_flight, release_warm, gate_hit, release_tls) = (Arc::new(Notify::new()), Arc::new(Notify::new()), Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let (wif_s, rw_s, gh_s, rt_s, h_rt) = (Arc::clone(&warm_in_flight), Arc::clone(&release_warm), Arc::clone(&gate_hit), Arc::clone(&release_tls), tokio::runtime::Handle::current());
+    let cfg = build_default_tls_server_config();
+    let seq = Arc::new(AtomicUsize::new(0));
+    let warm_in_flight = Arc::new(Notify::new());
+    let release_warm = Arc::new(Notify::new());
+    let gate_hit = Arc::new(Notify::new());
+    let release_tls = Arc::new(Notify::new());
+    let wif_s = Arc::clone(&warm_in_flight);
+    let rw_s = Arc::clone(&release_warm);
+    let gh_s = Arc::clone(&gate_hit);
+    let rt_s = Arc::clone(&release_tls);
+    let h_rt = tokio::runtime::Handle::current();
     let srv = spawn_raw_server(move |tcp| {
-      let (id, cfg, wif, rw, gh, rt, h) = (seq.fetch_add(1, Ordering::SeqCst), Arc::clone(&cfg), Arc::clone(&wif_s), Arc::clone(&rw_s), Arc::clone(&gh_s), Arc::clone(&rt_s), h_rt.clone());
+      let id = seq.fetch_add(1, Ordering::SeqCst);
+      let cfg = Arc::clone(&cfg);
+      let wif = Arc::clone(&wif_s);
+      let rw = Arc::clone(&rw_s);
+      let gh = Arc::clone(&gh_s);
+      let rt = Arc::clone(&rt_s);
+      let h = h_rt.clone();
       async move {
         if id == 1 {
+          // Stall TLS handshake of connection #2 until warm request finishes.
           gh.notify_one();
           rt.notified().await;
         }
@@ -2905,15 +2925,18 @@ http_test!(pooled_concurrent_keepalive_and_cold_connect_never_abort_or_swap_time
   // 3. Mixed connect_timeout (50ms vs 2000ms) on same authority: only 50ms times out, 2000ms succeeds.
   #[cfg(feature = "tls")]
   {
-    let (cfg, release_all) = (build_default_tls_server_config(), Arc::new(Notify::new()));
+    let cfg = build_default_tls_server_config();
+    let release_all = Arc::new(Notify::new());
     let rel_s = Arc::clone(&release_all);
     let srv = spawn_raw_server(move |tcp| {
-      let (cfg, rel) = (Arc::clone(&cfg), Arc::clone(&rel_s));
+      let cfg = Arc::clone(&cfg);
+      let rel = Arc::clone(&rel_s);
       async move {
         rel.notified().await;
         serve_tls_tcp(tcp, cfg, |tls, _| {
           if read_sync_http_head(tls, &mut Vec::new()).is_some() {
-            let _ = (tls.write_all(&http_ok_response(b"long-timeout-ok", false)), tls.flush());
+            let _ = tls.write_all(&http_ok_response(b"long-timeout-ok", false));
+            let _ = tls.flush();
           }
         })
         .await;
@@ -2922,7 +2945,8 @@ http_test!(pooled_concurrent_keepalive_and_cold_connect_never_abort_or_swap_time
     .await;
     let (ctx, http) = single_worker_http(HttpConfig::default().tls(test_tls_config()));
     let url = format!("https://localhost:{}/mixed", srv.port());
-    let (f_fast, f_slow) = (http.get(&url).connect_timeout(50).send(), http.get(&url).connect_timeout(2_000).send());
+    let f_fast = http.get(&url).connect_timeout(50).send();
+    let f_slow = http.get(&url).connect_timeout(2_000).send();
     tokio::pin!(f_fast);
     tokio::pin!(f_slow);
     let fast_err = tokio::select! {

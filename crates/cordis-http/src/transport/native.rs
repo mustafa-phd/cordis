@@ -113,13 +113,24 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for SsrfDirectConnector {
   }
 }
 
-fwd_methods! {
-  fn build_ntex_client[F: Filter, C: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Error = NtexError<ConnectError>> + Clone + 'static](conn: C, tls: &TlsArg, cfg: SharedCfg, connect_timeout_ms: Option<u64>) -> Client => {
-    #[cfg(not(feature = "tls"))] let _ = tls;
-    macro_rules! finish { ($c:expr, $t:expr) => {{ let b = Client::builder().connector($c); #[cfg(feature = "tls")] let b = b.tls_connector($t); b.build(cfg) }}; }
-    if let Some(timeout_ms) = connect_timeout_ms { finish!(TimeoutConnector { inner: conn.clone(), timeout_ms }, TimeoutConnector { inner: TlsConnector::from(Arc::clone(tls)).connector(conn), timeout_ms }) }
-    else { finish!(conn.clone(), TlsConnector::from(Arc::clone(tls)).connector(conn)) }
-  };
+fn build_ntex_client<F: Filter, C: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Error = NtexError<ConnectError>> + Clone + 'static>(
+  conn: C, tls: &TlsArg, cfg: SharedCfg, connect_timeout_ms: Option<u64>,
+) -> Client {
+  #[cfg(not(feature = "tls"))]
+  let _ = tls;
+  macro_rules! finish {
+    ($c:expr, $t:expr) => {{
+      let b = Client::builder().connector($c);
+      #[cfg(feature = "tls")]
+      let b = b.tls_connector($t);
+      b.build(cfg)
+    }};
+  }
+  if let Some(timeout_ms) = connect_timeout_ms {
+    finish!(TimeoutConnector { inner: conn.clone(), timeout_ms }, TimeoutConnector { inner: TlsConnector::from(Arc::clone(tls)).connector(conn), timeout_ms })
+  } else {
+    finish!(conn.clone(), TlsConnector::from(Arc::clone(tls)).connector(conn))
+  }
 }
 
 enum WorkerCmd {
@@ -193,22 +204,59 @@ impl NtexHttpTransport {
     pub fn is_closed(&self) -> bool => self.closed.load(Ordering::Acquire);
     #[doc(hidden)]
     pub fn local_pool_count() -> usize => 0;
-    fn from_parts(worker_count: usize, closed: bool, dns: SsrfDnsCache, pin_ttl: Duration, cfg: &NtexTransportConfig, #[cfg(feature = "tls")] default_tls: Option<Arc<RustlsClientConfig>>) -> Self => Self {
-      worker_count, workers: OnceLock::new(), handles: Mutex::new(Vec::new()), next_worker: AtomicUsize::new(0), worker_hasher: RandomState::new(), closed: Arc::new(AtomicBool::new(closed)),
-      dns, pin_ttl, pool_limit: cfg.pool_limit, pool_idle_timeout: cfg.pool_idle_timeout, pool_max_idle_per_host: cfg.pool_max_idle_per_host, #[cfg(feature = "tls")] default_tls,
-    };
-    pub fn new() -> Self => { let d = NtexTransportConfig::default(); Self::with_config(d.clone()).unwrap_or_else(|_| Self::from_parts(0, true, SsrfDnsCache::new(), d.pin_ttl, &d, #[cfg(feature = "tls")] None)) };
-    pub fn with_config(cfg: NtexTransportConfig) -> Result<Self, HttpError> => {
-      #[cfg(not(feature = "tls"))] ensure!(cfg.tls.is_none(), HttpError::config_error("TLS support is disabled; enable the `tls` feature"));
-      #[cfg(feature = "tls")] let default_tls = Some(cached_http_rustls_client_config(&cfg.tls.clone().unwrap_or_default())?);
-      let (dns, pin_ttl) = match cfg.dns_cache.clone() {
-        Some(dns) => (dns.clone(), cfg.pin_ttl.min(dns.ttl())),
-        None => (SsrfDnsCache::with_config(DnsCacheConfig { ttl: cfg.pin_ttl, ..DnsCacheConfig::default() }), cfg.pin_ttl),
-      };
-      Ok(Self::from_parts(cfg.workers.max(1), false, dns, pin_ttl, &cfg, #[cfg(feature = "tls")] default_tls))
-    };
+  }
+  fn from_parts(worker_count: usize, closed: bool, dns: SsrfDnsCache, pin_ttl: Duration, cfg: &NtexTransportConfig, #[cfg(feature = "tls")] default_tls: Option<Arc<RustlsClientConfig>>) -> Self {
+    Self {
+      worker_count,
+      workers: OnceLock::new(),
+      handles: Mutex::new(Vec::new()),
+      next_worker: AtomicUsize::new(0),
+      worker_hasher: RandomState::new(),
+      closed: Arc::new(AtomicBool::new(closed)),
+      dns,
+      pin_ttl,
+      pool_limit: cfg.pool_limit,
+      pool_idle_timeout: cfg.pool_idle_timeout,
+      pool_max_idle_per_host: cfg.pool_max_idle_per_host,
+      #[cfg(feature = "tls")]
+      default_tls,
+    }
+  }
+  pub fn new() -> Self {
+    let d = NtexTransportConfig::default();
+    Self::with_config(d.clone()).unwrap_or_else(|_| {
+      Self::from_parts(
+        0,
+        true,
+        SsrfDnsCache::new(),
+        d.pin_ttl,
+        &d,
+        #[cfg(feature = "tls")]
+        None,
+      )
+    })
   }
   tls_stat!(tls_cache_len => validated_tls_cache_len: usize, tls_cache_builds => validated_tls_cache_builds: u64, tls_cache_hits => validated_tls_cache_hits: u64);
+
+  pub fn with_config(cfg: NtexTransportConfig) -> Result<Self, HttpError> {
+    #[cfg(not(feature = "tls"))]
+    ensure!(cfg.tls.is_none(), HttpError::config_error("TLS support is disabled; enable the `tls` feature"));
+    #[cfg(feature = "tls")]
+    let default_tls = Some(cached_http_rustls_client_config(&cfg.tls.clone().unwrap_or_default())?);
+    let (dns, pin_ttl) = match cfg.dns_cache.clone() {
+      Some(dns) => (dns.clone(), cfg.pin_ttl.min(dns.ttl())),
+      None => (SsrfDnsCache::with_config(DnsCacheConfig { ttl: cfg.pin_ttl, ..DnsCacheConfig::default() }), cfg.pin_ttl),
+    };
+    Ok(Self::from_parts(
+      cfg.workers.max(1),
+      false,
+      dns,
+      pin_ttl,
+      &cfg,
+      #[cfg(feature = "tls")]
+      default_tls,
+    ))
+  }
   fn ensure_workers(&self) -> Result<&[mpsc::UnboundedSender<WorkerCmd>], String> {
     if let Some(ws) = self.workers.get() {
       return Ok(ws.as_slice());

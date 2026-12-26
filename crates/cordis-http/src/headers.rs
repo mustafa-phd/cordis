@@ -22,23 +22,32 @@ const VALID_FIELD_BYTE: [bool; 256] = {
   t
 };
 
-fwd_methods! {
-  #[inline]
-  pub fn sanitize_header_value(v: &str) -> Cow<'_, str> => {
-    let bytes = v.as_bytes();
-    let Some(first_bad) = bytes.iter().position(|&b| !VALID_FIELD_BYTE[b as usize]) else { return Cow::Borrowed(v) };
-    let mut out = String::with_capacity(bytes.len() - 1);
-    if first_bad > 0 { out.push_str(&v[..first_bad]); }
-    let mut seg_start = first_bad + 1;
-    for i in (first_bad + 1)..bytes.len() {
-      if !VALID_FIELD_BYTE[bytes[i] as usize] {
-        if seg_start < i { out.push_str(&v[seg_start..i]); }
-        seg_start = i + 1;
-      }
-    }
-    if seg_start < bytes.len() { out.push_str(&v[seg_start..]); }
-    Cow::Owned(out)
+#[inline]
+pub fn sanitize_header_value(v: &str) -> Cow<'_, str> {
+  let bytes = v.as_bytes();
+  let Some(first_bad) = bytes.iter().position(|&b| !VALID_FIELD_BYTE[b as usize]) else {
+    return Cow::Borrowed(v);
   };
+  let mut out = String::with_capacity(bytes.len() - 1);
+  if first_bad > 0 {
+    out.push_str(&v[..first_bad]);
+  }
+  let mut seg_start = first_bad + 1;
+  for i in (first_bad + 1)..bytes.len() {
+    if !VALID_FIELD_BYTE[bytes[i] as usize] {
+      if seg_start < i {
+        out.push_str(&v[seg_start..i]);
+      }
+      seg_start = i + 1;
+    }
+  }
+  if seg_start < bytes.len() {
+    out.push_str(&v[seg_start..]);
+  }
+  Cow::Owned(out)
+}
+
+fwd_methods! {
   fn into_lower(mut s: String) -> String => { if s.bytes().any(|b| b.is_ascii_uppercase()) { s.make_ascii_lowercase(); } s };
   fn join_header_vals['a](mut it: impl Iterator<Item = &'a str>) -> Option<Cow<'a, str>> => {
     let first = it.next()?;
@@ -288,15 +297,29 @@ impl Clone for HeaderPatchInner {
   }
 }
 impl HeaderPatchInner {
-  fwd_methods! {
-    fn new(ops: Vec<(String, HeaderPatchOp)>) -> Self => Self { ops, #[cfg(not(target_arch = "wasm32"))] compiled: OnceLock::new() };
-    #[cfg(not(target_arch = "wasm32"))]
-    fn compiled_patch(&self) -> &CompiledPatch => self.compiled.get_or_init(|| {
-      let (mut out, mut validation_err, mut touches_ae_or_range, mut write_count, mut has_append) = (Vec::with_capacity(self.ops.len()), None, false, 0usize, false);
+  fn new(ops: Vec<(String, HeaderPatchOp)>) -> Self {
+    Self {
+      ops,
+      #[cfg(not(target_arch = "wasm32"))]
+      compiled: OnceLock::new(),
+    }
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  fn compiled_patch(&self) -> &CompiledPatch {
+    self.compiled.get_or_init(|| {
+      let mut out = Vec::with_capacity(self.ops.len());
+      let mut validation_err = None;
+      let mut touches_ae_or_range = false;
+      let mut write_count = 0usize;
+      let mut has_append = false;
       for (k, op) in &self.ops {
         let (compiled, err, touches) = compile_single_op(k, op);
         touches_ae_or_range |= touches;
-        if validation_err.is_none() && let Some(msg) = err { validation_err = Some((k.clone(), msg)); }
+        if validation_err.is_none()
+          && let Some(msg) = err
+        {
+          validation_err = Some((k.clone(), msg));
+        }
         if let Some(c) = compiled {
           write_count += usize::from(!matches!(c, CompiledPatchOp::Omit(_)));
           has_append |= matches!(c, CompiledPatchOp::Append(_, _));
@@ -304,18 +327,29 @@ impl HeaderPatchInner {
         }
       }
       let (prebaked, omitted_keys) = if !has_append && write_count >= 2 {
-        let (mut pre, mut omitted) = (HeaderMapInner::with_capacity(write_count), Vec::new());
+        let mut pre = HeaderMapInner::with_capacity(write_count);
+        let mut omitted = Vec::new();
         for op in &out {
           match op {
-            CompiledPatchOp::Set(n, hv) => { pre.insert(n.clone(), hv.clone()); omitted.retain(|o| o != n); }
-            CompiledPatchOp::Omit(n) => { pre.remove(n); if !omitted.iter().any(|o| o == n) { omitted.push(n.clone()); } }
+            CompiledPatchOp::Set(n, hv) => {
+              pre.insert(n.clone(), hv.clone());
+              omitted.retain(|o| o != n);
+            }
+            CompiledPatchOp::Omit(n) => {
+              pre.remove(n);
+              if !omitted.iter().any(|o| o == n) {
+                omitted.push(n.clone());
+              }
+            }
             CompiledPatchOp::Append(_, _) => {}
           }
         }
         (Some(Arc::new(pre)), omitted)
-      } else { (None, Vec::new()) };
+      } else {
+        (None, Vec::new())
+      };
       CompiledPatch { ops: out, validation_err, touches_ae_or_range, write_count, prebaked, omitted_keys }
-    });
+    })
   }
 }
 
@@ -420,13 +454,13 @@ impl HeaderPatch {
       if inner.compiled.get().is_some() || Arc::strong_count(inner) > 1 {
         return self.apply_to(target);
       }
-      let map = Arc::make_mut(&mut target.map);
-      if inner.ops.len() > 1 {
-        map.reserve(inner.ops.len());
-      }
       if let [(k, op)] = inner.ops.as_slice() {
-        Self::apply_op(map, k, op);
-      } else {
+        if !(matches!(op, HeaderPatchOp::Omit) && !target.map.contains_key(k.as_str())) {
+          Self::apply_op(Arc::make_mut(&mut target.map), k, op);
+        }
+      } else if !inner.ops.is_empty() {
+        let map = Arc::make_mut(&mut target.map);
+        map.reserve(inner.ops.len());
         inner.ops.iter().for_each(|(k, op)| Self::apply_op(map, k, op));
       }
     }
@@ -435,7 +469,6 @@ impl HeaderPatch {
   }
   fwd_methods! {
     pub fn new() -> Self => Self::default();
-    pub(crate) fn from_ops(ops: Vec<(String, HeaderPatchOp)>) -> Self => Self { inner: (!ops.is_empty()).then(|| Arc::new(HeaderPatchInner::new(ops))) };
     #[inline]
     pub fn is_empty(&self) -> bool => self.inner.is_none();
     #[inline]
@@ -460,7 +493,7 @@ impl HeaderPatch {
           let mut out = (**pre).clone();
           out.reserve(target.map.len());
           for (k, v) in target.map.iter() {
-            if !out.contains_key(k) && !compiled.omitted_keys.iter().any(|o| o == k) {
+            if !pre.contains_key(k) && !compiled.omitted_keys.iter().any(|o| o == k) {
               out.append(k.clone(), v.clone());
             }
           }

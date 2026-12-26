@@ -169,64 +169,116 @@ const DEFAULT_STATUS_BITS: [u64; 10] = {
   bits
 };
 
-fwd_methods! {
-  #[inline]
-  fn known_method_bit(m: &str) -> Option<u8> => match m.len() {
-    3 if m.eq_ignore_ascii_case("GET") => Some(0), 3 if m.eq_ignore_ascii_case("PUT") => Some(3),
-    4 if m.eq_ignore_ascii_case("HEAD") => Some(1), 4 if m.eq_ignore_ascii_case("POST") => Some(5),
-    5 if m.eq_ignore_ascii_case("PATCH") => Some(6), 5 if m.eq_ignore_ascii_case("TRACE") => Some(7),
-    6 if m.eq_ignore_ascii_case("DELETE") => Some(4), 7 if m.eq_ignore_ascii_case("OPTIONS") => Some(2),
+#[inline]
+fn known_method_bit(m: &str) -> Option<u8> {
+  match m.len() {
+    3 if m.eq_ignore_ascii_case("GET") => Some(0),
+    3 if m.eq_ignore_ascii_case("PUT") => Some(3),
+    4 if m.eq_ignore_ascii_case("HEAD") => Some(1),
+    4 if m.eq_ignore_ascii_case("POST") => Some(5),
+    5 if m.eq_ignore_ascii_case("PATCH") => Some(6),
+    5 if m.eq_ignore_ascii_case("TRACE") => Some(7),
+    6 if m.eq_ignore_ascii_case("DELETE") => Some(4),
+    7 if m.eq_ignore_ascii_case("OPTIONS") => Some(2),
     _ => None,
-  };
-  pub fn resolve_retry_policy(cfg: &RetryConfig) -> ResolvedRetryPolicy => {
-    let (methods, method_mask, has_custom_methods) = match cfg.methods.as_ref() {
-      None => (DEFAULT_RETRY_METHODS.clone(), DEFAULT_METHOD_MASK, false),
-      Some(m) => {
-        let (mut set, mut mask, mut custom) = (HashSet::with_capacity(m.len()), 0u8, false);
-        for s in m {
-          if let Some(bit) = known_method_bit(s) { mask |= 1u8 << bit; } else { custom = true; }
-          set.insert(if s.bytes().any(|b| b.is_ascii_lowercase()) { s.to_ascii_uppercase() } else { s.clone() });
+  }
+}
+
+pub fn resolve_retry_policy(cfg: &RetryConfig) -> ResolvedRetryPolicy {
+  let (methods, method_mask, has_custom_methods) = match cfg.methods.as_ref() {
+    None => (DEFAULT_RETRY_METHODS.clone(), DEFAULT_METHOD_MASK, false),
+    Some(m) => {
+      let mut set = HashSet::with_capacity(m.len());
+      let mut mask = 0u8;
+      let mut custom = false;
+      for s in m {
+        if let Some(bit) = known_method_bit(s) {
+          mask |= 1u8 << bit;
+        } else {
+          custom = true;
         }
-        (set, mask, custom)
+        set.insert(if s.bytes().any(|b| b.is_ascii_lowercase()) { s.to_ascii_uppercase() } else { s.clone() });
       }
-    };
-    let (status_codes, status_bits, has_high_status) = match cfg.status_codes.as_ref() {
-      None => (DEFAULT_RETRY_STATUSES.clone(), DEFAULT_STATUS_BITS, false),
-      Some(s) => {
-        let (mut set, mut bits, mut high) = (HashSet::with_capacity(s.len()), [0u64; 10], false);
-        for &code in s {
-          if code < 640 { bits[(code >> 6) as usize] |= 1u64 << (code & 63); } else { high = true; }
-          set.insert(code);
-        }
-        (set, bits, high)
-      }
-    };
-    ResolvedRetryPolicy {
-      max_retries: cfg.max_retries.unwrap_or(0), delay: Duration::from_millis(cfg.delay.unwrap_or(500)), max_delay: Duration::from_millis(cfg.max_delay.unwrap_or(30_000)),
-      backoff_factor: cfg.backoff_factor.unwrap_or(2.0).max(1.0), jitter: cfg.jitter.unwrap_or(true), methods, status_codes, budget: cfg.budget, classifier: cfg.classifier.clone(),
-      method_mask, has_custom_methods, status_bits, has_high_status,
+      (set, mask, custom)
     }
   };
-  #[inline]
-  fn parse_imf_fixdate_fast(b: &[u8]) -> Option<SystemTime> => {
-    bail_if!(b.len() != 29 || b[3] != b',' || b[4] != b' ' || b[7] != b' ' || b[11] != b' ' || b[16] != b' ' || b[19] != b':' || b[22] != b':' || &b[25..29] != b" GMT", None);
-    let d2 = |i: usize| { let (a, c) = (b[i].wrapping_sub(b'0'), b[i + 1].wrapping_sub(b'0')); (a <= 9 && c <= 9).then(|| u32::from(a) * 10 + u32::from(c)) };
-    let (day, yr_hi, yr_lo, hour, min, sec) = (d2(5)?, d2(12)?, d2(14)?, d2(17)?, d2(20)?, d2(23)?);
-    let year = i64::from(yr_hi * 100 + yr_lo);
-    bail_if!(year < 1970 || hour > 23 || min > 59 || sec > 59 || day == 0, None);
-    let month: u32 = match [b[8], b[9], b[10]] {
-      [b'J', b'a', b'n'] => 1, [b'F', b'e', b'b'] => 2, [b'M', b'a', b'r'] => 3, [b'A', b'p', b'r'] => 4, [b'M', b'a', b'y'] => 5, [b'J', b'u', b'n'] => 6,
-      [b'J', b'u', b'l'] => 7, [b'A', b'u', b'g'] => 8, [b'S', b'e', b'p'] => 9, [b'O', b'c', b't'] => 10, [b'N', b'o', b'v'] => 11, [b'D', b'e', b'c'] => 12,
-      _ => return None,
-    };
-    let max_day = match month { 2 => 28 + u32::from((year % 4 == 0 && year % 100 != 0) || year % 400 == 0), 4 | 6 | 9 | 11 => 30, _ => 31 };
-    bail_if!(day > max_day, None);
-    let y = year - i64::from(month <= 2);
-    let (era, doy) = (y.div_euclid(400), (153 * u64::from(if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + u64::from(day) - 1);
-    let yoe = (y - era * 400) as u64;
-    let days = (era * 146_097 + (yoe * 365 + yoe / 4 - yoe / 100 + doy) as i64 - 719_468) as u64;
-    Some(std::time::UNIX_EPOCH + Duration::from_secs(days * 86_400 + u64::from(hour) * 3_600 + u64::from(min) * 60 + u64::from(sec)))
+  let (status_codes, status_bits, has_high_status) = match cfg.status_codes.as_ref() {
+    None => (DEFAULT_RETRY_STATUSES.clone(), DEFAULT_STATUS_BITS, false),
+    Some(s) => {
+      let mut set = HashSet::with_capacity(s.len());
+      let mut bits = [0u64; 10];
+      let mut high = false;
+      for &code in s {
+        if code < 640 {
+          bits[(code >> 6) as usize] |= 1u64 << (code & 63);
+        } else {
+          high = true;
+        }
+        set.insert(code);
+      }
+      (set, bits, high)
+    }
   };
+  ResolvedRetryPolicy {
+    max_retries: cfg.max_retries.unwrap_or(0),
+    delay: Duration::from_millis(cfg.delay.unwrap_or(500)),
+    max_delay: Duration::from_millis(cfg.max_delay.unwrap_or(30_000)),
+    backoff_factor: cfg.backoff_factor.unwrap_or(2.0).max(1.0),
+    jitter: cfg.jitter.unwrap_or(true),
+    methods,
+    status_codes,
+    budget: cfg.budget,
+    classifier: cfg.classifier.clone(),
+    method_mask,
+    has_custom_methods,
+    status_bits,
+    has_high_status,
+  }
+}
+
+#[inline]
+fn parse_imf_fixdate_fast(b: &[u8]) -> Option<SystemTime> {
+  bail_if!(b.len() != 29 || b[3] != b',' || b[4] != b' ' || b[7] != b' ' || b[11] != b' ' || b[16] != b' ' || b[19] != b':' || b[22] != b':' || &b[25..29] != b" GMT", None);
+  let d2 = |i: usize| {
+    let a = b[i].wrapping_sub(b'0');
+    let c = b[i + 1].wrapping_sub(b'0');
+    (a <= 9 && c <= 9).then(|| u32::from(a) * 10 + u32::from(c))
+  };
+  let day = d2(5)?;
+  let yr_hi = d2(12)?;
+  let yr_lo = d2(14)?;
+  let hour = d2(17)?;
+  let min = d2(20)?;
+  let sec = d2(23)?;
+  let year = i64::from(yr_hi * 100 + yr_lo);
+  bail_if!(year < 1970 || hour > 23 || min > 59 || sec > 59 || day == 0, None);
+  let month: u32 = match [b[8], b[9], b[10]] {
+    [b'J', b'a', b'n'] => 1,
+    [b'F', b'e', b'b'] => 2,
+    [b'M', b'a', b'r'] => 3,
+    [b'A', b'p', b'r'] => 4,
+    [b'M', b'a', b'y'] => 5,
+    [b'J', b'u', b'n'] => 6,
+    [b'J', b'u', b'l'] => 7,
+    [b'A', b'u', b'g'] => 8,
+    [b'S', b'e', b'p'] => 9,
+    [b'O', b'c', b't'] => 10,
+    [b'N', b'o', b'v'] => 11,
+    [b'D', b'e', b'c'] => 12,
+    _ => return None,
+  };
+  let max_day = match month {
+    2 => 28 + u32::from((year % 4 == 0 && year % 100 != 0) || year % 400 == 0),
+    4 | 6 | 9 | 11 => 30,
+    _ => 31,
+  };
+  bail_if!(day > max_day, None);
+  let y = year - i64::from(month <= 2);
+  let era = y.div_euclid(400);
+  let doy = (153 * u64::from(if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + u64::from(day) - 1;
+  let yoe = (y - era * 400) as u64;
+  let days = (era * 146_097 + (yoe * 365 + yoe / 4 - yoe / 100 + doy) as i64 - 719_468) as u64;
+  Some(std::time::UNIX_EPOCH + Duration::from_secs(days * 86_400 + u64::from(hour) * 3_600 + u64::from(min) * 60 + u64::from(sec)))
 }
 
 impl ResolvedRetryPolicy {

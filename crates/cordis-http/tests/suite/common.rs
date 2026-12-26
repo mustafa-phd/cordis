@@ -193,7 +193,10 @@ macro_rules! http_test {
 macro_rules! drive_until {
   ($fut:ident, $notify:expr, $label:expr) => {
     tokio::pin!($fut);
-    tokio::select! { res = &mut $fut => panic!("{} finished early: {res:?}", $label), () = timed($notify.notified(), $label) => {} }
+    tokio::select! {
+      res = &mut $fut => panic!("{} finished early: {res:?}", $label),
+      () = timed($notify.notified(), $label) => {}
+    }
   };
 }
 
@@ -234,16 +237,28 @@ impl Drop for TestServer {
   }
 }
 
-fns! {
-  pub fn http_reason(status: u16) -> &'static str => match status { 200 => "OK", 201 => "Created", 204 => "No Content", 301 => "Moved Permanently", 302 => "Found", 303 => "See Other", 304 => "Not Modified", 307 => "Temporary Redirect", 308 => "Permanent Redirect", 400 => "Bad Request", 404 => "Not Found", 405 => "Method Not Allowed", 407 => "Proxy Authentication Required", 418 => "I'm a teapot", 429 => "Too Many Requests", 500 => "Internal Server Error", 502 => "Bad Gateway", 503 => "Service Unavailable", _ => "Status" };
-  pub fn http_status_response(status: u16, body: &[u8], keep_alive: bool) -> Vec<u8> => http_raw_response(status, &[("Content-Length", &body.len().to_string()), ("Connection", if keep_alive { "keep-alive" } else { "close" })], body);
-  pub fn http_chunked_typed(content_type: &str, chunks: &[&[u8]], keep_alive: bool) -> Vec<u8> => encode_chunked_wire(&format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: {}\r\n\r\n", if keep_alive { "keep-alive" } else { "close" }), chunks);
-  pub fn http_ok_typed(content_type: &str, body: &[u8], keep_alive: bool) -> Vec<u8> => http_raw_response(200, &[("Content-Type", content_type), ("Content-Length", &body.len().to_string()), ("Connection", if keep_alive { "keep-alive" } else { "close" })], body);
-  pub async fn spawn_raw_once_server(response: Vec<u8>) -> TestServer => { let r = Arc::new(response); spawn_raw_reply_server(move |_, _, _| (*r).clone()).await };
-  pub async fn spawn_raw_reply_server[F: Fn(String, Vec<(String, String)>, Vec<u8>) -> Vec<u8> + Send + Sync + 'static](responder: F) -> TestServer => spawn_raw_loop_server(move |r, h, b| Some((responder(r, h, b), false))).await;
-  pub async fn spawn_raw_route_server(routes: &'static [(&'static str, &'static [u8])], default_resp: &'static [u8]) -> TestServer => spawn_raw_loop_server(move |req_line, _, _| Some((routes.iter().find(|(n, _)| req_line.contains(n)).map_or(default_resp, |(_, w)| *w).to_vec(), true))).await;
-  pub async fn spawn_http_sync[F: Fn(TestRequest) -> HttpReply + Send + Sync + 'static](handler: F) -> TestServer => { let h = Arc::new(handler); spawn_http_server(move |req| { let h = Arc::clone(&h); async move { h(req) } }).await };
-  pub async fn read_http_request_head(socket: &mut TcpStream) -> Option<String> => { let mut buf = Vec::new(); read_until_delim(socket, &mut buf, b"\r\n\r\n").await?; Some(String::from_utf8_lossy(&buf).into_owned()) };
+pub fn http_reason(status: u16) -> &'static str {
+  match status {
+    200 => "OK",
+    201 => "Created",
+    204 => "No Content",
+    301 => "Moved Permanently",
+    302 => "Found",
+    303 => "See Other",
+    304 => "Not Modified",
+    307 => "Temporary Redirect",
+    308 => "Permanent Redirect",
+    400 => "Bad Request",
+    404 => "Not Found",
+    405 => "Method Not Allowed",
+    407 => "Proxy Authentication Required",
+    418 => "I'm a teapot",
+    429 => "Too Many Requests",
+    500 => "Internal Server Error",
+    502 => "Bad Gateway",
+    503 => "Service Unavailable",
+    _ => "Status",
+  }
 }
 
 pub fn http_raw_response(status: u16, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
@@ -255,6 +270,12 @@ pub fn http_raw_response(status: u16, headers: &[(&str, &str)], body: &[u8]) -> 
   let mut bytes = out.into_bytes();
   bytes.extend_from_slice(body);
   bytes
+}
+
+fns! {
+  pub fn http_status_response(status: u16, body: &[u8], keep_alive: bool) -> Vec<u8> => http_raw_response(status, &[("Content-Length", &body.len().to_string()), ("Connection", if keep_alive { "keep-alive" } else { "close" })], body);
+  pub fn http_chunked_typed(content_type: &str, chunks: &[&[u8]], keep_alive: bool) -> Vec<u8> => encode_chunked_wire(&format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: {}\r\n\r\n", if keep_alive { "keep-alive" } else { "close" }), chunks);
+  pub fn http_ok_typed(content_type: &str, body: &[u8], keep_alive: bool) -> Vec<u8> => http_raw_response(200, &[("Content-Type", content_type), ("Content-Length", &body.len().to_string()), ("Connection", if keep_alive { "keep-alive" } else { "close" })], body);
 }
 
 pub fn http_redirect_response(status: u16, location: &str, extra_headers: &[(&str, &str)]) -> Vec<u8> {
@@ -282,6 +303,15 @@ pub fn prng_bytes(mut state: u64, len: usize, mask: u8) -> Vec<u8> {
     .collect()
 }
 
+pub async fn spawn_raw_once_server(response: Vec<u8>) -> TestServer {
+  let response = Arc::new(response);
+  spawn_raw_reply_server(move |_, _, _| (*response).clone()).await
+}
+
+pub async fn spawn_raw_reply_server<F: Fn(String, Vec<(String, String)>, Vec<u8>) -> Vec<u8> + Send + Sync + 'static>(responder: F) -> TestServer {
+  spawn_raw_loop_server(move |r, h, b| Some((responder(r, h, b), false))).await
+}
+
 pub async fn spawn_raw_loop_server<F: Fn(String, Vec<(String, String)>, Vec<u8>) -> Option<(Vec<u8>, bool)> + Send + Sync + 'static>(responder: F) -> TestServer {
   let responder = Arc::new(responder);
   spawn_raw_server(move |mut sock| {
@@ -297,6 +327,10 @@ pub async fn spawn_raw_loop_server<F: Fn(String, Vec<(String, String)>, Vec<u8>)
     }
   })
   .await
+}
+
+pub async fn spawn_raw_route_server(routes: &'static [(&'static str, &'static [u8])], default_resp: &'static [u8]) -> TestServer {
+  spawn_raw_loop_server(move |req_line, _, _| Some((routes.iter().find(|(n, _)| req_line.contains(n)).map_or(default_resp, |(_, w)| *w).to_vec(), true))).await
 }
 
 pub struct RawReq {
@@ -473,6 +507,15 @@ pub async fn spawn_stalling_server(prefix: Vec<u8>, notify: Option<Arc<Notify>>)
   .await
 }
 
+pub async fn spawn_http_sync<F: Fn(TestRequest) -> HttpReply + Send + Sync + 'static>(handler: F) -> TestServer {
+  let handler = Arc::new(handler);
+  spawn_http_server(move |req| {
+    let handler = Arc::clone(&handler);
+    async move { handler(req) }
+  })
+  .await
+}
+
 pub async fn spawn_http_server<F, Fut>(handler: F) -> TestServer
 where
   F: Fn(TestRequest) -> Fut + Send + Sync + 'static,
@@ -636,6 +679,12 @@ async fn read_until_delim(sock: &mut TcpStream, buf: &mut Vec<u8>, delim: &[u8])
     }
     buf.extend_from_slice(&tmp[..n]);
   }
+}
+
+pub async fn read_http_request_head(socket: &mut TcpStream) -> Option<String> {
+  let mut buf = Vec::new();
+  read_until_delim(socket, &mut buf, b"\r\n\r\n").await?;
+  Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 pub async fn read_http_head(sock: &mut TcpStream, leftover: &mut Vec<u8>) -> Option<(String, Vec<(String, String)>)> {
