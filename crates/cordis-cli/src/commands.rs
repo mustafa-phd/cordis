@@ -69,7 +69,12 @@ fns! {
   pub(crate) fn dcheck(name: &str, status: CheckStatus, msg: impl Into<String>) -> DoctorCheck { DoctorCheck { name: name.into(), status, message: msg.into(), fix_hint: None, fix_command: None, fixable: false } }
   pub(crate) fn dcheck_with_fix(name: &str, status: CheckStatus, msg: impl Into<String>, fix_hint: Option<String>, fix_command: Option<String>, fixable: bool) -> DoctorCheck { DoctorCheck { name: name.into(), status, message: msg.into(), fix_hint, fix_command, fixable } }
   fn config_wasm_entries_from_value(v: &ConfigValue) -> Vec<(Option<String>, String)> { let mut es = Vec::new(); collect_plugins(v, &mut es); es.into_iter().filter(|(_, n, _, d)| !d && is_wasm_path(n)).map(|(id, n, _, _)| (id.map(String::from), String::from(n))).collect() }
-  fn default_manifest_output_path(input: &Path) -> PathBuf { let s = input.to_string_lossy(); PathBuf::from(format!("{}.manifest", s.strip_suffix(".manifest.json").or_else(|| s.strip_suffix(".json")).unwrap_or(&s))) }
+  fn strip_suffix_ignore_ascii_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> { s.len().checked_sub(suffix.len()).filter(|&i| s.is_char_boundary(i) && s[i..].eq_ignore_ascii_case(suffix)).map(|i| &s[..i]) }
+  fn default_manifest_output_path(input: &Path) -> PathBuf {
+    let s = input.to_string_lossy();
+    let stem = [".manifest.json", ".manifest.yaml", ".manifest.yml", ".json", ".yaml", ".yml"].into_iter().find_map(|ext| strip_suffix_ignore_ascii_case(&s, ext)).unwrap_or(&s);
+    PathBuf::from(format!("{stem}.manifest.{}", cordis_package_wasm::WASM_MANIFEST_SIDECAR_EXT))
+  }
 }
 pub fn resolve_wit_contract_for_world(version: &str, world: &str) -> Result<(&'static str, &'static str), String> {
   let v = version.trim();

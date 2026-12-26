@@ -572,3 +572,63 @@ fn sign_and_verify_ledger_round_trip_at_non_utf8_unix_path_without_out_or_sig() 
   assert_eq!(verified.signer_key_id, Some(kg.key_id));
   assert_eq!(verified.entry_count, 1);
 }
+#[cfg(feature = "json")]
+#[test]
+fn manifest_compile_emits_postcard_sidecar_and_loads_yaml_manifests_end_to_end() {
+  use cordis_cli::{ManifestAction, load_wasm_manifest_file, run_manifest, show_command_help};
+  let dir = TestProject::new("manifest-yaml-and-postcard");
+  for sub in ["manifest compile", "manifest inspect", "manifest validate"] {
+    let help = show_command_help(sub).unwrap();
+    assert!(help.contains("JSON") && help.contains("YAML") && help.contains("postcard"), "{sub} help: {help}");
+  }
+  let yaml_body = "name: yaml-plug\ninject:\n  - std:logger\nallowed_events:\n  - message\nallowed_provides:\n  - yaml-plug\n";
+  for (src_name, expected_out) in
+    [("alpha.manifest.json", "alpha.manifest.postcard"), ("beta.manifest.yaml", "beta.manifest.postcard"), ("gamma.MANIFEST.YML", "gamma.manifest.postcard"), ("delta.yml", "delta.manifest.postcard")]
+  {
+    let src_path =
+      if src_name.ends_with(".json") { dir.write_file(src_name, r#"{"name":"json-plug","inject":["std:logger"],"allowed_events":["message"]}"#) } else { dir.write_file(src_name, yaml_body) };
+    let out_msg = run_manifest(&ManifestAction::Compile { input_path: ps(&src_path), out_path: None }).unwrap();
+    let expected_path = dir.path().join(expected_out);
+    assert!(expected_path.is_file(), "expected default output {expected_out} (output: {out_msg})");
+    let loaded = load_wasm_manifest_file(&expected_path).unwrap();
+    assert!(loaded.inject.contains("std:logger") && loaded.allowed_events.contains("message"));
+  }
+  // Explicit --out is preserved verbatim.
+  let yaml_path = dir.write_file("explicit.yaml", yaml_body);
+  let custom_out = dir.path().join("custom/out.bin");
+  std::fs::create_dir_all(custom_out.parent().unwrap()).unwrap();
+  run_manifest(&ManifestAction::Compile { input_path: ps(&yaml_path), out_path: Some(ps(&custom_out)) }).unwrap();
+  assert!(custom_out.is_file() && load_wasm_manifest_file(&custom_out).unwrap().name == "yaml-plug");
+  // Validate and inspect accept .yaml and .yml directly.
+  assert!(run_manifest(&ManifestAction::Validate { path: ps(&yaml_path), json: false }).unwrap().contains("OK:"));
+  assert!(run_manifest(&ManifestAction::Inspect { path: ps(&yaml_path), json: false }).unwrap().contains("yaml-plug"));
+  // Compiled default .manifest.postcard is automatically discovered by find_wasm_sidecar_manifest, sign-wasm, and verify-wasm.
+  let kg = gen_key(&dir, "yaml-signer", KeygenRole::WasmPlugin, None, true).unwrap();
+  let (sk, ts) = (kg.secret_key_path, kg.trust_store_path.unwrap());
+  let demo_wasm = dir.write_file("beta.wasm", VALID_COMPONENT_WASM);
+  let discovered = cordis_package_wasm::find_wasm_sidecar_manifest(&demo_wasm).expect("discover beta.manifest.postcard");
+  assert_eq!(discovered, dir.path().join("beta.manifest.postcard"));
+  let signed = sign_w(&demo_wasm, &sk, None, None, None).unwrap();
+  assert_eq!(signed.plugin_name, "yaml-plug");
+  assert_eq!(verify_w(&demo_wasm, None, &ts, None, None).unwrap().plugin_name.as_deref(), Some("yaml-plug"));
+  // --manifest also accepts YAML directly for sign-wasm / verify-wasm.
+  let direct_wasm = dir.write_file("direct.wasm", VALID_COMPONENT_WASM);
+  sign_w(&direct_wasm, &sk, None, None, Some(&yaml_path)).unwrap();
+  assert_eq!(verify_w(&direct_wasm, None, &ts, None, Some(&yaml_path)).unwrap().plugin_name.as_deref(), Some("yaml-plug"));
+  // Malformed YAML returns line:column diagnostics.
+  let bad_yaml = dir.write_file("broken.yaml", "name: ok\ninject:\n  - [unterminated\n");
+  let bad_err = load_wasm_manifest_file(&bad_yaml).unwrap_err();
+  assert!(bad_err.contains("invalid YAML manifest") && bad_err.contains(':'), "expected line:col diagnostic, got: {bad_err}");
+  // Schema validation still runs on YAML manifests (e.g. invalid expected_blake3 and empty inject rejected).
+  let bad_cap = dir.write_file("bad_cap.yml", "name: bad-cap\nexpected_blake3: not-a-hex-digest\n");
+  assert_err_contains(load_wasm_manifest_file(&bad_cap), "invalid manifest");
+  let bad_inj = dir.write_file("bad_inj.yml", "name: bad-inj\ninject:\n  - \"\"\n");
+  assert_err_contains(load_wasm_manifest_file(&bad_inj), "invalid manifest");
+}
+#[cfg(not(feature = "json"))]
+#[test]
+fn yaml_manifest_loading_requires_json_feature() {
+  let dir = TestProject::new("yaml-manifest-no-json");
+  let yaml_path = dir.write_file("demo.yaml", "name: demo\n");
+  assert_err_contains(cordis_cli::load_wasm_manifest_file(&yaml_path), "requires the `json` feature");
+}

@@ -433,7 +433,9 @@ pub fn parse_template_intercept(spec: &ConfigValue) -> Result<TemplateInterceptM
 }
 pub fn load_wasm_manifest_file(path: &Path) -> Result<WasmPluginManifest, String> {
   let b = cordis_fs::read_bounded_bytes(path, MAX_MANIFEST_FILE_BYTES).map_err(|e| format!("read manifest {}: {e}", path.display()))?;
-  let is_json = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("json"));
+  let ext = path.extension().and_then(|e| e.to_str());
+  let is_json = ext.is_some_and(|e| e.eq_ignore_ascii_case("json"));
+  let is_yaml = ext.is_some_and(|e| e.eq_ignore_ascii_case("yml") || e.eq_ignore_ascii_case("yaml"));
   let m: WasmPluginManifest = if is_json {
     #[cfg(feature = "json")]
     {
@@ -442,6 +444,22 @@ pub fn load_wasm_manifest_file(path: &Path) -> Result<WasmPluginManifest, String
     #[cfg(not(feature = "json"))]
     {
       return Err(format!("JSON manifest {} requires the `json` feature", path.display()));
+    }
+  } else if is_yaml {
+    #[cfg(feature = "json")]
+    {
+      let text = std::str::from_utf8(&b).map_err(|e| format!("invalid UTF-8 in YAML manifest {}: {e}", path.display()))?;
+      let doc = crate::yaml::parse_yaml(text);
+      if !doc.errors.is_empty() {
+        let diags = doc.errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
+        return Err(format!("invalid YAML manifest {}: {diags}", path.display()));
+      }
+      let val = serde_json::to_value(crate::config::ConfigValueJson(&doc.value)).map_err(|e| format!("invalid YAML manifest {}: {e}", path.display()))?;
+      serde_json::from_value(val).map_err(|e| format!("invalid YAML manifest {}: {e}", path.display()))?
+    }
+    #[cfg(not(feature = "json"))]
+    {
+      return Err(format!("YAML manifest {} requires the `json` feature", path.display()));
     }
   } else {
     cordis_package_wasm::decode_postcard(&b).map_err(|e| format!("invalid postcard manifest {}: {e}", path.display()))?
