@@ -2161,3 +2161,181 @@ async fn conditional_render_head_hooks_toggle_inline_fast_path_and_preserve_nati
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn bootstrap_validation_and_injection_across_sync_async_stream_and_service() {
+  use cordis_ssr::NoncePolicy;
+  use cordis_template::render_to_string;
+  use futures_util::StreamExt;
+
+  let static_tpl = compile("<!DOCTYPE html><html><body><p>ok</p></body></html>");
+  let slot_tpl = compile("<!DOCTYPE html><html><body><slot name=\"feed\">fb</slot></body></html>");
+  let empty_props = HashMap::new();
+
+  // 1. Fail-closed rejection on cross-origin, protocol-relative, CRLF, and missing per-request nonce
+  // across render_to_string, render_to_string_async (0-slot & 1-slot), and render_stream.
+  let bad_cases = [
+    RenderOptions::default().with_nonce("nonce-valid-123").with_bootstrap_scripts(["//evil.com/x.js"]),
+    RenderOptions::default().with_nonce("nonce-valid-123").with_bootstrap_modules(["https://evil.com/m.js"]),
+    RenderOptions::default().with_nonce("nonce-valid-123").with_bootstrap_scripts(["/app.js\r\nX-Injected: 1"]),
+    RenderOptions::default().with_nonce("nonce-valid-123").with_bootstrap_modules(["/mod.js\r\nX-Injected: 1"]),
+    RenderOptions::default().with_nonce_policy(NoncePolicy::PerRequest).with_bootstrap_scripts(["/app.js"]),
+    RenderOptions::default().with_nonce_policy(NoncePolicy::PerRequest).with_bootstrap_modules(["/mod.mjs"]),
+  ];
+  for opts in bad_cases {
+    let ctx0 = RenderContext::new().with_options(opts.clone());
+    assert!(render_to_string(&static_tpl, &empty_props, &ctx0).is_err(), "render_to_string must reject {opts:?}");
+    assert!(render_to_string_async(&static_tpl, &empty_props, &ctx0).await.is_err(), "render_to_string_async (0-slot) must reject {opts:?}");
+    let stream_err = match render_stream(&static_tpl, &empty_props, &ctx0) {
+      Ok(mut s) => s.next().await.is_some_and(|r| r.is_err()),
+      Err(_) => true,
+    };
+    assert!(stream_err, "render_stream (0-slot) must reject {opts:?}");
+
+    let ctx1 = RenderContext::new().with_options(opts.clone()).with_async_slot("feed", || async { Ok("<span>live</span>".into()) });
+    assert!(render_to_string_async(&slot_tpl, &empty_props, &ctx1).await.is_err(), "render_to_string_async (1-slot) must reject {opts:?}");
+  }
+
+  // 2. Valid bootstrap scripts and modules emit nonce-bearing tags before </body></html> on all paths.
+  let valid_opts = RenderOptions::default().with_nonce("nonce-abc-123").with_bootstrap_scripts(["/app.js"]).with_bootstrap_modules(["/mod.mjs"]);
+  let expected_script = r#"<script nonce="nonce-abc-123" src="/app.js" async></script>"#;
+  let expected_module = r#"<script nonce="nonce-abc-123" type="module" src="/mod.mjs" async></script>"#;
+
+  let ctx0 = RenderContext::new().with_options(valid_opts.clone());
+  let sync_html = render_to_string(&static_tpl, &empty_props, &ctx0).unwrap();
+  let async0_html = render_to_string_async(&static_tpl, &empty_props, &ctx0).await.unwrap();
+  let stream0_html = collect_stream(render_stream(&static_tpl, &empty_props, &ctx0).unwrap()).await;
+  for (label, html) in [("render_to_string", &sync_html), ("render_to_string_async(0-slot)", &async0_html), ("render_stream(0-slot)", &stream0_html)] {
+    assert!(html.contains(expected_script) && html.contains(expected_module), "{label} missing bootstrap tags: {html}");
+    assert!(html.ends_with("</body></html>"), "{label} should inject before closing tail: {html}");
+  }
+  assert_eq!(sync_html, async0_html);
+  assert_eq!(sync_html, stream0_html);
+
+  let ctx1 = RenderContext::new().with_options(valid_opts.clone()).with_async_slot("feed", || async { Ok("<span>live</span>".into()) });
+  let async1_html = render_to_string_async(&slot_tpl, &empty_props, &ctx1).await.unwrap();
+  assert!(async1_html.contains("<span>live</span>") && async1_html.contains(expected_script) && async1_html.contains(expected_module), "1-slot async missing bootstrap tags: {async1_html}");
+  assert!(async1_html.ends_with("</body></html>"), "1-slot async should inject before closing tail: {async1_html}");
+
+  // 3. max_output_bytes enforcement accounts for bootstrap script tags.
+  let tight_opts = valid_opts.with_max_output_bytes(Some(sync_html.len() - 1));
+  let tight_ctx0 = RenderContext::new().with_options(tight_opts.clone());
+  assert!(render_to_string(&static_tpl, &empty_props, &tight_ctx0).is_err());
+  assert!(render_to_string_async(&static_tpl, &empty_props, &tight_ctx0).await.is_err());
+  let tight_stream_err = match render_stream(&static_tpl, &empty_props, &tight_ctx0) {
+    Ok(mut s) => s.next().await.is_some_and(|r| r.is_err()),
+    Err(_) => true,
+  };
+  assert!(tight_stream_err);
+  let tight_ctx1 = RenderContext::new().with_options(tight_opts).with_async_slot("feed", || async { Ok("<span>live</span>".into()) });
+  assert!(render_to_string_async(&slot_tpl, &empty_props, &tight_ctx1).await.is_err());
+
+  // 4. TemplateService::render, render_with_cancel, and render_stream validate and emit bootstrap tags.
+  for bad_url in ["//evil.com/x.js", "/app.js\r\nX-Injected: 1"] {
+    let bad_cfg = TemplateConfig { render_options: RenderOptions::default().with_bootstrap_scripts([bad_url]), ..Default::default() };
+    let (app, svc) = start_template_service_with_config(bad_cfg).await;
+    svc.register_template("page.cordis", "<!DOCTYPE html><html><body><p>ok</p></body></html>").unwrap();
+    assert!(svc.render("page.cordis", &empty_props).is_err(), "TemplateService::render must reject {bad_url}");
+    assert!(svc.render_with_cancel("page.cordis", &empty_props, Arc::new(AtomicBool::new(false))).is_err(), "TemplateService::render_with_cancel must reject {bad_url}");
+    let svc_stream_err = match svc.render_stream("page.cordis", &empty_props) {
+      Ok(mut s) => s.next().await.is_some_and(|r| r.is_err()),
+      Err(_) => true,
+    };
+    assert!(svc_stream_err, "TemplateService::render_stream must reject {bad_url}");
+    app.fiber().dispose().await.unwrap();
+  }
+
+  let good_cfg = TemplateConfig { render_options: RenderOptions::default().with_bootstrap_scripts(["/app.js"]).with_bootstrap_modules(["/mod.mjs"]), ..Default::default() };
+  let (app, svc) = start_template_service_with_config(good_cfg).await;
+  svc.register_template("page.cordis", "<!DOCTYPE html><html><body><p>ok</p></body></html>").unwrap();
+  let r1 = svc.render("page.cordis", &empty_props).unwrap().html;
+  let r2 = svc.render_with_cancel("page.cordis", &empty_props, Arc::new(AtomicBool::new(false))).unwrap().html;
+  let r3 = collect_stream(svc.render_stream("page.cordis", &empty_props).unwrap()).await;
+  for (label, html) in [("svc.render", &r1), ("svc.render_with_cancel", &r2), ("svc.render_stream", &r3)] {
+    assert!(html.contains(r#"src="/app.js" async></script>"#) && html.contains(r#"type="module" src="/mod.mjs" async></script>"#), "{label} missing bootstrap tags: {html}");
+    assert!(html.contains("nonce=\""), "{label} missing per-request CSP nonce: {html}");
+    assert!(html.ends_with("</body></html>"), "{label} should inject before closing tail: {html}");
+  }
+  app.fiber().dispose().await.unwrap();
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn mounted_http_routes_validate_bootstrap_and_emit_scripts_and_link_headers() {
+  use crate::{extract_csp_nonce, inject_bytes, inject_stream, start_server_with_templates};
+  use cordis_ssr::h;
+  use cordis_template::{mount_template_route, mount_template_stream_route};
+
+  // 1. Valid bootstrap scripts (with duplicate) + modules with emit_link_headers = true
+  // across inline-eligible buffered, 1-slot buffered, head-hook buffered, and streaming routes.
+  let cfg =
+    TemplateConfig { render_options: RenderOptions::default().with_emit_link_headers(true).with_bootstrap_scripts(["/app.js", "/app.js"]).with_bootstrap_modules(["/mod.mjs"]), ..Default::default() };
+  let (ctx, server, svc) = start_server_with_templates(Some(cfg)).await;
+  svc.register_template("static.cordis", "<!DOCTYPE html><html><head></head><body><p>static</p></body></html>").unwrap();
+  svc.register_template("slot.cordis", "<!DOCTYPE html><html><head></head><body><slot name=\"s\">fb</slot></body></html>").unwrap();
+  // Warm cache so static.cordis would be inline-safe if bootstrap were not configured.
+  assert!(svc.render("static.cordis", &HashMap::new()).is_ok());
+
+  mount_template_route(&ctx, "/buf-static", "static.cordis", |_| HashMap::new()).unwrap();
+  mount_template_stream_route(&ctx, "/stream-static", "static.cordis", |_| HashMap::new()).unwrap();
+
+  let assert_valid_response = |label: &str, status: u16, headers: &cordis_server::Headers, body: &str| {
+    assert_eq!(status, 200, "{label} status");
+    let nonce = extract_csp_nonce(headers.get("content-security-policy").expect("CSP header"));
+    let exp_script = format!(r#"<script nonce="{nonce}" src="/app.js" async></script>"#);
+    let exp_mod = format!(r#"<script nonce="{nonce}" type="module" src="/mod.mjs" async></script>"#);
+    assert!(body.contains(&exp_script) && body.contains(&exp_mod), "{label} missing nonce-bearing bootstrap tags: {body}");
+    assert!(body.ends_with("</body></html>"), "{label} closing tail: {body}");
+    let links: Vec<&str> = headers.get_all("link").into_iter().collect();
+    assert_eq!(links, vec!["</app.js>; rel=preload; as=script", "</mod.mjs>; rel=modulepreload"], "{label} expected deduplicated Link preload headers, got {links:?}");
+  };
+
+  let (st_b, hdr_b, body_b) = inject_bytes(&server, "/buf-static").await;
+  assert_valid_response("buf-static", st_b, &hdr_b, &body_b);
+  assert_eq!(body_b.matches(r#"type="module" src="/mod.mjs""#).count(), 1);
+
+  let (st_s, hdr_s, body_s) = inject_stream(&server, "/stream-static").await;
+  assert_valid_response("stream-static", st_s, &hdr_s, &body_s);
+
+  // 1-slot buffered route (exercises resolve_async_segments 1-slot fast path guard).
+  svc.register_async_slot("s", || async { Ok("<span>slot</span>".into()) });
+  mount_template_route(&ctx, "/buf-slot", "slot.cordis", |_| HashMap::new()).unwrap();
+  let (st_sl, hdr_sl, body_sl) = inject_bytes(&server, "/buf-slot").await;
+  assert_valid_response("buf-slot", st_sl, &hdr_sl, &body_sl);
+  assert!(body_sl.contains("<span>slot</span>"));
+
+  // Active RenderHead hook + bootstrap must NOT duplicate bootstrap scripts or Link headers.
+  let mut head = RenderHead::new();
+  head.register_fn(|_| vec![h("meta").attr("name", "x").attr("content", "1")]);
+  let _hp = ctx.provide_named("std:ssr", Arc::new(head)).unwrap();
+  let (st_h, hdr_h, body_h) = inject_bytes(&server, "/buf-static").await;
+  assert_valid_response("buf-static-with-head", st_h, &hdr_h, &body_h);
+  assert!(body_h.contains(r#"<meta name="x" content="1">"#));
+  assert_eq!(body_h.matches(r#"type="module" src="/mod.mjs""#).count(), 1, "bootstrap module must not be duplicated with RenderHead: {body_h}");
+  ctx.fiber().dispose().await.unwrap();
+
+  // 2. emit_link_headers = false still emits bootstrap scripts but omits Link headers.
+  let no_link_cfg = TemplateConfig { render_options: RenderOptions::default().with_emit_link_headers(false).with_bootstrap_scripts(["/app.js"]), ..Default::default() };
+  let (ctx2, server2, svc2) = start_server_with_templates(Some(no_link_cfg)).await;
+  svc2.register_template("p.cordis", "<p>no-link</p>").unwrap();
+  mount_template_route(&ctx2, "/no-link", "p.cordis", |_| HashMap::new()).unwrap();
+  let (st2, hdr2, body2) = inject_bytes(&server2, "/no-link").await;
+  assert_eq!(st2, 200);
+  let nonce2 = extract_csp_nonce(hdr2.get("content-security-policy").expect("CSP header"));
+  assert!(body2.contains(&format!(r#"<script nonce="{nonce2}" src="/app.js" async></script>"#)));
+  assert!(hdr2.get_all("link").is_empty(), "expected no Link header when emit_link_headers=false");
+  ctx2.fiber().dispose().await.unwrap();
+
+  // 3. Invalid bootstrap URLs fail closed with 500 on both buffered and streaming mounted routes.
+  for bad_url in ["//evil.com/x.js", "/app.js\r\nX-Injected: 1"] {
+    let bad_cfg = TemplateConfig { render_options: RenderOptions::default().with_bootstrap_scripts([bad_url]), ..Default::default() };
+    let (bctx, bsrv, bsvc) = start_server_with_templates(Some(bad_cfg)).await;
+    bsvc.register_template("p.cordis", "<p>ok</p>").unwrap();
+    mount_template_route(&bctx, "/bad-buf", "p.cordis", |_| HashMap::new()).unwrap();
+    mount_template_stream_route(&bctx, "/bad-stream", "p.cordis", |_| HashMap::new()).unwrap();
+    let (st_buf, _, _) = inject_bytes(&bsrv, "/bad-buf").await;
+    let (st_str, _, _) = inject_bytes(&bsrv, "/bad-stream").await;
+    assert_eq!((st_buf, st_str), (500, 500), "expected 500 fail-closed for {bad_url}");
+    bctx.fiber().dispose().await.unwrap();
+  }
+}
