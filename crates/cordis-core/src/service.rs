@@ -426,11 +426,8 @@ impl ServiceRegistryInner {
     Self::reevaluate_all(extra_first, extra_rest);
   }
   pub(super) fn unregister_binding(&self, binding: &Arc<ServiceBinding>, notify: bool) -> (bool, bool) {
-    self.unregister_binding_with_detach(binding, notify, None)
-  }
-  pub(super) fn unregister_binding_with_detach(&self, binding: &Arc<ServiceBinding>, notify: bool, detach: Option<(crate::utils::chain::Key, u64)>) -> (bool, bool) {
     let removed = self.remove_from_table(binding);
-    binding.ctx.fiber().remove_provision(binding, detach);
+    binding.ctx.fiber().remove_provision(binding);
     if !removed {
       return (false, false);
     }
