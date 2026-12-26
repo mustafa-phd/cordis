@@ -32,8 +32,16 @@ impl OpContext {
     let arc = |o: Option<PathBuf>| o.map(|p| Arc::from(p.into_boxed_path()));
     Self { primary: arc(primary.into()), secondary: arc(secondary.into()) }
   }
-  pub(super) fn from_arcs(primary: Option<Arc<Path>>, secondary: Option<Arc<Path>>) -> Self {
+  pub(crate) fn from_arcs(primary: Option<Arc<Path>>, secondary: Option<Arc<Path>>) -> Self {
     Self { primary, secondary }
+  }
+  #[cfg(all(feature = "local", not(target_arch = "wasm32")))]
+  pub(crate) fn primary_arc(&self) -> Option<&Arc<Path>> {
+    self.primary.as_ref()
+  }
+  #[cfg(all(feature = "local", not(target_arch = "wasm32")))]
+  pub(crate) fn secondary_arc(&self) -> Option<&Arc<Path>> {
+    self.secondary.as_ref()
   }
   pub fn primary_root(&self) -> Option<&Path> {
     self.primary.as_deref()
@@ -186,6 +194,9 @@ pub trait FsProvider: Send + Sync {
   }
   fn supported_ops(&self) -> SupportedOps {
     SupportedOps::default()
+  }
+  fn is_confined(&self) -> bool {
+    false
   }
   unsup_methods! {
     fn read(&self, url: Url, _o: ReadOptions, _ctx: &OpContext) -> ReadResult => url;

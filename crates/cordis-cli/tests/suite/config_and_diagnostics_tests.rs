@@ -2129,3 +2129,50 @@ fn check_and_doctor_validate_declarative_wasm_manifests_and_intercepts() {
   }
   assert!(!doc_rep.checks.iter().any(|c| c.name == "manifest:./good_manifest.wasm"), "valid manifest must not emit failing manifest check, got: {:?}", doc_rep.checks);
 }
+#[test]
+fn check_and_doctor_unify_wasm_specifiers_matched_build_abs_sidecars_and_traversal_rejection() {
+  let dir = TestProject::new("wasm-spec-unify");
+  let outside = TestProject::new("wasm-spec-outside");
+  let (sk, pk) = (dir.path().join("keys/dev.key"), dir.path().join("keys/dev.pub"));
+  keygen(&sk, &pk, true).unwrap();
+  dir.write_file("plugins/a.wasm", VALID_COMPONENT_WASM_A);
+  let cfg_path = dir.write_file("cordis.yml", "- id: alpha\n  name: plugins/a.wasm?v=1\n  source: ./plugin-src\n  sign_key: keys/dev.key\n- id: beta\n  name: plugins/a.wasm#main\n");
+  let check_rep = cordis_cli::run_check(
+    &CheckOptions { path: ps(&cfg_path), extra_plugins: vec!["plugins/a.wasm?extra=1".into()], env: no_env_opts(), config_overrides: vec![], json: false, graph: None },
+    Some(&BTreeMap::new()),
+  );
+  assert!(check_rep.is_ok(), "query/fragment WASM specifiers must pass check: {:?}", check_rep.diagnostics);
+
+  let doc_unsigned = run_doctor(&doc_opts(&cfg_path, vec![ps(&pk)], false, false, false), Some(&BTreeMap::new()), Some(dir.path()));
+  let alpha = find_check(&doc_unsigned, "plugin:plugins/a.wasm?v=1");
+  assert_eq!(alpha.status, CheckStatus::Fail);
+  assert!(alpha.fix_command.as_deref().is_some_and(|c| c.contains("cordis sign-wasm plugins/a.wasm --key keys/dev.key")), "expected normalized sign-wasm fix for matched_build, got: {alpha:?}");
+  assert!(alpha.fixable, "matched_build with sign_key must mark fixable: {alpha:?}");
+
+  let beta = find_check(&doc_unsigned, "plugin:plugins/a.wasm#main");
+  assert_eq!(beta.status, CheckStatus::Fail);
+  assert!(beta.fix_command.as_deref().is_some_and(|c| c.contains("cordis sign-wasm plugins/a.wasm --key ")), "expected normalized sign-wasm fix without #main, got: {beta:?}");
+
+  let doc_allow = run_doctor(&doc_opts(&cfg_path, vec![], true, false, false), Some(&BTreeMap::new()), Some(dir.path()));
+  assert_eq!(find_check(&doc_allow, "plugin:plugins/a.wasm?v=1").status, CheckStatus::Pass);
+  assert_eq!(find_check(&doc_allow, "plugin:plugins/a.wasm#main").status, CheckStatus::Pass);
+
+  // Absolute --wasm outside project root with valid sidecar manifest and signature must pass doctor.
+  let ext_wasm = outside.write_file("ext.wasm", VALID_COMPONENT_WASM_A);
+  let ext_manifest = cordis_package_wasm::WasmPluginManifest::new("ext-plugin");
+  outside.write_file("ext.wasm.postcard", postcard::to_allocvec(&ext_manifest).unwrap());
+  cordis_cli::run_sign_wasm(&cordis_cli::SignWasmOptions { wasm_path: ps(&ext_wasm), secret_key_path: ps(&sk), out_path: None, plugin_name: Some("ext-plugin".into()), manifest_path: None }).unwrap();
+  let mut abs_opts = doc_opts(&cfg_path, vec![ps(&pk)], false, false, false);
+  abs_opts.extra_plugins = vec![ps(&ext_wasm)];
+  let doc_abs = run_doctor(&abs_opts, Some(&BTreeMap::new()), Some(dir.path()));
+  let abs_check = find_check(&doc_abs, &format!("plugin:{}", ext_wasm.display()));
+  assert_eq!(abs_check.status, CheckStatus::Pass, "absolute --wasm with valid sidecar must pass doctor: {abs_check:?}");
+
+  // Relative traversal path must still be rejected by confinement under base.
+  let rel_esc = format!("../{}/ext.wasm", outside.path().file_name().unwrap().to_string_lossy());
+  let mut rel_opts = doc_opts(&cfg_path, vec![ps(&pk)], false, false, false);
+  rel_opts.extra_plugins = vec![rel_esc.clone()];
+  let doc_rel = run_doctor(&rel_opts, Some(&BTreeMap::new()), Some(dir.path()));
+  let rel_check = find_check(&doc_rel, &format!("plugin:{rel_esc}"));
+  assert_eq!(rel_check.status, CheckStatus::Fail, "relative traversal must fail doctor confinement: {rel_check:?}");
+}

@@ -1542,6 +1542,7 @@ async fn wasm_hmr_respects_configured_channel_capacity_and_clamps_zero() {
   }
   ctx.fiber().dispose().await.unwrap();
 }
+#[cfg(any(feature = "json", feature = "template"))]
 #[tokio::test]
 async fn template_config_schema_and_parser_validate_all_seven_limits_and_reject_unknown_keys() {
   let keys = ["max_fuel", "max_depth", "max_loop_iterations", "max_allocations", "max_artifacts", "max_source_bytes", "max_scoped_per_shard"];

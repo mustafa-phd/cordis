@@ -8,6 +8,9 @@ impl LocalFs {
   pub fn new() -> Self {
     Self
   }
+  pub fn confined(_root: impl Into<std::path::PathBuf>) -> Self {
+    Self
+  }
 }
 #[cfg(target_arch = "wasm32")]
 impl crate::FsProvider for LocalFs {

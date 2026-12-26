@@ -42,11 +42,11 @@ fn ps(p: &Path) -> String {
 fn wr(p: impl AsRef<Path>, s: impl AsRef<[u8]>) {
   std::fs::write(p, s).unwrap();
 }
-#[cfg(feature = "runtime")]
+#[cfg(feature = "builder")]
 fn md(p: impl AsRef<Path>) {
   std::fs::create_dir_all(p).unwrap();
 }
-#[cfg(feature = "runtime")]
+#[cfg(feature = "builder")]
 fn rd(p: impl AsRef<Path>) -> String {
   std::fs::read_to_string(p).unwrap()
 }

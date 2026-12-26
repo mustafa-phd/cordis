@@ -89,6 +89,10 @@ fns! {
     fn suffix(&self) -> String { match self { Self::Detached(p) => format!(" (detached signature {})", p.display()), _ => String::new() } }
   }
 }
+pub(crate) fn resolve_wasm_specifier_with_confinement<'a, 'b>(base: &'a Path, raw: &'b str) -> (&'b str, PathBuf, Option<&'a Path>) {
+  let clean = normalize_wasm_specifier(raw);
+  (clean, cordis_fs::resolve_relative_path(base, clean), (!Path::new(clean).is_absolute()).then_some(base))
+}
 fn resolve_confined_anchor_and_rel(wasm_path: &Path, base_dir: Option<&Path>) -> Result<(PathBuf, PathBuf), String> {
   let (canon_base, raw_rel): (PathBuf, &Path) = match base_dir {
     Some(base) => {
@@ -1071,12 +1075,10 @@ pub(crate) fn build_cli_wasm_inserts(
     };
     if let Some(m) = matched {
       if !trimmed_inject.is_empty() {
-        let clean_spec = normalize_wasm_specifier(&specifier);
         let is_signed = if m.signature.is_some() {
           true
         } else if canon_cfg_dir.is_some() {
-          let wasm_path = cordis_fs::resolve_relative_path(cfg_dir, clean_spec);
-          let sig_base = (!Path::new(clean_spec).is_absolute()).then_some(cfg_dir);
+          let (_, wasm_path, sig_base) = resolve_wasm_specifier_with_confinement(cfg_dir, &specifier);
           find_confined_detached_signature(&wasm_path, sig_base)?.is_some()
         } else {
           false
@@ -1091,9 +1093,7 @@ pub(crate) fn build_cli_wasm_inserts(
     } else {
       push_inject(&mut fields, Vec::new());
       if !wasm_preopened_dirs.is_empty() {
-        let clean_spec = normalize_wasm_specifier(&specifier);
-        let wasm_path = cordis_fs::resolve_relative_path(cfg_dir, clean_spec);
-        let sig_base = (!Path::new(clean_spec).is_absolute()).then_some(cfg_dir);
+        let (_, wasm_path, sig_base) = resolve_wasm_specifier_with_confinement(cfg_dir, &specifier);
         let has_sidecar = load_confined_sidecar_manifest(&wasm_path, sig_base)?.is_some();
         let has_sig = find_confined_detached_signature(&wasm_path, sig_base)?.is_some();
         if !has_sidecar && !has_sig {

@@ -11,11 +11,11 @@ use crate::common::{
 };
 #[cfg(feature = "timer")]
 use cordis_cli::wasm_bridges::timer_rpc_service;
-use cordis_cli::wasm_bridges::{KvStore, WasmFsScope, env_rpc_service_with_keys, fs_rpc_service, fs_rpc_service_with_max_dir_entries, kv_rpc_service};
+use cordis_cli::wasm_bridges::{KvStore, VariablesStore, WasmFsScope, env_rpc_service_with_keys, fs_rpc_service, fs_rpc_service_with_max_dir_entries, kv_rpc_service};
 #[cfg(feature = "server")]
 use cordis_cli::wasm_bridges::{ServerRouteRegistry, WasmHttpBridge, server_rpc_service};
 #[cfg(feature = "ssr")]
-use cordis_cli::wasm_bridges::{SsrBridge, VariablesStore, ssr_rpc_service};
+use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
 #[cfg(feature = "http")]
 use cordis_cli::wasm_bridges::{WasmHttpPolicy, http_client_rpc_service_with_policy, http_client_rpc_service_with_upload_limit};
 use cordis_cli::{
@@ -2950,4 +2950,54 @@ async fn nested_groups_same_plugin_id_and_wasm_path_keep_distinct_manifests() {
   let inc = Include::start_with_wasm_loader(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new(), loader).await.unwrap();
   inc.settle().await.unwrap();
   inc.dispose().await.unwrap();
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn native_runtime_wasm_fs_service_uses_root_confined_local_fs_and_blocks_symlinks() {
+  let dir = TestProject::new("cli-wasm-fs-confined");
+  let outside = TestProject::new("cli-wasm-fs-outside");
+  let secret = outside.write_file("secret.txt", "host-secret");
+  let sandbox = dir.create_dir("sandbox");
+  std::fs::write(sandbox.join("inside.txt"), "inside-orig").unwrap();
+  std::os::unix::fs::symlink(&secret, sandbox.join("leaf_escape.txt")).unwrap();
+  std::os::unix::fs::symlink(sandbox.join("missing_target.txt"), sandbox.join("dangling_leaf.txt")).unwrap();
+  std::os::unix::fs::symlink(outside.path(), sandbox.join("dir_escape")).unwrap();
+  let cfg_path = dir.write_file("cordis.yml", "[]\n");
+  let cfg =
+    WorkerConfig { path: cfg_path.to_string_lossy().into(), base_url: Some(dir.path().to_string_lossy().into()), wasm_fs_root: Some("sandbox".into()), env: no_env_opts(), ..Default::default() };
+  let rt = boot_runtime(&cfg).await;
+  let rpc = rt.ctx().get_named::<WasmRpcService>(cordis_package_wasm::wire::services::SERVICE_FS).expect("std:fs service");
+  let caller = WasmRpcCallerContext::host();
+
+  // Normal write and nested mkdir inside sandbox succeed.
+  rpc_unit(&rpc, &caller, "mkdir", &FsMkdirRequest { path: "sandbox/ok/sub".into(), recursive: true }).await;
+  rpc_unit(&rpc, &caller, "write_file", &FsWriteFileRequest { path: "sandbox/ok/sub/data.txt".into(), data: b"ok-data".to_vec() }).await;
+  assert_eq!(std::fs::read_to_string(sandbox.join("ok/sub/data.txt")).unwrap(), "ok-data");
+
+  // Valid leaf symlink, dangling leaf symlink, directory symlink, and recursive/non-recursive mkdir through symlinks are blocked.
+  for bad_file in ["sandbox/leaf_escape.txt", "sandbox/dangling_leaf.txt", "sandbox/dir_escape/pwn.txt"] {
+    assert!(
+      rpc.call_with_context(&caller, "write_file", encode_postcard(&FsWriteFileRequest { path: bad_file.into(), data: b"PWN".to_vec() }).unwrap()).await.is_err(),
+      "write_file {bad_file} must fail"
+    );
+    let stream_res = async {
+      let open_raw = rpc.call_with_context(&caller, "write_stream_open", encode_postcard(&cordis_package_sdk::fs::WriteStreamOpenRequest { path: bad_file.into() }).unwrap()).await?;
+      let open: cordis_package_sdk::fs::WriteStreamOpenResponse = postcard::from_bytes(&open_raw).map_err(|e| e.to_string())?;
+      rpc.call_with_context(&caller, "write_stream_chunk", encode_postcard(&cordis_package_sdk::fs::WriteStreamChunkRequest { stream_id: open.stream_id, chunk: b"PWN".to_vec() }).unwrap()).await?;
+      rpc.call_with_context(&caller, "write_stream_finish", encode_postcard(&cordis_package_sdk::fs::WriteStreamFinishRequest { stream_id: open.stream_id }).unwrap()).await
+    }
+    .await;
+    assert!(stream_res.is_err(), "streaming write {bad_file} must fail");
+  }
+  for recursive in [false, true] {
+    for bad_dir in ["sandbox/dir_escape/nested", "sandbox/dir_escape", "sandbox/dangling_leaf.txt"] {
+      assert!(
+        rpc.call_with_context(&caller, "mkdir", encode_postcard(&FsMkdirRequest { path: bad_dir.into(), recursive }).unwrap()).await.is_err(),
+        "mkdir(recursive={recursive}) {bad_dir} must fail"
+      );
+    }
+  }
+  assert_eq!(std::fs::read_to_string(&secret).unwrap(), "host-secret");
+  assert!(!outside.path().join("pwn.txt").exists() && !outside.path().join("nested").exists() && !sandbox.join("missing_target.txt").exists());
+  rt.shutdown().await;
 }

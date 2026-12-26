@@ -29,29 +29,48 @@ use url::Url;
 #[derive(Clone)]
 pub struct LocalFs {
   roots: Arc<RootCache>,
+  confined_root: Option<Arc<Path>>,
 }
 impl std::fmt::Debug for LocalFs {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("LocalFs").field("cached_roots", &self.roots.len()).finish()
+    let mut ds = f.debug_struct("LocalFs");
+    ds.field("cached_roots", &self.roots.len());
+    if let Some(ref root) = self.confined_root {
+      ds.field("confined_root", root);
+    }
+    ds.finish()
   }
 }
 impl Default for LocalFs {
   fn default() -> Self {
-    Self { roots: Arc::new(RootCache::new()) }
+    Self { roots: Arc::new(RootCache::new()), confined_root: None }
   }
 }
 impl LocalFs {
   pub fn new() -> Self {
     Self::default()
   }
+  pub fn confined(root: impl Into<PathBuf>) -> Self {
+    Self { roots: Arc::new(RootCache::new()), confined_root: Some(Arc::from(root.into().into_boxed_path())) }
+  }
+  fn merge_root(ctx_root: Option<&Arc<Path>>, fixed: &Arc<Path>) -> Arc<Path> {
+    match ctx_root {
+      Some(cr) if cr.strip_prefix(fixed.as_ref()).is_ok_and(|rel| !rel.components().any(|c| matches!(c, std::path::Component::ParentDir))) => Arc::clone(cr),
+      _ => Arc::clone(fixed),
+    }
+  }
+  fn effective_ctx(&self, ctx: &OpContext) -> OpContext {
+    let Some(ref fixed) = self.confined_root else { return ctx.clone() };
+    OpContext::from_arcs(Some(Self::merge_root(ctx.primary_arc(), fixed)), Some(Self::merge_root(ctx.secondary_arc(), fixed)))
+  }
   fn spawn_with<T: Send + 'static>(&self, ctx: &OpContext, f: impl FnOnce(OpContext, Arc<RootCache>) -> FsResult<T> + Send + 'static) -> BoxFuture<'static, FsResult<T>> {
-    let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
+    let (roots, ctx) = (Arc::clone(&self.roots), self.effective_ctx(ctx));
     Box::pin(async move { spawn_fs(move || f(ctx, roots)).await })
   }
   fn run<T: Send + 'static>(
     &self, url: Url, ctx: &OpContext, file_only: bool, f: impl FnOnce(PathBuf, bool, OpContext, Arc<RootCache>, Url) -> FsResult<T> + Send + 'static,
   ) -> BoxFuture<'static, FsResult<T>> {
-    let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
+    let (roots, ctx) = (Arc::clone(&self.roots), self.effective_ctx(ctx));
     Box::pin(async move {
       let (p, t) = to_path(&url)?;
       if file_only {
@@ -63,7 +82,7 @@ impl LocalFs {
   fn run_pair<T: Send + 'static>(
     &self, src: Url, dest: Url, ctx: &OpContext, file_only: bool, f: impl FnOnce(PathBuf, PathBuf, bool, OpContext, Arc<RootCache>, Url, Url) -> FsResult<T> + Send + 'static,
   ) -> BoxFuture<'static, FsResult<T>> {
-    let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
+    let (roots, ctx) = (Arc::clone(&self.roots), self.effective_ctx(ctx));
     Box::pin(async move {
       let ((fp, ft), (tp, tt)) = (to_path(&src)?, to_path(&dest)?);
       if file_only {
@@ -76,7 +95,7 @@ impl LocalFs {
   fn run_batch<T: Send + 'static>(
     &self, urls: &[Url], opts: StatOptions, ctx: &OpContext, f: impl Fn(&Url, Option<(&Path, Result<&ConfinedRoot, &FsError>)>, bool, &mut Option<(PathBuf, CapDir)>) -> FsResult<T> + Send + 'static,
   ) -> BoxFuture<'_, Vec<FsResult<T>>> {
-    let (urls, roots, ctx) = (urls.to_vec(), Arc::clone(&self.roots), ctx.clone());
+    let (urls, roots, ctx) = (urls.to_vec(), Arc::clone(&self.roots), self.effective_ctx(ctx));
     Box::pin(async move {
       if urls.is_empty() {
         return Vec::new();
@@ -107,6 +126,9 @@ impl FsProvider for LocalFs {
   fn supported_ops(&self) -> SupportedOps {
     SupportedOps::ALL
   }
+  fn is_confined(&self) -> bool {
+    self.confined_root.is_some()
+  }
   fn watch(&self, watcher: Arc<Watcher>) -> FsResult<WatchDisposer> {
     let path = to_entry_owned(to_path(watcher.url())?.0);
     watch_path(watcher, path)
@@ -122,6 +144,11 @@ impl FsProvider for LocalFs {
         })
         .transpose()?
         .flatten();
+      let root = match (&self.confined_root, root) {
+        (Some(fixed), Some(cr)) if cr.strip_prefix(fixed.as_ref()).is_ok_and(|rel| !rel.components().any(|c| matches!(c, std::path::Component::ParentDir))) => Some(cr),
+        (Some(fixed), _) => Some(fixed.to_path_buf()),
+        (None, cr) => cr,
+      };
       resolve_realpath_sync(&p, t, root.as_deref(), Some(&self.roots), url, true)
     })())
   }
@@ -141,7 +168,7 @@ impl FsProvider for LocalFs {
     })
   }
   fn read(&self, url: Url, opts: ReadOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<ReadResult>> {
-    let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
+    let (roots, ctx) = (Arc::clone(&self.roots), self.effective_ctx(ctx));
     Box::pin(async move {
       let (p, t) = to_path(&url)?;
       assert_file(t, &url)?;
@@ -204,7 +231,7 @@ impl FsProvider for LocalFs {
     })
   }
   fn write(&self, url: Url, body: ByteStream, opts: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
-    let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
+    let (roots, ctx) = (Arc::clone(&self.roots), self.effective_ctx(ctx));
     Box::pin(async move {
       let (p, t) = to_path(&url)?;
       assert_file(t, &url)?;
@@ -307,7 +334,7 @@ impl FsProvider for LocalFs {
     })
   }
   fn readdir(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<DirEntryStream>> {
-    let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
+    let (roots, ctx) = (Arc::clone(&self.roots), self.effective_ctx(ctx));
     Box::pin(async move {
       let (first, cont, url) = spawn_fs(move || {
         let (p, _) = to_path_cow(&url)?;
@@ -389,6 +416,7 @@ impl FsProvider for LocalFs {
   fn walk(
     &self, root: Url, opts: WalkOptions, exclude: Option<GlobMatcher>, matcher: Option<GlobMatcher>, policy: Option<Arc<FsPolicy>>, ctx: &OpContext,
   ) -> Option<BoxStream<'static, FsResult<WalkEntry>>> {
+    let ctx = self.effective_ctx(ctx);
     let state = LocalWalkState::new(root.clone(), ctx.primary_root().map(PathBuf::from), Arc::clone(&self.roots), opts, exclude, matcher, policy);
     Some(batched_stream(state, VecDeque::new(), root, walk_next_batch))
   }

@@ -2109,3 +2109,52 @@ fn local_file_handle_locking_avoids_blocking_pool_exhaustion_and_handles_cancel_
     }
   });
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn confined_local_fs_atomic_writes_and_mkdir_block_leaf_dangling_and_dir_symlinks() {
+  let root = TestDir::new("cap-conf-root");
+  let outside = TestDir::new("cap-conf-outside");
+  let secret = outside.write("secret.txt", "untouched");
+  root.write("inside.txt", "original");
+  root.mkdir("real_sub");
+  root.symlink("inside.txt", "leaf_internal.txt");
+  root.symlink(&secret, "leaf_escape.txt");
+  root.symlink("dangling_target.txt", "leaf_dangling.txt");
+  root.symlink(outside.path(), "dir_escape");
+  root.symlink("real_sub", "dir_internal");
+
+  // 1. Direct root-confined LocalFs with NO FsIntercept policy still enforces CapDir confinement.
+  let direct_fs = Fs::new();
+  let _direct_mount = direct_fs.mount("file:", Arc::new(LocalFs::confined(root.path()))).unwrap();
+  // 2. Policy-confined LocalFs enforces the same symlink confinement rules.
+  let policy_fs = confined_local_fs(&root.url(""), FsPermissionSet::ALL);
+
+  for (label, fs) in [("direct-confined", &direct_fs), ("policy-confined", &policy_fs)] {
+    for atomic in [WriteOptions { atomic: true, ..Default::default() }, WriteOptions { atomic: true, exclusive: true, ..Default::default() }] {
+      for bad in ["leaf_internal.txt", "leaf_escape.txt", "leaf_dangling.txt", "dir_escape/pwn.txt", "dir_internal/pwn.txt"] {
+        let err = fs.write_file_with(root.url(bad), "ESCAPED", atomic.clone()).await.unwrap_err();
+        assert_eq!(err.code, FsErrorCode::InterceptDenied, "{label} atomic write {bad}: {err:?}");
+      }
+      let stream_err = fs.write_file_with(root.url("leaf_escape.txt"), cordis_fs::bytes_stream(b"ESCAPED".to_vec()), atomic).await.unwrap_err();
+      assert_eq!(stream_err.code, FsErrorCode::InterceptDenied, "{label} streaming atomic write: {stream_err:?}");
+    }
+    for bad_dir in ["dir_escape/a", "dir_escape/a/b", "dir_internal/a", "dir_internal/a/b", "dir_escape", "dir_internal", "leaf_dangling.txt"] {
+      assert_eq!(fs.mkdir(root.url(bad_dir)).await.unwrap_err().code, FsErrorCode::InterceptDenied, "{label} mkdir {bad_dir}");
+      assert_eq!(fs.mkdir_all(root.url(bad_dir)).await.unwrap_err().code, FsErrorCode::InterceptDenied, "{label} mkdir_all {bad_dir}");
+    }
+  }
+  // Direct confined LocalFs also blocks absolute paths outside its root without any FsIntercept.
+  assert_err!(direct_fs.write_file_with(outside.url("direct_pwn.txt"), "ESCAPED", WriteOptions { atomic: true, ..Default::default() }).await, InterceptDenied);
+  assert_err!(direct_fs.mkdir_all(outside.url("direct_dir/sub")).await, InterceptDenied);
+
+  // Legitimate nested mkdir and atomic writes inside the confined root succeed.
+  direct_fs.mkdir_all(root.url("ok/nested")).await.unwrap();
+  direct_fs.write_file_with(root.url("ok/nested/file.txt"), "safe", WriteOptions { atomic: true, ..Default::default() }).await.unwrap();
+  assert_eq!(direct_fs.read_text(root.url("ok/nested/file.txt")).await.unwrap(), "safe");
+
+  // Verify zero host or internal symlink targets were mutated.
+  assert_eq!(std::fs::read_to_string(&secret).unwrap(), "untouched");
+  assert_eq!(std::fs::read_to_string(root.join("inside.txt")).unwrap(), "original");
+  assert!(!root.join("dangling_target.txt").exists() && !outside.join("pwn.txt").exists() && !outside.join("a").exists() && !outside.join("direct_pwn.txt").exists());
+}

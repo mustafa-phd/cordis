@@ -4,7 +4,7 @@ use super::{
     Op, cap_meta, cap_to_stats, decode_os, denied, dev_ino_of, entry_type_of, err_for, inv, io_err, is_dir_err, is_escape_err, map_open_err, mismatch, not_dir, path_to_url, std_to_stats, to_entry,
     to_path, to_path_cow, to_version,
   },
-  safe_open::{SafeOpenOptions, open_dir_nofollow},
+  safe_open::{SafeOpenOptions, open_dir_nofollow, open_dir_step, walk_dirs_nofollow},
 };
 use crate::{
   BoxFuture, ByteStream, CopyOptions, DirEntry, EntryType, FileHandle, FsError, FsErrorCode, FsPolicy, FsResult, GlobMatcher, MAX_READ_AT_LEN, OpenedBody, ResolveAndOpenResult, ResolveAndStatResult,
@@ -178,11 +178,12 @@ pub(super) fn mkdir_sync(path: &Path, root: Option<&Path>, cache: Option<&RootCa
       let (cur, missing) = walk_missing_ancestors(rp, url)?;
       ensure(recursive || missing.len() <= 1, || fserr(FsErrorCode::NotFound, url, "parent not found"))?;
       if !missing.is_empty() {
-        let (base_dir, sub) = (open_dir_nofollow(cur).map_err(|e| err_for(true, e, url, Op::Other))?, missing.into_iter().rev().collect::<PathBuf>());
-        match if recursive { base_dir.create_dir_all(&sub) } else { base_dir.create_dir(&sub) } {
-          Ok(()) => {}
-          Err(e) if recursive && e.kind() == ErrorKind::AlreadyExists => {}
-          Err(e) => return Err(err_for(true, e, url, Op::Other)),
+        let base_dir = open_dir_nofollow(cur).map_err(|e| err_for(true, e, url, Op::Other))?;
+        let missing_rev: Vec<&OsStr> = missing.into_iter().rev().collect();
+        if recursive {
+          walk_dirs_nofollow(base_dir, &missing_rev, Some(None)).map_err(|e| err_for(true, e, url, Op::Other))?;
+        } else {
+          base_dir.create_dir(missing_rev[0]).map_err(|e| err_for(true, e, url, Op::Other))?;
         }
       }
       let d = CapHandle::Cached(get_or_open_root(cache, rp, url, Op::Other)?);
@@ -193,8 +194,38 @@ pub(super) fn mkdir_sync(path: &Path, root: Option<&Path>, cache: Option<&RootCa
     }
     Err(e) => return Err(e),
   };
-  let mut target = Target { handle: dir, rel, is_root: false, confined: true, ambient_path: None };
-  target.run_io(true, false, url, Op::Other, recursive, |t| t.create_dir(recursive))
+  let comps: Vec<&OsStr> = rel.components().filter_map(|c| if let Component::Normal(s) = c { Some(s) } else { None }).collect();
+  if recursive {
+    let Some((&first, rest)) = comps.split_first() else { return Ok(()) };
+    let first_dir = match open_dir_step(&dir, first, false) {
+      Ok(next) => next,
+      Err(e) if e.kind() == ErrorKind::NotFound => {
+        if let Err(ce) = dir.create_dir(first)
+          && ce.kind() != ErrorKind::AlreadyExists
+        {
+          return Err(err_for(true, ce, url, Op::Other));
+        }
+        open_dir_step(&dir, first, false).map_err(|e| err_for(true, e, url, Op::Other))?
+      }
+      Err(e) => return Err(err_for(true, e, url, Op::Other)),
+    };
+    walk_dirs_nofollow(first_dir, rest, Some(None)).map_err(|e| err_for(true, e, url, Op::Other))?;
+    Ok(())
+  } else {
+    let (&leaf, parents) = comps.split_last().ok_or_else(|| fserr(FsErrorCode::AlreadyExists, url, "already exists"))?;
+    let par = match parents.split_first() {
+      None => dir,
+      Some((&first, rest)) => CapHandle::Owned(open_dir_step(&dir, first, false).and_then(|cur| walk_dirs_nofollow(cur, rest, None)).map_err(|e| err_for(true, e, url, Op::Other))?),
+    };
+    ensure(!par.symlink_metadata(leaf).is_ok_and(|m| m.file_type().is_symlink()), || denied(url, "symlink component rejected"))?;
+    par.create_dir(leaf).map_err(|e| {
+      if e.kind() == ErrorKind::AlreadyExists && par.symlink_metadata(leaf).is_ok_and(|m| m.file_type().is_symlink()) {
+        denied(url, "symlink component rejected")
+      } else {
+        err_for(true, e, url, Op::Other)
+      }
+    })
+  }
 }
 pub(super) fn rename_sync(src: (&Path, Option<&Path>, &Url), dst: (&Path, Option<&Path>, &Url), cache: Option<&RootCache>, require_dir: bool) -> FsResult<()> {
   let (mut sc, mut dc) = Target::open_pair(src, dst, cache, Op::DirMut, true)?;

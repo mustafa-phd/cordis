@@ -689,7 +689,7 @@ impl Fs {
       WriteSource::Bytes(b) => p.write_bytes(dest, b, opts, ctx),
       WriteSource::Stream(s) => p.write(dest, s, opts, ctx),
     };
-    if self.policy.is_none() && !staged && !(opts.exclusive && ops.realpath) && (if_match.is_none() || native) {
+    if self.policy.is_none() && !staged && (p.is_confined() || !(opts.exclusive && ops.realpath)) && (if_match.is_none() || native) {
       return dispatch_write(url, source, fwd, &OpContext::unconfined()).await;
     }
     let url = &url;
