@@ -25,7 +25,8 @@ use cordis_core::Service as _;
 use cordis_logger::{BackpressureMode, ConsoleExporter, ConsoleStream, DEFAULT_QUEUE_CAPACITY, DEFAULT_QUEUE_MAX_BYTES, FileExporter, FileExporterConfig};
 use cordis_logger::{
   Bindings, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, EncodeScratch, Exporter, ExporterConfig, FormatOptions, Instrument, LogLevelFilter, LogValue, LoggerLevel, LoggerService,
-  LoggerType, Message, OutputFormat, PostcardDecodeError, RotationPolicy, Span, SpanContext, TRACE_FLAG_SAMPLED, TimestampFormat, encode_record, encode_record_into,
+  LoggerType, MAX_SPAN_CHAIN_DEPTH, MAX_SPAN_FIELDS, MAX_SPAN_KEY_BYTES, MAX_SPAN_NAME_BYTES, MAX_SPAN_VALUE_DEPTH, MAX_TLS_POOL_BINDING_BYTES, MAX_TLS_POOL_BINDING_ENTRIES, Message, OutputFormat,
+  PostcardDecodeError, RotationPolicy, Span, SpanContext, TRACE_FLAG_SAMPLED, TimestampFormat, encode_record, encode_record_into,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -4316,5 +4317,221 @@ fn named_spans_format_pretty_json_postcard_and_sanitization() {
     assert_eq!(j_named["span_name"], "op k=v\r\n\\u{202e}rtl");
     let j_inv = enc_json(json_opts, &invalid_named);
     assert!(j_inv.get("span_name").is_none());
+  }
+}
+
+#[test]
+fn named_spans_enforce_bounds_and_share_parent_chain_without_cloning() {
+  fn value_depth(v: &LogValue) -> usize {
+    match v {
+      LogValue::Array(items) => 1 + items.iter().map(value_depth).max().unwrap_or(0),
+      LogValue::Object(map) => 1 + map.values().map(value_depth).max().unwrap_or(0),
+      _ => 0,
+    }
+  }
+
+  // 1. UTF-8-safe span name capping across all named constructors.
+  let long_utf8_name = format!("{}日", "a".repeat(MAX_SPAN_NAME_BYTES - 1));
+  assert!(long_utf8_name.len() > MAX_SPAN_NAME_BYTES);
+  let ctx = SpanContext::new([0x44; 16], [0x55; 8], TRACE_FLAG_SAMPLED);
+
+  let s_named = Span::named(long_utf8_name.as_str());
+  let s_named_f = Span::named_with_fields(long_utf8_name.as_str(), [("k", LogValue::Int(1))]);
+  let s_ctx = Span::from_context_named(ctx, long_utf8_name.as_str(), [("k", LogValue::Int(1))]);
+  let s_child = s_named_f.child_named(long_utf8_name.as_str());
+  let s_child_f = s_named_f.child_named_with_fields(long_utf8_name.as_str(), [("k2", LogValue::Int(2))]);
+  let (s_cur, s_cur_f) = s_named_f.in_scope(|| (Span::current_or_root_named(long_utf8_name.as_str()), Span::current_or_root_named_with_fields(long_utf8_name.as_str(), [("k3", LogValue::Int(3))])));
+  for sp in [&s_named, &s_named_f, &s_ctx, &s_child, &s_child_f, &s_cur, &s_cur_f] {
+    let n = sp.name().unwrap();
+    assert_eq!(n.len(), MAX_SPAN_NAME_BYTES - 1, "3-byte UTF-8 char straddling cap must not split");
+    assert!(n.is_char_boundary(n.len()));
+  }
+
+  // 2. Key length cap (UTF-8-safe) and LogValue nesting depth cap.
+  let long_key = format!("{}é", "k".repeat(MAX_SPAN_KEY_BYTES - 1));
+  let mut deep_arr = LogValue::Int(7);
+  for _ in 0..(MAX_SPAN_VALUE_DEPTH + 6) {
+    deep_arr = LogValue::Array(vec![deep_arr]);
+  }
+  let mut deep_obj = LogValue::Int(9);
+  for _ in 0..(MAX_SPAN_VALUE_DEPTH + 6) {
+    deep_obj = LogValue::Object(BTreeMap::from([(long_key.clone(), deep_obj)]));
+  }
+  let bounded = Span::named_with_fields("bounded", [(long_key.clone(), deep_arr), ("obj".to_owned(), deep_obj)]);
+  let expected_key = "k".repeat(MAX_SPAN_KEY_BYTES - 1);
+  let stored_arr = bounded.field(&expected_key).expect("truncated UTF-8 key must be present");
+  assert!(value_depth(stored_arr) <= MAX_SPAN_VALUE_DEPTH, "array depth must be <= {MAX_SPAN_VALUE_DEPTH}, got {}", value_depth(stored_arr));
+  let stored_obj = bounded.field("obj").expect("obj key must be present");
+  assert!(value_depth(stored_obj) <= MAX_SPAN_VALUE_DEPTH, "object depth must be <= {MAX_SPAN_VALUE_DEPTH}, got {}", value_depth(stored_obj));
+  assert!(stored_obj.as_object().unwrap().contains_key(&expected_key), "nested object keys must also be truncated");
+
+  // 3. Field count cap on a single span.
+  let many = Span::named_with_fields("many", (0..(MAX_SPAN_FIELDS + 50)).map(|i| (format!("f{i:03}"), LogValue::Uint(i as u64))));
+  assert_eq!(many.fields().len(), MAX_SPAN_FIELDS);
+  assert!(many.field("f000").is_some());
+  assert!(many.field(&format!("f{:03}", MAX_SPAN_FIELDS - 1)).is_some());
+  assert!(many.field(&format!("f{:03}", MAX_SPAN_FIELDS)).is_none());
+
+  // 4. Chain depth cap (MAX_SPAN_CHAIN_DEPTH).
+  let mut chain = Span::named_with_fields("d0", [("d00", LogValue::Uint(0))]);
+  for d in 1..(MAX_SPAN_CHAIN_DEPTH + 5) {
+    chain = chain.child_named_with_fields(format!("d{d}"), [(format!("d{d:02}"), LogValue::Uint(d as u64))]);
+  }
+  assert_eq!(chain.fields_chain_depth(), MAX_SPAN_CHAIN_DEPTH);
+  assert_eq!(chain.fields().len(), MAX_SPAN_CHAIN_DEPTH);
+  assert_eq!(chain.field("d00"), Some(&LogValue::Uint(0)));
+  assert_eq!(chain.field(&format!("d{:02}", MAX_SPAN_CHAIN_DEPTH - 1)), Some(&LogValue::Uint((MAX_SPAN_CHAIN_DEPTH - 1) as u64)));
+  assert_eq!(chain.field(&format!("d{:02}", MAX_SPAN_CHAIN_DEPTH)), None);
+
+  // 5. O(1) parent Arc sharing without cloning + child-overrides-parent semantics.
+  let parent = Span::named_with_fields("parent", [("a", LogValue::Int(1)), ("b", LogValue::Int(2))]);
+  assert_eq!(parent.fields_strong_count(), 1);
+  assert_eq!(parent.fields_chain_depth(), 1);
+
+  let child = parent.child_named_with_fields("child", [("b", LogValue::Int(20)), ("c", LogValue::Int(30))]);
+  assert_eq!(parent.fields_strong_count(), 2, "child must share parent's SpanFieldNode Arc in O(1)");
+  assert_eq!(child.fields_chain_depth(), 2);
+  assert_eq!(child.field("a"), Some(&LogValue::Int(1)));
+  assert_eq!(child.field("b"), Some(&LogValue::Int(20)));
+  assert_eq!(child.field("c"), Some(&LogValue::Int(30)));
+  assert_eq!(child.fields().len(), 3);
+  let pairs: Vec<(&str, &LogValue)> = child.fields().iter().collect();
+  assert_eq!(pairs, vec![("a", &LogValue::Int(1)), ("b", &LogValue::Int(20)), ("c", &LogValue::Int(30))]);
+
+  // Verify multi-node span chain integrates cleanly with Bindings (4-tier precedence).
+  {
+    let svc = service_clean();
+    let cap = rec(LoggerLevel::Trace);
+    svc.register_exporter(cap.clone());
+    let log = svc.logger("chain:svc").child([("c", LogValue::Int(300)), ("d", LogValue::Int(400))]);
+    child.in_scope(|| {
+      log.info_fields(vec!["ok".into()], [("d", LogValue::Int(4000)), ("e", LogValue::Int(5000))]);
+    });
+    let snap = cap.snapshot();
+    let m = &snap[0];
+    assert_eq!(m.bindings.len(), 5);
+    assert_eq!(m.bindings.iter().collect::<Vec<_>>(), vec![("a", &LogValue::Int(1)), ("b", &LogValue::Int(20)), ("c", &LogValue::Int(300)), ("d", &LogValue::Int(4000)), ("e", &LogValue::Int(5000))]);
+    assert_eq!(Message::from_postcard(&m.to_postcard().unwrap()).unwrap(), **m);
+  }
+  drop(child);
+  assert_eq!(parent.fields_strong_count(), 1, "dropping child and recorded message must release shared parent Arc");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn tls_pool_drops_oversized_span_and_logger_bindings_immediately() {
+  struct ZeroRetainExporter(ExporterConfig);
+  impl Exporter for ZeroRetainExporter {
+    fn config(&self) -> ExporterConfig {
+      self.0.clone()
+    }
+    fn export(&self, _msg: &Message) -> Result<(), String> {
+      Ok(())
+    }
+    fn export_shared(&self, _msg: &Arc<Message>) -> Result<(), String> {
+      Ok(())
+    }
+  }
+
+  std::thread::spawn(|| {
+    let svc = service_clean();
+    svc.register_exporter(Arc::new(ZeroRetainExporter(ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8()))));
+    let base = svc.logger("tls:test");
+
+    // Small span (<= entry cap and <= byte cap) is retained in TLS pool slot.
+    let small_span = Span::named_with_fields("small", [("k", LogValue::from("v"))]);
+    assert_eq!(small_span.fields_strong_count(), 1);
+    small_span.in_scope(|| base.info(vec!["small-span".into()]));
+    assert_eq!(small_span.fields_strong_count(), 2, "small span Arc should be retained in TLS pool");
+
+    // Oversized-by-bytes span (> MAX_TLS_POOL_BINDING_BYTES, 1 entry) is dropped immediately on clear_keep_capacity.
+    let big_payload = "X".repeat(MAX_TLS_POOL_BINDING_BYTES + 1024);
+    let big_span = Span::named_with_fields("big-bytes", [("blob", LogValue::from(big_payload.as_str()))]);
+    assert_eq!(big_span.fields_strong_count(), 1);
+    big_span.in_scope(|| base.info(vec!["big-span".into()]));
+    assert_eq!(big_span.fields_strong_count(), 1, "oversized-by-bytes span Arc must be dropped from TLS pool");
+
+    // Oversized-by-count span (> MAX_TLS_POOL_BINDING_ENTRIES, tiny values) is dropped immediately.
+    let many_span = Span::named_with_fields("many-entries", (0..(MAX_TLS_POOL_BINDING_ENTRIES + 2)).map(|i| (format!("k{i:02}"), LogValue::Int(i as i64))));
+    assert_eq!(many_span.fields_strong_count(), 1);
+    many_span.in_scope(|| base.info(vec!["many-span".into()]));
+    assert_eq!(many_span.fields_strong_count(), 1, "oversized-by-count span Arc must be dropped from TLS pool");
+
+    // Small logger child is retained in TLS pool slot.
+    let small_log = base.child([("k", LogValue::from("v"))]);
+    assert_eq!(small_log.flat_bindings_strong_count(), 1);
+    small_log.info(vec!["small-log".into()]);
+    assert_eq!(small_log.flat_bindings_strong_count(), 2, "small logger bindings Arc should be retained in TLS pool");
+
+    // Oversized-by-bytes logger child (> MAX_TLS_POOL_BINDING_BYTES) is dropped immediately.
+    let big_log = base.child([("blob", LogValue::from(big_payload.as_str()))]);
+    assert_eq!(big_log.flat_bindings_strong_count(), 1);
+    big_log.info(vec!["big-log".into()]);
+    assert_eq!(big_log.flat_bindings_strong_count(), 1, "oversized-by-bytes logger bindings Arc must be dropped from TLS pool");
+
+    // Oversized-by-count logger child (> MAX_TLS_POOL_BINDING_ENTRIES) is dropped immediately.
+    let many_log = base.child((0..(MAX_TLS_POOL_BINDING_ENTRIES + 2)).map(|i| (format!("k{i:02}"), LogValue::Int(i as i64))));
+    assert_eq!(many_log.flat_bindings_strong_count(), 1);
+    many_log.info(vec!["many-log".into()]);
+    assert_eq!(many_log.flat_bindings_strong_count(), 1, "oversized-by-count logger bindings Arc must be dropped from TLS pool");
+  })
+  .join()
+  .unwrap();
+}
+
+#[test]
+fn serde_codecs_wire_compat_depth_limits_and_non_finite_rejection() {
+  let svc = service_clean();
+  let cap = rec(LoggerLevel::Trace);
+  svc.register_exporter(cap.clone());
+
+  let outer = Span::named_with_fields("http:req", [("env", LogValue::from("prod")), ("shared", LogValue::from("outer"))]);
+  let inner = outer.child_named_with_fields("db:exec", [("shared", LogValue::from("inner")), ("rows", LogValue::Uint(42))]);
+  let log = svc.logger("codec:svc").child([("svc_k", LogValue::Bool(true))]);
+  inner.in_scope(|| {
+    log.info_fields(vec![LogValue::from("done"), LogValue::Int(-7), LogValue::Float(2.5)], [("call_k", LogValue::Null)]);
+  });
+  let msg = &cap.snapshot()[0];
+
+  // Postcard wire compatibility: to_postcard == postcard::to_allocvec and framed encode_record round-trips.
+  let pc = msg.to_postcard().unwrap();
+  assert_eq!(pc, postcard::to_allocvec(msg.as_ref()).unwrap());
+  assert_eq!(Message::from_postcard(&pc).unwrap(), **msg);
+  let framed = encode_record(fo(OutputFormat::Postcard, true, TimestampFormat::Iso8601, false), msg).unwrap();
+  let flen = u32::from_be_bytes(framed[..4].try_into().unwrap()) as usize;
+  assert_eq!(&framed[4..4 + flen], pc.as_slice());
+
+  // Depth limit boundary (128 ok, 129 rejected) for postcard and JSON.
+  let mk_depth = |d: usize| {
+    let mut v = LogValue::Bool(true);
+    for _ in 0..d {
+      v = LogValue::Array(vec![v]);
+    }
+    v
+  };
+  let ok_msg = msg_full(1, 1_700_000_000_000, "d", LoggerType::Info, vec![mk_depth(DEFAULT_MAX_POSTCARD_DEPTH)], Bindings::default());
+  let bad_msg = msg_full(2, 1_700_000_000_000, "d", LoggerType::Info, vec![mk_depth(DEFAULT_MAX_POSTCARD_DEPTH + 1)], Bindings::default());
+  assert!(ok_msg.to_postcard().is_ok());
+  assert!(bad_msg.to_postcard().is_err());
+
+  #[cfg(feature = "json")]
+  {
+    let j = enc_json(fo(OutputFormat::Json, true, TimestampFormat::EpochMs, false), msg);
+    assert_eq!(j["name"], "codec:svc");
+    assert_eq!(j["type"], "info");
+    assert_eq!(j["span_name"], "db:exec");
+    assert_eq!(j["trace_flags"], TRACE_FLAG_SAMPLED);
+    assert_eq!(j["bindings"], serde_json::json!({"call_k": null, "env": "prod", "rows": 42, "shared": "inner", "svc_k": true}));
+
+    assert!(encode_record(fo(OutputFormat::Json, false, TimestampFormat::Iso8601, false), &ok_msg).is_ok());
+    let mut scratch = EncodeScratch::new(256);
+    assert!(encode_record_into(fo(OutputFormat::Json, false, TimestampFormat::Iso8601, false), &bad_msg, &mut scratch).unwrap_err().contains("nesting depth"));
+    assert!(scratch.as_bytes().is_empty());
+
+    for bad_f in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+      let nf = msg_full(3, 0, "nf", LoggerType::Warn, vec![LogValue::Float(bad_f)], Bindings::default());
+      assert!(encode_record_into(fo(OutputFormat::Json, false, TimestampFormat::Iso8601, false), &nf, &mut scratch).unwrap_err().contains("non-finite"));
+      assert!(scratch.as_bytes().is_empty());
+    }
   }
 }

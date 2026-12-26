@@ -7,7 +7,7 @@ use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError};
 use serde::{Deserialize, Serialize};
 
 use crate::level::LoggerType;
-use crate::trace::SpanContext;
+use crate::trace::{MAX_SPAN_CHAIN_DEPTH, SpanContext, SpanFieldsArc};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LogValue {
@@ -102,12 +102,59 @@ impl<T: Into<LogValue>> From<BTreeMap<String, T>> for LogValue {
   }
 }
 
+/// Maximum binding entry count retained in a thread-local pooled [`Message`].
+pub const MAX_TLS_POOL_BINDING_ENTRIES: usize = 16;
+/// Maximum approximate byte weight retained in a thread-local pooled [`Message`].
+pub const MAX_TLS_POOL_BINDING_BYTES: usize = 4096;
+
+pub(crate) fn approx_log_value_bytes(v: &LogValue, depth: usize) -> usize {
+  const BASE: usize = std::mem::size_of::<LogValue>();
+  if depth >= DEFAULT_MAX_POSTCARD_DEPTH {
+    return BASE;
+  }
+  match v {
+    LogValue::String(s) => BASE.saturating_add(s.capacity()),
+    LogValue::Array(items) => {
+      let mut total = BASE.saturating_add(items.capacity().saturating_mul(BASE));
+      for item in items {
+        total = total.saturating_add(approx_log_value_bytes(item, depth + 1));
+      }
+      total
+    }
+    LogValue::Object(map) => {
+      let mut total = BASE;
+      for (k, val) in map {
+        total = total.saturating_add(std::mem::size_of::<String>()).saturating_add(k.capacity()).saturating_add(approx_log_value_bytes(val, depth + 1));
+      }
+      total
+    }
+    _ => BASE,
+  }
+}
+
+pub(crate) fn approx_entries_bytes(entries: &[(String, LogValue)]) -> usize {
+  entries.iter().fold(0usize, |acc, (k, v)| acc.saturating_add(std::mem::size_of::<(String, LogValue)>()).saturating_add(k.capacity()).saturating_add(approx_log_value_bytes(v, 0)))
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct FlatBindings {
+  pub(crate) entries: Vec<(String, LogValue)>,
+  pub(crate) approx_bytes: usize,
+}
+
+impl FlatBindings {
+  pub(crate) fn new(entries: Vec<(String, LogValue)>) -> Self {
+    let approx_bytes = approx_entries_bytes(&entries);
+    Self { entries, approx_bytes }
+  }
+}
+
 pub(crate) type BindingsArc = Arc<BTreeMap<String, LogValue>>;
-pub(crate) type FlatBindingsArc = Arc<Vec<(String, LogValue)>>;
+pub(crate) type FlatBindingsArc = Arc<FlatBindings>;
 
 #[derive(Debug, Default)]
 pub struct Bindings {
-  span: Option<FlatBindingsArc>,
+  span: Option<SpanFieldsArc>,
   parent: Option<FlatBindingsArc>,
   overlay: Vec<(String, LogValue)>,
   len: AtomicUsize,
@@ -123,60 +170,58 @@ impl Bindings {
       Self::default()
     } else {
       let len = flat.len();
-      Self { span: None, parent: Some(Arc::new(flat)), overlay: Vec::new(), len: AtomicUsize::new(len) }
+      Self { span: None, parent: Some(Arc::new(FlatBindings::new(flat))), overlay: Vec::new(), len: AtomicUsize::new(len) }
     }
   }
   pub fn from_parent(parent: BindingsArc) -> Self {
     Self::from_flat(parent.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
   }
   #[inline]
-  fn assign_flat(slot: &mut Option<FlatBindingsArc>, flat: Option<&FlatBindingsArc>) {
-    match flat {
-      Some(f) if !f.is_empty() => {
+  fn assign_arc<T>(slot: &mut Option<Arc<T>>, next: Option<&Arc<T>>) {
+    match next {
+      Some(f) => {
         if !matches!(slot, Some(cur) if Arc::ptr_eq(cur, f)) {
           *slot = Some(Arc::clone(f));
         }
       }
-      _ if slot.is_some() => *slot = None,
-      _ => {}
+      None if slot.is_some() => *slot = None,
+      None => {}
     }
   }
   #[inline]
-  fn set_flat_parents(&mut self, span: Option<&FlatBindingsArc>, parent: Option<&FlatBindingsArc>, len: usize) {
-    Self::assign_flat(&mut self.span, span);
-    Self::assign_flat(&mut self.parent, parent);
+  fn set_flat_parents(&mut self, span: Option<&SpanFieldsArc>, parent: Option<&FlatBindingsArc>, len: usize) {
+    Self::assign_arc(&mut self.span, span);
+    Self::assign_arc(&mut self.parent, parent);
     *self.len.get_mut() = len;
   }
   #[inline]
-  pub(crate) fn set_or_clear_flat_parents(&mut self, span: Option<&FlatBindingsArc>, parent: Option<&FlatBindingsArc>) {
-    let span = span.filter(|s| !s.is_empty());
-    let parent = parent.filter(|p| !p.is_empty());
+  pub(crate) fn set_or_clear_flat_parents(&mut self, span: Option<&SpanFieldsArc>, parent: Option<&FlatBindingsArc>) {
+    let parent = parent.filter(|p| !p.entries.is_empty());
     let len = match (span, parent) {
       (None, None) => 0,
-      (Some(s), None) => s.len(),
-      (None, Some(p)) => p.len(),
-      (Some(_), Some(_)) => usize::MAX,
+      (Some(s), None) if s.parent.is_none() => s.entries.len(),
+      (None, Some(p)) => p.entries.len(),
+      _ => usize::MAX,
     };
     self.set_flat_parents(span, parent, len);
   }
   #[cfg(not(target_arch = "wasm32"))]
   #[inline]
   pub(crate) fn clear_keep_capacity(&mut self) {
-    if !matches!(&self.span, Some(f) if f.len() <= 16) {
+    if !matches!(&self.span, Some(f) if f.total_entries <= MAX_TLS_POOL_BINDING_ENTRIES && f.approx_bytes <= MAX_TLS_POOL_BINDING_BYTES) {
       self.span = None;
     }
-    if !matches!(&self.parent, Some(f) if f.len() <= 16) {
+    if !matches!(&self.parent, Some(f) if f.entries.len() <= MAX_TLS_POOL_BINDING_ENTRIES && f.approx_bytes <= MAX_TLS_POOL_BINDING_BYTES) {
       self.parent = None;
     }
     self.overlay.clear();
-    if self.overlay.capacity() > 16 {
+    if self.overlay.capacity() > MAX_TLS_POOL_BINDING_ENTRIES {
       self.overlay = Vec::new();
     }
     *self.len.get_mut() = 0;
   }
-  pub(crate) fn fill_flat_overlay<K: Into<String>>(&mut self, span: Option<&FlatBindingsArc>, parent: Option<&FlatBindingsArc>, extra: impl IntoIterator<Item = (K, LogValue)>) {
-    let span = span.filter(|s| !s.is_empty());
-    let parent = parent.filter(|p| !p.is_empty());
+  pub(crate) fn fill_flat_overlay<K: Into<String>>(&mut self, span: Option<&SpanFieldsArc>, parent: Option<&FlatBindingsArc>, extra: impl IntoIterator<Item = (K, LogValue)>) {
+    let parent = parent.filter(|p| !p.entries.is_empty());
     let items = &mut self.overlay;
     items.extend(extra.into_iter().map(|(k, v)| (k.into(), v)));
     if items.is_empty() {
@@ -197,10 +242,10 @@ impl Bindings {
   }
   #[inline]
   pub(crate) fn try_for_each_entry<E>(&self, mut f: impl FnMut(&str, &LogValue) -> Result<(), E>) -> Result<(), E> {
-    match (self.span.as_ref(), self.parent.as_ref(), self.overlay.is_empty()) {
+    match (self.span.as_deref(), self.parent.as_deref(), self.overlay.is_empty()) {
       (None, None, _) => self.overlay.iter().try_for_each(|(k, v)| f(k, v)),
-      (Some(s), None, true) => s.iter().try_for_each(|(k, v)| f(k, v)),
-      (None, Some(p), true) => p.iter().try_for_each(|(k, v)| f(k, v)),
+      (Some(s), None, true) if s.parent.is_none() => s.entries.iter().try_for_each(|(k, v)| f(k, v)),
+      (None, Some(p), true) => p.entries.iter().try_for_each(|(k, v)| f(k, v)),
       _ => self.iter().try_for_each(|(k, v)| f(k, v)),
     }
   }
@@ -208,7 +253,7 @@ impl Bindings {
     slice.binary_search_by(|(k, _)| k.as_str().cmp(key)).ok().map(|i| &slice[i].1)
   }
   pub fn get(&self, key: &str) -> Option<&LogValue> {
-    Self::find_in(&self.overlay, key).or_else(|| self.parent.as_deref().and_then(|p| Self::find_in(p, key))).or_else(|| self.span.as_deref().and_then(|s| Self::find_in(s, key)))
+    Self::find_in(&self.overlay, key).or_else(|| self.parent.as_deref().and_then(|p| Self::find_in(&p.entries, key))).or_else(|| self.span.as_deref().and_then(|s| s.get(key)))
   }
   #[inline]
   pub fn is_empty(&self) -> bool {
@@ -225,66 +270,73 @@ impl Bindings {
   fn compute_len(&self) -> usize {
     let n = match (self.span.as_deref(), self.parent.as_deref(), self.overlay.is_empty()) {
       (None, None, _) => self.overlay.len(),
-      (Some(s), None, true) => s.len(),
-      (None, Some(p), true) => p.len(),
-      (None, Some(p), false) => p.len() + self.overlay.iter().filter(|(k, _)| Self::find_in(p, k).is_none()).count(),
-      (Some(s), None, false) => s.len() + self.overlay.iter().filter(|(k, _)| Self::find_in(s, k).is_none()).count(),
-      (Some(s), Some(p), true) => s.len() + p.iter().filter(|(k, _)| Self::find_in(s, k).is_none()).count(),
-      (Some(_), Some(_), false) => self.iter().count(),
+      (Some(s), None, true) if s.parent.is_none() => s.entries.len(),
+      (None, Some(p), true) => p.entries.len(),
+      (None, Some(p), false) => p.entries.len() + self.overlay.iter().filter(|(k, _)| Self::find_in(&p.entries, k).is_none()).count(),
+      (Some(s), None, false) if s.parent.is_none() => s.entries.len() + self.overlay.iter().filter(|(k, _)| Self::find_in(&s.entries, k).is_none()).count(),
+      (Some(s), Some(p), true) if s.parent.is_none() => s.entries.len() + p.entries.iter().filter(|(k, _)| Self::find_in(&s.entries, k).is_none()).count(),
+      _ => self.iter().count(),
     };
     self.len.store(n, Ordering::Relaxed);
     n
   }
   #[inline]
   pub fn iter(&self) -> BindingsIter<'_> {
-    BindingsIter { span: self.span.as_deref().map_or(&[], Vec::as_slice), parent: self.parent.as_deref().map_or(&[], Vec::as_slice), overlay: &self.overlay }
+    let mut layers: [&[(String, LogValue)]; MAX_ITER_LAYERS] = [&[]; MAX_ITER_LAYERS];
+    let mut count = 0usize;
+    if let Some(s) = self.span.as_deref() {
+      if s.parent.is_none() {
+        if !s.entries.is_empty() {
+          layers[0] = &s.entries;
+          count = 1;
+        }
+      } else {
+        count = s.collect_layers(&mut layers[..MAX_SPAN_CHAIN_DEPTH]);
+      }
+    }
+    if let Some(p) = self.parent.as_deref()
+      && !p.entries.is_empty()
+    {
+      layers[count] = &p.entries;
+      count += 1;
+    }
+    if !self.overlay.is_empty() {
+      layers[count] = &self.overlay;
+      count += 1;
+    }
+    BindingsIter { layers, count: count as u8 }
   }
 }
 
+const MAX_ITER_LAYERS: usize = MAX_SPAN_CHAIN_DEPTH + 2;
+
 pub struct BindingsIter<'a> {
-  span: &'a [(String, LogValue)],
-  parent: &'a [(String, LogValue)],
-  overlay: &'a [(String, LogValue)],
+  layers: [&'a [(String, LogValue)]; MAX_ITER_LAYERS],
+  count: u8,
 }
 impl<'a> Iterator for BindingsIter<'a> {
   type Item = (&'a str, &'a LogValue);
   #[inline]
   fn next(&mut self) -> Option<Self::Item> {
+    let layers = &mut self.layers[..self.count as usize];
     let mut min_key: Option<&'a str> = None;
-    if let Some(e) = self.span.first() {
-      min_key = Some(e.0.as_str());
-    }
-    if let Some(e) = self.parent.first() {
-      let k = e.0.as_str();
-      if min_key.is_none_or(|m| k < m) {
-        min_key = Some(k);
-      }
-    }
-    if let Some(e) = self.overlay.first() {
-      let k = e.0.as_str();
-      if min_key.is_none_or(|m| k < m) {
-        min_key = Some(k);
+    for layer in layers.iter() {
+      if let Some(first) = layer.first() {
+        let k = first.0.as_str();
+        if min_key.is_none_or(|m| k < m) {
+          min_key = Some(k);
+        }
       }
     }
     let key = min_key?;
     let mut val: Option<&'a LogValue> = None;
-    if let Some((first, rest)) = self.span.split_first()
-      && first.0.as_str() == key
-    {
-      self.span = rest;
-      val = Some(&first.1);
-    }
-    if let Some((first, rest)) = self.parent.split_first()
-      && first.0.as_str() == key
-    {
-      self.parent = rest;
-      val = Some(&first.1);
-    }
-    if let Some((first, rest)) = self.overlay.split_first()
-      && first.0.as_str() == key
-    {
-      self.overlay = rest;
-      val = Some(&first.1);
+    for layer in layers.iter_mut() {
+      if let Some((first, rest)) = layer.split_first()
+        && first.0.as_str() == key
+      {
+        *layer = rest;
+        val = Some(&first.1);
+      }
     }
     val.map(|v| (key, v))
   }

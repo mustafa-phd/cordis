@@ -10,9 +10,9 @@ use arc_swap::{ArcSwap, Guard};
 use cordis_core::lock::lock;
 
 use crate::level::{LogLevelFilter, LoggerLevel, LoggerType, PrefixMap, env_filter, level_allows};
-use crate::message::{Bindings, BindingsArc, FlatBindingsArc, LogValue, Message};
+use crate::message::{Bindings, BindingsArc, FlatBindings, FlatBindingsArc, LogValue, Message};
 use crate::sink::{CachePadded, ConsoleExporter, Exporter, ExporterConfig};
-use crate::trace::{SpanContext, SpanMeta, with_current_span};
+use crate::trace::{SpanContext, SpanFieldsArc, SpanMeta, with_current_span};
 
 #[cfg(not(target_arch = "wasm32"))]
 const OK_SHARDS: usize = 32;
@@ -50,7 +50,7 @@ fn init_shard(cell: &Cell<usize>) -> usize {
 }
 
 #[inline]
-fn alloc_message<F: FnOnce(&mut Bindings, Option<&FlatBindingsArc>)>(
+fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
   meta: (u64, u64, LoggerType, u8), name: &str, shared_name: &Arc<str>, args: Vec<LogValue>, span: Option<(SpanContext, Option<&SpanMeta>)>, pooled: Option<Arc<Message>>, fill_bindings: F,
 ) -> Arc<Message> {
   let (sn, ts, kind, level) = meta;
@@ -424,7 +424,7 @@ impl LoggerService {
     }
   }
   #[inline]
-  fn dispatch_checked<F: FnOnce(&mut Bindings, Option<&FlatBindingsArc>)>(
+  fn dispatch_checked<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
     &self, meta: (LoggerType, u8, bool, u64), name: &str, shared_name: &Arc<str>, level_override: Option<u8>, args: Vec<LogValue>, fill_bindings: F,
   ) {
     let (kind, level, is_report, known_epoch) = meta;
@@ -500,7 +500,7 @@ fn merge_bindings<K: Into<String>>(base: &BindingsArc, extra: impl IntoIterator<
     map.extend(iter.map(|(k, v)| (k.into(), v)));
     Arc::new(map)
   };
-  let flat = (!arc.is_empty()).then(|| Arc::new(arc.iter().map(|(k, v)| (k.clone(), v.clone())).collect()));
+  let flat = (!arc.is_empty()).then(|| Arc::new(FlatBindings::new(arc.iter().map(|(k, v)| (k.clone(), v.clone())).collect())));
   (arc, flat)
 }
 
@@ -526,6 +526,10 @@ macro_rules! impl_logger_levels {
 impl Logger {
   pub fn bindings(&self) -> &BTreeMap<String, LogValue> {
     &self.bindings
+  }
+  #[doc(hidden)]
+  pub fn flat_bindings_strong_count(&self) -> usize {
+    self.flat_bindings.as_ref().map_or(0, Arc::strong_count)
   }
   pub fn child<K: Into<String>>(&self, extra: impl IntoIterator<Item = (K, LogValue)>) -> Self {
     let (bindings, flat_bindings) = merge_bindings(&self.bindings, extra);
@@ -583,7 +587,7 @@ impl Logger {
     }
   }
   #[inline(never)]
-  fn dispatch_enabled<F: FnOnce(&mut Bindings, Option<&FlatBindingsArc>)>(&self, kind: LoggerType, level: u8, args: Vec<LogValue>, fill: F) {
+  fn dispatch_enabled<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(&self, kind: LoggerType, level: u8, args: Vec<LogValue>, fill: F) {
     if let Some(known_epoch) = self.check_enabled_with_gate(self.service.load_gate(), level) {
       self.service.dispatch_checked((kind, level, false, known_epoch), &self.name, &self.target.shared_name, self.level, args, fill);
     }

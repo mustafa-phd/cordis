@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::collections::hash_map::RandomState;
+use std::fmt;
 use std::future::Future;
 use std::hash::BuildHasher as _;
 use std::marker::PhantomData;
@@ -9,10 +10,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 
-use crate::message::{FlatBindingsArc, LogValue};
+use crate::message::{LogValue, approx_entries_bytes};
 
 /// W3C Trace Context `sampled` flag (`0x01`).
 pub const TRACE_FLAG_SAMPLED: u8 = 0x01;
+/// Maximum byte length of a span name (UTF-8-safe truncation).
+pub const MAX_SPAN_NAME_BYTES: usize = 256;
+/// Maximum total fields retained across a span chain.
+pub const MAX_SPAN_FIELDS: usize = 64;
+/// Maximum byte length of a span field key (UTF-8-safe truncation).
+pub const MAX_SPAN_KEY_BYTES: usize = 128;
+/// Maximum parent-linked node depth for span field chains.
+pub const MAX_SPAN_CHAIN_DEPTH: usize = 16;
+/// Maximum nesting depth for `LogValue` containers stored in span fields.
+pub const MAX_SPAN_VALUE_DEPTH: usize = 16;
 
 #[inline]
 const fn splitmix64(mut x: u64) -> u64 {
@@ -92,55 +103,235 @@ impl SpanContext {
   }
 }
 
+pub(crate) type SpanFieldsArc = Arc<SpanFieldNode>;
+
+#[derive(Debug)]
+pub(crate) struct SpanFieldNode {
+  pub(crate) parent: Option<SpanFieldsArc>,
+  pub(crate) entries: Box<[(String, LogValue)]>,
+  pub(crate) depth: u8,
+  pub(crate) total_entries: usize,
+  pub(crate) approx_bytes: usize,
+}
+
+impl SpanFieldNode {
+  #[inline]
+  pub(crate) fn get(&self, key: &str) -> Option<&LogValue> {
+    let mut cur = Some(self);
+    while let Some(node) = cur {
+      if let Ok(i) = node.entries.binary_search_by(|(k, _)| k.as_str().cmp(key)) {
+        return Some(&node.entries[i].1);
+      }
+      cur = node.parent.as_deref();
+    }
+    None
+  }
+
+  #[inline]
+  pub(crate) fn collect_layers<'a>(&'a self, out: &mut [&'a [(String, LogValue)]]) -> usize {
+    let mut n = 0usize;
+    let mut cur = Some(self);
+    while let Some(node) = cur {
+      if !node.entries.is_empty() && n < out.len() {
+        out[n] = &node.entries;
+        n += 1;
+      }
+      cur = node.parent.as_deref();
+    }
+    out[..n].reverse();
+    n
+  }
+
+  #[inline]
+  pub(crate) fn iter(&self) -> SpanFieldsIter<'_> {
+    let mut layers: [&[(String, LogValue)]; MAX_SPAN_CHAIN_DEPTH] = [&[]; MAX_SPAN_CHAIN_DEPTH];
+    let count = self.collect_layers(&mut layers) as u8;
+    SpanFieldsIter { layers, count }
+  }
+}
+
+impl PartialEq for SpanFieldNode {
+  fn eq(&self, other: &Self) -> bool {
+    std::ptr::eq(self, other) || self.iter().eq(other.iter())
+  }
+}
+
+/// Borrowed view over a [`Span`]'s effective scoped fields (child overrides parent).
+#[derive(Clone, Copy)]
+pub struct SpanFields<'a> {
+  node: Option<&'a SpanFieldNode>,
+}
+
+impl<'a> SpanFields<'a> {
+  #[inline]
+  pub fn is_empty(&self) -> bool {
+    self.node.is_none()
+  }
+
+  #[inline]
+  pub fn len(&self) -> usize {
+    match self.node {
+      None => 0,
+      Some(n) if n.parent.is_none() => n.entries.len(),
+      Some(n) => n.iter().count(),
+    }
+  }
+
+  #[inline]
+  pub fn get(&self, key: &str) -> Option<&'a LogValue> {
+    self.node.and_then(|n| n.get(key))
+  }
+
+  #[inline]
+  pub fn iter(&self) -> SpanFieldsIter<'a> {
+    match self.node {
+      Some(n) => n.iter(),
+      None => SpanFieldsIter { layers: [&[]; MAX_SPAN_CHAIN_DEPTH], count: 0 },
+    }
+  }
+}
+
+impl PartialEq for SpanFields<'_> {
+  fn eq(&self, other: &Self) -> bool {
+    match (self.node, other.node) {
+      (None, None) => true,
+      (Some(a), Some(b)) => a == b,
+      _ => false,
+    }
+  }
+}
+
+impl fmt::Debug for SpanFields<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_map().entries(self.iter()).finish()
+  }
+}
+
+impl<'a> IntoIterator for SpanFields<'a> {
+  type Item = (&'a str, &'a LogValue);
+  type IntoIter = SpanFieldsIter<'a>;
+  fn into_iter(self) -> Self::IntoIter {
+    self.iter()
+  }
+}
+
+impl<'a> IntoIterator for &SpanFields<'a> {
+  type Item = (&'a str, &'a LogValue);
+  type IntoIter = SpanFieldsIter<'a>;
+  fn into_iter(self) -> Self::IntoIter {
+    self.iter()
+  }
+}
+
+/// Sorted, deduplicated iterator over a [`Span`]'s effective fields.
+pub struct SpanFieldsIter<'a> {
+  layers: [&'a [(String, LogValue)]; MAX_SPAN_CHAIN_DEPTH],
+  count: u8,
+}
+
+impl<'a> Iterator for SpanFieldsIter<'a> {
+  type Item = (&'a str, &'a LogValue);
+  #[inline]
+  fn next(&mut self) -> Option<Self::Item> {
+    let layers = &mut self.layers[..self.count as usize];
+    let mut min_key: Option<&'a str> = None;
+    for layer in layers.iter() {
+      if let Some(first) = layer.first() {
+        let k = first.0.as_str();
+        if min_key.is_none_or(|m| k < m) {
+          min_key = Some(k);
+        }
+      }
+    }
+    let key = min_key?;
+    let mut val: Option<&'a LogValue> = None;
+    for layer in layers.iter_mut() {
+      if let Some((first, rest)) = layer.split_first()
+        && first.0.as_str() == key
+      {
+        *layer = rest;
+        val = Some(&first.1);
+      }
+    }
+    val.map(|v| (key, v))
+  }
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) struct SpanMeta {
   pub(crate) name: Arc<str>,
-  pub(crate) fields: Option<FlatBindingsArc>,
+  pub(crate) fields: Option<SpanFieldsArc>,
 }
 
-fn build_flat_fields<K: Into<String>>(parent: Option<&FlatBindingsArc>, extra: impl IntoIterator<Item = (K, LogValue)>) -> Option<FlatBindingsArc> {
-  let mut items: Vec<(String, LogValue)> = extra.into_iter().map(|(k, v)| (k.into(), v)).collect();
+#[inline]
+fn bound_span_name(name: impl Into<Arc<str>>) -> Arc<str> {
+  let arc = name.into();
+  if arc.len() <= MAX_SPAN_NAME_BYTES {
+    return arc;
+  }
+  let end = arc.floor_char_boundary(MAX_SPAN_NAME_BYTES);
+  Arc::from(&arc[..end])
+}
+
+#[inline]
+fn truncate_utf8_owned(mut s: String, max_bytes: usize) -> String {
+  if s.len() > max_bytes {
+    let end = s.floor_char_boundary(max_bytes);
+    s.truncate(end);
+  }
+  s
+}
+
+fn clamp_log_value_depth(val: LogValue, depth: usize) -> LogValue {
+  match val {
+    LogValue::Array(items) => {
+      if depth >= MAX_SPAN_VALUE_DEPTH {
+        LogValue::Null
+      } else {
+        LogValue::Array(items.into_iter().map(|v| clamp_log_value_depth(v, depth + 1)).collect())
+      }
+    }
+    LogValue::Object(map) => {
+      if depth >= MAX_SPAN_VALUE_DEPTH {
+        LogValue::Null
+      } else {
+        LogValue::Object(map.into_iter().map(|(k, v)| (truncate_utf8_owned(k, MAX_SPAN_KEY_BYTES), clamp_log_value_depth(v, depth + 1))).collect())
+      }
+    }
+    other => other,
+  }
+}
+
+fn build_span_fields<K: Into<String>>(parent: Option<&SpanFieldsArc>, extra: impl IntoIterator<Item = (K, LogValue)>) -> Option<SpanFieldsArc> {
+  let parent_depth = parent.map_or(0usize, |p| usize::from(p.depth));
+  let parent_total = parent.map_or(0usize, |p| p.total_entries);
+  if parent_depth >= MAX_SPAN_CHAIN_DEPTH || parent_total >= MAX_SPAN_FIELDS {
+    return parent.cloned();
+  }
+  let remaining = MAX_SPAN_FIELDS - parent_total;
+  let mut items: Vec<(String, LogValue)> = Vec::new();
+  for (k, v) in extra {
+    let k = truncate_utf8_owned(k.into(), MAX_SPAN_KEY_BYTES);
+    let v = clamp_log_value_depth(v, 0);
+    if let Some(existing) = items.iter_mut().find(|(ek, _)| *ek == k) {
+      existing.1 = v;
+    } else if items.len() < remaining {
+      items.push((k, v));
+    } else {
+      break;
+    }
+  }
   if items.is_empty() {
     return parent.cloned();
   }
   if items.len() >= 2 {
-    items.sort_by(|a, b| a.0.cmp(&b.0));
-    items.dedup_by(|later, earlier| {
-      let eq = later.0 == earlier.0;
-      if eq {
-        std::mem::swap(earlier, later);
-      }
-      eq
-    });
+    items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
   }
-  let Some(parent) = parent.filter(|p| !p.is_empty()) else {
-    return Some(Arc::new(items));
-  };
-  let mut p_iter = parent.iter().peekable();
-  let mut c_iter = items.into_iter().peekable();
-  let mut merged = Vec::with_capacity(parent.len() + c_iter.len());
-  while let (Some(&p), Some(c)) = (p_iter.peek(), c_iter.peek()) {
-    match p.0.cmp(&c.0) {
-      std::cmp::Ordering::Less => {
-        merged.push(p.clone());
-        p_iter.next();
-      }
-      std::cmp::Ordering::Equal => {
-        if let Some(cv) = c_iter.next() {
-          merged.push(cv);
-        }
-        p_iter.next();
-      }
-      std::cmp::Ordering::Greater => {
-        if let Some(cv) = c_iter.next() {
-          merged.push(cv);
-        }
-      }
-    }
-  }
-  merged.extend(p_iter.cloned());
-  merged.extend(c_iter);
-  Some(Arc::new(merged))
+  let entries = items.into_boxed_slice();
+  let node_bytes = approx_entries_bytes(&entries);
+  let total_entries = parent_total + entries.len();
+  let approx_bytes = parent.map_or(0usize, |p| p.approx_bytes).saturating_add(node_bytes);
+  Some(Arc::new(SpanFieldNode { parent: parent.cloned(), entries, depth: (parent_depth + 1) as u8, total_entries, approx_bytes }))
 }
 
 struct SpanSlot {
@@ -258,13 +449,13 @@ impl Span {
     Self { context: SpanContext::generate(), meta: None }
   }
   pub fn named(name: impl Into<Arc<str>>) -> Self {
-    Self { context: SpanContext::generate(), meta: Some(Arc::new(SpanMeta { name: name.into(), fields: None })) }
+    Self { context: SpanContext::generate(), meta: Some(Arc::new(SpanMeta { name: bound_span_name(name), fields: None })) }
   }
   pub fn named_with_fields<K: Into<String>>(name: impl Into<Arc<str>>, fields: impl IntoIterator<Item = (K, LogValue)>) -> Self {
-    Self { context: SpanContext::generate(), meta: Some(Arc::new(SpanMeta { name: name.into(), fields: build_flat_fields(None, fields) })) }
+    Self { context: SpanContext::generate(), meta: Some(Arc::new(SpanMeta { name: bound_span_name(name), fields: build_span_fields(None, fields) })) }
   }
   pub fn from_context_named<K: Into<String>>(context: SpanContext, name: impl Into<Arc<str>>, fields: impl IntoIterator<Item = (K, LogValue)>) -> Self {
-    Self { context, meta: Some(Arc::new(SpanMeta { name: name.into(), fields: build_flat_fields(None, fields) })) }
+    Self { context, meta: Some(Arc::new(SpanMeta { name: bound_span_name(name), fields: build_span_fields(None, fields) })) }
   }
   pub fn child(&self) -> Self {
     let meta = self.context.is_valid().then(|| self.meta.clone()).flatten();
@@ -272,11 +463,11 @@ impl Span {
   }
   pub fn child_named(&self, name: impl Into<Arc<str>>) -> Self {
     let fields = self.context.is_valid().then(|| self.meta.as_deref().and_then(|m| m.fields.clone())).flatten();
-    Self { context: self.context.child(), meta: Some(Arc::new(SpanMeta { name: name.into(), fields })) }
+    Self { context: self.context.child(), meta: Some(Arc::new(SpanMeta { name: bound_span_name(name), fields })) }
   }
   pub fn child_named_with_fields<K: Into<String>>(&self, name: impl Into<Arc<str>>, fields: impl IntoIterator<Item = (K, LogValue)>) -> Self {
     let parent_fields = if self.context.is_valid() { self.meta.as_deref().and_then(|m| m.fields.as_ref()) } else { None };
-    Self { context: self.context.child(), meta: Some(Arc::new(SpanMeta { name: name.into(), fields: build_flat_fields(parent_fields, fields) })) }
+    Self { context: self.context.child(), meta: Some(Arc::new(SpanMeta { name: bound_span_name(name), fields: build_span_fields(parent_fields, fields) })) }
   }
   #[inline]
   pub fn current() -> Option<Self> {
@@ -292,7 +483,7 @@ impl Span {
     match current_span_parts() {
       Some((ctx, meta)) => {
         let fields = meta.as_deref().and_then(|m| m.fields.clone());
-        Self { context: ctx.child(), meta: Some(Arc::new(SpanMeta { name: name.into(), fields })) }
+        Self { context: ctx.child(), meta: Some(Arc::new(SpanMeta { name: bound_span_name(name), fields })) }
       }
       None => Self::named(name),
     }
@@ -301,7 +492,7 @@ impl Span {
     match current_span_parts() {
       Some((ctx, meta)) => {
         let parent_fields = meta.as_deref().and_then(|m| m.fields.as_ref());
-        Self { context: ctx.child(), meta: Some(Arc::new(SpanMeta { name: name.into(), fields: build_flat_fields(parent_fields, fields) })) }
+        Self { context: ctx.child(), meta: Some(Arc::new(SpanMeta { name: bound_span_name(name), fields: build_span_fields(parent_fields, fields) })) }
       }
       None => Self::named_with_fields(name, fields),
     }
@@ -327,13 +518,20 @@ impl Span {
     self.meta.as_deref().map(|m| m.name.as_ref())
   }
   #[inline]
-  pub fn fields(&self) -> &[(String, LogValue)] {
-    self.meta.as_deref().and_then(|m| m.fields.as_deref()).map_or(&[], Vec::as_slice)
+  pub fn fields(&self) -> SpanFields<'_> {
+    SpanFields { node: self.meta.as_deref().and_then(|m| m.fields.as_deref()) }
   }
   #[inline]
   pub fn field(&self, key: &str) -> Option<&LogValue> {
-    let slice = self.fields();
-    slice.binary_search_by(|(k, _)| k.as_str().cmp(key)).ok().map(|i| &slice[i].1)
+    self.meta.as_deref().and_then(|m| m.fields.as_deref()).and_then(|n| n.get(key))
+  }
+  #[doc(hidden)]
+  pub fn fields_strong_count(&self) -> usize {
+    self.meta.as_deref().and_then(|m| m.fields.as_ref()).map_or(0, Arc::strong_count)
+  }
+  #[doc(hidden)]
+  pub fn fields_chain_depth(&self) -> usize {
+    self.meta.as_deref().and_then(|m| m.fields.as_deref()).map_or(0, |n| usize::from(n.depth))
   }
   #[inline]
   pub fn enter(&self) -> SpanGuard {
