@@ -738,6 +738,11 @@ impl LocalFileHandle {
     self.run_with(self.get_file(), f)
   }
 }
+macro_rules! fwd_local_handle {
+  ($($name:ident(&$this:ident $(, $a:ident: $t:ty)*) -> $ret:ty => $body:expr;)*) => {
+    $(fn $name(&$this $(, $a: $t)*) -> BoxFuture<'_, FsResult<$ret>> { $body })*
+  };
+}
 impl FileHandle for LocalFileHandle {
   fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'_, FsResult<Vec<u8>>> {
     let file_res = self.get_file_for(self.can_read, "reading");
@@ -787,29 +792,15 @@ impl FileHandle for LocalFileHandle {
     let append = self.append;
     self.run_with(file_res, move |file, url| if append { write_append_all(&file, &data, &url) } else { write_at_all(&file, offset, &data, &url) })
   }
-  fn truncate(&self, len: u64) -> BoxFuture<'_, FsResult<()>> {
-    self.run_with(self.get_file_for(self.can_write, "writing"), move |file, url| file.set_len(len).map_err(|e| io_err(e, &url, Op::Mut)))
-  }
-  fn stat(&self) -> BoxFuture<'_, FsResult<Stats>> {
-    self.run_file(move |file, url| file.metadata().map(|m| std_to_stats(&m)).map_err(|e| io_err(e, &url, Op::Read)))
-  }
-  fn sync_data(&self) -> BoxFuture<'_, FsResult<()>> {
-    self.run_file(move |file, url| file.sync_data().map_err(|e| io_err(e, &url, Op::Mut)))
-  }
-  fn sync_all(&self) -> BoxFuture<'_, FsResult<()>> {
-    self.run_file(move |file, url| file.sync_all().map_err(|e| io_err(e, &url, Op::Mut)))
-  }
-  fn lock(&self) -> BoxFuture<'_, FsResult<()>> {
-    self.lock_async(true)
-  }
-  fn lock_shared(&self) -> BoxFuture<'_, FsResult<()>> {
-    self.lock_async(false)
-  }
-  fn try_lock(&self) -> BoxFuture<'_, FsResult<()>> {
-    Box::pin(std::future::ready(self.try_lock_sync(true)))
-  }
-  fn try_lock_shared(&self) -> BoxFuture<'_, FsResult<()>> {
-    Box::pin(std::future::ready(self.try_lock_sync(false)))
+  fwd_local_handle! {
+    truncate(&self, len: u64) -> () => self.run_with(self.get_file_for(self.can_write, "writing"), move |file, url| file.set_len(len).map_err(|e| io_err(e, &url, Op::Mut)));
+    stat(&self) -> Stats => self.run_file(move |file, url| file.metadata().map(|m| std_to_stats(&m)).map_err(|e| io_err(e, &url, Op::Read)));
+    sync_data(&self) -> () => self.run_file(move |file, url| file.sync_data().map_err(|e| io_err(e, &url, Op::Mut)));
+    sync_all(&self) -> () => self.run_file(move |file, url| file.sync_all().map_err(|e| io_err(e, &url, Op::Mut)));
+    lock(&self) -> () => self.lock_async(true);
+    lock_shared(&self) -> () => self.lock_async(false);
+    try_lock(&self) -> () => Box::pin(std::future::ready(self.try_lock_sync(true)));
+    try_lock_shared(&self) -> () => Box::pin(std::future::ready(self.try_lock_sync(false)));
   }
   fn unlock(&self) -> BoxFuture<'_, FsResult<()>> {
     let res = self.get_file().and_then(|file| {
@@ -1144,15 +1135,9 @@ impl LocalWalkState {
       WalkRoot::Uninit { .. } => Ok(None),
     }
   }
-  fn finish_dir(&mut self, fs_path: PathBuf, url: Option<Url>, canon: Option<Url>, rel: String, meta: (usize, bool, bool), stat: Option<Stats>) -> FsResult<Option<WalkEntry>> {
-    let (depth, descend, yield_dir) = meta;
-    let entry =
-      yield_dir.then(|| Ok(WalkEntry { url: url.map_or_else(|| join_rel_url(&self.root_url, &rel), Ok)?, relative_path: rel.clone(), entry_type: EntryType::Directory, depth, stat })).transpose()?;
-    Ok(self.core.finish_dir(descend.then_some(fs_path), entry, canon, rel, depth))
-  }
   fn init(&mut self) -> FsResult<bool> {
     if !self.core.permits_read(&self.root_url) {
-      return Err(denied(&self.root_url, &format!("policy denied walk() for {}", self.root_url)));
+      return Err(denied(&self.root_url, format!("policy denied walk() for {}", self.root_url)));
     }
     if self.core.opts.max_depth == Some(0) {
       return Ok(false);
@@ -1284,7 +1269,8 @@ impl LocalWalkState {
             let st = if need_stat { self.stat_entry_opt(&child_fs_path, false)? } else { None };
             let descend = p.descend && !self.core.crosses_fs(st.as_ref().and_then(|s| s.dev));
             let stat = self.core.opts.stat.then_some(st).flatten();
-            self.finish_dir(child_fs_path, checked_url, canon_child, rel, (p.depth, descend, p.can_yield), stat)?
+            let entry_url = p.can_yield.then(|| checked_url.map_or_else(|| join_rel_url(&self.root_url, &rel), Ok)).transpose()?;
+            self.core.finish_dir_opt(descend.then_some(child_fs_path), entry_url, canon_child, rel, p.depth, stat)
           } else if p.is_sym {
             let sym_url = checked_url.map_or_else(|| join_rel_url(&self.root_url, &rel), Ok)?;
             let (canon, et, target_fs_path, st) = match self.resolve_symlink_entry(&child_fs_path, &sym_url) {

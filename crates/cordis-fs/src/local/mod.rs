@@ -29,8 +29,9 @@ mod confinement;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod confine {
   pub use super::confinement::{
-    ConfineError, canonicalize_confined, canonicalize_under_canon_root, ensure_parent, has_traversal_or_abs, non_empty_parent, normalize_confined_rel_path, parent_dir_or_dot, read_bounded_bytes,
-    read_bounded_bytes_async, read_bounded_string, read_bounded_string_async, read_bounded_string_display, read_bounded_string_in_dir, read_bounded_string_nofollow, resolve_relative_path,
+    ConfineError, canonicalize_best_effort, canonicalize_confined, canonicalize_under_canon_root, ensure_parent, has_traversal_or_abs, non_empty_parent, normalize_confined_rel_path,
+    parent_dir_or_dot, read_bounded_bytes, read_bounded_bytes_async, read_bounded_string, read_bounded_string_async, read_bounded_string_display, read_bounded_string_in_dir,
+    read_bounded_string_nofollow, resolve_relative_path, write_file_atomic_nofollow,
   };
 }
 #[cfg(not(target_arch = "wasm32"))]

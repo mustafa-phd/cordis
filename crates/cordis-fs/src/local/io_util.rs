@@ -1,4 +1,5 @@
 pub(super) use super::safe_open_prim::{has_trailing_separator, is_eloop};
+pub(super) use crate::error::{denied, inv_path as inv};
 use crate::{
   EntryType, FsError, FsErrorCode, FsResult, Stats,
   error::{ensure, fserr},
@@ -68,17 +69,11 @@ pub(super) fn io_err(err: io::Error, url: &Url, op: Op) -> FsError {
 pub(super) fn is_escape_err(e: &io::Error) -> bool {
   e.kind() == ErrorKind::CrossesDevices || is_eloop(e) || (e.kind() == ErrorKind::PermissionDenied && e.raw_os_error().is_none()) || (cfg!(windows) && e.kind() == ErrorKind::InvalidInput)
 }
-pub(super) fn denied(u: &Url, msg: &str) -> FsError {
-  fserr(FsErrorCode::InterceptDenied, u, msg)
-}
 pub(super) fn not_dir(u: &Url) -> FsError {
   fserr(FsErrorCode::NotADirectory, u, "expected dir")
 }
 pub(super) fn is_dir_err(u: &Url) -> FsError {
   fserr(FsErrorCode::IsADirectory, u, "is a directory")
-}
-pub(super) fn inv(u: &Url, msg: &str) -> FsError {
-  fserr(FsErrorCode::InvalidPath, u, msg)
 }
 pub(super) fn mismatch(u: &Url, exp: &str, found: &str) -> FsError {
   fserr(FsErrorCode::VersionMismatch, u, format!("version mismatch: expected {exp:?}, found {found}"))
@@ -301,7 +296,7 @@ pub(super) fn cap_meta(dir: &CapDir, rel: &Path, follow: bool) -> io::Result<Cap
 
 pub(super) fn ms_to_system_time(ms: i64, url: &Url) -> FsResult<SystemTime> {
   let dur = std::time::Duration::from_millis(ms.unsigned_abs());
-  (if ms >= 0 { UNIX_EPOCH.checked_add(dur) } else { UNIX_EPOCH.checked_sub(dur) }).ok_or_else(|| inv(url, &format!("timestamp out of range: {ms}")))
+  (if ms >= 0 { UNIX_EPOCH.checked_add(dur) } else { UNIX_EPOCH.checked_sub(dur) }).ok_or_else(|| inv(url, format!("timestamp out of range: {ms}")))
 }
 
 pub(super) fn dev_ino_of(meta: &Metadata) -> (u64, u64) {

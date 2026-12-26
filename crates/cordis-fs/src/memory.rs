@@ -778,6 +778,11 @@ impl MemoryFileHandle {
     Ok(out)
   }
 }
+macro_rules! fwd_mem_handle {
+  ($($name:ident(&$this:ident $(, $a:ident: $t:ty)*) -> $ret:ty => $body:expr;)*) => {
+    $(fn $name(&$this $(, $a: $t)*) -> BoxFuture<'_, FsResult<$ret>> { $body })*
+  };
+}
 impl FileHandle for MemoryFileHandle {
   fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'_, FsResult<Vec<u8>>> {
     ready_fut((|| {
@@ -815,32 +820,16 @@ impl FileHandle for MemoryFileHandle {
       Ok(n)
     }))
   }
-  fn truncate(&self, len: u64) -> BoxFuture<'_, FsResult<()>> {
-    ready_fut(self.mutate_node(|g| truncate_node(g, len, self.max_file_bytes, &self.url)))
-  }
-  fn stat(&self) -> BoxFuture<'_, FsResult<Stats>> {
-    ready_fut(self.check_open().map(|()| read(&self.node).stats()))
-  }
-  fn sync_data(&self) -> BoxFuture<'_, FsResult<()>> {
-    ready_fut(self.check_open())
-  }
-  fn sync_all(&self) -> BoxFuture<'_, FsResult<()>> {
-    ready_fut(self.check_open())
-  }
-  fn lock(&self) -> BoxFuture<'_, FsResult<()>> {
-    Box::pin(MemoryLockFuture { handle: self, exclusive: true, waiter_id: None })
-  }
-  fn lock_shared(&self) -> BoxFuture<'_, FsResult<()>> {
-    Box::pin(MemoryLockFuture { handle: self, exclusive: false, waiter_id: None })
-  }
-  fn try_lock(&self) -> BoxFuture<'_, FsResult<()>> {
-    ready_fut(self.try_lock_impl(true))
-  }
-  fn try_lock_shared(&self) -> BoxFuture<'_, FsResult<()>> {
-    ready_fut(self.try_lock_impl(false))
-  }
-  fn unlock(&self) -> BoxFuture<'_, FsResult<()>> {
-    ready_fut(self.check_open().map(|()| self.release_lock(false)))
+  fwd_mem_handle! {
+    truncate(&self, len: u64) -> () => ready_fut(self.mutate_node(|g| truncate_node(g, len, self.max_file_bytes, &self.url)));
+    stat(&self) -> Stats => ready_fut(self.check_open().map(|()| read(&self.node).stats()));
+    sync_data(&self) -> () => ready_fut(self.check_open());
+    sync_all(&self) -> () => ready_fut(self.check_open());
+    lock(&self) -> () => Box::pin(MemoryLockFuture { handle: self, exclusive: true, waiter_id: None });
+    lock_shared(&self) -> () => Box::pin(MemoryLockFuture { handle: self, exclusive: false, waiter_id: None });
+    try_lock(&self) -> () => ready_fut(self.try_lock_impl(true));
+    try_lock_shared(&self) -> () => ready_fut(self.try_lock_impl(false));
+    unlock(&self) -> () => ready_fut(self.check_open().map(|()| self.release_lock(false)));
   }
   fn close(&self) -> BoxFuture<'_, FsResult<()>> {
     self.closed.store(true, Ordering::Release);

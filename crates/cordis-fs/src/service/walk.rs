@@ -177,13 +177,20 @@ impl<D> WalkCore<D> {
     entry
   }
   #[inline]
+  pub(crate) fn finish_dir_opt(&mut self, dir: Option<D>, url: Option<Url>, canon: Option<Url>, rel: String, depth: usize, stat: Option<Stats>) -> Option<WalkEntry> {
+    if dir.is_none() {
+      return url.map(|url| WalkEntry { url, relative_path: rel, entry_type: EntryType::Directory, depth, stat });
+    }
+    let entry = url.map(|url| WalkEntry { url, relative_path: rel.clone(), entry_type: EntryType::Directory, depth, stat });
+    self.finish_dir(dir, entry, canon, rel, depth)
+  }
+  #[inline]
   pub(crate) fn finish_symlink(&mut self, plan: &EntryPlan, sym: ResolvedSym<D>) -> Option<WalkEntry> {
     let ResolvedSym { url, rel, canon, entry_type, dir, stat, dev } = sym;
     if entry_type == EntryType::Directory {
       let c = (!self.is_excluded(&rel, true)).then(|| self.visit_canon(canon)).flatten()?;
       let descend = plan.descend && !self.crosses_fs(dev);
-      let entry = plan.can_yield_dir.then(|| WalkEntry { url, relative_path: rel.clone(), entry_type: EntryType::Directory, depth: plan.depth, stat });
-      self.finish_dir(descend.then_some(dir), entry, Some(c), rel, plan.depth)
+      self.finish_dir_opt(descend.then_some(dir), plan.can_yield_dir.then_some(url), Some(c), rel, plan.depth, stat)
     } else {
       plan.can_yield.then_some(WalkEntry { url, relative_path: rel, entry_type, depth: plan.depth, stat })
     }
@@ -234,15 +241,6 @@ struct WalkState {
   init_root: Option<Url>,
 }
 impl WalkState {
-  fn finish_dir(&mut self, url: Url, canon: Option<Url>, rel: String, meta: (usize, bool, bool), stat: Option<Stats>) -> Option<WalkEntry> {
-    let (depth, descend, yield_dir) = meta;
-    if !descend {
-      return yield_dir.then_some(WalkEntry { url, relative_path: rel, entry_type: EntryType::Directory, depth, stat });
-    }
-    let (mut du, entry) = if yield_dir { (url.clone(), Some(WalkEntry { url, relative_path: rel.clone(), entry_type: EntryType::Directory, depth, stat })) } else { (url, None) };
-    ensure_trailing_slash(&mut du);
-    self.core.finish_dir(Some(du), entry, canon, rel, depth)
-  }
   async fn init_walk(&mut self, root_url: Url) -> FsResult<bool> {
     self.fs.check_policy(&root_url, FsPermissionSet::READ, "walk")?;
     if self.core.opts.max_depth == Some(0) {
@@ -310,7 +308,21 @@ impl WalkState {
             let st = if need_stat { self.lstat_opt(&url).await? } else { None };
             let descend = p.descend && !self.core.crosses_fs(st.as_ref().and_then(|s| s.dev));
             let stat = self.core.opts.stat.then_some(st).flatten();
-            self.finish_dir(url, canon_child, rel, (p.depth, descend, p.can_yield), stat)
+            let (du, eu) = match (descend, p.can_yield) {
+              (true, true) => {
+                let mut d = url.clone();
+                ensure_trailing_slash(&mut d);
+                (Some(d), Some(url))
+              }
+              (true, false) => {
+                let mut d = url;
+                ensure_trailing_slash(&mut d);
+                (Some(d), None)
+              }
+              (false, true) => (None, Some(url)),
+              (false, false) => (None, None),
+            };
+            self.core.finish_dir_opt(du, eu, canon_child, rel, p.depth, stat)
           } else if p.is_sym {
             let canon = match self.fs.realpath(&url).await {
               Ok(c) if self.core.permits_read(&c) => c,

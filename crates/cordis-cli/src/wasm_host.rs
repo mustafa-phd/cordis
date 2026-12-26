@@ -62,7 +62,7 @@ priv_structs! {
   struct PluginCeilingAcc { inject: HashSet<String>, events: HashSet<String>, outbound_hosts: HashSet<String>, env: HashSet<String>, kv_stores: HashSet<String>, variables: HashSet<String>, provides: HashSet<String> }
 }
 priv_enums! {
-  #[derive(Clone)] pub(crate) enum SidecarSignature { Unsigned, Embedded, Detached(PathBuf) }
+  #[derive(Clone)] enum SidecarSignature { Unsigned, Embedded, Detached(PathBuf) }
   #[derive(Clone, Copy)] enum F { Str, Bool, AnyObj, StrArr, StrOrArr, Inject, Enum(&'static [&'static str]) }
   #[derive(serde::Deserialize)] #[serde(untagged)] enum StringOrVec { One(String), Many(Vec<String>) }
   #[derive(serde::Deserialize)] #[serde(untagged)] enum InjectMapVal { Bool(bool), Null, Other(serde::de::IgnoredAny) }
@@ -138,7 +138,7 @@ fn find_confined_detached_signature(wasm_path: &Path, base_dir: Option<&Path>) -
     Err(e) => Err(format!("failed to open detached wasm signature {}: {e}", display.display())),
   }
 }
-pub(crate) fn detect_sidecar_signature(wasm_path: &Path, base_dir: Option<&Path>, sidecar: &WasmPluginManifest) -> Result<SidecarSignature, String> {
+fn detect_sidecar_signature(wasm_path: &Path, base_dir: Option<&Path>, sidecar: &WasmPluginManifest) -> Result<SidecarSignature, String> {
   if sidecar.signature.is_some() { Ok(SidecarSignature::Embedded) } else { Ok(find_confined_detached_signature(wasm_path, base_dir)?.map_or(SidecarSignature::Unsigned, SidecarSignature::Detached)) }
 }
 #[cfg(feature = "hmr")]
@@ -616,10 +616,10 @@ fn parse_field_schema(v: &ConfigValue) -> Result<WasmConfigFieldSchema, String> 
   match v {
     ConfigValue::String(s) => Ok(WasmConfigFieldSchema::optional(parse_ty(s)?)),
     ConfigValue::Object(o) => {
-      let f: FieldObj = crate::config::deserialize_config_value(v, false, false).map_err(|e| format!("config_schema field: {e}"))?;
-      let _ = f.default;
-      let mut s = if f.required { WasmConfigFieldSchema::required(parse_ty(&f.r#type)?) } else { WasmConfigFieldSchema::optional(parse_ty(&f.r#type)?) };
-      (s.secret, s.default) = (f.secret, o.get("default").cloned());
+      let FieldObj { r#type, required, secret, default } = crate::config::deserialize_config_value(v, false, false).map_err(|e| format!("config_schema field: {e}"))?;
+      let _ = default;
+      let mut s = if required { WasmConfigFieldSchema::required(parse_ty(&r#type)?) } else { WasmConfigFieldSchema::optional(parse_ty(&r#type)?) };
+      (s.secret, s.default) = (secret, o.get("default").cloned());
       Ok(s)
     }
     _ => Err("expected type string or field schema object".into()),
@@ -637,10 +637,12 @@ fn parse_config_schema(v: &ConfigValue) -> Result<WasmConfigSchema, String> {
     }
   } else {
     for (k, entry) in obj {
-      match entry {
-        ConfigValue::Bool(b) if k == "strict" => schema.strict = *b,
-        ConfigValue::Bool(_) => return Err(format!("config_schema field `{k}`: expected type string or field schema object")),
-        other => _ = schema.fields.insert(k.clone(), parse_field_schema(other).map_err(|e| format!("config_schema field `{k}`: {e}"))?),
+      if let ConfigValue::Bool(b) = entry
+        && k == "strict"
+      {
+        schema.strict = *b;
+      } else {
+        schema.fields.insert(k.clone(), parse_field_schema(entry).map_err(|e| format!("config_schema field `{k}`: {e}"))?);
       }
     }
   }

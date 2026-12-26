@@ -48,8 +48,8 @@ pub_structs! {
   #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] pub struct InterpolateEnvResponse { value: ConfigValue, issues: Vec<InterpolationIssue> }
   pub struct ResolvedConfig { value: ConfigValue, mode: String, file_origins: OriginMap, env_origins: OriginMap }
 }
+use crate::yaml::EntryPath as DeclPos;
 priv_enums! {
-  #[derive(Clone)] enum DeclPos { Top(usize), Nested(Vec<usize>) }
   #[derive(Clone, Copy)] enum PathSegRef<'a> { Key(&'a str), Index(usize) }
 }
 priv_structs! {
@@ -60,29 +60,17 @@ priv_structs! {
   #[derive(Clone, Copy)] struct SetNestedOpts { into_config: bool, lowercase_new: bool, allow_array_index: bool }
   pub(crate) struct EnvOverrideOptions<'a> { pub(crate) sources: Option<&'a BTreeMap<String, EnvValueSource>>, pub(crate) prefix: Option<&'a str>, pub(crate) separator: &'a str, pub(crate) cli_overrides: &'a [(String, String)] }
 }
-impl DeclPos {
-  fn from_slice(s: &[usize]) -> Self {
-    if s.len() == 1 { Self::Top(s[0]) } else { Self::Nested(s.to_vec()) }
-  }
-  #[inline]
-  fn as_slice(&self) -> &[usize] {
-    match self {
-      Self::Top(i) => std::slice::from_ref(i),
-      Self::Nested(v) => v.as_slice(),
+fn decl_pos_to_path_segments(pos: &DeclPos, prefix: &[PathSegment]) -> Vec<PathSegment> {
+  let s = pos.as_slice();
+  let mut out = Vec::with_capacity(prefix.len() + s.len() * 2);
+  out.extend_from_slice(prefix);
+  for (idx, &i) in s.iter().enumerate() {
+    if idx > 0 {
+      out.push(PathSegment::Key("config".to_owned()));
     }
+    out.push(PathSegment::Index(i));
   }
-  fn to_path_segments(&self, prefix: &[PathSegment]) -> Vec<PathSegment> {
-    let s = self.as_slice();
-    let mut out = Vec::with_capacity(prefix.len() + s.len() * 2);
-    out.extend_from_slice(prefix);
-    for (idx, &i) in s.iter().enumerate() {
-      if idx > 0 {
-        out.push(PathSegment::Key("config".to_owned()));
-      }
-      out.push(PathSegment::Index(i));
-    }
-    out
-  }
+  out
 }
 pub fn normalize_config_keys(v: &ConfigValue) -> ConfigValue {
   match v {
@@ -396,7 +384,7 @@ fn bind_prefixed_env_core<'a>(
     let opts = SetNestedOpts { into_config: into_cfg, lowercase_new: true, allow_array_index: false };
     if let Some((sources, root_prefix, env_origins)) = origin_ctx.as_mut() {
       if let Some(keys) = set_nested_value(decl, &segs[1..], coerce_env_scalar(raw_val), opts, None, None) {
-        let mut pos_path = decl_pos.to_path_segments(root_prefix);
+        let mut pos_path = decl_pos_to_path_segments(decl_pos, root_prefix);
         pos_path.reserve(keys.len());
         pos_path.extend(keys.into_iter().map(PathSegment::Key));
         let src = sources.get(env_var).map_or_else(|| "process.env".to_owned(), format_env_source);
@@ -711,7 +699,7 @@ fn apply_cli_overrides_to_items(
     };
     let Some(target) = resolve_items_idx_path_mut(items, decl_pos.as_slice()) else { continue };
     let decl_id = target.spec_id().unwrap_or(segs[0]).to_owned();
-    let base_pos_owned = origins.is_some().then(|| decl_pos.to_path_segments(&[]));
+    let base_pos_owned = origins.is_some().then(|| decl_pos_to_path_segments(decl_pos, &[]));
     let track = origins.as_mut().and_then(|(fo, eo)| base_pos_owned.as_deref().map(|bp| OriginTrack { base_pos: bp, source: "cli", file_origins: fo, env_origins: eo }));
     let into_cfg = !is_reserved_or_existing_field(target, segs[1]);
     let opts = SetNestedOpts { into_config: into_cfg, lowercase_new: false, allow_array_index: true };

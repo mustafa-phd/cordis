@@ -193,18 +193,13 @@ pub fn is_sensitive_key(key: &str) -> bool {
 }
 pub(crate) fn validate_rel_path(raw: &str, field: &str) -> Result<(), EnvError> {
   let b = raw.as_bytes();
-  let err = if b.contains(&0) {
-    "must not contain NUL bytes"
-  } else if b.contains(&b'\\') {
-    "must not contain backslashes"
-  } else if raw.starts_with('/') || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') {
-    "must be a relative path"
-  } else if raw.split('/').any(|s| s == "..") {
-    "must not contain '..' components"
-  } else {
-    return Ok(());
-  };
-  Err(EnvError::Config(format!("{field} {err}")))
+  let checks: [(bool, &str); 4] = [
+    (b.contains(&0), "must not contain NUL bytes"),
+    (b.contains(&b'\\'), "must not contain backslashes"),
+    (raw.starts_with('/') || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'), "must be a relative path"),
+    (raw.split('/').any(|s| s == ".."), "must not contain '..' components"),
+  ];
+  checks.into_iter().find_map(|(bad, msg)| bad.then(|| Err(EnvError::Config(format!("{field} {msg}"))))).unwrap_or(Ok(()))
 }
 pub fn try_resolve_env_files(config: &EnvConfig, process_env: &BTreeMap<String, String>) -> Result<Vec<String>, EnvError> {
   let prefix = match config.env_dir.as_deref().map(str::trim).filter(|r| !matches!(*r, "" | "." | "./")) {

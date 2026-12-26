@@ -103,12 +103,21 @@ impl WasmHmr {
   pub fn new(ctx: Context, loader: WasmPluginLoader, config: HmrConfig) -> Self {
     let (events_tx, _) = broadcast::channel(config.channel_capacity.max(1));
     let (plugins, reload_lock, next_seq, watches, debounce) = (Mutex::new(HashMap::new()), AsyncMutex::new(()), AtomicU64::new(0), Mutex::new(Vec::new()), Mutex::new(None));
-    #[cfg(feature = "template")]
-    let (template_caches, template_registry_unsubs) = (Mutex::new(HashMap::new()), Mutex::new(HashMap::new()));
-    #[cfg(feature = "template")]
-    let inner = Inner { ctx, loader, config, plugins, reload_lock, events_tx, next_seq, watches, template_caches, template_registry_unsubs, debounce };
-    #[cfg(not(feature = "template"))]
-    let inner = Inner { ctx, loader, config, plugins, reload_lock, events_tx, next_seq, watches, debounce };
+    let inner = Inner {
+      ctx,
+      loader,
+      config,
+      plugins,
+      reload_lock,
+      events_tx,
+      next_seq,
+      watches,
+      #[cfg(feature = "template")]
+      template_caches: Mutex::new(HashMap::new()),
+      #[cfg(feature = "template")]
+      template_registry_unsubs: Mutex::new(HashMap::new()),
+      debounce,
+    };
     Self { inner: Arc::new(inner) }
   }
   fns! {
@@ -133,12 +142,18 @@ impl WasmHmr {
     let existing_key = lock(&self.inner.plugins).get_key_value(p).map(|(k, _)| k.clone());
     let key = existing_key.unwrap_or_else(|| Self::canon(p));
     let (digest, sig_digest, manifest_digest) = (Self::hash_bounded_file(&key, limits.max_wasm_module_bytes).unwrap_or(Blake3Hash::ZERO), Self::hash_sidecar(&key), Self::hash_manifest_sidecar(&key));
-    #[cfg(feature = "builder")]
-    let source_component_id = component.id();
-    #[cfg(feature = "builder")]
-    let entry = Entry { component, source_component_id, generation: 1, manifest: Arc::new(manifest), observer, digest, sig_digest, manifest_digest, reload_context };
-    #[cfg(not(feature = "builder"))]
-    let entry = Entry { component, generation: 1, manifest: Arc::new(manifest), observer, digest, sig_digest, manifest_digest, reload_context };
+    let entry = Entry {
+      #[cfg(feature = "builder")]
+      source_component_id: component.id(),
+      component,
+      generation: 1,
+      manifest: Arc::new(manifest),
+      observer,
+      digest,
+      sig_digest,
+      manifest_digest,
+      reload_context,
+    };
     lock(&self.inner.plugins).insert(key.clone(), entry);
     Ok(key)
   }
@@ -508,26 +523,7 @@ impl WasmHmr {
     path.components().filter(|c| !matches!(c, std::path::Component::CurDir)).collect()
   }
   fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-      return Some(Self::normalize_watch_path(&canon));
-    }
-    let normalized = Self::normalize_watch_path(path);
-    let (mut missing, mut cur) = (Vec::new(), normalized.as_path());
-    while let Some(parent) = cur.parent() {
-      if std::fs::symlink_metadata(cur).is_ok_and(|m| m.file_type().is_symlink()) {
-        return None;
-      }
-      if parent == cur || parent.as_os_str().is_empty() {
-        break;
-      }
-      missing.push(cur.file_name()?);
-      if let Ok(mut canon) = std::fs::canonicalize(parent) {
-        missing.into_iter().rev().for_each(|comp| canon.push(comp));
-        return Some(Self::normalize_watch_path(&canon));
-      }
-      cur = parent;
-    }
-    None
+    cordis_fs::canonicalize_best_effort(path)
   }
   fn is_dir_recovery_kind(kind: cordis_fs::WatchEventKind) -> bool {
     matches!(kind, cordis_fs::WatchEventKind::CreateDir | cordis_fs::WatchEventKind::RemoveDir | cordis_fs::WatchEventKind::Any)
