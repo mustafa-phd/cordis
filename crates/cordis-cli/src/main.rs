@@ -1,11 +1,9 @@
 #![forbid(unsafe_code)]
-
 #[cfg(not(target_arch = "wasm32"))]
 mod app {
   use cordis_cli::*;
   use std::io::Write;
   use std::path::{Path, PathBuf};
-
   fn die(cmd: &str, err: impl std::fmt::Display, use_color: bool) -> ! {
     let p = if cmd.is_empty() { String::new() } else { format!(" {cmd}") };
     if use_color {
@@ -62,14 +60,14 @@ mod app {
       .into_iter()
       .fold(s.replacen("OK:", "\x1b[32mOK:\x1b[0m", 1), |acc, (k, v)| acc.replace(k, v))
   }
-  #[cfg(not(feature = "json"))]
   fn reject_json(cmd: &str, json: bool, color_err: bool) {
+    #[cfg(not(feature = "json"))]
     if json {
       die(cmd, format!("`cordis {cmd} --json` requires the `json` feature"), color_err);
     }
+    #[cfg(feature = "json")]
+    let _ = (cmd, json, color_err);
   }
-  #[cfg(feature = "json")]
-  fn reject_json(_cmd: &str, _json: bool, _color_err: bool) {}
   fn emit_report<T: serde::Serialize>(cmd: &str, json: bool, v: &T, fmt: impl FnOnce(&T) -> String, to_err: bool, color_out: bool, color_err: bool) {
     #[cfg(feature = "json")]
     if json {
@@ -102,10 +100,7 @@ mod app {
     run_async(
       async move {
         let mut signals = ShutdownSignals::new().unwrap_or_else(|e| die(cmd, format!("register shutdown signals: {e}"), c_err));
-        f(Box::pin(async move {
-          let _ = signals.recv().await;
-        }))
-        .await
+        f(Box::pin(async move { _ = signals.recv().await })).await
       },
       c_err,
     )
@@ -119,19 +114,17 @@ mod app {
     apply_quiet(&mut cfg, quiet);
     exit_if(run_async(run_in_process_with_boot_options(cfg, None, extra_trust_keys), c_err).unwrap_or_else(|e| die(cmd, format_startup_error("cordis error", &e, Some(&cp)), c_err)));
   }
-
   pub fn run() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.len() >= 2 && raw_args[0] == WORKER_IPC_FLAG {
       let c_err = ColorChoice::Auto.should_color_stderr();
-      match run_async(run_supervised_worker(&PathBuf::from(&raw_args[1])), c_err) {
-        Ok(c) => return exit_if(c),
+      return match run_async(run_supervised_worker(&PathBuf::from(&raw_args[1])), c_err) {
+        Ok(c) => exit_if(c),
         Err(e) => die("worker", format_startup_error("cordis worker error", &e, None), c_err),
-      }
+      };
     }
     let (globals, args) = extract_global_options(&raw_args).unwrap_or_else(|e| fail_cli(e, ColorChoice::Auto.should_color_stderr()));
-    let (quiet, out_opts) = (globals.quiet, globals.output_options());
-    let (c_out, c_err) = (globals.color.should_color_stdout(), globals.color.should_color_stderr());
+    let (quiet, out_opts, c_out, c_err) = (globals.quiet, globals.output_options(), globals.color.should_color_stdout(), globals.color.should_color_stderr());
     if let Some(d) = globals.cwd
       && let Err(e) = std::env::set_current_dir(&d)
     {
@@ -209,23 +202,7 @@ mod app {
         };
         if o.watch && o.run {
           let config = mk_cfg(&o, true);
-          launch_dev(
-            "build",
-            DevOptions {
-              config,
-              build: o.build,
-              plugins: o.plugins,
-              skip_build: false,
-              debounce_ms: DEFAULT_DEV_DEBOUNCE_MS,
-              hmr_port: DEFAULT_DEV_HMR_PORT,
-              hmr_port_explicit: false,
-              no_hmr: false,
-              env: o.env,
-            },
-            &env,
-            out_opts,
-            c_err,
-          );
+          launch_dev("build", DevOptions { config, build: o.build, plugins: o.plugins, env: o.env, ..DevOptions::default() }, &env, out_opts, c_err);
         } else {
           let exec = BuildExec { cli_env: Some(&env), output: out_opts, ..Default::default() };
           let code = if o.watch {
@@ -263,7 +240,6 @@ mod app {
     }
   }
 }
-
 fn main() {
   #[cfg(not(target_arch = "wasm32"))]
   app::run();

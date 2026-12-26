@@ -21,7 +21,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use url::Url;
-
 pub_structs! {
   #[derive(Debug, Clone, PartialEq, Eq)] pub struct DeclarativeWasiHttpRoute { method: String, path: String, max_body_bytes: usize }
   #[derive(Clone)] pub struct WasmDeclReloadContext { decl: ConfigValue, preloaded_manifest: Option<WasmPluginManifest>, decl_inject: Inject, base_dir: Option<PathBuf>, http_routes: Vec<DeclarativeWasiHttpRoute>, cli_inject: Arc<[String]> }
@@ -201,7 +200,6 @@ fn template_service_config_schema() -> &'static SchemaType {
   });
   &SCHEMA
 }
-
 pub fn builtin_config_schema(service: Option<&str>) -> Result<(&'static SchemaType, &'static str, &'static str), String> {
   let s = builtin_schemas();
   match service {
@@ -597,7 +595,6 @@ pub fn resolve_worker_wasm_capabilities(
   let ceilings = per_plugin.into_iter().map(|(plugin, acc)| Ok((plugin, acc.into_capability_set(&env_allow)?))).collect::<Result<HashMap<_, _>, String>>()?;
   Ok(cordis_package_wasm::WasmCapabilityCeilingPolicy::per_plugin(ceilings))
 }
-
 fn obj_table(mut b: ObjectBuilder, fields: &[(&str, F)]) -> ObjectBuilder {
   for &(spec, ty) in fields {
     if spec.contains(':') {
@@ -617,7 +614,6 @@ fn obj_table(mut b: ObjectBuilder, fields: &[(&str, F)]) -> ObjectBuilder {
   }
   b
 }
-
 fn builtin_schemas() -> &'static [SchemaType; 2] {
   static SCHEMAS: LazyLock<[SchemaType; 2]> = LazyLock::new(|| {
     let arr_of = |t: SchemaType| SchemaType::array(t).build();
@@ -666,23 +662,18 @@ fn builtin_schemas() -> &'static [SchemaType; 2] {
   });
   &SCHEMAS
 }
-
 fn herr(c: &'static str, m: impl std::fmt::Display) -> (&'static str, String) {
   (c, m.to_string())
 }
-
 pub(crate) fn decl_name(decl: &ConfigValue) -> &str {
   decl.get("name").and_then(ConfigValue::as_str).unwrap_or("")
 }
-
 pub(crate) fn cerr(m: impl std::fmt::Display) -> CoreError {
   CoreError::custom(m.to_string())
 }
-
 fn merr(s: &str, m: impl std::fmt::Display) -> CoreError {
   CoreError::custom(format!("invalid wasm manifest for `{s}`: {m}"))
 }
-
 fn parse_field_schema(v: &ConfigValue) -> Result<WasmConfigFieldSchema, String> {
   #[derive(Deserialize)]
   #[serde(deny_unknown_fields)]
@@ -708,7 +699,6 @@ fn parse_field_schema(v: &ConfigValue) -> Result<WasmConfigFieldSchema, String> 
     _ => Err("expected type string or field schema object".into()),
   }
 }
-
 fn parse_config_schema(v: &ConfigValue) -> Result<WasmConfigSchema, String> {
   let obj = v.as_object_ref().ok_or_else(|| "config_schema must be an object".to_owned())?;
   let mut schema = WasmConfigSchema::new();
@@ -730,7 +720,6 @@ fn parse_config_schema(v: &ConfigValue) -> Result<WasmConfigSchema, String> {
   }
   Ok(schema)
 }
-
 fn resolve_decl_wasm_manifest_with_sidecar(decl: &ConfigValue, sidecar: Option<(PathBuf, WasmPluginManifest)>, sig: SidecarSignature) -> Result<WasmPluginManifest, CoreError> {
   let spec = decl_name(decl);
   let logical = decl.spec_id().map(str::trim).filter(|s| !s.is_empty()).map(String::from).unwrap_or_else(|| {
@@ -813,7 +802,6 @@ fn resolve_decl_wasm_manifest_with_sidecar(decl: &ConfigValue, sidecar: Option<(
   m.validate().map_err(|e| merr(spec, e))?;
   Ok(m)
 }
-
 fn convert_config_value(val: &ConfigValue, depth: usize) -> Result<WireConfigValue, CoreError> {
   ensure(!(depth > cordis_package_wasm::wire::config::MAX_CONFIG_DECODE_DEPTH), || CoreError::custom("WASM config exceeds depth limit"))?;
   match val {
@@ -826,7 +814,6 @@ fn convert_config_value(val: &ConfigValue, depth: usize) -> Result<WireConfigVal
     ConfigValue::Object(entries) => Ok(WireConfigValue::Object(entries.iter().map(|(k, v)| Ok::<_, CoreError>((k.clone(), convert_config_value(v, depth + 1)?))).collect::<Result<_, _>>()?)),
   }
 }
-
 fn ensure_confined(path: &Path, base: &Path, label: &str) -> Result<PathBuf, String> {
   canonicalize_confined(base, path, false).map_err(|e| match e {
     ConfineError::BaseIo(io) => format!("canonicalize {}: {io}", base.display()),
@@ -834,7 +821,6 @@ fn ensure_confined(path: &Path, base: &Path, label: &str) -> Result<PathBuf, Str
     ConfineError::Escapes => format!("`{label}` escapes {}", base.display()),
   })
 }
-
 fn resolve_confined_wasm_path(spec: &str, base_dir: Option<&Path>) -> Result<PathBuf, String> {
   let clean = normalize_wasm_specifier(spec);
   let Some(base) = base_dir else {
@@ -851,7 +837,6 @@ fn resolve_confined_wasm_path(spec: &str, base_dir: Option<&Path>) -> Result<Pat
   ensure(p.components().any(|c| matches!(c, Component::Normal(_))), || format!("wasm `{spec}` has no file component"))?;
   ensure_confined(&base.join(clean), base, spec)
 }
-
 struct WasmManifestResolveCtx<'a> {
   base_dir: Option<&'a Path>,
   loader: Option<&'a WasmPluginLoader>,
@@ -859,7 +844,6 @@ struct WasmManifestResolveCtx<'a> {
   verified_sidecar: Option<&'a WasmPluginManifest>,
   cli_inject: &'a [String],
 }
-
 fn resolve_wasm_manifest_with_sidecar_override(path: &Path, name: &str, decl: &ConfigValue, ctx: &WasmManifestResolveCtx<'_>) -> Result<WasmPluginManifest, (&'static str, String)> {
   let WasmManifestResolveCtx { base_dir, loader, preloaded, verified_sidecar, cli_inject } = *ctx;
   let disk_sidecar =
@@ -904,14 +888,12 @@ fn resolve_wasm_manifest_with_sidecar_override(path: &Path, name: &str, decl: &C
   }
   Ok(manifest)
 }
-
 pub(crate) fn validate_manifest_policy(loader: &WasmPluginLoader, manifest: &WasmPluginManifest) -> Result<cordis_package_wasm::WasmResourceLimits, cordis_package_wasm::WasmHostError> {
   let limits = loader.resolve_manifest_limits(manifest)?;
   loader.resolve_manifest_wasi_policy(manifest)?;
   loader.resolve_manifest_fs_root(manifest)?;
   Ok(limits)
 }
-
 pub(crate) fn prepare_wasm_decl_with_verified(
   decl: &ConfigValue, name: &str, base_dir: Option<&Path>, loader: Option<&WasmPluginLoader>, preloaded_manifests: &HashMap<String, WasmPluginManifest>,
   verified_manifests: &HashMap<PathBuf, WasmPluginManifest>, cli_inject: &[String],
@@ -926,11 +908,9 @@ pub(crate) fn prepare_wasm_decl_with_verified(
   let manifest = resolve_wasm_manifest_with_sidecar_override(&path, name, decl, &WasmManifestResolveCtx { base_dir, loader, preloaded, verified_sidecar: verified, cli_inject })?;
   Ok((path, manifest))
 }
-
 fn fserr(m: impl std::fmt::Display) -> CoreError {
   CoreError::custom(format!("invalid intercept.fs: {m}"))
 }
-
 fn norm_fs_dir(raw: &str) -> Result<Url, CoreError> {
   let t = raw.trim();
   ensure(!(t.is_empty()), || fserr("empty path"))?;
@@ -943,7 +923,6 @@ fn norm_fs_dir(raw: &str) -> Result<Url, CoreError> {
   }
   Ok(url)
 }
-
 fn deny_with_base(base: Option<Url>) -> FsIntercept {
   let mut d = FsIntercept::deny_all();
   if let Some(u) = base {
@@ -951,12 +930,10 @@ fn deny_with_base(base: Option<Url>) -> FsIntercept {
   }
   d
 }
-
 fn canonical_http_method(raw: &str) -> Option<&'static str> {
   const METHODS: &[&str] = &["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "ALL"];
   if raw == "*" { Some("ALL") } else { METHODS.iter().copied().find(|m| raw.eq_ignore_ascii_case(m)) }
 }
-
 pub fn parse_decl_wasi_http_routes(decl: &ConfigValue) -> Result<Vec<DeclarativeWasiHttpRoute>, CoreError> {
   fn get_routes(v: &ConfigValue) -> Option<&ConfigValue> {
     v.get("routes").or_else(|| v.get("http_routes")).or_else(|| v.get("httpRoutes"))
@@ -999,7 +976,6 @@ pub fn parse_decl_wasi_http_routes(decl: &ConfigValue) -> Result<Vec<Declarative
   }
   Ok(out)
 }
-
 pub(crate) fn wrap_component_with_wasi_http_routes(inner: CoreComponent, observer: WasmPluginObserver, routes: &[DeclarativeWasiHttpRoute]) -> Result<CoreComponent, CoreError> {
   if routes.is_empty() {
     return Ok(inner);
@@ -1052,7 +1028,6 @@ pub(crate) fn wrap_component_with_wasi_http_routes(inner: CoreComponent, observe
     )
   }
 }
-
 pub(crate) fn walk_config_objects<'a, E>(v: &'a ConfigValue, extra_keys: &[&str], visit: &mut impl FnMut(&'a ConfigValue, &'a cordis_spec::ConfigObject, bool) -> Result<(), E>) -> Result<(), E> {
   fn inner<'a, E>(
     v: &'a ConfigValue, extra_keys: &[&str], anc_disabled: bool, depth: usize, visit: &mut impl FnMut(&'a ConfigValue, &'a cordis_spec::ConfigObject, bool) -> Result<(), E>,
@@ -1081,7 +1056,6 @@ pub(crate) fn walk_config_objects<'a, E>(v: &'a ConfigValue, extra_keys: &[&str]
   }
   inner(v, extra_keys, false, 0, visit)
 }
-
 fn profile_rank(p: cordis_package_wasm::WasmResourceProfile) -> u8 {
   match p {
     cordis_package_wasm::WasmResourceProfile::Minimal => 0,
@@ -1089,9 +1063,7 @@ fn profile_rank(p: cordis_package_wasm::WasmResourceProfile) -> u8 {
     cordis_package_wasm::WasmResourceProfile::Polyglot => 2,
   }
 }
-
 type VerifiedSidecar = (PathBuf, WasmPluginManifest, Vec<u8>, WasmSignedEnvelope);
-
 fn load_verified_sidecar(
   cfg_dir: &Path, raw: &str, explicit_id: Option<&str>, preloaded: Option<&WasmPluginManifest>, trust_store: &cordis_package_wasm::TrustStore, max_wasm_bytes: usize,
 ) -> Result<Option<VerifiedSidecar>, String> {
@@ -1123,7 +1095,6 @@ fn load_verified_sidecar(
   let canon_wasm = std::fs::canonicalize(canon_dir.join(&rel_wasm)).unwrap_or_else(|_| canon_dir.join(&rel_wasm));
   Ok(Some((canon_wasm, sidecar, wasm_bytes, envelope)))
 }
-
 pub(crate) fn collect_verified_sidecars(
   wasm_plugins: &[String], wasm_manifests: &HashMap<String, WasmPluginManifest>, cfg_dir: &Path, effective_tree: &[ConfigValue], trust_store: Option<&cordis_package_wasm::TrustStore>,
   max_wasm_bytes: usize,
@@ -1156,7 +1127,6 @@ pub(crate) fn collect_verified_sidecars(
   }
   Ok(verified)
 }
-
 pub(crate) fn resolve_worker_wasm_profile(
   explicit: Option<cordis_package_wasm::WasmResourceProfile>, effective_tree: &[ConfigValue], wasm_manifests: &HashMap<String, WasmPluginManifest>,
   verified_sidecars: &[(Option<String>, WasmPluginManifest)],
@@ -1185,7 +1155,6 @@ pub(crate) fn resolve_worker_wasm_profile(
   }
   highest
 }
-
 pub(crate) fn build_cli_wasm_inserts(
   wasm_plugins: &[String], wasm_manifests: &[String], wasm_inject: &[String], wasm_preopened_dirs: &[cordis_package_wasm::WasmWasiPreopenDir], base_dir: &Path, cfg_dir: &Path,
 ) -> Result<(Vec<ConfigValue>, HashMap<String, WasmPluginManifest>), String> {
@@ -1303,7 +1272,6 @@ pub(crate) fn build_cli_wasm_inserts(
   }
   Ok((inserts, typed))
 }
-
 pub(crate) async fn spawn_wasm_inner_fiber(
   inner_ctx: &cordis_core::Context, decl: &ConfigValue, name: &str, group_path: &[String], decl_inject: Inject, wasm: &WasmSpawnerState,
 ) -> Result<cordis_core::Fiber, CoreError> {

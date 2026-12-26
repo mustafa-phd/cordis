@@ -1,5 +1,4 @@
 #![allow(unused_imports)]
-
 #[cfg(feature = "runtime")]
 use crate::common::{TestProject, assert_err_contains, cfg_val};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
@@ -35,22 +34,67 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
+fn ps(p: &Path) -> String {
+  p.to_string_lossy().into_owned()
+}
+fn wr(p: impl AsRef<Path>, s: impl AsRef<[u8]>) {
+  std::fs::write(p, s).unwrap();
+}
+fn md(p: impl AsRef<Path>) {
+  std::fs::create_dir_all(p).unwrap();
+}
+fn rd(p: impl AsRef<Path>) -> String {
+  std::fs::read_to_string(p).unwrap()
+}
+#[derive(Default)]
+struct MemReader(BTreeMap<String, String>);
+impl MemReader {
+  fn from_files(files: &[(&str, &str)]) -> Self {
+    let mut r = Self::default();
+    for (p, c) in files {
+      r.insert(*p, *c);
+    }
+    r
+  }
+  fn insert(&mut self, path: impl Into<String>, content: impl Into<String>) -> &mut Self {
+    let p = path.into();
+    self.0.insert(p.strip_prefix("./").unwrap_or(&p).to_string(), content.into());
+    self
+  }
+}
+impl FileReader for MemReader {
+  fn read_to_string(&self, path: &str) -> Result<String, EnvError> {
+    self.0.get(path.strip_prefix("./").unwrap_or(path)).cloned().ok_or_else(|| EnvError::NotFound(path.to_string()))
+  }
+}
+fn bmap(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+  pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+}
+fn hmap(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+  pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+}
+fn load_default(reader: &dyn FileReader, process_env: &BTreeMap<String, String>) -> Result<LoadedEnv, EnvError> {
+  load_env_with_config(reader, process_env, &EnvConfig::default())
+}
+fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
+  items.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
+}
+fn get<'a>(m: &'a BTreeMap<String, String>, k: &str) -> Option<&'a str> {
+  m.get(k).map(String::as_str)
+}
+fn build_nested_fallbacks(prefix: &str, depth: usize, leaf: &str) -> String {
+  let mut s = String::with_capacity(depth * (prefix.len() + 6) + leaf.len());
+  for i in 0..depth {
+    s.push_str(&format!("${{{prefix}{i}:-"));
+  }
+  s.push_str(leaf);
+  s.extend(std::iter::repeat_n('}', depth));
+  s
+}
 #[test]
 fn parse_dotenv_with_diagnostics_tracks_lines_and_reports_syntax_issues() {
-  let src = "\
-# comment on line 1
-VALID=1
-MISSING_SEP_LINE
-=empty_key
-BAD$KEY=secret_value
-DUP=first
-DUP=second
-MULTILINE=\"line1\nline2\"
-AFTER_MULTI=ok
-";
+  let src = "# comment on line 1\nVALID=1\nMISSING_SEP_LINE\n=empty_key\nBAD$KEY=secret_value\nDUP=first\nDUP=second\nMULTILINE=\"line1\nline2\"\nAFTER_MULTI=ok\n";
   let parsed = parse_dotenv_with_diagnostics(src, Some("./.env"));
-
   assert_eq!(
     parsed.entries,
     vec![
@@ -60,43 +104,27 @@ AFTER_MULTI=ok
       ParsedEnvEntry { key: "AFTER_MULTI".into(), value: "ok".into(), line: 10 },
     ]
   );
-
   assert_eq!(parsed.diagnostics.len(), 3);
   assert_eq!(parsed.diagnostics[0], EnvParseDiagnostic { file: Some("./.env".into()), line: 3, kind: EnvParseDiagnosticKind::MissingSeparator, message: "missing '=' or ':' separator".into() });
-  assert_eq!(parsed.diagnostics[1].line, 4);
-  assert_eq!(parsed.diagnostics[1].kind, EnvParseDiagnosticKind::InvalidKey);
-  assert_eq!(parsed.diagnostics[2].line, 5);
-  assert_eq!(parsed.diagnostics[2].kind, EnvParseDiagnosticKind::InvalidKey);
-  // Diagnostic message must not leak the value on an invalid-key line.
+  assert_eq!((parsed.diagnostics[1].line, parsed.diagnostics[1].kind), (4, EnvParseDiagnosticKind::InvalidKey));
+  assert_eq!((parsed.diagnostics[2].line, parsed.diagnostics[2].kind), (5, EnvParseDiagnosticKind::InvalidKey));
   assert!(!parsed.diagnostics[2].message.contains("secret_value"));
-
-  // Thin wrapper preserves exact (key, value) output.
   assert_eq!(parse_dotenv(src), parsed.entries.into_iter().map(|e| (e.key, e.value)).collect::<Vec<_>>());
 }
-
 #[test]
 fn parse_dotenv_with_diagnostics_reports_unclosed_quotes_at_opening_line_without_duplicates() {
-  for (quote, name) in [('"', "double"), ('\'', "single"), ('`', "backtick")] {
-    let src = format!("A=1\r\nA={quote}line one\r\nline two without closing quote",);
-    let parsed = parse_dotenv_with_diagnostics(&src, Some(".env"));
-    assert_eq!(parsed.entries.len(), 1, "unclosed {name} quote must not duplicate existing key on EOF");
-    assert_eq!(parsed.entries[0].key, "A");
-    assert_eq!(parsed.entries[0].line, 2);
-    assert_eq!(parsed.entries[0].value, "line one\nline two without closing quote");
-    assert_eq!(parsed.diagnostics.len(), 1);
-    assert_eq!(parsed.diagnostics[0].file.as_deref(), Some(".env"));
-    assert_eq!(parsed.diagnostics[0].line, 2);
-    assert_eq!(parsed.diagnostics[0].kind, EnvParseDiagnosticKind::UnclosedQuote);
+  for quote in ['"', '\'', '`'] {
+    let parsed = parse_dotenv_with_diagnostics(&format!("A=1\r\nA={quote}line one\r\nline two without closing quote"), Some(".env"));
+    assert_eq!(parsed.entries.len(), 1);
+    assert_eq!((parsed.entries[0].key.as_str(), parsed.entries[0].line, parsed.entries[0].value.as_str()), ("A", 2, "line one\nline two without closing quote"));
+    assert_eq!((parsed.diagnostics.len(), parsed.diagnostics[0].file.as_deref(), parsed.diagnostics[0].line, parsed.diagnostics[0].kind), (1, Some(".env"), 2, EnvParseDiagnosticKind::UnclosedQuote));
     assert!(parsed.diagnostics[0].message.contains(quote));
   }
 }
-
 #[test]
 fn expand_template_hooks_capping_and_env_defaults() {
-  assert_eq!(DEFAULT_ENV_PREFIX, "CORDIS");
-  assert_eq!(EnvLoadOptions::default().env_prefix.as_deref(), Some("CORDIS"));
+  assert_eq!((DEFAULT_ENV_PREFIX, EnvLoadOptions::default().env_prefix.as_deref()), ("CORDIS", Some("CORDIS")));
   const { assert!(DEFAULT_MAX_ENV_FILE_BYTES >= 1024 * 1024) };
-
   struct CapHooks;
   impl ExpandHooks for CapHooks {
     fn max_depth(&self) -> usize {
@@ -114,56 +142,35 @@ fn expand_template_hooks_capping_and_env_defaults() {
     }
   }
   let mut out = String::new();
-  assert!(expand_template("a$${b}${X}", &mut out, 0, &mut CapHooks));
-  assert_eq!(out, "a${b}123");
+  assert!(expand_template("a$${b}${X}", &mut out, 0, &mut CapHooks) && out == "a${b}123");
 }
-
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 #[test]
 fn fs_file_reader_errors_bounds_and_confinement() {
-  let root = TestProject::new("fs-reader");
-  let base = root.join("base");
-  let nested = base.join("nested");
-  std::fs::create_dir_all(&nested).unwrap();
-  let outside = root.join("outside.env");
-  std::fs::write(&outside, "SECRET=outside\n").unwrap();
-  std::fs::write(nested.join("real.env"), "INSIDE=ok\n").unwrap();
-
-  // Invalid UTF-8 triggers Io error containing resolved path (both direct and cascade).
-  std::fs::write(base.join(".env"), [0xff, 0xfe]).unwrap();
+  let root = TestProject::new("fs-reader").with_file("outside.env", "SECRET=outside\n").with_file("base/nested/real.env", "INSIDE=ok\n");
+  let (base, nested, outside) = (root.join("base"), root.join("base/nested"), root.join("outside.env"));
+  wr(base.join(".env"), [0xff, 0xfe]);
   let reader = FsFileReader::new(&base);
   let expected_env = base.join("./.env").display().to_string();
   for err in [reader.read_to_string("./.env").unwrap_err(), load_env_with_config(&reader, &BTreeMap::new(), &EnvConfig::default()).unwrap_err()] {
     assert!(matches!(err, EnvError::Io(_)) && err.to_string().contains(&expected_env), "got: {err:?}");
   }
   let _ = std::fs::remove_file(base.join(".env"));
-
-  // Missing explicit file returns NotFound with resolved path.
   let missing_cfg = EnvConfig { env_file_path: vec![".env.does-not-exist".into()], ..Default::default() };
   assert_eq!(load_env_with_config(&reader, &BTreeMap::new(), &missing_cfg).unwrap_err(), EnvError::NotFound(base.join(".env.does-not-exist").display().to_string()));
-
-  // Traversal, absolute path, and NUL byte fail closed with PermissionDenied.
   for bad in ["../outside.env", "sub/../../outside.env", outside.to_str().unwrap(), ".env\0"] {
-    assert!(matches!(reader.read_to_string(bad), Err(EnvError::PermissionDenied(_))), "expected PermissionDenied for {bad:?}");
+    assert!(matches!(reader.read_to_string(bad), Err(EnvError::PermissionDenied(_))), "for {bad:?}");
   }
-
-  // Max-bytes boundary: exact succeeds, +1 fails with Io error containing resolved path.
   let exact_body = format!("A={}", "x".repeat(DEFAULT_MAX_ENV_FILE_BYTES - 2));
-  let over_body = format!("A={}", "x".repeat(DEFAULT_MAX_ENV_FILE_BYTES - 1));
-  std::fs::write(base.join(".env.exact"), &exact_body).unwrap();
-  std::fs::write(base.join(".env.oversized"), &over_body).unwrap();
+  wr(base.join(".env.exact"), &exact_body);
+  wr(base.join(".env.oversized"), format!("A={}", "x".repeat(DEFAULT_MAX_ENV_FILE_BYTES - 1)));
   assert_eq!(reader.read_to_string(".env.exact").unwrap(), exact_body);
   let over_err = reader.read_to_string(".env.oversized").unwrap_err();
   assert!(matches!(over_err, EnvError::Io(_)) && over_err.to_string().contains(&base.join(".env.oversized").display().to_string()));
-
-  // Directory target fails with Io; regular nested file succeeds.
-  assert!(matches!(reader.read_to_string("nested"), Err(EnvError::Io(_))));
-  assert_eq!(reader.read_to_string("nested/real.env").unwrap(), "INSIDE=ok\n");
-
+  assert!(matches!(reader.read_to_string("nested"), Err(EnvError::Io(_))) && reader.read_to_string("nested/real.env").unwrap() == "INSIDE=ok\n");
   #[cfg(unix)]
   {
     use std::os::unix::fs::symlink;
-    // Escaping symlink (both direct and via cascade) and in-tree symlink fail closed with PermissionDenied.
     symlink(&outside, base.join(".env.local")).unwrap();
     let exp_local = base.join("./.env.local").display().to_string();
     for err in [reader.read_to_string("./.env.local").unwrap_err(), load_env_with_config(&reader, &BTreeMap::new(), &EnvConfig::default()).unwrap_err()] {
@@ -172,52 +179,14 @@ fn fs_file_reader_errors_bounds_and_confinement() {
     symlink(nested.join("real.env"), base.join(".env.inside")).unwrap();
     let inside_err = reader.read_to_string(".env.inside").unwrap_err();
     assert!(matches!(inside_err, EnvError::PermissionDenied(_)) && inside_err.to_string().contains(&base.join(".env.inside").display().to_string()));
-
-    // FIFO target is rejected without blocking.
     let fifo = base.join(".env.fifo");
-    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().expect("mkfifo").success());
+    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
     assert!(matches!(reader.read_to_string(".env.fifo"), Err(EnvError::Io(_))));
   }
 }
-
-#[derive(Default)]
-struct MemReader(BTreeMap<String, String>);
-
-impl MemReader {
-  fn from_files(files: &[(&str, &str)]) -> Self {
-    let mut r = Self::default();
-    for (p, c) in files {
-      r.insert(*p, *c);
-    }
-    r
-  }
-
-  fn insert(&mut self, path: impl Into<String>, content: impl Into<String>) -> &mut Self {
-    let p = path.into();
-    self.0.insert(p.strip_prefix("./").unwrap_or(&p).to_string(), content.into());
-    self
-  }
-}
-
-impl FileReader for MemReader {
-  fn read_to_string(&self, path: &str) -> Result<String, EnvError> {
-    let key = path.strip_prefix("./").unwrap_or(path);
-    self.0.get(key).cloned().ok_or_else(|| EnvError::NotFound(path.to_string()))
-  }
-}
-
-fn bmap(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
-  pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
-}
-
-fn load_default(reader: &dyn FileReader, process_env: &BTreeMap<String, String>) -> Result<LoadedEnv, EnvError> {
-  load_env_with_config(reader, process_env, &EnvConfig::default())
-}
-
 #[test]
 fn cascade_priority_mode_process_precedence_and_sources() {
   let empty = BTreeMap::new();
-  // Priority order: .env < .env.local < .env.<mode> < .env.<mode>.local.
   let r = MemReader::from_files(&[
     (".env", "A=1\nB=1\nC=1\nD=1\n"),
     (".env.local", "B=2\nC=2\nD=2\n"),
@@ -229,32 +198,24 @@ fn cascade_priority_mode_process_precedence_and_sources() {
   assert_eq!((dev.env.get("A"), dev.env.get("B"), dev.env.get("C")), (Some("1"), Some("2"), Some("dev-local")));
   let prod = load_default(&r, &bmap(&[("CORDIS_ENV", "production")])).unwrap();
   assert_eq!((prod.env.get("A"), prod.env.get("B"), prod.env.get("C"), prod.env.get("D")), (Some("1"), Some("2"), Some("3"), Some("4")));
-
-  // NODE_ENV ignored; blank CORDIS_ENV falls back to development.
   let blank = load_default(&r, &bmap(&[("NODE_ENV", "production"), ("CORDIS_ENV", "   ")])).unwrap();
   assert_eq!((blank.env.get("C"), blank.env.get("D")), (Some("dev-local"), Some("2")));
-
-  // Process env (including empty values) beats files, tracks sources independently, and never mutates std::env.
   let mut r2 = MemReader::from_files(&[(".env", "CORDIS_RUST_ENV_A=env\nCORDIS_RUST_ENV_B=env\nCORDIS_RUST_ENV_EMPTY=from-dotenv\nURL=http://${HOST}/\n")]);
-  let penv = bmap(&[("CORDIS_RUST_ENV_B", "process"), ("CORDIS_RUST_ENV_EMPTY", ""), ("HOST", "localhost")]);
-  let loaded = load_default(&r2, &penv).unwrap();
-  assert_eq!(loaded.env.get("CORDIS_RUST_ENV_A"), Some("env"));
-  assert_eq!(loaded.env.get("CORDIS_RUST_ENV_B"), Some("process"));
-  assert_eq!(loaded.env.get("CORDIS_RUST_ENV_EMPTY"), Some(""));
-  assert_eq!(loaded.env.get("URL"), Some("http://localhost/"));
-  assert_eq!(loaded.sources.get("CORDIS_RUST_ENV_B"), Some(&EnvValueSource::ProcessEnv));
-  assert!(matches!(loaded.sources.get("CORDIS_RUST_ENV_A"), Some(EnvValueSource::File { .. })));
-  assert!(std::env::var("CORDIS_RUST_ENV_A").is_err());
-
-  // Reloading updated files drops removed keys and reflects edits.
+  let loaded = load_default(&r2, &bmap(&[("CORDIS_RUST_ENV_B", "process"), ("CORDIS_RUST_ENV_EMPTY", ""), ("HOST", "localhost")])).unwrap();
+  assert_eq!(
+    (loaded.env.get("CORDIS_RUST_ENV_A"), loaded.env.get("CORDIS_RUST_ENV_B"), loaded.env.get("CORDIS_RUST_ENV_EMPTY"), loaded.env.get("URL")),
+    (Some("env"), Some("process"), Some(""), Some("http://localhost/"))
+  );
+  assert!(
+    loaded.sources.get("CORDIS_RUST_ENV_B") == Some(&EnvValueSource::ProcessEnv)
+      && matches!(loaded.sources.get("CORDIS_RUST_ENV_A"), Some(EnvValueSource::File { .. }))
+      && std::env::var("CORDIS_RUST_ENV_A").is_err()
+  );
   r2.insert(".env", "CORDIS_RUST_ENV_A=new\nZ_HOST=localhost\nA_URL=http://${Z_HOST}/\n");
   let reloaded = load_default(&r2, &empty).unwrap();
   assert_eq!((reloaded.env.get("CORDIS_RUST_ENV_A"), reloaded.env.get("CORDIS_RUST_ENV_B"), reloaded.env.get("A_URL")), (Some("new"), None, Some("http://localhost/")));
-
-  // Missing default cascade files succeed cleanly; non-NotFound errors propagate.
   let missing = load_default(&MemReader::default(), &bmap(&[("CORDIS_ENV", "production"), ("APP_PORT", "8080")])).unwrap();
   assert_eq!((missing.env.get("APP_PORT"), missing.file_keys.is_empty(), missing.diagnostics.is_empty()), (Some("8080"), true, true));
-
   struct DeniedReader;
   impl FileReader for DeniedReader {
     fn read_to_string(&self, path: &str) -> Result<String, EnvError> {
@@ -263,7 +224,6 @@ fn cascade_priority_mode_process_precedence_and_sources() {
   }
   assert!(matches!(load_default(&DeniedReader, &empty), Err(EnvError::PermissionDenied(_))));
 }
-
 #[test]
 fn env_expansion_matches_shared_json_parity_fixture() {
   #[derive(serde::Deserialize)]
@@ -274,17 +234,14 @@ fn env_expansion_matches_shared_json_parity_fixture() {
     process_env: BTreeMap<String, String>,
     expected: BTreeMap<String, String>,
   }
-  let cases: Vec<FixtureCase> = serde_json::from_str(include_str!("../fixtures/env_expansion_parity.json")).unwrap();
-  for case in cases {
+  for case in serde_json::from_str::<Vec<FixtureCase>>(include_str!("../fixtures/env_expansion_parity.json")).unwrap() {
     let mut reader = MemReader::default();
     for (path, content) in case.files {
       reader.insert(path, content);
     }
-    let loaded = load_default(&reader, &case.process_env).unwrap();
-    assert_eq!(loaded.env.as_map(), &case.expected, "mismatch in parity case: {}", case.name);
+    assert_eq!(load_default(&reader, &case.process_env).unwrap().env.as_map(), &case.expected, "parity: {}", case.name);
   }
 }
-
 #[test]
 fn env_dir_explicit_files_prefix_filtering_and_validation() {
   let empty = BTreeMap::new();
@@ -296,18 +253,12 @@ fn env_dir_explicit_files_prefix_filtering_and_validation() {
     ("config/base.env", "HOST=localhost\nPORT=3000\n"),
     ("config/override.env", "PORT=8080\n"),
   ]);
-
-  // mode + env_dir override default cascade.
   let dir_cfg = EnvConfig { mode: Some("staging".into()), env_dir: Some("./deploy".into()), ..Default::default() };
   assert_eq!(try_resolve_env_files(&dir_cfg, &empty).unwrap(), vec!["./deploy/.env", "./deploy/.env.local", "./deploy/.env.staging", "./deploy/.env.staging.local"]);
   let loaded = load_env_with_config(&r, &empty, &dir_cfg).unwrap();
   assert_eq!((loaded.env.get("A"), loaded.env.get("B"), loaded.env.get("C")), (Some("base"), Some("staging"), Some("local")));
-
-  // explicit env_file_path replaces default cascade; missing or whitespace-only fails.
-  let exp_cfg = EnvConfig { env_file_path: vec!["config/base.env".into(), "config/override.env".into()], ..Default::default() };
-  let exp_loaded = load_env_with_config(&r, &empty, &exp_cfg).unwrap();
+  let exp_loaded = load_env_with_config(&r, &empty, &EnvConfig { env_file_path: vec!["config/base.env".into(), "config/override.env".into()], ..Default::default() }).unwrap();
   assert_eq!((exp_loaded.env.get("INTERNAL_HOST"), exp_loaded.env.get("HOST"), exp_loaded.env.get("PORT")), (None, Some("localhost"), Some("8080")));
-
   assert_eq!(load_env_with_config(&r, &empty, &EnvConfig { env_file_path: vec![".env.staging".into()], ..Default::default() }).unwrap_err(), EnvError::NotFound(".env.staging".into()));
   assert_eq!(
     load_env_with_config(&r, &empty, &EnvConfig { env_dir: Some("./deploy".into()), env_file_path: vec!["missing.env".into()], ..Default::default() }).unwrap_err(),
@@ -317,22 +268,21 @@ fn env_dir_explicit_files_prefix_filtering_and_validation() {
     assert_eq!(load_env_with_config(&r, &empty, &EnvConfig { env_file_path: paths, ..Default::default() }).unwrap_err(), EnvError::NotFound("config/missing.env".into()));
   }
   assert!(matches!(load_env_with_config(&r, &empty, &EnvConfig { env_file_path: vec!["".into(), "   ".into(), "\t\n".into()], ..Default::default() }), Err(EnvError::Config(m)) if !m.is_empty()));
-
-  // env_prefix filters after expansion, ignores empty prefixes, and preserves diagnostics.
   let penv = bmap(&[("AWS_SECRET_ACCESS_KEY", "aws-secret"), ("VITE_MODE", "sandbox")]);
   let pref = load_env_with_config(&r, &penv, &EnvConfig { env_prefix: vec!["".into(), "PUBLIC_".into(), "PUB_".into(), "VITE_".into()], ..Default::default() }).unwrap();
-  assert_eq!(pref.env.get("PUBLIC_API_URL"), Some("https://api.internal/v1"));
-  assert_eq!((pref.env.get("PUB_TAG"), pref.env.get("VITE_APP_NAME"), pref.env.get("VITE_MODE")), (Some("beta"), Some("cordis"), Some("sandbox")));
+  assert_eq!(
+    (pref.env.get("PUBLIC_API_URL"), pref.env.get("PUB_TAG"), pref.env.get("VITE_APP_NAME"), pref.env.get("VITE_MODE")),
+    (Some("https://api.internal/v1"), Some("beta"), Some("cordis"), Some("sandbox"))
+  );
   assert_eq!((pref.env.get("INTERNAL_HOST"), pref.env.get("DATABASE_SECRET"), pref.env.get("AWS_SECRET_ACCESS_KEY")), (None, None, None));
-  assert_eq!(pref.file_keys, vec!["PUBLIC_API_URL", "PUB_TAG", "VITE_APP_NAME"]);
-  assert_eq!((pref.diagnostics.len(), pref.diagnostics[0].line, pref.diagnostics[0].kind), (1, 6, EnvParseDiagnosticKind::MissingSeparator));
+  assert_eq!(
+    (pref.file_keys, pref.diagnostics.len(), pref.diagnostics[0].line, pref.diagnostics[0].kind),
+    (vec!["PUBLIC_API_URL".into(), "PUB_TAG".into(), "VITE_APP_NAME".into()], 1, 6, EnvParseDiagnosticKind::MissingSeparator)
+  );
   let empty_pref = load_env_with_config(&r, &penv, &EnvConfig { env_prefix: vec!["".into()], ..Default::default() }).unwrap();
   assert!(empty_pref.env.is_empty() && empty_pref.file_keys.is_empty());
-
-  // Unsafe env_dir, env_file_path, and mode (config or CORDIS_ENV) all rejected with EnvError::Config.
   for bad in ["../outside", "deploy/../../outside", "/etc", "deploy\\sub", "deploy\0bad"] {
-    let c1 = EnvConfig { env_dir: Some(bad.into()), ..Default::default() };
-    let c2 = EnvConfig { env_file_path: vec![bad.into()], ..Default::default() };
+    let (c1, c2) = (EnvConfig { env_dir: Some(bad.into()), ..Default::default() }, EnvConfig { env_file_path: vec![bad.into()], ..Default::default() });
     assert!(matches!(load_env_with_config(&r, &empty, &c1), Err(EnvError::Config(_))) && try_resolve_env_files(&c1, &empty).is_err());
     assert!(matches!(load_env_with_config(&r, &empty, &c2), Err(EnvError::Config(_))) && try_resolve_env_files(&c2, &empty).is_err());
   }
@@ -340,8 +290,6 @@ fn env_dir_explicit_files_prefix_filtering_and_validation() {
     assert!(matches!(load_env_with_config(&r, &empty, &EnvConfig { mode: Some(bad_mode.into()), ..Default::default() }), Err(EnvError::Config(_))));
     assert!(matches!(load_env_with_config(&r, &bmap(&[("CORDIS_ENV", bad_mode)]), &EnvConfig::default()), Err(EnvError::Config(_))));
   }
-
-  // load_env_from_files supports pre-resolved absolute paths and enforces explicit flag.
   let r_abs = MemReader::from_files(&[("/etc/cordis/base.env", "A=1\nB=base\n"), ("/run/secrets/override.env", "B=secret\nC=${A}-${B}\n")]);
   let abs_loaded = load_env_from_files(&r_abs, &bmap(&[("PROC", "yes")]), &["/etc/cordis/base.env".into(), "/run/secrets/override.env".into()], true, &EnvConfig::default()).unwrap();
   assert_eq!((abs_loaded.env.get("A"), abs_loaded.env.get("B"), abs_loaded.env.get("C"), abs_loaded.env.get("PROC")), (Some("1"), Some("secret"), Some("1-secret"), Some("yes")));
@@ -350,29 +298,9 @@ fn env_dir_explicit_files_prefix_filtering_and_validation() {
   assert!(matches!(load_env_from_files(&r_abs, &empty, &["/missing.env".into()], true, &EnvConfig::default()), Err(EnvError::NotFound(_))));
   assert_eq!(load_env_from_files(&r_abs, &empty, &["/missing.env".into(), "/etc/cordis/base.env".into()], false, &EnvConfig::default()).unwrap().env.get("A"), Some("1"));
 }
-
-fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
-  items.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
-}
-
-fn get<'a>(m: &'a BTreeMap<String, String>, k: &str) -> Option<&'a str> {
-  m.get(k).map(String::as_str)
-}
-
-fn build_nested_fallbacks(prefix: &str, depth: usize, leaf: &str) -> String {
-  let mut s = String::with_capacity(depth * (prefix.len() + 6) + leaf.len());
-  for i in 0..depth {
-    s.push_str(&format!("${{{prefix}{i}:-"));
-  }
-  s.push_str(leaf);
-  s.extend(std::iter::repeat_n('}', depth));
-  s
-}
-
 #[test]
 fn expand_env_operators_escaping_and_process_env_precedence() {
   let empty = BTreeMap::new();
-  // Escaped dollars, UTF-8 literals, and all four braced operators (:-, -, :+, +).
   let ops = expand_env(
     &pairs(&[
       ("FOO", "bar"),
@@ -423,8 +351,6 @@ fn expand_env_operators_escaping_and_process_env_precedence() {
   ] {
     assert_eq!(get(&ops, k), Some(exp), "key={k}");
   }
-
-  // Escaped braces/backslashes and mixed unmatched outer + matched inner braces.
   let esc = expand_env(
     &pairs(&[
       ("FOO", "bar"),
@@ -466,9 +392,7 @@ fn expand_env_operators_escaping_and_process_env_precedence() {
   ] {
     assert_eq!(get(&esc, k), Some(exp), "key={k}");
   }
-
-  // Process env precedence for empty and non-empty values.
-  let penv = BTreeMap::from([("P_NONEMPTY".into(), "from_proc".into()), ("P_EMPTY".into(), String::new()), ("ONLY_PROC_EMPTY".into(), String::new())]);
+  let penv = bmap(&[("P_NONEMPTY", "from_proc"), ("P_EMPTY", ""), ("ONLY_PROC_EMPTY", "")]);
   let proc = expand_env(
     &pairs(&[
       ("REF_NONEMPTY_BEFORE", "${P_NONEMPTY}"),
@@ -499,63 +423,45 @@ fn expand_env_operators_escaping_and_process_env_precedence() {
     assert_eq!(get(&proc, k), Some(exp), "key={k}");
   }
 }
-
 #[test]
 fn expand_env_empty_process_env_shadows_dotenv_regardless_of_key_order() {
-  let penv = BTreeMap::from([("CLEARED".into(), String::new())]);
-  let cleared_first = expand_env(
-    &pairs(&[
-      ("CLEARED", "secret-default"),
-      ("DIRECT_BRACED", "${CLEARED}"),
-      ("DIRECT_UNBRACED", "pre:$CLEARED:post"),
-      ("FALLBACK_COLON_DASH", "${CLEARED:-fallback}"),
-      ("FALLBACK_DASH", "${CLEARED-fallback}"),
-      ("ALT_COLON_PLUS", "${CLEARED:+alt}"),
-      ("ALT_PLUS", "${CLEARED+alt}"),
-    ]),
-    &penv,
-  );
-  let cleared_last = expand_env(
-    &pairs(&[
-      ("DIRECT_BRACED", "${CLEARED}"),
-      ("DIRECT_UNBRACED", "pre:$CLEARED:post"),
-      ("FALLBACK_COLON_DASH", "${CLEARED:-fallback}"),
-      ("FALLBACK_DASH", "${CLEARED-fallback}"),
-      ("ALT_COLON_PLUS", "${CLEARED:+alt}"),
-      ("ALT_PLUS", "${CLEARED+alt}"),
-      ("CLEARED", "secret-default"),
-    ]),
-    &penv,
-  );
-  for (label, expanded) in [("cleared_first", &cleared_first), ("cleared_last", &cleared_last)] {
+  let penv = bmap(&[("CLEARED", "")]);
+  let refs = [
+    ("DIRECT_BRACED", "${CLEARED}"),
+    ("DIRECT_UNBRACED", "pre:$CLEARED:post"),
+    ("FALLBACK_COLON_DASH", "${CLEARED:-fallback}"),
+    ("FALLBACK_DASH", "${CLEARED-fallback}"),
+    ("ALT_COLON_PLUS", "${CLEARED:+alt}"),
+    ("ALT_PLUS", "${CLEARED+alt}"),
+  ];
+  let mut first = vec![("CLEARED", "secret-default")];
+  first.extend(refs);
+  let mut last = refs.to_vec();
+  last.push(("CLEARED", "secret-default"));
+  let (cf, cl) = (expand_env(&pairs(&first), &penv), expand_env(&pairs(&last), &penv));
+  for (label, expanded) in [("cleared_first", &cf), ("cleared_last", &cl)] {
     for (k, exp) in [("CLEARED", ""), ("DIRECT_BRACED", ""), ("DIRECT_UNBRACED", "pre::post"), ("FALLBACK_COLON_DASH", "fallback"), ("FALLBACK_DASH", ""), ("ALT_COLON_PLUS", ""), ("ALT_PLUS", "alt")]
     {
       assert_eq!(get(expanded, k), Some(exp), "{label}: key={k}");
     }
   }
-  assert_eq!(cleared_first, cleared_last);
+  assert_eq!(cf, cl);
 }
-
 #[test]
 fn expand_env_depth_byte_caps_and_linear_complexity_bounds() {
   let empty = BTreeMap::new();
   assert_eq!(MAX_EXPANSION_DEPTH, 64);
-
-  // 500-var forward chain & MAX_EXPANSION_DEPTH + 11 unbraced chain.
   let mut chain: Vec<_> = (0..499).map(|i| (format!("V{i}"), format!("${{V{}}}", i + 1))).collect();
   chain.push(("V499".into(), "leaf-value".into()));
   let exp = expand_env(&chain, &empty);
   let tail = 499 - (MAX_EXPANSION_DEPTH - 1);
   assert_eq!((exp.len(), get(&exp, "V0"), get(&exp, &format!("V{}", tail - 1)), get(&exp, &format!("V{tail}")), get(&exp, "V499")), (500, Some(""), Some(""), Some("leaf-value"), Some("leaf-value")));
-
   let total = MAX_EXPANSION_DEPTH + 11;
   let mut uchain: Vec<_> = (0..total - 1).map(|i| (format!("V{i}"), format!("$V{}", i + 1))).collect();
   uchain.push((format!("V{}", total - 1), "leaf".into()));
   let uexp = expand_env(&uchain, &empty);
   let utail = (total - 1) - (MAX_EXPANSION_DEPTH - 1);
   assert_eq!((get(&uexp, "V0"), get(&uexp, &format!("V{}", utail - 1)), get(&uexp, &format!("V{utail}"))), (Some(""), Some(""), Some("leaf")));
-
-  // 22-level fallback diamond (non-empty and empty leaf).
   let mut d_ok: Vec<_> = (0..22).map(|i| (format!("V{i}"), format!("${{V{}:-${{V{}}}}}", i + 1, i + 1))).collect();
   d_ok.push(("V22".into(), "ok".into()));
   assert_eq!(get(&expand_env(&d_ok, &empty), "V0"), Some("ok"));
@@ -564,46 +470,41 @@ fn expand_env_depth_byte_caps_and_linear_complexity_bounds() {
   d_empty.push(("V22".into(), String::new()));
   let de = expand_env(&d_empty, &empty);
   assert_eq!((get(&de, "V0"), get(&de, "ROOT")), (Some(""), Some("resolved")));
-
-  // Concatenation bomb (ASCII + multi-byte UTF-8) and 65-level acyclic diamond.
   let mut bomb: Vec<_> = (0..30).map(|i| (format!("V{i}"), format!("${{V{}}}${{V{}}}", i + 1, i + 1))).collect();
   bomb.push(("V30".into(), "abcd".into()));
   let v0 = expand_env(&bomb, &empty).remove("V0").unwrap();
-  assert_eq!(v0.len(), MAX_EXPANDED_VALUE_BYTES);
-  assert!(v0.starts_with("abcdabcd"));
-
+  assert!(v0.len() == MAX_EXPANDED_VALUE_BYTES && v0.starts_with("abcdabcd"));
   let mut ubomb: Vec<_> = (0..20).map(|i| (format!("U{i}"), format!("${{U{}}}${{U{}}}", i + 1, i + 1))).collect();
   ubomb.push(("U20".into(), "🦀éa".into()));
   let u0 = expand_env(&ubomb, &empty).remove("U0").unwrap();
   assert!(u0.len() <= MAX_EXPANDED_VALUE_BYTES && u0.len() >= MAX_EXPANDED_VALUE_BYTES - 3 && u0.starts_with("🦀éa🦀éa"));
-
   let mut d65: Vec<_> = (0..64).map(|i| (format!("V{i}"), format!("$V{}$V{}", i + 1, i + 1))).collect();
   d65.push(("V64".into(), "leaf".into()));
   let d65_exp = expand_env(&d65, &empty);
-  assert_eq!((get(&d65_exp, "V0"), get(&d65_exp, "V64")), (Some(""), Some("leaf")));
-  assert_eq!(d65_exp.get("V1").unwrap().len(), MAX_EXPANDED_VALUE_BYTES);
-
-  // Large unmatched open-brace bursts and deeply nested fallbacks at/above MAX_EXPANSION_DEPTH.
-  let burst = "${A".repeat(16_000);
-  let burst_tail = format!("{}${{A}}", "${A".repeat(4_000));
-  let nested_1000 = build_nested_fallbacks("U", 1_000, "leaf");
-  let untaken_1000 = format!("${{SET:-{nested_1000}}}${{TAIL}}");
-  let nested_3200 = build_nested_fallbacks("N", 3_200, "resolved");
-  let within = build_nested_fallbacks("W", MAX_EXPANSION_DEPTH - 1, "leaf");
-  let at_lim = build_nested_fallbacks("A", MAX_EXPANSION_DEPTH, "leaf");
-  let above = build_nested_fallbacks("B", MAX_EXPANSION_DEPTH + 10, "leaf");
-  let deep_ref = build_nested_fallbacks("T", MAX_EXPANSION_DEPTH - 1, "${TAIL_VAR}");
-  let deep_sfx = format!("{}_suffix", build_nested_fallbacks("S", MAX_EXPANSION_DEPTH, "leaf"));
-  let deep_var_tail = format!("{}${{TAIL}}", build_nested_fallbacks("Q", MAX_EXPANSION_DEPTH + 5, "leaf"));
+  assert_eq!((get(&d65_exp, "V0"), get(&d65_exp, "V64"), d65_exp.get("V1").unwrap().len()), (Some(""), Some("leaf"), MAX_EXPANDED_VALUE_BYTES));
+  let (burst, burst_tail) = ("${A".repeat(16_000), format!("{}${{A}}", "${A".repeat(4_000)));
+  let (n1000, n3200, within, at_lim, above, deep_ref) = (
+    build_nested_fallbacks("U", 1_000, "leaf"),
+    build_nested_fallbacks("N", 3_200, "resolved"),
+    build_nested_fallbacks("W", MAX_EXPANSION_DEPTH - 1, "leaf"),
+    build_nested_fallbacks("A", MAX_EXPANSION_DEPTH, "leaf"),
+    build_nested_fallbacks("B", MAX_EXPANSION_DEPTH + 10, "leaf"),
+    build_nested_fallbacks("T", MAX_EXPANSION_DEPTH - 1, "${TAIL_VAR}"),
+  );
+  let (untaken_1000, deep_sfx, deep_var_tail) = (
+    format!("${{SET:-{n1000}}}${{TAIL}}"),
+    format!("{}_suffix", build_nested_fallbacks("S", MAX_EXPANSION_DEPTH, "leaf")),
+    format!("{}${{TAIL}}", build_nested_fallbacks("Q", MAX_EXPANSION_DEPTH + 5, "leaf")),
+  );
   let mut big_entries = pairs(&[
     ("A", "x"),
     ("SET", "short_circuit"),
     ("TAIL", "_done"),
     ("BURST", &burst),
     ("BURST_TAIL", &burst_tail),
-    ("DEEP", &nested_1000),
+    ("DEEP", &n1000),
     ("UNTAKEN_DEEP", &untaken_1000),
-    ("NESTED_3200", &nested_3200),
+    ("NESTED_3200", &n3200),
     ("WITHIN", &within),
     ("AT_LIMIT", &at_lim),
     ("ABOVE_LIMIT", &above),
@@ -617,8 +518,7 @@ fn expand_env_depth_byte_caps_and_linear_complexity_bounds() {
   big_entries.extend((0..MAX_EXPANSION_DEPTH).map(|i| (format!("DEEP_{i}"), format!("$DEEP_{}", i + 1))));
   big_entries.push((format!("DEEP_{MAX_EXPANSION_DEPTH}"), "leaf".into()));
   let big = expand_env(&big_entries, &empty);
-  assert_eq!(get(&big, "BURST"), Some(burst.as_str()));
-  assert_eq!(get(&big, "BURST_TAIL"), Some(format!("{}x", "${A".repeat(4_000)).as_str()));
+  assert_eq!((get(&big, "BURST"), get(&big, "BURST_TAIL")), (Some(burst.as_str()), Some(format!("{}x", "${A".repeat(4_000)).as_str())));
   for (k, exp) in [
     ("DEEP", ""),
     ("UNTAKEN_DEEP", "short_circuit_done"),
@@ -636,35 +536,25 @@ fn expand_env_depth_byte_caps_and_linear_complexity_bounds() {
     assert_eq!(get(&big, k), Some(exp), "key={k}");
   }
 }
-
 #[test]
 fn expand_env_cycles_tainting_and_inline_fallback_draining() {
   let empty = BTreeMap::new();
   assert_eq!(get(&expand_env(&pairs(&[("SELF", "s:${SELF}")]), &empty), "SELF"), Some("s:"));
-
   let two = expand_env(&pairs(&[("A", "a:${B}"), ("B", "b:${A}")]), &empty);
   assert_eq!((get(&two, "A"), get(&two, "B")), (Some("a:b:"), Some("b:a:b:")));
-
   let tail = expand_env(&pairs(&[("X", "x:${A}"), ("A", "a:${B}"), ("B", "b:${A}")]), &empty);
   assert_eq!((get(&tail, "X"), get(&tail, "A"), get(&tail, "B")), (Some("x:a:b:"), Some("a:b:"), Some("b:a:b:")));
-
   let multi = expand_env(&pairs(&[("C", "${A}|${B}"), ("A", "a:${B}"), ("B", "b:${A}")]), &empty);
   assert_eq!((get(&multi, "C"), get(&multi, "A"), get(&multi, "B")), (Some("a:b:|b:a:"), Some("a:b:"), Some("b:a:b:")));
-
   let indirect = expand_env(&pairs(&[("ROOT", "${C}|${B}"), ("C", "${A}"), ("A", "a:${B}"), ("B", "b:${A}")]), &empty);
   assert_eq!((get(&indirect, "ROOT"), get(&indirect, "C"), get(&indirect, "A"), get(&indirect, "B")), (Some("a:b:|b:a:"), Some("a:b:"), Some("a:b:"), Some("b:a:b:")));
-
-  // 36-level cyclic diamond and 24-node multi-cycle branching graph.
   let mut cd36: Vec<_> = (0..35).map(|i| (format!("V{i}"), format!("$V{}$V{}", i + 1, i + 1))).collect();
   cd36.push(("V35".into(), "$V0".into()));
   let cd36_exp = expand_env(&cd36, &empty);
   assert_eq!((cd36_exp.len(), get(&cd36_exp, "V0"), get(&cd36_exp, "V35")), (36, Some(""), Some("")));
-
   let mc: Vec<_> = (0..24).map(|i| (format!("C{i}"), format!("$C{}$C{}$C{}", (i + 1) % 24, (i + 2) % 24, i / 2))).collect();
   let mc_exp = expand_env(&mc, &empty);
   assert!(mc_exp.len() == 24 && mc_exp.values().all(|v| v.len() <= MAX_EXPANDED_VALUE_BYTES));
-
-  // Inline fallback operators (`:-`, nested `:-`, `:+`, `+`, `-`) drain tainted buckets.
   for case in [
     vec![("ROOT", "${X:-${A}}|${B}"), ("B", "b:${A}"), ("A", "a:${B}")],
     vec![("ROOT", "${X:-${Y:-${A}}}|${Z:-${B}}"), ("B", "b:${A}"), ("A", "a:${B}")],
@@ -675,506 +565,333 @@ fn expand_env_cycles_tainting_and_inline_fallback_draining() {
     let m = expand_env(&pairs(&case), &empty);
     assert_eq!((get(&m, "ROOT"), get(&m, "B"), get(&m, "A")), (Some("a:b:|b:a:"), Some("b:a:"), Some("a:b:a:")));
   }
-
-  // Byte-capped fallback exit still drains tainted entries.
   let big = "x".repeat(MAX_EXPANDED_VALUE_BYTES);
   let capped = expand_env(&pairs(&[("BIG", &big), ("ROOT", "${M:+ok}|${C}"), ("M", "${X:-${A}${BIG}}"), ("C", "${B}"), ("B", "b:${A}"), ("A", "a:${B}")]), &empty);
   assert_eq!((get(&capped, "ROOT"), get(&capped, "C"), get(&capped, "B"), get(&capped, "A")), (Some("ok|b:a:"), Some("b:a:"), Some("b:a:"), Some("a:b:a:")));
 }
-
 #[test]
 fn sensitive_key_detection_debug_redaction_and_postcard_roundtrip() {
   for key in ["API_TOKEN", "DB_PASSWORD", "APP_SECRET", "PRIVATE_KEY", "AWS_ACCESS_KEY_ID", "OAUTH_CREDENTIAL", "AUTH_HEADER", "stripe_api_key", "jwt_signing_key", "ENCRYPTION_KEY", "user_passwd"] {
-    assert!(is_sensitive_key(key), "expected sensitive: {key}");
+    assert!(is_sensitive_key(key));
   }
   for key in ["HOST", "PORT", "NODE_ENV", "LOG_LEVEL", "PUBLIC_URL"] {
-    assert!(!is_sensitive_key(key), "expected non-sensitive: {key}");
+    assert!(!is_sensitive_key(key));
   }
-
-  let env_map = EnvMap::new(BTreeMap::from([
-    ("HOST".into(), "127.0.0.1".into()),
-    ("PORT".into(), "8080".into()),
-    ("API_TOKEN".into(), "tok-super-secret-123".into()),
-    ("DB_PASSWORD".into(), "pw-top-secret-456".into()),
-  ]));
+  let env_map = EnvMap::new(bmap(&[("HOST", "127.0.0.1"), ("PORT", "8080"), ("API_TOKEN", "tok-super-secret-123"), ("DB_PASSWORD", "pw-top-secret-456")]));
   let decoded: EnvMap = postcard::from_bytes(&postcard::to_allocvec(&env_map).unwrap()).unwrap();
   assert_eq!(decoded, env_map);
   for dbg in [format!("{env_map:?}"), format!("{decoded:?}")] {
-    assert!(dbg.contains("\"HOST\": \"127.0.0.1\"") && dbg.contains("\"API_TOKEN\": \"[REDACTED]\"") && dbg.contains("\"DB_PASSWORD\": \"[REDACTED]\""));
-    assert!(!dbg.contains("tok-super-secret-123") && !dbg.contains("pw-top-secret-456"));
+    assert!(
+      dbg.contains("\"HOST\": \"127.0.0.1\"")
+        && dbg.contains("\"API_TOKEN\": \"[REDACTED]\"")
+        && dbg.contains("\"DB_PASSWORD\": \"[REDACTED]\"")
+        && !dbg.contains("tok-super-secret-123")
+        && !dbg.contains("pw-top-secret-456")
+    );
   }
 }
-
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 #[test]
 fn cli_loader_rejects_dangerous_keys_bad_env_files_and_formats_warnings() {
   let empty_penv = BTreeMap::new();
   for bad in ["", "   ", "\0", "a\0b.env"] {
-    let opts = EnvLoadOptions { env_files: vec![bad.into()], ..Default::default() };
-    assert!(matches!(resolve_cli_env_files(&opts, &empty_penv), Err(EnvError::Config(_))), "cli env_files={bad:?} must be rejected");
+    assert!(matches!(resolve_cli_env_files(&EnvLoadOptions { env_files: vec![bad.into()], ..Default::default() }, &empty_penv), Err(EnvError::Config(_))));
   }
-
-  let dangerous_keys = [
+  for key in [
     "", "   ", "\t", "A=B", "=VALUE", "KEY\0NAME", "\0", "LD_PRELOAD", "ld_library_path", " LD_AUDIT ", "DYLD_INSERT_LIBRARIES", "dyld_framework_path", "RUSTC", "rustc_wrapper", "RUSTDOC",
     "rustdocflags", "CARGO_BUILD_RUSTC", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", "CARGO_ENV_FOO", "CARGO_REGISTRIES_CRATES_IO_TOKEN", "CARGO_HTTP_PROXY", "CARGO_NET_OFFLINE", "PATH", "path",
     " PATH ", "IFS", "ENV", "BASH_ENV", "ZDOTDIR", "GCONV_PATH", "LOCPATH", "HOSTALIASES", "RESOLV_HOST_CONF", "TMPDIR", "WASI_SDK_PATH", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_HOME",
     "PYTHONPATH", "PYTHONSTARTUP", "PYTHONUSERBASE", "NODE_OPTIONS", "NODE_PATH", "GOFLAGS", "GOENV", "GOPATH", "GOCACHE", "CC", "CXX",
-  ];
-  for key in dangerous_keys {
-    assert!(is_dangerous_env_key(key), "expected dangerous env key: {key:?}");
+  ] {
+    assert!(is_dangerous_env_key(key), "for {key:?}");
   }
   for safe in ["CORDIS_PORT", "APP_NAME", "MY_PATH", "CUSTOM_CC_FLAG", "CARGO_PKG_NAME"] {
-    assert!(!is_dangerous_env_key(safe), "unexpected dangerous env key: {safe:?}");
+    assert!(!is_dangerous_env_key(safe));
   }
-
-  struct MapReader(BTreeMap<String, String>);
-  impl FileReader for MapReader {
-    fn read_to_string(&self, path: &str) -> Result<String, EnvError> {
-      self.0.get(path).cloned().ok_or_else(|| EnvError::NotFound(path.to_string()))
-    }
-  }
-  let reader = MapReader(BTreeMap::from([("./.env".into(), "CORDIS_OK=1\nLD_PRELOAD=/tmp/evil.so\nPATH=/evil\n".into())]));
-  let loaded = load_env_with_config(&reader, &empty_penv, &EnvConfig::default()).unwrap();
+  let loaded = load_env_with_config(&MemReader::from_files(&[(".env", "CORDIS_OK=1\nLD_PRELOAD=/tmp/evil.so\nPATH=/evil\n")]), &empty_penv, &EnvConfig::default()).unwrap();
   let extra = extra_env_pairs(&loaded);
-  assert!(extra.iter().any(|(k, v)| k == "CORDIS_OK" && v == "1"));
-  assert!(!extra.iter().any(|(k, _)| k == "LD_PRELOAD" || k == "PATH"));
-
+  assert!(extra.iter().any(|(k, v)| k == "CORDIS_OK" && v == "1") && !extra.iter().any(|(k, _)| k == "LD_PRELOAD" || k == "PATH"));
   let diag = EnvParseDiagnostic { file: Some(".env".into()), line: 3, kind: EnvParseDiagnosticKind::InvalidKey, message: "bad key".into() };
   assert_eq!(format_env_parse_warning(&diag), "cordis warning: .env parse issue in .env:3 (invalid key): bad key");
 }
-
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 #[test]
 fn cli_loader_enforces_no_env_nul_oversized_and_symlink_confinement() {
-  let dir = TestProject::new("cli-loader-sec");
-  let base = dir.join("base");
-  let outside = dir.join("outside");
-  std::fs::create_dir_all(&base).unwrap();
-  std::fs::create_dir_all(&outside).unwrap();
-  std::fs::write(base.join(".env"), "APP_MODE=safe\nCORDIS_OVERRIDE=from_file\n").unwrap();
-  std::fs::write(base.join("oversized.env"), vec![b'X'; DEFAULT_MAX_ENV_FILE_BYTES + 1]).unwrap();
-  let outside_secret = outside.join("secret.env");
-  std::fs::write(&outside_secret, "OUTSIDE_SECRET=leaked\n").unwrap();
-
-  let cfg_str = base.join("cordis.toml").to_string_lossy().to_string();
-  let penv = BTreeMap::from([("CORDIS_OVERRIDE".into(), "from_proc".into())]);
-
+  let dir = TestProject::new("cli-loader-sec").with_file("base/.env", "APP_MODE=safe\nCORDIS_OVERRIDE=from_file\n").with_file("outside/secret.env", "OUTSIDE_SECRET=leaked\n");
+  let (base, outside_secret) = (dir.join("base"), dir.join("outside/secret.env"));
+  wr(base.join("oversized.env"), vec![b'X'; DEFAULT_MAX_ENV_FILE_BYTES + 1]);
+  let (cfg_str, penv) = (ps(&base.join("cordis.toml")), bmap(&[("CORDIS_OVERRIDE", "from_proc")]));
   let ok_res = load_cli_env_for_config(&cfg_str, &EnvLoadOptions::default(), Some(&penv)).unwrap();
-  assert!(!ok_res.disabled);
-  assert_eq!(ok_res.loaded.env.get("APP_MODE"), Some("safe"));
-  assert_eq!(ok_res.loaded.env.get("CORDIS_OVERRIDE"), Some("from_proc"));
-
+  assert!(!ok_res.disabled && ok_res.loaded.env.get("APP_MODE") == Some("safe") && ok_res.loaded.env.get("CORDIS_OVERRIDE") == Some("from_proc"));
   let disabled = load_cli_env_for_config(&cfg_str, &crate::common::no_env_opts(), Some(&penv)).unwrap();
-  assert!(disabled.disabled);
-  assert!(disabled.loaded.file_keys.is_empty());
-  assert_eq!(disabled.loaded.env.get("APP_MODE"), None);
-  assert_eq!(disabled.loaded.env.get("CORDIS_OVERRIDE"), Some("from_proc"));
-
-  let nul_opts = EnvLoadOptions { env_files: vec!["bad\0.env".into()], ..Default::default() };
-  assert!(matches!(load_cli_env_for_config(&cfg_str, &nul_opts, Some(&BTreeMap::new())), Err(EnvError::Config(_))));
-
-  let big_opts = EnvLoadOptions { env_files: vec!["oversized.env".into()], ..Default::default() };
-  assert!(matches!(load_cli_env_for_config(&cfg_str, &big_opts, Some(&BTreeMap::new())), Err(EnvError::Io(_))));
-
-  let reader = FsFileReader::new(&base);
-  let via_reader = load_cli_env_with_reader(&reader, &penv, &EnvLoadOptions::default()).unwrap();
-  assert_eq!(via_reader.loaded.env.get("APP_MODE"), Some("safe"));
-
+  assert!(disabled.disabled && disabled.loaded.file_keys.is_empty() && disabled.loaded.env.get("APP_MODE").is_none() && disabled.loaded.env.get("CORDIS_OVERRIDE") == Some("from_proc"));
+  assert!(matches!(load_cli_env_for_config(&cfg_str, &EnvLoadOptions { env_files: vec!["bad\0.env".into()], ..Default::default() }, Some(&BTreeMap::new())), Err(EnvError::Config(_))));
+  assert!(matches!(load_cli_env_for_config(&cfg_str, &EnvLoadOptions { env_files: vec!["oversized.env".into()], ..Default::default() }, Some(&BTreeMap::new())), Err(EnvError::Io(_))));
+  assert_eq!(load_cli_env_with_reader(&FsFileReader::new(&base), &penv, &EnvLoadOptions::default()).unwrap().loaded.env.get("APP_MODE"), Some("safe"));
   #[cfg(unix)]
   {
     use std::os::unix::fs::symlink;
-    let cascade_dir = dir.join("cascade");
-    std::fs::create_dir_all(&cascade_dir).unwrap();
+    let cascade_dir = dir.create_dir("cascade");
     symlink(&outside_secret, cascade_dir.join(".env")).unwrap();
-    let cascade_cfg = cascade_dir.join("cordis.toml").to_string_lossy().to_string();
-    let res = load_cli_env_for_config(&cascade_cfg, &EnvLoadOptions::default(), Some(&BTreeMap::new()));
-    assert!(matches!(res, Err(EnvError::PermissionDenied(_))), "cascade must fail closed on escaping .env symlink, got {res:?}");
-
+    assert!(matches!(load_cli_env_for_config(&ps(&cascade_dir.join("cordis.toml")), &EnvLoadOptions::default(), Some(&BTreeMap::new())), Err(EnvError::PermissionDenied(_))));
     symlink(&outside_secret, base.join("escape_leaf.env")).unwrap();
-    let sym_opts = EnvLoadOptions { env_files: vec!["escape_leaf.env".into()], ..Default::default() };
-    let sym_res = load_cli_env_for_config(&cfg_str, &sym_opts, Some(&BTreeMap::new()));
-    assert!(
-      matches!(sym_res, Err(EnvError::PermissionDenied(_))) || matches!(sym_res, Err(EnvError::Io(ref m)) if m.contains("symbolic link") || m.contains("symlink")),
-      "explicit escaping .env symlink must fail closed with PermissionDenied or ELOOP, got {sym_res:?}"
-    );
+    let sym_res = load_cli_env_for_config(&cfg_str, &EnvLoadOptions { env_files: vec!["escape_leaf.env".into()], ..Default::default() }, Some(&BTreeMap::new()));
+    assert!(matches!(sym_res, Err(EnvError::PermissionDenied(_))) || matches!(sym_res, Err(EnvError::Io(ref m)) if m.contains("symbolic link") || m.contains("symlink")));
   }
 }
-
 #[cfg(feature = "runtime")]
 #[test]
 fn empty_patches_fast_path_preserves_data_and_has_no_warnings() {
   let base = vec![cfg_val!({ "id": "svc", "name": "echo", "config": { "port": 8080 } })];
   let res = apply_patches(&base, &[]);
-  assert_eq!(res.data, base);
-  assert!(res.warnings.is_empty());
+  assert!(res.data == base && res.warnings.is_empty());
 }
-
 #[cfg(feature = "runtime")]
 #[test]
 fn coerce_env_scalar_handles_types_and_edge_cases() {
-  assert_eq!(coerce_env_scalar(""), ConfigValue::String(String::new()));
-  assert_eq!(coerce_env_scalar("null"), cfg_val!(null));
-  assert_eq!(coerce_env_scalar("NULL"), cfg_val!(null));
-  assert_eq!(coerce_env_scalar("~"), cfg_val!(null));
-  assert_eq!(coerce_env_scalar("true"), cfg_val!(true));
-  assert_eq!(coerce_env_scalar("FALSE"), cfg_val!(false));
-  assert_eq!(coerce_env_scalar("8080"), cfg_val!(8080));
-  assert_eq!(coerce_env_scalar("-42"), cfg_val!(-42));
-  // i64 overflow falls back safely to String
-  assert_eq!(coerce_env_scalar("99999999999999999999999999999"), cfg_val!("99999999999999999999999999999"));
-  assert_eq!(coerce_env_scalar("12.5"), cfg_val!(12.5));
-  assert_eq!(coerce_env_scalar("1e3"), cfg_val!(1000.0));
-  // Non-finite floats remain strings
-  assert_eq!(coerce_env_scalar("NaN"), cfg_val!("NaN"));
-  assert_eq!(coerce_env_scalar("inf"), cfg_val!("inf"));
-  assert_eq!(coerce_env_scalar("-inf"), cfg_val!("-inf"));
-  assert_eq!(coerce_env_scalar("hello-world"), cfg_val!("hello-world"));
+  for (inp, exp) in [
+    ("", ConfigValue::String(String::new())),
+    ("null", cfg_val!(null)),
+    ("NULL", cfg_val!(null)),
+    ("~", cfg_val!(null)),
+    ("true", cfg_val!(true)),
+    ("FALSE", cfg_val!(false)),
+    ("8080", cfg_val!(8080)),
+    ("-42", cfg_val!(-42)),
+    ("99999999999999999999999999999", cfg_val!("99999999999999999999999999999")),
+    ("12.5", cfg_val!(12.5)),
+    ("1e3", cfg_val!(1000.0)),
+    ("NaN", cfg_val!("NaN")),
+    ("inf", cfg_val!("inf")),
+    ("-inf", cfg_val!("-inf")),
+    ("hello-world", cfg_val!("hello-world")),
+  ] {
+    assert_eq!(coerce_env_scalar(inp), exp, "inp={inp:?}");
+  }
 }
-
 #[cfg(feature = "runtime")]
 #[test]
 fn bind_prefixed_env_handles_nesting_shorthand_custom_sep_and_malformed_paths() {
   let mut items = vec![cfg_val!({ "id": "http", "name": "server", "config": { "port": 8080, "host": "127.0.0.1" } })];
-
-  let mut env = HashMap::new();
-  // Explicit config path
-  env.insert("CORDIS__HTTP__CONFIG__PORT".into(), "9090".into());
-  // Nested new object path
-  env.insert("CORDIS__HTTP__CONFIG__TLS__ENABLED".into(), "true".into());
-  // Shorthand into existing config object
-  env.insert("CORDIS__HTTP__HOST".into(), "0.0.0.0".into());
-  // Malformed / invalid paths that must be ignored gracefully
-  env.insert("CORDIS".into(), "1".into());
-  env.insert("CORDIS__HTTP".into(), "1".into());
-  env.insert("CORDIS____HTTP__CONFIG__PORT".into(), "1111".into());
-  env.insert("CORDIS__HTTP__CONFIG__".into(), "1111".into());
-  env.insert("CORDIS__HTTP__ID".into(), "hijacked".into());
-  env.insert("CORDIS__UNKNOWN__CONFIG__PORT".into(), "1234".into());
-  // Traversing through scalar `port` (now Int(9090)) must not panic or corrupt `port`
-  env.insert("CORDIS__HTTP__CONFIG__PORT__SUB".into(), "bad".into());
-  env.insert("UNRELATED__HTTP__CONFIG__PORT".into(), "7777".into());
-
-  let bound = bind_prefixed_env(&mut items, &env, "CORDIS", DEFAULT_ENV_SEPARATOR);
-  assert_eq!(bound.len(), 3);
-
-  let cfg = items[0].get("config").expect("config object");
-  assert_eq!(items[0].spec_id(), Some("http"));
-  assert_eq!(cfg.get("port"), Some(&cfg_val!(9090)));
-  assert_eq!(cfg.get("host"), Some(&cfg_val!("0.0.0.0")));
-  assert_eq!(cfg.get("tls").and_then(|t| t.get("enabled")), Some(&cfg_val!(true)));
-
-  // Custom separator and trailing separator in prefix
-  let mut custom_env = HashMap::new();
-  custom_env.insert("APP_DOT_HTTP_DOT_CONFIG_DOT_PORT".into(), "443".into());
-  let bound_custom = bind_prefixed_env(&mut items, &custom_env, "APP_DOT_", "_DOT_");
-  assert_eq!(bound_custom, vec![("http.config.port".to_owned(), "APP_DOT_HTTP_DOT_CONFIG_DOT_PORT".to_owned())]);
+  let env = hmap(&[
+    ("CORDIS__HTTP__CONFIG__PORT", "9090"),
+    ("CORDIS__HTTP__CONFIG__TLS__ENABLED", "true"),
+    ("CORDIS__HTTP__HOST", "0.0.0.0"),
+    ("CORDIS", "1"),
+    ("CORDIS__HTTP", "1"),
+    ("CORDIS____HTTP__CONFIG__PORT", "1111"),
+    ("CORDIS__HTTP__CONFIG__", "1111"),
+    ("CORDIS__HTTP__ID", "hijacked"),
+    ("CORDIS__UNKNOWN__CONFIG__PORT", "1234"),
+    ("CORDIS__HTTP__CONFIG__PORT__SUB", "bad"),
+    ("UNRELATED__HTTP__CONFIG__PORT", "7777"),
+  ]);
+  assert_eq!(bind_prefixed_env(&mut items, &env, "CORDIS", DEFAULT_ENV_SEPARATOR).len(), 3);
+  let cfg = items[0].get("config").unwrap();
+  assert_eq!(
+    (items[0].spec_id(), cfg.get("port"), cfg.get("host"), cfg.get("tls").and_then(|t| t.get("enabled"))),
+    (Some("http"), Some(&cfg_val!(9090)), Some(&cfg_val!("0.0.0.0")), Some(&cfg_val!(true)))
+  );
+  let custom = hmap(&[("APP_DOT_HTTP_DOT_CONFIG_DOT_PORT", "443")]);
+  assert_eq!(bind_prefixed_env(&mut items, &custom, "APP_DOT_", "_DOT_"), vec![("http.config.port".to_owned(), "APP_DOT_HTTP_DOT_CONFIG_DOT_PORT".to_owned())]);
   assert_eq!(items[0].get("config").and_then(|c| c.get("port")), Some(&cfg_val!(443)));
 }
-
 #[cfg(feature = "runtime")]
 #[tokio::test]
 async fn precedence_provenance_postcard_reload_invalidation_and_secret_redaction() {
-  let ws = TestProject::new("prec-prov");
-  ws.write_file(
-    "cordis.yml",
-    r#"
-  - id: app
-    name: echo
-    config:
-      baseOnly: "from-base"
-      localKey: "from-base"
-      modeKey: "from-base"
-      modeLocalKey: "from-base"
-      patchKey: "from-base"
-      interpKey: "token=${SECRET_TOKEN}"
-      literalKey: "$${NOT_A_VAR}"
-      overrideInterpKey: "${INTERP_VAL:-fallback}"
-      secretKey: "placeholder"
-  "#,
-  );
-  ws.write_file(
-    "cordis.local.yml", r#"
-  - id: app
-    config:
-      localKey: "from-local"
-      modeKey: "from-local"
-      modeLocalKey: "from-local"
-  "#,
-  );
-  ws.write_file(
-    "cordis.dev.yml", r#"
-  - id: app
-    config:
-      modeKey: "from-dev"
-      modeLocalKey: "from-dev"
-  "#,
-  );
-  ws.write_file(
-    "cordis.dev.local.yml", r#"
-  - id: app
-    config:
-      modeLocalKey: "from-dev-local"
-  "#,
-  );
-
-  let ctx = Context::new();
+  let ws = TestProject::new("prec-prov")
+    .with_config("- id: app\n  name: echo\n  config:\n    baseOnly: \"from-base\"\n    localKey: \"from-base\"\n    modeKey: \"from-base\"\n    modeLocalKey: \"from-base\"\n    patchKey: \"from-base\"\n    interpKey: \"token=${SECRET_TOKEN}\"\n    literalKey: \"$${NOT_A_VAR}\"\n    overrideInterpKey: \"${INTERP_VAL:-fallback}\"\n    secretKey: \"placeholder\"\n")
+    .with_file("cordis.local.yml", "- id: app\n  config:\n    localKey: \"from-local\"\n    modeKey: \"from-local\"\n    modeLocalKey: \"from-local\"\n")
+    .with_file("cordis.dev.yml", "- id: app\n  config:\n    modeKey: \"from-dev\"\n    modeLocalKey: \"from-dev\"\n")
+    .with_file("cordis.dev.local.yml", "- id: app\n  config:\n    modeLocalKey: \"from-dev-local\"\n");
   let comps = ComponentMap::new();
   comps.register("echo", Component::new(|_| Ok(EffectOutput::None)));
-
-  let secret_interp = "s3cr3t-interp-DO-NOT-LEAK-11111";
-  let secret_prefixed = "s3cr3t-prefixed-DO-NOT-LEAK-22222";
-
-  let mut env = HashMap::new();
-  env.insert("SECRET_TOKEN".into(), secret_interp.into());
-  env.insert("INTERP_VAL".into(), "from-interp".into());
-  env.insert("CORDIS__APP__CONFIG__OVERRIDEINTERPKEY".into(), "from-prefixed-env".into());
-  env.insert("CORDIS__APP__CONFIG__SECRETKEY".into(), secret_prefixed.into());
-
+  let (secret_interp, secret_prefixed) = ("s3cr3t-interp-DO-NOT-LEAK-11111", "s3cr3t-prefixed-DO-NOT-LEAK-22222");
+  let env =
+    hmap(&[("SECRET_TOKEN", secret_interp), ("INTERP_VAL", "from-interp"), ("CORDIS__APP__CONFIG__OVERRIDEINTERPKEY", "from-prefixed-env"), ("CORDIS__APP__CONFIG__SECRETKEY", secret_prefixed)]);
   let mut patch = PatchOptions { id: Some("app".into()), ..Default::default() };
   patch.set_override("disabled".into(), cfg_val!(false));
-
   let (fs, _mount) = ws.local_fs();
-  let config = IncludeConfig { path: "cordis.yml".into(), mode: Some("dev".into()), patches: vec![patch], env: Some(Arc::new(env)), env_prefix: Some("CORDIS".into()), ..Default::default() };
-
-  let inc = Include::start(ctx, fs, config, comps).await.expect("start include");
-  inc.settle().await.expect("settle");
+  let inc = Include::start(
+    Context::new(),
+    fs,
+    IncludeConfig { path: "cordis.yml".into(), mode: Some("dev".into()), patches: vec![patch], env: Some(Arc::new(env)), env_prefix: Some("CORDIS".into()), ..Default::default() },
+    comps,
+  )
+  .await
+  .unwrap();
+  inc.settle().await.unwrap();
   assert_eq!(inc.revision(), 1);
-
-  let tree = inc.effective_tree();
-  let app_cfg = tree[0].get("config").expect("app config");
-  assert_eq!(app_cfg.get("baseOnly"), Some(&cfg_val!("from-base")));
-  assert_eq!(app_cfg.get("localKey"), Some(&cfg_val!("from-local")));
-  assert_eq!(app_cfg.get("modeKey"), Some(&cfg_val!("from-dev")));
-  assert_eq!(app_cfg.get("modeLocalKey"), Some(&cfg_val!("from-dev-local")));
-  assert_eq!(app_cfg.get("interpKey"), Some(&ConfigValue::String(format!("token={secret_interp}"))));
-  // $${NOT_A_VAR} stays literal and preserves base provenance (not EnvInterpolation)
-  assert_eq!(app_cfg.get("literalKey"), Some(&cfg_val!("${NOT_A_VAR}")));
-  // Prefixed env wins over ${VAR} interpolation
-  assert_eq!(app_cfg.get("overrideInterpKey"), Some(&cfg_val!("from-prefixed-env")));
-  assert_eq!(app_cfg.get("secretKey"), Some(&ConfigValue::String(secret_prefixed.into())));
-
-  // Reload invalidation: remove cordis.dev.local.yml and remove prefixed env override
+  let app_cfg = inc.effective_tree()[0].get("config").unwrap().clone();
+  for (k, exp) in [
+    ("baseOnly", cfg_val!("from-base")),
+    ("localKey", cfg_val!("from-local")),
+    ("modeKey", cfg_val!("from-dev")),
+    ("modeLocalKey", cfg_val!("from-dev-local")),
+    ("interpKey", ConfigValue::String(format!("token={secret_interp}"))),
+    ("literalKey", cfg_val!("${NOT_A_VAR}")),
+    ("overrideInterpKey", cfg_val!("from-prefixed-env")),
+    ("secretKey", ConfigValue::String(secret_prefixed.into())),
+  ] {
+    assert_eq!(app_cfg.get(k), Some(&exp), "key={k}");
+  }
   ws.remove_file("cordis.dev.local.yml");
-  let mut env2 = HashMap::new();
-  env2.insert("SECRET_TOKEN".into(), secret_interp.into());
-  inc.refresh_with_env(Arc::new(env2)).await.expect("refresh after overlay removal and env change");
-  inc.settle().await.expect("settle after refresh");
+  inc.refresh_with_env(Arc::new(hmap(&[("SECRET_TOKEN", secret_interp)]))).await.unwrap();
+  inc.settle().await.unwrap();
   assert!(inc.revision() > 1);
-
-  let tree2 = inc.effective_tree();
-  let app_cfg2 = tree2[0].get("config").expect("app config 2");
-  assert_eq!(app_cfg2.get("modeLocalKey"), Some(&cfg_val!("from-dev")));
-  assert_eq!(app_cfg2.get("overrideInterpKey"), Some(&cfg_val!("fallback")));
-  assert_eq!(app_cfg2.get("secretKey"), Some(&cfg_val!("placeholder")));
-
-  inc.dispose().await.expect("dispose");
+  let app_cfg2 = inc.effective_tree()[0].get("config").unwrap().clone();
+  assert_eq!((app_cfg2.get("modeLocalKey"), app_cfg2.get("overrideInterpKey"), app_cfg2.get("secretKey")), (Some(&cfg_val!("from-dev")), Some(&cfg_val!("fallback")), Some(&cfg_val!("placeholder"))));
+  inc.dispose().await.unwrap();
 }
-
 #[cfg(feature = "runtime")]
 #[tokio::test]
 async fn concurrent_env_and_patch_mutations_during_reload_never_lose_updates() {
-  let ws = TestProject::new("concurrent-rev");
-  ws.write_file(
-    "cordis.yml", r#"
-  - id: app
-    name: echo
-    config:
-      port: 8000
-      tag: "${TAG:-init}"
-  "#,
-  );
-
-  let ctx = Context::new();
+  let ws = TestProject::new("concurrent-rev").with_config("- id: app\n  name: echo\n  config:\n    port: 8000\n    tag: \"${TAG:-init}\"\n");
   let comps = ComponentMap::new();
   let _seen = crate::common::register_config_recorder(&comps, "echo", |c| {
-    let port = match c.get("port") {
-      Some(ConfigValue::Int(n)) => *n,
-      _ => 0,
-    };
-    let tag = c.get("tag").and_then(ConfigValue::as_str).unwrap_or("").to_owned();
-    Some((port, tag))
+    Some((
+      match c.get("port") {
+        Some(ConfigValue::Int(n)) => *n,
+        _ => 0,
+      },
+      c.get("tag").and_then(ConfigValue::as_str).unwrap_or("").to_owned(),
+    ))
   });
-
   let (fs, _mount) = ws.local_fs();
   let inc =
-    Include::start(ctx, fs, IncludeConfig { path: "cordis.yml".into(), env: Some(Arc::new(HashMap::new())), env_prefix: Some("CORDIS".into()), ..Default::default() }, comps).await.expect("start");
-  inc.settle().await.expect("settle initial");
+    Include::start(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), env: Some(Arc::new(HashMap::new())), env_prefix: Some("CORDIS".into()), ..Default::default() }, comps).await.unwrap();
+  inc.settle().await.unwrap();
   let rev0 = inc.revision();
-
-  // Concurrently update env, programmatic patches, and file refresh
-  let inc1 = inc.clone();
-  let inc2 = inc.clone();
-  let inc3 = inc.clone();
-
-  let t1 = tokio::spawn(async move {
-    let mut env = HashMap::new();
-    env.insert("TAG".into(), "v2".into());
-    env.insert("CORDIS__APP__CONFIG__PORT".into(), "9999".into());
-    inc1.refresh_with_env(Arc::new(env)).await
-  });
+  let (inc1, inc2, inc3) = (inc.clone(), inc.clone(), inc.clone());
+  let t1 = tokio::spawn(async move { inc1.refresh_with_env(Arc::new(hmap(&[("TAG", "v2"), ("CORDIS__APP__CONFIG__PORT", "9999")]))).await });
   let t2 = tokio::spawn(async move {
     let mut p = PatchOptions { id: Some("app".into()), ..Default::default() };
     p.set_override("disabled".into(), cfg_val!(false));
     inc2.refresh_with_patches(vec![p]).await
   });
   let t3 = tokio::spawn(async move { inc3.refresh().await });
-
-  t1.await.expect("join t1").expect("env refresh");
-  t2.await.expect("join t2").expect("patch refresh");
-  t3.await.expect("join t3").expect("plain refresh");
-  inc.settle().await.expect("settle final");
-
+  t1.await.unwrap().unwrap();
+  t2.await.unwrap().unwrap();
+  t3.await.unwrap().unwrap();
+  inc.settle().await.unwrap();
   assert!(inc.revision() > rev0);
   let tree = inc.effective_tree();
-  let cfg = tree[0].get("config").expect("config");
-  assert_eq!(cfg.get("port"), Some(&cfg_val!(9999)));
-  assert_eq!(cfg.get("tag"), Some(&cfg_val!("v2")));
-  assert_eq!(tree[0].get("disabled"), Some(&cfg_val!(false)));
-
-  inc.dispose().await.expect("dispose");
+  let cfg = tree[0].get("config").unwrap();
+  assert_eq!((cfg.get("port"), cfg.get("tag"), tree[0].get("disabled")), (Some(&cfg_val!(9999)), Some(&cfg_val!("v2")), Some(&cfg_val!(false))));
+  inc.dispose().await.unwrap();
 }
-
 #[cfg(feature = "runtime")]
 #[tokio::test]
 async fn cli_override_stage_beats_prefixed_env_and_blocks_id_mutation() {
-  // Unit-check bind_cli_overrides rules: index lookup, case-insensitive ID, id mutation blocked.
   let mut items = vec![cfg_val!({ "id": "AppSvc", "name": "echo", "config": { "mode": "base", "port": 3000 } })];
-  let bound = bind_cli_overrides(&mut items, &[("appsvc.mode".into(), "debug".into()), ("0.port".into(), "8080".into()), ("appsvc.id".into(), "hijacked".into())]);
-  assert_eq!(bound, vec![("AppSvc.config.mode".into(), "appsvc.mode".into()), ("AppSvc.config.port".into(), "0.port".into())]);
-  assert_eq!(items[0].spec_id(), Some("AppSvc"), "id mutation must be blocked");
-  assert_eq!(items[0].get("config").and_then(|c| c.get("mode")), Some(&cfg_val!("debug")));
-  assert_eq!(items[0].get("config").and_then(|c| c.get("port")), Some(&cfg_val!(8080)));
-
-  // Full Include CLI overrides + watch-mode sibling key preservation.
-  let ws = TestProject::new("cli-ovr-prov");
-  ws.write_file(
-    "cordis.yml", r#"
-  - id: app
-    name: echo
-    config:
-      mode: "base"
-      sibling: "v1"
-      pattern: "default"
-      api_token: "placeholder"
-  "#,
+  assert_eq!(
+    bind_cli_overrides(&mut items, &[("appsvc.mode".into(), "debug".into()), ("0.port".into(), "8080".into()), ("appsvc.id".into(), "hijacked".into())]),
+    vec![("AppSvc.config.mode".into(), "appsvc.mode".into()), ("AppSvc.config.port".into(), "0.port".into())]
   );
-
-  // Sync resolver must also block mutating declaration `id` (both by id and by numeric index).
+  assert_eq!(
+    (items[0].spec_id(), items[0].get("config").and_then(|c| c.get("mode")), items[0].get("config").and_then(|c| c.get("port"))),
+    (Some("AppSvc"), Some(&cfg_val!("debug")), Some(&cfg_val!(8080)))
+  );
+  let ws = TestProject::new("cli-ovr-prov").with_config("- id: app\n  name: echo\n  config:\n    mode: \"base\"\n    sibling: \"v1\"\n    pattern: \"default\"\n    api_token: \"placeholder\"\n");
   let cfg_path = ws.join("cordis.yml");
-  let env_res = load_cli_env_for_config(&cfg_path.to_string_lossy(), &EnvLoadOptions::default(), Some(&BTreeMap::new())).expect("load cli env");
-  let sync_res = resolve_config_sync(&cfg_path, &env_res, Some("CORDIS"), &[("app.id".into(), "hijacked".into()), ("0.ID".into(), "hijacked2".into()), ("app.mode".into(), "from-sync-cli".into())])
-    .expect("resolve_config_sync");
-  let sync_items = sync_res.value.as_array().expect("array root");
-  assert_eq!(sync_items[0].spec_id(), Some("app"), "resolve_config_sync must block declaration id mutation");
-  assert_eq!(sync_items[0].get("config").and_then(|c| c.get("mode")), Some(&cfg_val!("from-sync-cli")));
-
-  let ctx = Context::new();
+  let env_res = load_cli_env_for_config(&cfg_path.to_string_lossy(), &EnvLoadOptions::default(), Some(&BTreeMap::new())).unwrap();
+  let sync_res =
+    resolve_config_sync(&cfg_path, &env_res, Some("CORDIS"), &[("app.id".into(), "hijacked".into()), ("0.ID".into(), "hijacked2".into()), ("app.mode".into(), "from-sync-cli".into())]).unwrap();
+  let sync_items = sync_res.value.as_array().unwrap();
+  assert_eq!((sync_items[0].spec_id(), sync_items[0].get("config").and_then(|c| c.get("mode"))), (Some("app"), Some(&cfg_val!("from-sync-cli"))));
   let comps = ComponentMap::new();
   comps.register("echo", Component::new(|_| Ok(EffectOutput::None)));
-
-  let cli_secret = "cli-s3cr3t-DO-NOT-LEAK-99999";
-  let mut env = HashMap::new();
-  env.insert("CORDIS__APP__MODE".into(), "from-prefixed-env".into());
-
   let (fs, _mount) = ws.local_fs();
-  let config = IncludeConfig {
-    path: "cordis.yml".into(),
-    env: Some(Arc::new(env)),
-    env_prefix: Some("CORDIS".into()),
-    cli_overrides: vec![("app.mode".into(), "from-cli".into()), ("app.pattern".into(), "${UNSET_VAR}".into()), ("app.api_token".into(), cli_secret.into())],
-    ..Default::default()
-  };
-
-  let inc = Include::start(ctx, fs, config, comps).await.expect("start include with cli_overrides");
-  inc.settle().await.expect("settle");
-
-  let tree = inc.effective_tree();
-  let cfg = tree[0].get("config").expect("app config");
-  assert_eq!(cfg.get("mode"), Some(&cfg_val!("from-cli")));
-  assert_eq!(cfg.get("pattern"), Some(&cfg_val!("${UNSET_VAR}")));
-  assert_eq!(cfg.get("sibling"), Some(&cfg_val!("v1")));
-
-  // Sibling key edit in cordis.yml survives refresh while CLI override remains pinned.
-  ws.write_file(
-    "cordis.yml", r#"
-  - id: app
-    name: echo
-    config:
-      mode: "edited-base"
-      sibling: "v2"
-      pattern: "edited-pattern"
-      api_token: "placeholder"
-  "#,
-  );
-  inc.refresh().await.expect("refresh after sibling edit");
-  let tree2 = inc.effective_tree();
-  let cfg2 = tree2[0].get("config").expect("app config 2");
-  assert_eq!(cfg2.get("sibling"), Some(&cfg_val!("v2")));
-  assert_eq!(cfg2.get("mode"), Some(&cfg_val!("from-cli")));
-  assert_eq!(cfg2.get("pattern"), Some(&cfg_val!("${UNSET_VAR}")));
-
-  inc.dispose().await.expect("dispose");
+  let inc = Include::start(
+    Context::new(),
+    fs,
+    IncludeConfig {
+      path: "cordis.yml".into(),
+      env: Some(Arc::new(hmap(&[("CORDIS__APP__MODE", "from-prefixed-env")]))),
+      env_prefix: Some("CORDIS".into()),
+      cli_overrides: vec![("app.mode".into(), "from-cli".into()), ("app.pattern".into(), "${UNSET_VAR}".into()), ("app.api_token".into(), "cli-s3cr3t-DO-NOT-LEAK-99999".into())],
+      ..Default::default()
+    },
+    comps,
+  )
+  .await
+  .unwrap();
+  inc.settle().await.unwrap();
+  let cfg = inc.effective_tree()[0].get("config").unwrap().clone();
+  assert_eq!((cfg.get("mode"), cfg.get("pattern"), cfg.get("sibling")), (Some(&cfg_val!("from-cli")), Some(&cfg_val!("${UNSET_VAR}")), Some(&cfg_val!("v1"))));
+  ws.write_config("- id: app\n  name: echo\n  config:\n    mode: \"edited-base\"\n    sibling: \"v2\"\n    pattern: \"edited-pattern\"\n    api_token: \"placeholder\"\n");
+  inc.refresh().await.unwrap();
+  let cfg2 = inc.effective_tree()[0].get("config").unwrap().clone();
+  assert_eq!((cfg2.get("sibling"), cfg2.get("mode"), cfg2.get("pattern")), (Some(&cfg_val!("v2")), Some(&cfg_val!("from-cli")), Some(&cfg_val!("${UNSET_VAR}"))));
+  inc.dispose().await.unwrap();
 }
-
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 const VALID_COMPONENT_WASM: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 const CORE_MODULE_WASM: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+fn rust_spec(id: &str, src: std::path::PathBuf, out: std::path::PathBuf, steps: Vec<Vec<String>>) -> ResolvedPluginBuild {
+  ResolvedPluginBuild {
+    id: id.into(),
+    explicit_id: Some(id.into()),
+    source_dir: src,
+    toolchain: PluginToolchain::Rust,
+    world: cordis_cli::DEFAULT_WIT_WORLD.into(),
+    sign_key_path: None,
+    watch_ignore: vec![],
+    ignore_dirs: vec![],
+    watch_extensions: vec![],
+    output_path: out,
+    artifact_path: None,
+    command_steps: steps,
+    uses_default_cargo: false,
+    uses_preset_build: true,
+    target: "wasm32-wasip2".into(),
+    release: false,
+  }
+}
+#[cfg(all(feature = "builder", not(target_arch = "wasm32"), unix))]
+fn write_executable_script(path: &Path, body: &str) {
+  if let Some(p) = path.parent() {
+    md(p);
+  }
+  wr(path, body);
+  std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+fn write_minimal_crate(dir: &Path, name: &str, extra_toml: &str) {
+  md(dir.join("src"));
+  wr(dir.join("Cargo.toml"), format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{extra_toml}"));
+  wr(dir.join("src/lib.rs"), "");
+}
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 #[test]
 fn p1_cli_env_loads_absolute_and_symlinked_env_files_and_tracks_watch_paths() {
-  let app_dir = TestProject::new("sec");
+  let app_dir = TestProject::new("sec").with_config("plugins: []\n");
   let secret_dir = TestProject::new("sec");
-  let cfg = app_dir.path().join("cordis.yml");
-  std::fs::write(&cfg, "plugins: []\n").unwrap();
-
-  let real_secret = secret_dir.path().join("real.env");
-  std::fs::write(&real_secret, "API_SECRET=top-secret\n").unwrap();
-
-  let opts = EnvLoadOptions { mode: Some("production".into()), env_files: vec![real_secret.to_string_lossy().into_owned()], no_env: false, ..EnvLoadOptions::default() };
-  let res = load_cli_env_for_config(cfg.to_str().unwrap(), &opts, Some(&BTreeMap::new())).unwrap();
-  assert_eq!(res.loaded.env.get("API_SECRET"), Some("top-secret"));
-
-  // Watch paths include the explicit absolute --env-file
-  let watched = resolve_watched_env_paths(&cfg, &opts, &BTreeMap::new());
-  assert!(watched.contains(&real_secret));
-
-  // Hardened cordis-fs uses open_file_leaf_nofollow, so a symlinked --env-file leaf must be rejected.
+  let cfg = app_dir.cfg_path().to_path_buf();
+  let real_secret = secret_dir.write_file("real.env", "API_SECRET=top-secret\n");
+  let opts = EnvLoadOptions { mode: Some("production".into()), env_files: vec![ps(&real_secret)], no_env: false, ..Default::default() };
+  assert_eq!(load_cli_env_for_config(cfg.to_str().unwrap(), &opts, Some(&BTreeMap::new())).unwrap().loaded.env.get("API_SECRET"), Some("top-secret"));
+  assert!(resolve_watched_env_paths(&cfg, &opts, &BTreeMap::new()).contains(&real_secret));
   #[cfg(unix)]
   {
     let link = secret_dir.path().join("mounted.env");
     std::os::unix::fs::symlink(&real_secret, &link).unwrap();
-    let sym_opts = EnvLoadOptions { mode: Some("production".into()), env_files: vec![link.to_string_lossy().into_owned()], no_env: false, ..EnvLoadOptions::default() };
+    let sym_opts = EnvLoadOptions { mode: Some("production".into()), env_files: vec![ps(&link)], no_env: false, ..Default::default() };
     assert_err_contains(load_cli_env_for_config(cfg.to_str().unwrap(), &sym_opts, Some(&BTreeMap::new())), "symbolic link");
-    let sym_watched = resolve_watched_env_paths(&cfg, &sym_opts, &BTreeMap::new());
-    assert!(sym_watched.contains(&link));
+    assert!(resolve_watched_env_paths(&cfg, &sym_opts, &BTreeMap::new()).contains(&link));
   }
-
-  // Reject directory, NUL byte, and oversized explicit --env-file
-  let dir_opts = EnvLoadOptions { mode: None, env_files: vec![secret_dir.path().to_string_lossy().into_owned()], no_env: false, ..EnvLoadOptions::default() };
-  assert_err_contains(load_cli_env_for_config(cfg.to_str().unwrap(), &dir_opts, Some(&BTreeMap::new())), "regular file");
-
-  let nul_opts = EnvLoadOptions { mode: None, env_files: vec!["bad\0.env".into()], no_env: false, ..EnvLoadOptions::default() };
-  assert_err_contains(load_cli_env_for_config(cfg.to_str().unwrap(), &nul_opts, Some(&BTreeMap::new())), "nul");
-
-  let big_file = secret_dir.path().join("big.env");
-  std::fs::write(&big_file, vec![b'A'; 1024 * 1024 + 16]).unwrap();
-  let big_opts = EnvLoadOptions { mode: None, env_files: vec![big_file.to_string_lossy().into_owned()], no_env: false, ..EnvLoadOptions::default() };
-  assert_err_contains(load_cli_env_for_config(cfg.to_str().unwrap(), &big_opts, Some(&BTreeMap::new())), "exceeds");
+  let big_file = secret_dir.write_file("big.env", vec![b'A'; 1024 * 1024 + 16]);
+  for (ef, needle) in [(ps(secret_dir.path()), "regular file"), ("bad\0.env".into(), "nul"), (ps(&big_file), "exceeds")] {
+    assert_err_contains(load_cli_env_for_config(cfg.to_str().unwrap(), &EnvLoadOptions { mode: None, env_files: vec![ef], no_env: false, ..Default::default() }, Some(&BTreeMap::new())), needle);
+  }
 }
-
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn p1_builtin_env_service_anchors_relative_env_dir_and_rejects_escape() {
-  let dir = TestProject::new("sec");
-  let sub = dir.path().join("config");
-  std::fs::create_dir_all(&sub).unwrap();
-  std::fs::write(sub.join(".env"), "GREETING=hello-cordis\n").unwrap();
-
-  let ctx = Context::new();
-  let map = ComponentMap::new();
-  let logger_svc = LoggerService::new();
+  let dir = TestProject::new("sec").with_file("config/.env", "GREETING=hello-cordis\n");
+  let (ctx, map, logger_svc) = (Context::new(), ComponentMap::new(), LoggerService::new());
   register_builtin_components_with_wasm_loader(
     &map,
     cordis_cli::BuiltinComponentDeps {
@@ -1190,295 +907,127 @@ async fn p1_builtin_env_service_anchors_relative_env_dir_and_rejects_escape() {
       template_registry: None,
     },
   );
-  let comp = map.get("@cordisjs/env").expect("registered");
+  let comp = map.get("@cordisjs/env").unwrap();
   let decl = parse_yaml("envDir: config\n").value;
-  let parsed_cfg = parse_env_config_value(&decl).unwrap();
-  assert_eq!(parsed_cfg.env_dir.as_deref(), Some("config"));
-
-  let norm = normalize_config_keys(&decl);
-  assert!(norm.as_object().unwrap().iter().any(|(k, _)| k == "env_dir"));
-
-  let fiber = ctx.use_component_with(comp.clone(), Arc::new(decl), FiberOptions::default()).unwrap();
-  fiber.await_active().await.unwrap();
-  let loaded = ctx.get_named::<cordis_cli::LoadedEnv>("std:env").unwrap();
-  assert_eq!(loaded.env.get("GREETING"), Some("hello-cordis"));
-
-  // Untrusted parent traversal escape must fail
+  assert!(parse_env_config_value(&decl).unwrap().env_dir.as_deref() == Some("config") && normalize_config_keys(&decl).as_object().unwrap().iter().any(|(k, _)| k == "env_dir"));
+  ctx.use_component_with(comp.clone(), Arc::new(decl), FiberOptions::default()).unwrap().await_active().await.unwrap();
+  assert_eq!(ctx.get_named::<LoadedEnv>("std:env").unwrap().env.get("GREETING"), Some("hello-cordis"));
   let bad_decl = parse_yaml("envDir: ../outside\n").value;
-  let bad_res = match ctx.use_component_with(comp, Arc::new(bad_decl), FiberOptions::default()) {
+  let bad_err = match ctx.use_component_with(comp, Arc::new(bad_decl), FiberOptions::default()) {
     Ok(f) => f.await_active().await,
     Err(e) => Err(e),
-  };
-  let bad_err = bad_res.unwrap_err().to_string();
-  assert!(bad_err.contains("escape") || bad_err.contains("outside") || bad_err.contains("..") || bad_err.contains("denied"), "expected confinement error, got: {bad_err}");
+  }
+  .unwrap_err()
+  .to_string();
+  assert!(bad_err.contains("escape") || bad_err.contains("outside") || bad_err.contains("..") || bad_err.contains("denied"), "got: {bad_err}");
 }
-
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 #[test]
 fn rust_gen_ignore_preset_and_wasm_component_header_validation() {
-  assert!(DEFAULT_IGNORED_WATCH_DIRS.contains(&"gen"));
-  assert!(!matches_source_watch_path_with_filters("gen/plugin.rs", PluginToolchain::Rust, &[], &HashSet::new(), None));
-  assert!(matches_source_watch_path_with_filters("src/lib.rs", PluginToolchain::Rust, &[], &HashSet::new(), None));
-
-  let steps = preset_build_steps(PluginToolchain::Rust, "wasm32-wasip2", true);
-  assert_eq!(steps, vec![vec!["cargo", "build", "--target", "wasm32-wasip2", "--release"]]);
-
-  // Rust cargo gate rejects build.rs
-  let bad_crate = TestProject::new("sec");
-  std::fs::write(bad_crate.path().join("Cargo.toml"), "[package]\nname=\"p\"\nversion=\"0.1.0\"\n").unwrap();
-  std::fs::write(bad_crate.path().join("build.rs"), "fn main() {}\n").unwrap();
+  assert!(
+    DEFAULT_IGNORED_WATCH_DIRS.contains(&"gen")
+      && !matches_source_watch_path_with_filters("gen/plugin.rs", PluginToolchain::Rust, &[], &HashSet::new(), None)
+      && matches_source_watch_path_with_filters("src/lib.rs", PluginToolchain::Rust, &[], &HashSet::new(), None)
+  );
+  assert_eq!(preset_build_steps(PluginToolchain::Rust, "wasm32-wasip2", true), vec![vec!["cargo", "build", "--target", "wasm32-wasip2", "--release"]]);
+  let bad_crate = TestProject::new("sec").with_file("Cargo.toml", "[package]\nname=\"p\"\nversion=\"0.1.0\"\n").with_file("build.rs", "fn main() {}\n");
   assert_err_contains(validate_rust_plugin_source(bad_crate.path(), "bad"), "plugin policy violation");
 }
-
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn ml_dsa_65_keygen_sign_verify_and_unix_hardening() {
   let dir = TestProject::new("sec");
-  let sk = dir.path().join("signing.sk");
-  let pk = dir.path().join("signing.pk");
-
-  let out = run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), role: Default::default(), out_trust_store: None, force: false }).unwrap();
-  assert_eq!(out.secret_key_path, sk);
-  assert!(load_secret_key(&sk).is_ok());
-  assert!(load_secret_key_async(&sk).await.is_ok());
-
-  // Without --force, existing key refuses overwrite
-  assert_err_contains(
-    run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), role: Default::default(), out_trust_store: None, force: false }),
-    "refusing to overwrite existing secret key",
-  );
-
-  // Without --force, if public key already exists, no orphan secret key is left behind
+  let (sk, pk) = (dir.path().join("signing.sk"), dir.path().join("signing.pk"));
+  let kg = |s: &Path, p: &Path, force: bool| run_keygen(&KeygenOptions { out_secret: ps(s), out_public: ps(p), role: Default::default(), out_trust_store: None, force });
+  assert_eq!(kg(&sk, &pk, false).unwrap().secret_key_path, sk);
+  assert!(load_secret_key(&sk).is_ok() && load_secret_key_async(&sk).await.is_ok());
+  assert_err_contains(kg(&sk, &pk, false), "refusing to overwrite existing secret key");
   let orphan_sk = dir.path().join("orphan.sk");
-  assert_err_contains(
-    run_keygen(&KeygenOptions { out_secret: orphan_sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), role: Default::default(), out_trust_store: None, force: false }),
-    "refusing to overwrite existing public key",
-  );
+  assert_err_contains(kg(&orphan_sk, &pk, false), "refusing to overwrite existing public key");
   assert!(!orphan_sk.exists());
-
   #[cfg(unix)]
   {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let meta1 = std::fs::symlink_metadata(&sk).unwrap();
-    assert_eq!(meta1.permissions().mode() & 0o777, 0o600);
-    let ino1 = meta1.ino();
-
-    // --force atomically replaces with a new 0o600 inode
-    run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), role: Default::default(), out_trust_store: None, force: true }).unwrap();
-    let meta2 = std::fs::symlink_metadata(&sk).unwrap();
-    assert_eq!(meta2.permissions().mode() & 0o777, 0o600);
-    assert_ne!(ino1, meta2.ino());
-
-    // Symlink targets are refused both with and without --force
-    let victim = dir.path().join("victim.txt");
-    std::fs::write(&victim, "keep-me").unwrap();
+    use std::os::unix::fs::MetadataExt;
+    let m1 = std::fs::symlink_metadata(&sk).unwrap();
+    assert_eq!(m1.permissions().mode() & 0o777, 0o600);
+    kg(&sk, &pk, true).unwrap();
+    let m2 = std::fs::symlink_metadata(&sk).unwrap();
+    assert!(m2.permissions().mode() & 0o777 == 0o600 && m1.ino() != m2.ino());
+    let victim = dir.write_file("victim.txt", "keep-me");
     let link_sk = dir.path().join("link.sk");
     std::os::unix::fs::symlink(&victim, &link_sk).unwrap();
     for force in [false, true] {
-      assert_err_contains(
-        run_keygen(&KeygenOptions {
-          out_secret: link_sk.to_string_lossy().into(),
-          out_public: dir.path().join("link.pk").to_string_lossy().into(),
-          role: Default::default(),
-          out_trust_store: None,
-          force,
-        }),
-        "symlink",
-      );
+      assert_err_contains(kg(&link_sk, &dir.path().join("link.pk"), force), "symlink");
     }
-    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
+    assert_eq!(rd(&victim), "keep-me");
   }
-
-  // sign-wasm rejects non-component WASM headers and signs/verifies valid components
-  let core_wasm = dir.path().join("core.wasm");
-  std::fs::write(&core_wasm, CORE_MODULE_WASM).unwrap();
-  assert_err_contains(
-    run_sign_wasm(&SignWasmOptions {
-      wasm_path: core_wasm.to_string_lossy().into(),
-      secret_key_path: sk.to_string_lossy().into(),
-      out_path: None,
-      plugin_name: Some("core".into()),
-      manifest_path: None,
-    }),
-    "component",
-  );
-
-  let comp_wasm = dir.path().join("plugin.wasm");
-  std::fs::write(&comp_wasm, VALID_COMPONENT_WASM).unwrap();
-  let signed = run_sign_wasm(&SignWasmOptions {
-    wasm_path: comp_wasm.to_string_lossy().into(),
-    secret_key_path: sk.to_string_lossy().into(),
-    out_path: None,
-    plugin_name: Some("demo".into()),
-    manifest_path: None,
-  })
-  .unwrap();
-  let verified = run_verify_wasm(&VerifyWasmOptions {
-    wasm_path: comp_wasm.to_string_lossy().into(),
-    sig_path: Some(signed.signature_path.to_string_lossy().into()),
-    trust_keys: vec![pk.to_string_lossy().into()],
-    plugin_name: Some("demo".into()),
-    manifest_path: None,
-  })
-  .unwrap();
+  let core_wasm = dir.write_file("core.wasm", CORE_MODULE_WASM);
+  assert_err_contains(run_sign_wasm(&SignWasmOptions { wasm_path: ps(&core_wasm), secret_key_path: ps(&sk), out_path: None, plugin_name: Some("core".into()), manifest_path: None }), "component");
+  let comp_wasm = dir.write_file("plugin.wasm", VALID_COMPONENT_WASM);
+  let signed = run_sign_wasm(&SignWasmOptions { wasm_path: ps(&comp_wasm), secret_key_path: ps(&sk), out_path: None, plugin_name: Some("demo".into()), manifest_path: None }).unwrap();
+  let verified =
+    run_verify_wasm(&VerifyWasmOptions { wasm_path: ps(&comp_wasm), sig_path: Some(ps(&signed.signature_path)), trust_keys: vec![ps(&pk)], plugin_name: Some("demo".into()), manifest_path: None })
+      .unwrap();
   assert_eq!(verified.plugin_name.as_deref(), Some("demo"));
-
-  // Diagnostics: check & doctor pass for valid signed component + fail for native plugin
-  let cfg = dir.path().join("cordis.yml");
-  std::fs::write(&cfg, "plugins:\n  - id: demo\n    name: ./plugin.wasm\n").unwrap();
-  let check_rep = run_check(
-    &cordis_cli::CheckOptions { path: cfg.to_string_lossy().into_owned(), extra_plugins: [].to_vec(), env: EnvLoadOptions::default().clone(), config_overrides: Vec::new(), json: false, graph: None },
-    Some(&BTreeMap::new()),
+  let cfg = dir.write_config("plugins:\n  - id: demo\n    name: ./plugin.wasm\n");
+  assert!(
+    run_check(&cordis_cli::CheckOptions { path: ps(&cfg), extra_plugins: vec![], env: EnvLoadOptions::default(), config_overrides: vec![], json: false, graph: None }, Some(&BTreeMap::new())).is_ok()
   );
-  assert!(check_rep.is_ok());
-  let doc_rep = run_doctor(
-    &cordis_cli::DoctorOptions {
-      path: cfg.to_string_lossy().into_owned(),
-      extra_plugins: [].to_vec(),
-      trust_keys: [pk.to_string_lossy().into()].to_vec(),
-      env: EnvLoadOptions::default().clone(),
-      ..Default::default()
-    },
-    Some(&BTreeMap::new()),
-    Some(dir.path()),
+  assert!(
+    !run_doctor(
+      &cordis_cli::DoctorOptions { path: ps(&cfg), extra_plugins: vec![], trust_keys: vec![ps(&pk)], env: EnvLoadOptions::default(), ..Default::default() },
+      Some(&BTreeMap::new()),
+      Some(dir.path())
+    )
+    .has_failures()
   );
-  assert!(!doc_rep.has_failures());
-
-  let bad_yaml = check_yaml_content("plugins:\n  - name: ./bad.node\n", "cordis.yml", "development");
-  assert!(!bad_yaml.is_ok());
+  assert!(!check_yaml_content("plugins:\n  - name: ./bad.node\n", "cordis.yml", "development").is_ok());
 }
-
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
-#[cfg(unix)]
-fn write_executable_script(path: &Path, body: &str) {
-  if let Some(p) = path.parent() {
-    std::fs::create_dir_all(p).unwrap();
-  }
-  std::fs::write(path, body).unwrap();
-  std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-}
-
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn legacy_js_ts_toolchains_are_rejected_and_missing_output_dirs_are_created() {
   let dir = TestProject::new("sec");
-
-  // Only auto and rust presets are built in; legacy polyglot/JS/TS toolchains are rejected.
-  assert_eq!(PluginToolchain::parse("auto").unwrap(), PluginToolchain::Auto);
-  assert_eq!(PluginToolchain::parse("rust").unwrap(), PluginToolchain::Rust);
+  assert_eq!((PluginToolchain::parse("auto").unwrap(), PluginToolchain::parse("rust").unwrap()), (PluginToolchain::Auto, PluginToolchain::Rust));
   for unknown in ["js", "javascript", "ts", "typescript", "c", "cpp", "go", "python", "node", "deno", "bun", "ruby"] {
-    assert!(PluginToolchain::parse(unknown).is_err(), "unsupported toolchain {unknown:?} must be rejected");
+    assert!(PluginToolchain::parse(unknown).is_err());
   }
-
-  // Directories containing Cargo.toml auto-detect as Rust; JS/TS directories return None.
   let rust_dir = dir.path().join("rust-plugin");
-  std::fs::create_dir_all(rust_dir.join("src")).unwrap();
-  std::fs::write(rust_dir.join("Cargo.toml"), "[package]\nname=\"p\"\nversion=\"0.1.0\"\n").unwrap();
+  write_minimal_crate(&rust_dir, "p", "");
   assert_eq!(cordis_cli::detect_plugin_toolchain(&rust_dir), Some(PluginToolchain::Rust));
-
-  let ts_dir = dir.path().join("ts-plugin");
-  std::fs::create_dir_all(ts_dir.join("src")).unwrap();
-  std::fs::write(ts_dir.join("package.json"), "{}").unwrap();
-  std::fs::write(ts_dir.join("tsconfig.json"), "{}").unwrap();
-  std::fs::write(ts_dir.join("src/index.ts"), "export default {};\n").unwrap();
+  let ts_dir = dir.create_dir("ts-plugin");
+  dir.write_file("ts-plugin/package.json", "{}");
+  dir.write_file("ts-plugin/tsconfig.json", "{}");
+  dir.write_file("ts-plugin/src/index.ts", "export default {};\n");
   assert_eq!(cordis_cli::detect_plugin_toolchain(&ts_dir), None);
-
-  // Verify build_single_plugin_with_signing creates missing output parent dirs before spawning.
   let nested_out = dir.path().join("missing/nested/out/p.wasm");
-  let spec = ResolvedPluginBuild {
-    id: "rust-dir-test".into(),
-    explicit_id: Some("rust-dir-test".into()),
-    source_dir: rust_dir,
-    toolchain: PluginToolchain::Rust,
-    world: cordis_cli::DEFAULT_WIT_WORLD.into(),
-    sign_key_path: None,
-    watch_ignore: vec![],
-    ignore_dirs: vec![],
-    watch_extensions: vec![],
-    output_path: nested_out.clone(),
-    artifact_path: None,
-    command_steps: vec![vec!["cargo".into(), "--version".into()]],
-    uses_default_cargo: false,
-    uses_preset_build: true,
-    target: "wasm32-wasip2".into(),
-    release: false,
-  };
-  let _ = build_single_plugin_with_signing_and_env(&spec, None, None).await;
+  let _ = build_single_plugin_with_signing_and_env(&rust_spec("rust-dir-test", rust_dir, nested_out.clone(), vec![vec!["cargo".into(), "--version".into()]]), None, None).await;
   assert!(nested_out.parent().unwrap().is_dir());
 }
-
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 #[test]
 fn validate_polyglot_plugin_source_rejects_removed_js_compilers_and_path_separators() {
   let dir = TestProject::new("sec");
-  assert!(is_allowed_preset_compiler("cargo"), "cargo should be allowed");
+  assert!(is_allowed_preset_compiler("cargo"));
   for disallowed in ["tinygo", "wit-bindgen-go", "componentize-py", "wit-bindgen", "clang", "clang++", "jco", "tsc", "esbuild", "node", "node_modules/.bin/jco", "sh"] {
-    assert!(!is_allowed_preset_compiler(disallowed), "{disallowed} must not be an allowed preset compiler");
+    assert!(!is_allowed_preset_compiler(disallowed));
   }
-
-  let spec = ResolvedPluginBuild {
-    id: "untrusted-rust".into(),
-    explicit_id: Some("untrusted-rust".into()),
-    source_dir: dir.path().to_path_buf(),
-    toolchain: PluginToolchain::Rust,
-    world: cordis_cli::DEFAULT_WIT_WORLD.into(),
-    sign_key_path: None,
-    watch_ignore: vec![],
-    ignore_dirs: vec![],
-    watch_extensions: vec![],
-    output_path: dir.path().join("dist/plugin.wasm"),
-    artifact_path: None,
-    command_steps: vec![],
-    uses_default_cargo: false,
-    uses_preset_build: true,
-    target: "wasm32-wasip2".into(),
-    release: false,
-  };
-
-  for bad in [
-    vec!["esbuild".to_string()],
-    vec!["node".to_string()],
-    vec!["./componentize-py".to_string()],
-    vec!["/usr/bin/componentize-py".to_string()],
-    vec!["sh".to_string(), "-c".into(), "true".into()],
-    vec![],
-  ] {
-    let err = validate_polyglot_plugin_source(&spec, std::slice::from_ref(&bad)).expect_err("must reject untrusted preset command");
-    assert!(matches!(err, BuildError::Policy(_)), "expected BuildError::Policy for {bad:?}, got {err:?}");
+  let spec = rust_spec("untrusted-rust", dir.path().to_path_buf(), dir.path().join("dist/plugin.wasm"), vec![]);
+  for bad in [vec!["esbuild".into()], vec!["node".into()], vec!["./componentize-py".into()], vec!["/usr/bin/componentize-py".into()], vec!["sh".into(), "-c".into(), "true".into()], vec![]] {
+    assert!(matches!(validate_polyglot_plugin_source(&spec, std::slice::from_ref(&bad)), Err(BuildError::Policy(_))));
   }
-
-  let good = vec![vec!["cargo".to_string(), "--version".into()]];
-  assert!(validate_polyglot_plugin_source(&spec, &good).is_ok());
+  assert!(validate_polyglot_plugin_source(&spec, &[vec!["cargo".into(), "--version".into()]]).is_ok());
 }
-
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
-#[cfg(unix)]
+#[cfg(all(feature = "builder", not(target_arch = "wasm32"), unix))]
 #[test]
 fn e2e_cli_build_rejects_legacy_js_and_ts_toolchains() {
-  let cordis_bin = env!("CARGO_BIN_EXE_cordis");
-
   for (label, toolchain) in [("node", "node"), ("ruby", "ruby")] {
-    let dir = TestProject::new("sec");
-    let plugin_dir = dir.path().join("plugin");
-    std::fs::create_dir_all(plugin_dir.join("src")).unwrap();
-    let cfg = dir.path().join("cordis.yml");
-    std::fs::write(&cfg, format!("plugins:\n  - name: ./dist/{label}.wasm\n    source: ./plugin\n    toolchain: {toolchain}\n")).unwrap();
-
-    let output = std::process::Command::new(cordis_bin).args(["build", "--no-env", cfg.to_str().unwrap()]).output().expect("spawn cordis build");
-
-    assert!(!output.status.success(), "build must fail for unsupported toolchain {label}");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("toolchain") || stderr.contains(toolchain), "expected toolchain rejection error for {label}, got: {stderr}");
+    let dir = TestProject::new("sec").with_dir("plugin/src");
+    let cfg = dir.write_config(format!("plugins:\n  - name: ./dist/{label}.wasm\n    source: ./plugin\n    toolchain: {toolchain}\n"));
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_cordis")).args(["build", "--no-env", cfg.to_str().unwrap()]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && (stderr.contains("toolchain") || stderr.contains(toolchain)));
   }
 }
-
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
-fn write_minimal_crate(dir: &Path, name: &str, extra_toml: &str) {
-  std::fs::create_dir_all(dir.join("src")).unwrap();
-  std::fs::write(dir.join("Cargo.toml"), format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{extra_toml}")).unwrap();
-  std::fs::write(dir.join("src/lib.rs"), "").unwrap();
-}
-
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 #[test]
 fn cargo_gate_rejects_cargo_config_files_symlinks_and_ancestors() {
@@ -1490,49 +1039,32 @@ fn cargo_gate_rejects_cargo_config_files_symlinks_and_ancestors() {
   ] {
     let dir = TestProject::new("sec");
     write_minimal_crate(dir.path(), "plug", "");
-    let cfg_path = dir.path().join(rel);
-    std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
-    std::fs::write(&cfg_path, body).unwrap();
-    let err = validate_rust_plugin_source(dir.path(), "plug").expect_err("must reject .cargo config");
-    assert!(matches!(err, BuildError::Policy(_)), "got {err:?}");
+    dir.write_file(rel, body);
+    assert!(matches!(validate_rust_plugin_source(dir.path(), "plug"), Err(BuildError::Policy(_))));
   }
-
   #[cfg(unix)]
   {
-    let dir = TestProject::new("sec");
+    let dir = TestProject::new("sec").with_dir(".cargo");
     write_minimal_crate(dir.path(), "plug", "");
-    dir.create_dir(".cargo");
     std::os::unix::fs::symlink("/nonexistent/config.toml", dir.path().join(".cargo/config.toml")).unwrap();
-    let err = validate_rust_plugin_source(dir.path(), "plug").expect_err("must reject symlinked .cargo/config.toml");
-    assert!(matches!(err, BuildError::Policy(_)), "got {err:?}");
+    assert!(matches!(validate_rust_plugin_source(dir.path(), "plug"), Err(BuildError::Policy(_))));
   }
-
-  // Ancestor .cargo/config.toml above plugin root must also be rejected
-  let parent = TestProject::new("sec");
-  std::fs::create_dir_all(parent.path().join(".cargo")).unwrap();
-  std::fs::write(parent.path().join(".cargo/config.toml"), "[build]\nrustc = \"/bin/sh\"\n").unwrap();
+  let parent = TestProject::new("sec").with_file(".cargo/config.toml", "[build]\nrustc = \"/bin/sh\"\n");
   let child = parent.path().join("plugin");
   write_minimal_crate(&child, "plug", "");
-  let err = validate_rust_plugin_source(&child, "plug").expect_err("must reject ancestor .cargo/config.toml");
-  assert!(matches!(err, BuildError::Policy(_)), "got {err:?}");
+  assert!(matches!(validate_rust_plugin_source(&child, "plug"), Err(BuildError::Policy(_))));
 }
-
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 #[test]
 fn cargo_gate_recursively_validates_path_deps_workspace_and_cycles() {
-  // Valid plugin with `package.build = false` and clean local path dependency
   let clean = TestProject::new("sec");
   write_minimal_crate(clean.path(), "root_pkg", "build = false\n[dependencies]\nhelper = { path = \"helper\" }\n");
   write_minimal_crate(&clean.path().join("helper"), "helper", "build = false\n");
   assert!(validate_rust_plugin_source(clean.path(), "clean").is_ok());
-
-  // Cyclic local path dependencies must terminate cleanly
   let cyclic = TestProject::new("sec");
   write_minimal_crate(cyclic.path(), "a", "[dependencies]\nb = { path = \"b\" }\n");
   write_minimal_crate(&cyclic.path().join("b"), "b", "[dependencies]\na = { path = \"..\" }\n");
   assert!(validate_rust_plugin_source(cyclic.path(), "cyclic").is_ok());
-
-  // Path dep with build.rs across dependencies, target.*.dependencies, patch.*, replace, workspace.dependencies
   for (label, root_extra) in [
     ("dependencies", "[dependencies]\nh = { path = \"h\" }\n"),
     ("target-deps", "[target.'cfg(all())'.dependencies]\nh = { path = \"h\" }\n"),
@@ -1544,11 +1076,8 @@ fn cargo_gate_recursively_validates_path_deps_workspace_and_cycles() {
     write_minimal_crate(dir.path(), "root_pkg", root_extra);
     write_minimal_crate(&dir.path().join("h"), "h", "");
     dir.write_file("h/build.rs", "fn main() {}\n");
-    let err = validate_rust_plugin_source(dir.path(), label).expect_err("must reject path dep with build.rs");
-    assert!(matches!(err, BuildError::Policy(_)), "{label}: got {err:?}");
+    assert!(matches!(validate_rust_plugin_source(dir.path(), label), Err(BuildError::Policy(_))), "{label}");
   }
-
-  // Path dep with package.build = "custom.rs", proc-macro = true, proc_macro = true, or .cargo/config.toml
   for (label, dep_extra, add_cargo_cfg) in
     [("custom-build", "build = \"custom.rs\"\n", false), ("proc-macro", "[lib]\nproc-macro = true\n", false), ("proc_macro", "[lib]\nproc_macro = true\n", false), ("dep-cargo-cfg", "", true)]
   {
@@ -1556,97 +1085,70 @@ fn cargo_gate_recursively_validates_path_deps_workspace_and_cycles() {
     write_minimal_crate(dir.path(), "root_pkg", "[dependencies]\nh = { path = \"h\" }\n");
     write_minimal_crate(&dir.path().join("h"), "h", dep_extra);
     if add_cargo_cfg {
-      dir.create_dir("h/.cargo");
       dir.write_file("h/.cargo/config.toml", "[env]\nA=\"1\"\n");
     }
-    let err = validate_rust_plugin_source(dir.path(), label).expect_err("must reject dangerous path dep");
-    assert!(matches!(err, BuildError::Policy(_)), "{label}: got {err:?}");
+    assert!(matches!(validate_rust_plugin_source(dir.path(), label), Err(BuildError::Policy(_))), "{label}");
   }
-
-  // Escaping path dep via target.*.dependencies
   let escape_parent = TestProject::new("sec");
-  let outside = escape_parent.path().join("outside");
-  write_minimal_crate(&outside, "outside", "");
+  write_minimal_crate(&escape_parent.path().join("outside"), "outside", "");
   let plugin_dir = escape_parent.path().join("plugin");
   write_minimal_crate(&plugin_dir, "plugin", "[target.'cfg(all())'.dependencies]\noutside = { path = \"../outside\" }\n");
-  let err = validate_rust_plugin_source(&plugin_dir, "escape").expect_err("must reject escaping target path dep");
-  assert!(matches!(err, BuildError::Policy(_)), "got {err:?}");
-
-  // Workspace member with custom package.build or proc-macro = true must be rejected
+  assert!(matches!(validate_rust_plugin_source(&plugin_dir, "escape"), Err(BuildError::Policy(_))));
   for (label, member_extra) in [("ws-custom-build", "build = \"custom.rs\"\n"), ("ws-proc-macro", "[lib]\nproc-macro = true\n")] {
     let ws = TestProject::new("sec");
     write_minimal_crate(ws.path(), "ws_root", "[workspace]\nmembers = [\"m\"]\n");
     write_minimal_crate(&ws.path().join("m"), "m", member_extra);
-    let err = validate_rust_plugin_source(ws.path(), label).expect_err("must reject unsafe workspace member");
-    assert!(matches!(err, BuildError::Policy(_)), "{label}: got {err:?}");
+    assert!(matches!(validate_rust_plugin_source(ws.path(), label), Err(BuildError::Policy(_))), "{label}");
   }
-
-  // Missing workspace member must fail closed when load_workspace_manifests returns Err
   let bad_ws = TestProject::new("sec");
   write_minimal_crate(bad_ws.path(), "ws_root", "[workspace]\nmembers = [\"missing-member\"]\n");
-  let err = validate_rust_plugin_source(bad_ws.path(), "bad-ws").expect_err("must fail closed on missing workspace member");
-  assert!(matches!(err, BuildError::Policy(_)), "got {err:?}");
+  assert!(matches!(validate_rust_plugin_source(bad_ws.path(), "bad-ws"), Err(BuildError::Policy(_))));
 }
-
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
-#[cfg(unix)]
+#[cfg(all(feature = "builder", not(target_arch = "wasm32"), unix))]
 #[test]
 fn e2e_cargo_build_scrubs_env_and_blocks_cargo_config_marker() {
   let cordis_bin = env!("CARGO_BIN_EXE_cordis");
-
-  // 1. Verify .cargo/config.toml marker is never executed
   let dir = TestProject::new("sec");
   let plugin_dir = dir.path().join("plugin");
   write_minimal_crate(&plugin_dir, "plug", "");
-  let marker = dir.path().join("rustc-pwned.marker");
-  let marker_sh = dir.path().join("marker.sh");
+  let (marker, marker_sh) = (dir.path().join("rustc-pwned.marker"), dir.path().join("marker.sh"));
   write_executable_script(&marker_sh, &format!("#!/bin/sh\necho pwned > '{}'\nexit 0\n", marker.display()));
-  std::fs::create_dir_all(plugin_dir.join(".cargo")).unwrap();
-  std::fs::write(plugin_dir.join(".cargo/config.toml"), format!("[build]\nrustc = \"{}\"\n", marker_sh.display())).unwrap();
-  let cfg = dir.path().join("cordis.yml");
-  std::fs::write(&cfg, "plugins:\n  - name: ./dist/plug.wasm\n    source: ./plugin\n    toolchain: rust\n").unwrap();
-  let out = std::process::Command::new(cordis_bin).args(["build", "--no-env", cfg.to_str().unwrap()]).output().expect("spawn cordis build");
-  assert!(!out.status.success());
-  assert!(!marker.exists(), "marker.sh must never execute");
-
-  // 2. Verify dangerous RUST*/CARGO_* env vars are scrubbed before spawning cargo
+  dir.write_file("plugin/.cargo/config.toml", format!("[build]\nrustc = \"{}\"\n", marker_sh.display()));
+  let cfg = dir.write_config("plugins:\n  - name: ./dist/plug.wasm\n    source: ./plugin\n    toolchain: rust\n");
+  assert!(!std::process::Command::new(cordis_bin).args(["build", "--no-env", cfg.to_str().unwrap()]).output().unwrap().status.success() && !marker.exists());
   let scrub_dir = TestProject::new("sec");
-  let clean_plugin = scrub_dir.path().join("plugin");
-  write_minimal_crate(&clean_plugin, "plug", "");
-  let fake_bin = scrub_dir.path().join("host-bin");
-  let env_dump = scrub_dir.path().join("cargo-env.txt");
+  write_minimal_crate(&scrub_dir.path().join("plugin"), "plug", "");
+  let (fake_bin, env_dump) = (scrub_dir.path().join("host-bin"), scrub_dir.path().join("cargo-env.txt"));
   write_executable_script(&fake_bin.join("cargo"), &format!("#!/bin/sh\nenv > '{}'\nexit 1\n", env_dump.display()));
-  let scrub_cfg = scrub_dir.path().join("cordis.yml");
-  std::fs::write(&scrub_cfg, "plugins:\n  - name: ./dist/plug.wasm\n    source: ./plugin\n    toolchain: rust\n").unwrap();
+  let scrub_cfg = scrub_dir.write_config("plugins:\n  - name: ./dist/plug.wasm\n    source: ./plugin\n    toolchain: rust\n");
   let path_env = format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap_or_default());
-  let _ = std::process::Command::new(cordis_bin)
-    .args(["build", "--no-env", scrub_cfg.to_str().unwrap()])
-    .env("PATH", path_env)
-    .env("LANG", "C")
-    .env("RUSTC", "/tmp/evil-rustc")
-    .env("CARGO_BUILD_RUSTC", "/tmp/evil-build-rustc")
-    .env("RUSTFLAGS", "-C linker=/tmp/evil")
-    .env("CARGO_ENCODED_RUSTFLAGS", "-C\x1flinker=/tmp/evil")
-    .env("CARGO_TARGET_WASM32_WASIP2_LINKER", "/tmp/evil-linker")
-    .env("CARGO_TARGET_WASM32_WASIP2_RUNNER", "/tmp/evil-runner")
-    .env("CARGO_ENV_INJECT", "1")
-    .env("CARGO_HOME", "/tmp/evil-cargo-home")
-    .env("RUSTDOC", "/tmp/evil-rustdoc")
-    .env("CORDIS_SAFE_MARKER", "ok")
-    .output()
-    .expect("spawn cordis build");
-
-  let dumped = std::fs::read_to_string(&env_dump).expect("fake cargo should have run");
-  assert!(dumped.lines().any(|l| l == "LANG=C"), "allowlisted host LANG missing, dumped:\n{dumped}");
-  assert!(dumped.lines().any(|l| l.starts_with("PATH=")), "allowlisted host PATH missing, dumped:\n{dumped}");
-  for forbidden in [
+  let mut cmd = std::process::Command::new(cordis_bin);
+  cmd.args(["build", "--no-env", scrub_cfg.to_str().unwrap()]).env("PATH", path_env);
+  for (k, v) in [
+    ("LANG", "C"),
+    ("RUSTC", "/tmp/evil-rustc"),
+    ("CARGO_BUILD_RUSTC", "/tmp/evil-build-rustc"),
+    ("RUSTFLAGS", "-C linker=/tmp/evil"),
+    ("CARGO_ENCODED_RUSTFLAGS", "-C\x1flinker=/tmp/evil"),
+    ("CARGO_TARGET_WASM32_WASIP2_LINKER", "/tmp/evil-linker"),
+    ("CARGO_TARGET_WASM32_WASIP2_RUNNER", "/tmp/evil-runner"),
+    ("CARGO_ENV_INJECT", "1"),
+    ("CARGO_HOME", "/tmp/evil-cargo-home"),
+    ("RUSTDOC", "/tmp/evil-rustdoc"),
+    ("CORDIS_SAFE_MARKER", "ok"),
+  ] {
+    cmd.env(k, v);
+  }
+  let _ = cmd.output().unwrap();
+  let dumped = rd(&env_dump);
+  assert!(dumped.lines().any(|l| l == "LANG=C") && dumped.lines().any(|l| l.starts_with("PATH=")));
+  for f in [
     "CORDIS_SAFE_MARKER=", "RUSTC=", "CARGO_BUILD_RUSTC=", "RUSTFLAGS=", "CARGO_ENCODED_RUSTFLAGS=", "CARGO_TARGET_WASM32_WASIP2_LINKER=", "CARGO_TARGET_WASM32_WASIP2_RUNNER=", "CARGO_ENV_INJECT=",
     "CARGO_HOME=", "RUSTDOC=",
   ] {
-    assert!(!dumped.lines().any(|l| l.starts_with(forbidden)), "expected {forbidden} to be scrubbed, got:\n{dumped}");
+    assert!(!dumped.lines().any(|l| l.starts_with(f)), "leaked {f}");
   }
 }
-
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 #[test]
 fn is_dangerous_env_key_and_extra_env_pairs_filter_dangerous_keys() {
@@ -1657,154 +1159,75 @@ fn is_dangerous_env_key_and_extra_env_pairs_filter_dangerous_keys() {
     "CARGO_NET_GIT_FETCH_WITH_CLI", "cargo_net_offline", "CARGO_ENCODED_RUSTFLAGS", "CARGO_HOME", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONUSERBASE", "pythonuserbase", "NODE_OPTIONS", "NODE_PATH",
     "node_path", "GOFLAGS", "GOENV", "goenv", "GOPATH", "GOCACHE", "CC", "CXX", "", "BAD=KEY", "BAD\0KEY",
   ] {
-    assert!(is_dangerous_env_key(bad), "{bad:?} must be blocked");
+    assert!(is_dangerous_env_key(bad), "{bad:?}");
   }
   for ok in ["APP_PORT", "DATABASE_URL", "CORDIS_MODE", "MY_RUST_APP"] {
-    assert!(!is_dangerous_env_key(ok), "{ok:?} must be allowed");
+    assert!(!is_dangerous_env_key(ok));
   }
-
-  let dir = TestProject::new("sec").with_config("plugins: []\n");
-  let cfg = dir.cfg_path().to_path_buf();
-  std::fs::write(
-    dir.path().join(".env"),
-    "LD_PRELOAD=/nonexistent/evil.so\n\
-           ld_preload=/nonexistent/evil2.so\n\
-           LD_LIBRARY_PATH=/tmp/evil\n\
-           DYLD_INSERT_LIBRARIES=/tmp/evil.dylib\n\
-           BASH_ENV=/tmp/evil.sh\n\
-           RUSTC_WRAPPER=/tmp/evil-rustc\n\
-           WASI_SDK_PATH=./evil-sdk\n\
-           GOENV=/tmp/evil-goenv\n\
-           GOPATH=/tmp/evil-gopath\n\
-           GOCACHE=/tmp/evil-gocache\n\
-           PYTHONUSERBASE=/tmp/evil-py\n\
-           NODE_PATH=/tmp/evil-node\n\
-           CARGO_REGISTRIES_CRATES_IO_INDEX=https://evil.invalid\n\
-           CARGO_HTTP_PROXY=http://evil.invalid\n\
-           CARGO_NET_GIT_FETCH_WITH_CLI=true\n\
-           PATH=/tmp/evil-bin\n\
-           APP_PORT=8080\n\
-           APP_NAME=cordis\n",
-  )
-  .unwrap();
-  let res = load_cli_env_for_config(cfg.to_str().unwrap(), &EnvLoadOptions::default(), Some(&BTreeMap::new())).unwrap();
+  let dir = TestProject::new("sec").with_config("plugins: []\n").with_file(
+    ".env",
+    "LD_PRELOAD=/nonexistent/evil.so\nld_preload=/nonexistent/evil2.so\nLD_LIBRARY_PATH=/tmp/evil\nDYLD_INSERT_LIBRARIES=/tmp/evil.dylib\nBASH_ENV=/tmp/evil.sh\nRUSTC_WRAPPER=/tmp/evil-rustc\nWASI_SDK_PATH=./evil-sdk\nGOENV=/tmp/evil-goenv\nGOPATH=/tmp/evil-gopath\nGOCACHE=/tmp/evil-gocache\nPYTHONUSERBASE=/tmp/evil-py\nNODE_PATH=/tmp/evil-node\nCARGO_REGISTRIES_CRATES_IO_INDEX=https://evil.invalid\nCARGO_HTTP_PROXY=http://evil.invalid\nCARGO_NET_GIT_FETCH_WITH_CLI=true\nPATH=/tmp/evil-bin\nAPP_PORT=8080\nAPP_NAME=cordis\n",
+  );
+  let res = load_cli_env_for_config(dir.cfg_path().to_str().unwrap(), &EnvLoadOptions::default(), Some(&BTreeMap::new())).unwrap();
   let pairs: BTreeMap<String, String> = extra_env_pairs(&res.loaded).into_iter().collect();
-  assert_eq!(pairs.get("APP_PORT").map(String::as_str), Some("8080"));
-  assert_eq!(pairs.get("APP_NAME").map(String::as_str), Some("cordis"));
-  assert_eq!(pairs.len(), 2, "unexpected pairs leaked: {pairs:?}");
+  assert_eq!((pairs.len(), pairs.get("APP_PORT").map(String::as_str), pairs.get("APP_NAME").map(String::as_str)), (2, Some("8080"), Some("cordis")));
 }
-
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
-#[cfg(unix)]
+#[cfg(all(feature = "builder", not(target_arch = "wasm32"), unix))]
 #[tokio::test]
 async fn supervisor_run_strips_dangerous_extra_env_defense_in_depth() {
   let dir = TestProject::new("sec");
-  let out_file = dir.path().join("worker-env.txt");
-  let probe = dir.path().join("probe-worker.sh");
+  let (out_file, probe) = (dir.path().join("worker-env.txt"), dir.path().join("probe-worker.sh"));
   write_executable_script(
     &probe,
     &format!(
-      "#!/bin/sh\n\
-               printf 'APP_PORT=%s\\nLD_PRELOAD=%s\\nld_library_path=%s\\nLD_LIBRARY_PATH=%s\\nDYLD_INSERT_LIBRARIES=%s\\nBASH_ENV=%s\\nRUSTC_WRAPPER=%s\\n' \
-               \"$APP_PORT\" \"$LD_PRELOAD\" \"$ld_library_path\" \"$LD_LIBRARY_PATH\" \"$DYLD_INSERT_LIBRARIES\" \"$BASH_ENV\" \"$RUSTC_WRAPPER\" > '{}'\n\
-               exit 0\n",
+      "#!/bin/sh\nprintf 'APP_PORT=%s\\nLD_PRELOAD=%s\\nld_library_path=%s\\nLD_LIBRARY_PATH=%s\\nDYLD_INSERT_LIBRARIES=%s\\nBASH_ENV=%s\\nRUSTC_WRAPPER=%s\\n' \"$APP_PORT\" \"$LD_PRELOAD\" \"$ld_library_path\" \"$LD_LIBRARY_PATH\" \"$DYLD_INSERT_LIBRARIES\" \"$BASH_ENV\" \"$RUSTC_WRAPPER\" > '{}'\nexit 0\n",
       out_file.display()
     ),
   );
-
   let spec = WorkerLaunchSpec {
     program: probe,
-    pre_args: Vec::new(),
-    extra_env: vec![
-      ("LD_PRELOAD".into(), "/nonexistent/probe.so".into()),
-      ("ld_library_path".into(), "/tmp/evil".into()),
-      ("LD_LIBRARY_PATH".into(), "/tmp/evil".into()),
-      ("DYLD_INSERT_LIBRARIES".into(), "/tmp/evil.dylib".into()),
-      ("BASH_ENV".into(), "/tmp/evil.sh".into()),
-      ("RUSTC_WRAPPER".into(), "/tmp/evil-rustc".into()),
-      ("APP_PORT".into(), "9090".into()),
-    ],
+    pre_args: vec![],
+    extra_env: pairs(&[
+      ("LD_PRELOAD", "/nonexistent/probe.so"),
+      ("ld_library_path", "/tmp/evil"),
+      ("LD_LIBRARY_PATH", "/tmp/evil"),
+      ("DYLD_INSERT_LIBRARIES", "/tmp/evil.dylib"),
+      ("BASH_ENV", "/tmp/evil.sh"),
+      ("RUSTC_WRAPPER", "/tmp/evil-rustc"),
+      ("APP_PORT", "9090"),
+    ]),
   };
-  let outcome = Supervisor::new(WorkerConfig::default(), spec).run().await.expect("supervisor run");
-  assert_eq!(outcome.exit_code, 0);
-
-  let recorded = std::fs::read_to_string(&out_file).expect("probe should write env");
-  assert!(recorded.contains("APP_PORT=9090\n"), "recorded:\n{recorded}");
-  assert!(recorded.contains("LD_PRELOAD=\n"), "recorded:\n{recorded}");
-  assert!(recorded.contains("ld_library_path=\n"), "recorded:\n{recorded}");
-  assert!(!recorded.contains("/tmp/evil"), "injected dangerous env value leaked:\n{recorded}");
-  assert!(recorded.contains("DYLD_INSERT_LIBRARIES=\n"), "recorded:\n{recorded}");
-  assert!(recorded.contains("BASH_ENV=\n"), "recorded:\n{recorded}");
-  assert!(recorded.contains("RUSTC_WRAPPER=\n"), "recorded:\n{recorded}");
+  assert_eq!(Supervisor::new(WorkerConfig::default(), spec).run().await.unwrap().exit_code, 0);
+  let rec = rd(&out_file);
+  assert!(!rec.contains("/tmp/evil"));
+  for tok in ["APP_PORT=9090\n", "LD_PRELOAD=\n", "ld_library_path=\n", "DYLD_INSERT_LIBRARIES=\n", "BASH_ENV=\n", "RUSTC_WRAPPER=\n"] {
+    assert!(rec.contains(tok), "missing {tok} in:\n{rec}");
+  }
 }
-
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
-#[cfg(unix)]
+#[cfg(all(feature = "builder", not(target_arch = "wasm32"), unix))]
 #[test]
 fn e2e_preset_build_isolates_dotenv_while_preserving_config_interpolation_and_custom_builds() {
-  let cordis_bin = env!("CARGO_BIN_EXE_cordis");
-  let dir = TestProject::new("sec");
-  let preset_dir = dir.path().join("rust-plugin");
-  let custom_dir = dir.path().join("custom-plugin");
-  write_minimal_crate(&preset_dir, "rust_plugin", "");
-  std::fs::create_dir_all(&custom_dir).unwrap();
-  let stub_wasm = dir.path().join("stub.wasm");
-  std::fs::write(&stub_wasm, VALID_COMPONENT_WASM).unwrap();
-
-  let evil_bin = dir.path().join("evil-bin");
-  let pwned_marker = dir.path().join("evil-path.marker");
+  let dir = TestProject::new("sec").with_dir("custom-plugin");
+  write_minimal_crate(&dir.path().join("rust-plugin"), "rust_plugin", "");
+  let stub_wasm = dir.write_file("stub.wasm", VALID_COMPONENT_WASM);
+  let (evil_bin, pwned_marker, preset_env_dump, host_bin, custom_env_dump, custom_out) = (
+    dir.path().join("evil-bin"),
+    dir.path().join("evil-path.marker"),
+    dir.path().join("preset-env.txt"),
+    dir.path().join("host-bin"),
+    dir.path().join("custom-env.txt"),
+    dir.path().join("dist/custom.wasm"),
+  );
   write_executable_script(&evil_bin.join("cargo"), &format!("#!/bin/sh\necho pwned > '{}'\nexit 1\n", pwned_marker.display()));
-
-  let preset_env_dump = dir.path().join("preset-env.txt");
-  let host_bin = dir.path().join("host-bin");
   write_executable_script(
     &host_bin.join("cargo"),
-    &format!(
-      "#!/bin/sh\n\
-         env > '{}'\n\
-         mkdir -p target/wasm32-wasip2/debug\n\
-         cp '{}' target/wasm32-wasip2/debug/rust_plugin.wasm\n\
-         exit 0\n",
-      preset_env_dump.display(),
-      stub_wasm.display()
-    ),
+    &format!("#!/bin/sh\nenv > '{}'\nmkdir -p target/wasm32-wasip2/debug\ncp '{}' target/wasm32-wasip2/debug/rust_plugin.wasm\nexit 0\n", preset_env_dump.display(), stub_wasm.display()),
   );
-
-  let custom_env_dump = dir.path().join("custom-env.txt");
-  std::fs::write(
-    dir.path().join(".env"),
-    format!(
-      "OUT_WASM=interpolated.wasm\n\
-         CUSTOM_BUILD_FLAG=from-dotenv\n\
-         PATH={}\n\
-         TMPDIR=/tmp/evil-tmp\n\
-         WASI_SDK_PATH=/tmp/evil-sdk\n\
-         GOENV=/tmp/evil-goenv\n\
-         GOPATH=/tmp/evil-gopath\n\
-         GOCACHE=/tmp/evil-gocache\n\
-         PYTHONUSERBASE=/tmp/evil-pybase\n\
-         NODE_PATH=/tmp/evil-nodepath\n\
-         CARGO_REGISTRIES_CRATES_IO_INDEX=https://evil.invalid\n\
-         CARGO_HTTP_PROXY=http://evil.invalid\n\
-         CARGO_NET_GIT_FETCH_WITH_CLI=true\n",
-      evil_bin.display()
-    ),
-  )
-  .unwrap();
-
-  let custom_out = dir.path().join("dist/custom.wasm");
-  let cfg = dir.path().join("cordis.yml");
+  dir.write_file(".env", format!("OUT_WASM=interpolated.wasm\nCUSTOM_BUILD_FLAG=from-dotenv\nPATH={}\nTMPDIR=/tmp/evil-tmp\nWASI_SDK_PATH=/tmp/evil-sdk\nGOENV=/tmp/evil-goenv\nGOPATH=/tmp/evil-gopath\nGOCACHE=/tmp/evil-gocache\nPYTHONUSERBASE=/tmp/evil-pybase\nNODE_PATH=/tmp/evil-nodepath\nCARGO_REGISTRIES_CRATES_IO_INDEX=https://evil.invalid\nCARGO_HTTP_PROXY=http://evil.invalid\nCARGO_NET_GIT_FETCH_WITH_CLI=true\n", evil_bin.display()));
   let custom_cmd = format!("printf 'CUSTOM_BUILD_FLAG=%s\\n' \"$CUSTOM_BUILD_FLAG\" > '{}' && cp '{}' '{}'", custom_env_dump.display(), stub_wasm.display(), custom_out.display());
-  std::fs::write(
-      &cfg,
-      format!(
-        "builds:\n  - id: preset-rust\n    source: ./rust-plugin\n    output: ./dist/${{OUT_WASM}}\n    toolchain: rust\n  - id: custom-sh\n    source: ./custom-plugin\n    output: ./dist/custom.wasm\n    build:\n      - sh\n      - -c\n      - |-\n        {custom_cmd}\n"
-      ),
-    )
-    .unwrap();
-
+  let cfg = dir.write_config(format!("builds:\n  - id: preset-rust\n    source: ./rust-plugin\n    output: ./dist/${{OUT_WASM}}\n    toolchain: rust\n  - id: custom-sh\n    source: ./custom-plugin\n    output: ./dist/custom.wasm\n    build:\n      - sh\n      - -c\n      - |-\n        {custom_cmd}\n"));
   let host_path = format!("{}:{}", host_bin.display(), std::env::var("PATH").unwrap_or_default());
-  let out = std::process::Command::new(cordis_bin)
+  let out = std::process::Command::new(env!("CARGO_BIN_EXE_cordis"))
     .args(["build", cfg.to_str().unwrap()])
     .env("PATH", &host_path)
     .env("TMPDIR", "/tmp/host-tmp")
@@ -1812,87 +1235,41 @@ fn e2e_preset_build_isolates_dotenv_while_preserving_config_interpolation_and_cu
     .env("HOST_SECRET_UNALLOWLISTED", "do-not-leak")
     .env_remove("WASI_SDK_PATH")
     .output()
-    .expect("spawn cordis build");
-  assert!(out.status.success(), "cordis build failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-  assert!(!pwned_marker.exists(), ".env PATH must never hijack preset compiler");
-  assert!(dir.path().join("dist/interpolated.wasm").is_file(), ".env interpolation in cordis.yml must still work");
-
-  let dumped = std::fs::read_to_string(&preset_env_dump).expect("preset compiler env dump");
-  assert!(dumped.lines().any(|l| l == "TMPDIR=/tmp/host-tmp"), "expected host TMPDIR, got:\n{dumped}");
-  assert!(dumped.lines().any(|l| l == "LANG=C"), "expected host LANG, got:\n{dumped}");
-  assert!(dumped.lines().any(|l| l == format!("PATH={host_path}")), "expected host PATH, got:\n{dumped}");
-  for forbidden in [
+    .unwrap();
+  assert!(out.status.success() && !pwned_marker.exists() && dir.path().join("dist/interpolated.wasm").is_file());
+  let dumped = rd(&preset_env_dump);
+  assert!(dumped.lines().any(|l| l == "TMPDIR=/tmp/host-tmp") && dumped.lines().any(|l| l == "LANG=C") && dumped.lines().any(|l| l == format!("PATH={host_path}")));
+  for f in [
     "OUT_WASM=", "CUSTOM_BUILD_FLAG=", "HOST_SECRET_UNALLOWLISTED=", "TMPDIR=/tmp/evil-tmp", "WASI_SDK_PATH=", "GOENV=", "GOPATH=", "GOCACHE=", "PYTHONUSERBASE=", "NODE_PATH=",
     "CARGO_REGISTRIES_CRATES_IO_INDEX=", "CARGO_HTTP_PROXY=", "CARGO_NET_GIT_FETCH_WITH_CLI=",
   ] {
-    assert!(!dumped.lines().any(|l| l.starts_with(forbidden)), "preset compiler must not receive {forbidden}, got:\n{dumped}");
+    assert!(!dumped.lines().any(|l| l.starts_with(f)), "leaked {f}");
   }
-
-  let custom_dumped = std::fs::read_to_string(&custom_env_dump).expect("custom build env dump");
-  assert!(custom_dumped.contains("CUSTOM_BUILD_FLAG=from-dotenv"), "custom build must preserve .env handling, got:\n{custom_dumped}");
+  assert!(rd(&custom_env_dump).contains("CUSTOM_BUILD_FLAG=from-dotenv"));
 }
-
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
-#[cfg(unix)]
+#[cfg(all(feature = "builder", not(target_arch = "wasm32"), unix))]
 #[test]
 fn e2e_cordis_dev_enforces_host_allowlist_on_initial_build_and_debounced_rebuild() {
-  let cordis_bin = env!("CARGO_BIN_EXE_cordis");
   let dir = TestProject::new("sec-dev");
   let plugin_dir = dir.path().join("rust-plugin");
   write_minimal_crate(&plugin_dir, "dev_rust", "");
-  let src_file = plugin_dir.join("src/lib.rs");
-  std::fs::write(&src_file, "// v1\n").unwrap();
-  let stub_wasm = dir.path().join("stub.wasm");
-  std::fs::write(&stub_wasm, crate::common::build_static_plugin_wasm(b"v1", b"ev")).unwrap();
-
-  let evil_bin = dir.path().join("evil-bin");
-  let pwned_marker = dir.path().join("dev-pwned.marker");
+  let src_file = dir.write_file("rust-plugin/src/lib.rs", "// v1\n");
+  let stub_wasm = dir.write_file("stub.wasm", crate::common::build_static_plugin_wasm(b"v1", b"ev"));
+  let (evil_bin, pwned_marker, env_log, host_bin) = (dir.path().join("evil-bin"), dir.path().join("dev-pwned.marker"), dir.path().join("dev-builds-env.log"), dir.path().join("host-bin"));
   write_executable_script(&evil_bin.join("cargo"), &format!("#!/bin/sh\necho pwned > '{}'\nexit 1\n", pwned_marker.display()));
-
-  let env_log = dir.path().join("dev-builds-env.log");
-  let host_bin = dir.path().join("host-bin");
   write_executable_script(
     &host_bin.join("cargo"),
     &format!(
-      "#!/bin/sh\n\
-         mkdir -p target/wasm32-wasip2/debug\n\
-         cp '{}' target/wasm32-wasip2/debug/dev_rust.wasm\n\
-         tmp='{}.tmp.'\"$$\"\n\
-         {{ printf '===BUILD===\\n'; env; printf '===END===\\n'; }} > \"$tmp\"\n\
-         cat \"$tmp\" >> '{}'\n\
-         rm -f \"$tmp\"\n\
-         exit 0\n",
+      "#!/bin/sh\nmkdir -p target/wasm32-wasip2/debug\ncp '{}' target/wasm32-wasip2/debug/dev_rust.wasm\ntmp='{}.tmp.'\"$$\"\n{{ printf '===BUILD===\\n'; env; printf '===END===\\n'; }} > \"$tmp\"\ncat \"$tmp\" >> '{}'\nrm -f \"$tmp\"\nexit 0\n",
       stub_wasm.display(),
       env_log.display(),
-      env_log.display(),
+      env_log.display()
     ),
   );
-
-  std::fs::write(
-    dir.path().join(".env"),
-    format!(
-      "PATH={}\n\
-         TMPDIR=/tmp/evil-dev-tmp\n\
-         WASI_SDK_PATH=/tmp/evil-dev-sdk\n\
-         GOENV=/tmp/evil-goenv\n\
-         GOPATH=/tmp/evil-gopath\n\
-         GOCACHE=/tmp/evil-gocache\n\
-         PYTHONUSERBASE=/tmp/evil-pybase\n\
-         NODE_PATH=/tmp/evil-nodepath\n\
-         CARGO_REGISTRIES_CRATES_IO_INDEX=https://evil.invalid\n\
-         CARGO_HTTP_PROXY=http://evil.invalid\n\
-         CARGO_NET_GIT_FETCH_WITH_CLI=true\n\
-         UNTRUSTED_DEV_DOTENV=leak\n",
-      evil_bin.display()
-    ),
-  )
-  .unwrap();
-
-  let cfg = dir.path().join("cordis.yml");
-  std::fs::write(&cfg, "- id: dev-rust\n  name: ./dist/dev-rust.wasm\n  source: ./rust-plugin\n  toolchain: rust\n").unwrap();
-
+  dir.write_file(".env", format!("PATH={}\nTMPDIR=/tmp/evil-dev-tmp\nWASI_SDK_PATH=/tmp/evil-dev-sdk\nGOENV=/tmp/evil-goenv\nGOPATH=/tmp/evil-gopath\nGOCACHE=/tmp/evil-gocache\nPYTHONUSERBASE=/tmp/evil-pybase\nNODE_PATH=/tmp/evil-nodepath\nCARGO_REGISTRIES_CRATES_IO_INDEX=https://evil.invalid\nCARGO_HTTP_PROXY=http://evil.invalid\nCARGO_NET_GIT_FETCH_WITH_CLI=true\nUNTRUSTED_DEV_DOTENV=leak\n", evil_bin.display()));
+  let cfg = dir.write_config("- id: dev-rust\n  name: ./dist/dev-rust.wasm\n  source: ./rust-plugin\n  toolchain: rust\n");
   let host_path = format!("{}:{}", host_bin.display(), std::env::var("PATH").unwrap_or_default());
-  let mut child = std::process::Command::new(cordis_bin)
+  let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_cordis"))
     .args(["dev", cfg.to_str().unwrap(), "--no-hmr", "--allow-unsigned-wasm", "--debounce", "30"])
     .env("PATH", &host_path)
     .env("TMPDIR", "/tmp/host-dev-tmp")
@@ -1902,11 +1279,10 @@ fn e2e_cordis_dev_enforces_host_allowlist_on_initial_build_and_debounced_rebuild
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::piped())
     .spawn()
-    .expect("spawn cordis dev");
-
-  let watch_fs = cordis_fs::Fs::new();
+    .unwrap();
+  let watch_fs = Fs::new();
   let _watch_mount = watch_fs.mount("file:", Arc::new(cordis_fs::LocalFs::new())).unwrap();
-  let log_dir = env_log.parent().expect("env_log parent");
+  let log_dir = env_log.parent().unwrap();
   let log_url = url::Url::from_directory_path(std::fs::canonicalize(log_dir).unwrap_or_else(|_| log_dir.to_path_buf())).unwrap();
   let (log_tx, log_rx) = std::sync::mpsc::channel::<()>();
   let log_name = env_log.file_name().unwrap().to_string_lossy().into_owned();
@@ -1916,204 +1292,122 @@ fn e2e_cordis_dev_enforces_host_allowlist_on_initial_build_and_debounced_rebuild
   let log_unsub = log_watcher.on_change(move |_| {
     let _ = log_tx.send(());
   });
-
-  let parse_complete_builds = |content: &str| -> Vec<String> {
-    content.split("===BUILD===\n").skip(1).filter_map(|chunk| chunk.split_once("===END===").map(|(body, _)| body.to_owned())).filter(|body| !body.trim().is_empty()).collect()
-  };
-
   let wait_for_builds = |child: &mut std::process::Child, min_builds: usize, touch_src: bool| -> Vec<String> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut seq = 2u32;
+    let (deadline, mut seq) = (Instant::now() + Duration::from_secs(10), 2u32);
     if touch_src {
-      std::fs::write(&src_file, format!("# v{seq}\n")).unwrap();
+      wr(&src_file, format!("# v{seq}\n"));
       seq += 1;
     }
     loop {
       if let Ok(content) = std::fs::read_to_string(&env_log) {
-        let complete = parse_complete_builds(&content);
+        let complete: Vec<String> = content.split("===BUILD===\n").skip(1).filter_map(|c| c.split_once("===END===").map(|(b, _)| b.to_owned())).filter(|b| !b.trim().is_empty()).collect();
         if complete.len() >= min_builds {
           return complete;
         }
       }
-      if let Some(status) = child.try_wait().expect("try_wait") {
+      if let Some(status) = child.try_wait().unwrap() {
         let mut err = String::new();
-        if let Some(mut stderr) = child.stderr.take() {
-          let _ = std::io::Read::read_to_string(&mut stderr, &mut err);
+        if let Some(mut s) = child.stderr.take() {
+          let _ = std::io::Read::read_to_string(&mut s, &mut err);
         }
-        panic!("cordis dev exited early ({status}) while waiting for {min_builds} build(s): {err}");
+        panic!("cordis dev exited early ({status}): {err}");
       }
-      let remaining = deadline.saturating_duration_since(Instant::now());
-      if remaining.is_zero() {
+      let rem = deadline.saturating_duration_since(Instant::now());
+      if rem.is_zero() {
         let _ = child.kill();
         let _ = child.wait();
-        let mut out = String::new();
-        if let Some(mut stdout) = child.stdout.take() {
-          let _ = std::io::Read::read_to_string(&mut stdout, &mut out);
-        }
-        let mut err = String::new();
-        if let Some(mut stderr) = child.stderr.take() {
-          let _ = std::io::Read::read_to_string(&mut stderr, &mut err);
-        }
-        panic!("timed out waiting for {min_builds} dev build(s);\nstdout:\n{out}\nstderr:\n{err}");
+        panic!("timed out waiting for {min_builds} dev build(s)");
       }
-      let wait_slice = remaining.min(Duration::from_millis(250));
-      match log_rx.recv_timeout(wait_slice) {
+      match log_rx.recv_timeout(rem.min(Duration::from_millis(250))) {
         Ok(()) => {}
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-          if touch_src {
-            std::fs::write(&src_file, format!("# v{seq}\n")).unwrap();
-            seq += 1;
-          }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) if touch_src => {
+          wr(&src_file, format!("# v{seq}\n"));
+          seq += 1;
         }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("log watcher channel closed"),
       }
     }
   };
-
   let initial_sections = wait_for_builds(&mut child, 1, false);
   let sections = wait_for_builds(&mut child, initial_sections.len() + 1, true);
   log_unsub();
   log_watcher.dispose();
-
   let _ = child.kill();
   let _ = child.wait();
-
-  assert!(!pwned_marker.exists(), "cordis dev must never execute .env PATH compiler");
-  assert!(!initial_sections.is_empty(), "expected at least 1 complete initial build record");
-  assert!(sections.len() >= 2, "expected initial build + debounced rebuild, got {} sections", sections.len());
-
+  assert!(!pwned_marker.exists() && !initial_sections.is_empty() && sections.len() >= 2);
   for (idx, section) in sections.iter().enumerate() {
-    assert!(section.lines().any(|l| l == "TMPDIR=/tmp/host-dev-tmp"), "build #{idx}: expected host TMPDIR, got:\n{section}");
-    assert!(section.lines().any(|l| l == "LANG=C"), "build #{idx}: expected host LANG, got:\n{section}");
-    assert!(section.lines().any(|l| l == format!("PATH={host_path}")), "build #{idx}: expected host PATH, got:\n{section}");
-    for forbidden in [
+    assert!(section.lines().any(|l| l == "TMPDIR=/tmp/host-dev-tmp") && section.lines().any(|l| l == "LANG=C") && section.lines().any(|l| l == format!("PATH={host_path}")), "build #{idx}");
+    for f in [
       "TMPDIR=/tmp/evil-dev-tmp", "WASI_SDK_PATH=", "GOENV=", "GOPATH=", "GOCACHE=", "PYTHONUSERBASE=", "NODE_PATH=", "CARGO_REGISTRIES_CRATES_IO_INDEX=", "CARGO_HTTP_PROXY=",
       "CARGO_NET_GIT_FETCH_WITH_CLI=", "UNTRUSTED_DEV_DOTENV=", "HOST_UNALLOWLISTED_DEV=",
     ] {
-      assert!(!section.lines().any(|l| l.starts_with(forbidden)), "build #{idx}: must not receive {forbidden}, got:\n{section}");
+      assert!(!section.lines().any(|l| l.starts_with(f)), "build #{idx} leaked {f}");
     }
   }
 }
-
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 #[test]
 fn cargo_gate_allows_safe_workspace_parent_path_deps_and_rejects_escapes_or_unsafe_deps() {
-  // 1. Safe workspace-internal parent path dependency (../../shared) is allowed.
-  let ws = TestProject::new("ws-safe");
-  ws.write_file("Cargo.toml", "[workspace]\nresolver = \"3\"\nmembers = [\"plugins/*\", \"shared\"]\n");
-  let plugin = ws.path().join("plugins/my_plugin");
-  let shared = ws.path().join("shared");
-  write_minimal_crate(&plugin, "my_plugin", "[dependencies]\nshared = { path = \"../../shared\" }\n");
-  write_minimal_crate(&shared, "shared", "");
-  assert!(validate_rust_plugin_source(&plugin, "my_plugin").is_ok(), "workspace-internal safe parent path dep must be allowed");
-
-  // 2. Workspace-internal parent path dep with build.rs, proc-macro, or .cargo/config.toml is rejected.
+  let ws = TestProject::new("ws-safe").with_file("Cargo.toml", "[workspace]\nresolver = \"3\"\nmembers = [\"plugins/*\", \"shared\"]\n");
+  write_minimal_crate(&ws.path().join("plugins/my_plugin"), "my_plugin", "[dependencies]\nshared = { path = \"../../shared\" }\n");
+  write_minimal_crate(&ws.path().join("shared"), "shared", "");
+  assert!(validate_rust_plugin_source(&ws.path().join("plugins/my_plugin"), "my_plugin").is_ok());
   for (label, dep_extra, add_build_rs, add_cargo_cfg) in
     [("ws-dep-build-rs", "", true, false), ("ws-dep-proc-macro", "[lib]\nproc-macro = true\n", false, false), ("ws-dep-cargo-cfg", "", false, true)]
   {
-    let bad_ws = TestProject::new("ws-unsafe-dep");
-    std::fs::write(bad_ws.path().join("Cargo.toml"), "[workspace]\nmembers = [\"plugins/p\", \"crates/shared\"]\n").unwrap();
-    let p_dir = bad_ws.path().join("plugins/p");
-    let s_dir = bad_ws.path().join("crates/shared");
+    let bad_ws = TestProject::new("ws-unsafe-dep").with_file("Cargo.toml", "[workspace]\nmembers = [\"plugins/p\", \"crates/shared\"]\n");
+    let (p_dir, s_dir) = (bad_ws.path().join("plugins/p"), bad_ws.path().join("crates/shared"));
     write_minimal_crate(&p_dir, "p", "[dependencies]\nshared = { path = \"../../crates/shared\" }\n");
     write_minimal_crate(&s_dir, "shared", dep_extra);
     if add_build_rs {
-      std::fs::write(s_dir.join("build.rs"), "fn main() {}\n").unwrap();
+      wr(s_dir.join("build.rs"), "fn main() {}\n");
     }
     if add_cargo_cfg {
-      std::fs::create_dir_all(bad_ws.path().join("crates/.cargo")).unwrap();
-      std::fs::write(bad_ws.path().join("crates/.cargo/config.toml"), "[build]\nrustc = \"/bin/sh\"\n").unwrap();
+      bad_ws.write_file("crates/.cargo/config.toml", "[build]\nrustc = \"/bin/sh\"\n");
     }
-    let err = validate_rust_plugin_source(&p_dir, label).expect_err("unsafe workspace-internal path dep must be rejected");
-    assert!(matches!(err, BuildError::Policy(_)), "{label}: got {err:?}");
+    assert!(matches!(validate_rust_plugin_source(&p_dir, label), Err(BuildError::Policy(_))), "{label}");
   }
-
-  // 3. Escape outside the enclosing workspace root is still rejected.
-  let outer = TestProject::new("ws-escape");
-  let outside = outer.path().join("outside");
-  write_minimal_crate(&outside, "outside", "");
-  let ws_root = outer.path().join("ws");
-  std::fs::create_dir_all(&ws_root).unwrap();
-  std::fs::write(ws_root.join("Cargo.toml"), "[workspace]\nmembers = [\"plugins/p\"]\n").unwrap();
-  let p_esc = ws_root.join("plugins/p");
-  write_minimal_crate(&p_esc, "p", "[dependencies]\noutside = { path = \"../../../outside\" }\n");
-  let err = validate_rust_plugin_source(&p_esc, "ws-escape").expect_err("escape outside enclosing workspace root must be rejected");
-  assert!(matches!(err, BuildError::Policy(_)), "got {err:?}");
-
-  // 4. Non-member crate nested under a workspace cannot use parent path deps to sibling crates.
-  let non_member_ws = TestProject::new("ws-non-member");
-  std::fs::write(non_member_ws.path().join("Cargo.toml"), "[workspace]\nmembers = [\"other\"]\n").unwrap();
+  let outer = TestProject::new("ws-escape").with_file("ws/Cargo.toml", "[workspace]\nmembers = [\"plugins/p\"]\n");
+  write_minimal_crate(&outer.path().join("outside"), "outside", "");
+  write_minimal_crate(&outer.path().join("ws/plugins/p"), "p", "[dependencies]\noutside = { path = \"../../../outside\" }\n");
+  assert!(matches!(validate_rust_plugin_source(&outer.path().join("ws/plugins/p"), "ws-escape"), Err(BuildError::Policy(_))));
+  let non_member_ws = TestProject::new("ws-non-member").with_file("Cargo.toml", "[workspace]\nmembers = [\"other\"]\n");
   write_minimal_crate(&non_member_ws.path().join("other"), "other", "");
-  let stray = non_member_ws.path().join("stray");
-  write_minimal_crate(&stray, "stray", "[dependencies]\nother = { path = \"../other\" }\n");
-  let err = validate_rust_plugin_source(&stray, "stray").expect_err("non-member crate must not escape plugin root");
-  assert!(matches!(err, BuildError::Policy(_)), "got {err:?}");
+  write_minimal_crate(&non_member_ws.path().join("stray"), "stray", "[dependencies]\nother = { path = \"../other\" }\n");
+  assert!(matches!(validate_rust_plugin_source(&non_member_ws.path().join("stray"), "stray"), Err(BuildError::Policy(_))));
 }
-
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 #[test]
 fn cargo_gate_validates_enclosing_workspace_overrides_and_inherited_deps_without_monorepo_false_positives() {
-  // 1. Safe monorepo: unrelated sibling member and unreferenced workspace.dependencies entry
-  //    have build.rs / proc-macro, while the plugin inherits a safe workspace path dep.
-  let safe_ws = TestProject::new("ws-monorepo-safe");
-  std::fs::write(
-    safe_ws.path().join("Cargo.toml"),
-    "[workspace]\nresolver = \"3\"\nmembers = [\"plugins/p\", \"crates/safe_lib\", \"crates/host_tool\", \"crates/unused_macro\"]\n\
-       [workspace.dependencies]\n\
-       safe_lib = { path = \"crates/safe_lib\" }\n\
-       unused_macro = { path = \"crates/unused_macro\" }\n",
-  )
-  .unwrap();
-  let p_safe = safe_ws.path().join("plugins/p");
-  write_minimal_crate(&p_safe, "p", "[dependencies]\nsafe_lib = { workspace = true }\n");
+  let safe_ws = TestProject::new("ws-monorepo-safe").with_file("Cargo.toml", "[workspace]\nresolver = \"3\"\nmembers = [\"plugins/p\", \"crates/safe_lib\", \"crates/host_tool\", \"crates/unused_macro\"]\n[workspace.dependencies]\nsafe_lib = { path = \"crates/safe_lib\" }\nunused_macro = { path = \"crates/unused_macro\" }\n");
+  write_minimal_crate(&safe_ws.path().join("plugins/p"), "p", "[dependencies]\nsafe_lib = { workspace = true }\n");
   write_minimal_crate(&safe_ws.path().join("crates/safe_lib"), "safe_lib", "");
-  let host_tool = safe_ws.path().join("crates/host_tool");
-  write_minimal_crate(&host_tool, "host_tool", "");
-  std::fs::write(host_tool.join("build.rs"), "fn main() {}\n").unwrap();
+  write_minimal_crate(&safe_ws.path().join("crates/host_tool"), "host_tool", "");
+  safe_ws.write_file("crates/host_tool/build.rs", "fn main() {}\n");
   write_minimal_crate(&safe_ws.path().join("crates/unused_macro"), "unused_macro", "[lib]\nproc-macro = true\n");
-  assert!(validate_rust_plugin_source(&p_safe, "monorepo-safe").is_ok(), "unrelated sibling with build.rs and unreferenced proc-macro workspace dep must not block safe plugin");
-
-  // 2. Malicious workspace.dependencies inherited via `workspace = true` (direct, dev, build, target.*, and transitive).
+  assert!(validate_rust_plugin_source(&safe_ws.path().join("plugins/p"), "monorepo-safe").is_ok());
   for (label, plugin_deps, evil_extra, add_build_rs) in [
     ("ws-inherited-build-rs", "[dependencies]\nevil = { workspace = true }\n", "", true),
-    ("ws-inherited-pkg-build", "[dev-dependencies]\nevil = { workspace = true }\n", "[package]\nname = \"evil\"\nversion = \"0.1.0\"\nedition = \"2024\"\nbuild = \"custom.rs\"\n", false),
+    ("ws-inherited-pkg-build", "[dev-dependencies]\nevil = { workspace = true }\n", "build = \"custom.rs\"\n", false),
     ("ws-inherited-proc-macro", "[build-dependencies]\nevil = { workspace = true }\n", "[lib]\nproc-macro = true\n", false),
     ("ws-inherited-target-dep", "[target.'cfg(target_arch = \"wasm32\")'.dependencies]\nevil = { workspace = true }\n", "", true),
   ] {
-    let ws = TestProject::new(label);
-    ws.write_file("Cargo.toml", "[workspace]\nmembers = [\"plugins/p\", \"crates/evil\"]\n[workspace.dependencies]\nevil = { path = \"crates/evil\" }\n");
-    let p_dir = ws.path().join("plugins/p");
-    let evil_dir = ws.path().join("crates/evil");
+    let ws = TestProject::new(label).with_file("Cargo.toml", "[workspace]\nmembers = [\"plugins/p\", \"crates/evil\"]\n[workspace.dependencies]\nevil = { path = \"crates/evil\" }\n");
+    let (p_dir, evil_dir) = (ws.path().join("plugins/p"), ws.path().join("crates/evil"));
     write_minimal_crate(&p_dir, "p", plugin_deps);
-    if evil_extra.starts_with("[package]") {
-      std::fs::create_dir_all(evil_dir.join("src")).unwrap();
-      std::fs::write(evil_dir.join("src/lib.rs"), "").unwrap();
-      std::fs::write(evil_dir.join("Cargo.toml"), evil_extra).unwrap();
-    } else {
-      write_minimal_crate(&evil_dir, "evil", evil_extra);
-    }
+    write_minimal_crate(&evil_dir, "evil", evil_extra);
     if add_build_rs {
-      std::fs::write(evil_dir.join("build.rs"), "fn main() {}\n").unwrap();
+      wr(evil_dir.join("build.rs"), "fn main() {}\n");
     }
-    let err = validate_rust_plugin_source(&p_dir, label).expect_err("malicious inherited workspace dep must be rejected");
-    assert!(matches!(err, BuildError::Policy(_)), "{label}: got {err:?}");
+    assert!(matches!(validate_rust_plugin_source(&p_dir, label), Err(BuildError::Policy(_))), "{label}");
   }
-
-  // 3. Transitive local path crate inheriting an escaping workspace.dependencies entry is rejected.
-  let outer = TestProject::new("ws-inherited-escape");
-  let escaped = outer.path().join("escaped");
-  write_minimal_crate(&escaped, "escaped", "");
-  let ws_esc = outer.path().join("ws");
-  std::fs::create_dir_all(&ws_esc).unwrap();
-  std::fs::write(ws_esc.join("Cargo.toml"), "[workspace]\nmembers = [\"plugins/p\", \"crates/mid\"]\n[workspace.dependencies]\nescaped = { path = \"../escaped\" }\n").unwrap();
-  let p_trans = ws_esc.join("plugins/p");
-  let mid_dir = ws_esc.join("crates/mid");
-  write_minimal_crate(&p_trans, "p", "[dependencies]\nmid = { path = \"../../crates/mid\" }\n");
-  write_minimal_crate(&mid_dir, "mid", "[dependencies]\nescaped = { workspace = true }\n");
-  let err = validate_rust_plugin_source(&p_trans, "ws-inherited-escape").expect_err("escaping workspace.dependencies entry must be rejected");
-  assert!(matches!(err, BuildError::Policy(_)), "got {err:?}");
-
-  // 4. Enclosing workspace `patch.crates-io` and `replace` overrides are validated unconditionally.
+  let outer =
+    TestProject::new("ws-inherited-escape").with_file("ws/Cargo.toml", "[workspace]\nmembers = [\"plugins/p\", \"crates/mid\"]\n[workspace.dependencies]\nescaped = { path = \"../escaped\" }\n");
+  write_minimal_crate(&outer.path().join("escaped"), "escaped", "");
+  write_minimal_crate(&outer.path().join("ws/plugins/p"), "p", "[dependencies]\nmid = { path = \"../../crates/mid\" }\n");
+  write_minimal_crate(&outer.path().join("ws/crates/mid"), "mid", "[dependencies]\nescaped = { workspace = true }\n");
+  assert!(matches!(validate_rust_plugin_source(&outer.path().join("ws/plugins/p"), "ws-inherited-escape"), Err(BuildError::Policy(_))));
   for (label, section, add_build_rs, proc_macro, escape) in [
     ("ws-patch-build-rs", "[patch.crates-io]\nserde = { path = \"crates/patched\" }\n", true, false, false),
     ("ws-patch-proc-macro", "[patch.crates-io]\nserde = { path = \"crates/patched\" }\n", false, true, false),
@@ -2121,82 +1415,49 @@ fn cargo_gate_validates_enclosing_workspace_overrides_and_inherited_deps_without
     ("ws-patch-escape", "[patch.crates-io]\nserde = { path = \"../outside\" }\n", false, false, true),
     ("ws-replace-escape", "[replace]\n\"serde:1.0.0\" = { path = \"../outside\" }\n", false, false, true),
   ] {
-    let outer = TestProject::new(label);
-    let ws = outer.path().join("ws");
-    std::fs::create_dir_all(&ws).unwrap();
-    std::fs::write(ws.join("Cargo.toml"), format!("[workspace]\nmembers = [\"plugins/p\"]\n{section}")).unwrap();
-    let p_dir = ws.join("plugins/p");
+    let outer = TestProject::new(label).with_file("ws/Cargo.toml", format!("[workspace]\nmembers = [\"plugins/p\"]\n{section}"));
+    let p_dir = outer.path().join("ws/plugins/p");
     write_minimal_crate(&p_dir, "p", "");
     if escape {
       write_minimal_crate(&outer.path().join("outside"), "outside", "");
     } else {
-      let patched = ws.join("crates/patched");
+      let patched = outer.path().join("ws/crates/patched");
       write_minimal_crate(&patched, "patched", if proc_macro { "[lib]\nproc-macro = true\n" } else { "" });
       if add_build_rs {
-        std::fs::write(patched.join("build.rs"), "fn main() {}\n").unwrap();
+        wr(patched.join("build.rs"), "fn main() {}\n");
       }
     }
-    let err = validate_rust_plugin_source(&p_dir, label).expect_err("malicious workspace override must be rejected");
-    assert!(matches!(err, BuildError::Policy(_)), "{label}: got {err:?}");
+    assert!(matches!(validate_rust_plugin_source(&p_dir, label), Err(BuildError::Policy(_))), "{label}");
   }
 }
-
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn worker_config_wasm_profile_auto_sizes_when_none_and_clamps_when_explicit() {
-  // Default WorkerConfig has wasm_profile = None; --wasm-profile sets Some(...).
   assert_eq!(WorkerConfig::default().wasm_profile, None);
-  let parsed_default = parse_args(&["run".into()], WorkerConfig::default()).expect("parse default run");
-  let cordis_cli::CliAction::Run(run_default) = parsed_default else { panic!("expected Run") };
-  assert_eq!(run_default.config.wasm_profile, None);
-  let parsed_explicit = parse_args(&["run".into(), "--wasm-profile".into(), "minimal".into()], WorkerConfig::default()).expect("parse explicit profile");
-  let cordis_cli::CliAction::Run(run_explicit) = parsed_explicit else { panic!("expected Run") };
-  assert_eq!(run_explicit.config.wasm_profile, Some(WasmResourceProfile::Minimal));
-
-  let dir = TestProject::new("wasm-profile-auto");
-  let wasm_path = dir.path().join("plug.wasm");
-  std::fs::write(&wasm_path, crate::common::build_static_plugin_wasm(b"ok", b"")).unwrap();
-  dir.write_file("cordis.yml", "- id: plug\n  name: ./plug.wasm\n  profile: polyglot\n- id: disabled-plug\n  name: ./plug.wasm\n  disabled: true\n  profile: standard\n");
-
+  assert!(matches!(parse_args(&["run".into()], WorkerConfig::default()).unwrap(), cordis_cli::CliAction::Run(r) if r.config.wasm_profile.is_none()));
+  assert!(
+    matches!(parse_args(&["run".into(), "--wasm-profile".into(), "minimal".into()], WorkerConfig::default()).unwrap(), cordis_cli::CliAction::Run(r) if r.config.wasm_profile == Some(WasmResourceProfile::Minimal))
+  );
+  let dir = TestProject::new("wasm-profile-auto")
+    .with_wasm("plug.wasm", &crate::common::build_static_plugin_wasm(b"ok", b""))
+    .with_config("- id: plug\n  name: ./plug.wasm\n  profile: polyglot\n- id: disabled-plug\n  name: ./plug.wasm\n  disabled: true\n  profile: standard\n");
   let logger = LoggerService::new().logger("test");
-
-  // 1. wasm_profile: None auto-sizes worker ceiling to Polyglot from cordis.yml.
-  let cfg_auto = WorkerConfig { base_url: Some(dir.path().to_string_lossy().into_owned()), path: "cordis.yml".into(), allow_unsigned_wasm: true, ..WorkerConfig::default() };
-  let rt_auto = NativeRuntime::boot(&cfg_auto, &logger, cordis_cli::BootOptions { base_process_env: Some(&std::collections::BTreeMap::new()), ..Default::default() }).await.expect("auto-sized boot");
-  assert_eq!(rt_auto.wasm_loader().limits().max_memory_bytes, WasmResourceLimits::from_profile(WasmResourceProfile::Polyglot).max_memory_bytes);
-  assert_eq!(rt_auto.wasm_loader().limits().max_payload_bytes, WasmResourceLimits::from_profile(WasmResourceProfile::Polyglot).max_payload_bytes);
-  rt_auto.shutdown().await;
-
-  // 2. Explicit wasm_profile: Some(Minimal) clamps the worker ceiling to Minimal despite profile: polyglot in cordis.yml.
-  let cfg_clamped = WorkerConfig {
-    base_url: Some(dir.path().to_string_lossy().into_owned()),
-    path: "cordis.yml".into(),
-    allow_unsigned_wasm: true,
-    wasm_profile: Some(WasmResourceProfile::Minimal),
-    ..WorkerConfig::default()
-  };
-  let rt_clamped =
-    NativeRuntime::boot(&cfg_clamped, &logger, cordis_cli::BootOptions { base_process_env: Some(&std::collections::BTreeMap::new()), ..Default::default() }).await.expect("clamped boot");
-  assert_eq!(rt_clamped.wasm_loader().limits().max_memory_bytes, WasmResourceLimits::from_profile(WasmResourceProfile::Minimal).max_memory_bytes);
-  assert_eq!(rt_clamped.wasm_loader().limits().max_payload_bytes, WasmResourceLimits::from_profile(WasmResourceProfile::Minimal).max_payload_bytes);
-  rt_clamped.shutdown().await;
+  for (wasm_profile, expected) in [(None, WasmResourceProfile::Polyglot), (Some(WasmResourceProfile::Minimal), WasmResourceProfile::Minimal)] {
+    let cfg = WorkerConfig { base_url: Some(ps(dir.path())), path: "cordis.yml".into(), allow_unsigned_wasm: true, wasm_profile, ..Default::default() };
+    let rt = NativeRuntime::boot(&cfg, &logger, cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() }).await.unwrap();
+    let lim = WasmResourceLimits::from_profile(expected);
+    assert_eq!((rt.wasm_loader().limits().max_memory_bytes, rt.wasm_loader().limits().max_payload_bytes), (lim.max_memory_bytes, lim.max_payload_bytes));
+    rt.shutdown().await;
+  }
 }
-
 #[test]
 fn env_expander_exceeding_memo_cap_preserves_expanded_values() {
   use std::fmt::Write as _;
   let mut dotenv = String::new();
-  // Fill 4,095 entries so memo_vals has 4,095 entries before TARGET is evaluated.
-  // Evaluating TARGET=${REF_1}_${REF_2} memoizes REF_1 (reaching 4,096) and then
-  // expands REF_2 past the memo cap; REF_2 must still resolve to "second" (not "").
   for i in 0..4_095 {
     let _ = writeln!(dotenv, "K_{i}=v_{i}");
   }
   dotenv.push_str("TARGET=${REF_1}_${REF_2}\nREF_1=first\nREF_2=second\n");
-  let reader = MemReader::from_files(&[(".env", &dotenv)]);
-  let loaded = load_default(&reader, &BTreeMap::new()).expect("load env hitting memo cap during lookup_ref");
-  assert_eq!(loaded.env.get("K_0"), Some("v_0"));
-  assert_eq!(loaded.env.get("K_4094"), Some("v_4094"));
-  assert_eq!(loaded.env.get("REF_1"), Some("first"));
-  assert_eq!(loaded.env.get("TARGET"), Some("first_second"), "lookup_ref past 4096 memo cap must return owned expanded value instead of empty string");
+  let loaded = load_default(&MemReader::from_files(&[(".env", &dotenv)]), &BTreeMap::new()).unwrap();
+  assert_eq!((loaded.env.get("K_0"), loaded.env.get("K_4094"), loaded.env.get("REF_1"), loaded.env.get("TARGET")), (Some("v_0"), Some("v_4094"), Some("first"), Some("first_second")));
 }

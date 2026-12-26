@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 use std::fmt::{self, Write as _};
 use std::path::PathBuf;
 use std::sync::LazyLock;
-
 pub_structs! {
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct CliSyntaxError { command: String, message: String }
   #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)] pub struct CliOutputOptions { quiet: bool, color: ColorChoice }
@@ -722,55 +721,13 @@ define_opts! {
   #[derive(Eq)] pub struct VerifyLedgerOptions { ledger_path: String, sig_path: Option<String>, trust_keys: Vec<String> }
   #[derive(Eq)] pub struct VerifyWasmOptions { wasm_path: String, sig_path: Option<String>, trust_keys: Vec<String>, plugin_name: Option<String>, manifest_path: Option<String> }
 }
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-impl Default for DevOptions {
-  fn default() -> Self {
-    Self {
-      config: WorkerConfig::default(),
-      build: BuildRunOptions::default(),
-      plugins: Vec::new(),
-      skip_build: false,
-      debounce_ms: DEFAULT_DEV_DEBOUNCE_MS,
-      hmr_port: DEFAULT_DEV_HMR_PORT,
-      hmr_port_explicit: false,
-      no_hmr: false,
-      env: EnvLoadOptions::default(),
-    }
-  }
-}
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-impl Default for BuildOptions {
-  fn default() -> Self {
-    Self {
-      path: crate::DEFAULT_CONFIG_PATH.into(),
-      build: BuildRunOptions::default(),
-      env: EnvLoadOptions::default(),
-      config_overrides: Vec::new(),
-      plugins: Vec::new(),
-      trust_keys: Vec::new(),
-      allow_unsigned_wasm: false,
-      json: false,
-      watch: false,
-      run: false,
-    }
-  }
-}
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-impl Default for DoctorOptions {
-  fn default() -> Self {
-    Self {
-      path: crate::DEFAULT_CONFIG_PATH.into(),
-      target: None,
-      extra_plugins: Vec::new(),
-      trust_keys: Vec::new(),
-      allow_unsigned_wasm: false,
-      env: EnvLoadOptions::default(),
-      config_overrides: Vec::new(),
-      json: false,
-      fix: false,
-      dry_run: false,
-    }
-  }
+impl_default! {
+  #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+  DevOptions => Self { config: WorkerConfig::default(), build: BuildRunOptions::default(), plugins: vec![], skip_build: false, debounce_ms: DEFAULT_DEV_DEBOUNCE_MS, hmr_port: DEFAULT_DEV_HMR_PORT, hmr_port_explicit: false, no_hmr: false, env: EnvLoadOptions::default() };
+  #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+  BuildOptions => Self { path: crate::DEFAULT_CONFIG_PATH.into(), build: BuildRunOptions::default(), env: EnvLoadOptions::default(), config_overrides: vec![], plugins: vec![], trust_keys: vec![], allow_unsigned_wasm: false, json: false, watch: false, run: false };
+  #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+  DoctorOptions => Self { path: crate::DEFAULT_CONFIG_PATH.into(), target: None, extra_plugins: vec![], trust_keys: vec![], allow_unsigned_wasm: false, env: EnvLoadOptions::default(), config_overrides: vec![], json: false, fix: false, dry_run: false };
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1019,19 +976,16 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
     _ => Ok(CliAction::None),
   }
 }
-
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 fn unknown_cmd_err(ctx: &str, cmd: &str) -> CliError {
   let ns: Vec<&str> = CMD_SPECS[1..].iter().map(|s| s.name).collect();
   syn(ctx, format_invalid_choice("unknown command", cmd, &ns, ""))
 }
-
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 fn format_invalid_choice(subject: &str, input: &str, valid: &[&str], prefix: &str) -> String {
   let hint = format_did_you_mean(input, valid, prefix);
   format!("{subject} `{input}` (expected one of: {}).{hint}", valid.join(", "))
 }
-
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 fn posint(cmd: &str, flag: &str, raw: &str) -> Result<usize, CliError> {
   match raw.parse::<usize>() {
@@ -1040,13 +994,11 @@ fn posint(cmd: &str, flag: &str, raw: &str) -> Result<usize, CliError> {
     Err(_) => Err(syn(cmd, format!("invalid positive integer `{raw}` for `--{flag}`"))),
   }
 }
-
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 fn unknown_short_opt_msg(spec: &CmdSpec, ch: char) -> String {
   let shorts: Vec<String> = spec.options.iter().flat_map(|o| o.all_shorts().map(|c| format!("-{c}"))).collect();
   if shorts.is_empty() { format!("unknown option `-{ch}`") } else { format!("unknown option `-{ch}` (valid short options: {})", shorts.join(", ")) }
 }
-
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 #[derive(Clone, Copy)]
 enum OptLabel<'a> {
@@ -1062,7 +1014,6 @@ impl OptLabel<'_> {
     }
   }
 }
-
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 fn parse_for_spec<'a, S: AsRef<str>>(cmd_idx: usize, args: &'a [S]) -> Result<Parsed<'a>, CliError> {
   let (spec, idx) = (&CMD_SPECS[cmd_idx], opt_index_for_idx(cmd_idx));
@@ -1133,13 +1084,11 @@ fn parse_for_spec<'a, S: AsRef<str>>(cmd_idx: usize, args: &'a [S]) -> Result<Pa
   }
   Ok(p)
 }
-
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 fn merge_overrides(mut base: Vec<(String, String)>, p: &Parsed<'_>, cmd: &str) -> Result<Vec<(String, String)>, CliError> {
   base.extend(p.config_overrides(cmd)?);
   Ok(base)
 }
-
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 fn parse_listen_addr(cmd: &str, raw: &str) -> Result<(String, u16), CliError> {
   let t = raw.trim();
@@ -1155,7 +1104,6 @@ fn parse_listen_addr(cmd: &str, raw: &str) -> Result<(String, u16), CliError> {
   let port = port_str.trim().parse::<u16>().map_err(|_| syn(cmd, format!("invalid `--listen` port `{port_str}` in `{raw}`")))?;
   Ok((host.to_owned(), port))
 }
-
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 fn apply_bind_overrides(cmd: &str, p: &Parsed<'_>, overrides: &mut Vec<(String, String)>) -> Result<(), CliError> {
   if let Some(raw) = p.opt("listen") {
@@ -1174,7 +1122,6 @@ fn apply_bind_overrides(cmd: &str, p: &Parsed<'_>, overrides: &mut Vec<(String, 
   }
   Ok(())
 }
-
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 fn parse_variable_file(cmd: &str, path_raw: &str, out: &mut Vec<(String, String)>) -> Result<(), CliError> {
   let trimmed = path_raw.trim();
@@ -1244,7 +1191,6 @@ fn parse_variable_file(cmd: &str, path_raw: &str, out: &mut Vec<(String, String)
     Err(syn(cmd, format!("unsupported `--variable` file `{trimmed}`: expected `.json` or `.toml`")))
   }
 }
-
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 fn parse_variable_specs<'a>(cmd: &str, raw_specs: impl Iterator<Item = &'a str>, out: &mut Vec<(String, String)>) -> Result<(), CliError> {
   for raw in raw_specs {
@@ -1268,13 +1214,11 @@ fn parse_variable_specs<'a>(cmd: &str, raw_specs: impl Iterator<Item = &'a str>,
   }
   Ok(())
 }
-
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) fn normalize_wasi_guest_path(path: &str) -> String {
   let parts: Vec<&str> = path.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".").collect();
   if parts.is_empty() { "/".to_owned() } else { parts.join("/") }
 }
-
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub fn parse_wasi_dir_spec(raw: &str) -> Result<WasmWasiPreopenDir, String> {
   ensure(!raw.trim().is_empty(), || "`--dir` cannot be empty".to_owned())?;
@@ -1298,7 +1242,6 @@ pub fn parse_wasi_dir_spec(raw: &str) -> Result<WasmWasiPreopenDir, String> {
   ensure(!guest.split(['/', '\\']).any(|s| s == ".."), || format!("invalid `--dir` `{raw}`: guest path cannot contain `..` segments"))?;
   Ok(WasmWasiPreopenDir { host_path: host.to_owned(), guest_path: guest.to_owned(), mode })
 }
-
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 fn parse_wasi_dir_specs<'a>(cmd: &str, raw_specs: impl Iterator<Item = &'a str>, out: &mut Vec<WasmWasiPreopenDir>) -> Result<(), CliError> {
   let mut seen: std::collections::HashSet<String> = out.iter().map(|d| normalize_wasi_guest_path(&d.guest_path)).collect();
@@ -1310,14 +1253,12 @@ fn parse_wasi_dir_specs<'a>(cmd: &str, raw_specs: impl Iterator<Item = &'a str>,
   }
   Ok(())
 }
-
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 fn validate_log_level_directive(raw: &str) -> Result<String, String> {
   let trimmed = raw.trim();
   cordis_logger::LogLevelFilter::parse_strict(trimmed)?;
   Ok(if !trimmed.contains(',') && !trimmed.contains('=') { trimmed.to_ascii_lowercase() } else { trimmed.to_owned() })
 }
-
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 fn apply_worker(cmd: &str, p: &Parsed<'_>, mut c: WorkerConfig) -> Result<WorkerConfig, CliError> {
   if let Some(&path) = p.pos.first().filter(|s| !s.is_empty()) {

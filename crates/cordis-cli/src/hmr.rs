@@ -32,7 +32,6 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
 use tokio::task::JoinHandle;
 use url::{Host, Url};
-
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(50);
 pub const DEFAULT_MAX_WAIT: Duration = Duration::from_millis(250);
 pub fn is_css_path(path: &str) -> bool {
@@ -46,11 +45,7 @@ pub_structs! {
   #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)] pub struct HmrReloadRequest { paths: Vec<String> }
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct HmrReloadResponse { results: Vec<ReloadEvent> }
 }
-impl Default for HmrConfig {
-  fn default() -> Self {
-    Self { debounce: DEFAULT_DEBOUNCE, max_wait: DEFAULT_MAX_WAIT, max_pending: DEFAULT_MAX_PENDING, channel_capacity: DEFAULT_CHANNEL_CAPACITY }
-  }
-}
+impl_default! { HmrConfig => Self { debounce: DEFAULT_DEBOUNCE, max_wait: DEFAULT_MAX_WAIT, max_pending: DEFAULT_MAX_PENDING, channel_capacity: DEFAULT_CHANNEL_CAPACITY }; }
 #[derive(Debug)]
 pub enum HmrError {
   ForbiddenNativeExtension(PathBuf),

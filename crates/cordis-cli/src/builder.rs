@@ -21,7 +21,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::sync::Semaphore;
-
 pub(crate) type BuildResult<T> = std::result::Result<T, BuildError>;
 pub const DEFAULT_BUILD_CMD_TIMEOUT: Duration = Duration::from_secs(600);
 fn read_stream_bounded_sync<R: Read>(mut reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>> {
@@ -204,7 +203,6 @@ fn resolve_cli_sign_key_path(p: &str) -> PathBuf {
   let path = Path::new(p);
   if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| resolve_relative_path(&cwd, p)) }
 }
-
 pub fn resolve_plugin_builds(base: &Path, cfgs: &[PluginBuildConfig], opts: &BuildRunOptions) -> BuildResult<Vec<ResolvedPluginBuild>> {
   let target = validate_wasm_build_target(&opts.target).map_err(bmsg)?;
   let join = |p: &str| resolve_relative_path(base, p);
@@ -374,7 +372,6 @@ pub async fn run_build(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl 
   .await?;
   Ok(0)
 }
-
 pub(crate) fn check_plugin_build_toolchains(
   cfg_val: &ConfigValue, base: &Path, penv: &BTreeMap<String, String>, target: Option<&str>, checks: &mut Vec<DoctorCheck>, missing_targets: &mut Vec<(String, PathBuf, String)>,
 ) {
@@ -440,11 +437,9 @@ pub(crate) fn check_plugin_build_toolchains(
     }
   }
 }
-
 fn safe_tool_env(penv: &BTreeMap<String, String>) -> impl Iterator<Item = (&String, &String)> {
   penv.iter().filter(|(k, _)| k.eq_ignore_ascii_case("PATH") || k.eq_ignore_ascii_case("TMPDIR") || !is_dangerous_env_key(k))
 }
-
 pub(crate) fn install_rust_wasm_target(src: &Path, penv: &BTreeMap<String, String>, target: &str) -> Result<String, String> {
   let valid = validate_wasm_build_target(target)?;
   let rustup_bin = find_executable("rustup", src, penv).ok_or_else(|| format!("missing required tool `rustup` in PATH to install target `{valid}`"))?;
@@ -462,7 +457,6 @@ pub(crate) fn install_rust_wasm_target(src: &Path, penv: &BTreeMap<String, Strin
     Err(if detail.is_empty() { format!("`rustup target add {valid}` exited with {}", out.status) } else { format!("`rustup target add {valid}` failed: {detail}") })
   }
 }
-
 pub(crate) async fn build_plugin_for_doctor_async(base: &Path, cfg: &PluginBuildConfig, target: Option<&str>, env_map: &BTreeMap<String, String>) -> Result<String, String> {
   let opts = BuildRunOptions { target: target.unwrap_or(DEFAULT_WASM_BUILD_TARGET).to_owned(), ..Default::default() };
   let specs = resolve_plugin_builds(base, std::slice::from_ref(cfg), &opts).map_err(|e| e.to_string())?;
@@ -471,7 +465,6 @@ pub(crate) async fn build_plugin_for_doctor_async(base: &Path, cfg: &PluginBuild
   let ok = build_single_plugin_with_signing_and_env(&spec, None, step_env.as_ref()).await.map_err(|e| e.to_string())?;
   Ok(format!("built {} -> {} ({} bytes{})", ok.id, ok.output_path.display(), ok.bytes, if ok.signed { ", signed" } else { "" }))
 }
-
 fn check_rust_wasm_target(src: &Path, penv: &BTreeMap<String, String>, target: &str) -> Result<String, (bool, String)> {
   let rustc_bin = find_executable("rustc", src, penv).ok_or_else(|| (false, format!("missing required tool `rustc` in PATH to verify target `{target}`")))?;
   let out = std::process::Command::new(&rustc_bin)
@@ -500,7 +493,6 @@ fn check_rust_wasm_target(src: &Path, penv: &BTreeMap<String, String>, target: &
     Err((true, format!("missing Rust target `{target}` in sysroot `{sysroot}`; run `rustup target add {target}`")))
   }
 }
-
 fn find_executable(prog: &str, source_dir: &Path, penv: &BTreeMap<String, String>) -> Option<PathBuf> {
   let with_exe = |p: PathBuf| -> Option<PathBuf> {
     if p.is_file() {
@@ -514,17 +506,12 @@ fn find_executable(prog: &str, source_dir: &Path, penv: &BTreeMap<String, String
   }
   penv.get("PATH").filter(|s| !s.is_empty()).and_then(|pv| std::env::split_paths(pv).find_map(|d| with_exe(d.join(prog))))
 }
-
 const PRESET_BUILD_HOST_ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "TERM", "SYSTEMROOT", "WINDIR", "RUSTUP_HOME", "CARGO_TARGET_DIR"];
-
 const CARGO_METADATA_TIMEOUT: Duration = Duration::from_secs(30);
-
 const MAX_PLUGIN_MANIFESTS: usize = 128;
-
 fn host_cargo_target_dir() -> Option<std::ffi::OsString> {
   std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty())
 }
-
 fn resolve_cargo_target_root(spec: &ResolvedPluginBuild, env_map: Option<&BTreeMap<String, String>>) -> PathBuf {
   let raw = if spec.uses_preset_build {
     host_cargo_target_dir().map(PathBuf::from)
@@ -533,18 +520,15 @@ fn resolve_cargo_target_root(spec: &ResolvedPluginBuild, env_map: Option<&BTreeM
   };
   raw.map(|p| resolve_relative_path(&spec.source_dir, p)).unwrap_or_else(|| spec.source_dir.join("target"))
 }
-
 fn preset_build_host_env() -> impl Iterator<Item = (&'static str, std::ffi::OsString)> {
   PRESET_BUILD_HOST_ENV_ALLOWLIST.iter().filter_map(|&k| std::env::var_os(k).filter(|v| k != "CARGO_TARGET_DIR" || !v.is_empty()).map(|v| (k, v)))
 }
-
 async fn read_stream_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>> {
   let mut out = Vec::new();
   tokio::io::copy(&mut (&mut reader).take(max_bytes as u64), &mut out).await?;
   tokio::io::copy(&mut reader, &mut tokio::io::sink()).await?;
   Ok(out)
 }
-
 fn run_cargo_metadata(manifest_path: &Path) -> std::result::Result<CargoMetadata, String> {
   let cargo = std::env::var_os("CARGO").filter(|v| !v.is_empty()).unwrap_or_else(|| "cargo".into());
   let mut cmd = std::process::Command::new(cargo);
@@ -553,25 +537,21 @@ fn run_cargo_metadata(manifest_path: &Path) -> std::result::Result<CargoMetadata
   ensure(status.success(), || format!("cargo metadata failed: {}", String::from_utf8_lossy(&err_bytes).trim()))?;
   serde_json::from_slice(&out_bytes).map_err(|e| format!("parse cargo metadata JSON: {e}"))
 }
-
 fn wasm_filename_from_pkg(pkg: &CargoMetaPackage) -> Option<String> {
   let name = pkg.targets.iter().find(|t| t.kind.iter().any(|k| k == "cdylib" || k == "lib")).map(|t| t.name.as_str()).unwrap_or(pkg.name.as_str()).trim();
   (!name.is_empty()).then(|| format!("{}.wasm", name.replace('-', "_")))
 }
-
 fn allowed_watch_rel(rel_path: &str, extra_ignore: &HashSet<String>, ignore_matcher: Option<&GlobMatcher>) -> Option<String> {
   let norm = rel_path.replace('\\', "/");
   let t = norm.trim_start_matches("./").trim_start_matches('/');
   (!t.is_empty() && !t.split('/').any(|s| crate::runtime::is_default_ignored_watch_dir(s) || extra_ignore.contains(s)) && !ignore_matcher.is_some_and(|m| m.is_match(t))).then(|| t.to_owned())
 }
-
 pub(crate) fn try_source_watch_filter(tc: PluginToolchain, extra_ext: Vec<String>, extra_ignore: HashSet<String>, watch_ignore: &[String]) -> BuildResult<WatchFilter> {
   let m = (!watch_ignore.is_empty()).then(|| GlobMatcher::try_new(watch_ignore).map_err(|e| bctx("invalid watch_ignore glob", e))).transpose()?;
   Ok(WatchFilter::Predicate(Arc::new(move |rel: &str, is_dir: bool| {
     if is_dir { allowed_watch_rel(rel, &extra_ignore, m.as_ref()).is_some() } else { matches_source_watch_path_with_filters(rel, tc, &extra_ext, &extra_ignore, m.as_ref()) }
   })))
 }
-
 fn check_no_cargo_config(dir: &Path, lbl: &str, pol: &impl Fn(String) -> BuildError) -> BuildResult<()> {
   let cargo_dir = match cordis_fs::open_dir_nofollow(&dir.join(".cargo")) {
     Ok(d) => d,
@@ -586,7 +566,6 @@ fn check_no_cargo_config(dir: &Path, lbl: &str, pol: &impl Fn(String) -> BuildEr
   }
   Ok(())
 }
-
 fn collect_override_paths_from_toml(text: &str, include_ws_deps: bool) -> Vec<(String, String)> {
   let Ok(val) = toml::from_str::<toml::Value>(text) else { return Vec::new() };
   let mut out = Vec::new();
@@ -612,7 +591,6 @@ fn collect_override_paths_from_toml(text: &str, include_ws_deps: bool) -> Vec<(S
   }
   out
 }
-
 fn verified_local_cordis_sdk_dep(root: &Path, dep_raw: &Path, home: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
   let canon_dep = std::fs::canonicalize(dep_raw).ok()?;
   if !canon_dep.is_dir() {
@@ -638,7 +616,6 @@ fn verified_local_cordis_sdk_dep(root: &Path, dep_raw: &Path, home: Option<&Path
   }
   None
 }
-
 fn validate_rust_plugin_source_with_artifact(dir: &Path, id: &str) -> BuildResult<Option<String>> {
   let pol = |reason: String| BuildError::Policy(PluginPolicyError { path: format!("{id} ({})", dir.display()), reason });
   let root = std::fs::canonicalize(dir).map_err(|e| pol(format!("cannot canonicalize source dir: {e}")))?;
@@ -735,7 +712,6 @@ fn validate_rust_plugin_source_with_artifact(dir: &Path, id: &str) -> BuildResul
   }
   Ok(pkg_by_dir.get(&root).and_then(wasm_filename_from_pkg))
 }
-
 async fn build_single_plugin_with_timeout(
   spec: &ResolvedPluginBuild, cli_key: Option<Arc<MlDsa65SecretKey>>, env_map: Option<&BTreeMap<String, String>>, cmd_timeout: Duration, max_output_bytes: usize,
 ) -> BuildResult<PluginBuildSuccess> {
@@ -845,15 +821,12 @@ async fn build_single_plugin_with_timeout(
   .map_err(|e| bmsg(format!("build finalization task failed: {e}")))??;
   Ok(PluginBuildSuccess { id: spec.id.clone(), output_path: spec.output_path.clone(), bytes: byte_len, duration_ms: start.elapsed().as_millis() as u64, signed })
 }
-
 pub(crate) fn bmsg(m: impl fmt::Display) -> BuildError {
   BuildError::Message(m.to_string())
 }
-
 pub(crate) fn bctx(ctx: &str, e: impl fmt::Display) -> BuildError {
   BuildError::Message(format!("{ctx}: {e}"))
 }
-
 pub(crate) fn prepare_builds(
   path: &str, opts: &BuildRunOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)],
 ) -> BuildResult<(Vec<ResolvedPluginBuild>, Option<Arc<MlDsa65SecretKey>>)> {
@@ -872,7 +845,6 @@ pub(crate) fn prepare_builds(
     .map_err(bmsg)?;
   Ok((specs, key))
 }
-
 pub(crate) fn print_build_summary_with_output(sum: &BuildSummary, output: CliOutputOptions) {
   let (stdout_lines, stderr_lines) = format_build_summary_lines(sum, output.quiet, output.color.should_color_stdout(), output.color.should_color_stderr());
   for line in stdout_lines {
@@ -882,7 +854,6 @@ pub(crate) fn print_build_summary_with_output(sum: &BuildSummary, output: CliOut
     eprintln!("{line}");
   }
 }
-
 #[cfg(feature = "json")]
 fn format_build_summary_json(sum: &BuildSummary) -> BuildResult<String> {
   #[derive(serde::Serialize)]
@@ -906,7 +877,6 @@ fn format_build_summary_json(sum: &BuildSummary) -> BuildResult<String> {
     .collect();
   serde_json::to_string_pretty(&Summary { ok: sum.all_succeeded(), outcomes }).map_err(bmsg)
 }
-
 pub(crate) fn select_plugin_ids<'a>(specs: &[ResolvedPluginBuild], plugins: &'a [String], config_path: &str) -> BuildResult<HashSet<&'a str>> {
   let available: HashSet<&str> = specs.iter().map(|s| s.id.as_str()).collect();
   let mut selected = HashSet::with_capacity(plugins.len());
@@ -922,19 +892,16 @@ pub(crate) fn select_plugin_ids<'a>(specs: &[ResolvedPluginBuild], plugins: &'a 
   }
   Ok(selected)
 }
-
 pub(crate) async fn load_env_async(path: &str, env_opts: &EnvLoadOptions, env_map: Option<&BTreeMap<String, String>>) -> BuildResult<CliEnvResult> {
   let (path, env_opts, env_map) = (path.to_owned(), env_opts.clone(), env_map.cloned());
   tokio::task::spawn_blocking(move || load_cli_env_for_config(&path, &env_opts, env_map.as_ref())).await.map_err(|e| bctx("env load task failed", e))?.map_err(|e| bctx("failed to load .env files", e))
 }
-
 pub(crate) async fn prepare_builds_async(
   path: &str, build_opts: &BuildRunOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)],
 ) -> BuildResult<(Vec<ResolvedPluginBuild>, Option<Arc<MlDsa65SecretKey>>)> {
   let (path, build_opts, env_owned, prefix_owned, overrides_owned) = (path.to_owned(), build_opts.clone(), env.clone(), env_prefix.map(str::to_owned), config_overrides.to_vec());
   tokio::task::spawn_blocking(move || prepare_builds(&path, &build_opts, &env_owned, prefix_owned.as_deref(), &overrides_owned)).await.map_err(|e| bctx("prepare builds task failed", e))?
 }
-
 pub fn collect_build_trust_keys(cli_key: Option<&MlDsa65SecretKey>, specs: &[ResolvedPluginBuild]) -> BuildResult<Vec<MlDsa65PublicKey>> {
   let mut keys = Vec::new();
   let mut seen_ids: HashSet<Blake3Hash> = HashSet::new();
@@ -957,7 +924,6 @@ pub fn collect_build_trust_keys(cli_key: Option<&MlDsa65SecretKey>, specs: &[Res
   }
   Ok(keys)
 }
-
 pub async fn collect_build_trust_keys_for_options(opts: &BuildOptions, env: &CliEnvResult) -> BuildResult<Vec<MlDsa65PublicKey>> {
   if opts.allow_unsigned_wasm {
     return Ok(Vec::new());
@@ -969,7 +935,6 @@ pub async fn collect_build_trust_keys_for_options(opts: &BuildOptions, env: &Cli
   }
   tokio::task::spawn_blocking(move || collect_build_trust_keys(key.as_deref(), &specs)).await.map_err(|e| bctx("collect build signing public keys task failed", e))?
 }
-
 pub(crate) fn check_unselected_signed(specs: &[ResolvedPluginBuild], selected: &HashSet<&str>, cfg: &WorkerConfig) -> BuildResult<()> {
   let unselected: Vec<_> = specs.iter().filter(|s| !selected.contains(s.id.as_str()) && s.output_path.is_file()).collect();
   if unselected.is_empty() {

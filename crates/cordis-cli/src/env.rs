@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-
 pub_structs! {
   #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)] #[serde(default)]
   pub struct EnvConfig { populate: bool, mode: Option<String>, env_dir: Option<String>, env_file_path: Vec<String>, env_prefix: Vec<String> }
@@ -105,7 +104,6 @@ fn match_brace(b: &[u8], open: usize, esc_bs: bool, bmap: &mut Option<FxHashMap<
   *bmap = Some(map);
   None
 }
-
 pub fn expand_template(input: &str, out: &mut String, depth: usize, hooks: &mut impl ExpandHooks) -> bool {
   if depth >= hooks.max_depth() {
     hooks.on_depth_exceeded();
@@ -175,11 +173,7 @@ pub enum EnvValueSource {
   File { file: String, line: usize },
   ProcessEnv,
 }
-impl Default for EnvLoadOptions {
-  fn default() -> Self {
-    Self { mode: None, env_files: Vec::new(), no_env: false, env_prefix: Some(DEFAULT_ENV_PREFIX.into()) }
-  }
-}
+impl_default! { EnvLoadOptions => Self { mode: None, env_files: Vec::new(), no_env: false, env_prefix: Some(DEFAULT_ENV_PREFIX.into()) }; }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EnvError {
   NotFound(String),
@@ -857,12 +851,10 @@ pub fn report_env_parse_warnings(diagnostics: &[EnvParseDiagnostic]) {
     eprintln!("{}", format_env_parse_warning(d));
   }
 }
-
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 fn build_env_config(opts: &EnvLoadOptions) -> EnvConfig {
   EnvConfig { mode: opts.mode.clone(), env_file_path: opts.env_files.clone(), ..EnvConfig::default() }
 }
-
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 fn resolve_env_base_dir(config_path: &str) -> std::path::PathBuf {
   cordis_fs::non_empty_parent(std::path::Path::new(config_path)).map_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")), std::path::Path::to_path_buf)

@@ -39,6 +39,11 @@ macro_rules! impl_from_err {
     $(impl From<$ty> for $dst { fn from(err: $ty) -> Self { Self::$var(err) } })*
   };
 }
+macro_rules! impl_default {
+  ($($(#[$m:meta])* $ty:ty => $body:expr;)*) => {
+    $($(#[$m])* impl Default for $ty { fn default() -> Self { $body } })*
+  };
+}
 macro_rules! str_enum {
   ($(#[$a:meta])* pub enum $n:ident { $($(#[$va:meta])* $v:ident => $s:literal $(| $al:literal)*),* $(,)? } err: $em:literal) => {
     $(#[$a])* pub enum $n { $($(#[$va])* $v),* }
@@ -61,7 +66,10 @@ macro_rules! ref_getters {
 pub(crate) fn ensure<E>(ok: bool, err: impl FnOnce() -> E) -> Result<(), E> {
   ok.then_some(()).ok_or_else(err)
 }
-
+#[cfg(all(any(feature = "runtime", feature = "builder", feature = "hmr"), not(target_arch = "wasm32")))]
+pub(crate) async fn blocking<T: Send + 'static, E: Send + 'static>(f: impl FnOnce() -> Result<T, E> + Send + 'static, on_join: impl FnOnce(tokio::task::JoinError) -> E) -> Result<T, E> {
+  tokio::task::spawn_blocking(f).await.map_err(on_join)?
+}
 #[inline]
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) fn push_u64(out: &mut String, n: u64) {
@@ -70,7 +78,6 @@ pub(crate) fn push_u64(out: &mut String, n: u64) {
     out.push_str(s);
   }
 }
-
 #[inline]
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) fn push_i64(out: &mut String, n: i64) {

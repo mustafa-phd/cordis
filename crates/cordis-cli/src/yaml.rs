@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
-
 pub_structs! {
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
   pub struct YamlError { message: String, line: usize, column: usize, filename: Option<String> }
@@ -323,7 +322,6 @@ pub fn dump_yaml(value: &ConfigValue) -> String {
   }
   out
 }
-
 #[inline]
 fn parse_scalar_non_string(s: &str, yaml_extras: bool) -> Option<ConfigValue> {
   let bytes = s.as_bytes();
@@ -367,16 +365,13 @@ fn parse_scalar_non_string(s: &str, yaml_extras: bool) -> Option<ConfigValue> {
   }
   s.parse::<f64>().ok().filter(|v| v.is_finite()).map(ConfigValue::Float)
 }
-
 #[inline]
 fn parse_scalar_cow(s: Cow<'_, str>, yaml_extras: bool) -> ConfigValue {
   parse_scalar_non_string(&s, yaml_extras).unwrap_or_else(|| ConfigValue::String(s.into_owned()))
 }
-
 pub(crate) fn parse_scalar(s: &str, yaml_extras: bool) -> ConfigValue {
   parse_scalar_non_string(s, yaml_extras).unwrap_or_else(|| ConfigValue::String(s.to_owned()))
 }
-
 fn scalar_key(val: ConfigValue) -> (String, bool) {
   match val {
     ConfigValue::String(s) => {
@@ -394,7 +389,6 @@ fn scalar_key(val: ConfigValue) -> (String, bool) {
     _ => (String::new(), false),
   }
 }
-
 fn apply_merge(target: &mut ConfigObject, val: &ConfigValue) {
   let mut merge = |map: &ConfigObject| {
     for (k, v) in map {
@@ -409,7 +403,6 @@ fn apply_merge(target: &mut ConfigObject, val: &ConfigValue) {
     _ => {}
   }
 }
-
 fn push_val(val: ConfigValue, stack: &mut [Frame], root: &mut Option<ConfigValue>) {
   match stack.last_mut() {
     Some(Frame::Seq(items, ..)) => items.push(val),
@@ -421,7 +414,6 @@ fn push_val(val: ConfigValue, stack: &mut [Frame], root: &mut Option<ConfigValue
     None => *root = Some(val),
   }
 }
-
 fn subtree_node_count(val: &ConfigValue, cap: usize) -> usize {
   if cap == 0 {
     return 0;
@@ -448,11 +440,9 @@ fn subtree_node_count(val: &ConfigValue, cap: usize) -> usize {
   }
   acc
 }
-
 fn tag_sfx(tag: Option<&saphyr_parser::Tag>) -> Option<&str> {
   tag.filter(|t| t.handle == "!" || t.handle == "tag:yaml.org,2002:").map(|t| t.suffix.as_str())
 }
-
 pub(crate) fn parse_top_level_array(filename: &str, content: &str) -> Result<Vec<ConfigValue>, Vec<YamlError>> {
   let mut doc = parse_yaml(content);
   let fname = (!filename.is_empty()).then(|| filename.to_owned());
@@ -470,11 +460,9 @@ pub(crate) fn parse_top_level_array(filename: &str, content: &str) -> Result<Vec
     }
   }
 }
-
 pub(crate) fn format_yaml_errors(file: &str, errs: &[YamlError]) -> String {
   errs.iter().map(|e| format!("{file}:{}:{}: {}", e.line, e.column, e.message)).collect::<Vec<_>>().join("; ")
 }
-
 fn index_entries<'a>(list: &'a [ConfigValue], index: &mut FxHashMap<&'a str, Cow<'a, ConfigValue>>) {
   for entry in list {
     if let Some(id) = entry.spec_id() {
@@ -485,7 +473,6 @@ fn index_entries<'a>(list: &'a [ConfigValue], index: &mut FxHashMap<&'a str, Cow
     }
   }
 }
-
 #[derive(Clone, PartialEq, Eq)]
 enum EntryPath {
   Top(usize),
@@ -502,7 +489,6 @@ impl EntryPath {
     }
   }
 }
-
 fn index_entry_paths(list: &[ConfigValue], prefix: &mut Vec<usize>, start_offset: usize, index: &mut FxHashMap<String, EntryPath>) {
   for (i, item) in list.iter().enumerate() {
     prefix.push(start_offset + i);
@@ -515,7 +501,6 @@ fn index_entry_paths(list: &[ConfigValue], prefix: &mut Vec<usize>, start_offset
     prefix.pop();
   }
 }
-
 fn remove_subtree_paths(list: &[ConfigValue], group_path: &[usize], index: &mut FxHashMap<String, EntryPath>) {
   let mut stack: Vec<&[ConfigValue]> = vec![list];
   while let Some(items) = stack.pop() {
@@ -534,7 +519,6 @@ fn remove_subtree_paths(list: &[ConfigValue], group_path: &[usize], index: &mut 
     }
   }
 }
-
 fn entry_by_path_mut<'a>(list: &'a mut [ConfigValue], path: &[usize]) -> Option<&'a mut ConfigValue> {
   let (&first, rest) = path.split_first()?;
   let mut cur = list.get_mut(first)?;
@@ -543,7 +527,6 @@ fn entry_by_path_mut<'a>(list: &'a mut [ConfigValue], path: &[usize]) -> Option<
   }
   Some(cur)
 }
-
 fn resolve_patch_target<'a>(
   out: &'a mut [ConfigValue], id_index: &FxHashMap<String, EntryPath>, id: &str, exp: Option<&str>, missing_fmt: &str, warnings: &mut Vec<DiagnosticWarning>,
 ) -> Option<(EntryPath, &'a mut ConfigValue)> {
@@ -559,9 +542,7 @@ fn resolve_patch_target<'a>(
   }
   Some((path, entry))
 }
-
 const SPACES: &str = "                                                                ";
-
 #[inline]
 fn push_indent(out: &mut String, mut n: usize) {
   while n > 0 {
@@ -570,7 +551,6 @@ fn push_indent(out: &mut String, mut n: usize) {
     n -= chunk;
   }
 }
-
 const fn ascii_mask(bytes: &[u8]) -> u128 {
   let mut m = 0u128;
   let mut i = 0;
@@ -580,11 +560,9 @@ const fn ascii_mask(bytes: &[u8]) -> u128 {
   }
   m
 }
-
 const PLAIN_FIRST_BAD: u128 = ((1u128 << 0x21) - 1) | (1u128 << 0x7f) | ascii_mask(b"-?:,[]{}#&*!|>'\"%@`");
 const PLAIN_INNER_SPECIAL: u128 = ((1u128 << 0x20) - 1) | (1u128 << 0x7f) | ascii_mask(b",[]{} #");
 const QUOTE_ESC_MASK: u128 = ((1u128 << 0x20) - 1) | ascii_mask(b"\"\\");
-
 #[inline]
 fn is_plain_yaml_str(s: &str) -> bool {
   let b = s.as_bytes();
@@ -625,7 +603,6 @@ fn is_plain_yaml_str(s: &str) -> bool {
   }
   !(non_ascii && (s.trim() != s || s.chars().any(char::is_control)))
 }
-
 #[inline]
 fn write_yaml_quoted(out: &mut String, s: &str) {
   const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -661,12 +638,10 @@ fn write_yaml_quoted(out: &mut String, s: &str) {
   }
   out.push('"');
 }
-
 #[inline]
 fn write_yaml_str(out: &mut String, s: &str) {
   if is_plain_yaml_str(s) { out.push_str(s) } else { write_yaml_quoted(out, s) }
 }
-
 #[inline]
 fn write_yaml_inline(out: &mut String, v: &ConfigValue) {
   match v {
@@ -687,7 +662,6 @@ fn write_yaml_inline(out: &mut String, v: &ConfigValue) {
     ConfigValue::Object(_) => out.push_str("{}"),
   }
 }
-
 fn write_yaml_kv(out: &mut String, k: &str, v: &ConfigValue, child_indent: usize, depth: usize) {
   write_yaml_str(out, k);
   match v {
@@ -706,7 +680,6 @@ fn write_yaml_kv(out: &mut String, k: &str, v: &ConfigValue, child_indent: usize
     }
   }
 }
-
 fn write_yaml_depth(out: &mut String, val: &ConfigValue, indent: usize, depth: usize) {
   if depth > crate::MAX_EVAL_DEPTH {
     push_indent(out, indent);

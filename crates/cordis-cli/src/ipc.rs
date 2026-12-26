@@ -11,7 +11,6 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 #[cfg(unix)]
 use tokio::net::UnixListener;
 use tokio::process::Command;
-
 macro_rules! signal_kind {
   ($($v:ident => ($s:literal, $c:literal)),* $(,)?) => {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -50,22 +49,8 @@ pub_structs! {
   #[derive(Debug, Clone)] pub struct WorkerLaunchSpec { program: PathBuf, pre_args: Vec<String>, extra_env: Vec<(String, String)> }
   #[derive(Debug, Clone, PartialEq, Eq)] pub struct SupervisorOutcome { exit_code: i32, restarts: usize, stop_reason: String }
 }
-impl Default for DaemonConfig {
-  fn default() -> Self {
-    Self {
-      enabled: false,
-      auto_restart: true,
-      heartbeat_interval_ms: None,
-      heartbeat_timeout_ms: None,
-      exit_timeout_ms: 10_000,
-      restart_delay_ms: 1_000,
-      max_restart_delay_ms: 30_000,
-      backoff_multiplier: 2.0,
-      max_restarts: 5,
-      crash_window_ms: 60_000,
-      stability_threshold_ms: 30_000,
-    }
-  }
+impl_default! {
+  DaemonConfig => Self { enabled: false, auto_restart: true, heartbeat_interval_ms: None, heartbeat_timeout_ms: None, exit_timeout_ms: 10_000, restart_delay_ms: 1_000, max_restart_delay_ms: 30_000, backoff_multiplier: 2.0, max_restarts: 5, crash_window_ms: 60_000, stability_threshold_ms: 30_000 };
 }
 priv_structs! {
   #[derive(Debug, Clone)] pub struct SupervisorPolicy { config: DaemonConfig, crash_timestamps: VecDeque<u64> }
@@ -99,35 +84,34 @@ impl_err!(IpcError, |s, f| match s {
   Self::Io(e) => write!(f, "IPC I/O: {e}"),
 });
 impl_from_err!(IpcError; std::io::Error => Io);
-pub fn encode_frame(message: &IpcMessage, max: usize) -> Result<Vec<u8>, IpcError> {
+fn encode_payload(message: &IpcMessage, max: usize) -> Result<([u8; FRAME_HEADER_LEN], Vec<u8>), IpcError> {
   let payload = encode_postcard(message).map_err(|e| IpcError::Encode(e.to_string()))?;
   let len = payload.len();
   check_len(len, max)?;
-  let n = u32::try_from(len).map_err(|_| IpcError::FrameTooLarge { len, max })?;
-  let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + len);
-  frame.extend_from_slice(&n.to_be_bytes());
+  Ok((u32::try_from(len).map_err(|_| IpcError::FrameTooLarge { len, max })?.to_be_bytes(), payload))
+}
+pub fn encode_frame(message: &IpcMessage, max: usize) -> Result<Vec<u8>, IpcError> {
+  let (hdr, payload) = encode_payload(message, max)?;
+  let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
+  frame.extend_from_slice(&hdr);
   frame.extend_from_slice(&payload);
   Ok(frame)
 }
 pub fn decode_frame(bytes: &[u8], max: usize) -> Result<(IpcMessage, usize), IpcError> {
-  ensure(!(bytes.len() < FRAME_HEADER_LEN), || IpcError::TruncatedFrame { expected: FRAME_HEADER_LEN, actual: bytes.len() })?;
+  ensure(bytes.len() >= FRAME_HEADER_LEN, || IpcError::TruncatedFrame { expected: FRAME_HEADER_LEN, actual: bytes.len() })?;
   let len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
   check_len(len, max)?;
   let total = FRAME_HEADER_LEN.saturating_add(len);
-  ensure(!(bytes.len() < total), || IpcError::TruncatedFrame { expected: total, actual: bytes.len() })?;
+  ensure(bytes.len() >= total, || IpcError::TruncatedFrame { expected: total, actual: bytes.len() })?;
   Ok((decode_postcard(&bytes[FRAME_HEADER_LEN..total]).map_err(|e| IpcError::Decode(e.to_string()))?, total))
 }
 pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, msg: &IpcMessage, max: usize) -> Result<(), IpcError> {
-  let payload = encode_postcard(msg).map_err(|e| IpcError::Encode(e.to_string()))?;
-  let len = payload.len();
-  check_len(len, max)?;
-  let n = u32::try_from(len).map_err(|_| IpcError::FrameTooLarge { len, max })?;
-  let hdr = n.to_be_bytes();
-  if len <= 508 {
+  let (hdr, payload) = encode_payload(msg, max)?;
+  if payload.len() <= 508 {
     let mut stack = [0u8; 512];
     stack[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
-    stack[FRAME_HEADER_LEN..FRAME_HEADER_LEN + len].copy_from_slice(&payload);
-    w.write_all(&stack[..FRAME_HEADER_LEN + len]).await?;
+    stack[FRAME_HEADER_LEN..FRAME_HEADER_LEN + payload.len()].copy_from_slice(&payload);
+    w.write_all(&stack[..FRAME_HEADER_LEN + payload.len()]).await?;
   } else {
     w.write_all(&hdr).await?;
     w.write_all(&payload).await?;
@@ -464,7 +448,6 @@ impl Supervisor {
     Ok(outcome)
   }
 }
-
 fn check_len(len: usize, max: usize) -> Result<(), IpcError> {
   match len {
     0 => Err(IpcError::EmptyFrame),
@@ -472,7 +455,6 @@ fn check_len(len: usize, max: usize) -> Result<(), IpcError> {
     _ => Ok(()),
   }
 }
-
 fn exit_status_signal(status: &std::process::ExitStatus) -> Option<SignalKind> {
   #[cfg(unix)]
   {

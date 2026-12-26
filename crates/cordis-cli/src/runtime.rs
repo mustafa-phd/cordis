@@ -34,7 +34,6 @@ use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use url::Url;
-
 priv_structs! {
   struct EnvReloadEntry { ctx: Context, config: EnvConfig, reader_dir: PathBuf, process_env: Arc<BTreeMap<String, String>> }
   pub struct RegisteredWasmBridges {
@@ -106,14 +105,12 @@ struct TemplateRouteEntry {
   template: String,
   stream: bool,
 }
-
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32"), feature = "template"))]
 struct ParsedTemplatePluginConfig {
   config: cordis_template::TemplateConfig,
   dir: Option<String>,
   routes: Vec<TemplateRouteEntry>,
 }
-
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32"), feature = "template"))]
 fn parse_template_plugin_config(v: &ConfigValue) -> Result<ParsedTemplatePluginConfig, String> {
   #[derive(Deserialize)]
@@ -188,7 +185,6 @@ fn parse_template_plugin_config(v: &ConfigValue) -> Result<ParsedTemplatePluginC
   }
   Ok(ParsedTemplatePluginConfig { config, dir, routes })
 }
-
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32"), feature = "template"))]
 pub fn parse_template_config_value(v: &ConfigValue) -> Result<cordis_template::TemplateConfig, String> {
   parse_template_plugin_config(v).map(|p| p.config)
@@ -283,7 +279,6 @@ pub struct BuiltinComponentDeps {
   #[cfg(feature = "template")]
   pub template_registry: Option<TemplateServiceRegistry>,
 }
-
 pub fn register_builtin_components_with_wasm_loader(map: &ComponentMap, deps: BuiltinComponentDeps) {
   let BuiltinComponentDeps {
     fs,
@@ -804,7 +799,6 @@ impl NativeRuntime {
     }
   }
 }
-
 async fn persist_artifact_async(path: PathBuf, label: &'static str, encoded: Result<Vec<u8>, String>, logger: &Logger) {
   let res = match encoded {
     Ok(bytes) => {
@@ -1107,12 +1101,10 @@ impl TemplateServiceRegistry {
     Some(merged)
   }
 }
-
 #[cfg(any(feature = "hmr", feature = "builder", feature = "template"))]
 pub(crate) fn is_default_ignored_watch_dir(seg: &str) -> bool {
   crate::signing::DEFAULT_IGNORED_WATCH_DIRS.contains(&seg)
 }
-
 fn reg_async<F, Fut>(map: &ComponentMap, name: &'static str, f: F)
 where
   F: Fn(Context, Arc<ConfigValue>) -> Fut + Send + Sync + 'static,
@@ -1131,19 +1123,15 @@ where
     .with_name(name),
   );
 }
-
 fn ce(ctx: &str, e: impl std::fmt::Display) -> CoreError {
   CoreError::custom(format!("{ctx}: {e}"))
 }
-
 fn pn<T: Send + Sync + 'static>(ctx: &Context, k: &str, v: T) -> Result<(), CoreError> {
   ctx.provide_named(k, Arc::new(v)).map(|_| ())
 }
-
 fn decode_cv<T: Default + serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, String> {
   if matches!(v, ConfigValue::Null) { Ok(T::default()) } else { crate::config::extract_config::<T>(v).map_err(|e| e.to_string()) }
 }
-
 fn emit_log(logger: &Logger, target: &str, level: u8, message: String, fields: Vec<(String, String)>) {
   let mut ch = if fields.is_empty() { logger.clone() } else { logger.child(fields.into_iter().map(|(k, v)| (k, LogValue::String(v)))) };
   let t = target.trim();
@@ -1159,14 +1147,12 @@ fn emit_log(logger: &Logger, target: &str, level: u8, message: String, fields: V
     _ => ch.trace(args),
   }
 }
-
 fn sync_disposer<R>(f: impl FnOnce() -> R + Send + 'static) -> Result<EffectOutput, CoreError> {
   Ok(EffectOutput::sync(move || {
     let _ = f();
     Ok(())
   }))
 }
-
 fn resolve_kv_store_path(kv_store: Option<&str>, base_dir: &Path, cfg_dir: &Path) -> Option<PathBuf> {
   match kv_store.map(str::trim).filter(|s| !s.is_empty()) {
     Some(raw) if raw.eq_ignore_ascii_case("memory") => None,
@@ -1174,7 +1160,6 @@ fn resolve_kv_store_path(kv_store: Option<&str>, base_dir: &Path, cfg_dir: &Path
     None => Some(cfg_dir.join(".cordis").join("kv.postcard")),
   }
 }
-
 fn register_wasm_rpc_bridges(
   ctx: &Context, logger: &Logger, env_allow: &[String], variables_entries: &[(String, String)], initial_env: Option<Arc<BTreeMap<String, String>>>, allow_loopback_http: bool,
   provide_default_http: bool,
@@ -1237,14 +1222,12 @@ fn register_wasm_rpc_bridges(
     http_bridge_ctx,
   })
 }
-
 fn reg_sync<F>(map: &ComponentMap, name: &'static str, f: F)
 where
   F: Fn(Context, Arc<ConfigValue>) -> Result<EffectOutput, CoreError> + Send + Sync + 'static,
 {
   map.register(name, CoreComponent::with_config::<ConfigValue, _>(f).with_name(name));
 }
-
 fn collect_confined_env_watch_targets(cfg_dir: &Path, env_options: &EnvLoadOptions, process_env: &BTreeMap<String, String>, logger: &Logger) -> (Vec<PathBuf>, HashMap<PathBuf, HashSet<String>>) {
   let empty = || (Vec::new(), HashMap::new());
   if env_options.no_env {
@@ -1290,7 +1273,6 @@ fn collect_confined_env_watch_targets(cfg_dir: &Path, env_options: &EnvLoadOptio
   }
   (watched, by_dir)
 }
-
 async fn arm_env_watchers(fs: &Fs, by_dir: HashMap<PathBuf, HashSet<String>>) -> (Vec<(Arc<Watcher>, Box<dyn FnOnce() + Send>)>, Option<mpsc::Receiver<()>>) {
   if by_dir.is_empty() {
     return (Vec::new(), None);
@@ -1309,7 +1291,6 @@ async fn arm_env_watchers(fs: &Fs, by_dir: HashMap<PathBuf, HashSet<String>>) ->
   }
   if handles.is_empty() { (Vec::new(), None) } else { (handles, Some(rx)) }
 }
-
 fn spawn_env_watcher_task(rx: mpsc::Receiver<()>, w: Arc<EnvWatchCtx>) -> JoinHandle<()> {
   tokio::spawn(async move {
     let deb = WatchDebouncer::with_limits(Duration::from_millis(50), Duration::from_millis(250), 1);
@@ -1339,7 +1320,6 @@ fn spawn_env_watcher_task(rx: mpsc::Receiver<()>, w: Arc<EnvWatchCtx>) -> JoinHa
     .await;
   })
 }
-
 fn resolve_host_wasi_preopened_dirs(dirs: &[cordis_package_wasm::WasmWasiPreopenDir], base_dir: &Path) -> Result<Vec<cordis_package_wasm::WasmWasiPreopenDir>, String> {
   if dirs.is_empty() {
     return Ok(Vec::new());
@@ -1363,7 +1343,6 @@ fn resolve_host_wasi_preopened_dirs(dirs: &[cordis_package_wasm::WasmWasiPreopen
   }
   Ok(out)
 }
-
 fn warn_clamped_wasi_preopened_dirs(
   logger: &Logger, loader: &WasmPluginLoader, effective_tree: &[ConfigValue], wasm_manifests: &HashMap<String, cordis_package_wasm::WasmPluginManifest>,
   sidecar_manifests: &[(Option<String>, cordis_package_wasm::WasmPluginManifest)],

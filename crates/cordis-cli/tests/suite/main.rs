@@ -1,18 +1,15 @@
 #![forbid(unsafe_code)]
 #![recursion_limit = "256"]
-
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+mod build_dev_and_presets_tests;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+mod cli_and_scaffold_tests;
+mod common;
 #[cfg(feature = "runtime")]
 #[path = "../../../../tests/common_cfg_val.rs"]
 pub(crate) mod common_cfg_val;
 #[path = "../../../../tests/common_temp_dir.rs"]
 mod common_temp_dir;
-
-mod common;
-
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
-mod build_dev_and_presets_tests;
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-mod cli_and_scaffold_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod config_and_diagnostics_tests;
 mod env_tests;

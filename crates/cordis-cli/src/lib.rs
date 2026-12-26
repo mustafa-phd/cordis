@@ -1,21 +1,23 @@
 #![forbid(unsafe_code)]
 #![recursion_limit = "256"]
-
 //! Declarative command-line parser, help renderer, table-driven shell completions,
 //! and native Cordis CLI / daemon supervisor.
-
 #[macro_use]
 mod macros;
 pub(crate) use macros::ensure;
-
+#[cfg(all(not(target_arch = "wasm32"), feature = "builder"))]
+mod builder;
 mod cli;
-mod completions;
-mod env;
-
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod commands;
+mod completions;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod config;
+#[cfg(all(not(target_arch = "wasm32"), feature = "builder"))]
+mod dev;
+mod env;
+#[cfg(all(not(target_arch = "wasm32"), feature = "hmr"))]
+mod hmr;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod include;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
@@ -30,15 +32,6 @@ mod signing;
 mod wasm_host;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod yaml;
-
-#[cfg(all(not(target_arch = "wasm32"), feature = "hmr"))]
-mod hmr;
-
-#[cfg(all(not(target_arch = "wasm32"), feature = "builder"))]
-mod builder;
-#[cfg(all(not(target_arch = "wasm32"), feature = "builder"))]
-mod dev;
-
 pub const CORDIS_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CANONICAL_CORDIS_PLUGIN_WIT: &str = include_str!("../../cordis-package-wasm/wit/plugin.wit");
 pub const CANONICAL_WASI_HTTP_PROXY_WIT: &str = include_str!("../../cordis-package-wasm/wit/wasi-http/proxy.wit");
@@ -101,9 +94,17 @@ pub const MAX_HMR_RELOAD_PATHS: usize = 256;
 pub const MAX_HMR_RELOAD_PATH_LEN: usize = 4096;
 pub const MAX_HMR_SSE_SUBSCRIBERS: usize = 64;
 pub const MAX_CMD_OUTPUT_BYTES: usize = 1024 * 1024;
-
+pub use cli::*;
+pub use completions::*;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use cordis_fs::{read_bounded_bytes, read_bounded_string, read_bounded_string_async};
+pub use env::*;
+#[cfg(all(not(target_arch = "wasm32"), feature = "hmr"))]
+pub use hmr::*;
+#[cfg(all(not(target_arch = "wasm32"), feature = "builder"))]
+pub use {builder::*, dev::*};
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub use {commands::*, config::*, include::*, ipc::*, runtime::*, scaffold::*, signing::*, wasm_host::*, yaml::*};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use {
   cordis_core::now_epoch_ms,
@@ -116,14 +117,3 @@ pub use {
   cordis_package_wasm::{is_forbidden_native_extension, is_wasm_path, wire::services::server::POSTCARD_CONTENT_TYPE},
   cordis_server::sse::SSE_CONTENT_TYPE,
 };
-
-pub use cli::*;
-pub use completions::*;
-pub use env::*;
-
-#[cfg(all(not(target_arch = "wasm32"), feature = "hmr"))]
-pub use hmr::*;
-#[cfg(all(not(target_arch = "wasm32"), feature = "builder"))]
-pub use {builder::*, dev::*};
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub use {commands::*, config::*, include::*, ipc::*, runtime::*, scaffold::*, signing::*, wasm_host::*, yaml::*};

@@ -25,7 +25,6 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-
 pub_structs! {
   #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
   pub struct CheckDiagnostic { kind: &'static str, severity: CheckStatus, path: Option<String>, message: String }
@@ -165,7 +164,6 @@ fn push_quoted_escaped(out: &mut String, s: &str, escape_backslash: bool) {
     out.push_str(&s[lit..]);
   }
 }
-
 #[inline]
 fn push_mermaid_node(out: &mut String, id: &str) {
   if !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
@@ -176,7 +174,6 @@ fn push_mermaid_node(out: &mut String, id: &str) {
   push_quoted_escaped(out, id, true);
   out.push('"');
 }
-
 pub fn format_dependency_graph(s: &DependencyGraphSnapshot, fmt: GraphFormat) -> Result<ConfigOutput, String> {
   if matches!(fmt, GraphFormat::Postcard) {
     return cordis_integrity::codec::encode_postcard(s).map(ConfigOutput::Binary).map_err(|e| e.to_string());
@@ -399,13 +396,11 @@ pub fn run_doctor(o: &DoctorOptions, penv_opt: Option<&BTreeMap<String, String>>
   refreshed.fixes = actions;
   refreshed
 }
-
 struct PlannedDoctorFix {
   check: String,
   command: String,
   kind: DoctorFixKind,
 }
-
 enum DoctorFixKind {
   #[cfg(feature = "builder")]
   InstallRustTarget {
@@ -423,7 +418,6 @@ enum DoctorFixKind {
     plugin_name: Option<String>,
   },
 }
-
 impl PlannedDoctorFix {
   fn plan_message(&self) -> String {
     match &self.kind {
@@ -435,7 +429,6 @@ impl PlannedDoctorFix {
     }
   }
 }
-
 fn execute_doctor_fixes(planned: Vec<PlannedDoctorFix>, base: &Path, penv: &BTreeMap<String, String>, target: Option<&str>) -> Vec<DoctorFixAction> {
   #[cfg(feature = "builder")]
   if planned.iter().any(|p| matches!(p.kind, DoctorFixKind::BuildPlugin { .. })) {
@@ -458,7 +451,6 @@ fn execute_doctor_fixes(planned: Vec<PlannedDoctorFix>, base: &Path, penv: &BTre
   }
   planned.into_iter().map(|p| execute_doctor_fix(p, base, penv, target, None, None)).collect()
 }
-
 fn execute_doctor_fix(
   fix: PlannedDoctorFix, base: &Path, penv: &BTreeMap<String, String>, target: Option<&str>, #[cfg(feature = "builder")] rt: Option<&tokio::runtime::Runtime>,
   #[cfg(not(feature = "builder"))] _rt: Option<&()>, rt_err: Option<&str>,
@@ -485,7 +477,6 @@ fn execute_doctor_fix(
   };
   DoctorFixAction { check: fix.check, status, command: fix.command, message }
 }
-
 fn run_doctor_pass(
   o: &DoctorOptions, penv: &BTreeMap<String, String>, base: &Path, base_opt: Option<&Path>, collect_fixes: bool,
 ) -> (DoctorReport, Vec<PlannedDoctorFix>, Option<BTreeMap<String, String>>) {
@@ -778,19 +769,15 @@ pub fn run_manifest_output(action: &ManifestAction) -> Result<CommandOutput, Str
 pub fn run_manifest(action: &ManifestAction) -> Result<String, String> {
   run_manifest_output(action).map(CommandOutput::into_text)
 }
-
 fn fdiag(kind: &'static str, path: &str, msg: impl Into<String>) -> CheckDiagnostic {
   CheckDiagnostic { kind, severity: CheckStatus::Fail, path: Some(path.into()), message: msg.into() }
 }
-
 pub(crate) fn dcheck(name: &str, status: CheckStatus, msg: impl Into<String>) -> DoctorCheck {
   DoctorCheck { name: name.into(), status, message: msg.into(), fix_hint: None, fix_command: None, fixable: false }
 }
-
 pub(crate) fn dcheck_with_fix(name: &str, status: CheckStatus, msg: impl Into<String>, fix_hint: Option<String>, fix_command: Option<String>, fixable: bool) -> DoctorCheck {
   DoctorCheck { name: name.into(), status, message: msg.into(), fix_hint, fix_command, fixable }
 }
-
 fn redact_config_value(v: &ConfigValue, reveal: bool) -> ConfigValue {
   if reveal {
     return v.clone();
@@ -807,7 +794,6 @@ fn redact_config_value(v: &ConfigValue, reveal: bool) -> ConfigValue {
     other => other.clone(),
   }
 }
-
 fn collect_plugins<'a>(v: &'a ConfigValue, out: &mut Vec<(Option<&'a str>, &'a str, &'a ConfigValue, bool)>) {
   const KEYS: &[&str] = &["plugins", "wasm_plugins", "wasmPlugins"];
   let _ = crate::wasm_host::walk_config_objects(v, KEYS, &mut |decl, es, disabled| {
@@ -819,7 +805,6 @@ fn collect_plugins<'a>(v: &'a ConfigValue, out: &mut Vec<(Option<&'a str>, &'a s
     Ok::<(), std::convert::Infallible>(())
   });
 }
-
 fn check_config_value(value: &ConfigValue, cfg_path: &str, diags: &mut Vec<CheckDiagnostic>) {
   if let Err(e) = extract_plugin_builds(value) {
     diags.push(fdiag("invalid_config", cfg_path, e.to_string()));
@@ -848,7 +833,6 @@ fn check_config_value(value: &ConfigValue, cfg_path: &str, diags: &mut Vec<Check
     }
   }
 }
-
 fn loaded_env_files(loaded: &LoadedEnv) -> Vec<String> {
   let mut seen = std::collections::HashSet::new();
   let mut files = Vec::new();
@@ -861,7 +845,6 @@ fn loaded_env_files(loaded: &LoadedEnv) -> Vec<String> {
   }
   files
 }
-
 fn build_env_doctor_check(result: Result<&CliEnvResult, &EnvError>) -> DoctorCheck {
   use CheckStatus::*;
   let (st, msg) = match result {
@@ -880,17 +863,14 @@ fn build_env_doctor_check(result: Result<&CliEnvResult, &EnvError>) -> DoctorChe
   };
   dcheck("env", st, msg)
 }
-
 fn config_wasm_paths_from_value(v: &ConfigValue) -> Vec<String> {
   config_wasm_entries_from_value(v).into_iter().map(|(_, n)| n).collect()
 }
-
 fn config_wasm_entries_from_value(v: &ConfigValue) -> Vec<(Option<String>, String)> {
   let mut es = Vec::new();
   collect_plugins(v, &mut es);
   es.into_iter().filter(|(_, _, _, disabled)| !disabled).filter(|(_, n, _, _)| is_wasm_path(n)).map(|(id, n, _, _)| (id.map(String::from), String::from(n))).collect()
 }
-
 fn collect_leaves_for_key<'a>(v: &'a ConfigValue, key: Option<&str>) -> Option<Vec<DiffLeafRef<'a>>> {
   let mut leaves = Vec::new();
   match key {
@@ -902,7 +882,6 @@ fn collect_leaves_for_key<'a>(v: &'a ConfigValue, key: Option<&str>) -> Option<V
   }
   Some(leaves)
 }
-
 fn diff_resolved_configs(active: &ResolvedConfig, target: &ResolvedConfig, key: Option<&str>, reveal: bool, show_origins: bool) -> ConfigValue {
   let (red_a, red_b) = (redact_config_value(&active.value, reveal), redact_config_value(&target.value, reveal));
   let (leaves_a, leaves_b) = (collect_leaves_for_key(&red_a, key).unwrap_or_default(), collect_leaves_for_key(&red_b, key).unwrap_or_default());
@@ -958,7 +937,6 @@ fn diff_resolved_configs(active: &ResolvedConfig, target: &ResolvedConfig, key: 
     ("changed".into(), ConfigValue::Object(changed)),
   ])
 }
-
 fn encode_config_output(val: &ConfigValue, fmt: ConfigFormat) -> Result<ConfigOutput, String> {
   match fmt {
     ConfigFormat::Yaml => Ok(ConfigOutput::Text(dump_yaml(val))),
@@ -971,7 +949,6 @@ fn encode_config_output(val: &ConfigValue, fmt: ConfigFormat) -> Result<ConfigOu
     ConfigFormat::Postcard => cordis_integrity::codec::encode_postcard(val).map(ConfigOutput::Binary).map_err(|e| e.to_string()),
   }
 }
-
 fn build_info_report(o: &InfoOptions, env_res: Option<&CliEnvResult>, penv: &BTreeMap<String, String>) -> InfoReport {
   let (mut mode, env_files_loaded) = match env_res {
     Some(r) => (r.mode.clone(), loaded_env_files(&r.loaded)),
@@ -991,7 +968,6 @@ fn build_info_report(o: &InfoOptions, env_res: Option<&CliEnvResult>, penv: &BTr
     .unwrap_or_else(|| "info".into());
   InfoReport { version: CORDIS_VERSION.into(), config_path: o.config_path.clone(), mode, log_level, wasm_policy: WASM_POLICY_STATUS.into(), features: compiled_features(), env_files_loaded }
 }
-
 #[allow(clippy::type_complexity)]
 fn run_check_or_doctor_load(
   path: &Path, ps: &str, env_res: Result<&CliEnvResult, &EnvError>, env_prefix: Option<&str>, cli_overrides: &[(String, String)],
@@ -1004,14 +980,12 @@ fn run_check_or_doctor_load(
     Ok((doc.value, None, doc.errors))
   }
 }
-
 #[cfg(feature = "json")]
 fn emit_schema_command_output(schema: String, out_path: Option<&str>) -> Result<CommandOutput, String> {
   let Some(p) = out_path else { return Ok(CommandOutput::Payload(schema)) };
   write_file_atomic(Path::new(p), schema.as_bytes(), "schema")?;
   Ok(CommandOutput::Status(format!("Wrote JSON Schema to {p} ({} bytes)", schema.len())))
 }
-
 fn default_manifest_output_path(input: &Path) -> PathBuf {
   let s = input.to_string_lossy();
   PathBuf::from(format!("{}.manifest", s.strip_suffix(".manifest.json").or_else(|| s.strip_suffix(".json")).unwrap_or(&s)))

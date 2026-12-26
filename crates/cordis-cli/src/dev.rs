@@ -23,7 +23,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use url::Url;
-
 #[doc(hidden)]
 #[derive(Clone, Copy)]
 pub struct DevSpecReloadInput<'a> {
@@ -34,7 +33,6 @@ pub struct DevSpecReloadInput<'a> {
   pub config_overrides: &'a [(String, String)],
   pub plugins_filter: &'a [String],
 }
-
 priv_structs! {
   struct DevWatchContext { fs: Fs, _fs_mount: cordis_fs::MountGuard, tx: mpsc::Sender<DevWatchEvent>, rx: mpsc::Receiver<DevWatchEvent>, overflow: Arc<AtomicBool>, fs_debounce_ms: u64, plugin_ws: EnvWatchGuard, config_ws: EnvWatchGuard }
   struct ReloadedWatchSpecs { env: CliEnvResult, specs: Option<(Vec<ResolvedPluginBuild>, EnvWatchGuard, Vec<ResolvedPluginBuild>)> }
@@ -47,7 +45,6 @@ priv_structs! {
     tx: mpsc::Sender<DevWatchEvent>, overflow: Arc<AtomicBool>, log_prefix: &'static str,
   }
 }
-
 #[cfg(all(not(target_arch = "wasm32"), feature = "builder", feature = "hmr"))]
 pub fn sync_hmr_wasm_plugins(hmr: &WasmHmr, plugins: &WasmPluginTable) {
   let active = plugins.all();
@@ -151,7 +148,6 @@ async fn refresh_dev_trust_keys(
   }
   tokio::task::spawn_blocking(move || crate::builder::collect_build_trust_keys(key.as_deref(), &specs)).await.map_err(|e| crate::builder::bctx("load plugin signing public keys task failed", e))?
 }
-
 async fn refresh_dev_trust_store(
   trust_keys: &[String], key: Option<Arc<cordis_integrity::MlDsa65SecretKey>>, specs: Vec<ResolvedPluginBuild>, base_dir: PathBuf, cfg_dir: PathBuf,
 ) -> crate::builder::BuildResult<cordis_integrity::TrustStore> {
@@ -163,7 +159,6 @@ async fn refresh_dev_trust_store(
     .map_err(crate::builder::bmsg)?;
   Ok(store.unwrap_or_default())
 }
-
 pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std::future::Future<Output = ()>) -> crate::builder::BuildResult<i32> {
   let base_process_env = resolve_base_process_env(exec.process_env, exec.cli_env);
   let mut current_env = match exec.cli_env {
@@ -488,7 +483,6 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
   flush_logger_async(svc).await;
   Ok(0)
 }
-
 #[cfg(feature = "hmr")]
 fn log_hmr_reload_events(events: &[ReloadEvent], output: CliOutputOptions) {
   let (c_out, c_err) = (output.color.should_color_stdout(), output.color.should_color_stderr());
@@ -500,7 +494,6 @@ fn log_hmr_reload_events(events: &[ReloadEvent], output: CliOutputOptions) {
     }
   }
 }
-
 #[cfg(feature = "hmr")]
 async fn sync_hmr_wasm_plugins_async(hmr: &WasmHmr, include: &Include, fs: &Fs, extra_dirs: &[PathBuf]) {
   let plugins = include.wasm_plugins();
@@ -527,7 +520,6 @@ async fn sync_hmr_wasm_plugins_async(hmr: &WasmHmr, include: &Include, fs: &Fs, 
     }
   }
 }
-
 fn active_dev_server_url(rt: &NativeRuntime) -> Option<String> {
   #[cfg(feature = "server")]
   {
@@ -549,7 +541,6 @@ fn active_dev_server_url(rt: &NativeRuntime) -> Option<String> {
     None
   }
 }
-
 fn spawn_tty_shortcut_reader() -> mpsc::Receiver<DevShortcut> {
   let (tx, rx) = mpsc::channel(16);
   let _ = std::thread::Builder::new().name("cordis-dev-tty".into()).spawn(move || {
@@ -571,7 +562,6 @@ fn spawn_tty_shortcut_reader() -> mpsc::Receiver<DevShortcut> {
   });
   rx
 }
-
 async fn start_watch_context(specs: &[ResolvedPluginBuild], config_path: &str, debounce_ms: u64) -> crate::builder::BuildResult<DevWatchContext> {
   let fs = Fs::new();
   let _fs_mount = fs.mount("file:", Arc::new(LocalFs::new())).map_err(crate::builder::bmsg)?;
@@ -582,7 +572,6 @@ async fn start_watch_context(specs: &[ResolvedPluginBuild], config_path: &str, d
   let config_ws = spawn_config_watcher(&fs, config_path, fs_debounce_ms, &tx, &overflow).await;
   Ok(DevWatchContext { fs, _fs_mount, tx, rx, overflow, fs_debounce_ms, plugin_ws, config_ws })
 }
-
 pub(crate) async fn run_build_watch_loop<F, Fut>(
   specs: &mut Vec<ResolvedPluginBuild>, current_env: &mut CliEnvResult, spec: WatchReloadSpec, debounce_ms: u64, shutdown: impl std::future::Future<Output = ()>, mut on_dirty: F,
 ) -> crate::builder::BuildResult<()>
@@ -617,7 +606,6 @@ where
   drop(wctx);
   Ok(())
 }
-
 fn collect_dirty_specs(specs: &[ResolvedPluginBuild], items: &[DevWatchEvent], overflowed: bool, dirty: &mut Vec<ResolvedPluginBuild>) {
   let mut seen: HashSet<String> = dirty.iter().map(|d| d.id.clone()).collect();
   let mut push_unique = |sp: &ResolvedPluginBuild| {
@@ -638,13 +626,11 @@ fn collect_dirty_specs(specs: &[ResolvedPluginBuild], items: &[DevWatchEvent], o
     }
   }
 }
-
 fn plugin_build_eq(a: &ResolvedPluginBuild, b: &ResolvedPluginBuild) -> bool {
   a.world == b.world
     && (&a.id, &a.source_dir, a.toolchain, &a.sign_key_path, &a.watch_ignore, &a.ignore_dirs, &a.watch_extensions, &a.output_path, &a.artifact_path, &a.command_steps, &a.target, a.release)
       == (&b.id, &b.source_dir, b.toolchain, &b.sign_key_path, &b.watch_ignore, &b.ignore_dirs, &b.watch_extensions, &b.output_path, &b.artifact_path, &b.command_steps, &b.target, b.release)
 }
-
 fn format_dev_readiness_banner_with_color(mode: &str, config_path: &str, hmr_status: &str, watched_plugins: usize, use_color: bool) -> String {
   if use_color {
     format!("\x1b[32mcordis dev ready\x1b[0m (mode={mode}, config={config_path}, hmr={hmr_status}, watched_plugins={watched_plugins})")
@@ -652,7 +638,6 @@ fn format_dev_readiness_banner_with_color(mode: &str, config_path: &str, hmr_sta
     format_dev_readiness_banner(mode, config_path, hmr_status, watched_plugins)
   }
 }
-
 async fn push_dir_watcher(ws: &mut EnvWatchGuard, fs: &Fs, dir: &Path, fs_debounce_ms: u64, filter: WatchFilter, sink: (&mpsc::Sender<DevWatchEvent>, &Arc<AtomicBool>), event: DevWatchEvent) {
   if let Ok(url) = Url::from_directory_path(dir)
     && let Ok(w) = fs.watch_async_with(url, WatchOptions { debounce_ms: Some(fs_debounce_ms), filter: Some(filter) }).await
@@ -666,7 +651,6 @@ async fn push_dir_watcher(ws: &mut EnvWatchGuard, fs: &Fs, dir: &Path, fs_deboun
     ws.push(w, unsub);
   }
 }
-
 async fn spawn_plugin_watchers(
   fs: &Fs, specs: &[ResolvedPluginBuild], fs_debounce_ms: u64, tx: &mpsc::Sender<DevWatchEvent>, overflow: &Arc<AtomicBool>,
 ) -> crate::builder::BuildResult<EnvWatchGuard> {
@@ -683,7 +667,6 @@ async fn spawn_plugin_watchers(
   }
   Ok(ws)
 }
-
 fn is_matching_config_file(rel: &str, file_name: &str, stem: &str) -> bool {
   let base = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
   if base == file_name {
@@ -691,7 +674,6 @@ fn is_matching_config_file(rel: &str, file_name: &str, stem: &str) -> bool {
   }
   !stem.is_empty() && base.strip_prefix(stem).is_some_and(|rest| rest.starts_with('.') && (rest.ends_with(".yml") || rest.ends_with(".yaml") || rest.ends_with(".json")))
 }
-
 async fn spawn_config_watcher(fs: &Fs, config_path: &str, fs_debounce_ms: u64, tx: &mpsc::Sender<DevWatchEvent>, overflow: &Arc<AtomicBool>) -> EnvWatchGuard {
   let mut ws = EnvWatchGuard::new();
   let cfg = Path::new(config_path);
@@ -704,7 +686,6 @@ async fn spawn_config_watcher(fs: &Fs, config_path: &str, fs_debounce_ms: u64, t
   }
   ws
 }
-
 fn reload_dev_specs(
   config_path: &str, build_opts: &BuildRunOptions, env_opts: &EnvLoadOptions, base_process_env: &BTreeMap<String, String>, config_overrides: &[(String, String)], plugins_filter: &[String],
 ) -> crate::builder::BuildResult<(Vec<ResolvedPluginBuild>, CliEnvResult)> {
@@ -716,7 +697,6 @@ fn reload_dev_specs(
   }
   Ok((specs, env_res))
 }
-
 async fn reload_dev_specs_with_env_on_watch_batch(
   batch_items: &[DevWatchEvent], overflowed: bool, input: DevSpecReloadInput<'_>,
 ) -> Option<crate::builder::BuildResult<(Vec<ResolvedPluginBuild>, CliEnvResult)>> {
@@ -727,7 +707,6 @@ async fn reload_dev_specs_with_env_on_watch_batch(
     (input.config_path.to_owned(), input.build_opts.clone(), input.env_opts.clone(), input.base_process_env.clone(), input.config_overrides.to_vec(), input.plugins_filter.to_vec());
   Some(tokio::task::spawn_blocking(move || reload_dev_specs(&cp, &bo, &eo, &pe, &ov, &pl)).await.map_err(|e| crate::builder::bctx("reload dev specs task failed", e)).and_then(|r| r))
 }
-
 impl WatchReloadSpec {
   fn as_input(&self) -> DevSpecReloadInput<'_> {
     DevSpecReloadInput {
@@ -740,7 +719,6 @@ impl WatchReloadSpec {
     }
   }
 }
-
 impl WatchReloadConfig {
   fn new(spec: WatchReloadSpec, fs: &Fs, fs_debounce_ms: u64, tx: &mpsc::Sender<DevWatchEvent>, overflow: &Arc<AtomicBool>, log_prefix: &'static str) -> Self {
     Self { spec, fs: fs.clone(), fs_debounce_ms, tx: tx.clone(), overflow: Arc::clone(overflow), log_prefix }

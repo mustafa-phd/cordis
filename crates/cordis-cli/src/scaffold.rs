@@ -3,7 +3,6 @@ use crate::{CANONICAL_CORDIS_PLUGIN_WIT, CANONICAL_WASI_CLOUD_WIT_FILES, CANONIC
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Write as _};
 use std::path::{Component, Path, PathBuf};
-
 pub_structs! {
   #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct TemplateFile { path: &'static str, contents: &'static str }
   #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)] pub struct CreateArgs { dry_run: bool, forced: bool, ignore_existing: bool, git: bool, template: Option<String>, yes: bool, project: Option<String> }
@@ -103,11 +102,7 @@ pub fn format_unknown_template_error(tpl: &str) -> String {
   let h = (q.len() >= 2).then(|| find_closest_match(&q, &names)).flatten().map(|n| format!(" Did you mean \"{n}\"? "));
   format!("unknown template \"{tpl}\".{}Supported templates: {SUPPORTED_TEMPLATE_NAMES}", h.as_deref().unwrap_or(" "))
 }
-impl Default for ScaffoldOptions {
-  fn default() -> Self {
-    Self { name: "cordis".into(), version: env!("CARGO_PKG_VERSION").into(), template: "rust-app".into(), output: CliOutputOptions::default() }
-  }
-}
+impl_default! { ScaffoldOptions => Self { name: "cordis".into(), version: env!("CARGO_PKG_VERSION").into(), template: "rust-app".into(), output: CliOutputOptions::default() }; }
 type ScaffoldRes<T = ()> = Result<T, Box<dyn std::error::Error>>;
 #[doc(hidden)]
 pub enum TargetState {
@@ -208,7 +203,6 @@ pub fn write_template_files(root: &Path, proj: &str, tpl: BuiltinTemplate, ign: 
   }
   res.map_err(|e| e.to_string())
 }
-
 fn scaffold_status(res: ScaffoldRes, color_err: bool) -> i32 {
   if let Err(e) = res {
     if color_err {
@@ -221,14 +215,12 @@ fn scaffold_status(res: ScaffoldRes, color_err: bool) -> i32 {
     0
   }
 }
-
 fn scaffold_prompt<R: BufRead>(msg: &str, eof: &str, r: &mut R) -> ScaffoldRes<String> {
   print!("{msg}");
   let _ = std::io::stdout().flush();
   let mut s = String::new();
   (r.read_line(&mut s)? > 0).then_some(s).ok_or_else(|| eof.into())
 }
-
 fn scaffold_run_inner<R: BufRead>(o: ScaffoldOptions, a: CreateArgs, cwd: &Path, r: &mut R) -> ScaffoldRes {
   use {BuiltinTemplate::*, TargetState::*};
   ensure(!(a.forced && a.ignore_existing), || "cannot use --force and --ignore-existing together")?;
@@ -354,7 +346,6 @@ fn scaffold_run_inner<R: BufRead>(o: ScaffoldOptions, a: CreateArgs, cwd: &Path,
   }
   Ok(())
 }
-
 fn pick_tpl<R: BufRead>(a: &CreateArgs, o: &ScaffoldOptions, r: &mut R) -> ScaffoldRes<BuiltinTemplate> {
   let t = a.template.as_deref().unwrap_or("").trim();
   if !t.is_empty() {

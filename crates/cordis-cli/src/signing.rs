@@ -13,7 +13,6 @@ use cordis_package_wasm::{
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-
 pub_structs! {
   #[derive(Debug, Clone)] pub struct KeygenOutput { secret_key_path: PathBuf, public_key_path: PathBuf, trust_store_path: Option<PathBuf>, role: KeygenRole, key_id: Blake3Hash }
   #[derive(Debug, Clone)] pub struct SignWasmOutput { wasm_path: PathBuf, signature_path: PathBuf, digest: Blake3Hash, signer_key_id: Blake3Hash, plugin_name: String }
@@ -48,11 +47,7 @@ impl_disp! {
 pub const DEFAULT_IGNORED_WATCH_DIRS: &[&str] =
   &["target", ".git", ".hg", ".svn", "dist", "build", "out", "gen", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".ruff_cache"];
 impl_err!(PluginPolicyError, |s, f| write!(f, "plugin policy violation for {:?}: {}", s.path, s.reason));
-impl Default for BuildRunOptions {
-  fn default() -> Self {
-    Self { target: DEFAULT_WASM_BUILD_TARGET.into(), world: None, release: false, jobs: None, sign_key: None }
-  }
-}
+impl_default! { BuildRunOptions => Self { target: DEFAULT_WASM_BUILD_TARGET.into(), world: None, release: false, jobs: None, sign_key: None }; }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PluginToolchain {
@@ -152,7 +147,7 @@ pub fn load_secret_key(p: &Path) -> Result<MlDsa65SecretKey, String> {
 }
 pub async fn load_secret_key_async(p: &Path) -> Result<MlDsa65SecretKey, String> {
   let owned = p.to_path_buf();
-  tokio::task::spawn_blocking(move || load_secret_key(&owned)).await.map_err(|e| format!("read secret key task failed: {e}"))?
+  crate::macros::blocking(move || load_secret_key(&owned), |e| format!("read secret key task failed: {e}")).await
 }
 pub fn write_file_atomic(p: &Path, b: &[u8], lbl: &str) -> std::result::Result<(), String> {
   write_file_atomic_with_mode(p, b, 0o644, lbl, true)
@@ -333,13 +328,11 @@ pub fn run_verify_wasm(o: &VerifyWasmOptions) -> Result<VerifyWasmOutput, String
     plugin_name: verified.envelope.body.plugin_name,
   })
 }
-
 fn read_valid_wasm(p: &Path) -> Result<Vec<u8>, String> {
   let b = read_bounded_bytes(p, MAX_WASM_FILE_BYTES).map_err(|e| format!("read wasm: {e}"))?;
   validate_wasm_component_header(Some(p), &b).map_err(|e| format!("invalid WASM component: {e}"))?;
   Ok(b)
 }
-
 fn de_str_or_vec<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
   #[derive(Deserialize)]
   #[serde(untagged)]
@@ -354,7 +347,6 @@ fn de_str_or_vec<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, 
     OneOrMany::Null => Vec::new(),
   })
 }
-
 fn decode_secret_key(b: &Zeroizing<Vec<u8>>, p: &Path) -> Result<MlDsa65SecretKey, String> {
   if b.len() == ML_DSA_65_SECRET_KEY_LEN {
     return MlDsa65SecretKey::try_from_slice(b).map_err(|e| format!("invalid raw secret key: {e}"));
@@ -363,7 +355,6 @@ fn decode_secret_key(b: &Zeroizing<Vec<u8>>, p: &Path) -> Result<MlDsa65SecretKe
   ensure(!(env.version != SECRET_KEY_FILE_VERSION), || format!("unsupported secret key version {} in {}", env.version, p.display()))?;
   MlDsa65SecretKey::try_from_slice(&env.secret_key_bytes).map_err(|e| format!("invalid secret key: {e}"))
 }
-
 struct TempFileGuard<'a> {
   parent: &'a cordis_fs::CapDir,
   name: String,
@@ -376,7 +367,6 @@ impl Drop for TempFileGuard<'_> {
     }
   }
 }
-
 fn write_file_atomic_with_mode(p: &Path, b: &[u8], mode: u32, lbl: &str, force: bool) -> std::result::Result<(), String> {
   use std::io::{ErrorKind, Write};
   let leaf = p.file_name().ok_or_else(|| format!("create {lbl}: path {} has no file name", p.display()))?;
